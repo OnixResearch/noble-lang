@@ -3,9 +3,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
-use std::io::Write as _;
-#[cfg(unix)]
-use std::os::unix::fs::MetadataExt as _;
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt as _;
 #[cfg(all(test, unix))]
@@ -24,20 +21,11 @@ use noble_ssa::nssa_call_ir::{
 };
 use noble_ssa::pcc_ssa::{bytes_to_hex, hash_pcc_text_bytes, PccElfError};
 
-use noble_pcc::pcc_elf::{
-    apply_scrubbed_lean_env_with_paths, compile_and_publish_base_module_in_sandbox,
-    extract_elf_symbol_text_with_max_bytes, materialize_readonly_source_snapshot,
-    parse_and_validate_pure_kernel_axioms, read_regular_olean_authenticated,
-    resolve_and_verify_lean_toolchain, resolve_private_olean_cache_root,
-    run_command_with_timeout as run_cmd_timeout, run_shared_dual_kernel_recheck, set_mode_checked,
-    stage_verified_oleans_into_dir,
-    verify_semantics_closure_pin, CompileBaseModuleParams, LeanSandbox, LeanTrustOptions,
-    SharedDualKernelParams, MAX_PCC_TEXT_BYTES,
-};
+use noble_pcc::pcc_elf::{apply_scrubbed_lean_env_with_paths, extract_elf_symbol_text_with_max_bytes, resolve_and_verify_lean_toolchain, set_mode_checked, LeanTrustOptions, MAX_PCC_TEXT_BYTES};
+use crate::pcc_legacy_runner::{compile_and_publish_base_module_in_sandbox, materialize_readonly_source_snapshot, parse_and_validate_pure_kernel_axioms, read_regular_olean_authenticated, resolve_private_olean_cache_root, run_command_with_timeout as run_cmd_timeout, run_shared_dual_kernel_recheck, stage_verified_oleans_into_dir, verify_semantics_closure_pin, CompileBaseModuleParams, LeanSandbox, SharedDualKernelParams};
 #[cfg(test)]
-use noble_pcc::pcc_elf::validate_leanchecker_paranoid_output;
-use noble_pcc::pcc_linked::VerifiedOleanBytes;
-use noble_pcc::pcc_report::parse_elf64_loader_view;
+use crate::pcc_legacy_runner::validate_leanchecker_paranoid_output;
+use crate::pcc_report::parse_elf64_loader_view;
 use noble_pcc::release::check::{
     classify_trust_model, is_release_pinned_trust, DevDiagnostic, ReleaseChecker,
 };
@@ -47,42 +35,848 @@ use noble_pcc::release::custody::{
 use noble_pcc::release::receipt::ReleaseReceipt;
 
 pub use noble_pcc::pcc_leaf::*;
+use noble_pcc_core::elf64_loader::{validate_pvh_physical_placement as core_validate_pvh_physical_placement, ElfCoreError, PtLoadEntry};
+use noble_pcc::pcc_elf::{read_u16_le, read_u32_le, read_u64_le};
+use crate::pcc_report::ExecSegmentRange;
+pub use crate::pcc_legacy_runner::inspect_pure_export_closure as inspect_leaf_export_closure;
+use crate::pcc_legacy_runner::LegacyOleanBytes;
+use std::collections::VecDeque;
+use std::ffi::OsString;
+use std::io::Write as _;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt as _;
+use std::path::Component;
+use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
+use noble_ssa::nssa_call_ir::canonical_store_lock_path;
+
+// Extracted from noble_pcc::pcc_leaf (Wave 5 Phase 4 TCB slimming)
+const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
+const ELFCLASS64: u8 = 2;
+const ELFDATA2LSB: u8 = 1;
+const EV_CURRENT: u8 = 1;
+const ET_EXEC: u16 = 2;
+const EM_X86_64: u16 = 62;
+const ELF64_EHDR_SIZE: usize = 64;
+const ELF64_PHDR_SIZE: usize = 56;
+const ELF64_SHDR_MIN_SIZE: usize = 64;
+const PN_XNUM: u16 = 0xffff;
+const PT_LOAD: u32 = 1;
+const PT_DYNAMIC: u32 = 2;
+const PT_INTERP: u32 = 3;
+const SHT_RELA: u32 = 4;
+const SHT_DYNAMIC: u32 = 6;
+const SHT_REL: u32 = 9;
+const SHT_RELR: u32 = 19;
+const PF_X: u32 = 0x1;
+const PF_W: u32 = 0x2;
+
+
+/// Parsed predecessor pin (`absent` or 64-hex lowercase BLAKE3) for locked verifier-owned
+/// manifest publication (`R35 P1-1`, `R35 P1-2`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExpectedManifestPin {
+    /// Destination manifest MUST NOT exist yet on disk.
+    Absent,
+    /// Destination manifest MUST exist on disk and match this exact raw BLAKE3 digest.
+    Digest(Blake3Hex),
+}
+
+/// Parse an `absent|<64-hex>` predecessor manifest pin fail-closed.
+pub fn parse_expected_manifest_pin(
+    raw: &str,
+    flag_name: &str,
+    mismatch_code: &'static str,
+) -> Result<ExpectedManifestPin, PccElfError> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("absent") {
+        return Ok(ExpectedManifestPin::Absent);
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    Blake3Hex::parse(&lower)
+        .map(ExpectedManifestPin::Digest)
+        .map_err(|_| {
+            PccElfError::new(
+                mismatch_code,
+                format!("invalid {flag_name} `{raw}` (expected `absent` or 64-hex BLAKE3 digest)"),
+            )
+        })
+}
+
+/// Exclusive RAII lockfile guard serializing verifier-owned manifest mutations (`R35 P1-1`, `R35 P1-2`).
+///
+/// Acquired via exclusive `OpenOptions::create_new(true)` on `<dest_file_name>.noble-store.lock`
+/// inside the canonical destination directory (same lockfile mechanism as `StoreWorldStoreLock`)
+/// and released unconditionally on `Drop`.
+#[derive(Debug)]
+pub struct ManifestFileLock {
+    canon_path: PathBuf,
+    lock_path: PathBuf,
+}
+
+impl ManifestFileLock {
+    pub fn canon_path(&self) -> &Path {
+        &self.canon_path
+    }
+
+    pub fn acquire(
+        dest_path: &Path,
+        max_attempts: usize,
+        backoff: Duration,
+    ) -> Result<Self, PccElfError> {
+        let (canon_path, lock_path) = canonical_store_lock_path(dest_path)
+            .map_err(|e| PccElfError::new("E_PCC_TEMP_IO", e.message))?;
+        let pid = std::process::id();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        for attempt in 0..max_attempts {
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&lock_path)
+            {
+                Ok(mut f) => {
+                    let _ = writeln!(f, "pid={pid} ts_ns={nanos}");
+                    let _ = f.sync_all();
+                    return Ok(Self {
+                        canon_path,
+                        lock_path,
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if attempt + 1 < max_attempts {
+                        thread::sleep(backoff);
+                    }
+                }
+                Err(e) => {
+                    return Err(PccElfError::new(
+                        "E_PCC_TEMP_IO",
+                        format!("failed acquiring manifest lock {}: {e}", lock_path.display()),
+                    ));
+                }
+            }
+        }
+        Err(PccElfError::new(
+            "E_PCC_MANIFEST_LOCK_BUSY",
+            format!(
+                "manifest lock {} remained busy after {max_attempts} attempts",
+                lock_path.display()
+            ),
+        ))
+    }
+}
+
+impl Drop for ManifestFileLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.lock_path);
+    }
+}
+
+/// Linux `MAXSYMLINKS` symlink traversal ceiling enforced fail-closed during strict POSIX
+/// output-path resolution (`R37-P2-1`).
+const MAX_OUTPUT_PATH_SYMLINK_HOPS: usize = 40;
+
+/// Verified output destination resolved in strict POSIX filesystem order (`R37-P2-1`).
+///
+/// Private fields make it a compile error to construct a `ResolvedOutputPath` without passing
+/// through [`resolve_output_path_strict`]. Both manifest publication and receipt `fs::write` bind
+/// directly to this verified path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedOutputPath {
+    path: PathBuf,
+    dev_ino: Option<(u64, u64)>,
+}
+
+impl ResolvedOutputPath {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn aliases(&self, other: &Self) -> bool {
+        if self.path == other.path {
+            return true;
+        }
+        match (self.dev_ino, other.dev_ino) {
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+enum PathStep {
+    RootDir,
+    Prefix(OsString),
+    CurDir,
+    ParentDir,
+    Normal(OsString),
+    RequireDir,
+}
+
+/// Returns `true` when raw path bytes carry POSIX terminal directory semantics
+/// (trailing `/`, `/.`, `/..`, or bare `.` / `..`), which `Path::components()` would
+/// otherwise silently strip (`R37-P2-1`).
+fn has_terminal_dir_semantics(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    bytes.ends_with(b"/")
+        || bytes.ends_with(b"/.")
+        || bytes.ends_with(b"/..")
+        || bytes == b"."
+        || bytes == b".."
+}
+
+fn push_path_steps_front(queue: &mut VecDeque<PathStep>, path: &Path) {
+    let steps: Vec<PathStep> = path
+        .components()
+        .map(|comp| match comp {
+            Component::RootDir => PathStep::RootDir,
+            Component::Prefix(prefix) => PathStep::Prefix(prefix.as_os_str().to_os_string()),
+            Component::CurDir => PathStep::CurDir,
+            Component::ParentDir => PathStep::ParentDir,
+            Component::Normal(seg) => PathStep::Normal(seg.to_os_string()),
+        })
+        .collect();
+    for step in steps.into_iter().rev() {
+        queue.push_front(step);
+    }
+}
+
+/// Strict POSIX filesystem-order output-path resolver (`R37-P2-1`):
+/// - Starts from `/` (absolute) or canonicalized `current_dir` (relative).
+/// - Preserves raw terminal directory semantics (rejecting paths or terminal symlink targets
+///   ending with `/`, `/.`, `/..`, or equal to `.` / `..`, and enforcing `is_dir()` when an
+///   intermediate symlink target carries directory semantics).
+/// - Processes components strictly left-to-right so `..` ALWAYS pops from the ALREADY
+///   symlink-resolved path (NEVER collapsing `..` lexically before preceding symlinks!).
+/// - Expands every symlink hop (including dangling final symlinks and relative symlink targets
+///   containing `..` or further symlinks) by prepending link components to the remaining queue;
+///   fails closed with `E_PCC_MANIFEST_PATH_UNRESOLVABLE` if hops exceed `40` (Linux `MAXSYMLINKS`).
+/// - Allows a missing final leaf file inside an existing, fully symlink-resolved parent directory,
+///   while failing closed with `E_PCC_MANIFEST_PATH_UNRESOLVABLE` on missing parent directories,
+///   `..` after missing components, non-directory traversal, existing directory targets, or any I/O error.
+/// - Records existing `(dev, ino)` on Unix for hard-link alias detection.
+pub fn resolve_output_path_strict(path: &Path) -> Result<ResolvedOutputPath, PccElfError> {
+    if path.as_os_str().is_empty() {
+        return Err(PccElfError::new(
+            "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
+            "output path cannot be empty",
+        ));
+    }
+    if has_terminal_dir_semantics(path) {
+        return Err(PccElfError::new(
+            "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
+            format!(
+                "output path `{}` has terminal directory semantics (trailing `/`, `/.`, `/..`, `.`, or `..`) and cannot name an output file",
+                path.display()
+            ),
+        ));
+    }
+
+    let mut cur = if path.is_absolute() {
+        PathBuf::new()
+    } else {
+        let cwd = std::env::current_dir().map_err(|e| {
+            PccElfError::new(
+                "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
+                format!(
+                    "failed resolving current working directory for output path `{}`: {e}",
+                    path.display()
+                ),
+            )
+        })?;
+        fs::canonicalize(&cwd).map_err(|e| {
+            PccElfError::new(
+                "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
+                format!(
+                    "failed canonicalizing current working directory `{}` for output path `{}`: {e}",
+                    cwd.display(),
+                    path.display()
+                ),
+            )
+        })?
+    };
+
+    let mut queue: VecDeque<PathStep> = VecDeque::new();
+    push_path_steps_front(&mut queue, path);
+
+    let mut symlink_hops: usize = 0;
+
+    while let Some(step) = queue.pop_front() {
+        match step {
+            PathStep::Prefix(prefix) => cur.push(prefix),
+            PathStep::RootDir => cur.push(Component::RootDir.as_os_str()),
+            PathStep::CurDir => {}
+            PathStep::ParentDir => {
+                let _ = cur.pop();
+            }
+            PathStep::RequireDir => {
+                let meta = fs::symlink_metadata(&cur).map_err(|e| {
+                    PccElfError::new(
+                        "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
+                        format!(
+                            "intermediate directory target `{}` while resolving output path `{}` is unresolvable: {e}",
+                            cur.display(),
+                            path.display()
+                        ),
+                    )
+                })?;
+                if !meta.is_dir() || queue.is_empty() {
+                    return Err(PccElfError::new(
+                        "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
+                        format!(
+                            "output path `{}` requires `{}` to be an existing directory with a following file component",
+                            path.display(),
+                            cur.display()
+                        ),
+                    ));
+                }
+            }
+            PathStep::Normal(seg) => {
+                cur.push(&seg);
+                match fs::symlink_metadata(&cur) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        symlink_hops += 1;
+                        if symlink_hops > MAX_OUTPUT_PATH_SYMLINK_HOPS {
+                            return Err(PccElfError::new(
+                                "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
+                                format!(
+                                    "output path `{}` exceeded maximum symlink traversal depth ({MAX_OUTPUT_PATH_SYMLINK_HOPS})",
+                                    path.display()
+                                ),
+                            ));
+                        }
+                        let target = fs::read_link(&cur).map_err(|e| {
+                            PccElfError::new(
+                                "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
+                                format!(
+                                    "failed reading symlink `{}` while resolving output path `{}`: {e}",
+                                    cur.display(),
+                                    path.display()
+                                ),
+                            )
+                        })?;
+                        if target.as_os_str().is_empty() {
+                            return Err(PccElfError::new(
+                                "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
+                                format!(
+                                    "symlink `{}` while resolving output path `{}` has empty target",
+                                    cur.display(),
+                                    path.display()
+                                ),
+                            ));
+                        }
+                        let target_has_dir_semantics = has_terminal_dir_semantics(&target);
+                        if queue.is_empty() && target_has_dir_semantics {
+                            return Err(PccElfError::new(
+                                "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
+                                format!(
+                                    "terminal symlink `{}` in output path `{}` targets directory-semantics path `{}`",
+                                    cur.display(),
+                                    path.display(),
+                                    target.display()
+                                ),
+                            ));
+                        }
+                        if target.is_absolute() {
+                            cur.clear();
+                        } else {
+                            let _ = cur.pop();
+                        }
+                        if target_has_dir_semantics {
+                            queue.push_front(PathStep::RequireDir);
+                        }
+                        push_path_steps_front(&mut queue, &target);
+                    }
+                    Ok(meta) => {
+                        if !queue.is_empty() && !meta.is_dir() {
+                            return Err(PccElfError::new(
+                                "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
+                                format!(
+                                    "output path `{}` traverses non-directory component `{}`",
+                                    path.display(),
+                                    cur.display()
+                                ),
+                            ));
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        if !queue.is_empty() {
+                            return Err(PccElfError::new(
+                                "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
+                                format!(
+                                    "output path `{}` has nonexistent parent component `{}`",
+                                    path.display(),
+                                    cur.display()
+                                ),
+                            ));
+                        }
+                    }
+                    Err(e) => {
+                        return Err(PccElfError::new(
+                            "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
+                            format!(
+                                "failed inspecting `{}` while resolving output path `{}`: {e}",
+                                cur.display(),
+                                path.display()
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    if cur.as_os_str().is_empty() {
+        return Err(PccElfError::new(
+            "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
+            format!("output path `{}` resolved to an empty path", path.display()),
+        ));
+    }
+
+    let dev_ino = match fs::symlink_metadata(&cur) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(PccElfError::new(
+                    "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
+                    format!(
+                        "output path `{}` resolved to an unexpected symlink `{}`",
+                        path.display(),
+                        cur.display()
+                    ),
+                ));
+            }
+            if meta.is_dir() {
+                return Err(PccElfError::new(
+                    "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
+                    format!(
+                        "output path `{}` resolved to existing directory `{}`",
+                        path.display(),
+                        cur.display()
+                    ),
+                ));
+            }
+            #[cfg(unix)]
+            {
+                Some((meta.dev(), meta.ino()))
+            }
+            #[cfg(not(unix))]
+            {
+                None
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            return Err(PccElfError::new(
+                "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
+                format!(
+                    "failed inspecting resolved output path `{}` (from `{}`): {e}",
+                    cur.display(),
+                    path.display()
+                ),
+            ));
+        }
+    };
+
+    Ok(ResolvedOutputPath { path: cur, dev_ino })
+}
+
+/// Resolve BOTH output paths strictly in POSIX filesystem order and fail closed with
+/// `E_PCC_MANIFEST_RECEIPT_PATH_ALIAS` if their resolved paths OR existing `(dev, ino)` match
+/// (`R35-P2-2` + `R37-P2-1`), returning the verified [`ResolvedOutputPath`] pair so callers bind
+/// publication and writes directly to the resolved destinations.
+pub fn reject_aliased_manifest_output_paths_resolved(
+    manifest_path: &Path,
+    other_path: &Path,
+    manifest_flag: &str,
+    other_flag: &str,
+) -> Result<(ResolvedOutputPath, ResolvedOutputPath), PccElfError> {
+    let resolved_m = resolve_output_path_strict(manifest_path)?;
+    let resolved_o = resolve_output_path_strict(other_path)?;
+    if resolved_m.aliases(&resolved_o) {
+        return Err(PccElfError::new(
+            "E_PCC_MANIFEST_RECEIPT_PATH_ALIAS",
+            format!(
+                "{manifest_flag} `{}` (resolved `{}`) aliases {other_flag} `{}` (resolved `{}`); manifest and receipt/file paths MUST be distinct to prevent overwriting a published manifest",
+                manifest_path.display(),
+                resolved_m.path().display(),
+                other_path.display(),
+                resolved_o.path().display()
+            ),
+        ));
+    }
+    Ok((resolved_m, resolved_o))
+}
+
+/// Fail closed with `E_PCC_MANIFEST_RECEIPT_PATH_ALIAS` if a manifest destination aliases another
+/// output/receipt path (catching identical paths, relative vs absolute, symlinked ancestors + `..`
+/// traversal, existing/dangling symlink chains, and Unix hard links) WITHOUT modifying either
+/// path (`R35-P2-2` + `R37-P2-1`).
+#[cfg(test)]
+pub fn reject_aliased_manifest_output_paths(
+    manifest_path: &Path,
+    other_path: &Path,
+    manifest_flag: &str,
+    other_flag: &str,
+) -> Result<(), PccElfError> {
+    let _ = reject_aliased_manifest_output_paths_resolved(
+        manifest_path,
+        other_path,
+        manifest_flag,
+        other_flag,
+    )?;
+    Ok(())
+}
+
+
+pub fn slice_wx_clean_exec_vaddr<'a>(
+    elf_bytes: &'a [u8],
+    exec_segments: &[ExecSegmentRange],
+    vaddr_start: u64,
+    expected_len: usize,
+) -> Result<(u64, &'a [u8]), PccElfError> {
+    let vaddr_end = vaddr_start
+        .checked_add(expected_len as u64)
+        .ok_or_else(|| {
+            PccElfError::new(
+                "E_PCC_RANGE_OUTSIDE_PF_X",
+                "leaf vaddr_start + expected_len overflow",
+            )
+        })?;
+    for seg in exec_segments {
+        if (seg.p_flags & PF_X) == 0 || (seg.p_flags & PF_W) != 0 {
+            return Err(PccElfError::new(
+                "E_PCC_WX_SEGMENT",
+                format!(
+                    "executable PT_LOAD segment at 0x{:x} violates W^X (flags=0x{:x})",
+                    seg.p_vaddr, seg.p_flags
+                ),
+            ));
+        }
+        let seg_end = seg.p_vaddr.saturating_add(seg.p_filesz);
+        if vaddr_start >= seg.p_vaddr && vaddr_end <= seg_end {
+            let rel = vaddr_start - seg.p_vaddr;
+            let file_off = usize::try_from(seg.p_offset.checked_add(rel).ok_or_else(|| {
+                PccElfError::new("E_PCC_RANGE_OUTSIDE_PF_X", "leaf file offset overflow")
+            })?)
+            .map_err(|_| {
+                PccElfError::new("E_PCC_RANGE_OUTSIDE_PF_X", "leaf file offset overflows usize")
+            })?;
+            let file_end = file_off.checked_add(expected_len).ok_or_else(|| {
+                PccElfError::new("E_PCC_RANGE_OUTSIDE_PF_X", "leaf file slice end overflow")
+            })?;
+            let slice = elf_bytes.get(file_off..file_end).ok_or_else(|| {
+                PccElfError::new(
+                    "E_PCC_RANGE_OUTSIDE_PF_X",
+                    format!(
+                        "leaf file slice [0x{file_off:x}, 0x{file_end:x}) exceeds ELF length {}",
+                        elf_bytes.len()
+                    ),
+                )
+            })?;
+            return Ok((vaddr_end, slice));
+        }
+    }
+    Err(PccElfError::new(
+        "E_PCC_RANGE_OUTSIDE_PF_X",
+        format!(
+            "leaf range [0x{vaddr_start:x}, 0x{vaddr_end:x}) does not lie inside any PF_X && !PF_W PT_LOAD segment"
+        ),
+    ))
+}
+
+
+/// Enforce the explicit static-PVH / no-relocation loader policy required for `--vaddr`:
+/// - ELF64 little-endian `EM_X86_64` with `e_type == ET_EXEC` (`E_PCC_LEAF_DYNAMIC_VADDR_FORBIDDEN`
+///   on `ET_DYN` / `ET_REL` / any non-`ET_EXEC` image)
+/// - Exact 56-byte program header stride `e_phentsize == 56` (`E_PCC_ELF_BAD_PHENTSIZE`),
+///   matching QEMU's fixed `sizeof(Elf64_Phdr)` stride (`include/hw/elf_ops.h.inc`) so Noble and
+///   the VMM never read different program headers
+/// - Zero `PT_DYNAMIC` (`2`) or `PT_INTERP` (`3`) program headers
+///   (`E_PCC_LEAF_DYNAMIC_VADDR_FORBIDDEN`)
+/// - On EVERY `PT_LOAD` segment (executable AND non-executable), `p_paddr == p_vaddr`
+///   (`E_PCC_LEAF_PADDR_VADDR_MISMATCH`), `p_paddr + p_memsz` does not overflow, and all
+///   `PT_LOAD` segments with `p_memsz > 0` are pairwise disjoint in guest physical address
+///   space `[p_paddr, p_paddr + p_memsz)` (`E_PCC_LEAF_PADDR_OVERLAP`)
+/// - When section headers are present (`e_shnum > 0` or extended `e_shoff != 0`), zero
+///   `SHT_RELA` (`4`), `SHT_REL` (`9`), `SHT_RELR` (`19`), or `SHT_DYNAMIC` (`6`) sections
+///   (`E_PCC_LEAF_RELOC_FORBIDDEN`); cleanly stripped static ELFs (`e_shnum == 0 && e_shoff == 0`)
+///   are allowed.
+pub fn enforce_static_pvh_vaddr_policy(elf_bytes: &[u8]) -> Result<(), PccElfError> {
+    if elf_bytes.len() < ELF64_EHDR_SIZE {
+        return Err(PccElfError::new(
+            "E_PCC_NOT_ELF64",
+            format!(
+                "file too small ({} bytes) to be an ELF64 image",
+                elf_bytes.len()
+            ),
+        ));
+    }
+    if elf_bytes[0..4] != ELF_MAGIC {
+        return Err(PccElfError::new("E_PCC_NOT_ELF64", "missing ELF magic bytes"));
+    }
+    if elf_bytes[4] != ELFCLASS64 {
+        return Err(PccElfError::new(
+            "E_PCC_NOT_ELF64",
+            format!(
+                "unsupported ELF class {} (expected ELFCLASS64=2)",
+                elf_bytes[4]
+            ),
+        ));
+    }
+    if elf_bytes[5] != ELFDATA2LSB {
+        return Err(PccElfError::new(
+            "E_PCC_NOT_ELF64",
+            format!(
+                "unsupported ELF endianness {} (expected ELFDATA2LSB=1)",
+                elf_bytes[5]
+            ),
+        ));
+    }
+    if elf_bytes[6] != EV_CURRENT {
+        return Err(PccElfError::new(
+            "E_PCC_NOT_ELF64",
+            format!("unsupported ELF ident version {} (expected 1)", elf_bytes[6]),
+        ));
+    }
+
+    let e_type = read_u16_le(elf_bytes, 16)
+        .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated e_type"))?;
+    let e_machine = read_u16_le(elf_bytes, 18)
+        .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated e_machine"))?;
+    let e_version = read_u32_le(elf_bytes, 20)
+        .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated e_version"))?;
+    let e_phoff = read_u64_le(elf_bytes, 32)
+        .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated e_phoff"))?;
+    let e_shoff = read_u64_le(elf_bytes, 40)
+        .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated e_shoff"))?;
+    let e_ehsize = read_u16_le(elf_bytes, 52)
+        .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated e_ehsize"))?;
+    let e_phentsize = read_u16_le(elf_bytes, 54)
+        .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated e_phentsize"))?;
+    let e_phnum = read_u16_le(elf_bytes, 56)
+        .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated e_phnum"))?;
+    let e_shentsize = read_u16_le(elf_bytes, 58)
+        .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated e_shentsize"))?;
+    let e_shnum = read_u16_le(elf_bytes, 60)
+        .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated e_shnum"))?;
+
+    if e_version != u32::from(EV_CURRENT) {
+        return Err(PccElfError::new(
+            "E_PCC_ELF_BAD_VERSION",
+            format!("unsupported ELF e_version {e_version} (expected EV_CURRENT=1)"),
+        ));
+    }
+    if e_machine != EM_X86_64 {
+        return Err(PccElfError::new(
+            "E_PCC_UNSUPPORTED_ARCH",
+            format!("unsupported ELF machine {e_machine} (expected EM_X86_64={EM_X86_64})"),
+        ));
+    }
+    if usize::from(e_ehsize) < ELF64_EHDR_SIZE {
+        return Err(PccElfError::new(
+            "E_PCC_NOT_ELF64",
+            format!("invalid e_ehsize {e_ehsize} (expected >= {ELF64_EHDR_SIZE})"),
+        ));
+    }
+    if e_type != ET_EXEC {
+        return Err(PccElfError::new(
+            "E_PCC_LEAF_DYNAMIC_VADDR_FORBIDDEN",
+            format!(
+                "--vaddr requires static ET_EXEC ELF64 (e_type={ET_EXEC}); got e_type={e_type} (ET_DYN/ET_REL are forbidden on --vaddr)"
+            ),
+        ));
+    }
+    if e_phoff == 0 || e_phnum == 0 {
+        return Err(PccElfError::new(
+            "E_PCC_LOADER_VIEW_MISMATCH",
+            "ELF64 image has no Program Header Table (e_phoff == 0 or e_phnum == 0)",
+        ));
+    }
+    if e_phnum == PN_XNUM {
+        return Err(PccElfError::new(
+            "E_PCC_LOADER_VIEW_MISMATCH",
+            "extended PN_XNUM program header count is unsupported in static PVH --vaddr mode",
+        ));
+    }
+    let phentsize = usize::from(e_phentsize);
+    if phentsize != ELF64_PHDR_SIZE {
+        return Err(PccElfError::new(
+            "E_PCC_ELF_BAD_PHENTSIZE",
+            format!("invalid e_phentsize {phentsize} (expected exact {ELF64_PHDR_SIZE})"),
+        ));
+    }
+    let phoff = usize::try_from(e_phoff)
+        .map_err(|_| PccElfError::new("E_PCC_NOT_ELF64", "e_phoff overflows usize"))?;
+    let phnum = usize::from(e_phnum);
+    let ph_table_end = phnum
+        .checked_mul(ELF64_PHDR_SIZE)
+        .and_then(|sz| phoff.checked_add(sz))
+        .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "program header table overflow"))?;
+    if ph_table_end > elf_bytes.len() {
+        return Err(PccElfError::new(
+            "E_PCC_NOT_ELF64",
+            format!(
+                "program header table exceeds file bounds ({ph_table_end} > {})",
+                elf_bytes.len()
+            ),
+        ));
+    }
+
+    let mut pt_load_entries: Vec<PtLoadEntry> = Vec::new();
+    for i in 0..phnum {
+        let base = phoff + i * ELF64_PHDR_SIZE;
+        let p_type = read_u32_le(elf_bytes, base)
+            .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated p_type"))?;
+        let p_flags = read_u32_le(elf_bytes, base + 4)
+            .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated p_flags"))?;
+        let p_offset = read_u64_le(elf_bytes, base + 8)
+            .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated p_offset"))?;
+        let p_vaddr = read_u64_le(elf_bytes, base + 16)
+            .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated p_vaddr"))?;
+        let p_paddr = read_u64_le(elf_bytes, base + 24)
+            .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated p_paddr"))?;
+        let p_filesz = read_u64_le(elf_bytes, base + 32)
+            .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated p_filesz"))?;
+        let p_memsz = read_u64_le(elf_bytes, base + 40)
+            .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated p_memsz"))?;
+        if matches!(p_type, PT_DYNAMIC | PT_INTERP) {
+            return Err(PccElfError::new(
+                "E_PCC_LEAF_DYNAMIC_VADDR_FORBIDDEN",
+                format!(
+                    "--vaddr forbids dynamic loader program header at index {i} (p_type={p_type}; PT_DYNAMIC/PT_INTERP rejected)"
+                ),
+            ));
+        }
+        if p_type == PT_LOAD {
+            pt_load_entries.push(PtLoadEntry {
+                p_flags,
+                p_offset,
+                p_vaddr,
+                p_paddr,
+                p_filesz,
+                p_memsz,
+            });
+        }
+    }
+
+    // Delegate static PVH `p_paddr == p_vaddr`, physical range no-overflow, and pairwise
+    // physical non-overlap directly to Verus-verified `noble_pcc_core`.
+    core_validate_pvh_physical_placement(&pt_load_entries).map_err(|err| match err {
+        ElfCoreError::PvhPaddrVaddrMismatch => PccElfError::new(
+            "E_PCC_LEAF_PADDR_VADDR_MISMATCH",
+            "static PVH --vaddr requires p_paddr == p_vaddr on every PT_LOAD segment",
+        ),
+        ElfCoreError::SegmentPaddrOverflow => PccElfError::new(
+            "E_PCC_LEAF_PADDR_OVERLAP",
+            "PT_LOAD segment physical range p_paddr + p_memsz overflows u64",
+        ),
+        ElfCoreError::PvhPhysicalOverlap => PccElfError::new(
+            "E_PCC_LEAF_PADDR_OVERLAP",
+            "PT_LOAD segments overlap in guest physical address space",
+        ),
+        other => PccElfError::new(
+            "E_PCC_LOADER_VIEW_MISMATCH",
+            format!("PT_LOAD PVH physical placement rejected: {other:?}"),
+        ),
+    })?;
+
+    if e_shnum > 0 || e_shoff != 0 {
+        if e_shoff == 0 {
+            return Err(PccElfError::new(
+                "E_PCC_NOT_ELF64",
+                "ELF64 header has e_shnum > 0 with e_shoff == 0",
+            ));
+        }
+        let shentsize = usize::from(e_shentsize);
+        if shentsize < ELF64_SHDR_MIN_SIZE {
+            return Err(PccElfError::new(
+                "E_PCC_NOT_ELF64",
+                format!("invalid e_shentsize {shentsize} (expected >= {ELF64_SHDR_MIN_SIZE})"),
+            ));
+        }
+        let shoff = usize::try_from(e_shoff)
+            .map_err(|_| PccElfError::new("E_PCC_NOT_ELF64", "e_shoff overflows usize"))?;
+        let shnum = if e_shnum > 0 {
+            usize::from(e_shnum)
+        } else {
+            let sh0_end = shoff
+                .checked_add(shentsize)
+                .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "shdr 0 overflow"))?;
+            if sh0_end > elf_bytes.len() {
+                return Err(PccElfError::new(
+                    "E_PCC_NOT_ELF64",
+                    "extended section header 0 exceeds file bounds",
+                ));
+            }
+            let ext_shnum = read_u64_le(elf_bytes, shoff + 32)
+                .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated shdr[0].sh_size"))?;
+            if ext_shnum == 0 {
+                return Err(PccElfError::new(
+                    "E_PCC_NOT_ELF64",
+                    "e_shoff != 0 with e_shnum == 0 and shdr[0].sh_size == 0",
+                ));
+            }
+            usize::try_from(ext_shnum)
+                .map_err(|_| PccElfError::new("E_PCC_NOT_ELF64", "extended shnum overflows usize"))?
+        };
+        let sh_table_end = shnum
+            .checked_mul(shentsize)
+            .and_then(|sz| shoff.checked_add(sz))
+            .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "section header table overflow"))?;
+        if sh_table_end > elf_bytes.len() {
+            return Err(PccElfError::new(
+                "E_PCC_NOT_ELF64",
+                format!(
+                    "section header table exceeds file bounds ({sh_table_end} > {})",
+                    elf_bytes.len()
+                ),
+            ));
+        }
+        for i in 0..shnum {
+            let base = shoff + i * shentsize;
+            let sh_type = read_u32_le(elf_bytes, base + 4)
+                .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated sh_type"))?;
+            if matches!(sh_type, SHT_RELA | SHT_DYNAMIC | SHT_REL | SHT_RELR) {
+                return Err(PccElfError::new(
+                    "E_PCC_LEAF_RELOC_FORBIDDEN",
+                    format!(
+                        "--vaddr forbids relocation/dynamic section at index {i} (sh_type={sh_type}; SHT_RELA/SHT_REL/SHT_RELR/SHT_DYNAMIC rejected)"
+                    ),
+                ));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Extract exact loader-view executable bytes at `[vaddr_start, vaddr_start + expected_len)`
+/// from a static PVH `ET_EXEC` ELF64, enforcing the full static-PVH policy (`ET_EXEC`, zero
+/// `PT_DYNAMIC`/`PT_INTERP`/relocation sections, `p_paddr == p_vaddr` and pairwise physical
+/// non-overlap across every `PT_LOAD` segment, `PF_X && !PF_W`, non-executable `PT_GNU_STACK`).
+pub fn extract_static_pvh_vaddr_bytes(
+    elf_bytes: &[u8],
+    vaddr_start: u64,
+    expected_len: usize,
+) -> Result<(u64, Vec<u8>), PccElfError> {
+    enforce_static_pvh_vaddr_policy(elf_bytes)?;
+    let loader_view = parse_elf64_loader_view(elf_bytes)?;
+    let (vaddr_end, slice) = slice_wx_clean_exec_vaddr(
+        elf_bytes,
+        &loader_view.exec_segments,
+        vaddr_start,
+        expected_len,
+    )?;
+    Ok((vaddr_end, slice.to_vec()))
+}
+
+
+
 
 const LEAF_OLEAN_BUILD_TIMEOUT_MS: u64 = 300_000;
 const DEFAULT_LEAF_INDEPENDENT_KERNEL_TIMEOUT_MS: u64 = 600_000;
 static LEAF_TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-#[cfg(test)]
-const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
-#[cfg(test)]
-const ELFCLASS64: u8 = 2;
-#[cfg(test)]
-const ELFDATA2LSB: u8 = 1;
-#[cfg(test)]
-const EV_CURRENT: u8 = 1;
-#[cfg(test)]
-const ET_EXEC: u16 = 2;
-#[cfg(test)]
-const EM_X86_64: u16 = 62;
-#[cfg(test)]
-const PT_LOAD: u32 = 1;
-#[cfg(test)]
-const PT_DYNAMIC: u32 = 2;
-#[cfg(test)]
-const PT_INTERP: u32 = 3;
-#[cfg(test)]
-const SHT_RELA: u32 = 4;
-#[cfg(test)]
-const SHT_DYNAMIC: u32 = 6;
-#[cfg(test)]
-const SHT_REL: u32 = 9;
-#[cfg(test)]
-const SHT_RELR: u32 = 19;
-#[cfg(test)]
-const ELF64_PHDR_SIZE: usize = 56;
-#[cfg(test)]
-const PF_X: u32 = 0x1;
-#[cfg(test)]
-const PF_W: u32 = 0x2;
 
 /// Target locator inside `--elf` for `verify-leaf-pcc`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1047,7 +1841,7 @@ pub fn build_leaf_lean_paths<'a>(out_olean: &'a Path, staged_base: &'a Path) -> 
 /// external `olean_dir`!
 pub fn stage_admitted_leaf_base_oleans_from_verified(
     leaf: LeafKernel,
-    verified_oleans: &BTreeMap<String, VerifiedOleanBytes>,
+    verified_oleans: &BTreeMap<String, LegacyOleanBytes>,
     staged_base_dir: &Path,
 ) -> Result<(), PccElfError> {
     stage_verified_oleans_into_dir(leaf.closure_modules(), verified_oleans, staged_base_dir, true)
@@ -1059,9 +1853,9 @@ fn authenticate_leaf_closure_oleans_from_sources(
     leaf: LeafKernel,
     expected_lean_binary_sha256: &str,
     trust: &LeanTrustOptions,
-) -> Result<(LeafBaseOleansManifest, BTreeMap<String, VerifiedOleanBytes>), PccElfError> {
+) -> Result<(LeafBaseOleansManifest, BTreeMap<String, LegacyOleanBytes>), PccElfError> {
     let manifest = load_and_verify_leaf_oleans_manifest(olean_dir, expected_lean_binary_sha256)?;
-    let mut verified_map: BTreeMap<String, VerifiedOleanBytes> = BTreeMap::new();
+    let mut verified_map: BTreeMap<String, LegacyOleanBytes> = BTreeMap::new();
     for &mod_name in leaf.closure_modules() {
         let src_bytes = closure_sources.get(mod_name).ok_or_else(|| {
             PccElfError::new(
@@ -1330,7 +2124,7 @@ fn write_leaf_oleans_manifest_atomic(
     })?;
     let manifest_path = olean_dir.join(LEAF_BASE_OLEANS_MANIFEST_FILENAME);
     let manifest_payload = format!("{manifest_json}\n");
-    let tmp_manifest = noble_pcc::pcc_store_world::write_unique_exclusive_tmp(
+    let tmp_manifest = crate::pcc_store_world_cli::write_unique_exclusive_tmp(
         olean_dir,
         LEAF_BASE_OLEANS_MANIFEST_FILENAME,
         manifest_payload.as_bytes(),
@@ -1359,7 +2153,7 @@ struct EnsureLeafOleansParams<'a> {
 
 fn ensure_leaf_closure_oleans(
     params: EnsureLeafOleansParams<'_>,
-) -> Result<(BTreeMap<String, VerifiedOleanBytes>, bool), PccElfError> {
+) -> Result<(BTreeMap<String, LegacyOleanBytes>, bool), PccElfError> {
     let EnsureLeafOleansParams {
         canon_proof_dir,
         closure_sources,
@@ -1489,7 +2283,7 @@ fn ensure_leaf_closure_oleans(
 
     let mut compiled_any = false;
     let mut snapshot_materialized = false;
-    let mut verified_map: BTreeMap<String, VerifiedOleanBytes> = BTreeMap::new();
+    let mut verified_map: BTreeMap<String, LegacyOleanBytes> = BTreeMap::new();
     for &mod_name in leaf.closure_modules() {
         let src_bytes = closure_sources.get(mod_name).ok_or_else(|| {
             PccElfError::new(

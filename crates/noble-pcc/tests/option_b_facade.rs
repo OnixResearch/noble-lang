@@ -29,6 +29,7 @@
 //!      (`E_RELEASE_OPTB_MANIFEST_MISMATCH`) and unpinned `X86_64StoreWorldSem` injection
 //!      (`E_OPTB_UNPINNED_BASE_DECL`).
 
+use std::fmt::Write as _;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -56,6 +57,14 @@ use noble_pcc::release::{
     PinnedToolchain, ReleaseChecker, ReleasePolicy, UntrustedReceipt, RELEASE_NANODA_STACK_BYTES,
     RELEASE_RECEIPT_SCHEMA, RELEASE_TRUST_MODEL,
 };
+use noble_ssa::nssa_call_ir::{CalleeRegistry, LoadWidth, ScalarBinOp};
+use noble_ssa::nssa_store_world_ir::{
+    parse_store_world_ssa, MemRegionClass, StoreWidth, StoreWorldEntryPre, StoreWorldSsaProgram,
+    StoreWorldStmt, WritableTableExtent,
+};
+
+const OPTB_BINDING_THM_PROG_EQ: &str = "optb_chacha20BlockProg_eq";
+const OPTB_BINDING_THM_NONVACUOUS: &str = "optb_chacha20_entry_pre_nonvacuous";
 
 const CHACHA20_ARTIFACT_BLAKE3_HEX: &str =
     "b04f52c48eb5bddd950d41f669854f601ebfeefd05a395250ad1876480fe8f4c";
@@ -318,7 +327,551 @@ fn render_binding_defs_lean(binding: &OptionBTargetBinding) -> String {
     )
 }
 
-fn chacha20_binding(candidate_ssa_blake3: [u8; 32]) -> OptionBTargetBinding {
+fn ast_const(name: &str) -> OptionBExprAst {
+    OptionBExprAst::Const(name.to_string())
+}
+
+fn ast_nat_lit(n: u64) -> OptionBExprAst {
+    let s = n.to_string();
+    OptionBExprAst::app_chain(
+        ast_const("OfNat.ofNat"),
+        vec![
+            ast_const("Nat"),
+            OptionBExprAst::NatVal(s.clone()),
+            OptionBExprAst::app(ast_const("instOfNatNat"), OptionBExprAst::NatVal(s)),
+        ],
+    )
+}
+
+fn ast_usize_lit(n: usize) -> OptionBExprAst {
+    ast_nat_lit(u64::try_from(n).expect("usize fits in u64"))
+}
+
+fn ast_bv64_lit(imm: u64) -> OptionBExprAst {
+    OptionBExprAst::app_chain(ast_const("BitVec.ofNat"), vec![ast_nat_lit(64), ast_nat_lit(imm)])
+}
+
+fn ast_bool(v: bool) -> OptionBExprAst {
+    ast_const(if v { "Bool.true" } else { "Bool.false" })
+}
+
+fn ast_list(elem_ty: OptionBExprAst, elems: Vec<OptionBExprAst>) -> OptionBExprAst {
+    let mut acc = OptionBExprAst::app(ast_const("List.nil"), elem_ty.clone());
+    for elem in elems.into_iter().rev() {
+        acc = OptionBExprAst::app_chain(ast_const("List.cons"), vec![elem_ty.clone(), elem, acc]);
+    }
+    acc
+}
+
+fn ast_prod_ty(a: OptionBExprAst, b: OptionBExprAst) -> OptionBExprAst {
+    OptionBExprAst::app_chain(ast_const("Prod"), vec![a, b])
+}
+
+fn ast_prod_mk(
+    a_ty: OptionBExprAst,
+    b_ty: OptionBExprAst,
+    a: OptionBExprAst,
+    b: OptionBExprAst,
+) -> OptionBExprAst {
+    OptionBExprAst::app_chain(ast_const("Prod.mk"), vec![a_ty, b_ty, a, b])
+}
+
+fn scalar_binop_lean_name(op: ScalarBinOp) -> &'static str {
+    match op {
+        ScalarBinOp::Add => "X86_64CallLinkSem.ScalarBinOp.add",
+        ScalarBinOp::Sub => "X86_64CallLinkSem.ScalarBinOp.sub",
+        ScalarBinOp::Mul => "X86_64CallLinkSem.ScalarBinOp.mul",
+        ScalarBinOp::Band => "X86_64CallLinkSem.ScalarBinOp.band",
+        ScalarBinOp::Bor => "X86_64CallLinkSem.ScalarBinOp.bor",
+        ScalarBinOp::Bxor => "X86_64CallLinkSem.ScalarBinOp.bxor",
+        ScalarBinOp::Shl => "X86_64CallLinkSem.ScalarBinOp.shl",
+        ScalarBinOp::Shr => "X86_64CallLinkSem.ScalarBinOp.shr",
+        ScalarBinOp::Eq => "X86_64CallLinkSem.ScalarBinOp.eq",
+        ScalarBinOp::Ne => "X86_64CallLinkSem.ScalarBinOp.ne",
+        ScalarBinOp::Ult => "X86_64CallLinkSem.ScalarBinOp.ult",
+        ScalarBinOp::Ule => "X86_64CallLinkSem.ScalarBinOp.ule",
+        ScalarBinOp::Slt => "X86_64CallLinkSem.ScalarBinOp.slt",
+        ScalarBinOp::Sle => "X86_64CallLinkSem.ScalarBinOp.sle",
+    }
+}
+
+fn mem_region_class_lean_name(rc: MemRegionClass) -> &'static str {
+    match rc {
+        MemRegionClass::Ram => "X86_64StoreWorldSem.MemRegionClass.ram",
+        MemRegionClass::MmioVolatile => "X86_64StoreWorldSem.MemRegionClass.mmioVolatile",
+    }
+}
+
+fn load_width_lean_name(w: LoadWidth) -> &'static str {
+    match w {
+        LoadWidth::U8 => "X86_64CallLinkSem.LoadWidth.u8",
+        LoadWidth::U16 => "X86_64CallLinkSem.LoadWidth.u16",
+        LoadWidth::U32 => "X86_64CallLinkSem.LoadWidth.u32",
+        LoadWidth::U64 => "X86_64CallLinkSem.LoadWidth.u64",
+    }
+}
+
+fn store_width_lean_name(w: StoreWidth) -> &'static str {
+    match w {
+        StoreWidth::U8 => "X86_64StoreWorldSem.StoreWidth.u8",
+        StoreWidth::U16 => "X86_64StoreWorldSem.StoreWidth.u16",
+        StoreWidth::U32 => "X86_64StoreWorldSem.StoreWidth.u32",
+        StoreWidth::U64 => "X86_64StoreWorldSem.StoreWidth.u64",
+    }
+}
+
+fn store_world_stmt_to_option_b_ast(stmt: &StoreWorldStmt) -> OptionBExprAst {
+    match stmt {
+        StoreWorldStmt::Nop => ast_const("X86_64StoreWorldSem.StoreWorldStmt.nop"),
+        StoreWorldStmt::SetConst { dst, imm } => OptionBExprAst::app_chain(
+            ast_const("X86_64StoreWorldSem.StoreWorldStmt.setConst"),
+            vec![ast_usize_lit(*dst), ast_bv64_lit(*imm)],
+        ),
+        StoreWorldStmt::Copy { dst, src } => OptionBExprAst::app_chain(
+            ast_const("X86_64StoreWorldSem.StoreWorldStmt.copy"),
+            vec![ast_usize_lit(*dst), ast_usize_lit(*src)],
+        ),
+        StoreWorldStmt::BinOp { op, dst, lhs, rhs } => OptionBExprAst::app_chain(
+            ast_const("X86_64StoreWorldSem.StoreWorldStmt.binOp"),
+            vec![
+                ast_const(scalar_binop_lean_name(*op)),
+                ast_usize_lit(*dst),
+                ast_usize_lit(*lhs),
+                ast_usize_lit(*rhs),
+            ],
+        ),
+        StoreWorldStmt::Load { rc, width, dst, base, idx } => OptionBExprAst::app_chain(
+            ast_const("X86_64StoreWorldSem.StoreWorldStmt.load"),
+            vec![
+                ast_const(mem_region_class_lean_name(*rc)),
+                ast_const(load_width_lean_name(*width)),
+                ast_usize_lit(*dst),
+                ast_usize_lit(*base),
+                ast_usize_lit(*idx),
+            ],
+        ),
+        StoreWorldStmt::LoadBE { rc, width, dst, base, idx } => OptionBExprAst::app_chain(
+            ast_const("X86_64StoreWorldSem.StoreWorldStmt.loadBE"),
+            vec![
+                ast_const(mem_region_class_lean_name(*rc)),
+                ast_const(load_width_lean_name(*width)),
+                ast_usize_lit(*dst),
+                ast_usize_lit(*base),
+                ast_usize_lit(*idx),
+            ],
+        ),
+        StoreWorldStmt::Store { rc, width, base, idx, val } => OptionBExprAst::app_chain(
+            ast_const("X86_64StoreWorldSem.StoreWorldStmt.store"),
+            vec![
+                ast_const(mem_region_class_lean_name(*rc)),
+                ast_const(store_width_lean_name(*width)),
+                ast_usize_lit(*base),
+                ast_usize_lit(*idx),
+                ast_usize_lit(*val),
+            ],
+        ),
+        StoreWorldStmt::StoreBE { rc, width, base, idx, val } => OptionBExprAst::app_chain(
+            ast_const("X86_64StoreWorldSem.StoreWorldStmt.storeBE"),
+            vec![
+                ast_const(mem_region_class_lean_name(*rc)),
+                ast_const(store_width_lean_name(*width)),
+                ast_usize_lit(*base),
+                ast_usize_lit(*idx),
+                ast_usize_lit(*val),
+            ],
+        ),
+        StoreWorldStmt::Call { dst, callee_idx, callee_hash, args } => OptionBExprAst::app_chain(
+            ast_const("X86_64StoreWorldSem.StoreWorldStmt.call"),
+            vec![
+                ast_usize_lit(*dst),
+                ast_usize_lit(*callee_idx),
+                OptionBExprAst::StrVal(callee_hash.as_str().to_string()),
+                ast_list(ast_const("Nat"), args.iter().map(|&a| ast_usize_lit(a)).collect()),
+            ],
+        ),
+        StoreWorldStmt::CallSW { dst, callee_idx, callee_hash, args } => OptionBExprAst::app_chain(
+            ast_const("X86_64StoreWorldSem.StoreWorldStmt.callSW"),
+            vec![
+                ast_usize_lit(*dst),
+                ast_usize_lit(*callee_idx),
+                OptionBExprAst::StrVal(callee_hash.as_str().to_string()),
+                ast_list(ast_const("Nat"), args.iter().map(|&a| ast_usize_lit(a)).collect()),
+            ],
+        ),
+        StoreWorldStmt::IfNz { cond, then_body, else_body } => OptionBExprAst::app_chain(
+            ast_const("X86_64StoreWorldSem.StoreWorldStmt.ifNz"),
+            vec![
+                ast_usize_lit(*cond),
+                store_world_stmt_to_option_b_ast(then_body),
+                store_world_stmt_to_option_b_ast(else_body),
+            ],
+        ),
+        StoreWorldStmt::ForLoop { count_slot, iter_slot, body } => OptionBExprAst::app_chain(
+            ast_const("X86_64StoreWorldSem.StoreWorldStmt.forLoop"),
+            vec![
+                ast_usize_lit(*count_slot),
+                ast_usize_lit(*iter_slot),
+                store_world_stmt_to_option_b_ast(body),
+            ],
+        ),
+        StoreWorldStmt::Pair(s1, s2) => OptionBExprAst::app_chain(
+            ast_const("X86_64StoreWorldSem.StoreWorldStmt.pair"),
+            vec![
+                store_world_stmt_to_option_b_ast(s1),
+                store_world_stmt_to_option_b_ast(s2),
+            ],
+        ),
+    }
+}
+
+fn store_world_prog_to_option_b_ast(parsed: &StoreWorldSsaProgram) -> OptionBExprAst {
+    OptionBExprAst::app_chain(
+        ast_const("X86_64StoreWorldSem.StoreWorldProg.mk"),
+        vec![
+            ast_usize_lit(parsed.num_slots()),
+            ast_usize_lit(parsed.frame_bytes()),
+            store_world_stmt_to_option_b_ast(parsed.body()),
+            ast_usize_lit(parsed.ret_slot()),
+            ast_bool(true),
+        ],
+    )
+}
+
+fn store_world_entry_pre_to_option_b_ast(pre: &StoreWorldEntryPre) -> OptionBExprAst {
+    let StoreWorldEntryPre {
+        readable_const,
+        writable_const,
+        readable_slices,
+        writable_tables,
+        arg_bounds,
+        has_world_token,
+    } = pre;
+    let nat = ast_const("Nat");
+    let nat_pair_ty = ast_prod_ty(nat.clone(), nat.clone());
+    let nat_triple_ty = ast_prod_ty(nat.clone(), nat_pair_ty.clone());
+    let mk_pairs = |xs: &[(usize, u64)]| {
+        ast_list(
+            nat_pair_ty.clone(),
+            xs.iter()
+                .map(|&(a, b)| ast_prod_mk(nat.clone(), nat.clone(), ast_usize_lit(a), ast_nat_lit(b)))
+                .collect(),
+        )
+    };
+    let readable_slices_ast = ast_list(
+        nat_triple_ty.clone(),
+        readable_slices
+            .iter()
+            .map(|&(p, l, m)| {
+                ast_prod_mk(
+                    nat.clone(),
+                    nat_pair_ty.clone(),
+                    ast_usize_lit(p),
+                    ast_prod_mk(nat.clone(), nat.clone(), ast_usize_lit(l), ast_nat_lit(m)),
+                )
+            })
+            .collect(),
+    );
+    let writable_tables_ast = ast_list(
+        ast_const("X86_64CallLinkSem.TableExtentSpec"),
+        writable_tables
+            .iter()
+            .map(|tbl| {
+                let WritableTableExtent { ptr_arg, cap_arg, elem_stride: _, max_cap } = tbl;
+                let stride_shift = tbl.stride_shift().expect("valid writable_table stride");
+                let none_nat = OptionBExprAst::app(ast_const("Option.none"), nat.clone());
+                OptionBExprAst::app_chain(
+                    ast_const("X86_64CallLinkSem.TableExtentSpec.mk"),
+                    vec![
+                        ast_usize_lit(*ptr_arg),
+                        ast_usize_lit(*cap_arg),
+                        ast_usize_lit(stride_shift),
+                        ast_nat_lit(*max_cap),
+                        none_nat.clone(),
+                        none_nat,
+                    ],
+                )
+            })
+            .collect(),
+    );
+    let arg_bounds_ast = ast_list(
+        nat_triple_ty,
+        arg_bounds
+            .iter()
+            .map(|&(a, lo, hi)| {
+                ast_prod_mk(
+                    nat.clone(),
+                    nat_pair_ty.clone(),
+                    ast_usize_lit(a),
+                    ast_prod_mk(nat.clone(), nat.clone(), ast_nat_lit(lo), ast_nat_lit(hi)),
+                )
+            })
+            .collect(),
+    );
+    OptionBExprAst::app_chain(
+        ast_const("X86_64StoreWorldSem.StoreWorldEntryPre.mk"),
+        vec![
+            mk_pairs(readable_const),
+            mk_pairs(writable_const),
+            readable_slices_ast,
+            writable_tables_ast,
+            arg_bounds_ast,
+            ast_bool(*has_world_token),
+        ],
+    )
+}
+
+fn render_store_world_stmt_lean(stmt: &StoreWorldStmt, out: &mut String) {
+    match stmt {
+        StoreWorldStmt::Nop => out.push_str("X86_64StoreWorldSem.StoreWorldStmt.nop"),
+        StoreWorldStmt::SetConst { dst, imm } => {
+            let _ = write!(
+                out,
+                "(X86_64StoreWorldSem.StoreWorldStmt.setConst {dst} (BitVec.ofNat 64 {imm}))"
+            );
+        }
+        StoreWorldStmt::Copy { dst, src } => {
+            let _ = write!(out, "(X86_64StoreWorldSem.StoreWorldStmt.copy {dst} {src})");
+        }
+        StoreWorldStmt::BinOp { op, dst, lhs, rhs } => {
+            let _ = write!(
+                out,
+                "(X86_64StoreWorldSem.StoreWorldStmt.binOp {} {dst} {lhs} {rhs})",
+                scalar_binop_lean_name(*op)
+            );
+        }
+        StoreWorldStmt::Load { rc, width, dst, base, idx } => {
+            let _ = write!(
+                out,
+                "(X86_64StoreWorldSem.StoreWorldStmt.load {} {} {dst} {base} {idx})",
+                mem_region_class_lean_name(*rc),
+                load_width_lean_name(*width)
+            );
+        }
+        StoreWorldStmt::LoadBE { rc, width, dst, base, idx } => {
+            let _ = write!(
+                out,
+                "(X86_64StoreWorldSem.StoreWorldStmt.loadBE {} {} {dst} {base} {idx})",
+                mem_region_class_lean_name(*rc),
+                load_width_lean_name(*width)
+            );
+        }
+        StoreWorldStmt::Store { rc, width, base, idx, val } => {
+            let _ = write!(
+                out,
+                "(X86_64StoreWorldSem.StoreWorldStmt.store {} {} {base} {idx} {val})",
+                mem_region_class_lean_name(*rc),
+                store_width_lean_name(*width)
+            );
+        }
+        StoreWorldStmt::StoreBE { rc, width, base, idx, val } => {
+            let _ = write!(
+                out,
+                "(X86_64StoreWorldSem.StoreWorldStmt.storeBE {} {} {base} {idx} {val})",
+                mem_region_class_lean_name(*rc),
+                store_width_lean_name(*width)
+            );
+        }
+        StoreWorldStmt::Call { dst, callee_idx, callee_hash, args } => {
+            let _ = write!(
+                out,
+                "(X86_64StoreWorldSem.StoreWorldStmt.call {dst} {callee_idx} \"{}\" [",
+                callee_hash.as_str()
+            );
+            for (i, a) in args.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                let _ = write!(out, "{a}");
+            }
+            out.push_str("])");
+        }
+        StoreWorldStmt::CallSW { dst, callee_idx, callee_hash, args } => {
+            let _ = write!(
+                out,
+                "(X86_64StoreWorldSem.StoreWorldStmt.callSW {dst} {callee_idx} \"{}\" [",
+                callee_hash.as_str()
+            );
+            for (i, a) in args.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                let _ = write!(out, "{a}");
+            }
+            out.push_str("])");
+        }
+        StoreWorldStmt::IfNz { cond, then_body, else_body } => {
+            let _ = write!(out, "(X86_64StoreWorldSem.StoreWorldStmt.ifNz {cond} ");
+            render_store_world_stmt_lean(then_body, out);
+            out.push(' ');
+            render_store_world_stmt_lean(else_body, out);
+            out.push(')');
+        }
+        StoreWorldStmt::ForLoop { count_slot, iter_slot, body } => {
+            let _ = write!(
+                out,
+                "(X86_64StoreWorldSem.StoreWorldStmt.forLoop {count_slot} {iter_slot} "
+            );
+            render_store_world_stmt_lean(body, out);
+            out.push(')');
+        }
+        StoreWorldStmt::Pair(s1, s2) => {
+            out.push_str("(X86_64StoreWorldSem.StoreWorldStmt.pair ");
+            render_store_world_stmt_lean(s1, out);
+            out.push(' ');
+            render_store_world_stmt_lean(s2, out);
+            out.push(')');
+        }
+    }
+}
+
+fn render_chacha20_prog_eq_theorem_lean(parsed: &StoreWorldSsaProgram) -> String {
+    let mut prog_str = String::with_capacity(8192);
+    let _ = write!(
+        prog_str,
+        "(X86_64StoreWorldSem.StoreWorldProg.mk {} {} ",
+        parsed.num_slots(),
+        parsed.frame_bytes()
+    );
+    render_store_world_stmt_lean(parsed.body(), &mut prog_str);
+    let _ = write!(prog_str, " {} true)", parsed.ret_slot());
+    format!(
+        "theorem {OPTB_BINDING_THM_PROG_EQ} :\n  \
+         NobleRfc8439LoopByteProof.chacha20BlockProg = {prog_str} := rfl\n"
+    )
+}
+
+fn expected_chacha20_prog_eq_ast(parsed: &StoreWorldSsaProgram) -> OptionBExprAst {
+    OptionBExprAst::app_chain(
+        ast_const("Eq"),
+        vec![
+            ast_const("X86_64StoreWorldSem.StoreWorldProg"),
+            ast_const("NobleRfc8439LoopByteProof.chacha20BlockProg"),
+            store_world_prog_to_option_b_ast(parsed),
+        ],
+    )
+}
+
+fn expected_chacha20_nonvacuous_ast() -> OptionBExprAst {
+    let app = OptionBExprAst::app_chain;
+    let init_rsp0 = app(
+        ast_const("X86_64MemSem.MemAbiInitState.rsp0"),
+        vec![OptionBExprAst::BVar(1)],
+    );
+    let init_readable = app(
+        ast_const("X86_64MemSem.MemAbiInitState.readable"),
+        vec![OptionBExprAst::BVar(1)],
+    );
+    let halign = app(
+        ast_const("Eq"),
+        vec![
+            ast_const("Nat"),
+            app(
+                ast_const("HMod.hMod"),
+                vec![
+                    ast_const("Nat"),
+                    ast_const("Nat"),
+                    ast_const("Nat"),
+                    app(ast_const("instHMod"), vec![ast_const("Nat"), ast_const("Nat.instMod")]),
+                    app(ast_const("BitVec.toNat"), vec![ast_nat_lit(64), init_rsp0.clone()]),
+                    ast_nat_lit(16),
+                ],
+            ),
+            ast_nat_lit(8),
+        ],
+    );
+    let hdisj = app(
+        ast_const("X86_64CallLinkSem.StackMemDisjoint"),
+        vec![init_rsp0, ast_nat_lit(CHACHA20_MAX_STACK_BYTES), init_readable, OptionBExprAst::BVar(0)],
+    );
+    let hpre = app(
+        ast_const("X86_64StoreWorldSem.SWEntryPreSat"),
+        vec![
+            ast_const("NobleRfc8439LoopByteProof.chacha20BlockEntryPre"),
+            OptionBExprAst::BVar(1),
+            OptionBExprAst::BVar(0),
+        ],
+    );
+    let body = app(ast_const("And"), vec![halign, app(ast_const("And"), vec![hdisj, hpre])]);
+    let list_mr = app(ast_const("List"), vec![ast_const("NobleMemSem.MemRange")]);
+    let inner_exists = app(
+        ast_const("Exists"),
+        vec![
+            list_mr.clone(),
+            OptionBExprAst::Lam {
+                ty: Box::new(list_mr),
+                body: Box::new(body),
+            },
+        ],
+    );
+    app(
+        ast_const("Exists"),
+        vec![
+            ast_const("X86_64MemSem.MemAbiInitState"),
+            OptionBExprAst::Lam {
+                ty: Box::new(ast_const("X86_64MemSem.MemAbiInitState")),
+                body: Box::new(inner_exists),
+            },
+        ],
+    )
+}
+
+fn render_chacha20_nonvacuous_theorem_lean() -> String {
+    format!(
+        r#"
+theorem {OPTB_BINDING_THM_NONVACUOUS} :
+    ∃ (init : X86_64MemSem.MemAbiInitState) (writable : List NobleMemSem.MemRange),
+      init.rsp0.toNat % 16 = 8 ∧
+      X86_64CallLinkSem.StackMemDisjoint init.rsp0 {CHACHA20_MAX_STACK_BYTES} init.readable writable ∧
+      X86_64StoreWorldSem.SWEntryPreSat NobleRfc8439LoopByteProof.chacha20BlockEntryPre init writable := by
+  let r0 : NobleMemSem.MemRange := (0x10000#64, 256#64)
+  let r1 : NobleMemSem.MemRange := (0x20000#64, 2048#64)
+  let rs : List NobleMemSem.MemRange := [r0, r1]
+  let init : X86_64MemSem.MemAbiInitState :=
+    {{ rdi := 0x10000#64, rsi := 0x20000#64, rdx := 0#64, rcx := 0#64,
+       rax0 := 0#64, r8_0 := 0#64, r9_0 := 0#64, r10_0 := 0#64, r11_0 := 0#64,
+       rbx0 := 0#64, rbp0 := 0#64, r12_0 := 0#64, r13_0 := 0#64, r14_0 := 0#64, r15_0 := 0#64,
+       rsp0 := 0x80008#64, retAddr := 0#64,
+       zf0 := false, sf0 := false, of0 := false, cf0 := false,
+       mem0 := fun _ => 0, readable := rs }}
+  refine ⟨init, rs, by decide, ?_, ?_⟩
+  · refine ⟨by decide, by decide, by decide, ?_, ?_⟩
+    · intro r hr
+      simp only [init, rs, List.mem_cons, List.not_mem_nil, or_false] at hr
+      rcases hr with rfl | rfl
+      · exact ⟨by decide, by decide⟩
+      · exact ⟨by decide, by decide⟩
+    · intro r hr
+      simp only [rs, List.mem_cons, List.not_mem_nil, or_false] at hr
+      rcases hr with rfl | rfl
+      · exact ⟨by decide, by decide⟩
+      · exact ⟨by decide, by decide⟩
+  · refine ⟨?_, ?_, ?_, ?_, ?_⟩
+    · intro p hp; cases hp
+    · intro p hp
+      simp only [NobleRfc8439LoopByteProof.chacha20BlockEntryPre, List.mem_cons, List.not_mem_nil, or_false] at hp
+      rcases hp with rfl | rfl
+      · exact ⟨by decide, ⟨by decide, Or.inr (by decide)⟩, ⟨by decide, Or.inr (by decide)⟩⟩
+      · exact ⟨by decide, ⟨by decide, Or.inr (by decide)⟩, ⟨by decide, Or.inr (by decide)⟩⟩
+    · intro s hs; cases hs
+    · intro t ht; cases ht
+    · intro b hb; cases hb
+"#
+    )
+}
+
+fn load_parsed_chacha20_ssa() -> (StoreWorldSsaProgram, [u8; 32]) {
+    let ssa_src = fs::read_to_string(repo_root().join("kernels/crypto/chacha20_block.nssa"))
+        .expect("read chacha20_block.nssa");
+    let candidate_ssa_blake3 = *blake3::hash(ssa_src.as_bytes()).as_bytes();
+    let parsed = parse_store_world_ssa(&ssa_src, &CalleeRegistry::with_builtin_proved_kernels())
+        .expect("parse chacha20_block.nssa");
+    (parsed, candidate_ssa_blake3)
+}
+
+fn chacha20_binding(
+    parsed: &StoreWorldSsaProgram,
+    candidate_ssa_blake3: [u8; 32],
+) -> OptionBTargetBinding {
     let artifact_blake3 = decode_hex32(CHACHA20_ARTIFACT_BLAKE3_HEX);
     OptionBTargetBinding {
         spec_id: *blake3::hash(b"noble-spec/v1:rfc8439-chacha20-block").as_bytes(),
@@ -328,14 +881,34 @@ fn chacha20_binding(candidate_ssa_blake3: [u8; 32]) -> OptionBTargetBinding {
         candidate_ssa_blake3,
         artifact_blake3,
         theorem_name: "NobleRfc8439LoopByteProof.sw_store_world_pcc_sound".to_string(),
-        expected_defs: vec![OptionBExpectedDef {
-            name: "NobleRfc8439LoopByteProof.chacha20BlockChunks".to_string(),
-            expected: OptionBExpectedDefValue::ByteListMatchingBlake3 {
-                is_chunked_list: true,
-                expected_blake3: artifact_blake3,
-                expected_len: CHACHA20_ARTIFACT_LEN,
+        expected_defs: vec![
+            OptionBExpectedDef {
+                name: "NobleRfc8439LoopByteProof.chacha20BlockChunks".to_string(),
+                expected: OptionBExpectedDefValue::ByteListMatchingBlake3 {
+                    is_chunked_list: true,
+                    expected_blake3: artifact_blake3,
+                    expected_len: CHACHA20_ARTIFACT_LEN,
+                },
             },
-        }],
+            OptionBExpectedDef {
+                name: OPTB_BINDING_THM_PROG_EQ.to_string(),
+                expected: OptionBExpectedDefValue::CompanionTheoremAst(
+                    expected_chacha20_prog_eq_ast(parsed),
+                ),
+            },
+            OptionBExpectedDef {
+                name: "NobleRfc8439LoopByteProof.chacha20BlockEntryPre".to_string(),
+                expected: OptionBExpectedDefValue::ExactDefValueAst(
+                    store_world_entry_pre_to_option_b_ast(parsed.entry_pre()),
+                ),
+            },
+            OptionBExpectedDef {
+                name: OPTB_BINDING_THM_NONVACUOUS.to_string(),
+                expected: OptionBExpectedDefValue::CompanionTheoremAst(
+                    expected_chacha20_nonvacuous_ast(),
+                ),
+            },
+        ],
     }
 }
 
@@ -585,7 +1158,8 @@ fn facade_rejects_wrong_pubkey_tampered_manifest_forged_export_and_unpinned_base
     .expect("verify pinned Lean 4.35 toolchain");
     let checker = ReleaseChecker::new(toolchain.clone(), 60_000, None);
     let pinned_base = OptionBPinnedBaseClosure::compiled_in_store_world();
-    let binding = chacha20_binding([0x44u8; 32]);
+    let (parsed_ssa, candidate_ssa_blake3) = load_parsed_chacha20_ssa();
+    let binding = chacha20_binding(&parsed_ssa, candidate_ssa_blake3);
     let expected_ast = expected_chacha20_sw_pcc_sound_ast();
 
     let signer_good = TestLmsSigner::from_seed([0xA1u8; 16], [0xB2u8; 32]);
@@ -773,10 +1347,8 @@ fn live_option_b_facade_certifies_and_revalidates_receipt() {
         );
     }
 
-    let ssa_bytes =
-        fs::read(root.join("kernels/crypto/chacha20_block.nssa")).expect("read chacha20_block.nssa");
-    let candidate_ssa_blake3 = *blake3::hash(&ssa_bytes).as_bytes();
-    let binding = chacha20_binding(candidate_ssa_blake3);
+    let (parsed_ssa, candidate_ssa_blake3) = load_parsed_chacha20_ssa();
+    let binding = chacha20_binding(&parsed_ssa, candidate_ssa_blake3);
     let expected_ast = expected_chacha20_sw_pcc_sound_ast();
     let pinned_base = OptionBPinnedBaseClosure::compiled_in_store_world();
 
@@ -784,10 +1356,15 @@ fn live_option_b_facade_certifies_and_revalidates_receipt() {
         .expect("read NobleRfc8439LoopByteProof.lean");
     proof_src.push('\n');
     proof_src.push_str(&render_binding_defs_lean(&binding));
+    proof_src.push_str(&render_chacha20_prog_eq_theorem_lean(&parsed_ssa));
+    proof_src.push_str(&render_chacha20_nonvacuous_theorem_lean());
 
     let roots = [
         binding.theorem_name.as_str(),
         "NobleRfc8439LoopByteProof.chacha20BlockChunks",
+        OPTB_BINDING_THM_PROG_EQ,
+        "NobleRfc8439LoopByteProof.chacha20BlockEntryPre",
+        OPTB_BINDING_THM_NONVACUOUS,
         OPTB_BINDING_DEF_SPEC_ID,
         OPTB_BINDING_DEF_CONTRACT_ID,
         OPTB_BINDING_DEF_ABI_ID,

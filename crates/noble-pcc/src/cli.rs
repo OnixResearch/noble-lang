@@ -20,11 +20,8 @@ use crate::release::receipt::{
     verify_lms_signed_release_receipt, ReleasePolicy, UntrustedLmsSignedReceiptEnvelope,
 };
 use crate::pcc_leaf::parse_vaddr_dec_or_hex;
+use crate::pcc_store_world::DEFAULT_STORE_WORLD_INDEPENDENT_KERNEL_TIMEOUT_MS;
 use crate::refinement_store::parse_u64_dec_or_hex;
-use crate::pcc_store_world::{
-    run_certify_sw_base, validate_builtin_sw_manifest_write_gate, CertifySwBaseArgs,
-    DEFAULT_STORE_WORLD_INDEPENDENT_KERNEL_TIMEOUT_MS,
-};
 use crate::pcc_report::{
     parse_require_kernel_spec, run_check_claim_registry, run_verify_release_profile,
     run_verify_static_pvh_entry, CheckClaimRegistryArgs, ReleaseProfile, VerifyReleaseProfileArgs,
@@ -653,51 +650,6 @@ pub fn run_verify_lms_envelope(
     }
 }
 
-/// Strictly parse `certify-sw-base` arguments (`--cache-dir <DIR>` required).
-pub fn parse_certify_sw_base_args(rest: &[String]) -> Result<CertifySwBaseArgs, PccElfError> {
-    let cache_dir = PathBuf::from(cli_arg_val_checked(rest, "--cache-dir")?.ok_or_else(|| {
-        PccElfError::new(
-            "E_USAGE",
-            "certify-sw-base requires --cache-dir <DIR> [--proof-dir <DIR>] [--lean-bin <PATH>] [--timeout-ms <MS>]",
-        )
-    })?);
-    let proof_dir = PathBuf::from(
-        cli_arg_val_checked(rest, "--proof-dir")?.unwrap_or_else(|| DEFAULT_PROOF_DIR.to_string()),
-    );
-    let lean_bin = PathBuf::from(
-        cli_arg_val_checked(rest, "--lean-bin")?.unwrap_or_else(|| DEFAULT_LEAN_BIN.to_string()),
-    );
-    let timeout_ms = parse_opt_u64_checked(rest, "--timeout-ms")?
-        .unwrap_or(DEFAULT_STORE_WORLD_INDEPENDENT_KERNEL_TIMEOUT_MS);
-    let trust = parse_lean_trust_options(rest)?;
-    Ok(CertifySwBaseArgs {
-        cache_dir,
-        proof_dir,
-        lean_bin,
-        timeout_ms,
-        trust,
-    })
-}
-
-/// Strictly parse paired `--write-builtin-manifest <PATH>` and
-/// `--expected-builtin-sw-manifest-blake3 <HEX|absent>` flags for `verify-store-world-pcc`
-/// (`R35 P1-1`), failing closed with `E_PCC_BUILTIN_MANIFEST_PIN_REQUIRED` if unpaired or
-/// `E_PCC_BUILTIN_MANIFEST_PIN_MISMATCH` if malformed.
-pub fn parse_builtin_sw_manifest_write_flags(
-    rest: &[String],
-) -> Result<(Option<PathBuf>, Option<String>), PccElfError> {
-    let write_builtin_manifest =
-        cli_arg_val_checked(rest, "--write-builtin-manifest")?.map(PathBuf::from);
-    let expected_builtin_sw_manifest_blake3 =
-        cli_arg_val_checked(rest, "--expected-builtin-sw-manifest-blake3")?;
-    let _ = validate_builtin_sw_manifest_write_gate(
-        write_builtin_manifest.as_deref(),
-        expected_builtin_sw_manifest_blake3.as_deref(),
-    )?;
-    Ok((write_builtin_manifest, expected_builtin_sw_manifest_blake3))
-}
-
-
 fn cli_exit_json(
     status: &str,
     bool_keys: &[&str],
@@ -755,15 +707,18 @@ pub fn try_dispatch_pcc_cli(args: &[String]) -> bool {
             std::process::exit(2);
         }
         "certify-sw-base" => {
-            let cargs = parse_certify_sw_base_args(rest).unwrap_or_else(|err| {
-                let st = if err.code == "E_USAGE" { "error" } else { "rejected" };
-                cli_exit_json(st, &["certified"], &[], &err, false, false, 2)
-            });
-            match run_certify_sw_base(&cargs) {
-                Ok(cert) => cli_print_ok(&cert),
-                Err(err) => cli_exit_json("rejected", &["certified"], &[], &err, true, true, 1),
-            }
-            true
+            cli_exit_json(
+                "error",
+                &["certified"],
+                &[],
+                &PccElfError::new(
+                    "E_USAGE",
+                    "legacy `certify-sw-base` CLI lives in `noble-pcc-legacy certify-sw-base`",
+                ),
+                false,
+                false,
+                2,
+            );
         }
         "verify-leaf-pcc" => {
             cli_exit_json(
@@ -845,79 +800,6 @@ mod tests {
         slice.iter().map(|s| (*s).to_string()).collect()
     }
 
-
-    #[test]
-    fn r35_p1_1_and_p1_2_cli_manifest_flags_fail_closed_when_unpaired() {
-        let to_args = |items: &[&str]| -> Vec<String> {
-            items.iter().map(|s| (*s).to_string()).collect()
-        };
-        let _pin_hex = blake3::hash(b"r35:cli:pin").to_hex().to_string();
-
-        // P1-1: verify-store-world-pcc `--write-builtin-manifest` + `--expected-builtin-sw-manifest-blake3`
-        assert_eq!(
-            parse_builtin_sw_manifest_write_flags(&to_args(&[
-                "--write-builtin-manifest",
-                "/tmp/bsw.json",
-            ]))
-            .expect_err("unpaired --write-builtin-manifest must fail")
-            .code,
-            "E_PCC_BUILTIN_MANIFEST_PIN_REQUIRED"
-        );
-        assert_eq!(
-            parse_builtin_sw_manifest_write_flags(&to_args(&[
-                "--expected-builtin-sw-manifest-blake3",
-                "absent",
-            ]))
-            .expect_err("unpaired --expected-builtin-sw-manifest-blake3 must fail")
-            .code,
-            "E_PCC_BUILTIN_MANIFEST_PIN_REQUIRED"
-        );
-        let (p_bsw, pin_bsw) = parse_builtin_sw_manifest_write_flags(&to_args(&[
-            "--write-builtin-manifest",
-            "/tmp/bsw.json",
-            "--expected-builtin-sw-manifest-blake3",
-            "absent",
-        ]))
-        .expect("paired builtin manifest write flags parse");
-        assert_eq!(p_bsw, Some(PathBuf::from("/tmp/bsw.json")));
-        assert_eq!(pin_bsw.as_deref(), Some("absent"));
-    }
-
-
-    #[test]
-    fn r3_certify_sw_base_cli_parses_and_fails_closed() {
-        let missing = parse_certify_sw_base_args(&to_args(&[]))
-            .expect_err("certify-sw-base without --cache-dir must fail closed");
-        assert_eq!(missing.code, "E_USAGE");
-
-        let dup = parse_certify_sw_base_args(&to_args(&[
-            "--cache-dir",
-            "/tmp/a",
-            "--cache-dir",
-            "/tmp/b",
-        ]))
-        .expect_err("duplicate --cache-dir must fail closed");
-        assert_eq!(dup.code, "E_USAGE");
-
-        let bad_timeout = parse_certify_sw_base_args(&to_args(&[
-            "--cache-dir",
-            "/tmp/a",
-            "--timeout-ms",
-            "nope",
-        ]))
-        .expect_err("non-numeric --timeout-ms must fail closed");
-        assert_eq!(bad_timeout.code, "E_USAGE");
-
-        let ok = parse_certify_sw_base_args(&to_args(&[
-            "--cache-dir",
-            "/tmp/sw-base-cache",
-            "--timeout-ms",
-            "450000",
-        ]))
-        .expect("valid certify-sw-base args must parse");
-        assert_eq!(ok.cache_dir, PathBuf::from("/tmp/sw-base-cache"));
-        assert_eq!(ok.timeout_ms, 450_000);
-    }
 
     #[test]
     fn p3_verify_static_pvh_entry_and_check_claim_registry_cli_parsers() {

@@ -30,9 +30,7 @@ use noble_ssa::nssa_store_world_ir::{
 };
 use noble_ssa::pcc_ssa::{hash_pcc_ssa_source, hash_pcc_text_bytes, PccElfError};
 
-use noble_pcc::pcc_elf::{
-    extract_elf_dynamic_symbol_text_loader_view_only, read_u16_le, read_u32_le, read_u64_le, MAX_PCC_LINKED_TEXT_BYTES, MAX_PCC_TEXT_BYTES, PINNED_LEANCHECKER_PARANOID_435_SHA256, PINNED_LEANEXPORT_435_SHA256, PINNED_LEAN_435_BINARY_SHA256, PINNED_NANODA_435_SHA256,
-};
+use noble_pcc::pcc_elf::{extract_elf_dynamic_symbol_text_loader_view_only, read_u16_le, read_u32_le, read_u64_le, MAX_PCC_LINKED_TEXT_BYTES, MAX_PCC_TEXT_BYTES, PINNED_LEANCHECKER_PARANOID_435_SHA256, PINNED_LEANEXPORT_435_SHA256, PINNED_LEAN_435_BINARY_SHA256, PINNED_NANODA_435_SHA256};
 use crate::pcc_elf_btv::{
     compute_proof_cache_key, VerifyElfPccReceipt, PCC_PROOF_SCHEMA,
 };
@@ -59,20 +57,439 @@ use crate::pcc_mem::{
     PINNED_BOUNDED_MEM_SEMANTICS_BLAKE3,
 };
 pub use noble_pcc::pcc_report::{
-    parse_elf64_loader_view, validate_non_placeholder_digest, ExecSegmentRange, LoaderViewElf, VaddrRange, MAX_ELF_LOADER_HASH_BYTES, PCC_IMAGE_ID_DOMAIN, PINNED_RESP_INDEX_AVX512_SEMANTICS_BLAKE3, REQUIRED_NANODA_STACK_BYTES,
+    validate_non_placeholder_digest, MAX_ELF_LOADER_HASH_BYTES, PCC_IMAGE_ID_DOMAIN, PINNED_RESP_INDEX_AVX512_SEMANTICS_BLAKE3, REQUIRED_NANODA_STACK_BYTES,
 };
-use noble_pcc::pcc_store_world::{
-    collect_verified_store_world_builtin_call_sites,
-    collect_verified_store_world_ssa_call_sites, render_store_world_pcc_lean_module,
-    validate_builtin_store_world_entry, CodeBodySubrange, StoreWorldExtractionMode,
-    StoreWorldProgram, VerifiedStoreWorldCalleeInfo, VerifyStoreWorldPccReceipt,
-    PCC_STORE_WORLD_RECEIPT_SCHEMA, PCC_STORE_WORLD_STMT_DOMAIN,
-    PINNED_STORE_WORLD_SEMANTICS_BLAKE3,
-};
-pub use noble_pcc::pcc_store_world::{
-    PinnedBuiltinStoreWorldEntry, PinnedBuiltinStoreWorldManifestFile,
-    PCC_BUILTIN_SW_MANIFEST_SCHEMA,
-};
+
+// Extracted from noble_pcc::pcc_report (Wave 5 Phase 4 TCB slimming)
+const ELFCLASS64: u8 = 2;
+const ELFDATA2LSB: u8 = 1;
+const EM_X86_64: u16 = 62;
+const PT_LOAD: u32 = 1;
+const PT_NOTE: u32 = 4;
+const PT_GNU_STACK: u32 = 0x6474_e551;
+
+/// Half-open virtual-address byte range `[vaddr_start, vaddr_end)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct VaddrRange {
+    pub vaddr_start: u64,
+    pub vaddr_end: u64,
+}
+
+impl VaddrRange {
+    pub fn len(self) -> u64 {
+        self.vaddr_end.saturating_sub(self.vaddr_start)
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.vaddr_start >= self.vaddr_end
+    }
+}
+
+/// Loader-view executable `PF_X` `PT_LOAD` segment descriptor.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecSegmentRange {
+    pub p_vaddr: u64,
+    pub p_offset: u64,
+    pub p_filesz: u64,
+    pub p_memsz: u64,
+    pub p_flags: u32,
+}
+
+
+#[derive(Clone, Debug)]
+struct RawPhdr {
+    p_type: u32,
+    p_flags: u32,
+    p_offset: u64,
+    p_vaddr: u64,
+    p_paddr: u64,
+    p_filesz: u64,
+    p_memsz: u64,
+    p_align: u64,
+}
+
+/// Parsed loader-view summary of an ELF64 executable or shared object (zero section-header trust).
+///
+/// Fields are `pub(crate)` (`R34 P2-6`) so external callers cannot forge or mutate a
+/// `LoaderViewElf` outside `noble-pcc`; only `parse_elf64_loader_view` constructs it.
+#[derive(Clone, Debug)]
+pub struct LoaderViewElf {
+    pub(crate) image_id: String,
+    pub(crate) total_exec_bytes: u64,
+    pub(crate) exec_segments: Vec<ExecSegmentRange>,
+}
+
+impl LoaderViewElf {
+    pub fn image_id(&self) -> &str {
+        &self.image_id
+    }
+
+    pub fn total_exec_bytes(&self) -> u64 {
+        self.total_exec_bytes
+    }
+
+    pub fn exec_segments(&self) -> &[ExecSegmentRange] {
+        &self.exec_segments
+    }
+}
+
+
+/// Parse an ELF64 image strictly from its ELF header and Program Header Table (NEVER reading
+/// section headers or `.text`!).
+///
+/// Enforces fail-closed:
+/// - ELF64 little-endian `EM_X86_64`, `ET_EXEC` or `ET_DYN`
+/// - Zero W+X `PT_LOAD` segments (`E_PCC_WX_SEGMENT`)
+/// - Zero empty (`p_memsz == 0`) `PT_LOAD` segments (`E_PCC_ELF_EMPTY_PT_LOAD`)
+/// - Zero overlapping `PT_LOAD` segments (`E_PCC_OVERLAPPING_PT_LOAD`)
+/// - Zero executable `PT_GNU_STACK` (`E_PCC_EXEC_STACK_FORBIDDEN`)
+/// - All `PT_LOAD` `p_filesz <= p_memsz` and file slices in bounds
+pub fn parse_elf64_loader_view(bytes: &[u8]) -> Result<LoaderViewElf, PccElfError> {
+    if bytes.len() < ELF64_EHDR_SIZE {
+        return Err(PccElfError::new(
+            "E_PCC_NOT_ELF64",
+            format!("file too small ({} bytes) to be an ELF64 image", bytes.len()),
+        ));
+    }
+    if bytes[0..4] != ELF_MAGIC {
+        return Err(PccElfError::new("E_PCC_NOT_ELF64", "missing ELF magic bytes"));
+    }
+    if bytes[4] != ELFCLASS64 {
+        return Err(PccElfError::new(
+            "E_PCC_NOT_ELF64",
+            format!("unsupported ELF class {} (expected ELFCLASS64=2)", bytes[4]),
+        ));
+    }
+    if bytes[5] != ELFDATA2LSB {
+        return Err(PccElfError::new(
+            "E_PCC_NOT_ELF64",
+            format!("unsupported ELF endianness {} (expected ELFDATA2LSB=1)", bytes[5]),
+        ));
+    }
+    if bytes[6] != EV_CURRENT {
+        return Err(PccElfError::new(
+            "E_PCC_NOT_ELF64",
+            format!("unsupported ELF ident version {} (expected 1)", bytes[6]),
+        ));
+    }
+
+    let e_type = read_u16_le(bytes, 16)
+        .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated e_type"))?;
+    let e_machine = read_u16_le(bytes, 18)
+        .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated e_machine"))?;
+    let e_version = read_u32_le(bytes, 20)
+        .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated e_version"))?;
+    let e_entry = read_u64_le(bytes, 24)
+        .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated e_entry"))?;
+    let e_phoff = read_u64_le(bytes, 32)
+        .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated e_phoff"))?;
+    let e_flags = read_u32_le(bytes, 48)
+        .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated e_flags"))?;
+    let e_ehsize = read_u16_le(bytes, 52)
+        .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated e_ehsize"))?;
+    let e_phentsize = read_u16_le(bytes, 54)
+        .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated e_phentsize"))?;
+    let e_phnum = read_u16_le(bytes, 56)
+        .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated e_phnum"))?;
+
+    if e_version != u32::from(EV_CURRENT) {
+        return Err(PccElfError::new(
+            "E_PCC_ELF_BAD_VERSION",
+            format!("unsupported ELF e_version {e_version} (expected EV_CURRENT=1)"),
+        ));
+    }
+    if e_machine != EM_X86_64 {
+        return Err(PccElfError::new(
+            "E_PCC_UNSUPPORTED_ARCH",
+            format!("unsupported ELF machine {e_machine} (expected EM_X86_64={EM_X86_64})"),
+        ));
+    }
+    if !matches!(e_type, ET_EXEC | ET_DYN) {
+        return Err(PccElfError::new(
+            "E_PCC_UNSUPPORTED_ELF_TYPE",
+            format!("unsupported ELF e_type {e_type} (expected ET_EXEC=2 or ET_DYN=3)"),
+        ));
+    }
+    if usize::from(e_ehsize) < ELF64_EHDR_SIZE {
+        return Err(PccElfError::new(
+            "E_PCC_NOT_ELF64",
+            format!("invalid e_ehsize {e_ehsize} (expected >= {ELF64_EHDR_SIZE})"),
+        ));
+    }
+    if e_phoff == 0 || e_phnum == 0 {
+        return Err(PccElfError::new(
+            "E_PCC_LOADER_VIEW_MISMATCH",
+            "ELF64 image has no Program Header Table (e_phoff == 0 or e_phnum == 0)",
+        ));
+    }
+    if e_phnum == PN_XNUM {
+        return Err(PccElfError::new(
+            "E_PCC_LOADER_VIEW_MISMATCH",
+            "extended PN_XNUM program header count is unsupported in loader-view mode (requires section header 0)",
+        ));
+    }
+    let phentsize = usize::from(e_phentsize);
+    if phentsize != ELF64_PHDR_SIZE {
+        return Err(PccElfError::new(
+            "E_PCC_ELF_BAD_PHENTSIZE",
+            format!("invalid e_phentsize {phentsize} (expected exact {ELF64_PHDR_SIZE})"),
+        ));
+    }
+    let phoff = usize::try_from(e_phoff)
+        .map_err(|_| PccElfError::new("E_PCC_NOT_ELF64", "e_phoff overflows usize"))?;
+    let phnum = usize::from(e_phnum);
+    let ph_table_bytes = phnum
+        .checked_mul(phentsize)
+        .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "program header table size overflow"))?;
+    let ph_table_end = phoff
+        .checked_add(ph_table_bytes)
+        .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "program header table end overflow"))?;
+    if ph_table_end > bytes.len() {
+        return Err(PccElfError::new(
+            "E_PCC_NOT_ELF64",
+            format!(
+                "program header table exceeds file bounds ({ph_table_end} > {})",
+                bytes.len()
+            ),
+        ));
+    }
+
+    let mut phdrs = Vec::with_capacity(phnum);
+    for i in 0..phnum {
+        let base = phoff + i * phentsize;
+        let p_type = read_u32_le(bytes, base)
+            .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated p_type"))?;
+        let p_flags = read_u32_le(bytes, base + 4)
+            .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated p_flags"))?;
+        let p_offset = read_u64_le(bytes, base + 8)
+            .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated p_offset"))?;
+        let p_vaddr = read_u64_le(bytes, base + 16)
+            .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated p_vaddr"))?;
+        let p_paddr = read_u64_le(bytes, base + 24)
+            .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated p_paddr"))?;
+        let p_filesz = read_u64_le(bytes, base + 32)
+            .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated p_filesz"))?;
+        let p_memsz = read_u64_le(bytes, base + 40)
+            .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated p_memsz"))?;
+        let p_align = read_u64_le(bytes, base + 48)
+            .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated p_align"))?;
+        phdrs.push(RawPhdr {
+            p_type,
+            p_flags,
+            p_offset,
+            p_vaddr,
+            p_paddr,
+            p_filesz,
+            p_memsz,
+            p_align,
+        });
+    }
+
+    // Validate PT_LOAD and PT_GNU_STACK invariants fail-closed.
+    let mut load_vaddr_ranges: Vec<(u64, u64, usize)> = Vec::new();
+    let mut exec_segments: Vec<ExecSegmentRange> = Vec::new();
+    let mut load_count = 0usize;
+    let mut total_mapped_filesz = 0u64;
+    let max_hash_budget = (bytes.len() as u64)
+        .saturating_mul(2)
+        .min(MAX_ELF_LOADER_HASH_BYTES);
+
+    for (idx, ph) in phdrs.iter().enumerate() {
+        match ph.p_type {
+            PT_LOAD => {
+                load_count += 1;
+                total_mapped_filesz =
+                    total_mapped_filesz.checked_add(ph.p_filesz).ok_or_else(|| {
+                        PccElfError::new(
+                            "E_PCC_ELF_HASH_BUDGET_EXCEEDED",
+                            format!(
+                                "PT_LOAD segment {idx} cumulative p_filesz overflowed u64 hash budget"
+                            ),
+                        )
+                    })?;
+                if total_mapped_filesz > max_hash_budget {
+                    return Err(PccElfError::new(
+                        "E_PCC_ELF_HASH_BUDGET_EXCEEDED",
+                        format!(
+                            "cumulative PT_LOAD p_filesz ({total_mapped_filesz} B) exceeds loader hash budget ({max_hash_budget} B; file_size={} B, max={MAX_ELF_LOADER_HASH_BYTES} B)",
+                            bytes.len()
+                        ),
+                    ));
+                }
+                if (ph.p_flags & (PF_W | PF_X)) == (PF_W | PF_X) {
+                    return Err(PccElfError::new(
+                        "E_PCC_WX_SEGMENT",
+                        format!(
+                            "PT_LOAD segment {idx} (vaddr=0x{:x}) has forbidden W+X flags (0x{:x})",
+                            ph.p_vaddr, ph.p_flags
+                        ),
+                    ));
+                }
+                if ph.p_filesz > ph.p_memsz {
+                    return Err(PccElfError::new(
+                        "E_PCC_LOADER_VIEW_MISMATCH",
+                        format!(
+                            "PT_LOAD segment {idx} has p_filesz ({}) > p_memsz ({})",
+                            ph.p_filesz, ph.p_memsz
+                        ),
+                    ));
+                }
+                if ph.p_memsz == 0 {
+                    return Err(PccElfError::new(
+                        "E_PCC_ELF_EMPTY_PT_LOAD",
+                        format!(
+                            "PT_LOAD segment {idx} (vaddr=0x{:x}, offset=0x{:x}) has forbidden zero p_memsz",
+                            ph.p_vaddr, ph.p_offset
+                        ),
+                    ));
+                }
+                let seg_mem_end = ph.p_vaddr.checked_add(ph.p_memsz).ok_or_else(|| {
+                    PccElfError::new(
+                        "E_PCC_LOADER_VIEW_MISMATCH",
+                        format!("PT_LOAD segment {idx} vaddr+memsz overflow"),
+                    )
+                })?;
+                let file_off = usize::try_from(ph.p_offset).map_err(|_| {
+                    PccElfError::new("E_PCC_NOT_ELF64", "PT_LOAD p_offset overflows usize")
+                })?;
+                let file_sz = usize::try_from(ph.p_filesz).map_err(|_| {
+                    PccElfError::new("E_PCC_NOT_ELF64", "PT_LOAD p_filesz overflows usize")
+                })?;
+                let file_end = file_off.checked_add(file_sz).ok_or_else(|| {
+                    PccElfError::new("E_PCC_NOT_ELF64", "PT_LOAD file range overflow")
+                })?;
+                if file_end > bytes.len() {
+                    return Err(PccElfError::new(
+                        "E_PCC_NOT_ELF64",
+                        format!(
+                            "PT_LOAD segment {idx} file range [0x{file_off:x}, 0x{file_end:x}) exceeds file size {}",
+                            bytes.len()
+                        ),
+                    ));
+                }
+
+                load_vaddr_ranges.push((ph.p_vaddr, seg_mem_end, idx));
+
+                // Omit zero-file-size PF_X segments from `exec_segments` (while retaining them in
+                // `load_vaddr_ranges` above for overlap enforcement) so `parse_elf64_loader_view`
+                // never emits a segment that `validate_coverage_report_invariants` rejects (R26 P2 #1).
+                if (ph.p_flags & PF_X) != 0 && ph.p_filesz > 0 {
+                    exec_segments.push(ExecSegmentRange {
+                        p_vaddr: ph.p_vaddr,
+                        p_offset: ph.p_offset,
+                        p_filesz: ph.p_filesz,
+                        p_memsz: ph.p_memsz,
+                        p_flags: ph.p_flags,
+                    });
+                }
+            }
+            PT_GNU_STACK if (ph.p_flags & PF_X) != 0 => {
+                return Err(PccElfError::new(
+                    "E_PCC_EXEC_STACK_FORBIDDEN",
+                    format!(
+                        "PT_GNU_STACK segment {idx} has forbidden executable stack flag PF_X (flags=0x{:x})",
+                        ph.p_flags
+                    ),
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    if load_count == 0 {
+        return Err(PccElfError::new(
+            "E_PCC_LOADER_VIEW_MISMATCH",
+            "ELF64 image contains zero PT_LOAD segments",
+        ));
+    }
+
+    // Reject ANY overlapping PT_LOAD virtual-address ranges in O(n log n) time (R25 P2 #2).
+    load_vaddr_ranges.sort_unstable_by_key(|&(start, end, idx)| (start, end, idx));
+    for win in load_vaddr_ranges.windows(2) {
+        let (prev_start, prev_end, prev_idx) = win[0];
+        let (cur_start, cur_end, cur_idx) = win[1];
+        if prev_end > cur_start {
+            return Err(PccElfError::new(
+                "E_PCC_OVERLAPPING_PT_LOAD",
+                format!(
+                    "PT_LOAD segment {cur_idx} [0x{cur_start:x}, 0x{cur_end:x}) overlaps PT_LOAD segment {prev_idx} [0x{prev_start:x}, 0x{prev_end:x})"
+                ),
+            ));
+        }
+    }
+
+    exec_segments.sort_by_key(|s| (s.p_vaddr, s.p_offset));
+    let mut total_exec_bytes = 0u64;
+    for seg in &exec_segments {
+        total_exec_bytes = total_exec_bytes.checked_add(seg.p_filesz).ok_or_else(|| {
+            PccElfError::new(
+                "E_PCC_LOADER_VIEW_MISMATCH",
+                "total executable PF_X byte count overflow",
+            )
+        })?;
+    }
+
+    // Compute canonical `image_id` = domain-separated streaming BLAKE3 over:
+    //   1. Consumed ELF64 header fields (excluding e_shoff/e_shentsize/e_shnum/e_shstrndx)
+    //   2. PT_LOAD & PT_NOTE program header entries
+    //   3. PT_LOAD file bytes
+    // Streamed directly into `blake3::Hasher` with ZERO concatenated `Vec<u8>` allocation
+    // (R24 P1 #4), producing bit-for-bit identical digests to `blake3_domain(PCC_IMAGE_ID_DOMAIN, ...)`.
+    // Appending a non-alloc trailer or mutating section headers does NOT change `image_id`!
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(PCC_IMAGE_ID_DOMAIN.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(&bytes[0..16]); // e_ident
+    hasher.update(&e_type.to_le_bytes());
+    hasher.update(&e_machine.to_le_bytes());
+    hasher.update(&e_version.to_le_bytes());
+    hasher.update(&e_entry.to_le_bytes());
+    hasher.update(&e_flags.to_le_bytes());
+    hasher.update(&e_ehsize.to_le_bytes());
+    hasher.update(&e_phentsize.to_le_bytes());
+
+    let load_and_note_count = phdrs
+        .iter()
+        .filter(|ph| matches!(ph.p_type, PT_LOAD | PT_NOTE))
+        .count() as u64;
+    hasher.update(&load_and_note_count.to_le_bytes());
+    for ph in phdrs
+        .iter()
+        .filter(|ph| matches!(ph.p_type, PT_LOAD | PT_NOTE))
+    {
+        hasher.update(&ph.p_type.to_le_bytes());
+        hasher.update(&ph.p_flags.to_le_bytes());
+        hasher.update(&ph.p_offset.to_le_bytes());
+        hasher.update(&ph.p_vaddr.to_le_bytes());
+        hasher.update(&ph.p_paddr.to_le_bytes());
+        hasher.update(&ph.p_filesz.to_le_bytes());
+        hasher.update(&ph.p_memsz.to_le_bytes());
+        hasher.update(&ph.p_align.to_le_bytes());
+    }
+
+    hasher.update(&(load_count as u64).to_le_bytes());
+    for ph in phdrs.iter().filter(|ph| ph.p_type == PT_LOAD) {
+        let off = ph.p_offset as usize;
+        let end = off + (ph.p_filesz as usize);
+        hasher.update(&ph.p_vaddr.to_le_bytes());
+        hasher.update(&ph.p_filesz.to_le_bytes());
+        hasher.update(&bytes[off..end]);
+    }
+
+    let image_id = hasher.finalize().to_hex().to_string();
+
+    Ok(LoaderViewElf {
+        image_id,
+        total_exec_bytes,
+        exec_segments,
+    })
+}
+
+
+
+use noble_pcc::pcc_store_world::{render_store_world_pcc_lean_module, CodeBodySubrange, StoreWorldExtractionMode, StoreWorldProgram, VerifiedStoreWorldCalleeInfo, VerifyStoreWorldPccReceipt, PCC_STORE_WORLD_RECEIPT_SCHEMA, PCC_STORE_WORLD_STMT_DOMAIN, PINNED_STORE_WORLD_SEMANTICS_BLAKE3};
+use crate::pcc_store_world_cli::{collect_verified_store_world_builtin_call_sites, collect_verified_store_world_ssa_call_sites, validate_builtin_store_world_entry};
+pub use crate::pcc_store_world_cli::{PinnedBuiltinStoreWorldEntry, PinnedBuiltinStoreWorldManifestFile, PCC_BUILTIN_SW_MANIFEST_SCHEMA};
 use noble_pcc::refinement_store::{ProofScope, DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN};
 use noble_pcc::release::check::{decode_hex_32, Subject};
 use noble_pcc::release::custody::{
@@ -12093,7 +12510,7 @@ mod tests {
                 }],
             },
         ];
-        let sw_call_sites = noble_pcc::pcc_store_world::collect_verified_store_world_builtin_call_sites(
+        let sw_call_sites = crate::pcc_store_world_cli::collect_verified_store_world_builtin_call_sites(
             StoreWorldProgram::KvWireTx,
             &sw_callees,
         )
@@ -12601,7 +13018,7 @@ mod tests {
         // AND anchor all three depths in a real hash-pinned `PinnedStoreWorldCalleeStore` (`R30 P1-F`)!
         let mut sw_store = StoreWorldCalleeStore::new();
         let depth1_subranges =
-            noble_pcc::pcc_store_world::compute_store_world_body_subranges(inner_len, inner_len, &[])
+            crate::pcc_store_world_cli::compute_store_world_body_subranges(inner_len, inner_len, &[])
                 .expect("depth-1 atomic subranges");
         assert_eq!(
             depth1_subranges,
@@ -12643,7 +13060,7 @@ fn kv_slot_commit(buf.u8 %state, %delta: i64) -> i64 {
             isa_required: Vec::new(),
             body_subranges: depth1_subranges,
         };
-        let depth2_subranges = noble_pcc::pcc_store_world::compute_store_world_body_subranges(
+        let depth2_subranges = crate::pcc_store_world_cli::compute_store_world_body_subranges(
             middle_caller_len,
             middle_total_len,
             &[depth1_callee_info],
@@ -12697,7 +13114,7 @@ fn kv_batch_apply(buf.u8 %state, %delta: i64) -> i64 {{
             isa_required: Vec::new(),
             body_subranges: depth2_subranges.clone(),
         };
-        let depth3_subranges = noble_pcc::pcc_store_world::compute_store_world_body_subranges(
+        let depth3_subranges = crate::pcc_store_world_cli::compute_store_world_body_subranges(
             outer_caller_len,
             outer_total_len,
             std::slice::from_ref(&middle_callee_info),
@@ -13885,7 +14302,7 @@ fn kv_batch_outer(buf.u8 %state, %delta: i64) -> i64 {{
         );
         let authority = PinnedLayoutAuthority::builtins_only()
             .with_builtin_sw_manifest(Some(pinned_kv_builtin));
-        let sw_call_sites = noble_pcc::pcc_store_world::collect_verified_store_world_builtin_call_sites(
+        let sw_call_sites = crate::pcc_store_world_cli::collect_verified_store_world_builtin_call_sites(
             StoreWorldProgram::KvWireTx,
             &sw_callees,
         )
@@ -19116,9 +19533,7 @@ fn r37_rep_nested(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
         use crate::linkset_offline::{
             compute_pcc_receipt_blake3, PccReceiptBundle, TrustedNodeCommitment,
         };
-        use noble_pcc::pcc_elf::{
-    LeanTrustOptions, DEFAULT_LEAN_BIN,
-};
+        use noble_pcc::pcc_elf::{LeanTrustOptions, DEFAULT_LEAN_BIN};
         use crate::pcc_leaf::{run_verify_leaf_pcc, LeafElfTarget, VerifyLeafPccArgs};
 
         let tmp = std::env::temp_dir().join(format!(

@@ -1329,438 +1329,212 @@ impl ExportDag {
         Ok(out)
     }
 
+    fn require_consts_in(
+        &self,
+        code: &'static str,
+        expr_id: u64,
+        reqs: &[String],
+        ctx: &str,
+    ) -> Result<(), ReleaseDenial> {
+        if reqs.is_empty() {
+            return Ok(());
+        }
+        let found = self.collect_consts(expr_id);
+        for req in reqs {
+            if !found.contains(req) {
+                return Err(ReleaseDenial::new(code, format!("{ctx} omits required constant `{req}`")));
+            }
+        }
+        Ok(())
+    }
+
+    fn require_eq3(&self, code: &'static str, expr_id: u64, err_msg: String) -> Result<[u64; 3], ReleaseDenial> {
+        let (head, args) = self.unfold_app(expr_id);
+        if self.const_name(head) != Some("Eq") || args.len() != 3 {
+            return Err(ReleaseDenial::new(code, err_msg));
+        }
+        Ok([args[0], args[1], args[2]])
+    }
+
+    fn require_const_args(&self, name: &str, actual: &[u64], expected: &[String]) -> Result<(), ReleaseDenial> {
+        for (idx, (a, e)) in actual.iter().zip(expected.iter()).enumerate() {
+            if self.const_name(*a) != Some(e.as_str()) {
+                return Err(ReleaseDenial::new(
+                    "E_RELEASE_THEOREM_SIGNATURE_MISMATCH",
+                    format!("theorem `{name}` arg {idx} `{:?}` disagrees with expected `{e}`", self.const_name(*a)),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn verify_theorem_spec(&self, spec: &ExpectedTheoremSpec) -> Result<(), ReleaseDenial> {
+        const SIG: &str = "E_RELEASE_THEOREM_SIGNATURE_MISMATCH";
+        const TY: &str = "E_RELEASE_THEOREM_TYPE_MISMATCH";
         let thm_name = spec.name();
         let thm = self.theorems.get(thm_name).ok_or_else(|| {
-            ReleaseDenial::new(
-                "E_RELEASE_THEOREM_MISSING",
-                format!("leanexport NDJSON omits required theorem `{thm_name}`"),
-            )
+            ReleaseDenial::new("E_RELEASE_THEOREM_MISSING", format!("leanexport NDJSON omits required theorem `{thm_name}`"))
         })?;
         if !thm.level_params_empty {
-            return Err(ReleaseDenial::new(
-                "E_RELEASE_THEOREM_SIGNATURE_MISMATCH",
-                format!("theorem `{thm_name}` has non-empty universe levelParams"),
-            ));
+            return Err(ReleaseDenial::new(SIG, format!("theorem `{thm_name}` has non-empty universe levelParams")));
         }
 
         match spec {
-            ExpectedTheoremSpec::ExactListUInt8Eq {
-                name,
-                lhs_const,
-                rhs_const,
-            } => {
-                let (head, args) = self.unfold_app(thm.type_expr);
-                if self.const_name(head) != Some("Eq") || args.len() != 3 {
-                    return Err(ReleaseDenial::new(
-                        "E_RELEASE_THEOREM_SIGNATURE_MISMATCH",
-                        format!("theorem `{name}` type is not an `Eq` equality"),
-                    ));
+            ExpectedTheoremSpec::ExactListUInt8Eq { name, lhs_const, rhs_const } => {
+                let [ty_id, lhs_id, rhs_id] = self.require_eq3(SIG, thm.type_expr, format!("theorem `{name}` type is not an `Eq` equality"))?;
+                let (ty_head, ty_args) = self.unfold_app(ty_id);
+                if self.const_name(ty_head) != Some("List") || ty_args.len() != 1 || self.const_name(ty_args[0]) != Some("UInt8") {
+                    return Err(ReleaseDenial::new(SIG, format!("theorem `{name}` equality type is not `List UInt8`")));
                 }
-                let (ty_head, ty_args) = self.unfold_app(args[0]);
-                if self.const_name(ty_head) != Some("List")
-                    || ty_args.len() != 1
-                    || self.const_name(ty_args[0]) != Some("UInt8")
-                {
+                if self.const_name(lhs_id) != Some(lhs_const.as_str()) || self.const_name(rhs_id) != Some(rhs_const.as_str()) {
                     return Err(ReleaseDenial::new(
-                        "E_RELEASE_THEOREM_SIGNATURE_MISMATCH",
-                        format!("theorem `{name}` equality type is not `List UInt8`"),
-                    ));
-                }
-                if self.const_name(args[1]) != Some(lhs_const.as_str())
-                    || self.const_name(args[2]) != Some(rhs_const.as_str())
-                {
-                    return Err(ReleaseDenial::new(
-                        "E_RELEASE_THEOREM_SIGNATURE_MISMATCH",
-                        format!(
-                            "theorem `{name}` expected `{lhs_const} = {rhs_const}`, got `{:?} = {:?}`",
-                            self.const_name(args[1]),
-                            self.const_name(args[2])
-                        ),
+                        SIG,
+                        format!("theorem `{name}` expected `{lhs_const} = {rhs_const}`, got `{:?} = {:?}`", self.const_name(lhs_id), self.const_name(rhs_id)),
                     ));
                 }
                 Ok(())
             }
-            ExpectedTheoremSpec::ExactConstEq {
-                name,
-                ty_head_const,
-                lhs_const,
-                rhs_const,
-            } => {
-                let (head, args) = self.unfold_app(thm.type_expr);
-                if self.const_name(head) != Some("Eq") || args.len() != 3 {
-                    return Err(ReleaseDenial::new(
-                        "E_RELEASE_THEOREM_TYPE_MISMATCH",
-                        format!("theorem `{name}` type is not an `Eq` equality"),
-                    ));
-                }
-                let (ty_head, _ty_args) = self.unfold_app(args[0]);
+            ExpectedTheoremSpec::ExactConstEq { name, ty_head_const, lhs_const, rhs_const } => {
+                let [ty_id, lhs_id, rhs_id] = self.require_eq3(TY, thm.type_expr, format!("theorem `{name}` type is not an `Eq` equality"))?;
+                let (ty_head, _) = self.unfold_app(ty_id);
                 if self.const_name(ty_head) != Some(ty_head_const.as_str()) {
                     return Err(ReleaseDenial::new(
-                        "E_RELEASE_THEOREM_TYPE_MISMATCH",
-                        format!(
-                            "theorem `{name}` equality type head `{:?}` disagrees with expected `{ty_head_const}`",
-                            self.const_name(ty_head)
-                        ),
+                        TY,
+                        format!("theorem `{name}` equality type head `{:?}` disagrees with expected `{ty_head_const}`", self.const_name(ty_head)),
                     ));
                 }
-                if self.const_name(args[1]) != Some(lhs_const.as_str())
-                    || self.const_name(args[2]) != Some(rhs_const.as_str())
-                {
+                if self.const_name(lhs_id) != Some(lhs_const.as_str()) || self.const_name(rhs_id) != Some(rhs_const.as_str()) {
                     return Err(ReleaseDenial::new(
-                        "E_RELEASE_THEOREM_TYPE_MISMATCH",
-                        format!(
-                            "theorem `{name}` expected `{lhs_const} = {rhs_const}`, got `{:?} = {:?}`",
-                            self.const_name(args[1]),
-                            self.const_name(args[2])
-                        ),
+                        TY,
+                        format!("theorem `{name}` expected `{lhs_const} = {rhs_const}`, got `{:?} = {:?}`", self.const_name(lhs_id), self.const_name(rhs_id)),
                     ));
                 }
                 Ok(())
             }
-            ExpectedTheoremSpec::ExactEqExpr {
-                name,
-                ty_head_const,
-                lhs,
-                rhs,
-            } => {
-                let (head, args) = self.unfold_app(thm.type_expr);
-                if self.const_name(head) != Some("Eq") || args.len() != 3 {
-                    return Err(ReleaseDenial::new(
-                        "E_RELEASE_THEOREM_TYPE_MISMATCH",
-                        format!("theorem `{name}` type is not an `Eq` equality"),
-                    ));
-                }
-                let (ty_head, _ty_args) = self.unfold_app(args[0]);
+            ExpectedTheoremSpec::ExactEqExpr { name, ty_head_const, lhs, rhs } => {
+                let [ty_id, lhs_id, rhs_id] = self.require_eq3(TY, thm.type_expr, format!("theorem `{name}` type is not an `Eq` equality"))?;
+                let (ty_head, _) = self.unfold_app(ty_id);
                 if self.const_name(ty_head) != Some(ty_head_const.as_str()) {
                     return Err(ReleaseDenial::new(
-                        "E_RELEASE_THEOREM_TYPE_MISMATCH",
-                        format!(
-                            "theorem `{name}` equality type head `{:?}` disagrees with expected `{ty_head_const}`",
-                            self.const_name(ty_head)
-                        ),
+                        TY,
+                        format!("theorem `{name}` equality type head `{:?}` disagrees with expected `{ty_head_const}`", self.const_name(ty_head)),
                     ));
                 }
-                self.verify_expr_spec(name, "ExactEqExpr LHS", args[1], lhs)?;
-                self.verify_expr_spec(name, "ExactEqExpr RHS", args[2], rhs)?;
-                Ok(())
+                self.verify_expr_spec(name, "ExactEqExpr LHS", lhs_id, lhs)?;
+                self.verify_expr_spec(name, "ExactEqExpr RHS", rhs_id, rhs)
             }
-            ExpectedTheoremSpec::ExactBoolAppEqTrue {
-                name,
-                validator_const,
-                arg_consts,
-            } => {
-                let (head, args) = self.unfold_app(thm.type_expr);
-                if self.const_name(head) != Some("Eq") || args.len() != 3 {
+            ExpectedTheoremSpec::ExactBoolAppEqTrue { name, validator_const, arg_consts } => {
+                let [ty_id, lhs_id, rhs_id] = self.require_eq3(SIG, thm.type_expr, format!("theorem `{name}` type is not `Eq Bool (...) Bool.true`"))?;
+                if self.const_name(ty_id) != Some("Bool") || self.const_name(rhs_id) != Some("Bool.true") {
+                    return Err(ReleaseDenial::new(SIG, format!("theorem `{name}` is not a `... = Bool.true` Bool equality")));
+                }
+                let (lhs_head, lhs_args) = self.unfold_app(lhs_id);
+                if self.const_name(lhs_head) != Some(validator_const.as_str()) || lhs_args.len() != arg_consts.len() {
                     return Err(ReleaseDenial::new(
-                        "E_RELEASE_THEOREM_SIGNATURE_MISMATCH",
-                        format!("theorem `{name}` type is not `Eq Bool (...) Bool.true`"),
+                        SIG,
+                        format!("theorem `{name}` LHS head `{:?}` (arity {}) disagrees with expected `{validator_const}` (arity {})", self.const_name(lhs_head), lhs_args.len(), arg_consts.len()),
                     ));
                 }
-                if self.const_name(args[0]) != Some("Bool")
-                    || self.const_name(args[2]) != Some("Bool.true")
-                {
-                    return Err(ReleaseDenial::new(
-                        "E_RELEASE_THEOREM_SIGNATURE_MISMATCH",
-                        format!("theorem `{name}` is not a `... = Bool.true` Bool equality"),
-                    ));
-                }
-                let (lhs_head, lhs_args) = self.unfold_app(args[1]);
-                if self.const_name(lhs_head) != Some(validator_const.as_str())
-                    || lhs_args.len() != arg_consts.len()
-                {
-                    return Err(ReleaseDenial::new(
-                        "E_RELEASE_THEOREM_SIGNATURE_MISMATCH",
-                        format!(
-                            "theorem `{name}` LHS head `{:?}` (arity {}) disagrees with expected `{validator_const}` (arity {})",
-                            self.const_name(lhs_head),
-                            lhs_args.len(),
-                            arg_consts.len()
-                        ),
-                    ));
-                }
-                for (idx, (actual_arg, expected_arg)) in
-                    lhs_args.iter().zip(arg_consts.iter()).enumerate()
-                {
-                    if self.const_name(*actual_arg) != Some(expected_arg.as_str()) {
-                        return Err(ReleaseDenial::new(
-                            "E_RELEASE_THEOREM_SIGNATURE_MISMATCH",
-                            format!(
-                                "theorem `{name}` arg {idx} `{:?}` disagrees with expected `{expected_arg}`",
-                                self.const_name(*actual_arg)
-                            ),
-                        ));
-                    }
-                }
-                Ok(())
+                self.require_const_args(name, &lhs_args, arg_consts)
             }
-            ExpectedTheoremSpec::ExactConstApp {
-                name,
-                head_const,
-                arg_consts,
-            } => {
+            ExpectedTheoremSpec::ExactConstApp { name, head_const, arg_consts } => {
                 let (head, args) = self.unfold_app(thm.type_expr);
-                if self.const_name(head) != Some(head_const.as_str())
-                    || args.len() != arg_consts.len()
-                {
+                if self.const_name(head) != Some(head_const.as_str()) || args.len() != arg_consts.len() {
                     return Err(ReleaseDenial::new(
-                        "E_RELEASE_THEOREM_SIGNATURE_MISMATCH",
-                        format!(
-                            "theorem `{name}` head `{:?}` (arity {}) disagrees with expected `{head_const}` (arity {})",
-                            self.const_name(head),
-                            args.len(),
-                            arg_consts.len()
-                        ),
+                        SIG,
+                        format!("theorem `{name}` head `{:?}` (arity {}) disagrees with expected `{head_const}` (arity {})", self.const_name(head), args.len(), arg_consts.len()),
                     ));
                 }
-                for (idx, (actual_arg, expected_arg)) in
-                    args.iter().zip(arg_consts.iter()).enumerate()
-                {
-                    if self.const_name(*actual_arg) != Some(expected_arg.as_str()) {
-                        return Err(ReleaseDenial::new(
-                            "E_RELEASE_THEOREM_SIGNATURE_MISMATCH",
-                            format!(
-                                "theorem `{name}` arg {idx} `{:?}` disagrees with expected `{expected_arg}`",
-                                self.const_name(*actual_arg)
-                            ),
-                        ));
-                    }
-                }
-                Ok(())
+                self.require_const_args(name, &args, arg_consts)
             }
             ExpectedTheoremSpec::StructuredProp {
-                name,
-                expected_leading_foralls,
-                expected_lets,
-                expected_inner_foralls,
-                expected_exists_count,
-                expected_body_head,
-                expected_conjuncts,
-                required_consts_anywhere,
+                name, expected_leading_foralls, expected_lets, expected_inner_foralls,
+                expected_exists_count, expected_body_head, expected_conjuncts, required_consts_anywhere,
             } => {
                 let (binders, after_foralls) = self.peel_foralls(thm.type_expr);
                 if binders.len() != expected_leading_foralls.len() {
-                    return Err(ReleaseDenial::new(
-                        "E_RELEASE_THEOREM_SIGNATURE_MISMATCH",
-                        format!(
-                            "theorem `{name}` has {} leading binders, expected {}",
-                            binders.len(),
-                            expected_leading_foralls.len()
-                        ),
-                    ));
+                    return Err(ReleaseDenial::new(SIG, format!("theorem `{name}` has {} leading binders, expected {}", binders.len(), expected_leading_foralls.len())));
                 }
-                for (idx, (actual_ty, expected_binder)) in binders
-                    .iter()
-                    .zip(expected_leading_foralls.iter())
-                    .enumerate()
-                {
-                    self.verify_binder(name, idx, *actual_ty, expected_binder)?;
+                for (idx, (&actual_ty, expected_binder)) in binders.iter().zip(expected_leading_foralls.iter()).enumerate() {
+                    self.verify_binder(name, idx, actual_ty, expected_binder)?;
                 }
 
                 let (let_vals, after_lets) = self.peel_lets(after_foralls);
                 if let_vals.len() != expected_lets.len() {
-                    return Err(ReleaseDenial::new(
-                        "E_RELEASE_THEOREM_SIGNATURE_MISMATCH",
-                        format!(
-                            "theorem `{name}` has {} let-bindings, expected {}",
-                            let_vals.len(),
-                            expected_lets.len()
-                        ),
-                    ));
+                    return Err(ReleaseDenial::new(SIG, format!("theorem `{name}` has {} let-bindings, expected {}", let_vals.len(), expected_lets.len())));
                 }
-                for (idx, (actual_val, let_spec)) in
-                    let_vals.iter().zip(expected_lets.iter()).enumerate()
-                {
+                for (idx, (&actual_val, let_spec)) in let_vals.iter().zip(expected_lets.iter()).enumerate() {
                     match let_spec {
                         ExpectedLetSpec::RequiredConsts(req_consts) => {
-                            let found = self.collect_consts(*actual_val);
-                            for req in req_consts {
-                                if !found.contains(req) {
-                                    return Err(ReleaseDenial::new(
-                                        "E_RELEASE_THEOREM_SIGNATURE_MISMATCH",
-                                        format!(
-                                            "theorem `{name}` let-binding {idx} omits required constant `{req}`"
-                                        ),
-                                    ));
-                                }
-                            }
+                            self.require_consts_in(SIG, actual_val, req_consts, &format!("theorem `{name}` let-binding {idx}"))?;
                         }
                         ExpectedLetSpec::ExactExpr(expr_spec) => {
-                            self.verify_expr_spec(
-                                name,
-                                &format!("let-binding {idx}"),
-                                *actual_val,
-                                expr_spec,
-                            )
-                            .map_err(|denial| {
-                                ReleaseDenial::new(
-                                    "E_RELEASE_THEOREM_SIGNATURE_MISMATCH",
-                                    denial.message,
-                                )
-                            })?;
+                            self.verify_expr_spec(name, &format!("let-binding {idx}"), actual_val, expr_spec)
+                                .map_err(|d| ReleaseDenial::new(SIG, d.message))?;
                         }
                     }
                 }
 
                 let (inner_binders, after_inner_foralls) = self.peel_foralls(after_lets);
                 if inner_binders.len() != *expected_inner_foralls {
-                    return Err(ReleaseDenial::new(
-                        "E_RELEASE_THEOREM_SIGNATURE_MISMATCH",
-                        format!(
-                            "theorem `{name}` has {} inner forall binders, expected {}",
-                            inner_binders.len(),
-                            expected_inner_foralls
-                        ),
-                    ));
+                    return Err(ReleaseDenial::new(SIG, format!("theorem `{name}` has {} inner forall binders, expected {expected_inner_foralls}", inner_binders.len())));
                 }
-
                 let (exists_count, prop_body) = self.peel_exists(after_inner_foralls);
                 if exists_count != *expected_exists_count {
-                    return Err(ReleaseDenial::new(
-                        "E_RELEASE_THEOREM_SIGNATURE_MISMATCH",
-                        format!(
-                            "theorem `{name}` has {exists_count} existential quantifiers, expected {expected_exists_count}"
-                        ),
-                    ));
+                    return Err(ReleaseDenial::new(SIG, format!("theorem `{name}` has {exists_count} existential quantifiers, expected {expected_exists_count}")));
                 }
-
                 if let Some(ref exp_head) = expected_body_head {
-                    let (head, _args) = self.unfold_app(prop_body);
+                    let (head, _) = self.unfold_app(prop_body);
                     if self.const_name(head) != Some(exp_head.as_str()) {
-                        return Err(ReleaseDenial::new(
-                            "E_RELEASE_THEOREM_SIGNATURE_MISMATCH",
-                            format!(
-                                "theorem `{name}` body head `{:?}` disagrees with expected `{exp_head}`",
-                                self.const_name(head)
-                            ),
-                        ));
+                        return Err(ReleaseDenial::new(SIG, format!("theorem `{name}` body head `{:?}` disagrees with expected `{exp_head}`", self.const_name(head))));
                     }
                 }
-
                 if !expected_conjuncts.is_empty() {
                     let actual_conjuncts = self.peel_and_chain(prop_body);
                     if actual_conjuncts.len() != expected_conjuncts.len() {
-                        return Err(ReleaseDenial::new(
-                            "E_RELEASE_THEOREM_SIGNATURE_MISMATCH",
-                            format!(
-                                "theorem `{name}` has {} conjuncts, expected {}",
-                                actual_conjuncts.len(),
-                                expected_conjuncts.len()
-                            ),
-                        ));
+                        return Err(ReleaseDenial::new(SIG, format!("theorem `{name}` has {} conjuncts, expected {}", actual_conjuncts.len(), expected_conjuncts.len())));
                     }
-                    for (idx, (actual_conj, exp_conj)) in actual_conjuncts
-                        .iter()
-                        .zip(expected_conjuncts.iter())
-                        .enumerate()
-                    {
-                        self.verify_conjunct(name, idx, *actual_conj, exp_conj)?;
+                    for (idx, (&actual_conj, exp_conj)) in actual_conjuncts.iter().zip(expected_conjuncts.iter()).enumerate() {
+                        self.verify_conjunct(name, idx, actual_conj, exp_conj)?;
                     }
                 }
-
-                let all_consts = self.collect_consts(thm.type_expr);
-                for req in required_consts_anywhere {
-                    if !all_consts.contains(req) {
-                        return Err(ReleaseDenial::new(
-                            "E_RELEASE_THEOREM_SIGNATURE_MISMATCH",
-                            format!(
-                                "theorem `{name}` exported type omits required constant `{req}`"
-                            ),
-                        ));
-                    }
-                }
-
-                Ok(())
+                self.require_consts_in(SIG, thm.type_expr, required_consts_anywhere, &format!("theorem `{name}` exported type"))
             }
         }
     }
 
-    fn verify_binder(
-        &self,
-        thm_name: &str,
-        idx: usize,
-        actual_ty: u64,
-        spec: &ExpectedBinderSpec,
-    ) -> Result<(), ReleaseDenial> {
+    fn verify_binder(&self, thm_name: &str, idx: usize, actual_ty: u64, spec: &ExpectedBinderSpec) -> Result<(), ReleaseDenial> {
+        const SIG: &str = "E_RELEASE_THEOREM_SIGNATURE_MISMATCH";
         let ty_id = self.strip_mdata(actual_ty);
+        let ctx = format!("theorem `{thm_name}` binder {idx}");
         match spec {
             ExpectedBinderSpec::Arrow { required_consts } => {
-                if !matches!(
-                    self.exprs.get(&ty_id),
-                    Some(ExportExpr::ForallE { ty: _, body: _ })
-                ) {
-                    return Err(ReleaseDenial::new(
-                        "E_RELEASE_THEOREM_SIGNATURE_MISMATCH",
-                        format!("theorem `{thm_name}` binder {idx} is not a function arrow"),
-                    ));
+                if !matches!(self.exprs.get(&ty_id), Some(ExportExpr::ForallE { ty: _, body: _ })) {
+                    return Err(ReleaseDenial::new(SIG, format!("{ctx} is not a function arrow")));
                 }
-                let found = self.collect_consts(ty_id);
-                for req in required_consts {
-                    if !found.contains(req) {
-                        return Err(ReleaseDenial::new(
-                            "E_RELEASE_THEOREM_SIGNATURE_MISMATCH",
-                            format!(
-                                "theorem `{thm_name}` binder {idx} omits required constant `{req}`"
-                            ),
-                        ));
-                    }
-                }
-                Ok(())
+                self.require_consts_in(SIG, ty_id, required_consts, &ctx)
             }
-            ExpectedBinderSpec::AppHead {
-                head_const,
-                required_consts,
-            } => {
-                let (head, _args) = self.unfold_app(ty_id);
+            ExpectedBinderSpec::AppHead { head_const, required_consts } => {
+                let (head, _) = self.unfold_app(ty_id);
                 if self.const_name(head) != Some(head_const.as_str()) {
-                    return Err(ReleaseDenial::new(
-                        "E_RELEASE_THEOREM_SIGNATURE_MISMATCH",
-                        format!(
-                            "theorem `{thm_name}` binder {idx} head `{:?}` disagrees with expected `{head_const}`",
-                            self.const_name(head)
-                        ),
-                    ));
+                    return Err(ReleaseDenial::new(SIG, format!("{ctx} head `{:?}` disagrees with expected `{head_const}`", self.const_name(head))));
                 }
-                let found = self.collect_consts(ty_id);
-                for req in required_consts {
-                    if !found.contains(req) {
-                        return Err(ReleaseDenial::new(
-                            "E_RELEASE_THEOREM_SIGNATURE_MISMATCH",
-                            format!(
-                                "theorem `{thm_name}` binder {idx} omits required constant `{req}`"
-                            ),
-                        ));
-                    }
-                }
-                Ok(())
+                self.require_consts_in(SIG, ty_id, required_consts, &ctx)
             }
             ExpectedBinderSpec::NatLeLowerBound { expected_lhs_nat } => {
                 let (head, args) = self.unfold_app(ty_id);
-                if self.const_name(head) != Some("LE.le")
-                    || args.len() != 4
-                    || self.const_name(args[0]) != Some("Nat")
-                {
-                    return Err(ReleaseDenial::new(
-                        "E_RELEASE_THEOREM_SIGNATURE_MISMATCH",
-                        format!("theorem `{thm_name}` binder {idx} is not a `Nat` `≤` bound"),
-                    ));
+                if self.const_name(head) != Some("LE.le") || args.len() != 4 || self.const_name(args[0]) != Some("Nat") {
+                    return Err(ReleaseDenial::new(SIG, format!("{ctx} is not a `Nat` `≤` bound")));
                 }
                 let actual_lhs = self.decode_nat_val(args[2]);
                 if actual_lhs != Some(*expected_lhs_nat) {
-                    return Err(ReleaseDenial::new(
-                        "E_RELEASE_THEOREM_SIGNATURE_MISMATCH",
-                        format!(
-                            "theorem `{thm_name}` binder {idx} lower bound `{actual_lhs:?}` disagrees with expected `{expected_lhs_nat}`"
-                        ),
-                    ));
+                    return Err(ReleaseDenial::new(SIG, format!("{ctx} lower bound `{actual_lhs:?}` disagrees with expected `{expected_lhs_nat}`")));
                 }
                 Ok(())
             }
             ExpectedBinderSpec::ExactExpr(expr_spec) => self
                 .verify_expr_spec(thm_name, &format!("binder {idx}"), ty_id, expr_spec)
-                .map_err(|denial| {
-                    ReleaseDenial::new("E_RELEASE_THEOREM_SIGNATURE_MISMATCH", denial.message)
-                }),
+                .map_err(|d| ReleaseDenial::new(SIG, d.message)),
         }
     }
 
@@ -1834,524 +1608,182 @@ impl ExportDag {
         }
     }
 
-    fn verify_expr_spec(
-        &self,
-        thm_name: &str,
-        context: &str,
-        expr_id: u64,
-        spec: &ExpectedExprSpec,
-    ) -> Result<(), ReleaseDenial> {
+    fn verify_expr_spec(&self, thm_name: &str, context: &str, expr_id: u64, spec: &ExpectedExprSpec) -> Result<(), ReleaseDenial> {
+        const TY: &str = "E_RELEASE_THEOREM_TYPE_MISMATCH";
+        let err = |msg: String| ReleaseDenial::new(TY, format!("theorem `{thm_name}` {context}: {msg}"));
         let id = self.strip_mdata(expr_id);
         match spec {
             ExpectedExprSpec::Const(expected) => {
                 if self.const_name(id) != Some(expected.as_str()) {
-                    return Err(ReleaseDenial::new(
-                        "E_RELEASE_THEOREM_TYPE_MISMATCH",
-                        format!(
-                            "theorem `{thm_name}` {context}: expected Const(`{expected}`), got `{}`",
-                            self.describe_expr_brief(id)
-                        ),
-                    ));
+                    return Err(err(format!("expected Const(`{expected}`), got `{}`", self.describe_expr_brief(id))));
                 }
                 Ok(())
             }
             ExpectedExprSpec::BVar(expected_idx) => match self.exprs.get(&id) {
                 Some(ExportExpr::BVar(actual)) if *actual == *expected_idx => Ok(()),
-                _ => Err(ReleaseDenial::new(
-                    "E_RELEASE_THEOREM_TYPE_MISMATCH",
-                    format!(
-                        "theorem `{thm_name}` {context}: expected BVar({expected_idx}), got `{}`",
-                        self.describe_expr_brief(id)
-                    ),
-                )),
+                _ => Err(err(format!("expected BVar({expected_idx}), got `{}`", self.describe_expr_brief(id)))),
             },
             ExpectedExprSpec::NatLit(expected_nat) => {
                 let actual = self.decode_nat_val(id);
                 if actual != Some(*expected_nat) {
-                    return Err(ReleaseDenial::new(
-                        "E_RELEASE_THEOREM_TYPE_MISMATCH",
-                        format!(
-                            "theorem `{thm_name}` {context}: expected Nat literal `{expected_nat}`, got `{actual:?}` (`{}`)",
-                            self.describe_expr_brief(id)
-                        ),
-                    ));
+                    return Err(err(format!("expected Nat literal `{expected_nat}`, got `{actual:?}` (`{}`)", self.describe_expr_brief(id))));
                 }
                 Ok(())
             }
             ExpectedExprSpec::AnyNatLit => {
                 if self.decode_nat_val(id).is_none() {
-                    return Err(ReleaseDenial::new(
-                        "E_RELEASE_THEOREM_TYPE_MISMATCH",
-                        format!(
-                            "theorem `{thm_name}` {context}: expected concrete Nat literal, got `{}`",
-                            self.describe_expr_brief(id)
-                        ),
-                    ));
+                    return Err(err(format!("expected concrete Nat literal, got `{}`", self.describe_expr_brief(id))));
                 }
                 Ok(())
             }
             ExpectedExprSpec::StrLit(expected_str) => match self.exprs.get(&id) {
                 Some(ExportExpr::StrVal(actual)) if actual == expected_str => Ok(()),
-                _ => Err(ReleaseDenial::new(
-                    "E_RELEASE_THEOREM_TYPE_MISMATCH",
-                    format!(
-                        "theorem `{thm_name}` {context}: expected StrVal({expected_str:?}), got `{}`",
-                        self.describe_expr_brief(id)
-                    ),
-                )),
+                _ => Err(err(format!("expected StrVal({expected_str:?}), got `{}`", self.describe_expr_brief(id)))),
             },
             ExpectedExprSpec::ProofOrInstanceWildcard => Ok(()),
             ExpectedExprSpec::BitVecLit { width, val } => {
                 let actual = self.decode_bitvec_lit(id);
                 if actual != Some((*width, *val)) {
-                    return Err(ReleaseDenial::new(
-                        "E_RELEASE_THEOREM_TYPE_MISMATCH",
-                        format!(
-                            "theorem `{thm_name}` {context}: expected BitVec literal `{val}#{width}`, got `{actual:?}` (`{}`)",
-                            self.describe_expr_brief(id)
-                        ),
-                    ));
+                    return Err(err(format!("expected BitVec literal `{val}#{width}`, got `{actual:?}` (`{}`)", self.describe_expr_brief(id))));
                 }
                 Ok(())
             }
             ExpectedExprSpec::UInt8Lit(expected_byte) => {
                 let actual = self.decode_uint8_val_in_env(id, &Rc::new(ByteEvalEnv::Nil));
                 if actual != Some(*expected_byte) {
-                    return Err(ReleaseDenial::new(
-                        "E_RELEASE_THEOREM_TYPE_MISMATCH",
-                        format!(
-                            "theorem `{thm_name}` {context}: expected UInt8 literal `{expected_byte}`, got `{actual:?}` (`{}`)",
-                            self.describe_expr_brief(id)
-                        ),
-                    ));
+                    return Err(err(format!("expected UInt8 literal `{expected_byte}`, got `{actual:?}` (`{}`)", self.describe_expr_brief(id))));
                 }
                 Ok(())
             }
-            ExpectedExprSpec::Forall {
-                ty: expected_ty,
-                body: expected_body,
-            } => match self.exprs.get(&id) {
+            ExpectedExprSpec::Forall { ty: expected_ty, body: expected_body } => match self.exprs.get(&id) {
                 Some(ExportExpr::ForallE { ty, body }) => {
-                    self.verify_expr_spec(
-                        thm_name,
-                        &format!("{context}.forall.ty"),
-                        *ty,
-                        expected_ty,
-                    )?;
-                    self.verify_expr_spec(
-                        thm_name,
-                        &format!("{context}.forall.body"),
-                        *body,
-                        expected_body,
-                    )
+                    self.verify_expr_spec(thm_name, &format!("{context}.forall.ty"), *ty, expected_ty)?;
+                    self.verify_expr_spec(thm_name, &format!("{context}.forall.body"), *body, expected_body)
                 }
-                _ => Err(ReleaseDenial::new(
-                    "E_RELEASE_THEOREM_TYPE_MISMATCH",
-                    format!(
-                        "theorem `{thm_name}` {context}: expected ForallE, got `{}`",
-                        self.describe_expr_brief(id)
-                    ),
-                )),
+                _ => Err(err(format!("expected ForallE, got `{}`", self.describe_expr_brief(id)))),
             },
-            ExpectedExprSpec::Lam {
-                body: expected_body,
-            } => match self.exprs.get(&id) {
-                Some(ExportExpr::Lam { body }) => self.verify_expr_spec(
-                    thm_name,
-                    &format!("{context}.lam.body"),
-                    *body,
-                    expected_body,
-                ),
-                _ => Err(ReleaseDenial::new(
-                    "E_RELEASE_THEOREM_TYPE_MISMATCH",
-                    format!(
-                        "theorem `{thm_name}` {context}: expected Lam, got `{}`",
-                        self.describe_expr_brief(id)
-                    ),
-                )),
+            ExpectedExprSpec::Lam { body: expected_body } => match self.exprs.get(&id) {
+                Some(ExportExpr::Lam { body }) => self.verify_expr_spec(thm_name, &format!("{context}.lam.body"), *body, expected_body),
+                _ => Err(err(format!("expected Lam, got `{}`", self.describe_expr_brief(id)))),
             },
-            ExpectedExprSpec::App {
-                head_const,
-                exact_arity,
-                tail_args,
-                required_consts,
-            } => {
+            ExpectedExprSpec::App { head_const, exact_arity, tail_args, required_consts } => {
                 let (head, args) = self.unfold_app(id);
                 if self.const_name(head) != Some(head_const.as_str()) {
-                    return Err(ReleaseDenial::new(
-                        "E_RELEASE_THEOREM_TYPE_MISMATCH",
-                        format!(
-                            "theorem `{thm_name}` {context}: expected App head `{head_const}`, got `{}`",
-                            self.describe_expr_brief(id)
-                        ),
-                    ));
+                    return Err(err(format!("expected App head `{head_const}`, got `{}`", self.describe_expr_brief(id))));
                 }
                 if let Some(exp_arity) = exact_arity {
                     if args.len() != *exp_arity {
-                        return Err(ReleaseDenial::new(
-                            "E_RELEASE_THEOREM_TYPE_MISMATCH",
-                            format!(
-                                "theorem `{thm_name}` {context}: App `{head_const}` arity {} disagrees with expected {exp_arity}",
-                                args.len()
-                            ),
-                        ));
+                        return Err(err(format!("App `{head_const}` arity {} disagrees with expected {exp_arity}", args.len())));
                     }
                 }
                 if args.len() < tail_args.len() {
-                    return Err(ReleaseDenial::new(
-                        "E_RELEASE_THEOREM_TYPE_MISMATCH",
-                        format!(
-                            "theorem `{thm_name}` {context}: App `{head_const}` has {} args, fewer than {} required tail args",
-                            args.len(),
-                            tail_args.len()
-                        ),
-                    ));
+                    return Err(err(format!("App `{head_const}` has {} args, fewer than {} required tail args", args.len(), tail_args.len())));
                 }
                 let start = args.len() - tail_args.len();
-                for (offset, (actual_arg, exp_arg)) in
-                    args[start..].iter().zip(tail_args.iter()).enumerate()
-                {
-                    self.verify_expr_spec(
-                        thm_name,
-                        &format!("{context}.{head_const}.arg[{}]", start + offset),
-                        *actual_arg,
-                        exp_arg,
-                    )?;
+                for (offset, (&actual_arg, exp_arg)) in args[start..].iter().zip(tail_args.iter()).enumerate() {
+                    self.verify_expr_spec(thm_name, &format!("{context}.{head_const}.arg[{}]", start + offset), actual_arg, exp_arg)?;
                 }
-                if !required_consts.is_empty() {
-                    let found = self.collect_consts(id);
-                    for req in required_consts {
-                        if !found.contains(req) {
-                            return Err(ReleaseDenial::new(
-                                "E_RELEASE_THEOREM_TYPE_MISMATCH",
-                                format!(
-                                    "theorem `{thm_name}` {context}: operand omits required constant `{req}`"
-                                ),
-                            ));
-                        }
-                    }
-                }
-                Ok(())
+                self.require_consts_in(TY, id, required_consts, &format!("theorem `{thm_name}` {context}: operand"))
             }
-            ExpectedExprSpec::BVarApp {
-                fn_bvar,
-                args: exp_args,
-            } => {
+            ExpectedExprSpec::BVarApp { fn_bvar, args: exp_args } => {
                 let (head, actual_args) = self.unfold_app(id);
                 let head_stripped = self.strip_mdata(head);
-                if !matches!(self.exprs.get(&head_stripped), Some(ExportExpr::BVar(b)) if *b == *fn_bvar)
-                {
-                    return Err(ReleaseDenial::new(
-                        "E_RELEASE_THEOREM_TYPE_MISMATCH",
-                        format!(
-                            "theorem `{thm_name}` {context}: expected BVar({fn_bvar}) application head, got `{}`",
-                            self.describe_expr_brief(id)
-                        ),
-                    ));
+                if !matches!(self.exprs.get(&head_stripped), Some(ExportExpr::BVar(b)) if *b == *fn_bvar) {
+                    return Err(err(format!("expected BVar({fn_bvar}) application head, got `{}`", self.describe_expr_brief(id))));
                 }
                 if actual_args.len() != exp_args.len() {
-                    return Err(ReleaseDenial::new(
-                        "E_RELEASE_THEOREM_TYPE_MISMATCH",
-                        format!(
-                            "theorem `{thm_name}` {context}: BVar({fn_bvar}) application arity {} disagrees with expected {}",
-                            actual_args.len(),
-                            exp_args.len()
-                        ),
-                    ));
+                    return Err(err(format!("BVar({fn_bvar}) application arity {} disagrees with expected {}", actual_args.len(), exp_args.len())));
                 }
-                for (i, (actual_arg, exp_arg)) in actual_args.iter().zip(exp_args.iter()).enumerate()
-                {
-                    self.verify_expr_spec(
-                        thm_name,
-                        &format!("{context}.bvar({fn_bvar}).arg[{i}]"),
-                        *actual_arg,
-                        exp_arg,
-                    )?;
+                for (i, (&actual_arg, exp_arg)) in actual_args.iter().zip(exp_args.iter()).enumerate() {
+                    self.verify_expr_spec(thm_name, &format!("{context}.bvar({fn_bvar}).arg[{i}]"), actual_arg, exp_arg)?;
                 }
                 Ok(())
             }
-            ExpectedExprSpec::DefApp {
-                def_name,
-                args: exp_args,
-                expected_lams,
-                expected_body,
-            } => {
+            ExpectedExprSpec::DefApp { def_name, args: exp_args, expected_lams, expected_body } => {
                 let (head, actual_args) = self.unfold_app(id);
                 if self.const_name(head) != Some(def_name.as_str()) {
-                    return Err(ReleaseDenial::new(
-                        "E_RELEASE_THEOREM_TYPE_MISMATCH",
-                        format!(
-                            "theorem `{thm_name}` {context}: expected DefApp head `{def_name}`, got `{}`",
-                            self.describe_expr_brief(id)
-                        ),
-                    ));
+                    return Err(err(format!("expected DefApp head `{def_name}`, got `{}`", self.describe_expr_brief(id))));
                 }
                 if actual_args.len() != exp_args.len() {
-                    return Err(ReleaseDenial::new(
-                        "E_RELEASE_THEOREM_TYPE_MISMATCH",
-                        format!(
-                            "theorem `{thm_name}` {context}: DefApp `{def_name}` arity {} disagrees with expected {}",
-                            actual_args.len(),
-                            exp_args.len()
-                        ),
-                    ));
+                    return Err(err(format!("DefApp `{def_name}` arity {} disagrees with expected {}", actual_args.len(), exp_args.len())));
                 }
-                for (i, (actual_arg, exp_arg)) in actual_args.iter().zip(exp_args.iter()).enumerate()
-                {
-                    self.verify_expr_spec(
-                        thm_name,
-                        &format!("{context}.{def_name}.arg[{i}]"),
-                        *actual_arg,
-                        exp_arg,
-                    )?;
+                for (i, (&actual_arg, exp_arg)) in actual_args.iter().zip(exp_args.iter()).enumerate() {
+                    self.verify_expr_spec(thm_name, &format!("{context}.{def_name}.arg[{i}]"), actual_arg, exp_arg)?;
                 }
-                let def = self.defs.get(def_name).ok_or_else(|| {
-                    ReleaseDenial::new(
-                        "E_RELEASE_THEOREM_TYPE_MISMATCH",
-                        format!(
-                            "theorem `{thm_name}` {context}: leanexport NDJSON omits referenced def `{def_name}`"
-                        ),
-                    )
-                })?;
+                let def = self.defs.get(def_name).ok_or_else(|| err(format!("leanexport NDJSON omits referenced def `{def_name}`")))?;
                 if !def.level_params_empty {
-                    return Err(ReleaseDenial::new(
-                        "E_RELEASE_THEOREM_TYPE_MISMATCH",
-                        format!(
-                            "theorem `{thm_name}` {context}: referenced def `{def_name}` has non-empty universe levelParams"
-                        ),
-                    ));
+                    return Err(err(format!("referenced def `{def_name}` has non-empty universe levelParams")));
                 }
                 let (actual_lams, body_id) = self.peel_lams(def.value_expr);
                 if actual_lams != *expected_lams {
-                    return Err(ReleaseDenial::new(
-                        "E_RELEASE_THEOREM_TYPE_MISMATCH",
-                        format!(
-                            "theorem `{thm_name}` {context}: referenced def `{def_name}` has {actual_lams} leading lambdas, expected {expected_lams}"
-                        ),
-                    ));
+                    return Err(err(format!("referenced def `{def_name}` has {actual_lams} leading lambdas, expected {expected_lams}")));
                 }
-                self.verify_expr_spec(
-                    thm_name,
-                    &format!("{context}.def({def_name}).body"),
-                    body_id,
-                    expected_body,
-                )
+                self.verify_expr_spec(thm_name, &format!("{context}.def({def_name}).body"), body_id, expected_body)
             }
         }
     }
 
-    fn verify_conjunct(
-        &self,
-        thm_name: &str,
-        idx: usize,
-        actual_conj: u64,
-        spec: &ExpectedConjunctSpec,
-    ) -> Result<(), ReleaseDenial> {
+    fn verify_conjunct(&self, thm_name: &str, idx: usize, actual_conj: u64, spec: &ExpectedConjunctSpec) -> Result<(), ReleaseDenial> {
+        const SIG: &str = "E_RELEASE_THEOREM_SIGNATURE_MISMATCH";
+        const TY: &str = "E_RELEASE_THEOREM_TYPE_MISMATCH";
         let conj_id = self.strip_mdata(actual_conj);
+        let ctx = format!("theorem `{thm_name}` conjunct {idx}");
         match spec {
-            ExpectedConjunctSpec::AppHead {
-                head_const,
-                required_consts,
-            } => {
-                let (head, _args) = self.unfold_app(conj_id);
+            ExpectedConjunctSpec::AppHead { head_const, required_consts } => {
+                let (head, _) = self.unfold_app(conj_id);
                 if self.const_name(head) != Some(head_const.as_str()) {
-                    return Err(ReleaseDenial::new(
-                        "E_RELEASE_THEOREM_SIGNATURE_MISMATCH",
-                        format!(
-                            "theorem `{thm_name}` conjunct {idx} head `{:?}` disagrees with expected `{head_const}`",
-                            self.const_name(head)
-                        ),
-                    ));
+                    return Err(ReleaseDenial::new(SIG, format!("{ctx} head `{:?}` disagrees with expected `{head_const}`", self.const_name(head))));
                 }
-                let found = self.collect_consts(conj_id);
-                for req in required_consts {
-                    if !found.contains(req) {
-                        return Err(ReleaseDenial::new(
-                            "E_RELEASE_THEOREM_SIGNATURE_MISMATCH",
-                            format!(
-                                "theorem `{thm_name}` conjunct {idx} omits required constant `{req}`"
-                            ),
-                        ));
-                    }
-                }
-                Ok(())
+                self.require_consts_in(SIG, conj_id, required_consts, &ctx)
             }
             ExpectedConjunctSpec::ExactExpr(expr_spec) => self
                 .verify_expr_spec(thm_name, &format!("conjunct {idx}"), conj_id, expr_spec)
-                .map_err(|denial| {
-                    ReleaseDenial::new("E_RELEASE_THEOREM_SIGNATURE_MISMATCH", denial.message)
-                }),
+                .map_err(|d| ReleaseDenial::new(SIG, d.message)),
             ExpectedConjunctSpec::EqOperands { lhs, rhs } => {
-                let (head, args) = self.unfold_app(conj_id);
-                if self.const_name(head) != Some("Eq") || args.len() != 3 {
-                    return Err(ReleaseDenial::new(
-                        "E_RELEASE_THEOREM_TYPE_MISMATCH",
-                        format!(
-                            "theorem `{thm_name}` conjunct {idx} expected `Eq _ lhs rhs`, got `{}`",
-                            self.describe_expr_brief(conj_id)
-                        ),
-                    ));
-                }
-                self.verify_expr_spec(thm_name, &format!("conjunct {idx} Eq LHS"), args[1], lhs)?;
-                self.verify_expr_spec(thm_name, &format!("conjunct {idx} Eq RHS"), args[2], rhs)?;
-                Ok(())
+                let [_, lhs_id, rhs_id] = self.require_eq3(TY, conj_id, format!("{ctx} expected `Eq _ lhs rhs`, got `{}`", self.describe_expr_brief(conj_id)))?;
+                self.verify_expr_spec(thm_name, &format!("conjunct {idx} Eq LHS"), lhs_id, lhs)?;
+                self.verify_expr_spec(thm_name, &format!("conjunct {idx} Eq RHS"), rhs_id, rhs)
             }
-            ExpectedConjunctSpec::ForallEqOperands {
-                binder_count,
-                required_consts,
-                lhs,
-                rhs,
-            } => {
+            ExpectedConjunctSpec::ForallEqOperands { binder_count, required_consts, lhs, rhs } => {
                 let (binders, body) = self.peel_foralls(conj_id);
                 if binders.len() != *binder_count {
-                    return Err(ReleaseDenial::new(
-                        "E_RELEASE_THEOREM_TYPE_MISMATCH",
-                        format!(
-                            "theorem `{thm_name}` conjunct {idx} expected {binder_count} forall binder(s), got {}",
-                            binders.len()
-                        ),
-                    ));
+                    return Err(ReleaseDenial::new(TY, format!("{ctx} expected {binder_count} forall binder(s), got {}", binders.len())));
                 }
-                let found = self.collect_consts(conj_id);
-                for req in required_consts {
-                    if !found.contains(req) {
-                        return Err(ReleaseDenial::new(
-                            "E_RELEASE_THEOREM_TYPE_MISMATCH",
-                            format!(
-                                "theorem `{thm_name}` conjunct {idx} omits required constant `{req}`"
-                            ),
-                        ));
-                    }
-                }
-                let (head, args) = self.unfold_app(body);
-                if self.const_name(head) != Some("Eq") || args.len() != 3 {
-                    return Err(ReleaseDenial::new(
-                        "E_RELEASE_THEOREM_TYPE_MISMATCH",
-                        format!(
-                            "theorem `{thm_name}` conjunct {idx} forall body expected `Eq _ lhs rhs`, got `{}`",
-                            self.describe_expr_brief(body)
-                        ),
-                    ));
-                }
-                self.verify_expr_spec(
-                    thm_name,
-                    &format!("conjunct {idx} forall Eq LHS"),
-                    args[1],
-                    lhs,
-                )?;
-                self.verify_expr_spec(
-                    thm_name,
-                    &format!("conjunct {idx} forall Eq RHS"),
-                    args[2],
-                    rhs,
-                )?;
-                Ok(())
+                self.require_consts_in(TY, conj_id, required_consts, &ctx)?;
+                let [_, lhs_id, rhs_id] = self.require_eq3(TY, body, format!("{ctx} forall body expected `Eq _ lhs rhs`, got `{}`", self.describe_expr_brief(body)))?;
+                self.verify_expr_spec(thm_name, &format!("conjunct {idx} forall Eq LHS"), lhs_id, lhs)?;
+                self.verify_expr_spec(thm_name, &format!("conjunct {idx} forall Eq RHS"), rhs_id, rhs)
             }
-            ExpectedConjunctSpec::NatLeUpperBound {
-                expected_lhs,
-                expected_rhs_nat,
-                required_consts,
-            } => {
+            ExpectedConjunctSpec::NatLeUpperBound { expected_lhs, expected_rhs_nat, required_consts } => {
                 let (head, args) = self.unfold_app(conj_id);
-                if self.const_name(head) != Some("LE.le")
-                    || args.len() != 4
-                    || self.const_name(args[0]) != Some("Nat")
-                {
-                    return Err(ReleaseDenial::new(
-                        "E_RELEASE_THEOREM_SIGNATURE_MISMATCH",
-                        format!("theorem `{thm_name}` conjunct {idx} is not a `Nat` `≤` upper bound"),
-                    ));
+                if self.const_name(head) != Some("LE.le") || args.len() != 4 || self.const_name(args[0]) != Some("Nat") {
+                    return Err(ReleaseDenial::new(SIG, format!("{ctx} is not a `Nat` `≤` upper bound")));
                 }
                 if let Some(lhs_spec) = expected_lhs {
-                    self.verify_expr_spec(
-                        thm_name,
-                        &format!("conjunct {idx} NatLe LHS"),
-                        args[2],
-                        lhs_spec,
-                    )?;
+                    self.verify_expr_spec(thm_name, &format!("conjunct {idx} NatLe LHS"), args[2], lhs_spec)?;
                 }
                 let actual_rhs = self.decode_nat_val(args[3]);
                 if actual_rhs != Some(*expected_rhs_nat) {
-                    return Err(ReleaseDenial::new(
-                        "E_RELEASE_THEOREM_SIGNATURE_MISMATCH",
-                        format!(
-                            "theorem `{thm_name}` conjunct {idx} upper bound `{actual_rhs:?}` disagrees with expected `{expected_rhs_nat}`"
-                        ),
-                    ));
+                    return Err(ReleaseDenial::new(SIG, format!("{ctx} upper bound `{actual_rhs:?}` disagrees with expected `{expected_rhs_nat}`")));
                 }
-                let found = self.collect_consts(conj_id);
-                for req in required_consts {
-                    if !found.contains(req) {
-                        return Err(ReleaseDenial::new(
-                            "E_RELEASE_THEOREM_SIGNATURE_MISMATCH",
-                            format!(
-                                "theorem `{thm_name}` conjunct {idx} omits required constant `{req}`"
-                            ),
-                        ));
-                    }
-                }
-                Ok(())
+                self.require_consts_in(SIG, conj_id, required_consts, &ctx)
             }
-            ExpectedConjunctSpec::AppWithNatArg {
-                head_const,
-                nat_arg_index,
-                expected_nat,
-                required_consts,
-            } => {
+            ExpectedConjunctSpec::AppWithNatArg { head_const, nat_arg_index, expected_nat, required_consts } => {
                 let (head, args) = self.unfold_app(conj_id);
                 if self.const_name(head) != Some(head_const.as_str()) {
-                    return Err(ReleaseDenial::new(
-                        "E_RELEASE_THEOREM_SIGNATURE_MISMATCH",
-                        format!(
-                            "theorem `{thm_name}` conjunct {idx} head `{:?}` disagrees with expected `{head_const}`",
-                            self.const_name(head)
-                        ),
-                    ));
+                    return Err(ReleaseDenial::new(SIG, format!("{ctx} head `{:?}` disagrees with expected `{head_const}`", self.const_name(head))));
                 }
                 let actual_nat = args.get(*nat_arg_index).and_then(|a| self.decode_nat_val(*a));
                 if actual_nat != Some(*expected_nat) {
-                    return Err(ReleaseDenial::new(
-                        "E_RELEASE_THEOREM_SIGNATURE_MISMATCH",
-                        format!(
-                            "theorem `{thm_name}` conjunct {idx} arg {nat_arg_index} `{actual_nat:?}` disagrees with expected `{expected_nat}`"
-                        ),
-                    ));
+                    return Err(ReleaseDenial::new(SIG, format!("{ctx} arg {nat_arg_index} `{actual_nat:?}` disagrees with expected `{expected_nat}`")));
                 }
-                let found = self.collect_consts(conj_id);
-                for req in required_consts {
-                    if !found.contains(req) {
-                        return Err(ReleaseDenial::new(
-                            "E_RELEASE_THEOREM_SIGNATURE_MISMATCH",
-                            format!(
-                                "theorem `{thm_name}` conjunct {idx} omits required constant `{req}`"
-                            ),
-                        ));
-                    }
-                }
-                Ok(())
+                self.require_consts_in(SIG, conj_id, required_consts, &ctx)
             }
             ExpectedConjunctSpec::Forall { required_consts } => {
-                if !matches!(
-                    self.exprs.get(&conj_id),
-                    Some(ExportExpr::ForallE { ty: _, body: _ })
-                ) {
-                    return Err(ReleaseDenial::new(
-                        "E_RELEASE_THEOREM_SIGNATURE_MISMATCH",
-                        format!("theorem `{thm_name}` conjunct {idx} is not a `forall` proposition"),
-                    ));
+                if !matches!(self.exprs.get(&conj_id), Some(ExportExpr::ForallE { ty: _, body: _ })) {
+                    return Err(ReleaseDenial::new(SIG, format!("{ctx} is not a `forall` proposition")));
                 }
-                let found = self.collect_consts(conj_id);
-                for req in required_consts {
-                    if !found.contains(req) {
-                        return Err(ReleaseDenial::new(
-                            "E_RELEASE_THEOREM_SIGNATURE_MISMATCH",
-                            format!(
-                                "theorem `{thm_name}` conjunct {idx} omits required constant `{req}`"
-                            ),
-                        ));
-                    }
-                }
-                Ok(())
+                self.require_consts_in(SIG, conj_id, required_consts, &ctx)
             }
         }
     }
@@ -2628,7 +2060,7 @@ pub(super) fn parse_and_audit_print_axioms(
         .collect())
 }
 
-fn parse_nanoda_checked_count(stdout: &str) -> Option<usize> {
+pub(super) fn parse_nanoda_checked_count(stdout: &str) -> Option<usize> {
     for line in stdout.lines() {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("Checked ") {
@@ -3061,6 +2493,34 @@ fn run_triple_kernels_parallel(
 // Private Full Triple-Kernel Pipeline Execution
 // ============================================================================
 
+/// Materialize an immutable `0o400` strict 8 MiB `nanoda_bin` JSON configuration file pointing
+/// at `export_path` (shared by both Option A `runner.rs` and Option B `option_b_sandbox.rs`).
+pub(super) fn write_nanoda_8mb_config(
+    cfg_path: &Path,
+    export_path: &Path,
+    err_code: &'static str,
+) -> Result<(), ReleaseDenial> {
+    let cfg = serde_json::json!({
+        "export_file_path": export_path.display().to_string(),
+        "use_stdin": false,
+        "num_threads": 1,
+        "stack_size_bytes": RELEASE_NANODA_STACK_BYTES,
+        "permitted_axioms": RELEASE_PERMITTED_AXIOMS,
+        "unpermitted_axiom_hard_error": true,
+        "unsafe_permit_all_axioms": false,
+        "nat_extension": true,
+        "string_extension": true,
+        "print_success_message": true,
+        "pp_to_stdout": true
+    });
+    let cfg_bytes = serde_json::to_vec_pretty(&cfg)
+        .map_err(|e| ReleaseDenial::new(err_code, format!("failed serializing nanoda config: {e}")))?;
+    fs::write(cfg_path, &cfg_bytes).map_err(|e| {
+        ReleaseDenial::new(err_code, format!("failed writing nanoda config `{}`: {e}", cfg_path.display()))
+    })?;
+    set_mode_release(cfg_path, 0o400)
+}
+
 /// Execute the full release verification pipeline privately inside `release::runner`:
 /// 1. Stage consumer-derived Lean module (`0o400`) + optional authenticated callee `.olean`s (`0o500`/`0o400`)
 /// 2. Compile with pinned Lean 4.35 (`LEAN_PATH = [out_olean, staged_base (, staged_callees)]`)
@@ -3240,32 +2700,7 @@ pub(super) fn run_private_dual_kernel_check(
 
     // Materialize immutable `nanoda_8mb.json` (`0o400`) and dedicated per-kernel scratch dirs.
     let cfg_path = work_root.join("nanoda_8mb.json");
-    let cfg = serde_json::json!({
-        "export_file_path": export_path.display().to_string(),
-        "use_stdin": false,
-        "num_threads": 1,
-        "stack_size_bytes": RELEASE_NANODA_STACK_BYTES,
-        "permitted_axioms": RELEASE_PERMITTED_AXIOMS,
-        "unpermitted_axiom_hard_error": true,
-        "unsafe_permit_all_axioms": false,
-        "nat_extension": true,
-        "string_extension": true,
-        "print_success_message": true,
-        "pp_to_stdout": true
-    });
-    let cfg_bytes = serde_json::to_vec_pretty(&cfg).map_err(|e| {
-        ReleaseDenial::new(
-            "E_RELEASE_SNAPSHOT_IO",
-            format!("failed serializing nanoda config: {e}"),
-        )
-    })?;
-    fs::write(&cfg_path, &cfg_bytes).map_err(|e| {
-        ReleaseDenial::new(
-            "E_RELEASE_SNAPSHOT_IO",
-            format!("failed writing nanoda config `{}`: {e}", cfg_path.display()),
-        )
-    })?;
-    set_mode_release(&cfg_path, 0o400)?;
+    write_nanoda_8mb_config(&cfg_path, &export_path, "E_RELEASE_SNAPSHOT_IO")?;
 
     let scratch = TripleKernelScratchDirs::create_under(work_root)?;
 

@@ -403,138 +403,102 @@ pub struct ReleaseBasePin {
     module_olean_blake3s: &'static [(&'static str, &'static str)],
 }
 
-const RELEASE_BASE_PIN_LEAF_RESP_INDEX: ReleaseBasePin = ReleaseBasePin {
-    closure: ApprovedSourceClosure::Leaf(LeafKernel::RespIndexLfAvx512),
-    source_closure_blake3: PINNED_RELEASE_SOURCE_CLOSURE_LEAF_RESP_INDEX_LF_AVX512,
-    lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256,
-    libleanshared_sha256: PINNED_LIBLEANSHARED_435_SHA256,
-    libinit_shared_sha256: PINNED_LIBINIT_SHARED_435_SHA256,
-    build_config_tag: RELEASE_BASE_BUILD_CONFIG_TAG,
-    module_olean_blake3s: &[
+const fn make_base_pin(
+    closure: ApprovedSourceClosure,
+    module_olean_blake3s: &'static [(&'static str, &'static str)],
+) -> ReleaseBasePin {
+    ReleaseBasePin {
+        closure,
+        source_closure_blake3: closure.pinned_source_closure_blake3(),
+        lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256,
+        libleanshared_sha256: PINNED_LIBLEANSHARED_435_SHA256,
+        libinit_shared_sha256: PINNED_LIBINIT_SHARED_435_SHA256,
+        build_config_tag: RELEASE_BASE_BUILD_CONFIG_TAG,
+        module_olean_blake3s,
+    }
+}
+
+const OLEANS_VIRTIO_RX: &[(&str, &str)] = &[
+    ("NobleMemSem", PIN_OLEAN_NOBLE_MEM_SEM),
+    ("X86_64MemSem", PIN_OLEAN_X86_64_MEM_SEM),
+    ("X86_64LoopInv", PIN_OLEAN_X86_64_LOOP_INV),
+    ("X86_64VirtioDmaSem", PIN_OLEAN_X86_64_VIRTIO_DMA_SEM),
+];
+const OLEANS_VIRTIO_TX: &[(&str, &str)] = &[
+    ("NobleMemSem", PIN_OLEAN_NOBLE_MEM_SEM),
+    ("X86_64MemSem", PIN_OLEAN_X86_64_MEM_SEM),
+    ("X86_64LoopInv", PIN_OLEAN_X86_64_LOOP_INV),
+    ("X86_64VirtioDmaSem", PIN_OLEAN_X86_64_VIRTIO_DMA_SEM),
+    ("X86_64VirtioTxSem", PIN_OLEAN_X86_64_VIRTIO_TX_SEM),
+];
+const OLEANS_COMPOSED_PARAMETRIC: &[(&str, &str)] = &[
+    ("NobleMemSem", PIN_OLEAN_NOBLE_MEM_SEM),
+    ("X86_64MemSem", PIN_OLEAN_X86_64_MEM_SEM),
+    ("X86_64LoopInv", PIN_OLEAN_X86_64_LOOP_INV),
+    ("X86_64Avx2Sem", PIN_OLEAN_X86_64_AVX2_SEM),
+    ("X86_64Fnv1aSem", PIN_OLEAN_X86_64_FNV1A_SEM),
+    ("X86_64MemEqSem", PIN_OLEAN_X86_64_MEM_EQ_SEM),
+    ("X86_64CksumSem", PIN_OLEAN_X86_64_CKSUM_SEM),
+    ("X86_64RespIndexSem", PIN_OLEAN_X86_64_RESP_INDEX_SEM),
+    ("X86_64CallLinkSem", PIN_OLEAN_X86_64_CALL_LINK_SEM),
+    ("X86_64StoreWorldSem", PIN_OLEAN_X86_64_STORE_WORLD_SEM),
+    ("X86_64RegAllocSem", PIN_OLEAN_X86_64_REGALLOC_SEM),
+    ("X86_64RegAllocLinkedSem", PIN_OLEAN_X86_64_REGALLOC_LINKED_SEM),
+    ("NobleAuthorityInterfaceSem", PIN_OLEAN_NOBLE_AUTHORITY_INTERFACE_SEM),
+    ("NobleRegAllocTraceSem", PIN_OLEAN_NOBLE_REGALLOC_TRACE_SEM),
+    ("NobleComposedNvmeAuthE2E", PIN_OLEAN_NOBLE_COMPOSED_NVME_AUTH_E2E),
+    ("NobleNvmeQueueReflectiveSem", PIN_OLEAN_NOBLE_NVME_QUEUE_REFLECTIVE_SEM),
+];
+
+const RELEASE_BASE_PIN_LEAF_RESP_INDEX: ReleaseBasePin = make_base_pin(
+    ApprovedSourceClosure::Leaf(LeafKernel::RespIndexLfAvx512),
+    &[
         ("NobleMemSem", PIN_OLEAN_NOBLE_MEM_SEM),
         ("X86_64MemSem", PIN_OLEAN_X86_64_MEM_SEM),
         ("X86_64LoopInv", PIN_OLEAN_X86_64_LOOP_INV),
         ("X86_64Avx2Sem", PIN_OLEAN_X86_64_AVX2_SEM),
         ("X86_64RespIndexSem", PIN_OLEAN_X86_64_RESP_INDEX_SEM),
     ],
-};
-
-const RELEASE_BASE_PIN_LEAF_FNV1A: ReleaseBasePin = ReleaseBasePin {
-    closure: ApprovedSourceClosure::Leaf(LeafKernel::Fnv1aHashU8),
-    source_closure_blake3: PINNED_RELEASE_SOURCE_CLOSURE_LEAF_FNV1A_HASH_U8,
-    lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256,
-    libleanshared_sha256: PINNED_LIBLEANSHARED_435_SHA256,
-    libinit_shared_sha256: PINNED_LIBINIT_SHARED_435_SHA256,
-    build_config_tag: RELEASE_BASE_BUILD_CONFIG_TAG,
-    module_olean_blake3s: &[
+);
+const RELEASE_BASE_PIN_LEAF_FNV1A: ReleaseBasePin = make_base_pin(
+    ApprovedSourceClosure::Leaf(LeafKernel::Fnv1aHashU8),
+    &[
         ("NobleMemSem", PIN_OLEAN_NOBLE_MEM_SEM),
         ("X86_64MemSem", PIN_OLEAN_X86_64_MEM_SEM),
         ("X86_64LoopInv", PIN_OLEAN_X86_64_LOOP_INV),
         ("X86_64Fnv1aSem", PIN_OLEAN_X86_64_FNV1A_SEM),
     ],
-};
-
-const RELEASE_BASE_PIN_LEAF_BYTES_EQ: ReleaseBasePin = ReleaseBasePin {
-    closure: ApprovedSourceClosure::Leaf(LeafKernel::BytesEqAvx512),
-    source_closure_blake3: PINNED_RELEASE_SOURCE_CLOSURE_LEAF_BYTES_EQ_AVX512,
-    lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256,
-    libleanshared_sha256: PINNED_LIBLEANSHARED_435_SHA256,
-    libinit_shared_sha256: PINNED_LIBINIT_SHARED_435_SHA256,
-    build_config_tag: RELEASE_BASE_BUILD_CONFIG_TAG,
-    module_olean_blake3s: &[
+);
+const RELEASE_BASE_PIN_LEAF_BYTES_EQ: ReleaseBasePin = make_base_pin(
+    ApprovedSourceClosure::Leaf(LeafKernel::BytesEqAvx512),
+    &[
         ("NobleMemSem", PIN_OLEAN_NOBLE_MEM_SEM),
         ("X86_64MemSem", PIN_OLEAN_X86_64_MEM_SEM),
         ("X86_64LoopInv", PIN_OLEAN_X86_64_LOOP_INV),
         ("X86_64Avx2Sem", PIN_OLEAN_X86_64_AVX2_SEM),
         ("X86_64MemEqSem", PIN_OLEAN_X86_64_MEM_EQ_SEM),
     ],
-};
-
-const RELEASE_BASE_PIN_LEAF_CKSUM: ReleaseBasePin = ReleaseBasePin {
-    closure: ApprovedSourceClosure::Leaf(LeafKernel::Rfc1071CksumU8),
-    source_closure_blake3: PINNED_RELEASE_SOURCE_CLOSURE_LEAF_RFC1071_CKSUM_U8,
-    lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256,
-    libleanshared_sha256: PINNED_LIBLEANSHARED_435_SHA256,
-    libinit_shared_sha256: PINNED_LIBINIT_SHARED_435_SHA256,
-    build_config_tag: RELEASE_BASE_BUILD_CONFIG_TAG,
-    module_olean_blake3s: &[
+);
+const RELEASE_BASE_PIN_LEAF_CKSUM: ReleaseBasePin = make_base_pin(
+    ApprovedSourceClosure::Leaf(LeafKernel::Rfc1071CksumU8),
+    &[
         ("NobleMemSem", PIN_OLEAN_NOBLE_MEM_SEM),
         ("X86_64MemSem", PIN_OLEAN_X86_64_MEM_SEM),
         ("X86_64LoopInv", PIN_OLEAN_X86_64_LOOP_INV),
         ("X86_64CksumSem", PIN_OLEAN_X86_64_CKSUM_SEM),
     ],
-};
-
-const RELEASE_BASE_PIN_LEAF_VIRTIO_RX_CONSUME: ReleaseBasePin = ReleaseBasePin {
-    closure: ApprovedSourceClosure::Leaf(LeafKernel::VirtioRxConsumeValidate),
-    source_closure_blake3: PINNED_RELEASE_SOURCE_CLOSURE_LEAF_VIRTIO_RX,
-    lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256,
-    libleanshared_sha256: PINNED_LIBLEANSHARED_435_SHA256,
-    libinit_shared_sha256: PINNED_LIBINIT_SHARED_435_SHA256,
-    build_config_tag: RELEASE_BASE_BUILD_CONFIG_TAG,
-    module_olean_blake3s: &[
-        ("NobleMemSem", PIN_OLEAN_NOBLE_MEM_SEM),
-        ("X86_64MemSem", PIN_OLEAN_X86_64_MEM_SEM),
-        ("X86_64LoopInv", PIN_OLEAN_X86_64_LOOP_INV),
-        ("X86_64VirtioDmaSem", PIN_OLEAN_X86_64_VIRTIO_DMA_SEM),
-    ],
-};
-
-const RELEASE_BASE_PIN_LEAF_VIRTIO_RX_RECYCLE: ReleaseBasePin = ReleaseBasePin {
-    closure: ApprovedSourceClosure::Leaf(LeafKernel::VirtioRxRecycleAvail),
-    source_closure_blake3: PINNED_RELEASE_SOURCE_CLOSURE_LEAF_VIRTIO_RX,
-    lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256,
-    libleanshared_sha256: PINNED_LIBLEANSHARED_435_SHA256,
-    libinit_shared_sha256: PINNED_LIBINIT_SHARED_435_SHA256,
-    build_config_tag: RELEASE_BASE_BUILD_CONFIG_TAG,
-    module_olean_blake3s: &[
-        ("NobleMemSem", PIN_OLEAN_NOBLE_MEM_SEM),
-        ("X86_64MemSem", PIN_OLEAN_X86_64_MEM_SEM),
-        ("X86_64LoopInv", PIN_OLEAN_X86_64_LOOP_INV),
-        ("X86_64VirtioDmaSem", PIN_OLEAN_X86_64_VIRTIO_DMA_SEM),
-    ],
-};
-
-const RELEASE_BASE_PIN_LEAF_VIRTIO_TX_RECLAIM: ReleaseBasePin = ReleaseBasePin {
-    closure: ApprovedSourceClosure::Leaf(LeafKernel::VirtioTxReclaimUsed),
-    source_closure_blake3: PINNED_RELEASE_SOURCE_CLOSURE_LEAF_VIRTIO_TX,
-    lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256,
-    libleanshared_sha256: PINNED_LIBLEANSHARED_435_SHA256,
-    libinit_shared_sha256: PINNED_LIBINIT_SHARED_435_SHA256,
-    build_config_tag: RELEASE_BASE_BUILD_CONFIG_TAG,
-    module_olean_blake3s: &[
-        ("NobleMemSem", PIN_OLEAN_NOBLE_MEM_SEM),
-        ("X86_64MemSem", PIN_OLEAN_X86_64_MEM_SEM),
-        ("X86_64LoopInv", PIN_OLEAN_X86_64_LOOP_INV),
-        ("X86_64VirtioDmaSem", PIN_OLEAN_X86_64_VIRTIO_DMA_SEM),
-        ("X86_64VirtioTxSem", PIN_OLEAN_X86_64_VIRTIO_TX_SEM),
-    ],
-};
-
-const RELEASE_BASE_PIN_LEAF_VIRTIO_TX_SUBMIT: ReleaseBasePin = ReleaseBasePin {
-    closure: ApprovedSourceClosure::Leaf(LeafKernel::VirtioTxSubmitAvail),
-    source_closure_blake3: PINNED_RELEASE_SOURCE_CLOSURE_LEAF_VIRTIO_TX,
-    lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256,
-    libleanshared_sha256: PINNED_LIBLEANSHARED_435_SHA256,
-    libinit_shared_sha256: PINNED_LIBINIT_SHARED_435_SHA256,
-    build_config_tag: RELEASE_BASE_BUILD_CONFIG_TAG,
-    module_olean_blake3s: &[
-        ("NobleMemSem", PIN_OLEAN_NOBLE_MEM_SEM),
-        ("X86_64MemSem", PIN_OLEAN_X86_64_MEM_SEM),
-        ("X86_64LoopInv", PIN_OLEAN_X86_64_LOOP_INV),
-        ("X86_64VirtioDmaSem", PIN_OLEAN_X86_64_VIRTIO_DMA_SEM),
-        ("X86_64VirtioTxSem", PIN_OLEAN_X86_64_VIRTIO_TX_SEM),
-    ],
-};
-
-const RELEASE_BASE_PIN_LINKED: ReleaseBasePin = ReleaseBasePin {
-    closure: ApprovedSourceClosure::Linked,
-    source_closure_blake3: PINNED_RELEASE_SOURCE_CLOSURE_LINKED,
-    lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256,
-    libleanshared_sha256: PINNED_LIBLEANSHARED_435_SHA256,
-    libinit_shared_sha256: PINNED_LIBINIT_SHARED_435_SHA256,
-    build_config_tag: RELEASE_BASE_BUILD_CONFIG_TAG,
-    module_olean_blake3s: &[
+);
+const RELEASE_BASE_PIN_LEAF_VIRTIO_RX_CONSUME: ReleaseBasePin =
+    make_base_pin(ApprovedSourceClosure::Leaf(LeafKernel::VirtioRxConsumeValidate), OLEANS_VIRTIO_RX);
+const RELEASE_BASE_PIN_LEAF_VIRTIO_RX_RECYCLE: ReleaseBasePin =
+    make_base_pin(ApprovedSourceClosure::Leaf(LeafKernel::VirtioRxRecycleAvail), OLEANS_VIRTIO_RX);
+const RELEASE_BASE_PIN_LEAF_VIRTIO_TX_RECLAIM: ReleaseBasePin =
+    make_base_pin(ApprovedSourceClosure::Leaf(LeafKernel::VirtioTxReclaimUsed), OLEANS_VIRTIO_TX);
+const RELEASE_BASE_PIN_LEAF_VIRTIO_TX_SUBMIT: ReleaseBasePin =
+    make_base_pin(ApprovedSourceClosure::Leaf(LeafKernel::VirtioTxSubmitAvail), OLEANS_VIRTIO_TX);
+const RELEASE_BASE_PIN_LINKED: ReleaseBasePin = make_base_pin(
+    ApprovedSourceClosure::Linked,
+    &[
         ("NobleMemSem", PIN_OLEAN_NOBLE_MEM_SEM),
         ("X86_64MemSem", PIN_OLEAN_X86_64_MEM_SEM),
         ("X86_64LoopInv", PIN_OLEAN_X86_64_LOOP_INV),
@@ -546,37 +510,14 @@ const RELEASE_BASE_PIN_LINKED: ReleaseBasePin = ReleaseBasePin {
         ("X86_64CallLinkSem", PIN_OLEAN_X86_64_CALL_LINK_SEM),
         ("X86_64ContractSwapSem", PIN_OLEAN_X86_64_CONTRACT_SWAP_SEM),
     ],
-};
-
-const RELEASE_BASE_PIN_STORE_WORLD: ReleaseBasePin = ReleaseBasePin {
-    closure: ApprovedSourceClosure::StoreWorld,
-    source_closure_blake3: PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD,
-    lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256,
-    libleanshared_sha256: PINNED_LIBLEANSHARED_435_SHA256,
-    libinit_shared_sha256: PINNED_LIBINIT_SHARED_435_SHA256,
-    build_config_tag: RELEASE_BASE_BUILD_CONFIG_TAG,
-    module_olean_blake3s: &[
-        ("NobleMemSem", PIN_OLEAN_NOBLE_MEM_SEM),
-        ("X86_64MemSem", PIN_OLEAN_X86_64_MEM_SEM),
-        ("X86_64LoopInv", PIN_OLEAN_X86_64_LOOP_INV),
-        ("X86_64Avx2Sem", PIN_OLEAN_X86_64_AVX2_SEM),
-        ("X86_64Fnv1aSem", PIN_OLEAN_X86_64_FNV1A_SEM),
-        ("X86_64MemEqSem", PIN_OLEAN_X86_64_MEM_EQ_SEM),
-        ("X86_64CksumSem", PIN_OLEAN_X86_64_CKSUM_SEM),
-        ("X86_64RespIndexSem", PIN_OLEAN_X86_64_RESP_INDEX_SEM),
-        ("X86_64CallLinkSem", PIN_OLEAN_X86_64_CALL_LINK_SEM),
-        ("X86_64StoreWorldSem", PIN_OLEAN_X86_64_STORE_WORLD_SEM),
-    ],
-};
-
-const RELEASE_BASE_PIN_STORE_WORLD_CONNECTED_NVME: ReleaseBasePin = ReleaseBasePin {
-    closure: ApprovedSourceClosure::StoreWorldConnectedNvme,
-    source_closure_blake3: PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD_CONNECTED_NVME,
-    lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256,
-    libleanshared_sha256: PINNED_LIBLEANSHARED_435_SHA256,
-    libinit_shared_sha256: PINNED_LIBINIT_SHARED_435_SHA256,
-    build_config_tag: RELEASE_BASE_BUILD_CONFIG_TAG,
-    module_olean_blake3s: &[
+);
+const RELEASE_BASE_PIN_STORE_WORLD: ReleaseBasePin = make_base_pin(
+    ApprovedSourceClosure::StoreWorld,
+    OLEANS_COMPOSED_PARAMETRIC.split_at(10).0,
+);
+const RELEASE_BASE_PIN_STORE_WORLD_CONNECTED_NVME: ReleaseBasePin = make_base_pin(
+    ApprovedSourceClosure::StoreWorldConnectedNvme,
+    &[
         ("NobleMemSem", PIN_OLEAN_NOBLE_MEM_SEM),
         ("X86_64MemSem", PIN_OLEAN_X86_64_MEM_SEM),
         ("X86_64LoopInv", PIN_OLEAN_X86_64_LOOP_INV),
@@ -589,16 +530,10 @@ const RELEASE_BASE_PIN_STORE_WORLD_CONNECTED_NVME: ReleaseBasePin = ReleaseBaseP
         ("X86_64StoreWorldSem", PIN_OLEAN_X86_64_STORE_WORLD_SEM),
         ("NobleNvmeConnectedE2E", PIN_OLEAN_NOBLE_NVME_CONNECTED_E2E),
     ],
-};
-
-const RELEASE_BASE_PIN_GPU_CONNECTED_E2E: ReleaseBasePin = ReleaseBasePin {
-    closure: ApprovedSourceClosure::GpuConnectedE2E,
-    source_closure_blake3: PINNED_RELEASE_SOURCE_CLOSURE_GPU_CONNECTED_E2E,
-    lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256,
-    libleanshared_sha256: PINNED_LIBLEANSHARED_435_SHA256,
-    libinit_shared_sha256: PINNED_LIBINIT_SHARED_435_SHA256,
-    build_config_tag: RELEASE_BASE_BUILD_CONFIG_TAG,
-    module_olean_blake3s: &[
+);
+const RELEASE_BASE_PIN_GPU_CONNECTED_E2E: ReleaseBasePin = make_base_pin(
+    ApprovedSourceClosure::GpuConnectedE2E,
+    &[
         ("NobleMemSem", PIN_OLEAN_NOBLE_MEM_SEM),
         ("X86_64MemSem", PIN_OLEAN_X86_64_MEM_SEM),
         ("X86_64LoopInv", PIN_OLEAN_X86_64_LOOP_INV),
@@ -611,26 +546,26 @@ const RELEASE_BASE_PIN_GPU_CONNECTED_E2E: ReleaseBasePin = ReleaseBasePin {
         ("X86_64StoreWorldSem", PIN_OLEAN_X86_64_STORE_WORLD_SEM),
         ("NobleGpuConnectedE2E", PIN_OLEAN_NOBLE_GPU_CONNECTED_E2E),
     ],
-};
-
-const RELEASE_BASE_PIN_STORE_WORLD_REGALLOC: ReleaseBasePin = ReleaseBasePin {
-    closure: ApprovedSourceClosure::StoreWorldRegalloc,
-    source_closure_blake3: PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD_REGALLOC,
-    lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256,
-    libleanshared_sha256: PINNED_LIBLEANSHARED_435_SHA256,
-    libinit_shared_sha256: PINNED_LIBINIT_SHARED_435_SHA256,
-    build_config_tag: RELEASE_BASE_BUILD_CONFIG_TAG,
-    module_olean_blake3s: &[("X86_64RegAllocSem", PIN_OLEAN_X86_64_REGALLOC_SEM)],
-};
-
-const RELEASE_BASE_PIN_STORE_WORLD_REGALLOC_LINKED: ReleaseBasePin = ReleaseBasePin {
-    closure: ApprovedSourceClosure::StoreWorldRegallocLinked,
-    source_closure_blake3: PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD_REGALLOC_LINKED,
-    lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256,
-    libleanshared_sha256: PINNED_LIBLEANSHARED_435_SHA256,
-    libinit_shared_sha256: PINNED_LIBINIT_SHARED_435_SHA256,
-    build_config_tag: RELEASE_BASE_BUILD_CONFIG_TAG,
-    module_olean_blake3s: &[
+);
+const RELEASE_BASE_PIN_STORE_WORLD_REGALLOC: ReleaseBasePin = make_base_pin(
+    ApprovedSourceClosure::StoreWorldRegalloc,
+    &[("X86_64RegAllocSem", PIN_OLEAN_X86_64_REGALLOC_SEM)],
+);
+const RELEASE_BASE_PIN_STORE_WORLD_REGALLOC_LINKED: ReleaseBasePin = make_base_pin(
+    ApprovedSourceClosure::StoreWorldRegallocLinked,
+    OLEANS_COMPOSED_PARAMETRIC.split_at(12).0,
+);
+const RELEASE_BASE_PIN_COMPOSED_NVME_AUTH_E2E: ReleaseBasePin = make_base_pin(
+    ApprovedSourceClosure::ComposedNvmeAuthE2E,
+    OLEANS_COMPOSED_PARAMETRIC.split_at(15).0,
+);
+const RELEASE_BASE_PIN_COMPOSED_NVME_AUTH_PARAMETRIC: ReleaseBasePin = make_base_pin(
+    ApprovedSourceClosure::ComposedNvmeAuthParametric,
+    OLEANS_COMPOSED_PARAMETRIC,
+);
+const RELEASE_BASE_PIN_STORE_WORLD_SUPEROPT: ReleaseBasePin = make_base_pin(
+    ApprovedSourceClosure::StoreWorldSuperopt,
+    &[
         ("NobleMemSem", PIN_OLEAN_NOBLE_MEM_SEM),
         ("X86_64MemSem", PIN_OLEAN_X86_64_MEM_SEM),
         ("X86_64LoopInv", PIN_OLEAN_X86_64_LOOP_INV),
@@ -643,154 +578,34 @@ const RELEASE_BASE_PIN_STORE_WORLD_REGALLOC_LINKED: ReleaseBasePin = ReleaseBase
         ("X86_64StoreWorldSem", PIN_OLEAN_X86_64_STORE_WORLD_SEM),
         ("X86_64RegAllocSem", PIN_OLEAN_X86_64_REGALLOC_SEM),
         ("X86_64RegAllocLinkedSem", PIN_OLEAN_X86_64_REGALLOC_LINKED_SEM),
+        ("X86_64RegAllocSuperoptSem", PIN_OLEAN_X86_64_REGALLOC_SUPEROPT_SEM),
     ],
-};
-
-const RELEASE_BASE_PIN_COMPOSED_NVME_AUTH_E2E: ReleaseBasePin = ReleaseBasePin {
-    closure: ApprovedSourceClosure::ComposedNvmeAuthE2E,
-    source_closure_blake3: PINNED_RELEASE_SOURCE_CLOSURE_COMPOSED_NVME_AUTH_E2E,
-    lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256,
-    libleanshared_sha256: PINNED_LIBLEANSHARED_435_SHA256,
-    libinit_shared_sha256: PINNED_LIBINIT_SHARED_435_SHA256,
-    build_config_tag: RELEASE_BASE_BUILD_CONFIG_TAG,
-    module_olean_blake3s: &[
-        ("NobleMemSem", PIN_OLEAN_NOBLE_MEM_SEM),
-        ("X86_64MemSem", PIN_OLEAN_X86_64_MEM_SEM),
-        ("X86_64LoopInv", PIN_OLEAN_X86_64_LOOP_INV),
-        ("X86_64Avx2Sem", PIN_OLEAN_X86_64_AVX2_SEM),
-        ("X86_64Fnv1aSem", PIN_OLEAN_X86_64_FNV1A_SEM),
-        ("X86_64MemEqSem", PIN_OLEAN_X86_64_MEM_EQ_SEM),
-        ("X86_64CksumSem", PIN_OLEAN_X86_64_CKSUM_SEM),
-        ("X86_64RespIndexSem", PIN_OLEAN_X86_64_RESP_INDEX_SEM),
-        ("X86_64CallLinkSem", PIN_OLEAN_X86_64_CALL_LINK_SEM),
-        ("X86_64StoreWorldSem", PIN_OLEAN_X86_64_STORE_WORLD_SEM),
-        ("X86_64RegAllocSem", PIN_OLEAN_X86_64_REGALLOC_SEM),
-        ("X86_64RegAllocLinkedSem", PIN_OLEAN_X86_64_REGALLOC_LINKED_SEM),
-        (
-            "NobleAuthorityInterfaceSem",
-            PIN_OLEAN_NOBLE_AUTHORITY_INTERFACE_SEM,
-        ),
-        ("NobleRegAllocTraceSem", PIN_OLEAN_NOBLE_REGALLOC_TRACE_SEM),
-        (
-            "NobleComposedNvmeAuthE2E",
-            PIN_OLEAN_NOBLE_COMPOSED_NVME_AUTH_E2E,
-        ),
-    ],
-};
-
-const RELEASE_BASE_PIN_COMPOSED_NVME_AUTH_PARAMETRIC: ReleaseBasePin = ReleaseBasePin {
-    closure: ApprovedSourceClosure::ComposedNvmeAuthParametric,
-    source_closure_blake3: PINNED_RELEASE_SOURCE_CLOSURE_COMPOSED_NVME_AUTH_PARAMETRIC,
-    lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256,
-    libleanshared_sha256: PINNED_LIBLEANSHARED_435_SHA256,
-    libinit_shared_sha256: PINNED_LIBINIT_SHARED_435_SHA256,
-    build_config_tag: RELEASE_BASE_BUILD_CONFIG_TAG,
-    module_olean_blake3s: &[
-        ("NobleMemSem", PIN_OLEAN_NOBLE_MEM_SEM),
-        ("X86_64MemSem", PIN_OLEAN_X86_64_MEM_SEM),
-        ("X86_64LoopInv", PIN_OLEAN_X86_64_LOOP_INV),
-        ("X86_64Avx2Sem", PIN_OLEAN_X86_64_AVX2_SEM),
-        ("X86_64Fnv1aSem", PIN_OLEAN_X86_64_FNV1A_SEM),
-        ("X86_64MemEqSem", PIN_OLEAN_X86_64_MEM_EQ_SEM),
-        ("X86_64CksumSem", PIN_OLEAN_X86_64_CKSUM_SEM),
-        ("X86_64RespIndexSem", PIN_OLEAN_X86_64_RESP_INDEX_SEM),
-        ("X86_64CallLinkSem", PIN_OLEAN_X86_64_CALL_LINK_SEM),
-        ("X86_64StoreWorldSem", PIN_OLEAN_X86_64_STORE_WORLD_SEM),
-        ("X86_64RegAllocSem", PIN_OLEAN_X86_64_REGALLOC_SEM),
-        ("X86_64RegAllocLinkedSem", PIN_OLEAN_X86_64_REGALLOC_LINKED_SEM),
-        (
-            "NobleAuthorityInterfaceSem",
-            PIN_OLEAN_NOBLE_AUTHORITY_INTERFACE_SEM,
-        ),
-        ("NobleRegAllocTraceSem", PIN_OLEAN_NOBLE_REGALLOC_TRACE_SEM),
-        (
-            "NobleComposedNvmeAuthE2E",
-            PIN_OLEAN_NOBLE_COMPOSED_NVME_AUTH_E2E,
-        ),
-        (
-            "NobleNvmeQueueReflectiveSem",
-            PIN_OLEAN_NOBLE_NVME_QUEUE_REFLECTIVE_SEM,
-        ),
-    ],
-};
-
-const RELEASE_BASE_PIN_STORE_WORLD_SUPEROPT: ReleaseBasePin = ReleaseBasePin {
-    closure: ApprovedSourceClosure::StoreWorldSuperopt,
-    source_closure_blake3: PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD_SUPEROPT,
-    lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256,
-    libleanshared_sha256: PINNED_LIBLEANSHARED_435_SHA256,
-    libinit_shared_sha256: PINNED_LIBINIT_SHARED_435_SHA256,
-    build_config_tag: RELEASE_BASE_BUILD_CONFIG_TAG,
-    module_olean_blake3s: &[
-        ("NobleMemSem", PIN_OLEAN_NOBLE_MEM_SEM),
-        ("X86_64MemSem", PIN_OLEAN_X86_64_MEM_SEM),
-        ("X86_64LoopInv", PIN_OLEAN_X86_64_LOOP_INV),
-        ("X86_64Avx2Sem", PIN_OLEAN_X86_64_AVX2_SEM),
-        ("X86_64Fnv1aSem", PIN_OLEAN_X86_64_FNV1A_SEM),
-        ("X86_64MemEqSem", PIN_OLEAN_X86_64_MEM_EQ_SEM),
-        ("X86_64CksumSem", PIN_OLEAN_X86_64_CKSUM_SEM),
-        ("X86_64RespIndexSem", PIN_OLEAN_X86_64_RESP_INDEX_SEM),
-        ("X86_64CallLinkSem", PIN_OLEAN_X86_64_CALL_LINK_SEM),
-        ("X86_64StoreWorldSem", PIN_OLEAN_X86_64_STORE_WORLD_SEM),
-        ("X86_64RegAllocSem", PIN_OLEAN_X86_64_REGALLOC_SEM),
-        ("X86_64RegAllocLinkedSem", PIN_OLEAN_X86_64_REGALLOC_LINKED_SEM),
-        (
-            "X86_64RegAllocSuperoptSem",
-            PIN_OLEAN_X86_64_REGALLOC_SUPEROPT_SEM,
-        ),
-    ],
-};
+);
 
 impl ReleaseBasePin {
     /// Return the compiled-in reviewed warm-cache `ReleaseBasePin` tuple for `closure`.
     pub const fn for_approved_closure(closure: ApprovedSourceClosure) -> Option<&'static Self> {
-        match closure {
-            ApprovedSourceClosure::Leaf(LeafKernel::RespIndexLfAvx512) => {
-                Some(&RELEASE_BASE_PIN_LEAF_RESP_INDEX)
-            }
-            ApprovedSourceClosure::Leaf(LeafKernel::Fnv1aHashU8) => {
-                Some(&RELEASE_BASE_PIN_LEAF_FNV1A)
-            }
-            ApprovedSourceClosure::Leaf(LeafKernel::BytesEqAvx512) => {
-                Some(&RELEASE_BASE_PIN_LEAF_BYTES_EQ)
-            }
-            ApprovedSourceClosure::Leaf(LeafKernel::Rfc1071CksumU8) => {
-                Some(&RELEASE_BASE_PIN_LEAF_CKSUM)
-            }
-            ApprovedSourceClosure::Leaf(LeafKernel::VirtioRxConsumeValidate) => {
-                Some(&RELEASE_BASE_PIN_LEAF_VIRTIO_RX_CONSUME)
-            }
-            ApprovedSourceClosure::Leaf(LeafKernel::VirtioRxRecycleAvail) => {
-                Some(&RELEASE_BASE_PIN_LEAF_VIRTIO_RX_RECYCLE)
-            }
-            ApprovedSourceClosure::Leaf(LeafKernel::VirtioTxReclaimUsed) => {
-                Some(&RELEASE_BASE_PIN_LEAF_VIRTIO_TX_RECLAIM)
-            }
-            ApprovedSourceClosure::Leaf(LeafKernel::VirtioTxSubmitAvail) => {
-                Some(&RELEASE_BASE_PIN_LEAF_VIRTIO_TX_SUBMIT)
-            }
-            ApprovedSourceClosure::Linked => Some(&RELEASE_BASE_PIN_LINKED),
-            ApprovedSourceClosure::StoreWorld => Some(&RELEASE_BASE_PIN_STORE_WORLD),
-            ApprovedSourceClosure::StoreWorldConnectedNvme => {
-                Some(&RELEASE_BASE_PIN_STORE_WORLD_CONNECTED_NVME)
-            }
-            ApprovedSourceClosure::GpuConnectedE2E => Some(&RELEASE_BASE_PIN_GPU_CONNECTED_E2E),
-            ApprovedSourceClosure::StoreWorldRegalloc => {
-                Some(&RELEASE_BASE_PIN_STORE_WORLD_REGALLOC)
-            }
-            ApprovedSourceClosure::StoreWorldRegallocLinked => {
-                Some(&RELEASE_BASE_PIN_STORE_WORLD_REGALLOC_LINKED)
-            }
-            ApprovedSourceClosure::StoreWorldSuperopt => {
-                Some(&RELEASE_BASE_PIN_STORE_WORLD_SUPEROPT)
-            }
-            ApprovedSourceClosure::ComposedNvmeAuthE2E => {
-                Some(&RELEASE_BASE_PIN_COMPOSED_NVME_AUTH_E2E)
-            }
-            ApprovedSourceClosure::ComposedNvmeAuthParametric => {
-                Some(&RELEASE_BASE_PIN_COMPOSED_NVME_AUTH_PARAMETRIC)
-            }
-        }
+        use ApprovedSourceClosure as C;
+        use LeafKernel as L;
+        Some(match closure {
+            C::Leaf(L::RespIndexLfAvx512) => &RELEASE_BASE_PIN_LEAF_RESP_INDEX,
+            C::Leaf(L::Fnv1aHashU8) => &RELEASE_BASE_PIN_LEAF_FNV1A,
+            C::Leaf(L::BytesEqAvx512) => &RELEASE_BASE_PIN_LEAF_BYTES_EQ,
+            C::Leaf(L::Rfc1071CksumU8) => &RELEASE_BASE_PIN_LEAF_CKSUM,
+            C::Leaf(L::VirtioRxConsumeValidate) => &RELEASE_BASE_PIN_LEAF_VIRTIO_RX_CONSUME,
+            C::Leaf(L::VirtioRxRecycleAvail) => &RELEASE_BASE_PIN_LEAF_VIRTIO_RX_RECYCLE,
+            C::Leaf(L::VirtioTxReclaimUsed) => &RELEASE_BASE_PIN_LEAF_VIRTIO_TX_RECLAIM,
+            C::Leaf(L::VirtioTxSubmitAvail) => &RELEASE_BASE_PIN_LEAF_VIRTIO_TX_SUBMIT,
+            C::Linked => &RELEASE_BASE_PIN_LINKED,
+            C::StoreWorld => &RELEASE_BASE_PIN_STORE_WORLD,
+            C::StoreWorldConnectedNvme => &RELEASE_BASE_PIN_STORE_WORLD_CONNECTED_NVME,
+            C::GpuConnectedE2E => &RELEASE_BASE_PIN_GPU_CONNECTED_E2E,
+            C::StoreWorldRegalloc => &RELEASE_BASE_PIN_STORE_WORLD_REGALLOC,
+            C::StoreWorldRegallocLinked => &RELEASE_BASE_PIN_STORE_WORLD_REGALLOC_LINKED,
+            C::StoreWorldSuperopt => &RELEASE_BASE_PIN_STORE_WORLD_SUPEROPT,
+            C::ComposedNvmeAuthE2E => &RELEASE_BASE_PIN_COMPOSED_NVME_AUTH_E2E,
+            C::ComposedNvmeAuthParametric => &RELEASE_BASE_PIN_COMPOSED_NVME_AUTH_PARAMETRIC,
+        })
     }
 
     pub const fn closure(&self) -> ApprovedSourceClosure {
@@ -956,33 +771,6 @@ impl PinnedToolchain {
                 "Lean 4.35 binary is not anchored in immutable /nix/store/",
             ));
         }
-        if tc.lean_binary_sha256 != PINNED_LEAN_435_BINARY_SHA256 {
-            return Err(ReleaseDenial::new(
-                "E_RELEASE_UNPINNED_TOOLCHAIN",
-                format!(
-                    "lean binary SHA-256 `{}` disagrees with compiled-in pin `{PINNED_LEAN_435_BINARY_SHA256}`",
-                    tc.lean_binary_sha256
-                ),
-            ));
-        }
-        if tc.libleanshared_sha256 != PINNED_LIBLEANSHARED_435_SHA256 {
-            return Err(ReleaseDenial::new(
-                "E_RELEASE_UNPINNED_TOOLCHAIN",
-                format!(
-                    "libleanshared SHA-256 `{}` disagrees with compiled-in pin `{PINNED_LIBLEANSHARED_435_SHA256}`",
-                    tc.libleanshared_sha256
-                ),
-            ));
-        }
-        if tc.libinit_shared_sha256 != PINNED_LIBINIT_SHARED_435_SHA256 {
-            return Err(ReleaseDenial::new(
-                "E_RELEASE_UNPINNED_TOOLCHAIN",
-                format!(
-                    "libInit_shared SHA-256 `{}` disagrees with compiled-in pin `{PINNED_LIBINIT_SHARED_435_SHA256}`",
-                    tc.libinit_shared_sha256
-                ),
-            ));
-        }
         let VerifiedIndependentKernelTools {
             leanexport_bin,
             leanexport_sha256,
@@ -994,37 +782,21 @@ impl PinnedToolchain {
             leanchecker_paranoid_sha256,
         } = ind;
 
-        if leanexport_sha256 != PINNED_LEANEXPORT_435_SHA256 {
-            return Err(ReleaseDenial::new(
-                "E_RELEASE_UNPINNED_TOOLCHAIN",
-                format!(
-                    "leanexport SHA-256 `{leanexport_sha256}` disagrees with compiled-in pin `{PINNED_LEANEXPORT_435_SHA256}`"
-                ),
-            ));
-        }
-        if nanoda_sha256 != PINNED_NANODA_435_SHA256 {
-            return Err(ReleaseDenial::new(
-                "E_RELEASE_UNPINNED_TOOLCHAIN",
-                format!(
-                    "nanoda_bin SHA-256 `{nanoda_sha256}` disagrees with compiled-in pin `{PINNED_NANODA_435_SHA256}`"
-                ),
-            ));
-        }
-        if con_ron_sha256 != PINNED_CON_RON_435_SHA256 {
-            return Err(ReleaseDenial::new(
-                "E_RELEASE_UNPINNED_TOOLCHAIN",
-                format!(
-                    "con-ron SHA-256 `{con_ron_sha256}` disagrees with compiled-in pin `{PINNED_CON_RON_435_SHA256}`"
-                ),
-            ));
-        }
-        if leanchecker_paranoid_sha256 != PINNED_LEANCHECKER_PARANOID_435_SHA256 {
-            return Err(ReleaseDenial::new(
-                "E_RELEASE_UNPINNED_TOOLCHAIN",
-                format!(
-                    "leanchecker-paranoid SHA-256 `{leanchecker_paranoid_sha256}` disagrees with compiled-in pin `{PINNED_LEANCHECKER_PARANOID_435_SHA256}`"
-                ),
-            ));
+        for (label, actual, expected) in [
+            ("lean binary", tc.lean_binary_sha256.as_str(), PINNED_LEAN_435_BINARY_SHA256),
+            ("libleanshared", tc.libleanshared_sha256.as_str(), PINNED_LIBLEANSHARED_435_SHA256),
+            ("libInit_shared", tc.libinit_shared_sha256.as_str(), PINNED_LIBINIT_SHARED_435_SHA256),
+            ("leanexport", leanexport_sha256.as_str(), PINNED_LEANEXPORT_435_SHA256),
+            ("nanoda_bin", nanoda_sha256.as_str(), PINNED_NANODA_435_SHA256),
+            ("con-ron", con_ron_sha256.as_str(), PINNED_CON_RON_435_SHA256),
+            ("leanchecker-paranoid", leanchecker_paranoid_sha256.as_str(), PINNED_LEANCHECKER_PARANOID_435_SHA256),
+        ] {
+            if actual != expected {
+                return Err(ReleaseDenial::new(
+                    "E_RELEASE_UNPINNED_TOOLCHAIN",
+                    format!("{label} SHA-256 `{actual}` disagrees with compiled-in pin `{expected}`"),
+                ));
+            }
         }
 
         Ok(Self {
@@ -1381,66 +1153,46 @@ impl SourceSnapshot {
 
         // Explicit per-file in-memory digest verification for Step 2, Step 3, and R5-HW GPU Lean
         // modules BEFORE materializing `0o500`/`0o400` `src_snapshot/` (zero disk TOCTOU).
-        if matches!(
-            approved_closure,
-            ApprovedSourceClosure::ComposedNvmeAuthE2E
-                | ApprovedSourceClosure::ComposedNvmeAuthParametric
-                | ApprovedSourceClosure::GpuConnectedE2E
-                | ApprovedSourceClosure::StoreWorldSuperopt
-        ) {
-            let mut per_file_pins: Vec<(&str, &str)> = Vec::new();
-            if matches!(
-                approved_closure,
-                ApprovedSourceClosure::ComposedNvmeAuthE2E
-                    | ApprovedSourceClosure::ComposedNvmeAuthParametric
-            ) {
-                per_file_pins.push((
-                    "NobleAuthorityInterfaceSem.lean",
-                    PINNED_NOBLE_AUTHORITY_INTERFACE_SEM_LEAN_BLAKE3,
+        let per_file_pins: &[(&str, &str)] = match approved_closure {
+            ApprovedSourceClosure::ComposedNvmeAuthE2E => &[
+                ("NobleAuthorityInterfaceSem.lean", PINNED_NOBLE_AUTHORITY_INTERFACE_SEM_LEAN_BLAKE3),
+                ("NobleRegAllocTraceSem.lean", PINNED_NOBLE_REGALLOC_TRACE_SEM_LEAN_BLAKE3),
+                ("NobleComposedNvmeAuthE2E.lean", PINNED_NOBLE_COMPOSED_NVME_AUTH_E2E_LEAN_BLAKE3),
+            ],
+            ApprovedSourceClosure::ComposedNvmeAuthParametric => &[
+                ("NobleAuthorityInterfaceSem.lean", PINNED_NOBLE_AUTHORITY_INTERFACE_SEM_LEAN_BLAKE3),
+                ("NobleRegAllocTraceSem.lean", PINNED_NOBLE_REGALLOC_TRACE_SEM_LEAN_BLAKE3),
+                ("NobleComposedNvmeAuthE2E.lean", PINNED_NOBLE_COMPOSED_NVME_AUTH_E2E_LEAN_BLAKE3),
+                ("NobleNvmeQueueReflectiveSem.lean", PINNED_NOBLE_NVME_QUEUE_REFLECTIVE_SEM_LEAN_BLAKE3),
+            ],
+            ApprovedSourceClosure::GpuConnectedE2E => &[
+                ("NobleGpuConnectedE2E.lean", PINNED_NOBLE_GPU_CONNECTED_E2E_LEAN_BLAKE3),
+            ],
+            ApprovedSourceClosure::StoreWorldSuperopt => &[
+                ("X86_64RegAllocSuperoptSem.lean", PINNED_X86_64_REGALLOC_SUPEROPT_SEM_LEAN_BLAKE3),
+            ],
+            ApprovedSourceClosure::Leaf(_)
+            | ApprovedSourceClosure::Linked
+            | ApprovedSourceClosure::StoreWorld
+            | ApprovedSourceClosure::StoreWorldConnectedNvme
+            | ApprovedSourceClosure::StoreWorldRegalloc
+            | ApprovedSourceClosure::StoreWorldRegallocLinked => &[],
+        };
+        for &(fname, expected_file_hex) in per_file_pins {
+            let Some((file_digest, _)) = file_digests.get(fname) else {
+                return Err(ReleaseDenial::new(
+                    "E_RELEASE_SOURCE_MISSING",
+                    format!("missing required pinned Lean source `{fname}` in closure"),
                 ));
-                per_file_pins.push((
-                    "NobleRegAllocTraceSem.lean",
-                    PINNED_NOBLE_REGALLOC_TRACE_SEM_LEAN_BLAKE3,
+            };
+            let got_hex = blake3::Hash::from_bytes(*file_digest).to_hex().to_string();
+            if got_hex != expected_file_hex {
+                return Err(ReleaseDenial::new(
+                    "E_RELEASE_UNAPPROVED_SOURCE_CLOSURE",
+                    format!(
+                        "pinned Lean module `{fname}` BLAKE3 `{got_hex}` disagrees with compiled-in pin `{expected_file_hex}`"
+                    ),
                 ));
-                per_file_pins.push((
-                    "NobleComposedNvmeAuthE2E.lean",
-                    PINNED_NOBLE_COMPOSED_NVME_AUTH_E2E_LEAN_BLAKE3,
-                ));
-            }
-            if approved_closure == ApprovedSourceClosure::ComposedNvmeAuthParametric {
-                per_file_pins.push((
-                    "NobleNvmeQueueReflectiveSem.lean",
-                    PINNED_NOBLE_NVME_QUEUE_REFLECTIVE_SEM_LEAN_BLAKE3,
-                ));
-            }
-            if approved_closure == ApprovedSourceClosure::GpuConnectedE2E {
-                per_file_pins.push((
-                    "NobleGpuConnectedE2E.lean",
-                    PINNED_NOBLE_GPU_CONNECTED_E2E_LEAN_BLAKE3,
-                ));
-            }
-            if approved_closure == ApprovedSourceClosure::StoreWorldSuperopt {
-                per_file_pins.push((
-                    "X86_64RegAllocSuperoptSem.lean",
-                    PINNED_X86_64_REGALLOC_SUPEROPT_SEM_LEAN_BLAKE3,
-                ));
-            }
-            for (fname, expected_file_hex) in per_file_pins {
-                let Some((file_digest, _)) = file_digests.get(fname) else {
-                    return Err(ReleaseDenial::new(
-                        "E_RELEASE_SOURCE_MISSING",
-                        format!("missing required pinned Lean source `{fname}` in closure"),
-                    ));
-                };
-                let got_hex = blake3::Hash::from_bytes(*file_digest).to_hex().to_string();
-                if got_hex != expected_file_hex {
-                    return Err(ReleaseDenial::new(
-                        "E_RELEASE_UNAPPROVED_SOURCE_CLOSURE",
-                        format!(
-                            "pinned Lean module `{fname}` BLAKE3 `{got_hex}` disagrees with compiled-in pin `{expected_file_hex}`"
-                        ),
-                    ));
-                }
             }
         }
 
@@ -1481,6 +1233,32 @@ impl SourceSnapshot {
     pub fn file_digests(&self) -> &BTreeMap<String, ([u8; 32], usize)> {
         &self.file_digests
     }
+}
+
+fn reject_nonempty_or_symlink_staging_dir(staged_base_dir: &Path) -> Result<(), ReleaseDenial> {
+    if let Ok(meta) = fs::symlink_metadata(staged_base_dir) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err(ReleaseDenial::new(
+                "E_RELEASE_STAGING_NOT_DIR",
+                format!(
+                    "staged base path `{}` exists as non-directory or symlink",
+                    staged_base_dir.display()
+                ),
+            ));
+        }
+        if let Ok(mut rd) = fs::read_dir(staged_base_dir) {
+            if rd.next().is_some() {
+                return Err(ReleaseDenial::new(
+                    "E_RELEASE_STAGING_NOT_EMPTY",
+                    format!(
+                        "staged base dir `{}` is not empty; refusing pre-populated staging directory",
+                        staged_base_dir.display()
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Private `0o500` `staged_base/` directory containing ONLY privately cold-compiled or
@@ -1640,28 +1418,7 @@ impl AdmittedBaseClosure {
         }
 
         // Fail closed immediately if the staging dir already contains pre-existing files or is a symlink!
-        if let Ok(meta) = fs::symlink_metadata(staged_base_dir) {
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err(ReleaseDenial::new(
-                    "E_RELEASE_STAGING_NOT_DIR",
-                    format!(
-                        "staged base path `{}` exists as non-directory or symlink",
-                        staged_base_dir.display()
-                    ),
-                ));
-            }
-            if let Ok(mut rd) = fs::read_dir(staged_base_dir) {
-                if rd.next().is_some() {
-                    return Err(ReleaseDenial::new(
-                        "E_RELEASE_STAGING_NOT_EMPTY",
-                        format!(
-                            "staged base dir `{}` is not empty; refusing pre-populated staging directory",
-                            staged_base_dir.display()
-                        ),
-                    ));
-                }
-            }
-        }
+        reject_nonempty_or_symlink_staging_dir(staged_base_dir)?;
 
         let mut verified_owned: Vec<(String, Vec<u8>)> =
             Vec::with_capacity(module_olean_blake3s.len());
@@ -1699,28 +1456,7 @@ impl AdmittedBaseClosure {
         snapshot: &SourceSnapshot,
         staged_base_dir: &Path,
     ) -> Result<Self, ReleaseDenial> {
-        if let Ok(meta) = fs::symlink_metadata(staged_base_dir) {
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err(ReleaseDenial::new(
-                    "E_RELEASE_STAGING_NOT_DIR",
-                    format!(
-                        "staged base path `{}` exists as non-directory or symlink",
-                        staged_base_dir.display()
-                    ),
-                ));
-            }
-            if let Ok(mut rd) = fs::read_dir(staged_base_dir) {
-                if rd.next().is_some() {
-                    return Err(ReleaseDenial::new(
-                        "E_RELEASE_STAGING_NOT_EMPTY",
-                        format!(
-                            "staged base dir `{}` is not empty; refusing pre-populated staging directory",
-                            staged_base_dir.display()
-                        ),
-                    ));
-                }
-            }
-        }
+        reject_nonempty_or_symlink_staging_dir(staged_base_dir)?;
 
         let ordered_modules = snapshot.approved_closure().ordered_modules();
         let mut verified_owned: Vec<(String, Vec<u8>)> =

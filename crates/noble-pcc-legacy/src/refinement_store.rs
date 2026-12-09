@@ -38,10 +38,8 @@ use noble_ssa::ssa_surface::{
 };
 
 use noble_pcc::linkset::{PCC_TRUST_MODEL_DUAL_KERNEL, PCC_TRUST_MODEL_LEAN_ONLY};
-use noble_pcc::pcc_elf::{
-    hash_pcc_ssa_source, PINNED_LEANCHECKER_PARANOID_435_SHA256, PINNED_LEANEXPORT_435_SHA256, PINNED_LEAN_435_BINARY_SHA256, PINNED_NANODA_435_SHA256,
-};
-use noble_pcc::pcc_leaf::{ExpectedManifestPin, ManifestFileLock};
+use noble_pcc::pcc_elf::{hash_pcc_ssa_source, PINNED_LEANCHECKER_PARANOID_435_SHA256, PINNED_LEANEXPORT_435_SHA256, PINNED_LEAN_435_BINARY_SHA256, PINNED_NANODA_435_SHA256};
+use crate::pcc_leaf::{ExpectedManifestPin, ManifestFileLock};
 use crate::pcc_mem::{
     derive_scalar_stack_bound_bytes, derive_unbounded_loop_spec, derive_vector_stack_bound_bytes,
     parse_pcc_mem_ssa_function, recompute_mem_stmt_blake3, IndependentKernelRecheckReport,
@@ -9501,7 +9499,7 @@ fn rwkv7_offset_poly(%a: i64, %b: i64) -> i64 {
             assert_eq!(res["native_pcc_call_admissible"], false);
             assert_eq!(res["call_admission_contract"]["kind"], "refinement_only");
             let new_pin = res["store_blake3"].as_str().unwrap();
-            next_prior_pin = noble_pcc::pcc_leaf::parse_expected_manifest_pin(
+            next_prior_pin = crate::pcc_leaf::parse_expected_manifest_pin(
                 new_pin,
                 "--expected-prior-store-blake3",
                 "E_USAGE",
@@ -9997,7 +9995,7 @@ fn fn_b(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
         assert_eq!(res_a["deduplicated"], false);
         assert_eq!(res_a["ref_lowering_backend"], "nssa_module");
         assert_eq!(res_a["impl_lowering_backend"], "nssa_module");
-        let pin_after_a = noble_pcc::pcc_leaf::parse_expected_manifest_pin(
+        let pin_after_a = crate::pcc_leaf::parse_expected_manifest_pin(
             res_a["store_blake3"].as_str().unwrap(),
             "--expected-prior-store-blake3",
             "E_USAGE",
@@ -10032,7 +10030,7 @@ fn fn_b(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
         .expect("registering fn_b from SAME multi-function module must succeed without overwriting fn_a");
         assert_eq!(res_b["store_record_count"], 2);
         assert_eq!(res_b["deduplicated"], false);
-        let pin_after_b = noble_pcc::pcc_leaf::parse_expected_manifest_pin(
+        let pin_after_b = crate::pcc_leaf::parse_expected_manifest_pin(
             res_b["store_blake3"].as_str().unwrap(),
             "--expected-prior-store-blake3",
             "E_USAGE",
@@ -11535,7 +11533,7 @@ fn good(buf.u8 %in, buf %out, %n: i64) -> i64 {
         };
 
         // 1. Wrong digest pin when store is absent -> `E_REFINEMENT_STORE_PRIOR_PIN_MISMATCH`.
-        let wrong_pin = noble_pcc::pcc_leaf::parse_expected_manifest_pin(
+        let wrong_pin = crate::pcc_leaf::parse_expected_manifest_pin(
             &"ab".repeat(32),
             "--expected-prior-store-blake3",
             "E_USAGE",
@@ -11573,7 +11571,7 @@ fn good(buf.u8 %in, buf %out, %n: i64) -> i64 {
         assert_eq!(load_and_verify_store(&store_path).unwrap().store_blake3, pin1_hex);
 
         // 5. Valid `pin1` appends `f2` -> yields `pin2`, and `pin2` deduplicates `f1` cleanly!
-        let pin1 = noble_pcc::pcc_leaf::parse_expected_manifest_pin(
+        let pin1 = crate::pcc_leaf::parse_expected_manifest_pin(
             &pin1_hex,
             "--expected-prior-store-blake3",
             "E_USAGE",
@@ -11585,7 +11583,7 @@ fn good(buf.u8 %in, buf %out, %n: i64) -> i64 {
         assert_ne!(pin2_hex, pin1_hex);
         assert_eq!(res2["store_record_count"], 2);
 
-        let pin2 = noble_pcc::pcc_leaf::parse_expected_manifest_pin(
+        let pin2 = crate::pcc_leaf::parse_expected_manifest_pin(
             &pin2_hex,
             "--expected-prior-store-blake3",
             "E_USAGE",

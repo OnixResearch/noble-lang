@@ -33,9 +33,7 @@ use noble_pcc_core::extent_math::{
     checked_stack_arena_range as core_checked_stack_arena_range,
 };
 use noble_ssa::ir::blake3_domain;
-use noble_pcc::pcc_elf::{
-    emit_lean_byte_list, hash_pcc_ssa_source, PccElfError,
-};
+use noble_pcc::pcc_elf::{emit_lean_byte_list, hash_pcc_ssa_source, PccElfError};
 use crate::pcc_elf_btv::{
     TcbDisclosure, PCC_AUDIT_NONCE_PREFIX,
 };

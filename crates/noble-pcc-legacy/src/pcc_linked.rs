@@ -26,13 +26,10 @@ use noble_ssa::nssa_call_ir::LINKED_CALL_WITNESS_SCHEMA;
 use noble_ssa::nssa_store_world_ir::validate_code_body_subranges;
 use noble_ssa::pcc_ssa::{bytes_to_hex, hash_pcc_text_bytes, PccElfError};
 
-use noble_pcc::pcc_elf::{
-    apply_scrubbed_lean_env_with_paths, compute_base_oleans_manifest_blake3_for, ensure_shared_base_closure_oleans, extract_elf_dynamic_symbol_text_loader_view_only, materialize_readonly_source_snapshot, resolve_and_verify_lean_toolchain, run_command_with_timeout as run_cmd_timeout, run_shared_dual_kernel_recheck, set_mode_checked, stage_verified_oleans_into_dir, verify_and_read_shared_base_oleans_manifest, verify_semantics_closure_pin, BaseOleanClosureSpec, EnsureBaseClosureOleansParams, LeanSandbox, LeanTrustOptions, SharedDualKernelParams, DEFAULT_LEAN_BIN, DEFAULT_PROOF_DIR, MAX_PCC_LINKED_TEXT_BYTES, PINNED_LEAN_435_BINARY_SHA256, PINNED_LIBLEANSHARED_435_SHA256,
-};
-use noble_pcc::pcc_store_world::{
-    parse_expected_dest_store_pin, publish_immutable_no_replace, validate_callee_store_pin,
-    write_unique_exclusive_tmp, ExpectedDestStorePin,
-};
+use noble_pcc::pcc_elf::{apply_scrubbed_lean_env_with_paths, extract_elf_dynamic_symbol_text_loader_view_only, resolve_and_verify_lean_toolchain, set_mode_checked, LeanTrustOptions, DEFAULT_LEAN_BIN, DEFAULT_PROOF_DIR, MAX_PCC_LINKED_TEXT_BYTES, PINNED_LEAN_435_BINARY_SHA256, PINNED_LIBLEANSHARED_435_SHA256};
+use crate::pcc_legacy_runner::{compute_base_oleans_manifest_blake3_for, ensure_shared_base_closure_oleans, materialize_readonly_source_snapshot, run_command_with_timeout as run_cmd_timeout, run_shared_dual_kernel_recheck, stage_verified_oleans_into_dir, verify_and_read_shared_base_oleans_manifest, verify_semantics_closure_pin, BaseOleanClosureSpec, EnsureBaseClosureOleansParams, LeanSandbox, SharedDualKernelParams};
+use noble_pcc::pcc_store_world::validate_callee_store_pin;
+use crate::pcc_store_world_cli::{parse_expected_dest_store_pin, publish_immutable_no_replace, write_unique_exclusive_tmp, ExpectedDestStorePin};
 use noble_pcc::release::check::{
     classify_trust_model, is_release_pinned_trust, DevDiagnostic, LinkedObligationInput,
     ReleaseChecker,
@@ -44,6 +41,7 @@ use noble_pcc::release::custody::{
 use noble_pcc::release::receipt::ReleaseReceipt;
 
 pub use noble_pcc::pcc_linked::*;
+pub use crate::pcc_legacy_runner::{parse_and_validate_pure_kernel_axioms, validate_leanchecker_paranoid_output, BaseOleansManifest, LegacyOleanBytes};
 
 const LINKED_OLEAN_BUILD_TIMEOUT_MS: u64 = 300_000;
 const LINKED_INDEPENDENT_KERNEL_TIMEOUT_MS: u64 = 600_000;
@@ -568,7 +566,7 @@ pub fn publish_verified_callee_olean_and_binding_atomic(
     store_olean_dir: &Path,
     canon_ids: &CanonicalCalleeIdentifiers,
     rec: &CalleeRecord,
-    verified_olean: &VerifiedOleanBytes,
+    verified_olean: &LegacyOleanBytes,
     semantics_closure_blake3: &str,
 ) -> Result<CalleeOleanBinding, PccElfError> {
     let lean_module = canon_ids.lean_module();
@@ -654,7 +652,7 @@ pub fn publish_verified_callee_olean_and_binding_atomic(
 pub fn publish_verified_callee_olean(
     store_olean_dir: &Path,
     canon_ids: &CanonicalCalleeIdentifiers,
-    verified_olean: &VerifiedOleanBytes,
+    verified_olean: &LegacyOleanBytes,
 ) -> Result<(), PccElfError> {
     let dest_olean = store_olean_dir.join(format!("{}.olean", canon_ids.lean_module()));
     publish_immutable_no_replace(
@@ -1696,7 +1694,7 @@ fn resolve_linked_dest_store_prior_pin(
 fn publish_verified_linked_callee_to_store(
     register_store_path: &Path,
     canon_ids: &CanonicalCalleeIdentifiers,
-    verified_olean: &VerifiedOleanBytes,
+    verified_olean: &LegacyOleanBytes,
     mut rec: CalleeRecord,
     semantics_blake3: &str,
     prior_pin: &CalleeStorePriorPin,
@@ -2000,7 +1998,7 @@ fn verify_and_read_base_oleans_manifest(
     expected_semantics_blake3: &str,
     expected_lean_binary_sha256: &str,
     trust: &LeanTrustOptions,
-) -> Result<(BaseOleansManifest, BTreeMap<String, VerifiedOleanBytes>), PccElfError> {
+) -> Result<(BaseOleansManifest, BTreeMap<String, LegacyOleanBytes>), PccElfError> {
     verify_and_read_shared_base_oleans_manifest(
         &CALL_LINK_BASE_SPEC,
         olean_dir,
@@ -2030,7 +2028,7 @@ pub fn verify_base_oleans_manifest(
 /// explicitly admitted `CertifiedCaller`s into private read-only `staged_base_dir` (`0o400` files
 /// inside `0o500` dir). Never touches or re-reads any external cache directory!
 pub fn stage_admitted_linked_oleans_from_verified(
-    base_oleans: &BTreeMap<String, VerifiedOleanBytes>,
+    base_oleans: &BTreeMap<String, LegacyOleanBytes>,
     admitted_callees: &[AdmittedCalleeOlean],
     exclude_mod_name: Option<&str>,
     staged_base_dir: &Path,
@@ -2117,7 +2115,7 @@ struct EnsureCallLinkOleansParams<'a> {
 
 fn ensure_call_link_oleans(
     params: EnsureCallLinkOleansParams<'_>,
-) -> Result<(BTreeMap<String, VerifiedOleanBytes>, bool), PccElfError> {
+) -> Result<(BTreeMap<String, LegacyOleanBytes>, bool), PccElfError> {
     ensure_shared_base_closure_oleans(&EnsureBaseClosureOleansParams {
         spec: &CALL_LINK_BASE_SPEC,
         source_snapshot: params.source_snapshot,
@@ -2443,7 +2441,7 @@ pub fn run_verify_linked_pcc_with_profile(
             leanexport_sha256: evidence.leanexport_sha256().to_string(),
             nanoda_sha256: evidence.nanoda_sha256().to_string(),
         };
-        let compiled_olean = evidence.compiled_module_olean().clone();
+        let compiled_olean = LegacyOleanBytes::from_verified(evidence.compiled_module_olean());
         let release_trust_model = release_receipt.trust_model().to_string();
         let release_receipt_b3 = release_receipt.receipt_blake3().to_string();
         (
@@ -3251,7 +3249,7 @@ pub fn verify_and_read_certified_callee_olean_binding_with_trust(
         )
     })?;
     let _ = olean_bytes;
-    let verified_olean = noble_pcc::pcc_elf::read_regular_olean_authenticated(
+    let verified_olean = crate::pcc_legacy_runner::read_regular_olean_authenticated(
         Path::new(dir),
         lean_module,
         expected_olean_hash,
@@ -3377,10 +3375,14 @@ pub fn verify_and_read_certified_callee_olean_binding_with_trust(
         }
     }
 
-    Ok((
-        PathBuf::from(dir),
-        AdmittedCalleeOlean::from_verified(lean_module.clone(), verified_olean),
-    ))
+    let admitted = AdmittedCalleeOlean::from_authenticated_bytes(
+        lean_module.clone(),
+        verified_olean.as_bytes().to_vec(),
+        verified_olean.blake3(),
+        "E_PCC_OLEAN_HASH_MISMATCH",
+        &format!("callee `{}` olean", rec.canonical_name),
+    )?;
+    Ok((PathBuf::from(dir), admitted))
 }
 
 
@@ -3388,11 +3390,11 @@ pub fn verify_and_read_certified_callee_olean_binding_with_trust(
 mod tests {
     use super::*;
 
-    fn test_verified_olean_from_bytes(bytes: Vec<u8>) -> VerifiedOleanBytes {
+    fn test_verified_olean_from_bytes(bytes: Vec<u8>) -> LegacyOleanBytes {
         let dir = LeanSandbox::create("test_vo_bytes").expect("sandbox");
         let b3 = blake3::hash(&bytes).to_hex().to_string();
         std::fs::write(dir.root.join("TestMod.olean"), &bytes).expect("write test olean");
-        noble_pcc::pcc_elf::read_regular_olean_authenticated(
+        crate::pcc_legacy_runner::read_regular_olean_authenticated(
             &dir.root,
             "TestMod",
             &b3,
@@ -3401,7 +3403,7 @@ mod tests {
         .expect("authenticate test olean bytes")
     }
 
-    fn test_verified_olean_from_path(path: &Path) -> Result<VerifiedOleanBytes, PccElfError> {
+    fn test_verified_olean_from_path(path: &Path) -> Result<LegacyOleanBytes, PccElfError> {
         let bytes = std::fs::read(path).map_err(|e| PccElfError::new("E_IO", e.to_string()))?;
         let b3 = blake3::hash(&bytes).to_hex().to_string();
         let dir = path.parent().ok_or_else(|| PccElfError::new("E_IO", "no parent"))?;
@@ -3409,7 +3411,7 @@ mod tests {
             .file_stem()
             .and_then(|s| s.to_str())
             .ok_or_else(|| PccElfError::new("E_IO", "no stem"))?;
-        noble_pcc::pcc_elf::read_regular_olean_authenticated(
+        crate::pcc_legacy_runner::read_regular_olean_authenticated(
             dir,
             stem,
             &b3,
@@ -4643,15 +4645,25 @@ fn mid_demo(buf.u8 %buf, %n: i64, %salt: i64) -> i64 {
         )
         .expect("write stale self olean");
 
+        let legit_v = test_verified_olean_from_bytes(legit_bytes.clone());
+        let stale_v = test_verified_olean_from_bytes(stale_self_bytes);
         let admitted = vec![
-            AdmittedCalleeOlean::from_verified(
+            AdmittedCalleeOlean::from_authenticated_bytes(
                 legit_callee.to_string(),
-                test_verified_olean_from_bytes(legit_bytes.clone()),
-            ),
-            AdmittedCalleeOlean::from_verified(
+                legit_v.as_bytes().to_vec(),
+                legit_v.blake3(),
+                "E_PCC_OLEAN_HASH_MISMATCH",
+                "test legit",
+            )
+            .expect("legit admitted"),
+            AdmittedCalleeOlean::from_authenticated_bytes(
                 stale_self.to_string(),
-                test_verified_olean_from_bytes(stale_self_bytes),
-            ),
+                stale_v.as_bytes().to_vec(),
+                stale_v.blake3(),
+                "E_PCC_OLEAN_HASH_MISMATCH",
+                "test stale",
+            )
+            .expect("stale admitted"),
         ];
 
         stage_admitted_linked_oleans(
@@ -5545,7 +5557,7 @@ fn callee_b(buf.u8 %buf, %n: i64) -> i64 {
                       src: &str,
                       bytes: &[u8],
                       canon: &CanonicalCalleeIdentifiers,
-                      olean: &VerifiedOleanBytes| CalleeRecord {
+                      olean: &LegacyOleanBytes| CalleeRecord {
             origin: CalleeOrigin::CertifiedCaller {
                 depth: parsed.depth,
                 lean_module: canon.lean_module().to_string(),

@@ -16,9 +16,7 @@ use noble_ssa::nssa_store_world_ir::validate_code_body_subranges;
 use noble_ssa::pcc_ssa::hash_pcc_text_bytes;
 
 use noble_pcc::linkset::*;
-use noble_pcc::pcc_elf::{
-    PINNED_LEANCHECKER_PARANOID_435_SHA256, PINNED_LEANEXPORT_435_SHA256, PINNED_LEAN_435_BINARY_SHA256, PINNED_NANODA_435_SHA256,
-};
+use noble_pcc::pcc_elf::{PINNED_LEANCHECKER_PARANOID_435_SHA256, PINNED_LEANEXPORT_435_SHA256, PINNED_LEAN_435_BINARY_SHA256, PINNED_NANODA_435_SHA256};
 use crate::pcc_leaf::{
     canonical_leaf_text_hex, compute_leaf_ssa_blake3, compute_leaf_stmt_blake3,
     is_pinned_leaf_semantics, render_leaf_verification_lean, run_verify_leaf_pcc, LeafKernel,
@@ -35,11 +33,8 @@ use noble_pcc::pcc_report::{
 use crate::pcc_report::{
     build_v2_release_receipt_check, parse_optional_untrusted_release_receipt, validate_v2_release_receipt_against_outer, OwnedV2ReleaseReceiptCheck,
 };
-use noble_pcc::pcc_store_world::{
-    run_verify_store_world_pcc, StoreWorldProgram, VerifyStoreWorldPccArgs,
-    VerifyStoreWorldPccReceipt, PCC_STORE_WORLD_RECEIPT_SCHEMA,
-    PINNED_STORE_WORLD_SEMANTICS_BLAKE3,
-};
+use noble_pcc::pcc_store_world::{StoreWorldProgram, VerifyStoreWorldPccReceipt, PCC_STORE_WORLD_RECEIPT_SCHEMA, PINNED_STORE_WORLD_SEMANTICS_BLAKE3};
+use crate::pcc_store_world_cli::{run_verify_store_world_pcc, VerifyStoreWorldPccArgs};
 use noble_pcc::refinement_store::ProofScope;
 use noble_pcc::release::check::{decode_hex_32, Subject};
 use noble_pcc::release::custody::{ApprovedSourceClosure, RELEASE_TRUST_MODEL};
@@ -9911,9 +9906,7 @@ mod tests {
             execute_admit_linkset_bundles, NodeReceiptBinding, PccReceiptBundle,
             TrustedBundleCommitmentEntry, TrustedNodeCommitment,
         };
-        use noble_pcc::pcc_elf::{
-    PINNED_LEANCHECKER_PARANOID_435_SHA256, PINNED_LEANEXPORT_435_SHA256, PINNED_LEAN_435_BINARY_SHA256, PINNED_NANODA_435_SHA256,
-};
+        use noble_pcc::pcc_elf::{PINNED_LEANCHECKER_PARANOID_435_SHA256, PINNED_LEANEXPORT_435_SHA256, PINNED_LEAN_435_BINARY_SHA256, PINNED_NANODA_435_SHA256};
         use crate::pcc_linked::{
             LinkedNanodaReport, VerifyLinkedPccReceipt, PCC_LINKED_RECEIPT_SCHEMA,
             PINNED_CALL_LINK_SEMANTICS_BLAKE3,

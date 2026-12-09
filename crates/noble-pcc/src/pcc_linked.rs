@@ -21,10 +21,6 @@ use noble_ssa::nssa_call_ir::{
 use noble_ssa::pcc_ssa::PccElfError;
 
 use crate::pcc_elf::validate_carrier_fn_name;
-pub use crate::pcc_elf::{
-    parse_and_validate_pure_kernel_axioms, validate_leanchecker_paranoid_output,
-    BaseOleansManifest,
-};
 
 /// Schema tag for `verify-linked-pcc` verification receipts.
 pub const PCC_LINKED_RECEIPT_SCHEMA: &str = "noble-pcc-linked-verify/v1";
@@ -474,6 +470,21 @@ impl AdmittedCalleeOlean {
         Self { lean_module, olean }
     }
 
+    /// Construct an `AdmittedCalleeOlean` by authenticating `.olean` bytes against an explicit
+    /// 64-hex BLAKE3 pin fail-closed.
+    pub fn from_authenticated_bytes(
+        lean_module: String,
+        bytes: Vec<u8>,
+        expected_blake3: &str,
+        err_code: &'static str,
+        context: &str,
+    ) -> Result<Self, PccElfError> {
+        let normalized = crate::pcc_elf::normalize_hash_64_hex(expected_blake3, context)?;
+        let olean =
+            VerifiedOleanBytes::from_authenticated_bytes(bytes, &normalized, err_code, context)?;
+        Ok(Self { lean_module, olean })
+    }
+
     pub fn olean(&self) -> &VerifiedOleanBytes {
         &self.olean
     }
@@ -490,43 +501,15 @@ impl AdmittedCalleeOlean {
 fn fmt_lean_stmt(stmt: &ScalarCallStmt, out: &mut String, indent: usize) {
     match stmt {
         ScalarCallStmt::Nop => out.push_str(".nop"),
-        ScalarCallStmt::SetConst { dst, imm } => {
-            out.push_str(&format!(".setConst {dst} (0x{imm:016x}#64)"));
+        ScalarCallStmt::SetConst { dst, imm } => out.push_str(&format!(".setConst {dst} (0x{imm:016x}#64)")),
+        ScalarCallStmt::Copy { dst, src } => out.push_str(&format!(".copy {dst} {src}")),
+        ScalarCallStmt::BinOp { op, dst, lhs, rhs } => out.push_str(&format!(".binOp {} {dst} {lhs} {rhs}", op.lean_ctor())),
+        ScalarCallStmt::Load { width, dst, base, idx } => out.push_str(&format!(".load {} {dst} {base} {idx}", width.lean_ctor())),
+        ScalarCallStmt::Call { dst, callee_idx, callee_hash, args } => {
+            let joined = args.iter().map(usize::to_string).collect::<Vec<_>>().join(", ");
+            out.push_str(&format!(".call {dst} {callee_idx} \"{callee_hash}\" [{joined}]"));
         }
-        ScalarCallStmt::Copy { dst, src } => {
-            out.push_str(&format!(".copy {dst} {src}"));
-        }
-        ScalarCallStmt::BinOp { op, dst, lhs, rhs } => {
-            out.push_str(&format!(".binOp {} {dst} {lhs} {rhs}", op.lean_ctor()));
-        }
-        ScalarCallStmt::Load {
-            width,
-            dst,
-            base,
-            idx,
-        } => {
-            out.push_str(&format!(".load {} {dst} {base} {idx}", width.lean_ctor()));
-        }
-        ScalarCallStmt::Call {
-            dst,
-            callee_idx,
-            callee_hash,
-            args,
-        } => {
-            out.push_str(&format!(".call {dst} {callee_idx} \"{callee_hash}\" ["));
-            for (i, a) in args.iter().enumerate() {
-                if i > 0 {
-                    out.push_str(", ");
-                }
-                out.push_str(&a.to_string());
-            }
-            out.push(']');
-        }
-        ScalarCallStmt::IfNz {
-            cond,
-            then_body,
-            else_body,
-        } => {
+        ScalarCallStmt::IfNz { cond, then_body, else_body } => {
             let pad = " ".repeat(indent);
             out.push_str(&format!(".ifNz {cond}\n{pad}("));
             fmt_lean_stmt(then_body, out, indent + 2);
@@ -534,11 +517,7 @@ fn fmt_lean_stmt(stmt: &ScalarCallStmt, out: &mut String, indent: usize) {
             fmt_lean_stmt(else_body, out, indent + 2);
             out.push(')');
         }
-        ScalarCallStmt::ForLoop {
-            count_slot,
-            iter_slot,
-            body,
-        } => {
+        ScalarCallStmt::ForLoop { count_slot, iter_slot, body } => {
             let pad = " ".repeat(indent);
             out.push_str(&format!(".forLoop {count_slot} {iter_slot}\n{pad}("));
             fmt_lean_stmt(body, out, indent + 2);
@@ -546,8 +525,7 @@ fn fmt_lean_stmt(stmt: &ScalarCallStmt, out: &mut String, indent: usize) {
         }
         ScalarCallStmt::Pair(a, b) => {
             let pad = " ".repeat(indent);
-            out.push_str(".pair\n");
-            out.push_str(&format!("{pad}("));
+            out.push_str(&format!(".pair\n{pad}("));
             fmt_lean_stmt(a, out, indent + 2);
             out.push_str(&format!(")\n{pad}("));
             fmt_lean_stmt(b, out, indent + 2);
@@ -557,68 +535,28 @@ fn fmt_lean_stmt(stmt: &ScalarCallStmt, out: &mut String, indent: usize) {
 }
 
 fn fmt_lean_entry_pre(pre: &EntryExtentPre, out: &mut String) {
-    out.push_str("  { readableConst := [");
-    for (i, &(a, n)) in pre.readable_const.iter().enumerate() {
-        if i > 0 {
-            out.push_str(", ");
-        }
-        out.push_str(&format!("({a}, {n})"));
-    }
-    out.push_str("],\n    writableConst := [");
-    for (i, &(a, n)) in pre.writable_const.iter().enumerate() {
-        if i > 0 {
-            out.push_str(", ");
-        }
-        out.push_str(&format!("({a}, {n})"));
-    }
-    out.push_str("],\n    readableSlices := [");
-    for (i, &(p, l, m)) in pre.readable_slices.iter().enumerate() {
-        if i > 0 {
-            out.push_str(", ");
-        }
-        out.push_str(&format!("({p}, {l}, {m})"));
-    }
-    out.push_str("],\n    readableTables := [");
-    for (i, t) in pre.readable_tables.iter().enumerate() {
-        if i > 0 {
-            out.push_str(", ");
-        }
-        let ptr_s = match t.indir_ptr_off {
-            Some(v) => format!("some {v}"),
-            None => "none".to_string(),
-        };
-        let len_s = match t.indir_len_off {
-            Some(v) => format!("some {v}"),
-            None => "none".to_string(),
-        };
-        out.push_str(&format!(
-            "{{ baseArgIdx := {}, maskArgIdx := {}, strideShift := {}, maxMask := {}, indirPtrOff := {ptr_s}, indirLenOff := {len_s} }}",
-            t.base_arg_idx, t.mask_arg_idx, t.stride_shift, t.max_mask
-        ));
-    }
-    out.push_str("],\n    argBounds := [");
-    for (i, &(a, lo, hi)) in pre.arg_bounds.iter().enumerate() {
-        if i > 0 {
-            out.push_str(", ");
-        }
-        out.push_str(&format!("({a}, {lo}, {hi})"));
-    }
-    out.push_str("] }\n");
+    let join_pairs = |xs: &[(usize, u64)]| xs.iter().map(|(a, n)| format!("({a}, {n})")).collect::<Vec<_>>().join(", ");
+    let slices = pre.readable_slices.iter().map(|(p, l, m)| format!("({p}, {l}, {m})")).collect::<Vec<_>>().join(", ");
+    let opt = |v: Option<u64>| v.map_or_else(|| "none".to_string(), |x| format!("some {x}"));
+    let tables = pre.readable_tables.iter().map(|t| format!(
+        "{{ baseArgIdx := {}, maskArgIdx := {}, strideShift := {}, maxMask := {}, indirPtrOff := {}, indirLenOff := {} }}",
+        t.base_arg_idx, t.mask_arg_idx, t.stride_shift, t.max_mask, opt(t.indir_ptr_off), opt(t.indir_len_off)
+    )).collect::<Vec<_>>().join(", ");
+    let bounds = pre.arg_bounds.iter().map(|(a, lo, hi)| format!("({a}, {lo}, {hi})")).collect::<Vec<_>>().join(", ");
+    out.push_str(&format!(
+        "  {{ readableConst := [{}],\n    writableConst := [{}],\n    readableSlices := [{slices}],\n    readableTables := [{tables}],\n    argBounds := [{bounds}] }}\n",
+        join_pairs(&pre.readable_const),
+        join_pairs(&pre.writable_const),
+    ));
 }
 
 fn fmt_lean_chunks(def_name: &str, bytes: &[u8], out: &mut String) {
     out.push_str(&format!("def {def_name} : List (List UInt8) := [\n"));
     let chunks: Vec<&[u8]> = bytes.chunks(LEAN_CODE_CHUNK_BYTES).collect();
     for (ci, chunk) in chunks.iter().enumerate() {
-        out.push_str("  [");
-        for (bi, &b) in chunk.iter().enumerate() {
-            if bi > 0 {
-                out.push_str(", ");
-            }
-            out.push_str(&format!("0x{b:02x}"));
-        }
+        let vals = chunk.iter().map(|b| format!("0x{b:02x}")).collect::<Vec<_>>().join(", ");
         let comma = if ci + 1 < chunks.len() { "," } else { "" };
-        out.push_str(&format!("]{comma}\n"));
+        out.push_str(&format!("  [{vals}]{comma}\n"));
     }
     out.push_str("]\n\n");
 }
@@ -976,23 +914,7 @@ pub fn render_consumer_linked_pcc_lean(
          \x20\x20(ymmInit : YmmReg → Ymm) (zmmHiInit : YmmReg → BitVec 256) (kInit : KReg → BitVec 64) :\n\
          \x20\x20∀ lc ∈ {mod_prefix}LinkedCallees ymmInit zmmHiInit kInit, CalleeFramePreserving lc.contract := by\n"
     ));
-    if frame_proofs.is_empty() {
-        out.push_str("  intro lc hlc\n  cases hlc\n\n");
-    } else if frame_proofs.len() == 1 {
-        out.push_str(&format!(
-            "  intro lc hlc\n  simp only [{mod_prefix}LinkedCallees, List.mem_cons, List.not_mem_nil, or_false] at hlc\n  subst hlc\n  exact {}\n\n",
-            frame_proofs[0]
-        ));
-    } else {
-        let disj_pattern = vec!["rfl"; frame_proofs.len()].join(" | ");
-        out.push_str(&format!(
-            "  intro lc hlc\n  simp only [{mod_prefix}LinkedCallees, List.mem_cons, List.not_mem_nil, or_false] at hlc\n  rcases hlc with {disj_pattern}\n"
-        ));
-        for fp in &frame_proofs {
-            out.push_str(&format!("  · exact {fp}\n"));
-        }
-        out.push('\n');
-    }
+    crate::pcc_store_world::emit_lean_list_mem_proof(&mut out, "lc", "hlc", &format!("{mod_prefix}LinkedCallees"), &frame_proofs, "  ", true);
 
     // 7. Top-level ExecLinkedBinary + EntryPre->ProgSafe + stepBound + StackMemDisjoint theorem
     //    quantified UNIVERSALLY over arbitrary incoming vector & opmask state `(ymmInit, zmmHiInit, kInit)`!
@@ -1044,23 +966,7 @@ pub fn render_consumer_linked_pcc_lean(
              \x20\x20(ymmInit : YmmReg → Ymm) (zmmHiInit : YmmReg → BitVec 256) (kInit : KReg → BitVec 64) :\n\
              \x20\x20∀ lc ∈ {mod_prefix}LinkedCallees ymmInit zmmHiInit kInit, CalleeResourceSound lc.execFn lc.peakStackFn lc.calleeBytes lc.contract := by\n"
         ));
-        if res_proofs.is_empty() {
-            out.push_str("  intro lc hlc\n  cases hlc\n\n");
-        } else if res_proofs.len() == 1 {
-            out.push_str(&format!(
-                "  intro lc hlc\n  simp only [{mod_prefix}LinkedCallees, List.mem_cons, List.not_mem_nil, or_false] at hlc\n  subst hlc\n  exact {}\n\n",
-                res_proofs[0]
-            ));
-        } else {
-            let disj_pattern = vec!["rfl"; res_proofs.len()].join(" | ");
-            out.push_str(&format!(
-                "  intro lc hlc\n  simp only [{mod_prefix}LinkedCallees, List.mem_cons, List.not_mem_nil, or_false] at hlc\n  rcases hlc with {disj_pattern}\n"
-            ));
-            for rp in res_proofs {
-                out.push_str(&format!("  · exact {rp}\n"));
-            }
-            out.push('\n');
-        }
+        crate::pcc_store_world::emit_lean_list_mem_proof(&mut out, "lc", "hlc", &format!("{mod_prefix}LinkedCallees"), res_proofs, "  ", true);
 
         out.push_str(&format!(
             "theorem {mod_prefix}_inclusive_resource_sound\n\

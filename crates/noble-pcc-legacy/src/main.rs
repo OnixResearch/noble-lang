@@ -7,8 +7,13 @@ fn print_usage() {
         "noble-pcc-legacy 0.1.0 — Legacy Pre-StoreWorld PCC & Refinement Store CLI\n\
          \n\
          Subcommands:\n\
-           verify-elf-pcc          Verify scalar ELF64 PCC certificate in Lean 4.35\n\
-           prove-elf-btv           Prove & embed scalar ELF64 BTV note\n\
+           verify-elf-pcc                  Verify scalar ELF64 PCC certificate in Lean 4.35\n\
+           verify-leaf-pcc                 Verify HW-56 proved leaf kernel against ELF64\n\
+           verify-linked-pcc               Verify compositional linked ELF64 binary\n\
+           verify-store-world-pcc          Verify StoreWorld linked ELF64 binary\n\
+           verify-store-world-regalloc-pcc Verify register-allocated StoreWorld ELF64 binary\n\
+           certify-sw-base                 Build & certify X86_64StoreWorldSem base .olean cache\n\
+           prove-elf-btv                   Prove & embed scalar ELF64 BTV note\n\
            verify-mem-pcc          Verify memory/loop/SIMD ELF64 PCC certificate\n\
            prove-mem-btv           Prove & embed memory/loop/SIMD ELF64 BTV note\n\
            verify-nanoda-export    Independently verify a Lean NDJSON export with nanoda_bin\n\

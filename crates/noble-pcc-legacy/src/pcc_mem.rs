@@ -18,9 +18,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use noble_pcc::pcc_elf::{
-    apply_scrubbed_lean_env, apply_scrubbed_lean_env_with_paths, create_exclusive_private_sandbox_dir, create_unique_private_sandbox_root, extract_elf_symbol_text, hash_pcc_ssa_source, normalize_hash_64_hex, resolve_and_verify_independent_kernel_tools, resolve_and_verify_lean_toolchain, validate_carrier_fn_name, validate_carrier_ssa_ident, LeanTrustOptions, PccElfError, DEFAULT_LEAN_BIN, DEFAULT_PROOF_DIR, ELF64_EHDR_SIZE, ELF64_SHDR_MIN_SIZE, ELFCLASS64, ELFDATA2LSB, ELF_MAGIC, MAX_PCC_NOTE_BYTES, MAX_PCC_SSA_BYTES, MAX_PCC_TEXT_BYTES, PINNED_LEANCHECKER_PARANOID_435_SHA256, PINNED_LEANEXPORT_435_SHA256, PINNED_LEAN_435_BINARY_SHA256, PINNED_NANODA_435_SHA256, SHN_LORESERVE, SHN_XINDEX, SHT_NOTE,
-};
+use noble_pcc::pcc_elf::{apply_scrubbed_lean_env, apply_scrubbed_lean_env_with_paths, create_exclusive_private_sandbox_dir, create_unique_private_sandbox_root, extract_elf_symbol_text, hash_pcc_ssa_source, normalize_hash_64_hex, resolve_and_verify_independent_kernel_tools, resolve_and_verify_lean_toolchain, validate_carrier_fn_name, validate_carrier_ssa_ident, LeanTrustOptions, PccElfError, DEFAULT_LEAN_BIN, DEFAULT_PROOF_DIR, ELF64_EHDR_SIZE, ELF64_SHDR_MIN_SIZE, ELFCLASS64, ELFDATA2LSB, ELF_MAGIC, MAX_PCC_NOTE_BYTES, MAX_PCC_SSA_BYTES, MAX_PCC_TEXT_BYTES, PINNED_LEANCHECKER_PARANOID_435_SHA256, PINNED_LEANEXPORT_435_SHA256, PINNED_LEAN_435_BINARY_SHA256, PINNED_NANODA_435_SHA256, SHN_LORESERVE, SHN_XINDEX, SHT_NOTE};
 use crate::pcc_elf_btv::{
     generate_audit_nonce_hex, validate_carrier_hex_bytes,
 };
@@ -3617,9 +3615,8 @@ pub fn default_mem_lean_bin() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use noble_pcc::pcc_elf::{
-    current_effective_uid, hash_pcc_text_bytes, verify_private_cache_dir,
-};
+    use noble_pcc::pcc_elf::{current_effective_uid, hash_pcc_text_bytes};
+use crate::pcc_legacy_runner::{verify_private_cache_dir};
 use crate::pcc_elf_btv::{
     PCC_OLEAN_MANIFEST_SCHEMA,
 };

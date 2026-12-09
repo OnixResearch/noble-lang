@@ -1871,54 +1871,7 @@ impl AdmittedOsImage {
         h.update(&max_unverified_rx_bytes.to_le_bytes());
         h.update(&(admitted_entries.len() as u64).to_le_bytes());
         for entry in &admitted_entries {
-            let AdmittedEntry {
-                image_blake3,
-                image_generation,
-                rx_range,
-                entry_vaddr,
-                proof_slot_vaddr,
-                entry_symbol,
-                spec_id,
-                contract_id,
-                abi_id,
-                canonical_ssa_blake3,
-                impl_cert_blake3,
-                source_observation_model,
-                target_observation_model,
-                composition_theorem_name,
-                assumptions,
-                release_receipt_blake3,
-            } = entry;
-            h.update(image_blake3);
-            h.update(&image_generation.to_le_bytes());
-            h.update(&rx_range.vaddr().to_le_bytes());
-            h.update(&rx_range.file_offset().to_le_bytes());
-            h.update(&rx_range.len().to_le_bytes());
-            h.update(&rx_range.range_blake3());
-            h.update(&entry_vaddr.to_le_bytes());
-            match proof_slot_vaddr {
-                Some(va) => {
-                    h.update(&[1u8]);
-                    h.update(&va.to_le_bytes());
-                }
-                None => {
-                    h.update(&[0u8]);
-                }
-            }
-            update_len_prefixed_str(&mut h, entry_symbol);
-            h.update(spec_id);
-            h.update(contract_id);
-            h.update(abi_id);
-            h.update(canonical_ssa_blake3);
-            h.update(impl_cert_blake3);
-            update_len_prefixed_str(&mut h, source_observation_model);
-            update_len_prefixed_str(&mut h, target_observation_model);
-            update_len_prefixed_str(&mut h, composition_theorem_name);
-            h.update(&(assumptions.len() as u64).to_le_bytes());
-            for a in assumptions {
-                update_len_prefixed_str(&mut h, a);
-            }
-            h.update(release_receipt_blake3);
+            update_admitted_entry_digest(&mut h, entry);
         }
         let admitted_image_digest = *h.finalize().as_bytes();
 
@@ -1943,15 +1896,7 @@ impl AdmittedOsImage {
 
     /// Assemble a sealed Step 2 [`AdmittedOsImage`] consuming ALL 5 independent sealed witnesses +
     /// the verified detached human approval record on ONE immutable [`LoaderImage<StaticPvh>`] &
-    /// generation:
-    /// 1. [`VerifiedR5BootAudit`] (`audit_static_pvh_boot_bound(&R5_COMPOSED_BOOT_LAYOUT)`),
-    /// 2. [`ComposedNvmeBridgeReceipt`] (`audit_composed_nvme_bridge_for_image` — SAME generation!),
-    /// 3. [`CertifiedRootGraph`] (`validate_with_import_catalog` — `is_import_catalog_verified()`!),
-    /// 4. [`AdmittedEntry`] backed by live triple-kernel `ComposedNvmeAuthE2E` evidence,
-    /// 5. [`RatchetVerdict`] (`evaluate_composed_nvme_ratchets` — SAME generation!),
-    /// 6. [`VerifiedDossierApproval`] pinned to compiled-in Step 2 frozen dossier & approval hashes.
-    ///
-    /// Uses exhaustive field destructuring with ZERO `..` wildcards.
+    /// generation. Uses exhaustive field destructuring with ZERO `..` wildcards.
     pub fn admit_composed_nvme_pvh(
         image: &LoaderImage<StaticPvh>,
         contract: &ComposedNvmePvhContract<'_>,
@@ -1960,6 +1905,50 @@ impl AdmittedOsImage {
         certified_graph: &CertifiedRootGraph,
         bridge_receipt: &ComposedNvmeBridgeReceipt,
         ratchet_verdict: &RatchetVerdict,
+    ) -> Result<Self, LoaderImageError> {
+        Self::admit_composed_nvme_pvh_inner(
+            image,
+            contract,
+            (boot_audit, root_admitted, None),
+            (certified_graph, bridge_receipt, ratchet_verdict),
+        )
+    }
+
+    /// Private Step 3 candidate-parametric admission constructor (`pub(crate)` ONLY!).
+    pub(crate) fn admit_composed_nvme_parametric_pvh(
+        input: ComposedNvmeParametricAdmissionInput<'_>,
+    ) -> Result<Self, LoaderImageError> {
+        let ComposedNvmeParametricAdmissionInput {
+            image,
+            contract,
+            boot_audit,
+            root_admitted,
+            root_evidence,
+            certified_graph,
+            bridge_receipt,
+            ratchet_verdict,
+        } = input;
+        Self::admit_composed_nvme_pvh_inner(
+            image,
+            contract,
+            (boot_audit, root_admitted, Some(root_evidence)),
+            (certified_graph, bridge_receipt, ratchet_verdict),
+        )
+    }
+
+    fn admit_composed_nvme_pvh_inner(
+        image: &LoaderImage<StaticPvh>,
+        contract: &ComposedNvmePvhContract<'_>,
+        (boot_audit, root_admitted, root_evidence_opt): (
+            VerifiedR5BootAudit,
+            AdmittedEntry,
+            Option<&ReleaseEvidence>,
+        ),
+        (certified_graph, bridge_receipt, ratchet_verdict): (
+            &CertifiedRootGraph,
+            &ComposedNvmeBridgeReceipt,
+            &RatchetVerdict,
+        ),
     ) -> Result<Self, LoaderImageError> {
         let ComposedNvmePvhContract {
             profile_name,
@@ -1973,6 +1962,14 @@ impl AdmittedOsImage {
             expected_child_count,
         } = *contract;
 
+        if root_evidence_opt.is_some() && profile_name != "r5-hw-authorized-nvme-submit" {
+            return Err(LoaderImageError::new(
+                E_PROFILE_BEHAVIORAL_ONLY_UNSUPPORTED,
+                format!(
+                    "admit_composed_nvme_parametric_pvh is strictly restricted to `r5-hw-authorized-nvme-submit`, refusing `{profile_name}`"
+                ),
+            ));
+        }
         if profile_name.trim().is_empty() || expected_dossier_blake3 == [0u8; 32] {
             return Err(LoaderImageError::new(
                 E_PROFILE_EMPTY_SPEC,
@@ -1980,8 +1977,6 @@ impl AdmittedOsImage {
             ));
         }
 
-        // Blocker #6(3) + Blocker #9: Enforce compiled-in pinned frozen dossier digest AND verified
-        // detached human approval record (NEVER accept an arbitrary caller-supplied nonzero digest!).
         let pinned_dossier =
             decode_hex_32(PINNED_STEP2_COMPOSED_AUTH_NVME_DOSSIER_BLAKE3, "pinned_dossier")
                 .map_err(|e| LoaderImageError::new(E_PROFILE_DOSSIER_NOT_PINNED, e.message))?;
@@ -2009,7 +2004,6 @@ impl AdmittedOsImage {
             ));
         }
 
-        // Witness 1: Verus static PVH boot/PT audit bound to this exact image & generation.
         if boot_audit.image_blake3() != image.image_blake3()
             || boot_audit.image_generation() != image.image_generation()
         {
@@ -2041,7 +2035,6 @@ impl AdmittedOsImage {
             ));
         }
 
-        // Witness 4: Root AdmittedEntry against ProfileEntry (exhaustive, ZERO `..` wildcards).
         let ProfileEntry {
             entry_symbol,
             entry_vaddr,
@@ -2058,20 +2051,6 @@ impl AdmittedOsImage {
             missing_obligation_reason,
         } = root_entry;
 
-        let (expected_canonical_ssa_blake3, expected_artifact_blake3) = match candidate_pin {
-            CandidatePinPolicy::PinnedCandidate {
-                expected_canonical_ssa_blake3,
-                expected_artifact_blake3,
-            } => (*expected_canonical_ssa_blake3, *expected_artifact_blake3),
-            CandidatePinPolicy::BehavioralContractOnly => {
-                return Err(LoaderImageError::new(
-                    E_PROFILE_BEHAVIORAL_ONLY_UNSUPPORTED,
-                    format!(
-                        "profile `{profile_name}` cannot admit `{entry_symbol}`: CandidatePinPolicy::BehavioralContractOnly is unsupported"
-                    ),
-                ));
-            }
-        };
         if !*connected_proof_available {
             let detail = missing_obligation_reason
                 .as_deref()
@@ -2092,16 +2071,137 @@ impl AdmittedOsImage {
                 "root AdmittedEntry does not belong to this LoaderImage instance/generation",
             ));
         }
+
+        struct ParametricDigestExtra {
+            cand_ssa: [u8; 32],
+            cand_imp: [u8; 32],
+            cand_bytes: [u8; 32],
+            cand_stack: u64,
+            root_peak: u64,
+        }
+        let mut parametric_digest_extra: Option<ParametricDigestExtra> = None;
+        let expected_peak_stack_opt: Option<u64>;
+
+        if let Some(root_evidence) = root_evidence_opt {
+            if *candidate_pin != CandidatePinPolicy::BehavioralContractOnly {
+                return Err(LoaderImageError::new(
+                    E_PROFILE_COMPOSED_WITNESS_MISMATCH,
+                    "admit_composed_nvme_parametric_pvh requires CandidatePinPolicy::BehavioralContractOnly",
+                ));
+            }
+            let (
+                ev_fn_name,
+                ev_root_ssa_blake3,
+                ev_elf_text_blake3,
+                cand_nvme_ssa_blake3,
+                cand_nvme_import_id,
+                cand_nvme_bytes_blake3,
+                cand_nvme_stack_bytes,
+                root_peak_stack_bytes,
+                ev_connected_theorem,
+                ev_callee_count,
+            ) = extract_parametric_subject_fields(root_evidence)?;
+
+            let expected_closure = decode_hex_32(
+                ApprovedSourceClosure::ComposedNvmeAuthParametric.pinned_source_closure_blake3(),
+                "parametric_closure",
+            )
+            .map_err(|e| LoaderImageError::new(E_PROFILE_COMPOSED_WITNESS_MISMATCH, e.message))?;
+            let expected_peak = COMPOSED_NVME_PARAMETRIC_ROOT_CALLER_OVERHEAD_STACK_BYTES as u64
+                + (COMPOSED_NVME_PARAMETRIC_PINNED_CHILDREN_MAX_STACK_BYTES as u64)
+                    .max(cand_nvme_stack_bytes);
+            if root_evidence.trust_model() != RELEASE_TRUST_MODEL
+                || *root_evidence.source_closure_blake3() != expected_closure
+                || ev_connected_theorem != COMPOSED_NVME_AUTH_PARAMETRIC_THEOREM
+                || root_evidence.connected_composition_theorem()
+                    != Some(COMPOSED_NVME_AUTH_PARAMETRIC_THEOREM)
+                || ev_callee_count != expected_child_count
+                || cand_nvme_stack_bytes == 0
+                || cand_nvme_stack_bytes % 8 != 0
+                || cand_nvme_stack_bytes > COMPOSED_NVME_PARAMETRIC_CHILD3_MAX_STACK_BYTES as u64
+                || root_peak_stack_bytes != expected_peak
+                || root_peak_stack_bytes > COMPOSED_NVME_PARAMETRIC_ROOT_MAX_STACK_BYTES as u64
+                || root_evidence.certified_max_stack_bytes() != Some(root_peak_stack_bytes)
+            {
+                return Err(LoaderImageError::new(
+                    E_PROFILE_COMPOSED_WITNESS_MISMATCH,
+                    format!(
+                        "parametric ReleaseEvidence failed trust/closure/stack invariants (cand_stack={cand_nvme_stack_bytes}, root_peak={root_peak_stack_bytes}, certified={:?})",
+                        root_evidence.certified_max_stack_bytes()
+                    ),
+                ));
+            }
+            let ev_receipt = ReleaseReceipt::from_evidence(root_evidence);
+            let ev_receipt_b3 = decode_hex_32(ev_receipt.receipt_blake3(), "ev_receipt_blake3")
+                .map_err(|e| {
+                    LoaderImageError::new(E_PROFILE_COMPOSED_WITNESS_MISMATCH, e.message)
+                })?;
+            let min_linked_len = (COMPOSED_NVME_PARAMETRIC_CHILD3_OFFSET + 1) as u64;
+            let max_linked_len = (COMPOSED_NVME_PARAMETRIC_CHILD3_OFFSET
+                + COMPOSED_NVME_PARAMETRIC_CHILD3_MAX_CODE_BYTES)
+                as u64;
+            if root_admitted.entry_symbol() != ev_fn_name
+                || root_admitted.rx_range().len() < min_linked_len
+                || root_admitted.rx_range().len() > max_linked_len
+                || root_admitted.rx_range().len() > *expected_len
+                || root_admitted.canonical_ssa_blake3() != ev_root_ssa_blake3
+                || root_admitted.rx_range().range_blake3() != ev_elf_text_blake3
+                || root_admitted.rx_range().range_blake3() != *root_evidence.artifact_blake3()
+                || root_admitted.release_receipt_blake3() != ev_receipt_b3
+            {
+                return Err(LoaderImageError::new(
+                    E_PROFILE_COMPOSED_WITNESS_MISMATCH,
+                    format!(
+                        "parametric root AdmittedEntry `{}` disagrees with live ReleaseEvidence or profile contract `{profile_name}`",
+                        root_admitted.entry_symbol()
+                    ),
+                ));
+            }
+            parametric_digest_extra = Some(ParametricDigestExtra {
+                cand_ssa: cand_nvme_ssa_blake3,
+                cand_imp: cand_nvme_import_id,
+                cand_bytes: cand_nvme_bytes_blake3,
+                cand_stack: cand_nvme_stack_bytes,
+                root_peak: root_peak_stack_bytes,
+            });
+            expected_peak_stack_opt = Some(root_peak_stack_bytes);
+        } else {
+            let (expected_canonical_ssa_blake3, expected_artifact_blake3) = match candidate_pin {
+                CandidatePinPolicy::PinnedCandidate {
+                    expected_canonical_ssa_blake3,
+                    expected_artifact_blake3,
+                } => (*expected_canonical_ssa_blake3, *expected_artifact_blake3),
+                CandidatePinPolicy::BehavioralContractOnly => {
+                    return Err(LoaderImageError::new(
+                        E_PROFILE_BEHAVIORAL_ONLY_UNSUPPORTED,
+                        format!(
+                            "profile `{profile_name}` cannot admit `{entry_symbol}`: CandidatePinPolicy::BehavioralContractOnly is unsupported"
+                        ),
+                    ));
+                }
+            };
+            if root_admitted.rx_range().len() != *expected_len
+                || root_admitted.canonical_ssa_blake3() != expected_canonical_ssa_blake3
+                || root_admitted.rx_range().range_blake3() != expected_artifact_blake3
+            {
+                return Err(LoaderImageError::new(
+                    E_PROFILE_COMPOSED_WITNESS_MISMATCH,
+                    format!(
+                        "root AdmittedEntry `{}` disagrees with compiled profile contract `{profile_name}`",
+                        root_admitted.entry_symbol()
+                    ),
+                ));
+            }
+            expected_peak_stack_opt = None;
+        }
+
         if root_admitted.entry_symbol() != entry_symbol.as_str()
             || root_admitted.entry_vaddr() != *entry_vaddr
             || root_admitted.proof_slot_vaddr() != Some(*entry_vaddr)
             || root_admitted.rx_range().vaddr() != *entry_vaddr
-            || root_admitted.rx_range().len() != *expected_len
             || root_admitted.spec_id() != *expected_spec_id
             || root_admitted.contract_id() != *expected_contract_id
             || root_admitted.abi_id() != *expected_abi_id
-            || root_admitted.canonical_ssa_blake3() != expected_canonical_ssa_blake3
-            || root_admitted.rx_range().range_blake3() != expected_artifact_blake3
             || root_admitted.source_observation_model() != required_source_observation_model.as_str()
             || root_admitted.target_observation_model() != required_target_observation_model.as_str()
             || root_admitted.composition_theorem_name() != required_composition_theorem.as_str()
@@ -2116,8 +2216,6 @@ impl AdmittedOsImage {
             ));
         }
 
-        // Witness 3: Permit-aware CertifiedRootGraph bound to the SAME image & generation,
-        // and STRICTLY minted via `validate_with_import_catalog` (Blocker #6(2)).
         if certified_graph.image_blake3() != image.image_blake3()
             || certified_graph.image_generation() != image.image_generation()
         {
@@ -2137,20 +2235,25 @@ impl AdmittedOsImage {
             || *certified_graph.root_linked_range() != *root_admitted.rx_range()
             || certified_graph.nonroot_rx_ranges().len() != expected_child_count
             || certified_graph.node_count() != expected_child_count.saturating_add(1)
+            || expected_peak_stack_opt.is_some_and(|peak| {
+                certified_graph.root_peak_stack_bytes() != peak
+                    || certified_graph.root_peak_stack_bytes()
+                        > COMPOSED_NVME_PARAMETRIC_ROOT_MAX_STACK_BYTES as u64
+            })
         {
             return Err(LoaderImageError::new(
                 E_PROFILE_COMPOSED_WITNESS_MISMATCH,
                 format!(
-                    "CertifiedRootGraph (admitted={}, root_va=0x{:x}, children={}, nodes={}) disagrees with composed contract",
+                    "CertifiedRootGraph (admitted={}, root_va=0x{:x}, children={}, nodes={}, peak_stack={}) disagrees with composed contract",
                     certified_graph.admit_receipt().admitted,
                     certified_graph.root_entry_vaddr(),
                     certified_graph.nonroot_rx_ranges().len(),
                     certified_graph.node_count(),
+                    certified_graph.root_peak_stack_bytes(),
                 ),
             ));
         }
 
-        // Witness 2: Hardened composed NVMe bridge audit on the SAME ELF bytes AND generation (Blocker #6(1)).
         if bridge_receipt.image_blake3() != image.image_blake3()
             || bridge_receipt.image_generation() != image.image_generation()
         {
@@ -2188,8 +2291,6 @@ impl AdmittedOsImage {
             ));
         }
 
-        // Recompute non-padding RX coverage strictly from the certified non-padding body union
-        // (`caller_body ∪ 4 child bodies`, excluding inter-function `0xCC` padding!).
         let coverage = image.compute_rx_coverage(certified_graph.proven_body_ranges())?;
         if coverage.admitted_rx_union_bytes != certified_graph.proven_body_union_bytes()
             || coverage.total_exec_rx_bytes != bridge_receipt.total_exec_mapped_bytes()
@@ -2218,7 +2319,6 @@ impl AdmittedOsImage {
             ));
         }
 
-        // Witness 5: Dual-gate monotonic RX ratchet verdict bound to this image, generation & bridge receipt (Blocker #6(1)).
         if ratchet_verdict.candidate_image_blake3() != image.image_blake3()
             || ratchet_verdict.image_generation() != image.image_generation()
         {
@@ -2260,12 +2360,30 @@ impl AdmittedOsImage {
         let mut h = blake3::Hasher::new();
         h.update(ADMITTED_OS_IMAGE_DOMAIN.as_bytes());
         h.update(&[0u8]);
-        h.update(b"composed-nvme-pvh/v1\0");
+        h.update(if parametric_digest_extra.is_some() {
+            b"composed-nvme-parametric-pvh/v1\0" as &[u8]
+        } else {
+            b"composed-nvme-pvh/v1\0" as &[u8]
+        });
         update_len_prefixed_str(&mut h, profile_name);
         h.update(&image.image_blake3());
         h.update(&image.image_generation().to_le_bytes());
         h.update(&expected_dossier_blake3);
         h.update(&approval_blake3);
+        if let Some(ParametricDigestExtra {
+            cand_ssa,
+            cand_imp,
+            cand_bytes,
+            cand_stack,
+            root_peak,
+        }) = parametric_digest_extra
+        {
+            h.update(&cand_ssa);
+            h.update(&cand_imp);
+            h.update(&cand_bytes);
+            h.update(&cand_stack.to_le_bytes());
+            h.update(&root_peak.to_le_bytes());
+        }
         h.update(&facts.boot_entry_vaddr.to_le_bytes());
         h.update(&facts.xen_phys32_entry.to_le_bytes());
         h.update(&facts.pml4_vaddr.to_le_bytes());
@@ -2277,570 +2395,7 @@ impl AdmittedOsImage {
         h.update(&coverage.admitted_rx_union_bytes.to_le_bytes());
         h.update(&coverage.unverified_rx_bytes.to_le_bytes());
         h.update(&max_unverified_rx_bytes.to_le_bytes());
-        {
-            let AdmittedEntry {
-                image_blake3,
-                image_generation,
-                rx_range,
-                entry_vaddr,
-                proof_slot_vaddr,
-                entry_symbol,
-                spec_id,
-                contract_id,
-                abi_id,
-                canonical_ssa_blake3,
-                impl_cert_blake3,
-                source_observation_model,
-                target_observation_model,
-                composition_theorem_name,
-                assumptions,
-                release_receipt_blake3,
-            } = &root_admitted;
-            h.update(image_blake3);
-            h.update(&image_generation.to_le_bytes());
-            h.update(&rx_range.vaddr().to_le_bytes());
-            h.update(&rx_range.file_offset().to_le_bytes());
-            h.update(&rx_range.len().to_le_bytes());
-            h.update(&rx_range.range_blake3());
-            h.update(&entry_vaddr.to_le_bytes());
-            match proof_slot_vaddr {
-                Some(va) => {
-                    h.update(&[1u8]);
-                    h.update(&va.to_le_bytes());
-                }
-                None => {
-                    h.update(&[0u8]);
-                }
-            }
-            update_len_prefixed_str(&mut h, entry_symbol);
-            h.update(spec_id);
-            h.update(contract_id);
-            h.update(abi_id);
-            h.update(canonical_ssa_blake3);
-            h.update(impl_cert_blake3);
-            update_len_prefixed_str(&mut h, source_observation_model);
-            update_len_prefixed_str(&mut h, target_observation_model);
-            update_len_prefixed_str(&mut h, composition_theorem_name);
-            h.update(&(assumptions.len() as u64).to_le_bytes());
-            for a in assumptions {
-                update_len_prefixed_str(&mut h, a);
-            }
-            h.update(release_receipt_blake3);
-        }
-        let admitted_image_digest = *h.finalize().as_bytes();
-
-        Ok(Self {
-            profile_name: profile_name.to_string(),
-            image_blake3: image.image_blake3(),
-            image_generation: image.image_generation(),
-            boot_audit,
-            admitted_entries: vec![root_admitted],
-            total_exec_rx_bytes: coverage.total_exec_rx_bytes,
-            admitted_rx_union_bytes: coverage.admitted_rx_union_bytes,
-            unverified_rx_bytes: coverage.unverified_rx_bytes,
-            max_unverified_rx_bytes,
-            frozen_dossier_blake3: Some(expected_dossier_blake3),
-            dossier_approval_blake3: Some(approval_blake3),
-            certified_root_graph_blake3: Some(graph_blake3),
-            composed_bridge_receipt_blake3: Some(bridge_blake3),
-            ratchet_verdict_blake3: Some(ratchet_blake3),
-            admitted_image_digest,
-        })
-    }
-
-    /// Private Step 3 candidate-parametric admission constructor (`pub(crate)` ONLY!).
-    ///
-    /// Strictly scoped to profile `"r5-hw-authorized-nvme-submit"` with
-    /// `CandidatePinPolicy::BehavioralContractOnly` backed by live triple-kernel
-    /// `Subject::ComposedNvmeAuthParametric` `ReleaseEvidence` + ALL 5 independent witnesses +
-    /// untouched pinned Step 2 frozen dossier (`c2ab0f53...`) & detached approval (`6a36014a...`)
-    /// on ONE immutable [`LoaderImage<StaticPvh>`] & generation.
-    ///
-    /// Legacy profiles (`r5-hw-nvme-connected`, `r5-hw-composed-authorized-nvme`, `r5-hw-full`)
-    /// remain unconditionally refused for `BehavioralContractOnly` here AND in `admit_entry`,
-    /// `admit_static_pvh`, and `admit_composed_nvme_pvh`.
-    pub(crate) fn admit_composed_nvme_parametric_pvh(
-        input: ComposedNvmeParametricAdmissionInput<'_>,
-    ) -> Result<Self, LoaderImageError> {
-        let ComposedNvmeParametricAdmissionInput {
-            image,
-            contract,
-            boot_audit,
-            root_admitted,
-            root_evidence,
-            certified_graph,
-            bridge_receipt,
-            ratchet_verdict,
-        } = input;
-        let ComposedNvmePvhContract {
-            profile_name,
-            expected_boot_entry_vaddr,
-            expected_pml4_vaddr,
-            expected_guard_vaddr,
-            expected_dossier_blake3,
-            dossier_approval,
-            max_unverified_rx_bytes,
-            root_entry,
-            expected_child_count,
-        } = *contract;
-
-        if profile_name != "r5-hw-authorized-nvme-submit" {
-            return Err(LoaderImageError::new(
-                E_PROFILE_BEHAVIORAL_ONLY_UNSUPPORTED,
-                format!(
-                    "admit_composed_nvme_parametric_pvh is strictly restricted to `r5-hw-authorized-nvme-submit`, refusing `{profile_name}`"
-                ),
-            ));
-        }
-        if expected_dossier_blake3 == [0u8; 32] {
-            return Err(LoaderImageError::new(
-                E_PROFILE_EMPTY_SPEC,
-                "parametric release profile requires non-zero frozen dossier digest",
-            ));
-        }
-
-        // Enforce untouched compiled-in frozen dossier digest AND verified detached human approval.
-        let pinned_dossier =
-            decode_hex_32(PINNED_STEP2_COMPOSED_AUTH_NVME_DOSSIER_BLAKE3, "pinned_dossier")
-                .map_err(|e| LoaderImageError::new(E_PROFILE_DOSSIER_NOT_PINNED, e.message))?;
-        if expected_dossier_blake3 != pinned_dossier {
-            return Err(LoaderImageError::new(
-                E_PROFILE_DOSSIER_NOT_PINNED,
-                format!(
-                    "expected_dossier_blake3 `{}` disagrees with compiled-in pinned frozen dossier `{PINNED_STEP2_COMPOSED_AUTH_NVME_DOSSIER_BLAKE3}`",
-                    blake3::Hash::from_bytes(expected_dossier_blake3).to_hex()
-                ),
-            ));
-        }
-        let pinned_approval =
-            decode_hex_32(PINNED_STEP2_COMPOSED_AUTH_NVME_APPROVAL_BLAKE3, "pinned_approval")
-                .map_err(|e| LoaderImageError::new(E_PROFILE_DOSSIER_APPROVAL_INVALID, e.message))?;
-        if dossier_approval.approval_blake3() != pinned_approval
-            || dossier_approval.dossier_blake3() != expected_dossier_blake3
-            || dossier_approval.spec_id() != root_entry.expected_spec_id
-            || dossier_approval.contract_id() != root_entry.expected_contract_id
-            || dossier_approval.abi_id() != root_entry.expected_abi_id
-        {
-            return Err(LoaderImageError::new(
-                E_PROFILE_DOSSIER_APPROVAL_INVALID,
-                "VerifiedDossierApproval disagrees with pinned frozen dossier/contract/ABI identity",
-            ));
-        }
-
-        // Witness 1: Verus static PVH boot/PT audit bound to this exact image & generation.
-        if boot_audit.image_blake3() != image.image_blake3()
-            || boot_audit.image_generation() != image.image_generation()
-        {
-            return Err(LoaderImageError::new(
-                E_LOADER_IMAGE_MISMATCH,
-                "VerifiedR5BootAudit does not belong to this LoaderImage instance/generation",
-            ));
-        }
-        let facts = boot_audit.facts();
-        if facts.boot_entry_vaddr != expected_boot_entry_vaddr
-            || u64::from(facts.xen_phys32_entry) != expected_boot_entry_vaddr
-            || facts.pml4_vaddr != expected_pml4_vaddr
-            || facts.guard_vaddr != expected_guard_vaddr
-            || !facts.initial_embedded_mappings_only
-        {
-            return Err(LoaderImageError::new(
-                E_PROFILE_BOOT_POLICY_MISMATCH,
-                format!(
-                    "parametric PVH boot audit facts (entry=0x{:x}, xen=0x{:x}, pml4=0x{:x}, guard=0x{:x}, initial_only={}) disagree with profile contract",
-                    facts.boot_entry_vaddr,
-                    facts.xen_phys32_entry,
-                    facts.pml4_vaddr,
-                    facts.guard_vaddr,
-                    facts.initial_embedded_mappings_only,
-                ),
-            ));
-        }
-
-        // Witness 4: Root AdmittedEntry + live triple-kernel `ComposedNvmeAuthParametric` evidence
-        // (exhaustive destructuring, ZERO `..` wildcards!).
-        let ProfileEntry {
-            entry_symbol,
-            entry_vaddr,
-            expected_len,
-            expected_spec_id,
-            expected_contract_id,
-            expected_abi_id,
-            candidate_pin,
-            required_source_observation_model,
-            required_target_observation_model,
-            required_composition_theorem,
-            required_assumptions,
-            connected_proof_available,
-            missing_obligation_reason,
-        } = root_entry;
-
-        if *candidate_pin != CandidatePinPolicy::BehavioralContractOnly {
-            return Err(LoaderImageError::new(
-                E_PROFILE_COMPOSED_WITNESS_MISMATCH,
-                "admit_composed_nvme_parametric_pvh requires CandidatePinPolicy::BehavioralContractOnly",
-            ));
-        }
-        if !*connected_proof_available {
-            let detail = missing_obligation_reason
-                .as_deref()
-                .unwrap_or("connected parametric proof obligation is not discharged");
-            return Err(LoaderImageError::new(
-                E_PROFILE_MISSING_CONNECTED_OBLIGATION,
-                format!("profile `{profile_name}` missing connected obligation: {detail}"),
-            ));
-        }
-
-        let (
-            ev_fn_name,
-            ev_root_ssa_blake3,
-            ev_elf_text_blake3,
-            cand_nvme_ssa_blake3,
-            cand_nvme_import_id,
-            cand_nvme_bytes_blake3,
-            cand_nvme_stack_bytes,
-            root_peak_stack_bytes,
-            ev_connected_theorem,
-            ev_callee_count,
-        ) = match root_evidence.subject() {
-            Subject::ComposedNvmeAuthParametric {
-                fn_name,
-                ssa_blake3,
-                elf_text_blake3,
-                stmt_blake3: _,
-                cand_nvme_ssa_blake3,
-                cand_nvme_import_id,
-                cand_nvme_bytes_blake3,
-                cand_nvme_stack_bytes,
-                root_peak_stack_bytes,
-                connected_theorem,
-                callee_count,
-            } => (
-                fn_name.as_str(),
-                *ssa_blake3,
-                *elf_text_blake3,
-                *cand_nvme_ssa_blake3,
-                *cand_nvme_import_id,
-                *cand_nvme_bytes_blake3,
-                *cand_nvme_stack_bytes,
-                *root_peak_stack_bytes,
-                connected_theorem.as_str(),
-                *callee_count,
-            ),
-            Subject::Leaf { fn_name: _, ssa_blake3: _, elf_text_blake3: _, stmt_blake3: _ }
-            | Subject::Linked { fn_name: _, ssa_blake3: _, elf_text_blake3: _, stmt_blake3: _, callee_count: _ }
-            | Subject::StoreWorld { fn_name: _, ssa_blake3: _, elf_text_blake3: _, stmt_blake3: _ }
-            | Subject::StoreWorldConnectedNvme { fn_name: _, ssa_blake3: _, elf_text_blake3: _, stmt_blake3: _, connected_theorem: _ }
-            | Subject::GpuConnectedE2E { fn_name: _, ssa_blake3: _, elf_text_blake3: _, stmt_blake3: _, connected_theorem: _ }
-            | Subject::StoreWorldRegalloc { fn_name: _, ssa_blake3: _, alloc_map_blake3: _, elf_text_blake3: _, stmt_blake3: _ }
-            | Subject::StoreWorldRegallocLinked { fn_name: _, ssa_blake3: _, alloc_map_blake3: _, elf_text_blake3: _, stmt_blake3: _, callee_count: _ }
-            | Subject::ComposedNvmeAuthE2E { fn_name: _, ssa_blake3: _, elf_text_blake3: _, stmt_blake3: _, connected_theorem: _, callee_count: _ }
-            | Subject::TransitionSpec { spec_name: _, spec_blake3: _, stmt_blake3: _ }
-            | Subject::OptionBVerifiedExport { spec_id: _, contract_id: _, abi_id: _, candidate_ssa_blake3: _, artifact_blake3: _, theorem_name: _, target_theorem_ast_blake3: _ }
-            | Subject::StoreWorldSuperopt { fn_name: _, kernel: _, elf_text_blake3: _, stmt_blake3: _ } => {
-                return Err(LoaderImageError::new(
-                    E_CLAIM_THEOREM_NOT_PROVED_IN_EVIDENCE,
-                    format!(
-                        "admit_composed_nvme_parametric_pvh requires Subject::ComposedNvmeAuthParametric live evidence, got `{}`",
-                        root_evidence.subject().kind_tag()
-                    ),
-                ));
-            }
-        };
-
-        let expected_closure = decode_hex_32(
-            ApprovedSourceClosure::ComposedNvmeAuthParametric.pinned_source_closure_blake3(),
-            "parametric_closure",
-        )
-        .map_err(|e| LoaderImageError::new(E_PROFILE_COMPOSED_WITNESS_MISMATCH, e.message))?;
-        let expected_peak =
-            COMPOSED_NVME_PARAMETRIC_ROOT_CALLER_OVERHEAD_STACK_BYTES as u64
-                + (COMPOSED_NVME_PARAMETRIC_PINNED_CHILDREN_MAX_STACK_BYTES as u64)
-                    .max(cand_nvme_stack_bytes);
-        if root_evidence.trust_model() != RELEASE_TRUST_MODEL
-            || *root_evidence.source_closure_blake3() != expected_closure
-            || ev_connected_theorem != COMPOSED_NVME_AUTH_PARAMETRIC_THEOREM
-            || root_evidence.connected_composition_theorem()
-                != Some(COMPOSED_NVME_AUTH_PARAMETRIC_THEOREM)
-            || ev_callee_count != expected_child_count
-            || cand_nvme_stack_bytes == 0
-            || cand_nvme_stack_bytes % 8 != 0
-            || cand_nvme_stack_bytes > COMPOSED_NVME_PARAMETRIC_CHILD3_MAX_STACK_BYTES as u64
-            || root_peak_stack_bytes != expected_peak
-            || root_peak_stack_bytes > COMPOSED_NVME_PARAMETRIC_ROOT_MAX_STACK_BYTES as u64
-            || root_evidence.certified_max_stack_bytes() != Some(root_peak_stack_bytes)
-        {
-            return Err(LoaderImageError::new(
-                E_PROFILE_COMPOSED_WITNESS_MISMATCH,
-                format!(
-                    "parametric ReleaseEvidence failed trust/closure/stack invariants (cand_stack={cand_nvme_stack_bytes}, root_peak={root_peak_stack_bytes}, certified={:?})",
-                    root_evidence.certified_max_stack_bytes()
-                ),
-            ));
-        }
-
-        let ev_receipt = ReleaseReceipt::from_evidence(root_evidence);
-        let ev_receipt_b3 = decode_hex_32(ev_receipt.receipt_blake3(), "ev_receipt_blake3")
-            .map_err(|e| LoaderImageError::new(E_PROFILE_COMPOSED_WITNESS_MISMATCH, e.message))?;
-
-        let min_linked_len = (COMPOSED_NVME_PARAMETRIC_CHILD3_OFFSET + 1) as u64;
-        let max_linked_len = (COMPOSED_NVME_PARAMETRIC_CHILD3_OFFSET
-            + COMPOSED_NVME_PARAMETRIC_CHILD3_MAX_CODE_BYTES) as u64;
-        if root_admitted.image_blake3() != image.image_blake3()
-            || root_admitted.image_generation() != image.image_generation()
-            || root_admitted.rx_range().image_blake3() != image.image_blake3()
-            || root_admitted.rx_range().image_generation() != image.image_generation()
-        {
-            return Err(LoaderImageError::new(
-                E_LOADER_IMAGE_MISMATCH,
-                "root AdmittedEntry does not belong to this LoaderImage instance/generation",
-            ));
-        }
-        if root_admitted.entry_symbol() != entry_symbol.as_str()
-            || root_admitted.entry_symbol() != ev_fn_name
-            || root_admitted.entry_vaddr() != *entry_vaddr
-            || root_admitted.proof_slot_vaddr() != Some(*entry_vaddr)
-            || root_admitted.rx_range().vaddr() != *entry_vaddr
-            || root_admitted.rx_range().len() < min_linked_len
-            || root_admitted.rx_range().len() > max_linked_len
-            || root_admitted.rx_range().len() > *expected_len
-            || root_admitted.spec_id() != *expected_spec_id
-            || root_admitted.contract_id() != *expected_contract_id
-            || root_admitted.abi_id() != *expected_abi_id
-            || root_admitted.canonical_ssa_blake3() != ev_root_ssa_blake3
-            || root_admitted.rx_range().range_blake3() != ev_elf_text_blake3
-            || root_admitted.rx_range().range_blake3() != *root_evidence.artifact_blake3()
-            || root_admitted.release_receipt_blake3() != ev_receipt_b3
-            || root_admitted.source_observation_model() != required_source_observation_model.as_str()
-            || root_admitted.target_observation_model() != required_target_observation_model.as_str()
-            || root_admitted.composition_theorem_name() != required_composition_theorem.as_str()
-            || root_admitted.assumptions() != required_assumptions.as_slice()
-        {
-            return Err(LoaderImageError::new(
-                E_PROFILE_COMPOSED_WITNESS_MISMATCH,
-                format!(
-                    "parametric root AdmittedEntry `{}` disagrees with live ReleaseEvidence or profile contract `{profile_name}`",
-                    root_admitted.entry_symbol()
-                ),
-            ));
-        }
-
-        // Witness 3: Permit-aware CertifiedRootGraph bound to the SAME image & generation.
-        if certified_graph.image_blake3() != image.image_blake3()
-            || certified_graph.image_generation() != image.image_generation()
-        {
-            return Err(LoaderImageError::new(
-                E_LOADER_IMAGE_MISMATCH,
-                "CertifiedRootGraph does not belong to this LoaderImage instance/generation",
-            ));
-        }
-        if !certified_graph.is_import_catalog_verified() {
-            return Err(LoaderImageError::new(
-                E_PROFILE_GRAPH_CATALOG_UNVERIFIED,
-                "CertifiedRootGraph MUST be minted via validate_with_import_catalog",
-            ));
-        }
-        if !certified_graph.admit_receipt().admitted
-            || certified_graph.root_entry_vaddr() != *entry_vaddr
-            || *certified_graph.root_linked_range() != *root_admitted.rx_range()
-            || certified_graph.nonroot_rx_ranges().len() != expected_child_count
-            || certified_graph.node_count() != expected_child_count.saturating_add(1)
-            || certified_graph.root_peak_stack_bytes() != root_peak_stack_bytes
-            || certified_graph.root_peak_stack_bytes()
-                > COMPOSED_NVME_PARAMETRIC_ROOT_MAX_STACK_BYTES as u64
-        {
-            return Err(LoaderImageError::new(
-                E_PROFILE_COMPOSED_WITNESS_MISMATCH,
-                format!(
-                    "CertifiedRootGraph (admitted={}, root_va=0x{:x}, children={}, peak_stack={}) disagrees with parametric contract (expected peak_stack={root_peak_stack_bytes})",
-                    certified_graph.admit_receipt().admitted,
-                    certified_graph.root_entry_vaddr(),
-                    certified_graph.nonroot_rx_ranges().len(),
-                    certified_graph.root_peak_stack_bytes(),
-                ),
-            ));
-        }
-
-        // Witness 2: Hardened composed NVMe bridge audit on the SAME ELF bytes AND generation.
-        if bridge_receipt.image_blake3() != image.image_blake3()
-            || bridge_receipt.image_generation() != image.image_generation()
-        {
-            return Err(LoaderImageError::new(
-                E_LOADER_IMAGE_MISMATCH,
-                format!(
-                    "ComposedNvmeBridgeReceipt (generation={}) does not belong to this LoaderImage (generation={})",
-                    bridge_receipt.image_generation(),
-                    image.image_generation(),
-                ),
-            ));
-        }
-        if bridge_receipt.elf_e_entry() != expected_boot_entry_vaddr
-            || bridge_receipt.derived_cr3_pml4_vaddr() != expected_pml4_vaddr
-            || bridge_receipt.os_step_vaddr() != *entry_vaddr
-            || !bridge_receipt.boot_mmio_mapper_audited()
-            || !bridge_receipt.boot_region_unreachable_from_runtime()
-            || bridge_receipt.bridge_to_nonroot_subsystem_edges() != 0
-            || bridge_receipt.verified_submit_tx_count() != 1
-            || bridge_receipt.verified_poll_tx_count() != 1
-            || bridge_receipt.proven_body_bytes() != certified_graph.proven_body_union_bytes()
-        {
-            return Err(LoaderImageError::new(
-                E_PROFILE_COMPOSED_WITNESS_MISMATCH,
-                format!(
-                    "ComposedNvmeBridgeReceipt (e_entry=0x{:x}, cr3=0x{:x}, os_step=0x{:x}, nonroot_edges={}, submit_tx={}, poll_tx={}, proven_body={}) disagrees with parametric contract/graph",
-                    bridge_receipt.elf_e_entry(),
-                    bridge_receipt.derived_cr3_pml4_vaddr(),
-                    bridge_receipt.os_step_vaddr(),
-                    bridge_receipt.bridge_to_nonroot_subsystem_edges(),
-                    bridge_receipt.verified_submit_tx_count(),
-                    bridge_receipt.verified_poll_tx_count(),
-                    bridge_receipt.proven_body_bytes(),
-                ),
-            ));
-        }
-
-        // Recompute non-padding RX coverage strictly from the certified non-padding body union.
-        let coverage = image.compute_rx_coverage(certified_graph.proven_body_ranges())?;
-        if coverage.admitted_rx_union_bytes != certified_graph.proven_body_union_bytes()
-            || coverage.total_exec_rx_bytes != bridge_receipt.total_exec_mapped_bytes()
-            || coverage.unverified_rx_bytes != bridge_receipt.unverified_rx_bytes()
-        {
-            return Err(LoaderImageError::new(
-                E_PROFILE_COMPOSED_WITNESS_MISMATCH,
-                format!(
-                    "authoritative RX coverage (total={}, proven={}, unverified={}) disagrees with graph ({}) / bridge ({}, {})",
-                    coverage.total_exec_rx_bytes,
-                    coverage.admitted_rx_union_bytes,
-                    coverage.unverified_rx_bytes,
-                    certified_graph.proven_body_union_bytes(),
-                    bridge_receipt.total_exec_mapped_bytes(),
-                    bridge_receipt.unverified_rx_bytes(),
-                ),
-            ));
-        }
-        if coverage.unverified_rx_bytes > max_unverified_rx_bytes {
-            return Err(LoaderImageError::new(
-                E_PROFILE_UNVERIFIED_RX_CEILING_EXCEEDED,
-                format!(
-                    "profile `{profile_name}` uncovered RX bytes ({}) exceed frozen ceiling ({max_unverified_rx_bytes})",
-                    coverage.unverified_rx_bytes,
-                ),
-            ));
-        }
-
-        // Witness 5: Dual-gate monotonic RX ratchet verdict bound to this image, generation & bridge receipt.
-        if ratchet_verdict.candidate_image_blake3() != image.image_blake3()
-            || ratchet_verdict.image_generation() != image.image_generation()
-        {
-            return Err(LoaderImageError::new(
-                E_LOADER_IMAGE_MISMATCH,
-                format!(
-                    "RatchetVerdict (generation={}) does not belong to this LoaderImage (generation={})",
-                    ratchet_verdict.image_generation(),
-                    image.image_generation(),
-                ),
-            ));
-        }
-        if ratchet_verdict.profile_id() != profile_name
-            || ratchet_verdict.candidate_witness_blake3() != bridge_receipt.receipt_blake3()
-            || ratchet_verdict.bridge_to_nonroot_subsystem_edges() != 0
-            || ratchet_verdict.total_exec_mapped_bytes() != coverage.total_exec_rx_bytes
-            || ratchet_verdict.proven_body_bytes() != coverage.admitted_rx_union_bytes
-            || ratchet_verdict.unverified_rx_bytes() != coverage.unverified_rx_bytes
-            || ratchet_verdict.frozen_ceiling() > max_unverified_rx_bytes
-            || !ratchet_verdict.strict_reduction_satisfied()
-        {
-            return Err(LoaderImageError::new(
-                E_PROFILE_COMPOSED_WITNESS_MISMATCH,
-                format!(
-                    "RatchetVerdict (profile=`{}`, unverified={}, ceiling={}, strict_reduction={}) disagrees with parametric admission contract",
-                    ratchet_verdict.profile_id(),
-                    ratchet_verdict.unverified_rx_bytes(),
-                    ratchet_verdict.frozen_ceiling(),
-                    ratchet_verdict.strict_reduction_satisfied(),
-                ),
-            ));
-        }
-
-        let graph_blake3 = certified_graph.graph_blake3();
-        let bridge_blake3 = bridge_receipt.receipt_blake3();
-        let ratchet_blake3 = ratchet_verdict.verdict_blake3();
-        let approval_blake3 = dossier_approval.approval_blake3();
-
-        let mut h = blake3::Hasher::new();
-        h.update(ADMITTED_OS_IMAGE_DOMAIN.as_bytes());
-        h.update(&[0u8]);
-        h.update(b"composed-nvme-parametric-pvh/v1\0");
-        update_len_prefixed_str(&mut h, profile_name);
-        h.update(&image.image_blake3());
-        h.update(&image.image_generation().to_le_bytes());
-        h.update(&expected_dossier_blake3);
-        h.update(&approval_blake3);
-        h.update(&cand_nvme_ssa_blake3);
-        h.update(&cand_nvme_import_id);
-        h.update(&cand_nvme_bytes_blake3);
-        h.update(&cand_nvme_stack_bytes.to_le_bytes());
-        h.update(&root_peak_stack_bytes.to_le_bytes());
-        h.update(&facts.boot_entry_vaddr.to_le_bytes());
-        h.update(&facts.xen_phys32_entry.to_le_bytes());
-        h.update(&facts.pml4_vaddr.to_le_bytes());
-        h.update(&facts.guard_vaddr.to_le_bytes());
-        h.update(&graph_blake3);
-        h.update(&bridge_blake3);
-        h.update(&ratchet_blake3);
-        h.update(&coverage.total_exec_rx_bytes.to_le_bytes());
-        h.update(&coverage.admitted_rx_union_bytes.to_le_bytes());
-        h.update(&coverage.unverified_rx_bytes.to_le_bytes());
-        h.update(&max_unverified_rx_bytes.to_le_bytes());
-        {
-            let AdmittedEntry {
-                image_blake3,
-                image_generation,
-                rx_range,
-                entry_vaddr,
-                proof_slot_vaddr,
-                entry_symbol,
-                spec_id,
-                contract_id,
-                abi_id,
-                canonical_ssa_blake3,
-                impl_cert_blake3,
-                source_observation_model,
-                target_observation_model,
-                composition_theorem_name,
-                assumptions,
-                release_receipt_blake3,
-            } = &root_admitted;
-            h.update(image_blake3);
-            h.update(&image_generation.to_le_bytes());
-            h.update(&rx_range.vaddr().to_le_bytes());
-            h.update(&rx_range.file_offset().to_le_bytes());
-            h.update(&rx_range.len().to_le_bytes());
-            h.update(&rx_range.range_blake3());
-            h.update(&entry_vaddr.to_le_bytes());
-            match proof_slot_vaddr {
-                Some(va) => {
-                    h.update(&[1u8]);
-                    h.update(&va.to_le_bytes());
-                }
-                None => {
-                    h.update(&[0u8]);
-                }
-            }
-            update_len_prefixed_str(&mut h, entry_symbol);
-            h.update(spec_id);
-            h.update(contract_id);
-            h.update(abi_id);
-            h.update(canonical_ssa_blake3);
-            h.update(impl_cert_blake3);
-            update_len_prefixed_str(&mut h, source_observation_model);
-            update_len_prefixed_str(&mut h, target_observation_model);
-            update_len_prefixed_str(&mut h, composition_theorem_name);
-            h.update(&(assumptions.len() as u64).to_le_bytes());
-            for a in assumptions {
-                update_len_prefixed_str(&mut h, a);
-            }
-            h.update(release_receipt_blake3);
-        }
+        update_admitted_entry_digest(&mut h, &root_admitted);
         let admitted_image_digest = *h.finalize().as_bytes();
 
         Ok(Self {
@@ -3189,6 +2744,26 @@ impl LoaderImage<StaticPvh> {
         requirement: &ProfileEntry,
         proof: &ReplayedKernelClaim,
     ) -> Result<AdmittedEntry, LoaderImageError> {
+        self.admit_entry_inner(requirement, proof, None)
+    }
+
+    /// Private Step 3 candidate-parametric entry admission (`pub(crate)` ONLY!).
+    pub(crate) fn admit_entry_parametric(
+        &self,
+        requirement: &ProfileEntry,
+        proof: &ReplayedKernelClaim,
+        evidence: &ReleaseEvidence,
+        actual_linked_len: u64,
+    ) -> Result<AdmittedEntry, LoaderImageError> {
+        self.admit_entry_inner(requirement, proof, Some((evidence, actual_linked_len)))
+    }
+
+    fn admit_entry_inner(
+        &self,
+        requirement: &ProfileEntry,
+        proof: &ReplayedKernelClaim,
+        parametric: Option<(&ReleaseEvidence, u64)>,
+    ) -> Result<AdmittedEntry, LoaderImageError> {
         let ProfileEntry {
             entry_symbol,
             entry_vaddr,
@@ -3205,52 +2780,111 @@ impl LoaderImage<StaticPvh> {
             missing_obligation_reason,
         } = requirement;
 
-        let (expected_canonical_ssa_blake3, expected_artifact_blake3) = match candidate_pin {
-            CandidatePinPolicy::PinnedCandidate {
-                expected_canonical_ssa_blake3,
-                expected_artifact_blake3,
-            } => (*expected_canonical_ssa_blake3, *expected_artifact_blake3),
-            CandidatePinPolicy::BehavioralContractOnly => {
+        let (rx_len, expected_canonical_ssa_blake3, ev_check) = if let Some((
+            evidence,
+            actual_linked_len,
+        )) = parametric
+        {
+            if *candidate_pin != CandidatePinPolicy::BehavioralContractOnly {
                 return Err(LoaderImageError::new(
-                    E_PROFILE_BEHAVIORAL_ONLY_UNSUPPORTED,
+                    E_LOADER_CLAIM_POLICY_MISMATCH,
                     format!(
-                        "cannot admit `{entry_symbol}` (0x{entry_vaddr:x}, {expected_len} B): CandidatePinPolicy::BehavioralContractOnly is unsupported until Step 3 candidate-parametric obligations land"
+                        "admit_entry_parametric requires CandidatePinPolicy::BehavioralContractOnly for `{entry_symbol}`"
                     ),
                 ));
             }
+            if !*connected_proof_available {
+                let detail = missing_obligation_reason
+                    .as_deref()
+                    .unwrap_or("connected parametric source-to-bytes proof obligation is missing");
+                return Err(LoaderImageError::new(
+                    E_PROFILE_MISSING_CONNECTED_OBLIGATION,
+                    format!("cannot admit `{entry_symbol}` (0x{entry_vaddr:x}): {detail}"),
+                ));
+            }
+            let (ev_fn_name, ev_ssa_blake3, ev_elf_blake3, _, _, _, _, ev_root_peak_stack, _, _) =
+                extract_parametric_subject_fields(evidence)?;
+            if evidence.trust_model() != RELEASE_TRUST_MODEL
+                || evidence.connected_composition_theorem()
+                    != Some(COMPOSED_NVME_AUTH_PARAMETRIC_THEOREM)
+                || evidence.certified_max_stack_bytes() != Some(ev_root_peak_stack)
+                || ev_root_peak_stack > COMPOSED_NVME_PARAMETRIC_ROOT_MAX_STACK_BYTES as u64
+            {
+                return Err(LoaderImageError::new(
+                    E_CLAIM_THEOREM_NOT_PROVED_IN_EVIDENCE,
+                    "admit_entry_parametric ReleaseEvidence lacks valid triple-kernel parametric authority",
+                ));
+            }
+            let min_linked_len = (COMPOSED_NVME_PARAMETRIC_CHILD3_OFFSET + 1) as u64;
+            let max_linked_len = (COMPOSED_NVME_PARAMETRIC_CHILD3_OFFSET
+                + COMPOSED_NVME_PARAMETRIC_CHILD3_MAX_CODE_BYTES)
+                as u64;
+            if actual_linked_len < min_linked_len
+                || actual_linked_len > max_linked_len
+                || actual_linked_len > *expected_len
+            {
+                return Err(LoaderImageError::new(
+                    E_LOADER_ENTRY_OUT_OF_RANGE,
+                    format!(
+                        "parametric entry `{entry_symbol}` length {actual_linked_len} B outside allowed range {min_linked_len}..={} B",
+                        max_linked_len.min(*expected_len)
+                    ),
+                ));
+            }
+            (
+                actual_linked_len,
+                ev_ssa_blake3,
+                Some((ev_fn_name, ev_elf_blake3, evidence)),
+            )
+        } else {
+            let (exp_ssa, exp_art) = match candidate_pin {
+                CandidatePinPolicy::PinnedCandidate {
+                    expected_canonical_ssa_blake3,
+                    expected_artifact_blake3,
+                } => (*expected_canonical_ssa_blake3, *expected_artifact_blake3),
+                CandidatePinPolicy::BehavioralContractOnly => {
+                    return Err(LoaderImageError::new(
+                        E_PROFILE_BEHAVIORAL_ONLY_UNSUPPORTED,
+                        format!(
+                            "cannot admit `{entry_symbol}` (0x{entry_vaddr:x}, {expected_len} B): CandidatePinPolicy::BehavioralContractOnly is unsupported until Step 3 candidate-parametric obligations land"
+                        ),
+                    ));
+                }
+            };
+            if !*connected_proof_available {
+                let detail = missing_obligation_reason
+                    .as_deref()
+                    .unwrap_or("connected source-to-bytes proof obligation is not yet discharged");
+                return Err(LoaderImageError::new(
+                    E_PROFILE_MISSING_CONNECTED_OBLIGATION,
+                    format!(
+                        "cannot admit `{entry_symbol}` (0x{entry_vaddr:x}, {expected_len} B): {detail}"
+                    ),
+                ));
+            }
+            let rx_pre = self.rx_range(*entry_vaddr, *expected_len)?;
+            if rx_pre.range_blake3() != exp_art {
+                return Err(LoaderImageError::new(
+                    E_LOADER_RANGE_BLAKE3_MISMATCH,
+                    format!(
+                        "slot `{entry_symbol}` [0x{entry_vaddr:x}..+0x{expected_len:x}) range BLAKE3 disagrees with profile expected_artifact_blake3"
+                    ),
+                ));
+            }
+            (*expected_len, exp_ssa, None)
         };
 
-        if !*connected_proof_available {
-            let detail = missing_obligation_reason
-                .as_deref()
-                .unwrap_or("connected source-to-bytes proof obligation is not yet discharged");
-            return Err(LoaderImageError::new(
-                E_PROFILE_MISSING_CONNECTED_OBLIGATION,
-                format!(
-                    "cannot admit `{entry_symbol}` (0x{entry_vaddr:x}, {expected_len} B): {detail}"
-                ),
-            ));
-        }
-
-        // Derive the file-backed W^X RX range strictly from compiled policy (NEVER caller input).
-        let rx_range = self.rx_range(*entry_vaddr, *expected_len)?;
-        if rx_range.vaddr() != *entry_vaddr || rx_range.len() != *expected_len {
+        let rx_range = self.rx_range(*entry_vaddr, rx_len)?;
+        if rx_range.vaddr() != *entry_vaddr || rx_range.len() != rx_len {
             return Err(LoaderImageError::new(
                 E_LOADER_ENTRY_OUT_OF_RANGE,
                 "derived RxRange geometry disagrees with ProfileEntry",
             ));
         }
 
-        if rx_range.range_blake3() != expected_artifact_blake3 {
-            return Err(LoaderImageError::new(
-                E_LOADER_RANGE_BLAKE3_MISMATCH,
-                format!(
-                    "slot `{entry_symbol}` [0x{entry_vaddr:x}..+0x{expected_len:x}) range BLAKE3 disagrees with profile expected_artifact_blake3"
-                ),
-            ));
-        }
-
-        if proof.entry_symbol() != entry_symbol.as_str() {
+        if proof.entry_symbol() != entry_symbol.as_str()
+            || ev_check.is_some_and(|(ev_fn, _, _)| proof.entry_symbol() != ev_fn)
+        {
             return Err(LoaderImageError::new(
                 E_LOADER_ENTRY_SYMBOL_MISMATCH,
                 format!(
@@ -3280,11 +2914,17 @@ impl LoaderImage<StaticPvh> {
             }
         }
 
-        if rx_range.range_blake3() != proof.artifact_blake3() {
+        if rx_range.range_blake3() != proof.artifact_blake3()
+            || ev_check.is_some_and(|(_, ev_elf_b3, ev)| {
+                rx_range.range_blake3() != *ev.artifact_blake3()
+                    || rx_range.range_blake3() != ev_elf_b3
+                    || proof.release_claim_id() != *ev.claim_id()
+            })
+        {
             return Err(LoaderImageError::new(
                 E_LOADER_PROOF_ARTIFACT_MISMATCH,
                 format!(
-                    "slot `{entry_symbol}` [0x{entry_vaddr:x}..+0x{expected_len:x}) range BLAKE3 disagrees with ReplayedKernelClaim artifact_blake3"
+                    "slot `{entry_symbol}` [0x{entry_vaddr:x}..+0x{rx_len:x}) range BLAKE3 disagrees with ReplayedKernelClaim artifact_blake3"
                 ),
             ));
         }
@@ -3356,233 +2996,119 @@ impl LoaderImage<StaticPvh> {
             release_receipt_blake3: proof.release_receipt_blake3(),
         })
     }
+}
 
-    /// Private Step 3 candidate-parametric entry admission (`pub(crate)` ONLY!).
-    ///
-    /// Admits a dynamic-length `CandidatePinPolicy::BehavioralContractOnly` composed root entry
-    /// strictly when backed by live triple-kernel `Subject::ComposedNvmeAuthParametric`
-    /// `ReleaseEvidence` + matching `ReplayedKernelClaim` on this exact `LoaderImage<StaticPvh>`.
-    pub(crate) fn admit_entry_parametric(
-        &self,
-        requirement: &ProfileEntry,
-        proof: &ReplayedKernelClaim,
-        evidence: &ReleaseEvidence,
-        actual_linked_len: u64,
-    ) -> Result<AdmittedEntry, LoaderImageError> {
-        let ProfileEntry {
-            entry_symbol,
-            entry_vaddr,
-            expected_len,
-            expected_spec_id,
-            expected_contract_id,
-            expected_abi_id,
-            candidate_pin,
-            required_source_observation_model,
-            required_target_observation_model,
-            required_composition_theorem,
-            required_assumptions,
-            connected_proof_available,
-            missing_obligation_reason,
-        } = requirement;
-
-        if *candidate_pin != CandidatePinPolicy::BehavioralContractOnly {
-            return Err(LoaderImageError::new(
-                E_LOADER_CLAIM_POLICY_MISMATCH,
-                format!(
-                    "admit_entry_parametric requires CandidatePinPolicy::BehavioralContractOnly for `{entry_symbol}`"
-                ),
-            ));
+fn update_admitted_entry_digest(h: &mut blake3::Hasher, entry: &AdmittedEntry) {
+    let AdmittedEntry {
+        image_blake3,
+        image_generation,
+        rx_range,
+        entry_vaddr,
+        proof_slot_vaddr,
+        entry_symbol,
+        spec_id,
+        contract_id,
+        abi_id,
+        canonical_ssa_blake3,
+        impl_cert_blake3,
+        source_observation_model,
+        target_observation_model,
+        composition_theorem_name,
+        assumptions,
+        release_receipt_blake3,
+    } = entry;
+    h.update(image_blake3);
+    h.update(&image_generation.to_le_bytes());
+    h.update(&rx_range.vaddr().to_le_bytes());
+    h.update(&rx_range.file_offset().to_le_bytes());
+    h.update(&rx_range.len().to_le_bytes());
+    h.update(&rx_range.range_blake3());
+    h.update(&entry_vaddr.to_le_bytes());
+    match proof_slot_vaddr {
+        Some(va) => {
+            h.update(&[1u8]);
+            h.update(&va.to_le_bytes());
         }
-        if !*connected_proof_available {
-            let detail = missing_obligation_reason
-                .as_deref()
-                .unwrap_or("connected parametric source-to-bytes proof obligation is missing");
-            return Err(LoaderImageError::new(
-                E_PROFILE_MISSING_CONNECTED_OBLIGATION,
-                format!("cannot admit `{entry_symbol}` (0x{entry_vaddr:x}): {detail}"),
-            ));
+        None => {
+            h.update(&[0u8]);
         }
+    }
+    update_len_prefixed_str(h, entry_symbol);
+    h.update(spec_id);
+    h.update(contract_id);
+    h.update(abi_id);
+    h.update(canonical_ssa_blake3);
+    h.update(impl_cert_blake3);
+    update_len_prefixed_str(h, source_observation_model);
+    update_len_prefixed_str(h, target_observation_model);
+    update_len_prefixed_str(h, composition_theorem_name);
+    h.update(&(assumptions.len() as u64).to_le_bytes());
+    for a in assumptions {
+        update_len_prefixed_str(h, a);
+    }
+    h.update(release_receipt_blake3);
+}
 
-        let (ev_fn_name, ev_ssa_blake3, ev_elf_blake3, ev_root_peak_stack) = match evidence.subject()
-        {
-            Subject::ComposedNvmeAuthParametric {
-                fn_name,
-                ssa_blake3,
-                elf_text_blake3,
-                stmt_blake3: _,
-                cand_nvme_ssa_blake3: _,
-                cand_nvme_import_id: _,
-                cand_nvme_bytes_blake3: _,
-                cand_nvme_stack_bytes: _,
-                root_peak_stack_bytes,
-                connected_theorem: _,
-                callee_count: _,
-            } => (
-                fn_name.as_str(),
-                *ssa_blake3,
-                *elf_text_blake3,
-                *root_peak_stack_bytes,
-            ),
-            Subject::Leaf { fn_name: _, ssa_blake3: _, elf_text_blake3: _, stmt_blake3: _ }
-            | Subject::Linked { fn_name: _, ssa_blake3: _, elf_text_blake3: _, stmt_blake3: _, callee_count: _ }
-            | Subject::StoreWorld { fn_name: _, ssa_blake3: _, elf_text_blake3: _, stmt_blake3: _ }
-            | Subject::StoreWorldConnectedNvme { fn_name: _, ssa_blake3: _, elf_text_blake3: _, stmt_blake3: _, connected_theorem: _ }
-            | Subject::GpuConnectedE2E { fn_name: _, ssa_blake3: _, elf_text_blake3: _, stmt_blake3: _, connected_theorem: _ }
-            | Subject::StoreWorldRegalloc { fn_name: _, ssa_blake3: _, alloc_map_blake3: _, elf_text_blake3: _, stmt_blake3: _ }
-            | Subject::StoreWorldRegallocLinked { fn_name: _, ssa_blake3: _, alloc_map_blake3: _, elf_text_blake3: _, stmt_blake3: _, callee_count: _ }
-            | Subject::ComposedNvmeAuthE2E { fn_name: _, ssa_blake3: _, elf_text_blake3: _, stmt_blake3: _, connected_theorem: _, callee_count: _ }
-            | Subject::TransitionSpec { spec_name: _, spec_blake3: _, stmt_blake3: _ }
-            | Subject::OptionBVerifiedExport { spec_id: _, contract_id: _, abi_id: _, candidate_ssa_blake3: _, artifact_blake3: _, theorem_name: _, target_theorem_ast_blake3: _ }
-            | Subject::StoreWorldSuperopt { fn_name: _, kernel: _, elf_text_blake3: _, stmt_blake3: _ } => {
-                return Err(LoaderImageError::new(
-                    E_CLAIM_THEOREM_NOT_PROVED_IN_EVIDENCE,
-                    format!(
-                        "admit_entry_parametric requires Subject::ComposedNvmeAuthParametric evidence, got `{}`",
-                        evidence.subject().kind_tag()
-                    ),
-                ));
-            }
-        };
+type ParametricSubjectFields<'a> = (
+    &'a str,
+    [u8; 32],
+    [u8; 32],
+    [u8; 32],
+    [u8; 32],
+    [u8; 32],
+    u64,
+    u64,
+    &'a str,
+    usize,
+);
 
-        if evidence.trust_model() != RELEASE_TRUST_MODEL
-            || evidence.connected_composition_theorem()
-                != Some(COMPOSED_NVME_AUTH_PARAMETRIC_THEOREM)
-            || evidence.certified_max_stack_bytes() != Some(ev_root_peak_stack)
-            || ev_root_peak_stack > COMPOSED_NVME_PARAMETRIC_ROOT_MAX_STACK_BYTES as u64
-        {
-            return Err(LoaderImageError::new(
+fn extract_parametric_subject_fields(
+    evidence: &ReleaseEvidence,
+) -> Result<ParametricSubjectFields<'_>, LoaderImageError> {
+    match evidence.subject() {
+        Subject::ComposedNvmeAuthParametric {
+            fn_name,
+            ssa_blake3,
+            elf_text_blake3,
+            stmt_blake3: _,
+            cand_nvme_ssa_blake3,
+            cand_nvme_import_id,
+            cand_nvme_bytes_blake3,
+            cand_nvme_stack_bytes,
+            root_peak_stack_bytes,
+            connected_theorem,
+            callee_count,
+        } => Ok((
+            fn_name.as_str(),
+            *ssa_blake3,
+            *elf_text_blake3,
+            *cand_nvme_ssa_blake3,
+            *cand_nvme_import_id,
+            *cand_nvme_bytes_blake3,
+            *cand_nvme_stack_bytes,
+            *root_peak_stack_bytes,
+            connected_theorem.as_str(),
+            *callee_count,
+        )),
+        Subject::Leaf { fn_name: _, ssa_blake3: _, elf_text_blake3: _, stmt_blake3: _ }
+        | Subject::Linked { fn_name: _, ssa_blake3: _, elf_text_blake3: _, stmt_blake3: _, callee_count: _ }
+        | Subject::StoreWorld { fn_name: _, ssa_blake3: _, elf_text_blake3: _, stmt_blake3: _ }
+        | Subject::StoreWorldConnectedNvme { fn_name: _, ssa_blake3: _, elf_text_blake3: _, stmt_blake3: _, connected_theorem: _ }
+        | Subject::GpuConnectedE2E { fn_name: _, ssa_blake3: _, elf_text_blake3: _, stmt_blake3: _, connected_theorem: _ }
+        | Subject::StoreWorldRegalloc { fn_name: _, ssa_blake3: _, alloc_map_blake3: _, elf_text_blake3: _, stmt_blake3: _ }
+        | Subject::StoreWorldRegallocLinked { fn_name: _, ssa_blake3: _, alloc_map_blake3: _, elf_text_blake3: _, stmt_blake3: _, callee_count: _ }
+        | Subject::ComposedNvmeAuthE2E { fn_name: _, ssa_blake3: _, elf_text_blake3: _, stmt_blake3: _, connected_theorem: _, callee_count: _ }
+        | Subject::TransitionSpec { spec_name: _, spec_blake3: _, stmt_blake3: _ }
+        | Subject::OptionBVerifiedExport { spec_id: _, contract_id: _, abi_id: _, candidate_ssa_blake3: _, artifact_blake3: _, theorem_name: _, target_theorem_ast_blake3: _ }
+        | Subject::StoreWorldSuperopt { fn_name: _, kernel: _, elf_text_blake3: _, stmt_blake3: _ } => {
+            Err(LoaderImageError::new(
                 E_CLAIM_THEOREM_NOT_PROVED_IN_EVIDENCE,
-                "admit_entry_parametric ReleaseEvidence lacks valid triple-kernel parametric authority",
-            ));
-        }
-
-        let min_linked_len = (COMPOSED_NVME_PARAMETRIC_CHILD3_OFFSET + 1) as u64;
-        let max_linked_len = (COMPOSED_NVME_PARAMETRIC_CHILD3_OFFSET
-            + COMPOSED_NVME_PARAMETRIC_CHILD3_MAX_CODE_BYTES) as u64;
-        if actual_linked_len < min_linked_len
-            || actual_linked_len > max_linked_len
-            || actual_linked_len > *expected_len
-        {
-            return Err(LoaderImageError::new(
-                E_LOADER_ENTRY_OUT_OF_RANGE,
                 format!(
-                    "parametric entry `{entry_symbol}` length {actual_linked_len} B outside allowed range {min_linked_len}..={} B",
-                    max_linked_len.min(*expected_len)
+                    "parametric admission requires Subject::ComposedNvmeAuthParametric evidence, got `{}`",
+                    evidence.subject().kind_tag()
                 ),
-            ));
+            ))
         }
-
-        let rx_range = self.rx_range(*entry_vaddr, actual_linked_len)?;
-        if rx_range.vaddr() != *entry_vaddr || rx_range.len() != actual_linked_len {
-            return Err(LoaderImageError::new(
-                E_LOADER_ENTRY_OUT_OF_RANGE,
-                "derived parametric RxRange geometry disagrees with extracted length",
-            ));
-        }
-
-        if proof.entry_symbol() != entry_symbol.as_str() || proof.entry_symbol() != ev_fn_name {
-            return Err(LoaderImageError::new(
-                E_LOADER_ENTRY_SYMBOL_MISMATCH,
-                format!(
-                    "parametric proof entry_symbol `{}` disagrees with required `{entry_symbol}` / evidence `{ev_fn_name}`",
-                    proof.entry_symbol()
-                ),
-            ));
-        }
-        match proof.slot_vaddr() {
-            Some(proof_slot_va) if proof_slot_va == *entry_vaddr => {}
-            Some(proof_slot_va) => {
-                return Err(LoaderImageError::new(
-                    E_LOADER_SLOT_VADDR_MISMATCH,
-                    format!(
-                        "parametric proof bound to slot 0x{proof_slot_va:x} cannot discharge required slot 0x{entry_vaddr:x}"
-                    ),
-                ));
-            }
-            None => {
-                return Err(LoaderImageError::new(
-                    E_LOADER_SLOT_VADDR_MISMATCH,
-                    format!(
-                        "parametric proof omits required fixed slot_vaddr for slot 0x{entry_vaddr:x}"
-                    ),
-                ));
-            }
-        }
-        if rx_range.range_blake3() != proof.artifact_blake3()
-            || rx_range.range_blake3() != *evidence.artifact_blake3()
-            || rx_range.range_blake3() != ev_elf_blake3
-            || proof.release_claim_id() != *evidence.claim_id()
-        {
-            return Err(LoaderImageError::new(
-                E_LOADER_PROOF_ARTIFACT_MISMATCH,
-                format!(
-                    "parametric slot `{entry_symbol}` [0x{entry_vaddr:x}..+0x{actual_linked_len:x}) range BLAKE3 disagrees with live ReplayedKernelClaim / ReleaseEvidence"
-                ),
-            ));
-        }
-        if proof.spec_id() != *expected_spec_id
-            || proof.contract_id() != *expected_contract_id
-            || proof.abi_id() != *expected_abi_id
-            || proof.canonical_ssa_blake3() != ev_ssa_blake3
-        {
-            return Err(LoaderImageError::new(
-                E_LOADER_CLAIM_POLICY_MISMATCH,
-                format!(
-                    "parametric ReplayedKernelClaim (spec_id/contract_id/abi_id/canonical_ssa_blake3) disagrees with ProfileEntry `{entry_symbol}` / ReleaseEvidence"
-                ),
-            ));
-        }
-        if proof.source_observation_model() != required_source_observation_model.as_str()
-            || proof.target_observation_model() != required_target_observation_model.as_str()
-        {
-            return Err(LoaderImageError::new(
-                E_LOADER_OBSERVATION_MODEL_MISMATCH,
-                format!(
-                    "parametric ReplayedKernelClaim observation models (`{}` -> `{}`) disagree with required (`{required_source_observation_model}` -> `{required_target_observation_model}`)",
-                    proof.source_observation_model(),
-                    proof.target_observation_model()
-                ),
-            ));
-        }
-        if proof.composition_theorem_name().trim().is_empty()
-            || required_composition_theorem.trim().is_empty()
-            || proof.composition_theorem_name() != required_composition_theorem.as_str()
-        {
-            return Err(LoaderImageError::new(
-                E_LOADER_COMPOSITION_THEOREM_MISMATCH,
-                format!(
-                    "parametric ReplayedKernelClaim composition_theorem `{}` disagrees with required `{required_composition_theorem}`",
-                    proof.composition_theorem_name()
-                ),
-            ));
-        }
-        if proof.assumptions() != required_assumptions.as_slice() {
-            return Err(LoaderImageError::new(
-                E_LOADER_ASSUMPTION_MISMATCH,
-                format!(
-                    "parametric ReplayedKernelClaim assumptions disagree with ProfileEntry `{entry_symbol}`"
-                ),
-            ));
-        }
-
-        Ok(AdmittedEntry {
-            image_blake3: self.image_blake3,
-            image_generation: self.image_generation,
-            rx_range,
-            entry_vaddr: *entry_vaddr,
-            proof_slot_vaddr: proof.slot_vaddr(),
-            entry_symbol: entry_symbol.clone(),
-            spec_id: proof.spec_id(),
-            contract_id: proof.contract_id(),
-            abi_id: proof.abi_id(),
-            canonical_ssa_blake3: proof.canonical_ssa_blake3(),
-            impl_cert_blake3: proof.impl_cert_blake3(),
-            source_observation_model: proof.source_observation_model().to_string(),
-            target_observation_model: proof.target_observation_model().to_string(),
-            composition_theorem_name: proof.composition_theorem_name().to_string(),
-            assumptions: proof.assumptions().to_vec(),
-            release_receipt_blake3: proof.release_receipt_blake3(),
-        })
     }
 }
 

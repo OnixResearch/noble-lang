@@ -15,9 +15,7 @@ use crate::pcc_report::{
     CoverageReportArgs, StoreWorldCoveragePolicy,
 };
 use crate::pcc_leaf::parse_expected_manifest_pin;
-use noble_pcc::pcc_elf::{
-    PccElfError, DEFAULT_LEAN_BIN, DEFAULT_PROOF_DIR,
-};
+use noble_pcc::pcc_elf::{PccElfError, DEFAULT_LEAN_BIN, DEFAULT_PROOF_DIR};
 
 use crate::pcc_elf_btv::{
     run_prove_elf_btv, run_verify_elf_pcc, ProveElfBtvArgs, VerifyElfPccArgs,
@@ -997,6 +995,32 @@ pub fn try_dispatch_legacy_pcc_cli(args: &[String]) -> bool {
             }
             true
         }
+        "certify-sw-base" => {
+            let cargs = match parse_certify_sw_base_args(rest) {
+                Ok(a) => a,
+                Err(err) => {
+                    let st = if err.code == "E_USAGE" { "error" } else { "rejected" };
+                    println!("{}", serde_json::json!({"status":st,"certified":false,"error_code":err.code,"error":err.message}));
+                    std::process::exit(2);
+                }
+            };
+            match crate::pcc_store_world_cli::run_certify_sw_base(&cargs) {
+                Ok(cert) => println!("{}", serde_json::to_string_pretty(&cert).unwrap_or_default()),
+                Err(err) => {
+                    println!("{}", serde_json::to_string_pretty(&serde_json::json!({"status":"rejected","certified":false,"error_code":err.code,"error":err.message,"lean_ms":err.lean_ms.unwrap_or(0),"axioms":err.axioms,"lean_output":err.lean_output})).unwrap_or_default());
+                    std::process::exit(1);
+                }
+            }
+            true
+        }
+        "verify-store-world-pcc" => {
+            dispatch_verify_store_world_pcc(rest);
+            true
+        }
+        "verify-store-world-regalloc-pcc" => {
+            dispatch_verify_store_world_regalloc_pcc(rest);
+            true
+        }
         "verify-leaf-pcc" => {
             let largs = match parse_verify_leaf_pcc_args(rest) {
                 Ok(a) => a,
@@ -1323,6 +1347,229 @@ pub fn parse_opt_u32_checked(args: &[String], flag: &str) -> Result<Option<u32>,
     }
 }
 
+/// Strictly parse `certify-sw-base` arguments (`--cache-dir <DIR>` required).
+pub fn parse_certify_sw_base_args(
+    rest: &[String],
+) -> Result<crate::pcc_store_world_cli::CertifySwBaseArgs, PccElfError> {
+    let cache_dir = PathBuf::from(cli_arg_val_checked(rest, "--cache-dir")?.ok_or_else(|| {
+        PccElfError::new(
+            "E_USAGE",
+            "certify-sw-base requires --cache-dir <DIR> [--proof-dir <DIR>] [--lean-bin <PATH>] [--timeout-ms <MS>]",
+        )
+    })?);
+    let proof_dir = PathBuf::from(
+        cli_arg_val_checked(rest, "--proof-dir")?.unwrap_or_else(|| DEFAULT_PROOF_DIR.to_string()),
+    );
+    let lean_bin = PathBuf::from(
+        cli_arg_val_checked(rest, "--lean-bin")?.unwrap_or_else(|| DEFAULT_LEAN_BIN.to_string()),
+    );
+    let timeout_ms = parse_opt_u64_checked(rest, "--timeout-ms")?
+        .unwrap_or(noble_pcc::pcc_store_world::DEFAULT_STORE_WORLD_INDEPENDENT_KERNEL_TIMEOUT_MS);
+    let trust = parse_lean_trust_options(rest)?;
+    Ok(crate::pcc_store_world_cli::CertifySwBaseArgs {
+        cache_dir,
+        proof_dir,
+        lean_bin,
+        timeout_ms,
+        trust,
+    })
+}
+
+/// Strictly parse paired `--write-builtin-manifest <PATH>` and
+/// `--expected-builtin-sw-manifest-blake3 <HEX|absent>` flags for `verify-store-world-pcc`.
+pub fn parse_builtin_sw_manifest_write_flags(
+    rest: &[String],
+) -> Result<(Option<PathBuf>, Option<String>), PccElfError> {
+    let write_builtin_manifest =
+        cli_arg_val_checked(rest, "--write-builtin-manifest")?.map(PathBuf::from);
+    let expected_builtin_sw_manifest_blake3 =
+        cli_arg_val_checked(rest, "--expected-builtin-sw-manifest-blake3")?;
+    let _ = crate::pcc_store_world_cli::validate_builtin_sw_manifest_write_gate(
+        write_builtin_manifest.as_deref(),
+        expected_builtin_sw_manifest_blake3.as_deref(),
+    )?;
+    Ok((write_builtin_manifest, expected_builtin_sw_manifest_blake3))
+}
+
+fn parse_store_world_ssa_arg(rest: &[String]) -> Result<Option<PathBuf>, PccElfError> {
+    let ssa = cli_arg_val_checked(rest, "--ssa")?;
+    let nssa = cli_arg_val_checked(rest, "--nssa")?;
+    match (ssa, nssa) {
+        (Some(_), Some(_)) => Err(PccElfError::new(
+            "E_USAGE",
+            "verify-store-world-pcc: --ssa and --nssa are mutually exclusive",
+        )),
+        (Some(p), None) | (None, Some(p)) => Ok(Some(PathBuf::from(p))),
+        (None, None) => Ok(None),
+    }
+}
+
+fn exit_sw_json_err(status: &str, code: &str, msg: &str, exit_code: i32) -> ! {
+    println!(
+        "{}",
+        serde_json::json!({"status":status,"verified":false,"error_code":code,"error":msg})
+    );
+    std::process::exit(exit_code);
+}
+
+fn dispatch_verify_store_world_pcc(rest: &[String]) {
+    let ssa_path = parse_store_world_ssa_arg(rest)
+        .unwrap_or_else(|err| exit_sw_json_err("error", &err.code, &err.message, 2));
+    let program_raw = cli_arg_val_checked(rest, "--program")
+        .unwrap_or_else(|err| exit_sw_json_err("error", &err.code, &err.message, 2));
+    if ssa_path.is_some() == program_raw.is_some() {
+        exit_sw_json_err(
+            "error",
+            "E_USAGE",
+            "verify-store-world-pcc requires exactly one of --ssa <FILE.nssa> or --program <wire_echo_be|kv_wire_tx>, plus --elf <LINKED.so> --witness <WITNESS.json>",
+            2,
+        );
+    }
+    let spec = if let Some(sp) = ssa_path {
+        crate::pcc_store_world_cli::StoreWorldVerifySpec::SsaFile(sp)
+    } else {
+        noble_pcc::pcc_store_world::StoreWorldProgram::parse_cli(
+            program_raw.as_deref().unwrap_or(""),
+        )
+        .map(crate::pcc_store_world_cli::StoreWorldVerifySpec::Builtin)
+        .unwrap_or_else(|err| exit_sw_json_err("rejected", &err.code, &err.message, 2))
+    };
+    let checked = |flag: &str| {
+        cli_arg_val_checked(rest, flag)
+            .unwrap_or_else(|err| exit_sw_json_err("error", &err.code, &err.message, 2))
+    };
+    let elf_path = PathBuf::from(checked("--elf").unwrap_or_else(|| {
+        exit_sw_json_err("error", "E_USAGE", "verify-store-world-pcc requires --elf <LINKED.so>", 2)
+    }));
+    let witness_path = PathBuf::from(checked("--witness").unwrap_or_else(|| {
+        exit_sw_json_err(
+            "error",
+            "E_USAGE",
+            "verify-store-world-pcc requires --witness <WITNESS.json>",
+            2,
+        )
+    }));
+    let elf_symbol = checked("--elf-symbol");
+    let vaddr = checked("--vaddr").map(|raw| {
+        noble_pcc::pcc_leaf::parse_vaddr_dec_or_hex(&raw)
+            .unwrap_or_else(|err| exit_sw_json_err("error", &err.code, &err.message, 2))
+    });
+    if elf_symbol.is_some() && vaddr.is_some() {
+        exit_sw_json_err(
+            "error",
+            "E_USAGE",
+            "verify-store-world-pcc: --elf-symbol and --vaddr are mutually exclusive",
+            2,
+        );
+    }
+    let (write_builtin_manifest, expected_builtin_sw_manifest_blake3) =
+        parse_builtin_sw_manifest_write_flags(rest)
+            .unwrap_or_else(|err| exit_sw_json_err("rejected", &err.code, &err.message, 2));
+    let timeout_ms = parse_opt_u64_checked(rest, "--timeout-ms")
+        .unwrap_or_else(|err| exit_sw_json_err("error", &err.code, &err.message, 2))
+        .unwrap_or(crate::pcc_store_world_cli::DEFAULT_STORE_WORLD_LEAN_TIMEOUT_MS);
+    let trust = parse_lean_trust_options(rest)
+        .unwrap_or_else(|err| exit_sw_json_err("error", &err.code, &err.message, 2));
+    let sw_args = crate::pcc_store_world_cli::VerifyStoreWorldPccArgs {
+        spec,
+        elf_path,
+        witness_path,
+        elf_symbol,
+        vaddr,
+        proof_dir: PathBuf::from(
+            checked("--proof-dir").unwrap_or_else(|| DEFAULT_PROOF_DIR.to_string()),
+        ),
+        lean_bin: PathBuf::from(
+            checked("--lean-bin").unwrap_or_else(|| DEFAULT_LEAN_BIN.to_string()),
+        ),
+        olean_dir: checked("--olean-dir").map(PathBuf::from),
+        certified_base_cache: checked("--certified-base-cache").map(PathBuf::from),
+        callee_store: checked("--callee-store").map(PathBuf::from),
+        expected_callee_store_blake3: checked("--expected-callee-store-blake3"),
+        require_pinned_store: cli_has_flag(rest, "--require-pinned-store"),
+        allow_unpinned_callee_store: cli_has_flag(rest, "--allow-unpinned-callee-store"),
+        register_store: checked("--register-store").map(PathBuf::from),
+        expected_dest_store_blake3: checked("--expected-dest-store-blake3"),
+        write_builtin_manifest,
+        expected_builtin_sw_manifest_blake3,
+        independent_kernel: cli_has_flag(rest, "--independent-kernel"),
+        timeout_ms,
+        trust,
+    };
+    match crate::pcc_store_world_cli::run_verify_store_world_pcc_with_registration(&sw_args) {
+        Ok((receipt, registered)) => {
+            let mut val = serde_json::to_value(&receipt).unwrap_or_default();
+            if let (Some(obj), Some(reg)) = (val.as_object_mut(), registered) {
+                obj.insert("registered_callee_module".to_string(), serde_json::Value::String(reg.lean_module));
+                obj.insert("registered_callee_olean_blake3".to_string(), serde_json::Value::String(reg.olean_blake3));
+                obj.insert("registered_callee_contract_digest".to_string(), serde_json::Value::String(reg.contract_digest));
+                obj.insert("store_index_blake3".to_string(), serde_json::Value::String(reg.store_index_blake3));
+            }
+            if let (Some(obj), Some(ref b3)) = (val.as_object_mut(), &receipt.builtin_manifest_blake3) {
+                obj.insert("builtin_manifest_blake3".to_string(), serde_json::Value::String(b3.clone()));
+            }
+            println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
+        }
+        Err(err) => {
+            println!("{}", serde_json::to_string_pretty(&serde_json::json!({"status":"rejected","verified":false,"error_code":err.code,"error":err.message,"lean_ms":err.lean_ms.unwrap_or(0),"axioms":err.axioms,"lean_output":err.lean_output})).unwrap_or_default());
+            std::process::exit(1);
+        }
+    }
+}
+
+fn dispatch_verify_store_world_regalloc_pcc(rest: &[String]) {
+    let ssa_path = match parse_store_world_ssa_arg(rest) {
+        Ok(Some(p)) => p,
+        Ok(None) => exit_sw_json_err(
+            "error",
+            "E_USAGE",
+            "verify-store-world-regalloc-pcc requires --ssa <FILE.nssa> --elf <FILE.elf> --alloc-map <FILE.json>",
+            2,
+        ),
+        Err(err) => exit_sw_json_err("error", &err.code, &err.message, 2),
+    };
+    let checked = |flag: &str| {
+        cli_arg_val_checked(rest, flag)
+            .unwrap_or_else(|err| exit_sw_json_err("error", &err.code, &err.message, 2))
+    };
+    let timeout_ms = parse_opt_u64_checked(rest, "--timeout-ms")
+        .unwrap_or_else(|err| exit_sw_json_err("error", &err.code, &err.message, 2))
+        .unwrap_or(crate::pcc_regalloc_cli::DEFAULT_REGALLOC_LEAN_TIMEOUT_MS);
+    let trust = parse_lean_trust_options(rest)
+        .unwrap_or_else(|err| exit_sw_json_err("error", &err.code, &err.message, 2));
+    let rargs = crate::pcc_regalloc_cli::VerifyStoreWorldRegallocPccArgs {
+        ssa_path,
+        elf_path: PathBuf::from(checked("--elf").unwrap_or_else(|| {
+            exit_sw_json_err("error", "E_USAGE", "verify-store-world-regalloc-pcc requires --elf <FILE.elf>", 2)
+        })),
+        alloc_map_path: PathBuf::from(checked("--alloc-map").unwrap_or_else(|| {
+            exit_sw_json_err("error", "E_USAGE", "verify-store-world-regalloc-pcc requires --alloc-map <FILE.json>", 2)
+        })),
+        out_lean: checked("--out-lean").map(PathBuf::from),
+        elf_symbol: checked("--elf-symbol"),
+        callee_store: checked("--callee-store").map(PathBuf::from),
+        expected_callee_store_blake3: checked("--expected-callee-store-blake3"),
+        require_pinned_store: cli_has_flag(rest, "--require-pinned-store"),
+        proof_dir: PathBuf::from(
+            checked("--proof-dir").unwrap_or_else(|| DEFAULT_PROOF_DIR.to_string()),
+        ),
+        lean_bin: PathBuf::from(
+            checked("--lean-bin").unwrap_or_else(|| DEFAULT_LEAN_BIN.to_string()),
+        ),
+        olean_dir: checked("--olean-dir").map(PathBuf::from),
+        independent_kernel: cli_has_flag(rest, "--independent-kernel"),
+        timeout_ms,
+        trust,
+    };
+    match crate::pcc_regalloc_cli::run_verify_store_world_regalloc_pcc(&rargs) {
+        Ok(receipt) => println!("{}", serde_json::to_string_pretty(&receipt).unwrap_or_default()),
+        Err(err) => {
+            println!("{}", serde_json::to_string_pretty(&serde_json::json!({"status":"rejected","verified":false,"error_code":err.code,"error":err.message,"lean_ms":err.lean_ms.unwrap_or(0),"axioms":err.axioms,"lean_output":err.lean_output})).unwrap_or_default());
+            std::process::exit(1);
+        }
+    }
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -1331,6 +1578,105 @@ mod tests {
 
     fn to_args(slice: &[&str]) -> Vec<String> {
         slice.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn r35_p1_1_and_p1_2_cli_manifest_flags_fail_closed_when_unpaired() {
+        assert_eq!(
+            parse_builtin_sw_manifest_write_flags(&to_args(&[
+                "--write-builtin-manifest",
+                "/tmp/bsw.json",
+            ]))
+            .expect_err("unpaired --write-builtin-manifest must fail")
+            .code,
+            "E_PCC_BUILTIN_MANIFEST_PIN_REQUIRED"
+        );
+        assert_eq!(
+            parse_builtin_sw_manifest_write_flags(&to_args(&[
+                "--expected-builtin-sw-manifest-blake3",
+                "absent",
+            ]))
+            .expect_err("unpaired --expected-builtin-sw-manifest-blake3 must fail")
+            .code,
+            "E_PCC_BUILTIN_MANIFEST_PIN_REQUIRED"
+        );
+        let (p_bsw, pin_bsw) = parse_builtin_sw_manifest_write_flags(&to_args(&[
+            "--write-builtin-manifest",
+            "/tmp/bsw.json",
+            "--expected-builtin-sw-manifest-blake3",
+            "absent",
+        ]))
+        .expect("paired builtin manifest write flags parse");
+        assert_eq!(p_bsw, Some(PathBuf::from("/tmp/bsw.json")));
+        assert_eq!(pin_bsw.as_deref(), Some("absent"));
+    }
+
+    #[test]
+    fn r3_certify_sw_base_cli_parses_and_fails_closed() {
+        assert_eq!(
+            parse_certify_sw_base_args(&to_args(&[]))
+                .expect_err("certify-sw-base without --cache-dir must fail closed")
+                .code,
+            "E_USAGE"
+        );
+        assert_eq!(
+            parse_certify_sw_base_args(&to_args(&["--cache-dir", "/tmp/a", "--cache-dir", "/tmp/b"]))
+                .expect_err("duplicate --cache-dir must fail closed")
+                .code,
+            "E_USAGE"
+        );
+        assert_eq!(
+            parse_certify_sw_base_args(&to_args(&["--cache-dir", "/tmp/a", "--timeout-ms", "nope"]))
+                .expect_err("non-numeric --timeout-ms must fail closed")
+                .code,
+            "E_USAGE"
+        );
+        let ok = parse_certify_sw_base_args(&to_args(&[
+            "--cache-dir",
+            "/tmp/sw-base-cache",
+            "--timeout-ms",
+            "450000",
+        ]))
+        .expect("valid certify-sw-base args must parse");
+        assert_eq!(ok.cache_dir, PathBuf::from("/tmp/sw-base-cache"));
+        assert_eq!(ok.timeout_ms, 450_000);
+    }
+
+    #[test]
+    fn store_world_ssa_and_nssa_validated_without_short_circuit() {
+        assert_eq!(
+            parse_store_world_ssa_arg(&to_args(&["--ssa", "a.nssa"])).expect("valid --ssa"),
+            Some(PathBuf::from("a.nssa"))
+        );
+        assert_eq!(
+            parse_store_world_ssa_arg(&to_args(&["--nssa", "b.nssa"])).expect("valid --nssa"),
+            Some(PathBuf::from("b.nssa"))
+        );
+        assert_eq!(
+            parse_store_world_ssa_arg(&to_args(&["--program", "wire_echo_be"]))
+                .expect("neither --ssa nor --nssa"),
+            None
+        );
+        assert_eq!(
+            parse_store_world_ssa_arg(&to_args(&["--ssa", "a.nssa", "--nssa", "b.nssa"]))
+                .expect_err("both --ssa and --nssa MUST fail")
+                .code,
+            "E_USAGE"
+        );
+        assert_eq!(
+            parse_store_world_ssa_arg(&to_args(&["--ssa", "a.nssa", "--nssa"]))
+                .expect_err("trailing --nssa MUST fail")
+                .code,
+            "E_USAGE"
+        );
+        assert_eq!(
+            parse_store_world_ssa_arg(&to_args(&[
+                "--ssa", "a.nssa", "--nssa", "b.nssa", "--nssa", "c.nssa",
+            ]))
+            .expect_err("duplicate --nssa MUST fail")
+            .code,
+            "E_USAGE"
+        );
     }
 
     #[test]
@@ -1908,14 +2254,9 @@ mod tests {
 #[cfg(test)]
 mod coverage_cli_tests {
     use super::*;
-    use noble_pcc::pcc_elf::{
-    PINNED_LEANCHECKER_PARANOID_435_SHA256, PINNED_LEANEXPORT_435_SHA256, PINNED_LEAN_435_BINARY_SHA256, PINNED_NANODA_435_SHA256,
-};
+    use noble_pcc::pcc_elf::{PINNED_LEANCHECKER_PARANOID_435_SHA256, PINNED_LEANEXPORT_435_SHA256, PINNED_LEAN_435_BINARY_SHA256, PINNED_NANODA_435_SHA256};
     use noble_ssa::pcc_ssa::{bytes_to_hex, hash_pcc_text_bytes};
-    use noble_pcc::pcc_store_world::{
-        StoreWorldExtractionMode, StoreWorldIndependentKernelReport, VerifyStoreWorldPccReceipt,
-        PCC_STORE_WORLD_RECEIPT_SCHEMA, PINNED_STORE_WORLD_SEMANTICS_BLAKE3,
-    };
+    use noble_pcc::pcc_store_world::{StoreWorldExtractionMode, StoreWorldIndependentKernelReport, VerifyStoreWorldPccReceipt, PCC_STORE_WORLD_RECEIPT_SCHEMA, PINNED_STORE_WORLD_SEMANTICS_BLAKE3};
 
     fn to_args(slice: &[&str]) -> Vec<String> {
         slice.iter().map(|s| (*s).to_string()).collect()

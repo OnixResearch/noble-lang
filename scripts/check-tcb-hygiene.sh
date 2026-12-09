@@ -200,12 +200,11 @@ fi
 
 # 10. Downward production-LOC ceiling ratchet on `crates/noble-pcc/src/` (one-way TCB shrinkage ceiling;
 #     excludes `#[cfg(test)]` items via Rust-aware comment/string/raw-string lexing;
-#     shrunk from 112,171 -> 110,257 (Wave 2) -> 90,046 (Wave 3) -> 69,818 prod LOC (Wave 4:
-#     -20,228 / -22.46% Phase 3 TCB slimming via crates/noble-pcc-legacy extraction of legacy
-#     coverage-report, offline linkset bundles, pcc_mem, verify-leaf-pcc, verify-linked-pcc,
-#     list-contracts, scalar BTV/SSA parser + StoreWorld/release AST deduplication, while adding
-#     public certify_option_b facade & Wave-3 P1-1/P1-2/emptyMem audit closures; cumulative -37.76%))
-PCC_LOC_CEILING=69818
+#     shrunk from 112,171 -> 110,257 (Wave 2) -> 90,046 (Wave 3) -> 69,818 (Wave 4) -> 43,469 prod LOC
+#     (Wave 5: -26,349 / -37.74% Phase 4 TCB slimming via legacy CLI/runner extraction to noble-pcc-legacy
+#     + deep deduplication across bridge_audit, linkset, pcc_elf, pcc_report, release/*, store_world,
+#     loader_image + Wave-4 P2-1/P2-3 audit closures; cumulative -61.25% from Wave 1))
+PCC_LOC_CEILING=43469
 PCC_LOC_EXIT=0
 PCC_LOC_SUMMARY=$(python3 - "$PCC_LOC_CEILING" <<'PY'
 import glob, sys

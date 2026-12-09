@@ -18,15 +18,8 @@ use serde::{Deserialize, Serialize};
 use noble_ssa::ir::blake3_domain;
 use noble_ssa::nssa_call_ir::{parse_strict_json_object, StrictJsonError};
 
-use noble_pcc::pcc_elf::{
-    align_up, apply_scrubbed_lean_env_with_paths, create_exclusive_private_sandbox_dir,
-    current_effective_uid, emit_lean_byte_list, extract_elf_symbol_text, hash_pcc_ssa_source,
-    normalize_hash_64_hex, parse_elf64_full, read_u32_le, resolve_and_verify_lean_toolchain,
-    resolve_private_olean_cache_root, run_command_with_timeout, set_mode_checked,
-    verify_private_cache_dir, Elf64ShdrFull, LeanSandbox, LeanTrustOptions, PccElfError,
-    DEFAULT_LEAN_TIMEOUT_MS, MAX_PCC_NOTE_BYTES, MAX_PCC_SSA_BYTES,
-    PINNED_LEAN_435_BINARY_SHA256, SHN_LORESERVE, SHT_NOTE,
-};
+use noble_pcc::pcc_elf::{align_up, apply_scrubbed_lean_env_with_paths, create_exclusive_private_sandbox_dir, current_effective_uid, emit_lean_byte_list, extract_elf_symbol_text, hash_pcc_ssa_source, normalize_hash_64_hex, parse_elf64_full, read_u32_le, resolve_and_verify_lean_toolchain, set_mode_checked, Elf64ShdrFull, LeanTrustOptions, PccElfError, DEFAULT_LEAN_TIMEOUT_MS, MAX_PCC_NOTE_BYTES, MAX_PCC_SSA_BYTES, PINNED_LEAN_435_BINARY_SHA256, SHN_LORESERVE, SHT_NOTE};
+use crate::pcc_legacy_runner::{resolve_private_olean_cache_root, run_command_with_timeout, verify_private_cache_dir, LeanSandbox};
 
 /// Carries ZERO proof tactics or Lean source code. Any unknown field or legacy schema
 /// is rejected fail-closed with `E_PCC_UNTRUSTED_TACTIC_FORBIDDEN`.
@@ -1348,7 +1341,7 @@ pub fn ensure_authenticated_oleans(
                     format!("missing verified `{mod_name}.olean` for cache publication"),
                 )
             })?;
-            let tmp_path = noble_pcc::pcc_store_world::write_unique_exclusive_tmp(
+            let tmp_path = crate::pcc_store_world_cli::write_unique_exclusive_tmp(
                 &staging_dir,
                 &format!("{mod_name}.olean"),
                 verified.as_bytes(),
@@ -1376,7 +1369,7 @@ pub fn ensure_authenticated_oleans(
                 format!("failed serializing .olean cache manifest: {e}"),
             )
         })?;
-        let tmp_manifest = noble_pcc::pcc_store_world::write_unique_exclusive_tmp(
+        let tmp_manifest = crate::pcc_store_world_cli::write_unique_exclusive_tmp(
             &staging_dir,
             "manifest.json",
             &manifest_bytes,
@@ -2743,9 +2736,7 @@ pub fn validate_carrier_hex_bytes(hex: &str, max_bytes: usize) -> Result<(), Pcc
 #[cfg(test)]
 mod tests {
     use super::*;
-    use noble_pcc::pcc_elf::{
-    DEFAULT_LEAN_BIN, DEFAULT_PROOF_DIR, ELF64_EHDR_SIZE, ELF64_SHDR_MIN_SIZE, ELFCLASS64, ELFDATA2LSB, ELF_MAGIC, MAX_PCC_TEXT_BYTES,
-};
+    use noble_pcc::pcc_elf::{DEFAULT_LEAN_BIN, DEFAULT_PROOF_DIR, ELF64_EHDR_SIZE, ELF64_SHDR_MIN_SIZE, ELFCLASS64, ELFDATA2LSB, ELF_MAGIC, MAX_PCC_TEXT_BYTES};
 
     const ELF64_PHDR_MIN_SIZE: usize = 56;
     const ELF64_SYM_SIZE: usize = 24;

@@ -138,52 +138,70 @@ pub const E_GRAPH_SUBSUMPTION_OR_REVOCATION_FAILED: &str =
 pub const E_GRAPH_POLICY_INVALID: &str = "E_GRAPH_POLICY_INVALID";
 pub const E_GRAPH_IMAGE_BINDING_MISMATCH: &str = "E_GRAPH_IMAGE_BINDING_MISMATCH";
 
+macro_rules! bail_ls {
+    ($code:expr, $($arg:tt)+) => {
+        return Err(LinksetError::new($code, format!($($arg)+)))
+    };
+}
+
+macro_rules! ensure_ls {
+    ($cond:expr, $code:expr, $($arg:tt)+) => {
+        if !($cond) {
+            return Err(LinksetError::new($code, format!($($arg)+)));
+        }
+    };
+}
+
+fn ls_err(code: &str, msg: impl Into<String>) -> LinksetError { LinksetError::new(code, msg) }
+
+fn hex32(b: &[u8; 32]) -> String { blake3::Hash::from_bytes(*b).to_hex().to_string() }
+
+fn sort_dedup<T: Ord + Clone>(xs: &[T]) -> Vec<T> {
+    let mut out = xs.to_vec();
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn canon_domain_hash<T: Serialize>(
+    domain: &str,
+    payload: &T,
+    err_code: &str,
+    label: &str,
+) -> Result<String, LinksetError> {
+    let bytes = canonical_json_bytes(payload)
+        .map_err(|e| ls_err(err_code, format!("failed canonicalizing {label}: {e}")))?;
+    Ok(blake3_domain(domain, &bytes))
+}
+
 /// Canonical sorted System V AMD64 caller-saved GPR clobber set for verified pure-scalar `x86_64` code.
 pub const SYSV_X86_64_CALLER_SAVED_CLOBBERS: &[&str] = &[
     "r10", "r11", "r8", "r9", "rax", "rcx", "rdi", "rdx", "rsi",
 ];
 
 /// Dynamically derive the canonical sorted System V AMD64 caller-saved clobber set from verified
-/// hardware ISA requirements (R20 P1 #2):
-/// - Pure scalar kernels (zero SSE/AVX/AVX-512 vector ISA): the 9 volatile GPRs.
-/// - SSE kernels (`sse*`): 9 GPRs + `xmm0..xmm15`.
-/// - AVX/AVX2 kernels (`avx`/`avx2`/`xcr0_ymm`): 9 GPRs + `xmm0..xmm15` + `ymm0..ymm15`.
-/// - AVX-512 kernels (`avx512*`/`xcr0_zmm`/`xcr0_opmask`): 9 GPRs + `xmm0..xmm15` + `ymm0..ymm15`
-///   + `zmm0..zmm31` + `k0..k7`.
+/// hardware ISA requirements (R20 P1 #2).
 pub fn derive_sysv_x86_64_clobbers(isa_required: &BTreeSet<String>) -> Vec<String> {
     let mut clobbers: BTreeSet<String> = SYSV_X86_64_CALLER_SAVED_CLOBBERS
         .iter()
         .map(|r| (*r).to_string())
         .collect();
-
     let has_avx512 = isa_required
         .iter()
         .any(|f| f.starts_with("avx512") || f == "xcr0_zmm" || f == "xcr0_opmask");
     let has_avx2 = has_avx512
-        || isa_required
-            .iter()
-            .any(|f| f == "avx2" || f == "avx" || f == "xcr0_ymm");
+        || isa_required.iter().any(|f| matches!(f.as_str(), "avx2" | "avx" | "xcr0_ymm"));
     let has_sse = has_avx2 || isa_required.iter().any(|f| f.starts_with("sse"));
-
     if has_sse {
-        for i in 0..16 {
-            clobbers.insert(format!("xmm{i}"));
-        }
+        clobbers.extend((0..16).map(|i| format!("xmm{i}")));
     }
     if has_avx2 {
-        for i in 0..16 {
-            clobbers.insert(format!("ymm{i}"));
-        }
+        clobbers.extend((0..16).map(|i| format!("ymm{i}")));
     }
     if has_avx512 {
-        for i in 0..32 {
-            clobbers.insert(format!("zmm{i}"));
-        }
-        for i in 0..8 {
-            clobbers.insert(format!("k{i}"));
-        }
+        clobbers.extend((0..32).map(|i| format!("zmm{i}")));
+        clobbers.extend((0..8).map(|i| format!("k{i}")));
     }
-
     clobbers.into_iter().collect()
 }
 
@@ -610,429 +628,130 @@ pub struct NodeReceiptAttestation {
 }
 
 impl NodeReceiptAttestation {
-    pub fn impl_id(&self) -> &str {
-        &self.core.impl_id
-    }
-
-    pub fn derived_impl_id(&self) -> &str {
-        &self.core.derived_impl_id
-    }
-
-    pub fn contract_id(&self) -> &str {
-        &self.core.contract_id
-    }
-
-    pub fn abi_id(&self) -> &str {
-        &self.core.abi_id
-    }
-
-    pub fn target_fabric(&self) -> TargetFabric {
-        self.core.target_fabric
-    }
-
-    pub fn artifact_blake3(&self) -> &str {
-        &self.core.artifact_blake3
-    }
-
-    pub fn code_blake3(&self) -> &str {
-        &self.core.code_blake3
-    }
-
-    pub fn verified_artifact_bytes(&self) -> u64 {
-        self.core.verified_artifact_bytes
-    }
-
-    pub fn ssa_blake3(&self) -> &str {
-        &self.core.ssa_blake3
-    }
-
-    pub fn behavioral_contract_blake3(&self) -> Option<&str> {
-        self.core.behavioral_contract_blake3.as_deref()
-    }
-
-    pub fn stmt_blake3(&self) -> &str {
-        &self.core.stmt_blake3
-    }
-
-    pub fn semantics_blake3(&self) -> &str {
-        &self.core.semantics_blake3
-    }
-
-    pub fn impl_cert_blake3(&self) -> &str {
-        &self.core.impl_cert_blake3
-    }
-
-    pub fn receipt_envelope_blake3(&self) -> &str {
-        &self.core.receipt_envelope_blake3
-    }
-
-    pub fn receipt_schema(&self) -> &str {
-        &self.core.receipt_schema
-    }
-
-    pub fn receipt_blake3(&self) -> &str {
-        &self.core.receipt_blake3
-    }
-
-    pub fn checker_id(&self) -> &str {
-        &self.core.checker_id
-    }
-
-    pub fn tier(&self) -> VerifyTier {
-        self.core.tier
-    }
-
-    pub fn verified(&self) -> bool {
-        self.core.verified
-    }
-
-    pub fn independent_kernel_recheck(&self) -> bool {
-        self.core.independent_kernel_recheck
-    }
-
-    pub fn trust_model(&self) -> &str {
-        &self.core.trust_model
-    }
-
-    pub fn proved_stack_bound(&self) -> Option<u64> {
-        self.core.proved_stack_bound
-    }
-
-    pub fn proved_step_bound(&self) -> Option<u64> {
-        self.core.proved_step_bound
-    }
-
-    pub fn proved_caller_step_bound(&self) -> Option<u64> {
-        self.core.proved_caller_step_bound
-    }
-
-    pub fn bounded_step_bound(&self) -> Option<u64> {
-        self.core.bounded_step_bound
-    }
-
-    pub fn proof_scope(&self) -> Option<&ProofScope> {
-        self.core.proof_scope.as_ref()
-    }
-
-    pub fn proved_isa_required(&self) -> &BTreeSet<String> {
-        &self.core.proved_isa_required
-    }
-
-    pub fn clobbers(&self) -> &[String] {
-        &self.core.clobbers
-    }
-
-    pub fn authority(&self) -> AttestationAuthority {
-        self.authority
-    }
-
+    pub fn impl_id(&self) -> &str { &self.core.impl_id }
+    pub fn derived_impl_id(&self) -> &str { &self.core.derived_impl_id }
+    pub fn contract_id(&self) -> &str { &self.core.contract_id }
+    pub fn abi_id(&self) -> &str { &self.core.abi_id }
+    pub fn target_fabric(&self) -> TargetFabric { self.core.target_fabric }
+    pub fn artifact_blake3(&self) -> &str { &self.core.artifact_blake3 }
+    pub fn code_blake3(&self) -> &str { &self.core.code_blake3 }
+    pub fn verified_artifact_bytes(&self) -> u64 { self.core.verified_artifact_bytes }
+    pub fn ssa_blake3(&self) -> &str { &self.core.ssa_blake3 }
+    pub fn behavioral_contract_blake3(&self) -> Option<&str> { self.core.behavioral_contract_blake3.as_deref() }
+    pub fn stmt_blake3(&self) -> &str { &self.core.stmt_blake3 }
+    pub fn semantics_blake3(&self) -> &str { &self.core.semantics_blake3 }
+    pub fn impl_cert_blake3(&self) -> &str { &self.core.impl_cert_blake3 }
+    pub fn receipt_envelope_blake3(&self) -> &str { &self.core.receipt_envelope_blake3 }
+    pub fn receipt_schema(&self) -> &str { &self.core.receipt_schema }
+    pub fn receipt_blake3(&self) -> &str { &self.core.receipt_blake3 }
+    pub fn checker_id(&self) -> &str { &self.core.checker_id }
+    pub fn tier(&self) -> VerifyTier { self.core.tier }
+    pub fn verified(&self) -> bool { self.core.verified }
+    pub fn independent_kernel_recheck(&self) -> bool { self.core.independent_kernel_recheck }
+    pub fn trust_model(&self) -> &str { &self.core.trust_model }
+    pub fn proved_stack_bound(&self) -> Option<u64> { self.core.proved_stack_bound }
+    pub fn proved_step_bound(&self) -> Option<u64> { self.core.proved_step_bound }
+    pub fn proved_caller_step_bound(&self) -> Option<u64> { self.core.proved_caller_step_bound }
+    pub fn bounded_step_bound(&self) -> Option<u64> { self.core.bounded_step_bound }
+    pub fn proof_scope(&self) -> Option<&ProofScope> { self.core.proof_scope.as_ref() }
+    pub fn proved_isa_required(&self) -> &BTreeSet<String> { &self.core.proved_isa_required }
+    pub fn clobbers(&self) -> &[String] { &self.core.clobbers }
+    pub fn authority(&self) -> AttestationAuthority { self.authority }
 
     /// Construct a live [`NodeReceiptAttestation`] directly from sealed in-process v2 triple-kernel
-    /// [`ReleaseEvidence`] and [`ReleaseReceipt`] — ZERO legacy `VerifyStoreWorldPccReceipt`
-    /// adapters, ZERO `Deserialize` structs, ZERO fabricated booleans, and ZERO `..` wildcards.
+    /// [`ReleaseEvidence`] and [`ReleaseReceipt`] — ZERO legacy adapters or `..` wildcards.
     pub(crate) fn from_live_release_evidence(
         input: LiveReleaseEvidenceAttestationInput<'_>,
     ) -> Result<Self, LinksetError> {
         let LiveReleaseEvidenceAttestationInput {
-            impl_id,
-            evidence,
-            receipt,
-            artifact_bytes,
-            caller_len,
-            proved_stack_bound,
-            embedded_callees,
-            call_sites,
+            impl_id, evidence, receipt, artifact_bytes, caller_len,
+            proved_stack_bound, embedded_callees, call_sites,
         } = input;
 
-        if impl_id.trim().is_empty() {
-            return Err(LinksetError::new(
-                E_LINKSET_BINDING_MISMATCH,
-                "from_live_release_evidence requires non-empty impl_id",
-            ));
-        }
-        if artifact_bytes.is_empty() {
-            return Err(LinksetError::new(
-                E_LINKSET_INVALID_EMBEDDED_GEOMETRY,
-                format!("live release node `{impl_id}` has empty artifact_bytes"),
-            ));
-        }
+        ensure_ls!(!impl_id.trim().is_empty(), E_LINKSET_BINDING_MISMATCH, "from_live_release_evidence requires non-empty impl_id");
+        ensure_ls!(!artifact_bytes.is_empty(), E_LINKSET_INVALID_EMBEDDED_GEOMETRY, "live release node `{impl_id}` has empty artifact_bytes");
         let Some(ev_stack_bound) = evidence.certified_max_stack_bytes() else {
-            return Err(LinksetError::new(
-                E_LINKSET_BINDING_MISMATCH,
-                format!(
-                    "live release node `{impl_id}` ReleaseEvidence lacks structurally certified_max_stack_bytes"
-                ),
-            ));
+            bail_ls!(E_LINKSET_BINDING_MISMATCH, "live release node `{impl_id}` ReleaseEvidence lacks structurally certified_max_stack_bytes");
         };
-        if ev_stack_bound == 0 || ev_stack_bound % 8 != 0 {
-            return Err(LinksetError::new(
-                E_LINKSET_BINDING_MISMATCH,
-                format!(
-                    "live release node `{impl_id}` ReleaseEvidence has invalid certified_max_stack_bytes {ev_stack_bound}"
-                ),
-            ));
-        }
-        if proved_stack_bound != ev_stack_bound {
-            return Err(LinksetError::new(
-                E_LINKSET_BINDING_MISMATCH,
-                format!(
-                    "live release node `{impl_id}` caller proved_stack_bound {proved_stack_bound} != ReleaseEvidence.certified_max_stack_bytes {ev_stack_bound}"
-                ),
-            ));
-        }
+        ensure_ls!(ev_stack_bound != 0 && ev_stack_bound % 8 == 0, E_LINKSET_BINDING_MISMATCH, "live release node `{impl_id}` ReleaseEvidence has invalid certified_max_stack_bytes {ev_stack_bound}");
+        ensure_ls!(proved_stack_bound == ev_stack_bound, E_LINKSET_BINDING_MISMATCH, "live release node `{impl_id}` caller proved_stack_bound {proved_stack_bound} != ReleaseEvidence.certified_max_stack_bytes {ev_stack_bound}");
 
         let raw_art_hash = *blake3::hash(artifact_bytes).as_bytes();
-        if raw_art_hash != *evidence.artifact_blake3() {
-            return Err(LinksetError::new(
-                E_LINKSET_RECEIPT_MISMATCH,
-                format!(
-                    "live release node `{impl_id}` artifact_bytes BLAKE3 disagrees with ReleaseEvidence.artifact_blake3"
-                ),
-            ));
-        }
-        if evidence.trust_model() != RELEASE_TRUST_MODEL
-            || evidence.nanoda_stack_size_bytes() != RELEASE_NANODA_STACK_BYTES
-            || evidence.con_ron_declarations_checked() == 0
-            || receipt.schema() != RELEASE_RECEIPT_SCHEMA
-        {
-            return Err(LinksetError::new(
-                E_LINKSET_UNVERIFIED_RECEIPT,
-                format!(
-                    "live release node `{impl_id}` lacks required triple-kernel v2 release provenance"
-                ),
-            ));
-        }
+        ensure_ls!(raw_art_hash == *evidence.artifact_blake3(), E_LINKSET_RECEIPT_MISMATCH, "live release node `{impl_id}` artifact_bytes BLAKE3 disagrees with ReleaseEvidence.artifact_blake3");
+        ensure_ls!(
+            evidence.trust_model() == RELEASE_TRUST_MODEL
+                && evidence.nanoda_stack_size_bytes() == RELEASE_NANODA_STACK_BYTES
+                && evidence.con_ron_declarations_checked() != 0
+                && receipt.schema() == RELEASE_RECEIPT_SCHEMA,
+            E_LINKSET_UNVERIFIED_RECEIPT,
+            "live release node `{impl_id}` lacks required triple-kernel v2 release provenance"
+        );
         for ax in evidence.axioms() {
-            if !RELEASE_PERMITTED_AXIOMS.contains(&ax.as_str()) {
-                return Err(LinksetError::new(
-                    E_LINKSET_UNVERIFIED_RECEIPT,
-                    format!(
-                        "live release node `{impl_id}` carries forbidden axiom `{ax}`"
-                    ),
-                ));
-            }
+            ensure_ls!(RELEASE_PERMITTED_AXIOMS.contains(&ax.as_str()), E_LINKSET_UNVERIFIED_RECEIPT, "live release node `{impl_id}` carries forbidden axiom `{ax}`");
         }
 
-        let rec_json = serde_json::to_string(receipt).map_err(|e| {
-            LinksetError::new(
-                E_LINKSET_UNVERIFIED_RECEIPT,
-                format!("failed serializing live v2 ReleaseReceipt for `{impl_id}`: {e}"),
-            )
-        })?;
-        let untrusted: UntrustedReceipt = serde_json::from_str(&rec_json).map_err(|e| {
-            LinksetError::new(
-                E_LINKSET_UNVERIFIED_RECEIPT,
-                format!("failed parsing live v2 ReleaseReceipt for `{impl_id}`: {e}"),
-            )
-        })?;
+        let rec_json = serde_json::to_string(receipt)
+            .map_err(|e| ls_err(E_LINKSET_UNVERIFIED_RECEIPT, format!("failed serializing live v2 ReleaseReceipt for `{impl_id}`: {e}")))?;
+        let untrusted: UntrustedReceipt = serde_json::from_str(&rec_json)
+            .map_err(|e| ls_err(E_LINKSET_UNVERIFIED_RECEIPT, format!("failed parsing live v2 ReleaseReceipt for `{impl_id}`: {e}")))?;
         let reval = untrusted
-            .revalidate_against(
-                &ReleasePolicy::pinned_435(),
-                *evidence.artifact_blake3(),
-                *evidence.claim_id(),
-            )
-            .map_err(|e| LinksetError::new(E_LINKSET_UNVERIFIED_RECEIPT, e.to_string()))?;
-        if reval.trust_model() != RELEASE_TRUST_MODEL
-            || reval.subject_kind() != evidence.subject().kind_tag()
-            || reval.receipt_blake3() != receipt.receipt_blake3()
-        {
-            return Err(LinksetError::new(
-                E_LINKSET_RECEIPT_MISMATCH,
-                format!(
-                    "live v2 ReleaseReceipt for `{impl_id}` disagreed with ReleaseEvidence after revalidation"
-                ),
-            ));
-        }
+            .revalidate_against(&ReleasePolicy::pinned_435(), *evidence.artifact_blake3(), *evidence.claim_id())
+            .map_err(|e| ls_err(E_LINKSET_UNVERIFIED_RECEIPT, e.to_string()))?;
+        ensure_ls!(
+            reval.trust_model() == RELEASE_TRUST_MODEL
+                && reval.subject_kind() == evidence.subject().kind_tag()
+                && reval.receipt_blake3() == receipt.receipt_blake3(),
+            E_LINKSET_RECEIPT_MISMATCH,
+            "live v2 ReleaseReceipt for `{impl_id}` disagreed with ReleaseEvidence after revalidation"
+        );
 
-        let hex32 = |b: &[u8; 32]| blake3::Hash::from_bytes(*b).to_hex().to_string();
-        let (receipt_kind, fn_name, ssa_hex, stmt_hex, semantics_hex) = match evidence.subject() {
-            Subject::StoreWorld {
-                fn_name,
-                ssa_blake3,
-                elf_text_blake3,
-                stmt_blake3,
-            } => {
-                if elf_text_blake3 != &raw_art_hash {
-                    return Err(LinksetError::new(
-                        E_LINKSET_RECEIPT_MISMATCH,
-                        format!(
-                            "live StoreWorld node `{impl_id}` Subject.elf_text_blake3 disagrees with artifact_bytes"
-                        ),
-                    ));
-                }
-                let expected_closure =
-                    ApprovedSourceClosure::StoreWorld.pinned_source_closure_blake3();
-                if reval.source_closure_blake3() != expected_closure {
-                    return Err(LinksetError::new(
-                        E_LINKSET_UNVERIFIED_RECEIPT,
-                        format!(
-                            "live StoreWorld node `{impl_id}` source_closure_blake3 `{}` != pinned `{expected_closure}`",
-                            reval.source_closure_blake3()
-                        ),
-                    ));
-                }
+        let (receipt_kind, subject_label, fn_name, ssa_b3, elf_b3, stmt_b3, expected_closure) = match evidence.subject() {
+            Subject::StoreWorld { fn_name, ssa_blake3, elf_text_blake3, stmt_blake3 } => (
+                "ReleaseEvidence::StoreWorld", "StoreWorld", fn_name.as_str(), ssa_blake3, elf_text_blake3, stmt_blake3,
+                ApprovedSourceClosure::StoreWorld.pinned_source_closure_blake3(),
+            ),
+            Subject::ComposedNvmeAuthE2E { fn_name, ssa_blake3, elf_text_blake3, stmt_blake3, connected_theorem, callee_count } => {
+                ensure_ls!(elf_text_blake3 == &raw_art_hash, E_LINKSET_RECEIPT_MISMATCH, "live ComposedNvmeAuthE2E node `{impl_id}` Subject.elf_text_blake3 disagrees with artifact_bytes");
+                ensure_ls!(connected_theorem == COMPOSED_NVME_AUTH_E2E_THEOREM, E_LINKSET_UNVERIFIED_RECEIPT, "live ComposedNvmeAuthE2E node `{impl_id}` theorem `{connected_theorem}` != `{COMPOSED_NVME_AUTH_E2E_THEOREM}`");
+                ensure_ls!(ev_stack_bound == 1112, E_LINKSET_BINDING_MISMATCH, "live ComposedNvmeAuthE2E node `{impl_id}` certified_max_stack_bytes {ev_stack_bound} != 1112");
+                ensure_ls!(embedded_callees.len() == *callee_count, E_LINKSET_CALL_SITE_COUNT_MISMATCH, "live ComposedNvmeAuthE2E node `{impl_id}` embedded_callees.len() {} != Subject.callee_count {}", embedded_callees.len(), callee_count);
                 (
-                    "ReleaseEvidence::StoreWorld",
-                    fn_name.as_str(),
-                    hex32(ssa_blake3),
-                    hex32(stmt_blake3),
-                    expected_closure.to_string(),
-                )
-            }
-            Subject::ComposedNvmeAuthE2E {
-                fn_name,
-                ssa_blake3,
-                elf_text_blake3,
-                stmt_blake3,
-                connected_theorem,
-                callee_count,
-            } => {
-                if elf_text_blake3 != &raw_art_hash {
-                    return Err(LinksetError::new(
-                        E_LINKSET_RECEIPT_MISMATCH,
-                        format!(
-                            "live ComposedNvmeAuthE2E node `{impl_id}` Subject.elf_text_blake3 disagrees with artifact_bytes"
-                        ),
-                    ));
-                }
-                if connected_theorem != COMPOSED_NVME_AUTH_E2E_THEOREM {
-                    return Err(LinksetError::new(
-                        E_LINKSET_UNVERIFIED_RECEIPT,
-                        format!(
-                            "live ComposedNvmeAuthE2E node `{impl_id}` theorem `{connected_theorem}` != `{COMPOSED_NVME_AUTH_E2E_THEOREM}`"
-                        ),
-                    ));
-                }
-                if ev_stack_bound != 1112 {
-                    return Err(LinksetError::new(
-                        E_LINKSET_BINDING_MISMATCH,
-                        format!(
-                            "live ComposedNvmeAuthE2E node `{impl_id}` certified_max_stack_bytes {ev_stack_bound} != 1112"
-                        ),
-                    ));
-                }
-                if embedded_callees.len() != *callee_count {
-                    return Err(LinksetError::new(
-                        E_LINKSET_CALL_SITE_COUNT_MISMATCH,
-                        format!(
-                            "live ComposedNvmeAuthE2E node `{impl_id}` embedded_callees.len() {} != Subject.callee_count {}",
-                            embedded_callees.len(),
-                            callee_count
-                        ),
-                    ));
-                }
-                let expected_closure =
-                    ApprovedSourceClosure::ComposedNvmeAuthE2E.pinned_source_closure_blake3();
-                if reval.source_closure_blake3() != expected_closure {
-                    return Err(LinksetError::new(
-                        E_LINKSET_UNVERIFIED_RECEIPT,
-                        format!(
-                            "live ComposedNvmeAuthE2E node `{impl_id}` source_closure_blake3 `{}` != pinned `{expected_closure}`",
-                            reval.source_closure_blake3()
-                        ),
-                    ));
-                }
-                (
-                    "ReleaseEvidence::ComposedNvmeAuthE2E",
-                    fn_name.as_str(),
-                    hex32(ssa_blake3),
-                    hex32(stmt_blake3),
-                    expected_closure.to_string(),
+                    "ReleaseEvidence::ComposedNvmeAuthE2E", "ComposedNvmeAuthE2E", fn_name.as_str(), ssa_blake3, elf_text_blake3, stmt_blake3,
+                    ApprovedSourceClosure::ComposedNvmeAuthE2E.pinned_source_closure_blake3(),
                 )
             }
             Subject::ComposedNvmeAuthParametric {
-                fn_name,
-                ssa_blake3,
-                elf_text_blake3,
-                stmt_blake3,
-                cand_nvme_ssa_blake3,
-                cand_nvme_import_id: _,
-                cand_nvme_bytes_blake3,
-                cand_nvme_stack_bytes,
-                root_peak_stack_bytes,
-                connected_theorem,
-                callee_count,
+                fn_name, ssa_blake3, elf_text_blake3, stmt_blake3,
+                cand_nvme_ssa_blake3, cand_nvme_import_id: _, cand_nvme_bytes_blake3,
+                cand_nvme_stack_bytes, root_peak_stack_bytes, connected_theorem, callee_count,
             } => {
-                if elf_text_blake3 != &raw_art_hash {
-                    return Err(LinksetError::new(
-                        E_LINKSET_RECEIPT_MISMATCH,
-                        format!(
-                            "live ComposedNvmeAuthParametric node `{impl_id}` Subject.elf_text_blake3 disagrees with artifact_bytes"
-                        ),
-                    ));
-                }
-                if connected_theorem != COMPOSED_NVME_AUTH_PARAMETRIC_THEOREM {
-                    return Err(LinksetError::new(
-                        E_LINKSET_UNVERIFIED_RECEIPT,
-                        format!(
-                            "live ComposedNvmeAuthParametric node `{impl_id}` theorem `{connected_theorem}` != `{COMPOSED_NVME_AUTH_PARAMETRIC_THEOREM}`"
-                        ),
-                    ));
-                }
-                let expected_peak =
-                    COMPOSED_NVME_PARAMETRIC_ROOT_CALLER_OVERHEAD_STACK_BYTES as u64
-                        + (COMPOSED_NVME_PARAMETRIC_PINNED_CHILDREN_MAX_STACK_BYTES as u64)
-                            .max(*cand_nvme_stack_bytes);
-                if *cand_nvme_stack_bytes == 0
-                    || *cand_nvme_stack_bytes % 8 != 0
-                    || *cand_nvme_stack_bytes
-                        > COMPOSED_NVME_PARAMETRIC_CHILD3_MAX_STACK_BYTES as u64
-                    || *root_peak_stack_bytes != expected_peak
-                    || *root_peak_stack_bytes > COMPOSED_NVME_PARAMETRIC_ROOT_MAX_STACK_BYTES as u64
-                    || ev_stack_bound != *root_peak_stack_bytes
-                {
-                    return Err(LinksetError::new(
-                        E_LINKSET_BINDING_MISMATCH,
-                        format!(
-                            "live ComposedNvmeAuthParametric node `{impl_id}` dynamic stack bound invalid (cand_stack={cand_nvme_stack_bytes}, root_peak={root_peak_stack_bytes}, expected_peak={expected_peak}, certified={ev_stack_bound})"
-                        ),
-                    ));
-                }
-                if embedded_callees.len() != *callee_count || embedded_callees.len() != 4 {
-                    return Err(LinksetError::new(
-                        E_LINKSET_CALL_SITE_COUNT_MISMATCH,
-                        format!(
-                            "live ComposedNvmeAuthParametric node `{impl_id}` embedded_callees.len() {} != Subject.callee_count {} (required 4)",
-                            embedded_callees.len(),
-                            callee_count
-                        ),
-                    ));
-                }
+                ensure_ls!(elf_text_blake3 == &raw_art_hash, E_LINKSET_RECEIPT_MISMATCH, "live ComposedNvmeAuthParametric node `{impl_id}` Subject.elf_text_blake3 disagrees with artifact_bytes");
+                ensure_ls!(connected_theorem == COMPOSED_NVME_AUTH_PARAMETRIC_THEOREM, E_LINKSET_UNVERIFIED_RECEIPT, "live ComposedNvmeAuthParametric node `{impl_id}` theorem `{connected_theorem}` != `{COMPOSED_NVME_AUTH_PARAMETRIC_THEOREM}`");
+                let expected_peak = COMPOSED_NVME_PARAMETRIC_ROOT_CALLER_OVERHEAD_STACK_BYTES as u64
+                    + (COMPOSED_NVME_PARAMETRIC_PINNED_CHILDREN_MAX_STACK_BYTES as u64).max(*cand_nvme_stack_bytes);
+                ensure_ls!(
+                    *cand_nvme_stack_bytes != 0 && *cand_nvme_stack_bytes % 8 == 0
+                        && *cand_nvme_stack_bytes <= COMPOSED_NVME_PARAMETRIC_CHILD3_MAX_STACK_BYTES as u64
+                        && *root_peak_stack_bytes == expected_peak
+                        && *root_peak_stack_bytes <= COMPOSED_NVME_PARAMETRIC_ROOT_MAX_STACK_BYTES as u64
+                        && ev_stack_bound == *root_peak_stack_bytes,
+                    E_LINKSET_BINDING_MISMATCH,
+                    "live ComposedNvmeAuthParametric node `{impl_id}` dynamic stack bound invalid (cand_stack={cand_nvme_stack_bytes}, root_peak={root_peak_stack_bytes}, expected_peak={expected_peak}, certified={ev_stack_bound})"
+                );
+                ensure_ls!(embedded_callees.len() == *callee_count && embedded_callees.len() == 4, E_LINKSET_CALL_SITE_COUNT_MISMATCH, "live ComposedNvmeAuthParametric node `{impl_id}` embedded_callees.len() {} != Subject.callee_count {} (required 4)", embedded_callees.len(), callee_count);
                 let child3 = &embedded_callees[3];
-                let expected_c3_code = hex32(cand_nvme_bytes_blake3);
-                let expected_c3_ssa = hex32(cand_nvme_ssa_blake3);
-                if child3.text_offset != Some(COMPOSED_NVME_PARAMETRIC_CHILD3_OFFSET as u64)
-                    || child3.code_blake3 != expected_c3_code
-                    || child3.ssa_blake3 != expected_c3_ssa
-                {
-                    return Err(LinksetError::new(
-                        E_LINKSET_EMBEDDED_SLICE_HASH_MISMATCH,
-                        format!(
-                            "live ComposedNvmeAuthParametric node `{impl_id}` Child 3 embedded descriptor (off={:?}, code={}, ssa={}) disagrees with Subject (off={}, code={expected_c3_code}, ssa={expected_c3_ssa})",
-                            child3.text_offset,
-                            child3.code_blake3,
-                            child3.ssa_blake3,
-                            COMPOSED_NVME_PARAMETRIC_CHILD3_OFFSET,
-                        ),
-                    ));
-                }
-                let expected_closure =
-                    ApprovedSourceClosure::ComposedNvmeAuthParametric.pinned_source_closure_blake3();
-                if reval.source_closure_blake3() != expected_closure {
-                    return Err(LinksetError::new(
-                        E_LINKSET_UNVERIFIED_RECEIPT,
-                        format!(
-                            "live ComposedNvmeAuthParametric node `{impl_id}` source_closure_blake3 `{}` != pinned `{expected_closure}`",
-                            reval.source_closure_blake3()
-                        ),
-                    ));
-                }
+                let (expected_c3_code, expected_c3_ssa) = (hex32(cand_nvme_bytes_blake3), hex32(cand_nvme_ssa_blake3));
+                ensure_ls!(
+                    child3.text_offset == Some(COMPOSED_NVME_PARAMETRIC_CHILD3_OFFSET as u64)
+                        && child3.code_blake3 == expected_c3_code
+                        && child3.ssa_blake3 == expected_c3_ssa,
+                    E_LINKSET_EMBEDDED_SLICE_HASH_MISMATCH,
+                    "live ComposedNvmeAuthParametric node `{impl_id}` Child 3 embedded descriptor (off={:?}, code={}, ssa={}) disagrees with Subject (off={}, code={expected_c3_code}, ssa={expected_c3_ssa})",
+                    child3.text_offset, child3.code_blake3, child3.ssa_blake3, COMPOSED_NVME_PARAMETRIC_CHILD3_OFFSET
+                );
                 (
-                    "ReleaseEvidence::ComposedNvmeAuthParametric",
-                    fn_name.as_str(),
-                    hex32(ssa_blake3),
-                    hex32(stmt_blake3),
-                    expected_closure.to_string(),
+                    "ReleaseEvidence::ComposedNvmeAuthParametric", "ComposedNvmeAuthParametric", fn_name.as_str(), ssa_blake3, elf_text_blake3, stmt_blake3,
+                    ApprovedSourceClosure::ComposedNvmeAuthParametric.pinned_source_closure_blake3(),
                 )
             }
             Subject::Leaf { fn_name: _, ssa_blake3: _, elf_text_blake3: _, stmt_blake3: _ }
@@ -1044,118 +763,54 @@ impl NodeReceiptAttestation {
             | Subject::TransitionSpec { spec_name: _, spec_blake3: _, stmt_blake3: _ }
             | Subject::OptionBVerifiedExport { spec_id: _, contract_id: _, abi_id: _, candidate_ssa_blake3: _, artifact_blake3: _, theorem_name: _, target_theorem_ast_blake3: _ }
             | Subject::StoreWorldSuperopt { fn_name: _, kernel: _, elf_text_blake3: _, stmt_blake3: _ } => {
-                return Err(LinksetError::new(
-                    E_LINKSET_UNVERIFIED_RECEIPT,
-                    format!(
-                        "from_live_release_evidence does not support subject kind `{}` for node `{impl_id}`",
-                        evidence.subject().kind_tag()
-                    ),
-                ));
+                bail_ls!(E_LINKSET_UNVERIFIED_RECEIPT, "from_live_release_evidence does not support subject kind `{}` for node `{impl_id}`", evidence.subject().kind_tag());
             }
         };
+        ensure_ls!(elf_b3 == &raw_art_hash, E_LINKSET_RECEIPT_MISMATCH, "live {subject_label} node `{impl_id}` Subject.elf_text_blake3 disagrees with artifact_bytes");
+        ensure_ls!(reval.source_closure_blake3() == expected_closure, E_LINKSET_UNVERIFIED_RECEIPT, "live {subject_label} node `{impl_id}` source_closure_blake3 `{}` != pinned `{expected_closure}`", reval.source_closure_blake3());
+        let (ssa_hex, stmt_hex, semantics_hex) = (hex32(ssa_b3), hex32(stmt_b3), expected_closure.to_string());
 
-        validate_embedded_callee_geometry(
-            receipt_kind,
-            fn_name,
-            caller_len,
-            artifact_bytes,
-            &embedded_callees,
-        )?;
-        let validated_call_sites = validate_receipt_call_sites(
-            receipt_kind,
-            fn_name,
-            &call_sites,
-            &embedded_callees,
-            false,
-        )?;
+        validate_embedded_callee_geometry(receipt_kind, fn_name, caller_len, artifact_bytes, &embedded_callees)?;
+        let validated_call_sites = validate_receipt_call_sites(receipt_kind, fn_name, &call_sites, &embedded_callees, false)?;
 
         let code_blake3 = hex32(&raw_art_hash);
         let proved_isa_required: BTreeSet<String> = BTreeSet::new();
         let derived = derive_in_process_node_identity_from_inputs(VerifierIdentityInputs {
-            ssa_blake3: &ssa_hex,
-            stmt_blake3: &stmt_hex,
-            semantics_blake3: &semantics_hex,
-            artifact_blake3: &code_blake3,
-            target_fabric: TargetFabric::X86_64,
-            proved_stack_bound: Some(ev_stack_bound),
-            proved_step_bound: None,
-            proved_isa_required: &proved_isa_required,
-            checker_id: PCC_CHECKER_ID_LEAN435_V1,
+            ssa_blake3: &ssa_hex, stmt_blake3: &stmt_hex, semantics_blake3: &semantics_hex,
+            artifact_blake3: &code_blake3, target_fabric: TargetFabric::X86_64,
+            proved_stack_bound: Some(ev_stack_bound), proved_step_bound: None,
+            proved_isa_required: &proved_isa_required, checker_id: PCC_CHECKER_ID_LEAN435_V1,
             tier: VerifyTier::T1NativeBytes,
         })?;
-
         let binding = NodeReceiptBinding {
-            impl_id: impl_id.to_string(),
-            contract_id: derived.contract_id.clone(),
-            abi_id: derived.abi_id.clone(),
-            target_fabric: derived.target_fabric,
-            expected_artifact_blake3: code_blake3.clone(),
-            impl_cert_blake3: derived.impl_cert_blake3.clone(),
-            isa_required: derived.isa_required.clone(),
-            max_stack_bytes: ev_stack_bound,
-            clobbers: derived.clobbers.clone(),
-            step_grade: None,
+            impl_id: impl_id.to_string(), contract_id: derived.contract_id.clone(), abi_id: derived.abi_id.clone(),
+            target_fabric: derived.target_fabric, expected_artifact_blake3: code_blake3.clone(),
+            impl_cert_blake3: derived.impl_cert_blake3.clone(), isa_required: derived.isa_required.clone(),
+            max_stack_bytes: ev_stack_bound, clobbers: derived.clobbers.clone(), step_grade: None,
         };
         let receipt_envelope_blake3 = compute_receipt_envelope_blake3(
-            &binding,
-            &code_blake3,
-            receipt.schema(),
-            receipt.receipt_blake3(),
-            PCC_CHECKER_ID_LEAN435_V1,
-            VerifyTier::T1NativeBytes,
+            &binding, &code_blake3, receipt.schema(), receipt.receipt_blake3(),
+            PCC_CHECKER_ID_LEAN435_V1, VerifyTier::T1NativeBytes,
         )?;
-
         let core = VerifiedReceiptCore {
-            impl_id: impl_id.to_string(),
-            derived_impl_id: derived.derived_impl_id.clone(),
-            contract_id: derived.contract_id.clone(),
-            abi_id: derived.abi_id.clone(),
-            target_fabric: derived.target_fabric,
-            artifact_blake3: code_blake3.clone(),
-            code_blake3,
-            verified_artifact_bytes: artifact_bytes.len() as u64,
-            ssa_blake3: ssa_hex,
-            canonical_callee_ssa_blake3: None,
-            behavioral_contract_blake3: None,
-            stmt_blake3: stmt_hex,
-            semantics_blake3: semantics_hex,
-            impl_cert_blake3: derived.impl_cert_blake3.clone(),
-            receipt_envelope_blake3,
-            receipt_schema: receipt.schema().to_string(),
-            receipt_blake3: receipt.receipt_blake3().to_string(),
-            checker_id: PCC_CHECKER_ID_LEAN435_V1.to_string(),
-            tier: VerifyTier::T1NativeBytes,
-            verified: true,
-            independent_kernel_recheck: true,
-            v2_release_receipt_validated: true,
-            trust_model: RELEASE_TRUST_MODEL.to_string(),
-            proved_stack_bound: Some(ev_stack_bound),
-            proved_step_bound: None,
-            proved_caller_step_bound: None,
-            bounded_step_bound: None,
-            proof_scope: None,
-            receipt_proved_isa_required: proved_isa_required.clone(),
-            proved_isa_required,
-            clobbers: derived.clobbers.clone(),
-            embedded_callees,
-            verified_call_sites: validated_call_sites,
-            origin: ReceiptVerificationOrigin::InProcess,
+            impl_id: impl_id.to_string(), derived_impl_id: derived.derived_impl_id.clone(),
+            contract_id: derived.contract_id.clone(), abi_id: derived.abi_id.clone(),
+            target_fabric: derived.target_fabric, artifact_blake3: code_blake3.clone(), code_blake3,
+            verified_artifact_bytes: artifact_bytes.len() as u64, ssa_blake3: ssa_hex,
+            canonical_callee_ssa_blake3: None, behavioral_contract_blake3: None,
+            stmt_blake3: stmt_hex, semantics_blake3: semantics_hex,
+            impl_cert_blake3: derived.impl_cert_blake3.clone(), receipt_envelope_blake3,
+            receipt_schema: receipt.schema().to_string(), receipt_blake3: receipt.receipt_blake3().to_string(),
+            checker_id: PCC_CHECKER_ID_LEAN435_V1.to_string(), tier: VerifyTier::T1NativeBytes,
+            verified: true, independent_kernel_recheck: true, v2_release_receipt_validated: true,
+            trust_model: RELEASE_TRUST_MODEL.to_string(), proved_stack_bound: Some(ev_stack_bound),
+            proved_step_bound: None, proved_caller_step_bound: None, bounded_step_bound: None,
+            proof_scope: None, receipt_proved_isa_required: proved_isa_required.clone(),
+            proved_isa_required, clobbers: derived.clobbers.clone(), embedded_callees,
+            verified_call_sites: validated_call_sites, origin: ReceiptVerificationOrigin::InProcess,
         };
-        let rederived = derive_in_process_node_identity(&core)?;
-        if rederived != derived {
-            return Err(LinksetError::new(
-                E_LINKSET_BINDING_MISMATCH,
-                format!(
-                    "live release node `{impl_id}` internal derived identity invariant check failed"
-                ),
-            ));
-        }
-
-        Ok(Self {
-            core,
-            authority: AttestationAuthority::InProcessVerified,
-            _sealed: (),
-        })
+        ensure_ls!(derive_in_process_node_identity(&core)? == derived, E_LINKSET_BINDING_MISMATCH, "live release node `{impl_id}` internal derived identity invariant check failed");
+        Ok(Self { core, authority: AttestationAuthority::InProcessVerified, _sealed: () })
     }
 
     #[cfg(test)]
@@ -1264,16 +919,8 @@ pub fn derive_in_process_node_identity_from_inputs(
     inputs: VerifierIdentityInputs<'_>,
 ) -> Result<DerivedInProcessNodeIdentity, LinksetError> {
     let VerifierIdentityInputs {
-        ssa_blake3,
-        stmt_blake3,
-        semantics_blake3,
-        artifact_blake3,
-        target_fabric,
-        proved_stack_bound,
-        proved_step_bound,
-        proved_isa_required,
-        checker_id,
-        tier,
+        ssa_blake3, stmt_blake3, semantics_blake3, artifact_blake3, target_fabric,
+        proved_stack_bound, proved_step_bound, proved_isa_required, checker_id, tier,
     } = inputs;
 
     let (calling_conv, clobbers) =
@@ -1282,175 +929,96 @@ pub fn derive_in_process_node_identity_from_inputs(
 
     #[derive(Serialize)]
     struct DerivedContractPayload<'a> {
-        ssa_blake3: &'a str,
-        stmt_blake3: &'a str,
-        semantics_blake3: &'a str,
+        ssa_blake3: &'a str, stmt_blake3: &'a str, semantics_blake3: &'a str,
         #[serde(skip_serializing_if = "Option::is_none")]
         proved_step_bound: Option<u64>,
     }
-    let contract_payload = DerivedContractPayload {
-        ssa_blake3,
-        stmt_blake3,
-        semantics_blake3,
-        proved_step_bound,
-    };
-    let contract_bytes = canonical_json_bytes(&contract_payload).map_err(|e| {
-        LinksetError::new(
-            E_LINKSET_BINDING_MISMATCH,
-            format!("failed canonicalizing derived contract payload: {e}"),
-        )
-    })?;
-    let contract_id = blake3_domain(PCC_RECEIPT_CONTRACT_DOMAIN, &contract_bytes);
+    let contract_id = canon_domain_hash(
+        PCC_RECEIPT_CONTRACT_DOMAIN,
+        &DerivedContractPayload { ssa_blake3, stmt_blake3, semantics_blake3, proved_step_bound },
+        E_LINKSET_BINDING_MISMATCH,
+        "derived contract payload",
+    )?;
 
     #[derive(Serialize)]
     struct DerivedAbiPayload<'a> {
-        contract_id: &'a str,
-        target_fabric: TargetFabric,
-        calling_conv: &'a str,
+        contract_id: &'a str, target_fabric: TargetFabric, calling_conv: &'a str,
         #[serde(skip_serializing_if = "Option::is_none")]
         max_stack_bytes: Option<u64>,
         allowed_clobbers: &'a [String],
     }
-    let abi_payload = DerivedAbiPayload {
-        contract_id: &contract_id,
-        target_fabric,
-        calling_conv,
-        max_stack_bytes: proved_stack_bound,
-        allowed_clobbers: &clobbers,
-    };
-    let abi_bytes = canonical_json_bytes(&abi_payload).map_err(|e| {
-        LinksetError::new(
-            E_LINKSET_BINDING_MISMATCH,
-            format!("failed canonicalizing derived ABI payload: {e}"),
-        )
-    })?;
-    let abi_id = blake3_domain(PCC_RECEIPT_ABI_DOMAIN, &abi_bytes);
+    let abi_id = canon_domain_hash(
+        PCC_RECEIPT_ABI_DOMAIN,
+        &DerivedAbiPayload {
+            contract_id: &contract_id, target_fabric, calling_conv,
+            max_stack_bytes: proved_stack_bound, allowed_clobbers: &clobbers,
+        },
+        E_LINKSET_BINDING_MISMATCH,
+        "derived ABI payload",
+    )?;
 
     #[derive(Serialize)]
     struct DerivedCertPayload<'a> {
-        abi_id: &'a str,
-        artifact_blake3: &'a str,
-        core_sem_id: &'a str,
-        target_sem_id: &'a str,
-        checker_id: &'a str,
-        verification_tier: noble_ssa::identity::VerificationTier,
-        isa_required: &'a [String],
-        target: &'a str,
+        abi_id: &'a str, artifact_blake3: &'a str, core_sem_id: &'a str, target_sem_id: &'a str,
+        checker_id: &'a str, verification_tier: noble_ssa::identity::VerificationTier,
+        isa_required: &'a [String], target: &'a str,
     }
-    let cert_payload = DerivedCertPayload {
-        abi_id: &abi_id,
-        artifact_blake3,
-        core_sem_id: semantics_blake3,
-        target_sem_id: semantics_blake3,
-        checker_id,
-        verification_tier: verify_tier_to_identity_tier(tier),
-        isa_required: &isa_required,
-        target: target_fabric.as_str(),
-    };
-    let cert_bytes = canonical_json_bytes(&cert_payload).map_err(|e| {
-        LinksetError::new(
-            E_LINKSET_BINDING_MISMATCH,
-            format!("failed canonicalizing derived receipt cert payload: {e}"),
-        )
-    })?;
-    let impl_cert_blake3 = blake3_domain(PCC_RECEIPT_CERT_DOMAIN, &cert_bytes);
+    let impl_cert_blake3 = canon_domain_hash(
+        PCC_RECEIPT_CERT_DOMAIN,
+        &DerivedCertPayload {
+            abi_id: &abi_id, artifact_blake3, core_sem_id: semantics_blake3,
+            target_sem_id: semantics_blake3, checker_id,
+            verification_tier: verify_tier_to_identity_tier(tier),
+            isa_required: &isa_required, target: target_fabric.as_str(),
+        },
+        E_LINKSET_BINDING_MISMATCH,
+        "derived receipt cert payload",
+    )?;
 
     #[derive(Serialize)]
     struct DerivedImplIdPayload<'a> {
-        contract_id: &'a str,
-        abi_id: &'a str,
-        impl_cert_blake3: &'a str,
-        artifact_blake3: &'a str,
-        ssa_blake3: &'a str,
-        stmt_blake3: &'a str,
-        semantics_blake3: &'a str,
+        contract_id: &'a str, abi_id: &'a str, impl_cert_blake3: &'a str, artifact_blake3: &'a str,
+        ssa_blake3: &'a str, stmt_blake3: &'a str, semantics_blake3: &'a str,
     }
-    let impl_id_payload = DerivedImplIdPayload {
-        contract_id: &contract_id,
-        abi_id: &abi_id,
-        impl_cert_blake3: &impl_cert_blake3,
-        artifact_blake3,
-        ssa_blake3,
-        stmt_blake3,
-        semantics_blake3,
-    };
-    let impl_id_bytes = canonical_json_bytes(&impl_id_payload).map_err(|e| {
-        LinksetError::new(
-            E_LINKSET_BINDING_MISMATCH,
-            format!("failed canonicalizing derived impl identity payload: {e}"),
-        )
-    })?;
-    let derived_impl_id = blake3_domain(PCC_RECEIPT_DERIVED_IMPL_DOMAIN, &impl_id_bytes);
+    let derived_impl_id = canon_domain_hash(
+        PCC_RECEIPT_DERIVED_IMPL_DOMAIN,
+        &DerivedImplIdPayload {
+            contract_id: &contract_id, abi_id: &abi_id, impl_cert_blake3: &impl_cert_blake3,
+            artifact_blake3, ssa_blake3, stmt_blake3, semantics_blake3,
+        },
+        E_LINKSET_BINDING_MISMATCH,
+        "derived impl identity payload",
+    )?;
 
     Ok(DerivedInProcessNodeIdentity {
-        derived_impl_id,
-        contract_id,
-        abi_id,
-        impl_cert_blake3,
-        target_fabric,
-        isa_required,
-        clobbers,
+        derived_impl_id, contract_id, abi_id, impl_cert_blake3, target_fabric, isa_required, clobbers,
     })
 }
 
 /// Canonical domain-separated `noble-linkset-receipt-envelope/v1` commitment binding a linkset
 /// node's metadata AND canonical Layer-4 `impl_cert_blake3` (`noble-impl-cert/v1`) to a concrete
 /// verified PCC receipt (`receipt_schema`, `receipt_blake3`, `code_blake3`).
-///
-/// Uses dedicated domain tag `PCC_RECEIPT_ENVELOPE_DOMAIN` (`"noble-linkset-receipt-envelope/v1"`),
-/// strictly disjoint from canonical Layer-4 `noble_ssa::identity::DOMAIN_IMPL_CERT`
-/// (`"noble-impl-cert/v1"`).
 pub fn derive_in_process_node_identity(
     core: &VerifiedReceiptCore,
 ) -> Result<DerivedInProcessNodeIdentity, LinksetError> {
     let VerifiedReceiptCore {
-        impl_id: _,
-        derived_impl_id: _,
-        contract_id: _,
-        abi_id: _,
-        target_fabric,
-        artifact_blake3: _,
-        code_blake3,
-        verified_artifact_bytes: _,
-        ssa_blake3,
-        canonical_callee_ssa_blake3: _,
-        behavioral_contract_blake3: _,
-        stmt_blake3,
-        semantics_blake3,
-        impl_cert_blake3: _,
-        receipt_envelope_blake3: _,
-        receipt_schema: _,
-        receipt_blake3: _,
-        checker_id,
-        tier,
-        verified: _,
-        independent_kernel_recheck: _,
-        v2_release_receipt_validated: _,
-        trust_model: _,
-        proved_stack_bound,
-        proved_step_bound,
-        proved_caller_step_bound: _,
-        bounded_step_bound: _,
-        proof_scope: _,
-        receipt_proved_isa_required,
-        proved_isa_required: _,
-        clobbers: _,
-        embedded_callees: _,
-        verified_call_sites: _,
-        origin: _,
+        impl_id: _, derived_impl_id: _, contract_id: _, abi_id: _, target_fabric,
+        artifact_blake3: _, code_blake3, verified_artifact_bytes: _, ssa_blake3,
+        canonical_callee_ssa_blake3: _, behavioral_contract_blake3: _, stmt_blake3,
+        semantics_blake3, impl_cert_blake3: _, receipt_envelope_blake3: _,
+        receipt_schema: _, receipt_blake3: _, checker_id, tier, verified: _,
+        independent_kernel_recheck: _, v2_release_receipt_validated: _, trust_model: _,
+        proved_stack_bound, proved_step_bound, proved_caller_step_bound: _,
+        bounded_step_bound: _, proof_scope: _, receipt_proved_isa_required,
+        proved_isa_required: _, clobbers: _, embedded_callees: _,
+        verified_call_sites: _, origin: _,
     } = core;
 
     derive_in_process_node_identity_from_inputs(VerifierIdentityInputs {
-        ssa_blake3,
-        stmt_blake3,
-        semantics_blake3,
-        artifact_blake3: code_blake3,
-        target_fabric: *target_fabric,
-        proved_stack_bound: *proved_stack_bound,
-        proved_step_bound: *proved_step_bound,
-        proved_isa_required: receipt_proved_isa_required,
-        checker_id,
-        tier: *tier,
+        ssa_blake3, stmt_blake3, semantics_blake3, artifact_blake3: code_blake3,
+        target_fabric: *target_fabric, proved_stack_bound: *proved_stack_bound,
+        proved_step_bound: *proved_step_bound, proved_isa_required: receipt_proved_isa_required,
+        checker_id, tier: *tier,
     })
 }
 
@@ -1463,71 +1031,35 @@ pub fn compute_receipt_envelope_blake3(
     tier: VerifyTier,
 ) -> Result<String, LinksetError> {
     let NodeReceiptBinding {
-        impl_id,
-        contract_id,
-        abi_id,
-        target_fabric,
-        expected_artifact_blake3,
-        impl_cert_blake3,
-        isa_required,
-        max_stack_bytes,
-        clobbers,
-        step_grade,
+        impl_id, contract_id, abi_id, target_fabric, expected_artifact_blake3,
+        impl_cert_blake3, isa_required, max_stack_bytes, clobbers, step_grade,
     } = binding;
 
     validate_non_placeholder_digest_linkset(impl_cert_blake3, "impl_cert_blake3")?;
-
-    let mut canon_isa = isa_required.clone();
-    canon_isa.sort();
-    canon_isa.dedup();
-    let mut canon_clobbers = clobbers.clone();
-    canon_clobbers.sort();
-    canon_clobbers.dedup();
+    let canon_isa = sort_dedup(isa_required);
+    let canon_clobbers = sort_dedup(clobbers);
 
     #[derive(Serialize)]
     struct ReceiptEnvelopeDigestPayload<'a> {
-        impl_id: &'a str,
-        contract_id: &'a str,
-        abi_id: &'a str,
-        target_fabric: TargetFabric,
-        artifact_blake3: &'a str,
-        code_blake3: &'a str,
-        impl_cert_blake3: &'a str,
-        receipt_schema: &'a str,
-        receipt_blake3: &'a str,
-        checker_id: &'a str,
-        tier: VerifyTier,
-        isa_required: &'a [String],
-        max_stack_bytes: u64,
-        clobbers: &'a [String],
+        impl_id: &'a str, contract_id: &'a str, abi_id: &'a str, target_fabric: TargetFabric,
+        artifact_blake3: &'a str, code_blake3: &'a str, impl_cert_blake3: &'a str,
+        receipt_schema: &'a str, receipt_blake3: &'a str, checker_id: &'a str, tier: VerifyTier,
+        isa_required: &'a [String], max_stack_bytes: u64, clobbers: &'a [String],
         #[serde(skip_serializing_if = "Option::is_none")]
         step_grade: Option<u64>,
     }
 
-    let payload = ReceiptEnvelopeDigestPayload {
-        impl_id,
-        contract_id,
-        abi_id,
-        target_fabric: *target_fabric,
-        artifact_blake3: expected_artifact_blake3,
-        code_blake3,
-        impl_cert_blake3,
-        receipt_schema,
-        receipt_blake3,
-        checker_id,
-        tier,
-        isa_required: &canon_isa,
-        max_stack_bytes: *max_stack_bytes,
-        clobbers: &canon_clobbers,
-        step_grade: *step_grade,
-    };
-    let bytes = canonical_json_bytes(&payload).map_err(|e| {
-        LinksetError::new(
-            E_LINKSET_RECEIPT_MISMATCH,
-            format!("failed canonicalizing receipt envelope payload: {e}"),
-        )
-    })?;
-    Ok(blake3_domain(PCC_RECEIPT_ENVELOPE_DOMAIN, &bytes))
+    canon_domain_hash(
+        PCC_RECEIPT_ENVELOPE_DOMAIN,
+        &ReceiptEnvelopeDigestPayload {
+            impl_id, contract_id, abi_id, target_fabric: *target_fabric,
+            artifact_blake3: expected_artifact_blake3, code_blake3, impl_cert_blake3,
+            receipt_schema, receipt_blake3, checker_id, tier, isa_required: &canon_isa,
+            max_stack_bytes: *max_stack_bytes, clobbers: &canon_clobbers, step_grade: *step_grade,
+        },
+        E_LINKSET_RECEIPT_MISMATCH,
+        "receipt envelope payload",
+    )
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1651,91 +1183,99 @@ pub fn compute_linkset_blake3(manifest: &LinksetManifest) -> String {
 /// Computes a canonical domain-separated BLAKE3 digest `noble-policy/v1` for an `AdmitPolicy`
 /// snapshot — bit-for-bit identical to `tools/noble-linkset/solve.mjs:computeAdmitPolicyBlake3`!
 pub fn compute_policy_blake3(policy: &AdmitPolicy) -> String {
-    let mut tiers = policy.allowed_tiers.clone();
-    tiers.sort();
-    tiers.dedup();
-    let mut banned = policy.banned_checkers.clone();
-    banned.sort();
-    banned.dedup();
-    let mut revoked = policy.revoked_impls.clone();
-    revoked.sort();
-    revoked.dedup();
-    let mut isa = policy.isa_profile.clone();
-    isa.sort();
-    isa.dedup();
     let canon = AdmitPolicy {
-        allowed_tiers: tiers,
-        banned_checkers: banned,
-        revoked_impls: revoked,
-        isa_profile: isa,
+        allowed_tiers: sort_dedup(&policy.allowed_tiers),
+        banned_checkers: sort_dedup(&policy.banned_checkers),
+        revoked_impls: sort_dedup(&policy.revoked_impls),
+        isa_profile: sort_dedup(&policy.isa_profile),
     };
     let bytes =
         canonical_json_bytes(&canon).expect("AdmitPolicy canonical JSON serialization is infallible");
     blake3_domain(POLICY_HASH_DOMAIN, &bytes)
 }
 
-// ---------------------------------------------------------------------------
-// Helpers for Strict Canonical Ordering (C7), Subsumption (C2) & Union-Find (C4)
-// ---------------------------------------------------------------------------
-
-fn is_strictly_sorted_str(xs: &[String]) -> bool {
-    xs.windows(2).all(|w| w[0] < w[1])
-}
-
-fn is_strictly_sorted_u64(xs: &[u64]) -> bool {
-    xs.windows(2).all(|w| w[0] < w[1])
-}
-
-fn is_subset_str(sub: &[String], sup: &[String]) -> bool {
-    sub.iter().all(|s| sup.iter().any(|t| t == s))
-}
+fn is_strictly_sorted_str(xs: &[String]) -> bool { xs.windows(2).all(|w| w[0] < w[1]) }
+fn is_strictly_sorted_u64(xs: &[u64]) -> bool { xs.windows(2).all(|w| w[0] < w[1]) }
+fn is_subset_str(sub: &[String], sup: &[String]) -> bool { sub.iter().all(|s| sup.iter().any(|t| t == s)) }
 
 fn is_valid_non_placeholder_hex64(s: &str) -> bool {
-    if s.len() != 64 || !s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
-        return false;
-    }
-    let first = s.as_bytes()[0];
-    !s.bytes().all(|b| b == first)
+    s.len() == 64
+        && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        && !s.bytes().all(|b| b == s.as_bytes()[0])
 }
 
-struct TokenUnionFind {
-    parent: BTreeMap<u64, u64>,
-}
-
-impl TokenUnionFind {
-    fn new() -> Self {
-        Self {
-            parent: BTreeMap::new(),
+fn bfs_reachable<I: IntoIterator<Item = usize>>(
+    n: usize,
+    start: usize,
+    stop: Option<usize>,
+    neighbors: impl Fn(usize) -> I,
+) -> Vec<bool> {
+    let mut visited = vec![false; n];
+    let mut queue = VecDeque::new();
+    visited[start] = true;
+    queue.push_back(start);
+    while let Some(u) = queue.pop_front() {
+        if stop == Some(u) {
+            break;
+        }
+        for v in neighbors(u) {
+            if !visited[v] {
+                visited[v] = true;
+                queue.push_back(v);
+            }
         }
     }
+    visited
+}
 
+fn check_rx_page_and_byte_budgets(
+    distinct_rx_len: usize,
+    unpaged_rx_bytes: u64,
+    total_rx_bytes: u64,
+    rx_page_size: u64,
+    manifest: &LinksetManifest,
+    prefix: &str,
+) -> Result<u64, LinksetError> {
+    let unpaged_pages = if unpaged_rx_bytes == 0 { 0 } else { unpaged_rx_bytes.div_ceil(rx_page_size) };
+    let distinct_rx_count = (distinct_rx_len as u64)
+        .checked_add(unpaged_pages)
+        .ok_or_else(|| ls_err(E_LINKSET_RX_BUDGET_EXCEEDED, format!("{prefix}rx page count overflowed u64")))?;
+    ensure_ls!(
+        distinct_rx_count <= manifest.rx_page_budget,
+        E_LINKSET_RX_BUDGET_EXCEEDED,
+        "{prefix}distinct RX pages {distinct_rx_count} exceeds rx_page_budget {}",
+        manifest.rx_page_budget
+    );
+    if let Some(byte_budget) = manifest.rx_byte_budget {
+        ensure_ls!(
+            total_rx_bytes <= byte_budget,
+            E_LINKSET_RX_BUDGET_EXCEEDED,
+            "{prefix}total RX bytes {total_rx_bytes} exceeds rx_byte_budget {byte_budget}"
+        );
+    }
+    Ok(distinct_rx_count)
+}
+
+struct TokenUnionFind { parent: BTreeMap<u64, u64> }
+
+impl TokenUnionFind {
+    fn new() -> Self { Self { parent: BTreeMap::new() } }
     fn find(&mut self, mut x: u64) -> u64 {
         self.parent.entry(x).or_insert(x);
         while let Some(&p) = self.parent.get(&x) {
-            if p == x {
-                break;
-            }
+            if p == x { break; }
             x = p;
         }
         x
     }
-
     fn union(&mut self, a: u64, b: u64) {
-        let ra = self.find(a);
-        let rb = self.find(b);
+        let (ra, rb) = (self.find(a), self.find(b));
         if ra != rb {
-            if ra < rb {
-                self.parent.insert(rb, ra);
-            } else {
-                self.parent.insert(ra, rb);
-            }
+            let (lo, hi) = if ra < rb { (ra, rb) } else { (rb, ra) };
+            self.parent.insert(hi, lo);
         }
     }
 }
-
-// ---------------------------------------------------------------------------
-// `check_locked`: Rules C1–C4, C6–C7 + Structural Hash Integrity
-// ---------------------------------------------------------------------------
 
 fn edge_contract_matches_or_subsumed(
     edge: &LinkEdge,
@@ -1743,19 +1283,11 @@ fn edge_contract_matches_or_subsumed(
     assumed_contract_id: &str,
     approved_subsumptions: Option<&BTreeMap<String, (String, String)>>,
 ) -> bool {
-    if assumed_contract_id.trim().is_empty() {
-        return false;
-    }
-    if callee_contract_id == assumed_contract_id {
-        return true;
-    }
-    if let (Some(map), Some(sub_digest)) = (
-        approved_subsumptions,
-        edge.subsumption_blake3.as_deref(),
-    ) {
-        if let Some((certified_callee, certified_assumed)) = map.get(sub_digest) {
-            return certified_callee == callee_contract_id
-                && certified_assumed == assumed_contract_id;
+    if assumed_contract_id.trim().is_empty() { return false; }
+    if callee_contract_id == assumed_contract_id { return true; }
+    if let (Some(map), Some(sub_digest)) = (approved_subsumptions, edge.subsumption_blake3.as_deref()) {
+        if let Some((cert_callee, cert_assumed)) = map.get(sub_digest) {
+            return cert_callee == callee_contract_id && cert_assumed == assumed_contract_id;
         }
     }
     false
@@ -1773,415 +1305,155 @@ fn check_locked_inner(
     approved_subsumptions: Option<&BTreeMap<String, (String, String)>>,
 ) -> Result<LockedCheckReceipt, LinksetError> {
     // 0. Schema & hash integrity
-    if manifest.schema != LINKSET_SCHEMA {
-        return Err(LinksetError::new(
-            E_LINKSET_SCHEMA,
-            format!(
-                "expected schema `{LINKSET_SCHEMA}`, got `{}`",
-                manifest.schema
-            ),
-        ));
-    }
-
+    ensure_ls!(manifest.schema == LINKSET_SCHEMA, E_LINKSET_SCHEMA, "expected schema `{LINKSET_SCHEMA}`, got `{}`", manifest.schema);
     let rx_page_size = manifest.rx_page_size.unwrap_or(DEFAULT_RX_PAGE_SIZE);
-    if rx_page_size == 0 {
-        return Err(LinksetError::new(
-            E_LINKSET_SCHEMA,
-            "rx_page_size must be > 0",
-        ));
-    }
+    ensure_ls!(rx_page_size > 0, E_LINKSET_SCHEMA, "rx_page_size must be > 0");
 
     let computed_hash = compute_linkset_blake3(manifest);
     if let Some(claimed) = &manifest.linkset_blake3 {
-        if claimed != &computed_hash {
-            return Err(LinksetError::new(
-                E_LINKSET_HASH_MISMATCH,
-                format!(
-                    "linkset_blake3 mismatch: claimed `{claimed}`, computed `{computed_hash}`"
-                ),
-            ));
-        }
+        ensure_ls!(claimed == &computed_hash, E_LINKSET_HASH_MISMATCH, "linkset_blake3 mismatch: claimed `{claimed}`, computed `{computed_hash}`");
     }
 
     // Verify any embedded `ReprDescriptor` matches `repr_id`
     for (i, node) in manifest.nodes.iter().enumerate() {
         if let Some(desc) = &node.repr_descriptor {
             let expected = compute_repr_id(desc)?;
-            if node.repr_id.as_deref() != Some(expected.as_str()) {
-                return Err(LinksetError::new(
-                    E_LINKSET_REPR_HASH_MISMATCH,
-                    format!(
-                        "node[{i}] (`{}`) repr_id `{:?}` does not match canonical noble-repr/v1 `{expected}`",
-                        node.impl_id, node.repr_id
-                    ),
-                ));
-            }
+            ensure_ls!(
+                node.repr_id.as_deref() == Some(expected.as_str()),
+                E_LINKSET_REPR_HASH_MISMATCH,
+                "node[{i}] (`{}`) repr_id `{:?}` does not match canonical noble-repr/v1 `{expected}`",
+                node.impl_id, node.repr_id
+            );
         }
     }
 
     // C7. Canonicalization: strictly sorted, duplicate-free nodes, edges, sites, and sets
     for w in manifest.nodes.windows(2) {
-        if w[0].impl_id >= w[1].impl_id {
-            return Err(LinksetError::new(
-                E_LINKSET_UNSORTED_NODES,
-                format!(
-                    "nodes not strictly sorted/duplicate-free by impl_id: `{}` >= `{}`",
-                    w[0].impl_id, w[1].impl_id
-                ),
-            ));
-        }
+        ensure_ls!(w[0].impl_id < w[1].impl_id, E_LINKSET_UNSORTED_NODES, "nodes not strictly sorted/duplicate-free by impl_id: `{}` >= `{}`", w[0].impl_id, w[1].impl_id);
     }
-
     for w in manifest.edges.windows(2) {
-        let k0 = (w[0].caller_idx, w[0].site_id);
-        let k1 = (w[1].caller_idx, w[1].site_id);
-        if k0 >= k1 {
-            return Err(LinksetError::new(
-                E_LINKSET_UNSORTED_EDGES,
-                format!(
-                    "edges not strictly sorted/duplicate-free by (caller_idx, site_id): {:?} >= {:?}",
-                    k0, k1
-                ),
-            ));
-        }
+        let (k0, k1) = ((w[0].caller_idx, w[0].site_id), (w[1].caller_idx, w[1].site_id));
+        ensure_ls!(k0 < k1, E_LINKSET_UNSORTED_EDGES, "edges not strictly sorted/duplicate-free by (caller_idx, site_id): {:?} >= {:?}", k0, k1);
     }
-
     for (i, node) in manifest.nodes.iter().enumerate() {
         for w in node.callee_assumptions.windows(2) {
-            if w[0].site_id >= w[1].site_id {
-                return Err(LinksetError::new(
-                    E_LINKSET_UNSORTED_SITES,
-                    format!(
-                        "node[{i}] (`{}`) callee_assumptions not strictly sorted by site_id: {} >= {}",
-                        node.impl_id, w[0].site_id, w[1].site_id
-                    ),
-                ));
-            }
+            ensure_ls!(w[0].site_id < w[1].site_id, E_LINKSET_UNSORTED_SITES, "node[{i}] (`{}`) callee_assumptions not strictly sorted by site_id: {} >= {}", node.impl_id, w[0].site_id, w[1].site_id);
         }
-        if !is_strictly_sorted_str(&node.clobbers)
-            || !is_strictly_sorted_str(&node.caps)
-            || !is_strictly_sorted_str(&node.isa_required)
-            || !is_strictly_sorted_u64(&node.rx_pages)
-        {
-            return Err(LinksetError::new(
-                E_LINKSET_NON_CANONICAL,
-                format!(
-                    "node[{i}] (`{}`) contains unsorted or duplicate clobbers/caps/isa_required/rx_pages",
-                    node.impl_id
-                ),
-            ));
-        }
+        ensure_ls!(
+            is_strictly_sorted_str(&node.clobbers)
+                && is_strictly_sorted_str(&node.caps)
+                && is_strictly_sorted_str(&node.isa_required)
+                && is_strictly_sorted_u64(&node.rx_pages),
+            E_LINKSET_NON_CANONICAL,
+            "node[{i}] (`{}`) contains unsorted or duplicate clobbers/caps/isa_required/rx_pages",
+            node.impl_id
+        );
         for site in &node.callee_assumptions {
-            if !is_strictly_sorted_str(&site.allowed_clobbers)
-                || !is_strictly_sorted_str(&site.caps)
-            {
-                return Err(LinksetError::new(
-                    E_LINKSET_NON_CANONICAL,
-                    format!(
-                        "node[{i}] site {} contains unsorted or duplicate allowed_clobbers/caps",
-                        site.site_id
-                    ),
-                ));
-            }
+            ensure_ls!(
+                is_strictly_sorted_str(&site.allowed_clobbers) && is_strictly_sorted_str(&site.caps),
+                E_LINKSET_NON_CANONICAL,
+                "node[{i}] site {} contains unsorted or duplicate allowed_clobbers/caps",
+                site.site_id
+            );
         }
     }
 
     // C1a. Root bounds & exact 1-to-1 site-to-edge closure
-    if manifest.nodes.is_empty() || manifest.root_idx >= manifest.nodes.len() {
-        return Err(LinksetError::new(
-            E_LINKSET_INVALID_ROOT,
-            format!(
-                "root_idx {} out of range for {} nodes",
-                manifest.root_idx,
-                manifest.nodes.len()
-            ),
-        ));
-    }
+    ensure_ls!(!manifest.nodes.is_empty() && manifest.root_idx < manifest.nodes.len(), E_LINKSET_INVALID_ROOT, "root_idx {} out of range for {} nodes", manifest.root_idx, manifest.nodes.len());
 
     let mut edge_by_site: BTreeMap<(usize, u64), &LinkEdge> = BTreeMap::new();
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); manifest.nodes.len()];
     for edge in &manifest.edges {
-        if edge.caller_idx >= manifest.nodes.len() || edge.callee_idx >= manifest.nodes.len() {
-            return Err(LinksetError::new(
-                E_LINKSET_DANGLING_EDGE,
-                format!(
-                    "edge ({}, site={}) -> {} references out-of-range node index",
-                    edge.caller_idx, edge.site_id, edge.callee_idx
-                ),
-            ));
-        }
+        ensure_ls!(
+            edge.caller_idx < manifest.nodes.len() && edge.callee_idx < manifest.nodes.len(),
+            E_LINKSET_DANGLING_EDGE,
+            "edge ({}, site={}) -> {} references out-of-range node index",
+            edge.caller_idx, edge.site_id, edge.callee_idx
+        );
         let caller = &manifest.nodes[edge.caller_idx];
-        if !caller
-            .callee_assumptions
-            .iter()
-            .any(|s| s.site_id == edge.site_id)
-        {
-            return Err(LinksetError::new(
-                E_LINKSET_DANGLING_EDGE,
-                format!(
-                    "edge ({}, site={}) has no matching call site on caller `{}`",
-                    edge.caller_idx, edge.site_id, caller.impl_id
-                ),
-            ));
-        }
-        if edge_by_site
-            .insert((edge.caller_idx, edge.site_id), edge)
-            .is_some()
-        {
-            return Err(LinksetError::new(
-                E_LINKSET_UNSORTED_EDGES,
-                format!(
-                    "duplicate edge for ({}, site={})",
-                    edge.caller_idx, edge.site_id
-                ),
-            ));
-        }
+        ensure_ls!(
+            caller.callee_assumptions.iter().any(|s| s.site_id == edge.site_id),
+            E_LINKSET_DANGLING_EDGE,
+            "edge ({}, site={}) has no matching call site on caller `{}`",
+            edge.caller_idx, edge.site_id, caller.impl_id
+        );
+        ensure_ls!(
+            edge_by_site.insert((edge.caller_idx, edge.site_id), edge).is_none(),
+            E_LINKSET_UNSORTED_EDGES,
+            "duplicate edge for ({}, site={})",
+            edge.caller_idx, edge.site_id
+        );
         adj[edge.caller_idx].push(edge.callee_idx);
     }
-
     for (u_idx, node) in manifest.nodes.iter().enumerate() {
         for site in &node.callee_assumptions {
-            if !edge_by_site.contains_key(&(u_idx, site.site_id)) {
-                return Err(LinksetError::new(
-                    E_LINKSET_UNBOUND_SITE,
-                    format!(
-                        "node[{u_idx}] (`{}`) call site {} has no outgoing edge",
-                        node.impl_id, site.site_id
-                    ),
-                ));
-            }
+            ensure_ls!(
+                edge_by_site.contains_key(&(u_idx, site.site_id)),
+                E_LINKSET_UNBOUND_SITE,
+                "node[{u_idx}] (`{}`) call site {} has no outgoing edge",
+                node.impl_id, site.site_id
+            );
         }
     }
 
     // C1b. Exact reachability from root (ZERO unreachable extra nodes!)
-    let mut visited = vec![false; manifest.nodes.len()];
-    let mut queue = VecDeque::new();
-    visited[manifest.root_idx] = true;
-    queue.push_back(manifest.root_idx);
-    while let Some(u) = queue.pop_front() {
-        for &v in &adj[u] {
-            if !visited[v] {
-                visited[v] = true;
-                queue.push_back(v);
-            }
-        }
-    }
+    let visited = bfs_reachable(manifest.nodes.len(), manifest.root_idx, None, |u| adj[u].iter().copied());
     for (i, &seen) in visited.iter().enumerate() {
-        if !seen {
-            return Err(LinksetError::new(
-                E_LINKSET_UNREACHABLE_NODE,
-                format!(
-                    "node[{i}] (`{}`) is unreachable from root_idx {}",
-                    manifest.nodes[i].impl_id, manifest.root_idx
-                ),
-            ));
-        }
+        ensure_ls!(seen, E_LINKSET_UNREACHABLE_NODE, "node[{i}] (`{}`) is unreachable from root_idx {}", manifest.nodes[i].impl_id, manifest.root_idx);
     }
 
-    // C2 (Subsumption + Caller/Callee Fabric Equality + Delegated Caps),
-    // C3 (Strict Rank Acyclicity), C4 (Stateful Coherence with Token Aliases)
+    // C2 (Subsumption + Fabric + Delegated Caps), C3 (Strict Rank Acyclicity), C4 (Stateful Coherence)
     let mut token_uf = TokenUnionFind::new();
     for &[a, b] in &manifest.state_token_aliases {
         token_uf.union(a, b);
     }
-
     let mut origin_reprs: BTreeMap<u64, String> = BTreeMap::new();
     for edge in &manifest.edges {
         let caller = &manifest.nodes[edge.caller_idx];
         let callee = &manifest.nodes[edge.callee_idx];
-        let assumed = caller
-            .callee_assumptions
-            .iter()
-            .find(|s| s.site_id == edge.site_id)
+        let assumed = caller.callee_assumptions.iter().find(|s| s.site_id == edge.site_id)
             .expect("site existence checked in C1");
 
-        // C3: Strict rank acyclicity
-        if callee.rank >= caller.rank {
-            return Err(LinksetError::new(
-                E_LINKSET_CYCLE,
-                format!(
-                    "strict rank violated on edge `{}` (rank {}) -> `{}` (rank {})",
-                    caller.impl_id, caller.rank, callee.impl_id, callee.rank
-                ),
-            ));
-        }
+        ensure_ls!(callee.rank < caller.rank, E_LINKSET_CYCLE, "strict rank violated on edge `{}` (rank {}) -> `{}` (rank {})", caller.impl_id, caller.rank, callee.impl_id, callee.rank);
 
-        // C2: Behavioral spec / contract identity match (structural mode; live receipt-backed
-        // admission in `check_locked_with_verified_cores` ALWAYS enforces attested
-        // `expected_contract_id == callee.contract_id == att_callee.contract_id()` even when
-        // `expected_spec_id` is `Some(...)`!).
         if let Some(exp_spec) = &assumed.expected_spec_id {
-            if callee.spec_id.as_deref() != Some(exp_spec.as_str()) {
-                return Err(LinksetError::new(
-                    E_LINKSET_CONTRACT_MISMATCH,
-                    format!(
-                        "edge `{}`[site {}] expects spec_id `{exp_spec}`, callee `{}` provides `{:?}`",
-                        caller.impl_id, edge.site_id, callee.impl_id, callee.spec_id
-                    ),
-                ));
-            }
-        } else if !edge_contract_matches_or_subsumed(
-            edge,
-            &callee.contract_id,
-            &assumed.expected_contract_id,
-            approved_subsumptions,
-        ) {
-            return Err(LinksetError::new(
+            ensure_ls!(callee.spec_id.as_deref() == Some(exp_spec.as_str()), E_LINKSET_CONTRACT_MISMATCH, "edge `{}`[site {}] expects spec_id `{exp_spec}`, callee `{}` provides `{:?}`", caller.impl_id, edge.site_id, callee.impl_id, callee.spec_id);
+        } else {
+            ensure_ls!(
+                edge_contract_matches_or_subsumed(edge, &callee.contract_id, &assumed.expected_contract_id, approved_subsumptions),
                 E_LINKSET_CONTRACT_MISMATCH,
-                format!(
-                    "edge `{}`[site {}] expects contract `{}`, callee `{}` provides `{}`",
-                    caller.impl_id,
-                    edge.site_id,
-                    assumed.expected_contract_id,
-                    callee.impl_id,
-                    callee.contract_id
-                ),
-            ));
+                "edge `{}`[site {}] expects contract `{}`, callee `{}` provides `{}`",
+                caller.impl_id, edge.site_id, assumed.expected_contract_id, callee.impl_id, callee.contract_id
+            );
         }
+        ensure_ls!(
+            caller.target_fabric == callee.target_fabric && callee.target_fabric == assumed.target_fabric,
+            E_LINKSET_CROSS_FABRIC_CALL,
+            "cross-fabric call rejected on `{}` ({:?})[site {}] (assumed {:?}) -> `{}` ({:?})",
+            caller.impl_id, caller.target_fabric, edge.site_id, assumed.target_fabric, callee.impl_id, callee.target_fabric
+        );
+        ensure_ls!(callee.max_stack_bytes <= assumed.max_stack_bytes, E_LINKSET_STACK_EXCEEDED, "callee `{}` max_stack_bytes={} exceeds assumed {} at `{}`[site {}]", callee.impl_id, callee.max_stack_bytes, assumed.max_stack_bytes, caller.impl_id, edge.site_id);
+        ensure_ls!(is_subset_str(&callee.clobbers, &assumed.allowed_clobbers), E_LINKSET_EXTRA_CLOBBER, "callee `{}` clobbers {:?} exceed allowed {:?} at `{}`[site {}]", callee.impl_id, callee.clobbers, assumed.allowed_clobbers, caller.impl_id, edge.site_id);
 
-        // C2: Caller-node, call-site assumption, AND callee-node target fabric MUST ALL match!
-        if caller.target_fabric != callee.target_fabric
-            || callee.target_fabric != assumed.target_fabric
-        {
-            return Err(LinksetError::new(
-                E_LINKSET_CROSS_FABRIC_CALL,
-                format!(
-                    "cross-fabric call rejected on `{}` ({:?})[site {}] (assumed {:?}) -> `{}` ({:?})",
-                    caller.impl_id,
-                    caller.target_fabric,
-                    edge.site_id,
-                    assumed.target_fabric,
-                    callee.impl_id,
-                    callee.target_fabric
-                ),
-            ));
-        }
-
-        // C2: Callee max stack <= assumed max stack
-        if callee.max_stack_bytes > assumed.max_stack_bytes {
-            return Err(LinksetError::new(
-                E_LINKSET_STACK_EXCEEDED,
-                format!(
-                    "callee `{}` max_stack_bytes={} exceeds assumed {} at `{}`[site {}]",
-                    callee.impl_id,
-                    callee.max_stack_bytes,
-                    assumed.max_stack_bytes,
-                    caller.impl_id,
-                    edge.site_id
-                ),
-            ));
-        }
-
-        // C2: Clobbers subset
-        if !is_subset_str(&callee.clobbers, &assumed.allowed_clobbers) {
-            return Err(LinksetError::new(
-                E_LINKSET_EXTRA_CLOBBER,
-                format!(
-                    "callee `{}` clobbers {:?} exceed allowed {:?} at `{}`[site {}]",
-                    callee.impl_id,
-                    callee.clobbers,
-                    assumed.allowed_clobbers,
-                    caller.impl_id,
-                    edge.site_id
-                ),
-            ));
-        }
-
-        // C2: Sparse step grade (absent guarantee `None` = unconstrained `⊤`, NEVER `0`!)
         if let Some(req_steps) = assumed.step_grade {
-            match callee.step_grade {
-                None => {
-                    return Err(LinksetError::new(
-                        E_LINKSET_ABSENT_STEP_GRADE,
-                        format!(
-                            "callee `{}` has absent step_grade (None = unconstrained ⊤) where `{}`[site {}] requires <= {}",
-                            callee.impl_id, caller.impl_id, edge.site_id, req_steps
-                        ),
-                    ));
-                }
-                Some(actual_steps) if actual_steps > req_steps => {
-                    return Err(LinksetError::new(
-                        E_LINKSET_STEP_GRADE_EXCEEDED,
-                        format!(
-                            "callee `{}` step_grade={} exceeds required {} at `{}`[site {}]",
-                            callee.impl_id, actual_steps, req_steps, caller.impl_id, edge.site_id
-                        ),
-                    ));
-                }
-                Some(_) => {}
-            }
+            let Some(actual_steps) = callee.step_grade else {
+                bail_ls!(E_LINKSET_ABSENT_STEP_GRADE, "callee `{}` has absent step_grade (None = unconstrained ⊤) where `{}`[site {}] requires <= {}", callee.impl_id, caller.impl_id, edge.site_id, req_steps);
+            };
+            ensure_ls!(actual_steps <= req_steps, E_LINKSET_STEP_GRADE_EXCEEDED, "callee `{}` step_grade={} exceeds required {} at `{}`[site {}]", callee.impl_id, actual_steps, req_steps, caller.impl_id, edge.site_id);
         }
-
-        // C2: Per-edge delegated capabilities (callee ⊆ assumed AND assumed ⊆ caller — NEVER unioned across arms!)
-        if !is_subset_str(&callee.caps, &assumed.caps) {
-            return Err(LinksetError::new(
-                E_LINKSET_CAP_LEAK,
-                format!(
-                    "callee `{}` requires caps {:?} not granted by edge caps {:?} at `{}`[site {}]",
-                    callee.impl_id, callee.caps, assumed.caps, caller.impl_id, edge.site_id
-                ),
-            ));
-        }
-        if !is_subset_str(&assumed.caps, &caller.caps) {
-            return Err(LinksetError::new(
-                E_LINKSET_CAP_LEAK,
-                format!(
-                    "caller `{}` (caps {:?}) attempts to delegate unheld caps {:?} at site {}",
-                    caller.impl_id, caller.caps, assumed.caps, edge.site_id
-                ),
-            ));
-        }
-
-        // C2: OOM success region subsumption (callee ⊇ assumed)
-        if !callee.oom_success_region.subsumes(&assumed.oom_success_region) {
-            return Err(LinksetError::new(
-                E_LINKSET_OOM_REGION_SHRUNK,
-                format!(
-                    "callee `{}` oom_success_region={:?} narrower than assumed {:?} at `{}`[site {}]",
-                    callee.impl_id,
-                    callee.oom_success_region,
-                    assumed.oom_success_region,
-                    caller.impl_id,
-                    edge.site_id
-                ),
-            ));
-        }
-
-        // C2: Optional site-pinned repr_id check
+        ensure_ls!(is_subset_str(&callee.caps, &assumed.caps), E_LINKSET_CAP_LEAK, "callee `{}` requires caps {:?} not granted by edge caps {:?} at `{}`[site {}]", callee.impl_id, callee.caps, assumed.caps, caller.impl_id, edge.site_id);
+        ensure_ls!(is_subset_str(&assumed.caps, &caller.caps), E_LINKSET_CAP_LEAK, "caller `{}` (caps {:?}) attempts to delegate unheld caps {:?} at site {}", caller.impl_id, caller.caps, assumed.caps, edge.site_id);
+        ensure_ls!(callee.oom_success_region.subsumes(&assumed.oom_success_region), E_LINKSET_OOM_REGION_SHRUNK, "callee `{}` oom_success_region={:?} narrower than assumed {:?} at `{}`[site {}]", callee.impl_id, callee.oom_success_region, assumed.oom_success_region, caller.impl_id, edge.site_id);
         if let Some(exp_repr) = &assumed.expected_repr_id {
-            if callee.repr_id.as_deref() != Some(exp_repr.as_str()) {
-                return Err(LinksetError::new(
-                    E_LINKSET_REPR_MISMATCH,
-                    format!(
-                        "edge `{}`[site {}] pins repr_id `{exp_repr}`, callee `{}` has `{:?}`",
-                        caller.impl_id, edge.site_id, callee.impl_id, callee.repr_id
-                    ),
-                ));
-            }
+            ensure_ls!(callee.repr_id.as_deref() == Some(exp_repr.as_str()), E_LINKSET_REPR_MISMATCH, "edge `{}`[site {}] pins repr_id `{exp_repr}`, callee `{}` has `{:?}`", caller.impl_id, edge.site_id, callee.impl_id, callee.repr_id);
         }
-
-        // C4: Stateful coherence (`repr_id` across shared/aliased `StateOrigin` token)
         if let Some(tok) = edge.state_token {
             let root_tok = token_uf.find(tok);
             let Some(callee_repr) = &callee.repr_id else {
-                return Err(LinksetError::new(
-                    E_LINKSET_REPR_MISMATCH,
-                    format!(
-                        "stateful edge token {tok} targets `{}` with missing repr_id",
-                        callee.impl_id
-                    ),
-                ));
+                bail_ls!(E_LINKSET_REPR_MISMATCH, "stateful edge token {tok} targets `{}` with missing repr_id", callee.impl_id);
             };
             if let Some(existing) = origin_reprs.get(&root_tok) {
-                if existing != callee_repr {
-                    return Err(LinksetError::new(
-                        E_LINKSET_REPR_MISMATCH,
-                        format!(
-                            "state_origin {tok} (root {root_tok}) incoherence: expected repr_id `{existing}`, callee `{}` has `{callee_repr}`",
-                            callee.impl_id
-                        ),
-                    ));
-                }
+                ensure_ls!(existing == callee_repr, E_LINKSET_REPR_MISMATCH, "state_origin {tok} (root {root_tok}) incoherence: expected repr_id `{existing}`, callee `{}` has `{callee_repr}`", callee.impl_id);
             } else {
                 origin_reprs.insert(root_tok, callee_repr.clone());
             }
@@ -2189,132 +1461,45 @@ fn check_locked_inner(
     }
 
     // C6: Resource Sums — distinct RX pages/bytes, nested-sum/sibling-max stack, arena sum, instance cap
-    if manifest.nodes.len() > manifest.max_instances {
-        return Err(LinksetError::new(
-            E_LINKSET_INSTANCE_LIMIT_EXCEEDED,
-            format!(
-                "node count {} exceeds max_instances {}",
-                manifest.nodes.len(),
-                manifest.max_instances
-            ),
-        ));
-    }
+    ensure_ls!(manifest.nodes.len() <= manifest.max_instances, E_LINKSET_INSTANCE_LIMIT_EXCEEDED, "node count {} exceeds max_instances {}", manifest.nodes.len(), manifest.max_instances);
 
     let mut distinct_rx: BTreeSet<u64> = BTreeSet::new();
-    let mut unpaged_rx_bytes: u64 = 0;
-    let mut total_rx_bytes: u64 = 0;
-    let mut total_arena: u64 = 0;
+    let (mut unpaged_rx_bytes, mut total_rx_bytes, mut total_arena) = (0u64, 0u64, 0u64);
     for node in &manifest.nodes {
-        total_rx_bytes = total_rx_bytes.checked_add(node.rx_bytes).ok_or_else(|| {
-            LinksetError::new(E_LINKSET_RX_BUDGET_EXCEEDED, "rx_bytes sum overflowed u64")
-        })?;
+        total_rx_bytes = total_rx_bytes.checked_add(node.rx_bytes)
+            .ok_or_else(|| ls_err(E_LINKSET_RX_BUDGET_EXCEEDED, "rx_bytes sum overflowed u64"))?;
         if node.rx_pages.is_empty() {
-            unpaged_rx_bytes = unpaged_rx_bytes.checked_add(node.rx_bytes).ok_or_else(|| {
-                LinksetError::new(
-                    E_LINKSET_RX_BUDGET_EXCEEDED,
-                    "unpaged rx_bytes sum overflowed u64",
-                )
-            })?;
+            unpaged_rx_bytes = unpaged_rx_bytes.checked_add(node.rx_bytes)
+                .ok_or_else(|| ls_err(E_LINKSET_RX_BUDGET_EXCEEDED, "unpaged rx_bytes sum overflowed u64"))?;
         } else {
-            for &pg in &node.rx_pages {
-                distinct_rx.insert(pg);
-            }
+            distinct_rx.extend(node.rx_pages.iter().copied());
         }
-        total_arena = total_arena.checked_add(node.arena_bytes).ok_or_else(|| {
-            LinksetError::new(
-                E_LINKSET_HEAP_BUDGET_EXCEEDED,
-                "arena_bytes sum overflowed u64",
-            )
-        })?;
+        total_arena = total_arena.checked_add(node.arena_bytes)
+            .ok_or_else(|| ls_err(E_LINKSET_HEAP_BUDGET_EXCEEDED, "arena_bytes sum overflowed u64"))?;
     }
-
-    let unpaged_pages = if unpaged_rx_bytes == 0 {
-        0
-    } else {
-        unpaged_rx_bytes.div_ceil(rx_page_size)
-    };
-    let distinct_rx_count = (distinct_rx.len() as u64)
-        .checked_add(unpaged_pages)
-        .ok_or_else(|| {
-            LinksetError::new(E_LINKSET_RX_BUDGET_EXCEEDED, "rx page count overflowed u64")
-        })?;
-
-    if distinct_rx_count > manifest.rx_page_budget {
-        return Err(LinksetError::new(
-            E_LINKSET_RX_BUDGET_EXCEEDED,
-            format!(
-                "distinct RX pages {distinct_rx_count} exceeds rx_page_budget {}",
-                manifest.rx_page_budget
-            ),
-        ));
-    }
-
-    if let Some(byte_budget) = manifest.rx_byte_budget {
-        if total_rx_bytes > byte_budget {
-            return Err(LinksetError::new(
-                E_LINKSET_RX_BUDGET_EXCEEDED,
-                format!("total RX bytes {total_rx_bytes} exceeds rx_byte_budget {byte_budget}"),
-            ));
-        }
-    }
-
-    if total_arena > manifest.heap_budget {
-        return Err(LinksetError::new(
-            E_LINKSET_HEAP_BUDGET_EXCEEDED,
-            format!(
-                "total arena_bytes {total_arena} exceeds heap_budget {}",
-                manifest.heap_budget
-            ),
-        ));
-    }
-
-    // Bottom-up exact DAG peak stack in ascending rank order (nested calls add, siblings take max!)
-    let peak_stack = compute_dag_peak_stack(
-        manifest,
-        &edge_by_site,
-        |idx| manifest.nodes[idx].live_stack_bytes,
-        "",
+    let distinct_rx_count = check_rx_page_and_byte_budgets(
+        distinct_rx.len(), unpaged_rx_bytes, total_rx_bytes, rx_page_size, manifest, "",
     )?;
+    ensure_ls!(total_arena <= manifest.heap_budget, E_LINKSET_HEAP_BUDGET_EXCEEDED, "total arena_bytes {total_arena} exceeds heap_budget {}", manifest.heap_budget);
 
+    let peak_stack = compute_dag_peak_stack(manifest, &edge_by_site, |idx| manifest.nodes[idx].live_stack_bytes, "")?;
     let root_peak = peak_stack[manifest.root_idx];
-    let root_max = manifest
-        .root_max_stack_bytes
-        .map_or(manifest.nodes[manifest.root_idx].max_stack_bytes, |b| {
-            b.min(manifest.nodes[manifest.root_idx].max_stack_bytes)
-        });
-    if root_peak > root_max {
-        return Err(LinksetError::new(
-            E_LINKSET_STACK_EXCEEDED,
-            format!("root peak stack {root_peak} exceeds root max_stack_bytes {root_max}"),
-        ));
-    }
+    let root_max = manifest.root_max_stack_bytes.map_or(
+        manifest.nodes[manifest.root_idx].max_stack_bytes,
+        |b| b.min(manifest.nodes[manifest.root_idx].max_stack_bytes),
+    );
+    ensure_ls!(root_peak <= root_max, E_LINKSET_STACK_EXCEEDED, "root peak stack {root_peak} exceeds root max_stack_bytes {root_max}");
 
     Ok(LockedCheckReceipt {
-        status: "ok".to_string(),
-        verified: true,
-        schema: manifest.schema.clone(),
-        linkset_blake3: computed_hash,
-        root_idx: manifest.root_idx,
-        node_count: manifest.nodes.len(),
-        edge_count: manifest.edges.len(),
-        distinct_rx_pages: distinct_rx_count,
-        rx_page_budget: manifest.rx_page_budget,
-        total_rx_bytes,
-        root_peak_stack_bytes: root_peak,
-        root_max_stack_bytes: root_max,
-        total_arena_bytes: total_arena,
-        heap_budget: manifest.heap_budget,
-        max_instances: manifest.max_instances,
-        coherent_state_origins: origin_reprs.len(),
-        receipt_backed_nodes: 0,
-        offline_consistent_nodes: 0,
+        status: "ok".to_string(), verified: true, schema: manifest.schema.clone(),
+        linkset_blake3: computed_hash, root_idx: manifest.root_idx, node_count: manifest.nodes.len(),
+        edge_count: manifest.edges.len(), distinct_rx_pages: distinct_rx_count,
+        rx_page_budget: manifest.rx_page_budget, total_rx_bytes, root_peak_stack_bytes: root_peak,
+        root_max_stack_bytes: root_max, total_arena_bytes: total_arena, heap_budget: manifest.heap_budget,
+        max_instances: manifest.max_instances, coherent_state_origins: origin_reprs.len(),
+        receipt_backed_nodes: 0, offline_consistent_nodes: 0,
     })
 }
-
-// ---------------------------------------------------------------------------
-// Genuine Consumer PCC Receipt Bundle Verification (`NodeReceiptAttestation`)
-// ---------------------------------------------------------------------------
-
 
 fn compute_dag_peak_stack(
     manifest: &LinksetManifest,
@@ -2329,36 +1514,14 @@ fn compute_dag_peak_stack(
         let node = &manifest.nodes[u_idx];
         let mut peak = base_stack(u_idx);
         for site in &node.callee_assumptions {
-            let edge = edge_by_site
-                .get(&(u_idx, site.site_id))
-                .expect("edge checked in C1");
-            let callee_peak = peak_stack[edge.callee_idx];
-            let call_total = site
-                .caller_live_stack
+            let edge = edge_by_site.get(&(u_idx, site.site_id)).expect("edge checked in C1");
+            let call_total = site.caller_live_stack
                 .checked_add(site.call_overhead)
-                .and_then(|x| x.checked_add(callee_peak))
-                .ok_or_else(|| {
-                    LinksetError::new(
-                        E_LINKSET_STACK_EXCEEDED,
-                        format!(
-                            "{label_prefix}stack arithmetic overflow at `{}`[site {}]",
-                            node.impl_id, site.site_id
-                        ),
-                    )
-                })?;
-            if call_total > peak {
-                peak = call_total;
-            }
+                .and_then(|x| x.checked_add(peak_stack[edge.callee_idx]))
+                .ok_or_else(|| ls_err(E_LINKSET_STACK_EXCEEDED, format!("{label_prefix}stack arithmetic overflow at `{}`[site {}]", node.impl_id, site.site_id)))?;
+            peak = peak.max(call_total);
         }
-        if peak > node.max_stack_bytes {
-            return Err(LinksetError::new(
-                E_LINKSET_STACK_EXCEEDED,
-                format!(
-                    "node `{}` {label_prefix}peak stack {peak} exceeds max_stack_bytes {}",
-                    node.impl_id, node.max_stack_bytes
-                ),
-            ));
-        }
+        ensure_ls!(peak <= node.max_stack_bytes, E_LINKSET_STACK_EXCEEDED, "node `{}` {label_prefix}peak stack {peak} exceeds max_stack_bytes {}", node.impl_id, node.max_stack_bytes);
         peak_stack[u_idx] = peak;
     }
     Ok(peak_stack)
@@ -2379,13 +1542,7 @@ fn canonical_site_id_label(site_id: u64) -> String {
     format!("site_{site_id}")
 }
 
-/// Validate verifier-emitted `call_sites` on `VerifyLinkedPccReceipt` / `VerifyStoreWorldPccReceipt`
-/// against `embedded_callees` (R23 P1 #1 + R24 P2 #1):
-/// - Rejects missing/stripped `call_sites` whenever `!embedded_callees.is_empty()`,
-/// - Requires exact sequential producer ordinal `site.site_id == format!("site_{idx}")`
-///   (`E_LINKSET_INVALID_CALL_SITE_ORDINAL` on sparse, out-of-order, duplicate, or non-canonical labels),
-/// - Rejects out-of-bounds `callee_index` or hash/fn/contract disagreement against `embedded_callees`,
-/// - Requires every entry in `embedded_callees` to be referenced by at least one verified call site.
+/// Validate verifier-emitted `call_sites` against `embedded_callees` (R23 P1 #1 + R24 P2 #1).
 pub fn validate_receipt_call_sites(
     receipt_kind: &str,
     fn_name: &str,
@@ -2393,124 +1550,52 @@ pub fn validate_receipt_call_sites(
     embedded_callees: &[VerifiedEmbeddedCallee],
     allow_contract_blake3: bool,
 ) -> Result<Vec<VerifiedCallSiteInfo>, LinksetError> {
-    if !embedded_callees.is_empty() && raw_sites.is_empty() {
-        return Err(LinksetError::new(
-            E_LINKSET_CALL_SITE_COUNT_MISMATCH,
-            format!(
-                "{receipt_kind} `{fn_name}` embeds {} callee(s) but carries empty `call_sites` (fail-closed R23 P1 #1)",
-                embedded_callees.len()
-            ),
-        ));
-    }
-    if embedded_callees.is_empty() && !raw_sites.is_empty() {
-        return Err(LinksetError::new(
-            E_LINKSET_CALL_SITE_COUNT_MISMATCH,
-            format!(
-                "{receipt_kind} `{fn_name}` embeds 0 callees but declares {} `call_sites`",
-                raw_sites.len()
-            ),
-        ));
-    }
+    ensure_ls!(
+        embedded_callees.is_empty() == raw_sites.is_empty(),
+        E_LINKSET_CALL_SITE_COUNT_MISMATCH,
+        "{receipt_kind} `{fn_name}` embeds {} callee(s) vs {} `call_sites` (fail-closed R23 P1 #1)",
+        embedded_callees.len(), raw_sites.len()
+    );
 
     let mut referenced_callees: BTreeSet<usize> = BTreeSet::new();
     let mut validated: Vec<VerifiedCallSiteInfo> = Vec::with_capacity(raw_sites.len());
 
     for (idx, site) in raw_sites.iter().enumerate() {
         let VerifiedCallSiteInfo {
-            site_id,
-            callee_index,
-            callee_fn,
-            callee_code_blake3,
-            callee_ssa_blake3,
-            callee_contract_blake3,
+            site_id, callee_index, callee_fn, callee_code_blake3, callee_ssa_blake3, callee_contract_blake3,
         } = site;
 
         let expected_site_id = canonical_site_id_label(idx as u64);
-        if site_id != &expected_site_id {
-            return Err(LinksetError::new(
-                E_LINKSET_INVALID_CALL_SITE_ORDINAL,
-                format!(
-                    "{receipt_kind} `{fn_name}` call_sites[{idx}] has site_id `{site_id}` (expected exact sequential ordinal `{expected_site_id}`)"
-                ),
-            ));
-        }
-        if callee_fn.trim().is_empty() {
-            return Err(LinksetError::new(
-                E_LINKSET_CALL_SITE_MISMATCH,
-                format!(
-                    "{receipt_kind} `{fn_name}` call site `{site_id}` has empty `callee_fn`"
-                ),
-            ));
-        }
+        ensure_ls!(site_id == &expected_site_id, E_LINKSET_INVALID_CALL_SITE_ORDINAL, "{receipt_kind} `{fn_name}` call_sites[{idx}] has site_id `{site_id}` (expected exact sequential ordinal `{expected_site_id}`)");
+        ensure_ls!(!callee_fn.trim().is_empty(), E_LINKSET_CALL_SITE_MISMATCH, "{receipt_kind} `{fn_name}` call site `{site_id}` has empty `callee_fn`");
         validate_non_placeholder_digest_linkset(callee_code_blake3, "call_site.callee_code_blake3")?;
         validate_non_placeholder_digest_linkset(callee_ssa_blake3, "call_site.callee_ssa_blake3")?;
         if let Some(ch) = callee_contract_blake3 {
-            if !allow_contract_blake3 {
-                return Err(LinksetError::new(
-                    E_LINKSET_CALL_SITE_MISMATCH,
-                    format!(
-                        "{receipt_kind} `{fn_name}` call site `{site_id}` unexpectedly carries callee_contract_blake3"
-                    ),
-                ));
-            }
+            ensure_ls!(allow_contract_blake3, E_LINKSET_CALL_SITE_MISMATCH, "{receipt_kind} `{fn_name}` call site `{site_id}` unexpectedly carries callee_contract_blake3");
             validate_non_placeholder_digest_linkset(ch, "call_site.callee_contract_blake3")?;
         }
-
         let Some(emb) = embedded_callees.get(*callee_index) else {
-            return Err(LinksetError::new(
-                E_LINKSET_CALL_SITE_MISMATCH,
-                format!(
-                    "{receipt_kind} `{fn_name}` call site `{site_id}` references out-of-bounds callee_index {callee_index} (callees.len() = {})",
-                    embedded_callees.len()
-                ),
-            ));
+            bail_ls!(E_LINKSET_CALL_SITE_MISMATCH, "{receipt_kind} `{fn_name}` call site `{site_id}` references out-of-bounds callee_index {callee_index} (callees.len() = {})", embedded_callees.len());
         };
-        if callee_fn != &emb.fn_name
-            || callee_code_blake3 != &emb.code_blake3
-            || callee_ssa_blake3 != &emb.ssa_blake3
-            || callee_contract_blake3 != &emb.contract_blake3
-        {
-            return Err(LinksetError::new(
-                E_LINKSET_CALL_SITE_MISMATCH,
-                format!(
-                    "{receipt_kind} `{fn_name}` call site `{site_id}` disagrees with embedded callees[{callee_index}] (`{}`)",
-                    emb.fn_name
-                ),
-            ));
-        }
+        ensure_ls!(
+            callee_fn == &emb.fn_name
+                && callee_code_blake3 == &emb.code_blake3
+                && callee_ssa_blake3 == &emb.ssa_blake3
+                && callee_contract_blake3 == &emb.contract_blake3,
+            E_LINKSET_CALL_SITE_MISMATCH,
+            "{receipt_kind} `{fn_name}` call site `{site_id}` disagrees with embedded callees[{callee_index}] (`{}`)",
+            emb.fn_name
+        );
         referenced_callees.insert(*callee_index);
         validated.push(site.clone());
     }
-
     for (idx, emb) in embedded_callees.iter().enumerate() {
-        if !referenced_callees.contains(&idx) {
-            return Err(LinksetError::new(
-                E_LINKSET_CALL_SITE_MISMATCH,
-                format!(
-                    "{receipt_kind} `{fn_name}` embedded callee[{idx}] (`{}`) is not referenced by any verified entry in `call_sites`",
-                    emb.fn_name
-                ),
-            ));
-        }
+        ensure_ls!(referenced_callees.contains(&idx), E_LINKSET_CALL_SITE_MISMATCH, "{receipt_kind} `{fn_name}` embedded callee[{idx}] (`{}`) is not referenced by any verified entry in `call_sites`", emb.fn_name);
     }
-
     Ok(validated)
 }
 
-/// Enforce physically realizable embedded-callee geometry in production on
-/// `VerifyLinkedPccReceipt` and `VerifyStoreWorldPccReceipt` (R25 P2 #1 + R26 P2 #2 + R31 P2):
-/// 0. Caller prefix `caller_len` satisfies `0 < caller_len <= parent_bytes.len()` (when
-///    `!parent_bytes.is_empty()`), equals `parent_bytes.len()` when `embedded_callees.is_empty()`,
-///    and EVERY embedded callee has `text_offset >= caller_len` so no child span intersects the
-///    caller prefix `[0, caller_len)` (`E_LINKSET_INVALID_EMBEDDED_GEOMETRY`),
-/// 1. Every embedded child `(text_offset, text_size_bytes)` has non-zero size and checked
-///    `end = text_offset + text_size_bytes <= parent_bytes.len()` (`E_LINKSET_INVALID_EMBEDDED_GEOMETRY`),
-/// 2. Sort and reject ANY pairwise overlapping child intervals in `O(n log n)` time
-///    (`E_LINKSET_OVERLAPPING_EMBEDDED_CALLEES`) BEFORE hashing child slices (so total hashed
-///    bytes across all children is strictly bounded by `parent_bytes.len()`),
-/// 3. `blake3(&parent_bytes[off..end]) == callee.code_blake3` and
-///    `hash_pcc_text_bytes(&parent_bytes[off..end]) == callee.text_blake3`
-///    (`E_LINKSET_EMBEDDED_SLICE_HASH_MISMATCH`).
+/// Enforce physically realizable embedded-callee geometry (R25 P2 #1 + R26 P2 #2 + R31 P2).
 pub fn validate_embedded_callee_geometry(
     receipt_kind: &str,
     fn_name: &str,
@@ -2520,286 +1605,112 @@ pub fn validate_embedded_callee_geometry(
 ) -> Result<(), LinksetError> {
     let parent_len = parent_bytes.len();
     if parent_len > 0 {
-        if caller_len == 0 || caller_len > parent_len {
-            return Err(LinksetError::new(
-                E_LINKSET_INVALID_EMBEDDED_GEOMETRY,
-                format!(
-                    "{receipt_kind} `{fn_name}` caller_len ({caller_len}) outside [1, {parent_len}]"
-                ),
-            ));
-        }
-        if embedded_callees.is_empty() && caller_len != parent_len {
-            return Err(LinksetError::new(
-                E_LINKSET_INVALID_EMBEDDED_GEOMETRY,
-                format!(
-                    "{receipt_kind} `{fn_name}` declares 0 embedded callees but caller_len ({caller_len}) != linked_text_len ({parent_len})"
-                ),
-            ));
-        }
-    } else if caller_len != 0 {
-        return Err(LinksetError::new(
-            E_LINKSET_INVALID_EMBEDDED_GEOMETRY,
-            format!(
-                "{receipt_kind} `{fn_name}` caller_len ({caller_len}) exceeds empty parent_bytes"
-            ),
-        ));
+        ensure_ls!(caller_len > 0 && caller_len <= parent_len, E_LINKSET_INVALID_EMBEDDED_GEOMETRY, "{receipt_kind} `{fn_name}` caller_len ({caller_len}) outside [1, {parent_len}]");
+        ensure_ls!(!embedded_callees.is_empty() || caller_len == parent_len, E_LINKSET_INVALID_EMBEDDED_GEOMETRY, "{receipt_kind} `{fn_name}` declares 0 embedded callees but caller_len ({caller_len}) != linked_text_len ({parent_len})");
+    } else {
+        ensure_ls!(caller_len == 0, E_LINKSET_INVALID_EMBEDDED_GEOMETRY, "{receipt_kind} `{fn_name}` caller_len ({caller_len}) exceeds empty parent_bytes");
     }
-    let caller_len_u64 = u64::try_from(caller_len).map_err(|_| {
-        LinksetError::new(
-            E_LINKSET_INVALID_EMBEDDED_GEOMETRY,
-            format!("{receipt_kind} `{fn_name}` caller_len ({caller_len}) overflows u64"),
-        )
-    })?;
+    let caller_len_u64 = u64::try_from(caller_len)
+        .map_err(|_| ls_err(E_LINKSET_INVALID_EMBEDDED_GEOMETRY, format!("{receipt_kind} `{fn_name}` caller_len ({caller_len}) overflows u64")))?;
 
     struct CheckedEmbeddedSpan<'a> {
-        off_u64: u64,
-        end_u64: u64,
-        off: usize,
-        end: usize,
-        idx: usize,
-        callee_name: &'a str,
-        code_blake3: &'a str,
-        text_blake3: &'a str,
+        off_u64: u64, end_u64: u64, off: usize, end: usize, idx: usize,
+        callee_name: &'a str, code_blake3: &'a str, text_blake3: &'a str,
     }
 
     let mut intervals: Vec<CheckedEmbeddedSpan<'_>> = Vec::with_capacity(embedded_callees.len());
     for (idx, callee) in embedded_callees.iter().enumerate() {
         let VerifiedEmbeddedCallee {
-            fn_name: callee_name,
-            code_blake3,
-            text_blake3,
-            ssa_blake3: _,
-            contract_blake3: _,
-            text_offset,
-            text_size_bytes,
-            body_subranges,
+            fn_name: callee_name, code_blake3, text_blake3, ssa_blake3: _, contract_blake3: _,
+            text_offset, text_size_bytes, body_subranges,
         } = callee;
-
         let (off_u64, size_usize) = match (*text_offset, *text_size_bytes) {
             (Some(off), Some(sz)) => (off, sz),
             (None, None) => continue,
-            _ => {
-                return Err(LinksetError::new(
-                    E_LINKSET_INVALID_EMBEDDED_GEOMETRY,
-                    format!(
-                        "{receipt_kind} `{fn_name}` embedded callee[{idx}] (`{callee_name}`) has half-present (text_offset, text_size_bytes)"
-                    ),
-                ));
-            }
+            _ => bail_ls!(E_LINKSET_INVALID_EMBEDDED_GEOMETRY, "{receipt_kind} `{fn_name}` embedded callee[{idx}] (`{callee_name}`) has half-present (text_offset, text_size_bytes)"),
         };
+        ensure_ls!(size_usize > 0, E_LINKSET_INVALID_EMBEDDED_GEOMETRY, "{receipt_kind} `{fn_name}` embedded callee[{idx}] (`{callee_name}`) has zero text_size_bytes");
+        ensure_ls!(off_u64 >= caller_len_u64, E_LINKSET_INVALID_EMBEDDED_GEOMETRY, "{receipt_kind} `{fn_name}` embedded callee[{idx}] (`{callee_name}`) target_offset ({off_u64}) overlaps caller prefix [0..{caller_len_u64})");
 
-        if size_usize == 0 {
-            return Err(LinksetError::new(
-                E_LINKSET_INVALID_EMBEDDED_GEOMETRY,
-                format!(
-                    "{receipt_kind} `{fn_name}` embedded callee[{idx}] (`{callee_name}`) has zero text_size_bytes"
-                ),
-            ));
-        }
-
-        if off_u64 < caller_len_u64 {
-            return Err(LinksetError::new(
-                E_LINKSET_INVALID_EMBEDDED_GEOMETRY,
-                format!(
-                    "{receipt_kind} `{fn_name}` embedded callee[{idx}] (`{callee_name}`) target_offset ({off_u64}) overlaps caller prefix [0..{caller_len_u64})"
-                ),
-            ));
-        }
-
-        let size_u64 = u64::try_from(size_usize).map_err(|_| {
-            LinksetError::new(
-                E_LINKSET_INVALID_EMBEDDED_GEOMETRY,
-                format!(
-                    "{receipt_kind} `{fn_name}` embedded callee[{idx}] (`{callee_name}`) text_size_bytes overflows u64"
-                ),
-            )
-        })?;
-        validate_code_body_subranges(
-            body_subranges,
-            size_u64,
-            &format!("{receipt_kind} `{fn_name}` embedded callee[{idx}] (`{callee_name}`)"),
-        )
-        .map_err(|e| LinksetError::new(E_LINKSET_INVALID_EMBEDDED_GEOMETRY, e.message))?;
-        let end_u64 = off_u64.checked_add(size_u64).ok_or_else(|| {
-            LinksetError::new(
-                E_LINKSET_INVALID_EMBEDDED_GEOMETRY,
-                format!(
-                    "{receipt_kind} `{fn_name}` embedded callee[{idx}] (`{callee_name}`) text_offset + text_size_bytes overflow"
-                ),
-            )
-        })?;
-        if end_u64 > parent_bytes.len() as u64 {
-            return Err(LinksetError::new(
-                E_LINKSET_INVALID_EMBEDDED_GEOMETRY,
-                format!(
-                    "{receipt_kind} `{fn_name}` embedded callee[{idx}] (`{callee_name}`) slice [{off_u64}..{end_u64}) exceeds parent linked_text_len ({})",
-                    parent_bytes.len()
-                ),
-            ));
-        }
-        let off = usize::try_from(off_u64).map_err(|_| {
-            LinksetError::new(
-                E_LINKSET_INVALID_EMBEDDED_GEOMETRY,
-                format!(
-                    "{receipt_kind} `{fn_name}` embedded callee[{idx}] (`{callee_name}`) text_offset overflows usize"
-                ),
-            )
-        })?;
-        let end = usize::try_from(end_u64).map_err(|_| {
-            LinksetError::new(
-                E_LINKSET_INVALID_EMBEDDED_GEOMETRY,
-                format!(
-                    "{receipt_kind} `{fn_name}` embedded callee[{idx}] (`{callee_name}`) slice end overflows usize"
-                ),
-            )
-        })?;
+        let ctx = format!("{receipt_kind} `{fn_name}` embedded callee[{idx}] (`{callee_name}`)");
+        let size_u64 = u64::try_from(size_usize)
+            .map_err(|_| ls_err(E_LINKSET_INVALID_EMBEDDED_GEOMETRY, format!("{ctx} text_size_bytes overflows u64")))?;
+        validate_code_body_subranges(body_subranges, size_u64, &ctx)
+            .map_err(|e| ls_err(E_LINKSET_INVALID_EMBEDDED_GEOMETRY, e.message))?;
+        let end_u64 = off_u64.checked_add(size_u64)
+            .ok_or_else(|| ls_err(E_LINKSET_INVALID_EMBEDDED_GEOMETRY, format!("{ctx} text_offset + text_size_bytes overflow")))?;
+        ensure_ls!(end_u64 <= parent_bytes.len() as u64, E_LINKSET_INVALID_EMBEDDED_GEOMETRY, "{ctx} slice [{off_u64}..{end_u64}) exceeds parent linked_text_len ({})", parent_bytes.len());
+        let off = usize::try_from(off_u64)
+            .map_err(|_| ls_err(E_LINKSET_INVALID_EMBEDDED_GEOMETRY, format!("{ctx} text_offset overflows usize")))?;
+        let end = usize::try_from(end_u64)
+            .map_err(|_| ls_err(E_LINKSET_INVALID_EMBEDDED_GEOMETRY, format!("{ctx} slice end overflows usize")))?;
 
         intervals.push(CheckedEmbeddedSpan {
-            off_u64,
-            end_u64,
-            off,
-            end,
-            idx,
-            callee_name: callee_name.as_str(),
-            code_blake3: code_blake3.as_str(),
-            text_blake3: text_blake3.as_str(),
+            off_u64, end_u64, off, end, idx,
+            callee_name: callee_name.as_str(), code_blake3: code_blake3.as_str(), text_blake3: text_blake3.as_str(),
         });
     }
 
     // Sort and reject overlapping child intervals BEFORE hashing each child slice (R26 P2 #2).
-    intervals.sort_unstable_by_key(|span| (span.off_u64, span.end_u64, span.idx));
-    for win in intervals.windows(2) {
-        if win[0].end_u64 > win[1].off_u64 {
-            return Err(LinksetError::new(
-                E_LINKSET_OVERLAPPING_EMBEDDED_CALLEES,
-                format!(
-                    "{receipt_kind} `{fn_name}` embedded callee[{}] (`{}`) [{}..{}) overlaps embedded callee[{}] (`{}`) [{}..{})",
-                    win[0].idx,
-                    win[0].callee_name,
-                    win[0].off_u64,
-                    win[0].end_u64,
-                    win[1].idx,
-                    win[1].callee_name,
-                    win[1].off_u64,
-                    win[1].end_u64
-                ),
-            ));
-        }
+    intervals.sort_unstable_by_key(|s| (s.off_u64, s.end_u64, s.idx));
+    for w in intervals.windows(2) {
+        ensure_ls!(
+            w[0].end_u64 <= w[1].off_u64,
+            E_LINKSET_OVERLAPPING_EMBEDDED_CALLEES,
+            "{receipt_kind} `{fn_name}` embedded callee[{}] (`{}`) [{}..{}) overlaps embedded callee[{}] (`{}`) [{}..{})",
+            w[0].idx, w[0].callee_name, w[0].off_u64, w[0].end_u64,
+            w[1].idx, w[1].callee_name, w[1].off_u64, w[1].end_u64
+        );
     }
-
     for span in &intervals {
         let slice = &parent_bytes[span.off..span.end];
         let actual_raw = blake3::hash(slice).to_hex().to_string();
         let actual_dom = hash_pcc_text_bytes(slice);
-        if actual_raw != span.code_blake3 || actual_dom != span.text_blake3 {
-            return Err(LinksetError::new(
-                E_LINKSET_EMBEDDED_SLICE_HASH_MISMATCH,
-                format!(
-                    "{receipt_kind} `{fn_name}` embedded callee[{}] (`{}`) slice [{}..{}) hash disagrees with receipt (actual raw=`{actual_raw}`, declared raw=`{}`)",
-                    span.idx, span.callee_name, span.off, span.end, span.code_blake3
-                ),
-            ));
-        }
+        ensure_ls!(
+            actual_raw == span.code_blake3 && actual_dom == span.text_blake3,
+            E_LINKSET_EMBEDDED_SLICE_HASH_MISMATCH,
+            "{receipt_kind} `{fn_name}` embedded callee[{}] (`{}`) slice [{}..{}) hash disagrees with receipt (actual raw=`{actual_raw}`, declared raw=`{}`)",
+            span.idx, span.callee_name, span.off, span.end, span.code_blake3
+        );
     }
-
     Ok(())
 }
 
 /// Exact integer max-flow (Edmonds-Karp) check for capacitated RX page assignment (R21 P1-1).
-///
-/// Bipartite flow network:
-/// - `Source -> Node_i` with capacity `eff_rx_bytes[i]`
-/// - `Node_i -> Page_p` (for each `p` in `node_i.rx_pages`) with capacity `eff_rx_bytes[i]`
-/// - `Page_p -> Sink` with capacity `rx_page_size`
-///
-/// By max-flow min-cut / generalized Hall's theorem, `max_flow == sum(eff_rx_bytes)` is BOTH
-/// necessary and sufficient for a feasible byte-capacity assignment across EVERY subset of RX
-/// pages simultaneously (closing Astra R21 P1-1 where connected-component sums passed infeasible
-/// subsets like 3 x 3072 B on `{P0, P1}` + 1 x 1024 B on `{P1, P2}`).
 fn check_rx_page_capacitated_assignment(
     paged_nodes: &[(&[u64], u64)],
     rx_page_size: u64,
 ) -> Result<(), LinksetError> {
-    if paged_nodes.is_empty() {
-        return Ok(());
-    }
-    if rx_page_size == 0 {
-        return Err(LinksetError::new(
-            E_LINKSET_RX_PAGE_OVERCOMMIT,
-            "rx_page_size must be > 0 for capacitated RX page assignment",
-        ));
-    }
+    if paged_nodes.is_empty() { return Ok(()); }
+    ensure_ls!(rx_page_size > 0, E_LINKSET_RX_PAGE_OVERCOMMIT, "rx_page_size must be > 0 for capacitated RX page assignment");
 
     let mut distinct_pages: BTreeSet<u64> = BTreeSet::new();
     let mut total_demand: u64 = 0;
     for &(pages, demand) in paged_nodes {
-        total_demand = total_demand.checked_add(demand).ok_or_else(|| {
-            LinksetError::new(
-                E_LINKSET_RX_PAGE_OVERCOMMIT,
-                "verified paged rx_bytes sum overflowed u64",
-            )
-        })?;
-        for &pg in pages {
-            distinct_pages.insert(pg);
-        }
+        total_demand = total_demand.checked_add(demand)
+            .ok_or_else(|| ls_err(E_LINKSET_RX_PAGE_OVERCOMMIT, "verified paged rx_bytes sum overflowed u64"))?;
+        distinct_pages.extend(pages.iter().copied());
     }
-    if total_demand == 0 {
-        return Ok(());
-    }
+    if total_demand == 0 { return Ok(()); }
 
-    let num_nodes = paged_nodes.len();
-    let num_pages = distinct_pages.len();
-    let total_page_capacity = (num_pages as u64)
-        .checked_mul(rx_page_size)
-        .ok_or_else(|| {
-            LinksetError::new(
-                E_LINKSET_RX_PAGE_OVERCOMMIT,
-                "global paged RX capacity overflowed u64",
-            )
-        })?;
-    if total_demand > total_page_capacity {
-        return Err(LinksetError::new(
-            E_LINKSET_RX_PAGE_OVERCOMMIT,
-            format!(
-                "verified paged RX bytes {total_demand} B exceeds {num_pages} unique page(s) capacity ({total_page_capacity} B)"
-            ),
-        ));
-    }
+    let (num_nodes, num_pages) = (paged_nodes.len(), distinct_pages.len());
+    let total_page_capacity = (num_pages as u64).checked_mul(rx_page_size)
+        .ok_or_else(|| ls_err(E_LINKSET_RX_PAGE_OVERCOMMIT, "global paged RX capacity overflowed u64"))?;
+    ensure_ls!(total_demand <= total_page_capacity, E_LINKSET_RX_PAGE_OVERCOMMIT, "verified paged RX bytes {total_demand} B exceeds {num_pages} unique page(s) capacity ({total_page_capacity} B)");
 
-    let page_to_idx: BTreeMap<u64, usize> = distinct_pages
-        .into_iter()
-        .enumerate()
-        .map(|(idx, pg)| (pg, idx))
-        .collect();
+    let page_to_idx: BTreeMap<u64, usize> = distinct_pages.into_iter().enumerate().map(|(i, pg)| (pg, i)).collect();
 
     #[derive(Clone, Debug)]
-    struct FlowEdge {
-        to: usize,
-        rev: usize,
-        cap: u64,
+    struct FlowEdge { to: usize, rev: usize, cap: u64 }
+    fn add_edge(g: &mut [Vec<FlowEdge>], from: usize, to: usize, cap: u64) {
+        let (rev_from, rev_to) = (g[to].len(), g[from].len());
+        g[from].push(FlowEdge { to, rev: rev_from, cap });
+        g[to].push(FlowEdge { to: from, rev: rev_to, cap: 0 });
     }
 
-    fn add_edge(graph: &mut [Vec<FlowEdge>], from: usize, to: usize, cap: u64) {
-        let rev_from = graph[to].len();
-        let rev_to = graph[from].len();
-        graph[from].push(FlowEdge {
-            to,
-            rev: rev_from,
-            cap,
-        });
-        graph[to].push(FlowEdge {
-            to: from,
-            rev: rev_to,
-            cap: 0,
-        });
-    }
-
-    let source: usize = 0;
-    let node_offset: usize = 1;
-    let page_offset: usize = 1 + num_nodes;
-    let sink: usize = page_offset + num_pages;
-    let total_vertices: usize = sink + 1;
-
+    let (source, node_offset, page_offset) = (0usize, 1usize, 1 + num_nodes);
+    let sink = page_offset + num_pages;
+    let total_vertices = sink + 1;
     let mut graph: Vec<Vec<FlowEdge>> = vec![Vec::new(); total_vertices];
     for (i, &(pages, demand)) in paged_nodes.iter().enumerate() {
         let u = node_offset + i;
@@ -2807,8 +1718,7 @@ fn check_rx_page_capacitated_assignment(
         let mut seen_pages: BTreeSet<u64> = BTreeSet::new();
         for &pg in pages {
             if seen_pages.insert(pg) {
-                let p_v = page_offset + page_to_idx[&pg];
-                add_edge(&mut graph, u, p_v, demand);
+                add_edge(&mut graph, u, page_offset + page_to_idx[&pg], demand);
             }
         }
     }
@@ -2823,26 +1733,18 @@ fn check_rx_page_capacitated_assignment(
         let mut queue = VecDeque::new();
         visited[source] = true;
         queue.push_back(source);
-
         while let Some(u) = queue.pop_front() {
-            if u == sink {
-                break;
-            }
+            if u == sink { break; }
             for (edge_idx, edge) in graph[u].iter().enumerate() {
                 if !visited[edge.to] && edge.cap > 0 {
                     visited[edge.to] = true;
                     parent[edge.to] = Some((u, edge_idx));
-                    if edge.to == sink {
-                        break;
-                    }
+                    if edge.to == sink { break; }
                     queue.push_back(edge.to);
                 }
             }
         }
-
-        if !visited[sink] {
-            break;
-        }
+        if !visited[sink] { break; }
 
         let mut bottleneck = u64::MAX;
         let mut cur = sink;
@@ -2851,95 +1753,43 @@ fn check_rx_page_capacitated_assignment(
             bottleneck = bottleneck.min(graph[prev][edge_idx].cap);
             cur = prev;
         }
-
         let mut cur = sink;
         while cur != source {
             let (prev, edge_idx) = parent[cur].expect("BFS parent exists for visited sink");
             let rev_idx = graph[prev][edge_idx].rev;
             graph[prev][edge_idx].cap -= bottleneck;
-            graph[cur][rev_idx].cap = graph[cur][rev_idx]
-                .cap
-                .checked_add(bottleneck)
-                .ok_or_else(|| {
-                    LinksetError::new(
-                        E_LINKSET_RX_PAGE_OVERCOMMIT,
-                        "RX page max-flow residual capacity overflowed u64",
-                    )
-                })?;
+            graph[cur][rev_idx].cap = graph[cur][rev_idx].cap.checked_add(bottleneck)
+                .ok_or_else(|| ls_err(E_LINKSET_RX_PAGE_OVERCOMMIT, "RX page max-flow residual capacity overflowed u64"))?;
             cur = prev;
         }
-
-        max_flow = max_flow.checked_add(bottleneck).ok_or_else(|| {
-            LinksetError::new(
-                E_LINKSET_RX_PAGE_OVERCOMMIT,
-                "RX page max-flow total flow overflowed u64",
-            )
-        })?;
+        max_flow = max_flow.checked_add(bottleneck)
+            .ok_or_else(|| ls_err(E_LINKSET_RX_PAGE_OVERCOMMIT, "RX page max-flow total flow overflowed u64"))?;
     }
-
-    if max_flow < total_demand {
-        return Err(LinksetError::new(
-            E_LINKSET_RX_PAGE_OVERCOMMIT,
-            format!(
-                "RX page capacitated assignment infeasible: max assignable verified bytes {max_flow} B < required {total_demand} B across {num_nodes} paged node(s) and {num_pages} unique page(s) (page_size={rx_page_size} B)"
-            ),
-        ));
-    }
-
+    ensure_ls!(
+        max_flow >= total_demand,
+        E_LINKSET_RX_PAGE_OVERCOMMIT,
+        "RX page capacitated assignment infeasible: max assignable verified bytes {max_flow} B < required {total_demand} B across {num_nodes} paged node(s) and {num_pages} unique page(s) (page_size={rx_page_size} B)"
+    );
     Ok(())
 }
 
-fn embedded_callee_code_matches(
-    emb: &VerifiedEmbeddedCallee,
-    callee_rec: &VerifiedReceiptCore,
-) -> bool {
-    emb.code_blake3 == callee_rec.code_blake3 && emb.code_blake3 == callee_rec.artifact_blake3
+fn callee_code_matches(code: &str, callee_rec: &VerifiedReceiptCore) -> bool {
+    code == callee_rec.code_blake3 && code == callee_rec.artifact_blake3
 }
 
-/// Exact semantic `ssa_blake3` match between an embedded callee record and an attested callee
-/// receipt core (R22 P0 #1).
-///
-/// Requires valid non-placeholder 64-hex digests on both sides and exact equality against
-/// `callee_rec.ssa_blake3` (or, strictly for the 4 fixed proved `VerifyLeafPccReceipt` built-ins,
-/// their unique 1-to-1 `CalleeRegistry` canonical `ssa_blake3`).
-fn embedded_callee_ssa_matches(
-    emb: &VerifiedEmbeddedCallee,
-    callee_rec: &VerifiedReceiptCore,
-) -> bool {
-    if !is_valid_non_placeholder_hex64(&emb.ssa_blake3)
-        || !is_valid_non_placeholder_hex64(&callee_rec.ssa_blake3)
-    {
-        return false;
-    }
-    if emb.ssa_blake3 == callee_rec.ssa_blake3 {
-        return true;
-    }
-    if let Some(canon_ssa) = callee_rec.canonical_callee_ssa_blake3.as_deref() {
-        if is_valid_non_placeholder_hex64(canon_ssa) && emb.ssa_blake3 == canon_ssa {
-            return true;
-        }
-    }
-    false
+fn callee_ssa_matches(ssa: &str, callee_rec: &VerifiedReceiptCore) -> bool {
+    is_valid_non_placeholder_hex64(ssa)
+        && is_valid_non_placeholder_hex64(&callee_rec.ssa_blake3)
+        && (ssa == callee_rec.ssa_blake3
+            || callee_rec
+                .canonical_callee_ssa_blake3
+                .as_deref()
+                .is_some_and(|c| is_valid_non_placeholder_hex64(c) && ssa == c))
 }
 
-/// Exact behavioral contract match when an embedded callee is contract-bound via
-/// `call @contract#<contract_blake3>` (`noble-pcc-contract/v1`, R22 P1 #3).
-///
-/// - For in-process cores (whose `contract_id` is in `noble-linkset-receipt-contract/v1`),
-///   STRICTLY requires `callee_rec.behavioral_contract_blake3 == Some(expected_cb)`.
-/// - For external trusted-commitment / offline cores, accepts either proved
-///   `behavioral_contract_blake3 == Some(expected_cb)` or explicit committed `contract_id == expected_cb`.
-/// - Never skips or weakens the contract check when `emb.contract_blake3` is `Some(...)`.
-fn embedded_callee_contract_matches(
-    emb: &VerifiedEmbeddedCallee,
-    callee_rec: &VerifiedReceiptCore,
-) -> bool {
-    let Some(expected_cb) = emb.contract_blake3.as_deref() else {
-        return true;
-    };
-    if !is_valid_non_placeholder_hex64(expected_cb) {
-        return false;
-    }
+fn callee_contract_matches(contract: Option<&str>, callee_rec: &VerifiedReceiptCore) -> bool {
+    let Some(expected_cb) = contract else { return true; };
+    if !is_valid_non_placeholder_hex64(expected_cb) { return false; }
     match callee_rec.origin {
         ReceiptVerificationOrigin::InProcess => {
             callee_rec.behavioral_contract_blake3.as_deref() == Some(expected_cb)
@@ -2951,88 +1801,35 @@ fn embedded_callee_contract_matches(
     }
 }
 
-fn verified_call_site_matches_core(
-    site: &VerifiedCallSiteInfo,
-    callee_rec: &VerifiedReceiptCore,
-) -> bool {
-    let VerifiedCallSiteInfo {
-        site_id: _,
-        callee_index: _,
-        callee_fn: _,
-        callee_code_blake3,
-        callee_ssa_blake3,
-        callee_contract_blake3,
-    } = site;
-
-    if callee_code_blake3 != &callee_rec.code_blake3
-        || callee_code_blake3 != &callee_rec.artifact_blake3
-    {
-        return false;
-    }
-    if !is_valid_non_placeholder_hex64(callee_ssa_blake3)
-        || !is_valid_non_placeholder_hex64(&callee_rec.ssa_blake3)
-    {
-        return false;
-    }
-    let ssa_matches = callee_ssa_blake3 == &callee_rec.ssa_blake3
-        || callee_rec
-            .canonical_callee_ssa_blake3
-            .as_deref()
-            .is_some_and(|canon_ssa| {
-                is_valid_non_placeholder_hex64(canon_ssa) && callee_ssa_blake3 == canon_ssa
-            });
-    if !ssa_matches {
-        return false;
-    }
-    if let Some(expected_cb) = callee_contract_blake3.as_deref() {
-        if !is_valid_non_placeholder_hex64(expected_cb) {
-            return false;
-        }
-        let contract_matches = match callee_rec.origin {
-            ReceiptVerificationOrigin::InProcess => {
-                callee_rec.behavioral_contract_blake3.as_deref() == Some(expected_cb)
-            }
-            ReceiptVerificationOrigin::ExternalOfflineOrCommitment => {
-                callee_rec.behavioral_contract_blake3.as_deref() == Some(expected_cb)
-                    || callee_rec.contract_id == expected_cb
-            }
-        };
-        if !contract_matches {
-            return false;
-        }
-    }
-    true
+fn embedded_callee_code_matches(emb: &VerifiedEmbeddedCallee, callee_rec: &VerifiedReceiptCore) -> bool {
+    callee_code_matches(&emb.code_blake3, callee_rec)
 }
 
-/// Checks whether a caller receipt's embedded callee entry matches a declared outgoing edge's
-/// attested callee receipt core on ALL THREE bindings:
-/// 1. `code_blake3` == `callee_rec.code_blake3` == `callee_rec.artifact_blake3`,
-/// 2. `ssa_blake3` exact semantic match (R22 P0 #1 — prevents substituting distinct StoreWorld or
-///    Linked preconditions that share identical machine bytes!), AND
-/// 3. `contract_blake3` when `Some(...)` (R22 P1 #3 — supports canonical `noble-pcc-contract/v1`
-///    behavioral contracts on the all-in-process admission path without weakening checks).
-fn embedded_callee_matches_core(
-    emb: &VerifiedEmbeddedCallee,
-    callee_rec: &VerifiedReceiptCore,
-) -> bool {
-    embedded_callee_code_matches(emb, callee_rec)
-        && embedded_callee_ssa_matches(emb, callee_rec)
-        && embedded_callee_contract_matches(emb, callee_rec)
+fn embedded_callee_ssa_matches(emb: &VerifiedEmbeddedCallee, callee_rec: &VerifiedReceiptCore) -> bool {
+    callee_ssa_matches(&emb.ssa_blake3, callee_rec)
+}
+
+fn embedded_callee_matches_core(emb: &VerifiedEmbeddedCallee, callee_rec: &VerifiedReceiptCore) -> bool {
+    let VerifiedEmbeddedCallee {
+        fn_name: _, code_blake3, text_blake3: _, ssa_blake3, contract_blake3,
+        text_offset: _, text_size_bytes: _, body_subranges: _,
+    } = emb;
+    callee_code_matches(code_blake3, callee_rec)
+        && callee_ssa_matches(ssa_blake3, callee_rec)
+        && callee_contract_matches(contract_blake3.as_deref(), callee_rec)
+}
+
+fn verified_call_site_matches_core(site: &VerifiedCallSiteInfo, callee_rec: &VerifiedReceiptCore) -> bool {
+    let VerifiedCallSiteInfo {
+        site_id: _, callee_index: _, callee_fn: _, callee_code_blake3, callee_ssa_blake3, callee_contract_blake3,
+    } = site;
+    callee_code_matches(callee_code_blake3, callee_rec)
+        && callee_ssa_matches(callee_ssa_blake3, callee_rec)
+        && callee_contract_matches(callee_contract_blake3.as_deref(), callee_rec)
 }
 
 /// Enforces exact bidirectional dependency graph closure between `manifest.edges` and every
-/// caller receipt's verified `embedded_callees` (R21 P0-1, R22 P0 #1, R22 P1 #3):
-/// 1. Every `embedded_callee` in `caller_rec.embedded_callees` MUST match an outgoing edge's
-///    attested callee node on `(code_blake3, ssa_blake3, contract_blake3)` — failing closed with
-///    `E_LINKSET_EMBEDDED_CALLEE_SEMANTIC_MISMATCH` if `code_blake3` matches but `ssa_blake3`
-///    disagrees, or `E_LINKSET_UNDECLARED_EMBEDDED_CALLEE` otherwise.
-/// 2. Every outgoing edge `caller -> callee` in `manifest.edges` MUST correspond to a matching
-///    verified `embedded_callee` in `caller_rec.embedded_callees` — failing closed with
-///    `E_LINKSET_EMBEDDED_CALLEE_SEMANTIC_MISMATCH` if `code_blake3` matches but `ssa_blake3`
-///    disagrees, or `E_LINKSET_UNVERIFIED_MANIFEST_EDGE` otherwise.
-/// 3. Embedded-entry multiplicity (total, per-`code_blake3`, per-`(code_blake3, ssa_blake3)`, and
-///    per-`(code_blake3, ssa_blake3, contract_blake3)`) MUST NOT exceed matching declared outgoing
-///    edge multiplicity (while preserving legitimate reuse of one callee across several call sites).
+/// caller receipt's verified `embedded_callees` + `verified_call_sites` (R21 P0-1, R22, R23 P1 #1).
 fn check_bidirectional_depgraph_closure(
     manifest: &LinksetManifest,
     by_impl: &BTreeMap<&str, &VerifiedReceiptCore>,
@@ -3043,304 +1840,94 @@ fn check_bidirectional_depgraph_closure(
     }
 
     for (caller_idx, caller_node) in manifest.nodes.iter().enumerate() {
-        let caller_rec = by_impl
-            .get(caller_node.impl_id.as_str())
-            .expect("caller receipt presence checked above");
-        let outgoing = &outgoing_by_caller[caller_idx];
+        let caller_rec = by_impl.get(caller_node.impl_id.as_str()).expect("caller receipt checked above");
+        let outgoing_callees: Vec<(&LinkEdge, &LinkNode, &VerifiedReceiptCore)> = outgoing_by_caller[caller_idx]
+            .iter()
+            .map(|&edge| {
+                let callee_node = &manifest.nodes[edge.callee_idx];
+                (edge, callee_node, *by_impl.get(callee_node.impl_id.as_str()).expect("callee receipt checked above"))
+            })
+            .collect();
 
-        let mut outgoing_callees: Vec<(&LinkEdge, &LinkNode, &VerifiedReceiptCore)> =
-            Vec::with_capacity(outgoing.len());
-        for &edge in outgoing {
-            let callee_node = &manifest.nodes[edge.callee_idx];
-            let callee_rec = by_impl
-                .get(callee_node.impl_id.as_str())
-                .expect("callee receipt presence checked above");
-            outgoing_callees.push((edge, callee_node, callee_rec));
-        }
-
-        // Direction 1 (Receipt -> Manifest): every verified embedded callee MUST match a declared
-        // outgoing edge's attested callee node (`code_blake3`, `ssa_blake3`, and `contract_blake3`
-        // when `Some`).
+        // Direction 1 (Receipt -> Manifest)
         let mut emb_code_counts: BTreeMap<&str, usize> = BTreeMap::new();
-        let mut emb_code_ssa_groups: BTreeMap<(&str, &str), (&VerifiedEmbeddedCallee, usize)> =
-            BTreeMap::new();
-        let mut emb_full_groups: BTreeMap<
-            (&str, &str, Option<&str>),
-            (&VerifiedEmbeddedCallee, usize),
-        > = BTreeMap::new();
+        let mut emb_code_ssa_groups: BTreeMap<(&str, &str), (&VerifiedEmbeddedCallee, usize)> = BTreeMap::new();
+        let mut emb_full_groups: BTreeMap<(&str, &str, Option<&str>), (&VerifiedEmbeddedCallee, usize)> = BTreeMap::new();
         for emb in &caller_rec.embedded_callees {
-            let matched = outgoing_callees
-                .iter()
-                .any(|&(_, _, callee_rec)| embedded_callee_matches_core(emb, callee_rec));
-            if !matched {
-                let code_matched_any = outgoing_callees
-                    .iter()
-                    .any(|&(_, _, callee_rec)| embedded_callee_code_matches(emb, callee_rec));
-                let code_and_ssa_matched_any = outgoing_callees.iter().any(|&(_, _, callee_rec)| {
-                    embedded_callee_code_matches(emb, callee_rec)
-                        && embedded_callee_ssa_matches(emb, callee_rec)
-                });
-                if code_matched_any && !code_and_ssa_matched_any {
-                    return Err(LinksetError::new(
-                        E_LINKSET_EMBEDDED_CALLEE_SEMANTIC_MISMATCH,
-                        format!(
-                            "node `{}` receipt embeds verified callee `{}` (code_blake3=`{}`, ssa_blake3=`{}`) matching code bytes of a declared outgoing edge but disagreeing on ssa_blake3",
-                            caller_node.impl_id, emb.fn_name, emb.code_blake3, emb.ssa_blake3
-                        ),
-                    ));
+            if !outgoing_callees.iter().any(|&(_, _, c)| embedded_callee_matches_core(emb, c)) {
+                let code_hit = outgoing_callees.iter().any(|&(_, _, c)| embedded_callee_code_matches(emb, c));
+                let ssa_hit = outgoing_callees.iter().any(|&(_, _, c)| embedded_callee_code_matches(emb, c) && embedded_callee_ssa_matches(emb, c));
+                if code_hit && !ssa_hit {
+                    bail_ls!(E_LINKSET_EMBEDDED_CALLEE_SEMANTIC_MISMATCH, "node `{}` receipt embeds verified callee `{}` (code_blake3=`{}`, ssa_blake3=`{}`) matching code bytes of a declared outgoing edge but disagreeing on ssa_blake3", caller_node.impl_id, emb.fn_name, emb.code_blake3, emb.ssa_blake3);
                 }
-                return Err(LinksetError::new(
-                    E_LINKSET_UNDECLARED_EMBEDDED_CALLEE,
-                    format!(
-                        "node `{}` receipt embeds verified callee `{}` (code_blake3=`{}`, ssa_blake3=`{}`, contract_blake3={:?}) with no matching declared outgoing edge in manifest.edges",
-                        caller_node.impl_id,
-                        emb.fn_name,
-                        emb.code_blake3,
-                        emb.ssa_blake3,
-                        emb.contract_blake3
-                    ),
-                ));
+                bail_ls!(E_LINKSET_UNDECLARED_EMBEDDED_CALLEE, "node `{}` receipt embeds verified callee `{}` (code_blake3=`{}`, ssa_blake3=`{}`, contract_blake3={:?}) with no matching declared outgoing edge in manifest.edges", caller_node.impl_id, emb.fn_name, emb.code_blake3, emb.ssa_blake3, emb.contract_blake3);
             }
             *emb_code_counts.entry(emb.code_blake3.as_str()).or_insert(0) += 1;
-            emb_code_ssa_groups
-                .entry((emb.code_blake3.as_str(), emb.ssa_blake3.as_str()))
-                .and_modify(|(_, c)| *c += 1)
-                .or_insert((emb, 1));
-            emb_full_groups
-                .entry((
-                    emb.code_blake3.as_str(),
-                    emb.ssa_blake3.as_str(),
-                    emb.contract_blake3.as_deref(),
-                ))
-                .and_modify(|(_, c)| *c += 1)
-                .or_insert((emb, 1));
+            emb_code_ssa_groups.entry((emb.code_blake3.as_str(), emb.ssa_blake3.as_str())).and_modify(|(_, c)| *c += 1).or_insert((emb, 1));
+            emb_full_groups.entry((emb.code_blake3.as_str(), emb.ssa_blake3.as_str(), emb.contract_blake3.as_deref())).and_modify(|(_, c)| *c += 1).or_insert((emb, 1));
         }
 
-        // Direction 2 (Manifest -> Receipt): every declared outgoing edge MUST correspond to a
-        // verified embedded callee in the caller's receipt.
+        // Direction 2 (Manifest -> Receipt)
         let mut edge_code_counts: BTreeMap<&str, usize> = BTreeMap::new();
         for &(edge, callee_node, callee_rec) in &outgoing_callees {
-            let matched = caller_rec
-                .embedded_callees
-                .iter()
-                .any(|emb| embedded_callee_matches_core(emb, callee_rec));
-            if !matched {
-                let code_matched_any = caller_rec
-                    .embedded_callees
-                    .iter()
-                    .any(|emb| embedded_callee_code_matches(emb, callee_rec));
-                let code_and_ssa_matched_any = caller_rec.embedded_callees.iter().any(|emb| {
-                    embedded_callee_code_matches(emb, callee_rec)
-                        && embedded_callee_ssa_matches(emb, callee_rec)
-                });
-                if code_matched_any && !code_and_ssa_matched_any {
-                    return Err(LinksetError::new(
-                        E_LINKSET_EMBEDDED_CALLEE_SEMANTIC_MISMATCH,
-                        format!(
-                            "manifest edge `{}`[site {}] -> `{}` (attested code_blake3=`{}`, ssa_blake3=`{}`) matches code bytes in `{}` receipt but disagrees on ssa_blake3",
-                            caller_node.impl_id,
-                            edge.site_id,
-                            callee_node.impl_id,
-                            callee_rec.code_blake3,
-                            callee_rec.ssa_blake3,
-                            caller_node.impl_id
-                        ),
-                    ));
+            if !caller_rec.embedded_callees.iter().any(|e| embedded_callee_matches_core(e, callee_rec)) {
+                let code_hit = caller_rec.embedded_callees.iter().any(|e| embedded_callee_code_matches(e, callee_rec));
+                let ssa_hit = caller_rec.embedded_callees.iter().any(|e| embedded_callee_code_matches(e, callee_rec) && embedded_callee_ssa_matches(e, callee_rec));
+                if code_hit && !ssa_hit {
+                    bail_ls!(E_LINKSET_EMBEDDED_CALLEE_SEMANTIC_MISMATCH, "manifest edge `{}`[site {}] -> `{}` (attested code_blake3=`{}`, ssa_blake3=`{}`) matches code bytes in `{}` receipt but disagrees on ssa_blake3", caller_node.impl_id, edge.site_id, callee_node.impl_id, callee_rec.code_blake3, callee_rec.ssa_blake3, caller_node.impl_id);
                 }
-                return Err(LinksetError::new(
-                    E_LINKSET_UNVERIFIED_MANIFEST_EDGE,
-                    format!(
-                        "manifest edge `{}`[site {}] -> `{}` (attested code_blake3=`{}`, ssa_blake3=`{}`, contract_id=`{}`) is not backed by any verified embedded callee in `{}` receipt",
-                        caller_node.impl_id,
-                        edge.site_id,
-                        callee_node.impl_id,
-                        callee_rec.code_blake3,
-                        callee_rec.ssa_blake3,
-                        callee_rec.contract_id,
-                        caller_node.impl_id
-                    ),
-                ));
+                bail_ls!(E_LINKSET_UNVERIFIED_MANIFEST_EDGE, "manifest edge `{}`[site {}] -> `{}` (attested code_blake3=`{}`, ssa_blake3=`{}`, contract_id=`{}`) is not backed by any verified embedded callee in `{}` receipt", caller_node.impl_id, edge.site_id, callee_node.impl_id, callee_rec.code_blake3, callee_rec.ssa_blake3, callee_rec.contract_id, caller_node.impl_id);
             }
-            *edge_code_counts
-                .entry(callee_rec.code_blake3.as_str())
-                .or_insert(0) += 1;
+            *edge_code_counts.entry(callee_rec.code_blake3.as_str()).or_insert(0) += 1;
         }
 
-        // Cardinality / multiset consistency: distinct callee code sets must agree identically,
-        // and embedded callee multiplicity must not exceed declared outgoing edge multiplicity
-        // across `code_blake3`, `(code_blake3, ssa_blake3)`, and `(code_blake3, ssa_blake3, contract)`.
-        if caller_rec.embedded_callees.len() > outgoing_callees.len() {
-            return Err(LinksetError::new(
-                E_LINKSET_UNDECLARED_EMBEDDED_CALLEE,
-                format!(
-                    "node `{}` receipt embeds {} callee entry(ies) but manifest declares only {} outgoing edge(s)",
-                    caller_node.impl_id,
-                    caller_rec.embedded_callees.len(),
-                    outgoing_callees.len()
-                ),
-            ));
-        }
+        // Cardinality / multiset consistency
+        ensure_ls!(caller_rec.embedded_callees.len() <= outgoing_callees.len(), E_LINKSET_UNDECLARED_EMBEDDED_CALLEE, "node `{}` receipt embeds {} callee entry(ies) but manifest declares only {} outgoing edge(s)", caller_node.impl_id, caller_rec.embedded_callees.len(), outgoing_callees.len());
         for (&code_hash, &emb_cnt) in &emb_code_counts {
             let edge_cnt = edge_code_counts.get(code_hash).copied().unwrap_or(0);
-            if emb_cnt > edge_cnt {
-                return Err(LinksetError::new(
-                    E_LINKSET_UNDECLARED_EMBEDDED_CALLEE,
-                    format!(
-                        "node `{}` receipt embeds {emb_cnt} callee entry(ies) for code_blake3=`{code_hash}` but manifest declares only {edge_cnt} matching outgoing edge(s)",
-                        caller_node.impl_id
-                    ),
-                ));
-            }
+            ensure_ls!(emb_cnt <= edge_cnt, E_LINKSET_UNDECLARED_EMBEDDED_CALLEE, "node `{}` receipt embeds {emb_cnt} callee entry(ies) for code_blake3=`{code_hash}` but manifest declares only {edge_cnt} matching outgoing edge(s)", caller_node.impl_id);
         }
         for (&(code_hash, ssa_hash), &(rep_emb, emb_cnt)) in &emb_code_ssa_groups {
-            let edge_cnt = outgoing_callees
-                .iter()
-                .filter(|&&(_, _, callee_rec)| {
-                    embedded_callee_code_matches(rep_emb, callee_rec)
-                        && embedded_callee_ssa_matches(rep_emb, callee_rec)
-                })
-                .count();
-            if emb_cnt > edge_cnt {
-                return Err(LinksetError::new(
-                    E_LINKSET_UNDECLARED_EMBEDDED_CALLEE,
-                    format!(
-                        "node `{}` receipt embeds {emb_cnt} callee entry(ies) for (code_blake3=`{code_hash}`, ssa_blake3=`{ssa_hash}`) but manifest declares only {edge_cnt} matching outgoing edge(s)",
-                        caller_node.impl_id
-                    ),
-                ));
-            }
+            let edge_cnt = outgoing_callees.iter().filter(|&&(_, _, c)| embedded_callee_code_matches(rep_emb, c) && embedded_callee_ssa_matches(rep_emb, c)).count();
+            ensure_ls!(emb_cnt <= edge_cnt, E_LINKSET_UNDECLARED_EMBEDDED_CALLEE, "node `{}` receipt embeds {emb_cnt} callee entry(ies) for (code_blake3=`{code_hash}`, ssa_blake3=`{ssa_hash}`) but manifest declares only {edge_cnt} matching outgoing edge(s)", caller_node.impl_id);
         }
         for (&(code_hash, ssa_hash, emb_ctr), &(rep_emb, emb_cnt)) in &emb_full_groups {
             if let Some(ctr) = emb_ctr {
-                let edge_cnt = outgoing_callees
-                    .iter()
-                    .filter(|&&(_, _, callee_rec)| embedded_callee_matches_core(rep_emb, callee_rec))
-                    .count();
-                if emb_cnt > edge_cnt {
-                    return Err(LinksetError::new(
-                        E_LINKSET_UNDECLARED_EMBEDDED_CALLEE,
-                        format!(
-                            "node `{}` receipt embeds {emb_cnt} contract-bound callee entry(ies) for (code_blake3=`{code_hash}`, ssa_blake3=`{ssa_hash}`, contract=`{ctr}`) but manifest declares only {edge_cnt} matching outgoing edge(s)",
-                            caller_node.impl_id
-                        ),
-                    ));
-                }
+                let edge_cnt = outgoing_callees.iter().filter(|&&(_, _, c)| embedded_callee_matches_core(rep_emb, c)).count();
+                ensure_ls!(emb_cnt <= edge_cnt, E_LINKSET_UNDECLARED_EMBEDDED_CALLEE, "node `{}` receipt embeds {emb_cnt} contract-bound callee entry(ies) for (code_blake3=`{code_hash}`, ssa_blake3=`{ssa_hash}`, contract=`{ctr}`) but manifest declares only {edge_cnt} matching outgoing edge(s)", caller_node.impl_id);
             }
         }
-        if emb_code_counts.len() != edge_code_counts.len() {
-            return Err(LinksetError::new(
-                E_LINKSET_UNVERIFIED_MANIFEST_EDGE,
-                format!(
-                    "node `{}` distinct embedded callee count ({}) disagrees with distinct declared outgoing edge callee count ({})",
-                    caller_node.impl_id,
-                    emb_code_counts.len(),
-                    edge_code_counts.len()
-                ),
-            ));
-        }
+        ensure_ls!(emb_code_counts.len() == edge_code_counts.len(), E_LINKSET_UNVERIFIED_MANIFEST_EDGE, "node `{}` distinct embedded callee count ({}) disagrees with distinct declared outgoing edge callee count ({})", caller_node.impl_id, emb_code_counts.len(), edge_code_counts.len());
 
-        // Direction 3 (R23 P1 #1 — Exact 1-to-1 site-level bijection):
-        // Enforce exact cardinality equality AND exact per-`site_id` match between the receipt's
-        // verifier-emitted `verified_call_sites` and the manifest's declared outgoing edges.
-        if outgoing_callees.len() != caller_rec.verified_call_sites.len() {
-            return Err(LinksetError::new(
-                E_LINKSET_CALL_SITE_COUNT_MISMATCH,
-                format!(
-                    "node `{}` manifest declares {} outgoing call-site edge(s) but verified receipt attests {} call site(s)",
-                    caller_node.impl_id,
-                    outgoing_callees.len(),
-                    caller_rec.verified_call_sites.len()
-                ),
-            ));
-        }
-
+        // Direction 3 (R23 P1 #1 — Exact 1-to-1 site-level bijection)
+        ensure_ls!(outgoing_callees.len() == caller_rec.verified_call_sites.len(), E_LINKSET_CALL_SITE_COUNT_MISMATCH, "node `{}` manifest declares {} outgoing call-site edge(s) but verified receipt attests {} call site(s)", caller_node.impl_id, outgoing_callees.len(), caller_rec.verified_call_sites.len());
         let mut verified_site_by_id: BTreeMap<&str, &VerifiedCallSiteInfo> = BTreeMap::new();
         for site in &caller_rec.verified_call_sites {
-            if verified_site_by_id
-                .insert(site.site_id.as_str(), site)
-                .is_some()
-            {
-                return Err(LinksetError::new(
-                    E_LINKSET_CALL_SITE_MISMATCH,
-                    format!(
-                        "node `{}` verified receipt contains duplicate call site_id `{}`",
-                        caller_node.impl_id, site.site_id
-                    ),
-                ));
-            }
+            ensure_ls!(verified_site_by_id.insert(site.site_id.as_str(), site).is_none(), E_LINKSET_CALL_SITE_MISMATCH, "node `{}` verified receipt contains duplicate call site_id `{}`", caller_node.impl_id, site.site_id);
         }
-
-        let mut manifest_edge_by_site_id: BTreeMap<String, (&LinkEdge, &LinkNode, &VerifiedReceiptCore)> =
-            BTreeMap::new();
+        let mut manifest_edge_by_site_id: BTreeMap<String, (&LinkEdge, &LinkNode, &VerifiedReceiptCore)> = BTreeMap::new();
         for &(edge, callee_node, callee_rec) in &outgoing_callees {
             let expected_site_id = canonical_site_id_label(edge.site_id);
             let Some(&verified_site) = verified_site_by_id.get(expected_site_id.as_str()) else {
-                return Err(LinksetError::new(
-                    E_LINKSET_CALL_SITE_MISMATCH,
-                    format!(
-                        "manifest edge `{}`[site {} -> `{expected_site_id}`] -> `{}` has no matching verified call site in `{}` receipt",
-                        caller_node.impl_id,
-                        edge.site_id,
-                        callee_node.impl_id,
-                        caller_node.impl_id
-                    ),
-                ));
+                bail_ls!(E_LINKSET_CALL_SITE_MISMATCH, "manifest edge `{}`[site {} -> `{expected_site_id}`] -> `{}` has no matching verified call site in `{}` receipt", caller_node.impl_id, edge.site_id, callee_node.impl_id, caller_node.impl_id);
             };
-            if !verified_call_site_matches_core(verified_site, callee_rec) {
-                return Err(LinksetError::new(
-                    E_LINKSET_CALL_SITE_MISMATCH,
-                    format!(
-                        "manifest edge `{}`[site `{expected_site_id}`] -> `{}` (code=`{}`, ssa=`{}`) disagrees with receipt call site `{}` -> `{}` (code=`{}`, ssa=`{}`, contract={:?})",
-                        caller_node.impl_id,
-                        callee_node.impl_id,
-                        callee_rec.code_blake3,
-                        callee_rec.ssa_blake3,
-                        verified_site.site_id,
-                        verified_site.callee_fn,
-                        verified_site.callee_code_blake3,
-                        verified_site.callee_ssa_blake3,
-                        verified_site.callee_contract_blake3
-                    ),
-                ));
-            }
-            if manifest_edge_by_site_id
-                .insert(expected_site_id.clone(), (edge, callee_node, callee_rec))
-                .is_some()
-            {
-                return Err(LinksetError::new(
-                    E_LINKSET_CALL_SITE_MISMATCH,
-                    format!(
-                        "node `{}` manifest declares duplicate outgoing edge for `{expected_site_id}`",
-                        caller_node.impl_id
-                    ),
-                ));
-            }
+            ensure_ls!(
+                verified_call_site_matches_core(verified_site, callee_rec),
+                E_LINKSET_CALL_SITE_MISMATCH,
+                "manifest edge `{}`[site `{expected_site_id}`] -> `{}` (code=`{}`, ssa=`{}`) disagrees with receipt call site `{}` -> `{}` (code=`{}`, ssa=`{}`, contract={:?})",
+                caller_node.impl_id, callee_node.impl_id, callee_rec.code_blake3, callee_rec.ssa_blake3,
+                verified_site.site_id, verified_site.callee_fn, verified_site.callee_code_blake3,
+                verified_site.callee_ssa_blake3, verified_site.callee_contract_blake3
+            );
+            ensure_ls!(manifest_edge_by_site_id.insert(expected_site_id.clone(), (edge, callee_node, callee_rec)).is_none(), E_LINKSET_CALL_SITE_MISMATCH, "node `{}` manifest declares duplicate outgoing edge for `{expected_site_id}`", caller_node.impl_id);
         }
-
         for verified_site in &caller_rec.verified_call_sites {
-            let Some(&(_, _, callee_rec)) =
-                manifest_edge_by_site_id.get(verified_site.site_id.as_str())
-            else {
-                return Err(LinksetError::new(
-                    E_LINKSET_CALL_SITE_MISMATCH,
-                    format!(
-                        "node `{}` verified receipt call site `{}` (`{}`) has no matching outgoing edge in manifest.edges",
-                        caller_node.impl_id, verified_site.site_id, verified_site.callee_fn
-                    ),
-                ));
+            let Some(&(_, _, callee_rec)) = manifest_edge_by_site_id.get(verified_site.site_id.as_str()) else {
+                bail_ls!(E_LINKSET_CALL_SITE_MISMATCH, "node `{}` verified receipt call site `{}` (`{}`) has no matching outgoing edge in manifest.edges", caller_node.impl_id, verified_site.site_id, verified_site.callee_fn);
             };
-            if !verified_call_site_matches_core(verified_site, callee_rec) {
-                return Err(LinksetError::new(
-                    E_LINKSET_CALL_SITE_MISMATCH,
-                    format!(
-                        "node `{}` verified receipt call site `{}` (`{}`) disagrees with manifest edge target",
-                        caller_node.impl_id, verified_site.site_id, verified_site.callee_fn
-                    ),
-                ));
-            }
+            ensure_ls!(verified_call_site_matches_core(verified_site, callee_rec), E_LINKSET_CALL_SITE_MISMATCH, "node `{}` verified receipt call site `{}` (`{}`) disagrees with manifest edge target", caller_node.impl_id, verified_site.site_id, verified_site.callee_fn);
         }
     }
-
     Ok(())
 }
 
@@ -3352,6 +1939,33 @@ fn check_locked_with_verified_cores(
     check_locked_with_verified_cores_inner(manifest, cores, require_independent_kernel, None)
 }
 
+fn check_unconditional_step_bound(
+    proof_scope: Option<&ProofScope>,
+    proved_step_bound: Option<u64>,
+    proved_caller_step_bound: Option<u64>,
+    bounded_step_bound: Option<u64>,
+    req_steps: u64,
+    exact_match: bool,
+    ctx: &str,
+) -> Result<(), LinksetError> {
+    ensure_ls!(
+        !matches!(proof_scope, Some(ProofScope::Bounded { lengths: _ })),
+        E_LINKSET_UNPROVED_RESOURCE_BOUND,
+        "{ctx} requires unconditional step_grade={req_steps} but receipt only proves ProofScope::Bounded (bounded_step_bound={bounded_step_bound:?})"
+    );
+    let Some(proved_steps) = proved_step_bound else {
+        bail_ls!(
+            E_LINKSET_UNPROVED_RESOURCE_BOUND,
+            "{ctx} requires unconditional step_grade={req_steps} but receipt has proved_step_bound=None (proved_caller_step_bound={proved_caller_step_bound:?}, bounded_step_bound={bounded_step_bound:?})"
+        );
+    };
+    ensure_ls!(proved_steps <= req_steps, E_LINKSET_STEP_GRADE_EXCEEDED, "{ctx} proved_step_bound={proved_steps} exceeds {req_steps}");
+    if exact_match {
+        ensure_ls!(proved_steps == req_steps, E_LINKSET_RECEIPT_MISMATCH, "{ctx} manifest step_grade={req_steps} disagrees with receipt proved_step_bound={proved_steps}");
+    }
+    Ok(())
+}
+
 fn check_locked_with_verified_cores_inner(
     manifest: &LinksetManifest,
     cores: &[&VerifiedReceiptCore],
@@ -3360,487 +1974,192 @@ fn check_locked_with_verified_cores_inner(
 ) -> Result<LockedCheckReceipt, LinksetError> {
     let mut locked = check_locked_inner(manifest, approved_subsumptions)?;
     let rx_page_size = manifest.rx_page_size.unwrap_or(DEFAULT_RX_PAGE_SIZE);
-    let manifest_impl_ids: BTreeSet<&str> =
-        manifest.nodes.iter().map(|n| n.impl_id.as_str()).collect();
+    let manifest_impl_ids: BTreeSet<&str> = manifest.nodes.iter().map(|n| n.impl_id.as_str()).collect();
     let mut by_impl: BTreeMap<&str, &VerifiedReceiptCore> = BTreeMap::new();
     for r in cores {
-        if by_impl.insert(r.impl_id.as_str(), r).is_some() {
-            return Err(LinksetError::new(
-                E_LINKSET_RECEIPT_MISMATCH,
-                format!("duplicate PCC receipt supplied for node `{}`", r.impl_id),
-            ));
-        }
-        // R21 P2 #2: Reject surplus/unmatched attestations whose `impl_id` is NOT in
-        // `manifest.nodes` so unrelated attestations can NEVER pollute `admission_authority`!
-        if !manifest_impl_ids.contains(r.impl_id.as_str()) {
-            return Err(LinksetError::new(
-                E_LINKSET_SURPLUS_ATTESTATION,
-                format!(
-                    "surplus/unmatched PCC attestation supplied for unknown node `{}` not in manifest.nodes",
-                    r.impl_id
-                ),
-            ));
-        }
+        ensure_ls!(by_impl.insert(r.impl_id.as_str(), r).is_none(), E_LINKSET_RECEIPT_MISMATCH, "duplicate PCC receipt supplied for node `{}`", r.impl_id);
+        ensure_ls!(manifest_impl_ids.contains(r.impl_id.as_str()), E_LINKSET_SURPLUS_ATTESTATION, "surplus/unmatched PCC attestation supplied for unknown node `{}` not in manifest.nodes", r.impl_id);
     }
 
     let mut proved_stack_by_idx: Vec<u64> = Vec::with_capacity(manifest.nodes.len());
     let mut distinct_rx: BTreeSet<u64> = BTreeSet::new();
     let mut paged_nodes: Vec<(&[u64], u64)> = Vec::new();
-    let mut effective_unpaged_rx_bytes: u64 = 0;
-    let mut effective_total_rx_bytes: u64 = 0;
+    let (mut effective_unpaged_rx_bytes, mut effective_total_rx_bytes) = (0u64, 0u64);
 
     for node in &manifest.nodes {
         let Some(&rec) = by_impl.get(node.impl_id.as_str()) else {
-            return Err(LinksetError::new(
-                E_LINKSET_MISSING_RECEIPT,
-                format!("no verified PCC receipt found for node `{}`", node.impl_id),
-            ));
+            bail_ls!(E_LINKSET_MISSING_RECEIPT, "no verified PCC receipt found for node `{}`", node.impl_id);
         };
         let VerifiedReceiptCore {
-            impl_id: rec_impl_id,
-            derived_impl_id: rec_derived_impl_id,
-            contract_id: rec_contract_id,
-            abi_id: rec_abi_id,
-            target_fabric: rec_target_fabric,
-            artifact_blake3: rec_artifact_blake3,
-            code_blake3: rec_code_blake3,
-            verified_artifact_bytes: rec_verified_artifact_bytes,
-            ssa_blake3: rec_ssa_blake3,
-            canonical_callee_ssa_blake3: rec_canonical_callee_ssa_blake3,
-            behavioral_contract_blake3: rec_behavioral_contract_blake3,
-            stmt_blake3: _rec_stmt_blake3,
-            semantics_blake3: _rec_semantics_blake3,
-            impl_cert_blake3: rec_impl_cert_blake3,
-            receipt_envelope_blake3: rec_envelope_blake3,
-            receipt_schema: _rec_receipt_schema,
-            receipt_blake3: rec_receipt_blake3,
-            checker_id: rec_checker_id,
-            tier: rec_tier,
-            verified: rec_verified,
-            independent_kernel_recheck: rec_ind_recheck,
-            v2_release_receipt_validated: rec_v2_release_receipt_validated,
-            trust_model: rec_trust_model,
-            proved_stack_bound: rec_proved_stack_bound,
-            proved_step_bound: rec_proved_step_bound,
-            proved_caller_step_bound: rec_proved_caller_step_bound,
-            bounded_step_bound: rec_bounded_step_bound,
-            proof_scope: rec_proof_scope,
-            receipt_proved_isa_required: _rec_receipt_proved_isa_required,
-            proved_isa_required: rec_proved_isa_required,
-            clobbers: rec_clobbers_raw,
-            embedded_callees: _rec_embedded_callees,
-            verified_call_sites: _rec_verified_call_sites,
-            origin: _rec_origin,
+            impl_id: rec_impl_id, derived_impl_id: rec_derived_impl_id, contract_id: rec_contract_id,
+            abi_id: rec_abi_id, target_fabric: rec_target_fabric, artifact_blake3: rec_artifact_blake3,
+            code_blake3: rec_code_blake3, verified_artifact_bytes: rec_verified_artifact_bytes,
+            ssa_blake3: rec_ssa_blake3, canonical_callee_ssa_blake3: rec_canonical_callee_ssa_blake3,
+            behavioral_contract_blake3: rec_behavioral_contract_blake3, stmt_blake3: _,
+            semantics_blake3: _, impl_cert_blake3: rec_impl_cert_blake3,
+            receipt_envelope_blake3: rec_envelope_blake3, receipt_schema: _,
+            receipt_blake3: rec_receipt_blake3, checker_id: rec_checker_id, tier: rec_tier,
+            verified: rec_verified, independent_kernel_recheck: rec_ind_recheck,
+            v2_release_receipt_validated: rec_v2_release_receipt_validated, trust_model: rec_trust_model,
+            proved_stack_bound: rec_proved_stack_bound, proved_step_bound: rec_proved_step_bound,
+            proved_caller_step_bound: rec_proved_caller_step_bound, bounded_step_bound: rec_bounded_step_bound,
+            proof_scope: rec_proof_scope, receipt_proved_isa_required: _,
+            proved_isa_required: rec_proved_isa_required, clobbers: rec_clobbers_raw,
+            embedded_callees: _, verified_call_sites: _, origin: _,
         } = rec;
 
-        if !*rec_verified {
-            return Err(LinksetError::new(
-                E_LINKSET_UNVERIFIED_RECEIPT,
-                format!("PCC receipt for node `{rec_impl_id}` has verified=false"),
-            ));
-        }
-        if !is_valid_non_placeholder_hex64(rec_derived_impl_id)
-            || !is_valid_non_placeholder_hex64(rec_artifact_blake3)
-            || !is_valid_non_placeholder_hex64(rec_code_blake3)
-            || !is_valid_non_placeholder_hex64(rec_ssa_blake3)
-            || rec_canonical_callee_ssa_blake3
-                .as_deref()
-                .is_some_and(|s| !is_valid_non_placeholder_hex64(s))
-            || rec_behavioral_contract_blake3
-                .as_deref()
-                .is_some_and(|c| !is_valid_non_placeholder_hex64(c))
-            || !is_valid_non_placeholder_hex64(rec_impl_cert_blake3)
-            || !is_valid_non_placeholder_hex64(rec_envelope_blake3)
-            || !is_valid_non_placeholder_hex64(rec_receipt_blake3)
-            || rec_artifact_blake3 != rec_code_blake3
-        {
-            return Err(LinksetError::new(
-                E_LINKSET_RECEIPT_MISMATCH,
-                format!(
-                    "PCC receipt for node `{}` carries invalid/discordant cryptographic digests",
-                    node.impl_id
-                ),
-            ));
-        }
-        let provenance_matches_trust_model = (*rec_v2_release_receipt_validated
-            && rec_trust_model == RELEASE_TRUST_MODEL)
-            || (!*rec_v2_release_receipt_validated
-                && rec_trust_model == PCC_TRUST_MODEL_DUAL_KERNEL);
-        if require_independent_kernel && (!*rec_ind_recheck || !provenance_matches_trust_model) {
-            return Err(LinksetError::new(
-                E_LINKSET_RECEIPT_MISMATCH,
-                format!(
-                    "PCC receipt for node `{}` lacks required independent-kernel provenance (`{PCC_TRUST_MODEL_DUAL_KERNEL}` or validated v2 `{RELEASE_TRUST_MODEL}`)",
-                    node.impl_id
-                ),
-            ));
-        }
-
-        // R19 P1 #3: Verify target_fabric on EVERY node (including single-node zero-edge manifests!).
-        if *rec_target_fabric != node.target_fabric {
-            return Err(LinksetError::new(
-                E_LINKSET_TARGET_FABRIC_MISMATCH,
-                format!(
-                    "node `{}` manifest target_fabric `{}` != attested receipt target_fabric `{}`",
-                    node.impl_id,
-                    node.target_fabric.as_str(),
-                    rec_target_fabric.as_str()
-                ),
-            ));
-        }
-
+        ensure_ls!(*rec_verified, E_LINKSET_UNVERIFIED_RECEIPT, "PCC receipt for node `{rec_impl_id}` has verified=false");
+        ensure_ls!(
+            is_valid_non_placeholder_hex64(rec_derived_impl_id)
+                && is_valid_non_placeholder_hex64(rec_artifact_blake3)
+                && is_valid_non_placeholder_hex64(rec_code_blake3)
+                && is_valid_non_placeholder_hex64(rec_ssa_blake3)
+                && rec_canonical_callee_ssa_blake3.as_deref().is_none_or(is_valid_non_placeholder_hex64)
+                && rec_behavioral_contract_blake3.as_deref().is_none_or(is_valid_non_placeholder_hex64)
+                && is_valid_non_placeholder_hex64(rec_impl_cert_blake3)
+                && is_valid_non_placeholder_hex64(rec_envelope_blake3)
+                && is_valid_non_placeholder_hex64(rec_receipt_blake3)
+                && rec_artifact_blake3 == rec_code_blake3,
+            E_LINKSET_RECEIPT_MISMATCH,
+            "PCC receipt for node `{}` carries invalid/discordant cryptographic digests",
+            node.impl_id
+        );
+        let provenance_ok = (*rec_v2_release_receipt_validated && rec_trust_model == RELEASE_TRUST_MODEL)
+            || (!*rec_v2_release_receipt_validated && rec_trust_model == PCC_TRUST_MODEL_DUAL_KERNEL);
+        ensure_ls!(
+            !require_independent_kernel || (*rec_ind_recheck && provenance_ok),
+            E_LINKSET_RECEIPT_MISMATCH,
+            "PCC receipt for node `{}` lacks required independent-kernel provenance (`{PCC_TRUST_MODEL_DUAL_KERNEL}` or validated v2 `{RELEASE_TRUST_MODEL}`)",
+            node.impl_id
+        );
+        ensure_ls!(
+            *rec_target_fabric == node.target_fabric,
+            E_LINKSET_TARGET_FABRIC_MISMATCH,
+            "node `{}` manifest target_fabric `{}` != attested receipt target_fabric `{}`",
+            node.impl_id, node.target_fabric.as_str(), rec_target_fabric.as_str()
+        );
         if let Some(node_art) = &node.artifact_blake3 {
-            if node_art != rec_artifact_blake3 {
-                return Err(LinksetError::new(
-                    E_LINKSET_RECEIPT_MISMATCH,
-                    format!(
-                        "node `{}` artifact_blake3 `{node_art}` != receipt `{rec_artifact_blake3}`",
-                        node.impl_id
-                    ),
-                ));
-            }
+            ensure_ls!(node_art == rec_artifact_blake3, E_LINKSET_RECEIPT_MISMATCH, "node `{}` artifact_blake3 `{node_art}` != receipt `{rec_artifact_blake3}`", node.impl_id);
         }
         if let Some(node_rec_hash) = &node.receipt_blake3 {
-            if node_rec_hash != rec_receipt_blake3 {
-                return Err(LinksetError::new(
-                    E_LINKSET_RECEIPT_MISMATCH,
-                    format!(
-                        "node `{}` receipt_blake3 `{node_rec_hash}` != verified receipt `{rec_receipt_blake3}`",
-                        node.impl_id
-                    ),
-                ));
-            }
+            ensure_ls!(node_rec_hash == rec_receipt_blake3, E_LINKSET_RECEIPT_MISMATCH, "node `{}` receipt_blake3 `{node_rec_hash}` != verified receipt `{rec_receipt_blake3}`", node.impl_id);
         }
 
-        // Complete proved ISA check (R18 P1 #1 + R19 P1 #2): every hardware ISA extension
-        // required by the verified inner receipt, its transitive callees, OR its committed
-        // receipt envelope MUST be declared on the manifest node!
         let node_isa_set: BTreeSet<String> = node.isa_required.iter().cloned().collect();
         if !rec_proved_isa_required.is_subset(&node_isa_set) {
             let missing: Vec<&String> = rec_proved_isa_required.difference(&node_isa_set).collect();
-            return Err(LinksetError::new(
-                E_LINKSET_ISA_UNPROVED_OR_MISMATCH,
-                format!(
-                    "node `{}` manifest isa_required {:?} omits proved receipt ISA requirement(s) {missing:?}",
-                    node.impl_id, node.isa_required
-                ),
-            ));
+            bail_ls!(E_LINKSET_ISA_UNPROVED_OR_MISMATCH, "node `{}` manifest isa_required {:?} omits proved receipt ISA requirement(s) {missing:?}", node.impl_id, node.isa_required);
         }
 
-        // R19 P1 #4: Enforce RX byte accounting against actual verified artifact byte size!
-        if node.rx_bytes < *rec_verified_artifact_bytes {
-            return Err(LinksetError::new(
-                E_LINKSET_RX_BUDGET_BELOW_VERIFIED_BYTES,
-                format!(
-                    "node `{}` manifest rx_bytes={} is below verified receipt artifact size {} bytes",
-                    node.impl_id, node.rx_bytes, *rec_verified_artifact_bytes
-                ),
-            ));
-        }
+        ensure_ls!(
+            node.rx_bytes >= *rec_verified_artifact_bytes,
+            E_LINKSET_RX_BUDGET_BELOW_VERIFIED_BYTES,
+            "node `{}` manifest rx_bytes={} is below verified receipt artifact size {} bytes",
+            node.impl_id, node.rx_bytes, *rec_verified_artifact_bytes
+        );
         let effective_rx_bytes = node.rx_bytes.max(*rec_verified_artifact_bytes);
-        effective_total_rx_bytes = effective_total_rx_bytes
-            .checked_add(effective_rx_bytes)
-            .ok_or_else(|| {
-                LinksetError::new(
-                    E_LINKSET_RX_BUDGET_EXCEEDED,
-                    "verified rx_bytes sum overflowed u64",
-                )
-            })?;
+        effective_total_rx_bytes = effective_total_rx_bytes.checked_add(effective_rx_bytes)
+            .ok_or_else(|| ls_err(E_LINKSET_RX_BUDGET_EXCEEDED, "verified rx_bytes sum overflowed u64"))?;
         if node.rx_pages.is_empty() {
-            effective_unpaged_rx_bytes = effective_unpaged_rx_bytes
-                .checked_add(effective_rx_bytes)
-                .ok_or_else(|| {
-                    LinksetError::new(
-                        E_LINKSET_RX_BUDGET_EXCEEDED,
-                        "verified unpaged rx_bytes sum overflowed u64",
-                    )
-                })?;
+            effective_unpaged_rx_bytes = effective_unpaged_rx_bytes.checked_add(effective_rx_bytes)
+                .ok_or_else(|| ls_err(E_LINKSET_RX_BUDGET_EXCEEDED, "verified unpaged rx_bytes sum overflowed u64"))?;
         } else {
             let declared_page_capacity = (node.rx_pages.len() as u64).saturating_mul(rx_page_size);
-            if effective_rx_bytes > declared_page_capacity {
-                return Err(LinksetError::new(
-                    E_LINKSET_RX_BUDGET_EXCEEDED,
-                    format!(
-                        "node `{}` verified RX footprint {effective_rx_bytes} B exceeds declared {} rx_pages capacity ({declared_page_capacity} B)",
-                        node.impl_id,
-                        node.rx_pages.len()
-                    ),
-                ));
-            }
-            for &pg in &node.rx_pages {
-                distinct_rx.insert(pg);
-            }
+            ensure_ls!(
+                effective_rx_bytes <= declared_page_capacity,
+                E_LINKSET_RX_BUDGET_EXCEEDED,
+                "node `{}` verified RX footprint {effective_rx_bytes} B exceeds declared {} rx_pages capacity ({declared_page_capacity} B)",
+                node.impl_id, node.rx_pages.len()
+            );
+            distinct_rx.extend(node.rx_pages.iter().copied());
             paged_nodes.push((node.rx_pages.as_slice(), effective_rx_bytes));
         }
 
-        // Never-backfill proved stack bound check (R18 P1 #1): every linkset node constrains
-        // `max_stack_bytes` (C2/C6); a receipt with `proved_stack_bound == None` MUST fail closed!
         let Some(proved_stack) = *rec_proved_stack_bound else {
-            return Err(LinksetError::new(
-                E_LINKSET_UNPROVED_RESOURCE_BOUND,
-                format!(
-                    "node `{}` declares max_stack_bytes={} but verified PCC receipt has proved_stack_bound=None (bundle claims cannot substitute for a proved stack bound)",
-                    node.impl_id, node.max_stack_bytes
-                ),
-            ));
+            bail_ls!(E_LINKSET_UNPROVED_RESOURCE_BOUND, "node `{}` declares max_stack_bytes={} but verified PCC receipt has proved_stack_bound=None", node.impl_id, node.max_stack_bytes);
         };
-        if proved_stack != node.max_stack_bytes {
-            return Err(LinksetError::new(
-                E_LINKSET_RECEIPT_MISMATCH,
-                format!(
-                    "node `{}` manifest max_stack_bytes={} disagrees with receipt proved_stack_bound={proved_stack}",
-                    node.impl_id, node.max_stack_bytes
-                ),
-            ));
-        }
+        ensure_ls!(proved_stack == node.max_stack_bytes, E_LINKSET_RECEIPT_MISMATCH, "node `{}` manifest max_stack_bytes={} disagrees with receipt proved_stack_bound={proved_stack}", node.impl_id, node.max_stack_bytes);
         proved_stack_by_idx.push(proved_stack);
 
-        // Never-backfill proved step bound check (R18 P1 #1 + R19 P1 #1): if the manifest node
-        // claims an unconditional `step_grade`, the receipt MUST have an unconditional whole-call
-        // `proved_step_bound` (NEVER `None`, NEVER caller-only steps for a caller with callees,
-        // and NEVER `ProofScope::Bounded`!).
         if let Some(node_steps) = node.step_grade {
-            if matches!(rec_proof_scope, Some(ProofScope::Bounded { lengths: _ })) {
-                return Err(LinksetError::new(
-                    E_LINKSET_UNPROVED_RESOURCE_BOUND,
-                    format!(
-                        "node `{}` claims unconditional step_grade={node_steps} but receipt only proves ProofScope::Bounded (bounded_step_bound={rec_bounded_step_bound:?})",
-                        node.impl_id
-                    ),
-                ));
-            }
-            let Some(proved_steps) = *rec_proved_step_bound else {
-                return Err(LinksetError::new(
-                    E_LINKSET_UNPROVED_RESOURCE_BOUND,
-                    format!(
-                        "node `{}` claims unconditional step_grade={node_steps} but verified PCC receipt has proved_step_bound=None (proved_caller_step_bound={rec_proved_caller_step_bound:?}, bounded_step_bound={rec_bounded_step_bound:?}; caller-only or bundle claims cannot substitute for an unconditional whole-call proved step bound)",
-                        node.impl_id
-                    ),
-                ));
-            };
-            if proved_steps > node_steps {
-                return Err(LinksetError::new(
-                    E_LINKSET_STEP_GRADE_EXCEEDED,
-                    format!(
-                        "node `{}` proved_step_bound={proved_steps} exceeds manifest step_grade={node_steps}",
-                        node.impl_id
-                    ),
-                ));
-            }
-            if proved_steps != node_steps {
-                return Err(LinksetError::new(
-                    E_LINKSET_RECEIPT_MISMATCH,
-                    format!(
-                        "node `{}` manifest step_grade={node_steps} disagrees with receipt proved_step_bound={proved_steps}",
-                        node.impl_id
-                    ),
-                ));
-            }
+            check_unconditional_step_bound(
+                rec_proof_scope.as_ref(), *rec_proved_step_bound, *rec_proved_caller_step_bound,
+                *rec_bounded_step_bound, node_steps, true, &format!("node `{}`", node.impl_id),
+            )?;
         }
-
-        let mut rec_clobbers = rec_clobbers_raw.clone();
-        rec_clobbers.sort();
-        rec_clobbers.dedup();
-
-        if rec_contract_id != &node.contract_id
-            || rec_abi_id != &node.abi_id
-            || rec_checker_id != &node.checker_id
-            || *rec_tier != node.tier
-            || rec_clobbers != node.clobbers
-        {
-            return Err(LinksetError::new(
-                E_LINKSET_RECEIPT_MISMATCH,
-                format!(
-                    "node `{}` manifest metadata disagrees with attested PCC receipt",
-                    node.impl_id
-                ),
-            ));
-        }
+        ensure_ls!(
+            rec_contract_id == &node.contract_id
+                && rec_abi_id == &node.abi_id
+                && rec_checker_id == &node.checker_id
+                && *rec_tier == node.tier
+                && sort_dedup(rec_clobbers_raw) == node.clobbers,
+            E_LINKSET_RECEIPT_MISMATCH,
+            "node `{}` manifest metadata disagrees with attested PCC receipt",
+            node.impl_id
+        );
     }
 
-    // R21 P1-1: Exact capacitated RX page assignment via integer Edmonds-Karp max-flow
-    // (necessary and sufficient across EVERY subset of RX pages simultaneously!).
     check_rx_page_capacitated_assignment(&paged_nodes, rx_page_size)?;
-
-    // R19 P1 #4: Enforce aggregate RX page & byte budgets using verified artifact sizes!
-    let effective_unpaged_pages = if effective_unpaged_rx_bytes == 0 {
-        0
-    } else {
-        effective_unpaged_rx_bytes.div_ceil(rx_page_size)
-    };
-    let effective_distinct_rx_pages = (distinct_rx.len() as u64)
-        .checked_add(effective_unpaged_pages)
-        .ok_or_else(|| {
-            LinksetError::new(
-                E_LINKSET_RX_BUDGET_EXCEEDED,
-                "verified rx page count overflowed u64",
-            )
-        })?;
-    if effective_distinct_rx_pages > manifest.rx_page_budget {
-        return Err(LinksetError::new(
-            E_LINKSET_RX_BUDGET_EXCEEDED,
-            format!(
-                "verified distinct RX pages {effective_distinct_rx_pages} exceeds rx_page_budget {}",
-                manifest.rx_page_budget
-            ),
-        ));
-    }
-    if let Some(byte_budget) = manifest.rx_byte_budget {
-        if effective_total_rx_bytes > byte_budget {
-            return Err(LinksetError::new(
-                E_LINKSET_RX_BUDGET_EXCEEDED,
-                format!(
-                    "verified total RX bytes {effective_total_rx_bytes} exceeds rx_byte_budget {byte_budget}"
-                ),
-            ));
-        }
-    }
-    locked.distinct_rx_pages = effective_distinct_rx_pages;
+    locked.distinct_rx_pages = check_rx_page_and_byte_budgets(
+        distinct_rx.len(), effective_unpaged_rx_bytes, effective_total_rx_bytes, rx_page_size, manifest, "verified ",
+    )?;
     locked.total_rx_bytes = effective_total_rx_bytes;
 
-    // R19 P1 #4: Recompute bottom-up exact DAG peak stack incorporating EVERY node's proved stack
-    // bound (so a no-edge root with proved_stack=120 and live_stack_bytes=0 CANNOT bypass
-    // `root_max_stack_bytes: 64`!).
-    let mut edge_by_site: BTreeMap<(usize, u64), &LinkEdge> = BTreeMap::new();
-    for edge in &manifest.edges {
-        edge_by_site.insert((edge.caller_idx, edge.site_id), edge);
-    }
+    let edge_by_site: BTreeMap<(usize, u64), &LinkEdge> = manifest.edges.iter().map(|e| ((e.caller_idx, e.site_id), e)).collect();
     let verified_peak_stack = compute_dag_peak_stack(
-        manifest,
-        &edge_by_site,
-        |idx| manifest.nodes[idx].live_stack_bytes.max(proved_stack_by_idx[idx]),
-        "verified ",
+        manifest, &edge_by_site, |idx| manifest.nodes[idx].live_stack_bytes.max(proved_stack_by_idx[idx]), "verified ",
     )?;
-
     let verified_root_peak = verified_peak_stack[manifest.root_idx];
     if let Some(root_limit) = manifest.root_max_stack_bytes {
-        if verified_root_peak > root_limit {
-            return Err(LinksetError::new(
-                E_LINKSET_ROOT_STACK_EXCEEDED,
-                format!(
-                    "root verified peak stack {verified_root_peak} (proved_stack_bound={}) exceeds manifest root_max_stack_bytes {root_limit}",
-                    proved_stack_by_idx[manifest.root_idx]
-                ),
-            ));
-        }
+        ensure_ls!(
+            verified_root_peak <= root_limit,
+            E_LINKSET_ROOT_STACK_EXCEEDED,
+            "root verified peak stack {verified_root_peak} (proved_stack_bound={}) exceeds manifest root_max_stack_bytes {root_limit}",
+            proved_stack_by_idx[manifest.root_idx]
+        );
     }
     locked.root_peak_stack_bytes = verified_root_peak;
 
-    // Defense-in-depth edge check directly against attested callee contract, clobbers, and proved
-    // resource bounds (R20 P0 #1 + R20 P1 #2).
+    // Defense-in-depth edge check directly against attested callee contract, clobbers, and proved resource bounds.
     for edge in &manifest.edges {
-        let caller = &manifest.nodes[edge.caller_idx];
-        let callee = &manifest.nodes[edge.callee_idx];
-        let assumed = caller
-            .callee_assumptions
-            .iter()
-            .find(|s| s.site_id == edge.site_id)
-            .expect("site existence checked in C1");
-        let callee_rec = by_impl
-            .get(callee.impl_id.as_str())
-            .expect("callee receipt presence checked above");
+        let (caller, callee) = (&manifest.nodes[edge.caller_idx], &manifest.nodes[edge.callee_idx]);
+        let assumed = caller.callee_assumptions.iter().find(|s| s.site_id == edge.site_id).expect("site checked in C1");
+        let callee_rec = by_impl.get(callee.impl_id.as_str()).expect("callee receipt checked above");
 
-        // R20 P0 #1: ALWAYS enforce non-empty `expected_contract_id` matching BOTH the manifest
-        // callee AND the attested receipt's verified `contract_id` (or an independently approved
-        // directional subsumption certificate when validating `CertifiedRootGraph`) — NEVER
-        // bypassed by an unauthenticated manifest `expected_spec_id`!
-        if callee.contract_id != callee_rec.contract_id
-            || !edge_contract_matches_or_subsumed(
-                edge,
-                &callee_rec.contract_id,
-                &assumed.expected_contract_id,
-                approved_subsumptions,
-            )
-        {
-            return Err(LinksetError::new(
-                E_LINKSET_EDGE_CONTRACT_UNATTESTED,
-                format!(
-                    "edge `{}`[site {}] -> `{}` failed attested contract equality: expected_contract_id=`{}`, manifest callee.contract_id=`{}`, attested callee.contract_id=`{}`",
-                    caller.impl_id,
-                    edge.site_id,
-                    callee.impl_id,
-                    assumed.expected_contract_id,
-                    callee.contract_id,
-                    callee_rec.contract_id
-                ),
-            ));
-        }
-
-        // R20 P1 #2 defense-in-depth: attested callee clobbers MUST be a subset of allowed_clobbers.
-        if !is_subset_str(&callee_rec.clobbers, &assumed.allowed_clobbers) {
-            return Err(LinksetError::new(
-                E_LINKSET_EXTRA_CLOBBER,
-                format!(
-                    "edge `{}`[site {}] -> `{}` attested clobbers {:?} exceed allowed {:?}",
-                    caller.impl_id,
-                    edge.site_id,
-                    callee.impl_id,
-                    callee_rec.clobbers,
-                    assumed.allowed_clobbers
-                ),
-            ));
-        }
-
+        ensure_ls!(
+            callee.contract_id == callee_rec.contract_id
+                && edge_contract_matches_or_subsumed(edge, &callee_rec.contract_id, &assumed.expected_contract_id, approved_subsumptions),
+            E_LINKSET_EDGE_CONTRACT_UNATTESTED,
+            "edge `{}`[site {}] -> `{}` failed attested contract equality: expected_contract_id=`{}`, manifest callee.contract_id=`{}`, attested callee.contract_id=`{}`",
+            caller.impl_id, edge.site_id, callee.impl_id, assumed.expected_contract_id, callee.contract_id, callee_rec.contract_id
+        );
+        ensure_ls!(
+            is_subset_str(&callee_rec.clobbers, &assumed.allowed_clobbers),
+            E_LINKSET_EXTRA_CLOBBER,
+            "edge `{}`[site {}] -> `{}` attested clobbers {:?} exceed allowed {:?}",
+            caller.impl_id, edge.site_id, callee.impl_id, callee_rec.clobbers, assumed.allowed_clobbers
+        );
         let Some(proved_callee_stack) = callee_rec.proved_stack_bound else {
-            return Err(LinksetError::new(
-                E_LINKSET_UNPROVED_RESOURCE_BOUND,
-                format!(
-                    "edge `{}`[site {}] -> `{}` requires max_stack_bytes<={} but callee has proved_stack_bound=None",
-                    caller.impl_id, edge.site_id, callee.impl_id, assumed.max_stack_bytes
-                ),
-            ));
+            bail_ls!(E_LINKSET_UNPROVED_RESOURCE_BOUND, "edge `{}`[site {}] -> `{}` requires max_stack_bytes<={} but callee has proved_stack_bound=None", caller.impl_id, edge.site_id, callee.impl_id, assumed.max_stack_bytes);
         };
-        if proved_callee_stack > assumed.max_stack_bytes {
-            return Err(LinksetError::new(
-                E_LINKSET_STACK_EXCEEDED,
-                format!(
-                    "edge `{}`[site {}] -> `{}` proved_stack_bound={proved_callee_stack} exceeds assumed {}",
-                    caller.impl_id, edge.site_id, callee.impl_id, assumed.max_stack_bytes
-                ),
-            ));
-        }
-
+        ensure_ls!(
+            proved_callee_stack <= assumed.max_stack_bytes,
+            E_LINKSET_STACK_EXCEEDED,
+            "edge `{}`[site {}] -> `{}` proved_stack_bound={proved_callee_stack} exceeds assumed {}",
+            caller.impl_id, edge.site_id, callee.impl_id, assumed.max_stack_bytes
+        );
         if let Some(req_steps) = assumed.step_grade {
-            if matches!(
-                callee_rec.proof_scope,
-                Some(ProofScope::Bounded { lengths: _ })
-            ) {
-                return Err(LinksetError::new(
-                    E_LINKSET_UNPROVED_RESOURCE_BOUND,
-                    format!(
-                        "edge `{}`[site {}] -> `{}` requires unconditional step_grade<={req_steps} but callee only proves ProofScope::Bounded",
-                        caller.impl_id, edge.site_id, callee.impl_id
-                    ),
-                ));
-            }
-            let Some(proved_callee_steps) = callee_rec.proved_step_bound else {
-                return Err(LinksetError::new(
-                    E_LINKSET_UNPROVED_RESOURCE_BOUND,
-                    format!(
-                        "edge `{}`[site {}] -> `{}` requires unconditional step_grade<={req_steps} but callee has proved_step_bound=None",
-                        caller.impl_id, edge.site_id, callee.impl_id
-                    ),
-                ));
-            };
-            if proved_callee_steps > req_steps {
-                return Err(LinksetError::new(
-                    E_LINKSET_STEP_GRADE_EXCEEDED,
-                    format!(
-                        "edge `{}`[site {}] -> `{}` proved_step_bound={proved_callee_steps} exceeds assumed {req_steps}",
-                        caller.impl_id, edge.site_id, callee.impl_id
-                    ),
-                ));
-            }
+            check_unconditional_step_bound(
+                callee_rec.proof_scope.as_ref(), callee_rec.proved_step_bound,
+                callee_rec.proved_caller_step_bound, callee_rec.bounded_step_bound,
+                req_steps, false, &format!("edge `{}`[site {}] -> `{}`", caller.impl_id, edge.site_id, callee.impl_id),
+            )?;
         }
     }
 
-    // R21 P0-1: Exact bidirectional dependency graph closure between `manifest.edges` and every
-    // caller receipt's verified `embedded_callees`!
     check_bidirectional_depgraph_closure(manifest, &by_impl)?;
-
     Ok(locked)
 }
-
 
 #[doc(hidden)]
 pub fn check_locked_with_verified_cores_for_legacy(
@@ -3852,111 +2171,50 @@ pub fn check_locked_with_verified_cores_for_legacy(
 }
 
 #[doc(hidden)]
-pub fn check_policy_nodes_for_legacy(
-    manifest: &LinksetManifest,
-    policy: &AdmitPolicy,
-) -> Result<(), LinksetError> {
+pub fn check_policy_nodes_for_legacy(manifest: &LinksetManifest, policy: &AdmitPolicy) -> Result<(), LinksetError> {
     check_policy_nodes(manifest, policy)
 }
 
 #[doc(hidden)]
-pub fn check_policy_verified_cores_for_legacy(
-    cores: &[&VerifiedReceiptCore],
-    policy: &AdmitPolicy,
-) -> Result<(), LinksetError> {
+pub fn check_policy_verified_cores_for_legacy(cores: &[&VerifiedReceiptCore], policy: &AdmitPolicy) -> Result<(), LinksetError> {
     check_policy_verified_cores(cores, policy)
 }
 
 /// Live receipt-backed locked verification: runs `check_locked` AND binds every node in the
-/// linkset to a live `NodeReceiptAttestation` (constructed strictly via `InProcessVerifiedWitness`
-/// or a required consumer-trusted external commitment), preventing both unanchored JSON forgery
-/// and unproved resource/ISA backfilling!
+/// linkset to a live `NodeReceiptAttestation`.
 pub fn check_locked_with_receipts(
     manifest: &LinksetManifest,
     receipts: &[NodeReceiptAttestation],
     require_independent_kernel: bool,
 ) -> Result<LockedCheckReceipt, LinksetError> {
     let cores: Vec<&VerifiedReceiptCore> = receipts.iter().map(|r| &r.core).collect();
-    let mut locked =
-        check_locked_with_verified_cores(manifest, &cores, require_independent_kernel)?;
+    let mut locked = check_locked_with_verified_cores(manifest, &cores, require_independent_kernel)?;
     locked.receipt_backed_nodes = manifest.nodes.len();
     locked.offline_consistent_nodes = 0;
     Ok(locked)
 }
 
-// ---------------------------------------------------------------------------
-// `authorize_now`: Runtime C5 Admission Check (Without Mutating `linkset_blake3`!)
-// ---------------------------------------------------------------------------
-
 fn is_revoked_identifier(revoked_impls: &[String], candidate: &str, case_insensitive_hex: bool) -> bool {
-    revoked_impls.iter().any(|r| {
-        if case_insensitive_hex {
-            r.eq_ignore_ascii_case(candidate)
-        } else {
-            r == candidate
-        }
-    })
+    revoked_impls.iter().any(|r| if case_insensitive_hex { r.eq_ignore_ascii_case(candidate) } else { r == candidate })
+}
+
+fn any_revoked(revoked_impls: &[String], exact: &[&str], hex: &[&str], opt_hex: &[Option<&str>]) -> bool {
+    exact.iter().any(|&s| is_revoked_identifier(revoked_impls, s, false))
+        || hex.iter().any(|&s| is_revoked_identifier(revoked_impls, s, true))
+        || opt_hex.iter().flatten().any(|&s| is_revoked_identifier(revoked_impls, s, true))
 }
 
 fn check_policy_nodes(manifest: &LinksetManifest, policy: &AdmitPolicy) -> Result<(), LinksetError> {
     for node in &manifest.nodes {
-        if !policy.allowed_tiers.iter().any(|t| t == &node.tier) {
-            return Err(LinksetError::new(
-                E_LINKSET_TIER_DISALLOWED,
-                format!(
-                    "node `{}` tier {:?} not in policy.allowed_tiers {:?}",
-                    node.impl_id, node.tier, policy.allowed_tiers
-                ),
-            ));
-        }
-        if policy.banned_checkers.iter().any(|c| c == &node.checker_id) {
-            return Err(LinksetError::new(
-                E_LINKSET_BANNED_CHECKER,
-                format!(
-                    "node `{}` checker_id `{}` is banned by policy",
-                    node.impl_id, node.checker_id
-                ),
-            ));
-        }
-        if is_revoked_identifier(&policy.revoked_impls, &node.impl_id, false) {
-            return Err(LinksetError::new(
-                E_LINKSET_REVOKED_CERT,
-                format!("node `{}` is revoked by policy", node.impl_id),
-            ));
-        }
-        if let Some(art) = &node.artifact_blake3 {
-            if is_revoked_identifier(&policy.revoked_impls, art, true) {
-                return Err(LinksetError::new(
-                    E_LINKSET_REVOKED_CERT,
-                    format!(
-                        "node `{}` artifact_blake3 `{art}` is revoked by policy",
-                        node.impl_id
-                    ),
-                ));
-            }
-        }
-        if !is_subset_str(&node.isa_required, &policy.isa_profile) {
-            return Err(LinksetError::new(
-                E_LINKSET_ISA_UNSUPPORTED,
-                format!(
-                    "node `{}` requires ISA {:?} unsupported by profile {:?}",
-                    node.impl_id, node.isa_required, policy.isa_profile
-                ),
-            ));
-        }
+        ensure_ls!(policy.allowed_tiers.iter().any(|t| t == &node.tier), E_LINKSET_TIER_DISALLOWED, "node `{}` tier {:?} not in policy.allowed_tiers {:?}", node.impl_id, node.tier, policy.allowed_tiers);
+        ensure_ls!(!policy.banned_checkers.iter().any(|c| c == &node.checker_id), E_LINKSET_BANNED_CHECKER, "node `{}` checker_id `{}` is banned by policy", node.impl_id, node.checker_id);
+        ensure_ls!(!any_revoked(&policy.revoked_impls, &[&node.impl_id], &[], &[node.artifact_blake3.as_deref()]), E_LINKSET_REVOKED_CERT, "node `{}` is revoked by policy", node.impl_id);
+        ensure_ls!(is_subset_str(&node.isa_required, &policy.isa_profile), E_LINKSET_ISA_UNSUPPORTED, "node `{}` requires ISA {:?} unsupported by profile {:?}", node.impl_id, node.isa_required, policy.isa_profile);
     }
     Ok(())
 }
 
-/// Enforce live C5 policy directly against every attested `VerifiedReceiptCore` (R20 P1 #1 + ISA,
-/// R21 P0-1 embedded child revocation):
-/// - Revocation checks stable verifier-derived digests (`derived_impl_id`, `impl_cert_blake3`,
-///   `artifact_blake3`, `code_blake3`, `ssa_blake3`) in addition to `impl_id`, so renaming
-///   `node.impl_id` CANNOT bypass revocation!
-/// - Revocation also checks EVERY embedded child callee in `embedded_callees` (`fn_name`,
-///   `code_blake3`, `text_blake3`, `ssa_blake3`, `contract_blake3`) against `policy.revoked_impls`.
-/// - Enforces `allowed_tiers`, `banned_checkers`, and complete `proved_isa_required` (including
-///   OS XCR0 state requirements) against `policy.isa_profile`.
+/// Enforce live C5 policy directly against every attested `VerifiedReceiptCore` (R20 P1 #1 + R21 P0-1).
 fn check_policy_verified_cores(
     cores: &[&VerifiedReceiptCore],
     policy: &AdmitPolicy,
@@ -3964,141 +2222,53 @@ fn check_policy_verified_cores(
     let profile_set: BTreeSet<String> = policy.isa_profile.iter().cloned().collect();
     for core in cores {
         let VerifiedReceiptCore {
-            impl_id,
-            derived_impl_id,
-            contract_id: _,
-            abi_id: _,
-            target_fabric: _,
-            artifact_blake3,
-            code_blake3,
-            verified_artifact_bytes: _,
-            ssa_blake3,
-            canonical_callee_ssa_blake3,
-            behavioral_contract_blake3,
-            stmt_blake3: _,
-            semantics_blake3: _,
-            impl_cert_blake3,
-            receipt_envelope_blake3: _,
-            receipt_schema: _,
-            receipt_blake3: _,
-            checker_id,
-            tier,
-            verified: _,
-            independent_kernel_recheck: _,
-            v2_release_receipt_validated: _,
-            trust_model: _,
-            proved_stack_bound: _,
-            proved_step_bound: _,
-            proved_caller_step_bound: _,
-            bounded_step_bound: _,
-            proof_scope: _,
-            receipt_proved_isa_required: _,
-            proved_isa_required,
-            clobbers: _,
-            embedded_callees,
-            verified_call_sites,
-            origin: _,
+            impl_id, derived_impl_id, contract_id: _, abi_id: _, target_fabric: _,
+            artifact_blake3, code_blake3, verified_artifact_bytes: _, ssa_blake3,
+            canonical_callee_ssa_blake3, behavioral_contract_blake3, stmt_blake3: _,
+            semantics_blake3: _, impl_cert_blake3, receipt_envelope_blake3: _,
+            receipt_schema: _, receipt_blake3: _, checker_id, tier, verified: _,
+            independent_kernel_recheck: _, v2_release_receipt_validated: _, trust_model: _,
+            proved_stack_bound: _, proved_step_bound: _, proved_caller_step_bound: _,
+            bounded_step_bound: _, proof_scope: _, receipt_proved_isa_required: _,
+            proved_isa_required, clobbers: _, embedded_callees, verified_call_sites, origin: _,
         } = core;
 
-        if !policy.allowed_tiers.iter().any(|t| t == tier) {
-            return Err(LinksetError::new(
-                E_LINKSET_TIER_DISALLOWED,
-                format!(
-                    "node `{impl_id}` attested tier {tier:?} not in policy.allowed_tiers {:?}",
-                    policy.allowed_tiers
-                ),
-            ));
-        }
-        if policy.banned_checkers.iter().any(|c| c == checker_id) {
-            return Err(LinksetError::new(
-                E_LINKSET_BANNED_CHECKER,
-                format!("node `{impl_id}` attested checker_id `{checker_id}` is banned by policy"),
-            ));
-        }
-        if is_revoked_identifier(&policy.revoked_impls, impl_id, false)
-            || is_revoked_identifier(&policy.revoked_impls, derived_impl_id, true)
-            || is_revoked_identifier(&policy.revoked_impls, impl_cert_blake3, true)
-            || is_revoked_identifier(&policy.revoked_impls, artifact_blake3, true)
-            || is_revoked_identifier(&policy.revoked_impls, code_blake3, true)
-            || is_revoked_identifier(&policy.revoked_impls, ssa_blake3, true)
-            || canonical_callee_ssa_blake3
-                .as_deref()
-                .is_some_and(|s| is_revoked_identifier(&policy.revoked_impls, s, true))
-            || behavioral_contract_blake3
-                .as_deref()
-                .is_some_and(|c| is_revoked_identifier(&policy.revoked_impls, c, true))
-        {
-            return Err(LinksetError::new(
-                E_LINKSET_REVOKED_CERT,
-                format!(
-                    "node `{impl_id}` is revoked by policy (derived_impl_id=`{derived_impl_id}`, impl_cert_blake3=`{impl_cert_blake3}`, artifact_blake3=`{artifact_blake3}`)"
-                ),
-            ));
-        }
-        // R21 P0-1: Revocation MUST apply across ALL embedded children in `embedded_callees`!
+        ensure_ls!(policy.allowed_tiers.iter().any(|t| t == tier), E_LINKSET_TIER_DISALLOWED, "node `{impl_id}` attested tier {tier:?} not in policy.allowed_tiers {:?}", policy.allowed_tiers);
+        ensure_ls!(!policy.banned_checkers.iter().any(|c| c == checker_id), E_LINKSET_BANNED_CHECKER, "node `{impl_id}` attested checker_id `{checker_id}` is banned by policy");
+        ensure_ls!(
+            !any_revoked(
+                &policy.revoked_impls,
+                &[impl_id],
+                &[derived_impl_id, impl_cert_blake3, artifact_blake3, code_blake3, ssa_blake3],
+                &[canonical_callee_ssa_blake3.as_deref(), behavioral_contract_blake3.as_deref()],
+            ),
+            E_LINKSET_REVOKED_CERT,
+            "node `{impl_id}` is revoked by policy (derived_impl_id=`{derived_impl_id}`, impl_cert_blake3=`{impl_cert_blake3}`, artifact_blake3=`{artifact_blake3}`)"
+        );
         for emb in embedded_callees {
             let VerifiedEmbeddedCallee {
-                fn_name,
-                code_blake3: emb_code_blake3,
-                text_blake3: emb_text_blake3,
-                ssa_blake3: emb_ssa_blake3,
-                contract_blake3: emb_contract_blake3,
-                text_offset: _,
-                text_size_bytes: _,
-                body_subranges: _,
+                fn_name, code_blake3: emb_code, text_blake3: emb_text, ssa_blake3: emb_ssa,
+                contract_blake3: emb_contract, text_offset: _, text_size_bytes: _, body_subranges: _,
             } = emb;
-            let contract_revoked = emb_contract_blake3
-                .as_deref()
-                .is_some_and(|c| is_revoked_identifier(&policy.revoked_impls, c, true));
-            if is_revoked_identifier(&policy.revoked_impls, fn_name, false)
-                || is_revoked_identifier(&policy.revoked_impls, emb_code_blake3, true)
-                || is_revoked_identifier(&policy.revoked_impls, emb_text_blake3, true)
-                || is_revoked_identifier(&policy.revoked_impls, emb_ssa_blake3, true)
-                || contract_revoked
-            {
-                return Err(LinksetError::new(
-                    E_LINKSET_REVOKED_CERT,
-                    format!(
-                        "node `{impl_id}` embeds revoked callee `{fn_name}` (code_blake3=`{emb_code_blake3}`, ssa_blake3=`{emb_ssa_blake3}`, contract_blake3={emb_contract_blake3:?})"
-                    ),
-                ));
-            }
+            ensure_ls!(
+                !any_revoked(&policy.revoked_impls, &[fn_name], &[emb_code, emb_text, emb_ssa], &[emb_contract.as_deref()]),
+                E_LINKSET_REVOKED_CERT,
+                "node `{impl_id}` embeds revoked callee `{fn_name}` (code_blake3=`{emb_code}`, ssa_blake3=`{emb_ssa}`, contract_blake3={emb_contract:?})"
+            );
         }
-        // R23 P1 #1: Revocation MUST also apply across ALL verified call sites in `verified_call_sites`!
         for site in verified_call_sites {
             let VerifiedCallSiteInfo {
-                site_id,
-                callee_index: _,
-                callee_fn,
-                callee_code_blake3,
-                callee_ssa_blake3,
-                callee_contract_blake3,
+                site_id, callee_index: _, callee_fn, callee_code_blake3, callee_ssa_blake3, callee_contract_blake3,
             } = site;
-            let contract_revoked = callee_contract_blake3
-                .as_deref()
-                .is_some_and(|c| is_revoked_identifier(&policy.revoked_impls, c, true));
-            if is_revoked_identifier(&policy.revoked_impls, callee_fn, false)
-                || is_revoked_identifier(&policy.revoked_impls, callee_code_blake3, true)
-                || is_revoked_identifier(&policy.revoked_impls, callee_ssa_blake3, true)
-                || contract_revoked
-            {
-                return Err(LinksetError::new(
-                    E_LINKSET_REVOKED_CERT,
-                    format!(
-                        "node `{impl_id}` call site `{site_id}` invokes revoked callee `{callee_fn}` (code_blake3=`{callee_code_blake3}`, ssa_blake3=`{callee_ssa_blake3}`, contract_blake3={callee_contract_blake3:?})"
-                    ),
-                ));
-            }
+            ensure_ls!(
+                !any_revoked(&policy.revoked_impls, &[callee_fn], &[callee_code_blake3, callee_ssa_blake3], &[callee_contract_blake3.as_deref()]),
+                E_LINKSET_REVOKED_CERT,
+                "node `{impl_id}` call site `{site_id}` invokes revoked callee `{callee_fn}` (code_blake3=`{callee_code_blake3}`, ssa_blake3=`{callee_ssa_blake3}`, contract_blake3={callee_contract_blake3:?})"
+            );
         }
         if !proved_isa_required.is_subset(&profile_set) {
             let missing: Vec<&String> = proved_isa_required.difference(&profile_set).collect();
-            return Err(LinksetError::new(
-                E_LINKSET_ISA_UNPROVED_OR_MISMATCH,
-                format!(
-                    "node `{impl_id}` proved receipt ISA requirement(s) {missing:?} unsupported by policy isa_profile {:?}",
-                    policy.isa_profile
-                ),
-            ));
+            bail_ls!(E_LINKSET_ISA_UNPROVED_OR_MISMATCH, "node `{impl_id}` proved receipt ISA requirement(s) {missing:?} unsupported by policy isa_profile {:?}", policy.isa_profile);
         }
     }
     Ok(())
@@ -4263,51 +2433,38 @@ pub struct ParsedCallSwSite {
 }
 
 impl ParsedCallSwSite {
-    /// Extract all legacy v1 `CallSW` / `Call` sites directly from a parsed
-    /// [`StoreWorldSsaProgram`] in exact left-to-right emission order, resolving `callee_impl_id`
-    /// from `callee_name_to_impl_id`.
+    /// Extract all legacy v1 `CallSW` / `Call` sites from a parsed [`StoreWorldSsaProgram`].
     pub fn extract_from_store_world_ast(
         prog: &StoreWorldSsaProgram,
         callee_name_to_impl_id: &BTreeMap<String, String>,
     ) -> Result<Vec<Self>, LinksetError> {
         let mut out = Vec::new();
         let mut next_site_id = 0u64;
-        walk_sw_stmt_call_sites(
-            prog.body(),
-            prog,
-            callee_name_to_impl_id,
-            &mut next_site_id,
-            &mut out,
+        walk_sw_stmt_call_sites_unified(
+            prog.body(), prog, &SwCallSiteWalkMode::V1 { callee_name_to_impl_id }, &mut next_site_id, &mut out,
         )?;
         Ok(out)
     }
 
-    /// Extract all v2 portable `SwImportId` `CallSW` (and optional builtin `Call`) sites directly
-    /// from a parsed [`StoreWorldSsaProgram`] in exact left-to-right emission order, authenticating
-    /// every `SwImportId` selector strictly against `import_catalog` and mapping each `SwImportId`
-    /// to its target `impl_id` fail-closed.
+    /// Extract all v2 portable `SwImportId` `CallSW` (and optional builtin `Call`) sites from a
+    /// parsed [`StoreWorldSsaProgram`], authenticating every selector against `import_catalog`.
     pub fn extract_from_store_world_ast_v2(
         prog: &StoreWorldSsaProgram,
         import_catalog: &ExactImportCatalog,
         import_id_to_impl_id: &BTreeMap<SwImportId, String>,
         builtin_name_to_impl_id: &BTreeMap<String, String>,
     ) -> Result<Vec<Self>, LinksetError> {
-        if !prog.sw_callees().is_empty() {
-            return Err(LinksetError::new(
-                E_GRAPH_THREE_WAY_SITE_MISMATCH,
-                "v2 SwImportId call-site extraction forbids legacy v1 raw_text_blake3 sw_callees",
-            ));
-        }
+        ensure_ls!(
+            prog.sw_callees().is_empty(),
+            E_GRAPH_THREE_WAY_SITE_MISMATCH,
+            "v2 SwImportId call-site extraction forbids legacy v1 raw_text_blake3 sw_callees"
+        );
         let mut out = Vec::new();
         let mut next_site_id = 0u64;
-        walk_sw_stmt_call_sites_v2(
-            prog.body(),
-            prog,
-            import_catalog,
-            import_id_to_impl_id,
-            builtin_name_to_impl_id,
-            &mut next_site_id,
-            &mut out,
+        walk_sw_stmt_call_sites_unified(
+            prog.body(), prog,
+            &SwCallSiteWalkMode::V2 { import_catalog, import_id_to_impl_id, builtin_name_to_impl_id },
+            &mut next_site_id, &mut out,
         )?;
         Ok(out)
     }
@@ -4319,9 +2476,20 @@ enum SwCallSiteWalkMode<'a> {
         import_id_to_impl_id: &'a BTreeMap<SwImportId, String>,
         builtin_name_to_impl_id: &'a BTreeMap<String, String>,
     },
-    V1 {
-        callee_name_to_impl_id: &'a BTreeMap<String, String>,
-    },
+    V1 { callee_name_to_impl_id: &'a BTreeMap<String, String> },
+}
+
+fn push_parsed_call_site(
+    next_site_id: &mut u64,
+    out: &mut Vec<ParsedCallSwSite>,
+    callee_impl_id: String,
+    selector: ParsedCallSelector,
+) -> Result<(), LinksetError> {
+    let site_id = *next_site_id;
+    *next_site_id = next_site_id.checked_add(1)
+        .ok_or_else(|| ls_err(E_GRAPH_THREE_WAY_SITE_MISMATCH, "site_id overflow"))?;
+    out.push(ParsedCallSwSite { site_id, callee_impl_id, selector });
+    Ok(())
 }
 
 fn walk_sw_stmt_call_sites_unified(
@@ -4342,118 +2510,41 @@ fn walk_sw_stmt_call_sites_unified(
         | StoreWorldStmt::StoreBE { rc: _, width: _, base: _, idx: _, val: _ } => Ok(()),
         StoreWorldStmt::Call { dst: _, callee_idx, callee_hash, args: _ } => {
             let (entry, name_map) = match mode {
-                SwCallSiteWalkMode::V2 { builtin_name_to_impl_id, .. } => (
-                    prog.callees()
-                        .iter()
-                        .find(|c| c.callee_idx == *callee_idx)
-                        .ok_or_else(|| {
-                            LinksetError::new(
-                                E_GRAPH_THREE_WAY_SITE_MISMATCH,
-                                format!("StoreWorld AST Call references unknown callee_idx {callee_idx}"),
-                            )
-                        })?,
+                SwCallSiteWalkMode::V2 { import_catalog: _, import_id_to_impl_id: _, builtin_name_to_impl_id } => (
+                    prog.callees().iter().find(|c| c.callee_idx == *callee_idx)
+                        .ok_or_else(|| ls_err(E_GRAPH_THREE_WAY_SITE_MISMATCH, format!("StoreWorld AST Call references unknown callee_idx {callee_idx}")))?,
                     *builtin_name_to_impl_id,
                 ),
                 SwCallSiteWalkMode::V1 { callee_name_to_impl_id } => (
-                    prog.callees().get(*callee_idx).ok_or_else(|| {
-                        LinksetError::new(
-                            E_GRAPH_THREE_WAY_SITE_MISMATCH,
-                            format!("StoreWorld AST Call references out-of-range callee_idx {callee_idx}"),
-                        )
-                    })?,
+                    prog.callees().get(*callee_idx)
+                        .ok_or_else(|| ls_err(E_GRAPH_THREE_WAY_SITE_MISMATCH, format!("StoreWorld AST Call references out-of-range callee_idx {callee_idx}")))?,
                     *callee_name_to_impl_id,
                 ),
             };
-            let impl_id = name_map
-                .get(&entry.canonical_name)
-                .cloned()
-                .unwrap_or_else(|| entry.canonical_name.clone());
-            let site_id = *next_site_id;
-            *next_site_id = next_site_id.checked_add(1).ok_or_else(|| {
-                LinksetError::new(E_GRAPH_THREE_WAY_SITE_MISMATCH, "site_id overflow")
-            })?;
-            out.push(ParsedCallSwSite {
-                site_id,
-                callee_impl_id: impl_id,
-                selector: ParsedCallSelector::RawArtifactBlake3(callee_hash.as_str().to_string()),
-            });
-            Ok(())
+            let impl_id = name_map.get(&entry.canonical_name).cloned().unwrap_or_else(|| entry.canonical_name.clone());
+            push_parsed_call_site(next_site_id, out, impl_id, ParsedCallSelector::RawArtifactBlake3(callee_hash.as_str().to_string()))
         }
         StoreWorldStmt::CallSW { dst: _, callee_idx, callee_hash, args: _ } => {
             let (impl_id, selector) = match mode {
-                SwCallSiteWalkMode::V2 {
-                    import_catalog,
-                    import_id_to_impl_id,
-                    builtin_name_to_impl_id: _,
-                } => {
-                    let imp = prog
-                        .sw_imports()
-                        .iter()
-                        .find(|i| i.callee_idx == *callee_idx)
-                        .ok_or_else(|| {
-                            LinksetError::new(
-                                E_GRAPH_THREE_WAY_SITE_MISMATCH,
-                                format!(
-                                    "StoreWorld v2 AST CallSW references unknown sw_imports callee_idx {callee_idx}"
-                                ),
-                            )
-                        })?;
-                    if imp.import_id_hex != *callee_hash {
-                        return Err(LinksetError::new(
-                            E_GRAPH_THREE_WAY_SITE_MISMATCH,
-                            format!(
-                                "StoreWorld v2 CallSW callee_hash `{callee_hash}` disagrees with sw_imports[{callee_idx}] `{}`",
-                                imp.import_id_hex
-                            ),
-                        ));
-                    }
-                    let cat_entry = import_catalog.resolve_selector(callee_hash.as_str()).map_err(|e| {
-                        LinksetError::new(
-                            E_GRAPH_THREE_WAY_SITE_MISMATCH,
-                            format!("failed resolving portable SwImportId `{callee_hash}`: {e}"),
-                        )
-                    })?;
+                SwCallSiteWalkMode::V2 { import_catalog, import_id_to_impl_id, builtin_name_to_impl_id: _ } => {
+                    let imp = prog.sw_imports().iter().find(|i| i.callee_idx == *callee_idx)
+                        .ok_or_else(|| ls_err(E_GRAPH_THREE_WAY_SITE_MISMATCH, format!("StoreWorld v2 AST CallSW references unknown sw_imports callee_idx {callee_idx}")))?;
+                    ensure_ls!(imp.import_id_hex == *callee_hash, E_GRAPH_THREE_WAY_SITE_MISMATCH, "StoreWorld v2 CallSW callee_hash `{callee_hash}` disagrees with sw_imports[{callee_idx}] `{}`", imp.import_id_hex);
+                    let cat_entry = import_catalog.resolve_selector(callee_hash.as_str())
+                        .map_err(|e| ls_err(E_GRAPH_THREE_WAY_SITE_MISMATCH, format!("failed resolving portable SwImportId `{callee_hash}`: {e}")))?;
                     let import_id = cat_entry.import_id();
-                    let impl_id = import_id_to_impl_id.get(&import_id).cloned().ok_or_else(|| {
-                        LinksetError::new(
-                            E_GRAPH_THREE_WAY_SITE_MISMATCH,
-                            format!(
-                                "portable SwImportId `{import_id}` (`{}`) has no mapped impl_id in graph binding table",
-                                cat_entry.diagnostic_label()
-                            ),
-                        )
-                    })?;
+                    let impl_id = import_id_to_impl_id.get(&import_id).cloned()
+                        .ok_or_else(|| ls_err(E_GRAPH_THREE_WAY_SITE_MISMATCH, format!("portable SwImportId `{import_id}` (`{}`) has no mapped impl_id in graph binding table", cat_entry.diagnostic_label())))?;
                     (impl_id, ParsedCallSelector::PortableSwImport(import_id))
                 }
                 SwCallSiteWalkMode::V1 { callee_name_to_impl_id } => {
-                    let entry = prog.sw_callees().get(*callee_idx).ok_or_else(|| {
-                        LinksetError::new(
-                            E_GRAPH_THREE_WAY_SITE_MISMATCH,
-                            format!(
-                                "StoreWorld AST CallSW references out-of-range callee_idx {callee_idx}"
-                            ),
-                        )
-                    })?;
-                    let impl_id = callee_name_to_impl_id
-                        .get(&entry.canonical_name)
-                        .cloned()
-                        .unwrap_or_else(|| entry.canonical_name.clone());
-                    (
-                        impl_id,
-                        ParsedCallSelector::RawArtifactBlake3(callee_hash.as_str().to_string()),
-                    )
+                    let entry = prog.sw_callees().get(*callee_idx)
+                        .ok_or_else(|| ls_err(E_GRAPH_THREE_WAY_SITE_MISMATCH, format!("StoreWorld AST CallSW references out-of-range callee_idx {callee_idx}")))?;
+                    let impl_id = callee_name_to_impl_id.get(&entry.canonical_name).cloned().unwrap_or_else(|| entry.canonical_name.clone());
+                    (impl_id, ParsedCallSelector::RawArtifactBlake3(callee_hash.as_str().to_string()))
                 }
             };
-            let site_id = *next_site_id;
-            *next_site_id = next_site_id.checked_add(1).ok_or_else(|| {
-                LinksetError::new(E_GRAPH_THREE_WAY_SITE_MISMATCH, "site_id overflow")
-            })?;
-            out.push(ParsedCallSwSite {
-                site_id,
-                callee_impl_id: impl_id,
-                selector,
-            });
-            Ok(())
+            push_parsed_call_site(next_site_id, out, impl_id, selector)
         }
         StoreWorldStmt::IfNz { cond: _, then_body, else_body } => {
             walk_sw_stmt_call_sites_unified(then_body, prog, mode, next_site_id, out)?;
@@ -4467,46 +2558,6 @@ fn walk_sw_stmt_call_sites_unified(
             walk_sw_stmt_call_sites_unified(b, prog, mode, next_site_id, out)
         }
     }
-}
-
-fn walk_sw_stmt_call_sites_v2(
-    stmt: &StoreWorldStmt,
-    prog: &StoreWorldSsaProgram,
-    import_catalog: &ExactImportCatalog,
-    import_id_to_impl_id: &BTreeMap<SwImportId, String>,
-    builtin_name_to_impl_id: &BTreeMap<String, String>,
-    next_site_id: &mut u64,
-    out: &mut Vec<ParsedCallSwSite>,
-) -> Result<(), LinksetError> {
-    walk_sw_stmt_call_sites_unified(
-        stmt,
-        prog,
-        &SwCallSiteWalkMode::V2 {
-            import_catalog,
-            import_id_to_impl_id,
-            builtin_name_to_impl_id,
-        },
-        next_site_id,
-        out,
-    )
-}
-
-fn walk_sw_stmt_call_sites(
-    stmt: &StoreWorldStmt,
-    prog: &StoreWorldSsaProgram,
-    callee_name_to_impl_id: &BTreeMap<String, String>,
-    next_site_id: &mut u64,
-    out: &mut Vec<ParsedCallSwSite>,
-) -> Result<(), LinksetError> {
-    walk_sw_stmt_call_sites_unified(
-        stmt,
-        prog,
-        &SwCallSiteWalkMode::V1 {
-            callee_name_to_impl_id,
-        },
-        next_site_id,
-        out,
-    )
 }
 
 /// LoaderImage placement + parsed `call_sw` call sites for one node in a `LinksetManifest`.
@@ -4572,139 +2623,70 @@ pub struct CertifiedRootGraph {
     _sealed: (),
 }
 
+fn verify_cc_padding_gap(
+    linked_bytes: &[u8],
+    linked_start: u64,
+    gap_start: u64,
+    gap_end: u64,
+    impl_id: &str,
+    kind: &str,
+    pad_total: &mut u64,
+) -> Result<(), LinksetError> {
+    if gap_end <= gap_start { return Ok(()); }
+    let (gap_lo, gap_hi) = ((gap_start - linked_start) as usize, (gap_end - linked_start) as usize);
+    for (idx_in_gap, &b) in linked_bytes[gap_lo..gap_hi].iter().enumerate() {
+        ensure_ls!(
+            b == 0xCC,
+            E_GRAPH_IMAGE_BINDING_MISMATCH,
+            "non-0xCC {kind}byte 0x{b:02x} at 0x{:x} inside composite node `{impl_id}` {kind}gap [0x{gap_start:x}..0x{gap_end:x})",
+            gap_start + idx_in_gap as u64
+        );
+    }
+    *pad_total = pad_total.checked_add(gap_end - gap_start)
+        .ok_or_else(|| ls_err(E_GRAPH_IMAGE_BINDING_MISMATCH, "padding sum overflow"))?;
+    Ok(())
+}
+
+fn hash_str_nul(h: &mut blake3::Hasher, s: &str) {
+    h.update(s.as_bytes());
+    h.update(&[0u8]);
+}
+
+fn hash_rx_range(h: &mut blake3::Hasher, r: &RxRange) {
+    h.update(&r.vaddr().to_le_bytes());
+    h.update(&r.len().to_le_bytes());
+    h.update(&r.range_blake3());
+}
+
 impl CertifiedRootGraph {
-    pub fn image_blake3(&self) -> [u8; 32] {
-        self.image_blake3
-    }
-
-    pub fn image_generation(&self) -> u64 {
-        self.image_generation
-    }
-
-    pub fn linkset_blake3(&self) -> &str {
-        &self.linkset_blake3
-    }
-
-    pub fn policy_blake3(&self) -> &str {
-        &self.policy_blake3
-    }
-
-    pub fn root_idx(&self) -> usize {
-        self.root_idx
-    }
-
-    pub fn root_impl_id(&self) -> &str {
-        &self.root_impl_id
-    }
-
-    pub fn root_entry_vaddr(&self) -> u64 {
-        self.root_entry_vaddr
-    }
-
-    /// Full linked-image executable range of the certified root (alias for [`Self::root_linked_range`]).
-    pub fn root_rx_range(&self) -> &RxRange {
-        &self.root_rx_range
-    }
-
-    /// Full linked-image executable range of the certified root (`root_linked_range`, matching the
-    /// root attestation's `code_blake3` including embedded children and verified `0xCC` padding).
-    pub fn root_linked_range(&self) -> &RxRange {
-        &self.root_rx_range
-    }
-
-    /// Exact caller-only non-padding body range `[root_entry_vaddr, root_entry_vaddr + caller_code_len)`.
-    pub fn root_caller_body_range(&self) -> &RxRange {
-        &self.root_caller_body_range
-    }
-
-    /// Sorted pairwise-disjoint executable body ranges of all certified non-root child nodes.
-    pub fn nonroot_rx_ranges(&self) -> &[RxRange] {
-        &self.nonroot_rx_ranges
-    }
-
-    /// Exact consumer-derived **non-padding body union** components (`caller_body ∪ child_bodies`),
-    /// sorted by `(vaddr, len)` and pairwise disjoint, strictly excluding inter-function `0xCC`
-    /// alignment padding so `unverified_rx_bytes = total_exec_rx_bytes - proven_body_union_bytes`
-    /// never credits padding!
-    pub fn proven_body_ranges(&self) -> &[RxRange] {
-        &self.proven_body_ranges
-    }
-
-    /// Exact byte count of the non-padding body union (`caller_body ∪ child_bodies`).
-    pub fn proven_body_union_bytes(&self) -> u64 {
-        self.proven_body_union_bytes
-    }
-
-    /// Exact verified inter-function `0xCC` alignment padding bytes inside `root_linked_range`
-    /// that are excluded from [`Self::proven_body_union_bytes`].
-    pub fn root_padding_bytes(&self) -> u64 {
-        self.root_padding_bytes
-    }
-
-    pub fn node_count(&self) -> usize {
-        self.node_count
-    }
-
-    pub fn edge_count(&self) -> usize {
-        self.edge_count
-    }
-
-    pub fn verified_three_way_sites(&self) -> usize {
-        self.verified_three_way_sites
-    }
-
-    pub fn required_services_verified(&self) -> usize {
-        self.required_services_verified
-    }
-
-    pub fn root_peak_stack_bytes(&self) -> u64 {
-        self.root_peak_stack_bytes
-    }
-
-    pub fn distinct_rx_pages(&self) -> u64 {
-        self.distinct_rx_pages
-    }
-
-    pub fn total_rx_bytes(&self) -> u64 {
-        self.total_rx_bytes
-    }
-
-    pub fn total_arena_bytes(&self) -> u64 {
-        self.total_arena_bytes
-    }
-
-    /// True ONLY when this [`CertifiedRootGraph`] was minted via
-    /// [`Self::validate_with_import_catalog`] against a consumer-owned [`ExactImportCatalog`].
-    pub const fn is_import_catalog_verified(&self) -> bool {
-        self.import_catalog_verified
-    }
-
-    pub fn admit_receipt(&self) -> &AdmitReceipt {
-        &self.admit_receipt
-    }
-
-    pub fn graph_blake3(&self) -> [u8; 32] {
-        self.graph_blake3
-    }
+    pub fn image_blake3(&self) -> [u8; 32] { self.image_blake3 }
+    pub fn image_generation(&self) -> u64 { self.image_generation }
+    pub fn linkset_blake3(&self) -> &str { &self.linkset_blake3 }
+    pub fn policy_blake3(&self) -> &str { &self.policy_blake3 }
+    pub fn root_idx(&self) -> usize { self.root_idx }
+    pub fn root_impl_id(&self) -> &str { &self.root_impl_id }
+    pub fn root_entry_vaddr(&self) -> u64 { self.root_entry_vaddr }
+    pub fn root_rx_range(&self) -> &RxRange { &self.root_rx_range }
+    pub fn root_linked_range(&self) -> &RxRange { &self.root_rx_range }
+    pub fn root_caller_body_range(&self) -> &RxRange { &self.root_caller_body_range }
+    pub fn nonroot_rx_ranges(&self) -> &[RxRange] { &self.nonroot_rx_ranges }
+    pub fn proven_body_ranges(&self) -> &[RxRange] { &self.proven_body_ranges }
+    pub fn proven_body_union_bytes(&self) -> u64 { self.proven_body_union_bytes }
+    pub fn root_padding_bytes(&self) -> u64 { self.root_padding_bytes }
+    pub fn node_count(&self) -> usize { self.node_count }
+    pub fn edge_count(&self) -> usize { self.edge_count }
+    pub fn verified_three_way_sites(&self) -> usize { self.verified_three_way_sites }
+    pub fn required_services_verified(&self) -> usize { self.required_services_verified }
+    pub fn root_peak_stack_bytes(&self) -> u64 { self.root_peak_stack_bytes }
+    pub fn distinct_rx_pages(&self) -> u64 { self.distinct_rx_pages }
+    pub fn total_rx_bytes(&self) -> u64 { self.total_rx_bytes }
+    pub fn total_arena_bytes(&self) -> u64 { self.total_arena_bytes }
+    pub const fn is_import_catalog_verified(&self) -> bool { self.import_catalog_verified }
+    pub fn admit_receipt(&self) -> &AdmitReceipt { &self.admit_receipt }
+    pub fn graph_blake3(&self) -> [u8; 32] { self.graph_blake3 }
 
     /// Validate all release-graph invariants on `manifest` against immutable `image`, live
-    /// `receipts`, per-node image/AST `node_bindings`, and frozen `policy`:
-    ///
-    /// 1. Exactly ONE required root (`E_GRAPH_MISSING_OR_MULTIPLE_ROOTS`),
-    /// 2. Zero cycles (both explicit DFS and strict rank decrease, `E_GRAPH_CYCLE_DETECTED`),
-    /// 3. Every required service reachable from the root specifically through its required event
-    ///    edge (`E_GRAPH_DORMANT_OR_UNREACHABLE_SERVICE`),
-    /// 4. Zero disconnected/orphan nodes (`E_GRAPH_DISCONNECTED_NODE`),
-    /// 5. Exact three-way correspondence between parsed `call_sw` sites (supporting both legacy
-    ///    `RawArtifactBlake3` and portable `SwImportId` -> authenticated `SwImportEntry` ->
-    ///    attested child `NodeReceiptAttestation` -> exact placed ELF `RxRange`!), decoded ELF
-    ///    `call rel32` sites, and locked linkset edges (`E_GRAPH_THREE_WAY_SITE_MISMATCH`),
-    /// 6. Directional subsumption (`c_new ⊑ c_old`) + revocation checks on every child edge, plus
-    ///    full live receipt-backed `authorize_now_with_receipts` admission (`C1`–`C7` + `C5` +
-    ///    rank/site/state-token/resource bounds + bidirectional depgraph closure),
-    /// 7. Exact consumer-derived non-padding body union (`caller_body ∪ child_bodies`, verifying
-    ///    every inter-function gap byte inside composite linked ranges is strictly `0xCC` and
-    ///    excluding padding from `proven_body_union_bytes`).
+    /// `receipts`, per-node image/AST `node_bindings`, and frozen `policy`.
     pub fn validate(
         image: &LoaderImage<StaticPvh>,
         manifest: &LinksetManifest,
@@ -4725,14 +2707,7 @@ impl CertifiedRootGraph {
         node_bindings: &[RootGraphNodeBinding],
         import_catalog: &ExactImportCatalog,
     ) -> Result<Self, LinksetError> {
-        Self::validate_inner(
-            image,
-            manifest,
-            policy,
-            receipts,
-            node_bindings,
-            Some(import_catalog),
-        )
+        Self::validate_inner(image, manifest, policy, receipts, node_bindings, Some(import_catalog))
     }
 
     fn validate_inner(
@@ -4743,377 +2718,150 @@ impl CertifiedRootGraph {
         node_bindings: &[RootGraphNodeBinding],
         import_catalog: Option<&ExactImportCatalog>,
     ) -> Result<Self, LinksetError> {
-        // Exhaustive destructuring of RootGraphReleasePolicy (ZERO `..` wildcards!).
         let RootGraphReleasePolicy {
-            ref declared_root_impl_ids,
-            ref required_services,
-            ref admit_policy,
-            ref approved_subsumptions,
-            require_independent_kernel,
+            ref declared_root_impl_ids, ref required_services, ref admit_policy,
+            ref approved_subsumptions, require_independent_kernel,
         } = *policy;
 
         // 1. Exactly ONE required root (`E_GRAPH_MISSING_OR_MULTIPLE_ROOTS`).
-        if declared_root_impl_ids.len() != 1 {
-            return Err(LinksetError::new(
-                E_GRAPH_MISSING_OR_MULTIPLE_ROOTS,
-                format!(
-                    "release policy must declare exactly 1 root, got {}",
-                    declared_root_impl_ids.len()
-                ),
-            ));
-        }
+        ensure_ls!(declared_root_impl_ids.len() == 1, E_GRAPH_MISSING_OR_MULTIPLE_ROOTS, "release policy must declare exactly 1 root, got {}", declared_root_impl_ids.len());
         let expected_root_id = declared_root_impl_ids[0].trim();
-        if expected_root_id.is_empty() {
-            return Err(LinksetError::new(
-                E_GRAPH_MISSING_OR_MULTIPLE_ROOTS,
-                "declared root impl_id must be non-empty",
-            ));
-        }
-        if manifest.nodes.is_empty() || manifest.root_idx >= manifest.nodes.len() {
-            return Err(LinksetError::new(
-                E_GRAPH_MISSING_OR_MULTIPLE_ROOTS,
-                format!(
-                    "manifest root_idx {} invalid for {} node(s)",
-                    manifest.root_idx,
-                    manifest.nodes.len()
-                ),
-            ));
-        }
-        let matching_roots = manifest
-            .nodes
-            .iter()
-            .filter(|n| n.impl_id == expected_root_id)
-            .count();
-        if matching_roots != 1 || manifest.nodes[manifest.root_idx].impl_id != expected_root_id {
-            return Err(LinksetError::new(
-                E_GRAPH_MISSING_OR_MULTIPLE_ROOTS,
-                format!(
-                    "manifest must contain exactly one root `{expected_root_id}` at root_idx {} (found {matching_roots}, root_idx holds `{}`)",
-                    manifest.root_idx, manifest.nodes[manifest.root_idx].impl_id
-                ),
-            ));
-        }
+        ensure_ls!(!expected_root_id.is_empty(), E_GRAPH_MISSING_OR_MULTIPLE_ROOTS, "declared root impl_id must be non-empty");
+        ensure_ls!(!manifest.nodes.is_empty() && manifest.root_idx < manifest.nodes.len(), E_GRAPH_MISSING_OR_MULTIPLE_ROOTS, "manifest root_idx {} invalid for {} node(s)", manifest.root_idx, manifest.nodes.len());
+        let matching_roots = manifest.nodes.iter().filter(|n| n.impl_id == expected_root_id).count();
+        ensure_ls!(
+            matching_roots == 1 && manifest.nodes[manifest.root_idx].impl_id == expected_root_id,
+            E_GRAPH_MISSING_OR_MULTIPLE_ROOTS,
+            "manifest must contain exactly one root `{expected_root_id}` at root_idx {} (found {matching_roots}, root_idx holds `{}`)",
+            manifest.root_idx, manifest.nodes[manifest.root_idx].impl_id
+        );
 
-        // Build adjacency list & validate edge index bounds.
         let n = manifest.nodes.len();
         let mut adj: Vec<Vec<(u64, usize)>> = vec![Vec::new(); n];
         let mut idx_by_impl: BTreeMap<&str, usize> = BTreeMap::new();
         for (i, node) in manifest.nodes.iter().enumerate() {
-            if idx_by_impl.insert(node.impl_id.as_str(), i).is_some() {
-                return Err(LinksetError::new(
-                    E_LINKSET_UNSORTED_NODES,
-                    format!("duplicate node impl_id `{}` in manifest", node.impl_id),
-                ));
-            }
+            ensure_ls!(idx_by_impl.insert(node.impl_id.as_str(), i).is_none(), E_LINKSET_UNSORTED_NODES, "duplicate node impl_id `{}` in manifest", node.impl_id);
         }
         for edge in &manifest.edges {
-            if edge.caller_idx >= n || edge.callee_idx >= n {
-                return Err(LinksetError::new(
-                    E_LINKSET_DANGLING_EDGE,
-                    format!(
-                        "edge ({}, site={}) -> {} out of range for {n} nodes",
-                        edge.caller_idx, edge.site_id, edge.callee_idx
-                    ),
-                ));
-            }
+            ensure_ls!(edge.caller_idx < n && edge.callee_idx < n, E_LINKSET_DANGLING_EDGE, "edge ({}, site={}) -> {} out of range for {n} nodes", edge.caller_idx, edge.site_id, edge.callee_idx);
             adj[edge.caller_idx].push((edge.site_id, edge.callee_idx));
         }
 
-        // 2. Zero cycles: explicit 3-color DFS across ALL nodes + strict rank decrease (`E_GRAPH_CYCLE_DETECTED`).
-        let mut color = vec![0u8; n]; // 0 = white, 1 = gray, 2 = black
+        // 2. Zero cycles: explicit 3-color DFS + strict rank decrease (`E_GRAPH_CYCLE_DETECTED`).
+        let mut color = vec![0u8; n];
         for start in 0..n {
             if color[start] == 0 {
                 detect_cycle_dfs(start, &adj, &mut color, manifest)?;
             }
         }
         for edge in &manifest.edges {
-            let caller = &manifest.nodes[edge.caller_idx];
-            let callee = &manifest.nodes[edge.callee_idx];
-            if callee.rank >= caller.rank {
-                return Err(LinksetError::new(
-                    E_GRAPH_CYCLE_DETECTED,
-                    format!(
-                        "strict rank ordering violated on edge `{}` (rank {}) -> `{}` (rank {})",
-                        caller.impl_id, caller.rank, callee.impl_id, callee.rank
-                    ),
-                ));
-            }
+            let (caller, callee) = (&manifest.nodes[edge.caller_idx], &manifest.nodes[edge.callee_idx]);
+            ensure_ls!(callee.rank < caller.rank, E_GRAPH_CYCLE_DETECTED, "strict rank ordering violated on edge `{}` (rank {}) -> `{}` (rank {})", caller.impl_id, caller.rank, callee.impl_id, callee.rank);
         }
 
-        // 3. Every required service MUST exist AND be reachable from the single root specifically
-        //    through its declared `root_event_site_id` (`E_GRAPH_DORMANT_OR_UNREACHABLE_SERVICE`).
+        // 3. Required services reachable specifically via `root_event_site_id`.
         let mut required_service_indices: BTreeSet<usize> = BTreeSet::new();
         for req in required_services {
             let RequiredServiceEdge {
-                ref service_name,
-                ref required_event_id,
-                root_event_site_id,
-                ref service_impl_id,
-                ref expected_contract_id,
+                ref service_name, ref required_event_id, root_event_site_id,
+                ref service_impl_id, ref expected_contract_id,
             } = *req;
-            if service_name.trim().is_empty()
-                || required_event_id.trim().is_empty()
-                || service_impl_id.trim().is_empty()
-                || expected_contract_id.trim().is_empty()
-            {
-                return Err(LinksetError::new(
-                    E_GRAPH_POLICY_INVALID,
-                    "RequiredServiceEdge fields must all be non-empty",
-                ));
-            }
+            ensure_ls!(
+                !service_name.trim().is_empty() && !required_event_id.trim().is_empty()
+                    && !service_impl_id.trim().is_empty() && !expected_contract_id.trim().is_empty(),
+                E_GRAPH_POLICY_INVALID,
+                "RequiredServiceEdge fields must all be non-empty"
+            );
             let Some(&svc_idx) = idx_by_impl.get(service_impl_id.as_str()) else {
-                return Err(LinksetError::new(
-                    E_GRAPH_DORMANT_OR_UNREACHABLE_SERVICE,
-                    format!(
-                        "required service `{service_name}` (`{service_impl_id}`) for event `{required_event_id}` is missing from linkset"
-                    ),
-                ));
+                bail_ls!(E_GRAPH_DORMANT_OR_UNREACHABLE_SERVICE, "required service `{service_name}` (`{service_impl_id}`) for event `{required_event_id}` is missing from linkset");
             };
             required_service_indices.insert(svc_idx);
 
             let svc_node = &manifest.nodes[svc_idx];
             if svc_node.contract_id != *expected_contract_id {
-                let mut found_valid_sub = false;
-                let mut found_revoked_sub = false;
+                let (mut found_valid, mut found_revoked) = (false, false);
                 for (sub_h, (c_new, c_old)) in approved_subsumptions {
                     if c_new == &svc_node.contract_id && c_old == expected_contract_id {
                         if is_revoked_identifier(&admit_policy.revoked_impls, sub_h, true) {
-                            found_revoked_sub = true;
+                            found_revoked = true;
                         } else {
-                            found_valid_sub = true;
+                            found_valid = true;
                         }
                     }
                 }
-                if !found_valid_sub {
-                    if found_revoked_sub {
-                        return Err(LinksetError::new(
-                            E_LINKSET_REVOKED_CERT,
-                            format!(
-                                "required service `{service_name}` (`{service_impl_id}`) directional subsumption proof is revoked by policy"
-                            ),
-                        ));
-                    }
-                    return Err(LinksetError::new(
-                        E_GRAPH_SUBSUMPTION_OR_REVOCATION_FAILED,
-                        format!(
-                            "required service `{service_name}` (`{service_impl_id}`) contract `{}` does not match or refine policy expected_contract_id `{expected_contract_id}`",
-                            svc_node.contract_id
-                        ),
-                    ));
+                if !found_valid {
+                    ensure_ls!(!found_revoked, E_LINKSET_REVOKED_CERT, "required service `{service_name}` (`{service_impl_id}`) directional subsumption proof is revoked by policy");
+                    bail_ls!(E_GRAPH_SUBSUMPTION_OR_REVOCATION_FAILED, "required service `{service_name}` (`{service_impl_id}`) contract `{}` does not match or refine policy expected_contract_id `{expected_contract_id}`", svc_node.contract_id);
                 }
             }
 
-            // Locate the root's exact outgoing event edge `root_event_site_id`.
-            let Some(&(_, first_hop)) = adj[manifest.root_idx]
-                .iter()
-                .find(|&&(sid, _)| sid == root_event_site_id)
-            else {
-                return Err(LinksetError::new(
-                    E_GRAPH_DORMANT_OR_UNREACHABLE_SERVICE,
-                    format!(
-                        "required service `{service_name}` (`{service_impl_id}`) has no root event edge at site_id {root_event_site_id} for event `{required_event_id}`"
-                    ),
-                ));
+            let Some(&(_, first_hop)) = adj[manifest.root_idx].iter().find(|&&(sid, _)| sid == root_event_site_id) else {
+                bail_ls!(E_GRAPH_DORMANT_OR_UNREACHABLE_SERVICE, "required service `{service_name}` (`{service_impl_id}`) has no root event edge at site_id {root_event_site_id} for event `{required_event_id}`");
             };
-
-            // BFS from `first_hop` to prove `svc_idx` is reachable specifically via `root_event_site_id`.
-            let mut seen_from_event = vec![false; n];
-            let mut q = VecDeque::new();
-            seen_from_event[first_hop] = true;
-            q.push_back(first_hop);
-            while let Some(u) = q.pop_front() {
-                if u == svc_idx {
-                    break;
-                }
-                for &(_, v) in &adj[u] {
-                    if !seen_from_event[v] {
-                        seen_from_event[v] = true;
-                        q.push_back(v);
-                    }
-                }
-            }
-            if !seen_from_event[svc_idx] {
-                return Err(LinksetError::new(
-                    E_GRAPH_DORMANT_OR_UNREACHABLE_SERVICE,
-                    format!(
-                        "required service `{service_name}` (`{service_impl_id}`) is dormant/unreachable through root event `{required_event_id}` (site_id {root_event_site_id})"
-                    ),
-                ));
-            }
+            let seen_from_event = bfs_reachable(n, first_hop, Some(svc_idx), |u| adj[u].iter().map(|&(_, v)| v));
+            ensure_ls!(seen_from_event[svc_idx], E_GRAPH_DORMANT_OR_UNREACHABLE_SERVICE, "required service `{service_name}` (`{service_impl_id}`) is dormant/unreachable through root event `{required_event_id}` (site_id {root_event_site_id})");
         }
 
         // 4. Zero disconnected / orphan nodes (`E_GRAPH_DISCONNECTED_NODE`).
-        let mut reachable = vec![false; n];
-        let mut q = VecDeque::new();
-        reachable[manifest.root_idx] = true;
-        q.push_back(manifest.root_idx);
-        while let Some(u) = q.pop_front() {
-            for &(_, v) in &adj[u] {
-                if !reachable[v] {
-                    reachable[v] = true;
-                    q.push_back(v);
-                }
-            }
-        }
+        let reachable = bfs_reachable(n, manifest.root_idx, None, |u| adj[u].iter().map(|&(_, v)| v));
         for (i, &is_reached) in reachable.iter().enumerate() {
             if !is_reached {
                 let node_id = &manifest.nodes[i].impl_id;
-                if required_service_indices.contains(&i) {
-                    return Err(LinksetError::new(
-                        E_GRAPH_DORMANT_OR_UNREACHABLE_SERVICE,
-                        format!("required service node `{node_id}` is unreachable from root"),
-                    ));
-                }
-                return Err(LinksetError::new(
-                    E_GRAPH_DISCONNECTED_NODE,
-                    format!(
-                        "orphan/disconnected node[{i}] (`{node_id}`) is unreachable from root `{expected_root_id}`"
-                    ),
-                ));
+                ensure_ls!(!required_service_indices.contains(&i), E_GRAPH_DORMANT_OR_UNREACHABLE_SERVICE, "required service node `{node_id}` is unreachable from root");
+                bail_ls!(E_GRAPH_DISCONNECTED_NODE, "orphan/disconnected node[{i}] (`{node_id}`) is unreachable from root `{expected_root_id}`");
             }
         }
 
-        // 5. Bind EVERY manifest node 1-to-1 to a verified RxRange inside this exact LoaderImage
-        //    (zero detached bytes!) and verify EXACT three-way correspondence between:
-        //    (a) parsed `call_sw` sites, (b) decoded ELF `call rel32` sites, (c) locked linkset edges!
-        if node_bindings.len() != n {
-            return Err(LinksetError::new(
-                E_GRAPH_IMAGE_BINDING_MISMATCH,
-                format!(
-                    "expected {} node bindings matching manifest.nodes, got {}",
-                    n,
-                    node_bindings.len()
-                ),
-            ));
-        }
+        // 5. Bind EVERY manifest node 1-to-1 to a verified RxRange inside this exact LoaderImage.
+        ensure_ls!(node_bindings.len() == n, E_GRAPH_IMAGE_BINDING_MISMATCH, "expected {} node bindings matching manifest.nodes, got {}", n, node_bindings.len());
         let mut binding_by_impl: BTreeMap<&str, &RootGraphNodeBinding> = BTreeMap::new();
         for b in node_bindings {
             let RootGraphNodeBinding {
-                ref impl_id,
-                ref sw_import_entry,
-                rx_range,
-                entry_vaddr,
-                caller_code_len,
-                parsed_call_sw_sites: _,
+                ref impl_id, ref sw_import_entry, rx_range, entry_vaddr, caller_code_len, parsed_call_sw_sites: _,
             } = *b;
             if let (Some(catalog), Some(entry)) = (import_catalog, sw_import_entry.as_ref()) {
-                let resolved = catalog.resolve_exact(&entry.import_id()).map_err(|e| {
-                    LinksetError::new(
-                        E_GRAPH_THREE_WAY_SITE_MISMATCH,
-                        format!(
-                            "node `{impl_id}` sw_import_entry `{}` not in supplied ExactImportCatalog: {e}",
-                            entry.import_id()
-                        ),
-                    )
-                })?;
-                if resolved != entry {
-                    return Err(LinksetError::new(
-                        E_GRAPH_THREE_WAY_SITE_MISMATCH,
-                        format!(
-                            "node `{impl_id}` sw_import_entry `{}` disagrees with ExactImportCatalog entry",
-                            entry.import_id()
-                        ),
-                    ));
-                }
+                let resolved = catalog.resolve_exact(&entry.import_id())
+                    .map_err(|e| ls_err(E_GRAPH_THREE_WAY_SITE_MISMATCH, format!("node `{impl_id}` sw_import_entry `{}` not in supplied ExactImportCatalog: {e}", entry.import_id())))?;
+                ensure_ls!(resolved == entry, E_GRAPH_THREE_WAY_SITE_MISMATCH, "node `{impl_id}` sw_import_entry `{}` disagrees with ExactImportCatalog entry", entry.import_id());
             }
-            if !idx_by_impl.contains_key(impl_id.as_str()) {
-                return Err(LinksetError::new(
-                    E_GRAPH_IMAGE_BINDING_MISMATCH,
-                    format!("node binding supplied for unknown impl_id `{impl_id}`"),
-                ));
-            }
-            if binding_by_impl.insert(impl_id.as_str(), b).is_some() {
-                return Err(LinksetError::new(
-                    E_GRAPH_IMAGE_BINDING_MISMATCH,
-                    format!("duplicate node binding for `{impl_id}`"),
-                ));
-            }
-            if rx_range.image_blake3() != image.image_blake3()
-                || rx_range.image_generation() != image.image_generation()
-            {
-                return Err(LinksetError::new(
-                    E_GRAPH_IMAGE_BINDING_MISMATCH,
-                    format!(
-                        "node `{impl_id}` RxRange is detached from the supplied LoaderImage<StaticPvh>"
-                    ),
-                ));
-            }
-            if entry_vaddr != rx_range.vaddr() {
-                return Err(LinksetError::new(
-                    E_GRAPH_IMAGE_BINDING_MISMATCH,
-                    format!(
-                        "node `{impl_id}` entry_vaddr 0x{entry_vaddr:x} != rx_range.vaddr 0x{:x}",
-                        rx_range.vaddr()
-                    ),
-                ));
-            }
+            ensure_ls!(idx_by_impl.contains_key(impl_id.as_str()), E_GRAPH_IMAGE_BINDING_MISMATCH, "node binding supplied for unknown impl_id `{impl_id}`");
+            ensure_ls!(binding_by_impl.insert(impl_id.as_str(), b).is_none(), E_GRAPH_IMAGE_BINDING_MISMATCH, "duplicate node binding for `{impl_id}`");
+            ensure_ls!(
+                rx_range.image_blake3() == image.image_blake3() && rx_range.image_generation() == image.image_generation(),
+                E_GRAPH_IMAGE_BINDING_MISMATCH,
+                "node `{impl_id}` RxRange is detached from the supplied LoaderImage<StaticPvh>"
+            );
+            ensure_ls!(entry_vaddr == rx_range.vaddr(), E_GRAPH_IMAGE_BINDING_MISMATCH, "node `{impl_id}` entry_vaddr 0x{entry_vaddr:x} != rx_range.vaddr 0x{:x}", rx_range.vaddr());
             if let Some(clen) = caller_code_len {
-                if clen == 0 || clen > rx_range.len() {
-                    return Err(LinksetError::new(
-                        E_GRAPH_IMAGE_BINDING_MISMATCH,
-                        format!(
-                            "node `{impl_id}` caller_code_len {clen} invalid for rx_range len {}",
-                            rx_range.len()
-                        ),
-                    ));
-                }
+                ensure_ls!(clen > 0 && clen <= rx_range.len(), E_GRAPH_IMAGE_BINDING_MISMATCH, "node `{impl_id}` caller_code_len {clen} invalid for rx_range len {}", rx_range.len());
             }
         }
 
-        // Enforce pairwise disjoint own code ranges & unique entry_vaddr across ALL distinct nodes
-        // so two services can NEVER alias the same executable function body!
+        // Enforce pairwise disjoint own code ranges across ALL distinct nodes.
         let mut own_code_ranges: Vec<(&str, RxRange)> = Vec::with_capacity(n);
         for node in &manifest.nodes {
             let binding = binding_by_impl[node.impl_id.as_str()];
             let own_rx = match binding.caller_code_len {
-                Some(clen) => image.rx_range(binding.rx_range.vaddr(), clen).map_err(|e| {
-                    LinksetError::new(
-                        E_GRAPH_IMAGE_BINDING_MISMATCH,
-                        format!(
-                            "node `{}` caller prefix invalid in LoaderImage: {e}",
-                            node.impl_id
-                        ),
-                    )
-                })?,
+                Some(clen) => image.rx_range(binding.rx_range.vaddr(), clen)
+                    .map_err(|e| ls_err(E_GRAPH_IMAGE_BINDING_MISMATCH, format!("node `{}` caller prefix invalid in LoaderImage: {e}", node.impl_id)))?,
                 None => binding.rx_range,
             };
             for &(prev_id, prev_rx) in &own_code_ranges {
                 noble_pcc_core::interval_math::ensure_ranges_disjoint(
-                    prev_rx.vaddr(),
-                    prev_rx.len(),
-                    own_rx.vaddr(),
-                    own_rx.len(),
-                )
-                .map_err(|e| {
-                    LinksetError::new(
-                        E_GRAPH_IMAGE_BINDING_MISMATCH,
-                        format!(
-                            "node `{}` own executable range [0x{:x}..+0x{:x}) overlaps node `{prev_id}` [0x{:x}..+0x{:x}): {e:?}",
-                            node.impl_id,
-                            own_rx.vaddr(),
-                            own_rx.len(),
-                            prev_rx.vaddr(),
-                            prev_rx.len()
-                        ),
-                    )
-                })?;
+                    prev_rx.vaddr(), prev_rx.len(), own_rx.vaddr(), own_rx.len(),
+                ).map_err(|e| ls_err(
+                    E_GRAPH_IMAGE_BINDING_MISMATCH,
+                    format!("node `{}` own executable range [0x{:x}..+0x{:x}) overlaps node `{prev_id}` [0x{:x}..+0x{:x}): {e:?}", node.impl_id, own_rx.vaddr(), own_rx.len(), prev_rx.vaddr(), prev_rx.len()),
+                ))?;
             }
             own_code_ranges.push((node.impl_id.as_str(), own_rx));
         }
 
-        // Index live attestations early so portable `SwImportId` edges resolve strictly through:
-        // `SwImportId -> authenticated SwImportEntry -> attested child receipt (ssa_blake3 + code_blake3) -> exact placed ELF RxRange`.
         let mut rec_by_impl: BTreeMap<&str, &NodeReceiptAttestation> = BTreeMap::new();
         for r in receipts {
-            if rec_by_impl.insert(r.impl_id(), r).is_some() {
-                return Err(LinksetError::new(
-                    E_LINKSET_UNVERIFIED_RECEIPT,
-                    format!("duplicate live attestation supplied for `{}`", r.impl_id()),
-                ));
-            }
+            ensure_ls!(rec_by_impl.insert(r.impl_id(), r).is_none(), E_LINKSET_UNVERIFIED_RECEIPT, "duplicate live attestation supplied for `{}`", r.impl_id());
         }
 
-        // Group locked edges per caller sorted strictly by `site_id`.
         let mut locked_edges_by_caller: Vec<Vec<&LinkEdge>> = vec![Vec::new(); n];
         for edge in &manifest.edges {
             locked_edges_by_caller[edge.caller_idx].push(edge);
@@ -5122,507 +2870,180 @@ impl CertifiedRootGraph {
             edges.sort_by_key(|e| e.site_id);
         }
 
-        let mut verified_three_way_sites = 0usize;
-        let mut raw_artifact_edge_count = 0usize;
-        let mut portable_sw_import_edge_count = 0usize;
+        // Exact three-way correspondence: parsed `call_sw` sites <-> decoded ELF `call rel32` <-> locked edges.
+        let (mut verified_three_way_sites, mut raw_artifact_edge_count, mut portable_sw_import_edge_count) = (0usize, 0usize, 0usize);
         for (u_idx, node) in manifest.nodes.iter().enumerate() {
-            let binding = binding_by_impl.get(node.impl_id.as_str()).ok_or_else(|| {
-                LinksetError::new(
-                    E_GRAPH_IMAGE_BINDING_MISMATCH,
-                    format!("missing node binding for `{}`", node.impl_id),
-                )
-            })?;
-            let scan_rx = match binding.caller_code_len {
-                Some(clen) => image.rx_range(binding.rx_range.vaddr(), clen).map_err(|e| {
-                    LinksetError::new(
-                        E_GRAPH_IMAGE_BINDING_MISMATCH,
-                        format!("node `{}` caller prefix invalid in LoaderImage: {e}", node.impl_id),
-                    )
-                })?,
-                None => binding.rx_range,
-            };
-
-            let decoded_elf_calls = decode_direct_call_rel32_sites(image, &scan_rx).map_err(|e| {
-                LinksetError::new(
-                    E_GRAPH_THREE_WAY_SITE_MISMATCH,
-                    format!(
-                        "failed decoding x86-64 direct call rel32 sites for node `{}`: {e}",
-                        node.impl_id
-                    ),
-                )
-            })?;
-
+            let binding = binding_by_impl.get(node.impl_id.as_str())
+                .ok_or_else(|| ls_err(E_GRAPH_IMAGE_BINDING_MISMATCH, format!("missing node binding for `{}`", node.impl_id)))?;
+            let scan_rx = own_code_ranges[u_idx].1;
+            let decoded_elf_calls = decode_direct_call_rel32_sites(image, &scan_rx)
+                .map_err(|e| ls_err(E_GRAPH_THREE_WAY_SITE_MISMATCH, format!("failed decoding x86-64 direct call rel32 sites for node `{}`: {e}", node.impl_id)))?;
             let parsed_sites = &binding.parsed_call_sw_sites;
             for w in parsed_sites.windows(2) {
-                if w[0].site_id >= w[1].site_id {
-                    return Err(LinksetError::new(
-                        E_GRAPH_THREE_WAY_SITE_MISMATCH,
-                        format!(
-                            "node `{}` parsed_call_sw_sites not strictly sorted by site_id",
-                            node.impl_id
-                        ),
-                    ));
-                }
+                ensure_ls!(w[0].site_id < w[1].site_id, E_GRAPH_THREE_WAY_SITE_MISMATCH, "node `{}` parsed_call_sw_sites not strictly sorted by site_id", node.impl_id);
             }
-
             let locked_edges = &locked_edges_by_caller[u_idx];
-            if parsed_sites.len() != decoded_elf_calls.len()
-                || decoded_elf_calls.len() != locked_edges.len()
-            {
-                return Err(LinksetError::new(
-                    E_GRAPH_THREE_WAY_SITE_MISMATCH,
-                    format!(
-                        "node `{}` three-way site count mismatch: parsed_call_sw={}, decoded_elf_call_rel32={}, locked_edges={}",
-                        node.impl_id,
-                        parsed_sites.len(),
-                        decoded_elf_calls.len(),
-                        locked_edges.len()
-                    ),
-                ));
-            }
+            ensure_ls!(
+                parsed_sites.len() == decoded_elf_calls.len() && decoded_elf_calls.len() == locked_edges.len(),
+                E_GRAPH_THREE_WAY_SITE_MISMATCH,
+                "node `{}` three-way site count mismatch: parsed_call_sw={}, decoded_elf_call_rel32={}, locked_edges={}",
+                node.impl_id, parsed_sites.len(), decoded_elf_calls.len(), locked_edges.len()
+            );
 
             for k in 0..locked_edges.len() {
-                let ParsedCallSwSite {
-                    site_id: parsed_site_id,
-                    callee_impl_id: ref parsed_callee_impl_id,
-                    ref selector,
-                } = parsed_sites[k];
-                let elf_call = decoded_elf_calls[k];
-                let edge = locked_edges[k];
+                let ParsedCallSwSite { site_id: parsed_site_id, callee_impl_id: ref parsed_callee_impl_id, ref selector } = parsed_sites[k];
+                let (elf_call, edge) = (decoded_elf_calls[k], locked_edges[k]);
                 let callee_node = &manifest.nodes[edge.callee_idx];
-                let callee_binding =
-                    binding_by_impl
-                        .get(callee_node.impl_id.as_str())
-                        .ok_or_else(|| {
-                            LinksetError::new(
-                                E_GRAPH_IMAGE_BINDING_MISMATCH,
-                                format!("missing callee binding for `{}`", callee_node.impl_id),
-                            )
-                        })?;
-                let callee_elf_hex = blake3::Hash::from_bytes(callee_binding.rx_range.range_blake3())
-                    .to_hex()
-                    .to_string();
+                let callee_binding = binding_by_impl.get(callee_node.impl_id.as_str())
+                    .ok_or_else(|| ls_err(E_GRAPH_IMAGE_BINDING_MISMATCH, format!("missing callee binding for `{}`", callee_node.impl_id)))?;
+                let callee_elf_hex = hex32(&callee_binding.rx_range.range_blake3());
 
-                if parsed_site_id != edge.site_id {
-                    return Err(LinksetError::new(
-                        E_GRAPH_THREE_WAY_SITE_MISMATCH,
-                        format!(
-                            "node `{}` site[{k}] parsed site_id={parsed_site_id} != locked edge site_id={}",
-                            node.impl_id, edge.site_id
-                        ),
-                    ));
-                }
-                if parsed_callee_impl_id != &callee_node.impl_id {
-                    return Err(LinksetError::new(
-                        E_GRAPH_THREE_WAY_SITE_MISMATCH,
-                        format!(
-                            "node `{}` site {} parsed callee `{parsed_callee_impl_id}` != locked edge callee `{}`",
-                            node.impl_id, edge.site_id, callee_node.impl_id
-                        ),
-                    ));
-                }
+                ensure_ls!(parsed_site_id == edge.site_id, E_GRAPH_THREE_WAY_SITE_MISMATCH, "node `{}` site[{k}] parsed site_id={parsed_site_id} != locked edge site_id={}", node.impl_id, edge.site_id);
+                ensure_ls!(parsed_callee_impl_id == &callee_node.impl_id, E_GRAPH_THREE_WAY_SITE_MISMATCH, "node `{}` site {} parsed callee `{parsed_callee_impl_id}` != locked edge callee `{}`", node.impl_id, edge.site_id, callee_node.impl_id);
 
                 match selector {
                     ParsedCallSelector::RawArtifactBlake3(parsed_callee_art) => {
                         raw_artifact_edge_count += 1;
-                        if parsed_callee_art != &callee_elf_hex {
-                            return Err(LinksetError::new(
-                                E_GRAPH_THREE_WAY_SITE_MISMATCH,
-                                format!(
-                                    "node `{}` site {} parsed callee artifact `{parsed_callee_art}` != ELF callee RxRange BLAKE3 `{callee_elf_hex}`",
-                                    node.impl_id, edge.site_id
-                                ),
-                            ));
-                        }
+                        ensure_ls!(parsed_callee_art == &callee_elf_hex, E_GRAPH_THREE_WAY_SITE_MISMATCH, "node `{}` site {} parsed callee artifact `{parsed_callee_art}` != ELF callee RxRange BLAKE3 `{callee_elf_hex}`", node.impl_id, edge.site_id);
                     }
                     ParsedCallSelector::PortableSwImport(site_import_id) => {
                         portable_sw_import_edge_count += 1;
-                        // NEVER compare a portable SwImportId against raw ELF bytes (domain separation)!
-                        if site_import_id.to_hex() == callee_elf_hex {
-                            return Err(LinksetError::new(
-                                E_GRAPH_THREE_WAY_SITE_MISMATCH,
-                                format!(
-                                    "node `{}` site {} conflates portable SwImportId `{site_import_id}` with raw ELF RxRange BLAKE3",
-                                    node.impl_id, edge.site_id
-                                ),
-                            ));
-                        }
+                        ensure_ls!(site_import_id.to_hex() != callee_elf_hex, E_GRAPH_THREE_WAY_SITE_MISMATCH, "node `{}` site {} conflates portable SwImportId `{site_import_id}` with raw ELF RxRange BLAKE3", node.impl_id, edge.site_id);
                         if let Some(catalog) = import_catalog {
-                            let _ = catalog.resolve_exact(site_import_id).map_err(|e| {
-                                LinksetError::new(
-                                    E_GRAPH_THREE_WAY_SITE_MISMATCH,
-                                    format!(
-                                        "node `{}` site {} portable SwImportId `{site_import_id}` missing from ExactImportCatalog: {e}",
-                                        node.impl_id, edge.site_id
-                                    ),
-                                )
-                            })?;
+                            let _ = catalog.resolve_exact(site_import_id)
+                                .map_err(|e| ls_err(E_GRAPH_THREE_WAY_SITE_MISMATCH, format!("node `{}` site {} portable SwImportId `{site_import_id}` missing from ExactImportCatalog: {e}", node.impl_id, edge.site_id)))?;
                         }
-                        let bound_entry = callee_binding.sw_import_entry.as_ref().ok_or_else(|| {
-                            LinksetError::new(
-                                E_GRAPH_THREE_WAY_SITE_MISMATCH,
-                                format!(
-                                    "node `{}` site {} references portable SwImportId `{site_import_id}`, but callee `{}` lacks an authenticated SwImportEntry",
-                                    node.impl_id, edge.site_id, callee_node.impl_id
-                                ),
-                            )
-                        })?;
-                        if bound_entry.import_id() != *site_import_id {
-                            return Err(LinksetError::new(
-                                E_GRAPH_THREE_WAY_SITE_MISMATCH,
-                                format!(
-                                    "node `{}` site {} portable SwImportId `{site_import_id}` != callee `{}` authenticated SwImportEntry `{}`",
-                                    node.impl_id,
-                                    edge.site_id,
-                                    callee_node.impl_id,
-                                    bound_entry.import_id()
-                                ),
-                            ));
-                        }
-                        let callee_att =
-                            rec_by_impl.get(callee_node.impl_id.as_str()).ok_or_else(|| {
-                                LinksetError::new(
-                                    E_LINKSET_MISSING_RECEIPT,
-                                    format!(
-                                        "missing live attestation for portable SwImportId callee `{}`",
-                                        callee_node.impl_id
-                                    ),
-                                )
-                            })?;
-                        if callee_att.ssa_blake3() != bound_entry.legacy_v1_ssa_blake3().as_str() {
-                            return Err(LinksetError::new(
-                                E_GRAPH_THREE_WAY_SITE_MISMATCH,
-                                format!(
-                                    "node `{}` site {} portable SwImportId `{site_import_id}` program ssa_blake3 `{}` != attested child `{}` ssa_blake3 `{}`",
-                                    node.impl_id,
-                                    edge.site_id,
-                                    bound_entry.legacy_v1_ssa_blake3(),
-                                    callee_node.impl_id,
-                                    callee_att.ssa_blake3()
-                                ),
-                            ));
-                        }
-                        if callee_att.code_blake3() != callee_elf_hex
-                            || callee_att.verified_artifact_bytes() != callee_binding.rx_range.len()
-                        {
-                            return Err(LinksetError::new(
-                                E_GRAPH_IMAGE_BINDING_MISMATCH,
-                                format!(
-                                    "node `{}` site {} attested child `{}` code_blake3/len (`{}` / {}) != placed ELF RxRange (`{callee_elf_hex}` / {})",
-                                    node.impl_id,
-                                    edge.site_id,
-                                    callee_node.impl_id,
-                                    callee_att.code_blake3(),
-                                    callee_att.verified_artifact_bytes(),
-                                    callee_binding.rx_range.len()
-                                ),
-                            ));
-                        }
+                        let bound_entry = callee_binding.sw_import_entry.as_ref()
+                            .ok_or_else(|| ls_err(E_GRAPH_THREE_WAY_SITE_MISMATCH, format!("node `{}` site {} references portable SwImportId `{site_import_id}`, but callee `{}` lacks an authenticated SwImportEntry", node.impl_id, edge.site_id, callee_node.impl_id)))?;
+                        ensure_ls!(bound_entry.import_id() == *site_import_id, E_GRAPH_THREE_WAY_SITE_MISMATCH, "node `{}` site {} portable SwImportId `{site_import_id}` != callee `{}` authenticated SwImportEntry `{}`", node.impl_id, edge.site_id, callee_node.impl_id, bound_entry.import_id());
+                        let callee_att = rec_by_impl.get(callee_node.impl_id.as_str())
+                            .ok_or_else(|| ls_err(E_LINKSET_MISSING_RECEIPT, format!("missing live attestation for portable SwImportId callee `{}`", callee_node.impl_id)))?;
+                        ensure_ls!(callee_att.ssa_blake3() == bound_entry.legacy_v1_ssa_blake3().as_str(), E_GRAPH_THREE_WAY_SITE_MISMATCH, "node `{}` site {} portable SwImportId `{site_import_id}` program ssa_blake3 `{}` != attested child `{}` ssa_blake3 `{}`", node.impl_id, edge.site_id, bound_entry.legacy_v1_ssa_blake3(), callee_node.impl_id, callee_att.ssa_blake3());
+                        ensure_ls!(
+                            callee_att.code_blake3() == callee_elf_hex && callee_att.verified_artifact_bytes() == callee_binding.rx_range.len(),
+                            E_GRAPH_IMAGE_BINDING_MISMATCH,
+                            "node `{}` site {} attested child `{}` code_blake3/len (`{}` / {}) != placed ELF RxRange (`{callee_elf_hex}` / {})",
+                            node.impl_id, edge.site_id, callee_node.impl_id, callee_att.code_blake3(), callee_att.verified_artifact_bytes(), callee_binding.rx_range.len()
+                        );
                     }
                 }
-                if elf_call.target_vaddr != callee_binding.entry_vaddr {
-                    return Err(LinksetError::new(
-                        E_GRAPH_THREE_WAY_SITE_MISMATCH,
-                        format!(
-                            "node `{}` site {} decoded ELF `call rel32` at 0x{:x} targets 0x{:x}, != locked edge callee `{}` entry_vaddr 0x{:x}",
-                            node.impl_id,
-                            edge.site_id,
-                            elf_call.call_insn_vaddr,
-                            elf_call.target_vaddr,
-                            callee_node.impl_id,
-                            callee_binding.entry_vaddr
-                        ),
-                    ));
-                }
+                ensure_ls!(
+                    elf_call.target_vaddr == callee_binding.entry_vaddr,
+                    E_GRAPH_THREE_WAY_SITE_MISMATCH,
+                    "node `{}` site {} decoded ELF `call rel32` at 0x{:x} targets 0x{:x}, != locked edge callee `{}` entry_vaddr 0x{:x}",
+                    node.impl_id, edge.site_id, elf_call.call_insn_vaddr, elf_call.target_vaddr, callee_node.impl_id, callee_binding.entry_vaddr
+                );
                 verified_three_way_sites += 1;
             }
         }
 
-        // 6. Directional subsumption & revocation check on EVERY child edge BEFORE full receipt admission.
+        // 6. Directional subsumption & revocation check on EVERY child edge.
         for edge in &manifest.edges {
-            let LinkEdge {
-                caller_idx,
-                site_id,
-                callee_idx,
-                state_token: _,
-                ref subsumption_blake3,
-            } = *edge;
-            let caller = &manifest.nodes[caller_idx];
-            let callee = &manifest.nodes[callee_idx];
-            let assumed = caller
-                .callee_assumptions
-                .iter()
-                .find(|s| s.site_id == site_id)
-                .ok_or_else(|| {
-                    LinksetError::new(
-                        E_LINKSET_DANGLING_EDGE,
-                        format!(
-                            "edge `{}`[site {site_id}] has no matching CallSiteAssumption",
-                            caller.impl_id
-                        ),
-                    )
-                })?;
-
+            let LinkEdge { caller_idx, site_id, callee_idx, state_token: _, ref subsumption_blake3 } = *edge;
+            let (caller, callee) = (&manifest.nodes[caller_idx], &manifest.nodes[callee_idx]);
+            let assumed = caller.callee_assumptions.iter().find(|s| s.site_id == site_id)
+                .ok_or_else(|| ls_err(E_LINKSET_DANGLING_EDGE, format!("edge `{}`[site {site_id}] has no matching CallSiteAssumption", caller.impl_id)))?;
             if let Some(sub_hash) = subsumption_blake3 {
-                if !is_valid_non_placeholder_hex64(sub_hash) {
-                    return Err(LinksetError::new(
-                        E_GRAPH_SUBSUMPTION_OR_REVOCATION_FAILED,
-                        format!(
-                            "edge `{}`[site {site_id}] carries invalid/placeholder subsumption_blake3 `{sub_hash}`",
-                            caller.impl_id
-                        ),
-                    ));
-                }
-                if is_revoked_identifier(&admit_policy.revoked_impls, sub_hash, true) {
-                    return Err(LinksetError::new(
-                        E_LINKSET_REVOKED_CERT,
-                        format!(
-                            "edge `{}`[site {site_id}] subsumption proof `{sub_hash}` is revoked by policy",
-                            caller.impl_id
-                        ),
-                    ));
-                }
-                let Some((cert_callee_c, cert_assumed_c)) = approved_subsumptions.get(sub_hash)
-                else {
-                    return Err(LinksetError::new(
-                        E_GRAPH_SUBSUMPTION_OR_REVOCATION_FAILED,
-                        format!(
-                            "edge `{}`[site {site_id}] subsumption proof `{sub_hash}` is not in approved_subsumptions",
-                            caller.impl_id
-                        ),
-                    ));
+                ensure_ls!(is_valid_non_placeholder_hex64(sub_hash), E_GRAPH_SUBSUMPTION_OR_REVOCATION_FAILED, "edge `{}`[site {site_id}] carries invalid/placeholder subsumption_blake3 `{sub_hash}`", caller.impl_id);
+                ensure_ls!(!is_revoked_identifier(&admit_policy.revoked_impls, sub_hash, true), E_LINKSET_REVOKED_CERT, "edge `{}`[site {site_id}] subsumption proof `{sub_hash}` is revoked by policy", caller.impl_id);
+                let Some((cert_callee_c, cert_assumed_c)) = approved_subsumptions.get(sub_hash) else {
+                    bail_ls!(E_GRAPH_SUBSUMPTION_OR_REVOCATION_FAILED, "edge `{}`[site {site_id}] subsumption proof `{sub_hash}` is not in approved_subsumptions", caller.impl_id);
                 };
-                if cert_callee_c != &callee.contract_id
-                    || cert_assumed_c != &assumed.expected_contract_id
-                {
-                    return Err(LinksetError::new(
-                        E_GRAPH_SUBSUMPTION_OR_REVOCATION_FAILED,
-                        format!(
-                            "edge `{}`[site {site_id}] subsumption proof `{sub_hash}` certifies (`{cert_callee_c}` <= `{cert_assumed_c}`), != (`{}` <= `{}`)",
-                            caller.impl_id, callee.contract_id, assumed.expected_contract_id
-                        ),
-                    ));
-                }
-            } else if callee.contract_id != assumed.expected_contract_id {
-                return Err(LinksetError::new(
+                ensure_ls!(
+                    cert_callee_c == &callee.contract_id && cert_assumed_c == &assumed.expected_contract_id,
                     E_GRAPH_SUBSUMPTION_OR_REVOCATION_FAILED,
-                    format!(
-                        "edge `{}`[site {site_id}] -> `{}` contract `{}` != expected `{}` without an approved directional subsumption proof",
-                        caller.impl_id,
-                        callee.impl_id,
-                        callee.contract_id,
-                        assumed.expected_contract_id
-                    ),
-                ));
+                    "edge `{}`[site {site_id}] subsumption proof `{sub_hash}` certifies (`{cert_callee_c}` <= `{cert_assumed_c}`), != (`{}` <= `{}`)",
+                    caller.impl_id, callee.contract_id, assumed.expected_contract_id
+                );
+            } else {
+                ensure_ls!(
+                    callee.contract_id == assumed.expected_contract_id,
+                    E_GRAPH_SUBSUMPTION_OR_REVOCATION_FAILED,
+                    "edge `{}`[site {site_id}] -> `{}` contract `{}` != expected `{}` without an approved directional subsumption proof",
+                    caller.impl_id, callee.impl_id, callee.contract_id, assumed.expected_contract_id
+                );
             }
         }
 
-        // 7. Full live receipt-backed linkset admission (C1–C7, C5 revocations/tiers/ISA,
-        //    state-token coherence, stack/RX/arena budgets, bidirectional depgraph closure).
+        // 7. Full live receipt-backed linkset admission.
         let admit_receipt = authorize_now_with_receipts_inner(
-            manifest,
-            admit_policy,
-            receipts,
-            require_independent_kernel,
-            Some(approved_subsumptions),
+            manifest, admit_policy, receipts, require_independent_kernel, Some(approved_subsumptions),
         )?;
 
-        // 8. Cryptographically bind every live NodeReceiptAttestation's code_blake3 & ssa_blake3
-        //    to its exact LoaderImage RxRange and optional authenticated SwImportEntry!
+        // 8. Cryptographically bind every live attestation's code_blake3 & ssa_blake3 to LoaderImage RxRange.
         for node in &manifest.nodes {
             let binding = binding_by_impl[node.impl_id.as_str()];
-            let att = rec_by_impl.get(node.impl_id.as_str()).ok_or_else(|| {
-                LinksetError::new(
-                    E_LINKSET_MISSING_RECEIPT,
-                    format!("missing live attestation for `{}`", node.impl_id),
-                )
-            })?;
-            let elf_hex = blake3::Hash::from_bytes(binding.rx_range.range_blake3())
-                .to_hex()
-                .to_string();
-            if att.code_blake3() != elf_hex {
-                return Err(LinksetError::new(
-                    E_GRAPH_IMAGE_BINDING_MISMATCH,
-                    format!(
-                        "node `{}` LoaderImage RxRange BLAKE3 `{elf_hex}` disagrees with live attested receipt code_blake3 `{}`",
-                        node.impl_id,
-                        att.code_blake3()
-                    ),
-                ));
-            }
+            let att = rec_by_impl.get(node.impl_id.as_str())
+                .ok_or_else(|| ls_err(E_LINKSET_MISSING_RECEIPT, format!("missing live attestation for `{}`", node.impl_id)))?;
+            let elf_hex = hex32(&binding.rx_range.range_blake3());
+            ensure_ls!(att.code_blake3() == elf_hex, E_GRAPH_IMAGE_BINDING_MISMATCH, "node `{}` LoaderImage RxRange BLAKE3 `{elf_hex}` disagrees with live attested receipt code_blake3 `{}`", node.impl_id, att.code_blake3());
             if let Some(entry) = binding.sw_import_entry.as_ref() {
-                if att.ssa_blake3() != entry.legacy_v1_ssa_blake3().as_str() {
-                    return Err(LinksetError::new(
-                        E_GRAPH_THREE_WAY_SITE_MISMATCH,
-                        format!(
-                            "node `{}` SwImportEntry `{}` ssa_blake3 `{}` disagrees with live attested receipt ssa_blake3 `{}`",
-                            node.impl_id,
-                            entry.import_id(),
-                            entry.legacy_v1_ssa_blake3(),
-                            att.ssa_blake3()
-                        ),
-                    ));
-                }
+                ensure_ls!(att.ssa_blake3() == entry.legacy_v1_ssa_blake3().as_str(), E_GRAPH_THREE_WAY_SITE_MISMATCH, "node `{}` SwImportEntry `{}` ssa_blake3 `{}` disagrees with live attested receipt ssa_blake3 `{}`", node.impl_id, entry.import_id(), entry.legacy_v1_ssa_blake3(), att.ssa_blake3());
             }
         }
 
         // 9. Derive exact consumer-owned non-padding body union (`caller_body ∪ child_bodies`)
-        //    and verify every inter-function gap byte inside any composite linked range is
-        //    strictly `0xCC` (`int3` alignment padding) — NEVER credited as proven body bytes!
+        //    and verify every inter-function gap byte inside composite linked ranges is strictly `0xCC`.
         let root_binding = binding_by_impl[expected_root_id];
-        let root_rx_range = root_binding.rx_range;
-        let root_entry_vaddr = root_binding.entry_vaddr;
+        let (root_rx_range, root_entry_vaddr) = (root_binding.rx_range, root_binding.entry_vaddr);
         let root_caller_body_range = own_code_ranges[manifest.root_idx].1;
-
-        let mut nonroot_rx_ranges: Vec<RxRange> = Vec::with_capacity(n.saturating_sub(1));
-        for (i, &(_, own_rx)) in own_code_ranges.iter().enumerate() {
-            if i != manifest.root_idx {
-                nonroot_rx_ranges.push(own_rx);
-            }
-        }
+        let mut nonroot_rx_ranges: Vec<RxRange> = own_code_ranges.iter().enumerate()
+            .filter(|&(i, _)| i != manifest.root_idx).map(|(_, &(_, rx))| rx).collect();
         nonroot_rx_ranges.sort_by_key(|r| (r.vaddr(), r.len()));
-
-        let mut proven_body_ranges: Vec<RxRange> = own_code_ranges
-            .iter()
-            .map(|&(_, rx)| rx)
-            .collect();
+        let mut proven_body_ranges: Vec<RxRange> = own_code_ranges.iter().map(|&(_, rx)| rx).collect();
         proven_body_ranges.sort_by_key(|r| (r.vaddr(), r.len()));
 
         let mut proven_body_union_bytes = 0u64;
         for rx in &proven_body_ranges {
-            proven_body_union_bytes =
-                proven_body_union_bytes.checked_add(rx.len()).ok_or_else(|| {
-                    LinksetError::new(
-                        E_GRAPH_IMAGE_BINDING_MISMATCH,
-                        "proven_body_union_bytes overflowed u64",
-                    )
-                })?;
+            proven_body_union_bytes = proven_body_union_bytes.checked_add(rx.len())
+                .ok_or_else(|| ls_err(E_GRAPH_IMAGE_BINDING_MISMATCH, "proven_body_union_bytes overflowed u64"))?;
         }
 
-        // Verify every composite node's full linked `rx_range` is partitioned strictly into
-        // `own_code_ranges` + pure `0xCC` inter-function alignment padding (ZERO smuggled bytes!).
         let mut root_padding_bytes = 0u64;
         for (i, node) in manifest.nodes.iter().enumerate() {
             let binding = binding_by_impl[node.impl_id.as_str()];
-            if binding.caller_code_len.is_none() {
-                continue;
-            }
+            if binding.caller_code_len.is_none() { continue; }
             let linked_rx = binding.rx_range;
             let linked_start = linked_rx.vaddr();
-            let linked_end = linked_start.checked_add(linked_rx.len()).ok_or_else(|| {
-                LinksetError::new(
-                    E_GRAPH_IMAGE_BINDING_MISMATCH,
-                    format!("node `{}` linked rx_range end overflow", node.impl_id),
-                )
-            })?;
-            let linked_fstart = usize::try_from(linked_rx.file_offset()).map_err(|_| {
-                LinksetError::new(
-                    E_GRAPH_IMAGE_BINDING_MISMATCH,
-                    "linked rx_range file_offset exceeds usize",
-                )
-            })?;
-            let linked_flen = usize::try_from(linked_rx.len()).map_err(|_| {
-                LinksetError::new(
-                    E_GRAPH_IMAGE_BINDING_MISMATCH,
-                    "linked rx_range len exceeds usize",
-                )
-            })?;
-            let linked_bytes = image
-                .bytes()
-                .get(linked_fstart..linked_fstart + linked_flen)
-                .ok_or_else(|| {
-                    LinksetError::new(
-                        E_GRAPH_IMAGE_BINDING_MISMATCH,
-                        "linked rx_range exceeds ELF file bounds",
-                    )
-                })?;
+            let linked_end = linked_start.checked_add(linked_rx.len())
+                .ok_or_else(|| ls_err(E_GRAPH_IMAGE_BINDING_MISMATCH, format!("node `{}` linked rx_range end overflow", node.impl_id)))?;
+            let linked_fstart = usize::try_from(linked_rx.file_offset())
+                .map_err(|_| ls_err(E_GRAPH_IMAGE_BINDING_MISMATCH, "linked rx_range file_offset exceeds usize"))?;
+            let linked_flen = usize::try_from(linked_rx.len())
+                .map_err(|_| ls_err(E_GRAPH_IMAGE_BINDING_MISMATCH, "linked rx_range len exceeds usize"))?;
+            let linked_bytes = image.bytes().get(linked_fstart..linked_fstart + linked_flen)
+                .ok_or_else(|| ls_err(E_GRAPH_IMAGE_BINDING_MISMATCH, "linked rx_range exceeds ELF file bounds"))?;
 
-            // Collect all proven body ranges contained inside this composite linked range.
             let mut inside_bodies: Vec<(u64, u64)> = Vec::new();
             for rx in &proven_body_ranges {
                 let s = rx.vaddr();
-                let e = s.checked_add(rx.len()).ok_or_else(|| {
-                    LinksetError::new(E_GRAPH_IMAGE_BINDING_MISMATCH, "body range end overflow")
-                })?;
-                if e <= linked_start || s >= linked_end {
-                    continue;
-                }
-                if s < linked_start || e > linked_end {
-                    return Err(LinksetError::new(
-                        E_GRAPH_IMAGE_BINDING_MISMATCH,
-                        format!(
-                            "body range [0x{s:x}..0x{e:x}) partially straddles composite node `{}` linked range [0x{linked_start:x}..0x{linked_end:x})",
-                            node.impl_id
-                        ),
-                    ));
-                }
+                let e = s.checked_add(rx.len())
+                    .ok_or_else(|| ls_err(E_GRAPH_IMAGE_BINDING_MISMATCH, "body range end overflow"))?;
+                if e <= linked_start || s >= linked_end { continue; }
+                ensure_ls!(s >= linked_start && e <= linked_end, E_GRAPH_IMAGE_BINDING_MISMATCH, "body range [0x{s:x}..0x{e:x}) partially straddles composite node `{}` linked range [0x{linked_start:x}..0x{linked_end:x})", node.impl_id);
                 inside_bodies.push((s, e));
             }
             inside_bodies.sort_unstable();
 
-            let mut pad_total = 0u64;
-            let mut cursor = linked_start;
+            let (mut pad_total, mut cursor) = (0u64, linked_start);
             for (bs, be) in inside_bodies {
-                if bs > cursor {
-                    let gap_lo = (cursor - linked_start) as usize;
-                    let gap_hi = (bs - linked_start) as usize;
-                    for (idx_in_gap, &b) in linked_bytes[gap_lo..gap_hi].iter().enumerate() {
-                        if b != 0xCC {
-                            return Err(LinksetError::new(
-                                E_GRAPH_IMAGE_BINDING_MISMATCH,
-                                format!(
-                                    "non-0xCC byte 0x{b:02x} at 0x{:x} inside composite node `{}` inter-function gap [0x{cursor:x}..0x{bs:x})",
-                                    cursor + idx_in_gap as u64,
-                                    node.impl_id
-                                ),
-                            ));
-                        }
-                    }
-                    pad_total = pad_total.checked_add(bs - cursor).ok_or_else(|| {
-                        LinksetError::new(E_GRAPH_IMAGE_BINDING_MISMATCH, "padding sum overflow")
-                    })?;
-                }
+                verify_cc_padding_gap(linked_bytes, linked_start, cursor, bs, &node.impl_id, "inter-function ", &mut pad_total)?;
                 cursor = be;
             }
-            if cursor < linked_end {
-                let gap_lo = (cursor - linked_start) as usize;
-                let gap_hi = (linked_end - linked_start) as usize;
-                for (idx_in_gap, &b) in linked_bytes[gap_lo..gap_hi].iter().enumerate() {
-                    if b != 0xCC {
-                        return Err(LinksetError::new(
-                            E_GRAPH_IMAGE_BINDING_MISMATCH,
-                            format!(
-                                "non-0xCC trailing byte 0x{b:02x} at 0x{:x} inside composite node `{}` trailing gap [0x{cursor:x}..0x{linked_end:x})",
-                                cursor + idx_in_gap as u64,
-                                node.impl_id
-                            ),
-                        ));
-                    }
-                }
-                pad_total = pad_total.checked_add(linked_end - cursor).ok_or_else(|| {
-                    LinksetError::new(E_GRAPH_IMAGE_BINDING_MISMATCH, "padding sum overflow")
-                })?;
-            }
+            verify_cc_padding_gap(linked_bytes, linked_start, cursor, linked_end, &node.impl_id, "trailing ", &mut pad_total)?;
             if i == manifest.root_idx {
                 root_padding_bytes = pad_total;
             }
         }
 
-        let image_blake3 = image.image_blake3();
-        let image_generation = image.image_generation();
+        let (image_blake3, image_generation) = (image.image_blake3(), image.image_generation());
         let root_impl_id = expected_root_id.to_string();
-        let linkset_blake3 = admit_receipt.linkset_blake3.clone();
-        let policy_blake3 = admit_receipt.policy_blake3.clone();
-        let root_peak_stack_bytes = admit_receipt.locked.root_peak_stack_bytes;
-        let distinct_rx_pages = admit_receipt.locked.distinct_rx_pages;
-        let total_rx_bytes = admit_receipt.locked.total_rx_bytes;
-        let total_arena_bytes = admit_receipt.locked.total_arena_bytes;
-        let edge_count = manifest.edges.len();
-        let required_services_verified = required_services.len();
-
-        // `import_catalog_verified` holds STRICTLY when an `ExactImportCatalog` was supplied AND
-        // EVERY outgoing edge resolved via `ParsedCallSelector::PortableSwImport` (ZERO raw-artifact
-        // selector edges, non-empty edge set).
+        let (linkset_blake3, policy_blake3) = (admit_receipt.linkset_blake3.clone(), admit_receipt.policy_blake3.clone());
+        let (root_peak_stack_bytes, distinct_rx_pages, total_rx_bytes, total_arena_bytes) = (
+            admit_receipt.locked.root_peak_stack_bytes, admit_receipt.locked.distinct_rx_pages,
+            admit_receipt.locked.total_rx_bytes, admit_receipt.locked.total_arena_bytes,
+        );
+        let (edge_count, required_services_verified) = (manifest.edges.len(), required_services.len());
         let import_catalog_verified = import_catalog.is_some()
             && edge_count > 0
             && raw_artifact_edge_count == 0
@@ -5630,35 +3051,21 @@ impl CertifiedRootGraph {
             && verified_three_way_sites == edge_count;
 
         let mut gh = blake3::Hasher::new();
-        gh.update(CERTIFIED_ROOT_GRAPH_DOMAIN.as_bytes());
-        gh.update(&[0u8]);
+        hash_str_nul(&mut gh, CERTIFIED_ROOT_GRAPH_DOMAIN);
         gh.update(&image_blake3);
         gh.update(&image_generation.to_le_bytes());
         gh.update(&[u8::from(import_catalog_verified)]);
-        gh.update(linkset_blake3.as_bytes());
-        gh.update(&[0u8]);
-        gh.update(policy_blake3.as_bytes());
-        gh.update(&[0u8]);
+        hash_str_nul(&mut gh, &linkset_blake3);
+        hash_str_nul(&mut gh, &policy_blake3);
         gh.update(&(manifest.root_idx as u64).to_le_bytes());
-        gh.update(root_impl_id.as_bytes());
-        gh.update(&[0u8]);
+        hash_str_nul(&mut gh, &root_impl_id);
         gh.update(&root_entry_vaddr.to_le_bytes());
         gh.update(&root_rx_range.range_blake3());
-        gh.update(&root_caller_body_range.vaddr().to_le_bytes());
-        gh.update(&root_caller_body_range.len().to_le_bytes());
-        gh.update(&root_caller_body_range.range_blake3());
+        hash_rx_range(&mut gh, &root_caller_body_range);
         gh.update(&(nonroot_rx_ranges.len() as u64).to_le_bytes());
-        for nr in &nonroot_rx_ranges {
-            gh.update(&nr.vaddr().to_le_bytes());
-            gh.update(&nr.len().to_le_bytes());
-            gh.update(&nr.range_blake3());
-        }
+        for nr in &nonroot_rx_ranges { hash_rx_range(&mut gh, nr); }
         gh.update(&(proven_body_ranges.len() as u64).to_le_bytes());
-        for pb in &proven_body_ranges {
-            gh.update(&pb.vaddr().to_le_bytes());
-            gh.update(&pb.len().to_le_bytes());
-            gh.update(&pb.range_blake3());
-        }
+        for pb in &proven_body_ranges { hash_rx_range(&mut gh, pb); }
         gh.update(&proven_body_union_bytes.to_le_bytes());
         gh.update(&root_padding_bytes.to_le_bytes());
         gh.update(&(verified_three_way_sites as u64).to_le_bytes());
@@ -5666,31 +3073,13 @@ impl CertifiedRootGraph {
         let graph_blake3 = *gh.finalize().as_bytes();
 
         Ok(Self {
-            image_blake3,
-            image_generation,
-            linkset_blake3,
-            policy_blake3,
-            root_idx: manifest.root_idx,
-            root_impl_id,
-            root_entry_vaddr,
-            root_rx_range,
-            root_caller_body_range,
-            nonroot_rx_ranges,
-            proven_body_ranges,
-            proven_body_union_bytes,
-            root_padding_bytes,
-            node_count: n,
-            edge_count,
-            verified_three_way_sites,
-            required_services_verified,
-            root_peak_stack_bytes,
-            distinct_rx_pages,
-            total_rx_bytes,
-            total_arena_bytes,
-            import_catalog_verified,
-            admit_receipt,
-            graph_blake3,
-            _sealed: (),
+            image_blake3, image_generation, linkset_blake3, policy_blake3,
+            root_idx: manifest.root_idx, root_impl_id, root_entry_vaddr, root_rx_range,
+            root_caller_body_range, nonroot_rx_ranges, proven_body_ranges,
+            proven_body_union_bytes, root_padding_bytes, node_count: n, edge_count,
+            verified_three_way_sites, required_services_verified, root_peak_stack_bytes,
+            distinct_rx_pages, total_rx_bytes, total_arena_bytes, import_catalog_verified,
+            admit_receipt, graph_blake3, _sealed: (),
         })
     }
 }
@@ -5703,15 +3092,7 @@ fn detect_cycle_dfs(
 ) -> Result<(), LinksetError> {
     color[u] = 1;
     for &(site_id, v) in &adj[u] {
-        if color[v] == 1 {
-            return Err(LinksetError::new(
-                E_GRAPH_CYCLE_DETECTED,
-                format!(
-                    "cycle detected on edge `{}`[site {site_id}] -> `{}`",
-                    manifest.nodes[u].impl_id, manifest.nodes[v].impl_id
-                ),
-            ));
-        }
+        ensure_ls!(color[v] != 1, E_GRAPH_CYCLE_DETECTED, "cycle detected on edge `{}`[site {site_id}] -> `{}`", manifest.nodes[u].impl_id, manifest.nodes[v].impl_id);
         if color[v] == 0 {
             detect_cycle_dfs(v, adj, color, manifest)?;
         }
