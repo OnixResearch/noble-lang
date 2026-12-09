@@ -36,6 +36,7 @@ if grep -rnE '^[[:space:]]*#\[allow\(' \
   crates/noble-pcc/src/pqc_lms.rs \
   crates/noble-pcc/src/release/ \
   crates/noble-pcc/src/release/spec_manifest.rs \
+  crates/noble-pcc/tests/mlkem1024_option_b_proof.rs \
   crates/noble-pcc-core/src/ \
   crates/noble-ssa/src/block_params.rs \
   crates/noble-ssa/src/sw_merkle_bridge.rs \
@@ -147,6 +148,7 @@ required_files = [
     "verification/gpu-lower/proofs/NobleOptionBTactics.lean",
     "verification/gpu-lower/proofs/NobleRfc8439LoopByteProof.lean",
     "verification/gpu-lower/proofs/NobleRfc8439FullAlgByteProof.lean",
+    "verification/gpu-lower/proofs/NobleMlKem1024FullByteProof.lean",
     "verification/gpu-lower/proofs/X86_64RegAllocSuperoptSem.lean",
 ]
 hits = []
@@ -195,9 +197,10 @@ fi
 
 # 10. Downward production-LOC ceiling ratchet on `crates/noble-pcc/src/` (one-way TCB shrinkage ceiling;
 #     excludes `#[cfg(test)]` items via Rust-aware comment/string/raw-string lexing;
-#     shrunk from 112,171 -> 110,257 (Wave 2) -> 89,485 prod LOC (Wave 3 Phase 2 TCB slimming:
-#     crates/noble-pcc-legacy extraction + shared Lean sandbox/dual-kernel/base-olean engines + verifier deduplication))
-PCC_LOC_CEILING=89485
+#     shrunk from 112,171 -> 110,257 (Wave 2) -> 90,046 prod LOC (Wave 3: -20,772 Phase 2 TCB slimming
+#     via crates/noble-pcc-legacy extraction + shared Lean sandbox/dual-kernel/base-olean engines,
+#     combined with +561 Wave-2 audit P0-1/P1-2 Option B typeclass & prelude hardening; net -20,211 / -18.33%))
+PCC_LOC_CEILING=90046
 PCC_LOC_EXIT=0
 PCC_LOC_SUMMARY=$(python3 - "$PCC_LOC_CEILING" <<'PY'
 import glob, sys

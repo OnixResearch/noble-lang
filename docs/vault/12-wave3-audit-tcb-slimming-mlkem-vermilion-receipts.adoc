@@ -1,0 +1,50 @@
+= Noble Wave 3 Receipts — Wave 2 Audit Closures (`1 P0 + 2 P1 + 3 P2 -> 0 Open`), Phase 2 TCB Slimming (`-20,211` Prod LOC / `-18.33%`), Full FIPS 203 ML-KEM-1024 7,171 B Machine-Byte Proof & First 100% Zero-Z3 Vermilion `noble-pcc-core` Module (`extent_math` `135/135`)
+:scope: noble
+:repo: OnixResearch/noble-lang
+:tags: noble, wave3, audit, option-b, tcb-slimming, noble-pcc-legacy, mlkem1024, fips203, vermilion, zero-z3, receipts
+:updated: 2026-12-08
+
+== 1. Wave 3 Summary (5 Disjoint Tracks, Zero Formal-Proof Bypasses)
+
+Wave 3 ran a read-only adversarial security audit over all Wave 2 commits (`aaf0a986..d7a1102b`), closed every finding (`1 P0 + 2 P1 + 3 P2 -> 0 open`) with live `bwrap`+Lean 4.35 kill tests, executed Phase 2 TCB slimming of `crates/noble-pcc/src/` (`110,257 -> 90,046` net prod LOC, **`-20,211` prod LOC / `-18.33%`**) by extracting legacy pre-`StoreWorld` verifiers into `#![forbid(unsafe_code)]` companion crate `crates/noble-pcc-legacy/` and unifying 5× duplicated Lean sandbox/dual-kernel/base-closure engines, proved **full FIPS 203 ML-KEM-1024 algebraic + universal `INTT(NTT(f)) = f` + 4-call convolution directly on the verbatim 7,171 B x86-64 binary** under triple-kernel + live Option B replay, and drove upstream `brittonr/vermilion` (`9d615c0`) to **100.0% zero-Z3 `#vrml_audit` verification of `extent_math.rs` (`135/135` obligations, `20/20` functions)** with **`+74.5%`** more audited obligations across `{extent_math, interval_math, elf64_loader}`.
+
+[cols="1,2,3", options="header"]
+|===
+| Track | Commits & Scope | Verified Results
+
+| **Track 1 (`w3-audit-wave2`)**
+| Read-only adversarial audit of Wave 2 (`aaf0a986..d7a1102b`)
+| Caught **1 P0, 2 P1, 3 P2**: `P0-1` Option B `ByteListMatchingBlake3` bypass via custom `HAppend`/`OfNat` typeclass instances (`evilAppend`/`evilOfNat`); `P1-1` `%_t2` clobber on `}` breaking empty JSON objects `{}` (`"params":{}`) in `mcp_json_egress_gatekeeper.nssa`; `P1-2` missing root-namespace prelude decls (`Iff`, `LT`, `GT`, `GE`, `Decidable`, etc.) + non-transitive `check_prelude_deps` in `option_b_sandbox.rs`; `P2-1` missing `--nofile` + dir entry cap in Option B sandbox; `P2-2` fake empty `VerifiedOleanBytes` sentinel in `ReleaseEvidence`; `P2-3` `detect_simd_loop` `iter_slot` aliasing in `store_world_superopt.rs`.
+
+| **Track 5 (`w3-audit-closures`)**
+| `68450af1` (`release/{option_b_sandbox,check}.rs`, `kernels/gatekeeper/mcp_json_egress_gatekeeper.nssa`, `tools/noble-spec-dossier/freeze-mcp-json-gatekeeper-dossier.mjs`, `dossiers/mcp-json-gatekeeper.v1.json`, `crates/noble-lower/src/store_world_superopt.rs`)
+| Closed **all 6 findings (`P0-1`, `P1-1`, `P1-2`, `P2-1`, `P2-2`, `P2-3`)**: verified canonical `HAppend`/`OfNat` instance expressions in `ByteListMatchingBlake3`, expanded pinned Lean 4.35 prelude to 58 decls with full transitive `check_prelude_deps`, enforced `--nofile` + dir entry cap, replaced fake empty `VerifiedOleanBytes` sentinel with `Option<VerifiedOleanBytes>`, fixed `detect_simd_loop` `iter_slot` aliasing, and fixed empty-object `{}` handling in `mcp_json_egress_gatekeeper.nssa` (**`1,567` dual-spec cases, `25/25` `100%` mutants killed, `5,000/5,000` live Zen 5 `PROT_NONE` calls**). Verified with live `bwrap`+Lean 4.35 `evilAppend`/`evilOfNat`/`Iff` kill tests (`18/18` live Option B tests PASS).
+
+| **Track 2 (`w3-tcb-phase2-slimming`)**
+| `2571a3c0` (`crates/noble-pcc-legacy/`, `crates/noble-pcc/src/`, `Cargo.{toml,lock}`, `scripts/check-tcb-hygiene.sh`)
+| Created `#![forbid(unsafe_code)]` companion crate `crates/noble-pcc-legacy/` (one-way dependency ON `noble-pcc`; `noble-pcc` retains strictly `{blake3, noble-pcc-core, noble-ssa, serde, serde_json}` with zero dep on `noble-lower`/`noble-research`/`noble-pcc-legacy`). Unified 5× duplicated LeanSandbox/dual-kernel/base-closure engines into `pcc_elf.rs` and deduplicated `pcc_report.rs`/`linkset.rs`/`cli.rs`/`bridge_audit.rs`, shrinking trusted `crates/noble-pcc/src/` by **`-20,772` prod LOC** (`-32,689` total LOC). Combined with Track 5's `+561` prod LOC security hardening, net `crates/noble-pcc/src/` shrank **`110,257 -> 90,046` prod LOC (`-20,211` / `-18.33%`)** with tightened one-way ratchet `PCC_LOC_CEILING=90046`.
+
+| **Track 3 (`w3-mlkem-byte-proof`)**
+| `aa4fc72b` (`verification/gpu-lower/proofs/NobleMlKem1024FullByteProof.lean`, `crates/noble-pcc/tests/mlkem1024_option_b_proof.rs`)
+| Proved **all 5 FIPS 203 ML-KEM-1024 NTT operations + unknown-op `-44` fail-closed zero-mutation + universal `INTT(NTT(f)) = f` across all `3329^256` polynomials + 4-call Convolution Theorem** directly on the **verbatim 7,171 B x86-64 binary** (`ExecStoreWorldLinked mlkem1024NttChunks.flatten`, BLAKE3 `8070db9a57b9657c12e001a9cffa0ca95d04b07e6aaa0b097832ba97b8f5262b`, alpha-normalized SSA BLAKE3 `1fd016f76070bdba11de70dc3f31cfc77112f02f6e70b9fa54ea8b5c3d4c9654`). Pure Lean 4.35 (`26.3s`, 17 exported theorems, axioms `⊆ ["propext", "Classical.choice", "Quot.sound"]`, `0 sorryAx`/`native_decide`/`bv_decide`): **`nanoda_bin` 8 MiB `5,913` decls PASS**, **`con-ron --verified --jobs=1` `5,448` decls PASS**, **`leanchecker-paranoid --fresh --from-export` PASS**. Live Option B `bwrap`+`prlimit`+`seccomp` + LMS-signed `VerifiedSpecProfileManifest` integration test re-verified PASS against hardened `68450af1` `option_b_sandbox.rs` (`nanoda_bin=4,732` decls @ 8 MiB, `con-ron=4,270` decls, `leanchecker-paranoid=PASS`).
+
+| **Track 4 (`w3-vermilion-100pct`)**
+| Upstream `brittonr/vermilion` `9d615c0c198f0386cec3565773d60694e0ef6a96` (zero workarounds or edits in `OnixResearch/noble-lang`)
+| Rising-Tide upstream improvements in `brittonr/vermilion` (`Vstd/{Seq,SeqLib}.lean` `dropLast`/`subrange` lemmas, `bor_shl_eq_add` ordering, `collapseInRangeEmods`, `vrml_split_ifs_fast`, `datatype_cases`, `quant_saturate`, differential parity suite `c285..c292` 14/14 PASS): whole-crate `noble-pcc-core` lowers **`275/275` (`0` refusals)**, **`extent_math.rs` hits 100.0% (`135/135` obligations, `20/20` functions `#vrml_audit`-clean, zero Z3)**, `elf64_loader.rs` jumps `175/238 -> 200/238` (`84.0%`, `14/18` functions / `102` audited obs), `interval_math.rs` jumps `204/308 -> 228/308` (`74.0%`, `10/19` functions / `30` audited obs). Total across `{extent_math, elf64_loader, interval_math}`: **`563/681` passed (`82.7%`, `+59` obs)** and **`44/57` functions (`267` obligations, `+74.5%`) `#vrml_audit` PASS** strictly on 3 axioms with **zero Z3**. Pinned Verus gate remains **`400 verified, 0 errors`, `64/64` obligations PASS**.
+|===
+
+== 2. Full Workspace Verification Receipts (Wave 3 Head)
+
+* **Workspace Rust Tests (`cargo test --locked --workspace`):** **`718 passed, 0 failed`** across all 7 workspace crates (`noble-embed`, `noble-lower`, `noble-pcc`, `noble-pcc-core`, `noble-pcc-legacy`, `noble-research`, `noble-ssa`).
+* **Workspace Clippy (`cargo clippy --locked --workspace --all-targets -- -D warnings`):** **PASS (`0` warnings)**.
+* **TCB Dependency Graph (`cargo tree -p noble-pcc --depth 2`):** Strictly `{blake3, noble-pcc-core, noble-ssa, serde, serde_json}` — zero dependency on `noble-lower`, `noble-research`, or `noble-pcc-legacy`.
+* **Live ML-KEM-1024 Option B Replay (`cargo test --locked -p noble-pcc --test mlkem1024_option_b_proof -- --ignored --test-threads=1`):** **PASS** against hardened `68450af1` `option_b_sandbox.rs` (`nanoda_bin=4,732` decls @ 8 MiB, `con-ron=4,270` decls, `leanchecker-paranoid=PASS`).
+* **TCB Hygiene (`./scripts/check-tcb-hygiene.sh`):** **10/10 PASS** (`0` `.olean` files, `AGENTS.md` `13,743 <= 22,000` bytes, `prod_loc=90046 <= ceiling=90046` across 23 files in `crates/noble-pcc/src/`).
+* **Spec Dossiers & Red-Team Gates:** `freeze-mcp-json-gatekeeper-dossier.mjs --check-only` PASS (`dossier_blake3=65938c19289e3b64281972fd222b6ced2e0e7fda7fbc630d232e942f10a1ecfd`, `1,567` cases, **`25/25` `100%` mutants killed**); `spec-breaker.mjs --self-test --json` PASS (`9/9` adversarial cases, `10/10` committed dossiers audited).
+* **Verus + Vermilion Core:** `./scripts/verify-verus.sh` PASS (**`400 verified, 0 errors`, `64/64` obligations**); `./scripts/verify-vermilion-core.sh` PASS (**`extent_math` `135/135` `100.0%`**, total `563/681` passed / `44/57` functions / `267` audited obligations, `z3_used_for_lean_verified_obligations=false`).
+
+== 3. Honest Remaining Boundaries & Upstream Friction Audit
+
+* **Vermilion Z3 Elimination (`44/57` functions, `563/681` obligations = `82.7%`):** `extent_math.rs` is now **100% zero-Z3 verified (`135/135`, `20/20` functions)**; remaining `118/681` obligations sit in loop-invariant/sequence reasoning inside `elf64_loader.rs` (`38` failed; `parse_elf64_header` at `33/34`) and `interval_math.rs` (`80` failed), plus the remaining `noble-pcc-core` modules (`pvh_page_tables`, `cap_arena`, `elf64_symbols`). Pinned Verus (`400/400`) remains mandatory in CI until 100% of `noble-pcc-core` clears `#vrml_audit`.
+* **Further TCB Slimming:** `crates/noble-pcc/src/` dropped `-18.33%` (`110,257 -> 90,046` prod LOC). Remaining consolidation targets inside `noble-pcc/src/` include legacy `pcc_elf.rs` helpers and `release/check.rs` non-Option-B proof families as more kernels migrate to Option B.
+* **Upstream Friction:** `brittonr/vermilion`: lacked `SeqLib` `dropLast`/`subrange` lemmas, `bor_shl_eq_add` ordering, and deterministic `Result`/quantifier rungs needed for `noble-pcc-core` -> fixed upstream in `brittonr/vermilion` commit `9d615c0c198f0386cec3565773d60694e0ef6a96` (with `c285–c292` differential regression tests; local `main`, not pushed); `noble-lang`: `ReleaseChecker::certify` is `pub(crate)` and `LmsKeypair` is `#[cfg(test)]`, so external integration tests call the public Option B + LMS manifest verifier primitives directly until a public `certify_option_b` façade is exposed.
