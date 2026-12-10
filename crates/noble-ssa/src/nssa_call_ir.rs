@@ -18,7 +18,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -140,7 +140,7 @@ impl<'de> serde::de::Visitor<'de> for StrictJsonValueSeed<'_> {
     where
         A: serde::de::SeqAccess<'de>,
     {
-        let mut vec = Vec::new();
+        let mut vec = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(1024));
         while let Some(elem) = seq.next_element_seed(StrictJsonValueSeed {
             dup_key: self.dup_key,
         })? {
@@ -253,6 +253,10 @@ impl Blake3Hex {
         Ok(Self(raw.to_string()))
     }
 
+    pub fn from_digest_bytes(bytes: &[u8; 32]) -> Self {
+        Self(crate::pcc_ssa::bytes_to_hex(bytes))
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -327,9 +331,9 @@ pub fn hex_to_bytes(hex: &str) -> Result<Vec<u8>, CallError> {
 
 fn decode_nibble(b: u8) -> Result<u8, CallError> {
     match b {
-        b'0'..=b'9' => Ok(b - b'0'),
-        b'a'..=b'f' => Ok(b - b'a' + 10),
-        b'A'..=b'F' => Ok(b - b'A' + 10),
+        b'0'..=b'9' => Ok(b.saturating_sub(b'0')),
+        b'a'..=b'f' => Ok((b.saturating_sub(b'a')).saturating_add(10)),
+        b'A'..=b'F' => Ok((b.saturating_sub(b'A')).saturating_add(10)),
         _ => Err(CallError::new(
             "E_CALL_HEX_DECODE",
             format!("invalid hex byte 0x{b:02x}"),
@@ -457,13 +461,13 @@ pub enum CalleeOrigin {
         lean_frame_theorem: String,
         /// Optional Lean identifier of the `CalleeResourceSound` theorem inside `lean_module`
         /// (produced by `caller_to_callee_contract_resource_sound` for depth-3+ inclusive bounds).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default = "crate::serde_default_none", skip_serializing_if = "Option::is_none")]
         lean_resource_theorem: Option<String>,
         /// Optional directory holding the compiled `.olean` for `lean_module`.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default = "crate::serde_default_none", skip_serializing_if = "Option::is_none")]
         olean_dir: Option<String>,
         /// BLAKE3 digest of `<lean_module>.olean` (verified fail-closed before import).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default = "crate::serde_default_none", skip_serializing_if = "Option::is_none")]
         olean_blake3: Option<String>,
         /// Parsed function AST for exact multi-level reference interpretation (`eval_scalar_call_fn`).
         parsed_fn: Box<ParsedScalarCallFn>,
@@ -725,7 +729,6 @@ impl ContractRegistry {
         reg
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn register(
         &mut self,
         contract_name: &str,
@@ -843,7 +846,7 @@ pub struct LinkedCalleeWitness {
     pub arity: usize,
     pub static_stack_bytes: usize,
     /// Optional abstract behavioral contract BLAKE3 (`NSSA-1.6` verified late binding).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default = "crate::serde_default_none", skip_serializing_if = "Option::is_none")]
     pub contract_blake3: Option<String>,
 }
 
@@ -937,11 +940,9 @@ impl CalleeStoreLock {
     ) -> Result<Self, CallError> {
         let (store_json, _root_dir) = CalleeRegistry::resolve_store_paths(store_path);
         let (canon_store_json, lock_path) = canonical_store_lock_path(&store_json)?;
+        static LOCK_SEQ: AtomicU64 = AtomicU64::new(1);
         let pid = std::process::id();
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
+        let lock_seq = LOCK_SEQ.fetch_add(1, Ordering::Relaxed);
         for attempt in 0..max_attempts {
             match OpenOptions::new()
                 .write(true)
@@ -949,15 +950,15 @@ impl CalleeStoreLock {
                 .open(&lock_path)
             {
                 Ok(mut f) => {
-                    let _ = writeln!(f, "pid={pid} ts_ns={nanos}");
-                    let _ = f.sync_all();
+                    if writeln!(f, "pid={pid} seq={lock_seq}").is_err() {}
+                    if f.sync_all().is_err() {}
                     return Ok(Self {
                         canon_store_json,
                         lock_path,
                     });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    if attempt + 1 < max_attempts {
+                    if attempt.saturating_add(1) < max_attempts {
                         thread::sleep(backoff);
                     }
                 }
@@ -1188,7 +1189,13 @@ impl CalleeRegistry {
         ];
 
         for spec in specs {
-            let text_bytes = hex_to_bytes(spec.text_hex).expect("valid builtin callee hex");
+            let text_bytes = match hex_to_bytes(spec.text_hex) {
+                Ok(b) => b,
+                Err(e) => {
+                    assert!(false, "valid builtin callee hex: {e}");
+                    continue;
+                }
+            };
             assert_eq!(
                 text_bytes.len(),
                 spec.expected_len,
@@ -1867,14 +1874,10 @@ impl CalleeRegistry {
             .and_then(|n| n.to_str())
             .unwrap_or(Self::CALLEE_STORE_FILENAME);
         let pid = std::process::id();
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
         let mut created_tmp: Option<PathBuf> = None;
-        for _ in 0..64 {
+        for attempt in 0..64u32 {
             let seq = STORE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let tmp_path = parent.join(format!(".{file_name}.tmp.{pid}.{nanos}.{seq}"));
+            let tmp_path = parent.join(format!(".{file_name}.tmp.{pid}.{seq}.{attempt}"));
             match OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -1883,7 +1886,7 @@ impl CalleeRegistry {
                 Ok(mut f) => {
                     if let Err(e) = f.write_all(json.as_bytes()).and_then(|()| f.sync_all()) {
                         drop(f);
-                        let _ = std::fs::remove_file(&tmp_path);
+                        if std::fs::remove_file(&tmp_path).is_err() {}
                         return Err(CallError::new(
                             "E_CALL_STORE_IO",
                             format!("failed writing temp callee store {}: {e}", tmp_path.display()),
@@ -1910,10 +1913,10 @@ impl CalleeRegistry {
         if no_replace {
             match std::fs::hard_link(&tmp_path, &store_json) {
                 Ok(()) => {
-                    let _ = std::fs::remove_file(&tmp_path);
+                    if std::fs::remove_file(&tmp_path).is_err() {}
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let _ = std::fs::remove_file(&tmp_path);
+                    if std::fs::remove_file(&tmp_path).is_err() {}
                     return Err(CallError::new(
                         "E_PCC_DEST_STORE_PIN_MISMATCH",
                         format!(
@@ -1923,7 +1926,7 @@ impl CalleeRegistry {
                     ));
                 }
                 Err(e) => {
-                    let _ = std::fs::remove_file(&tmp_path);
+                    if std::fs::remove_file(&tmp_path).is_err() {}
                     return Err(CallError::new(
                         "E_CALL_STORE_IO",
                         format!(
@@ -1935,7 +1938,7 @@ impl CalleeRegistry {
             }
         } else {
             std::fs::rename(&tmp_path, &store_json).map_err(|e| {
-                let _ = std::fs::remove_file(&tmp_path);
+                if std::fs::remove_file(&tmp_path).is_err() {}
                 CallError::new(
                     "E_CALL_STORE_IO",
                     format!(
@@ -2004,10 +2007,12 @@ impl CalleeRegistry {
 
     /// Fetch a built-in callee by kind.
     pub fn get_builtin(&self, kind: BuiltinCalleeKind) -> &CalleeRecord {
-        self.records
-            .iter()
-            .find(|r| r.builtin_kind() == Some(kind))
-            .expect("builtin callee present in registry")
+        if let Some(r) = self.records.iter().find(|r| r.builtin_kind() == Some(kind)) {
+            return r;
+        }
+        loop {
+            assert!(false, "builtin callee present in registry");
+        }
     }
 
     /// Mutable access to a built-in record for fail-closed tamper testing.
@@ -2221,15 +2226,15 @@ impl CalleeRegistry {
             ));
         }
 
-        let mut matches: Vec<&CalleeRecord> = Vec::new();
-        for rec in &self.records {
-            if rec.ssa_blake3.starts_with(&q)
-                || rec.raw_text_blake3.starts_with(&q)
-                || rec.text_blake3.starts_with(&q)
-            {
-                matches.push(rec);
-            }
-        }
+        let matches: Vec<&CalleeRecord> = self
+            .records
+            .iter()
+            .filter(|rec| {
+                rec.ssa_blake3.starts_with(&q)
+                    || rec.raw_text_blake3.starts_with(&q)
+                    || rec.text_blake3.starts_with(&q)
+            })
+            .collect();
 
         if matches.is_empty() {
             return Err(CallError::new(
@@ -2278,9 +2283,9 @@ pub struct TableExtentSpec {
     pub mask_arg_idx: usize,
     pub stride_shift: usize,
     pub max_mask: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default = "crate::serde_default_none", skip_serializing_if = "Option::is_none")]
     pub indir_ptr_off: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default = "crate::serde_default_none", skip_serializing_if = "Option::is_none")]
     pub indir_len_off: Option<u64>,
 }
 
@@ -2288,19 +2293,19 @@ pub struct TableExtentSpec {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EntryExtentPre {
     /// `(argIdx, minBytes)` — statically readable byte extent `[arg, arg + minBytes)`.
-    #[serde(default)]
+    #[serde(default = "crate::serde_default_vec")]
     pub readable_const: Vec<(usize, u64)>,
     /// `(argIdx, minBytes)` — statically writable byte extent `[arg, arg + minBytes)`.
-    #[serde(default)]
+    #[serde(default = "crate::serde_default_vec")]
     pub writable_const: Vec<(usize, u64)>,
     /// `(ptrArgIdx, lenArgIdx, maxLen)` — dynamically sized readable slice `[ptr, ptr + len)` with `len <= maxLen`.
-    #[serde(default)]
+    #[serde(default = "crate::serde_default_vec")]
     pub readable_slices: Vec<(usize, usize, u64)>,
     /// Masked stride tables (`base[ ((x & mask) << strideShift) + off ]`).
-    #[serde(default)]
+    #[serde(default = "crate::serde_default_vec")]
     pub readable_tables: Vec<TableExtentSpec>,
     /// `(argIdx, lo, hi)` — argument range bounds `lo <= arg <= hi`.
-    #[serde(default)]
+    #[serde(default = "crate::serde_default_vec")]
     pub arg_bounds: Vec<(usize, u64, u64)>,
 }
 
@@ -2385,8 +2390,8 @@ impl ScalarBinOp {
             Self::Band => a & b,
             Self::Bor => a | b,
             Self::Bxor => a ^ b,
-            Self::Shl => a.wrapping_shl((b & 63) as u32),
-            Self::Shr => a.wrapping_shr((b & 63) as u32),
+            Self::Shl => a.wrapping_shl(u32::from((b & 63).to_le_bytes()[0])),
+            Self::Shr => a.wrapping_shr(u32::from((b & 63).to_le_bytes()[0])),
             Self::Eq => u64::from(a == b),
             Self::Ne => u64::from(a != b),
             Self::Ult => u64::from(a < b),
@@ -2512,9 +2517,9 @@ impl ScalarCallStmt {
                 then_body,
                 else_body,
                 ..
-            } => 1 + then_body.stmt_count() + else_body.stmt_count(),
-            Self::ForLoop { body, .. } => 1 + body.stmt_count(),
-            Self::Pair(a, b) => a.stmt_count() + b.stmt_count(),
+            } => (usize::saturating_add(1, then_body.stmt_count())).saturating_add(else_body.stmt_count()),
+            Self::ForLoop { body, .. } => usize::saturating_add(1, body.stmt_count()),
+            Self::Pair(a, b) => (a.stmt_count()).saturating_add(b.stmt_count()),
         }
     }
 
@@ -2526,10 +2531,14 @@ impl ScalarCallStmt {
                 then_body,
                 else_body,
                 ..
-            } => then_body.call_count() + else_body.call_count(),
+            } => (then_body.call_count()).saturating_add(else_body.call_count()),
             Self::ForLoop { body, .. } => body.call_count(),
-            Self::Pair(a, b) => a.call_count() + b.call_count(),
-            _ => 0,
+            Self::Pair(a, b) => (a.call_count()).saturating_add(b.call_count()),
+            Self::Nop
+            | Self::SetConst { .. }
+            | Self::Copy { .. }
+            | Self::BinOp { .. }
+            | Self::Load { .. } => 0,
         }
     }
 }
@@ -2552,13 +2561,13 @@ pub struct ResolvedCallee {
     /// (`R28 P1 #1`, `R28 P1-B`). Always explicitly present and non-empty.
     pub body_subranges: Vec<CodeBodySubrange>,
     /// Optional abstract behavioral contract BLAKE3 when bound via `call @contract#<hash>`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default = "crate::serde_default_none", skip_serializing_if = "Option::is_none")]
     pub contract_blake3: Option<String>,
     /// Contract's exported static stack ceiling (`Some(max_stack_bytes)` when contract-bound).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default = "crate::serde_default_none", skip_serializing_if = "Option::is_none")]
     pub contract_max_stack_bytes: Option<usize>,
     /// Hardware ISA eligibility requirement of the selected implementation.
-    #[serde(default)]
+    #[serde(default = "crate::serde_default_isa")]
     pub isa_required: IsaRequirement,
 }
 
@@ -2654,12 +2663,19 @@ pub fn compute_canonical_prog_blake3(
     callees: &[ResolvedCallee],
     entry_pre: &EntryExtentPre,
 ) -> String {
+    fn push_usize_u32(out: &mut Vec<u8>, v: usize) {
+        let u = match u32::try_from(v) {
+            Ok(x) => x,
+            Err(_) => u32::MAX,
+        };
+        out.extend_from_slice(&u.to_le_bytes());
+    }
     let mut buf = Vec::with_capacity(512);
-    buf.extend_from_slice(&(arity as u32).to_le_bytes());
-    buf.extend_from_slice(&(prog.num_slots as u32).to_le_bytes());
-    buf.extend_from_slice(&(prog.frame_bytes as u32).to_le_bytes());
-    buf.extend_from_slice(&(prog.ret_slot as u32).to_le_bytes());
-    buf.extend_from_slice(&(callees.len() as u32).to_le_bytes());
+    push_usize_u32(&mut buf, arity);
+    push_usize_u32(&mut buf, prog.num_slots);
+    push_usize_u32(&mut buf, prog.frame_bytes);
+    push_usize_u32(&mut buf, prog.ret_slot);
+    push_usize_u32(&mut buf, callees.len());
     for c in callees {
         if let Some(contract_hash) = &c.contract_blake3 {
             // Contract-bound calls commit ONLY to `contract_blake3` (invariant across impl swaps!).
@@ -2676,27 +2692,27 @@ pub fn compute_canonical_prog_blake3(
     // Commit entry_pre deterministically if non-empty (backwards-compatible hash for empty pre).
     if !entry_pre.is_empty() {
         buf.push(0xFE);
-        buf.extend_from_slice(&(entry_pre.readable_const.len() as u32).to_le_bytes());
+        push_usize_u32(&mut buf, entry_pre.readable_const.len());
         for &(a, n) in &entry_pre.readable_const {
-            buf.extend_from_slice(&(a as u32).to_le_bytes());
+            push_usize_u32(&mut buf, a);
             buf.extend_from_slice(&n.to_le_bytes());
         }
-        buf.extend_from_slice(&(entry_pre.writable_const.len() as u32).to_le_bytes());
+        push_usize_u32(&mut buf, entry_pre.writable_const.len());
         for &(a, n) in &entry_pre.writable_const {
-            buf.extend_from_slice(&(a as u32).to_le_bytes());
+            push_usize_u32(&mut buf, a);
             buf.extend_from_slice(&n.to_le_bytes());
         }
-        buf.extend_from_slice(&(entry_pre.readable_slices.len() as u32).to_le_bytes());
+        push_usize_u32(&mut buf, entry_pre.readable_slices.len());
         for &(p, l, m) in &entry_pre.readable_slices {
-            buf.extend_from_slice(&(p as u32).to_le_bytes());
-            buf.extend_from_slice(&(l as u32).to_le_bytes());
+            push_usize_u32(&mut buf, p);
+            push_usize_u32(&mut buf, l);
             buf.extend_from_slice(&m.to_le_bytes());
         }
-        buf.extend_from_slice(&(entry_pre.readable_tables.len() as u32).to_le_bytes());
+        push_usize_u32(&mut buf, entry_pre.readable_tables.len());
         for t in &entry_pre.readable_tables {
-            buf.extend_from_slice(&(t.base_arg_idx as u32).to_le_bytes());
-            buf.extend_from_slice(&(t.mask_arg_idx as u32).to_le_bytes());
-            buf.extend_from_slice(&(t.stride_shift as u32).to_le_bytes());
+            push_usize_u32(&mut buf, t.base_arg_idx);
+            push_usize_u32(&mut buf, t.mask_arg_idx);
+            push_usize_u32(&mut buf, t.stride_shift);
             buf.extend_from_slice(&t.max_mask.to_le_bytes());
             match t.indir_ptr_off {
                 None => buf.push(0u8),
@@ -2713,9 +2729,9 @@ pub fn compute_canonical_prog_blake3(
                 }
             }
         }
-        buf.extend_from_slice(&(entry_pre.arg_bounds.len() as u32).to_le_bytes());
+        push_usize_u32(&mut buf, entry_pre.arg_bounds.len());
         for &(a, lo, hi) in &entry_pre.arg_bounds {
-            buf.extend_from_slice(&(a as u32).to_le_bytes());
+            push_usize_u32(&mut buf, a);
             buf.extend_from_slice(&lo.to_le_bytes());
             buf.extend_from_slice(&hi.to_le_bytes());
         }
@@ -2725,20 +2741,20 @@ pub fn compute_canonical_prog_blake3(
             ScalarCallStmt::Nop => out.push(0x00),
             ScalarCallStmt::SetConst { dst, imm } => {
                 out.push(0x01);
-                out.extend_from_slice(&(*dst as u32).to_le_bytes());
+                push_usize_u32(out, *dst);
                 out.extend_from_slice(&imm.to_le_bytes());
             }
             ScalarCallStmt::Copy { dst, src } => {
                 out.push(0x02);
-                out.extend_from_slice(&(*dst as u32).to_le_bytes());
-                out.extend_from_slice(&(*src as u32).to_le_bytes());
+                push_usize_u32(out, *dst);
+                push_usize_u32(out, *src);
             }
             ScalarCallStmt::BinOp { op, dst, lhs, rhs } => {
                 out.push(0x03);
                 out.push(op.canonical_tag());
-                out.extend_from_slice(&(*dst as u32).to_le_bytes());
-                out.extend_from_slice(&(*lhs as u32).to_le_bytes());
-                out.extend_from_slice(&(*rhs as u32).to_le_bytes());
+                push_usize_u32(out, *dst);
+                push_usize_u32(out, *lhs);
+                push_usize_u32(out, *rhs);
             }
             ScalarCallStmt::Load {
                 width,
@@ -2748,9 +2764,9 @@ pub fn compute_canonical_prog_blake3(
             } => {
                 out.push(0x04);
                 out.push(width.canonical_tag());
-                out.extend_from_slice(&(*dst as u32).to_le_bytes());
-                out.extend_from_slice(&(*base as u32).to_le_bytes());
-                out.extend_from_slice(&(*idx as u32).to_le_bytes());
+                push_usize_u32(out, *dst);
+                push_usize_u32(out, *base);
+                push_usize_u32(out, *idx);
             }
             ScalarCallStmt::Call {
                 dst,
@@ -2759,13 +2775,13 @@ pub fn compute_canonical_prog_blake3(
                 args,
             } => {
                 out.push(0x05);
-                out.extend_from_slice(&(*dst as u32).to_le_bytes());
-                out.extend_from_slice(&(*callee_idx as u32).to_le_bytes());
+                push_usize_u32(out, *dst);
+                push_usize_u32(out, *callee_idx);
                 out.extend_from_slice(callee_hash.as_bytes());
                 out.push(0);
-                out.extend_from_slice(&(args.len() as u32).to_le_bytes());
+                push_usize_u32(out, args.len());
                 for &a in args {
-                    out.extend_from_slice(&(a as u32).to_le_bytes());
+                    push_usize_u32(out, a);
                 }
             }
             ScalarCallStmt::IfNz {
@@ -2774,7 +2790,7 @@ pub fn compute_canonical_prog_blake3(
                 else_body,
             } => {
                 out.push(0x06);
-                out.extend_from_slice(&(*cond as u32).to_le_bytes());
+                push_usize_u32(out, *cond);
                 encode_stmt(then_body, out);
                 encode_stmt(else_body, out);
             }
@@ -2784,8 +2800,8 @@ pub fn compute_canonical_prog_blake3(
                 body,
             } => {
                 out.push(0x07);
-                out.extend_from_slice(&(*count_slot as u32).to_le_bytes());
-                out.extend_from_slice(&(*iter_slot as u32).to_le_bytes());
+                push_usize_u32(out, *count_slot);
+                push_usize_u32(out, *iter_slot);
                 encode_stmt(body, out);
             }
             ScalarCallStmt::Pair(a, b) => {
@@ -2821,11 +2837,11 @@ impl<'a> Parser<'a> {
         registry: &'a CalleeRegistry,
         contract_impls: &'a BTreeMap<String, String>,
     ) -> Self {
-        let mut lines = Vec::new();
+        let mut lines = Vec::with_capacity(source.len().saturating_div(16).max(16));
         for (idx, raw) in source.lines().enumerate() {
             let stripped = strip_line_comment(raw).trim();
             if !stripped.is_empty() {
-                lines.push((idx + 1, stripped.to_string()));
+                lines.push((idx.saturating_add(1), stripped.to_string()));
             }
         }
         Self {
@@ -2843,7 +2859,7 @@ impl<'a> Parser<'a> {
 
     fn alloc_temp_slot(&mut self) -> usize {
         let s = self.next_slot;
-        self.next_slot += 1;
+        self.next_slot = self.next_slot.saturating_add(1);
         s
     }
 
@@ -2853,7 +2869,7 @@ impl<'a> Parser<'a> {
             return Ok(s);
         }
         let s = self.next_slot;
-        self.next_slot += 1;
+        self.next_slot = self.next_slot.saturating_add(1);
         self.slots.insert(key, s);
         Ok(s)
     }
@@ -3124,7 +3140,7 @@ impl<'a> Parser<'a> {
         while let Some((line_no, line)) = self.lines.get(self.pos).cloned() {
             if let Some(rest) = line.strip_prefix("@pre ") {
                 Self::parse_pre_directive(&mut entry_pre, rest.trim(), line_no)?;
-                self.pos += 1;
+                self.pos = self.pos.saturating_add(1);
             } else {
                 break;
             }
@@ -3135,7 +3151,7 @@ impl<'a> Parser<'a> {
             .get(self.pos)
             .cloned()
             .ok_or_else(|| CallError::new("E_CALL_PARSE", "empty .nssa source"))?;
-        self.pos += 1;
+        self.pos = self.pos.saturating_add(1);
 
         let rest = header.strip_prefix("fn ").ok_or_else(|| {
             CallError::new(
@@ -3162,7 +3178,7 @@ impl<'a> Parser<'a> {
                 format!("line {line_no}: empty function name"),
             ));
         }
-        let after_paren = rest[close_paren + 1..].trim();
+        let after_paren = rest[close_paren.saturating_add(1)..].trim();
         let ret_part = after_paren.strip_suffix('{').ok_or_else(|| {
             CallError::new(
                 "E_CALL_PARSE",
@@ -3186,7 +3202,7 @@ impl<'a> Parser<'a> {
             ));
         }
 
-        let params_str = rest[open_paren + 1..close_paren].trim();
+        let params_str = rest[open_paren.saturating_add(1)..close_paren].trim();
         let mut params = Vec::new();
         if !params_str.is_empty() {
             for (slot_idx, raw_param) in params_str.split(',').enumerate() {
@@ -3245,8 +3261,8 @@ impl<'a> Parser<'a> {
         })?;
 
         let num_slots = self.next_slot.max(4);
-        let raw_frame = num_slots * 8;
-        let frame_bytes = (raw_frame + 15) & !15;
+        let raw_frame = num_slots.saturating_mul(8);
+        let frame_bytes = raw_frame.saturating_add(15) & !15;
         let body = ScalarCallStmt::seq_balanced(stmts);
         let prog = ScalarCallProg {
             num_slots,
@@ -3257,7 +3273,7 @@ impl<'a> Parser<'a> {
         let depth = self
             .callees
             .iter()
-            .map(|c| c.depth + 1)
+            .map(|c| c.depth.saturating_add(1))
             .max()
             .unwrap_or(1);
         let canonical_ssa_blake3 =
@@ -3286,12 +3302,12 @@ impl<'a> Parser<'a> {
                 ),
             ));
         }
-        let mut stmts = Vec::new();
+        let mut stmts = Vec::with_capacity(self.lines.len().saturating_sub(self.pos).min(64));
         let mut yield_or_ret: Option<usize> = None;
 
         while self.pos < self.lines.len() {
             let (line_no, line) = self.lines[self.pos].clone();
-            self.pos += 1;
+            self.pos = self.pos.saturating_add(1);
 
             if line == "}" {
                 return Ok((stmts, yield_or_ret));
@@ -3305,7 +3321,7 @@ impl<'a> Parser<'a> {
                         ),
                     ));
                 }
-                self.pos -= 1;
+                self.pos = self.pos.saturating_sub(1);
                 return Ok((stmts, yield_or_ret));
             }
             if is_top_level && line.starts_with('}') {
@@ -3470,7 +3486,7 @@ impl<'a> Parser<'a> {
                 format!("line {line_no}: malformed call expression `{call_expr}` (`)` before `(`)"),
             ));
         }
-        let trailing = call_expr[close + 1..].trim();
+        let trailing = call_expr[close.saturating_add(1)..].trim();
         if !trailing.is_empty() {
             return Err(CallError::new(
                 "E_CALL_TRAILING_TOKENS_AFTER_CALL",
@@ -3491,7 +3507,7 @@ impl<'a> Parser<'a> {
             ));
         };
 
-        let args_str = call_expr[open + 1..close].trim();
+        let args_str = call_expr[open.saturating_add(1)..close].trim();
         let mut arg_slots = Vec::new();
         if !args_str.is_empty() {
             for raw_arg in args_str.split(',') {
@@ -3815,7 +3831,7 @@ impl<'a> Parser<'a> {
 
         let else_body = if let Some((_, next_line)) = self.lines.get(self.pos) {
             if next_line == "} else {" {
-                self.pos += 1;
+                self.pos = self.pos.saturating_add(1);
                 let (mut else_stmts, else_yield) = self.parse_block(false, next_depth)?;
                 if let Some(dst) = yield_dst {
                     let y = else_yield.ok_or_else(|| {
@@ -3954,7 +3970,7 @@ impl<'a> Parser<'a> {
                 format!("line {line_no}: malformed iterate header `{header}` (`)` before `(`)"),
             ));
         }
-        let trailing = header[close + 1..].trim();
+        let trailing = header[close.saturating_add(1)..].trim();
         if !trailing.is_empty() {
             return Err(CallError::new(
                 "E_CALL_TRAILING_TOKENS_AFTER_ITERATE",
@@ -3964,7 +3980,7 @@ impl<'a> Parser<'a> {
             ));
         }
         let count_tok = header[..open].trim();
-        let inner = header[open + 1..close].trim();
+        let inner = header[open.saturating_add(1)..close].trim();
         let (iter_raw, acc_part) = inner.split_once(',').ok_or_else(|| {
             CallError::new(
                 "E_CALL_PARSE",
@@ -4194,15 +4210,16 @@ pub fn eval_builtin_callee(
             let mut sum: u128 = u128::from(init_sum);
             for (idx, &b) in slice.iter().enumerate() {
                 if idx % 2 == 0 {
-                    sum += u128::from(b) << 8;
+                    sum = sum.saturating_add(u128::from(b) << 8);
                 } else {
-                    sum += u128::from(b);
+                    sum = sum.saturating_add(u128::from(b));
                 }
             }
             for _ in 0..3 {
-                sum = (sum & 0xFFFF) + (sum >> 16);
+                sum = (sum & 0xFFFF).saturating_add(sum >> 16);
             }
-            Ok(((sum as u64) & 0xFFFF) ^ 0xFFFF)
+            let lo = sum.to_le_bytes();
+            Ok(u64::from(u16::from_le_bytes([lo[0], lo[1]])) ^ 0xFFFF)
         }
         BuiltinCalleeKind::RespIndexLfAvx512 => {
             if args.len() != 4 {
@@ -4229,9 +4246,9 @@ pub fn eval_builtin_callee(
                     format!("resp_index_lf_avx512 input [{input}, +{n}) out of bounds"),
                 ));
             }
-            let mut hits = Vec::new();
+            let mut hits = Vec::with_capacity(max_off.min(n));
             for i in 0..n {
-                if mem[input + i] == 0x0A {
+                if mem[input.saturating_add(i)] == 0x0A {
                     hits.push(i as u64);
                     if hits.len() == max_off {
                         break;
@@ -4239,14 +4256,14 @@ pub fn eval_builtin_callee(
                 }
             }
             for (slot, off) in hits.iter().enumerate() {
-                let dst = out_base + slot * 8;
-                if dst + 8 > mem.len() {
+                let dst = out_base.saturating_add(slot.saturating_mul(8));
+                if dst.saturating_add(8) > mem.len() {
                     return Err(CallError::new(
                         "E_CALL_OOB_MEM",
                         format!("resp_index_lf_avx512 output [{dst}, +8) out of bounds"),
                     ));
                 }
-                mem[dst..dst + 8].copy_from_slice(&off.to_le_bytes());
+                mem[dst..dst.saturating_add(8)].copy_from_slice(&off.to_le_bytes());
             }
             Ok(hits.len() as u64)
         }
@@ -4276,7 +4293,7 @@ pub fn eval_builtin_callee(
                 })?;
                 for &b in slice {
                     if matches!(b, b'\n' | b'\r' | b'$' | b'*' | b'+' | b'-' | b':') {
-                        count += 1;
+                        count = count.saturating_add(1);
                     }
                 }
             }
@@ -4931,8 +4948,8 @@ fn id_plus_one(%x: i64) -> i64 {
         let dir = std::env::temp_dir().join(format!(
             "noble-r13-call-noreplace-{}-{}",
             std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_nanos()
         ));

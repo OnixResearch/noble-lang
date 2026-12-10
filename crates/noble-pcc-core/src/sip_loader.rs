@@ -474,7 +474,7 @@ pub fn validate_sip_admission(
         None => return Err(SipLoaderError::CodePageUnalignedOrNull),
     };
 
-    let world_len: u64 = (contract.world_arena_pages as u64) * PAGE_SIZE_4K;
+    let world_len: u64 = match (contract.world_arena_pages as u64).checked_mul(PAGE_SIZE_4K) { Some(v) => v, None => return Err(SipLoaderError::WorldArenaUnalignedOrNull) };
     let world_rem = world_rw_base % PAGE_SIZE_4K;
     if world_rw_base == 0 || world_rem != 0 {
         return Err(SipLoaderError::WorldArenaUnalignedOrNull);
@@ -540,7 +540,7 @@ pub fn validate_sip_admission(
             }
             return Err(SipLoaderError::ArenaConflict);
         }
-        i += 1;
+        i = i.saturating_add(1);
     }
 
     #[cfg(verus_keep_ghost)]

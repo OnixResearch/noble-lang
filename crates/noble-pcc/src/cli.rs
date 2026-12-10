@@ -25,11 +25,11 @@ use crate::release::receipt::{
 };
 
 fn collect_flag_vals(args: &[String], flag: &str, singleton: bool) -> Result<Vec<String>, PccElfError> {
-    let mut vals = Vec::new();
+    let mut vals = Vec::with_capacity(args.len() / 2);
     let mut i = 0usize;
     while i < args.len() {
         if args[i] == flag {
-            let Some(val) = args.get(i + 1) else {
+            let Some(val) = args.get(i.saturating_add(1)) else {
                 return Err(PccElfError::new("E_USAGE", format!("{flag} requires a value")));
             };
             if val.trim().is_empty() || val.starts_with("--") {
@@ -39,9 +39,9 @@ fn collect_flag_vals(args: &[String], flag: &str, singleton: bool) -> Result<Vec
                 return Err(PccElfError::new("E_USAGE", format!("duplicate singleton flag {flag}")));
             }
             vals.push(val.clone());
-            i += 2;
+            i = i.saturating_add(2);
         } else {
-            i += 1;
+            i = i.saturating_add(1);
         }
     }
     Ok(vals)
@@ -95,15 +95,15 @@ pub fn check_flag_allowlist(
     while idx < rest.len() {
         let tok = rest[idx].as_str();
         if value_flags.contains(&tok) {
-            if idx + 1 >= rest.len() {
+            if idx.saturating_add(1) >= rest.len() {
                 return Err(PccElfError::new("E_USAGE", format!("{cmd}: flag `{tok}` requires a value")));
             }
-            idx += 2;
+            idx = idx.saturating_add(2);
         } else if bool_flags.contains(&tok) {
             if !seen_bools.insert(tok) {
                 return Err(PccElfError::new("E_USAGE", format!("{cmd}: duplicate flag `{tok}`")));
             }
-            idx += 1;
+            idx = idx.saturating_add(1);
         } else {
             return Err(PccElfError::new(unknown_code, format!("{cmd}: unknown or unexpected argument `{tok}`")));
         }

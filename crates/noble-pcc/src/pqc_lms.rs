@@ -255,15 +255,13 @@ pub fn keccak_f1600(st: &mut [u64; 25]) {
 #[inline]
 fn xor_byte_into_state(st: &mut [u64; 25], pos: usize, b: u8) {
     let lane = pos / 8;
-    let shift = (pos % 8) * 8;
+    let shift = ((pos % 8)).saturating_mul(8);
     st[lane] ^= u64::from(b) << shift;
 }
 
 #[inline]
 fn read_byte_from_state(st: &[u64; 25], pos: usize) -> u8 {
-    let lane = pos / 8;
-    let shift = (pos % 8) * 8;
-    ((st[lane] >> shift) & 0xff) as u8
+    st[pos / 8].to_le_bytes()[pos % 8]
 }
 
 /// Exact FIPS 202 Keccak sponge (`rate` in bytes, `pad_byte` domain suffix).
@@ -272,26 +270,26 @@ fn keccak_sponge(rate: usize, pad_byte: u8, input: &[u8], output: &mut [u8]) {
     let mut offset = 0usize;
     while input.len().saturating_sub(offset) >= rate {
         for i in 0..rate {
-            xor_byte_into_state(&mut st, i, input[offset + i]);
+            xor_byte_into_state(&mut st, i, input[offset.saturating_add(i)]);
         }
         keccak_f1600(&mut st);
-        offset += rate;
+        offset = offset.saturating_add(rate);
     }
-    let rem = input.len() - offset;
+    let rem = (input.len()).saturating_sub(offset);
     for i in 0..rem {
-        xor_byte_into_state(&mut st, i, input[offset + i]);
+        xor_byte_into_state(&mut st, i, input[offset.saturating_add(i)]);
     }
     xor_byte_into_state(&mut st, rem, pad_byte);
-    xor_byte_into_state(&mut st, rate - 1, 0x80);
+    xor_byte_into_state(&mut st, rate.saturating_sub(1), 0x80);
     keccak_f1600(&mut st);
 
     let mut out_off = 0usize;
     while out_off < output.len() {
-        let take = (output.len() - out_off).min(rate);
+        let take = (output.len()).saturating_sub(out_off).min(rate);
         for i in 0..take {
-            output[out_off + i] = read_byte_from_state(&st, i);
+            output[out_off.saturating_add(i)] = read_byte_from_state(&st, i);
         }
-        out_off += take;
+        out_off = out_off.saturating_add(take);
         if out_off < output.len() {
             keccak_f1600(&mut st);
         }
@@ -331,7 +329,7 @@ pub fn shake256_32(msg: &[u8]) -> [u8; 32] {
 /// Encode bytes as lowercase hexadecimal.
 pub fn encode_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
+    let mut out = String::with_capacity((bytes.len()).saturating_mul(2));
     for &b in bytes {
         out.push(HEX[(b >> 4) as usize] as char);
         out.push(HEX[(b & 0x0f) as usize] as char);
@@ -359,9 +357,9 @@ pub fn decode_hex(hex: &str) -> Result<Vec<u8>, LmsError> {
 
 fn hex_nibble(b: u8) -> Result<u8, LmsError> {
     match b {
-        b'0'..=b'9' => Ok(b - b'0'),
-        b'a'..=b'f' => Ok(b - b'a' + 10),
-        b'A'..=b'F' => Ok(b - b'A' + 10),
+        b'0'..=b'9' => Ok(b.saturating_sub(b'0')),
+        b'a'..=b'f' => Ok((b.saturating_sub(b'a')).saturating_add(10)),
+        b'A'..=b'F' => Ok((b.saturating_sub(b'A')).saturating_add(10)),
         other => Err(LmsError::new(
             E_LMS_BAD_HEX,
             format!("invalid hex byte 0x{other:02x}"),
@@ -379,7 +377,7 @@ pub fn ct_root_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
 }
 
 fn read_u32_be(buf: &[u8], off: usize) -> u32 {
-    u32::from_be_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+    u32::from_be_bytes([buf[off], buf[off.saturating_add(1)], buf[off.saturating_add(2)], buf[off.saturating_add(3)]])
 }
 
 // ============================================================================
@@ -519,13 +517,13 @@ impl LmsSignature {
         c.copy_from_slice(&bytes[8..40]);
         let mut y = [[0u8; 32]; LMOTS_P];
         for (i, slot) in y.iter_mut().enumerate() {
-            let start = 40 + i * 32;
-            slot.copy_from_slice(&bytes[start..start + 32]);
+            let start = usize::saturating_add(40, i.saturating_mul(32));
+            slot.copy_from_slice(&bytes[start..start.saturating_add(32)]);
         }
         let mut path = [[0u8; 32]; LMS_TREE_HEIGHT];
         for (k, slot) in path.iter_mut().enumerate() {
-            let start = 1132 + k * 32;
-            slot.copy_from_slice(&bytes[start..start + 32]);
+            let start = usize::saturating_add(1132, k.saturating_mul(32));
+            slot.copy_from_slice(&bytes[start..start.saturating_add(32)]);
         }
         Ok(Self {
             q,
@@ -659,7 +657,7 @@ fn lmots_chain_step(tree_i: &[u8; 16], q_be: &[u8; 4], i: u16, j: u8, tmp: &[u8;
 fn lmots_q_with_cksm(q_hash: &[u8; 32]) -> [u8; LMOTS_P] {
     let mut sum: u16 = 0;
     for &b in q_hash {
-        sum += 255 - u16::from(b);
+        sum = sum.saturating_add(u16::saturating_sub(255, u16::from(b)));
     }
     let mut out = [0u8; LMOTS_P];
     out[0..32].copy_from_slice(q_hash);
@@ -674,15 +672,15 @@ fn lmots_derive_kc(tree_i: &[u8; 16], q_be: &[u8; 4], zs: &[[u8; 32]; LMOTS_P]) 
     buf[16..20].copy_from_slice(q_be);
     buf[20..22].copy_from_slice(&D_PBLC);
     for (idx, z) in zs.iter().enumerate() {
-        let start = 22 + idx * 32;
-        buf[start..start + 32].copy_from_slice(z);
+        let start = usize::saturating_add(22, idx.saturating_mul(32));
+        buf[start..start.saturating_add(32)].copy_from_slice(z);
     }
     shake256_32(&buf)
 }
 
 /// Compute `leaf = SHAKE256_32(I || u32be(32 + q) || D_LEAF || Kc)`.
 fn lms_leaf_hash(tree_i: &[u8; 16], q: u32, kc: &[u8; 32]) -> [u8; 32] {
-    let node_num = LMS_MAX_LEAVES + q;
+    let node_num = u32::saturating_add(LMS_MAX_LEAVES, q);
     let mut buf = [0u8; 16 + 4 + 2 + 32];
     buf[0..16].copy_from_slice(tree_i);
     buf[16..20].copy_from_slice(&node_num.to_be_bytes());
@@ -716,7 +714,7 @@ fn lms_compute_root(tree_i: &[u8; 16], sig: &LmsSignature, msg: &[u8]) -> [u8; 3
     let q_be = q.to_be_bytes();
 
     // Q = SHAKE256_32(I || u32be(q) || D_MESG || C || msg)
-    let mut q_in = Vec::with_capacity(16 + 4 + 2 + 32 + msg.len());
+    let mut q_in = Vec::with_capacity(usize::saturating_add(16 + 4 + 2 + 32, msg.len()));
     q_in.extend_from_slice(tree_i);
     q_in.extend_from_slice(&q_be);
     q_in.extend_from_slice(&D_MESG);
@@ -727,19 +725,19 @@ fn lms_compute_root(tree_i: &[u8; 16], sig: &LmsSignature, msg: &[u8]) -> [u8; 3
 
     // Recover 34 LM-OTS chain endpoints z[0..33]
     let mut zs = [[0u8; 32]; LMOTS_P];
-    for i in 0..LMOTS_P {
+    for (i, i_u16) in (0..LMOTS_P).zip(0u16..) {
         let a = q_cksm[i];
         let mut tmp = y[i];
         let mut j = a;
         while j < 255 {
-            tmp = lmots_chain_step(tree_i, &q_be, i as u16, j, &tmp);
-            j += 1;
+            tmp = lmots_chain_step(tree_i, &q_be, i_u16, j, &tmp);
+            j = j.saturating_add(1);
         }
         zs[i] = tmp;
     }
 
     let kc = lmots_derive_kc(tree_i, &q_be, &zs);
-    let mut node_num = LMS_MAX_LEAVES + q;
+    let mut node_num = u32::saturating_add(LMS_MAX_LEAVES, q);
     let mut cur = lms_leaf_hash(tree_i, q, &kc);
 
     for sibling in path {
@@ -859,13 +857,7 @@ pub fn canonical_approval_signing_message(
         )
     })?;
     let mut out = Vec::with_capacity(
-        LMS_APPROVAL_SIGNING_DOMAIN.len()
-            + 1
-            + 128
-            + 4
-            + approved_by.len()
-            + 4
-            + approved_at_utc.len(),
+        ((((((LMS_APPROVAL_SIGNING_DOMAIN.len()).saturating_add(1)).saturating_add(128)).saturating_add(4)).saturating_add(approved_by.len())).saturating_add(4)).saturating_add(approved_at_utc.len()),
     );
     out.extend_from_slice(LMS_APPROVAL_SIGNING_DOMAIN.as_bytes());
     out.push(0u8);
@@ -887,7 +879,7 @@ pub fn canonical_receipt_signing_message(
     artifact_blake3: &[u8; 32],
     claim_id: &[u8; 32],
 ) -> Vec<u8> {
-    let mut out = Vec::with_capacity(LMS_RECEIPT_SIGNING_DOMAIN.len() + 1 + 96);
+    let mut out = Vec::with_capacity(((LMS_RECEIPT_SIGNING_DOMAIN.len()).saturating_add(1)).saturating_add(96));
     out.extend_from_slice(LMS_RECEIPT_SIGNING_DOMAIN.as_bytes());
     out.push(0u8);
     out.extend_from_slice(receipt_blake3);
@@ -904,7 +896,7 @@ pub fn canonical_spec_manifest_signing_message(
     contract_id: &[u8; 32],
     abi_id: &[u8; 32],
 ) -> Vec<u8> {
-    let mut out = Vec::with_capacity(LMS_SPEC_MANIFEST_DOMAIN.len() + 1 + 128);
+    let mut out = Vec::with_capacity(((LMS_SPEC_MANIFEST_DOMAIN.len()).saturating_add(1)).saturating_add(128));
     out.extend_from_slice(LMS_SPEC_MANIFEST_DOMAIN.as_bytes());
     out.push(0u8);
     out.extend_from_slice(manifest_blake3);

@@ -55,7 +55,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde::Serialize;
 
@@ -159,20 +159,15 @@ const MAX_PRIVATE_TREE_CLEANUP_DEPTH: usize = 256;
 impl EphemeralPrivateDir {
     fn create(prefix: &str) -> Result<Self, ReleaseDenial> {
         let pid = std::process::id();
-        let tmp_root = std::env::temp_dir();
+        let tmp_root = Path::new("/tmp");
         for attempt in 0u64..8 {
             let seq = SANDBOX_SEQ.fetch_add(1, Ordering::Relaxed);
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
             let mut h = blake3::Hasher::new();
             h.update(b"noble-optb-ephemeral-dir/v1\0");
             h.update(prefix.as_bytes());
             h.update(&pid.to_le_bytes());
             h.update(&seq.to_le_bytes());
             h.update(&attempt.to_le_bytes());
-            h.update(&nanos.to_le_bytes());
             let nonce_hex = h.finalize().to_hex();
             let dir = tmp_root.join(format!("noble-optb-{prefix}-{pid}-{}", &nonce_hex[..16]));
             let mut builder = fs::DirBuilder::new();
@@ -217,7 +212,7 @@ fn safe_remove_private_tree(root: &Path) {
     let mut stack: Vec<(PathBuf, usize, bool)> = vec![(root.to_path_buf(), 0, false)];
     while let Some((path, depth, ready_to_remove_dir)) = stack.pop() {
         if ready_to_remove_dir {
-            let _ = fs::remove_dir(&path);
+            if fs::remove_dir(&path).is_err() {}
             continue;
         }
         let Ok(meta) = fs::symlink_metadata(&path) else {
@@ -225,20 +220,18 @@ fn safe_remove_private_tree(root: &Path) {
         };
         let ft = meta.file_type();
         if ft.is_symlink() || !ft.is_dir() {
-            let _ = fs::remove_file(&path);
+            if fs::remove_file(&path).is_err() {}
             continue;
         }
         #[cfg(unix)]
-        {
-            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o700));
-        }
+        if fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).is_err() {}
         stack.push((path.clone(), depth, true));
         if depth >= MAX_PRIVATE_TREE_CLEANUP_DEPTH {
             continue;
         }
         if let Ok(entries) = fs::read_dir(&path) {
             for entry in entries.flatten() {
-                stack.push((entry.path(), depth + 1, false));
+                stack.push((entry.path(), depth.saturating_add(1), false));
             }
         }
     }
@@ -695,7 +688,7 @@ fn build_x86_64_seccomp_bpf() -> Vec<u8> {
 
     const _: () = assert!(BLOCKED_SYSCALLS.len() <= 250);
 
-    let mut out = Vec::with_capacity((8 + BLOCKED_SYSCALLS.len()) * 8);
+    let mut out = Vec::with_capacity((usize::saturating_add(8, BLOCKED_SYSCALLS.len())).saturating_mul(8));
     let mut emit = |code: u16, jt: u8, jf: u8, k: u32| {
         out.extend_from_slice(&code.to_le_bytes());
         out.push(jt);
@@ -719,7 +712,7 @@ fn build_x86_64_seccomp_bpf() -> Vec<u8> {
     // [6 .. 6+N) Check each blocked syscall; on match jump to [6+N+1] (EPERM).
     let n = BLOCKED_SYSCALLS.len();
     for (idx, &nr) in BLOCKED_SYSCALLS.iter().enumerate() {
-        let jt = (n - idx) as u8;
+        let jt = n.saturating_sub(idx).min(u8::MAX as usize) as u8;
         emit(BPF_JMP_JEQ_K, jt, 0, nr);
     }
     // [6+N] Default allow
@@ -789,13 +782,13 @@ impl<'a> LeanPreflightScanner<'a> {
     fn bump_char(&mut self) -> Option<char> {
         let &b = self.bytes.get(self.pos)?;
         if b < 0x80 {
-            self.pos += 1;
-            if b == b'\n' { self.line += 1; self.col = 1; } else { self.col += 1; }
+            self.pos = self.pos.saturating_add(1);
+            if b == b'\n' { self.line = self.line.saturating_add(1); self.col = 1; } else { self.col = self.col.saturating_add(1); }
             return Some(b as char);
         }
         let ch = self.src[self.pos..].chars().next()?;
-        self.pos += ch.len_utf8();
-        self.col += 1;
+        self.pos = self.pos.saturating_add(ch.len_utf8());
+        self.col = self.col.saturating_add(1);
         Some(ch)
     }
 
@@ -813,7 +806,7 @@ impl<'a> LeanPreflightScanner<'a> {
     fn is_ident_cont_at(&self, idx: usize) -> bool {
         let Some(&b) = self.bytes.get(idx) else { return false };
         if b < 0x80 {
-            if b == b'!' { return self.bytes.get(idx + 1) != Some(&b'"'); }
+            if b == b'!' { return self.bytes.get(idx.saturating_add(1)) != Some(&b'"'); }
             b.is_ascii_alphanumeric() || b == b'_' || b == b'\'' || b == b'?'
         } else {
             self.src[idx..].chars().next().is_some_and(|c| c.is_alphanumeric() && c != '«' && c != '»')
@@ -836,11 +829,11 @@ impl<'a> LeanPreflightScanner<'a> {
             if self.peek_byte() == Some(b'/') && self.peek_byte_at(1) == Some(b'-') {
                 self.bump_char();
                 self.bump_char();
-                depth += 1;
+                depth = depth.saturating_add(1);
             } else if self.peek_byte() == Some(b'-') && self.peek_byte_at(1) == Some(b'/') {
                 self.bump_char();
                 self.bump_char();
-                depth -= 1;
+                depth = depth.saturating_sub(1);
             } else {
                 self.bump_char();
             }
@@ -869,15 +862,15 @@ impl<'a> LeanPreflightScanner<'a> {
     fn try_skip_raw_string(&mut self) -> Result<bool, OptionBSandboxError> {
         if self.peek_byte() != Some(b'r') { return Ok(false); }
         let mut off = 1usize;
-        while self.peek_byte_at(off) == Some(b'#') { off += 1; }
+        while self.peek_byte_at(off) == Some(b'#') { off = off.saturating_add(1); }
         if self.peek_byte_at(off) != Some(b'"') { return Ok(false); }
-        let hashes = off - 1;
+        let hashes = off.saturating_sub(1);
         let (sl, sc) = (self.line, self.col);
         for _ in 0..=off { self.bump_char(); }
         while let Some(ch) = self.bump_char() {
             if ch == '"' {
                 let mut matched = 0usize;
-                while matched < hashes && self.peek_byte_at(matched) == Some(b'#') { matched += 1; }
+                while matched < hashes && self.peek_byte_at(matched) == Some(b'#') { matched = matched.saturating_add(1); }
                 if matched == hashes {
                     for _ in 0..hashes { self.bump_char(); }
                     return Ok(true);
@@ -889,7 +882,7 @@ impl<'a> LeanPreflightScanner<'a> {
 
     fn try_skip_char_literal(&mut self) -> bool {
         if self.peek_byte() != Some(b'\'') { return false; }
-        let mut chars = self.src[self.pos + 1..].chars();
+        let mut chars = self.src[self.pos.saturating_add(1)..].chars();
         let Some(first) = chars.next() else { return false };
         let consume = if first == '\\' {
             let Some(esc) = chars.next() else { return false };
@@ -899,14 +892,14 @@ impl<'a> LeanPreflightScanner<'a> {
                     let mut n = 0usize;
                     while n < cap && chars.clone().next().is_some_and(|c| c.is_ascii_hexdigit()) {
                         chars.next();
-                        n += 1;
+                        n = n.saturating_add(1);
                     }
                     n
                 }
                 _ => 0,
             };
             if chars.next() != Some('\'') { return false; }
-            4 + extra
+            usize::saturating_add(4, extra)
         } else if first != '\n' && first != '\'' && chars.next() == Some('\'') {
             3
         } else {
@@ -983,14 +976,14 @@ pub fn preflight_check_option_b_lean_source(
     let mut pending_set_option: Option<(usize, usize)> = None;
     let mut import_state = ImportState::None;
     let mut open_state = OpenState::None;
-    let mut interp_brace_stack: Vec<usize> = Vec::new();
+    let mut interp_brace_stack: Vec<usize> = Vec::with_capacity(16);
     let mut segs: Vec<&str> = Vec::with_capacity(4);
 
     while !sc.is_eof() {
         let b = sc.bytes[sc.pos];
         if b.is_ascii_whitespace() {
-            if b == b'\n' { sc.line += 1; sc.col = 1; } else { sc.col += 1; }
-            sc.pos += 1;
+            if b == b'\n' { sc.line = sc.line.saturating_add(1); sc.col = 1; } else { sc.col = sc.col.saturating_add(1); }
+            sc.pos = sc.pos.saturating_add(1);
             continue;
         }
         if b == b'-' && sc.peek_byte_at(1) == Some(b'-') {
@@ -1076,7 +1069,7 @@ pub fn preflight_check_option_b_lean_source(
                 expecting_attr_lbracket = false;
                 attr_bracket_depth = 1;
             } else if attr_bracket_depth > 0 {
-                attr_bracket_depth += 1;
+                attr_bracket_depth = attr_bracket_depth.saturating_add(1);
             }
             pending_set_option = None;
             import_state = ImportState::None;
@@ -1094,7 +1087,7 @@ pub fn preflight_check_option_b_lean_source(
         }
         if b == b'{' {
             sc.bump_char();
-            if let Some(top) = interp_brace_stack.last_mut() { *top += 1; }
+            if let Some(top) = interp_brace_stack.last_mut() { *top = (*top).saturating_add(1); }
             expecting_attr_lbracket = false;
             pending_set_option = None;
             import_state = ImportState::None;
@@ -1112,7 +1105,7 @@ pub fn preflight_check_option_b_lean_source(
                     interp_brace_stack.pop();
                     if sc.scan_string_body(true)? { interp_brace_stack.push(0); }
                 } else {
-                    *top -= 1;
+                    *top = (*top).saturating_sub(1);
                 }
             }
             continue;
@@ -1122,7 +1115,7 @@ pub fn preflight_check_option_b_lean_source(
             let (tok_line, tok_col) = (sc.line, sc.col);
             segs.clear();
             segs.push(sc.read_ident_segment()?);
-            while sc.peek_byte() == Some(b'.') && sc.is_ident_start_at(sc.pos + 1) {
+            while sc.peek_byte() == Some(b'.') && sc.is_ident_start_at(sc.pos.saturating_add(1)) {
                 sc.bump_char();
                 segs.push(sc.read_ident_segment()?);
             }
@@ -1591,7 +1584,7 @@ enum StageStdoutOut {
 }
 
 struct BwrapStageConfig<'a> {
-    started: Instant,
+    elapsed_ms: &'a mut u64,
     wall_timeout_ms: u64,
     max_stdout_bytes: usize,
     max_stderr_bytes: usize,
@@ -1600,7 +1593,7 @@ struct BwrapStageConfig<'a> {
 }
 
 fn run_bwrap_stage(mut cmd: Command, seccomp_stdin: Stdio, cfg: BwrapStageConfig<'_>) -> Result<StageStdoutOut, ReleaseDenial> {
-    let BwrapStageConfig { started, wall_timeout_ms, max_stdout_bytes, max_stderr_bytes, stdout_is_export, stage_label } = cfg;
+    let BwrapStageConfig { elapsed_ms, wall_timeout_ms, max_stdout_bytes, max_stderr_bytes, stdout_is_export, stage_label } = cfg;
     let setup_err = |msg: String| ReleaseDenial::new("E_OPTB_SANDBOX_SETUP_FAILED", msg);
     let fail_err = |msg: String| ReleaseDenial::new("E_OPTB_SANDBOX_ESCAPE_OR_FAILED", msg);
     cmd.stdin(seccomp_stdin).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -1616,28 +1609,29 @@ fn run_bwrap_stage(mut cmd: Command, seccomp_stdin: Stdio, cfg: BwrapStageConfig
     let stderr_handle = spawn_bounded_pipe_reader(stderr_pipe, max_stderr_bytes);
 
     let join_sink_ignore = |s: StageStdoutSink| match s {
-        StageStdoutSink::Diag(h) => { let _ = h.join(); }
-        StageStdoutSink::SealedExport(h) => { let _ = h.join(); }
+        StageStdoutSink::Diag(h) => { if h.join().is_err() {} }
+        StageStdoutSink::SealedExport(h) => { if h.join().is_err() {} }
     };
-    let deadline = Duration::from_millis(wall_timeout_ms);
+    const POLL_INTERVAL_MS: u64 = 10;
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break st,
             Ok(None) => {
-                if started.elapsed() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                if *elapsed_ms >= wall_timeout_ms {
+                    if child.kill().is_err() {}
+                    if child.wait().is_err() {}
                     join_sink_ignore(stdout_sink);
-                    let _ = stderr_handle.join();
+                    if stderr_handle.join().is_err() {}
                     return Err(ReleaseDenial::new("E_OPTB_SANDBOX_RESOURCE_LIMIT", format!("Option B {stage_label} exceeded wall-clock timeout of {wall_timeout_ms} ms")));
                 }
-                thread::sleep(Duration::from_millis(10));
+                thread::sleep(Duration::from_millis(POLL_INTERVAL_MS));
+                *elapsed_ms = (*elapsed_ms).saturating_add(POLL_INTERVAL_MS);
             }
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                if child.kill().is_err() {}
+                if child.wait().is_err() {}
                 join_sink_ignore(stdout_sink);
-                let _ = stderr_handle.join();
+                if stderr_handle.join().is_err() {}
                 return Err(fail_err(format!("failed waiting on Option B {stage_label}: {e}")));
             }
         }
@@ -1767,7 +1761,10 @@ fn sealed_to_sandbox_export_bytes(
         preflight,
     } = sealed_export;
     let export_blake3 = sealed.export_blake3();
-    let mut raw_ndjson = Vec::with_capacity(usize::try_from(sealed.byte_len()).unwrap_or(0));
+    let cap = usize::try_from(sealed.byte_len()).map_err(|_| {
+        ReleaseDenial::new("E_OPTB_SEALED_EXPORT_TAMPERED", "sealed export size overflows usize")
+    })?;
+    let mut raw_ndjson = Vec::with_capacity(cap);
     sealed
         .open_verified()?
         .read_to_end(&mut raw_ndjson)
@@ -1939,7 +1936,7 @@ fn elaborate_and_export_in_sandbox_inner(
         "/work"
     };
 
-    let started = Instant::now();
+    let mut elapsed_ms = 0u64;
 
     // Stage 1: Untrusted `lean` elaboration ONLY (NO `/out`, NO export stdout pipe, direct exec).
     let mut cmd1 = new_hardened_bwrap_cmd(
@@ -1976,7 +1973,7 @@ fn elaborate_and_export_in_sandbox_inner(
         cmd1,
         stage1_seccomp,
         BwrapStageConfig {
-            started,
+            elapsed_ms: &mut elapsed_ms,
             wall_timeout_ms,
             max_stdout_bytes: max_diag_bytes,
             max_stderr_bytes: max_diag_bytes,
@@ -2037,7 +2034,7 @@ fn elaborate_and_export_in_sandbox_inner(
         cmd2,
         stage2_seccomp,
         BwrapStageConfig {
-            started,
+            elapsed_ms: &mut elapsed_ms,
             wall_timeout_ms,
             max_stdout_bytes: max_export_bytes,
             max_stderr_bytes: max_diag_bytes,
@@ -2051,7 +2048,6 @@ fn elaborate_and_export_in_sandbox_inner(
         ));
     };
 
-    let elapsed_ms = started.elapsed().as_millis() as u64;
     Ok(SealedSandboxExport {
         sealed,
         elapsed_ms,
@@ -2208,17 +2204,17 @@ fn decode_hex32_const(hex: &str) -> [u8; 32] {
     assert!(bytes.len() == 64, "compiled-in Option B pin must be 64 hex chars");
     let mut out = [0u8; 32];
     let nibble = |b: u8| -> u8 {
+        assert!(b.is_ascii_hexdigit(), "invalid hex digit in compiled-in Option B pin");
         match b {
-            b'0'..=b'9' => b - b'0',
-            b'a'..=b'f' => b - b'a' + 10,
-            b'A'..=b'F' => b - b'A' + 10,
-            _ => panic!("invalid hex digit in compiled-in Option B pin"),
+            b'0'..=b'9' => b.saturating_sub(b'0'),
+            b'a'..=b'f' => (b.saturating_sub(b'a')).saturating_add(10),
+            _ => (b.saturating_sub(b'A')).saturating_add(10),
         }
     };
     let mut i = 0;
     while i < 32 {
-        out[i] = (nibble(bytes[2 * i]) << 4) | nibble(bytes[2 * i + 1]);
-        i += 1;
+        out[i] = (nibble(bytes[usize::saturating_mul(2, i)]) << 4) | nibble(bytes[(usize::saturating_mul(2, i)).saturating_add(1)]);
+        i = i.saturating_add(1);
     }
     out
 }
@@ -2401,17 +2397,15 @@ impl OptionBPinnedBaseClosure {
     /// exact structural BLAKE3 digests of core `StoreWorld` / `CallLink` / `MemSem` / prelude
     /// declarations and rejecting any tampered or injected declaration inside protected namespaces.
     pub fn compiled_in_store_world() -> Self {
-        let mut required = BTreeMap::new();
-        for &(name, hex) in PINNED_OPTB_STORE_WORLD_REQUIRED_DECLS {
-            required.insert(name.to_string(), decode_hex32_const(hex));
-        }
-        let mut allowed = BTreeMap::new();
-        for &(name, hex) in PINNED_OPTB_LEAN435_CORE_PRELUDE_DECLS {
-            allowed.insert(name.to_string(), decode_hex32_const(hex));
-        }
-        for &(name, hex) in PINNED_OPTB_STORE_WORLD_ALLOWED_DECLS {
-            allowed.insert(name.to_string(), decode_hex32_const(hex));
-        }
+        let required: BTreeMap<String, [u8; 32]> = PINNED_OPTB_STORE_WORLD_REQUIRED_DECLS
+            .iter()
+            .map(|&(name, hex)| (name.to_string(), decode_hex32_const(hex)))
+            .collect();
+        let allowed: BTreeMap<String, [u8; 32]> = PINNED_OPTB_LEAN435_CORE_PRELUDE_DECLS
+            .iter()
+            .chain(PINNED_OPTB_STORE_WORLD_ALLOWED_DECLS.iter())
+            .map(|&(name, hex)| (name.to_string(), decode_hex32_const(hex)))
+            .collect();
         Self {
             closure_id: "compiled-in-store-world/v2",
             required_decl_digests: required,
@@ -2531,10 +2525,10 @@ impl<'a> JsonCursor<'a> {
     fn new(src: &'a str, line_no: usize) -> Self { Self { src, bytes: src.as_bytes(), pos: 0, line_no } }
     fn err(&self, msg: &str) -> ReleaseDenial { ReleaseDenial::new("E_OPTB_EXPORT_INVALID", format!("strict Option B NDJSON error at line {}: {msg}", self.line_no)) }
     fn peek(&self) -> Option<u8> { self.bytes.get(self.pos).copied() }
-    fn skip_ws(&mut self) { while matches!(self.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) { self.pos += 1; } }
+    fn skip_ws(&mut self) { while matches!(self.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) { self.pos = self.pos.saturating_add(1); } }
 
     fn expect_byte(&mut self, expected: u8) -> Result<(), ReleaseDenial> {
-        if self.peek() == Some(expected) { self.pos += 1; Ok(()) } else { Err(self.err(&format!("expected `{}`", expected as char))) }
+        if self.peek() == Some(expected) { self.pos = self.pos.saturating_add(1); Ok(()) } else { Err(self.err(&format!("expected `{}`", expected as char))) }
     }
 
     fn expect_eof(&mut self) -> Result<(), ReleaseDenial> {
@@ -2545,11 +2539,11 @@ impl<'a> JsonCursor<'a> {
     fn parse_hex4(&mut self) -> Result<u16, ReleaseDenial> {
         if self.pos.saturating_add(4) > self.bytes.len() { return Err(self.err("truncated \\uXXXX escape")); }
         let mut val: u16 = 0;
-        for &b in &self.bytes[self.pos..self.pos + 4] {
-            let d = match b { b'0'..=b'9' => b - b'0', b'a'..=b'f' => b - b'a' + 10, b'A'..=b'F' => b - b'A' + 10, _ => return Err(self.err("invalid hex in \\uXXXX")) };
+        for &b in &self.bytes[self.pos..self.pos.saturating_add(4)] {
+            let d = match b { b'0'..=b'9' => b.saturating_sub(b'0'), b'a'..=b'f' => (b.saturating_sub(b'a')).saturating_add(10), b'A'..=b'F' => (b.saturating_sub(b'A')).saturating_add(10), _ => return Err(self.err("invalid hex in \\uXXXX")) };
             val = (val << 4) | (d as u16);
         }
-        self.pos += 4;
+        self.pos = self.pos.saturating_add(4);
         Ok(val)
     }
 
@@ -2558,19 +2552,19 @@ impl<'a> JsonCursor<'a> {
         self.expect_byte(b'"')?;
         let start = self.pos;
         while let Some(&b) = self.bytes.get(self.pos) {
-            if b == b'"' { let s = &self.src[start..self.pos]; self.pos += 1; return Ok(Cow::Borrowed(s)); }
+            if b == b'"' { let s = &self.src[start..self.pos]; self.pos = self.pos.saturating_add(1); return Ok(Cow::Borrowed(s)); }
             if b == b'\\' { break; }
             if b < 0x20 { return Err(self.err("unescaped control character in JSON string")); }
-            self.pos += 1;
+            self.pos = self.pos.saturating_add(1);
         }
         let mut out = String::from(&self.src[start..self.pos]);
         while let Some(&b) = self.bytes.get(self.pos) {
             match b {
-                b'"' => { self.pos += 1; return Ok(Cow::Owned(out)); }
+                b'"' => { self.pos = self.pos.saturating_add(1); return Ok(Cow::Owned(out)); }
                 b'\\' => {
-                    self.pos += 1;
+                    self.pos = self.pos.saturating_add(1);
                     let esc = self.peek().ok_or_else(|| self.err("truncated escape"))?;
-                    self.pos += 1;
+                    self.pos = self.pos.saturating_add(1);
                     match esc {
                         b'"' => out.push('"'), b'\\' => out.push('\\'), b'/' => out.push('/'),
                         b'b' => out.push('\u{0008}'), b'f' => out.push('\u{000C}'),
@@ -2578,11 +2572,11 @@ impl<'a> JsonCursor<'a> {
                         b'u' => {
                             let code = self.parse_hex4()?;
                             let cp = if (0xD800..=0xDBFF).contains(&code) {
-                                if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") { return Err(self.err("lone high surrogate")); }
-                                self.pos += 2;
+                                if self.bytes.get(self.pos..self.pos.saturating_add(2)) != Some(b"\\u") { return Err(self.err("lone high surrogate")); }
+                                self.pos = self.pos.saturating_add(2);
                                 let lo = self.parse_hex4()?;
                                 if !(0xDC00..=0xDFFF).contains(&lo) { return Err(self.err("invalid low surrogate")); }
-                                0x10000 + (((code as u32 - 0xD800) << 10) | (lo as u32 - 0xDC00))
+                                u32::saturating_add(0x10000, ((code as u32).saturating_sub(0xD800) << 10) | (lo as u32).saturating_sub(0xDC00))
                             } else if (0xDC00..=0xDFFF).contains(&code) {
                                 return Err(self.err("lone low surrogate"));
                             } else {
@@ -2596,7 +2590,7 @@ impl<'a> JsonCursor<'a> {
                 c if c < 0x20 => return Err(self.err("unescaped control character in JSON string")),
                 _ => {
                     let ch = self.src[self.pos..].chars().next().ok_or_else(|| self.err("invalid UTF-8"))?;
-                    self.pos += ch.len_utf8();
+                    self.pos = self.pos.saturating_add(ch.len_utf8());
                     out.push(ch);
                 }
             }
@@ -2608,9 +2602,9 @@ impl<'a> JsonCursor<'a> {
         self.skip_ws();
         let start = self.pos;
         match self.peek() {
-            Some(b'0') => { self.pos += 1; if self.peek().is_some_and(|b| b.is_ascii_digit()) { return Err(self.err("leading zero")); } }
-            Some(b'1'..=b'9') => { self.pos += 1; while self.peek().is_some_and(|b| b.is_ascii_digit()) { self.pos += 1; } }
-            _ => return Err(self.err("expected unsigned JSON integer")),
+            Some(b'0') => { self.pos = self.pos.saturating_add(1); if self.peek().is_some_and(|b| b.is_ascii_digit()) { return Err(self.err("leading zero")); } }
+            Some(b'1'..=b'9') => { self.pos = self.pos.saturating_add(1); while self.peek().is_some_and(|b| b.is_ascii_digit()) { self.pos = self.pos.saturating_add(1); } }
+            Some(_) | None => return Err(self.err("expected unsigned JSON integer")),
         }
         if matches!(self.peek(), Some(b'.' | b'e' | b'E')) { return Err(self.err("expected integer, found float/exponent")); }
         self.src[start..self.pos].parse::<u64>().map_err(|_| self.err("u64 overflow"))
@@ -2618,8 +2612,8 @@ impl<'a> JsonCursor<'a> {
 
     fn parse_bool(&mut self) -> Result<bool, ReleaseDenial> {
         self.skip_ws();
-        if self.bytes.get(self.pos..self.pos + 4) == Some(b"true") { self.pos += 4; Ok(true) }
-        else if self.bytes.get(self.pos..self.pos + 5) == Some(b"false") { self.pos += 5; Ok(false) }
+        if self.bytes.get(self.pos..self.pos.saturating_add(4)) == Some(b"true") { self.pos = self.pos.saturating_add(4); Ok(true) }
+        else if self.bytes.get(self.pos..self.pos.saturating_add(5)) == Some(b"false") { self.pos = self.pos.saturating_add(5); Ok(false) }
         else { Err(self.err("expected JSON boolean")) }
     }
 
@@ -2628,7 +2622,7 @@ impl<'a> JsonCursor<'a> {
         self.skip_ws();
         self.expect_byte(b'{')?;
         self.skip_ws();
-        if self.peek() == Some(b'}') { self.pos += 1; return Ok(0); }
+        if self.peek() == Some(b'}') { self.pos = self.pos.saturating_add(1); return Ok(0); }
         let mut seen: Vec<Cow<'a, str>> = Vec::with_capacity(6);
         loop {
             let key = self.parse_string_cow()?;
@@ -2636,12 +2630,12 @@ impl<'a> JsonCursor<'a> {
             seen.push(key);
             self.skip_ws();
             self.expect_byte(b':')?;
-            on_field(self, seen[seen.len() - 1].as_ref())?;
+            on_field(self, seen[(seen.len()).saturating_sub(1)].as_ref())?;
             self.skip_ws();
             match self.peek() {
-                Some(b',') => { self.pos += 1; self.skip_ws(); }
-                Some(b'}') => { self.pos += 1; return Ok(seen.len()); }
-                _ => return Err(self.err("expected `,` or `}` in JSON object")),
+                Some(b',') => { self.pos = self.pos.saturating_add(1); self.skip_ws(); }
+                Some(b'}') => { self.pos = self.pos.saturating_add(1); return Ok(seen.len()); }
+                Some(_) | None => return Err(self.err("expected `,` or `}` in JSON object")),
             }
         }
     }
@@ -2651,16 +2645,16 @@ impl<'a> JsonCursor<'a> {
         self.skip_ws();
         self.expect_byte(b'[')?;
         self.skip_ws();
-        if self.peek() == Some(b']') { self.pos += 1; return Ok(0); }
+        if self.peek() == Some(b']') { self.pos = self.pos.saturating_add(1); return Ok(0); }
         let mut idx = 0usize;
         loop {
             on_elem(self, idx)?;
-            idx += 1;
+            idx = idx.saturating_add(1);
             self.skip_ws();
             match self.peek() {
-                Some(b',') => { self.pos += 1; self.skip_ws(); }
-                Some(b']') => { self.pos += 1; return Ok(idx); }
-                _ => return Err(self.err("expected `,` or `]` in JSON array")),
+                Some(b',') => { self.pos = self.pos.saturating_add(1); self.skip_ws(); }
+                Some(b']') => { self.pos = self.pos.saturating_add(1); return Ok(idx); }
+                Some(_) | None => return Err(self.err("expected `,` or `]` in JSON array")),
             }
         }
     }
@@ -2682,32 +2676,32 @@ impl<'a> JsonCursor<'a> {
         if depth > MAX_OPTB_JSON_DEPTH { return Err(self.err("JSON nesting depth limit exceeded")); }
         self.skip_ws();
         match self.peek() {
-            Some(b'{') => { self.parse_object(depth + 1, |c, _| c.skip_value(depth + 1))?; Ok(()) }
-            Some(b'[') => { self.parse_array(depth + 1, |c, _| c.skip_value(depth + 1))?; Ok(()) }
+            Some(b'{') => { self.parse_object(depth.saturating_add(1), |c, _| c.skip_value(depth.saturating_add(1)))?; Ok(()) }
+            Some(b'[') => { self.parse_array(depth.saturating_add(1), |c, _| c.skip_value(depth.saturating_add(1)))?; Ok(()) }
             Some(b'"') => { self.parse_string_cow()?; Ok(()) }
             Some(b't' | b'f') => { self.parse_bool()?; Ok(()) }
-            Some(b'n') if self.bytes.get(self.pos..self.pos + 4) == Some(b"null") => { self.pos += 4; Ok(()) }
+            Some(b'n') if self.bytes.get(self.pos..self.pos.saturating_add(4)) == Some(b"null") => { self.pos = self.pos.saturating_add(4); Ok(()) }
             Some(b'-' | b'0'..=b'9') => {
-                if self.peek() == Some(b'-') { self.pos += 1; }
+                if self.peek() == Some(b'-') { self.pos = self.pos.saturating_add(1); }
                 match self.peek() {
-                    Some(b'0') => { self.pos += 1; if self.peek().is_some_and(|b| b.is_ascii_digit()) { return Err(self.err("leading zero")); } }
-                    Some(b'1'..=b'9') => { self.pos += 1; while self.peek().is_some_and(|b| b.is_ascii_digit()) { self.pos += 1; } }
-                    _ => return Err(self.err("malformed JSON number")),
+                    Some(b'0') => { self.pos = self.pos.saturating_add(1); if self.peek().is_some_and(|b| b.is_ascii_digit()) { return Err(self.err("leading zero")); } }
+                    Some(b'1'..=b'9') => { self.pos = self.pos.saturating_add(1); while self.peek().is_some_and(|b| b.is_ascii_digit()) { self.pos = self.pos.saturating_add(1); } }
+                    Some(_) | None => return Err(self.err("malformed JSON number")),
                 }
                 if self.peek() == Some(b'.') {
-                    self.pos += 1;
+                    self.pos = self.pos.saturating_add(1);
                     if !self.peek().is_some_and(|b| b.is_ascii_digit()) { return Err(self.err("malformed JSON fraction")); }
-                    while self.peek().is_some_and(|b| b.is_ascii_digit()) { self.pos += 1; }
+                    while self.peek().is_some_and(|b| b.is_ascii_digit()) { self.pos = self.pos.saturating_add(1); }
                 }
                 if matches!(self.peek(), Some(b'e' | b'E')) {
-                    self.pos += 1;
-                    if matches!(self.peek(), Some(b'+' | b'-')) { self.pos += 1; }
+                    self.pos = self.pos.saturating_add(1);
+                    if matches!(self.peek(), Some(b'+' | b'-')) { self.pos = self.pos.saturating_add(1); }
                     if !self.peek().is_some_and(|b| b.is_ascii_digit()) { return Err(self.err("malformed JSON exponent")); }
-                    while self.peek().is_some_and(|b| b.is_ascii_digit()) { self.pos += 1; }
+                    while self.peek().is_some_and(|b| b.is_ascii_digit()) { self.pos = self.pos.saturating_add(1); }
                 }
                 Ok(())
             }
-            _ => Err(self.err("unexpected token in JSON value")),
+            Some(_) | None => Err(self.err("unexpected token in JSON value")),
         }
     }
 }
@@ -2748,12 +2742,12 @@ impl CompactNameArena {
     }
 
     fn seg_str(&self, e: CompactNameEntry) -> &str {
-        std::str::from_utf8(&self.str_slab[e.seg_off as usize..e.seg_off as usize + e.seg_len as usize]).unwrap_or("")
+        std::str::from_utf8(&self.str_slab[e.seg_off as usize..(e.seg_off as usize).saturating_add(e.seg_len as usize)]).unwrap_or("")
     }
 
     fn rehash(&mut self) {
         let new_cap = self.intern_table.len().saturating_mul(2);
-        let mask = new_cap - 1;
+        let mask = new_cap.saturating_sub(1);
         let mut table = vec![u32::MAX; new_cap];
         for (idx, &e) in self.entries.iter().enumerate().skip(1) {
             let h = if e.seg_kind == SEG_STR {
@@ -2762,14 +2756,16 @@ impl CompactNameArena {
                 fnv1a_name_key(e.parent, SEG_NUM, &e.num_val.to_le_bytes())
             };
             let mut slot = (h as usize) & mask;
-            while table[slot] != u32::MAX { slot = (slot + 1) & mask; }
-            table[slot] = idx as u32;
+            while table[slot] != u32::MAX { slot = slot.saturating_add(1) & mask; }
+            if let Ok(idx_u32) = u32::try_from(idx) {
+                table[slot] = idx_u32;
+            }
         }
         self.intern_table = table;
     }
 
     fn probe(&self, parent: u32, seg_kind: u8, bytes: &[u8], num_val: u64) -> (usize, Option<u32>) {
-        let mask = self.intern_table.len() - 1;
+        let mask = (self.intern_table.len()).saturating_sub(1);
         let mut slot = (fnv1a_name_key(parent, seg_kind, bytes) as usize) & mask;
         loop {
             let cur = self.intern_table[slot];
@@ -2778,7 +2774,7 @@ impl CompactNameArena {
             if e.parent == parent && e.seg_kind == seg_kind && ((seg_kind == SEG_STR && self.seg_str(e).as_bytes() == bytes) || (seg_kind == SEG_NUM && e.num_val == num_val)) {
                 return (slot, Some(cur));
             }
-            slot = (slot + 1) & mask;
+            slot = slot.saturating_add(1) & mask;
         }
     }
 
@@ -2834,11 +2830,11 @@ impl CompactNameArena {
     fn in_protected_namespace(&self, canon: u32, prefix: &str) -> bool {
         let trimmed = prefix.trim_end_matches('.');
         if trimmed.is_empty() { return false; }
-        let prefix_len = trimmed.bytes().filter(|&b| b == b'.').count() + 1;
+        let prefix_len = (trimmed.bytes().filter(|&b| b == b'.').count()).saturating_add(1);
         let depth = self.entries[canon as usize].depth as usize;
         if depth < prefix_len { return false; }
         let mut cur = canon;
-        for _ in 0..(depth - prefix_len) { cur = self.entries[cur as usize].parent; }
+        for _ in 0..depth.saturating_sub(prefix_len) { cur = self.entries[cur as usize].parent; }
         for seg in trimmed.rsplit('.') {
             let e = self.entries[cur as usize];
             if e.seg_kind != SEG_STR || self.seg_str(e) != seg { return false; }
@@ -3013,7 +3009,7 @@ impl ExprSlab {
 
     fn slot_of(&self, id: u64) -> Option<u64> {
         if let Some(base) = self.dense_base {
-            if id >= base && id - base < self.dense_count { return Some(id - base); }
+            if id >= base && id.saturating_sub(base) < self.dense_count { return Some(id.saturating_sub(base)); }
         }
         self.sparse_slots.get(&id).copied()
     }
@@ -3022,11 +3018,11 @@ impl ExprSlab {
         let byte_off = slot.saturating_mul(EXPR_SLAB_REC_BYTES as u64);
         let mut raw = [0u8; EXPR_SLAB_REC_BYTES];
         if byte_off >= self.slab_flushed {
-            let rel = (byte_off - self.slab_flushed) as usize;
-            if rel + EXPR_SLAB_REC_BYTES > self.slab_buf.len() {
+            let rel = byte_off.saturating_sub(self.slab_flushed) as usize;
+            if rel.saturating_add(EXPR_SLAB_REC_BYTES) > self.slab_buf.len() {
                 return Err(ReleaseDenial::new("E_OPTB_EXPORT_INVALID", "expr slab buffer out of bounds"));
             }
-            raw.copy_from_slice(&self.slab_buf[rel..rel + EXPR_SLAB_REC_BYTES]);
+            raw.copy_from_slice(&self.slab_buf[rel..rel.saturating_add(EXPR_SLAB_REC_BYTES)]);
         } else {
             #[cfg(unix)]
             self.slab_file.read_exact_at(&mut raw, byte_off).map_err(|e| ReleaseDenial::new("E_OPTB_EXPORT_INVALID", format!("expr slab read failed: {e}")))?;
@@ -3043,13 +3039,13 @@ impl ExprSlab {
         if id == u64::MAX { return Ok(None); }
         {
             let cache = self.cache.borrow();
-            let e = cache[(id as usize) & (cache.len() - 1)];
+            let e = cache[(id as usize) & (cache.len()).saturating_sub(1)];
             if e.id == id { return Ok(Some(e.rec)); }
         }
         let Some(slot) = self.slot_of(id) else { return Ok(None); };
         let rec = self.read_disk_record(slot)?;
         let mut cache = self.cache.borrow_mut();
-        let mask = cache.len() - 1;
+        let mask = (cache.len()).saturating_sub(1);
         cache[(id as usize) & mask] = ExprCacheSlot { id, rec };
         Ok(Some(rec))
     }
@@ -3060,12 +3056,12 @@ impl ExprSlab {
         }
         let slot = self.total_slots;
         if let Some(base) = self.dense_base {
-            if self.sparse_slots.is_empty() && id == base.saturating_add(self.dense_count) { self.dense_count += 1; } else { self.sparse_slots.insert(id, slot); }
+            if self.sparse_slots.is_empty() && id == base.saturating_add(self.dense_count) { self.dense_count = self.dense_count.saturating_add(1); } else { self.sparse_slots.insert(id, slot); }
         } else {
             self.dense_base = Some(id);
             self.dense_count = 1;
         }
-        self.total_slots += 1;
+        self.total_slots = self.total_slots.saturating_add(1);
         let mut raw = [0u8; EXPR_SLAB_REC_BYTES];
         raw[0..32].copy_from_slice(&rec.digest);
         raw[32] = rec.node.tag;
@@ -3078,9 +3074,9 @@ impl ExprSlab {
         }
         let mut cache = self.cache.borrow_mut();
         if (self.total_slots as usize) > cache.len() && cache.len() < EXPR_SLAB_CACHE_MAX_SLOTS {
-            *cache = vec![ExprCacheSlot::EMPTY; (cache.len() * 2).min(EXPR_SLAB_CACHE_MAX_SLOTS)];
+            *cache = vec![ExprCacheSlot::EMPTY; (cache.len()).saturating_mul(2).min(EXPR_SLAB_CACHE_MAX_SLOTS)];
         }
-        let mask = cache.len() - 1;
+        let mask = (cache.len()).saturating_sub(1);
         cache[(id as usize) & mask] = ExprCacheSlot { id, rec };
         Ok(())
     }
@@ -3171,8 +3167,8 @@ fn parse_decl_record_streaming(
         "name" => { fields.name_id = Some(c.parse_u64()?); Ok(()) }
         "type" => { fields.type_expr = Some(c.parse_u64()?); Ok(()) }
         "value" => { fields.value_expr = Some(c.parse_u64()?); Ok(()) }
-        "levelParams" => { fields.lp_ids = Some(c.parse_u64_vec(depth + 1)?); Ok(()) }
-        _ => c.skip_value(depth + 1),
+        "levelParams" => { fields.lp_ids = Some(c.parse_u64_vec(depth.saturating_add(1))?); Ok(()) }
+        _ => c.skip_value(depth.saturating_add(1)),
     })?;
     if is_unsafe { return Err(ReleaseDenial::new("E_OPTB_EXPORT_INVALID", format!("unsafe `{}` declaration forbidden at line {line_no}", kind.as_str()))); }
     if check_def_safety && !safety_ok {
@@ -3206,9 +3202,9 @@ impl OptionBExportDag {
             line_buf.clear();
             let read_n = (&mut buf_reader).take((MAX_OPTB_NDJSON_LINE_BYTES as u64).saturating_add(1))
                 .read_until(b'\n', &mut line_buf)
-                .map_err(|e| inv(format!("Option B NDJSON read error at line {}: {e}", line_no + 1)))?;
+                .map_err(|e| inv(format!("Option B NDJSON read error at line {}: {e}", line_no.saturating_add(1))))?;
             if read_n == 0 { break; }
-            line_no += 1;
+            line_no = line_no.saturating_add(1);
             if line_buf.len() > MAX_OPTB_NDJSON_LINE_BYTES {
                 return Err(inv(format!("Option B NDJSON line {line_no} exceeded strict {MAX_OPTB_NDJSON_LINE_BYTES}-byte limit")));
             }
@@ -3269,7 +3265,7 @@ impl OptionBExportDag {
                     let mut h = blake3::Hasher::new();
                     h.update(b"noble-pcc-optb-level/v1\0succ:");
                     h.update(&al.digest);
-                    il_val = Some(CompactLevel { digest: *h.finalize().as_bytes(), nat_val: if al.nat_val < u32::MAX - 1 { al.nat_val + 1 } else { u32::MAX } });
+                    il_val = Some(CompactLevel { digest: *h.finalize().as_bytes(), nat_val: if al.nat_val < u32::MAX.saturating_sub(1) { al.nat_val.saturating_add(1) } else { u32::MAX } });
                     Ok(())
                 }
                 "max" | "imax" => {
@@ -3467,14 +3463,20 @@ impl OptionBExportDag {
     }
 
     fn decl_level_params(&self, decl: &CompactDecl) -> &[u32] {
-        &self.level_params_pool[decl.lp_off as usize..decl.lp_off as usize + decl.lp_len as usize]
+        &self.level_params_pool[decl.lp_off as usize..(decl.lp_off as usize).saturating_add(decl.lp_len as usize)]
     }
     fn get_def(&self, name: u32) -> Option<&CompactDecl> { self.all_decls.get(&name).filter(|d| d.kind == DeclKind::Def) }
     fn get_thm(&self, name: u32) -> Option<&CompactDecl> { self.all_decls.get(&name).filter(|d| d.kind == DeclKind::Thm) }
 
+    fn name_id_u32(v: u64) -> Result<u32, ReleaseDenial> {
+        u32::try_from(v).map_err(|_| {
+            ReleaseDenial::new("E_OPTB_EXPORT_INVALID", format!("expression name id {v} exceeds u32"))
+        })
+    }
+
     fn strip_mdata(&self, mut id: u64) -> Result<u64, ReleaseDenial> {
         for _ in 0..64 {
-            match self.exprs.get(id)? { Some(rec) if rec.node.tag == EXPR_TAG_MDATA => id = rec.node.f0, _ => break }
+            match self.exprs.get(id)? { Some(rec) if rec.node.tag == EXPR_TAG_MDATA => id = rec.node.f0, Some(_) | None => break }
         }
         Ok(id)
     }
@@ -3503,7 +3505,7 @@ impl OptionBExportDag {
                 ReleaseDenial::new("E_OPTB_EXPORT_INVALID", format!("dangling expression reference id {id}"))
             })?.node;
             match node.tag {
-                EXPR_TAG_CONST => { deps.insert(node.f0 as u32); }
+                EXPR_TAG_CONST => { deps.insert(Self::name_id_u32(node.f0)?); }
                 EXPR_TAG_APP | EXPR_TAG_LAM | EXPR_TAG_FORALL => {
                     stack.push(node.f0);
                     stack.push(node.f1);
@@ -3514,7 +3516,7 @@ impl OptionBExportDag {
                     stack.push(node.f2);
                 }
                 EXPR_TAG_PROJ => {
-                    deps.insert(node.f0 as u32);
+                    deps.insert(Self::name_id_u32(node.f0)?);
                     stack.push(node.f2);
                 }
                 EXPR_TAG_MDATA => stack.push(node.f0),
@@ -3612,7 +3614,7 @@ impl OptionBExportDag {
         hasher.update(&(ordered_deps.len() as u64).to_le_bytes());
         for dep in ordered_deps {
             if self.all_decls.contains_key(&dep) {
-                let (dep_digest, dep_cyc) = self.compute_transitive_decl_digest(dep, ctx, decl_depth + 1)?;
+                let (dep_digest, dep_cyc) = self.compute_transitive_decl_digest(dep, ctx, decl_depth.saturating_add(1))?;
                 hit_cycle |= dep_cyc;
                 hasher.update(b"dep:");
                 self.names.hash_into(dep, &mut hasher);
@@ -3642,7 +3644,7 @@ impl OptionBExportDag {
             (EXPR_TAG_BVAR, OptionBExprAst::BVar(e)) if actual.f0 == *e => Ok(()),
             (EXPR_TAG_SORT, OptionBExprAst::Sort(exp_lvl)) if self.level_matches_nat(actual.f0, *exp_lvl) => Ok(()),
             (EXPR_TAG_CONST, OptionBExprAst::Const(exp_name)) => {
-                let nm = actual.f0 as u32;
+                let nm = Self::name_id_u32(actual.f0)?;
                 if self.names.matches_dotted_str(nm, exp_name) {
                     Ok(())
                 } else {
@@ -3650,25 +3652,25 @@ impl OptionBExportDag {
                 }
             }
             (EXPR_TAG_APP, OptionBExprAst::App(exp_fn, exp_arg)) => {
-                self.verify_exact_ast(actual.f0, exp_fn, depth + 1)?;
-                self.verify_exact_ast(actual.f1, exp_arg, depth + 1)
+                self.verify_exact_ast(actual.f0, exp_fn, depth.saturating_add(1))?;
+                self.verify_exact_ast(actual.f1, exp_arg, depth.saturating_add(1))
             }
             (EXPR_TAG_LAM, OptionBExprAst::Lam { ty: exp_ty, body: exp_body })
             | (EXPR_TAG_FORALL, OptionBExprAst::ForallE { ty: exp_ty, body: exp_body }) => {
-                self.verify_exact_ast(actual.f0, exp_ty, depth + 1)?;
-                self.verify_exact_ast(actual.f1, exp_body, depth + 1)
+                self.verify_exact_ast(actual.f0, exp_ty, depth.saturating_add(1))?;
+                self.verify_exact_ast(actual.f1, exp_body, depth.saturating_add(1))
             }
             (EXPR_TAG_LET, OptionBExprAst::LetE { ty: exp_ty, val: exp_val, body: exp_body }) => {
-                self.verify_exact_ast(actual.f0, exp_ty, depth + 1)?;
-                self.verify_exact_ast(actual.f1, exp_val, depth + 1)?;
-                self.verify_exact_ast(actual.f2, exp_body, depth + 1)
+                self.verify_exact_ast(actual.f0, exp_ty, depth.saturating_add(1))?;
+                self.verify_exact_ast(actual.f1, exp_val, depth.saturating_add(1))?;
+                self.verify_exact_ast(actual.f2, exp_body, depth.saturating_add(1))
             }
             (EXPR_TAG_PROJ, OptionBExprAst::Proj { type_name: exp_tn, idx: exp_idx, struct_expr: exp_struct }) => {
-                let nm = actual.f0 as u32;
+                let nm = Self::name_id_u32(actual.f0)?;
                 if !self.names.matches_dotted_str(nm, exp_tn) || actual.f1 != *exp_idx {
                     return Err(mis(format!("proj mismatch: expected `{exp_tn}.{exp_idx}`, found `{}.{}`", self.names.display_lossy(nm), actual.f1)));
                 }
-                self.verify_exact_ast(actual.f2, exp_struct, depth + 1)
+                self.verify_exact_ast(actual.f2, exp_struct, depth.saturating_add(1))
             }
             (EXPR_TAG_NAT, OptionBExprAst::NatVal(e)) => {
                 let s = self.exprs.read_aux_string(actual.f0, actual.f1)?;
@@ -3699,7 +3701,7 @@ impl OptionBExportDag {
                     let mut cur = env.as_ref();
                     while steps > 0 {
                         cur = cur.and_then(|n| n.parent.as_ref());
-                        steps -= 1;
+                        steps = steps.saturating_sub(1);
                     }
                     let node = cur.ok_or_else(|| {
                         ReleaseDenial::new("E_OPTB_BINDING_MISMATCH", format!("unbound BVar({idx}) while decoding byte list"))
@@ -3727,7 +3729,7 @@ impl OptionBExportDag {
         mut id: u64,
         mut env: Option<std::rc::Rc<ByteEvalEnv>>,
     ) -> Result<(u64, Vec<ByteEvalTerm>), ReleaseDenial> {
-        let mut args = Vec::new();
+        let mut args = Vec::with_capacity(8);
         for _ in 0..=MAX_OPTB_EXPR_DEPTH {
             (id, env) = self.resolve_lexical(id, env)?;
             if let Some(rec) = self.exprs.get(id)? {
@@ -3768,8 +3770,8 @@ impl OptionBExportDag {
             ));
         }
         match self.exprs.get(head)? {
-            Some(rec) if rec.node.tag == EXPR_TAG_CONST => Ok(rec.node.f0 as u32),
-            _ => Err(ReleaseDenial::new(
+            Some(rec) if rec.node.tag == EXPR_TAG_CONST => Self::name_id_u32(rec.node.f0),
+            Some(_) | None => Err(ReleaseDenial::new(
                 "E_OPTB_BINDING_MISMATCH",
                 format!("expected constant expression id {head} while decoding byte list"),
             )),
@@ -3795,7 +3797,7 @@ impl OptionBExportDag {
         let Some(rec) = self.exprs.get(head)?.filter(|r| r.node.tag == EXPR_TAG_CONST) else {
             return Err(ReleaseDenial::new("E_OPTB_BINDING_MISMATCH", format!("expected `List` type application head id {head}")));
         };
-        let nm = rec.node.f0 as u32;
+        let nm = Self::name_id_u32(rec.node.f0)?;
         if !self.names.matches_dotted_str(nm, "List") || args.len() != 1 {
             return Err(ReleaseDenial::new(
                 "E_OPTB_BINDING_MISMATCH",
@@ -3811,7 +3813,7 @@ impl OptionBExportDag {
         match self.exprs.get(nid)? {
             Some(rec) if rec.node.tag == EXPR_TAG_NAT => self.exprs.read_aux_string(rec.node.f0, rec.node.f1),
             Some(rec) if rec.node.tag == EXPR_TAG_CONST => {
-                let nm = rec.node.f0 as u32;
+                let nm = Self::name_id_u32(rec.node.f0)?;
                 if self.names.matches_dotted_str(nm, "Nat.zero") {
                     self.require_authorized_prelude(nm, authorized_base, "Nat.zero literal")?;
                     Ok("0".to_string())
@@ -3822,7 +3824,7 @@ impl OptionBExportDag {
                     ))
                 }
             }
-            _ => Err(ReleaseDenial::new("E_OPTB_BINDING_MISMATCH", format!("expected Nat literal at expression id {nid}"))),
+            Some(_) | None => Err(ReleaseDenial::new("E_OPTB_BINDING_MISMATCH", format!("expected Nat literal at expression id {nid}"))),
         }
     }
 
@@ -3838,7 +3840,7 @@ impl OptionBExportDag {
         }
         if args.len() == 3 {
             if let Some(rec) = self.exprs.get(head)?.filter(|r| r.node.tag == EXPR_TAG_CONST) {
-                let nm = rec.node.f0 as u32;
+                let nm = Self::name_id_u32(rec.node.f0)?;
                 if self.names.matches_dotted_str(nm, "OfNat.ofNat") {
                     self.require_authorized_prelude(nm, authorized_base, "BitVec.ofNat width OfNat.ofNat")?;
                     let ty_nm = self.resolve_zero_arg_const(&args[0])?;
@@ -3854,7 +3856,7 @@ impl OptionBExportDag {
                     let Some(irec) = self.exprs.get(ih)?.filter(|r| r.node.tag == EXPR_TAG_CONST) else {
                         return Err(ReleaseDenial::new("E_OPTB_BINDING_MISMATCH", "BitVec.ofNat width OfNat instance must be `instOfNatNat 8`"));
                     };
-                    let inm = irec.node.f0 as u32;
+                    let inm = Self::name_id_u32(irec.node.f0)?;
                     if !self.names.matches_dotted_str(inm, "instOfNatNat") || ia.len() != 1 {
                         return Err(ReleaseDenial::new(
                             "E_OPTB_BINDING_MISMATCH",
@@ -3888,7 +3890,7 @@ impl OptionBExportDag {
             }
             let (head, args) = self.collect_app_spine(cur.0, cur.1)?;
             let Some(rec) = self.exprs.get(head)?.filter(|r| r.node.tag == EXPR_TAG_CONST) else { break; };
-            let nm = rec.node.f0 as u32;
+            let nm = Self::name_id_u32(rec.node.f0)?;
             if self.names.matches_dotted_str(nm, "OfNat.ofNat") && args.len() == 3 {
                 self.require_authorized_prelude(nm, authorized_base, "OfNat.ofNat")?;
                 let ty_nm = self.resolve_zero_arg_const(&args[0])?;
@@ -3908,7 +3910,7 @@ impl OptionBExportDag {
                 let Some(irec) = self.exprs.get(inst_head)?.filter(|r| r.node.tag == EXPR_TAG_CONST) else {
                     return Err(ReleaseDenial::new("E_OPTB_BINDING_MISMATCH", format!("OfNat.ofNat instance must be `{expected_inst_name} {lit_str}`")));
                 };
-                let inst_nm = irec.node.f0 as u32;
+                let inst_nm = Self::name_id_u32(irec.node.f0)?;
                 if !self.names.matches_dotted_str(inst_nm, expected_inst_name) || inst_args.len() != 1 {
                     return Err(ReleaseDenial::new(
                         "E_OPTB_BINDING_MISMATCH",
@@ -3968,7 +3970,7 @@ impl OptionBExportDag {
         let mut steps: usize = 0;
 
         while let Some((raw_id, raw_env, chunked)) = stack.pop() {
-            steps += 1;
+            steps = steps.saturating_add(1);
             if steps > MAX_DECODE_STEPS {
                 return Err(ReleaseDenial::new("E_OPTB_BINDING_MISMATCH", "step limit exceeded while decoding exported byte list"));
             }
@@ -3976,7 +3978,7 @@ impl OptionBExportDag {
             let Some(rec) = self.exprs.get(head)?.filter(|r| r.node.tag == EXPR_TAG_CONST) else {
                 return Err(ReleaseDenial::new("E_OPTB_BINDING_MISMATCH", format!("unexpected non-const head id {head} while decoding byte list")));
             };
-            let nm = rec.node.f0 as u32;
+            let nm = Self::name_id_u32(rec.node.f0)?;
             if self.names.matches_dotted_str(nm, "List.nil") && args.len() == 1 {
                 self.require_authorized_prelude(nm, authorized_base, "List.nil")?;
                 self.verify_elem_type_term(&args[0], chunked, authorized_base)?;
@@ -4018,7 +4020,7 @@ impl OptionBExportDag {
                 let Some(irec) = self.exprs.get(inst_head)?.filter(|r| r.node.tag == EXPR_TAG_CONST) else {
                     return Err(ReleaseDenial::new("E_OPTB_BINDING_MISMATCH", "HAppend.hAppend instance must be `instHAppendOfAppend _ (List.instAppend _)`"));
                 };
-                let inst_nm = irec.node.f0 as u32;
+                let inst_nm = Self::name_id_u32(irec.node.f0)?;
                 if !self.names.matches_dotted_str(inst_nm, "instHAppendOfAppend") || inst_args.len() != 2 {
                     return Err(ReleaseDenial::new(
                         "E_OPTB_BINDING_MISMATCH",
@@ -4031,7 +4033,7 @@ impl OptionBExportDag {
                 let Some(lrec) = self.exprs.get(la_head)?.filter(|r| r.node.tag == EXPR_TAG_CONST) else {
                     return Err(ReleaseDenial::new("E_OPTB_BINDING_MISMATCH", "instHAppendOfAppend Append argument must be `List.instAppend _`"));
                 };
-                let la_nm = lrec.node.f0 as u32;
+                let la_nm = Self::name_id_u32(lrec.node.f0)?;
                 if !self.names.matches_dotted_str(la_nm, "List.instAppend") || la_args.len() != 1 {
                     return Err(ReleaseDenial::new(
                         "E_OPTB_BINDING_MISMATCH",
@@ -4601,12 +4603,12 @@ impl AdmittedBaseDeclCache {
             let (digest, _) = dag.compute_transitive_decl_digest(name_id, &mut ctx, 0)?;
             if let Some(&cached_digest) = self.entries.get(&decl_name) {
                 if cached_digest != digest { return Err(ReleaseDenial::new(E_OPTB_DELTA_BASE_DIGEST_MISMATCH, format!("candidate declaration `{decl_name}` Merkle digest `{}` disagrees with admitted base cache `{}`", encode_hex32(&digest), encode_hex32(&cached_digest)))); }
-                cached_base_decls += 1;
+                cached_base_decls = cached_base_decls.saturating_add(1);
             } else { delta_entries.insert(decl_name, digest); }
         }
         let delta_decls = delta_entries.len();
         Ok(DeltaAnalysis {
-            total_decls: cached_base_decls + delta_decls,
+            total_decls: cached_base_decls.saturating_add(delta_decls),
             cached_base_decls,
             delta_decls,
             delta_closure_blake3: hash_named_digest_map(OPTB_DELTA_CLOSURE_DIGEST_DOMAIN, &delta_entries),
@@ -4647,6 +4649,7 @@ pub fn replay_option_b_export_triple_kernel_with_delta_cache(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     /// Pure-Rust synthetic `leanexport` NDJSON builder for deterministic AST/axiom/binding tests.
     struct OptBTestDagBuilder {

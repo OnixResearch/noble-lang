@@ -69,10 +69,10 @@ pub fn canonicalize_json_value(value: &Value) -> Value {
         Value::String(s) => Value::String(s.clone()),
         Value::Array(arr) => Value::Array(arr.iter().map(canonicalize_json_value).collect()),
         Value::Object(obj) => {
-            let mut sorted: BTreeMap<String, Value> = BTreeMap::new();
-            for (k, v) in obj {
-                sorted.insert(k.clone(), canonicalize_json_value(v));
-            }
+            let sorted: BTreeMap<String, Value> = obj
+                .iter()
+                .map(|(k, v)| (k.clone(), canonicalize_json_value(v)))
+                .collect();
             let mut out = Map::with_capacity(sorted.len());
             for (k, v) in sorted {
                 out.insert(k, v);
@@ -295,29 +295,26 @@ pub fn normalize_sparse_grades(grades: &Value) -> Result<Value, IdentityError> {
     match grades {
         Value::Null => Ok(Value::Object(Map::new())),
         Value::Object(obj) => {
-            let mut sorted: BTreeMap<String, Value> = BTreeMap::new();
-            for (k, v) in obj {
-                if v.is_null() {
-                    continue;
-                }
-                if let Value::Object(inner) = v {
-                    if inner.is_empty() {
-                        continue;
-                    }
-                }
-                sorted.insert(k.clone(), canonicalize_json_value(v));
-            }
+            let sorted: BTreeMap<String, Value> = obj
+                .iter()
+                .filter(|(_, v)| !v.is_null() && !matches!(v, Value::Object(inner) if inner.is_empty()))
+                .map(|(k, v)| (k.clone(), canonicalize_json_value(v)))
+                .collect();
             let mut out = Map::with_capacity(sorted.len());
             for (k, v) in sorted {
                 out.insert(k, v);
             }
             Ok(Value::Object(out))
         }
-        _ => Err(IdentityError::new(
+        Value::Bool(_) | Value::Number(_) | Value::String(_) | Value::Array(_) => Err(IdentityError::new(
             E_IDENTITY_INVALID,
             "sparse_grades must be a JSON object or null",
         )),
     }
+}
+
+fn default_json_null() -> Value {
+    Value::Null
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -325,11 +322,11 @@ pub struct ContractInput {
     pub spec_id: String,
     pub types: Value,
     pub ownership: Value,
-    #[serde(default)]
+    #[serde(default = "crate::serde_default_vec")]
     pub capabilities: Vec<String>,
     #[serde(default = "default_empty_object")]
     pub sparse_grades: Value,
-    #[serde(default)]
+    #[serde(default = "default_json_null")]
     pub oom_success_region: Value,
 }
 
@@ -406,7 +403,7 @@ pub struct AbiInput {
     pub target: String,
     pub calling_conv: String,
     pub max_stack_bytes: u64,
-    #[serde(default)]
+    #[serde(default = "crate::serde_default_vec")]
     pub allowed_clobbers: Vec<String>,
 }
 
@@ -491,7 +488,7 @@ pub fn compute_abi_id(input: &AbiInput) -> Result<AbiIdentity, IdentityError> {
 pub struct ReprDescriptor {
     pub layout: Value,
     pub abstraction_relation: String,
-    #[serde(default)]
+    #[serde(default = "crate::serde_default_btreemap")]
     pub dict_op_spec_ids: BTreeMap<String, String>,
 }
 
@@ -538,13 +535,13 @@ pub struct ImplCertInput {
     pub target_sem_id: String,
     pub checker_id: String,
     pub verification_tier: VerificationTier,
-    #[serde(default)]
+    #[serde(default = "crate::serde_default_vec")]
     pub residual_assumptions: Vec<String>,
-    #[serde(default)]
+    #[serde(default = "crate::serde_default_vec")]
     pub isa_required: Vec<String>,
-    #[serde(default)]
+    #[serde(default = "crate::serde_default_none")]
     pub target: Option<String>,
-    #[serde(default)]
+    #[serde(default = "crate::serde_default_none")]
     pub sparse_grades: Option<Value>,
 }
 

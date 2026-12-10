@@ -327,56 +327,56 @@ fn compute_ra_stmt_len(stmt: &StoreWorldStmt, slot_locs: &[LeanLinkedSlotLoc]) -
         StoreWorldStmt::SetConst { dst, imm } => Ok(match get(*dst)? {
             LeanLinkedSlotLoc::Const(_) => 0,
             LeanLinkedSlotLoc::Reg(r) => ra_mov_imm_len(r.is_ext(), *imm),
-            LeanLinkedSlotLoc::Spill(d) => ra_mov_imm_len(false, *imm) + ra_spill_inst_len(d),
+            LeanLinkedSlotLoc::Spill(d) => (ra_mov_imm_len(false, *imm)).saturating_add(ra_spill_inst_len(d)),
         }),
         StoreWorldStmt::Copy { dst, src } => {
             let loc_src = get(*src)?;
             match get(*dst)? {
                 LeanLinkedSlotLoc::Reg(r) => Ok(ra_load_loc_to_reg_len(Some(r), loc_src)),
-                LeanLinkedSlotLoc::Spill(d) => Ok(ra_load_loc_to_reg_len(None, loc_src) + ra_spill_inst_len(d)),
+                LeanLinkedSlotLoc::Spill(d) => Ok((ra_load_loc_to_reg_len(None, loc_src)).saturating_add(ra_spill_inst_len(d))),
                 LeanLinkedSlotLoc::Const(_) => Err(invalid_alloc(format!("copy destination slot {dst} cannot be const-folded"))),
             }
         }
-        StoreWorldStmt::BinOp { op, dst, lhs, rhs } => Ok(ld(*lhs)? + ld(*rhs)? + ra_binop_core_len(*op) + ra_store_non_alloc_reg_to_loc_len(get(*dst)?)?),
-        StoreWorldStmt::Load { rc: _, width, dst, base, idx } => Ok(ld(*base)? + ld(*idx)? + ra_load_mem_core_len(*width) + ra_store_non_alloc_reg_to_loc_len(get(*dst)?)?),
-        StoreWorldStmt::LoadBE { rc: _, width, dst, base, idx } => Ok(ld(*base)? + ld(*idx)? + ra_load_mem_core_len(*width) + ra_bswap_load_len(*width) + ra_store_non_alloc_reg_to_loc_len(get(*dst)?)?),
-        StoreWorldStmt::Store { rc: _, width, base, idx, val } => Ok(ld(*base)? + ld(*idx)? + ld(*val)? + ra_store_mem_core_len(*width)),
-        StoreWorldStmt::StoreBE { rc: _, width, base, idx, val } => Ok(ld(*base)? + ld(*idx)? + ld(*val)? + ra_bswap_store_len(*width) + ra_store_mem_core_len(*width)),
+        StoreWorldStmt::BinOp { op, dst, lhs, rhs } => Ok((((ld(*lhs)?).saturating_add(ld(*rhs)?)).saturating_add(ra_binop_core_len(*op))).saturating_add(ra_store_non_alloc_reg_to_loc_len(get(*dst)?)?)),
+        StoreWorldStmt::Load { rc: _, width, dst, base, idx } => Ok((((ld(*base)?).saturating_add(ld(*idx)?)).saturating_add(ra_load_mem_core_len(*width))).saturating_add(ra_store_non_alloc_reg_to_loc_len(get(*dst)?)?)),
+        StoreWorldStmt::LoadBE { rc: _, width, dst, base, idx } => Ok(((((ld(*base)?).saturating_add(ld(*idx)?)).saturating_add(ra_load_mem_core_len(*width))).saturating_add(ra_bswap_load_len(*width))).saturating_add(ra_store_non_alloc_reg_to_loc_len(get(*dst)?)?)),
+        StoreWorldStmt::Store { rc: _, width, base, idx, val } => Ok((((ld(*base)?).saturating_add(ld(*idx)?)).saturating_add(ld(*val)?)).saturating_add(ra_store_mem_core_len(*width))),
+        StoreWorldStmt::StoreBE { rc: _, width, base, idx, val } => Ok(((((ld(*base)?).saturating_add(ld(*idx)?)).saturating_add(ld(*val)?)).saturating_add(ra_bswap_store_len(*width))).saturating_add(ra_store_mem_core_len(*width))),
         StoreWorldStmt::Call { dst, callee_idx: _, callee_hash: _, args } | StoreWorldStmt::CallSW { dst, callee_idx: _, callee_hash: _, args } => {
             let mut arg_len = 0usize;
-            for &a in args { arg_len += ld(a)?; }
-            Ok(arg_len + 5 + ra_store_non_alloc_reg_to_loc_len(get(*dst)?)?)
+            for &a in args { arg_len = arg_len.saturating_add(ld(a)?); }
+            Ok((arg_len.saturating_add(5)).saturating_add(ra_store_non_alloc_reg_to_loc_len(get(*dst)?)?))
         }
         StoreWorldStmt::IfNz { cond, then_body, else_body } => {
-            let test_len = match get(*cond)? { LeanLinkedSlotLoc::Reg(_) => 3, other => ra_load_loc_to_reg_len(None, other) + 3 };
-            Ok(test_len + 6 + compute_ra_stmt_len(then_body, slot_locs)? + 5 + compute_ra_stmt_len(else_body, slot_locs)?)
+            let test_len = match get(*cond)? { LeanLinkedSlotLoc::Reg(_) => 3, other => (ra_load_loc_to_reg_len(None, other)).saturating_add(3) };
+            Ok((((test_len.saturating_add(6)).saturating_add(compute_ra_stmt_len(then_body, slot_locs)?)).saturating_add(5)).saturating_add(compute_ra_stmt_len(else_body, slot_locs)?))
         }
         StoreWorldStmt::ForLoop { count_slot, iter_slot, body } => {
             let (loc_cnt, loc_iter) = (get(*count_slot)?, get(*iter_slot)?);
             let (init_len, inc_len) = match loc_iter {
                 LeanLinkedSlotLoc::Reg(r) => (if r.is_ext() { 3 } else { 2 }, 3),
-                LeanLinkedSlotLoc::Spill(d) => { let s = ra_spill_inst_len(d); (2 + s, s + 3 + s) }
+                LeanLinkedSlotLoc::Spill(d) => { let s = ra_spill_inst_len(d); (usize::saturating_add(2, s), (s.saturating_add(3)).saturating_add(s)) }
                 LeanLinkedSlotLoc::Const(_) => return Err(invalid_alloc(format!("forLoop iter_slot {iter_slot} cannot be const-folded"))),
             };
-            Ok(init_len + ra_load_loc_to_reg_len(None, loc_iter) + ra_load_loc_to_reg_len(None, loc_cnt) + 3 + 6 + compute_ra_stmt_len(body, slot_locs)? + inc_len + 5)
+            Ok(((((((init_len.saturating_add(ra_load_loc_to_reg_len(None, loc_iter))).saturating_add(ra_load_loc_to_reg_len(None, loc_cnt))).saturating_add(3)).saturating_add(6)).saturating_add(compute_ra_stmt_len(body, slot_locs)?)).saturating_add(inc_len)).saturating_add(5))
         }
-        StoreWorldStmt::Pair(a, b) => Ok(compute_ra_stmt_len(a, slot_locs)? + compute_ra_stmt_len(b, slot_locs)?),
+        StoreWorldStmt::Pair(a, b) => Ok((compute_ra_stmt_len(a, slot_locs)?).saturating_add(compute_ra_stmt_len(b, slot_locs)?)),
     }
 }
 
 fn compute_ra_caller_len(prog: &StoreWorldSsaProgram, arg_count: usize, slot_locs: &[LeanLinkedSlotLoc], saved_callee_regs: &[LeanGpr], frame_bytes: usize) -> Result<usize, PccElfError> {
     let saved_len: usize = saved_callee_regs.iter().map(|r| if r.is_ext() { 2 } else { 1 }).sum();
     let rsp_adj = if frame_bytes <= 127 { 4 } else { 7 };
-    let pro_save = saved_len + if frame_bytes > 0 { 4 + rsp_adj } else { 0 };
+    let pro_save = saved_len.saturating_add(if frame_bytes > 0 { usize::saturating_add(4, rsp_adj) } else { 0 });
     let mut pro_arg = 0usize;
     for idx in 0..arg_count {
         let loc = slot_locs.get(idx).copied().ok_or_else(|| invalid_alloc(format!("entry argument slot {idx} out of bounds")))?;
-        pro_arg += ra_store_non_alloc_reg_to_loc_len(loc)?;
+        pro_arg = pro_arg.saturating_add(ra_store_non_alloc_reg_to_loc_len(loc)?);
     }
     let body_len = compute_ra_stmt_len(prog.body(), slot_locs)?;
     let ret_loc = slot_locs.get(prog.ret_slot()).copied().ok_or_else(|| invalid_alloc(format!("ret_slot {} out of bounds", prog.ret_slot())))?;
-    let epi = ra_load_loc_to_reg_len(None, ret_loc) + if frame_bytes > 0 { rsp_adj + 1 } else { 0 } + saved_len + 1;
-    Ok(pro_save + pro_arg + body_len + epi)
+    let epi = (((ra_load_loc_to_reg_len(None, ret_loc)).saturating_add(if frame_bytes > 0 { rsp_adj.saturating_add(1) } else { 0 })).saturating_add(saved_len)).saturating_add(1);
+    Ok(((pro_save.saturating_add(pro_arg)).saturating_add(body_len)).saturating_add(epi))
 }
 
 fn compute_max_child_call_stack(stmt: &StoreWorldStmt, callees: &[VerifiedLinkedRegallocCallee]) -> usize {
@@ -501,17 +501,17 @@ pub fn validate_and_build_linked_regalloc_plan(
     ensure_ra!(pre_call_rsp_16_aligned && expected_caller_stack_bytes % 16 == 8 && caller_stack_bytes == expected_caller_stack_bytes, "E_PCC_REGALLOC_STACK_ALIGNMENT", "linked regalloc caller stack alignment/size mismatch ({caller_stack_bytes} vs {expected_caller_stack_bytes})");
 
     let audit = SlotAccessAudit::audit(prog);
-    let (mut slot_locs, mut count_reg, mut count_spill, mut count_const, mut distinct_spill_offs) = (Vec::with_capacity(num_slots), 0, 0, 0, BTreeSet::new());
+    let (mut slot_locs, mut count_reg, mut count_spill, mut count_const, mut distinct_spill_offs) = (Vec::with_capacity(num_slots), 0usize, 0usize, 0usize, BTreeSet::new());
     for (idx, entry) in slot_locations.iter().enumerate() {
         let RegallocLinkedSlotEntryInput { slot, ref location } = *entry;
         ensure_ra!(slot == idx, "E_PCC_REGALLOC_ALLOC_MAP_INVALID", "slot_locations[{idx}] has mismatched slot index {slot}");
         match location {
-            RegallocLinkedSlotLocInput::Reg { reg } => { slot_locs.push(LeanLinkedSlotLoc::Reg(validate_alloc_slot_gpr(idx, reg, &saved_set)?)); count_reg += 1; }
+            RegallocLinkedSlotLocInput::Reg { reg } => { slot_locs.push(LeanLinkedSlotLoc::Reg(validate_alloc_slot_gpr(idx, reg, &saved_set)?)); count_reg = count_reg.saturating_add(1); }
             RegallocLinkedSlotLocInput::Spill { disp, fits_disp8 } => {
                 ensure_ra!(*disp >= 8 && (*disp as usize) <= frame_bytes && (*disp as usize) <= MAX_CANONICAL_LINKED_FRAME_BYTES && *disp % 8 == 0 && *fits_disp8 == (*disp <= 128), "E_PCC_REGALLOC_ALLOC_MAP_INVALID", "slot {idx} has invalid linked spill disp={disp}");
-                distinct_spill_offs.insert(*disp); slot_locs.push(LeanLinkedSlotLoc::Spill(*disp)); count_spill += 1;
+                distinct_spill_offs.insert(*disp); slot_locs.push(LeanLinkedSlotLoc::Spill(*disp)); count_spill = count_spill.saturating_add(1);
             }
-            RegallocLinkedSlotLocInput::Const { value } => { validate_const_folded_slot(idx, arg_count, *value, &audit, "linked alloc-map")?; slot_locs.push(LeanLinkedSlotLoc::Const(*value)); count_const += 1; }
+            RegallocLinkedSlotLocInput::Const { value } => { validate_const_folded_slot(idx, arg_count, *value, &audit, "linked alloc-map")?; slot_locs.push(LeanLinkedSlotLoc::Const(*value)); count_const = count_const.saturating_add(1); }
         }
     }
     let derived_max_spill_off = distinct_spill_offs.iter().copied().max().unwrap_or(0);
@@ -574,7 +574,7 @@ pub fn validate_and_build_linked_regalloc_plan(
         let end_off = target_offset.checked_add(byte_len).ok_or_else(|| ra_err("E_PCC_REGALLOC_CALLEE_BYTES_MISMATCH", format!("callee `{name}` offset overflow")))?;
         ensure_ra!(target_offset >= prev_end && end_off <= elf_text_bytes.len(), "E_PCC_REGALLOC_CALLEE_BYTES_MISMATCH", "callee `{name}` extent [{target_offset}..{end_off}) invalid");
         for (pad_idx, &b) in elf_text_bytes[prev_end..target_offset].iter().enumerate() {
-            ensure_ra!(b == 0xCC || b == 0x90, "E_PCC_REGALLOC_BYTES_MISMATCH", "non-padding byte 0x{b:02x} at offset {}", prev_end + pad_idx);
+            ensure_ra!(b == 0xCC || b == 0x90, "E_PCC_REGALLOC_BYTES_MISMATCH", "non-padding byte 0x{b:02x} at offset {}", prev_end.saturating_add(pad_idx));
         }
         ensure_ra!(&elf_text_bytes[target_offset..end_off] == rec_bytes.as_slice(), "E_PCC_REGALLOC_CALLEE_BYTES_MISMATCH", "placed bytes for callee `{name}` disagree with authenticated store");
         prev_end = end_off;
@@ -653,17 +653,17 @@ impl SlotAccessAudit {
         let mut s = Self { reads: vec![0; n], writes: vec![0; n], written_in_cf: vec![false; n], top_level_const: vec![None; n], read_before_const_def: vec![false; n] };
         for slot in 0..4.min(n) { s.writes[slot] = 1; }
         s.walk(prog.body(), false);
-        if prog.ret_slot() < n { s.reads[prog.ret_slot()] += 1; }
+        if prog.ret_slot() < n { s.reads[prog.ret_slot()] = s.reads[prog.ret_slot()].saturating_add(1); }
         s
     }
     fn note_read(&mut self, slot: usize) {
         if slot < self.reads.len() {
             if self.top_level_const[slot].is_none() { self.read_before_const_def[slot] = true; }
-            self.reads[slot] += 1;
+            self.reads[slot] = self.reads[slot].saturating_add(1);
         }
     }
     fn note_write(&mut self, slot: usize, in_cf: bool) {
-        if slot < self.writes.len() { self.writes[slot] += 1; if in_cf { self.written_in_cf[slot] = true; } }
+        if slot < self.writes.len() { self.writes[slot] = self.writes[slot].saturating_add(1); if in_cf { self.written_in_cf[slot] = true; } }
     }
     fn walk(&mut self, stmt: &StoreWorldStmt, in_cf: bool) {
         match stmt {
@@ -793,20 +793,20 @@ pub fn validate_and_build_consumer_plan_and_prog(prog: &StoreWorldSsaProgram, al
                 let loc = LeanSlotLoc::Reg(validate_alloc_slot_gpr(idx, reg, &saved_set)?);
                 ensure_ra!(seen_locs.insert(loc), "E_PCC_REGALLOC_ALLOC_MAP_INVALID", "register-color collision: `{reg}` assigned to multiple slots (slot {idx})");
                 resolutions.push(SlotResolution::Materialized(compact_slot_locs.len()));
-                compact_slot_locs.push(loc); count_reg += 1;
+                compact_slot_locs.push(loc); count_reg = count_reg.saturating_add(1);
             }
             RegallocAllocSlotLoc::Spill { disp8, fits_disp8 } => {
                 ensure_ra!(*fits_disp8 && *disp8 >= 8 && (*disp8 as usize) <= frame_bytes && *disp8 % 8 == 0, "E_PCC_REGALLOC_ALLOC_MAP_INVALID", "slot {idx} has invalid spill disp8={disp8}");
                 let loc = LeanSlotLoc::Spill(*disp8);
                 ensure_ra!(seen_locs.insert(loc), "E_PCC_REGALLOC_ALLOC_MAP_INVALID", "spill slot collision at disp8={disp8} (slot {idx})");
                 resolutions.push(SlotResolution::Materialized(compact_slot_locs.len()));
-                compact_slot_locs.push(loc); count_spill += 1;
+                compact_slot_locs.push(loc); count_spill = count_spill.saturating_add(1);
             }
-            RegallocAllocSlotLoc::Const { value } => { validate_const_folded_slot(idx, 4, *value, &audit, "alloc-map")?; resolutions.push(SlotResolution::Const(*value)); count_const += 1; }
+            RegallocAllocSlotLoc::Const { value } => { validate_const_folded_slot(idx, 4, *value, &audit, "alloc-map")?; resolutions.push(SlotResolution::Const(*value)); count_const = count_const.saturating_add(1); }
             RegallocAllocSlotLoc::FusedCond => bail_ra!("E_PCC_REGALLOC_UNSUPPORTED_OP", "slot {idx} uses FusedCond outside X86_64RegAllocSem validator subset"),
             RegallocAllocSlotLoc::Dead => {
                 ensure_ra!(idx >= 4 && audit.reads[idx] == 0 && idx != ret_slot, "E_PCC_REGALLOC_ALLOC_MAP_INVALID", "slot {idx} is marked Dead but is an ABI arg, read, or returned");
-                resolutions.push(SlotResolution::Dead); count_dead += 1;
+                resolutions.push(SlotResolution::Dead); count_dead = count_dead.saturating_add(1);
             }
         }
     }
@@ -848,15 +848,15 @@ fn render_lean_stmt(stmt: &LeanRegAllocStmt, indent: usize) -> String {
         LeanRegAllocStmt::Store64 { base, idx, val } => format!("{pad}.store64 {base} {idx} {val}"),
         LeanRegAllocStmt::IfNz { cond, then_body, else_body } => format!(
             "{pad}.ifNz {cond}\n{pad}  (\n{}\n{pad}  )\n{pad}  (\n{}\n{pad}  )",
-            render_lean_stmt(then_body, indent + 4), render_lean_stmt(else_body, indent + 4)
+            render_lean_stmt(then_body, indent.saturating_add(4)), render_lean_stmt(else_body, indent.saturating_add(4))
         ),
         LeanRegAllocStmt::ForLoop { count_slot, iter_slot, body } => format!(
             "{pad}.forLoop {count_slot} {iter_slot}\n{pad}  (\n{}\n{pad}  )",
-            render_lean_stmt(body, indent + 4)
+            render_lean_stmt(body, indent.saturating_add(4))
         ),
         LeanRegAllocStmt::Seq(a, b) => format!(
             "{pad}.seq\n{pad}  (\n{}\n{pad}  )\n{pad}  (\n{}\n{pad}  )",
-            render_lean_stmt(a, indent + 4), render_lean_stmt(b, indent + 4)
+            render_lean_stmt(a, indent.saturating_add(4)), render_lean_stmt(b, indent.saturating_add(4))
         ),
     }
 }
@@ -952,7 +952,7 @@ impl Default for SwImportRoleBinding {
         Self {
             spec_id_override: None, contract_name: None, param_kinds_override: None,
             produces_permit: PermitProductionSpec::None, consumes_permit: None,
-            owned_effects: OwnedEffectSet::default(),
+            owned_effects: OwnedEffectSet { owned_regions: Vec::new(), allows_mmio_volatile: false, exported_permits: Vec::new(), consumed_permits: Vec::new(), required_authorities: Vec::new() },
         }
     }
 }
@@ -1099,7 +1099,7 @@ fn emit_ra_sw_child_binding(
     let unified = parsed_prog.unified_link_callees();
     let offset_map: BTreeMap<usize, usize> = callee_target_offsets.iter().copied().collect();
 
-    let mut child_sw_entries: BTreeMap<usize, (String, usize, String, String, String)> = BTreeMap::new();
+    let mut child_sw_vec = Vec::with_capacity(unified.len());
     for u in &unified {
         if let UnifiedStoreWorldCallee::StoreWorld(gc) = u {
             let (gc_rec, gc_target_off, gc_ids) = resolve_sw_grandchild(rec, gc, &offset_map, sw_store)?;
@@ -1111,12 +1111,13 @@ fn emit_ra_sw_child_binding(
                 },
                 out, imported_sw_mods, child_bindings,
             )?;
-            child_sw_entries.insert(gc.callee_idx, (
+            child_sw_vec.push((gc.callee_idx, (
                 gc_ids.lean_callee_fn().to_string(), gc_target_off,
                 gc_ids.lean_resource_theorem().to_string(), gc_ids.lean_frame_theorem().to_string(), gc_tag,
-            ));
+            )));
         }
     }
+    let child_sw_entries: BTreeMap<usize, (String, usize, String, String, String)> = child_sw_vec.into_iter().collect();
 
     emit_sw_child_prog_pre_bytes(
         out, &format!("-- Consumer-owned child binding & CalleeInterfaceHolds lift for `{}`\n", canon_ids.lean_module()),
@@ -1126,7 +1127,7 @@ fn emit_ra_sw_child_binding(
         Vec::with_capacity(unified.len()), Vec::with_capacity(unified.len()), Vec::with_capacity(unified.len()),
     );
     for (i, u) in unified.iter().enumerate() {
-        let comma = if i + 1 < unified.len() { "," } else { "" };
+        let comma = if i.saturating_add(1) < unified.len() { "," } else { "" };
         match u {
             UnifiedStoreWorldCallee::StoreWorld(gc) => {
                 let (fn_ident, off, res_thm, frm_thm, gc_tag) = &child_sw_entries[&gc.callee_idx];
@@ -1315,7 +1316,7 @@ pub fn render_regalloc_linked_pcc_lean_module(
         }
     }
 
-    let mut out = String::with_capacity(elf_text_bytes.len() * 6 + child_bindings_src.len() + 8192);
+    let mut out = String::with_capacity((((elf_text_bytes.len()).saturating_mul(6)).saturating_add(child_bindings_src.len())).saturating_add(8192));
     out.push_str("/- Consumer-owned hash-pinned Noble PCC verification module (`verify-store-world-regalloc-pcc` linked). -/\nimport X86_64RegAllocLinkedSem\n");
     for child_mod in &imported_sw_mods { out.push_str(&format!("import {child_mod}\n")); }
     out.push_str(
@@ -1366,7 +1367,7 @@ pub fn render_regalloc_linked_pcc_lean_module(
         Vec::with_capacity(plan.callees.len()), Vec::new(), Vec::new(), Vec::with_capacity(plan.callees.len()),
     );
     for (i, c) in plan.callees.iter().enumerate() {
-        let comma = if i + 1 < plan.callees.len() { "," } else { "" };
+        let comma = if i.saturating_add(1) < plan.callees.len() { "," } else { "" };
         match &c.kind {
             VerifiedLinkedCalleeKind::StackStoreWorld { binding, selector_kind, call_site_hash } => {
                 let cfn = binding.canon_ids.lean_callee_fn();
@@ -1406,7 +1407,7 @@ pub fn render_regalloc_linked_pcc_lean_module(
          def raSWPreMap : List (Nat × StoreWorldEntryPre) := [\n"
     ));
     for (i, (cidx, pre_ident)) in pre_map_entries.iter().enumerate() {
-        let comma = if i + 1 < pre_map_entries.len() { "," } else { "" };
+        let comma = if i.saturating_add(1) < pre_map_entries.len() { "," } else { "" };
         out.push_str(&format!("  ({cidx}, {pre_ident}){comma}\n"));
     }
     out.push_str("]\n\n");
@@ -1439,7 +1440,7 @@ pub fn render_regalloc_linked_pcc_lean_module(
     out.push_str(RA_CONSUMER_SOUND_LEAN);
     out.push_str(&format!("end {mod_name}\n\n"));
 
-    let mut print_axioms_targets = Vec::new();
+    let mut print_axioms_targets = Vec::with_capacity(child_bindings.len().saturating_add(7));
     for cb in &child_bindings {
         out.push_str(&format!("#print axioms {}\n", cb.binding_theorem));
         print_axioms_targets.push(cb.binding_theorem.clone());

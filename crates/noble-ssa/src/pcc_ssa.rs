@@ -20,7 +20,7 @@ pub struct PccElfError {
     pub message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lean_ms: Option<u64>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default = "crate::serde_default_vec", skip_serializing_if = "Vec::is_empty")]
     pub axioms: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lean_output: Option<String>,
@@ -78,10 +78,11 @@ impl std::fmt::Display for PccElfError {
 
 
 pub fn bytes_to_hex(bytes: &[u8]) -> String {
-    let mut s = String::with_capacity(bytes.len() * 2);
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity((bytes.len()).saturating_mul(2));
     for &b in bytes {
-        use std::fmt::Write as _;
-        let _ = write!(&mut s, "{b:02x}");
+        s.push(HEX[(b >> 4) as usize] as char);
+        s.push(HEX[(b & 0x0f) as usize] as char);
     }
     s
 }
@@ -460,7 +461,7 @@ pub fn ast_has_loop(stmts: &[PccMemStmt]) -> bool {
 fn eval_const_binop(op: PccMemBinOp, a: u64, a_wrap: bool, b: u64, b_wrap: bool) -> (u64, bool) {
     match op {
         PccMemBinOp::Add => {
-            let sum = u128::from(a) + u128::from(b);
+            let sum = (u128::from(a)).saturating_add(u128::from(b));
             (
                 a.wrapping_add(b),
                 a_wrap || b_wrap || sum > u128::from(u64::MAX),
@@ -468,20 +469,20 @@ fn eval_const_binop(op: PccMemBinOp, a: u64, a_wrap: bool, b: u64, b_wrap: bool)
         }
         PccMemBinOp::Sub => (a.wrapping_sub(b), a_wrap || b_wrap || a < b),
         PccMemBinOp::Mul => {
-            let prod = u128::from(a) * u128::from(b);
+            let prod = (u128::from(a)).saturating_mul(u128::from(b));
             (
                 a.wrapping_mul(b),
                 a_wrap || b_wrap || prod > u128::from(u64::MAX),
             )
         }
         PccMemBinOp::Shl => {
-            let sh = (b & 63) as u32;
+            let sh = u32::from((b & 63).to_le_bytes()[0]);
             let math_overflow =
                 b >= 64 || (a != 0 && (u128::from(a) << sh) > u128::from(u64::MAX));
             (a.wrapping_shl(sh), a_wrap || b_wrap || math_overflow)
         }
         PccMemBinOp::Shr => {
-            let sh = (b & 63) as u32;
+            let sh = u32::from((b & 63).to_le_bytes()[0]);
             (a.wrapping_shr(sh), a_wrap || b_wrap || b >= 64)
         }
         PccMemBinOp::And => (a & b, a_wrap || b_wrap),
@@ -655,7 +656,7 @@ fn is_monotone_unit_step_acc(
                                 return match const_val(b, const_env) {
                                     Some(0) => Some(false),
                                     Some(1) => Some(true),
-                                    _ => None,
+                                    Some(_) | None => None,
                                 };
                             }
                         }
@@ -691,7 +692,7 @@ fn is_monotone_unit_step_acc(
                         match op {
                             PccMemOperand::Var(id) if same.contains(id) => Some(false),
                             PccMemOperand::Var(id) if plus.contains(id) => Some(true),
-                            _ => None,
+                            PccMemOperand::Var(_) | PccMemOperand::Imm(_) => None,
                         }
                     };
                     if let (Some(t_inc), Some(e_inc)) = (
@@ -721,7 +722,7 @@ fn is_monotone_unit_step_acc(
 }
 
 fn tokenize_pcc_mem_ssa(src: &str) -> Result<Vec<String>, PccElfError> {
-    let mut toks = Vec::new();
+    let mut toks = Vec::with_capacity(src.len().saturating_div(4).max(16));
     for (line_idx, line) in src.lines().enumerate() {
         let code = line.split("//").next().unwrap_or(line);
         let code = code.split('#').next().unwrap_or(code);
@@ -731,7 +732,7 @@ fn tokenize_pcc_mem_ssa(src: &str) -> Result<Vec<String>, PccElfError> {
                 "E_PCC_SSA_PARSE",
                 format!(
                     "non-ASCII byte 0x{b:02x} outside comment at line {}, byte offset {col}",
-                    line_idx + 1
+                    line_idx.saturating_add(1)
                 ),
             ));
         }
@@ -739,17 +740,17 @@ fn tokenize_pcc_mem_ssa(src: &str) -> Result<Vec<String>, PccElfError> {
         while i < bytes.len() {
             let b = bytes[i];
             if b.is_ascii_whitespace() {
-                i += 1;
+                i = i.saturating_add(1);
                 continue;
             }
-            if i + 1 < bytes.len() && (&bytes[i..i + 2] == b"->" || &bytes[i..i + 2] == b"..") {
-                toks.push(code[i..i + 2].to_string());
-                i += 2;
+            if i.saturating_add(1) < bytes.len() && (&bytes[i..i.saturating_add(2)] == b"->" || &bytes[i..i.saturating_add(2)] == b"..") {
+                toks.push(code[i..i.saturating_add(2)].to_string());
+                i = i.saturating_add(2);
                 continue;
             }
             if matches!(b, b'(' | b')' | b'{' | b'}' | b',' | b':' | b'=' | b';') {
                 toks.push((b as char).to_string());
-                i += 1;
+                i = i.saturating_add(1);
                 continue;
             }
             let start = i;
@@ -760,10 +761,10 @@ fn tokenize_pcc_mem_ssa(src: &str) -> Result<Vec<String>, PccElfError> {
                 {
                     break;
                 }
-                if i + 1 < bytes.len() && (&bytes[i..i + 2] == b"->" || &bytes[i..i + 2] == b"..") {
+                if i.saturating_add(1) < bytes.len() && (&bytes[i..i.saturating_add(2)] == b"->" || &bytes[i..i.saturating_add(2)] == b"..") {
                     break;
                 }
-                i += 1;
+                i = i.saturating_add(1);
             }
             toks.push(code[start..i].to_string());
         }
@@ -799,7 +800,7 @@ impl<'a> PccMemSsaParser<'a> {
                 PccElfError::new("E_PCC_SSA_PARSE", "unexpected end of noble-ssa memory input")
             })?
             .clone();
-        self.pos += 1;
+        self.pos = self.pos.saturating_add(1);
         Ok(t)
     }
 
@@ -816,7 +817,7 @@ impl<'a> PccMemSsaParser<'a> {
 
     fn skip_semis(&mut self) {
         while self.peek() == Some(";") {
-            self.pos += 1;
+            self.pos = self.pos.saturating_add(1);
         }
     }
 
@@ -829,13 +830,13 @@ impl<'a> PccMemSsaParser<'a> {
             ));
         }
         let id = self.next_var_id;
-        self.next_var_id += 1;
+        self.next_var_id = self.next_var_id.saturating_add(1);
         Ok(id)
     }
 
     fn alloc_synth_id(&mut self) -> usize {
         let id = self.next_var_id;
-        self.next_var_id += 1;
+        self.next_var_id = self.next_var_id.saturating_add(1);
         id
     }
 
@@ -1062,17 +1063,21 @@ impl<'a> PccMemSsaParser<'a> {
                     value: idx_u64,
                     wrapped: idx_wrapped,
                 } => {
-                    let eff = u128::from(off_u64) + u128::from(idx_u64);
-                    if off_wrapped || idx_wrapped || eff > u128::from(u64::MAX) {
-                        p.const_idx_overflow = true;
-                        PccMemAccessOrigin::Const {
-                            elem_idx: eff.min(u128::from(u64::MAX)) as u64,
+                    let eff = (u128::from(off_u64)).saturating_add(u128::from(idx_u64));
+                    match u64::try_from(eff) {
+                        Ok(eff_u64) if !off_wrapped && !idx_wrapped => {
+                            p.max_const_elem_idx =
+                                Some(p.max_const_elem_idx.map_or(eff_u64, |m| m.max(eff_u64)));
+                            PccMemAccessOrigin::Const { elem_idx: eff_u64 }
                         }
-                    } else {
-                        let eff_u64 = eff as u64;
-                        p.max_const_elem_idx =
-                            Some(p.max_const_elem_idx.map_or(eff_u64, |m| m.max(eff_u64)));
-                        PccMemAccessOrigin::Const { elem_idx: eff_u64 }
+                        Ok(eff_u64) => {
+                            p.const_idx_overflow = true;
+                            PccMemAccessOrigin::Const { elem_idx: eff_u64 }
+                        }
+                        Err(_) => {
+                            p.const_idx_overflow = true;
+                            PccMemAccessOrigin::Const { elem_idx: u64::MAX }
+                        }
                     }
                 }
                 BoundedIdxKind::ParamOffset {
@@ -1081,19 +1086,28 @@ impl<'a> PccMemSsaParser<'a> {
                     overflow,
                 } => {
                     p.has_dynamic_idx = true;
-                    let eff_base = u128::from(off_u64) + u128::from(offset);
-                    if off_wrapped || overflow || eff_base > u128::from(u64::MAX) {
-                        p.const_idx_overflow = true;
-                        PccMemAccessOrigin::ScalarParam {
-                            param_id: idx_pid,
-                            offset_elems: eff_base.min(u128::from(u64::MAX)) as u64,
+                    let eff_base = (u128::from(off_u64)).saturating_add(u128::from(offset));
+                    match u64::try_from(eff_base) {
+                        Ok(eff_u64) if !off_wrapped && !overflow => {
+                            p.max_const_slice_base_elems = p.max_const_slice_base_elems.max(eff_u64);
+                            PccMemAccessOrigin::ScalarParam {
+                                param_id: idx_pid,
+                                offset_elems: eff_u64,
+                            }
                         }
-                    } else {
-                        let eff_u64 = eff_base as u64;
-                        p.max_const_slice_base_elems = p.max_const_slice_base_elems.max(eff_u64);
-                        PccMemAccessOrigin::ScalarParam {
-                            param_id: idx_pid,
-                            offset_elems: eff_u64,
+                        Ok(eff_u64) => {
+                            p.const_idx_overflow = true;
+                            PccMemAccessOrigin::ScalarParam {
+                                param_id: idx_pid,
+                                offset_elems: eff_u64,
+                            }
+                        }
+                        Err(_) => {
+                            p.const_idx_overflow = true;
+                            PccMemAccessOrigin::ScalarParam {
+                                param_id: idx_pid,
+                                offset_elems: u64::MAX,
+                            }
                         }
                     }
                 }
@@ -1103,19 +1117,28 @@ impl<'a> PccMemSsaParser<'a> {
                     overflow,
                 } => {
                     p.has_dynamic_idx = true;
-                    let eff_base = u128::from(off_u64) + u128::from(offset);
-                    if off_wrapped || overflow || eff_base > u128::from(u64::MAX) {
-                        p.const_idx_overflow = true;
-                        PccMemAccessOrigin::LoopIv {
-                            bound,
-                            offset_elems: eff_base.min(u128::from(u64::MAX)) as u64,
+                    let eff_base = (u128::from(off_u64)).saturating_add(u128::from(offset));
+                    match u64::try_from(eff_base) {
+                        Ok(eff_u64) if !off_wrapped && !overflow => {
+                            p.max_const_slice_base_elems = p.max_const_slice_base_elems.max(eff_u64);
+                            PccMemAccessOrigin::LoopIv {
+                                bound,
+                                offset_elems: eff_u64,
+                            }
                         }
-                    } else {
-                        let eff_u64 = eff_base as u64;
-                        p.max_const_slice_base_elems = p.max_const_slice_base_elems.max(eff_u64);
-                        PccMemAccessOrigin::LoopIv {
-                            bound,
-                            offset_elems: eff_u64,
+                        Ok(eff_u64) => {
+                            p.const_idx_overflow = true;
+                            PccMemAccessOrigin::LoopIv {
+                                bound,
+                                offset_elems: eff_u64,
+                            }
+                        }
+                        Err(_) => {
+                            p.const_idx_overflow = true;
+                            PccMemAccessOrigin::LoopIv {
+                                bound,
+                                offset_elems: u64::MAX,
+                            }
                         }
                     }
                 }
@@ -1399,7 +1422,7 @@ impl<'a> PccMemSsaParser<'a> {
         self.expect("{")?;
         let mut env = parent_env.clone();
         let mut slices = parent_slices.clone();
-        let mut stmts = Vec::new();
+        let mut stmts = Vec::with_capacity(16);
         let mut result: Option<PccMemOperand> = None;
 
         loop {
@@ -1529,7 +1552,7 @@ impl<'a> PccMemSsaParser<'a> {
                             let off = self.resolve_operand(&off_raw, &env)?;
                             let const_offset_elems = match self.bounded_idx_of_operand(&off) {
                                 Some(BoundedIdxKind::Const { value, wrapped }) => (value, wrapped),
-                                _ => {
+                                Some(_) | None => {
                                     return Err(PccElfError::new(
                                         "E_PCC_MEM_UNBOUNDED_INDEX_EXPR",
                                         format!(
@@ -1546,7 +1569,7 @@ impl<'a> PccMemSsaParser<'a> {
                                 Some(BoundedIdxKind::Const { value, wrapped: _ }) => {
                                     Some(value as i64)
                                 }
-                                _ => None,
+                                Some(_) | None => None,
                             };
                             let (safe_base, safe_len, len_needs_nonneg_clamp) = if off_is_neg
                                 || matches!(len_const_i64, Some(k) if k < 0)
@@ -1813,8 +1836,7 @@ impl<'a> PccMemSsaParser<'a> {
                                         "i64.ne" => PccMemBinOp::Ne,
                                         "i64.le" => PccMemBinOp::Le,
                                         "i64.gt" => PccMemBinOp::Gt,
-                                        "i64.ge" => PccMemBinOp::Ge,
-                                        _ => unreachable!(),
+                                        _ => PccMemBinOp::Ge,
                                     };
                                     let lhs = self.resolve_operand(a, &env)?;
                                     let rhs = self.resolve_operand(b, &env)?;
@@ -1955,6 +1977,12 @@ impl<'a> PccMemSsaParser<'a> {
                         overflow: false,
                     }),
                 );
+                if env.len() >= 4 {
+                    return Err(PccElfError::new(
+                        "E_PCC_UNSUPPORTED_SSA",
+                        "functions with >4 System V arguments are outside the 4-arg memory BTV subset",
+                    ));
+                }
                 env.insert(pname.clone(), id);
             }
             self.params.push(PccMemParam {
@@ -2072,7 +2100,7 @@ pub fn parse_pcc_mem_ssa_function(
         used_loop_accs: BTreeSet::new(),
         accesses: Vec::new(),
     };
-    let mut found = Vec::new();
+    let mut found = Vec::with_capacity(4);
     while parser.peek().is_some() {
         parser.skip_semis();
         if parser.peek().is_none() {
@@ -2080,21 +2108,20 @@ pub fn parse_pcc_mem_ssa_function(
         }
         found.push(parser.parse_fn()?);
     }
-    let matches: Vec<PccMemFunction> = found
-        .into_iter()
-        .filter(|f| f.name == expected_fn_name)
-        .collect();
-    match matches.len() {
-        0 => Err(PccElfError::new(
+    let mut matches = found.into_iter().filter(|f| f.name == expected_fn_name);
+    let Some(first) = matches.next() else {
+        return Err(PccElfError::new(
             "E_PCC_SSA_FN_MISMATCH",
             format!("function `{expected_fn_name}` not found in noble-ssa source"),
-        )),
-        1 => Ok(matches.into_iter().next().unwrap()),
-        _ => Err(PccElfError::new(
+        ));
+    };
+    if matches.next().is_some() {
+        return Err(PccElfError::new(
             "E_PCC_SSA_PARSE",
             format!("duplicate function `{expected_fn_name}` in noble-ssa source"),
-        )),
+        ));
     }
+    Ok(first)
 }
 
 #[cfg(test)]

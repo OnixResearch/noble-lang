@@ -110,7 +110,7 @@ pub struct ExportAliasSideTable {
     pub root_export_alias: String,
     pub aliases: BTreeMap<String, Blake3Hex>,
     pub callee_diagnostic_labels: BTreeMap<usize, String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default = "crate::serde_default_none", skip_serializing_if = "Option::is_none")]
     pub source_path_hint: Option<String>,
 }
 
@@ -202,18 +202,18 @@ fn decode_hex_bytes(hex: &str) -> Result<Vec<u8>, CallError> {
     let mut i = 0usize;
     while i < bytes.len() {
         let hi = decode_nibble(bytes[i])?;
-        let lo = decode_nibble(bytes[i + 1])?;
+        let lo = decode_nibble(bytes[i.saturating_add(1)])?;
         out.push((hi << 4) | lo);
-        i += 2;
+        i = i.saturating_add(2);
     }
     Ok(out)
 }
 
 fn decode_nibble(b: u8) -> Result<u8, CallError> {
     match b {
-        b'0'..=b'9' => Ok(b - b'0'),
-        b'a'..=b'f' => Ok(b - b'a' + 10),
-        b'A'..=b'F' => Ok(b - b'A' + 10),
+        b'0'..=b'9' => Ok(b.saturating_sub(b'0')),
+        b'a'..=b'f' => Ok((b.saturating_sub(b'a')).saturating_add(10)),
+        b'A'..=b'F' => Ok((b.saturating_sub(b'A')).saturating_add(10)),
         _ => Err(CallError::new(
             "E_SW_MERKLE_HEX",
             format!("non-hex byte 0x{b:02x}"),
@@ -542,8 +542,6 @@ pub fn hash_store_world_as_merkle_v2_with_alias(
     let (entry_pre_raw, entry_pre_blake3) = hash_entry_pre(prog.entry_pre())?;
 
     let mut edges_by_idx: BTreeMap<usize, StoreWorldMerkleEdge> = BTreeMap::new();
-    let mut callee_diagnostic_labels: BTreeMap<usize, String> = BTreeMap::new();
-
     for c in prog.callees() {
         let ResolvedCallee {
             callee_idx,
@@ -585,13 +583,12 @@ pub fn hash_store_world_as_merkle_v2_with_alias(
                 format!("duplicate callee_idx {callee_idx} in StoreWorldMerkleNode"),
             ));
         }
-        callee_diagnostic_labels.insert(*callee_idx, canonical_name.clone());
     }
 
     for imp in prog.sw_imports() {
         let ResolvedSwImport {
             callee_idx,
-            diagnostic_label,
+            diagnostic_label: _,
             import_id_hex,
             depth,
             arity,
@@ -613,13 +610,12 @@ pub fn hash_store_world_as_merkle_v2_with_alias(
                 format!("duplicate callee_idx {callee_idx} in StoreWorldMerkleNode"),
             ));
         }
-        callee_diagnostic_labels.insert(*callee_idx, diagnostic_label.clone());
     }
 
     for swc in prog.sw_callees() {
         let ResolvedStoreWorldCallee {
             callee_idx,
-            canonical_name,
+            canonical_name: _,
             depth,
             arity,
             frame_bytes: _,
@@ -650,8 +646,15 @@ pub fn hash_store_world_as_merkle_v2_with_alias(
                 format!("duplicate callee_idx {callee_idx} in StoreWorldMerkleNode"),
             ));
         }
-        callee_diagnostic_labels.insert(*callee_idx, canonical_name.clone());
     }
+
+    let callee_diagnostic_labels: BTreeMap<usize, String> = prog
+        .callees()
+        .iter()
+        .map(|c| (c.callee_idx, c.canonical_name.clone()))
+        .chain(prog.sw_imports().iter().map(|imp| (imp.callee_idx, imp.diagnostic_label.clone())))
+        .chain(prog.sw_callees().iter().map(|swc| (swc.callee_idx, swc.canonical_name.clone())))
+        .collect();
 
     let callee_edges: Vec<StoreWorldMerkleEdge> = edges_by_idx.values().cloned().collect();
 
@@ -660,7 +663,7 @@ pub fn hash_store_world_as_merkle_v2_with_alias(
     let body_raw = blake3_domain_raw(SW_MERKLE_BODY_DOMAIN, &body_bytes);
     let body_blake3 = Blake3Hex::parse(&hex_encode(&body_raw))?;
 
-    let mut canonical_bytes = Vec::with_capacity(256 + body_bytes.len());
+    let mut canonical_bytes = Vec::with_capacity(usize::saturating_add(256, body_bytes.len()));
     canonical_bytes.extend_from_slice(MAGIC_HEADER);
     canonical_bytes.push(TAG_NODE_STORE_WORLD_V2);
     canonical_bytes.extend_from_slice(&SW_MERKLE_FORMAT_VERSION.to_le_bytes());

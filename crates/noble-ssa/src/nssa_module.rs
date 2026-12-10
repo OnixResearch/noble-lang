@@ -57,13 +57,13 @@ pub struct NssaModuleArtifacts {
     pub source_filename: String,
     pub entry_name: String,
     pub structs: Vec<NssaStructSummary>,
-    #[serde(default)]
+    #[serde(default = "crate::serde_default_vec")]
     pub enums: Vec<NssaEnumSummary>,
     pub functions: Vec<NssaFunctionSummary>,
     /// Exact source-order parameter vector per function retained from the parsed AST (`R42-P1-D`).
-    #[serde(default)]
+    #[serde(default = "crate::serde_default_btreemap")]
     pub fn_ordered_params: BTreeMap<String, Vec<OrderedSsaParam>>,
-    #[serde(default)]
+    #[serde(default = "crate::serde_default_vec")]
     pub slice_map_instances: Vec<SliceMapInstanceSummary>,
     pub raw_source_blake3: String,
     pub debug_dwarf: bool,
@@ -87,40 +87,46 @@ struct Tok {
 }
 
 fn tokenize_nssa(src: &str) -> Vec<Tok> {
-    let mut toks = Vec::new();
+    let mut toks = Vec::with_capacity(src.len().saturating_div(4).max(16));
     for (line_idx, raw_line) in src.lines().enumerate() {
-        let line_no = (line_idx + 1) as u32;
+        let line_no = match u32::try_from(line_idx.saturating_add(1)) {
+            Ok(v) => v,
+            Err(_) => u32::MAX,
+        };
         let bytes = raw_line.as_bytes();
         let mut i = 0;
         let mut seen_non_ws = false;
         while i < bytes.len() {
             let b = bytes[i];
             if b.is_ascii_whitespace() {
-                i += 1;
+                i = i.saturating_add(1);
                 continue;
             }
             if bytes[i..].starts_with(b"//") {
                 break;
             }
-            let col = (i + 1) as u32;
+            let col = match u32::try_from(i.saturating_add(1)) {
+                Ok(v) => v,
+                Err(_) => u32::MAX,
+            };
             if b == b'"' {
                 seen_non_ws = true;
                 let start = i;
-                i += 1;
+                i = i.saturating_add(1);
                 while i < bytes.len() {
                     let c = bytes[i];
                     if c == b'\\' {
-                        i += 1;
+                        i = i.saturating_add(1);
                         if i < bytes.len() {
-                            i += raw_line[i..].chars().next().map_or(1, char::len_utf8);
+                            i = i.saturating_add(raw_line[i..].chars().next().map_or(1, char::len_utf8));
                         }
                         continue;
                     }
                     if c == b'"' {
-                        i += 1;
+                        i = i.saturating_add(1);
                         break;
                     }
-                    i += raw_line[i..].chars().next().map_or(1, char::len_utf8);
+                    i = i.saturating_add(raw_line[i..].chars().next().map_or(1, char::len_utf8));
                 }
                 toks.push(Tok {
                     text: raw_line[start..i].to_string(),
@@ -133,7 +139,7 @@ fn tokenize_nssa(src: &str) -> Vec<Tok> {
                 if !seen_non_ws {
                     break;
                 }
-                let mut end = i + 1;
+                let mut end = i.saturating_add(1);
                 while end < bytes.len() {
                     let c = bytes[end];
                     if c.is_ascii_whitespace()
@@ -148,9 +154,9 @@ fn tokenize_nssa(src: &str) -> Vec<Tok> {
                     {
                         break;
                     }
-                    end += raw_line[end..].chars().next().map_or(1, char::len_utf8);
+                    end = end.saturating_add(raw_line[end..].chars().next().map_or(1, char::len_utf8));
                 }
-                let hex_part = &raw_line[i + 1..end];
+                let hex_part = &raw_line[i.saturating_add(1)..end];
                 if !hex_part.is_empty() && hex_part.bytes().all(|hb| hb.is_ascii_hexdigit()) {
                     toks.push(Tok {
                         text: raw_line[i..end].to_string(),
@@ -178,7 +184,7 @@ fn tokenize_nssa(src: &str) -> Vec<Tok> {
                     line: line_no,
                     col,
                 });
-                i += 2;
+                i = i.saturating_add(2);
                 continue;
             }
             if matches!(b, b'(' | b')' | b'{' | b'}' | b',' | b':' | b'=' | b';') {
@@ -187,7 +193,7 @@ fn tokenize_nssa(src: &str) -> Vec<Tok> {
                     line: line_no,
                     col,
                 });
-                i += 1;
+                i = i.saturating_add(1);
                 continue;
             }
             let start = i;
@@ -209,7 +215,7 @@ fn tokenize_nssa(src: &str) -> Vec<Tok> {
                 {
                     break;
                 }
-                i += raw_line[i..].chars().next().map_or(1, char::len_utf8);
+                i = i.saturating_add(raw_line[i..].chars().next().map_or(1, char::len_utf8));
             }
             toks.push(Tok {
                 text: raw_line[start..i].to_string(),
@@ -227,7 +233,7 @@ fn unescape_quoted_str(raw: &str, line: u32) -> Result<String, String> {
             "E_PARSE_SYNTAX (line {line}): expected quoted string literal, got `{raw}`"
         ));
     }
-    let inner = &raw[1..raw.len() - 1];
+    let inner = &raw[1..(raw.len()).saturating_sub(1)];
     let mut out = String::with_capacity(inner.len());
     let mut chars = inner.chars();
     while let Some(c) = chars.next() {
@@ -541,13 +547,13 @@ impl<'a> Parser<'a> {
     }
 
     fn peek_at(&self, offset: usize) -> Option<&str> {
-        self.toks.get(self.pos + offset).map(|t| t.text.as_str())
+        self.toks.get(self.pos.saturating_add(offset)).map(|t| t.text.as_str())
     }
 
     fn fresh_pipe_var(&mut self) -> String {
         loop {
             let name = format!("%__pipe_{}", self.pipe_tmp_counter);
-            self.pipe_tmp_counter += 1;
+            self.pipe_tmp_counter = self.pipe_tmp_counter.saturating_add(1);
             if self.all_defined_vars.insert(name.clone()) {
                 return name;
             }
@@ -570,7 +576,7 @@ impl<'a> Parser<'a> {
             .get(self.pos)
             .ok_or_else(|| "E_PARSE_EOF: unexpected end of .nssa input".to_string())?
             .clone();
-        self.pos += 1;
+        self.pos = self.pos.saturating_add(1);
         Ok(t)
     }
 
@@ -594,7 +600,7 @@ impl<'a> Parser<'a> {
 
     fn skip_semis(&mut self) {
         while self.peek() == Some(";") {
-            self.pos += 1;
+            self.pos = self.pos.saturating_add(1);
         }
     }
 
@@ -680,7 +686,7 @@ impl<'a> Parser<'a> {
             ));
         }
         self.expect("{")?;
-        let mut fields = Vec::new();
+        let mut fields = Vec::with_capacity(8);
         let mut seen_fields = BTreeSet::new();
         while self.peek() != Some("}") {
             let fname_tok = self.next_tok()?;
@@ -744,7 +750,7 @@ impl<'a> Parser<'a> {
             ));
         }
         self.expect("{")?;
-        let mut variants = Vec::new();
+        let mut variants = Vec::with_capacity(8);
         let mut seen_variants = BTreeSet::new();
         while self.peek() != Some("}") {
             let vtok = self.next_tok()?;
@@ -824,9 +830,9 @@ impl<'a> Parser<'a> {
             ));
         }
         self.expect("(")?;
-        let mut ordered_params = Vec::new();
-        let mut buf_params = Vec::new();
-        let mut value_params = Vec::new();
+        let mut ordered_params = Vec::with_capacity(8);
+        let mut buf_params = Vec::with_capacity(8);
+        let mut value_params = Vec::with_capacity(8);
         let mut seen_non_buf = false;
         while self.peek() != Some(")") {
             if self.peek() == Some("buf") || self.peek() == Some("buf.u8") {
@@ -896,7 +902,7 @@ impl<'a> Parser<'a> {
         block_kind: BlockKind,
     ) -> Result<(Vec<SpannedStmt>, Option<Operand>), String> {
         self.expect("{")?;
-        let mut stmts = Vec::new();
+        let mut stmts = Vec::with_capacity(16);
         let mut yielded = None;
         let mut seen_ret = false;
         loop {
@@ -1071,7 +1077,7 @@ impl<'a> Parser<'a> {
                             self.next()?;
                             let callee = self.next()?;
                             self.expect("(")?;
-                            let mut args = Vec::new();
+                            let mut args = Vec::with_capacity(8);
                             while self.peek() != Some(")") {
                                 args.push(self.parse_operand()?);
                                 if self.peek() == Some(",") {
@@ -1088,7 +1094,7 @@ impl<'a> Parser<'a> {
                             self.next()?;
                             let struct_name = self.next()?;
                             self.expect("{")?;
-                            let mut field_inits = Vec::new();
+                            let mut field_inits = Vec::with_capacity(8);
                             while self.peek() != Some("}") {
                                 let fname = self.next()?;
                                 self.expect(":")?;
@@ -1150,7 +1156,7 @@ impl<'a> Parser<'a> {
                             self.next()?;
                             let scrutinee = self.next()?;
                             self.expect("{")?;
-                            let mut arms = Vec::new();
+                            let mut arms = Vec::with_capacity(8);
                             let outer_vars = self.all_defined_vars.clone();
                             loop {
                                 self.skip_semis();
@@ -1360,7 +1366,7 @@ impl<'a> Parser<'a> {
                             // Pipe sugar `|>` desugars STRICTLY into ordinary SSA `call` statements
                             // with ZERO implicit copies!
                             let mut cur_op = self.parse_operand()?;
-                            let mut stages: Vec<(Loc, String, Vec<Operand>)> = Vec::new();
+                            let mut stages: Vec<(Loc, String, Vec<Operand>)> = Vec::with_capacity(8);
                             while self.peek() == Some("|>") {
                                 let stage_loc = self.peek_loc();
                                 self.next()?;
@@ -1371,7 +1377,7 @@ impl<'a> Parser<'a> {
                                         callee_tok.line, callee_tok.text
                                     ));
                                 }
-                                let mut extra_args = Vec::new();
+                                let mut extra_args = Vec::with_capacity(4);
                                 if self.peek() == Some("(") {
                                     self.next()?;
                                     while self.peek() != Some(")") {
@@ -1388,12 +1394,12 @@ impl<'a> Parser<'a> {
                             for (idx, (stage_loc, callee, extra_args)) in
                                 stages.into_iter().enumerate()
                             {
-                                let stage_dst = if idx + 1 == stage_count {
+                                let stage_dst = if idx.saturating_add(1) == stage_count {
                                     dst.clone()
                                 } else {
                                     self.fresh_pipe_var()
                                 };
-                                let mut args = Vec::with_capacity(1 + extra_args.len());
+                                let mut args = Vec::with_capacity(usize::saturating_add(1, extra_args.len()));
                                 args.push(cur_op);
                                 args.extend(extra_args);
                                 stmts.push(SpannedStmt {
@@ -1480,11 +1486,9 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_module(&mut self) -> Result<NssaModule, String> {
-        let mut structs = Vec::new();
-        let mut struct_map = BTreeMap::new();
-        let mut enums = Vec::new();
-        let mut enum_map = BTreeMap::new();
-        let mut functions = Vec::new();
+        let mut structs = Vec::with_capacity(8);
+        let mut enums = Vec::with_capacity(8);
+        let mut functions = Vec::with_capacity(8);
         let mut seen_fns = BTreeSet::new();
         loop {
             self.skip_semis();
@@ -1505,12 +1509,10 @@ impl<'a> Parser<'a> {
                     match self.peek() {
                         Some("struct") => {
                             let sdef = self.parse_struct_def(true, explicit_salt)?;
-                            struct_map.insert(sdef.name.clone(), sdef.clone());
                             structs.push(sdef);
                         }
                         Some("enum") => {
                             let edef = self.parse_enum_def(true, explicit_salt)?;
-                            enum_map.insert(edef.name.clone(), edef.clone());
                             enums.push(edef);
                         }
                         other => {
@@ -1524,12 +1526,10 @@ impl<'a> Parser<'a> {
                 }
                 Some("struct") => {
                     let sdef = self.parse_struct_def(false, None)?;
-                    struct_map.insert(sdef.name.clone(), sdef.clone());
                     structs.push(sdef);
                 }
                 Some("enum") => {
                     let edef = self.parse_enum_def(false, None)?;
-                    enum_map.insert(edef.name.clone(), edef.clone());
                     enums.push(edef);
                 }
                 Some("fn") => {
@@ -1551,6 +1551,10 @@ impl<'a> Parser<'a> {
                 }
             }
         }
+        let struct_map: BTreeMap<String, StructDef> =
+            structs.iter().map(|s| (s.name.clone(), s.clone())).collect();
+        let enum_map: BTreeMap<String, EnumDef> =
+            enums.iter().map(|e| (e.name.clone(), e.clone())).collect();
         Ok(NssaModule {
             structs,
             struct_map,
@@ -1639,7 +1643,7 @@ impl MetadataPool {
 
     fn alloc_placeholder(&mut self) -> usize {
         let id = self.next_id;
-        self.next_id += 1;
+        self.next_id = self.next_id.saturating_add(1);
         self.nodes.push((id, String::new()));
         id
     }
@@ -1652,7 +1656,7 @@ impl MetadataPool {
 
     fn push(&mut self, body: String) -> usize {
         let id = self.next_id;
-        self.next_id += 1;
+        self.next_id = self.next_id.saturating_add(1);
         self.nodes.push((id, body));
         id
     }
@@ -1728,13 +1732,15 @@ impl MetadataPool {
 }
 
 fn escape_llvm_str(s: &str) -> String {
-    use std::fmt::Write;
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(s.len());
     for &byte in s.as_bytes() {
         if (0x20..=0x7E).contains(&byte) && byte != b'"' && byte != b'\\' {
             out.push(byte as char);
         } else {
-            let _ = write!(&mut out, "\\{byte:02X}");
+            out.push('\\');
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0f) as usize] as char);
         }
     }
     out
@@ -1838,7 +1844,6 @@ struct FnEmitter<'a> {
 }
 
 impl<'a> FnEmitter<'a> {
-    #[allow(clippy::too_many_arguments)]
     fn new(
         structs: &'a BTreeMap<String, StructDef>,
         enums: &'a BTreeMap<String, EnumDef>,
@@ -2056,13 +2061,13 @@ impl<'a> FnEmitter<'a> {
 
     fn fresh(&mut self, p: &str) -> String {
         let id = self.next_tmp;
-        self.next_tmp += 1;
+        self.next_tmp = self.next_tmp.saturating_add(1);
         format!("%{p}{id}")
     }
 
     fn fresh_lbl(&mut self, p: &str) -> String {
         let id = self.next_lbl;
-        self.next_lbl += 1;
+        self.next_lbl = self.next_lbl.saturating_add(1);
         format!("{p}_{id}")
     }
 
@@ -2071,7 +2076,7 @@ impl<'a> FnEmitter<'a> {
         self.body.push_str(line);
         if let Some(dbg_id) = self.md.intern_loc(self.scope_id, loc) {
             self.body.push_str(&format!(", !dbg !{dbg_id}"));
-            self.dwarf_locs_emitted += 1;
+            self.dwarf_locs_emitted = self.dwarf_locs_emitted.saturating_add(1);
         }
         self.body.push('\n');
     }
@@ -2122,7 +2127,11 @@ impl<'a> FnEmitter<'a> {
             return Err("E_EMPTY_MERGE: cannot merge zero branches".into());
         }
         if incoming.len() == 1 {
-            return Ok(incoming.into_iter().next().unwrap().0);
+            return incoming
+                .into_iter()
+                .next()
+                .map(|(v, _)| v)
+                .ok_or_else(|| "E_EMPTY_MERGE: cannot merge zero branches".to_string());
         }
         match &incoming[0].0 {
             SsaVal::I64(_) => {
@@ -2281,7 +2290,7 @@ impl<'a> FnEmitter<'a> {
                         })?
                         .clone();
                     let buf_count = sig.buf_kinds.len();
-                    let expected_arity = buf_count + sig.value_params.len();
+                    let expected_arity = buf_count.saturating_add(sig.value_params.len());
                     if args.len() != expected_arity {
                         return Err(format!(
                             "E_CALL_ARITY (line {}): `{callee}` expects {expected_arity} args, got {}",
@@ -2314,7 +2323,7 @@ impl<'a> FnEmitter<'a> {
                                             loc.line
                                         ));
                                     }
-                                    self.linear_ops_checked += 1;
+                                    self.linear_ops_checked = self.linear_ops_checked.saturating_add(1);
                                     llvm_args.push(format!("ptr {ptr}"));
                                 }
                                 other => {
@@ -2325,7 +2334,7 @@ impl<'a> FnEmitter<'a> {
                                 }
                             }
                         } else {
-                            let exp_ty = &sig.value_params[i - buf_count];
+                            let exp_ty = &sig.value_params[i.saturating_sub(buf_count)];
                             let ctx = format!("arg {i} of `{callee}`");
                             let coerced = self.coerce_value(v, exp_ty, loc, &ctx)?;
                             let (lt, reg) = coerced.llvm_reg_and_ty()?;
@@ -2342,12 +2351,12 @@ impl<'a> FnEmitter<'a> {
                         && !self.inlining_stack.contains(&resolved_callee)
                     {
                         if let Some(&callee_def) = self.fn_defs.get(&resolved_callee) {
-                            let mut inline_env = BTreeMap::new();
-                            for ((pname, _), val) in
-                                callee_def.value_params.iter().zip(coerced_val_args)
-                            {
-                                inline_env.insert(pname.clone(), val);
-                            }
+                            let mut inline_env: BTreeMap<String, SsaVal> = callee_def
+                                .value_params
+                                .iter()
+                                .zip(coerced_val_args)
+                                .map(|((pname, _), val)| (pname.clone(), val))
+                                .collect();
                             self.inlining_stack.push(resolved_callee.clone());
                             let inline_res = self.emit_stmts(&callee_def.stmts, &mut inline_env);
                             self.inlining_stack.pop();
@@ -2425,6 +2434,12 @@ impl<'a> FnEmitter<'a> {
                             ));
                         }
                         let val = self.eval_op(fop, env)?;
+                        if provided.len() >= sdef.fields.len() {
+                            return Err(format!(
+                                "E_STRUCT_DUP_FIELD (line {}): excess initializer for `{struct_name}`",
+                                loc.line
+                            ));
+                        }
                         provided.insert(fname.clone(), val);
                     }
                     let mut cur_reg = "poison".to_string();
@@ -2679,7 +2694,7 @@ impl<'a> FnEmitter<'a> {
                     if resolved_arms.len() == 1 {
                         self.emit_inst(&format!("br label %{}", arm_lbls[0]), loc);
                     } else {
-                        let last = resolved_arms.len() - 1;
+                        let last = (resolved_arms.len()).saturating_sub(1);
                         let mut cases = Vec::with_capacity(last);
                         for (i, (tag, _)) in resolved_arms[..last].iter().enumerate() {
                             cases.push(format!("i64 {tag}, label %{}", arm_lbls[i]));
@@ -2727,7 +2742,7 @@ impl<'a> FnEmitter<'a> {
                             loc.line
                         )
                     })?;
-                    self.linear_ops_checked += 1;
+                    self.linear_ops_checked = self.linear_ops_checked.saturating_add(1);
                     match src_val {
                         SsaVal::Buf {
                             buf_root,
@@ -2957,7 +2972,7 @@ impl<'a> FnEmitter<'a> {
                             loc.line
                         ));
                     }
-                    self.linear_ops_checked += 2;
+                    self.linear_ops_checked = self.linear_ops_checked.saturating_add(2);
 
                     let callee_hash = self
                         .fn_merkle_hashes
@@ -3125,7 +3140,7 @@ impl<'a> FnEmitter<'a> {
                             loc.line
                         ));
                     }
-                    self.linear_ops_checked += 1;
+                    self.linear_ops_checked = self.linear_ops_checked.saturating_add(1);
                     let iv = self.expect_i64(idx, env)?;
                     let ge0 = self.fresh("sl_ge0_");
                     let ltl = self.fresh("sl_ltl_");
@@ -3224,7 +3239,7 @@ impl<'a> FnEmitter<'a> {
                             loc.line
                         ));
                     }
-                    self.linear_ops_checked += 1;
+                    self.linear_ops_checked = self.linear_ops_checked.saturating_add(1);
                     let iv = self.expect_i64(idx, env)?;
                     let sv = match elem {
                         ElemKind::F64 => self.expect_f64(val, env)?,
@@ -3288,7 +3303,7 @@ impl<'a> FnEmitter<'a> {
                 } => {
                     let (base_ptr, buf_kind) = match env.get(buf).cloned() {
                         Some(SsaVal::Buf { ptr, buf_kind, .. }) => (ptr, buf_kind),
-                        _ => {
+                        Some(_) | None => {
                             return Err(format!(
                                 "E_BUF_UNKNOWN (line {}): unknown buffer `{buf}`",
                                 loc.line
@@ -3301,7 +3316,7 @@ impl<'a> FnEmitter<'a> {
                             loc.line
                         ));
                     }
-                    self.linear_ops_checked += 1;
+                    self.linear_ops_checked = self.linear_ops_checked.saturating_add(1);
                     let iv = self.expect_i64(idx, env)?;
                     let ptr = self.fresh("gep_");
                     let ld = self.fresh("ld_");
@@ -3348,7 +3363,7 @@ impl<'a> FnEmitter<'a> {
                 } => {
                     let (base_ptr, buf_kind) = match env.get(buf).cloned() {
                         Some(SsaVal::Buf { ptr, buf_kind, .. }) => (ptr, buf_kind),
-                        _ => {
+                        Some(_) | None => {
                             return Err(format!(
                                 "E_BUF_UNKNOWN (line {}): unknown buffer `{buf}`",
                                 loc.line
@@ -3361,7 +3376,7 @@ impl<'a> FnEmitter<'a> {
                             loc.line
                         ));
                     }
-                    self.linear_ops_checked += 1;
+                    self.linear_ops_checked = self.linear_ops_checked.saturating_add(1);
                     let iv = self.expect_i64(idx, env)?;
                     let ptr = self.fresh("gep_");
                     match elem {
@@ -3626,7 +3641,14 @@ impl<'a> FnEmitter<'a> {
         match op {
             "i64.add" | "i64.sub" | "i64.mul" | "i64.and" | "i64.or" | "i64.xor" => {
                 need_args(2)?;
-                let llvm = op.strip_prefix("i64.").unwrap();
+                let llvm = match op {
+                    "i64.add" => "add",
+                    "i64.sub" => "sub",
+                    "i64.mul" => "mul",
+                    "i64.and" => "and",
+                    "i64.or" => "or",
+                    _ => "xor",
+                };
                 let a = self.expect_i64(&args[0], env)?;
                 let b = self.expect_i64(&args[1], env)?;
                 let r = self.fresh("v_");
@@ -3680,7 +3702,12 @@ impl<'a> FnEmitter<'a> {
             }
             "f64.add" | "f64.sub" | "f64.mul" | "f64.div" => {
                 need_args(2)?;
-                let llvm = format!("f{}", op.strip_prefix("f64.").unwrap());
+                let llvm = match op {
+                    "f64.add" => "fadd",
+                    "f64.sub" => "fsub",
+                    "f64.mul" => "fmul",
+                    _ => "fdiv",
+                };
                 let a = self.expect_f64(&args[0], env)?;
                 let b = self.expect_f64(&args[1], env)?;
                 let r = self.fresh("fv_");
@@ -3765,7 +3792,18 @@ fn stmts_need_merkle(stmts: &[SpannedStmt]) -> bool {
         } => stmts_need_merkle(inl_body) || stmts_need_merkle(inr_body),
         StmtKind::Match { arms, .. } => arms.iter().any(|a| stmts_need_merkle(&a.body)),
         StmtKind::Iterate { body, .. } => stmts_need_merkle(body),
-        _ => false,
+        StmtKind::Assign { .. }
+        | StmtKind::StructNew { .. }
+        | StmtKind::StructGet { .. }
+        | StmtKind::EnumNew { .. }
+        | StmtKind::SliceView { .. }
+        | StmtKind::SliceLoad { .. }
+        | StmtKind::SliceStore { .. }
+        | StmtKind::SliceLen { .. }
+        | StmtKind::BufLoad { .. }
+        | StmtKind::BufStore { .. }
+        | StmtKind::Unpair { .. }
+        | StmtKind::Ret(_) => false,
     })
 }
 
@@ -3803,24 +3841,33 @@ pub fn lower_nssa_module_to_llvm(
             BTreeMap::new()
         };
 
-    let mut fn_sigs = BTreeMap::new();
-    let mut fn_defs: BTreeMap<String, &FnDef> = BTreeMap::new();
-    let mut fn_ordered_params: BTreeMap<String, Vec<OrderedSsaParam>> = BTreeMap::new();
-    for f in &module.functions {
-        fn_ordered_params.insert(f.name.clone(), f.ordered_params.clone());
-        fn_sigs.insert(
-            f.name.clone(),
-            FnSig {
-                buf_kinds: f.buf_params.iter().map(|(_, k)| *k).collect(),
-                value_params: f.value_params.iter().map(|(_, t)| t.clone()).collect(),
-                ret_ty: f.ret_ty.clone(),
-            },
-        );
-        fn_defs.insert(f.name.clone(), f);
-    }
+    let fn_ordered_params: BTreeMap<String, Vec<OrderedSsaParam>> = module
+        .functions
+        .iter()
+        .map(|f| (f.name.clone(), f.ordered_params.clone()))
+        .collect();
+    let fn_sigs: BTreeMap<String, FnSig> = module
+        .functions
+        .iter()
+        .map(|f| {
+            (
+                f.name.clone(),
+                FnSig {
+                    buf_kinds: f.buf_params.iter().map(|(_, k)| *k).collect(),
+                    value_params: f.value_params.iter().map(|(_, t)| t.clone()).collect(),
+                    ret_ty: f.ret_ty.clone(),
+                },
+            )
+        })
+        .collect();
+    let fn_defs: BTreeMap<String, &FnDef> = module
+        .functions
+        .iter()
+        .map(|f| (f.name.clone(), f))
+        .collect();
 
     let mut type_decls = String::new();
-    let mut enum_summaries = Vec::new();
+    let mut enum_summaries = Vec::with_capacity(module.enums.len());
     for e in &module.enums {
         type_decls.push_str(&format!("%enum.{} = type {{ i64, i64 }}\n", e.name));
         let variant_pairs = e
@@ -3841,7 +3888,7 @@ pub fn lower_nssa_module_to_llvm(
         });
     }
 
-    let mut struct_summaries = Vec::new();
+    let mut struct_summaries = Vec::with_capacity(module.structs.len());
     for s in &module.structs {
         let mut llvm_fields = Vec::with_capacity(s.fields.len());
         let mut field_pairs = Vec::with_capacity(s.fields.len());
@@ -3864,8 +3911,8 @@ pub fn lower_nssa_module_to_llvm(
 
     let mut md = MetadataPool::new(debug_dwarf, source_filename, source_dir);
     let mut fn_defs_ir = String::new();
-    let mut fn_summaries = Vec::new();
-    let mut all_slice_map_instances = Vec::new();
+    let mut fn_summaries = Vec::with_capacity(module.functions.len());
+    let mut all_slice_map_instances = Vec::with_capacity(module.functions.len());
     let mut uses_fabs = false;
     let mut total_linear_ops = 0usize;
     let mut max_buffers = 0usize;
@@ -3886,8 +3933,10 @@ pub fn lower_nssa_module_to_llvm(
             sp_id,
         );
 
-        let mut env = BTreeMap::new();
-        let mut llvm_params = Vec::new();
+        let mut env_entries: Vec<(String, SsaVal)> =
+            Vec::with_capacity(f.buf_params.len().saturating_add(f.value_params.len()));
+        let mut llvm_params =
+            Vec::with_capacity(f.buf_params.len().saturating_add(f.value_params.len()));
         for (b_idx, (bname, bkind)) in f.buf_params.iter().enumerate() {
             let reg = format!("%buf_{b_idx}");
             match bkind {
@@ -3898,14 +3947,14 @@ pub fn lower_nssa_module_to_llvm(
                     llvm_params.push(format!("ptr noalias noundef {reg}"));
                 }
             }
-            env.insert(
+            env_entries.push((
                 bname.clone(),
                 SsaVal::Buf {
                     buf_root: b_idx,
                     ptr: reg,
                     buf_kind: *bkind,
                 },
-            );
+            ));
         }
         for (v_idx, (pname, pty)) in f.value_params.iter().enumerate() {
             let reg = format!("%in_{v_idx}");
@@ -3929,8 +3978,9 @@ pub fn lower_nssa_module_to_llvm(
                     ))
                 }
             };
-            env.insert(pname.clone(), val);
+            env_entries.push((pname.clone(), val));
         }
+        let mut env: BTreeMap<String, SsaVal> = env_entries.into_iter().collect();
 
         let (ret_val, ret_loc) = emitter
             .emit_stmts(&f.stmts, &mut env)?
@@ -3941,8 +3991,8 @@ pub fn lower_nssa_module_to_llvm(
         emitter.emit_inst(&format!("ret {ret_llvm_ty} {ret_reg}"), ret_loc);
 
         uses_fabs |= emitter.uses_fabs;
-        total_linear_ops += emitter.linear_ops_checked;
-        total_dwarf_locs += emitter.dwarf_locs_emitted;
+        total_linear_ops = total_linear_ops.saturating_add(emitter.linear_ops_checked);
+        total_dwarf_locs = total_dwarf_locs.saturating_add(emitter.dwarf_locs_emitted);
         all_slice_map_instances.extend(emitter.slice_map_instances);
 
         let dbg_attr = sp_id.map(|id| format!(" !dbg !{id}")).unwrap_or_default();

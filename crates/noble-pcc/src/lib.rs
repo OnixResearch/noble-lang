@@ -23,6 +23,10 @@ pub mod pcc_store_world_regalloc;
 pub mod pqc_lms;
 pub mod release;
 
+pub(crate) fn serde_default_none<T>() -> Option<T> { None }
+pub(crate) fn serde_default_vec<T>() -> Vec<T> { Vec::new() }
+pub(crate) fn serde_default_string() -> String { String::new() }
+
 #[cfg(test)]
 mod tcb_boundary_tests {
     #[test]

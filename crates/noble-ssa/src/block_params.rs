@@ -455,7 +455,7 @@ fn parse_param_list(raw: &str, line_no: usize) -> Result<Vec<BpParam>, BlockPara
     if trimmed.is_empty() {
         return Ok(Vec::new());
     }
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(8);
     for part in trimmed.split(',') {
         let part = part.trim();
         let Some((name_raw, ty_raw)) = part.split_once(':') else {
@@ -496,7 +496,7 @@ fn parse_operand_list(raw: &str, line_no: usize) -> Result<Vec<BpOperand>, Block
     if trimmed.is_empty() {
         return Ok(Vec::new());
     }
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(8);
     for part in trimmed.split(',') {
         out.push(parse_operand(part.trim(), line_no)?);
     }
@@ -513,7 +513,7 @@ fn parse_branch_target(raw: &str, line_no: usize) -> Result<BpBranchTarget, Bloc
             ));
         }
         let label = parse_label_name(s[..open].trim(), line_no)?;
-        let args = parse_operand_list(&s[open + 1..s.len() - 1], line_no)?;
+        let args = parse_operand_list(&s[open.saturating_add(1)..(s.len()).saturating_sub(1)], line_no)?;
         Ok(BpBranchTarget { label, args })
     } else {
         let label = parse_label_name(s, line_no)?;
@@ -526,7 +526,7 @@ fn parse_branch_target(raw: &str, line_no: usize) -> Result<BpBranchTarget, Bloc
 
 /// Splits top-level comma-separated segments while respecting parentheses nesting.
 fn split_top_level_commas(s: &str, line_no: usize) -> Result<Vec<String>, BlockParamError> {
-    let mut parts = Vec::new();
+    let mut parts = Vec::with_capacity(8);
     let mut depth: i32 = 0;
     let mut start = 0usize;
     for (i, ch) in s.char_indices() {
@@ -543,7 +543,7 @@ fn split_top_level_commas(s: &str, line_no: usize) -> Result<Vec<String>, BlockP
             }
             ',' if depth == 0 => {
                 parts.push(s[start..i].trim().to_string());
-                start = i + 1;
+                start = i.saturating_add(1);
             }
             _ => {}
         }
@@ -603,7 +603,7 @@ fn parse_fn_header(
             format!("line {line_no}: invalid function name `{fn_name}`"),
         ));
     }
-    let params = parse_param_list(&sig_part[open + 1..sig_part.len() - 1], line_no)?;
+    let params = parse_param_list(&sig_part[open.saturating_add(1)..(sig_part.len()).saturating_sub(1)], line_no)?;
     Ok((fn_name.to_string(), params, ret_ty))
 }
 
@@ -623,7 +623,7 @@ fn parse_block_header(line: &str, line_no: usize) -> Result<(String, Vec<BpParam
             ));
         }
         let label = parse_label_name(head[..open].trim(), line_no)?;
-        let params = parse_param_list(&head[open + 1..head.len() - 1], line_no)?;
+        let params = parse_param_list(&head[open.saturating_add(1)..(head.len()).saturating_sub(1)], line_no)?;
         Ok((label, params))
     } else {
         let label = parse_label_name(head, line_no)?;
@@ -763,11 +763,11 @@ pub fn parse_block_param_fn(src: &str) -> Result<BlockParamFn, BlockParamError> 
         ));
     }
 
-    let mut lines: Vec<(usize, &str)> = Vec::new();
+    let mut lines: Vec<(usize, &str)> = Vec::with_capacity(16);
     for (idx, raw) in src.lines().enumerate() {
         let cleaned = strip_comment(raw);
         if !cleaned.is_empty() {
-            lines.push((idx + 1, cleaned));
+            lines.push((idx.saturating_add(1), cleaned));
         }
     }
 
@@ -781,7 +781,7 @@ pub fn parse_block_param_fn(src: &str) -> Result<BlockParamFn, BlockParamError> 
     let (header_line_no, header_line) = lines[0];
     let (name, params, ret_ty) = parse_fn_header(header_line, header_line_no)?;
 
-    let mut blocks: Vec<BpBlock> = Vec::new();
+    let mut blocks: Vec<BpBlock> = Vec::with_capacity(lines.len());
     let mut cur_block: Option<BlockBuilder> = None;
     let mut closed = false;
 
@@ -1019,17 +1019,22 @@ pub fn validate_block_param_fn(
     }
 
     // 1. Collect function parameters and check duplicates.
+    let max_defs = params
+        .len()
+        .saturating_add(blocks.iter().map(|b| b.params.len().saturating_add(b.insts.len())).sum());
     let mut def_sites: BTreeMap<String, DefSite> = BTreeMap::new();
     let mut var_types: BTreeMap<String, BpType> = BTreeMap::new();
     for BpParam { name, ty } in params {
-        if def_sites.contains_key(name) {
+        if def_sites.contains_key(name) || def_sites.len() >= max_defs {
             return Err(BlockParamError::new(
                 E_BP_DUP_PARAM,
                 format!("duplicate function parameter `{name}`"),
             ));
         }
         def_sites.insert(name.clone(), DefSite::FnParam);
-        var_types.insert(name.clone(), *ty);
+        if var_types.len() < max_defs {
+            var_types.insert(name.clone(), *ty);
+        }
     }
 
     // 2. Collect block labels and check duplicates.
@@ -1041,7 +1046,7 @@ pub fn validate_block_param_fn(
             insts: _,
             term: _,
         } = block;
-        if label_to_idx.contains_key(label) {
+        if label_to_idx.contains_key(label) || label_to_idx.len() >= blocks.len() {
             return Err(BlockParamError::new(
                 E_BP_DUP_BLOCK,
                 format!("duplicate basic block label `{label}`"),
@@ -1060,17 +1065,22 @@ pub fn validate_block_param_fn(
         } = block;
         let mut seen_in_block: BTreeSet<&str> = BTreeSet::new();
         for BpParam { name, ty } in bparams {
-            if !seen_in_block.insert(name.as_str()) || def_sites.contains_key(name) {
+            if !seen_in_block.insert(name.as_str())
+                || def_sites.contains_key(name)
+                || def_sites.len() >= max_defs
+            {
                 return Err(BlockParamError::new(
                     E_BP_DUP_PARAM,
                     format!("block `{label}`: duplicate parameter or SSA name `{name}`"),
                 ));
             }
             def_sites.insert(name.clone(), DefSite::BlockParam { block_idx });
-            var_types.insert(name.clone(), *ty);
+            if var_types.len() < max_defs {
+                var_types.insert(name.clone(), *ty);
+            }
         }
         for (inst_idx, BpInst { dst, kind }) in insts.iter().enumerate() {
-            if def_sites.contains_key(dst) {
+            if def_sites.contains_key(dst) || def_sites.len() >= max_defs {
                 return Err(BlockParamError::new(
                     E_BP_DUP_DEF,
                     format!("block `{label}`: duplicate SSA definition `{dst}`"),
@@ -1097,7 +1107,9 @@ pub fn validate_block_param_fn(
                     BpOperand::Var(v) => var_types.get(v).copied().unwrap_or(BpType::I64),
                 },
             };
-            var_types.insert(dst.clone(), dst_ty);
+            if var_types.len() < max_defs {
+                var_types.insert(dst.clone(), dst_ty);
+            }
         }
     }
 
@@ -1207,12 +1219,16 @@ pub fn validate_block_param_fn(
         for (inst_idx, BpInst { dst, kind }) in insts.iter().enumerate() {
             match kind {
                 BpInstKind::Const { value: _ } => {
-                    var_types.insert(dst.clone(), BpType::I64);
+                    if let Some(slot) = var_types.get_mut(dst) {
+                        *slot = BpType::I64;
+                    }
                 }
                 BpInstKind::Mov { src } => {
                     check_operand_defined(src, block_idx, inst_idx, &def_sites, &dom, label)?;
                     let ty = infer_operand_type(src, &var_types)?;
-                    var_types.insert(dst.clone(), ty);
+                    if let Some(slot) = var_types.get_mut(dst) {
+                        *slot = ty;
+                    }
                 }
                 BpInstKind::BinOp { op: _, lhs, rhs } => {
                     check_operand_defined(lhs, block_idx, inst_idx, &def_sites, &dom, label)?;
@@ -1229,7 +1245,9 @@ pub fn validate_block_param_fn(
                             ),
                         ));
                     }
-                    var_types.insert(dst.clone(), BpType::I64);
+                    if let Some(slot) = var_types.get_mut(dst) {
+                        *slot = BpType::I64;
+                    }
                 }
                 BpInstKind::Select {
                     cond,
@@ -1251,7 +1269,9 @@ pub fn validate_block_param_fn(
                             ),
                         ));
                     }
-                    var_types.insert(dst.clone(), then_ty);
+                    if let Some(slot) = var_types.get_mut(dst) {
+                        *slot = then_ty;
+                    }
                 }
             }
         }
@@ -1373,7 +1393,10 @@ fn encode_branch_target(
         ));
     };
     encode_u32(buf, bb_id);
-    encode_u32(buf, args.len() as u32);
+    let args_len = u32::try_from(args.len()).map_err(|_| {
+        BlockParamError::new(E_BP_PARSE_ERROR, "branch argument count exceeds u32")
+    })?;
+    encode_u32(buf, args_len);
     let mut rendered_args = Vec::with_capacity(args.len());
     for arg in args {
         rendered_args.push(encode_operand(buf, arg, canon_vars)?);
@@ -1396,36 +1419,54 @@ pub fn block_param_hash_report(
     let reachable_order = validated.reachable_order();
 
     // Assign canonical block IDs `0..n` purely from CFG DFS preorder from entry.
-    let mut label_to_canon_block: BTreeMap<String, u32> = BTreeMap::new();
-    for (canon_idx, &orig_idx) in reachable_order.iter().enumerate() {
-        label_to_canon_block.insert(blocks[orig_idx].label.clone(), canon_idx as u32);
-    }
+    let label_to_canon_block: BTreeMap<String, u32> = reachable_order
+        .iter()
+        .enumerate()
+        .map(|(canon_idx, &orig_idx)| {
+            let id = u32::try_from(canon_idx).map_err(|_| {
+                BlockParamError::new(E_BP_PARSE_ERROR, "block count exceeds u32")
+            })?;
+            Ok((blocks[orig_idx].label.clone(), id))
+        })
+        .collect::<Result<_, BlockParamError>>()?;
 
     let mut bytes: Vec<u8> = Vec::with_capacity(256);
     bytes.extend_from_slice(MAGIC_HEADER);
     bytes.push(ret_ty.tag());
-    encode_u32(&mut bytes, params.len() as u32);
+    let params_len = u32::try_from(params.len()).map_err(|_| {
+        BlockParamError::new(E_BP_PARSE_ERROR, "parameter count exceeds u32")
+    })?;
+    encode_u32(&mut bytes, params_len);
 
+    let max_canon_vars = params
+        .len()
+        .saturating_add(blocks.iter().map(|b| b.params.len().saturating_add(b.insts.len())).sum());
     let mut canon_vars: BTreeMap<String, u32> = BTreeMap::new();
     let mut next_var: u32 = 0;
 
     let mut rendered_fn_params = Vec::with_capacity(params.len());
     for BpParam { name, ty } in params {
         let id = next_var;
-        next_var += 1;
-        canon_vars.insert(name.clone(), id);
+        next_var = next_var.saturating_add(1);
+        if canon_vars.len() < max_canon_vars {
+            canon_vars.insert(name.clone(), id);
+        }
         bytes.push(ty.tag());
         rendered_fn_params.push(format!("%v{id}: {}", ty.as_str()));
     }
 
-    let mut ir_lines: Vec<String> = Vec::new();
+    let mut ir_lines: Vec<String> =
+        Vec::with_capacity(reachable_order.len().saturating_mul(4).saturating_add(4));
     ir_lines.push(format!(
         "fn @canon({}) -> {} {{",
         rendered_fn_params.join(", "),
         ret_ty.as_str()
     ));
 
-    encode_u32(&mut bytes, reachable_order.len() as u32);
+    let reachable_len = u32::try_from(reachable_order.len()).map_err(|_| {
+        BlockParamError::new(E_BP_PARSE_ERROR, "reachable block count exceeds u32")
+    })?;
+    encode_u32(&mut bytes, reachable_len);
 
     for (canon_bb_id, &orig_idx) in reachable_order.iter().enumerate() {
         let BpBlock {
@@ -1436,13 +1477,18 @@ pub fn block_param_hash_report(
         } = &blocks[orig_idx];
 
         bytes.push(TAG_BLOCK);
-        encode_u32(&mut bytes, bparams.len() as u32);
+        let bparams_len = u32::try_from(bparams.len()).map_err(|_| {
+            BlockParamError::new(E_BP_PARSE_ERROR, "block parameter count exceeds u32")
+        })?;
+        encode_u32(&mut bytes, bparams_len);
 
         let mut rendered_bparams = Vec::with_capacity(bparams.len());
         for BpParam { name, ty } in bparams {
             let id = next_var;
-            next_var += 1;
-            canon_vars.insert(name.clone(), id);
+            next_var = next_var.saturating_add(1);
+            if canon_vars.len() < max_canon_vars {
+                canon_vars.insert(name.clone(), id);
+            }
             bytes.push(ty.tag());
             rendered_bparams.push(format!("%v{id}: {}", ty.as_str()));
         }
@@ -1456,7 +1502,10 @@ pub fn block_param_hash_report(
             ));
         }
 
-        encode_u32(&mut bytes, insts.len() as u32);
+        let insts_len = u32::try_from(insts.len()).map_err(|_| {
+            BlockParamError::new(E_BP_PARSE_ERROR, "block instruction count exceeds u32")
+        })?;
+        encode_u32(&mut bytes, insts_len);
         for BpInst { dst, kind } in insts {
             let rendered_rhs = match kind {
                 BpInstKind::Const { value } => {
@@ -1489,8 +1538,10 @@ pub fn block_param_hash_report(
                 }
             };
             let dst_id = next_var;
-            next_var += 1;
-            canon_vars.insert(dst.clone(), dst_id);
+            next_var = next_var.saturating_add(1);
+            if canon_vars.len() < max_canon_vars {
+                canon_vars.insert(dst.clone(), dst_id);
+            }
             encode_u32(&mut bytes, dst_id);
             ir_lines.push(format!("  %v{dst_id} = {rendered_rhs}"));
         }
@@ -1597,8 +1648,8 @@ fn eval_inst(inst: &BpInst, env: &mut BTreeMap<String, i64>) -> Result<(), Block
                 BpBinOp::And => a & b,
                 BpBinOp::Or => a | b,
                 BpBinOp::Xor => a ^ b,
-                BpBinOp::Shl => ((a as u64).wrapping_shl(b as u32)) as i64,
-                BpBinOp::Shr => ((a as u64).wrapping_shr(b as u32)) as i64,
+                BpBinOp::Shl => ((a as u64).wrapping_shl(u32::from(b.to_le_bytes()[0]))) as i64,
+                BpBinOp::Shr => ((a as u64).wrapping_shr(u32::from(b.to_le_bytes()[0]))) as i64,
                 BpBinOp::Eq => i64::from(a == b),
                 BpBinOp::Ne => i64::from(a != b),
                 BpBinOp::Lt => i64::from(a < b),
@@ -1650,22 +1701,24 @@ pub fn eval_block_param_fn(
         ));
     }
 
-    let mut label_to_idx: BTreeMap<&str, usize> = BTreeMap::new();
-    for (i, b) in blocks.iter().enumerate() {
-        label_to_idx.insert(b.label.as_str(), i);
-    }
+    let label_to_idx: BTreeMap<&str, usize> = blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.label.as_str(), i))
+        .collect();
 
-    let mut env: BTreeMap<String, i64> = BTreeMap::new();
-    for (p, &v) in params.iter().zip(args.iter()) {
-        env.insert(p.name.clone(), v);
-    }
+    let mut env: BTreeMap<String, i64> = params
+        .iter()
+        .zip(args.iter())
+        .map(|(p, &v)| (p.name.clone(), v))
+        .collect();
 
     let mut cur_block: usize = 0;
     let mut steps_executed: usize = 0;
     let mut blocks_visited: usize = 0;
 
     loop {
-        blocks_visited += 1;
+        blocks_visited = blocks_visited.saturating_add(1);
         let BpBlock {
             label: _,
             params: _,
@@ -1674,7 +1727,7 @@ pub fn eval_block_param_fn(
         } = &blocks[cur_block];
 
         for inst in insts {
-            steps_executed += 1;
+            steps_executed = steps_executed.saturating_add(1);
             if steps_executed > step_budget {
                 return Err(BlockParamError::new(
                     E_BP_STEP_BUDGET,
@@ -1684,7 +1737,7 @@ pub fn eval_block_param_fn(
             eval_inst(inst, &mut env)?;
         }
 
-        steps_executed += 1;
+        steps_executed = steps_executed.saturating_add(1);
         if steps_executed > step_budget {
             return Err(BlockParamError::new(
                 E_BP_STEP_BUDGET,
@@ -1708,9 +1761,13 @@ pub fn eval_block_param_fn(
                 for arg in &target.args {
                     evaluated.push(eval_operand(arg, &env)?);
                 }
-                for (p, val) in blocks[next_idx].params.iter().zip(evaluated) {
-                    env.insert(p.name.clone(), val);
-                }
+                env.extend(
+                    blocks[next_idx]
+                        .params
+                        .iter()
+                        .zip(evaluated)
+                        .map(|(p, val)| (p.name.clone(), val)),
+                );
                 cur_block = next_idx;
             }
             BpTerminator::Cbr {
@@ -1725,9 +1782,13 @@ pub fn eval_block_param_fn(
                 for arg in &chosen.args {
                     evaluated.push(eval_operand(arg, &env)?);
                 }
-                for (p, val) in blocks[next_idx].params.iter().zip(evaluated) {
-                    env.insert(p.name.clone(), val);
-                }
+                env.extend(
+                    blocks[next_idx]
+                        .params
+                        .iter()
+                        .zip(evaluated)
+                        .map(|(p, val)| (p.name.clone(), val)),
+                );
                 cur_block = next_idx;
             }
         }
@@ -1741,7 +1802,7 @@ pub fn eval_block_param_fn(
 fn alloc_fresh_var(used_vars: &mut BTreeSet<String>, temp_counter: &mut usize) -> String {
     loop {
         let candidate = format!("%__pcopy_tmp_{}", *temp_counter);
-        *temp_counter += 1;
+        *temp_counter = (*temp_counter).saturating_add(1);
         if used_vars.insert(candidate.clone()) {
             return candidate;
         }
@@ -1755,7 +1816,7 @@ fn alloc_fresh_label(
 ) -> String {
     loop {
         let candidate = format!("__edge_{base}_{}", *edge_counter);
-        *edge_counter += 1;
+        *edge_counter = (*edge_counter).saturating_add(1);
         if used_labels.insert(candidate.clone()) {
             return candidate;
         }
@@ -1779,7 +1840,7 @@ pub fn resolve_parallel_copies(
         .cloned()
         .collect();
 
-    let mut emitted: Vec<FlatCopy> = Vec::with_capacity(pending.len() + 1);
+    let mut emitted: Vec<FlatCopy> = Vec::with_capacity((pending.len()).saturating_add(1));
     let mut cycle_temps: usize = 0;
 
     while !pending.is_empty() {
@@ -1807,7 +1868,7 @@ pub fn resolve_parallel_copies(
                 }
             };
             let tmp = alloc_fresh_var(used_vars, temp_counter);
-            cycle_temps += 1;
+            cycle_temps = cycle_temps.saturating_add(1);
             emitted.push(FlatCopy {
                 dst: tmp.clone(),
                 src: BpOperand::Var(src_var.clone()),
@@ -1837,26 +1898,27 @@ pub fn lower_block_params_to_parallel_copies(
         blocks,
     } = validated.func();
 
-    let mut label_to_idx: BTreeMap<&str, usize> = BTreeMap::new();
-    let mut used_labels: BTreeSet<String> = BTreeSet::new();
-    let mut used_vars: BTreeSet<String> = BTreeSet::new();
-
-    for BpParam { name: pname, ty: _ } in params {
-        used_vars.insert(pname.clone());
-    }
-    for (idx, block) in blocks.iter().enumerate() {
-        label_to_idx.insert(block.label.as_str(), idx);
-        used_labels.insert(block.label.clone());
-        for BpParam { name: pname, ty: _ } in &block.params {
-            used_vars.insert(pname.clone());
-        }
-        for BpInst { dst, kind: _ } in &block.insts {
-            used_vars.insert(dst.clone());
-        }
-    }
+    let label_to_idx: BTreeMap<&str, usize> = blocks
+        .iter()
+        .enumerate()
+        .map(|(idx, block)| (block.label.as_str(), idx))
+        .collect();
+    let mut used_labels: BTreeSet<String> =
+        blocks.iter().map(|block| block.label.clone()).collect();
+    let mut used_vars: BTreeSet<String> = params
+        .iter()
+        .map(|p| p.name.clone())
+        .chain(blocks.iter().flat_map(|block| {
+            block
+                .params
+                .iter()
+                .map(|p| p.name.clone())
+                .chain(block.insts.iter().map(|i| i.dst.clone()))
+        }))
+        .collect();
 
     let mut flat_blocks: Vec<FlatBlock> = Vec::with_capacity(blocks.len());
-    let mut trampolines: Vec<FlatBlock> = Vec::new();
+    let mut trampolines: Vec<FlatBlock> = Vec::with_capacity(blocks.len().saturating_mul(2));
     let mut temp_counter: usize = 0;
     let mut edge_counter: usize = 0;
     let mut split_edge_count: usize = 0;
@@ -1893,8 +1955,8 @@ pub fn lower_block_params_to_parallel_copies(
                     .collect();
                 let (copies, c_temps) =
                     resolve_parallel_copies(&pairs, &mut used_vars, &mut temp_counter);
-                cycle_temp_count += c_temps;
-                total_copy_count += copies.len();
+                cycle_temp_count = cycle_temp_count.saturating_add(c_temps);
+                total_copy_count = total_copy_count.saturating_add(copies.len());
                 flat_blocks.push(FlatBlock {
                     label: label.clone(),
                     is_edge_trampoline: false,
@@ -1919,8 +1981,8 @@ pub fn lower_block_params_to_parallel_copies(
                     .collect();
                 let (then_copies, then_temps) =
                     resolve_parallel_copies(&then_pairs, &mut used_vars, &mut temp_counter);
-                cycle_temp_count += then_temps;
-                total_copy_count += then_copies.len();
+                cycle_temp_count = cycle_temp_count.saturating_add(then_temps);
+                total_copy_count = total_copy_count.saturating_add(then_copies.len());
 
                 let resolved_then_label = if then_copies.is_empty() {
                     then_target.label.clone()
@@ -1930,7 +1992,7 @@ pub fn lower_block_params_to_parallel_copies(
                         &format!("{label}_then"),
                         &mut edge_counter,
                     );
-                    split_edge_count += 1;
+                    split_edge_count = split_edge_count.saturating_add(1);
                     trampolines.push(FlatBlock {
                         label: tramp_label.clone(),
                         is_edge_trampoline: true,
@@ -1952,8 +2014,8 @@ pub fn lower_block_params_to_parallel_copies(
                     .collect();
                 let (else_copies, else_temps) =
                     resolve_parallel_copies(&else_pairs, &mut used_vars, &mut temp_counter);
-                cycle_temp_count += else_temps;
-                total_copy_count += else_copies.len();
+                cycle_temp_count = cycle_temp_count.saturating_add(else_temps);
+                total_copy_count = total_copy_count.saturating_add(else_copies.len());
 
                 let resolved_else_label = if else_copies.is_empty() {
                     else_target.label.clone()
@@ -1963,7 +2025,7 @@ pub fn lower_block_params_to_parallel_copies(
                         &format!("{label}_else"),
                         &mut edge_counter,
                     );
-                    split_edge_count += 1;
+                    split_edge_count = split_edge_count.saturating_add(1);
                     trampolines.push(FlatBlock {
                         label: tramp_label.clone(),
                         is_edge_trampoline: true,
@@ -2038,22 +2100,24 @@ pub fn eval_flat_lowered_fn(
         ));
     }
 
-    let mut label_to_idx: BTreeMap<&str, usize> = BTreeMap::new();
-    for (i, b) in blocks.iter().enumerate() {
-        label_to_idx.insert(b.label.as_str(), i);
-    }
+    let label_to_idx: BTreeMap<&str, usize> = blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.label.as_str(), i))
+        .collect();
 
-    let mut env: BTreeMap<String, i64> = BTreeMap::new();
-    for (p, &v) in params.iter().zip(args.iter()) {
-        env.insert(p.name.clone(), v);
-    }
+    let mut env: BTreeMap<String, i64> = params
+        .iter()
+        .zip(args.iter())
+        .map(|(p, &v)| (p.name.clone(), v))
+        .collect();
 
     let mut cur_block: usize = 0;
     let mut steps_executed: usize = 0;
     let mut blocks_visited: usize = 0;
 
     loop {
-        blocks_visited += 1;
+        blocks_visited = blocks_visited.saturating_add(1);
         let FlatBlock {
             label: _,
             is_edge_trampoline: _,
@@ -2063,7 +2127,7 @@ pub fn eval_flat_lowered_fn(
         } = &blocks[cur_block];
 
         for inst in insts {
-            steps_executed += 1;
+            steps_executed = steps_executed.saturating_add(1);
             if steps_executed > step_budget {
                 return Err(BlockParamError::new(
                     E_BP_STEP_BUDGET,
@@ -2075,8 +2139,14 @@ pub fn eval_flat_lowered_fn(
 
         // Sequential copy execution (NOT simultaneous — tests that parallel copies were
         // sequentialized without any lost-copy bugs).
+        let max_env = params.len().saturating_add(
+            blocks
+                .iter()
+                .map(|b| b.insts.len().saturating_add(b.edge_copies.len()))
+                .sum::<usize>(),
+        );
         for FlatCopy { dst, src } in edge_copies {
-            steps_executed += 1;
+            steps_executed = steps_executed.saturating_add(1);
             if steps_executed > step_budget {
                 return Err(BlockParamError::new(
                     E_BP_STEP_BUDGET,
@@ -2084,10 +2154,16 @@ pub fn eval_flat_lowered_fn(
                 ));
             }
             let v = eval_operand(src, &env)?;
+            if !env.contains_key(dst) && env.len() >= max_env {
+                return Err(BlockParamError::new(
+                    E_BP_STEP_BUDGET,
+                    "flat evaluation exceeded environment capacity".to_string(),
+                ));
+            }
             env.insert(dst.clone(), v);
         }
 
-        steps_executed += 1;
+        steps_executed = steps_executed.saturating_add(1);
         if steps_executed > step_budget {
             return Err(BlockParamError::new(
                 E_BP_STEP_BUDGET,

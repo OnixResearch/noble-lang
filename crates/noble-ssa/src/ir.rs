@@ -118,7 +118,7 @@ pub fn parse_ngraph(text: &str) -> Result<NGraph, String> {
     let mut name = "unnamed_kernel".to_string();
     let mut num_inputs = 0usize;
     let mut node_map: BTreeMap<usize, NodeOp> = BTreeMap::new();
-    let mut outputs = Vec::new();
+    let mut outputs = Vec::with_capacity(8);
 
     for (line_no, raw) in text.lines().enumerate() {
         let line = raw.trim();
@@ -133,7 +133,7 @@ pub fn parse_ngraph(text: &str) -> Result<NGraph, String> {
                 other => {
                     return Err(format!(
                         "line {}: unsupported profile `{other}`",
-                        line_no + 1
+                        line_no.saturating_add(1)
                     ))
                 }
             });
@@ -161,7 +161,7 @@ pub fn parse_ngraph(text: &str) -> Result<NGraph, String> {
             continue;
         }
         if line.starts_with("slot input ") {
-            num_inputs += 1;
+            num_inputs = num_inputs.saturating_add(1);
             continue;
         }
         if let Some(rest) = line.strip_prefix("out ") {
@@ -176,13 +176,13 @@ pub fn parse_ngraph(text: &str) -> Result<NGraph, String> {
                 ["input", slot_s] => {
                     let slot: usize = slot_s
                         .parse()
-                        .map_err(|_| format!("line {}: bad input slot `{slot_s}`", line_no + 1))?;
+                        .map_err(|_| format!("line {}: bad input slot `{slot_s}`", line_no.saturating_add(1)))?;
                     NodeOp::Input { slot }
                 }
                 ["const", "i64", val_s] => {
                     let value: i64 = val_s
                         .parse()
-                        .map_err(|_| format!("line {}: bad i64 const `{val_s}`", line_no + 1))?;
+                        .map_err(|_| format!("line {}: bad i64 const `{val_s}`", line_no.saturating_add(1)))?;
                     NodeOp::ConstI64 { value }
                 }
                 ["i64.add", a, b] => NodeOp::I64Add {
@@ -200,9 +200,9 @@ pub fn parse_ngraph(text: &str) -> Result<NGraph, String> {
                 ["const", "f32", val_s] => {
                     let value: f32 = val_s
                         .parse()
-                        .map_err(|_| format!("line {}: bad f32 const `{val_s}`", line_no + 1))?;
+                        .map_err(|_| format!("line {}: bad f32 const `{val_s}`", line_no.saturating_add(1)))?;
                     if !value.is_finite() {
-                        return Err(format!("line {}: non-finite f32 constant", line_no + 1));
+                        return Err(format!("line {}: non-finite f32 constant", line_no.saturating_add(1)));
                     }
                     NodeOp::ConstF32 { value }
                 }
@@ -232,19 +232,19 @@ pub fn parse_ngraph(text: &str) -> Result<NGraph, String> {
                 _ => {
                     return Err(format!(
                         "line {}: unrecognized ngraph op `{}`",
-                        line_no + 1,
+                        line_no.saturating_add(1),
                         rhs.trim()
                     ))
                 }
             };
             if node_map.insert(id, op).is_some() {
-                return Err(format!("line {}: duplicate SSA node %{id}", line_no + 1));
+                return Err(format!("line {}: duplicate SSA node %{id}", line_no.saturating_add(1)));
             }
             continue;
         }
         return Err(format!(
             "line {}: malformed ngraph line `{line}`",
-            line_no + 1
+            line_no.saturating_add(1)
         ));
     }
 
@@ -257,7 +257,7 @@ pub fn parse_ngraph(text: &str) -> Result<NGraph, String> {
     }
 
     let max_id = *node_map.keys().next_back().unwrap_or(&0);
-    let mut nodes = Vec::with_capacity(max_id + 1);
+    let mut nodes = Vec::with_capacity(max_id.saturating_add(1));
     for id in 0..=max_id {
         let op = node_map
             .remove(&id)
@@ -266,7 +266,7 @@ pub fn parse_ngraph(text: &str) -> Result<NGraph, String> {
         match &op {
             NodeOp::Input { slot } => {
                 if *slot >= num_inputs {
-                    num_inputs = *slot + 1;
+                    num_inputs = (*slot).saturating_add(1);
                 }
             }
             NodeOp::ConstI64 { .. } => {

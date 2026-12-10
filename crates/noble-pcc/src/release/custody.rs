@@ -1023,7 +1023,7 @@ fn lock_private_dir_ro(dir: &Path) -> Result<(), ReleaseDenial> {
 fn write_readonly_file(path: &Path, bytes: &[u8]) -> Result<(), ReleaseDenial> {
     if path.exists() {
         #[cfg(unix)]
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|e| ReleaseDenial::new("E_RELEASE_SNAPSHOT_IO", format!("failed unlocking `{}`: {e}", path.display())))?;
     }
     fs::write(path, bytes).map_err(|e| {
         ReleaseDenial::new(
@@ -1109,28 +1109,22 @@ impl SourceSnapshot {
         }
 
         let mut owned: Vec<(String, Vec<u8>)> = Vec::with_capacity(modules.len());
-        let mut file_digests: BTreeMap<String, ([u8; 32], usize)> = BTreeMap::new();
+        let mut file_digests_vec: Vec<(String, ([u8; 32], usize))> = Vec::with_capacity(modules.len());
         for &mod_name in modules {
             validate_safe_filename(mod_name)?;
             let fname = format!("{mod_name}.lean");
-            if file_digests.contains_key(&fname) {
-                return Err(ReleaseDenial::new(
-                    "E_RELEASE_DUPLICATE_SOURCE_FILE",
-                    format!("duplicate module `{fname}` in approved closure"),
-                ));
+            if file_digests_vec.iter().any(|(n, _)| n == &fname) {
+                return Err(ReleaseDenial::new("E_RELEASE_DUPLICATE_SOURCE_FILE", format!("duplicate module `{fname}` in approved closure")));
             }
             let src_path = canonical_src.join(&fname);
-            let bytes = read_regular_file_no_symlink(
-                &src_path,
-                "E_RELEASE_SOURCE_MISSING",
-                "E_RELEASE_SYMLINK_FORBIDDEN",
-            )?;
+            let bytes = read_regular_file_no_symlink(&src_path, "E_RELEASE_SOURCE_MISSING", "E_RELEASE_SYMLINK_FORBIDDEN")?;
             let digest = *blake3::hash(&bytes).as_bytes();
-            file_digests.insert(fname.clone(), (digest, bytes.len()));
+            file_digests_vec.push((fname.clone(), (digest, bytes.len())));
             owned.push((fname, bytes));
         }
+        let file_digests: BTreeMap<String, ([u8; 32], usize)> = file_digests_vec.into_iter().collect();
 
-        let mut closure_buf = Vec::new();
+        let mut closure_buf = Vec::with_capacity(file_digests.len().saturating_mul(64));
         for (name, (digest, len)) in &file_digests {
             closure_buf.extend_from_slice(name.as_bytes());
             closure_buf.push(0);
@@ -1280,7 +1274,7 @@ impl AdmittedBaseClosure {
         source_closure_blake3: &[u8; 32],
         module_digests: &BTreeMap<String, [u8; 32]>,
     ) -> [u8; 32] {
-        let mut buf = Vec::new();
+        let mut buf = Vec::with_capacity(module_digests.len().saturating_mul(64).saturating_add(32));
         buf.extend_from_slice(source_closure_blake3);
         for (module, digest) in module_digests {
             buf.extend_from_slice(module.as_bytes());
@@ -1305,20 +1299,18 @@ impl AdmittedBaseClosure {
         }
         ensure_private_dir_writable(staged_base_dir)?;
 
-        let mut module_digests: BTreeMap<String, [u8; 32]> = BTreeMap::new();
+        let mut module_digests_vec: Vec<(String, [u8; 32])> = Vec::with_capacity(modules.len());
         for (module_name, bytes) in modules {
             validate_safe_filename(module_name)?;
-            if module_digests.contains_key(module_name) {
-                return Err(ReleaseDenial::new(
-                    "E_RELEASE_DUPLICATE_BASE_MODULE",
-                    format!("duplicate base module `{module_name}`"),
-                ));
+            if module_digests_vec.iter().any(|(n, _)| n == module_name) {
+                return Err(ReleaseDenial::new("E_RELEASE_DUPLICATE_BASE_MODULE", format!("duplicate base module `{module_name}`")));
             }
             let digest = *blake3::hash(bytes).as_bytes();
             let dst = staged_base_dir.join(format!("{module_name}.olean"));
             write_readonly_file(&dst, bytes)?;
-            module_digests.insert(module_name.clone(), digest);
+            module_digests_vec.push((module_name.clone(), digest));
         }
+        let module_digests: BTreeMap<String, [u8; 32]> = module_digests_vec.into_iter().collect();
         lock_private_dir_ro(staged_base_dir)?;
 
         let source_closure_blake3 = *source_snapshot.source_closure_blake3();

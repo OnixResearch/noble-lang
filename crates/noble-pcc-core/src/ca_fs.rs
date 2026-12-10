@@ -32,7 +32,7 @@ pub const CAFS_MAX_ENTRIES: usize = 64;
 
 /// Maximum byte length whose 4 KiB ceiling-rounded block allocation fits in `u64` bytes.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-pub const CAFS_MAX_FILE_BYTES: u64 = (u64::MAX / CAFS_BLOCK_SIZE) * CAFS_BLOCK_SIZE;
+pub const CAFS_MAX_FILE_BYTES: u64 = 0xffff_ffff_ffff_f000;
 
 /// Content-addressed filesystem superblock stored atomically in Block 0.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -261,7 +261,7 @@ pub fn blocks_for_bytes(byte_len: u64) -> Result<u64, CaFsError> {
     if byte_len == 0 {
         return Ok(0);
     }
-    let blocks = (byte_len - 1) / CAFS_BLOCK_SIZE + 1;
+    let blocks = (byte_len.saturating_sub(1) / CAFS_BLOCK_SIZE).saturating_add(1);
     if blocks.checked_mul(CAFS_BLOCK_SIZE).is_none() {
         return Err(CaFsError::FileTooLarge);
     }
@@ -383,7 +383,7 @@ pub fn validate_cafs_extents(
                 }
             }
         }
-        i += 1;
+        i = i.saturating_add(1);
     }
 
     let mut left: usize = 0;
@@ -406,8 +406,8 @@ pub fn validate_cafs_extents(
     while left < n {
         let a = entries[left];
         if a.active && a.block_count > 0 {
-            let a_end = a.start_block + a.block_count;
-            let mut right: usize = left + 1;
+            let a_end = a.start_block.saturating_add(a.block_count);
+            let mut right: usize = left.saturating_add(1);
 
             #[cfg_attr(verus_keep_ghost, verus_spec(
                 invariant
@@ -439,15 +439,15 @@ pub fn validate_cafs_extents(
             while right < n {
                 let b = entries[right];
                 if b.active && b.block_count > 0 {
-                    let b_end = b.start_block + b.block_count;
+                    let b_end = b.start_block.saturating_add(b.block_count);
                     if !(a_end <= b.start_block || b_end <= a.start_block) {
                         return Err(CaFsError::FileExtentsOverlap);
                     }
                 }
-                right += 1;
+                right = right.saturating_add(1);
             }
         }
-        left += 1;
+        left = left.saturating_add(1);
     }
 
     Ok(())

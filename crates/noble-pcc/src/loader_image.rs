@@ -1908,10 +1908,10 @@ fn parse_phdrs(bytes: &[u8], forbid_dynamic: bool) -> Result<Vec<PtLoadEntry>, L
         ));
     }
 
-    let mut pt_loads = Vec::new();
+    let mut pt_loads = Vec::with_capacity(usize::from(hdr.e_phnum));
     for i in 0..usize::from(hdr.e_phnum) {
         let ph_off = (hdr.e_phoff as usize)
-            .checked_add(i * usize::from(ELF64_PHENTSIZE))
+            .checked_add(i.saturating_mul(usize::from(ELF64_PHENTSIZE)))
             .ok_or_else(|| {
                 LoaderImageError::new(E_LOADER_PHDR_PARSE, "program header offset overflow")
             })?;
@@ -1925,22 +1925,22 @@ fn parse_phdrs(bytes: &[u8], forbid_dynamic: bool) -> Result<Vec<PtLoadEntry>, L
             ));
         }
         if p_type == PT_LOAD {
-            let p_flags = read_u32_le(bytes, ph_off + 4).ok_or_else(|| {
+            let p_flags = read_u32_le(bytes, ph_off.saturating_add(4)).ok_or_else(|| {
                 LoaderImageError::new(E_LOADER_PHDR_PARSE, "truncated p_flags in PHDR")
             })?;
-            let p_offset = read_u64_le(bytes, ph_off + 8).ok_or_else(|| {
+            let p_offset = read_u64_le(bytes, ph_off.saturating_add(8)).ok_or_else(|| {
                 LoaderImageError::new(E_LOADER_PHDR_PARSE, "truncated p_offset in PHDR")
             })?;
-            let p_vaddr = read_u64_le(bytes, ph_off + 16).ok_or_else(|| {
+            let p_vaddr = read_u64_le(bytes, ph_off.saturating_add(16)).ok_or_else(|| {
                 LoaderImageError::new(E_LOADER_PHDR_PARSE, "truncated p_vaddr in PHDR")
             })?;
-            let p_paddr = read_u64_le(bytes, ph_off + 24).ok_or_else(|| {
+            let p_paddr = read_u64_le(bytes, ph_off.saturating_add(24)).ok_or_else(|| {
                 LoaderImageError::new(E_LOADER_PHDR_PARSE, "truncated p_paddr in PHDR")
             })?;
-            let p_filesz = read_u64_le(bytes, ph_off + 32).ok_or_else(|| {
+            let p_filesz = read_u64_le(bytes, ph_off.saturating_add(32)).ok_or_else(|| {
                 LoaderImageError::new(E_LOADER_PHDR_PARSE, "truncated p_filesz in PHDR")
             })?;
-            let p_memsz = read_u64_le(bytes, ph_off + 40).ok_or_else(|| {
+            let p_memsz = read_u64_le(bytes, ph_off.saturating_add(40)).ok_or_else(|| {
                 LoaderImageError::new(E_LOADER_PHDR_PARSE, "truncated p_memsz in PHDR")
             })?;
             pt_loads.push(PtLoadEntry {
@@ -2620,7 +2620,7 @@ impl<Mode> LoaderImage<Mode> {
             })?;
 
         let seg = &self.pt_loads[seg_idx];
-        let delta = vaddr - seg.p_vaddr;
+        let delta = vaddr.saturating_sub(seg.p_vaddr);
         let end_in_seg = delta.checked_add(len).ok_or_else(|| {
             LoaderImageError::new(
                 E_LOADER_NON_FILE_BACKED_RX,

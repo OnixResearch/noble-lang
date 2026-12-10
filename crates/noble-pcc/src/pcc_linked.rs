@@ -41,7 +41,7 @@ pub struct VerifiedCallSiteInfo {
     pub callee_fn: String,
     pub callee_code_blake3: String,
     pub callee_ssa_blake3: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default = "crate::serde_default_none", skip_serializing_if = "Option::is_none")]
     pub callee_contract_blake3: Option<String>,
 }
 
@@ -205,7 +205,7 @@ pub struct CalleeOleanBinding {
     pub semantics_closure_blake3: String,
     #[serde(default)]
     pub independent_kernel_verified: bool,
-    #[serde(default)]
+    #[serde(default = "crate::serde_default_string")]
     pub trust_model: String,
     pub binding_blake3: String,
 }
@@ -428,17 +428,17 @@ fn fmt_lean_stmt(stmt: &ScalarCallStmt, out: &mut String, indent: usize) {
         }
         ScalarCallStmt::IfNz { cond, then_body, else_body } => {
             let p = pad();
-            out.push_str(&format!(".ifNz {cond}\n{p}(")); fmt_lean_stmt(then_body, out, indent + 2);
-            out.push_str(&format!(")\n{p}(")); fmt_lean_stmt(else_body, out, indent + 2); out.push(')');
+            out.push_str(&format!(".ifNz {cond}\n{p}(")); fmt_lean_stmt(then_body, out, indent.saturating_add(2));
+            out.push_str(&format!(")\n{p}(")); fmt_lean_stmt(else_body, out, indent.saturating_add(2)); out.push(')');
         }
         ScalarCallStmt::ForLoop { count_slot, iter_slot, body } => {
             out.push_str(&format!(".forLoop {count_slot} {iter_slot}\n{}(", pad()));
-            fmt_lean_stmt(body, out, indent + 2); out.push(')');
+            fmt_lean_stmt(body, out, indent.saturating_add(2)); out.push(')');
         }
         ScalarCallStmt::Pair(a, b) => {
             let p = pad();
-            out.push_str(&format!(".pair\n{p}(")); fmt_lean_stmt(a, out, indent + 2);
-            out.push_str(&format!(")\n{p}(")); fmt_lean_stmt(b, out, indent + 2); out.push(')');
+            out.push_str(&format!(".pair\n{p}(")); fmt_lean_stmt(a, out, indent.saturating_add(2));
+            out.push_str(&format!(")\n{p}(")); fmt_lean_stmt(b, out, indent.saturating_add(2)); out.push(')');
         }
     }
 }
@@ -463,7 +463,7 @@ fn fmt_lean_chunks(def_name: &str, bytes: &[u8], out: &mut String) {
     let chunks: Vec<&[u8]> = bytes.chunks(LEAN_CODE_CHUNK_BYTES).collect();
     for (ci, chunk) in chunks.iter().enumerate() {
         let vals = chunk.iter().map(|b| format!("0x{b:02x}")).collect::<Vec<_>>().join(", ");
-        let comma = if ci + 1 < chunks.len() { "," } else { "" };
+        let comma = if ci.saturating_add(1) < chunks.len() { "," } else { "" };
         out.push_str(&format!("  [{vals}]{comma}\n"));
     }
     out.push_str("]\n\n");
@@ -531,7 +531,7 @@ pub fn render_consumer_linked_pcc_lean(
         }
     }
 
-    let mut out = String::with_capacity(linked_image_bytes.len() * 6 + 4096);
+    let mut out = String::with_capacity(((linked_image_bytes.len()).saturating_mul(6)).saturating_add(4096));
     out.push_str("import X86_64CallLinkSem\n");
     for imp in &extra_imports { out.push_str(&format!("import {imp}\n")); }
     out.push_str(&format!(
@@ -557,7 +557,7 @@ pub fn render_consumer_linked_pcc_lean(
         "noncomputable def {mod_prefix}LinkedCallees\n  (ymmInit : YmmReg → Ymm) (zmmHiInit : YmmReg → BitVec 256) (kInit : KReg → BitVec 64) :\n  List LinkedCallee := [\n"
     ));
     for (idx, (callee, &target_off)) in parsed.callees.iter().zip(resolved_offsets.iter()).enumerate() {
-        let comma = if idx + 1 < parsed.callees.len() { "," } else { "" };
+        let comma = if idx.saturating_add(1) < parsed.callees.len() { "," } else { "" };
         match &callee.origin {
             CalleeOrigin::Builtin { kind } => {
                 let link_hash = callee.expected_call_hash();
@@ -566,7 +566,8 @@ pub fn render_consumer_linked_pcc_lean(
                         let (entry, res) = match kind {
                             BuiltinCalleeKind::K1BaseScalar => (format!("X86_64ContractSwapSem.k1BaseLinkedCallee {target_off} \"{link_hash}\""), format!("X86_64ContractSwapSem.k1_base_resource_sound \"{link_hash}\"")),
                             BuiltinCalleeKind::K1FastBitmask => (format!("X86_64ContractSwapSem.k1FastLinkedCallee {target_off} \"{link_hash}\""), format!("X86_64ContractSwapSem.k1_fast_resource_sound \"{link_hash}\"")),
-                            _ => (format!("X86_64ContractSwapSem.k1Avx2LinkedCallee {target_off} \"{link_hash}\" ymmInit zmmHiInit kInit"), format!("X86_64ContractSwapSem.k1_avx2_resource_sound \"{link_hash}\" ymmInit zmmHiInit kInit")),
+                            BuiltinCalleeKind::K1Avx2Lut => (format!("X86_64ContractSwapSem.k1Avx2LinkedCallee {target_off} \"{link_hash}\" ymmInit zmmHiInit kInit"), format!("X86_64ContractSwapSem.k1_avx2_resource_sound \"{link_hash}\" ymmInit zmmHiInit kInit")),
+                            BuiltinCalleeKind::RespIndexLfAvx512 | BuiltinCalleeKind::Fnv1aHashU8 | BuiltinCalleeKind::BytesEqAvx512 | BuiltinCalleeKind::Rfc1071CksumU8 => continue,
                         };
                         out.push_str(&format!("  {entry}{comma}\n"));
                         frame_proofs.push(format!("X86_64ContractSwapSem.byteClassScanner_frame_preserving \"{link_hash}\""));
@@ -598,8 +599,8 @@ pub fn render_consumer_linked_pcc_lean(
     }
     out.push_str("]\n\n");
 
-    let max_callee_stack = parsed.callees.iter().map(|c| 8 + c.effective_stack_bytes()).max().unwrap_or(0);
-    let static_stack = 8 + parsed.prog.frame_bytes + max_callee_stack;
+    let max_callee_stack = parsed.callees.iter().map(|c| usize::saturating_add(8, c.effective_stack_bytes())).max().unwrap_or(0);
+    let static_stack = (usize::saturating_add(8, parsed.prog.frame_bytes)).saturating_add(max_callee_stack);
     out.push_str(&format!(
         "theorem {mod_prefix}_link_table_eq\n  (ymmInit : YmmReg → Ymm) (zmmHiInit : YmmReg → BitVec 256) (kInit : KReg → BitVec 64) :\n  ({mod_prefix}LinkedCallees ymmInit zmmHiInit kInit).map LinkedCallee.toLinkEntry =\n  ({mod_prefix}LinkedCallees (fun _ => 0#256) (fun _ => 0#256) (fun _ => 0#64)).map LinkedCallee.toLinkEntry := rfl\n\n\
          theorem {mod_prefix}_callees_stream_eq\n  (ymmInit : YmmReg → Ymm) (zmmHiInit : YmmReg → BitVec 256) (kInit : KReg → BitVec 64)\n  (cur : List UInt8) (rest : List (List UInt8)) (pc : Nat) :\n  validateCalleesStream ({mod_prefix}LinkedCallees ymmInit zmmHiInit kInit) cur rest pc =\n  validateCalleesStream ({mod_prefix}LinkedCallees (fun _ => 0#256) (fun _ => 0#256) (fun _ => 0#64)) cur rest pc := rfl\n\n\

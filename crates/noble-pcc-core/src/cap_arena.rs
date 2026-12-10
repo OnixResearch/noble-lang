@@ -477,7 +477,7 @@ pub fn validate_arena_table_disjoint(arenas: &[ArenaDescriptor]) -> Result<(), C
         if (a.flags & ARENA_FLAG_WRITE) != 0 && (a.flags & ARENA_FLAG_EXEC) != 0 {
             return Err(CapArenaError::ArenaWxViolation);
         }
-        i += 1;
+        i = i.saturating_add(1);
     }
 
     let mut left: usize = 0;
@@ -493,8 +493,8 @@ pub fn validate_arena_table_disjoint(arenas: &[ArenaDescriptor]) -> Result<(), C
     ))]
     while left < n {
         let a = arenas[left];
-        let a_end = a.base + a.len;
-        let mut right: usize = left + 1;
+        let a_end = a.base.saturating_add(a.len);
+        let mut right: usize = left.saturating_add(1);
 
         #[cfg_attr(verus_keep_ghost, verus_spec(
             invariant
@@ -513,13 +513,13 @@ pub fn validate_arena_table_disjoint(arenas: &[ArenaDescriptor]) -> Result<(), C
         ))]
         while right < n {
             let b = arenas[right];
-            let b_end = b.base + b.len;
+            let b_end = b.base.saturating_add(b.len);
             if !(a_end <= b.base || b_end <= a.base) {
                 return Err(CapArenaError::ArenaOverlap);
             }
-            right += 1;
+            right = right.saturating_add(1);
         }
-        left += 1;
+        left = left.saturating_add(1);
     }
 
     #[cfg(verus_keep_ghost)]
@@ -786,9 +786,9 @@ pub fn delegate_cap_handle(
     }
     let effective_parent_rights = src_entry.rights & src_handle.rights;
     let child_rights = attenuate_rights(effective_parent_rights, rights_mask)?;
-    let new_gen = dst_old.gen + 1;
+    let new_gen = dst_old.gen.saturating_add(1);
     let new_handle = CapHandle {
-        slot: dst_slot as u16,
+        slot: if dst_slot <= u16::MAX as usize { dst_slot as u16 } else { return Err(CapArenaError::InvalidCapSlot); },
         gen: new_gen,
         rights: child_rights,
     };
@@ -863,7 +863,7 @@ pub fn validate_scheme_registry(bindings: &[SchemeBinding]) -> Result<(), CapAre
     while i < n {
         let a = bindings[i];
         if a.active {
-            let mut j: usize = i + 1;
+            let mut j: usize = i.saturating_add(1);
 
             #[cfg_attr(verus_keep_ghost, verus_spec(
                 invariant
@@ -885,10 +885,10 @@ pub fn validate_scheme_registry(bindings: &[SchemeBinding]) -> Result<(), CapAre
                 if b.active && scheme_kind_eq(a.scheme, b.scheme) {
                     return Err(CapArenaError::DuplicateSchemeBinding);
                 }
-                j += 1;
+                j = j.saturating_add(1);
             }
         }
-        i += 1;
+        i = i.saturating_add(1);
     }
 
     Ok(())
@@ -970,7 +970,7 @@ pub fn lookup_scheme_provider(
             }
             return Ok(entry);
         }
-        i += 1;
+        i = i.saturating_add(1);
     }
 
     Err(CapArenaError::SchemeNotBound)

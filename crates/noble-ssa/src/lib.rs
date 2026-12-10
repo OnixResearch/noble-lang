@@ -23,3 +23,19 @@ pub use pcc_ssa::{
     PccElfError, PccMemBinOp, PccMemFunction, PccMemOperand, PccMemParam, PccMemParamKind,
     PccMemStmt, MAX_PCC_SSA_BYTES, PCC_SSA_DOMAIN, PCC_TEXT_DOMAIN,
 };
+
+pub(crate) fn serde_default_none<T>() -> Option<T> {
+    None
+}
+
+pub(crate) fn serde_default_vec<T>() -> Vec<T> {
+    Vec::new()
+}
+
+pub(crate) fn serde_default_btreemap<K: Ord, V>() -> std::collections::BTreeMap<K, V> {
+    std::collections::BTreeMap::new()
+}
+
+pub(crate) fn serde_default_isa() -> nssa_call_ir::IsaRequirement {
+    nssa_call_ir::IsaRequirement::BaselineX86_64
+}

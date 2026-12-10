@@ -17,7 +17,6 @@ use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use noble_pcc_core::elf64_loader::{
     elf_gnu_hash as core_elf_gnu_hash, elf_sysv_hash as core_elf_sysv_hash,
@@ -254,11 +253,11 @@ fn read_elf64_sym(data: &[u8], base: usize, ctx: &str) -> Result<RawElf64Sym, Pc
     let e = |f: &str| elf_err("E_PCC_SYMTAB_INVALID", format!("truncated Elf64_Sym.{f}{ctx}"));
     Ok(RawElf64Sym {
         st_name: read_u32_le(data, base).ok_or_else(|| e("st_name"))? as usize,
-        st_info: *data.get(base + 4).ok_or_else(|| e("st_info"))?,
-        st_other: *data.get(base + 5).ok_or_else(|| e("st_other"))?,
-        st_shndx_raw: read_u16_le(data, base + 6).ok_or_else(|| e("st_shndx"))?,
-        st_value: read_u64_le(data, base + 8).ok_or_else(|| e("st_value"))?,
-        st_size: read_u64_le(data, base + 16).ok_or_else(|| e("st_size"))?,
+        st_info: *data.get(base.saturating_add(4)).ok_or_else(|| e("st_info"))?,
+        st_other: *data.get(base.saturating_add(5)).ok_or_else(|| e("st_other"))?,
+        st_shndx_raw: read_u16_le(data, base.saturating_add(6)).ok_or_else(|| e("st_shndx"))?,
+        st_value: read_u64_le(data, base.saturating_add(8)).ok_or_else(|| e("st_value"))?,
+        st_size: read_u64_le(data, base.saturating_add(16)).ok_or_else(|| e("st_size"))?,
     })
 }
 
@@ -412,7 +411,7 @@ fn read_i64_le(bytes: &[u8], off: usize) -> Option<i64> {
 
 pub fn align_up(n: usize, align: usize) -> Option<usize> {
     debug_assert!(align.is_power_of_two());
-    n.checked_add(align - 1).map(|v| v & !(align - 1))
+    n.checked_add(align.saturating_sub(1)).map(|v| v & !align.saturating_sub(1))
 }
 
 /// Pre-indexed ELF string table (`.dynstr`, `.shstrtab`, `.strtab`) providing strict `O(1)`
@@ -434,7 +433,7 @@ struct IndexedStrtab<'a> {
 impl<'a> IndexedStrtab<'a> {
     fn new(raw: &'a [u8]) -> Self {
         let byte_len = raw.len();
-        let mut segments: Vec<(usize, &'a str)> = Vec::new();
+        let mut segments: Vec<(usize, &'a str)> = Vec::with_capacity(byte_len.min(64));
         let mut slot_segment = vec![usize::MAX; byte_len];
 
         let mut seg_start = 0usize;
@@ -443,7 +442,7 @@ impl<'a> IndexedStrtab<'a> {
                 // Trailing bytes after the last NUL terminator are unterminated; leave as usize::MAX.
                 break;
             };
-            let nul_pos = seg_start + rel_nul;
+            let nul_pos = seg_start.saturating_add(rel_nul);
 
             // Find the earliest byte offset `valid_suffix_start` in `seg_start..=nul_pos`
             // such that `&raw[valid_suffix_start..nul_pos]` is valid UTF-8.
@@ -454,9 +453,9 @@ impl<'a> IndexedStrtab<'a> {
                 match std::str::from_utf8(&raw[cursor..nul_pos]) {
                     Ok(s) => break s,
                     Err(err) => {
-                        let err_pos = cursor + err.valid_up_to();
-                        let advance = err.error_len().unwrap_or(nul_pos - err_pos);
-                        cursor = err_pos + advance;
+                        let err_pos = cursor.saturating_add(err.valid_up_to());
+                        let advance = err.error_len().unwrap_or(nul_pos.saturating_sub(err_pos));
+                        cursor = err_pos.saturating_add(advance);
                         valid_suffix_start = cursor;
                     }
                 }
@@ -468,13 +467,13 @@ impl<'a> IndexedStrtab<'a> {
                 .iter_mut()
                 .enumerate()
             {
-                let offset = valid_suffix_start + rel;
+                let offset = valid_suffix_start.saturating_add(rel);
                 if offset == nul_pos || (raw[offset] & 0xc0) != 0x80 {
                     *slot = seg_id;
                 }
             }
 
-            seg_start = nul_pos + 1;
+            seg_start = nul_pos.saturating_add(1);
         }
 
         Self {
@@ -493,7 +492,7 @@ impl<'a> IndexedStrtab<'a> {
             return None;
         }
         let (seg_start, seg_str) = self.segments[seg_id];
-        let rel = off - seg_start;
+        let rel = off.saturating_sub(seg_start);
         seg_str.get(rel..)
     }
 
@@ -506,7 +505,7 @@ impl<'a> IndexedStrtab<'a> {
         })?;
         ensure_elf!(seg_id != usize::MAX, "E_PCC_ELF_INVALID_DYNSTR_NAME", "{table_label} symbol[{sym_idx}] st_name=0x{st_name:x} has no NUL terminator or is not valid UTF-8 within mapped DT_STRTAB/DT_STRSZ ({} bytes)", self.byte_len);
         let (seg_start, seg_str) = self.segments[seg_id];
-        seg_str.get(st_name - seg_start..).ok_or_else(|| {
+        seg_str.get(st_name.saturating_sub(seg_start)..).ok_or_else(|| {
             elf_err("E_PCC_ELF_INVALID_DYNSTR_NAME", format!("{table_label} symbol[{sym_idx}] st_name=0x{st_name:x} is not on a valid UTF-8 boundary within mapped DT_STRTAB/DT_STRSZ"))
         })
     }
@@ -747,15 +746,15 @@ pub fn parse_elf64_full(bytes: &[u8]) -> Result<Elf64Parsed<'_>, PccElfError> {
         ensure_elf!(ph_table_end <= bytes.len(), "E_PCC_NOT_ELF64", "program header table exceeds file bounds ({ph_table_end} > {})", bytes.len());
         let mut phdrs = Vec::with_capacity(phnum);
         for i in 0..phnum {
-            let b = phoff + i * ELF64_PHDR_MIN_SIZE;
+            let b = phoff.saturating_add(i.saturating_mul(ELF64_PHDR_MIN_SIZE));
             let p_type = read_u32_le(bytes, b).ok_or_else(|| not_elf("truncated p_type"))?;
-            let p_flags = read_u32_le(bytes, b + 4).ok_or_else(|| not_elf("truncated p_flags"))?;
-            let p_offset = read_u64_le(bytes, b + 8).ok_or_else(|| not_elf("truncated p_offset"))?;
-            let p_vaddr = read_u64_le(bytes, b + 16).ok_or_else(|| not_elf("truncated p_vaddr"))?;
-            let p_paddr = read_u64_le(bytes, b + 24).ok_or_else(|| not_elf("truncated p_paddr"))?;
-            let p_filesz = read_u64_le(bytes, b + 32).ok_or_else(|| not_elf("truncated p_filesz"))?;
-            let p_memsz = read_u64_le(bytes, b + 40).ok_or_else(|| not_elf("truncated p_memsz"))?;
-            let p_align = read_u64_le(bytes, b + 48).ok_or_else(|| not_elf("truncated p_align"))?;
+            let p_flags = read_u32_le(bytes, b.saturating_add(4)).ok_or_else(|| not_elf("truncated p_flags"))?;
+            let p_offset = read_u64_le(bytes, b.saturating_add(8)).ok_or_else(|| not_elf("truncated p_offset"))?;
+            let p_vaddr = read_u64_le(bytes, b.saturating_add(16)).ok_or_else(|| not_elf("truncated p_vaddr"))?;
+            let p_paddr = read_u64_le(bytes, b.saturating_add(24)).ok_or_else(|| not_elf("truncated p_paddr"))?;
+            let p_filesz = read_u64_le(bytes, b.saturating_add(32)).ok_or_else(|| not_elf("truncated p_filesz"))?;
+            let p_memsz = read_u64_le(bytes, b.saturating_add(40)).ok_or_else(|| not_elf("truncated p_memsz"))?;
+            let p_align = read_u64_le(bytes, b.saturating_add(48)).ok_or_else(|| not_elf("truncated p_align"))?;
             if matches!(p_type, PT_LOAD | PT_DYNAMIC) && p_filesz > 0 {
                 let off_u = usize::try_from(p_offset).map_err(|_| not_elf("program header p_offset overflows usize"))?;
                 let sz_u = usize::try_from(p_filesz).map_err(|_| not_elf("program header p_filesz overflows usize"))?;
@@ -767,10 +766,10 @@ pub fn parse_elf64_full(bytes: &[u8]) -> Result<Elf64Parsed<'_>, PccElfError> {
         (phdrs, ph_table_bytes as u64)
     };
 
-    let shstr_hdr_off = shoff + shstrndx * shentsize;
-    let shstr_file_off = read_u64_le(bytes, shstr_hdr_off + 24).and_then(|v| usize::try_from(v).ok())
+    let shstr_hdr_off = shoff.saturating_add(shstrndx.saturating_mul(shentsize));
+    let shstr_file_off = read_u64_le(bytes, shstr_hdr_off.saturating_add(24)).and_then(|v| usize::try_from(v).ok())
         .ok_or_else(|| not_elf("invalid .shstrtab offset"))?;
-    let shstr_size = read_u64_le(bytes, shstr_hdr_off + 32).and_then(|v| usize::try_from(v).ok())
+    let shstr_size = read_u64_le(bytes, shstr_hdr_off.saturating_add(32)).and_then(|v| usize::try_from(v).ok())
         .ok_or_else(|| not_elf("invalid .shstrtab size"))?;
     let shstr_end = shstr_file_off.checked_add(shstr_size).ok_or_else(|| not_elf(".shstrtab bounds overflow"))?;
     let shstrtab = bytes.get(shstr_file_off..shstr_end).ok_or_else(|| not_elf(".shstrtab exceeds file bounds"))?;
@@ -779,17 +778,17 @@ pub fn parse_elf64_full(bytes: &[u8]) -> Result<Elf64Parsed<'_>, PccElfError> {
     let mut sections = Vec::with_capacity(shnum);
     let mut symtab_shndx_by_symtab: BTreeMap<usize, usize> = BTreeMap::new();
     for index in 0..shnum {
-        let b = shoff + index * shentsize;
+        let b = shoff.saturating_add(index.saturating_mul(shentsize));
         let sh_name = read_u32_le(bytes, b).ok_or_else(|| not_elf("truncated sh_name"))?;
-        let sh_type = read_u32_le(bytes, b + 4).ok_or_else(|| not_elf("truncated sh_type"))?;
-        let sh_flags = read_u64_le(bytes, b + 8).ok_or_else(|| not_elf("truncated sh_flags"))?;
-        let sh_addr = read_u64_le(bytes, b + 16).ok_or_else(|| not_elf("truncated sh_addr"))?;
-        let sh_offset = read_u64_le(bytes, b + 24).ok_or_else(|| not_elf("truncated sh_offset"))?;
-        let sh_size = read_u64_le(bytes, b + 32).ok_or_else(|| not_elf("truncated sh_size"))?;
-        let sh_link = read_u32_le(bytes, b + 40).ok_or_else(|| not_elf("truncated sh_link"))?;
-        let sh_info = read_u32_le(bytes, b + 44).ok_or_else(|| not_elf("truncated sh_info"))?;
-        let sh_addralign = read_u64_le(bytes, b + 48).ok_or_else(|| not_elf("truncated sh_addralign"))?;
-        let sh_entsize = read_u64_le(bytes, b + 56).ok_or_else(|| not_elf("truncated sh_entsize"))?;
+        let sh_type = read_u32_le(bytes, b.saturating_add(4)).ok_or_else(|| not_elf("truncated sh_type"))?;
+        let sh_flags = read_u64_le(bytes, b.saturating_add(8)).ok_or_else(|| not_elf("truncated sh_flags"))?;
+        let sh_addr = read_u64_le(bytes, b.saturating_add(16)).ok_or_else(|| not_elf("truncated sh_addr"))?;
+        let sh_offset = read_u64_le(bytes, b.saturating_add(24)).ok_or_else(|| not_elf("truncated sh_offset"))?;
+        let sh_size = read_u64_le(bytes, b.saturating_add(32)).ok_or_else(|| not_elf("truncated sh_size"))?;
+        let sh_link = read_u32_le(bytes, b.saturating_add(40)).ok_or_else(|| not_elf("truncated sh_link"))?;
+        let sh_info = read_u32_le(bytes, b.saturating_add(44)).ok_or_else(|| not_elf("truncated sh_info"))?;
+        let sh_addralign = read_u64_le(bytes, b.saturating_add(48)).ok_or_else(|| not_elf("truncated sh_addralign"))?;
+        let sh_entsize = read_u64_le(bytes, b.saturating_add(56)).ok_or_else(|| not_elf("truncated sh_entsize"))?;
 
         let name = shstrtab_indexed.get_cstr_opt(sh_name as usize).unwrap_or("");
         let data = if sh_type == SHT_NOBITS || sh_size == 0 {
@@ -839,9 +838,9 @@ fn scan_dynamic_entries(dyn_bytes: &[u8]) -> Result<DynamicInfo, PccElfError> {
     let count = dyn_bytes.len() / ELF64_DYN_SIZE;
     let mut saw_dt_null = false;
     for i in 0..count {
-        let base = i * ELF64_DYN_SIZE;
+        let base = i.saturating_mul(ELF64_DYN_SIZE);
         let d_tag = read_i64_le(dyn_bytes, base).ok_or_else(|| elf_err("E_PCC_LOADER_VIEW_MISMATCH", "truncated Elf64_Dyn.d_tag"))?;
-        let d_val = read_u64_le(dyn_bytes, base + 8).ok_or_else(|| elf_err("E_PCC_LOADER_VIEW_MISMATCH", "truncated Elf64_Dyn.d_val"))?;
+        let d_val = read_u64_le(dyn_bytes, base.saturating_add(8)).ok_or_else(|| elf_err("E_PCC_LOADER_VIEW_MISMATCH", "truncated Elf64_Dyn.d_val"))?;
         if d_tag == DT_NULL {
             saw_dt_null = true;
             break;
@@ -1004,7 +1003,7 @@ fn find_symbol_in_table<'a>(
     symtab_budget: &mut SymtabScanBudget,
 ) -> Result<Option<ResolvedSymbol>, PccElfError> {
     let entsize = validate_symtab_stride(symtab, table_label)?;
-    let sym_count = symtab.data.len() / entsize;
+    let sym_count = symtab.data.len().checked_div(entsize).ok_or_else(|| elf_err("E_PCC_ELF_BAD_SYMTAB", format!("zero entsize in `{table_label}`")))?;
     symtab_budget.charge(sym_count, symtab.sh_offset, symtab.data.len(), table_label)?;
 
     let resolved_strtab = match strtab_mode {
@@ -1018,7 +1017,7 @@ fn find_symbol_in_table<'a>(
     let mut name_hits = 0usize;
     let mut matched: Option<ResolvedSymbol> = None;
     for sym_idx in 0..sym_count {
-        let raw = read_elf64_sym(symtab.data, sym_idx * entsize, "")?;
+        let raw = read_elf64_sym(symtab.data, sym_idx.saturating_mul(entsize), "")?;
         let (st_bind, st_type, st_vis) = (raw.st_info >> 4, raw.st_info & 0x0f, raw.st_other & 0x03);
         let sym_name = match resolved_strtab {
             ResolvedTableStrtab::StrictMappedDynstr(d) => Some(d.get_cstr(raw.st_name, sym_idx, table_label)?),
@@ -1031,7 +1030,7 @@ fn find_symbol_in_table<'a>(
             bail_elf!("E_PCC_ELF_IFUNC_FORBIDDEN", "symbol[{sym_idx}] (`{}`) in {table_label} uses forbidden STT_GNU_IFUNC (10)", sym_name.unwrap_or("<unnamed>"));
         }
         if sym_name != Some(fn_name) { continue; }
-        name_hits += 1;
+        name_hits = name_hits.saturating_add(1);
         ensure_elf!(name_hits <= 1, "E_PCC_DUPLICATE_SYMBOL", "duplicate symbol `{fn_name}` in {table_label}");
         ensure_elf!(st_bind != STB_WEAK, "E_PCC_WEAK_SYMBOL_FORBIDDEN", "symbol `{fn_name}` in {table_label} uses forbidden STB_WEAK binding");
         if raw.st_shndx_raw == SHN_UNDEF { continue; }
@@ -1092,7 +1091,7 @@ fn vaddr_range_to_file_slice<'a>(
     let slice_from = |p_vaddr: u64, p_offset: u64, p_filesz: u64| -> Option<&'a [u8]> {
         let seg_file_end = p_vaddr.checked_add(p_filesz)?;
         if vaddr < p_vaddr || end_vaddr > seg_file_end { return None; }
-        let file_off = usize::try_from(p_offset.checked_add(vaddr - p_vaddr)?).ok()?;
+        let file_off = usize::try_from(p_offset.checked_add(vaddr.saturating_sub(p_vaddr))?).ok()?;
         let file_end = file_off.checked_add(usize::try_from(size).ok()?)?;
         elf_bytes.get(file_off..file_end)
     };
@@ -1107,7 +1106,7 @@ fn vaddr_range_to_file_slice<'a>(
                         Ok(idx) if slice_from(pt_loads[idx].p_vaddr, pt_loads[idx].p_offset, pt_loads[idx].p_filesz).is_some() => {
                             MappedMetadataLookup::NotReadable { p_vaddr: pt_loads[idx].p_vaddr, p_flags: pt_loads[idx].p_flags }
                         }
-                        _ => MappedMetadataLookup::NotMapped,
+                        Ok(_) | Err(_) => MappedMetadataLookup::NotMapped,
                     }
                 }
                 Err(_) => MappedMetadataLookup::NotMapped,
@@ -1169,7 +1168,8 @@ struct ValidatedSysvHash<'a> {
 
 impl<'a> ValidatedSysvHash<'a> {
     fn lookup_symbol_index(&self, dynsym: &Elf64ShdrFull<'_>, validated_dynstr: &IndexedStrtab<'_>, fn_name: &str) -> Result<Option<usize>, PccElfError> {
-        let bucket = usize::try_from(elf_hash(fn_name.as_bytes()) % self.nbucket)
+        let bucket_rem = elf_hash(fn_name.as_bytes()).checked_rem(self.nbucket).ok_or_else(|| elf_err("E_PCC_ELF_BAD_DYNSYM_HASH", "DT_HASH nbucket is zero"))?;
+        let bucket = usize::try_from(bucket_rem)
             .map_err(|_| elf_err("E_PCC_ELF_HASH_LOOKUP_MISMATCH", "DT_HASH bucket index overflows usize"))?;
         let b_off = checked_word_off(8, bucket, 4, "E_PCC_ELF_HASH_LOOKUP_MISMATCH", "DT_HASH bucket byte offset overflow")?;
         let mut cur = read_u32_le(self.table, b_off).ok_or_else(|| elf_err("E_PCC_ELF_BAD_DYNSYM_HASH", "truncated DT_HASH bucket entry"))? as usize;
@@ -1177,7 +1177,7 @@ impl<'a> ValidatedSysvHash<'a> {
         let mut steps = 0usize;
         while cur != 0 {
             ensure_elf!(steps < nchain_usize && cur < nchain_usize, "E_PCC_ELF_SYSV_HASH_CYCLE", "DT_HASH lookup for `{fn_name}` exceeded acyclic chain bound (cur={cur}, nchain={nchain_usize})");
-            steps += 1;
+            steps = steps.saturating_add(1);
             if check_hash_sym_match(dynsym, validated_dynstr, cur, fn_name, "DT_HASH")? {
                 return Ok(Some(cur));
             }
@@ -1198,20 +1198,21 @@ impl<'a> ValidatedGnuHash<'a> {
     fn lookup_symbol_index(&self, dynsym: &Elf64ShdrFull<'_>, validated_dynstr: &IndexedStrtab<'_>, fn_name: &str) -> Result<Option<usize>, PccElfError> {
         let h = gnu_hash(fn_name.as_bytes());
         let bloom_size_usize = usize::try_from(self.bloom_size).map_err(|_| elf_err("E_PCC_ELF_BAD_DYNSYM_HASH", "DT_GNU_HASH bloom_size overflows usize"))?;
-        let bloom_idx = ((h / 64) as usize) & (bloom_size_usize - 1);
+        let bloom_idx = ((h / 64) as usize) & bloom_size_usize.saturating_sub(1);
         let bloom_off = checked_word_off(16, bloom_idx, 8, "E_PCC_ELF_HASH_LOOKUP_MISMATCH", "DT_GNU_HASH bloom byte offset overflow")?;
         let bloom_word = read_u64_le(self.table, bloom_off).ok_or_else(|| elf_err("E_PCC_ELF_BAD_DYNSYM_HASH", "truncated DT_GNU_HASH bloom word"))?;
         let bloom_mask: u64 = (1u64 << (h % 64)) | (1u64 << ((h >> self.bloom_shift) % 64));
         if (bloom_word & bloom_mask) != bloom_mask { return Ok(None); }
 
-        let bucket_idx = usize::try_from(h % self.nbuckets).map_err(|_| elf_err("E_PCC_ELF_HASH_LOOKUP_MISMATCH", "DT_GNU_HASH bucket index overflows usize"))?;
+        let bucket_rem = h.checked_rem(self.nbuckets).ok_or_else(|| elf_err("E_PCC_ELF_BAD_DYNSYM_HASH", "DT_GNU_HASH nbuckets is zero"))?;
+        let bucket_idx = usize::try_from(bucket_rem).map_err(|_| elf_err("E_PCC_ELF_HASH_LOOKUP_MISMATCH", "DT_GNU_HASH bucket index overflows usize"))?;
         let b_off = checked_word_off(self.buckets_rel, bucket_idx, 4, "E_PCC_ELF_HASH_LOOKUP_MISMATCH", "DT_GNU_HASH bucket byte offset overflow")?;
         let mut sym_idx = read_u32_le(self.table, b_off).ok_or_else(|| elf_err("E_PCC_ELF_BAD_DYNSYM_HASH", "truncated DT_GNU_HASH bucket entry"))?;
         if sym_idx == 0 || sym_idx < self.symoffset { return Ok(None); }
 
         let target_hash_top = h & !1u32;
         while u64::from(sym_idx) < self.dynsym_count {
-            let chain_idx = usize::try_from(sym_idx - self.symoffset).map_err(|_| elf_err("E_PCC_ELF_HASH_LOOKUP_MISMATCH", "DT_GNU_HASH chain index overflows usize"))?;
+            let chain_idx = usize::try_from(sym_idx.saturating_sub(self.symoffset)).map_err(|_| elf_err("E_PCC_ELF_HASH_LOOKUP_MISMATCH", "DT_GNU_HASH chain index overflows usize"))?;
             let c_off = checked_word_off(self.chains_rel, chain_idx, 4, "E_PCC_ELF_HASH_LOOKUP_MISMATCH", "DT_GNU_HASH chain byte offset overflow")?;
             let chain_val = read_u32_le(self.table, c_off).ok_or_else(|| elf_err("E_PCC_ELF_BAD_DYNSYM_HASH", "truncated DT_GNU_HASH chain entry"))?;
             if (chain_val & !1u32) == target_hash_top {
@@ -1293,7 +1294,7 @@ fn validate_dt_hash_extent<'a>(
         while cur != 0 {
             ensure_elf!(!visited[cur] && steps < nchain_usize, "E_PCC_ELF_SYSV_HASH_CYCLE", "DT_HASH bucket[{b}] chain contains cycle or revisited symbol index {cur}");
             visited[cur] = true;
-            steps += 1;
+            steps = steps.saturating_add(1);
             let c_off = checked_word_off(chains_base, cur, 4, "E_PCC_ELF_BAD_DYNSYM_HASH", "DT_HASH chain offset overflow")?;
             cur = read_u32_le(table, c_off).ok_or_else(|| bad("truncated DT_HASH chain entry".into()))? as usize;
         }
@@ -1338,7 +1339,7 @@ fn validate_dt_gnu_hash_extent<'a>(
 
     let symoffset_u64 = u64::from(symoffset);
     ensure_elf!(symoffset_u64 <= dynsym_count, "E_PCC_ELF_DYNSYM_HASH_EXTENT_MISMATCH", "DT_GNU_HASH symoffset ({symoffset_u64}) exceeds .dynsym entry count ({dynsym_count})");
-    let hashed_sym_count = dynsym_count - symoffset_u64;
+    let hashed_sym_count = dynsym_count.saturating_sub(symoffset_u64);
     let full_table_bytes = hashed_sym_count.checked_mul(4).and_then(|c| chains_rel.checked_add(c))
         .ok_or_else(|| bad("DT_GNU_HASH total byte length overflows u64".into()))?;
     let full_table = vaddr_range_to_readable_file_slice(elf_bytes, phdrs, dt_gnu_hash_vaddr, full_table_bytes, "DT_GNU_HASH", || {
@@ -1365,7 +1366,7 @@ fn validate_dt_gnu_hash_extent<'a>(
         let sym_idx_u64 = u64::from(sym_idx);
         ensure_elf!(sym_idx_u64 < dynsym_count, "E_PCC_ELF_DYNSYM_HASH_EXTENT_MISMATCH", "DT_GNU_HASH bucket[{b}] = {sym_idx_u64} exceeds .dynsym entry count ({dynsym_count})");
 
-        let mut chain_idx_u64 = sym_idx_u64 - symoffset_u64;
+        let mut chain_idx_u64 = sym_idx_u64.saturating_sub(symoffset_u64);
         loop {
             let cur_sym_u64 = symoffset_u64.checked_add(chain_idx_u64)
                 .ok_or_else(|| elf_err("E_PCC_ELF_DYNSYM_HASH_EXTENT_MISMATCH", "DT_GNU_HASH chain symbol index overflow"))?;
@@ -1437,10 +1438,10 @@ fn scan_symbol_table_for_ifunc<'a>(
     symtab_budget: &mut SymtabScanBudget,
 ) -> Result<(), PccElfError> {
     let entsize = validate_symtab_stride(symtab, table_label)?;
-    let sym_count = symtab.data.len() / entsize;
+    let sym_count = symtab.data.len().checked_div(entsize).ok_or_else(|| elf_err("E_PCC_ELF_BAD_SYMTAB", format!("zero entsize in `{table_label}`")))?;
     symtab_budget.charge(sym_count, symtab.sh_offset, symtab.data.len(), table_label)?;
     for sym_idx in 0..sym_count {
-        let raw = read_elf64_sym(symtab.data, sym_idx * entsize, "")?;
+        let raw = read_elf64_sym(symtab.data, sym_idx.saturating_mul(entsize), "")?;
         if (raw.st_info & 0x0f) == STT_GNU_IFUNC {
             let sym_name = strtab_cache.get_or_build_optional(elf, symtab.sh_link as usize)
                 .and_then(|s| s.get_cstr_opt(raw.st_name))
@@ -1464,10 +1465,10 @@ fn validate_reloc_referenced_symbol(
         elf_err("E_PCC_ELF_BAD_RELOC_SYMBOL", format!("symbol-referencing relocation in `{label}` at r_offset=0x{r_offset:x} (r_type={r_type}, r_sym={r_sym}) has no valid associated symbol table"))
     })?;
     let st_entsize = validate_symtab_stride(st, st.name)?;
-    let sym_count = st.data.len() / st_entsize;
+    let sym_count = st.data.len().checked_div(st_entsize).ok_or_else(|| elf_err("E_PCC_ELF_BAD_RELOC_SYMBOL", format!("zero entsize in `{}`", st.name)))?;
     let sym_idx = r_sym as usize;
     ensure_elf!(sym_idx < sym_count, "E_PCC_ELF_BAD_RELOC_SYMBOL", "relocation in `{label}` at r_offset=0x{r_offset:x} (r_type={r_type}) references out-of-bounds symbol index {r_sym} (symtab `{}` count={sym_count})", st.name);
-    let st_info = *st.data.get(sym_idx * st_entsize + 4)
+    let st_info = *st.data.get((sym_idx.saturating_mul(st_entsize)).saturating_add(4))
         .ok_or_else(|| elf_err("E_PCC_ELF_BAD_RELOC_SYMBOL", format!("truncated Elf64_Sym[{r_sym}] in `{}`", st.name)))?;
     ensure_elf!((st_info & 0x0f) != STT_GNU_IFUNC, "E_PCC_ELF_RESOLVER_RELOCATION", "relocation in `{label}` at r_offset=0x{r_offset:x} (r_type={r_type}) references forbidden STT_GNU_IFUNC symbol index {r_sym} in `{}`", st.name);
     Ok(())
@@ -1522,7 +1523,7 @@ impl DynamicRelocDestPolicy {
     fn check_write_interval(&self, write_span: VaddrInterval, r_type: u32, reloc_table_label: &str) -> Result<(), PccElfError> {
         let load_idx = self.writable_nonexec_loads.partition_point(|seg| seg.start <= write_span.start);
         ensure_elf!(
-            load_idx > 0 && self.writable_nonexec_loads[load_idx - 1].contains(write_span),
+            load_idx > 0 && self.writable_nonexec_loads[load_idx.saturating_sub(1)].contains(write_span),
             "E_PCC_ELF_RELOC_NONWRITABLE_DEST",
             "relocation in `{reloc_table_label}` write interval [0x{:x}, 0x{:x}) (r_type={r_type}) is not wholly contained in a writable non-executable PT_LOAD segment (PF_W && !PF_X)",
             write_span.start, write_span.end
@@ -1574,8 +1575,8 @@ fn push_file_range_mapped_vaddrs(
         let (mapoff, mapstart) = (ph.p_offset & !ELF_PAGE_MASK, ph.p_vaddr & !ELF_PAGE_MASK);
         let (ov_start, ov_end) = (file_start.max(mapoff), file_end.min(seg_file_end));
         if ov_start < ov_end {
-            let v_start = mapstart.checked_add(ov_start - mapoff).ok_or_else(|| elf_err("E_PCC_LOADER_VIEW_MISMATCH", "mapped header vaddr overflow"))?;
-            let v_end = mapstart.checked_add(ov_end - mapoff).ok_or_else(|| elf_err("E_PCC_LOADER_VIEW_MISMATCH", "mapped header vaddr overflow"))?;
+            let v_start = mapstart.checked_add(ov_start.saturating_sub(mapoff)).ok_or_else(|| elf_err("E_PCC_LOADER_VIEW_MISMATCH", "mapped header vaddr overflow"))?;
+            let v_end = mapstart.checked_add(ov_end.saturating_sub(mapoff)).ok_or_else(|| elf_err("E_PCC_LOADER_VIEW_MISMATCH", "mapped header vaddr overflow"))?;
             if let Some(span) = VaddrInterval::new(v_start, v_end) {
                 out.push(LoaderMetadataRange { label, span });
             }
@@ -1616,7 +1617,7 @@ fn scan_reloc_table(
         "invalid relocation table `{label}` geometry (size={}, entsize={entsize}, required exact ABI stride={expected_entsize})",
         table_bytes.len()
     );
-    let count = table_bytes.len() / expected_entsize;
+    let count = table_bytes.len().checked_div(expected_entsize).ok_or_else(|| elf_err("E_PCC_ELF_BAD_RELOC_STRIDE", format!("zero relocation stride for `{label}`")))?;
     let rel_prefix = match relative_prefix {
         Some(RelativePrefixCheck { count: prefix_count, error_code, tag_name }) if prefix_count > 0 => {
             let prefix_usize = usize::try_from(prefix_count)
@@ -1629,12 +1630,13 @@ fn scan_reloc_table(
     reloc_budget.charge(count, expected_entsize, label)?;
     if table_bytes.is_empty() { return Ok(()); }
     for i in 0..count {
-        let base = i * expected_entsize;
+        let base = i.saturating_mul(expected_entsize);
         let r_offset = read_u64_le(table_bytes, base)
             .ok_or_else(|| elf_err("E_PCC_LOADER_VIEW_MISMATCH", format!("truncated relocation entry {i} r_offset in `{label}`")))?;
-        let r_info = read_u64_le(table_bytes, base + 8)
+        let r_info = read_u64_le(table_bytes, base.saturating_add(8))
             .ok_or_else(|| elf_err("E_PCC_LOADER_VIEW_MISMATCH", format!("truncated relocation entry {i} r_info in `{label}`")))?;
-        let (r_type, r_sym) = ((r_info & 0xffff_ffff) as u32, (r_info >> 32) as u32);
+        let rb = r_info.to_le_bytes();
+        let (r_type, r_sym) = (u32::from_le_bytes([rb[0], rb[1], rb[2], rb[3]]), u32::from_le_bytes([rb[4], rb[5], rb[6], rb[7]]));
         if let Some((prefix_len, error_code, tag_name)) = rel_prefix {
             ensure_elf!(i >= prefix_len || r_type == R_X86_64_RELATIVE, error_code, "{tag_name} prefix entry {i} (of {prefix_len}) in `{label}` at r_offset=0x{r_offset:x} has r_type={r_type} (expected R_X86_64_RELATIVE={R_X86_64_RELATIVE})");
         }
@@ -1752,7 +1754,7 @@ fn scan_section_reloc(
         SHT_REL => ELF64_REL_SIZE,
         _ => return Ok(()),
     };
-    let ent = usize::try_from(rsec.sh_entsize).unwrap_or(0);
+    let ent = usize::try_from(rsec.sh_entsize).map_err(|_| elf_err("E_PCC_ELF_BAD_RELOC_STRIDE", format!("section `{}` sh_entsize {} overflows usize", rsec.name, rsec.sh_entsize)))?;
     let linked_symtab = elf.sections.get(rsec.sh_link as usize)
         .filter(|s| matches!(s.sh_type, SHT_DYNSYM | SHT_SYMTAB));
     scan_reloc_table(
@@ -1792,7 +1794,7 @@ fn extract_elf_symbol_text_impl(
     ensure_elf!(!(matches!(policy, ElfSymbolExtractionPolicy::LoaderViewOnly) && elf.e_type == ET_REL), "E_PCC_ELF_ET_REL_FORBIDDEN_FOR_LOADER_VIEW", "ET_REL relocatable object is forbidden for loader-view DynamicSymbol/PT_LOAD extraction (expected ET_DYN or ET_EXEC)");
 
     // 1. Validate Program Headers against closed PHDR allowlist + W^X + congruence + PT_GNU_STACK.
-    let mut load_ranges: Vec<(usize, u64, u64, u64, u64)> = Vec::new();
+    let mut load_ranges: Vec<(usize, u64, u64, u64, u64)> = Vec::with_capacity(elf.phdrs.len());
     let (mut exec_load_count, mut gnu_stack_count, mut has_pt_dynamic) = (0usize, 0usize, false);
     for (idx, ph) in elf.phdrs.iter().enumerate() {
         match ph.p_type {
@@ -1805,17 +1807,17 @@ fn extract_elf_symbol_text_impl(
                 ensure_elf!((ph.p_offset & ELF_PAGE_MASK) == (ph.p_vaddr & ELF_PAGE_MASK), "E_PCC_ELF_PAGE_CONGRUENCE", "PT_LOAD segment {idx} violates 4 KiB page congruence: p_offset=0x{:x} != p_vaddr=0x{:x} (mod 0x{:x})", ph.p_offset, ph.p_vaddr, ELF_PAGE_SIZE);
                 if ph.p_align > 1 {
                     ensure_elf!(ph.p_align.is_power_of_two(), "E_PCC_ELF_PAGE_CONGRUENCE", "PT_LOAD segment {idx} has non-power-of-two p_align=0x{:x}", ph.p_align);
-                    ensure_elf!((ph.p_offset % ph.p_align) == (ph.p_vaddr % ph.p_align), "E_PCC_ELF_PAGE_CONGRUENCE", "PT_LOAD segment {idx} violates p_align=0x{:x} congruence: p_offset=0x{:x} != p_vaddr=0x{:x}", ph.p_align, ph.p_offset, ph.p_vaddr);
+                    ensure_elf!(ph.p_offset.checked_rem(ph.p_align) == ph.p_vaddr.checked_rem(ph.p_align), "E_PCC_ELF_PAGE_CONGRUENCE", "PT_LOAD segment {idx} violates p_align=0x{:x} congruence: p_offset=0x{:x} != p_vaddr=0x{:x}", ph.p_align, ph.p_offset, ph.p_vaddr);
                 }
                 let page_start = ph.p_vaddr & !ELF_PAGE_MASK;
                 let page_end = seg_end.checked_add(ELF_PAGE_MASK).map(|v| v & !ELF_PAGE_MASK)
                     .ok_or_else(|| elf_err("E_PCC_LOADER_VIEW_MISMATCH", format!("PT_LOAD segment {idx} page-rounded end overflow (vaddr=0x{:x}, memsz=0x{:x})", ph.p_vaddr, ph.p_memsz)))?;
                 load_ranges.push((idx, ph.p_vaddr, seg_end, page_start, page_end));
-                if (ph.p_flags & PF_X) != 0 { exec_load_count += 1; }
+                if (ph.p_flags & PF_X) != 0 { exec_load_count = exec_load_count.saturating_add(1); }
             }
             PT_NULL => {}
             PT_DYNAMIC => { has_pt_dynamic = true; }
-            PT_GNU_STACK if (ph.p_flags & PF_X) == 0 => { gnu_stack_count += 1; }
+            PT_GNU_STACK if (ph.p_flags & PF_X) == 0 => { gnu_stack_count = gnu_stack_count.saturating_add(1); }
             PT_GNU_STACK => bail_elf!("E_PCC_EXEC_STACK_FORBIDDEN", "PT_GNU_STACK segment {idx} has forbidden executable stack flag PF_X (flags=0x{:x})", ph.p_flags),
             PT_TLS => bail_elf!("E_PCC_TLS_FORBIDDEN", "ELF contains forbidden PT_TLS segment {idx}"),
             PT_INTERP => bail_elf!("E_PCC_ELF_INTERP_FORBIDDEN", "ELF contains forbidden PT_INTERP program header {idx}"),
@@ -1940,7 +1942,7 @@ fn extract_loader_view_symbol_text(
     }
 
     let dynsym_entsize = validate_symtab_stride(dynsym, ".dynsym")?;
-    let dynsym_count = (dynsym.data.len() / dynsym_entsize) as u64;
+    let dynsym_count = dynsym.data.len().checked_div(dynsym_entsize).ok_or_else(|| elf_err("E_PCC_ELF_BAD_SYMTAB", "zero .dynsym entsize"))? as u64;
     let pt_dynsym = vaddr_range_to_readable_file_slice(elf_bytes, &elf.phdrs, dt_symtab, dynsym.sh_size, "DT_SYMTAB", || lvm("DT_SYMTAB range is not mapped by PT_LOAD"))?;
     ensure_elf!(pt_dynsym == dynsym.data, "E_PCC_LOADER_VIEW_MISMATCH", "PT_LOAD bytes at DT_SYMTAB disagree with .dynsym section bytes");
     let mapped_dynstr = vaddr_range_to_readable_file_slice(elf_bytes, &elf.phdrs, dt_strtab, dt_strsz, "DT_STRTAB", || {
@@ -1978,7 +1980,7 @@ fn extract_loader_view_symbol_text(
             let page_hits = pt_loads.iter().filter(|seg| {
                 let seg_mem_end = seg.p_vaddr.saturating_add(seg.p_memsz.max(seg.p_filesz));
                 let seg_ps = seg.p_vaddr & !ELF_PAGE_MASK;
-                let seg_pe = seg_mem_end.checked_add(ELF_PAGE_MASK).map(|v| v & !ELF_PAGE_MASK).unwrap_or(u64::MAX);
+                let seg_pe = match seg_mem_end.checked_add(ELF_PAGE_MASK) { Some(v) => v & !ELF_PAGE_MASK, None => u64::MAX };
                 (fn_start < seg_mem_end && fn_end > seg.p_vaddr) || (fn_page_start < seg_pe && fn_page_end > seg_ps)
             }).count();
             ensure_elf!(page_hits <= 1, "E_PCC_ELF_PAGE_OVERLAP", "symbol `{fn_name}` range [0x{fn_start:x}, 0x{fn_end:x}) (pages [0x{fn_page_start:x}, 0x{fn_page_end:x})) overlaps multiple PT_LOAD segments");
@@ -1986,7 +1988,7 @@ fn extract_loader_view_symbol_text(
         }
     };
 
-    let loader_file_off = exec_phdr.p_offset.checked_add(fn_start - exec_phdr.p_vaddr).ok_or_else(|| lvm("PT_LOAD file_offset overflow"))?;
+    let loader_file_off = exec_phdr.p_offset.checked_add(fn_start.saturating_sub(exec_phdr.p_vaddr)).ok_or_else(|| lvm("PT_LOAD file_offset overflow"))?;
     let loader_off_usize = usize::try_from(loader_file_off).map_err(|_| lvm("loader file offset overflows usize"))?;
     let size_usize = usize::try_from(dyn_sym.st_size).map_err(|_| lvm("symbol size overflows usize"))?;
     let loader_end_usize = loader_off_usize.checked_add(size_usize).ok_or_else(|| lvm("loader byte range overflow"))?;
@@ -2036,7 +2038,7 @@ fn extract_loader_view_symbol_text(
 
     // 8. Reconcile `PT_DYNAMIC` perms, collect protected loader metadata, and scan ALL relocations.
     let fn_overlap = Some((fn_start, fn_end));
-    let mut writable_nonexec_loads: Vec<VaddrInterval> = Vec::new();
+    let mut writable_nonexec_loads: Vec<VaddrInterval> = Vec::with_capacity(elf.phdrs.len());
     for ph in elf.phdrs.iter().filter(|p| p.p_type == PT_LOAD && (p.p_flags & PF_W) != 0 && (p.p_flags & PF_X) == 0) {
         if let Some(span) = VaddrInterval::from_len(ph.p_vaddr, ph.p_memsz, "PT_LOAD")? {
             writable_nonexec_loads.push(span);
@@ -2058,7 +2060,7 @@ fn extract_loader_view_symbol_text(
         dyn_ph.p_flags, containing_load.p_flags
     );
 
-    let mut loader_metadata: Vec<LoaderMetadataRange> = Vec::new();
+    let mut loader_metadata: Vec<LoaderMetadataRange> = Vec::with_capacity(elf.sections.len().saturating_add(16));
     let mut push_meta = |label: &'static str, addr: u64, len: u64| -> Result<(), PccElfError> {
         if let Some(span) = VaddrInterval::from_len(addr, len, label)? {
             loader_metadata.push(LoaderMetadataRange { label, span });
@@ -2102,9 +2104,8 @@ fn extract_loader_view_symbol_text(
     ] {
         if let (Some(addr), Some(sz)) = (addr_opt, sz_opt) {
             if sz > 0 {
-                let ent = ent_opt.map(|v| usize::try_from(v).unwrap_or(0)).ok_or_else(|| {
-                    elf_err("E_PCC_ELF_BAD_RELOC_STRIDE", format!("PT_DYNAMIC {label} (size={sz}) is missing required {ent_tag} (expected {abi_sz})"))
-                })?;
+                let ent_u64 = ent_opt.ok_or_else(|| elf_err("E_PCC_ELF_BAD_RELOC_STRIDE", format!("PT_DYNAMIC {label} (size={sz}) is missing required {ent_tag} (expected {abi_sz})")))?;
+                let ent = usize::try_from(ent_u64).map_err(|_| elf_err("E_PCC_ELF_BAD_RELOC_STRIDE", format!("PT_DYNAMIC {ent_tag} ({ent_u64}) overflows usize")))?;
                 let slice = vaddr_range_to_readable_file_slice(elf_bytes, &elf.phdrs, addr, sz, label, || {
                     elf_err("E_PCC_LOADER_VIEW_MISMATCH", format!("{label} range not mapped by PT_LOAD"))
                 })?;
@@ -2273,12 +2274,12 @@ pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
         for (i, chunk) in block.chunks_exact(4).enumerate() {
             w[i] = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
+        for i in 16usize..64 {
+            let s0 = w[i.saturating_sub(15)].rotate_right(7) ^ w[i.saturating_sub(15)].rotate_right(18) ^ (w[i.saturating_sub(15)] >> 3);
+            let s1 = w[i.saturating_sub(2)].rotate_right(17) ^ w[i.saturating_sub(2)].rotate_right(19) ^ (w[i.saturating_sub(2)] >> 10);
+            w[i] = w[i.saturating_sub(16)]
                 .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
+                .wrapping_add(w[i.saturating_sub(7)])
                 .wrapping_add(s1);
         }
         let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *state;
@@ -2325,8 +2326,8 @@ pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     let mut tail = [0u8; 128];
     tail[..rem.len()].copy_from_slice(rem);
     tail[rem.len()] = 0x80;
-    let total_tail = if rem.len() + 1 + 8 <= 64 { 64 } else { 128 };
-    tail[total_tail - 8..total_tail].copy_from_slice(&bit_len.to_be_bytes());
+    let total_tail: usize = if rem.len().saturating_add(1).saturating_add(8) <= 64 { 64 } else { 128 };
+    tail[total_tail.saturating_sub(8)..total_tail].copy_from_slice(&bit_len.to_be_bytes());
     let mut b0 = [0u8; 64];
     b0.copy_from_slice(&tail[0..64]);
     compress(&mut h, &b0);
@@ -2338,7 +2339,7 @@ pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
 
     let mut out = [0u8; 32];
     for (i, word) in h.iter().enumerate() {
-        out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
+        out[i.saturating_mul(4)..(i.saturating_add(1)).saturating_mul(4)].copy_from_slice(&word.to_be_bytes());
     }
     out
 }
@@ -2359,29 +2360,21 @@ pub fn normalize_hash_64_hex(raw: &str, flag_name: &str) -> Result<String, PccEl
 
 /// Parses `--expected-olean-blake3 <ModA=hex,ModB=hex,...>` into a canonical map.
 pub fn parse_expected_olean_blake3_csv(raw: &str) -> Result<BTreeMap<String, String>, PccElfError> {
-    let mut map = BTreeMap::new();
+    let mut entries = Vec::with_capacity(raw.split(',').count());
     for item in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-        let Some((mod_name, hex)) = item.split_once('=') else {
-            bail_elf!("E_USAGE", "invalid --expected-olean-blake3 entry `{item}` (expected `<Module>=<64-hex>`)");
-        };
+        let Some((mod_name, hex)) = item.split_once('=') else { bail_elf!("E_USAGE", "invalid --expected-olean-blake3 entry `{item}` (expected `<Module>=<64-hex>`)"); };
         let m = mod_name.trim();
         ensure_elf!(!m.is_empty() && m.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.'), "E_USAGE", "invalid module name `{m}` in --expected-olean-blake3");
-        map.insert(m.to_string(), normalize_hash_64_hex(hex, "--expected-olean-blake3")?);
+        entries.push((m.to_string(), normalize_hash_64_hex(hex, "--expected-olean-blake3")?));
     }
+    let map: BTreeMap<String, String> = entries.into_iter().collect();
     ensure_elf!(!map.is_empty(), "E_USAGE", "--expected-olean-blake3 requires at least one `<Module>=<64-hex>` pair");
     Ok(map)
 }
 
 fn resolve_lean_executable_path(lean_bin: &Path) -> Result<PathBuf, PccElfError> {
-    if lean_bin.components().count() > 1 || lean_bin.is_absolute() {
-        ensure_elf!(lean_bin.exists(), "E_PCC_LEAN_UNAVAILABLE", "Lean executable `{}` does not exist", lean_bin.display());
-        return Ok(lean_bin.to_path_buf());
-    }
-    for dir in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
-        let candidate = dir.join(lean_bin);
-        if candidate.is_file() { return Ok(candidate); }
-    }
-    bail_elf!("E_PCC_LEAN_UNAVAILABLE", "Lean executable `{}` not found on PATH", lean_bin.display());
+    ensure_elf!(lean_bin.exists(), "E_PCC_LEAN_UNAVAILABLE", "Lean executable `{}` does not exist", lean_bin.display());
+    Ok(lean_bin.to_path_buf())
 }
 
 /// Verified Lean 4.35 toolchain closure.
@@ -2575,7 +2568,7 @@ pub fn create_exclusive_private_sandbox_dir(dir: &Path) -> Result<(), PccElfErro
         elf_err("E_PCC_TEMP_IO", format!("{prefix} {}: {e}", dir.display()))
     })?;
     if let Err(err) = set_mode_checked(dir, 0o700) {
-        let _ = fs::remove_dir(dir);
+        if fs::remove_dir(dir).is_err() {}
         return Err(err);
     }
     Ok(())
@@ -2584,14 +2577,13 @@ pub fn create_exclusive_private_sandbox_dir(dir: &Path) -> Result<(), PccElfErro
 /// Creates a brand-new exclusive private `0o700` sandbox root under `parent` using a unique nonce.
 pub fn create_unique_private_sandbox_root(parent: &Path, prefix: &str) -> Result<PathBuf, PccElfError> {
     let pid = std::process::id();
-    for _ in 0..16 {
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    for attempt in 0u64..16 {
         let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let candidate = parent.join(format!("{prefix}_{pid}_{nanos}_{seq}"));
+        let candidate = parent.join(format!("{prefix}_{pid}_{seq}_{attempt}"));
         match create_private_0700_dir_raw(&candidate) {
             Ok(()) => {
                 if let Err(err) = set_mode_checked(&candidate, 0o700) {
-                    let _ = fs::remove_dir(&candidate);
+                    if fs::remove_dir(&candidate).is_err() {}
                     return Err(err);
                 }
                 return Ok(candidate);

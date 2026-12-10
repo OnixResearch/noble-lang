@@ -35,7 +35,7 @@ pub struct NobleSsaArtifacts {
     pub num_buffers: usize,
     pub num_inputs: usize,
     /// Exact source-order parameter vector retained from the parsed AST (`R42-P1-D`).
-    #[serde(default)]
+    #[serde(default = "crate::serde_default_vec")]
     pub ordered_params: Vec<OrderedSsaParam>,
     /// Alpha-normalized canonical BLAKE3 digest: renaming `%a, %b, %tmp` -> `%x, %y, %z`
     /// produces the EXACT same digest so surface names never pollute `noble-codebase` hashes!
@@ -167,7 +167,7 @@ enum BlockKind {
 }
 
 fn tokenize_ssa(src: &str) -> Vec<String> {
-    let mut toks = Vec::new();
+    let mut toks = Vec::with_capacity(src.len().saturating_div(4).max(16));
     for line in src.lines() {
         let code = line.split("//").next().unwrap_or(line);
         let code = code.split('#').next().unwrap_or(code);
@@ -176,22 +176,22 @@ fn tokenize_ssa(src: &str) -> Vec<String> {
         while i < bytes.len() {
             let b = bytes[i];
             if b.is_ascii_whitespace() {
-                i += 1;
+                i = i.saturating_add(1);
                 continue;
             }
             if bytes[i..].starts_with(b"->") {
                 toks.push("->".into());
-                i += 2;
+                i = i.saturating_add(2);
                 continue;
             }
             if bytes[i..].starts_with(b"=>") {
                 toks.push("=>".into());
-                i += 2;
+                i = i.saturating_add(2);
                 continue;
             }
             if matches!(b, b'(' | b')' | b'{' | b'}' | b',' | b':' | b'=' | b';') {
                 toks.push((b as char).to_string());
-                i += 1;
+                i = i.saturating_add(1);
                 continue;
             }
             let start = i;
@@ -205,7 +205,7 @@ fn tokenize_ssa(src: &str) -> Vec<String> {
                 if bytes[i..].starts_with(b"->") || bytes[i..].starts_with(b"=>") {
                     break;
                 }
-                i += code[i..].chars().next().map_or(1, char::len_utf8);
+                i = i.saturating_add(code[i..].chars().next().map_or(1, char::len_utf8));
             }
             toks.push(code[start..i].to_string());
         }
@@ -230,7 +230,7 @@ impl<'a> Parser<'a> {
             .get(self.pos)
             .ok_or_else(|| "unexpected end of noble-ssa/0 input".to_string())?
             .clone();
-        self.pos += 1;
+        self.pos = self.pos.saturating_add(1);
         Ok(t)
     }
 
@@ -244,7 +244,7 @@ impl<'a> Parser<'a> {
 
     fn skip_semis(&mut self) {
         while self.peek() == Some(";") {
-            self.pos += 1;
+            self.pos = self.pos.saturating_add(1);
         }
     }
 
@@ -296,9 +296,9 @@ impl<'a> Parser<'a> {
             ));
         }
         self.expect("(")?;
-        let mut ordered_params = Vec::new();
-        let mut buf_params = Vec::new();
-        let mut scalar_params = Vec::new();
+        let mut ordered_params = Vec::with_capacity(8);
+        let mut buf_params = Vec::with_capacity(8);
+        let mut scalar_params = Vec::with_capacity(8);
         let mut seen_non_buf = false;
         while self.peek() != Some(")") {
             if self.peek() == Some("buf") || self.peek() == Some("buf.u8") {
@@ -362,7 +362,7 @@ impl<'a> Parser<'a> {
         block_kind: BlockKind,
     ) -> Result<(Vec<SsaStmt>, Option<Operand>), String> {
         self.expect("{")?;
-        let mut stmts = Vec::new();
+        let mut stmts = Vec::with_capacity(16);
         let mut yielded = None;
         let mut seen_ret = false;
         loop {
@@ -641,13 +641,16 @@ fn try_elaborate_to_ngraph(f: &SsaFunction) -> Option<String> {
     for _ in &f.scalar_params {
         lines.push("slot input i64".to_string());
     }
-    let mut ids: BTreeMap<String, usize> = BTreeMap::new();
-    let mut next_id = 0usize;
-    for (slot, (name, _)) in f.scalar_params.iter().enumerate() {
-        lines.push(format!("%{next_id} = input {slot}"));
-        ids.insert(name.clone(), next_id);
-        next_id += 1;
-    }
+    let mut ids: BTreeMap<String, usize> = f
+        .scalar_params
+        .iter()
+        .enumerate()
+        .map(|(slot, (name, _))| {
+            lines.push(format!("%{slot} = input {slot}"));
+            (name.clone(), slot)
+        })
+        .collect();
+    let mut next_id = f.scalar_params.len();
     let resolve = |op: &Operand,
                    ids: &BTreeMap<String, usize>,
                    lines: &mut Vec<String>,
@@ -657,7 +660,7 @@ fn try_elaborate_to_ngraph(f: &SsaFunction) -> Option<String> {
             Operand::Var(v) => ids.get(v).copied(),
             Operand::Int(c) => {
                 let id = *next_id;
-                *next_id += 1;
+                *next_id = (*next_id).saturating_add(1);
                 lines.push(format!("%{id} = const i64 {c}"));
                 Some(id)
             }
@@ -665,6 +668,7 @@ fn try_elaborate_to_ngraph(f: &SsaFunction) -> Option<String> {
         }
     };
     let mut ret_id = None;
+    let max_ids = f.scalar_params.len().saturating_add(f.stmts.len());
     for stmt in &f.stmts {
         match stmt {
             SsaStmt::Assign { dst, op, args } => {
@@ -677,8 +681,11 @@ fn try_elaborate_to_ngraph(f: &SsaFunction) -> Option<String> {
                 let a = resolve(lhs_op, &ids, &mut lines, &mut next_id)?;
                 let b = resolve(rhs_op, &ids, &mut lines, &mut next_id)?;
                 let id = next_id;
-                next_id += 1;
+                next_id = next_id.saturating_add(1);
                 lines.push(format!("%{id} = {op} %{a} %{b}"));
+                if ids.len() >= max_ids {
+                    return None;
+                }
                 ids.insert(dst.clone(), id);
             }
             SsaStmt::Ret(op) => {
@@ -704,10 +711,11 @@ struct SsaEmitter {
 
 impl SsaEmitter {
     fn new(buf_params: &[String]) -> Self {
-        let mut buf_map = BTreeMap::new();
-        for (i, b) in buf_params.iter().enumerate() {
-            buf_map.insert(b.clone(), i);
-        }
+        let buf_map: BTreeMap<String, usize> = buf_params
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.clone(), i))
+            .collect();
         Self {
             body: String::new(),
             next_tmp: 0,
@@ -722,13 +730,13 @@ impl SsaEmitter {
 
     fn fresh(&mut self, p: &str) -> String {
         let id = self.next_tmp;
-        self.next_tmp += 1;
+        self.next_tmp = self.next_tmp.saturating_add(1);
         format!("%{p}{id}")
     }
 
     fn fresh_lbl(&mut self, p: &str) -> String {
         let id = self.next_lbl;
-        self.next_lbl += 1;
+        self.next_lbl = self.next_lbl.saturating_add(1);
         format!("{p}_{id}")
     }
 
@@ -849,8 +857,7 @@ impl SsaEmitter {
                                 "i64.mul" => "mul",
                                 "i64.and" => "and",
                                 "i64.or" => "or",
-                                "i64.xor" => "xor",
-                                _ => unreachable!(),
+                                _ => "xor",
                             };
                             let a = self.expect_i64(lhs, env)?;
                             let b = self.expect_i64(rhs, env)?;
@@ -898,8 +905,7 @@ impl SsaEmitter {
                                 "f64.add" => "fadd",
                                 "f64.sub" => "fsub",
                                 "f64.mul" => "fmul",
-                                "f64.div" => "fdiv",
-                                _ => unreachable!(),
+                                _ => "fdiv",
                             };
                             let a = self.expect_f64(lhs, env)?;
                             let b = self.expect_f64(rhs, env)?;
@@ -970,7 +976,7 @@ impl SsaEmitter {
                         .buf_map
                         .get(buf)
                         .ok_or_else(|| format!("unknown buffer `{buf}`"))?;
-                    self.linear_ops_checked += 1;
+                    self.linear_ops_checked = self.linear_ops_checked.saturating_add(1);
                     let iv = self.expect_i64(idx, env)?;
                     let ptr = self.fresh("gep_");
                     let val = self.fresh("ld_");
@@ -998,7 +1004,7 @@ impl SsaEmitter {
                         .buf_map
                         .get(buf)
                         .ok_or_else(|| format!("unknown buffer `{buf}`"))?;
-                    self.linear_ops_checked += 1;
+                    self.linear_ops_checked = self.linear_ops_checked.saturating_add(1);
                     let iv = self.expect_i64(idx, env)?;
                     let ptr = self.fresh("gep_");
                     if *is_f64 {
@@ -1195,15 +1201,21 @@ pub fn lower_noble_ssa_to_native_llvm(ssa_source: &str) -> Result<NobleSsaArtifa
     let ngraph_elab = try_elaborate_to_ngraph(&func);
 
     let mut emitter = SsaEmitter::new(&func.buf_params);
-    let mut env = BTreeMap::new();
-    for (idx, (pname, ty)) in func.scalar_params.iter().enumerate() {
-        let val = match ty {
-            SsaTy::I64 => SsaVal::I64(format!("%in_{idx}")),
-            SsaTy::F64 => SsaVal::F64(format!("%in_{idx}")),
-            _ => unreachable!(),
-        };
-        env.insert(pname.clone(), val);
-    }
+    let mut env: BTreeMap<String, SsaVal> = func
+        .scalar_params
+        .iter()
+        .enumerate()
+        .map(|(idx, (pname, ty))| {
+            let val = match ty {
+                SsaTy::I64 => Ok(SsaVal::I64(format!("%in_{idx}"))),
+                SsaTy::F64 => Ok(SsaVal::F64(format!("%in_{idx}"))),
+                SsaTy::Sum | SsaTy::Pair => Err(format!(
+                    "noble-ssa/0 scalar param `{pname}` has unsupported non-scalar type {ty:?}"
+                )),
+            }?;
+            Ok((pname.clone(), val))
+        })
+        .collect::<Result<_, String>>()?;
 
     let ret_val = emitter
         .emit_stmts(&func.stmts, &mut env)?
@@ -1246,7 +1258,9 @@ pub fn lower_noble_ssa_to_native_llvm(ssa_source: &str) -> Result<NobleSsaArtifa
         let t = match ty {
             SsaTy::I64 => "i64",
             SsaTy::F64 => "double",
-            _ => unreachable!(),
+            SsaTy::Sum | SsaTy::Pair => {
+                return Err(format!("noble-ssa/0 scalar param {idx} has unsupported type {ty:?}"))
+            }
         };
         args.push(format!("{t} %in_{idx}"));
     }

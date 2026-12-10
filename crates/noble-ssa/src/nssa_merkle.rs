@@ -173,7 +173,7 @@ pub(crate) fn blake3_domain_raw(domain: &str, data: &[u8]) -> [u8; 32] {
 
 pub fn hex_encode(bytes: &[u8]) -> String {
     const LUT: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
+    let mut out = String::with_capacity((bytes.len()).saturating_mul(2));
     for &b in bytes {
         out.push(LUT[(b >> 4) as usize] as char);
         out.push(LUT[(b & 0x0F) as usize] as char);
@@ -188,14 +188,14 @@ pub fn compute_slice_map_instance_hash(
     elem_in: &str,
     elem_out: &str,
 ) -> String {
-    let mut buf = Vec::new();
+    let mut buf = Vec::with_capacity(64);
     buf.extend_from_slice(MAGIC_HEADER);
     buf.extend_from_slice(b"slice.map\0");
-    buf.extend_from_slice((callee_merkle_hash.len() as u32).to_le_bytes().as_slice());
+    push_usize_as_u32_clamped(&mut buf, callee_merkle_hash.len());
     buf.extend_from_slice(callee_merkle_hash.as_bytes());
-    buf.extend_from_slice((elem_in.len() as u32).to_le_bytes().as_slice());
+    push_usize_as_u32_clamped(&mut buf, elem_in.len());
     buf.extend_from_slice(elem_in.as_bytes());
-    buf.extend_from_slice((elem_out.len() as u32).to_le_bytes().as_slice());
+    push_usize_as_u32_clamped(&mut buf, elem_out.len());
     buf.extend_from_slice(elem_out.as_bytes());
     hex_encode(&blake3_domain_raw(SLICE_MAP_DOMAIN, &buf))
 }
@@ -208,13 +208,30 @@ fn push_u32(out: &mut Vec<u8>, v: u32) {
     out.extend_from_slice(&v.to_le_bytes());
 }
 
+fn push_usize_as_u32_clamped(out: &mut Vec<u8>, v: usize) {
+    let val = match u32::try_from(v) {
+        Ok(x) => x,
+        Err(_) => u32::MAX,
+    };
+    push_u32(out, val);
+}
+
+fn try_usize_u32(v: usize, label: &str) -> Result<u32, String> {
+    u32::try_from(v).map_err(|_| format!("E_MERKLE_LEN_OVERFLOW: {label} ({v}) exceeds u32"))
+}
+
+fn try_usize_u16(v: usize, label: &str) -> Result<u16, String> {
+    u16::try_from(v).map_err(|_| format!("E_MERKLE_LEN_OVERFLOW: {label} ({v}) exceeds u16"))
+}
+
 fn push_i64(out: &mut Vec<u8>, v: i64) {
     out.extend_from_slice(&v.to_le_bytes());
 }
 
-fn push_str_u16(out: &mut Vec<u8>, s: &str) {
-    push_u16(out, s.len() as u16);
+fn push_str_u16(out: &mut Vec<u8>, s: &str) -> Result<(), String> {
+    push_u16(out, try_usize_u16(s.len(), "string")?);
     out.extend_from_slice(s.as_bytes());
+    Ok(())
 }
 
 fn encode_buf_kind(out: &mut Vec<u8>, kind: BufKind) {
@@ -319,7 +336,7 @@ fn encode_struct_canonical(
             bytes.extend_from_slice(&salt_hash);
         }
     }
-    push_u32(&mut bytes, s.fields.len() as u32);
+    push_u32(&mut bytes, try_usize_u32(s.fields.len(), "struct fields")?);
     // Strict structural encoding: field types and order ONLY (field names excluded!).
     for (_, fty) in &s.fields {
         encode_ty(&mut bytes, fty, type_hashes_raw)?;
@@ -331,7 +348,7 @@ fn encode_enum_canonical(
     e: &EnumDef,
     type_hashes_raw: &BTreeMap<String, [u8; 32]>,
 ) -> Result<Vec<u8>, String> {
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity(e.variants.len().saturating_mul(12).saturating_add(48));
     bytes.extend_from_slice(MAGIC_HEADER);
     bytes.push(TAG_NODE_ENUM);
     match &e.nominal_salt {
@@ -342,7 +359,7 @@ fn encode_enum_canonical(
             bytes.extend_from_slice(&salt_hash);
         }
     }
-    push_u32(&mut bytes, e.variants.len() as u32);
+    push_u32(&mut bytes, try_usize_u32(e.variants.len(), "enum variants")?);
     // Strict structural encoding: discriminants & payload types ONLY (variant names excluded!).
     for v in &e.variants {
         push_i64(&mut bytes, v.tag);
@@ -367,7 +384,7 @@ fn compute_all_types(module: &NssaModule) -> Result<ComputedTypes, String> {
     let mut raw_map: BTreeMap<String, [u8; 32]> = BTreeMap::new();
     let mut hex_map: BTreeMap<String, String> = BTreeMap::new();
     let mut entry_map: BTreeMap<String, MerkleTypeEntry> = BTreeMap::new();
-    let total = module.structs.len() + module.enums.len();
+    let total = (module.structs.len()).saturating_add(module.enums.len());
 
     while entry_map.len() < total {
         let mut progressed = false;
@@ -379,8 +396,12 @@ fn compute_all_types(module: &NssaModule) -> Result<ComputedTypes, String> {
                 let bytes = encode_struct_canonical(s, &raw_map)?;
                 let raw = blake3_domain_raw(MERKLE_SCHEMA, &bytes);
                 let hex = hex_encode(&raw);
-                raw_map.insert(s.name.clone(), raw);
-                hex_map.insert(s.name.clone(), hex.clone());
+                if raw_map.len() < total {
+                    raw_map.insert(s.name.clone(), raw);
+                }
+                if hex_map.len() < total {
+                    hex_map.insert(s.name.clone(), hex.clone());
+                }
                 entry_map.insert(
                     s.name.clone(),
                     MerkleTypeEntry {
@@ -407,8 +428,12 @@ fn compute_all_types(module: &NssaModule) -> Result<ComputedTypes, String> {
                 let bytes = encode_enum_canonical(e, &raw_map)?;
                 let raw = blake3_domain_raw(MERKLE_SCHEMA, &bytes);
                 let hex = hex_encode(&raw);
-                raw_map.insert(e.name.clone(), raw);
-                hex_map.insert(e.name.clone(), hex.clone());
+                if raw_map.len() < total {
+                    raw_map.insert(e.name.clone(), raw);
+                }
+                if hex_map.len() < total {
+                    hex_map.insert(e.name.clone(), hex.clone());
+                }
                 entry_map.insert(
                     e.name.clone(),
                     MerkleTypeEntry {
@@ -514,7 +539,7 @@ fn tarjan_scc(adj: &[Vec<usize>]) -> Vec<Vec<usize>> {
     fn strongconnect(v: usize, adj: &[Vec<usize>], st: &mut TarjanState) {
         st.indices[v] = Some(st.index);
         st.lowlink[v] = st.index;
-        st.index += 1;
+        st.index = st.index.saturating_add(1);
         st.stack.push(v);
         st.on_stack[v] = true;
 
@@ -523,12 +548,14 @@ fn tarjan_scc(adj: &[Vec<usize>]) -> Vec<Vec<usize>> {
                 strongconnect(w, adj, st);
                 st.lowlink[v] = st.lowlink[v].min(st.lowlink[w]);
             } else if st.on_stack[w] {
-                st.lowlink[v] = st.lowlink[v].min(st.indices[w].unwrap_or(usize::MAX));
+                if let Some(idx_w) = st.indices[w] {
+                    st.lowlink[v] = st.lowlink[v].min(idx_w);
+                }
             }
         }
 
-        if st.lowlink[v] == st.indices[v].unwrap_or(usize::MAX) {
-            let mut comp = Vec::new();
+        if st.indices[v] == Some(st.lowlink[v]) {
+            let mut comp = Vec::with_capacity(st.stack.len());
             while let Some(w) = st.stack.pop() {
                 st.on_stack[w] = false;
                 comp.push(w);
@@ -582,7 +609,7 @@ struct AlphaEncoder<'a> {
 impl<'a> AlphaEncoder<'a> {
     fn define(&mut self, name: &str, var_map: &mut BTreeMap<String, u32>) -> u32 {
         let id = self.next_id;
-        self.next_id += 1;
+        self.next_id = self.next_id.saturating_add(1);
         var_map.insert(name.to_string(), id);
         id
     }
@@ -693,8 +720,8 @@ impl<'a> AlphaEncoder<'a> {
         let mut ty_map: BTreeMap<String, NssaTy> = BTreeMap::new();
 
         // Canonical signature encoding: buf param kinds, value param types, return type.
-        push_u32(&mut self.bytes, f.buf_params.len() as u32);
-        let mut params_ir = Vec::new();
+        push_u32(&mut self.bytes, try_usize_u32(f.buf_params.len(), "buf_params")?);
+        let mut params_ir = Vec::with_capacity(f.buf_params.len().saturating_add(f.value_params.len()));
         for (bname, bkind) in &f.buf_params {
             let id = self.define(bname, &mut var_map);
             encode_buf_kind(&mut self.bytes, *bkind);
@@ -704,11 +731,13 @@ impl<'a> AlphaEncoder<'a> {
             };
             params_ir.push(format!("{kstr} %{id}"));
         }
-        push_u32(&mut self.bytes, f.value_params.len() as u32);
+        push_u32(&mut self.bytes, try_usize_u32(f.value_params.len(), "value_params")?);
         for (pname, pty) in &f.value_params {
             let id = self.define(pname, &mut var_map);
             encode_ty(&mut self.bytes, pty, self.type_hashes_raw)?;
-            ty_map.insert(pname.clone(), pty.clone());
+            if ty_map.len() < f.value_params.len() {
+                ty_map.insert(pname.clone(), pty.clone());
+            }
             params_ir.push(format!(
                 "%{id}: {}",
                 fmt_ty_canonical(pty, self.type_hashes_hex)
@@ -734,14 +763,14 @@ impl<'a> AlphaEncoder<'a> {
         indent: usize,
     ) -> Result<(), String> {
         let pad = "  ".repeat(indent);
-        push_u32(&mut self.bytes, stmts.len() as u32);
+        push_u32(&mut self.bytes, try_usize_u32(stmts.len(), "stmts")?);
         for st in stmts {
             let line = st.loc.line;
             match &st.kind {
                 StmtKind::Assign { dst, op, args } => {
                     self.bytes.push(TAG_STMT_ASSIGN);
-                    push_str_u16(&mut self.bytes, op);
-                    push_u16(&mut self.bytes, args.len() as u16);
+                    push_str_u16(&mut self.bytes, op)?;
+                    push_u16(&mut self.bytes, try_usize_u16(args.len(), "assign args")?);
                     let mut args_ir = Vec::with_capacity(args.len());
                     for a in args {
                         args_ir.push(self.encode_operand(a, var_map, line)?);
@@ -774,7 +803,7 @@ impl<'a> AlphaEncoder<'a> {
                     let target_name = self.resolve_callee_name(callee, line)?;
                     self.bytes.push(TAG_STMT_CALL);
                     let callee_ir = self.encode_callee(&target_name, line)?;
-                    push_u16(&mut self.bytes, args.len() as u16);
+                    push_u16(&mut self.bytes, try_usize_u16(args.len(), "call args")?);
                     let mut args_ir = Vec::with_capacity(args.len());
                     for a in args {
                         args_ir.push(self.encode_operand(a, var_map, line)?);
@@ -815,7 +844,7 @@ impl<'a> AlphaEncoder<'a> {
                     }
                     self.bytes.push(TAG_STMT_STRUCT_NEW);
                     self.bytes.extend_from_slice(shash);
-                    push_u32(&mut self.bytes, sdef.fields.len() as u32);
+                    push_u32(&mut self.bytes, try_usize_u32(sdef.fields.len(), "struct_new fields")?);
                     let mut fields_ir = Vec::with_capacity(sdef.fields.len());
                     // Canonical field index order (independent of field names!).
                     for (idx, (fname, _)) in sdef.fields.iter().enumerate() {
@@ -865,7 +894,7 @@ impl<'a> AlphaEncoder<'a> {
                     self.bytes.push(TAG_STMT_STRUCT_GET);
                     push_u32(&mut self.bytes, src_id);
                     self.bytes.extend_from_slice(shash);
-                    push_u32(&mut self.bytes, fidx as u32);
+                    push_u32(&mut self.bytes, try_usize_u32(fidx, "struct_get field idx")?);
                     let dst_id = self.define(dst, var_map);
                     push_u32(&mut self.bytes, dst_id);
                     ty_map.insert(dst.clone(), fty.clone());
@@ -962,11 +991,11 @@ impl<'a> AlphaEncoder<'a> {
                     self.bytes.push(TAG_STMT_MATCH);
                     push_u32(&mut self.bytes, scr_id);
                     self.bytes.extend_from_slice(ehash);
-                    push_u32(&mut self.bytes, tagged_arms.len() as u32);
+                    push_u32(&mut self.bytes, try_usize_u32(tagged_arms.len(), "match arms")?);
 
                     let mut arm_yield_ty = None;
                     let mut arms_ir = String::new();
-                    let arm_pad = "  ".repeat(indent + 1);
+                    let arm_pad = "  ".repeat(indent.saturating_add(1));
                     for (tag, arm) in tagged_arms {
                         push_i64(&mut self.bytes, tag);
                         let mut a_vars = var_map.clone();
@@ -985,7 +1014,7 @@ impl<'a> AlphaEncoder<'a> {
                             }
                         };
                         let saved_ir = std::mem::take(&mut self.ir);
-                        self.encode_block(&arm.body, &mut a_vars, &mut a_tys, indent + 2)?;
+                        self.encode_block(&arm.body, &mut a_vars, &mut a_tys, indent.saturating_add(2))?;
                         let y_ir = self.encode_operand(&arm.yield_op, &a_vars, arm.loc.line)?;
                         if arm_yield_ty.is_none() {
                             arm_yield_ty = self.infer_operand_ty(&arm.yield_op, &a_tys);
@@ -993,7 +1022,7 @@ impl<'a> AlphaEncoder<'a> {
                         let arm_body_ir = std::mem::replace(&mut self.ir, saved_ir);
                         arms_ir.push_str(&format!(
                             "{arm_pad}tag{tag}{bind_ir} => {{\n{arm_body_ir}{}  yield {y_ir}\n{arm_pad}}}\n",
-                            "  ".repeat(indent + 1)
+                            "  ".repeat(indent.saturating_add(1))
                         ));
                     }
                     let dst_id = self.define(dst, var_map);
@@ -1215,7 +1244,7 @@ impl<'a> AlphaEncoder<'a> {
                     let mut t_vars = var_map.clone();
                     let mut t_tys = ty_map.clone();
                     let saved_ir = std::mem::take(&mut self.ir);
-                    self.encode_block(then_body, &mut t_vars, &mut t_tys, indent + 1)?;
+                    self.encode_block(then_body, &mut t_vars, &mut t_tys, indent.saturating_add(1))?;
                     let ty_ir = self.encode_operand(then_yield, &t_vars, line)?;
                     let yield_ty = self.infer_operand_ty(then_yield, &t_tys);
                     let then_ir = std::mem::replace(&mut self.ir, saved_ir);
@@ -1223,7 +1252,7 @@ impl<'a> AlphaEncoder<'a> {
                     let mut e_vars = var_map.clone();
                     let mut e_tys = ty_map.clone();
                     let saved_ir2 = std::mem::take(&mut self.ir);
-                    self.encode_block(else_body, &mut e_vars, &mut e_tys, indent + 1)?;
+                    self.encode_block(else_body, &mut e_vars, &mut e_tys, indent.saturating_add(1))?;
                     let ey_ir = self.encode_operand(else_yield, &e_vars, line)?;
                     let else_ir = std::mem::replace(&mut self.ir, saved_ir2);
 
@@ -1232,7 +1261,7 @@ impl<'a> AlphaEncoder<'a> {
                     if let Some(t) = yield_ty {
                         ty_map.insert(dst.clone(), t);
                     }
-                    let inner_pad = "  ".repeat(indent + 1);
+                    let inner_pad = "  ".repeat(indent.saturating_add(1));
                     self.ir.push_str(&format!(
                         "{pad}%{dst_id} = if {cond_ir} {{\n{then_ir}{inner_pad}yield {ty_ir}\n{pad}}} else {{\n{else_ir}{inner_pad}yield {ey_ir}\n{pad}}}\n"
                     ));
@@ -1257,7 +1286,7 @@ impl<'a> AlphaEncoder<'a> {
                     l_tys.insert(inl_var.clone(), NssaTy::I64);
                     push_u32(&mut self.bytes, l_id);
                     let saved_ir = std::mem::take(&mut self.ir);
-                    self.encode_block(inl_body, &mut l_vars, &mut l_tys, indent + 2)?;
+                    self.encode_block(inl_body, &mut l_vars, &mut l_tys, indent.saturating_add(2))?;
                     let ly_ir = self.encode_operand(inl_yield, &l_vars, line)?;
                     let yield_ty = self.infer_operand_ty(inl_yield, &l_tys);
                     let inl_ir = std::mem::replace(&mut self.ir, saved_ir);
@@ -1268,7 +1297,7 @@ impl<'a> AlphaEncoder<'a> {
                     r_tys.insert(inr_var.clone(), NssaTy::I64);
                     push_u32(&mut self.bytes, r_id);
                     let saved_ir2 = std::mem::take(&mut self.ir);
-                    self.encode_block(inr_body, &mut r_vars, &mut r_tys, indent + 2)?;
+                    self.encode_block(inr_body, &mut r_vars, &mut r_tys, indent.saturating_add(2))?;
                     let ry_ir = self.encode_operand(inr_yield, &r_vars, line)?;
                     let inr_ir = std::mem::replace(&mut self.ir, saved_ir2);
 
@@ -1277,8 +1306,8 @@ impl<'a> AlphaEncoder<'a> {
                     if let Some(t) = yield_ty {
                         ty_map.insert(dst.clone(), t);
                     }
-                    let arm_pad = "  ".repeat(indent + 1);
-                    let body_pad = "  ".repeat(indent + 2);
+                    let arm_pad = "  ".repeat(indent.saturating_add(1));
+                    let body_pad = "  ".repeat(indent.saturating_add(2));
                     self.ir.push_str(&format!(
                         "{pad}%{dst_id} = case %{scr_id} {{\n{arm_pad}inl(%{l_id}) => {{\n{inl_ir}{body_pad}yield {ly_ir}\n{arm_pad}}}\n{arm_pad}inr(%{r_id}) => {{\n{inr_ir}{body_pad}yield {ry_ir}\n{arm_pad}}}\n{pad}}}\n"
                     ));
@@ -1318,7 +1347,7 @@ impl<'a> AlphaEncoder<'a> {
                         }
                     };
                     let saved_ir = std::mem::take(&mut self.ir);
-                    self.encode_block(body, &mut b_vars, &mut b_tys, indent + 1)?;
+                    self.encode_block(body, &mut b_vars, &mut b_tys, indent.saturating_add(1))?;
                     let body_ir = std::mem::replace(&mut self.ir, saved_ir);
 
                     let yield_ir = match acc_yield {
@@ -1329,7 +1358,7 @@ impl<'a> AlphaEncoder<'a> {
                         Some(yop) => {
                             self.bytes.push(0x01);
                             let y = self.encode_operand(yop, &b_vars, line)?;
-                            format!("{}yield {y}\n", "  ".repeat(indent + 1))
+                            format!("{}yield {y}\n", "  ".repeat(indent.saturating_add(1)))
                         }
                     };
                     let lhs_ir = match dst {
@@ -1363,12 +1392,18 @@ impl<'a> AlphaEncoder<'a> {
 }
 
 fn encode_scc_unit(member_bytes: &[Vec<u8>]) -> Vec<u8> {
-    let mut scc_bytes = Vec::new();
+    let mut scc_bytes = Vec::with_capacity(
+        member_bytes
+            .iter()
+            .map(|mb| mb.len().saturating_add(4))
+            .sum::<usize>()
+            .saturating_add(32),
+    );
     scc_bytes.extend_from_slice(MAGIC_HEADER);
     scc_bytes.push(TAG_NODE_SCC);
-    push_u32(&mut scc_bytes, member_bytes.len() as u32);
+    push_usize_as_u32_clamped(&mut scc_bytes, member_bytes.len());
     for mb in member_bytes {
-        push_u32(&mut scc_bytes, mb.len() as u32);
+        push_usize_as_u32_clamped(&mut scc_bytes, mb.len());
         scc_bytes.extend_from_slice(mb);
     }
     scc_bytes
@@ -1381,14 +1416,14 @@ fn generate_permutations(items: &[usize], out: &mut Vec<Vec<usize>>) {
             out.push(arr.clone());
             return;
         }
-        heap_perm(k - 1, arr, out);
-        for i in 0..(k - 1) {
+        heap_perm(k.saturating_sub(1), arr, out);
+        for i in 0..k.saturating_sub(1) {
             if k.is_multiple_of(2) {
-                arr.swap(i, k - 1);
+                arr.swap(i, k.saturating_sub(1));
             } else {
-                arr.swap(0, k - 1);
+                arr.swap(0, k.saturating_sub(1));
             }
-            heap_perm(k - 1, arr, out);
+            heap_perm(k.saturating_sub(1), arr, out);
         }
     }
     if !cur.is_empty() {
@@ -1403,19 +1438,27 @@ fn generate_permutations(items: &[usize], out: &mut Vec<Vec<usize>>) {
 pub(crate) fn hash_parsed_module(module: &NssaModule) -> Result<MerkleModuleReport, String> {
     let computed_types = compute_all_types(module)?;
 
-    let mut fn_defs: BTreeMap<String, &FnDef> = BTreeMap::new();
-    let mut fn_ret_tys: BTreeMap<String, NssaTy> = BTreeMap::new();
-    let mut fn_decl_idx: BTreeMap<String, usize> = BTreeMap::new();
-    for (idx, f) in module.functions.iter().enumerate() {
-        fn_defs.insert(f.name.clone(), f);
-        fn_ret_tys.insert(f.name.clone(), f.ret_ty.clone());
-        fn_decl_idx.insert(f.name.clone(), idx);
-    }
+    let fn_defs: BTreeMap<String, &FnDef> = module
+        .functions
+        .iter()
+        .map(|f| (f.name.clone(), f))
+        .collect();
+    let fn_ret_tys: BTreeMap<String, NssaTy> = module
+        .functions
+        .iter()
+        .map(|f| (f.name.clone(), f.ret_ty.clone()))
+        .collect();
+    let fn_decl_idx: BTreeMap<String, usize> = module
+        .functions
+        .iter()
+        .enumerate()
+        .map(|(idx, f)| (f.name.clone(), idx))
+        .collect();
 
     let mut resolved_fn_raw: BTreeMap<String, [u8; 32]> = BTreeMap::new();
     let mut resolved_fn_hex: BTreeMap<String, String> = BTreeMap::new();
     let mut fn_entries_map: BTreeMap<String, MerkleFnEntry> = BTreeMap::new();
-    let mut scc_entries: Vec<MerkleSccEntry> = Vec::new();
+    let mut scc_entries: Vec<MerkleSccEntry> = Vec::with_capacity(module.functions.len());
     let mut hash_prefix_map: BTreeMap<String, String> = BTreeMap::new();
 
     while resolved_fn_raw.len() < module.functions.len() {
@@ -1430,7 +1473,7 @@ pub(crate) fn hash_parsed_module(module: &NssaModule) -> Result<MerkleModuleRepo
             let mut raw_callees = Vec::new();
             collect_callees_in_stmts(&f.stmts, &mut raw_callees);
             let mut has_unresolved_hash = false;
-            let mut edges = Vec::new();
+            let mut edges = Vec::with_capacity(raw_callees.len());
             for (c, line) in raw_callees {
                 if let Some(hex_raw) = c.strip_prefix('#') {
                     let hex = hex_raw.to_ascii_lowercase();
@@ -1457,7 +1500,11 @@ pub(crate) fn hash_parsed_module(module: &NssaModule) -> Result<MerkleModuleRepo
                         }
                         1 => {
                             let target = matches[0].0.clone();
-                            hash_prefix_map.insert(format!("#{hex}"), target.clone());
+                            let key = format!("#{hex}");
+                            let max_prefix_entries = module.functions.len().saturating_mul(64).max(64);
+                            if hash_prefix_map.len() < max_prefix_entries {
+                                hash_prefix_map.insert(key, target.clone());
+                            }
                             edges.push(target);
                         }
                         _ => {
@@ -1479,13 +1526,15 @@ pub(crate) fn hash_parsed_module(module: &NssaModule) -> Result<MerkleModuleRepo
             }
             if !has_unresolved_hash {
                 ready_set.insert(f.name.clone());
-                fn_callees.insert(f.name.clone(), edges);
+                if fn_callees.len() < module.functions.len() {
+                    fn_callees.insert(f.name.clone(), edges);
+                }
             }
         }
 
         // Prune any function that calls (by name) an unhashed function not in `ready_set`.
         loop {
-            let mut to_remove = Vec::new();
+            let mut to_remove = Vec::with_capacity(ready_set.len());
             for name in &ready_set {
                 if let Some(edges) = fn_callees.get(name) {
                     for e in edges {
@@ -1585,8 +1634,8 @@ pub(crate) fn hash_parsed_module(module: &NssaModule) -> Result<MerkleModuleRepo
                         let scc_idx_map: BTreeMap<String, u32> = cand
                             .iter()
                             .enumerate()
-                            .map(|(i, n)| (n.clone(), i as u32))
-                            .collect();
+                            .map(|(i, n)| Ok((n.clone(), try_usize_u32(i, "scc idx")?)))
+                            .collect::<Result<_, String>>()?;
                         let mut mbytes = Vec::with_capacity(cand.len());
                         for mname in &cand {
                             let f = fn_defs[mname];
@@ -1625,8 +1674,8 @@ pub(crate) fn hash_parsed_module(module: &NssaModule) -> Result<MerkleModuleRepo
             let scc_idx_map: BTreeMap<String, u32> = ordered_names
                 .iter()
                 .enumerate()
-                .map(|(i, n)| (n.clone(), i as u32))
-                .collect();
+                .map(|(i, n)| Ok((n.clone(), try_usize_u32(i, "scc idx")?)))
+                .collect::<Result<_, String>>()?;
 
             let mut member_bytes_list: Vec<Vec<u8>> = Vec::with_capacity(ordered_names.len());
             let mut member_irs: Vec<String> = Vec::with_capacity(ordered_names.len());
@@ -1677,25 +1726,31 @@ pub(crate) fn hash_parsed_module(module: &NssaModule) -> Result<MerkleModuleRepo
                 } else {
                     let mut payload = Vec::with_capacity(36);
                     payload.extend_from_slice(&scc_hash_raw);
-                    push_u32(&mut payload, member_idx as u32);
+                    push_u32(&mut payload, try_usize_u32(member_idx, "scc member idx")?);
                     let raw = blake3_domain_raw(SCC_MEMBER_DOMAIN, &payload);
                     (raw, hex_encode(&member_bytes_list[member_idx]))
                 };
                 let fn_hash_hex = hex_encode(&fn_hash_raw);
-                resolved_fn_raw.insert(mname.clone(), fn_hash_raw);
-                resolved_fn_hex.insert(mname.clone(), fn_hash_hex.clone());
-                fn_entries_map.insert(
-                    mname.clone(),
-                    MerkleFnEntry {
-                        name: mname.clone(),
-                        merkle_hash: fn_hash_hex,
-                        scc_hash: scc_hash_hex.clone(),
-                        member_idx,
-                        canonical_bytes_hex: fn_bytes_hex,
-                        alpha_normalized_ir: member_irs[member_idx].clone(),
-                        slice_map_instances: member_smaps[member_idx].clone(),
-                    },
-                );
+                if resolved_fn_raw.len() < module.functions.len() {
+                    resolved_fn_raw.insert(mname.clone(), fn_hash_raw);
+                }
+                if resolved_fn_hex.len() < module.functions.len() {
+                    resolved_fn_hex.insert(mname.clone(), fn_hash_hex.clone());
+                }
+                if fn_entries_map.len() < module.functions.len() {
+                    fn_entries_map.insert(
+                        mname.clone(),
+                        MerkleFnEntry {
+                            name: mname.clone(),
+                            merkle_hash: fn_hash_hex,
+                            scc_hash: scc_hash_hex.clone(),
+                            member_idx,
+                            canonical_bytes_hex: fn_bytes_hex,
+                            alpha_normalized_ir: member_irs[member_idx].clone(),
+                            slice_map_instances: member_smaps[member_idx].clone(),
+                        },
+                    );
+                }
             }
 
             scc_entries.push(MerkleSccEntry {
@@ -1717,7 +1772,7 @@ pub(crate) fn hash_parsed_module(module: &NssaModule) -> Result<MerkleModuleRepo
     }
 
     // Build metadata side table (completely excluded from canonical bytes!).
-    let mut type_meta = Vec::with_capacity(module.structs.len() + module.enums.len());
+    let mut type_meta = Vec::with_capacity((module.structs.len()).saturating_add(module.enums.len()));
     for s in &module.structs {
         type_meta.push(MerkleTypeMeta {
             name: s.name.clone(),

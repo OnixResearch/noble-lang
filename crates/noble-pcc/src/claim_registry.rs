@@ -151,11 +151,11 @@ impl ClaimRegistry {
         };
         for entry in self.records.values() {
             match entry.record.kind {
-                ClaimKind::ModelTheorem => counts.model_theorem += 1,
-                ClaimKind::SourceProperty => counts.source_property += 1,
-                ClaimKind::ByteRefinement => counts.byte_refinement += 1,
-                ClaimKind::ImageComposition => counts.image_composition += 1,
-                ClaimKind::ObservedRun => counts.observed_run += 1,
+                ClaimKind::ModelTheorem => counts.model_theorem = counts.model_theorem.saturating_add(1),
+                ClaimKind::SourceProperty => counts.source_property = counts.source_property.saturating_add(1),
+                ClaimKind::ByteRefinement => counts.byte_refinement = counts.byte_refinement.saturating_add(1),
+                ClaimKind::ImageComposition => counts.image_composition = counts.image_composition.saturating_add(1),
+                ClaimKind::ObservedRun => counts.observed_run = counts.observed_run.saturating_add(1),
             }
         }
         counts

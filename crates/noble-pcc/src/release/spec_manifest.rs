@@ -559,10 +559,7 @@ pub fn verify_spec_profile_manifest(
         }
     })?;
 
-    let mut catalog: BTreeMap<[u8; 32], SwImportId> = BTreeMap::new();
-    for &id in resolved_sw_imports {
-        catalog.insert(*id.as_bytes(), id);
-    }
+    let catalog: BTreeMap<[u8; 32], SwImportId> = resolved_sw_imports.iter().map(|&id| (*id.as_bytes(), id)).collect();
     let mut verified_imports: Vec<SwImportId> = Vec::with_capacity(import_raw_list.len());
     for raw in &import_raw_list {
         let Some(&resolved) = catalog.get(raw) else {
@@ -837,13 +834,13 @@ fn validate_expr(expr: &ObligationExprSexp, depth: usize) -> Result<(), SexpErro
                 ));
             }
             for arg in args {
-                validate_expr(arg, depth + 1)?;
+                validate_expr(arg, depth.saturating_add(1))?;
             }
             Ok(())
         }
         ObligationExprSexp::Eq { lhs, rhs } | ObligationExprSexp::Le { lhs, rhs } => {
-            validate_expr(lhs, depth + 1)?;
-            validate_expr(rhs, depth + 1)
+            validate_expr(lhs, depth.saturating_add(1))?;
+            validate_expr(rhs, depth.saturating_add(1))
         }
         ObligationExprSexp::And(items) => {
             if items.is_empty() {
@@ -859,7 +856,7 @@ fn validate_expr(expr: &ObligationExprSexp, depth: usize) -> Result<(), SexpErro
                 ));
             }
             for item in items {
-                validate_expr(item, depth + 1)?;
+                validate_expr(item, depth.saturating_add(1))?;
             }
             Ok(())
         }
@@ -1318,12 +1315,12 @@ fn tokenize_sexp(input: &str) -> Result<Vec<SexpToken>, SexpError> {
     while i < bytes.len() {
         let b = bytes[i];
         if b.is_ascii_whitespace() {
-            i += 1;
+            i = i.saturating_add(1);
             continue;
         }
         if b == b';' {
             while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
+                i = i.saturating_add(1);
             }
             continue;
         }
@@ -1336,21 +1333,21 @@ fn tokenize_sexp(input: &str) -> Result<Vec<SexpToken>, SexpError> {
         match b {
             b'(' => {
                 tokens.push(SexpToken::LParen);
-                i += 1;
+                i = i.saturating_add(1);
             }
             b')' => {
                 tokens.push(SexpToken::RParen);
-                i += 1;
+                i = i.saturating_add(1);
             }
             b'"' => {
-                i += 1;
+                i = i.saturating_add(1);
                 let mut out = String::new();
                 let mut closed = false;
                 while i < bytes.len() {
                     let ch = input[i..].chars().next().ok_or_else(|| {
                         SexpError::new(E_SEXP_UNTERMINATED_STRING, "unterminated S-expr string")
                     })?;
-                    i += ch.len_utf8();
+                    i = i.saturating_add(ch.len_utf8());
                     if ch == '"' {
                         closed = true;
                         break;
@@ -1362,7 +1359,7 @@ fn tokenize_sexp(input: &str) -> Result<Vec<SexpToken>, SexpError> {
                                 "unterminated escape in S-expr string",
                             )
                         })?;
-                        i += esc.len_utf8();
+                        i = i.saturating_add(esc.len_utf8());
                         match esc {
                             '\\' => out.push('\\'),
                             '"' => out.push('"'),
@@ -1398,8 +1395,8 @@ fn tokenize_sexp(input: &str) -> Result<Vec<SexpToken>, SexpError> {
                     && !bytes[i].is_ascii_whitespace()
                     && !matches!(bytes[i], b'(' | b')' | b';' | b'"')
                 {
-                    i += 1;
-                    if i - start > MAX_SEXP_TOKEN_LEN {
+                    i = i.saturating_add(1);
+                    if i.saturating_sub(start) > MAX_SEXP_TOKEN_LEN {
                         return Err(SexpError::new(
                             E_SEXP_LIMIT_EXCEEDED,
                             format!("S-expr integer token length exceeded MAX_SEXP_TOKEN_LEN ({MAX_SEXP_TOKEN_LEN})"),
@@ -1433,8 +1430,8 @@ fn tokenize_sexp(input: &str) -> Result<Vec<SexpToken>, SexpError> {
                     && !bytes[i].is_ascii_whitespace()
                     && !matches!(bytes[i], b'(' | b')' | b';' | b'"')
                 {
-                    i += 1;
-                    if i - start > MAX_SEXP_TOKEN_LEN {
+                    i = i.saturating_add(1);
+                    if i.saturating_sub(start) > MAX_SEXP_TOKEN_LEN {
                         return Err(SexpError::new(
                             E_SEXP_LIMIT_EXCEEDED,
                             format!("S-expr symbol token length exceeded MAX_SEXP_TOKEN_LEN ({MAX_SEXP_TOKEN_LEN})"),
@@ -1478,10 +1475,10 @@ impl<'a> SexpCursor<'a> {
         let tok = self.tokens.get(self.pos).ok_or_else(|| {
             SexpError::new(E_SEXP_UNEXPECTED_EOF, "unexpected end of S-expr input")
         })?;
-        self.pos += 1;
+        self.pos = self.pos.saturating_add(1);
         match tok {
             SexpToken::LParen => {
-                let mut items = Vec::new();
+                let mut items = Vec::with_capacity(self.tokens.len().saturating_sub(self.pos).min(16));
                 loop {
                     let next = self.tokens.get(self.pos).ok_or_else(|| {
                         SexpError::new(
@@ -1490,10 +1487,10 @@ impl<'a> SexpCursor<'a> {
                         )
                     })?;
                     if matches!(next, SexpToken::RParen) {
-                        self.pos += 1;
+                        self.pos = self.pos.saturating_add(1);
                         return Ok(SexpNode::List(items));
                     }
-                    items.push(self.parse_node(depth + 1)?);
+                    items.push(self.parse_node(depth.saturating_add(1))?);
                 }
             }
             SexpToken::RParen => Err(SexpError::new(
@@ -1510,24 +1507,15 @@ impl<'a> SexpCursor<'a> {
 fn expect_list<'a>(node: &'a SexpNode, ctx: &str) -> Result<&'a [SexpNode], SexpError> {
     match node {
         SexpNode::List(items) if !items.is_empty() => Ok(items),
-        SexpNode::List(_) => Err(SexpError::new(
-            E_SEXP_INVALID_ARITY,
-            format!("empty S-expr list where `{ctx}` form was expected"),
-        )),
-        _ => Err(SexpError::new(
-            E_SEXP_INVALID_ARITY,
-            format!("expected S-expr list for `{ctx}`"),
-        )),
+        SexpNode::List(_) => Err(SexpError::new(E_SEXP_INVALID_ARITY, format!("empty S-expr list where `{ctx}` form was expected"))),
+        SexpNode::Sym(_) | SexpNode::Str(_) | SexpNode::Int(_) => Err(SexpError::new(E_SEXP_INVALID_ARITY, format!("expected S-expr list for `{ctx}`"))),
     }
 }
 
 fn expect_head<'a>(items: &'a [SexpNode], ctx: &str) -> Result<&'a str, SexpError> {
     match items.first() {
         Some(SexpNode::Sym(head)) => Ok(head.as_str()),
-        _ => Err(SexpError::new(
-            E_SEXP_UNKNOWN_HEAD,
-            format!("expected symbol head in `{ctx}` form"),
-        )),
+        Some(SexpNode::List(_) | SexpNode::Str(_) | SexpNode::Int(_)) | None => Err(SexpError::new(E_SEXP_UNKNOWN_HEAD, format!("expected symbol head in `{ctx}` form"))),
     }
 }
 
@@ -1544,12 +1532,12 @@ fn expect_exact_form<'a>(
             format!("expected S-expr head `{expected_head}`, got `{head}`"),
         ));
     }
-    if items.len() != expected_args + 1 {
+    if items.len() != expected_args.saturating_add(1) {
         return Err(SexpError::new(
             E_SEXP_INVALID_ARITY,
             format!(
                 "S-expr `{expected_head}` expects {expected_args} argument(s), got {}",
-                items.len() - 1
+                (items.len()).saturating_sub(1)
             ),
         ));
     }
@@ -1559,10 +1547,7 @@ fn expect_exact_form<'a>(
 fn expect_u64(node: &SexpNode, ctx: &str) -> Result<u64, SexpError> {
     match node {
         SexpNode::Int(n) => Ok(*n),
-        _ => Err(SexpError::new(
-            E_SEXP_INVALID_INTEGER,
-            format!("expected unsigned integer for `{ctx}`"),
-        )),
+        SexpNode::List(_) | SexpNode::Sym(_) | SexpNode::Str(_) => Err(SexpError::new(E_SEXP_INVALID_INTEGER, format!("expected unsigned integer for `{ctx}`"))),
     }
 }
 
@@ -1570,10 +1555,7 @@ fn expect_bool(node: &SexpNode, ctx: &str) -> Result<bool, SexpError> {
     match node {
         SexpNode::Sym(s) if s == "true" => Ok(true),
         SexpNode::Sym(s) if s == "false" => Ok(false),
-        _ => Err(SexpError::new(
-            E_SEXP_INVALID_BOOL,
-            format!("expected `true` or `false` for `{ctx}`"),
-        )),
+        SexpNode::Sym(_) | SexpNode::List(_) | SexpNode::Str(_) | SexpNode::Int(_) => Err(SexpError::new(E_SEXP_INVALID_BOOL, format!("expected `true` or `false` for `{ctx}`"))),
     }
 }
 
@@ -1660,10 +1642,10 @@ fn decode_expr_node(node: &SexpNode, depth: usize) -> Result<ObligationExprSexp,
                     "`app` expects a head symbol followed by 0 or more args",
                 ));
             }
-            if items.len() - 2 > MAX_SEXP_APP_ARGS {
+            if (items.len()).saturating_sub(2) > MAX_SEXP_APP_ARGS {
                 return Err(SexpError::new(
                     E_SEXP_LIMIT_EXCEEDED,
-                    format!("`app` arg count {} exceeds MAX_SEXP_APP_ARGS ({MAX_SEXP_APP_ARGS})", items.len() - 2),
+                    format!("`app` arg count {} exceeds MAX_SEXP_APP_ARGS ({MAX_SEXP_APP_ARGS})", (items.len()).saturating_sub(2)),
                 ));
             }
             let SexpNode::Sym(app_head) = &items[1] else {
@@ -1672,9 +1654,9 @@ fn decode_expr_node(node: &SexpNode, depth: usize) -> Result<ObligationExprSexp,
                     "`app` head must be a valid symbol",
                 ));
             };
-            let mut args = Vec::with_capacity(items.len() - 2);
+            let mut args = Vec::with_capacity((items.len()).saturating_sub(2));
             for arg_node in &items[2..] {
-                args.push(decode_expr_node(arg_node, depth + 1)?);
+                args.push(decode_expr_node(arg_node, depth.saturating_add(1))?);
             }
             Ok(ObligationExprSexp::App {
                 head: app_head.clone(),
@@ -1689,8 +1671,8 @@ fn decode_expr_node(node: &SexpNode, depth: usize) -> Result<ObligationExprSexp,
                 ));
             }
             Ok(ObligationExprSexp::Eq {
-                lhs: Box::new(decode_expr_node(&items[1], depth + 1)?),
-                rhs: Box::new(decode_expr_node(&items[2], depth + 1)?),
+                lhs: Box::new(decode_expr_node(&items[1], depth.saturating_add(1))?),
+                rhs: Box::new(decode_expr_node(&items[2], depth.saturating_add(1))?),
             })
         }
         "le" => {
@@ -1701,8 +1683,8 @@ fn decode_expr_node(node: &SexpNode, depth: usize) -> Result<ObligationExprSexp,
                 ));
             }
             Ok(ObligationExprSexp::Le {
-                lhs: Box::new(decode_expr_node(&items[1], depth + 1)?),
-                rhs: Box::new(decode_expr_node(&items[2], depth + 1)?),
+                lhs: Box::new(decode_expr_node(&items[1], depth.saturating_add(1))?),
+                rhs: Box::new(decode_expr_node(&items[2], depth.saturating_add(1))?),
             })
         }
         "and" => {
@@ -1712,15 +1694,15 @@ fn decode_expr_node(node: &SexpNode, depth: usize) -> Result<ObligationExprSexp,
                     "`and` expects at least 1 expression argument",
                 ));
             }
-            if items.len() - 1 > MAX_SEXP_APP_ARGS {
+            if (items.len()).saturating_sub(1) > MAX_SEXP_APP_ARGS {
                 return Err(SexpError::new(
                     E_SEXP_LIMIT_EXCEEDED,
-                    format!("`and` conjunct count {} exceeds MAX_SEXP_APP_ARGS ({MAX_SEXP_APP_ARGS})", items.len() - 1),
+                    format!("`and` conjunct count {} exceeds MAX_SEXP_APP_ARGS ({MAX_SEXP_APP_ARGS})", (items.len()).saturating_sub(1)),
                 ));
             }
-            let mut conjuncts = Vec::with_capacity(items.len() - 1);
+            let mut conjuncts = Vec::with_capacity((items.len()).saturating_sub(1));
             for item in &items[1..] {
-                conjuncts.push(decode_expr_node(item, depth + 1)?);
+                conjuncts.push(decode_expr_node(item, depth.saturating_add(1))?);
             }
             Ok(ObligationExprSexp::And(conjuncts))
         }
@@ -1882,7 +1864,7 @@ fn decode_bound_obligation_root(node: &SexpNode) -> Result<BoundObligationSexp, 
             format!("expected `sw-imports` section, got `{sw_head}`"),
         ));
     }
-    let sw_count = sw_imports_items.len() - 1;
+    let sw_count = (sw_imports_items.len()).saturating_sub(1);
     if sw_count > MAX_MANIFEST_SW_IMPORTS {
         return Err(SexpError::new(
             E_SEXP_LIMIT_EXCEEDED,
@@ -1921,7 +1903,7 @@ fn decode_bound_obligation_root(node: &SexpNode) -> Result<BoundObligationSexp, 
             format!("expected `clauses` section, got `{clauses_head}`"),
         ));
     }
-    let clause_count = clauses_items.len() - 1;
+    let clause_count = (clauses_items.len()).saturating_sub(1);
     if clause_count > MAX_OBLIGATION_CLAUSES {
         return Err(SexpError::new(
             E_SEXP_LIMIT_EXCEEDED,

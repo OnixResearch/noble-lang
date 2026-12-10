@@ -71,11 +71,11 @@ impl StoreWorldProgram {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VerifiedStoreWorldCalleeInfo {
     pub callee_idx: usize, pub name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default = "crate::serde_default_none", skip_serializing_if = "Option::is_none")]
     pub builtin_kind: Option<BuiltinCalleeKind>,
     pub ssa_blake3: String, pub raw_text_blake3: String, pub text_blake3: String,
     pub target_offset: usize, pub byte_len: usize, pub arity: usize, pub static_stack_bytes: usize,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default = "crate::serde_default_vec", skip_serializing_if = "Vec::is_empty")]
     pub isa_required: Vec<String>,
     pub body_subranges: Vec<CodeBodySubrange>,
 }
@@ -404,17 +404,17 @@ pub(crate) fn fmt_lean_sw_stmt(stmt: &StoreWorldStmt, out: &mut String, indent: 
         StoreWorldStmt::CallSW { dst, callee_idx, callee_hash, args } => out.push_str(&format!(".callSW {dst} {callee_idx} \"{callee_hash}\" [{}]", join_args(args))),
         StoreWorldStmt::IfNz { cond, then_body, else_body } => {
             let p = pad();
-            out.push_str(&format!(".ifNz {cond}\n{p}(")); fmt_lean_sw_stmt(then_body, out, indent + 2);
-            out.push_str(&format!(")\n{p}(")); fmt_lean_sw_stmt(else_body, out, indent + 2); out.push(')');
+            out.push_str(&format!(".ifNz {cond}\n{p}(")); fmt_lean_sw_stmt(then_body, out, indent.saturating_add(2));
+            out.push_str(&format!(")\n{p}(")); fmt_lean_sw_stmt(else_body, out, indent.saturating_add(2)); out.push(')');
         }
         StoreWorldStmt::ForLoop { count_slot, iter_slot, body } => {
             out.push_str(&format!(".forLoop {count_slot} {iter_slot}\n{}(", pad()));
-            fmt_lean_sw_stmt(body, out, indent + 2); out.push(')');
+            fmt_lean_sw_stmt(body, out, indent.saturating_add(2)); out.push(')');
         }
         StoreWorldStmt::Pair(a, b) => {
             let p = pad();
-            out.push_str(&format!(".pair\n{p}(")); fmt_lean_sw_stmt(a, out, indent + 2);
-            out.push_str(&format!(")\n{p}(")); fmt_lean_sw_stmt(b, out, indent + 2); out.push(')');
+            out.push_str(&format!(".pair\n{p}(")); fmt_lean_sw_stmt(a, out, indent.saturating_add(2));
+            out.push_str(&format!(")\n{p}(")); fmt_lean_sw_stmt(b, out, indent.saturating_add(2)); out.push(')');
         }
     }
 }
@@ -633,7 +633,7 @@ fn emit_consumer_owned_sw_callee_binding(
     };
     let unified = parsed_prog.unified_link_callees();
     let offset_map: BTreeMap<usize, usize> = callee_target_offsets.iter().copied().collect();
-    let mut child_sw_entries: BTreeMap<usize, (String, usize, String)> = BTreeMap::new();
+    let mut child_sw_vec = Vec::with_capacity(unified.len());
     for u in &unified {
         if let UnifiedStoreWorldCallee::StoreWorld(gc) = u {
             let (gc_rec, gc_target_off, gc_ids) = resolve_sw_grandchild(rec, gc, &offset_map, sw_store)?;
@@ -643,16 +643,17 @@ fn emit_consumer_owned_sw_callee_binding(
                 EmitSwCalleeBindingInput { tag: &gc_tag, target_offset: gc_target_off, canon_ids: &gc_ids, rec: gc_rec, sw_store },
                 out, imported_sw_mods, binding_theorems,
             )?;
-            child_sw_entries.insert(gc.callee_idx, (gc_ids.lean_callee_fn().to_string(), gc_target_off, gc_ids.lean_resource_theorem().to_string()));
+            child_sw_vec.push((gc.callee_idx, (gc_ids.lean_callee_fn().to_string(), gc_target_off, gc_ids.lean_resource_theorem().to_string())));
         }
     }
+    let child_sw_entries: BTreeMap<usize, (String, usize, String)> = child_sw_vec.into_iter().collect();
     emit_sw_child_prog_pre_bytes(
         out, &format!("-- Consumer-owned child binding for `{}` (R8 P0 hostile-store closure)\n", canon_ids.lean_module()),
         "sw", tag, parsed_prog, &rec.text_bytes, !child_sw_entries.is_empty(),
     )?;
     let mut child_res_proofs = Vec::with_capacity(unified.len());
     for (i, u) in unified.iter().enumerate() {
-        let comma = if i + 1 < unified.len() { "," } else { "" };
+        let comma = if i.saturating_add(1) < unified.len() { "," } else { "" };
         match u {
             UnifiedStoreWorldCallee::StoreWorld(gc) => {
                 let (fn_ident, off, res_thm) = &child_sw_entries[&gc.callee_idx];
@@ -718,7 +719,7 @@ fn render_store_world_pcc_lean_module_inner(params: RenderStoreWorldLeanInnerPar
         }
     }
 
-    let mut out = String::with_capacity(linked_image_bytes.len() * 6 + child_bindings_src.len() + 4096);
+    let mut out = String::with_capacity((((linked_image_bytes.len()).saturating_mul(6)).saturating_add(child_bindings_src.len())).saturating_add(4096));
     out.push_str("/- Consumer-owned hash-pinned Noble PCC verification module (`verify-store-world-pcc`). -/\nimport X86_64StoreWorldSem\n");
     for mod_name in &imported_sw_mods { out.push_str(&format!("import {mod_name}\n")); }
     out.push_str("\nopen NobleMemSem\nopen X86_64MemSem\nopen X86_64Avx2Sem\nopen X86_64CallLinkSem\nopen X86_64StoreWorldSem\n\nset_option maxRecDepth 65536\nset_option maxHeartbeats 16000000\n\n");
@@ -750,7 +751,7 @@ fn render_store_world_pcc_lean_module_inner(params: RenderStoreWorldLeanInnerPar
     let (mut frame_proofs, mut resource_proofs) = (Vec::with_capacity(callees.len()), Vec::with_capacity(callees.len()));
     let (mut sw_pre_map_entries, mut sw_pre_sound_proofs) = (Vec::new(), Vec::new());
     for (idx, c) in callees.iter().enumerate() {
-        let comma = if idx + 1 < callees.len() { "," } else { "" };
+        let comma = if idx.saturating_add(1) < callees.len() { "," } else { "" };
         if let Some(binding) = sw_callee_bindings.get(&idx) {
             let canon = &binding.canon_ids;
             let swc_expr = format!("({} {} ymmInit zmmHiInit kInit)", canon.lean_callee_fn(), c.target_offset);
@@ -777,7 +778,7 @@ fn render_store_world_pcc_lean_module_inner(params: RenderStoreWorldLeanInnerPar
     if use_sw_pre_map {
         out.push_str(&format!("{nc_prefix}def swPreMap : List (Nat × StoreWorldEntryPre) := [\n"));
         for (i, (cidx, pre_expr)) in sw_pre_map_entries.iter().enumerate() {
-            let comma = if i + 1 < sw_pre_map_entries.len() { "," } else { "" };
+            let comma = if i.saturating_add(1) < sw_pre_map_entries.len() { "," } else { "" };
             out.push_str(&format!("  ({cidx}, {pre_expr}){comma}\n"));
         }
         out.push_str("]\n\ntheorem sw_pre_map_sound\n  (ymmInit : YmmReg → Ymm) (zmmHiInit : YmmReg → BitVec 256) (kInit : KReg → BitVec 64) :\n  SWPreMapSound ((swLinkedCallees ymmInit zmmHiInit kInit).map LinkedCallee.toLinkEntry) swPreMap := by\n");

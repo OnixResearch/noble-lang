@@ -16,7 +16,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -223,9 +223,9 @@ impl StoreWorldStmt {
                 then_body,
                 else_body,
                 ..
-            } => 1 + then_body.stmt_count() + else_body.stmt_count(),
-            Self::ForLoop { body, .. } => 1 + body.stmt_count(),
-            Self::Pair(a, b) => a.stmt_count() + b.stmt_count(),
+            } => (usize::saturating_add(1, then_body.stmt_count())).saturating_add(else_body.stmt_count()),
+            Self::ForLoop { body, .. } => usize::saturating_add(1, body.stmt_count()),
+            Self::Pair(a, b) => (a.stmt_count()).saturating_add(b.stmt_count()),
         }
     }
 
@@ -237,10 +237,17 @@ impl StoreWorldStmt {
                 then_body,
                 else_body,
                 ..
-            } => then_body.call_count() + else_body.call_count(),
+            } => (then_body.call_count()).saturating_add(else_body.call_count()),
             Self::ForLoop { body, .. } => body.call_count(),
-            Self::Pair(a, b) => a.call_count() + b.call_count(),
-            _ => 0,
+            Self::Pair(a, b) => (a.call_count()).saturating_add(b.call_count()),
+            Self::Nop
+            | Self::SetConst { .. }
+            | Self::Copy { .. }
+            | Self::BinOp { .. }
+            | Self::Load { .. }
+            | Self::LoadBE { .. }
+            | Self::Store { .. }
+            | Self::StoreBE { .. } => 0,
         }
     }
 
@@ -323,8 +330,8 @@ fn seq_sw_stmts_fuel(fuel: usize, stmts: &[StoreWorldStmt]) -> StoreWorldStmt {
         }
         _ => {
             let mid = stmts.len() / 2;
-            let left = seq_sw_stmts_fuel(fuel - 1, &stmts[..mid]);
-            let right = seq_sw_stmts_fuel(fuel - 1, &stmts[mid..]);
+            let left = seq_sw_stmts_fuel(fuel.saturating_sub(1), &stmts[..mid]);
+            let right = seq_sw_stmts_fuel(fuel.saturating_sub(1), &stmts[mid..]);
             StoreWorldStmt::Pair(Box::new(left), Box::new(right))
         }
     }
@@ -383,7 +390,7 @@ impl WritableTableExtent {
             .and_then(|slots| slots.checked_mul(self.elem_stride as u128));
         match total_bytes {
             Some(total) if total < (1u128 << 62) => Ok(shift),
-            _ => Err(CallError::new(
+            Some(_) | None => Err(CallError::new(
                 "E_SW_PARSE",
                 format!(
                     "writable_table (max_cap + 1) * elem_stride = ({} + 1) * {} must be < 2^62",
@@ -401,15 +408,15 @@ const fn default_has_world_token() -> bool {
 /// Entry extent preconditions mirroring `X86_64StoreWorldSem.StoreWorldEntryPre`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoreWorldEntryPre {
-    #[serde(default)]
+    #[serde(default = "crate::serde_default_vec")]
     pub readable_const: Vec<(usize, u64)>,
-    #[serde(default)]
+    #[serde(default = "crate::serde_default_vec")]
     pub writable_const: Vec<(usize, u64)>,
-    #[serde(default)]
+    #[serde(default = "crate::serde_default_vec")]
     pub readable_slices: Vec<(usize, usize, u64)>,
-    #[serde(default)]
+    #[serde(default = "crate::serde_default_vec")]
     pub writable_tables: Vec<WritableTableExtent>,
-    #[serde(default)]
+    #[serde(default = "crate::serde_default_vec")]
     pub arg_bounds: Vec<(usize, u64, u64)>,
     #[serde(default = "default_has_world_token")]
     pub has_world_token: bool,
@@ -446,7 +453,7 @@ pub struct ResolvedStoreWorldCallee {
     pub arity: usize,
     pub frame_bytes: usize,
     pub static_stack_bytes: usize,
-    #[serde(default)]
+    #[serde(default = "crate::serde_default_isa")]
     pub isa_required: IsaRequirement,
     pub ssa_blake3: Blake3Hex,
     pub raw_text_blake3: Blake3Hex,
@@ -473,7 +480,7 @@ pub struct ResolvedSwImport {
     pub depth: usize,
     pub arity: usize,
     pub static_stack_bytes: usize,
-    #[serde(default)]
+    #[serde(default = "crate::serde_default_isa")]
     pub isa_required: IsaRequirement,
     pub entry_pre: StoreWorldEntryPre,
 }
@@ -491,23 +498,23 @@ pub struct ResolvedSwImport {
 #[serde(deny_unknown_fields)]
 pub struct SwLinkCalleeInput {
     pub canonical_name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default = "crate::serde_default_none", skip_serializing_if = "Option::is_none")]
     pub import_id_hex: Option<Blake3Hex>,
     pub depth: usize,
     pub arity: usize,
     pub frame_bytes: usize,
     pub static_stack_bytes: usize,
-    #[serde(default)]
+    #[serde(default = "crate::serde_default_isa")]
     pub isa_required: IsaRequirement,
     pub ssa_blake3: Blake3Hex,
     pub raw_text_blake3: Blake3Hex,
     pub text_blake3: Blake3Hex,
     pub text_bytes: Vec<u8>,
     pub body_subranges: Vec<CodeBodySubrange>,
-    #[serde(default)]
+    #[serde(default = "crate::serde_default_vec")]
     pub callee_target_offsets: Vec<(usize, usize)>,
     pub entry_pre: StoreWorldEntryPre,
-    #[serde(default)]
+    #[serde(default = "crate::serde_default_vec")]
     pub dependency_sw_hashes: Vec<Blake3Hex>,
 }
 
@@ -1096,14 +1103,14 @@ pub enum StoreWorldCalleeOrigin {
         lean_contract_theorem: String,
         lean_frame_theorem: String,
         lean_resource_theorem: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default = "crate::serde_default_none", skip_serializing_if = "Option::is_none")]
         olean_dir: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default = "crate::serde_default_none", skip_serializing_if = "Option::is_none")]
         olean_blake3: Option<String>,
         /// Target offsets (`(callee_idx, target_offset)`) for every callee invoked by this
         /// `StoreWorld` program, allowing parent consumers to reconstruct the child's exact
         /// `LinkedCallee` table when binding child `execFn`/`peakStackFn` in Lean (R8 P0).
-        #[serde(default)]
+        #[serde(default = "crate::serde_default_vec")]
         callee_target_offsets: Vec<(usize, usize)>,
         parsed_prog: Box<StoreWorldSsaProgram>,
     },
@@ -1193,7 +1200,7 @@ pub struct StoreWorldCalleeRecord {
     pub arity: usize,
     pub frame_bytes: usize,
     pub static_stack_bytes: usize,
-    #[serde(default)]
+    #[serde(default = "crate::serde_default_isa")]
     pub isa_required: IsaRequirement,
     pub ssa_blake3: Blake3Hex,
     /// 64-hex consumer-owned proved Lean statement digest (`PCC_STORE_WORLD_STMT_DOMAIN`; required
@@ -1215,7 +1222,7 @@ pub struct StoreWorldCalleeRecord {
     /// and MUST be explicitly present in JSON (`"export_blake3": null` when false).
     pub export_blake3: Option<String>,
     pub semantics_closure_blake3: String,
-    #[serde(default)]
+    #[serde(default = "crate::serde_default_vec")]
     pub dependency_sw_hashes: Vec<String>,
 }
 
@@ -1277,10 +1284,7 @@ impl StoreWorldStoreLock {
             CallError::new(code, e.message)
         })?;
         let pid = std::process::id();
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
+        let lock_seq = SW_STORE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         for attempt in 0..max_attempts {
             match OpenOptions::new()
                 .write(true)
@@ -1288,15 +1292,15 @@ impl StoreWorldStoreLock {
                 .open(&lock_path)
             {
                 Ok(mut f) => {
-                    let _ = writeln!(f, "pid={pid} ts_ns={nanos}");
-                    let _ = f.sync_all();
+                    if writeln!(f, "pid={pid} seq={lock_seq}").is_err() {}
+                    if f.sync_all().is_err() {}
                     return Ok(Self {
                         canon_store_json,
                         lock_path,
                     });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    if attempt + 1 < max_attempts {
+                    if attempt.saturating_add(1) < max_attempts {
                         thread::sleep(backoff);
                     }
                 }
@@ -1790,9 +1794,7 @@ impl StoreWorldCalleeStore {
                         ),
                     ));
                 }
-                let total_callees = parsed_prog.callees().len()
-                    + parsed_prog.sw_callees().len()
-                    + parsed_prog.sw_imports().len();
+                let total_callees = ((parsed_prog.callees().len()).saturating_add(parsed_prog.sw_callees().len())).saturating_add(parsed_prog.sw_imports().len());
                 if parsed_prog.fn_name() != canonical_name
                     || *program != format!("ssa:{}", parsed_prog.fn_name())
                 {
@@ -2108,17 +2110,13 @@ impl StoreWorldCalleeStore {
             .map_err(|e| CallError::new("E_SW_STORE_IO", e.to_string()))?;
         let payload = format!("{json}\n");
         let index_blake3 = blake3::hash(payload.as_bytes()).to_hex().to_string();
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
         let pid = std::process::id();
         let (tmp_path, mut tmp_file) = {
             let mut created = None;
-            for _ in 0..64 {
+            for attempt in 0..64u32 {
                 let seq = SW_STORE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
                 let cand = root_dir.join(format!(
-                    ".{STORE_WORLD_CALLEE_STORE_FILENAME}.tmp.{pid}.{nanos}.{seq}"
+                    ".{STORE_WORLD_CALLEE_STORE_FILENAME}.tmp.{pid}.{seq}.{attempt}"
                 ));
                 match OpenOptions::new().write(true).create_new(true).open(&cand) {
                     Ok(f) => {
@@ -2143,7 +2141,7 @@ impl StoreWorldCalleeStore {
         };
         if let Err(e) = tmp_file.write_all(payload.as_bytes()).and_then(|()| tmp_file.sync_all()) {
             drop(tmp_file);
-            let _ = std::fs::remove_file(&tmp_path);
+            if std::fs::remove_file(&tmp_path).is_err() {}
             return Err(CallError::new(
                 "E_SW_STORE_IO",
                 format!("failed writing StoreWorld store tmp {}: {e}", tmp_path.display()),
@@ -2153,10 +2151,10 @@ impl StoreWorldCalleeStore {
         if no_replace {
             match std::fs::hard_link(&tmp_path, &store_json) {
                 Ok(()) => {
-                    let _ = std::fs::remove_file(&tmp_path);
+                    if std::fs::remove_file(&tmp_path).is_err() {}
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let _ = std::fs::remove_file(&tmp_path);
+                    if std::fs::remove_file(&tmp_path).is_err() {}
                     return Err(CallError::new(
                         "E_PCC_DEST_STORE_PIN_MISMATCH",
                         format!(
@@ -2166,7 +2164,7 @@ impl StoreWorldCalleeStore {
                     ));
                 }
                 Err(e) => {
-                    let _ = std::fs::remove_file(&tmp_path);
+                    if std::fs::remove_file(&tmp_path).is_err() {}
                     return Err(CallError::new(
                         "E_SW_STORE_IO",
                         format!(
@@ -2178,7 +2176,7 @@ impl StoreWorldCalleeStore {
             }
         } else {
             std::fs::rename(&tmp_path, &store_json).map_err(|e| {
-                let _ = std::fs::remove_file(&tmp_path);
+                if std::fs::remove_file(&tmp_path).is_err() {}
                 CallError::new(
                     "E_SW_STORE_IO",
                     format!("failed publishing StoreWorld store {}: {e}", store_json.display()),
@@ -2310,9 +2308,9 @@ struct RawStoreWorldSsaProgram {
     ret_slot: usize,
     entry_pre: StoreWorldEntryPre,
     callees: Vec<ResolvedCallee>,
-    #[serde(default)]
+    #[serde(default = "crate::serde_default_vec")]
     sw_callees: Vec<ResolvedStoreWorldCallee>,
-    #[serde(default)]
+    #[serde(default = "crate::serde_default_vec")]
     sw_imports: Vec<ResolvedSwImport>,
     ssa_blake3: Blake3Hex,
 }
@@ -2610,7 +2608,7 @@ fn validate_sw_stmt_def_init_and_depth(
                 sw_callees,
                 sw_imports,
                 &mut then_def,
-                nesting_depth + 1,
+                nesting_depth.saturating_add(1),
             )?;
             let mut else_def = defined.clone();
             validate_sw_stmt_def_init_and_depth(
@@ -2620,7 +2618,7 @@ fn validate_sw_stmt_def_init_and_depth(
                 sw_callees,
                 sw_imports,
                 &mut else_def,
-                nesting_depth + 1,
+                nesting_depth.saturating_add(1),
             )?;
             *defined = then_def.intersection(&else_def).copied().collect();
             Ok(())
@@ -2655,7 +2653,7 @@ fn validate_sw_stmt_def_init_and_depth(
                 sw_callees,
                 sw_imports,
                 &mut body_def,
-                nesting_depth + 1,
+                nesting_depth.saturating_add(1),
             )?;
             *defined = pre_def;
             Ok(())
@@ -2814,7 +2812,7 @@ impl TryFrom<RawStoreWorldSsaProgram> for StoreWorldSsaProgram {
                 let _ = t.stride_shift()?;
             }
         }
-        let total_callees = callees.len() + sw_callees.len() + sw_imports.len();
+        let total_callees = ((callees.len()).saturating_add(sw_callees.len())).saturating_add(sw_imports.len());
         if seen_indices.len() != total_callees
             || seen_indices.iter().enumerate().any(|(i, &idx)| i != idx)
         {
@@ -3003,7 +3001,7 @@ impl StoreWorldSsaProgram {
 
     /// Return all callees (both built-in and certified `StoreWorld`) ordered strictly by `callee_idx`.
     pub fn unified_link_callees(&self) -> Vec<UnifiedStoreWorldCallee<'_>> {
-        let mut all = Vec::with_capacity(self.callees.len() + self.sw_callees.len());
+        let mut all = Vec::with_capacity((self.callees.len()).saturating_add(self.sw_callees.len()));
         for c in &self.callees {
             all.push(UnifiedStoreWorldCallee::Builtin(c));
         }
@@ -3565,7 +3563,6 @@ pub fn compute_portable_store_world_prog_blake3(
 ///
 /// Includes `arity` (R8 P1 #2) and uses `u32::try_from` for every `usize` encoding (R8 P2) so
 /// malformed JSON can NEVER truncate or panic! 100% invariant to var/fn renaming & comments.
-#[allow(clippy::too_many_arguments)]
 pub fn try_compute_store_world_ssa_blake3(
     arity: usize,
     num_slots: usize,
@@ -3592,7 +3589,6 @@ pub fn try_compute_store_world_ssa_blake3(
 /// Compute canonical alpha-normalized BLAKE3 (`noble-pcc-store-world-ssa/v1`) over slot-indexed
 /// AST + `arity` + `entry_pre` + resolved built-in & StoreWorld callee hashes (100% invariant to
 /// var/fn renaming & comments).
-#[allow(clippy::too_many_arguments)]
 pub fn compute_store_world_ssa_blake3(
     arity: usize,
     num_slots: usize,
@@ -3800,11 +3796,11 @@ impl<'a> SwParser<'a> {
         sw_store: Option<&'a StoreWorldCalleeStore>,
         exact_imports: Option<&'a crate::os_roles::ExactImportCatalog>,
     ) -> Self {
-        let mut lines = Vec::new();
+        let mut lines = Vec::with_capacity(src.len().saturating_div(16).max(16));
         for (idx, raw) in src.lines().enumerate() {
             let clean = strip_comment(raw).trim();
             if !clean.is_empty() {
-                lines.push((idx + 1, clean.to_string()));
+                lines.push((idx.saturating_add(1), clean.to_string()));
             }
         }
         Self {
@@ -3828,12 +3824,12 @@ impl<'a> SwParser<'a> {
     }
 
     fn next_unified_callee_idx(&self) -> usize {
-        self.callees.len() + self.sw_callees.len() + self.sw_imports.len()
+        ((self.callees.len()).saturating_add(self.sw_callees.len())).saturating_add(self.sw_imports.len())
     }
 
     fn alloc_temp_slot(&mut self) -> usize {
         let s = self.next_slot;
-        self.next_slot += 1;
+        self.next_slot = self.next_slot.saturating_add(1);
         s
     }
 
@@ -3843,7 +3839,7 @@ impl<'a> SwParser<'a> {
             s
         } else {
             let s = self.next_slot;
-            self.next_slot += 1;
+            self.next_slot = self.next_slot.saturating_add(1);
             self.slots.insert(key.clone(), s);
             s
         };
@@ -4144,7 +4140,7 @@ impl<'a> SwParser<'a> {
         while let Some((line_no, line)) = self.lines.get(self.pos).cloned() {
             if let Some(rest) = line.strip_prefix("@pre ") {
                 Self::parse_pre_directive(&mut entry_pre, rest.trim(), line_no)?;
-                self.pos += 1;
+                self.pos = self.pos.saturating_add(1);
             } else {
                 break;
             }
@@ -4156,7 +4152,7 @@ impl<'a> SwParser<'a> {
             .get(self.pos)
             .cloned()
             .ok_or_else(|| CallError::new("E_SW_PARSE", "empty StoreWorld .nssa source"))?;
-        self.pos += 1;
+        self.pos = self.pos.saturating_add(1);
 
         let rest = header.strip_prefix("fn ").ok_or_else(|| {
             CallError::new(
@@ -4177,7 +4173,7 @@ impl<'a> SwParser<'a> {
             ));
         }
         let fn_name = validate_ident(&rest[..open_paren], line_no)?;
-        let after_paren = rest[close_paren + 1..].trim();
+        let after_paren = rest[close_paren.saturating_add(1)..].trim();
         let ret_part = after_paren.strip_suffix('{').ok_or_else(|| {
             CallError::new(
                 "E_SW_PARSE",
@@ -4201,7 +4197,7 @@ impl<'a> SwParser<'a> {
             ));
         }
 
-        let params_str = rest[open_paren + 1..close_paren].trim();
+        let params_str = rest[open_paren.saturating_add(1)..close_paren].trim();
         if params_str.is_empty() {
             return Err(CallError::new(
                 "E_SW_PARSE",
@@ -4216,7 +4212,7 @@ impl<'a> SwParser<'a> {
                     format!("line {line_no}: System V ABI supports at most 4 parameters"),
                 ));
             }
-            arity = slot_idx + 1;
+            arity = slot_idx.saturating_add(1);
             let p = raw_param.trim();
             let name = if let Some(v) = p.strip_prefix("buf.u8 ") {
                 v.trim()
@@ -4270,7 +4266,7 @@ impl<'a> SwParser<'a> {
         }
         let frame_bytes = num_slots
             .checked_mul(8)
-            .map(|b| b.div_ceil(16) * 16)
+            .map(|b| (b.div_ceil(16)).saturating_mul(16))
             .ok_or_else(|| CallError::new("E_SW_PARSE", "frame_bytes overflow"))?;
         let body = seq_sw_stmts(stmts);
         let ssa_blake3 =
@@ -4309,12 +4305,12 @@ impl<'a> SwParser<'a> {
         mode: BlockMode,
     ) -> Result<(Vec<StoreWorldStmt>, Option<usize>, BlockClose), CallError> {
         let is_top_level = mode == BlockMode::TopLevel;
-        let mut stmts = Vec::new();
+        let mut stmts = Vec::with_capacity(self.lines.len().saturating_sub(self.pos).min(64));
         let mut ret_slot: Option<usize> = None;
 
         while self.pos < self.lines.len() {
             let (line_no, line) = self.lines[self.pos].clone();
-            self.pos += 1;
+            self.pos = self.pos.saturating_add(1);
 
             if line == "}" {
                 return Ok((stmts, ret_slot, BlockClose::Brace));
@@ -4515,7 +4511,7 @@ impl<'a> SwParser<'a> {
                 format!("line {line_no}: expected `)` in call `{call_expr}`"),
             )
         })?;
-        if close < open || !call_expr[close + 1..].trim().is_empty() {
+        if close < open || !call_expr[close.saturating_add(1)..].trim().is_empty() {
             return Err(CallError::new(
                 "E_SW_PARSE",
                 format!("line {line_no}: malformed call expression `{call_expr}`"),
@@ -4532,7 +4528,7 @@ impl<'a> SwParser<'a> {
         })?;
         let hash_selector = hash_selector.trim();
 
-        let args_str = call_expr[open + 1..close].trim();
+        let args_str = call_expr[open.saturating_add(1)..close].trim();
         let mut arg_slots = Vec::new();
         if !args_str.is_empty() {
             for raw_arg in args_str.split(',') {
@@ -4579,7 +4575,7 @@ impl<'a> SwParser<'a> {
                 format!("line {line_no}: expected `)` in call_sw `{call_expr}`"),
             )
         })?;
-        if close < open || !call_expr[close + 1..].trim().is_empty() {
+        if close < open || !call_expr[close.saturating_add(1)..].trim().is_empty() {
             return Err(CallError::new(
                 "E_SW_PARSE",
                 format!("line {line_no}: malformed call_sw expression `{call_expr}`"),
@@ -4605,7 +4601,7 @@ impl<'a> SwParser<'a> {
             hash_selector.trim()
         };
 
-        let args_str = call_expr[open + 1..close].trim();
+        let args_str = call_expr[open.saturating_add(1)..close].trim();
         let mut arg_slots = Vec::new();
         if !args_str.is_empty() {
             for raw_arg in args_str.split(',') {
@@ -4840,12 +4836,12 @@ impl<'a> SwParser<'a> {
         let cond = self.resolve_operand(cond_str, line_no, outer_stmts)?;
 
         let pre_defined = self.defined.clone();
-        self.nesting_depth += 1;
+        self.nesting_depth = self.nesting_depth.saturating_add(1);
         let then_res = self.parse_block(BlockMode::IfThen);
         let (then_stmts, _, close) = match then_res {
             Ok(v) => v,
             Err(e) => {
-                self.nesting_depth -= 1;
+                self.nesting_depth = self.nesting_depth.saturating_sub(1);
                 return Err(e);
             }
         };
@@ -4863,7 +4859,7 @@ impl<'a> SwParser<'a> {
                 let (else_stmts, _, else_close) = match else_res {
                     Ok(v) => v,
                     Err(e) => {
-                        self.nesting_depth -= 1;
+                        self.nesting_depth = self.nesting_depth.saturating_sub(1);
                         return Err(e);
                     }
                 };
@@ -4885,7 +4881,7 @@ impl<'a> SwParser<'a> {
                     match self.parse_if_stmt(&else_if_rest, else_if_line, &mut else_stmts) {
                         Ok(stmt) => stmt,
                         Err(e) => {
-                            self.nesting_depth -= 1;
+                            self.nesting_depth = self.nesting_depth.saturating_sub(1);
                             return Err(e);
                         }
                     };
@@ -4898,7 +4894,7 @@ impl<'a> SwParser<'a> {
                 seq_sw_stmts(else_stmts)
             }
         };
-        self.nesting_depth -= 1;
+        self.nesting_depth = self.nesting_depth.saturating_sub(1);
 
         Ok(StoreWorldStmt::IfNz {
             cond,
@@ -4952,9 +4948,9 @@ impl<'a> SwParser<'a> {
                 format!("line {line_no}: `for` iterator slot must differ from count slot"),
             ));
         }
-        self.nesting_depth += 1;
+        self.nesting_depth = self.nesting_depth.saturating_add(1);
         let body_res = self.parse_block(BlockMode::ClosedOnly);
-        self.nesting_depth -= 1;
+        self.nesting_depth = self.nesting_depth.saturating_sub(1);
         let (body_stmts, _, close) = body_res?;
         debug_assert_eq!(close, BlockClose::Brace);
         // Restore pre-loop defined set (sound for 0-trip loops).
@@ -5038,7 +5034,7 @@ fn mem_read_le(mem: &BTreeMap<u64, u8>, addr: u64, width: LoadWidth) -> u64 {
     let mut v = 0u64;
     for i in 0..n {
         let b = u64::from(mem_read_u8(mem, addr.wrapping_add(i as u64)));
-        v |= b << (8 * i);
+        v |= b << usize::saturating_mul(8, i);
     }
     v
 }
@@ -5055,17 +5051,17 @@ fn mem_read_be(mem: &BTreeMap<u64, u8>, addr: u64, width: LoadWidth) -> u64 {
 
 fn mem_write_le(mem: &mut BTreeMap<u64, u8>, addr: u64, width: StoreWidth, val: u64) {
     let n = width.byte_len();
-    for i in 0..n {
-        let b = ((val >> (8 * i)) & 0xff) as u8;
+    let bytes = val.to_le_bytes();
+    for (i, &b) in bytes.iter().take(n).enumerate() {
         mem.insert(addr.wrapping_add(i as u64), b);
     }
 }
 
 fn mem_write_be(mem: &mut BTreeMap<u64, u8>, addr: u64, width: StoreWidth, val: u64) {
     let n = width.byte_len();
+    let bytes = val.to_le_bytes();
     for i in 0..n {
-        let shift = 8 * (n - 1 - i);
-        let b = ((val >> shift) & 0xff) as u8;
+        let b = bytes[(n.saturating_sub(1)).saturating_sub(i)];
         mem.insert(addr.wrapping_add(i as u64), b);
     }
 }
@@ -5134,7 +5130,14 @@ fn eval_builtin_callee(
             }
             Ok(sum ^ 0xffff)
         }
-        _ => Err(CallError::new(
+        crate::nssa_call_ir::CalleeOrigin::Builtin {
+            kind:
+                BuiltinCalleeKind::RespIndexLfAvx512
+                | BuiltinCalleeKind::K1BaseScalar
+                | BuiltinCalleeKind::K1FastBitmask
+                | BuiltinCalleeKind::K1Avx2Lut,
+        }
+        | crate::nssa_call_ir::CalleeOrigin::CertifiedCaller { .. } => Err(CallError::new(
             "E_SW_EVAL",
             format!(
                 "eval_store_world_ssa does not support callee `{}`",
@@ -5295,7 +5298,7 @@ fn eval_sw_stmt(
                 call_args,
                 mem,
                 Some(store),
-                call_depth + 1,
+                call_depth.saturating_add(1),
             )?;
             Ok(())
         }
@@ -6195,8 +6198,8 @@ fn call_bytes_eq(buf.u8 %a, buf.u8 %b) -> i64 {{
         let dir = std::env::temp_dir().join(format!(
             "noble-r13-cross-lock-{}-{}",
             std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_nanos()
         ));

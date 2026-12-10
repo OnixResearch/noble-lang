@@ -272,11 +272,7 @@ impl SwImportId {
     }
 
     pub fn to_blake3_hex(&self) -> Blake3Hex {
-        let hex = self.to_hex();
-        match Blake3Hex::parse(&hex) {
-            Ok(h) => h,
-            Err(_) => unreachable!("32-byte BLAKE3 digest always encodes to 64 lowercase hex chars"),
-        }
+        Blake3Hex::from_digest_bytes(&self.0)
     }
 }
 
@@ -462,13 +458,13 @@ impl MailboxWordInvariant {
                 "MailboxWordInvariant min_val {min_val} > max_val {max_val}"
             )));
         }
-        let end = u128::from(byte_offset) + 8u128;
+        let end = (u128::from(byte_offset)).saturating_add(8u128);
         match param_kinds.get(arg_idx) {
             Some(
                 ParamContractKind::ReadableBuffer { byte_len }
                 | ParamContractKind::WritableBuffer { byte_len },
             ) if end <= u128::from(*byte_len) => Ok(()),
-            _ => Err(OsTypeError::InvalidRoleRule(format!(
+            Some(_) | None => Err(OsTypeError::InvalidRoleRule(format!(
                 "MailboxWordInvariant arg_idx {arg_idx} must be a Readable/WritableBuffer covering [{byte_offset}..{end})"
             ))),
         }
@@ -593,11 +589,11 @@ impl PermitProductionSpec {
                         "mailbox io_arg_idx {io_arg_idx} >= arity {arity}"
                     )));
                 }
-                let end = u128::from(*byte_offset) + 8u128;
+                let end = (u128::from(*byte_offset)).saturating_add(8u128);
                 match param_kinds.get(*io_arg_idx) {
                     Some(ParamContractKind::WritableBuffer { byte_len })
                         if end <= u128::from(*byte_len) => {}
-                    _ => {
+                    Some(_) | None => {
                         return Err(OsTypeError::InvalidRoleRule(format!(
                             "mailbox io_arg_idx {io_arg_idx} must be a WritableBuffer covering [{byte_offset}..{end})"
                         )));
@@ -740,7 +736,7 @@ impl PermitConsumptionSpec {
         }
         match param_kinds.get(*permit_arg_idx) {
             Some(ParamContractKind::AffinePermit { kind }) if kind == required_kind => {}
-            _ => {
+            Some(_) | None => {
                 return Err(OsTypeError::InvalidRoleRule(format!(
                     "param_kinds[{permit_arg_idx}] must declare AffinePermit({required_kind:?})"
                 )));
@@ -1597,36 +1593,31 @@ impl U64Range {
         }
         match op {
             ScalarBinOp::Add => {
-                let lo = u128::from(a.lo) + u128::from(b.lo);
-                let hi = u128::from(a.hi) + u128::from(b.hi);
-                if hi <= u128::from(u64::MAX) {
-                    Self {
-                        lo: lo as u64,
-                        hi: hi as u64,
-                    }
-                } else {
-                    Self::TOP
+                let lo = (u128::from(a.lo)).saturating_add(u128::from(b.lo));
+                let hi = (u128::from(a.hi)).saturating_add(u128::from(b.hi));
+                match (u64::try_from(lo), u64::try_from(hi)) {
+                    (Ok(lo), Ok(hi)) => Self { lo, hi },
+                    _ => Self::TOP,
                 }
             }
             ScalarBinOp::Sub => {
                 if a.lo >= b.hi {
                     Self {
-                        lo: a.lo - b.hi,
-                        hi: a.hi - b.lo,
+                        lo: a.lo.saturating_sub(b.hi),
+                        hi: a.hi.saturating_sub(b.lo),
                     }
                 } else {
                     Self::TOP
                 }
             }
             ScalarBinOp::Mul => {
-                let hi = u128::from(a.hi) * u128::from(b.hi);
-                if hi <= u128::from(u64::MAX) {
-                    Self {
-                        lo: a.lo * b.lo,
-                        hi: hi as u64,
-                    }
-                } else {
-                    Self::TOP
+                let hi = (u128::from(a.hi)).saturating_mul(u128::from(b.hi));
+                match u64::try_from(hi) {
+                    Ok(hi) => Self {
+                        lo: a.lo.saturating_mul(b.lo),
+                        hi,
+                    },
+                    Err(_) => Self::TOP,
                 }
             }
             ScalarBinOp::Band => Self {
@@ -1645,10 +1636,10 @@ impl U64Range {
             ScalarBinOp::Shl => {
                 if b.hi < 64 {
                     let hi = u128::from(a.hi) << b.hi;
-                    if hi <= u128::from(u64::MAX) {
+                    if let Ok(hi) = u64::try_from(hi) {
                         return Self {
                             lo: a.lo << b.lo,
-                            hi: hi as u64,
+                            hi,
                         };
                     }
                 }
@@ -1855,25 +1846,25 @@ struct CheckContext<'a> {
 impl<'a> CheckContext<'a> {
     fn fresh_value_id(&mut self) -> u64 {
         let id = self.next_value_id;
-        self.next_value_id += 1;
+        self.next_value_id = self.next_value_id.saturating_add(1);
         id
     }
 
     fn fresh_permit_id(&mut self) -> u64 {
         let id = self.next_permit_id;
-        self.next_permit_id += 1;
+        self.next_permit_id = self.next_permit_id.saturating_add(1);
         id
     }
 
     fn fresh_call_site_id(&mut self) -> usize {
         let id = self.next_call_site_id;
-        self.next_call_site_id += 1;
+        self.next_call_site_id = self.next_call_site_id.saturating_add(1);
         id
     }
 
     fn fresh_epoch(&mut self) -> u64 {
         let id = self.next_epoch;
-        self.next_epoch += 1;
+        self.next_epoch = self.next_epoch.saturating_add(1);
         id
     }
 
@@ -1902,7 +1893,7 @@ impl<'a> CheckContext<'a> {
                 return true;
             }
             let m_lo = u128::from(m.byte_offset);
-            let m_hi = m_lo + 8u128;
+            let m_hi = m_lo.saturating_add(8u128);
             write_hi <= m_lo || m_hi <= write_lo
         });
         env.mailbox_word_ranges.retain(|&(b, off), _| {
@@ -1910,7 +1901,7 @@ impl<'a> CheckContext<'a> {
                 return true;
             }
             let m_lo = u128::from(off);
-            let m_hi = m_lo + 8u128;
+            let m_hi = m_lo.saturating_add(8u128);
             write_hi <= m_lo || m_hi <= write_lo
         });
     }
@@ -1921,7 +1912,7 @@ impl<'a> CheckContext<'a> {
     }
 
     fn record_checked_access(&mut self) {
-        self.checked_memory_accesses += 1;
+        self.checked_memory_accesses = self.checked_memory_accesses.saturating_add(1);
     }
 
     fn sync_permit_slot_flags(&self, env: &mut FlowEnv) {
@@ -1970,55 +1961,57 @@ impl<'a> CheckContext<'a> {
             });
         }
 
-        let mut permit_states = BTreeMap::new();
         let all_pids: BTreeSet<u64> = a
             .permit_states
             .keys()
             .chain(b.permit_states.keys())
             .copied()
             .collect();
-        for pid in all_pids {
-            let joined = match (a.permit_states.get(&pid), b.permit_states.get(&pid)) {
-                (Some(PermitLifecycle::Consumed), _) | (_, Some(PermitLifecycle::Consumed)) => {
-                    PermitLifecycle::Consumed
-                }
-                (Some(PermitLifecycle::LockedByLoop), _)
-                | (_, Some(PermitLifecycle::LockedByLoop)) => PermitLifecycle::LockedByLoop,
-                (Some(PermitLifecycle::InvalidatedByFailure), _)
-                | (_, Some(PermitLifecycle::InvalidatedByFailure)) => {
-                    PermitLifecycle::InvalidatedByFailure
-                }
-                (Some(PermitLifecycle::CheckedLive(ga)), Some(PermitLifecycle::CheckedLive(gb)))
-                    if ga == gb =>
-                {
-                    PermitLifecycle::CheckedLive(ga.clone())
-                }
-                (Some(PermitLifecycle::CheckedLive(ga)), Some(PermitLifecycle::CheckedLive(_))) => {
-                    PermitLifecycle::CheckedLive(ga.clone())
-                }
-                _ => PermitLifecycle::Unchecked,
-            };
-            permit_states.insert(pid, joined);
-        }
+        let permit_states: BTreeMap<u64, PermitLifecycle> = all_pids
+            .into_iter()
+            .map(|pid| {
+                let joined = match (a.permit_states.get(&pid), b.permit_states.get(&pid)) {
+                    (Some(PermitLifecycle::Consumed), _) | (_, Some(PermitLifecycle::Consumed)) => {
+                        PermitLifecycle::Consumed
+                    }
+                    (Some(PermitLifecycle::LockedByLoop), _)
+                    | (_, Some(PermitLifecycle::LockedByLoop)) => PermitLifecycle::LockedByLoop,
+                    (Some(PermitLifecycle::InvalidatedByFailure), _)
+                    | (_, Some(PermitLifecycle::InvalidatedByFailure)) => {
+                        PermitLifecycle::InvalidatedByFailure
+                    }
+                    (Some(PermitLifecycle::CheckedLive(ga)), Some(PermitLifecycle::CheckedLive(gb)))
+                        if ga == gb =>
+                    {
+                        PermitLifecycle::CheckedLive(ga.clone())
+                    }
+                    (Some(PermitLifecycle::CheckedLive(ga)), Some(PermitLifecycle::CheckedLive(_))) => {
+                        PermitLifecycle::CheckedLive(ga.clone())
+                    }
+                    _ => PermitLifecycle::Unchecked,
+                };
+                (pid, joined)
+            })
+            .collect();
 
-        let mut buffer_epochs = BTreeMap::new();
         let all_bufs: BTreeSet<u32> = a
             .buffer_epochs
             .keys()
             .chain(b.buffer_epochs.keys())
             .copied()
             .collect();
-        for bid in all_bufs {
-            let ea = a.buffer_epochs.get(&bid).copied();
-            let eb = b.buffer_epochs.get(&bid).copied();
-            if ea == eb {
-                if let Some(ep) = ea {
-                    buffer_epochs.insert(bid, ep);
+        let buffer_epochs: BTreeMap<u32, u64> = all_bufs
+            .into_iter()
+            .filter_map(|bid| {
+                let ea = a.buffer_epochs.get(&bid).copied();
+                let eb = b.buffer_epochs.get(&bid).copied();
+                if ea == eb {
+                    ea.map(|ep| (bid, ep))
+                } else {
+                    Some((bid, self.fresh_epoch()))
                 }
-            } else {
-                buffer_epochs.insert(bid, self.fresh_epoch());
-            }
-        }
+            })
+            .collect();
 
         // Mailbox permit survives a join ONLY if present identically on both branches.
         let mailbox_permits: Vec<MailboxPermitEntry> = a
@@ -2029,12 +2022,11 @@ impl<'a> CheckContext<'a> {
             .collect();
 
         // Mailbox word static invariant survives a join ONLY if written on both branches.
-        let mut mailbox_word_ranges = BTreeMap::new();
-        for (&key, &ra) in &a.mailbox_word_ranges {
-            if let Some(&rb) = b.mailbox_word_ranges.get(&key) {
-                mailbox_word_ranges.insert(key, ra.join(rb));
-            }
-        }
+        let mailbox_word_ranges: BTreeMap<(u32, u64), U64Range> = a
+            .mailbox_word_ranges
+            .iter()
+            .filter_map(|(&key, &ra)| b.mailbox_word_ranges.get(&key).map(|&rb| (key, ra.join(rb))))
+            .collect();
 
         let mut joined = FlowEnv {
             slots,
@@ -2199,7 +2191,14 @@ impl<'a> CheckContext<'a> {
                 source_call_site: _,
                 checked_success: _,
             } => U64Range::TOP,
-            _ => unreachable!("pointer provenance handled above"),
+            ValueProvenance::ScratchPtr { .. }
+            | ValueProvenance::ProtectedPtr { .. }
+            | ValueProvenance::OpaqueHandle { .. }
+            | ValueProvenance::WorldArenaPtr { .. } => {
+                return Err(OsTypeError::ProvenanceViolation(
+                    "pointer provenance cannot participate in scalar binary operation".to_string(),
+                ));
+            }
         };
         let rhs_range = match &rhs_slot.prov {
             ValueProvenance::Scalar { range } => *range,
@@ -2211,7 +2210,14 @@ impl<'a> CheckContext<'a> {
                 source_call_site: _,
                 checked_success: _,
             } => U64Range::TOP,
-            _ => unreachable!("pointer provenance handled above"),
+            ValueProvenance::ScratchPtr { .. }
+            | ValueProvenance::ProtectedPtr { .. }
+            | ValueProvenance::OpaqueHandle { .. }
+            | ValueProvenance::WorldArenaPtr { .. } => {
+                return Err(OsTypeError::ProvenanceViolation(
+                    "pointer provenance cannot participate in scalar binary operation".to_string(),
+                ));
+            }
         };
 
         let result_range = U64Range::eval_binop(op, lhs_range, rhs_range);
@@ -2254,9 +2260,14 @@ impl<'a> CheckContext<'a> {
                 slice_end,
                 offset_range,
             } => {
-                let new_lo = u128::from(offset_range.lo) + u128::from(delta.lo);
-                let new_hi = u128::from(offset_range.hi) + u128::from(delta.hi);
-                if new_hi > u128::from(u64::MAX) || new_hi > u128::from(*slice_end) {
+                let new_lo = (u128::from(offset_range.lo)).saturating_add(u128::from(delta.lo));
+                let new_hi = (u128::from(offset_range.hi)).saturating_add(u128::from(delta.hi));
+                let (Ok(lo64), Ok(hi64)) = (u64::try_from(new_lo), u64::try_from(new_hi)) else {
+                    return Err(OsTypeError::OffsetWrapOrOob(format!(
+                        "ScratchPtr addition [{new_lo}..={new_hi}] wraps u64 or exceeds slice end {slice_end}"
+                    )));
+                };
+                if hi64 > *slice_end {
                     return Err(OsTypeError::OffsetWrapOrOob(format!(
                         "ScratchPtr addition [{new_lo}..={new_hi}] wraps u64 or exceeds slice end {slice_end}"
                     )));
@@ -2266,10 +2277,7 @@ impl<'a> CheckContext<'a> {
                     writable: *writable,
                     slice_start: *slice_start,
                     slice_end: *slice_end,
-                    offset_range: U64Range {
-                        lo: new_lo as u64,
-                        hi: new_hi as u64,
-                    },
+                    offset_range: U64Range { lo: lo64, hi: hi64 },
                 })
             }
             ValueProvenance::ProtectedPtr {
@@ -2286,9 +2294,14 @@ impl<'a> CheckContext<'a> {
                         "node is not authorized to derive offset inside protected region `{region_id}`"
                     )));
                 }
-                let new_lo = u128::from(offset_range.lo) + u128::from(delta.lo);
-                let new_hi = u128::from(offset_range.hi) + u128::from(delta.hi);
-                if new_hi > u128::from(u64::MAX) || new_hi > u128::from(*slice_end) {
+                let new_lo = (u128::from(offset_range.lo)).saturating_add(u128::from(delta.lo));
+                let new_hi = (u128::from(offset_range.hi)).saturating_add(u128::from(delta.hi));
+                let (Ok(lo64), Ok(hi64)) = (u64::try_from(new_lo), u64::try_from(new_hi)) else {
+                    return Err(OsTypeError::OffsetWrapOrOob(format!(
+                        "ProtectedPtr `{region_id}` addition [{new_lo}..={new_hi}] wraps u64 or exceeds slice end {slice_end}"
+                    )));
+                };
+                if hi64 > *slice_end {
                     return Err(OsTypeError::OffsetWrapOrOob(format!(
                         "ProtectedPtr `{region_id}` addition [{new_lo}..={new_hi}] wraps u64 or exceeds slice end {slice_end}"
                     )));
@@ -2300,10 +2313,7 @@ impl<'a> CheckContext<'a> {
                     writable: *writable,
                     slice_start: *slice_start,
                     slice_end: *slice_end,
-                    offset_range: U64Range {
-                        lo: new_lo as u64,
-                        hi: new_hi as u64,
-                    },
+                    offset_range: U64Range { lo: lo64, hi: hi64 },
                 })
             }
             ValueProvenance::WorldArenaPtr {
@@ -2311,15 +2321,18 @@ impl<'a> CheckContext<'a> {
                 arena_len,
                 offset_range,
             } => {
-                let new_lo = u128::from(offset_range.lo) + u128::from(delta.lo);
-                let new_hi = u128::from(offset_range.hi) + u128::from(delta.hi);
-                if new_hi > u128::from(u64::MAX) || new_hi > u128::from(*arena_len) {
+                let new_lo = (u128::from(offset_range.lo)).saturating_add(u128::from(delta.lo));
+                let new_hi = (u128::from(offset_range.hi)).saturating_add(u128::from(delta.hi));
+                let (Ok(lo64), Ok(hi64)) = (u64::try_from(new_lo), u64::try_from(new_hi)) else {
+                    return Err(OsTypeError::OffsetWrapOrOob(format!(
+                        "WorldArenaPtr addition [{new_lo}..={new_hi}] wraps u64 or exceeds arena length {arena_len}"
+                    )));
+                };
+                if hi64 > *arena_len {
                     return Err(OsTypeError::OffsetWrapOrOob(format!(
                         "WorldArenaPtr addition [{new_lo}..={new_hi}] wraps u64 or exceeds arena length {arena_len}"
                     )));
                 }
-                let lo64 = new_lo as u64;
-                let hi64 = new_hi as u64;
                 if let Some(layout) = self.world_arenas.get(base_id) {
                     // Check if the derived pointer lands cleanly inside one declared subregion!
                     for sub in &layout.subregions {
@@ -2479,11 +2492,19 @@ impl<'a> CheckContext<'a> {
 
         let lhs_const = match &lhs.prov {
             ValueProvenance::Scalar { range } => range.as_exact(),
-            _ => None,
+            ValueProvenance::ScratchPtr { .. }
+            | ValueProvenance::ProtectedPtr { .. }
+            | ValueProvenance::OpaqueHandle { .. }
+            | ValueProvenance::WorldArenaPtr { .. }
+            | ValueProvenance::Permit { .. } => None,
         };
         let rhs_const = match &rhs.prov {
             ValueProvenance::Scalar { range } => range.as_exact(),
-            _ => None,
+            ValueProvenance::ScratchPtr { .. }
+            | ValueProvenance::ProtectedPtr { .. }
+            | ValueProvenance::OpaqueHandle { .. }
+            | ValueProvenance::WorldArenaPtr { .. }
+            | ValueProvenance::Permit { .. } => None,
         };
 
         // 2. Permit/status comparison against 0!
@@ -2517,7 +2538,7 @@ impl<'a> CheckContext<'a> {
             match op {
                 ScalarBinOp::Ult => {
                     if c > 0 {
-                        if let Some(r) = lr.intersect(U64Range { lo: 0, hi: c - 1 }) {
+                        if let Some(r) = lr.intersect(U64Range { lo: 0, hi: c.saturating_sub(1) }) {
                             fact.then_scalar.push(ScalarRefine {
                                 slot: lhs_idx,
                                 expected_value_id: lhs.value_id,
@@ -2570,7 +2591,7 @@ impl<'a> CheckContext<'a> {
                 }
                 ScalarBinOp::Ule if c > 0 => {
                     // c <= rhs => else has rhs < c
-                    if let Some(r) = rr.intersect(U64Range { lo: 0, hi: c - 1 }) {
+                    if let Some(r) = rr.intersect(U64Range { lo: 0, hi: c.saturating_sub(1) }) {
                         fact.else_scalar.push(ScalarRefine {
                             slot: rhs_idx,
                             expected_value_id: rhs.value_id,
@@ -2713,7 +2734,7 @@ impl<'a> CheckContext<'a> {
                 if let Some(layout) = self.world_arenas.get(base_id) {
                     for sub in &layout.subregions {
                         let sub_lo = u128::from(sub.start_offset);
-                        let sub_hi = sub_lo + u128::from(sub.len_bytes);
+                        let sub_hi = sub_lo.saturating_add(u128::from(sub.len_bytes));
                         let overlaps = !(hi <= sub_lo || sub_hi <= lo);
                         if !overlaps {
                             continue;
@@ -2766,7 +2787,7 @@ impl<'a> CheckContext<'a> {
         // Check whether this exact 8-byte aligned load from a ScratchPtr materializes a live
         // mailbox permit produced by an authority call!
         let mut materialized_permit: Option<ValueProvenance> = None;
-        if width == LoadWidth::U64 && lo + 8 == hi {
+        if width == LoadWidth::U64 && lo.saturating_add(8) == hi {
             if let Some(mb) = env
                 .mailbox_permits
                 .iter()
@@ -2830,7 +2851,7 @@ impl<'a> CheckContext<'a> {
         let (base_id, lo, hi) = self.check_mem_access(rc, width_bytes, base, idx, true, env)?;
         self.bump_buffer_epoch(env, base_id);
         Self::invalidate_mailbox_overlap(env, base_id, lo, hi);
-        if !is_be && width == StoreWidth::U64 && lo + 8 == hi {
+        if !is_be && width == StoreWidth::U64 && lo.saturating_add(8) == hi {
             if let Ok(lo64) = u64::try_from(lo) {
                 env.mailbox_word_ranges
                     .insert((base_id, lo64), scalar_range);
@@ -2870,7 +2891,7 @@ impl<'a> CheckContext<'a> {
         };
 
         // Builtins may ONLY touch ScratchPtr arguments (NEVER OpaqueHandle, ProtectedPtr, or Permit!).
-        let mut views: Vec<(usize, u32, bool, u128, u128)> = Vec::new();
+        let mut views: Vec<(usize, u32, bool, u128, u128)> = Vec::with_capacity(args.len());
         for (i, &slot) in args.iter().enumerate() {
             match &env.slots[slot].prov {
                 ValueProvenance::OpaqueHandle {
@@ -3026,7 +3047,7 @@ impl<'a> CheckContext<'a> {
 
         // 1. Validate every argument's provenance, region ownership, bounds (before wrap!), and
         //    collect buffer views for pairwise disjoint writable borrow checking.
-        let mut views: Vec<(usize, u32, bool, u128, u128)> = Vec::new();
+        let mut views: Vec<(usize, u32, bool, u128, u128)> = Vec::with_capacity(args.len());
         for (i, (&arg_slot, param_kind)) in
             args.iter().zip(contract.param_kinds.iter()).enumerate()
         {
@@ -3095,7 +3116,7 @@ impl<'a> CheckContext<'a> {
                             )));
                         }
                         let view_lo = u128::from(*slice_start);
-                        let view_hi = view_lo + u128::from(req_spec.byte_len);
+                        let view_hi = view_lo.saturating_add(u128::from(req_spec.byte_len));
                         if view_hi > u128::from(*slice_end) || view_hi > u128::from(u64::MAX) {
                             return Err(OsTypeError::OffsetWrapOrOob(format!(
                                 "CallSW `{}` arg {i} protected region `{}` size {} exceeds slice [{slice_start}..{slice_end})",
@@ -3950,8 +3971,8 @@ fn check_math_bounds(
     slice_end: u64,
     label: &str,
 ) -> Result<(u128, u128), OsTypeError> {
-    let access_lo = u128::from(base_off.lo) + u128::from(idx.lo);
-    let access_hi = u128::from(base_off.hi) + u128::from(idx.hi) + u128::from(width_bytes);
+    let access_lo = (u128::from(base_off.lo)).saturating_add(u128::from(idx.lo));
+    let access_hi = ((u128::from(base_off.hi)).saturating_add(u128::from(idx.hi))).saturating_add(u128::from(width_bytes));
     if access_hi > u128::from(u64::MAX) {
         return Err(OsTypeError::OffsetWrapOrOob(format!(
             "`{label}` memory access offset+width [{access_lo}..{access_hi}) wraps u64"
@@ -3986,7 +4007,7 @@ fn extract_buffer_call_view(
                 )));
             }
             let view_lo = u128::from(offset_range.lo);
-            let view_hi = u128::from(offset_range.hi) + u128::from(req_len);
+            let view_hi = (u128::from(offset_range.hi)).saturating_add(u128::from(req_len));
             if view_hi > u128::from(u64::MAX)
                 || view_lo < u128::from(*slice_start)
                 || view_hi > u128::from(*slice_end)
@@ -4040,7 +4061,7 @@ fn check_pairwise_view_disjointness(
 ) -> Result<(), OsTypeError> {
     for a_pos in 0..views.len() {
         let (arg_a, base_a, write_a, lo_a, hi_a) = views[a_pos];
-        for &(arg_b, base_b, write_b, lo_b, hi_b) in &views[a_pos + 1..] {
+        for &(arg_b, base_b, write_b, lo_b, hi_b) in &views[a_pos.saturating_add(1)..] {
             if base_a != base_b {
                 continue;
             }
@@ -4106,7 +4127,11 @@ fn check_permit_production_guards(
                 }
                 Some((*base_id, abs_off))
             }
-            _ => None,
+            ValueProvenance::Scalar { .. }
+            | ValueProvenance::ProtectedPtr { .. }
+            | ValueProvenance::OpaqueHandle { .. }
+            | ValueProvenance::WorldArenaPtr { .. }
+            | ValueProvenance::Permit { .. } => None,
         }) else {
             return false;
         };
@@ -4478,14 +4503,17 @@ pub fn check_os_node(
         };
 
     // Validate param_roles against ast.entry_pre() and construct initial provenance environment.
-    let mut world_arenas: BTreeMap<u32, WorldArenaLayout> = BTreeMap::new();
+    let mut world_arena_entries: Vec<(u32, WorldArenaLayout)> = Vec::with_capacity(role.param_roles.len());
     let mut initial_slots: Vec<SlotState> = Vec::with_capacity(ast.num_slots());
-    let mut initial_epochs: BTreeMap<u32, u64> = BTreeMap::new();
+    let mut initial_epoch_entries: Vec<(u32, u64)> = Vec::with_capacity(role.param_roles.len());
     let mut next_value_id = 1u64;
     let mut primitive_region_present = false;
 
     for (idx, prole) in role.param_roles.iter().enumerate() {
-        let base_id = (idx as u32) + 1;
+        let idx_u32 = u32::try_from(idx).map_err(|_| {
+            OsTypeError::InvalidRoleRule(format!("param index {idx} exceeds u32"))
+        })?;
+        let base_id = idx_u32.saturating_add(1);
         let prov = match prole {
             ParamRole::Scalar { min, max } => {
                 let declared = U64Range::new(*min, *max)?;
@@ -4526,7 +4554,7 @@ pub fn check_os_node(
                         "param {idx} ScratchBuffer({len_bytes}, writable={writable}) not backed by program @pre"
                     )));
                 }
-                initial_epochs.insert(base_id, 1);
+                initial_epoch_entries.push((base_id, 1));
                 ValueProvenance::ScratchPtr {
                     base_id,
                     writable: *writable,
@@ -4548,7 +4576,7 @@ pub fn check_os_node(
                         spec.region_id, spec.byte_len
                     )));
                 }
-                initial_epochs.insert(base_id, 1);
+                initial_epoch_entries.push((base_id, 1));
                 if let Some((ref owned_auth, ref owned_spec)) = owned_primitive_region {
                     if owned_auth == &spec.authority_id && owned_spec.region_id == spec.region_id {
                         if owned_spec != spec {
@@ -4613,7 +4641,7 @@ pub fn check_os_node(
                         ));
                     }
                     let lo = u128::from(sub.start_offset);
-                    let hi = lo + u128::from(sub.len_bytes);
+                    let hi = lo.saturating_add(u128::from(sub.len_bytes));
                     if hi > u128::from(*len_bytes) {
                         return Err(OsTypeError::InvalidRoleRule(format!(
                             "WorldArena subregion [{lo}..{hi}) exceeds arena length {len_bytes}"
@@ -4644,13 +4672,13 @@ pub fn check_os_node(
                         )));
                     }
                 }
-                initial_epochs.insert(base_id, 1);
-                world_arenas.insert(
+                initial_epoch_entries.push((base_id, 1));
+                world_arena_entries.push((
                     base_id,
                     WorldArenaLayout {
                         subregions: subregions.clone(),
                     },
-                );
+                ));
                 ValueProvenance::WorldArenaPtr {
                     base_id,
                     arena_len: *len_bytes,
@@ -4664,8 +4692,10 @@ pub fn check_os_node(
             status_of_permit: None,
             cond_fact: None,
         });
-        next_value_id += 1;
+        next_value_id = next_value_id.saturating_add(1);
     }
+    let world_arenas: BTreeMap<u32, WorldArenaLayout> = world_arena_entries.into_iter().collect();
+    let initial_epochs: BTreeMap<u32, u64> = initial_epoch_entries.into_iter().collect();
 
     if owned_primitive_region.is_some() && !primitive_region_present {
         return Err(OsTypeError::InvalidRoleRule(format!(
@@ -4683,7 +4713,7 @@ pub fn check_os_node(
             status_of_permit: None,
             cond_fact: None,
         });
-        next_value_id += 1;
+        next_value_id = next_value_id.saturating_add(1);
     }
 
     let mut env = FlowEnv {

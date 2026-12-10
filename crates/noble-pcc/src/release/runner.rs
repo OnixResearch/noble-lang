@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::rc::Rc;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::pcc_elf::apply_scrubbed_lean_env_with_paths;
 use crate::pcc_linked::VerifiedOleanBytes;
@@ -393,7 +393,6 @@ pub(super) fn run_pinned_cmd_bounded(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let started = Instant::now();
     let mut child = cmd.spawn().map_err(|e| {
         ReleaseDenial::new(
             "E_RELEASE_SUBPROCESS_IO",
@@ -417,28 +416,31 @@ pub(super) fn run_pinned_cmd_bounded(
     let stdout_handle = spawn_bounded_reader(stdout_pipe, max_stdout_bytes);
     let stderr_handle = spawn_bounded_reader(stderr_pipe, max_stderr_bytes);
 
-    let deadline = Duration::from_millis(timeout_ms.max(1));
+    let poll_ms: u64 = 10;
+    let timeout_limit_ms = timeout_ms.max(1);
+    let mut elapsed_ms: u64 = 0;
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break st,
             Ok(None) => {
-                if started.elapsed() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = stdout_handle.join();
-                    let _ = stderr_handle.join();
+                if elapsed_ms >= timeout_limit_ms {
+                    if child.kill().is_err() {}
+                    if child.wait().is_err() {}
+                    if stdout_handle.join().is_err() {}
+                    if stderr_handle.join().is_err() {}
                     return Err(ReleaseDenial::new(
                         "E_RELEASE_SUBPROCESS_TIMEOUT",
                         format!("pinned `{label}` exceeded timeout of {timeout_ms} ms"),
                     ));
                 }
-                thread::sleep(Duration::from_millis(10));
+                thread::sleep(Duration::from_millis(poll_ms));
+                elapsed_ms = elapsed_ms.saturating_add(poll_ms);
             }
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = stdout_handle.join();
-                let _ = stderr_handle.join();
+                if child.kill().is_err() {}
+                if child.wait().is_err() {}
+                if stdout_handle.join().is_err() {}
+                if stderr_handle.join().is_err() {}
                 return Err(ReleaseDenial::new(
                     "E_RELEASE_SUBPROCESS_IO",
                     format!("failed waiting on pinned `{label}`: {e}"),
@@ -446,8 +448,6 @@ pub(super) fn run_pinned_cmd_bounded(
             }
         }
     };
-
-    let elapsed_ms = started.elapsed().as_millis() as u64;
     let (stdout_bytes, stdout_truncated) = stdout_handle
         .join()
         .map_err(|_| {
@@ -764,7 +764,7 @@ impl ExportDag {
             let line = line_res.map_err(|e| {
                 ReleaseDenial::new(
                     "E_RELEASE_EXPORT_INVALID",
-                    format!("leanexport NDJSON read error at line {}: {e}", line_idx + 1),
+                    format!("leanexport NDJSON read error at line {}: {e}", line_idx.saturating_add(1)),
                 )
             })?;
             let trimmed = line.trim();
@@ -774,7 +774,7 @@ impl ExportDag {
             let item: serde_json::Value = serde_json::from_str(trimmed).map_err(|e| {
                 ReleaseDenial::new(
                     "E_RELEASE_EXPORT_INVALID",
-                    format!("malformed leanexport NDJSON at line {}: {e}", line_idx + 1),
+                    format!("malformed leanexport NDJSON at line {}: {e}", line_idx.saturating_add(1)),
                 )
             })?;
 
@@ -814,8 +814,8 @@ impl ExportDag {
             }
 
             if let Some(ie) = item.get("ie").and_then(|v| v.as_u64()) {
-                let node = parse_export_expr(&item);
-                exprs.insert(ie, node);
+                if exprs.len() >= 4_000_000 { return Err(ReleaseDenial::new("E_RELEASE_EXPORT_INVALID", "leanexport expr table exceeded safety bound")); }
+                exprs.insert(ie, parse_export_expr(&item));
                 continue;
             }
 
@@ -884,13 +884,8 @@ impl ExportDag {
                             .get("levelParams")
                             .and_then(|v| v.as_array())
                             .is_some_and(|arr| arr.is_empty());
-                        defs.insert(
-                            name.clone(),
-                            ExportDef {
-                                level_params_empty,
-                                value_expr,
-                            },
-                        );
+                        if defs.len() >= 1_000_000 { return Err(ReleaseDenial::new("E_RELEASE_EXPORT_INVALID", "leanexport def table exceeded safety bound")); }
+                        defs.insert(name.clone(), ExportDef { level_params_empty, value_expr });
                     }
                 }
             }
@@ -908,10 +903,7 @@ impl ExportDag {
 
     fn strip_mdata(&self, mut id: u64) -> u64 {
         for _ in 0..64 {
-            match self.exprs.get(&id) {
-                Some(ExportExpr::MData { expr }) => id = *expr,
-                _ => break,
-            }
+            if let Some(ExportExpr::MData { expr }) = self.exprs.get(&id) { id = *expr; } else { break; }
         }
         id
     }
@@ -920,54 +912,45 @@ impl ExportDag {
         let id = self.strip_mdata(id);
         match self.exprs.get(&id)? {
             ExportExpr::Const { name } => self.names.get(name).map(String::as_str),
-            _ => None,
+            ExportExpr::BVar(_) | ExportExpr::Sort | ExportExpr::App { .. } | ExportExpr::Lam { .. } | ExportExpr::ForallE { .. } | ExportExpr::LetE { .. } | ExportExpr::Proj { .. } | ExportExpr::NatVal(_) | ExportExpr::StrVal(_) | ExportExpr::MData { .. } | ExportExpr::Other => None,
         }
     }
 
     fn unfold_app(&self, id: u64) -> (u64, Vec<u64>) {
         let mut cur = self.strip_mdata(id);
-        let mut args = Vec::new();
+        let mut args = Vec::with_capacity(16);
         let mut steps = 0usize;
         while steps < MAX_EXPORT_EXPR_DEPTH {
-            match self.exprs.get(&cur) {
-                Some(ExportExpr::App { fn_id, arg_id }) => {
-                    args.push(*arg_id);
-                    cur = self.strip_mdata(*fn_id);
-                    steps += 1;
-                }
-                _ => break,
-            }
+            if let Some(ExportExpr::App { fn_id, arg_id }) = self.exprs.get(&cur) {
+                args.push(*arg_id);
+                cur = self.strip_mdata(*fn_id);
+                steps = steps.saturating_add(1);
+            } else { break; }
         }
         args.reverse();
         (cur, args)
     }
 
     fn peel_foralls(&self, mut id: u64) -> (Vec<u64>, u64) {
-        let mut binders = Vec::new();
+        let mut binders = Vec::with_capacity(16);
         for _ in 0..MAX_EXPORT_EXPR_DEPTH {
             id = self.strip_mdata(id);
-            match self.exprs.get(&id) {
-                Some(ExportExpr::ForallE { ty, body }) => {
-                    binders.push(*ty);
-                    id = *body;
-                }
-                _ => break,
-            }
+            if let Some(ExportExpr::ForallE { ty, body }) = self.exprs.get(&id) {
+                binders.push(*ty);
+                id = *body;
+            } else { break; }
         }
         (binders, id)
     }
 
     fn peel_lets(&self, mut id: u64) -> (Vec<u64>, u64) {
-        let mut vals = Vec::new();
+        let mut vals = Vec::with_capacity(16);
         for _ in 0..MAX_EXPORT_EXPR_DEPTH {
             id = self.strip_mdata(id);
-            match self.exprs.get(&id) {
-                Some(ExportExpr::LetE { val, body }) => {
-                    vals.push(*val);
-                    id = *body;
-                }
-                _ => break,
-            }
+            if let Some(ExportExpr::LetE { val, body }) = self.exprs.get(&id) {
+                vals.push(*val);
+                id = *body;
+            } else { break; }
         }
         (vals, id)
     }
@@ -976,13 +959,10 @@ impl ExportDag {
         let mut count = 0usize;
         for _ in 0..MAX_EXPORT_EXPR_DEPTH {
             id = self.strip_mdata(id);
-            match self.exprs.get(&id) {
-                Some(ExportExpr::Lam { body }) => {
-                    count += 1;
-                    id = *body;
-                }
-                _ => break,
-            }
+            if let Some(ExportExpr::Lam { body }) = self.exprs.get(&id) {
+                count = count.saturating_add(1);
+                id = *body;
+            } else { break; }
         }
         (count, id)
     }
@@ -994,7 +974,7 @@ impl ExportDag {
             if self.const_name(head) == Some("Exists") && args.len() == 2 {
                 let lam_id = self.strip_mdata(args[1]);
                 if let Some(ExportExpr::Lam { body }) = self.exprs.get(&lam_id) {
-                    count += 1;
+                    count = count.saturating_add(1);
                     id = *body;
                     continue;
                 }
@@ -1005,14 +985,14 @@ impl ExportDag {
     }
 
     fn peel_and_chain(&self, id: u64) -> Vec<u64> {
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(16);
         let mut stack = vec![id];
         let mut steps = 0usize;
         while let Some(cur) = stack.pop() {
             if steps >= MAX_EXPORT_EXPR_DEPTH {
                 break;
             }
-            steps += 1;
+            steps = steps.saturating_add(1);
             let (head, args) = self.unfold_app(cur);
             if self.const_name(head) == Some("And") && args.len() == 2 {
                 stack.push(args[1]);
@@ -1149,10 +1129,10 @@ impl ExportDag {
                     Some("Nat.succ") if args.len() == 1 => {
                         self.decode_nat_val(args[0])?.checked_add(1)
                     }
-                    _ => None,
+                    Some(_) | None => None,
                 }
             }
-            _ => None,
+            ExportExpr::BVar(_) | ExportExpr::Sort | ExportExpr::Lam { .. } | ExportExpr::ForallE { .. } | ExportExpr::LetE { .. } | ExportExpr::Proj { .. } | ExportExpr::StrVal(_) | ExportExpr::MData { .. } | ExportExpr::Other => None,
         }
     }
 
@@ -1201,7 +1181,7 @@ impl ExportDag {
                 let v = self.decode_nat_val(args[0])?;
                 u8::try_from(v).ok()
             }
-            _ => None,
+            Some(_) | None => None,
         }
     }
 
@@ -1219,7 +1199,7 @@ impl ExportDag {
         let max_steps = MAX_DECODED_EXPORT_BYTES.saturating_mul(32);
 
         while let Some((cur_id, chunked, env)) = stack.pop() {
-            steps += 1;
+            steps = steps.saturating_add(1);
             if steps > max_steps {
                 return Err(ReleaseDenial::new(
                     "E_RELEASE_EXPORT_BYTES_MISMATCH",
@@ -1247,7 +1227,7 @@ impl ExportDag {
                     stack.push((val_id, chunked, val_env));
                     continue;
                 }
-                _ => {}
+                Some(_) | None => {}
             }
 
             let (head, args) = self.unfold_app(stripped);
@@ -1563,7 +1543,7 @@ impl ExportDag {
                     None
                 }
             }
-            _ => None,
+            Some(_) | None => None,
         }
     }
 
@@ -1586,7 +1566,7 @@ impl ExportDag {
                         self.names.get(name).map(String::as_str).unwrap_or("?").to_string()
                     }
                     Some(ExportExpr::BVar(b)) => format!("BVar({b})"),
-                    _ => "<expr>".to_string(),
+                    Some(_) | None => "<expr>".to_string(),
                 };
                 format!("App({h}, arity={})", args.len())
             }
@@ -1621,7 +1601,7 @@ impl ExportDag {
             }
             ExpectedExprSpec::BVar(expected_idx) => match self.exprs.get(&id) {
                 Some(ExportExpr::BVar(actual)) if *actual == *expected_idx => Ok(()),
-                _ => Err(err(format!("expected BVar({expected_idx}), got `{}`", self.describe_expr_brief(id)))),
+                Some(_) | None => Err(err(format!("expected BVar({expected_idx}), got `{}`", self.describe_expr_brief(id)))),
             },
             ExpectedExprSpec::NatLit(expected_nat) => {
                 let actual = self.decode_nat_val(id);
@@ -1638,7 +1618,7 @@ impl ExportDag {
             }
             ExpectedExprSpec::StrLit(expected_str) => match self.exprs.get(&id) {
                 Some(ExportExpr::StrVal(actual)) if actual == expected_str => Ok(()),
-                _ => Err(err(format!("expected StrVal({expected_str:?}), got `{}`", self.describe_expr_brief(id)))),
+                Some(_) | None => Err(err(format!("expected StrVal({expected_str:?}), got `{}`", self.describe_expr_brief(id)))),
             },
             ExpectedExprSpec::ProofOrInstanceWildcard => Ok(()),
             ExpectedExprSpec::BitVecLit { width, val } => {
@@ -1660,11 +1640,11 @@ impl ExportDag {
                     self.verify_expr_spec(thm_name, &format!("{context}.forall.ty"), *ty, expected_ty)?;
                     self.verify_expr_spec(thm_name, &format!("{context}.forall.body"), *body, expected_body)
                 }
-                _ => Err(err(format!("expected ForallE, got `{}`", self.describe_expr_brief(id)))),
+                Some(_) | None => Err(err(format!("expected ForallE, got `{}`", self.describe_expr_brief(id)))),
             },
             ExpectedExprSpec::Lam { body: expected_body } => match self.exprs.get(&id) {
                 Some(ExportExpr::Lam { body }) => self.verify_expr_spec(thm_name, &format!("{context}.lam.body"), *body, expected_body),
-                _ => Err(err(format!("expected Lam, got `{}`", self.describe_expr_brief(id)))),
+                Some(_) | None => Err(err(format!("expected Lam, got `{}`", self.describe_expr_brief(id)))),
             },
             ExpectedExprSpec::App { head_const, exact_arity, tail_args, required_consts } => {
                 let (head, args) = self.unfold_app(id);
@@ -1679,9 +1659,9 @@ impl ExportDag {
                 if args.len() < tail_args.len() {
                     return Err(err(format!("App `{head_const}` has {} args, fewer than {} required tail args", args.len(), tail_args.len())));
                 }
-                let start = args.len() - tail_args.len();
+                let start = (args.len()).saturating_sub(tail_args.len());
                 for (offset, (&actual_arg, exp_arg)) in args[start..].iter().zip(tail_args.iter()).enumerate() {
-                    self.verify_expr_spec(thm_name, &format!("{context}.{head_const}.arg[{}]", start + offset), actual_arg, exp_arg)?;
+                    self.verify_expr_spec(thm_name, &format!("{context}.{head_const}.arg[{}]", start.saturating_add(offset)), actual_arg, exp_arg)?;
                 }
                 self.require_consts_in(TY, id, required_consts, &format!("theorem `{thm_name}` {context}: operand"))
             }
@@ -1847,7 +1827,7 @@ impl ByteEvalEnv {
                     if idx == 0 {
                         return Some((*val_id, Rc::clone(val_env)));
                     }
-                    idx -= 1;
+                    idx = idx.saturating_sub(1);
                     cur = parent;
                 }
             }
@@ -1999,13 +1979,13 @@ pub(super) fn parse_and_audit_print_axioms(
         let trimmed = lines[i].trim();
         if trimmed == header_none {
             found = true;
-            i += 1;
+            i = i.saturating_add(1);
             continue;
         }
         if let Some(rest) = trimmed.strip_prefix(&header_deps) {
             let mut combined = rest.to_string();
             while !combined.trim_end().ends_with(']') {
-                i += 1;
+                i = i.saturating_add(1);
                 if i >= lines.len() {
                     return Err(ReleaseDenial::new(
                         "E_RELEASE_AXIOM_AUDIT_FAILED",
@@ -2043,7 +2023,7 @@ pub(super) fn parse_and_audit_print_axioms(
                 axioms.insert(ax.to_string());
             }
         }
-        i += 1;
+        i = i.saturating_add(1);
     }
 
     if !found {
@@ -2800,6 +2780,7 @@ pub(super) fn run_private_dual_kernel_check(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     /// Pure-Rust builder for synthetic `leanexport` NDJSON DAGs (zero Nix toolchain required).
     struct TestExportBuilder {

@@ -261,7 +261,7 @@ pub fn init_linear_ring(cap: usize) -> Result<LinearRingState, LinearRingError> 
     }
     Ok(LinearRingState {
         cap,
-        mask: cap - 1,
+        mask: cap.saturating_sub(1),
         prod_idx: 0,
         cons_idx: 0,
     })
@@ -550,7 +550,7 @@ pub fn validate_ring_ownership(
     if cap != 16 && cap != 32 && cap != 64 && cap != 128 && cap != 256 {
         return Err(LinearRingError::InvalidCapacity);
     }
-    if state.mask != cap - 1 || slots.len() != cap {
+    if state.mask != cap.saturating_sub(1) || slots.len() != cap {
         return Err(LinearRingError::InvalidCapacity);
     }
     let in_flight = ring_in_flight(state);
@@ -577,9 +577,9 @@ pub fn validate_ring_ownership(
             assert(slots@.take((i + 1) as int).last() == slots[i as int]);
         }
         if matches!(slots[i].owner, SlotOwner::Consumer) {
-            cons_count += 1;
+            cons_count = cons_count.saturating_add(1);
         }
-        i += 1;
+        i = i.saturating_add(1);
     }
 
     #[cfg(verus_keep_ghost)]

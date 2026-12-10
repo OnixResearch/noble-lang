@@ -50,7 +50,7 @@ enum RootState {
 }
 
 fn tokenize_affine(src: &str) -> Result<Vec<ATok>, String> {
-    let mut flat = Vec::new();
+    let mut flat = Vec::with_capacity(src.len().saturating_div(4).max(16));
     for line in src.lines() {
         let stripped = line.split('#').next().unwrap_or(line);
         let stripped = stripped.split("//").next().unwrap_or(stripped);
@@ -76,22 +76,22 @@ fn tokenize_affine(src: &str) -> Result<Vec<ATok>, String> {
         }
     }
     fn parse(flat: &[String], pos: &mut usize, stop: bool) -> Result<Vec<ATok>, String> {
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(flat.len().saturating_sub(*pos));
         while *pos < flat.len() {
             match flat[*pos].as_str() {
                 "]" => {
                     if stop {
-                        *pos += 1;
+                        *pos = (*pos).saturating_add(1);
                         return Ok(out);
                     }
                     return Err("E_AFFINE_SYNTAX: unexpected `]`".into());
                 }
                 "[" => {
-                    *pos += 1;
+                    *pos = (*pos).saturating_add(1);
                     out.push(ATok::Quote(parse(flat, pos, true)?));
                 }
                 w => {
-                    *pos += 1;
+                    *pos = (*pos).saturating_add(1);
                     out.push(ATok::Word(w.to_string()));
                 }
             }
@@ -114,10 +114,9 @@ struct AffineChecker {
 
 impl AffineChecker {
     fn new(num_buffers: usize) -> Self {
-        let mut roots = BTreeMap::new();
-        for b in 0..num_buffers {
-            roots.insert(b, RootState::Live);
-        }
+        let roots: BTreeMap<usize, RootState> = (0..num_buffers)
+            .map(|b| (b, RootState::Live))
+            .collect();
         Self {
             num_buffers,
             roots,
@@ -135,7 +134,7 @@ impl AffineChecker {
         }
         match self.roots.get(&idx) {
             Some(RootState::Live) => {
-                self.linear_ops_checked += 1;
+                self.linear_ops_checked = self.linear_ops_checked.saturating_add(1);
                 Ok(())
             }
             Some(RootState::Moved) => Err(format!(
@@ -211,7 +210,7 @@ impl AffineChecker {
                 let _idx = stack.pop().ok_or("E_AFFINE_STACK: buf.load idx")?;
                 match stack.pop() {
                     Some(TyVal::LinearBuf(id)) => {
-                        self.linear_ops_checked += 1;
+                        self.linear_ops_checked = self.linear_ops_checked.saturating_add(1);
                         stack.push(TyVal::LinearBuf(id));
                         stack.push(TyVal::Data);
                         return Ok(());
@@ -225,7 +224,7 @@ impl AffineChecker {
             }
             "buf.free" => match stack.pop() {
                 Some(TyVal::LinearBuf(_)) => {
-                    self.linear_ops_checked += 1;
+                    self.linear_ops_checked = self.linear_ops_checked.saturating_add(1);
                     return Ok(());
                 }
                 other => {
@@ -245,7 +244,7 @@ impl AffineChecker {
                                 "E_AFFINE_ALIAS_VIOLATION: overlapping mutable buffer provenance `buf{r1}` passed twice"
                             ));
                         }
-                        self.linear_ops_checked += 1;
+                        self.linear_ops_checked = self.linear_ops_checked.saturating_add(1);
                         stack.push(TyVal::Data);
                         return Ok(());
                     }
@@ -267,7 +266,7 @@ impl AffineChecker {
                         "E_AFFINE_DUP_LINEAR: cannot duplicate linear Buffer handle `buf{id}` (`dup` requires Copy/Data)"
                     ));
                 }
-                self.dup_copy_checks += 1;
+                self.dup_copy_checks = self.dup_copy_checks.saturating_add(1);
                 stack.push(top);
                 return Ok(());
             }
@@ -275,13 +274,13 @@ impl AffineChecker {
                 if stack.len() < 2 {
                     return Err("E_AFFINE_STACK: underflow at `over`".into());
                 }
-                let v = stack[stack.len() - 2].clone();
+                let v = stack[(stack.len()).saturating_sub(2)].clone();
                 if let TyVal::LinearBuf(id) = v {
                     return Err(format!(
                         "E_AFFINE_DUP_LINEAR: cannot duplicate linear Buffer handle `buf{id}` via `over` (`over` requires Copy/Data)"
                     ));
                 }
-                self.dup_copy_checks += 1;
+                self.dup_copy_checks = self.dup_copy_checks.saturating_add(1);
                 stack.push(v);
                 return Ok(());
             }
@@ -297,12 +296,9 @@ impl AffineChecker {
                 return Ok(());
             }
             "rot" => {
-                if stack.len() < 3 {
-                    return Err("E_AFFINE_STACK: underflow at `rot`".into());
-                }
-                let c = stack.pop().unwrap();
-                let b = stack.pop().unwrap();
-                let a = stack.pop().unwrap();
+                let c = stack.pop().ok_or("E_AFFINE_STACK: underflow at `rot`")?;
+                let b = stack.pop().ok_or("E_AFFINE_STACK: underflow at `rot`")?;
+                let a = stack.pop().ok_or("E_AFFINE_STACK: underflow at `rot`")?;
                 stack.push(b);
                 stack.push(c);
                 stack.push(a);
@@ -501,30 +497,30 @@ pub fn audit_lowered_llvm_provenance(
         if line.contains("inttoptr") {
             return Err(format!(
                 "E_LLVM_INTTOPTR (line {}): pointer laundering via `inttoptr` forbidden in audited Noble LLVM IR",
-                line_no + 1
+                line_no.saturating_add(1)
             ));
         }
         if line.contains("ptrtoint") {
             return Err(format!(
                 "E_LLVM_PTRTOINT (line {}): provenance stripping via `ptrtoint` forbidden in audited Noble LLVM IR",
-                line_no + 1
+                line_no.saturating_add(1)
             ));
         }
         if line.starts_with("store ptr %buf_") || line.contains("store ptr %buf_") {
             return Err(format!(
                 "E_LLVM_PTR_ESCAPE (line {}): escaping linear buffer pointer `%buf_` to memory forbidden",
-                line_no + 1
+                line_no.saturating_add(1)
             ));
         }
         if line.starts_with("define ") && line.contains("noalias") {
             let count = line.matches("noalias").count();
-            noalias_params_checked += count;
+            noalias_params_checked = noalias_params_checked.saturating_add(count);
             match upstream_cert {
                 Some(c) if c.proven_disjoint_buffers && count <= c.num_buffers => {}
-                _ => {
+                Some(_) | None => {
                     return Err(format!(
                         "E_LLVM_UNJUSTIFIED_NOALIAS (line {}): `noalias` emitted without valid upstream AffineProofCertificate",
-                        line_no + 1
+                        line_no.saturating_add(1)
                     ));
                 }
             }

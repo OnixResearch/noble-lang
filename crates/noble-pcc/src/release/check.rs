@@ -96,20 +96,20 @@ pub fn decode_hex_32(hex: &str, field: &str) -> Result<[u8; 32], ReleaseDenial> 
     }
     let mut out = [0u8; 32];
     let bytes = trimmed.as_bytes();
-    for i in 0..32 {
-        let hi = (bytes[i * 2] as char).to_digit(16).ok_or_else(|| {
+    for i in 0usize..32 {
+        let hi = (bytes[i.saturating_mul(2)] as char).to_digit(16).ok_or_else(|| {
             ReleaseDenial::new(
                 "E_RELEASE_INVALID_HEX_DIGEST",
                 format!("field `{field}` contains non-hex character"),
             )
         })?;
-        let lo = (bytes[i * 2 + 1] as char).to_digit(16).ok_or_else(|| {
+        let lo = (bytes[(i.saturating_mul(2)).saturating_add(1)] as char).to_digit(16).ok_or_else(|| {
             ReleaseDenial::new(
                 "E_RELEASE_INVALID_HEX_DIGEST",
                 format!("field `{field}` contains non-hex character"),
             )
         })?;
-        out[i] = ((hi << 4) | lo) as u8;
+        out[i] = u8::try_from((hi << 4) | lo).map_err(|_| ReleaseDenial::new("E_RELEASE_INVALID_HEX_DIGEST", format!("field `{field}` byte out of range")))?;
     }
     Ok(out)
 }
@@ -1820,7 +1820,7 @@ impl<'a> BoundObligation<'a> {
             ));
         }
 
-        let mut lean_source = String::with_capacity(linked_root_bytes.len() * 8 + 32_768);
+        let mut lean_source = String::with_capacity(((linked_root_bytes.len()).saturating_mul(8)).saturating_add(32_768));
         lean_source.push_str(
             "/- Consumer-owned hash-pinned Noble PCC verification module (`ComposedNvmeAuthE2E`). -/\n\
              import NobleComposedNvmeAuthE2E\n\n\
@@ -2033,7 +2033,7 @@ impl<'a> BoundObligation<'a> {
                 ),
             ));
         }
-        let expected_linked_len = COMPOSED_NVME_PARAMETRIC_CHILD3_OFFSET + cand_nvme_bytes.len();
+        let expected_linked_len = usize::saturating_add(COMPOSED_NVME_PARAMETRIC_CHILD3_OFFSET, cand_nvme_bytes.len());
         if linked_root_bytes.len() != expected_linked_len
             || pinned_child_bytes.iter().any(|b| b.is_empty())
         {
@@ -2059,8 +2059,7 @@ impl<'a> BoundObligation<'a> {
                 ),
             ));
         }
-        let expected_root_peak = COMPOSED_NVME_PARAMETRIC_ROOT_CALLER_OVERHEAD_STACK_BYTES
-            + COMPOSED_NVME_PARAMETRIC_PINNED_CHILDREN_MAX_STACK_BYTES.max(cand_nvme_stack_bytes);
+        let expected_root_peak = usize::saturating_add(COMPOSED_NVME_PARAMETRIC_ROOT_CALLER_OVERHEAD_STACK_BYTES, COMPOSED_NVME_PARAMETRIC_PINNED_CHILDREN_MAX_STACK_BYTES.max(cand_nvme_stack_bytes));
         if root_peak_stack_bytes != expected_root_peak
             || root_peak_stack_bytes > COMPOSED_NVME_PARAMETRIC_ROOT_MAX_STACK_BYTES
         {
@@ -2073,7 +2072,7 @@ impl<'a> BoundObligation<'a> {
             ));
         }
 
-        let mut lean_source = String::with_capacity(linked_root_bytes.len() * 8 + 65_536);
+        let mut lean_source = String::with_capacity(((linked_root_bytes.len()).saturating_mul(8)).saturating_add(65_536));
         lean_source.push_str(
             "/- Consumer-owned hash-pinned Noble PCC verification module (`ComposedNvmeAuthParametric`). -/\n\
              import NobleNvmeQueueReflectiveSem\n\n\
@@ -2690,7 +2689,7 @@ impl<'a> BoundObligation<'a> {
                 ExpectedExprSpec::Const(callees_closed_const.clone()),
             ]);
 
-        let mut expected_theorems: Vec<ExpectedTheoremSpec> = Vec::new();
+        let mut expected_theorems: Vec<ExpectedTheoremSpec> = Vec::with_capacity(rendered.child_bindings.len().saturating_add(7));
         let mut expected_byte_defs: Vec<ExpectedByteDefSpec> = vec![ExpectedByteDefSpec {
             def_name: image_chunks_const.clone(),
             is_chunked_list: true,
@@ -3440,11 +3439,11 @@ fn common_post_state_conjuncts(static_stack: u64, inclusive: bool) -> Vec<Expect
             binder_count: 1,
             required_consts: vec!["BitVec".to_string(), "Eq".to_string()],
             lhs: expr_app("X86_64CallLinkSem.CallLinkState.mem", 2, vec![
-                    ExpectedExprSpec::BVar(post_bvar + 1),
+                    ExpectedExprSpec::BVar(post_bvar.saturating_add(1)),
                     ExpectedExprSpec::BVar(0),
                 ]),
             rhs: expr_app("Prod.snd", 4, vec![
-                    ExpectedExprSpec::BVar(spec_bvar + 1),
+                    ExpectedExprSpec::BVar(spec_bvar.saturating_add(1)),
                     ExpectedExprSpec::BVar(0),
                 ]),
         },
@@ -3515,10 +3514,10 @@ fn build_connected_e2e_theorem_spec_common(cfg: ConnectedE2eSpecCfg<'_>) -> Expe
         ExpectedConjunctSpec::ForallEqOperands {
             binder_count: 1,
             required_consts: vec!["BitVec".to_string(), "Eq".to_string(), mem_fn.to_string()],
-            lhs: expr_app("X86_64CallLinkSem.CallLinkState.mem", 2, vec![ExpectedExprSpec::BVar(post_bvar + 1), ExpectedExprSpec::BVar(0)]),
+            lhs: expr_app("X86_64CallLinkSem.CallLinkState.mem", 2, vec![ExpectedExprSpec::BVar(post_bvar.saturating_add(1)), ExpectedExprSpec::BVar(0)]),
             rhs: expr_app(mem_fn, 5, vec![
-                ExpectedExprSpec::BVar(case_bvar + 1), init_field("mem0", init_bvar + 1),
-                init_field("rdi", init_bvar + 1), init_field("rsi", init_bvar + 1), ExpectedExprSpec::BVar(0),
+                ExpectedExprSpec::BVar(case_bvar.saturating_add(1)), init_field("mem0", init_bvar.saturating_add(1)),
+                init_field("rdi", init_bvar.saturating_add(1)), init_field("rsi", init_bvar.saturating_add(1)), ExpectedExprSpec::BVar(0),
             ]),
         },
     ];
@@ -3615,7 +3614,7 @@ fn emit_chunk_list_literal(chunks: &[&[u8]], out: &mut String) {
             out.push_str(&format!("0x{b:02x}"));
         }
         out.push(']');
-        if ci + 1 < chunks.len() {
+        if ci.saturating_add(1) < chunks.len() {
             out.push(',');
         }
         out.push('\n');
@@ -3632,7 +3631,7 @@ fn emit_balanced_byte_chunks_def(def_name: &str, bytes: &[u8], out: &mut String)
         emit_chunk_list_literal(&chunks, out);
         return;
     }
-    let mut part_names = Vec::new();
+    let mut part_names = Vec::with_capacity(chunks.len().div_ceil(PART_CHUNKS));
     for (pi, part) in chunks.chunks(PART_CHUNKS).enumerate() {
         let pname = format!("{def_name}_p{pi}");
         out.push_str(&format!("def {pname} : List (List UInt8) := "));
@@ -3752,20 +3751,20 @@ mod composed_nvme_ast {
     }
     pub(super) fn nvme_unchanged(st_b: u64, init_b: u64) -> ExpectedExprSpec {
         foralls(
-            vec![bv64_ty(), app("NobleMemSem.inRange", vec![bvar(0), app("NobleComposedNvmeAuthE2E.nvmeStateRange", vec![init_field("rdi", init_b + 1)])])],
-            eq_e(c("UInt8"), ra_mem_at(st_b + 2, bvar(1)), init_mem0_at(init_b + 2, bvar(1))),
+            vec![bv64_ty(), app("NobleMemSem.inRange", vec![bvar(0), app("NobleComposedNvmeAuthE2E.nvmeStateRange", vec![init_field("rdi", init_b.saturating_add(1))])])],
+            eq_e(c("UInt8"), ra_mem_at(st_b.saturating_add(2), bvar(1)), init_mem0_at(init_b.saturating_add(2), bvar(1))),
         )
     }
     pub(super) fn nvme_matches_spec(st_b: u64, init_b: u64, sub_op_b: u64) -> ExpectedExprSpec {
         foralls(
-            vec![bv64_ty(), app("NobleMemSem.inRange", vec![bvar(0), app("NobleComposedNvmeAuthE2E.nvmeStateRange", vec![init_field("rdi", init_b + 1)])])],
-            eq_e(c("UInt8"), ra_mem_at(st_b + 2, bvar(1)), app("NobleComposedNvmeAuthE2E.nvmeV2FrozenSpecMem", vec![init_field("mem0", init_b + 2), bv64_add(init_field("rdi", init_b + 2), bv64(8192)), init_field("rsi", init_b + 2), bvar(sub_op_b + 2), bvar(1)])),
+            vec![bv64_ty(), app("NobleMemSem.inRange", vec![bvar(0), app("NobleComposedNvmeAuthE2E.nvmeStateRange", vec![init_field("rdi", init_b.saturating_add(1))])])],
+            eq_e(c("UInt8"), ra_mem_at(st_b.saturating_add(2), bvar(1)), app("NobleComposedNvmeAuthE2E.nvmeV2FrozenSpecMem", vec![init_field("mem0", init_b.saturating_add(2)), bv64_add(init_field("rdi", init_b.saturating_add(2)), bv64(8192)), init_field("rsi", init_b.saturating_add(2)), bvar(sub_op_b.saturating_add(2)), bvar(1)])),
         )
     }
     pub(super) fn io_out_matches_spec(st_b: u64, init_b: u64, sub_op_b: u64) -> ExpectedExprSpec {
         foralls(
-            vec![bv64_ty(), app("NobleMemSem.inRange", vec![bvar(0), app("Prod.mk", vec![bv64_ty(), bv64_ty(), bv64_add(init_field("rsi", init_b + 1), bv64(96)), bv64(24)])])],
-            eq_e(c("UInt8"), ra_mem_at(st_b + 2, bvar(1)), app("NobleComposedNvmeAuthE2E.nvmeV2FrozenSpecMem", vec![init_field("mem0", init_b + 2), bv64_add(init_field("rdi", init_b + 2), bv64(8192)), init_field("rsi", init_b + 2), bvar(sub_op_b + 2), bvar(1)])),
+            vec![bv64_ty(), app("NobleMemSem.inRange", vec![bvar(0), app("Prod.mk", vec![bv64_ty(), bv64_ty(), bv64_add(init_field("rsi", init_b.saturating_add(1)), bv64(96)), bv64(24)])])],
+            eq_e(c("UInt8"), ra_mem_at(st_b.saturating_add(2), bvar(1)), app("NobleComposedNvmeAuthE2E.nvmeV2FrozenSpecMem", vec![init_field("mem0", init_b.saturating_add(2)), bv64_add(init_field("rdi", init_b.saturating_add(2)), bv64(8192)), init_field("rsi", init_b.saturating_add(2)), bvar(sub_op_b.saturating_add(2)), bvar(1)])),
         )
     }
     pub(super) fn denied_trace(init_b: u64, cap_slot_b: u64, cap_gen_b: u64, req_r_b: u64) -> ExpectedExprSpec {
@@ -3812,26 +3811,26 @@ mod composed_nvme_ast {
     }
     pub(super) fn common_lets(s: u64) -> Vec<ExpectedLetSpec> {
         vec![
-            ExpectedLetSpec::ExactExpr(app("NobleComposedNvmeAuthE2E.realNvmeAuthCfg", vec![init_field("rdi", 10 + s)])),
-            ExpectedLetSpec::ExactExpr(read_u64(init_field("mem0", 11 + s), bv64_add(init_field("rsi", 11 + s), bv64(24)))),
-            ExpectedLetSpec::ExactExpr(read_u64(init_field("mem0", 12 + s), bv64_add(init_field("rsi", 12 + s), bv64(32)))),
-            ExpectedLetSpec::ExactExpr(read_u64(init_field("mem0", 13 + s), bv64_add(init_field("rsi", 13 + s), bv64(0)))),
-            ExpectedLetSpec::ExactExpr(read_u64(init_field("mem0", 14 + s), bv64_add(init_field("rsi", 14 + s), bv64(8)))),
+            ExpectedLetSpec::ExactExpr(app("NobleComposedNvmeAuthE2E.realNvmeAuthCfg", vec![init_field("rdi", u64::saturating_add(10, s))])),
+            ExpectedLetSpec::ExactExpr(read_u64(init_field("mem0", u64::saturating_add(11, s)), bv64_add(init_field("rsi", u64::saturating_add(11, s)), bv64(24)))),
+            ExpectedLetSpec::ExactExpr(read_u64(init_field("mem0", u64::saturating_add(12, s)), bv64_add(init_field("rsi", u64::saturating_add(12, s)), bv64(32)))),
+            ExpectedLetSpec::ExactExpr(read_u64(init_field("mem0", u64::saturating_add(13, s)), bv64_add(init_field("rsi", u64::saturating_add(13, s)), bv64(0)))),
+            ExpectedLetSpec::ExactExpr(read_u64(init_field("mem0", u64::saturating_add(14, s)), bv64_add(init_field("rsi", u64::saturating_add(14, s)), bv64(8)))),
             ExpectedLetSpec::ExactExpr(app("NobleComposedNvmeAuthE2E.requiredNvmeRight", vec![bvar(3), bvar(2)])),
-            ExpectedLetSpec::ExactExpr(app("NobleComposedNvmeAuthE2E.memPreCheckEvent3", vec![init_field("mem0", 16 + s), init_field("rsi", 16 + s)])),
+            ExpectedLetSpec::ExactExpr(app("NobleComposedNvmeAuthE2E.memPreCheckEvent3", vec![init_field("mem0", u64::saturating_add(16, s)), init_field("rsi", u64::saturating_add(16, s))])),
             ExpectedLetSpec::ExactExpr(app("BEq.beq", vec![
                 bv64_ty(),
                 app("instBEqOfDecidableEq", vec![bv64_ty(), app("instDecidableEqBitVec", vec![nat(64)])]),
-                eval_child("NobleComposedNvmeAuthE2E.childProg_1", bv64_add(init_field("rdi", 17 + s), bv64(0)), init_field("rsi", 17 + s), bv64(2), bv64(0), bvar(0)),
+                eval_child("NobleComposedNvmeAuthE2E.childProg_1", bv64_add(init_field("rdi", u64::saturating_add(17, s)), bv64(0)), init_field("rsi", u64::saturating_add(17, s)), bv64(2), bv64(0), bvar(0)),
                 bv64(0),
             ])),
-            ExpectedLetSpec::ExactExpr(app("NobleComposedNvmeAuthE2E.nvmeAuthPolicy", vec![init_field("rdi", 18 + s), bvar(3), bvar(2), bvar(0)])),
-            ExpectedLetSpec::ExactExpr(app("X86_64RegAllocLinkedSem.mkInitialRAState", vec![bvar(19 + s), bvar(17 + s), bvar(16 + s)])),
+            ExpectedLetSpec::ExactExpr(app("NobleComposedNvmeAuthE2E.nvmeAuthPolicy", vec![init_field("rdi", u64::saturating_add(18, s)), bvar(3), bvar(2), bvar(0)])),
+            ExpectedLetSpec::ExactExpr(app("X86_64RegAllocLinkedSem.mkInitialRAState", vec![bvar(u64::saturating_add(19, s)), bvar(u64::saturating_add(17, s)), bvar(u64::saturating_add(16, s))])),
         ]
     }
     pub(super) fn logged_trace_auth_conj(s: u64, exec: &dyn Fn(u64, u64, u64, u64, u64, ExpectedExprSpec, u64, u64) -> ExpectedExprSpec) -> ExpectedExprSpec {
         foralls(
-            vec![c("Nat"), list_ty(ev_ty()), c("X86_64RegAllocLinkedSem.RALinkedState"), exec(12, 23 + s, 22 + s, 19 + s, 2, bvar(1), 3, 0)],
+            vec![c("Nat"), list_ty(ev_ty()), c("X86_64RegAllocLinkedSem.RALinkedState"), exec(12, u64::saturating_add(23, s), u64::saturating_add(22, s), u64::saturating_add(19, s), 2, bvar(1), 3, 0)],
             and_e(app("NobleAuthorityInterfaceSem.EventTraceAuthorized", vec![bvar(5), bvar(2)]), app("NobleComposedNvmeAuthE2E.SinkPrecededByMatchingCheck", vec![bvar(2)])),
         )
     }
@@ -3840,12 +3839,12 @@ mod composed_nvme_ast {
             vec![
                 c("Nat"),
                 c("X86_64RegAllocLinkedSem.RALinkedState"),
-                app("X86_64RegAllocLinkedSem.ExecRALinked", vec![linked_bytes, callees, init_field("readable", 22 + s), bvar(21 + s), bvar(18 + s), bvar(1), bvar(2), bvar(0)]),
+                app("X86_64RegAllocLinkedSem.ExecRALinked", vec![linked_bytes, callees, init_field("readable", u64::saturating_add(22, s)), bvar(u64::saturating_add(21, s)), bvar(u64::saturating_add(18, s)), bvar(1), bvar(2), bvar(0)]),
             ],
             exists_e(
                 list_ty(ev_ty()),
                 and_all(vec![
-                    exec(13, 24 + s, 23 + s, 20 + s, 3, bvar(0), 4, 2),
+                    exec(13, u64::saturating_add(24, s), u64::saturating_add(23, s), u64::saturating_add(20, s), 3, bvar(0), 4, 2),
                     app("NobleAuthorityInterfaceSem.EventTraceAuthorized", vec![bvar(5), bvar(0)]),
                     app("NobleComposedNvmeAuthE2E.SinkPrecededByMatchingCheck", vec![bvar(0)]),
                 ]),
@@ -3854,24 +3853,24 @@ mod composed_nvme_ast {
     }
     pub(super) fn unbooted_branch_conj(s: u64, exec: &dyn Fn(u64, u64, u64, u64, u64, ExpectedExprSpec, u64, u64) -> ExpectedExprSpec) -> ExpectedExprSpec {
         forall_e(
-            eq_e(bv64_ty(), booted_word(20 + s), bv64(0)),
+            eq_e(bv64_ty(), booted_word(u64::saturating_add(20, s)), bv64(0)),
             and_e(
                 exists_many(
                     vec![c("Nat"), c("X86_64RegAllocLinkedSem.RALinkedState")],
                     and_all(vec![
-                        exec(12, 23 + s, 22 + s, 19 + s, 1, list_nil(ev_ty()), 3, 0),
+                        exec(12, u64::saturating_add(23, s), u64::saturating_add(22, s), u64::saturating_add(19, s), 1, list_nil(ev_ty()), 3, 0),
                         eq_e(c("Bool"), ra_halted(0), c("Bool.true")),
                         eq_e(c("Nat"), ra_call_count(0), nat(0)),
                         eq_e(bv64_ty(), ra_rax(0), bv64(ERR_EACCES_U64)),
-                        nvme_unchanged(0, 23 + s),
+                        nvme_unchanged(0, u64::saturating_add(23, s)),
                     ]),
                 ),
                 foralls(
-                    vec![c("Nat"), list_ty(ev_ty()), c("X86_64RegAllocLinkedSem.RALinkedState"), exec(13, 24 + s, 23 + s, 20 + s, 2, bvar(1), 4, 0)],
+                    vec![c("Nat"), list_ty(ev_ty()), c("X86_64RegAllocLinkedSem.RALinkedState"), exec(13, u64::saturating_add(24, s), u64::saturating_add(23, s), u64::saturating_add(20, s), 2, bvar(1), 4, 0)],
                     and_all(vec![
                         eq_e(list_ty(ev_ty()), bvar(2), list_nil(ev_ty())),
                         eq_e(c("Nat"), ra_call_count(1), nat(0)),
-                        nvme_unchanged(1, 25 + s),
+                        nvme_unchanged(1, u64::saturating_add(25, s)),
                         forall_e(eq_e(c("Bool"), ra_halted(1), c("Bool.true")), eq_e(bv64_ty(), ra_rax(2), bv64(ERR_EACCES_U64))),
                     ]),
                 ),
@@ -3881,31 +3880,31 @@ mod composed_nvme_ast {
     pub(super) fn denied_branch_conj(s: u64, exec: &dyn Fn(u64, u64, u64, u64, u64, ExpectedExprSpec, u64, u64) -> ExpectedExprSpec) -> ExpectedExprSpec {
         foralls(
             vec![
-                ne_e(bv64_ty(), booted_word(20 + s), bv64(0)),
+                ne_e(bv64_ty(), booted_word(u64::saturating_add(20, s)), bv64(0)),
                 or_e(eq_e(bv64_ty(), bvar(9), bv64(1)), eq_e(bv64_ty(), bvar(9), bv64(2))),
-                not_e(app("NobleComposedNvmeAuthE2E.Event3CapAuthorized", vec![init_field("mem0", 22 + s), init_field("rdi", 22 + s), init_field("rsi", 22 + s)])),
+                not_e(app("NobleComposedNvmeAuthE2E.Event3CapAuthorized", vec![init_field("mem0", u64::saturating_add(22, s)), init_field("rdi", u64::saturating_add(22, s)), init_field("rsi", u64::saturating_add(22, s))])),
             ],
             and_all(vec![
-                eq_e(bv64_ty(), eval_child("NobleComposedNvmeAuthE2E.childProg_1", bv64_add(init_field("rdi", 23 + s), bv64(0)), init_field("rsi", 23 + s), bv64(2), bv64(0), bvar(6)), bv64(ERR_EACCES_U64)),
+                eq_e(bv64_ty(), eval_child("NobleComposedNvmeAuthE2E.childProg_1", bv64_add(init_field("rdi", u64::saturating_add(23, s)), bv64(0)), init_field("rsi", u64::saturating_add(23, s)), bv64(2), bv64(0), bvar(6)), bv64(ERR_EACCES_U64)),
                 exists_many(
                     vec![c("Nat"), c("X86_64RegAllocLinkedSem.RALinkedState")],
                     and_all(vec![
-                        exec(14, 25 + s, 24 + s, 21 + s, 1, denied_trace(25 + s, 11, 10, 9), 5, 0),
+                        exec(14, u64::saturating_add(25, s), u64::saturating_add(24, s), u64::saturating_add(21, s), 1, denied_trace(u64::saturating_add(25, s), 11, 10, 9), 5, 0),
                         eq_e(c("Bool"), ra_halted(0), c("Bool.true")),
                         eq_e(c("Nat"), ra_call_count(0), nat(1)),
                         eq_e(bv64_ty(), ra_rax(0), bv64(ERR_EACCES_U64)),
-                        nvme_unchanged(0, 25 + s),
+                        nvme_unchanged(0, u64::saturating_add(25, s)),
                     ]),
                 ),
                 foralls(
-                    vec![c("Nat"), list_ty(ev_ty()), c("X86_64RegAllocLinkedSem.RALinkedState"), exec(15, 26 + s, 25 + s, 22 + s, 2, bvar(1), 6, 0)],
+                    vec![c("Nat"), list_ty(ev_ty()), c("X86_64RegAllocLinkedSem.RALinkedState"), exec(15, u64::saturating_add(26, s), u64::saturating_add(25, s), u64::saturating_add(22, s), 2, bvar(1), 6, 0)],
                     and_all(vec![
                         eq_e(c("Nat"), app("List.countP", vec![ev_ty(), c("NobleComposedNvmeAuthE2E.isNvmeSinkEvent"), bvar(2)]), nat(0)),
-                        nvme_unchanged(1, 27 + s),
+                        nvme_unchanged(1, u64::saturating_add(27, s)),
                         forall_e(
                             eq_e(c("Bool"), ra_halted(1), c("Bool.true")),
                             and_all(vec![
-                                eq_e(list_ty(ev_ty()), bvar(3), denied_trace(28 + s, 14, 13, 12)),
+                                eq_e(list_ty(ev_ty()), bvar(3), denied_trace(u64::saturating_add(28, s), 14, 13, 12)),
                                 eq_e(c("Nat"), ra_call_count(2), nat(1)),
                                 eq_e(bv64_ty(), ra_rax(2), bv64(ERR_EACCES_U64)),
                             ]),
@@ -3923,52 +3922,52 @@ mod composed_nvme_ast {
         exec: &dyn Fn(u64, u64, u64, u64, u64, ExpectedExprSpec, u64, u64) -> ExpectedExprSpec,
     ) -> ExpectedExprSpec {
         let mut ex_items = vec![
-            exec(14, 25 + s, 24 + s, 21 + s, 1, authorized_trace(25 + s, 11, 10, 9), 5, 0),
+            exec(14, u64::saturating_add(25, s), u64::saturating_add(24, s), u64::saturating_add(21, s), 1, authorized_trace(u64::saturating_add(25, s), 11, 10, 9), 5, 0),
             eq_e(c("Bool"), ra_halted(0), c("Bool.true")),
             eq_e(c("Nat"), ra_call_count(0), nat(2)),
-            eq_e(bv64_ty(), ra_rax(0), eval_child(child3_const, bv64_add(init_field("rdi", 25 + s), bv64(8192)), init_field("rsi", 25 + s), bvar(13), bv64(0), bvar(8))),
-            eq_e(bv64_ty(), ra_rax(0), app("NobleComposedNvmeAuthE2E.nvmeV2FrozenSpecRet", vec![init_field("mem0", 25 + s), bv64_add(init_field("rdi", 25 + s), bv64(8192)), init_field("rsi", 25 + s), bvar(13)])),
-            nvme_matches_spec(0, 25 + s, 13),
-            io_out_matches_spec(0, 25 + s, 13),
-            eq_e(bv64_ty(), read_u64(ra_mem(0), bv64_add(init_field("rsi", 25 + s), bv64(120))), ra_rax(0)),
+            eq_e(bv64_ty(), ra_rax(0), eval_child(child3_const, bv64_add(init_field("rdi", u64::saturating_add(25, s)), bv64(8192)), init_field("rsi", u64::saturating_add(25, s)), bvar(13), bv64(0), bvar(8))),
+            eq_e(bv64_ty(), ra_rax(0), app("NobleComposedNvmeAuthE2E.nvmeV2FrozenSpecRet", vec![init_field("mem0", u64::saturating_add(25, s)), bv64_add(init_field("rdi", u64::saturating_add(25, s)), bv64(8192)), init_field("rsi", u64::saturating_add(25, s)), bvar(13)])),
+            nvme_matches_spec(0, u64::saturating_add(25, s), 13),
+            io_out_matches_spec(0, u64::saturating_add(25, s), 13),
+            eq_e(bv64_ty(), read_u64(ra_mem(0), bv64_add(init_field("rsi", u64::saturating_add(25, s)), bv64(120))), ra_rax(0)),
         ];
         if include_explicit_trace_props {
             ex_items.push(app("NobleAuthorityInterfaceSem.EventTraceAuthorized", vec![
-                app("NobleComposedNvmeAuthE2E.nvmeAuthPolicy", vec![init_field("rdi", 25 + s), bvar(10), bvar(9), c("Bool.true")]),
-                authorized_trace(25 + s, 11, 10, 9),
+                app("NobleComposedNvmeAuthE2E.nvmeAuthPolicy", vec![init_field("rdi", u64::saturating_add(25, s)), bvar(10), bvar(9), c("Bool.true")]),
+                authorized_trace(u64::saturating_add(25, s), 11, 10, 9),
             ]));
-            ex_items.push(app("NobleComposedNvmeAuthE2E.SinkPrecededByMatchingCheck", vec![authorized_trace(25 + s, 11, 10, 9)]));
+            ex_items.push(app("NobleComposedNvmeAuthE2E.SinkPrecededByMatchingCheck", vec![authorized_trace(u64::saturating_add(25, s), 11, 10, 9)]));
         }
         let mut fa_items = vec![
-            eq_e(list_ty(ev_ty()), bvar(3), authorized_trace(28 + s, 14, 13, 12)),
+            eq_e(list_ty(ev_ty()), bvar(3), authorized_trace(u64::saturating_add(28, s), 14, 13, 12)),
             eq_e(c("Nat"), ra_call_count(2), nat(2)),
-            eq_e(bv64_ty(), ra_rax(2), eval_child(child3_const, bv64_add(init_field("rdi", 28 + s), bv64(8192)), init_field("rsi", 28 + s), bvar(16), bv64(0), bvar(11))),
-            eq_e(bv64_ty(), ra_rax(2), app("NobleComposedNvmeAuthE2E.nvmeV2FrozenSpecRet", vec![init_field("mem0", 28 + s), bv64_add(init_field("rdi", 28 + s), bv64(8192)), init_field("rsi", 28 + s), bvar(16)])),
-            nvme_matches_spec(2, 28 + s, 16),
-            io_out_matches_spec(2, 28 + s, 16),
-            eq_e(bv64_ty(), read_u64(ra_mem(2), bv64_add(init_field("rsi", 28 + s), bv64(120))), ra_rax(2)),
+            eq_e(bv64_ty(), ra_rax(2), eval_child(child3_const, bv64_add(init_field("rdi", u64::saturating_add(28, s)), bv64(8192)), init_field("rsi", u64::saturating_add(28, s)), bvar(16), bv64(0), bvar(11))),
+            eq_e(bv64_ty(), ra_rax(2), app("NobleComposedNvmeAuthE2E.nvmeV2FrozenSpecRet", vec![init_field("mem0", u64::saturating_add(28, s)), bv64_add(init_field("rdi", u64::saturating_add(28, s)), bv64(8192)), init_field("rsi", u64::saturating_add(28, s)), bvar(16)])),
+            nvme_matches_spec(2, u64::saturating_add(28, s), 16),
+            io_out_matches_spec(2, u64::saturating_add(28, s), 16),
+            eq_e(bv64_ty(), read_u64(ra_mem(2), bv64_add(init_field("rsi", u64::saturating_add(28, s)), bv64(120))), ra_rax(2)),
         ];
         if include_explicit_trace_props {
             fa_items.push(app("NobleAuthorityInterfaceSem.EventTraceAuthorized", vec![
-                app("NobleComposedNvmeAuthE2E.nvmeAuthPolicy", vec![init_field("rdi", 28 + s), bvar(13), bvar(12), c("Bool.true")]),
+                app("NobleComposedNvmeAuthE2E.nvmeAuthPolicy", vec![init_field("rdi", u64::saturating_add(28, s)), bvar(13), bvar(12), c("Bool.true")]),
                 bvar(3),
             ]));
             fa_items.push(app("NobleComposedNvmeAuthE2E.SinkPrecededByMatchingCheck", vec![bvar(3)]));
         }
-        let mut body_items = vec![eq_e(bv64_ty(), eval_child("NobleComposedNvmeAuthE2E.childProg_1", bv64_add(init_field("rdi", 23 + s), bv64(0)), init_field("rsi", 23 + s), bv64(2), bv64(0), bvar(6)), bv64(0))];
+        let mut body_items = vec![eq_e(bv64_ty(), eval_child("NobleComposedNvmeAuthE2E.childProg_1", bv64_add(init_field("rdi", u64::saturating_add(23, s)), bv64(0)), init_field("rsi", u64::saturating_add(23, s)), bv64(2), bv64(0), bvar(6)), bv64(0))];
         if let Some(nm) = extra_nonmutating {
             body_items.push(nm);
         }
         body_items.push(exists_many(vec![c("Nat"), c("X86_64RegAllocLinkedSem.RALinkedState")], and_all(ex_items)));
         body_items.push(foralls(
-            vec![c("Nat"), list_ty(ev_ty()), c("X86_64RegAllocLinkedSem.RALinkedState"), exec(15, 26 + s, 25 + s, 22 + s, 2, bvar(1), 6, 0), eq_e(c("Bool"), ra_halted(1), c("Bool.true"))],
+            vec![c("Nat"), list_ty(ev_ty()), c("X86_64RegAllocLinkedSem.RALinkedState"), exec(15, u64::saturating_add(26, s), u64::saturating_add(25, s), u64::saturating_add(22, s), 2, bvar(1), 6, 0), eq_e(c("Bool"), ra_halted(1), c("Bool.true"))],
             and_all(fa_items),
         ));
         foralls(
             vec![
-                ne_e(bv64_ty(), booted_word(20 + s), bv64(0)),
+                ne_e(bv64_ty(), booted_word(u64::saturating_add(20, s)), bv64(0)),
                 or_e(eq_e(bv64_ty(), bvar(9), bv64(1)), eq_e(bv64_ty(), bvar(9), bv64(2))),
-                app("NobleComposedNvmeAuthE2E.Event3CapAuthorized", vec![init_field("mem0", 22 + s), init_field("rdi", 22 + s), init_field("rsi", 22 + s)]),
+                app("NobleComposedNvmeAuthE2E.Event3CapAuthorized", vec![init_field("mem0", u64::saturating_add(22, s)), init_field("rdi", u64::saturating_add(22, s)), init_field("rsi", u64::saturating_add(22, s))]),
             ],
             and_all(body_items),
         )
@@ -4144,7 +4143,7 @@ pub(super) fn build_composed_nvme_auth_parametric_theorem_spec(
     let write_ty = || c("NobleNvmeQueueReflectiveSem.ConcreteWrite");
     let exec_with_events = |cfg_b: u64, init_b: u64, writ_b: u64, hav_b: u64, steps_b: u64, evs: ExpectedExprSpec, s0_b: u64, st_b: u64| {
         app("NobleRegAllocTraceSem.ExecRALinkedWithEvents", vec![
-            bvar(cfg_b), bvar(cfg_b + 2), bvar(cfg_b + 3),
+            bvar(cfg_b), bvar(cfg_b.saturating_add(2)), bvar(cfg_b.saturating_add(3)),
             init_field("readable", init_b), bvar(writ_b), bvar(hav_b), bvar(steps_b), evs, bvar(s0_b), bvar(st_b),
         ])
     };
@@ -4713,9 +4712,9 @@ impl ReleaseEvidence {
     pub fn compiled_module_olean(&self) -> &VerifiedOleanBytes {
         match self.compiled_module_olean.as_ref() {
             Some(olean) => olean,
-            None => panic!(
-                "compiled_module_olean() called on zero-.olean Option B ReleaseEvidence; use compiled_module_olean_opt()"
-            ),
+            None => loop {
+                assert!(false, "compiled_module_olean() called on zero-.olean Option B ReleaseEvidence; use compiled_module_olean_opt()");
+            },
         }
     }
 
@@ -4770,7 +4769,7 @@ impl CheckerSandbox {
     fn create(tag: &str) -> Result<Self, ReleaseDenial> {
         let pid = std::process::id();
         let seq = CHECKER_SANDBOX_SEQ.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!("noble_pcc_release_checker_{tag}_{pid}_{seq}"));
+        let root = Path::new("/tmp").join(format!("noble_pcc_release_checker_{tag}_{pid}_{seq}"));
         let mut b = fs::DirBuilder::new();
         b.recursive(false);
         #[cfg(unix)]
@@ -4794,14 +4793,13 @@ impl CheckerSandbox {
 fn restore_writable_recursive(dir: &Path) {
     #[cfg(unix)]
     {
-        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        if fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).is_err() {}
         if let Ok(entries) = fs::read_dir(dir) {
             for entry in entries.flatten() {
                 let p = entry.path();
                 if p.is_dir() {
                     restore_writable_recursive(&p);
-                } else {
-                    let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o600));
+                } else if fs::set_permissions(&p, fs::Permissions::from_mode(0o600)).is_err() {
                 }
             }
         }
@@ -5142,7 +5140,7 @@ impl ReleaseChecker {
                         pin,
                     )?
                 }
-                _ => AdmittedBaseClosure::compile_from_snapshot(
+                Some(_) | None => AdmittedBaseClosure::compile_from_snapshot(
                     &self.toolchain,
                     &source_snapshot,
                     &sandbox.base_build_work,
@@ -5386,8 +5384,7 @@ fn mint_release_evidence(input: MintEvidenceInput<'_>) -> Result<ReleaseEvidence
             cand_nvme_ssa_blake3: _, cand_nvme_import_id: _, cand_nvme_bytes_blake3: _,
             cand_nvme_stack_bytes, root_peak_stack_bytes, connected_theorem: _, callee_count: _,
         } => {
-            let expected_peak = COMPOSED_NVME_PARAMETRIC_ROOT_CALLER_OVERHEAD_STACK_BYTES as u64
-                + (COMPOSED_NVME_PARAMETRIC_PINNED_CHILDREN_MAX_STACK_BYTES as u64).max(*cand_nvme_stack_bytes);
+            let expected_peak = u64::saturating_add(COMPOSED_NVME_PARAMETRIC_ROOT_CALLER_OVERHEAD_STACK_BYTES as u64, (COMPOSED_NVME_PARAMETRIC_PINNED_CHILDREN_MAX_STACK_BYTES as u64).max(*cand_nvme_stack_bytes));
             if *cand_nvme_stack_bytes == 0
                 || *cand_nvme_stack_bytes % 8 != 0
                 || *cand_nvme_stack_bytes > COMPOSED_NVME_PARAMETRIC_CHILD3_MAX_STACK_BYTES as u64

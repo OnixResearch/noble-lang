@@ -1927,7 +1927,7 @@ fn check_static_sections(elf: &[u8], hdr: &Elf64HeaderInfo) -> Result<(), BootEr
     if hdr.e_shentsize != ELF64_SHENTSIZE || hdr.e_shoff == 0 {
         return Err(BootError::ForbiddenSectionHeader);
     }
-    let sh_bytes: u64 = (hdr.e_shnum as u64) * (ELF64_SHENTSIZE as u64);
+    let sh_bytes: u64 = match (hdr.e_shnum as u64).checked_mul(ELF64_SHENTSIZE as u64) { Some(v) => v, None => return Err(BootError::ForbiddenSectionHeader) };
     let sh_end = match hdr.e_shoff.checked_add(sh_bytes) {
         Some(v) => v,
         None => return Err(BootError::ForbiddenSectionHeader),
@@ -1965,7 +1965,7 @@ fn check_static_sections(elf: &[u8], hdr: &Elf64HeaderInfo) -> Result<(), BootEr
             assert(ELF64_SHENTSIZE == 64u16);
             assert((s as int) * 64 + 64 <= (shnum as int) * 64);
         }
-        let sh_type_off = shoff_usize + s * (ELF64_SHENTSIZE as usize) + 4;
+        let sh_type_off = shoff_usize.saturating_add(match s.checked_mul(ELF64_SHENTSIZE as usize) { Some(v) => v, None => return Err(BootError::ForbiddenSectionHeader) }).saturating_add(4);
         let sh_type = match read_u32_le(elf, sh_type_off) {
             Some(v) => v,
             None => return Err(BootError::ForbiddenSectionHeader),
@@ -1977,7 +1977,7 @@ fn check_static_sections(elf: &[u8], hdr: &Elf64HeaderInfo) -> Result<(), BootEr
         {
             return Err(BootError::ForbiddenSectionHeader);
         }
-        s += 1;
+        s = s.saturating_add(1);
     }
 
     Ok(())
@@ -2019,28 +2019,28 @@ fn scan_pt_note_stream(elf: &[u8], start: usize, end: usize) -> Result<(u8, u32)
         decreases end - pos,
     ))]
     while pos < end {
-        if end - pos < 12 {
+        if end.saturating_sub(pos) < 12 {
             return Err(BootError::MalformedNoteSegment);
         }
         let namesz = match read_u32_le(elf, pos) {
             Some(v) => v,
             None => return Err(BootError::MalformedNoteSegment),
         };
-        let descsz = match read_u32_le(elf, pos + 4) {
+        let descsz = match read_u32_le(elf, pos.saturating_add(4)) {
             Some(v) => v,
             None => return Err(BootError::MalformedNoteSegment),
         };
-        let n_type = match read_u32_le(elf, pos + 8) {
+        let n_type = match read_u32_le(elf, pos.saturating_add(8)) {
             Some(v) => v,
             None => return Err(BootError::MalformedNoteSegment),
         };
 
         let name_pad_u64 = match (namesz as u64).checked_add(3) {
-            Some(v) => (v / 4) * 4,
+            Some(v) => match (v / 4).checked_mul(4) { Some(p) => p, None => return Err(BootError::MalformedNoteSegment) },
             None => return Err(BootError::MalformedNoteSegment),
         };
         let desc_pad_u64 = match (descsz as u64).checked_add(3) {
-            Some(v) => (v / 4) * 4,
+            Some(v) => match (v / 4).checked_mul(4) { Some(p) => p, None => return Err(BootError::MalformedNoteSegment) },
             None => return Err(BootError::MalformedNoteSegment),
         };
         let hdr_plus_name_u64 = match 12u64.checked_add(name_pad_u64) {
@@ -2051,21 +2051,21 @@ fn scan_pt_note_stream(elf: &[u8], start: usize, end: usize) -> Result<(u8, u32)
             Some(v) => v,
             None => return Err(BootError::MalformedNoteSegment),
         };
-        if rec_len_u64 > (end - pos) as u64 {
+        if rec_len_u64 > end.saturating_sub(pos) as u64 {
             return Err(BootError::MalformedNoteSegment);
         }
         let name_pad_usize = name_pad_u64 as usize;
         let rec_len_usize = rec_len_u64 as usize;
-        let name_off = pos + 12;
-        let desc_off = name_off + name_pad_usize;
-        let next_pos = pos + rec_len_usize;
+        let name_off = pos.saturating_add(12);
+        let desc_off = name_off.saturating_add(name_pad_usize);
+        let next_pos = pos.saturating_add(rec_len_usize);
 
         let is_xen = namesz == 4
             && n_type == XEN_ELFNOTE_PHYS32_ENTRY
             && elf[name_off] == 0x58
-            && elf[name_off + 1] == 0x65
-            && elf[name_off + 2] == 0x6e
-            && elf[name_off + 3] == 0;
+            && elf[name_off.saturating_add(1)] == 0x65
+            && elf[name_off.saturating_add(2)] == 0x6e
+            && elf[name_off.saturating_add(3)] == 0;
 
         #[cfg(verus_keep_ghost)]
         proof! {
@@ -2177,25 +2177,25 @@ fn find_unique_xen_phys32_note(elf: &[u8], hdr: &Elf64HeaderInfo) -> Result<u32,
             assert(ELF64_PHENTSIZE == 56u16);
             assert((i as int) * 56 + 56 <= (phnum as int) * 56);
         }
-        let ph_off = phoff_usize + i * (ELF64_PHENTSIZE as usize);
+        let ph_off = phoff_usize.saturating_add(match i.checked_mul(ELF64_PHENTSIZE as usize) { Some(v) => v, None => return Err(BootError::TooManyPtLoadSegments) });
         let p_type = match read_u32_le(elf, ph_off) {
             Some(v) => v,
             None => return Err(BootError::MalformedNoteSegment),
         };
         if p_type == PT_NOTE {
-            let p_offset = match read_u64_le(elf, ph_off + 8) {
+            let p_offset = match read_u64_le(elf, ph_off.saturating_add(8)) {
                 Some(v) => v,
                 None => return Err(BootError::MalformedNoteSegment),
             };
-            let p_filesz = match read_u64_le(elf, ph_off + 32) {
+            let p_filesz = match read_u64_le(elf, ph_off.saturating_add(32)) {
                 Some(v) => v,
                 None => return Err(BootError::MalformedNoteSegment),
             };
-            let p_memsz = match read_u64_le(elf, ph_off + 40) {
+            let p_memsz = match read_u64_le(elf, ph_off.saturating_add(40)) {
                 Some(v) => v,
                 None => return Err(BootError::MalformedNoteSegment),
             };
-            let p_align = match read_u64_le(elf, ph_off + 48) {
+            let p_align = match read_u64_le(elf, ph_off.saturating_add(48)) {
                 Some(v) => v,
                 None => return Err(BootError::MalformedNoteSegment),
             };
@@ -2235,7 +2235,7 @@ fn find_unique_xen_phys32_note(elf: &[u8], hdr: &Elf64HeaderInfo) -> Result<u32,
                 }
             }
         }
-        i += 1;
+        i = i.saturating_add(1);
     }
 
     if total_found == 0 {
@@ -2274,12 +2274,12 @@ fn resolve_file_backed_table_page(
         Err(_) => return Err(BootError::TablePageNotFileBacked),
     };
     let seg = &pt_loads[seg_idx];
-    let delta = page_paddr - seg.p_vaddr;
-    if delta > seg.p_filesz || seg.p_filesz - delta < PAGE_SIZE {
+    let delta = page_paddr.saturating_sub(seg.p_vaddr);
+    if delta > seg.p_filesz || seg.p_filesz.saturating_sub(delta) < PAGE_SIZE {
         return Err(BootError::TablePageNotFileBacked);
     }
-    let foff_u64 = seg.p_offset + delta;
-    if foff_u64 > (elf.len() as u64) - PAGE_SIZE {
+    let foff_u64 = seg.p_offset.saturating_add(delta);
+    if foff_u64 > ((elf.len() as u64)).saturating_sub(PAGE_SIZE) {
         return Err(BootError::TablePageNotFileBacked);
     }
     #[cfg(verus_keep_ghost)]
@@ -2318,8 +2318,8 @@ fn require_file_backed_rx_range(
         Err(_) => return Err(BootError::RequiredExecNotFileBackedRx),
     };
     let seg = &pt_loads[seg_idx];
-    let delta = vaddr - seg.p_vaddr;
-    if delta > seg.p_filesz || seg.p_filesz - delta < len {
+    let delta = vaddr.saturating_sub(seg.p_vaddr);
+    if delta > seg.p_filesz || seg.p_filesz.saturating_sub(delta) < len {
         return Err(BootError::RequiredExecNotFileBackedRx);
     }
     #[cfg(verus_keep_ghost)]
@@ -2457,7 +2457,7 @@ fn walk_pt_level(
         decreases PT_ENTRIES - i1,
     ))]
     while i1 < PT_ENTRIES {
-        let e1 = match read_u64_le(elf, pt_foff + i1 * 8) {
+        let e1 = match read_u64_le(elf, pt_foff.saturating_add(match i1.checked_mul(8) { Some(v) => v, None => return Err(BootError::TablePageNotFileBacked) })) {
             Some(v) => v,
             None => return Err(BootError::TablePageNotFileBacked),
         };
@@ -2489,13 +2489,13 @@ fn walk_pt_level(
                 eff_nx,
             };
             leaves[counters.leaf_count] = leaf;
-            counters.leaf_count += 1;
-            counters.present_4k_leaves += 1;
+            counters.leaf_count = counters.leaf_count.saturating_add(1);
+            counters.present_4k_leaves = counters.present_4k_leaves.saturating_add(1);
             if !eff_nx {
-                counters.exec_leaf_count += 1;
+                counters.exec_leaf_count = counters.exec_leaf_count.saturating_add(1);
             }
             if eff_rw {
-                counters.writable_leaf_count += 1;
+                counters.writable_leaf_count = counters.writable_leaf_count.saturating_add(1);
             }
 
             #[cfg(verus_keep_ghost)]
@@ -2562,7 +2562,7 @@ fn walk_pt_level(
                 };
             }
         }
-        i1 += 1;
+        i1 = i1.saturating_add(1);
     }
 
     #[cfg(verus_keep_ghost)]
@@ -2696,7 +2696,7 @@ fn walk_pd_level(
         decreases PT_ENTRIES - i2,
     ))]
     while i2 < PT_ENTRIES {
-        let e2 = match read_u64_le(elf, pd_foff + i2 * 8) {
+        let e2 = match read_u64_le(elf, pd_foff.saturating_add(match i2.checked_mul(8) { Some(v) => v, None => return Err(BootError::TablePageNotFileBacked) })) {
             Some(v) => v,
             None => return Err(BootError::TablePageNotFileBacked),
         };
@@ -2730,13 +2730,13 @@ fn walk_pd_level(
                     eff_nx,
                 };
                 leaves[counters.leaf_count] = leaf;
-                counters.leaf_count += 1;
-                counters.present_2m_leaves += 1;
+                counters.leaf_count = counters.leaf_count.saturating_add(1);
+                counters.present_2m_leaves = counters.present_2m_leaves.saturating_add(1);
                 if !eff_nx {
-                    counters.exec_leaf_count += 1;
+                    counters.exec_leaf_count = counters.exec_leaf_count.saturating_add(1);
                 }
                 if eff_rw {
-                    counters.writable_leaf_count += 1;
+                    counters.writable_leaf_count = counters.writable_leaf_count.saturating_add(1);
                 }
 
                 #[cfg(verus_keep_ghost)]
@@ -2788,7 +2788,7 @@ fn walk_pd_level(
                 if counters.table_pages_visited >= MAX_TABLE_PAGES {
                     return Err(BootError::UnexpectedTableLayout);
                 }
-                counters.table_pages_visited += 1;
+                counters.table_pages_visited = counters.table_pages_visited.saturating_add(1);
                 let pt_paddr = e2 & PTE_ADDR_MASK_4K;
                 #[cfg(verus_keep_ghost)]
                 proof_decl! {
@@ -2863,7 +2863,7 @@ fn walk_pd_level(
                 };
             }
         }
-        i2 += 1;
+        i2 = i2.saturating_add(1);
     }
 
     #[cfg(verus_keep_ghost)]
@@ -2983,7 +2983,7 @@ fn walk_pdpt_level(
         decreases PT_ENTRIES - i3,
     ))]
     while i3 < PT_ENTRIES {
-        let e3 = match read_u64_le(elf, pdpt_foff + i3 * 8) {
+        let e3 = match read_u64_le(elf, pdpt_foff.saturating_add(match i3.checked_mul(8) { Some(v) => v, None => return Err(BootError::TablePageNotFileBacked) })) {
             Some(v) => v,
             None => return Err(BootError::TablePageNotFileBacked),
         };
@@ -2997,7 +2997,7 @@ fn walk_pdpt_level(
             if counters.table_pages_visited >= MAX_TABLE_PAGES {
                 return Err(BootError::UnexpectedTableLayout);
             }
-            counters.table_pages_visited += 1;
+            counters.table_pages_visited = counters.table_pages_visited.saturating_add(1);
             let pd_paddr = e3 & PTE_ADDR_MASK_4K;
             let eff_rw = parent_rw && ((e3 & PTE_WRITABLE) != 0);
             let eff_nx = parent_nx || ((e3 & PTE_NX) != 0);
@@ -3071,7 +3071,7 @@ fn walk_pdpt_level(
                 };
             }
         }
-        i3 += 1;
+        i3 = i3.saturating_add(1);
     }
 
     #[cfg(verus_keep_ghost)]
@@ -3164,7 +3164,7 @@ fn walk_pml4_root(
         decreases PT_ENTRIES - i4,
     ))]
     while i4 < PT_ENTRIES {
-        let e4 = match read_u64_le(elf, pml4_foff + i4 * 8) {
+        let e4 = match read_u64_le(elf, pml4_foff.saturating_add(match i4.checked_mul(8) { Some(v) => v, None => return Err(BootError::TablePageNotFileBacked) })) {
             Some(v) => v,
             None => return Err(BootError::TablePageNotFileBacked),
         };
@@ -3175,7 +3175,7 @@ fn walk_pml4_root(
             if counters.table_pages_visited >= MAX_TABLE_PAGES {
                 return Err(BootError::UnexpectedTableLayout);
             }
-            counters.table_pages_visited += 1;
+            counters.table_pages_visited = counters.table_pages_visited.saturating_add(1);
             let pdpt_paddr = e4 & PTE_ADDR_MASK_4K;
             let eff_rw = (e4 & PTE_WRITABLE) != 0;
             let eff_nx = (e4 & PTE_NX) != 0;
@@ -3245,7 +3245,7 @@ fn walk_pml4_root(
                 };
             }
         }
-        i4 += 1;
+        i4 = i4.saturating_add(1);
     }
 
     #[cfg(verus_keep_ghost)]
@@ -3303,7 +3303,7 @@ fn check_no_writable_exec_aliases(leaves: &[PhysLeaf], count: usize) -> Result<(
             assert(spec_leaf_valid(leaves@[a as int]));
         }
         if !la.eff_nx {
-            let la_end = la.pa_base + la.size;
+            let la_end = la.pa_base.saturating_add(la.size);
             let mut b: usize = 0;
             #[cfg_attr(verus_keep_ghost, verus_spec(
                 invariant
@@ -3331,15 +3331,15 @@ fn check_no_writable_exec_aliases(leaves: &[PhysLeaf], count: usize) -> Result<(
                     assert(spec_leaf_valid(leaves@[b as int]));
                 }
                 if lb.eff_rw {
-                    let lb_end = lb.pa_base + lb.size;
+                    let lb_end = lb.pa_base.saturating_add(lb.size);
                     if !(la_end <= lb.pa_base || lb_end <= la.pa_base) {
                         return Err(BootError::WritableAliasOfExecutablePage);
                     }
                 }
-                b += 1;
+                b = b.saturating_add(1);
             }
         }
-        a += 1;
+        a = a.saturating_add(1);
     }
 
     Ok(())
@@ -3395,7 +3395,7 @@ fn translate_4k_page(
         pt_loads,
         root_paddr,
     )?;
-    let e4 = match read_u64_le(elf, pml4_foff + i4 * 8) {
+    let e4 = match read_u64_le(elf, pml4_foff.saturating_add(match i4.checked_mul(8) { Some(v) => v, None => return Err(BootError::TablePageNotFileBacked) })) {
         Some(v) => v,
         None => return Err(BootError::TablePageNotFileBacked),
     };
@@ -3424,7 +3424,7 @@ fn translate_4k_page(
         pt_loads,
         pdpt_paddr,
     )?;
-    let e3 = match read_u64_le(elf, pdpt_foff + i3 * 8) {
+    let e3 = match read_u64_le(elf, pdpt_foff.saturating_add(match i3.checked_mul(8) { Some(v) => v, None => return Err(BootError::TablePageNotFileBacked) })) {
         Some(v) => v,
         None => return Err(BootError::TablePageNotFileBacked),
     };
@@ -3457,7 +3457,7 @@ fn translate_4k_page(
         pt_loads,
         pd_paddr,
     )?;
-    let e2 = match read_u64_le(elf, pd_foff + i2 * 8) {
+    let e2 = match read_u64_le(elf, pd_foff.saturating_add(match i2.checked_mul(8) { Some(v) => v, None => return Err(BootError::TablePageNotFileBacked) })) {
         Some(v) => v,
         None => return Err(BootError::TablePageNotFileBacked),
     };
@@ -3489,7 +3489,7 @@ fn translate_4k_page(
         proof! {
             lemma_pte_addr_2m_bounds(e2);
         }
-        let pa_base = base_2m + off_2m;
+        let pa_base = base_2m.saturating_add(off_2m);
         #[cfg(verus_keep_ghost)]
         proof! {
             assert forall|va: u64|
@@ -3524,7 +3524,7 @@ fn translate_4k_page(
         pt_loads,
         pt_paddr,
     )?;
-    let e1 = match read_u64_le(elf, pt_foff + i1 * 8) {
+    let e1 = match read_u64_le(elf, pt_foff.saturating_add(match i1.checked_mul(8) { Some(v) => v, None => return Err(BootError::TablePageNotFileBacked) })) {
         Some(v) => v,
         None => return Err(BootError::TablePageNotFileBacked),
     };
@@ -3612,7 +3612,7 @@ fn check_r5_required_exec_translations(
         decreases R5_RX_PAGE_COUNT - page_idx,
     ))]
     while page_idx < R5_RX_PAGE_COUNT {
-        let page_va = R5_BOOT_ENTRY + page_idx * PAGE_SIZE;
+        let page_va = u64::saturating_add(R5_BOOT_ENTRY, match page_idx.checked_mul(PAGE_SIZE) { Some(v) => v, None => return Err(BootError::RequiredExecMappingInvalid) });
         #[cfg(verus_keep_ghost)]
         proof! {
             lemma_r5_rx_page_aligned_canonical(page_va);
@@ -3652,7 +3652,7 @@ fn check_r5_required_exec_translations(
                 }
             };
         }
-        page_idx += 1;
+        page_idx = page_idx.saturating_add(1);
     }
 
     Ok(())
@@ -3730,7 +3730,7 @@ fn collect_and_validate_pt_loads(
             assert(ELF64_PHENTSIZE == 56u16);
             assert((i as int) * 56 + 56 <= (phnum as int) * 56);
         }
-        let ph_off = phoff_usize + i * (ELF64_PHENTSIZE as usize);
+        let ph_off = phoff_usize.saturating_add(match i.checked_mul(ELF64_PHENTSIZE as usize) { Some(v) => v, None => return Err(BootError::TooManyPtLoadSegments) });
         let p_type = match read_u32_le(elf, ph_off) {
             Some(v) => v,
             None => return Err(BootError::ElfHeaderInvalid(ElfCoreError::PhdrTableOutOfBounds)),
@@ -3742,27 +3742,27 @@ fn collect_and_validate_pt_loads(
             if pt_load_count >= MAX_PT_LOADS {
                 return Err(BootError::TooManyPtLoadSegments);
             }
-            let p_flags = match read_u32_le(elf, ph_off + 4) {
+            let p_flags = match read_u32_le(elf, ph_off.saturating_add(4)) {
                 Some(v) => v,
                 None => return Err(BootError::ElfHeaderInvalid(ElfCoreError::PhdrTableOutOfBounds)),
             };
-            let p_offset = match read_u64_le(elf, ph_off + 8) {
+            let p_offset = match read_u64_le(elf, ph_off.saturating_add(8)) {
                 Some(v) => v,
                 None => return Err(BootError::ElfHeaderInvalid(ElfCoreError::PhdrTableOutOfBounds)),
             };
-            let p_vaddr = match read_u64_le(elf, ph_off + 16) {
+            let p_vaddr = match read_u64_le(elf, ph_off.saturating_add(16)) {
                 Some(v) => v,
                 None => return Err(BootError::ElfHeaderInvalid(ElfCoreError::PhdrTableOutOfBounds)),
             };
-            let p_paddr = match read_u64_le(elf, ph_off + 24) {
+            let p_paddr = match read_u64_le(elf, ph_off.saturating_add(24)) {
                 Some(v) => v,
                 None => return Err(BootError::ElfHeaderInvalid(ElfCoreError::PhdrTableOutOfBounds)),
             };
-            let p_filesz = match read_u64_le(elf, ph_off + 32) {
+            let p_filesz = match read_u64_le(elf, ph_off.saturating_add(32)) {
                 Some(v) => v,
                 None => return Err(BootError::ElfHeaderInvalid(ElfCoreError::PhdrTableOutOfBounds)),
             };
-            let p_memsz = match read_u64_le(elf, ph_off + 40) {
+            let p_memsz = match read_u64_le(elf, ph_off.saturating_add(40)) {
                 Some(v) => v,
                 None => return Err(BootError::ElfHeaderInvalid(ElfCoreError::PhdrTableOutOfBounds)),
             };
@@ -3794,9 +3794,9 @@ fn collect_and_validate_pt_loads(
                     }
                 };
             }
-            pt_load_count += 1;
+            pt_load_count = pt_load_count.saturating_add(1);
         }
-        i += 1;
+        i = i.saturating_add(1);
     }
 
     let (pt_loads, _) = pt_loads_buf.split_at(pt_load_count);
@@ -3902,8 +3902,8 @@ fn check_exec_leaves_covered_by_layout(
                         && iv_spec.start_vaddr < iv_spec.end_vaddr
                         && iv_spec.end_vaddr <= STATIC_PVH_LOW_RAM_LIMIT);
                 }
-                let first_page: u64 = (iv.start_vaddr / PAGE_SIZE) * PAGE_SIZE;
-                let last_page: u64 = ((iv.end_vaddr - 1) / PAGE_SIZE) * PAGE_SIZE;
+                let first_page: u64 = match (iv.start_vaddr / PAGE_SIZE).checked_mul(PAGE_SIZE) { Some(v) => v, None => return Err(BootError::UnexpectedExecutableMapping) };
+                let last_page: u64 = match (iv.end_vaddr.saturating_sub(1) / PAGE_SIZE).checked_mul(PAGE_SIZE) { Some(v) => v, None => return Err(BootError::UnexpectedExecutableMapping) };
                 if first_page <= leaf.va_base && leaf.va_base <= last_page {
                     covered = true;
                     #[cfg(verus_keep_ghost)]
@@ -3922,13 +3922,13 @@ fn check_exec_leaves_covered_by_layout(
                         };
                     }
                 }
-                i += 1;
+                i = i.saturating_add(1);
             }
             if !covered {
                 return Err(BootError::UnexpectedExecutableMapping);
             }
         }
-        k += 1;
+        k = k.saturating_add(1);
     }
 
     Ok(())
@@ -4214,7 +4214,7 @@ pub fn audit_r5_boot_image(elf: &[u8]) -> Result<R5BootFacts, BootError> {
         xen_phys32_entry,
         pml4_vaddr: R5_PML4_VADDR,
         guard_vaddr: R5_GUARD_VADDR,
-        pt_load_count: pt_load_count as u16,
+        pt_load_count: if pt_load_count <= u16::MAX as usize { pt_load_count as u16 } else { return Err(BootError::TooManyPtLoadSegments); },
         table_pages_visited: counters.table_pages_visited,
         present_2m_leaves: counters.present_2m_leaves,
         present_4k_leaves: counters.present_4k_leaves,
@@ -4272,7 +4272,7 @@ pub fn is_valid_static_pvh_boot_layout(layout: &StaticPvhBootLayout) -> bool {
         lemma_low_ram_page_aligned_canonical(layout.guard_vaddr);
     }
 
-    let guard_end = layout.guard_vaddr + PAGE_SIZE;
+    let guard_end = layout.guard_vaddr.saturating_add(PAGE_SIZE);
     let count = layout.active_exec_count;
     let mut entry_covered = false;
     let mut i: usize = 0;
@@ -4331,7 +4331,7 @@ pub fn is_valid_static_pvh_boot_layout(layout: &StaticPvhBootLayout) -> bool {
             return false;
         }
         if i > 0 {
-            let prev = layout.exec_intervals[i - 1];
+            let prev = layout.exec_intervals[i.saturating_sub(1)];
             if prev.end_vaddr > iv.start_vaddr {
                 #[cfg(verus_keep_ghost)]
                 proof! {
@@ -4370,7 +4370,7 @@ pub fn is_valid_static_pvh_boot_layout(layout: &StaticPvhBootLayout) -> bool {
                 }
             };
         }
-        i += 1;
+        i = i.saturating_add(1);
     }
 
     entry_covered
@@ -4417,9 +4417,9 @@ fn check_layout_exec_file_backing(
             let iv_spec = layout.exec_intervals@[i as int];
             assert(iv_spec.start_vaddr < iv_spec.end_vaddr);
         }
-        let len = iv.end_vaddr - iv.start_vaddr;
+        let len = iv.end_vaddr.saturating_sub(iv.start_vaddr);
         require_file_backed_rx_range(elf, pt_loads, iv.start_vaddr, len)?;
-        i += 1;
+        i = i.saturating_add(1);
     }
 
     Ok(())
@@ -4450,10 +4450,10 @@ fn check_interval_exec_translations(
     root_paddr: u64,
     iv: ExecInterval,
 ) -> Result<(), BootError> {
-    let first_page: u64 = (iv.start_vaddr / PAGE_SIZE) * PAGE_SIZE;
-    let last_byte: u64 = iv.end_vaddr - 1;
-    let last_page: u64 = (last_byte / PAGE_SIZE) * PAGE_SIZE;
-    let page_count: u64 = ((last_page - first_page) / PAGE_SIZE) + 1;
+    let first_page: u64 = match (iv.start_vaddr / PAGE_SIZE).checked_mul(PAGE_SIZE) { Some(v) => v, None => return Err(BootError::RequiredExecMappingInvalid) };
+    let last_byte: u64 = iv.end_vaddr.saturating_sub(1);
+    let last_page: u64 = match (last_byte / PAGE_SIZE).checked_mul(PAGE_SIZE) { Some(v) => v, None => return Err(BootError::RequiredExecMappingInvalid) };
+    let page_count: u64 = ((last_page.saturating_sub(first_page) / PAGE_SIZE)).saturating_add(1);
 
     #[cfg(verus_keep_ghost)]
     proof! {
@@ -4491,7 +4491,7 @@ fn check_interval_exec_translations(
         decreases page_count - page_idx,
     ))]
     while page_idx < page_count {
-        let page_va = first_page + page_idx * PAGE_SIZE;
+        let page_va = first_page.saturating_add(match page_idx.checked_mul(PAGE_SIZE) { Some(v) => v, None => return Err(BootError::RequiredExecMappingInvalid) });
         #[cfg(verus_keep_ghost)]
         proof! {
             assert((page_va as int) % (PAGE_SIZE as int) == 0);
@@ -4529,7 +4529,7 @@ fn check_interval_exec_translations(
                 }
             };
         }
-        page_idx += 1;
+        page_idx = page_idx.saturating_add(1);
     }
 
     Ok(())
@@ -4593,7 +4593,7 @@ fn check_layout_exec_translations(
                 && iv_spec.end_vaddr <= STATIC_PVH_LOW_RAM_LIMIT);
         }
         check_interval_exec_translations(elf, pt_loads, layout.pml4_vaddr, iv)?;
-        i += 1;
+        i = i.saturating_add(1);
     }
 
     #[cfg(verus_keep_ghost)]
@@ -4877,7 +4877,7 @@ pub fn audit_static_pvh_boot_image(
         xen_phys32_entry,
         pml4_vaddr: layout.pml4_vaddr,
         guard_vaddr: layout.guard_vaddr,
-        pt_load_count: pt_load_count as u16,
+        pt_load_count: if pt_load_count <= u16::MAX as usize { pt_load_count as u16 } else { return Err(BootError::TooManyPtLoadSegments); },
         table_pages_visited: counters.table_pages_visited,
         present_2m_leaves: counters.present_2m_leaves,
         present_4k_leaves: counters.present_4k_leaves,

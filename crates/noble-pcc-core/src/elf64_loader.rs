@@ -361,11 +361,11 @@ proof fn lemma_page_div_monotone(a: int, b: int)
         },
 ))]
 pub fn read_u16_le(bytes: &[u8], off: usize) -> Option<u16> {
-    if bytes.len() < 2 || off > bytes.len() - 2 {
+    if bytes.len() < 2 || off > (bytes.len()).saturating_sub(2) {
         return None;
     }
     let b0 = bytes[off];
-    let b1 = bytes[off + 1];
+    let b1 = bytes[off.saturating_add(1)];
     #[cfg(verus_keep_ghost)]
     proof! {
         lemma_u16_le_bits_eq_arith(b0, b1);
@@ -384,13 +384,13 @@ pub fn read_u16_le(bytes: &[u8], off: usize) -> Option<u16> {
         },
 ))]
 pub fn read_u32_le(bytes: &[u8], off: usize) -> Option<u32> {
-    if bytes.len() < 4 || off > bytes.len() - 4 {
+    if bytes.len() < 4 || off > (bytes.len()).saturating_sub(4) {
         return None;
     }
     let b0 = bytes[off];
-    let b1 = bytes[off + 1];
-    let b2 = bytes[off + 2];
-    let b3 = bytes[off + 3];
+    let b1 = bytes[off.saturating_add(1)];
+    let b2 = bytes[off.saturating_add(2)];
+    let b3 = bytes[off.saturating_add(3)];
     #[cfg(verus_keep_ghost)]
     proof! {
         lemma_u32_le_bits_eq_arith(b0, b1, b2, b3);
@@ -414,17 +414,17 @@ pub fn read_u32_le(bytes: &[u8], off: usize) -> Option<u32> {
         },
 ))]
 pub fn read_u64_le(bytes: &[u8], off: usize) -> Option<u64> {
-    if bytes.len() < 8 || off > bytes.len() - 8 {
+    if bytes.len() < 8 || off > (bytes.len()).saturating_sub(8) {
         return None;
     }
     let b0 = bytes[off];
-    let b1 = bytes[off + 1];
-    let b2 = bytes[off + 2];
-    let b3 = bytes[off + 3];
-    let b4 = bytes[off + 4];
-    let b5 = bytes[off + 5];
-    let b6 = bytes[off + 6];
-    let b7 = bytes[off + 7];
+    let b1 = bytes[off.saturating_add(1)];
+    let b2 = bytes[off.saturating_add(2)];
+    let b3 = bytes[off.saturating_add(3)];
+    let b4 = bytes[off.saturating_add(4)];
+    let b5 = bytes[off.saturating_add(5)];
+    let b6 = bytes[off.saturating_add(6)];
+    let b7 = bytes[off.saturating_add(7)];
     #[cfg(verus_keep_ghost)]
     proof! {
         lemma_u64_le_bits_eq_arith(b0, b1, b2, b3, b4, b5, b6, b7);
@@ -563,7 +563,7 @@ pub fn parse_elf64_header(bytes: &[u8]) -> Result<Elf64HeaderInfo, ElfCoreError>
     if e_phnum > 0 && e_phoff == 0 {
         return Err(ElfCoreError::PhdrTableOutOfBounds);
     }
-    let phdr_table_bytes: u64 = (e_phnum as u64) * (ELF64_PHENTSIZE as u64);
+    let phdr_table_bytes: u64 = match (e_phnum as u64).checked_mul(ELF64_PHENTSIZE as u64) { Some(v) => v, None => return Err(ElfCoreError::PhdrTableOutOfBounds) };
     let phdr_table_end = match e_phoff.checked_add(phdr_table_bytes) {
         Some(end) => end,
         None => return Err(ElfCoreError::PhdrTableOutOfBounds),
@@ -702,7 +702,7 @@ pub fn validate_pt_load_geometry(segs: &[PtLoadEntry], elf_len: u64) -> Result<(
 
         if seg.p_memsz > 0 {
             let first_page: u64 = seg.p_vaddr / PAGE_SIZE;
-            let last_page: u64 = (vend - 1) / PAGE_SIZE;
+            let last_page: u64 = vend.saturating_sub(1) / PAGE_SIZE;
             if has_nonempty && last_nonempty_end_page >= first_page {
                 #[cfg(verus_keep_ghost)]
                 proof! {
@@ -733,7 +733,7 @@ pub fn validate_pt_load_geometry(segs: &[PtLoadEntry], elf_len: u64) -> Result<(
 
         prev_vaddr = seg.p_vaddr;
         prev_vend = vend;
-        i += 1;
+        i = i.saturating_add(1);
     }
 
     Ok(())
@@ -803,7 +803,7 @@ pub fn validate_pvh_physical_placement(segs: &[PtLoadEntry]) -> Result<(), ElfCo
             while j < i {
                 let seg_j = &segs[j];
                 if seg_j.p_memsz > 0 {
-                    let end_j = seg_j.p_paddr + seg_j.p_memsz;
+                    let end_j = seg_j.p_paddr.saturating_add(seg_j.p_memsz);
                     if !(end_j <= seg_i.p_paddr || end_i <= seg_j.p_paddr) {
                         #[cfg(verus_keep_ghost)]
                         proof! {
@@ -817,11 +817,11 @@ pub fn validate_pvh_physical_placement(segs: &[PtLoadEntry]) -> Result<(), ElfCo
                         return Err(ElfCoreError::PvhPhysicalOverlap);
                     }
                 }
-                j += 1;
+                j = j.saturating_add(1);
             }
         }
 
-        i += 1;
+        i = i.saturating_add(1);
     }
 
     Ok(())
@@ -886,14 +886,14 @@ pub fn find_containing_pt_load(
         decreases hi - lo,
     ))]
     while lo < hi {
-        let mid = lo + (hi - lo) / 2;
+        let mid = lo.saturating_add(hi.saturating_sub(lo) / 2);
         let seg = &segs[mid];
-        let seg_end = seg.p_vaddr + seg.p_memsz;
+        let seg_end = seg.p_vaddr.saturating_add(seg.p_memsz);
 
         if vaddr < seg.p_vaddr {
             hi = mid;
         } else if vaddr >= seg_end {
-            lo = mid + 1;
+            lo = mid.saturating_add(1);
         } else {
             if req_end > seg_end {
                 return Err(ElfCoreError::VaddrNotContained);
@@ -947,7 +947,7 @@ pub fn elf_sysv_hash(name: &[u8]) -> u32 {
             lemma_sysv_hash_top_nibble_zero(h, b);
         }
         h = next_h;
-        i += 1;
+        i = i.saturating_add(1);
     }
 
     #[cfg(verus_keep_ghost)]
@@ -985,7 +985,7 @@ pub fn elf_gnu_hash(name: &[u8]) -> u32 {
             assert(next_h == spec_gnu_hash_step(h, b));
         }
         h = next_h;
-        i += 1;
+        i = i.saturating_add(1);
     }
 
     #[cfg(verus_keep_ghost)]

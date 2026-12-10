@@ -351,8 +351,15 @@ pub fn mesh_op_from_u8(b: u8) -> Option<MeshOp> {
     )
 )]
 fn write_u16_le(out: &mut [u8], off: usize, v: u16) {
-    out[off] = (v & 0xff) as u8;
-    out[off + 1] = (v >> 8u16) as u8;
+    let b0 = v & 0xff;
+    let b1 = v >> 8u16;
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(b0 <= 255u16 && b1 <= 255u16) by (bit_vector)
+            requires b0 == (v & 0xffu16), b1 == (v >> 8u16);
+    }
+    out[off] = if b0 <= u8::MAX as u16 { b0 as u8 } else { 0 };
+    out[off.saturating_add(1)] = if b1 <= u8::MAX as u16 { b1 as u8 } else { 0 };
     #[cfg(verus_keep_ghost)]
     proof! {
         lemma_u16_le_split_roundtrip(v);
@@ -374,10 +381,27 @@ fn write_u16_le(out: &mut [u8], off: usize, v: u16) {
     )
 )]
 fn write_u32_le(out: &mut [u8], off: usize, v: u32) {
-    out[off] = (v & 0xff) as u8;
-    out[off + 1] = (v >> 8u32) as u8;
-    out[off + 2] = (v >> 16u32) as u8;
-    out[off + 3] = (v >> 24u32) as u8;
+    let b0 = v & 0xff;
+    let b1 = (v >> 8u32) & 0xff;
+    let b2 = (v >> 16u32) & 0xff;
+    let b3 = v >> 24u32;
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(
+            b0 <= 255u32 && b1 <= 255u32 && b2 <= 255u32 && b3 <= 255u32
+                && (b1 as u8) == ((v >> 8u32) as u8)
+                && (b2 as u8) == ((v >> 16u32) as u8)
+        ) by (bit_vector)
+            requires
+                b0 == (v & 0xffu32),
+                b1 == ((v >> 8u32) & 0xffu32),
+                b2 == ((v >> 16u32) & 0xffu32),
+                b3 == (v >> 24u32);
+    }
+    out[off] = if b0 <= u8::MAX as u32 { b0 as u8 } else { 0 };
+    out[off.saturating_add(1)] = if b1 <= u8::MAX as u32 { b1 as u8 } else { 0 };
+    out[off.saturating_add(2)] = if b2 <= u8::MAX as u32 { b2 as u8 } else { 0 };
+    out[off.saturating_add(3)] = if b3 <= u8::MAX as u32 { b3 as u8 } else { 0 };
     #[cfg(verus_keep_ghost)]
     proof! {
         lemma_u32_le_split_roundtrip(v);
@@ -597,7 +621,7 @@ pub fn delegate_mesh_capability(
     proof! {
         lemma_mesh_delegate_attenuates(parent_rights, requested_rights);
     }
-    Ok((parent_rights & requested_rights, cur_hops + 1))
+    Ok((parent_rights & requested_rights, cur_hops.saturating_add(1)))
 }
 
 /// Receiver-side delegation audit: rejects an incoming delegated capability

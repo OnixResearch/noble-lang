@@ -425,8 +425,8 @@ pub proof fn lemma_unverified_monotonic(
         }
 ))]
 pub fn range_end_checked(base: u64, len: u64) -> Option<u64> {
-    if len <= u64::MAX - base {
-        Some(base + len)
+    if len <= u64::MAX.saturating_sub(base) {
+        Some(base.saturating_add(len))
     } else {
         None
     }
@@ -545,12 +545,12 @@ pub fn validate_canonical_intervals(ranges: &[HalfOpenInterval]) -> Result<u64, 
             return Err(IntervalCoreError::EmptyOrInvertedInterval);
         }
         if idx > 0 {
-            let prev = ranges[idx - 1];
+            let prev = ranges[idx.saturating_sub(1)];
             if prev.hi >= iv.lo {
                 return Err(IntervalCoreError::UnsortedOrUnmergedIntervals);
             }
         }
-        let len = iv.hi - iv.lo;
+        let len = iv.hi.saturating_sub(iv.lo);
 
         #[cfg(verus_keep_ghost)]
         proof! {
@@ -574,11 +574,11 @@ pub fn validate_canonical_intervals(ranges: &[HalfOpenInterval]) -> Result<u64, 
             lemma_canonical_sum_bounded(next_prefix);
         }
 
-        if len > u64::MAX - total {
+        if len > u64::MAX.saturating_sub(total) {
             return Err(IntervalCoreError::LengthSumOverflow);
         }
-        total += len;
-        idx += 1;
+        total = total.saturating_add(len);
+        idx = idx.saturating_add(1);
     }
 
     #[cfg(verus_keep_ghost)]
@@ -630,7 +630,7 @@ pub fn merge_sorted_intervals_in_place(
         if iv.lo >= iv.hi {
             return Err(IntervalCoreError::EmptyOrInvertedInterval);
         }
-        if check_idx > 0 && ranges[check_idx - 1].lo > iv.lo {
+        if check_idx > 0 && ranges[check_idx.saturating_sub(1)].lo > iv.lo {
             return Err(IntervalCoreError::UnsortedOrUnmergedIntervals);
         }
         #[cfg(verus_keep_ghost)]
@@ -651,7 +651,7 @@ pub fn merge_sorted_intervals_in_place(
                 };
             };
         }
-        check_idx += 1;
+        check_idx = check_idx.saturating_add(1);
     }
 
     #[cfg(verus_keep_ghost)]
@@ -710,7 +710,7 @@ pub fn merge_sorted_intervals_in_place(
                 );
             }
         } else {
-            write_idx += 1;
+            write_idx = write_idx.saturating_add(1);
             ranges[write_idx] = next;
 
             #[cfg(verus_keep_ghost)]
@@ -725,10 +725,10 @@ pub fn merge_sorted_intervals_in_place(
             }
         }
 
-        read_idx += 1;
+        read_idx = read_idx.saturating_add(1);
     }
 
-    let out_len = write_idx + 1;
+    let out_len = write_idx.saturating_add(1);
     #[cfg(verus_keep_ghost)]
     proof! {
         assert(old(ranges)@.subrange(0, n as int) =~= old(ranges)@);
@@ -766,7 +766,7 @@ pub fn interval_contained_in_canonical(lo: u64, hi: u64, union: &[HalfOpenInterv
         decreases right - left,
     ))]
     while left < right {
-        let mid = left + (right - left) / 2;
+        let mid = left.saturating_add(right.saturating_sub(left) / 2);
         let iv = union[mid];
         if iv.hi <= lo {
             #[cfg(verus_keep_ghost)]
@@ -778,7 +778,7 @@ pub fn interval_contained_in_canonical(lo: u64, hi: u64, union: &[HalfOpenInterv
                     }
                 };
             }
-            left = mid + 1;
+            left = mid.saturating_add(1);
         } else if lo < iv.lo {
             #[cfg(verus_keep_ghost)]
             proof! {
@@ -853,7 +853,7 @@ pub fn point_in_canonical(x: u64, union: &[HalfOpenInterval]) -> bool {
         decreases right - left,
     ))]
     while left < right {
-        let mid = left + (right - left) / 2;
+        let mid = left.saturating_add(right.saturating_sub(left) / 2);
         let iv = union[mid];
         if iv.hi <= x {
             #[cfg(verus_keep_ghost)]
@@ -865,7 +865,7 @@ pub fn point_in_canonical(x: u64, union: &[HalfOpenInterval]) -> bool {
                     }
                 };
             }
-            left = mid + 1;
+            left = mid.saturating_add(1);
         } else if x < iv.lo {
             #[cfg(verus_keep_ghost)]
             proof! {
@@ -909,7 +909,7 @@ pub fn compute_unverified_exec_bytes(
     if verified_exec_bytes > total_pf_x_bytes {
         Err(IntervalCoreError::VerifiedExceedsTotalExec)
     } else {
-        Ok(total_pf_x_bytes - verified_exec_bytes)
+        Ok(total_pf_x_bytes.saturating_sub(verified_exec_bytes))
     }
 }
 
