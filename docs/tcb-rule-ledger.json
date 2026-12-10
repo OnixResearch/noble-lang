@@ -508,8 +508,13 @@
   ],
   "bedrock_loc_firewalls": [
     {
+      "path": "crates/noble-pcc/src/release/base_olean_stage.rs",
+      "max_prod_loc": 348,
+      "tier": "option_b_bedrock"
+    },
+    {
       "path": "crates/noble-pcc/src/release/option_b_sandbox.rs",
-      "max_prod_loc": 4975,
+      "max_prod_loc": 5007,
       "tier": "option_b_bedrock"
     },
     {

@@ -20,6 +20,7 @@
 //! All Option A reflective Lean source generation and `.olean` base-cache compilation live in
 //! `noble-pcc-legacy::release`.
 
+pub mod base_olean_stage;
 pub mod boundary_ledger;
 pub mod check;
 pub mod custody;
@@ -28,6 +29,13 @@ pub mod option_b_stmt_builder;
 pub mod receipt;
 mod runner;
 pub mod spec_manifest;
+
+pub use base_olean_stage::{
+    compute_base_olean_stage_cache_key, BaseOleanCachePolicy, BaseOleanClosure,
+    BaseOleanStageSource, VerifiedBaseOleanStage, BASE_OLEAN_MANIFEST_DIGEST_DOMAIN,
+    BASE_OLEAN_MANIFEST_FILE, BASE_OLEAN_MANIFEST_SCHEMA, BASE_OLEAN_STAGE_KEY_DOMAIN,
+    ENV_NOBLE_PCC_BASE_OLEANS_DIR, PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD_RFC8439,
+};
 
 pub use boundary_ledger::{
     audit_untrusted_receipt_offline, compiled_in_permitted_axiom_entries,

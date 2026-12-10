@@ -171,14 +171,14 @@ static SANDBOX_SEQ: AtomicU64 = AtomicU64::new(1);
 // ============================================================================
 
 #[derive(Debug)]
-struct EphemeralPrivateDir {
+pub(super) struct EphemeralPrivateDir {
     path: PathBuf,
 }
 
 const MAX_PRIVATE_TREE_CLEANUP_DEPTH: usize = 256;
 
 impl EphemeralPrivateDir {
-    fn create(prefix: &str) -> Result<Self, ReleaseDenial> {
+    pub(super) fn create(prefix: &str) -> Result<Self, ReleaseDenial> {
         let pid = std::process::id();
         let tmp_root = Path::new("/tmp");
         for attempt in 0u64..8 {
@@ -221,12 +221,12 @@ impl EphemeralPrivateDir {
         ))
     }
 
-    fn path(&self) -> &Path {
+    pub(super) fn path(&self) -> &Path {
         &self.path
     }
 }
 
-fn safe_remove_private_tree(root: &Path) {
+pub(super) fn safe_remove_private_tree(root: &Path) {
     // P1-1 + Wave-4 P2-1: Iterative heap worklist with explicit depth cap (zero native-stack
     // recursion), using `symlink_metadata` ONLY so symlinks are unlinked directly without
     // traversal or host chmod side-effects.
@@ -267,7 +267,7 @@ impl Drop for EphemeralPrivateDir {
     }
 }
 
-fn create_private_subdir(parent: &Path, name: &str, mode: u32) -> Result<PathBuf, ReleaseDenial> {
+pub(super) fn create_private_subdir(parent: &Path, name: &str, mode: u32) -> Result<PathBuf, ReleaseDenial> {
     let dir = parent.join(name);
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
@@ -282,7 +282,7 @@ fn create_private_subdir(parent: &Path, name: &str, mode: u32) -> Result<PathBuf
 }
 
 #[cfg(unix)]
-fn set_mode_optb(path: &Path, mode: u32) -> Result<(), ReleaseDenial> {
+pub(super) fn set_mode_optb(path: &Path, mode: u32) -> Result<(), ReleaseDenial> {
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).map_err(|e| {
         ReleaseDenial::new(
             "E_OPTB_SANDBOX_SETUP_FAILED",
@@ -292,7 +292,7 @@ fn set_mode_optb(path: &Path, mode: u32) -> Result<(), ReleaseDenial> {
 }
 
 #[cfg(not(unix))]
-fn set_mode_optb(_path: &Path, _mode: u32) -> Result<(), ReleaseDenial> {
+pub(super) fn set_mode_optb(_path: &Path, _mode: u32) -> Result<(), ReleaseDenial> {
     Ok(())
 }
 
@@ -4780,62 +4780,96 @@ fn validate_paranoid_from_export_output(stdout: &str, stderr: &str) -> Result<()
     Ok(())
 }
 
+fn create_replay_scratch(
+    parent: &Path,
+    label: &str,
+) -> Result<(PathBuf, PathBuf, PathBuf), ReleaseDenial> {
+    let root = create_private_subdir(parent, label, 0o700)?;
+    Ok((
+        create_private_subdir(&root, "cwd", 0o700)?,
+        create_private_subdir(&root, "home", 0o700)?,
+        create_private_subdir(&root, "tmp", 0o700)?,
+    ))
+}
+
 pub fn replay_option_b_export_triple_kernel(
     verified: &VerifiedOptionBExport,
     toolchain: &PinnedToolchain,
     timeout_ms: u64,
 ) -> Result<OptionBReplayVerdict, ReleaseDenial> {
     let ephemeral = EphemeralPrivateDir::create("replay")?;
-    let cwd = create_private_subdir(ephemeral.path(), "cwd", 0o700)?;
-    let home = create_private_subdir(ephemeral.path(), "home", 0o700)?;
-    let tmp = create_private_subdir(ephemeral.path(), "tmp", 0o700)?;
+    let (nan_cwd, nan_home, nan_tmp) = create_replay_scratch(ephemeral.path(), "nanoda")?;
+    let (cr_cwd, cr_home, cr_tmp) = create_replay_scratch(ephemeral.path(), "con_ron")?;
+    let (par_cwd, par_home, par_tmp) = create_replay_scratch(ephemeral.path(), "paranoid")?;
 
     // Pass the pre-sealed `0o400` export file directly (zero duplicate RAM copy or re-write),
-    // re-verifying `(dev, ino, byte_len, mode 0o400)` via `symlink_metadata` before each kernel.
+    // re-verifying `(dev, ino, byte_len, mode 0o400)` via `symlink_metadata` before each kernel
+    // and running all three independent checkers concurrently via `std::thread::scope`.
     let export_path = verified.sealed_export().path_verified()?.to_path_buf();
     let cfg_path = ephemeral.path().join("nanoda_8mb.json");
     write_nanoda_8mb_config(&cfg_path, &export_path, "E_OPTB_REPLAY_IO")?;
-    let thm_name = &verified.binding().theorem_name;
-    let run_scrubbed = |mut cmd: Command, label: &str| {
-        apply_scrubbed_lean_env_with_paths(&mut cmd, toolchain.lean_bin(), &cwd, &home, &tmp, &[]);
-        run_pinned_cmd_bounded(cmd, timeout_ms, label, MAX_RELEASE_DIAG_OUTPUT_BYTES, MAX_RELEASE_DIAG_OUTPUT_BYTES)
-    };
+    let thm_name = verified.binding().theorem_name.as_str();
+    let expected_dag_decls = verified.dag_decl_count();
+    let expected_top_level_decls = verified.dag_top_level_decl_count();
 
-    // 1. Pinned `nanoda_bin` (strict 8_388_608-byte stack, hard axiom errors).
-    let mut nan_cmd = Command::new(toolchain.nanoda_bin());
-    nan_cmd.arg(&cfg_path);
-    let nan_out = run_scrubbed(nan_cmd, "optb nanoda_bin (8 MiB stack)")?;
-    if !nan_out.success || nan_out.exit_code != Some(0) {
-        return Err(ReleaseDenial::new("E_OPTB_NANODA_FAILED", format!("pinned nanoda_bin (8 MiB stack) rejected Option B export `{thm_name}` (exit {:?}): {}\n{}", nan_out.exit_code, nan_out.stdout, nan_out.stderr)));
-    }
-    let Some(nanoda_declarations_checked) = parse_nanoda_checked_count(&nan_out.stdout) else {
-        return Err(ReleaseDenial::new("E_OPTB_NANODA_FAILED", "pinned nanoda_bin exited 0 without positive `Checked N declarations with no errors` sentinel"));
-    };
-    if nanoda_declarations_checked != verified.dag_decl_count() {
-        return Err(ReleaseDenial::new("E_OPTB_NANODA_FAILED", format!("nanoda_bin checked {nanoda_declarations_checked} declarations, but export DAG contains {}", verified.dag_decl_count())));
-    }
+    let (nan_res, con_ron_res, par_res) = thread::scope(|scope| {
+        // 1. Pinned `nanoda_bin` (strict 8_388_608-byte stack, hard axiom errors).
+        let nan_handle = scope.spawn(|| -> Result<usize, ReleaseDenial> {
+            let _ = verified.sealed_export().path_verified()?;
+            let mut nan_cmd = Command::new(toolchain.nanoda_bin());
+            nan_cmd.arg(&cfg_path);
+            apply_scrubbed_lean_env_with_paths(&mut nan_cmd, toolchain.lean_bin(), &nan_cwd, &nan_home, &nan_tmp, &[]);
+            let nan_out = run_pinned_cmd_bounded(nan_cmd, timeout_ms, "optb nanoda_bin (8 MiB stack)", MAX_RELEASE_DIAG_OUTPUT_BYTES, MAX_RELEASE_DIAG_OUTPUT_BYTES)?;
+            if !nan_out.success || nan_out.exit_code != Some(0) {
+                return Err(ReleaseDenial::new("E_OPTB_NANODA_FAILED", format!("pinned nanoda_bin (8 MiB stack) rejected Option B export `{thm_name}` (exit {:?}): {}\n{}", nan_out.exit_code, nan_out.stdout, nan_out.stderr)));
+            }
+            let Some(checked) = parse_nanoda_checked_count(&nan_out.stdout) else {
+                return Err(ReleaseDenial::new("E_OPTB_NANODA_FAILED", "pinned nanoda_bin exited 0 without positive `Checked N declarations with no errors` sentinel"));
+            };
+            if checked != expected_dag_decls {
+                return Err(ReleaseDenial::new("E_OPTB_NANODA_FAILED", format!("nanoda_bin checked {checked} declarations, but export DAG contains {expected_dag_decls}")));
+            }
+            Ok(checked)
+        });
+        // 2. Pinned `con-ron --verified --jobs=1` on the exact same immutable sealed export file.
+        let con_ron_handle = scope.spawn(|| -> Result<usize, ReleaseDenial> {
+            let cr_export = verified.sealed_export().path_verified()?.to_path_buf();
+            let mut con_ron_cmd = Command::new(toolchain.con_ron_bin());
+            con_ron_cmd.args(["--verified", "--jobs=1"]).arg(&cr_export);
+            apply_scrubbed_lean_env_with_paths(&mut con_ron_cmd, toolchain.lean_bin(), &cr_cwd, &cr_home, &cr_tmp, &[]);
+            let con_ron_out = run_pinned_cmd_bounded(con_ron_cmd, timeout_ms, "optb con-ron --verified --jobs=1", MAX_RELEASE_DIAG_OUTPUT_BYTES, MAX_RELEASE_DIAG_OUTPUT_BYTES)?;
+            let checked = classify_con_ron_outcome(&con_ron_out, thm_name)?;
+            if checked != expected_top_level_decls {
+                return Err(ReleaseDenial::new("E_OPTB_CON_RON_FAILED", format!("con-ron checked {checked} top-level declarations, but export DAG contains {expected_top_level_decls}")));
+            }
+            Ok(checked)
+        });
+        // 3. Pinned `leanchecker-paranoid --fresh --from-export --verbose` (EMPTY `LEAN_PATH`).
+        let par_handle = scope.spawn(|| -> Result<(), ReleaseDenial> {
+            let par_export = verified.sealed_export().path_verified()?.to_path_buf();
+            let mut par_cmd = Command::new(toolchain.leanchecker_paranoid_bin());
+            par_cmd.args(["--fresh", "--from-export", "--verbose"]).arg(&par_export);
+            apply_scrubbed_lean_env_with_paths(&mut par_cmd, toolchain.lean_bin(), &par_cwd, &par_home, &par_tmp, &[]);
+            let par_out = run_pinned_cmd_bounded(par_cmd, timeout_ms, "optb leanchecker-paranoid --fresh --from-export", MAX_RELEASE_DIAG_OUTPUT_BYTES, MAX_RELEASE_DIAG_OUTPUT_BYTES)?;
+            if !par_out.success || par_out.exit_code != Some(0) {
+                return Err(ReleaseDenial::new("E_OPTB_PARANOID_FAILED", format!("pinned leanchecker-paranoid --fresh --from-export rejected Option B export `{thm_name}` (exit {:?}): {}\n{}", par_out.exit_code, par_out.stdout, par_out.stderr)));
+            }
+            if let Err(reason) = validate_paranoid_from_export_output(&par_out.stdout, &par_out.stderr) {
+                return Err(ReleaseDenial::new("E_OPTB_PARANOID_FAILED", format!("pinned leanchecker-paranoid --fresh --from-export sentinel check failed for `{thm_name}`: {reason}")));
+            }
+            Ok(())
+        });
+        let nan_joined = nan_handle.join().unwrap_or_else(|_| Err(ReleaseDenial::new("E_OPTB_REPLAY_IO", "nanoda_bin replay thread panicked")));
+        let cr_joined = con_ron_handle.join().unwrap_or_else(|_| Err(ReleaseDenial::new("E_OPTB_REPLAY_IO", "con-ron replay thread panicked")));
+        let par_joined = par_handle.join().unwrap_or_else(|_| Err(ReleaseDenial::new("E_OPTB_REPLAY_IO", "leanchecker-paranoid replay thread panicked")));
+        (nan_joined, cr_joined, par_joined)
+    });
 
-    // 2. Pinned `con-ron --verified --jobs=1` on the exact same immutable sealed export file.
-    let export_path = verified.sealed_export().path_verified()?.to_path_buf();
-    let mut con_ron_cmd = Command::new(toolchain.con_ron_bin());
-    con_ron_cmd.args(["--verified", "--jobs=1"]).arg(&export_path);
-    let con_ron_out = run_scrubbed(con_ron_cmd, "optb con-ron --verified --jobs=1")?;
-    let con_ron_declarations_checked = classify_con_ron_outcome(&con_ron_out, thm_name)?;
-    if con_ron_declarations_checked != verified.dag_top_level_decl_count() {
-        return Err(ReleaseDenial::new("E_OPTB_CON_RON_FAILED", format!("con-ron checked {con_ron_declarations_checked} top-level declarations, but export DAG contains {}", verified.dag_top_level_decl_count())));
-    }
-
-    // 3. Pinned `leanchecker-paranoid --fresh --from-export --verbose` (EMPTY `LEAN_PATH`).
-    let export_path = verified.sealed_export().path_verified()?.to_path_buf();
-    let mut par_cmd = Command::new(toolchain.leanchecker_paranoid_bin());
-    par_cmd.args(["--fresh", "--from-export", "--verbose"]).arg(&export_path);
-    let par_out = run_scrubbed(par_cmd, "optb leanchecker-paranoid --fresh --from-export")?;
-    if !par_out.success || par_out.exit_code != Some(0) {
-        return Err(ReleaseDenial::new("E_OPTB_PARANOID_FAILED", format!("pinned leanchecker-paranoid --fresh --from-export rejected Option B export `{thm_name}` (exit {:?}): {}\n{}", par_out.exit_code, par_out.stdout, par_out.stderr)));
-    }
-    if let Err(reason) = validate_paranoid_from_export_output(&par_out.stdout, &par_out.stderr) {
-        return Err(ReleaseDenial::new("E_OPTB_PARANOID_FAILED", format!("pinned leanchecker-paranoid --fresh --from-export sentinel check failed for `{thm_name}`: {reason}")));
-    }
+    // Strict deterministic error precedence: nanoda_bin -> con-ron -> leanchecker-paranoid.
+    let nanoda_declarations_checked = nan_res?;
+    let con_ron_declarations_checked = con_ron_res?;
+    par_res?;
+    let _ = verified.sealed_export().path_verified()?;
 
     Ok(OptionBReplayVerdict {
         export_blake3: verified.export_blake3(),

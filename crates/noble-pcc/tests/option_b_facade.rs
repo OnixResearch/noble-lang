@@ -31,10 +31,7 @@
 
 use std::fmt::Write as _;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use noble_pcc::pcc_elf::{LeanTrustOptions, DEFAULT_LEAN_BIN};
 use noble_pcc::pqc_lms::{
@@ -54,11 +51,12 @@ use noble_pcc::release::spec_manifest::{
 };
 use noble_pcc::release::{
     certify_option_b_export, certify_option_b_export_from_ssa,
-    certify_option_b_from_ssa, ArtifactByteListLayout, ConsumerStoreWorldSpec,
-    OptionBCertifyRequest, OptionBConsumerSsaCertifyRequest, OptionBExportCertifyRequest,
-    OptionBExportConsumerSsaCertifyRequest, OptionBProgBindingMode, OptionBStatementAuthority,
-    PinnedToolchain, ReleaseChecker, ReleasePolicy, UntrustedReceipt,
-    RELEASE_NANODA_STACK_BYTES, RELEASE_RECEIPT_SCHEMA, RELEASE_TRUST_MODEL,
+    certify_option_b_from_ssa, ArtifactByteListLayout, BaseOleanCachePolicy, BaseOleanClosure,
+    ConsumerStoreWorldSpec, OptionBCertifyRequest, OptionBConsumerSsaCertifyRequest,
+    OptionBExportCertifyRequest, OptionBExportConsumerSsaCertifyRequest, OptionBProgBindingMode,
+    OptionBStatementAuthority, PinnedToolchain, ReleaseChecker, ReleasePolicy, UntrustedReceipt,
+    VerifiedBaseOleanStage, ENV_NOBLE_PCC_BASE_OLEANS_DIR, RELEASE_NANODA_STACK_BYTES,
+    RELEASE_RECEIPT_SCHEMA, RELEASE_TRUST_MODEL,
 };
 use noble_ssa::nssa_call_ir::{CalleeRegistry, LoadWidth, ScalarBinOp};
 use noble_ssa::nssa_store_world_ir::{
@@ -79,35 +77,6 @@ const LMS_D_MESG: [u8; 2] = [0x81, 0x81];
 const LMS_D_LEAF: [u8; 2] = [0x82, 0x82];
 const LMS_D_INTR: [u8; 2] = [0x83, 0x83];
 const LMS_TREE_H: usize = 5;
-
-struct PrivateTempDir {
-    path: PathBuf,
-}
-
-impl PrivateTempDir {
-    fn create(prefix: &str) -> Self {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("system clock after UNIX_EPOCH")
-            .as_nanos();
-        let pid = std::process::id();
-        let path = std::env::temp_dir().join(format!("noble-pcc-{prefix}-{pid}-{nanos}"));
-        fs::create_dir_all(&path).expect("create private temp dir");
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700))
-            .expect("chmod 0o700 private temp dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for PrivateTempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1343,40 +1312,30 @@ fn live_option_b_facade_certifies_and_revalidates_receipt() {
     let root = repo_root();
     let proof_dir = root.join("verification/gpu-lower/proofs");
 
-    // 1. Compile read-only base semantics closure into a private 0o700 temp dir
-    //    (zero .olean files ever written into verification/gpu-lower/proofs/).
-    let staged_base = PrivateTempDir::create("optb-facade-sw-base");
-    let base_modules = [
-        "NobleMemSem",
-        "X86_64MemSem",
-        "X86_64LoopInv",
-        "X86_64Avx2Sem",
-        "X86_64Fnv1aSem",
-        "X86_64MemEqSem",
-        "X86_64CksumSem",
-        "X86_64RespIndexSem",
-        "X86_64CallLinkSem",
-        "X86_64StoreWorldSem",
-        "NobleRfc8439Sem",
-    ];
-    for module in base_modules {
-        let src = proof_dir.join(format!("{module}.lean"));
-        let out_olean = staged_base.path().join(format!("{module}.olean"));
-        let status = Command::new(toolchain.lean_bin())
-            .env("LEAN_PATH", staged_base.path())
-            .arg("-R")
-            .arg(&proof_dir)
-            .arg("-o")
-            .arg(&out_olean)
-            .arg(&src)
-            .status()
-            .expect("spawn pinned lean for read-only base module");
-        assert!(
-            status.success(),
-            "pinned base module `{module}` failed to compile (exit {:?})",
-            status.code()
-        );
-    }
+    // 1. Load or build verified content-addressed StoreWorld + RFC 8439 base `.olean` stage
+    //    (zero `.olean` files ever written into verification/gpu-lower/proofs/).
+    let prebuilt_root = std::env::var_os(ENV_NOBLE_PCC_BASE_OLEANS_DIR)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let cache_root = std::env::var_os("XDG_CACHE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("HOME").expect("HOME set for base olean cache"))
+                .join(".cache")
+        })
+        .join("noble-pcc")
+        .join("base-oleans");
+    let staged_base = VerifiedBaseOleanStage::load_or_build(
+        &toolchain,
+        &proof_dir,
+        BaseOleanClosure::StoreWorldRfc8439,
+        BaseOleanCachePolicy::PrebuiltOrCacheRoot {
+            prebuilt_root,
+            cache_root,
+        },
+    )
+    .expect("load or build verified StoreWorld+RFC8439 base olean stage");
 
     let (parsed_ssa, candidate_ssa_blake3) = load_parsed_chacha20_ssa();
     let binding = chacha20_binding(&parsed_ssa, candidate_ssa_blake3);

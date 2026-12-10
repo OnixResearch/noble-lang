@@ -40,11 +40,8 @@
 //!      in the callee BLAKE3 hash both fail closed!
 
 use std::fmt::Write as _;
-use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 use noble_pcc::pcc_elf::{LeanTrustOptions, DEFAULT_LEAN_BIN};
 use noble_pcc::pqc_lms::{
@@ -63,8 +60,10 @@ use noble_pcc::release::spec_manifest::{
     UntrustedSpecProfileManifest, SPEC_PROFILE_MANIFEST_SCHEMA,
 };
 use noble_pcc::release::{
-    certify_option_b, OptionBCertifyRequest, PinnedToolchain, ReleasePolicy, UntrustedReceipt,
-    RELEASE_NANODA_STACK_BYTES, RELEASE_RECEIPT_SCHEMA, RELEASE_TRUST_MODEL,
+    certify_option_b, BaseOleanCachePolicy, BaseOleanClosure, OptionBCertifyRequest,
+    PinnedToolchain, ReleasePolicy, UntrustedReceipt, VerifiedBaseOleanStage,
+    ENV_NOBLE_PCC_BASE_OLEANS_DIR, RELEASE_NANODA_STACK_BYTES, RELEASE_RECEIPT_SCHEMA,
+    RELEASE_TRUST_MODEL,
 };
 use noble_ssa::nssa_call_ir::{
     Blake3Hex, CalleeRegistry, IsaRequirement, LoadWidth, ScalarBinOp,
@@ -114,35 +113,6 @@ const LMS_D_MESG: [u8; 2] = [0x81, 0x81];
 const LMS_D_LEAF: [u8; 2] = [0x82, 0x82];
 const LMS_D_INTR: [u8; 2] = [0x83, 0x83];
 const LMS_TREE_H: usize = 5;
-
-struct PrivateTempDir {
-    path: PathBuf,
-}
-
-impl PrivateTempDir {
-    fn create(prefix: &str) -> Self {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("system clock after UNIX_EPOCH")
-            .as_nanos();
-        let pid = std::process::id();
-        let path = std::env::temp_dir().join(format!("noble-pcc-{prefix}-{pid}-{nanos}"));
-        fs::create_dir_all(&path).expect("create private temp dir");
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700))
-            .expect("chmod 0o700 private temp dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for PrivateTempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
 
 fn decode_hex32(hex: &str) -> [u8; 32] {
     assert_eq!(hex.len(), 64, "expected 64-hex digest, got `{hex}`");
@@ -1683,6 +1653,7 @@ end {MODULE_NAME}
 
 #[test]
 fn live_option_b_non_empty_hash_bound_linked_callee_proof_and_negative_controls() {
+    let t_total = Instant::now();
     let base_policy =
         OptionBSandboxPolicy::default_hardened().expect("default hardened Option B sandbox policy");
     let policy = base_policy
@@ -1790,40 +1761,38 @@ fn live_option_b_non_empty_hash_bound_linked_callee_proof_and_negative_controls(
     let caller_chunks = chunk_bytes_64(&caller_bytes);
     let linked_chunks = chunk_bytes_64(&linked_bytes);
 
-    // 4. Compile read-only StoreWorld Lean base closure into a private 0o700 temp dir
-    //    (zero .olean files ever written into verification/gpu-lower/proofs/), parallelizing
-    //    independent sibling modules across threads.
+    // 4. Load or build verified content-addressed StoreWorld base `.olean` stage
+    //    (zero `.olean` files ever written into verification/gpu-lower/proofs/).
     let proof_dir = repo_root().join("verification/gpu-lower/proofs");
-    let staged_base = PrivateTempDir::create("optb-linked-callee-base");
-    let compile_module = |module: &str| {
-        let src = proof_dir.join(format!("{module}.lean"));
-        let out_olean = staged_base.path().join(format!("{module}.olean"));
-        let status = Command::new(toolchain.lean_bin())
-            .env("LEAN_PATH", staged_base.path())
-            .arg("-R")
-            .arg(&proof_dir)
-            .arg("-o")
-            .arg(&out_olean)
-            .arg(&src)
-            .status()
-            .expect("spawn pinned lean for read-only base module");
-        assert!(
-            status.success(),
-            "pinned base module `{module}` failed to compile (exit {:?})",
-            status.code()
-        );
-    };
-    for module in ["NobleMemSem", "X86_64MemSem", "X86_64LoopInv", "X86_64Avx2Sem"] {
-        compile_module(module);
-    }
-    std::thread::scope(|s| {
-        for module in ["X86_64Fnv1aSem", "X86_64MemEqSem", "X86_64CksumSem", "X86_64RespIndexSem"] {
-            s.spawn(move || compile_module(module));
-        }
-    });
-    for module in ["X86_64CallLinkSem", "X86_64StoreWorldSem"] {
-        compile_module(module);
-    }
+    let prebuilt_root = std::env::var_os(ENV_NOBLE_PCC_BASE_OLEANS_DIR)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let cache_root = std::env::var_os("XDG_CACHE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("HOME").expect("HOME set for base olean cache"))
+                .join(".cache")
+        })
+        .join("noble-pcc")
+        .join("base-oleans");
+    let t_stage = Instant::now();
+    let staged_base = VerifiedBaseOleanStage::load_or_build(
+        &toolchain,
+        &proof_dir,
+        BaseOleanClosure::StoreWorld,
+        BaseOleanCachePolicy::PrebuiltOrCacheRoot {
+            prebuilt_root,
+            cache_root,
+        },
+    )
+    .expect("load or build verified StoreWorld base olean stage");
+    println!(
+        "[W17-BASE-STAGE] source={:?} key={} stage_ms={}",
+        staged_base.source(),
+        staged_base.cache_key(),
+        t_stage.elapsed().as_millis(),
+    );
 
     // 5. Build consumer-side OptionBTargetBinding + expected AST referencing NON-EMPTY callees!
     let candidate_ssa_blake3 = *blake3::hash(outer_nssa.as_bytes()).as_bytes();
@@ -2146,5 +2115,10 @@ fn live_option_b_non_empty_hash_bound_linked_callee_proof_and_negative_controls(
         "expected E_OPTB_* denial on mismatched callee hash, got {}: {}",
         err_hash_mismatch.code,
         err_hash_mismatch.message
+    );
+    println!(
+        "[W17-LINKED-TOTAL] source={:?} total_secs={:.2}",
+        staged_base.source(),
+        t_total.elapsed().as_secs_f64(),
     );
 }

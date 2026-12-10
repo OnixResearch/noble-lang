@@ -101,11 +101,149 @@
           dev_override_flag = "--allow-unpinned-vermilion";
         };
       };
+      # Wave 17: Content-addressed prebuilt Lean 4.35 base `.olean` closure for Option B staging
+      # (`crates/noble-pcc/src/release/base_olean_stage.rs`, `NOBLE_PCC_BASE_OLEANS_DIR`).
+      # Inputs are strictly the pinned Lean 4.35 toolchain + exact base `.lean` source files so
+      # unrelated Rust/doc edits never invalidate the cached `.olean` derivation.
+      baseOleanModules = [
+        "NobleMemSem"
+        "X86_64MemSem"
+        "X86_64LoopInv"
+        "X86_64Avx2Sem"
+        "X86_64Fnv1aSem"
+        "X86_64MemEqSem"
+        "X86_64CksumSem"
+        "X86_64RespIndexSem"
+        "X86_64CallLinkSem"
+        "X86_64StoreWorldSem"
+        "NobleRfc8439Sem"
+      ];
+      baseOleanSources = pkgs.runCommand "noble-base-olean-sources" { } ''
+        mkdir -p "$out"
+        ${builtins.concatStringsSep "\n" (
+          map (m: ''cp "${./verification/gpu-lower/proofs + "/${m}.lean"}" "$out/${m}.lean"'') baseOleanModules
+        )}
+      '';
+      nobleBaseOleans = pkgs.stdenvNoCC.mkDerivation {
+        pname = "noble-base-oleans";
+        version = selectionPolicy.lean.version;
+        src = baseOleanSources;
+        nativeBuildInputs = [
+          lean
+          pkgs.b3sum
+          pkgs.coreutils
+        ];
+        dontConfigure = true;
+        dontFixup = true;
+        buildPhase = ''
+          runHook preBuild
+          LEAN_BIN="${lean}/bin/lean"
+          LIB_SO="${lean}/lib/lean/libleanshared.so"
+          LEAN_SHA="$(sha256sum "$LEAN_BIN" | cut -d' ' -f1)"
+          LIB_SHA="$(sha256sum "$LIB_SO" | cut -d' ' -f1)"
+          if [ "$LEAN_SHA" != "${verifierProvenance.lean_release.binaries.lean.sha256}" ]; then
+            echo "lean binary SHA-256 mismatch: $LEAN_SHA" >&2
+            exit 1
+          fi
+          if [ "$LIB_SHA" != "${verifierProvenance.lean_release.binaries.libleanshared.sha256}" ]; then
+            echo "libleanshared SHA-256 mismatch: $LIB_SHA" >&2
+            exit 1
+          fi
+
+          mkdir -p "$PWD/build_out"
+          export LEAN_PATH="$PWD/build_out"
+          compile_mod() {
+            "$LEAN_BIN" -R "$PWD" -o "$PWD/build_out/$1.olean" "$PWD/$1.lean"
+          }
+          compile_mod NobleMemSem
+          compile_mod X86_64MemSem
+          compile_mod X86_64LoopInv
+          compile_mod X86_64Avx2Sem & p1=$!
+          compile_mod X86_64Fnv1aSem & p2=$!
+          compile_mod X86_64CksumSem & p3=$!
+          wait "$p1" "$p2" "$p3"
+          compile_mod X86_64MemEqSem & p4=$!
+          compile_mod X86_64RespIndexSem & p5=$!
+          wait "$p4" "$p5"
+          compile_mod X86_64CallLinkSem
+          compile_mod X86_64StoreWorldSem
+          compile_mod NobleRfc8439Sem
+          runHook postBuild
+        '';
+        installPhase = ''
+          runHook preInstall
+          mkdir -p "$out"
+          LEAN_SHA="${verifierProvenance.lean_release.binaries.lean.sha256}"
+          LIB_SHA="${verifierProvenance.lean_release.binaries.libleanshared.sha256}"
+
+          emit_closure() {
+            local closure_b3="$1"
+            shift
+            local cache_key
+            cache_key="$(printf '%s\0%s\0%s\0%s' "noble-optb-base-olean-stage/v1" "$LEAN_SHA" "$LIB_SHA" "$closure_b3" | b3sum --no-names -)"
+            local dst="$out/$cache_key"
+            mkdir -p "$dst"
+            local sorted_fnames
+            sorted_fnames="$(printf '%s.olean\n' "$@" | LC_ALL=C sort)"
+            local manifest_pre
+            manifest_pre="$(mktemp)"
+            printf '%s\0%s\0%s\0%s\0%s\0%s\0' \
+              "noble-optb-base-olean-manifest/v1" \
+              "noble-optb-base-olean-stage-manifest/v1" \
+              "$cache_key" \
+              "$LEAN_SHA" \
+              "$LIB_SHA" \
+              "$closure_b3" > "$manifest_pre"
+
+            local json_entries=""
+            local first=1
+            for fname in $sorted_fnames; do
+              cp "$PWD/build_out/$fname" "$dst/$fname"
+              chmod 0444 "$dst/$fname"
+              local fsha
+              fsha="$(sha256sum "$dst/$fname" | cut -d' ' -f1)"
+              printf '%s\0%s\0' "$fname" "$fsha" >> "$manifest_pre"
+              if [ "$first" -eq 0 ]; then
+                json_entries="$json_entries,"
+              fi
+              first=0
+              json_entries="$json_entries
+    \"$fname\": \"$fsha\""
+            done
+
+            local manifest_b3
+            manifest_b3="$(b3sum --no-names "$manifest_pre")"
+            rm -f "$manifest_pre"
+
+            cat > "$dst/base-oleans-manifest.json" <<EOF
+{
+  "schema": "noble-optb-base-olean-stage-manifest/v1",
+  "cache_key": "$cache_key",
+  "lean_binary_sha256": "$LEAN_SHA",
+  "libleanshared_sha256": "$LIB_SHA",
+  "base_closure_blake3": "$closure_b3",
+  "olean_sha256": {$json_entries
+  },
+  "manifest_blake3": "$manifest_b3"
+}
+EOF
+            chmod 0444 "$dst/base-oleans-manifest.json"
+          }
+
+          emit_closure "618f40225a03c4e66f4edb3c7ecb5a8f6ab1ca7d316aec6671965ffeeb4419e7" \
+            NobleMemSem X86_64MemSem X86_64LoopInv X86_64Avx2Sem X86_64Fnv1aSem \
+            X86_64MemEqSem X86_64CksumSem X86_64RespIndexSem X86_64CallLinkSem X86_64StoreWorldSem
+          emit_closure "41deae6da9cb0a74c56112d08eaa16942fe6a903ac6d2270ad9d904fc3bcdef6" \
+            NobleMemSem X86_64MemSem X86_64LoopInv X86_64Avx2Sem X86_64Fnv1aSem \
+            X86_64MemEqSem X86_64CksumSem X86_64RespIndexSem X86_64CallLinkSem X86_64StoreWorldSem NobleRfc8439Sem
+          runHook postInstall
+        '';
+      };
     in
     {
       inherit verifierProvenance;
       packages.${system} = {
-        inherit rust lean;
+        inherit rust lean nobleBaseOleans;
         bun = pkgs.bun;
         b3sum = pkgs.b3sum;
         node = pkgs.nodejs_24;

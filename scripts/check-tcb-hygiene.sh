@@ -244,8 +244,9 @@ fi
 #     -> 43,144 (Wave 11 Phase 5) -> 37,458 (Wave 12 Phase 6 + P1-1 closure)
 #     -> 28,065 (Wave 13 Phase 7 TCB diet) -> 28,009 (Wave 14 Octet Tier 1 TCB deny)
 #     -> 15,035 (Wave 15 Phase 8 Option-B-only TCB consolidation)
-#     -> 17,269 (Wave 16 Soundness Closure + Carbon Gate P1-1..P1-4: C1/C2 consumer statement builder + statement_authority receipt binding + H1 depth binding + M5 2-level SP 800-208 HSS/LMS; net -94,902 / -84.60% from Wave 1))
-PCC_LOC_CEILING=17269
+#     -> 17,269 (Wave 16 Soundness Closure + Carbon Gate P1-1..P1-4: C1/C2 consumer statement builder + statement_authority receipt binding + H1 depth binding + M5 2-level SP 800-208 HSS/LMS; net -94,902 / -84.60% from Wave 1)
+#     -> 17,659 (Wave 17 Track 1: parallel triple-kernel replay + content-addressed verified base `.olean` stage `base_olean_stage.rs` (348 prod LOC); net -94,512 / -84.26% from Wave 1))
+PCC_LOC_CEILING=17659
 PCC_LOC_EXIT=0
 PCC_LOC_SUMMARY=$(python3 - "$PCC_LOC_CEILING" <<'PY'
 import glob, sys
