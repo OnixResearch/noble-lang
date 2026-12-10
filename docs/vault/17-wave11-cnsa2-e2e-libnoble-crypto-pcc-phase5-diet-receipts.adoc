@@ -1,0 +1,29 @@
+= Wave 11 Receipts: Wave-10 Audit Closures, Full CNSA 2.0 E2E Proofs (ML-KEM-1024 + ML-DSA-87), Drop-In `libnoble_crypto.so` & TCB Diet Phase 5 (`43,144` Prod LOC)
+:scope: noble
+:repo: OnixResearch/noble-lang
+:tags: noble, wave11, cnsa2, ml-kem-1024, ml-dsa-87, libnoble-crypto, tcb-diet, audit, receipts
+:updated: 2026-12-09
+
+== 1. Executive Summary
+
+Wave 11 closed all Wave-10 audit findings (`0 open`), completed **end-to-end composed triple-kernel proofs for BOTH FIPS 203 ML-KEM-1024 and FIPS 204 ML-DSA-87**, shipped a drop-in proof-carrying **`libnoble_crypto.so`** (`0` unverified exec bytes, live AMD Zen 5 KATs passing), and shrunk `crates/noble-pcc/src/` by another **`-1,965` prod LOC (`45,109 -> 43,144`, `-61.54%` cumulative from Wave 1)**:
+
+1. **Wave-10 Adversarial Audit & Closures (`0 P0 / 1 P1 / 2 P2` -> `0 open`):**
+   - **P1 (`tools/noble-iroh-store/src/{core,fs_slot}.rs`):** Changed `SlotTablePort::install_or_swap` to return `Result<SwapOutcome, CoreError>` so disk-persistence failures never mutate in-memory slot state (zero split-brain; regression test `fs_slot_persistence_failure_leaves_current_slot_none_no_split_brain`).
+   - **P2-1 (`tools/noble-iroh-store/src/fs_slot.rs`):** Added `reject_symlink_in_path` in `AtomicFsSlotTable::new` walking all existing ancestor components + `--out-dir` via `fs::symlink_metadata` fail-closed before `create_dir_all`.
+   - **P2-2 (`crates/noble-pcc/src/release/option_b_sandbox.rs`):** Tracked `seen: BTreeSet<String>` across both cached and delta declarations in `AdmittedBaseDeclCache::{admit_verified_replay,analyze_delta_dag}` to reject duplicate `decl_name` across distinct `name_id`s (`E_OPTB_EXPORT_INVALID`).
+2. **Full CNSA 2.0 Composed E2E Proofs (Reflective Pure Lean 4.35, `< 4 s` compile each):**
+   - `verification/gpu-lower/proofs/NobleMlKem1024E2E.lean` (**`1.353 s`** compile, **20** exported theorems): FIPS 203 ML-KEM-1024 (`k=4, q=3329`) K-PKE decryption cancellation + exact asymmetric noise decoding bound (`-832 <= noise <= 831`, exact for `decompress 1 1 = 1665`), Fujisaki-Okamoto (`FO`) `mlKemDecaps` proving both valid (`K`) and tampered (`K_bar` implicit rejection) branches, FIPS 203 §7.2 `ek` validation (`-22`), and verbatim x86-64 constant-time FO select/verify machine-byte proof over arbitrary `(stackMem0 : Mem)` + universal `havoc`. Triple-kernel PASS: `nanoda_bin` 8 MiB PASS, `con-ron --verified --jobs=1` (`4,927` decls), `leanchecker-paranoid --fresh` PASS.
+   - `verification/gpu-lower/proofs/NobleMlDsa87E2E.lean` (**`3.344 s`** compile, **17** exported theorems): FIPS 204 ML-DSA-87 (`k=8, l=7, q=8380417`) Fiat-Shamir with Aborts verification identity (`UseHint(h, A*z - c*t1*2^d) = w1`), norm/hint-weight/1-bit-tamper fail-closed rejection theorems, and verbatim x86-64 constant-time verify-gate machine-byte proof over arbitrary `(stackMem0 : Mem)` + universal `havoc`. Triple-kernel PASS: `nanoda_bin` 8 MiB PASS, `con-ron --verified --jobs=1` (`5,013` decls), `leanchecker-paranoid --fresh` PASS.
+   - `crates/noble-pcc/tests/cnsa2_e2e_composed_proofs.rs`: `2/2` PASS (`live_cnsa2_mlkem1024_and_mldsa87_certify_option_b_boundary_ledger_and_tamper_controls` via live `bwrap` Option B `certify_option_b` + `BoundaryAuditLedger` + 1-bit tamper fail-closed controls for BOTH modules: ML-KEM-1024 `con_ron_decls=4837`, ML-DSA-87 `con_ron_decls=4840`, `nanoda_stack=8388608 B`).
+3. **Drop-In Proof-Carrying `libnoble_crypto.so` (`tools/noble-crypto-so/`):**
+   - Freestanding W^X-clean `ET_DYN` shared library (`43,149 B`, `39,053 B` `PF_X` verified text, **`0` unverified executable bytes**, `0` `DT_NEEDED`, `0` trailing padding) + C99 header `include/noble_crypto.h` exporting all 6 verbatim Lean-proved kernels (`noble_rfc8439_ct_verify` `436 B`, `noble_chacha20_block` `4,226 B`, `noble_poly1305_mac` `6,257 B`, `noble_mlkem1024_ntt` `7,171 B`, `noble_mldsa87_ntt` `6,390 B`, `noble_keccak_f1600` `14,509 B`).
+   - Verified by real `noble-witness-check verify-package-so` (positive + 1-bit tamper `E_WITNESS_SO_DIGEST_MISMATCH`), live AMD Zen 5 `dlopen` KAT execution across all 6 kernels (RFC 8439 §2.3.2/§2.5.2/CT-verify + FIPS 202 SHA3-384/512/SHAKE256 + FIPS 203/204 NTT/INTT roundtrips), and `noble-iroh-store` `ImplBundle` BLAKE3 round-trip.
+4. **TCB Diet Phase 5 (`crates/noble-pcc/src/` `45,109 -> 43,144` prod LOC, `-1,965` LOC):**
+   - Extracted remaining legacy regalloc/StoreWorld/linked CLI verifiers out of trusted `crates/noble-pcc/src/` into `crates/noble-pcc-legacy/src/` while keeping all 19 bedrock TCB files (`36,191` bedrock prod LOC, `30/30` rules, `72/72` symbols, `100/100` tests in `scripts/check-tcb-rule-ledger.mjs`), zero dependency inversion, and 100% of `noble-pcc` (`178` lib + `2` CNSA2 E2E), `noble-pcc-legacy` (`266`), `noble-lower` (`126`), `./scripts/check-tcb-hygiene.sh` (`10/10`), and `verify-release-claims.mjs --check-only` green.
+
+== 2. Honest Residual Boundary
+
+* **Vermilion `pvh_pt_audit` Wave 2 (`brittonr/vermilion`):** An experimental tactic edit pushed `check_no_writable_exec_aliases` to `36/38` but regressed 3 VA-index lemmas; it was reverted cleanly so `brittonr/vermilion` remains spotless at `c281608` (`192/1,252` `pvh_pt_audit`, `680/680` 3-core, `1,404/1,486` 8-module, `18/18` differential parity).
+
+Upstream Friction: none

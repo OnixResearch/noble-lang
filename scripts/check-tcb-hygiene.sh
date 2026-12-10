@@ -50,6 +50,7 @@ if grep -rnE '^[[:space:]]*#\[allow\(' \
   crates/noble-pcc/tests/option_b_streaming_ndjson.rs \
   crates/noble-pcc/tests/option_b_delta_cache.rs \
   crates/noble-pcc/tests/chacha20_poly1305_e2e_proof.rs \
+  crates/noble-pcc/tests/cnsa2_e2e_composed_proofs.rs \
   crates/noble-pcc/tests/depth3_inclusive_resources_g4.rs \
   tools/noble-iroh-store/src/ \
   tools/noble-iroh-store/tests/ \
@@ -176,6 +177,8 @@ required_files = [
     "verification/gpu-lower/proofs/NoblePoly1305FullByteProof.lean",
     "verification/gpu-lower/proofs/NobleReflectiveRingSem.lean",
     "verification/gpu-lower/proofs/NobleChaCha20Poly1305E2E.lean",
+    "verification/gpu-lower/proofs/NobleMlKem1024E2E.lean",
+    "verification/gpu-lower/proofs/NobleMlDsa87E2E.lean",
     "verification/gpu-lower/proofs/X86_64RegAllocSuperoptSem.lean",
 ]
 hits = []
@@ -225,9 +228,9 @@ fi
 # 10. Downward production-LOC ceiling ratchet on `crates/noble-pcc/src/` (one-way TCB shrinkage ceiling;
 #     excludes `#[cfg(test)]` items via Rust-aware comment/string/raw-string lexing;
 #     shrunk from 112,171 -> 110,257 (Wave 2) -> 90,046 (Wave 3) -> 69,818 (Wave 4) -> 43,469 (Wave 5)
-#     -> 44,992 (Wave 6) -> 45,156 (Wave 6 audit) -> 45,127 (Wave 8) -> 45,109 (Wave 10 delta proof
-#     cache; net -67,062 / -59.79% from Wave 1))
-PCC_LOC_CEILING=45109
+#     -> 44,992 (Wave 6) -> 45,156 (Wave 6 audit) -> 45,127 (Wave 8) -> 45,109 (Wave 10)
+#     -> 43,144 (Wave 11 Phase 5 TCB diet; net -69,027 / -61.54% from Wave 1))
+PCC_LOC_CEILING=43144
 PCC_LOC_EXIT=0
 PCC_LOC_SUMMARY=$(python3 - "$PCC_LOC_CEILING" <<'PY'
 import glob, sys
