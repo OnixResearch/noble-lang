@@ -1,0 +1,36 @@
+[workspace]
+
+[workspace.metadata.octet]
+default_scope = ["-p", "noble-pack"]
+cargo_check_args = ["--lib"]
+
+[package]
+name = "noble-pack"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Out-of-TCB single-file page-aligned proof-carrying .npkg container packer, inspector, SQL projector, and verifier."
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lib]
+name = "noble_pack"
+path = "src/lib.rs"
+
+[[bin]]
+name = "noble-pack"
+path = "src/main.rs"
+
+[dependencies]
+blake3 = "1.8.9"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+
+[profile.dev]
+panic = "unwind"
+overflow-checks = true
+
+[profile.release]
+panic = "unwind"
+overflow-checks = true
