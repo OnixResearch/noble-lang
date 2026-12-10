@@ -1,7 +1,7 @@
 /*
  * noble_crypto.h — Drop-In Proof-Carrying C99 ABI for libnoble_crypto.so
  *
- * Exports 8 formally verified x86-64 System V AMD64 cryptographic kernels
+ * Exports 9 formally verified x86-64 System V AMD64 cryptographic kernels
  * extracted verbatim from Noble's Lean 4.35 triple-kernel proofs:
  *   - noble_rfc8439_ct_verify          (RFC 8439 constant-time 128-bit tag verify & wipe)
  *   - noble_chacha20_block             (RFC 8439 §2.3.2 ChaCha20 block & §2.4.2 XOR)
@@ -11,6 +11,7 @@
  *   - noble_keccak_f1600               (NIST FIPS 202 Keccak-f[1600] / SHA3-384 / SHA3-512 / SHAKE256)
  *   - noble_mlkem1024_fo_select_verify (NIST FIPS 203 Alg. 18 ML-KEM-1024 CT FO implicit-reject select)
  *   - noble_mldsa87_verify_gate        (NIST FIPS 204 Alg. 8 ML-DSA-87 CT norm/hint/c_tilde verify gate)
+ *   - noble_sha3_sponge_absorb_pad     (NIST FIPS 202 SHA3-256 / SHAKE256 sponge rate-absorb XOR & pad10*1)
  *
  * Verification Tier: T1_NATIVE_BYTES (x86_64 System V AMD64, StoreWorld ABI)
  * ELF64 Security:    ET_DYN, zero DT_NEEDED, zero PT_INTERP, zero PT_TLS,
@@ -23,8 +24,8 @@
  *      caller-owned writable memory of at least the kernel's `NOBLE_*_BYTES` span.
  *   2. Disjointness / `restrict`: Unless explicitly documented as aliasing-safe
  *      (`noble_mlkem1024_fo_select_verify`), pointer arguments (`ctx` / `io`, `tags` / `out`,
- *      `ctilde` / `out`) MUST be pairwise disjoint (`restrict` in C99) and MUST NOT
- *      overlap the active call stack `[rsp - stack_bound, rsp]`.
+ *      `ctilde` / `out`, `state` / `blk`) MUST be pairwise disjoint (`restrict` in C99) and
+ *      MUST NOT overlap the active call stack `[rsp - stack_bound, rsp]`.
  *   3. Alignment: Buffers require only 1-byte alignment (x86-64 unaligned loads/stores
  *      are formally modeled at byte granularity); 8-byte alignment is recommended for
  *      performance. Call-site `%rsp` MUST follow System V AMD64 ABI (`rsp % 16 == 0`
@@ -57,6 +58,7 @@ extern "C" {
 #define NOBLE_KECCAK_F1600_STACK_BOUND_BYTES         2456u
 #define NOBLE_MLKEM1024_FO_STACK_BOUND_BYTES         280u
 #define NOBLE_MLDSA87_VERIFY_GATE_STACK_BOUND_BYTES  520u
+#define NOBLE_SHA3_SPONGE_ABSORB_PAD_STACK_BOUND_BYTES 248u
 #define NOBLE_CRYPTO_MAX_STACK_BOUND_BYTES           2456u
 
 /* Required caller-allocated buffer sizes (bytes) & operation codes per kernel. */
@@ -104,9 +106,16 @@ extern "C" {
 #define NOBLE_MLDSA87_Z_NORM_BOUND                   524168u
 #define NOBLE_MLDSA87_HINT_WEIGHT_MAX                75u
 
+#define NOBLE_SHA3_SPONGE_STATE_BYTES                200u
+#define NOBLE_SHA3_SPONGE_BLK_BYTES                  136u
+#define NOBLE_SHA3_SPONGE_RATE_BYTES                 136
+#define NOBLE_SHA3_SPONGE_MODE_SHA3_256              0
+#define NOBLE_SHA3_SPONGE_MODE_SHAKE256              1
+
 /* Common return status codes. */
 #define NOBLE_CRYPTO_OK                              0
 #define NOBLE_CRYPTO_ERR_BAD_LEN                    (-1)
+#define NOBLE_CRYPTO_ERR_INVALID_ARG                (-22)
 #define NOBLE_CRYPTO_ERR_TAG_MISMATCH               (-33)
 #define NOBLE_CRYPTO_ERR_UNKNOWN_OP                 (-44)
 #define NOBLE_CRYPTO_ERR_DSA_REJECT                 (-55)
@@ -267,6 +276,32 @@ int64_t noble_mldsa87_verify_gate(
     uint8_t * NOBLE_RESTRICT out,
     int64_t z_norm,
     int64_t hint_cnt);
+
+/*
+ * NIST FIPS 202 SHA3-256 / SHAKE256 sponge rate-absorb XOR + domain-separation `pad10*1`.
+ *   state   : non-NULL, writable 200 B (25 x u64 LE Keccak-f[1600] lanes), disjoint from `blk`
+ *     [0..136)   17 rate lanes (mutated in-place by XORing `blk` and optional `pad10*1`)
+ *     [136..200) 8 capacity lanes (strictly invariant; ZERO bytes mutated on every call)
+ *   blk     : non-NULL, writable 136 B (17 x u64 LE rate block), disjoint from `state`
+ *     For partial tail blocks (`pad_pos < 136`), caller MUST zero-pad `blk[pad_pos..136)`.
+ *   mode    :
+ *     0 (NOBLE_SHA3_SPONGE_MODE_SHA3_256): domain byte 0x06 (merges to 0x86 at pad_pos=135)
+ *     1 (NOBLE_SHA3_SPONGE_MODE_SHAKE256): domain byte 0x1F (merges to 0x9F at pad_pos=135)
+ *     other                              : fails closed returning -22 with ZERO memory mutation
+ *   pad_pos : unsigned byte index in [0, 136]:
+ *     0..135 : XORs 17 rate lanes, then XORs domain byte at state[pad_pos] and 0x80 at state[135]
+ *     136    : full rate-block absorb XOR only (skips `pad10*1`)
+ *     > 136 (unsigned, including < 0): fails closed returning -22 with ZERO memory mutation
+ *   Alignment  : 1-byte minimum (8-byte recommended); SysV call-site `rsp % 16 == 0`.
+ *   Stack bound: NOBLE_SHA3_SPONGE_ABSORB_PAD_STACK_BOUND_BYTES (248 B).
+ * Returns 136 (NOBLE_SHA3_SPONGE_RATE_BYTES) on success, or -22 (NOBLE_CRYPTO_ERR_INVALID_ARG)
+ * fail-closed with zero memory mutation.
+ */
+int64_t noble_sha3_sponge_absorb_pad(
+    uint8_t * NOBLE_RESTRICT state,
+    uint8_t * NOBLE_RESTRICT blk,
+    int64_t mode,
+    int64_t pad_pos);
 
 #ifdef __cplusplus
 }

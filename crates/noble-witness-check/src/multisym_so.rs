@@ -1,0 +1,500 @@
+#![forbid(unsafe_code)]
+//! Multi-symbol `.so` `ReleaseReceipt` bundle verifier (`--symbol-receipts`).
+//!
+//! Binds EVERY exported `STT_FUNC` in `.dynsym` (1-to-1 bijection, zero missing, zero extras,
+//! zero duplicates) to an LMS-authenticated, pinned Lean 4.35 triple-kernel v2 `ReleaseReceipt`
+//! matching that symbol's exact loader-view `PF_X` machine-byte slice BLAKE3.
+//!
+//! Strictly offline/static-only: NEVER calls `dlopen`, NEVER fabricates `live_replayed: true`
+//! or `independent_kernel_verified: true`, and fails closed if `--require-replayed` is set.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use noble_pcc::pqc_lms::{
+    canonical_receipt_signing_message, encode_hex, verify_lms_signature, LmsPublicKey,
+    LmsSignature, LMS_DOSSIER_APPROVAL_SIGNATURE_KIND,
+};
+use noble_pcc::release::{
+    ReleasePolicy, UntrustedReceipt, RELEASE_NANODA_STACK_BYTES, RELEASE_PERMITTED_AXIOMS,
+    RELEASE_TRUST_MODEL,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::package_so::{
+    build_package_verdict, verify_package_so_base, BoundaryPackageSigningInputs,
+    VerifiedPackageSoWitness,
+};
+use crate::{decode_strict_hex_32, parse_strict_json, werr, WitnessCheckError};
+
+pub const SYMBOL_RECEIPT_BUNDLE_SCHEMA: &str = "noble-symbol-receipt-bundle/v1";
+pub const SYMBOL_RECEIPT_BUNDLE_DIGEST_DOMAIN: &str = "noble-symbol-receipt-bundle-digest/v1";
+pub const SYMBOL_RECEIPT_BUNDLE_LMS_SIGNING_DOMAIN: &str = "noble-lms-symbol-receipt-bundle/v1";
+pub const SYMBOL_RECEIPTS_ADMITTED_STATUS: &str = "symbol_receipts_admitted";
+pub const OFFLINE_SYMBOL_RECEIPTS_MODE: &str = "offline_lms_symbol_receipts_verified";
+
+/// All 6 fields cryptographically bound by `"noble-lms-symbol-receipt-bundle/v1"`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SymbolReceiptBundleSigningInputs {
+    pub spec_id: [u8; 32],
+    pub contract_id: [u8; 32],
+    pub abi_id: [u8; 32],
+    pub so_blake3: [u8; 32],
+    pub bundle_blake3: [u8; 32],
+    pub symbol_count: u64,
+}
+
+/// Canonical `"noble-lms-symbol-receipt-bundle/v1"` signing message (ZERO `..` wildcards).
+pub fn canonical_symbol_receipt_bundle_signing_message(
+    inputs: &SymbolReceiptBundleSigningInputs,
+) -> Vec<u8> {
+    let SymbolReceiptBundleSigningInputs {
+        spec_id,
+        contract_id,
+        abi_id,
+        so_blake3,
+        bundle_blake3,
+        symbol_count,
+    } = *inputs;
+    let mut msg =
+        Vec::with_capacity(SYMBOL_RECEIPT_BUNDLE_LMS_SIGNING_DOMAIN.len() + 5 * 33 + 9);
+    msg.extend_from_slice(SYMBOL_RECEIPT_BUNDLE_LMS_SIGNING_DOMAIN.as_bytes());
+    for part in [&spec_id, &contract_id, &abi_id, &so_blake3, &bundle_blake3] {
+        msg.push(0u8);
+        msg.extend_from_slice(part);
+    }
+    msg.push(0u8);
+    msg.extend_from_slice(&symbol_count.to_le_bytes());
+    msg
+}
+
+/// Borrowed per-symbol fields hashed into `bundle_blake3` (ZERO `..` wildcards).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SymbolReceiptDigestInput<'a> {
+    pub symbol_name: &'a str,
+    pub spec_id: &'a str,
+    pub abi_id: &'a str,
+    pub artifact_blake3: &'a str,
+    pub stmt_blake3: &'a str,
+    pub claim_id: &'a str,
+    pub independent_kernel_verified: bool,
+    pub release_receipt_blake3: &'a str,
+}
+
+/// Compute canonical `"noble-symbol-receipt-bundle-digest/v1"` BLAKE3 digest over every
+/// bundle header field and every per-symbol entry sorted canonically by `symbol_name`.
+pub fn compute_symbol_receipt_bundle_blake3(
+    schema: &str,
+    spec_id: &str,
+    contract_id: &str,
+    abi_id: &str,
+    so_blake3: &str,
+    entries: &[SymbolReceiptDigestInput<'_>],
+) -> String {
+    let mut sorted: Vec<SymbolReceiptDigestInput<'_>> = entries.to_vec();
+    sorted.sort_by(|a, b| a.symbol_name.cmp(b.symbol_name));
+
+    let mut h = blake3::Hasher::new();
+    h.update(SYMBOL_RECEIPT_BUNDLE_DIGEST_DOMAIN.as_bytes());
+    h.update(&[0u8]);
+    for field in [schema, spec_id, contract_id, abi_id, so_blake3] {
+        h.update(&(field.len() as u64).to_le_bytes());
+        h.update(field.as_bytes());
+        h.update(&[0u8]);
+    }
+    h.update(&(sorted.len() as u64).to_le_bytes());
+    for item in sorted {
+        let SymbolReceiptDigestInput {
+            symbol_name,
+            spec_id: entry_spec_id,
+            abi_id: entry_abi_id,
+            artifact_blake3,
+            stmt_blake3,
+            claim_id,
+            independent_kernel_verified,
+            release_receipt_blake3,
+        } = item;
+        for field in [
+            symbol_name,
+            entry_spec_id,
+            entry_abi_id,
+            artifact_blake3,
+            stmt_blake3,
+            claim_id,
+            release_receipt_blake3,
+        ] {
+            h.update(&(field.len() as u64).to_le_bytes());
+            h.update(field.as_bytes());
+            h.update(&[0u8]);
+        }
+        h.update(&[u8::from(independent_kernel_verified)]);
+    }
+    h.finalize().to_hex().to_string()
+}
+
+/// Untrusted JSON wire entry for one exported `.dynsym` symbol's pinned `ReleaseReceipt`.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UntrustedSymbolReceiptEntry {
+    pub symbol_name: String,
+    pub spec_id: String,
+    pub abi_id: String,
+    pub artifact_blake3: String,
+    pub stmt_blake3: String,
+    pub claim_id: String,
+    pub independent_kernel_verified: bool,
+    pub release_receipt_blake3: String,
+    pub release_receipt: UntrustedReceipt,
+    pub lms_receipt_signature_hex: Option<String>,
+}
+
+/// Untrusted JSON wire bundle binding every exported `.dynsym` symbol in a multi-symbol `.so`.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UntrustedSymbolReceiptBundle {
+    pub schema: String,
+    pub spec_id: String,
+    pub contract_id: String,
+    pub abi_id: String,
+    pub so_blake3: String,
+    pub bundle_blake3: String,
+    pub signature_kind: String,
+    pub lms_signature_hex: String,
+    pub symbols: Vec<UntrustedSymbolReceiptEntry>,
+}
+
+/// Sealed per-symbol receipt summary (`Serialize` ONLY, ZERO `Deserialize`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct VerifiedSymbolReceiptEntry {
+    symbol_name: String,
+    vaddr: u64,
+    size_bytes: usize,
+    spec_id: String,
+    abi_id: String,
+    artifact_blake3: String,
+    stmt_blake3: String,
+    claim_id: String,
+    subject_kind: String,
+    receipt_blake3: String,
+    con_ron_declarations_checked: usize,
+    per_symbol_lms_authenticated: bool,
+}
+
+impl VerifiedSymbolReceiptEntry {
+    pub fn symbol_name(&self) -> &str { &self.symbol_name }
+    pub fn artifact_blake3(&self) -> &str { &self.artifact_blake3 }
+    pub fn receipt_blake3(&self) -> &str { &self.receipt_blake3 }
+    pub const fn size_bytes(&self) -> usize { self.size_bytes }
+    pub const fn per_symbol_lms_authenticated(&self) -> bool { self.per_symbol_lms_authenticated }
+}
+
+/// Sealed multi-symbol receipt bundle verdict summary (`Serialize` ONLY, ZERO `Deserialize`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct VerifiedSymbolReceiptsSummary {
+    bundle_schema: String,
+    bundle_blake3: String,
+    exported_symbol_count: usize,
+    verified_symbol_count: usize,
+    all_exported_symbols_bound: bool,
+    trust_model: &'static str,
+    nanoda_stack_size_bytes: u64,
+    lms_leaf_index_q: u32,
+    lms_pubkey_blake3: String,
+    symbols: Vec<VerifiedSymbolReceiptEntry>,
+}
+
+impl VerifiedSymbolReceiptsSummary {
+    pub fn bundle_blake3(&self) -> &str { &self.bundle_blake3 }
+    pub const fn exported_symbol_count(&self) -> usize { self.exported_symbol_count }
+    pub const fn verified_symbol_count(&self) -> usize { self.verified_symbol_count }
+    pub const fn all_exported_symbols_bound(&self) -> bool { self.all_exported_symbols_bound }
+    pub fn symbols(&self) -> &[VerifiedSymbolReceiptEntry] { &self.symbols }
+}
+
+fn verify_symbol_receipt_bundle(
+    raw_json: &str,
+    envelope_inputs: &BoundaryPackageSigningInputs,
+    exported_symbols: &BTreeMap<String, ([u8; 32], usize, u64)>,
+    pubkey: &LmsPublicKey,
+) -> Result<VerifiedSymbolReceiptsSummary, WitnessCheckError> {
+    let parsed_val = parse_strict_json(
+        raw_json,
+        "E_WITNESS_DUPLICATE_JSON_KEY",
+        "E_WITNESS_INVALID_JSON",
+        "symbol receipts bundle",
+    )?;
+    let bundle: UntrustedSymbolReceiptBundle = serde_json::from_value(parsed_val).map_err(|e| {
+        werr("E_WITNESS_SYMBOL_RECEIPT_PARSE", format!("symbol receipt bundle decoding failed: {e}"))
+    })?;
+    let UntrustedSymbolReceiptBundle {
+        schema,
+        spec_id,
+        contract_id,
+        abi_id,
+        so_blake3,
+        bundle_blake3,
+        signature_kind,
+        lms_signature_hex,
+        symbols,
+    } = bundle;
+
+    if schema != SYMBOL_RECEIPT_BUNDLE_SCHEMA {
+        return Err(werr(
+            "E_WITNESS_SYMBOL_RECEIPT_SCHEMA",
+            format!("unexpected symbol receipt bundle schema `{schema}` (required `{SYMBOL_RECEIPT_BUNDLE_SCHEMA}`)"),
+        ));
+    }
+    if signature_kind != LMS_DOSSIER_APPROVAL_SIGNATURE_KIND {
+        return Err(werr(
+            "E_WITNESS_LMS_SIGNATURE_KIND",
+            format!("unexpected bundle signature_kind `{signature_kind}`"),
+        ));
+    }
+    if symbols.is_empty() {
+        return Err(werr("E_WITNESS_SYMBOL_RECEIPT_MISSING", "symbol receipt bundle has 0 symbol entries"));
+    }
+
+    let b_spec = decode_strict_hex_32(&spec_id, "spec_id")?;
+    let b_contract = decode_strict_hex_32(&contract_id, "contract_id")?;
+    let b_abi = decode_strict_hex_32(&abi_id, "abi_id")?;
+    let b_so = decode_strict_hex_32(&so_blake3, "so_blake3")?;
+    let b_digest = decode_strict_hex_32(&bundle_blake3, "bundle_blake3")?;
+
+    let BoundaryPackageSigningInputs {
+        spec_id: env_spec,
+        contract_id: env_contract,
+        abi_id: env_abi,
+        dossier_blake3: _,
+        so_blake3: env_so,
+        impl_cert_blake3: _,
+        merkle_v2_blake3: _,
+        static_stack_bound_bytes: _,
+        receipt_blake3: _,
+        symbol_text_blake3: _,
+        claim_id: _,
+    } = *envelope_inputs;
+
+    if b_spec != env_spec || b_contract != env_contract || b_abi != env_abi || b_so != env_so {
+        return Err(werr(
+            "E_WITNESS_SYMBOL_RECEIPT_MISMATCH",
+            "symbol receipt bundle identity (spec_id/contract_id/abi_id/so_blake3) disagrees with LMS-signed boundary envelope and .so",
+        ));
+    }
+
+    let digest_inputs: Vec<SymbolReceiptDigestInput<'_>> = symbols
+        .iter()
+        .map(|s| {
+            let UntrustedSymbolReceiptEntry {
+                ref symbol_name,
+                ref spec_id,
+                ref abi_id,
+                ref artifact_blake3,
+                ref stmt_blake3,
+                ref claim_id,
+                independent_kernel_verified,
+                ref release_receipt_blake3,
+                release_receipt: _,
+                lms_receipt_signature_hex: _,
+            } = *s;
+            SymbolReceiptDigestInput {
+                symbol_name,
+                spec_id,
+                abi_id,
+                artifact_blake3,
+                stmt_blake3,
+                claim_id,
+                independent_kernel_verified,
+                release_receipt_blake3,
+            }
+        })
+        .collect();
+    let recomputed_bundle_b3 = compute_symbol_receipt_bundle_blake3(
+        &schema,
+        &spec_id,
+        &contract_id,
+        &abi_id,
+        &so_blake3,
+        &digest_inputs,
+    );
+    if recomputed_bundle_b3 != bundle_blake3 {
+        return Err(werr(
+            "E_WITNESS_SYMBOL_RECEIPT_TAMPERED",
+            format!("bundle_blake3 `{bundle_blake3}` != recomputed `{recomputed_bundle_b3}`"),
+        ));
+    }
+
+    let sign_inputs = SymbolReceiptBundleSigningInputs {
+        spec_id: b_spec,
+        contract_id: b_contract,
+        abi_id: b_abi,
+        so_blake3: b_so,
+        bundle_blake3: b_digest,
+        symbol_count: u64::try_from(symbols.len())
+            .map_err(|_| werr("E_WITNESS_SYMBOL_RECEIPT_PARSE", "symbol_count overflow"))?,
+    };
+    let sig = LmsSignature::from_hex(&lms_signature_hex).map_err(|e| werr(e.code, e.message))?;
+    let verified_sig = verify_lms_signature(
+        pubkey,
+        &sig,
+        &canonical_symbol_receipt_bundle_signing_message(&sign_inputs),
+    )
+    .map_err(|e| werr(e.code, e.message))?;
+
+    let policy = ReleasePolicy::pinned_435();
+    let mut seen_symbols: BTreeSet<String> = BTreeSet::new();
+    let mut verified_entries: Vec<VerifiedSymbolReceiptEntry> = Vec::with_capacity(symbols.len());
+
+    for entry in symbols {
+        let UntrustedSymbolReceiptEntry {
+            symbol_name,
+            spec_id: sym_spec_id,
+            abi_id: sym_abi_id,
+            artifact_blake3,
+            stmt_blake3,
+            claim_id,
+            independent_kernel_verified,
+            release_receipt_blake3,
+            release_receipt,
+            lms_receipt_signature_hex,
+        } = entry;
+
+        if symbol_name.trim().is_empty() {
+            return Err(werr("E_WITNESS_SYMBOL_RECEIPT_PARSE", "empty symbol_name in receipt bundle"));
+        }
+        if !seen_symbols.insert(symbol_name.clone()) {
+            return Err(werr(
+                "E_WITNESS_SYMBOL_RECEIPT_DUPLICATE",
+                format!("duplicate symbol receipt for `{symbol_name}`"),
+            ));
+        }
+        let Some(&(actual_slice_b3, slice_len, sym_vaddr)) = exported_symbols.get(&symbol_name) else {
+            return Err(werr(
+                "E_WITNESS_SYMBOL_RECEIPT_EXTRA",
+                format!("symbol receipt `{symbol_name}` does not match any exported STT_FUNC in .dynsym"),
+            ));
+        };
+        if !independent_kernel_verified {
+            return Err(werr(
+                "E_WITNESS_SYMBOL_RECEIPT_UNVERIFIED",
+                format!("symbol `{symbol_name}` declares independent_kernel_verified=false"),
+            ));
+        }
+
+        let _ = decode_strict_hex_32(&sym_spec_id, "symbol.spec_id")?;
+        let _ = decode_strict_hex_32(&sym_abi_id, "symbol.abi_id")?;
+        let _ = decode_strict_hex_32(&stmt_blake3, "symbol.stmt_blake3")?;
+        let entry_art_b3 = decode_strict_hex_32(&artifact_blake3, "symbol.artifact_blake3")?;
+        let claim_b3 = decode_strict_hex_32(&claim_id, "symbol.claim_id")?;
+        let rcpt_b3 = decode_strict_hex_32(&release_receipt_blake3, "symbol.release_receipt_blake3")?;
+
+        if entry_art_b3 != actual_slice_b3 {
+            return Err(werr(
+                "E_WITNESS_SYMBOL_RECEIPT_MISMATCH",
+                format!(
+                    "symbol `{symbol_name}` PF_X slice BLAKE3 `{}` != receipt entry `{artifact_blake3}`",
+                    encode_hex(&actual_slice_b3)
+                ),
+            ));
+        }
+        for ax in &release_receipt.axioms {
+            if ax == "sorryAx" || !RELEASE_PERMITTED_AXIOMS.contains(&ax.as_str()) {
+                return Err(werr(
+                    "E_RELEASE_RECEIPT_FORBIDDEN_AXIOM",
+                    format!("symbol `{symbol_name}` receipt declares unpermitted axiom `{ax}`"),
+                ));
+            }
+        }
+        let validated = release_receipt
+            .revalidate_against(&policy, actual_slice_b3, claim_b3)
+            .map_err(WitnessCheckError::from_denial)?;
+        if validated.receipt_blake3() != release_receipt_blake3 {
+            return Err(werr(
+                "E_WITNESS_SYMBOL_RECEIPT_MISMATCH",
+                format!(
+                    "symbol `{symbol_name}` validated receipt_blake3 `{}` != entry `{release_receipt_blake3}`",
+                    validated.receipt_blake3()
+                ),
+            ));
+        }
+
+        let per_symbol_lms_authenticated = match lms_receipt_signature_hex {
+            Some(ref sig_hex) => {
+                let sym_sig = LmsSignature::from_hex(sig_hex).map_err(|e| werr(e.code, e.message))?;
+                let sym_msg = canonical_receipt_signing_message(&rcpt_b3, &actual_slice_b3, &claim_b3);
+                let _ = verify_lms_signature(pubkey, &sym_sig, &sym_msg)
+                    .map_err(|e| werr(e.code, e.message))?;
+                true
+            }
+            None => false,
+        };
+
+        verified_entries.push(VerifiedSymbolReceiptEntry {
+            symbol_name,
+            vaddr: sym_vaddr,
+            size_bytes: slice_len,
+            spec_id: sym_spec_id,
+            abi_id: sym_abi_id,
+            artifact_blake3,
+            stmt_blake3,
+            claim_id,
+            subject_kind: validated.subject_kind().to_string(),
+            receipt_blake3: validated.receipt_blake3().to_string(),
+            con_ron_declarations_checked: validated.con_ron_declarations_checked(),
+            per_symbol_lms_authenticated,
+        });
+    }
+
+    for exported_name in exported_symbols.keys() {
+        if !seen_symbols.contains(exported_name) {
+            return Err(werr(
+                "E_WITNESS_SYMBOL_RECEIPT_MISSING",
+                format!("exported .dynsym STT_FUNC `{exported_name}` has no matching receipt in symbol receipts bundle"),
+            ));
+        }
+    }
+
+    verified_entries.sort_by(|a, b| a.vaddr.cmp(&b.vaddr));
+
+    Ok(VerifiedSymbolReceiptsSummary {
+        bundle_schema: schema,
+        bundle_blake3,
+        exported_symbol_count: exported_symbols.len(),
+        verified_symbol_count: verified_entries.len(),
+        all_exported_symbols_bound: true,
+        trust_model: RELEASE_TRUST_MODEL,
+        nanoda_stack_size_bytes: RELEASE_NANODA_STACK_BYTES,
+        lms_leaf_index_q: verified_sig.leaf_index_q(),
+        lms_pubkey_blake3: verified_sig.pubkey_blake3().to_string(),
+        symbols: verified_entries,
+    })
+}
+
+/// Static zero-`unsafe` verification of a single- or multi-symbol `.so` with optional
+/// LMS-authenticated per-symbol `ReleaseReceipt` bundle (`--symbol-receipts`) and explicit
+/// `--require-replayed` fail-closed guard.
+pub fn verify_package_so_with_receipts(
+    so_bytes: &[u8],
+    manifest_json: &str,
+    pubkey: &LmsPublicKey,
+    symbol_override: Option<&str>,
+    symbol_receipts_json: Option<&str>,
+    require_replayed: bool,
+) -> Result<VerifiedPackageSoWitness, WitnessCheckError> {
+    if require_replayed {
+        return Err(werr(
+            "E_WITNESS_LIVE_REPLAY_REQUIRED",
+            "verify-package-so is strictly offline/static-only and never fabricates live_replayed=true; run verify-option-b-export --live-replay for live triple-kernel replay",
+        ));
+    }
+    let (schema_str, inputs, audited, leaf_q, pubkey_b3) =
+        verify_package_so_base(so_bytes, manifest_json, pubkey, symbol_override)?;
+    let summary = match symbol_receipts_json {
+        Some(raw_receipts) => Some(verify_symbol_receipt_bundle(
+            raw_receipts,
+            &inputs,
+            &audited.exported_symbols,
+            pubkey,
+        )?),
+        None => None,
+    };
+    Ok(build_package_verdict(schema_str, &inputs, audited, leaf_q, pubkey_b3, summary))
+}

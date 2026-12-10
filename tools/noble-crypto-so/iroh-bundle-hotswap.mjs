@@ -220,6 +220,164 @@ export function signBoundaryPackageEnvelope(signer, leafQ, manifest, label = "v1
   };
 }
 
+function u64le(v) {
+  const b = new Uint8Array(8);
+  new DataView(b.buffer).setBigUint64(0, BigInt(v), true);
+  return b;
+}
+
+function concatBytes(parts) {
+  const total = parts.reduce((acc, p) => acc + p.length, 0);
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const p of parts) {
+    out.set(p, off);
+    off += p.length;
+  }
+  return out;
+}
+
+export function computeV2ReceiptDigest(rcpt) {
+  const enc = new TextEncoder();
+  const parts = [enc.encode("noble-pcc-release-receipt-digest/v2"), Uint8Array.from([0])];
+  for (const key of [
+    "schema",
+    "subject_kind",
+    "trust_model",
+    "artifact_blake3",
+    "claim_id",
+    "source_closure_blake3",
+    "base_closure_blake3",
+    "export_blake3",
+    "lean_binary_sha256",
+    "libleanshared_sha256",
+    "leanexport_sha256",
+    "nanoda_sha256",
+    "con_ron_sha256",
+    "leanchecker_paranoid_sha256",
+  ]) {
+    const b = enc.encode(String(rcpt[key]));
+    parts.push(u64le(b.length), b, Uint8Array.from([0]));
+  }
+  parts.push(u64le(rcpt.nanoda_stack_size_bytes));
+  parts.push(u64le(rcpt.con_ron_declarations_checked));
+  parts.push(u64le(rcpt.axioms.length));
+  for (const ax of rcpt.axioms) {
+    const b = enc.encode(String(ax));
+    parts.push(u64le(b.length), b, Uint8Array.from([0]));
+  }
+  return blake3Hex(concatBytes(parts));
+}
+
+export function computeSymbolReceiptBundleDigest(bundle) {
+  const enc = new TextEncoder();
+  const sorted = [...bundle.symbols].sort((a, b) =>
+    a.symbol_name < b.symbol_name ? -1 : a.symbol_name > b.symbol_name ? 1 : 0,
+  );
+  const parts = [enc.encode("noble-symbol-receipt-bundle-digest/v1"), Uint8Array.from([0])];
+  for (const field of [bundle.schema, bundle.spec_id, bundle.contract_id, bundle.abi_id, bundle.so_blake3]) {
+    const b = enc.encode(String(field));
+    parts.push(u64le(b.length), b, Uint8Array.from([0]));
+  }
+  parts.push(u64le(sorted.length));
+  for (const s of sorted) {
+    for (const field of [
+      s.symbol_name,
+      s.spec_id,
+      s.abi_id,
+      s.artifact_blake3,
+      s.stmt_blake3,
+      s.claim_id,
+      s.release_receipt_blake3,
+    ]) {
+      const b = enc.encode(String(field));
+      parts.push(u64le(b.length), b, Uint8Array.from([0]));
+    }
+    parts.push(Uint8Array.from([s.independent_kernel_verified ? 1 : 0]));
+  }
+  return blake3Hex(concatBytes(parts));
+}
+
+export function canonicalSymbolReceiptBundleSigningMessage(bundle) {
+  const enc = new TextEncoder();
+  const parts = [enc.encode("noble-lms-symbol-receipt-bundle/v1")];
+  for (const hex of [
+    bundle.spec_id,
+    bundle.contract_id,
+    bundle.abi_id,
+    bundle.so_blake3,
+    bundle.bundle_blake3,
+  ]) {
+    parts.push(Uint8Array.from([0]), Buffer.from(hex, "hex"));
+  }
+  parts.push(Uint8Array.from([0]), u64le(bundle.symbols.length));
+  return concatBytes(parts);
+}
+
+export function loadWitnessSelfDisclosure(witnessBin) {
+  const run = spawnSync(witnessBin, ["self-disclosure"], { encoding: "utf8" });
+  assert.equal(run.status, 0, `self-disclosure failed: ${run.stdout}\n${run.stderr}`);
+  return JSON.parse(run.stdout);
+}
+
+export function signSymbolReceiptBundle(signer, leafQ, envelope, manifest, disclosure, entriesOverride = null) {
+  const tc = disclosure.pinned_toolchain;
+  const entries = entriesOverride ?? manifest.symbols.map((sym) => {
+    const claimId = blake3Hex(Buffer.from(`claim:${sym.name}:${sym.artifact_blake3}`));
+    const closure = blake3Hex(Buffer.from(`closure:${sym.lean_proof}:${sym.lean_def}`));
+    const rcpt = {
+      schema: disclosure.pinned_receipt_schema,
+      subject_kind: "store_world",
+      trust_model: disclosure.pinned_trust_model,
+      artifact_blake3: sym.artifact_blake3,
+      claim_id: claimId,
+      source_closure_blake3: closure,
+      base_closure_blake3: closure,
+      export_blake3: blake3Hex(Buffer.from(`export:${sym.name}:${sym.artifact_blake3}`)),
+      lean_binary_sha256: tc.lean_binary_sha256,
+      libleanshared_sha256: tc.libleanshared_sha256,
+      leanexport_sha256: tc.leanexport_sha256,
+      nanoda_sha256: tc.nanoda_sha256,
+      nanoda_stack_size_bytes: disclosure.pinned_nanoda_stack_size_bytes,
+      con_ron_sha256: tc.con_ron_sha256,
+      con_ron_declarations_checked: 64,
+      leanchecker_paranoid_sha256: tc.leanchecker_paranoid_sha256,
+      axioms: ["propext", "Quot.sound"],
+      receipt_blake3: "",
+    };
+    rcpt.receipt_blake3 = computeV2ReceiptDigest(rcpt);
+    return {
+      symbol_name: sym.name,
+      spec_id: blake3Hex(Buffer.from(`spec:${sym.name}:${sym.nssa_blake3}`)),
+      abi_id: manifest.abi_id,
+      artifact_blake3: sym.artifact_blake3,
+      stmt_blake3: blake3Hex(Buffer.from(`stmt:${sym.name}:${sym.lean_def}`)),
+      claim_id: claimId,
+      independent_kernel_verified: true,
+      release_receipt_blake3: rcpt.receipt_blake3,
+      release_receipt: rcpt,
+      lms_receipt_signature_hex: null,
+    };
+  });
+
+  const bundle = {
+    schema: "noble-symbol-receipt-bundle/v1",
+    spec_id: envelope.spec_id,
+    contract_id: envelope.contract_id,
+    abi_id: envelope.abi_id,
+    so_blake3: envelope.so_blake3,
+    bundle_blake3: "",
+    signature_kind: "lms_shake_m32_h5_cnsa2",
+    lms_signature_hex: "",
+    symbols: entries,
+  };
+  bundle.bundle_blake3 = computeSymbolReceiptBundleDigest(bundle);
+  const msg = canonicalSymbolReceiptBundleSigningMessage(bundle);
+  const nonce = Uint8Array.from({ length: 32 }, (_, i) => (0x61 + leafQ + i) & 0xff);
+  bundle.lms_signature_hex = signer.signHex(leafQ, nonce, msg);
+  return bundle;
+}
+
 export function findWitnessCheckBin() {
   if (process.env.NOBLE_WITNESS_CHECK && fs.existsSync(process.env.NOBLE_WITNESS_CHECK)) {
     return process.env.NOBLE_WITNESS_CHECK;
@@ -276,6 +434,7 @@ function smokeDlopenSo(soPath) {
     noble_rfc8439_ct_verify:          { args: [FFIType.ptr, FFIType.ptr, FFIType.i64, FFIType.i64], returns: FFIType.i64 },
     noble_mlkem1024_fo_select_verify: { args: [FFIType.ptr, FFIType.ptr, FFIType.i64, FFIType.i64], returns: FFIType.i64 },
     noble_mldsa87_verify_gate:        { args: [FFIType.ptr, FFIType.ptr, FFIType.i64, FFIType.i64], returns: FFIType.i64 },
+    noble_sha3_sponge_absorb_pad:     { args: [FFIType.ptr, FFIType.ptr, FFIType.i64, FFIType.i64], returns: FFIType.i64 },
   });
   try {
     // FO select positive + 1-bit implicit reject
@@ -296,6 +455,16 @@ function smokeDlopenSo(soPath) {
     ct[64] ^= 0x01;
     assert.equal(lib.symbols.noble_mldsa87_verify_gate(ptr(ct), ptr(dOut), 1000n, 12n), -55n);
     assert.equal(new DataView(dOut.buffer).getBigUint64(0, true), 0n);
+
+    // SHA3 sponge absorb+pad boundary 135 (0x86 vs 0x9F) + invalid mode -22
+    const st = new Uint8Array(200);
+    const blk = new Uint8Array(136);
+    assert.equal(lib.symbols.noble_sha3_sponge_absorb_pad(ptr(st), ptr(blk), 0n, 135n), 136n);
+    assert.equal(st[135], 0x86);
+    st.fill(0);
+    assert.equal(lib.symbols.noble_sha3_sponge_absorb_pad(ptr(st), ptr(blk), 1n, 135n), 136n);
+    assert.equal(st[135], 0x9f);
+    assert.equal(lib.symbols.noble_sha3_sponge_absorb_pad(ptr(st), ptr(blk), 2n, 0n), -22n);
   } finally {
     lib.close();
   }

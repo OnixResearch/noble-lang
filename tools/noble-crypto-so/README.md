@@ -5,7 +5,7 @@
 
 ## Exported Symbols (`include/noble_crypto.h`)
 
-All 8 x86-64 System V AMD64 kernels (41,447 B total executable bytes, **0** unverified RX bytes, **0** inter-symbol padding, **0** trailing padding) are extracted verbatim from Noble's triple-kernel-verified Lean 4.35 proofs (`verification/gpu-lower/proofs/`), with exact `swStaticStackBound` values parsed directly from each proof:
+All 9 x86-64 System V AMD64 kernels (42,354 B total executable bytes, **0** unverified RX bytes, **0** inter-symbol padding, **0** trailing padding) are extracted verbatim from Noble's triple-kernel-verified Lean 4.35 proofs (`verification/gpu-lower/proofs/`), with exact `swStaticStackBound` values parsed directly from each proof:
 
 | Exported Symbol | Standard | Size (B) | Proved Stack (B) | Lean 4.35 Proof Source |
 |---|---|---:|---:|---|
@@ -17,6 +17,7 @@ All 8 x86-64 System V AMD64 kernels (41,447 B total executable bytes, **0** unve
 | `noble_keccak_f1600` | NIST FIPS 202 Keccak-f[1600] / SHA3 / SHAKE256 | 14,509 | 2,456 | `NobleKeccakF1600FullByteProof.lean` (`keccakF1600Chunks`) |
 | `noble_mlkem1024_fo_select_verify` | NIST FIPS 203 Alg. 18 CT FO implicit-reject select | 922 | 280 | `NobleMlKem1024E2E.lean` (`mlkemCtSelectChunks`) |
 | `noble_mldsa87_verify_gate` | NIST FIPS 204 Alg. 8 CT norm/hint/c_tilde gate | 1,536 | 520 | `NobleMlDsa87E2E.lean` (`mlDsa87VerifyGateChunks`) |
+| `noble_sha3_sponge_absorb_pad` | NIST FIPS 202 SHA3-256 / SHAKE256 sponge rate-absorb XOR & `pad10*1` | 907 | 248 | `NobleSha3ShakeE2E.lean` (`sha3AbsorbPadChunks`) |
 
 ## ELF64 Security Invariants
 
@@ -30,12 +31,13 @@ All 8 x86-64 System V AMD64 kernels (41,447 B total executable bytes, **0** unve
 ## Quick Start & Verification
 
 ```bash
-# 1. Build 8-kernel libnoble_crypto.so + noble-crypto-manifest.json
+# 1. Build 9-kernel libnoble_crypto.so + noble-crypto-manifest.json
 bun tools/noble-crypto-so/build-so.mjs --out-dir ./dist
 
 # 2. Run full 6-gate E2E suite:
-#    build -> noble-witness-check verify-package-so (+ 1-bit & IFUNC negative controls)
-#    -> live Zen 5 8-kernel KATs -> >= 5,000-call PROT_NONE + 0xA5A5A5A5DEADBEEF poisoned-stack
+#    build -> noble-witness-check verify-package-so (detached + 9-symbol --symbol-receipts
+#    admitted=true/verified=true/live_replayed=false + all fail-closed negative controls)
+#    -> live Zen 5 9-kernel KATs -> >= 9,500-call PROT_NONE + 0xA5A5A5A5DEADBEEF poisoned-stack
 #    ABI fuzzing -> live noble-iroh-store QUIC serve/pull + atomic hot-swap
 bun tools/noble-crypto-so/verify-and-smoke.mjs
 

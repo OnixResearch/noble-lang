@@ -1,5 +1,6 @@
 # Native Lattice Typed Nickel Workflow DAG for Production `libnoble_crypto.so`
-# Release Verification (Wave 12: 8 Lean-Proved Kernels, 0 Unverified RX Bytes):
+# Release Verification (Wave 13: 9 Lean-Proved Kernels, 0 Unverified RX Bytes,
+# Multi-Symbol `--symbol-receipts` `ReleaseReceipt` Admission):
 #
 # Topology:
 #   build_so (Node 0)
@@ -191,9 +192,9 @@ let evaluate_release_verdict_cmd =
   ++ "const fuzz = JSON.parse(fs.readFileSync(path.join(root, \"zen5-fuzz.json\"), \"utf8\")); "
   ++ "const iroh = JSON.parse(fs.readFileSync(path.join(root, \"iroh-hotswap.json\"), \"utf8\")); "
   ++ "const gates = { "
-  ++ "  build_so: built.kernel_count === 8 && built.unverified_rx_bytes === 0 && built.trailing_padding_bytes === 0, "
-  ++ "  verify_package_so: pkg.passed === true && pkg.positive_verdict.unverified_text_bytes === 0 && pkg.positive_verdict.wx_clean === true && pkg.negative_controls.one_bit_pf_x_tamper_rejected === true && pkg.negative_controls.dynsym_ifunc_elf_auditor_rejected === true, "
-  ++ "  zen5_prot_none_fuzz: fuzz.passed === true && fuzz.total_live_calls >= 5000 && fuzz.mismatches === 0 && fuzz.sigsegv === 0 && fuzz.callee_saved_clobbers === 0 && fuzz.canary_violations === 0, "
+  ++ "  build_so: built.kernel_count === 9 && built.unverified_rx_bytes === 0 && built.trailing_padding_bytes === 0, "
+  ++ "  verify_package_so: pkg.passed === true && pkg.positive_verdict.admitted === false && pkg.positive_verdict.unverified_text_bytes === 0 && pkg.positive_verdict.wx_clean === true && pkg.multisymbol_admitted_verdict.status === \"symbol_receipts_admitted\" && pkg.multisymbol_admitted_verdict.admitted === true && pkg.multisymbol_admitted_verdict.verified === true && pkg.multisymbol_admitted_verdict.live_replayed === false && pkg.multisymbol_admitted_verdict.symbol_receipts.verified_symbol_count === 9 && pkg.multisymbol_admitted_verdict.symbol_receipts.all_exported_symbols_bound === true && pkg.negative_controls.require_replayed_rejected === true && pkg.negative_controls.missing_symbol_receipt_rejected === true && pkg.negative_controls.one_bit_pf_x_tamper_rejected === true && pkg.negative_controls.resigned_symbol_slice_tamper_rejected === true && pkg.negative_controls.bad_nanoda_stack_rejected === true && pkg.negative_controls.unverified_receipt_flag_rejected === true && pkg.negative_controls.wrong_trust_model_rejected === true && pkg.negative_controls.dynsym_ifunc_resigned_witness_check_rejected === true, "
+  ++ "  zen5_prot_none_fuzz: fuzz.passed === true && fuzz.total_live_calls >= 9500 && fuzz.mismatches === 0 && fuzz.sigsegv === 0 && fuzz.callee_saved_clobbers === 0 && fuzz.canary_violations === 0 && fuzz.per_kernel_calls.noble_sha3_sponge_absorb_pad > 0, "
   ++ "  iroh_bundle_hotswap: iroh.passed === true && iroh.tamper_rejected_before_swap === true && iroh.atomic_hotswap_verified === true && iroh.live_iroh_quic.quic_candidates_seen === 1, "
   ++ "}; "
   ++ "const allPassed = Object.values(gates).every(Boolean); "
@@ -207,6 +208,8 @@ let evaluate_release_verdict_cmd =
   ++ "  text_len_bytes: built.text_len_bytes, "
   ++ "  unverified_rx_bytes: built.unverified_rx_bytes, "
   ++ "  max_stack_bound_bytes: built.max_stack_bound_bytes, "
+  ++ "  multisymbol_receipts_admitted: pkg.multisymbol_admitted_verdict.admitted, "
+  ++ "  multisymbol_receipts_verified_count: pkg.multisymbol_admitted_verdict.symbol_receipts.verified_symbol_count, "
   ++ "  zen5_total_live_calls: fuzz.total_live_calls, "
   ++ "  all_gates_passed: allPassed, "
   ++ "  gates, "
@@ -233,9 +236,9 @@ in
 {
   meta = {
     name = "noble-crypto-so-release",
-    description = "Production 8-kernel libnoble_crypto.so Release DAG: (1) build_so (0 unverified RX bytes, exact Lean stack bounds) -> (2) verify_package_so (noble-witness-check + 1-bit/IFUNC tamper controls) -> parallel (3) zen5_prot_none_fuzz (>= 5,000 live Zen 5 PROT_NONE + 0xA5A5A5A5DEADBEEF poisoned-stack calls) & (4) iroh_bundle_hotswap (live Iroh QUIC publish/pull + atomic hot-swap) -> native Merge -> deterministic verdict evaluator -> native Condition fail-closed gate.",
+    description = "Production 9-kernel libnoble_crypto.so Release DAG: (1) build_so (0 unverified RX bytes, exact Lean stack bounds including noble_sha3_sponge_absorb_pad) -> (2) verify_package_so (noble-witness-check detached + 9-symbol --symbol-receipts admitted=true/verified=true + 1-bit/missing/stack/trust/IFUNC tamper controls) -> parallel (3) zen5_prot_none_fuzz (>= 9,500 live Zen 5 PROT_NONE + 0xA5A5A5A5DEADBEEF poisoned-stack calls across 9 kernels) & (4) iroh_bundle_hotswap (live Iroh QUIC publish/pull + atomic hot-swap) -> native Merge -> deterministic verdict evaluator -> native Condition fail-closed gate.",
     created = "2026-12-10T02:35:00Z",
-    modified = "2026-12-10T02:35:00Z",
+    modified = "2026-12-10T04:35:00Z",
   },
   nodes = [
     shell_node 0 "build_so" 0 0 0,

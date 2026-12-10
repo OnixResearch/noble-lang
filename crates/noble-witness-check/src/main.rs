@@ -10,7 +10,7 @@ use noble_pcc::pcc_elf::DEFAULT_LEAN_BIN;
 use noble_pcc::pcc_store_world::DEFAULT_STORE_WORLD_INDEPENDENT_KERNEL_TIMEOUT_MS;
 use noble_witness_check::{
     parse_lms_pubkey_hex, self_disclosure, verify_lms_manifest_json,
-    verify_option_b_export_standalone, verify_package_so_bytes, verify_receipt_json,
+    verify_option_b_export_standalone, verify_package_so_with_receipts, verify_receipt_json,
     LiveReplayConfig, OptionBStandaloneRequest, ReceiptCheckOptions, WitnessCheckError,
 };
 
@@ -113,33 +113,25 @@ fn run_verify_receipt(rest: &[String]) -> Result<(), WitnessCheckError> {
 }
 
 fn run_verify_package_so(rest: &[String]) -> Result<(), WitnessCheckError> {
-    check_flag_allowlist(rest, "verify-package-so", &["--so", "--manifest", "--lms-pubkey-hex", "--symbol"], &[])?;
+    check_flag_allowlist(
+        rest, "verify-package-so",
+        &["--so", "--manifest", "--lms-pubkey-hex", "--symbol", "--symbol-receipts"],
+        &["--require-replayed"],
+    )?;
     let so_bytes = read_bytes(&req_arg(rest, "--so", "verify-package-so")?, ".so")?;
     let raw_manifest = read_text(&req_arg(rest, "--manifest", "verify-package-so")?, "manifest")?;
     let pubkey = parse_lms_pubkey_hex(&req_arg(rest, "--lms-pubkey-hex", "verify-package-so")?)?;
     let symbol = opt_arg(rest, "--symbol")?;
-    emit_ok(&verify_package_so_bytes(&so_bytes, &raw_manifest, &pubkey, symbol.as_deref())?);
+    let sym_rcpts = match opt_arg(rest, "--symbol-receipts")? { Some(p) => Some(read_text(&p, "symbol-receipts")?), None => None };
+    let require_replayed = cli_has_flag(rest, "--require-replayed");
+    emit_ok(&verify_package_so_with_receipts(&so_bytes, &raw_manifest, &pubkey, symbol.as_deref(), sym_rcpts.as_deref(), require_replayed)?);
     Ok(())
 }
 
 fn run_verify_option_b_export(rest: &[String]) -> Result<(), WitnessCheckError> {
     check_flag_allowlist(
-        rest,
-        "verify-option-b-export",
-        &[
-            "--ndjson",
-            "--manifest",
-            "--lms-pubkey-hex",
-            "--target-theorem",
-            "--artifact-def",
-            "--artifact-len",
-            "--candidate-ssa-blake3",
-            "--artifact-blake3",
-            "--expected-prop-merkle",
-            "--obligation-sexp",
-            "--lean-bin",
-            "--timeout-ms",
-        ],
+        rest, "verify-option-b-export",
+        &["--ndjson", "--manifest", "--lms-pubkey-hex", "--target-theorem", "--artifact-def", "--artifact-len", "--candidate-ssa-blake3", "--artifact-blake3", "--expected-prop-merkle", "--obligation-sexp", "--lean-bin", "--timeout-ms"],
         &["--live-replay", "--artifact-chunked"],
     )?;
     let raw_ndjson = read_bytes(&req_arg(rest, "--ndjson", "verify-option-b-export")?, "ndjson")?;

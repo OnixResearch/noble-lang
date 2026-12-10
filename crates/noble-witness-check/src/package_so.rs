@@ -19,6 +19,7 @@ use noble_pcc_core::elf64_loader::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::multisym_so::{VerifiedSymbolReceiptsSummary, OFFLINE_SYMBOL_RECEIPTS_MODE, SYMBOL_RECEIPTS_ADMITTED_STATUS};
 use crate::{decode_strict_hex_32, parse_strict_json, werr, WitnessCheckError, OFFLINE_FORMAT_VALIDATED_STATUS, OFFLINE_STRUCTURAL_MODE};
 
 pub const BOUNDARY_PACKAGE_SCHEMA: &str = "boundary-package/v1";
@@ -53,14 +54,7 @@ fn validate_safe_filename(name: &str, field: &str) -> Result<(), WitnessCheckErr
 
 /// Compute canonical `"noble-impl-cert/v1"` digest binding Layer 3 `abi_id`, `.so`, symbol text,
 /// canonical SSA, Merkle v2 node hash, and triple-kernel `ReleaseReceipt` digest.
-pub fn compute_impl_cert_blake3(
-    abi_id: &str,
-    so_blake3: &str,
-    symbol_text_blake3: &str,
-    ssa_blake3: &str,
-    merkle_v2_blake3: &str,
-    release_receipt_blake3: &str,
-) -> String {
+pub fn compute_impl_cert_blake3(abi_id: &str, so_blake3: &str, symbol_text_blake3: &str, ssa_blake3: &str, merkle_v2_blake3: &str, release_receipt_blake3: &str) -> String {
     let mut h = blake3::Hasher::new();
     h.update(IMPL_CERT_DOMAIN.as_bytes());
     h.update(&[0u8]);
@@ -220,24 +214,30 @@ pub struct VerifiedPackageSoWitness {
     dt_needed_count: usize,
     lms_leaf_index_q: u32,
     lms_pubkey_blake3: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    symbol_receipts: Option<VerifiedSymbolReceiptsSummary>,
 }
 
 impl VerifiedPackageSoWitness {
     pub const fn status(&self) -> &'static str { self.status }
     pub const fn admitted(&self) -> bool { self.admitted }
+    pub const fn verified(&self) -> bool { self.verified }
+    pub const fn live_replayed(&self) -> bool { self.live_replayed }
     pub fn so_blake3(&self) -> &str { &self.so_blake3 }
     pub fn artifact_blake3(&self) -> &str { &self.artifact_blake3 }
     pub const fn unverified_text_bytes(&self) -> u64 { self.unverified_text_bytes }
     pub const fn verified_text_bytes(&self) -> usize { self.verified_text_bytes }
     pub const fn lms_leaf_index_q(&self) -> u32 { self.lms_leaf_index_q }
+    pub fn symbol_receipts(&self) -> Option<&VerifiedSymbolReceiptsSummary> { self.symbol_receipts.as_ref() }
 }
 
-struct AuditedSoExec {
-    verified_text_bytes: usize,
-    trailing_padding_bytes: usize,
-    exec_vaddr: u64,
-    pt_load_count: usize,
-    dt_needed_count: usize,
+pub(crate) struct AuditedSoExec {
+    pub(crate) verified_text_bytes: usize,
+    pub(crate) trailing_padding_bytes: usize,
+    pub(crate) exec_vaddr: u64,
+    pub(crate) pt_load_count: usize,
+    pub(crate) dt_needed_count: usize,
+    pub(crate) exported_symbols: BTreeMap<String, ([u8; 32], usize, u64)>,
 }
 
 struct DynSymMeta {
@@ -437,6 +437,7 @@ fn audit_so_exec_zero_unverified(
     if !dynsym[..24].iter().all(|&b| b == 0) { return Err(werr("E_WITNESS_ELF_DYNSYM", "STN_UNDEF dynsym[0] must be all zero")); }
 
     let mut func_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut exported_symbols: BTreeMap<String, ([u8; 32], usize, u64)> = BTreeMap::new();
     let mut seen_names: BTreeSet<&str> = BTreeSet::new();
     let mut selected_sym: Option<(u64, usize, usize)> = None;
     for idx in 1..nchain {
@@ -474,6 +475,7 @@ fn audit_so_exec_zero_unverified(
             let rel_s = usize::try_from(st_value - seg.p_vaddr).map_err(|_| werr("E_WITNESS_ELF_SYMBOL_BOUNDS", "rel_start overflow"))?;
             let rel_e = usize::try_from(sym_end - seg.p_vaddr).map_err(|_| werr("E_WITNESS_ELF_SYMBOL_BOUNDS", "rel_end overflow"))?;
             func_ranges.push((rel_s, rel_e));
+            exported_symbols.insert(sym_str.to_string(), (*blake3::hash(&exec_slice[rel_s..rel_e]).as_bytes(), rel_e - rel_s, st_value));
             if symbol_name == Some(sym_str) { selected_sym = Some((st_value, rel_s, rel_e)); }
         } else if st_value >= seg.p_vaddr && st_value < exec_end_vaddr {
             return Err(werr("E_WITNESS_ELF_SYMBOL_BOUNDS", format!("non-STT_FUNC dynsym[{idx}] (`{sym_str}`, type={st_type}) points inside PF_X")));
@@ -519,7 +521,7 @@ fn audit_so_exec_zero_unverified(
             }
         }
     };
-    Ok(AuditedSoExec { verified_text_bytes, trailing_padding_bytes, exec_vaddr, pt_load_count: pt_loads.len(), dt_needed_count: dyn_meta.dt_needed })
+    Ok(AuditedSoExec { verified_text_bytes, trailing_padding_bytes, exec_vaddr, pt_load_count: pt_loads.len(), dt_needed_count: dyn_meta.dt_needed, exported_symbols })
 }
 
 fn verify_lms_boundary_envelope(
@@ -557,42 +559,32 @@ fn verify_lms_boundary_envelope(
     Ok((inputs, verified.leaf_index_q(), verified.pubkey_blake3().to_string()))
 }
 
-fn build_package_verdict(
-    manifest_schema: String,
-    inputs: &BoundaryPackageSigningInputs,
-    audited: AuditedSoExec,
-    lms_leaf_index_q: u32,
-    lms_pubkey_blake3: String,
-) -> VerifiedPackageSoWitness {
+pub(crate) fn build_package_verdict(manifest_schema: String, inputs: &BoundaryPackageSigningInputs, audited: AuditedSoExec, lms_leaf_index_q: u32, lms_pubkey_blake3: String, symbol_receipts: Option<VerifiedSymbolReceiptsSummary>) -> VerifiedPackageSoWitness {
+    let (status, admitted, verified, verification_mode) = if symbol_receipts.is_some() {
+        (SYMBOL_RECEIPTS_ADMITTED_STATUS, true, true, OFFLINE_SYMBOL_RECEIPTS_MODE)
+    } else {
+        (OFFLINE_FORMAT_VALIDATED_STATUS, false, false, OFFLINE_STRUCTURAL_MODE)
+    };
     VerifiedPackageSoWitness {
-        status: OFFLINE_FORMAT_VALIDATED_STATUS, admitted: false, verified: false,
-        verification_mode: OFFLINE_STRUCTURAL_MODE, live_replayed: false, independent_kernel_verified: false,
-        static_only_no_dlopen: true,
-        manifest_schema,
-        spec_id: encode_hex(&inputs.spec_id),
-        contract_id: encode_hex(&inputs.contract_id),
-        abi_id: encode_hex(&inputs.abi_id),
-        so_blake3: encode_hex(&inputs.so_blake3),
-        artifact_blake3: encode_hex(&inputs.symbol_text_blake3),
-        unverified_text_bytes: 0,
-        verified_text_bytes: audited.verified_text_bytes,
-        trailing_padding_bytes: audited.trailing_padding_bytes,
-        exec_pt_load_count: 1,
-        wx_clean: true,
-        dt_needed_count: audited.dt_needed_count,
-        lms_leaf_index_q,
-        lms_pubkey_blake3,
+        status, admitted, verified, verification_mode, live_replayed: false,
+        independent_kernel_verified: false, static_only_no_dlopen: true,
+        manifest_schema, spec_id: encode_hex(&inputs.spec_id), contract_id: encode_hex(&inputs.contract_id),
+        abi_id: encode_hex(&inputs.abi_id), so_blake3: encode_hex(&inputs.so_blake3),
+        artifact_blake3: encode_hex(&inputs.symbol_text_blake3), unverified_text_bytes: 0,
+        verified_text_bytes: audited.verified_text_bytes, trailing_padding_bytes: audited.trailing_padding_bytes,
+        exec_pt_load_count: 1, wx_clean: true, dt_needed_count: audited.dt_needed_count,
+        lms_leaf_index_q, lms_pubkey_blake3, symbol_receipts,
     }
 }
 
 /// Pure static zero-`unsafe` verification of a `noble-package` `.so` against either a full
 /// `boundary-package/v1` manifest or a detached `noble-lms-boundary-package-envelope/v1`.
-pub fn verify_package_so_bytes(
-    so_bytes: &[u8],
-    manifest_json: &str,
-    pubkey: &LmsPublicKey,
-    symbol_override: Option<&str>,
-) -> Result<VerifiedPackageSoWitness, WitnessCheckError> {
+pub fn verify_package_so_bytes(so_bytes: &[u8], manifest_json: &str, pubkey: &LmsPublicKey, symbol_override: Option<&str>) -> Result<VerifiedPackageSoWitness, WitnessCheckError> {
+    let (schema_str, inputs, audited, leaf_q, pubkey_b3) = verify_package_so_base(so_bytes, manifest_json, pubkey, symbol_override)?;
+    Ok(build_package_verdict(schema_str, &inputs, audited, leaf_q, pubkey_b3, None))
+}
+
+pub(crate) fn verify_package_so_base(so_bytes: &[u8], manifest_json: &str, pubkey: &LmsPublicKey, symbol_override: Option<&str>) -> Result<(String, BoundaryPackageSigningInputs, AuditedSoExec, u32, String), WitnessCheckError> {
     let parsed_val = parse_strict_json(manifest_json, "E_WITNESS_DUPLICATE_JSON_KEY", "E_WITNESS_INVALID_JSON", "package manifest")?;
     let schema_str = parsed_val.get("schema").and_then(serde_json::Value::as_str)
         .ok_or_else(|| werr("E_WITNESS_PACKAGE_SCHEMA", "manifest JSON missing string `schema`"))?
@@ -607,7 +599,7 @@ pub fn verify_package_so_bytes(
             return Err(werr("E_WITNESS_SO_DIGEST_MISMATCH", format!(".so BLAKE3 `{}` != LMS-signed `{}`", encode_hex(&actual_so_b3), encode_hex(&inputs.so_blake3))));
         }
         let audited = audit_so_exec_zero_unverified(so_bytes, symbol_override, &inputs.symbol_text_blake3)?;
-        return Ok(build_package_verdict(schema_str, &inputs, audited, leaf_q, pubkey_b3));
+        return Ok((schema_str, inputs, audited, leaf_q, pubkey_b3));
     }
 
     if schema_str != BOUNDARY_PACKAGE_SCHEMA {
@@ -680,5 +672,5 @@ pub fn verify_package_so_bytes(
     let validated_rcpt = untrusted_rcpt.revalidate_against(&ReleasePolicy::pinned_435(), manifest_sym_b3, inputs.claim_id).map_err(WitnessCheckError::from_denial)?;
     if validated_rcpt.receipt_blake3() != release_receipt_blake3 || validated_rcpt.subject_kind() != subject_kind { return Err(werr("E_WITNESS_RECEIPT_MISMATCH", "validated release_receipt disagrees with pcc_admission")); }
 
-    Ok(build_package_verdict(schema_str, &inputs, audited, leaf_q, pubkey_b3))
+    Ok((schema_str, inputs, audited, leaf_q, pubkey_b3))
 }

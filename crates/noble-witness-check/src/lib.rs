@@ -5,6 +5,7 @@
 //! `noble-ssa`, `blake3`, `serde`, and `serde_json` — ZERO dependency on `noble-lower`,
 //! `noble-research`, `noble-pcc-legacy`, or `noble-embed`.
 
+pub mod multisym_so;
 pub mod option_b;
 pub mod package_so;
 
@@ -40,28 +41,23 @@ use noble_ssa::nssa_call_ir::{parse_strict_json_object, StrictJsonError};
 use noble_ssa::os_roles::SwImportId;
 use serde::{Deserialize, Serialize};
 
-pub use option_b::{
-    verify_option_b_export_standalone, verify_option_b_export_with_binding, LiveReplayConfig,
-    OptionBStandaloneRequest, VerifiedOptionBExportWitness,
+pub use multisym_so::{
+    canonical_symbol_receipt_bundle_signing_message, compute_symbol_receipt_bundle_blake3,
+    verify_package_so_with_receipts, SymbolReceiptBundleSigningInputs, SymbolReceiptDigestInput,
+    UntrustedSymbolReceiptBundle, UntrustedSymbolReceiptEntry, VerifiedSymbolReceiptEntry,
+    VerifiedSymbolReceiptsSummary, OFFLINE_SYMBOL_RECEIPTS_MODE, SYMBOL_RECEIPTS_ADMITTED_STATUS,
+    SYMBOL_RECEIPT_BUNDLE_DIGEST_DOMAIN, SYMBOL_RECEIPT_BUNDLE_LMS_SIGNING_DOMAIN,
+    SYMBOL_RECEIPT_BUNDLE_SCHEMA,
 };
-pub use package_so::{
-    canonical_boundary_package_signing_message, compute_impl_cert_blake3, verify_package_so_bytes,
-    BoundaryPackageSigningInputs, UntrustedBoundaryPackageLmsEnvelope, VerifiedPackageSoWitness,
-    BOUNDARY_PACKAGE_LMS_ENVELOPE_SCHEMA, BOUNDARY_PACKAGE_LMS_SIGNING_DOMAIN,
-    BOUNDARY_PACKAGE_SCHEMA, TRIPLE_KERNEL_ADMITTED_STATUS, UNVERIFIED_BUILD_ARTIFACT_STATUS,
-};
+pub use option_b::{verify_option_b_export_standalone, verify_option_b_export_with_binding, LiveReplayConfig, OptionBStandaloneRequest, VerifiedOptionBExportWitness};
+pub use package_so::{canonical_boundary_package_signing_message, compute_impl_cert_blake3, verify_package_so_bytes, BoundaryPackageSigningInputs, UntrustedBoundaryPackageLmsEnvelope, VerifiedPackageSoWitness, BOUNDARY_PACKAGE_LMS_ENVELOPE_SCHEMA, BOUNDARY_PACKAGE_LMS_SIGNING_DOMAIN, BOUNDARY_PACKAGE_SCHEMA, TRIPLE_KERNEL_ADMITTED_STATUS, UNVERIFIED_BUILD_ARTIFACT_STATUS};
 
 pub const SELF_DISCLOSURE_SCHEMA: &str = "noble-witness-check-self-disclosure/v1";
 pub const OFFLINE_STRUCTURAL_MODE: &str = "offline_structural_check_only";
 pub const OFFLINE_FORMAT_VALIDATED_STATUS: &str = "format_validated_unreplayed";
 pub const EXPORT_DAG_UNREPLAYED_MODE: &str = "export_dag_checked_unreplayed";
 pub const TRIPLE_KERNEL_LIVE_REPLAYED_MODE: &str = "triple_kernel_live_replayed";
-pub const ALLOWED_WRAPPER_RECEIPT_SCHEMAS: &[&str] = &[
-    PCC_STORE_WORLD_RECEIPT_SCHEMA,
-    PCC_REGALLOC_RECEIPT_SCHEMA,
-    PCC_LEAF_RECEIPT_SCHEMA,
-    PCC_LINKED_RECEIPT_SCHEMA,
-];
+pub const ALLOWED_WRAPPER_RECEIPT_SCHEMAS: &[&str] = &[PCC_STORE_WORLD_RECEIPT_SCHEMA, PCC_REGALLOC_RECEIPT_SCHEMA, PCC_LEAF_RECEIPT_SCHEMA, PCC_LINKED_RECEIPT_SCHEMA];
 
 /// Fail-closed structured error emitted by `noble-witness-check`.
 #[derive(Clone, Debug, PartialEq, Eq)]

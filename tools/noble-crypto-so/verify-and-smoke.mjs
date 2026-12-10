@@ -1,21 +1,32 @@
 #!/usr/bin/env bun
 /**
  * verify-and-smoke.mjs — End-to-End Verification & Live AMD Zen 5 Silicon Suite
- * for 8-kernel `libnoble_crypto.so`.
+ * for 9-kernel `libnoble_crypto.so`.
  *
  * Gates:
- *   1. Deterministic `build-so.mjs` build of 8-kernel `libnoble_crypto.so`
+ *   1. Deterministic `build-so.mjs` build of 9-kernel `libnoble_crypto.so`
  *      (0 unverified RX bytes, 0 padding) + Lean byte-for-byte & exact
  *      `swStaticStackBound` verification + parser negative controls (P1-2, P2-2)
- *   2. REAL `noble-witness-check verify-package-so` positive control PASS
- *      (honest detached-envelope assertions: `admitted: false`, `0` unverified RX bytes)
+ *   2. REAL `noble-witness-check verify-package-so` positive controls PASS:
+ *      - Detached-envelope mode (honest offline: `admitted: false, verified: false`)
+ *      - Multi-symbol `--symbol-receipts` mode binding ALL 9 exported `.dynsym`
+ *        symbols' exact PF_X slices to pinned Lean 4.35 triple-kernel v2
+ *        `ReleaseReceipt`s (`status: "symbol_receipts_admitted"`, `admitted: true`,
+ *        `verified: true`, `live_replayed: false`, `0` unverified RX bytes)
  *   3. Fail-closed negative controls:
- *      - 1-bit `.so` PF_X tamper -> `E_WITNESS_SO_DIGEST_MISMATCH`
- *      - `.dynsym` `STT_GNU_IFUNC` tamper -> rejected fail-closed
- *   4. Live AMD Zen 5 `dlopen` KATs across all 8 exported x86-64 kernels
- *      (RFC 8439 §2.3.2/§2.5.2, NIST FIPS 202/203/204 + FO select + DSA verify gate)
+ *      - `--require-replayed` -> `E_WITNESS_LIVE_REPLAY_REQUIRED`
+ *      - Missing 1 of 9 symbol receipts -> `E_WITNESS_SYMBOL_RECEIPT_MISSING`
+ *      - 1-bit `.so` PF_X tamper -> `E_WITNESS_SO_DIGEST_MISMATCH` (and re-signed
+ *        outer envelope vs old symbol receipt -> `E_WITNESS_SYMBOL_RECEIPT_MISMATCH`)
+ *      - `nanoda_stack_size_bytes != 8_388_608` -> `E_RELEASE_RECEIPT_STACK_LIMIT`
+ *      - `independent_kernel_verified: false` -> `E_WITNESS_SYMBOL_RECEIPT_UNVERIFIED`
+ *      - Wrong `trust_model` -> `E_RELEASE_RECEIPT_TRUST_MODEL`
+ *      - `.dynsym` `STT_GNU_IFUNC` tamper -> `E_WITNESS_ELF_IFUNC_FORBIDDEN`
+ *   4. Live AMD Zen 5 `dlopen` KATs across all 9 exported x86-64 kernels
+ *      (RFC 8439 §2.3.2/§2.5.2, NIST FIPS 202/203/204 + FO select + DSA verify gate +
+ *      SHA3-256/SHAKE256 sponge absorb/pad)
  *   5. Live AMD Zen 5 `PROT_NONE` guard-page + `0xA5A5A5A5DEADBEEF` poisoned-stack +
- *      6 callee-saved register (`rbx..r15`) >= 5,000-call ABI fuzzing suite
+ *      6 callee-saved register (`rbx..r15`) >= 9,500-call ABI fuzzing suite
  *   6. Live `noble-iroh-store` publish -> QUIC serve/pull -> `verify-package-so`
  *      gated atomic hot-swap (`rev1` -> reject 1-bit tamper -> `rev2`)
  *
@@ -40,10 +51,13 @@ import {
   verifySoMatchesLeanProofs,
 } from "./build-so.mjs";
 import {
+  computeV2ReceiptDigest,
   findIrohStoreBin,
   findWitnessCheckBin,
+  loadWitnessSelfDisclosure,
   runIrohHotSwapE2E,
   signBoundaryPackageEnvelope,
+  signSymbolReceiptBundle,
   TestLmsSigner,
 } from "./iroh-bundle-hotswap.mjs";
 
@@ -124,7 +138,7 @@ function runVerifyPackageSoGate({ soPath, manifest, elf, scratchDir, witnessBin,
   const envPath = path.join(scratchDir, "lms-envelope.json");
   fs.writeFileSync(envPath, JSON.stringify(envelope, null, 2) + "\n");
 
-  // Positive control
+  // Positive control 1: detached-envelope mode (honest offline: admitted=false, verified=false)
   const posRun = spawnSync(
     witnessBin,
     ["verify-package-so", "--so", soPath, "--manifest", envPath, "--lms-pubkey-hex", pubkeyHex],
@@ -135,6 +149,7 @@ function runVerifyPackageSoGate({ soPath, manifest, elf, scratchDir, witnessBin,
   assert.equal(posVerdict.status, "format_validated_unreplayed");
   assert.equal(posVerdict.admitted, false);
   assert.equal(posVerdict.verified, false);
+  assert.equal(posVerdict.live_replayed, false);
   assert.equal(posVerdict.unverified_text_bytes, 0);
   assert.equal(posVerdict.trailing_padding_bytes, 0);
   assert.equal(posVerdict.wx_clean, true);
@@ -143,6 +158,57 @@ function runVerifyPackageSoGate({ soPath, manifest, elf, scratchDir, witnessBin,
   assert.equal(posVerdict.static_only_no_dlopen, true);
   assert.equal(posVerdict.so_blake3, manifest.so_blake3);
   assert.equal(posVerdict.artifact_blake3, manifest.text_blake3);
+
+  // Positive control 2: multi-symbol --symbol-receipts mode binding all exported .dynsym symbols
+  const disclosure = loadWitnessSelfDisclosure(witnessBin);
+  const symBundle = signSymbolReceiptBundle(signer, 3, envelope, manifest, disclosure);
+  const symBundlePath = path.join(scratchDir, "symbol-receipts.json");
+  fs.writeFileSync(symBundlePath, JSON.stringify(symBundle, null, 2) + "\n");
+  const multiPosRun = spawnSync(
+    witnessBin,
+    [
+      "verify-package-so",
+      "--so", soPath,
+      "--manifest", envPath,
+      "--lms-pubkey-hex", pubkeyHex,
+      "--symbol-receipts", symBundlePath,
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(
+    multiPosRun.status,
+    0,
+    `verify-package-so --symbol-receipts positive failed: ${multiPosRun.stdout}\n${multiPosRun.stderr}`,
+  );
+  const multiPosVerdict = JSON.parse(multiPosRun.stdout);
+  assert.equal(multiPosVerdict.status, "symbol_receipts_admitted");
+  assert.equal(multiPosVerdict.admitted, true);
+  assert.equal(multiPosVerdict.verified, true);
+  assert.equal(multiPosVerdict.verification_mode, "offline_lms_symbol_receipts_verified");
+  assert.equal(multiPosVerdict.live_replayed, false);
+  assert.equal(multiPosVerdict.independent_kernel_verified, false);
+  assert.equal(multiPosVerdict.unverified_text_bytes, 0);
+  assert.equal(multiPosVerdict.trailing_padding_bytes, 0);
+  assert.equal(multiPosVerdict.symbol_receipts.exported_symbol_count, manifest.kernel_count);
+  assert.equal(multiPosVerdict.symbol_receipts.verified_symbol_count, manifest.kernel_count);
+  assert.equal(multiPosVerdict.symbol_receipts.all_exported_symbols_bound, true);
+  assert.equal(multiPosVerdict.symbol_receipts.nanoda_stack_size_bytes, 8388608);
+
+  // Negative control 0: --require-replayed MUST fail closed (never fabricates live_replayed=true)
+  const reqReplayRun = spawnSync(
+    witnessBin,
+    [
+      "verify-package-so",
+      "--so", soPath,
+      "--manifest", envPath,
+      "--lms-pubkey-hex", pubkeyHex,
+      "--symbol-receipts", symBundlePath,
+      "--require-replayed",
+    ],
+    { encoding: "utf8" },
+  );
+  assert.notEqual(reqReplayRun.status, 0, "--require-replayed MUST fail closed");
+  assert.match(`${reqReplayRun.stdout}\n${reqReplayRun.stderr}`, /E_WITNESS_LIVE_REPLAY_REQUIRED/);
 
   // Negative control 1: 1-bit tamper in PF_X executable bytes
   const tamperedPath = path.join(scratchDir, "libnoble_crypto_tampered.so");
@@ -157,6 +223,117 @@ function runVerifyPackageSoGate({ soPath, manifest, elf, scratchDir, witnessBin,
   assert.notEqual(negRun.status, 0, "1-bit tampered .so MUST be rejected!");
   const negOut = `${negRun.stdout}\n${negRun.stderr}`;
   assert.match(negOut, /E_WITNESS_SO_DIGEST_MISMATCH/, `Expected E_WITNESS_SO_DIGEST_MISMATCH, got: ${negOut}`);
+
+  // Negative control 1b: 1-bit PF_X tamper EVEN IF outer envelope & bundle header are re-signed
+  const tamperedText = tamperedElf.subarray(0x1000, 0x1000 + manifest.text_len_bytes);
+  const tamperedManifest = {
+    ...manifest,
+    so_blake3: blake3Hex(tamperedElf),
+    text_blake3: blake3Hex(tamperedText),
+  };
+  const tamperedEnv = signBoundaryPackageEnvelope(signer, 4, tamperedManifest, "tamper-resigned");
+  const tamperedEnvPath = path.join(scratchDir, "lms-envelope-tampered.json");
+  fs.writeFileSync(tamperedEnvPath, JSON.stringify(tamperedEnv, null, 2) + "\n");
+  const tamperedBundle = signSymbolReceiptBundle(signer, 5, tamperedEnv, tamperedManifest, disclosure, symBundle.symbols);
+  const tamperedBundlePath = path.join(scratchDir, "symbol-receipts-tampered.json");
+  fs.writeFileSync(tamperedBundlePath, JSON.stringify(tamperedBundle, null, 2) + "\n");
+  const negSymTamper = spawnSync(
+    witnessBin,
+    [
+      "verify-package-so",
+      "--so", tamperedPath,
+      "--manifest", tamperedEnvPath,
+      "--lms-pubkey-hex", pubkeyHex,
+      "--symbol-receipts", tamperedBundlePath,
+    ],
+    { encoding: "utf8" },
+  );
+  assert.notEqual(negSymTamper.status, 0, "Re-signed tampered PF_X slice MUST fail symbol receipt binding");
+  assert.match(`${negSymTamper.stdout}\n${negSymTamper.stderr}`, /E_WITNESS_SYMBOL_RECEIPT_MISMATCH/);
+
+  // Negative control 1c: missing 1 of 9 symbol receipts -> E_WITNESS_SYMBOL_RECEIPT_MISSING
+  const missingBundle = signSymbolReceiptBundle(
+    signer, 6, envelope, manifest, disclosure, symBundle.symbols.slice(0, -1),
+  );
+  const missingBundlePath = path.join(scratchDir, "symbol-receipts-missing.json");
+  fs.writeFileSync(missingBundlePath, JSON.stringify(missingBundle, null, 2) + "\n");
+  const negMissing = spawnSync(
+    witnessBin,
+    [
+      "verify-package-so",
+      "--so", soPath,
+      "--manifest", envPath,
+      "--lms-pubkey-hex", pubkeyHex,
+      "--symbol-receipts", missingBundlePath,
+    ],
+    { encoding: "utf8" },
+  );
+  assert.notEqual(negMissing.status, 0, "Missing symbol receipt MUST fail closed");
+  assert.match(`${negMissing.stdout}\n${negMissing.stderr}`, /E_WITNESS_SYMBOL_RECEIPT_MISSING/);
+
+  // Negative control 1d: nanoda_stack_size_bytes != 8_388_608 -> E_RELEASE_RECEIPT_STACK_LIMIT
+  const badStackEntries = structuredClone(symBundle.symbols);
+  badStackEntries[0].release_receipt.nanoda_stack_size_bytes = 4194304;
+  badStackEntries[0].release_receipt.receipt_blake3 = computeV2ReceiptDigest(badStackEntries[0].release_receipt);
+  badStackEntries[0].release_receipt_blake3 = badStackEntries[0].release_receipt.receipt_blake3;
+  const badStackBundle = signSymbolReceiptBundle(signer, 7, envelope, manifest, disclosure, badStackEntries);
+  const badStackPath = path.join(scratchDir, "symbol-receipts-bad-stack.json");
+  fs.writeFileSync(badStackPath, JSON.stringify(badStackBundle, null, 2) + "\n");
+  const negBadStack = spawnSync(
+    witnessBin,
+    [
+      "verify-package-so",
+      "--so", soPath,
+      "--manifest", envPath,
+      "--lms-pubkey-hex", pubkeyHex,
+      "--symbol-receipts", badStackPath,
+    ],
+    { encoding: "utf8" },
+  );
+  assert.notEqual(negBadStack.status, 0, "Bad nanoda stack size MUST fail closed");
+  assert.match(`${negBadStack.stdout}\n${negBadStack.stderr}`, /E_RELEASE_RECEIPT_STACK_LIMIT/);
+
+  // Negative control 1e: independent_kernel_verified == false -> E_WITNESS_SYMBOL_RECEIPT_UNVERIFIED
+  const unverEntries = structuredClone(symBundle.symbols);
+  unverEntries[0].independent_kernel_verified = false;
+  const unverBundle = signSymbolReceiptBundle(signer, 8, envelope, manifest, disclosure, unverEntries);
+  const unverPath = path.join(scratchDir, "symbol-receipts-unverified.json");
+  fs.writeFileSync(unverPath, JSON.stringify(unverBundle, null, 2) + "\n");
+  const negUnver = spawnSync(
+    witnessBin,
+    [
+      "verify-package-so",
+      "--so", soPath,
+      "--manifest", envPath,
+      "--lms-pubkey-hex", pubkeyHex,
+      "--symbol-receipts", unverPath,
+    ],
+    { encoding: "utf8" },
+  );
+  assert.notEqual(negUnver.status, 0, "independent_kernel_verified=false MUST fail closed");
+  assert.match(`${negUnver.stdout}\n${negUnver.stderr}`, /E_WITNESS_SYMBOL_RECEIPT_UNVERIFIED/);
+
+  // Negative control 1f: wrong trust_model -> E_RELEASE_RECEIPT_TRUST_MODEL
+  const badTrustEntries = structuredClone(symBundle.symbols);
+  badTrustEntries[0].release_receipt.trust_model = "unpinned-dev";
+  badTrustEntries[0].release_receipt.receipt_blake3 = computeV2ReceiptDigest(badTrustEntries[0].release_receipt);
+  badTrustEntries[0].release_receipt_blake3 = badTrustEntries[0].release_receipt.receipt_blake3;
+  const badTrustBundle = signSymbolReceiptBundle(signer, 9, envelope, manifest, disclosure, badTrustEntries);
+  const badTrustPath = path.join(scratchDir, "symbol-receipts-bad-trust.json");
+  fs.writeFileSync(badTrustPath, JSON.stringify(badTrustBundle, null, 2) + "\n");
+  const negBadTrust = spawnSync(
+    witnessBin,
+    [
+      "verify-package-so",
+      "--so", soPath,
+      "--manifest", envPath,
+      "--lms-pubkey-hex", pubkeyHex,
+      "--symbol-receipts", badTrustPath,
+    ],
+    { encoding: "utf8" },
+  );
+  assert.notEqual(negBadTrust.status, 0, "Wrong trust_model MUST fail closed");
+  assert.match(`${negBadTrust.stdout}\n${negBadTrust.stderr}`, /E_RELEASE_RECEIPT_TRUST_MODEL/);
 
   // Negative control 2: .dynsym STT_GNU_IFUNC tamper
   const ifuncElf = patchFirstSymbolToIfunc(elf);
@@ -208,9 +385,22 @@ function runVerifyPackageSoGate({ soPath, manifest, elf, scratchDir, witnessBin,
     schema: "noble-crypto-so-verify-package-receipt/v1",
     passed: true,
     positive_verdict: posVerdict,
+    multisymbol_admitted_verdict: multiPosVerdict,
     negative_controls: {
+      require_replayed_rejected: true,
+      require_replayed_error_code: "E_WITNESS_LIVE_REPLAY_REQUIRED",
+      missing_symbol_receipt_rejected: true,
+      missing_symbol_receipt_error_code: "E_WITNESS_SYMBOL_RECEIPT_MISSING",
       one_bit_pf_x_tamper_rejected: true,
       one_bit_pf_x_error_code: "E_WITNESS_SO_DIGEST_MISMATCH",
+      resigned_symbol_slice_tamper_rejected: true,
+      resigned_symbol_slice_error_code: "E_WITNESS_SYMBOL_RECEIPT_MISMATCH",
+      bad_nanoda_stack_rejected: true,
+      bad_nanoda_stack_error_code: "E_RELEASE_RECEIPT_STACK_LIMIT",
+      unverified_receipt_flag_rejected: true,
+      unverified_receipt_flag_error_code: "E_WITNESS_SYMBOL_RECEIPT_UNVERIFIED",
+      wrong_trust_model_rejected: true,
+      wrong_trust_model_error_code: "E_RELEASE_RECEIPT_TRUST_MODEL",
       dynsym_ifunc_unresigned_rejected: true,
       dynsym_ifunc_elf_auditor_rejected: true,
       dynsym_ifunc_resigned_witness_check_rejected: ifuncRejectedByWitnessCheck,
@@ -229,6 +419,7 @@ function runLiveKatSmoke(soPath) {
     noble_keccak_f1600:               { args: [FFIType.ptr, FFIType.ptr, FFIType.i64, FFIType.i64], returns: FFIType.i64 },
     noble_mlkem1024_fo_select_verify: { args: [FFIType.ptr, FFIType.ptr, FFIType.i64, FFIType.i64], returns: FFIType.i64 },
     noble_mldsa87_verify_gate:        { args: [FFIType.ptr, FFIType.ptr, FFIType.i64, FFIType.i64], returns: FFIType.i64 },
+    noble_sha3_sponge_absorb_pad:     { args: [FFIType.ptr, FFIType.ptr, FFIType.i64, FFIType.i64], returns: FFIType.i64 },
   });
 
   try {
@@ -375,6 +566,66 @@ function runLiveKatSmoke(soPath) {
       assert.equal(lib.symbols.noble_mldsa87_verify_gate(ptr(ctilde), ptr(out), 0n, 0n), -55n);
       assert.equal(dv.getBigUint64(0, true), 0n);
     }
+
+    // 9. noble_sha3_sponge_absorb_pad (FIPS 202 SHA3-256("") / SHA3-256("abc") / SHAKE256("", 32)
+    //    composed with noble_keccak_f1600, boundary pad_pos=135 0x86 vs 0x9F, capacity invariance, -22)
+    {
+      const state = new Uint8Array(200);
+      const blk = new Uint8Array(136);
+      const kctx = new Uint8Array(1024);
+      const kio = new Uint8Array(2048);
+
+      // SHA3-256("") KAT
+      state.fill(0); blk.fill(0);
+      assert.equal(lib.symbols.noble_sha3_sponge_absorb_pad(ptr(state), ptr(blk), 0n, 0n), 136n);
+      kctx.fill(0); kio.fill(0); kio.set(state, 0);
+      assert.equal(lib.symbols.noble_keccak_f1600(ptr(kctx), ptr(kio), 1n, 200n), 200n);
+      assert.equal(
+        Buffer.from(kio.subarray(1024, 1024 + 32)).toString("hex"),
+        "a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a",
+        "SHA3-256('') KAT mismatch",
+      );
+
+      // SHA3-256("abc") KAT
+      state.fill(0); blk.fill(0); blk.set(Buffer.from("abc"), 0);
+      assert.equal(lib.symbols.noble_sha3_sponge_absorb_pad(ptr(state), ptr(blk), 0n, 3n), 136n);
+      kctx.fill(0); kio.fill(0); kio.set(state, 0);
+      assert.equal(lib.symbols.noble_keccak_f1600(ptr(kctx), ptr(kio), 1n, 200n), 200n);
+      assert.equal(
+        Buffer.from(kio.subarray(1024, 1024 + 32)).toString("hex"),
+        "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532",
+        "SHA3-256('abc') KAT mismatch",
+      );
+
+      // SHAKE256("", 32) KAT
+      state.fill(0); blk.fill(0);
+      assert.equal(lib.symbols.noble_sha3_sponge_absorb_pad(ptr(state), ptr(blk), 1n, 0n), 136n);
+      kctx.fill(0); kio.fill(0); kio.set(state, 0);
+      assert.equal(lib.symbols.noble_keccak_f1600(ptr(kctx), ptr(kio), 1n, 200n), 200n);
+      assert.equal(
+        Buffer.from(kio.subarray(1024, 1024 + 32)).toString("hex"),
+        "46b9dd2b0ba88d13233b3feb743eeb243fcd52ea62b81b82b50c27646ed5762f",
+        "SHAKE256('', 32) KAT mismatch",
+      );
+
+      // Single-byte pad10*1 boundary (pad_pos=135 -> 0x86 for SHA3, 0x9F for SHAKE) + capacity untouched
+      state.fill(0); blk.fill(0);
+      for (let i = 136; i < 200; i++) state[i] = (i ^ 0x5a) & 0xff;
+      const capBefore = Array.from(state.subarray(136, 200));
+      assert.equal(lib.symbols.noble_sha3_sponge_absorb_pad(ptr(state), ptr(blk), 0n, 135n), 136n);
+      assert.equal(state[135], 0x86);
+      assert.deepEqual(Array.from(state.subarray(136, 200)), capBefore);
+      state.fill(0, 0, 136);
+      assert.equal(lib.symbols.noble_sha3_sponge_absorb_pad(ptr(state), ptr(blk), 1n, 135n), 136n);
+      assert.equal(state[135], 0x9f);
+      assert.deepEqual(Array.from(state.subarray(136, 200)), capBefore);
+
+      // Fail-closed -22 with zero memory mutation on invalid mode=2 and pad_pos=137
+      const snap = Array.from(state);
+      assert.equal(lib.symbols.noble_sha3_sponge_absorb_pad(ptr(state), ptr(blk), 2n, 0n), -22n);
+      assert.equal(lib.symbols.noble_sha3_sponge_absorb_pad(ptr(state), ptr(blk), 0n, 137n), -22n);
+      assert.deepEqual(Array.from(state), snap);
+    }
   } finally {
     lib.close();
   }
@@ -395,7 +646,7 @@ function runZen5ProtNoneFuzz(soPath, scratchDir) {
   assert.equal(run.status, 0, `zen5_prot_none_fuzz failed:\n${run.stdout}\n${run.stderr}`);
   const receipt = JSON.parse(run.stdout);
   assert.equal(receipt.passed, true);
-  assert.ok(receipt.total_live_calls >= 5000, `expected >= 5000 live calls, got ${receipt.total_live_calls}`);
+  assert.ok(receipt.total_live_calls >= 9500, `expected >= 9500 live calls, got ${receipt.total_live_calls}`);
   assert.equal(receipt.mismatches, 0);
   assert.equal(receipt.sigsegv, 0);
   assert.equal(receipt.callee_saved_clobbers, 0);
@@ -451,7 +702,7 @@ try {
   // Full 6-gate E2E run
   runParserNegativeControls();
   const { soPath, manifest, elf } = buildLibNobleCrypto(scratchDir);
-  assert.equal(manifest.kernel_count, 8);
+  assert.equal(manifest.kernel_count, 9);
   assert.equal(manifest.unverified_rx_bytes, 0);
   assert.equal(manifest.inter_symbol_padding_bytes, 0);
   assert.equal(manifest.trailing_padding_bytes, 0);
@@ -462,19 +713,22 @@ try {
   }
   const chachaSym = manifest.symbols.find((s) => s.name === "noble_chacha20_block");
   assert.equal(chachaSym.stack_bound_bytes, 1032, "noble_chacha20_block stack bound must equal proved 1032 B");
+  const sha3Sym = manifest.symbols.find((s) => s.name === "noble_sha3_sponge_absorb_pad");
+  assert.equal(sha3Sym.size_bytes, 907, "noble_sha3_sponge_absorb_pad size must equal 907 B");
+  assert.equal(sha3Sym.stack_bound_bytes, 248, "noble_sha3_sponge_absorb_pad stack bound must equal proved 248 B");
   console.log(
-    `[1/6] Built 8-kernel libnoble_crypto.so (${elf.length} B, text=${manifest.text_len_bytes} B, unverified_rx=0 B, max_stack=${manifest.max_stack_bound_bytes} B)`,
+    `[1/6] Built 9-kernel libnoble_crypto.so (${elf.length} B, text=${manifest.text_len_bytes} B, unverified_rx=0 B, max_stack=${manifest.max_stack_bound_bytes} B)`,
   );
 
   const verifyGate = await runVerifyPackageSoGate({ soPath, manifest, elf, scratchDir, witnessBin, signer });
-  console.log("[2/6] noble-witness-check verify-package-so POSITIVE PASS (0 unverified RX bytes, honest offline verdict):");
-  console.log(JSON.stringify(verifyGate.positive_verdict, null, 2));
+  console.log("[2/6] noble-witness-check verify-package-so POSITIVE PASS (detached offline + 9-symbol --symbol-receipts admitted=true, verified=true, live_replayed=false):");
+  console.log(JSON.stringify(verifyGate.multisymbol_admitted_verdict, null, 2));
   console.log(
-    `[3/6] Fail-closed negative controls PASS (1-bit PF_X tamper=${verifyGate.negative_controls.one_bit_pf_x_error_code}, .dynsym IFUNC auditor=rejected, witness_check_resigned_ifunc_rejected=${verifyGate.negative_controls.dynsym_ifunc_resigned_witness_check_rejected})`,
+    `[3/6] Fail-closed negative controls PASS (require_replayed=${verifyGate.negative_controls.require_replayed_error_code}, missing_receipt=${verifyGate.negative_controls.missing_symbol_receipt_error_code}, 1-bit_tamper=${verifyGate.negative_controls.one_bit_pf_x_error_code}/${verifyGate.negative_controls.resigned_symbol_slice_error_code}, bad_stack=${verifyGate.negative_controls.bad_nanoda_stack_error_code}, unverified_flag=${verifyGate.negative_controls.unverified_receipt_flag_error_code}, bad_trust=${verifyGate.negative_controls.wrong_trust_model_error_code}, ifunc=${verifyGate.negative_controls.dynsym_ifunc_resigned_witness_check_error_code})`,
   );
 
   runLiveKatSmoke(soPath);
-  console.log("[4/6] Live AMD Zen 5 dlopen KATs PASS (all 8 kernels matched RFC 8439 + FIPS 202/203/204 + FO + DSA gate)");
+  console.log("[4/6] Live AMD Zen 5 dlopen KATs PASS (all 9 kernels matched RFC 8439 + FIPS 202/203/204 + FO + DSA gate + SHA3 sponge absorb/pad)");
 
   const fuzzReceipt = runZen5ProtNoneFuzz(soPath, scratchDir);
   console.log(

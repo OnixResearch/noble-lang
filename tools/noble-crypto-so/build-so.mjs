@@ -8,7 +8,7 @@
  * zero-DT_NEEDED, zero-PT_INTERP, zero-W+X, PT_DYNAMIC-mapped-byte-equal ELF64
  * shared library (`libnoble_crypto.so`) plus `noble-crypto-manifest.json`.
  *
- * All 8 exported kernels are packed contiguously inside the single PF_R|PF_X
+ * All 9 exported kernels are packed contiguously inside the single PF_R|PF_X
  * PT_LOAD segment with ZERO inter-symbol padding and ZERO trailing padding:
  * every single executable byte is verbatim Lean-proved (0 unverified RX bytes).
  * Includes a minimal valid 3-entry section header table (NULL, .text, .shstrtab)
@@ -192,10 +192,63 @@ function blake3Domain(domain, parts) {
 }
 
 // ---------------------------------------------------------------------------
-// Lean 4.35 Verified Kernel Specifications (All 8 CNSA 2.0 + RFC 8439 Kernels)
+// Lean 4.35 Verified Kernel Specifications (All 9 CNSA 2.0 + RFC 8439 Kernels)
 // Exact static stack bounds are parsed directly from `swStaticStackBound <prog> [] = N := rfl`
 // in each Lean proof file — never hardcoded (closes audit-w11 P1-2).
 // ---------------------------------------------------------------------------
+const SHA3_SPONGE_ABSORB_PAD_NSSA = `@pre writable_const 0 200
+@pre writable_const 1 136
+fn sha3_sponge_absorb_pad_exec(buf.u8 %state, buf.u8 %blk, %mode: i64, %pad_pos: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c8 = const 8
+  %c17 = const 17
+  %c135 = const 135
+  %c136 = const 136
+  %dom_sha3 = const 0x06
+  %dom_shake = const 0x1f
+  %pad_end = const 0x80
+
+  %is_sha3 = i64.eq %mode, %c0
+  %is_shake = i64.eq %mode, %c1
+  %mode_ok = i64.or %is_sha3, %is_shake
+  %pos_ok = i64.ule %pad_pos, %c136
+  %ok = i64.and %mode_ok, %pos_ok
+
+  let mut %rc = -22
+  let mut %dom = 0x06
+  if %is_shake {
+    %dom = copy %dom_shake
+  } else {
+  }
+
+  if %ok {
+    for %i in 0..%c17 {
+      %off = i64.mul %i, %c8
+      %s_lane = buf.load.u64 %state, %off
+      %b_lane = buf.load.u64 %blk, %off
+      %x_lane = i64.xor %s_lane, %b_lane
+      buf.store.u64 %state, %off, %x_lane
+    }
+    %do_pad = i64.ult %pad_pos, %c136
+    if %do_pad {
+      %sb0 = buf.load.u8 %state, %pad_pos
+      %sb1 = i64.xor %sb0, %dom
+      buf.store.u8 %state, %pad_pos, %sb1
+
+      %eb0 = buf.load.u8 %state, %c135
+      %eb1 = i64.xor %eb0, %pad_end
+      buf.store.u8 %state, %c135, %eb1
+    } else {
+    }
+    %rc = copy %c136
+  } else {
+  }
+
+  ret %rc
+}
+`;
+
 export const KERNEL_SPECS = [
   {
     symbol: "noble_rfc8439_ct_verify",
@@ -252,6 +305,14 @@ export const KERNEL_SPECS = [
     leanPath: "verification/gpu-lower/proofs/NobleMlDsa87E2E.lean",
     defName: "mlDsa87VerifyGateChunks",
     progName: "mlDsa87VerifyGateProg",
+  },
+  {
+    symbol: "noble_sha3_sponge_absorb_pad",
+    nssaPath: "verification/gpu-lower/proofs/NobleSha3ShakeE2E.lean#sha3AbsorbPadProg",
+    nssaInline: SHA3_SPONGE_ABSORB_PAD_NSSA,
+    leanPath: "verification/gpu-lower/proofs/NobleSha3ShakeE2E.lean",
+    defName: "sha3AbsorbPadChunks",
+    progName: "sha3AbsorbPadProg",
   },
 ];
 
@@ -850,10 +911,11 @@ export function buildLibNobleCrypto(outDir, options = {}) {
 
   const kernels = specs.map((spec) => {
     const leanAbs = path.join(REPO_ROOT, spec.leanPath);
-    const nssaAbs = path.join(REPO_ROOT, spec.nssaPath);
     const bytes = extractLeanChunks(leanAbs, spec.defName);
     const stackBoundBytes = extractLeanStaticStackBound(leanAbs, spec.progName);
-    const nssaBytes = fs.readFileSync(nssaAbs);
+    const nssaBytes = spec.nssaInline != null
+      ? Buffer.from(spec.nssaInline, "utf8")
+      : fs.readFileSync(path.join(REPO_ROOT, spec.nssaPath));
     return {
       ...spec,
       stackBoundBytes,

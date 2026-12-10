@@ -2,8 +2,8 @@
  * zen5_prot_none_fuzz.c — Live AMD Zen 5 PROT_NONE Guard-Page, Poisoned-Stack,
  * and Callee-Saved Register ABI Fuzzing Harness for libnoble_crypto.so.
  *
- * Dynamically loads libnoble_crypto.so via dlopen and executes >= 5,600 live
- * randomized x86-64 System V AMD64 calls across all 8 Lean-proved kernels:
+ * Dynamically loads libnoble_crypto.so via dlopen and executes >= 9,500 live
+ * randomized x86-64 System V AMD64 calls across all 9 Lean-proved kernels:
  *   1. noble_rfc8439_ct_verify
  *   2. noble_chacha20_block
  *   3. noble_poly1305_mac
@@ -12,6 +12,7 @@
  *   6. noble_keccak_f1600
  *   7. noble_mlkem1024_fo_select_verify
  *   8. noble_mldsa87_verify_gate
+ *   9. noble_sha3_sponge_absorb_pad
  *
  * Security & ABI Checks per call:
  *   - Real mmap buffers bracketed by PROT_NONE guard pages on BOTH sides
@@ -594,7 +595,7 @@ int main(int argc, char **argv) {
         return 2;
     }
     const char *so_path = argv[1];
-    uint64_t rounds = 700; /* 8 kernels x >= 700 rounds -> >= 5,600 live calls */
+    uint64_t rounds = 800; /* 9 kernels x >= 800 rounds -> >= 10,000 live calls (>= 9,500 gate) */
     for (int i = 2; i < argc; i++) {
         if (strcmp(argv[i], "--rounds-per-kernel") == 0 && i + 1 < argc) {
             rounds = strtoull(argv[++i], NULL, 10);
@@ -620,13 +621,14 @@ int main(int argc, char **argv) {
     noble_kernel_fn fn_keccak     = must_sym(handle, "noble_keccak_f1600");
     noble_kernel_fn fn_kem_fo     = must_sym(handle, "noble_mlkem1024_fo_select_verify");
     noble_kernel_fn fn_dsa_gate   = must_sym(handle, "noble_mldsa87_verify_gate");
+    noble_kernel_fn fn_sha3_pad   = must_sym(handle, "noble_sha3_sponge_absorb_pad");
 
     GuardedRegion reg_a = guarded_alloc(4096);
     GuardedRegion reg_b = guarded_alloc(4096);
 
     uint64_t calls_ct = 0, calls_chacha = 0, calls_poly = 0;
     uint64_t calls_kem_ntt = 0, calls_dsa_ntt = 0, calls_keccak = 0;
-    uint64_t calls_kem_fo = 0, calls_dsa_gate = 0;
+    uint64_t calls_kem_fo = 0, calls_dsa_gate = 0, calls_sha3_pad = 0;
     uint64_t neg_controls_passed = 0;
 
     /* ---------------------------------------------------------------------
@@ -1012,11 +1014,115 @@ int main(int argc, char **argv) {
         }
     }
 
+    /* ---------------------------------------------------------------------
+     * Kernel 9: noble_sha3_sponge_absorb_pad (FIPS 202 SHA3-256 / SHAKE256
+     *           rate-absorb XOR + domain-separation pad10*1, capacity
+     *           invariance [136..200), single-byte 135 boundary 0x86/0x9F,
+     *           multi-block Keccak composition, and fail-closed -22 controls)
+     * --------------------------------------------------------------------- */
+    for (uint64_t r = 0; r < rounds; r++) {
+        int edge = (int)(r & 1);
+        uint8_t *state = guarded_place(&reg_a, NOBLE_SHA3_SPONGE_STATE_BYTES, edge);
+        uint8_t *blk   = guarded_place(&reg_b, NOBLE_SHA3_SPONGE_BLK_BYTES, 1 - edge);
+        rng_fill(state, NOBLE_SHA3_SPONGE_STATE_BYTES);
+        rng_fill(blk, NOBLE_SHA3_SPONGE_BLK_BYTES);
+        uint8_t saved_state[NOBLE_SHA3_SPONGE_STATE_BYTES];
+        uint8_t saved_blk[NOBLE_SHA3_SPONGE_BLK_BYTES];
+        memcpy(saved_state, state, NOBLE_SHA3_SPONGE_STATE_BYTES);
+        memcpy(saved_blk, blk, NOBLE_SHA3_SPONGE_BLK_BYTES);
+
+        if ((r % 5) == 4) {
+            /* Fail-closed negative controls: invalid mode or unsigned pad_pos > 136 */
+            int64_t bad_mode = (r % 10 == 4) ? ((r % 20 == 4) ? 2 : -1) : (int64_t)(r & 1);
+            int64_t bad_pos  = (r % 10 == 4) ? (int64_t)(rng_u64() % 137) : ((r % 20 == 9) ? 137 : -1);
+            int64_t rc = invoke_checked(fn_sha3_pad, state, blk, bad_mode, bad_pos, &calls_sha3_pad);
+            if (rc != NOBLE_CRYPTO_ERR_INVALID_ARG ||
+                memcmp(state, saved_state, NOBLE_SHA3_SPONGE_STATE_BYTES) != 0 ||
+                memcmp(blk, saved_blk, NOBLE_SHA3_SPONGE_BLK_BYTES) != 0) {
+                g_mismatches++;
+            } else {
+                neg_controls_passed++;
+            }
+        } else {
+            int64_t mode = (int64_t)(r & 1); /* 0 = SHA3-256 (0x06), 1 = SHAKE256 (0x1F) */
+            int64_t pad_pos;
+            if ((r % 16) == 0) pad_pos = 0;
+            else if ((r % 16) == 1) pad_pos = 135; /* single-byte pad boundary: 0x86 vs 0x9F */
+            else if ((r % 16) == 2) pad_pos = 136; /* full rate block: no pad10*1 */
+            else pad_pos = (int64_t)(rng_u64() % 137);
+
+            uint8_t exp_state[NOBLE_SHA3_SPONGE_STATE_BYTES];
+            memcpy(exp_state, saved_state, NOBLE_SHA3_SPONGE_STATE_BYTES);
+            for (size_t i = 0; i < 136; i++) exp_state[i] ^= saved_blk[i];
+            if (pad_pos < 136) {
+                exp_state[pad_pos] ^= (mode == 0) ? 0x06u : 0x1Fu;
+                exp_state[135] ^= 0x80u;
+            }
+
+            int64_t rc = invoke_checked(fn_sha3_pad, state, blk, mode, pad_pos, &calls_sha3_pad);
+            if (rc != NOBLE_SHA3_SPONGE_RATE_BYTES ||
+                memcmp(state, exp_state, NOBLE_SHA3_SPONGE_STATE_BYTES) != 0 ||
+                memcmp(state + 136, saved_state + 136, 64) != 0 ||
+                memcmp(blk, saved_blk, NOBLE_SHA3_SPONGE_BLK_BYTES) != 0) {
+                g_mismatches++;
+            }
+        }
+        if (!guarded_check_canaries(&reg_a, state, NOBLE_SHA3_SPONGE_STATE_BYTES) ||
+            !guarded_check_canaries(&reg_b, blk, NOBLE_SHA3_SPONGE_BLK_BYTES)) {
+            g_canary_violations++;
+        }
+
+        /* Every 10th round: full multi-block SHA3-256 / SHAKE256 composition with noble_keccak_f1600 */
+        if ((r % 10) == 0) {
+            int64_t mode = (int64_t)((r / 10) & 1);
+            size_t msg_len = (r == 0) ? 0 : ((r == 10) ? 135 : ((r == 20) ? 136 : (size_t)(rng_u64() % 300)));
+            uint8_t msg[300];
+            rng_fill(msg, msg_len);
+
+            uint8_t st_buf[200];
+            memset(st_buf, 0, sizeof(st_buf));
+            size_t pos = 0;
+            while (msg_len - pos >= 136) {
+                uint8_t *s_ptr = guarded_place(&reg_a, NOBLE_SHA3_SPONGE_STATE_BYTES, 0);
+                uint8_t *b_ptr = guarded_place(&reg_b, NOBLE_SHA3_SPONGE_BLK_BYTES, 1);
+                memcpy(s_ptr, st_buf, 200);
+                memcpy(b_ptr, msg + pos, 136);
+                if (invoke_checked(fn_sha3_pad, s_ptr, b_ptr, mode, 136, &calls_sha3_pad) != 136) g_mismatches++;
+                memcpy(st_buf, s_ptr, 200);
+                uint8_t *kctx = guarded_place(&reg_a, NOBLE_KECCAK_F1600_CTX_BYTES, 1);
+                uint8_t *kio  = guarded_place(&reg_b, NOBLE_KECCAK_F1600_IO_BYTES, 0);
+                memset(kctx, 0, NOBLE_KECCAK_F1600_CTX_BYTES);
+                memset(kio, 0, NOBLE_KECCAK_F1600_IO_BYTES);
+                memcpy(kio, st_buf, 200);
+                if (invoke_checked(fn_keccak, kctx, kio, NOBLE_KECCAK_OP_PERMUTE, 200, &calls_keccak) != 200) g_mismatches++;
+                memcpy(st_buf, kio + 1024, 200);
+                pos += 136;
+            }
+            size_t rem = msg_len - pos;
+            uint8_t *s_ptr = guarded_place(&reg_a, NOBLE_SHA3_SPONGE_STATE_BYTES, 1);
+            uint8_t *b_ptr = guarded_place(&reg_b, NOBLE_SHA3_SPONGE_BLK_BYTES, 0);
+            memcpy(s_ptr, st_buf, 200);
+            memset(b_ptr, 0, 136);
+            if (rem > 0) memcpy(b_ptr, msg + pos, rem);
+            if (invoke_checked(fn_sha3_pad, s_ptr, b_ptr, mode, (int64_t)rem, &calls_sha3_pad) != 136) g_mismatches++;
+            memcpy(st_buf, s_ptr, 200);
+            uint8_t *kctx = guarded_place(&reg_a, NOBLE_KECCAK_F1600_CTX_BYTES, 0);
+            uint8_t *kio  = guarded_place(&reg_b, NOBLE_KECCAK_F1600_IO_BYTES, 1);
+            memset(kctx, 0, NOBLE_KECCAK_F1600_CTX_BYTES);
+            memset(kio, 0, NOBLE_KECCAK_F1600_IO_BYTES);
+            memcpy(kio, st_buf, 200);
+            if (invoke_checked(fn_keccak, kctx, kio, NOBLE_KECCAK_OP_PERMUTE, 200, &calls_keccak) != 200) g_mismatches++;
+            uint8_t exp_digest[32];
+            ref_keccak_sponge(msg, msg_len, 136, (mode == 0) ? 0x06u : 0x1Fu, exp_digest, 32);
+            if (memcmp(kio + 1024, exp_digest, 32) != 0) g_mismatches++;
+        }
+    }
+
     guarded_free(&reg_a);
     guarded_free(&reg_b);
     dlclose(handle);
 
-    int passed = (g_total_calls >= 5000 && g_mismatches == 0 && g_sigsegv_count == 0 &&
+    int passed = (g_total_calls >= 9500 && g_mismatches == 0 && g_sigsegv_count == 0 &&
                   g_callee_clobbers == 0 && g_canary_violations == 0 && neg_controls_passed > 0);
 
     printf(
@@ -1042,7 +1148,8 @@ int main(int argc, char **argv) {
         "    \"noble_mldsa87_ntt\": %" PRIu64 ",\n"
         "    \"noble_keccak_f1600\": %" PRIu64 ",\n"
         "    \"noble_mlkem1024_fo_select_verify\": %" PRIu64 ",\n"
-        "    \"noble_mldsa87_verify_gate\": %" PRIu64 "\n"
+        "    \"noble_mldsa87_verify_gate\": %" PRIu64 ",\n"
+        "    \"noble_sha3_sponge_absorb_pad\": %" PRIu64 "\n"
         "  }\n"
         "}\n",
         passed ? "true" : "false",
@@ -1059,7 +1166,8 @@ int main(int argc, char **argv) {
         calls_dsa_ntt,
         calls_keccak,
         calls_kem_fo,
-        calls_dsa_gate
+        calls_dsa_gate,
+        calls_sha3_pad
     );
 
     return passed ? 0 : 1;

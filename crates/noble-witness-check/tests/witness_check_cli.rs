@@ -34,13 +34,17 @@ use noble_pcc_core::elf64_loader::{
     EV_CURRENT, PF_R, PF_W, PF_X,
 };
 use noble_witness_check::{
-    canonical_boundary_package_signing_message, compute_impl_cert_blake3, self_disclosure,
+    canonical_boundary_package_signing_message, canonical_symbol_receipt_bundle_signing_message,
+    compute_impl_cert_blake3, compute_symbol_receipt_bundle_blake3, self_disclosure,
     verify_lms_manifest_json, verify_option_b_export_standalone, verify_option_b_export_with_binding,
-    verify_package_so_bytes, verify_receipt_json, BoundaryPackageSigningInputs,
-    OptionBStandaloneRequest, ReceiptCheckOptions, UntrustedBoundaryPackageLmsEnvelope,
-    BOUNDARY_PACKAGE_LMS_ENVELOPE_SCHEMA, BOUNDARY_PACKAGE_SCHEMA,
-    OFFLINE_FORMAT_VALIDATED_STATUS, OFFLINE_STRUCTURAL_MODE, SELF_DISCLOSURE_SCHEMA,
-    TRIPLE_KERNEL_ADMITTED_STATUS, UNVERIFIED_BUILD_ARTIFACT_STATUS,
+    verify_package_so_bytes, verify_package_so_with_receipts, verify_receipt_json,
+    BoundaryPackageSigningInputs, OptionBStandaloneRequest, ReceiptCheckOptions,
+    SymbolReceiptBundleSigningInputs, SymbolReceiptDigestInput,
+    UntrustedBoundaryPackageLmsEnvelope, BOUNDARY_PACKAGE_LMS_ENVELOPE_SCHEMA,
+    BOUNDARY_PACKAGE_SCHEMA, OFFLINE_FORMAT_VALIDATED_STATUS, OFFLINE_STRUCTURAL_MODE,
+    OFFLINE_SYMBOL_RECEIPTS_MODE, SELF_DISCLOSURE_SCHEMA, SYMBOL_RECEIPTS_ADMITTED_STATUS,
+    SYMBOL_RECEIPT_BUNDLE_SCHEMA, TRIPLE_KERNEL_ADMITTED_STATUS,
+    UNVERIFIED_BUILD_ARTIFACT_STATUS,
 };
 
 const LMS_D_PBLC: [u8; 2] = [0x80, 0x80];
@@ -1709,6 +1713,353 @@ fn p1_3_multisymbol_so_dynsym_ifunc_bounds_and_gap_controls() {
     let env_wide_gap = serde_json::to_string(&sign_boundary_lms_envelope(&signer, 10, &wide_gap_so, &wide_gap_text, rcpt, claim, cert)).expect("json");
     assert_eq!(
         verify_package_so_bytes(&wide_gap_so, &env_wide_gap, &pubkey, None).expect_err(">63 B padding gap in PF_X").code,
+        "E_WITNESS_UNVERIFIED_EXEC_BYTES"
+    );
+}
+
+fn hex_to_arr32(hex: &str) -> [u8; 32] {
+    assert_eq!(hex.len(), 64);
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        out[i] = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).expect("hex byte");
+    }
+    out
+}
+
+fn build_signed_symbol_receipt_bundle(
+    signer: &TestLmsSigner,
+    leaf_q: u32,
+    env: &UntrustedBoundaryPackageLmsEnvelope,
+    so_bytes: &[u8],
+    entries: Vec<serde_json::Value>,
+) -> serde_json::Value {
+    let so_hex = encode_hex(blake3::hash(so_bytes).as_bytes());
+    let digest_inputs: Vec<SymbolReceiptDigestInput<'_>> = entries
+        .iter()
+        .map(|e| SymbolReceiptDigestInput {
+            symbol_name: e["symbol_name"].as_str().expect("symbol_name"),
+            spec_id: e["spec_id"].as_str().expect("spec_id"),
+            abi_id: e["abi_id"].as_str().expect("abi_id"),
+            artifact_blake3: e["artifact_blake3"].as_str().expect("artifact_blake3"),
+            stmt_blake3: e["stmt_blake3"].as_str().expect("stmt_blake3"),
+            claim_id: e["claim_id"].as_str().expect("claim_id"),
+            independent_kernel_verified: e["independent_kernel_verified"].as_bool().expect("ind_ok"),
+            release_receipt_blake3: e["release_receipt_blake3"].as_str().expect("rcpt_b3"),
+        })
+        .collect();
+    let bundle_b3_hex = compute_symbol_receipt_bundle_blake3(
+        SYMBOL_RECEIPT_BUNDLE_SCHEMA,
+        &env.spec_id,
+        &env.contract_id,
+        &env.abi_id,
+        &so_hex,
+        &digest_inputs,
+    );
+    let sign_inputs = SymbolReceiptBundleSigningInputs {
+        spec_id: hex_to_arr32(&env.spec_id),
+        contract_id: hex_to_arr32(&env.contract_id),
+        abi_id: hex_to_arr32(&env.abi_id),
+        so_blake3: *blake3::hash(so_bytes).as_bytes(),
+        bundle_blake3: hex_to_arr32(&bundle_b3_hex),
+        symbol_count: entries.len() as u64,
+    };
+    let sig = signer.sign(
+        leaf_q,
+        [u8::try_from(leaf_q & 0xff).expect("u8"); 32],
+        &canonical_symbol_receipt_bundle_signing_message(&sign_inputs),
+    );
+    serde_json::json!({
+        "schema": SYMBOL_RECEIPT_BUNDLE_SCHEMA,
+        "spec_id": env.spec_id,
+        "contract_id": env.contract_id,
+        "abi_id": env.abi_id,
+        "so_blake3": so_hex,
+        "bundle_blake3": bundle_b3_hex,
+        "signature_kind": LMS_DOSSIER_APPROVAL_SIGNATURE_KIND,
+        "lms_signature_hex": sig.to_hex(),
+        "symbols": entries,
+    })
+}
+
+fn make_symbol_receipt_entry(
+    name: &str,
+    code: &[u8],
+    abi_hex: &str,
+    signer_for_per_sym: Option<(&TestLmsSigner, u32)>,
+) -> serde_json::Value {
+    let art_b3 = *blake3::hash(code).as_bytes();
+    let claim_b3 = *blake3::hash(format!("claim:{name}").as_bytes()).as_bytes();
+    let closure = *blake3::hash(format!("closure:{name}").as_bytes()).as_bytes();
+    let rcpt = build_valid_v2_receipt_json("store_world", art_b3, claim_b3, closure, closure);
+    let rcpt_b3_hex = rcpt["receipt_blake3"].as_str().expect("rcpt_blake3").to_string();
+    let per_sym_sig = signer_for_per_sym.map(|(s, q)| {
+        let msg = canonical_receipt_signing_message(&hex_to_arr32(&rcpt_b3_hex), &art_b3, &claim_b3);
+        s.sign(q, [0x77u8; 32], &msg).to_hex()
+    });
+    serde_json::json!({
+        "symbol_name": name,
+        "spec_id": encode_hex(blake3::hash(format!("spec:{name}").as_bytes()).as_bytes()),
+        "abi_id": abi_hex,
+        "artifact_blake3": encode_hex(&art_b3),
+        "stmt_blake3": encode_hex(blake3::hash(format!("stmt:{name}").as_bytes()).as_bytes()),
+        "claim_id": encode_hex(&claim_b3),
+        "independent_kernel_verified": true,
+        "release_receipt_blake3": rcpt_b3_hex,
+        "release_receipt": rcpt,
+        "lms_receipt_signature_hex": per_sym_sig,
+    })
+}
+
+#[test]
+fn multisymbol_so_symbol_receipts_positive_and_fail_closed_controls() {
+    let signer = TestLmsSigner::from_seed([0xa1u8; 16], *blake3::hash(b"multisym-kp").as_bytes());
+    let wrong_signer = TestLmsSigner::from_seed([0xa2u8; 16], *blake3::hash(b"multisym-wrong-kp").as_bytes());
+    let pubkey = signer.public_key();
+    let pk_hex = pubkey.to_hex();
+    let claim = *blake3::hash(b"multisym-claim").as_bytes();
+    let rcpt_root = *blake3::hash(b"multisym-rcpt").as_bytes();
+    let cert_root = *blake3::hash(b"multisym-cert").as_bytes();
+
+    let code_a: &[u8] = &[0x48, 0x31, 0xC0, 0xC3];
+    let code_b: &[u8] = &[0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3];
+    let code_c: &[u8] = &[0x48, 0x89, 0xF8, 0x48, 0x01, 0xF0, 0xC3];
+
+    let (so_bytes, text_bytes) = build_multisymbol_so(
+        &[("fn_alpha", code_a, 0x12, None), ("fn_beta", code_b, 0x12, None), ("fn_gamma", code_c, 0x12, None)],
+        &[],
+    );
+    let env = sign_boundary_lms_envelope(&signer, 0, &so_bytes, &text_bytes, rcpt_root, claim, cert_root);
+    let env_json = serde_json::to_string_pretty(&env).expect("env json");
+
+    let e_a = make_symbol_receipt_entry("fn_alpha", code_a, &env.abi_id, Some((&signer, 1)));
+    let e_b = make_symbol_receipt_entry("fn_beta", code_b, &env.abi_id, None);
+    let e_c = make_symbol_receipt_entry("fn_gamma", code_c, &env.abi_id, None);
+    let bundle = build_signed_symbol_receipt_bundle(&signer, 2, &env, &so_bytes, vec![e_a.clone(), e_b.clone(), e_c.clone()]);
+    let bundle_json = serde_json::to_string_pretty(&bundle).expect("bundle json");
+
+    // 1. Positive control (library + CLI): all 3 exported symbols matched -> admitted=true, verified=true, live_replayed=false
+    let w = verify_package_so_with_receipts(&so_bytes, &env_json, &pubkey, None, Some(&bundle_json), false)
+        .expect("valid multi-symbol receipts");
+    assert_eq!(w.status(), SYMBOL_RECEIPTS_ADMITTED_STATUS);
+    assert!(w.admitted());
+    assert!(w.verified());
+    assert!(!w.live_replayed());
+    assert_eq!(w.unverified_text_bytes(), 0);
+    let summary = w.symbol_receipts().expect("symbol_receipts summary present");
+    assert_eq!(summary.exported_symbol_count(), 3);
+    assert_eq!(summary.verified_symbol_count(), 3);
+    assert!(summary.all_exported_symbols_bound());
+    assert!(summary.symbols()[0].per_symbol_lms_authenticated());
+
+    let dir = TempDir::new("multisym-rcpts");
+    let so_path = dir.write("libmulti.so", &so_bytes);
+    let env_path = dir.write("env.json", env_json.as_bytes());
+    let rcpts_path = dir.write("symbol-receipts.json", bundle_json.as_bytes());
+    let cli_ok = run_cli(&[
+        "verify-package-so",
+        "--so", so_path.to_str().expect("utf8"),
+        "--manifest", env_path.to_str().expect("utf8"),
+        "--lms-pubkey-hex", &pk_hex,
+        "--symbol-receipts", rcpts_path.to_str().expect("utf8"),
+    ]);
+    assert_eq!(cli_ok.status.code(), Some(0), "CLI failed: {}", String::from_utf8_lossy(&cli_ok.stdout));
+    let j = parse_stdout_json(&cli_ok);
+    assert_eq!(j["status"], SYMBOL_RECEIPTS_ADMITTED_STATUS);
+    assert_eq!(j["admitted"], true);
+    assert_eq!(j["verified"], true);
+    assert_eq!(j["verification_mode"], OFFLINE_SYMBOL_RECEIPTS_MODE);
+    assert_eq!(j["live_replayed"], false);
+    assert_eq!(j["independent_kernel_verified"], false);
+    assert_eq!(j["unverified_text_bytes"], 0);
+    assert_eq!(j["symbol_receipts"]["verified_symbol_count"], 3);
+    assert_eq!(j["symbol_receipts"]["all_exported_symbols_bound"], true);
+    assert_eq!(j["symbol_receipts"]["nanoda_stack_size_bytes"], 8_388_608);
+
+    // 2. Without --symbol-receipts, detached envelope stays honestly admitted=false, verified=false
+    let cli_detached = run_cli(&[
+        "verify-package-so",
+        "--so", so_path.to_str().expect("utf8"),
+        "--manifest", env_path.to_str().expect("utf8"),
+        "--lms-pubkey-hex", &pk_hex,
+    ]);
+    assert_eq!(cli_detached.status.code(), Some(0));
+    let jd = parse_stdout_json(&cli_detached);
+    assert_eq!(jd["status"], OFFLINE_FORMAT_VALIDATED_STATUS);
+    assert_eq!(jd["admitted"], false);
+    assert_eq!(jd["verified"], false);
+    assert!(jd.get("symbol_receipts").is_none());
+
+    // 3. --require-replayed MUST fail closed (verify-package-so never fabricates live_replayed=true)
+    let cli_replay = run_cli(&[
+        "verify-package-so",
+        "--so", so_path.to_str().expect("utf8"),
+        "--manifest", env_path.to_str().expect("utf8"),
+        "--lms-pubkey-hex", &pk_hex,
+        "--symbol-receipts", rcpts_path.to_str().expect("utf8"),
+        "--require-replayed",
+    ]);
+    assert_eq!(cli_replay.status.code(), Some(1));
+    assert_eq!(parse_stdout_json(&cli_replay)["error_code"], "E_WITNESS_LIVE_REPLAY_REQUIRED");
+
+    // 4a. Missing symbol receipt (only 2 of 3 symbols) -> E_WITNESS_SYMBOL_RECEIPT_MISSING
+    let missing_bundle = build_signed_symbol_receipt_bundle(&signer, 3, &env, &so_bytes, vec![e_a.clone(), e_b.clone()]);
+    assert_eq!(
+        verify_package_so_with_receipts(&so_bytes, &env_json, &pubkey, None, Some(&missing_bundle.to_string()), false)
+            .expect_err("missing symbol receipt")
+            .code,
+        "E_WITNESS_SYMBOL_RECEIPT_MISSING"
+    );
+
+    // 4b. Extra symbol receipt -> E_WITNESS_SYMBOL_RECEIPT_EXTRA; duplicate -> E_WITNESS_SYMBOL_RECEIPT_DUPLICATE
+    let extra_e = make_symbol_receipt_entry("fn_phantom", &[0xC3], &env.abi_id, None);
+    let extra_bundle = build_signed_symbol_receipt_bundle(&signer, 4, &env, &so_bytes, vec![e_a.clone(), e_b.clone(), e_c.clone(), extra_e]);
+    assert_eq!(
+        verify_package_so_with_receipts(&so_bytes, &env_json, &pubkey, None, Some(&extra_bundle.to_string()), false)
+            .expect_err("extra symbol receipt")
+            .code,
+        "E_WITNESS_SYMBOL_RECEIPT_EXTRA"
+    );
+    let dup_bundle = build_signed_symbol_receipt_bundle(&signer, 5, &env, &so_bytes, vec![e_a.clone(), e_a.clone(), e_b.clone(), e_c.clone()]);
+    assert_eq!(
+        verify_package_so_with_receipts(&so_bytes, &env_json, &pubkey, None, Some(&dup_bundle.to_string()), false)
+            .expect_err("duplicate symbol receipt")
+            .code,
+        "E_WITNESS_SYMBOL_RECEIPT_DUPLICATE"
+    );
+
+    // 5a. 1-bit tamper on symbol PF_X bytes (un-resigned) -> E_WITNESS_SO_DIGEST_MISMATCH
+    let mut tampered_so = so_bytes.clone();
+    tampered_so[0x1000 + code_a.len()] ^= 0x01; // flip 1 bit inside fn_beta
+    assert_eq!(
+        verify_package_so_with_receipts(&tampered_so, &env_json, &pubkey, None, Some(&bundle_json), false)
+            .expect_err("1-bit PF_X tamper")
+            .code,
+        "E_WITNESS_SO_DIGEST_MISMATCH"
+    );
+
+    // 5b. 1-bit tamper on symbol PF_X bytes EVEN IF outer envelope & bundle header are re-signed
+    //     -> E_WITNESS_SYMBOL_RECEIPT_MISMATCH (per-symbol PF_X slice BLAKE3 catches it!)
+    let mut tampered_text = text_bytes.clone();
+    tampered_text[code_a.len()] ^= 0x01;
+    let env_tampered = sign_boundary_lms_envelope(&signer, 6, &tampered_so, &tampered_text, rcpt_root, claim, cert_root);
+    let bundle_resigned_old_rcpt = build_signed_symbol_receipt_bundle(
+        &signer, 7, &env_tampered, &tampered_so, vec![e_a.clone(), e_b.clone(), e_c.clone()],
+    );
+    assert_eq!(
+        verify_package_so_with_receipts(
+            &tampered_so,
+            &serde_json::to_string(&env_tampered).expect("json"),
+            &pubkey,
+            None,
+            Some(&bundle_resigned_old_rcpt.to_string()),
+            false,
+        )
+        .expect_err("re-signed tampered symbol slice vs old ReleaseReceipt")
+        .code,
+        "E_WITNESS_SYMBOL_RECEIPT_MISMATCH"
+    );
+
+    // 6a. Receipt with nanoda_stack_size_bytes != 8_388_608 -> E_RELEASE_RECEIPT_STACK_LIMIT
+    let mut e_bad_stack = e_b.clone();
+    e_bad_stack["release_receipt"]["nanoda_stack_size_bytes"] = serde_json::json!(4_194_304);
+    let bad_stack_digest = compute_v2_receipt_digest(&e_bad_stack["release_receipt"]);
+    e_bad_stack["release_receipt"]["receipt_blake3"] = serde_json::json!(bad_stack_digest);
+    e_bad_stack["release_receipt_blake3"] = serde_json::json!(bad_stack_digest);
+    let bad_stack_bundle = build_signed_symbol_receipt_bundle(&signer, 8, &env, &so_bytes, vec![e_a.clone(), e_bad_stack, e_c.clone()]);
+    assert_eq!(
+        verify_package_so_with_receipts(&so_bytes, &env_json, &pubkey, None, Some(&bad_stack_bundle.to_string()), false)
+            .expect_err("nanoda stack != 8 MiB")
+            .code,
+        "E_RELEASE_RECEIPT_STACK_LIMIT"
+    );
+
+    // 6b. Receipt with independent_kernel_verified == false -> E_WITNESS_SYMBOL_RECEIPT_UNVERIFIED
+    let mut e_unver = e_b.clone();
+    e_unver["independent_kernel_verified"] = serde_json::json!(false);
+    let unver_bundle = build_signed_symbol_receipt_bundle(&signer, 9, &env, &so_bytes, vec![e_a.clone(), e_unver, e_c.clone()]);
+    assert_eq!(
+        verify_package_so_with_receipts(&so_bytes, &env_json, &pubkey, None, Some(&unver_bundle.to_string()), false)
+            .expect_err("independent_kernel_verified == false")
+            .code,
+        "E_WITNESS_SYMBOL_RECEIPT_UNVERIFIED"
+    );
+
+    // 6c. Receipt with wrong trust_model -> E_RELEASE_RECEIPT_TRUST_MODEL
+    let mut e_bad_trust = e_b.clone();
+    e_bad_trust["release_receipt"]["trust_model"] = serde_json::json!(LEGACY_DUAL_KERNEL_TRUST_MODEL);
+    let bad_trust_digest = compute_v2_receipt_digest(&e_bad_trust["release_receipt"]);
+    e_bad_trust["release_receipt"]["receipt_blake3"] = serde_json::json!(bad_trust_digest);
+    e_bad_trust["release_receipt_blake3"] = serde_json::json!(bad_trust_digest);
+    let bad_trust_bundle = build_signed_symbol_receipt_bundle(&signer, 10, &env, &so_bytes, vec![e_a.clone(), e_bad_trust, e_c.clone()]);
+    assert_eq!(
+        verify_package_so_with_receipts(&so_bytes, &env_json, &pubkey, None, Some(&bad_trust_bundle.to_string()), false)
+            .expect_err("wrong trust_model")
+            .code,
+        "E_RELEASE_RECEIPT_TRUST_MODEL"
+    );
+
+    // 6d. Receipt with forbidden sorryAx -> E_RELEASE_RECEIPT_FORBIDDEN_AXIOM
+    let mut e_sorry = e_b.clone();
+    e_sorry["release_receipt"]["axioms"] = serde_json::json!(["propext", "sorryAx"]);
+    let sorry_digest = compute_v2_receipt_digest(&e_sorry["release_receipt"]);
+    e_sorry["release_receipt"]["receipt_blake3"] = serde_json::json!(sorry_digest);
+    e_sorry["release_receipt_blake3"] = serde_json::json!(sorry_digest);
+    let sorry_bundle = build_signed_symbol_receipt_bundle(&signer, 11, &env, &so_bytes, vec![e_a.clone(), e_sorry, e_c.clone()]);
+    assert_eq!(
+        verify_package_so_with_receipts(&so_bytes, &env_json, &pubkey, None, Some(&sorry_bundle.to_string()), false)
+            .expect_err("sorryAx")
+            .code,
+        "E_RELEASE_RECEIPT_FORBIDDEN_AXIOM"
+    );
+
+    // 6e. Wrong LMS signer on receipt bundle -> E_LMS_ROOT_MISMATCH
+    let wrong_sig_bundle = build_signed_symbol_receipt_bundle(&wrong_signer, 12, &env, &so_bytes, vec![e_a.clone(), e_b.clone(), e_c.clone()]);
+    assert_eq!(
+        verify_package_so_with_receipts(&so_bytes, &env_json, &pubkey, None, Some(&wrong_sig_bundle.to_string()), false)
+            .expect_err("wrong LMS signer on bundle")
+            .code,
+        "E_LMS_ROOT_MISMATCH"
+    );
+
+    // 7. STT_GNU_IFUNC in .dynsym -> E_WITNESS_ELF_IFUNC_FORBIDDEN
+    let (ifunc_so, ifunc_text) = build_multisymbol_so(
+        &[("fn_alpha", code_a, 0x12, None), ("fn_beta", code_b, 0x1A, None)],
+        &[],
+    );
+    let env_ifunc = sign_boundary_lms_envelope(&signer, 13, &ifunc_so, &ifunc_text, rcpt_root, claim, cert_root);
+    let ifunc_bundle = build_signed_symbol_receipt_bundle(&signer, 14, &env_ifunc, &ifunc_so, vec![e_a.clone(), e_b.clone()]);
+    assert_eq!(
+        verify_package_so_with_receipts(
+            &ifunc_so,
+            &serde_json::to_string(&env_ifunc).expect("json"),
+            &pubkey,
+            None,
+            Some(&ifunc_bundle.to_string()),
+            false,
+        )
+        .expect_err("IFUNC with symbol receipts")
+        .code,
+        "E_WITNESS_ELF_IFUNC_FORBIDDEN"
+    );
+
+    // 8. Extra unverified RX bytes (non-padding 0xC3 in gap) -> E_WITNESS_UNVERIFIED_EXEC_BYTES
+    let (gap_so, gap_text) = build_multisymbol_so(
+        &[("fn_alpha", code_a, 0x12, None), ("fn_beta", code_b, 0x12, None)],
+        &[0xCC, 0xC3],
+    );
+    let env_gap = sign_boundary_lms_envelope(&signer, 15, &gap_so, &gap_text, rcpt_root, claim, cert_root);
+    let gap_bundle = build_signed_symbol_receipt_bundle(&signer, 16, &env_gap, &gap_so, vec![e_a, e_b]);
+    assert_eq!(
+        verify_package_so_with_receipts(
+            &gap_so,
+            &serde_json::to_string(&env_gap).expect("json"),
+            &pubkey,
+            None,
+            Some(&gap_bundle.to_string()),
+            false,
+        )
+        .expect_err("unverified RX gap with symbol receipts")
+        .code,
         "E_WITNESS_UNVERIFIED_EXEC_BYTES"
     );
 }
