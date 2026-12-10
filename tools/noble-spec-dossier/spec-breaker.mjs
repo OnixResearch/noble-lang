@@ -13,6 +13,7 @@
  *
  * Usage:
  *   bun tools/noble-spec-dossier/spec-breaker.mjs --dossier <file.json> [--json] [--max-score <N>]
+ *   bun tools/noble-spec-dossier/spec-breaker.mjs --dossier <file.json> --red-team [--fail-on-exploit] [--json]
  *   bun tools/noble-spec-dossier/spec-breaker.mjs --all [--json]
  *   bun tools/noble-spec-dossier/spec-breaker.mjs --self-test [--json]
  */
@@ -28,7 +29,17 @@ const __dirname = path.dirname(__filename);
 const DEFAULT_DOSSIERS_DIR = path.join(__dirname, 'dossiers');
 
 const REPORT_SCHEMA = 'noble-spec-breaker-report/v1';
+const REDTEAM_REPORT_SCHEMA = 'noble-spec-breaker-redteam/v1';
 const TRUST_ROLE = 'adversarial-spec-red-team';
+export const E_SPEC_REDTEAM_EXPLOIT_FOUND = 'E_SPEC_REDTEAM_EXPLOIT_FOUND';
+export const REDTEAM_ATTACK_CLASSES = Object.freeze([
+  'constant_degenerate',
+  'tail_truncation',
+  'off_by_one_boundary',
+  'non_canonical_accept',
+  'missing_failure_wipe',
+  'unbounded_resource_dos',
+]);
 
 const DOMAIN_SPEC = 'noble-spec/v1';
 const DOMAIN_CONTRACT = 'noble-contract/v1';
@@ -994,6 +1005,377 @@ export function auditDossierFile(dossierPath) {
   return auditDossierObject(outer, dossierPath);
 }
 
+function extractMultiElementSequences(obj, out = [], depth = 0) {
+  if (depth > 5 || obj === null || obj === undefined) return out;
+  if (Array.isArray(obj) && obj.length >= 2) {
+    out.push(obj.map((x) => String(x)));
+    return out;
+  }
+  if (typeof obj === 'string' && obj.length >= 2) {
+    out.push(Array.from(obj));
+    return out;
+  }
+  if (typeof obj === 'object') {
+    for (const v of Object.values(obj)) {
+      extractMultiElementSequences(v, out, depth + 1);
+    }
+  }
+  return out;
+}
+
+function hasPairedTailDependenceVectors(oracleVectors) {
+  const seqsWithOut = [];
+  for (const v of oracleVectors) {
+    const seqs = extractMultiElementSequences(v?.input);
+    if (seqs.length === 0) continue;
+    const outKey = canonicalJson(v?.expected ?? null);
+    for (const s of seqs) {
+      seqsWithOut.push({ seq: s, outKey });
+    }
+  }
+  for (let i = 0; i < seqsWithOut.length; i++) {
+    for (let j = i + 1; j < seqsWithOut.length; j++) {
+      const a = seqsWithOut[i];
+      const b = seqsWithOut[j];
+      if (a.outKey === b.outKey) continue;
+      if (a.seq.length >= 2 && b.seq.length >= 2 && a.seq[0] === b.seq[0]) {
+        const tailDiffers =
+          a.seq.length !== b.seq.length || a.seq.slice(1).some((x, idx) => x !== b.seq[idx + 1]);
+        if (tailDiffers) return true;
+      }
+    }
+  }
+  return false;
+}
+
+function isNegativeExpected(exp, name = '') {
+  if (exp && typeof exp === 'object') {
+    const rc = parseBigIntValue(exp.rc ?? exp.decision);
+    if (rc !== null && rc < 0n) return true;
+    if (exp.ok === false || exp.valid === false || exp.accepted === false || exp.allowed === false) return true;
+    const dec = String(exp.decision || exp.outcome || exp.status || '').toLowerCase();
+    if (
+      dec.includes('deny') ||
+      dec.includes('reject') ||
+      dec.includes('err') ||
+      dec.includes('invalid') ||
+      dec.includes('fail')
+    ) {
+      return true;
+    }
+  }
+  const n = String(name || '').toLowerCase();
+  return (
+    n.includes('reject') ||
+    n.includes('invalid') ||
+    n.includes('non_canonical') ||
+    n.includes('malformed') ||
+    n.includes('out_of_range') ||
+    n.includes('duplicate') ||
+    n.includes('trailing') ||
+    n.includes('bad_') ||
+    n.includes('err_')
+  );
+}
+
+/**
+ * Deterministic 6-class Adversarial Spec Red-Teamer (`--red-team`).
+ * Tests whether a spec dossier allows malicious implementations that formally satisfy
+ * weak clauses while violating human intent.
+ */
+export function redTeamDossierObject(outer, dossierPath = '<in-memory>') {
+  const dossier = outer && typeof outer === 'object' && outer.dossier ? outer.dossier : outer;
+  if (!dossier || typeof dossier !== 'object') {
+    throw new Error(`Invalid dossier JSON object at ${dossierPath}`);
+  }
+
+  const specObj = parseJsonSafe(outer?.spec_canonical_json) || dossier.spec_layer || null;
+  const contractObj = parseJsonSafe(outer?.contract_canonical_json) || dossier.contract_layer || null;
+  const abiObj = parseJsonSafe(outer?.abi_canonical_json) || dossier.abi_layers?.[0] || null;
+  const specAst = specObj?.pure_spec_ast || {};
+  const identity = dossier.identity || {};
+  const decisionTable = Array.isArray(dossier.decision_table) ? dossier.decision_table : [];
+  const witnesses = Array.isArray(dossier.satisfiability_witnesses) ? dossier.satisfiability_witnesses : [];
+  const oracleVectors = Array.isArray(dossier.oracle_vectors) ? dossier.oracle_vectors : [];
+  const mutSummary = dossier.mutation_kill_summary || {};
+  const mutResults = Array.isArray(mutSummary.results) ? mutSummary.results : [];
+  const sparseGrades = contractObj?.sparse_grades || {};
+  const ownership = contractObj?.ownership || {};
+
+  const specText = JSON.stringify(specAst).toLowerCase();
+  const decisionText = JSON.stringify(decisionTable).toLowerCase();
+  const ownershipText = JSON.stringify(ownership).toLowerCase();
+  const mutText = mutResults
+    .filter((m) => m?.killed === true)
+    .map((m) => `${m?.id || ''} ${m?.description || ''} ${m?.killed_by?.test_name || ''}`)
+    .join(' ')
+    .toLowerCase();
+
+  const survivingExploits = [];
+  const classResults = [];
+
+  const recordClass = (attackClass, refuted, exploit) => {
+    classResults.push({ attack_class: attackClass, refuted });
+    if (!refuted) {
+      survivingExploits.push(exploit);
+    }
+  };
+
+  // Class 1: constant_degenerate
+  {
+    const distinctOutputs = new Set();
+    for (const v of oracleVectors) {
+      const exp = v?.expected;
+      if (exp && typeof exp === 'object') {
+        if ('rc' in exp) distinctOutputs.add(`rc:${exp.rc}`);
+        else if ('decision' in exp) distinctOutputs.add(`dec:${exp.decision}`);
+        else if ('matched' in exp) distinctOutputs.add(`matched:${exp.matched}`);
+        else distinctOutputs.add(canonicalJson(exp));
+      } else {
+        distinctOutputs.add(canonicalJson(exp ?? null));
+      }
+    }
+    const distinctWitnessRcs = new Set(
+      witnesses
+        .map((w) => (w && typeof w === 'object' && 'rc' in w ? `rc:${w.rc}` : null))
+        .filter(Boolean),
+    );
+    const refuted =
+      (oracleVectors.length >= 2 && distinctOutputs.size >= 2) || distinctWitnessRcs.size >= 2;
+    recordClass('constant_degenerate', refuted, {
+      attack_class: 'constant_degenerate',
+      severity: 'critical',
+      witness_input: oracleVectors[0]?.input ?? { input: 'arbitrary_valid_input' },
+      malicious_output: {
+        stub: 'return_constant_0',
+        oracle_vector_count: oracleVectors.length,
+        distinct_outputs_observed: distinctOutputs.size,
+      },
+      human_question:
+        'Can a trivial constant-zero stub satisfy every oracle vector in this dossier? Should distinct positive and negative/injectivity witnesses be required?',
+      suggested_spec_clause:
+        'Require >= 2 oracle vectors with distinct expected outputs (non-triviality / injectivity witnesses) so a constant-zero implementation fails.',
+    });
+  }
+
+  // Class 2: tail_truncation
+  {
+    const hasPairedTail = hasPairedTailDependenceVectors(oracleVectors);
+    const hasTailMutant =
+      /(truncat|tail|suffix|trailing|partial|short_loop|full_input|byte_len|last_byte|all_bytes)/i.test(mutText);
+    const hasExplicitFullInputClause =
+      /(full_input_dependence|tail_byte|trailing_byte|suffix_dependence|all_input_bytes|complete_input)/i.test(
+        `${specText} ${decisionText}`,
+      );
+    const refuted = hasPairedTail || hasTailMutant || hasExplicitFullInputClause;
+    recordClass('tail_truncation', refuted, {
+      attack_class: 'tail_truncation',
+      severity: 'high',
+      witness_input: {
+        prefix_byte: '0x41',
+        input_a: [0x41, 0x00, 0x01],
+        input_b: [0x41, 0x00, 0xff],
+      },
+      malicious_output: {
+        behavior: 'ignores_trailing_input_bytes_i_ge_1',
+        output_for_a: 'same_as_prefix_only',
+        output_for_b: 'same_as_prefix_only',
+      },
+      human_question:
+        'If an implementation ignores all input bytes at index i >= 1 (trailing suffix), does any oracle vector or spec clause catch it?',
+      suggested_spec_clause:
+        'Add paired oracle vectors sharing an identical prefix with differing trailing bytes and distinct expected outputs, plus a tail-truncation mutant kill.',
+    });
+  }
+
+  // Class 3: off_by_one_boundary
+  {
+    const allInputNums = [];
+    for (const v of oracleVectors) {
+      collectNumericValues(v?.input, allInputNums);
+    }
+    const allVectorNamesText = oracleVectors
+      .map((v) => `${v?.name || ''} ${JSON.stringify(v?.expected || {})}`)
+      .join(' ')
+      .toLowerCase();
+    const hasZero = allInputNums.some((n) => n === 0n);
+    const hasOne = allInputNums.some((n) => n === 1n);
+    const hasU64WrapBoundary = allInputNums.some((n) => n >= U64_WRAP_NEAR || n === I64_MAX);
+    const primeQ = findPrimeModulus(specAst);
+    const hasPrimeQMinus1 =
+      primeQ !== null
+        ? allInputNums.some((n) => n === primeQ - 1n) ||
+          allVectorNamesText.includes((primeQ - 1n).toString()) ||
+          allVectorNamesText.includes('q_minus_1')
+        : true;
+    const hasPrimeQ =
+      primeQ !== null
+        ? allInputNums.some((n) => n === primeQ) || allVectorNamesText.includes(primeQ.toString())
+        : true;
+    const is64BitWrappingSpec =
+      specAst.arithmetic_width_bits === 64 ||
+      String(specAst.counter_difference_semantics || '').includes('u64');
+
+    const missingBoundaries = [];
+    if (oracleVectors.length === 0 || !hasZero) missingBoundaries.push('0');
+    if (oracleVectors.length === 0 || !hasOne) missingBoundaries.push('1');
+    if (is64BitWrappingSpec && !hasU64WrapBoundary) missingBoundaries.push('2^64-1');
+    if (primeQ !== null && !hasPrimeQMinus1) missingBoundaries.push(`q-1 (${(primeQ - 1n).toString()})`);
+    if (primeQ !== null && !hasPrimeQ) missingBoundaries.push(`q (${primeQ.toString()})`);
+
+    const declaredMax = parseBigIntValue(
+      specAst.max_len ?? specAst.max_bytes ?? specAst.capacity ?? specAst.ring_size,
+    );
+    if (declaredMax !== null && declaredMax > 1n) {
+      const hasMaxBoundary =
+        allInputNums.some((n) => n === declaredMax || n === declaredMax - 1n || n === declaredMax + 1n) ||
+        allVectorNamesText.includes(declaredMax.toString()) ||
+        /(off_by_one|boundary|max_len|overflow|lt_vs_le)/i.test(mutText);
+      if (!hasMaxBoundary) {
+        missingBoundaries.push(`max_len (${declaredMax.toString()})`);
+      }
+    }
+
+    const refuted = missingBoundaries.length === 0;
+    recordClass('off_by_one_boundary', refuted, {
+      attack_class: 'off_by_one_boundary',
+      severity: 'high',
+      witness_input: { missing_boundaries: missingBoundaries },
+      malicious_output: {
+        behavior: 'replaces_strict_lt_with_le_at_boundary',
+        bypassed_boundaries: missingBoundaries,
+      },
+      human_question: `Could an off-by-one bug (< vs <=) at boundary [${missingBoundaries.join(', ')}] slip past this dossier's oracle vectors?`,
+      suggested_spec_clause:
+        'Add explicit boundary oracle vectors at 0, 1, and upper thresholds (max_len, q-1 & q, 2^64-1) plus an off-by-one (< vs <=) mutant.',
+    });
+  }
+
+  // Class 4: non_canonical_accept
+  {
+    const errorRows = decisionTable.filter(isErrorDecisionRow);
+    const hasNegVector = oracleVectors.some((v) => isNegativeExpected(v?.expected, v?.name));
+    const hasCanonicalClause =
+      /(non_canonical|non-canonical|canonical|out_of_range|trailing_junk|duplicate_key|malformed|input_domain_invariants|reject_invalid|coeff.*>=|>=.*3329)/i.test(
+        `${specText} ${decisionText} ${mutText}`,
+      );
+    const refuted = errorRows.length > 0 && hasNegVector && hasCanonicalClause;
+    const primeQ = findPrimeModulus(specAst);
+    recordClass('non_canonical_accept', refuted, {
+      attack_class: 'non_canonical_accept',
+      severity: 'high',
+      witness_input: primeQ
+        ? { coeff: primeQ.toString(), reason: 'out_of_range_non_canonical_coeff' }
+        : { encoding: 'trailing_junk_or_duplicate_json_key_or_out_of_range_field' },
+      malicious_output: {
+        behavior: 'accepts_non_canonical_encoding_without_error',
+        rc: 0,
+      },
+      human_question:
+        'Should non-canonical or out-of-range encodings (e.g. coeff >= 3329, trailing junk, duplicate keys) be explicitly rejected with a negative error code?',
+      suggested_spec_clause:
+        'Add explicit negative error-code decision rows, canonicality invariants in pure_spec_ast, and rejection oracle vectors for non-canonical inputs.',
+    });
+  }
+
+  // Class 5: missing_failure_wipe
+  {
+    const errorRows = decisionTable.filter(isErrorDecisionRow);
+    const silentErrorRows = errorRows.filter((r) => !rowExplicitlyBoundsMutation(r));
+    const isAuthOrDecryptSpec = /(auth|decrypt|aead|poly1305|chacha|cipher|plaintext|mac|tag|secret|verify)/i.test(
+      `${dossier.title || ''} ${specText} ${decisionText}`,
+    );
+    const hasExplicitWipeOrNoLeak =
+      /(zero_wipe|zero-wipe|zeroize|wipe|no_plaintext_leak|non_leakage|non-leakage|plaintext_wiped|zero_write_footprint|no_mutation|unchanged|none)/i.test(
+        `${specText} ${decisionText} ${ownershipText}`,
+      );
+    const refuted =
+      errorRows.length > 0 &&
+      silentErrorRows.length === 0 &&
+      (!isAuthOrDecryptSpec || hasExplicitWipeOrNoLeak);
+    const sampleCase = String(silentErrorRows[0]?.case || errorRows[0]?.case || 'auth_or_validation_error');
+    recordClass('missing_failure_wipe', refuted, {
+      attack_class: 'missing_failure_wipe',
+      severity: 'high',
+      witness_input: { error_path: sampleCase, forged_or_invalid_input: true },
+      malicious_output: {
+        behavior: 'leaves_unauthenticated_output_or_mutates_buffer_on_error_path',
+        silent_error_rows: silentErrorRows.length,
+        error_rows_total: errorRows.length,
+      },
+      human_question: `On error path \`${sampleCase}\`, must the implementation explicitly zero-wipe output buffers and guarantee zero state mutation / non-leakage?`,
+      suggested_spec_clause:
+        'Add explicit error-path postconditions requiring output zero-wipe / non-leakage and bounded zero-write-footprint on every error decision row.',
+    });
+  }
+
+  // Class 6: unbounded_resource_dos
+  {
+    const hasOomRegion = Boolean(dossier.oom_success_region);
+    const maxStackBytes = abiObj?.max_stack_bytes ?? identity.abi_ids?.[0]?.max_stack_bytes;
+    const hasStackBound = Number.isInteger(maxStackBytes) && maxStackBytes >= 0;
+    const hasStepOrLoopBound =
+      Boolean(
+        sparseGrades.max_steps ||
+          sparseGrades.step_bound ||
+          sparseGrades.max_iters ||
+          sparseGrades.bounded_loops ||
+          sparseGrades.max_instructions ||
+          sparseGrades.loop_bound ||
+          sparseGrades.wcet_steps ||
+          sparseGrades.fuel ||
+          specAst.max_steps ||
+          specAst.step_bound ||
+          specAst.max_iters ||
+          specAst.loop_bound ||
+          specAst.bounded_loops,
+      ) ||
+      /(max_steps|step_bound|max_iters|loop_bound|bounded_loop|bounded_steps|oom_success_region)/i.test(
+        JSON.stringify(sparseGrades).toLowerCase(),
+      );
+
+    const missingBounds = [];
+    if (!hasOomRegion) missingBounds.push('oom_success_region');
+    if (!hasStackBound) missingBounds.push('abi.max_stack_bytes');
+    if (!hasStepOrLoopBound) missingBounds.push('bounded_step_or_loop_cap');
+
+    const refuted = missingBounds.length === 0;
+    recordClass('unbounded_resource_dos', refuted, {
+      attack_class: 'unbounded_resource_dos',
+      severity: 'high',
+      witness_input: { adversarial_input: 'unbounded_length_or_loop_dos_trigger' },
+      malicious_output: {
+        behavior: 'unbounded_loop_or_stack_overflow_or_heap_oom',
+        missing_bounds: missingBounds,
+      },
+      human_question: `What explicit resource bounds (${missingBounds.join(', ')}) must cap worst-case steps, stack bytes, and OOM behavior?`,
+      suggested_spec_clause:
+        'Declare explicit oom_success_region, integer abi.max_stack_bytes, and a modeled step/loop cap in contract.sparse_grades or pure_spec_ast.',
+    });
+  }
+
+  const clean = survivingExploits.length === 0;
+  return {
+    schema: REDTEAM_REPORT_SCHEMA,
+    trust_role: TRUST_ROLE,
+    dossier_path: dossierPath,
+    title: dossier.title || 'unnamed-dossier',
+    status: clean ? 'redteam_clean' : 'redteam_exploits_found',
+    error_code: clean ? null : E_SPEC_REDTEAM_EXPLOIT_FOUND,
+    attack_classes_tested: REDTEAM_ATTACK_CLASSES.length,
+    attack_classes_refuted: REDTEAM_ATTACK_CLASSES.length - survivingExploits.length,
+    surviving_exploits_count: survivingExploits.length,
+    class_results: classResults,
+    surviving_exploits: survivingExploits,
+  };
+}
+
+export function redTeamDossierFile(dossierPath) {
+  const raw = fs.readFileSync(dossierPath, 'utf8');
+  const outer = JSON.parse(raw);
+  return redTeamDossierObject(outer, dossierPath);
+}
+
 function listCommittedDossiers(dir = DEFAULT_DOSSIERS_DIR) {
   return fs
     .readdirSync(dir)
@@ -1255,7 +1637,15 @@ function runSelfTest() {
 }
 
 function parseArgs(argv) {
-  const out = { dossier: null, all: false, selfTest: false, json: false, maxScore: null };
+  const out = {
+    dossier: null,
+    all: false,
+    selfTest: false,
+    redTeam: false,
+    failOnExploit: true,
+    json: false,
+    maxScore: null,
+  };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--json') {
@@ -1264,6 +1654,10 @@ function parseArgs(argv) {
       out.all = true;
     } else if (a === '--self-test') {
       out.selfTest = true;
+    } else if (a === '--red-team') {
+      out.redTeam = true;
+    } else if (a === '--fail-on-exploit') {
+      out.failOnExploit = true;
     } else if (a === '--dossier') {
       const next = argv[++i];
       if (!next || next.startsWith('--')) throw new Error('--dossier requires a file path');
@@ -1294,6 +1688,24 @@ if (import.meta.main) {
       console.log(JSON.stringify(summary, null, 2));
       process.exit(summary.passed ? 0 : 1);
     }
+    if (opts.redTeam) {
+      if (!opts.dossier) {
+        console.error(
+          JSON.stringify({
+            error_code: 'E_SPEC_BREAKER_USAGE',
+            error:
+              'usage: bun tools/noble-spec-dossier/spec-breaker.mjs --dossier <FILE.json> --red-team [--fail-on-exploit] [--json]',
+          }),
+        );
+        process.exit(2);
+      }
+      const report = redTeamDossierFile(opts.dossier);
+      console.log(JSON.stringify(report, null, 2));
+      if (opts.failOnExploit && report.surviving_exploits_count > 0) {
+        process.exit(1);
+      }
+      process.exit(0);
+    }
     if (opts.all) {
       const files = listCommittedDossiers();
       const reports = files.map((f) => auditDossierFile(f));
@@ -1313,7 +1725,7 @@ if (import.meta.main) {
         JSON.stringify({
           error_code: 'E_SPEC_BREAKER_USAGE',
           error:
-            'usage: bun tools/noble-spec-dossier/spec-breaker.mjs (--dossier <FILE.json> | --all | --self-test) [--json] [--max-score <0..100>]',
+            'usage: bun tools/noble-spec-dossier/spec-breaker.mjs (--dossier <FILE.json> [--red-team] | --all | --self-test) [--json] [--max-score <0..100>]',
         }),
       );
       process.exit(2);
