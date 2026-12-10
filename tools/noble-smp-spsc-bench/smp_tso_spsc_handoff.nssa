@@ -1,0 +1,57 @@
+@pre writable_const 0 2176
+@pre writable_const 1 8
+fn smp_tso_spsc_handoff_exec(buf.u8 %ring, buf.u8 %out, %op: i64, %payload: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c3 = const 3
+  %c64 = const 64
+  %c128 = const 128
+  %cap = const 256
+  %mask = const 255
+  %err_again = const -11
+
+  %is_push = i64.eq %op, %c0
+  %is_pop = i64.eq %op, %c1
+
+  let mut %rc = -22
+
+  if %is_push {
+    %rc = copy %err_again
+    %head_p = buf.load.u64 %ring, %c0
+    %tail_p = buf.load.u64 %ring, %c64
+    %used = i64.sub %tail_p, %head_p
+    %has_space = i64.ult %used, %cap
+    if %has_space {
+      %slot_idx_p = i64.and %tail_p, %mask
+      %slot_byte_p = i64.shl %slot_idx_p, %c3
+      %slot_off_p = i64.add %slot_byte_p, %c128
+      buf.store.u64 %ring, %slot_off_p, %payload
+      %new_tail = i64.add %tail_p, %c1
+      buf.store.u64 %ring, %c64, %new_tail
+      %rc = copy %c0
+    } else {
+    }
+  } else {
+  }
+
+  if %is_pop {
+    %rc = copy %err_again
+    %head_c = buf.load.u64 %ring, %c0
+    %tail_c = buf.load.u64 %ring, %c64
+    %non_empty = i64.ult %head_c, %tail_c
+    if %non_empty {
+      %slot_idx_c = i64.and %head_c, %mask
+      %slot_byte_c = i64.shl %slot_idx_c, %c3
+      %slot_off_c = i64.add %slot_byte_c, %c128
+      %val = buf.load.u64 %ring, %slot_off_c
+      buf.store.u64 %out, %c0, %val
+      %new_head = i64.add %head_c, %c1
+      buf.store.u64 %ring, %c0, %new_head
+      %rc = copy %c0
+    } else {
+    }
+  } else {
+  }
+
+  ret %rc
+}
