@@ -90,6 +90,19 @@ pub const PINNED_PERMITTED_AXIOM_MERKLE_PINS: [(&str, &str); 3] = [
 /// Domain separation tag for Option B pinned base declaration structural digests.
 pub const OPTB_BASE_DECL_DIGEST_DOMAIN: &str = "noble-pcc-optb-base-decl/v1";
 
+/// Domain separation tag for deterministic delta-closure Merkle hashing.
+pub const OPTB_DELTA_CLOSURE_DIGEST_DOMAIN: &str = "noble-pcc-optb-delta-closure/v1";
+
+/// Domain separation tag for deterministic admitted-base-cache root hashing.
+pub const OPTB_DELTA_CACHE_ROOT_DOMAIN: &str = "noble-pcc-optb-delta-cache-root/v1";
+
+/// Fail-closed error code when a candidate export redefines a cached base declaration with a
+/// mismatched transitive Merkle digest (e.g. forged `axiom propext : False` or mutated base lemma).
+pub const E_OPTB_DELTA_BASE_DIGEST_MISMATCH: &str = "E_OPTB_DELTA_BASE_DIGEST_MISMATCH";
+
+/// Hard upper bound on entries in a single in-memory [`AdmittedBaseDeclCache`].
+pub const MAX_OPTB_DELTA_CACHE_ENTRIES: usize = 500_000;
+
 /// Standard consumer-bound 4-layer hash-addressed `String` definition names expected inside
 /// an Option B export DAG (zero filename/symbol coupling).
 pub const OPTB_BINDING_DEF_SPEC_ID: &str = "noble_optb_spec_id";
@@ -1395,21 +1408,10 @@ pub struct SandboxExportBytes {
 }
 
 impl SandboxExportBytes {
-    pub fn raw_ndjson(&self) -> &[u8] {
-        &self.raw_ndjson
-    }
-
-    pub fn export_blake3(&self) -> [u8; 32] {
-        self.export_blake3
-    }
-
-    pub fn elapsed_ms(&self) -> u64 {
-        self.elapsed_ms
-    }
-
-    pub fn preflight(&self) -> &PreflightReport {
-        &self.preflight
-    }
+    pub fn raw_ndjson(&self) -> &[u8] { &self.raw_ndjson }
+    pub fn export_blake3(&self) -> [u8; 32] { self.export_blake3 }
+    pub fn elapsed_ms(&self) -> u64 { self.elapsed_ms }
+    pub fn preflight(&self) -> &PreflightReport { &self.preflight }
 }
 
 /// Fail-closed audit of the sandbox crossing directory.
@@ -1424,134 +1426,49 @@ pub fn validate_crossing_output_dir(
     crossing_dir: &Path,
     max_export_bytes: usize,
 ) -> Result<Vec<u8>, ReleaseDenial> {
-    let entries = fs::read_dir(crossing_dir).map_err(|e| {
-        ReleaseDenial::new(
-            "E_OPTB_FORBIDDEN_CROSSING_ARTIFACT",
-            format!(
-                "failed reading sandbox crossing dir `{}`: {e}",
-                crossing_dir.display()
-            ),
-        )
-    })?;
-
+    let cross_err = |msg: String| ReleaseDenial::new("E_OPTB_FORBIDDEN_CROSSING_ARTIFACT", msg);
+    let entries = fs::read_dir(crossing_dir)
+        .map_err(|e| cross_err(format!("failed reading sandbox crossing dir `{}`: {e}", crossing_dir.display())))?;
     let mut export_file_path: Option<PathBuf> = None;
     let mut entry_count: usize = 0;
 
     for entry_res in entries {
         entry_count = entry_count.saturating_add(1);
         if entry_count > MAX_OPTB_CROSSING_DIR_ENTRIES {
-            return Err(ReleaseDenial::new(
-                "E_OPTB_FORBIDDEN_CROSSING_ARTIFACT",
-                format!(
-                    "sandbox crossing dir exceeded strict file-count cap ({MAX_OPTB_CROSSING_DIR_ENTRIES})"
-                ),
-            ));
+            return Err(cross_err(format!("sandbox crossing dir exceeded strict file-count cap ({MAX_OPTB_CROSSING_DIR_ENTRIES})")));
         }
-        let entry = entry_res.map_err(|e| {
-            ReleaseDenial::new(
-                "E_OPTB_FORBIDDEN_CROSSING_ARTIFACT",
-                format!("failed iterating sandbox crossing dir: {e}"),
-            )
-        })?;
+        let entry = entry_res.map_err(|e| cross_err(format!("failed iterating sandbox crossing dir: {e}")))?;
         let path = entry.path();
         let file_name = entry.file_name();
-        let name_str = file_name.to_str().ok_or_else(|| {
-            ReleaseDenial::new(
-                "E_OPTB_FORBIDDEN_CROSSING_ARTIFACT",
-                "non-UTF-8 filename attempted to cross sandbox boundary",
-            )
-        })?;
-
+        let name_str = file_name.to_str().ok_or_else(|| cross_err("non-UTF-8 filename attempted to cross sandbox boundary".into()))?;
         // CRITICAL: use `symlink_metadata` (lstat) — NEVER follow symlinks!
-        let meta = fs::symlink_metadata(&path).map_err(|e| {
-            ReleaseDenial::new(
-                "E_OPTB_FORBIDDEN_CROSSING_ARTIFACT",
-                format!(
-                    "failed lstat on crossing artifact `{}`: {e}",
-                    path.display()
-                ),
-            )
-        })?;
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|e| cross_err(format!("failed lstat on crossing artifact `{}`: {e}", path.display())))?;
         let ft = meta.file_type();
-        if ft.is_symlink() {
-            return Err(ReleaseDenial::new(
-                "E_OPTB_FORBIDDEN_CROSSING_ARTIFACT",
-                format!("symlink `{name_str}` forbidden from crossing Option B sandbox boundary"),
-            ));
-        }
-        if name_str.ends_with(".olean") {
-            return Err(ReleaseDenial::new(
-                "E_OPTB_FORBIDDEN_CROSSING_ARTIFACT",
-                format!(
-                    "untrusted .olean artifact `{name_str}` forbidden from crossing Option B sandbox boundary"
-                ),
-            ));
-        }
-        if !ft.is_file() {
-            return Err(ReleaseDenial::new(
-                "E_OPTB_FORBIDDEN_CROSSING_ARTIFACT",
-                format!(
-                    "non-regular file `{name_str}` forbidden from crossing Option B sandbox boundary"
-                ),
-            ));
-        }
-        if name_str != "export.ndjson" {
-            return Err(ReleaseDenial::new(
-                "E_OPTB_FORBIDDEN_CROSSING_ARTIFACT",
-                format!(
-                    "unexpected artifact `{name_str}` forbidden from crossing Option B sandbox boundary"
-                ),
-            ));
-        }
+        if ft.is_symlink() { return Err(cross_err(format!("symlink `{name_str}` forbidden from crossing Option B sandbox boundary"))); }
+        if name_str.ends_with(".olean") { return Err(cross_err(format!("untrusted .olean artifact `{name_str}` forbidden from crossing Option B sandbox boundary"))); }
+        if !ft.is_file() { return Err(cross_err(format!("non-regular file `{name_str}` forbidden from crossing Option B sandbox boundary"))); }
+        if name_str != "export.ndjson" { return Err(cross_err(format!("unexpected artifact `{name_str}` forbidden from crossing Option B sandbox boundary"))); }
         if meta.len() > max_export_bytes as u64 {
-            return Err(ReleaseDenial::new(
-                "E_OPTB_EXPORT_QUOTA_EXCEEDED",
-                format!(
-                    "sandbox export.ndjson size {} exceeds strict quota of {max_export_bytes} bytes",
-                    meta.len()
-                ),
-            ));
+            return Err(ReleaseDenial::new("E_OPTB_EXPORT_QUOTA_EXCEEDED", format!("sandbox export.ndjson size {} exceeds strict quota of {max_export_bytes} bytes", meta.len())));
         }
         export_file_path = Some(path);
     }
 
     let Some(export_path) = export_file_path else {
-        return Err(ReleaseDenial::new(
-            "E_OPTB_SANDBOX_ESCAPE_OR_FAILED",
-            "sandbox exited without producing crossing artifact `export.ndjson`",
-        ));
+        return Err(ReleaseDenial::new("E_OPTB_SANDBOX_ESCAPE_OR_FAILED", "sandbox exited without producing crossing artifact `export.ndjson`"));
     };
-
-    // Bounded read (defense-in-depth against size race).
-    let file = fs::File::open(&export_path).map_err(|e| {
-        ReleaseDenial::new(
-            "E_OPTB_FORBIDDEN_CROSSING_ARTIFACT",
-            format!("failed opening crossing `export.ndjson`: {e}"),
-        )
-    })?;
+    let file = fs::File::open(&export_path).map_err(|e| cross_err(format!("failed opening crossing `export.ndjson`: {e}")))?;
     let mut raw = Vec::new();
-    let mut limited = file.take((max_export_bytes as u64).saturating_add(1));
-    limited.read_to_end(&mut raw).map_err(|e| {
-        ReleaseDenial::new(
-            "E_OPTB_FORBIDDEN_CROSSING_ARTIFACT",
-            format!("failed reading crossing `export.ndjson`: {e}"),
-        )
-    })?;
+    file.take((max_export_bytes as u64).saturating_add(1))
+        .read_to_end(&mut raw)
+        .map_err(|e| cross_err(format!("failed reading crossing `export.ndjson`: {e}")))?;
     if raw.len() > max_export_bytes {
-        return Err(ReleaseDenial::new(
-            "E_OPTB_EXPORT_QUOTA_EXCEEDED",
-            format!(
-                "sandbox export.ndjson stream exceeded strict quota of {max_export_bytes} bytes"
-            ),
-        ));
+        return Err(ReleaseDenial::new("E_OPTB_EXPORT_QUOTA_EXCEEDED", format!("sandbox export.ndjson stream exceeded strict quota of {max_export_bytes} bytes")));
     }
     if raw.is_empty() {
-        return Err(ReleaseDenial::new(
-            "E_OPTB_EXPORT_INVALID",
-            "sandbox produced empty export.ndjson",
-        ));
+        return Err(ReleaseDenial::new("E_OPTB_EXPORT_INVALID", "sandbox produced empty export.ndjson"));
     }
-
     Ok(raw)
 }
 
@@ -1609,70 +1526,34 @@ fn validate_and_seal_stage1_olean_dir(
     mod_name: &str,
     max_olean_bytes: u64,
 ) -> Result<(), ReleaseDenial> {
+    let cross_err = |msg: String| ReleaseDenial::new("E_OPTB_FORBIDDEN_CROSSING_ARTIFACT", msg);
     let expected_name = format!("{mod_name}.olean");
     let mut found_path: Option<PathBuf> = None;
     let mut entry_count: usize = 0;
-    let entries = fs::read_dir(work_dir).map_err(|e| {
-        ReleaseDenial::new(
-            "E_OPTB_FORBIDDEN_CROSSING_ARTIFACT",
-            format!("failed reading stage-1 work dir `{}`: {e}", work_dir.display()),
-        )
-    })?;
+    let entries = fs::read_dir(work_dir)
+        .map_err(|e| cross_err(format!("failed reading stage-1 work dir `{}`: {e}", work_dir.display())))?;
     for entry_res in entries {
         entry_count = entry_count.saturating_add(1);
         if entry_count > MAX_OPTB_CROSSING_DIR_ENTRIES {
-            return Err(ReleaseDenial::new(
-                "E_OPTB_FORBIDDEN_CROSSING_ARTIFACT",
-                format!(
-                    "stage-1 work dir exceeded strict file-count cap ({MAX_OPTB_CROSSING_DIR_ENTRIES})"
-                ),
-            ));
+            return Err(cross_err(format!("stage-1 work dir exceeded strict file-count cap ({MAX_OPTB_CROSSING_DIR_ENTRIES})")));
         }
-        let entry = entry_res.map_err(|e| {
-            ReleaseDenial::new(
-                "E_OPTB_FORBIDDEN_CROSSING_ARTIFACT",
-                format!("failed iterating stage-1 work dir: {e}"),
-            )
-        })?;
+        let entry = entry_res.map_err(|e| cross_err(format!("failed iterating stage-1 work dir: {e}")))?;
         let path = entry.path();
         let file_name = entry.file_name();
-        let name_str = file_name.to_str().ok_or_else(|| {
-            ReleaseDenial::new(
-                "E_OPTB_FORBIDDEN_CROSSING_ARTIFACT",
-                "non-UTF-8 filename created in stage-1 work dir",
-            )
-        })?;
-        let meta = fs::symlink_metadata(&path).map_err(|e| {
-            ReleaseDenial::new(
-                "E_OPTB_FORBIDDEN_CROSSING_ARTIFACT",
-                format!("failed lstat on stage-1 artifact `{}`: {e}", path.display()),
-            )
-        })?;
+        let name_str = file_name.to_str().ok_or_else(|| cross_err("non-UTF-8 filename created in stage-1 work dir".into()))?;
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|e| cross_err(format!("failed lstat on stage-1 artifact `{}`: {e}", path.display())))?;
         let ft = meta.file_type();
         if ft.is_symlink() || !ft.is_file() || name_str != expected_name {
-            return Err(ReleaseDenial::new(
-                "E_OPTB_FORBIDDEN_CROSSING_ARTIFACT",
-                format!(
-                    "stage-1 untrusted elaboration planted forbidden artifact `{name_str}` (expected sole regular file `{expected_name}`)"
-                ),
-            ));
+            return Err(cross_err(format!("stage-1 untrusted elaboration planted forbidden artifact `{name_str}` (expected sole regular file `{expected_name}`)")));
         }
         if meta.len() > max_olean_bytes {
-            return Err(ReleaseDenial::new(
-                "E_OPTB_SANDBOX_RESOURCE_LIMIT",
-                format!(
-                    "stage-1 `.olean` size {} exceeds cap {max_olean_bytes}",
-                    meta.len()
-                ),
-            ));
+            return Err(ReleaseDenial::new("E_OPTB_SANDBOX_RESOURCE_LIMIT", format!("stage-1 `.olean` size {} exceeds cap {max_olean_bytes}", meta.len())));
         }
         found_path = Some(path);
     }
     let Some(olean_path) = found_path else {
-        return Err(ReleaseDenial::new(
-            "E_OPTB_SANDBOX_ESCAPE_OR_FAILED",
-            format!("stage-1 elaboration exited without producing `{expected_name}`"),
-        ));
+        return Err(ReleaseDenial::new("E_OPTB_SANDBOX_ESCAPE_OR_FAILED", format!("stage-1 elaboration exited without producing `{expected_name}`")));
     };
     set_mode_optb(&olean_path, 0o400)?;
     set_mode_optb(work_dir, 0o500)?;
@@ -1682,31 +1563,20 @@ fn validate_and_seal_stage1_olean_dir(
 fn open_seccomp_bpf_stdio(bpf_path: &Path) -> Result<Stdio, ReleaseDenial> {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
+        let setup_err = |msg: String| ReleaseDenial::new("E_OPTB_SANDBOX_SETUP_FAILED", msg);
         if !bpf_path.exists() {
-            let bpf_bytes = build_x86_64_seccomp_bpf();
-            fs::write(bpf_path, &bpf_bytes).map_err(|e| {
-                ReleaseDenial::new(
-                    "E_OPTB_SANDBOX_SETUP_FAILED",
-                    format!("failed writing Option B seccomp BPF filter: {e}"),
-                )
-            })?;
+            fs::write(bpf_path, &build_x86_64_seccomp_bpf())
+                .map_err(|e| setup_err(format!("failed writing Option B seccomp BPF filter: {e}")))?;
             set_mode_optb(bpf_path, 0o400)?;
         }
-        let bpf_file = fs::File::open(bpf_path).map_err(|e| {
-            ReleaseDenial::new(
-                "E_OPTB_SANDBOX_SETUP_FAILED",
-                format!("failed opening Option B seccomp BPF filter: {e}"),
-            )
-        })?;
+        let bpf_file = fs::File::open(bpf_path)
+            .map_err(|e| setup_err(format!("failed opening Option B seccomp BPF filter: {e}")))?;
         Ok(Stdio::from(bpf_file))
     }
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
     {
         let _ = bpf_path;
-        Err(ReleaseDenial::new(
-            "E_OPTB_SECCOMP_UNSUPPORTED",
-            "Option B sandbox fails closed: Linux x86_64 cBPF seccomp enforcement is required",
-        ))
+        Err(ReleaseDenial::new("E_OPTB_SECCOMP_UNSUPPORTED", "Option B sandbox fails closed: Linux x86_64 cBPF seccomp enforcement is required"))
     }
 }
 
@@ -2634,45 +2504,16 @@ pub struct VerifiedOptionBExport {
 }
 
 impl VerifiedOptionBExport {
-    pub fn sealed_export(&self) -> &SealedExportFile {
-        &self.sealed
-    }
-
-    pub fn export_blake3(&self) -> [u8; 32] {
-        self.sealed.export_blake3()
-    }
-
-    pub fn export_byte_len(&self) -> u64 {
-        self.sealed.byte_len()
-    }
-
-    pub fn base_closure_blake3(&self) -> [u8; 32] {
-        self.base_closure_blake3
-    }
-
-    pub fn target_theorem_ast_blake3(&self) -> [u8; 32] {
-        self.target_theorem_ast_blake3
-    }
-
-    pub fn dag_decl_count(&self) -> usize {
-        self.dag_decl_count
-    }
-
-    pub fn dag_top_level_decl_count(&self) -> usize {
-        self.dag_top_level_decl_count
-    }
-
-    pub fn format_version(&self) -> &str {
-        &self.format_version
-    }
-
-    pub fn axioms(&self) -> &[String] {
-        &self.axioms
-    }
-
-    pub fn binding(&self) -> &OptionBTargetBinding {
-        &self.binding
-    }
+    pub fn sealed_export(&self) -> &SealedExportFile { &self.sealed }
+    pub fn export_blake3(&self) -> [u8; 32] { self.sealed.export_blake3() }
+    pub fn export_byte_len(&self) -> u64 { self.sealed.byte_len() }
+    pub fn base_closure_blake3(&self) -> [u8; 32] { self.base_closure_blake3 }
+    pub fn target_theorem_ast_blake3(&self) -> [u8; 32] { self.target_theorem_ast_blake3 }
+    pub fn dag_decl_count(&self) -> usize { self.dag_decl_count }
+    pub fn dag_top_level_decl_count(&self) -> usize { self.dag_top_level_decl_count }
+    pub fn format_version(&self) -> &str { &self.format_version }
+    pub fn axioms(&self) -> &[String] { &self.axioms }
+    pub fn binding(&self) -> &OptionBTargetBinding { &self.binding }
 }
 
 // ============================================================================
@@ -4534,37 +4375,14 @@ pub struct OptionBReplayVerdict {
 }
 
 impl OptionBReplayVerdict {
-    pub fn export_blake3(&self) -> [u8; 32] {
-        self.export_blake3
-    }
-
-    pub fn nanoda_declarations_checked(&self) -> usize {
-        self.nanoda_declarations_checked
-    }
-
-    pub fn nanoda_stack_size_bytes(&self) -> u64 {
-        self.nanoda_stack_size_bytes
-    }
-
-    pub fn con_ron_declarations_checked(&self) -> usize {
-        self.con_ron_declarations_checked
-    }
-
-    pub fn leanchecker_paranoid_passed(&self) -> bool {
-        self.leanchecker_paranoid_passed
-    }
-
-    pub fn trust_model(&self) -> &'static str {
-        self.trust_model
-    }
-
-    pub fn axioms(&self) -> &[String] {
-        &self.axioms
-    }
-
-    pub fn binding(&self) -> &OptionBTargetBinding {
-        &self.binding
-    }
+    pub fn export_blake3(&self) -> [u8; 32] { self.export_blake3 }
+    pub fn nanoda_declarations_checked(&self) -> usize { self.nanoda_declarations_checked }
+    pub fn nanoda_stack_size_bytes(&self) -> u64 { self.nanoda_stack_size_bytes }
+    pub fn con_ron_declarations_checked(&self) -> usize { self.con_ron_declarations_checked }
+    pub fn leanchecker_paranoid_passed(&self) -> bool { self.leanchecker_paranoid_passed }
+    pub fn trust_model(&self) -> &'static str { self.trust_model }
+    pub fn axioms(&self) -> &[String] { &self.axioms }
+    pub fn binding(&self) -> &OptionBTargetBinding { &self.binding }
 }
 
 fn validate_paranoid_from_export_output(stdout: &str, stderr: &str) -> Result<(), String> {
@@ -4594,8 +4412,6 @@ pub fn replay_option_b_export_triple_kernel(
     // Pass the pre-sealed `0o400` export file directly (zero duplicate RAM copy or re-write),
     // re-verifying `(dev, ino, byte_len, mode 0o400)` via `symlink_metadata` before each kernel.
     let export_path = verified.sealed_export().path_verified()?.to_path_buf();
-
-    // 1. Pinned `nanoda_bin` (strict 8_388_608-byte stack, hard axiom errors).
     let cfg_path = ephemeral.path().join("nanoda_8mb.json");
     write_nanoda_8mb_config(&cfg_path, &export_path, "E_OPTB_REPLAY_IO")?;
     let thm_name = &verified.binding().theorem_name;
@@ -4604,26 +4420,18 @@ pub fn replay_option_b_export_triple_kernel(
         run_pinned_cmd_bounded(cmd, timeout_ms, label, MAX_RELEASE_DIAG_OUTPUT_BYTES, MAX_RELEASE_DIAG_OUTPUT_BYTES)
     };
 
+    // 1. Pinned `nanoda_bin` (strict 8_388_608-byte stack, hard axiom errors).
     let mut nan_cmd = Command::new(toolchain.nanoda_bin());
     nan_cmd.arg(&cfg_path);
     let nan_out = run_scrubbed(nan_cmd, "optb nanoda_bin (8 MiB stack)")?;
     if !nan_out.success || nan_out.exit_code != Some(0) {
-        return Err(ReleaseDenial::new(
-            "E_OPTB_NANODA_FAILED",
-            format!("pinned nanoda_bin (8 MiB stack) rejected Option B export `{thm_name}` (exit {:?}): {}\n{}", nan_out.exit_code, nan_out.stdout, nan_out.stderr),
-        ));
+        return Err(ReleaseDenial::new("E_OPTB_NANODA_FAILED", format!("pinned nanoda_bin (8 MiB stack) rejected Option B export `{thm_name}` (exit {:?}): {}\n{}", nan_out.exit_code, nan_out.stdout, nan_out.stderr)));
     }
     let Some(nanoda_declarations_checked) = parse_nanoda_checked_count(&nan_out.stdout) else {
-        return Err(ReleaseDenial::new(
-            "E_OPTB_NANODA_FAILED",
-            "pinned nanoda_bin exited 0 without positive `Checked N declarations with no errors` sentinel",
-        ));
+        return Err(ReleaseDenial::new("E_OPTB_NANODA_FAILED", "pinned nanoda_bin exited 0 without positive `Checked N declarations with no errors` sentinel"));
     };
     if nanoda_declarations_checked != verified.dag_decl_count() {
-        return Err(ReleaseDenial::new(
-            "E_OPTB_NANODA_FAILED",
-            format!("nanoda_bin checked {nanoda_declarations_checked} declarations, but export DAG contains {}", verified.dag_decl_count()),
-        ));
+        return Err(ReleaseDenial::new("E_OPTB_NANODA_FAILED", format!("nanoda_bin checked {nanoda_declarations_checked} declarations, but export DAG contains {}", verified.dag_decl_count())));
     }
 
     // 2. Pinned `con-ron --verified --jobs=1` on the exact same immutable sealed export file.
@@ -4633,10 +4441,7 @@ pub fn replay_option_b_export_triple_kernel(
     let con_ron_out = run_scrubbed(con_ron_cmd, "optb con-ron --verified --jobs=1")?;
     let con_ron_declarations_checked = classify_con_ron_outcome(&con_ron_out, thm_name)?;
     if con_ron_declarations_checked != verified.dag_top_level_decl_count() {
-        return Err(ReleaseDenial::new(
-            "E_OPTB_CON_RON_FAILED",
-            format!("con-ron checked {con_ron_declarations_checked} top-level declarations, but export DAG contains {}", verified.dag_top_level_decl_count()),
-        ));
+        return Err(ReleaseDenial::new("E_OPTB_CON_RON_FAILED", format!("con-ron checked {con_ron_declarations_checked} top-level declarations, but export DAG contains {}", verified.dag_top_level_decl_count())));
     }
 
     // 3. Pinned `leanchecker-paranoid --fresh --from-export --verbose` (EMPTY `LEAN_PATH`).
@@ -4645,16 +4450,10 @@ pub fn replay_option_b_export_triple_kernel(
     par_cmd.args(["--fresh", "--from-export", "--verbose"]).arg(&export_path);
     let par_out = run_scrubbed(par_cmd, "optb leanchecker-paranoid --fresh --from-export")?;
     if !par_out.success || par_out.exit_code != Some(0) {
-        return Err(ReleaseDenial::new(
-            "E_OPTB_PARANOID_FAILED",
-            format!("pinned leanchecker-paranoid --fresh --from-export rejected Option B export `{thm_name}` (exit {:?}): {}\n{}", par_out.exit_code, par_out.stdout, par_out.stderr),
-        ));
+        return Err(ReleaseDenial::new("E_OPTB_PARANOID_FAILED", format!("pinned leanchecker-paranoid --fresh --from-export rejected Option B export `{thm_name}` (exit {:?}): {}\n{}", par_out.exit_code, par_out.stdout, par_out.stderr)));
     }
     if let Err(reason) = validate_paranoid_from_export_output(&par_out.stdout, &par_out.stderr) {
-        return Err(ReleaseDenial::new(
-            "E_OPTB_PARANOID_FAILED",
-            format!("pinned leanchecker-paranoid --fresh --from-export sentinel check failed for `{thm_name}`: {reason}"),
-        ));
+        return Err(ReleaseDenial::new("E_OPTB_PARANOID_FAILED", format!("pinned leanchecker-paranoid --fresh --from-export sentinel check failed for `{thm_name}`: {reason}")));
     }
 
     Ok(OptionBReplayVerdict {
@@ -4667,6 +4466,189 @@ pub fn replay_option_b_export_triple_kernel(
         axioms: verified.axioms().to_vec(),
         binding: verified.binding().clone(),
     })
+}
+
+// ============================================================================
+// 4. Content-Addressed Merkle Delta Proof Cache & Pre-Replay Tamper Detection
+// ============================================================================
+
+/// Deterministic delta analysis of a candidate Option B export against an [`AdmittedBaseDeclCache`].
+///
+/// Private fields, private constructor, NO `Deserialize`, NO `Default`.
+/// Minted ONLY when every cached declaration name present in the candidate matches its exact
+/// transitive Merkle digest (`all_base_digests_matched == true`); any mismatch fails closed with
+/// [`E_OPTB_DELTA_BASE_DIGEST_MISMATCH`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeltaAnalysis {
+    total_decls: usize,
+    cached_base_decls: usize,
+    delta_decls: usize,
+    delta_closure_blake3: [u8; 32],
+    all_base_digests_matched: bool,
+}
+
+impl DeltaAnalysis {
+    pub fn total_decls(&self) -> usize { self.total_decls }
+    pub fn cached_base_decls(&self) -> usize { self.cached_base_decls }
+    pub fn delta_decls(&self) -> usize { self.delta_decls }
+    pub fn delta_closure_blake3(&self) -> [u8; 32] { self.delta_closure_blake3 }
+    pub fn all_base_digests_matched(&self) -> bool { self.all_base_digests_matched }
+}
+
+/// Sealed combined witness of pre-replay Merkle delta analysis AND mandatory full triple-kernel
+/// replay (`nanoda_bin` 8 MiB + `con-ron --verified --jobs=1` + `leanchecker-paranoid --fresh`).
+///
+/// Private fields, private constructor, NO `Deserialize`, NO `Default`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeltaReplaySummary {
+    delta: DeltaAnalysis,
+    verdict: OptionBReplayVerdict,
+}
+
+impl DeltaReplaySummary {
+    pub fn delta(&self) -> &DeltaAnalysis { &self.delta }
+    pub fn verdict(&self) -> &OptionBReplayVerdict { &self.verdict }
+}
+
+/// Sealed, zero-`Deserialize`, in-memory Merkle Base Declaration Cache keyed by
+/// `(decl_name, exact_transitive_merkle_digest)`.
+///
+/// Populated ONLY from a `(&VerifiedOptionBExport, &OptionBReplayVerdict)` pair that has passed
+/// full triple-kernel replay. Never bypasses triple-kernel replay for new candidates; accelerates
+/// fail-closed pre-replay tamper detection (`E_OPTB_DELTA_BASE_DIGEST_MISMATCH`) and computes
+/// deterministic `delta_closure_blake3` identities over non-cached candidate declarations.
+///
+/// Private fields, private admission path, NO `Deserialize`, NO `Default`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdmittedBaseDeclCache {
+    entries: BTreeMap<String, [u8; 32]>,
+    admitted_export_blake3s: BTreeSet<[u8; 32]>,
+}
+
+fn hash_named_digest_map(domain: &str, entries: &BTreeMap<String, [u8; 32]>) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(domain.as_bytes());
+    h.update(&[0u8]);
+    h.update(&(entries.len() as u64).to_le_bytes());
+    for (name, digest) in entries {
+        h.update(&(name.len() as u64).to_le_bytes());
+        h.update(name.as_bytes());
+        h.update(digest);
+    }
+    *h.finalize().as_bytes()
+}
+
+impl AdmittedBaseDeclCache {
+    pub fn new() -> Self { Self { entries: BTreeMap::new(), admitted_export_blake3s: BTreeSet::new() } }
+    pub fn len(&self) -> usize { self.entries.len() }
+    pub fn is_empty(&self) -> bool { self.entries.is_empty() }
+    pub fn admitted_replay_count(&self) -> usize { self.admitted_export_blake3s.len() }
+    pub fn get_digest(&self, decl_name: &str) -> Option<[u8; 32]> { self.entries.get(decl_name).copied() }
+    pub fn cache_merkle_root(&self) -> [u8; 32] { hash_named_digest_map(OPTB_DELTA_CACHE_ROOT_DOMAIN, &self.entries) }
+
+    pub fn from_admitted_replay(
+        verified: &VerifiedOptionBExport,
+        verdict: &OptionBReplayVerdict,
+    ) -> Result<Self, ReleaseDenial> {
+        let mut cache = Self::new();
+        cache.admit_verified_replay(verified, verdict)?;
+        Ok(cache)
+    }
+
+    pub fn admit_verified_replay(
+        &mut self,
+        verified: &VerifiedOptionBExport,
+        verdict: &OptionBReplayVerdict,
+    ) -> Result<usize, ReleaseDenial> {
+        let OptionBReplayVerdict {
+            export_blake3, nanoda_declarations_checked, nanoda_stack_size_bytes,
+            con_ron_declarations_checked, leanchecker_paranoid_passed, trust_model,
+            axioms: _, binding: _,
+        } = *verdict;
+        if export_blake3 != verified.export_blake3()
+            || trust_model != RELEASE_TRUST_MODEL
+            || !leanchecker_paranoid_passed
+            || nanoda_stack_size_bytes != RELEASE_NANODA_STACK_BYTES
+            || nanoda_declarations_checked != verified.dag_decl_count()
+            || con_ron_declarations_checked != verified.dag_top_level_decl_count()
+        {
+            return Err(ReleaseDenial::new("E_OPTB_DELTA_CACHE_UNVERIFIED", "AdmittedBaseDeclCache admission requires a matching triple-kernel OptionBReplayVerdict"));
+        }
+        let dag = OptionBExportDag::parse_sealed(verified.sealed_export())?;
+        let mut ctx = DeclDigestCtx::new();
+        let mut staged: BTreeMap<String, [u8; 32]> = BTreeMap::new();
+        let mut new_count = 0usize;
+        for &name_id in dag.all_decls.keys() {
+            let decl_name = dag.names.display_lossy(name_id);
+            let (digest, _) = dag.compute_transitive_decl_digest(name_id, &mut ctx, 0)?;
+            if let Some(&existing) = self.entries.get(&decl_name) {
+                if existing != digest {
+                    return Err(ReleaseDenial::new(E_OPTB_DELTA_BASE_DIGEST_MISMATCH, format!("admitted base cache conflict on `{decl_name}`: cached `{}` != new `{}`", encode_hex32(&existing), encode_hex32(&digest))));
+                }
+            } else if staged.insert(decl_name.clone(), digest).is_some() {
+                return Err(ReleaseDenial::new("E_OPTB_EXPORT_INVALID", format!("duplicate declaration name `{decl_name}` in admitted Option B export DAG")));
+            } else {
+                new_count += 1;
+            }
+        }
+        if self.entries.len().saturating_add(new_count) > MAX_OPTB_DELTA_CACHE_ENTRIES {
+            return Err(ReleaseDenial::new("E_OPTB_EXPORT_QUOTA_EXCEEDED", format!("AdmittedBaseDeclCache exceeded hard cap of {MAX_OPTB_DELTA_CACHE_ENTRIES} declarations")));
+        }
+        self.entries.extend(staged);
+        self.admitted_export_blake3s.insert(export_blake3);
+        Ok(new_count)
+    }
+
+    fn analyze_delta_dag(&self, dag: &OptionBExportDag) -> Result<DeltaAnalysis, ReleaseDenial> {
+        let mut ctx = DeclDigestCtx::new();
+        let mut cached_base_decls = 0usize;
+        let mut delta_entries: BTreeMap<String, [u8; 32]> = BTreeMap::new();
+        for &name_id in dag.all_decls.keys() {
+            let decl_name = dag.names.display_lossy(name_id);
+            let (digest, _) = dag.compute_transitive_decl_digest(name_id, &mut ctx, 0)?;
+            if let Some(&cached_digest) = self.entries.get(&decl_name) {
+                if cached_digest != digest {
+                    return Err(ReleaseDenial::new(E_OPTB_DELTA_BASE_DIGEST_MISMATCH, format!("candidate declaration `{decl_name}` Merkle digest `{}` disagrees with admitted base cache `{}`", encode_hex32(&digest), encode_hex32(&cached_digest))));
+                }
+                cached_base_decls += 1;
+            } else if delta_entries.insert(decl_name.clone(), digest).is_some() {
+                return Err(ReleaseDenial::new("E_OPTB_EXPORT_INVALID", format!("duplicate declaration name `{decl_name}` in candidate Option B export DAG")));
+            }
+        }
+        let delta_decls = delta_entries.len();
+        Ok(DeltaAnalysis {
+            total_decls: cached_base_decls + delta_decls,
+            cached_base_decls,
+            delta_decls,
+            delta_closure_blake3: hash_named_digest_map(OPTB_DELTA_CLOSURE_DIGEST_DOMAIN, &delta_entries),
+            all_base_digests_matched: true,
+        })
+    }
+
+    pub fn analyze_delta_verified(&self, verified: &VerifiedOptionBExport) -> Result<DeltaAnalysis, ReleaseDenial> {
+        self.analyze_delta_sealed(verified.sealed_export())
+    }
+
+    pub fn analyze_delta_sealed(&self, sealed: &SealedExportFile) -> Result<DeltaAnalysis, ReleaseDenial> {
+        self.analyze_delta_dag(&OptionBExportDag::parse_sealed(sealed)?)
+    }
+
+    pub fn analyze_delta_bytes(&self, raw_ndjson: &[u8]) -> Result<DeltaAnalysis, ReleaseDenial> {
+        self.analyze_delta_dag(&OptionBExportDag::parse_reader(std::io::Cursor::new(raw_ndjson))?)
+    }
+}
+
+/// Fail-closed pre-replay Merkle delta analysis followed unconditionally by mandatory full
+/// triple-kernel replay (`nanoda_bin` 8 MiB + `con-ron` + `leanchecker-paranoid`).
+pub fn replay_option_b_export_triple_kernel_with_delta_cache(
+    verified: &VerifiedOptionBExport,
+    cache: &AdmittedBaseDeclCache,
+    toolchain: &PinnedToolchain,
+    timeout_ms: u64,
+) -> Result<DeltaReplaySummary, ReleaseDenial> {
+    let delta = cache.analyze_delta_verified(verified)?;
+    let verdict = replay_option_b_export_triple_kernel(verified, toolchain, timeout_ms)?;
+    Ok(DeltaReplaySummary { delta, verdict })
 }
 
 // ============================================================================
@@ -7965,5 +7947,131 @@ theorem optb_target_prop : Nat.add (Nat.succ Nat.zero) (Nat.succ Nat.zero) = Nat
                 "missing protected prelude namespace `{name}`"
             );
         }
+    }
+
+    #[test]
+    fn w10_delta_cache_live_base_population_candidate_delta_and_tamper_kills() {
+        let policy = OptionBSandboxPolicy::default_hardened().expect("hardened policy");
+        let tc = PinnedToolchain::pinned_for_test();
+        let base_binding = sample_binding(0x11, 0x22, 0x33, 0x44, 0x55);
+        let expected_ast = expected_nat_add_one_one_ast();
+        let pinned_base = OptionBPinnedBaseClosure::compiled_in_minimal();
+
+        // 1. Base export using `propext` + `optb_target_prop`.
+        let base_src = format!(
+            "{}\n\
+             theorem delta_base_propext (a b : Prop) (h : a ↔ b) : a = b := propext h\n\
+             theorem optb_target_prop : Nat.add (Nat.succ Nat.zero) (Nat.succ Nat.zero) = Nat.succ (Nat.succ Nat.zero) := rfl\n",
+            render_sample_binding_defs_lean(&base_binding, 0x55)
+        );
+        let mut base_roots = sample_binding_export_roots("optb_target_prop");
+        base_roots.push("delta_base_propext");
+        let base_sealed = elaborate_and_export_in_sandbox_sealed(
+            &policy, &tc, "OptbDeltaBase", &base_src, &base_roots, None,
+        )
+        .expect("base sandbox export");
+        let base_verified = verify_option_b_export_file(
+            base_sealed.sealed_export(), &base_binding, &expected_ast, &pinned_base,
+        )
+        .expect("base export verification");
+        let base_verdict = replay_option_b_export_triple_kernel(&base_verified, &tc, 30_000)
+            .expect("base triple-kernel replay");
+
+        let mut cache = AdmittedBaseDeclCache::from_admitted_replay(&base_verified, &base_verdict)
+            .expect("populate AdmittedBaseDeclCache from verified replay");
+        assert_eq!(cache.len(), base_verified.dag_decl_count());
+        assert_eq!(cache.admitted_replay_count(), 1);
+        assert_eq!(
+            encode_hex32(&cache.get_digest("propext").expect("propext cached")),
+            PINNED_PERMITTED_AXIOM_MERKLE_PINS[0].1
+        );
+
+        // 2. Second candidate sharing base + adding `delta_cand_helper` and `optb_cand_prop`.
+        let cand_binding = OptionBTargetBinding {
+            spec_id: base_binding.spec_id,
+            contract_id: base_binding.contract_id,
+            abi_id: base_binding.abi_id,
+            candidate_ssa_blake3: base_binding.candidate_ssa_blake3,
+            artifact_blake3: base_binding.artifact_blake3,
+            theorem_name: "optb_cand_prop".to_string(),
+            expected_defs: base_binding.expected_defs.clone(),
+        };
+        let cand_src = format!(
+            "{}\n\
+             theorem delta_base_propext (a b : Prop) (h : a ↔ b) : a = b := propext h\n\
+             theorem delta_cand_helper (n : Nat) : n = n := rfl\n\
+             theorem optb_cand_prop : Nat.add (Nat.succ Nat.zero) (Nat.succ Nat.zero) = Nat.succ (Nat.succ Nat.zero) := rfl\n",
+            render_sample_binding_defs_lean(&cand_binding, 0x55)
+        );
+        let mut cand_roots = sample_binding_export_roots("optb_cand_prop");
+        cand_roots.push("delta_base_propext");
+        cand_roots.push("delta_cand_helper");
+        let cand_sealed = elaborate_and_export_in_sandbox_sealed(
+            &policy, &tc, "OptbDeltaCand", &cand_src, &cand_roots, None,
+        )
+        .expect("candidate sandbox export");
+        let cand_verified = verify_option_b_export_file(
+            cand_sealed.sealed_export(), &cand_binding, &expected_ast, &pinned_base,
+        )
+        .expect("candidate export verification");
+
+        // Negative control A: mismatched verdict fails closed.
+        let wrong_err = AdmittedBaseDeclCache::from_admitted_replay(&cand_verified, &base_verdict)
+            .expect_err("mismatched verdict must fail closed");
+        assert_eq!(wrong_err.code, "E_OPTB_DELTA_CACHE_UNVERIFIED");
+
+        // Positive control: pre-replay delta analysis + mandatory full triple-kernel replay.
+        let summary = replay_option_b_export_triple_kernel_with_delta_cache(
+            &cand_verified, &cache, &tc, 30_000,
+        )
+        .expect("candidate delta analysis + triple-kernel replay");
+        let d = summary.delta();
+        eprintln!(
+            "[w10-delta-cache] cache_len={} cand_total={} cached_base_decls={} delta_decls={} delta_closure_blake3={}",
+            cache.len(), d.total_decls(), d.cached_base_decls(), d.delta_decls(),
+            encode_hex32(&d.delta_closure_blake3()),
+        );
+        assert!(d.all_base_digests_matched());
+        assert!(d.cached_base_decls() > 0);
+        assert_eq!(d.delta_decls(), 2);
+        assert_eq!(d.total_decls(), d.cached_base_decls() + d.delta_decls());
+        assert_eq!(d.total_decls(), cand_verified.dag_decl_count());
+        assert_eq!(summary.verdict().trust_model(), RELEASE_TRUST_MODEL);
+        assert_eq!(summary.verdict().nanoda_stack_size_bytes(), RELEASE_NANODA_STACK_BYTES);
+        assert!(summary.verdict().leanchecker_paranoid_passed());
+        assert_eq!(cache.analyze_delta_verified(&cand_verified).expect("repeat"), *d);
+
+        // Negative control B: forged `axiom propext : False` fails closed with E_OPTB_DELTA_BASE_DIGEST_MISMATCH.
+        let forged_propext = concat!(
+            "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
+            "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"ForgedFalse\"}}\n",
+            "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"propext\"}}\n",
+            "{\"ie\":0,\"sort\":0}\n",
+            "{\"ie\":1,\"const\":{\"name\":1,\"us\":[]}}\n",
+            "{\"inductive\":{\"types\":[{\"name\":1,\"type\":0,\"levelParams\":[]}],\"ctors\":[],\"recs\":[]}}\n",
+            "{\"axiom\":{\"name\":2,\"type\":1,\"levelParams\":[]}}\n",
+        );
+        let err_p = cache.analyze_delta_bytes(forged_propext.as_bytes()).expect_err("forged propext");
+        assert_eq!(err_p.code, E_OPTB_DELTA_BASE_DIGEST_MISMATCH);
+        assert!(err_p.message.contains("propext"));
+
+        // Negative control C: mutated cached base theorem fails closed with E_OPTB_DELTA_BASE_DIGEST_MISMATCH.
+        let mutated_thm = concat!(
+            "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
+            "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"optb_target_prop\"}}\n",
+            "{\"ie\":0,\"sort\":0}\n",
+            "{\"def\":{\"name\":1,\"type\":0,\"value\":0,\"levelParams\":[],\"safety\":\"safe\"}}\n",
+        );
+        let err_m = cache.analyze_delta_bytes(mutated_thm.as_bytes()).expect_err("mutated base thm");
+        assert_eq!(err_m.code, E_OPTB_DELTA_BASE_DIGEST_MISMATCH);
+        assert!(err_m.message.contains("optb_target_prop"));
+
+        // Admitting the second verified candidate adds exactly 2 decls and yields 0 delta on re-check.
+        let newly = cache.admit_verified_replay(&cand_verified, summary.verdict()).expect("admit cand");
+        assert_eq!(newly, 2);
+        assert_eq!(cache.admitted_replay_count(), 2);
+        let after = cache.analyze_delta_verified(&cand_verified).expect("re-check");
+        assert_eq!(after.delta_decls(), 0);
+        assert_eq!(after.cached_base_decls(), cand_verified.dag_decl_count());
     }
 }
