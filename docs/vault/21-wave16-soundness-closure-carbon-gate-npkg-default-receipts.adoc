@@ -1,0 +1,62 @@
+= Wave 16, Soundness Audit Closure (Carbon Gate PASS), and Default `.npkg` Container Receipts
+:scope: noble
+:revdate: 2026-12-10
+:status: verified
+
+== 1. Executive Summary
+
+This vault note records verified receipts across three coordinated milestones on `OnixResearch/noble-lang` (and upstream `brittonr/chaoscontrol`):
+
+1. **Adversarial Soundness Audit Closure (`14/15 CLOSED`, `H5` code/tooling closed; Independent Carbon Gate `PASS` — `0 P0 / 0 P1 / 0 P2`):**
+   Closed all critical (`C1`, `C2`, `C3`), high (`H1`–`H4`, plus `H5` code/tooling), and medium (`M1`–`M7`) findings, then ran a ruthless read-only adversarial gate check on `gemini-4-carbon-high` (probed `underclass/claude-fable-5-2`, `underclass/claude-opus-5-5`, `underclass/gpt-6.2-astra`, `underclass/gpt-6-astra`, `mesh/gpt-6.2-astra`, `opencode-zen/*`, and `openrouter/*` first; all returned `429`/`401`/`402`). The Carbon gate caught `4 P1 + 2 P2` real bypass vectors (`P1-1..P1-4`, `P2-1..P2-2`), all 6 were closed and re-verified on `842ceb26`, earning final gate sign-off **`PASS` (`0 P0`, `0 P1`, `0 P2`, `18/18` TCB invariants clean)**.
+2. **Default `.npkg` Single-File Page-Aligned Verified Container (`a95dfdbb`, `89393f32`, `72add696`):**
+   Promoted `.npkg` (`NPKG\x01\x00\x00\x00`, 512 B POD header, page-0 flat symtab, 4096 B page-aligned `exec_text` + `payload`, zero-only padding, embedded `witness` receipts + `approval` SP 800-208 LMS envelope, out-of-TCB `sqlite3` SQL export) to Noble's default build, verification, QUIC hot-swap, and zero-copy `mmap` execution format (`3.25x` faster warm-fd load+call than `dlopen`, `1.0007x` hot-call parity, `18x–41x` faster direct `mmap` than `fork+execve`).
+3. **Wave 16 Performance, Determinism, & Audit Closure:**
+   - **Triple-kernel-proved radix-$2^{64}$ `noble_poly1305_fast` (`1f31f2c1`):** `454 B` (`7.04x` smaller), `72 B` stack, **`228.85 ns` median / `205.46 ns` p10 (`4,267.3 MiB/s`)** — **`7.29x` faster** than Wave 15 and **`2.82x` faster than `clang 21.1.8 -O3 -march=native` (`644.31 ns`)**.
+   - **Bounded early-exit `StoreWorldStmt::BreakIf` (`049d845c`):** Pure Lean `NobleBoundedBreakSem.lean` triple-kernel proved; 256-node 12 B relptr BST lookup accelerated **`283.94 ns -> 21.83 ns` (`13.01x` faster, `1.24x` faster than `clang -O3 -march=native` `27.06 ns`)**.
+   - **Live bare-metal ChaosControl PVH DST (`802ecef1` + upstream `brittonr/chaoscontrol @ 2d98c3b1`):** Added `DeterministicVm::enqueue_serial_input` / `run_until_bounded` / `chaoscontrol-pvh-run` upstream (`810/810` tests); proved `Run A == Run B == VmSnapshot/restore` (`13/13` serial commands, 3 pre-boot tamper controls) on the `73,728 B` Zero-C11 Pure Noble Static-PVH OS via Lattice DAG `workflows/noble-pvh-chaoscontrol-dst.ncl`.
+   - **`audit-w15` Final Sign-Off (`1086f73a`, `b33658e2`):** All `4 P1 + 3 P2` + 3 follow-ups closed (`0 P0 / 0 P1 / 0 P2`).
+
+== 2. Soundness Audit Closure & Carbon Gate Matrix (`842ceb26`)
+
+| ID | Status | Key Closure Artifacts & Verification |
+|---|---|---|
+| `C1` | CLOSED | `option_b_sandbox.rs` enforces `target_nonbase_refs ⊆ value_bound_consts` (`E_OPTB_UNBOUND_NONBASE_CONST`), checks `ExactDefValueAst` & `BehavioralSpecAstDigest` transitive helpers (`P1-2`); `noble-witness-check/src/option_b.rs` enforces `--ssa` referenced `StoreWorldProg` & `StoreWorldEntryPre` binding (`P1-1`). |
+| `C2` | CLOSED | Consumer-owned `option_b_stmt_builder.rs` + `certify_option_b_from_ssa` / `certify_option_b_export_from_ssa`; `OptionBStatementAuthority` (`Serialize`-only) bound into `receipt_blake3` and enforced by `ReleasePolicy::pinned_435_consumer_only()` (`P1-3`); LIVE triple-kernel `option_b_facade -- --ignored` PASS on 4,226 B ChaCha20. |
+| `C3` | CLOSED | `noble-spec/v2` hashes comment-stripped canonical behavioral Lean definitions (`tools/noble-spec-dossier/dossier.mjs`); 4 frozen `*.v2.json` crypto dossiers verified on disk; all 5 headline crypto Option B proof suites bound directly to their frozen `*.v2.json` `spec_id`s (`P1-4`). |
+| `H1` | CLOSED | `VerificationDepth` (`CompilationVerified` vs `SpecVerified`, `Serialize`-only) bound into `receipt_blake3`, default `CompilationVerified`, `--require-spec-verified` fail-closed. |
+| `H2` | CLOSED | `NobleCtLeakageByteSem.lean` (triple-kernel: `nanoda_bin` 8 MiB `6,428` decls, `con-ron` `5,876`, `leanchecker-paranoid --fresh`): instruction-derived `CtLeakEvent` proving `mlkem1024_ct_select` (399 B) & `mldsa87_verify_gate` (603 B) branchless/CT, honest 1-bit verdict branch disclosure at PC 114 for `rfc8439_ct_verify` (167 B), and formal refutation of a 43 B secret-branching counterexample. |
+| `H3` | CLOSED | `scripts/tcb-footprint-report.mjs` + synced `README.md` / `AGENTS.md`: `crates/noble-pcc/src/` `17,269` prod LOC (`-84.6%` vs Wave 1), `noble-witness-check` `5,731` prod LOC, `noble-pcc-core` `13,532`, `noble-ssa` `19,312`–`28,873` = **`55,844`–`65,405` Rust prod LOC** + `48,183`–`73,532` Lean base LOC (`noble-pcc-legacy` `66,806` disclosed separately). |
+| `H4` | CLOSED | `docs/nssa-roadmap.md` Option A/B reconciliation + live C1-value-bound non-empty `[lc] : List LinkedCallee` Option B proof (`option_b_linked_callee_proof.rs`, `con_ron_decls=4827`, `nanoda_stack=8388608`, 2 tamper controls PASS). |
+| `H5` | TOOLING CLOSED (Operational Ceremony Open) | `dossier.mjs` fails closed on `self_generated_not_cryptographic_signature` & bot names (`human_approved: false`, explicit `cryptographic_signature_verified: false` JS note `P2-1`); out-of-repo crash-safe `tools/noble-human-signer/` CLI ready for offline human HSS key ceremony. |
+| `M1` | CLOSED | 6-dimension `preconditionImplies` lattice in `dossier.mjs` + `verify-noble-json.mjs` (`E_SUBSUMPTION_MISSING_PRECONDITION` / `E_SUBSUMPTION_STRONGER_PRECONDITION`). |
+| `M2` | CLOSED | `corpus_mutation_kill_rate` + non-omittable `mutation_evidence_scope` + `independent_human_review_required: true`. |
+| `M3` | CLOSED | `crates/noble-pcc/tests/ct_leakage_and_isa_conformance.rs`: `7,367` live AMD Zen 5 instruction-level ISA conformance checks across 19 instruction families (`0` mismatches). |
+| `M4` | CLOSED | `flake.nix` `.#verifierProvenance` pins all 7 verifier binary SHA-256s + Nix prefix; `scripts/verify-vermilion-core.sh` pins `brittonr/vermilion` revision fail-closed (`E_VERMILION_REVISION_MISMATCH`). |
+| `M5` | CLOSED | 2-level SP 800-208 / RFC 8554 HSS/LMS verifier (`H5xH5 = 1,024`, `H10xH10 = 1,048,576`) in `crates/noble-pcc/src/pqc_lms.rs` + crash-safe pre-advance monotonic OTS signer `tools/noble-human-signer/`. |
+| `M6` | CLOSED | Single canonical NSSA docs (`README.md`, `AGENTS.md`, `docs/vault/`); archived pre-NSSA v0 banners in `REVIEW.md` and `specs/README.md`. |
+| `M7` | CLOSED | Honest piece-wise PQC & Keccak `len <= 1,024` disclosures in `README.md`; `0` `#[allow(...)]` across all of `crates/noble-pcc/src/` enforced in `check-tcb-hygiene.sh`; removed silent `Default`/`#[serde(default)]` on `OomSuccessRegion` in `crates/noble-pcc-legacy/src/linkset.rs`. |
+
+== 3. Default `.npkg` Container & Live Zero-Copy Execution Receipts (`a95dfdbb`..`72add696`)
+
+* **Trusted Zero-Unsafe Verifier (`crates/noble-witness-check/src/npkg.rs`):** `#![forbid(unsafe_code)]`, `0 #[allow]`, `0` SQLite/new Cargo deps, `0` Octet errors (`17/17` tests PASS). Verifies 512 B POD header + `header_blake3`, `4096 B` alignment, strict zero-only gap padding (`E_NPKG_NONZERO_PADDING`), all 6 section BLAKE3s, cryptographic byte-for-byte `exec_text == ELF64 PF_X` equivalence (`E_NPKG_EXEC_TEXT_MISMATCH`), 1-to-1 flat symtab ↔ `.dynsym` bijection (`E_NPKG_SYMTAB_MISMATCH`), embedded SP 800-208 LMS `approval` + 9-symbol Option B `witness`, and `--require-replayed` live triple-kernel replay.
+* **Reusable C99 Zero-Copy Loader (`tools/noble-pack/include/noble_npkg.h`):** Standalone C99 + runtime-dispatched 16-way AVX-512 BLAKE3 header; verifies full container integrity BEFORE direct `mmap(fd, exec_text_off, exec_text_len, PROT_READ|PROT_EXEC, MAP_PRIVATE)` (`0` `dlopen`, `0` `-ldl`, `0` `ld-linux.so`).
+* **AMD Zen 5 Benchmark Summary (`tools/noble-pack/`):**
+  - Warm-fd zero-copy `mmap` load+call: **`3.29 us`** vs `dlopen` **`10.68 us`** (**`3.25x` faster**).
+  - Hot-call steady-state: **`1.0007x`** parity (`5.05 ns` vs `5.05 ns`).
+  - Direct zero-copy `mmap` vs `fork+execve`: **`8.10 us`** cold / **`3.55 us`** warm vs **`146.07 us`** (**`18x–41x` faster**); daemon-cached `memfd` `0.99x` (`144.09 us`); cold `memfd`+B3 `1.32x` (`192.20 us`).
+* **Default Pipeline Verification (`bun tools/noble-crypto-so/verify-and-smoke.mjs` — `6/6` LIVE PASS):**
+  - `[1/6]` Default `libnoble_crypto.npkg` (`42,536 B`) + `libnoble_crypto.so` (`17,960 B`, `unverified_rx=0 B`).
+  - `[2/6]` `noble-witness-check verify-npkg --require-replayed` (`schema: "noble-witness-check-npkg/v1"`, `status: "verified_live_replayed"`, `9/9` symbols triple-kernel replayed, `unverified_text_bytes: 0`, `wx_clean: true`).
+  - `[3/6]` All `.npkg` + `.so` fail-closed tamper/replay/IFUNC negative controls PASS.
+  - `[4/6]` Live Zen 5 zero-copy `mmap` 9-kernel KATs via `noble_npkg.h` (`0` `dlopen`, `6` pre-`mmap` tamper controls rejected with `0 PROT_EXEC mmaps`).
+  - `[5/6]` Live Zen 5 `PROT_NONE` + poisoned-stack ABI fuzz (`11,449` calls, `0` mismatches, `0` SIGSEGV, `0` clobbers).
+  - `[6/6]` Live `noble-iroh-store` QUIC default `--verify-mode npkg` + atomic `.npkg` hot-swap (`rev1` -> `E_NPKG_SECTION_HASH_MISMATCH` tamper kill -> `rev2`, `41/41` tests, `0` Octet findings).
+
+== 4. Workspace Hygiene & Gate Summary
+
+* `./scripts/check-tcb-hygiene.sh`: **10/10 PASS** (`prod_loc=17269 <= 17269`, `AGENTS.md 14306 <= 22000`, `0` stray `.olean`s, `0 #[allow]` across `crates/noble-pcc/src/`).
+* `bun scripts/check-tcb-rule-ledger.mjs`: **30/30 rules**, `72` symbols, `100` tests, `21` bedrock files, `tcb_lock_verified: true`.
+* `cargo-octet check`: **`Errors: 0`** across all 4 TCB crates (`tools/noble-iroh-store`: `Findings: 0`, `Errors: 0`).
+
+Upstream Friction: brittonr/chaoscontrol: missing public DeterministicVm::enqueue_serial_input / run_until_bounded and PVH CLI runner -> fixed upstream in local main commit 2d98c3b1 (810/810 tests PASS) and consumed end-to-end in 802ecef1
