@@ -166,6 +166,9 @@ pub struct SuperoptPassStats {
     pub imm_shift_folded: usize,
     pub imm_mul_folded: usize,
     pub mov32_zext_folded: usize,
+    pub rol64_fusions: usize,
+    pub rol32_fusions: usize,
+    pub alu32_wrap_folded: usize,
     pub disp_mem_folded: usize,
     pub addr_index_folded: usize,
     pub lea_folded: usize,
@@ -174,6 +177,77 @@ pub struct SuperoptPassStats {
     pub avx2_add32_8x_loops: usize,
     pub avx2_copy32_loops: usize,
     pub avx2_instructions_emitted: usize,
+}
+
+/// Optional output paths written by `noble-lower compile-store-world-superopt`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SuperoptCliOutputs {
+    pub elf_path: Option<String>,
+    pub bin_path: Option<String>,
+    pub witness_path: Option<String>,
+}
+
+/// Strictly data-only CLI JSON summary emitted by `noble-lower compile-store-world-superopt`.
+/// Contains ZERO Lean code, ZERO proof terms, and ZERO verification status claims.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SuperoptCliOutput {
+    pub schema: String,
+    pub status: String,
+    pub trust_role: String,
+    pub fn_name: String,
+    pub ssa_blake3: String,
+    pub text_bytes: usize,
+    pub baseline_text_bytes: usize,
+    pub regalloc_text_bytes: usize,
+    pub size_reduction_vs_baseline_pct: f64,
+    pub size_reduction_vs_regalloc_pct: f64,
+    pub frame_bytes: usize,
+    pub baseline_frame_bytes: usize,
+    pub static_stack_bound_bytes: usize,
+    pub saved_callee_regs: Vec<String>,
+    pub text_blake3: String,
+    pub raw_text_blake3: String,
+    pub elf_blake3: String,
+    pub isa_required: String,
+    pub witness: SuperoptWitness,
+    pub outputs: SuperoptCliOutputs,
+}
+
+/// Construct the deterministic data-only JSON receipt for `noble-lower compile-store-world-superopt`.
+pub fn build_superopt_cli_output(
+    artifact: &SuperoptStoreWorldArtifact,
+    baseline_text_bytes: usize,
+    baseline_frame_bytes: usize,
+    outputs: SuperoptCliOutputs,
+) -> SuperoptCliOutput {
+    let size_reduction_vs_baseline_pct = if baseline_text_bytes > 0 {
+        ((baseline_text_bytes as f64 - artifact.text_len as f64) * 100.0)
+            / (baseline_text_bytes as f64)
+    } else {
+        0.0
+    };
+    SuperoptCliOutput {
+        schema: "noble-lower-compile-store-world-superopt/v1".to_string(),
+        status: "ok".to_string(),
+        trust_role: "untrusted_compiler_zero_lean_emission".to_string(),
+        fn_name: artifact.fn_name.clone(),
+        ssa_blake3: artifact.ssa_blake3.clone(),
+        text_bytes: artifact.text_len,
+        baseline_text_bytes,
+        regalloc_text_bytes: artifact.baseline_regalloc_text_len,
+        size_reduction_vs_baseline_pct,
+        size_reduction_vs_regalloc_pct: artifact.size_reduction_pct,
+        frame_bytes: artifact.frame_bytes,
+        baseline_frame_bytes,
+        static_stack_bound_bytes: artifact.static_stack_bound_bytes,
+        saved_callee_regs: artifact.saved_callee_regs.clone(),
+        text_blake3: artifact.text_blake3.clone(),
+        raw_text_blake3: artifact.raw_text_blake3.clone(),
+        elf_blake3: artifact.elf_blake3.clone(),
+        isa_required: artifact.witness.isa_required.clone(),
+        witness: artifact.witness.clone(),
+        outputs,
+    }
 }
 
 /// Strictly data-only witness emitted by `compile_store_world_superopt`.
@@ -246,10 +320,91 @@ pub struct SuperoptSiliconParityReport {
 enum SlotLoc {
     Const(u64),
     FusedCond,
+    FusedTemp,
     FoldedAddr { base_idx_slot: usize, disp: i32 },
     Reg(Gpr),
     Stack(u32),
     Dead,
+}
+
+/// Peephole-fused multi-statement pattern recognized in a flattened `StoreWorldStmt` sequence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FusedPeephole {
+    /// 64-bit constant rotate left (`rol r64, k`, or `ror r64, 1` when `k == 63`).
+    Rol64Imm {
+        src_x: usize,
+        shamt: u8,
+        dst: usize,
+        consumed: usize,
+    },
+    /// 64-bit variable rotate left (`rol r64, cl`) where `rsub = sub 64, rot` precedes in the same block.
+    Rol64Var {
+        src_x: usize,
+        rot_slot: usize,
+        dst: usize,
+        consumed: usize,
+    },
+    /// 32-bit constant rotate left (`rol r32, k`, or `ror r32, 1` when `k == 31`),
+    /// zero-extending to 64 bits (soundly gated by `known_u32_slots.contains(&src_x)`).
+    Rol32Imm {
+        src_x: usize,
+        shamt: u8,
+        dst: usize,
+        consumed: usize,
+    },
+    /// 32-bit wrapping addition `(lhs + rhs) & 0xffffffff` -> 2–3 byte `add dst32, src32/imm`.
+    Add32Wrap {
+        lhs: usize,
+        rhs: usize,
+        dst: usize,
+        consumed: usize,
+    },
+    /// 32-bit wrapping multiply-by-u32-const `(src_x * imm32) & 0xffffffff` -> `imul dst32, src32, imm32`.
+    Mul32ImmWrap {
+        src_x: usize,
+        imm32: i32,
+        dst: usize,
+        consumed: usize,
+    },
+}
+
+impl FusedPeephole {
+    const fn consumed(self) -> usize {
+        match self {
+            Self::Rol64Imm { consumed, .. }
+            | Self::Rol64Var { consumed, .. }
+            | Self::Rol32Imm { consumed, .. }
+            | Self::Add32Wrap { consumed, .. }
+            | Self::Mul32ImmWrap { consumed, .. } => consumed,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PeepholeMatch {
+    kind: FusedPeephole,
+    dead_temps: [usize; 3],
+    dead_temp_len: usize,
+}
+
+impl PeepholeMatch {
+    fn with_temps(kind: FusedPeephole, temps: &[usize]) -> Self {
+        let mut dead_temps = [0usize; 3];
+        let mut len = 0usize;
+        for &t in temps.iter().take(3) {
+            dead_temps[len] = t;
+            len += 1;
+        }
+        Self {
+            kind,
+            dead_temps,
+            dead_temp_len: len,
+        }
+    }
+
+    fn temps(&self) -> &[usize] {
+        &self.dead_temps[..self.dead_temp_len]
+    }
 }
 
 /// Derived base+const pointer provenance (`slot == root_slot + const_off`) for static alias proofs.
@@ -1128,6 +1283,708 @@ fn find_foldable_addr_indices(
     }
 }
 
+/// Sound greatest-fixed-point analysis computing slots whose value is guaranteed `<= 0xFFFF_FFFF`
+/// (upper 32 bits always zero) at every program point.
+///
+/// At function entry, all non-argument slots (`>= arity`) are initialized to `0 <= 0xFFFF_FFFF`.
+/// Argument slots (`< arity`) and `ForLoop` iterator slots are conservatively excluded.
+/// Any slot whose every write preserves `<= 0xFFFF_FFFF` (assuming operands in the candidate set
+/// satisfy `<= 0xFFFF_FFFF`) remains in the set by induction on execution steps.
+fn collect_known_u32_slots(
+    stmt: &StoreWorldStmt,
+    consts: &BTreeMap<usize, u64>,
+    arity: usize,
+    num_slots: usize,
+) -> BTreeSet<usize> {
+    fn collect_iter_slots(stmt: &StoreWorldStmt, iters: &mut BTreeSet<usize>) {
+        match stmt {
+            StoreWorldStmt::Pair(a, b) => {
+                collect_iter_slots(a, iters);
+                collect_iter_slots(b, iters);
+            }
+            StoreWorldStmt::IfNz {
+                then_body,
+                else_body,
+                ..
+            } => {
+                collect_iter_slots(then_body, iters);
+                collect_iter_slots(else_body, iters);
+            }
+            StoreWorldStmt::ForLoop {
+                iter_slot, body, ..
+            } => {
+                iters.insert(*iter_slot);
+                collect_iter_slots(body, iters);
+            }
+            _ => {}
+        }
+    }
+
+    fn slot_is_u32(s: usize, known: &BTreeSet<usize>, consts: &BTreeMap<usize, u64>) -> bool {
+        known.contains(&s) || consts.get(&s).is_some_and(|&v| v <= 0xffff_ffff)
+    }
+
+    fn prune_non_u32_writes(
+        stmt: &StoreWorldStmt,
+        consts: &BTreeMap<usize, u64>,
+        known: &mut BTreeSet<usize>,
+        changed: &mut bool,
+    ) {
+        match stmt {
+            StoreWorldStmt::Nop | StoreWorldStmt::Store { .. } | StoreWorldStmt::StoreBE { .. } => {}
+            StoreWorldStmt::Pair(a, b) => {
+                prune_non_u32_writes(a, consts, known, changed);
+                prune_non_u32_writes(b, consts, known, changed);
+            }
+            StoreWorldStmt::IfNz {
+                then_body,
+                else_body,
+                ..
+            } => {
+                prune_non_u32_writes(then_body, consts, known, changed);
+                prune_non_u32_writes(else_body, consts, known, changed);
+            }
+            StoreWorldStmt::ForLoop { body, .. } => {
+                prune_non_u32_writes(body, consts, known, changed);
+            }
+            StoreWorldStmt::SetConst { dst, imm } => {
+                if *imm > 0xffff_ffff && known.remove(dst) {
+                    *changed = true;
+                }
+            }
+            StoreWorldStmt::Copy { dst, src } => {
+                if !slot_is_u32(*src, known, consts) && known.remove(dst) {
+                    *changed = true;
+                }
+            }
+            StoreWorldStmt::Load { width, dst, .. } | StoreWorldStmt::LoadBE { width, dst, .. } => {
+                let ok = matches!(width, LoadWidth::U8 | LoadWidth::U16 | LoadWidth::U32);
+                if !ok && known.remove(dst) {
+                    *changed = true;
+                }
+            }
+            StoreWorldStmt::BinOp { op, dst, lhs, rhs } => {
+                let ok = match op {
+                    ScalarBinOp::Band => {
+                        slot_is_u32(*lhs, known, consts) || slot_is_u32(*rhs, known, consts)
+                    }
+                    ScalarBinOp::Bor | ScalarBinOp::Bxor => {
+                        slot_is_u32(*lhs, known, consts) && slot_is_u32(*rhs, known, consts)
+                    }
+                    ScalarBinOp::Shr => {
+                        slot_is_u32(*lhs, known, consts)
+                            || consts
+                                .get(rhs)
+                                .is_some_and(|&sh| (sh & 63) >= 32)
+                    }
+                    ScalarBinOp::Eq
+                    | ScalarBinOp::Ne
+                    | ScalarBinOp::Ult
+                    | ScalarBinOp::Ule
+                    | ScalarBinOp::Slt
+                    | ScalarBinOp::Sle => true,
+                    ScalarBinOp::Add | ScalarBinOp::Sub | ScalarBinOp::Mul | ScalarBinOp::Shl => {
+                        false
+                    }
+                };
+                if !ok && known.remove(dst) {
+                    *changed = true;
+                }
+            }
+            StoreWorldStmt::Call { dst, .. } | StoreWorldStmt::CallSW { dst, .. } => {
+                if known.remove(dst) {
+                    *changed = true;
+                }
+            }
+        }
+    }
+
+    let mut iters = BTreeSet::new();
+    collect_iter_slots(stmt, &mut iters);
+
+    let mut known = BTreeSet::new();
+    for s in arity..num_slots {
+        if !iters.contains(&s) {
+            known.insert(s);
+        }
+    }
+
+    loop {
+        let mut changed = false;
+        prune_non_u32_writes(stmt, consts, &mut known, &mut changed);
+        if !changed {
+            break;
+        }
+    }
+    known
+}
+
+fn collect_loop_iter_slots(stmt: &StoreWorldStmt, iters: &mut BTreeSet<usize>) {
+    match stmt {
+        StoreWorldStmt::Pair(a, b) => {
+            collect_loop_iter_slots(a, iters);
+            collect_loop_iter_slots(b, iters);
+        }
+        StoreWorldStmt::IfNz {
+            then_body,
+            else_body,
+            ..
+        } => {
+            collect_loop_iter_slots(then_body, iters);
+            collect_loop_iter_slots(else_body, iters);
+        }
+        StoreWorldStmt::ForLoop {
+            iter_slot, body, ..
+        } => {
+            iters.insert(*iter_slot);
+            collect_loop_iter_slots(body, iters);
+        }
+        _ => {}
+    }
+}
+
+/// Update local straight-line `rsub = 64 - rot` bindings for a statement in a flattened block.
+/// Invalidates any binding whose `rot` or `rsub` is written by `stmt` (including nested bodies).
+fn update_sub64_defs_for_stmt(
+    stmt: &StoreWorldStmt,
+    sub64_defs: &mut BTreeMap<usize, usize>,
+    consts: &BTreeMap<usize, u64>,
+    eligible_temps: &BTreeSet<usize>,
+) {
+    if !sub64_defs.is_empty() {
+        let mut stmt_writes = BTreeMap::new();
+        collect_written_slots(stmt, &mut stmt_writes);
+        if !stmt_writes.is_empty() {
+            sub64_defs.retain(|rsub, rot| {
+                !stmt_writes.contains_key(rsub) && !stmt_writes.contains_key(rot)
+            });
+        }
+    }
+    if let StoreWorldStmt::BinOp {
+        op: ScalarBinOp::Sub,
+        dst,
+        lhs,
+        rhs,
+    } = stmt
+    {
+        if consts.get(lhs).copied() == Some(64) && *rhs != *dst && eligible_temps.contains(dst) {
+            sub64_defs.insert(*dst, *rhs);
+        }
+    }
+}
+
+fn match_u32_mask_operand(
+    lhs: usize,
+    rhs: usize,
+    consts: &BTreeMap<usize, u64>,
+) -> Option<usize> {
+    if consts.get(&rhs).copied() == Some(0xffff_ffff) {
+        Some(lhs)
+    } else if consts.get(&lhs).copied() == Some(0xffff_ffff) {
+        Some(rhs)
+    } else {
+        None
+    }
+}
+
+struct PeepholeCtx<'a> {
+    consts: &'a BTreeMap<usize, u64>,
+    known_u32: &'a BTreeSet<usize>,
+    eligible_temps: &'a BTreeSet<usize>,
+}
+
+/// Shared deterministic peephole matcher used identically by planning, liveness, and codegen.
+fn match_peephole_at(
+    seq: &[&StoreWorldStmt],
+    idx: usize,
+    sub64_defs: &BTreeMap<usize, usize>,
+    ctx: &PeepholeCtx<'_>,
+) -> Option<PeepholeMatch> {
+    let consts = ctx.consts;
+    let known_u32 = ctx.known_u32;
+    let temp_ok = |s: usize| ctx.eligible_temps.contains(&s);
+    let is_u32 = |s: usize| {
+        known_u32.contains(&s) || consts.get(&s).is_some_and(|&v| v <= 0xffff_ffff)
+    };
+
+    // 1. 32-bit masked constant rotate (`rol r32, k` / `ror r32, 1`, 4 stmts):
+    if idx + 3 < seq.len() {
+        // Variant R3a:
+        //   t1  = shl x, k
+        //   t1m = and t1, 0xffffffff
+        //   t2  = shr x, (32 - k)
+        //   dst = or/xor t1m, t2
+        if let (
+            StoreWorldStmt::BinOp {
+                op: ScalarBinOp::Shl,
+                dst: t1,
+                lhs: x1,
+                rhs: k_slot,
+            },
+            StoreWorldStmt::BinOp {
+                op: ScalarBinOp::Band,
+                dst: t1m,
+                lhs: m_lhs,
+                rhs: m_rhs,
+            },
+            StoreWorldStmt::BinOp {
+                op: ScalarBinOp::Shr,
+                dst: t2,
+                lhs: x2,
+                rhs: rk_slot,
+            },
+            StoreWorldStmt::BinOp {
+                op: comb_op,
+                dst,
+                lhs: c_lhs,
+                rhs: c_rhs,
+            },
+        ) = (seq[idx], seq[idx + 1], seq[idx + 2], seq[idx + 3])
+        {
+            if matches!(comb_op, ScalarBinOp::Bor | ScalarBinOp::Bxor)
+                && *x1 == *x2
+                && is_u32(*x1)
+                && match_u32_mask_operand(*m_lhs, *m_rhs, consts) == Some(*t1)
+                && ((*c_lhs == *t1m && *c_rhs == *t2) || (*c_lhs == *t2 && *c_rhs == *t1m))
+                && *t1 != *x1
+                && *t1m != *x1
+                && *t2 != *x1
+                && *t1 != *t1m
+                && *t1 != *t2
+                && *t1m != *t2
+                && *dst != *t1
+                && *dst != *t1m
+                && *dst != *t2
+                && temp_ok(*t1)
+                && temp_ok(*t1m)
+                && temp_ok(*t2)
+            {
+                if let (Some(&k_raw), Some(&rk_raw)) = (consts.get(k_slot), consts.get(rk_slot)) {
+                    let k = k_raw & 63;
+                    let rk = rk_raw & 63;
+                    if (1..=31).contains(&k) && k + rk == 32 {
+                        return Some(PeepholeMatch::with_temps(
+                            FusedPeephole::Rol32Imm {
+                                src_x: *x1,
+                                shamt: k as u8,
+                                dst: *dst,
+                                consumed: 4,
+                            },
+                            &[*t1, *t1m, *t2],
+                        ));
+                    }
+                }
+            }
+        }
+
+        // Variant R3b:
+        //   t2  = shr x, (32 - k)
+        //   t1  = shl x, k
+        //   t1m = and t1, 0xffffffff
+        //   dst = or/xor t1m, t2
+        if let (
+            StoreWorldStmt::BinOp {
+                op: ScalarBinOp::Shr,
+                dst: t2,
+                lhs: x2,
+                rhs: rk_slot,
+            },
+            StoreWorldStmt::BinOp {
+                op: ScalarBinOp::Shl,
+                dst: t1,
+                lhs: x1,
+                rhs: k_slot,
+            },
+            StoreWorldStmt::BinOp {
+                op: ScalarBinOp::Band,
+                dst: t1m,
+                lhs: m_lhs,
+                rhs: m_rhs,
+            },
+            StoreWorldStmt::BinOp {
+                op: comb_op,
+                dst,
+                lhs: c_lhs,
+                rhs: c_rhs,
+            },
+        ) = (seq[idx], seq[idx + 1], seq[idx + 2], seq[idx + 3])
+        {
+            if matches!(comb_op, ScalarBinOp::Bor | ScalarBinOp::Bxor)
+                && *x1 == *x2
+                && is_u32(*x1)
+                && match_u32_mask_operand(*m_lhs, *m_rhs, consts) == Some(*t1)
+                && ((*c_lhs == *t1m && *c_rhs == *t2) || (*c_lhs == *t2 && *c_rhs == *t1m))
+                && *t1 != *x1
+                && *t1m != *x1
+                && *t2 != *x1
+                && *t1 != *t1m
+                && *t1 != *t2
+                && *t1m != *t2
+                && *dst != *t1
+                && *dst != *t1m
+                && *dst != *t2
+                && temp_ok(*t1)
+                && temp_ok(*t1m)
+                && temp_ok(*t2)
+            {
+                if let (Some(&k_raw), Some(&rk_raw)) = (consts.get(k_slot), consts.get(rk_slot)) {
+                    let k = k_raw & 63;
+                    let rk = rk_raw & 63;
+                    if (1..=31).contains(&k) && k + rk == 32 {
+                        return Some(PeepholeMatch::with_temps(
+                            FusedPeephole::Rol32Imm {
+                                src_x: *x1,
+                                shamt: k as u8,
+                                dst: *dst,
+                                consumed: 4,
+                            },
+                            &[*t2, *t1, *t1m],
+                        ));
+                    }
+                }
+            }
+        }
+
+        // Variant R3c:
+        //   t1  = shl/shr x, s1
+        //   t2  = shr/shl x, s2
+        //   t3  = or/xor t1, t2
+        //   dst = and t3, 0xffffffff
+        if let (
+            StoreWorldStmt::BinOp {
+                op: op1,
+                dst: t1,
+                lhs: x1,
+                rhs: s1_slot,
+            },
+            StoreWorldStmt::BinOp {
+                op: op2,
+                dst: t2,
+                lhs: x2,
+                rhs: s2_slot,
+            },
+            StoreWorldStmt::BinOp {
+                op: comb_op,
+                dst: t3,
+                lhs: c_lhs,
+                rhs: c_rhs,
+            },
+            StoreWorldStmt::BinOp {
+                op: ScalarBinOp::Band,
+                dst,
+                lhs: m_lhs,
+                rhs: m_rhs,
+            },
+        ) = (seq[idx], seq[idx + 1], seq[idx + 2], seq[idx + 3])
+        {
+            let shift_pair = match (*op1, *op2) {
+                (ScalarBinOp::Shl, ScalarBinOp::Shr) => Some((*s1_slot, *s2_slot)),
+                (ScalarBinOp::Shr, ScalarBinOp::Shl) => Some((*s2_slot, *s1_slot)),
+                _ => None,
+            };
+            if let Some((k_slot, rk_slot)) = shift_pair {
+                if matches!(comb_op, ScalarBinOp::Bor | ScalarBinOp::Bxor)
+                    && *x1 == *x2
+                    && is_u32(*x1)
+                    && ((*c_lhs == *t1 && *c_rhs == *t2) || (*c_lhs == *t2 && *c_rhs == *t1))
+                    && match_u32_mask_operand(*m_lhs, *m_rhs, consts) == Some(*t3)
+                    && *t1 != *x1
+                    && *t2 != *x1
+                    && *t3 != *x1
+                    && *t1 != *t2
+                    && *t1 != *t3
+                    && *t2 != *t3
+                    && *dst != *t1
+                    && *dst != *t2
+                    && *dst != *t3
+                    && temp_ok(*t1)
+                    && temp_ok(*t2)
+                    && temp_ok(*t3)
+                {
+                    if let (Some(&k_raw), Some(&rk_raw)) =
+                        (consts.get(&k_slot), consts.get(&rk_slot))
+                    {
+                        let k = k_raw & 63;
+                        let rk = rk_raw & 63;
+                        if (1..=31).contains(&k) && k + rk == 32 {
+                            return Some(PeepholeMatch::with_temps(
+                                FusedPeephole::Rol32Imm {
+                                    src_x: *x1,
+                                    shamt: k as u8,
+                                    dst: *dst,
+                                    consumed: 4,
+                                },
+                                &[*t1, *t2, *t3],
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. 64-bit constant rotate (`rol r64, k` / `ror r64, 1`) and variable rotate (`rol r64, cl`), 3 stmts:
+    if idx + 2 < seq.len() {
+        if let (
+            StoreWorldStmt::BinOp {
+                op: op1,
+                dst: t1,
+                lhs: x1,
+                rhs: s1_slot,
+            },
+            StoreWorldStmt::BinOp {
+                op: op2,
+                dst: t2,
+                lhs: x2,
+                rhs: s2_slot,
+            },
+            StoreWorldStmt::BinOp {
+                op: comb_op,
+                dst,
+                lhs: c_lhs,
+                rhs: c_rhs,
+            },
+        ) = (seq[idx], seq[idx + 1], seq[idx + 2])
+        {
+            let shift_pair = match (*op1, *op2) {
+                (ScalarBinOp::Shl, ScalarBinOp::Shr) => Some((*s1_slot, *s2_slot)),
+                (ScalarBinOp::Shr, ScalarBinOp::Shl) => Some((*s2_slot, *s1_slot)),
+                _ => None,
+            };
+            if let Some((shl_slot, shr_slot)) = shift_pair {
+                if *x1 == *x2
+                    && ((*c_lhs == *t1 && *c_rhs == *t2) || (*c_lhs == *t2 && *c_rhs == *t1))
+                    && *t1 != *x1
+                    && *t2 != *x1
+                    && *t1 != *t2
+                    && *dst != *t1
+                    && *dst != *t2
+                    && temp_ok(*t1)
+                    && temp_ok(*t2)
+                {
+                    // R1: Constant 64-bit rotate (`k in 1..=63`, `k + rk == 64`; `or` or `xor`).
+                    if matches!(comb_op, ScalarBinOp::Bor | ScalarBinOp::Bxor) {
+                        if let (Some(&k_raw), Some(&rk_raw)) =
+                            (consts.get(&shl_slot), consts.get(&shr_slot))
+                        {
+                            let k = k_raw & 63;
+                            let rk = rk_raw & 63;
+                            if (1..=63).contains(&k) && k + rk == 64 {
+                                return Some(PeepholeMatch::with_temps(
+                                    FusedPeephole::Rol64Imm {
+                                        src_x: *x1,
+                                        shamt: k as u8,
+                                        dst: *dst,
+                                        consumed: 3,
+                                    },
+                                    &[*t1, *t2],
+                                ));
+                            }
+                        }
+                    }
+
+                    // R2: Variable 64-bit rotate (`rol r64, cl`):
+                    // Strictly `Bor` only (for `rot % 64 == 0`, `x | x == x == rol(x, 0)`,
+                    // whereas `x ^ x == 0 != x`!).
+                    if *comb_op == ScalarBinOp::Bor
+                        && *t1 != shl_slot
+                        && *t1 != shr_slot
+                        && *t2 != shl_slot
+                        && *t2 != shr_slot
+                    {
+                        if let Some(&rot_slot) = sub64_defs.get(&shr_slot) {
+                            if rot_slot == shl_slot && shr_slot != *dst {
+                                return Some(PeepholeMatch::with_temps(
+                                    FusedPeephole::Rol64Var {
+                                        src_x: *x1,
+                                        rot_slot,
+                                        dst: *dst,
+                                        consumed: 3,
+                                    },
+                                    &[*t1, *t2, shr_slot],
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. 32-bit wrapping Add / Mul-by-const (`(lhs + rhs) & 0xffffffff` / `(x * c) & 0xffffffff`, 2 stmts):
+    if idx + 1 < seq.len() {
+        if let (
+            StoreWorldStmt::BinOp {
+                op: ScalarBinOp::Add,
+                dst: t,
+                lhs,
+                rhs,
+            },
+            StoreWorldStmt::BinOp {
+                op: ScalarBinOp::Band,
+                dst,
+                lhs: m_lhs,
+                rhs: m_rhs,
+            },
+        ) = (seq[idx], seq[idx + 1])
+        {
+            if match_u32_mask_operand(*m_lhs, *m_rhs, consts) == Some(*t)
+                && *dst != *t
+                && temp_ok(*t)
+            {
+                return Some(PeepholeMatch::with_temps(
+                    FusedPeephole::Add32Wrap {
+                        lhs: *lhs,
+                        rhs: *rhs,
+                        dst: *dst,
+                        consumed: 2,
+                    },
+                    &[*t],
+                ));
+            }
+        }
+
+        if let (
+            StoreWorldStmt::BinOp {
+                op: ScalarBinOp::Mul,
+                dst: t,
+                lhs,
+                rhs,
+            },
+            StoreWorldStmt::BinOp {
+                op: ScalarBinOp::Band,
+                dst,
+                lhs: m_lhs,
+                rhs: m_rhs,
+            },
+        ) = (seq[idx], seq[idx + 1])
+        {
+            if match_u32_mask_operand(*m_lhs, *m_rhs, consts) == Some(*t)
+                && *dst != *t
+                && temp_ok(*t)
+            {
+                let mul_imm = if let Some(&c) = consts.get(rhs) {
+                    if !consts.contains_key(lhs) {
+                        Some((*lhs, (c as u32) as i32))
+                    } else {
+                        None
+                    }
+                } else if let Some(&c) = consts.get(lhs) {
+                    if !consts.contains_key(rhs) {
+                        Some((*rhs, (c as u32) as i32))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some((src_x, imm32)) = mul_imm {
+                    return Some(PeepholeMatch::with_temps(
+                        FusedPeephole::Mul32ImmWrap {
+                            src_x,
+                            imm32,
+                            dst: *dst,
+                            consumed: 2,
+                        },
+                        &[*t],
+                    ));
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn count_fused_peephole_temps(
+    stmt: &StoreWorldStmt,
+    ctx: &PeepholeCtx<'_>,
+    fused_counts: &mut BTreeMap<usize, usize>,
+) {
+    let mut seq = Vec::new();
+    flatten_pairs(stmt, &mut seq);
+    let mut sub64_defs = BTreeMap::new();
+    let mut i = 0usize;
+    while i < seq.len() {
+        if let Some(pm) = match_peephole_at(&seq, i, &sub64_defs, ctx) {
+            for &t in pm.temps() {
+                *fused_counts.entry(t).or_insert(0) += 1;
+                sub64_defs.remove(&t);
+            }
+            let consumed = pm.kind.consumed();
+            for s in &seq[i..(i + consumed)] {
+                update_sub64_defs_for_stmt(s, &mut sub64_defs, ctx.consts, ctx.eligible_temps);
+            }
+            i += consumed;
+            continue;
+        }
+        update_sub64_defs_for_stmt(seq[i], &mut sub64_defs, ctx.consts, ctx.eligible_temps);
+        match seq[i] {
+            StoreWorldStmt::IfNz {
+                then_body,
+                else_body,
+                ..
+            } => {
+                count_fused_peephole_temps(then_body, ctx, fused_counts);
+                count_fused_peephole_temps(else_body, ctx, fused_counts);
+            }
+            StoreWorldStmt::ForLoop { body, .. } => {
+                count_fused_peephole_temps(body, ctx, fused_counts);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
+/// Greatest-fixed-point resolution of peephole temporary slots: a slot `t` is dead (`SlotLoc::FusedTemp`)
+/// iff EVERY write and EVERY read of `t` across the entire function (including reused slot names across
+/// separate branches/blocks, e.g. Keccak absorb & squeeze phases!) belongs 1-to-1 to a matched peephole.
+fn resolve_fused_peephole_temps(
+    body: &StoreWorldStmt,
+    consts: &BTreeMap<usize, u64>,
+    writes: &BTreeMap<usize, usize>,
+    reads: &BTreeMap<usize, usize>,
+    known_u32: &BTreeSet<usize>,
+    arity: usize,
+    num_slots: usize,
+) -> BTreeSet<usize> {
+    let mut iter_slots = BTreeSet::new();
+    collect_loop_iter_slots(body, &mut iter_slots);
+
+    let mut eligible = BTreeSet::new();
+    for s in arity..num_slots {
+        let w = writes.get(&s).copied().unwrap_or(0);
+        let r = reads.get(&s).copied().unwrap_or(0);
+        if w >= 1 && w == r && !consts.contains_key(&s) && !iter_slots.contains(&s) {
+            eligible.insert(s);
+        }
+    }
+
+    loop {
+        let pctx = PeepholeCtx {
+            consts,
+            known_u32,
+            eligible_temps: &eligible,
+        };
+        let mut counts = BTreeMap::new();
+        count_fused_peephole_temps(body, &pctx, &mut counts);
+        let mut changed = false;
+        for (&t, &cnt) in &counts {
+            let w = writes.get(&t).copied().unwrap_or(0);
+            let r = reads.get(&t).copied().unwrap_or(0);
+            if cnt != w || cnt != r {
+                if eligible.remove(&t) {
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            return counts.into_keys().collect();
+        }
+    }
+}
+
 struct LiveStats {
     first: Vec<Option<usize>>,
     last: Vec<Option<usize>>,
@@ -1138,6 +1995,8 @@ struct LiveStats {
 struct LiveScanCtx<'a> {
     consts: &'a BTreeMap<usize, u64>,
     writes: &'a BTreeMap<usize, usize>,
+    known_u32: &'a BTreeSet<usize>,
+    fused_temps: &'a BTreeSet<usize>,
     origins: &'a BTreeMap<usize, PtrOrigin>,
     folded_addr: &'a BTreeMap<usize, (usize, i32)>,
     simd_loops: &'a BTreeMap<usize, SimdLoopPlan>,
@@ -1171,7 +2030,77 @@ impl LiveStats {
         ctx: &LiveScanCtx<'_>,
         loop_ord: &mut usize,
     ) {
-        let w = 1u64 << depth.min(12);
+        let mut seq = Vec::new();
+        flatten_pairs(stmt, &mut seq);
+        let w = 1u64 << (depth.min(6) * 3);
+        let pctx = PeepholeCtx {
+            consts: ctx.consts,
+            known_u32: ctx.known_u32,
+            eligible_temps: ctx.fused_temps,
+        };
+        let mut sub64_defs = BTreeMap::new();
+        let mut i = 0usize;
+        while i < seq.len() {
+            if let Some(pm) = match_peephole_at(&seq, i, &sub64_defs, &pctx) {
+                for &t in pm.temps() {
+                    sub64_defs.remove(&t);
+                }
+                let p = self.pos;
+                self.pos += 1;
+                match pm.kind {
+                    FusedPeephole::Rol64Imm { src_x, dst, .. }
+                    | FusedPeephole::Rol32Imm { src_x, dst, .. }
+                    | FusedPeephole::Mul32ImmWrap { src_x, dst, .. } => {
+                        if !ctx.consts.contains_key(&src_x) {
+                            self.touch(src_x, p, w);
+                        }
+                        self.touch(dst, p, w);
+                    }
+                    FusedPeephole::Rol64Var {
+                        src_x,
+                        rot_slot,
+                        dst,
+                        ..
+                    } => {
+                        if !ctx.consts.contains_key(&src_x) {
+                            self.touch(src_x, p, w);
+                        }
+                        if !ctx.consts.contains_key(&rot_slot) {
+                            self.touch(rot_slot, p, w);
+                        }
+                        self.touch(dst, p, w);
+                    }
+                    FusedPeephole::Add32Wrap { lhs, rhs, dst, .. } => {
+                        if !ctx.consts.contains_key(&lhs) {
+                            self.touch(lhs, p, w);
+                        }
+                        if !ctx.consts.contains_key(&rhs) {
+                            self.touch(rhs, p, w);
+                        }
+                        self.touch(dst, p, w);
+                    }
+                }
+                let consumed = pm.kind.consumed();
+                for s in &seq[i..(i + consumed)] {
+                    update_sub64_defs_for_stmt(s, &mut sub64_defs, ctx.consts, ctx.fused_temps);
+                }
+                i += consumed;
+                continue;
+            }
+            update_sub64_defs_for_stmt(seq[i], &mut sub64_defs, ctx.consts, ctx.fused_temps);
+            self.scan_single(seq[i], depth, ctx, loop_ord);
+            i += 1;
+        }
+    }
+
+    fn scan_single(
+        &mut self,
+        stmt: &StoreWorldStmt,
+        depth: u32,
+        ctx: &LiveScanCtx<'_>,
+        loop_ord: &mut usize,
+    ) {
+        let w = 1u64 << (depth.min(6) * 3);
         let touch_use = |this: &mut Self, slot: usize, pos: usize| {
             if let Some(&(base_idx, _)) = ctx.folded_addr.get(&slot) {
                 if !ctx.consts.contains_key(&base_idx) {
@@ -1204,7 +2133,7 @@ impl LiveStats {
             StoreWorldStmt::BinOp { dst, lhs, rhs, .. } => {
                 let p = self.pos;
                 self.pos += 1;
-                if ctx.folded_addr.contains_key(dst) {
+                if ctx.folded_addr.contains_key(dst) || ctx.fused_temps.contains(dst) {
                     return;
                 }
                 touch_use(self, *lhs, p);
@@ -1425,6 +2354,9 @@ struct SuperoptPlan {
     frame_bytes: usize,
     origins: BTreeMap<usize, PtrOrigin>,
     simd_loops: BTreeMap<usize, SimdLoopPlan>,
+    consts: BTreeMap<usize, u64>,
+    known_u32: BTreeSet<usize>,
+    fused_temps: BTreeSet<usize>,
 }
 
 fn build_superopt_plan(prog: &StoreWorldSsaProgram) -> Result<SuperoptPlan, CallError> {
@@ -1438,6 +2370,8 @@ fn build_superopt_plan(prog: &StoreWorldSsaProgram) -> Result<SuperoptPlan, Call
 
     let mut consts = BTreeMap::new();
     collect_scoped_single_def_consts(prog.body(), &writes, &reads, arity, &mut consts);
+
+    let known_u32 = collect_known_u32_slots(prog.body(), &consts, arity, num_slots);
 
     let mut origins = BTreeMap::new();
     collect_top_level_ptr_origins(prog.body(), &writes, &consts, arity, &mut origins);
@@ -1460,16 +2394,28 @@ fn build_superopt_plan(prog: &StoreWorldSsaProgram) -> Result<SuperoptPlan, Call
         &mut folded_addr,
     );
 
+    let fused_temps = resolve_fused_peephole_temps(
+        prog.body(),
+        &consts,
+        &writes,
+        &reads,
+        &known_u32,
+        arity,
+        num_slots,
+    );
+
     let mut live = LiveStats::new(num_slots);
     for a in 0..arity {
         if reads.get(&a).copied().unwrap_or(0) > 0 {
-            live.touch(a, 0, 8);
+            live.touch(a, 0, 1);
         }
     }
     let mut scan_ord = 0usize;
     let scan_ctx = LiveScanCtx {
         consts: &consts,
         writes: &writes,
+        known_u32: &known_u32,
+        fused_temps: &fused_temps,
         origins: &origins,
         folded_addr: &folded_addr,
         simd_loops: &simd_loops,
@@ -1487,6 +2433,11 @@ fn build_superopt_plan(prog: &StoreWorldSsaProgram) -> Result<SuperoptPlan, Call
     for &s in &fused_conds {
         if slot_locs[s] == SlotLoc::Dead {
             slot_locs[s] = SlotLoc::FusedCond;
+        }
+    }
+    for &s in &fused_temps {
+        if slot_locs[s] == SlotLoc::Dead {
+            slot_locs[s] = SlotLoc::FusedTemp;
         }
     }
     for (&s, &(base_idx_slot, disp)) in &folded_addr {
@@ -1521,24 +2472,25 @@ fn build_superopt_plan(prog: &StoreWorldSsaProgram) -> Result<SuperoptPlan, Call
     let mut reg_intervals: Vec<Vec<(usize, usize)>> = vec![Vec::new(); SUPEROPT_POOL.len()];
     let mut spill_intervals: Vec<Vec<(usize, usize)>> = Vec::new();
 
-    // Pre-assign arg0 -> rdi and arg1 -> rsi if live (zero prologue copy!).
-    let mut assigned = BTreeSet::new();
-    for &(arg_slot, reg_idx) in &[(0usize, 0usize), (1usize, 1usize)] {
-        if arg_slot < arity {
-            if let Some(&(_, iv, _)) = active_slots.iter().find(|x| x.0 == arg_slot) {
-                slot_locs[arg_slot] = SlotLoc::Reg(SUPEROPT_POOL[reg_idx]);
-                reg_intervals[reg_idx].push(iv);
-                assigned.insert(arg_slot);
-            }
-        }
-    }
+    // Allocate strictly by hot loop-weighted priority so cold entry args never displace hot
+    // inner-loop limbs! Prefer `rdi` for arg0 and `rsi` for arg1 when free (zero prologue copy),
+    // and try `r8..r11` before `rdi`/`rsi` for non-arg slots so arg0/arg1 stay in place whenever
+    // register pressure permits.
+    const NON_ARG_POOL_ORDER: [usize; 11] = [2, 3, 4, 5, 0, 1, 6, 7, 8, 9, 10];
+    const ARG0_POOL_ORDER: [usize; 11] = [0, 2, 3, 4, 5, 1, 6, 7, 8, 9, 10];
+    const ARG1_POOL_ORDER: [usize; 11] = [1, 2, 3, 4, 5, 0, 6, 7, 8, 9, 10];
 
     for &(slot, iv, _) in &active_slots {
-        if assigned.contains(&slot) {
-            continue;
-        }
+        let order = if slot == 0 && 0 < arity {
+            &ARG0_POOL_ORDER
+        } else if slot == 1 && 1 < arity {
+            &ARG1_POOL_ORDER
+        } else {
+            &NON_ARG_POOL_ORDER
+        };
         let mut placed = false;
-        for (reg_idx, &reg) in SUPEROPT_POOL.iter().enumerate() {
+        for &reg_idx in order {
+            let reg = SUPEROPT_POOL[reg_idx];
             if !reg_intervals[reg_idx]
                 .iter()
                 .any(|&other| intervals_overlap(iv, other))
@@ -1590,6 +2542,9 @@ fn build_superopt_plan(prog: &StoreWorldSsaProgram) -> Result<SuperoptPlan, Call
         frame_bytes,
         origins,
         simd_loops,
+        consts,
+        known_u32,
+        fused_temps,
     })
 }
 
@@ -1739,6 +2694,80 @@ fn emit_shift_imm(out: &mut Vec<u8>, is_shr: bool, dst: Gpr, shamt: u8) {
         out.extend_from_slice(&[0xd1, modrm]);
     } else {
         out.extend_from_slice(&[0xc1, modrm, sh]);
+    }
+}
+
+/// Hardware 64-bit rotate left (`rol dst64, imm8`; uses 3-byte `rol dst64, 1` for 1 and
+/// 3-byte `ror dst64, 1` for 63).
+fn emit_rol64_imm(out: &mut Vec<u8>, dst: Gpr, shamt: u8) {
+    let sh = shamt & 63;
+    if sh == 0 {
+        return;
+    }
+    emit_rex(out, true, false, false, dst.is_ext(), false);
+    if sh == 1 {
+        out.extend_from_slice(&[0xd1, 0xc0 | dst.low3()]);
+    } else if sh == 63 {
+        out.extend_from_slice(&[0xd1, 0xc8 | dst.low3()]);
+    } else {
+        out.extend_from_slice(&[0xc1, 0xc0 | dst.low3(), sh]);
+    }
+}
+
+/// Hardware 64-bit variable rotate left (`rol dst64, cl`: `REX.W D3 /0`).
+fn emit_rol64_cl(out: &mut Vec<u8>, dst: Gpr) {
+    emit_rex(out, true, false, false, dst.is_ext(), false);
+    out.extend_from_slice(&[0xd3, 0xc0 | dst.low3()]);
+}
+
+/// Hardware 32-bit rotate left (`rol dst32, imm8`; uses 2–3 byte `rol dst32, 1` for 1 and
+/// `ror dst32, 1` for 31). Requires `1 <= (shamt & 31) <= 31`, which ALWAYS writes the 32-bit
+/// register and zero-extends bits `[32..63]` to 0 on x86-64.
+fn emit_rol32_imm(out: &mut Vec<u8>, dst: Gpr, shamt: u8) {
+    let sh = shamt & 31;
+    if sh == 0 {
+        emit_mov32_zext_rr(out, dst, dst);
+        return;
+    }
+    emit_rex(out, false, false, false, dst.is_ext(), false);
+    if sh == 1 {
+        out.extend_from_slice(&[0xd1, 0xc0 | dst.low3()]);
+    } else if sh == 31 {
+        out.extend_from_slice(&[0xd1, 0xc8 | dst.low3()]);
+    } else {
+        out.extend_from_slice(&[0xc1, 0xc0 | dst.low3(), sh]);
+    }
+}
+
+/// 2–3 byte 32-bit GPR ALU op (`add/sub/and/or/xor dst32, src32`), zero-extending bits `[32..63]` to 0.
+fn emit_alu32_rr(out: &mut Vec<u8>, opcode: u8, dst: Gpr, src: Gpr) {
+    emit_rex(out, false, src.is_ext(), false, dst.is_ext(), false);
+    out.push(opcode);
+    out.push(0xc0 | (src.low3() << 3) | dst.low3());
+}
+
+/// 3–6 byte 32-bit GPR immediate ALU op (`add/sub/and/or/xor dst32, imm8/imm32`), zero-extending to 64 bits.
+fn emit_alu32_ri(out: &mut Vec<u8>, subop: u8, dst: Gpr, imm: i32) {
+    emit_rex(out, false, false, false, dst.is_ext(), false);
+    if let Some(imm8) = fits_i8(imm) {
+        out.push(0x83);
+        out.push(0xc0 | ((subop & 7) << 3) | dst.low3());
+        out.push(imm8 as u8);
+    } else {
+        out.push(0x81);
+        out.push(0xc0 | ((subop & 7) << 3) | dst.low3());
+        out.extend_from_slice(&imm.to_le_bytes());
+    }
+}
+
+/// 3-operand 32-bit `imul dst32, src32, imm8/imm32` (exact `(src * imm32) & 0xFFFFFFFF`), zero-extending to 64 bits.
+fn emit_imul32_rri(out: &mut Vec<u8>, dst: Gpr, src: Gpr, imm: i32) {
+    emit_rex(out, false, dst.is_ext(), false, src.is_ext(), false);
+    if let Some(imm8) = fits_i8(imm) {
+        out.extend_from_slice(&[0x6b, 0xc0 | (dst.low3() << 3) | src.low3(), imm8 as u8]);
+    } else {
+        out.extend_from_slice(&[0x69, 0xc0 | (dst.low3() << 3) | src.low3()]);
+        out.extend_from_slice(&imm.to_le_bytes());
     }
 }
 
@@ -1989,21 +3018,28 @@ fn emit_vzeroupper(out: &mut Vec<u8>, stats: &mut SuperoptPassStats) {
     stats.avx2_instructions_emitted += 1;
 }
 
-fn cmp_jcc_op2(op: ScalarBinOp, jump_if_true: bool) -> u8 {
-    match (op, jump_if_true) {
-        (ScalarBinOp::Eq, true) => 0x84,
-        (ScalarBinOp::Eq, false) => 0x85,
-        (ScalarBinOp::Ne, true) => 0x85,
-        (ScalarBinOp::Ne, false) => 0x84,
-        (ScalarBinOp::Ult, true) => 0x82,
-        (ScalarBinOp::Ult, false) => 0x83,
-        (ScalarBinOp::Ule, true) => 0x86,
-        (ScalarBinOp::Ule, false) => 0x87,
-        (ScalarBinOp::Slt, true) => 0x8c,
-        (ScalarBinOp::Slt, false) => 0x8d,
-        (ScalarBinOp::Sle, true) => 0x8e,
-        (ScalarBinOp::Sle, false) => 0x8f,
+fn cmp_setcc_op2_swapped(op: ScalarBinOp, swapped: bool) -> u8 {
+    match (op, swapped) {
+        (ScalarBinOp::Eq, _) => 0x94,
+        (ScalarBinOp::Ne, _) => 0x95,
+        (ScalarBinOp::Ult, false) => 0x92,
+        (ScalarBinOp::Ult, true) => 0x97, // rhs >_u lhs
+        (ScalarBinOp::Ule, false) => 0x96,
+        (ScalarBinOp::Ule, true) => 0x93, // rhs >=_u lhs
+        (ScalarBinOp::Slt, false) => 0x9c,
+        (ScalarBinOp::Slt, true) => 0x9f, // rhs >_s lhs
+        (ScalarBinOp::Sle, false) => 0x9e,
+        (ScalarBinOp::Sle, true) => 0x9d, // rhs >=_s lhs
         _ => unreachable!(),
+    }
+}
+
+fn cmp_jcc_op2_swapped(op: ScalarBinOp, swapped: bool, jump_if_true: bool) -> u8 {
+    let jcc_true = cmp_setcc_op2_swapped(op, swapped) - 0x10;
+    if jump_if_true {
+        jcc_true
+    } else {
+        jcc_true ^ 1
     }
 }
 
@@ -2233,10 +3269,12 @@ impl<'a> SuperoptEmitter<'a> {
                 emit_mov_imm(&mut self.code.cur, scratch, imm, &mut self.stats);
                 Ok(scratch)
             }
-            SlotLoc::Dead | SlotLoc::FusedCond | SlotLoc::FoldedAddr { .. } => Err(CallError::new(
-                "E_SUPEROPT_NON_MATERIALIZED",
-                format!("internal error: direct read of non-materialized slot {slot}"),
-            )),
+            SlotLoc::Dead | SlotLoc::FusedCond | SlotLoc::FusedTemp | SlotLoc::FoldedAddr { .. } => {
+                Err(CallError::new(
+                    "E_SUPEROPT_NON_MATERIALIZED",
+                    format!("internal error: direct read of non-materialized slot {slot}"),
+                ))
+            }
         }
     }
 
@@ -2245,7 +3283,7 @@ impl<'a> SuperoptEmitter<'a> {
             SlotLoc::Reg(r) => emit_mov_rr(&mut self.code.cur, dst, r),
             SlotLoc::Stack(off) => emit_load_stack(&mut self.code.cur, dst, off)?,
             SlotLoc::Const(imm) => emit_mov_imm(&mut self.code.cur, dst, imm, &mut self.stats),
-            SlotLoc::Dead | SlotLoc::FusedCond | SlotLoc::FoldedAddr { .. } => {
+            SlotLoc::Dead | SlotLoc::FusedCond | SlotLoc::FusedTemp | SlotLoc::FoldedAddr { .. } => {
                 return Err(CallError::new(
                     "E_SUPEROPT_NON_MATERIALIZED",
                     format!("internal error: load of non-materialized slot {slot}"),
@@ -2259,7 +3297,11 @@ impl<'a> SuperoptEmitter<'a> {
         match self.loc(dst_slot)? {
             SlotLoc::Reg(r) => emit_mov_rr(&mut self.code.cur, r, src),
             SlotLoc::Stack(off) => emit_store_stack(&mut self.code.cur, off, src)?,
-            SlotLoc::Dead | SlotLoc::Const(_) | SlotLoc::FusedCond | SlotLoc::FoldedAddr { .. } => {}
+            SlotLoc::Dead
+            | SlotLoc::Const(_)
+            | SlotLoc::FusedCond
+            | SlotLoc::FusedTemp
+            | SlotLoc::FoldedAddr { .. } => {}
         }
         Ok(())
     }
@@ -2296,7 +3338,7 @@ impl<'a> SuperoptEmitter<'a> {
                 emit_load_stack(&mut self.code.cur, Gpr::Rcx, off)?;
                 Ok((base_reg, Some(Gpr::Rcx), 0))
             }
-            SlotLoc::Dead | SlotLoc::FusedCond => Err(CallError::new(
+            SlotLoc::Dead | SlotLoc::FusedCond | SlotLoc::FusedTemp => Err(CallError::new(
                 "E_SUPEROPT_NON_MATERIALIZED",
                 format!("internal error: read of non-materialized index slot {idx_slot}"),
             )),
@@ -2315,7 +3357,7 @@ impl<'a> SuperoptEmitter<'a> {
             }
             StoreWorldStmt::BinOp { dst, .. } => matches!(
                 self.plan.slot_locs.get(*dst),
-                Some(SlotLoc::Dead | SlotLoc::FoldedAddr { .. })
+                Some(SlotLoc::Dead | SlotLoc::FusedTemp | SlotLoc::FoldedAddr { .. })
             ),
             StoreWorldStmt::Pair(a, b) => {
                 self.is_effectively_nop(a) && self.is_effectively_nop(b)
@@ -2324,11 +3366,31 @@ impl<'a> SuperoptEmitter<'a> {
         }
     }
 
-    fn emit_cmp_slots(&mut self, lhs: usize, rhs: usize) -> Result<(), CallError> {
+    /// Emit `cmp` for `(lhs, rhs)`, folding immediate constants on EITHER side.
+    /// Returns `Ok(true)` iff operands were swapped (`cmp rhs, lhs`) so the caller must
+    /// flip directional condition codes via [`cmp_setcc_op2_swapped`] / [`cmp_jcc_op2_swapped`].
+    fn emit_cmp_slots_maybe_swap(&mut self, lhs: usize, rhs: usize) -> Result<bool, CallError> {
         match (self.loc(lhs)?, self.loc(rhs)?) {
             (SlotLoc::Stack(off), SlotLoc::Const(c)) if fits_i32(c).is_some() => {
                 self.stats.imm_cmp_folded += 1;
-                emit_cmp_stack_imm(&mut self.code.cur, off, fits_i32(c).unwrap_or(0))
+                emit_cmp_stack_imm(&mut self.code.cur, off, fits_i32(c).unwrap_or(0))?;
+                Ok(false)
+            }
+            (SlotLoc::Reg(lr), SlotLoc::Const(c)) if fits_i32(c).is_some() => {
+                self.stats.imm_cmp_folded += 1;
+                emit_alu_ri(&mut self.code.cur, 7, lr, fits_i32(c).unwrap_or(0));
+                Ok(false)
+            }
+            // Swapped-immediate folding: catches `i64.uge %x, const` (desugared as `Ule const, %x`)!
+            (SlotLoc::Const(c), SlotLoc::Stack(off)) if fits_i32(c).is_some() => {
+                self.stats.imm_cmp_folded += 1;
+                emit_cmp_stack_imm(&mut self.code.cur, off, fits_i32(c).unwrap_or(0))?;
+                Ok(true)
+            }
+            (SlotLoc::Const(c), SlotLoc::Reg(rr)) if fits_i32(c).is_some() => {
+                self.stats.imm_cmp_folded += 1;
+                emit_alu_ri(&mut self.code.cur, 7, rr, fits_i32(c).unwrap_or(0));
+                Ok(true)
             }
             _ => {
                 let lr = self.materialize_in_reg(lhs, Gpr::Rax)?;
@@ -2342,7 +3404,7 @@ impl<'a> SuperoptEmitter<'a> {
                         emit_alu_rr(&mut self.code.cur, 0x39, lr, rr);
                     }
                 }
-                Ok(())
+                Ok(false)
             }
         }
     }
@@ -2391,7 +3453,11 @@ impl<'a> SuperoptEmitter<'a> {
         let dst_loc = self.loc(dst)?;
         if matches!(
             dst_loc,
-            SlotLoc::Dead | SlotLoc::Const(_) | SlotLoc::FusedCond | SlotLoc::FoldedAddr { .. }
+            SlotLoc::Dead
+                | SlotLoc::Const(_)
+                | SlotLoc::FusedCond
+                | SlotLoc::FusedTemp
+                | SlotLoc::FoldedAddr { .. }
         ) {
             return Ok(());
         }
@@ -2503,6 +3569,19 @@ impl<'a> SuperoptEmitter<'a> {
             }
         }
 
+        if commutative {
+            if let SlotLoc::Const(c) = lhs_loc {
+                if let Some(imm) = fits_i32(c) {
+                    self.load_slot_into(rhs, Gpr::Rax)?;
+                    if imm != 0 || op == ScalarBinOp::Band {
+                        emit_alu_ri(&mut self.code.cur, ri_subop, Gpr::Rax, imm);
+                        self.stats.imm_alu_folded += 1;
+                    }
+                    return self.store_reg_to_slot(dst, Gpr::Rax);
+                }
+            }
+        }
+
         self.load_slot_into(lhs, Gpr::Rax)?;
         match rhs_loc {
             SlotLoc::Const(c) if fits_i32(c).is_some() => {
@@ -2530,7 +3609,11 @@ impl<'a> SuperoptEmitter<'a> {
         let dst_loc = self.loc(dst)?;
         if matches!(
             dst_loc,
-            SlotLoc::Dead | SlotLoc::Const(_) | SlotLoc::FusedCond | SlotLoc::FoldedAddr { .. }
+            SlotLoc::Dead
+                | SlotLoc::Const(_)
+                | SlotLoc::FusedCond
+                | SlotLoc::FusedTemp
+                | SlotLoc::FoldedAddr { .. }
         ) {
             return Ok(());
         }
@@ -2611,16 +3694,8 @@ impl<'a> SuperoptEmitter<'a> {
             | ScalarBinOp::Ule
             | ScalarBinOp::Slt
             | ScalarBinOp::Sle => {
-                let setcc_op2 = match op {
-                    ScalarBinOp::Eq => 0x94u8,
-                    ScalarBinOp::Ne => 0x95u8,
-                    ScalarBinOp::Ult => 0x92u8,
-                    ScalarBinOp::Ule => 0x96u8,
-                    ScalarBinOp::Slt => 0x9cu8,
-                    ScalarBinOp::Sle => 0x9eu8,
-                    _ => unreachable!(),
-                };
-                self.emit_cmp_slots(lhs, rhs)?;
+                let swapped = self.emit_cmp_slots_maybe_swap(lhs, rhs)?;
+                let setcc_op2 = cmp_setcc_op2_swapped(op, swapped);
                 match dst_loc {
                     SlotLoc::Reg(dr) => emit_setcc_to_reg(&mut self.code.cur, setcc_op2, dr),
                     SlotLoc::Stack(off) => {
@@ -2630,6 +3705,7 @@ impl<'a> SuperoptEmitter<'a> {
                     SlotLoc::Dead
                     | SlotLoc::Const(_)
                     | SlotLoc::FusedCond
+                    | SlotLoc::FusedTemp
                     | SlotLoc::FoldedAddr { .. } => {}
                 }
                 Ok(())
@@ -2681,8 +3757,11 @@ impl<'a> SuperoptEmitter<'a> {
         let head_lbl = self.code.new_label();
         let exit_lbl = self.code.new_label();
         self.code.bind_label(head_lbl);
-        self.emit_cmp_slots(iter_slot, count_slot)?;
-        self.code.emit_jcc(0x83, exit_lbl); // jae exit_lbl
+        let swapped = self.emit_cmp_slots_maybe_swap(iter_slot, count_slot)?;
+        self.code.emit_jcc(
+            cmp_jcc_op2_swapped(ScalarBinOp::Ult, swapped, false),
+            exit_lbl,
+        ); // exit if !(iter < count)
         self.emit_stmt(body)?;
         match iter_loc {
             SlotLoc::Reg(ir) => emit_inc_r(&mut self.code.cur, ir),
@@ -3133,11 +4212,215 @@ impl<'a> SuperoptEmitter<'a> {
         }
     }
 
+    fn emit_peephole(&mut self, kind: FusedPeephole) -> Result<(), CallError> {
+        match kind {
+            FusedPeephole::Rol64Imm {
+                src_x,
+                shamt,
+                dst,
+                ..
+            } => {
+                let dst_loc = self.loc(dst)?;
+                if matches!(
+                    dst_loc,
+                    SlotLoc::Dead
+                        | SlotLoc::Const(_)
+                        | SlotLoc::FusedCond
+                        | SlotLoc::FusedTemp
+                        | SlotLoc::FoldedAddr { .. }
+                ) {
+                    return Ok(());
+                }
+                let target = match dst_loc {
+                    SlotLoc::Reg(dr) => dr,
+                    _ => Gpr::Rax,
+                };
+                self.load_slot_into(src_x, target)?;
+                emit_rol64_imm(&mut self.code.cur, target, shamt);
+                self.stats.rol64_fusions += 1;
+                self.store_reg_to_slot(dst, target)
+            }
+
+            FusedPeephole::Rol64Var {
+                src_x,
+                rot_slot,
+                dst,
+                ..
+            } => {
+                let dst_loc = self.loc(dst)?;
+                if matches!(
+                    dst_loc,
+                    SlotLoc::Dead
+                        | SlotLoc::Const(_)
+                        | SlotLoc::FusedCond
+                        | SlotLoc::FusedTemp
+                        | SlotLoc::FoldedAddr { .. }
+                ) {
+                    return Ok(());
+                }
+                let target = match dst_loc {
+                    SlotLoc::Reg(dr) => dr,
+                    _ => Gpr::Rax,
+                };
+                self.load_slot_into(rot_slot, Gpr::Rcx)?;
+                self.load_slot_into(src_x, target)?;
+                emit_rol64_cl(&mut self.code.cur, target);
+                self.stats.rol64_fusions += 1;
+                self.store_reg_to_slot(dst, target)
+            }
+
+            FusedPeephole::Rol32Imm {
+                src_x,
+                shamt,
+                dst,
+                ..
+            } => {
+                let dst_loc = self.loc(dst)?;
+                if matches!(
+                    dst_loc,
+                    SlotLoc::Dead
+                        | SlotLoc::Const(_)
+                        | SlotLoc::FusedCond
+                        | SlotLoc::FusedTemp
+                        | SlotLoc::FoldedAddr { .. }
+                ) {
+                    return Ok(());
+                }
+                let target = match dst_loc {
+                    SlotLoc::Reg(dr) => dr,
+                    _ => Gpr::Rax,
+                };
+                self.load_slot_into(src_x, target)?;
+                emit_rol32_imm(&mut self.code.cur, target, shamt);
+                self.stats.rol32_fusions += 1;
+                self.store_reg_to_slot(dst, target)
+            }
+
+            FusedPeephole::Add32Wrap { lhs, rhs, dst, .. } => {
+                let dst_loc = self.loc(dst)?;
+                if matches!(
+                    dst_loc,
+                    SlotLoc::Dead
+                        | SlotLoc::Const(_)
+                        | SlotLoc::FusedCond
+                        | SlotLoc::FusedTemp
+                        | SlotLoc::FoldedAddr { .. }
+                ) {
+                    return Ok(());
+                }
+                let lhs_loc = self.loc(lhs)?;
+                let rhs_loc = self.loc(rhs)?;
+                self.stats.alu32_wrap_folded += 1;
+
+                let target = match dst_loc {
+                    SlotLoc::Reg(dr) => dr,
+                    _ => Gpr::Rax,
+                };
+                if let SlotLoc::Const(c) = rhs_loc {
+                    let imm32 = (c as u32) as i32;
+                    self.load_slot_into(lhs, target)?;
+                    if imm32 == 0 {
+                        emit_mov32_zext_rr(&mut self.code.cur, target, target);
+                    } else {
+                        emit_alu32_ri(&mut self.code.cur, 0, target, imm32);
+                        self.stats.imm_alu_folded += 1;
+                    }
+                    return self.store_reg_to_slot(dst, target);
+                }
+                if let SlotLoc::Const(c) = lhs_loc {
+                    let imm32 = (c as u32) as i32;
+                    self.load_slot_into(rhs, target)?;
+                    if imm32 == 0 {
+                        emit_mov32_zext_rr(&mut self.code.cur, target, target);
+                    } else {
+                        emit_alu32_ri(&mut self.code.cur, 0, target, imm32);
+                        self.stats.imm_alu_folded += 1;
+                    }
+                    return self.store_reg_to_slot(dst, target);
+                }
+
+                if let SlotLoc::Reg(dr) = dst_loc {
+                    if let SlotLoc::Reg(rr) = rhs_loc {
+                        if dr != rr {
+                            self.load_slot_into(lhs, dr)?;
+                            emit_alu32_rr(&mut self.code.cur, 0x01, dr, rr);
+                            return Ok(());
+                        } else {
+                            let lr = self.materialize_in_reg(lhs, Gpr::Rax)?;
+                            emit_alu32_rr(&mut self.code.cur, 0x01, dr, lr);
+                            return Ok(());
+                        }
+                    }
+                    if lhs_loc == SlotLoc::Reg(dr) {
+                        let rr = self.materialize_in_reg(rhs, Gpr::Rcx)?;
+                        emit_alu32_rr(&mut self.code.cur, 0x01, dr, rr);
+                        return Ok(());
+                    }
+                }
+                self.load_slot_into(lhs, target)?;
+                let rr = self.materialize_in_reg(rhs, Gpr::Rcx)?;
+                emit_alu32_rr(&mut self.code.cur, 0x01, target, rr);
+                self.store_reg_to_slot(dst, target)
+            }
+
+            FusedPeephole::Mul32ImmWrap {
+                src_x,
+                imm32,
+                dst,
+                ..
+            } => {
+                let dst_loc = self.loc(dst)?;
+                if matches!(
+                    dst_loc,
+                    SlotLoc::Dead
+                        | SlotLoc::Const(_)
+                        | SlotLoc::FusedCond
+                        | SlotLoc::FusedTemp
+                        | SlotLoc::FoldedAddr { .. }
+                ) {
+                    return Ok(());
+                }
+                let target = match dst_loc {
+                    SlotLoc::Reg(dr) => dr,
+                    _ => Gpr::Rax,
+                };
+                let sr = self.materialize_in_reg(src_x, Gpr::Rax)?;
+                emit_imul32_rri(&mut self.code.cur, target, sr, imm32);
+                self.stats.imm_mul_folded += 1;
+                self.stats.alu32_wrap_folded += 1;
+                self.store_reg_to_slot(dst, target)
+            }
+        }
+    }
+
     fn emit_stmt(&mut self, stmt: &StoreWorldStmt) -> Result<(), CallError> {
         let mut seq = Vec::new();
         flatten_pairs(stmt, &mut seq);
+        let pctx = PeepholeCtx {
+            consts: &self.plan.consts,
+            known_u32: &self.plan.known_u32,
+            eligible_temps: &self.plan.fused_temps,
+        };
+        let mut sub64_defs = BTreeMap::new();
         let mut i = 0usize;
         while i < seq.len() {
+            if let Some(pm) = match_peephole_at(&seq, i, &sub64_defs, &pctx) {
+                for &t in pm.temps() {
+                    sub64_defs.remove(&t);
+                }
+                self.emit_peephole(pm.kind)?;
+                let consumed = pm.kind.consumed();
+                for s in &seq[i..(i + consumed)] {
+                    update_sub64_defs_for_stmt(
+                        s,
+                        &mut sub64_defs,
+                        &self.plan.consts,
+                        &self.plan.fused_temps,
+                    );
+                }
+                i += consumed;
+                continue;
+            }
             if i + 1 < seq.len() {
                 if let (
                     StoreWorldStmt::BinOp { op, dst, lhs, rhs },
@@ -3152,19 +4435,37 @@ impl<'a> SuperoptEmitter<'a> {
                         if !(self.is_effectively_nop(then_body)
                             && self.is_effectively_nop(else_body))
                         {
-                            self.emit_cmp_slots(*lhs, *rhs)?;
+                            let swapped = self.emit_cmp_slots_maybe_swap(*lhs, *rhs)?;
                             self.emit_branch_bodies(
-                                cmp_jcc_op2(*op, false),
-                                cmp_jcc_op2(*op, true),
+                                cmp_jcc_op2_swapped(*op, swapped, false),
+                                cmp_jcc_op2_swapped(*op, swapped, true),
                                 then_body,
                                 else_body,
                             )?;
                         }
+                        update_sub64_defs_for_stmt(
+                            seq[i],
+                            &mut sub64_defs,
+                            &self.plan.consts,
+                            &self.plan.fused_temps,
+                        );
+                        update_sub64_defs_for_stmt(
+                            seq[i + 1],
+                            &mut sub64_defs,
+                            &self.plan.consts,
+                            &self.plan.fused_temps,
+                        );
                         i += 2;
                         continue;
                     }
                 }
             }
+            update_sub64_defs_for_stmt(
+                seq[i],
+                &mut sub64_defs,
+                &self.plan.consts,
+                &self.plan.fused_temps,
+            );
             self.emit_single_stmt(seq[i])?;
             i += 1;
         }
@@ -3179,6 +4480,7 @@ impl<'a> SuperoptEmitter<'a> {
                 SlotLoc::Const(_)
                 | SlotLoc::Dead
                 | SlotLoc::FusedCond
+                | SlotLoc::FusedTemp
                 | SlotLoc::FoldedAddr { .. } => Ok(()),
                 SlotLoc::Reg(dr) => {
                     emit_mov_imm(&mut self.code.cur, dr, *imm, &mut self.stats);
@@ -3198,6 +4500,7 @@ impl<'a> SuperoptEmitter<'a> {
                     SlotLoc::Dead
                     | SlotLoc::Const(_)
                     | SlotLoc::FusedCond
+                    | SlotLoc::FusedTemp
                     | SlotLoc::FoldedAddr { .. } => Ok(()),
                     SlotLoc::Reg(dr) => self.load_slot_into(*src, dr),
                     SlotLoc::Stack(off) => match self.loc(*src)? {
@@ -3369,16 +4672,34 @@ pub fn compile_store_world_superopt(
         emit_sub_rsp(&mut emitter.code.cur, plan.frame_bytes)?;
     }
 
-    // Move live entry args into allocated slots.
-    // Note: arg0 is pre-colored to `rdi` and arg1 to `rsi`, so only arg2 (`rdx`) and arg3 (`rcx`)
-    // (or any spilled arg) need prologue moves!
-    // Emit `rcx`/`rdx` moves first, then `rsi`/`rdi` only if relocated (never clobbering a live arg!).
-    for slot_idx in (0..prog.arity().min(4)).rev() {
+    // Move live entry args into allocated slots (cycle-safe parallel move via `rax`!).
+    // 1. Store any spilled args first while `rdi, rsi, rdx, rcx` are completely unmodified.
+    let mut reg_moves: Vec<(Gpr, Gpr)> = Vec::new();
+    for slot_idx in 0..prog.arity().min(4) {
         let arg_reg = ENTRY_ARG_REGS[slot_idx];
         match plan.slot_locs[slot_idx] {
-            SlotLoc::Reg(dr) if dr != arg_reg => emit_mov_rr(&mut emitter.code.cur, dr, arg_reg),
             SlotLoc::Stack(off) => emit_store_stack(&mut emitter.code.cur, off, arg_reg)?,
+            SlotLoc::Reg(dr) if dr != arg_reg => reg_moves.push((arg_reg, dr)),
             _ => {}
+        }
+    }
+    // 2. Emit register-to-register parallel moves (topologically ordered; break any 2-cycle via `rax`).
+    while !reg_moves.is_empty() {
+        if let Some(pos) = reg_moves
+            .iter()
+            .position(|&(_, dst)| !reg_moves.iter().any(|&(s, _)| s == dst))
+        {
+            let (src, dst) = reg_moves.remove(pos);
+            emit_mov_rr(&mut emitter.code.cur, dst, src);
+        } else {
+            let (src, dst) = reg_moves.remove(0);
+            emit_mov_rr(&mut emitter.code.cur, Gpr::Rax, src);
+            for mv in &mut reg_moves {
+                if mv.0 == src {
+                    mv.0 = Gpr::Rax;
+                }
+            }
+            reg_moves.push((Gpr::Rax, dst));
         }
     }
 
@@ -5043,6 +6364,121 @@ fn p2_4_overflow_disp_copy32(buf.u8 %dst, buf.u8 %src, %unused2: i64, %unused3: 
         assert!(
             opt.witness.simd_sites.is_empty(),
             "overflow-disp Copy32 loop MUST emit zero SIMD sites"
+        );
+    }
+
+    #[test]
+    fn superopt_rotate_and_32bit_peephole_bytes_and_soundness_controls() {
+        // 1. Exact x86-64 hardware byte encodings for rol64/ror64/rol32/ror32/rol64_cl/add32/imul32.
+        let mut bytes = Vec::new();
+        emit_rol64_imm(&mut bytes, Gpr::Rax, 1); // 48 d1 c0
+        emit_rol64_imm(&mut bytes, Gpr::R8, 63); // 49 d1 c8 (ror r8, 1)
+        emit_rol64_imm(&mut bytes, Gpr::Rdi, 13); // 48 c1 c7 0d
+        emit_rol64_cl(&mut bytes, Gpr::R12); // 49 d3 c4
+        emit_rol32_imm(&mut bytes, Gpr::Rax, 1); // d1 c0
+        emit_rol32_imm(&mut bytes, Gpr::R9, 31); // 41 d1 c9 (ror r9d, 1)
+        emit_rol32_imm(&mut bytes, Gpr::Rdx, 16); // c1 c2 10
+        emit_alu32_rr(&mut bytes, 0x01, Gpr::Rax, Gpr::Rsi); // 01 f0
+        emit_imul32_rri(&mut bytes, Gpr::Rax, Gpr::Rdi, -58_728_449i32); // 69 c7 ff 1f 80 fc? check exact le bytes
+        let expected_imm = (-58_728_449i32).to_le_bytes();
+        let mut expected = vec![
+            0x48, 0xd1, 0xc0, // rol rax, 1
+            0x49, 0xd1, 0xc8, // ror r8, 1
+            0x48, 0xc1, 0xc7, 0x0d, // rol rdi, 13
+            0x49, 0xd3, 0xc4, // rol r12, cl
+            0xd1, 0xc0, // rol eax, 1
+            0x41, 0xd1, 0xc9, // ror r9d, 1
+            0xc1, 0xc2, 0x10, // rol edx, 16
+            0x01, 0xf0, // add eax, esi
+            0x69, 0xc7, // imul eax, edi, imm32
+        ];
+        expected.extend_from_slice(&expected_imm);
+        assert_eq!(bytes, expected);
+
+        // 2. ChaCha20 & Keccak-f[1600] must trigger hardware rol32 & rol64 fusions!
+        let root = repo_root();
+        let chacha_src = std::fs::read_to_string(root.join("kernels/crypto/chacha20_block.nssa"))
+            .expect("read chacha");
+        let chacha = compile_store_world_ssa_superopt(&chacha_src, None).expect("superopt chacha");
+        assert_eq!(
+            chacha.witness.stats.rol32_fusions, 4,
+            "chacha20_block must fuse all 4 quarter-round 32-bit rotates (got {})",
+            chacha.witness.stats.rol32_fusions
+        );
+        assert!(
+            chacha.witness.stats.alu32_wrap_folded >= 4,
+            "chacha20_block must fuse >= 4 masked 32-bit adds (got {})",
+            chacha.witness.stats.alu32_wrap_folded
+        );
+
+        let keccak_src = std::fs::read_to_string(root.join("kernels/crypto/keccak_f1600.nssa"))
+            .expect("read keccak");
+        let keccak = compile_store_world_ssa_superopt(&keccak_src, None).expect("superopt keccak");
+        assert_eq!(
+            keccak.witness.stats.rol64_fusions, 12,
+            "keccak_f1600 must fuse 10 theta rol64-imm + 2 rho rol64-cl sites (got {})",
+            keccak.witness.stats.rol64_fusions
+        );
+
+        // 3. Negative control: arbitrary 64-bit arg doing `((x << 12) & 0xffffffff) | (x >> 20)`
+        // MUST NOT fuse into `rol r32, 12` because upper 32 bits of `x` are NOT proven zero!
+        const NON_U32_ARG_NSSA: &str = r#"
+fn neg_ctrl_non_u32_rot(buf.u8 %unused0, buf.u8 %unused1, %x: i64, %unused3: i64) -> i64 {
+  %c12 = const 12
+  %c20 = const 20
+  %m32 = const 0xffffffff
+  %l = i64.shl %x, %c12
+  %lm = i64.and %l, %m32
+  %r = i64.shr %x, %c20
+  %out = i64.or %lm, %r
+  ret %out
+}
+"#;
+        let neg_u32 = compile_store_world_ssa_superopt(NON_U32_ARG_NSSA, None)
+            .expect("compile non-u32 negative control");
+        assert_eq!(
+            neg_u32.witness.stats.rol32_fusions, 0,
+            "non-u32 64-bit arg MUST NOT fuse into rol r32, imm8"
+        );
+
+        // 4. Negative control: variable rotate using `xor` instead of `or` MUST NOT fuse
+        // into `rol r64, cl` because `x ^ x == 0 != x` when `rot % 64 == 0`!
+        const VAR_ROT_XOR_NSSA: &str = r#"
+fn neg_ctrl_var_rot_xor(buf.u8 %unused0, buf.u8 %unused1, %x: i64, %rot: i64) -> i64 {
+  %c64 = const 64
+  %rsub = i64.sub %c64, %rot
+  %l = i64.shl %x, %rot
+  %r = i64.shr %x, %rsub
+  %out = i64.xor %l, %r
+  ret %out
+}
+"#;
+        let neg_var_xor = compile_store_world_ssa_superopt(VAR_ROT_XOR_NSSA, None)
+            .expect("compile var-rot xor negative control");
+        assert_eq!(
+            neg_var_xor.witness.stats.rol64_fusions, 0,
+            "variable rotate with xor MUST NOT fuse into rol r64, cl"
+        );
+
+        // 5. Negative control: mutated `rot` between `rsub = 64 - rot` and `shl x, rot` MUST NOT fuse!
+        const VAR_ROT_CLOBBERED_NSSA: &str = r#"
+fn neg_ctrl_var_rot_mut(buf.u8 %unused0, buf.u8 %unused1, %x: i64, %rot_in: i64) -> i64 {
+  %c1 = const 1
+  %c64 = const 64
+  let mut %rot = copy %rot_in
+  %rsub = i64.sub %c64, %rot
+  %rot = i64.add %rot, %c1
+  %l = i64.shl %x, %rot
+  %r = i64.shr %x, %rsub
+  %out = i64.or %l, %r
+  ret %out
+}
+"#;
+        let neg_var_mut = compile_store_world_ssa_superopt(VAR_ROT_CLOBBERED_NSSA, None)
+            .expect("compile mutated-rot negative control");
+        assert_eq!(
+            neg_var_mut.witness.stats.rol64_fusions, 0,
+            "mutated rot between rsub and shift MUST NOT fuse into rol r64, cl"
         );
     }
 }
