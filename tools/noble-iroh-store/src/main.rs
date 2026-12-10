@@ -13,8 +13,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use noble_iroh_store::core::{
-    AbiId, AdmissionVerifierPort, AuthorId, Blake3Hex32, ContractId, ImplBundle, ImplBundleParams,
-    InMemorySlotTable, IsaTarget, SlotTablePort, SpecId, WorldStoreSyncEngine,
+    AbiId, AdmissionVerdict, AdmissionVerifierPort, AuthorId, Blake3Hex32, ContractId, ImplBundle,
+    ImplBundleParams, InMemorySlotTable, IsaTarget, SlotTablePort, SpecId, WorldStoreSyncEngine,
 };
 use noble_iroh_store::disk_store::{
     gc_unreferenced_blobs, write_file_atomic_nofollow, DataDirLayout, DiskBlobStore, DiskDocIndex,
@@ -23,8 +23,8 @@ use noble_iroh_store::fs_slot::{run_watch_sync_bounded, AtomicFsSlotTable};
 use noble_iroh_store::gossip_mesh::{GossipMeshConfig, GossipMeshNode, PeerExchangePolicy};
 use noble_iroh_store::iroh_transport::{IrohPeerNode, IrohRemoteClient};
 use noble_iroh_store::witness_adapter::{
-    PackageSoWitnessConfig, SubprocessPackageSoVerifier, SubprocessWitnessVerifier,
-    WitnessCheckConfig,
+    NpkgPubkeySource, NpkgWitnessConfig, PackageSoWitnessConfig, SubprocessNpkgVerifier,
+    SubprocessPackageSoVerifier, SubprocessWitnessVerifier, WitnessCheckConfig,
 };
 
 fn print_usage() {
@@ -33,13 +33,18 @@ fn print_usage() {
          (Untrusted transport/index strictly OUTSIDE Noble's Lean/Verus TCB)\n\n\
          Subcommands:\n\
            publish      Build a self-consistent ImplBundle JSON from artifact + witness files\n\
-           serve        Bind a real Iroh QUIC peer serving one or more ImplBundle files\n\
+           serve        Bind a real Iroh QUIC peer serving an ImplBundle (default --verify-mode npkg)\n\
+           admit        Verify a local ImplBundle via noble-witness-check (default --verify-mode npkg) and optionally install into --out-dir\n\
            sync         Connect to a remote Iroh QUIC peer, verify via noble-witness-check, and report slot admission\n\
-           pull         Pull candidates for --abi-id from --peer over Iroh QUIC, verify via --witness-bin, and atomically hot-swap into --out-dir\n\
-           watch-sync   Bounded polling/sync loop over Iroh QUIC hot-swapping strictly improving verified implementations into --out-dir\n\
-           daemon       Long-running persistent multi-hop Iroh QUIC gossip + world-store daemon\n\
+           pull         Pull candidates for --abi-id from --peer over Iroh QUIC, verify via --witness-bin (default --verify-mode npkg), and atomically hot-swap into --out-dir\n\
+           watch-sync   Bounded polling/sync loop over Iroh QUIC hot-swapping strictly improving verified implementations into --out-dir (default --verify-mode npkg)\n\
+           daemon       Long-running persistent multi-hop Iroh QUIC gossip + world-store daemon (default --verify-mode npkg)\n\
            gc           Garbage-collect unreferenced orphan blobs and stale .tmp files in --data-dir\n\
-           inspect-slot Inspect a self-consistent ImplBundle or local slot JSON receipt\n",
+           inspect-slot Inspect a self-consistent ImplBundle or local slot JSON receipt\n\n\
+         Verification Modes (--verify-mode):\n\
+           npkg         (DEFAULT) `noble-witness-check verify-npkg --require-replayed`\n\
+           package-so   `noble-witness-check verify-package-so --require-replayed`\n\
+           option-b     `noble-witness-check verify-option-b-export --live-replay`\n",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -175,6 +180,7 @@ fn cmd_inspect_slot(args: &[String]) -> Result<(), String> {
 
 async fn cmd_serve(args: &[String]) -> Result<(), String> {
     let bundle_path = req_flag(args, "--bundle")?;
+    let verify_mode = parse_verify_mode(args)?;
     let author_str = opt_flag(args, "--author").unwrap_or_else(|| "local-peer".to_string());
     let author = AuthorId::parse(&author_str).map_err(|e| e.to_string())?;
     let raw = fs::read(&bundle_path).map_err(|e| format!("read `{bundle_path}`: {e}"))?;
@@ -191,6 +197,7 @@ async fn cmd_serve(args: &[String]) -> Result<(), String> {
 
     let info = serde_json::json!({
         "status": "serving",
+        "verify_mode": verify_mode.as_str(),
         "endpoint_id": node.endpoint_id().to_string(),
         "endpoint_addr": addr_json,
         "doc_key": bundle.doc_key().to_key_string(),
@@ -333,20 +340,112 @@ fn build_witness_config_from_args(
     })
 }
 
-fn build_daemon_verifier(
-    args: &[String],
-    default_staging: PathBuf,
-) -> Result<Arc<dyn AdmissionVerifierPort + Send + Sync>, String> {
-    let mode = opt_flag(args, "--verify-mode").unwrap_or_else(|| "option-b".to_string());
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VerifyMode {
+    Npkg,
+    PackageSo,
+    OptionB,
+}
+
+impl VerifyMode {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Npkg => "npkg",
+            Self::PackageSo => "package-so",
+            Self::OptionB => "option-b",
+        }
+    }
+}
+
+fn parse_verify_mode(args: &[String]) -> Result<VerifyMode, String> {
+    let mode = opt_flag(args, "--verify-mode").unwrap_or_else(|| "npkg".to_string());
     match mode.as_str() {
-        "option-b" => {
+        "npkg" => Ok(VerifyMode::Npkg),
+        "package-so" => Ok(VerifyMode::PackageSo),
+        "option-b" => Ok(VerifyMode::OptionB),
+        other => Err(format!(
+            "unsupported --verify-mode `{other}` (expected `npkg`, `package-so`, or `option-b`)"
+        )),
+    }
+}
+
+enum CliVerifier {
+    Npkg(SubprocessNpkgVerifier),
+    PackageSo(SubprocessPackageSoVerifier),
+    OptionB(SubprocessWitnessVerifier),
+}
+
+impl AdmissionVerifierPort for CliVerifier {
+    fn verify_bundle(&self, bundle: &ImplBundle) -> AdmissionVerdict {
+        match self {
+            Self::Npkg(v) => v.verify_bundle(bundle),
+            Self::PackageSo(v) => v.verify_bundle(bundle),
+            Self::OptionB(v) => v.verify_bundle(bundle),
+        }
+    }
+}
+
+fn build_cli_verifier(args: &[String], default_staging: PathBuf) -> Result<(VerifyMode, CliVerifier), String> {
+    let mode = parse_verify_mode(args)?;
+    let verifier = match mode {
+        VerifyMode::Npkg => {
+            let binary_path = PathBuf::from(
+                opt_flag(args, "--witness-bin")
+                    .or_else(|| opt_flag(args, "--witness-check-bin"))
+                    .unwrap_or_else(|| "noble-witness-check".to_string()),
+            );
+            let pubkey = match (
+                opt_flag(args, "--pubkey-json"),
+                opt_flag(args, "--pubkey-hex").or_else(|| opt_flag(args, "--lms-pubkey-hex")),
+            ) {
+                (Some(_), Some(_)) => {
+                    return Err(
+                        "conflicting pubkey flags: pass either --pubkey-json or --pubkey-hex/--lms-pubkey-hex"
+                            .to_string(),
+                    );
+                }
+                (Some(path), None) => NpkgPubkeySource::PubkeyJson(PathBuf::from(path)),
+                (None, Some(hex)) => NpkgPubkeySource::PubkeyHex(hex),
+                (None, None) => NpkgPubkeySource::Unconfigured,
+            };
+            let manifest_path = opt_flag(args, "--manifest").map(PathBuf::from);
+            let symbol_receipts_path = opt_flag(args, "--symbol-receipts").map(PathBuf::from);
+            let symbol_exports_dir = opt_flag(args, "--symbol-exports-dir").map(PathBuf::from);
+            let lean_bin = opt_flag(args, "--lean-bin").map(PathBuf::from);
+            let nanoda_bin = opt_flag(args, "--nanoda-bin").map(PathBuf::from);
+            let con_ron_bin = opt_flag(args, "--con-ron-bin").map(PathBuf::from);
+            let leanchecker_paranoid_bin =
+                opt_flag(args, "--leanchecker-paranoid-bin").map(PathBuf::from);
+            let timeout_ms: u64 = opt_flag(args, "--timeout-ms")
+                .unwrap_or_else(|| "60000".to_string())
+                .parse()
+                .map_err(|e| format!("invalid --timeout-ms: {e}"))?;
+            let staging_dir = opt_flag(args, "--staging-dir")
+                .map(PathBuf::from)
+                .unwrap_or(default_staging);
+
+            CliVerifier::Npkg(SubprocessNpkgVerifier::new(NpkgWitnessConfig {
+                binary_path,
+                pubkey,
+                manifest_path,
+                symbol_receipts_path,
+                symbol_exports_dir,
+                lean_bin,
+                nanoda_bin,
+                con_ron_bin,
+                leanchecker_paranoid_bin,
+                timeout_ms,
+                staging_dir,
+            }))
+        }
+        VerifyMode::OptionB => {
             let mut cfg = build_witness_config_from_args(args, "--witness-bin")?;
             if opt_flag(args, "--staging-dir").is_none() {
                 cfg.staging_dir = default_staging;
             }
-            Ok(Arc::new(SubprocessWitnessVerifier::new(cfg)))
+            CliVerifier::OptionB(SubprocessWitnessVerifier::new(cfg))
         }
-        "package-so" => {
+        VerifyMode::PackageSo => {
             let binary_path = PathBuf::from(
                 opt_flag(args, "--witness-bin")
                     .or_else(|| opt_flag(args, "--witness-check-bin"))
@@ -369,7 +468,7 @@ fn build_daemon_verifier(
                 .map(PathBuf::from)
                 .unwrap_or(default_staging);
 
-            Ok(Arc::new(SubprocessPackageSoVerifier::new(
+            CliVerifier::PackageSo(SubprocessPackageSoVerifier::new(
                 PackageSoWitnessConfig {
                     binary_path,
                     manifest_path,
@@ -383,11 +482,92 @@ fn build_daemon_verifier(
                     timeout_ms,
                     staging_dir,
                 },
-            )))
+            ))
         }
-        other => Err(format!(
-            "unsupported --verify-mode `{other}` (expected `option-b` or `package-so`)"
-        )),
+    };
+    Ok((mode, verifier))
+}
+
+fn build_daemon_verifier(
+    args: &[String],
+    default_staging: PathBuf,
+) -> Result<Arc<dyn AdmissionVerifierPort + Send + Sync>, String> {
+    let (_mode, verifier) = build_cli_verifier(args, default_staging)?;
+    Ok(Arc::new(verifier))
+}
+
+fn cmd_admit(args: &[String]) -> Result<(), String> {
+    let bundle_path = req_flag(args, "--bundle")?;
+    let out_dir = opt_flag(args, "--out-dir").map(PathBuf::from);
+    let default_staging = out_dir
+        .as_ref()
+        .map(|d| d.join(".staging"))
+        .unwrap_or_else(|| PathBuf::from(".noble-iroh-staging"));
+    let (verify_mode, verifier) = build_cli_verifier(args, default_staging)?;
+
+    let raw = fs::read(&bundle_path).map_err(|e| format!("read `{bundle_path}`: {e}"))?;
+    let bundle = ImplBundle::from_wire_bytes(&raw).map_err(|e| e.to_string())?;
+
+    match verifier.verify_bundle(&bundle) {
+        AdmissionVerdict::Verified(receipt) => {
+            let mut slot_outcome = "verified_not_installed";
+            let mut artifact_path: Option<String> = None;
+            let mut receipt_path: Option<String> = None;
+
+            if let Some(dir) = out_dir {
+                let mut engine = WorldStoreSyncEngine::new();
+                engine.subscribe(bundle.abi_id().clone());
+                let mut slots = AtomicFsSlotTable::new(dir).map_err(|e| e.to_string())?;
+                let abi_id = bundle.abi_id().clone();
+                let outcome = engine
+                    .admit_verified_receipt(bundle.clone(), receipt.clone(), &mut slots)
+                    .map_err(|e| format!("{e:?}"))?;
+                if let Some(io_err) = slots.last_io_error() {
+                    return Err(format!("atomic slot install failed: {io_err}"));
+                }
+                slot_outcome = match outcome {
+                    noble_iroh_store::core::SwapOutcome::InstalledInitial { .. } => {
+                        "installed_initial"
+                    }
+                    noble_iroh_store::core::SwapOutcome::HotSwapped { .. } => "hot_swapped",
+                    noble_iroh_store::core::SwapOutcome::RetainedCurrent { .. } => {
+                        "retained_current"
+                    }
+                };
+                if slots.current_slot(&abi_id).is_some() {
+                    artifact_path = Some(slots.artifact_path(&abi_id).display().to_string());
+                    receipt_path = Some(slots.receipt_path(&abi_id).display().to_string());
+                }
+            }
+
+            let out = serde_json::json!({
+                "status": "admitted_live_replayed",
+                "admitted": true,
+                "verify_mode": verify_mode.as_str(),
+                "slot_outcome": slot_outcome,
+                "abi_id": receipt.abi_id().to_hex(),
+                "artifact_blake3": receipt.artifact_blake3().to_hex(),
+                "bundle_blake3": receipt.bundle_blake3().to_hex(),
+                "proven_step_bound": receipt.proven_step_bound(),
+                "proven_stack_bytes": receipt.proven_stack_bytes(),
+                "verifier_summary": receipt.checker_summary(),
+                "artifact_path": artifact_path,
+                "receipt_path": receipt_path
+            });
+            println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+            Ok(())
+        }
+        AdmissionVerdict::Rejected { code, reason } => {
+            let out = serde_json::json!({
+                "status": "rejected",
+                "admitted": false,
+                "verify_mode": verify_mode.as_str(),
+                "error_code": code,
+                "reason": reason
+            });
+            println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+            Err(format!("{code}: {reason}"))
+        }
     }
 }
 
@@ -626,12 +806,11 @@ async fn cmd_pull(args: &[String]) -> Result<(), String> {
         .ok_or_else(|| "missing required flag `--peer`".to_string())?;
     let peer_addr = parse_peer_addr(&peer_raw)?;
     let out_dir = PathBuf::from(req_flag(args, "--out-dir")?);
-    let witness_cfg = build_witness_config_from_args(args, "--witness-bin")?;
+    let (verify_mode, verifier) = build_cli_verifier(args, PathBuf::from(".noble-iroh-staging"))?;
 
     let client = IrohRemoteClient::bind_loopback(vec![peer_addr])
         .await
         .map_err(|e| e.to_string())?;
-    let verifier = SubprocessWitnessVerifier::new(witness_cfg);
 
     let mut engine = WorldStoreSyncEngine::new();
     engine.subscribe(abi_id.clone());
@@ -650,6 +829,7 @@ async fn cmd_pull(args: &[String]) -> Result<(), String> {
     let active_artifact = active_slot.as_ref().map(|s| s.artifact_blake3().to_hex());
     let out = serde_json::json!({
         "status": "pull_complete",
+        "verify_mode": verify_mode.as_str(),
         "abi_id": abi_id.to_hex(),
         "out_dir": out_dir.display().to_string(),
         "candidates_seen": report.candidates_seen,
@@ -682,12 +862,11 @@ async fn cmd_watch_sync(args: &[String]) -> Result<(), String> {
         .unwrap_or_else(|| "250".to_string())
         .parse()
         .map_err(|e| format!("invalid --interval-ms: {e}"))?;
-    let witness_cfg = build_witness_config_from_args(args, "--witness-bin")?;
+    let (verify_mode, verifier) = build_cli_verifier(args, PathBuf::from(".noble-iroh-staging"))?;
 
     let client = IrohRemoteClient::bind_loopback(vec![peer_addr])
         .await
         .map_err(|e| e.to_string())?;
-    let verifier = SubprocessWitnessVerifier::new(witness_cfg);
 
     let mut engine = WorldStoreSyncEngine::new();
     engine.subscribe(abi_id.clone());
@@ -714,6 +893,7 @@ async fn cmd_watch_sync(args: &[String]) -> Result<(), String> {
         .map(|s| s.artifact_blake3().to_hex());
     let out = serde_json::json!({
         "status": "watch_sync_complete",
+        "verify_mode": verify_mode.as_str(),
         "abi_id": abi_id.to_hex(),
         "out_dir": out_dir.display().to_string(),
         "cycles_completed": summary.cycles_completed,
@@ -739,6 +919,7 @@ async fn main() {
     let res = match sub {
         "publish" => cmd_publish(rest),
         "inspect-slot" => cmd_inspect_slot(rest),
+        "admit" => cmd_admit(rest),
         "serve" => cmd_serve(rest).await,
         "sync" => cmd_sync(rest).await,
         "pull" => cmd_pull(rest).await,

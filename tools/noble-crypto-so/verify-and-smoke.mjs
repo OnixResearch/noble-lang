@@ -1,34 +1,34 @@
 #!/usr/bin/env bun
 /**
  * verify-and-smoke.mjs — End-to-End Verification & Live AMD Zen 5 Silicon Suite
- * for 9-kernel `libnoble_crypto.so`.
+ * for 9-kernel `libnoble_crypto.npkg` (default container) + `libnoble_crypto.so`.
  *
  * Gates:
- *   1. Deterministic `build-so.mjs` build of 9-kernel `libnoble_crypto.so`
+ *   1. Deterministic `build-so.mjs` build of 9-kernel `libnoble_crypto.npkg` (default)
+ *      alongside `libnoble_crypto.so` + `noble-crypto-manifest.json`
  *      (0 unverified RX bytes, 0 padding) + Lean byte-for-byte & exact
  *      `swStaticStackBound` verification + parser negative controls (P1-2, P2-2)
- *   2. REAL `noble-witness-check verify-package-so` positive controls PASS:
- *      - Detached-envelope mode (honest offline: `admitted: false, verified: false`)
- *      - Multi-symbol `--symbol-receipts` mode binding ALL 9 exported `.dynsym`
- *        symbols' exact PF_X slices to pinned Lean 4.35 triple-kernel v2
- *        `ReleaseReceipt`s (`status: "symbol_receipts_admitted"`, `admitted: true`,
- *        `verified: true`, `live_replayed: false`, `0` unverified RX bytes)
- *   3. Fail-closed negative controls:
+ *   2. REAL `noble-witness-check verify-npkg` (primary single-file `.npkg` container
+ *      embedding 9-symbol Option B receipts in `witness` and SP 800-208 LMS manifest in
+ *      `approval`, static + `--require-replayed`) + `verify-package-so` (standalone `.so`
+ *      compatibility) positive controls PASS
+ *   3. Fail-closed negative controls across BOTH `verify-npkg` (1-bit `.npkg` tamper,
+ *      unreplayed `--require-replayed`) and `verify-package-so`:
  *      - `--require-replayed` -> `E_WITNESS_LIVE_REPLAY_REQUIRED`
  *      - Missing 1 of 9 symbol receipts -> `E_WITNESS_SYMBOL_RECEIPT_MISSING`
- *      - 1-bit `.so` PF_X tamper -> `E_WITNESS_SO_DIGEST_MISMATCH` (and re-signed
- *        outer envelope vs old symbol receipt -> `E_WITNESS_SYMBOL_RECEIPT_MISMATCH`)
+ *      - 1-bit `.so`/`.npkg` PF_X tamper -> rejected fail-closed
  *      - `nanoda_stack_size_bytes != 8_388_608` -> `E_RELEASE_RECEIPT_STACK_LIMIT`
  *      - `independent_kernel_verified: false` -> `E_WITNESS_SYMBOL_RECEIPT_UNVERIFIED`
  *      - Wrong `trust_model` -> `E_RELEASE_RECEIPT_TRUST_MODEL`
  *      - `.dynsym` `STT_GNU_IFUNC` tamper -> `E_WITNESS_ELF_IFUNC_FORBIDDEN`
- *   4. Live AMD Zen 5 `dlopen` KATs across all 9 exported x86-64 kernels
- *      (RFC 8439 §2.3.2/§2.5.2, NIST FIPS 202/203/204 + FO select + DSA verify gate +
- *      SHA3-256/SHAKE256 sponge absorb/pad)
+ *   4. Live AMD Zen 5 zero-copy `mmap` (`tools/noble-pack/include/noble_npkg.h`) KATs
+ *      directly from `libnoble_crypto.npkg` across ALL 9 exported x86-64 kernels
+ *      (ZERO `dlopen` / ZERO `ld-linux.so`) + fail-closed 1-bit `.npkg` tamper rejection
+ *      BEFORE `mmap(..., PROT_EXEC)` (0 `PROT_EXEC` mmaps on tamper)
  *   5. Live AMD Zen 5 `PROT_NONE` guard-page + `0xA5A5A5A5DEADBEEF` poisoned-stack +
  *      6 callee-saved register (`rbx..r15`) >= 9,500-call ABI fuzzing suite
- *   6. Live `noble-iroh-store` publish -> QUIC serve/pull -> `verify-package-so`
- *      gated atomic hot-swap (`rev1` -> reject 1-bit tamper -> `rev2`)
+ *   6. Live `noble-iroh-store` publish -> QUIC serve/pull (default `--verify-mode npkg`) ->
+ *      `verify-npkg`-gated atomic hot-swap (`rev1.npkg` -> reject 1-bit tamper -> `rev2.npkg`)
  *
  * Usage:
  *   bun tools/noble-crypto-so/verify-and-smoke.mjs
@@ -41,24 +41,27 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { dlopen, FFIType, ptr } from "bun:ffi";
 
 import {
   blake3Hex,
   buildLibNobleCrypto,
   extractLeanChunksFromSource,
   extractLeanStaticStackBound,
+  packLibNobleCryptoNpkg,
   verifySoMatchesLeanProofs,
 } from "./build-so.mjs";
 import {
+  compileNpkgZeroCopyKatsBin,
   computeV2ReceiptDigest,
   exportLeanSymbolOptBAsync,
+  findClangBin,
   findIrohStoreBin,
   findPinnedLeanBinDir,
   findWitnessCheckBin,
   loadWitnessSelfDisclosure,
   OPTION_B_SMOKE_REPLAY_SCOPE,
   runIrohHotSwapE2E,
+  runNpkgZeroCopyKats,
   signBoundaryPackageEnvelope,
   signLiveReplaySymbolReceiptBundle,
   signSymbolReceiptBundle,
@@ -67,20 +70,6 @@ import {
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..", "..");
-
-function findClangBin() {
-  const candidates = [
-    process.env.NOBLE_CLANG_BIN,
-    "/nix/store/2msw5nclhpsm80z65dqmjiv8kkras989-clang-wrapper-21.1.8/bin/clang",
-    "/nix/store/0skhb15j2szcq05929gs9m1dbpiydhb7-clang-21.1.8/bin/clang",
-  ].filter(Boolean);
-  for (const c of candidates) {
-    if (fs.existsSync(c)) return c;
-  }
-  const which = spawnSync("which", ["clang"], { encoding: "utf8" });
-  if (which.status === 0 && which.stdout.trim()) return which.stdout.trim();
-  throw new Error("clang not found; set NOBLE_CLANG_BIN");
-}
 
 function runParserNegativeControls() {
   // Comment stripping + exact byte literal enforcement (audit-w11 P2-2)
@@ -391,10 +380,12 @@ async function runVerifyPackageSoGate({ soPath, manifest, elf, scratchDir, witne
   // distinct from the full per-module semantic triple-kernel proofs in `verification/gpu-lower/proofs/`.
   let liveReplayedVerdict = null;
   let liveReplayNegativeControls = null;
+  let liveBundlePath = null;
+  let liveExportsDir = null;
   if (liveReplay) {
     const leanDir = findPinnedLeanBinDir();
     const leanWorkDir = path.join(scratchDir, "live-replay-lean");
-    const liveExportsDir = path.join(scratchDir, "live-replay-exports");
+    liveExportsDir = path.join(scratchDir, "live-replay-exports");
     fs.mkdirSync(leanWorkDir, { recursive: true });
     fs.mkdirSync(liveExportsDir, { recursive: true });
 
@@ -425,7 +416,7 @@ async function runVerifyPackageSoGate({ soPath, manifest, elf, scratchDir, witne
       disclosure,
       perSymbolExports,
     );
-    const liveBundlePath = path.join(scratchDir, "live-symbol-receipts.json");
+    liveBundlePath = path.join(scratchDir, "live-symbol-receipts.json");
     fs.writeFileSync(liveBundlePath, JSON.stringify(liveBundle, null, 2) + "\n");
 
     const livePosRun = spawnSync(
@@ -561,6 +552,13 @@ async function runVerifyPackageSoGate({ soPath, manifest, elf, scratchDir, witne
     positive_verdict: posVerdict,
     multisymbol_admitted_verdict: multiPosVerdict,
     live_replayed_verdict: liveReplayedVerdict,
+    artifacts: {
+      envPath,
+      symBundlePath,
+      liveBundlePath,
+      liveExportsDir,
+      pubkeyHex,
+    },
     negative_controls: {
       require_replayed_rejected: true,
       require_replayed_error_code: "E_WITNESS_LIVE_REPLAY_REQUIRED",
@@ -585,252 +583,132 @@ async function runVerifyPackageSoGate({ soPath, manifest, elf, scratchDir, witne
   };
 }
 
-function runLiveKatSmoke(soPath) {
-  const lib = dlopen(soPath, {
-    noble_rfc8439_ct_verify:          { args: [FFIType.ptr, FFIType.ptr, FFIType.i64, FFIType.i64], returns: FFIType.i64 },
-    noble_chacha20_block:             { args: [FFIType.ptr, FFIType.ptr, FFIType.i64, FFIType.i64], returns: FFIType.i64 },
-    noble_poly1305_mac:               { args: [FFIType.ptr, FFIType.ptr, FFIType.i64, FFIType.i64], returns: FFIType.i64 },
-    noble_mlkem1024_ntt:              { args: [FFIType.ptr, FFIType.ptr, FFIType.i64, FFIType.i64], returns: FFIType.i64 },
-    noble_mldsa87_ntt:                { args: [FFIType.ptr, FFIType.ptr, FFIType.i64, FFIType.i64], returns: FFIType.i64 },
-    noble_keccak_f1600:               { args: [FFIType.ptr, FFIType.ptr, FFIType.i64, FFIType.i64], returns: FFIType.i64 },
-    noble_mlkem1024_fo_select_verify: { args: [FFIType.ptr, FFIType.ptr, FFIType.i64, FFIType.i64], returns: FFIType.i64 },
-    noble_mldsa87_verify_gate:        { args: [FFIType.ptr, FFIType.ptr, FFIType.i64, FFIType.i64], returns: FFIType.i64 },
-    noble_sha3_sponge_absorb_pad:     { args: [FFIType.ptr, FFIType.ptr, FFIType.i64, FFIType.i64], returns: FFIType.i64 },
+function runVerifyNpkgGate({
+  soPath,
+  manifestPath,
+  manifest,
+  envPath,
+  symBundlePath,
+  liveBundlePath,
+  liveExportsDir,
+  pubkeyHex,
+  scratchDir,
+  witnessBin,
+  liveReplay = true,
+}) {
+  const pubkeyJsonPath = path.join(scratchDir, "lms-pubkey.json");
+  fs.writeFileSync(pubkeyJsonPath, JSON.stringify({ lms_pubkey_hex: pubkeyHex }, null, 2) + "\n");
+
+  // 1. Pack static self-contained .npkg (witness=9-symbol offline receipts, approval=LMS envelope)
+  const staticNpkg = packLibNobleCryptoNpkg({
+    soPath,
+    manifestPath,
+    witnessPath: symBundlePath,
+    approvalPath: envPath,
+    outPath: path.join(scratchDir, "libnoble_crypto_static.npkg"),
   });
 
-  try {
-    // 1. noble_rfc8439_ct_verify
-    {
-      const tags = new Uint8Array(64);
-      const out = new Uint8Array(64);
-      for (let i = 0; i < 16; i++) { tags[i] = i + 1; tags[16 + i] = i + 1; out[i] = 0xa5; }
-      assert.equal(lib.symbols.noble_rfc8439_ct_verify(ptr(tags), ptr(out), 0n, 0n), 0n);
-      assert.equal(out[0], 0xa5);
-      tags[16] ^= 0x01;
-      assert.equal(lib.symbols.noble_rfc8439_ct_verify(ptr(tags), ptr(out), 0n, 0n), -33n);
-      assert.deepEqual(Array.from(out.subarray(0, 16)), new Array(16).fill(0));
-    }
+  const staticRun = spawnSync(
+    witnessBin,
+    ["verify-npkg", "--npkg", staticNpkg.npkgPath, "--pubkey-json", pubkeyJsonPath],
+    { encoding: "utf8" },
+  );
+  assert.equal(staticRun.status, 0, `verify-npkg static positive failed: ${staticRun.stdout}\n${staticRun.stderr}`);
+  const staticVerdict = JSON.parse(staticRun.stdout);
+  assert.equal(staticVerdict.schema, "noble-witness-check-npkg/v1");
+  assert.equal(staticVerdict.status, "verified_static_unreplayed");
+  assert.equal(staticVerdict.admitted, true);
+  assert.equal(staticVerdict.verified, true);
+  assert.equal(staticVerdict.live_replayed, false);
+  assert.equal(staticVerdict.unverified_text_bytes, 0);
+  assert.equal(staticVerdict.wx_clean, true);
+  assert.equal(staticVerdict.npkg_blake3, staticNpkg.npkgBlake3);
+  assert.equal(staticVerdict.abi_id, manifest.abi_id);
+  assert.equal(staticVerdict.so_blake3, manifest.so_blake3);
+  assert.equal(staticVerdict.exec_text_blake3, manifest.text_blake3);
+  assert.equal(staticVerdict.exported_symbol_count, manifest.kernel_count);
+  assert.equal(staticVerdict.verified_symbol_count, manifest.kernel_count);
 
-    // 2. noble_chacha20_block (RFC 8439 §2.3.2 exact 64-byte KAT)
-    {
-      const ctx = new Uint8Array(256);
-      const io = new Uint8Array(2048);
-      for (let i = 0; i < 32; i++) ctx[i] = i;
-      ctx.set(Buffer.from("000000090000004a00000000", "hex"), 32);
-      new DataView(ctx.buffer).setUint32(44, 1, true);
-      assert.equal(lib.symbols.noble_chacha20_block(ptr(ctx), ptr(io), 1n, 0n), 64n);
-      const gotHex = Buffer.from(io.subarray(0, 64)).toString("hex");
-      const expectedHex =
-        "10f1e7e4d13b5915500fdd1fa32071c4" +
-        "c7d1f4c733c068030422aa9ac3d46c4e" +
-        "d2826446079faa0914c2d705d98b02a2" +
-        "b5129cd1de164eb9cbd083e8a2503c4e";
-      assert.equal(gotHex, expectedHex, "ChaCha20 RFC 8439 §2.3.2 KAT mismatch");
-    }
+  // Negative control: static .npkg with --require-replayed MUST fail closed
+  const reqReplayNeg = spawnSync(
+    witnessBin,
+    ["verify-npkg", "--npkg", staticNpkg.npkgPath, "--pubkey-json", pubkeyJsonPath, "--require-replayed"],
+    { encoding: "utf8" },
+  );
+  assert.notEqual(reqReplayNeg.status, 0, "verify-npkg --require-replayed on static .npkg MUST fail closed");
+  assert.match(`${reqReplayNeg.stdout}\n${reqReplayNeg.stderr}`, /E_WITNESS_LIVE_REPLAY_REQUIRED/);
 
-    // 3. noble_poly1305_mac (RFC 8439 §2.5.2 exact 16-byte tag KAT + op=2 VERIFY)
-    {
-      const ctx = new Uint8Array(128);
-      const io = new Uint8Array(1024);
-      ctx.set(Buffer.from("85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b", "hex"), 0);
-      const msgBytes = Buffer.from("Cryptographic Forum Research Group");
-      io.set(msgBytes, 0);
-      assert.equal(lib.symbols.noble_poly1305_mac(ptr(ctx), ptr(io), 1n, BigInt(msgBytes.length)), 16n);
-      const tagHex = Buffer.from(ctx.subarray(32, 48)).toString("hex");
-      assert.equal(tagHex, "a8061dc1305136c6c22b8baf0c0127a9", "Poly1305 RFC 8439 §2.5.2 KAT mismatch");
-      assert.equal(lib.symbols.noble_poly1305_mac(ptr(ctx), ptr(io), 2n, BigInt(msgBytes.length)), 0n);
-      ctx[32] ^= 0x01;
-      assert.equal(lib.symbols.noble_poly1305_mac(ptr(ctx), ptr(io), 2n, BigInt(msgBytes.length)), -33n);
-    }
+  // 2. Pack primary self-contained libnoble_crypto.npkg (with live Option B receipts when liveReplay=true)
+  const primaryNpkg = packLibNobleCryptoNpkg({
+    soPath,
+    manifestPath,
+    witnessPath: liveReplay && liveBundlePath ? liveBundlePath : symBundlePath,
+    approvalPath: envPath,
+    outPath: path.join(scratchDir, "libnoble_crypto.npkg"),
+  });
 
-    // 4. noble_mlkem1024_ntt (FIPS 203 self-contained NTT -> INTT + cached-zeta op=10 -> 11 -> 12)
-    {
-      const ctx = new Uint8Array(1024);
-      const io = new Uint8Array(2048);
-      const dv = new DataView(io.buffer);
-      const orig = new Uint16Array(256);
-      for (let i = 0; i < 256; i++) {
-        orig[i] = (i * 13 + 7) % 3329;
-        dv.setUint16(i * 2, orig[i], true);
-      }
-      assert.equal(lib.symbols.noble_mlkem1024_ntt(ptr(ctx), ptr(io), 1n, 0n), 0n);
-      const nttSelf = new Uint8Array(io.subarray(0, 512));
-      assert.equal(lib.symbols.noble_mlkem1024_ntt(ptr(ctx), ptr(io), 2n, 0n), 0n);
-      for (let i = 0; i < 256; i++) {
-        assert.equal(dv.getUint16(i * 2, true), orig[i], `ML-KEM-1024 NTT/INTT mismatch at ${i}`);
-      }
-      // Cached-zeta fast path (op=10 init -> op=11 NTT -> op=12 INTT, ctx preserved)
-      ctx.fill(0);
-      assert.equal(lib.symbols.noble_mlkem1024_ntt(ptr(ctx), ptr(io), 10n, 0n), 0n);
-      const ctxSnap = new Uint8Array(ctx);
-      assert.equal(lib.symbols.noble_mlkem1024_ntt(ptr(ctx), ptr(io), 11n, 0n), 0n);
-      assert.deepEqual(io.subarray(0, 512), nttSelf, "ML-KEM-1024 cached op=11 disagrees with op=1");
-      assert.deepEqual(ctx, ctxSnap, "ML-KEM-1024 op=11 mutated cached ctx");
-      assert.equal(lib.symbols.noble_mlkem1024_ntt(ptr(ctx), ptr(io), 12n, 0n), 0n);
-      assert.deepEqual(ctx, ctxSnap, "ML-KEM-1024 op=12 mutated cached ctx");
-      for (let i = 0; i < 256; i++) {
-        assert.equal(dv.getUint16(i * 2, true), orig[i], `ML-KEM-1024 cached NTT/INTT mismatch at ${i}`);
-      }
-    }
-
-    // 5. noble_mldsa87_ntt (FIPS 204 self-contained NTT -> INTT + cached-zeta op=10 -> 11 -> 12)
-    {
-      const ctx = new Uint8Array(2048);
-      const io = new Uint8Array(4096);
-      const dv = new DataView(io.buffer);
-      const orig = new Uint32Array(256);
-      for (let i = 0; i < 256; i++) {
-        orig[i] = (i * 1009 + 42) % 8380417;
-        dv.setUint32(i * 4, orig[i], true);
-      }
-      assert.equal(lib.symbols.noble_mldsa87_ntt(ptr(ctx), ptr(io), 1n, 0n), 0n);
-      const nttSelf = new Uint8Array(io.subarray(0, 1024));
-      assert.equal(lib.symbols.noble_mldsa87_ntt(ptr(ctx), ptr(io), 2n, 0n), 0n);
-      for (let i = 0; i < 256; i++) {
-        assert.equal(dv.getUint32(i * 4, true), orig[i], `ML-DSA-87 NTT/INTT mismatch at ${i}`);
-      }
-      // Cached-zeta fast path (op=10 init -> op=11 NTT -> op=12 INTT, ctx preserved)
-      ctx.fill(0);
-      assert.equal(lib.symbols.noble_mldsa87_ntt(ptr(ctx), ptr(io), 10n, 0n), 0n);
-      const ctxSnap = new Uint8Array(ctx);
-      assert.equal(lib.symbols.noble_mldsa87_ntt(ptr(ctx), ptr(io), 11n, 0n), 0n);
-      assert.deepEqual(io.subarray(0, 1024), nttSelf, "ML-DSA-87 cached op=11 disagrees with op=1");
-      assert.deepEqual(ctx, ctxSnap, "ML-DSA-87 op=11 mutated cached ctx");
-      assert.equal(lib.symbols.noble_mldsa87_ntt(ptr(ctx), ptr(io), 12n, 0n), 0n);
-      assert.deepEqual(ctx, ctxSnap, "ML-DSA-87 op=12 mutated cached ctx");
-      for (let i = 0; i < 256; i++) {
-        assert.equal(dv.getUint32(i * 4, true), orig[i], `ML-DSA-87 cached NTT/INTT mismatch at ${i}`);
-      }
-    }
-
-    // 6. noble_keccak_f1600 (FIPS 202 SHA3-384(""), SHA3-512(""), SHAKE256("abc", 32B))
-    {
-      const ctx = new Uint8Array(1024);
-      const io = new Uint8Array(2048);
-      assert.equal(lib.symbols.noble_keccak_f1600(ptr(ctx), ptr(io), 2n, 0n), 48n);
-      assert.equal(
-        Buffer.from(io.subarray(1024, 1024 + 48)).toString("hex"),
-        "0c63a75b845e4f7d01107d852e4c2485c51a50aaaa94fc61995e71bbee983a2ac3713831264adb47fb6bd1e058d5f004",
-      );
-      ctx.fill(0);
-      io.fill(0);
-      assert.equal(lib.symbols.noble_keccak_f1600(ptr(ctx), ptr(io), 3n, 0n), 64n);
-      assert.equal(
-        Buffer.from(io.subarray(1024, 1024 + 64)).toString("hex"),
-        "a69f73cca23a9ac5c8b567dc185a756e97c982164fe25859e0d1dcc1475c80a615b2123af1f5f94c11e3e9402c3ac558f500199d95b6d3e301758586281dcd26",
-      );
-      ctx.fill(0);
-      io.fill(0);
-      io.set(Buffer.from("abc"), 0);
-      new DataView(ctx.buffer).setBigUint64(864, 32n, true);
-      assert.equal(lib.symbols.noble_keccak_f1600(ptr(ctx), ptr(io), 4n, 3n), 32n);
-      assert.equal(
-        Buffer.from(io.subarray(1024, 1024 + 32)).toString("hex"),
-        "483366601360a8771c6863080cc4114d8db44530f8f1e1ee4f94ea37e78b5739",
-      );
-    }
-
-    // 7. noble_mlkem1024_fo_select_verify (FIPS 203 Alg. 18 match, 1-bit implicit reject, aliasing)
-    {
-      const keys = new Uint8Array(128);
-      const out = new Uint8Array(64);
-      const kPrime = Buffer.from(
-        "1111111111111111222222222222222233333333333333334444444444444444", "hex",
-      );
-      const kBar = Buffer.from(
-        "bebafecaefbeadde67452301cefaedfe10325476efcdab895a5a5a5aa5a5a5a5", "hex",
-      );
-      keys.set(kPrime, 0);
-      keys.set(kBar, 32);
-      assert.equal(lib.symbols.noble_mlkem1024_fo_select_verify(ptr(keys), ptr(out), 0n, 0n), 1n);
-      assert.deepEqual(Buffer.from(out.subarray(0, 32)), kPrime);
-      assert.equal(lib.symbols.noble_mlkem1024_fo_select_verify(ptr(keys), ptr(out), 1n, 0n), 0n);
-      assert.deepEqual(Buffer.from(out.subarray(0, 32)), kBar);
-    }
-
-    // 8. noble_mldsa87_verify_gate (FIPS 204 Alg. 8 accept, norm/hint boundary, 1-bit challenge tamper)
-    {
-      const ctilde = new Uint8Array(128);
-      const out = new Uint8Array(64);
-      const dv = new DataView(out.buffer);
-      for (let i = 0; i < 64; i++) { ctilde[i] = (i * 19 + 5) & 0xff; ctilde[64 + i] = ctilde[i]; }
-      // Valid at exact boundary (z_norm=524167 < 524168, hint_cnt=75 <= 75)
-      assert.equal(lib.symbols.noble_mldsa87_verify_gate(ptr(ctilde), ptr(out), 524167n, 75n), 0n);
-      assert.equal(dv.getBigUint64(0, true), 1n);
-      // Norm violation (524168) -> -55 fail-closed
-      assert.equal(lib.symbols.noble_mldsa87_verify_gate(ptr(ctilde), ptr(out), 524168n, 75n), -55n);
-      assert.equal(dv.getBigUint64(0, true), 0n);
-      // Hint-weight violation (76) -> -55 fail-closed
-      assert.equal(lib.symbols.noble_mldsa87_verify_gate(ptr(ctilde), ptr(out), 524167n, 76n), -55n);
-      assert.equal(dv.getBigUint64(0, true), 0n);
-      // 1-bit challenge tamper -> -55 fail-closed
-      ctilde[64 + 63] ^= 0x80;
-      assert.equal(lib.symbols.noble_mldsa87_verify_gate(ptr(ctilde), ptr(out), 0n, 0n), -55n);
-      assert.equal(dv.getBigUint64(0, true), 0n);
-    }
-
-    // 9. noble_sha3_sponge_absorb_pad (FIPS 202 SHA3-256("") / SHA3-256("abc") / SHAKE256("", 32)
-    //    composed with noble_keccak_f1600, boundary pad_pos=135 0x86 vs 0x9F, capacity invariance, -22)
-    {
-      const state = new Uint8Array(200);
-      const blk = new Uint8Array(136);
-      const kctx = new Uint8Array(1024);
-      const kio = new Uint8Array(2048);
-
-      // SHA3-256("") KAT
-      state.fill(0); blk.fill(0);
-      assert.equal(lib.symbols.noble_sha3_sponge_absorb_pad(ptr(state), ptr(blk), 0n, 0n), 136n);
-      kctx.fill(0); kio.fill(0); kio.set(state, 0);
-      assert.equal(lib.symbols.noble_keccak_f1600(ptr(kctx), ptr(kio), 1n, 200n), 200n);
-      assert.equal(
-        Buffer.from(kio.subarray(1024, 1024 + 32)).toString("hex"),
-        "a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a",
-        "SHA3-256('') KAT mismatch",
-      );
-
-      // SHA3-256("abc") KAT
-      state.fill(0); blk.fill(0); blk.set(Buffer.from("abc"), 0);
-      assert.equal(lib.symbols.noble_sha3_sponge_absorb_pad(ptr(state), ptr(blk), 0n, 3n), 136n);
-      kctx.fill(0); kio.fill(0); kio.set(state, 0);
-      assert.equal(lib.symbols.noble_keccak_f1600(ptr(kctx), ptr(kio), 1n, 200n), 200n);
-      assert.equal(
-        Buffer.from(kio.subarray(1024, 1024 + 32)).toString("hex"),
-        "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532",
-        "SHA3-256('abc') KAT mismatch",
-      );
-
-      // SHAKE256("", 32) KAT
-      state.fill(0); blk.fill(0);
-      assert.equal(lib.symbols.noble_sha3_sponge_absorb_pad(ptr(state), ptr(blk), 1n, 0n), 136n);
-      kctx.fill(0); kio.fill(0); kio.set(state, 0);
-      assert.equal(lib.symbols.noble_keccak_f1600(ptr(kctx), ptr(kio), 1n, 200n), 200n);
-      assert.equal(
-        Buffer.from(kio.subarray(1024, 1024 + 32)).toString("hex"),
-        "46b9dd2b0ba88d13233b3feb743eeb243fcd52ea62b81b82b50c27646ed5762f",
-        "SHAKE256('', 32) KAT mismatch",
-      );
-
-      // Single-byte pad10*1 boundary (pad_pos=135 -> 0x86 for SHA3, 0x9F for SHAKE) + capacity untouched
-      state.fill(0); blk.fill(0);
-      for (let i = 136; i < 200; i++) state[i] = (i ^ 0x5a) & 0xff;
-      const capBefore = Array.from(state.subarray(136, 200));
-      assert.equal(lib.symbols.noble_sha3_sponge_absorb_pad(ptr(state), ptr(blk), 0n, 135n), 136n);
-      assert.equal(state[135], 0x86);
-      assert.deepEqual(Array.from(state.subarray(136, 200)), capBefore);
-      state.fill(0, 0, 136);
-      assert.equal(lib.symbols.noble_sha3_sponge_absorb_pad(ptr(state), ptr(blk), 1n, 135n), 136n);
-      assert.equal(state[135], 0x9f);
-      assert.deepEqual(Array.from(state.subarray(136, 200)), capBefore);
-
-      // Fail-closed -22 with zero memory mutation on invalid mode=2 and pad_pos=137
-      const snap = Array.from(state);
-      assert.equal(lib.symbols.noble_sha3_sponge_absorb_pad(ptr(state), ptr(blk), 2n, 0n), -22n);
-      assert.equal(lib.symbols.noble_sha3_sponge_absorb_pad(ptr(state), ptr(blk), 0n, 137n), -22n);
-      assert.deepEqual(Array.from(state), snap);
-    }
-  } finally {
-    lib.close();
+  let liveVerdict = null;
+  if (liveReplay) {
+    const liveRun = spawnSync(
+      witnessBin,
+      [
+        "verify-npkg",
+        "--npkg", primaryNpkg.npkgPath,
+        "--pubkey-json", pubkeyJsonPath,
+        "--symbol-exports-dir", liveExportsDir,
+        "--require-replayed",
+      ],
+      { encoding: "utf8" },
+    );
+    assert.equal(
+      liveRun.status,
+      0,
+      `verify-npkg --require-replayed positive failed: ${liveRun.stdout}\n${liveRun.stderr}`,
+    );
+    liveVerdict = JSON.parse(liveRun.stdout);
+    assert.equal(liveVerdict.schema, "noble-witness-check-npkg/v1");
+    assert.equal(liveVerdict.status, "verified_live_replayed");
+    assert.equal(liveVerdict.admitted, true);
+    assert.equal(liveVerdict.verified, true);
+    assert.equal(liveVerdict.live_replayed, true);
+    assert.equal(liveVerdict.independent_kernel_verified, true);
+    assert.equal(liveVerdict.unverified_text_bytes, 0);
+    assert.equal(liveVerdict.wx_clean, true);
+    assert.equal(liveVerdict.npkg_blake3, primaryNpkg.npkgBlake3);
+    assert.equal(liveVerdict.abi_id, manifest.abi_id);
+    assert.equal(liveVerdict.so_blake3, manifest.so_blake3);
+    assert.equal(liveVerdict.exec_text_blake3, manifest.text_blake3);
+    assert.equal(liveVerdict.exported_symbol_count, manifest.kernel_count);
+    assert.equal(liveVerdict.verified_symbol_count, manifest.kernel_count);
   }
+
+  // Negative control: 1-bit tamper in primary .npkg exec_text MUST fail closed
+  const tamperedNpkgPath = path.join(scratchDir, "libnoble_crypto_tampered.npkg");
+  const tamperedBytes = new Uint8Array(primaryNpkg.npkgBytes);
+  tamperedBytes[primaryNpkg.packInfo.exec_text_off] ^= 0x01;
+  fs.writeFileSync(tamperedNpkgPath, tamperedBytes);
+  const negTamper = spawnSync(
+    witnessBin,
+    ["verify-npkg", "--npkg", tamperedNpkgPath, "--pubkey-json", pubkeyJsonPath],
+    { encoding: "utf8" },
+  );
+  assert.notEqual(negTamper.status, 0, "1-bit tampered .npkg MUST be rejected by verify-npkg");
+  const negTamperOut = `${negTamper.stdout}\n${negTamper.stderr}`;
+  assert.match(negTamperOut, /E_NPKG_|E_WITNESS_/);
+
+  return {
+    schema: "noble-crypto-npkg-verify-receipt/v1",
+    passed: true,
+    npkg_path: primaryNpkg.npkgPath,
+    npkg_blake3: primaryNpkg.npkgBlake3,
+    npkg_size_bytes: primaryNpkg.npkgBytes.length,
+    static_verdict: staticVerdict,
+    live_replayed_verdict: liveVerdict,
+    negative_controls: {
+      require_replayed_on_static_rejected: true,
+      one_bit_exec_text_tamper_rejected: true,
+    },
+  };
 }
 
 function runZen5ProtNoneFuzz(soPath, scratchDir) {
@@ -910,7 +788,9 @@ try {
 
   // Full 6-gate E2E run
   runParserNegativeControls();
-  const { soPath, manifest, elf } = buildLibNobleCrypto(scratchDir);
+  const { soPath, manifestPath, manifest, elf, npkgPath, npkgBytes, npkgBlake3 } = buildLibNobleCrypto(scratchDir);
+  assert.ok(npkgPath && fs.existsSync(npkgPath), "buildLibNobleCrypto must emit libnoble_crypto.npkg by default");
+  assert.equal(blake3Hex(npkgBytes), npkgBlake3);
   assert.equal(manifest.kernel_count, 9);
   assert.equal(manifest.text_len_bytes, 13864, "Wave 15 9-kernel PF_X text must equal 13,864 B");
   assert.equal(manifest.max_stack_bound_bytes, 256, "Wave 15 max stack bound must equal 256 B");
@@ -933,20 +813,41 @@ try {
   assert.equal(sha3Sym.size_bytes, 246, "noble_sha3_sponge_absorb_pad size must equal 246 B");
   assert.equal(sha3Sym.stack_bound_bytes, 8, "noble_sha3_sponge_absorb_pad stack bound must equal proved 8 B");
   console.log(
-    `[1/6] Built 9-kernel libnoble_crypto.so (${elf.length} B, text=${manifest.text_len_bytes} B, unverified_rx=0 B, max_stack=${manifest.max_stack_bound_bytes} B)`,
+    `[1/6] Built 9-kernel libnoble_crypto.npkg (${npkgBytes.length} B, blake3=${npkgBlake3.slice(0, 12)}) + libnoble_crypto.so (${elf.length} B, text=${manifest.text_len_bytes} B, unverified_rx=0 B, max_stack=${manifest.max_stack_bound_bytes} B)`,
   );
 
   const verifyGate = await runVerifyPackageSoGate({ soPath, manifest, elf, scratchDir, witnessBin, signer, liveReplay });
+  const npkgVerifyGate = runVerifyNpkgGate({
+    soPath,
+    manifestPath,
+    manifest,
+    envPath: verifyGate.artifacts.envPath,
+    symBundlePath: verifyGate.artifacts.symBundlePath,
+    liveBundlePath: verifyGate.artifacts.liveBundlePath,
+    liveExportsDir: verifyGate.artifacts.liveExportsDir,
+    pubkeyHex: verifyGate.artifacts.pubkeyHex,
+    scratchDir,
+    witnessBin,
+    liveReplay,
+  });
   console.log(
-    `[2/6] noble-witness-check verify-package-so POSITIVE PASS (detached offline + 9-symbol offline --symbol-receipts + 9-symbol ${OPTION_B_SMOKE_REPLAY_SCOPE}):`,
+    `[2/6] noble-witness-check verify-npkg (default self-contained .npkg) + verify-package-so POSITIVE PASS (${OPTION_B_SMOKE_REPLAY_SCOPE}):`,
   );
-  console.log(JSON.stringify(verifyGate.live_replayed_verdict ?? verifyGate.multisymbol_admitted_verdict, null, 2));
+  console.log(JSON.stringify(npkgVerifyGate.live_replayed_verdict ?? npkgVerifyGate.static_verdict, null, 2));
   console.log(
-    `[3/6] Fail-closed negative controls PASS (require_replayed=${verifyGate.negative_controls.require_replayed_error_code}, missing_receipt=${verifyGate.negative_controls.missing_symbol_receipt_error_code}, 1-bit_tamper=${verifyGate.negative_controls.one_bit_pf_x_error_code}/${verifyGate.negative_controls.resigned_symbol_slice_error_code}, bad_stack=${verifyGate.negative_controls.bad_nanoda_stack_error_code}, unverified_flag=${verifyGate.negative_controls.unverified_receipt_flag_error_code}, bad_trust=${verifyGate.negative_controls.wrong_trust_model_error_code}, ifunc=${verifyGate.negative_controls.dynsym_ifunc_resigned_witness_check_error_code})`,
+    `[3/6] Fail-closed negative controls PASS (npkg_tamper=rejected, npkg_require_replayed=rejected, so_require_replayed=${verifyGate.negative_controls.require_replayed_error_code}, missing_receipt=${verifyGate.negative_controls.missing_symbol_receipt_error_code}, 1-bit_tamper=${verifyGate.negative_controls.one_bit_pf_x_error_code}/${verifyGate.negative_controls.resigned_symbol_slice_error_code}, bad_stack=${verifyGate.negative_controls.bad_nanoda_stack_error_code}, unverified_flag=${verifyGate.negative_controls.unverified_receipt_flag_error_code}, bad_trust=${verifyGate.negative_controls.wrong_trust_model_error_code}, ifunc=${verifyGate.negative_controls.dynsym_ifunc_resigned_witness_check_error_code})`,
   );
 
-  runLiveKatSmoke(soPath);
-  console.log("[4/6] Live AMD Zen 5 dlopen KATs PASS (all 9 kernels matched RFC 8439 + FIPS 202/203/204 + FO + DSA gate + SHA3 sponge absorb/pad)");
+  const katsBin = compileNpkgZeroCopyKatsBin(scratchDir);
+  const katReceipt = runNpkgZeroCopyKats({
+    npkgPath: npkgVerifyGate.npkg_path,
+    tamperTmpDir: scratchDir,
+    scratchDir,
+    katsBin,
+  });
+  console.log(
+    `[4/6] Live AMD Zen 5 zero-copy mmap (.npkg via noble_npkg.h, ZERO dlopen) KATs PASS (all ${katReceipt.kernels_verified} kernels matched RFC 8439 + FIPS 202/203/204 + FO + DSA gate + SHA3 sponge absorb/pad; ${katReceipt.tamper_controls_checked} tamper controls rejected BEFORE mmap, 0 PROT_EXEC mmaps)`,
+  );
 
   const fuzzReceipt = runZen5ProtNoneFuzz(soPath, scratchDir);
   console.log(
@@ -959,16 +860,28 @@ try {
     witnessBin,
     irohBin,
     signer,
+    liveReplay,
   });
   console.log(
-    `[6/6] Live noble-iroh-store QUIC + atomic hot-swap PASS (abi_id=${irohReceipt.abi_id}, rev1=${irohReceipt.rev1_so_blake3.slice(0, 12)} -> tamper rejected (${irohReceipt.tamper_error_code}) -> rev2=${irohReceipt.rev2_so_blake3.slice(0, 12)}, quic_candidates_seen=${irohReceipt.live_iroh_quic.quic_candidates_seen})`,
+    `[6/6] Live noble-iroh-store QUIC (default --verify-mode npkg) + atomic .npkg hot-swap PASS (abi_id=${irohReceipt.abi_id}, rev1=${irohReceipt.rev1_npkg_blake3.slice(0, 12)} -> tamper rejected (${irohReceipt.tamper_error_code}) -> rev2=${irohReceipt.rev2_npkg_blake3.slice(0, 12)}, quic_candidates_seen=${irohReceipt.live_iroh_quic.quic_candidates_seen})`,
   );
 
   if (outJson) {
     fs.mkdirSync(path.dirname(outJson), { recursive: true });
     fs.writeFileSync(
       outJson,
-      JSON.stringify({ manifest, verify_gate: verifyGate, zen5_fuzz: fuzzReceipt, iroh_hotswap: irohReceipt }, null, 2) + "\n",
+      JSON.stringify(
+        {
+          manifest,
+          verify_npkg_gate: npkgVerifyGate,
+          verify_package_so_gate: verifyGate,
+          npkg_zero_copy_kats: katReceipt,
+          zen5_fuzz: fuzzReceipt,
+          iroh_hotswap: irohReceipt,
+        },
+        null,
+        2,
+      ) + "\n",
     );
   }
 } finally {

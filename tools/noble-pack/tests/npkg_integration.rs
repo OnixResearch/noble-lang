@@ -374,6 +374,7 @@ fn test_live_noble_exec_bench_parity_and_tamper_controls() {
 
     // 1. Build live 9-kernel libnoble_crypto.so + noble-crypto-manifest.json
     let so_build = Command::new(&bun_bin)
+        .env("NOBLE_PACK_BIN", env!("CARGO_BIN_EXE_noble-pack"))
         .arg(&build_so)
         .arg("--out-dir")
         .arg(&tmp)
@@ -522,6 +523,117 @@ fn test_live_noble_exec_bench_parity_and_tamper_controls() {
     assert_eq!(report["tamper_controls"]["all_rejected_fail_closed"], true);
     assert_eq!(report["tamper_controls"]["tamper_mmap_prot_exec_calls"], 0);
     assert_eq!(report["tamper_controls"]["tamper_execveat_calls"], 0);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_noble_npkg_h_c99_smoke_and_cli_input_output_flags() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let repo_root = manifest_dir
+        .parent()
+        .and_then(Path::parent)
+        .expect("repo root")
+        .to_path_buf();
+    let build_so = repo_root.join("tools/noble-crypto-so/build-so.mjs");
+    let Some(bun_bin) = find_in_path("bun") else {
+        panic!("bun not found in PATH");
+    };
+    let tmp = unique_temp_dir("npkg-h-c99");
+    let Some(cc_bin) = find_working_c_compiler(&tmp) else {
+        panic!("working C compiler not found in PATH");
+    };
+
+    // Build libnoble_crypto.so + manifest
+    let so_build = Command::new(&bun_bin)
+        .env("NOBLE_PACK_BIN", env!("CARGO_BIN_EXE_noble-pack"))
+        .arg(&build_so)
+        .arg("--out-dir")
+        .arg(&tmp)
+        .output()
+        .expect("run build-so.mjs");
+    assert!(
+        so_build.status.success(),
+        "build-so.mjs failed: {}",
+        String::from_utf8_lossy(&so_build.stderr)
+    );
+
+    // Pack via CLI using --input / --output / --witness / --approval
+    let witness_path = tmp.join("witness.json");
+    let approval_path = tmp.join("approval.json");
+    fs::write(&witness_path, br#"{"schema":"noble-symbol-receipt-bundle/v1","demo":true}"#)
+        .expect("write witness");
+    fs::write(&approval_path, br#"{"schema":"noble-lms-boundary-package-envelope/v1","demo":true}"#)
+        .expect("write approval");
+    let packed_path = tmp.join("libnoble_crypto_full.npkg");
+
+    let pack_out = Command::new(env!("CARGO_BIN_EXE_noble-pack"))
+        .args(["pack", "--input"])
+        .arg(tmp.join("libnoble_crypto.so"))
+        .arg("--metadata")
+        .arg(tmp.join("noble-crypto-manifest.json"))
+        .arg("--witness")
+        .arg(&witness_path)
+        .arg("--approval")
+        .arg(&approval_path)
+        .arg("--output")
+        .arg(&packed_path)
+        .output()
+        .expect("run noble-pack pack");
+    assert!(
+        pack_out.status.success(),
+        "noble-pack pack failed: {}",
+        String::from_utf8_lossy(&pack_out.stderr)
+    );
+    let pack_json: serde_json::Value =
+        serde_json::from_slice(&pack_out.stdout).expect("parse pack output JSON");
+    assert_eq!(pack_json["symbol_count"], 9);
+    assert!(pack_json["witness_len"].as_u64().unwrap_or(0) > 0);
+    assert!(pack_json["approval_len"].as_u64().unwrap_or(0) > 0);
+    assert_eq!(
+        pack_json["npkg_blake3"].as_str(),
+        Some(
+            blake3::hash(&fs::read(&packed_path).expect("read packed"))
+                .to_hex()
+                .as_str()
+        )
+    );
+
+    // Compile noble_npkg_c_smoke.c as strict C99 with ZERO -ldl!
+    let smoke_src = manifest_dir.join("tests/noble_npkg_c_smoke.c");
+    let smoke_bin = tmp.join("noble_npkg_c_smoke");
+    let cc_out = Command::new(&cc_bin)
+        .args(["-std=c99", "-O2", "-Wall", "-Wextra", "-Werror"])
+        .arg(format!("-I{}", manifest_dir.join("include").display()))
+        .arg(&smoke_src)
+        .arg("-o")
+        .arg(&smoke_bin)
+        .output()
+        .expect("compile noble_npkg_c_smoke.c");
+    assert!(
+        cc_out.status.success(),
+        "noble_npkg_c_smoke.c compile failed: {}",
+        String::from_utf8_lossy(&cc_out.stderr)
+    );
+
+    let run_out = Command::new(&smoke_bin)
+        .arg(&packed_path)
+        .arg(&tmp)
+        .output()
+        .expect("run noble_npkg_c_smoke");
+    assert!(
+        run_out.status.success(),
+        "noble_npkg_c_smoke failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&run_out.stdout),
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    let smoke_json: serde_json::Value =
+        serde_json::from_slice(&run_out.stdout).expect("parse smoke JSON");
+    assert_eq!(smoke_json["passed"], true);
+    assert_eq!(smoke_json["zero_copy_mmap"], true);
+    assert_eq!(smoke_json["dlopen_used"], false);
+    assert_eq!(smoke_json["chacha20_kat_exact"], true);
+    assert_eq!(smoke_json["tamper_rejected_before_mmap"], true);
 
     let _ = fs::remove_dir_all(&tmp);
 }

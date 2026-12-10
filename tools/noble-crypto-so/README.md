@@ -1,7 +1,7 @@
-# `libnoble_crypto.so` — Drop-In Proof-Carrying Cryptography Shared Library
+# `libnoble_crypto.npkg` / `libnoble_crypto.so` — Drop-In Proof-Carrying Cryptography Container
 
-> **Trust Boundary Disclosure:** `build-so.mjs`, `verify-and-smoke.mjs`, `zen5_prot_none_fuzz.c`, `iroh-bundle-hotswap.mjs`, and `noble-iroh-store` distribution are **untrusted** build/transport/test tooling outside Noble's Trusted Computing Base (`crates/noble-pcc`, `crates/noble-pcc-core`, `crates/noble-witness-check`, `crates/noble-ssa`, and `verification/`).
-> Before loading `libnoble_crypto.so` in any consumer, verify it statically with `noble-witness-check verify-package-so` (zero `dlopen`, zero `unsafe`).
+> **Trust Boundary Disclosure:** `build-so.mjs`, `verify-and-smoke.mjs`, `npkg_zero_copy_kats.c`, `zen5_prot_none_fuzz.c`, `iroh-bundle-hotswap.mjs`, and `noble-iroh-store` distribution are **untrusted** build/transport/test tooling outside Noble's Trusted Computing Base (`crates/noble-pcc`, `crates/noble-pcc-core`, `crates/noble-witness-check`, `crates/noble-ssa`, and `verification/`).
+> Before loading `libnoble_crypto.npkg` (default single-file verified container) or `libnoble_crypto.so` (retained for C/FFI compatibility), verify it statically/live via `noble-witness-check verify-npkg` (or `verify-package-so` for standalone `.so`, zero `dlopen`, zero `unsafe`).
 
 ## Exported Symbols (`include/noble_crypto.h`)
 
@@ -31,19 +31,24 @@ All 9 x86-64 System V AMD64 kernels (**13,864 B** total executable bytes — dow
 ## Quick Start & Verification
 
 ```bash
-# 1. Build 9-kernel libnoble_crypto.so + noble-crypto-manifest.json
+# 1. Build 9-kernel libnoble_crypto.npkg (default) + libnoble_crypto.so + noble-crypto-manifest.json
+#    (pass --no-npkg only to opt out of .npkg emission)
 bun tools/noble-crypto-so/build-so.mjs --out-dir ./dist
 
-# 2. Run full 6-gate E2E suite (including live 9-symbol Option B independent-kernel replay):
-#    build -> noble-witness-check verify-package-so (detached + 9-symbol offline --symbol-receipts
-#    + 9-symbol LIVE Option B --require-replayed via pinned nanoda_bin 8 MiB + con-ron --verified --jobs=1
+# 2. Verify a self-contained .npkg container via trusted noble-witness-check
+./scripts/noble verify-npkg --npkg ./dist/libnoble_crypto.npkg --pubkey-json ./lms-pubkey.json --require-replayed
+
+# 3. Run full 6-gate E2E suite (including live 9-symbol Option B independent-kernel replay):
+#    build libnoble_crypto.npkg -> noble-witness-check verify-npkg + verify-package-so
+#    (static + 9-symbol LIVE Option B --require-replayed via pinned nanoda_bin 8 MiB + con-ron --verified --jobs=1
 #    + leanchecker-paranoid --fresh -> status="verified_live_replayed", live_replayed=true,
 #    independent_kernel_verified=true + all fail-closed tamper controls)
-#    -> live Zen 5 9-kernel KATs -> >= 9,500-call PROT_NONE + 0xA5A5A5A5DEADBEEF poisoned-stack
-#    ABI fuzzing -> live noble-iroh-store QUIC serve/pull + atomic hot-swap
+#    -> live Zen 5 zero-copy mmap (noble_npkg.h, ZERO dlopen) 9-kernel KATs + pre-mmap tamper controls
+#    -> >= 9,500-call PROT_NONE + 0xA5A5A5A5DEADBEEF poisoned-stack ABI fuzzing
+#    -> live noble-iroh-store QUIC serve/pull (default --verify-mode npkg) + atomic .npkg hot-swap
 bun tools/noble-crypto-so/verify-and-smoke.mjs --live-replay
 
-# 3. Validate and run the typed Lattice Nickel release DAG
+# 4. Validate and run the typed Lattice Nickel release DAG
 nickel typecheck workflows/noble-crypto-so-release.ncl
 lattice --config "$LDIR/config.ncl" --data-dir "$LDIR/data" --init
 lattice --config "$LDIR/config.ncl" --data-dir "$LDIR/data" import workflows/noble-crypto-so-release.ncl
@@ -51,10 +56,11 @@ lattice --config "$LDIR/config.ncl" --data-dir "$LDIR/data" authority inspect no
 lattice --config "$LDIR/config.ncl" --data-dir "$LDIR/data" run noble-crypto-so-release --allow-local-effects --output json
 ```
 
-## C / Rust FFI Integration
+## Zero-Copy `.npkg` Execution & C / Rust FFI Integration
 
-Include [`include/noble_crypto.h`](include/noble_crypto.h) and link or `dlopen("libnoble_crypto.so")` after verifying it statically with `noble-witness-check verify-package-so`. See `include/noble_crypto.h` for exact non-NULL, `restrict`/disjointness, alignment, operation-code, and Lean-proved stack-headroom preconditions.
+- **Preferred (Zero-Copy `.npkg`, zero `dlopen` / zero `ld-linux.so`):** Include [`tools/noble-pack/include/noble_npkg.h`](../noble-pack/include/noble_npkg.h) alongside [`include/noble_crypto.h`](include/noble_crypto.h) and call `noble_npkg_open("libnoble_crypto.npkg", &pkg, &err)` + `noble_npkg_lookup(&pkg, "noble_chacha20_block")` + `noble_npkg_close(&pkg)`. Every byte of the container (header, 6 sections, and zero-padding gaps) is BLAKE3-verified BEFORE any `PROT_READ | PROT_EXEC` mapping is created.
+- **Standalone `.so` Compatibility:** Include [`include/noble_crypto.h`](include/noble_crypto.h) and link or `dlopen("libnoble_crypto.so")` after verifying it statically with `noble-witness-check verify-package-so`. See `include/noble_crypto.h` for exact non-NULL, `restrict`/disjointness, alignment, operation-code, and Lean-proved stack-headroom preconditions.
 
 ## Iroh `abi_id` Distribution & Atomic Hot-Swap
 
-Packages are addressed in `noble-iroh-store` under the canonical 4-layer BLAKE3 key `impl/<abi_id>/<artifact_blake3>`. Run `bun tools/noble-crypto-so/iroh-bundle-hotswap.mjs` to exercise live `noble-iroh-store publish`/`inspect-slot`/`serve`/`pull` over `iroh 1.5.0` QUIC and `verify-package-so`-gated atomic hot-swapping between verified revisions with fail-closed 1-bit tamper rejection.
+Packages are distributed as `.npkg` containers by default in `noble-iroh-store` (`--verify-mode npkg`) under the canonical 4-layer BLAKE3 key `impl/<abi_id>/<npkg_blake3>`. Run `bun tools/noble-crypto-so/iroh-bundle-hotswap.mjs` to exercise live `noble-iroh-store publish`/`inspect-slot`/`serve`/`pull` over `iroh 1.5.0` QUIC in default `npkg` mode and `verify-npkg`-gated atomic hot-swapping between verified `.npkg` revisions with fail-closed 1-bit tamper rejection and zero-copy `mmap` verification.

@@ -1,25 +1,27 @@
 #!/usr/bin/env bun
 /**
  * iroh-bundle-hotswap.mjs — Live `noble-iroh-store` Publish -> QUIC Serve/Pull ->
- * `noble-witness-check verify-package-so` Gated Atomic Hot-Swap E2E Suite.
+ * `noble-witness-check verify-npkg` Gated Atomic Hot-Swap E2E Suite (default `.npkg` mode).
  *
  * Exercises:
- *   1. Real `noble-iroh-store publish` & `inspect-slot` for two verified
- *      `libnoble_crypto.so` revisions (`rev1`, `rev2`) sharing the exact same
- *      4-layer `abi_id` (distinct `so_blake3`, both 0 unverified RX bytes).
+ *   1. Real `noble-pack pack` + `noble-iroh-store publish` & `inspect-slot` for two verified
+ *      self-contained `libnoble_crypto.npkg` revisions (`rev1`, `rev2`) sharing the exact same
+ *      4-layer `abi_id` (distinct `npkg_blake3` / `so_blake3`, both 0 unverified RX bytes,
+ *      embedding 9-symbol Option B receipts in `witness` and SP 800-208 LMS envelope in `approval`).
  *   2. Real `noble-iroh-store serve` + `pull` over live `iroh 1.5.0` TLS 1.3 QUIC
- *      confirming demand-filtered fetch (`candidates_seen == 1`) and fail-closed
- *      admission (`installed_or_swapped == 0`) on unreplayed Option-B envelopes.
- *   3. `noble-witness-check verify-package-so` gated atomic hot-swap:
- *        - Install verified `rev1` -> live `dlopen` smoke PASS
- *        - Attempt swap with 1-bit `.so` tampered bundle (baiting lower step_bound)
- *          -> REJECTED fail-closed with `E_WITNESS_SO_DIGEST_MISMATCH` BEFORE swap
- *          (slot remains pinned to `rev1`)
- *        - Atomic hot-swap to verified `rev2` -> live `dlopen` smoke PASS
+ *      in DEFAULT `--verify-mode npkg` confirming:
+ *        - demand-filtered fetch (`candidates_seen == 1`, `verify_mode == "npkg"`),
+ *        - fail-closed rejection (`installed_or_swapped == 0`) on static/unreplayed `.npkg`,
+ *        - live `--require-replayed` admission & atomic slot installation on verified `.npkg`.
+ *   3. `noble-witness-check verify-npkg` gated atomic hot-swap + zero-copy `mmap` (`noble_npkg.h`):
+ *        - Install verified `rev1.npkg` -> live zero-copy `mmap` 9-kernel KATs PASS (zero `dlopen`)
+ *        - Attempt swap with 1-bit `.npkg` tampered bundle (baiting lower step_bound)
+ *          -> REJECTED fail-closed BEFORE swap (slot remains pinned to `rev1.npkg`)
+ *        - Atomic hot-swap to verified `rev2.npkg` -> live zero-copy `mmap` 9-kernel KATs PASS
  *   4. Wire-corrupted `ImplBundle` rejected fail-closed by `noble-iroh-store inspect-slot`.
  *
  * Usage:
- *   bun tools/noble-crypto-so/iroh-bundle-hotswap.mjs [--out-json <PATH>]
+ *   bun tools/noble-crypto-so/iroh-bundle-hotswap.mjs [--out-json <PATH>] [--no-live-replay]
  */
 
 import assert from "node:assert/strict";
@@ -29,9 +31,14 @@ import os from "node:os";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { dlopen, FFIType, ptr } from "bun:ffi";
 
-import { blake3Bytes, blake3Hex, buildLibNobleCrypto, KERNEL_SPECS } from "./build-so.mjs";
+import {
+  blake3Bytes,
+  blake3Hex,
+  buildLibNobleCrypto,
+  KERNEL_SPECS,
+  packLibNobleCryptoNpkg,
+} from "./build-so.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..", "..");
@@ -709,58 +716,64 @@ export function findIrohStoreBin() {
   throw new Error(`noble-iroh-store not found and offline build failed: ${build.stderr}`);
 }
 
-function smokeDlopenSo(soPath) {
-  const lib = dlopen(soPath, {
-    noble_rfc8439_ct_verify:          { args: [FFIType.ptr, FFIType.ptr, FFIType.i64, FFIType.i64], returns: FFIType.i64 },
-    noble_mlkem1024_fo_select_verify: { args: [FFIType.ptr, FFIType.ptr, FFIType.i64, FFIType.i64], returns: FFIType.i64 },
-    noble_mldsa87_verify_gate:        { args: [FFIType.ptr, FFIType.ptr, FFIType.i64, FFIType.i64], returns: FFIType.i64 },
-    noble_sha3_sponge_absorb_pad:     { args: [FFIType.ptr, FFIType.ptr, FFIType.i64, FFIType.i64], returns: FFIType.i64 },
-  });
-  try {
-    // FO select positive + 1-bit implicit reject
-    const keys = new Uint8Array(128);
-    const out = new Uint8Array(64);
-    for (let i = 0; i < 32; i++) { keys[i] = 0x10 + i; keys[32 + i] = 0x90 + i; }
-    assert.equal(lib.symbols.noble_mlkem1024_fo_select_verify(ptr(keys), ptr(out), 0n, 0n), 1n);
-    assert.deepEqual(Array.from(out.subarray(0, 32)), Array.from(keys.subarray(0, 32)));
-    assert.equal(lib.symbols.noble_mlkem1024_fo_select_verify(ptr(keys), ptr(out), 1n, 0n), 0n);
-    assert.deepEqual(Array.from(out.subarray(0, 32)), Array.from(keys.subarray(32, 64)));
-
-    // ML-DSA-87 verify gate positive + 1-bit challenge tamper
-    const ct = new Uint8Array(128);
-    const dOut = new Uint8Array(64);
-    for (let i = 0; i < 64; i++) { ct[i] = (i * 7 + 3) & 0xff; ct[64 + i] = ct[i]; }
-    assert.equal(lib.symbols.noble_mldsa87_verify_gate(ptr(ct), ptr(dOut), 1000n, 12n), 0n);
-    assert.equal(new DataView(dOut.buffer).getBigUint64(0, true), 1n);
-    ct[64] ^= 0x01;
-    assert.equal(lib.symbols.noble_mldsa87_verify_gate(ptr(ct), ptr(dOut), 1000n, 12n), -55n);
-    assert.equal(new DataView(dOut.buffer).getBigUint64(0, true), 0n);
-
-    // SHA3 sponge absorb+pad boundary 135 (0x86 vs 0x9F) + invalid mode -22
-    const st = new Uint8Array(200);
-    const blk = new Uint8Array(136);
-    assert.equal(lib.symbols.noble_sha3_sponge_absorb_pad(ptr(st), ptr(blk), 0n, 135n), 136n);
-    assert.equal(st[135], 0x86);
-    st.fill(0);
-    assert.equal(lib.symbols.noble_sha3_sponge_absorb_pad(ptr(st), ptr(blk), 1n, 135n), 136n);
-    assert.equal(st[135], 0x9f);
-    assert.equal(lib.symbols.noble_sha3_sponge_absorb_pad(ptr(st), ptr(blk), 2n, 0n), -22n);
-  } finally {
-    lib.close();
+export function findClangBin() {
+  const candidates = [
+    process.env.NOBLE_CLANG_BIN,
+    "/nix/store/2msw5nclhpsm80z65dqmjiv8kkras989-clang-wrapper-21.1.8/bin/clang",
+    "/nix/store/0skhb15j2szcq05929gs9m1dbpiydhb7-clang-21.1.8/bin/clang",
+  ].filter(Boolean);
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c;
   }
+  const which = spawnSync("which", ["clang"], { encoding: "utf8" });
+  if (which.status === 0 && which.stdout.trim()) return which.stdout.trim();
+  throw new Error("clang not found; set NOBLE_CLANG_BIN");
+}
+
+export function compileNpkgZeroCopyKatsBin(scratchDir) {
+  const clang = findClangBin();
+  const src = path.join(__dirname, "npkg_zero_copy_kats.c");
+  const incDir = path.join(REPO_ROOT, "tools", "noble-pack", "include");
+  const outBin = path.join(scratchDir, "npkg_zero_copy_kats");
+  const cc = spawnSync(
+    clang,
+    ["-std=c99", "-O2", "-Wall", "-Wextra", "-Werror", `-I${incDir}`, src, "-o", outBin],
+    { encoding: "utf8" },
+  );
+  assert.equal(cc.status, 0, `clang compile npkg_zero_copy_kats.c failed:\n${cc.stderr}`);
+  return outBin;
+}
+
+export function runNpkgZeroCopyKats({ npkgPath, tamperTmpDir = null, scratchDir, katsBin = null }) {
+  const bin = katsBin || compileNpkgZeroCopyKatsBin(scratchDir);
+  const runArgs = [npkgPath];
+  if (tamperTmpDir) {
+    runArgs.push("--tamper-tmp-dir", tamperTmpDir);
+  }
+  const run = spawnSync(bin, runArgs, { encoding: "utf8" });
+  assert.equal(run.status, 0, `npkg_zero_copy_kats failed:\n${run.stdout}\n${run.stderr}`);
+  const receipt = JSON.parse(run.stdout);
+  assert.equal(receipt.passed, true);
+  assert.equal(receipt.kernels_verified, 9);
+  assert.equal(receipt.zero_copy_mmap, true);
+  assert.equal(receipt.dlopen_used, false);
+  assert.equal(receipt.tamper_mmap_prot_exec_calls, 0);
+  return receipt;
 }
 
 /**
- * Pull an `ImplBundle`, verify wire integrity via `noble-iroh-store inspect-slot`,
- * verify ELF64 + LMS signature statically via `noble-witness-check verify-package-so`,
+ * Pull an `.npkg` `ImplBundle`, verify wire integrity via `noble-iroh-store inspect-slot`,
+ * verify the self-contained `.npkg` via `noble-witness-check verify-npkg`,
  * enforce monotonic `(step_bound, stack_bytes)` improvement, and atomically rename
- * `<slotDir>/<abi_id>.so` + `<slotDir>/<abi_id>.slot.json` on pass.
+ * `<slotDir>/<abi_id>.npkg` + `<slotDir>/<abi_id>.slot.json` on pass.
  */
-function verifyPackageSoAndAtomicSwap({
+function verifyNpkgAndAtomicSwap({
   bundlePath,
   slotDir,
   expectedAbiId,
-  pubkeyHex,
+  pubkeyJsonPath,
+  symbolExportsDir = null,
+  requireReplayed = true,
   witnessBin,
   irohBin,
   stagingDir,
@@ -778,49 +791,58 @@ function verifyPackageSoAndAtomicSwap({
   assert.equal(inspect.doc_key, `impl/${expectedAbiId}/${inspect.artifact_blake3}`);
 
   const wire = JSON.parse(fs.readFileSync(bundlePath, "utf8"));
-  const soBytes = Buffer.from(wire.artifact_bytes_hex, "hex");
-  assert.equal(blake3Hex(soBytes), inspect.artifact_blake3);
+  const npkgBytes = Buffer.from(wire.artifact_bytes_hex, "hex");
+  assert.equal(blake3Hex(npkgBytes), inspect.artifact_blake3);
 
   fs.mkdirSync(stagingDir, { recursive: true });
-  const stagedSo = path.join(stagingDir, `staged-${inspect.artifact_blake3}.so`);
-  const stagedEnv = path.join(stagingDir, `staged-${inspect.artifact_blake3}.env.json`);
-  fs.writeFileSync(stagedSo, soBytes);
-  fs.writeFileSync(stagedEnv, wire.witness_payload);
+  const stagedNpkg = path.join(stagingDir, `staged-${inspect.artifact_blake3}.npkg`);
+  fs.writeFileSync(stagedNpkg, npkgBytes);
 
   try {
-    const checkRun = spawnSync(
-      witnessBin,
-      ["verify-package-so", "--so", stagedSo, "--manifest", stagedEnv, "--lms-pubkey-hex", pubkeyHex],
-      { encoding: "utf8" },
-    );
+    const checkArgs = [
+      "verify-npkg",
+      "--npkg", stagedNpkg,
+      "--pubkey-json", pubkeyJsonPath,
+    ];
+    if (symbolExportsDir) {
+      checkArgs.push("--symbol-exports-dir", symbolExportsDir);
+    }
+    if (requireReplayed) {
+      checkArgs.push("--require-replayed");
+    }
+    const checkRun = spawnSync(witnessBin, checkArgs, { encoding: "utf8" });
     if (checkRun.status !== 0) {
       const combined = `${checkRun.stdout}\n${checkRun.stderr}`;
       const match = combined.match(/E_[A-Z0-9_]+/);
       return {
         swapped: false,
         rejected: true,
-        stage: "verify_package_so",
+        stage: "verify_npkg",
         error_code: match ? match[0] : "E_WITNESS_REJECTED",
         output: combined.trim(),
       };
     }
 
     const verdict = JSON.parse(checkRun.stdout);
-    // Honest detached-envelope assertions (TCB Invariants #1, #10, #15)
-    assert.equal(verdict.status, "format_validated_unreplayed");
-    assert.equal(verdict.admitted, false);
-    assert.equal(verdict.verified, false);
-    assert.equal(verdict.static_only_no_dlopen, true);
+    assert.equal(verdict.schema, "noble-witness-check-npkg/v1");
+    assert.equal(verdict.admitted, true);
+    assert.equal(verdict.verified, true);
+    if (requireReplayed) {
+      assert.equal(verdict.status, "verified_live_replayed");
+      assert.equal(verdict.live_replayed, true);
+      assert.equal(verdict.independent_kernel_verified, true);
+    } else {
+      assert.equal(verdict.status, "verified_static_unreplayed");
+    }
     assert.equal(verdict.unverified_text_bytes, 0);
-    assert.equal(verdict.trailing_padding_bytes, 0);
     assert.equal(verdict.wx_clean, true);
-    assert.equal(verdict.dt_needed_count, 0);
-    assert.equal(verdict.exec_pt_load_count, 1);
     assert.equal(verdict.abi_id, expectedAbiId);
-    assert.equal(verdict.so_blake3, inspect.artifact_blake3);
+    assert.equal(verdict.npkg_blake3, inspect.artifact_blake3);
+    assert.ok(verdict.exported_symbol_count > 0);
+    assert.equal(verdict.exported_symbol_count, verdict.verified_symbol_count);
 
     fs.mkdirSync(slotDir, { recursive: true });
-    const slotSoPath = path.join(slotDir, `${expectedAbiId}.so`);
+    const slotNpkgPath = path.join(slotDir, `${expectedAbiId}.npkg`);
     const slotReceiptPath = path.join(slotDir, `${expectedAbiId}.slot.json`);
 
     // Monotonic rank check: strictly better (step_bound, stack_bytes) required for hot-swap
@@ -831,111 +853,153 @@ function verifyPackageSoAndAtomicSwap({
       const strictlyBetter =
         newRank[0] < curRank[0] || (newRank[0] === curRank[0] && newRank[1] < curRank[1]);
       if (!strictlyBetter) {
-        return { swapped: false, rejected: false, retained: true, active_so_blake3: current.so_blake3 };
+        return { swapped: false, rejected: false, retained: true, active_npkg_blake3: current.npkg_blake3 };
       }
     }
 
-    const tmpSo = path.join(slotDir, `.${expectedAbiId}.so.tmp.${process.pid}.${Date.now()}`);
+    const tmpNpkg = path.join(slotDir, `.${expectedAbiId}.npkg.tmp.${process.pid}.${Date.now()}`);
     const tmpRcpt = path.join(slotDir, `.${expectedAbiId}.slot.json.tmp.${process.pid}.${Date.now()}`);
-    fs.writeFileSync(tmpSo, soBytes);
-    fs.renameSync(tmpSo, slotSoPath);
+    fs.writeFileSync(tmpNpkg, npkgBytes);
+    fs.renameSync(tmpNpkg, slotNpkgPath);
 
     const slotReceipt = {
-      schema: "noble-crypto-so-slot-receipt/v1",
+      schema: "noble-crypto-npkg-slot-receipt/v1",
       status: verdict.status,
       admitted: verdict.admitted,
-      verification_mode: verdict.verification_mode,
-      static_only_no_dlopen: verdict.static_only_no_dlopen,
+      live_replayed: verdict.live_replayed,
+      independent_kernel_verified: verdict.independent_kernel_verified,
       abi_id: expectedAbiId,
       doc_key: inspect.doc_key,
       bundle_blake3: inspect.bundle_blake3,
+      npkg_blake3: verdict.npkg_blake3,
+      header_blake3: verdict.header_blake3,
       so_blake3: verdict.so_blake3,
       artifact_blake3: verdict.artifact_blake3,
+      exec_text_blake3: verdict.exec_text_blake3,
       unverified_text_bytes: verdict.unverified_text_bytes,
+      exported_symbol_count: verdict.exported_symbol_count,
+      verified_symbol_count: verdict.verified_symbol_count,
       claimed_step_bound: inspect.claimed_step_bound,
       claimed_stack_bytes: inspect.claimed_stack_bytes,
-      lms_leaf_index_q: verdict.lms_leaf_index_q,
     };
     fs.writeFileSync(tmpRcpt, JSON.stringify(slotReceipt, null, 2) + "\n");
     fs.renameSync(tmpRcpt, slotReceiptPath);
 
-    return { swapped: true, rejected: false, slotSoPath, slotReceiptPath, slotReceipt, verdict };
+    return { swapped: true, rejected: false, slotNpkgPath, slotReceiptPath, slotReceipt, verdict };
   } finally {
-    fs.rmSync(stagedSo, { force: true });
-    fs.rmSync(stagedEnv, { force: true });
+    fs.rmSync(stagedNpkg, { force: true });
   }
 }
 
-async function runLiveIrohQuicServeAndPullCheck({ irohBin, witnessBin, bundlePath, envPath, abiId, pubkeyHex, workDir }) {
-  const serveProc = spawn(irohBin, ["serve", "--bundle", bundlePath, "--author", "peer-rev1"], {
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-
-  try {
-    const banner = await new Promise((resolve, reject) => {
-      let buf = "";
-      let errBuf = "";
-      const timer = setTimeout(() => reject(new Error(`iroh serve banner timed out; stderr=${errBuf}`)), 15000);
-      serveProc.stdout.on("data", (chunk) => {
-        buf += chunk.toString("utf8");
-        const trimmed = buf.trim();
-        if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
-          try {
-            const parsed = JSON.parse(trimmed);
-            clearTimeout(timer);
-            resolve(parsed);
-          } catch {
-            // keep buffering until complete JSON object
-          }
-        }
-      });
-      serveProc.stderr.on("data", (chunk) => { errBuf += chunk.toString("utf8"); });
-      serveProc.on("exit", (code) => {
-        clearTimeout(timer);
-        reject(new Error(`iroh serve exited prematurely (code=${code}): ${errBuf}`));
-      });
+async function runLiveIrohQuicServeAndPullCheck({
+  irohBin,
+  witnessBin,
+  staticBundlePath,
+  liveBundlePath = null,
+  liveExportsDir = null,
+  expectedLiveNpkgBlake3 = null,
+  pubkeyJsonPath,
+  abiId,
+  workDir,
+}) {
+  const runServeAndPull = async (bundlePath, pullExtraArgs, label) => {
+    const serveProc = spawn(irohBin, ["serve", "--bundle", bundlePath, "--author", `peer-${label}`], {
+      stdio: ["ignore", "pipe", "pipe"],
     });
+    try {
+      const banner = await new Promise((resolve, reject) => {
+        let buf = "";
+        let errBuf = "";
+        const timer = setTimeout(() => reject(new Error(`iroh serve banner timed out; stderr=${errBuf}`)), 15000);
+        serveProc.stdout.on("data", (chunk) => {
+          buf += chunk.toString("utf8");
+          const trimmed = buf.trim();
+          if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+            try {
+              const parsed = JSON.parse(trimmed);
+              clearTimeout(timer);
+              resolve(parsed);
+            } catch {
+              // keep buffering until complete JSON object
+            }
+          }
+        });
+        serveProc.stderr.on("data", (chunk) => { errBuf += chunk.toString("utf8"); });
+        serveProc.on("exit", (code) => {
+          clearTimeout(timer);
+          reject(new Error(`iroh serve exited prematurely (code=${code}): ${errBuf}`));
+        });
+      });
 
-    assert.equal(banner.status, "serving");
-    assert.ok(banner.endpoint_id && banner.endpoint_addr, "iroh serve must emit EndpointAddr");
+      assert.equal(banner.status, "serving");
+      assert.equal(banner.verify_mode, "npkg", "serve must default to --verify-mode npkg");
+      assert.ok(banner.endpoint_id && banner.endpoint_addr, "iroh serve must emit EndpointAddr");
 
-    // Live QUIC pull against real noble-witness-check: verifies real Iroh 1.5.0 QUIC
-    // transport (`candidates_seen == 1`) AND fail-closed rejection of unreplayed Option-B call.
-    const quicOutDir = path.join(workDir, "quic-failclosed-slots");
-    const pullRun = spawnSync(
-      irohBin,
-      [
-        "pull",
-        "--abi-id", abiId,
-        "--peer", banner.endpoint_addr,
-        "--out-dir", quicOutDir,
-        "--witness-bin", witnessBin,
-        "--manifest", envPath,
-        "--lms-pubkey-hex", pubkeyHex,
-        "--staging-dir", path.join(workDir, "quic-staging"),
-      ],
-      { encoding: "utf8", timeout: 20000 },
+      const quicOutDir = path.join(workDir, `quic-slots-${label}`);
+      // Intentionally omit `--verify-mode` to verify `npkg` is the default mode!
+      const pullRun = spawnSync(
+        irohBin,
+        [
+          "pull",
+          "--abi-id", abiId,
+          "--peer", banner.endpoint_addr,
+          "--out-dir", quicOutDir,
+          "--witness-bin", witnessBin,
+          "--pubkey-json", pubkeyJsonPath,
+          "--staging-dir", path.join(workDir, `quic-staging-${label}`),
+          ...pullExtraArgs,
+        ],
+        { encoding: "utf8", timeout: 120000 },
+      );
+      assert.equal(pullRun.status, 0, `iroh pull (${label}) failed: ${pullRun.stdout}\n${pullRun.stderr}`);
+      const pullJson = JSON.parse(pullRun.stdout);
+      assert.equal(pullJson.status, "pull_complete");
+      assert.equal(pullJson.verify_mode, "npkg", "pull must default to --verify-mode npkg");
+      return { banner, pullJson };
+    } finally {
+      serveProc.kill("SIGTERM");
+      await new Promise((r) => setTimeout(r, 150));
+      if (!serveProc.killed) serveProc.kill("SIGKILL");
+    }
+  };
+
+  // 1. Static/unreplayed .npkg over real Iroh QUIC MUST fail closed under default npkg --require-replayed
+  const failClosed = await runServeAndPull(staticBundlePath, [], "static-failclosed");
+  assert.equal(failClosed.pullJson.candidates_seen, 1, "real Iroh QUIC must deliver static candidate");
+  assert.equal(failClosed.pullJson.installed_or_swapped, 0, "unreplayed .npkg pull MUST fail closed");
+  assert.equal(failClosed.pullJson.rejected, 1, "unreplayed .npkg candidate MUST be rejected");
+  assert.equal(failClosed.pullJson.active_artifact_blake3, null);
+
+  // 2. Live-replayed .npkg over real Iroh QUIC -> admitted & installed in default npkg mode!
+  let liveAdmitted = null;
+  if (liveBundlePath && liveExportsDir && expectedLiveNpkgBlake3) {
+    const liveRes = await runServeAndPull(
+      liveBundlePath,
+      ["--symbol-exports-dir", liveExportsDir],
+      "live-npkg",
     );
-    assert.equal(pullRun.status, 0, `iroh pull failed: ${pullRun.stdout}\n${pullRun.stderr}`);
-    const pullJson = JSON.parse(pullRun.stdout);
-    assert.equal(pullJson.status, "pull_complete");
-    assert.equal(pullJson.candidates_seen, 1, "real Iroh QUIC must deliver candidate bundle");
-    assert.equal(pullJson.installed_or_swapped, 0, "unreplayed Option-B pull MUST fail closed");
-    assert.equal(pullJson.rejected, 1, "candidate MUST be rejected fail-closed");
-    assert.equal(pullJson.active_artifact_blake3, null);
-
-    return {
-      endpoint_id: banner.endpoint_id,
-      doc_key: banner.doc_key,
-      blob_hash: banner.blob_hash,
-      quic_candidates_seen: pullJson.candidates_seen,
-      quic_fail_closed_rejected: pullJson.rejected,
+    assert.equal(liveRes.pullJson.candidates_seen, 1);
+    assert.equal(liveRes.pullJson.installed_or_swapped, 1);
+    assert.equal(liveRes.pullJson.rejected, 0);
+    assert.equal(liveRes.pullJson.active_artifact_blake3, expectedLiveNpkgBlake3);
+    liveAdmitted = {
+      endpoint_id: liveRes.banner.endpoint_id,
+      doc_key: liveRes.banner.doc_key,
+      blob_hash: liveRes.banner.blob_hash,
+      active_artifact_blake3: liveRes.pullJson.active_artifact_blake3,
+      artifact_path: liveRes.pullJson.artifact_path,
     };
-  } finally {
-    serveProc.kill("SIGTERM");
-    await new Promise((r) => setTimeout(r, 150));
-    if (!serveProc.killed) serveProc.kill("SIGKILL");
   }
+
+  return {
+    verify_mode: "npkg",
+    endpoint_id: failClosed.banner.endpoint_id,
+    doc_key: failClosed.banner.doc_key,
+    blob_hash: failClosed.banner.blob_hash,
+    quic_candidates_seen: failClosed.pullJson.candidates_seen,
+    quic_fail_closed_rejected: failClosed.pullJson.rejected,
+    live_npkg_quic_admitted: liveAdmitted,
+  };
 }
 
 export async function runIrohHotSwapE2E(opts = {}) {
@@ -943,11 +1007,17 @@ export async function runIrohHotSwapE2E(opts = {}) {
   const workDir = opts.workDir || fs.mkdtempSync(path.join(os.tmpdir(), "noble-iroh-hotswap-"));
   const witnessBin = opts.witnessBin || findWitnessCheckBin();
   const irohBin = opts.irohBin || findIrohStoreBin();
+  const liveReplay = opts.liveReplay !== false;
   const signer = opts.signer || new TestLmsSigner(
     Uint8Array.from({ length: 16 }, (_, i) => (i * 11 + 3) & 0xff),
     Uint8Array.from({ length: 32 }, (_, i) => (i * 17 + 5) & 0xff),
   );
   const pubkeyHex = signer.publicKeyHex();
+  const pubkeyJsonPath = path.join(workDir, "lms-pubkey.json");
+  fs.writeFileSync(pubkeyJsonPath, JSON.stringify({ lms_pubkey_hex: pubkeyHex }, null, 2) + "\n");
+
+  const katsBin = compileNpkgZeroCopyKatsBin(workDir);
+  const disclosure = loadWitnessSelfDisclosure(witnessBin);
 
   try {
     // 1. Build two distinct verified revisions sharing the exact same abi_id
@@ -966,14 +1036,107 @@ export async function runIrohHotSwapE2E(opts = {}) {
     assert.notEqual(rev1.manifest.so_blake3, rev2.manifest.so_blake3, "rev1 and rev2 must be distinct .so builds");
     const abiId = rev1.manifest.abi_id;
 
-    // Sign LMS boundary envelopes for rev1 (leaf q=0) and rev2 (leaf q=1)
+    // Sign LMS boundary envelopes (approval) for rev1 (leaf q=0) and rev2 (leaf q=1)
+    const rev1Env = signBoundaryPackageEnvelope(signer, 0, rev1.manifest, "rev1");
+    const rev2Env = signBoundaryPackageEnvelope(signer, 1, rev2.manifest, "rev2");
     const rev1EnvPath = path.join(rev1Dir, "rev1-lms-envelope.json");
     const rev2EnvPath = path.join(rev2Dir, "rev2-lms-envelope.json");
-    fs.writeFileSync(rev1EnvPath, JSON.stringify(signBoundaryPackageEnvelope(signer, 0, rev1.manifest, "rev1"), null, 2) + "\n");
-    fs.writeFileSync(rev2EnvPath, JSON.stringify(signBoundaryPackageEnvelope(signer, 1, rev2.manifest, "rev2"), null, 2) + "\n");
+    fs.writeFileSync(rev1EnvPath, JSON.stringify(rev1Env, null, 2) + "\n");
+    fs.writeFileSync(rev2EnvPath, JSON.stringify(rev2Env, null, 2) + "\n");
 
-    // 2. Publish rev1, rev2, and a 1-bit tampered .so bundle via REAL `noble-iroh-store publish`
-    const publishBundle = (soPath, envPath, manifest, stepBound, outPath) => {
+    // Static (offline) witness bundle for rev1 fail-closed QUIC pull test
+    const rev1StaticSymBundle = signSymbolReceiptBundle(signer, 2, rev1Env, rev1.manifest, disclosure);
+    const rev1StaticSymPath = path.join(rev1Dir, "rev1-static-symbol-receipts.json");
+    fs.writeFileSync(rev1StaticSymPath, JSON.stringify(rev1StaticSymBundle, null, 2) + "\n");
+    const rev1StaticNpkg = packLibNobleCryptoNpkg({
+      soPath: rev1.soPath,
+      manifestPath: rev1.manifestPath,
+      witnessPath: rev1StaticSymPath,
+      approvalPath: rev1EnvPath,
+      outPath: path.join(rev1Dir, "libnoble_crypto_static.npkg"),
+    });
+
+    // Build self-contained rev1 & rev2 .npkg (with live Option B exports when liveReplay is enabled)
+    let rev1ExportsDir = null;
+    let rev2ExportsDir = null;
+    let rev1WitnessPath = rev1StaticSymPath;
+    let rev2WitnessPath = path.join(rev2Dir, "rev2-static-symbol-receipts.json");
+
+    if (liveReplay) {
+      const leanDir = findPinnedLeanBinDir();
+      rev1ExportsDir = path.join(rev1Dir, "exports");
+      rev2ExportsDir = path.join(rev2Dir, "exports");
+
+      const exportRev = async (rev, envObj, leanWorkDir, exportsDir) => {
+        fs.mkdirSync(leanWorkDir, { recursive: true });
+        fs.mkdirSync(exportsDir, { recursive: true });
+        return Promise.all(
+          rev.manifest.symbols.map((sym) => {
+            const codeBytes = rev.elf.subarray(sym.vaddr, sym.vaddr + sym.size_bytes);
+            assert.equal(blake3Hex(codeBytes), sym.artifact_blake3);
+            const specId = blake3Hex(Buffer.from(`spec:${sym.name}:${sym.nssa_blake3}`));
+            return exportLeanSymbolOptBAsync({
+              leanWorkDir,
+              exportsDir,
+              sym,
+              codeBytes,
+              envelope: envObj,
+              specId,
+              candidateSsaBlake3: sym.nssa_blake3,
+              leanDir,
+            });
+          }),
+        );
+      };
+
+      const [rev1Exports, rev2Exports] = await Promise.all([
+        exportRev(rev1, rev1Env, path.join(rev1Dir, "lean-work"), rev1ExportsDir),
+        exportRev(rev2, rev2Env, path.join(rev2Dir, "lean-work"), rev2ExportsDir),
+      ]);
+
+      rev1WitnessPath = path.join(rev1Dir, "rev1-live-symbol-receipts.json");
+      rev2WitnessPath = path.join(rev2Dir, "rev2-live-symbol-receipts.json");
+      fs.writeFileSync(
+        rev1WitnessPath,
+        JSON.stringify(
+          signLiveReplaySymbolReceiptBundle(signer, 3, rev1Env, rev1.manifest, disclosure, rev1Exports),
+          null,
+          2,
+        ) + "\n",
+      );
+      fs.writeFileSync(
+        rev2WitnessPath,
+        JSON.stringify(
+          signLiveReplaySymbolReceiptBundle(signer, 4, rev2Env, rev2.manifest, disclosure, rev2Exports),
+          null,
+          2,
+        ) + "\n",
+      );
+    } else {
+      fs.writeFileSync(
+        rev2WitnessPath,
+        JSON.stringify(signSymbolReceiptBundle(signer, 4, rev2Env, rev2.manifest, disclosure), null, 2) + "\n",
+      );
+    }
+
+    const rev1Npkg = packLibNobleCryptoNpkg({
+      soPath: rev1.soPath,
+      manifestPath: rev1.manifestPath,
+      witnessPath: rev1WitnessPath,
+      approvalPath: rev1EnvPath,
+      outPath: path.join(rev1Dir, "libnoble_crypto.npkg"),
+    });
+    const rev2Npkg = packLibNobleCryptoNpkg({
+      soPath: rev2.soPath,
+      manifestPath: rev2.manifestPath,
+      witnessPath: rev2WitnessPath,
+      approvalPath: rev2EnvPath,
+      outPath: path.join(rev2Dir, "libnoble_crypto.npkg"),
+    });
+    assert.notEqual(rev1Npkg.npkgBlake3, rev2Npkg.npkgBlake3, "rev1 and rev2 must be distinct .npkg builds");
+
+    // 2. Publish rev1.npkg, rev2.npkg, static rev1.npkg, and 1-bit tampered .npkg via REAL `noble-iroh-store publish`
+    const publishBundle = (npkgPath, witnessPath, manifest, stepBound, outPath) => {
       const r = spawnSync(
         irohBin,
         [
@@ -984,8 +1147,8 @@ export async function runIrohHotSwapE2E(opts = {}) {
           "--isa", "x86_64_baseline",
           "--step-bound", String(stepBound),
           "--stack-bytes", String(manifest.max_stack_bound_bytes),
-          "--artifact", soPath,
-          "--witness", envPath,
+          "--artifact", npkgPath,
+          "--witness", witnessPath,
           "--out", outPath,
         ],
         { encoding: "utf8" },
@@ -994,20 +1157,22 @@ export async function runIrohHotSwapE2E(opts = {}) {
       return JSON.parse(r.stdout);
     };
 
+    const rev1StaticBundlePath = path.join(workDir, "rev1-static.bundle.json");
     const rev1BundlePath = path.join(workDir, "rev1.bundle.json");
     const rev2BundlePath = path.join(workDir, "rev2.bundle.json");
-    const rev1Pub = publishBundle(rev1.soPath, rev1EnvPath, rev1.manifest, 1000, rev1BundlePath);
-    const rev2Pub = publishBundle(rev2.soPath, rev2EnvPath, rev2.manifest, 500, rev2BundlePath);
-    assert.equal(rev1Pub.doc_key, `impl/${abiId}/${rev1.manifest.so_blake3}`);
-    assert.equal(rev2Pub.doc_key, `impl/${abiId}/${rev2.manifest.so_blake3}`);
+    publishBundle(rev1StaticNpkg.npkgPath, rev1StaticSymPath, rev1.manifest, 1000, rev1StaticBundlePath);
+    const rev1Pub = publishBundle(rev1Npkg.npkgPath, rev1WitnessPath, rev1.manifest, 1000, rev1BundlePath);
+    const rev2Pub = publishBundle(rev2Npkg.npkgPath, rev2WitnessPath, rev2.manifest, 500, rev2BundlePath);
+    assert.equal(rev1Pub.doc_key, `impl/${abiId}/${rev1Npkg.npkgBlake3}`);
+    assert.equal(rev2Pub.doc_key, `impl/${abiId}/${rev2Npkg.npkgBlake3}`);
 
-    // 1-bit tampered .so packaged with rev2's LMS envelope (baiting step_bound=100)
-    const tamperedSoPath = path.join(workDir, "libnoble_crypto_tampered.so");
-    const tamperedBytes = new Uint8Array(rev2.elf);
-    tamperedBytes[0x1000] ^= 0x01;
-    fs.writeFileSync(tamperedSoPath, tamperedBytes);
+    // 1-bit tampered .npkg (flip bit in exec_text) baiting step_bound=100
+    const tamperedNpkgPath = path.join(workDir, "libnoble_crypto_tampered.npkg");
+    const tamperedBytes = new Uint8Array(rev2Npkg.npkgBytes);
+    tamperedBytes[rev2Npkg.packInfo.exec_text_off] ^= 0x01;
+    fs.writeFileSync(tamperedNpkgPath, tamperedBytes);
     const tamperedBundlePath = path.join(workDir, "tampered.bundle.json");
-    publishBundle(tamperedSoPath, rev2EnvPath, rev2.manifest, 100, tamperedBundlePath);
+    publishBundle(tamperedNpkgPath, rev2WitnessPath, rev2.manifest, 100, tamperedBundlePath);
 
     // Wire-corrupted bundle negative control -> noble-iroh-store inspect-slot MUST fail closed
     const wireCorruptPath = path.join(workDir, "wire-corrupt.bundle.json");
@@ -1017,71 +1182,85 @@ export async function runIrohHotSwapE2E(opts = {}) {
     const corruptInspect = spawnSync(irohBin, ["inspect-slot", "--bundle", wireCorruptPath], { encoding: "utf8" });
     assert.notEqual(corruptInspect.status, 0, "wire-corrupted ImplBundle MUST be rejected by inspect-slot");
 
-    // 3. Live Iroh 1.5.0 QUIC serve + pull over loopback
+    // 3. Live Iroh 1.5.0 QUIC serve + pull over loopback in DEFAULT `npkg` verify mode
     const quicResult = await runLiveIrohQuicServeAndPullCheck({
       irohBin,
       witnessBin,
-      bundlePath: rev1BundlePath,
-      envPath: rev1EnvPath,
+      staticBundlePath: rev1StaticBundlePath,
+      liveBundlePath: liveReplay ? rev1BundlePath : null,
+      liveExportsDir: rev1ExportsDir,
+      expectedLiveNpkgBlake3: rev1Npkg.npkgBlake3,
+      pubkeyJsonPath,
       abiId,
-      pubkeyHex,
       workDir,
     });
 
-    // 4. verify-package-so gated atomic hot-swap: rev1 -> reject 1-bit tamper -> rev2
+    // 4. verify-npkg gated atomic hot-swap: rev1.npkg -> reject 1-bit tampered .npkg -> rev2.npkg
     const slotDir = path.join(workDir, "active-slots");
     const stagingDir = path.join(workDir, "verify-staging");
 
-    const swap1 = verifyPackageSoAndAtomicSwap({
+    const swap1 = verifyNpkgAndAtomicSwap({
       bundlePath: rev1BundlePath,
       slotDir,
       expectedAbiId: abiId,
-      pubkeyHex,
+      pubkeyJsonPath,
+      symbolExportsDir: rev1ExportsDir,
+      requireReplayed: liveReplay,
       witnessBin,
       irohBin,
       stagingDir,
     });
-    assert.equal(swap1.swapped, true, `rev1 install failed: ${JSON.stringify(swap1)}`);
-    assert.equal(blake3Hex(fs.readFileSync(swap1.slotSoPath)), rev1.manifest.so_blake3);
-    smokeDlopenSo(swap1.slotSoPath);
+    assert.equal(swap1.swapped, true, `rev1.npkg install failed: ${JSON.stringify(swap1)}`);
+    assert.equal(blake3Hex(fs.readFileSync(swap1.slotNpkgPath)), rev1Npkg.npkgBlake3);
+    runNpkgZeroCopyKats({ npkgPath: swap1.slotNpkgPath, scratchDir: workDir, katsBin });
 
-    // Attempt hot-swap with 1-bit tampered .so bundle -> MUST be rejected BEFORE swap
-    const swapTamper = verifyPackageSoAndAtomicSwap({
+    // Attempt hot-swap with 1-bit tampered .npkg bundle -> MUST be rejected BEFORE swap
+    const swapTamper = verifyNpkgAndAtomicSwap({
       bundlePath: tamperedBundlePath,
       slotDir,
       expectedAbiId: abiId,
-      pubkeyHex,
+      pubkeyJsonPath,
+      symbolExportsDir: rev2ExportsDir,
+      requireReplayed: liveReplay,
       witnessBin,
       irohBin,
       stagingDir,
     });
-    assert.equal(swapTamper.swapped, false, "1-bit tampered bundle MUST NOT swap");
+    assert.equal(swapTamper.swapped, false, "1-bit tampered .npkg bundle MUST NOT swap");
     assert.equal(swapTamper.rejected, true);
-    assert.equal(swapTamper.error_code, "E_WITNESS_SO_DIGEST_MISMATCH");
-    // Verify active slot is still intact at rev1!
-    assert.equal(blake3Hex(fs.readFileSync(swap1.slotSoPath)), rev1.manifest.so_blake3);
+    assert.match(swapTamper.error_code, /^E_/);
+    // Verify active slot is still intact at rev1.npkg!
+    assert.equal(blake3Hex(fs.readFileSync(swap1.slotNpkgPath)), rev1Npkg.npkgBlake3);
 
-    // Atomic hot-swap to verified rev2 (step_bound 500 < 1000)
-    const swap2 = verifyPackageSoAndAtomicSwap({
+    // Atomic hot-swap to verified rev2.npkg (step_bound 500 < 1000)
+    const swap2 = verifyNpkgAndAtomicSwap({
       bundlePath: rev2BundlePath,
       slotDir,
       expectedAbiId: abiId,
-      pubkeyHex,
+      pubkeyJsonPath,
+      symbolExportsDir: rev2ExportsDir,
+      requireReplayed: liveReplay,
       witnessBin,
       irohBin,
       stagingDir,
     });
-    assert.equal(swap2.swapped, true, `rev2 hot-swap failed: ${JSON.stringify(swap2)}`);
-    assert.equal(blake3Hex(fs.readFileSync(swap2.slotSoPath)), rev2.manifest.so_blake3);
-    smokeDlopenSo(swap2.slotSoPath);
+    assert.equal(swap2.swapped, true, `rev2.npkg hot-swap failed: ${JSON.stringify(swap2)}`);
+    assert.equal(blake3Hex(fs.readFileSync(swap2.slotNpkgPath)), rev2Npkg.npkgBlake3);
+    runNpkgZeroCopyKats({ npkgPath: swap2.slotNpkgPath, scratchDir: workDir, katsBin });
 
     return {
-      schema: "noble-iroh-crypto-so-hotswap-receipt/v1",
+      schema: "noble-iroh-crypto-npkg-hotswap-receipt/v1",
       passed: true,
+      container_format: "npkg",
+      verify_mode: "npkg",
+      zero_copy_mmap_verified: true,
+      dlopen_used: false,
       abi_id: abiId,
+      rev1_npkg_blake3: rev1Npkg.npkgBlake3,
       rev1_so_blake3: rev1.manifest.so_blake3,
       rev1_doc_key: rev1Pub.doc_key,
       rev1_bundle_blake3: rev1Pub.bundle_blake3,
+      rev2_npkg_blake3: rev2Npkg.npkgBlake3,
       rev2_so_blake3: rev2.manifest.so_blake3,
       rev2_doc_key: rev2Pub.doc_key,
       rev2_bundle_blake3: rev2Pub.bundle_blake3,
@@ -1090,7 +1269,7 @@ export async function runIrohHotSwapE2E(opts = {}) {
       wire_corrupt_rejected_by_iroh_inspect: true,
       live_iroh_quic: quicResult,
       atomic_hotswap_verified: true,
-      final_active_so_blake3: rev2.manifest.so_blake3,
+      final_active_npkg_blake3: rev2Npkg.npkgBlake3,
     };
   } finally {
     if (ownTemp) {
@@ -1102,10 +1281,13 @@ export async function runIrohHotSwapE2E(opts = {}) {
 if (import.meta.main) {
   const args = process.argv.slice(2);
   let outJson = null;
+  let liveReplay = true;
   for (let i = 0; i < args.length; i++) {
     if (args[i] === "--out-json" && args[i + 1]) outJson = args[++i];
+    else if (args[i] === "--no-live-replay") liveReplay = false;
+    else if (args[i] === "--live-replay") liveReplay = true;
   }
-  const result = await runIrohHotSwapE2E();
+  const result = await runIrohHotSwapE2E({ liveReplay });
   const payload = JSON.stringify(result, null, 2) + "\n";
   if (outJson) {
     fs.mkdirSync(path.dirname(outJson), { recursive: true });

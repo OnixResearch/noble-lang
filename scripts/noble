@@ -22,6 +22,8 @@ Commands:
   synth-check [args...]        Invoke `target/release/noble-synth-check`
   verify [args...]             Invoke trusted `target/release/noble-pcc`
   lower [args...]              Invoke untrusted `target/release/noble-lower`
+  pack [args...]               Pack/inspect/verify `.npkg` (default single-file verified container format) via `tools/noble-pack`
+  verify-npkg [args...]        Verify a `.npkg` container via trusted `target/release/noble-witness-check verify-npkg`
   package [args...]            Invoke untrusted `target/release/noble-package`
   witness [args...]            Invoke `target/release/noble-witness-check`
   boundary-audit [args...]     Invoke trusted `target/release/noble-pcc boundary-audit`
@@ -30,7 +32,7 @@ Commands:
   skill install --target <dir> [--skill <name>]
                                Install bundled skills safely into `<dir>/<skill>/SKILL.md`
   mcp [args...]                Run untrusted Noble MCP JSON-RPC 2.0 stdio server (`tools/noble-mcp/server.mjs`)
-  pull [args...]               Pull & verify candidates over Iroh QUIC via `tools/noble-iroh-store`
+  pull [args...]               Pull & verify `.npkg` candidates (default `--verify-mode npkg`) over Iroh QUIC via `tools/noble-iroh-store`
   pqc-silicon [args...]        Run CNSA 2.0 PQC Zen 5 PROT_NONE silicon parity (`./tools/pqc-silicon-harness/run-all.sh`)
   help                         Show this help message
 
@@ -41,6 +43,8 @@ Quick Start:
   nix develop
   cargo build --locked --release --workspace --bins
   ./scripts/noble check
+  ./scripts/noble pack --help
+  ./scripts/noble verify-npkg --help
   ./scripts/noble verify --help
   ./scripts/noble lower --help
 EOF
@@ -334,6 +338,22 @@ resolve_bun_bin() {
   exit 1
 }
 
+cmd_pack() {
+  local bin_path="$TARGET_DIR/release/noble-pack"
+  if [ -x "$bin_path" ]; then
+    exec "$bin_path" "$@"
+  fi
+  local local_release_bin="$REPO_ROOT/tools/noble-pack/target/release/noble-pack"
+  if [ -x "$local_release_bin" ]; then
+    exec "$local_release_bin" "$@"
+  fi
+  local target_pack_release_bin="$TARGET_DIR/noble-pack/release/noble-pack"
+  if [ -x "$target_pack_release_bin" ]; then
+    exec "$target_pack_release_bin" "$@"
+  fi
+  exec cargo run --offline --release --manifest-path "$REPO_ROOT/tools/noble-pack/Cargo.toml" -- "$@"
+}
+
 cmd_pull() {
   local out_dir=""
   local args=("$@")
@@ -420,6 +440,12 @@ case "$cmd" in
     ;;
   lower)
     run_release_bin "noble-lower" "$@"
+    ;;
+  pack)
+    cmd_pack "$@"
+    ;;
+  verify-npkg)
+    run_release_bin "noble-witness-check" "verify-npkg" "$@"
     ;;
   package)
     run_release_bin "noble-package" "$@"

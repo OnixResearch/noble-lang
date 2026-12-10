@@ -1,12 +1,15 @@
 #!/usr/bin/env bun
 /**
- * build-so.mjs — Deterministic builder for proof-carrying libnoble_crypto.so.
+ * build-so.mjs — Deterministic builder for proof-carrying libnoble_crypto.npkg (default)
+ * alongside libnoble_crypto.so + noble-crypto-manifest.json for C/FFI compatibility.
  *
  * Extracts verbatim verified x86-64 machine-code bytes and exact Lean-proved
  * `swStaticStackBound` bounds from Noble's Lean 4.35 proofs in
- * `verification/gpu-lower/proofs/`, and emits a minimal, freestanding,
+ * `verification/gpu-lower/proofs/`, emits a minimal, freestanding,
  * zero-DT_NEEDED, zero-PT_INTERP, zero-W+X, PT_DYNAMIC-mapped-byte-equal ELF64
- * shared library (`libnoble_crypto.so`) plus `noble-crypto-manifest.json`.
+ * shared library (`libnoble_crypto.so`) plus `noble-crypto-manifest.json`, and
+ * packs them by default into a single-file 4096-byte page-aligned `.npkg`
+ * container (`libnoble_crypto.npkg`) via `noble-pack pack` (opt out with `--no-npkg`).
  *
  * All 9 exported kernels are packed contiguously inside the single PF_R|PF_X
  * PT_LOAD segment with ZERO inter-symbol padding and ZERO trailing padding:
@@ -16,10 +19,11 @@
  * to a real SHT_PROGBITS SHF_ALLOC|SHF_EXECINSTR .text section.
  *
  * Usage:
- *   bun tools/noble-crypto-so/build-so.mjs --out-dir <DIR>
+ *   bun tools/noble-crypto-so/build-so.mjs --out-dir <DIR> [--witness <FILE>] [--approval <FILE>] [--no-npkg]
  */
 
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -970,6 +974,73 @@ function currentGitCommit() {
   return res.status === 0 ? res.stdout.trim() : "unknown";
 }
 
+export function findNoblePackBin() {
+  if (process.env.NOBLE_PACK_BIN && fs.existsSync(process.env.NOBLE_PACK_BIN)) {
+    return process.env.NOBLE_PACK_BIN;
+  }
+  const home = os.homedir();
+  const candidates = [
+    process.env.CARGO_TARGET_DIR && path.join(process.env.CARGO_TARGET_DIR, "release", "noble-pack"),
+    process.env.CARGO_TARGET_DIR && path.join(process.env.CARGO_TARGET_DIR, "debug", "noble-pack"),
+    path.join(REPO_ROOT, "target", "release", "noble-pack"),
+    path.join(REPO_ROOT, "target", "debug", "noble-pack"),
+    path.join(REPO_ROOT, "target", "noble-pack", "release", "noble-pack"),
+    path.join(REPO_ROOT, "target", "noble-pack", "debug", "noble-pack"),
+    path.join(REPO_ROOT, "tools", "noble-pack", "target", "release", "noble-pack"),
+    path.join(REPO_ROOT, "tools", "noble-pack", "target", "debug", "noble-pack"),
+    path.join(home, ".cargo-target", "release", "noble-pack"),
+    path.join(home, ".cargo-target", "debug", "noble-pack"),
+  ].filter((c) => Boolean(c) && fs.existsSync(c));
+  if (candidates.length > 0) {
+    candidates.sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs);
+    return candidates[0];
+  }
+  const builtDir = path.join(REPO_ROOT, "target", "noble-pack");
+  const build = spawnSync(
+    process.env.NOBLE_CARGO_BIN || "cargo",
+    ["build", "--offline", "--manifest-path", "tools/noble-pack/Cargo.toml"],
+    { cwd: REPO_ROOT, env: { ...process.env, CARGO_TARGET_DIR: builtDir }, encoding: "utf8" },
+  );
+  const built = path.join(builtDir, "debug", "noble-pack");
+  if (build.status === 0 && fs.existsSync(built)) return built;
+  throw new Error(`noble-pack not found and offline build failed: ${build.stderr}`);
+}
+
+export function packLibNobleCryptoNpkg({
+  soPath,
+  manifestPath,
+  outPath,
+  witnessPath = null,
+  approvalPath = null,
+  noblePackBin = null,
+}) {
+  const packBin = noblePackBin || findNoblePackBin();
+  const packArgs = [
+    "pack",
+    "--input", soPath,
+    "--metadata", manifestPath,
+  ];
+  if (witnessPath) {
+    packArgs.push("--witness", witnessPath);
+  }
+  if (approvalPath) {
+    packArgs.push("--approval", approvalPath);
+  }
+  packArgs.push("--output", outPath);
+
+  const run = spawnSync(packBin, packArgs, { encoding: "utf8" });
+  if (run.status !== 0) {
+    throw new Error(`noble-pack pack failed (exit=${run.status}): ${run.stdout}\n${run.stderr}`);
+  }
+  const packInfo = JSON.parse(run.stdout);
+  const npkgBytes = new Uint8Array(fs.readFileSync(outPath));
+  const npkgBlake3 = blake3Hex(npkgBytes);
+  if (packInfo.npkg_blake3 && packInfo.npkg_blake3 !== npkgBlake3) {
+    throw new Error(`noble-pack npkg_blake3 mismatch: reported ${packInfo.npkg_blake3} != actual ${npkgBlake3}`);
+  }
+  return { npkgPath: outPath, npkgBytes, npkgBlake3, packInfo };
+}
+
 export function buildLibNobleCrypto(outDir, options = {}) {
   fs.mkdirSync(outDir, { recursive: true });
   const specs = options.symbolOrder
@@ -1099,23 +1170,72 @@ export function buildLibNobleCrypto(outDir, options = {}) {
   const manifestPath = path.join(outDir, manifestFilename);
   fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + "\n");
 
-  return { soPath, manifestPath, manifest, elf, textBytes };
+  const emitNpkg = options.emitNpkg !== false;
+  let npkgPath = null;
+  let npkgBytes = null;
+  let npkgBlake3 = null;
+  let npkgPackInfo = null;
+  if (emitNpkg) {
+    const npkgFilename = options.npkgFilename || "libnoble_crypto.npkg";
+    const packed = packLibNobleCryptoNpkg({
+      soPath,
+      manifestPath,
+      outPath: path.join(outDir, npkgFilename),
+      witnessPath: options.witnessPath ?? null,
+      approvalPath: options.approvalPath ?? null,
+      noblePackBin: options.noblePackBin ?? null,
+    });
+    npkgPath = packed.npkgPath;
+    npkgBytes = packed.npkgBytes;
+    npkgBlake3 = packed.npkgBlake3;
+    npkgPackInfo = packed.packInfo;
+  }
+
+  return {
+    soPath,
+    manifestPath,
+    manifest,
+    elf,
+    textBytes,
+    npkgPath,
+    npkgBytes,
+    npkgBlake3,
+    npkgPackInfo,
+  };
 }
 
 if (import.meta.main) {
   const args = process.argv.slice(2);
   let outDir = null;
+  let witnessPath = null;
+  let approvalPath = null;
+  let emitNpkg = true;
   for (let i = 0; i < args.length; i++) {
     if (args[i] === "--out-dir" && args[i + 1]) {
       outDir = args[++i];
+    } else if (args[i] === "--witness" && args[i + 1]) {
+      witnessPath = args[++i];
+    } else if (args[i] === "--approval" && args[i + 1]) {
+      approvalPath = args[++i];
+    } else if (args[i] === "--no-npkg") {
+      emitNpkg = false;
     }
   }
   if (!outDir) {
-    console.error("Usage: bun tools/noble-crypto-so/build-so.mjs --out-dir <DIR>");
+    console.error(
+      "Usage: bun tools/noble-crypto-so/build-so.mjs --out-dir <DIR> [--witness <FILE>] [--approval <FILE>] [--no-npkg]",
+    );
     process.exit(2);
   }
-  const { soPath, manifestPath, manifest } = buildLibNobleCrypto(outDir);
+  const { soPath, manifestPath, manifest, npkgPath, npkgBytes, npkgBlake3 } = buildLibNobleCrypto(outDir, {
+    emitNpkg,
+    witnessPath,
+    approvalPath,
+  });
   console.log(JSON.stringify({
+    npkg_path: npkgPath,
+    npkg_blake3: npkgBlake3,
+    npkg_size_bytes: npkgBytes ? npkgBytes.length : null,
     so_path: soPath,
     manifest_path: manifestPath,
     git_commit: manifest.git_commit,

@@ -60,6 +60,7 @@ struct InspectOutput {
 #[derive(Serialize)]
 struct PackOutput {
     out_path: String,
+    npkg_blake3: String,
     package_name: String,
     elf_kind: String,
     total_file_len: u64,
@@ -67,6 +68,8 @@ struct PackOutput {
     exec_text_len: u64,
     payload_off: u64,
     payload_len: u64,
+    witness_len: u64,
+    approval_len: u64,
     symbol_count: usize,
     spec_id: String,
     contract_id: String,
@@ -91,7 +94,7 @@ fn print_usage() {
     eprintln!(
         "noble-pack 0.1.0 — Single-file page-aligned .npkg container tool (out-of-TCB)\n\
          Subcommands:\n\
-         \x20 pack --elf <SO_OR_BIN> --metadata <META.json> [--witness <FILE>] [--approval <FILE>] --out <OUT.npkg>\n\
+         \x20 pack --input|--elf <SO_OR_BIN> --metadata <META.json> [--witness <FILE>] [--approval <FILE>] --output|--out <OUT.npkg>\n\
          \x20 inspect <PKG.npkg>\n\
          \x20 sql-export <PKG.npkg> --out-sql <OUT.sql> [--query <SQL>] [--db <OUT.sqlite>]\n\
          \x20 verify <PKG.npkg> [--witness-bin <BIN>] [--manifest <JSON>] [--lms-pubkey-hex <HEX>] [--symbol-receipts <JSON>] [--require-replayed]"
@@ -115,21 +118,27 @@ fn cmd_pack(args: &[String]) -> Result<(), String> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--elf" => elf_path = Some(PathBuf::from(next_arg(args, &mut i, "--elf")?)),
+            "--elf" | "--input" => {
+                let flag = args[i].as_str();
+                elf_path = Some(PathBuf::from(next_arg(args, &mut i, flag)?));
+            }
             "--metadata" => meta_path = Some(PathBuf::from(next_arg(args, &mut i, "--metadata")?)),
             "--witness" => witness_path = Some(PathBuf::from(next_arg(args, &mut i, "--witness")?)),
             "--approval" => {
                 approval_path = Some(PathBuf::from(next_arg(args, &mut i, "--approval")?))
             }
-            "--out" => out_path = Some(PathBuf::from(next_arg(args, &mut i, "--out")?)),
+            "--out" | "--output" => {
+                let flag = args[i].as_str();
+                out_path = Some(PathBuf::from(next_arg(args, &mut i, flag)?));
+            }
             other => return Err(format!("unknown argument to pack: {other}")),
         }
         i += 1;
     }
 
-    let elf_p = elf_path.ok_or("pack requires --elf <SO_OR_BIN>")?;
+    let elf_p = elf_path.ok_or("pack requires --input/--elf <SO_OR_BIN>")?;
     let meta_p = meta_path.ok_or("pack requires --metadata <META.json>")?;
-    let out_p = out_path.ok_or("pack requires --out <OUT.npkg>")?;
+    let out_p = out_path.ok_or("pack requires --output/--out <OUT.npkg>")?;
 
     let elf_bytes = fs::read(&elf_p).map_err(|e| format!("failed reading {}: {e}", elf_p.display()))?;
     let meta_bytes =
@@ -157,9 +166,11 @@ fn cmd_pack(args: &[String]) -> Result<(), String> {
     fs::write(&out_p, &pkg_bytes)
         .map_err(|e| format!("failed writing {}: {e}", out_p.display()))?;
 
+    let npkg_blake3 = hex_encode(blake3::hash(&pkg_bytes).as_bytes());
     let h = verified.header();
     let out = PackOutput {
         out_path: out_p.to_string_lossy().into_owned(),
+        npkg_blake3,
         package_name: verified.metadata().package_name.clone(),
         elf_kind: verified.elf_kind().as_str().to_string(),
         total_file_len: h.total_file_len,
@@ -167,6 +178,8 @@ fn cmd_pack(args: &[String]) -> Result<(), String> {
         exec_text_len: h.exec_text_len,
         payload_off: h.payload_off,
         payload_len: h.payload_len,
+        witness_len: h.witness_len,
+        approval_len: h.approval_len,
         symbol_count: verified.symbols().len(),
         spec_id: hex_encode(&h.spec_id),
         contract_id: hex_encode(&h.contract_id),

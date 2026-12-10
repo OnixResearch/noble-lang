@@ -194,3 +194,110 @@ async fn e2e_iroh_quic_subprocess_boundary_rejects_unreplayed_and_tampered_and_h
     peer.close().await;
     let _ = fs::remove_dir_all(&work_dir);
 }
+
+#[test]
+fn cli_admit_defaults_to_npkg_verify_mode_and_enforces_fail_closed() {
+    use std::process::Command;
+
+    let work_dir = make_temp_dir("cli-admit-npkg");
+    let out_dir = work_dir.join("out-slots");
+    let staging_dir = work_dir.join("staging");
+    let pubkey_path = work_dir.join("pubkey.json");
+    fs::write(
+        &pubkey_path,
+        format!("{{\"lms_pubkey_hex\":\"{}\"}}\n", "bb".repeat(56)),
+    )
+    .expect("write pubkey.json");
+
+    let abi_id = AbiId::from_digest(Blake3Hex32::of_bytes(b"abi-npkg-cli-default"));
+    let good_bundle = make_bundle(&abi_id, 128, b"NPKG\x01\x00\x00\x00GOOD_NPKG", "embedded");
+    let bad_bundle = make_bundle(&abi_id, 32, b"NPKG\x01\x00\x00\x00BAD_NPKG", "embedded");
+    let good_bundle_path = work_dir.join("good.bundle.json");
+    let bad_bundle_path = work_dir.join("bad.bundle.json");
+    fs::write(&good_bundle_path, good_bundle.to_wire_bytes().unwrap()).unwrap();
+    fs::write(&bad_bundle_path, bad_bundle.to_wire_bytes().unwrap()).unwrap();
+
+    let mock_bin = work_dir.join("mock-npkg-checker.sh");
+    let mock_script = format!(
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+SUB="$1"; shift
+if [ "$SUB" != "verify-npkg" ]; then exit 2; fi
+NPKG=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --npkg) NPKG="$2"; shift 2 ;;
+    *) shift 1 ;;
+  esac
+done
+if grep -q "GOOD_NPKG" "$NPKG"; then
+  printf '{{"schema":"noble-witness-check-npkg/v1","status":"verified_live_replayed","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"unverified_text_bytes":0,"wx_clean":true,"npkg_blake3":"{good_b3}","header_blake3":"{hdr}","spec_id":"{spec}","contract_id":"{contract}","abi_id":"{abi}","artifact_blake3":"{art}","so_blake3":"{so}","exec_text_blake3":"{txt}","exec_text_off":4096,"exec_text_len":13864,"exported_symbol_count":9,"verified_symbol_count":9,"symbols":[{{"name":"k","stack_bound_bytes":64}}],"symbol_receipts":{{"exported_symbol_count":9,"verified_symbol_count":9,"all_exported_symbols_bound":true,"live_replayed":true}}}}\n'
+  exit 0
+fi
+printf '{{"schema":"noble-witness-check-npkg/v1","status":"verified_static_unreplayed","admitted":true,"verified":true,"live_replayed":false,"independent_kernel_verified":false,"unverified_text_bytes":0,"wx_clean":true,"npkg_blake3":"{bad_b3}","header_blake3":"{hdr}","spec_id":"{spec}","contract_id":"{contract}","abi_id":"{abi}","artifact_blake3":"{art}","so_blake3":"{so}","exec_text_blake3":"{txt}","exec_text_off":4096,"exec_text_len":13864,"exported_symbol_count":9,"verified_symbol_count":9,"symbols":[],"symbol_receipts":null}}\n'
+exit 0
+"#,
+        good_b3 = good_bundle.artifact_blake3().to_hex(),
+        bad_b3 = bad_bundle.artifact_blake3().to_hex(),
+        hdr = Blake3Hex32::of_bytes(b"hdr").to_hex(),
+        spec = good_bundle.spec_id().to_hex(),
+        contract = good_bundle.contract_id().to_hex(),
+        abi = good_bundle.abi_id().to_hex(),
+        art = Blake3Hex32::of_bytes(b"art").to_hex(),
+        so = Blake3Hex32::of_bytes(b"so").to_hex(),
+        txt = Blake3Hex32::of_bytes(b"txt").to_hex(),
+    );
+    fs::write(&mock_bin, mock_script).unwrap();
+    let mut perms = fs::metadata(&mock_bin).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&mock_bin, perms).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_noble-iroh-store");
+    // Omit --verify-mode to verify `npkg` is the default!
+    let good_out = Command::new(bin)
+        .args(["admit", "--bundle"])
+        .arg(&good_bundle_path)
+        .arg("--out-dir")
+        .arg(&out_dir)
+        .arg("--staging-dir")
+        .arg(&staging_dir)
+        .arg("--witness-bin")
+        .arg(&mock_bin)
+        .arg("--pubkey-json")
+        .arg(&pubkey_path)
+        .output()
+        .expect("run noble-iroh-store admit");
+    assert!(
+        good_out.status.success(),
+        "admit good npkg failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&good_out.stdout),
+        String::from_utf8_lossy(&good_out.stderr)
+    );
+    let good_json: serde_json::Value = serde_json::from_slice(&good_out.stdout).unwrap();
+    assert_eq!(good_json["status"], "admitted_live_replayed");
+    assert_eq!(good_json["admitted"], true);
+    assert_eq!(good_json["verify_mode"], "npkg");
+    assert_eq!(good_json["slot_outcome"], "installed_initial");
+
+    // Unreplayed static bundle MUST fail closed in default npkg mode!
+    let bad_out = Command::new(bin)
+        .args(["admit", "--bundle"])
+        .arg(&bad_bundle_path)
+        .arg("--out-dir")
+        .arg(&out_dir)
+        .arg("--staging-dir")
+        .arg(&staging_dir)
+        .arg("--witness-bin")
+        .arg(&mock_bin)
+        .arg("--pubkey-json")
+        .arg(&pubkey_path)
+        .output()
+        .expect("run noble-iroh-store admit bad");
+    assert!(!bad_out.status.success(), "static unreplayed npkg MUST fail closed");
+    let bad_json: serde_json::Value = serde_json::from_slice(&bad_out.stdout).unwrap();
+    assert_eq!(bad_json["admitted"], false);
+    assert_eq!(bad_json["verify_mode"], "npkg");
+    assert_eq!(bad_json["error_code"], "E_UNREPLAYED_STATUS");
+
+    let _ = fs::remove_dir_all(&work_dir);
+}
