@@ -7,5 +7,6 @@
 
 pub mod cafs_disk;
 pub mod pcc_core_model;
+pub mod pvh_dst;
 pub mod slot_table;
 pub mod workload;

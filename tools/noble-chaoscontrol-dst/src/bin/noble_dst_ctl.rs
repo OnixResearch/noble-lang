@@ -22,6 +22,13 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use noble_chaoscontrol_dst::cafs_disk::PlantedBug;
+use noble_chaoscontrol_dst::pvh_dst::{
+    audit_pure_noble_os_pvh_elf, compare_paired_pvh_runs, evaluate_pvh_verdict_from_json,
+    flip_rx_bit, parse_pvh_run_observation, tamper_guard_page_present, tamper_pt_load_wx,
+    PURE_NOBLE_OS_ELF_BYTES, PURE_NOBLE_OS_ENTRY_VADDR, PURE_NOBLE_OS_GUARD_VADDR,
+    PURE_NOBLE_OS_KERNEL_FILE_OFFSET, PURE_NOBLE_OS_KERNEL_LEN, PURE_NOBLE_OS_KERNEL_VADDR,
+    PURE_NOBLE_OS_PML4_VADDR, PURE_NOBLE_OS_PROMPT, PURE_NOBLE_OS_SESSION_STEPS,
+};
 use serde_json::{json, Value};
 
 static ATOMIC_JSON_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -848,11 +855,442 @@ fn cmd_evaluate_verdict(flags: &BTreeMap<String, String>) -> Result<(), String> 
     Ok(())
 }
 
+/// Build the 72 KiB zero-C11 Pure Noble OS Static-PVH ELF64 via `noble-lower build-pure-noble-os`,
+/// audit its ELF64/PT_LOAD/4-level static page tables + unmapped stack guard page via Verus-verified
+/// `noble_pcc_core::pvh_pt_audit::audit_static_pvh_boot_image`, AND verify the exact linked RX kernel
+/// range via `noble-pcc verify-static-pvh-entry`.
+fn cmd_pvh_build_verify(flags: &BTreeMap<String, String>) -> Result<(), String> {
+    let noble_lower = req_flag(flags, "--noble-lower")?;
+    let noble_pcc = req_flag(flags, "--noble-pcc")?;
+    let elf_out = PathBuf::from(req_flag(flags, "--elf-out")?);
+    let receipt_out = PathBuf::from(req_flag(flags, "--receipt-out")?);
+
+    if let Some(parent) = elf_out.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("create dir `{}`: {e}", parent.display()))?;
+        }
+    }
+
+    let build_out = Command::new(noble_lower)
+        .args(["build-pure-noble-os", "--out"])
+        .arg(&elf_out)
+        .output()
+        .map_err(|e| format!("spawn `{noble_lower}`: {e}"))?;
+    if !build_out.status.success() {
+        return Err(format!(
+            "noble-lower build-pure-noble-os failed (exit={:?}): stdout={} stderr={}",
+            build_out.status.code(),
+            String::from_utf8_lossy(&build_out.stdout),
+            String::from_utf8_lossy(&build_out.stderr)
+        ));
+    }
+    let build_val: Value = serde_json::from_slice(&build_out.stdout)
+        .map_err(|e| format!("parse noble-lower JSON receipt: {e}"))?;
+
+    if build_val.get("status").and_then(Value::as_str) != Some("ok")
+        || build_val.get("built").and_then(Value::as_bool) != Some(true)
+    {
+        return Err(format!("noble-lower did not report built=true: {build_val}"));
+    }
+    let c_lines = build_val
+        .get("c_lines")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "missing c_lines in build receipt".to_string())?;
+    let clang_invocations = build_val
+        .get("clang_invocations")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "missing clang_invocations in build receipt".to_string())?;
+    let lld_invocations = build_val
+        .get("lld_invocations")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "missing lld_invocations in build receipt".to_string())?;
+    let verified_kernels_count = build_val
+        .get("verified_kernels_count")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "missing verified_kernels_count in build receipt".to_string())?;
+    let verified_noble_os_bytes = build_val
+        .get("verified_noble_os_bytes")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "missing verified_noble_os_bytes in build receipt".to_string())?;
+    let raw_linked_text_blake3 = build_val
+        .get("raw_linked_text_blake3")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing raw_linked_text_blake3 in build receipt".to_string())?;
+    let reported_elf_b3 = build_val
+        .get("elf_blake3")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing elf_blake3 in build receipt".to_string())?;
+
+    if c_lines != 0 || clang_invocations != 0 || lld_invocations != 0 {
+        return Err(format!(
+            "expected zero-C11 Pure Noble OS (c_lines={c_lines}, clang={clang_invocations}, lld={lld_invocations})"
+        ));
+    }
+    if verified_noble_os_bytes != PURE_NOBLE_OS_KERNEL_LEN {
+        return Err(format!(
+            "verified_noble_os_bytes={verified_noble_os_bytes} != expected {PURE_NOBLE_OS_KERNEL_LEN}"
+        ));
+    }
+
+    let elf_bytes = fs::read(&elf_out)
+        .map_err(|e| format!("read built ELF `{}`: {e}", elf_out.display()))?;
+    if elf_bytes.len() != PURE_NOBLE_OS_ELF_BYTES {
+        return Err(format!(
+            "ELF size {} != expected {PURE_NOBLE_OS_ELF_BYTES}",
+            elf_bytes.len()
+        ));
+    }
+    let elf_blake3 = blake3::hash(&elf_bytes).to_hex().to_string();
+    if elf_blake3 != reported_elf_b3 {
+        return Err(format!(
+            "ELF BLAKE3 mismatch: disk `{elf_blake3}` vs builder `{reported_elf_b3}`"
+        ));
+    }
+
+    // 1. Verus-verified Static-PVH ELF64 + 4-level static page-table + unmapped guard-page audit.
+    let pt_facts = audit_pure_noble_os_pvh_elf(&elf_bytes)?;
+    if pt_facts.boot_entry_vaddr != PURE_NOBLE_OS_ENTRY_VADDR
+        || pt_facts.pml4_vaddr != PURE_NOBLE_OS_PML4_VADDR
+        || pt_facts.guard_vaddr != PURE_NOBLE_OS_GUARD_VADDR
+    {
+        return Err(format!("unexpected Verus PVH boot facts: {pt_facts:?}"));
+    }
+
+    // 2. Trusted `noble-pcc verify-static-pvh-entry` loader-view verification.
+    let pcc_out = Command::new(noble_pcc)
+        .args([
+            "verify-static-pvh-entry",
+            "--elf",
+        ])
+        .arg(&elf_out)
+        .args([
+            "--vaddr",
+            &format!("{PURE_NOBLE_OS_KERNEL_VADDR:#x}"),
+            "--len",
+            &PURE_NOBLE_OS_KERNEL_LEN.to_string(),
+            "--expected-blake3",
+            raw_linked_text_blake3,
+        ])
+        .output()
+        .map_err(|e| format!("spawn `{noble_pcc}`: {e}"))?;
+    if !pcc_out.status.success() {
+        return Err(format!(
+            "noble-pcc verify-static-pvh-entry rejected clean Pure Noble OS ELF (exit={:?}): stdout={} stderr={}",
+            pcc_out.status.code(),
+            String::from_utf8_lossy(&pcc_out.stdout),
+            String::from_utf8_lossy(&pcc_out.stderr)
+        ));
+    }
+    let pcc_val: Value = serde_json::from_slice(&pcc_out.stdout)
+        .map_err(|e| format!("parse noble-pcc JSON receipt: {e}"))?;
+    let pcc_verified = pcc_val.get("status").and_then(Value::as_str) == Some("verified")
+        && pcc_val.get("verified").and_then(Value::as_bool) == Some(true)
+        && pcc_val.get("file_backed").and_then(Value::as_bool) == Some(true)
+        && pcc_val.get("wx_enforced").and_then(Value::as_bool) == Some(true)
+        && pcc_val.get("image_blake3").and_then(Value::as_str) == Some(elf_blake3.as_str())
+        && pcc_val.get("range_blake3").and_then(Value::as_str) == Some(raw_linked_text_blake3);
+    if !pcc_verified {
+        return Err(format!("noble-pcc receipt failed checks: {pcc_val}"));
+    }
+
+    let receipt = json!({
+        "schema": "noble-pvh-build-verify-receipt/v1",
+        "passed": true,
+        "c_lines": c_lines,
+        "clang_invocations": clang_invocations,
+        "lld_invocations": lld_invocations,
+        "verified_kernels_count": verified_kernels_count,
+        "verified_noble_os_bytes": verified_noble_os_bytes,
+        "elf_size_bytes": elf_bytes.len(),
+        "elf_blake3": elf_blake3,
+        "raw_linked_text_blake3": raw_linked_text_blake3,
+        "pvh_phys32_entry_hex": format!("{:#x}", pt_facts.xen_phys32_entry),
+        "pml4_vaddr_hex": format!("{:#x}", pt_facts.pml4_vaddr),
+        "guard_vaddr_hex": format!("{:#x}", pt_facts.guard_vaddr),
+        "verus_pt_audit_passed": true,
+        "verus_pt_load_count": pt_facts.pt_load_count,
+        "verus_table_pages_visited": pt_facts.table_pages_visited,
+        "verus_exec_leaf_count": pt_facts.exec_leaf_count,
+        "verus_writable_leaf_count": pt_facts.writable_leaf_count,
+        "noble_pcc_static_pvh_verified": true,
+        "noble_pcc_receipt": pcc_val,
+    });
+    write_json_atomic(&receipt_out, &receipt)?;
+    println!("pvh_build_verify:pass");
+    Ok(())
+}
+
+/// Execute 3 fail-closed Static-PVH tamper negative controls against the verified 72 KiB ELF64:
+/// 1. 1-bit RX kernel tamper -> rejected by `noble-pcc verify-static-pvh-entry` (`E_LOADER_RANGE_BLAKE3_MISMATCH`).
+/// 2. W+X `PT_LOAD[0]` flag tamper -> rejected by both `noble-pcc` and Verus `audit_static_pvh_boot_image`.
+/// 3. Mapped stack guard-page PTE tamper (`P=1`) -> rejected by Verus `audit_static_pvh_boot_image`.
+fn cmd_pvh_tamper_neg_control(flags: &BTreeMap<String, String>) -> Result<(), String> {
+    let noble_pcc = req_flag(flags, "--noble-pcc")?;
+    let elf_path = PathBuf::from(req_flag(flags, "--elf")?);
+    let build_receipt_path = req_flag(flags, "--build-receipt")?;
+    let out_dir = PathBuf::from(req_flag(flags, "--out-dir")?);
+    let receipt_out = PathBuf::from(req_flag(flags, "--receipt-out")?);
+
+    fs::create_dir_all(&out_dir)
+        .map_err(|e| format!("create dir `{}`: {e}", out_dir.display()))?;
+
+    let build_val = read_json_file(build_receipt_path)?;
+    let expected_elf_b3 = build_val
+        .get("elf_blake3")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing elf_blake3 in build receipt".to_string())?;
+    let expected_rx_b3 = build_val
+        .get("raw_linked_text_blake3")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing raw_linked_text_blake3 in build receipt".to_string())?;
+
+    let clean_bytes = fs::read(&elf_path)
+        .map_err(|e| format!("read clean ELF `{}`: {e}", elf_path.display()))?;
+    let clean_elf_b3 = blake3::hash(&clean_bytes).to_hex().to_string();
+    if clean_elf_b3 != expected_elf_b3 {
+        return Err(format!(
+            "clean ELF BLAKE3 `{clean_elf_b3}` disagrees with build receipt `{expected_elf_b3}`"
+        ));
+    }
+
+    // Negative Control 1: 1-bit flip inside verified RX kernel range (`0x2000`, bit 0).
+    let rx_tampered = flip_rx_bit(&clean_bytes, PURE_NOBLE_OS_KERNEL_FILE_OFFSET, 0)?;
+    let rx_tampered_b3 = blake3::hash(&rx_tampered).to_hex().to_string();
+    if rx_tampered_b3 == clean_elf_b3 {
+        return Err("1-bit RX tamper unexpectedly left ELF BLAKE3 unchanged".to_string());
+    }
+    let rx_tampered_path = out_dir.join("tampered-rx-1bit.elf");
+    fs::write(&rx_tampered_path, &rx_tampered)
+        .map_err(|e| format!("write `{}`: {e}", rx_tampered_path.display()))?;
+
+    let rx_pcc = Command::new(noble_pcc)
+        .args(["verify-static-pvh-entry", "--elf"])
+        .arg(&rx_tampered_path)
+        .args([
+            "--vaddr",
+            &format!("{PURE_NOBLE_OS_KERNEL_VADDR:#x}"),
+            "--len",
+            &PURE_NOBLE_OS_KERNEL_LEN.to_string(),
+            "--expected-blake3",
+            expected_rx_b3,
+        ])
+        .output()
+        .map_err(|e| format!("spawn `{noble_pcc}` for RX tamper: {e}"))?;
+    let rx_pcc_val: Value = serde_json::from_slice(&rx_pcc.stdout).unwrap_or(Value::Null);
+    let rx_error_code = rx_pcc_val
+        .get("error_code")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let rx_rejected = !rx_pcc.status.success()
+        && rx_pcc_val.get("verified").and_then(Value::as_bool) == Some(false)
+        && rx_error_code == "E_LOADER_RANGE_BLAKE3_MISMATCH";
+
+    // Negative Control 2: W+X `PT_LOAD[0]` permission flag tamper.
+    let wx_tampered = tamper_pt_load_wx(&clean_bytes)?;
+    let wx_tampered_b3 = blake3::hash(&wx_tampered).to_hex().to_string();
+    let wx_tampered_path = out_dir.join("tampered-wx-pt-load.elf");
+    fs::write(&wx_tampered_path, &wx_tampered)
+        .map_err(|e| format!("write `{}`: {e}", wx_tampered_path.display()))?;
+    let wx_verus_err = audit_pure_noble_os_pvh_elf(&wx_tampered).err();
+    let wx_pcc = Command::new(noble_pcc)
+        .args(["verify-static-pvh-entry", "--elf"])
+        .arg(&wx_tampered_path)
+        .args([
+            "--vaddr",
+            &format!("{PURE_NOBLE_OS_KERNEL_VADDR:#x}"),
+            "--len",
+            &PURE_NOBLE_OS_KERNEL_LEN.to_string(),
+            "--expected-blake3",
+            expected_rx_b3,
+        ])
+        .output()
+        .map_err(|e| format!("spawn `{noble_pcc}` for W+X tamper: {e}"))?;
+    let wx_pcc_val: Value = serde_json::from_slice(&wx_pcc.stdout).unwrap_or(Value::Null);
+    let wx_error_code = wx_pcc_val
+        .get("error_code")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let wx_rejected = !wx_pcc.status.success()
+        && wx_pcc_val.get("verified").and_then(Value::as_bool) == Some(false)
+        && wx_verus_err.is_some();
+
+    // Negative Control 3: Map the unmapped stack guard page (`0x0021_B000`, `P=1`).
+    let guard_tampered = tamper_guard_page_present(&clean_bytes)?;
+    let guard_tampered_b3 = blake3::hash(&guard_tampered).to_hex().to_string();
+    let guard_verus_err = audit_pure_noble_os_pvh_elf(&guard_tampered).err();
+    let guard_rejected = guard_verus_err.is_some();
+
+    let passed = rx_rejected && wx_rejected && guard_rejected;
+    let receipt = json!({
+        "schema": "noble-pvh-tamper-neg-control-receipt/v1",
+        "passed": passed,
+        "clean_elf_blake3": clean_elf_b3,
+        "rx_1bit_tamper_file_offset": PURE_NOBLE_OS_KERNEL_FILE_OFFSET,
+        "rx_1bit_tampered_elf_blake3": rx_tampered_b3,
+        "rx_1bit_pcc_exit_code": rx_pcc.status.code().unwrap_or(-1),
+        "rx_1bit_pcc_error_code": rx_error_code,
+        "rx_1bit_rejected_fail_closed": rx_rejected,
+        "wx_tampered_elf_blake3": wx_tampered_b3,
+        "wx_pcc_exit_code": wx_pcc.status.code().unwrap_or(-1),
+        "wx_pcc_error_code": wx_error_code,
+        "wx_verus_error": wx_verus_err,
+        "wx_pt_load_rejected_fail_closed": wx_rejected,
+        "guard_tampered_elf_blake3": guard_tampered_b3,
+        "guard_verus_error": guard_verus_err,
+        "guard_page_mapped_rejected_fail_closed": guard_rejected,
+    });
+    write_json_atomic(&receipt_out, &receipt)?;
+    if !passed {
+        return Err(format!(
+            "Static-PVH tamper negative controls did not all fail closed: rx={rx_rejected}, wx={wx_rejected}, guard={guard_rejected}"
+        ));
+    }
+    println!("pvh_tamper_neg_control:pass");
+    Ok(())
+}
+
+fn invoke_pvh_run(
+    pvh_runner: &str,
+    elf_path: &Path,
+    seed: u64,
+    memory_mb: u64,
+    max_exits: u64,
+    snapshot_replay: bool,
+    log_path: &Path,
+) -> Result<Value, String> {
+    let mut cmd = Command::new(pvh_runner);
+    cmd.arg("--elf")
+        .arg(elf_path)
+        .args([
+            "--seed",
+            &seed.to_string(),
+            "--memory-mb",
+            &memory_mb.to_string(),
+            "--max-exits",
+            &max_exits.to_string(),
+            "--prompt",
+            PURE_NOBLE_OS_PROMPT,
+            "--json",
+        ]);
+    if snapshot_replay {
+        cmd.arg("--snapshot-replay");
+    }
+    for &(serial_cmd, _) in PURE_NOBLE_OS_SESSION_STEPS {
+        cmd.args(["--serial-cmd", serial_cmd]);
+    }
+    let output = cmd
+        .output()
+        .map_err(|e| format!("spawn `{pvh_runner}`: {e}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    if let Some(parent) = log_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = fs::create_dir_all(parent);
+        }
+    }
+    let _ = fs::write(log_path, &stdout);
+    let _ = fs::write(log_path.with_extension("stderr.log"), &stderr);
+    if !output.status.success() {
+        return Err(format!(
+            "`{pvh_runner}` failed (exit={:?}): stderr={} stdout={}",
+            output.status.code(),
+            stderr.lines().rev().take(10).collect::<Vec<_>>().join(" | "),
+            stdout.lines().rev().take(10).collect::<Vec<_>>().join(" | ")
+        ));
+    }
+    serde_json::from_str(&stdout).map_err(|e| format!("parse `{pvh_runner}` JSON output: {e}"))
+}
+
+/// Boot the verified 72 KiB Pure Noble OS Static-PVH ELF64 twice with identical seed inside
+/// ChaosControl deterministic KVM (`chaoscontrol-pvh-run`), exercise the full interactive COM1
+/// session (including in-guest fail-closed `ERR_HOTSWAP_ESCALATION`, `ERR_CAP_DENIED`,
+/// `ERR_SIP_TRANSFERRED`, and clean `shutdown`), verify mid-execution snapshot/restore replay,
+/// and prove 100% bit-for-bit identical serial BLAKE3, exit counts, TSC, registers, RAM hash,
+/// and execution digest across Run A and Run B.
+fn cmd_pvh_run_replay(flags: &BTreeMap<String, String>) -> Result<(), String> {
+    let pvh_runner = req_flag(flags, "--pvh-runner")?;
+    let elf_path = PathBuf::from(req_flag(flags, "--elf")?);
+    let build_receipt_path = req_flag(flags, "--build-receipt")?;
+    let out_dir = PathBuf::from(req_flag(flags, "--out-dir")?);
+    let receipt_out = PathBuf::from(req_flag(flags, "--receipt-out")?);
+    let seed = opt_u64(flags, "--seed", 1337)?;
+    let memory_mb = opt_u64(flags, "--memory-mb", 16)?;
+    let max_exits = opt_u64(flags, "--max-exits", 100_000)?;
+
+    fs::create_dir_all(&out_dir)
+        .map_err(|e| format!("create dir `{}`: {e}", out_dir.display()))?;
+
+    // Fail closed before booting: confirm the ELF on disk matches the verified build receipt.
+    let build_val = read_json_file(build_receipt_path)?;
+    if build_val.get("passed").and_then(Value::as_bool) != Some(true)
+        || build_val
+            .get("noble_pcc_static_pvh_verified")
+            .and_then(Value::as_bool)
+            != Some(true)
+    {
+        return Err("refusing to boot PVH ELF without passing build-verify receipt".to_string());
+    }
+    let expected_elf_b3 = build_val
+        .get("elf_blake3")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing elf_blake3 in build receipt".to_string())?;
+    let actual_elf_b3 = blake3_file(&elf_path)?;
+    if actual_elf_b3 != expected_elf_b3 {
+        return Err(format!(
+            "pre-boot ELF BLAKE3 mismatch: disk `{actual_elf_b3}` != verified `{expected_elf_b3}`"
+        ));
+    }
+
+    let raw_a = invoke_pvh_run(
+        pvh_runner,
+        &elf_path,
+        seed,
+        memory_mb,
+        max_exits,
+        true,
+        &out_dir.join("run-a.json"),
+    )?;
+    let raw_b = invoke_pvh_run(
+        pvh_runner,
+        &elf_path,
+        seed,
+        memory_mb,
+        max_exits,
+        true,
+        &out_dir.join("run-b.json"),
+    )?;
+
+    let obs_a = parse_pvh_run_observation(&raw_a)?;
+    let obs_b = parse_pvh_run_observation(&raw_b)?;
+    let receipt = compare_paired_pvh_runs(&obs_a, &obs_b, expected_elf_b3, seed, true)?;
+    write_json_atomic(&receipt_out, &receipt)?;
+    println!("pvh_run_replay:pass");
+    Ok(())
+}
+
+fn cmd_pvh_evaluate_verdict(flags: &BTreeMap<String, String>) -> Result<(), String> {
+    let build_val = read_json_file(req_flag(flags, "--build-json")?)?;
+    let tamper_val = read_json_file(req_flag(flags, "--tamper-json")?)?;
+    let replay_val = read_json_file(req_flag(flags, "--replay-json")?)?;
+    let out_json = PathBuf::from(req_flag(flags, "--out-json")?);
+
+    let (all_passed, verdict) =
+        evaluate_pvh_verdict_from_json(&build_val, &tamper_val, &replay_val);
+    write_json_atomic(&out_json, &verdict)?;
+    if all_passed {
+        println!("all_passed");
+    } else {
+        println!("denied");
+    }
+    Ok(())
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
         eprintln!(
-            "usage: noble-dst-ctl <build-initrd|run-explore|run-neg-control|verify-replay|evaluate-verdict> [--flag value ...]"
+            "usage: noble-dst-ctl <build-initrd|run-explore|run-neg-control|verify-replay|evaluate-verdict|pvh-build-verify|pvh-tamper-neg-control|pvh-run-replay|pvh-evaluate-verdict> [--flag value ...]"
         );
         std::process::exit(2);
     }
@@ -870,6 +1308,10 @@ fn main() {
         "run-neg-control" => cmd_run_neg_control(&flags),
         "verify-replay" => cmd_verify_replay(&flags),
         "evaluate-verdict" => cmd_evaluate_verdict(&flags),
+        "pvh-build-verify" => cmd_pvh_build_verify(&flags),
+        "pvh-tamper-neg-control" => cmd_pvh_tamper_neg_control(&flags),
+        "pvh-run-replay" => cmd_pvh_run_replay(&flags),
+        "pvh-evaluate-verdict" => cmd_pvh_evaluate_verdict(&flags),
         other => Err(format!("unknown subcommand `{other}`")),
     };
     if let Err(err) = res {

@@ -36,5 +36,24 @@ NOBLE_DST_KERNEL="$VMLINUX" NOBLE_DST_EXPLORE_BIN="$EXPLORE_BIN" \
   --allow-local-effects --output json
 ```
 
-## Future Upstream Enhancement
-- Direct Noble Static-PVH unikernel ELF boot (`XEN_ELFNOTE_PHYS32_ENTRY` + `hvm_start_info`) in `chaoscontrol-vmm` (`crates/chaoscontrol-vmm/src/vm.rs` currently uses 64-bit Linux `Elf::load` + `LinuxBootConfigurator`).
+## Target C — Bare-Metal 72 KiB Zero-C11 Pure Noble OS Static-PVH Deterministic KVM Replay & Tamper Campaign (`workflows/noble-pvh-chaoscontrol-dst.ncl`)
+
+In addition to the Linux 6.19 guest DST above, `noble-dst-ctl` drives direct bare-metal Static-PVH deterministic KVM execution of the 73,728 B zero-C11 Pure Noble OS unikernel (`noble-lower build-pure-noble-os`) via upstream `chaoscontrol-pvh-run` (`DeterministicVm::load_pvh_kernel_file` + `DeterministicVm::enqueue_serial_input`):
+
+1. **`pvh-build-verify`:** Builds the 72 KiB zero-C11 Pure Noble OS Static-PVH ELF64 (`c_lines=0`, `clang_invocations=0`, `verified_kernels_count=8`), audits its `PT_LOAD` placement (`p_paddr == p_vaddr`, `0` W+X), 4-level static page tables (`PML4` at `0x20C000`), and unmapped stack guard page (`0x21B000`) via Verus-verified `noble_pcc_core::pvh_pt_audit::audit_static_pvh_boot_image`, AND verifies the exact 41,219 B linked RX kernel range via `noble-pcc verify-static-pvh-entry`.
+2. **`pvh-tamper-neg-control`:** Executes three fail-closed tamper negative controls before boot:
+   - 1-bit RX kernel tamper -> rejected by `noble-pcc verify-static-pvh-entry` (`E_LOADER_RANGE_BLAKE3_MISMATCH`)
+   - W+X `PT_LOAD[0]` flag tamper -> rejected by both `noble-pcc` and Verus `audit_static_pvh_boot_image`
+   - Mapped stack guard-page PTE (`P=1`) tamper -> rejected by Verus `audit_static_pvh_boot_image`
+3. **`pvh-run-replay`:** Runs two independent same-seed (`seed=1337`) bare-metal Static-PVH deterministic KVM boots via `chaoscontrol-pvh-run --snapshot-replay --json`, exercising 13 interactive COM1 serial commands (`ps`, `mem`, `set`/`get`, `spawn`/`step`/`hotswap`, fail-closed `hotswap escalate` -> `ERR_HOTSWAP_ESCALATION`, `mesh deny` -> `ERR_CAP_DENIED`, `mesh migrate` + `step` -> `ERR_SIP_TRANSFERRED`, and clean `shutdown` -> `NOBLE_PURE_OS_SHUTDOWN` + `cli; hlt`), verifying mid-execution snapshot/restore parity AND 100% bit-for-bit identical Run A vs Run B `serial_blake3`, `exit_count`, `io_exit_count`, `virtual_tsc`, `ram_blake3`, `final_regs`, and `execution_digest`.
+4. **`pvh-evaluate-verdict`:** Fails closed unless every gate and cross-stage ELF BLAKE3 binding pass.
+
+```bash
+nickel typecheck workflows/noble-pvh-chaoscontrol-dst.ncl
+lattice --config "$LDIR/config.ncl" --data-dir "$LDIR/data" --init
+lattice --config "$LDIR/config.ncl" --data-dir "$LDIR/data" import workflows/noble-pvh-chaoscontrol-dst.ncl
+lattice --config "$LDIR/config.ncl" --data-dir "$LDIR/data" authority inspect noble-pvh-chaoscontrol-dst
+NOBLE_LOWER_BIN="$NOBLE_LOWER" NOBLE_PCC_BIN="$NOBLE_PCC" NOBLE_PVH_RUNNER_BIN="$PVH_RUNNER" \
+  lattice --config "$LDIR/config.ncl" --data-dir "$LDIR/data" run noble-pvh-chaoscontrol-dst \
+  --allow-local-effects --output json
+```
