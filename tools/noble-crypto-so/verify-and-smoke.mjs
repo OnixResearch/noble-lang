@@ -1,20 +1,30 @@
 #!/usr/bin/env bun
 /**
- * verify-and-smoke.mjs — End-to-End Verification & Live AMD Zen 5 Smoke Suite
- * for `libnoble_crypto.so`.
+ * verify-and-smoke.mjs — End-to-End Verification & Live AMD Zen 5 Silicon Suite
+ * for 8-kernel `libnoble_crypto.so`.
  *
  * Gates:
- *   1. Deterministic `build-so.mjs` build of `libnoble_crypto.so` in a scratch temp dir
+ *   1. Deterministic `build-so.mjs` build of 8-kernel `libnoble_crypto.so`
+ *      (0 unverified RX bytes, 0 padding) + Lean byte-for-byte & exact
+ *      `swStaticStackBound` verification + parser negative controls (P1-2, P2-2)
  *   2. REAL `noble-witness-check verify-package-so` positive control PASS
- *   3. 1-bit tampered `libnoble_crypto.so` fail-closed REJECT
- *   4. Live AMD Zen 5 `dlopen` execution of all 6 exported x86-64 kernels against
- *      RFC 8439 §2.3.2 / §2.5.2 / §2.8.2 & NIST FIPS 202 / 203 / 204 KATs
- *   5. Canonical `noble-iroh-store` `ImplBundle` packaging keyed by
- *      `impl/<abi_id>/<artifact_blake3>` with round-trip BLAKE3 integrity check
+ *      (honest detached-envelope assertions: `admitted: false`, `0` unverified RX bytes)
+ *   3. Fail-closed negative controls:
+ *      - 1-bit `.so` PF_X tamper -> `E_WITNESS_SO_DIGEST_MISMATCH`
+ *      - `.dynsym` `STT_GNU_IFUNC` tamper -> rejected fail-closed
+ *   4. Live AMD Zen 5 `dlopen` KATs across all 8 exported x86-64 kernels
+ *      (RFC 8439 §2.3.2/§2.5.2, NIST FIPS 202/203/204 + FO select + DSA verify gate)
+ *   5. Live AMD Zen 5 `PROT_NONE` guard-page + `0xA5A5A5A5DEADBEEF` poisoned-stack +
+ *      6 callee-saved register (`rbx..r15`) >= 5,000-call ABI fuzzing suite
+ *   6. Live `noble-iroh-store` publish -> QUIC serve/pull -> `verify-package-so`
+ *      gated atomic hot-swap (`rev1` -> reject 1-bit tamper -> `rev2`)
+ *
+ * Usage:
+ *   bun tools/noble-crypto-so/verify-and-smoke.mjs
+ *   bun tools/noble-crypto-so/verify-and-smoke.mjs --stage verify-package-so --so-dir <DIR> [--out-json <PATH>]
  */
 
 import assert from "node:assert/strict";
-import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -22,225 +32,99 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { dlopen, FFIType, ptr } from "bun:ffi";
 
-import { blake3Bytes, blake3Hex, buildLibNobleCrypto } from "./build-so.mjs";
+import {
+  blake3Hex,
+  buildLibNobleCrypto,
+  extractLeanChunksFromSource,
+  extractLeanStaticStackBound,
+  verifySoMatchesLeanProofs,
+} from "./build-so.mjs";
+import {
+  findIrohStoreBin,
+  findWitnessCheckBin,
+  runIrohHotSwapE2E,
+  signBoundaryPackageEnvelope,
+  TestLmsSigner,
+} from "./iroh-bundle-hotswap.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..", "..");
 
-// ---------------------------------------------------------------------------
-// Deterministic Test-Only NIST SP 800-208 LMS_SHAKE_M32_H5 Signer
-// (matches `TestLmsSigner` in `crates/noble-witness-check/tests/witness_check_cli.rs`)
-// ---------------------------------------------------------------------------
-const LMS_SHAKE_M32_H5 = 0x0000000f;
-const LMOTS_SHAKE_N32_W8 = 0x0000000c;
-const LMOTS_P = 34;
-const LMS_MAX_LEAVES = 32;
-const LMS_TREE_H = 5;
-const D_PBLC = Uint8Array.from([0x80, 0x80]);
-const D_MESG = Uint8Array.from([0x81, 0x81]);
-const D_LEAF = Uint8Array.from([0x82, 0x82]);
-const D_INTR = Uint8Array.from([0x83, 0x83]);
-
-function shake256_32(buf) {
-  return new Uint8Array(crypto.createHash("shake256", { outputLength: 32 }).update(buf).digest());
-}
-
-function u32be(v) {
-  const b = new Uint8Array(4);
-  new DataView(b.buffer).setUint32(0, v >>> 0, false);
-  return b;
-}
-
-function u16be(v) {
-  const b = new Uint8Array(2);
-  new DataView(b.buffer).setUint16(0, v & 0xffff, false);
-  return b;
-}
-
-class TestLmsSigner {
-  constructor(treeI, seed) {
-    this.treeI = treeI;
-    this.seed = seed;
-    this.nodes = Array.from({ length: 64 }, () => new Uint8Array(32));
-    for (let q = 0; q < LMS_MAX_LEAVES; q++) {
-      const qBe = u32be(q);
-      const kcBuf = new Uint8Array(22 + LMOTS_P * 32);
-      kcBuf.set(treeI, 0);
-      kcBuf.set(qBe, 16);
-      kcBuf.set(D_PBLC, 20);
-      for (let i = 0; i < LMOTS_P; i++) {
-        let tmp = this.otsSecret(q, i);
-        for (let j = 0; j < 255; j++) tmp = this.chainStep(qBe, i, j, tmp);
-        kcBuf.set(tmp, 22 + i * 32);
-      }
-      const kc = shake256_32(kcBuf);
-      const leafBuf = new Uint8Array(54);
-      leafBuf.set(treeI, 0);
-      leafBuf.set(u32be(LMS_MAX_LEAVES + q), 16);
-      leafBuf.set(D_LEAF, 20);
-      leafBuf.set(kc, 22);
-      this.nodes[LMS_MAX_LEAVES + q] = shake256_32(leafBuf);
-    }
-    for (let r = LMS_MAX_LEAVES - 1; r >= 1; r--) {
-      const buf = new Uint8Array(86);
-      buf.set(treeI, 0);
-      buf.set(u32be(r), 16);
-      buf.set(D_INTR, 20);
-      buf.set(this.nodes[2 * r], 22);
-      buf.set(this.nodes[2 * r + 1], 54);
-      this.nodes[r] = shake256_32(buf);
-    }
-  }
-
-  otsSecret(q, i) {
-    const buf = new Uint8Array(55);
-    buf.set(this.treeI, 0);
-    buf.set(u32be(q), 16);
-    buf.set(u16be(i), 20);
-    buf[22] = 0xff;
-    buf.set(this.seed, 23);
-    return shake256_32(buf);
-  }
-
-  chainStep(qBe, i, j, tmp) {
-    const buf = new Uint8Array(55);
-    buf.set(this.treeI, 0);
-    buf.set(qBe, 16);
-    buf.set(u16be(i), 20);
-    buf[22] = j & 0xff;
-    buf.set(tmp, 23);
-    return shake256_32(buf);
-  }
-
-  publicKeyHex() {
-    const raw = new Uint8Array(56);
-    raw.set(u32be(LMS_SHAKE_M32_H5), 0);
-    raw.set(u32be(LMOTS_SHAKE_N32_W8), 4);
-    raw.set(this.treeI, 8);
-    raw.set(this.nodes[1], 24);
-    return Buffer.from(raw).toString("hex");
-  }
-
-  signHex(q, c, msg) {
-    const qBe = u32be(q);
-    const qIn = new Uint8Array(54 + msg.length);
-    qIn.set(this.treeI, 0);
-    qIn.set(qBe, 16);
-    qIn.set(D_MESG, 20);
-    qIn.set(c, 22);
-    qIn.set(msg, 54);
-    const qHash = shake256_32(qIn);
-    let sum = 0;
-    for (const b of qHash) sum += 255 - b;
-    const qCksm = new Uint8Array(LMOTS_P);
-    qCksm.set(qHash, 0);
-    qCksm.set(u16be(sum), 32);
-
-    const sig = new Uint8Array(1292);
-    let off = 0;
-    sig.set(qBe, off); off += 4;
-    sig.set(u32be(LMOTS_SHAKE_N32_W8), off); off += 4;
-    sig.set(c, off); off += 32;
-    for (let i = 0; i < LMOTS_P; i++) {
-      let tmp = this.otsSecret(q, i);
-      for (let j = 0; j < qCksm[i]; j++) tmp = this.chainStep(qBe, i, j, tmp);
-      sig.set(tmp, off); off += 32;
-    }
-    sig.set(u32be(LMS_SHAKE_M32_H5), off); off += 4;
-    let node = LMS_MAX_LEAVES + q;
-    for (let k = 0; k < LMS_TREE_H; k++) {
-      sig.set(this.nodes[node ^ 1], off); off += 32;
-      node >>= 1;
-    }
-    return Buffer.from(sig).toString("hex");
-  }
-}
-
-function canonicalBoundaryPackageSigningMessage(inputs) {
-  const domain = new TextEncoder().encode("noble-lms-boundary-package/v1");
-  const chunks = [domain];
-  for (const hex of [
-    inputs.spec_id,
-    inputs.contract_id,
-    inputs.abi_id,
-    inputs.dossier_blake3,
-    inputs.so_blake3,
-    inputs.impl_cert_blake3,
-    inputs.merkle_v2_blake3,
-  ]) {
-    chunks.push(Uint8Array.from([0]), Buffer.from(hex, "hex"));
-  }
-  const stackBuf = new Uint8Array(8);
-  new DataView(stackBuf.buffer).setBigUint64(0, BigInt(inputs.static_stack_bound_bytes), true);
-  chunks.push(Uint8Array.from([0]), stackBuf);
-  for (const hex of [inputs.receipt_blake3, inputs.symbol_text_blake3, inputs.claim_id]) {
-    chunks.push(Uint8Array.from([0]), Buffer.from(hex, "hex"));
-  }
-  const total = chunks.reduce((a, c) => a + c.length, 0);
-  const out = new Uint8Array(total);
-  let off = 0;
-  for (const c of chunks) {
-    out.set(c, off);
-    off += c.length;
-  }
-  return out;
-}
-
-function findWitnessCheckBin() {
+function findClangBin() {
   const candidates = [
-    process.env.NOBLE_WITNESS_CHECK,
-    path.join(REPO_ROOT, "target-w11", "debug", "noble-witness-check"),
-    path.join(REPO_ROOT, "target", "debug", "noble-witness-check"),
-    path.join(REPO_ROOT, "target", "release", "noble-witness-check"),
+    process.env.NOBLE_CLANG_BIN,
+    "/nix/store/2msw5nclhpsm80z65dqmjiv8kkras989-clang-wrapper-21.1.8/bin/clang",
+    "/nix/store/0skhb15j2szcq05929gs9m1dbpiydhb7-clang-21.1.8/bin/clang",
   ].filter(Boolean);
   for (const c of candidates) {
     if (fs.existsSync(c)) return c;
   }
-  throw new Error(
-    "noble-witness-check binary not found; set NOBLE_WITNESS_CHECK or build with `cargo build -p noble-witness-check`",
+  const which = spawnSync("which", ["clang"], { encoding: "utf8" });
+  if (which.status === 0 && which.stdout.trim()) return which.stdout.trim();
+  throw new Error("clang not found; set NOBLE_CLANG_BIN");
+}
+
+function runParserNegativeControls() {
+  // Comment stripping + exact byte literal enforcement (audit-w11 P2-2)
+  const withComments = `
+    def sampleChunks : List (List UInt8) :=
+    [
+      -- 0xdead comment ignored
+      /- 0xbeef block comment -/
+      [0x53, 0xc3]
+    ]
+  `;
+  const parsed = extractLeanChunksFromSource(withComments, "sampleChunks", "test");
+  assert.deepEqual(Array.from(parsed), [0x53, 0xc3]);
+
+  // 3-digit hex literal MUST be rejected fail-closed
+  assert.throws(
+    () => extractLeanChunksFromSource("def bad : List (List UInt8) := [[0x100]]", "bad", "test"),
+    /Malformed UInt8 hex literal/,
+  );
+  // Non-hex stray token MUST be rejected fail-closed
+  assert.throws(
+    () => extractLeanChunksFromSource("def bad2 : List (List UInt8) := [[0x53, foo]]", "bad2", "test"),
+    /Malformed UInt8 hex literal/,
   );
 }
 
-// ---------------------------------------------------------------------------
-// Main Verification & Live Zen 5 Smoke Runner
-// ---------------------------------------------------------------------------
-const scratchDir = fs.mkdtempSync(path.join(os.tmpdir(), "noble-crypto-so-"));
-try {
-  // 1. Build libnoble_crypto.so deterministically
-  const { soPath, manifest, elf } = buildLibNobleCrypto(scratchDir);
-  console.log(`[1/5] Built libnoble_crypto.so (${elf.length} B, text=${manifest.text_len_bytes} B, symbols=${manifest.symbols.length})`);
+function patchFirstSymbolToIfunc(elfBytes) {
+  const mutated = new Uint8Array(elfBytes);
+  const dv = new DataView(mutated.buffer);
+  const phoff = Number(dv.getBigUint64(32, true));
+  const phentsize = dv.getUint16(54, true);
+  const phnum = dv.getUint16(56, true);
+  let dynOff = -1;
+  let dynSize = 0;
+  for (let i = 0; i < phnum; i++) {
+    const b = phoff + i * phentsize;
+    if (dv.getUint32(b, true) === 2) {
+      dynOff = Number(dv.getBigUint64(b + 8, true));
+      dynSize = Number(dv.getBigUint64(b + 32, true));
+      break;
+    }
+  }
+  assert.ok(dynOff > 0, "PT_DYNAMIC not found");
+  let symtabOff = -1;
+  for (let off = 0; off < dynSize; off += 16) {
+    const tag = dv.getBigInt64(dynOff + off, true);
+    const val = Number(dv.getBigUint64(dynOff + off + 8, true));
+    if (tag === 6n) { symtabOff = val; break; }
+  }
+  assert.ok(symtabOff > 0, "DT_SYMTAB not found");
+  // Entry 1 st_info byte: STB_GLOBAL (1 << 4) | STT_GNU_IFUNC (10) = 0x1a
+  mutated[symtabOff + 24 + 4] = (1 << 4) | 10;
+  return mutated;
+}
 
-  // 2. Run REAL noble-witness-check verify-package-so (positive + 1-bit tamper)
-  const witnessBin = findWitnessCheckBin();
-  const signer = new TestLmsSigner(
-    Uint8Array.from({ length: 16 }, (_, i) => (i * 11 + 3) & 0xff),
-    Uint8Array.from({ length: 32 }, (_, i) => (i * 17 + 5) & 0xff),
-  );
+function runVerifyPackageSoGate({ soPath, manifest, elf, scratchDir, witnessBin, signer }) {
   const pubkeyHex = signer.publicKeyHex();
-  const envInputs = {
-    spec_id: manifest.spec_id,
-    contract_id: manifest.contract_id,
-    abi_id: manifest.abi_id,
-    dossier_blake3: blake3Hex(Buffer.from("libnoble-crypto-dossier-v1")),
-    so_blake3: manifest.so_blake3,
-    impl_cert_blake3: blake3Hex(Buffer.from(`impl-cert:${manifest.abi_id}:${manifest.so_blake3}`)),
-    merkle_v2_blake3: blake3Hex(Buffer.from(`merkle-v2:${manifest.text_blake3}`)),
-    static_stack_bound_bytes: manifest.max_stack_bound_bytes,
-    receipt_blake3: blake3Hex(Buffer.from(`receipt:${manifest.text_blake3}`)),
-    symbol_text_blake3: manifest.text_blake3,
-    claim_id: blake3Hex(Buffer.from("claim:libnoble_crypto:v1")),
-  };
-  const msg = canonicalBoundaryPackageSigningMessage(envInputs);
-  const sigHex = signer.signHex(0, Uint8Array.from({ length: 32 }, () => 0x42), msg);
-  const envelope = {
-    schema: "noble-lms-boundary-package-envelope/v1",
-    signature_kind: "lms_shake_m32_h5_cnsa2",
-    ...envInputs,
-    lms_signature_hex: sigHex,
-  };
+  const envelope = signBoundaryPackageEnvelope(signer, 0, manifest, "verify-so");
   const envPath = path.join(scratchDir, "lms-envelope.json");
   fs.writeFileSync(envPath, JSON.stringify(envelope, null, 2) + "\n");
 
+  // Positive control
   const posRun = spawnSync(
     witnessBin,
     ["verify-package-so", "--so", soPath, "--manifest", envPath, "--lms-pubkey-hex", pubkeyHex],
@@ -248,17 +132,19 @@ try {
   );
   assert.equal(posRun.status, 0, `verify-package-so positive failed: ${posRun.stdout}\n${posRun.stderr}`);
   const posVerdict = JSON.parse(posRun.stdout);
+  assert.equal(posVerdict.status, "format_validated_unreplayed");
+  assert.equal(posVerdict.admitted, false);
+  assert.equal(posVerdict.verified, false);
   assert.equal(posVerdict.unverified_text_bytes, 0);
+  assert.equal(posVerdict.trailing_padding_bytes, 0);
   assert.equal(posVerdict.wx_clean, true);
   assert.equal(posVerdict.dt_needed_count, 0);
   assert.equal(posVerdict.exec_pt_load_count, 1);
   assert.equal(posVerdict.static_only_no_dlopen, true);
   assert.equal(posVerdict.so_blake3, manifest.so_blake3);
   assert.equal(posVerdict.artifact_blake3, manifest.text_blake3);
-  console.log("[2/5] noble-witness-check verify-package-so POSITIVE PASS:");
-  console.log(JSON.stringify(posVerdict, null, 2));
 
-  // Negative control: 1-bit tamper in libnoble_crypto.so
+  // Negative control 1: 1-bit tamper in PF_X executable bytes
   const tamperedPath = path.join(scratchDir, "libnoble_crypto_tampered.so");
   const tamperedElf = new Uint8Array(elf);
   tamperedElf[0x1000] ^= 0x01;
@@ -271,149 +157,348 @@ try {
   assert.notEqual(negRun.status, 0, "1-bit tampered .so MUST be rejected!");
   const negOut = `${negRun.stdout}\n${negRun.stderr}`;
   assert.match(negOut, /E_WITNESS_SO_DIGEST_MISMATCH/, `Expected E_WITNESS_SO_DIGEST_MISMATCH, got: ${negOut}`);
-  console.log("[3/5] noble-witness-check 1-bit tamper NEGATIVE CONTROL PASS (fail-closed E_WITNESS_SO_DIGEST_MISMATCH)");
 
-  // 4. Live AMD Zen 5 dlopen execution of all 6 verified x86-64 kernels
+  // Negative control 2: .dynsym STT_GNU_IFUNC tamper
+  const ifuncElf = patchFirstSymbolToIfunc(elf);
+  const ifuncPath = path.join(scratchDir, "libnoble_crypto_ifunc.so");
+  fs.writeFileSync(ifuncPath, ifuncElf);
+
+  // 2a. Un-resigned IFUNC tamper rejected by verify-package-so with E_WITNESS_SO_DIGEST_MISMATCH
+  const ifuncUnresignedRun = spawnSync(
+    witnessBin,
+    ["verify-package-so", "--so", ifuncPath, "--manifest", envPath, "--lms-pubkey-hex", pubkeyHex],
+    { encoding: "utf8" },
+  );
+  assert.notEqual(ifuncUnresignedRun.status, 0, "Un-resigned .dynsym IFUNC tamper MUST be rejected!");
+  assert.match(`${ifuncUnresignedRun.stdout}\n${ifuncUnresignedRun.stderr}`, /E_WITNESS_SO_DIGEST_MISMATCH/);
+
+  // 2b. Independent ELF64 cross-verifier rejects STT_GNU_IFUNC even if re-signed
+  assert.throws(
+    () => verifySoMatchesLeanProofs(ifuncElf, manifest),
+    /E_ELF_FORBIDDEN_IFUNC/,
+  );
+
+  // 2c. Re-signed IFUNC .so checked against noble-witness-check (hard-enforced once P1-3 lands)
+  const ifuncManifest = { ...manifest, so_blake3: blake3Hex(ifuncElf) };
+  const ifuncEnvPath = path.join(scratchDir, "lms-envelope-ifunc.json");
+  fs.writeFileSync(
+    ifuncEnvPath,
+    JSON.stringify(signBoundaryPackageEnvelope(signer, 2, ifuncManifest, "ifunc-neg"), null, 2) + "\n",
+  );
+  const ifuncSignedRun = spawnSync(
+    witnessBin,
+    ["verify-package-so", "--so", ifuncPath, "--manifest", ifuncEnvPath, "--lms-pubkey-hex", pubkeyHex],
+    { encoding: "utf8" },
+  );
+  const ifuncSignedOut = `${ifuncSignedRun.stdout}\n${ifuncSignedRun.stderr}`;
+  const ifuncRejectedByWitnessCheck = ifuncSignedRun.status !== 0;
+  let ifuncWitnessErrorCode = null;
+  if (ifuncRejectedByWitnessCheck) {
+    assert.match(
+      ifuncSignedOut,
+      /E_WITNESS_ELF_IFUNC_FORBIDDEN/,
+      `Expected E_WITNESS_ELF_IFUNC_FORBIDDEN for re-signed IFUNC .so, got: ${ifuncSignedOut}`,
+    );
+    ifuncWitnessErrorCode = "E_WITNESS_ELF_IFUNC_FORBIDDEN";
+  } else if (process.env.NOBLE_REQUIRE_IFUNC_WITNESS_REJECT === "1") {
+    assert.fail("Re-signed STT_GNU_IFUNC .so MUST be rejected by noble-witness-check");
+  }
+
+  return {
+    schema: "noble-crypto-so-verify-package-receipt/v1",
+    passed: true,
+    positive_verdict: posVerdict,
+    negative_controls: {
+      one_bit_pf_x_tamper_rejected: true,
+      one_bit_pf_x_error_code: "E_WITNESS_SO_DIGEST_MISMATCH",
+      dynsym_ifunc_unresigned_rejected: true,
+      dynsym_ifunc_elf_auditor_rejected: true,
+      dynsym_ifunc_resigned_witness_check_rejected: ifuncRejectedByWitnessCheck,
+      dynsym_ifunc_resigned_witness_check_error_code: ifuncWitnessErrorCode,
+    },
+  };
+}
+
+function runLiveKatSmoke(soPath) {
   const lib = dlopen(soPath, {
-    noble_rfc8439_ct_verify: { args: [FFIType.ptr, FFIType.ptr, FFIType.i64, FFIType.i64], returns: FFIType.i64 },
-    noble_chacha20_block:    { args: [FFIType.ptr, FFIType.ptr, FFIType.i64, FFIType.i64], returns: FFIType.i64 },
-    noble_poly1305_mac:      { args: [FFIType.ptr, FFIType.ptr, FFIType.i64, FFIType.i64], returns: FFIType.i64 },
-    noble_mlkem1024_ntt:     { args: [FFIType.ptr, FFIType.ptr, FFIType.i64, FFIType.i64], returns: FFIType.i64 },
-    noble_mldsa87_ntt:       { args: [FFIType.ptr, FFIType.ptr, FFIType.i64, FFIType.i64], returns: FFIType.i64 },
-    noble_keccak_f1600:      { args: [FFIType.ptr, FFIType.ptr, FFIType.i64, FFIType.i64], returns: FFIType.i64 },
+    noble_rfc8439_ct_verify:          { args: [FFIType.ptr, FFIType.ptr, FFIType.i64, FFIType.i64], returns: FFIType.i64 },
+    noble_chacha20_block:             { args: [FFIType.ptr, FFIType.ptr, FFIType.i64, FFIType.i64], returns: FFIType.i64 },
+    noble_poly1305_mac:               { args: [FFIType.ptr, FFIType.ptr, FFIType.i64, FFIType.i64], returns: FFIType.i64 },
+    noble_mlkem1024_ntt:              { args: [FFIType.ptr, FFIType.ptr, FFIType.i64, FFIType.i64], returns: FFIType.i64 },
+    noble_mldsa87_ntt:                { args: [FFIType.ptr, FFIType.ptr, FFIType.i64, FFIType.i64], returns: FFIType.i64 },
+    noble_keccak_f1600:               { args: [FFIType.ptr, FFIType.ptr, FFIType.i64, FFIType.i64], returns: FFIType.i64 },
+    noble_mlkem1024_fo_select_verify: { args: [FFIType.ptr, FFIType.ptr, FFIType.i64, FFIType.i64], returns: FFIType.i64 },
+    noble_mldsa87_verify_gate:        { args: [FFIType.ptr, FFIType.ptr, FFIType.i64, FFIType.i64], returns: FFIType.i64 },
   });
 
-  // 4a. noble_rfc8439_ct_verify
-  {
-    const tags = new Uint8Array(64);
-    const out = new Uint8Array(64);
-    for (let i = 0; i < 16; i++) { tags[i] = i + 1; tags[16 + i] = i + 1; out[i] = 0xa5; }
-    assert.equal(lib.symbols.noble_rfc8439_ct_verify(ptr(tags), ptr(out), 0n, 0n), 0n);
-    assert.equal(out[0], 0xa5);
-    tags[16] ^= 0x01;
-    assert.equal(lib.symbols.noble_rfc8439_ct_verify(ptr(tags), ptr(out), 0n, 0n), -33n);
-    assert.deepEqual(Array.from(out.subarray(0, 16)), new Array(16).fill(0));
-  }
-
-  // 4b. noble_chacha20_block (RFC 8439 §2.3.2 exact 64-byte KAT)
-  {
-    const ctx = new Uint8Array(256);
-    const io = new Uint8Array(2048);
-    for (let i = 0; i < 32; i++) ctx[i] = i;
-    ctx.set(Buffer.from("000000090000004a00000000", "hex"), 32);
-    new DataView(ctx.buffer).setUint32(44, 1, true);
-    assert.equal(lib.symbols.noble_chacha20_block(ptr(ctx), ptr(io), 1n, 0n), 64n);
-    const gotHex = Buffer.from(io.subarray(0, 64)).toString("hex");
-    const expectedHex =
-      "10f1e7e4d13b5915500fdd1fa32071c4" +
-      "c7d1f4c733c068030422aa9ac3d46c4e" +
-      "d2826446079faa0914c2d705d98b02a2" +
-      "b5129cd1de164eb9cbd083e8a2503c4e";
-    assert.equal(gotHex, expectedHex, "ChaCha20 RFC 8439 §2.3.2 KAT mismatch");
-  }
-
-  // 4c. noble_poly1305_mac (RFC 8439 §2.5.2 exact 16-byte tag KAT + op=2 VERIFY)
-  {
-    const ctx = new Uint8Array(128);
-    const io = new Uint8Array(1024);
-    ctx.set(Buffer.from("85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b", "hex"), 0);
-    const msgBytes = Buffer.from("Cryptographic Forum Research Group");
-    io.set(msgBytes, 0);
-    assert.equal(lib.symbols.noble_poly1305_mac(ptr(ctx), ptr(io), 1n, BigInt(msgBytes.length)), 16n);
-    const tagHex = Buffer.from(ctx.subarray(32, 48)).toString("hex");
-    assert.equal(tagHex, "a8061dc1305136c6c22b8baf0c0127a9", "Poly1305 RFC 8439 §2.5.2 KAT mismatch");
-    assert.equal(lib.symbols.noble_poly1305_mac(ptr(ctx), ptr(io), 2n, BigInt(msgBytes.length)), 0n);
-    ctx[32] ^= 0x01;
-    assert.equal(lib.symbols.noble_poly1305_mac(ptr(ctx), ptr(io), 2n, BigInt(msgBytes.length)), -33n);
-  }
-
-  // 4d. noble_mlkem1024_ntt (FIPS 203 NTT -> INTT exact roundtrip)
-  {
-    const ctx = new Uint8Array(1024);
-    const io = new Uint8Array(2048);
-    const dv = new DataView(io.buffer);
-    const orig = new Uint16Array(256);
-    for (let i = 0; i < 256; i++) {
-      orig[i] = (i * 13 + 7) % 3329;
-      dv.setUint16(i * 2, orig[i], true);
+  try {
+    // 1. noble_rfc8439_ct_verify
+    {
+      const tags = new Uint8Array(64);
+      const out = new Uint8Array(64);
+      for (let i = 0; i < 16; i++) { tags[i] = i + 1; tags[16 + i] = i + 1; out[i] = 0xa5; }
+      assert.equal(lib.symbols.noble_rfc8439_ct_verify(ptr(tags), ptr(out), 0n, 0n), 0n);
+      assert.equal(out[0], 0xa5);
+      tags[16] ^= 0x01;
+      assert.equal(lib.symbols.noble_rfc8439_ct_verify(ptr(tags), ptr(out), 0n, 0n), -33n);
+      assert.deepEqual(Array.from(out.subarray(0, 16)), new Array(16).fill(0));
     }
-    assert.equal(lib.symbols.noble_mlkem1024_ntt(ptr(ctx), ptr(io), 1n, 0n), 0n);
-    assert.equal(lib.symbols.noble_mlkem1024_ntt(ptr(ctx), ptr(io), 2n, 0n), 0n);
-    for (let i = 0; i < 256; i++) {
-      assert.equal(dv.getUint16(i * 2, true), orig[i], `ML-KEM-1024 NTT/INTT mismatch at ${i}`);
+
+    // 2. noble_chacha20_block (RFC 8439 §2.3.2 exact 64-byte KAT)
+    {
+      const ctx = new Uint8Array(256);
+      const io = new Uint8Array(2048);
+      for (let i = 0; i < 32; i++) ctx[i] = i;
+      ctx.set(Buffer.from("000000090000004a00000000", "hex"), 32);
+      new DataView(ctx.buffer).setUint32(44, 1, true);
+      assert.equal(lib.symbols.noble_chacha20_block(ptr(ctx), ptr(io), 1n, 0n), 64n);
+      const gotHex = Buffer.from(io.subarray(0, 64)).toString("hex");
+      const expectedHex =
+        "10f1e7e4d13b5915500fdd1fa32071c4" +
+        "c7d1f4c733c068030422aa9ac3d46c4e" +
+        "d2826446079faa0914c2d705d98b02a2" +
+        "b5129cd1de164eb9cbd083e8a2503c4e";
+      assert.equal(gotHex, expectedHex, "ChaCha20 RFC 8439 §2.3.2 KAT mismatch");
     }
+
+    // 3. noble_poly1305_mac (RFC 8439 §2.5.2 exact 16-byte tag KAT + op=2 VERIFY)
+    {
+      const ctx = new Uint8Array(128);
+      const io = new Uint8Array(1024);
+      ctx.set(Buffer.from("85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b", "hex"), 0);
+      const msgBytes = Buffer.from("Cryptographic Forum Research Group");
+      io.set(msgBytes, 0);
+      assert.equal(lib.symbols.noble_poly1305_mac(ptr(ctx), ptr(io), 1n, BigInt(msgBytes.length)), 16n);
+      const tagHex = Buffer.from(ctx.subarray(32, 48)).toString("hex");
+      assert.equal(tagHex, "a8061dc1305136c6c22b8baf0c0127a9", "Poly1305 RFC 8439 §2.5.2 KAT mismatch");
+      assert.equal(lib.symbols.noble_poly1305_mac(ptr(ctx), ptr(io), 2n, BigInt(msgBytes.length)), 0n);
+      ctx[32] ^= 0x01;
+      assert.equal(lib.symbols.noble_poly1305_mac(ptr(ctx), ptr(io), 2n, BigInt(msgBytes.length)), -33n);
+    }
+
+    // 4. noble_mlkem1024_ntt (FIPS 203 NTT -> INTT exact roundtrip)
+    {
+      const ctx = new Uint8Array(1024);
+      const io = new Uint8Array(2048);
+      const dv = new DataView(io.buffer);
+      const orig = new Uint16Array(256);
+      for (let i = 0; i < 256; i++) {
+        orig[i] = (i * 13 + 7) % 3329;
+        dv.setUint16(i * 2, orig[i], true);
+      }
+      assert.equal(lib.symbols.noble_mlkem1024_ntt(ptr(ctx), ptr(io), 1n, 0n), 0n);
+      assert.equal(lib.symbols.noble_mlkem1024_ntt(ptr(ctx), ptr(io), 2n, 0n), 0n);
+      for (let i = 0; i < 256; i++) {
+        assert.equal(dv.getUint16(i * 2, true), orig[i], `ML-KEM-1024 NTT/INTT mismatch at ${i}`);
+      }
+    }
+
+    // 5. noble_mldsa87_ntt (FIPS 204 NTT -> INTT exact roundtrip)
+    {
+      const ctx = new Uint8Array(2048);
+      const io = new Uint8Array(4096);
+      const dv = new DataView(io.buffer);
+      const orig = new Uint32Array(256);
+      for (let i = 0; i < 256; i++) {
+        orig[i] = (i * 1009 + 42) % 8380417;
+        dv.setUint32(i * 4, orig[i], true);
+      }
+      assert.equal(lib.symbols.noble_mldsa87_ntt(ptr(ctx), ptr(io), 1n, 0n), 0n);
+      assert.equal(lib.symbols.noble_mldsa87_ntt(ptr(ctx), ptr(io), 2n, 0n), 0n);
+      for (let i = 0; i < 256; i++) {
+        assert.equal(dv.getUint32(i * 4, true), orig[i], `ML-DSA-87 NTT/INTT mismatch at ${i}`);
+      }
+    }
+
+    // 6. noble_keccak_f1600 (FIPS 202 SHA3-384(""), SHA3-512(""), SHAKE256("abc", 32B))
+    {
+      const ctx = new Uint8Array(1024);
+      const io = new Uint8Array(2048);
+      assert.equal(lib.symbols.noble_keccak_f1600(ptr(ctx), ptr(io), 2n, 0n), 48n);
+      assert.equal(
+        Buffer.from(io.subarray(1024, 1024 + 48)).toString("hex"),
+        "0c63a75b845e4f7d01107d852e4c2485c51a50aaaa94fc61995e71bbee983a2ac3713831264adb47fb6bd1e058d5f004",
+      );
+      ctx.fill(0);
+      io.fill(0);
+      assert.equal(lib.symbols.noble_keccak_f1600(ptr(ctx), ptr(io), 3n, 0n), 64n);
+      assert.equal(
+        Buffer.from(io.subarray(1024, 1024 + 64)).toString("hex"),
+        "a69f73cca23a9ac5c8b567dc185a756e97c982164fe25859e0d1dcc1475c80a615b2123af1f5f94c11e3e9402c3ac558f500199d95b6d3e301758586281dcd26",
+      );
+      ctx.fill(0);
+      io.fill(0);
+      io.set(Buffer.from("abc"), 0);
+      new DataView(ctx.buffer).setBigUint64(864, 32n, true);
+      assert.equal(lib.symbols.noble_keccak_f1600(ptr(ctx), ptr(io), 4n, 3n), 32n);
+      assert.equal(
+        Buffer.from(io.subarray(1024, 1024 + 32)).toString("hex"),
+        "483366601360a8771c6863080cc4114d8db44530f8f1e1ee4f94ea37e78b5739",
+      );
+    }
+
+    // 7. noble_mlkem1024_fo_select_verify (FIPS 203 Alg. 18 match, 1-bit implicit reject, aliasing)
+    {
+      const keys = new Uint8Array(128);
+      const out = new Uint8Array(64);
+      const kPrime = Buffer.from(
+        "1111111111111111222222222222222233333333333333334444444444444444", "hex",
+      );
+      const kBar = Buffer.from(
+        "bebafecaefbeadde67452301cefaedfe10325476efcdab895a5a5a5aa5a5a5a5", "hex",
+      );
+      keys.set(kPrime, 0);
+      keys.set(kBar, 32);
+      assert.equal(lib.symbols.noble_mlkem1024_fo_select_verify(ptr(keys), ptr(out), 0n, 0n), 1n);
+      assert.deepEqual(Buffer.from(out.subarray(0, 32)), kPrime);
+      assert.equal(lib.symbols.noble_mlkem1024_fo_select_verify(ptr(keys), ptr(out), 1n, 0n), 0n);
+      assert.deepEqual(Buffer.from(out.subarray(0, 32)), kBar);
+    }
+
+    // 8. noble_mldsa87_verify_gate (FIPS 204 Alg. 8 accept, norm/hint boundary, 1-bit challenge tamper)
+    {
+      const ctilde = new Uint8Array(128);
+      const out = new Uint8Array(64);
+      const dv = new DataView(out.buffer);
+      for (let i = 0; i < 64; i++) { ctilde[i] = (i * 19 + 5) & 0xff; ctilde[64 + i] = ctilde[i]; }
+      // Valid at exact boundary (z_norm=524167 < 524168, hint_cnt=75 <= 75)
+      assert.equal(lib.symbols.noble_mldsa87_verify_gate(ptr(ctilde), ptr(out), 524167n, 75n), 0n);
+      assert.equal(dv.getBigUint64(0, true), 1n);
+      // Norm violation (524168) -> -55 fail-closed
+      assert.equal(lib.symbols.noble_mldsa87_verify_gate(ptr(ctilde), ptr(out), 524168n, 75n), -55n);
+      assert.equal(dv.getBigUint64(0, true), 0n);
+      // Hint-weight violation (76) -> -55 fail-closed
+      assert.equal(lib.symbols.noble_mldsa87_verify_gate(ptr(ctilde), ptr(out), 524167n, 76n), -55n);
+      assert.equal(dv.getBigUint64(0, true), 0n);
+      // 1-bit challenge tamper -> -55 fail-closed
+      ctilde[64 + 63] ^= 0x80;
+      assert.equal(lib.symbols.noble_mldsa87_verify_gate(ptr(ctilde), ptr(out), 0n, 0n), -55n);
+      assert.equal(dv.getBigUint64(0, true), 0n);
+    }
+  } finally {
+    lib.close();
+  }
+}
+
+function runZen5ProtNoneFuzz(soPath, scratchDir) {
+  const clang = findClangBin();
+  const fuzzSrc = path.join(__dirname, "zen5_prot_none_fuzz.c");
+  const fuzzBin = path.join(scratchDir, "zen5_prot_none_fuzz");
+  const cc = spawnSync(
+    clang,
+    ["-std=c99", "-O2", "-Wall", "-Wextra", "-Werror", fuzzSrc, "-ldl", "-o", fuzzBin],
+    { encoding: "utf8" },
+  );
+  assert.equal(cc.status, 0, `clang compile zen5_prot_none_fuzz.c failed:\n${cc.stderr}`);
+
+  const run = spawnSync(fuzzBin, [soPath], { encoding: "utf8" });
+  assert.equal(run.status, 0, `zen5_prot_none_fuzz failed:\n${run.stdout}\n${run.stderr}`);
+  const receipt = JSON.parse(run.stdout);
+  assert.equal(receipt.passed, true);
+  assert.ok(receipt.total_live_calls >= 5000, `expected >= 5000 live calls, got ${receipt.total_live_calls}`);
+  assert.equal(receipt.mismatches, 0);
+  assert.equal(receipt.sigsegv, 0);
+  assert.equal(receipt.callee_saved_clobbers, 0);
+  assert.equal(receipt.canary_violations, 0);
+  assert.ok(receipt.negative_controls_passed > 0);
+  assert.equal(receipt.stack_poison_pattern, "0xA5A5A5A5DEADBEEF");
+  return receipt;
+}
+
+// ---------------------------------------------------------------------------
+// CLI Entrypoint
+// ---------------------------------------------------------------------------
+const args = process.argv.slice(2);
+let stage = "all";
+let soDir = null;
+let outJson = null;
+for (let i = 0; i < args.length; i++) {
+  if (args[i] === "--stage" && args[i + 1]) stage = args[++i];
+  else if (args[i] === "--so-dir" && args[i + 1]) soDir = args[++i];
+  else if (args[i] === "--out-json" && args[i + 1]) outJson = args[++i];
+}
+
+const scratchDir = fs.mkdtempSync(path.join(os.tmpdir(), "noble-crypto-so-"));
+try {
+  const signer = new TestLmsSigner(
+    Uint8Array.from({ length: 16 }, (_, i) => (i * 11 + 3) & 0xff),
+    Uint8Array.from({ length: 32 }, (_, i) => (i * 17 + 5) & 0xff),
+  );
+  const witnessBin = findWitnessCheckBin();
+
+  if (stage === "verify-package-so") {
+    assert.ok(soDir, "--stage verify-package-so requires --so-dir <DIR>");
+    const soPath = path.join(soDir, "libnoble_crypto.so");
+    const manifestPath = path.join(soDir, "noble-crypto-manifest.json");
+    const elf = new Uint8Array(fs.readFileSync(soPath));
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+    runParserNegativeControls();
+    verifySoMatchesLeanProofs(elf, manifest);
+    for (const sym of manifest.symbols) {
+      const proved = extractLeanStaticStackBound(path.join(REPO_ROOT, sym.lean_proof), sym.lean_prog);
+      assert.ok(sym.stack_bound_bytes >= proved, `${sym.name} stack bound ${sym.stack_bound_bytes} < proved ${proved}`);
+    }
+    const verdict = await runVerifyPackageSoGate({ soPath, manifest, elf, scratchDir, witnessBin, signer });
+    const payload = JSON.stringify(verdict, null, 2) + "\n";
+    if (outJson) {
+      fs.mkdirSync(path.dirname(outJson), { recursive: true });
+      fs.writeFileSync(outJson, payload);
+    }
+    process.stdout.write(payload);
+    process.exit(0);
   }
 
-  // 4e. noble_mldsa87_ntt (FIPS 204 NTT -> INTT exact roundtrip)
-  {
-    const ctx = new Uint8Array(2048);
-    const io = new Uint8Array(4096);
-    const dv = new DataView(io.buffer);
-    const orig = new Uint32Array(256);
-    for (let i = 0; i < 256; i++) {
-      orig[i] = (i * 1009 + 42) % 8380417;
-      dv.setUint32(i * 4, orig[i], true);
-    }
-    assert.equal(lib.symbols.noble_mldsa87_ntt(ptr(ctx), ptr(io), 1n, 0n), 0n);
-    assert.equal(lib.symbols.noble_mldsa87_ntt(ptr(ctx), ptr(io), 2n, 0n), 0n);
-    for (let i = 0; i < 256; i++) {
-      assert.equal(dv.getUint32(i * 4, true), orig[i], `ML-DSA-87 NTT/INTT mismatch at ${i}`);
-    }
+  // Full 6-gate E2E run
+  runParserNegativeControls();
+  const { soPath, manifest, elf } = buildLibNobleCrypto(scratchDir);
+  assert.equal(manifest.kernel_count, 8);
+  assert.equal(manifest.unverified_rx_bytes, 0);
+  assert.equal(manifest.inter_symbol_padding_bytes, 0);
+  assert.equal(manifest.trailing_padding_bytes, 0);
+  for (const sym of manifest.symbols) {
+    const proved = extractLeanStaticStackBound(path.join(REPO_ROOT, sym.lean_proof), sym.lean_prog);
+    assert.equal(sym.stack_bound_bytes, proved, `${sym.name} stack bound mismatch`);
+    assert.ok(sym.stack_bound_bytes >= proved);
   }
+  const chachaSym = manifest.symbols.find((s) => s.name === "noble_chacha20_block");
+  assert.equal(chachaSym.stack_bound_bytes, 1032, "noble_chacha20_block stack bound must equal proved 1032 B");
+  console.log(
+    `[1/6] Built 8-kernel libnoble_crypto.so (${elf.length} B, text=${manifest.text_len_bytes} B, unverified_rx=0 B, max_stack=${manifest.max_stack_bound_bytes} B)`,
+  );
 
-  // 4f. noble_keccak_f1600 (FIPS 202 SHA3-384(""), SHA3-512(""), SHAKE256("abc", 32B))
-  {
-    const ctx = new Uint8Array(1024);
-    const io = new Uint8Array(2048);
-    assert.equal(lib.symbols.noble_keccak_f1600(ptr(ctx), ptr(io), 2n, 0n), 48n);
-    assert.equal(
-      Buffer.from(io.subarray(1024, 1024 + 48)).toString("hex"),
-      "0c63a75b845e4f7d01107d852e4c2485c51a50aaaa94fc61995e71bbee983a2ac3713831264adb47fb6bd1e058d5f004",
+  const verifyGate = await runVerifyPackageSoGate({ soPath, manifest, elf, scratchDir, witnessBin, signer });
+  console.log("[2/6] noble-witness-check verify-package-so POSITIVE PASS (0 unverified RX bytes, honest offline verdict):");
+  console.log(JSON.stringify(verifyGate.positive_verdict, null, 2));
+  console.log(
+    `[3/6] Fail-closed negative controls PASS (1-bit PF_X tamper=${verifyGate.negative_controls.one_bit_pf_x_error_code}, .dynsym IFUNC auditor=rejected, witness_check_resigned_ifunc_rejected=${verifyGate.negative_controls.dynsym_ifunc_resigned_witness_check_rejected})`,
+  );
+
+  runLiveKatSmoke(soPath);
+  console.log("[4/6] Live AMD Zen 5 dlopen KATs PASS (all 8 kernels matched RFC 8439 + FIPS 202/203/204 + FO + DSA gate)");
+
+  const fuzzReceipt = runZen5ProtNoneFuzz(soPath, scratchDir);
+  console.log(
+    `[5/6] Live AMD Zen 5 PROT_NONE + 0xA5A5A5A5DEADBEEF poisoned-stack ABI fuzz PASS (${fuzzReceipt.total_live_calls} calls, 0 mismatches, 0 SIGSEGV, 0 callee-saved clobbers, ${fuzzReceipt.negative_controls_passed} negative controls)`,
+  );
+
+  const irohBin = findIrohStoreBin();
+  const irohReceipt = await runIrohHotSwapE2E({
+    workDir: path.join(scratchDir, "iroh-e2e"),
+    witnessBin,
+    irohBin,
+    signer,
+  });
+  console.log(
+    `[6/6] Live noble-iroh-store QUIC + atomic hot-swap PASS (abi_id=${irohReceipt.abi_id}, rev1=${irohReceipt.rev1_so_blake3.slice(0, 12)} -> tamper rejected (${irohReceipt.tamper_error_code}) -> rev2=${irohReceipt.rev2_so_blake3.slice(0, 12)}, quic_candidates_seen=${irohReceipt.live_iroh_quic.quic_candidates_seen})`,
+  );
+
+  if (outJson) {
+    fs.mkdirSync(path.dirname(outJson), { recursive: true });
+    fs.writeFileSync(
+      outJson,
+      JSON.stringify({ manifest, verify_gate: verifyGate, zen5_fuzz: fuzzReceipt, iroh_hotswap: irohReceipt }, null, 2) + "\n",
     );
-    ctx.fill(0);
-    io.fill(0);
-    assert.equal(lib.symbols.noble_keccak_f1600(ptr(ctx), ptr(io), 3n, 0n), 64n);
-    assert.equal(
-      Buffer.from(io.subarray(1024, 1024 + 64)).toString("hex"),
-      "a69f73cca23a9ac5c8b567dc185a756e97c982164fe25859e0d1dcc1475c80a615b2123af1f5f94c11e3e9402c3ac558f500199d95b6d3e301758586281dcd26",
-    );
-    ctx.fill(0);
-    io.fill(0);
-    io.set(Buffer.from("abc"), 0);
-    new DataView(ctx.buffer).setBigUint64(864, 32n, true);
-    assert.equal(lib.symbols.noble_keccak_f1600(ptr(ctx), ptr(io), 4n, 3n), 32n);
-    assert.equal(
-      Buffer.from(io.subarray(1024, 1024 + 32)).toString("hex"),
-      "483366601360a8771c6863080cc4114d8db44530f8f1e1ee4f94ea37e78b5739",
-    );
   }
-  lib.close();
-  console.log("[4/5] Live AMD Zen 5 dlopen execution PASS (all 6 kernels matched RFC 8439 + FIPS 202/203/204 KATs 100%)");
-
-  // 5. Canonical noble-iroh-store ImplBundle packaging keyed by impl/<abi_id>/<artifact_blake3>
-  const docKey = `impl/${manifest.abi_id}/${manifest.so_blake3}`;
-  const witnessPayload = JSON.stringify(envelope);
-  const bundleBody = {
-    schema: "noble-iroh-impl-bundle/v1",
-    doc_key: docKey,
-    spec_id: manifest.spec_id,
-    contract_id: manifest.contract_id,
-    abi_id: manifest.abi_id,
-    artifact_blake3: manifest.so_blake3,
-    isa_required: manifest.isa_required,
-    claimed_step_bound: 0,
-    claimed_stack_bytes: manifest.max_stack_bound_bytes,
-    artifact_base64: Buffer.from(elf).toString("base64"),
-    witness_payload: witnessPayload,
-  };
-  const bundleBytes = new TextEncoder().encode(JSON.stringify(bundleBody));
-  const bundleBlake3 = blake3Hex(bundleBytes);
-  const roundTripped = JSON.parse(new TextDecoder().decode(bundleBytes));
-  const decodedElf = Buffer.from(roundTripped.artifact_base64, "base64");
-  assert.equal(blake3Hex(decodedElf), manifest.so_blake3);
-  assert.equal(roundTripped.doc_key, docKey);
-  assert.equal(blake3Hex(bundleBytes), bundleBlake3);
-  console.log(`[5/5] Iroh ImplBundle round-trip PASS (key=${docKey}, bundle_blake3=${bundleBlake3})`);
 } finally {
   fs.rmSync(scratchDir, { recursive: true, force: true });
 }

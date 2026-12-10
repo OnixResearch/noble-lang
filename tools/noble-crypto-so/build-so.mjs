@@ -2,10 +2,18 @@
 /**
  * build-so.mjs — Deterministic builder for proof-carrying libnoble_crypto.so.
  *
- * Extracts verbatim verified x86-64 machine-code bytes from Noble's Lean 4.35
- * proofs in `verification/gpu-lower/proofs/` and emits a minimal, freestanding,
+ * Extracts verbatim verified x86-64 machine-code bytes and exact Lean-proved
+ * `swStaticStackBound` bounds from Noble's Lean 4.35 proofs in
+ * `verification/gpu-lower/proofs/`, and emits a minimal, freestanding,
  * zero-DT_NEEDED, zero-PT_INTERP, zero-W+X, PT_DYNAMIC-mapped-byte-equal ELF64
  * shared library (`libnoble_crypto.so`) plus `noble-crypto-manifest.json`.
+ *
+ * All 8 exported kernels are packed contiguously inside the single PF_R|PF_X
+ * PT_LOAD segment with ZERO inter-symbol padding and ZERO trailing padding:
+ * every single executable byte is verbatim Lean-proved (0 unverified RX bytes).
+ * Includes a minimal valid 3-entry section header table (NULL, .text, .shstrtab)
+ * inside the non-executable RO page so every .dynsym entry's st_shndx=1 points
+ * to a real SHT_PROGBITS SHF_ALLOC|SHF_EXECINSTR .text section.
  *
  * Usage:
  *   bun tools/noble-crypto-so/build-so.mjs --out-dir <DIR>
@@ -13,6 +21,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -183,7 +192,9 @@ function blake3Domain(domain, parts) {
 }
 
 // ---------------------------------------------------------------------------
-// Lean 4.35 Verified Kernel Byte Extraction
+// Lean 4.35 Verified Kernel Specifications (All 8 CNSA 2.0 + RFC 8439 Kernels)
+// Exact static stack bounds are parsed directly from `swStaticStackBound <prog> [] = N := rfl`
+// in each Lean proof file — never hardcoded (closes audit-w11 P1-2).
 // ---------------------------------------------------------------------------
 export const KERNEL_SPECS = [
   {
@@ -191,58 +202,116 @@ export const KERNEL_SPECS = [
     nssaPath: "kernels/crypto/rfc8439_ct_verify.nssa",
     leanPath: "verification/gpu-lower/proofs/NobleChaCha20Poly1305E2E.lean",
     defName: "aeadCtVerifyChunks",
-    stackBoundBytes: 256,
+    progName: "aeadCtVerifyProg",
   },
   {
     symbol: "noble_chacha20_block",
     nssaPath: "kernels/crypto/chacha20_block.nssa",
     leanPath: "verification/gpu-lower/proofs/NobleRfc8439LoopByteProof.lean",
     defName: "chacha20BlockChunks",
-    stackBoundBytes: 1024,
+    progName: "chacha20BlockProg",
   },
   {
     symbol: "noble_poly1305_mac",
     nssaPath: "kernels/crypto/poly1305_mac.nssa",
     leanPath: "verification/gpu-lower/proofs/NoblePoly1305FullByteProof.lean",
     defName: "poly1305Chunks",
-    stackBoundBytes: 2048,
+    progName: "poly1305Prog",
   },
   {
     symbol: "noble_mlkem1024_ntt",
     nssaPath: "kernels/crypto/mlkem1024_ntt.nssa",
     leanPath: "verification/gpu-lower/proofs/NobleMlKem1024FullByteProof.lean",
     defName: "mlkem1024NttChunks",
-    stackBoundBytes: 4096,
+    progName: "mlkem1024NttProg",
   },
   {
     symbol: "noble_mldsa87_ntt",
     nssaPath: "kernels/crypto/ml_dsa87_ntt.nssa",
     leanPath: "verification/gpu-lower/proofs/NobleMlDsa87FullByteProof.lean",
     defName: "mlDsa87NttChunks",
-    stackBoundBytes: 4096,
+    progName: "mlDsa87NttProg",
   },
   {
     symbol: "noble_keccak_f1600",
     nssaPath: "kernels/crypto/keccak_f1600.nssa",
     leanPath: "verification/gpu-lower/proofs/NobleKeccakF1600FullByteProof.lean",
     defName: "keccakF1600Chunks",
-    stackBoundBytes: 3072,
+    progName: "keccakF1600Prog",
+  },
+  {
+    symbol: "noble_mlkem1024_fo_select_verify",
+    nssaPath: "kernels/crypto/mlkem1024_ct_select.nssa",
+    leanPath: "verification/gpu-lower/proofs/NobleMlKem1024E2E.lean",
+    defName: "mlkemCtSelectChunks",
+    progName: "mlkemCtSelectProg",
+  },
+  {
+    symbol: "noble_mldsa87_verify_gate",
+    nssaPath: "kernels/crypto/ml_dsa87_verify_gate.nssa",
+    leanPath: "verification/gpu-lower/proofs/NobleMlDsa87E2E.lean",
+    defName: "mlDsa87VerifyGateChunks",
+    progName: "mlDsa87VerifyGateProg",
   },
 ];
 
-export function extractLeanChunks(leanAbsPath, defName) {
-  const src = fs.readFileSync(leanAbsPath, "utf8");
-  const marker = `def ${defName} : List (List UInt8) :=`;
-  const start = src.indexOf(marker);
-  if (start === -1) {
-    throw new Error(`Could not find '${marker}' in ${leanAbsPath}`);
+export function stripLeanComments(src) {
+  let out = "";
+  let i = 0;
+  let blockDepth = 0;
+  while (i < src.length) {
+    if (blockDepth > 0) {
+      if (src[i] === "/" && src[i + 1] === "-") {
+        blockDepth++;
+        i += 2;
+      } else if (src[i] === "-" && src[i + 1] === "/") {
+        blockDepth--;
+        i += 2;
+      } else {
+        i++;
+      }
+      continue;
+    }
+    if (src[i] === "/" && src[i + 1] === "-") {
+      blockDepth = 1;
+      i += 2;
+      continue;
+    }
+    if (src[i] === "-" && src[i + 1] === "-") {
+      while (i < src.length && src[i] !== "\n") i++;
+      continue;
+    }
+    out += src[i++];
   }
-  const rest = src.slice(start + marker.length).trimStart();
+  if (blockDepth !== 0) {
+    throw new Error("Unterminated Lean block comment inside chunk list");
+  }
+  return out;
+}
+
+/**
+ * Strictly parse `def <defName> : List (List UInt8) := [...]` (or `([... ] ++ [...])`)
+ * from Lean source text. Strips Lean `--` and `/- ... -/` comments and validates
+ * EVERY comma-separated token strictly matches `^0x[0-9a-fA-F]{1,2}$` (rejecting
+ * 3+ hex digit literals like `0x100` or stray tokens fail-closed; closes audit-w11 P2-2).
+ */
+export function extractLeanChunksFromSource(src, defName, sourceLabel = "<memory>") {
+  const cleanSrc = stripLeanComments(src);
+  const marker = `def ${defName} : List (List UInt8) :=`;
+  const start = cleanSrc.indexOf(marker);
+  if (start === -1) {
+    throw new Error(`Could not find '${marker}' in ${sourceLabel}`);
+  }
+  if (cleanSrc.indexOf(marker, start + marker.length) !== -1) {
+    throw new Error(`Duplicate definition '${marker}' in ${sourceLabel}`);
+  }
+  const rest = cleanSrc.slice(start + marker.length).trimStart();
   const openCh = rest[0];
   const closeCh = openCh === "(" ? ")" : openCh === "[" ? "]" : null;
   if (!closeCh) {
-    throw new Error(`Malformed list for '${defName}' in ${leanAbsPath}`);
+    throw new Error(`Expected '(' or '[' list start for '${defName}' in ${sourceLabel}, got '${openCh}'`);
   }
+
   let depth = 0;
   let endIdx = -1;
   for (let i = 0; i < rest.length; i++) {
@@ -257,24 +326,92 @@ export function extractLeanChunks(leanAbsPath, defName) {
     }
   }
   if (endIdx === -1) {
-    throw new Error(`Unclosed list for '${defName}' in ${leanAbsPath}`);
+    throw new Error(`Unclosed list for '${defName}' in ${sourceLabel}`);
   }
-  const body = rest.slice(0, endIdx + 1);
-  const matches = body.match(/0x[0-9a-fA-F]{1,2}/g);
-  if (!matches || matches.length === 0) {
-    throw new Error(`Zero hex bytes extracted for '${defName}'`);
+
+  const expr = rest.slice(0, endIdx + 1).trim();
+  const segments = openCh === "("
+    ? expr.slice(1, -1).split("++").map((s) => s.trim())
+    : [expr];
+
+  const outBytes = [];
+  let chunkCount = 0;
+  for (const seg of segments) {
+    if (!seg.startsWith("[") || !seg.endsWith("]")) {
+      throw new Error(`Malformed outer list segment in '${defName}' (${sourceLabel})`);
+    }
+    const inner = seg.slice(1, -1).trim();
+    let pos = 0;
+    while (pos < inner.length) {
+      while (pos < inner.length && /[\s,]/.test(inner[pos])) pos++;
+      if (pos >= inner.length) break;
+      if (inner[pos] !== "[") {
+        throw new Error(`Expected inner chunk '[' at offset ${pos} in '${defName}' (${sourceLabel})`);
+      }
+      const close = inner.indexOf("]", pos + 1);
+      if (close === -1) {
+        throw new Error(`Unclosed inner chunk '[' at offset ${pos} in '${defName}' (${sourceLabel})`);
+      }
+      const chunkBody = inner.slice(pos + 1, close).trim();
+      if (chunkBody.includes("[")) {
+        throw new Error(`Unexpected nested '[' inside chunk ${chunkCount} of '${defName}'`);
+      }
+      if (chunkBody.length > 0) {
+        const tokens = chunkBody.split(",");
+        for (const rawTok of tokens) {
+          const tok = rawTok.trim();
+          if (!/^0x[0-9a-fA-F]{1,2}$/.test(tok)) {
+            throw new Error(
+              `Malformed UInt8 hex literal '${tok}' in '${defName}' chunk ${chunkCount} (${sourceLabel})`,
+            );
+          }
+          const val = Number.parseInt(tok, 16);
+          if (val < 0 || val > 0xff) {
+            throw new Error(`Out-of-range UInt8 literal '${tok}' in '${defName}'`);
+          }
+          outBytes.push(val);
+        }
+      }
+      chunkCount++;
+      pos = close + 1;
+    }
   }
-  const bytes = new Uint8Array(matches.length);
-  for (let i = 0; i < matches.length; i++) {
-    bytes[i] = Number.parseInt(matches[i], 16);
+
+  if (chunkCount === 0 || outBytes.length === 0) {
+    throw new Error(`Zero hex bytes extracted for '${defName}' in ${sourceLabel}`);
   }
-  return bytes;
+  return Uint8Array.from(outBytes);
+}
+
+export function extractLeanChunks(leanAbsPath, defName) {
+  const src = fs.readFileSync(leanAbsPath, "utf8");
+  return extractLeanChunksFromSource(src, defName, leanAbsPath);
+}
+
+/**
+ * Parse the exact Lean-proved `swStaticStackBound <progName> [] = N := rfl`
+ * theorem from a Lean 4.35 proof module (closes audit-w11 P1-2).
+ */
+export function extractLeanStaticStackBound(leanAbsPath, progName) {
+  const cleanSrc = stripLeanComments(fs.readFileSync(leanAbsPath, "utf8"));
+  const re = new RegExp(`swStaticStackBound\\s+${progName}\\s+\\[\\]\\s*=\\s*(\\d+)\\s*:=\\s*rfl`, "g");
+  const matches = [...cleanSrc.matchAll(re)];
+  if (matches.length !== 1) {
+    throw new Error(
+      `Expected exactly 1 'swStaticStackBound ${progName} [] = N := rfl' in ${leanAbsPath}, found ${matches.length}`,
+    );
+  }
+  const bound = Number.parseInt(matches[0][1], 10);
+  if (!Number.isSafeInteger(bound) || bound <= 0) {
+    throw new Error(`Invalid swStaticStackBound '${matches[0][1]}' for '${progName}' in ${leanAbsPath}`);
+  }
+  return bound;
 }
 
 // ---------------------------------------------------------------------------
 // Minimal, Freestanding, W^X-Clean ELF64 ET_DYN Shared Library Emitter
 // ---------------------------------------------------------------------------
-function elfHash(name) {
+export function elfHash(name) {
   let h = 0;
   for (let i = 0; i < name.length; i++) {
     h = ((h << 4) + name.charCodeAt(i)) >>> 0;
@@ -290,19 +427,35 @@ function alignUp(val, align) {
 }
 
 export function buildElf64SharedObject(kernels) {
+  if (!Array.isArray(kernels) || kernels.length === 0) {
+    throw new Error("buildElf64SharedObject requires at least 1 kernel");
+  }
+  const seenSymbols = new Set();
+  for (const k of kernels) {
+    if (!k.symbol || typeof k.symbol !== "string") {
+      throw new Error("Kernel missing valid symbol name");
+    }
+    if (seenSymbols.has(k.symbol)) {
+      throw new Error(`Duplicate exported symbol '${k.symbol}'`);
+    }
+    seenSymbols.add(k.symbol);
+    if (!(k.bytes instanceof Uint8Array) || k.bytes.length === 0) {
+      throw new Error(`Kernel '${k.symbol}' has empty machine bytes`);
+    }
+  }
+
   const PAGE_SIZE = 0x1000;
   const EHDR_SIZE = 64;
   const PHENT_SIZE = 56;
   const PHNUM = 4; // PT_LOAD(R), PT_LOAD(RX), PT_DYNAMIC, PT_GNU_STACK(RW)
+  const SHENT_SIZE = 64;
+  const SHNUM = 3; // [0] SHT_NULL, [1] .text (SHT_PROGBITS), [2] .shstrtab (SHT_STRTAB)
 
-  // Concatenate kernel machine bytes with 16-byte 0xCC (int3) alignment padding
-  // between symbols, and zero trailing padding after the last kernel.
+  // Pack all verified kernel machine bytes contiguously:
+  // 0 inter-symbol padding bytes, 0 trailing padding bytes -> 0 unverified RX bytes.
   const symbolLayout = [];
   let textCursor = 0;
   for (let i = 0; i < kernels.length; i++) {
-    if (i > 0) {
-      textCursor = alignUp(textCursor, 16);
-    }
     symbolLayout.push({
       ...kernels[i],
       textOffset: textCursor,
@@ -311,7 +464,6 @@ export function buildElf64SharedObject(kernels) {
     textCursor += kernels[i].bytes.length;
   }
   const textBytes = new Uint8Array(textCursor);
-  textBytes.fill(0xcc);
   for (const sym of symbolLayout) {
     textBytes.set(sym.bytes, sym.textOffset);
   }
@@ -333,7 +485,7 @@ export function buildElf64SharedObject(kernels) {
     sPos += p.length;
   }
 
-  // Build .dynsym (1 + N entries, 24 bytes each)
+  // Build .dynsym (1 + N entries, 24 bytes each); st_shndx=1 references valid .text section header
   const nsyms = 1 + symbolLayout.length;
   const dynsym = new Uint8Array(nsyms * 24);
   const symDv = new DataView(dynsym.buffer);
@@ -343,7 +495,7 @@ export function buildElf64SharedObject(kernels) {
     symDv.setUint32(base + 0, strOffsets[i], true);      // st_name
     symDv.setUint8(base + 4, (1 << 4) | 2);              // STB_GLOBAL | STT_FUNC
     symDv.setUint8(base + 5, 0);                         // STV_DEFAULT
-    symDv.setUint16(base + 6, 1, true);                  // st_shndx (non-zero defined)
+    symDv.setUint16(base + 6, 1, true);                  // st_shndx = 1 (.text)
     symDv.setBigUint64(base + 8, BigInt(sym.vaddr), true);
     symDv.setBigUint64(base + 16, BigInt(sym.bytes.length), true);
   }
@@ -366,6 +518,9 @@ export function buildElf64SharedObject(kernels) {
   for (let i = 0; i < nbucket; i++) hashDv.setUint32((2 + i) * 4, buckets[i], true);
   for (let i = 0; i < nchain; i++) hashDv.setUint32((2 + nbucket + i) * 4, chains[i], true);
 
+  // Build minimal .shstrtab ("\0.text\0.shstrtab\0")
+  const shstrtab = new TextEncoder().encode("\0.text\0.shstrtab\0");
+
   // Lay out RO segment (PT_LOAD[0] at offset 0, vaddr 0)
   const phdrOff = EHDR_SIZE;
   const hashOff = alignUp(phdrOff + PHNUM * PHENT_SIZE, 8);
@@ -383,7 +538,9 @@ export function buildElf64SharedObject(kernels) {
     [0n, 0n],                        // DT_NULL
   ];
   const dynamicSize = dynEntries.length * 16;
-  const roSize = dynamicOff + dynamicSize;
+  const shstrtabOff = alignUp(dynamicOff + dynamicSize, 8);
+  const shdrOff = alignUp(shstrtabOff + shstrtab.length, 8);
+  const roSize = shdrOff + SHNUM * SHENT_SIZE;
   if (roSize > PAGE_SIZE) {
     throw new Error(`RO metadata (${roSize} B) exceeded 4096 B page`);
   }
@@ -399,14 +556,14 @@ export function buildElf64SharedObject(kernels) {
   dv.setUint32(20, 1, true);          // e_version = EV_CURRENT
   dv.setBigUint64(24, 0n, true);      // e_entry = 0
   dv.setBigUint64(32, BigInt(phdrOff), true);
-  dv.setBigUint64(40, 0n, true);      // e_shoff = 0
+  dv.setBigUint64(40, BigInt(shdrOff), true);
   dv.setUint32(48, 0, true);          // e_flags
   dv.setUint16(52, EHDR_SIZE, true);  // e_ehsize
   dv.setUint16(54, PHENT_SIZE, true); // e_phentsize
   dv.setUint16(56, PHNUM, true);      // e_phnum
-  dv.setUint16(58, 0, true);          // e_shentsize
-  dv.setUint16(60, 0, true);          // e_shnum
-  dv.setUint16(62, 0, true);          // e_shstrndx
+  dv.setUint16(58, SHENT_SIZE, true); // e_shentsize
+  dv.setUint16(60, SHNUM, true);      // e_shnum = 3 (NULL, .text, .shstrtab)
+  dv.setUint16(62, 2, true);          // e_shstrndx = 2 (.shstrtab)
 
   function writePhdr(idx, pType, pFlags, pOff, pVaddr, pFilesz, pMemsz, pAlign) {
     const base = phdrOff + idx * PHENT_SIZE;
@@ -420,6 +577,20 @@ export function buildElf64SharedObject(kernels) {
     dv.setBigUint64(base + 48, BigInt(pAlign), true);
   }
 
+  function writeShdr(idx, shName, shType, shFlags, shAddr, shOff, shSize, shLink, shInfo, shAlign, shEntsize) {
+    const base = shdrOff + idx * SHENT_SIZE;
+    dv.setUint32(base + 0, shName, true);
+    dv.setUint32(base + 4, shType, true);
+    dv.setBigUint64(base + 8, BigInt(shFlags), true);
+    dv.setBigUint64(base + 16, BigInt(shAddr), true);
+    dv.setBigUint64(base + 24, BigInt(shOff), true);
+    dv.setBigUint64(base + 32, BigInt(shSize), true);
+    dv.setUint32(base + 40, shLink, true);
+    dv.setUint32(base + 44, shInfo, true);
+    dv.setBigUint64(base + 48, BigInt(shAlign), true);
+    dv.setBigUint64(base + 56, BigInt(shEntsize), true);
+  }
+
   // PT_LOAD[0]: PF_R (0x4)
   writePhdr(0, 1, 0x4, 0, 0, roSize, roSize, PAGE_SIZE);
   // PT_LOAD[1]: PF_R | PF_X (0x5) — W^X clean, 0 unverified exec bytes
@@ -428,6 +599,11 @@ export function buildElf64SharedObject(kernels) {
   writePhdr(2, 2, 0x4, dynamicOff, dynamicOff, dynamicSize, dynamicSize, 8);
   // PT_GNU_STACK: PF_R | PF_W (0x6) — non-executable stack
   writePhdr(3, 0x6474e551, 0x6, 0, 0, 0, 0, 16);
+
+  // Minimal valid section headers (closes audit-w11 P2-2: st_shndx=1 references real .text)
+  writeShdr(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);                                    // [0] SHT_NULL
+  writeShdr(1, 1, 1, 0x6, PAGE_SIZE, PAGE_SIZE, textBytes.length, 0, 0, 16, 0);  // [1] .text
+  writeShdr(2, 7, 3, 0x0, 0, shstrtabOff, shstrtab.length, 0, 0, 1, 0);          // [2] .shstrtab
 
   // Copy RO tables
   elf.set(hashBuf, hashOff);
@@ -438,6 +614,7 @@ export function buildElf64SharedObject(kernels) {
     dv.setBigInt64(base, dynEntries[i][0], true);
     dv.setBigUint64(base + 8, dynEntries[i][1], true);
   }
+  elf.set(shstrtab, shstrtabOff);
 
   // Copy verified executable bytes
   elf.set(textBytes, PAGE_SIZE);
@@ -445,15 +622,241 @@ export function buildElf64SharedObject(kernels) {
   return { elf, textBytes, symbolLayout };
 }
 
-export function buildLibNobleCrypto(outDir) {
+/**
+ * Independent ELF64 + SysV DT_HASH + .dynsym + Lean proof byte-for-byte cross-verifier.
+ * Parses the emitted ELF64 bytes directly and asserts:
+ *  - PT_DYNAMIC file bytes == PT_LOAD[0] mapped bytes (TCB Invariant #9)
+ *  - Valid .text section header referenced by st_shndx=1
+ *  - Zero STT_GNU_IFUNC (type 10) symbols in .dynsym; all defined symbols are STB_GLOBAL|STT_FUNC
+ *  - Single PF_R|PF_X PT_LOAD segment with p_filesz == p_memsz == sum(symbol sizes)
+ *  - Zero inter-symbol gap bytes, zero overlaps, zero trailing padding bytes
+ *  - Every symbol resolves via SysV DT_HASH and matches freshly extracted Lean proof bytes
+ *  - Every manifest stack_bound_bytes equals the Lean-proved swStaticStackBound
+ */
+export function verifySoMatchesLeanProofs(elf, manifest) {
+  const dv = new DataView(elf.buffer, elf.byteOffset, elf.byteLength);
+  if (elf[0] !== 0x7f || elf[1] !== 0x45 || elf[2] !== 0x4c || elf[3] !== 0x46) {
+    throw new Error("Invalid ELF64 magic");
+  }
+  const eType = dv.getUint16(16, true);
+  const eMachine = dv.getUint16(18, true);
+  const phoff = Number(dv.getBigUint64(32, true));
+  const shoff = Number(dv.getBigUint64(40, true));
+  const phentsize = dv.getUint16(54, true);
+  const phnum = dv.getUint16(56, true);
+  const shentsize = dv.getUint16(58, true);
+  const shnum = dv.getUint16(60, true);
+  if (eType !== 3 || eMachine !== 62) {
+    throw new Error(`Expected ET_DYN/EM_X86_64, got e_type=${eType} e_machine=${eMachine}`);
+  }
+  if (shoff === 0 || shentsize !== 64 || shnum < 2) {
+    throw new Error(`Expected valid minimal section header table, got shoff=${shoff} shnum=${shnum}`);
+  }
+
+  let roSeg = null;
+  let rxSeg = null;
+  let dynSeg = null;
+  let gnuStack = null;
+  for (let i = 0; i < phnum; i++) {
+    const b = phoff + i * phentsize;
+    const pType = dv.getUint32(b, true);
+    const pFlags = dv.getUint32(b + 4, true);
+    const pOff = Number(dv.getBigUint64(b + 8, true));
+    const pVaddr = Number(dv.getBigUint64(b + 16, true));
+    const pFilesz = Number(dv.getBigUint64(b + 32, true));
+    const pMemsz = Number(dv.getBigUint64(b + 40, true));
+    if (pType === 1) {
+      if ((pFlags & 0x1) !== 0) {
+        if ((pFlags & 0x2) !== 0) throw new Error("W^X violation on PF_X PT_LOAD");
+        if (rxSeg) throw new Error("Multiple PF_X PT_LOAD segments");
+        rxSeg = { pFlags, pOff, pVaddr, pFilesz, pMemsz };
+      } else {
+        roSeg = { pFlags, pOff, pVaddr, pFilesz, pMemsz };
+      }
+    } else if (pType === 2) {
+      dynSeg = { pFlags, pOff, pVaddr, pFilesz, pMemsz };
+    } else if (pType === 0x6474e551) {
+      gnuStack = { pFlags };
+    } else {
+      throw new Error(`Unexpected program header p_type=0x${pType.toString(16)}`);
+    }
+  }
+
+  if (!roSeg || !rxSeg || !dynSeg || !gnuStack) {
+    throw new Error("Missing required ELF64 program headers");
+  }
+  if ((gnuStack.pFlags & 0x1) !== 0) throw new Error("PT_GNU_STACK must be non-executable");
+  if (rxSeg.pFilesz !== rxSeg.pMemsz) throw new Error("PF_X PT_LOAD p_filesz != p_memsz");
+  if (dynSeg.pFilesz !== dynSeg.pMemsz) throw new Error("PT_DYNAMIC p_filesz != p_memsz");
+
+  // Validate section header [1] (.text) matches PF_X PT_LOAD
+  const textSh = shoff + 1 * shentsize;
+  if (
+    dv.getUint32(textSh + 4, true) !== 1 ||
+    Number(dv.getBigUint64(textSh + 8, true)) !== 0x6 ||
+    Number(dv.getBigUint64(textSh + 16, true)) !== rxSeg.pVaddr ||
+    Number(dv.getBigUint64(textSh + 32, true)) !== rxSeg.pFilesz
+  ) {
+    throw new Error("Section header [1] (.text) disagrees with PF_X PT_LOAD");
+  }
+
+  // Invariant #9: PT_DYNAMIC mapped-byte equality
+  const dynFileSlice = elf.subarray(dynSeg.pOff, dynSeg.pOff + dynSeg.pFilesz);
+  const dynMappedOff = roSeg.pOff + (dynSeg.pVaddr - roSeg.pVaddr);
+  const dynMappedSlice = elf.subarray(dynMappedOff, dynMappedOff + dynSeg.pFilesz);
+  if (Buffer.compare(dynFileSlice, dynMappedSlice) !== 0) {
+    throw new Error("PT_DYNAMIC file slice != PT_LOAD mapped slice");
+  }
+
+  // Parse .dynamic
+  const dyn = new Map();
+  for (let off = 0; off < dynSeg.pFilesz; off += 16) {
+    const tag = dv.getBigInt64(dynSeg.pOff + off, true);
+    const val = Number(dv.getBigUint64(dynSeg.pOff + off + 8, true));
+    if (tag === 0n) break;
+    dyn.set(Number(tag), val);
+  }
+  const hashOff = dyn.get(4);
+  const strtabOff = dyn.get(5);
+  const symtabOff = dyn.get(6);
+  const strsz = dyn.get(10);
+  const syment = dyn.get(11);
+  if (hashOff == null || strtabOff == null || symtabOff == null || syment !== 24) {
+    throw new Error("Missing required DT_HASH/DT_STRTAB/DT_SYMTAB/DT_SYMENT entries");
+  }
+
+  const nbucket = dv.getUint32(hashOff, true);
+  const nchain = dv.getUint32(hashOff + 4, true);
+  if (nchain !== manifest.symbols.length + 1) {
+    throw new Error(`DT_HASH nchain (${nchain}) != symbols.length + 1 (${manifest.symbols.length + 1})`);
+  }
+
+  // Audit EVERY .dynsym entry: forbid STT_GNU_IFUNC (10), require valid st_shndx and PF_X bounds
+  for (let idx = 1; idx < nchain; idx++) {
+    const sBase = symtabOff + idx * 24;
+    const stInfo = dv.getUint8(sBase + 4);
+    const stType = stInfo & 0xf;
+    const stBind = stInfo >>> 4;
+    const stShndx = dv.getUint16(sBase + 6, true);
+    const stValue = Number(dv.getBigUint64(sBase + 8, true));
+    const stSize = Number(dv.getBigUint64(sBase + 16, true));
+    if (stType === 10) {
+      throw new Error(`E_ELF_FORBIDDEN_IFUNC: .dynsym[${idx}] has forbidden STT_GNU_IFUNC type`);
+    }
+    if (stBind !== 1 || stType !== 2) {
+      throw new Error(`E_ELF_BAD_SYMBOL_TYPE: .dynsym[${idx}] expected STB_GLOBAL|STT_FUNC, got 0x${stInfo.toString(16)}`);
+    }
+    if (stShndx !== 1) {
+      throw new Error(`E_ELF_BAD_SHNDX: .dynsym[${idx}] st_shndx=${stShndx} != 1 (.text)`);
+    }
+    if (stSize === 0 || stValue < rxSeg.pVaddr || stValue + stSize > rxSeg.pVaddr + rxSeg.pFilesz) {
+      throw new Error(`E_ELF_SYMBOL_OOB: .dynsym[${idx}] [0x${stValue.toString(16)}, +${stSize}) outside PF_X`);
+    }
+  }
+
+  const readCString = (off) => {
+    let end = off;
+    while (end < strtabOff + strsz && elf[end] !== 0) end++;
+    return new TextDecoder().decode(elf.subarray(off, end));
+  };
+
+  // Resolve each symbol via SysV DT_HASH and verify byte-for-byte identity against .lean
+  let coveredEnd = rxSeg.pVaddr;
+  const sortedSyms = [...manifest.symbols].sort((a, b) => a.vaddr - b.vaddr);
+  for (const sym of sortedSyms) {
+    if (sym.vaddr !== coveredEnd) {
+      throw new Error(
+        `Non-contiguous PF_X layout before '${sym.name}': expected vaddr 0x${coveredEnd.toString(16)}, got 0x${sym.vaddr.toString(16)}`,
+      );
+    }
+    const bucketIdx = elfHash(sym.name) % nbucket;
+    let symIdx = dv.getUint32(hashOff + 8 + bucketIdx * 4, true);
+    let found = null;
+    let hops = 0;
+    while (symIdx !== 0 && hops <= nchain) {
+      const sBase = symtabOff + symIdx * 24;
+      const stName = dv.getUint32(sBase, true);
+      const name = readCString(strtabOff + stName);
+      if (name === sym.name) {
+        found = {
+          vaddr: Number(dv.getBigUint64(sBase + 8, true)),
+          size: Number(dv.getBigUint64(sBase + 16, true)),
+        };
+        break;
+      }
+      symIdx = dv.getUint32(hashOff + 8 + (nbucket + symIdx) * 4, true);
+      hops++;
+    }
+    if (!found) {
+      throw new Error(`SysV DT_HASH lookup failed for symbol '${sym.name}'`);
+    }
+    if (found.vaddr !== sym.vaddr || found.size !== sym.size_bytes) {
+      throw new Error(`Symbol '${sym.name}' .dynsym mismatch: got (${found.vaddr}, ${found.size})`);
+    }
+    const leanAbs = path.join(REPO_ROOT, sym.lean_proof);
+    const leanBytes = extractLeanChunks(leanAbs, sym.lean_def);
+    if (leanBytes.length !== found.size) {
+      throw new Error(
+        `Symbol '${sym.name}' size (${found.size}) != Lean proof '${sym.lean_def}' (${leanBytes.length})`,
+      );
+    }
+    const provedStack = extractLeanStaticStackBound(leanAbs, sym.lean_prog);
+    if (sym.stack_bound_bytes < provedStack) {
+      throw new Error(
+        `Symbol '${sym.name}' stack_bound_bytes (${sym.stack_bound_bytes}) < Lean-proved swStaticStackBound (${provedStack})`,
+      );
+    }
+    const fileOff = rxSeg.pOff + (found.vaddr - rxSeg.pVaddr);
+    const elfSymBytes = elf.subarray(fileOff, fileOff + found.size);
+    if (Buffer.compare(elfSymBytes, leanBytes) !== 0) {
+      throw new Error(`Byte mismatch between ELF '${sym.name}' and Lean '${sym.lean_proof}:${sym.lean_def}'`);
+    }
+    coveredEnd += found.size;
+  }
+
+  const rxEnd = rxSeg.pVaddr + rxSeg.pFilesz;
+  if (coveredEnd !== rxEnd) {
+    throw new Error(
+      `Unverified RX bytes detected: coveredEnd=0x${coveredEnd.toString(16)} != rxEnd=0x${rxEnd.toString(16)}`,
+    );
+  }
+  return {
+    verified_symbols: sortedSyms.length,
+    verified_rx_bytes: rxSeg.pFilesz,
+    unverified_rx_bytes: 0,
+    inter_symbol_padding_bytes: 0,
+    trailing_padding_bytes: 0,
+  };
+}
+
+function currentGitCommit() {
+  const res = spawnSync("git", ["rev-parse", "HEAD"], { cwd: REPO_ROOT, encoding: "utf8" });
+  return res.status === 0 ? res.stdout.trim() : "unknown";
+}
+
+export function buildLibNobleCrypto(outDir, options = {}) {
   fs.mkdirSync(outDir, { recursive: true });
-  const kernels = KERNEL_SPECS.map((spec) => {
+  const specs = options.symbolOrder
+    ? options.symbolOrder.map((name) => {
+        const found = KERNEL_SPECS.find((s) => s.symbol === name);
+        if (!found) throw new Error(`Unknown kernel symbol in symbolOrder: '${name}'`);
+        return found;
+      })
+    : KERNEL_SPECS;
+
+  if (specs.length !== KERNEL_SPECS.length) {
+    throw new Error(`symbolOrder must include all ${KERNEL_SPECS.length} kernels`);
+  }
+
+  const kernels = specs.map((spec) => {
     const leanAbs = path.join(REPO_ROOT, spec.leanPath);
     const nssaAbs = path.join(REPO_ROOT, spec.nssaPath);
     const bytes = extractLeanChunks(leanAbs, spec.defName);
+    const stackBoundBytes = extractLeanStaticStackBound(leanAbs, spec.progName);
     const nssaBytes = fs.readFileSync(nssaAbs);
     return {
       ...spec,
+      stackBoundBytes,
       bytes,
       artifact_blake3: blake3Hex(bytes),
       nssa_blake3: blake3Hex(nssaBytes),
@@ -464,31 +867,39 @@ export function buildLibNobleCrypto(outDir) {
   const soBlake3 = blake3Hex(elf);
   const textBlake3 = blake3Hex(textBytes);
 
+  // 4-Layer Content-Addressed Identity is canonical over sorted symbol specs so
+  // layout-reordered verified revisions share the exact same spec_id/contract_id/abi_id.
+  const canonicalSpecOrder = [...symbolLayout].sort((a, b) => a.symbol.localeCompare(b.symbol));
+  const maxStackBytes = Math.max(...symbolLayout.map((s) => s.stackBoundBytes));
   const specId = blake3Domain("noble-spec/v1", [
-    "libnoble_crypto/v1",
-    ...symbolLayout.map((s) => `${s.symbol}:${s.nssa_blake3}`),
+    "libnoble_crypto/v2",
+    ...canonicalSpecOrder.map((s) => `${s.symbol}:${s.nssa_blake3}`),
   ]);
   const contractId = blake3Domain("noble-contract/v1", [
     specId,
     "x86_64-storeworld-4arg",
     "wx_clean:true",
     "zero_dt_needed:true",
+    "zero_unverified_rx_bytes:true",
   ]);
   const abiId = blake3Domain("noble-abi/v1", [
     contractId,
     "x86_64-unknown-linux-gnu",
     "sysv_amd64",
-    `max_stack_bytes:${Math.max(...symbolLayout.map((s) => s.stackBoundBytes))}`,
+    `max_stack_bytes:${maxStackBytes}`,
   ]);
 
-  const soPath = path.join(outDir, "libnoble_crypto.so");
+  const soFilename = options.soFilename || "libnoble_crypto.so";
+  const soPath = path.join(outDir, soFilename);
   fs.writeFileSync(soPath, elf);
 
   const manifest = {
     schema: "noble-crypto-so-manifest/v1",
-    library_name: "libnoble_crypto.so",
+    library_name: soFilename,
+    git_commit: currentGitCommit(),
     verification_tier: "T1_NATIVE_BYTES",
     isa_required: "x86_64",
+    kernel_count: symbolLayout.length,
     spec_id: specId,
     contract_id: contractId,
     abi_id: abiId,
@@ -497,7 +908,10 @@ export function buildLibNobleCrypto(outDir) {
     text_vaddr: 0x1000,
     text_len_bytes: textBytes.length,
     text_blake3: textBlake3,
-    max_stack_bound_bytes: Math.max(...symbolLayout.map((s) => s.stackBoundBytes)),
+    unverified_rx_bytes: 0,
+    inter_symbol_padding_bytes: 0,
+    trailing_padding_bytes: 0,
+    max_stack_bound_bytes: maxStackBytes,
     elf_security: {
       elf_type: "ET_DYN",
       wx_clean: true,
@@ -508,6 +922,8 @@ export function buildLibNobleCrypto(outDir) {
       pt_tls_present: false,
       pt_gnu_stack_nx: true,
       pt_dynamic_mapped_equal: true,
+      section_headers_present: true,
+      ifunc_count: 0,
     },
     symbols: symbolLayout.map((s) => ({
       name: s.symbol,
@@ -518,11 +934,16 @@ export function buildLibNobleCrypto(outDir) {
       nssa_blake3: s.nssa_blake3,
       lean_proof: s.leanPath,
       lean_def: s.defName,
+      lean_prog: s.progName,
       stack_bound_bytes: s.stackBoundBytes,
     })),
   };
 
-  const manifestPath = path.join(outDir, "noble-crypto-manifest.json");
+  // Self-verify byte-for-byte identity & exact stack bounds against .lean proofs
+  verifySoMatchesLeanProofs(elf, manifest);
+
+  const manifestFilename = options.manifestFilename || "noble-crypto-manifest.json";
+  const manifestPath = path.join(outDir, manifestFilename);
   fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + "\n");
 
   return { soPath, manifestPath, manifest, elf, textBytes };
@@ -544,10 +965,21 @@ if (import.meta.main) {
   console.log(JSON.stringify({
     so_path: soPath,
     manifest_path: manifestPath,
+    git_commit: manifest.git_commit,
+    kernel_count: manifest.kernel_count,
     abi_id: manifest.abi_id,
     so_blake3: manifest.so_blake3,
     so_size_bytes: manifest.so_size_bytes,
     text_len_bytes: manifest.text_len_bytes,
-    symbols: manifest.symbols.map((s) => ({ name: s.name, size_bytes: s.size_bytes, vaddr: `0x${s.vaddr.toString(16)}` })),
+    unverified_rx_bytes: manifest.unverified_rx_bytes,
+    inter_symbol_padding_bytes: manifest.inter_symbol_padding_bytes,
+    trailing_padding_bytes: manifest.trailing_padding_bytes,
+    max_stack_bound_bytes: manifest.max_stack_bound_bytes,
+    symbols: manifest.symbols.map((s) => ({
+      name: s.name,
+      size_bytes: s.size_bytes,
+      vaddr: `0x${s.vaddr.toString(16)}`,
+      stack_bound_bytes: s.stack_bound_bytes,
+    })),
   }, null, 2));
 }

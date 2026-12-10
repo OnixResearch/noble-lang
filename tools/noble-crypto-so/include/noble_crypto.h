@@ -1,19 +1,39 @@
 /*
  * noble_crypto.h — Drop-In Proof-Carrying C99 ABI for libnoble_crypto.so
  *
- * Exports 6 formally verified x86-64 System V AMD64 cryptographic kernels
+ * Exports 8 formally verified x86-64 System V AMD64 cryptographic kernels
  * extracted verbatim from Noble's Lean 4.35 triple-kernel proofs:
- *   - noble_rfc8439_ct_verify  (RFC 8439 constant-time 128-bit tag verify)
- *   - noble_chacha20_block     (RFC 8439 §2.3.2 ChaCha20 block & §2.4.2 XOR)
- *   - noble_poly1305_mac       (RFC 8439 §2.5 Poly1305 130-bit MAC & CT verify)
- *   - noble_mlkem1024_ntt      (NIST FIPS 203 ML-KEM-1024 NTT / INTT / MultiplyNTTs)
- *   - noble_mldsa87_ntt        (NIST FIPS 204 ML-DSA-87 NTT / INTT / MultiplyNTT)
- *   - noble_keccak_f1600       (NIST FIPS 202 Keccak-f[1600] / SHA3-384 / SHA3-512 / SHAKE256)
+ *   - noble_rfc8439_ct_verify          (RFC 8439 constant-time 128-bit tag verify & wipe)
+ *   - noble_chacha20_block             (RFC 8439 §2.3.2 ChaCha20 block & §2.4.2 XOR)
+ *   - noble_poly1305_mac               (RFC 8439 §2.5 Poly1305 130-bit MAC & CT verify)
+ *   - noble_mlkem1024_ntt              (NIST FIPS 203 ML-KEM-1024 NTT / INTT / MultiplyNTTs / Reduce)
+ *   - noble_mldsa87_ntt                (NIST FIPS 204 ML-DSA-87 NTT / INTT / MultiplyNTT / Reduce)
+ *   - noble_keccak_f1600               (NIST FIPS 202 Keccak-f[1600] / SHA3-384 / SHA3-512 / SHAKE256)
+ *   - noble_mlkem1024_fo_select_verify (NIST FIPS 203 Alg. 18 ML-KEM-1024 CT FO implicit-reject select)
+ *   - noble_mldsa87_verify_gate        (NIST FIPS 204 Alg. 8 ML-DSA-87 CT norm/hint/c_tilde verify gate)
  *
  * Verification Tier: T1_NATIVE_BYTES (x86_64 System V AMD64, StoreWorld ABI)
  * ELF64 Security:    ET_DYN, zero DT_NEEDED, zero PT_INTERP, zero PT_TLS,
- *                    non-executable PT_GNU_STACK, W^X clean, PT_DYNAMIC
- *                    mapped-byte equal, zero unverified executable bytes.
+ *                    zero STT_GNU_IFUNC, non-executable PT_GNU_STACK, W^X clean,
+ *                    PT_DYNAMIC mapped-byte equal, valid .text section header,
+ *                    zero unverified executable bytes, zero padding.
+ *
+ * Global Caller Preconditions (Required by Lean 4.35 `SWEntryPreSat` & `StackMemDisjoint`):
+ *   1. Non-NULL Writable Buffers: Every pointer argument MUST be non-NULL and point to
+ *      caller-owned writable memory of at least the kernel's `NOBLE_*_BYTES` span.
+ *   2. Disjointness / `restrict`: Unless explicitly documented as aliasing-safe
+ *      (`noble_mlkem1024_fo_select_verify`), pointer arguments (`ctx` / `io`, `tags` / `out`,
+ *      `ctilde` / `out`) MUST be pairwise disjoint (`restrict` in C99) and MUST NOT
+ *      overlap the active call stack `[rsp - stack_bound, rsp]`.
+ *   3. Alignment: Buffers require only 1-byte alignment (x86-64 unaligned loads/stores
+ *      are formally modeled at byte granularity); 8-byte alignment is recommended for
+ *      performance. Call-site `%rsp` MUST follow System V AMD64 ABI (`rsp % 16 == 0`
+ *      before `call`, so callee enters with `rsp % 16 == 8`).
+ *   4. Stack Headroom: Caller MUST provide at least `NOBLE_*_STACK_BOUND_BYTES` bytes
+ *      of contiguous writable stack space below `%rsp` (exact Lean-proved
+ *      `swStaticStackBound` values, including saved `rbx` + local frame).
+ *   5. Callee-Saved Preservation: Every kernel preserves `rbx, rbp, r12, r13, r14, r15`
+ *      and restores `%rsp` identically upon return.
  */
 
 #ifndef NOBLE_CRYPTO_H
@@ -22,106 +42,236 @@
 #include <stdint.h>
 
 #ifdef __cplusplus
+#define NOBLE_RESTRICT
 extern "C" {
+#else
+#define NOBLE_RESTRICT restrict
 #endif
 
-/* Required caller-allocated buffer sizes (bytes) per kernel. */
-#define NOBLE_RFC8439_CT_VERIFY_TAGS_BYTES  64u
-#define NOBLE_RFC8439_CT_VERIFY_OUT_BYTES   64u
+/* Exact Lean-proved static stack bounds (`swStaticStackBound`, bytes). */
+#define NOBLE_RFC8439_CT_VERIFY_STACK_BOUND_BYTES    136u
+#define NOBLE_CHACHA20_STACK_BOUND_BYTES             1032u
+#define NOBLE_POLY1305_STACK_BOUND_BYTES             1624u
+#define NOBLE_MLKEM1024_NTT_STACK_BOUND_BYTES        1864u
+#define NOBLE_MLDSA87_NTT_STACK_BOUND_BYTES          1688u
+#define NOBLE_KECCAK_F1600_STACK_BOUND_BYTES         2456u
+#define NOBLE_MLKEM1024_FO_STACK_BOUND_BYTES         280u
+#define NOBLE_MLDSA87_VERIFY_GATE_STACK_BOUND_BYTES  520u
+#define NOBLE_CRYPTO_MAX_STACK_BOUND_BYTES           2456u
 
-#define NOBLE_CHACHA20_CTX_BYTES            256u
-#define NOBLE_CHACHA20_IO_BYTES             2048u
-#define NOBLE_CHACHA20_OP_BLOCK             1
-#define NOBLE_CHACHA20_OP_XOR               2
+/* Required caller-allocated buffer sizes (bytes) & operation codes per kernel. */
+#define NOBLE_RFC8439_CT_VERIFY_TAGS_BYTES           64u
+#define NOBLE_RFC8439_CT_VERIFY_OUT_BYTES            64u
 
-#define NOBLE_POLY1305_CTX_BYTES            128u
-#define NOBLE_POLY1305_IO_BYTES             1024u
-#define NOBLE_POLY1305_OP_MAC               1
-#define NOBLE_POLY1305_OP_VERIFY            2
+#define NOBLE_CHACHA20_CTX_BYTES                     256u
+#define NOBLE_CHACHA20_IO_BYTES                      2048u
+#define NOBLE_CHACHA20_OP_BLOCK                      1
+#define NOBLE_CHACHA20_OP_XOR                        2
 
-#define NOBLE_MLKEM1024_NTT_CTX_BYTES       1024u
-#define NOBLE_MLKEM1024_NTT_IO_BYTES        2048u
-#define NOBLE_MLKEM1024_OP_NTT              1
-#define NOBLE_MLKEM1024_OP_INTT             2
-#define NOBLE_MLKEM1024_OP_MULTIPLY_NTTS    3
-#define NOBLE_MLKEM1024_OP_MONT_REDUCE      4
+#define NOBLE_POLY1305_CTX_BYTES                     128u
+#define NOBLE_POLY1305_IO_BYTES                      1024u
+#define NOBLE_POLY1305_OP_MAC                        1
+#define NOBLE_POLY1305_OP_VERIFY                     2
 
-#define NOBLE_MLDSA87_NTT_CTX_BYTES         2048u
-#define NOBLE_MLDSA87_NTT_IO_BYTES          4096u
-#define NOBLE_MLDSA87_OP_NTT                1
-#define NOBLE_MLDSA87_OP_INTT               2
-#define NOBLE_MLDSA87_OP_MULTIPLY_NTT       3
+#define NOBLE_MLKEM1024_NTT_CTX_BYTES                1024u
+#define NOBLE_MLKEM1024_NTT_IO_BYTES                 2048u
+#define NOBLE_MLKEM1024_OP_NTT                       1
+#define NOBLE_MLKEM1024_OP_INTT                      2
+#define NOBLE_MLKEM1024_OP_MULTIPLY_NTTS             3
+#define NOBLE_MLKEM1024_OP_MONT_REDUCE               4
+#define NOBLE_MLKEM1024_OP_BARRETT_REDUCE            5
 
-#define NOBLE_KECCAK_F1600_CTX_BYTES        1024u
-#define NOBLE_KECCAK_F1600_IO_BYTES         2048u
-#define NOBLE_KECCAK_OP_PERMUTE             1
-#define NOBLE_KECCAK_OP_SHA3_384            2
-#define NOBLE_KECCAK_OP_SHA3_512            3
-#define NOBLE_KECCAK_OP_SHAKE256            4
+#define NOBLE_MLDSA87_NTT_CTX_BYTES                  2048u
+#define NOBLE_MLDSA87_NTT_IO_BYTES                   4096u
+#define NOBLE_MLDSA87_OP_NTT                         1
+#define NOBLE_MLDSA87_OP_INTT                        2
+#define NOBLE_MLDSA87_OP_MULTIPLY_NTT                3
+#define NOBLE_MLDSA87_OP_MONT_REDUCE                 4
+#define NOBLE_MLDSA87_OP_BARRETT_REDUCE              5
+
+#define NOBLE_KECCAK_F1600_CTX_BYTES                 1024u
+#define NOBLE_KECCAK_F1600_IO_BYTES                  2048u
+#define NOBLE_KECCAK_OP_PERMUTE                      1
+#define NOBLE_KECCAK_OP_SHA3_384                     2
+#define NOBLE_KECCAK_OP_SHA3_512                     3
+#define NOBLE_KECCAK_OP_SHAKE256                     4
+
+#define NOBLE_MLKEM1024_FO_KEYS_BYTES                128u
+#define NOBLE_MLKEM1024_FO_OUT_BYTES                 64u
+
+#define NOBLE_MLDSA87_VERIFY_GATE_CTILDE_BYTES       128u
+#define NOBLE_MLDSA87_VERIFY_GATE_OUT_BYTES          64u
+#define NOBLE_MLDSA87_Z_NORM_BOUND                   524168u
+#define NOBLE_MLDSA87_HINT_WEIGHT_MAX                75u
 
 /* Common return status codes. */
-#define NOBLE_CRYPTO_OK                     0
-#define NOBLE_CRYPTO_ERR_BAD_LEN           (-1)
-#define NOBLE_CRYPTO_ERR_TAG_MISMATCH      (-33)
-#define NOBLE_CRYPTO_ERR_UNKNOWN_OP        (-44)
+#define NOBLE_CRYPTO_OK                              0
+#define NOBLE_CRYPTO_ERR_BAD_LEN                    (-1)
+#define NOBLE_CRYPTO_ERR_TAG_MISMATCH               (-33)
+#define NOBLE_CRYPTO_ERR_UNKNOWN_OP                 (-44)
+#define NOBLE_CRYPTO_ERR_DSA_REJECT                 (-55)
 
 /*
  * RFC 8439 constant-time 128-bit Poly1305 tag verification & fail-closed gate.
- *   tags[0..16)  : computed 128-bit tag
- *   tags[16..32) : expected 128-bit tag
- *   out[0..16)   : plaintext block (preserved on match, zeroed on mismatch)
+ *   tags : non-NULL, writable 64 B, disjoint from `out`
+ *     [0..16)  computed 128-bit tag
+ *     [16..32) expected 128-bit tag
+ *   out  : non-NULL, writable 64 B, disjoint from `tags`
+ *     [0..16)  plaintext block (preserved on match, zeroed on mismatch)
+ *   Stack bound: NOBLE_RFC8439_CT_VERIFY_STACK_BOUND_BYTES (136 B).
  * Returns 0 on match, -33 on mismatch.
  */
-int64_t noble_rfc8439_ct_verify(uint8_t *tags, uint8_t *out, int64_t op, int64_t arg);
+int64_t noble_rfc8439_ct_verify(
+    uint8_t * NOBLE_RESTRICT tags,
+    uint8_t * NOBLE_RESTRICT out,
+    int64_t op,
+    int64_t arg);
 
 /*
  * RFC 8439 §2.3.2 ChaCha20 block function & §2.4.2 keystream XOR.
- *   ctx[0..32)  : 256-bit key (8 x u32 LE)
- *   ctx[32..44) : 96-bit nonce (3 x u32 LE)
- *   ctx[44..48) : u32 LE initial block counter
- *   op=1 (BLOCK): writes 64-byte keystream block to io[0..64), returns 64.
- *   op=2 (XOR)  : XORs io[0..len) -> io[1024..1024+len), len <= 1024, returns len.
+ *   ctx : non-NULL, writable 256 B, disjoint from `io`
+ *     [0..32)  256-bit key (8 x u32 LE)
+ *     [32..44) 96-bit nonce (3 x u32 LE)
+ *     [44..48) u32 LE initial block counter
+ *   io  : non-NULL, writable 2048 B, disjoint from `ctx`
+ *   op  :
+ *     1 (NOBLE_CHACHA20_OP_BLOCK): writes 64-byte keystream block to io[0..64), returns 64.
+ *     2 (NOBLE_CHACHA20_OP_XOR)  : XORs io[0..len) -> io[1024..1024+len), len <= 1024,
+ *                                  returns len (or -1 on len > 1024).
+ *     other                      : returns -44.
+ *   Stack bound: NOBLE_CHACHA20_STACK_BOUND_BYTES (1032 B).
  */
-int64_t noble_chacha20_block(uint8_t *ctx, uint8_t *io, int64_t op, int64_t len);
+int64_t noble_chacha20_block(
+    uint8_t * NOBLE_RESTRICT ctx,
+    uint8_t * NOBLE_RESTRICT io,
+    int64_t op,
+    int64_t len);
 
 /*
  * RFC 8439 §2.5 Poly1305 130-bit MAC & constant-time verify.
- *   ctx[0..32)  : 256-bit one-time key (r[0..16), s[16..32))
- *   ctx[32..48) : output tag (op=1) or expected tag (op=2)
- *   io[0..len)  : message bytes (len <= 1024)
- *   op=1 (MAC)   : writes 16-byte tag to ctx[32..48), returns 16.
- *   op=2 (VERIFY): returns 0 on match, -33 on mismatch.
+ *   ctx : non-NULL, writable 128 B, disjoint from `io`
+ *     [0..32)  256-bit one-time key (r[0..16), s[16..32))
+ *     [32..48) output tag (op=1) or expected tag (op=2)
+ *   io  : non-NULL, writable 1024 B, disjoint from `ctx`
+ *     [0..len) message bytes (len <= 1024)
+ *   op  :
+ *     1 (NOBLE_POLY1305_OP_MAC)   : writes 16-byte tag to ctx[32..48), returns 16.
+ *     2 (NOBLE_POLY1305_OP_VERIFY): returns 0 on match, -33 on mismatch.
+ *     other                       : returns -44 (-1 if len > 1024).
+ *   Stack bound: NOBLE_POLY1305_STACK_BOUND_BYTES (1624 B).
  */
-int64_t noble_poly1305_mac(uint8_t *ctx, uint8_t *io, int64_t op, int64_t len);
+int64_t noble_poly1305_mac(
+    uint8_t * NOBLE_RESTRICT ctx,
+    uint8_t * NOBLE_RESTRICT io,
+    int64_t op,
+    int64_t len);
 
 /*
- * NIST FIPS 203 ML-KEM-1024 NTT / INTT / MultiplyNTTs (q = 3329, n = 256).
- *   ctx : 1024 B scratch
- *   io[0..512)     : poly f (256 x u16 LE in [0, 3329))
- *   io[512..1024)  : poly g (for op=3)
- *   io[1024..1536) : poly out (for op=3)
+ * NIST FIPS 203 ML-KEM-1024 NTT / INTT / MultiplyNTTs / Reduction (q = 3329, n = 256).
+ *   ctx : non-NULL, writable 1024 B scratch, disjoint from `io`
+ *   io  : non-NULL, writable 2048 B, disjoint from `ctx`
+ *     [0..512)     poly f   (256 x u16 LE in [0, 3329))
+ *     [512..1024)  poly g   (256 x u16 LE in [0, 3329), for op=3)
+ *     [1024..1536) poly out (256 x u16 LE, for op=3)
+ *   op  :
+ *     1 (NOBLE_MLKEM1024_OP_NTT)           : forward NTT in-place on io[0..512), returns 0.
+ *     2 (NOBLE_MLKEM1024_OP_INTT)          : inverse NTT in-place on io[0..512), returns 0.
+ *     3 (NOBLE_MLKEM1024_OP_MULTIPLY_NTTS) : BaseCaseMultiply f x g -> out, returns 0.
+ *     4 (NOBLE_MLKEM1024_OP_MONT_REDUCE)   : arg * 2^{-16} mod 3329 (0 <= arg < 3329*65536).
+ *     5 (NOBLE_MLKEM1024_OP_BARRETT_REDUCE): arg mod 3329 (0 <= arg < 2^28).
+ *     other                                : returns -44.
+ *   Stack bound: NOBLE_MLKEM1024_NTT_STACK_BOUND_BYTES (1864 B).
  */
-int64_t noble_mlkem1024_ntt(uint8_t *ctx, uint8_t *io, int64_t op, int64_t arg);
+int64_t noble_mlkem1024_ntt(
+    uint8_t * NOBLE_RESTRICT ctx,
+    uint8_t * NOBLE_RESTRICT io,
+    int64_t op,
+    int64_t arg);
 
 /*
- * NIST FIPS 204 ML-DSA-87 NTT / INTT / Pointwise Multiply (q = 8380417, n = 256).
- *   ctx : 2048 B scratch
- *   io[0..1024)    : poly f (256 x u32 LE in [0, 8380417))
- *   io[1024..2048) : poly g (for op=3)
- *   io[2048..3072) : poly out (for op=3)
+ * NIST FIPS 204 ML-DSA-87 NTT / INTT / Pointwise Multiply / Reduction (q = 8380417, n = 256).
+ *   ctx : non-NULL, writable 2048 B scratch, disjoint from `io`
+ *   io  : non-NULL, writable 4096 B, disjoint from `ctx`
+ *     [0..1024)    poly f   (256 x u32 LE in [0, 8380417))
+ *     [1024..2048) poly g   (256 x u32 LE in [0, 8380417), for op=3)
+ *     [2048..3072) poly out (256 x u32 LE, for op=3)
+ *   op  :
+ *     1 (NOBLE_MLDSA87_OP_NTT)           : forward NTT in-place on io[0..1024), returns 0.
+ *     2 (NOBLE_MLDSA87_OP_INTT)          : inverse NTT in-place on io[0..1024), returns 0.
+ *     3 (NOBLE_MLDSA87_OP_MULTIPLY_NTT)  : pointwise (f[i]*g[i]) mod q -> out, returns 0.
+ *     4 (NOBLE_MLDSA87_OP_MONT_REDUCE)   : arg * 2^{-32} mod 8380417 (0 <= arg < q*2^32).
+ *     5 (NOBLE_MLDSA87_OP_BARRETT_REDUCE): arg mod 8380417 (0 <= arg < 2^32).
+ *     other                              : returns -44.
+ *   Stack bound: NOBLE_MLDSA87_NTT_STACK_BOUND_BYTES (1688 B).
  */
-int64_t noble_mldsa87_ntt(uint8_t *ctx, uint8_t *io, int64_t op, int64_t arg);
+int64_t noble_mldsa87_ntt(
+    uint8_t * NOBLE_RESTRICT ctx,
+    uint8_t * NOBLE_RESTRICT io,
+    int64_t op,
+    int64_t arg);
 
 /*
  * NIST FIPS 202 Keccak-f[1600] 24-round permutation + SHA3-384 / SHA3-512 / SHAKE256.
- *   ctx : 1024 B state + scratch (ctx[864..872) = u64 LE XOF length for op=4)
- *   io[0..1024)    : input message (or 200-byte raw state for op=1)
- *   io[1024..1536) : output digest / XOF bytes (or 200-byte permuted state for op=1)
+ *   ctx : non-NULL, writable 1024 B state + scratch, disjoint from `io`
+ *     [864..872) u64 LE requested XOF output length for op=4 (0 -> default 32, max 512)
+ *   io  : non-NULL, writable 2048 B, disjoint from `ctx`
+ *     [0..1024)    input message bytes (or 200-byte raw state for op=1)
+ *     [1024..1536) output digest / XOF bytes (or 200-byte permuted state for op=1)
+ *   op  :
+ *     1 (NOBLE_KECCAK_OP_PERMUTE) : raw Keccak-f[1600] permutation, returns 200.
+ *     2 (NOBLE_KECCAK_OP_SHA3_384): SHA3-384 (len <= 1024), returns 48 (or -1).
+ *     3 (NOBLE_KECCAK_OP_SHA3_512): SHA3-512 (len <= 1024), returns 64 (or -1).
+ *     4 (NOBLE_KECCAK_OP_SHAKE256): SHAKE256 (len <= 1024, out <= 512), returns out_len (or -1).
+ *     other                       : returns -44.
+ *   Stack bound: NOBLE_KECCAK_F1600_STACK_BOUND_BYTES (2456 B).
  */
-int64_t noble_keccak_f1600(uint8_t *ctx, uint8_t *io, int64_t op, int64_t len);
+int64_t noble_keccak_f1600(
+    uint8_t * NOBLE_RESTRICT ctx,
+    uint8_t * NOBLE_RESTRICT io,
+    int64_t op,
+    int64_t len);
+
+/*
+ * NIST FIPS 203 Algorithm 18 ML-KEM-1024 constant-time Fujisaki-Okamoto (FO)
+ * implicit-rejection shared-secret selector (EXPLICITLY aliasing-safe: all 8 input
+ * u64 words are loaded before any store to `out`, so `out` may overlap `keys`).
+ *   keys : non-NULL, writable 128 B
+ *     [0..32)  K'    (real 32-byte decapsulated shared secret, 4 x u64 LE)
+ *     [32..64) K_bar (implicit-rejection key J(z || c), 4 x u64 LE)
+ *   out  : non-NULL, writable 64 B
+ *     [0..32)  selected 32-byte shared secret K (4 x u64 LE)
+ *   ct_eq: 0 iff re-encrypted ciphertext equals input ciphertext; non-zero on mismatch
+ *   Stack bound: NOBLE_MLKEM1024_FO_STACK_BOUND_BYTES (280 B).
+ * Returns 1 when ct_eq == 0 (K' selected), 0 when ct_eq != 0 (K_bar selected).
+ */
+int64_t noble_mlkem1024_fo_select_verify(
+    uint8_t *keys,
+    uint8_t *out,
+    int64_t ct_eq,
+    int64_t arg);
+
+/*
+ * NIST FIPS 204 Algorithm 8 ML-DSA-87 constant-time final verification gate.
+ *   ctilde : non-NULL, writable 128 B, disjoint from `out`
+ *     [0..64)   candidate 64-byte commitment challenge hash c_tilde  (8 x u64 LE)
+ *     [64..128) recomputed 64-byte commitment challenge hash c_tilde' (8 x u64 LE)
+ *   out    : non-NULL, writable 64 B, disjoint from `ctilde`
+ *     [0..8)    branchless acceptance flag (1 on valid signature, 0 on rejection)
+ *   z_norm   : unsigned ||z||_inf (valid iff < 524168 = gamma1 - beta)
+ *   hint_cnt : unsigned hint weight (valid iff <= 75 = omega)
+ *   Stack bound: NOBLE_MLDSA87_VERIFY_GATE_STACK_BOUND_BYTES (520 B).
+ * Returns 0 iff z_norm < 524168 && hint_cnt <= 75 && c_tilde == c_tilde', else -55 fail-closed.
+ */
+int64_t noble_mldsa87_verify_gate(
+    uint8_t * NOBLE_RESTRICT ctilde,
+    uint8_t * NOBLE_RESTRICT out,
+    int64_t z_norm,
+    int64_t hint_cnt);
 
 #ifdef __cplusplus
 }
 #endif
+
+#undef NOBLE_RESTRICT
 
 #endif /* NOBLE_CRYPTO_H */
