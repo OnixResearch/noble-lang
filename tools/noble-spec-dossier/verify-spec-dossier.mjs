@@ -704,7 +704,14 @@ function main() {
     abi_id: abiX86.abi_id,
     spec_id: specLayer.spec_id,
     target: 'x86_64-linux-sysv',
-    precondition_strength: 1,
+    preconditions: {
+      min_buffer_bytes: { frame: 14, table: 256 },
+      max_input_bytes: 1024,
+      required_alignment_bytes: 64,
+      required_isa: ['x86_64', 'avx2'],
+      disjoint_buffers: true,
+      custom_predicates: ['table_cap_eq_8'],
+    },
     capabilities: ['mem.region.ro', 'mem.region.rw', 'diag.trace'],
     max_stack_bytes: 128,
     allowed_clobbers: ['rax', 'rcx', 'rdx', 'rsi', 'rdi'],
@@ -716,7 +723,14 @@ function main() {
     abi_id: blake3Domain('noble-abi/v1', 'tighter-candidate-abi'),
     spec_id: specLayer.spec_id,
     target: 'x86_64-linux-sysv',
-    precondition_strength: 0, // weaker pre
+    preconditions: {
+      min_buffer_bytes: { frame: 14, table: 256 },
+      max_input_bytes: 4096, // accepts larger inputs (weaker pre)
+      required_alignment_bytes: 1, // weaker alignment 64 -> 1
+      required_isa: ['x86_64'], // subset ISA
+      disjoint_buffers: false, // accepts aliased buffers too
+      custom_predicates: ['table_cap_eq_8'],
+    },
     capabilities: ['mem.region.ro', 'mem.region.rw'], // subset effects
     max_stack_bytes: 64, // tighter stack
     allowed_clobbers: ['rax', 'rcx'], // subset clobbers
@@ -726,20 +740,25 @@ function main() {
   const subPass = checkSubsumption(cNewBetter, cOld);
   assert(subPass.ok && subPass.subsumes && subPass.subsumption_blake3.length === 64, 'Valid directional subsumption must pass');
 
-  // 6 Fail-Closed Subsumption Rejection Cases
+  // 8 Fail-Closed Subsumption Rejection Cases (6 contract/grade + 2 M1 precondition lattice attacks)
   const failCases = [
-    { name: 'stack_exceeded', cand: { ...cNewBetter, max_stack_bytes: 256 } },
-    { name: 'extra_capability', cand: { ...cNewBetter, capabilities: ['mem.region.ro', 'mem.region.rw', 'net.raw_tx'] } },
-    { name: 'extra_clobber', cand: { ...cNewBetter, allowed_clobbers: ['rax', 'rbx'] } },
-    { name: 'narrower_oom_capacity', cand: { ...cNewBetter, oom_success_region: { ...cNewBetter.oom_success_region, min_guaranteed_capacity: 4 } } },
-    { name: 'approx_replacing_exact', cand: { ...cNewBetter, sparse_grades: { max_steps: 1024, float_mode: 'approx' } }, base: { ...cOld, sparse_grades: { max_steps: 2048, float_mode: 'exact' } } },
-    { name: 'ooo_exact_cycles_claimed', cand: { ...cNewBetter, sparse_grades: { max_steps: 1024, exact_cycles_wcet: 500, float_mode: 'exact' } } },
+    { name: 'stack_exceeded', cand: { ...cNewBetter, max_stack_bytes: 256 }, expectedCode: 'E_SUBSUMPTION_VIOLATED' },
+    { name: 'extra_capability', cand: { ...cNewBetter, capabilities: ['mem.region.ro', 'mem.region.rw', 'net.raw_tx'] }, expectedCode: 'E_SUBSUMPTION_VIOLATED' },
+    { name: 'extra_clobber', cand: { ...cNewBetter, allowed_clobbers: ['rax', 'rbx'] }, expectedCode: 'E_SUBSUMPTION_VIOLATED' },
+    { name: 'narrower_oom_capacity', cand: { ...cNewBetter, oom_success_region: { ...cNewBetter.oom_success_region, min_guaranteed_capacity: 4 } }, expectedCode: 'E_SUBSUMPTION_VIOLATED' },
+    { name: 'approx_replacing_exact', cand: { ...cNewBetter, sparse_grades: { max_steps: 1024, float_mode: 'approx' } }, base: { ...cOld, sparse_grades: { max_steps: 2048, float_mode: 'exact' } }, expectedCode: 'E_SUBSUMPTION_VIOLATED' },
+    { name: 'ooo_exact_cycles_claimed', cand: { ...cNewBetter, sparse_grades: { max_steps: 1024, exact_cycles_wcet: 500, float_mode: 'exact' } }, expectedCode: 'E_SUBSUMPTION_VIOLATED' },
+    { name: 'stronger_alignment_64_vs_1', cand: { ...cNewBetter, preconditions: { ...cNewBetter.preconditions, required_alignment_bytes: 64 } }, base: { ...cOld, preconditions: { ...cOld.preconditions, required_alignment_bytes: 1 } }, expectedCode: 'E_SUBSUMPTION_STRONGER_PRECONDITION' },
+    { name: 'missing_candidate_preconditions', cand: { ...cNewBetter, preconditions: undefined }, expectedCode: 'E_SUBSUMPTION_MISSING_PRECONDITION' },
   ];
   for (const fc of failCases) {
     const r = checkSubsumption(fc.cand, fc.base || cOld);
-    assert(!r.ok && !r.subsumes && r.diagnostic.code === 'E_SUBSUMPTION_VIOLATED', `Subsumption fail case "${fc.name}" was not rejected!`);
+    assert(
+      !r.ok && !r.subsumes && r.diagnostic.code === fc.expectedCode,
+      `Subsumption fail case "${fc.name}" expected ${fc.expectedCode}, got ${r.diagnostic?.code}`,
+    );
   }
-  record('3. Directional Subsumption Pass Edge & 6 Fail-Closed Rejections', {
+  record('3. Directional Subsumption Pass Edge & 8 Fail-Closed Rejections (incl. M1 Lattice)', {
     subsumption_blake3: subPass.subsumption_blake3,
     checked_dimensions: subPass.checked_dimensions.length,
     fail_closed_rejections: failCases.length,

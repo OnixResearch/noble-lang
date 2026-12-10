@@ -42,9 +42,11 @@ export const REDTEAM_ATTACK_CLASSES = Object.freeze([
 ]);
 
 const DOMAIN_SPEC = 'noble-spec/v1';
+const DOMAIN_SPEC_V2 = 'noble-spec/v2';
 const DOMAIN_CONTRACT = 'noble-contract/v1';
 const DOMAIN_ABI = 'noble-abi/v1';
 const DOMAIN_DOSSIER = 'noble-spec-dossier/v1';
+const DOMAIN_DOSSIER_V2 = 'noble-spec-dossier/v2';
 const DOMAIN_ORACLE_VECTOR = 'noble-oracle-vector/v1';
 
 const SEVERITY_WEIGHT = Object.freeze({
@@ -263,7 +265,8 @@ export function auditDossierObject(outer, dossierPath = '<in-memory>') {
     });
   } else {
     const { dossier_blake3: _drop, ...core } = dossier;
-    const recomputedDossier = blake3Domain(DOMAIN_DOSSIER, canonicalJson(core));
+    const dossierDomain = dossier.schema === DOMAIN_DOSSIER_V2 ? DOMAIN_DOSSIER_V2 : DOMAIN_DOSSIER;
+    const recomputedDossier = blake3Domain(dossierDomain, canonicalJson(core));
     if (recomputedDossier !== declaredDossierB3.toLowerCase()) {
       integrityVerified = false;
       addFinding({
@@ -290,7 +293,11 @@ export function auditDossierObject(outer, dossierPath = '<in-memory>') {
       human_review_question: 'Regenerate this dossier so Layer 1 spec_canonical_json is explicitly bound and verified.',
     });
   } else {
-    const recomputedSpec = blake3Domain(DOMAIN_SPEC, outer.spec_canonical_json);
+    const specDomain =
+      identity.spec_domain === DOMAIN_SPEC_V2 || dossier.schema === DOMAIN_DOSSIER_V2 || dossier.behavioral_spec_binding
+        ? DOMAIN_SPEC_V2
+        : DOMAIN_SPEC;
+    const recomputedSpec = blake3Domain(specDomain, outer.spec_canonical_json);
     if (recomputedSpec !== String(identity.spec_id || '').toLowerCase()) {
       integrityVerified = false;
       addFinding({

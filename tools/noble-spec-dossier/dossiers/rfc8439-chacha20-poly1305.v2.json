@@ -1,0 +1,518 @@
+{
+  "schema": "noble-frozen-spec-dossier-artifact/v2",
+  "spec_canonical_json": "{\"behavioral_spec_binding\":{\"canonical_behavioral_spec_blake3\":\"6fca163c2d8c826e61c9a201dc97226b5f6d69b315a15db6c8acdc037ee456df\",\"lean_defs\":[\"AeadOpenResult\",\"ChaChaState\",\"add32\",\"aeadMacData\",\"aeadOpen\",\"aeadPoly1305Otk\",\"aeadSeal\",\"aeadTag\",\"byteAt\",\"chacha20Block\",\"chacha20Keystream\",\"chacha20KeystreamAux\",\"chacha20Rounds\",\"chacha20Xor\",\"chachaAddState\",\"chachaDoubleRound\",\"chachaInitState\",\"chachaQuarterRound\",\"chachaSerialize\",\"clampR\",\"ctTagEq\",\"ctXorOr\",\"leBytesToNat\",\"mask32\",\"natToLeBytes\",\"pad16\",\"poly1305Blocks\",\"poly1305ClampMask\",\"poly1305Loop\",\"poly1305Mac\",\"poly1305Prime\",\"readLe32\",\"rotl32\",\"writeLe32\",\"writeLe64\",\"xorByteLists\"],\"lean_module\":\"verification/gpu-lower/proofs/NobleRfc8439Sem.lean\"},\"canonical_behavioral_spec_source\":\"inductive AeadOpenResult where | ok (pt : List Nat) | err (zeroedOut : List Nat) deriving DecidableEq, Repr\\nstructure ChaChaState where s0 : Nat s1 : Nat s2 : Nat s3 : Nat s4 : Nat s5 : Nat s6 : Nat s7 : Nat s8 : Nat s9 : Nat s10 : Nat s11 : Nat s12 : Nat s13 : Nat s14 : Nat s15 : Nat deriving DecidableEq, Repr\\n@[inline] def add32 (a b : Nat) : Nat := (a + b) % mask32\\ndef aeadMacData (aad ct : List Nat) : List Nat := aad ++ pad16 aad ++ ct ++ pad16 ct ++ writeLe64 aad.length ++ writeLe64 ct.length\\ndef aeadOpen (key nonce aad ct tag : List Nat) : AeadOpenResult := let expected := aeadTag key nonce aad ct if ctTagEq expected tag then .ok (chacha20Xor key 1 nonce ct) else .err (List.replicate ct.length 0)\\ndef aeadPoly1305Otk (key nonce : List Nat) : List Nat := (chacha20Block key 0 nonce).take 32\\ndef aeadSeal (key nonce aad pt : List Nat) : List Nat × List Nat := let ct := chacha20Xor key 1 nonce pt let tag := aeadTag key nonce aad ct (ct, tag)\\ndef aeadTag (key nonce aad ct : List Nat) : List Nat := poly1305Mac (aeadPoly1305Otk key nonce) (aeadMacData aad ct)\\ndef byteAt (xs : List Nat) (i : Nat) : Nat := (xs.getD i 0) % 256\\ndef chacha20Block (key : List Nat) (counter : Nat) (nonce : List Nat) : List Nat := let init := chachaInitState key counter nonce let worked := chacha20Rounds 10 init chachaSerialize (chachaAddState worked init)\\ndef chacha20Keystream (key : List Nat) (counter : Nat) (nonce : List Nat) (len : Nat) : List Nat := let blocks := (len + 63) / 64 (chacha20KeystreamAux key nonce counter blocks).take len\\ndef chacha20KeystreamAux (key nonce : List Nat) (ctr : Nat) : Nat → List Nat | 0 => [] | blocks + 1 => chacha20Block key ctr nonce ++ chacha20KeystreamAux key nonce (ctr + 1) blocks\\ndef chacha20Rounds : Nat → ChaChaState → ChaChaState | 0, st => st | n + 1, st => chacha20Rounds n (chachaDoubleRound st)\\ndef chacha20Xor (key : List Nat) (counter : Nat) (nonce msg : List Nat) : List Nat := xorByteLists msg (chacha20Keystream key counter nonce msg.length)\\ndef chachaAddState (a b : ChaChaState) : ChaChaState := { s0 := add32 a.s0 b.s0, s1 := add32 a.s1 b.s1 s2 := add32 a.s2 b.s2, s3 := add32 a.s3 b.s3 s4 := add32 a.s4 b.s4, s5 := add32 a.s5 b.s5 s6 := add32 a.s6 b.s6, s7 := add32 a.s7 b.s7 s8 := add32 a.s8 b.s8, s9 := add32 a.s9 b.s9 s10 := add32 a.s10 b.s10, s11 := add32 a.s11 b.s11 s12 := add32 a.s12 b.s12, s13 := add32 a.s13 b.s13 s14 := add32 a.s14 b.s14, s15 := add32 a.s15 b.s15 }\\ndef chachaDoubleRound (st : ChaChaState) : ChaChaState := let (c0, c4, c8, c12) := chachaQuarterRound st.s0 st.s4 st.s8 st.s12 let (c1, c5, c9, c13) := chachaQuarterRound st.s1 st.s5 st.s9 st.s13 let (c2, c6, c10, c14) := chachaQuarterRound st.s2 st.s6 st.s10 st.s14 let (c3, c7, c11, c15) := chachaQuarterRound st.s3 st.s7 st.s11 st.s15 let (d0, d5, d10, d15) := chachaQuarterRound c0 c5 c10 c15 let (d1, d6, d11, d12) := chachaQuarterRound c1 c6 c11 c12 let (d2, d7, d8, d13) := chachaQuarterRound c2 c7 c8 c13 let (d3, d4, d9, d14) := chachaQuarterRound c3 c4 c9 c14 { s0 := d0, s1 := d1, s2 := d2, s3 := d3 s4 := d4, s5 := d5, s6 := d6, s7 := d7 s8 := d8, s9 := d9, s10 := d10, s11 := d11 s12 := d12, s13 := d13, s14 := d14, s15 := d15 }\\ndef chachaInitState (key : List Nat) (counter : Nat) (nonce : List Nat) : ChaChaState := { s0 := 0x61707865, s1 := 0x3320646e, s2 := 0x79622d32, s3 := 0x6b206574 s4 := readLe32 key 0, s5 := readLe32 key 4 s6 := readLe32 key 8, s7 := readLe32 key 12 s8 := readLe32 key 16, s9 := readLe32 key 20 s10 := readLe32 key 24, s11 := readLe32 key 28 s12 := counter % mask32 s13 := readLe32 nonce 0, s14 := readLe32 nonce 4, s15 := readLe32 nonce 8 }\\ndef chachaQuarterRound (a b c d : Nat) : Nat × Nat × Nat × Nat := let a := add32 a b; let d := rotl32 (d ^^^ a) 16 let c := add32 c d; let b := rotl32 (b ^^^ c) 12 let a := add32 a b; let d := rotl32 (d ^^^ a) 8 let c := add32 c d; let b := rotl32 (b ^^^ c) 7 (a, b, c, d)\\ndef chachaSerialize (st : ChaChaState) : List Nat := writeLe32 st.s0 ++ writeLe32 st.s1 ++ writeLe32 st.s2 ++ writeLe32 st.s3 ++ writeLe32 st.s4 ++ writeLe32 st.s5 ++ writeLe32 st.s6 ++ writeLe32 st.s7 ++ writeLe32 st.s8 ++ writeLe32 st.s9 ++ writeLe32 st.s10 ++ writeLe32 st.s11 ++ writeLe32 st.s12 ++ writeLe32 st.s13 ++ writeLe32 st.s14 ++ writeLe32 st.s15\\ndef clampR (r : Nat) : Nat := r &&& poly1305ClampMask\\ndef ctTagEq (a b : List Nat) : Bool := a.length == b.length && ctXorOr a b == 0\\ndef ctXorOr : List Nat → List Nat → Nat | [], [] => 0 | a :: as, b :: bs => (a ^^^ b) ||| ctXorOr as bs | _, _ => 1\\ndef leBytesToNat : List Nat → Nat | [] => 0 | b :: bs => (b % 256) + (leBytesToNat bs <<< 8)\\ndef mask32 : Nat := 4294967296\\ndef natToLeBytes : Nat → Nat → List Nat | 0, _ => [] | n + 1, v => (v % 256) :: natToLeBytes n (v >>> 8)\\ndef pad16 (xs : List Nat) : List Nat := List.replicate ((16 - (xs.length % 16)) % 16) 0\\ndef poly1305Blocks : Nat → List Nat → List (List Nat) | 0, _ => [] | _ + 1, [] => [] | fuel + 1, xs => xs.take 16 :: poly1305Blocks fuel (xs.drop 16)\\ndef poly1305ClampMask : Nat := 0x0ffffffc0ffffffc0ffffffc0fffffff\\ndef poly1305Loop (r : Nat) : Nat → List (List Nat) → Nat | acc, [] => acc | acc, blk :: rest => let n := leBytesToNat (blk ++ [1]) let acc' := ((acc + n) * r) % poly1305Prime poly1305Loop r acc' rest\\ndef poly1305Mac (key msg : List Nat) : List Nat := let r := clampR (leBytesToNat (key.take 16)) let s := leBytesToNat ((key.drop 16).take 16) let blocks := poly1305Blocks (msg.length + 1) msg let a := poly1305Loop r 0 blocks natToLeBytes 16 (a + s)\\ndef poly1305Prime : Nat := (1 <<< 130) - 5\\ndef readLe32 (xs : List Nat) (off : Nat) : Nat := byteAt xs off + (byteAt xs (off + 1) <<< 8) + (byteAt xs (off + 2) <<< 16) + (byteAt xs (off + 3) <<< 24)\\n@[inline] def rotl32 (x n : Nat) : Nat := let v := x % mask32 ((v <<< n) % mask32) ||| (v >>> (32 - n))\\ndef writeLe32 (w : Nat) : List Nat := [w % 256, (w >>> 8) % 256, (w >>> 16) % 256, (w >>> 24) % 256]\\ndef writeLe64 (w : Nat) : List Nat := writeLe32 (w % mask32) ++ writeLe32 (w >>> 32)\\ndef xorByteLists : List Nat → List Nat → List Nat | [], _ => [] | _, [] => [] | a :: as, b :: bs => ((a % 256) ^^^ (b % 256)) :: xorByteLists as bs\",\"pure_spec_ast\":{\"aead\":{\"cipher_initial_counter\":1,\"mac_construction\":\"AAD || pad16(AAD) || CT || pad16(CT) || le64(len(AAD)) || le64(len(CT))\",\"max_aad_bytes\":256,\"max_msg_bytes\":896,\"ops\":{\"open\":{\"auth_fail_output_policy\":\"zero_all_plaintext_bytes\",\"auth_fail_return\":-33,\"bad_len_return\":-1,\"ok_return\":0,\"op_code\":2},\"seal\":{\"bad_len_return\":-1,\"ok_return\":0,\"op_code\":1},\"unknown_op_return\":-44},\"otk_counter\":0},\"chacha20\":{\"block_bytes\":64,\"constants_le32\":[1634760805,857760878,2036477234,1797285236],\"counter_bits\":32,\"key_bytes\":32,\"nonce_bytes\":12,\"quarter_round_rotations\":[16,12,8,7],\"rounds\":20},\"entry_symbol\":\"rfc8439_aead_exec\",\"invariants\":[\"exact_rfc8439_2_3_2_chacha20_block_vector\",\"exact_rfc8439_2_4_2_chacha20_xor_vector\",\"exact_rfc8439_2_5_2_poly1305_mac_vector\",\"exact_rfc8439_2_8_2_aead_seal_open_vector\",\"aead_roundtrip_seal_then_open_recovers_exact_plaintext\",\"constant_time_128bit_tag_verification\",\"tamper_in_ct_aad_or_tag_returns_neg33_and_zeroes_plaintext_output\",\"out_of_range_lengths_fail_closed_with_neg1\"],\"poly1305\":{\"hibit_byte\":1,\"key_bytes\":32,\"prime\":\"2^130 - 5\",\"r_clamp_hi_hex\":\"0ffffffc0ffffffc\",\"r_clamp_lo_hex\":\"0ffffffc0fffffff\",\"tag_bytes\":16},\"standard\":\"IETF-RFC-8439\"},\"spec_sem_id\":\"noble-rfc8439-chacha20-poly1305-sem/v2\"}",
+  "contract_canonical_json": "{\"capabilities\":[\"crypto.rfc8439.aead\",\"crypto.rfc8439.chacha20\",\"crypto.rfc8439.poly1305\"],\"oom_success_region\":\"no_dynamic_allocation\",\"ownership\":{\"disjoint_buffers\":[[\"ctx\",\"io\"]],\"frame_preserved_outside\":[\"ctx[0..512)\",\"io[0..2048)\"],\"memory_effect\":\"ram_only\"},\"sparse_grades\":{\"mmio_direct\":\"forbidden\",\"secret_dependent_branches\":\"forbidden_in_poly1305_and_tag_compare\",\"termination\":\"total_bounded_step\"},\"spec_id\":\"9ab62b78fd237680c0f0e80513a43b3bcf5cad6f42470ea7df00ffcc5d73b3b8\",\"types\":{\"entry_symbol\":\"rfc8439_aead_exec\",\"params\":[{\"access\":\"writable_ram\",\"index\":0,\"kind\":\"buf.u8\",\"min_bytes\":512,\"name\":\"ctx\"},{\"access\":\"writable_ram\",\"index\":1,\"kind\":\"buf.u8\",\"min_bytes\":2048,\"name\":\"io\"},{\"index\":2,\"kind\":\"i64\",\"name\":\"op\"},{\"index\":3,\"kind\":\"i64\",\"name\":\"msg_len\"}],\"ret\":\"i64\"}}",
+  "abi_canonical_json": "{\"allowed_clobbers\":[\"r10\",\"r11\",\"r8\",\"r9\",\"rax\",\"rcx\",\"rdi\",\"rdx\",\"rflags\",\"rsi\"],\"calling_conv\":\"sysv_amd64_storeworld_4arg\",\"contract_id\":\"7880a2c134b48b987f25e85beaa6aa64859d860465f7c220bdc9aa024ed994bc\",\"max_stack_bytes\":2600,\"target\":\"x86_64-sysv-pvh\"}",
+  "dossier": {
+    "assumption_ledger": [],
+    "behavioral_spec_binding": {
+      "canonical_behavioral_spec_blake3": "6fca163c2d8c826e61c9a201dc97226b5f6d69b315a15db6c8acdc037ee456df",
+      "lean_defs": [
+        "AeadOpenResult",
+        "ChaChaState",
+        "add32",
+        "aeadMacData",
+        "aeadOpen",
+        "aeadPoly1305Otk",
+        "aeadSeal",
+        "aeadTag",
+        "byteAt",
+        "chacha20Block",
+        "chacha20Keystream",
+        "chacha20KeystreamAux",
+        "chacha20Rounds",
+        "chacha20Xor",
+        "chachaAddState",
+        "chachaDoubleRound",
+        "chachaInitState",
+        "chachaQuarterRound",
+        "chachaSerialize",
+        "clampR",
+        "ctTagEq",
+        "ctXorOr",
+        "leBytesToNat",
+        "mask32",
+        "natToLeBytes",
+        "pad16",
+        "poly1305Blocks",
+        "poly1305ClampMask",
+        "poly1305Loop",
+        "poly1305Mac",
+        "poly1305Prime",
+        "readLe32",
+        "rotl32",
+        "writeLe32",
+        "writeLe64",
+        "xorByteLists"
+      ],
+      "lean_module": "verification/gpu-lower/proofs/NobleRfc8439Sem.lean"
+    },
+    "capability_manifest": [
+      "crypto.rfc8439.aead",
+      "crypto.rfc8439.chacha20",
+      "crypto.rfc8439.poly1305"
+    ],
+    "decision_table": [
+      {
+        "case": "unknown op (!= 1 && != 2)",
+        "mutation": "none",
+        "rc": -44
+      },
+      {
+        "case": "aad_len > 256 || msg_len > 896",
+        "mutation": "none",
+        "rc": -1
+      },
+      {
+        "case": "op=1 SEAL valid lengths",
+        "mutation": "writes CT to io[1152..1152+msg_len) & 16B tag to ctx[48..64)",
+        "rc": 0
+      },
+      {
+        "case": "op=2 OPEN valid tag",
+        "mutation": "writes PT to io[1152..1152+msg_len)",
+        "rc": 0
+      },
+      {
+        "case": "op=2 OPEN invalid tag (CT/AAD/tag tamper)",
+        "mutation": "zeroes io[1152..1152+msg_len)",
+        "rc": -33
+      }
+    ],
+    "dual_spec_agreement": {
+      "agreed": true,
+      "agreement_blake3": "e25df8c8e008019a321b59dc0c98e922e5b041dd3ee08e2e8fb06d8b4aa6d3d7",
+      "cases_checked": 512,
+      "exhaustive_cases": 12,
+      "outcome_counts": {
+        "ok": 512
+      },
+      "random_cases": 500
+    },
+    "frozen": true,
+    "identity": {
+      "abi_ids": [
+        {
+          "abi_id": "8e09f9048eab576906d5f51970b539fc8079338df5f1799cedcc4d942161c7cc",
+          "calling_conv": "sysv_amd64_storeworld_4arg",
+          "fabric": "ooo_cpu",
+          "max_stack_bytes": 2600,
+          "target": "x86_64-sysv-pvh"
+        }
+      ],
+      "contract_id": "7880a2c134b48b987f25e85beaa6aa64859d860465f7c220bdc9aa024ed994bc",
+      "spec_binding_kind": "behavioral_lean_v2",
+      "spec_domain": "noble-spec/v2",
+      "spec_id": "9ab62b78fd237680c0f0e80513a43b3bcf5cad6f42470ea7df00ffcc5d73b3b8",
+      "spec_sem_id": "noble-rfc8439-chacha20-poly1305-sem/v2"
+    },
+    "mutation_kill_summary": {
+      "corpus_mutation_kill_rate": 1,
+      "independent_human_review_required": true,
+      "kill_rate": 1,
+      "killed_count": 10,
+      "mutation_evidence_scope": "test_corpus_discriminating_power_only_not_human_intent",
+      "results": [
+        {
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": null,
+            "mutant_outcome": null,
+            "test_name": "rfc8439_2_3_2_chacha20_block",
+            "violated_clause": "exact_rfc8439_behavioral_equality"
+          }
+        },
+        {
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": null,
+            "mutant_outcome": null,
+            "test_name": "rfc8439_2_5_2_poly1305_mac",
+            "violated_clause": "exact_rfc8439_behavioral_equality"
+          }
+        },
+        {
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": null,
+            "mutant_outcome": null,
+            "test_name": "rfc8439_2_5_2_poly1305_mac",
+            "violated_clause": "exact_rfc8439_behavioral_equality"
+          }
+        },
+        {
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": null,
+            "mutant_outcome": null,
+            "test_name": "rfc8439_2_8_2_aead_seal",
+            "violated_clause": "exact_rfc8439_behavioral_equality"
+          }
+        },
+        {
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": null,
+            "mutant_outcome": null,
+            "test_name": "rfc8439_2_8_2_aead_open_tamper_ct",
+            "violated_clause": "exact_rfc8439_behavioral_equality"
+          }
+        },
+        {
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": null,
+            "mutant_outcome": null,
+            "test_name": "rfc8439_2_8_2_aead_open_tamper_ct",
+            "violated_clause": "exact_rfc8439_behavioral_equality"
+          }
+        },
+        {
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": null,
+            "mutant_outcome": null,
+            "test_name": "rfc8439_2_8_2_aead_seal",
+            "violated_clause": "exact_rfc8439_behavioral_equality"
+          }
+        },
+        {
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": null,
+            "mutant_outcome": null,
+            "test_name": "rfc8439_2_8_2_aead_seal",
+            "violated_clause": "exact_rfc8439_behavioral_equality"
+          }
+        },
+        {
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": null,
+            "mutant_outcome": null,
+            "test_name": "aead_bad_aad_len_over_256",
+            "violated_clause": "exact_rfc8439_behavioral_equality"
+          }
+        },
+        {
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": null,
+            "mutant_outcome": null,
+            "test_name": "aead_unknown_op_99",
+            "violated_clause": "exact_rfc8439_behavioral_equality"
+          }
+        }
+      ],
+      "total_mutants": 10
+    },
+    "oom_success_region": "no_dynamic_allocation",
+    "oracle_vectors": [
+      {
+        "expected": {
+          "ok": true,
+          "out_hex": "10f1e7e4d13b5915500fdd1fa32071c4c7d1f4c733c068030422aa9ac3d46c4ed2826446079faa0914c2d705d98b02a2b5129cd1de164eb9cbd083e8a2503c4e",
+          "rc": 64
+        },
+        "input": {
+          "counter": 1,
+          "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+          "kind": "chacha20_block",
+          "nonce_hex": "000000090000004a00000000"
+        },
+        "name": "rfc8439_2_3_2_chacha20_block",
+        "vector_blake3": "f6bdaefe5052eabeafa06b71ce0925dd0d5b1fdaa8c5012fec7b92b7022921d4"
+      },
+      {
+        "expected": {
+          "ok": true,
+          "out_hex": "6e2e359a2568f98041ba0728dd0d6981e97e7aec1d4360c20a27afccfd9fae0bf91b65c5524733ab8f593dabcd62b3571639d624e65152ab8f530c359f0861d807ca0dbf500d6a6156a38e088a22b65e52bc514d16ccf806818ce91ab77937365af90bbf74a35be6b40b8eedf2785e42874d",
+          "rc": 114
+        },
+        "input": {
+          "counter": 1,
+          "in_hex": "4c616469657320616e642047656e746c656d656e206f662074686520636c617373206f66202739393a204966204920636f756c64206f6666657220796f75206f6e6c79206f6e652074697020666f7220746865206675747572652c2073756e73637265656e20776f756c642062652069742e",
+          "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+          "kind": "chacha20_xor",
+          "nonce_hex": "000000000000004a00000000"
+        },
+        "name": "rfc8439_2_4_2_chacha20_xor",
+        "vector_blake3": "599b9cc93073b7e5b5bebe82cd7ca186f5995601cfac46fd2a173899ffad46a6"
+      },
+      {
+        "expected": {
+          "ok": true,
+          "rc": 16,
+          "tag_hex": "a8061dc1305136c6c22b8baf0c0127a9"
+        },
+        "input": {
+          "key_hex": "85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b",
+          "kind": "poly1305_mac",
+          "msg_hex": "43727970746f6772617068696320466f72756d2052657365617263682047726f7570"
+        },
+        "name": "rfc8439_2_5_2_poly1305_mac",
+        "vector_blake3": "c9e8f6791f642e4c58da2bf4f0fa6da6c3b0085d999557f957b859dd19feb8b4"
+      },
+      {
+        "expected": {
+          "ok": true,
+          "out_hex": "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b6116",
+          "rc": 0,
+          "tag_hex": "1ae10b594f09e26a7e902ecbd0600691"
+        },
+        "input": {
+          "aad_hex": "50515253c0c1c2c3c4c5c6c7",
+          "key_hex": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+          "kind": "aead",
+          "msg_hex": "4c616469657320616e642047656e746c656d656e206f662074686520636c617373206f66202739393a204966204920636f756c64206f6666657220796f75206f6e6c79206f6e652074697020666f7220746865206675747572652c2073756e73637265656e20776f756c642062652069742e",
+          "nonce_hex": "070000004041424344454647",
+          "op": 1
+        },
+        "name": "rfc8439_2_8_2_aead_seal",
+        "vector_blake3": "30ab56e6b223f8054d72f01b6b908a1eb21a37ff25faa26cc1243152259c564f"
+      },
+      {
+        "expected": {
+          "ok": true,
+          "out_hex": "4c616469657320616e642047656e746c656d656e206f662074686520636c617373206f66202739393a204966204920636f756c64206f6666657220796f75206f6e6c79206f6e652074697020666f7220746865206675747572652c2073756e73637265656e20776f756c642062652069742e",
+          "rc": 0,
+          "tag_hex": "1ae10b594f09e26a7e902ecbd0600691"
+        },
+        "input": {
+          "aad_hex": "50515253c0c1c2c3c4c5c6c7",
+          "key_hex": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+          "kind": "aead",
+          "msg_hex": "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b6116",
+          "nonce_hex": "070000004041424344454647",
+          "op": 2,
+          "tag_hex": "1ae10b594f09e26a7e902ecbd0600691"
+        },
+        "name": "rfc8439_2_8_2_aead_open_valid",
+        "vector_blake3": "ab5a56bdd39919929ded40597e738c7a1fcaf18cc22ac0770a7b2c02ff504c82"
+      },
+      {
+        "expected": {
+          "ok": false,
+          "out_hex": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+          "rc": -33,
+          "tag_hex": "1ae10b594f09e26a7e902ecbd0600691"
+        },
+        "input": {
+          "aad_hex": "50515253c0c1c2c3c4c5c6c7",
+          "key_hex": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+          "kind": "aead",
+          "msg_hex": "d21a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b6116",
+          "nonce_hex": "070000004041424344454647",
+          "op": 2,
+          "tag_hex": "1ae10b594f09e26a7e902ecbd0600691"
+        },
+        "name": "rfc8439_2_8_2_aead_open_tamper_ct",
+        "vector_blake3": "640543b5e44e66e426904e09438eecf679961d7c431390ae49c908fa3497b806"
+      },
+      {
+        "expected": {
+          "ok": false,
+          "out_hex": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+          "rc": -33,
+          "tag_hex": "1ae10b594f09e26a7e902ecbd0600691"
+        },
+        "input": {
+          "aad_hex": "51515253c0c1c2c3c4c5c6c7",
+          "key_hex": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+          "kind": "aead",
+          "msg_hex": "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b6116",
+          "nonce_hex": "070000004041424344454647",
+          "op": 2,
+          "tag_hex": "1ae10b594f09e26a7e902ecbd0600691"
+        },
+        "name": "rfc8439_2_8_2_aead_open_tamper_aad",
+        "vector_blake3": "2289f110cd79651fc147abc9e2e65e237ddc5b3110b1eb97541d19a9d1e3eea6"
+      },
+      {
+        "expected": {
+          "ok": false,
+          "out_hex": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+          "rc": -33,
+          "tag_hex": "1be10b594f09e26a7e902ecbd0600691"
+        },
+        "input": {
+          "aad_hex": "50515253c0c1c2c3c4c5c6c7",
+          "key_hex": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+          "kind": "aead",
+          "msg_hex": "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b6116",
+          "nonce_hex": "070000004041424344454647",
+          "op": 2,
+          "tag_hex": "1be10b594f09e26a7e902ecbd0600691"
+        },
+        "name": "rfc8439_2_8_2_aead_open_tamper_tag",
+        "vector_blake3": "168b043be3e319d557f64b269563851b082b29b4cfb7610fd871dd00b2d68386"
+      },
+      {
+        "expected": {
+          "ok": true,
+          "out_hex": "",
+          "rc": 0,
+          "tag_hex": "a0784d7a4716f3feb4f64e7f4b39bf04"
+        },
+        "input": {
+          "aad_hex": "",
+          "key_hex": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+          "kind": "aead",
+          "msg_hex": "",
+          "nonce_hex": "070000004041424344454647",
+          "op": 1
+        },
+        "name": "aead_empty_aad_and_empty_pt",
+        "vector_blake3": "6fae875266a2f107780be7ceb0a4297c896b98969f78ee6c8eac9cd9bac35e08"
+      },
+      {
+        "expected": {
+          "ok": false,
+          "out_hex": "",
+          "rc": -1,
+          "tag_hex": ""
+        },
+        "input": {
+          "aad_hex": "",
+          "key_hex": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+          "kind": "aead",
+          "msg_hex": "",
+          "nonce_hex": "070000004041424344454647",
+          "op": 1,
+          "override_aad_len": 257
+        },
+        "name": "aead_bad_aad_len_over_256",
+        "vector_blake3": "e5f0beb96761c070b8cc57b1b9e2b6f6ae17b5bedc59f6fb2cf01d94755eaf51"
+      },
+      {
+        "expected": {
+          "ok": false,
+          "out_hex": "",
+          "rc": -1,
+          "tag_hex": ""
+        },
+        "input": {
+          "aad_hex": "",
+          "key_hex": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+          "kind": "aead",
+          "msg_hex": "",
+          "nonce_hex": "070000004041424344454647",
+          "op": 1,
+          "override_msg_len": 897
+        },
+        "name": "aead_bad_msg_len_over_896",
+        "vector_blake3": "3385234c1516078bb28257879e20c9f77e40fc160f2b0f0135b64a0ec7381493"
+      },
+      {
+        "expected": {
+          "ok": false,
+          "out_hex": "",
+          "rc": -44,
+          "tag_hex": ""
+        },
+        "input": {
+          "aad_hex": "",
+          "key_hex": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+          "kind": "aead",
+          "msg_hex": "",
+          "nonce_hex": "070000004041424344454647",
+          "op": 99
+        },
+        "name": "aead_unknown_op_99",
+        "vector_blake3": "c832e48218f1726cf8f15865433c00212f1fe55dcf18958815ca71e15fe0f5f0"
+      }
+    ],
+    "pod_store_invariant": "ram_only_fixed_512B_ctx_and_2048B_io_zero_pointers",
+    "preconditions": {
+      "custom_predicates": [
+        "aad_len_le_256"
+      ],
+      "disjoint_buffers": true,
+      "max_input_bytes": 896,
+      "min_buffer_bytes": {
+        "ctx": 512,
+        "io": 2048
+      },
+      "required_alignment_bytes": 1,
+      "required_isa": [
+        "x86_64"
+      ]
+    },
+    "requirement_blake3": "5225ee931756d0512605261cff0e0982f355667ce1d1209c2fec4093469fa133",
+    "requirement_id": "NOBLE-RFC8439-CHACHA20-POLY1305-V2",
+    "requirement_text": "Content-addressed behavioral specification bound directly to canonical Lean 4 RFC 8439 definitions in verification/gpu-lower/proofs/NobleRfc8439Sem.lean (chacha20Block, chacha20Xor, poly1305Mac, aeadSeal, aeadOpen, ctTagEq). Fail-closed zeroing of output plaintext on tag mismatch.",
+    "reviewer_signoff": {
+      "note": "Bound to canonical Lean 4 definitions in NobleRfc8439Sem.lean; requires independent human approval before release admission.",
+      "self_generated_not_cryptographic_signature": true,
+      "spec_impl_separation_enforced": true,
+      "status": "front_gate_checked_pending_independent_human_approval",
+      "supersedes": "tools/noble-spec-dossier/dossiers/rfc8439-chacha20-poly1305.v1.json"
+    },
+    "satisfiability_witnesses": [
+      {
+        "name": "rfc8439_2_3_2_chacha20_block",
+        "ok": true,
+        "rc": 64
+      },
+      {
+        "name": "rfc8439_2_4_2_chacha20_xor",
+        "ok": true,
+        "rc": 114
+      },
+      {
+        "name": "rfc8439_2_5_2_poly1305_mac",
+        "ok": true,
+        "rc": 16
+      },
+      {
+        "name": "rfc8439_2_8_2_aead_seal",
+        "ok": true,
+        "rc": 0
+      },
+      {
+        "name": "rfc8439_2_8_2_aead_open_valid",
+        "ok": true,
+        "rc": 0
+      },
+      {
+        "name": "rfc8439_2_8_2_aead_open_tamper_ct",
+        "ok": false,
+        "rc": -33
+      },
+      {
+        "name": "rfc8439_2_8_2_aead_open_tamper_aad",
+        "ok": false,
+        "rc": -33
+      },
+      {
+        "name": "rfc8439_2_8_2_aead_open_tamper_tag",
+        "ok": false,
+        "rc": -33
+      },
+      {
+        "name": "aead_empty_aad_and_empty_pt",
+        "ok": true,
+        "rc": 0
+      },
+      {
+        "name": "aead_bad_aad_len_over_256",
+        "ok": false,
+        "rc": -1
+      },
+      {
+        "name": "aead_bad_msg_len_over_896",
+        "ok": false,
+        "rc": -1
+      },
+      {
+        "name": "aead_unknown_op_99",
+        "ok": false,
+        "rc": -44
+      }
+    ],
+    "schema": "noble-spec-dossier/v2",
+    "spec_binding_kind": "behavioral_lean_v2",
+    "title": "RFC 8439 ChaCha20-Poly1305 AEAD Behavioral Spec v2 (rfc8439_aead_exec)",
+    "dossier_blake3": "a81f67d82a2feab1d65745c3bc57668dc9a0c46c7ac9602b57ac32a3738d6110"
+  }
+}

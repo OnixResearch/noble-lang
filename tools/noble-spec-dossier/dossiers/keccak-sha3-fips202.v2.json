@@ -1,0 +1,485 @@
+{
+  "schema": "noble-frozen-spec-dossier-artifact/v2",
+  "spec_canonical_json": "{\"behavioral_spec_binding\":{\"canonical_behavioral_spec_blake3\":\"0df6795c0e9b81400e797d0b7b3cc5cbd8aeae6efd4c15ef2598924585cc80c8\",\"lean_defs\":[\"KeccakState\",\"allOnes64\",\"keccakAbsorb\",\"keccakF1600\",\"keccakGetLane\",\"keccakRC\",\"keccakReadBlockAux\",\"keccakReadByte\",\"keccakRound\",\"keccakRoundsAux\",\"keccakSponge\",\"keccakSqueeze\",\"keccakXorByte\",\"keccakXorBytes\",\"keccakXorLane\",\"keccakZero\",\"mask64\",\"not64\",\"rotl64\",\"sha3_384\",\"sha3_512\",\"shake256\",\"shake256_32\"],\"lean_module\":\"verification/gpu-lower/proofs/NoblePqcLmsSem.lean\"},\"canonical_behavioral_spec_source\":\"structure KeccakState where a0 : Nat a1 : Nat a2 : Nat a3 : Nat a4 : Nat a5 : Nat a6 : Nat a7 : Nat a8 : Nat a9 : Nat a10 : Nat a11 : Nat a12 : Nat a13 : Nat a14 : Nat a15 : Nat a16 : Nat a17 : Nat a18 : Nat a19 : Nat a20 : Nat a21 : Nat a22 : Nat a23 : Nat a24 : Nat deriving DecidableEq, Repr\\ndef allOnes64 : Nat := 18446744073709551615\\ndef keccakAbsorb (rate padByte : Nat) : Nat → KeccakState → List Nat → KeccakState | 0, st, _ => st | fuel + 1, st, msg => if msg.length < rate then let st1 := keccakXorBytes st 0 msg let st2 := keccakXorByte st1 msg.length padByte let st3 := keccakXorByte st2 (rate - 1) 0x80 keccakF1600 st3 else let st1 := keccakXorBytes st 0 (msg.take rate) keccakAbsorb rate padByte fuel (keccakF1600 st1) (msg.drop rate)\\ndef keccakF1600 (st : KeccakState) : KeccakState := keccakRoundsAux 0 24 st\\ndef keccakGetLane (st : KeccakState) : Nat → Nat | 0 => st.a0 | 1 => st.a1 | 2 => st.a2 | 3 => st.a3 | 4 => st.a4 | 5 => st.a5 | 6 => st.a6 | 7 => st.a7 | 8 => st.a8 | 9 => st.a9 | 10 => st.a10 | 11 => st.a11 | 12 => st.a12 | 13 => st.a13 | 14 => st.a14 | 15 => st.a15 | 16 => st.a16 | 17 => st.a17 | 18 => st.a18 | 19 => st.a19 | 20 => st.a20 | 21 => st.a21 | 22 => st.a22 | 23 => st.a23 | 24 => st.a24 | _ => 0\\ndef keccakRC : Nat → Nat | 0 => 0x0000000000000001 | 1 => 0x0000000000008082 | 2 => 0x800000000000808a | 3 => 0x8000000080008000 | 4 => 0x000000000000808b | 5 => 0x0000000080000001 | 6 => 0x8000000080008081 | 7 => 0x8000000000008009 | 8 => 0x000000000000008a | 9 => 0x0000000000000088 | 10 => 0x0000000080008009 | 11 => 0x000000008000000a | 12 => 0x000000008000808b | 13 => 0x800000000000008b | 14 => 0x8000000000008089 | 15 => 0x8000000000008003 | 16 => 0x8000000000008002 | 17 => 0x8000000000000080 | 18 => 0x000000000000800a | 19 => 0x800000008000000a | 20 => 0x8000000080008081 | 21 => 0x8000000000008080 | 22 => 0x0000000080000001 | 23 => 0x8000000080008008 | _ => 0\\ndef keccakReadBlockAux (st : KeccakState) (pos : Nat) : Nat → List Nat | 0 => [] | k + 1 => keccakReadByte st pos :: keccakReadBlockAux st (pos + 1) k\\ndef keccakReadByte (st : KeccakState) (pos : Nat) : Nat := (keccakGetLane st (pos / 8) >>> ((pos % 8) * 8)) % 256\\ndef keccakRound (st : KeccakState) (rnd : Nat) : KeccakState := let c0 := st.a0 ^^^ st.a5 ^^^ st.a10 ^^^ st.a15 ^^^ st.a20 let c1 := st.a1 ^^^ st.a6 ^^^ st.a11 ^^^ st.a16 ^^^ st.a21 let c2 := st.a2 ^^^ st.a7 ^^^ st.a12 ^^^ st.a17 ^^^ st.a22 let c3 := st.a3 ^^^ st.a8 ^^^ st.a13 ^^^ st.a18 ^^^ st.a23 let c4 := st.a4 ^^^ st.a9 ^^^ st.a14 ^^^ st.a19 ^^^ st.a24 let d0 := c4 ^^^ rotl64 c1 1 let d1 := c0 ^^^ rotl64 c2 1 let d2 := c1 ^^^ rotl64 c3 1 let d3 := c2 ^^^ rotl64 c4 1 let d4 := c3 ^^^ rotl64 c0 1 let t0 := st.a0 ^^^ d0; let t1 := st.a1 ^^^ d1; let t2 := st.a2 ^^^ d2; let t3 := st.a3 ^^^ d3; let t4 := st.a4 ^^^ d4 let t5 := st.a5 ^^^ d0; let t6 := st.a6 ^^^ d1; let t7 := st.a7 ^^^ d2; let t8 := st.a8 ^^^ d3; let t9 := st.a9 ^^^ d4 let t10 := st.a10 ^^^ d0; let t11 := st.a11 ^^^ d1; let t12 := st.a12 ^^^ d2; let t13 := st.a13 ^^^ d3; let t14 := st.a14 ^^^ d4 let t15 := st.a15 ^^^ d0; let t16 := st.a16 ^^^ d1; let t17 := st.a17 ^^^ d2; let t18 := st.a18 ^^^ d3; let t19 := st.a19 ^^^ d4 let t20 := st.a20 ^^^ d0; let t21 := st.a21 ^^^ d1; let t22 := st.a22 ^^^ d2; let t23 := st.a23 ^^^ d3; let t24 := st.a24 ^^^ d4 let b0 := t0 let b10 := rotl64 t1 1 let b20 := rotl64 t2 62 let b5 := rotl64 t3 28 let b15 := rotl64 t4 27 let b16 := rotl64 t5 36 let b1 := rotl64 t6 44 let b11 := rotl64 t7 6 let b21 := rotl64 t8 55 let b6 := rotl64 t9 20 let b7 := rotl64 t10 3 let b17 := rotl64 t11 10 let b2 := rotl64 t12 43 let b12 := rotl64 t13 25 let b22 := rotl64 t14 39 let b23 := rotl64 t15 41 let b8 := rotl64 t16 45 let b18 := rotl64 t17 15 let b3 := rotl64 t18 21 let b13 := rotl64 t19 8 let b14 := rotl64 t20 18 let b24 := rotl64 t21 2 let b9 := rotl64 t22 61 let b19 := rotl64 t23 56 let b4 := rotl64 t24 14 let o0 := (b0 ^^^ (not64 b1 &&& b2)) ^^^ keccakRC rnd let o1 := b1 ^^^ (not64 b2 &&& b3) let o2 := b2 ^^^ (not64 b3 &&& b4) let o3 := b3 ^^^ (not64 b4 &&& b0) let o4 := b4 ^^^ (not64 b0 &&& b1) let o5 := b5 ^^^ (not64 b6 &&& b7) let o6 := b6 ^^^ (not64 b7 &&& b8) let o7 := b7 ^^^ (not64 b8 &&& b9) let o8 := b8 ^^^ (not64 b9 &&& b5) let o9 := b9 ^^^ (not64 b5 &&& b6) let o10 := b10 ^^^ (not64 b11 &&& b12) let o11 := b11 ^^^ (not64 b12 &&& b13) let o12 := b12 ^^^ (not64 b13 &&& b14) let o13 := b13 ^^^ (not64 b14 &&& b10) let o14 := b14 ^^^ (not64 b10 &&& b11) let o15 := b15 ^^^ (not64 b16 &&& b17) let o16 := b16 ^^^ (not64 b17 &&& b18) let o17 := b17 ^^^ (not64 b18 &&& b19) let o18 := b18 ^^^ (not64 b19 &&& b15) let o19 := b19 ^^^ (not64 b15 &&& b16) let o20 := b20 ^^^ (not64 b21 &&& b22) let o21 := b21 ^^^ (not64 b22 &&& b23) let o22 := b22 ^^^ (not64 b23 &&& b24) let o23 := b23 ^^^ (not64 b24 &&& b20) let o24 := b24 ^^^ (not64 b20 &&& b21) ⟨o0,o1,o2,o3,o4, o5,o6,o7,o8,o9, o10,o11,o12,o13,o14, o15,o16,o17,o18,o19, o20,o21,o22,o23,o24⟩\\ndef keccakRoundsAux (rnd : Nat) : Nat → KeccakState → KeccakState | 0, st => st | k + 1, st => keccakRoundsAux (rnd + 1) k (keccakRound st rnd)\\ndef keccakSponge (rate padByte outLen : Nat) (msg : List Nat) : List Nat := let st := keccakAbsorb rate padByte (msg.length + 1) keccakZero msg keccakSqueeze rate (outLen + 1) st outLen\\ndef keccakSqueeze (rate : Nat) : Nat → KeccakState → Nat → List Nat | 0, _, _ => [] | fuel + 1, st, rem => if rem == 0 then [] else if rem ≤ rate then keccakReadBlockAux st 0 rem else keccakReadBlockAux st 0 rate ++ keccakSqueeze rate fuel (keccakF1600 st) (rem - rate)\\ndef keccakXorByte (st : KeccakState) (pos b : Nat) : KeccakState := keccakXorLane st (pos / 8) ((b % 256) <<< ((pos % 8) * 8))\\ndef keccakXorBytes (st : KeccakState) (pos : Nat) : List Nat → KeccakState | [] => st | b :: bs => keccakXorBytes (keccakXorByte st pos b) (pos + 1) bs\\ndef keccakXorLane (st : KeccakState) (idx v : Nat) : KeccakState := match idx with | 0 => { st with a0 := st.a0 ^^^ v } | 1 => { st with a1 := st.a1 ^^^ v } | 2 => { st with a2 := st.a2 ^^^ v } | 3 => { st with a3 := st.a3 ^^^ v } | 4 => { st with a4 := st.a4 ^^^ v } | 5 => { st with a5 := st.a5 ^^^ v } | 6 => { st with a6 := st.a6 ^^^ v } | 7 => { st with a7 := st.a7 ^^^ v } | 8 => { st with a8 := st.a8 ^^^ v } | 9 => { st with a9 := st.a9 ^^^ v } | 10 => { st with a10 := st.a10 ^^^ v } | 11 => { st with a11 := st.a11 ^^^ v } | 12 => { st with a12 := st.a12 ^^^ v } | 13 => { st with a13 := st.a13 ^^^ v } | 14 => { st with a14 := st.a14 ^^^ v } | 15 => { st with a15 := st.a15 ^^^ v } | 16 => { st with a16 := st.a16 ^^^ v } | 17 => { st with a17 := st.a17 ^^^ v } | 18 => { st with a18 := st.a18 ^^^ v } | 19 => { st with a19 := st.a19 ^^^ v } | 20 => { st with a20 := st.a20 ^^^ v } | 21 => { st with a21 := st.a21 ^^^ v } | 22 => { st with a22 := st.a22 ^^^ v } | 23 => { st with a23 := st.a23 ^^^ v } | 24 => { st with a24 := st.a24 ^^^ v } | _ => st\\ndef keccakZero : KeccakState := ⟨0,0,0,0,0, 0,0,0,0,0, 0,0,0,0,0, 0,0,0,0,0, 0,0,0,0,0⟩\\ndef mask64 : Nat := 18446744073709551616\\n@[inline] def not64 (x : Nat) : Nat := (x % mask64) ^^^ allOnes64\\n@[inline] def rotl64 (x n : Nat) : Nat := let v := x % mask64 ((v <<< n) % mask64) ||| (v >>> (64 - n))\\ndef sha3_384 (msg : List Nat) : List Nat := keccakSponge 104 0x06 48 msg\\ndef sha3_512 (msg : List Nat) : List Nat := keccakSponge 72 0x06 64 msg\\ndef shake256 (outLen : Nat) (msg : List Nat) : List Nat := keccakSponge 136 0x1f outLen msg\\ndef shake256_32 (msg : List Nat) : List Nat := shake256 32 msg\",\"pure_spec_ast\":{\"entry_symbol\":\"keccak_f1600_exec\",\"invariants\":[\"exact_fips202_keccak_f1600_24_round_permutation\",\"exact_fips202_sha3_384_sha3_512_shake256_kat_vectors\",\"rate_boundary_padding_xor_domain_and_0x80_at_rate_minus_1\",\"reject_out_of_range_lengths_with_zero_output_mutation\"],\"max_input_bytes\":1024,\"modes\":{\"sha3_384\":{\"domain_pad_hex\":\"06\",\"final_pad_hex\":\"80\",\"op\":2,\"out_bytes\":48,\"rate_bytes\":104},\"sha3_512\":{\"domain_pad_hex\":\"06\",\"final_pad_hex\":\"80\",\"op\":3,\"out_bytes\":64,\"rate_bytes\":72},\"shake256\":{\"domain_pad_hex\":\"1f\",\"final_pad_hex\":\"80\",\"max_out_bytes\":256,\"op\":4,\"rate_bytes\":136}},\"permutation\":{\"lane_bits\":64,\"lanes\":25,\"rounds\":24,\"width_bits\":1600},\"return_codes\":{\"bad_msg_len\":-1,\"bad_out_len\":-2,\"ok\":0,\"unknown_op\":-44},\"standard\":\"NIST-FIPS-202\"},\"spec_sem_id\":\"noble-fips202-keccak-sha3-sem/v2\"}",
+  "contract_canonical_json": "{\"capabilities\":[\"crypto.fips202.keccak_f1600\",\"crypto.fips202.sha3\",\"crypto.fips202.shake256\"],\"oom_success_region\":{\"max_entry_bytes\":1024,\"min_free_arena_bytes\":1736,\"min_guaranteed_capacity\":1},\"ownership\":{\"disjoint_buffers\":[[\"state\",\"io\"]],\"frame_preserved_outside\":[\"state[0..200)\",\"io[0..1536)\"],\"memory_effect\":\"ram_only\"},\"sparse_grades\":{\"mmio_direct\":\"forbidden\",\"termination\":\"total_bounded_step\"},\"spec_id\":\"325349dfdc593612da255efffd2ee88b7ad2a762bccaf0b3f5d89d8ee428f80d\",\"types\":{\"entry_symbol\":\"keccak_f1600_exec\",\"params\":[{\"access\":\"writable_ram\",\"index\":0,\"kind\":\"buf.u8\",\"min_bytes\":200,\"name\":\"state\"},{\"access\":\"writable_ram\",\"index\":1,\"kind\":\"buf.u8\",\"min_bytes\":1536,\"name\":\"io\"},{\"index\":2,\"kind\":\"i64\",\"name\":\"op\"},{\"index\":3,\"kind\":\"i64\",\"name\":\"msg_len\"}],\"ret\":\"i64\"}}",
+  "abi_canonical_json": "{\"allowed_clobbers\":[\"r10\",\"r11\",\"r8\",\"r9\",\"rax\",\"rcx\",\"rdi\",\"rdx\",\"rsi\"],\"calling_conv\":\"sysv64\",\"contract_id\":\"fa824a1df1927f1cb69ecd5342e1aed73f970b3fcefaf22262b1d406f0cf0b8d\",\"max_stack_bytes\":1024,\"target\":\"x86_64-linux-sysv\"}",
+  "dossier": {
+    "assumption_ledger": [],
+    "behavioral_spec_binding": {
+      "canonical_behavioral_spec_blake3": "0df6795c0e9b81400e797d0b7b3cc5cbd8aeae6efd4c15ef2598924585cc80c8",
+      "lean_defs": [
+        "KeccakState",
+        "allOnes64",
+        "keccakAbsorb",
+        "keccakF1600",
+        "keccakGetLane",
+        "keccakRC",
+        "keccakReadBlockAux",
+        "keccakReadByte",
+        "keccakRound",
+        "keccakRoundsAux",
+        "keccakSponge",
+        "keccakSqueeze",
+        "keccakXorByte",
+        "keccakXorBytes",
+        "keccakXorLane",
+        "keccakZero",
+        "mask64",
+        "not64",
+        "rotl64",
+        "sha3_384",
+        "sha3_512",
+        "shake256",
+        "shake256_32"
+      ],
+      "lean_module": "verification/gpu-lower/proofs/NoblePqcLmsSem.lean"
+    },
+    "capability_manifest": [
+      "crypto.fips202.keccak_f1600",
+      "crypto.fips202.sha3",
+      "crypto.fips202.shake256"
+    ],
+    "decision_table": [
+      {
+        "case": "unknown op (!in {2, 3, 4})",
+        "mutation": "none (zero write footprint)",
+        "rc": -44
+      },
+      {
+        "case": "msg_len > 1024",
+        "mutation": "none (zero write footprint)",
+        "rc": -1
+      },
+      {
+        "case": "op=4 SHAKE256 out_len > 256 or < 0",
+        "mutation": "none (zero write footprint)",
+        "rc": -2
+      },
+      {
+        "case": "op=2 SHA3-384 valid len",
+        "mutation": "writes 48B digest to io[1024..1072)",
+        "rc": 0
+      },
+      {
+        "case": "op=3 SHA3-512 valid len",
+        "mutation": "writes 64B digest to io[1024..1088)",
+        "rc": 0
+      },
+      {
+        "case": "op=4 SHAKE256 valid len",
+        "mutation": "writes out_len bytes to io[1024..1024+out_len)",
+        "rc": 0
+      }
+    ],
+    "dual_spec_agreement": {
+      "agreed": true,
+      "agreement_blake3": "88b21c33855cda05dd5bc3a3f7fdd89b8a45b297415328602f6de0edd580503d",
+      "cases_checked": 263,
+      "exhaustive_cases": 13,
+      "outcome_counts": {
+        "ok": 263
+      },
+      "random_cases": 250
+    },
+    "frozen": true,
+    "identity": {
+      "abi_ids": [
+        {
+          "abi_id": "14f5baa04ac2b820ac5a229f288ae356223090d5696546755135e7946e0a2c72",
+          "calling_conv": "sysv64",
+          "fabric": "ooo_cpu",
+          "max_stack_bytes": 1024,
+          "target": "x86_64-linux-sysv"
+        }
+      ],
+      "contract_id": "fa824a1df1927f1cb69ecd5342e1aed73f970b3fcefaf22262b1d406f0cf0b8d",
+      "spec_binding_kind": "behavioral_lean_v2",
+      "spec_domain": "noble-spec/v2",
+      "spec_id": "325349dfdc593612da255efffd2ee88b7ad2a762bccaf0b3f5d89d8ee428f80d",
+      "spec_sem_id": "noble-fips202-keccak-sha3-sem/v2"
+    },
+    "mutation_kill_summary": {
+      "corpus_mutation_kill_rate": 1,
+      "independent_human_review_required": true,
+      "kill_rate": 1,
+      "killed_count": 8,
+      "mutation_evidence_scope": "test_corpus_discriminating_power_only_not_human_intent",
+      "results": [
+        {
+          "description": "Runs only 23 Keccak-f[1600] rounds instead of 24",
+          "id": "M1_rounds_23",
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": null,
+            "mutant_outcome": null,
+            "test_name": "kat_sha3_384_empty",
+            "violated_clause": "exact_fips202_behavioral_equality"
+          }
+        },
+        {
+          "description": "Uses SHAKE domain byte 0x1f instead of SHA3 0x06",
+          "id": "M2_wrong_sha3_domain_pad",
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": null,
+            "mutant_outcome": null,
+            "test_name": "kat_sha3_512_empty",
+            "violated_clause": "exact_fips202_behavioral_equality"
+          }
+        },
+        {
+          "description": "Omits final 0x80 pad10*1 bit at rate-1",
+          "id": "M3_missing_final_pad_0x80",
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": null,
+            "mutant_outcome": null,
+            "test_name": "kat_sha3_384_empty",
+            "violated_clause": "exact_fips202_behavioral_equality"
+          }
+        },
+        {
+          "description": "Omits iota round constant XOR in Keccak-f[1600]",
+          "id": "M4_skip_iota_rc",
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": null,
+            "mutant_outcome": null,
+            "test_name": "kat_sha3_512_empty",
+            "violated_clause": "exact_fips202_behavioral_equality"
+          }
+        },
+        {
+          "description": "Corrupts lane-1 rho rotation offset by +1",
+          "id": "M5_bad_rho_rotation",
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": null,
+            "mutant_outcome": null,
+            "test_name": "kat_shake256_empty_32",
+            "violated_clause": "exact_fips202_behavioral_equality"
+          }
+        },
+        {
+          "description": "Fails to reject msg_len > 1024",
+          "id": "M6_accept_oversized_msg",
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": null,
+            "mutant_outcome": null,
+            "test_name": "err_msg_too_long_1025",
+            "violated_clause": "exact_fips202_behavioral_equality"
+          }
+        },
+        {
+          "description": "Fails to reject SHAKE256 out_len > 256",
+          "id": "M7_accept_oversized_shake_out",
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": null,
+            "mutant_outcome": null,
+            "test_name": "err_shake_out_too_long_257",
+            "violated_clause": "exact_fips202_behavioral_equality"
+          }
+        },
+        {
+          "description": "Leaks non-empty digest bytes on rejected unknown_op error path",
+          "id": "M8_transient_output_mutation_on_error",
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": null,
+            "mutant_outcome": null,
+            "test_name": "err_unknown_op_99",
+            "violated_clause": "exact_fips202_behavioral_equality"
+          }
+        }
+      ],
+      "total_mutants": 8
+    },
+    "oom_success_region": {
+      "max_entry_bytes": 1024,
+      "min_free_arena_bytes": 1736,
+      "min_guaranteed_capacity": 1
+    },
+    "oracle_vectors": [
+      {
+        "expected": {
+          "digest_hex": "0c63a75b845e4f7d01107d852e4c2485c51a50aaaa94fc61995e71bbee983a2ac3713831264adb47fb6bd1e058d5f004",
+          "ok": true,
+          "rc": 0
+        },
+        "input": {
+          "msg_hex": "",
+          "op": 2,
+          "out_len": 48
+        },
+        "name": "kat_sha3_384_empty",
+        "vector_blake3": "7f20c70760a19e3e74e6c1e0952b717c5025789207f2aadf184011bb12ceba97"
+      },
+      {
+        "expected": {
+          "digest_hex": "a69f73cca23a9ac5c8b567dc185a756e97c982164fe25859e0d1dcc1475c80a615b2123af1f5f94c11e3e9402c3ac558f500199d95b6d3e301758586281dcd26",
+          "ok": true,
+          "rc": 0
+        },
+        "input": {
+          "msg_hex": "",
+          "op": 3,
+          "out_len": 64
+        },
+        "name": "kat_sha3_512_empty",
+        "vector_blake3": "283b483923a7eeda2b760baf62e72e30ee6c25d38545b1af522ffab883966738"
+      },
+      {
+        "expected": {
+          "digest_hex": "b751850b1a57168a5693cd924b6b096e08f621827444f70d884f5d0240d2712e10e116e9192af3c91a7ec57647e3934057340b4cf408d5a56592f8274eec53f0",
+          "ok": true,
+          "rc": 0
+        },
+        "input": {
+          "msg_hex": "616263",
+          "op": 3,
+          "out_len": 64
+        },
+        "name": "kat_sha3_512_abc",
+        "vector_blake3": "4ecb49d92f802f13787d7996cedc4afffcf1fb0933c49af301a20de840a5697b"
+      },
+      {
+        "expected": {
+          "digest_hex": "46b9dd2b0ba88d13233b3feb743eeb243fcd52ea62b81b82b50c27646ed5762f",
+          "ok": true,
+          "rc": 0
+        },
+        "input": {
+          "msg_hex": "",
+          "op": 4,
+          "out_len": 32
+        },
+        "name": "kat_shake256_empty_32",
+        "vector_blake3": "3410eca9799ebadc1c741f1b73f4d7896f9e9ed926c32403a1333eae21bc6680"
+      },
+      {
+        "expected": {
+          "digest_hex": "317bd009203bc79b064e53f8eccb632e0513872c9ec5c0a69496aef89671af21ed92a3b255480c5a0976ea49258ac08e",
+          "ok": true,
+          "rc": 0
+        },
+        "input": {
+          "msg_hex": "01",
+          "op": 2,
+          "out_len": 48
+        },
+        "name": "sha3_384_len_1",
+        "vector_blake3": "658940e2642dd8882b44eff2a974ddc85ff39daced535aa3e7fe0f90b0dba030"
+      },
+      {
+        "expected": {
+          "digest_hex": "a6aa1625e1e6524c917914ba0fab203b7f433f1cdc40678aeb8291d31dfaae2e3ca56d936255bdc36907ead47123d9a2f92fd3610e31ea706d879b7d42c680ff",
+          "ok": true,
+          "rc": 0
+        },
+        "input": {
+          "msg_hex": "01264b7095badf04294e7398bde2072c51769bc0e50a2f54799ec3e80d32577ca1c6eb10355a7fa4c9ee13385d82a7ccf1163b6085aacff4193e6388add2f71c41668bb0d5fa1f44",
+          "op": 3,
+          "out_len": 64
+        },
+        "name": "sha3_512_rate_exact_72",
+        "vector_blake3": "0b9bd6ec0249c89f946787962182016305428442fe591ff4150dd823dd106f59"
+      },
+      {
+        "expected": {
+          "digest_hex": "57ca42dcf87056474381b23d0d09b9763e90fe4ded841e560de8e8eef49a8666ac60d2adf9371f6f5a8743977e62a3d2",
+          "ok": true,
+          "rc": 0
+        },
+        "input": {
+          "msg_hex": "052a4f7499bee3082d52779cc1e60b30557a9fc4e90e33587da2c7ec11365b80a5caef14395e83a8cdf2173c6186abd0f51a3f6489aed3f81d42678cb1d6fb20456a8fb4d9fe23486d92b7dc01264b7095badf04294e7398bde2072c51769bc0e50a2f54799ec3",
+          "op": 2,
+          "out_len": 48
+        },
+        "name": "sha3_384_rate_minus_1_103",
+        "vector_blake3": "28731046e06acffaf02139d13d924602d6c25dcfc5befcdb8cd37418450068e4"
+      },
+      {
+        "expected": {
+          "digest_hex": "54c3b81076371a63666361ca093dd1942187cb5e5b969d6c71a5a224e9a7bb752b496a0961aef328ca1d427b329aef4586a61a1b36438cd2a383512574071655e394a24018858be0a1b5469f6083eae62711557f76802d814880a721c97efc0ba516c1b9443bffdf4852f85eb6727fe329ed1b39184089eafa93f503e10bd3f2eea27a93308e60c728cc20d1aedb7e13a9c3f47db5315c0c47b320ab3f99c3db727a410ee618c66c5df4e754ccae87acf2f0df654c37e63721072525ecb07189694da1be44827631",
+          "ok": true,
+          "rc": 0
+        },
+        "input": {
+          "msg_hex": "092e53789dc2e70c31567ba0c5ea0f34597ea3c8ed12375c81a6cbf0153a5f84a9cef3183d6287acd1f61b40658aafd4f91e43688db2d7fc21466b90b5daff24496e93b8dd02274c7196bbe0052a4f7499bee3082d52779cc1e60b30557a9fc4e90e33587da2c7ec11365b80a5caef14395e83a8cdf2173c6186abd0f51a3f6489aed3f81d42678cb1",
+          "op": 4,
+          "out_len": 200
+        },
+        "name": "shake256_multi_block_squeeze_200",
+        "vector_blake3": "1c59493298831e39100944edfecc7b441b32da75d388cc5a255e06e34a3a947f"
+      },
+      {
+        "expected": {
+          "digest_hex": "",
+          "ok": true,
+          "rc": 0
+        },
+        "input": {
+          "msg_hex": "aa",
+          "op": 4,
+          "out_len": 0
+        },
+        "name": "shake256_zero_out_len",
+        "vector_blake3": "03c93300167dd09eddd92742573596381d40ed5f4678cd13b1e05d85cebecc32"
+      },
+      {
+        "expected": {
+          "digest_hex": "",
+          "ok": false,
+          "rc": -44
+        },
+        "input": {
+          "msg_hex": "",
+          "op": 99,
+          "out_len": 0
+        },
+        "name": "err_unknown_op_99",
+        "vector_blake3": "c2d317db5c39d9e17f98b335db9e66e81e960473f66395ed3a34345583bab850"
+      },
+      {
+        "expected": {
+          "digest_hex": "",
+          "ok": false,
+          "rc": -1
+        },
+        "input": {
+          "msg_hex": "03284d7297bce1062b50759abfe4092e53789dc2e70c31567ba0c5ea0f34597ea3c8ed12375c81a6cbf0153a5f84a9cef3183d6287acd1f61b40658aafd4f91e43688db2d7fc21466b90b5daff24496e93b8dd02274c7196bbe0052a4f7499bee3082d52779cc1e60b30557a9fc4e90e33587da2c7ec11365b80a5caef14395e83a8cdf2173c6186abd0f51a3f6489aed3f81d42678cb1d6fb20456a8fb4d9fe23486d92b7dc01264b7095badf04294e7398bde2072c51769bc0e50a2f54799ec3e80d32577ca1c6eb10355a7fa4c9ee13385d82a7ccf1163b6085aacff4193e6388add2f71c41668bb0d5fa1f44698eb3d8fd22476c91b6db00254a6f94b9de03284d7297bce1062b50759abfe4092e53789dc2e70c31567ba0c5ea0f34597ea3c8ed12375c81a6cbf0153a5f84a9cef3183d6287acd1f61b40658aafd4f91e43688db2d7fc21466b90b5daff24496e93b8dd02274c7196bbe0052a4f7499bee3082d52779cc1e60b30557a9fc4e90e33587da2c7ec11365b80a5caef14395e83a8cdf2173c6186abd0f51a3f6489aed3f81d42678cb1d6fb20456a8fb4d9fe23486d92b7dc01264b7095badf04294e7398bde2072c51769bc0e50a2f54799ec3e80d32577ca1c6eb10355a7fa4c9ee13385d82a7ccf1163b6085aacff4193e6388add2f71c41668bb0d5fa1f44698eb3d8fd22476c91b6db00254a6f94b9de03284d7297bce1062b50759abfe4092e53789dc2e70c31567ba0c5ea0f34597ea3c8ed12375c81a6cbf0153a5f84a9cef3183d6287acd1f61b40658aafd4f91e43688db2d7fc21466b90b5daff24496e93b8dd02274c7196bbe0052a4f7499bee3082d52779cc1e60b30557a9fc4e90e33587da2c7ec11365b80a5caef14395e83a8cdf2173c6186abd0f51a3f6489aed3f81d42678cb1d6fb20456a8fb4d9fe23486d92b7dc01264b7095badf04294e7398bde2072c51769bc0e50a2f54799ec3e80d32577ca1c6eb10355a7fa4c9ee13385d82a7ccf1163b6085aacff4193e6388add2f71c41668bb0d5fa1f44698eb3d8fd22476c91b6db00254a6f94b9de03284d7297bce1062b50759abfe4092e53789dc2e70c31567ba0c5ea0f34597ea3c8ed12375c81a6cbf0153a5f84a9cef3183d6287acd1f61b40658aafd4f91e43688db2d7fc21466b90b5daff24496e93b8dd02274c7196bbe0052a4f7499bee3082d52779cc1e60b30557a9fc4e90e33587da2c7ec11365b80a5caef14395e83a8cdf2173c6186abd0f51a3f6489aed3f81d42678cb1d6fb20456a8fb4d9fe23486d92b7dc01264b7095badf04294e7398bde2072c51769bc0e50a2f54799ec3e80d32577ca1c6eb10355a7fa4c9ee13385d82a7ccf1163b6085aacff4193e6388add2f71c41668bb0d5fa1f44698eb3d8fd22476c91b6db00254a6f94b9de03",
+          "op": 2,
+          "out_len": 48
+        },
+        "name": "err_msg_too_long_1025",
+        "vector_blake3": "d607ae142551f5e739db995f488a12a1a86c6f9f522cebd76b9ca40e8b618732"
+      },
+      {
+        "expected": {
+          "digest_hex": "",
+          "ok": false,
+          "rc": -2
+        },
+        "input": {
+          "msg_hex": "00",
+          "op": 4,
+          "out_len": 257
+        },
+        "name": "err_shake_out_too_long_257",
+        "vector_blake3": "0a72de98d03f7d8ae06f11a50c86e9564c2fdd86bd7a699a6dc8f662c6f26912"
+      },
+      {
+        "expected": {
+          "digest_hex": "",
+          "ok": false,
+          "rc": -44
+        },
+        "input": {
+          "msg_hex": "",
+          "op": "18446744073709551615",
+          "out_len": 0
+        },
+        "name": "boundary_u64_max_sentinel_op",
+        "vector_blake3": "463dc9bd096600c7013412522e03ab1f6abb02b61c078127de57724e4f34a618"
+      }
+    ],
+    "pod_store_invariant": "ram_only_fixed_200B_state_and_1536B_io_zero_pointers",
+    "preconditions": {
+      "custom_predicates": [
+        "out_len_le_256"
+      ],
+      "disjoint_buffers": true,
+      "max_input_bytes": 1024,
+      "min_buffer_bytes": {
+        "io": 1536,
+        "state": 200
+      },
+      "required_alignment_bytes": 1,
+      "required_isa": [
+        "x86_64"
+      ]
+    },
+    "requirement_blake3": "0b2cc32f376c8f526c036bd71522100ba7aacfbebbd113e6612d20b3acbe7c9d",
+    "requirement_id": "NOBLE-FIPS202-KECCAK-SHA3-V2",
+    "requirement_text": "Content-addressed behavioral specification bound directly to canonical Lean 4 FIPS 202 definitions in verification/gpu-lower/proofs/NoblePqcLmsSem.lean (keccakF1600, keccakSponge, sha3_384, sha3_512, shake256). Rejects out-of-range message/output lengths and unknown ops with zero mutation.",
+    "reviewer_signoff": {
+      "note": "Bound to canonical Lean 4 definitions in NoblePqcLmsSem.lean; requires independent human approval before release admission.",
+      "self_generated_not_cryptographic_signature": true,
+      "spec_impl_separation_enforced": true,
+      "status": "front_gate_checked_pending_independent_human_approval"
+    },
+    "satisfiability_witnesses": [
+      {
+        "name": "kat_sha3_384_empty",
+        "ok": true,
+        "rc": 0
+      },
+      {
+        "name": "kat_sha3_512_empty",
+        "ok": true,
+        "rc": 0
+      },
+      {
+        "name": "kat_sha3_512_abc",
+        "ok": true,
+        "rc": 0
+      },
+      {
+        "name": "kat_shake256_empty_32",
+        "ok": true,
+        "rc": 0
+      },
+      {
+        "name": "sha3_384_len_1",
+        "ok": true,
+        "rc": 0
+      },
+      {
+        "name": "sha3_512_rate_exact_72",
+        "ok": true,
+        "rc": 0
+      },
+      {
+        "name": "sha3_384_rate_minus_1_103",
+        "ok": true,
+        "rc": 0
+      },
+      {
+        "name": "shake256_multi_block_squeeze_200",
+        "ok": true,
+        "rc": 0
+      },
+      {
+        "name": "shake256_zero_out_len",
+        "ok": true,
+        "rc": 0
+      },
+      {
+        "name": "err_unknown_op_99",
+        "ok": false,
+        "rc": -44
+      },
+      {
+        "name": "err_msg_too_long_1025",
+        "ok": false,
+        "rc": -1
+      },
+      {
+        "name": "err_shake_out_too_long_257",
+        "ok": false,
+        "rc": -2
+      },
+      {
+        "name": "boundary_u64_max_sentinel_op",
+        "ok": false,
+        "rc": -44
+      }
+    ],
+    "schema": "noble-spec-dossier/v2",
+    "spec_binding_kind": "behavioral_lean_v2",
+    "title": "NIST FIPS 202 Keccak-f[1600] / SHA3-384 / SHA3-512 / SHAKE256 Behavioral Spec v2",
+    "dossier_blake3": "35a0a9ffa2d102d47f5ac71df6405888c37f1ed7198c86fbb4674059f48113ba"
+  }
+}

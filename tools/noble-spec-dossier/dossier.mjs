@@ -26,6 +26,10 @@
  *  8. Human-Signable Spec Dossier Builder & Markdown Renderer (`buildSpecDossier`, `renderSpecDossierMarkdown`).
  */
 
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
 import {
   blake3Bytes,
   blake3Domain,
@@ -35,6 +39,8 @@ import {
   canonicalizeValue,
   domainBlake3Hex,
 } from './blake3.mjs';
+
+const DEFAULT_REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 
 export {
   blake3Bytes,
@@ -79,9 +85,24 @@ export const DIAGNOSTIC_CODES = Object.freeze({
     repair_class: 'spec_weak',
     repair_hint: 'One or more deliberately broken mutants survived; strengthen spec predicates or OOM success region.',
   },
+  E_SPEC_MISSING_BEHAVIORAL_BINDING: {
+    repair_class: 'spec_weak',
+    repair_hint:
+      'v2 behavioral spec dossiers MUST include a valid behavioral_spec_binding whose canonical_behavioral_spec_blake3 matches the on-disk canonical Lean spec definitions.',
+  },
   E_SUBSUMPTION_VIOLATED: {
     repair_class: 'subsumption_failed',
     repair_hint: 'Candidate contract/ABI violates pointwise grade, effect, clobber, stack, timing, or OOM subsumption.',
+  },
+  E_SUBSUMPTION_MISSING_PRECONDITION: {
+    repair_class: 'subsumption_failed',
+    repair_hint:
+      'Both baseline and candidate contracts MUST declare a non-empty structured preconditions object; omitting preconditions fails closed.',
+  },
+  E_SUBSUMPTION_STRONGER_PRECONDITION: {
+    repair_class: 'subsumption_failed',
+    repair_hint:
+      'Candidate contract imposes a stricter precondition than baseline (alignment, buffer floor, input limit, ISA, disjointness, or custom predicate); weaken candidate preconditions or retain baseline.',
   },
   E_SPEC_WRITE_FORBIDDEN: {
     repair_class: 'separation_violation',
@@ -225,12 +246,267 @@ export function classifyTargetFabric(target) {
  * ========================================================================= */
 
 export const DOMAIN_SPEC = 'noble-spec/v1';
+export const DOMAIN_SPEC_V2 = 'noble-spec/v2';
+export const DOMAIN_BEHAVIORAL_SPEC = 'noble-behavioral-spec/v2';
 export const DOMAIN_CONTRACT = 'noble-contract/v1';
 export const DOMAIN_ABI = 'noble-abi/v1';
 export const DOMAIN_REPR = 'noble-repr/v1';
 export const DOMAIN_IMPL_CERT = 'noble-impl-cert/v1';
 export const DOMAIN_SUBSUMPTION = 'noble-subsumption/v1';
 export const DOMAIN_DOSSIER = 'noble-spec-dossier/v1';
+export const DOMAIN_DOSSIER_V2 = 'noble-spec-dossier/v2';
+export const MUTATION_EVIDENCE_SCOPE = 'test_corpus_discriminating_power_only_not_human_intent';
+
+/**
+ * Strip Lean 4 line comments (`-- ...`) and nested block comments (`/- ... -/`)
+ * while preserving string literals (`"..."`) and newline boundaries.
+ */
+export function stripLeanComments(source) {
+  if (typeof source !== 'string') {
+    throw new Error('stripLeanComments requires a string');
+  }
+  const src = source.replace(/\r\n/g, '\n');
+  let out = '';
+  let i = 0;
+  let blockDepth = 0;
+  let inLineComment = false;
+  let inString = false;
+
+  while (i < src.length) {
+    const ch = src[i];
+    const next = i + 1 < src.length ? src[i + 1] : '';
+
+    if (inLineComment) {
+      if (ch === '\n') {
+        inLineComment = false;
+        out += '\n';
+      }
+      i++;
+      continue;
+    }
+
+    if (blockDepth > 0) {
+      if (ch === '/' && next === '-') {
+        blockDepth++;
+        i += 2;
+        continue;
+      }
+      if (ch === '-' && next === '/') {
+        blockDepth--;
+        if (blockDepth === 0) out += ' ';
+        i += 2;
+        continue;
+      }
+      if (ch === '\n') out += '\n';
+      i++;
+      continue;
+    }
+
+    if (inString) {
+      out += ch;
+      if (ch === '\\' && i + 1 < src.length) {
+        out += src[i + 1];
+        i += 2;
+        continue;
+      }
+      if (ch === '"') {
+        inString = false;
+      }
+      i++;
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      i++;
+      continue;
+    }
+
+    if (ch === '-' && next === '-') {
+      inLineComment = true;
+      i += 2;
+      continue;
+    }
+
+    if (ch === '/' && next === '-') {
+      blockDepth = 1;
+      i += 2;
+      continue;
+    }
+
+    out += ch;
+    i++;
+  }
+
+  return out;
+}
+
+/**
+ * Comment-strip and whitespace-canonicalize Lean 4 specification source.
+ * Collapses whitespace runs outside string literals to a single ASCII space so
+ * comments, docstrings, blank lines, and formatting changes are hash-invariant
+ * while any semantic token change mutates the canonical digest.
+ */
+export function canonicalizeLeanSource(source) {
+  const stripped = stripLeanComments(source);
+  let out = '';
+  let inString = false;
+  let prevSpace = true;
+
+  for (let i = 0; i < stripped.length; i++) {
+    const ch = stripped[i];
+    if (inString) {
+      out += ch;
+      if (ch === '\\' && i + 1 < stripped.length) {
+        out += stripped[i + 1];
+        i++;
+        continue;
+      }
+      if (ch === '"') {
+        inString = false;
+      }
+      prevSpace = false;
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      prevSpace = false;
+      continue;
+    }
+
+    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
+      if (!prevSpace) {
+        out += ' ';
+        prevSpace = true;
+      }
+      continue;
+    }
+
+    out += ch;
+    prevSpace = false;
+  }
+
+  return out.trim();
+}
+
+const LEAN_TOP_LEVEL_DECL_RE =
+  /^(?:@\[[^\]]+\]\s*)*(?:(?:private|protected|noncomputable|partial|unsafe|local)\s+)*(?:def|abbrev|structure|inductive|theorem|lemma|axiom|opaque|class|instance)\s+([A-Za-z_][A-Za-z0-9_'.]*)/;
+const LEAN_TOP_LEVEL_BOUNDARY_RE =
+  /^(?:@\[[^\]]+\]|(?:private|protected|noncomputable|partial|unsafe|local)\s+(?:def|abbrev|structure|inductive|theorem|lemma|axiom|opaque|class|instance)\b|(?:def|abbrev|structure|inductive|theorem|lemma|axiom|opaque|class|instance|namespace|end|section|open|import|variable|universe|set_option|attribute)\b|#)/;
+
+/**
+ * Extract top-level Lean 4 declarations from a module into a Map<declName, canonicalSource>.
+ */
+export function extractLeanDeclarations(source) {
+  const stripped = stripLeanComments(source);
+  const lines = stripped.split('\n');
+  const decls = new Map();
+
+  let currentName = null;
+  let currentLines = [];
+
+  function flush() {
+    if (currentName !== null) {
+      const canon = canonicalizeLeanSource(currentLines.join('\n'));
+      if (canon.length > 0) {
+        decls.set(currentName, canon);
+      }
+    }
+    currentName = null;
+    currentLines = [];
+  }
+
+  for (const line of lines) {
+    // Only column-0 (unindented) lines open or terminate a top-level declaration.
+    if (line.length > 0 && line[0] !== ' ' && line[0] !== '\t') {
+      const declMatch = line.match(LEAN_TOP_LEVEL_DECL_RE);
+      if (declMatch) {
+        flush();
+        currentName = declMatch[1];
+        currentLines = [line];
+        continue;
+      }
+      if (LEAN_TOP_LEVEL_BOUNDARY_RE.test(line)) {
+        flush();
+        continue;
+      }
+    }
+    if (currentName !== null) {
+      currentLines.push(line);
+    }
+  }
+  flush();
+
+  return decls;
+}
+
+function validateRelativeLeanModulePath(leanModule) {
+  if (typeof leanModule !== 'string' || leanModule.trim().length === 0) {
+    throw new Error('behavioral_spec_binding requires a non-empty relative lean_module path');
+  }
+  if (
+    leanModule.startsWith('/') ||
+    leanModule.includes('\\') ||
+    leanModule.includes('..') ||
+    leanModule.includes('/home/') ||
+    leanModule.includes('/Users/') ||
+    leanModule.includes('/tmp/') ||
+    !leanModule.endsWith('.lean')
+  ) {
+    throw new Error(`Invalid relative lean_module path (must be repo-relative .lean): ${leanModule}`);
+  }
+}
+
+/**
+ * Extract and hash canonical Lean behavioral specification definitions from disk.
+ */
+export function extractCanonicalLeanBehavioralSpec({ lean_module, lean_defs, repo_root = DEFAULT_REPO_ROOT }) {
+  validateRelativeLeanModulePath(lean_module);
+  if (!Array.isArray(lean_defs) || lean_defs.length === 0) {
+    throw new Error('extractCanonicalLeanBehavioralSpec requires non-empty lean_defs array');
+  }
+  const sortedDefs = sortedUniqueStrings(lean_defs);
+  const resolvedRoot = path.resolve(repo_root);
+  const fullPath = path.resolve(resolvedRoot, lean_module);
+  if (!fullPath.startsWith(resolvedRoot + path.sep)) {
+    throw new Error(`lean_module escapes repo_root: ${lean_module}`);
+  }
+  if (!fs.existsSync(fullPath)) {
+    throw new Error(`Referenced Lean spec module not found: ${lean_module}`);
+  }
+  const source = fs.readFileSync(fullPath, 'utf8');
+  const declMap = extractLeanDeclarations(source);
+  const extractedDefs = [];
+  const missingDefs = [];
+  for (const name of sortedDefs) {
+    const canon = declMap.get(name);
+    if (!canon) {
+      missingDefs.push(name);
+    } else {
+      extractedDefs.push({ name, canonical_source: canon });
+    }
+  }
+  if (missingDefs.length > 0) {
+    throw new Error(
+      `Lean spec module "${lean_module}" is missing referenced behavioral definition(s): ${missingDefs.join(', ')}`,
+    );
+  }
+  const canonical_behavioral_spec_source = extractedDefs.map((d) => d.canonical_source).join('\n');
+  const canonical_behavioral_spec_blake3 = blake3Domain(
+    DOMAIN_BEHAVIORAL_SPEC,
+    canonicalJson({ lean_module, defs: extractedDefs }),
+  );
+  return {
+    lean_module,
+    lean_defs: sortedDefs,
+    canonical_behavioral_spec_blake3,
+    canonical_behavioral_spec_source,
+    extracted_defs: extractedDefs,
+  };
+}
 
 /**
  * Canonical `noble-repr/v1` representation & dictionary-coherence identity:
@@ -287,24 +563,148 @@ export function normalizeSparseGrades(sparseGrades) {
 
 /**
  * Layer 1: Target-agnostic behavioral specification identity.
- *   spec_id = BLAKE3("noble-spec/v1", canon{pure_spec_ast, spec_sem_id})
+ *
+ * - v2 (`noble-spec/v2`, default when `behavioral_spec_source`, `behavioral_spec_binding`,
+ *   `lean_module`/`lean_defs`, or `spec_version: 'v2'` is provided):
+ *     spec_id = BLAKE3("noble-spec/v2", canon{
+ *       pure_spec_ast,
+ *       spec_sem_id,
+ *       behavioral_spec_binding: { lean_module, lean_defs, canonical_behavioral_spec_blake3 },
+ *       canonical_behavioral_spec_source
+ *     })
+ *   Hashes the actual comment-stripped, whitespace-canonicalized Lean behavioral
+ *   specification definitions alongside `pure_spec_ast` and `spec_sem_id`.
+ *
+ * - Legacy v1 (`noble-spec/v1`, explicitly tagged `"legacy_v1_config_only"`):
+ *     spec_id = BLAKE3("noble-spec/v1", canon{pure_spec_ast, spec_sem_id})
+ *   Preserved strictly for backward compatibility with existing frozen v1 dossiers.
  */
-export function computeSpecId({ pure_spec_ast, spec_sem_id }) {
+export function computeSpecId({
+  pure_spec_ast,
+  spec_sem_id,
+  behavioral_spec_source = null,
+  behavioral_spec_binding = null,
+  lean_module = null,
+  lean_defs = null,
+  repo_root = DEFAULT_REPO_ROOT,
+  spec_version = null,
+}) {
   if (!pure_spec_ast || typeof pure_spec_ast !== 'object') {
     throw new Error('computeSpecId requires pure_spec_ast object');
   }
   if (typeof spec_sem_id !== 'string' || spec_sem_id.length === 0) {
     throw new Error('computeSpecId requires non-empty spec_sem_id');
   }
+
+  const wantsV2 =
+    spec_version === 'v2' ||
+    behavioral_spec_source !== null ||
+    behavioral_spec_binding !== null ||
+    lean_module !== null ||
+    lean_defs !== null;
+
+  if (!wantsV2) {
+    const canonical = canonicalizeValue({
+      pure_spec_ast,
+      spec_sem_id,
+    });
+    const canonical_json = JSON.stringify(canonical);
+    const spec_id = blake3Domain(DOMAIN_SPEC, canonical_json);
+    return {
+      layer: 1,
+      domain: DOMAIN_SPEC,
+      spec_version: 'v1',
+      spec_binding_kind: 'legacy_v1_config_only',
+      behavioral_spec_binding: null,
+      spec_id,
+      spec_sem_id,
+      canonical_json,
+    };
+  }
+
+  const resolvedLeanModule = lean_module ?? behavioral_spec_binding?.lean_module ?? null;
+  const resolvedLeanDefs = lean_defs ?? behavioral_spec_binding?.lean_defs ?? null;
+
+  let canonicalBehavioralSource = null;
+  let binding = null;
+
+  if (resolvedLeanModule !== null || resolvedLeanDefs !== null) {
+    if (!resolvedLeanModule || !Array.isArray(resolvedLeanDefs) || resolvedLeanDefs.length === 0) {
+      const err = new Error(
+        'E_SPEC_MISSING_BEHAVIORAL_BINDING: v2 behavioral spec requires both non-empty lean_module and non-empty lean_defs',
+      );
+      err.code = 'E_SPEC_MISSING_BEHAVIORAL_BINDING';
+      throw err;
+    }
+    const extracted = extractCanonicalLeanBehavioralSpec({
+      lean_module: resolvedLeanModule,
+      lean_defs: resolvedLeanDefs,
+      repo_root,
+    });
+    if (
+      behavioral_spec_binding?.canonical_behavioral_spec_blake3 &&
+      behavioral_spec_binding.canonical_behavioral_spec_blake3 !== extracted.canonical_behavioral_spec_blake3
+    ) {
+      const err = new Error(
+        `E_SPEC_MISSING_BEHAVIORAL_BINDING: provided canonical_behavioral_spec_blake3 (${behavioral_spec_binding.canonical_behavioral_spec_blake3}) does not match on-disk Lean definitions (${extracted.canonical_behavioral_spec_blake3})`,
+      );
+      err.code = 'E_SPEC_MISSING_BEHAVIORAL_BINDING';
+      throw err;
+    }
+    canonicalBehavioralSource = extracted.canonical_behavioral_spec_source;
+    binding = {
+      lean_module: extracted.lean_module,
+      lean_defs: extracted.lean_defs,
+      canonical_behavioral_spec_blake3: extracted.canonical_behavioral_spec_blake3,
+    };
+  } else if (typeof behavioral_spec_source === 'string' && behavioral_spec_source.trim().length > 0) {
+    canonicalBehavioralSource = canonicalizeLeanSource(behavioral_spec_source);
+    if (canonicalBehavioralSource.length === 0) {
+      const err = new Error(
+        'E_SPEC_MISSING_BEHAVIORAL_BINDING: behavioral_spec_source is empty after stripping comments and whitespace',
+      );
+      err.code = 'E_SPEC_MISSING_BEHAVIORAL_BINDING';
+      throw err;
+    }
+    const canonicalHash = blake3Domain(DOMAIN_BEHAVIORAL_SPEC, canonicalBehavioralSource);
+    if (
+      behavioral_spec_binding?.canonical_behavioral_spec_blake3 &&
+      behavioral_spec_binding.canonical_behavioral_spec_blake3 !== canonicalHash
+    ) {
+      const err = new Error(
+        `E_SPEC_MISSING_BEHAVIORAL_BINDING: provided canonical_behavioral_spec_blake3 (${behavioral_spec_binding.canonical_behavioral_spec_blake3}) does not match behavioral_spec_source (${canonicalHash})`,
+      );
+      err.code = 'E_SPEC_MISSING_BEHAVIORAL_BINDING';
+      throw err;
+    }
+    binding = {
+      lean_module: null,
+      lean_defs: [],
+      canonical_behavioral_spec_blake3: canonicalHash,
+    };
+  } else {
+    const err = new Error(
+      'E_SPEC_MISSING_BEHAVIORAL_BINDING: v2 computeSpecId requires behavioral_spec_source or { lean_module, lean_defs }',
+    );
+    err.code = 'E_SPEC_MISSING_BEHAVIORAL_BINDING';
+    throw err;
+  }
+
   const canonical = canonicalizeValue({
     pure_spec_ast,
     spec_sem_id,
+    behavioral_spec_binding: binding,
+    canonical_behavioral_spec_source: canonicalBehavioralSource,
   });
   const canonical_json = JSON.stringify(canonical);
-  const spec_id = blake3Domain(DOMAIN_SPEC, canonical_json);
+  const spec_id = blake3Domain(DOMAIN_SPEC_V2, canonical_json);
   return {
     layer: 1,
-    domain: DOMAIN_SPEC,
+    domain: DOMAIN_SPEC_V2,
+    spec_version: 'v2',
+    spec_binding_kind: 'behavioral_lean_v2',
+    behavioral_spec_binding: binding,
+    canonical_behavioral_spec_source: canonicalBehavioralSource,
     spec_id,
     spec_sem_id,
     canonical_json,
@@ -523,12 +923,317 @@ const FLOAT_PRECISION_RANK = {
   approx: 1, // weaker / approximate
 };
 
+const PRECONDITION_FIELDS = new Set([
+  'min_buffer_bytes',
+  'max_input_bytes',
+  'required_alignment_bytes',
+  'required_isa',
+  'disjoint_buffers',
+  'custom_predicates',
+]);
+
+function unwrapPreconditionsInput(obj) {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
+  if (Object.prototype.hasOwnProperty.call(obj, 'preconditions')) {
+    return obj.preconditions;
+  }
+  if (
+    'spec_id' in obj ||
+    'contract_id' in obj ||
+    'abi_id' in obj ||
+    'capabilities' in obj ||
+    'precondition_strength' in obj
+  ) {
+    return null;
+  }
+  return obj;
+}
+
+function validateStructuredPreconditions(pre, roleLabel) {
+  if (!pre || typeof pre !== 'object' || Array.isArray(pre)) {
+    return {
+      ok: false,
+      reason: `${roleLabel}.preconditions is missing or not a structured object`,
+    };
+  }
+  const keys = Object.keys(pre);
+  if (keys.length === 0) {
+    return {
+      ok: false,
+      reason: `${roleLabel}.preconditions is empty; explicit structured preconditions are mandatory`,
+    };
+  }
+  for (const k of keys) {
+    if (!PRECONDITION_FIELDS.has(k)) {
+      return {
+        ok: false,
+        reason: `${roleLabel}.preconditions contains unrecognized field "${k}" (fail-closed)`,
+      };
+    }
+  }
+  if (pre.min_buffer_bytes !== undefined) {
+    if (!pre.min_buffer_bytes || typeof pre.min_buffer_bytes !== 'object' || Array.isArray(pre.min_buffer_bytes)) {
+      return { ok: false, reason: `${roleLabel}.preconditions.min_buffer_bytes must be a plain object` };
+    }
+    for (const [buf, bytes] of Object.entries(pre.min_buffer_bytes)) {
+      if (!Number.isInteger(bytes) || bytes < 0) {
+        return {
+          ok: false,
+          reason: `${roleLabel}.preconditions.min_buffer_bytes.${buf} must be a non-negative integer`,
+        };
+      }
+    }
+  }
+  if (pre.max_input_bytes !== undefined && pre.max_input_bytes !== null) {
+    if (!Number.isInteger(pre.max_input_bytes) || pre.max_input_bytes < 0) {
+      return {
+        ok: false,
+        reason: `${roleLabel}.preconditions.max_input_bytes must be null (unbounded) or a non-negative integer`,
+      };
+    }
+  }
+  if (pre.required_alignment_bytes !== undefined) {
+    if (!Number.isInteger(pre.required_alignment_bytes) || pre.required_alignment_bytes < 1) {
+      return {
+        ok: false,
+        reason: `${roleLabel}.preconditions.required_alignment_bytes must be a positive integer >= 1`,
+      };
+    }
+  }
+  if (pre.required_isa !== undefined) {
+    if (!Array.isArray(pre.required_isa) || pre.required_isa.some((x) => typeof x !== 'string' || x.length === 0)) {
+      return {
+        ok: false,
+        reason: `${roleLabel}.preconditions.required_isa must be an array of non-empty strings`,
+      };
+    }
+  }
+  if (pre.disjoint_buffers !== undefined && typeof pre.disjoint_buffers !== 'boolean') {
+    return {
+      ok: false,
+      reason: `${roleLabel}.preconditions.disjoint_buffers must be a boolean`,
+    };
+  }
+  if (pre.custom_predicates !== undefined) {
+    if (
+      !Array.isArray(pre.custom_predicates) ||
+      pre.custom_predicates.some((x) => typeof x !== 'string' || x.length === 0)
+    ) {
+      return {
+        ok: false,
+        reason: `${roleLabel}.preconditions.custom_predicates must be an array of non-empty strings`,
+      };
+    }
+  }
+  return { ok: true, preconditions: pre };
+}
+
+/**
+ * Mathematical implication check over the structured precondition lattice:
+ *   `baseline.preconditions => candidate.preconditions`
+ *
+ * Returns `ok: true, implies: true` iff `candidate` is AT MOST AS RESTRICTIVE as `baseline`
+ * on EVERY precondition dimension:
+ *  - `candidate.required_alignment_bytes <= baseline.required_alignment_bytes` AND divides it
+ *  - For every buffer `b`: `candidate.min_buffer_bytes[b] <= baseline.min_buffer_bytes[b]`
+ *  - `candidate.max_input_bytes >= baseline.max_input_bytes` (`null` = unbounded)
+ *  - `candidate.required_isa ⊆ baseline.required_isa`
+ *  - `candidate.disjoint_buffers => baseline.disjoint_buffers`
+ *  - `candidate.custom_predicates ⊆ baseline.custom_predicates`
+ *
+ * FAILS CLOSED with `E_SUBSUMPTION_MISSING_PRECONDITION` if either side omits or empties `preconditions`.
+ */
+export function preconditionImplies(baseline, candidate) {
+  const baseRaw = unwrapPreconditionsInput(baseline);
+  const candRaw = unwrapPreconditionsInput(candidate);
+  const baseCheck = validateStructuredPreconditions(baseRaw, 'baseline');
+  const candCheck = validateStructuredPreconditions(candRaw, 'candidate');
+
+  if (!baseCheck.ok || !candCheck.ok) {
+    const missingViolations = [];
+    if (!baseCheck.ok) {
+      missingViolations.push({
+        dimension: 'preconditions',
+        code: 'E_SUBSUMPTION_MISSING_PRECONDITION',
+        reason: baseCheck.reason,
+        new_val: candRaw ?? null,
+        old_val: baseRaw ?? null,
+      });
+    }
+    if (!candCheck.ok) {
+      missingViolations.push({
+        dimension: 'preconditions',
+        code: 'E_SUBSUMPTION_MISSING_PRECONDITION',
+        reason: candCheck.reason,
+        new_val: candRaw ?? null,
+        old_val: baseRaw ?? null,
+      });
+    }
+    return {
+      ok: false,
+      implies: false,
+      code: 'E_SUBSUMPTION_MISSING_PRECONDITION',
+      violations: missingViolations,
+      checked_dimensions: [],
+      diagnostic: makeDiagnostic(
+        'E_SUBSUMPTION_MISSING_PRECONDITION',
+        missingViolations.map((v) => v.reason).join('; '),
+        { violations: missingViolations },
+      ),
+    };
+  }
+
+  const basePre = baseCheck.preconditions;
+  const candPre = candCheck.preconditions;
+  const violations = [];
+  const checkedDimensions = [];
+
+  // 1. Required alignment: candAlign <= baseAlign AND (baseAlign % candAlign === 0)
+  const baseAlign = basePre.required_alignment_bytes ?? 1;
+  const candAlign = candPre.required_alignment_bytes ?? 1;
+  if (candAlign > baseAlign || baseAlign % candAlign !== 0) {
+    violations.push({
+      dimension: 'preconditions.required_alignment_bytes',
+      code: 'E_SUBSUMPTION_STRONGER_PRECONDITION',
+      reason: `Candidate requires stricter or non-dividing alignment (${candAlign} B) than baseline (${baseAlign} B)`,
+      new_val: candAlign,
+      old_val: baseAlign,
+    });
+  } else {
+    checkedDimensions.push(`preconditions.required_alignment_bytes:${candAlign}|${baseAlign}`);
+  }
+
+  // 2. Minimum buffer byte floors: candidate must require <= baseline for every buffer
+  const baseBufs = basePre.min_buffer_bytes || {};
+  const candBufs = candPre.min_buffer_bytes || {};
+  const candBufKeys = Object.keys(candBufs).sort();
+  for (const buf of candBufKeys) {
+    const candMin = candBufs[buf];
+    const baseMin = Object.prototype.hasOwnProperty.call(baseBufs, buf) ? baseBufs[buf] : 0;
+    if (candMin > baseMin) {
+      violations.push({
+        dimension: `preconditions.min_buffer_bytes.${buf}`,
+        code: 'E_SUBSUMPTION_STRONGER_PRECONDITION',
+        reason: `Candidate requires larger minimum buffer "${buf}" (${candMin} B) than baseline (${baseMin} B)`,
+        new_val: candMin,
+        old_val: baseMin,
+      });
+    } else {
+      checkedDimensions.push(`preconditions.min_buffer_bytes.${buf}:${candMin}<=${baseMin}`);
+    }
+  }
+
+  // 3. Max input bytes: candidate must accept >= baseline (`null` = unbounded)
+  const baseHasMax = Object.prototype.hasOwnProperty.call(basePre, 'max_input_bytes');
+  const candHasMax = Object.prototype.hasOwnProperty.call(candPre, 'max_input_bytes');
+  const baseMax = baseHasMax ? basePre.max_input_bytes : null;
+  const candMax = candHasMax ? candPre.max_input_bytes : null;
+  if (candMax !== null) {
+    if (baseMax === null) {
+      violations.push({
+        dimension: 'preconditions.max_input_bytes',
+        code: 'E_SUBSUMPTION_STRONGER_PRECONDITION',
+        reason: `Candidate caps input length at ${candMax} B where baseline accepts unbounded input`,
+        new_val: candMax,
+        old_val: null,
+      });
+    } else if (candMax < baseMax) {
+      violations.push({
+        dimension: 'preconditions.max_input_bytes',
+        code: 'E_SUBSUMPTION_STRONGER_PRECONDITION',
+        reason: `Candidate max_input_bytes (${candMax}) is smaller than baseline (${baseMax})`,
+        new_val: candMax,
+        old_val: baseMax,
+      });
+    } else {
+      checkedDimensions.push(`preconditions.max_input_bytes:${candMax}>=${baseMax}`);
+    }
+  } else {
+    checkedDimensions.push(`preconditions.max_input_bytes:unbounded>=${baseMax ?? 'unbounded'}`);
+  }
+
+  // 4. Required ISA subset: candIsa ⊆ baseIsa
+  const baseIsa = sortedUniqueStrings(basePre.required_isa || []);
+  const baseIsaSet = new Set(baseIsa);
+  const candIsa = sortedUniqueStrings(candPre.required_isa || []);
+  const extraIsa = candIsa.filter((x) => !baseIsaSet.has(x));
+  if (extraIsa.length > 0) {
+    violations.push({
+      dimension: 'preconditions.required_isa',
+      code: 'E_SUBSUMPTION_STRONGER_PRECONDITION',
+      reason: `Candidate requires ISA feature(s) not required by baseline: ${extraIsa.join(', ')}`,
+      extra_isa: extraIsa,
+      new_val: candIsa,
+      old_val: baseIsa,
+    });
+  } else {
+    checkedDimensions.push('preconditions.required_isa:subset');
+  }
+
+  // 5. Disjoint buffers implication: candDisjoint => baseDisjoint
+  const baseDisjoint = basePre.disjoint_buffers === true;
+  const candDisjoint = candPre.disjoint_buffers === true;
+  if (candDisjoint && !baseDisjoint) {
+    violations.push({
+      dimension: 'preconditions.disjoint_buffers',
+      code: 'E_SUBSUMPTION_STRONGER_PRECONDITION',
+      reason: 'Candidate requires disjoint_buffers=true whereas baseline allows aliased buffers (disjoint_buffers=false)',
+      new_val: candDisjoint,
+      old_val: baseDisjoint,
+    });
+  } else {
+    checkedDimensions.push(`preconditions.disjoint_buffers:${candDisjoint}=>${baseDisjoint}`);
+  }
+
+  // 6. Custom predicates subset: candPreds ⊆ basePreds
+  const basePreds = sortedUniqueStrings(basePre.custom_predicates || []);
+  const basePredSet = new Set(basePreds);
+  const candPreds = sortedUniqueStrings(candPre.custom_predicates || []);
+  const extraPreds = candPreds.filter((p) => !basePredSet.has(p));
+  if (extraPreds.length > 0) {
+    violations.push({
+      dimension: 'preconditions.custom_predicates',
+      code: 'E_SUBSUMPTION_STRONGER_PRECONDITION',
+      reason: `Candidate introduces extra precondition predicate(s) not assumed by baseline: ${extraPreds.join(', ')}`,
+      extra_predicates: extraPreds,
+      new_val: candPreds,
+      old_val: basePreds,
+    });
+  } else {
+    checkedDimensions.push('preconditions.custom_predicates:subset');
+  }
+
+  if (violations.length > 0) {
+    return {
+      ok: false,
+      implies: false,
+      code: 'E_SUBSUMPTION_STRONGER_PRECONDITION',
+      violations,
+      checked_dimensions: checkedDimensions,
+      diagnostic: makeDiagnostic(
+        'E_SUBSUMPTION_STRONGER_PRECONDITION',
+        `Candidate imposes stronger precondition(s) than baseline on ${violations.length} dimension(s): ${violations.map((v) => v.dimension).join(', ')}`,
+        { violations },
+      ),
+    };
+  }
+
+  return {
+    ok: true,
+    implies: true,
+    violations: [],
+    checked_dimensions: checkedDimensions,
+  };
+}
+
 /**
  * Checks directional subsumption `c_new ⊑ c_old` (can `c_new` safely replace `c_old`?).
  *
  * Accepts either contract-level objects or combined contract+ABI objects:
  *  - Same `spec_id`
- *  - Weaker-or-equal precondition (`precondition_strength`: lower number = weaker requirement)
+ *  - Mathematical precondition implication `preconditionImplies(c_old, c_new)` over structured
+ *    `preconditions` (FAILS CLOSED with `E_SUBSUMPTION_MISSING_PRECONDITION` if omitted/empty,
+ *    or `E_SUBSUMPTION_STRONGER_PRECONDITION` if candidate is stricter on any dimension)
  *  - Subset capabilities (`caps_new ⊆ caps_old`)
  *  - Tighter-or-equal stack (`max_stack_bytes_new <= max_stack_bytes_old`)
  *  - Subset clobbers (`clobbers_new ⊆ clobbers_old`)
@@ -555,18 +1260,16 @@ export function checkSubsumption(cNew, cOld) {
     checkedDimensions.push('spec_id:equal');
   }
 
-  // 2. Precondition strength (lower integer = weaker precondition; cNew must require <= cOld)
-  const preNew = cNew.precondition_strength ?? 0;
-  const preOld = cOld.precondition_strength ?? 0;
-  if (preNew > preOld) {
-    violations.push({
-      dimension: 'precondition_strength',
-      reason: 'New contract requires a stronger precondition than old contract',
-      new_val: preNew,
-      old_val: preOld,
-    });
+  // 2. Structured Precondition Implication Lattice (`baseline.preconditions => candidate.preconditions`)
+  const preResult = preconditionImplies(cOld, cNew);
+  if (!preResult.ok) {
+    for (const v of preResult.violations) {
+      violations.push(v);
+    }
   } else {
-    checkedDimensions.push(`precondition_strength:${preNew}<=${preOld}`);
+    for (const d of preResult.checked_dimensions) {
+      checkedDimensions.push(d);
+    }
   }
 
   // 3. Capabilities / effects subset
@@ -741,13 +1444,23 @@ export function checkSubsumption(cNew, cOld) {
   }
 
   if (violations.length > 0) {
+    let diagCode = 'E_SUBSUMPTION_VIOLATED';
+    const hasMissingPre = violations.some((v) => v.code === 'E_SUBSUMPTION_MISSING_PRECONDITION');
+    const hasStrongerPre = violations.some((v) => v.code === 'E_SUBSUMPTION_STRONGER_PRECONDITION');
+    const hasSpecMismatch = violations.some((v) => v.dimension === 'spec_id');
+    if (hasMissingPre) {
+      diagCode = 'E_SUBSUMPTION_MISSING_PRECONDITION';
+    } else if (hasStrongerPre && !hasSpecMismatch) {
+      diagCode = 'E_SUBSUMPTION_STRONGER_PRECONDITION';
+    }
     return {
       ok: false,
       subsumes: false,
+      code: diagCode,
       violations,
       checked_dimensions: checkedDimensions,
       diagnostic: makeDiagnostic(
-        'E_SUBSUMPTION_VIOLATED',
+        diagCode,
         `Candidate fails directional subsumption on ${violations.length} dimension(s): ${violations.map((v) => v.dimension).join(', ')}`,
         {
           new_id: cNew.abi_id || cNew.contract_id || null,
@@ -784,6 +1497,7 @@ export function enforceSpecWriteSeparation({ actor_role, target_field, dossier_f
     'spec_id',
     'pure_spec_ast',
     'spec_sem_id',
+    'behavioral_spec_binding',
     'dossier',
     'oom_success_region',
     'decision_table',
@@ -1007,9 +1721,13 @@ export function runMutationKillHarness({
     if (!check.ok) {
       return {
         ok: false,
+        corpus_mutation_kill_rate: 0,
+        mutation_kill_rate: 0,
         kill_rate: 0,
         killed_count: 0,
         total_mutants: mutants.length,
+        mutation_evidence_scope: MUTATION_EVIDENCE_SCOPE,
+        independent_human_review_required: true,
         diagnostic: makeDiagnostic(
           'E_REFUTED',
           `Reference spec failed its own specCheck on corpus item "${testCorpus[i].name}": ${check.violated_clause}`,
@@ -1056,32 +1774,136 @@ export function runMutationKillHarness({
   if (survived.length > 0) {
     return {
       ok: false,
+      corpus_mutation_kill_rate: killRate,
+      mutation_kill_rate: killRate,
       kill_rate: killRate,
       killed_count: killedCount,
       total_mutants: mutants.length,
       survived_mutants: survived,
+      mutation_evidence_scope: MUTATION_EVIDENCE_SCOPE,
+      independent_human_review_required: true,
       results,
       diagnostic: makeDiagnostic(
         'E_SPEC_MUTANT_SURVIVED',
         `Spec failed mutation gate: ${survived.length}/${mutants.length} mutant(s) survived (${survived.join(', ')}).`,
-        { survived_mutants: survived, kill_rate: killRate, killed_count: killedCount, total_mutants: mutants.length },
+        {
+          survived_mutants: survived,
+          corpus_mutation_kill_rate: killRate,
+          kill_rate: killRate,
+          killed_count: killedCount,
+          total_mutants: mutants.length,
+          mutation_evidence_scope: MUTATION_EVIDENCE_SCOPE,
+          independent_human_review_required: true,
+        },
       ),
     };
   }
 
   return {
     ok: true,
+    corpus_mutation_kill_rate: 1.0,
+    mutation_kill_rate: 1.0,
     kill_rate: 1.0,
     killed_count: killedCount,
     total_mutants: mutants.length,
     survived_mutants: [],
+    mutation_evidence_scope: MUTATION_EVIDENCE_SCOPE,
+    independent_human_review_required: true,
     results,
   };
 }
 
 /* =========================================================================
- * 10. Human-Signable Spec Dossier Builder & Markdown Renderer
+ * 10. Human-Signable Spec Dossier Builder, Verifier & Markdown Renderer
  * ========================================================================= */
+
+const NON_HUMAN_REVIEWER_RE =
+  /\b(agent|bot|verifier|front[_-]?gate|self|auto|synthetic|script|harness|ci|pipeline|llm|ai)\b/i;
+
+function isPlausibleHumanReviewerName(name) {
+  if (typeof name !== 'string') return false;
+  const trimmed = name.trim();
+  if (trimmed.length === 0) return false;
+  return !NON_HUMAN_REVIEWER_RE.test(trimmed);
+}
+
+/**
+ * Honestly evaluate whether a spec dossier has independent human approval.
+ * NEVER treats `self_generated_not_cryptographic_signature: true`, agent/front-gate
+ * signoffs, or missing approvals as `human_approved: true`.
+ */
+export function evaluateHumanApproval(dossier, approvalRecord = null) {
+  if (approvalRecord && typeof approvalRecord === 'object') {
+    if (approvalRecord.self_generated_not_cryptographic_signature === true) {
+      return {
+        human_approved: false,
+        approved_by: null,
+        reason: 'approval_record_marked_self_generated_not_cryptographic_signature',
+      };
+    }
+    const validSchema =
+      approvalRecord.schema === 'noble-spec-dossier-human-approval/v1' ||
+      approvalRecord.schema === 'noble-spec-dossier-lms-approval/v1';
+    const hashBound =
+      approvalRecord.dossier_blake3 === dossier?.dossier_blake3 &&
+      approvalRecord.spec_id === dossier?.identity?.spec_id;
+    const humanReviewer = isPlausibleHumanReviewerName(approvalRecord.approved_by);
+    if (validSchema && hashBound && humanReviewer) {
+      return {
+        human_approved: true,
+        approved_by: approvalRecord.approved_by.trim(),
+        approved_at_utc: approvalRecord.approved_at_utc ?? null,
+        approval_schema: approvalRecord.schema,
+        signature_kind: approvalRecord.signature_kind ?? approvalRecord.schema,
+      };
+    }
+    return {
+      human_approved: false,
+      approved_by: null,
+      reason: !validSchema
+        ? 'unrecognized_approval_record_schema'
+        : !hashBound
+          ? 'approval_record_hash_binding_mismatch'
+          : 'approval_record_missing_human_reviewer',
+    };
+  }
+
+  const signoff = dossier?.reviewer_signoff;
+  if (!signoff || typeof signoff !== 'object') {
+    return {
+      human_approved: false,
+      approved_by: null,
+      reason: 'missing_reviewer_signoff',
+    };
+  }
+  if (signoff.self_generated_not_cryptographic_signature === true) {
+    return {
+      human_approved: false,
+      approved_by: null,
+      reason: 'self_generated_not_cryptographic_signature',
+    };
+  }
+  if (
+    signoff.human_approved === true &&
+    isPlausibleHumanReviewerName(signoff.approved_by) &&
+    typeof signoff.approved_at_utc === 'string' &&
+    signoff.approved_at_utc.length > 0 &&
+    (typeof signoff.lms_signature === 'string' || typeof signoff.approval_signature === 'string')
+  ) {
+    return {
+      human_approved: true,
+      approved_by: signoff.approved_by.trim(),
+      approved_at_utc: signoff.approved_at_utc,
+      approval_schema: 'embedded_human_signoff',
+      signature_kind: signoff.lms_signature ? 'lms_signature' : 'approval_signature',
+    };
+  }
+  return {
+    human_approved: false,
+    approved_by: null,
+    reason: 'no_independent_human_approval',
+  };
+}
 
 export function buildSpecDossier({
   title,
@@ -1099,14 +1921,33 @@ export function buildSpecDossier({
   capability_manifest = [],
   oom_success_region = null,
   pod_store_invariant = null,
+  preconditions = null,
+  behavioral_spec_binding = null,
+  dossier_version = null,
   frozen = true,
   reviewer_signoff = null,
 }) {
   if (!dual_spec_result || !dual_spec_result.ok) {
     throw new Error('Cannot sign/build Spec Dossier without passing Dual-Spec agreement');
   }
-  if (!mutation_result || !mutation_result.ok || mutation_result.kill_rate !== 1.0) {
-    throw new Error('Cannot sign/build Spec Dossier without 100% mutation kill rate');
+  const effectiveKillRate = mutation_result?.corpus_mutation_kill_rate ?? mutation_result?.kill_rate;
+  if (!mutation_result || !mutation_result.ok || effectiveKillRate !== 1.0) {
+    throw new Error('Cannot sign/build Spec Dossier without 100% corpus mutation kill rate');
+  }
+
+  const resolvedBinding = behavioral_spec_binding ?? spec_layer?.behavioral_spec_binding ?? null;
+  const isV2 =
+    dossier_version === 'v2' ||
+    spec_layer?.domain === DOMAIN_SPEC_V2 ||
+    spec_layer?.spec_version === 'v2' ||
+    resolvedBinding !== null;
+
+  if (isV2 && (!resolvedBinding || typeof resolvedBinding !== 'object' || !resolvedBinding.canonical_behavioral_spec_blake3)) {
+    const err = new Error(
+      'E_SPEC_MISSING_BEHAVIORAL_BINDING: v2 Spec Dossier requires behavioral_spec_binding with canonical_behavioral_spec_blake3',
+    );
+    err.code = 'E_SPEC_MISSING_BEHAVIORAL_BINDING';
+    throw err;
   }
 
   const requirement_blake3 = blake3Domain('noble-requirement/v1', requirement_text);
@@ -1129,15 +1970,90 @@ export function buildSpecDossier({
     };
   });
 
+  if (!isV2) {
+    // Legacy v1 dossier shape preserved byte-for-byte for committed v1 frozen dossiers
+    // (`verify-release-claims.mjs --check-only`). `verifyDossier` explicitly labels these
+    // as `legacy_v1_config_only`.
+    const dossierCore = canonicalizeValue({
+      schema: DOMAIN_DOSSIER,
+      title,
+      requirement_id,
+      requirement_blake3,
+      requirement_text,
+      frozen,
+      identity: {
+        spec_id: spec_layer.spec_id,
+        spec_sem_id: spec_layer.spec_sem_id,
+        contract_id: contract_layer.contract_id,
+        abi_ids: abi_layers.map((a) => ({
+          abi_id: a.abi_id,
+          target: a.target,
+          calling_conv: a.calling_conv,
+          max_stack_bytes: a.max_stack_bytes,
+          fabric: a.fabric?.fabric || classifyTargetFabric(a.target).fabric,
+        })),
+      },
+      decision_table,
+      satisfiability_witnesses,
+      dual_spec_agreement: {
+        agreed: dual_spec_result.agreed,
+        cases_checked: dual_spec_result.cases_checked,
+        exhaustive_cases: dual_spec_result.exhaustive_cases,
+        random_cases: dual_spec_result.random_cases,
+        outcome_counts: dual_spec_result.outcome_counts,
+        agreement_blake3: dual_spec_result.agreement_blake3,
+      },
+      mutation_kill_summary: {
+        kill_rate: mutation_result.kill_rate,
+        killed_count: mutation_result.killed_count,
+        total_mutants: mutation_result.total_mutants,
+        results: mutation_result.results,
+      },
+      oracle_vectors: hashedVectors,
+      capability_manifest: sortedUniqueStrings(capability_manifest),
+      oom_success_region,
+      pod_store_invariant,
+      assumption_ledger: assumptionLedger,
+      reviewer_signoff,
+    });
+
+    const canonical_json = JSON.stringify(dossierCore);
+    const dossier_blake3 = blake3Domain(DOMAIN_DOSSIER, canonical_json);
+
+    return {
+      ...dossierCore,
+      dossier_blake3,
+    };
+  }
+
+  // v2 Behavioral-Spec-Bound Dossier (`noble-spec-dossier/v2`)
+  const resolvedPreconditions = preconditions ?? contract_layer?.preconditions ?? null;
+  if (resolvedPreconditions !== null) {
+    const preCheck = validateStructuredPreconditions(resolvedPreconditions, 'dossier');
+    if (!preCheck.ok) {
+      const err = new Error(`E_SUBSUMPTION_MISSING_PRECONDITION: ${preCheck.reason}`);
+      err.code = 'E_SUBSUMPTION_MISSING_PRECONDITION';
+      throw err;
+    }
+  }
+
   const dossierCore = canonicalizeValue({
-    schema: DOMAIN_DOSSIER,
+    schema: DOMAIN_DOSSIER_V2,
     title,
     requirement_id,
     requirement_blake3,
     requirement_text,
     frozen,
+    spec_binding_kind: 'behavioral_lean_v2',
+    behavioral_spec_binding: {
+      lean_module: resolvedBinding.lean_module ?? null,
+      lean_defs: Array.isArray(resolvedBinding.lean_defs) ? sortedUniqueStrings(resolvedBinding.lean_defs) : [],
+      canonical_behavioral_spec_blake3: resolvedBinding.canonical_behavioral_spec_blake3,
+    },
     identity: {
       spec_id: spec_layer.spec_id,
+      spec_domain: DOMAIN_SPEC_V2,
+      spec_binding_kind: 'behavioral_lean_v2',
       spec_sem_id: spec_layer.spec_sem_id,
       contract_id: contract_layer.contract_id,
       abi_ids: abi_layers.map((a) => ({
@@ -1148,6 +2064,7 @@ export function buildSpecDossier({
         fabric: a.fabric?.fabric || classifyTargetFabric(a.target).fabric,
       })),
     },
+    preconditions: resolvedPreconditions,
     decision_table,
     satisfiability_witnesses,
     dual_spec_agreement: {
@@ -1159,9 +2076,12 @@ export function buildSpecDossier({
       agreement_blake3: dual_spec_result.agreement_blake3,
     },
     mutation_kill_summary: {
-      kill_rate: mutation_result.kill_rate,
+      corpus_mutation_kill_rate: effectiveKillRate,
+      kill_rate: effectiveKillRate,
       killed_count: mutation_result.killed_count,
       total_mutants: mutation_result.total_mutants,
+      mutation_evidence_scope: MUTATION_EVIDENCE_SCOPE,
+      independent_human_review_required: true,
       results: mutation_result.results,
     },
     oracle_vectors: hashedVectors,
@@ -1173,7 +2093,7 @@ export function buildSpecDossier({
   });
 
   const canonical_json = JSON.stringify(dossierCore);
-  const dossier_blake3 = blake3Domain(DOMAIN_DOSSIER, canonical_json);
+  const dossier_blake3 = blake3Domain(DOMAIN_DOSSIER_V2, canonical_json);
 
   return {
     ...dossierCore,
@@ -1181,12 +2101,371 @@ export function buildSpecDossier({
   };
 }
 
+/**
+ * Fail-closed verifier for Noble Spec Dossiers (v2 behavioral-spec-bound or legacy v1).
+ *
+ * By default (`allow_legacy_v1 = false`), REQUIRES a valid `behavioral_spec_binding`
+ * whose on-disk canonical Lean definitions match `canonical_behavioral_spec_blake3`
+ * (`E_SPEC_MISSING_BEHAVIORAL_BINDING` if absent or diverged).
+ *
+ * Always explicitly reports:
+ *  - `spec_binding_kind`: `'behavioral_lean_v2'` | `'legacy_v1_config_only'`
+ *  - `human_approved`: `true | false` (NEVER treats `self_generated_not_cryptographic_signature` as true)
+ *  - `corpus_mutation_kill_rate`, `mutation_evidence_scope`, `independent_human_review_required: true`
+ */
+export function verifyDossier(dossierOrArtifact, options = {}) {
+  const { repo_root = DEFAULT_REPO_ROOT, allow_legacy_v1 = false, approval_record = null } = options;
+
+  if (!dossierOrArtifact || typeof dossierOrArtifact !== 'object') {
+    return {
+      ok: false,
+      code: 'E_CERT_INVALID_STEP',
+      human_approved: false,
+      mutation_evidence_scope: MUTATION_EVIDENCE_SCOPE,
+      independent_human_review_required: true,
+      diagnostic: makeDiagnostic('E_CERT_INVALID_STEP', 'verifyDossier requires a dossier or frozen artifact object', {}),
+    };
+  }
+
+  const outer = dossierOrArtifact.dossier ? dossierOrArtifact : null;
+  const dossier = outer ? outer.dossier : dossierOrArtifact;
+  if (!dossier || typeof dossier !== 'object') {
+    return {
+      ok: false,
+      code: 'E_CERT_INVALID_STEP',
+      human_approved: false,
+      mutation_evidence_scope: MUTATION_EVIDENCE_SCOPE,
+      independent_human_review_required: true,
+      diagnostic: makeDiagnostic('E_CERT_INVALID_STEP', 'Artifact is missing inner dossier object', {}),
+    };
+  }
+
+  const humanApproval = evaluateHumanApproval(dossier, approval_record);
+  const mutSummary = dossier.mutation_kill_summary || {};
+  const corpusKillRate = mutSummary.corpus_mutation_kill_rate ?? mutSummary.kill_rate ?? null;
+
+  // 1. Recompute dossier_blake3 integrity
+  const schemaDomain = dossier.schema === DOMAIN_DOSSIER_V2 ? DOMAIN_DOSSIER_V2 : DOMAIN_DOSSIER;
+  const { dossier_blake3: declaredDossierHash, ...core } = dossier;
+  const recomputedDossierHash = blake3Domain(schemaDomain, canonicalJson(core));
+  if (typeof declaredDossierHash !== 'string' || recomputedDossierHash !== declaredDossierHash.toLowerCase()) {
+    return {
+      ok: false,
+      code: 'E_CERT_INVALID_STEP',
+      spec_binding_kind: dossier.behavioral_spec_binding ? 'behavioral_lean_v2' : 'legacy_v1_config_only',
+      behavioral_spec_verified: false,
+      human_approved: humanApproval.human_approved,
+      human_approval: humanApproval,
+      corpus_mutation_kill_rate: corpusKillRate,
+      mutation_evidence_scope: MUTATION_EVIDENCE_SCOPE,
+      independent_human_review_required: true,
+      diagnostic: makeDiagnostic('E_CERT_INVALID_STEP', 'Dossier BLAKE3 mismatch: dossier contents were tampered', {
+        declared: declaredDossierHash ?? null,
+        recomputed: recomputedDossierHash,
+      }),
+    };
+  }
+
+  // 2. Check behavioral_spec_binding presence
+  const binding = dossier.behavioral_spec_binding ?? null;
+  if (!binding || typeof binding !== 'object') {
+    if (allow_legacy_v1 && dossier.schema === DOMAIN_DOSSIER) {
+      if (typeof outer?.spec_canonical_json === 'string') {
+        const recomputedV1 = blake3Domain(DOMAIN_SPEC, outer.spec_canonical_json);
+        if (recomputedV1 !== String(dossier.identity?.spec_id || '').toLowerCase()) {
+          return {
+            ok: false,
+            code: 'E_CERT_INVALID_STEP',
+            spec_binding_kind: 'legacy_v1_config_only',
+            behavioral_spec_verified: false,
+            human_approved: humanApproval.human_approved,
+            human_approval: humanApproval,
+            corpus_mutation_kill_rate: corpusKillRate,
+            mutation_evidence_scope: MUTATION_EVIDENCE_SCOPE,
+            independent_human_review_required: true,
+            diagnostic: makeDiagnostic('E_CERT_INVALID_STEP', 'Legacy v1 spec_id does not match spec_canonical_json', {
+              declared: dossier.identity?.spec_id ?? null,
+              recomputed: recomputedV1,
+            }),
+          };
+        }
+      }
+      return {
+        ok: true,
+        dossier_blake3: dossier.dossier_blake3,
+        spec_id: dossier.identity?.spec_id ?? null,
+        contract_id: dossier.identity?.contract_id ?? null,
+        spec_binding_kind: 'legacy_v1_config_only',
+        behavioral_spec_verified: false,
+        human_approved: humanApproval.human_approved,
+        human_approval: humanApproval,
+        corpus_mutation_kill_rate: corpusKillRate,
+        mutation_evidence_scope: MUTATION_EVIDENCE_SCOPE,
+        independent_human_review_required: true,
+      };
+    }
+
+    return {
+      ok: false,
+      code: 'E_SPEC_MISSING_BEHAVIORAL_BINDING',
+      spec_binding_kind: 'legacy_v1_config_only',
+      behavioral_spec_verified: false,
+      human_approved: humanApproval.human_approved,
+      human_approval: humanApproval,
+      corpus_mutation_kill_rate: corpusKillRate,
+      mutation_evidence_scope: MUTATION_EVIDENCE_SCOPE,
+      independent_human_review_required: true,
+      diagnostic: makeDiagnostic(
+        'E_SPEC_MISSING_BEHAVIORAL_BINDING',
+        'Dossier omits behavioral_spec_binding (legacy_v1_config_only dossiers fail closed unless allow_legacy_v1=true).',
+        { reason: 'missing_behavioral_spec_binding', dossier_blake3: dossier.dossier_blake3 },
+      ),
+    };
+  }
+
+  // 3. Validate behavioral_spec_binding fields & re-verify on-disk Lean definitions
+  if (
+    typeof binding.lean_module !== 'string' ||
+    binding.lean_module.length === 0 ||
+    !Array.isArray(binding.lean_defs) ||
+    binding.lean_defs.length === 0 ||
+    typeof binding.canonical_behavioral_spec_blake3 !== 'string' ||
+    !/^[0-9a-f]{64}$/.test(binding.canonical_behavioral_spec_blake3)
+  ) {
+    return {
+      ok: false,
+      code: 'E_SPEC_MISSING_BEHAVIORAL_BINDING',
+      spec_binding_kind: 'behavioral_lean_v2',
+      behavioral_spec_verified: false,
+      human_approved: humanApproval.human_approved,
+      human_approval: humanApproval,
+      corpus_mutation_kill_rate: corpusKillRate,
+      mutation_evidence_scope: MUTATION_EVIDENCE_SCOPE,
+      independent_human_review_required: true,
+      diagnostic: makeDiagnostic(
+        'E_SPEC_MISSING_BEHAVIORAL_BINDING',
+        'Dossier behavioral_spec_binding is malformed (requires non-empty lean_module, lean_defs, and 64-hex canonical_behavioral_spec_blake3).',
+        { reason: 'malformed_behavioral_spec_binding', behavioral_spec_binding: binding },
+      ),
+    };
+  }
+
+  let extracted;
+  try {
+    extracted = extractCanonicalLeanBehavioralSpec({
+      lean_module: binding.lean_module,
+      lean_defs: binding.lean_defs,
+      repo_root,
+    });
+  } catch (err) {
+    return {
+      ok: false,
+      code: 'E_SPEC_MISSING_BEHAVIORAL_BINDING',
+      spec_binding_kind: 'behavioral_lean_v2',
+      behavioral_spec_verified: false,
+      human_approved: humanApproval.human_approved,
+      human_approval: humanApproval,
+      corpus_mutation_kill_rate: corpusKillRate,
+      mutation_evidence_scope: MUTATION_EVIDENCE_SCOPE,
+      independent_human_review_required: true,
+      diagnostic: makeDiagnostic(
+        'E_SPEC_MISSING_BEHAVIORAL_BINDING',
+        `Failed to load canonical Lean behavioral spec definitions: ${err.message}`,
+        {
+          reason: 'lean_spec_extraction_failed',
+          lean_module: binding.lean_module,
+          lean_defs: binding.lean_defs,
+        },
+      ),
+    };
+  }
+
+  if (extracted.canonical_behavioral_spec_blake3 !== binding.canonical_behavioral_spec_blake3) {
+    return {
+      ok: false,
+      code: 'E_SPEC_MISSING_BEHAVIORAL_BINDING',
+      spec_binding_kind: 'behavioral_lean_v2',
+      behavioral_spec_verified: false,
+      human_approved: humanApproval.human_approved,
+      human_approval: humanApproval,
+      corpus_mutation_kill_rate: corpusKillRate,
+      mutation_evidence_scope: MUTATION_EVIDENCE_SCOPE,
+      independent_human_review_required: true,
+      diagnostic: makeDiagnostic(
+        'E_SPEC_MISSING_BEHAVIORAL_BINDING',
+        `On-disk Lean spec definitions in "${binding.lean_module}" diverged from dossier canonical_behavioral_spec_blake3.`,
+        {
+          reason: 'lean_spec_definition_hash_mismatch',
+          lean_module: binding.lean_module,
+          lean_defs: binding.lean_defs,
+          expected_blake3: binding.canonical_behavioral_spec_blake3,
+          actual_blake3: extracted.canonical_behavioral_spec_blake3,
+        },
+      ),
+    };
+  }
+
+  // 4. Verify outer spec_canonical_json, contract_canonical_json, abi_canonical_json if present
+  if (typeof outer?.spec_canonical_json === 'string') {
+    const recomputedSpecId = blake3Domain(DOMAIN_SPEC_V2, outer.spec_canonical_json);
+    if (recomputedSpecId !== String(dossier.identity?.spec_id || '').toLowerCase()) {
+      return {
+        ok: false,
+        code: 'E_SPEC_MISSING_BEHAVIORAL_BINDING',
+        spec_binding_kind: 'behavioral_lean_v2',
+        behavioral_spec_verified: false,
+        human_approved: humanApproval.human_approved,
+        human_approval: humanApproval,
+        corpus_mutation_kill_rate: corpusKillRate,
+        mutation_evidence_scope: MUTATION_EVIDENCE_SCOPE,
+        independent_human_review_required: true,
+        diagnostic: makeDiagnostic(
+          'E_SPEC_MISSING_BEHAVIORAL_BINDING',
+          'v2 spec_id does not match BLAKE3("noble-spec/v2", spec_canonical_json).',
+          {
+            reason: 'spec_id_v2_mismatch',
+            declared: dossier.identity?.spec_id ?? null,
+            recomputed: recomputedSpecId,
+          },
+        ),
+      };
+    }
+    let parsedSpec = null;
+    try {
+      parsedSpec = JSON.parse(outer.spec_canonical_json);
+    } catch {
+      parsedSpec = null;
+    }
+    if (
+      !parsedSpec ||
+      parsedSpec.behavioral_spec_binding?.canonical_behavioral_spec_blake3 !== extracted.canonical_behavioral_spec_blake3 ||
+      parsedSpec.canonical_behavioral_spec_source !== extracted.canonical_behavioral_spec_source
+    ) {
+      return {
+        ok: false,
+        code: 'E_SPEC_MISSING_BEHAVIORAL_BINDING',
+        spec_binding_kind: 'behavioral_lean_v2',
+        behavioral_spec_verified: false,
+        human_approved: humanApproval.human_approved,
+        human_approval: humanApproval,
+        corpus_mutation_kill_rate: corpusKillRate,
+        mutation_evidence_scope: MUTATION_EVIDENCE_SCOPE,
+        independent_human_review_required: true,
+        diagnostic: makeDiagnostic(
+          'E_SPEC_MISSING_BEHAVIORAL_BINDING',
+          'Outer spec_canonical_json behavioral spec payload does not match on-disk canonical Lean definitions.',
+          { reason: 'spec_canonical_json_behavioral_mismatch' },
+        ),
+      };
+    }
+  }
+
+  if (typeof outer?.contract_canonical_json === 'string') {
+    const recomputedContractId = blake3Domain(DOMAIN_CONTRACT, outer.contract_canonical_json);
+    if (recomputedContractId !== String(dossier.identity?.contract_id || '').toLowerCase()) {
+      return {
+        ok: false,
+        code: 'E_CERT_INVALID_STEP',
+        spec_binding_kind: 'behavioral_lean_v2',
+        behavioral_spec_verified: true,
+        human_approved: humanApproval.human_approved,
+        human_approval: humanApproval,
+        corpus_mutation_kill_rate: corpusKillRate,
+        mutation_evidence_scope: MUTATION_EVIDENCE_SCOPE,
+        independent_human_review_required: true,
+        diagnostic: makeDiagnostic('E_CERT_INVALID_STEP', 'contract_id mismatch against contract_canonical_json', {
+          declared: dossier.identity?.contract_id ?? null,
+          recomputed: recomputedContractId,
+        }),
+      };
+    }
+  }
+
+  if (typeof outer?.abi_canonical_json === 'string' && Array.isArray(dossier.identity?.abi_ids) && dossier.identity.abi_ids.length > 0) {
+    const recomputedAbiId = blake3Domain(DOMAIN_ABI, outer.abi_canonical_json);
+    if (recomputedAbiId !== String(dossier.identity.abi_ids[0]?.abi_id || '').toLowerCase()) {
+      return {
+        ok: false,
+        code: 'E_CERT_INVALID_STEP',
+        spec_binding_kind: 'behavioral_lean_v2',
+        behavioral_spec_verified: true,
+        human_approved: humanApproval.human_approved,
+        human_approval: humanApproval,
+        corpus_mutation_kill_rate: corpusKillRate,
+        mutation_evidence_scope: MUTATION_EVIDENCE_SCOPE,
+        independent_human_review_required: true,
+        diagnostic: makeDiagnostic('E_CERT_INVALID_STEP', 'abi_id mismatch against abi_canonical_json', {
+          declared: dossier.identity.abi_ids[0]?.abi_id ?? null,
+          recomputed: recomputedAbiId,
+        }),
+      };
+    }
+  }
+
+  // 5. Verify honest M2 mutation disclosure on v2 dossiers
+  if (
+    corpusKillRate !== 1.0 ||
+    mutSummary.mutation_evidence_scope !== MUTATION_EVIDENCE_SCOPE ||
+    mutSummary.independent_human_review_required !== true
+  ) {
+    return {
+      ok: false,
+      code: 'E_SPEC_MUTANT_SURVIVED',
+      spec_binding_kind: 'behavioral_lean_v2',
+      behavioral_spec_verified: true,
+      human_approved: humanApproval.human_approved,
+      human_approval: humanApproval,
+      corpus_mutation_kill_rate: corpusKillRate,
+      mutation_evidence_scope: mutSummary.mutation_evidence_scope ?? null,
+      independent_human_review_required: mutSummary.independent_human_review_required === true,
+      diagnostic: makeDiagnostic(
+        'E_SPEC_MUTANT_SURVIVED',
+        'v2 dossier mutation_kill_summary must report corpus_mutation_kill_rate=1.0, mutation_evidence_scope, and independent_human_review_required=true.',
+        {
+          corpus_mutation_kill_rate: corpusKillRate,
+          mutation_evidence_scope: mutSummary.mutation_evidence_scope ?? null,
+          independent_human_review_required: mutSummary.independent_human_review_required ?? null,
+        },
+      ),
+    };
+  }
+
+  return {
+    ok: true,
+    dossier_blake3: dossier.dossier_blake3,
+    spec_id: dossier.identity.spec_id,
+    contract_id: dossier.identity.contract_id,
+    abi_id: dossier.identity?.abi_ids?.[0]?.abi_id ?? null,
+    spec_binding_kind: 'behavioral_lean_v2',
+    behavioral_spec_verified: true,
+    behavioral_spec_binding: {
+      lean_module: extracted.lean_module,
+      lean_defs: extracted.lean_defs,
+      canonical_behavioral_spec_blake3: extracted.canonical_behavioral_spec_blake3,
+    },
+    human_approved: humanApproval.human_approved,
+    human_approval: humanApproval,
+    corpus_mutation_kill_rate: corpusKillRate,
+    mutation_evidence_scope: MUTATION_EVIDENCE_SCOPE,
+    independent_human_review_required: true,
+  };
+}
+
 export function renderSpecDossierMarkdown(dossier) {
   const lines = [];
+  const humanApproval = evaluateHumanApproval(dossier);
+  const corpusKillRate = dossier.mutation_kill_summary.corpus_mutation_kill_rate ?? dossier.mutation_kill_summary.kill_rate;
   lines.push(`# Noble Spec Dossier — ${dossier.title}`);
   lines.push('');
   lines.push(`- **Dossier BLAKE3:** \`${dossier.dossier_blake3}\``);
   lines.push(`- **Status:** ${dossier.frozen ? 'FROZEN (`spec_id` immutable — `E_SPEC_WRITE_FORBIDDEN` active for `impl_agent`)' : 'DRAFT'}`);
+  lines.push(`- **Spec Binding Kind:** \`${dossier.behavioral_spec_binding ? 'behavioral_lean_v2' : 'legacy_v1_config_only'}\``);
+  if (dossier.behavioral_spec_binding) {
+    lines.push(
+      `- **Behavioral Spec Binding:** \`${dossier.behavioral_spec_binding.lean_module}\` (${dossier.behavioral_spec_binding.lean_defs.length} defs, \`canonical_behavioral_spec_blake3=${dossier.behavioral_spec_binding.canonical_behavioral_spec_blake3.slice(0, 16)}…\`)`,
+    );
+  }
+  lines.push(`- **Human Approved:** \`${humanApproval.human_approved}\`${humanApproval.approved_by ? ` (\`${humanApproval.approved_by}\`)` : ` (\`${humanApproval.reason}\`)`}`);
   lines.push(`- **Requirement ID:** \`${dossier.requirement_id}\` (\`${dossier.requirement_blake3.slice(0, 16)}…\`)`);
   lines.push(`- **Layer 1 ` + '`spec_id`' + `:** \`${dossier.identity.spec_id}\``);
   lines.push(`- **Layer 2 ` + '`contract_id`' + `:** \`${dossier.identity.contract_id}\``);
@@ -1228,7 +2507,10 @@ export function renderSpecDossierMarkdown(dossier) {
   lines.push('## 5. Mutation Kill-Rate Harness');
   lines.push('');
   lines.push(
-    `- **Kill Rate:** **${dossier.mutation_kill_summary.killed_count}/${dossier.mutation_kill_summary.total_mutants} (${(dossier.mutation_kill_summary.kill_rate * 100).toFixed(1)}%)** — Fail-Closed Gate PASS`,
+    `- **Corpus Mutation Kill Rate:** **${dossier.mutation_kill_summary.killed_count}/${dossier.mutation_kill_summary.total_mutants} (${(corpusKillRate * 100).toFixed(1)}%)** — Fail-Closed Gate PASS`,
+  );
+  lines.push(
+    `- **Mutation Evidence Scope:** \`${MUTATION_EVIDENCE_SCOPE}\` (\`independent_human_review_required: true\`)`,
   );
   lines.push('');
   lines.push('| Mutant | Description | Status | Killed By (Test / Clause) |');
