@@ -1,0 +1,31 @@
+= Wave 10 Receipts: Reflective Pure-Lean AEAD E2E, Merkle Delta Proof Cache, Closed-Loop Iroh AI Factory, Adversarial Spec Red-Teamer & Vermilion Demand-Driven `vrml_norm`
+:scope: noble
+:repo: OnixResearch/noble-lang
+:tags: noble, wave10, reflective, aead, delta-cache, iroh, lattice, spec-redteam, vermilion, receipts
+:updated: 2026-12-09
+
+== 1. Executive Summary
+
+Wave 10 executed all 5 parallel tracks of the 100x roadmap across `OnixResearch/noble-lang` and upstream `brittonr/vermilion` with **zero bypass of 100% formal proofs**, **zero `#[allow]`**, **`#![forbid(unsafe_code)]`**, and **another downward TCB LOC ratchet (`45,127 -> 45,109`, `-59.79%` cumulative from Wave 1)**:
+
+1. **Fast Pure-Lean Reflective Ring/AEAD Framework + Composed RFC 8439 §2.8 ChaCha20-Poly1305 AEAD E2E:**
+   - `verification/gpu-lower/proofs/NobleReflectiveRingSem.lean` (**`1.255 s`** compile, **38** exported theorems): pure-Lean mod-`q` polynomial normalizer/checker, NTT/INTT linearity & butterfly roundtrips (`q = 3329` ML-KEM and `q = 8380417` ML-DSA), constant-time byte equality + zero-wipe, and constructive `NobleNonVacuous` witnesses.
+   - `verification/gpu-lower/proofs/NobleChaCha20Poly1305E2E.lean` (**`2.110 s`** compile, **15** exported theorems): universal RFC 8439 §2.8 `aeadOpen(aeadSeal(pt)) = some pt`, ANY-bit Poly1305 tag-tamper fail-closed zero-wipe, exact 114-byte RFC 8439 §2.8.2 Sunscreen test vector proved by pure kernel `rfl`, and verbatim 436-byte x86-64 machine-byte constant-time verify refinement over arbitrary `(stackMem0 : Mem)` + universal `havoc`.
+   - Triple-kernel PASS on BOTH modules (`nanoda_bin` 8 MiB `2,646` + `5,534` decls; `con-ron --verified --jobs=1` `2,363` + `5,050` decls; `leanchecker-paranoid --fresh --verbose` PASS; axioms strictly `⊆ ["propext", "Classical.choice", "Quot.sound"]`).
+   - `crates/noble-pcc/tests/chacha20_poly1305_e2e_proof.rs`: live `certify_option_b` + `BoundaryAuditLedger` + 4 fail-closed tamper controls (`2/2` PASS).
+2. **Content-Addressed Merkle Delta Proof Cache (`crates/noble-pcc/src/release/option_b_sandbox.rs`):**
+   - Added sealed zero-`Deserialize` `AdmittedBaseDeclCache`, `DeltaAnalysis`, `DeltaReplaySummary`, and `replay_option_b_export_triple_kernel_with_delta_cache` (exhaustive destructuring, zero `..` wildcards).
+   - Achieves **`99.49%` base hit (`389/391`, `delta_decls = 2`)** on real Option B exports, fails closed immediately with `E_OPTB_DELTA_BASE_DIGEST_MISMATCH` on forged `axiom propext : False` or mutated base declarations, keeps full triple-kernel replay mandatory, and cuts `noble-pcc` prod LOC by `-18` (`45,127 -> 45,109`).
+3. **Closed-Loop Autonomous Spec-to-Silicon Iroh AI Factory (`tools/noble-iroh-store/`, `scripts/noble`, `workflows/iroh-ai-factory.ncl`):**
+   - Added `AtomicFsSlotTable` (`src/fs_slot.rs`), `pull`, and bounded `watch-sync` over real `iroh 1.5.0` QUIC + `SubprocessWitnessVerifier` (`10/10` PASS, proving `format_validated_unreplayed` & tampered `artifact_blake3` rejected fail-closed and live-verified v1 -> v2 atomic hot-swap).
+   - Wired `scripts/noble pull` with `--` path safety and ancestor symlink checks; authored 5-stage typed Lattice Nickel DAG `workflows/iroh-ai-factory.ncl` with native `Merge` + `Condition` nodes.
+4. **6-Class Adversarial Spec Red-Teamer (`tools/noble-spec-dossier/spec-breaker.mjs` + `spec-breaker.test.mjs`):**
+   - Added `--red-team` / `--fail-on-exploit` (`E_SPEC_REDTEAM_EXPLOIT_FOUND` vs `status: "redteam_clean"`) covering `constant_degenerate`, `tail_truncation`, `off_by_one_boundary`, `non_canonical_accept`, `missing_failure_wipe`, and `unbounded_resource_dos` with structured plain-English human review counterexamples (`8/8` unit/red-team tests + `9/9` adversarial self-tests + `10/10` dossiers PASS).
+5. **Upstream Vermilion Demand-Driven Selective Spec Unfolding (`brittonr/vermilion` `c281608`):**
+   - Replaced eager module-wide `vrml_norm` spec unfolding with transitive reachability pruning (`Render.lean`: `buildSpecDeps`/`reachableSpecs`) and 4-stage demand-driven unfolding (`Obligations.lean`).
+   - **`pvh_pt_audit` (`--smt-budget 0`, zero Z3):** jumped `+62.7%` from `118/1,252` (`9.4%`, `21/54` fns) -> **`192/1,252` (`15.3%`, `24/54` fns, `+74` obs)**, proving `lemma_va_from_indices_2m` (`13/13`), `lemma_va_from_indices_4k` (`13/13`), and `lemma_same_4k_page_indices` (`12/12`) pure-Lean zero-Z3.
+   - **Non-regression & Parity:** 3-core hard gate **`680/680` (`100.0%`, `57/57` fns, `z3=false`)**, 8-module subtotal **`1,404/1,486` (`94.5%`, `0` regressions)**, differential parity (`c303..c320`) **`18/18` PASS**, `tests/off_domain_models.lean` PASS.
+
+== 2. Upstream Friction
+
+Upstream Friction: `brittonr/vermilion`: eager module-wide spec unfolding in `vrml_norm` and `Render.lean` -> fixed upstream in `brittonr/vermilion` `c28160893e4187a6bef2fb425a3fb204161cdde8`.
