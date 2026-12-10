@@ -198,7 +198,8 @@ pub fn verify_option_b_export_with_binding(
     let replay_verdict = match live_replay {
         Some(cfg) => {
             let LiveReplayConfig { ref lean_bin, timeout_ms } = *cfg;
-            let toolchain = PinnedToolchain::verify(lean_bin, &LeanTrustOptions::default()).map_err(WitnessCheckError::from_denial)?;
+            let strict_trust = LeanTrustOptions { expected_lean_sha256: None, expected_libleanshared_sha256: None, allow_unpinned_lean: false, allow_unpinned_semantics: false, expected_source_closure: None, expected_olean_blake3: BTreeMap::new(), require_pinned_oleans: false, allow_unpinned_base_cache: false };
+            let toolchain = PinnedToolchain::verify(lean_bin, &strict_trust).map_err(WitnessCheckError::from_denial)?;
             let verdict = replay_option_b_export_triple_kernel(&verified_export, &toolchain, timeout_ms).map_err(WitnessCheckError::from_denial)?;
             if verdict.trust_model() != RELEASE_TRUST_MODEL || verdict.nanoda_stack_size_bytes() != RELEASE_NANODA_STACK_BYTES || !verdict.leanchecker_paranoid_passed() {
                 return Err(werr("E_OPTB_REPLAY_POLICY", "triple-kernel replay verdict violated pinned policy"));
@@ -260,11 +261,12 @@ impl LiteNdjsonIndex {
         let mut levels = BTreeMap::from([(0u64, LiteLevel::Zero)]);
         let (mut exprs, mut theorems) = (BTreeMap::new(), BTreeMap::new());
         for (idx, line_res) in BufReader::new(raw_bytes).lines().enumerate() {
-            let line = line_res.map_err(|e| werr("E_OPTB_EXPORT_INVALID", format!("NDJSON read line {}: {e}", idx + 1)))?;
+            let line_no = idx.saturating_add(1);
+            let line = line_res.map_err(|e| werr("E_OPTB_EXPORT_INVALID", format!("NDJSON read line {line_no}: {e}")))?;
             let trimmed = line.trim();
             if trimmed.is_empty() { continue; }
             let item = parse_strict_json_object(trimmed)
-                .map_err(|e| werr("E_OPTB_EXPORT_INVALID", format!("strict NDJSON line {}: {e:?}", idx + 1)))?;
+                .map_err(|e| werr("E_OPTB_EXPORT_INVALID", format!("strict NDJSON line {line_no}: {e:?}")))?;
             if let Some(id) = item.get("in").and_then(serde_json::Value::as_u64) {
                 let next = item.get("str").and_then(|p| {
                     let pre = names.get(&p.get("pre")?.as_u64()?)?;
@@ -305,7 +307,7 @@ impl LiteNdjsonIndex {
         for _ in 0..64 {
             match self.levels.get(&id)? {
                 LiteLevel::Zero => return Some(depth),
-                LiteLevel::Succ(inner) => { depth += 1; id = *inner; }
+                LiteLevel::Succ(inner) => { depth = depth.saturating_add(1); id = *inner; }
                 LiteLevel::Other => return None,
             }
         }
@@ -316,18 +318,19 @@ impl LiteNdjsonIndex {
         if depth > MAX_AST_MATERIALIZE_DEPTH {
             return None;
         }
+        let next_d = depth.saturating_add(1);
         match self.exprs.get(&self.strip_mdata(id))? {
             LiteExpr::BVar(idx) => Some(OptionBExprAst::BVar(*idx)),
             LiteExpr::Sort(lvl) => Some(OptionBExprAst::Sort(self.level_to_nat(*lvl)?)),
             LiteExpr::Const(nid) => Some(OptionBExprAst::Const(self.names.get(nid)?.clone())),
-            LiteExpr::App(f, a) => Some(OptionBExprAst::app(self.materialize_ast(*f, depth + 1)?, self.materialize_ast(*a, depth + 1)?)),
-            LiteExpr::Lam(ty, body) => Some(OptionBExprAst::Lam { ty: Box::new(self.materialize_ast(*ty, depth + 1)?), body: Box::new(self.materialize_ast(*body, depth + 1)?) }),
-            LiteExpr::ForallE(ty, body) => Some(OptionBExprAst::ForallE { ty: Box::new(self.materialize_ast(*ty, depth + 1)?), body: Box::new(self.materialize_ast(*body, depth + 1)?) }),
-            LiteExpr::LetE(ty, val, body) => Some(OptionBExprAst::LetE { ty: Box::new(self.materialize_ast(*ty, depth + 1)?), val: Box::new(self.materialize_ast(*val, depth + 1)?), body: Box::new(self.materialize_ast(*body, depth + 1)?) }),
-            LiteExpr::Proj(tn, idx, st) => Some(OptionBExprAst::Proj { type_name: self.names.get(tn)?.clone(), idx: *idx, struct_expr: Box::new(self.materialize_ast(*st, depth + 1)?) }),
+            LiteExpr::App(f, a) => Some(OptionBExprAst::app(self.materialize_ast(*f, next_d)?, self.materialize_ast(*a, next_d)?)),
+            LiteExpr::Lam(ty, body) => Some(OptionBExprAst::Lam { ty: Box::new(self.materialize_ast(*ty, next_d)?), body: Box::new(self.materialize_ast(*body, next_d)?) }),
+            LiteExpr::ForallE(ty, body) => Some(OptionBExprAst::ForallE { ty: Box::new(self.materialize_ast(*ty, next_d)?), body: Box::new(self.materialize_ast(*body, next_d)?) }),
+            LiteExpr::LetE(ty, val, body) => Some(OptionBExprAst::LetE { ty: Box::new(self.materialize_ast(*ty, next_d)?), val: Box::new(self.materialize_ast(*val, next_d)?), body: Box::new(self.materialize_ast(*body, next_d)?) }),
+            LiteExpr::Proj(tn, idx, st) => Some(OptionBExprAst::Proj { type_name: self.names.get(tn)?.clone(), idx: *idx, struct_expr: Box::new(self.materialize_ast(*st, next_d)?) }),
             LiteExpr::NatVal(s) => Some(OptionBExprAst::NatVal(s.clone())),
             LiteExpr::StrVal(s) => Some(OptionBExprAst::StrVal(s.clone())),
-            LiteExpr::MData(inner) => self.materialize_ast(*inner, depth + 1),
+            LiteExpr::MData(inner) => self.materialize_ast(*inner, next_d),
         }
     }
 }

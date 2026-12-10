@@ -20,6 +20,11 @@ use noble_pcc::release::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::live_replay_so::{
+    replay_symbol_option_b_export, verify_pinned_replay_kernels, PackageSoLiveReplayConfig,
+    SymbolReplayTarget, UntrustedSymbolOptionBExport, VerifiedPinnedReplayKernels,
+    VerifiedReplayKernelPins,
+};
 use crate::package_so::{
     build_package_verdict, verify_package_so_base, BoundaryPackageSigningInputs,
     VerifiedPackageSoWitness,
@@ -56,7 +61,7 @@ pub fn canonical_symbol_receipt_bundle_signing_message(
         symbol_count,
     } = *inputs;
     let mut msg =
-        Vec::with_capacity(SYMBOL_RECEIPT_BUNDLE_LMS_SIGNING_DOMAIN.len() + 5 * 33 + 9);
+        Vec::with_capacity(SYMBOL_RECEIPT_BUNDLE_LMS_SIGNING_DOMAIN.len().saturating_add(174));
     msg.extend_from_slice(SYMBOL_RECEIPT_BUNDLE_LMS_SIGNING_DOMAIN.as_bytes());
     for part in [&spec_id, &contract_id, &abi_id, &so_blake3, &bundle_blake3] {
         msg.push(0u8);
@@ -145,6 +150,10 @@ pub struct UntrustedSymbolReceiptEntry {
     pub release_receipt_blake3: String,
     pub release_receipt: UntrustedReceipt,
     pub lms_receipt_signature_hex: Option<String>,
+    #[serde(default)]
+    pub option_b_export_path: Option<String>,
+    #[serde(default)]
+    pub option_b_export: Option<UntrustedSymbolOptionBExport>,
 }
 
 /// Untrusted JSON wire bundle binding every exported `.dynsym` symbol in a multi-symbol `.so`.
@@ -177,6 +186,15 @@ pub struct VerifiedSymbolReceiptEntry {
     receipt_blake3: String,
     con_ron_declarations_checked: usize,
     per_symbol_lms_authenticated: bool,
+    live_replayed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    nanoda_declarations_checked: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    leanchecker_paranoid_passed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    replayed_export_blake3: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    replayed_target_theorem: Option<String>,
 }
 
 impl VerifiedSymbolReceiptEntry {
@@ -184,7 +202,10 @@ impl VerifiedSymbolReceiptEntry {
     pub fn artifact_blake3(&self) -> &str { &self.artifact_blake3 }
     pub fn receipt_blake3(&self) -> &str { &self.receipt_blake3 }
     pub const fn size_bytes(&self) -> usize { self.size_bytes }
+    pub const fn con_ron_declarations_checked(&self) -> usize { self.con_ron_declarations_checked }
     pub const fn per_symbol_lms_authenticated(&self) -> bool { self.per_symbol_lms_authenticated }
+    pub const fn live_replayed(&self) -> bool { self.live_replayed }
+    pub const fn nanoda_declarations_checked(&self) -> Option<usize> { self.nanoda_declarations_checked }
 }
 
 /// Sealed multi-symbol receipt bundle verdict summary (`Serialize` ONLY, ZERO `Deserialize`).
@@ -195,8 +216,11 @@ pub struct VerifiedSymbolReceiptsSummary {
     exported_symbol_count: usize,
     verified_symbol_count: usize,
     all_exported_symbols_bound: bool,
+    live_replayed: bool,
     trust_model: &'static str,
     nanoda_stack_size_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pinned_kernel_sha256s: Option<VerifiedReplayKernelPins>,
     lms_leaf_index_q: u32,
     lms_pubkey_blake3: String,
     symbols: Vec<VerifiedSymbolReceiptEntry>,
@@ -207,6 +231,8 @@ impl VerifiedSymbolReceiptsSummary {
     pub const fn exported_symbol_count(&self) -> usize { self.exported_symbol_count }
     pub const fn verified_symbol_count(&self) -> usize { self.verified_symbol_count }
     pub const fn all_exported_symbols_bound(&self) -> bool { self.all_exported_symbols_bound }
+    pub const fn live_replayed(&self) -> bool { self.live_replayed }
+    pub fn pinned_kernel_sha256s(&self) -> Option<&VerifiedReplayKernelPins> { self.pinned_kernel_sha256s.as_ref() }
     pub fn symbols(&self) -> &[VerifiedSymbolReceiptEntry] { &self.symbols }
 }
 
@@ -215,6 +241,7 @@ fn verify_symbol_receipt_bundle(
     envelope_inputs: &BoundaryPackageSigningInputs,
     exported_symbols: &BTreeMap<String, ([u8; 32], usize, u64)>,
     pubkey: &LmsPublicKey,
+    mut live_replay: Option<(&PackageSoLiveReplayConfig, &mut VerifiedPinnedReplayKernels)>,
 ) -> Result<VerifiedSymbolReceiptsSummary, WitnessCheckError> {
     let parsed_val = parse_strict_json(
         raw_json,
@@ -294,6 +321,8 @@ fn verify_symbol_receipt_bundle(
                 ref release_receipt_blake3,
                 release_receipt: _,
                 lms_receipt_signature_hex: _,
+                option_b_export_path: _,
+                option_b_export: _,
             } = *s;
             SymbolReceiptDigestInput {
                 symbol_name,
@@ -355,6 +384,8 @@ fn verify_symbol_receipt_bundle(
             release_receipt_blake3,
             release_receipt,
             lms_receipt_signature_hex,
+            option_b_export_path,
+            option_b_export,
         } = entry;
 
         if symbol_name.trim().is_empty() {
@@ -379,12 +410,13 @@ fn verify_symbol_receipt_bundle(
             ));
         }
 
-        let _ = decode_strict_hex_32(&sym_spec_id, "symbol.spec_id")?;
-        let _ = decode_strict_hex_32(&sym_abi_id, "symbol.abi_id")?;
-        let _ = decode_strict_hex_32(&stmt_blake3, "symbol.stmt_blake3")?;
+        let sym_spec_b3 = decode_strict_hex_32(&sym_spec_id, "symbol.spec_id")?;
+        let sym_abi_b3 = decode_strict_hex_32(&sym_abi_id, "symbol.abi_id")?;
+        let sym_stmt_b3 = decode_strict_hex_32(&stmt_blake3, "symbol.stmt_blake3")?;
         let entry_art_b3 = decode_strict_hex_32(&artifact_blake3, "symbol.artifact_blake3")?;
         let claim_b3 = decode_strict_hex_32(&claim_id, "symbol.claim_id")?;
         let rcpt_b3 = decode_strict_hex_32(&release_receipt_blake3, "symbol.release_receipt_blake3")?;
+        let rcpt_export_b3 = decode_strict_hex_32(&release_receipt.export_blake3, "release_receipt.export_blake3")?;
 
         if entry_art_b3 != actual_slice_b3 {
             return Err(werr(
@@ -427,6 +459,40 @@ fn verify_symbol_receipt_bundle(
             None => false,
         };
 
+        let replay_verdict = match live_replay.as_mut() {
+            Some((cfg, kernels)) => Some(replay_symbol_option_b_export(
+                &SymbolReplayTarget {
+                    symbol_name: &symbol_name,
+                    spec_id: sym_spec_b3,
+                    contract_id: b_contract,
+                    abi_id: sym_abi_b3,
+                    actual_slice_b3,
+                    actual_slice_len: slice_len,
+                    expected_stmt_b3: sym_stmt_b3,
+                    expected_export_b3: rcpt_export_b3,
+                },
+                option_b_export.as_ref(),
+                option_b_export_path.as_deref(),
+                cfg.symbol_exports_dir.as_deref(),
+                kernels,
+                cfg.timeout_ms,
+            )?),
+            None => None,
+        };
+
+        let (con_ron_decls, sym_live_replayed, nan_decls, par_ok, rep_exp_b3, rep_thm) =
+            match replay_verdict {
+                Some(v) => (
+                    v.con_ron_declarations_checked,
+                    true,
+                    Some(v.nanoda_declarations_checked),
+                    Some(v.leanchecker_paranoid_passed),
+                    Some(v.export_blake3),
+                    Some(v.target_theorem),
+                ),
+                None => (validated.con_ron_declarations_checked(), false, None, None, None, None),
+            };
+
         verified_entries.push(VerifiedSymbolReceiptEntry {
             symbol_name,
             vaddr: sym_vaddr,
@@ -438,8 +504,13 @@ fn verify_symbol_receipt_bundle(
             claim_id,
             subject_kind: validated.subject_kind().to_string(),
             receipt_blake3: validated.receipt_blake3().to_string(),
-            con_ron_declarations_checked: validated.con_ron_declarations_checked(),
+            con_ron_declarations_checked: con_ron_decls,
             per_symbol_lms_authenticated,
+            live_replayed: sym_live_replayed,
+            nanoda_declarations_checked: nan_decls,
+            leanchecker_paranoid_passed: par_ok,
+            replayed_export_blake3: rep_exp_b3,
+            replayed_target_theorem: rep_thm,
         });
     }
 
@@ -453,6 +524,10 @@ fn verify_symbol_receipt_bundle(
     }
 
     verified_entries.sort_by(|a, b| a.vaddr.cmp(&b.vaddr));
+    let all_live_replayed = live_replay.is_some()
+        && !verified_entries.is_empty()
+        && verified_entries.iter().all(|e| e.live_replayed);
+    let pinned_kernel_sha256s = live_replay.map(|(_, k)| k.pins());
 
     Ok(VerifiedSymbolReceiptsSummary {
         bundle_schema: schema,
@@ -460,8 +535,10 @@ fn verify_symbol_receipt_bundle(
         exported_symbol_count: exported_symbols.len(),
         verified_symbol_count: verified_entries.len(),
         all_exported_symbols_bound: true,
+        live_replayed: all_live_replayed,
         trust_model: RELEASE_TRUST_MODEL,
         nanoda_stack_size_bytes: RELEASE_NANODA_STACK_BYTES,
+        pinned_kernel_sha256s,
         lms_leaf_index_q: verified_sig.leaf_index_q(),
         lms_pubkey_blake3: verified_sig.pubkey_blake3().to_string(),
         symbols: verified_entries,
@@ -469,8 +546,45 @@ fn verify_symbol_receipt_bundle(
 }
 
 /// Static zero-`unsafe` verification of a single- or multi-symbol `.so` with optional
-/// LMS-authenticated per-symbol `ReleaseReceipt` bundle (`--symbol-receipts`) and explicit
-/// `--require-replayed` fail-closed guard.
+/// LMS-authenticated per-symbol `ReleaseReceipt` bundle (`--symbol-receipts`) and optional
+/// live Option B independent-kernel replay (`--require-replayed`).
+pub fn verify_package_so_with_live_replay(
+    so_bytes: &[u8],
+    manifest_json: &str,
+    pubkey: &LmsPublicKey,
+    symbol_override: Option<&str>,
+    symbol_receipts_json: Option<&str>,
+    live_replay: Option<&PackageSoLiveReplayConfig>,
+) -> Result<VerifiedPackageSoWitness, WitnessCheckError> {
+    let mut verified_kernels = match live_replay {
+        Some(cfg) => {
+            if symbol_receipts_json.is_none() {
+                return Err(werr(
+                    "E_WITNESS_LIVE_REPLAY_REQUIRED",
+                    "--require-replayed requires --symbol-receipts <BUNDLE> and per-symbol Option B NDJSON exports",
+                ));
+            }
+            Some((cfg, verify_pinned_replay_kernels(cfg)?))
+        }
+        None => None,
+    };
+    let (schema_str, inputs, audited, leaf_q, pubkey_b3) =
+        verify_package_so_base(so_bytes, manifest_json, pubkey, symbol_override)?;
+    let summary = match symbol_receipts_json {
+        Some(raw_receipts) => Some(verify_symbol_receipt_bundle(
+            raw_receipts,
+            &inputs,
+            &audited.exported_symbols,
+            pubkey,
+            verified_kernels.as_mut().map(|(c, k)| (*c, k)),
+        )?),
+        None => None,
+    };
+    Ok(build_package_verdict(schema_str, &inputs, audited, leaf_q, pubkey_b3, summary))
+}
+
+/// Backward-compatible entrypoint: offline `--symbol-receipts` verification, failing closed
+/// with `E_WITNESS_LIVE_REPLAY_REQUIRED` when `require_replayed` is set without export config.
 pub fn verify_package_so_with_receipts(
     so_bytes: &[u8],
     manifest_json: &str,
@@ -482,19 +596,15 @@ pub fn verify_package_so_with_receipts(
     if require_replayed {
         return Err(werr(
             "E_WITNESS_LIVE_REPLAY_REQUIRED",
-            "verify-package-so is strictly offline/static-only and never fabricates live_replayed=true; run verify-option-b-export --live-replay for live triple-kernel replay",
+            "verify-package-so --require-replayed requires per-symbol Option B exports via verify_package_so_with_live_replay or --symbol-exports-dir",
         ));
     }
-    let (schema_str, inputs, audited, leaf_q, pubkey_b3) =
-        verify_package_so_base(so_bytes, manifest_json, pubkey, symbol_override)?;
-    let summary = match symbol_receipts_json {
-        Some(raw_receipts) => Some(verify_symbol_receipt_bundle(
-            raw_receipts,
-            &inputs,
-            &audited.exported_symbols,
-            pubkey,
-        )?),
-        None => None,
-    };
-    Ok(build_package_verdict(schema_str, &inputs, audited, leaf_q, pubkey_b3, summary))
+    verify_package_so_with_live_replay(
+        so_bytes,
+        manifest_json,
+        pubkey,
+        symbol_override,
+        symbol_receipts_json,
+        None,
+    )
 }

@@ -19,6 +19,7 @@ use noble_pcc_core::elf64_loader::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::live_replay_so::{LIVE_OPTION_B_DUAL_KERNEL_MODE, LIVE_REPLAYED_VERIFIED_STATUS};
 use crate::multisym_so::{VerifiedSymbolReceiptsSummary, OFFLINE_SYMBOL_RECEIPTS_MODE, SYMBOL_RECEIPTS_ADMITTED_STATUS};
 use crate::{decode_strict_hex_32, parse_strict_json, werr, WitnessCheckError, OFFLINE_FORMAT_VALIDATED_STATUS, OFFLINE_STRUCTURAL_MODE};
 
@@ -88,7 +89,7 @@ pub fn canonical_boundary_package_signing_message(inputs: &BoundaryPackageSignin
         spec_id, contract_id, abi_id, dossier_blake3, so_blake3, impl_cert_blake3,
         merkle_v2_blake3, static_stack_bound_bytes, receipt_blake3, symbol_text_blake3, claim_id,
     } = *inputs;
-    let mut msg = Vec::with_capacity(BOUNDARY_PACKAGE_LMS_SIGNING_DOMAIN.len() + 1 + 10 * 33 + 8);
+    let mut msg = Vec::with_capacity(BOUNDARY_PACKAGE_LMS_SIGNING_DOMAIN.len().saturating_add(339));
     msg.extend_from_slice(BOUNDARY_PACKAGE_LMS_SIGNING_DOMAIN.as_bytes());
     for part in [&spec_id, &contract_id, &abi_id, &dossier_blake3, &so_blake3, &impl_cert_blake3, &merkle_v2_blake3] {
         msg.push(0u8);
@@ -223,6 +224,8 @@ impl VerifiedPackageSoWitness {
     pub const fn admitted(&self) -> bool { self.admitted }
     pub const fn verified(&self) -> bool { self.verified }
     pub const fn live_replayed(&self) -> bool { self.live_replayed }
+    pub const fn independent_kernel_verified(&self) -> bool { self.independent_kernel_verified }
+    pub const fn verification_mode(&self) -> &'static str { self.verification_mode }
     pub fn so_blake3(&self) -> &str { &self.so_blake3 }
     pub fn artifact_blake3(&self) -> &str { &self.artifact_blake3 }
     pub const fn unverified_text_bytes(&self) -> u64 { self.unverified_text_bytes }
@@ -262,7 +265,7 @@ fn map_vaddr_range_in_pt_loads<'a>(
             if (seg.p_flags & PF_R) == 0 || (seg.p_flags & PF_X) != 0 {
                 return Err(werr("E_WITNESS_ELF_DYNAMIC_VIEW_MISMATCH", format!("covering PT_LOAD for {label} has invalid flags 0x{:x}", seg.p_flags)));
             }
-            let mapped_off = seg.p_offset.checked_add(vaddr - seg.p_vaddr).and_then(|v| usize::try_from(v).ok())
+            let mapped_off = seg.p_offset.checked_add(vaddr.saturating_sub(seg.p_vaddr)).and_then(|v| usize::try_from(v).ok())
                 .ok_or_else(|| werr("E_WITNESS_ELF_DYNAMIC_VIEW_MISMATCH", format!("{label} mapped offset overflow")))?;
             let len = usize::try_from(size).map_err(|_| werr("E_WITNESS_ELF_DYNAMIC_VIEW_MISMATCH", format!("{label} size overflow")))?;
             let mapped_end = mapped_off.checked_add(len).filter(|&e| e <= so_bytes.len())
@@ -287,21 +290,21 @@ fn audit_pt_dynamic(so_bytes: &[u8], phoff: usize, phnum: usize, pt_loads: &[PtL
         let base = idx.checked_mul(usize::from(ELF64_PHENTSIZE)).and_then(|o| phoff.checked_add(o))
             .ok_or_else(|| werr("E_WITNESS_ELF_PHDR", "PHDR overflow"))?;
         let p_type = read_u32_le(so_bytes, base).ok_or_else(|| werr("E_WITNESS_ELF_PHDR", "PHDR truncated"))?;
-        let p_flags = read_u32_le(so_bytes, base + 4).ok_or_else(|| werr("E_WITNESS_ELF_PHDR", "PHDR flags truncated"))?;
+        let p_flags = read_u32_le(so_bytes, base.saturating_add(4)).ok_or_else(|| werr("E_WITNESS_ELF_PHDR", "PHDR flags truncated"))?;
         if p_type == PT_INTERP { return Err(werr("E_WITNESS_ELF_INTERP_FORBIDDEN", "ELF contains forbidden PT_INTERP program header")); }
         if p_type == PT_TLS { return Err(werr("E_WITNESS_ELF_TLS_FORBIDDEN", "ELF contains forbidden PT_TLS program header")); }
         if p_type == PT_GNU_STACK {
             if (p_flags & PF_X) != 0 { return Err(werr("E_WITNESS_ELF_EXEC_STACK_FORBIDDEN", format!("PT_GNU_STACK has forbidden PF_X (0x{p_flags:x})"))); }
-            gnu_stack_count += 1;
+            gnu_stack_count = gnu_stack_count.saturating_add(1);
             continue;
         }
         if p_type != PT_DYNAMIC { continue; }
-        pt_dynamic_count += 1;
+        pt_dynamic_count = pt_dynamic_count.saturating_add(1);
         if pt_dynamic_count > 1 { return Err(werr("E_WITNESS_ELF_PHDR", "ELF contains multiple PT_DYNAMIC program headers")); }
-        let p_off_u64 = read_u64_le(so_bytes, base + 8).ok_or_else(|| werr("E_WITNESS_ELF_PHDR", "PT_DYNAMIC offset"))?;
-        let p_vaddr = read_u64_le(so_bytes, base + 16).ok_or_else(|| werr("E_WITNESS_ELF_PHDR", "PT_DYNAMIC vaddr"))?;
-        let p_filesz = read_u64_le(so_bytes, base + 32).ok_or_else(|| werr("E_WITNESS_ELF_PHDR", "PT_DYNAMIC filesz"))?;
-        let p_memsz = read_u64_le(so_bytes, base + 40).ok_or_else(|| werr("E_WITNESS_ELF_PHDR", "PT_DYNAMIC memsz"))?;
+        let p_off_u64 = read_u64_le(so_bytes, base.saturating_add(8)).ok_or_else(|| werr("E_WITNESS_ELF_PHDR", "PT_DYNAMIC offset"))?;
+        let p_vaddr = read_u64_le(so_bytes, base.saturating_add(16)).ok_or_else(|| werr("E_WITNESS_ELF_PHDR", "PT_DYNAMIC vaddr"))?;
+        let p_filesz = read_u64_le(so_bytes, base.saturating_add(32)).ok_or_else(|| werr("E_WITNESS_ELF_PHDR", "PT_DYNAMIC filesz"))?;
+        let p_memsz = read_u64_le(so_bytes, base.saturating_add(40)).ok_or_else(|| werr("E_WITNESS_ELF_PHDR", "PT_DYNAMIC memsz"))?;
         if p_memsz != p_filesz { return Err(werr("E_WITNESS_ELF_DYNAMIC_VIEW_MISMATCH", format!("PT_DYNAMIC p_memsz ({p_memsz}) != p_filesz ({p_filesz})"))); }
         if p_filesz < 16 || !p_filesz.is_multiple_of(16) { return Err(werr("E_WITNESS_ELF_DYNAMIC_VIEW_MISMATCH", format!("PT_DYNAMIC p_filesz ({p_filesz}) invalid"))); }
         let p_off = usize::try_from(p_off_u64).map_err(|_| werr("E_WITNESS_ELF_PHDR", "PT_DYNAMIC offset overflow"))?;
@@ -313,13 +316,13 @@ fn audit_pt_dynamic(so_bytes: &[u8], phoff: usize, phnum: usize, pt_loads: &[PtL
             return Err(werr("E_WITNESS_ELF_DYNAMIC_VIEW_MISMATCH", "PT_DYNAMIC file slice disagrees with PT_LOAD-mapped bytes at p_vaddr"));
         }
         let (mut cur, mut saw_dt_null) = (0usize, false);
-        while cur + 16 <= raw_dyn_slice.len() {
+        while cur.saturating_add(16) <= raw_dyn_slice.len() {
             let tag = i64::from_le_bytes(read_u64_le(raw_dyn_slice, cur).ok_or_else(|| werr("E_WITNESS_ELF_DYNAMIC", "truncated DT"))?.to_le_bytes());
-            let d_val = read_u64_le(raw_dyn_slice, cur + 8).ok_or_else(|| werr("E_WITNESS_ELF_DYNAMIC", "truncated DT val"))?;
-            cur += 16;
+            let d_val = read_u64_le(raw_dyn_slice, cur.saturating_add(8)).ok_or_else(|| werr("E_WITNESS_ELF_DYNAMIC", "truncated DT val"))?;
+            cur = cur.saturating_add(16);
             if tag == DT_NULL { saw_dt_null = true; break; }
             match tag {
-                DT_NEEDED => dt_needed += 1,
+                DT_NEEDED => dt_needed = dt_needed.saturating_add(1),
                 DT_HASH => set_unique_dt(&mut dt_hash, d_val, "DT_HASH")?,
                 DT_STRTAB => set_unique_dt(&mut dt_strtab, d_val, "DT_STRTAB")?,
                 DT_SYMTAB => set_unique_dt(&mut dt_symtab, d_val, "DT_SYMTAB")?,
@@ -373,21 +376,23 @@ fn lookup_sysv_hash(
     dynstr: &[u8],
     target: &str,
 ) -> Result<Option<u32>, WitnessCheckError> {
-    let bucket_idx = usize::try_from(elf_sysv_hash(target.as_bytes()) % nbucket)
-        .map_err(|_| werr("E_WITNESS_ELF_DYNSYM_HASH", "DT_HASH bucket overflow"))?;
-    let chains_base = 8usize + usize::try_from(nbucket).map_err(|_| werr("E_WITNESS_ELF_DYNSYM_HASH", "nbucket overflow"))? * 4;
-    let mut cur = read_u32_le(hash_tbl, 8 + bucket_idx * 4).ok_or_else(|| werr("E_WITNESS_ELF_DYNSYM_HASH", "DT_HASH bucket truncated"))?;
+    let bucket_rem = elf_sysv_hash(target.as_bytes()).checked_rem(nbucket)
+        .ok_or_else(|| werr("E_WITNESS_ELF_DYNSYM_HASH", "DT_HASH nbucket == 0"))?;
+    let bucket_idx = usize::try_from(bucket_rem).map_err(|_| werr("E_WITNESS_ELF_DYNSYM_HASH", "DT_HASH bucket overflow"))?;
+    let chains_base = usize::try_from(nbucket).ok().and_then(|n| n.checked_mul(4)).and_then(|n| n.checked_add(8))
+        .ok_or_else(|| werr("E_WITNESS_ELF_DYNSYM_HASH", "nbucket overflow"))?;
+    let mut cur = read_u32_le(hash_tbl, bucket_idx.saturating_mul(4).saturating_add(8)).ok_or_else(|| werr("E_WITNESS_ELF_DYNSYM_HASH", "DT_HASH bucket truncated"))?;
     let mut steps = 0u32;
     while cur != 0 {
         if steps >= nchain || cur >= nchain {
             return Err(werr("E_WITNESS_ELF_DYNSYM_HASH", format!("DT_HASH chain cycle or OOB index {cur} >= {nchain}")));
         }
-        let sym_off = usize::try_from(cur).map_err(|_| werr("E_WITNESS_ELF_DYNSYM_HASH", "sym idx overflow"))? * 24;
+        let sym_off = usize::try_from(cur).map_err(|_| werr("E_WITNESS_ELF_DYNSYM_HASH", "sym idx overflow"))?.saturating_mul(24);
         let st_name = read_u32_le(dynsym, sym_off).ok_or_else(|| werr("E_WITNESS_ELF_DYNSYM", "dynsym truncated"))?;
         if read_dynstr_cstr(dynstr, st_name)? == target { return Ok(Some(cur)); }
-        cur = read_u32_le(hash_tbl, chains_base + usize::try_from(cur).map_err(|_| werr("E_WITNESS_ELF_DYNSYM_HASH", "chain idx overflow"))? * 4)
-            .ok_or_else(|| werr("E_WITNESS_ELF_DYNSYM_HASH", "DT_HASH chain truncated"))?;
-        steps += 1;
+        let ch_off = usize::try_from(cur).map_err(|_| werr("E_WITNESS_ELF_DYNSYM_HASH", "chain idx overflow"))?.saturating_mul(4).saturating_add(chains_base);
+        cur = read_u32_le(hash_tbl, ch_off).ok_or_else(|| werr("E_WITNESS_ELF_DYNSYM_HASH", "DT_HASH chain truncated"))?;
+        steps = steps.saturating_add(1);
     }
     Ok(None)
 }
@@ -428,25 +433,27 @@ fn audit_so_exec_zero_unverified(
     let hash_bytes = u64::from(nbucket).checked_add(u64::from(nchain)).and_then(|n| n.checked_add(2)).and_then(|n| n.checked_mul(4))
         .ok_or_else(|| werr("E_WITNESS_ELF_DYNSYM_HASH", "DT_HASH size overflow"))?;
     let hash_tbl = map_vaddr_range_in_pt_loads(so_bytes, pt_loads, dyn_meta.dt_hash, hash_bytes, "DT_HASH")?;
-    for i in 0..usize::try_from(nbucket + nchain).map_err(|_| werr("E_WITNESS_ELF_DYNSYM_HASH", "DT_HASH len overflow"))? {
-        let v = read_u32_le(hash_tbl, 8 + i * 4).ok_or_else(|| werr("E_WITNESS_ELF_DYNSYM_HASH", "DT_HASH truncated"))?;
+    let hash_entries = u64::from(nbucket).checked_add(u64::from(nchain)).and_then(|v| usize::try_from(v).ok())
+        .ok_or_else(|| werr("E_WITNESS_ELF_DYNSYM_HASH", "DT_HASH len overflow"))?;
+    for i in 0..hash_entries {
+        let v = read_u32_le(hash_tbl, i.saturating_mul(4).saturating_add(8)).ok_or_else(|| werr("E_WITNESS_ELF_DYNSYM_HASH", "DT_HASH truncated"))?;
         if v >= nchain { return Err(werr("E_WITNESS_ELF_DYNSYM_HASH", format!("DT_HASH entry {i} index {v} >= nchain {nchain}"))); }
     }
     let symtab_bytes = u64::from(nchain).checked_mul(ELF64_SYM_SIZE).ok_or_else(|| werr("E_WITNESS_ELF_DYNSYM", "DT_SYMTAB size overflow"))?;
     let dynsym = map_vaddr_range_in_pt_loads(so_bytes, pt_loads, dyn_meta.dt_symtab, symtab_bytes, "DT_SYMTAB")?;
     if !dynsym[..24].iter().all(|&b| b == 0) { return Err(werr("E_WITNESS_ELF_DYNSYM", "STN_UNDEF dynsym[0] must be all zero")); }
 
-    let mut func_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut func_ranges: Vec<(usize, usize)> = Vec::with_capacity(usize::try_from(nchain).unwrap_or(0));
     let mut exported_symbols: BTreeMap<String, ([u8; 32], usize, u64)> = BTreeMap::new();
     let mut seen_names: BTreeSet<&str> = BTreeSet::new();
     let mut selected_sym: Option<(u64, usize, usize)> = None;
     for idx in 1..nchain {
-        let base = usize::try_from(idx).map_err(|_| werr("E_WITNESS_ELF_DYNSYM", "sym idx overflow"))? * 24;
+        let base = usize::try_from(idx).map_err(|_| werr("E_WITNESS_ELF_DYNSYM", "sym idx overflow"))?.saturating_mul(24);
         let st_name = read_u32_le(dynsym, base).ok_or_else(|| werr("E_WITNESS_ELF_DYNSYM", "st_name"))?;
-        let st_info = dynsym[base + 4];
-        let st_shndx = read_u16_le(dynsym, base + 6).ok_or_else(|| werr("E_WITNESS_ELF_DYNSYM", "st_shndx"))?;
-        let st_value = read_u64_le(dynsym, base + 8).ok_or_else(|| werr("E_WITNESS_ELF_DYNSYM", "st_value"))?;
-        let st_size = read_u64_le(dynsym, base + 16).ok_or_else(|| werr("E_WITNESS_ELF_DYNSYM", "st_size"))?;
+        let st_info = dynsym[base.saturating_add(4)];
+        let st_shndx = read_u16_le(dynsym, base.saturating_add(6)).ok_or_else(|| werr("E_WITNESS_ELF_DYNSYM", "st_shndx"))?;
+        let st_value = read_u64_le(dynsym, base.saturating_add(8)).ok_or_else(|| werr("E_WITNESS_ELF_DYNSYM", "st_value"))?;
+        let st_size = read_u64_le(dynsym, base.saturating_add(16)).ok_or_else(|| werr("E_WITNESS_ELF_DYNSYM", "st_size"))?;
         let (st_bind, st_type) = (st_info >> 4, st_info & 0xf);
         if st_type == STT_GNU_IFUNC {
             return Err(werr("E_WITNESS_ELF_IFUNC_FORBIDDEN", format!("dynsym[{idx}] uses forbidden STT_GNU_IFUNC (10)")));
@@ -472,10 +479,12 @@ fn audit_so_exec_zero_unverified(
             if lookup_sysv_hash(hash_tbl, nbucket, nchain, dynsym, dynstr, sym_str)? != Some(idx) {
                 return Err(werr("E_WITNESS_ELF_DYNSYM_HASH", format!("DT_HASH lookup mismatch for `{sym_str}` (expected dynsym[{idx}])")));
             }
-            let rel_s = usize::try_from(st_value - seg.p_vaddr).map_err(|_| werr("E_WITNESS_ELF_SYMBOL_BOUNDS", "rel_start overflow"))?;
-            let rel_e = usize::try_from(sym_end - seg.p_vaddr).map_err(|_| werr("E_WITNESS_ELF_SYMBOL_BOUNDS", "rel_end overflow"))?;
-            func_ranges.push((rel_s, rel_e));
-            exported_symbols.insert(sym_str.to_string(), (*blake3::hash(&exec_slice[rel_s..rel_e]).as_bytes(), rel_e - rel_s, st_value));
+            let rel_s = usize::try_from(st_value.saturating_sub(seg.p_vaddr)).map_err(|_| werr("E_WITNESS_ELF_SYMBOL_BOUNDS", "rel_start overflow"))?;
+            let rel_e = usize::try_from(sym_end.saturating_sub(seg.p_vaddr)).map_err(|_| werr("E_WITNESS_ELF_SYMBOL_BOUNDS", "rel_end overflow"))?;
+            if func_ranges.len() < usize::try_from(MAX_DYNSYM_ENTRIES).unwrap_or(0) {
+                func_ranges.push((rel_s, rel_e));
+                exported_symbols.insert(sym_str.to_string(), (*blake3::hash(&exec_slice[rel_s..rel_e]).as_bytes(), rel_e.saturating_sub(rel_s), st_value));
+            }
             if symbol_name == Some(sym_str) { selected_sym = Some((st_value, rel_s, rel_e)); }
         } else if st_value >= seg.p_vaddr && st_value < exec_end_vaddr {
             return Err(werr("E_WITNESS_ELF_SYMBOL_BOUNDS", format!("non-STT_FUNC dynsym[{idx}] (`{sym_str}`, type={st_type}) points inside PF_X")));
@@ -490,14 +499,14 @@ fn audit_so_exec_zero_unverified(
     }
     let (mut cursor, mut total_pad) = (0usize, 0usize);
     for &(s, e) in &merged {
-        let gap = s - cursor;
+        let gap = s.saturating_sub(cursor);
         if gap > MAX_BOUNDARY_EXEC_PADDING_BYTES || !exec_slice[cursor..s].iter().all(|&b| matches!(b, 0xCC | 0x90)) {
             return Err(werr("E_WITNESS_UNVERIFIED_EXEC_BYTES", format!("PF_X unverified gap [0x{cursor:x}, 0x{s:x}) ({gap} B)")));
         }
-        total_pad += gap;
+        total_pad = total_pad.saturating_add(gap);
         cursor = e;
     }
-    let trailing = exec_slice.len() - cursor;
+    let trailing = exec_slice.len().saturating_sub(cursor);
     if trailing > MAX_BOUNDARY_EXEC_PADDING_BYTES || !exec_slice[cursor..].iter().all(|&b| matches!(b, 0xCC | 0x90)) {
         return Err(werr("E_WITNESS_UNVERIFIED_EXEC_BYTES", format!("PF_X trailing unverified bytes ({trailing} B)")));
     }
@@ -509,7 +518,7 @@ fn audit_so_exec_zero_unverified(
             if *blake3::hash(sym_slice).as_bytes() != *expected_text_blake3 {
                 return Err(werr("E_WITNESS_SO_TEXT_MISMATCH", "symbol text BLAKE3 != LMS-signed artifact_blake3"));
             }
-            (sym_slice.len(), total_pad + trailing, sym_vaddr)
+            (sym_slice.len(), total_pad.saturating_add(trailing), sym_vaddr)
         }
         None => {
             if *blake3::hash(&exec_slice[..cursor]).as_bytes() == *expected_text_blake3 {
@@ -560,14 +569,14 @@ fn verify_lms_boundary_envelope(
 }
 
 pub(crate) fn build_package_verdict(manifest_schema: String, inputs: &BoundaryPackageSigningInputs, audited: AuditedSoExec, lms_leaf_index_q: u32, lms_pubkey_blake3: String, symbol_receipts: Option<VerifiedSymbolReceiptsSummary>) -> VerifiedPackageSoWitness {
-    let (status, admitted, verified, verification_mode) = if symbol_receipts.is_some() {
-        (SYMBOL_RECEIPTS_ADMITTED_STATUS, true, true, OFFLINE_SYMBOL_RECEIPTS_MODE)
-    } else {
-        (OFFLINE_FORMAT_VALIDATED_STATUS, false, false, OFFLINE_STRUCTURAL_MODE)
+    let (status, admitted, verified, verification_mode, live_replayed, independent_kernel_verified) = match symbol_receipts.as_ref() {
+        Some(s) if s.live_replayed() => (LIVE_REPLAYED_VERIFIED_STATUS, true, true, LIVE_OPTION_B_DUAL_KERNEL_MODE, true, true),
+        Some(_) => (SYMBOL_RECEIPTS_ADMITTED_STATUS, true, true, OFFLINE_SYMBOL_RECEIPTS_MODE, false, false),
+        None => (OFFLINE_FORMAT_VALIDATED_STATUS, false, false, OFFLINE_STRUCTURAL_MODE, false, false),
     };
     VerifiedPackageSoWitness {
-        status, admitted, verified, verification_mode, live_replayed: false,
-        independent_kernel_verified: false, static_only_no_dlopen: true,
+        status, admitted, verified, verification_mode, live_replayed,
+        independent_kernel_verified, static_only_no_dlopen: true,
         manifest_schema, spec_id: encode_hex(&inputs.spec_id), contract_id: encode_hex(&inputs.contract_id),
         abi_id: encode_hex(&inputs.abi_id), so_blake3: encode_hex(&inputs.so_blake3),
         artifact_blake3: encode_hex(&inputs.symbol_text_blake3), unverified_text_bytes: 0,

@@ -52,11 +52,14 @@ import {
 } from "./build-so.mjs";
 import {
   computeV2ReceiptDigest,
+  exportLeanSymbolOptBAsync,
   findIrohStoreBin,
+  findPinnedLeanBinDir,
   findWitnessCheckBin,
   loadWitnessSelfDisclosure,
   runIrohHotSwapE2E,
   signBoundaryPackageEnvelope,
+  signLiveReplaySymbolReceiptBundle,
   signSymbolReceiptBundle,
   TestLmsSigner,
 } from "./iroh-bundle-hotswap.mjs";
@@ -132,7 +135,7 @@ function patchFirstSymbolToIfunc(elfBytes) {
   return mutated;
 }
 
-function runVerifyPackageSoGate({ soPath, manifest, elf, scratchDir, witnessBin, signer }) {
+async function runVerifyPackageSoGate({ soPath, manifest, elf, scratchDir, witnessBin, signer, liveReplay = true }) {
   const pubkeyHex = signer.publicKeyHex();
   const envelope = signBoundaryPackageEnvelope(signer, 0, manifest, "verify-so");
   const envPath = path.join(scratchDir, "lms-envelope.json");
@@ -381,11 +384,180 @@ function runVerifyPackageSoGate({ soPath, manifest, elf, scratchDir, witnessBin,
   const ifuncRejectedByWitnessCheck = true;
   const ifuncWitnessErrorCode = "E_WITNESS_ELF_IFUNC_FORBIDDEN";
 
+  // Positive control 3 + Live Replay Negative Controls: genuine per-symbol Option B
+  // independent-kernel replay across ALL 9 exported `.dynsym` symbols of libnoble_crypto.so
+  // (`nanoda_bin` strict 8 MiB + `con-ron --verified --jobs=1` + `leanchecker-paranoid --fresh`).
+  let liveReplayedVerdict = null;
+  let liveReplayNegativeControls = null;
+  if (liveReplay) {
+    const leanDir = findPinnedLeanBinDir();
+    const leanWorkDir = path.join(scratchDir, "live-replay-lean");
+    const liveExportsDir = path.join(scratchDir, "live-replay-exports");
+    fs.mkdirSync(leanWorkDir, { recursive: true });
+    fs.mkdirSync(liveExportsDir, { recursive: true });
+
+    const perSymbolExports = await Promise.all(
+      manifest.symbols.map((sym) => {
+        const codeBytes = elf.subarray(sym.vaddr, sym.vaddr + sym.size_bytes);
+        assert.equal(blake3Hex(codeBytes), sym.artifact_blake3, `${sym.name} PF_X slice mismatch`);
+        const specId = blake3Hex(Buffer.from(`spec:${sym.name}:${sym.nssa_blake3}`));
+        const candSsa = sym.nssa_blake3;
+        return exportLeanSymbolOptBAsync({
+          leanWorkDir,
+          exportsDir: liveExportsDir,
+          sym,
+          codeBytes,
+          envelope,
+          specId,
+          candidateSsaBlake3: candSsa,
+          leanDir,
+        });
+      }),
+    );
+
+    const liveBundle = signLiveReplaySymbolReceiptBundle(
+      signer,
+      10,
+      envelope,
+      manifest,
+      disclosure,
+      perSymbolExports,
+    );
+    const liveBundlePath = path.join(scratchDir, "live-symbol-receipts.json");
+    fs.writeFileSync(liveBundlePath, JSON.stringify(liveBundle, null, 2) + "\n");
+
+    const livePosRun = spawnSync(
+      witnessBin,
+      [
+        "verify-package-so",
+        "--so", soPath,
+        "--manifest", envPath,
+        "--lms-pubkey-hex", pubkeyHex,
+        "--symbol-receipts", liveBundlePath,
+        "--symbol-exports-dir", liveExportsDir,
+        "--require-replayed",
+      ],
+      { encoding: "utf8" },
+    );
+    assert.equal(
+      livePosRun.status,
+      0,
+      `verify-package-so --require-replayed positive failed: ${livePosRun.stdout}\n${livePosRun.stderr}`,
+    );
+    liveReplayedVerdict = JSON.parse(livePosRun.stdout);
+    assert.equal(liveReplayedVerdict.status, "verified_live_replayed");
+    assert.equal(liveReplayedVerdict.admitted, true);
+    assert.equal(liveReplayedVerdict.verified, true);
+    assert.equal(liveReplayedVerdict.live_replayed, true);
+    assert.equal(liveReplayedVerdict.independent_kernel_verified, true);
+    assert.equal(liveReplayedVerdict.verification_mode, "live_option_b_dual_kernel_replayed");
+    assert.equal(liveReplayedVerdict.unverified_text_bytes, 0);
+    assert.equal(liveReplayedVerdict.trailing_padding_bytes, 0);
+    assert.equal(liveReplayedVerdict.wx_clean, true);
+    assert.equal(liveReplayedVerdict.dt_needed_count, 0);
+    assert.equal(liveReplayedVerdict.symbol_receipts.exported_symbol_count, manifest.kernel_count);
+    assert.equal(liveReplayedVerdict.symbol_receipts.verified_symbol_count, manifest.kernel_count);
+    assert.equal(liveReplayedVerdict.symbol_receipts.all_exported_symbols_bound, true);
+    assert.equal(liveReplayedVerdict.symbol_receipts.live_replayed, true);
+    assert.equal(liveReplayedVerdict.symbol_receipts.nanoda_stack_size_bytes, 8388608);
+    assert.equal(
+      liveReplayedVerdict.symbol_receipts.pinned_kernel_sha256s.nanoda_sha256,
+      disclosure.pinned_toolchain.nanoda_sha256,
+    );
+    assert.equal(
+      liveReplayedVerdict.symbol_receipts.pinned_kernel_sha256s.con_ron_sha256,
+      disclosure.pinned_toolchain.con_ron_sha256,
+    );
+    for (const symVerdict of liveReplayedVerdict.symbol_receipts.symbols) {
+      assert.equal(symVerdict.live_replayed, true);
+      assert.ok(symVerdict.con_ron_declarations_checked > 0);
+      assert.ok(symVerdict.nanoda_declarations_checked > 0);
+      assert.equal(symVerdict.leanchecker_paranoid_passed, true);
+    }
+
+    // Live negative 1: path traversal `..` in option_b_export.ndjson_path -> E_WITNESS_EXPORT_PATH_FORBIDDEN
+    const travEntries = structuredClone(liveBundle.symbols);
+    travEntries[0].option_b_export.ndjson_path = "../live-replay-exports/" + travEntries[0].option_b_export.ndjson_path;
+    const travBundle = signSymbolReceiptBundle(signer, 11, envelope, manifest, disclosure, travEntries);
+    const travBundlePath = path.join(scratchDir, "live-symbol-receipts-traversal.json");
+    fs.writeFileSync(travBundlePath, JSON.stringify(travBundle, null, 2) + "\n");
+    const negTrav = spawnSync(
+      witnessBin,
+      [
+        "verify-package-so",
+        "--so", soPath,
+        "--manifest", envPath,
+        "--lms-pubkey-hex", pubkeyHex,
+        "--symbol-receipts", travBundlePath,
+        "--symbol-exports-dir", liveExportsDir,
+        "--require-replayed",
+      ],
+      { encoding: "utf8" },
+    );
+    assert.notEqual(negTrav.status, 0, "Path traversal export MUST fail closed");
+    assert.match(`${negTrav.stdout}\n${negTrav.stderr}`, /E_WITNESS_EXPORT_PATH_FORBIDDEN/);
+
+    // Live negative 2: 1-bit tamper in NDJSON export -> E_WITNESS_LIVE_REPLAY_FAILED
+    const firstNdjsonName = liveBundle.symbols[0].option_b_export.ndjson_path;
+    const firstNdjsonBytes = new Uint8Array(fs.readFileSync(path.join(liveExportsDir, firstNdjsonName)));
+    firstNdjsonBytes[12] ^= 0x01;
+    const tamperedNdjsonName = "tampered_first.ndjson";
+    fs.writeFileSync(path.join(liveExportsDir, tamperedNdjsonName), firstNdjsonBytes);
+    const tamNdEntries = structuredClone(liveBundle.symbols);
+    tamNdEntries[0].option_b_export.ndjson_path = tamperedNdjsonName;
+    const tamNdBundle = signSymbolReceiptBundle(signer, 12, envelope, manifest, disclosure, tamNdEntries);
+    const tamNdBundlePath = path.join(scratchDir, "live-symbol-receipts-ndjson-tamper.json");
+    fs.writeFileSync(tamNdBundlePath, JSON.stringify(tamNdBundle, null, 2) + "\n");
+    const negNdTamper = spawnSync(
+      witnessBin,
+      [
+        "verify-package-so",
+        "--so", soPath,
+        "--manifest", envPath,
+        "--lms-pubkey-hex", pubkeyHex,
+        "--symbol-receipts", tamNdBundlePath,
+        "--symbol-exports-dir", liveExportsDir,
+        "--require-replayed",
+      ],
+      { encoding: "utf8" },
+    );
+    assert.notEqual(negNdTamper.status, 0, "1-bit NDJSON tamper MUST fail closed");
+    assert.match(`${negNdTamper.stdout}\n${negNdTamper.stderr}`, /E_WITNESS_LIVE_REPLAY_FAILED/);
+
+    // Live negative 3: unpinned --nanoda-bin (wrong binary SHA-256) -> E_WITNESS_UNPINNED_KERNEL
+    const negUnpinned = spawnSync(
+      witnessBin,
+      [
+        "verify-package-so",
+        "--so", soPath,
+        "--manifest", envPath,
+        "--lms-pubkey-hex", pubkeyHex,
+        "--symbol-receipts", liveBundlePath,
+        "--symbol-exports-dir", liveExportsDir,
+        "--nanoda-bin", path.join(leanDir, "con-ron"),
+        "--require-replayed",
+      ],
+      { encoding: "utf8" },
+    );
+    assert.notEqual(negUnpinned.status, 0, "Unpinned --nanoda-bin MUST fail closed");
+    assert.match(`${negUnpinned.stdout}\n${negUnpinned.stderr}`, /E_WITNESS_UNPINNED_KERNEL/);
+
+    liveReplayNegativeControls = {
+      export_path_traversal_rejected: true,
+      export_path_traversal_error_code: "E_WITNESS_EXPORT_PATH_FORBIDDEN",
+      ndjson_one_bit_tamper_rejected: true,
+      ndjson_one_bit_tamper_error_code: "E_WITNESS_LIVE_REPLAY_FAILED",
+      unpinned_kernel_binary_rejected: true,
+      unpinned_kernel_binary_error_code: "E_WITNESS_UNPINNED_KERNEL",
+    };
+  }
+
   return {
     schema: "noble-crypto-so-verify-package-receipt/v1",
     passed: true,
     positive_verdict: posVerdict,
     multisymbol_admitted_verdict: multiPosVerdict,
+    live_replayed_verdict: liveReplayedVerdict,
     negative_controls: {
       require_replayed_rejected: true,
       require_replayed_error_code: "E_WITNESS_LIVE_REPLAY_REQUIRED",
@@ -405,6 +577,7 @@ function runVerifyPackageSoGate({ soPath, manifest, elf, scratchDir, witnessBin,
       dynsym_ifunc_elf_auditor_rejected: true,
       dynsym_ifunc_resigned_witness_check_rejected: ifuncRejectedByWitnessCheck,
       dynsym_ifunc_resigned_witness_check_error_code: ifuncWitnessErrorCode,
+      ...(liveReplayNegativeControls ?? {}),
     },
   };
 }
@@ -663,10 +836,13 @@ const args = process.argv.slice(2);
 let stage = "all";
 let soDir = null;
 let outJson = null;
+let liveReplay = true;
 for (let i = 0; i < args.length; i++) {
   if (args[i] === "--stage" && args[i + 1]) stage = args[++i];
   else if (args[i] === "--so-dir" && args[i + 1]) soDir = args[++i];
   else if (args[i] === "--out-json" && args[i + 1]) outJson = args[++i];
+  else if (args[i] === "--live-replay") liveReplay = true;
+  else if (args[i] === "--no-live-replay") liveReplay = false;
 }
 
 const scratchDir = fs.mkdtempSync(path.join(os.tmpdir(), "noble-crypto-so-"));
@@ -689,7 +865,7 @@ try {
       const proved = extractLeanStaticStackBound(path.join(REPO_ROOT, sym.lean_proof), sym.lean_prog);
       assert.ok(sym.stack_bound_bytes >= proved, `${sym.name} stack bound ${sym.stack_bound_bytes} < proved ${proved}`);
     }
-    const verdict = await runVerifyPackageSoGate({ soPath, manifest, elf, scratchDir, witnessBin, signer });
+    const verdict = await runVerifyPackageSoGate({ soPath, manifest, elf, scratchDir, witnessBin, signer, liveReplay });
     const payload = JSON.stringify(verdict, null, 2) + "\n";
     if (outJson) {
       fs.mkdirSync(path.dirname(outJson), { recursive: true });
@@ -720,9 +896,9 @@ try {
     `[1/6] Built 9-kernel libnoble_crypto.so (${elf.length} B, text=${manifest.text_len_bytes} B, unverified_rx=0 B, max_stack=${manifest.max_stack_bound_bytes} B)`,
   );
 
-  const verifyGate = await runVerifyPackageSoGate({ soPath, manifest, elf, scratchDir, witnessBin, signer });
-  console.log("[2/6] noble-witness-check verify-package-so POSITIVE PASS (detached offline + 9-symbol --symbol-receipts admitted=true, verified=true, live_replayed=false):");
-  console.log(JSON.stringify(verifyGate.multisymbol_admitted_verdict, null, 2));
+  const verifyGate = await runVerifyPackageSoGate({ soPath, manifest, elf, scratchDir, witnessBin, signer, liveReplay });
+  console.log("[2/6] noble-witness-check verify-package-so POSITIVE PASS (detached offline + 9-symbol offline --symbol-receipts + 9-symbol LIVE Option B --require-replayed):");
+  console.log(JSON.stringify(verifyGate.live_replayed_verdict ?? verifyGate.multisymbol_admitted_verdict, null, 2));
   console.log(
     `[3/6] Fail-closed negative controls PASS (require_replayed=${verifyGate.negative_controls.require_replayed_error_code}, missing_receipt=${verifyGate.negative_controls.missing_symbol_receipt_error_code}, 1-bit_tamper=${verifyGate.negative_controls.one_bit_pf_x_error_code}/${verifyGate.negative_controls.resigned_symbol_slice_error_code}, bad_stack=${verifyGate.negative_controls.bad_nanoda_stack_error_code}, unverified_flag=${verifyGate.negative_controls.unverified_receipt_flag_error_code}, bad_trust=${verifyGate.negative_controls.wrong_trust_model_error_code}, ifunc=${verifyGate.negative_controls.dynsym_ifunc_resigned_witness_check_error_code})`,
   );

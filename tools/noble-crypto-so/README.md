@@ -34,12 +34,14 @@ All 9 x86-64 System V AMD64 kernels (42,354 B total executable bytes, **0** unve
 # 1. Build 9-kernel libnoble_crypto.so + noble-crypto-manifest.json
 bun tools/noble-crypto-so/build-so.mjs --out-dir ./dist
 
-# 2. Run full 6-gate E2E suite:
-#    build -> noble-witness-check verify-package-so (detached + 9-symbol --symbol-receipts
-#    admitted=true/verified=true/live_replayed=false + all fail-closed negative controls)
+# 2. Run full 6-gate E2E suite (including live 9-symbol Option B independent-kernel replay):
+#    build -> noble-witness-check verify-package-so (detached + 9-symbol offline --symbol-receipts
+#    + 9-symbol LIVE Option B --require-replayed via pinned nanoda_bin 8 MiB + con-ron --verified --jobs=1
+#    + leanchecker-paranoid --fresh -> status="verified_live_replayed", live_replayed=true,
+#    independent_kernel_verified=true + all fail-closed tamper controls)
 #    -> live Zen 5 9-kernel KATs -> >= 9,500-call PROT_NONE + 0xA5A5A5A5DEADBEEF poisoned-stack
 #    ABI fuzzing -> live noble-iroh-store QUIC serve/pull + atomic hot-swap
-bun tools/noble-crypto-so/verify-and-smoke.mjs
+bun tools/noble-crypto-so/verify-and-smoke.mjs --live-replay
 
 # 3. Validate and run the typed Lattice Nickel release DAG
 nickel typecheck workflows/noble-crypto-so-release.ncl

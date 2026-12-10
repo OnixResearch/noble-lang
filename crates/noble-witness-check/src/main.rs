@@ -9,9 +9,9 @@ use noble_pcc::cli::{cli_arg_val_checked, cli_has_flag, parse_opt_u64_checked};
 use noble_pcc::pcc_elf::DEFAULT_LEAN_BIN;
 use noble_pcc::pcc_store_world::DEFAULT_STORE_WORLD_INDEPENDENT_KERNEL_TIMEOUT_MS;
 use noble_witness_check::{
-    parse_lms_pubkey_hex, self_disclosure, verify_lms_manifest_json,
-    verify_option_b_export_standalone, verify_package_so_with_receipts, verify_receipt_json,
-    LiveReplayConfig, OptionBStandaloneRequest, ReceiptCheckOptions, WitnessCheckError,
+    parse_lms_pubkey_hex, run_verify_package_so_cli, self_disclosure, verify_lms_manifest_json,
+    verify_option_b_export_standalone, verify_receipt_json, LiveReplayConfig,
+    OptionBStandaloneRequest, ReceiptCheckOptions, WitnessCheckError,
 };
 
 fn print_usage() {
@@ -113,18 +113,7 @@ fn run_verify_receipt(rest: &[String]) -> Result<(), WitnessCheckError> {
 }
 
 fn run_verify_package_so(rest: &[String]) -> Result<(), WitnessCheckError> {
-    check_flag_allowlist(
-        rest, "verify-package-so",
-        &["--so", "--manifest", "--lms-pubkey-hex", "--symbol", "--symbol-receipts"],
-        &["--require-replayed"],
-    )?;
-    let so_bytes = read_bytes(&req_arg(rest, "--so", "verify-package-so")?, ".so")?;
-    let raw_manifest = read_text(&req_arg(rest, "--manifest", "verify-package-so")?, "manifest")?;
-    let pubkey = parse_lms_pubkey_hex(&req_arg(rest, "--lms-pubkey-hex", "verify-package-so")?)?;
-    let symbol = opt_arg(rest, "--symbol")?;
-    let sym_rcpts = match opt_arg(rest, "--symbol-receipts")? { Some(p) => Some(read_text(&p, "symbol-receipts")?), None => None };
-    let require_replayed = cli_has_flag(rest, "--require-replayed");
-    emit_ok(&verify_package_so_with_receipts(&so_bytes, &raw_manifest, &pubkey, symbol.as_deref(), sym_rcpts.as_deref(), require_replayed)?);
+    emit_ok(&run_verify_package_so_cli(rest)?);
     Ok(())
 }
 

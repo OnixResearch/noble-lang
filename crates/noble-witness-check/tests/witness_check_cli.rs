@@ -6,7 +6,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use noble_pcc::pcc_elf::PINNED_LEAN_435_BINARY_SHA256;
+use noble_pcc::pcc_elf::{
+    DEFAULT_LEAN_BIN, PINNED_CON_RON_435_SHA256, PINNED_LEANCHECKER_PARANOID_435_SHA256,
+    PINNED_LEAN_435_BINARY_SHA256, PINNED_NANODA_435_SHA256,
+};
 use noble_pcc::pcc_store_world::PCC_STORE_WORLD_RECEIPT_SCHEMA;
 use noble_pcc::pqc_lms::{
     canonical_receipt_signing_message, canonical_spec_manifest_signing_message, encode_hex,
@@ -35,13 +38,15 @@ use noble_pcc_core::elf64_loader::{
 };
 use noble_witness_check::{
     canonical_boundary_package_signing_message, canonical_symbol_receipt_bundle_signing_message,
-    compute_impl_cert_blake3, compute_symbol_receipt_bundle_blake3, self_disclosure,
-    verify_lms_manifest_json, verify_option_b_export_standalone, verify_option_b_export_with_binding,
-    verify_package_so_bytes, verify_package_so_with_receipts, verify_receipt_json,
-    BoundaryPackageSigningInputs, OptionBStandaloneRequest, ReceiptCheckOptions,
-    SymbolReceiptBundleSigningInputs, SymbolReceiptDigestInput,
-    UntrustedBoundaryPackageLmsEnvelope, BOUNDARY_PACKAGE_LMS_ENVELOPE_SCHEMA,
-    BOUNDARY_PACKAGE_SCHEMA, OFFLINE_FORMAT_VALIDATED_STATUS, OFFLINE_STRUCTURAL_MODE,
+    compute_impl_cert_blake3, compute_optb_theorem_ast_blake3_from_ndjson,
+    compute_symbol_receipt_bundle_blake3, self_disclosure, verify_lms_manifest_json,
+    verify_option_b_export_standalone, verify_option_b_export_with_binding,
+    verify_package_so_bytes, verify_package_so_with_live_replay, verify_package_so_with_receipts,
+    verify_receipt_json, BoundaryPackageSigningInputs, OptionBStandaloneRequest,
+    PackageSoLiveReplayConfig, ReceiptCheckOptions, SymbolReceiptBundleSigningInputs,
+    SymbolReceiptDigestInput, UntrustedBoundaryPackageLmsEnvelope,
+    BOUNDARY_PACKAGE_LMS_ENVELOPE_SCHEMA, BOUNDARY_PACKAGE_SCHEMA, LIVE_OPTION_B_DUAL_KERNEL_MODE,
+    LIVE_REPLAYED_VERIFIED_STATUS, OFFLINE_FORMAT_VALIDATED_STATUS, OFFLINE_STRUCTURAL_MODE,
     OFFLINE_SYMBOL_RECEIPTS_MODE, SELF_DISCLOSURE_SCHEMA, SYMBOL_RECEIPTS_ADMITTED_STATUS,
     SYMBOL_RECEIPT_BUNDLE_SCHEMA, TRIPLE_KERNEL_ADMITTED_STATUS,
     UNVERIFIED_BUILD_ARTIFACT_STATUS,
@@ -2062,4 +2067,537 @@ fn multisymbol_so_symbol_receipts_positive_and_fail_closed_controls() {
         .code,
         "E_WITNESS_UNVERIFIED_EXEC_BYTES"
     );
+}
+
+fn export_real_lean_optb_ndjson(
+    work_dir: &Path,
+    mod_name: &str,
+    lean_source: &str,
+    roots: &[&str],
+) -> Vec<u8> {
+    let lean_bin = Path::new(DEFAULT_LEAN_BIN);
+    let lean_dir = lean_bin.parent().expect("lean parent dir");
+    let leanexport_bin = lean_dir.join("leanexport");
+    let src_path = work_dir.join(format!("{mod_name}.lean"));
+    let olean_path = work_dir.join(format!("{mod_name}.olean"));
+    fs::write(&src_path, lean_source).expect("write lean source");
+
+    let cur_path = std::env::var("PATH").unwrap_or_default();
+    let full_path = format!("{}:{cur_path}", lean_dir.display());
+    let lean_out = Command::new(lean_bin)
+        .env("PATH", &full_path)
+        .arg("-R")
+        .arg(work_dir)
+        .arg("-o")
+        .arg(&olean_path)
+        .arg(&src_path)
+        .output()
+        .expect("spawn pinned lean");
+    assert!(
+        lean_out.status.success(),
+        "pinned lean failed for `{mod_name}`:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&lean_out.stdout),
+        String::from_utf8_lossy(&lean_out.stderr)
+    );
+
+    let mut exp_cmd = Command::new(&leanexport_bin);
+    exp_cmd
+        .env("PATH", &full_path)
+        .env("LEAN_PATH", work_dir)
+        .arg("--format=ndjson")
+        .arg(mod_name)
+        .arg("--");
+    for root in roots {
+        exp_cmd.arg(root);
+    }
+    let exp_out = exp_cmd.output().expect("spawn pinned leanexport");
+    assert!(
+        exp_out.status.success(),
+        "pinned leanexport failed for `{mod_name}`:\nstderr={}",
+        String::from_utf8_lossy(&exp_out.stderr)
+    );
+    assert!(!exp_out.stdout.is_empty(), "empty NDJSON from leanexport");
+    exp_out.stdout
+}
+
+fn format_lean_byte_list(bytes: &[u8]) -> String {
+    let items: Vec<String> = bytes.iter().map(|b| format!("0x{b:02x}")).collect();
+    format!("[{}]", items.join(", "))
+}
+
+#[test]
+fn live_option_b_replay_multisymbol_so_positive_and_all_tamper_controls() {
+    let signer = TestLmsSigner::from_seed([0xb3u8; 16], *blake3::hash(b"live-replay-so-kp").as_bytes());
+    let pubkey = signer.public_key();
+    let pk_hex = pubkey.to_hex();
+    let claim_root = *blake3::hash(b"live-replay-claim-root").as_bytes();
+    let rcpt_root = *blake3::hash(b"live-replay-rcpt-root").as_bytes();
+    let cert_root = *blake3::hash(b"live-replay-cert-root").as_bytes();
+
+    let code_alpha: &[u8] = &[0x48, 0x31, 0xC0, 0xC3]; // xor rax, rax; ret
+    let code_beta: &[u8] = &[0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3]; // mov eax, 42; ret
+    let (so_bytes, text_bytes) = build_multisymbol_so(
+        &[("sym_alpha", code_alpha, 0x12, None), ("sym_beta", code_beta, 0x12, None)],
+        &[],
+    );
+    let env = sign_boundary_lms_envelope(&signer, 0, &so_bytes, &text_bytes, rcpt_root, claim_root, cert_root);
+    let env_json = serde_json::to_string_pretty(&env).expect("env json");
+
+    let dir = TempDir::new("live-replay-so");
+    let lean_work = dir.path.join("lean_work");
+    let exports_dir = dir.path.join("exports");
+    fs::create_dir_all(&lean_work).expect("mkdir lean_work");
+    fs::create_dir_all(&exports_dir).expect("mkdir exports");
+
+    let spec_alpha = encode_hex(blake3::hash(b"spec:sym_alpha").as_bytes());
+    let spec_beta = encode_hex(blake3::hash(b"spec:sym_beta").as_bytes());
+    let ssa_alpha = encode_hex(blake3::hash(b"ssa:sym_alpha").as_bytes());
+    let ssa_beta = encode_hex(blake3::hash(b"ssa:sym_beta").as_bytes());
+    let art_alpha_b3 = *blake3::hash(code_alpha).as_bytes();
+    let art_beta_b3 = *blake3::hash(code_beta).as_bytes();
+    let art_alpha_hex = encode_hex(&art_alpha_b3);
+    let art_beta_hex = encode_hex(&art_beta_b3);
+
+    // 1. Export real Lean 4.35 NDJSON for sym_alpha (flat List UInt8) & sym_beta (chunked List (List UInt8))
+    let lean_alpha = format!(
+        concat!(
+            "def noble_optb_spec_id : String := \"{spec}\"\n",
+            "def noble_optb_contract_id : String := \"{contract}\"\n",
+            "def noble_optb_abi_id : String := \"{abi}\"\n",
+            "def noble_optb_candidate_ssa_blake3 : String := \"{ssa}\"\n",
+            "def noble_optb_artifact_blake3 : String := \"{art}\"\n",
+            "def alphaBytes : List UInt8 := {bytes}\n",
+            "theorem alpha_bytes_sound : alphaBytes = alphaBytes := rfl\n"
+        ),
+        spec = spec_alpha,
+        contract = env.contract_id,
+        abi = env.abi_id,
+        ssa = ssa_alpha,
+        art = art_alpha_hex,
+        bytes = format_lean_byte_list(code_alpha),
+    );
+    let ndjson_alpha = export_real_lean_optb_ndjson(
+        &lean_work,
+        "SymAlphaOptB",
+        &lean_alpha,
+        &[
+            "alpha_bytes_sound",
+            "alphaBytes",
+            "noble_optb_spec_id",
+            "noble_optb_contract_id",
+            "noble_optb_abi_id",
+            "noble_optb_candidate_ssa_blake3",
+            "noble_optb_artifact_blake3",
+        ],
+    );
+    fs::write(exports_dir.join("sym_alpha.ndjson"), &ndjson_alpha).expect("write sym_alpha.ndjson");
+
+    let lean_beta = format!(
+        concat!(
+            "def noble_optb_spec_id : String := \"{spec}\"\n",
+            "def noble_optb_contract_id : String := \"{contract}\"\n",
+            "def noble_optb_abi_id : String := \"{abi}\"\n",
+            "def noble_optb_candidate_ssa_blake3 : String := \"{ssa}\"\n",
+            "def noble_optb_artifact_blake3 : String := \"{art}\"\n",
+            "def betaChunk0 : List UInt8 := {c0}\n",
+            "def betaChunk1 : List UInt8 := {c1}\n",
+            "def betaChunks : List (List UInt8) := [betaChunk0, betaChunk1]\n",
+            "theorem beta_bytes_sound : betaChunks = betaChunks := rfl\n"
+        ),
+        spec = spec_beta,
+        contract = env.contract_id,
+        abi = env.abi_id,
+        ssa = ssa_beta,
+        art = art_beta_hex,
+        c0 = format_lean_byte_list(&code_beta[..3]),
+        c1 = format_lean_byte_list(&code_beta[3..]),
+    );
+    let ndjson_beta = export_real_lean_optb_ndjson(
+        &lean_work,
+        "SymBetaOptB",
+        &lean_beta,
+        &[
+            "beta_bytes_sound",
+            "betaChunks",
+            "noble_optb_spec_id",
+            "noble_optb_contract_id",
+            "noble_optb_abi_id",
+            "noble_optb_candidate_ssa_blake3",
+            "noble_optb_artifact_blake3",
+        ],
+    );
+    fs::write(exports_dir.join("sym_beta.ndjson"), &ndjson_beta).expect("write sym_beta.ndjson");
+
+    let stmt_alpha = encode_hex(
+        &compute_optb_theorem_ast_blake3_from_ndjson(&ndjson_alpha, "alpha_bytes_sound")
+            .expect("alpha stmt ast digest"),
+    );
+    let stmt_beta = encode_hex(
+        &compute_optb_theorem_ast_blake3_from_ndjson(&ndjson_beta, "beta_bytes_sound")
+            .expect("beta stmt ast digest"),
+    );
+
+    let make_live_entry = |sym: &str,
+                           code: &[u8],
+                           spec: &str,
+                           stmt: &str,
+                           ssa: &str,
+                           ndjson: &[u8],
+                           ndjson_rel: &str,
+                           thm: &str,
+                           art_def: &str,
+                           chunked: bool| {
+        let art_b3 = *blake3::hash(code).as_bytes();
+        let claim_b3 = *blake3::hash(format!("live-claim:{sym}").as_bytes()).as_bytes();
+        let closure = *blake3::hash(format!("live-closure:{sym}").as_bytes()).as_bytes();
+        let mut rcpt = build_valid_v2_receipt_json("option_b_verified_export", art_b3, claim_b3, closure, closure);
+        rcpt["export_blake3"] = serde_json::json!(encode_hex(blake3::hash(ndjson).as_bytes()));
+        let rcpt_b3 = compute_v2_receipt_digest(&rcpt);
+        rcpt["receipt_blake3"] = serde_json::json!(rcpt_b3);
+        serde_json::json!({
+            "symbol_name": sym,
+            "spec_id": spec,
+            "abi_id": env.abi_id,
+            "artifact_blake3": encode_hex(&art_b3),
+            "stmt_blake3": stmt,
+            "claim_id": encode_hex(&claim_b3),
+            "independent_kernel_verified": true,
+            "release_receipt_blake3": rcpt_b3,
+            "release_receipt": rcpt,
+            "lms_receipt_signature_hex": null,
+            "option_b_export": {
+                "ndjson_path": ndjson_rel,
+                "target_theorem": thm,
+                "artifact_def": art_def,
+                "artifact_chunked": chunked,
+                "candidate_ssa_blake3": ssa,
+            }
+        })
+    };
+
+    let e_alpha = make_live_entry(
+        "sym_alpha", code_alpha, &spec_alpha, &stmt_alpha, &ssa_alpha,
+        &ndjson_alpha, "sym_alpha.ndjson", "alpha_bytes_sound", "alphaBytes", false,
+    );
+    let e_beta = make_live_entry(
+        "sym_beta", code_beta, &spec_beta, &stmt_beta, &ssa_beta,
+        &ndjson_beta, "sym_beta.ndjson", "beta_bytes_sound", "betaChunks", true,
+    );
+    let bundle = build_signed_symbol_receipt_bundle(&signer, 1, &env, &so_bytes, vec![e_alpha.clone(), e_beta.clone()]);
+    let bundle_json = serde_json::to_string_pretty(&bundle).expect("bundle json");
+
+    let so_path = dir.write("liblive.so", &so_bytes);
+    let env_path = dir.write("env.json", env_json.as_bytes());
+    let bundle_path = dir.write("symbol-receipts.json", bundle_json.as_bytes());
+
+    // 2. POSITIVE CONTROL (library + CLI): real live nanoda 8 MiB + con-ron --verified --jobs=1 + leanchecker-paranoid
+    let live_cfg = PackageSoLiveReplayConfig::pinned_default(Some(exports_dir.clone()), 60_000);
+    let w = verify_package_so_with_live_replay(
+        &so_bytes,
+        &env_json,
+        &pubkey,
+        None,
+        Some(&bundle_json),
+        Some(&live_cfg),
+    )
+    .expect("live option-b replay positive control MUST pass");
+    assert_eq!(w.status(), LIVE_REPLAYED_VERIFIED_STATUS);
+    assert!(w.admitted());
+    assert!(w.verified());
+    assert!(w.live_replayed());
+    assert!(w.independent_kernel_verified());
+    assert_eq!(w.verification_mode(), LIVE_OPTION_B_DUAL_KERNEL_MODE);
+    assert_eq!(w.unverified_text_bytes(), 0);
+    let sr = w.symbol_receipts().expect("symbol_receipts present");
+    assert!(sr.live_replayed());
+    assert_eq!(sr.verified_symbol_count(), 2);
+    let pins = sr.pinned_kernel_sha256s().expect("pinned kernel sha256s present");
+    assert_eq!(pins.lean_binary_sha256(), PINNED_LEAN_435_BINARY_SHA256);
+    assert_eq!(pins.nanoda_sha256(), PINNED_NANODA_435_SHA256);
+    assert_eq!(pins.con_ron_sha256(), PINNED_CON_RON_435_SHA256);
+    assert_eq!(pins.leanchecker_paranoid_sha256(), PINNED_LEANCHECKER_PARANOID_435_SHA256);
+    for sym in sr.symbols() {
+        assert!(sym.live_replayed());
+        assert!(sym.con_ron_declarations_checked() > 0);
+        assert!(sym.nanoda_declarations_checked().expect("nanoda decls") > 0);
+    }
+
+    let cli_live = run_cli(&[
+        "verify-package-so",
+        "--so", so_path.to_str().expect("utf8"),
+        "--manifest", env_path.to_str().expect("utf8"),
+        "--lms-pubkey-hex", &pk_hex,
+        "--symbol-receipts", bundle_path.to_str().expect("utf8"),
+        "--symbol-exports-dir", exports_dir.to_str().expect("utf8"),
+        "--require-replayed",
+    ]);
+    assert_eq!(
+        cli_live.status.code(),
+        Some(0),
+        "CLI live replay failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&cli_live.stdout),
+        String::from_utf8_lossy(&cli_live.stderr)
+    );
+    let j = parse_stdout_json(&cli_live);
+    assert_eq!(j["status"], "verified_live_replayed");
+    assert_eq!(j["admitted"], true);
+    assert_eq!(j["verified"], true);
+    assert_eq!(j["live_replayed"], true);
+    assert_eq!(j["independent_kernel_verified"], true);
+    assert_eq!(j["verification_mode"], "live_option_b_dual_kernel_replayed");
+    assert_eq!(j["unverified_text_bytes"], 0);
+    assert_eq!(j["wx_clean"], true);
+    assert_eq!(j["dt_needed_count"], 0);
+    assert_eq!(j["symbol_receipts"]["nanoda_stack_size_bytes"], 8_388_608);
+    assert_eq!(j["symbol_receipts"]["pinned_kernel_sha256s"]["nanoda_sha256"], PINNED_NANODA_435_SHA256);
+    assert_eq!(j["symbol_receipts"]["pinned_kernel_sha256s"]["con_ron_sha256"], PINNED_CON_RON_435_SHA256);
+
+    // 2b. Sidecar `<symbol>.binding.json` resolution via --symbol-exports-dir when option_b_export omitted
+    let mut e_alpha_side = e_alpha.clone();
+    let mut e_beta_side = e_beta.clone();
+    e_alpha_side.as_object_mut().expect("obj").remove("option_b_export");
+    e_beta_side.as_object_mut().expect("obj").remove("option_b_export");
+    fs::write(
+        exports_dir.join("sym_alpha.binding.json"),
+        serde_json::json!({
+            "target_theorem": "alpha_bytes_sound",
+            "artifact_def": "alphaBytes",
+            "artifact_chunked": false,
+            "candidate_ssa_blake3": ssa_alpha,
+        })
+        .to_string(),
+    )
+    .expect("write alpha sidecar");
+    fs::write(
+        exports_dir.join("sym_beta.binding.json"),
+        serde_json::json!({
+            "target_theorem": "beta_bytes_sound",
+            "artifact_def": "betaChunks",
+            "artifact_chunked": true,
+            "candidate_ssa_blake3": ssa_beta,
+        })
+        .to_string(),
+    )
+    .expect("write beta sidecar");
+    let side_bundle = build_signed_symbol_receipt_bundle(&signer, 2, &env, &so_bytes, vec![e_alpha_side, e_beta_side]);
+    let w_side = verify_package_so_with_live_replay(
+        &so_bytes,
+        &env_json,
+        &pubkey,
+        None,
+        Some(&side_bundle.to_string()),
+        Some(&live_cfg),
+    )
+    .expect("sidecar binding live replay must pass");
+    assert!(w_side.live_replayed());
+
+    // 3. Offline honesty: without --require-replayed, same bundle returns live_replayed=false!
+    let cli_offline = run_cli(&[
+        "verify-package-so",
+        "--so", so_path.to_str().expect("utf8"),
+        "--manifest", env_path.to_str().expect("utf8"),
+        "--lms-pubkey-hex", &pk_hex,
+        "--symbol-receipts", bundle_path.to_str().expect("utf8"),
+    ]);
+    assert_eq!(cli_offline.status.code(), Some(0));
+    let jo = parse_stdout_json(&cli_offline);
+    assert_eq!(jo["status"], SYMBOL_RECEIPTS_ADMITTED_STATUS);
+    assert_eq!(jo["live_replayed"], false);
+    assert_eq!(jo["independent_kernel_verified"], false);
+
+    // 4. NEGATIVE CONTROL A: missing export file / --require-replayed without exports -> E_WITNESS_LIVE_REPLAY_REQUIRED
+    let empty_dir = dir.path.join("empty_exports");
+    fs::create_dir_all(&empty_dir).expect("mkdir empty_exports");
+    let cli_missing = run_cli(&[
+        "verify-package-so",
+        "--so", so_path.to_str().expect("utf8"),
+        "--manifest", env_path.to_str().expect("utf8"),
+        "--lms-pubkey-hex", &pk_hex,
+        "--symbol-receipts", bundle_path.to_str().expect("utf8"),
+        "--symbol-exports-dir", empty_dir.to_str().expect("utf8"),
+        "--require-replayed",
+    ]);
+    assert_eq!(cli_missing.status.code(), Some(1));
+    assert_eq!(parse_stdout_json(&cli_missing)["error_code"], "E_WITNESS_LIVE_REPLAY_REQUIRED");
+
+    let cli_no_rcpts = run_cli(&[
+        "verify-package-so",
+        "--so", so_path.to_str().expect("utf8"),
+        "--manifest", env_path.to_str().expect("utf8"),
+        "--lms-pubkey-hex", &pk_hex,
+        "--require-replayed",
+    ]);
+    assert_eq!(cli_no_rcpts.status.code(), Some(1));
+    assert_eq!(parse_stdout_json(&cli_no_rcpts)["error_code"], "E_WITNESS_LIVE_REPLAY_REQUIRED");
+
+    // 5. NEGATIVE CONTROL B: path traversal `..` and symlink -> E_WITNESS_EXPORT_PATH_FORBIDDEN
+    let mut e_trav = e_alpha.clone();
+    e_trav["option_b_export"]["ndjson_path"] = serde_json::json!("../exports/sym_alpha.ndjson");
+    let trav_bundle = build_signed_symbol_receipt_bundle(&signer, 3, &env, &so_bytes, vec![e_trav, e_beta.clone()]);
+    assert_eq!(
+        verify_package_so_with_live_replay(
+            &so_bytes, &env_json, &pubkey, None, Some(&trav_bundle.to_string()), Some(&live_cfg),
+        )
+        .expect_err("path traversal must fail closed")
+        .code,
+        "E_WITNESS_EXPORT_PATH_FORBIDDEN"
+    );
+
+    let sym_link_path = exports_dir.join("sym_alpha_link.ndjson");
+    std::os::unix::fs::symlink(exports_dir.join("sym_alpha.ndjson"), &sym_link_path).expect("create symlink");
+    let mut e_symlink = e_alpha.clone();
+    e_symlink["option_b_export"]["ndjson_path"] = serde_json::json!("sym_alpha_link.ndjson");
+    let symlink_bundle = build_signed_symbol_receipt_bundle(&signer, 4, &env, &so_bytes, vec![e_symlink, e_beta.clone()]);
+    assert_eq!(
+        verify_package_so_with_live_replay(
+            &so_bytes, &env_json, &pubkey, None, Some(&symlink_bundle.to_string()), Some(&live_cfg),
+        )
+        .expect_err("symlink export must fail closed")
+        .code,
+        "E_WITNESS_EXPORT_PATH_FORBIDDEN"
+    );
+
+    // 6. NEGATIVE CONTROL C: 1-bit tamper in .so PF_X bytes:
+    //    (a) un-resigned -> E_WITNESS_SO_DIGEST_MISMATCH
+    let mut tampered_so = so_bytes.clone();
+    tampered_so[0x1000] ^= 0x01;
+    assert_eq!(
+        verify_package_so_with_live_replay(
+            &tampered_so, &env_json, &pubkey, None, Some(&bundle_json), Some(&live_cfg),
+        )
+        .expect_err("1-bit .so PF_X tamper")
+        .code,
+        "E_WITNESS_SO_DIGEST_MISMATCH"
+    );
+    //    (b) EVEN IF outer envelope AND symbol receipt bundle are re-signed with tampered artifact_blake3
+    //        while keeping the original Lean NDJSON export -> E_WITNESS_LIVE_REPLAY_BINDING_MISMATCH!
+    let mut tampered_text = text_bytes.clone();
+    tampered_text[0] ^= 0x01;
+    let tampered_code_alpha = &tampered_text[..code_alpha.len()];
+    let env_tampered = sign_boundary_lms_envelope(&signer, 5, &tampered_so, &tampered_text, rcpt_root, claim_root, cert_root);
+    let e_alpha_resigned = make_live_entry(
+        "sym_alpha", tampered_code_alpha, &spec_alpha, &stmt_alpha, &ssa_alpha,
+        &ndjson_alpha, "sym_alpha.ndjson", "alpha_bytes_sound", "alphaBytes", false,
+    );
+    let bundle_tampered_resigned = build_signed_symbol_receipt_bundle(
+        &signer, 6, &env_tampered, &tampered_so, vec![e_alpha_resigned, e_beta.clone()],
+    );
+    assert_eq!(
+        verify_package_so_with_live_replay(
+            &tampered_so,
+            &serde_json::to_string(&env_tampered).expect("json"),
+            &pubkey,
+            None,
+            Some(&bundle_tampered_resigned.to_string()),
+            Some(&live_cfg),
+        )
+        .expect_err("re-signed 1-bit .so tamper vs original NDJSON must fail binding")
+        .code,
+        "E_WITNESS_LIVE_REPLAY_BINDING_MISMATCH"
+    );
+
+    // 7. NEGATIVE CONTROL D: 1-bit tamper in NDJSON export / spoofed theorem / sorryAx -> E_WITNESS_LIVE_REPLAY_FAILED
+    let mut bad_ndjson = ndjson_alpha.clone();
+    bad_ndjson[10] ^= 0x01;
+    fs::write(exports_dir.join("sym_alpha_tampered.ndjson"), &bad_ndjson).expect("write tampered ndjson");
+    let mut e_tampered_nd = e_alpha.clone();
+    e_tampered_nd["option_b_export"]["ndjson_path"] = serde_json::json!("sym_alpha_tampered.ndjson");
+    let bad_nd_bundle = build_signed_symbol_receipt_bundle(&signer, 7, &env, &so_bytes, vec![e_tampered_nd, e_beta.clone()]);
+    assert_eq!(
+        verify_package_so_with_live_replay(
+            &so_bytes, &env_json, &pubkey, None, Some(&bad_nd_bundle.to_string()), Some(&live_cfg),
+        )
+        .expect_err("1-bit NDJSON tamper")
+        .code,
+        "E_WITNESS_LIVE_REPLAY_FAILED"
+    );
+
+    let mut e_spoof_thm = e_alpha.clone();
+    e_spoof_thm["option_b_export"]["target_theorem"] = serde_json::json!("spoofed_nonexistent_thm");
+    let spoof_thm_bundle = build_signed_symbol_receipt_bundle(&signer, 8, &env, &so_bytes, vec![e_spoof_thm, e_beta.clone()]);
+    assert_eq!(
+        verify_package_so_with_live_replay(
+            &so_bytes, &env_json, &pubkey, None, Some(&spoof_thm_bundle.to_string()), Some(&live_cfg),
+        )
+        .expect_err("spoofed theorem name")
+        .code,
+        "E_WITNESS_LIVE_REPLAY_FAILED"
+    );
+
+    // Real Lean export containing `sorryAx` (even with matching export_blake3 & stmt_blake3!)
+    let lean_sorry = format!(
+        concat!(
+            "def noble_optb_spec_id : String := \"{spec}\"\n",
+            "def noble_optb_contract_id : String := \"{contract}\"\n",
+            "def noble_optb_abi_id : String := \"{abi}\"\n",
+            "def noble_optb_candidate_ssa_blake3 : String := \"{ssa}\"\n",
+            "def noble_optb_artifact_blake3 : String := \"{art}\"\n",
+            "def alphaBytes : List UInt8 := {bytes}\n",
+            "theorem alpha_sorry_sound : alphaBytes = alphaBytes := sorry\n"
+        ),
+        spec = spec_alpha,
+        contract = env.contract_id,
+        abi = env.abi_id,
+        ssa = ssa_alpha,
+        art = art_alpha_hex,
+        bytes = format_lean_byte_list(code_alpha),
+    );
+    let ndjson_sorry = export_real_lean_optb_ndjson(
+        &lean_work,
+        "SymAlphaSorry",
+        &lean_sorry,
+        &[
+            "alpha_sorry_sound",
+            "alphaBytes",
+            "noble_optb_spec_id",
+            "noble_optb_contract_id",
+            "noble_optb_abi_id",
+            "noble_optb_candidate_ssa_blake3",
+            "noble_optb_artifact_blake3",
+        ],
+    );
+    fs::write(exports_dir.join("sym_alpha_sorry.ndjson"), &ndjson_sorry).expect("write sorry ndjson");
+    let stmt_sorry = encode_hex(
+        &compute_optb_theorem_ast_blake3_from_ndjson(&ndjson_sorry, "alpha_sorry_sound")
+            .expect("sorry stmt ast"),
+    );
+    let e_sorry = make_live_entry(
+        "sym_alpha", code_alpha, &spec_alpha, &stmt_sorry, &ssa_alpha,
+        &ndjson_sorry, "sym_alpha_sorry.ndjson", "alpha_sorry_sound", "alphaBytes", false,
+    );
+    let sorry_bundle = build_signed_symbol_receipt_bundle(&signer, 9, &env, &so_bytes, vec![e_sorry, e_beta]);
+    assert_eq!(
+        verify_package_so_with_live_replay(
+            &so_bytes, &env_json, &pubkey, None, Some(&sorry_bundle.to_string()), Some(&live_cfg),
+        )
+        .expect_err("sorryAx in NDJSON must fail closed")
+        .code,
+        "E_WITNESS_LIVE_REPLAY_FAILED"
+    );
+
+    // 8. NEGATIVE CONTROL E: Unpinned kernel binaries (--nanoda-bin / --con-ron-bin) -> E_WITNESS_UNPINNED_KERNEL
+    let lean_dir = Path::new(DEFAULT_LEAN_BIN).parent().expect("lean parent");
+    let fake_bin = dir.write("fake_kernel.sh", b"#!/bin/sh\nexit 0\n");
+    for (flag, bad_path, label) in [
+        ("--nanoda-bin", fake_bin.to_str().expect("utf8"), "non-nix fake nanoda"),
+        ("--nanoda-bin", lean_dir.join("con-ron").to_str().expect("utf8").to_string().leak(), "wrong nix binary for nanoda"),
+        ("--con-ron-bin", lean_dir.join("nanoda_bin").to_str().expect("utf8").to_string().leak(), "wrong nix binary for con-ron"),
+    ] {
+        let cli_unpinned = run_cli(&[
+            "verify-package-so",
+            "--so", so_path.to_str().expect("utf8"),
+            "--manifest", env_path.to_str().expect("utf8"),
+            "--lms-pubkey-hex", &pk_hex,
+            "--symbol-receipts", bundle_path.to_str().expect("utf8"),
+            "--symbol-exports-dir", exports_dir.to_str().expect("utf8"),
+            flag, bad_path,
+            "--require-replayed",
+        ]);
+        assert_eq!(cli_unpinned.status.code(), Some(1), "case `{label}` must fail closed");
+        assert_eq!(
+            parse_stdout_json(&cli_unpinned)["error_code"],
+            "E_WITNESS_UNPINNED_KERNEL",
+            "case `{label}`"
+        );
+    }
 }

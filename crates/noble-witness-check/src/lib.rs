@@ -5,6 +5,7 @@
 //! `noble-ssa`, `blake3`, `serde`, and `serde_json` — ZERO dependency on `noble-lower`,
 //! `noble-research`, `noble-pcc-legacy`, or `noble-embed`.
 
+pub mod live_replay_so;
 pub mod multisym_so;
 pub mod option_b;
 pub mod package_so;
@@ -41,14 +42,8 @@ use noble_ssa::nssa_call_ir::{parse_strict_json_object, StrictJsonError};
 use noble_ssa::os_roles::SwImportId;
 use serde::{Deserialize, Serialize};
 
-pub use multisym_so::{
-    canonical_symbol_receipt_bundle_signing_message, compute_symbol_receipt_bundle_blake3,
-    verify_package_so_with_receipts, SymbolReceiptBundleSigningInputs, SymbolReceiptDigestInput,
-    UntrustedSymbolReceiptBundle, UntrustedSymbolReceiptEntry, VerifiedSymbolReceiptEntry,
-    VerifiedSymbolReceiptsSummary, OFFLINE_SYMBOL_RECEIPTS_MODE, SYMBOL_RECEIPTS_ADMITTED_STATUS,
-    SYMBOL_RECEIPT_BUNDLE_DIGEST_DOMAIN, SYMBOL_RECEIPT_BUNDLE_LMS_SIGNING_DOMAIN,
-    SYMBOL_RECEIPT_BUNDLE_SCHEMA,
-};
+pub use live_replay_so::{compute_optb_theorem_ast_blake3_from_ndjson, run_verify_package_so_cli, PackageSoLiveReplayConfig, UntrustedSymbolOptionBExport, VerifiedReplayKernelPins, LIVE_OPTION_B_DUAL_KERNEL_MODE, LIVE_REPLAYED_VERIFIED_STATUS};
+pub use multisym_so::{canonical_symbol_receipt_bundle_signing_message, compute_symbol_receipt_bundle_blake3, verify_package_so_with_live_replay, verify_package_so_with_receipts, SymbolReceiptBundleSigningInputs, SymbolReceiptDigestInput, UntrustedSymbolReceiptBundle, UntrustedSymbolReceiptEntry, VerifiedSymbolReceiptEntry, VerifiedSymbolReceiptsSummary, OFFLINE_SYMBOL_RECEIPTS_MODE, SYMBOL_RECEIPTS_ADMITTED_STATUS, SYMBOL_RECEIPT_BUNDLE_DIGEST_DOMAIN, SYMBOL_RECEIPT_BUNDLE_LMS_SIGNING_DOMAIN, SYMBOL_RECEIPT_BUNDLE_SCHEMA};
 pub use option_b::{verify_option_b_export_standalone, verify_option_b_export_with_binding, LiveReplayConfig, OptionBStandaloneRequest, VerifiedOptionBExportWitness};
 pub use package_so::{canonical_boundary_package_signing_message, compute_impl_cert_blake3, verify_package_so_bytes, BoundaryPackageSigningInputs, UntrustedBoundaryPackageLmsEnvelope, VerifiedPackageSoWitness, BOUNDARY_PACKAGE_LMS_ENVELOPE_SCHEMA, BOUNDARY_PACKAGE_LMS_SIGNING_DOMAIN, BOUNDARY_PACKAGE_SCHEMA, TRIPLE_KERNEL_ADMITTED_STATUS, UNVERIFIED_BUILD_ARTIFACT_STATUS};
 
@@ -176,7 +171,7 @@ pub fn verify_lms_manifest_json(
                 .map_err(|e| werr(e.code, e.message))?;
             (ob.clauses().len(), Some(ob.canonical_blake3_hex()))
         }
-        None => (1 + manifest.allowed_sw_imports().len(), None),
+        None => (1usize.saturating_add(manifest.allowed_sw_imports().len()), None),
     };
     let sig = manifest.lms_signature();
     Ok(VerifiedManifestWitness {

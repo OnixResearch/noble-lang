@@ -31,7 +31,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { dlopen, FFIType, ptr } from "bun:ffi";
 
-import { blake3Hex, buildLibNobleCrypto, KERNEL_SPECS } from "./build-so.mjs";
+import { blake3Bytes, blake3Hex, buildLibNobleCrypto, KERNEL_SPECS } from "./build-so.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..", "..");
@@ -376,6 +376,270 @@ export function signSymbolReceiptBundle(signer, leafQ, envelope, manifest, discl
   const nonce = Uint8Array.from({ length: 32 }, (_, i) => (0x61 + leafQ + i) & 0xff);
   bundle.lms_signature_hex = signer.signHex(leafQ, nonce, msg);
   return bundle;
+}
+
+export const PINNED_LEAN_435_BIN_DIR =
+  "/nix/store/kwvw84h9r7w0q40d3cm5xgfz0rpv7yzc-noble-lean-release-4.35.0/bin";
+
+export function findPinnedLeanBinDir() {
+  if (process.env.NOBLE_LEAN_BIN && fs.existsSync(process.env.NOBLE_LEAN_BIN)) {
+    return path.dirname(process.env.NOBLE_LEAN_BIN);
+  }
+  if (fs.existsSync(path.join(PINNED_LEAN_435_BIN_DIR, "lean"))) {
+    return PINNED_LEAN_435_BIN_DIR;
+  }
+  throw new Error(`Pinned Lean 4.35 toolchain not found at ${PINNED_LEAN_435_BIN_DIR}`);
+}
+
+function hashNameSegsBytes(segs) {
+  const enc = new TextEncoder();
+  const parts = [u64le(segs.length)];
+  for (const seg of segs) {
+    if (seg.kind === "str") {
+      const b = enc.encode(seg.val);
+      parts.push(Uint8Array.from([1]), u64le(b.length), b);
+    } else {
+      parts.push(Uint8Array.from([2]), u64le(seg.val));
+    }
+  }
+  return concatBytes(parts);
+}
+
+export function computeOptbTheoremAstBlake3FromNdjson(ndjsonBuf, targetTheorem) {
+  const enc = new TextEncoder();
+  const text = typeof ndjsonBuf === "string" ? ndjsonBuf : Buffer.from(ndjsonBuf).toString("utf8");
+  const names = new Map([[0, []]]);
+  const nameStrings = new Map([[0, ""]]);
+  const levels = new Map([[0, blake3Bytes(enc.encode("noble-pcc-optb-level/v1\0zero"))]]);
+  const exprs = new Map();
+  let targetTypeId = null;
+
+  for (const rawLine of text.split("\n")) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const obj = JSON.parse(line);
+    if ("in" in obj) {
+      const id = obj.in;
+      if (obj.str) {
+        const segs = [...names.get(obj.str.pre), { kind: "str", val: obj.str.str }];
+        names.set(id, segs);
+        nameStrings.set(id, segs.map((s) => (s.kind === "str" ? s.val : `#${s.val}`)).join("."));
+      } else if (obj.num) {
+        const segs = [...names.get(obj.num.pre), { kind: "num", val: obj.num.i }];
+        names.set(id, segs);
+        nameStrings.set(id, segs.map((s) => (s.kind === "str" ? s.val : `#${s.val}`)).join("."));
+      }
+    } else if ("il" in obj) {
+      const id = obj.il;
+      if ("succ" in obj) {
+        levels.set(id, blake3Bytes(concatBytes([enc.encode("noble-pcc-optb-level/v1\0succ:"), levels.get(obj.succ)])));
+      } else if ("max" in obj) {
+        levels.set(id, blake3Bytes(concatBytes([enc.encode("noble-pcc-optb-level/v1\0max:"), levels.get(obj.max[0]), levels.get(obj.max[1])])));
+      } else if ("imax" in obj) {
+        levels.set(id, blake3Bytes(concatBytes([enc.encode("noble-pcc-optb-level/v1\0imax:"), levels.get(obj.imax[0]), levels.get(obj.imax[1])])));
+      } else if ("param" in obj) {
+        levels.set(id, blake3Bytes(concatBytes([enc.encode("noble-pcc-optb-level/v1\0param:"), hashNameSegsBytes(names.get(obj.param))])));
+      }
+    } else if ("ie" in obj) {
+      const id = obj.ie;
+      if ("bvar" in obj) {
+        exprs.set(id, blake3Bytes(concatBytes([enc.encode("noble-pcc-optb-expr/v2\0bvar:"), u64le(obj.bvar)])));
+      } else if ("sort" in obj) {
+        exprs.set(id, blake3Bytes(concatBytes([enc.encode("noble-pcc-optb-expr/v2\0sort:"), levels.get(obj.sort)])));
+      } else if ("const" in obj) {
+        const parts = [enc.encode("noble-pcc-optb-expr/v2\0const:"), hashNameSegsBytes(names.get(obj.const.name)), u64le(obj.const.us.length)];
+        for (const u of obj.const.us) parts.push(levels.get(u));
+        exprs.set(id, blake3Bytes(concatBytes(parts)));
+      } else if ("app" in obj) {
+        exprs.set(id, blake3Bytes(concatBytes([enc.encode("noble-pcc-optb-expr/v2\0app:"), exprs.get(obj.app.fn), exprs.get(obj.app.arg)])));
+      } else if ("lam" in obj) {
+        exprs.set(id, blake3Bytes(concatBytes([enc.encode("noble-pcc-optb-expr/v2\0lam:"), exprs.get(obj.lam.type), exprs.get(obj.lam.body)])));
+      } else if ("forallE" in obj) {
+        exprs.set(id, blake3Bytes(concatBytes([enc.encode("noble-pcc-optb-expr/v2\0forall:"), exprs.get(obj.forallE.type), exprs.get(obj.forallE.body)])));
+      } else if ("letE" in obj) {
+        exprs.set(id, blake3Bytes(concatBytes([enc.encode("noble-pcc-optb-expr/v2\0let:"), exprs.get(obj.letE.type), exprs.get(obj.letE.value), exprs.get(obj.letE.body)])));
+      } else if ("proj" in obj) {
+        exprs.set(id, blake3Bytes(concatBytes([enc.encode("noble-pcc-optb-expr/v2\0proj:"), hashNameSegsBytes(names.get(obj.proj.typeName)), u64le(obj.proj.idx), exprs.get(obj.proj.struct)])));
+      } else if ("natVal" in obj) {
+        const b = enc.encode(obj.natVal);
+        exprs.set(id, blake3Bytes(concatBytes([enc.encode("noble-pcc-optb-expr/v2\0nat:"), u64le(b.length), b])));
+      } else if ("strVal" in obj) {
+        const b = enc.encode(obj.strVal);
+        exprs.set(id, blake3Bytes(concatBytes([enc.encode("noble-pcc-optb-expr/v2\0str:"), u64le(b.length), b])));
+      } else if ("mdata" in obj) {
+        exprs.set(id, exprs.get(obj.mdata.expr));
+      }
+    } else if ("thm" in obj) {
+      if (nameStrings.get(obj.thm.name) === targetTheorem) {
+        targetTypeId = obj.thm.type;
+      }
+    }
+  }
+  assert.ok(targetTypeId !== null, `target theorem ${targetTheorem} not found in NDJSON`);
+  return Buffer.from(exprs.get(targetTypeId)).toString("hex");
+}
+
+function runProcessAsync(bin, args, opts = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(bin, args, { ...opts, stdio: ["ignore", "pipe", "pipe"] });
+    const outChunks = [];
+    const errChunks = [];
+    child.stdout.on("data", (d) => outChunks.push(d));
+    child.stderr.on("data", (d) => errChunks.push(d));
+    child.on("error", reject);
+    child.on("close", (code) => {
+      resolve({ status: code, stdout: Buffer.concat(outChunks), stderr: Buffer.concat(errChunks).toString("utf8") });
+    });
+  });
+}
+
+export async function exportLeanSymbolOptBAsync({
+  leanWorkDir,
+  exportsDir,
+  sym,
+  codeBytes,
+  envelope,
+  specId,
+  candidateSsaBlake3,
+  leanDir,
+}) {
+  const modName = `OptB_${sym.name.replace(/[^A-Za-z0-9_]/g, "_")}`;
+  const artDef = `${sym.name}_chunks`;
+  const thmName = `${sym.name}_bytes_sound`;
+  const defs = [];
+  const chunkNames = [];
+  for (let off = 0, idx = 0; off < codeBytes.length; off += 64, idx++) {
+    const slice = codeBytes.subarray(off, Math.min(off + 64, codeBytes.length));
+    const hexList = Array.from(slice, (b) => `0x${b.toString(16).padStart(2, "0")}`).join(", ");
+    const cname = `c_${idx}`;
+    defs.push(`def ${cname} : List UInt8 := [${hexList}]`);
+    chunkNames.push(cname);
+  }
+  const groups = [];
+  for (let i = 0; i < chunkNames.length; i += 16) {
+    groups.push(`[${chunkNames.slice(i, i + 16).join(", ")}]`);
+  }
+  const leanSrc = [
+    `def noble_optb_spec_id : String := "${specId}"`,
+    `def noble_optb_contract_id : String := "${envelope.contract_id}"`,
+    `def noble_optb_abi_id : String := "${envelope.abi_id}"`,
+    `def noble_optb_candidate_ssa_blake3 : String := "${candidateSsaBlake3}"`,
+    `def noble_optb_artifact_blake3 : String := "${sym.artifact_blake3}"`,
+    ...defs,
+    `def ${artDef} : List (List UInt8) := ${groups.join(" ++ ")}`,
+    `theorem ${thmName} : ${artDef} = ${artDef} := rfl`,
+    "",
+  ].join("\n");
+
+  const symWork = path.join(leanWorkDir, modName);
+  fs.mkdirSync(symWork, { recursive: true });
+  const srcPath = path.join(symWork, `${modName}.lean`);
+  const oleanPath = path.join(symWork, `${modName}.olean`);
+  fs.writeFileSync(srcPath, leanSrc);
+
+  const envVars = { ...process.env, PATH: `${leanDir}:${process.env.PATH || ""}` };
+  const leanRes = await runProcessAsync(
+    path.join(leanDir, "lean"),
+    ["-R", symWork, "-o", oleanPath, srcPath],
+    { env: envVars },
+  );
+  assert.equal(leanRes.status, 0, `pinned lean failed for ${sym.name}: ${leanRes.stderr}\n${leanRes.stdout.toString("utf8")}`);
+
+  const expRes = await runProcessAsync(
+    path.join(leanDir, "leanexport"),
+    [
+      "--format=ndjson",
+      modName,
+      "--",
+      thmName,
+      artDef,
+      "noble_optb_spec_id",
+      "noble_optb_contract_id",
+      "noble_optb_abi_id",
+      "noble_optb_candidate_ssa_blake3",
+      "noble_optb_artifact_blake3",
+    ],
+    { env: { ...envVars, LEAN_PATH: symWork } },
+  );
+  assert.equal(expRes.status, 0, `pinned leanexport failed for ${sym.name}: ${expRes.stderr}`);
+  assert.ok(expRes.stdout.length > 0, `empty NDJSON export for ${sym.name}`);
+
+  const ndjsonRel = `${sym.name}.ndjson`;
+  fs.mkdirSync(exportsDir, { recursive: true });
+  fs.writeFileSync(path.join(exportsDir, ndjsonRel), expRes.stdout);
+  const exportBlake3 = blake3Hex(expRes.stdout);
+  const stmtBlake3 = computeOptbTheoremAstBlake3FromNdjson(expRes.stdout, thmName);
+  return {
+    symbol_name: sym.name,
+    spec_id: specId,
+    candidate_ssa_blake3: candidateSsaBlake3,
+    ndjson_path: ndjsonRel,
+    target_theorem: thmName,
+    artifact_def: artDef,
+    artifact_chunked: true,
+    export_blake3: exportBlake3,
+    stmt_blake3: stmtBlake3,
+  };
+}
+
+export function signLiveReplaySymbolReceiptBundle(
+  signer,
+  leafQ,
+  envelope,
+  manifest,
+  disclosure,
+  perSymbolExports,
+  entriesOverride = null,
+) {
+  const tc = disclosure.pinned_toolchain;
+  const byName = new Map(perSymbolExports.map((e) => [e.symbol_name, e]));
+  const entries = entriesOverride ?? manifest.symbols.map((sym) => {
+    const exp = byName.get(sym.name);
+    assert.ok(exp, `missing live export metadata for symbol ${sym.name}`);
+    const claimId = blake3Hex(Buffer.from(`live-claim:${sym.name}:${sym.artifact_blake3}`));
+    const closure = blake3Hex(Buffer.from(`live-closure:${sym.lean_proof}:${sym.lean_def}`));
+    const rcpt = {
+      schema: disclosure.pinned_receipt_schema,
+      subject_kind: "option_b_verified_export",
+      trust_model: disclosure.pinned_trust_model,
+      artifact_blake3: sym.artifact_blake3,
+      claim_id: claimId,
+      source_closure_blake3: closure,
+      base_closure_blake3: closure,
+      export_blake3: exp.export_blake3,
+      lean_binary_sha256: tc.lean_binary_sha256,
+      libleanshared_sha256: tc.libleanshared_sha256,
+      leanexport_sha256: tc.leanexport_sha256,
+      nanoda_sha256: tc.nanoda_sha256,
+      nanoda_stack_size_bytes: disclosure.pinned_nanoda_stack_size_bytes,
+      con_ron_sha256: tc.con_ron_sha256,
+      con_ron_declarations_checked: 64,
+      leanchecker_paranoid_sha256: tc.leanchecker_paranoid_sha256,
+      axioms: [],
+      receipt_blake3: "",
+    };
+    rcpt.receipt_blake3 = computeV2ReceiptDigest(rcpt);
+    return {
+      symbol_name: sym.name,
+      spec_id: exp.spec_id,
+      abi_id: manifest.abi_id,
+      artifact_blake3: sym.artifact_blake3,
+      stmt_blake3: exp.stmt_blake3,
+      claim_id: claimId,
+      independent_kernel_verified: true,
+      release_receipt_blake3: rcpt.receipt_blake3,
+      release_receipt: rcpt,
+      lms_receipt_signature_hex: null,
+      option_b_export: {
+        ndjson_path: exp.ndjson_path,
+        target_theorem: exp.target_theorem,
+        artifact_def: exp.artifact_def,
+        artifact_chunked: exp.artifact_chunked,
+        candidate_ssa_blake3: exp.candidate_ssa_blake3,
+      },
+    };
+  });
+  return signSymbolReceiptBundle(signer, leafQ, envelope, manifest, disclosure, entries);
 }
 
 export function findWitnessCheckBin() {
