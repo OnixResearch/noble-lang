@@ -57,7 +57,7 @@ impl VerifiedOleanBytes {
         Ok(Self { bytes, blake3 })
     }
 
-    pub fn from_authenticated_bytes(
+    pub(crate) fn from_authenticated_bytes(
         bytes: Vec<u8>, expected_blake3: &str, err_code: &'static str, context: &str,
     ) -> Result<Self, PccElfError> {
         let actual = blake3::hash(&bytes).to_hex().to_string();
