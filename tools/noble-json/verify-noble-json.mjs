@@ -762,17 +762,29 @@ async function main() {
       `Expected E_SPEC_WRITE_FORBIDDEN, got ${JSON.stringify(writeGuard.diagnostic)}`,
     );
 
-    // Negative control 3: Layer 2 directional subsumption check
+    // Negative control 3: Layer 2 directional subsumption check (structured preconditions, M1)
+    const jsonBasePre = {
+      required_alignment_bytes: 1,
+      min_buffer_bytes: { input: 1, arena: 64 },
+      max_input_bytes: 65536,
+      required_isa: ["wasm32"],
+      disjoint_buffers: true,
+      custom_predicates: [],
+    };
     const subOk = checkSubsumption(
-      { spec_id: built.identity.spec_id, sparse_grades: { max_steps: 200 }, max_stack_bytes: 0 },
-      { spec_id: built.identity.spec_id, sparse_grades: { max_steps: 240 }, max_stack_bytes: 0 },
+      { spec_id: built.identity.spec_id, sparse_grades: { max_steps: 200 }, max_stack_bytes: 0, preconditions: jsonBasePre },
+      { spec_id: built.identity.spec_id, sparse_grades: { max_steps: 240 }, max_stack_bytes: 0, preconditions: jsonBasePre },
     );
     const subBad = checkSubsumption(
-      { spec_id: built.identity.spec_id, sparse_grades: { max_steps: 300 }, max_stack_bytes: 0 },
-      { spec_id: built.identity.spec_id, sparse_grades: { max_steps: 240 }, max_stack_bytes: 0 },
+      { spec_id: built.identity.spec_id, sparse_grades: { max_steps: 300 }, max_stack_bytes: 0, preconditions: jsonBasePre },
+      { spec_id: built.identity.spec_id, sparse_grades: { max_steps: 240 }, max_stack_bytes: 0, preconditions: jsonBasePre },
+    );
+    const subBadPre = checkSubsumption(
+      { spec_id: built.identity.spec_id, sparse_grades: { max_steps: 200 }, max_stack_bytes: 0, preconditions: { ...jsonBasePre, required_alignment_bytes: 64 } },
+      { spec_id: built.identity.spec_id, sparse_grades: { max_steps: 240 }, max_stack_bytes: 0, preconditions: jsonBasePre },
     );
     assert(
-      subOk.ok && !subBad.ok && subBad.diagnostic?.code === "E_SUBSUMPTION_VIOLATED",
+      subOk.ok && !subBad.ok && subBad.diagnostic?.code === "E_SUBSUMPTION_VIOLATED" && !subBadPre.ok && subBadPre.diagnostic?.code === "E_SUBSUMPTION_STRONGER_PRECONDITION",
       "Directional subsumption check failed",
     );
     console.log(
