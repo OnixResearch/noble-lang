@@ -5,24 +5,101 @@
 //! live-replayed `AdmissionReceipt` can ever be written to `--out-dir`.
 
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use serde::Deserialize;
+
 use crate::core::{
-    AbiId, AdmissionVerifierPort, Blake3Hex32, BlobStorePort, CoreError, DocIndexPort,
-    InMemorySlotTable, SlotTablePort, SwapOutcome, VerifiedImplSlot, WorldStoreSyncEngine,
+    reject_duplicate_json_keys, AbiId, AdmissionVerifierPort, Blake3Hex32, BlobStorePort,
+    BundleHash, CoreError, DocIndexPort, InMemorySlotTable, SlotTablePort, SwapOutcome,
+    VerifiedImplSlot, WorldStoreSyncEngine, MAX_ARTIFACT_BYTES,
 };
 
 static ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
 
-#[cfg(target_os = "linux")]
-const O_NOFOLLOW_FLAG: i32 = 0x20000;
-#[cfg(all(unix, not(target_os = "linux")))]
+const MAX_SLOT_RECEIPT_BYTES: usize = 256 * 1024;
+
+// Exact OS/architecture `O_NOFOLLOW` bitmasks matching kernel UAPI headers and `libc`:
+// - Linux x86/x86_64/riscv/s390x/loongarch64: 0o400_000 (0x20000)
+// - Linux aarch64/arm/powerpc/powerpc64:      0o100_000 (0x8000)
+// - macOS/iOS/BSD family:                     0x0100
+// Any unsupported Unix target fails at compile time rather than silently passing
+// the wrong flag bitmask to `open(2)`.
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "riscv64",
+        target_arch = "riscv32",
+        target_arch = "s390x",
+        target_arch = "loongarch64",
+    )
+))]
+const O_NOFOLLOW_FLAG: i32 = 0o400_000;
+
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+    )
+))]
+const O_NOFOLLOW_FLAG: i32 = 0o100_000;
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "dragonfly",
+    target_os = "openbsd",
+    target_os = "netbsd",
+))]
 const O_NOFOLLOW_FLAG: i32 = 0x0100;
+
+#[cfg(all(
+    unix,
+    not(any(
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "riscv64",
+                target_arch = "riscv32",
+                target_arch = "s390x",
+                target_arch = "loongarch64",
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "powerpc",
+                target_arch = "powerpc64",
+            )
+        ),
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "openbsd",
+        target_os = "netbsd",
+    ))
+))]
+compile_error!(
+    "O_NOFOLLOW_FLAG is not defined for this Unix target OS/architecture; \
+     refusing to silently compile with an incorrect flag bitmask"
+);
+
+/// Return the compile-time-verified `O_NOFOLLOW` bitmask for the active Unix target.
+#[cfg(unix)]
+pub const fn o_nofollow_flag() -> i32 {
+    O_NOFOLLOW_FLAG
+}
 
 /// Atomic filesystem-backed `SlotTablePort`.
 ///
@@ -147,6 +224,157 @@ fn atomic_write_via_nofollow_temp(
     Ok(())
 }
 
+fn read_regular_file_nofollow(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        opts.custom_flags(O_NOFOLLOW_FLAG);
+    }
+    let file = opts
+        .open(path)
+        .map_err(|e| format!("open `{}` with O_NOFOLLOW: {e}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("fstat `{}`: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("`{}` is not a regular file", path.display()));
+    }
+    let mut bytes = Vec::new();
+    let limit = (max_bytes as u64).saturating_add(1);
+    file.take(limit)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("read `{}`: {e}", path.display()))?;
+    if bytes.len() > max_bytes {
+        return Err(format!(
+            "`{}` exceeds max size {} bytes",
+            path.display(),
+            max_bytes
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Private wire struct for validating committed `<abi_id>.slot.json` files during
+/// crash recovery. Discarded immediately; NEVER constructs a `VerifiedImplSlot`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SlotReceiptDiskWire {
+    schema: String,
+    status: String,
+    abi_id: String,
+    artifact_blake3: String,
+    artifact_filename: String,
+    bundle_blake3: String,
+    step_bound: u64,
+    stack_bytes: u64,
+    artifact_len: usize,
+    checker_summary: String,
+}
+
+/// Integrity-checked metadata summary of a committed on-disk slot found during
+/// crash recovery. Intentionally NOT a `VerifiedImplSlot` (never bypasses live
+/// cryptographic replay for runtime admission).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommittedSlotRecord {
+    pub abi_id: AbiId,
+    pub artifact_blake3: Blake3Hex32,
+    pub artifact_path: PathBuf,
+    pub receipt_path: PathBuf,
+    pub step_bound: u64,
+    pub stack_bytes: u64,
+    pub artifact_len: usize,
+}
+
+/// Deterministic report returned by [`AtomicFsSlotTable::recover_slot_dir`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlotDirRecoveryReport {
+    pub orphan_tmps_removed: usize,
+    pub valid_committed_slots: Vec<CommittedSlotRecord>,
+    pub torn_slot_files: Vec<PathBuf>,
+}
+
+fn validate_committed_slot_file(
+    out_dir: &Path,
+    expected_abi_hex: &str,
+    receipt_path: &Path,
+) -> Result<CommittedSlotRecord, String> {
+    let raw = read_regular_file_nofollow(receipt_path, MAX_SLOT_RECEIPT_BYTES)?;
+    reject_duplicate_json_keys(&raw).map_err(|e| e.to_string())?;
+    let wire: SlotReceiptDiskWire = serde_json::from_slice(&raw)
+        .map_err(|e| format!("parse `{}`: {e}", receipt_path.display()))?;
+    let SlotReceiptDiskWire {
+        schema,
+        status,
+        abi_id: wire_abi_hex,
+        artifact_blake3: wire_art_hex,
+        artifact_filename,
+        bundle_blake3: wire_bundle_hex,
+        step_bound,
+        stack_bytes,
+        artifact_len,
+        checker_summary,
+    } = wire;
+
+    if schema != "noble-iroh-slot-receipt/v1" {
+        return Err(format!("unexpected slot receipt schema `{schema}`"));
+    }
+    if status != "admitted_live_replayed" {
+        return Err(format!("unexpected slot receipt status `{status}`"));
+    }
+    if checker_summary.is_empty() {
+        return Err("empty checker_summary in slot receipt".to_string());
+    }
+    if wire_abi_hex != expected_abi_hex {
+        return Err(format!(
+            "slot receipt abi_id `{wire_abi_hex}` != filename prefix `{expected_abi_hex}`"
+        ));
+    }
+
+    let abi_id = AbiId::parse_hex(&wire_abi_hex).map_err(|e| e.to_string())?;
+    let artifact_blake3 = Blake3Hex32::parse_hex(&wire_art_hex).map_err(|e| e.to_string())?;
+    let _bundle_blake3 = BundleHash::parse_hex(&wire_bundle_hex).map_err(|e| e.to_string())?;
+
+    let expected_filename = format!("{}.{}.artifact.bin", abi_id.to_hex(), artifact_blake3.to_hex());
+    if artifact_filename != expected_filename {
+        return Err(format!(
+            "slot receipt artifact_filename `{artifact_filename}` != expected `{expected_filename}`"
+        ));
+    }
+    if artifact_len > MAX_ARTIFACT_BYTES {
+        return Err(format!(
+            "slot receipt artifact_len {artifact_len} exceeds MAX_ARTIFACT_BYTES ({MAX_ARTIFACT_BYTES})"
+        ));
+    }
+
+    let artifact_path = out_dir.join(&expected_filename);
+    let art_bytes = read_regular_file_nofollow(&artifact_path, MAX_ARTIFACT_BYTES)?;
+    if art_bytes.len() != artifact_len {
+        return Err(format!(
+            "artifact byte length {} != receipt artifact_len {artifact_len}",
+            art_bytes.len()
+        ));
+    }
+    let actual_blake3 = Blake3Hex32::of_bytes(&art_bytes);
+    if actual_blake3 != artifact_blake3 {
+        return Err(format!(
+            "artifact BLAKE3 `{}` != receipt artifact_blake3 `{}`",
+            actual_blake3.to_hex(),
+            artifact_blake3.to_hex()
+        ));
+    }
+
+    Ok(CommittedSlotRecord {
+        abi_id,
+        artifact_blake3,
+        artifact_path,
+        receipt_path: receipt_path.to_path_buf(),
+        step_bound,
+        stack_bytes,
+        artifact_len,
+    })
+}
+
 impl AtomicFsSlotTable {
     pub fn new(out_dir: PathBuf) -> Result<Self, CoreError> {
         let resolved = resolve_out_dir_path(&out_dir)?;
@@ -158,6 +386,70 @@ impl AtomicFsSlotTable {
             out_dir: resolved,
             inner: InMemorySlotTable::new(),
             last_io_error: None,
+        })
+    }
+
+    /// Sweep orphan `.tmp.*` staging artifacts left by interrupted writes and
+    /// cryptographically verify every committed `<abi_id>.slot.json` against its
+    /// content-addressed `<abi_id>.<artifact_blake3>.artifact.bin` via `O_NOFOLLOW`.
+    ///
+    /// Torn or corrupted `.slot.json` files are reported fail-closed in
+    /// `torn_slot_files` without panicking or fabricating runtime admission.
+    pub fn recover_slot_dir(&self) -> Result<SlotDirRecoveryReport, CoreError> {
+        verify_existing_dir_no_symlinks(&self.out_dir)?;
+        let mut entries: Vec<(String, PathBuf)> = Vec::new();
+        let read_dir = fs::read_dir(&self.out_dir).map_err(|e| {
+            CoreError::Transport(format!("read_dir `{}`: {e}", self.out_dir.display()))
+        })?;
+        for entry_res in read_dir {
+            let entry = entry_res.map_err(|e| {
+                CoreError::Transport(format!("read_dir entry in `{}`: {e}", self.out_dir.display()))
+            })?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            entries.push((name, entry.path()));
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut orphan_tmps_removed = 0usize;
+        let mut valid_committed_slots = Vec::new();
+        let mut torn_slot_files = Vec::new();
+
+        for (name, path) in entries {
+            let meta = fs::symlink_metadata(&path).map_err(|e| {
+                CoreError::Transport(format!("lstat `{}` during recovery: {e}", path.display()))
+            })?;
+            if meta.file_type().is_symlink() {
+                return Err(CoreError::Transport(format!(
+                    "symlink `{}` found in slot directory during recovery (rejected fail-closed)",
+                    path.display()
+                )));
+            }
+
+            if name.starts_with('.') && name.contains(".tmp.") && meta.is_file() {
+                fs::remove_file(&path).map_err(|e| {
+                    CoreError::Transport(format!(
+                        "remove orphan temp file `{}`: {e}",
+                        path.display()
+                    ))
+                })?;
+                orphan_tmps_removed += 1;
+                continue;
+            }
+
+            if !name.starts_with('.') {
+                if let Some(abi_hex) = name.strip_suffix(".slot.json") {
+                    match validate_committed_slot_file(&self.out_dir, abi_hex, &path) {
+                        Ok(record) => valid_committed_slots.push(record),
+                        Err(_) => torn_slot_files.push(path),
+                    }
+                }
+            }
+        }
+
+        Ok(SlotDirRecoveryReport {
+            orphan_tmps_removed,
+            valid_committed_slots,
+            torn_slot_files,
         })
     }
 
@@ -257,6 +549,22 @@ impl AtomicFsSlotTable {
                 .map_err(|e| format!("serialize slot receipt: {e}"))?;
 
             let receipt_dest = self.receipt_path(slot.abi_id());
+            match fs::symlink_metadata(&receipt_dest) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(format!(
+                        "slot receipt destination `{}` is a symlink (rejected fail-closed)",
+                        receipt_dest.display()
+                    ));
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(format!(
+                        "stat slot receipt destination `{}`: {e}",
+                        receipt_dest.display()
+                    ));
+                }
+            }
             let receipt_tmp = self
                 .out_dir
                 .join(format!(".{abi_hex}.slot.json.tmp.{pid}.{seq}"));
@@ -680,6 +988,128 @@ mod tests {
             orphan_tmps.is_empty(),
             "expected zero orphan .tmp files, found: {orphan_tmps:?}"
         );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn o_nofollow_flag_matches_target_arch_and_blocks_symlink_open_at_kernel() {
+        use std::os::unix::fs::symlink;
+
+        #[cfg(all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "riscv64",
+                target_arch = "riscv32",
+                target_arch = "s390x",
+                target_arch = "loongarch64",
+            )
+        ))]
+        assert_eq!(o_nofollow_flag(), 0o400_000);
+
+        #[cfg(all(
+            target_os = "linux",
+            any(
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "powerpc",
+                target_arch = "powerpc64",
+            )
+        ))]
+        assert_eq!(o_nofollow_flag(), 0o100_000);
+
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "dragonfly",
+            target_os = "openbsd",
+            target_os = "netbsd",
+        ))]
+        assert_eq!(o_nofollow_flag(), 0x0100);
+
+        // Live OS kernel check: opening an existing symlink with `O_NOFOLLOW_FLAG`
+        // (and WITHOUT `create_new`) MUST fail with ELOOP, proving the bitmask is
+        // genuinely the active kernel's O_NOFOLLOW flag.
+        let base = unique_temp_dir("nofollow-kernel");
+        fs::create_dir_all(&base).expect("create base");
+        let target = base.join("regular.txt");
+        let link = base.join("link.txt");
+        fs::write(&target, b"kernel-o-nofollow-probe").expect("write target");
+        symlink(&target, &link).expect("create symlink");
+
+        let mut opts = OpenOptions::new();
+        opts.read(true).custom_flags(o_nofollow_flag());
+        let err = opts
+            .open(&link)
+            .expect_err("O_NOFOLLOW_FLAG MUST reject opening an existing symlink");
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            err.raw_os_error(),
+            Some(40),
+            "expected Linux ELOOP (40) from O_NOFOLLOW_FLAG=0x{:x}, got: {err}",
+            o_nofollow_flag()
+        );
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+        assert_eq!(
+            err.raw_os_error(),
+            Some(62),
+            "expected BSD/macOS ELOOP (62) from O_NOFOLLOW_FLAG=0x{:x}, got: {err}",
+            o_nofollow_flag()
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn fs_slot_recover_slot_dir_cleans_orphan_tmps_and_detects_torn_slots() {
+        let base = unique_temp_dir("recover-dir");
+        let out_dir = base.join("out");
+        let mut table = AtomicFsSlotTable::new(out_dir.clone()).expect("create slot table");
+
+        let abi_good = AbiId::from_digest(Blake3Hex32::of_bytes(b"recover-abi-good"));
+        let abi_torn = AbiId::from_digest(Blake3Hex32::of_bytes(b"recover-abi-torn"));
+        let v1_bytes = b"\x48\x31\xc0\xc3";
+        let v1 = make_verified_slot(&abi_good, 100, v1_bytes);
+        table.install_or_swap(v1.clone()).expect("install good v1");
+
+        // Plant orphan temp files simulating an interrupted write + a torn `.slot.json`.
+        let orphan1 = table
+            .out_dir()
+            .join(format!(".{}.slot.json.tmp.99991.7", abi_good.to_hex()));
+        let orphan2 = table.out_dir().join(format!(
+            ".{}.{}.artifact.bin.tmp.99991.8",
+            abi_good.to_hex(),
+            Blake3Hex32::of_bytes(b"partial").to_hex()
+        ));
+        fs::write(&orphan1, b"{\"schema\":\"noble-iroh-slot-receipt/v1\",\"truncated\":").expect("write orphan1");
+        fs::write(&orphan2, b"\xde\xad\xbe").expect("write orphan2");
+
+        let torn_receipt = table.receipt_path(&abi_torn);
+        fs::write(&torn_receipt, b"{\"schema\":\"noble-iroh-slot-receipt/v1\",\"status\":")
+            .expect("write torn receipt");
+
+        // Fresh table simulating process restart after crash.
+        let restarted = AtomicFsSlotTable::new(out_dir.clone()).expect("reopen slot table");
+        let report = restarted.recover_slot_dir().expect("recover slot dir");
+        assert_eq!(report.orphan_tmps_removed, 2);
+        assert!(!orphan1.exists());
+        assert!(!orphan2.exists());
+        assert_eq!(report.valid_committed_slots.len(), 1);
+        assert_eq!(report.valid_committed_slots[0].abi_id, abi_good);
+        assert_eq!(
+            report.valid_committed_slots[0].artifact_blake3,
+            *v1.artifact_blake3()
+        );
+        assert_eq!(report.valid_committed_slots[0].step_bound, 100);
+        assert_eq!(
+            fs::read(&report.valid_committed_slots[0].artifact_path).expect("read committed art"),
+            v1_bytes
+        );
+        assert_eq!(report.torn_slot_files, vec![torn_receipt]);
 
         let _ = fs::remove_dir_all(&base);
     }
