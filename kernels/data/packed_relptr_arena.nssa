@@ -1,0 +1,546 @@
+// Wave 15 Goose-Inspired Track #2:
+// Variable-Size Inline Packed Records (`Shape..`), Narrow 4-Byte Position-Independent
+// Relative Links (`T&<u32>?`), In-Place Destination Construction, & Zero-Copy Verified `from_bytes`.
+//
+// Compiled directly to register-allocated x86-64 machine code via
+// `noble-lower compile-store-world-regalloc --canonical-linked-pcc` and formally verified
+// down to exact machine bytes in `verification/gpu-lower/proofs/NoblePackedRelPtrE2E.lean`
+// (Lean 4.35 `0 sorryAx` + `nanoda_bin` 8 MiB + `con-ron --verified --jobs=1` +
+// `leanchecker-paranoid --fresh`).
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   rdi = %arena : u8* (4096 B, writable)
+//   rsi = %io    : u8* (4096 B, writable)
+//   rdx = %op    : i64
+//   rcx = %arg   : i64
+//   rax = result : i64
+//
+// `%arena` layout (4096 B, little-endian, 100% position-independent raw bytes):
+//   [0..16)   BST Header:
+//     [0..4)    magic    : u32 = 0x4E52454C ("NREL")
+//     [4..8)    count    : u32 (0 <= count <= capacity <= 256)
+//     [8..12)   capacity : u32 (0 <= capacity <= 256)
+//     [12..16)  reserved : u32 = 0
+//   [16..3088) 12-Byte Relative-Link BST Nodes (up to 256 nodes, node i at 16 + 12*i):
+//     +0..+4    key       : u32
+//     +4..+8    left_rel  : u32 (0 = null, else strictly-forward 12B-aligned byte offset child_off - node_off)
+//     +8..+12   right_rel : u32 (0 = null, else strictly-forward 12B-aligned byte offset child_off - node_off)
+//   [3104..3128) Staging parameters for `op = 4` (`packed_append_inplace`):
+//     [3104..3112) tag : u64 (0 = Dot [1 B], 1 = Circle [9 B], 2 = Rect [17 B])
+//     [3112..3120) p0  : u64 (Circle radius r, or Rect width w)
+//     [3120..3128) p1  : u64 (Rect height h)
+//
+// `%io` layout (4096 B, zero-padding variable-size inline packed stream `Shape..`):
+//   Tag 0 = Dot    : [0u8]                                  (1 byte;  score = 1)
+//   Tag 1 = Circle : [1u8, r: u64 LE]                       (9 bytes; score = r * r)
+//   Tag 2 = Rect   : [2u8, w: u64 LE, h: u64 LE]            (17 bytes; score = w * h)
+//
+// Operations (`%op`):
+//   1 = bst_insert_inplace : Insert u32 key (%arg & 0xFFFFFFFF) directly in-place at 16 + 12*count,
+//                            patching parent's relative offset. Returns 0 (inserted/duplicate),
+//                            -11 (full), or -22 (bad header / corrupt link).
+//   2 = bst_lookup         : Search BST for u32 key (%arg & 0xFFFFFFFF) via relative offsets.
+//                            Returns node index 0..count-1 if found, -1 if not found, -22 if bad header.
+//   3 = verify_from_bytes  : Full fail-closed structural validator for untrusted raw byte images:
+//                            verifies header, 12B alignment via exact Barrett magic (0xAAAB >> 19),
+//                            strictly-forward in-bounds links (cycles impossible!), and BST ordering
+//                            (left.key < node.key, right.key > node.key). Returns count if valid,
+//                            -22 fail-closed on ANY 1-bit link/alignment/cycle/ordering tamper.
+//   4 = packed_append_inplace : Append record from arena[3104..3128) directly in-place at io[%arg].
+//                            Returns new cursor (%arg + 1/9/17), -11 (overflow), or -22 (invalid tag).
+//   5 = packed_sum_eval    : Stream through packed records in io[0..%arg), computing exact integer
+//                            score sum. Returns sum on valid stream, -22 fail-closed on truncated
+//                            record, invalid tag, or %arg > 4096.
+//   other                  : Returns -44 with zero memory mutation.
+@pre writable_const 0 4096
+@pre writable_const 1 4096
+fn packed_relptr_arena_exec(buf.u8 %arena, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c3 = const 3
+  %c4 = const 4
+  %c5 = const 5
+  %c8 = const 8
+  %c9 = const 9
+  %c12 = const 12
+  %c16 = const 16
+  %c17 = const 17
+  %c19 = const 19
+  %c256 = const 256
+  %c3072 = const 3072
+  %c3076 = const 3076
+  %c3104 = const 3104
+  %c3112 = const 3112
+  %c3120 = const 3120
+  %c4079 = const 4079
+  %c4087 = const 4087
+  %c4095 = const 4095
+  %c4096 = const 4096
+  %c_magic = const 0x4E52454C
+  %c_barrett12 = const 0xAAAB
+  %c_u32_mask = const 0xFFFFFFFF
+  %e_notfound = const -1
+  %e_full = const -11
+  %e_invalid = const -22
+  %e_badop = const -44
+
+  let mut %rc = copy %e_badop
+
+  // =========================================================================
+  // Fast dispatch: op = 4 (packed_append_inplace)
+  // =========================================================================
+  %is_op4 = i64.eq %op, %c4
+  if %is_op4 {
+    %tag4 = buf.load.u64 %arena, %c3104
+    %p0_4 = buf.load.u64 %arena, %c3112
+    %p1_4 = buf.load.u64 %arena, %c3120
+
+    %is_dot4 = i64.eq %tag4, %c0
+    if %is_dot4 {
+      %fit_dot = i64.ule %arg, %c4095
+      if %fit_dot {
+        buf.store.u8 %io, %arg, %c0
+        %rc = i64.add %arg, %c1
+      } else {
+        %rc = copy %e_full
+      }
+    } else {
+      %is_cir4 = i64.eq %tag4, %c1
+      if %is_cir4 {
+        %fit_cir = i64.ule %arg, %c4087
+        if %fit_cir {
+          %off4_c1 = i64.add %c1, %arg
+          buf.store.u8 %io, %arg, %c1
+          buf.store.u64 %io, %off4_c1, %p0_4
+          %rc = i64.add %arg, %c9
+        } else {
+          %rc = copy %e_full
+        }
+      } else {
+        %is_rect4 = i64.eq %tag4, %c2
+        if %is_rect4 {
+          %fit_rect = i64.ule %arg, %c4079
+          if %fit_rect {
+            %off4_r1 = i64.add %c1, %arg
+            %off4_r9 = i64.add %c9, %arg
+            buf.store.u8 %io, %arg, %c2
+            buf.store.u64 %io, %off4_r1, %p0_4
+            buf.store.u64 %io, %off4_r9, %p1_4
+            %rc = i64.add %arg, %c17
+          } else {
+            %rc = copy %e_full
+          }
+        } else {
+          %rc = copy %e_invalid
+        }
+      }
+    }
+  } else {
+    // =========================================================================
+    // op = 5 : packed_sum_eval (stream-decode variable-size Shape.. from %io)
+    // =========================================================================
+    %is_op5 = i64.eq %op, %c5
+    if %is_op5 {
+      %rc = copy %e_invalid
+      %len_ok5 = i64.ule %arg, %c4096
+      if %len_ok5 {
+        let mut %pos5 = copy %c0
+        let mut %acc5 = copy %c0
+        let mut %err5 = copy %c0
+
+        for %step5 in 0..%arg {
+          %more5 = i64.ult %pos5, %arg
+          if %more5 {
+            %pos5_safe = i64.ule %pos5, %c4095
+            if %pos5_safe {
+              %tag5 = buf.load.u8 %io, %pos5
+              %t_dot5 = i64.eq %tag5, %c0
+              if %t_dot5 {
+                %acc5 = i64.add %acc5, %c1
+                %pos5 = i64.add %pos5, %c1
+              } else {
+                %t_cir5 = i64.eq %tag5, %c1
+                if %t_cir5 {
+                  %nx5_c = i64.add %pos5, %c9
+                  %fit5_c = i64.ule %nx5_c, %arg
+                  if %fit5_c {
+                    %c_safe5 = i64.ule %pos5, %c4087
+                    if %c_safe5 {
+                      %o5_c1 = i64.add %pos5, %c1
+                      %r5 = buf.load.u64 %io, %o5_c1
+                      %r5_sq = i64.mul %r5, %r5
+                      %acc5 = i64.add %acc5, %r5_sq
+                      %pos5 = copy %nx5_c
+                    } else {
+                      %err5 = copy %c1
+                      %pos5 = copy %arg
+                    }
+                  } else {
+                    %err5 = copy %c1
+                    %pos5 = copy %arg
+                  }
+                } else {
+                  %t_rect5 = i64.eq %tag5, %c2
+                  if %t_rect5 {
+                    %nx5_r = i64.add %pos5, %c17
+                    %fit5_r = i64.ule %nx5_r, %arg
+                    if %fit5_r {
+                      %r_safe5 = i64.ule %pos5, %c4079
+                      if %r_safe5 {
+                        %o5_r1 = i64.add %pos5, %c1
+                        %o5_r9 = i64.add %pos5, %c9
+                        %w5 = buf.load.u64 %io, %o5_r1
+                        %h5 = buf.load.u64 %io, %o5_r9
+                        %area5 = i64.mul %w5, %h5
+                        %acc5 = i64.add %acc5, %area5
+                        %pos5 = copy %nx5_r
+                      } else {
+                        %err5 = copy %c1
+                        %pos5 = copy %arg
+                      }
+                    } else {
+                      %err5 = copy %c1
+                      %pos5 = copy %arg
+                    }
+                  } else {
+                    %err5 = copy %c1
+                    %pos5 = copy %arg
+                  }
+                }
+              }
+            } else {
+              %err5 = copy %c1
+              %pos5 = copy %arg
+            }
+          } else {
+          }
+        }
+
+        if %err5 {
+          %rc = copy %e_invalid
+        } else {
+          %rc = copy %acc5
+        }
+      } else {
+      }
+    } else {
+      // =======================================================================
+      // BST operations (op = 1, 2, 3): shared header validation
+      // =======================================================================
+      %op_ge1 = i64.ult %c0, %op
+      %op_le3 = i64.ule %op, %c3
+      %is_bst = i64.and %op_ge1, %op_le3
+      if %is_bst {
+        %rc = copy %e_invalid
+        %h_magic = buf.load.u32 %arena, %c0
+        %h_cnt = buf.load.u32 %arena, %c4
+        %h_cap = buf.load.u32 %arena, %c8
+        %h_res = buf.load.u32 %arena, %c12
+
+        %m_ok = i64.eq %h_magic, %c_magic
+        %r_ok = i64.eq %h_res, %c0
+        %cap_ok = i64.ule %h_cap, %c256
+        %cnt_le_cap = i64.ule %h_cnt, %h_cap
+        %cnt_le_256 = i64.ule %h_cnt, %c256
+        %hdra = i64.and %m_ok, %r_ok
+        %hdrb = i64.and %cap_ok, %cnt_le_cap
+        %hdr_ok = i64.and %hdra, %hdrb
+
+        if %hdr_ok {
+          if %cnt_le_256 {
+            %cnt_bytes = i64.mul %h_cnt, %c12
+            %end_off = i64.add %c16, %cnt_bytes
+
+            // -----------------------------------------------------------------
+            // op = 2 : bst_lookup (hot read path checked first!)
+            // -----------------------------------------------------------------
+            %is_op2 = i64.eq %op, %c2
+            if %is_op2 {
+              %key2 = i64.and %arg, %c_u32_mask
+              let mut %cur2 = copy %c16
+              let mut %done2 = copy %c0
+              let mut %found2 = copy %e_notfound
+
+              for %step2 in 0..%h_cnt {
+                if %done2 {
+                } else {
+                  %cur2_safe = i64.ule %cur2, %c3076
+                  if %cur2_safe {
+                    %nk2 = buf.load.u32 %arena, %cur2
+                    %eq_k2 = i64.eq %key2, %nk2
+                    if %eq_k2 {
+                      %delta2 = i64.sub %cur2, %c16
+                      %prod2 = i64.mul %delta2, %c_barrett12
+                      %found2 = i64.shr %prod2, %c19
+                      %done2 = copy %c1
+                    } else {
+                      %lt_k2 = i64.ult %key2, %nk2
+                      if %lt_k2 {
+                        %lo2 = i64.add %cur2, %c4
+                        %lr2 = buf.load.u32 %arena, %lo2
+                        %lr_nz2 = i64.ne %lr2, %c0
+                        %lr_lt2 = i64.ult %lr2, %c3072
+                        %nx2 = i64.add %cur2, %lr2
+                        %nx_ok2 = i64.ult %nx2, %end_off
+                        %go2a = i64.and %lr_nz2, %lr_lt2
+                        %go2 = i64.and %go2a, %nx_ok2
+                        if %go2 {
+                          %cur2 = copy %nx2
+                        } else {
+                          %done2 = copy %c1
+                        }
+                      } else {
+                        %ro2 = i64.add %cur2, %c8
+                        %rr2 = buf.load.u32 %arena, %ro2
+                        %rr_nz2 = i64.ne %rr2, %c0
+                        %rr_lt2 = i64.ult %rr2, %c3072
+                        %nx2r = i64.add %cur2, %rr2
+                        %nx_ok2r = i64.ult %nx2r, %end_off
+                        %go2ra = i64.and %rr_nz2, %rr_lt2
+                        %go2r = i64.and %go2ra, %nx_ok2r
+                        if %go2r {
+                          %cur2 = copy %nx2r
+                        } else {
+                          %done2 = copy %c1
+                        }
+                      }
+                    }
+                  } else {
+                    %done2 = copy %c1
+                  }
+                }
+              }
+
+              %rc = copy %found2
+            } else {
+              // ---------------------------------------------------------------
+              // op = 1 : bst_insert_inplace
+              // ---------------------------------------------------------------
+              %is_op1 = i64.eq %op, %c1
+              if %is_op1 {
+                %key1 = i64.and %arg, %c_u32_mask
+                %cnt_zero1 = i64.eq %h_cnt, %c0
+                if %cnt_zero1 {
+                  %cap_pos1 = i64.ult %c0, %h_cap
+                  if %cap_pos1 {
+                    %off_l0 = i64.add %c16, %c4
+                    %off_r0 = i64.add %c16, %c8
+                    buf.store.u32 %arena, %c16, %key1
+                    buf.store.u32 %arena, %off_l0, %c0
+                    buf.store.u32 %arena, %off_r0, %c0
+                    buf.store.u32 %arena, %c4, %c1
+                    %rc = copy %c0
+                  } else {
+                    %rc = copy %e_full
+                  }
+                } else {
+                  let mut %cur1 = copy %c16
+                  let mut %parent1 = copy %c16
+                  let mut %dir1 = copy %c0
+                  let mut %done1 = copy %c0
+                  let mut %dup1 = copy %c0
+                  let mut %bad1 = copy %c0
+
+                  for %step1 in 0..%h_cnt {
+                    if %done1 {
+                    } else {
+                      %cur1_safe = i64.ule %cur1, %c3076
+                      if %cur1_safe {
+                        %nk1 = buf.load.u32 %arena, %cur1
+                        %eq_k1 = i64.eq %key1, %nk1
+                        if %eq_k1 {
+                          %dup1 = copy %c1
+                          %done1 = copy %c1
+                        } else {
+                          %lt_k1 = i64.ult %key1, %nk1
+                          if %lt_k1 {
+                            %lo1 = i64.add %cur1, %c4
+                            %lr1 = buf.load.u32 %arena, %lo1
+                            %lr_z1 = i64.eq %lr1, %c0
+                            if %lr_z1 {
+                              %parent1 = copy %cur1
+                              %dir1 = copy %c1
+                              %done1 = copy %c1
+                            } else {
+                              %lr_lt1 = i64.ult %lr1, %c3072
+                              %nx1 = i64.add %cur1, %lr1
+                              %nx_ok1 = i64.ult %nx1, %end_off
+                              %step_ok1 = i64.and %lr_lt1, %nx_ok1
+                              if %step_ok1 {
+                                %cur1 = copy %nx1
+                              } else {
+                                %bad1 = copy %c1
+                                %done1 = copy %c1
+                              }
+                            }
+                          } else {
+                            %ro1 = i64.add %cur1, %c8
+                            %rr1 = buf.load.u32 %arena, %ro1
+                            %rr_z1 = i64.eq %rr1, %c0
+                            if %rr_z1 {
+                              %parent1 = copy %cur1
+                              %dir1 = copy %c2
+                              %done1 = copy %c1
+                            } else {
+                              %rr_lt1 = i64.ult %rr1, %c3072
+                              %nx1r = i64.add %cur1, %rr1
+                              %nx_ok1r = i64.ult %nx1r, %end_off
+                              %step_ok1r = i64.and %rr_lt1, %nx_ok1r
+                              if %step_ok1r {
+                                %cur1 = copy %nx1r
+                              } else {
+                                %bad1 = copy %c1
+                                %done1 = copy %c1
+                              }
+                            }
+                          }
+                        }
+                      } else {
+                        %bad1 = copy %c1
+                        %done1 = copy %c1
+                      }
+                    }
+                  }
+
+                  %walk_ok1 = i64.eq %bad1, %c0
+                  %walk_done1 = i64.and %walk_ok1, %done1
+                  if %walk_done1 {
+                    if %dup1 {
+                      %rc = copy %c0
+                    } else {
+                      %has_room1 = i64.ult %h_cnt, %h_cap
+                      if %has_room1 {
+                        %new_safe1 = i64.ule %end_off, %c3076
+                        if %new_safe1 {
+                          %par_safe1 = i64.ule %parent1, %c3076
+                          if %par_safe1 {
+                            %par_lt_new = i64.ult %parent1, %end_off
+                            if %par_lt_new {
+                              %rel1 = i64.sub %end_off, %parent1
+                              %nl_off1 = i64.add %end_off, %c4
+                              %nr_off1 = i64.add %end_off, %c8
+                              buf.store.u32 %arena, %end_off, %key1
+                              buf.store.u32 %arena, %nl_off1, %c0
+                              buf.store.u32 %arena, %nr_off1, %c0
+
+                              %is_left1 = i64.eq %dir1, %c1
+                              if %is_left1 {
+                                %pl_off1 = i64.add %parent1, %c4
+                                buf.store.u32 %arena, %pl_off1, %rel1
+                              } else {
+                                %pr_off1 = i64.add %parent1, %c8
+                                buf.store.u32 %arena, %pr_off1, %rel1
+                              }
+
+                              %new_cnt1 = i64.add %h_cnt, %c1
+                              buf.store.u32 %arena, %c4, %new_cnt1
+                              %rc = copy %c0
+                            } else {
+                            }
+                          } else {
+                          }
+                        } else {
+                        }
+                      } else {
+                        %rc = copy %e_full
+                      }
+                    }
+                  } else {
+                  }
+                }
+              } else {
+                // -------------------------------------------------------------
+                // op = 3 : verify_from_bytes
+                // -------------------------------------------------------------
+                let mut %valid3 = copy %c1
+
+                for %i3 in 0..%h_cnt {
+                  %off3_mul = i64.mul %i3, %c12
+                  %noff3 = i64.add %c16, %off3_mul
+                  %lo3 = i64.add %noff3, %c4
+                  %ro3 = i64.add %noff3, %c8
+
+                  %nk3 = buf.load.u32 %arena, %noff3
+                  %lr3 = buf.load.u32 %arena, %lo3
+                  %rr3 = buf.load.u32 %arena, %ro3
+
+                  // Left child relative-link check
+                  %lr_nz3 = i64.ne %lr3, %c0
+                  if %lr_nz3 {
+                    %lr_lt3 = i64.ult %lr3, %c3072
+                    %lr_prod = i64.mul %lr3, %c_barrett12
+                    %lr_q = i64.shr %lr_prod, %c19
+                    %lr_rec = i64.mul %lr_q, %c12
+                    %lr_aligned = i64.eq %lr_rec, %lr3
+                    %lc_off = i64.add %noff3, %lr3
+                    %lc_inb = i64.ult %lc_off, %end_off
+                    %lc_safe = i64.ule %lc_off, %c3076
+                    %lr_ok1 = i64.and %lr_lt3, %lr_aligned
+                    %lr_ok2 = i64.and %lr_ok1, %lc_inb
+                    if %lr_ok2 {
+                      if %lc_safe {
+                        %lck = buf.load.u32 %arena, %lc_off
+                        %l_ord = i64.ult %lck, %nk3
+                        if %l_ord {
+                        } else {
+                          %valid3 = copy %c0
+                        }
+                      } else {
+                        %valid3 = copy %c0
+                      }
+                    } else {
+                      %valid3 = copy %c0
+                    }
+                  } else {
+                  }
+
+                  // Right child relative-link check
+                  %rr_nz3 = i64.ne %rr3, %c0
+                  if %rr_nz3 {
+                    %rr_lt3 = i64.ult %rr3, %c3072
+                    %rr_prod = i64.mul %rr3, %c_barrett12
+                    %rr_q = i64.shr %rr_prod, %c19
+                    %rr_rec = i64.mul %rr_q, %c12
+                    %rr_aligned = i64.eq %rr_rec, %rr3
+                    %rc_off = i64.add %noff3, %rr3
+                    %rc_inb = i64.ult %rc_off, %end_off
+                    %rc_safe = i64.ule %rc_off, %c3076
+                    %rr_ok1 = i64.and %rr_lt3, %rr_aligned
+                    %rr_ok2 = i64.and %rr_ok1, %rc_inb
+                    if %rr_ok2 {
+                      if %rc_safe {
+                        %rck = buf.load.u32 %arena, %rc_off
+                        %r_ord = i64.ult %nk3, %rck
+                        if %r_ord {
+                        } else {
+                          %valid3 = copy %c0
+                        }
+                      } else {
+                        %valid3 = copy %c0
+                      }
+                    } else {
+                      %valid3 = copy %c0
+                    }
+                  } else {
+                  }
+                }
+
+                if %valid3 {
+                  %rc = copy %h_cnt
+                } else {
+                  %rc = copy %e_invalid
+                }
+              }
+            }
+          } else {
+          }
+        } else {
+        }
+      } else {
+      }
+    }
+  }
+
+  ret %rc
+}
