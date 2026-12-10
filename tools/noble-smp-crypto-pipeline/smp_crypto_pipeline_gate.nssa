@@ -1,0 +1,117 @@
+// Wave 14: Verified Multi-Core Share-Nothing Crypto Pipeline Verify-and-Route Gate
+//
+// Compiled directly to x86-64 machine code via `noble-lower compile-store-world` and
+// certified bit-for-bit in `verification/gpu-lower/proofs/NobleSmpCryptoPipelineE2E.lean`
+// over arbitrary `(stackMem0 : Mem)` and universal `havoc`.
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   fn smp_crypto_pipeline_gate_exec(
+//       buf.u8 %pkt,            // arg 0: writable 128 B (worker packet + tags + candidate plaintext)
+//       buf.u8 %resp,           // arg 1: writable 128 B (response ring slot owned by worker)
+//       %expected_shard: i64,   // arg 2: expected worker shard ID
+//       %seq_num: i64           // arg 3: expected monotonic packet sequence number
+//   ) -> i64
+//
+// `%pkt` (128 B):
+//   [0..8)    magic        (must equal 0x4E424C31 = "NBL1")
+//   [8..16)   pkt_shard    (must equal %expected_shard)
+//   [16..24)  pkt_len      (must satisfy 1 <= pkt_len <= 64)
+//   [24..32)  pkt_seq      (must equal %seq_num)
+//   [32..48)  computed_tag (128-bit Poly1305 tag computed by worker: lo, hi)
+//   [48..64)  received_tag (128-bit Poly1305 tag carried in packet: lo, hi)
+//   [64..128) plaintext    (64-byte candidate decrypted payload, 8 x u64 LE)
+//
+// `%resp` (128 B):
+//   [0..8)    status       (0 = OK, -1 = AEAD tag mismatch, -22 = invalid header)
+//   [8..16)   out_shard    (%expected_shard)
+//   [16..24)  out_len      (pkt_len on OK, 0 on fail-closed)
+//   [24..32)  out_seq      (%seq_num)
+//   [32..48)  out_tag      (computed_tag on OK, 0 on fail-closed)
+//   [48..56)  out_flags    (1 = AUTHENTICATED on OK, 0 on fail-closed)
+//   [56..64)  out_reserved (0)
+//   [64..128) resp_payload (exact plaintext on OK, ALL-ZERO wipe on fail-closed)
+//
+// Zero secret-dependent branches on AEAD tag or payload! On ANY 1-bit tag tamper
+// or invalid header, BOTH `%resp[64..128)` AND `%pkt[64..128)` are branchlessly
+// zero-wiped (zero leaked partial plaintext across cores!).
+@pre writable_const 0 128
+@pre writable_const 1 128
+fn smp_crypto_pipeline_gate_exec(buf.u8 %pkt, buf.u8 %resp, %expected_shard: i64, %seq_num: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c3 = const 3
+  %c8 = const 8
+  %c16 = const 16
+  %c24 = const 24
+  %c32 = const 32
+  %c40 = const 40
+  %c48 = const 48
+  %c56 = const 56
+  %c64 = const 64
+  %c_magic = const 0x4E424C31
+
+  // 1. Load & validate packet header fields
+  %magic = buf.load.u64 %pkt, %c0
+  %pkt_shard = buf.load.u64 %pkt, %c8
+  %pkt_len = buf.load.u64 %pkt, %c16
+  %pkt_seq = buf.load.u64 %pkt, %c24
+
+  %magic_ok = i64.eq %magic, %c_magic
+  %shard_ok = i64.eq %pkt_shard, %expected_shard
+  %seq_ok = i64.eq %pkt_seq, %seq_num
+  %len_ge1 = i64.ult %c0, %pkt_len
+  %len_le64 = i64.ule %pkt_len, %c64
+
+  %h1 = i64.and %magic_ok, %shard_ok
+  %h2 = i64.and %seq_ok, %len_ge1
+  %h3 = i64.and %h1, %h2
+  %hdr_ok = i64.and %h3, %len_le64
+
+  // 2. Constant-time 128-bit AEAD tag verification (zero branches on tag!)
+  %comp_lo = buf.load.u64 %pkt, %c32
+  %comp_hi = buf.load.u64 %pkt, %c40
+  %recv_lo = buf.load.u64 %pkt, %c48
+  %recv_hi = buf.load.u64 %pkt, %c56
+
+  %x_lo = i64.xor %comp_lo, %recv_lo
+  %x_hi = i64.xor %comp_hi, %recv_hi
+  %tag_diff = i64.or %x_lo, %x_hi
+  %tag_ok = i64.eq %tag_diff, %c0
+
+  // 3. Combined validity mask: 0xFFFFFFFFFFFFFFFF iff hdr_ok && tag_ok, else 0
+  %all_ok = i64.and %hdr_ok, %tag_ok
+  %keep_mask = i64.sub %c0, %all_ok
+
+  // 4. Branchless masked payload commit + fail-closed zero-wipe (both %resp and %pkt!)
+  for %i in 0..%c8 {
+    %woff = i64.shl %i, %c3
+    %poff = i64.add %woff, %c64
+    %pw = buf.load.u64 %pkt, %poff
+    %mw = i64.and %pw, %keep_mask
+    buf.store.u64 %resp, %poff, %mw
+    buf.store.u64 %pkt, %poff, %mw
+  }
+
+  // 5. Branchless response metadata + fail-closed status commit
+  //    status: 0 (OK), -1 (tag mismatch), -22 (invalid header)
+  %out_len = i64.and %pkt_len, %keep_mask
+  %out_tlo = i64.and %comp_lo, %keep_mask
+  %out_thi = i64.and %comp_hi, %keep_mask
+
+  let mut %rc = -22
+  if %hdr_ok {
+    %rc = i64.sub %tag_ok, %c1
+  } else {
+  }
+
+  buf.store.u64 %resp, %c8, %expected_shard
+  buf.store.u64 %resp, %c16, %out_len
+  buf.store.u64 %resp, %c24, %seq_num
+  buf.store.u64 %resp, %c32, %out_tlo
+  buf.store.u64 %resp, %c40, %out_thi
+  buf.store.u64 %resp, %c48, %all_ok
+  buf.store.u64 %resp, %c56, %c0
+  buf.store.u64 %resp, %c0, %rc
+
+  ret %rc
+}
