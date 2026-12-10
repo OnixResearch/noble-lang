@@ -38,7 +38,7 @@ use noble_ssa::os_roles::{
 };
 use noble_ssa::pcc_ssa::{bytes_to_hex, hash_pcc_text_bytes, PccElfError};
 
-use noble_pcc::loader_image::{
+use crate::r5_loader_admission::{StaticPvhAdmissionExt as _, 
     AdmittedEntry, AdmittedOsImage, CandidatePinPolicy, ConnectedEvidenceIdentity, LoaderImage,
     ProfileEntry, ReplayedKernelClaim, RxCoverageSummary, RxRange, StaticPvh,
     StaticPvhProfileContract, VerifiedDossierApproval, E_CLAIM_THEOREM_NOT_PROVED_IN_EVIDENCE,
@@ -47,13 +47,13 @@ use noble_pcc::loader_image::{
     STEP2_COMPOSED_AUTH_NVME_APPROVAL_REL_PATH,
 };
 use noble_pcc::pcc_elf::{resolve_and_verify_lean_toolchain, LeanTrustOptions};
-use noble_pcc::pcc_linked::VerifiedCallSiteInfo;
+use crate::pcc_linked_core::VerifiedCallSiteInfo;
 use noble_pcc::pcc_report::E_LOADER_RANGE_BLAKE3_MISMATCH;
-use noble_pcc::pcc_store_world::{canonicalize_store_world_proof_dir, CodeBodySubrange};
-use noble_pcc::pcc_store_world_regalloc::{
+use crate::pcc_store_world::{canonicalize_store_world_proof_dir, CodeBodySubrange};
+use crate::pcc_store_world_regalloc::{
     derive_sw_import_id_with_role_binding, SwImportRoleBinding, SwImportRolePolicy,
 };
-use noble_pcc::release::check::{
+use crate::release::check::{
     decode_hex_32, ReleaseChecker, COMPOSED_NVME_AUTH_E2E_ASSUMPTIONS,
     COMPOSED_NVME_AUTH_E2E_THEOREM, COMPOSED_NVME_AUTH_PARAMETRIC_ASSUMPTIONS,
     COMPOSED_NVME_AUTH_PARAMETRIC_THEOREM, COMPOSED_NVME_PARAMETRIC_CHILD3_MAX_CODE_BYTES,
@@ -62,9 +62,9 @@ use noble_pcc::release::check::{
     COMPOSED_NVME_PARAMETRIC_ROOT_CALLER_OVERHEAD_STACK_BYTES,
     COMPOSED_NVME_PARAMETRIC_ROOT_MAX_STACK_BYTES, CONNECTED_GPU_E2E_THEOREM,
 };
-use noble_pcc::release::custody::{ApprovedSourceClosure, CustodyMode, PinnedToolchain};
-use noble_pcc::release::receipt::{ReleasePolicy, ReleaseReceipt, UntrustedReceipt};
-use noble_pcc::release::{
+use crate::release::custody::{ApprovedSourceClosure, CustodyMode, PinnedToolchain};
+use crate::release::receipt::{ReleasePolicy, ReleaseReceipt, UntrustedReceipt};
+use crate::release::{
     certify_composed_nvme_batch, certify_gpu_connected_e2e, certify_store_world_connected_nvme,
     certify_store_world_leaf_ssa, ComposedNvmeBatchRequest,
 };
@@ -689,7 +689,7 @@ fn verify_and_summarize_boot_audit(
     ensure_pcc!(
         facts.boot_entry_vaddr == spec.boot_entry_vaddr && u64::from(facts.xen_phys32_entry) == spec.boot_entry_vaddr
             && facts.pml4_vaddr == spec.pml4_vaddr && facts.guard_vaddr == spec.guard_vaddr && facts.initial_embedded_mappings_only,
-        noble_pcc::loader_image::E_PROFILE_BOOT_POLICY_MISMATCH,
+        crate::r5_loader_admission::E_PROFILE_BOOT_POLICY_MISMATCH,
         "{label} facts disagree with compiled profile `{}`", profile.as_str()
     );
     Ok(ReleaseProfileBootAuditSummary {
@@ -716,7 +716,7 @@ fn init_pinned_release_checker(
 }
 
 fn replayed_claim_for_entry(
-    evidence: &noble_pcc::release::check::ReleaseEvidence, entry: &ProfileEntry, canonical_ssa_blake3: [u8; 32],
+    evidence: &crate::release::check::ReleaseEvidence, entry: &ProfileEntry, canonical_ssa_blake3: [u8; 32],
 ) -> Result<ReplayedKernelClaim, PccElfError> {
     pcc_map!(ReplayedKernelClaim::from_release_evidence(evidence, ConnectedEvidenceIdentity {
         entry_symbol: entry.entry_symbol.clone(), slot_vaddr: Some(entry.entry_vaddr),
@@ -806,7 +806,7 @@ pub(crate) fn run_verify_release_profile_with_spec(
         proof_dir, lean_bin, olean_dir, timeout_ms, generation, trust,
     } = args;
 
-    ensure_pcc!(!spec.entries.is_empty(), noble_pcc::loader_image::E_PROFILE_EMPTY_SPEC, "profile `{}` specification must contain at least one required entry", profile.as_str());
+    ensure_pcc!(!spec.entries.is_empty(), crate::r5_loader_admission::E_PROFILE_EMPTY_SPEC, "profile `{}` specification must contain at least one required entry", profile.as_str());
     let pinned_digests: Vec<([u8; 32], [u8; 32])> = spec.entries.iter().map(|e| require_pinned_candidate(*profile, e)).collect::<Result<_, _>>()?;
 
     let img = load_static_pvh_image(elf_path, *generation)?;
@@ -1228,7 +1228,7 @@ fn resolve_step2_dossier_approval_path(proof_dir: &Path, root_ssa_file: &Path) -
 }
 
 fn mint_and_revalidate_v2_receipt(
-    ev: &noble_pcc::release::check::ReleaseEvidence, policy: &ReleasePolicy, expected_closure: ApprovedSourceClosure, label: &str,
+    ev: &crate::release::check::ReleaseEvidence, policy: &ReleasePolicy, expected_closure: ApprovedSourceClosure, label: &str,
 ) -> Result<ReleaseReceipt, PccElfError> {
     let v2_rec = ReleaseReceipt::from_evidence(ev);
     let rec_json = serde_json::to_string(&v2_rec).map_err(|e| pcc_err("E_RELEASE_RECEIPT_INVALID", format!("failed serializing {label} v2 ReleaseReceipt: {e}")))?;
@@ -1295,7 +1295,7 @@ fn run_verify_composed_nvme_profile_unified(
         None
     };
 
-    ensure_pcc!(spec.entries.len() == 1, noble_pcc::loader_image::E_PROFILE_EMPTY_SPEC, "profile `{}` requires exactly 1 root entry, got {}", profile.as_str(), spec.entries.len());
+    ensure_pcc!(spec.entries.len() == 1, crate::r5_loader_admission::E_PROFILE_EMPTY_SPEC, "profile `{}` requires exactly 1 root entry, got {}", profile.as_str(), spec.entries.len());
     let root_entry = &spec.entries[0];
     let ProfileEntry {
         entry_symbol, entry_vaddr, expected_len, expected_spec_id: _, expected_contract_id: _,
@@ -1305,7 +1305,7 @@ fn run_verify_composed_nvme_profile_unified(
     } = root_entry;
 
     let fixed_root_pins = if is_parametric {
-        ensure_pcc!(*candidate_pin == CandidatePinPolicy::BehavioralContractOnly, noble_pcc::loader_image::E_PROFILE_COMPOSED_WITNESS_MISMATCH, "profile `{}` root entry must use CandidatePinPolicy::BehavioralContractOnly", profile.as_str());
+        ensure_pcc!(*candidate_pin == CandidatePinPolicy::BehavioralContractOnly, crate::r5_loader_admission::E_PROFILE_COMPOSED_WITNESS_MISMATCH, "profile `{}` root entry must use CandidatePinPolicy::BehavioralContractOnly", profile.as_str());
         None
     } else {
         Some(require_pinned_candidate(*profile, root_entry)?)
@@ -1380,7 +1380,7 @@ fn run_verify_composed_nvme_profile_unified(
             && bridge_receipt.proven_body_bytes() == rx_coverage.admitted_rx_union_bytes
             && bridge_receipt.total_exec_mapped_bytes() == rx_coverage.total_exec_rx_bytes
             && bridge_receipt.unverified_rx_bytes() == rx_coverage.unverified_rx_bytes,
-        noble_pcc::loader_image::E_PROFILE_COMPOSED_WITNESS_MISMATCH,
+        crate::r5_loader_admission::E_PROFILE_COMPOSED_WITNESS_MISMATCH,
         "ComposedNvmeBridgeReceipt accounting or generation disagrees with LoaderImage non-padding RX coverage"
     );
 
@@ -1401,7 +1401,7 @@ fn run_verify_composed_nvme_profile_unified(
         }
     };
     let ratchet_verdict = pcc_map!(evaluate_composed_nvme_ratchets(&bridge_receipt, &predecessor, &ratchet_policy))?;
-    ensure_pcc!(ratchet_verdict.image_generation() == img.image_generation(), noble_pcc::loader_image::E_LOADER_IMAGE_MISMATCH, "RatchetVerdict generation ({}) disagrees with LoaderImage generation ({})", ratchet_verdict.image_generation(), img.image_generation());
+    ensure_pcc!(ratchet_verdict.image_generation() == img.image_generation(), crate::r5_loader_admission::E_LOADER_IMAGE_MISMATCH, "RatchetVerdict generation ({}) disagrees with LoaderImage generation ({})", ratchet_verdict.image_generation(), img.image_generation());
 
     let root_ssa_file = ssa_path.clone().unwrap_or_else(|| PathBuf::from(DEFAULT_R5_COMPOSED_ROOT_SSA_PATH));
     let approval_path = approval_path_override.map(Path::to_path_buf).unwrap_or_else(|| resolve_step2_dossier_approval_path(proof_dir, &root_ssa_file));
@@ -1640,7 +1640,7 @@ pub(crate) fn extract_parametric_child3_len_zero_hint(kernel_window: &[u8]) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
-    use noble_pcc::release::RELEASE_TRUST_MODEL;
+    use crate::release::RELEASE_TRUST_MODEL;
 
     const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
     const ELFCLASS64: u8 = 2;
@@ -1878,7 +1878,7 @@ mod tests {
             proof_dir: PathBuf::from(noble_pcc::pcc_elf::DEFAULT_PROOF_DIR),
             lean_bin: PathBuf::from(noble_pcc::pcc_elf::DEFAULT_LEAN_BIN),
             olean_dir: None,
-            timeout_ms: noble_pcc::pcc_store_world::DEFAULT_STORE_WORLD_INDEPENDENT_KERNEL_TIMEOUT_MS,
+            timeout_ms: crate::pcc_store_world::DEFAULT_STORE_WORLD_INDEPENDENT_KERNEL_TIMEOUT_MS,
             generation: 1,
             trust: LeanTrustOptions::default(),
         };
@@ -2298,7 +2298,7 @@ mod tests {
         );
         assert_eq!(
             report.dossier_approval_blake3.as_deref(),
-            Some(noble_pcc::loader_image::PINNED_STEP2_COMPOSED_AUTH_NVME_APPROVAL_BLAKE3)
+            Some(crate::r5_loader_admission::PINNED_STEP2_COMPOSED_AUTH_NVME_APPROVAL_BLAKE3)
         );
         assert!(
             report.release_receipt.is_none(),
@@ -2519,7 +2519,7 @@ mod tests {
             .expect_err("missing detached approval JSON MUST fail closed");
             assert_eq!(
                 err_missing.code,
-                noble_pcc::loader_image::E_PROFILE_DOSSIER_APPROVAL_INVALID
+                crate::r5_loader_admission::E_PROFILE_DOSSIER_APPROVAL_INVALID
             );
 
             let orig_approval = fs::read_to_string(
@@ -2540,7 +2540,7 @@ mod tests {
             .expect_err("tampered detached approval JSON MUST fail closed");
             assert_eq!(
                 err_tampered.code,
-                noble_pcc::loader_image::E_PROFILE_DOSSIER_APPROVAL_INVALID
+                crate::r5_loader_admission::E_PROFILE_DOSSIER_APPROVAL_INVALID
             );
         }
 
@@ -2604,7 +2604,7 @@ mod tests {
         );
         assert_eq!(
             report.dossier_approval_blake3.as_deref(),
-            Some(noble_pcc::loader_image::PINNED_STEP2_COMPOSED_AUTH_NVME_APPROVAL_BLAKE3)
+            Some(crate::r5_loader_admission::PINNED_STEP2_COMPOSED_AUTH_NVME_APPROVAL_BLAKE3)
         );
         let live_v2_rec = report
             .release_receipt
@@ -2612,7 +2612,7 @@ mod tests {
             .expect("live report MUST embed v2 triple-kernel release_receipt");
         assert_eq!(
             live_v2_rec["schema"].as_str(),
-            Some(noble_pcc::release::receipt::RELEASE_RECEIPT_SCHEMA)
+            Some(crate::release::receipt::RELEASE_RECEIPT_SCHEMA)
         );
         assert_eq!(
             live_v2_rec["trust_model"].as_str(),

@@ -2,7 +2,7 @@
 //! Legacy StoreWorld CLI Runner, Built-In Manifest Publisher, Certified Base Cache (`certify-sw-base`),
 //! and Callee-Store Registration Publisher extracted from `noble-pcc::pcc_store_world`.
 //!
-//! All pinned release-custody runs delegate exclusively to `noble_pcc::release::ReleaseChecker`.
+//! All pinned release-custody runs delegate exclusively to `crate::release::ReleaseChecker`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
@@ -113,8 +113,8 @@ use noble_pcc::pcc_elf::{
     set_mode_checked, LeanTrustOptions, VerifiedIndependentKernelTools, VerifiedLeanToolchain,
     MAX_PCC_LINKED_TEXT_BYTES, PINNED_LEAN_435_BINARY_SHA256,
 };
-use noble_pcc::pcc_linked::VerifiedCallSiteInfo;
-pub use noble_pcc::pcc_store_world::*;
+use crate::pcc_linked_core::VerifiedCallSiteInfo;
+pub use crate::pcc_store_world::*;
 
 pub const STORE_WORLD_WITNESS_SCHEMA: &str = "noble-store-world-witness/v1";
 pub const PCC_STORE_WORLD_SEMANTICS_DOMAIN: &str = "noble-pcc-store-world-semantics/v1";
@@ -221,16 +221,16 @@ pub struct VerifyStoreWorldPccReceipt {
     pub release_receipt: Option<ReleaseReceipt>,
 }
 
-use noble_pcc::release::custody::{ApprovedSourceClosure, CustodyMode, PinnedToolchain, ReleaseBasePin, RELEASE_TRUST_MODEL};
+use crate::release::custody::{ApprovedSourceClosure, CustodyMode, PinnedToolchain, ReleaseBasePin, RELEASE_TRUST_MODEL};
 #[cfg(test)]
-use noble_pcc::release::custody::LEGACY_DUAL_KERNEL_TRUST_MODEL;
+use crate::release::custody::LEGACY_DUAL_KERNEL_TRUST_MODEL;
 
 
-use noble_pcc::release::check::{
+use crate::release::check::{
     classify_trust_model_with_label, is_release_pinned_trust, DevDiagnostic, ReleaseChecker,
     StoreWorldBuiltinObligationInput, StoreWorldSsaObligationInput,
 };
-use noble_pcc::release::receipt::ReleaseReceipt;
+use crate::release::receipt::ReleaseReceipt;
 
 use crate::pcc_leaf::{
     extract_static_pvh_vaddr_bytes, parse_expected_manifest_pin, resolve_output_path_strict,
@@ -7233,7 +7233,7 @@ fn sw_p2_5_fn(buf.u8 %state, %delta: i64) -> i64 {
 
     #[test]
     fn store_world_release_authority_cutover_downgrades_unpinned_and_binds_approved_closure() {
-        use noble_pcc::release::custody::SourceSnapshot;
+        use crate::release::custody::SourceSnapshot;
 
         let custom_lib = LeanTrustOptions {
             expected_libleanshared_sha256: Some("d".repeat(64)),

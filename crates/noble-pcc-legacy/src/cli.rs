@@ -73,7 +73,7 @@ pub fn parse_verify_release_profile_args(
         ),
         olean_dir: cli_arg_val_checked(rest, "--olean-dir")?.map(PathBuf::from),
         timeout_ms: parse_opt_u64_checked(rest, "--timeout-ms")?
-            .unwrap_or(noble_pcc::pcc_store_world::DEFAULT_STORE_WORLD_INDEPENDENT_KERNEL_TIMEOUT_MS),
+            .unwrap_or(crate::pcc_store_world::DEFAULT_STORE_WORLD_INDEPENDENT_KERNEL_TIMEOUT_MS),
         generation: parse_opt_u64_checked(rest, "--generation")?.unwrap_or(0),
         trust: parse_lean_trust_options(rest)?,
     })
@@ -1433,7 +1433,7 @@ pub fn parse_certify_sw_base_args(
         cli_arg_val_checked(rest, "--lean-bin")?.unwrap_or_else(|| DEFAULT_LEAN_BIN.to_string()),
     );
     let timeout_ms = parse_opt_u64_checked(rest, "--timeout-ms")?
-        .unwrap_or(noble_pcc::pcc_store_world::DEFAULT_STORE_WORLD_INDEPENDENT_KERNEL_TIMEOUT_MS);
+        .unwrap_or(crate::pcc_store_world::DEFAULT_STORE_WORLD_INDEPENDENT_KERNEL_TIMEOUT_MS);
     let trust = parse_lean_trust_options(rest)?;
     Ok(crate::pcc_store_world_cli::CertifySwBaseArgs {
         cache_dir,
@@ -1497,7 +1497,7 @@ fn dispatch_verify_store_world_pcc(rest: &[String]) {
     let spec = if let Some(sp) = ssa_path {
         crate::pcc_store_world_cli::StoreWorldVerifySpec::SsaFile(sp)
     } else {
-        noble_pcc::pcc_store_world::StoreWorldProgram::parse_cli(
+        crate::pcc_store_world::StoreWorldProgram::parse_cli(
             program_raw.as_deref().unwrap_or(""),
         )
         .map(crate::pcc_store_world_cli::StoreWorldVerifySpec::Builtin)
@@ -1520,7 +1520,7 @@ fn dispatch_verify_store_world_pcc(rest: &[String]) {
     }));
     let elf_symbol = checked("--elf-symbol");
     let vaddr = checked("--vaddr").map(|raw| {
-        noble_pcc::pcc_leaf::parse_vaddr_dec_or_hex(&raw)
+        crate::pcc_leaf_core::parse_vaddr_dec_or_hex(&raw)
             .unwrap_or_else(|err| exit_sw_json_err("error", &err.code, &err.message, 2))
     });
     if elf_symbol.is_some() && vaddr.is_some() {
@@ -2325,7 +2325,7 @@ mod coverage_cli_tests {
     use super::*;
     use noble_pcc::pcc_elf::{PINNED_LEANCHECKER_PARANOID_435_SHA256, PINNED_LEANEXPORT_435_SHA256, PINNED_LEAN_435_BINARY_SHA256, PINNED_NANODA_435_SHA256};
     use noble_ssa::pcc_ssa::{bytes_to_hex, hash_pcc_text_bytes};
-    use noble_pcc::pcc_store_world::{StoreWorldExtractionMode, PCC_STORE_WORLD_RECEIPT_SCHEMA, PINNED_STORE_WORLD_SEMANTICS_BLAKE3};
+    use crate::pcc_store_world::{StoreWorldExtractionMode, PCC_STORE_WORLD_RECEIPT_SCHEMA, PINNED_STORE_WORLD_SEMANTICS_BLAKE3};
     use crate::pcc_store_world_cli::{StoreWorldIndependentKernelReport, VerifyStoreWorldPccReceipt};
 
     fn to_args(slice: &[&str]) -> Vec<String> {

@@ -8,7 +8,6 @@ use crate::loader_image::{verify_lms_signed_dossier_approval, UntrustedLmsDossie
 use crate::pcc_elf::{
     parse_expected_olean_blake3_csv, LeanTrustOptions, PccElfError,
 };
-use crate::pcc_leaf::parse_vaddr_dec_or_hex;
 use crate::pcc_report::{
     parse_require_kernel_spec, run_check_claim_registry, run_verify_static_pvh_entry,
     CheckClaimRegistryArgs, VerifyStaticPvhEntryArgs,
@@ -109,6 +108,20 @@ pub fn check_flag_allowlist(
         }
     }
     Ok(())
+}
+
+pub fn parse_vaddr_dec_or_hex(raw: &str) -> Result<u64, PccElfError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(PccElfError::new("E_USAGE", "--vaddr must be non-empty"));
+    }
+    let parsed = match trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
+        Some(hex) => u64::from_str_radix(hex, 16),
+        None => trimmed.parse::<u64>(),
+    };
+    parsed.map_err(|_| {
+        PccElfError::new("E_USAGE", format!("invalid --vaddr `{raw}` (expected decimal or 0x... hexadecimal u64)"))
+    })
 }
 
 pub fn parse_verify_static_pvh_entry_args(rest: &[String]) -> Result<VerifyStaticPvhEntryArgs, PccElfError> {

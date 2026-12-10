@@ -26,15 +26,15 @@ use crate::pcc_legacy_runner::{compile_and_publish_base_module_in_sandbox, mater
 #[cfg(test)]
 use crate::pcc_legacy_runner::validate_leanchecker_paranoid_output;
 use crate::pcc_report::parse_elf64_loader_view;
-use noble_pcc::release::check::{
+use crate::release::check::{
     classify_trust_model, is_release_pinned_trust, DevDiagnostic, ReleaseChecker,
 };
-use noble_pcc::release::custody::{
+use crate::release::custody::{
     ApprovedSourceClosure, CustodyMode, PinnedToolchain, ReleaseBasePin, RELEASE_TRUST_MODEL,
 };
-use noble_pcc::release::receipt::ReleaseReceipt;
+use crate::release::receipt::ReleaseReceipt;
 
-pub use noble_pcc::pcc_leaf::*;
+pub use crate::pcc_leaf_core::*;
 use noble_ssa::nssa_call_ir::{
     BYTES_EQ_TEXT_HEX, FNV1A_TEXT_HEX, RESP_INDEX_LF_TEXT_HEX, RFC1071_CKSUM_TEXT_HEX,
 };
@@ -1809,7 +1809,7 @@ pub fn verify_leaf_semantics_pin(
 }
 
 /// Compute honest `trust_model` label unified with `pcc_linked.rs` and `pcc_store_world.rs`,
-/// routed through the single release authority `noble_pcc::release::check::classify_trust_model`.
+/// routed through the single release authority `crate::release::check::classify_trust_model`.
 pub fn compute_leaf_trust_model_with_pins(
     independent_kernel: bool,
     semantics_pinned: bool,

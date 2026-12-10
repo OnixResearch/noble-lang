@@ -34,7 +34,7 @@ use noble_pcc_core::interval_math::{
 };
 
 use crate::linkset::CertifiedRootGraph;
-use noble_pcc::loader_image::{LoaderImage, RxRange, StaticPvh};
+use crate::r5_loader_admission::{LoaderImage, RxRange, StaticPvh};
 
 const PT_NOTE: u32 = 4;
 const XEN_ELFNOTE_PHYS32_ENTRY: u32 = 18;

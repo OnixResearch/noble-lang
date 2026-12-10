@@ -32,10 +32,14 @@ if grep -rnE '^[[:space:]]*#\[allow\(' \
   crates/noble-pcc/src/pcc_store_world_regalloc.rs \
   crates/noble-pcc/src/loader_image.rs \
   crates/noble-pcc/src/claim_registry.rs \
-  crates/noble-pcc/src/bridge_audit.rs \
   crates/noble-pcc/src/pqc_lms.rs \
   crates/noble-pcc/src/release/ \
   crates/noble-pcc/src/release/spec_manifest.rs \
+  crates/noble-pcc-legacy/src/pcc_store_world_regalloc.rs \
+  crates/noble-pcc-legacy/src/r5_loader_admission.rs \
+  crates/noble-pcc-legacy/src/release/ \
+  crates/noble-pcc-legacy/tests/virtio_dma_3tier_ownership.rs \
+  crates/noble-pcc-legacy/tests/depth3_inclusive_resources_g4.rs \
   crates/noble-pcc/tests/mlkem1024_option_b_proof.rs \
   crates/noble-pcc/tests/mlkem1024_poly_option_b_proof.rs \
   crates/noble-pcc/tests/mldsa87_option_b_proof.rs \
@@ -46,7 +50,6 @@ if grep -rnE '^[[:space:]]*#\[allow\(' \
   crates/noble-pcc/tests/anneal_preflight_boundary.rs \
   crates/noble-pcc/tests/kernel_arena_exploits.rs \
   crates/noble-pcc/tests/mean_bean_polyglot_probe.rs \
-  crates/noble-pcc/tests/virtio_dma_3tier_ownership.rs \
   crates/noble-pcc/tests/option_b_streaming_ndjson.rs \
   crates/noble-pcc/tests/option_b_delta_cache.rs \
   crates/noble-pcc/tests/chacha20_poly1305_e2e_proof.rs \
@@ -55,7 +58,6 @@ if grep -rnE '^[[:space:]]*#\[allow\(' \
   crates/noble-pcc/tests/cnsa2_channel_e2e_proof.rs \
   crates/noble-pcc/tests/smp_tso_spsc_e2e_proof.rs \
   crates/noble-pcc/tests/smp_crypto_pipeline_e2e_proof.rs \
-  crates/noble-pcc/tests/depth3_inclusive_resources_g4.rs \
   tools/noble-iroh-store/src/ \
   tools/noble-iroh-store/tests/ \
   tools/noble-chaoscontrol-dst/src/ \
@@ -240,8 +242,9 @@ fi
 #     shrunk from 112,171 -> 110,257 (Wave 2) -> 90,046 (Wave 3) -> 69,818 (Wave 4) -> 43,469 (Wave 5)
 #     -> 44,992 (Wave 6) -> 45,156 (Wave 6 audit) -> 45,127 (Wave 8) -> 45,109 (Wave 10)
 #     -> 43,144 (Wave 11 Phase 5) -> 37,458 (Wave 12 Phase 6 + P1-1 closure)
-#     -> 28,065 (Wave 13 Phase 7 TCB diet) -> 28,009 (Wave 14 Octet Tier 1 TCB deny; net -84,162 / -75.03% from Wave 1))
-PCC_LOC_CEILING=28009
+#     -> 28,065 (Wave 13 Phase 7 TCB diet) -> 28,009 (Wave 14 Octet Tier 1 TCB deny)
+#     -> 15,035 (Wave 15 Phase 8 Option-B-only TCB consolidation; net -97,136 / -86.60% from Wave 1))
+PCC_LOC_CEILING=15035
 PCC_LOC_EXIT=0
 PCC_LOC_SUMMARY=$(python3 - "$PCC_LOC_CEILING" <<'PY'
 import glob, sys

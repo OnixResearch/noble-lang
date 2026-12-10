@@ -2,7 +2,7 @@
 //! Legacy Register-Allocated StoreWorld CLI & Diagnostic Runner extracted from
 //! `noble-pcc::pcc_store_world_regalloc`.
 //!
-//! All pinned release-custody runs delegate exclusively to `noble_pcc::release::ReleaseChecker`.
+//! All pinned release-custody runs delegate exclusively to `crate::release::ReleaseChecker`.
 
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(test)]
@@ -35,9 +35,9 @@ use noble_pcc::pcc_elf::{
     apply_scrubbed_lean_env_with_paths, extract_elf_dynamic_symbol_text_loader_view_only,
     set_mode_checked, LeanTrustOptions, MAX_PCC_LINKED_TEXT_BYTES,
 };
-use noble_pcc::pcc_store_world::PINNED_STORE_WORLD_SEMANTICS_BLAKE3;
+use crate::pcc_store_world::PINNED_STORE_WORLD_SEMANTICS_BLAKE3;
 use crate::pcc_store_world_cli::read_and_hash_store_world_semantics_snapshot;
-pub use noble_pcc::pcc_store_world_regalloc::*;
+pub use crate::pcc_store_world_regalloc::*;
 
 pub const REGALLOC_VERIFICATION_SCOPE_LEAF: &str = "component_elf_so_regalloc_leaf";
 pub const REGALLOC_VERIFICATION_SCOPE_LINKED: &str = "component_elf_so_regalloc_linked";
@@ -95,14 +95,14 @@ pub fn read_and_hash_regalloc_linked_semantics(proof_dir: &Path) -> Result<(Stri
     }
     Ok((blake3_domain(PCC_REGALLOC_LINKED_SEMANTICS_DOMAIN, &buf), snapshot))
 }
-use noble_pcc::release::check::{
+use crate::release::check::{
     classify_trust_model, DevDiagnostic, ReleaseChecker, StoreWorldRegallocLinkedObligationInput,
 };
-use noble_pcc::release::custody::{
+use crate::release::custody::{
     ApprovedSourceClosure, CustodyMode, PinnedToolchain, ReleaseBasePin,
     LEGACY_DUAL_KERNEL_TRUST_MODEL, REGALLOC_LINKED_LEAN_MODULES, RELEASE_TRUST_MODEL,
 };
-use noble_pcc::release::receipt::ReleaseReceipt;
+use crate::release::receipt::ReleaseReceipt;
 
 use crate::pcc_legacy_runner::{
     is_pure_kernel_axiom, materialize_readonly_source_snapshot,
@@ -496,7 +496,7 @@ fn prepare_staged_regalloc_linked_base_oleans(
 
 /// Compute honest `trust_model` label: ANY explicit tool/shared-library hash override or
 /// unpinned opt-in downgrades to `"unpinned-dev"`. Routed through the single release authority
-/// `noble_pcc::release::check::classify_trust_model`.
+/// `crate::release::check::classify_trust_model`.
 pub fn compute_regalloc_trust_model(
     independent_kernel: bool,
     semantics_pinned: bool,
@@ -553,7 +553,7 @@ pub fn run_verify_store_world_regalloc_pcc_with_release_receipt(
 }
 
 impl RegallocIndependentKernelReport {
-    fn from_release_evidence(evidence: &noble_pcc::release::check::ReleaseEvidence) -> Self {
+    fn from_release_evidence(evidence: &crate::release::check::ReleaseEvidence) -> Self {
         Self {
             nanoda_passed: true,
             nanoda_ms: evidence.nanoda_ms(),
@@ -1502,7 +1502,7 @@ fn cap_attenuate_test(%rights: i64, %mask: i64, %a2: i64, %a3: i64) -> i64 {
 
     #[test]
     fn regalloc_linked_semantics_and_closure_pins_match_disk() {
-        use noble_pcc::release::custody::{
+        use crate::release::custody::{
             SourceSnapshot, PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD_REGALLOC_LINKED,
         };
 
@@ -1742,7 +1742,7 @@ fn cap_attenuate_test(%rights: i64, %mask: i64, %a2: i64, %a3: i64) -> i64 {
 
     fn shared_regalloc_linked_base_olean_dir() -> PathBuf {
         use noble_pcc::pcc_elf::DEFAULT_LEAN_BIN;
-        use noble_pcc::release::custody::{AdmittedBaseClosure, SourceSnapshot};
+        use crate::release::custody::{AdmittedBaseClosure, SourceSnapshot};
         use std::sync::OnceLock;
 
         static SHARED_DIR: OnceLock<PathBuf> = OnceLock::new();
@@ -1925,9 +1925,9 @@ fn cap_attenuate_test(%rights: i64, %mask: i64, %a2: i64, %a3: i64) -> i64 {
         elf_text_bytes: &[u8],
         callee_count: usize,
     ) {
-        use noble_pcc::release::check::{decode_hex_32, Subject};
-        use noble_pcc::release::custody::PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD_REGALLOC_LINKED;
-        use noble_pcc::release::receipt::{ReleasePolicy, UntrustedReceipt, RELEASE_RECEIPT_SCHEMA};
+        use crate::release::check::{decode_hex_32, Subject};
+        use crate::release::custody::PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD_REGALLOC_LINKED;
+        use crate::release::receipt::{ReleasePolicy, UntrustedReceipt, RELEASE_RECEIPT_SCHEMA};
 
         assert_eq!(release_receipt.schema(), RELEASE_RECEIPT_SCHEMA);
         assert_eq!(release_receipt.subject_kind(), "store_world_regalloc_linked");
@@ -3098,9 +3098,9 @@ fn os_step_root_nvme_auth_exec(buf.u8 %world, buf.u8 %io, %event: i64, %arg: i64
     #[ignore = "requires pinned Nix Lean 4.35 triple-kernel toolchain (run explicitly in self-hosted CI)"]
     fn regalloc_linked_sw_import_id_e2e_triple_kernel_and_cli_v2_revalidation() {
         use noble_pcc::pcc_elf::DEFAULT_LEAN_BIN;
-        use noble_pcc::release::check::{decode_hex_32, Subject};
-        use noble_pcc::release::custody::PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD_REGALLOC_LINKED;
-        use noble_pcc::release::receipt::{ReleasePolicy, UntrustedReceipt, RELEASE_RECEIPT_SCHEMA};
+        use crate::release::check::{decode_hex_32, Subject};
+        use crate::release::custody::PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD_REGALLOC_LINKED;
+        use crate::release::receipt::{ReleasePolicy, UntrustedReceipt, RELEASE_RECEIPT_SCHEMA};
         use noble_ssa::nssa_store_world_ir::SwLinkCalleeInput;
 
         let base_olean_dir = shared_regalloc_linked_base_olean_dir();

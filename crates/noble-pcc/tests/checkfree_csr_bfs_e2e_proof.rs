@@ -29,15 +29,36 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use noble_pcc::pcc_store_world_regalloc::{
-    RegallocLinkedAllocMapInput, RegallocLinkedSlotLocInput,
-};
 use noble_pcc::release::option_b_sandbox::preflight_check_option_b_lean_source;
 use noble_pcc::release::RELEASE_NANODA_STACK_BYTES;
 use noble_ssa::nssa_call_ir::{CalleeRegistry, LoadWidth, ScalarBinOp};
 use noble_ssa::nssa_store_world_ir::{
     parse_store_world_ssa, MemRegionClass, StoreWidth, StoreWorldStmt,
 };
+use serde::Deserialize;
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum RegallocLinkedSlotLocInput {
+    Reg { reg: String },
+    Spill { disp: u32, #[serde(rename = "fits_disp8")] _fits_disp8: bool },
+    Const { value: u64 },
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct RegallocLinkedSlotEntryInput {
+    location: RegallocLinkedSlotLocInput,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct RegallocLinkedAllocMapInput {
+    arg_count: usize,
+    num_slots: usize,
+    slot_locations: Vec<RegallocLinkedSlotEntryInput>,
+    callee_saved_pushed: Vec<String>,
+    frame_bytes: usize,
+    static_stack_bound_bytes: usize,
+}
 
 const NOBLE_LOWER_BIN: &str = "/home/brittonr/.cargo-target/release/noble-lower";
 const LEAN_TOOLCHAIN_BIN: &str =
@@ -379,7 +400,7 @@ fn csr_bfs_nssa_lower_and_lean_ast_plan_bytes_parity() {
         .iter()
         .map(|e| match &e.location {
             RegallocLinkedSlotLocInput::Reg { reg } => format!("RALinkedSlotLoc.reg Gpr.{reg}"),
-            RegallocLinkedSlotLocInput::Spill { disp, fits_disp8: _ } => {
+            RegallocLinkedSlotLocInput::Spill { disp, _fits_disp8: _ } => {
                 format!("RALinkedSlotLoc.spill {disp}")
             }
             RegallocLinkedSlotLocInput::Const { value } => {

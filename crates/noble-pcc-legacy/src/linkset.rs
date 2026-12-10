@@ -24,21 +24,21 @@ use noble_ssa::pcc_ssa::hash_pcc_text_bytes;
 
 use crate::bridge_audit::decode_direct_call_rel32_sites;
 use crate::refinement_store::ProofScope;
-use noble_pcc::loader_image::{LoaderImage, RxRange, StaticPvh};
-use noble_pcc::pcc_linked::VerifiedCallSiteInfo;
+use crate::r5_loader_admission::{LoaderImage, RxRange, StaticPvh};
+use crate::pcc_linked_core::VerifiedCallSiteInfo;
 use noble_pcc::pcc_report::validate_non_placeholder_digest;
-use noble_pcc::release::check::{
+use crate::release::check::{
     ReleaseEvidence, Subject, COMPOSED_NVME_AUTH_E2E_THEOREM,
     COMPOSED_NVME_AUTH_PARAMETRIC_THEOREM, COMPOSED_NVME_PARAMETRIC_CHILD3_MAX_STACK_BYTES,
     COMPOSED_NVME_PARAMETRIC_CHILD3_OFFSET, COMPOSED_NVME_PARAMETRIC_PINNED_CHILDREN_MAX_STACK_BYTES,
     COMPOSED_NVME_PARAMETRIC_ROOT_CALLER_OVERHEAD_STACK_BYTES,
     COMPOSED_NVME_PARAMETRIC_ROOT_MAX_STACK_BYTES,
 };
-use noble_pcc::release::custody::{
+use crate::release::custody::{
     ApprovedSourceClosure, RELEASE_NANODA_STACK_BYTES, RELEASE_PERMITTED_AXIOMS,
     RELEASE_TRUST_MODEL,
 };
-use noble_pcc::release::receipt::{
+use crate::release::receipt::{
     ReleasePolicy, ReleaseReceipt, UntrustedReceipt, RELEASE_RECEIPT_SCHEMA,
 };
 
@@ -548,10 +548,10 @@ impl NodeReceiptAttestation {
             .ssa_blake3
             .as_deref()
             .expect("test VerifyStoreWorldPccReceipt must have ssa_blake3");
-        let ssa_b3 = noble_pcc::release::check::decode_hex_32(ssa_b3_str, "ssa_blake3")
+        let ssa_b3 = crate::release::check::decode_hex_32(ssa_b3_str, "ssa_blake3")
             .expect("valid test ssa_blake3");
         let elf_b3 = *blake3::hash(&code_bytes).as_bytes();
-        let stmt_b3 = noble_pcc::release::check::decode_hex_32(&rec.stmt_blake3, "stmt_blake3")
+        let stmt_b3 = crate::release::check::decode_hex_32(&rec.stmt_blake3, "stmt_blake3")
             .unwrap_or_else(|_| *blake3::hash(rec.stmt_blake3.as_bytes()).as_bytes());
         let subject = Subject::StoreWorld {
             fn_name: rec.fn_name.clone(),
@@ -2383,7 +2383,7 @@ mod tests {
         PINNED_LEANCHECKER_PARANOID_435_SHA256, PINNED_LEANEXPORT_435_SHA256,
         PINNED_LEAN_435_BINARY_SHA256, PINNED_NANODA_435_SHA256,
     };
-    use noble_pcc::release::custody::RELEASE_NANODA_STACK_BYTES as REQUIRED_NANODA_STACK_BYTES;
+    use crate::release::custody::RELEASE_NANODA_STACK_BYTES as REQUIRED_NANODA_STACK_BYTES;
     use crate::pcc_store_world_cli::{
         VerifyStoreWorldPccReceipt, PCC_STORE_WORLD_RECEIPT_SCHEMA,
         PINNED_STORE_WORLD_SEMANTICS_BLAKE3,
@@ -3131,7 +3131,7 @@ mod tests {
                              c_len: usize,
                              vaddr_start: u64,
                              stack_bound: u64,
-                             callees: Vec<noble_pcc::pcc_store_world::VerifiedStoreWorldCalleeInfo>,
+                             callees: Vec<crate::pcc_store_world::VerifiedStoreWorldCalleeInfo>,
                              call_sites: Vec<VerifiedCallSiteInfo>| {
             VerifyStoreWorldPccReceipt {
                 schema: PCC_STORE_WORLD_RECEIPT_SCHEMA.to_string(),
@@ -3145,7 +3145,7 @@ mod tests {
                 semantics_blake3: PINNED_STORE_WORLD_SEMANTICS_BLAKE3.to_string(),
                 elf_blake3: blake3::Hash::from_bytes(image.image_blake3()).to_hex().to_string(),
                 extraction_mode: Some(
-                    noble_pcc::pcc_store_world::StoreWorldExtractionMode::StaticPvhVaddr,
+                    crate::pcc_store_world::StoreWorldExtractionMode::StaticPvhVaddr,
                 ),
                 caller_len: c_len,
                 linked_text_len: code.len(),
@@ -3221,7 +3221,7 @@ mod tests {
             ROOT_VADDR,
             128,
             vec![
-                noble_pcc::pcc_store_world::VerifiedStoreWorldCalleeInfo {
+                crate::pcc_store_world::VerifiedStoreWorldCalleeInfo {
                     callee_idx: 0,
                     name: "os_cap_authority".to_string(),
                     builtin_kind: None,
@@ -3238,7 +3238,7 @@ mod tests {
                         end_offset: cap_bytes.len() as u64,
                     }],
                 },
-                noble_pcc::pcc_store_world::VerifiedStoreWorldCalleeInfo {
+                crate::pcc_store_world::VerifiedStoreWorldCalleeInfo {
                     callee_idx: 1,
                     name: "os_gpu_compositor".to_string(),
                     builtin_kind: None,
@@ -3882,7 +3882,7 @@ fn os_nvme_queue_exec(buf.u8 %s, buf.u8 %io, %sub: i64, %permit: i64) -> i64 {
         .expect("parse nvme");
 
         // Derive portable SwImportIds through `pcc_store_world_regalloc::SwImportRoleBinding`!
-        let cap_binding = noble_pcc::pcc_store_world_regalloc::SwImportRoleBinding {
+        let cap_binding = crate::pcc_store_world_regalloc::SwImportRoleBinding {
             spec_id_override: None,
             contract_name: Some("os.cap_arena.check_op2_permit_producer".to_string()),
             param_kinds_override: Some(vec![
@@ -3912,13 +3912,13 @@ fn os_nvme_queue_exec(buf.u8 %s, buf.u8 %io, %sub: i64, %permit: i64) -> i64 {
             },
         };
         let (cap_id, cap_contract, cap_effects) =
-            noble_pcc::pcc_store_world_regalloc::derive_sw_import_id_with_role_binding(
+            crate::pcc_store_world_regalloc::derive_sw_import_id_with_role_binding(
                 &cap_prog,
                 &cap_binding,
             )
             .expect("derive cap");
 
-        let boot_binding = noble_pcc::pcc_store_world_regalloc::SwImportRoleBinding {
+        let boot_binding = crate::pcc_store_world_regalloc::SwImportRoleBinding {
             spec_id_override: None,
             contract_name: Some("os.nvme.boot_init.event0_only".to_string()),
             param_kinds_override: Some(vec![
@@ -3938,13 +3938,13 @@ fn os_nvme_queue_exec(buf.u8 %s, buf.u8 %io, %sub: i64, %permit: i64) -> i64 {
             },
         };
         let (boot_id, boot_contract, boot_effects) =
-            noble_pcc::pcc_store_world_regalloc::derive_sw_import_id_with_role_binding(
+            crate::pcc_store_world_regalloc::derive_sw_import_id_with_role_binding(
                 &boot_prog,
                 &boot_binding,
             )
             .expect("derive boot");
 
-        let nvme_binding = noble_pcc::pcc_store_world_regalloc::SwImportRoleBinding {
+        let nvme_binding = crate::pcc_store_world_regalloc::SwImportRoleBinding {
             spec_id_override: None,
             contract_name: Some("os.nvme.queue.permit_consumer_arg3".to_string()),
             param_kinds_override: Some(vec![
@@ -3972,7 +3972,7 @@ fn os_nvme_queue_exec(buf.u8 %s, buf.u8 %io, %sub: i64, %permit: i64) -> i64 {
             },
         };
         let (nvme_id, nvme_contract, nvme_effects) =
-            noble_pcc::pcc_store_world_regalloc::derive_sw_import_id_with_role_binding(
+            crate::pcc_store_world_regalloc::derive_sw_import_id_with_role_binding(
                 &nvme_prog,
                 &nvme_binding,
             )
@@ -4077,7 +4077,7 @@ fn os_step_root_nvme_auth_exec(buf.u8 %world, buf.u8 %io, %event: i64, %arg: i64
                           c_len: usize,
                           vaddr_start: u64,
                           stack_bound: u64,
-                          callees: Vec<noble_pcc::pcc_store_world::VerifiedStoreWorldCalleeInfo>,
+                          callees: Vec<crate::pcc_store_world::VerifiedStoreWorldCalleeInfo>,
                           call_sites: Vec<VerifiedCallSiteInfo>| {
                 VerifyStoreWorldPccReceipt {
                     schema: PCC_STORE_WORLD_RECEIPT_SCHEMA.to_string(),
@@ -4093,7 +4093,7 @@ fn os_step_root_nvme_auth_exec(buf.u8 %world, buf.u8 %io, %event: i64, %arg: i64
                         .to_hex()
                         .to_string(),
                     extraction_mode: Some(
-                        noble_pcc::pcc_store_world::StoreWorldExtractionMode::StaticPvhVaddr,
+                        crate::pcc_store_world::StoreWorldExtractionMode::StaticPvhVaddr,
                     ),
                     caller_len: c_len,
                     linked_text_len: code.len(),
@@ -4179,7 +4179,7 @@ fn os_step_root_nvme_auth_exec(buf.u8 %world, buf.u8 %io, %event: i64, %arg: i64
                 ROOT_VADDR,
                 128,
                 vec![
-                    noble_pcc::pcc_store_world::VerifiedStoreWorldCalleeInfo {
+                    crate::pcc_store_world::VerifiedStoreWorldCalleeInfo {
                         callee_idx: 0,
                         name: "os_nvme_boot_init_exec".to_string(),
                         builtin_kind: None,
@@ -4196,7 +4196,7 @@ fn os_step_root_nvme_auth_exec(buf.u8 %world, buf.u8 %io, %event: i64, %arg: i64
                             end_offset: boot_bytes.len() as u64,
                         }],
                     },
-                    noble_pcc::pcc_store_world::VerifiedStoreWorldCalleeInfo {
+                    crate::pcc_store_world::VerifiedStoreWorldCalleeInfo {
                         callee_idx: 1,
                         name: "os_cap_arena_exec".to_string(),
                         builtin_kind: None,
@@ -4213,7 +4213,7 @@ fn os_step_root_nvme_auth_exec(buf.u8 %world, buf.u8 %io, %event: i64, %arg: i64
                             end_offset: cap_bytes.len() as u64,
                         }],
                     },
-                    noble_pcc::pcc_store_world::VerifiedStoreWorldCalleeInfo {
+                    crate::pcc_store_world::VerifiedStoreWorldCalleeInfo {
                         callee_idx: 2,
                         name: "os_nvme_queue_exec".to_string(),
                         builtin_kind: None,
@@ -4711,7 +4711,7 @@ fn os_step_root_nvme_auth_exec(buf.u8 %world, buf.u8 %io, %event: i64, %arg: i64
     fn from_live_release_evidence_composed_nvme_auth_parametric_dynamic_stack_and_negative_controls(
     ) {
         use noble_pcc::pcc_elf::bytes_to_hex;
-        use noble_pcc::release::check::COMPOSED_NVME_AUTH_PARAMETRIC_THEOREM;
+        use crate::release::check::COMPOSED_NVME_AUTH_PARAMETRIC_THEOREM;
 
         let mut artifact = vec![0x90u8; 10_368 + 64];
         artifact[10_368 + 63] = 0xC3;

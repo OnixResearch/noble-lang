@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
-use noble_pcc::pcc_leaf::LeafKernel;
-use noble_pcc::release::custody::{ApprovedSourceClosure, SourceSnapshot};
+use noble_pcc_legacy::pcc_leaf::LeafKernel;
+use noble_pcc_legacy::release::custody::{ApprovedSourceClosure, SourceSnapshot};
 use std::fs;
 use std::path::Path;
 

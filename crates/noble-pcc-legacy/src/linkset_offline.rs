@@ -38,12 +38,12 @@ use crate::pcc_report::{
 use crate::pcc_report::{
     build_v2_release_receipt_check, parse_optional_untrusted_release_receipt, validate_v2_release_receipt_against_outer, OwnedV2ReleaseReceiptCheck,
 };
-use noble_pcc::pcc_store_world::{StoreWorldProgram, PCC_STORE_WORLD_RECEIPT_SCHEMA, PINNED_STORE_WORLD_SEMANTICS_BLAKE3};
+use crate::pcc_store_world::{StoreWorldProgram, PCC_STORE_WORLD_RECEIPT_SCHEMA, PINNED_STORE_WORLD_SEMANTICS_BLAKE3};
 use crate::pcc_store_world_cli::VerifyStoreWorldPccReceipt;
 use crate::pcc_store_world_cli::{run_verify_store_world_pcc, VerifyStoreWorldPccArgs};
 use crate::refinement_store::ProofScope;
-use noble_pcc::release::check::{decode_hex_32, Subject};
-use noble_pcc::release::custody::{ApprovedSourceClosure, RELEASE_TRUST_MODEL};
+use crate::release::check::{decode_hex_32, Subject};
+use crate::release::custody::{ApprovedSourceClosure, RELEASE_TRUST_MODEL};
 
 use crate::pcc_mem::{
     ProofMode, VerifyMemPccReceipt, ANCHORED_AVX2_SOURCE_CLOSURE, ANCHORED_AVX512_SOURCE_CLOSURE,
@@ -2562,7 +2562,7 @@ pub fn execute_admit_linkset_bundles(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use noble_pcc::pcc_store_world::CodeBodySubrange;
+    use crate::pcc_store_world::CodeBodySubrange;
     use noble_ssa::nssa_call_ir::{BYTES_EQ_TEXT_HEX, FNV1A_TEXT_HEX, RESP_INDEX_LF_TEXT_HEX};
     use serde_json::json;
 
@@ -3959,7 +3959,7 @@ mod tests {
             stmt_blake3: blake3_domain("noble-test-sw-stmt/v1", sw_code),
             semantics_blake3: PINNED_STORE_WORLD_SEMANTICS_BLAKE3.to_string(),
             elf_blake3: blake3_domain("noble-test-sw-elf/v1", b"sw.so"),
-            extraction_mode: Some(noble_pcc::pcc_store_world::StoreWorldExtractionMode::DynamicSymbol),
+            extraction_mode: Some(crate::pcc_store_world::StoreWorldExtractionMode::DynamicSymbol),
             caller_len: sw_offs[0],
             linked_text_len: sw_code.len(),
             frame_bytes: 352,
@@ -3969,7 +3969,7 @@ mod tests {
             verified_linked_text_hex: noble_ssa::pcc_ssa::bytes_to_hex(sw_code),
             vaddr_start: 0x20_8000,
             vaddr_end: 0x20_8000 + sw_code.len() as u64,
-            callees: vec![noble_pcc::pcc_store_world::VerifiedStoreWorldCalleeInfo {
+            callees: vec![crate::pcc_store_world::VerifiedStoreWorldCalleeInfo {
                 callee_idx: 0,
                 name: "bytes_eq_avx512".to_string(),
                 builtin_kind: Some(BuiltinCalleeKind::BytesEqAvx512),
@@ -3982,7 +3982,7 @@ mod tests {
                 arity: 3,
                 static_stack_bytes: 0,
                 isa_required: vec!["avx512bw".to_string(), "avx512f".to_string()],
-                body_subranges: vec![noble_pcc::pcc_store_world::CodeBodySubrange {
+                body_subranges: vec![crate::pcc_store_world::CodeBodySubrange {
                     start_offset: 0,
                     end_offset: beq_code.len() as u64,
                 }],
@@ -4989,7 +4989,7 @@ mod tests {
             stmt_blake3: blake3_domain("noble-test-sw-stmt/v1", sw_code),
             semantics_blake3: PINNED_STORE_WORLD_SEMANTICS_BLAKE3.to_string(),
             elf_blake3: blake3_domain("noble-test-sw-elf/v1", b"custom_router.so"),
-            extraction_mode: Some(noble_pcc::pcc_store_world::StoreWorldExtractionMode::DynamicSymbol),
+            extraction_mode: Some(crate::pcc_store_world::StoreWorldExtractionMode::DynamicSymbol),
             caller_len: sw_offs[0],
             linked_text_len: sw_code.len(),
             frame_bytes: 48,
@@ -4999,7 +4999,7 @@ mod tests {
             verified_linked_text_hex: noble_ssa::pcc_ssa::bytes_to_hex(sw_code),
             vaddr_start: 0x20_8000,
             vaddr_end: 0x20_8000 + sw_code.len() as u64,
-            callees: vec![noble_pcc::pcc_store_world::VerifiedStoreWorldCalleeInfo {
+            callees: vec![crate::pcc_store_world::VerifiedStoreWorldCalleeInfo {
                 callee_idx: 0,
                 name: "ssa_child_opaque_helper".to_string(),
                 builtin_kind: None,
@@ -5011,7 +5011,7 @@ mod tests {
                 arity: 2,
                 static_stack_bytes: 16,
                 isa_required: vec!["avx512bw".to_string(), "popcnt".to_string()],
-                body_subranges: vec![noble_pcc::pcc_store_world::CodeBodySubrange {
+                body_subranges: vec![crate::pcc_store_world::CodeBodySubrange {
                     start_offset: 0,
                     end_offset: child_code.len() as u64,
                 }],
@@ -7146,7 +7146,7 @@ mod tests {
              ssa_blake3: String,
              code: &[u8],
              stack_bound: usize,
-             callees: Vec<noble_pcc::pcc_store_world::VerifiedStoreWorldCalleeInfo>| {
+             callees: Vec<crate::pcc_store_world::VerifiedStoreWorldCalleeInfo>| {
                 let raw_b3 = blake3::hash(code).to_hex().to_string();
                 let caller_len = callees
                     .iter()
@@ -7181,7 +7181,7 @@ mod tests {
                     semantics_blake3: PINNED_STORE_WORLD_SEMANTICS_BLAKE3.to_string(),
                     elf_blake3: blake3_domain("noble-test-sw-elf/v1", fn_name.as_bytes()),
                     extraction_mode: Some(
-                        noble_pcc::pcc_store_world::StoreWorldExtractionMode::DynamicSymbol,
+                        crate::pcc_store_world::StoreWorldExtractionMode::DynamicSymbol,
                     ),
                     caller_len,
                     linked_text_len: code.len(),
@@ -7320,7 +7320,7 @@ mod tests {
             blake3_domain("noble-sw-ssa/v1", b"fn parent_sw calling child_a"),
             &parent_code,
             64,
-            vec![noble_pcc::pcc_store_world::VerifiedStoreWorldCalleeInfo {
+            vec![crate::pcc_store_world::VerifiedStoreWorldCalleeInfo {
                 callee_idx: 0,
                 name: "child_a".to_string(),
                 builtin_kind: None,
@@ -7332,7 +7332,7 @@ mod tests {
                 arity: 2,
                 static_stack_bytes: 16,
                 isa_required: vec![],
-                body_subranges: vec![noble_pcc::pcc_store_world::CodeBodySubrange {
+                body_subranges: vec![crate::pcc_store_world::CodeBodySubrange {
                     start_offset: 0,
                     end_offset: shared_child_code.len() as u64,
                 }],
@@ -8428,7 +8428,7 @@ mod tests {
             stmt_blake3: blake3_domain("noble-test-sw-stmt/v1", program.as_bytes()),
             semantics_blake3: PINNED_STORE_WORLD_SEMANTICS_BLAKE3.to_string(),
             elf_blake3: blake3_domain("noble-test-sw-elf/v1", program.as_bytes()),
-            extraction_mode: Some(noble_pcc::pcc_store_world::StoreWorldExtractionMode::DynamicSymbol),
+            extraction_mode: Some(crate::pcc_store_world::StoreWorldExtractionMode::DynamicSymbol),
             caller_len: code.len(),
             linked_text_len: code.len(),
             frame_bytes: 96,
@@ -8837,7 +8837,7 @@ mod tests {
                 semantics_blake3: PINNED_STORE_WORLD_SEMANTICS_BLAKE3.to_string(),
                 elf_blake3: blake3_domain("noble-r25-p2-1-elf/v1", b"sw_parent"),
                 extraction_mode: Some(
-                    noble_pcc::pcc_store_world::StoreWorldExtractionMode::DynamicSymbol,
+                    crate::pcc_store_world::StoreWorldExtractionMode::DynamicSymbol,
                 ),
                 caller_len: caller_stub.len(),
                 linked_text_len: linked_bytes.len(),
@@ -8848,7 +8848,7 @@ mod tests {
                 verified_linked_text_hex: noble_ssa::pcc_ssa::bytes_to_hex(&linked_bytes),
                 vaddr_start: 0x20_8000,
                 vaddr_end: 0x20_8000 + linked_bytes.len() as u64,
-                callees: vec![noble_pcc::pcc_store_world::VerifiedStoreWorldCalleeInfo {
+                callees: vec![crate::pcc_store_world::VerifiedStoreWorldCalleeInfo {
                     callee_idx: 0,
                     name: "child_a".to_string(),
                     builtin_kind: None,
@@ -8860,7 +8860,7 @@ mod tests {
                     arity: 1,
                     static_stack_bytes: 0,
                     isa_required: vec![],
-                    body_subranges: vec![noble_pcc::pcc_store_world::CodeBodySubrange {
+                    body_subranges: vec![crate::pcc_store_world::CodeBodySubrange {
                         start_offset: 0,
                         end_offset: byte_len as u64,
                     }],
@@ -9030,7 +9030,7 @@ mod tests {
             stmt_blake3: blake3_domain("noble-r30-p2-a-stmt/v1", b"sw_parent"),
             semantics_blake3: PINNED_STORE_WORLD_SEMANTICS_BLAKE3.to_string(),
             elf_blake3: blake3_domain("noble-r30-p2-a-elf/v1", b"sw_parent"),
-            extraction_mode: Some(noble_pcc::pcc_store_world::StoreWorldExtractionMode::DynamicSymbol),
+            extraction_mode: Some(crate::pcc_store_world::StoreWorldExtractionMode::DynamicSymbol),
             caller_len: caller_stub.len(),
             linked_text_len: linked_bytes.len(),
             frame_bytes: 96,
@@ -9040,7 +9040,7 @@ mod tests {
             verified_linked_text_hex: noble_ssa::pcc_ssa::bytes_to_hex(&linked_bytes),
             vaddr_start: 0x20_a000,
             vaddr_end: 0x20_a000 + linked_bytes.len() as u64,
-            callees: vec![noble_pcc::pcc_store_world::VerifiedStoreWorldCalleeInfo {
+            callees: vec![crate::pcc_store_world::VerifiedStoreWorldCalleeInfo {
                 callee_idx: 0,
                 name: "child_sub".to_string(),
                 builtin_kind: None,
@@ -9301,7 +9301,7 @@ mod tests {
         let mk_sw = |caller_len: usize, with_child: bool| {
             let (callees, call_sites) = if with_child {
                 (
-                    vec![noble_pcc::pcc_store_world::VerifiedStoreWorldCalleeInfo {
+                    vec![crate::pcc_store_world::VerifiedStoreWorldCalleeInfo {
                         callee_idx: 0,
                         name: "child_fn".to_string(),
                         builtin_kind: None,
@@ -9339,7 +9339,7 @@ mod tests {
                 semantics_blake3: PINNED_STORE_WORLD_SEMANTICS_BLAKE3.to_string(),
                 elf_blake3: blake3_domain("noble-r31-p2-elf/v1", b"sw_parent"),
                 extraction_mode: Some(
-                    noble_pcc::pcc_store_world::StoreWorldExtractionMode::DynamicSymbol,
+                    crate::pcc_store_world::StoreWorldExtractionMode::DynamicSymbol,
                 ),
                 caller_len,
                 linked_text_len: linked_bytes.len(),
@@ -9719,7 +9719,7 @@ mod tests {
                 semantics_blake3: PINNED_STORE_WORLD_SEMANTICS_BLAKE3.to_string(),
                 elf_blake3: blake3_domain("noble-test-sw-elf/v1", tag.as_bytes()),
                 extraction_mode: Some(
-                    noble_pcc::pcc_store_world::StoreWorldExtractionMode::StaticPvhVaddr,
+                    crate::pcc_store_world::StoreWorldExtractionMode::StaticPvhVaddr,
                 ),
                 caller_len: sw_code.len(),
                 linked_text_len: sw_code.len(),

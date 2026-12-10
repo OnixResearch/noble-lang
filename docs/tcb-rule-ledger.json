@@ -12,11 +12,11 @@
         { "path": "crates/noble-pcc/src/release/receipt.rs", "symbol": "ReleaseReceipt" }
       ],
       "positive_tests": [
-        { "path": "crates/noble-pcc/src/release/check.rs", "test_name": "live_triple_kernel_certify_all_five_families" }
+        { "path": "crates/noble-pcc-legacy/src/release/check.rs", "test_name": "live_triple_kernel_certify_all_five_families" }
       ],
       "negative_exploit_tests": [
-        { "path": "crates/noble-pcc/src/release/check.rs", "test_name": "kill_a_valid_proof_of_wrong_theorem_denied_fail_closed" },
-        { "path": "crates/noble-pcc/src/release/check.rs", "test_name": "kill_e_bogus_eq_tautology_theorems_rejected_by_export_dag" }
+        { "path": "crates/noble-pcc-legacy/src/release/check.rs", "test_name": "kill_a_valid_proof_of_wrong_theorem_denied_fail_closed" },
+        { "path": "crates/noble-pcc-legacy/src/release/check.rs", "test_name": "kill_e_bogus_eq_tautology_theorems_rejected_by_export_dag" }
       ]
     },
     {
@@ -24,14 +24,14 @@
       "title": "In-Memory Pinned src_snapshot/ (Zero Disk TOCTOU)",
       "severity": "P0_SOUNDNESS",
       "enforced_in": [
-        { "path": "crates/noble-pcc/src/release/custody.rs", "symbol": "SourceSnapshot" },
-        { "path": "crates/noble-pcc/src/release/custody.rs", "symbol": "materialize_approved_closure" }
+        { "path": "crates/noble-pcc-legacy/src/release/custody.rs", "symbol": "SourceSnapshot" },
+        { "path": "crates/noble-pcc-legacy/src/release/custody.rs", "symbol": "materialize_approved_closure" }
       ],
       "positive_tests": [
-        { "path": "crates/noble-pcc/src/release/custody.rs", "test_name": "all_approved_source_closures_match_head_proof_dir" }
+        { "path": "crates/noble-pcc-legacy/src/release/custody.rs", "test_name": "all_approved_source_closures_match_head_proof_dir" }
       ],
       "negative_exploit_tests": [
-        { "path": "crates/noble-pcc/src/release/check.rs", "test_name": "kill_b_sealed_custody_rejects_tampered_source_tampered_cache_cli_override_and_dirty_stage" }
+        { "path": "crates/noble-pcc-legacy/src/release/check.rs", "test_name": "kill_b_sealed_custody_rejects_tampered_source_tampered_cache_cli_override_and_dirty_stage" }
       ]
     },
     {
@@ -39,14 +39,14 @@
       "title": "Staged LEAN_PATH Order ([out_olean, staged_base])",
       "severity": "P0_SOUNDNESS",
       "enforced_in": [
-        { "path": "crates/noble-pcc/src/release/custody.rs", "symbol": "AdmittedBaseClosure" },
-        { "path": "crates/noble-pcc/src/release/custody.rs", "symbol": "lean_path_entries" }
+        { "path": "crates/noble-pcc-legacy/src/release/custody.rs", "symbol": "AdmittedBaseClosure" },
+        { "path": "crates/noble-pcc-legacy/src/release/custody.rs", "symbol": "lean_path_entries" }
       ],
       "positive_tests": [
-        { "path": "crates/noble-pcc/src/release/custody.rs", "test_name": "composed_nvme_auth_parametric_source_closure_and_release_pin_custody" }
+        { "path": "crates/noble-pcc-legacy/src/release/custody.rs", "test_name": "composed_nvme_auth_parametric_source_closure_and_release_pin_custody" }
       ],
       "negative_exploit_tests": [
-        { "path": "crates/noble-pcc/src/release/custody.rs", "test_name": "stage_subset_from_admitted_rejects_tampered_olean_and_wrong_module_set" }
+        { "path": "crates/noble-pcc-legacy/src/release/custody.rs", "test_name": "stage_subset_from_admitted_rejects_tampered_olean_and_wrong_module_set" }
       ]
     },
     {
@@ -54,11 +54,11 @@
       "title": "Canonicalize Proof & Cache Directories Before Sandbox chdir",
       "severity": "P1_ISOLATION",
       "enforced_in": [
-        { "path": "crates/noble-pcc/src/release/custody.rs", "symbol": "materialize_approved_closure" },
+        { "path": "crates/noble-pcc-legacy/src/release/custody.rs", "symbol": "materialize_approved_closure" },
         { "path": "crates/noble-pcc/src/release/option_b_sandbox.rs", "symbol": "canonicalize_preserving_multicall_name" }
       ],
       "positive_tests": [
-        { "path": "crates/noble-pcc/src/release/custody.rs", "test_name": "gpu_connected_e2e_source_closure_and_release_pin_custody" }
+        { "path": "crates/noble-pcc-legacy/src/release/custody.rs", "test_name": "gpu_connected_e2e_source_closure_and_release_pin_custody" }
       ],
       "negative_exploit_tests": [
         { "path": "crates/noble-pcc/src/release/option_b_sandbox.rs", "test_name": "kill_optb_w3_p1_1_ephemeral_drop_symlink_immunity_and_nested_000_cleanup" }
@@ -70,11 +70,11 @@
       "severity": "P0_SOUNDNESS",
       "enforced_in": [
         { "path": "crates/noble-pcc/src/pcc_elf.rs", "symbol": "PINNED_LEAN_435_BINARY_SHA256" },
-        { "path": "crates/noble-pcc/src/release/check.rs", "symbol": "is_release_pinned_trust" },
+        { "path": "crates/noble-pcc-legacy/src/release/check.rs", "symbol": "is_release_pinned_trust" },
         { "path": "crates/noble-pcc/src/release/custody.rs", "symbol": "PinnedToolchain" }
       ],
       "positive_tests": [
-        { "path": "crates/noble-pcc/src/pcc_leaf.rs", "test_name": "leaf_release_authority_cutover_downgrades_unpinned_and_binds_approved_closure" }
+        { "path": "crates/noble-pcc-legacy/src/pcc_leaf_core.rs", "test_name": "leaf_release_authority_cutover_downgrades_unpinned_and_binds_approved_closure" }
       ],
       "negative_exploit_tests": [
         { "path": "crates/noble-pcc/src/pcc_elf.rs", "test_name": "sha256_fips_vectors_and_pinned_lean_binary_fail_closed" },
@@ -91,10 +91,10 @@
         { "path": "crates/noble-pcc/src/release/runner.rs", "symbol": "classify_con_ron_outcome" }
       ],
       "positive_tests": [
-        { "path": "crates/noble-pcc/src/release/runner.rs", "test_name": "parallel_triple_kernel_reduces_wall_clock_latency_and_preserves_counts" }
+        { "path": "crates/noble-pcc-legacy/src/release/runner.rs", "test_name": "parallel_triple_kernel_reduces_wall_clock_latency_and_preserves_counts" }
       ],
       "negative_exploit_tests": [
-        { "path": "crates/noble-pcc/src/release/runner.rs", "test_name": "parallel_triple_kernel_fail_closed_when_each_individual_kernel_fails" },
+        { "path": "crates/noble-pcc-legacy/src/release/runner.rs", "test_name": "parallel_triple_kernel_fail_closed_when_each_individual_kernel_fails" },
         { "path": "crates/noble-pcc/src/release/runner.rs", "test_name": "con_ron_rejects_whitespace_only_stderr_fail_closed" }
       ]
     },
@@ -103,15 +103,15 @@
       "title": "Reject Disk-Smuggled Builtin Origins & Unpinned Callees",
       "severity": "P0_SOUNDNESS",
       "enforced_in": [
-        { "path": "crates/noble-pcc/src/pcc_linked.rs", "symbol": "VerifiedOleanBytes" },
-        { "path": "crates/noble-pcc/src/pcc_store_world_regalloc.rs", "symbol": "load_and_authenticate_callee_store_snapshot" }
+        { "path": "crates/noble-pcc-legacy/src/pcc_linked_core.rs", "symbol": "VerifiedOleanBytes" },
+        { "path": "crates/noble-pcc-legacy/src/pcc_store_world_regalloc.rs", "symbol": "load_and_authenticate_callee_store_snapshot" }
       ],
       "positive_tests": [
         { "path": "crates/noble-ssa/src/nssa_call_ir.rs", "test_name": "builtin_registry_has_all_seven_proved_kernels_with_exact_hashes" }
       ],
       "negative_exploit_tests": [
         { "path": "crates/noble-ssa/src/nssa_call_ir.rs", "test_name": "disk_store_rejects_forged_builtin_origin_fail_closed" },
-        { "path": "crates/noble-pcc/src/pcc_linked.rs", "test_name": "w5_p1_1_sealed_callee_olean_authenticator_enforces_module_name_sidecar_and_trust" }
+        { "path": "crates/noble-pcc-legacy/src/pcc_linked_core.rs", "test_name": "w5_p1_1_sealed_callee_olean_authenticator_enforces_module_name_sidecar_and_trust" }
       ]
     },
     {
@@ -161,7 +161,7 @@
       ],
       "negative_exploit_tests": [
         { "path": "crates/noble-pcc-legacy/src/bridge_audit.rs", "test_name": "kill6_unverified_rx_regression_and_ratchet_invariants_fail_closed" },
-        { "path": "crates/noble-pcc/src/loader_image.rs", "test_name": "kill_right_proof_for_wrong_slot_denied" }
+        { "path": "crates/noble-pcc-legacy/src/r5_loader_admission.rs", "test_name": "kill_right_proof_for_wrong_slot_denied" }
       ]
     },
     {
@@ -170,14 +170,14 @@
       "severity": "P1_ISOLATION",
       "enforced_in": [
         { "path": "crates/noble-pcc/src/pcc_report.rs", "symbol": "run_verify_static_pvh_entry" },
-        { "path": "crates/noble-pcc/src/loader_image.rs", "symbol": "VerifiedDossierApproval" }
+        { "path": "crates/noble-pcc-legacy/src/r5_loader_admission.rs", "symbol": "VerifiedDossierApproval" }
       ],
       "positive_tests": [
-        { "path": "crates/noble-pcc/src/loader_image.rs", "test_name": "valid_r5_static_pvh_boot_audit_admit_entry_and_admitted_os_image" }
+        { "path": "crates/noble-pcc-legacy/src/r5_loader_admission.rs", "test_name": "valid_r5_static_pvh_boot_audit_admit_entry_and_admitted_os_image" }
       ],
       "negative_exploit_tests": [
         { "path": "crates/noble-pcc/src/pcc_report.rs", "test_name": "p3_verify_static_pvh_entry_succeeds_and_fails_closed_on_tamper_bss_wx" },
-        { "path": "crates/noble-pcc/src/loader_image.rs", "test_name": "kill_wrong_image_or_generation_denied" }
+        { "path": "crates/noble-pcc-legacy/src/r5_loader_admission.rs", "test_name": "kill_wrong_image_or_generation_denied" }
       ]
     },
     {
@@ -251,9 +251,9 @@
       "title": "Make Invalid States Unrepresentable (Private Newtypes, Closed Enums, Zero .. Wildcards)",
       "severity": "P0_SOUNDNESS",
       "enforced_in": [
-        { "path": "crates/noble-pcc/src/pcc_linked.rs", "symbol": "CanonicalCalleeIdentifiers" },
-        { "path": "crates/noble-pcc/src/pcc_linked.rs", "symbol": "compute_callee_contract_digest" },
-        { "path": "crates/noble-pcc/src/pcc_store_world.rs", "symbol": "StoreWorldExtractionMode" },
+        { "path": "crates/noble-pcc-legacy/src/pcc_linked_core.rs", "symbol": "CanonicalCalleeIdentifiers" },
+        { "path": "crates/noble-pcc-legacy/src/pcc_linked_core.rs", "symbol": "compute_callee_contract_digest" },
+        { "path": "crates/noble-pcc-legacy/src/pcc_store_world.rs", "symbol": "StoreWorldExtractionMode" },
         { "path": "crates/noble-ssa/src/nssa_store_world_ir.rs", "symbol": "CheckedDefInit" }
       ],
       "positive_tests": [
@@ -261,7 +261,7 @@
       ],
       "negative_exploit_tests": [
         { "path": "crates/noble-pcc/src/release/check.rs", "test_name": "p2_2_option_b_evidence_has_no_fake_empty_olean_sentinel" },
-        { "path": "crates/noble-pcc/src/release/check.rs", "test_name": "w5_p2_2_for_linked_rejects_mismatched_verified_callees_count" }
+        { "path": "crates/noble-pcc-legacy/src/release/check.rs", "test_name": "w5_p2_2_for_linked_rejects_mismatched_verified_callees_count" }
       ]
     },
     {
@@ -529,17 +529,17 @@
     },
     {
       "path": "crates/noble-pcc/src/release/custody.rs",
-      "max_prod_loc": 1490,
+      "max_prod_loc": 296,
       "tier": "option_b_bedrock"
     },
     {
       "path": "crates/noble-pcc/src/release/runner.rs",
-      "max_prod_loc": 2799,
+      "max_prod_loc": 334,
       "tier": "option_b_bedrock"
     },
     {
       "path": "crates/noble-pcc/src/pqc_lms.rs",
-      "max_prod_loc": 929,
+      "max_prod_loc": 921,
       "tier": "option_b_bedrock"
     },
     {
@@ -564,17 +564,17 @@
     },
     {
       "path": "crates/noble-pcc/src/release/check.rs",
-      "max_prod_loc": 5469,
+      "max_prod_loc": 959,
       "tier": "pcc_core_bedrock"
     },
     {
       "path": "crates/noble-pcc/src/pcc_elf.rs",
-      "max_prod_loc": 2502,
+      "max_prod_loc": 2494,
       "tier": "pcc_core_bedrock"
     },
     {
       "path": "crates/noble-pcc/src/loader_image.rs",
-      "max_prod_loc": 3178,
+      "max_prod_loc": 857,
       "tier": "pcc_core_bedrock"
     },
     {

@@ -49,28 +49,28 @@ fn hex32(bytes: &[u8; 32]) -> String {
     blake3::Hash::from_bytes(*bytes).to_hex().to_string()
 }
 
-struct ReceiptDigestInput<'a> {
-    schema: &'a str,
-    subject_kind: &'a str,
-    trust_model: &'a str,
-    artifact_blake3: &'a str,
-    claim_id: &'a str,
-    source_closure_blake3: &'a str,
-    base_closure_blake3: &'a str,
-    export_blake3: &'a str,
-    lean_binary_sha256: &'a str,
-    libleanshared_sha256: &'a str,
-    leanexport_sha256: &'a str,
-    nanoda_sha256: &'a str,
-    nanoda_stack_size_bytes: u64,
-    con_ron_sha256: &'a str,
-    con_ron_declarations_checked: usize,
-    leanchecker_paranoid_sha256: &'a str,
-    axioms: &'a [String],
+pub struct ReceiptDigestInput<'a> {
+    pub schema: &'a str,
+    pub subject_kind: &'a str,
+    pub trust_model: &'a str,
+    pub artifact_blake3: &'a str,
+    pub claim_id: &'a str,
+    pub source_closure_blake3: &'a str,
+    pub base_closure_blake3: &'a str,
+    pub export_blake3: &'a str,
+    pub lean_binary_sha256: &'a str,
+    pub libleanshared_sha256: &'a str,
+    pub leanexport_sha256: &'a str,
+    pub nanoda_sha256: &'a str,
+    pub nanoda_stack_size_bytes: u64,
+    pub con_ron_sha256: &'a str,
+    pub con_ron_declarations_checked: usize,
+    pub leanchecker_paranoid_sha256: &'a str,
+    pub axioms: &'a [String],
 }
 
 /// Canonical digest over EVERY receipt field (ZERO `..` wildcards!).
-fn compute_receipt_blake3(input: ReceiptDigestInput<'_>) -> String {
+pub fn compute_receipt_blake3(input: ReceiptDigestInput<'_>) -> String {
     let ReceiptDigestInput {
         schema,
         subject_kind,

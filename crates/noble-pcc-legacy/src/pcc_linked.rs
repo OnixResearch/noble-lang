@@ -27,18 +27,18 @@ use noble_ssa::pcc_ssa::{bytes_to_hex, hash_pcc_text_bytes, PccElfError};
 
 use noble_pcc::pcc_elf::{apply_scrubbed_lean_env_with_paths, extract_elf_dynamic_symbol_text_loader_view_only, resolve_and_verify_lean_toolchain, set_mode_checked, LeanTrustOptions, DEFAULT_LEAN_BIN, DEFAULT_PROOF_DIR, MAX_PCC_LINKED_TEXT_BYTES, PINNED_LEAN_435_BINARY_SHA256, PINNED_LIBLEANSHARED_435_SHA256};
 use crate::pcc_legacy_runner::{compute_base_oleans_manifest_blake3_for, ensure_shared_base_closure_oleans, materialize_readonly_source_snapshot, run_command_with_timeout as run_cmd_timeout, run_shared_dual_kernel_recheck, stage_verified_oleans_into_dir, verify_and_read_shared_base_oleans_manifest, verify_semantics_closure_pin, BaseOleanClosureSpec, EnsureBaseClosureOleansParams, LeanSandbox, SharedDualKernelParams};
-use noble_pcc::pcc_store_world::validate_callee_store_pin;
+use crate::pcc_store_world::validate_callee_store_pin;
 use crate::pcc_store_world_cli::{parse_expected_dest_store_pin, publish_immutable_no_replace, write_unique_exclusive_tmp, ExpectedDestStorePin};
-use noble_pcc::release::check::{
+use crate::release::check::{
     classify_trust_model, is_release_pinned_trust, DevDiagnostic, LinkedObligationInput,
     ReleaseChecker,
 };
-use noble_pcc::release::custody::{
+use crate::release::custody::{
     ApprovedSourceClosure, CustodyMode, PinnedToolchain, ReleaseBasePin, RELEASE_TRUST_MODEL,
 };
-use noble_pcc::release::receipt::ReleaseReceipt;
+use crate::release::receipt::ReleaseReceipt;
 
-pub use noble_pcc::pcc_linked::*;
+pub use crate::pcc_linked_core::*;
 
 pub const PCC_LINKED_SEMANTICS_DOMAIN: &str = "noble-pcc-linked-semantics/v1";
 pub const BASE_OLEANS_MANIFEST_SCHEMA: &str = "noble-pcc-calllink-base-oleans/v1";
@@ -2861,7 +2861,7 @@ pub fn verify_certified_callee_olean_binding(
 }
 
 /// Verify a certified callee's `.olean` file and cryptographic binding sidecar via sealed
-/// `noble_pcc::pcc_linked::verify_and_read_certified_callee_olean_binding_with_trust`.
+/// `crate::pcc_linked_core::verify_and_read_certified_callee_olean_binding_with_trust`.
 pub fn verify_certified_callee_olean_binding_with_trust(
     rec: &CalleeRecord,
     expected_semantics_blake3: &str,
@@ -2878,7 +2878,7 @@ pub fn verify_certified_callee_olean_binding_with_trust(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use noble_pcc::release::LEGACY_DUAL_KERNEL_TRUST_MODEL;
+    use crate::release::LEGACY_DUAL_KERNEL_TRUST_MODEL;
 
     fn test_verified_olean_from_bytes(bytes: Vec<u8>) -> LegacyOleanBytes {
         let dir = LeanSandbox::create("test_vo_bytes").expect("sandbox");
@@ -5840,7 +5840,7 @@ fn r34_p2_5_caller(buf.u8 %buf, %n: i64) -> i64 {{
 
     #[test]
     fn linked_release_authority_cutover_downgrades_unpinned_and_binds_approved_closure() {
-        use noble_pcc::release::custody::SourceSnapshot;
+        use crate::release::custody::SourceSnapshot;
 
         let custom_lib = LeanTrustOptions {
             expected_libleanshared_sha256: Some("e".repeat(64)),

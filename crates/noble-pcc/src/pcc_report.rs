@@ -243,15 +243,8 @@ pub fn run_check_claim_registry(args: &CheckClaimRegistryArgs) -> Result<Release
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::loader_image::{
-        CandidatePinPolicy, ConnectedEvidenceIdentity, ProfileEntry, ReplayedClaimBinding,
-        ReplayedKernelClaim, E_CLAIM_THEOREM_NOT_PROVED_IN_EVIDENCE,
-        E_PROFILE_BEHAVIORAL_ONLY_UNSUPPORTED,
-    };
     use crate::pcc_elf::{ELF64_EHDR_SIZE, ELFCLASS64, ELFDATA2LSB, ELF_MAGIC};
-    use crate::release::check::{ReleaseEvidence, Subject, CONNECTED_GPU_E2E_THEOREM};
-    use noble_pcc_core::elf64_loader::{PF_R, PF_W, PF_X};
-    use noble_pcc_core::pvh_pt_audit::R5_GPU_VADDR;
+    use noble_pcc_core::elf64_loader::{PF_W, PF_X};
 
     const EV_CURRENT: u8 = 1;
     const ET_EXEC: u16 = 2;
@@ -577,81 +570,5 @@ mod tests {
         assert!(rep1.vault_claim_table.contains("=== SourceProperty"));
         assert!(rep1.vault_claim_table.contains("=== ByteRefinement"));
         assert!(rep1.vault_claim_table.contains("=== ObservedRun"));
-    }
-
-
-    #[test]
-    fn generic_non_connected_gpu_evidence_and_legacy_behavioral_only_fail_closed() {
-        let gpu_ssa_b3 = *blake3::hash(b"test-gpu-ssa").as_bytes();
-        let gpu_art_b3 = *blake3::hash(b"test-gpu-bytes").as_bytes();
-        let generic_gpu_ev = ReleaseEvidence::for_unit_test_with_subject_closure_and_stack(
-            Subject::StoreWorld {
-                fn_name: "os_gpu_compositor_exec".to_string(),
-                ssa_blake3: gpu_ssa_b3,
-                elf_text_blake3: gpu_art_b3,
-                stmt_blake3: [0x11u8; 32],
-            },
-            vec![
-                "sw_store_world_pcc_sound".to_string(),
-                "sw_inclusive_resource_sound".to_string(),
-                "sw_entry_pre_nonvacuous".to_string(),
-            ],
-            [0x22u8; 32],
-            Some(872),
-        );
-        let err_generic_gpu = ReplayedKernelClaim::from_release_evidence(
-            &generic_gpu_ev,
-            ConnectedEvidenceIdentity {
-                entry_symbol: "os_gpu_compositor_exec".to_string(),
-                slot_vaddr: Some(R5_GPU_VADDR),
-                spec_id: [0x33u8; 32],
-                contract_id: [0x44u8; 32],
-                abi_id: [0x55u8; 32],
-                canonical_ssa_blake3: gpu_ssa_b3,
-                composition_theorem: CONNECTED_GPU_E2E_THEOREM.to_string(),
-            },
-        )
-        .expect_err("generic non-connected GPU evidence MUST fail closed");
-        assert_eq!(err_generic_gpu.code, E_CLAIM_THEOREM_NOT_PROVED_IN_EVIDENCE);
-
-        let elf = build_synthetic_static_pvh_elf(PF_R | PF_X, 0x40, 0x40, &[0x90, 0xC3]);
-        let img = LoaderImage::<StaticPvh>::from_bytes(elf, 1).expect("valid synthetic PVH ELF");
-        let behavioral_entry = ProfileEntry {
-            entry_symbol: "os_nvme_queue_exec".to_string(),
-            entry_vaddr: 0x10_0000,
-            expected_len: 2,
-            expected_spec_id: [0x33u8; 32],
-            expected_contract_id: [0x44u8; 32],
-            expected_abi_id: [0x55u8; 32],
-            candidate_pin: CandidatePinPolicy::BehavioralContractOnly,
-            required_source_observation_model: "noble-storeworld-ssa".to_string(),
-            required_target_observation_model: "x86_64-sysv-pvh".to_string(),
-            required_composition_theorem: "consumer_sw_pcc_sound_connected_e2e".to_string(),
-            required_assumptions: vec!["single-core-if=0".to_string()],
-            connected_proof_available: true,
-            missing_obligation_reason: None,
-        };
-        let dummy_claim = ReplayedKernelClaim::for_unit_test(
-            [0x11; 32],
-            [0x22; 32],
-            [0x33; 32],
-            ReplayedClaimBinding {
-                entry_symbol: behavioral_entry.entry_symbol.clone(),
-                slot_vaddr: Some(behavioral_entry.entry_vaddr),
-                spec_id: behavioral_entry.expected_spec_id,
-                contract_id: behavioral_entry.expected_contract_id,
-                abi_id: behavioral_entry.expected_abi_id,
-                canonical_ssa_blake3: [0x44; 32],
-                source_observation_model: behavioral_entry.required_source_observation_model.clone(),
-                target_observation_model: behavioral_entry.required_target_observation_model.clone(),
-                composition_theorem_name: behavioral_entry.required_composition_theorem.clone(),
-                assumptions: behavioral_entry.required_assumptions.clone(),
-            },
-        )
-        .expect("build test claim");
-        let err = img
-            .admit_entry(&behavioral_entry, &dummy_claim)
-            .expect_err("admit_entry MUST refuse BehavioralContractOnly");
-        assert_eq!(err.code, E_PROFILE_BEHAVIORAL_ONLY_UNSUPPORTED);
     }
 }

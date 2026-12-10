@@ -16,17 +16,17 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
-use noble_pcc::pcc_linked::{
+use noble_pcc_legacy::pcc_linked::{
     all_callees_support_inclusive_resource_sound, compute_linked_module_name,
     render_consumer_linked_pcc_lean, render_linked_pcc_lean_and_canonical_stmt,
     CanonicalCalleeIdentifiers,
 };
-use noble_pcc::pcc_store_world::{
+use noble_pcc_legacy::pcc_store_world::{
     render_store_world_pcc_lean_module, render_store_world_ssa_pcc_lean_and_canonical_stmt,
     CanonicalStoreWorldCalleeIds, CodeBodySubrange, StoreWorldProgram,
     VerifiedStoreWorldCalleeInfo,
 };
-use noble_pcc::release::custody::RELEASE_TRUST_MODEL;
+use noble_pcc_legacy::release::custody::RELEASE_TRUST_MODEL;
 use noble_ssa::nssa_call_ir::{
     parse_nssa_call_fn, Blake3Hex, BuiltinCalleeKind, CalleeMemoryEffect, CalleeOrigin,
     CalleeRecord, CalleeRegistry, IsaRequirement,

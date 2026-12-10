@@ -491,16 +491,16 @@ pub fn parse_elf64_loader_view(bytes: &[u8]) -> Result<LoaderViewElf, PccElfErro
 
 
 
-use noble_pcc::pcc_store_world::{render_store_world_pcc_lean_module, CodeBodySubrange, StoreWorldExtractionMode, StoreWorldProgram, VerifiedStoreWorldCalleeInfo, PCC_STORE_WORLD_RECEIPT_SCHEMA, PCC_STORE_WORLD_STMT_DOMAIN, PINNED_STORE_WORLD_SEMANTICS_BLAKE3};
+use crate::pcc_store_world::{render_store_world_pcc_lean_module, CodeBodySubrange, StoreWorldExtractionMode, StoreWorldProgram, VerifiedStoreWorldCalleeInfo, PCC_STORE_WORLD_RECEIPT_SCHEMA, PCC_STORE_WORLD_STMT_DOMAIN, PINNED_STORE_WORLD_SEMANTICS_BLAKE3};
 use crate::pcc_store_world_cli::{collect_verified_store_world_builtin_call_sites, collect_verified_store_world_ssa_call_sites, validate_builtin_store_world_entry, VerifyStoreWorldPccReceipt};
 pub use crate::pcc_store_world_cli::{PinnedBuiltinStoreWorldEntry, PinnedBuiltinStoreWorldManifestFile, PCC_BUILTIN_SW_MANIFEST_SCHEMA};
 use crate::refinement_store::ProofScope;
 use crate::refinement_store::DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN;
-use noble_pcc::release::check::{decode_hex_32, Subject};
-use noble_pcc::release::custody::{
+use crate::release::check::{decode_hex_32, Subject};
+use crate::release::custody::{
     ApprovedSourceClosure, LEGACY_DUAL_KERNEL_TRUST_MODEL, RELEASE_TRUST_MODEL,
 };
-use noble_pcc::release::receipt::{FormatValidatedUnreplayed, ReleasePolicy, UntrustedReceipt};
+use crate::release::receipt::{FormatValidatedUnreplayed, ReleasePolicy, UntrustedReceipt};
 
 const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
 const EV_CURRENT: u8 = 1;
@@ -7188,8 +7188,8 @@ pub fn validate_v2_release_receipt_against_outer(
 mod tests {
     use super::*;
     use noble_ssa::pcc_ssa::bytes_to_hex;
-    use noble_pcc::release::receipt::ReleasePolicy;
-    use noble_pcc::release::RELEASE_TRUST_MODEL;
+    use crate::release::receipt::ReleasePolicy;
+    use crate::release::RELEASE_TRUST_MODEL;
     const ELFCLASS64: u8 = 2;
     const ELFDATA2LSB: u8 = 1;
     const EM_X86_64: u16 = 62;
@@ -12480,7 +12480,7 @@ mod tests {
 
         // (a) VerifyStoreWorldPccReceipt (`kv_wire_tx` 3,030 B layout -> credits 3,027 B, 3 B pad unverified!)
         let sw_callees = vec![
-            noble_pcc::pcc_store_world::VerifiedStoreWorldCalleeInfo {
+            crate::pcc_store_world::VerifiedStoreWorldCalleeInfo {
                 callee_idx: 0,
                 name: "fnv1a_hash_u8".to_string(),
                 builtin_kind: Some(noble_ssa::nssa_call_ir::BuiltinCalleeKind::Fnv1aHashU8),
@@ -12497,7 +12497,7 @@ mod tests {
                     end_offset: child0_bytes.len() as u64,
                 }],
             },
-            noble_pcc::pcc_store_world::VerifiedStoreWorldCalleeInfo {
+            crate::pcc_store_world::VerifiedStoreWorldCalleeInfo {
                 callee_idx: 1,
                 name: "bytes_eq_avx512".to_string(),
                 builtin_kind: Some(noble_ssa::nssa_call_ir::BuiltinCalleeKind::BytesEqAvx512),
@@ -13051,7 +13051,7 @@ fn kv_slot_commit(buf.u8 %state, %delta: i64) -> i64 {
             PINNED_STORE_WORLD_SEMANTICS_BLAKE3,
             blake3::hash(b"r27_p1_b:d1:stmt").to_hex().as_str(),
         );
-        let depth1_callee_info = noble_pcc::pcc_store_world::VerifiedStoreWorldCalleeInfo {
+        let depth1_callee_info = crate::pcc_store_world::VerifiedStoreWorldCalleeInfo {
             callee_idx: 0,
             name: d1_rec.canonical_name.clone(),
             builtin_kind: None,
@@ -13105,7 +13105,7 @@ fn kv_batch_apply(buf.u8 %state, %delta: i64) -> i64 {{
             blake3::hash(b"r27_p1_b:d2:stmt").to_hex().as_str(),
         );
 
-        let middle_callee_info = noble_pcc::pcc_store_world::VerifiedStoreWorldCalleeInfo {
+        let middle_callee_info = crate::pcc_store_world::VerifiedStoreWorldCalleeInfo {
             callee_idx: 0,
             name: d2_rec.canonical_name.clone(),
             builtin_kind: None,
@@ -14029,7 +14029,7 @@ fn kv_batch_outer(buf.u8 %state, %delta: i64) -> i64 {{
             verified_linked_text_hex: bytes_to_hex(&sw_outer_bytes),
             vaddr_start: base,
             vaddr_end: base + 906,
-            callees: vec![noble_pcc::pcc_store_world::VerifiedStoreWorldCalleeInfo {
+            callees: vec![crate::pcc_store_world::VerifiedStoreWorldCalleeInfo {
                 callee_idx: 0,
                 name: "kv_batch_apply".to_string(),
                 builtin_kind: None,
@@ -18840,7 +18840,7 @@ fn r37_rep_nested(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
     pub(crate) fn recompute_v2_release_receipt_blake3_for_test(
         val: &mut serde_json::Value,
     ) -> String {
-        use noble_pcc::release::receipt::RELEASE_RECEIPT_DIGEST_DOMAIN;
+        use crate::release::receipt::RELEASE_RECEIPT_DIGEST_DOMAIN;
 
         let obj = val.as_object().expect("release_receipt JSON object");
         let s = |k: &str| obj.get(k).and_then(|v| v.as_str()).expect(k);
@@ -18902,7 +18902,7 @@ fn r37_rep_nested(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
         export_blake3: &str,
         axioms: &[String],
     ) -> (serde_json::Value, String) {
-        use noble_pcc::release::receipt::RELEASE_RECEIPT_SCHEMA;
+        use crate::release::receipt::RELEASE_RECEIPT_SCHEMA;
 
         let policy = ReleasePolicy::pinned_435();
         let source_closure_hex = approved_closure.pinned_source_closure_blake3();

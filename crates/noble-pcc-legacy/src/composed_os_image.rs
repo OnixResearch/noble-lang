@@ -12,7 +12,7 @@
 //!   sealed witnesses on ONE immutable `LoaderImage<StaticPvh>` & generation.
 //! - Exhaustive struct destructuring with ZERO `..` wildcards.
 
-use noble_pcc::loader_image::{
+use crate::r5_loader_admission::{StaticPvhAdmissionExt as _, 
     AdmittedEntry, CandidatePinPolicy, LoaderImage, LoaderImageError, ProfileEntry, StaticPvh,
     VerifiedDossierApproval, VerifiedR5BootAudit, E_LOADER_IMAGE_MISMATCH,
     E_PROFILE_BEHAVIORAL_ONLY_UNSUPPORTED, E_PROFILE_BOOT_POLICY_MISMATCH,
@@ -22,7 +22,7 @@ use noble_pcc::loader_image::{
     PINNED_STEP2_COMPOSED_AUTH_NVME_APPROVAL_BLAKE3,
     PINNED_STEP2_COMPOSED_AUTH_NVME_DOSSIER_BLAKE3,
 };
-use noble_pcc::release::check::{
+use crate::release::check::{
     decode_hex_32, ReleaseEvidence, Subject, COMPOSED_NVME_AUTH_PARAMETRIC_THEOREM,
     COMPOSED_NVME_PARAMETRIC_CHILD3_MAX_CODE_BYTES,
     COMPOSED_NVME_PARAMETRIC_CHILD3_MAX_STACK_BYTES, COMPOSED_NVME_PARAMETRIC_CHILD3_OFFSET,
@@ -30,8 +30,8 @@ use noble_pcc::release::check::{
     COMPOSED_NVME_PARAMETRIC_ROOT_CALLER_OVERHEAD_STACK_BYTES,
     COMPOSED_NVME_PARAMETRIC_ROOT_MAX_STACK_BYTES,
 };
-use noble_pcc::release::custody::{ApprovedSourceClosure, RELEASE_TRUST_MODEL};
-use noble_pcc::release::receipt::ReleaseReceipt;
+use crate::release::custody::{ApprovedSourceClosure, RELEASE_TRUST_MODEL};
+use crate::release::receipt::ReleaseReceipt;
 
 use crate::bridge_audit::{ComposedNvmeBridgeReceipt, RatchetVerdict};
 use crate::linkset::CertifiedRootGraph;

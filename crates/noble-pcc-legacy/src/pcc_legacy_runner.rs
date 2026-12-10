@@ -24,7 +24,7 @@ use noble_pcc::pcc_elf::{
     create_unique_private_sandbox_root, current_effective_uid, normalize_hash_64_hex,
     resolve_and_verify_independent_kernel_tools, set_mode_checked, LeanTrustOptions, PccElfError,
 };
-use noble_pcc::pcc_linked::VerifiedOleanBytes;
+use crate::pcc_linked_core::VerifiedOleanBytes;
 
 /// Legacy `.olean` bytes + BLAKE3 wrapper for pre-ReleaseChecker diagnostic cache paths.
 #[derive(Clone, Debug, PartialEq, Eq)]
