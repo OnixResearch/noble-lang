@@ -1,5 +1,9 @@
 [workspace]
 
+[workspace.metadata.octet]
+default_scope = ["-p", "noble-iroh-store"]
+cargo_check_args = ["--lib"]
+
 [package]
 name = "noble-iroh-store"
 version = "0.1.0"

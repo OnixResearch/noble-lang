@@ -1,7 +1,7 @@
-# `noble-iroh-store` — Zero-Trust Distributed Code/Proof Store over Iroh QUIC
+# `noble-iroh-store` — Zero-Trust Distributed World Store Daemon over Iroh QUIC
 
-> **Trust Boundary Disclosure:** `noble-iroh-store` (including `iroh`, `tokio`, QUIC transport, and distributed doc indexing) is **100% OUTSIDE** Noble's Trusted Computing Base (`crates/noble-pcc`, `crates/noble-pcc-core`, `crates/noble-witness-check`, `crates/noble-ssa`, and `verification/`).
-> A malicious peer, relay, DHT node, or index author can **never** cause a local node to admit or hot-swap unverified or tampered machine code.
+> **Trust Boundary Disclosure:** `noble-iroh-store` (including `iroh`, `tokio`, QUIC transport, gossip mesh, on-disk blob/doc persistence, and distributed doc indexing) is **100% OUTSIDE** Noble's Trusted Computing Base (`crates/noble-pcc`, `crates/noble-pcc-core`, `crates/noble-witness-check`, `crates/noble-ssa`, and `verification/`).
+> A malicious peer, relay, gossip neighbor, DHT node, or index author can **never** cause a local node to admit, hot-swap, or re-gossip unverified or tampered machine code.
 
 ## Architecture (Hexagonal / FCIS)
 
@@ -15,17 +15,23 @@
   - Explicit hexagonal ports (`BlobStorePort`, `DocIndexPort`, `DiscoveryPort`, `AdmissionVerifierPort`, `SlotTablePort`) and deterministic `WorldStoreSyncEngine`:
     - Demand-filtered pull (fetches only `impl/<abi_id>/*` for locally subscribed `AbiId`s).
     - Hot-swaps an executable slot **only** when `AdmissionVerifierPort` returns a live-replayed `Verified` receipt bound to the exact `(abi_id, artifact_blake3, bundle_blake3)` **and** the new implementation strictly improves the proven `(step_bound, stack_bytes)` rank.
-- **Real Iroh QUIC Transport (`src/iroh_transport.rs`)**:
-  - Uses `iroh` 1.5.0 (`iroh::Endpoint` with ALPN `noble-world-store/v1` over TLS 1.3 QUIC bi-directional streams).
-  - Enforces bounded frame reads and BLAKE3 content verification on every fetched blob.
-- **Subprocess Verifier Adapter (`src/witness_adapter.rs`)**:
-  - Bridges `AdmissionVerifierPort` across an explicit OS process boundary to `noble-witness-check verify-option-b-export --live-replay`.
-  - Fails closed on non-zero exit status, `format_validated_unreplayed`, `admitted: false`, `independent_kernel_verified: false`, duplicate JSON keys, or `artifact_blake3` mismatch.
+- **Persistent Crash-Safe On-Disk Store (`src/disk_store.rs`)**:
+  - Unified `--data-dir <DIR>` layout (`blobs/`, `docs/`, `slots/`, `peers.json`, `node.key`) reusing `src/fs_slot.rs`'s hardened `O_NOFOLLOW` + `create_new(true)` + parent-traversal/symlink rejection + temp-fsync-rename durability primitives.
+  - Persistent `0o600` `node.key` yields a deterministic `iroh::EndpointId` across daemon restarts.
+  - Hard capacity bounds (`MAX_DISK_BLOBS`, `MAX_DISK_DOC_ENTRIES`, `MAX_PERSISTED_PEERS`, `MAX_GOSSIP_INV_ENTRIES`).
+  - Pinned-slot garbage collector (`gc_unreferenced_blobs`) retains every blob referenced by any active `VerifiedImplSlot`, recovered committed slot, or live `DocIndexEntry`, deletes unreferenced orphan blobs and stale `.tmp.*` files, and emits exact `{ retained_blobs, deleted_blobs, stale_tmps_deleted, reclaimed_bytes }`.
+- **Real Iroh QUIC Transport (`src/iroh_transport.rs`) & Multi-Hop Gossip Mesh (`src/gossip_mesh.rs`)**:
+  - Single persistent `iroh` 1.5.0 `Endpoint` serving both `noble-world-store/v1` (backward-compatible `ListImpls` / `FetchBlob`) and `noble-world-gossip/v1` (`GossipHello`, `GossipAnnounce`, `GossipPeerList`).
+  - Bounded seen/quarantine sets with loop prevention and decremented `hop_ttl` (capped at `MAX_GOSSIP_HOPS = 4`).
+  - **Zero-trust quarantine:** Every announced bundle is fetched over QUIC, BLAKE3-verified, cost-claim checked, and verified across `AdmissionVerifierPort` before being stored, committed to `AtomicFsSlotTable`, or forwarded to peers; tampered, unverifiable, or forged-cost bundles are quarantined and never re-gossiped.
+- **Subprocess Verifier Adapters (`src/witness_adapter.rs`)**:
+  - `SubprocessWitnessVerifier`: invokes `noble-witness-check verify-option-b-export --live-replay`.
+  - `SubprocessPackageSoVerifier`: invokes `noble-witness-check verify-package-so --require-replayed` across the OS process boundary, requiring `status == "verified_live_replayed"`, `admitted == true`, `verified == true`, `live_replayed == true`, `independent_kernel_verified == true`, `unverified_text_bytes == 0`, `wx_clean == true`, `so_blake3 == bundle.artifact_blake3`, and 100% bound multi-symbol receipts (`exported_symbol_count > 0 && exported_symbol_count == verified_symbol_count`).
 
 ## CLI Subcommands
 
 ```bash
-# Build a self-consistent (unverified) ImplBundle JSON from artifact + NDJSON witness
+# Build a self-consistent (unverified) ImplBundle JSON from artifact + witness
 noble-iroh-store publish \
   --spec-id <64-hex> --contract-id <64-hex> --abi-id <64-hex> \
   --isa x86_64_avx512 --step-bound 80 --stack-bytes 64 \
@@ -34,7 +40,19 @@ noble-iroh-store publish \
 # Inspect a bundle locally (reports self_consistent_unverified; never claims admission)
 noble-iroh-store inspect-slot --bundle bundle.json
 
-# Serve a bundle over real Iroh QUIC
+# Run a persistent multi-hop gossip + world-store daemon (graceful SIGINT/SIGTERM)
+noble-iroh-store daemon \
+  --data-dir ./node-data \
+  --seed-peer '<EndpointAddr JSON>' \
+  --subscribe-abi <64-hex> \
+  --publish-bundle bundle.json \
+  --gossip-interval-ms 1000 \
+  --status-out ./node-data/status.json
+
+# Garbage-collect unreferenced orphan blobs and stale temp files
+noble-iroh-store gc --data-dir ./node-data
+
+# Serve a single bundle over real Iroh QUIC (backward-compatible)
 noble-iroh-store serve --bundle bundle.json --author peer-a
 
 # Sync from a remote Iroh peer and verify across the noble-witness-check boundary
@@ -52,7 +70,8 @@ noble-iroh-store sync \
 ## Verification
 
 ```bash
-CARGO_TARGET_DIR="$PWD/target-iroh" cargo test --offline --manifest-path tools/noble-iroh-store/Cargo.toml
-CARGO_TARGET_DIR="$PWD/target-iroh" cargo clippy --offline --manifest-path tools/noble-iroh-store/Cargo.toml --all-targets -- -D warnings
+cargo test --offline --manifest-path tools/noble-iroh-store/Cargo.toml
+cargo clippy --offline --manifest-path tools/noble-iroh-store/Cargo.toml --all-targets -- -D warnings
+(cd tools/noble-iroh-store && cargo-octet check -- --offline --lib)
 ./scripts/check-tcb-hygiene.sh
 ```

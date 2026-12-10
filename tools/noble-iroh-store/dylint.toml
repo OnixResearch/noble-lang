@@ -1,0 +1,94 @@
+# Noble World Store Octet Tier 1 Safety & Bug-Class Enforcement
+# Aligned with repository root `dylint.toml`.
+
+[octet]
+core_source_scopes = [
+  "src",
+]
+
+disabled_lints = [
+  # Tier 2: style / size / structure lints
+  "function_length",
+  "excessive_file_length",
+  "module_file_count",
+  "nested_conditionals",
+  "compound_condition",
+  "magic_number",
+  "too_many_parameters",
+  "fat_trait",
+  "type_accumulation",
+  "usize_in_public_api",
+  "borrowed_argument_types",
+  "deref_polymorphism",
+  "ambiguous_params",
+  "platform_dependent_cast",
+  "concrete_construction_in_core",
+  "primitive_domain_alias",
+  "raw_domain_value",
+  "newtype_invariant_bypass",
+
+  # Tier 2: naming & import-style lints
+  "acronym_style",
+  "bool_naming",
+  "negated_predicate",
+  "numeric_units",
+  "float_for_currency",
+  "underscore_in_module_filename",
+  "non_trait_imports",
+  "renamed_imports",
+  "path_segment_repetition",
+
+  # Tier 2: performance / assertion / loop-style lints
+  "allocation_in_loop",
+  "clone_then_borrow",
+  "assertion_density",
+  "compound_assertion",
+  "unbounded_loop",
+  "no_recursion",
+  "fragile_exhaustive_enum_match",
+
+  # Tier 2: FCIS / core purity & attribute-contract lints
+  "verified_purity",
+  "global_state_in_core",
+  "impure_call_in_core",
+  "interior_mutability_in_core",
+  "logging_in_core",
+  "missing_const_fn",
+  "mutating_input_in_pure",
+  "nondeterministic_output",
+  "pure_attr_contract",
+  "resource_return_from_core",
+  "spawn_in_core",
+  "zero_alloc_attr_contract",
+]
+
+[octet.lint_levels]
+# Tier 1: Exhaustiveness & bug-class safety lints
+catch_all_on_enum = "deny"
+foreign_enum_catch_all = "deny"
+state_machine_exhaustiveness = "deny"
+sentinel_fallback = "deny"
+ignored_result = "deny"
+drop_must_use = "deny"
+fallible_int_fallback = "deny"
+unbounded_collection_growth = "deny"
+unbounded_channel = "deny"
+explicit_defaults = "deny"
+defaulting_trait_method = "deny"
+no_unwrap = "deny"
+no_panic = "deny"
+no_todo = "deny"
+unjustified_no_todo_allow = "deny"
+unchecked_narrowing = "deny"
+raw_arithmetic_overflow = "deny"
+unchecked_division = "deny"
+unjustified_allow = "deny"
+public_unsafe_api = "deny"
+
+# Tier 1: Concurrency & determinism / ambient-effect safety lints
+ignored_join_handle = "deny"
+multi_lock_ordering = "deny"
+contradictory_time = "deny"
+ambient_clock = "deny"
+ambient_env = "deny"
+ambient_random = "deny"

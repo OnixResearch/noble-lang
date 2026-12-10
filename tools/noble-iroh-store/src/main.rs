@@ -6,17 +6,26 @@
 //! executable slot requires live triple-kernel replay by `noble-witness-check`.
 
 use std::fs;
-use std::path::PathBuf;
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
 use std::process;
+use std::sync::Arc;
 use std::time::Duration;
 
 use noble_iroh_store::core::{
-    AbiId, AuthorId, Blake3Hex32, ContractId, ImplBundle, ImplBundleParams, InMemorySlotTable,
-    IsaTarget, SlotTablePort, SpecId, WorldStoreSyncEngine,
+    AbiId, AdmissionVerifierPort, AuthorId, Blake3Hex32, ContractId, ImplBundle, ImplBundleParams,
+    InMemorySlotTable, IsaTarget, SlotTablePort, SpecId, WorldStoreSyncEngine,
+};
+use noble_iroh_store::disk_store::{
+    gc_unreferenced_blobs, DataDirLayout, DiskBlobStore, DiskDocIndex,
 };
 use noble_iroh_store::fs_slot::{run_watch_sync_bounded, AtomicFsSlotTable};
+use noble_iroh_store::gossip_mesh::{GossipMeshConfig, GossipMeshNode, PeerExchangePolicy};
 use noble_iroh_store::iroh_transport::{IrohPeerNode, IrohRemoteClient};
-use noble_iroh_store::witness_adapter::{SubprocessWitnessVerifier, WitnessCheckConfig};
+use noble_iroh_store::witness_adapter::{
+    PackageSoWitnessConfig, SubprocessPackageSoVerifier, SubprocessWitnessVerifier,
+    WitnessCheckConfig,
+};
 
 fn print_usage() {
     eprintln!(
@@ -28,6 +37,8 @@ fn print_usage() {
            sync         Connect to a remote Iroh QUIC peer, verify via noble-witness-check, and report slot admission\n\
            pull         Pull candidates for --abi-id from --peer over Iroh QUIC, verify via --witness-bin, and atomically hot-swap into --out-dir\n\
            watch-sync   Bounded polling/sync loop over Iroh QUIC hot-swapping strictly improving verified implementations into --out-dir\n\
+           daemon       Long-running persistent multi-hop Iroh QUIC gossip + world-store daemon\n\
+           gc           Garbage-collect unreferenced orphan blobs and stale .tmp files in --data-dir\n\
            inspect-slot Inspect a self-consistent ImplBundle or local slot JSON receipt\n",
         env!("CARGO_PKG_VERSION")
     );
@@ -38,11 +49,11 @@ fn req_flag(args: &[String], flag: &str) -> Result<String, String> {
     while i < args.len() {
         if args[i] == flag {
             return args
-                .get(i + 1)
+                .get(i.saturating_add(1))
                 .cloned()
                 .ok_or_else(|| format!("flag `{flag}` requires a value"));
         }
-        i += 1;
+        i = i.saturating_add(1);
     }
     Err(format!("missing required flag `{flag}`"))
 }
@@ -51,11 +62,29 @@ fn opt_flag(args: &[String], flag: &str) -> Option<String> {
     let mut i = 0usize;
     while i < args.len() {
         if args[i] == flag {
-            return args.get(i + 1).cloned();
+            return args.get(i.saturating_add(1)).cloned();
         }
-        i += 1;
+        i = i.saturating_add(1);
     }
     None
+}
+
+fn all_flags(args: &[String], flag: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut i = 0usize;
+    while i < args.len() {
+        if args[i] == flag {
+            let val = args
+                .get(i.saturating_add(1))
+                .cloned()
+                .ok_or_else(|| format!("flag `{flag}` requires a value"))?;
+            out.push(val);
+            i = i.saturating_add(2);
+        } else {
+            i = i.saturating_add(1);
+        }
+    }
+    Ok(out)
 }
 
 fn parse_isa(s: &str) -> Result<IsaTarget, String> {
@@ -170,7 +199,7 @@ async fn cmd_serve(args: &[String]) -> Result<(), String> {
     println!("{}", serde_json::to_string_pretty(&info).unwrap_or_default());
 
     let accept_handle = node.spawn_accept_loop();
-    let _ = tokio::signal::ctrl_c().await;
+    wait_for_shutdown_signal().await;
     accept_handle.abort();
     node.close().await;
     Ok(())
@@ -256,11 +285,16 @@ fn parse_peer_addr(raw: &str) -> Result<iroh::EndpointAddr, String> {
     }
     let id: iroh::EndpointId = trimmed
         .parse()
-        .map_err(|e| format!("invalid --peer (expected EndpointAddr JSON, JSON file, or EndpointId): {e}"))?;
+        .map_err(|e| {
+            format!("invalid --peer (expected EndpointAddr JSON, JSON file, or EndpointId): {e}")
+        })?;
     Ok(iroh::EndpointAddr::new(id))
 }
 
-fn build_witness_config_from_args(args: &[String], witness_bin_flag: &str) -> Result<WitnessCheckConfig, String> {
+fn build_witness_config_from_args(
+    args: &[String],
+    witness_bin_flag: &str,
+) -> Result<WitnessCheckConfig, String> {
     let witness_bin = PathBuf::from(
         opt_flag(args, witness_bin_flag)
             .or_else(|| opt_flag(args, "--witness-check-bin"))
@@ -275,8 +309,7 @@ fn build_witness_config_from_args(args: &[String], witness_bin_flag: &str) -> Re
     let artifact_def = opt_flag(args, "--artifact-def").unwrap_or_else(|| "artifact".to_string());
     let candidate_ssa_blake3 =
         opt_flag(args, "--candidate-ssa-blake3").unwrap_or_else(|| zero_hex.clone());
-    let expected_prop_merkle =
-        opt_flag(args, "--expected-prop-merkle").unwrap_or(zero_hex);
+    let expected_prop_merkle = opt_flag(args, "--expected-prop-merkle").unwrap_or(zero_hex);
     let lean_bin = opt_flag(args, "--lean-bin").map(PathBuf::from);
     let timeout_ms: u64 = opt_flag(args, "--timeout-ms")
         .unwrap_or_else(|| "60000".to_string())
@@ -298,6 +331,306 @@ fn build_witness_config_from_args(args: &[String], witness_bin_flag: &str) -> Re
         timeout_ms,
         staging_dir,
     })
+}
+
+fn build_daemon_verifier(
+    args: &[String],
+    default_staging: PathBuf,
+) -> Result<Arc<dyn AdmissionVerifierPort + Send + Sync>, String> {
+    let mode = opt_flag(args, "--verify-mode").unwrap_or_else(|| "option-b".to_string());
+    match mode.as_str() {
+        "option-b" => {
+            let mut cfg = build_witness_config_from_args(args, "--witness-bin")?;
+            if opt_flag(args, "--staging-dir").is_none() {
+                cfg.staging_dir = default_staging;
+            }
+            Ok(Arc::new(SubprocessWitnessVerifier::new(cfg)))
+        }
+        "package-so" => {
+            let binary_path = PathBuf::from(
+                opt_flag(args, "--witness-bin")
+                    .or_else(|| opt_flag(args, "--witness-check-bin"))
+                    .unwrap_or_else(|| "noble-witness-check".to_string()),
+            );
+            let manifest_path = PathBuf::from(req_flag(args, "--manifest")?);
+            let lms_pubkey_hex = req_flag(args, "--lms-pubkey-hex")?;
+            let symbol_receipts_path = PathBuf::from(req_flag(args, "--symbol-receipts")?);
+            let symbol_exports_dir = PathBuf::from(req_flag(args, "--symbol-exports-dir")?);
+            let lean_bin = opt_flag(args, "--lean-bin").map(PathBuf::from);
+            let nanoda_bin = opt_flag(args, "--nanoda-bin").map(PathBuf::from);
+            let con_ron_bin = opt_flag(args, "--con-ron-bin").map(PathBuf::from);
+            let leanchecker_paranoid_bin =
+                opt_flag(args, "--leanchecker-paranoid-bin").map(PathBuf::from);
+            let timeout_ms: u64 = opt_flag(args, "--timeout-ms")
+                .unwrap_or_else(|| "60000".to_string())
+                .parse()
+                .map_err(|e| format!("invalid --timeout-ms: {e}"))?;
+            let staging_dir = opt_flag(args, "--staging-dir")
+                .map(PathBuf::from)
+                .unwrap_or(default_staging);
+
+            Ok(Arc::new(SubprocessPackageSoVerifier::new(
+                PackageSoWitnessConfig {
+                    binary_path,
+                    manifest_path,
+                    lms_pubkey_hex,
+                    symbol_receipts_path,
+                    symbol_exports_dir,
+                    lean_bin,
+                    nanoda_bin,
+                    con_ron_bin,
+                    leanchecker_paranoid_bin,
+                    timeout_ms,
+                    staging_dir,
+                },
+            )))
+        }
+        other => Err(format!(
+            "unsupported --verify-mode `{other}` (expected `option-b` or `package-so`)"
+        )),
+    }
+}
+
+fn write_status_file(path: &Path, value: &serde_json::Value) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("create status parent dir `{}`: {e}", parent.display()))?;
+        }
+    }
+    let bytes = serde_json::to_vec_pretty(value)
+        .map_err(|e| format!("serialize daemon status: {e}"))?;
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "status.json".to_string());
+    let tmp = path.with_file_name(format!(".{file_name}.tmp.{}", process::id()));
+    fs::write(&tmp, &bytes).map_err(|e| format!("write status tmp `{}`: {e}", tmp.display()))?;
+    fs::rename(&tmp, path)
+        .map_err(|e| format!("rename status `{}` -> `{}`: {e}", tmp.display(), path.display()))?;
+    Ok(())
+}
+
+#[cfg(unix)]
+struct ShutdownListener {
+    sigterm: Option<tokio::signal::unix::Signal>,
+}
+
+#[cfg(unix)]
+impl ShutdownListener {
+    fn install() -> Self {
+        let sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        Self { sigterm }
+    }
+
+    async fn wait(mut self) {
+        match self.sigterm.as_mut() {
+            Some(sig) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = sig.recv() => {}
+                }
+            }
+            None => match tokio::signal::ctrl_c().await {
+                Ok(()) | Err(_) => {}
+            },
+        }
+    }
+}
+
+#[cfg(not(unix))]
+struct ShutdownListener;
+
+#[cfg(not(unix))]
+impl ShutdownListener {
+    fn install() -> Self {
+        Self
+    }
+
+    async fn wait(self) {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+async fn wait_for_shutdown_signal() {
+    ShutdownListener::install().wait().await;
+}
+
+async fn cmd_daemon(args: &[String]) -> Result<(), String> {
+    let data_dir = PathBuf::from(req_flag(args, "--data-dir")?);
+    let seed_peer_strs = all_flags(args, "--seed-peer")?;
+    let mut seed_peers = Vec::with_capacity(seed_peer_strs.len());
+    for raw in seed_peer_strs {
+        seed_peers.push(parse_peer_addr(&raw)?);
+    }
+
+    let abi_strs = all_flags(args, "--subscribe-abi")?;
+    let mut subscribed_abis = Vec::with_capacity(abi_strs.len());
+    for hex in abi_strs {
+        subscribed_abis.push(AbiId::parse_hex(&hex).map_err(|e| e.to_string())?);
+    }
+
+    let publish_bundle_paths = all_flags(args, "--publish-bundle")?;
+    let author_str = opt_flag(args, "--author").unwrap_or_else(|| "local-daemon".to_string());
+    let author = AuthorId::parse(&author_str).map_err(|e| e.to_string())?;
+
+    let gossip_interval_ms: u64 = opt_flag(args, "--gossip-interval-ms")
+        .unwrap_or_else(|| "1000".to_string())
+        .parse()
+        .map_err(|e| format!("invalid --gossip-interval-ms: {e}"))?;
+    if gossip_interval_ms == 0 {
+        return Err("--gossip-interval-ms must be >= 1".to_string());
+    }
+
+    let status_out = opt_flag(args, "--status-out").map(PathBuf::from);
+    let peer_exchange = match opt_flag(args, "--peer-exchange")
+        .unwrap_or_else(|| "full".to_string())
+        .as_str()
+    {
+        "full" => PeerExchangePolicy::FullMeshDiscovery,
+        "direct" => PeerExchangePolicy::DirectPeersOnly,
+        other => {
+            return Err(format!(
+                "invalid --peer-exchange `{other}` (expected `full` or `direct`)"
+            ));
+        }
+    };
+
+    let verifier = build_daemon_verifier(args, data_dir.join(".staging"))?;
+    let (node, recovery) = GossipMeshNode::open_and_bind(
+        GossipMeshConfig {
+            data_dir: data_dir.clone(),
+            subscribed_abis,
+            seed_peers: seed_peers.clone(),
+            peer_exchange,
+        },
+        verifier,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+
+    // Register SIGTERM/SIGINT handler BEFORE emitting `daemon_ready` so immediate
+    // shutdown signals are caught gracefully without a startup race.
+    let shutdown_listener = ShutdownListener::install();
+
+    let accept_handle = node.spawn_accept_loop();
+
+    for peer in seed_peers {
+        if let Err(err) = node.connect_and_hello(peer).await {
+            eprintln!("warn: initial seed peer hello failed: {err}");
+        }
+    }
+
+    let mut published_bundles = 0usize;
+    for path in &publish_bundle_paths {
+        let raw = fs::read(path).map_err(|e| format!("read bundle `{path}`: {e}"))?;
+        let bundle = ImplBundle::from_wire_bytes(&raw).map_err(|e| e.to_string())?;
+        let _ = node
+            .publish_and_gossip(author.clone(), &bundle)
+            .await
+            .map_err(|e| e.to_string())?;
+        published_bundles = published_bundles.saturating_add(1);
+    }
+
+    let endpoint_addr = node.endpoint_addr();
+    let endpoint_addr_json = serde_json::to_string(&endpoint_addr).map_err(|e| e.to_string())?;
+    let stats = node.stats().map_err(|e| e.to_string())?;
+
+    let ready_json = serde_json::json!({
+        "status": "daemon_ready",
+        "endpoint_id": node.endpoint_id().to_string(),
+        "endpoint_addr": endpoint_addr,
+        "endpoint_addr_json": endpoint_addr_json,
+        "data_dir": node.layout().root_dir().display().to_string(),
+        "recovered_slots": recovery.valid_committed_slots.len(),
+        "published_bundles": published_bundles,
+        "stats": stats
+    });
+    println!(
+        "{}",
+        serde_json::to_string(&ready_json).map_err(|e| e.to_string())?
+    );
+    io::stdout()
+        .flush()
+        .map_err(|e| format!("flush stdout failed: {e}"))?;
+
+    if let Some(ref status_path) = status_out {
+        write_status_file(status_path, &ready_json)?;
+    }
+
+    let mut ticker = tokio::time::interval(Duration::from_millis(gossip_interval_ms));
+    // Skip immediate first tick since we just ran initial hello + publish.
+    ticker.tick().await;
+
+    let shutdown = shutdown_listener.wait();
+    tokio::pin!(shutdown);
+
+    loop {
+        tokio::select! {
+            _ = &mut shutdown => {
+                break;
+            }
+            _ = ticker.tick() => {
+                let round_res = node.gossip_round().await;
+                if let Some(ref status_path) = status_out {
+                    if let Ok(cur_stats) = node.stats() {
+                        let status_val = serde_json::json!({
+                            "status": "daemon_running",
+                            "endpoint_id": node.endpoint_id().to_string(),
+                            "endpoint_addr": node.endpoint_addr(),
+                            "data_dir": node.layout().root_dir().display().to_string(),
+                            "last_round": round_res.ok(),
+                            "stats": cur_stats
+                        });
+                        if let Err(err) = write_status_file(status_path, &status_val) {
+                            eprintln!("warn: failed updating status file: {err}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(ref status_path) = status_out {
+        if let Ok(final_stats) = node.stats() {
+            let final_val = serde_json::json!({
+                "status": "daemon_stopped",
+                "endpoint_id": node.endpoint_id().to_string(),
+                "data_dir": node.layout().root_dir().display().to_string(),
+                "stats": final_stats
+            });
+            if let Err(err) = write_status_file(status_path, &final_val) {
+                eprintln!("warn: failed writing final status file: {err}");
+            }
+        }
+    }
+
+    accept_handle.abort();
+    node.close().await;
+    Ok(())
+}
+
+fn cmd_gc(args: &[String]) -> Result<(), String> {
+    let data_dir = PathBuf::from(req_flag(args, "--data-dir")?);
+    let layout = DataDirLayout::open(data_dir).map_err(|e| e.to_string())?;
+    let blobs = DiskBlobStore::open(layout.blobs_dir().to_path_buf()).map_err(|e| e.to_string())?;
+    let docs = DiskDocIndex::open(layout.docs_dir().to_path_buf()).map_err(|e| e.to_string())?;
+    let slots = AtomicFsSlotTable::new(layout.slots_dir().to_path_buf()).map_err(|e| e.to_string())?;
+
+    let report = gc_unreferenced_blobs(&layout, &blobs, &docs, &slots, &slots.list_slots())
+        .map_err(|e| e.to_string())?;
+
+    let out = serde_json::json!({
+        "status": "gc_complete",
+        "data_dir": layout.root_dir().display().to_string(),
+        "retained_blobs": report.retained_blobs,
+        "deleted_blobs": report.deleted_blobs,
+        "stale_tmps_deleted": report.stale_tmps_deleted,
+        "reclaimed_bytes": report.reclaimed_bytes
+    });
+    println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+    Ok(())
 }
 
 async fn cmd_pull(args: &[String]) -> Result<(), String> {
@@ -424,6 +757,8 @@ async fn main() {
         "sync" => cmd_sync(rest).await,
         "pull" => cmd_pull(rest).await,
         "watch-sync" => cmd_watch_sync(rest).await,
+        "daemon" => cmd_daemon(rest).await,
+        "gc" => cmd_gc(rest),
         "-h" | "--help" | "help" => {
             print_usage();
             Ok(())

@@ -6,6 +6,8 @@
 //! and doc indexes can never admit or hot-swap unverified code.
 
 pub mod core;
+pub mod disk_store;
 pub mod fs_slot;
+pub mod gossip_mesh;
 pub mod iroh_transport;
 pub mod witness_adapter;

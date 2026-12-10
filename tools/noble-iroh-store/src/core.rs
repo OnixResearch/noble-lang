@@ -375,7 +375,7 @@ pub fn reject_duplicate_json_keys(input: &[u8]) -> Result<(), CoreError> {
 
 fn skip_ws(b: &[u8], pos: &mut usize) {
     while *pos < b.len() && matches!(b[*pos], b' ' | b'\t' | b'\r' | b'\n') {
-        *pos += 1;
+        *pos = pos.saturating_add(1);
     }
 }
 
@@ -391,11 +391,11 @@ fn scan_json_value(b: &[u8], pos: &mut usize, depth: usize) -> Result<(), CoreEr
     }
     match b[*pos] {
         b'{' => {
-            *pos += 1;
+            *pos = pos.saturating_add(1);
             skip_ws(b, pos);
             let mut keys = BTreeSet::new();
             if *pos < b.len() && b[*pos] == b'}' {
-                *pos += 1;
+                *pos = pos.saturating_add(1);
                 return Ok(());
             }
             loop {
@@ -408,16 +408,16 @@ fn scan_json_value(b: &[u8], pos: &mut usize, depth: usize) -> Result<(), CoreEr
                 if *pos >= b.len() || b[*pos] != b':' {
                     return Err(CoreError::MalformedJson("expected `:` after object key".to_string()));
                 }
-                *pos += 1;
-                scan_json_value(b, pos, depth + 1)?;
+                *pos = pos.saturating_add(1);
+                scan_json_value(b, pos, depth.saturating_add(1))?;
                 skip_ws(b, pos);
                 if *pos >= b.len() {
                     return Err(CoreError::MalformedJson("unterminated JSON object".to_string()));
                 }
                 match b[*pos] {
-                    b',' => *pos += 1,
+                    b',' => *pos = pos.saturating_add(1),
                     b'}' => {
-                        *pos += 1;
+                        *pos = pos.saturating_add(1);
                         return Ok(());
                     }
                     _ => {
@@ -429,22 +429,22 @@ fn scan_json_value(b: &[u8], pos: &mut usize, depth: usize) -> Result<(), CoreEr
             }
         }
         b'[' => {
-            *pos += 1;
+            *pos = pos.saturating_add(1);
             skip_ws(b, pos);
             if *pos < b.len() && b[*pos] == b']' {
-                *pos += 1;
+                *pos = pos.saturating_add(1);
                 return Ok(());
             }
             loop {
-                scan_json_value(b, pos, depth + 1)?;
+                scan_json_value(b, pos, depth.saturating_add(1))?;
                 skip_ws(b, pos);
                 if *pos >= b.len() {
                     return Err(CoreError::MalformedJson("unterminated JSON array".to_string()));
                 }
                 match b[*pos] {
-                    b',' => *pos += 1,
+                    b',' => *pos = pos.saturating_add(1),
                     b']' => {
-                        *pos += 1;
+                        *pos = pos.saturating_add(1);
                         return Ok(());
                     }
                     _ => {
@@ -471,10 +471,11 @@ fn scan_json_value(b: &[u8], pos: &mut usize, depth: usize) -> Result<(), CoreEr
 }
 
 fn expect_lit(b: &[u8], pos: &mut usize, lit: &[u8]) -> Result<(), CoreError> {
-    if b.len().saturating_sub(*pos) < lit.len() || &b[*pos..*pos + lit.len()] != lit {
+    let end = pos.saturating_add(lit.len());
+    if b.len().saturating_sub(*pos) < lit.len() || &b[*pos..end] != lit {
         return Err(CoreError::MalformedJson("invalid JSON literal".to_string()));
     }
-    *pos += lit.len();
+    *pos = end;
     Ok(())
 }
 
@@ -483,25 +484,25 @@ fn scan_json_string(b: &[u8], pos: &mut usize) -> Result<String, CoreError> {
         return Err(CoreError::MalformedJson("expected JSON string".to_string()));
     }
     let start = *pos;
-    *pos += 1;
+    *pos = pos.saturating_add(1);
     while *pos < b.len() {
         let ch = b[*pos];
         if ch == b'\\' {
-            *pos += 1;
+            *pos = pos.saturating_add(1);
             if *pos >= b.len() {
                 return Err(CoreError::MalformedJson("unterminated escape".to_string()));
             }
             if b[*pos] == b'u' {
-                *pos += 1;
+                *pos = pos.saturating_add(1);
                 if b.len().saturating_sub(*pos) < 4 {
                     return Err(CoreError::MalformedJson("short \\u escape".to_string()));
                 }
-                *pos += 4;
+                *pos = pos.saturating_add(4);
             } else {
-                *pos += 1;
+                *pos = pos.saturating_add(1);
             }
         } else if ch == b'"' {
-            *pos += 1;
+            *pos = pos.saturating_add(1);
             let raw = &b[start..*pos];
             let parsed: String = serde_json::from_slice(raw)
                 .map_err(|e| CoreError::MalformedJson(format!("invalid JSON string: {e}")))?;
@@ -511,7 +512,7 @@ fn scan_json_string(b: &[u8], pos: &mut usize) -> Result<String, CoreError> {
                 "unescaped control character in JSON string".to_string(),
             ));
         } else {
-            *pos += 1;
+            *pos = pos.saturating_add(1);
         }
     }
     Err(CoreError::MalformedJson("unterminated JSON string".to_string()))
@@ -520,7 +521,7 @@ fn scan_json_string(b: &[u8], pos: &mut usize) -> Result<String, CoreError> {
 fn scan_json_number(b: &[u8], pos: &mut usize) -> Result<(), CoreError> {
     let start = *pos;
     if b[*pos] == b'-' {
-        *pos += 1;
+        *pos = pos.saturating_add(1);
     }
     while *pos < b.len()
         && matches!(
@@ -528,7 +529,7 @@ fn scan_json_number(b: &[u8], pos: &mut usize) -> Result<(), CoreError> {
             b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-'
         )
     {
-        *pos += 1;
+        *pos = pos.saturating_add(1);
     }
     if *pos == start {
         return Err(CoreError::MalformedJson("empty JSON number".to_string()));
@@ -1311,6 +1312,10 @@ impl WorldStoreSyncEngine {
         V: AdmissionVerifierPort,
         S: SlotTablePort,
     {
+        let max_outcomes = self
+            .subscribed_abis
+            .len()
+            .saturating_mul(MAX_DOCS_PER_ABI.saturating_add(1));
         let mut outcomes = Vec::new();
         let mut seen_authors = BTreeSet::new();
         let mut candidates_seen = 0usize;
@@ -1320,34 +1325,38 @@ impl WorldStoreSyncEngine {
 
         for abi_id in &self.subscribed_abis {
             // Request up to MAX_DOCS_PER_ABI + 1 so we detect and record overflow explicitly.
-            let entries = index.list_impls_for_abi(abi_id, MAX_DOCS_PER_ABI + 1)?;
+            let entries = index.list_impls_for_abi(abi_id, MAX_DOCS_PER_ABI.saturating_add(1))?;
             for (idx, entry) in entries.into_iter().enumerate() {
-                candidates_seen += 1;
+                candidates_seen = candidates_seen.saturating_add(1);
                 let key_str = entry.key.to_key_string();
                 let author_str = entry.author.as_str().to_string();
 
                 if idx >= MAX_DOCS_PER_ABI {
-                    rejected += 1;
-                    outcomes.push(CandidateOutcome::Rejected {
-                        key: key_str,
-                        author: author_str,
-                        reason: SyncRejectionReason::DocLimitExceeded {
-                            max_docs: MAX_DOCS_PER_ABI,
-                        },
-                    });
+                    rejected = rejected.saturating_add(1);
+                    if outcomes.len() < max_outcomes {
+                        outcomes.push(CandidateOutcome::Rejected {
+                            key: key_str,
+                            author: author_str,
+                            reason: SyncRejectionReason::DocLimitExceeded {
+                                max_docs: MAX_DOCS_PER_ABI,
+                            },
+                        });
+                    }
                     continue;
                 }
 
                 if !seen_authors.contains(&entry.author) {
                     if seen_authors.len() >= MAX_AUTHORS_PER_SYNC {
-                        rejected += 1;
-                        outcomes.push(CandidateOutcome::Rejected {
-                            key: key_str,
-                            author: author_str,
-                            reason: SyncRejectionReason::AuthorLimitExceeded {
-                                max_authors: MAX_AUTHORS_PER_SYNC,
-                            },
-                        });
+                        rejected = rejected.saturating_add(1);
+                        if outcomes.len() < max_outcomes {
+                            outcomes.push(CandidateOutcome::Rejected {
+                                key: key_str,
+                                author: author_str,
+                                reason: SyncRejectionReason::AuthorLimitExceeded {
+                                    max_authors: MAX_AUTHORS_PER_SYNC,
+                                },
+                            });
+                        }
                         continue;
                     }
                     seen_authors.insert(entry.author.clone());
@@ -1357,18 +1366,26 @@ impl WorldStoreSyncEngine {
                     Ok(swap_outcome) => {
                         match &swap_outcome {
                             SwapOutcome::InstalledInitial { .. }
-                            | SwapOutcome::HotSwapped { .. } => installed_or_swapped += 1,
-                            SwapOutcome::RetainedCurrent { .. } => retained_current += 1,
+                            | SwapOutcome::HotSwapped { .. } => {
+                                installed_or_swapped = installed_or_swapped.saturating_add(1);
+                            }
+                            SwapOutcome::RetainedCurrent { .. } => {
+                                retained_current = retained_current.saturating_add(1);
+                            }
                         }
-                        outcomes.push(CandidateOutcome::Admitted(swap_outcome));
+                        if outcomes.len() < max_outcomes {
+                            outcomes.push(CandidateOutcome::Admitted(swap_outcome));
+                        }
                     }
                     Err(reason) => {
-                        rejected += 1;
-                        outcomes.push(CandidateOutcome::Rejected {
-                            key: key_str,
-                            author: author_str,
-                            reason,
-                        });
+                        rejected = rejected.saturating_add(1);
+                        if outcomes.len() < max_outcomes {
+                            outcomes.push(CandidateOutcome::Rejected {
+                                key: key_str,
+                                author: author_str,
+                                reason,
+                            });
+                        }
                     }
                 }
             }
@@ -1382,6 +1399,52 @@ impl WorldStoreSyncEngine {
             rejected,
             outcomes,
         })
+    }
+
+    /// Verify a single self-consistent `ImplBundle` through `AdmissionVerifierPort`
+    /// and atomically install or hot-swap it into `slots` if its `AbiId` is subscribed.
+    ///
+    /// Enforces identical private-constructor `VerifiedImplSlot::admit` binding as `sync_once`.
+    pub fn verify_and_admit_bundle<V, S>(
+        &self,
+        bundle: ImplBundle,
+        verifier: &V,
+        slots: &mut S,
+    ) -> Result<SwapOutcome, SyncRejectionReason>
+    where
+        V: AdmissionVerifierPort + ?Sized,
+        S: SlotTablePort,
+    {
+        if !self.subscribed_abis.contains(bundle.abi_id()) {
+            return Err(SyncRejectionReason::BundleAbiMismatch);
+        }
+        let receipt = match verifier.verify_bundle(&bundle) {
+            AdmissionVerdict::Verified(r) => r,
+            AdmissionVerdict::Rejected { code, reason } => {
+                return Err(SyncRejectionReason::VerifierRejected { code, reason });
+            }
+        };
+        self.admit_verified_receipt(bundle, receipt, slots)
+    }
+
+    /// Atomically install or hot-swap a bundle using an already-minted live-replayed
+    /// `AdmissionReceipt` if its `AbiId` is subscribed.
+    pub fn admit_verified_receipt<S>(
+        &self,
+        bundle: ImplBundle,
+        receipt: AdmissionReceipt,
+        slots: &mut S,
+    ) -> Result<SwapOutcome, SyncRejectionReason>
+    where
+        S: SlotTablePort,
+    {
+        if !self.subscribed_abis.contains(bundle.abi_id()) {
+            return Err(SyncRejectionReason::BundleAbiMismatch);
+        }
+        let verified_slot = VerifiedImplSlot::admit(bundle, receipt, None)?;
+        slots
+            .install_or_swap(verified_slot)
+            .map_err(|e| SyncRejectionReason::SlotPersistenceFailed(e.to_string()))
     }
 
     fn process_candidate<B, V, S>(

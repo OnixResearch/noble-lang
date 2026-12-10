@@ -1,0 +1,707 @@
+#![forbid(unsafe_code)]
+//! Live Integration Tests for Wave 15 Distributed World Store Daemon:
+//! 1. Live 3-Node Multi-Hop Iroh QUIC Gossip (`A <-> B <-> C`, A & C never share addresses)
+//! 2. Byzantine Gossip Quarantine (tampered/forged-cost floods rejected & never re-gossiped)
+//! 3. Daemon Crash/Restart Persistence (deterministic EndpointId, slots, docs, peers) & Pinned-Slot GC
+//! 4. Native `verify-package-so --require-replayed` Subprocess Adapter (positive + all fail-closed controls)
+//! 5. CLI `daemon` + `gc` subcommand live subprocess smoke test.
+
+use std::fs;
+use std::io::{BufRead as _, BufReader};
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+use noble_iroh_store::core::{
+    AbiId, AdmissionReceipt, AdmissionVerdict, AdmissionVerifierPort, AuthorId, Blake3Hex32,
+    BlobStorePort, BundleHash, ContractId, DocIndexPort, ImplBundle, ImplBundleParams, IsaTarget,
+    SlotTablePort, SpecId, WorldStoreSyncEngine,
+};
+use noble_iroh_store::disk_store::{DataDirLayout, DiskBlobStore, DiskDocIndex};
+use noble_iroh_store::fs_slot::AtomicFsSlotTable;
+use noble_iroh_store::gossip_mesh::{
+    send_gossip_message, GossipMeshConfig, GossipMeshNode, GossipWireMessage, PeerExchangePolicy,
+    MAX_GOSSIP_HOPS,
+};
+use noble_iroh_store::witness_adapter::{PackageSoWitnessConfig, SubprocessPackageSoVerifier};
+
+static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn temp_dir(label: &str) -> PathBuf {
+    let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "noble-iroh-daemon-test-{label}-{}-{seq}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create test temp dir");
+    dir
+}
+
+struct StrictTagVerifier;
+
+impl AdmissionVerifierPort for StrictTagVerifier {
+    fn verify_bundle(&self, bundle: &ImplBundle) -> AdmissionVerdict {
+        if bundle.witness_payload() == "LIVE_TRIPLE_KERNEL_REPLAY_OK" {
+            AdmissionVerdict::Verified(AdmissionReceipt::from_live_verified_verdict(
+                bundle.abi_id().clone(),
+                bundle.artifact_blake3().clone(),
+                bundle.bundle_blake3().clone(),
+                bundle.claimed_step_bound(),
+                bundle.claimed_stack_bytes(),
+                "triple-kernel-replay-verified".to_string(),
+            ))
+        } else {
+            AdmissionVerdict::Rejected {
+                code: "E_WITNESS_UNVERIFIED".to_string(),
+                reason: "witness failed independent kernel replay".to_string(),
+            }
+        }
+    }
+}
+
+fn make_bundle(abi_id: &AbiId, step_bound: u64, stack_bytes: u64, artifact: &[u8], witness: &str) -> ImplBundle {
+    ImplBundle::build(ImplBundleParams {
+        spec_id: SpecId::from_digest(Blake3Hex32::of_bytes(b"wave15-spec")),
+        contract_id: ContractId::from_digest(Blake3Hex32::of_bytes(b"wave15-contract")),
+        abi_id: abi_id.clone(),
+        isa_required: IsaTarget::X86_64Avx512,
+        claimed_step_bound: step_bound,
+        claimed_stack_bytes: stack_bytes,
+        artifact_bytes: artifact.to_vec(),
+        witness_payload: witness.to_string(),
+    })
+    .expect("build valid bundle")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_three_node_multihop_iroh_quic_gossip_propagates_and_hotswaps() {
+    let work = temp_dir("multihop-3node");
+    let abi_id = AbiId::from_digest(Blake3Hex32::of_bytes(b"abi-multihop-chacha20"));
+    let verifier: Arc<dyn AdmissionVerifierPort + Send + Sync> = Arc::new(StrictTagVerifier);
+
+    // Node B (transit relay in the middle): subscribed to abi_id, strict DirectPeersOnly.
+    let (node_b, _) = GossipMeshNode::open_and_bind(
+        GossipMeshConfig {
+            data_dir: work.join("node-b"),
+            subscribed_abis: vec![abi_id.clone()],
+            seed_peers: Vec::new(),
+            peer_exchange: PeerExchangePolicy::DirectPeersOnly,
+        },
+        Arc::clone(&verifier),
+    )
+    .await
+    .expect("bind node B");
+    let b_handle = node_b.spawn_accept_loop();
+
+    // Node A (publisher): ONLY knows B.
+    let (node_a, _) = GossipMeshNode::open_and_bind(
+        GossipMeshConfig {
+            data_dir: work.join("node-a"),
+            subscribed_abis: vec![abi_id.clone()],
+            seed_peers: vec![node_b.endpoint_addr()],
+            peer_exchange: PeerExchangePolicy::DirectPeersOnly,
+        },
+        Arc::clone(&verifier),
+    )
+    .await
+    .expect("bind node A");
+    let a_handle = node_a.spawn_accept_loop();
+
+    // Node C (downstream consumer): ONLY knows B (NEVER shares addresses with A!).
+    let (node_c, _) = GossipMeshNode::open_and_bind(
+        GossipMeshConfig {
+            data_dir: work.join("node-c"),
+            subscribed_abis: vec![abi_id.clone()],
+            seed_peers: vec![node_b.endpoint_addr()],
+            peer_exchange: PeerExchangePolicy::DirectPeersOnly,
+        },
+        Arc::clone(&verifier),
+    )
+    .await
+    .expect("bind node C");
+    let c_handle = node_c.spawn_accept_loop();
+
+    // Establish A <-> B and C <-> B edges only.
+    node_a
+        .connect_and_hello(node_b.endpoint_addr())
+        .await
+        .expect("A hello B");
+    node_c
+        .connect_and_hello(node_b.endpoint_addr())
+        .await
+        .expect("C hello B");
+
+    // Prove A and C NEVER share addresses!
+    assert!(!node_a
+        .known_peers()
+        .unwrap()
+        .iter()
+        .any(|p| p.id == node_c.endpoint_id()));
+    assert!(!node_c
+        .known_peers()
+        .unwrap()
+        .iter()
+        .any(|p| p.id == node_a.endpoint_id()));
+    assert_eq!(node_b.known_peers().unwrap().len(), 2);
+
+    // A publishes verified v1 (step_bound=120, stack=64) -> A -> B -> C over real Iroh QUIC!
+    let v1 = make_bundle(&abi_id, 120, 64, b"\x55\x48\x89\xe5\x5d\xc3", "LIVE_TRIPLE_KERNEL_REPLAY_OK");
+    node_a
+        .publish_and_gossip(AuthorId::parse("node-a").unwrap(), &v1)
+        .await
+        .expect("A publish v1");
+
+    // Both B and C must have verified and atomically committed v1!
+    let b_slot_v1 = node_b.current_slot(&abi_id).unwrap().expect("B admitted v1");
+    assert_eq!(b_slot_v1.artifact_blake3(), v1.artifact_blake3());
+    assert_eq!(b_slot_v1.rank().proven_step_bound(), 120);
+
+    let c_slot_v1 = node_c.current_slot(&abi_id).unwrap().expect("C admitted v1 via B");
+    assert_eq!(c_slot_v1.artifact_blake3(), v1.artifact_blake3());
+    assert_eq!(c_slot_v1.rank().proven_step_bound(), 120);
+    assert!(node_b.stats().unwrap().announces_forwarded >= 1);
+
+    // Verify C's on-disk AtomicFsSlotTable receipt & content-addressed artifact!
+    let c_rec = node_c.recover_slots().unwrap();
+    assert_eq!(c_rec.valid_committed_slots.len(), 1);
+    assert_eq!(
+        c_rec.valid_committed_slots[0].artifact_blake3,
+        *v1.artifact_blake3()
+    );
+
+    // A publishes faster verified v2 (step_bound=40, stack=32) -> propagates A -> B -> C and hot-swaps!
+    let v2 = make_bundle(&abi_id, 40, 32, b"\x31\xc0\xc3", "LIVE_TRIPLE_KERNEL_REPLAY_OK");
+    node_a
+        .publish_and_gossip(AuthorId::parse("node-a").unwrap(), &v2)
+        .await
+        .expect("A publish v2");
+
+    let c_slot_v2 = node_c.current_slot(&abi_id).unwrap().expect("C hot-swapped v2");
+    assert_eq!(c_slot_v2.artifact_blake3(), v2.artifact_blake3());
+    assert_eq!(c_slot_v2.rank().proven_step_bound(), 40);
+
+    a_handle.abort();
+    b_handle.abort();
+    c_handle.abort();
+    node_a.close().await;
+    node_b.close().await;
+    node_c.close().await;
+    let _ = fs::remove_dir_all(&work);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn byzantine_gossip_quarantine_blocks_tampered_and_forged_cost_and_allows_honest_upgrade() {
+    let work = temp_dir("byzantine-quarantine");
+    let abi_id = AbiId::from_digest(Blake3Hex32::of_bytes(b"abi-byzantine-poly1305"));
+    let verifier: Arc<dyn AdmissionVerifierPort + Send + Sync> = Arc::new(StrictTagVerifier);
+
+    let (node_b, _) = GossipMeshNode::open_and_bind(
+        GossipMeshConfig {
+            data_dir: work.join("node-b"),
+            subscribed_abis: vec![abi_id.clone()],
+            seed_peers: Vec::new(),
+            peer_exchange: PeerExchangePolicy::DirectPeersOnly,
+        },
+        Arc::clone(&verifier),
+    )
+    .await
+    .expect("bind B");
+    let b_handle = node_b.spawn_accept_loop();
+
+    let (node_a, _) = GossipMeshNode::open_and_bind(
+        GossipMeshConfig {
+            data_dir: work.join("node-a"),
+            subscribed_abis: vec![abi_id.clone()],
+            seed_peers: vec![node_b.endpoint_addr()],
+            peer_exchange: PeerExchangePolicy::DirectPeersOnly,
+        },
+        Arc::clone(&verifier),
+    )
+    .await
+    .expect("bind A");
+    let a_handle = node_a.spawn_accept_loop();
+
+    let (node_c, _) = GossipMeshNode::open_and_bind(
+        GossipMeshConfig {
+            data_dir: work.join("node-c"),
+            subscribed_abis: vec![abi_id.clone()],
+            seed_peers: vec![node_b.endpoint_addr()],
+            peer_exchange: PeerExchangePolicy::DirectPeersOnly,
+        },
+        Arc::clone(&verifier),
+    )
+    .await
+    .expect("bind C");
+    let c_handle = node_c.spawn_accept_loop();
+
+    // Malicious Node M connected to B.
+    let (node_m, _) = GossipMeshNode::open_and_bind(
+        GossipMeshConfig {
+            data_dir: work.join("node-m"),
+            subscribed_abis: Vec::new(),
+            seed_peers: vec![node_b.endpoint_addr()],
+            peer_exchange: PeerExchangePolicy::DirectPeersOnly,
+        },
+        Arc::clone(&verifier),
+    )
+    .await
+    .expect("bind M");
+    let m_handle = node_m.spawn_accept_loop();
+
+    node_a.connect_and_hello(node_b.endpoint_addr()).await.unwrap();
+    node_c.connect_and_hello(node_b.endpoint_addr()).await.unwrap();
+    node_m.connect_and_hello(node_b.endpoint_addr()).await.unwrap();
+
+    // Step 1: Honest v1 (step_bound=200) propagates A -> B -> C.
+    let v1 = make_bundle(&abi_id, 200, 128, b"\x55\x5d\xc3", "LIVE_TRIPLE_KERNEL_REPLAY_OK");
+    let v1_blob_hash = node_a
+        .publish_and_gossip(AuthorId::parse("honest-a").unwrap(), &v1)
+        .await
+        .expect("A publish v1");
+    assert_eq!(
+        node_c.current_slot(&abi_id).unwrap().unwrap().rank().proven_step_bound(),
+        200
+    );
+    let c_received_before_attack = node_c.stats().unwrap().announces_received;
+
+    // Step 2: Malicious M floods unverifiable step_bound=1 bundle into B!
+    let evil_bundle = make_bundle(&abi_id, 1, 8, b"\xcc\xcc\xc3", "FORGED_UNVERIFIED_WITNESS");
+    let evil_wire = evil_bundle.to_wire_bytes().unwrap();
+    let evil_hash = node_m.blobs().put_blob(&evil_wire).unwrap();
+
+    let evil_announce = GossipWireMessage::GossipAnnounce {
+        origin_peer_id: node_m.endpoint_id().to_string(),
+        abi_id: abi_id.to_hex(),
+        artifact_blake3: evil_bundle.artifact_blake3().to_hex(),
+        bundle_hash: evil_hash.to_hex(),
+        step_bound: 1,
+        stack_bytes: 8,
+        hop_ttl: MAX_GOSSIP_HOPS,
+    };
+    let attack1_res = send_gossip_message(node_m.endpoint(), node_b.endpoint_addr(), &evil_announce).await;
+    assert!(attack1_res.is_err(), "B must reject unverifiable bundle fail-closed");
+    assert!(
+        node_b.is_quarantined(&evil_hash, &abi_id).unwrap(),
+        "B must quarantine evil bundle hash"
+    );
+
+    // Step 3: Malicious M sends forged-cost announce (step_bound=1 for real v1 blob whose bound is 200).
+    let forged_cost_announce = GossipWireMessage::GossipAnnounce {
+        origin_peer_id: node_m.endpoint_id().to_string(),
+        abi_id: abi_id.to_hex(),
+        artifact_blake3: v1.artifact_blake3().to_hex(),
+        bundle_hash: v1_blob_hash.to_hex(),
+        step_bound: 1,
+        stack_bytes: 128,
+        hop_ttl: MAX_GOSSIP_HOPS,
+    };
+    let attack2_res =
+        send_gossip_message(node_m.endpoint(), node_b.endpoint_addr(), &forged_cost_announce).await;
+    assert!(attack2_res.is_err(), "B must reject forged-cost gossip announce");
+
+    // Verify B quarantined both and NEVER forwarded either to C!
+    assert!(node_b.stats().unwrap().announces_quarantined >= 2);
+    assert_eq!(
+        node_c.stats().unwrap().announces_received,
+        c_received_before_attack,
+        "B must NEVER re-gossip quarantined or forged-cost announcements to C"
+    );
+    assert!(!node_c.blobs().contains_blob(&evil_hash).unwrap());
+    assert_eq!(
+        node_b.current_slot(&abi_id).unwrap().unwrap().artifact_blake3(),
+        v1.artifact_blake3()
+    );
+    assert_eq!(
+        node_c.current_slot(&abi_id).unwrap().unwrap().artifact_blake3(),
+        v1.artifact_blake3()
+    );
+
+    // Step 4: Honest better bundle v2 (step_bound=50) from A still propagates and upgrades C!
+    let v2 = make_bundle(&abi_id, 50, 32, b"\x31\xc0\xc3", "LIVE_TRIPLE_KERNEL_REPLAY_OK");
+    node_a
+        .publish_and_gossip(AuthorId::parse("honest-a").unwrap(), &v2)
+        .await
+        .expect("A publish v2");
+    assert_eq!(
+        node_b.current_slot(&abi_id).unwrap().unwrap().rank().proven_step_bound(),
+        50
+    );
+    assert_eq!(
+        node_c.current_slot(&abi_id).unwrap().unwrap().rank().proven_step_bound(),
+        50
+    );
+
+    a_handle.abort();
+    b_handle.abort();
+    c_handle.abort();
+    m_handle.abort();
+    node_a.close().await;
+    node_b.close().await;
+    node_c.close().await;
+    node_m.close().await;
+    let _ = fs::remove_dir_all(&work);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn daemon_crash_restart_persistence_restores_identity_slots_peers_and_gcs_only_orphans() {
+    let work = temp_dir("restart-gc");
+    let data_dir = work.join("persistent-node");
+    let abi_id = AbiId::from_digest(Blake3Hex32::of_bytes(b"abi-persist-sha256"));
+    let verifier: Arc<dyn AdmissionVerifierPort + Send + Sync> = Arc::new(StrictTagVerifier);
+
+    // Create a second peer just to get a valid EndpointAddr to persist in peers.json.
+    let (peer_x, _) = GossipMeshNode::open_and_bind(
+        GossipMeshConfig {
+            data_dir: work.join("peer-x"),
+            subscribed_abis: Vec::new(),
+            seed_peers: Vec::new(),
+            peer_exchange: PeerExchangePolicy::DirectPeersOnly,
+        },
+        Arc::clone(&verifier),
+    )
+    .await
+    .expect("bind peer X");
+    let peer_x_handle = peer_x.spawn_accept_loop();
+    let peer_x_addr = peer_x.endpoint_addr();
+
+    // First daemon lifetime: publish & verify active bundle, plant orphan blob + stale tmps.
+    let (node1, rec1) = GossipMeshNode::open_and_bind(
+        GossipMeshConfig {
+            data_dir: data_dir.clone(),
+            subscribed_abis: vec![abi_id.clone()],
+            seed_peers: vec![peer_x_addr.clone()],
+            peer_exchange: PeerExchangePolicy::DirectPeersOnly,
+        },
+        Arc::clone(&verifier),
+    )
+    .await
+    .expect("open node1");
+    assert_eq!(rec1.valid_committed_slots.len(), 0);
+    let original_id = node1.endpoint_id();
+
+    let active_bundle = make_bundle(&abi_id, 77, 48, b"\x48\x31\xc0\xc3", "LIVE_TRIPLE_KERNEL_REPLAY_OK");
+    let active_blob_hash = node1
+        .publish_and_gossip(AuthorId::parse("self").unwrap(), &active_bundle)
+        .await
+        .expect("publish active bundle");
+    assert_eq!(
+        node1.current_slot(&abi_id).unwrap().unwrap().artifact_blake3(),
+        active_bundle.artifact_blake3()
+    );
+
+    // Plant an unreferenced orphan blob and stale .tmp files before simulated crash/stop.
+    let orphan_payload = b"orphan-blob-not-pinned-by-slot-or-doc".to_vec();
+    let orphan_hash = node1.blobs().put_blob(&orphan_payload).unwrap();
+    let stale_blob_tmp = node1.layout().blobs_dir().join(".stale.blob.tmp.99.1");
+    let stale_slot_tmp = node1.layout().slots_dir().join(".stale.slot.json.tmp.99.2");
+    fs::write(&stale_blob_tmp, b"partial-blob").unwrap();
+    fs::write(&stale_slot_tmp, b"partial-slot").unwrap();
+
+    // Stop/close node1.
+    node1.close().await;
+
+    // Restart node2 from the exact same --data-dir!
+    let (node2, rec2) = GossipMeshNode::open_and_bind(
+        GossipMeshConfig {
+            data_dir: data_dir.clone(),
+            subscribed_abis: vec![abi_id.clone()],
+            seed_peers: Vec::new(),
+            peer_exchange: PeerExchangePolicy::DirectPeersOnly,
+        },
+        Arc::clone(&verifier),
+    )
+    .await
+    .expect("restart node2");
+
+    // Verify deterministic EndpointId, recovered committed slot, persisted doc & peer book!
+    assert_eq!(node2.endpoint_id(), original_id, "EndpointId must survive restart");
+    assert_eq!(rec2.orphan_tmps_removed, 1, "startup recovery must sweep stale slot tmp");
+    assert_eq!(rec2.valid_committed_slots.len(), 1);
+    assert_eq!(
+        rec2.valid_committed_slots[0].artifact_blake3,
+        *active_bundle.artifact_blake3()
+    );
+    assert_eq!(
+        rec2.valid_committed_slots[0].bundle_blake3,
+        *active_bundle.bundle_blake3()
+    );
+    assert_eq!(node2.known_peers().unwrap().len(), 1);
+    assert_eq!(node2.known_peers().unwrap()[0].id, peer_x_addr.id);
+    assert_eq!(node2.docs().list_impls_for_abi(&abi_id, 16).unwrap().len(), 1);
+
+    // Run pinned-slot GC: must retain active blob and delete ONLY the orphan blob + stale blob tmp!
+    let gc = node2.run_gc().expect("run gc");
+    assert_eq!(gc.retained_blobs, 1);
+    assert_eq!(gc.deleted_blobs, 1);
+    assert_eq!(gc.stale_tmps_deleted, 1);
+    assert_eq!(
+        gc.reclaimed_bytes,
+        (orphan_payload.len() as u64) + (b"partial-blob".len() as u64)
+    );
+    assert!(node2.blobs().contains_blob(&active_blob_hash).unwrap());
+    assert!(!node2.blobs().contains_blob(&orphan_hash).unwrap());
+    assert!(!stale_blob_tmp.exists());
+
+    // Active blob is still readable & hash-intact after GC.
+    let recovered_wire = node2
+        .blobs()
+        .get_blob(&active_blob_hash, 4 * 1024 * 1024)
+        .unwrap();
+    let recovered_bundle = ImplBundle::from_wire_bytes(&recovered_wire).unwrap();
+    assert_eq!(recovered_bundle.artifact_blake3(), active_bundle.artifact_blake3());
+
+    node2.close().await;
+    peer_x_handle.abort();
+    peer_x.close().await;
+    let _ = fs::remove_dir_all(&work);
+}
+
+fn make_tagged_so_bundle(abi_id: &AbiId, mode: &str) -> ImplBundle {
+    make_bundle(
+        abi_id,
+        60,
+        32,
+        format!("MODE:{mode}:").as_bytes(),
+        "pkg-so-witness",
+    )
+}
+
+#[test]
+fn package_so_subprocess_verifier_positive_and_fail_closed_negative_controls() {
+    let work = temp_dir("package-so-verifier");
+    let abi_id = AbiId::from_digest(Blake3Hex32::of_bytes(b"abi-package-so"));
+
+    // Write a mock checker that validates exact CLI flags and reads expected so_blake3 from --manifest.
+    let checker_path = work.join("mock-pkg-so.sh");
+    let script = r#"#!/usr/bin/env bash
+set -euo pipefail
+SUB="$1"; shift
+if [ "$SUB" != "verify-package-so" ]; then
+  exit 2
+fi
+SO_PATH=""
+MANIFEST=""
+SYM_RCPTS=""
+SYM_DIR=""
+REQ_REPLAYED=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --so) SO_PATH="$2"; shift 2 ;;
+    --manifest) MANIFEST="$2"; shift 2 ;;
+    --symbol-receipts) SYM_RCPTS="$2"; shift 2 ;;
+    --symbol-exports-dir) SYM_DIR="$2"; shift 2 ;;
+    --require-replayed) REQ_REPLAYED=1; shift 1 ;;
+    *) shift 1 ;;
+  esac
+done
+if [ "$REQ_REPLAYED" -ne 1 ] || [ -z "$SO_PATH" ] || [ -z "$MANIFEST" ] || [ -z "$SYM_RCPTS" ] || [ -z "$SYM_DIR" ]; then
+  exit 3
+fi
+SO_HEX="$(cat -- "$MANIFEST")"
+MODE="$(cat -- "$SO_PATH" | cut -d: -f2)"
+case "$MODE" in
+  OK)
+    printf '{"status":"verified_live_replayed","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"unverified_text_bytes":0,"wx_clean":true,"so_blake3":"%s","verification_mode":"live_option_b_dual_kernel_replayed","symbol_receipts":{"exported_symbol_count":3,"verified_symbol_count":3,"all_exported_symbols_bound":true,"live_replayed":true,"bundle_blake3":"%s"}}\n' "$SO_HEX" "$SO_HEX"
+    exit 0
+    ;;
+  OFFLINE)
+    printf '{"status":"offline_symbol_receipts_format_validated","admitted":false,"verified":false,"live_replayed":false,"independent_kernel_verified":false,"unverified_text_bytes":0,"wx_clean":true,"so_blake3":"%s","symbol_receipts":{"exported_symbol_count":3,"verified_symbol_count":3,"all_exported_symbols_bound":true,"live_replayed":false}}\n' "$SO_HEX"
+    exit 0
+    ;;
+  NOT_REPLAYED)
+    printf '{"status":"verified_live_replayed","admitted":true,"verified":true,"live_replayed":false,"independent_kernel_verified":true,"unverified_text_bytes":0,"wx_clean":true,"so_blake3":"%s","symbol_receipts":{"exported_symbol_count":3,"verified_symbol_count":3,"all_exported_symbols_bound":true,"live_replayed":false}}\n' "$SO_HEX"
+    exit 0
+    ;;
+  UNVERIFIED_TEXT)
+    printf '{"status":"verified_live_replayed","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"unverified_text_bytes":64,"wx_clean":true,"so_blake3":"%s","symbol_receipts":{"exported_symbol_count":3,"verified_symbol_count":3,"all_exported_symbols_bound":true,"live_replayed":true}}\n' "$SO_HEX"
+    exit 0
+    ;;
+  MISMATCH_HASH)
+    printf '{"status":"verified_live_replayed","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"unverified_text_bytes":0,"wx_clean":true,"so_blake3":"0000000000000000000000000000000000000000000000000000000000000000","symbol_receipts":{"exported_symbol_count":3,"verified_symbol_count":3,"all_exported_symbols_bound":true,"live_replayed":true}}\n'
+    exit 0
+    ;;
+  DUP_KEY)
+    printf '{"status":"rejected","status":"verified_live_replayed","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"unverified_text_bytes":0,"wx_clean":true,"so_blake3":"%s","symbol_receipts":{"exported_symbol_count":3,"verified_symbol_count":3,"all_exported_symbols_bound":true,"live_replayed":true}}\n' "$SO_HEX"
+    exit 0
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+"#;
+    fs::write(&checker_path, script).unwrap();
+    let mut perms = fs::metadata(&checker_path).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&checker_path, perms).unwrap();
+
+    let manifest_path = work.join("manifest.json");
+    let receipts_path = work.join("symbol-receipts.json");
+    let exports_dir = work.join("exports");
+    let staging_dir = work.join("staging");
+    fs::create_dir_all(&exports_dir).unwrap();
+    fs::write(&receipts_path, "{}").unwrap();
+
+    let verifier = SubprocessPackageSoVerifier::new(PackageSoWitnessConfig {
+        binary_path: checker_path,
+        manifest_path: manifest_path.clone(),
+        lms_pubkey_hex: "00".repeat(32),
+        symbol_receipts_path: receipts_path.clone(),
+        symbol_exports_dir: exports_dir.clone(),
+        lean_bin: None,
+        nanoda_bin: None,
+        con_ron_bin: None,
+        leanchecker_paranoid_bin: None,
+        timeout_ms: 10_000,
+        staging_dir: staging_dir.clone(),
+    });
+
+    // Positive control: verified_live_replayed + all symbols bound + 0 unverified text -> admitted!
+    let ok_bundle = make_tagged_so_bundle(&abi_id, "OK");
+    fs::write(&manifest_path, ok_bundle.artifact_blake3().to_hex()).unwrap();
+    let mut engine = WorldStoreSyncEngine::new();
+    engine.subscribe(abi_id.clone());
+    let mut slots = AtomicFsSlotTable::new(work.join("slots")).unwrap();
+    let ok_swap = engine.verify_and_admit_bundle(ok_bundle.clone(), &verifier, &mut slots);
+    assert!(ok_swap.is_ok(), "live replayed verify-package-so must admit: {ok_swap:?}");
+    assert_eq!(
+        slots.current_slot(&abi_id).unwrap().artifact_blake3(),
+        ok_bundle.artifact_blake3()
+    );
+
+    // Negative controls: every single fail-closed rejection class!
+    let neg_cases = [
+        ("OFFLINE", "E_UNREPLAYED_STATUS"),
+        ("NOT_REPLAYED", "E_WITNESS_NOT_ADMITTED"),
+        ("UNVERIFIED_TEXT", "E_WITNESS_UNVERIFIED_TEXT_BYTES"),
+        ("MISMATCH_HASH", "E_WITNESS_SO_HASH_MISMATCH"),
+        ("DUP_KEY", "E_WITNESS_JSON_STRUCTURE"),
+    ];
+    for (mode, expected_code) in neg_cases {
+        let bad_bundle = make_tagged_so_bundle(&abi_id, mode);
+        fs::write(&manifest_path, bad_bundle.artifact_blake3().to_hex()).unwrap();
+        let verdict = verifier.verify_bundle(&bad_bundle);
+        assert!(
+            matches!(verdict, AdmissionVerdict::Rejected { ref code, .. } if code == expected_code),
+            "mode {mode} expected `{expected_code}`, got `{verdict:?}`"
+        );
+    }
+
+    // Real noble-witness-check binary fail-closed negative control if available in Cargo target dir.
+    let candidate_bins: Vec<PathBuf> = [
+        std::env::var_os("CARGO_TARGET_DIR").map(|d| PathBuf::from(d).join("release/noble-witness-check")),
+        Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/release/noble-witness-check")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if let Some(real_witness_bin) = candidate_bins.into_iter().find(|p| p.is_file()) {
+        let real_verifier = SubprocessPackageSoVerifier::new(PackageSoWitnessConfig {
+            binary_path: real_witness_bin,
+            manifest_path: manifest_path.clone(),
+            lms_pubkey_hex: "00".repeat(32),
+            symbol_receipts_path: receipts_path,
+            symbol_exports_dir: exports_dir,
+            lean_bin: None,
+            nanoda_bin: None,
+            con_ron_bin: None,
+            leanchecker_paranoid_bin: None,
+            timeout_ms: 10_000,
+            staging_dir,
+        });
+        let bogus_so_bundle = make_bundle(&abi_id, 10, 16, b"not-a-valid-elf-so", "witness");
+        let verdict = real_verifier.verify_bundle(&bogus_so_bundle);
+        assert!(
+            matches!(verdict, AdmissionVerdict::Rejected { ref code, .. } if code == "E_WITNESS_NONZERO_EXIT"),
+            "real noble-witness-check must fail closed on bogus .so, got {verdict:?}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&work);
+}
+
+#[test]
+fn cli_daemon_ready_shutdown_and_gc_receipt_smoke() {
+    let work = temp_dir("cli-daemon-gc");
+    let data_dir = work.join("daemon-data");
+    let status_out = work.join("status.json");
+    let bundle_path = work.join("v1.bundle.json");
+    let abi_id = AbiId::from_digest(Blake3Hex32::of_bytes(b"abi-cli-daemon"));
+
+    let v1 = make_bundle(&abi_id, 90, 64, b"\x31\xc0\xc3", "LIVE_TRIPLE_KERNEL_REPLAY_OK");
+    fs::write(&bundle_path, v1.to_wire_bytes().unwrap()).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_noble-iroh-store");
+    let mut child = Command::new(bin)
+        .arg("daemon")
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .arg("--subscribe-abi")
+        .arg(abi_id.to_hex())
+        .arg("--publish-bundle")
+        .arg(&bundle_path)
+        .arg("--gossip-interval-ms")
+        .arg("200")
+        .arg("--status-out")
+        .arg(&status_out)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn noble-iroh-store daemon");
+
+    let stdout = child.stdout.take().expect("daemon stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut ready_line = String::new();
+    reader
+        .read_line(&mut ready_line)
+        .expect("read daemon_ready line");
+    let ready_val: serde_json::Value =
+        serde_json::from_str(ready_line.trim()).expect("parse daemon_ready JSON");
+    assert_eq!(ready_val["status"], "daemon_ready");
+    assert_eq!(ready_val["published_bundles"], 1);
+    assert!(ready_val["endpoint_addr"].is_object());
+
+    // Gracefully terminate daemon via SIGTERM.
+    let pid_str = child.id().to_string();
+    let kill_status = Command::new("kill")
+        .arg("-TERM")
+        .arg(&pid_str)
+        .status()
+        .expect("send SIGTERM");
+    assert!(kill_status.success());
+
+    let exit_status = child.wait().expect("wait for daemon shutdown");
+    assert!(exit_status.success(), "daemon must exit 0 on SIGTERM");
+
+    // Verify status file recorded graceful shutdown.
+    let status_raw = fs::read_to_string(&status_out).expect("read status_out");
+    let status_val: serde_json::Value = serde_json::from_str(&status_raw).expect("parse status");
+    assert_eq!(status_val["status"], "daemon_stopped");
+
+    // Plant an orphan blob in data_dir/blobs and run `noble-iroh-store gc --data-dir ...`.
+    let layout = DataDirLayout::open(data_dir.clone()).unwrap();
+    let blobs = DiskBlobStore::open(layout.blobs_dir().to_path_buf()).unwrap();
+    let docs = DiskDocIndex::open(layout.docs_dir().to_path_buf()).unwrap();
+    assert_eq!(docs.list_impls_for_abi(&abi_id, 16).unwrap().len(), 1);
+    let orphan_hash: BundleHash = blobs.put_blob(b"cli-gc-orphan-blob").unwrap();
+    assert!(blobs.contains_blob(&orphan_hash).unwrap());
+
+    let gc_out = Command::new(bin)
+        .arg("gc")
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .output()
+        .expect("run gc subcommand");
+    assert!(gc_out.status.success(), "gc must exit 0");
+    let gc_val: serde_json::Value =
+        serde_json::from_slice(&gc_out.stdout).expect("parse gc JSON receipt");
+    assert_eq!(gc_val["status"], "gc_complete");
+    assert_eq!(gc_val["retained_blobs"], 1);
+    assert_eq!(gc_val["deleted_blobs"], 1);
+    assert_eq!(gc_val["reclaimed_bytes"], b"cli-gc-orphan-blob".len() as u64);
+    assert!(!blobs.contains_blob(&orphan_hash).unwrap());
+
+    let _ = fs::remove_dir_all(&work);
+}

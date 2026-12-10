@@ -17,7 +17,7 @@ use iroh::endpoint::presets;
 use iroh::{Endpoint, EndpointAddr, EndpointId};
 use serde::{Deserialize, Serialize};
 use tokio::runtime::Handle;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 
 use crate::core::{
     reject_duplicate_json_keys, AbiId, AuthorId, BlobStorePort, BundleHash, CoreError,
@@ -133,19 +133,27 @@ impl IrohPeerNode {
         let endpoint = self.endpoint.clone();
         let state = Arc::clone(&self.state);
         tokio::spawn(async move {
+            let mut conn_tasks: JoinSet<()> = JoinSet::new();
             while let Some(incoming) = endpoint.accept().await {
+                while conn_tasks.try_join_next().is_some() {}
                 let state_conn = Arc::clone(&state);
-                tokio::spawn(async move {
+                conn_tasks.spawn(async move {
                     if let Ok(conn) = incoming.await {
+                        let mut stream_tasks: JoinSet<()> = JoinSet::new();
                         while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                            while stream_tasks.try_join_next().is_some() {}
                             let state_stream = Arc::clone(&state_conn);
-                            tokio::spawn(async move {
-                                let _ = handle_bi_stream(&state_stream, &mut send, &mut recv).await;
+                            stream_tasks.spawn(async move {
+                                match handle_bi_stream(&state_stream, &mut send, &mut recv).await {
+                                    Ok(()) | Err(_) => {}
+                                }
                             });
                         }
+                        while stream_tasks.join_next().await.is_some() {}
                     }
                 });
             }
+            while conn_tasks.join_next().await.is_some() {}
         })
     }
 
@@ -155,7 +163,7 @@ impl IrohPeerNode {
     }
 }
 
-async fn write_frame(
+pub(crate) async fn write_frame(
     send: &mut iroh::endpoint::SendStream,
     status: u8,
     payload: &[u8],
@@ -176,7 +184,7 @@ async fn write_frame(
     Ok(())
 }
 
-async fn read_bounded_payload(
+pub(crate) async fn read_bounded_payload(
     recv: &mut iroh::endpoint::RecvStream,
     max_bytes: usize,
 ) -> Result<(u8, Vec<u8>), CoreError> {
@@ -199,6 +207,131 @@ async fn read_bounded_payload(
     Ok((status, buf))
 }
 
+async fn write_err_frame(
+    send: &mut iroh::endpoint::SendStream,
+    msg: &[u8],
+) -> Result<(), CoreError> {
+    write_frame(send, RESP_STATUS_ERR, msg).await
+}
+
+/// Serve one `NOBLE_WORLD_STORE_ALPN` bi-directional stream backed by any `BlobStorePort` + `DocIndexPort`.
+pub(crate) async fn handle_world_store_bi_stream<B, D>(
+    blobs: &B,
+    docs: &D,
+    send: &mut iroh::endpoint::SendStream,
+    recv: &mut iroh::endpoint::RecvStream,
+) -> Result<(), CoreError>
+where
+    B: BlobStorePort,
+    D: DocIndexPort,
+{
+    let mut len_buf = [0u8; 4];
+    recv.read_exact(&mut len_buf)
+        .await
+        .map_err(|e| CoreError::Transport(format!("read req len failed: {e}")))?;
+    let req_len = u32::from_be_bytes(len_buf) as usize;
+    if req_len > MAX_REQUEST_BYTES {
+        return write_err_frame(send, b"request too large").await;
+    }
+    let mut req_buf = vec![0u8; req_len];
+    recv.read_exact(&mut req_buf)
+        .await
+        .map_err(|e| CoreError::Transport(format!("read req body failed: {e}")))?;
+    if let Err(e) = reject_duplicate_json_keys(&req_buf) {
+        return write_err_frame(send, e.to_string().as_bytes()).await;
+    }
+
+    let req: WireRequest = match serde_json::from_slice(&req_buf) {
+        Ok(r) => r,
+        Err(e) => {
+            let msg = format!("bad request JSON: {e}");
+            return write_err_frame(send, msg.as_bytes()).await;
+        }
+    };
+
+    match req {
+        WireRequest::ListImpls {
+            abi_id_hex,
+            max_entries,
+        } => {
+            let abi_id = match AbiId::parse_hex(&abi_id_hex) {
+                Ok(a) => a,
+                Err(e) => return write_err_frame(send, e.to_string().as_bytes()).await,
+            };
+            let capped = max_entries.min(MAX_DOCS_PER_ABI.saturating_add(1));
+            let entries: Vec<WireIndexEntry> = match docs.list_impls_for_abi(&abi_id, capped) {
+                Ok(list) => list
+                    .into_iter()
+                    .map(|e| WireIndexEntry {
+                        key: e.key.to_key_string(),
+                        author: e.author.as_str().to_string(),
+                        blob_hash_hex: e.blob_hash.to_hex(),
+                        claimed_len: e.claimed_len,
+                    })
+                    .collect(),
+                Err(e) => return write_err_frame(send, e.to_string().as_bytes()).await,
+            };
+            let resp = WireIndexResponse { entries };
+            let bytes = serde_json::to_vec(&resp)
+                .map_err(|e| CoreError::Transport(format!("encode index resp failed: {e}")))?;
+            write_frame(send, RESP_STATUS_OK, &bytes).await
+        }
+        WireRequest::FetchBlob { bundle_hash_hex } => {
+            let hash = match BundleHash::parse_hex(&bundle_hash_hex) {
+                Ok(h) => h,
+                Err(e) => return write_err_frame(send, e.to_string().as_bytes()).await,
+            };
+            match blobs.get_blob(&hash, MAX_BUNDLE_BYTES) {
+                Ok(bytes) => write_frame(send, RESP_STATUS_OK, &bytes).await,
+                Err(_) => write_err_frame(send, b"blob not found").await,
+            }
+        }
+    }
+}
+
+/// Fetch one content-addressed blob from a peer over `NOBLE_WORLD_STORE_ALPN` using an existing endpoint.
+pub(crate) async fn fetch_blob_via_endpoint(
+    endpoint: &Endpoint,
+    addr: EndpointAddr,
+    bundle_hash: &BundleHash,
+    max_bytes: usize,
+) -> Result<Vec<u8>, CoreError> {
+    let conn = endpoint
+        .connect(addr, NOBLE_WORLD_STORE_ALPN)
+        .await
+        .map_err(|e| CoreError::Transport(format!("iroh connect failed: {e}")))?;
+    let (mut send, mut recv) = conn
+        .open_bi()
+        .await
+        .map_err(|e| CoreError::Transport(format!("iroh open_bi failed: {e}")))?;
+
+    let req = WireRequest::FetchBlob {
+        bundle_hash_hex: bundle_hash.to_hex(),
+    };
+    let req_bytes = serde_json::to_vec(&req)
+        .map_err(|e| CoreError::Transport(format!("encode req failed: {e}")))?;
+    let req_len = u32::try_from(req_bytes.len())
+        .map_err(|_| CoreError::Transport("req too large".to_string()))?;
+    send.write_all(&req_len.to_be_bytes())
+        .await
+        .map_err(|e| CoreError::Transport(format!("write req len failed: {e}")))?;
+    send.write_all(&req_bytes)
+        .await
+        .map_err(|e| CoreError::Transport(format!("write req body failed: {e}")))?;
+    send.finish()
+        .map_err(|e| CoreError::Transport(format!("finish req stream failed: {e}")))?;
+
+    let capped = max_bytes.min(MAX_BUNDLE_BYTES);
+    let (status, payload) = read_bounded_payload(&mut recv, capped).await?;
+    conn.close(0u32.into(), b"done");
+
+    if status != RESP_STATUS_OK {
+        let msg = String::from_utf8_lossy(&payload).to_string();
+        return Err(CoreError::Transport(format!("peer error: {msg}")));
+    }
+    Ok(payload)
+}
+
 async fn handle_bi_stream(
     state: &Arc<RwLock<PeerStoreState>>,
     send: &mut iroh::endpoint::SendStream,
@@ -210,8 +343,7 @@ async fn handle_bi_stream(
         .map_err(|e| CoreError::Transport(format!("read req len failed: {e}")))?;
     let req_len = u32::from_be_bytes(len_buf) as usize;
     if req_len > MAX_REQUEST_BYTES {
-        let _ = write_frame(send, RESP_STATUS_ERR, b"request too large").await;
-        return Ok(());
+        return write_err_frame(send, b"request too large").await;
     }
     let mut req_buf = vec![0u8; req_len];
     recv.read_exact(&mut req_buf)
@@ -222,8 +354,7 @@ async fn handle_bi_stream(
         Ok(r) => r,
         Err(e) => {
             let msg = format!("bad request JSON: {e}");
-            let _ = write_frame(send, RESP_STATUS_ERR, msg.as_bytes()).await;
-            return Ok(());
+            return write_err_frame(send, msg.as_bytes()).await;
         }
     };
 
@@ -235,11 +366,10 @@ async fn handle_bi_stream(
             let abi_id = match AbiId::parse_hex(&abi_id_hex) {
                 Ok(a) => a,
                 Err(e) => {
-                    let _ = write_frame(send, RESP_STATUS_ERR, e.to_string().as_bytes()).await;
-                    return Ok(());
+                    return write_err_frame(send, e.to_string().as_bytes()).await;
                 }
             };
-            let capped = max_entries.min(MAX_DOCS_PER_ABI + 1);
+            let capped = max_entries.min(MAX_DOCS_PER_ABI.saturating_add(1));
             let entries: Vec<WireIndexEntry> = {
                 let guard = state
                     .read()
@@ -269,8 +399,7 @@ async fn handle_bi_stream(
             let hash = match BundleHash::parse_hex(&bundle_hash_hex) {
                 Ok(h) => h,
                 Err(e) => {
-                    let _ = write_frame(send, RESP_STATUS_ERR, e.to_string().as_bytes()).await;
-                    return Ok(());
+                    return write_err_frame(send, e.to_string().as_bytes()).await;
                 }
             };
             let maybe_blob = {
@@ -281,7 +410,7 @@ async fn handle_bi_stream(
             };
             match maybe_blob {
                 Some(bytes) => write_frame(send, RESP_STATUS_OK, &bytes).await,
-                None => write_frame(send, RESP_STATUS_ERR, b"blob not found").await,
+                None => write_err_frame(send, b"blob not found").await,
             }
         }
     }

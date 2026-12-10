@@ -23,6 +23,11 @@ use crate::core::{
 static ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const MAX_SLOT_RECEIPT_BYTES: usize = 256 * 1024;
+const MAX_SLOT_DIR_ENTRIES: usize = 4096;
+
+pub(crate) fn next_atomic_write_seq() -> u64 {
+    ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed)
+}
 
 // Exact OS/architecture `O_NOFOLLOW` bitmasks matching kernel UAPI headers and `libc`:
 // - Linux x86/x86_64/riscv/s390x/loongarch64: 0o400_000 (0x20000)
@@ -115,7 +120,7 @@ pub struct AtomicFsSlotTable {
     last_io_error: Option<String>,
 }
 
-fn reject_parent_dir_components(path: &Path) -> Result<(), CoreError> {
+pub(crate) fn reject_parent_dir_components(path: &Path) -> Result<(), CoreError> {
     if path.components().any(|c| matches!(c, Component::ParentDir)) {
         return Err(CoreError::Transport(format!(
             "out_dir `{}` contains forbidden parent traversal `..` component (rejected fail-closed)",
@@ -125,13 +130,11 @@ fn reject_parent_dir_components(path: &Path) -> Result<(), CoreError> {
     Ok(())
 }
 
-fn resolve_out_dir_path(out_dir: &Path) -> Result<PathBuf, CoreError> {
+pub(crate) fn resolve_out_dir_path(out_dir: &Path) -> Result<PathBuf, CoreError> {
     reject_parent_dir_components(out_dir)?;
     let mut resolved = if out_dir.is_relative() {
-        let cwd = std::env::current_dir()
-            .map_err(|e| CoreError::Transport(format!("resolve current_dir: {e}")))?;
-        fs::canonicalize(&cwd)
-            .map_err(|e| CoreError::Transport(format!("canonicalize current_dir `{}`: {e}", cwd.display())))?
+        fs::canonicalize(".")
+            .map_err(|e| CoreError::Transport(format!("canonicalize working directory `.`: {e}")))?
     } else {
         PathBuf::new()
     };
@@ -150,7 +153,7 @@ fn resolve_out_dir_path(out_dir: &Path) -> Result<PathBuf, CoreError> {
     Ok(resolved)
 }
 
-fn reject_symlink_in_path(path: &Path, allow_missing_tail: bool) -> Result<(), CoreError> {
+pub(crate) fn reject_symlink_in_path(path: &Path, allow_missing_tail: bool) -> Result<(), CoreError> {
     reject_parent_dir_components(path)?;
     let mut prefix = PathBuf::new();
     for component in path.components() {
@@ -176,7 +179,7 @@ fn reject_symlink_in_path(path: &Path, allow_missing_tail: bool) -> Result<(), C
     Ok(())
 }
 
-fn verify_existing_dir_no_symlinks(dir: &Path) -> Result<(), CoreError> {
+pub(crate) fn verify_existing_dir_no_symlinks(dir: &Path) -> Result<(), CoreError> {
     reject_symlink_in_path(dir, false)?;
     let meta = fs::symlink_metadata(dir)
         .map_err(|e| CoreError::Transport(format!("stat out_dir `{}`: {e}", dir.display())))?;
@@ -189,32 +192,61 @@ fn verify_existing_dir_no_symlinks(dir: &Path) -> Result<(), CoreError> {
     Ok(())
 }
 
-fn write_new_nofollow_temp(tmp_path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn write_new_nofollow_temp_mode(
+    tmp_path: &Path,
+    bytes: &[u8],
+    mode_override: Option<u32>,
+) -> Result<(), String> {
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         opts.custom_flags(O_NOFOLLOW_FLAG);
+        if let Some(mode) = mode_override {
+            opts.mode(mode);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = mode_override;
     }
     let mut file = opts
         .open(tmp_path)
         .map_err(|e| format!("create temp file `{}`: {e}", tmp_path.display()))?;
     if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
         drop(file);
-        let _ = fs::remove_file(tmp_path);
+        match fs::remove_file(tmp_path) {
+            Ok(()) => {}
+            Err(cleanup_err) => {
+                return Err(format!(
+                    "write temp file `{}`: {e} (cleanup also failed: {cleanup_err})",
+                    tmp_path.display()
+                ));
+            }
+        }
         return Err(format!("write temp file `{}`: {e}", tmp_path.display()));
     }
     Ok(())
 }
 
-fn atomic_write_via_nofollow_temp(
+pub(crate) fn atomic_write_via_nofollow_temp_mode(
     tmp_path: &Path,
     dest_path: &Path,
     bytes: &[u8],
+    mode_override: Option<u32>,
 ) -> Result<(), String> {
-    write_new_nofollow_temp(tmp_path, bytes)?;
+    write_new_nofollow_temp_mode(tmp_path, bytes, mode_override)?;
     if let Err(e) = fs::rename(tmp_path, dest_path) {
-        let _ = fs::remove_file(tmp_path);
+        match fs::remove_file(tmp_path) {
+            Ok(()) => {}
+            Err(cleanup_err) => {
+                return Err(format!(
+                    "atomic rename `{}` -> `{}`: {e} (cleanup also failed: {cleanup_err})",
+                    tmp_path.display(),
+                    dest_path.display()
+                ));
+            }
+        }
         return Err(format!(
             "atomic rename `{}` -> `{}`: {e}",
             tmp_path.display(),
@@ -224,7 +256,15 @@ fn atomic_write_via_nofollow_temp(
     Ok(())
 }
 
-enum ReadRegularFileError {
+pub(crate) fn atomic_write_via_nofollow_temp(
+    tmp_path: &Path,
+    dest_path: &Path,
+    bytes: &[u8],
+) -> Result<(), String> {
+    atomic_write_via_nofollow_temp_mode(tmp_path, dest_path, bytes, None)
+}
+
+pub(crate) enum ReadRegularFileError {
     SymlinkAttack(String),
     Other,
 }
@@ -259,7 +299,7 @@ fn is_eloop_error(err: &std::io::Error) -> bool {
     }
 }
 
-fn read_regular_file_nofollow(
+pub(crate) fn read_regular_file_nofollow(
     path: &Path,
     max_bytes: usize,
 ) -> Result<Vec<u8>, ReadRegularFileError> {
@@ -318,6 +358,7 @@ struct SlotReceiptDiskWire {
 pub struct CommittedSlotRecord {
     pub abi_id: AbiId,
     pub artifact_blake3: Blake3Hex32,
+    pub bundle_blake3: BundleHash,
     pub artifact_path: PathBuf,
     pub receipt_path: PathBuf,
     pub step_bound: u64,
@@ -380,7 +421,7 @@ fn validate_committed_slot_file(
     let abi_id = AbiId::parse_hex(&wire_abi_hex).map_err(|_| ValidateSlotError::Torn)?;
     let artifact_blake3 =
         Blake3Hex32::parse_hex(&wire_art_hex).map_err(|_| ValidateSlotError::Torn)?;
-    let _bundle_blake3 =
+    let bundle_blake3 =
         BundleHash::parse_hex(&wire_bundle_hex).map_err(|_| ValidateSlotError::Torn)?;
 
     let expected_filename = format!("{}.{}.artifact.bin", abi_id.to_hex(), artifact_blake3.to_hex());
@@ -404,6 +445,7 @@ fn validate_committed_slot_file(
     Ok(CommittedSlotRecord {
         abi_id,
         artifact_blake3,
+        bundle_blake3,
         artifact_path,
         receipt_path: receipt_path.to_path_buf(),
         step_bound,
@@ -439,6 +481,12 @@ impl AtomicFsSlotTable {
             CoreError::Transport(format!("read_dir `{}`: {e}", self.out_dir.display()))
         })?;
         for entry_res in read_dir {
+            if entries.len() >= MAX_SLOT_DIR_ENTRIES {
+                return Err(CoreError::Transport(format!(
+                    "slot dir `{}` exceeds MAX_SLOT_DIR_ENTRIES ({MAX_SLOT_DIR_ENTRIES})",
+                    self.out_dir.display()
+                )));
+            }
             let entry = entry_res.map_err(|e| {
                 CoreError::Transport(format!("read_dir entry in `{}`: {e}", self.out_dir.display()))
             })?;
@@ -469,18 +517,26 @@ impl AtomicFsSlotTable {
                         path.display()
                     ))
                 })?;
-                orphan_tmps_removed += 1;
+                orphan_tmps_removed = orphan_tmps_removed.saturating_add(1);
                 continue;
             }
 
             if !name.starts_with('.') {
                 if let Some(abi_hex) = name.strip_suffix(".slot.json") {
                     match validate_committed_slot_file(&self.out_dir, abi_hex, &path) {
-                        Ok(record) => valid_committed_slots.push(record),
+                        Ok(record) => {
+                            if valid_committed_slots.len() < MAX_SLOT_DIR_ENTRIES {
+                                valid_committed_slots.push(record);
+                            }
+                        }
                         Err(ValidateSlotError::SymlinkAttack(msg)) => {
                             return Err(CoreError::Transport(msg));
                         }
-                        Err(ValidateSlotError::Torn) => torn_slot_files.push(path),
+                        Err(ValidateSlotError::Torn) => {
+                            if torn_slot_files.len() < MAX_SLOT_DIR_ENTRIES {
+                                torn_slot_files.push(path);
+                            }
+                        }
                     }
                 }
             }
@@ -613,7 +669,9 @@ impl AtomicFsSlotTable {
 
         if let Err(err) = commit_res {
             if !is_active_artifact && !artifact_existed_before {
-                let _ = fs::remove_file(&artifact_dest);
+                if let Err(cleanup_err) = fs::remove_file(&artifact_dest) {
+                    return Err(format!("{err} (artifact rollback also failed: {cleanup_err})"));
+                }
             }
             return Err(err);
         }
@@ -687,13 +745,19 @@ where
 
     for cycle in 0..max_cycles {
         let report = engine.sync_once(blob_store, doc_index, verifier, slots)?;
-        summary.cycles_completed += 1;
-        summary.total_candidates_seen += report.candidates_seen;
-        summary.total_installed_or_swapped += report.installed_or_swapped;
-        summary.total_retained_current += report.retained_current;
-        summary.total_rejected += report.rejected;
+        summary.cycles_completed = summary.cycles_completed.saturating_add(1);
+        summary.total_candidates_seen = summary
+            .total_candidates_seen
+            .saturating_add(report.candidates_seen);
+        summary.total_installed_or_swapped = summary
+            .total_installed_or_swapped
+            .saturating_add(report.installed_or_swapped);
+        summary.total_retained_current = summary
+            .total_retained_current
+            .saturating_add(report.retained_current);
+        summary.total_rejected = summary.total_rejected.saturating_add(report.rejected);
 
-        if cycle + 1 < max_cycles && !interval.is_zero() {
+        if cycle.saturating_add(1) < max_cycles && !interval.is_zero() {
             std::thread::sleep(interval);
         }
     }
