@@ -32,19 +32,12 @@ pub const BOUNDARY_PACKAGE_LMS_ENVELOPE_SCHEMA: &str = "noble-lms-boundary-packa
 
 const MAX_BOUNDARY_TEXT_BYTES: usize = 262_144; const MAX_BOUNDARY_EXEC_PADDING_BYTES: usize = 63;
 const MAX_DYNSYM_ENTRIES: u32 = 65_536; const ELF64_SYM_SIZE: u64 = 24;
-const STB_GLOBAL: u8 = 1; const STT_FUNC: u8 = 2; const STT_GNU_IFUNC: u8 = 10;
+const STB_GLOBAL: u8 = 1; const STT_FUNC: u8 = 2; const STT_GNU_IFUNC: u8 = 10; const SHN_LORESERVE: u16 = 0xff00;
 const PT_DYNAMIC: u32 = 2; const PT_INTERP: u32 = 3; const PT_TLS: u32 = 7; const PT_GNU_STACK: u32 = 0x6474_e551;
 
-const DT_NULL: i64 = 0; const DT_NEEDED: i64 = 1; const DT_PLTRELSZ: i64 = 2; const DT_PLTGOT: i64 = 3;
-const DT_HASH: i64 = 4; const DT_STRTAB: i64 = 5; const DT_SYMTAB: i64 = 6; const DT_RELA: i64 = 7;
-const DT_STRSZ: i64 = 10; const DT_SYMENT: i64 = 11; const DT_INIT: i64 = 12; const DT_FINI: i64 = 13;
-const DT_REL: i64 = 17; const DT_PLTREL: i64 = 20; const DT_TEXTREL: i64 = 22; const DT_JMPREL: i64 = 23;
-const DT_BIND_NOW: i64 = 24; const DT_INIT_ARRAY: i64 = 25; const DT_FINI_ARRAY: i64 = 26;
-const DT_INIT_ARRAYSZ: i64 = 27; const DT_FINI_ARRAYSZ: i64 = 28; const DT_FLAGS: i64 = 30;
-const DT_PREINIT_ARRAY: i64 = 32; const DT_PREINIT_ARRAYSZ: i64 = 33; const DT_RELRSZ: i64 = 35;
-const DT_RELR: i64 = 36; const DT_RELRENT: i64 = 37; const DT_GNU_CONFLICT: i64 = 0x6fff_fef8;
-const DT_GNU_LIBLIST: i64 = 0x6fff_fef9; const DT_DEPAUDIT: i64 = 0x6fff_fefb; const DT_AUDIT: i64 = 0x6fff_fefc;
-const DT_AUXILIARY: i64 = 0x7fff_fffd; const DT_FILTER: i64 = 0x7fff_ffff; const DF_TEXTREL: u64 = 0x4;
+const DT_NULL: i64 = 0; const DT_HASH: i64 = 4; const DT_STRTAB: i64 = 5; const DT_SYMTAB: i64 = 6;
+const DT_STRSZ: i64 = 10; const DT_SYMENT: i64 = 11; const DT_SONAME: i64 = 14; const DT_FLAGS: i64 = 30;
+const DF_TEXTREL: u64 = 0x4;
 
 fn validate_safe_filename(name: &str, field: &str) -> Result<(), WitnessCheckError> {
     if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") || name.contains('\0') {
@@ -284,8 +277,8 @@ fn set_unique_dt(slot: &mut Option<u64>, val: u64, name: &str) -> Result<(), Wit
 }
 
 fn audit_pt_dynamic(so_bytes: &[u8], phoff: usize, phnum: usize, pt_loads: &[PtLoadEntry]) -> Result<DynSymMeta, WitnessCheckError> {
-    let (mut pt_dynamic_count, mut gnu_stack_count, mut dt_needed) = (0usize, 0usize, 0usize);
-    let (mut dt_hash, mut dt_strtab, mut dt_symtab, mut dt_strsz, mut dt_syment) = (None, None, None, None, None);
+    let (mut pt_dynamic_count, mut gnu_stack_count) = (0usize, 0usize);
+    let (mut dt_hash, mut dt_strtab, mut dt_symtab, mut dt_strsz, mut dt_syment, mut dt_soname, mut dt_flags) = (None, None, None, None, None, None, None);
     for idx in 0..phnum {
         let base = idx.checked_mul(usize::from(ELF64_PHENTSIZE)).and_then(|o| phoff.checked_add(o))
             .ok_or_else(|| werr("E_WITNESS_ELF_PHDR", "PHDR overflow"))?;
@@ -322,32 +315,26 @@ fn audit_pt_dynamic(so_bytes: &[u8], phoff: usize, phnum: usize, pt_loads: &[PtL
             cur = cur.saturating_add(16);
             if tag == DT_NULL { saw_dt_null = true; break; }
             match tag {
-                DT_NEEDED => dt_needed = dt_needed.saturating_add(1),
                 DT_HASH => set_unique_dt(&mut dt_hash, d_val, "DT_HASH")?,
                 DT_STRTAB => set_unique_dt(&mut dt_strtab, d_val, "DT_STRTAB")?,
                 DT_SYMTAB => set_unique_dt(&mut dt_symtab, d_val, "DT_SYMTAB")?,
                 DT_STRSZ => set_unique_dt(&mut dt_strsz, d_val, "DT_STRSZ")?,
                 DT_SYMENT => set_unique_dt(&mut dt_syment, d_val, "DT_SYMENT")?,
-                DT_FLAGS if (d_val & DF_TEXTREL) != 0 => return Err(werr("E_WITNESS_ELF_DYNAMIC_FORBIDDEN", format!("forbidden DT_FLAGS DF_TEXTREL (0x{d_val:x})"))),
-                DT_PLTRELSZ | DT_PLTGOT | DT_RELA | DT_INIT | DT_FINI | DT_REL | DT_PLTREL | DT_TEXTREL | DT_JMPREL | DT_BIND_NOW
-                | DT_INIT_ARRAY | DT_FINI_ARRAY | DT_INIT_ARRAYSZ | DT_FINI_ARRAYSZ | DT_PREINIT_ARRAY | DT_PREINIT_ARRAYSZ
-                | DT_RELRSZ | DT_RELR | DT_RELRENT | DT_GNU_CONFLICT | DT_GNU_LIBLIST | DT_DEPAUDIT | DT_AUDIT | DT_AUXILIARY | DT_FILTER => {
-                    return Err(werr("E_WITNESS_ELF_DYNAMIC_FORBIDDEN", format!("forbidden dynamic tag {tag} (0x{tag:x})")));
-                }
-                _ => {}
+                DT_SONAME => set_unique_dt(&mut dt_soname, d_val, "DT_SONAME")?,
+                DT_FLAGS if (d_val & DF_TEXTREL) == 0 => set_unique_dt(&mut dt_flags, d_val, "DT_FLAGS")?,
+                other => return Err(werr("E_WITNESS_ELF_DYNAMIC_FORBIDDEN", format!("forbidden dynamic tag {other} (0x{other:x})"))),
             }
         }
         if !saw_dt_null { return Err(werr("E_WITNESS_ELF_DYNAMIC", "PT_DYNAMIC exhausted without DT_NULL")); }
     }
     if pt_dynamic_count != 1 { return Err(werr("E_WITNESS_ELF_PHDR", format!("expected 1 PT_DYNAMIC, found {pt_dynamic_count}"))); }
     if gnu_stack_count != 1 { return Err(werr("E_WITNESS_ELF_EXEC_STACK_FORBIDDEN", format!("expected 1 non-exec PT_GNU_STACK, found {gnu_stack_count}"))); }
-    if dt_needed != 0 { return Err(werr("E_WITNESS_ELF_DYNAMIC_FORBIDDEN", format!("DT_NEEDED count {dt_needed} != 0"))); }
     if dt_syment != Some(ELF64_SYM_SIZE) { return Err(werr("E_WITNESS_ELF_DYNAMIC", format!("DT_SYMENT {:?} != {ELF64_SYM_SIZE}", dt_syment))); }
     let (Some(dt_hash), Some(dt_strtab), Some(dt_symtab), Some(dt_strsz)) = (dt_hash, dt_strtab, dt_symtab, dt_strsz) else {
         return Err(werr("E_WITNESS_ELF_DYNAMIC", "PT_DYNAMIC missing required DT_HASH/DT_STRTAB/DT_SYMTAB/DT_STRSZ"));
     };
     if dt_strsz == 0 { return Err(werr("E_WITNESS_ELF_DYNAMIC", "DT_STRSZ must be > 0")); }
-    Ok(DynSymMeta { dt_needed, dt_hash, dt_strtab, dt_symtab, dt_strsz })
+    Ok(DynSymMeta { dt_needed: 0, dt_hash, dt_strtab, dt_symtab, dt_strsz })
 }
 
 fn elf_sysv_hash(name: &[u8]) -> u32 {
@@ -459,8 +446,8 @@ fn audit_so_exec_zero_unverified(
             return Err(werr("E_WITNESS_ELF_IFUNC_FORBIDDEN", format!("dynsym[{idx}] uses forbidden STT_GNU_IFUNC (10)")));
         }
         let sym_str = read_dynstr_cstr(dynstr, st_name)?;
-        if st_shndx == 0 {
-            return Err(werr("E_WITNESS_ELF_SYMBOL_BOUNDS", format!("dynsym[{idx}] (`{sym_str}`) is undefined (SHN_UNDEF)")));
+        if st_shndx == 0 || st_shndx >= SHN_LORESERVE {
+            return Err(werr("E_WITNESS_ELF_SYMBOL_BOUNDS", format!("dynsym[{idx}] (`{sym_str}`) has forbidden st_shndx=0x{st_shndx:x}")));
         }
         if st_type == STT_FUNC {
             if st_bind != STB_GLOBAL || sym_str.is_empty() {
@@ -571,7 +558,7 @@ fn verify_lms_boundary_envelope(
 pub(crate) fn build_package_verdict(manifest_schema: String, inputs: &BoundaryPackageSigningInputs, audited: AuditedSoExec, lms_leaf_index_q: u32, lms_pubkey_blake3: String, symbol_receipts: Option<VerifiedSymbolReceiptsSummary>) -> VerifiedPackageSoWitness {
     let (status, admitted, verified, verification_mode, live_replayed, independent_kernel_verified) = match symbol_receipts.as_ref() {
         Some(s) if s.live_replayed() => (LIVE_REPLAYED_VERIFIED_STATUS, true, true, LIVE_OPTION_B_DUAL_KERNEL_MODE, true, true),
-        Some(_) => (SYMBOL_RECEIPTS_ADMITTED_STATUS, true, true, OFFLINE_SYMBOL_RECEIPTS_MODE, false, false),
+        Some(_) => (SYMBOL_RECEIPTS_ADMITTED_STATUS, false, false, OFFLINE_SYMBOL_RECEIPTS_MODE, false, false),
         None => (OFFLINE_FORMAT_VALIDATED_STATUS, false, false, OFFLINE_STRUCTURAL_MODE, false, false),
     };
     VerifiedPackageSoWitness {

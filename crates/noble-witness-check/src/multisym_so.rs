@@ -34,7 +34,7 @@ use crate::{decode_strict_hex_32, parse_strict_json, werr, WitnessCheckError};
 pub const SYMBOL_RECEIPT_BUNDLE_SCHEMA: &str = "noble-symbol-receipt-bundle/v1";
 pub const SYMBOL_RECEIPT_BUNDLE_DIGEST_DOMAIN: &str = "noble-symbol-receipt-bundle-digest/v1";
 pub const SYMBOL_RECEIPT_BUNDLE_LMS_SIGNING_DOMAIN: &str = "noble-lms-symbol-receipt-bundle/v1";
-pub const SYMBOL_RECEIPTS_ADMITTED_STATUS: &str = "symbol_receipts_admitted";
+pub const SYMBOL_RECEIPTS_ADMITTED_STATUS: &str = "offline_symbol_receipts_format_validated";
 pub const OFFLINE_SYMBOL_RECEIPTS_MODE: &str = "offline_lms_symbol_receipts_verified";
 
 /// All 6 fields cryptographically bound by `"noble-lms-symbol-receipt-bundle/v1"`.
@@ -83,6 +83,7 @@ pub struct SymbolReceiptDigestInput<'a> {
     pub claim_id: &'a str,
     pub independent_kernel_verified: bool,
     pub release_receipt_blake3: &'a str,
+    pub lms_receipt_signature_hex: Option<&'a str>,
 }
 
 /// Compute canonical `"noble-symbol-receipt-bundle-digest/v1"` BLAKE3 digest over every
@@ -117,6 +118,7 @@ pub fn compute_symbol_receipt_bundle_blake3(
             claim_id,
             independent_kernel_verified,
             release_receipt_blake3,
+            lms_receipt_signature_hex,
         } = item;
         for field in [
             symbol_name,
@@ -126,6 +128,7 @@ pub fn compute_symbol_receipt_bundle_blake3(
             stmt_blake3,
             claim_id,
             release_receipt_blake3,
+            lms_receipt_signature_hex.unwrap_or(""),
         ] {
             h.update(&(field.len() as u64).to_le_bytes());
             h.update(field.as_bytes());
@@ -320,7 +323,7 @@ fn verify_symbol_receipt_bundle(
                 independent_kernel_verified,
                 ref release_receipt_blake3,
                 release_receipt: _,
-                lms_receipt_signature_hex: _,
+                ref lms_receipt_signature_hex,
                 option_b_export_path: _,
                 option_b_export: _,
             } = *s;
@@ -333,6 +336,7 @@ fn verify_symbol_receipt_bundle(
                 claim_id,
                 independent_kernel_verified,
                 release_receipt_blake3,
+                lms_receipt_signature_hex: lms_receipt_signature_hex.as_deref(),
             }
         })
         .collect();
@@ -412,6 +416,12 @@ fn verify_symbol_receipt_bundle(
 
         let sym_spec_b3 = decode_strict_hex_32(&sym_spec_id, "symbol.spec_id")?;
         let sym_abi_b3 = decode_strict_hex_32(&sym_abi_id, "symbol.abi_id")?;
+        if sym_abi_b3 != env_abi {
+            return Err(werr(
+                "E_WITNESS_SYMBOL_RECEIPT_MISMATCH",
+                format!("symbol `{symbol_name}` abi_id `{sym_abi_id}` != envelope abi_id `{abi_id}`"),
+            ));
+        }
         let sym_stmt_b3 = decode_strict_hex_32(&stmt_blake3, "symbol.stmt_blake3")?;
         let entry_art_b3 = decode_strict_hex_32(&artifact_blake3, "symbol.artifact_blake3")?;
         let claim_b3 = decode_strict_hex_32(&claim_id, "symbol.claim_id")?;

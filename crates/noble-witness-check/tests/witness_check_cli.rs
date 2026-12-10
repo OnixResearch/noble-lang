@@ -1750,6 +1750,7 @@ fn build_signed_symbol_receipt_bundle(
             claim_id: e["claim_id"].as_str().expect("claim_id"),
             independent_kernel_verified: e["independent_kernel_verified"].as_bool().expect("ind_ok"),
             release_receipt_blake3: e["release_receipt_blake3"].as_str().expect("rcpt_b3"),
+            lms_receipt_signature_hex: e["lms_receipt_signature_hex"].as_str(),
         })
         .collect();
     let bundle_b3_hex = compute_symbol_receipt_bundle_blake3(
@@ -1842,12 +1843,13 @@ fn multisymbol_so_symbol_receipts_positive_and_fail_closed_controls() {
     let bundle = build_signed_symbol_receipt_bundle(&signer, 2, &env, &so_bytes, vec![e_a.clone(), e_b.clone(), e_c.clone()]);
     let bundle_json = serde_json::to_string_pretty(&bundle).expect("bundle json");
 
-    // 1. Positive control (library + CLI): all 3 exported symbols matched -> admitted=true, verified=true, live_replayed=false
+    // 1. Positive control (library + CLI): offline --symbol-receipts stays honestly admitted=false, verified=false, live_replayed=false
     let w = verify_package_so_with_receipts(&so_bytes, &env_json, &pubkey, None, Some(&bundle_json), false)
         .expect("valid multi-symbol receipts");
     assert_eq!(w.status(), SYMBOL_RECEIPTS_ADMITTED_STATUS);
-    assert!(w.admitted());
-    assert!(w.verified());
+    assert_eq!(w.status(), "offline_symbol_receipts_format_validated");
+    assert!(!w.admitted());
+    assert!(!w.verified());
     assert!(!w.live_replayed());
     assert_eq!(w.unverified_text_bytes(), 0);
     let summary = w.symbol_receipts().expect("symbol_receipts summary present");
@@ -1869,9 +1871,9 @@ fn multisymbol_so_symbol_receipts_positive_and_fail_closed_controls() {
     ]);
     assert_eq!(cli_ok.status.code(), Some(0), "CLI failed: {}", String::from_utf8_lossy(&cli_ok.stdout));
     let j = parse_stdout_json(&cli_ok);
-    assert_eq!(j["status"], SYMBOL_RECEIPTS_ADMITTED_STATUS);
-    assert_eq!(j["admitted"], true);
-    assert_eq!(j["verified"], true);
+    assert_eq!(j["status"], "offline_symbol_receipts_format_validated");
+    assert_eq!(j["admitted"], false);
+    assert_eq!(j["verified"], false);
     assert_eq!(j["verification_mode"], OFFLINE_SYMBOL_RECEIPTS_MODE);
     assert_eq!(j["live_replayed"], false);
     assert_eq!(j["independent_kernel_verified"], false);
@@ -2053,7 +2055,7 @@ fn multisymbol_so_symbol_receipts_positive_and_fail_closed_controls() {
         &[0xCC, 0xC3],
     );
     let env_gap = sign_boundary_lms_envelope(&signer, 15, &gap_so, &gap_text, rcpt_root, claim, cert_root);
-    let gap_bundle = build_signed_symbol_receipt_bundle(&signer, 16, &env_gap, &gap_so, vec![e_a, e_b]);
+    let gap_bundle = build_signed_symbol_receipt_bundle(&signer, 16, &env_gap, &gap_so, vec![e_a.clone(), e_b.clone()]);
     assert_eq!(
         verify_package_so_with_receipts(
             &gap_so,
@@ -2066,6 +2068,90 @@ fn multisymbol_so_symbol_receipts_positive_and_fail_closed_controls() {
         .expect_err("unverified RX gap with symbol receipts")
         .code,
         "E_WITNESS_UNVERIFIED_EXEC_BYTES"
+    );
+
+    // 9. audit-w13 P1-1: mismatched entry.abi_id != env.abi_id -> E_WITNESS_SYMBOL_RECEIPT_MISMATCH
+    let mut e_bad_abi = e_b.clone();
+    e_bad_abi["abi_id"] = serde_json::json!(encode_hex(blake3::hash(b"wrong-per-symbol-abi").as_bytes()));
+    let bad_abi_bundle = build_signed_symbol_receipt_bundle(&signer, 17, &env, &so_bytes, vec![e_a.clone(), e_bad_abi, e_c.clone()]);
+    assert_eq!(
+        verify_package_so_with_receipts(&so_bytes, &env_json, &pubkey, None, Some(&bad_abi_bundle.to_string()), false)
+            .expect_err("entry.abi_id != env.abi_id must fail closed")
+            .code,
+        "E_WITNESS_SYMBOL_RECEIPT_MISMATCH"
+    );
+
+    // 10. audit-w13 P2-1: stripping per-symbol lms_receipt_signature_hex from a signed bundle -> E_WITNESS_SYMBOL_RECEIPT_TAMPERED
+    let mut stripped_bundle = bundle.clone();
+    stripped_bundle["symbols"][0]["lms_receipt_signature_hex"] = serde_json::Value::Null;
+    assert_eq!(
+        verify_package_so_with_receipts(&so_bytes, &env_json, &pubkey, None, Some(&stripped_bundle.to_string()), false)
+            .expect_err("stripping lms_receipt_signature_hex must break bundle_blake3")
+            .code,
+        "E_WITNESS_SYMBOL_RECEIPT_TAMPERED"
+    );
+}
+
+#[test]
+fn audit_w13_p0_1_dt_gnu_hash_shadowed_ifunc_and_shn_abs_fail_closed() {
+    let signer = TestLmsSigner::from_seed([0x99u8; 16], *blake3::hash(b"audit-w13-p0-1-kp").as_bytes());
+    let pubkey = signer.public_key();
+    let claim = *blake3::hash(b"audit-w13-p0-1-claim").as_bytes();
+    let rcpt = *blake3::hash(b"audit-w13-p0-1-rcpt").as_bytes();
+    let cert = *blake3::hash(b"audit-w13-p0-1-cert").as_bytes();
+    let code_a: &[u8] = &[0x48, 0x31, 0xC0, 0xC3];
+    let (base_so, base_text) = build_multisymbol_so(&[("fn_clean", code_a, 0x12, None)], &[]);
+
+    // (a) Inject DT_GNU_HASH (0x6ffffef5) + shadowed dynsym[nchain] STT_GNU_IFUNC (0x1a)
+    //     into PT_DYNAMIC (re-signing the outer LMS envelope) -> E_WITNESS_ELF_DYNAMIC_FORBIDDEN!
+    let mut gnu_hash_so = base_so.clone();
+    // Locate PT_DYNAMIC phdr (entry index 2: phoff=64, phentsize=56 -> base = 64 + 2*56 = 176)
+    let dyn_phdr = ELF64_EHDR_SIZE + 2 * usize::from(ELF64_PHENTSIZE);
+    let dyn_off = u64::from_le_bytes(gnu_hash_so[dyn_phdr + 8..dyn_phdr + 16].try_into().expect("8")) as usize;
+    let dyn_sz = u64::from_le_bytes(gnu_hash_so[dyn_phdr + 32..dyn_phdr + 40].try_into().expect("8")) as usize;
+    // Grow PT_DYNAMIC + RO PT_LOAD by 16 bytes to append DT_GNU_HASH before DT_NULL, plus a shadowed dynsym entry
+    let new_dyn_sz = (dyn_sz + 16) as u64;
+    gnu_hash_so[dyn_phdr + 32..dyn_phdr + 40].copy_from_slice(&new_dyn_sz.to_le_bytes());
+    gnu_hash_so[dyn_phdr + 40..dyn_phdr + 48].copy_from_slice(&new_dyn_sz.to_le_bytes());
+    let ro_phdr = ELF64_EHDR_SIZE;
+    let new_ro_sz = (dyn_off + dyn_sz + 40) as u64;
+    gnu_hash_so[ro_phdr + 32..ro_phdr + 40].copy_from_slice(&new_ro_sz.to_le_bytes());
+    gnu_hash_so[ro_phdr + 40..ro_phdr + 48].copy_from_slice(&new_ro_sz.to_le_bytes());
+    // Overwrite old DT_NULL at dyn_off + dyn_sz - 16 with DT_GNU_HASH (0x6ffffef5)
+    let gnu_hash_slot = dyn_off + dyn_sz - 16;
+    let dt_gnu_hash_tag: i64 = 0x6fff_fef5;
+    gnu_hash_so[gnu_hash_slot..gnu_hash_slot + 8].copy_from_slice(&dt_gnu_hash_tag.to_le_bytes());
+    gnu_hash_so[gnu_hash_slot + 8..gnu_hash_slot + 16].copy_from_slice(&0x200u64.to_le_bytes());
+    // Write new DT_NULL right after
+    gnu_hash_so[gnu_hash_slot + 16..gnu_hash_slot + 32].fill(0);
+    // Write a shadowed dynsym[nchain] STT_GNU_IFUNC entry immediately after PT_DYNAMIC inside RO page
+    let shadow_off = dyn_off + dyn_sz + 16;
+    gnu_hash_so[shadow_off + 4] = 0x1a; // STB_GLOBAL | STT_GNU_IFUNC
+    let env_gnu = serde_json::to_string(&sign_boundary_lms_envelope(&signer, 1, &gnu_hash_so, &base_text, rcpt, claim, cert)).expect("json");
+    assert_eq!(
+        verify_package_so_bytes(&gnu_hash_so, &env_gnu, &pubkey, None)
+            .expect_err("DT_GNU_HASH + shadowed IFUNC must be rejected by strict allowlist")
+            .code,
+        "E_WITNESS_ELF_DYNAMIC_FORBIDDEN"
+    );
+
+    // (b) Patch dynsym[1].st_shndx to SHN_ABS (0xfff1 >= SHN_LORESERVE 0xff00) -> E_WITNESS_ELF_SYMBOL_BOUNDS!
+    let mut shn_abs_so = base_so;
+    let mut dynsym_off = 0usize;
+    for i in 0..(dyn_sz / 16) {
+        let p = dyn_off + i * 16;
+        let tag = i64::from_le_bytes(shn_abs_so[p..p + 8].try_into().expect("8"));
+        let val = u64::from_le_bytes(shn_abs_so[p + 8..p + 16].try_into().expect("8"));
+        if tag == 6 { dynsym_off = val as usize; break; }
+    }
+    assert!(dynsym_off > 0);
+    shn_abs_so[dynsym_off + 24 + 6..dynsym_off + 24 + 8].copy_from_slice(&0xfff1u16.to_le_bytes());
+    let env_abs = serde_json::to_string(&sign_boundary_lms_envelope(&signer, 2, &shn_abs_so, &base_text, rcpt, claim, cert)).expect("json");
+    assert_eq!(
+        verify_package_so_bytes(&shn_abs_so, &env_abs, &pubkey, None)
+            .expect_err("SHN_ABS st_shndx >= 0xff00 must fail closed")
+            .code,
+        "E_WITNESS_ELF_SYMBOL_BOUNDS"
     );
 }
 
@@ -2401,7 +2487,9 @@ fn live_option_b_replay_multisymbol_so_positive_and_all_tamper_controls() {
     ]);
     assert_eq!(cli_offline.status.code(), Some(0));
     let jo = parse_stdout_json(&cli_offline);
-    assert_eq!(jo["status"], SYMBOL_RECEIPTS_ADMITTED_STATUS);
+    assert_eq!(jo["status"], "offline_symbol_receipts_format_validated");
+    assert_eq!(jo["admitted"], false);
+    assert_eq!(jo["verified"], false);
     assert_eq!(jo["live_replayed"], false);
     assert_eq!(jo["independent_kernel_verified"], false);
 

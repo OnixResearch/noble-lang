@@ -289,6 +289,7 @@ export function computeSymbolReceiptBundleDigest(bundle) {
       s.stmt_blake3,
       s.claim_id,
       s.release_receipt_blake3,
+      s.lms_receipt_signature_hex ?? "",
     ]) {
       const b = enc.encode(String(field));
       parts.push(u64le(b.length), b, Uint8Array.from([0]));

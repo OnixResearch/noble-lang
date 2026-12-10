@@ -184,9 +184,9 @@ async function runVerifyPackageSoGate({ soPath, manifest, elf, scratchDir, witne
     `verify-package-so --symbol-receipts positive failed: ${multiPosRun.stdout}\n${multiPosRun.stderr}`,
   );
   const multiPosVerdict = JSON.parse(multiPosRun.stdout);
-  assert.equal(multiPosVerdict.status, "symbol_receipts_admitted");
-  assert.equal(multiPosVerdict.admitted, true);
-  assert.equal(multiPosVerdict.verified, true);
+  assert.equal(multiPosVerdict.status, "offline_symbol_receipts_format_validated");
+  assert.equal(multiPosVerdict.admitted, false);
+  assert.equal(multiPosVerdict.verified, false);
   assert.equal(multiPosVerdict.verification_mode, "offline_lms_symbol_receipts_verified");
   assert.equal(multiPosVerdict.live_replayed, false);
   assert.equal(multiPosVerdict.independent_kernel_verified, false);
