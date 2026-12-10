@@ -1488,3 +1488,227 @@ fn cli_rejects_unknown_flags_and_missing_required_args() {
     assert_eq!(bad_flag.status.code(), Some(2));
     assert_eq!(parse_stdout_json(&bad_flag)["error_code"], "E_USAGE");
 }
+
+fn test_elf_sysv_hash(name: &[u8]) -> u32 {
+    let mut h = 0u32;
+    for &b in name {
+        h = h.wrapping_shl(4).wrapping_add(u32::from(b));
+        let g = h & 0xf000_0000;
+        if g != 0 {
+            h ^= g >> 24;
+        }
+        h &= !g;
+    }
+    h
+}
+
+/// Build a sectionless (`e_shnum = 0`) multi-symbol `ET_DYN` `.so` matching `libnoble_crypto.so`
+/// layout: `PT_LOAD(R)` at 0x0, `PT_LOAD(RX)` at 0x1000, `PT_DYNAMIC`, and NX `PT_GNU_STACK`.
+fn build_multisymbol_so(
+    entries: &[(&str, &[u8], u8, Option<(u64, u64)>)],
+    inter_gap: &[u8],
+) -> (Vec<u8>, Vec<u8>) {
+    let page_size = 0x1000usize;
+    let mut text = Vec::new();
+    let mut layout: Vec<(String, u64, u64, u8)> = Vec::new();
+    for (i, &(name, code, st_info, override_range)) in entries.iter().enumerate() {
+        if i > 0 {
+            text.extend_from_slice(inter_gap);
+        }
+        let default_vaddr = (page_size + text.len()) as u64;
+        let default_size = code.len() as u64;
+        let (vaddr, size) = override_range.unwrap_or((default_vaddr, default_size));
+        text.extend_from_slice(code);
+        layout.push((name.to_string(), vaddr, size, st_info));
+    }
+
+    let mut dynstr = vec![0u8];
+    let mut str_offs = Vec::new();
+    for (name, _, _, _) in &layout {
+        str_offs.push(u32::try_from(dynstr.len()).expect("fits"));
+        dynstr.extend_from_slice(name.as_bytes());
+        dynstr.push(0);
+    }
+
+    let nsyms = 1 + layout.len();
+    let mut dynsym = vec![0u8; nsyms * 24];
+    for (i, &(_, vaddr, size, st_info)) in layout.iter().enumerate() {
+        let base = (i + 1) * 24;
+        dynsym[base..base + 4].copy_from_slice(&str_offs[i].to_le_bytes());
+        dynsym[base + 4] = st_info;
+        dynsym[base + 6..base + 8].copy_from_slice(&1u16.to_le_bytes());
+        dynsym[base + 8..base + 16].copy_from_slice(&vaddr.to_le_bytes());
+        dynsym[base + 16..base + 24].copy_from_slice(&size.to_le_bytes());
+    }
+
+    let nbucket = 17usize;
+    let nchain = nsyms;
+    let mut buckets = vec![0u32; nbucket];
+    let mut chains = vec![0u32; nchain];
+    for (i, (name, _, _, _)) in layout.iter().enumerate() {
+        let sym_idx = u32::try_from(i + 1).expect("fits");
+        let b = (test_elf_sysv_hash(name.as_bytes()) as usize) % nbucket;
+        chains[i + 1] = buckets[b];
+        buckets[b] = sym_idx;
+    }
+    let mut hash_buf = Vec::with_capacity((2 + nbucket + nchain) * 4);
+    hash_buf.extend_from_slice(&u32::try_from(nbucket).expect("fits").to_le_bytes());
+    hash_buf.extend_from_slice(&u32::try_from(nchain).expect("fits").to_le_bytes());
+    for b in buckets {
+        hash_buf.extend_from_slice(&b.to_le_bytes());
+    }
+    for c in chains {
+        hash_buf.extend_from_slice(&c.to_le_bytes());
+    }
+
+    let align8 = |v: usize| (v + 7) & !7;
+    let phoff = ELF64_EHDR_SIZE;
+    let hash_off = align8(phoff + 4 * usize::from(ELF64_PHENTSIZE));
+    let dynsym_off = align8(hash_off + hash_buf.len());
+    let dynstr_off = align8(dynsym_off + dynsym.len());
+    let dynamic_off = align8(dynstr_off + dynstr.len());
+    let dyn_entries: [(i64, u64); 6] = [
+        (4, hash_off as u64),
+        (5, dynstr_off as u64),
+        (6, dynsym_off as u64),
+        (10, dynstr.len() as u64),
+        (11, 24),
+        (0, 0),
+    ];
+    let dyn_sz = dyn_entries.len() * 16;
+    let ro_sz = dynamic_off + dyn_sz;
+    assert!(ro_sz <= page_size);
+
+    let mut img = vec![0u8; page_size + text.len()];
+    img[0..4].copy_from_slice(&ELF_MAGIC);
+    img[4] = ELFCLASS64;
+    img[5] = ELFDATA2LSB;
+    img[6] = EV_CURRENT;
+    img[16..18].copy_from_slice(&ET_DYN.to_le_bytes());
+    img[18..20].copy_from_slice(&EM_X86_64.to_le_bytes());
+    img[20..24].copy_from_slice(&u32::from(EV_CURRENT).to_le_bytes());
+    img[32..40].copy_from_slice(&(phoff as u64).to_le_bytes());
+    img[52..54].copy_from_slice(&u16::try_from(ELF64_EHDR_SIZE).expect("fits").to_le_bytes());
+    img[54..56].copy_from_slice(&ELF64_PHENTSIZE.to_le_bytes());
+    img[56..58].copy_from_slice(&4u16.to_le_bytes());
+
+    let phdrs: [(u32, u32, u64, u64, u64, u64); 4] = [
+        (1, PF_R, 0, 0, ro_sz as u64, page_size as u64),
+        (1, PF_R | PF_X, page_size as u64, page_size as u64, text.len() as u64, page_size as u64),
+        (2, PF_R, dynamic_off as u64, dynamic_off as u64, dyn_sz as u64, 8),
+        (0x6474_e551, PF_R | PF_W, 0, 0, 0, 16),
+    ];
+    for (idx, (p_type, p_flags, p_off, p_vaddr, p_sz, p_align)) in phdrs.iter().enumerate() {
+        let b = phoff + idx * usize::from(ELF64_PHENTSIZE);
+        img[b..b + 4].copy_from_slice(&p_type.to_le_bytes());
+        img[b + 4..b + 8].copy_from_slice(&p_flags.to_le_bytes());
+        img[b + 8..b + 16].copy_from_slice(&p_off.to_le_bytes());
+        img[b + 16..b + 24].copy_from_slice(&p_vaddr.to_le_bytes());
+        img[b + 24..b + 32].copy_from_slice(&p_vaddr.to_le_bytes());
+        img[b + 32..b + 40].copy_from_slice(&p_sz.to_le_bytes());
+        img[b + 40..b + 48].copy_from_slice(&p_sz.to_le_bytes());
+        img[b + 48..b + 56].copy_from_slice(&p_align.to_le_bytes());
+    }
+    img[hash_off..hash_off + hash_buf.len()].copy_from_slice(&hash_buf);
+    img[dynsym_off..dynsym_off + dynsym.len()].copy_from_slice(&dynsym);
+    img[dynstr_off..dynstr_off + dynstr.len()].copy_from_slice(&dynstr);
+    for (i, (tag, val)) in dyn_entries.iter().enumerate() {
+        let p = dynamic_off + i * 16;
+        img[p..p + 8].copy_from_slice(&tag.to_le_bytes());
+        img[p + 8..p + 16].copy_from_slice(&val.to_le_bytes());
+    }
+    img[page_size..page_size + text.len()].copy_from_slice(&text);
+    (img, text)
+}
+
+#[test]
+fn p1_3_multisymbol_so_dynsym_ifunc_bounds_and_gap_controls() {
+    let signer = TestLmsSigner::from_seed([0x91u8; 16], *blake3::hash(b"p1-3-kp").as_bytes());
+    let pubkey = signer.public_key();
+    let claim = *blake3::hash(b"p1-3-claim").as_bytes();
+    let rcpt = *blake3::hash(b"p1-3-rcpt").as_bytes();
+    let cert = *blake3::hash(b"p1-3-cert").as_bytes();
+    let sym_a: &[u8] = &[0x48, 0x31, 0xC0, 0xC3]; // xor rax, rax; ret
+    let sym_b: &[u8] = &[0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3]; // mov eax, 42; ret
+
+    // 1. Multi-symbol .so positive pass (detached full-PF_X AND per-symbol --symbol override)
+    let (good_so, good_text) = build_multisymbol_so(
+        &[("sym_a", sym_a, 0x12, None), ("sym_b", sym_b, 0x12, None)],
+        &[0xCC; 12],
+    );
+    let env_all = serde_json::to_string(&sign_boundary_lms_envelope(&signer, 1, &good_so, &good_text, rcpt, claim, cert)).expect("json");
+    let w_all = verify_package_so_bytes(&good_so, &env_all, &pubkey, None).expect("multi-symbol detached pass");
+    assert_eq!(w_all.unverified_text_bytes(), 0);
+    assert_eq!(w_all.verified_text_bytes(), good_text.len());
+
+    let env_b = serde_json::to_string(&sign_boundary_lms_envelope(&signer, 2, &good_so, sym_b, rcpt, claim, cert)).expect("json");
+    let w_b = verify_package_so_bytes(&good_so, &env_b, &pubkey, Some("sym_b")).expect("multi-symbol --symbol sym_b pass");
+    assert_eq!(w_b.unverified_text_bytes(), 0);
+    assert_eq!(w_b.verified_text_bytes(), sym_b.len());
+
+    // Wrong symbol digest and missing symbol fail closed
+    assert_eq!(
+        verify_package_so_bytes(&good_so, &env_b, &pubkey, Some("sym_a")).expect_err("wrong symbol hash").code,
+        "E_WITNESS_SO_TEXT_MISMATCH"
+    );
+    assert_eq!(
+        verify_package_so_bytes(&good_so, &env_b, &pubkey, Some("nonexistent")).expect_err("missing symbol").code,
+        "E_WITNESS_SYMBOL_EXTRACT"
+    );
+
+    // 2. STT_GNU_IFUNC (st_info = STB_GLOBAL | STT_GNU_IFUNC = 0x1A) MUST fail closed
+    let (ifunc_so, ifunc_text) = build_multisymbol_so(
+        &[("sym_a", sym_a, 0x12, None), ("sym_b", sym_b, 0x1A, None)],
+        &[0xCC; 12],
+    );
+    let env_ifunc = serde_json::to_string(&sign_boundary_lms_envelope(&signer, 3, &ifunc_so, &ifunc_text, rcpt, claim, cert)).expect("json");
+    assert_eq!(
+        verify_package_so_bytes(&ifunc_so, &env_ifunc, &pubkey, None).expect_err("IFUNC must fail closed").code,
+        "E_WITNESS_ELF_IFUNC_FORBIDDEN"
+    );
+    let env_ifunc_a = serde_json::to_string(&sign_boundary_lms_envelope(&signer, 4, &ifunc_so, sym_a, rcpt, claim, cert)).expect("json");
+    assert_eq!(
+        verify_package_so_bytes(&ifunc_so, &env_ifunc_a, &pubkey, Some("sym_a")).expect_err("IFUNC with --symbol must fail closed").code,
+        "E_WITNESS_ELF_IFUNC_FORBIDDEN"
+    );
+
+    // 3. Out-of-bounds st_value (below PF_X, past PF_X end, overflow, st_size == 0) MUST fail closed
+    for (q, override_range, label) in [
+        (5u32, (0x0800u64, sym_b.len() as u64), "st_value below PF_X"),
+        (6u32, (0x1010u64, 0x200u64), "st_value + st_size past PF_X"),
+        (7u32, (u64::MAX - 2, 16u64), "st_value + st_size overflow"),
+        (8u32, (0x1010u64, 0u64), "st_size == 0"),
+    ] {
+        let (oob_so, oob_text) = build_multisymbol_so(
+            &[("sym_a", sym_a, 0x12, None), ("sym_b", sym_b, 0x12, Some(override_range))],
+            &[0xCC; 12],
+        );
+        let env_oob = serde_json::to_string(&sign_boundary_lms_envelope(&signer, q, &oob_so, &oob_text, rcpt, claim, cert)).expect("json");
+        assert_eq!(
+            verify_package_so_bytes(&oob_so, &env_oob, &pubkey, None).expect_err(label).code,
+            "E_WITNESS_ELF_SYMBOL_BOUNDS",
+            "case `{label}`"
+        );
+    }
+
+    // 4. Unverified gap inside PF_X (non-0xCC/0x90 byte AND > 63 B padding gap) MUST fail closed
+    let (bad_gap_so, bad_gap_text) = build_multisymbol_so(
+        &[("sym_a", sym_a, 0x12, None), ("sym_b", sym_b, 0x12, None)],
+        &[0xCC, 0xCC, 0xC3, 0xCC],
+    );
+    let env_bad_gap = serde_json::to_string(&sign_boundary_lms_envelope(&signer, 9, &bad_gap_so, &bad_gap_text, rcpt, claim, cert)).expect("json");
+    assert_eq!(
+        verify_package_so_bytes(&bad_gap_so, &env_bad_gap, &pubkey, None).expect_err("non-padding byte in PF_X gap").code,
+        "E_WITNESS_UNVERIFIED_EXEC_BYTES"
+    );
+
+    let (wide_gap_so, wide_gap_text) = build_multisymbol_so(
+        &[("sym_a", sym_a, 0x12, None), ("sym_b", sym_b, 0x12, None)],
+        &[0xCC; 64],
+    );
+    let env_wide_gap = serde_json::to_string(&sign_boundary_lms_envelope(&signer, 10, &wide_gap_so, &wide_gap_text, rcpt, claim, cert)).expect("json");
+    assert_eq!(
+        verify_package_so_bytes(&wide_gap_so, &env_wide_gap, &pubkey, None).expect_err(">63 B padding gap in PF_X").code,
+        "E_WITNESS_UNVERIFIED_EXEC_BYTES"
+    );
+}

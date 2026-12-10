@@ -4,23 +4,33 @@
 //! Strictly outside Noble's TCB. Only `VerifiedImplSlot` values minted from a
 //! live-replayed `AdmissionReceipt` can ever be written to `--out-dir`.
 
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use crate::core::{
-    AbiId, AdmissionVerifierPort, BlobStorePort, CoreError, DocIndexPort, InMemorySlotTable,
-    SlotTablePort, SwapOutcome, VerifiedImplSlot, WorldStoreSyncEngine,
+    AbiId, AdmissionVerifierPort, Blake3Hex32, BlobStorePort, CoreError, DocIndexPort,
+    InMemorySlotTable, SlotTablePort, SwapOutcome, VerifiedImplSlot, WorldStoreSyncEngine,
 };
 
 static ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
 
+#[cfg(target_os = "linux")]
+const O_NOFOLLOW_FLAG: i32 = 0x20000;
+#[cfg(all(unix, not(target_os = "linux")))]
+const O_NOFOLLOW_FLAG: i32 = 0x0100;
+
 /// Atomic filesystem-backed `SlotTablePort`.
 ///
-/// Writes `<out_dir>/<abi_id>.artifact.bin` and `<out_dir>/<abi_id>.slot.json`
-/// via temp-file + atomic `rename` ONLY when `InMemorySlotTable` admits an
-/// initial install or a strictly improving hot-swap.
+/// Persists content-addressed `<out_dir>/<abi_id>.<artifact_blake3>.artifact.bin`
+/// first, then atomically commits `<out_dir>/<abi_id>.slot.json` as the sole
+/// atomic commit point via `create_new(true)` + `O_NOFOLLOW` temp files ONLY
+/// when `InMemorySlotTable` admits an initial install or a strictly improving
+/// hot-swap.
 #[derive(Debug, Clone)]
 pub struct AtomicFsSlotTable {
     out_dir: PathBuf,
@@ -28,7 +38,43 @@ pub struct AtomicFsSlotTable {
     last_io_error: Option<String>,
 }
 
-fn reject_symlink_in_path(path: &Path) -> Result<(), CoreError> {
+fn reject_parent_dir_components(path: &Path) -> Result<(), CoreError> {
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(CoreError::Transport(format!(
+            "out_dir `{}` contains forbidden parent traversal `..` component (rejected fail-closed)",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn resolve_out_dir_path(out_dir: &Path) -> Result<PathBuf, CoreError> {
+    reject_parent_dir_components(out_dir)?;
+    let mut resolved = if out_dir.is_relative() {
+        let cwd = std::env::current_dir()
+            .map_err(|e| CoreError::Transport(format!("resolve current_dir: {e}")))?;
+        fs::canonicalize(&cwd)
+            .map_err(|e| CoreError::Transport(format!("canonicalize current_dir `{}`: {e}", cwd.display())))?
+    } else {
+        PathBuf::new()
+    };
+    for component in out_dir.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(CoreError::Transport(format!(
+                    "out_dir `{}` contains forbidden parent traversal `..` component (rejected fail-closed)",
+                    out_dir.display()
+                )));
+            }
+            other => resolved.push(other),
+        }
+    }
+    Ok(resolved)
+}
+
+fn reject_symlink_in_path(path: &Path, allow_missing_tail: bool) -> Result<(), CoreError> {
+    reject_parent_dir_components(path)?;
     let mut prefix = PathBuf::new();
     for component in path.components() {
         prefix.push(component);
@@ -41,7 +87,7 @@ fn reject_symlink_in_path(path: &Path) -> Result<(), CoreError> {
                     )));
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) if allow_missing_tail && e.kind() == std::io::ErrorKind::NotFound => break,
             Err(e) => {
                 return Err(CoreError::Transport(format!(
                     "stat out_dir component `{}`: {e}",
@@ -53,21 +99,63 @@ fn reject_symlink_in_path(path: &Path) -> Result<(), CoreError> {
     Ok(())
 }
 
+fn verify_existing_dir_no_symlinks(dir: &Path) -> Result<(), CoreError> {
+    reject_symlink_in_path(dir, false)?;
+    let meta = fs::symlink_metadata(dir)
+        .map_err(|e| CoreError::Transport(format!("stat out_dir `{}`: {e}", dir.display())))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(CoreError::Transport(format!(
+            "out_dir `{}` must be a non-symlink directory",
+            dir.display()
+        )));
+    }
+    Ok(())
+}
+
+fn write_new_nofollow_temp(tmp_path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        opts.custom_flags(O_NOFOLLOW_FLAG);
+    }
+    let mut file = opts
+        .open(tmp_path)
+        .map_err(|e| format!("create temp file `{}`: {e}", tmp_path.display()))?;
+    if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(tmp_path);
+        return Err(format!("write temp file `{}`: {e}", tmp_path.display()));
+    }
+    Ok(())
+}
+
+fn atomic_write_via_nofollow_temp(
+    tmp_path: &Path,
+    dest_path: &Path,
+    bytes: &[u8],
+) -> Result<(), String> {
+    write_new_nofollow_temp(tmp_path, bytes)?;
+    if let Err(e) = fs::rename(tmp_path, dest_path) {
+        let _ = fs::remove_file(tmp_path);
+        return Err(format!(
+            "atomic rename `{}` -> `{}`: {e}",
+            tmp_path.display(),
+            dest_path.display()
+        ));
+    }
+    Ok(())
+}
+
 impl AtomicFsSlotTable {
     pub fn new(out_dir: PathBuf) -> Result<Self, CoreError> {
-        reject_symlink_in_path(&out_dir)?;
-        fs::create_dir_all(&out_dir)
-            .map_err(|e| CoreError::Transport(format!("create out_dir `{}`: {e}", out_dir.display())))?;
-        let meta = fs::symlink_metadata(&out_dir)
-            .map_err(|e| CoreError::Transport(format!("stat out_dir `{}`: {e}", out_dir.display())))?;
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return Err(CoreError::Transport(format!(
-                "out_dir `{}` must be a non-symlink directory",
-                out_dir.display()
-            )));
-        }
+        let resolved = resolve_out_dir_path(&out_dir)?;
+        reject_symlink_in_path(&resolved, true)?;
+        fs::create_dir_all(&resolved)
+            .map_err(|e| CoreError::Transport(format!("create out_dir `{}`: {e}", resolved.display())))?;
+        verify_existing_dir_no_symlinks(&resolved)?;
         Ok(Self {
-            out_dir,
+            out_dir: resolved,
             inner: InMemorySlotTable::new(),
             last_io_error: None,
         })
@@ -77,8 +165,23 @@ impl AtomicFsSlotTable {
         &self.out_dir
     }
 
+    pub fn content_addressed_artifact_path(
+        &self,
+        abi_id: &AbiId,
+        artifact_blake3: &Blake3Hex32,
+    ) -> PathBuf {
+        self.out_dir.join(format!(
+            "{}.{}.artifact.bin",
+            abi_id.to_hex(),
+            artifact_blake3.to_hex()
+        ))
+    }
+
     pub fn artifact_path(&self, abi_id: &AbiId) -> PathBuf {
-        self.out_dir.join(format!("{}.artifact.bin", abi_id.to_hex()))
+        match self.inner.current_slot(abi_id) {
+            Some(slot) => self.content_addressed_artifact_path(abi_id, slot.artifact_blake3()),
+            None => self.out_dir.join(format!("{}.artifact.bin", abi_id.to_hex())),
+        }
     }
 
     pub fn receipt_path(&self, abi_id: &AbiId) -> PathBuf {
@@ -91,40 +194,81 @@ impl AtomicFsSlotTable {
 
     fn persist_slot_atomically(&self, slot: &VerifiedImplSlot) -> Result<(), String> {
         let seq = ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+        self.persist_slot_atomically_with_seq(slot, seq)
+    }
+
+    fn persist_slot_atomically_with_seq(
+        &self,
+        slot: &VerifiedImplSlot,
+        seq: u64,
+    ) -> Result<(), String> {
+        verify_existing_dir_no_symlinks(&self.out_dir).map_err(|e| e.to_string())?;
         let pid = std::process::id();
         let abi_hex = slot.abi_id().to_hex();
+        let art_hex = slot.artifact_blake3().to_hex();
+        let artifact_filename = format!("{abi_hex}.{art_hex}.artifact.bin");
+        let artifact_dest = self.out_dir.join(&artifact_filename);
 
-        let artifact_dest = self.artifact_path(slot.abi_id());
+        let artifact_existed_before = match fs::symlink_metadata(&artifact_dest) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "content-addressed artifact destination `{}` is a symlink (rejected fail-closed)",
+                        artifact_dest.display()
+                    ));
+                }
+                true
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => {
+                return Err(format!(
+                    "stat artifact destination `{}`: {e}",
+                    artifact_dest.display()
+                ));
+            }
+        };
+        let is_active_artifact = self
+            .inner
+            .current_slot(slot.abi_id())
+            .is_some_and(|cur| cur.artifact_blake3() == slot.artifact_blake3());
+
+        // Step 1: Persist immutable content-addressed artifact first via create_new + O_NOFOLLOW.
         let artifact_tmp = self
             .out_dir
-            .join(format!(".{abi_hex}.artifact.bin.tmp.{pid}.{seq}"));
-        fs::write(&artifact_tmp, slot.artifact_bytes())
-            .map_err(|e| format!("write temp artifact `{}`: {e}", artifact_tmp.display()))?;
-        fs::rename(&artifact_tmp, &artifact_dest)
-            .map_err(|e| format!("atomic rename artifact `{}`: {e}", artifact_dest.display()))?;
+            .join(format!(".{abi_hex}.{art_hex}.artifact.bin.tmp.{pid}.{seq}"));
+        atomic_write_via_nofollow_temp(&artifact_tmp, &artifact_dest, slot.artifact_bytes())?;
 
-        let receipt_json = serde_json::json!({
-            "schema": "noble-iroh-slot-receipt/v1",
-            "status": "admitted_live_replayed",
-            "abi_id": abi_hex,
-            "artifact_blake3": slot.artifact_blake3().to_hex(),
-            "bundle_blake3": slot.bundle_blake3().to_hex(),
-            "step_bound": slot.rank().proven_step_bound(),
-            "stack_bytes": slot.rank().proven_stack_bytes(),
-            "artifact_len": slot.artifact_bytes().len(),
-            "checker_summary": slot.checker_summary(),
-        });
-        let receipt_bytes = serde_json::to_vec_pretty(&receipt_json)
-            .map_err(|e| format!("serialize slot receipt: {e}"))?;
+        // Step 2: Re-verify out_dir and atomically commit `<abi_id>.slot.json` as sole commit point.
+        let commit_res = (|| -> Result<(), String> {
+            verify_existing_dir_no_symlinks(&self.out_dir).map_err(|e| e.to_string())?;
+            let receipt_json = serde_json::json!({
+                "schema": "noble-iroh-slot-receipt/v1",
+                "status": "admitted_live_replayed",
+                "abi_id": abi_hex,
+                "artifact_blake3": art_hex,
+                "artifact_filename": artifact_filename,
+                "bundle_blake3": slot.bundle_blake3().to_hex(),
+                "step_bound": slot.rank().proven_step_bound(),
+                "stack_bytes": slot.rank().proven_stack_bytes(),
+                "artifact_len": slot.artifact_bytes().len(),
+                "checker_summary": slot.checker_summary(),
+            });
+            let receipt_bytes = serde_json::to_vec_pretty(&receipt_json)
+                .map_err(|e| format!("serialize slot receipt: {e}"))?;
 
-        let receipt_dest = self.receipt_path(slot.abi_id());
-        let receipt_tmp = self
-            .out_dir
-            .join(format!(".{abi_hex}.slot.json.tmp.{pid}.{seq}"));
-        fs::write(&receipt_tmp, &receipt_bytes)
-            .map_err(|e| format!("write temp receipt `{}`: {e}", receipt_tmp.display()))?;
-        fs::rename(&receipt_tmp, &receipt_dest)
-            .map_err(|e| format!("atomic rename receipt `{}`: {e}", receipt_dest.display()))?;
+            let receipt_dest = self.receipt_path(slot.abi_id());
+            let receipt_tmp = self
+                .out_dir
+                .join(format!(".{abi_hex}.slot.json.tmp.{pid}.{seq}"));
+            atomic_write_via_nofollow_temp(&receipt_tmp, &receipt_dest, &receipt_bytes)
+        })();
+
+        if let Err(err) = commit_res {
+            if !is_active_artifact && !artifact_existed_before {
+                let _ = fs::remove_file(&artifact_dest);
+            }
+            return Err(err);
+        }
 
         Ok(())
     }
@@ -364,6 +508,177 @@ mod tests {
         assert!(
             err_nested.to_string().contains("symlink"),
             "expected symlink error, got: {err_nested}"
+        );
+
+        // (a) Deterministic `..` symlink bypass: `/base/nonexistent/../link/child` MUST fail closed!
+        let bypass_path = base.join("nonexistent").join("..").join("link").join("child");
+        let err_bypass = AtomicFsSlotTable::new(bypass_path)
+            .expect_err("parent traversal `..` symlink bypass must be rejected");
+        assert!(
+            err_bypass.to_string().contains(".."),
+            "expected parent traversal rejection, got: {err_bypass}"
+        );
+        assert!(
+            !base.join("nonexistent").exists(),
+            "failed constructor must not create nonexistent directory before rejecting `..`"
+        );
+        assert!(
+            !real_dir.join("child").exists(),
+            "symlink target must remain untouched"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    fn make_verified_slot(abi_id: &AbiId, step_bound: u64, artifact: &[u8]) -> VerifiedImplSlot {
+        let bundle = ImplBundle::build(ImplBundleParams {
+            spec_id: SpecId::from_digest(Blake3Hex32::of_bytes(b"fs-slot-spec-2")),
+            contract_id: ContractId::from_digest(Blake3Hex32::of_bytes(b"fs-slot-contract-2")),
+            abi_id: abi_id.clone(),
+            isa_required: IsaTarget::X86_64Baseline,
+            claimed_step_bound: step_bound,
+            claimed_stack_bytes: 128,
+            artifact_bytes: artifact.to_vec(),
+            witness_payload: "test-witness".to_string(),
+        })
+        .expect("build bundle");
+        let wire = bundle.to_wire_bytes().expect("wire bytes");
+        let blob_hash = BundleHash::of_bytes(&wire);
+        let blobs = SingleBlobStore {
+            hash: blob_hash.clone(),
+            bytes: wire.clone(),
+        };
+        let index = SingleDocIndex {
+            entry: DocIndexEntry {
+                key: DocKey::Impl {
+                    abi_id: abi_id.clone(),
+                    artifact_blake3: bundle.artifact_blake3().clone(),
+                },
+                author: AuthorId::parse("peer-slot-helper").expect("author"),
+                blob_hash,
+                claimed_len: wire.len() as u64,
+            },
+        };
+        let mut engine = WorldStoreSyncEngine::new();
+        engine.subscribe(abi_id.clone());
+        let mut mem_slots = InMemorySlotTable::new();
+        let report = engine
+            .sync_once(&blobs, &index, &AlwaysAcceptVerifier, &mut mem_slots)
+            .expect("admit slot via WorldStoreSyncEngine");
+        assert_eq!(report.installed_or_swapped, 1);
+        mem_slots
+            .current_slot(abi_id)
+            .expect("admitted verified slot")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fs_slot_rejects_preplanted_symlink_at_temp_path() {
+        use std::os::unix::fs::symlink;
+
+        let base = unique_temp_dir("tmp-symlink");
+        let out_dir = base.join("out");
+        let victim = base.join("victim.txt");
+        fs::create_dir_all(&base).expect("create base");
+        fs::write(&victim, b"UNTOUCHED_VICTIM").expect("write victim");
+
+        let table = AtomicFsSlotTable::new(out_dir.clone()).expect("create slot table");
+        let abi_id = AbiId::from_digest(Blake3Hex32::of_bytes(b"tmp-symlink-abi"));
+        let slot = make_verified_slot(&abi_id, 50, b"\x48\x31\xc0\xc3");
+
+        let seq = 900_001u64;
+        let pid = std::process::id();
+        let abi_hex = abi_id.to_hex();
+        let art_hex = slot.artifact_blake3().to_hex();
+        let planted_art_tmp = table
+            .out_dir()
+            .join(format!(".{abi_hex}.{art_hex}.artifact.bin.tmp.{pid}.{seq}"));
+        symlink(&victim, &planted_art_tmp).expect("plant symlink at artifact temp path");
+
+        let err = table
+            .persist_slot_atomically_with_seq(&slot, seq)
+            .expect_err("pre-planted symlink at temp path MUST be rejected fail-closed");
+        assert!(
+            err.contains("create temp file"),
+            "expected temp creation failure, got: {err}"
+        );
+        assert_eq!(
+            fs::read(&victim).expect("read victim"),
+            b"UNTOUCHED_VICTIM",
+            "victim target of pre-planted symlink must remain untouched"
+        );
+        assert!(!table.receipt_path(&abi_id).exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fs_slot_receipt_failure_preserves_previous_active_artifact_and_zero_orphan_tmps() {
+        use std::os::unix::fs::symlink;
+
+        let base = unique_temp_dir("split-brain");
+        let out_dir = base.join("out");
+        let victim = base.join("receipt-victim.txt");
+        fs::create_dir_all(&base).expect("create base");
+        fs::write(&victim, b"RECEIPT_VICTIM").expect("write victim");
+
+        let mut table = AtomicFsSlotTable::new(out_dir.clone()).expect("create slot table");
+        let abi_id = AbiId::from_digest(Blake3Hex32::of_bytes(b"split-brain-abi"));
+
+        // Install v1 cleanly.
+        let v1_bytes = b"\x48\x31\xc0\xc3";
+        let v1 = make_verified_slot(&abi_id, 100, v1_bytes);
+        let outcome = table.install_or_swap(v1.clone()).expect("install v1");
+        assert!(matches!(outcome, SwapOutcome::InstalledInitial { .. }));
+
+        let v1_art_path = table.artifact_path(&abi_id);
+        let receipt_path = table.receipt_path(&abi_id);
+        assert_eq!(fs::read(&v1_art_path).expect("read v1 artifact"), v1_bytes);
+        let v1_receipt_before = fs::read_to_string(&receipt_path).expect("read v1 receipt");
+
+        // Attempt to persist v2 (strictly better rank) while `.slot.json` temp creation fails.
+        let v2_bytes = b"\x31\xc0\xc3";
+        let v2 = make_verified_slot(&abi_id, 40, v2_bytes);
+        let v2_art_path = table.content_addressed_artifact_path(&abi_id, v2.artifact_blake3());
+        let seq = 900_002u64;
+        let pid = std::process::id();
+        let planted_rcpt_tmp = table
+            .out_dir()
+            .join(format!(".{}.slot.json.tmp.{pid}.{seq}", abi_id.to_hex()));
+        symlink(&victim, &planted_rcpt_tmp).expect("block receipt temp path with symlink");
+
+        let err = table
+            .persist_slot_atomically_with_seq(&v2, seq)
+            .expect_err(".slot.json persistence failure must fail closed");
+        assert!(err.contains("create temp file"), "unexpected err: {err}");
+        // Remove the test-planted blocker so we can verify ZERO orphan `.tmp` files remain.
+        fs::remove_file(&planted_rcpt_tmp).expect("remove test blocker");
+
+        // Previous active v1 artifact & v1 `.slot.json` MUST remain completely untouched!
+        assert_eq!(
+            table.current_slot(&abi_id).expect("v1 still active").artifact_blake3(),
+            v1.artifact_blake3()
+        );
+        assert_eq!(fs::read(&v1_art_path).expect("v1 artifact intact"), v1_bytes);
+        assert_eq!(
+            fs::read_to_string(&receipt_path).expect("v1 receipt intact"),
+            v1_receipt_before
+        );
+        assert_eq!(fs::read(&victim).expect("victim untouched"), b"RECEIPT_VICTIM");
+        assert!(
+            !v2_art_path.exists(),
+            "uncommitted content-addressed v2 artifact must be rolled back on receipt failure"
+        );
+
+        let orphan_tmps: Vec<_> = fs::read_dir(table.out_dir())
+            .expect("read_dir")
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(
+            orphan_tmps.is_empty(),
+            "expected zero orphan .tmp files, found: {orphan_tmps:?}"
         );
 
         let _ = fs::remove_dir_all(&base);

@@ -414,13 +414,11 @@ theorem mldsa87_highBits_invariant_under_small_cs2
 Complete FIPS 204 ML-DSA-87 Fiat-Shamir with Aborts verification soundness theorem:
 whenever:
   1. `A*z = A*y + c*(A*s1)`, `t = A*s1 + s2`, `Power2Round(t) = (t1, t0)`,
-  2. `||z||_∞ < γ1 - β = 524168` (explicitly quantified!),
-  3. `||r0||_∞ < γ2 - β = 261768` (for `r0 = LowBits(w - c*s2)`),
-  4. `|c*s2| ≤ β = 120` and `|c*t0| < γ2 = 261888`,
+  2. `||r0||_∞ < γ2 - β = 261768` (for `r0 = LowBits(w - c*s2)`),
+  3. `|c*s2| ≤ β = 120` and `|c*t0| < γ2 = 261888`,
 then `UseHint(MakeHint(-c*t0, A*z - c*t1*2^13), A*z - c*t1*2^13) = HighBits(w) = w1`! -/
 theorem mldsa87_useHint_recovers_w1
-    (Az Ay As1 s2 c t t1 t0 : Int) (zNorm : Nat)
-    (_hzNorm : zNorm < dsaGamma1 - dsaBeta)
+    (Az Ay As1 s2 c t t1 t0 : Int)
     (hAz : Az = Ay + c * As1)
     (ht : t = As1 + s2)
     (hp2r : t1 * (dsaTwoPowD : Int) + t0 = t)
@@ -453,9 +451,8 @@ theorem mldsa87_useHint_recovers_w1
 /-- Constructive `NobleNonVacuous` witness proving ALL preconditions of
 `mldsa87_useHint_recovers_w1` are jointly satisfiable! -/
 theorem mldsa87_fiat_shamir_nonvacuous :
-    NobleNonVacuous (fun p : Int × Int × Int × Int × Int × Int × Int × Int × Nat =>
-      let (Az, Ay, As1, s2, c, t, t1, t0, zNorm) := p
-      zNorm < dsaGamma1 - dsaBeta ∧
+    NobleNonVacuous (fun p : Int × Int × Int × Int × Int × Int × Int × Int =>
+      let (Az, Ay, As1, s2, c, t, t1, t0) := p
       Az = Ay + c * As1 ∧
       t = As1 + s2 ∧
       t1 * (dsaTwoPowD : Int) + t0 = t ∧
@@ -464,34 +461,74 @@ theorem mldsa87_fiat_shamir_nonvacuous :
       (NobleMlDsa87Sem.lowBits (dsaModQNat (Ay - c * s2)) < dsaGamma2 - dsaBeta ∨
        dsaQ - (dsaGamma2 - dsaBeta) < NobleMlDsa87Sem.lowBits (dsaModQNat (Ay - c * s2)))) :=
   noble_nonvacuous_of_witness
-    (1047662, 1047552, 110, 10, 1, 120, 0, 120, 1000)
-    ⟨by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide,
+    (1047662, 1047552, 110, 10, 1, 120, 0, 120)
+    ⟨by decide, by decide, by decide, by decide, by decide, by decide, by decide,
      Or.inr (by decide)⟩
 
 /-! ============================================================================
-    SECTION 4: Fail-Closed ML-DSA-87 Verification Rejection Theorems
-               (Norm Violation, Hint-Weight Violation, 1-Bit Challenge Tamper)
+    SECTION 4: Fail-Closed ML-DSA-87 Verification & FIPS 204 §7.2 `HintBitUnpack`
+               (Norm, Hint-Weight, Monotonicity/Zero-Padding, 1-Bit Challenge Tamper)
     ============================================================================ -/
 
-/-- Pure FIPS 204 Algorithm 8 final acceptance check over `List UInt8` challenge hashes. -/
-def mlDsa87VerifyCheck (zNorm hintWeight : Nat) (cTilde cTildePrime : List UInt8) : Bool :=
+/-- Canonical FIPS 204 §7.2 `HintBitUnpack` encoded length for ML-DSA-87 (`ω + k = 75 + 8 = 83`). -/
+def dsaHintEncodedLen : Nat := dsaOmega + dsaK
+
+/-- Check that hint coefficient indices `hintBytes[lo .. hi)` are strictly increasing. -/
+def hintIndicesStrictlyIncreasing (hintBytes : List UInt8) (lo hi : Nat) : Bool :=
+  (List.range (hi - lo)).all (fun off =>
+    let j := lo + off
+    if j + 1 < hi then
+      decide ((hintBytes.getD j 0).toNat < (hintBytes.getD (j + 1) 0).toNat)
+    else
+      true)
+
+/-- Check that unused trailing hint positions `hintBytes[lo .. hi)` are all zero-padded. -/
+def hintTrailingAllZero (hintBytes : List UInt8) (lo hi : Nat) : Bool :=
+  (List.range (hi - lo)).all (fun off => decide (hintBytes.getD (lo + off) 0 = 0))
+
+/-- Canonical FIPS 204 §7.2 / Algorithm 21 `HintBitUnpack` validator for ML-DSA-87:
+  1. `hintBytes.length = ω + k = 83`.
+  2. Cumulative cuts `cuts[i] = hintBytes[75 + i]` satisfy `0 ≤ cuts[0] ≤ ... ≤ cuts[7] ≤ 75`.
+  3. Within each polynomial `i ∈ 0..7`, indices `hintBytes[prev .. cur)` are strictly increasing.
+  4. Trailing unused index bytes `hintBytes[cuts[7] .. 75)` are all zero. -/
+def hintBitUnpackValid (hintBytes : List UInt8) : Bool :=
+  decide (hintBytes.length = dsaHintEncodedLen) &&
+  (List.range dsaK).all (fun i =>
+    let prev := if i = 0 then 0 else (hintBytes.getD (dsaOmega + i - 1) 0).toNat
+    let cur  := (hintBytes.getD (dsaOmega + i) 0).toNat
+    decide (prev ≤ cur) &&
+    decide (cur ≤ dsaOmega) &&
+    hintIndicesStrictlyIncreasing hintBytes prev cur) &&
+  hintTrailingAllZero hintBytes (hintBytes.getD (dsaOmega + dsaK - 1) 0).toNat dsaOmega
+
+/-- Pure FIPS 204 Algorithm 8 final acceptance check over canonical `HintBitUnpack` hint encoding
+and `List UInt8` challenge hashes. -/
+def mlDsa87VerifyCheck (zNorm hintWeight : Nat) (hintBytes cTilde cTildePrime : List UInt8) : Bool :=
   decide (zNorm < dsaGamma1 - dsaBeta) &&
   decide (hintWeight ≤ dsaOmega) &&
+  hintBitUnpackValid hintBytes &&
+  decide (hintWeight = (hintBytes.getD (dsaOmega + dsaK - 1) 0).toNat) &&
   ctEqBytes cTilde cTildePrime
 
 /-- **Theorem (`mldsa87_verify_accept_iff`)**:
-`mlDsa87VerifyCheck` accepts iff `||z||_∞ < γ1 - β`, `weight(h) ≤ ω = 75`, and `c_tilde = c_tilde'`. -/
-theorem mldsa87_verify_accept_iff (zNorm hintWeight : Nat) (cTilde cTildePrime : List UInt8) :
-    mlDsa87VerifyCheck zNorm hintWeight cTilde cTildePrime = true ↔
-      (zNorm < dsaGamma1 - dsaBeta ∧ hintWeight ≤ dsaOmega ∧ cTilde = cTildePrime) := by
+`mlDsa87VerifyCheck` accepts iff `||z||_∞ < γ1 - β`, `weight(h) ≤ ω = 75`, `hintBitUnpackValid`
+passes (monotonic cuts, strictly increasing per-polynomial indices, trailing zero padding),
+`hintWeight` matches `cuts[k-1]`, and `c_tilde = c_tilde'`. -/
+theorem mldsa87_verify_accept_iff (zNorm hintWeight : Nat) (hintBytes cTilde cTildePrime : List UInt8) :
+    mlDsa87VerifyCheck zNorm hintWeight hintBytes cTilde cTildePrime = true ↔
+      (zNorm < dsaGamma1 - dsaBeta ∧
+       hintWeight ≤ dsaOmega ∧
+       hintBitUnpackValid hintBytes = true ∧
+       hintWeight = (hintBytes.getD (dsaOmega + dsaK - 1) 0).toNat ∧
+       cTilde = cTildePrime) := by
   unfold mlDsa87VerifyCheck
   simp only [Bool.and_eq_true, decide_eq_true_eq, ctEqBytes_iff_eq, and_assoc]
 
 /-- **Theorem (`mldsa87_rejects_norm_violation`)**:
 Any response norm violation `||z||_∞ ≥ γ1 - β = 524168` fails verification closed. -/
-theorem mldsa87_rejects_norm_violation (zNorm hintWeight : Nat) (cTilde cTildePrime : List UInt8)
+theorem mldsa87_rejects_norm_violation (zNorm hintWeight : Nat) (hintBytes cTilde cTildePrime : List UInt8)
     (hbad : dsaGamma1 - dsaBeta ≤ zNorm) :
-    mlDsa87VerifyCheck zNorm hintWeight cTilde cTildePrime = false := by
+    mlDsa87VerifyCheck zNorm hintWeight hintBytes cTilde cTildePrime = false := by
   unfold mlDsa87VerifyCheck
   have hf : decide (zNorm < dsaGamma1 - dsaBeta) = false := decide_eq_false (by omega)
   simp [hf]
@@ -499,18 +536,118 @@ theorem mldsa87_rejects_norm_violation (zNorm hintWeight : Nat) (cTilde cTildePr
 /-- **Theorem (`mldsa87_rejects_hint_weight_violation`)**:
 Any hint-weight overflow `weight(h) > ω = 75` fails verification closed. -/
 theorem mldsa87_rejects_hint_weight_violation (zNorm hintWeight : Nat)
-    (cTilde cTildePrime : List UInt8) (hbad : dsaOmega < hintWeight) :
-    mlDsa87VerifyCheck zNorm hintWeight cTilde cTildePrime = false := by
+    (hintBytes cTilde cTildePrime : List UInt8) (hbad : dsaOmega < hintWeight) :
+    mlDsa87VerifyCheck zNorm hintWeight hintBytes cTilde cTildePrime = false := by
   unfold mlDsa87VerifyCheck
   have hf : decide (hintWeight ≤ dsaOmega) = false := decide_eq_false (by omega)
   simp [hf]
 
+/-- **Theorem (`mldsa87_rejects_nonmonotonic_hint_cuts`)**:
+FIPS 204 §7.2 fail-closed theorem: if any polynomial `i < 8` has decreasing cumulative hint cuts
+(`cur < prev`), `hintBitUnpackValid` AND `mlDsa87VerifyCheck` both return `false`! -/
+theorem mldsa87_rejects_nonmonotonic_hint_cuts (zNorm hintWeight : Nat)
+    (hintBytes cTilde cTildePrime : List UInt8) (i : Nat) (hi : i < dsaK)
+    (hnonmono :
+      let prev := if i = 0 then 0 else (hintBytes.getD (dsaOmega + i - 1) 0).toNat
+      let cur  := (hintBytes.getD (dsaOmega + i) 0).toNat
+      cur < prev) :
+    hintBitUnpackValid hintBytes = false ∧
+    mlDsa87VerifyCheck zNorm hintWeight hintBytes cTilde cTildePrime = false := by
+  have hvalid : hintBitUnpackValid hintBytes = false := by
+    cases hv : hintBitUnpackValid hintBytes
+    · rfl
+    · exfalso
+      unfold hintBitUnpackValid at hv
+      simp only [Bool.and_eq_true, List.all_eq_true, List.mem_range] at hv
+      have hcut := hv.1.2 i hi
+      simp only [decide_eq_true_eq] at hcut
+      dsimp only at hnonmono hcut
+      omega
+  refine ⟨hvalid, ?_⟩
+  unfold mlDsa87VerifyCheck
+  simp [hvalid]
+
+/-- **Theorem (`mldsa87_rejects_nonmonotonic_hint_indices`)**:
+FIPS 204 §7.2 fail-closed theorem: if any polynomial `i < 8` contains adjacent hint indices
+`j, j + 1 ∈ [prev, cur)` that are NOT strictly increasing (`idx[j + 1] ≤ idx[j]`),
+`hintBitUnpackValid` AND `mlDsa87VerifyCheck` both return `false`! -/
+theorem mldsa87_rejects_nonmonotonic_hint_indices (zNorm hintWeight : Nat)
+    (hintBytes cTilde cTildePrime : List UInt8) (i j : Nat) (hi : i < dsaK)
+    (hlo : (if i = 0 then 0 else (hintBytes.getD (dsaOmega + i - 1) 0).toNat) ≤ j)
+    (hhi : j + 1 < (hintBytes.getD (dsaOmega + i) 0).toNat)
+    (hnoninc : (hintBytes.getD (j + 1) 0).toNat ≤ (hintBytes.getD j 0).toNat) :
+    hintBitUnpackValid hintBytes = false ∧
+    mlDsa87VerifyCheck zNorm hintWeight hintBytes cTilde cTildePrime = false := by
+  have hvalid : hintBitUnpackValid hintBytes = false := by
+    cases hv : hintBitUnpackValid hintBytes
+    · rfl
+    · exfalso
+      unfold hintBitUnpackValid at hv
+      simp only [Bool.and_eq_true, List.all_eq_true, List.mem_range] at hv
+      have hpoly := hv.1.2 i hi
+      have hinc := hpoly.2
+      unfold hintIndicesStrictlyIncreasing at hinc
+      simp only [List.all_eq_true, List.mem_range] at hinc
+      let prev := if i = 0 then 0 else (hintBytes.getD (dsaOmega + i - 1) 0).toNat
+      have hoff : j - prev < (hintBytes.getD (dsaOmega + i) 0).toNat - prev := by omega
+      have hj := hinc (j - prev) hoff
+      have heq : prev + (j - prev) = j := by omega
+      rw [heq] at hj
+      simp only [hhi, ↓reduceIte, decide_eq_true_eq] at hj
+      omega
+  refine ⟨hvalid, ?_⟩
+  unfold mlDsa87VerifyCheck
+  simp [hvalid]
+
+/-- **Theorem (`mldsa87_rejects_trailing_nonzero_hint_padding`)**:
+FIPS 204 §7.2 fail-closed theorem: if ANY unused trailing byte `j ∈ [cuts[7], 75)` is non-zero,
+`hintBitUnpackValid` AND `mlDsa87VerifyCheck` both return `false`! -/
+theorem mldsa87_rejects_trailing_nonzero_hint_padding (zNorm hintWeight : Nat)
+    (hintBytes cTilde cTildePrime : List UInt8) (j : Nat)
+    (hlo : (hintBytes.getD (dsaOmega + dsaK - 1) 0).toNat ≤ j)
+    (hhi : j < dsaOmega)
+    (hnz : hintBytes.getD j 0 ≠ 0) :
+    hintBitUnpackValid hintBytes = false ∧
+    mlDsa87VerifyCheck zNorm hintWeight hintBytes cTilde cTildePrime = false := by
+  have hvalid : hintBitUnpackValid hintBytes = false := by
+    cases hv : hintBitUnpackValid hintBytes
+    · rfl
+    · exfalso
+      unfold hintBitUnpackValid at hv
+      simp only [Bool.and_eq_true] at hv
+      have hpad := hv.2
+      unfold hintTrailingAllZero at hpad
+      simp only [List.all_eq_true, List.mem_range] at hpad
+      let lastCut := (hintBytes.getD (dsaOmega + dsaK - 1) 0).toNat
+      have hoff : j - lastCut < dsaOmega - lastCut := by omega
+      have hzero := hpad (j - lastCut) hoff
+      have heq : lastCut + (j - lastCut) = j := by omega
+      rw [heq] at hzero
+      exact hnz (of_decide_eq_true hzero)
+  refine ⟨hvalid, ?_⟩
+  unfold mlDsa87VerifyCheck
+  simp [hvalid]
+
+/-- Concrete FIPS 204 §7.2 `HintBitUnpack` positive + negative controls (pure kernel `rfl`):
+  1. Valid canonical 83-byte hint (indices `[3, 9]` in poly 0, zero padding, cuts `[2,2,...,2]`): accepted.
+  2. Non-monotonic indices `[9, 3]` in poly 0: rejected fail-closed.
+  3. Non-zero trailing byte at index 2 (`≥ cuts[7] = 2`): rejected fail-closed. -/
+theorem mldsa87_hintBitUnpack_concrete_controls :
+    let validHint : List UInt8 := [3, 9] ++ List.replicate 73 0 ++ List.replicate 8 2
+    let nonMonoHint : List UInt8 := [9, 3] ++ List.replicate 73 0 ++ List.replicate 8 2
+    let badPadHint : List UInt8 := [3, 9, 1] ++ List.replicate 72 0 ++ List.replicate 8 2
+    hintBitUnpackValid validHint = true ∧
+    hintBitUnpackValid nonMonoHint = false ∧
+    hintBitUnpackValid badPadHint = false :=
+  ⟨rfl, rfl, rfl⟩
+
 /-- **Theorem (`mldsa87_rejects_1bit_challenge_tamper`)**:
 Flipping ANY bit (`bit < 8`) at ANY byte position (`idx < 64`) in the 64-byte commitment
 challenge hash `c_tilde` fails verification closed! -/
-theorem mldsa87_rejects_1bit_challenge_tamper (zNorm hintWeight : Nat) (cTilde : List UInt8)
+theorem mldsa87_rejects_1bit_challenge_tamper (zNorm hintWeight : Nat)
+    (hintBytes cTilde : List UInt8)
     (hlen : cTilde.length = 64) (idx bit : Nat) (hidx : idx < 64) (hbit : bit < 8) :
-    mlDsa87VerifyCheck zNorm hintWeight cTilde (flipByteBit cTilde idx bit) = false := by
+    mlDsa87VerifyCheck zNorm hintWeight hintBytes cTilde (flipByteBit cTilde idx bit) = false := by
   unfold mlDsa87VerifyCheck
   have hidx' : idx < cTilde.length := by omega
   rw [ctEqBytes_flipByteBit_false cTilde idx bit hidx' hbit]

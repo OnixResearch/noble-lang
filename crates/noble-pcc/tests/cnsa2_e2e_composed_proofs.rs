@@ -1934,6 +1934,69 @@ fn run_live_cnsa2_option_b_certification(
         err_tampered_byte.code, err_tampered_byte.message
     );
 
+    // Negative Control A2a: mutating ONLY `expected_defs[0]` while leaving `binding.artifact_blake3`
+    // intact is rejected fail-closed by binding-consistency check (`E_OPTB_MISSING_ARTIFACT_BYTE_DEF`).
+    let mut mismatched_expected_def_binding = binding.clone();
+    mismatched_expected_def_binding.expected_defs[0] = OptionBExpectedDef {
+        name: spec.chunks_name.to_string(),
+        expected: OptionBExpectedDefValue::ByteListMatchingBlake3 {
+            is_chunked_list: true,
+            expected_blake3: tampered_artifact_blake3,
+            expected_len: spec.machine_bytes.len(),
+        },
+    };
+    let err_mismatched_def = checker
+        .certify_option_b_export(OptionBExportCertifyRequest {
+            raw_ndjson: probe_export.raw_ndjson(),
+            binding: &mismatched_expected_def_binding,
+            expected_theorem_ast: &expected_ast,
+            pinned_base: &pinned_base,
+            untrusted_manifest: &good_manifest,
+            pinned_lms_pubkey: &pubkey,
+            admitted_sw_imports: &[],
+        })
+        .expect_err("inconsistent expected_defs[0] vs binding.artifact_blake3 MUST fail closed");
+    assert_eq!(
+        err_mismatched_def.code, "E_OPTB_MISSING_ARTIFACT_BYTE_DEF",
+        "unexpected denial code for Negative Control A2a: {} ({})",
+        err_mismatched_def.code, err_mismatched_def.message
+    );
+
+    // Negative Control A2b: spoof `OPTB_BINDING_DEF_ARTIFACT` in the NDJSON to match the 1-bit
+    // tampered digest so BOTH `E_OPTB_MISSING_ARTIFACT_BYTE_DEF` AND `OPTB_BINDING_DEF_ARTIFACT`
+    // pass — genuinely exercising `ByteListMatchingBlake3` decoding & digest verification!
+    let real_art_hex = encode_hex(&binding.artifact_blake3);
+    let tampered_art_hex = encode_hex(&tampered_artifact_blake3);
+    let ndjson_str = std::str::from_utf8(probe_export.raw_ndjson()).expect("UTF-8 NDJSON");
+    assert!(
+        ndjson_str.contains(&real_art_hex),
+        "probe export NDJSON must contain bound artifact digest string"
+    );
+    let spoofed_art_ndjson = ndjson_str.replace(&real_art_hex, &tampered_art_hex);
+    let err_tampered_bytelist = checker
+        .certify_option_b_export(OptionBExportCertifyRequest {
+            raw_ndjson: spoofed_art_ndjson.as_bytes(),
+            binding: &tampered_byte_binding,
+            expected_theorem_ast: &expected_ast,
+            pinned_base: &pinned_base,
+            untrusted_manifest: &good_manifest,
+            pinned_lms_pubkey: &pubkey,
+            admitted_sw_imports: &[],
+        })
+        .expect_err("spoofed OPTB_BINDING_DEF_ARTIFACT with real chunks MUST fail ByteListMatchingBlake3");
+    assert_eq!(
+        err_tampered_bytelist.code, "E_OPTB_BINDING_MISMATCH",
+        "unexpected denial code for Negative Control A2b: {} ({})",
+        err_tampered_bytelist.code, err_tampered_bytelist.message
+    );
+    assert!(
+        err_tampered_bytelist
+            .message
+            .contains("artifact byte-list def"),
+        "Negative Control A2b must trigger ByteListMatchingBlake3 directly, got: {}",
+        err_tampered_bytelist.message
+    );
+
     // Negative Control B: tampered LMS manifest target_theorem_ast_blake3 MUST fail closed.
     let bad_ast_manifest = sign_manifest(
         &signer,

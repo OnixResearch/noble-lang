@@ -340,7 +340,7 @@ theorem kpke_decrypt_cancellation_mod_q
 /-- **Theorem (`kpke_decode_exact_under_noise_bound`)**:
 FIPS 203 ML-KEM-1024 noise-bound decoding theorem:
 for EVERY message bit `m ∈ {0, 1}` and EVERY integer noise `noise` with
-`|noise| < ceil(q/4) = 833` (i.e. `-832 ≤ noise ≤ 832`),
+`-832 ≤ noise ≤ 831` (strictly inside `floor(q/4) = 832`),
   `Compress_1((Decompress_1(m) + noise) mod 3329) = m`,
 and the division-free `mlkem1024_poly.nssa` reciprocal `compressFast 1` gives the exact same bit! -/
 theorem kpke_decode_exact_under_noise_bound (m : Nat) (hm : m = 0 ∨ m = 1)
@@ -390,47 +390,188 @@ theorem kpke_encrypt_decrypt_roundtrip
                1-Bit Flip Negative Control, & FIPS 203 §7.2 `ek` Validation
     ============================================================================ -/
 
+/-- Expected number of 12-bit public-key coefficients for ML-KEM-1024 (`k * n = 4 * 256 = 1024`). -/
+def kemEkCoeffsLen : Nat := kemK * kemN
+
+/-- FIPS 203 §7.2 encapsulation-key (`ek`) coefficient length & modulus validator:
+returns `0` iff `cs.length = 1024` AND every decoded 12-bit coefficient is strictly `< 3329`,
+else `-22` (`-EINVAL`). -/
+def validateEkCoeffs (cs : List Nat) : Int :=
+  if decide (cs.length = kemEkCoeffsLen) && cs.all (fun c => decide (c < kemQ)) then 0 else -22
+
+/-- **Theorem (`validateEkCoeffs_accept_iff`)**:
+`validateEkCoeffs cs = 0` iff `cs.length = 1024` AND every coefficient in `cs` is strictly `< 3329`. -/
+theorem validateEkCoeffs_accept_iff (cs : List Nat) :
+    validateEkCoeffs cs = 0 ↔ cs.length = 1024 ∧ ∀ c ∈ cs, c < kemQ := by
+  unfold validateEkCoeffs kemEkCoeffsLen kemK kemN
+  cases hlen : decide (cs.length = 4 * 256)
+  · simp only [Bool.false_and, Bool.false_eq_true, ↓reduceIte]
+    constructor
+    · intro h; omega
+    · intro ⟨hl, _⟩
+      have ht : decide (cs.length = 4 * 256) = true := decide_eq_true (by omega)
+      rw [ht] at hlen; cases hlen
+  · simp only [Bool.true_and]
+    cases hall : cs.all (fun c => decide (c < kemQ))
+    · simp only [Bool.false_eq_true, ↓reduceIte]
+      constructor
+      · intro h; omega
+      · intro ⟨_, h⟩
+        have ht : cs.all (fun c => decide (c < kemQ)) = true :=
+          List.all_eq_true.mpr (fun c hc => decide_eq_true (h c hc))
+        rw [ht] at hall; cases hall
+    · simp only [↓reduceIte, true_iff]
+      refine ⟨by have := of_decide_eq_true hlen; omega, ?_⟩
+      intro c hc
+      exact of_decide_eq_true (List.all_eq_true.mp hall c hc)
+
+/-- **Theorem (`validateEkCoeffs_rejects_wrong_len`)**:
+FIPS 203 §7.2 fail-closed binding: if `cs.length ≠ 1024`, `validateEkCoeffs cs = -22`! -/
+theorem validateEkCoeffs_rejects_wrong_len (cs : List Nat) (hlen : cs.length ≠ 1024) :
+    validateEkCoeffs cs = -22 := by
+  unfold validateEkCoeffs kemEkCoeffsLen kemK kemN
+  have hf : decide (cs.length = 4 * 256) = false := decide_eq_false (by omega)
+  rw [hf]
+  rfl
+
+/-- **Theorem (`validateEkCoeffs_rejects_ge_q`)**:
+FIPS 203 §7.2 fail-closed binding: if ANY coefficient `c ∈ cs` satisfies `c ≥ 3329`,
+`validateEkCoeffs cs = -22`! -/
+theorem validateEkCoeffs_rejects_ge_q (cs : List Nat) (c : Nat) (hmem : c ∈ cs) (hge : kemQ ≤ c) :
+    validateEkCoeffs cs = -22 := by
+  unfold validateEkCoeffs
+  have hfalse : cs.all (fun x => decide (x < kemQ)) = false := by
+    cases h : cs.all (fun x => decide (x < kemQ))
+    · rfl
+    · have hlt := of_decide_eq_true (List.all_eq_true.mp h c hmem)
+      omega
+  rw [hfalse, Bool.and_false]
+  rfl
+
+/-- **Theorem (`ek_byteDecode12_rejects_ge_q`)**:
+Binds FIPS 203 §7.2 `ByteDecode_12` pair validation (`NobleMlKem1024Sem.byteDecode12PairChecked`)
+directly to `validateEkCoeffs`: if either decoded 12-bit coefficient is `≥ 3329`, BOTH
+`byteDecode12PairChecked` returns `none` AND any `ek` coefficient vector `cs` containing
+that decoded pair fails closed with `validateEkCoeffs cs = -22`. -/
+theorem ek_byteDecode12_rejects_ge_q (b0 b1 b2 : Nat) (cs : List Nat)
+    (hmemA : (NobleMlKem1024Sem.byteDecode12Pair b0 b1 b2).1 ∈ cs)
+    (hmemB : (NobleMlKem1024Sem.byteDecode12Pair b0 b1 b2).2 ∈ cs)
+    (hbad : kemQ ≤ (NobleMlKem1024Sem.byteDecode12Pair b0 b1 b2).1 ∨
+            kemQ ≤ (NobleMlKem1024Sem.byteDecode12Pair b0 b1 b2).2) :
+    NobleMlKem1024Sem.byteDecode12PairChecked b0 b1 b2 = none ∧
+    validateEkCoeffs cs = -22 := by
+  constructor
+  · unfold NobleMlKem1024Sem.byteDecode12PairChecked NobleMlKem1024Sem.q kemQ at *
+    dsimp only
+    have hnot : ¬((NobleMlKem1024Sem.byteDecode12Pair b0 b1 b2).1 < 3329 ∧
+                  (NobleMlKem1024Sem.byteDecode12Pair b0 b1 b2).2 < 3329) := by omega
+    simp [hnot]
+  · rcases hbad with h1 | h2
+    · exact validateEkCoeffs_rejects_ge_q cs _ hmemA h1
+    · exact validateEkCoeffs_rejects_ge_q cs _ hmemB h2
+
 /-- Constant-time byte-slice selector over `List UInt8`: returns `kReal` when `ok = true`,
 else implicit-rejection key `kRej`. -/
 def ctSelectBytes (ok : Bool) (kReal kRej : List UInt8) : List UInt8 :=
   if ok then kReal else kRej
 
-/-- Abstract FIPS 203 Algorithm 18 `ML-KEM.Decaps_internal` (Fujisaki-Okamoto transform):
-parameterized over oracle hash functions `G, H, J` and K-PKE `kpkeEnc, kpkeDec`, using
-the verified constant-time byte-equality checker `NobleReflectiveRingSem.ctEqBytes`. -/
+/-- Abstract FIPS 203 Algorithm 18 `ML-KEM.Decaps_internal` (Fujisaki-Okamoto transform)
+with wired FIPS 203 §7.2 `validateEkCoeffs` input validation: fails closed (`none`) if
+`validateEkCoeffs (decodeEkCoeffs ek) ≠ 0`, otherwise executes FO re-encryption and
+returns `some` via `NobleReflectiveRingSem.ctEqBytes`. -/
 def mlKemDecaps
     (G : List UInt8 → List UInt8 × List UInt8)
     (H : List UInt8 → List UInt8)
     (J : List UInt8 → List UInt8)
     (kpkeEnc : List UInt8 → List UInt8 → List UInt8 → List UInt8)
     (kpkeDec : List UInt8 → List UInt8 → List UInt8)
-    (dkPke ek z ct : List UInt8) : List UInt8 :=
-  let mPrime := kpkeDec dkPke ct
-  let gr := G (mPrime ++ H ek)
-  let kPrime := gr.1
-  let rPrime := gr.2
-  let kBar := J (z ++ ct)
-  let ctPrime := kpkeEnc ek mPrime rPrime
-  ctSelectBytes (ctEqBytes ctPrime ct) kPrime kBar
+    (decodeEkCoeffs : List UInt8 → List Nat)
+    (dkPke ek z ct : List UInt8) : Option (List UInt8) :=
+  if validateEkCoeffs (decodeEkCoeffs ek) != 0 then
+    none
+  else
+    let mPrime := kpkeDec dkPke ct
+    let gr := G (mPrime ++ H ek)
+    let kPrime := gr.1
+    let rPrime := gr.2
+    let kBar := J (z ++ ct)
+    let ctPrime := kpkeEnc ek mPrime rPrime
+    some (ctSelectBytes (ctEqBytes ctPrime ct) kPrime kBar)
+
+/-- **Theorem (`mlKemDecaps_rejects_invalid_ek`)**:
+Fail-closed FIPS 203 §7.2 gate wired directly into `mlKemDecaps`: whenever
+`validateEkCoeffs (decodeEkCoeffs ek) ≠ 0`, `mlKemDecaps` returns `none`. -/
+theorem mlKemDecaps_rejects_invalid_ek
+    (G : List UInt8 → List UInt8 × List UInt8)
+    (H : List UInt8 → List UInt8)
+    (J : List UInt8 → List UInt8)
+    (kpkeEnc : List UInt8 → List UInt8 → List UInt8 → List UInt8)
+    (kpkeDec : List UInt8 → List UInt8 → List UInt8)
+    (decodeEkCoeffs : List UInt8 → List Nat)
+    (dkPke ek z ct : List UInt8)
+    (hbad : validateEkCoeffs (decodeEkCoeffs ek) ≠ 0) :
+    mlKemDecaps G H J kpkeEnc kpkeDec decodeEkCoeffs dkPke ek z ct = none := by
+  unfold mlKemDecaps
+  have hne : (validateEkCoeffs (decodeEkCoeffs ek) != 0) = true := by
+    simp [bne_iff_ne, hbad]
+  rw [hne]
+  rfl
+
+/-- **Theorem (`mlKemDecaps_rejects_ek_coeff_ge_q`)**:
+If ANY decoded 12-bit coefficient of `ek` is `≥ 3329`, `mlKemDecaps` fails closed (`none`). -/
+theorem mlKemDecaps_rejects_ek_coeff_ge_q
+    (G : List UInt8 → List UInt8 × List UInt8)
+    (H : List UInt8 → List UInt8)
+    (J : List UInt8 → List UInt8)
+    (kpkeEnc : List UInt8 → List UInt8 → List UInt8 → List UInt8)
+    (kpkeDec : List UInt8 → List UInt8 → List UInt8)
+    (decodeEkCoeffs : List UInt8 → List Nat)
+    (dkPke ek z ct : List UInt8) (c : Nat)
+    (hmem : c ∈ decodeEkCoeffs ek) (hge : kemQ ≤ c) :
+    mlKemDecaps G H J kpkeEnc kpkeDec decodeEkCoeffs dkPke ek z ct = none := by
+  apply mlKemDecaps_rejects_invalid_ek
+  rw [validateEkCoeffs_rejects_ge_q (decodeEkCoeffs ek) c hmem hge]
+  omega
+
+/-- **Theorem (`mlKemDecaps_rejects_ek_wrong_len`)**:
+If `decodeEkCoeffs ek` does not have exact ML-KEM-1024 length `1024`, `mlKemDecaps` fails closed (`none`). -/
+theorem mlKemDecaps_rejects_ek_wrong_len
+    (G : List UInt8 → List UInt8 × List UInt8)
+    (H : List UInt8 → List UInt8)
+    (J : List UInt8 → List UInt8)
+    (kpkeEnc : List UInt8 → List UInt8 → List UInt8 → List UInt8)
+    (kpkeDec : List UInt8 → List UInt8 → List UInt8)
+    (decodeEkCoeffs : List UInt8 → List Nat)
+    (dkPke ek z ct : List UInt8)
+    (hlen : (decodeEkCoeffs ek).length ≠ 1024) :
+    mlKemDecaps G H J kpkeEnc kpkeDec decodeEkCoeffs dkPke ek z ct = none := by
+  apply mlKemDecaps_rejects_invalid_ek
+  rw [validateEkCoeffs_rejects_wrong_len (decodeEkCoeffs ek) hlen]
+  omega
 
 /-- **Theorem (`mlKemDecaps_both_branches`)**:
-Complete Fujisaki-Okamoto (`FO`) `ML-KEM.Decaps_internal` theorem proving BOTH branches:
-  1. Valid ciphertext (`ct' = ct`): returns the exact shared secret `K = (G (m' || H(ek))).1`.
-  2. Tampered ciphertext (`ct' ≠ ct`): deterministically selects the implicit-rejection key
-     `K_bar = J(z || ct)` with zero leak of `K'`. -/
+Complete Fujisaki-Okamoto (`FO`) `ML-KEM.Decaps_internal` theorem proving BOTH branches
+for any FIPS 203 §7.2 validated encapsulation key (`validateEkCoeffs (decodeEkCoeffs ek) = 0`):
+  1. Valid ciphertext (`ct' = ct`): returns `some K = some (G (m' || H(ek))).1`.
+  2. Tampered ciphertext (`ct' ≠ ct`): deterministically selects `some K_bar = some (J(z || ct))`
+     with zero leak of `K'`. -/
 theorem mlKemDecaps_both_branches
     (G : List UInt8 → List UInt8 × List UInt8)
     (H : List UInt8 → List UInt8)
     (J : List UInt8 → List UInt8)
     (kpkeEnc : List UInt8 → List UInt8 → List UInt8 → List UInt8)
     (kpkeDec : List UInt8 → List UInt8 → List UInt8)
-    (dkPke ek z ct : List UInt8) :
+    (decodeEkCoeffs : List UInt8 → List Nat)
+    (dkPke ek z ct : List UInt8)
+    (hek : validateEkCoeffs (decodeEkCoeffs ek) = 0) :
     let mPrime := kpkeDec dkPke ct
     let gr := G (mPrime ++ H ek)
     let ctPrime := kpkeEnc ek mPrime gr.2
-    (ctPrime = ct → mlKemDecaps G H J kpkeEnc kpkeDec dkPke ek z ct = gr.1) ∧
-    (ctPrime ≠ ct → mlKemDecaps G H J kpkeEnc kpkeDec dkPke ek z ct = J (z ++ ct)) := by
+    (ctPrime = ct → mlKemDecaps G H J kpkeEnc kpkeDec decodeEkCoeffs dkPke ek z ct = some gr.1) ∧
+    (ctPrime ≠ ct → mlKemDecaps G H J kpkeEnc kpkeDec decodeEkCoeffs dkPke ek z ct = some (J (z ++ ct))) := by
   dsimp only [mlKemDecaps, ctSelectBytes]
+  rw [hek]
+  simp only [bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
   constructor
   · intro heq
     rw [heq, ctEqBytes_refl]
@@ -444,29 +585,31 @@ theorem mlKemDecaps_both_branches
     rfl
 
 /-- **Theorem (`mlKemDecaps_one_bit_flip_implicit_reject`)**:
-Universal 1-bit flip FO negative control: flipping ANY bit (`bit < 8`) at ANY byte position
-(`idx < ct.length`) of a valid ciphertext `ct` such that re-encryption does not match the
-flipped ciphertext deterministically yields `J(z || flipByteBit ct idx bit)`! -/
+Universal 1-bit flip FO negative control: for any validated `ek`, flipping ANY bit (`bit < 8`)
+at ANY byte position (`idx < ct.length`) of a valid ciphertext `ct` such that re-encryption
+does not match the flipped ciphertext deterministically yields `some (J(z || flipByteBit ct idx bit))`! -/
 theorem mlKemDecaps_one_bit_flip_implicit_reject
     (G : List UInt8 → List UInt8 × List UInt8)
     (H : List UInt8 → List UInt8)
     (J : List UInt8 → List UInt8)
     (kpkeEnc : List UInt8 → List UInt8 → List UInt8 → List UInt8)
     (kpkeDec : List UInt8 → List UInt8 → List UInt8)
+    (decodeEkCoeffs : List UInt8 → List Nat)
     (dkPke ek z ct : List UInt8)
+    (hek : validateEkCoeffs (decodeEkCoeffs ek) = 0)
     (idx bit : Nat) (hidx : idx < ct.length) (hbit : bit < 8)
     (hreenc :
       let badCt := flipByteBit ct idx bit
       let mPrime := kpkeDec dkPke badCt
       kpkeEnc ek mPrime (G (mPrime ++ H ek)).2 = ct) :
     let badCt := flipByteBit ct idx bit
-    mlKemDecaps G H J kpkeEnc kpkeDec dkPke ek z badCt = J (z ++ badCt) := by
+    mlKemDecaps G H J kpkeEnc kpkeDec decodeEkCoeffs dkPke ek z badCt = some (J (z ++ badCt)) := by
   dsimp only at hreenc ⊢
   have hne : kpkeEnc ek (kpkeDec dkPke (flipByteBit ct idx bit))
       (G (kpkeDec dkPke (flipByteBit ct idx bit) ++ H ek)).2 ≠ flipByteBit ct idx bit := by
     rw [hreenc]
     exact (flipByteBit_ne ct idx bit hidx hbit).symm
-  exact (mlKemDecaps_both_branches G H J kpkeEnc kpkeDec dkPke ek z (flipByteBit ct idx bit)).2 hne
+  exact (mlKemDecaps_both_branches G H J kpkeEnc kpkeDec decodeEkCoeffs dkPke ek z (flipByteBit ct idx bit) hek).2 hne
 
 /-- Concrete 1-bit flip FO negative control (pure kernel `rfl`). -/
 theorem mlKemDecaps_concrete_1bit_flip_control :
@@ -477,63 +620,6 @@ theorem mlKemDecaps_concrete_1bit_flip_control :
     ctSelectBytes (ctEqBytes ct ct) kPrime kBar = kPrime ∧
     ctSelectBytes (ctEqBytes ct badCt) kPrime kBar = kBar :=
   ⟨rfl, rfl⟩
-
-/-- FIPS 203 §7.2 encapsulation-key (`ek`) coefficient modulus validator:
-returns `0` iff every decoded 12-bit coefficient is strictly `< 3329`, else `-22` (`-EINVAL`). -/
-def validateEkCoeffs (cs : List Nat) : Int :=
-  if cs.all (fun c => decide (c < kemQ)) then 0 else -22
-
-/-- **Theorem (`validateEkCoeffs_accept_iff`)**:
-`validateEkCoeffs cs = 0` iff every coefficient in `cs` is strictly `< 3329`. -/
-theorem validateEkCoeffs_accept_iff (cs : List Nat) :
-    validateEkCoeffs cs = 0 ↔ ∀ c ∈ cs, c < kemQ := by
-  unfold validateEkCoeffs
-  cases hall : cs.all (fun c => decide (c < kemQ))
-  · simp only [Bool.false_eq_true, ↓reduceIte]
-    constructor
-    · intro h; omega
-    · intro h
-      have ht : cs.all (fun c => decide (c < kemQ)) = true :=
-        List.all_eq_true.mpr (fun c hc => decide_eq_true (h c hc))
-      rw [ht] at hall; cases hall
-  · simp only [↓reduceIte, true_iff]
-    intro c hc
-    exact of_decide_eq_true (List.all_eq_true.mp hall c hc)
-
-/-- **Theorem (`validateEkCoeffs_rejects_ge_q`)**:
-FIPS 203 §7.2 fail-closed binding: if ANY coefficient `c ∈ cs` satisfies `c ≥ 3329`,
-`validateEkCoeffs cs = -22`! -/
-theorem validateEkCoeffs_rejects_ge_q (cs : List Nat) (c : Nat) (hmem : c ∈ cs) (hge : kemQ ≤ c) :
-    validateEkCoeffs cs = -22 := by
-  unfold validateEkCoeffs
-  have hfalse : cs.all (fun x => decide (x < kemQ)) = false := by
-    cases h : cs.all (fun x => decide (x < kemQ))
-    · rfl
-    · have hlt := of_decide_eq_true (List.all_eq_true.mp h c hmem)
-      omega
-  rw [hfalse]
-  rfl
-
-/-- **Theorem (`ek_byteDecode12_rejects_ge_q`)**:
-Binds FIPS 203 §7.2 `ByteDecode_12` pair validation (`NobleMlKem1024Sem.byteDecode12PairChecked`)
-directly to `validateEkCoeffs`: if either decoded 12-bit coefficient is `≥ 3329`, BOTH
-`byteDecode12PairChecked` returns `none` AND `validateEkCoeffs [a, b] = -22`. -/
-theorem ek_byteDecode12_rejects_ge_q (b0 b1 b2 : Nat)
-    (hbad : kemQ ≤ (NobleMlKem1024Sem.byteDecode12Pair b0 b1 b2).1 ∨
-            kemQ ≤ (NobleMlKem1024Sem.byteDecode12Pair b0 b1 b2).2) :
-    let (a, b) := NobleMlKem1024Sem.byteDecode12Pair b0 b1 b2
-    NobleMlKem1024Sem.byteDecode12PairChecked b0 b1 b2 = none ∧
-    validateEkCoeffs [a, b] = -22 := by
-  dsimp only
-  constructor
-  · unfold NobleMlKem1024Sem.byteDecode12PairChecked NobleMlKem1024Sem.q kemQ at *
-    dsimp only
-    have hnot : ¬((NobleMlKem1024Sem.byteDecode12Pair b0 b1 b2).1 < 3329 ∧
-                  (NobleMlKem1024Sem.byteDecode12Pair b0 b1 b2).2 < 3329) := by omega
-    simp [hnot]
-  · rcases hbad with h1 | h2
-    · exact validateEkCoeffs_rejects_ge_q _ _ (by simp) h1
-    · exact validateEkCoeffs_rejects_ge_q _ _ (by simp) h2
 
 /-! ============================================================================
     SECTION 5: Verbatim 922-Byte x86-64 Constant-Time FO Select Refinement
