@@ -1,0 +1,250 @@
+// Wave 15 Goose-Inspired Track #1: Verified `checkfree` Validated-Index Domain CSR Graph BFS.
+//
+// Inspired by Goose (`aardappel/goose`) validated index domains (`u32 in nodes`, `u32 upto edges`)
+// + `checkfree fn bfs`: validate CSR indices ONCE at the boundary (`op = 0`), then execute the
+// hot graph traversal (`op = 1`) with ZERO per-edge or per-vertex bounds checks or masks inside
+// the inner loop — and prove the entire boundary-validation -> checkfree traversal -> exact x86-64
+// machine bytes end-to-end in pure Lean 4.35 (`NobleCheckFreeCsrBfsE2E.lean`)!
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   rdi = %graph : u8* (20,496 B, read-only)
+//   rsi = %work  : u8* ( 8,192 B, writable, disjoint from %graph)
+//   rdx = %op    : i64
+//   rcx = %src   : i64 (source vertex index for op=1, op=2; ignored for op=0)
+//   rax = result : i64
+//
+// `%graph` layout (little-endian u32, 20,496 B total):
+//   [   0..    4)  num_nodes    : u32  (must satisfy 1 <= num_nodes <= 1024)
+//   [   4..    8)  num_edges    : u32  (must satisfy 0 <= num_edges <= 4096)
+//   [   8.. 4108)  row_offsets  : u32[1025] (`row_offsets[u]` at byte `8 + 4*u`, `u <= num_nodes`)
+//   [4108.. 4112)  reserved pad : 4 B  (unused; keeps `col_idx` 16-byte aligned)
+//   [4112..20496)  col_idx      : u32[4096] (`col_idx[e]` at byte `4112 + 4*e`, `e < num_edges`)
+//
+// `%work` layout (little-endian u32, 8,192 B total):
+//   [   0.. 4096)  dist         : u32[1024] (`0xFFFFFFFF` = unvisited; `dist[u]` at byte `4*u`)
+//   [4096.. 8192)  queue        : u32[1024] (BFS FIFO queue; `queue[i]` at byte `4096 + 4*i`)
+//
+// Operations (`%op`):
+//   0 validate_csr  : Validates `CsrValid`:
+//                       1 <= num_nodes <= 1024, num_edges <= 4096,
+//                       row_offsets[0] == 0, row_offsets[num_nodes] == num_edges,
+//                       forall u < num_nodes: row_offsets[u] <= row_offsets[u+1] <= num_edges,
+//                       forall e < num_edges: col_idx[e] < num_nodes (`u32 in nodes`).
+//                     Returns 0 if valid, -22 (`E_CSR_INVALID`) fail-closed; ZERO mutation.
+//   1 bfs_checkfree : Requires `src < num_nodes` and `1 <= num_nodes <= 1024` (else -22, 0 writes).
+//                     Under `CsrValid` (established by op=0), executes CSR BFS with ZERO per-edge
+//                     bounds checks or masks inside the inner relaxation loop! Writes shortest-path
+//                     hop counts to `work.dist[0..num_nodes]` and returns reachable node count.
+//   2 bfs_checked   : Exact same CSR BFS WITH defensive per-edge bounds checks (`e < num_edges`,
+//                     `v < num_nodes`, `q_tail < num_nodes`) inside the inner loop, for honest
+//                     same-compiler A/B benchmarking and exact Lean equivalence (`op=1 == op=2`).
+//   other           : Returns -44 (`E_INVALID_OP`) fail-closed with ZERO mutation.
+@pre readable_const 0 20496
+@pre writable_const 1 8192
+fn csr_bfs_checkfree_exec(buf.u8 %graph, buf.u8 %work, %op: i64, %src: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c4 = const 4
+  %c8 = const 8
+  %c12 = const 12
+  %c1024 = const 1024
+  %c4096 = const 4096
+  %c4112 = const 4112
+  %inf = const 4294967295
+  %e_invalid = const -22
+
+  %row_base = i64.add %graph, %c8
+  %row_base_p4 = i64.add %graph, %c12
+  %col_base = i64.add %graph, %c4112
+  %q_base = i64.add %work, %c4096
+
+  let mut %ret = -44
+  let mut %qh = 0
+  let mut %qt = 0
+  let mut %v_cur = 0
+  let mut %off_cur = 0
+  let mut %dv_cur = 0
+  let mut %nd_cur = 0
+
+  %is_val = i64.eq %op, %c0
+  if %is_val {
+    %ret = copy %e_invalid
+    %nn0 = buf.load.u32 %graph, %c0
+    %ne0 = buf.load.u32 %graph, %c4
+    %nn_ge1 = i64.uge %nn0, %c1
+    %nn_le = i64.ule %nn0, %c1024
+    %ne_le = i64.ule %ne0, %c4096
+    %hdr_t0 = i64.and %nn_ge1, %nn_le
+    %hdr_ok = i64.and %hdr_t0, %ne_le
+    if %hdr_ok {
+      %r0_first = buf.load.u32 %row_base, %c0
+      %first_ok = i64.eq %r0_first, %c0
+      %nn_off = i64.shl %nn0, %c2
+      %r0_last = buf.load.u32 %row_base, %nn_off
+      %last_ok = i64.eq %r0_last, %ne0
+      let mut %csr_ok = 0
+      %end_ok = i64.and %first_ok, %last_ok
+      %csr_ok = copy %end_ok
+      for %u0 in 0..%nn0 {
+        %u0_off = i64.shl %u0, %c2
+        %ru = buf.load.u32 %row_base, %u0_off
+        %ru1 = buf.load.u32 %row_base_p4, %u0_off
+        %mono_ok = i64.ule %ru, %ru1
+        %bound_ok = i64.ule %ru1, %ne0
+        %step_ok = i64.and %mono_ok, %bound_ok
+        %csr_ok = i64.and %csr_ok, %step_ok
+      }
+      for %e0 in 0..%ne0 {
+        %e0_off = i64.shl %e0, %c2
+        %dst0 = buf.load.u32 %col_base, %e0_off
+        %dst_ok = i64.ult %dst0, %nn0
+        %csr_ok = i64.and %csr_ok, %dst_ok
+      }
+      if %csr_ok {
+        %ret = copy %c0
+      } else {
+      }
+    } else {
+    }
+  } else {
+    %is_cf = i64.eq %op, %c1
+    if %is_cf {
+      %ret = copy %e_invalid
+      %nn1 = buf.load.u32 %graph, %c0
+      %nn1_ge1 = i64.uge %nn1, %c1
+      %nn1_le = i64.ule %nn1, %c1024
+      %src1_ok = i64.ult %src, %nn1
+      %p1_t0 = i64.and %nn1_ge1, %nn1_le
+      %p1_ok = i64.and %p1_t0, %src1_ok
+      if %p1_ok {
+        for %i1 in 0..%nn1 {
+          %off_cur = i64.shl %i1, %c2
+          buf.store.u32 %work, %off_cur, %inf
+        }
+        %off_cur = i64.shl %src, %c2
+        buf.store.u32 %work, %off_cur, %c0
+        buf.store.u32 %q_base, %c0, %src
+        %qh = copy %c0
+        %qt = copy %c1
+        for %step1 in 0..%nn1 {
+          %has1 = i64.ult %qh, %qt
+          if %has1 {
+            %off_cur = i64.shl %qh, %c2
+            %u1 = buf.load.u32 %q_base, %off_cur
+            %qh = i64.add %qh, %c1
+            %off_cur = i64.shl %u1, %c2
+            %du1 = buf.load.u32 %work, %off_cur
+            %nd_cur = i64.add %du1, %c1
+            %rs1 = buf.load.u32 %row_base, %off_cur
+            %re1 = buf.load.u32 %row_base_p4, %off_cur
+            %deg1 = i64.sub %re1, %rs1
+            %rs1_off = i64.shl %rs1, %c2
+            %eb1 = i64.add %col_base, %rs1_off
+            for %er1 in 0..%deg1 {
+              %off_cur = i64.shl %er1, %c2
+              %v_cur = buf.load.u32 %eb1, %off_cur
+              %off_cur = i64.shl %v_cur, %c2
+              %dv_cur = buf.load.u32 %work, %off_cur
+              %dv_cur = i64.eq %dv_cur, %inf
+              if %dv_cur {
+                buf.store.u32 %work, %off_cur, %nd_cur
+                %off_cur = i64.shl %qt, %c2
+                buf.store.u32 %q_base, %off_cur, %v_cur
+                %qt = i64.add %qt, %c1
+              } else {
+              }
+            }
+          } else {
+          }
+        }
+        %ret = copy %qt
+      } else {
+      }
+    } else {
+      %is_chk = i64.eq %op, %c2
+      if %is_chk {
+        %ret = copy %e_invalid
+        %nn2 = buf.load.u32 %graph, %c0
+        %ne2 = buf.load.u32 %graph, %c4
+        %nn2_ge1 = i64.uge %nn2, %c1
+        %nn2_le = i64.ule %nn2, %c1024
+        %ne2_le = i64.ule %ne2, %c4096
+        %src2_ok = i64.ult %src, %nn2
+        %p2_t0 = i64.and %nn2_ge1, %nn2_le
+        %p2_t1 = i64.and %p2_t0, %ne2_le
+        %p2_ok = i64.and %p2_t1, %src2_ok
+        if %p2_ok {
+          for %i2 in 0..%nn2 {
+            %off_cur = i64.shl %i2, %c2
+            buf.store.u32 %work, %off_cur, %inf
+          }
+          %off_cur = i64.shl %src, %c2
+          buf.store.u32 %work, %off_cur, %c0
+          buf.store.u32 %q_base, %c0, %src
+          %qh = copy %c0
+          %qt = copy %c1
+          for %step2 in 0..%nn2 {
+            %has2 = i64.ult %qh, %qt
+            %qh2_in = i64.ult %qh, %nn2
+            %pop2_ok = i64.and %has2, %qh2_in
+            if %pop2_ok {
+              %off_cur = i64.shl %qh, %c2
+              %u2 = buf.load.u32 %q_base, %off_cur
+              %qh = i64.add %qh, %c1
+              %u2_in = i64.ult %u2, %nn2
+              if %u2_in {
+                %off_cur = i64.shl %u2, %c2
+                %du2 = buf.load.u32 %work, %off_cur
+                %nd_cur = i64.add %du2, %c1
+                %rs2 = buf.load.u32 %row_base, %off_cur
+                %re2 = buf.load.u32 %row_base_p4, %off_cur
+                %r2_mono = i64.ule %rs2, %re2
+                %r2_bnd = i64.ule %re2, %ne2
+                %r2_ok = i64.and %r2_mono, %r2_bnd
+                if %r2_ok {
+                  %deg2 = i64.sub %re2, %rs2
+                  for %er2 in 0..%deg2 {
+                    %e2 = i64.add %rs2, %er2
+                    %dv_cur = i64.ult %e2, %ne2
+                    if %dv_cur {
+                      %off_cur = i64.shl %e2, %c2
+                      %v_cur = buf.load.u32 %col_base, %off_cur
+                      %dv_cur = i64.ult %v_cur, %nn2
+                      if %dv_cur {
+                        %off_cur = i64.shl %v_cur, %c2
+                        %dv_cur = buf.load.u32 %work, %off_cur
+                        %dv_cur = i64.eq %dv_cur, %inf
+                        if %dv_cur {
+                          buf.store.u32 %work, %off_cur, %nd_cur
+                          %dv_cur = i64.ult %qt, %nn2
+                          if %dv_cur {
+                            %off_cur = i64.shl %qt, %c2
+                            buf.store.u32 %q_base, %off_cur, %v_cur
+                            %qt = i64.add %qt, %c1
+                          } else {
+                          }
+                        } else {
+                        }
+                      } else {
+                      }
+                    } else {
+                    }
+                  }
+                } else {
+                }
+              } else {
+              }
+            } else {
+            }
+          }
+          %ret = copy %qt
+        } else {
+        }
+      } else {
+      }
+    }
+  }
+
+  ret %ret
+}
