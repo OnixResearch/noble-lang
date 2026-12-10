@@ -9,9 +9,9 @@ use noble_pcc::cli::{cli_arg_val_checked, cli_has_flag, parse_opt_u64_checked};
 use noble_pcc::pcc_elf::DEFAULT_LEAN_BIN;
 use noble_pcc::pcc_store_world::DEFAULT_STORE_WORLD_INDEPENDENT_KERNEL_TIMEOUT_MS;
 use noble_witness_check::{
-    parse_lms_pubkey_hex, run_verify_package_so_cli, self_disclosure, verify_lms_manifest_json,
-    verify_option_b_export_standalone, verify_receipt_json, LiveReplayConfig,
-    OptionBStandaloneRequest, ReceiptCheckOptions, WitnessCheckError,
+    parse_lms_pubkey_hex, run_verify_npkg_cli, run_verify_package_so_cli, self_disclosure,
+    verify_lms_manifest_json, verify_option_b_export_standalone, verify_receipt_json,
+    LiveReplayConfig, OptionBStandaloneRequest, ReceiptCheckOptions, WitnessCheckError,
 };
 
 fn print_usage() {
@@ -21,6 +21,7 @@ fn print_usage() {
            verify-lms-manifest    Verify SP 800-208 LMS_SHAKE_M32_H5 SpecProfileManifest\n\
            verify-receipt         Offline structural check of ReleaseReceipt (never fabricates live replay)\n\
            verify-package-so      Static zero-unsafe ELF64 + LMS verification of noble-package .so\n\
+           verify-npkg            Static/live zero-unsafe verification of single-file .npkg container\n\
            verify-option-b-export Verify Option B NDJSON ExportDag (+ optional --live-replay)\n\
            self-disclosure        Emit exact TCB self-disclosure JSON",
         env!("CARGO_PKG_VERSION")
@@ -117,6 +118,11 @@ fn run_verify_package_so(rest: &[String]) -> Result<(), WitnessCheckError> {
     Ok(())
 }
 
+fn run_verify_npkg(rest: &[String]) -> Result<(), WitnessCheckError> {
+    emit_ok(&run_verify_npkg_cli(rest)?);
+    Ok(())
+}
+
 fn run_verify_option_b_export(rest: &[String]) -> Result<(), WitnessCheckError> {
     check_flag_allowlist(
         rest, "verify-option-b-export",
@@ -204,6 +210,7 @@ fn main() {
         "verify-lms-manifest" => handle_result(run_verify_lms_manifest(rest)),
         "verify-receipt" => handle_result(run_verify_receipt(rest)),
         "verify-package-so" => handle_result(run_verify_package_so(rest)),
+        "verify-npkg" => handle_result(run_verify_npkg(rest)),
         "verify-option-b-export" => handle_result(run_verify_option_b_export(rest)),
         "self-disclosure" => {
             if !rest.is_empty() {

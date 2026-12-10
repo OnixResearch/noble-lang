@@ -39,16 +39,20 @@ use noble_pcc_core::elf64_loader::{
 use noble_witness_check::{
     canonical_boundary_package_signing_message, canonical_symbol_receipt_bundle_signing_message,
     compute_impl_cert_blake3, compute_optb_theorem_ast_blake3_from_ndjson,
-    compute_symbol_receipt_bundle_blake3, self_disclosure, verify_lms_manifest_json,
-    verify_option_b_export_standalone, verify_option_b_export_with_binding,
-    verify_package_so_bytes, verify_package_so_with_live_replay, verify_package_so_with_receipts,
-    verify_receipt_json, BoundaryPackageSigningInputs, OptionBStandaloneRequest,
+    compute_symbol_receipt_bundle_blake3, parse_lms_pubkey_json, self_disclosure,
+    verify_lms_manifest_json, verify_npkg_bytes, verify_option_b_export_standalone,
+    verify_option_b_export_with_binding, verify_package_so_bytes,
+    verify_package_so_with_live_replay, verify_package_so_with_receipts, verify_receipt_json,
+    BoundaryPackageSigningInputs, NpkgReplayPolicy, NpkgVerifyRequest, OptionBStandaloneRequest,
     PackageSoLiveReplayConfig, ReceiptCheckOptions, SymbolReceiptBundleSigningInputs,
     SymbolReceiptDigestInput, UntrustedBoundaryPackageLmsEnvelope,
-    BOUNDARY_PACKAGE_LMS_ENVELOPE_SCHEMA, BOUNDARY_PACKAGE_SCHEMA, LIVE_OPTION_B_DUAL_KERNEL_MODE,
-    LIVE_REPLAYED_VERIFIED_STATUS, OFFLINE_FORMAT_VALIDATED_STATUS, OFFLINE_STRUCTURAL_MODE,
-    OFFLINE_SYMBOL_RECEIPTS_MODE, SELF_DISCLOSURE_SCHEMA, SYMBOL_RECEIPTS_ADMITTED_STATUS,
-    SYMBOL_RECEIPT_BUNDLE_SCHEMA, TRIPLE_KERNEL_ADMITTED_STATUS,
+    BOUNDARY_PACKAGE_LMS_ENVELOPE_SCHEMA, BOUNDARY_PACKAGE_SCHEMA, FLAG_ELF_DYN,
+    FLAG_HAS_APPROVAL, FLAG_HAS_EXEC_TEXT, FLAG_HAS_WITNESS, LIVE_OPTION_B_DUAL_KERNEL_MODE,
+    LIVE_REPLAYED_VERIFIED_STATUS, NPKG_HEADER_HASH_COVERED, NPKG_HEADER_SIZE,
+    NPKG_LIVE_REPLAYED_STATUS, NPKG_MAGIC, NPKG_PAGE_SIZE, NPKG_STATIC_UNREPLAYED_STATUS,
+    NPKG_SYMTAB_ENTRY_SIZE, NPKG_VERSION, NPKG_WITNESS_SCHEMA, OFFLINE_FORMAT_VALIDATED_STATUS,
+    OFFLINE_STRUCTURAL_MODE, OFFLINE_SYMBOL_RECEIPTS_MODE, SELF_DISCLOSURE_SCHEMA,
+    SYMBOL_RECEIPTS_ADMITTED_STATUS, SYMBOL_RECEIPT_BUNDLE_SCHEMA, TRIPLE_KERNEL_ADMITTED_STATUS,
     UNVERIFIED_BUILD_ARTIFACT_STATUS,
 };
 
@@ -3269,4 +3273,712 @@ fn c1_redefined_prog_backdoor_rejected_fail_closed() {
     })
     .expect_err("unreferenced explicit --prog-def with --ssa MUST fail closed");
     assert_eq!(err_unused_prog_def.code, "E_OPTB_BINDING_MISMATCH", "err={err_unused_prog_def}");
+}
+
+// ============================================================================
+// Trusted `.npkg` Container Verification Tests (`verify-npkg`)
+// ============================================================================
+
+struct TestNpkgSymSpec<'a> {
+    name: &'a str,
+    offset: u32,
+    size: u32,
+    stack_bound: u32,
+    isa: &'a str,
+}
+
+struct TestNpkgLayout {
+    symtab_off: usize,
+    symtab_len: usize,
+    metadata_off: usize,
+    metadata_len: usize,
+    exec_text_off: usize,
+    exec_text_len: usize,
+    payload_off: usize,
+    witness_off: usize,
+    approval_off: usize,
+}
+
+fn align_up_test(val: usize, align: usize) -> usize {
+    let rem = val % align;
+    if rem == 0 { val } else { val + (align - rem) }
+}
+
+fn decode_hex32_test(hex: &str) -> [u8; 32] {
+    assert_eq!(hex.len(), 64);
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        out[i] = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).expect("valid hex");
+    }
+    out
+}
+
+fn rehash_npkg_header(buf: &mut [u8]) {
+    let h = blake3::hash(&buf[0..NPKG_HEADER_HASH_COVERED]);
+    buf[480..512].copy_from_slice(h.as_bytes());
+}
+
+fn build_test_npkg(
+    spec_id_hex: &str,
+    contract_id_hex: &str,
+    abi_id_hex: &str,
+    text_vaddr: u64,
+    exec_text: &[u8],
+    payload: &[u8],
+    syms: &[TestNpkgSymSpec<'_>],
+    witness_bytes: Option<&[u8]>,
+    approval_bytes: Option<&[u8]>,
+) -> (Vec<u8>, TestNpkgLayout) {
+    let mut symtab_bytes = Vec::with_capacity(syms.len() * NPKG_SYMTAB_ENTRY_SIZE);
+    let mut meta_syms = Vec::with_capacity(syms.len());
+    for s in syms {
+        let mut entry = [0u8; NPKG_SYMTAB_ENTRY_SIZE];
+        entry[..s.name.len()].copy_from_slice(s.name.as_bytes());
+        entry[64..68].copy_from_slice(&s.offset.to_le_bytes());
+        entry[68..72].copy_from_slice(&s.size.to_le_bytes());
+        entry[72..76].copy_from_slice(&s.stack_bound.to_le_bytes());
+        entry[80..80 + s.isa.len()].copy_from_slice(s.isa.as_bytes());
+        symtab_bytes.extend_from_slice(&entry);
+        meta_syms.push(serde_json::json!({
+            "name": s.name,
+            "vaddr": text_vaddr + u64::from(s.offset),
+            "exec_offset": s.offset,
+            "size_bytes": s.size,
+            "stack_bound_bytes": s.stack_bound,
+            "isa_required": s.isa,
+        }));
+    }
+
+    let metadata_json = serde_json::json!({
+        "schema": "npkg-metadata/v1",
+        "package_name": "test_verified.so",
+        "verification_tier": "T1_NATIVE_BYTES",
+        "isa_required": "x86_64",
+        "spec_id": spec_id_hex,
+        "contract_id": contract_id_hex,
+        "abi_id": abi_id_hex,
+        "text_vaddr": text_vaddr,
+        "symbols": meta_syms,
+    });
+    let metadata_bytes = serde_json::to_vec(&metadata_json).expect("serialize npkg metadata");
+
+    let witness_slice = witness_bytes.unwrap_or(&[]);
+    let approval_slice = approval_bytes.unwrap_or(&[]);
+
+    let mut out = vec![0u8; NPKG_HEADER_SIZE];
+    let symtab_off = if symtab_bytes.is_empty() {
+        0usize
+    } else {
+        let off = out.len();
+        out.extend_from_slice(&symtab_bytes);
+        off
+    };
+
+    let metadata_off = align_up_test(out.len(), 8);
+    out.resize(metadata_off, 0);
+    out.extend_from_slice(&metadata_bytes);
+
+    let page_sz = usize::try_from(NPKG_PAGE_SIZE).expect("page size");
+    let exec_text_off = align_up_test(out.len(), page_sz);
+    out.resize(exec_text_off, 0);
+    out.extend_from_slice(exec_text);
+
+    let payload_off = align_up_test(out.len(), page_sz);
+    out.resize(payload_off, 0);
+    out.extend_from_slice(payload);
+
+    let witness_off = if witness_slice.is_empty() {
+        0usize
+    } else {
+        let off = align_up_test(out.len(), 8);
+        out.resize(off, 0);
+        out.extend_from_slice(witness_slice);
+        off
+    };
+
+    let approval_off = if approval_slice.is_empty() {
+        0usize
+    } else {
+        let off = align_up_test(out.len(), 8);
+        out.resize(off, 0);
+        out.extend_from_slice(approval_slice);
+        off
+    };
+
+    let mut flags = FLAG_HAS_EXEC_TEXT | FLAG_ELF_DYN;
+    if !witness_slice.is_empty() {
+        flags |= FLAG_HAS_WITNESS;
+    }
+    if !approval_slice.is_empty() {
+        flags |= FLAG_HAS_APPROVAL;
+    }
+
+    let symtab_b3 = *blake3::hash(&symtab_bytes).as_bytes();
+    let metadata_b3 = *blake3::hash(&metadata_bytes).as_bytes();
+    let payload_b3 = *blake3::hash(payload).as_bytes();
+    let exec_text_b3 = *blake3::hash(exec_text).as_bytes();
+    let witness_b3 = *blake3::hash(witness_slice).as_bytes();
+    let approval_b3 = *blake3::hash(approval_slice).as_bytes();
+
+    out[0..8].copy_from_slice(&NPKG_MAGIC);
+    out[8..12].copy_from_slice(&NPKG_VERSION.to_le_bytes());
+    out[12..16].copy_from_slice(&flags.to_le_bytes());
+    out[16..48].copy_from_slice(&decode_hex32_test(spec_id_hex));
+    out[48..80].copy_from_slice(&decode_hex32_test(contract_id_hex));
+    out[80..112].copy_from_slice(&decode_hex32_test(abi_id_hex));
+    out[112..144].copy_from_slice(&payload_b3);
+    out[144..152].copy_from_slice(&(symtab_off as u64).to_le_bytes());
+    out[152..156].copy_from_slice(&u32::try_from(syms.len()).expect("u32").to_le_bytes());
+    out[156..160].copy_from_slice(&u32::try_from(NPKG_SYMTAB_ENTRY_SIZE).expect("u32").to_le_bytes());
+    out[160..168].copy_from_slice(&(metadata_off as u64).to_le_bytes());
+    out[168..176].copy_from_slice(&(metadata_bytes.len() as u64).to_le_bytes());
+    out[176..184].copy_from_slice(&(payload_off as u64).to_le_bytes());
+    out[184..192].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+    out[192..200].copy_from_slice(&(exec_text_off as u64).to_le_bytes());
+    out[200..208].copy_from_slice(&(exec_text.len() as u64).to_le_bytes());
+    out[208..216].copy_from_slice(&(witness_off as u64).to_le_bytes());
+    out[216..224].copy_from_slice(&(witness_slice.len() as u64).to_le_bytes());
+    out[224..232].copy_from_slice(&(approval_off as u64).to_le_bytes());
+    out[232..240].copy_from_slice(&(approval_slice.len() as u64).to_le_bytes());
+    let total_len_u64 = out.len() as u64;
+    out[240..248].copy_from_slice(&total_len_u64.to_le_bytes());
+    // [248..256] reserved_zero = 0
+    out[256..288].copy_from_slice(&symtab_b3);
+    out[288..320].copy_from_slice(&metadata_b3);
+    out[320..352].copy_from_slice(&payload_b3);
+    out[352..384].copy_from_slice(&exec_text_b3);
+    out[384..416].copy_from_slice(&witness_b3);
+    out[416..448].copy_from_slice(&approval_b3);
+    // [448..480] padding_zero = 0
+    rehash_npkg_header(&mut out);
+
+    let layout = TestNpkgLayout {
+        symtab_off,
+        symtab_len: symtab_bytes.len(),
+        metadata_off,
+        metadata_len: metadata_bytes.len(),
+        exec_text_off,
+        exec_text_len: exec_text.len(),
+        payload_off,
+        witness_off,
+        approval_off,
+    };
+    (out, layout)
+}
+
+#[test]
+fn verify_npkg_positive_static_and_live_triple_kernel_replay_plus_all_tamper_controls() {
+    let signer = TestLmsSigner::from_seed([0xd4u8; 16], *blake3::hash(b"npkg-tcb-kp").as_bytes());
+    let pubkey = signer.public_key();
+    let pk_hex = pubkey.to_hex();
+    let claim_root = *blake3::hash(b"npkg-claim-root").as_bytes();
+    let rcpt_root = *blake3::hash(b"npkg-rcpt-root").as_bytes();
+    let cert_root = *blake3::hash(b"npkg-cert-root").as_bytes();
+
+    let code_alpha: &[u8] = &[0x48, 0x31, 0xC0, 0xC3]; // xor rax, rax; ret (4 B @ offset 0)
+    let code_beta: &[u8] = &[0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3]; // mov eax, 42; ret (6 B @ offset 4)
+    let (so_bytes, text_bytes) = build_multisymbol_so(
+        &[("sym_alpha", code_alpha, 0x12, None), ("sym_beta", code_beta, 0x12, None)],
+        &[],
+    );
+    let env = sign_boundary_lms_envelope(&signer, 0, &so_bytes, &text_bytes, rcpt_root, claim_root, cert_root);
+    let env_json = serde_json::to_string_pretty(&env).expect("env json");
+
+    let dir = TempDir::new("verify-npkg");
+    let lean_work = dir.path.join("lean_work");
+    let exports_dir = dir.path.join("exports");
+    fs::create_dir_all(&lean_work).expect("mkdir lean_work");
+    fs::create_dir_all(&exports_dir).expect("mkdir exports");
+
+    let spec_alpha = encode_hex(blake3::hash(b"npkg:spec:sym_alpha").as_bytes());
+    let spec_beta = encode_hex(blake3::hash(b"npkg:spec:sym_beta").as_bytes());
+    let ssa_alpha = encode_hex(blake3::hash(b"npkg:ssa:sym_alpha").as_bytes());
+    let ssa_beta = encode_hex(blake3::hash(b"npkg:ssa:sym_beta").as_bytes());
+    let art_alpha_hex = encode_hex(blake3::hash(code_alpha).as_bytes());
+    let art_beta_hex = encode_hex(blake3::hash(code_beta).as_bytes());
+
+    let lean_alpha = format!(
+        concat!(
+            "def noble_optb_spec_id : String := \"{spec}\"\n",
+            "def noble_optb_contract_id : String := \"{contract}\"\n",
+            "def noble_optb_abi_id : String := \"{abi}\"\n",
+            "def noble_optb_candidate_ssa_blake3 : String := \"{ssa}\"\n",
+            "def noble_optb_artifact_blake3 : String := \"{art}\"\n",
+            "def alphaBytes : List UInt8 := {bytes}\n",
+            "theorem alpha_bytes_sound : alphaBytes = alphaBytes := rfl\n"
+        ),
+        spec = spec_alpha,
+        contract = env.contract_id,
+        abi = env.abi_id,
+        ssa = ssa_alpha,
+        art = art_alpha_hex,
+        bytes = format_lean_byte_list(code_alpha),
+    );
+    let ndjson_alpha = export_real_lean_optb_ndjson(
+        &lean_work,
+        "NpkgAlphaOptB",
+        &lean_alpha,
+        &[
+            "alpha_bytes_sound",
+            "alphaBytes",
+            "noble_optb_spec_id",
+            "noble_optb_contract_id",
+            "noble_optb_abi_id",
+            "noble_optb_candidate_ssa_blake3",
+            "noble_optb_artifact_blake3",
+        ],
+    );
+    fs::write(exports_dir.join("sym_alpha.ndjson"), &ndjson_alpha).expect("write sym_alpha.ndjson");
+    // Also place copies next to the .npkg in `dir.path` to test default parent-dir resolution!
+    dir.write("sym_alpha.ndjson", &ndjson_alpha);
+
+    let lean_beta = format!(
+        concat!(
+            "def noble_optb_spec_id : String := \"{spec}\"\n",
+            "def noble_optb_contract_id : String := \"{contract}\"\n",
+            "def noble_optb_abi_id : String := \"{abi}\"\n",
+            "def noble_optb_candidate_ssa_blake3 : String := \"{ssa}\"\n",
+            "def noble_optb_artifact_blake3 : String := \"{art}\"\n",
+            "def betaChunk0 : List UInt8 := {c0}\n",
+            "def betaChunk1 : List UInt8 := {c1}\n",
+            "def betaChunks : List (List UInt8) := [betaChunk0, betaChunk1]\n",
+            "theorem beta_bytes_sound : betaChunks = betaChunks := rfl\n"
+        ),
+        spec = spec_beta,
+        contract = env.contract_id,
+        abi = env.abi_id,
+        ssa = ssa_beta,
+        art = art_beta_hex,
+        c0 = format_lean_byte_list(&code_beta[..3]),
+        c1 = format_lean_byte_list(&code_beta[3..]),
+    );
+    let ndjson_beta = export_real_lean_optb_ndjson(
+        &lean_work,
+        "NpkgBetaOptB",
+        &lean_beta,
+        &[
+            "beta_bytes_sound",
+            "betaChunks",
+            "noble_optb_spec_id",
+            "noble_optb_contract_id",
+            "noble_optb_abi_id",
+            "noble_optb_candidate_ssa_blake3",
+            "noble_optb_artifact_blake3",
+        ],
+    );
+    fs::write(exports_dir.join("sym_beta.ndjson"), &ndjson_beta).expect("write sym_beta.ndjson");
+    dir.write("sym_beta.ndjson", &ndjson_beta);
+
+    let stmt_alpha = encode_hex(
+        &compute_optb_theorem_ast_blake3_from_ndjson(&ndjson_alpha, "alpha_bytes_sound")
+            .expect("alpha stmt"),
+    );
+    let stmt_beta = encode_hex(
+        &compute_optb_theorem_ast_blake3_from_ndjson(&ndjson_beta, "beta_bytes_sound")
+            .expect("beta stmt"),
+    );
+
+    let make_entry = |sym: &str,
+                      code: &[u8],
+                      spec: &str,
+                      stmt: &str,
+                      ssa: &str,
+                      ndjson: &[u8],
+                      ndjson_rel: &str,
+                      thm: &str,
+                      art_def: &str,
+                      chunked: bool| {
+        let art_b3 = *blake3::hash(code).as_bytes();
+        let claim_b3 = *blake3::hash(format!("npkg-claim:{sym}").as_bytes()).as_bytes();
+        let closure = *blake3::hash(format!("npkg-closure:{sym}").as_bytes()).as_bytes();
+        let mut rcpt = build_valid_v2_receipt_json("option_b_verified_export", art_b3, claim_b3, closure, closure);
+        rcpt["export_blake3"] = serde_json::json!(encode_hex(blake3::hash(ndjson).as_bytes()));
+        let rcpt_b3 = compute_v2_receipt_digest(&rcpt);
+        rcpt["receipt_blake3"] = serde_json::json!(rcpt_b3);
+        serde_json::json!({
+            "symbol_name": sym,
+            "spec_id": spec,
+            "abi_id": env.abi_id,
+            "artifact_blake3": encode_hex(&art_b3),
+            "stmt_blake3": stmt,
+            "claim_id": encode_hex(&claim_b3),
+            "independent_kernel_verified": true,
+            "release_receipt_blake3": rcpt_b3,
+            "release_receipt": rcpt,
+            "lms_receipt_signature_hex": null,
+            "option_b_export": {
+                "ndjson_path": ndjson_rel,
+                "target_theorem": thm,
+                "artifact_def": art_def,
+                "artifact_chunked": chunked,
+                "candidate_ssa_blake3": ssa,
+            }
+        })
+    };
+
+    let e_alpha = make_entry(
+        "sym_alpha", code_alpha, &spec_alpha, &stmt_alpha, &ssa_alpha,
+        &ndjson_alpha, "sym_alpha.ndjson", "alpha_bytes_sound", "alphaBytes", false,
+    );
+    let e_beta = make_entry(
+        "sym_beta", code_beta, &spec_beta, &stmt_beta, &ssa_beta,
+        &ndjson_beta, "sym_beta.ndjson", "beta_bytes_sound", "betaChunks", true,
+    );
+    let bundle = build_signed_symbol_receipt_bundle(&signer, 1, &env, &so_bytes, vec![e_alpha, e_beta]);
+    let bundle_json = serde_json::to_string_pretty(&bundle).expect("bundle json");
+
+    let syms = [
+        TestNpkgSymSpec { name: "sym_alpha", offset: 0, size: 4, stack_bound: 16, isa: "x86_64" },
+        TestNpkgSymSpec { name: "sym_beta", offset: 4, size: 6, stack_bound: 32, isa: "x86_64" },
+    ];
+    let (npkg_bytes, layout) = build_test_npkg(
+        &env.spec_id,
+        &env.contract_id,
+        &env.abi_id,
+        0x1000,
+        &text_bytes,
+        &so_bytes,
+        &syms,
+        Some(bundle_json.as_bytes()),
+        Some(env_json.as_bytes()),
+    );
+    let npkg_path = dir.write("self_contained.npkg", &npkg_bytes);
+    let pubkey_json_path = dir.write(
+        "pubkey.json",
+        serde_json::json!({ "lms_pubkey_hex": pk_hex }).to_string().as_bytes(),
+    );
+
+    // 1. POSITIVE CONTROL A: Self-contained `.npkg` static verification (library + CLI with --pubkey-json & --pubkey-hex)
+    let w_static = verify_npkg_bytes(&NpkgVerifyRequest {
+        npkg_bytes: &npkg_bytes,
+        pubkey: &pubkey,
+        manifest_override_json: None,
+        symbol_receipts_override_json: None,
+        replay_policy: NpkgReplayPolicy::StaticUnreplayed,
+    })
+    .expect("self-contained static .npkg MUST admit");
+    assert_eq!(w_static.schema(), NPKG_WITNESS_SCHEMA);
+    assert_eq!(w_static.status(), NPKG_STATIC_UNREPLAYED_STATUS);
+    assert!(w_static.admitted());
+    assert!(w_static.verified());
+    assert!(!w_static.live_replayed());
+    assert!(!w_static.independent_kernel_verified());
+    assert_eq!(w_static.unverified_text_bytes(), 0);
+    assert!(w_static.wx_clean());
+    assert_eq!(w_static.npkg_blake3(), encode_hex(blake3::hash(&npkg_bytes).as_bytes()));
+    assert_eq!(w_static.artifact_blake3(), w_static.so_blake3());
+    assert_eq!(w_static.exec_text_off(), layout.exec_text_off as u64);
+    assert_eq!(w_static.exec_text_len(), text_bytes.len() as u64);
+    assert_eq!(w_static.exported_symbol_count(), 2);
+    assert_eq!(w_static.verified_symbol_count(), 2);
+    assert_eq!(w_static.symbols().len(), 2);
+    assert_eq!(w_static.symbols()[0].name(), "sym_alpha");
+    assert_eq!(w_static.symbols()[1].name(), "sym_beta");
+
+    let cli_static = run_cli(&[
+        "verify-npkg",
+        "--npkg", npkg_path.to_str().expect("utf8"),
+        "--pubkey-json", pubkey_json_path.to_str().expect("utf8"),
+    ]);
+    assert_eq!(
+        cli_static.status.code(),
+        Some(0),
+        "CLI static verify-npkg failed: {}",
+        String::from_utf8_lossy(&cli_static.stdout)
+    );
+    let js = parse_stdout_json(&cli_static);
+    assert_eq!(js["schema"], "noble-witness-check-npkg/v1");
+    assert_eq!(js["status"], "verified_static_unreplayed");
+    assert_eq!(js["admitted"], true);
+    assert_eq!(js["verified"], true);
+    assert_eq!(js["live_replayed"], false);
+    assert_eq!(js["independent_kernel_verified"], false);
+    assert_eq!(js["unverified_text_bytes"], 0);
+    assert_eq!(js["wx_clean"], true);
+    assert_eq!(js["npkg_blake3"], encode_hex(blake3::hash(&npkg_bytes).as_bytes()));
+    assert_eq!(js["spec_id"], env.spec_id);
+    assert_eq!(js["contract_id"], env.contract_id);
+    assert_eq!(js["abi_id"], env.abi_id);
+    assert_eq!(js["exported_symbol_count"], 2);
+    assert_eq!(js["verified_symbol_count"], 2);
+    assert!(js["symbol_receipts"].is_object());
+
+    let cli_hex = run_cli(&[
+        "verify-npkg",
+        "--npkg", npkg_path.to_str().expect("utf8"),
+        "--pubkey-hex", &pk_hex,
+    ]);
+    assert_eq!(cli_hex.status.code(), Some(0));
+
+    // 2. POSITIVE CONTROL B: Self-contained `.npkg` LIVE triple-kernel replay (`--require-replayed`)
+    //    (Both default parent-dir export resolution AND explicit `--symbol-exports-dir`)
+    let cli_live_default_dir = run_cli(&[
+        "verify-npkg",
+        "--npkg", npkg_path.to_str().expect("utf8"),
+        "--pubkey-json", pubkey_json_path.to_str().expect("utf8"),
+        "--require-replayed",
+    ]);
+    assert_eq!(
+        cli_live_default_dir.status.code(),
+        Some(0),
+        "CLI live verify-npkg failed: {}",
+        String::from_utf8_lossy(&cli_live_default_dir.stdout)
+    );
+    let jl = parse_stdout_json(&cli_live_default_dir);
+    assert_eq!(jl["schema"], "noble-witness-check-npkg/v1");
+    assert_eq!(jl["status"], NPKG_LIVE_REPLAYED_STATUS);
+    assert_eq!(jl["admitted"], true);
+    assert_eq!(jl["verified"], true);
+    assert_eq!(jl["live_replayed"], true);
+    assert_eq!(jl["independent_kernel_verified"], true);
+    assert_eq!(jl["unverified_text_bytes"], 0);
+    assert_eq!(jl["wx_clean"], true);
+    assert_eq!(jl["exported_symbol_count"], 2);
+    assert_eq!(jl["verified_symbol_count"], 2);
+    assert_eq!(jl["symbol_receipts"]["live_replayed"], true);
+    assert_eq!(jl["symbol_receipts"]["nanoda_stack_size_bytes"], 8_388_608);
+    assert_eq!(jl["symbol_receipts"]["pinned_kernel_sha256s"]["nanoda_sha256"], PINNED_NANODA_435_SHA256);
+    assert_eq!(jl["symbol_receipts"]["pinned_kernel_sha256s"]["con_ron_sha256"], PINNED_CON_RON_435_SHA256);
+    assert_eq!(
+        jl["symbol_receipts"]["pinned_kernel_sha256s"]["leanchecker_paranoid_sha256"],
+        PINNED_LEANCHECKER_PARANOID_435_SHA256
+    );
+
+    let live_cfg = PackageSoLiveReplayConfig::pinned_default(Some(exports_dir.clone()), 60_000);
+    let w_live = verify_npkg_bytes(&NpkgVerifyRequest {
+        npkg_bytes: &npkg_bytes,
+        pubkey: &pubkey,
+        manifest_override_json: None,
+        symbol_receipts_override_json: None,
+        replay_policy: NpkgReplayPolicy::RequireLiveReplay(&live_cfg),
+    })
+    .expect("library live replay MUST pass");
+    assert_eq!(w_live.status(), NPKG_LIVE_REPLAYED_STATUS);
+    assert!(w_live.live_replayed());
+    assert!(w_live.independent_kernel_verified());
+
+    // 3. NEGATIVE CONTROLS: 1-bit tamper in EVERY section + header + zero-padding gap!
+    let check_npkg_err = |mutated: &[u8], expected_code: &str, label: &str| {
+        let err = verify_npkg_bytes(&NpkgVerifyRequest {
+            npkg_bytes: mutated,
+            pubkey: &pubkey,
+            manifest_override_json: None,
+            symbol_receipts_override_json: None,
+            replay_policy: NpkgReplayPolicy::StaticUnreplayed,
+        })
+        .expect_err(&format!("case `{label}` MUST fail closed"));
+        assert_eq!(err.code, expected_code, "case `{label}` got unexpected error: {err}");
+    };
+
+    // 3a. 1-bit tamper in header (spec_id byte) -> E_NPKG_HEADER_HASH_MISMATCH
+    let mut bad_hdr = npkg_bytes.clone();
+    bad_hdr[20] ^= 0x01;
+    check_npkg_err(&bad_hdr, "E_NPKG_HEADER_HASH_MISMATCH", "1-bit header tamper");
+
+    // 3b. 1-bit tamper in symtab -> E_NPKG_SECTION_HASH_MISMATCH
+    let mut bad_sym = npkg_bytes.clone();
+    bad_sym[layout.symtab_off + 1] ^= 0x01;
+    check_npkg_err(&bad_sym, "E_NPKG_SECTION_HASH_MISMATCH", "1-bit symtab tamper");
+
+    // 3c. 1-bit tamper in metadata -> E_NPKG_SECTION_HASH_MISMATCH
+    let mut bad_meta = npkg_bytes.clone();
+    bad_meta[layout.metadata_off + 5] ^= 0x01;
+    check_npkg_err(&bad_meta, "E_NPKG_SECTION_HASH_MISMATCH", "1-bit metadata tamper");
+
+    // 3d. 1-bit tamper in exec_text -> E_NPKG_SECTION_HASH_MISMATCH
+    let mut bad_exec = npkg_bytes.clone();
+    bad_exec[layout.exec_text_off] ^= 0x01;
+    check_npkg_err(&bad_exec, "E_NPKG_SECTION_HASH_MISMATCH", "1-bit exec_text tamper");
+
+    // 3e. 1-bit tamper in payload -> E_NPKG_SECTION_HASH_MISMATCH
+    let mut bad_pay = npkg_bytes.clone();
+    bad_pay[layout.payload_off + 0x1000] ^= 0x01;
+    check_npkg_err(&bad_pay, "E_NPKG_SECTION_HASH_MISMATCH", "1-bit payload tamper");
+
+    // 3f. 1-bit tamper in witness -> E_NPKG_SECTION_HASH_MISMATCH
+    let mut bad_wit = npkg_bytes.clone();
+    bad_wit[layout.witness_off + 4] ^= 0x01;
+    check_npkg_err(&bad_wit, "E_NPKG_SECTION_HASH_MISMATCH", "1-bit witness tamper");
+
+    // 3g. 1-bit tamper in approval -> E_NPKG_SECTION_HASH_MISMATCH
+    let mut bad_app = npkg_bytes.clone();
+    bad_app[layout.approval_off + 4] ^= 0x01;
+    check_npkg_err(&bad_app, "E_NPKG_SECTION_HASH_MISMATCH", "1-bit approval tamper");
+
+    // 3h. 1-bit tamper in inter-section zero-padding gap -> E_NPKG_NONZERO_PADDING
+    let gap_idx = layout.metadata_off + layout.metadata_len + 1;
+    assert!(gap_idx < layout.exec_text_off, "expected non-empty alignment gap before exec_text");
+    let mut bad_pad = npkg_bytes.clone();
+    bad_pad[gap_idx] = 0x01;
+    check_npkg_err(&bad_pad, "E_NPKG_NONZERO_PADDING", "1-bit zero-padding gap tamper");
+
+    // 3i. Non-zero trailing padding byte (with updated total_file_len + rehashed header) -> E_NPKG_NONZERO_PADDING
+    let mut bad_trail = npkg_bytes.clone();
+    bad_trail.push(0x42);
+    let new_len = bad_trail.len() as u64;
+    bad_trail[240..248].copy_from_slice(&new_len.to_le_bytes());
+    rehash_npkg_header(&mut bad_trail);
+    check_npkg_err(&bad_trail, "E_NPKG_NONZERO_PADDING", "trailing nonzero byte");
+
+    // 3j. Structural header attacks: bad magic, unknown flags, non-zero reserved, unaligned exec_text_off
+    let mut bad_magic = npkg_bytes.clone();
+    bad_magic[0] = b'X';
+    check_npkg_err(&bad_magic, "E_NPKG_BAD_MAGIC", "bad magic");
+
+    let mut bad_flags = npkg_bytes.clone();
+    let bogus_flags: u32 = FLAG_HAS_EXEC_TEXT | FLAG_ELF_DYN | FLAG_HAS_WITNESS | FLAG_HAS_APPROVAL | (1 << 31);
+    bad_flags[12..16].copy_from_slice(&bogus_flags.to_le_bytes());
+    rehash_npkg_header(&mut bad_flags);
+    check_npkg_err(&bad_flags, "E_NPKG_UNKNOWN_FLAGS", "unknown flag bits");
+
+    let mut bad_reserved = npkg_bytes.clone();
+    bad_reserved[248] = 1;
+    rehash_npkg_header(&mut bad_reserved);
+    check_npkg_err(&bad_reserved, "E_NPKG_NONZERO_RESERVED", "non-zero reserved_zero");
+
+    let mut bad_align = npkg_bytes.clone();
+    let unaligned_exec = (layout.exec_text_off as u64) + 16;
+    bad_align[192..200].copy_from_slice(&unaligned_exec.to_le_bytes());
+    rehash_npkg_header(&mut bad_align);
+    check_npkg_err(&bad_align, "E_NPKG_UNALIGNED_SECTION", "unaligned exec_text_off");
+
+    let mut truncated = npkg_bytes.clone();
+    truncated.pop();
+    check_npkg_err(&truncated, "E_NPKG_LENGTH_MISMATCH", "truncated file");
+
+    // 4. SEMANTIC ATTACK A: Re-hashed `exec_text` diverging from ELF64 `PF_X` -> E_NPKG_EXEC_TEXT_MISMATCH
+    let mut diverge_exec = npkg_bytes.clone();
+    diverge_exec[layout.exec_text_off] ^= 0x01;
+    let new_exec_b3 = blake3::hash(&diverge_exec[layout.exec_text_off..layout.exec_text_off + layout.exec_text_len]);
+    diverge_exec[352..384].copy_from_slice(new_exec_b3.as_bytes());
+    rehash_npkg_header(&mut diverge_exec);
+    check_npkg_err(&diverge_exec, "E_NPKG_EXEC_TEXT_MISMATCH", "re-hashed exec_text vs ELF64 PF_X");
+
+    // 5. SEMANTIC ATTACK B: Re-hashed symtab offset tampering -> E_NPKG_SYMTAB_MISMATCH
+    let mut tamper_sym_off = npkg_bytes.clone();
+    // Shift sym_alpha offset from 0 -> 1 (still inside 10-byte exec_text: 1+4 <= 10!)
+    tamper_sym_off[layout.symtab_off + 64..layout.symtab_off + 68].copy_from_slice(&1u32.to_le_bytes());
+    let new_sym_b3 = blake3::hash(&tamper_sym_off[layout.symtab_off..layout.symtab_off + layout.symtab_len]);
+    tamper_sym_off[256..288].copy_from_slice(new_sym_b3.as_bytes());
+    rehash_npkg_header(&mut tamper_sym_off);
+    check_npkg_err(&tamper_sym_off, "E_NPKG_SYMTAB_MISMATCH", "re-hashed symtab offset tamper");
+
+    // 6. SEMANTIC ATTACK C: Re-hashed symtab with non-zero byte after NUL -> E_NPKG_BAD_SYMBOL
+    let mut bad_nul = npkg_bytes.clone();
+    bad_nul[layout.symtab_off + 60] = 0x55;
+    let bad_nul_b3 = blake3::hash(&bad_nul[layout.symtab_off..layout.symtab_off + layout.symtab_len]);
+    bad_nul[256..288].copy_from_slice(bad_nul_b3.as_bytes());
+    rehash_npkg_header(&mut bad_nul);
+    check_npkg_err(&bad_nul, "E_NPKG_BAD_SYMBOL", "non-zero byte after NUL in symtab name");
+
+    // 7. SEMANTIC ATTACK D: Header identity (`spec_id`) diverging from verified LMS approval -> E_NPKG_IDENTITY_MISMATCH
+    let spoof_spec = encode_hex(blake3::hash(b"spoofed-spec-id").as_bytes());
+    let (bad_id_npkg, _) = build_test_npkg(
+        &spoof_spec,
+        &env.contract_id,
+        &env.abi_id,
+        0x1000,
+        &text_bytes,
+        &so_bytes,
+        &syms,
+        Some(bundle_json.as_bytes()),
+        Some(env_json.as_bytes()),
+    );
+    check_npkg_err(&bad_id_npkg, "E_NPKG_IDENTITY_MISMATCH", "header spec_id vs LMS approval");
+
+    // 8. NEGATIVE CONTROL E: Missing live replay under `--require-replayed` -> E_WITNESS_LIVE_REPLAY_REQUIRED
+    //    (a) .npkg without embedded witness under --require-replayed
+    let (no_wit_npkg, _) = build_test_npkg(
+        &env.spec_id,
+        &env.contract_id,
+        &env.abi_id,
+        0x1000,
+        &text_bytes,
+        &so_bytes,
+        &syms,
+        None,
+        Some(env_json.as_bytes()),
+    );
+    let no_wit_path = dir.write("no_witness.npkg", &no_wit_npkg);
+    let cli_no_wit = run_cli(&[
+        "verify-npkg",
+        "--npkg", no_wit_path.to_str().expect("utf8"),
+        "--pubkey-json", pubkey_json_path.to_str().expect("utf8"),
+        "--require-replayed",
+    ]);
+    assert_eq!(cli_no_wit.status.code(), Some(1));
+    assert_eq!(parse_stdout_json(&cli_no_wit)["error_code"], "E_WITNESS_LIVE_REPLAY_REQUIRED");
+
+    //    (b) Self-contained .npkg with empty exports dir -> E_WITNESS_LIVE_REPLAY_REQUIRED
+    let empty_dir = dir.path.join("empty_npkg_exports");
+    fs::create_dir_all(&empty_dir).expect("mkdir empty_npkg_exports");
+    let cli_empty_exports = run_cli(&[
+        "verify-npkg",
+        "--npkg", npkg_path.to_str().expect("utf8"),
+        "--pubkey-json", pubkey_json_path.to_str().expect("utf8"),
+        "--symbol-exports-dir", empty_dir.to_str().expect("utf8"),
+        "--require-replayed",
+    ]);
+    assert_eq!(cli_empty_exports.status.code(), Some(1));
+    assert_eq!(parse_stdout_json(&cli_empty_exports)["error_code"], "E_WITNESS_LIVE_REPLAY_REQUIRED");
+
+    // 9. NEGATIVE CONTROL F: Missing approval & disagreeing CLI --manifest / --symbol-receipts overrides
+    let (bare_npkg, _) = build_test_npkg(
+        &env.spec_id,
+        &env.contract_id,
+        &env.abi_id,
+        0x1000,
+        &text_bytes,
+        &so_bytes,
+        &syms,
+        None,
+        None,
+    );
+    check_npkg_err(&bare_npkg, "E_NPKG_MISSING_APPROVAL", "missing approval and --manifest");
+
+    // Detached override on bare .npkg succeeds!
+    let w_detached = verify_npkg_bytes(&NpkgVerifyRequest {
+        npkg_bytes: &bare_npkg,
+        pubkey: &pubkey,
+        manifest_override_json: Some(&env_json),
+        symbol_receipts_override_json: Some(&bundle_json),
+        replay_policy: NpkgReplayPolicy::StaticUnreplayed,
+    })
+    .expect("detached --manifest + --symbol-receipts on bare .npkg MUST pass");
+    assert_eq!(w_detached.verified_symbol_count(), 2);
+
+    // Disagreeing --manifest against embedded approval fails closed!
+    let other_env = sign_boundary_lms_envelope(&signer, 2, &so_bytes, &text_bytes, rcpt_root, claim_root, cert_root);
+    let other_env_json = serde_json::to_string(&other_env).expect("other env");
+    let err_ov_app = verify_npkg_bytes(&NpkgVerifyRequest {
+        npkg_bytes: &npkg_bytes,
+        pubkey: &pubkey,
+        manifest_override_json: Some(&other_env_json),
+        symbol_receipts_override_json: None,
+        replay_policy: NpkgReplayPolicy::StaticUnreplayed,
+    })
+    .expect_err("disagreeing --manifest override must fail closed");
+    assert_eq!(err_ov_app.code, "E_NPKG_APPROVAL_MISMATCH");
+
+    // 10. Pubkey JSON parsing & CLI mutex checks
+    assert_eq!(
+        parse_lms_pubkey_json(&serde_json::json!({ "pubkey_hex": pk_hex }).to_string())
+            .expect("pubkey_hex alias")
+            .to_hex(),
+        pk_hex
+    );
+    assert_eq!(
+        parse_lms_pubkey_json(&format!("{{\"lms_pubkey_hex\":\"{pk_hex}\",\"pubkey_hex\":\"{}\"}}", "00".repeat(56)))
+            .expect_err("disagreeing pubkey aliases")
+            .code,
+        "E_WITNESS_INVALID_PUBKEY_JSON"
+    );
+    let cli_both_pk = run_cli(&[
+        "verify-npkg",
+        "--npkg", npkg_path.to_str().expect("utf8"),
+        "--pubkey-json", pubkey_json_path.to_str().expect("utf8"),
+        "--pubkey-hex", &pk_hex,
+    ]);
+    assert_eq!(cli_both_pk.status.code(), Some(2));
+    assert_eq!(parse_stdout_json(&cli_both_pk)["error_code"], "E_USAGE");
 }
