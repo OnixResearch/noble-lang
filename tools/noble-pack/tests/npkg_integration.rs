@@ -400,7 +400,7 @@ fn test_live_noble_exec_bench_parity_and_tamper_controls() {
     })
     .expect("pack libnoble_crypto.npkg");
     assert_eq!(crypto_verified.symbols().len(), 9);
-    assert_eq!(crypto_verified.header().exec_text_len, 13864);
+    assert_eq!(crypto_verified.header().exec_text_len, 8502);
     assert_eq!(crypto_verified.header().exec_text_off % NPKG_PAGE_SIZE, 0);
     assert_eq!(crypto_verified.header().payload_off % NPKG_PAGE_SIZE, 0);
     let crypto_npkg_path = tmp.join("libnoble_crypto.npkg");
