@@ -1,0 +1,51 @@
+# `tools/noble-rsi-factory` — Noble 4-Stage Verified RSI Factory
+
+> **Trust Boundary Disclosure:** `tools/noble-rsi-factory/` and `workflows/noble-rsi-factory.ncl` are **strictly outside** Noble's Trusted Computing Base (`crates/noble-pcc-core`, `crates/noble-pcc`, `crates/noble-witness-check`, `crates/noble-ssa`, `verification/`). They NEVER fabricate Lean PCC `ReleaseReceipt`s or mutate frozen behavioral spec dossiers; binary/container verification authority stays in trusted zero-unsafe `noble-witness-check verify-npkg` and `M1` subsumption authority stays in `tools/noble-spec-dossier/dossier.mjs`.
+
+## Architecture (Typed Lattice Nickel DAG)
+
+Orchestrated by [`workflows/noble-rsi-factory.ncl`](../../workflows/noble-rsi-factory.ncl) using native Lattice `Condition` and `Merge` nodes:
+
+1. **Stage 1 — `fast-kill` (`stage1-fast-kill.mjs` + `zen5_rsi_screen.c`, `<50 ms`):**
+   - Extracts raw `x86_64` machine bytes directly from on-disk Lean 4.35 proofs and maps them into W^X-clean `PROT_NONE | PROT_READ|PROT_EXEC | PROT_NONE` guarded pages.
+   - Runs RFC 8439 §2.5.2 KAT, invalid-op (`-44`) / bad-len (`-1`) zero-mutation controls, and `>= 1,000` (`1,200` default = `3,619` kernel calls) randomized differential trials against baseline inside `PROT_NONE`-guarded `ctx`/`io` buffers with `0x5A` canaries, `0xA5A5A5A5DEADBEEF` 8 KiB stack poisoning, 6-register SysV callee-saved preservation checks (`rbx..r15`), and `sigsetjmp` fault trapping (`SIGSEGV`/`SIGILL`/`SIGBUS`/`SIGFPE`).
+   - Captures a quick `perf_event_open(HW_CPU_CYCLES)` / `rdtscp` + `CLOCK_MONOTONIC_RAW` screen.
+   - Native Lattice `Condition` (`gate_fast_kill`) immediately short-circuits buggy candidates to `fail_closed_fast_kill_denied` (`promoted: false`, `killed_at_stage: 1`) without running Stages 2–4.
+2. **Stage 2 — `verify-and-subsume` (`stage2-verify-subsume.mjs`):**
+   - Verifies the frozen `tools/noble-spec-dossier/dossiers/rfc8439-chacha20-poly1305.v2.json` behavioral `spec_id` against on-disk `NobleRfc8439Sem.lean`.
+   - Enforces `M1` structured precondition implication (`preconditionImplies` + `checkSubsumption` from `tools/noble-spec-dossier/dossier.mjs`), failing closed with `E_SUBSUMPTION_STRONGER_PRECONDITION` on any precondition strengthening (e.g. `64 B` alignment vs `1 B` baseline).
+   - Builds a single-kernel ELF64 `.so` (`0` unverified RX bytes, W^X clean, `0` `DT_NEEDED`, `0` IFUNC), signs an SP 800-208 LMS envelope + symbol receipt bundle, packs a page-aligned `.npkg` via `noble-pack pack`, and verifies it via trusted zero-unsafe `noble-witness-check verify-npkg`.
+3. **Stage 3 — `zen5-bench` (`stage3-zen5-bench.mjs` + `zen5_rsi_screen.c`):**
+   - Runs sequentially after Stage 2 (quiet CPU, pinned to CPU 2 via `sched_setaffinity`) with interleaved A/B sampling (`61` samples × `2,000` calls/sample = `122,000` calls/kernel on 1,024-byte messages).
+   - Enforces strict Pareto dominance: `candidate.median_ns < baseline.median_ns` (`E_RSI_NO_SPEEDUP`) AND `candidate.stack_bound_bytes <= baseline.stack_bound_bytes` (`E_RSI_STACK_REGRESSION`).
+   - Feeds alongside Stage 2 into native Lattice `Merge` (`merge_rsi_gates`) -> `evaluate_rsi_verdict` -> native Lattice `Condition` (`gate_promotion`).
+4. **Stage 4 — `promote-and-log` (`stage4-promote-and-log.mjs`):**
+   - Executes ONLY when Stages 1–3 ALL pass.
+   - Atomically swaps the verified `.npkg` into an isolated local slot (`slot/active/noble_poly1305_mac.npkg` via write+rename).
+   - Appends a BLAKE3-chained JSONL entry to `tools/noble-rsi-factory/ledger.jsonl` (zero host-local paths).
+   - Projects the promoted `.npkg` into a queryable SQLite catalog via out-of-TCB `noble-pack sql-export` (`promoted-catalog.sql` + `promoted-catalog.sqlite`) and runs a live SQL query on `symbols`.
+
+## Running the Live End-to-End Suite
+
+```bash
+# Validate Nickel DAG, run 1 live Wave 16 promotion + 3 fail-closed negative controls via `lattice run`
+bun tools/noble-rsi-factory/run-factory-e2e.mjs
+
+# Same, updating tools/noble-rsi-factory/ledger.jsonl with the live promotion receipt
+bun tools/noble-rsi-factory/run-factory-e2e.mjs --record-ledger
+
+# Terrane-style metric & fail-closed gate harness
+./autoresearch.sh
+./autoresearch.checks.sh
+```
+
+## Live Verified Results (Wave 17)
+
+| Campaign | Route | Result | Key Metrics / Diagnostic |
+|---|---|---|---|
+| Positive Promotion (`wave16_poly1305_fast` over `wave15_poly1305_mac`) | `Stage 1 -> Stage 2 -> Stage 3 -> Merge -> Stage 4` | **`PROMOTED`** (`promoted: true`) | `fast_kill: 26.52 ms` (`3,619` calls, `0` errors), `verify-npkg: PASS` (`0` unverified RX bytes), Zen 5 `3,798.14 ns -> 321.02 ns` (`11.83×`, `-2,744 B` code, `-184 B` stack), SQLite catalog queried |
+| Negative Control 1 (`neg_1bit_bug`, `0x083 ^= 0x01`) | `Stage 1 -> Condition[killed] -> Deny` | **`REJECTED`** (`promoted: false`) | `killed_at_stage: 1`, `E_RSI_FAST_KILL_MISMATCH` in **`0.023 ms`** (Stages 2–4 skipped) |
+| Negative Control 2 (`neg_stronger_precond_64b`, `64 B` alignment) | `Stage 1 -> Stage 2 -> Stage 3[skipped] -> Merge -> Deny` | **`REJECTED`** (`promoted: false`) | `killed_at_stage: 2`, `E_SUBSUMPTION_STRONGER_PRECONDITION` |
+| Negative Control 3 (slower `wave15_poly1305_mac` vs `wave16_poly1305_fast`) | `Stage 1 -> Stage 2 -> Stage 3 -> Merge -> Deny` | **`REJECTED`** (`promoted: false`) | `killed_at_stage: 3`, `E_RSI_NO_SPEEDUP` (`319.80 ns -> 2,961.52 ns`) |
+
+Upstream Friction: none
