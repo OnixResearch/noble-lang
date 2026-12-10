@@ -951,9 +951,12 @@ fn render_binding_defs_lean(binding: &OptionBTargetBinding) -> String {
     )
 }
 
-/// Expected AST for `OptBLinkedCalleeProof.optb_linked_pcc_sound` referencing the REAL
-/// NON-EMPTY `optbOuterCallees` and `optbOuterLinkTable` (ZERO `List.nil`!).
-fn expected_linked_pcc_sound_ast() -> OptionBExprAst {
+/// Expected AST for `OptBLinkedCalleeProof.optb_linked_pcc_sound` referencing a REAL
+/// NON-EMPTY `[lc]` linked callee whose every semantic field (`targetOff`, `calleeBytes`,
+/// `fnHash`, `arity`, `calleeStackBytes`, `specRet`, `specMem`) is mathematically pinned
+/// directly in the target theorem type to C1-value-bound constants (ZERO unbound non-base consts,
+/// ZERO `List.nil`!).
+fn expected_linked_pcc_sound_ast(callee_off: usize, inner_ssa_hash: &str) -> OptionBExprAst {
     let c = ast_const;
     let app = OptionBExprAst::app_chain;
     let bv64 = || app(c("BitVec"), vec![ast_nat_lit(64)]);
@@ -991,13 +994,26 @@ fn expected_linked_pcc_sound_ast() -> OptionBExprAst {
             vec![OptionBExprAst::BVar(post_idx)],
         )
     };
+    let lc_callees_12 = ast_list(
+        &c("X86_64CallLinkSem.LinkedCallee"),
+        vec![OptionBExprAst::BVar(12)],
+    );
+    let lc_link_table_at = |lc_idx: u64| {
+        ast_list(
+            &c("X86_64CallLinkSem.LinkEntry"),
+            vec![app(
+                c("X86_64CallLinkSem.LinkedCallee.toLinkEntry"),
+                vec![OptionBExprAst::BVar(lc_idx)],
+            )],
+        )
+    };
 
-    // NON-EMPTY `optbOuterCallees` in `ExecStoreWorldLinked`!
+    // NON-EMPTY `[lc]` in `ExecStoreWorldLinked`!
     let exec_conj = app(
         c("X86_64StoreWorldSem.ExecStoreWorldLinked"),
         vec![
             app(c("List.flatten"), vec![c("UInt8"), c(LINKED_CHUNKS_DEF)]),
-            c(OUTER_CALLEES_DEF),
+            lc_callees_12,
             OptionBExprAst::BVar(2),
             OptionBExprAst::BVar(1),
             app(
@@ -1012,14 +1028,14 @@ fn expected_linked_pcc_sound_ast() -> OptionBExprAst {
             OptionBExprAst::BVar(0),
         ],
     );
-    // NON-EMPTY `optbOuterLinkTable` in `swStepBound`!
+    // NON-EMPTY `[lc.toLinkEntry]` in `swStepBound`!
     let steps_conj = le_nat(
         OptionBExprAst::BVar(1),
         app(
             c("X86_64StoreWorldSem.swStepBound"),
             vec![
                 c(OUTER_PROG_DEF),
-                c(OUTER_LINK_TABLE_DEF),
+                lc_link_table_at(12),
                 OptionBExprAst::BVar(11),
             ],
         ),
@@ -1094,14 +1110,14 @@ fn expected_linked_pcc_sound_ast() -> OptionBExprAst {
         forall_e(c("Nat"), c("X86_64CallLinkSem.CallerSavedHavoc")),
         exists_steps,
     );
-    // NON-EMPTY `optbOuterLinkTable` in `evalStoreWorldProg`!
+    // NON-EMPTY `[lc.toLinkEntry]` in `evalStoreWorldProg`!
     let let_spec = OptionBExprAst::LetE {
         ty: Box::new(app(c("Prod"), vec![bv64(), c("NobleMemSem.Mem")])),
         val: Box::new(app(
             c("X86_64StoreWorldSem.evalStoreWorldProg"),
             vec![
                 c(OUTER_PROG_DEF),
-                c(OUTER_LINK_TABLE_DEF),
+                lc_link_table_at(8),
                 init_field("rdi", 7),
                 init_field("rsi", 7),
                 init_field("rdx", 7),
@@ -1142,7 +1158,7 @@ fn expected_linked_pcc_sound_ast() -> OptionBExprAst {
         vec![c(OUTER_PRE_DEF), OptionBExprAst::BVar(6), OptionBExprAst::BVar(5)],
     );
 
-    forall_e(
+    let sound_forall = forall_e(
         c("X86_64MemSem.MemAbiInitState"),
         forall_e(
             app(c("List"), vec![c("NobleMemSem.MemRange")]),
@@ -1157,6 +1173,120 @@ fn expected_linked_pcc_sound_ast() -> OptionBExprAst {
                 ),
             ),
         ),
+    );
+
+    // Semantic pinning of every field of `lc : LinkedCallee` directly to value-bound defs:
+    let lc_contract_0 = app(
+        c("X86_64CallLinkSem.LinkedCallee.contract"),
+        vec![OptionBExprAst::BVar(0)],
+    );
+    let lc_contract_5 = app(
+        c("X86_64CallLinkSem.LinkedCallee.contract"),
+        vec![OptionBExprAst::BVar(5)],
+    );
+    let inner_eval_5 = app(
+        c("X86_64StoreWorldSem.evalStoreWorldProg"),
+        vec![
+            c(INNER_PROG_DEF),
+            ast_list(&c("X86_64CallLinkSem.LinkEntry"), Vec::new()),
+            OptionBExprAst::BVar(4),
+            OptionBExprAst::BVar(3),
+            OptionBExprAst::BVar(2),
+            OptionBExprAst::BVar(1),
+            OptionBExprAst::BVar(0),
+        ],
+    );
+    let spec_eq_conj = forall_e(
+        bv64(),
+        forall_e(
+            bv64(),
+            forall_e(
+                bv64(),
+                forall_e(
+                    bv64(),
+                    forall_e(
+                        c("NobleMemSem.Mem"),
+                        app(
+                            c("And"),
+                            vec![
+                                eq(
+                                    bv64(),
+                                    app(
+                                        c("X86_64CallLinkSem.CalleeContract.specRet"),
+                                        vec![
+                                            lc_contract_5.clone(),
+                                            OptionBExprAst::BVar(4),
+                                            OptionBExprAst::BVar(3),
+                                            OptionBExprAst::BVar(2),
+                                            OptionBExprAst::BVar(1),
+                                            OptionBExprAst::BVar(0),
+                                        ],
+                                    ),
+                                    app(
+                                        c("Prod.fst"),
+                                        vec![bv64(), c("NobleMemSem.Mem"), inner_eval_5.clone()],
+                                    ),
+                                ),
+                                eq(
+                                    c("NobleMemSem.Mem"),
+                                    app(
+                                        c("X86_64CallLinkSem.CalleeContract.specMem"),
+                                        vec![
+                                            lc_contract_5,
+                                            OptionBExprAst::BVar(4),
+                                            OptionBExprAst::BVar(3),
+                                            OptionBExprAst::BVar(2),
+                                            OptionBExprAst::BVar(1),
+                                            OptionBExprAst::BVar(0),
+                                        ],
+                                    ),
+                                    app(
+                                        c("Prod.snd"),
+                                        vec![bv64(), c("NobleMemSem.Mem"), inner_eval_5],
+                                    ),
+                                ),
+                            ],
+                        ),
+                    ),
+                ),
+            ),
+        ),
+    );
+    let lc_body = and_chain(vec![
+        eq(
+            c("Nat"),
+            app(c("X86_64CallLinkSem.LinkedCallee.targetOff"), vec![OptionBExprAst::BVar(0)]),
+            ast_usize_lit(callee_off),
+        ),
+        eq(
+            app(c("List"), vec![c("UInt8")]),
+            app(c("X86_64CallLinkSem.LinkedCallee.calleeBytes"), vec![OptionBExprAst::BVar(0)]),
+            app(c("List.flatten"), vec![c("UInt8"), c(INNER_CHUNKS_DEF)]),
+        ),
+        eq(
+            c("String"),
+            app(c("X86_64CallLinkSem.CalleeContract.fnHash"), vec![lc_contract_0.clone()]),
+            OptionBExprAst::StrVal(inner_ssa_hash.to_string()),
+        ),
+        eq(
+            c("Nat"),
+            app(c("X86_64CallLinkSem.CalleeContract.arity"), vec![lc_contract_0.clone()]),
+            ast_nat_lit(2),
+        ),
+        eq(
+            c("Nat"),
+            app(c("X86_64CallLinkSem.CalleeContract.calleeStackBytes"), vec![lc_contract_0]),
+            ast_usize_lit(INNER_STACK_BYTES),
+        ),
+        spec_eq_conj,
+        sound_forall,
+    ]);
+    app(
+        c("Exists"),
+        vec![
+            c("X86_64CallLinkSem.LinkedCallee"),
+            lam(c("X86_64CallLinkSem.LinkedCallee"), lc_body),
+        ],
     )
 }
 
@@ -1439,31 +1569,42 @@ theorem optbOuter_validated :
 theorem optbOuter_static_stack_eq :
     swStaticStackBound optbOuterProg optbOuterLinkTable = {OUTER_MAX_STACK_BYTES} := rfl
 
-theorem optb_linked_pcc_sound
-    (init : MemAbiInitState) (writable : List MemRange) (stackLimit : Nat) (stackMem0 : Mem)
-    (halign : init.rsp0.toNat % 16 = 8)
-    (hstack : {OUTER_MAX_STACK_BYTES} ≤ stackLimit)
-    (hdisj : StackMemDisjoint init.rsp0 stackLimit init.readable writable)
-    (hpre : SWEntryPreSat optbOuterEntryPre init writable) :
-    let spec := evalStoreWorldProg optbOuterProg optbOuterLinkTable init.rdi init.rsi init.rdx init.rcx init.mem0
-    ∀ (havoc : Nat → CallerSavedHavoc),
-    ∃ (steps : Nat) (post : CallLinkState),
-      ExecStoreWorldLinked optbOuterLinkedImageChunks.flatten optbOuterCallees havoc steps
-        (initCallLinkState init writable stackLimit stackMem0) post ∧
-      steps ≤ swStepBound optbOuterProg optbOuterLinkTable init ∧
-      post.halted = true ∧
-      post.rax = spec.1 ∧
-      (∀ addr : BitVec 64, post.mem addr = spec.2 addr) ∧
-      memFramePreserved init.mem0 post.mem writable ∧
-      post.rbx = init.rbx0 ∧
-      post.rbp = init.rbp0 ∧
-      post.r12 = init.r12_0 ∧
-      post.r13 = init.r13_0 ∧
-      post.r14 = init.r14_0 ∧
-      post.r15 = init.r15_0 ∧
-      post.rsp = init.rsp0 + 8#64 ∧
-      post.retPc = init.retAddr ∧
-      post.maxStackUsed ≤ {OUTER_MAX_STACK_BYTES} := by
+theorem optb_linked_pcc_sound :
+    ∃ (lc : LinkedCallee),
+      lc.targetOff = {callee_off} ∧
+      lc.calleeBytes = optbInnerChunks.flatten ∧
+      lc.contract.fnHash = "{inner_ssa_hash_for_contract}" ∧
+      lc.contract.arity = 2 ∧
+      lc.contract.calleeStackBytes = 72 ∧
+      (∀ (a0 a1 a2 a3 : BitVec 64) (mem : Mem),
+        lc.contract.specRet a0 a1 a2 a3 mem = (evalStoreWorldProg optbInnerProg [] a0 a1 a2 a3 mem).1 ∧
+        lc.contract.specMem a0 a1 a2 a3 mem = (evalStoreWorldProg optbInnerProg [] a0 a1 a2 a3 mem).2) ∧
+      ∀ (init : MemAbiInitState) (writable : List MemRange) (stackLimit : Nat) (stackMem0 : Mem)
+        (halign : init.rsp0.toNat % 16 = 8)
+        (hstack : {OUTER_MAX_STACK_BYTES} ≤ stackLimit)
+        (hdisj : StackMemDisjoint init.rsp0 stackLimit init.readable writable)
+        (hpre : SWEntryPreSat optbOuterEntryPre init writable),
+        let spec := evalStoreWorldProg optbOuterProg [lc.toLinkEntry] init.rdi init.rsi init.rdx init.rcx init.mem0
+        ∀ (havoc : Nat → CallerSavedHavoc),
+        ∃ (steps : Nat) (post : CallLinkState),
+          ExecStoreWorldLinked optbOuterLinkedImageChunks.flatten [lc] havoc steps
+            (initCallLinkState init writable stackLimit stackMem0) post ∧
+          steps ≤ swStepBound optbOuterProg [lc.toLinkEntry] init ∧
+          post.halted = true ∧
+          post.rax = spec.1 ∧
+          (∀ addr : BitVec 64, post.mem addr = spec.2 addr) ∧
+          memFramePreserved init.mem0 post.mem writable ∧
+          post.rbx = init.rbx0 ∧
+          post.rbp = init.rbp0 ∧
+          post.r12 = init.r12_0 ∧
+          post.r13 = init.r13_0 ∧
+          post.r14 = init.r14_0 ∧
+          post.r15 = init.r15_0 ∧
+          post.rsp = init.rsp0 + 8#64 ∧
+          post.retPc = init.retAddr ∧
+          post.maxStackUsed ≤ {OUTER_MAX_STACK_BYTES} := by
+  refine ⟨optbInnerLinkedCallee, rfl, rfl, rfl, rfl, rfl, fun _ _ _ _ _ => ⟨rfl, rfl⟩, ?_⟩
+  intro init writable stackLimit stackMem0 halign hstack hdisj hpre
   have hpre0 : SWEntryPreSatRaw optbInnerEntryPre init.rdi init.rsi 0#64 0#64 init.readable writable :=
     ((optbInnerContract.arity_ok init.rdi init.rsi init.rdx init.rcx init.rdi init.rsi 0#64 0#64
       init.mem0 init.readable writable (fun _ => rfl) (fun _ => rfl)
@@ -1812,7 +1953,7 @@ fn live_option_b_non_empty_hash_bound_linked_callee_proof_and_negative_controls(
         ],
     };
 
-    let expected_ast = expected_linked_pcc_sound_ast();
+    let expected_ast = expected_linked_pcc_sound_ast(callee_off, &inner_raw_hex);
     let pinned_base = OptionBPinnedBaseClosure::compiled_in_store_world();
 
     let lean_src = render_linked_option_b_lean_source(
