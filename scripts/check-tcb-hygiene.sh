@@ -52,9 +52,12 @@ if grep -rnE '^[[:space:]]*#\[allow\(' \
   crates/noble-pcc/tests/chacha20_poly1305_e2e_proof.rs \
   crates/noble-pcc/tests/cnsa2_e2e_composed_proofs.rs \
   crates/noble-pcc/tests/sha3_shake_e2e_proof.rs \
+  crates/noble-pcc/tests/cnsa2_channel_e2e_proof.rs \
+  crates/noble-pcc/tests/smp_tso_spsc_e2e_proof.rs \
   crates/noble-pcc/tests/depth3_inclusive_resources_g4.rs \
   tools/noble-iroh-store/src/ \
   tools/noble-iroh-store/tests/ \
+  tools/noble-chaoscontrol-dst/src/ \
   crates/noble-pcc-core/src/ \
   crates/noble-witness-check/src/ \
   crates/noble-ssa/src/block_params.rs \
@@ -181,6 +184,8 @@ required_files = [
     "verification/gpu-lower/proofs/NobleMlKem1024E2E.lean",
     "verification/gpu-lower/proofs/NobleMlDsa87E2E.lean",
     "verification/gpu-lower/proofs/NobleSha3ShakeE2E.lean",
+    "verification/gpu-lower/proofs/NobleCnsa2ChannelE2E.lean",
+    "verification/gpu-lower/proofs/NobleSmpTsoSpscE2E.lean",
     "verification/gpu-lower/proofs/X86_64RegAllocSuperoptSem.lean",
 ]
 hits = []
@@ -231,8 +236,9 @@ fi
 #     excludes `#[cfg(test)]` items via Rust-aware comment/string/raw-string lexing;
 #     shrunk from 112,171 -> 110,257 (Wave 2) -> 90,046 (Wave 3) -> 69,818 (Wave 4) -> 43,469 (Wave 5)
 #     -> 44,992 (Wave 6) -> 45,156 (Wave 6 audit) -> 45,127 (Wave 8) -> 45,109 (Wave 10)
-#     -> 43,144 (Wave 11 Phase 5) -> 37,458 (Wave 12 Phase 6 TCB diet + P1-1 closure; net -74,713 / -66.61% from Wave 1))
-PCC_LOC_CEILING=37458
+#     -> 43,144 (Wave 11 Phase 5) -> 37,458 (Wave 12 Phase 6 + P1-1 closure)
+#     -> 28,065 (Wave 13 Phase 7 TCB diet; net -84,106 / -74.98% from Wave 1))
+PCC_LOC_CEILING=28065
 PCC_LOC_EXIT=0
 PCC_LOC_SUMMARY=$(python3 - "$PCC_LOC_CEILING" <<'PY'
 import glob, sys
