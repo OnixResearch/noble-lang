@@ -1,0 +1,16 @@
+[workspace]
+
+[package]
+name = "noble-compiler-lab-bench"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Wave 14 repeatable multi-compiler benchmark suite & Lattice DAG controller integrating OnixResearch/compiler-lab and live AMD Zen 5 libnoble_crypto.so benchmarks (strictly outside Noble TCB)"
+
+[dependencies]
+blake3 = "1.8.9"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.157"
+
+[lints.rust]
+unsafe_code = "forbid"
