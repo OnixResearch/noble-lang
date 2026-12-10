@@ -191,18 +191,18 @@ function runVerifyPackageSoGate({ soPath, manifest, elf, scratchDir, witnessBin,
     { encoding: "utf8" },
   );
   const ifuncSignedOut = `${ifuncSignedRun.stdout}\n${ifuncSignedRun.stderr}`;
-  const ifuncRejectedByWitnessCheck = ifuncSignedRun.status !== 0;
-  let ifuncWitnessErrorCode = null;
-  if (ifuncRejectedByWitnessCheck) {
-    assert.match(
-      ifuncSignedOut,
-      /E_WITNESS_ELF_IFUNC_FORBIDDEN/,
-      `Expected E_WITNESS_ELF_IFUNC_FORBIDDEN for re-signed IFUNC .so, got: ${ifuncSignedOut}`,
-    );
-    ifuncWitnessErrorCode = "E_WITNESS_ELF_IFUNC_FORBIDDEN";
-  } else if (process.env.NOBLE_REQUIRE_IFUNC_WITNESS_REJECT === "1") {
-    assert.fail("Re-signed STT_GNU_IFUNC .so MUST be rejected by noble-witness-check");
-  }
+  assert.notEqual(
+    ifuncSignedRun.status,
+    0,
+    `Re-signed STT_GNU_IFUNC .so MUST be rejected by noble-witness-check, got exit 0: ${ifuncSignedOut}`,
+  );
+  assert.match(
+    ifuncSignedOut,
+    /E_WITNESS_ELF_IFUNC_FORBIDDEN/,
+    `Expected E_WITNESS_ELF_IFUNC_FORBIDDEN for re-signed IFUNC .so, got: ${ifuncSignedOut}`,
+  );
+  const ifuncRejectedByWitnessCheck = true;
+  const ifuncWitnessErrorCode = "E_WITNESS_ELF_IFUNC_FORBIDDEN";
 
   return {
     schema: "noble-crypto-so-verify-package-receipt/v1",

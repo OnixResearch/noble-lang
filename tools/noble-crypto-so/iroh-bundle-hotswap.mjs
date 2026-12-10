@@ -221,19 +221,21 @@ export function signBoundaryPackageEnvelope(signer, leafQ, manifest, label = "v1
 }
 
 export function findWitnessCheckBin() {
+  if (process.env.NOBLE_WITNESS_CHECK && fs.existsSync(process.env.NOBLE_WITNESS_CHECK)) {
+    return process.env.NOBLE_WITNESS_CHECK;
+  }
   const home = os.homedir();
   const candidates = [
-    process.env.NOBLE_WITNESS_CHECK,
-    process.env.CARGO_TARGET_DIR && path.join(process.env.CARGO_TARGET_DIR, "debug", "noble-witness-check"),
     process.env.CARGO_TARGET_DIR && path.join(process.env.CARGO_TARGET_DIR, "release", "noble-witness-check"),
-    path.join(REPO_ROOT, "target", "debug", "noble-witness-check"),
+    process.env.CARGO_TARGET_DIR && path.join(process.env.CARGO_TARGET_DIR, "debug", "noble-witness-check"),
     path.join(REPO_ROOT, "target", "release", "noble-witness-check"),
-    path.join(REPO_ROOT, "target-w11", "debug", "noble-witness-check"),
-    path.join(home, ".cargo-target", "debug", "noble-witness-check"),
+    path.join(REPO_ROOT, "target", "debug", "noble-witness-check"),
     path.join(home, ".cargo-target", "release", "noble-witness-check"),
-  ].filter(Boolean);
-  for (const c of candidates) {
-    if (fs.existsSync(c)) return c;
+    path.join(home, ".cargo-target", "debug", "noble-witness-check"),
+  ].filter((c) => Boolean(c) && fs.existsSync(c));
+  if (candidates.length > 0) {
+    candidates.sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs);
+    return candidates[0];
   }
   const builtDir = path.join(REPO_ROOT, "target");
   const build = spawnSync(
