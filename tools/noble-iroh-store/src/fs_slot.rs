@@ -511,6 +511,11 @@ impl AtomicFsSlotTable {
             }
 
             if name.starts_with('.') && name.contains(".tmp.") && meta.is_file() {
+                if let Some(pid) = crate::disk_store::parse_tmp_pid(&name) {
+                    if crate::disk_store::is_pid_alive(pid) {
+                        continue;
+                    }
+                }
                 fs::remove_file(&path).map_err(|e| {
                     CoreError::Transport(format!(
                         "remove orphan temp file `{}`: {e}",

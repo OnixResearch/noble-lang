@@ -722,3 +722,103 @@ fn cli_daemon_ready_shutdown_and_gc_receipt_smoke() {
 
     let _ = fs::remove_dir_all(&work);
 }
+
+struct PinnedStepBoundPackageSoVerifier;
+
+impl AdmissionVerifierPort for PinnedStepBoundPackageSoVerifier {
+    fn verify_bundle(&self, bundle: &ImplBundle) -> AdmissionVerdict {
+        AdmissionVerdict::Verified(AdmissionReceipt::from_live_verified_verdict(
+            bundle.abi_id().clone(),
+            bundle.artifact_blake3().clone(),
+            bundle.bundle_blake3().clone(),
+            noble_iroh_store::witness_adapter::PACKAGE_SO_PINNED_STEP_BOUND,
+            bundle.claimed_stack_bytes(),
+            "package-so-live-verified".to_string(),
+        ))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn audit_w15_p1_a_and_p2_a_package_so_gossip_admits_and_gc_preserves_live_slot_tmp() {
+    let dir_a = temp_dir("p1a-node-a");
+    let dir_b = temp_dir("p1a-node-b");
+    let abi_id = AbiId::parse_hex(&"ab".repeat(32)).unwrap();
+    let verifier: Arc<dyn AdmissionVerifierPort + Send + Sync> =
+        Arc::new(PinnedStepBoundPackageSoVerifier);
+
+    let (node_a, _) = GossipMeshNode::open_and_bind(
+        GossipMeshConfig {
+            data_dir: dir_a.clone(),
+            subscribed_abis: vec![abi_id.clone()],
+            seed_peers: vec![],
+            peer_exchange: PeerExchangePolicy::DirectPeersOnly,
+        },
+        Arc::clone(&verifier),
+    )
+    .await
+    .expect("bind node A");
+    let a_handle = node_a.spawn_accept_loop();
+
+    let (node_b, _) = GossipMeshNode::open_and_bind(
+        GossipMeshConfig {
+            data_dir: dir_b.clone(),
+            subscribed_abis: vec![abi_id.clone()],
+            seed_peers: vec![node_a.endpoint_addr()],
+            peer_exchange: PeerExchangePolicy::DirectPeersOnly,
+        },
+        Arc::clone(&verifier),
+    )
+    .await
+    .expect("bind node B");
+    let b_handle = node_b.spawn_accept_loop();
+
+    node_b.gossip_round().await.expect("node_b gossip round");
+    node_a.gossip_round().await.expect("node_a gossip round");
+
+    // P1-A: Honest package-so bundle with claimed_step_bound < u64::MAX must be admitted
+    // on peer B (NOT quarantined!) when SubprocessPackageSoVerifier pins proven_step_bound = u64::MAX.
+    let pkg = make_bundle(&abi_id, 128, 256, b"\x90\xc3", "PACKAGE_SO_LIVE");
+    node_a
+        .publish_and_gossip(AuthorId::parse("node-a").unwrap(), &pkg)
+        .await
+        .expect("publish_and_gossip package-so bundle");
+
+    let b_slot = node_b
+        .current_slot(&abi_id)
+        .unwrap()
+        .expect("peer B must admit honest package-so bundle over gossip despite PACKAGE_SO_PINNED_STEP_BOUND");
+    assert_eq!(b_slot.artifact_blake3(), pkg.artifact_blake3());
+    assert_eq!(node_b.stats().unwrap().announces_quarantined, 0);
+
+    // P2-A: GC via recover_slot_dir must preserve `.tmp.<live-pid>.*` in `slots/` while
+    // removing dead-PID orphan `.tmp.*` files.
+    let live_slot_tmp = node_b.layout().slots_dir().join(format!(
+        ".{}.slot.json.tmp.{}.1",
+        abi_id.to_hex(),
+        std::process::id()
+    ));
+    let dead_slot_tmp = node_b
+        .layout()
+        .slots_dir()
+        .join(format!(".{}.slot.json.tmp.4194305.2", abi_id.to_hex()));
+    fs::write(&live_slot_tmp, b"in-flight-slot").unwrap();
+    fs::write(&dead_slot_tmp, b"stale-slot").unwrap();
+
+    let gc_report = node_b.run_gc().expect("run_gc");
+    assert!(
+        live_slot_tmp.exists(),
+        "live-PID tmp file in slots/ must NOT be deleted by concurrent GC"
+    );
+    assert!(
+        !dead_slot_tmp.exists(),
+        "dead-PID stale tmp file in slots/ must be deleted by GC"
+    );
+    assert!(gc_report.stale_tmps_deleted >= 1);
+
+    a_handle.abort();
+    b_handle.abort();
+    node_b.close().await;
+    node_a.close().await;
+    let _ = fs::remove_dir_all(&dir_a);
+    let _ = fs::remove_dir_all(&dir_b);
+}

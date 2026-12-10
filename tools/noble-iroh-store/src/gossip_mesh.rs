@@ -1113,8 +1113,13 @@ impl GossipMeshNode {
 
         // 3. Content-hash check, strict ImplBundle parse, and exact metadata/cost-claim match!
         if BundleHash::of_bytes(&raw_bytes) != bundle_hash {
-            self.record_quarantine(sender_id, quarantine_key, QuarantineScope::RecordBundle);
-            return Err("fetched blob BLAKE3 mismatch (quarantined)".to_string());
+            // Bytes that do not hash to `bundle_hash` must never quarantine the honest `bundle_hash`.
+            self.record_quarantine(
+                sender_id,
+                quarantine_key,
+                QuarantineScope::RejectAnnouncementOnly,
+            );
+            return Err("fetched blob BLAKE3 mismatch (rejected announcement)".to_string());
         }
 
         let bundle = match ImplBundle::from_wire_bytes(&raw_bytes) {
@@ -1170,10 +1175,13 @@ impl GossipMeshNode {
             }
         };
 
+        let step_bound_exceeded =
+            receipt.proven_step_bound() != crate::witness_adapter::PACKAGE_SO_PINNED_STEP_BOUND
+                && receipt.proven_step_bound() > step_bound;
         if receipt.abi_id() != &abi_id
             || receipt.artifact_blake3() != &artifact_blake3
             || receipt.bundle_blake3() != bundle.bundle_blake3()
-            || receipt.proven_step_bound() > step_bound
+            || step_bound_exceeded
             || receipt.proven_stack_bytes() > stack_bytes
         {
             self.record_quarantine(sender_id, quarantine_key, QuarantineScope::RecordBundle);

@@ -836,14 +836,14 @@ pub struct GcReport {
     pub reclaimed_bytes: u64,
 }
 
-fn parse_tmp_pid(name: &str) -> Option<u32> {
+pub(crate) fn parse_tmp_pid(name: &str) -> Option<u32> {
     let idx = name.find(".tmp.")?;
     let after = name.get(idx.saturating_add(5)..)?;
     let pid_part = after.split('.').next()?;
     pid_part.parse::<u32>().ok()
 }
 
-fn is_pid_alive(pid: u32) -> bool {
+pub(crate) fn is_pid_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }

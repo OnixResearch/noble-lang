@@ -329,6 +329,11 @@ pub(crate) async fn fetch_blob_via_endpoint(
         let msg = String::from_utf8_lossy(&payload).to_string();
         return Err(CoreError::Transport(format!("peer error: {msg}")));
     }
+    if BundleHash::of_bytes(&payload) != *bundle_hash {
+        return Err(CoreError::Transport(
+            "peer returned corrupt blob payload (BLAKE3 mismatch)".to_string(),
+        ));
+    }
     Ok(payload)
 }
 
