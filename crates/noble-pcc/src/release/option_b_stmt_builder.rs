@@ -243,9 +243,11 @@ fn scalar_binop_ast(op: ScalarBinOp) -> OptionBExprAst {
     }
 }
 
-/// Convert a parsed [`StoreWorldStmt`] into its exact Lean 4.35 kernel [`OptionBExprAst`].
-pub fn store_world_stmt_to_optb_ast(stmt: &StoreWorldStmt) -> OptionBExprAst {
-    match stmt {
+/// Convert a parsed [`StoreWorldStmt`] into its exact Lean 4.35 kernel [`OptionBExprAst`]
+/// for the base `X86_64StoreWorldSem` semantics (fails closed on `BreakIf`, which belongs to
+/// `NobleBoundedBreakSem.SWBreakStmt`).
+pub fn store_world_stmt_to_optb_ast(stmt: &StoreWorldStmt) -> Result<OptionBExprAst, ReleaseDenial> {
+    let ast = match stmt {
         StoreWorldStmt::Nop => c("X86_64StoreWorldSem.StoreWorldStmt.nop"),
         StoreWorldStmt::SetConst { dst, imm } => app(
             c("X86_64StoreWorldSem.StoreWorldStmt.setConst"),
@@ -295,36 +297,51 @@ pub fn store_world_stmt_to_optb_ast(stmt: &StoreWorldStmt) -> OptionBExprAst {
         ),
         StoreWorldStmt::IfNz { cond, then_body, else_body } => app(
             c("X86_64StoreWorldSem.StoreWorldStmt.ifNz"),
-            vec![nat_usize(*cond), store_world_stmt_to_optb_ast(then_body), store_world_stmt_to_optb_ast(else_body)],
+            vec![
+                nat_usize(*cond),
+                store_world_stmt_to_optb_ast(then_body)?,
+                store_world_stmt_to_optb_ast(else_body)?,
+            ],
         ),
         StoreWorldStmt::ForLoop { count_slot, iter_slot, body } => app(
             c("X86_64StoreWorldSem.StoreWorldStmt.forLoop"),
-            vec![nat_usize(*count_slot), nat_usize(*iter_slot), store_world_stmt_to_optb_ast(body)],
+            vec![
+                nat_usize(*count_slot),
+                nat_usize(*iter_slot),
+                store_world_stmt_to_optb_ast(body)?,
+            ],
         ),
         StoreWorldStmt::Pair(s1, s2) => app(
             c("X86_64StoreWorldSem.StoreWorldStmt.pair"),
-            vec![store_world_stmt_to_optb_ast(s1), store_world_stmt_to_optb_ast(s2)],
+            vec![store_world_stmt_to_optb_ast(s1)?, store_world_stmt_to_optb_ast(s2)?],
         ),
-        StoreWorldStmt::BreakIf { cond_slot } => app(
-            c("NobleBoundedBreakSem.SWBreakStmt.breakIf"),
-            vec![nat_usize(*cond_slot)],
-        ),
-    }
+        StoreWorldStmt::BreakIf { cond_slot } => {
+            return Err(ReleaseDenial::new(
+                "E_OPTB_UNSUPPORTED_BREAK_IF_IN_BASE_SW",
+                format!(
+                    "StoreWorldStmt::BreakIf (cond_slot={cond_slot}) is not part of base X86_64StoreWorldSem.StoreWorldStmt; use NobleBoundedBreakSem.SWBreakStmt"
+                ),
+            ));
+        }
+    };
+    Ok(ast)
 }
 
 /// Convert a consumer-parsed [`StoreWorldSsaProgram`] into its exact Lean 4.35
 /// `X86_64StoreWorldSem.StoreWorldProg.mk` [`OptionBExprAst`].
-pub fn store_world_prog_to_optb_ast(prog: &StoreWorldSsaProgram) -> OptionBExprAst {
-    app(
+pub fn store_world_prog_to_optb_ast(
+    prog: &StoreWorldSsaProgram,
+) -> Result<OptionBExprAst, ReleaseDenial> {
+    Ok(app(
         c("X86_64StoreWorldSem.StoreWorldProg.mk"),
         vec![
             nat_usize(prog.num_slots()),
             nat_usize(prog.frame_bytes()),
-            store_world_stmt_to_optb_ast(prog.body()),
+            store_world_stmt_to_optb_ast(prog.body())?,
             nat_usize(prog.ret_slot()),
             bool_ast(prog.entry_pre().has_world_token),
         ],
-    )
+    ))
 }
 
 /// Convert a consumer-parsed [`StoreWorldEntryPre`] into its exact Lean 4.35
@@ -666,8 +683,8 @@ pub fn build_regalloc_linked_stmt_ast(
 pub fn build_store_world_prog_eq_companion_ast(
     prog_def_name: &str,
     parsed: &StoreWorldSsaProgram,
-) -> OptionBExprAst {
-    let parsed_prog_ast = store_world_prog_to_optb_ast(parsed);
+) -> Result<OptionBExprAst, ReleaseDenial> {
+    let parsed_prog_ast = store_world_prog_to_optb_ast(parsed)?;
     let nil_link = app(c("List.nil"), vec![c("X86_64CallLinkSem.LinkEntry")]);
     let spec_ty = prod_ty(bv64_ty(), c("NobleMemSem.Mem"));
     let eval_lhs = app(
@@ -713,7 +730,7 @@ pub fn build_store_world_prog_eq_companion_ast(
         vec![parsed_prog_ast, nil_link, OptionBExprAst::BVar(0)],
     );
     let step_eq = forall_e(c("X86_64MemSem.MemAbiInitState"), eq_ast(c("Nat"), step_lhs, step_rhs));
-    app(c("And"), vec![eval_eq, step_eq])
+    Ok(app(c("And"), vec![eval_eq, step_eq]))
 }
 
 /// Consumer-owned builder for the `NobleOptionBTactics.NobleNonVacuous` entry precondition witness AST.
@@ -826,7 +843,7 @@ pub fn build_consumer_store_world_obligation(
                 name: prog_def_name.to_string(),
                 expected: OptionBExpectedDefValue::ExactDefValueAst(store_world_prog_to_optb_ast(
                     parsed_ssa,
-                )),
+                )?),
             });
         }
         OptionBProgBindingMode::CompanionProgEq { theorem_name: eq_thm } => {
@@ -839,7 +856,7 @@ pub fn build_consumer_store_world_obligation(
             expected_defs.push(OptionBExpectedDef {
                 name: eq_thm.clone(),
                 expected: OptionBExpectedDefValue::CompanionTheoremAst(
-                    build_store_world_prog_eq_companion_ast(prog_def_name, parsed_ssa),
+                    build_store_world_prog_eq_companion_ast(prog_def_name, parsed_ssa)?,
                 ),
             });
         }

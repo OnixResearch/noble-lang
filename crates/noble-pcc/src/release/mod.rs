@@ -63,6 +63,7 @@ pub use option_b_stmt_builder::{
     OptionBTheoremShape,
 };
 pub use receipt::{
-    compute_receipt_blake3_with_depth, FormatValidatedUnreplayed, ReleasePolicy, ReleaseReceipt,
+    compute_receipt_blake3_with_depth, compute_receipt_blake3_with_metadata,
+    FormatValidatedUnreplayed, ReleasePolicy, ReleaseReceipt, StatementAuthorityPolicy,
     UntrustedReceipt, VerificationDepth, RELEASE_RECEIPT_SCHEMA,
 };

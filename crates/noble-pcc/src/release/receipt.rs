@@ -68,6 +68,54 @@ impl VerificationDepth {
     }
 }
 
+/// Cryptographically receipt-bound authority recording whether an Option B target theorem AST and
+/// value bindings were constructed strictly inside `noble-pcc` from parsed `.nssa`
+/// (`ConsumerGenerated`) or supplied by a legacy caller (`LegacyCallerSupplied`) — closes
+/// Soundness Audit C2 / Gate P1-3.
+///
+/// Strictly `Serialize` ONLY — ZERO `Deserialize`, ZERO `Default`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OptionBStatementAuthority {
+    /// Statement AST and value bindings were derived strictly inside `noble-pcc` from parsed `.nssa`.
+    ConsumerGenerated,
+    /// Legacy compatibility path for caller-supplied ASTs (sealed from new public API docs).
+    #[doc(hidden)]
+    LegacyCallerSupplied,
+}
+
+impl OptionBStatementAuthority {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ConsumerGenerated => "consumer_generated",
+            Self::LegacyCallerSupplied => "legacy_caller_supplied",
+        }
+    }
+
+    pub fn parse_strict(raw: &str) -> Result<Self, ReleaseDenial> {
+        match raw {
+            "consumer_generated" => Ok(Self::ConsumerGenerated),
+            "legacy_caller_supplied" => Ok(Self::LegacyCallerSupplied),
+            other => Err(ReleaseDenial::new(
+                "E_RELEASE_RECEIPT_STATEMENT_AUTHORITY",
+                format!(
+                    "invalid statement_authority `{other}` (expected `consumer_generated` or `legacy_caller_supplied`)"
+                ),
+            )),
+        }
+    }
+}
+
+/// Policy controlling whether `ReleasePolicy` requires receipts to carry
+/// `OptionBStatementAuthority::ConsumerGenerated`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatementAuthorityPolicy {
+    /// Allow legacy/Option-A receipts alongside consumer-generated Option B receipts.
+    AllowLegacyAndConsumer,
+    /// Require every revalidated receipt to carry `statement_authority == ConsumerGenerated`.
+    RequireConsumerGenerated,
+}
+
 pub(crate) const VALID_SUBJECT_KINDS: [&str; 10] = [
     "leaf",
     "linked",
@@ -111,12 +159,21 @@ pub fn compute_receipt_blake3(input: ReceiptDigestInput<'_>) -> String {
 }
 
 /// Canonical digest over EVERY receipt field including optional explicit `VerificationDepth`
-/// (ZERO `..` wildcards!). When `verification_depth` is `Some(depth)`, the depth label is
-/// cryptographically bound into `receipt_blake3` so tampering `compilation_verified` <->
-/// `spec_verified` always fails closed with `E_RELEASE_RECEIPT_TAMPERED`.
+/// (ZERO `..` wildcards!).
 pub fn compute_receipt_blake3_with_depth(
     input: ReceiptDigestInput<'_>,
     verification_depth: Option<VerificationDepth>,
+) -> String {
+    compute_receipt_blake3_with_metadata(input, verification_depth, None)
+}
+
+/// Canonical digest over EVERY receipt field including optional explicit `VerificationDepth`
+/// and `OptionBStatementAuthority` (ZERO `..` wildcards!). Any mutation of `verification_depth`
+/// or `statement_authority` fails closed with `E_RELEASE_RECEIPT_TAMPERED`.
+pub fn compute_receipt_blake3_with_metadata(
+    input: ReceiptDigestInput<'_>,
+    verification_depth: Option<VerificationDepth>,
+    statement_authority: Option<OptionBStatementAuthority>,
 ) -> String {
     let ReceiptDigestInput {
         schema,
@@ -176,6 +233,13 @@ pub fn compute_receipt_blake3_with_depth(
         h.update(tag.as_bytes());
         h.update(&[0u8]);
     }
+    if let Some(auth) = statement_authority {
+        let tag = auth.as_str();
+        h.update(b"statement_authority\0");
+        h.update(&(tag.len() as u64).to_le_bytes());
+        h.update(tag.as_bytes());
+        h.update(&[0u8]);
+    }
     h.finalize().to_hex().to_string()
 }
 
@@ -191,6 +255,8 @@ pub struct ReleaseReceipt {
     subject_kind: String,
     trust_model: String,
     verification_depth: VerificationDepth,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    statement_authority: Option<OptionBStatementAuthority>,
     artifact_blake3: String,
     claim_id: String,
     source_closure_blake3: String,
@@ -215,6 +281,7 @@ impl ReleaseReceipt {
         let subject_kind = evidence.subject().kind_tag().to_string();
         let trust_model = evidence.trust_model().to_string();
         let verification_depth = evidence.verification_depth();
+        let statement_authority = evidence.statement_authority();
         let artifact_hex = hex32(evidence.artifact_blake3());
         let claim_hex = hex32(evidence.claim_id());
         let source_closure_hex = hex32(evidence.source_closure_blake3());
@@ -230,7 +297,7 @@ impl ReleaseReceipt {
         let leanchecker_paranoid_sha256 = evidence.leanchecker_paranoid_sha256().to_string();
         let axioms = evidence.axioms().to_vec();
 
-        let receipt_blake3 = compute_receipt_blake3_with_depth(
+        let receipt_blake3 = compute_receipt_blake3_with_metadata(
             ReceiptDigestInput {
                 schema: &schema,
                 subject_kind: &subject_kind,
@@ -251,6 +318,7 @@ impl ReleaseReceipt {
                 axioms: &axioms,
             },
             Some(verification_depth),
+            statement_authority,
         );
 
         Self {
@@ -258,6 +326,7 @@ impl ReleaseReceipt {
             subject_kind,
             trust_model,
             verification_depth,
+            statement_authority,
             artifact_blake3: artifact_hex,
             claim_id: claim_hex,
             source_closure_blake3: source_closure_hex,
@@ -274,6 +343,10 @@ impl ReleaseReceipt {
             axioms,
             receipt_blake3,
         }
+    }
+
+    pub const fn statement_authority(&self) -> Option<OptionBStatementAuthority> {
+        self.statement_authority
     }
 
     pub fn schema(&self) -> &str {
@@ -357,6 +430,7 @@ pub struct ReleasePolicy {
     pub expected_leanchecker_paranoid_sha256: String,
     pub required_nanoda_stack_size_bytes: u64,
     pub permitted_axioms: Vec<String>,
+    pub statement_authority_policy: StatementAuthorityPolicy,
 }
 
 impl ReleasePolicy {
@@ -376,7 +450,16 @@ impl ReleasePolicy {
                 .iter()
                 .map(|a| (*a).to_string())
                 .collect(),
+            statement_authority_policy: StatementAuthorityPolicy::AllowLegacyAndConsumer,
         }
+    }
+
+    /// Strict Option B consumer-owned statement policy rejecting any receipt lacking
+    /// `statement_authority == ConsumerGenerated` (closes Soundness Audit C2 / Gate P1-3).
+    pub fn pinned_435_consumer_only() -> Self {
+        let mut policy = Self::pinned_435();
+        policy.statement_authority_policy = StatementAuthorityPolicy::RequireConsumerGenerated;
+        policy
     }
 }
 
@@ -392,6 +475,7 @@ pub struct FormatValidatedUnreplayed {
     subject_kind: String,
     trust_model: String,
     verification_depth: VerificationDepth,
+    statement_authority: Option<OptionBStatementAuthority>,
     artifact_blake3: [u8; 32],
     claim_id: [u8; 32],
     source_closure_blake3: String,
@@ -411,6 +495,10 @@ impl FormatValidatedUnreplayed {
 
     pub const fn verification_depth(&self) -> VerificationDepth {
         self.verification_depth
+    }
+
+    pub const fn statement_authority(&self) -> Option<OptionBStatementAuthority> {
+        self.statement_authority
     }
 
     pub fn artifact_blake3(&self) -> &[u8; 32] {
@@ -463,6 +551,7 @@ pub struct UntrustedReceipt {
     pub subject_kind: String,
     pub trust_model: String,
     pub verification_depth: Option<String>,
+    pub statement_authority: Option<String>,
     pub artifact_blake3: String,
     pub claim_id: String,
     pub source_closure_blake3: String,
@@ -496,6 +585,7 @@ impl UntrustedReceipt {
             ref subject_kind,
             ref trust_model,
             ref verification_depth,
+            ref statement_authority,
             ref artifact_blake3,
             ref claim_id,
             ref source_closure_blake3,
@@ -517,6 +607,10 @@ impl UntrustedReceipt {
             Some(raw) => Some(VerificationDepth::parse_strict(raw)?),
             None => None,
         };
+        let parsed_authority_opt = match statement_authority {
+            Some(raw) => Some(OptionBStatementAuthority::parse_strict(raw)?),
+            None => None,
+        };
 
         let ReleasePolicy {
             ref expected_trust_model,
@@ -528,7 +622,20 @@ impl UntrustedReceipt {
             ref expected_leanchecker_paranoid_sha256,
             required_nanoda_stack_size_bytes,
             ref permitted_axioms,
+            statement_authority_policy,
         } = *policy;
+
+        if statement_authority_policy == StatementAuthorityPolicy::RequireConsumerGenerated
+            && parsed_authority_opt != Some(OptionBStatementAuthority::ConsumerGenerated)
+        {
+            return Err(ReleaseDenial::new(
+                "E_RELEASE_RECEIPT_LEGACY_STATEMENT_FORBIDDEN",
+                format!(
+                    "ReleasePolicy requires statement_authority=consumer_generated (got {:?})",
+                    parsed_authority_opt
+                ),
+            ));
+        }
 
         if schema != RELEASE_RECEIPT_SCHEMA {
             return Err(ReleaseDenial::new(
@@ -593,7 +700,7 @@ impl UntrustedReceipt {
         let _ = decode_hex_32(export_blake3, "export_blake3")?;
         let _ = decode_hex_32(receipt_blake3, "receipt_blake3")?;
 
-        let recomputed = compute_receipt_blake3_with_depth(
+        let recomputed = compute_receipt_blake3_with_metadata(
             ReceiptDigestInput {
                 schema,
                 subject_kind,
@@ -614,6 +721,7 @@ impl UntrustedReceipt {
                 axioms,
             },
             parsed_depth_opt,
+            parsed_authority_opt,
         );
         if recomputed != *receipt_blake3 {
             return Err(ReleaseDenial::new(
@@ -647,6 +755,7 @@ impl UntrustedReceipt {
             subject_kind: subject_kind.clone(),
             trust_model: trust_model.clone(),
             verification_depth: parsed_depth_opt.unwrap_or(VerificationDepth::CompilationVerified),
+            statement_authority: parsed_authority_opt,
             artifact_blake3: parsed_artifact,
             claim_id: parsed_claim,
             source_closure_blake3: source_closure_blake3.clone(),
@@ -810,6 +919,7 @@ impl ReleaseReceipt {
             subject_kind,
             trust_model,
             verification_depth,
+            statement_authority,
             artifact_blake3,
             claim_id,
             source_closure_blake3,
@@ -830,11 +940,15 @@ impl ReleaseReceipt {
             .as_deref()
             .and_then(|s| VerificationDepth::parse_strict(s).ok())
             .unwrap_or(VerificationDepth::CompilationVerified);
+        let auth = statement_authority
+            .as_deref()
+            .and_then(|s| OptionBStatementAuthority::parse_strict(s).ok());
         Self {
             schema,
             subject_kind,
             trust_model,
             verification_depth: depth,
+            statement_authority: auth,
             artifact_blake3,
             claim_id,
             source_closure_blake3,
@@ -893,6 +1007,7 @@ mod lms_receipt_tests {
             subject_kind: "store_world".to_string(),
             trust_model: policy.expected_trust_model,
             verification_depth: None,
+            statement_authority: None,
             artifact_blake3: artifact_hex,
             claim_id: claim_hex,
             source_closure_blake3: source_hex,
@@ -994,5 +1109,78 @@ mod lms_receipt_tests {
         let err = verify_lms_signed_release_receipt(&bad_q_env, &pubkey, &policy, artifact, claim)
             .unwrap_err();
         assert_eq!(err.code, E_LMS_OOB_LEAF);
+    }
+
+    #[test]
+    fn gate_p1_3_statement_authority_bound_in_receipt_blake3_and_enforced_by_policy() {
+        let policy_any = ReleasePolicy::pinned_435();
+        let policy_consumer = ReleasePolicy::pinned_435_consumer_only();
+        let artifact = *blake3::hash(b"p1-3-artifact").as_bytes();
+        let claim = *blake3::hash(b"p1-3-claim").as_bytes();
+
+        let mk = |auth: OptionBStatementAuthority| {
+            let mut r = sample_untrusted_receipt(artifact, claim);
+            r.subject_kind = "option_b_verified_export".to_string();
+            r.verification_depth = Some(VerificationDepth::CompilationVerified.as_str().to_string());
+            r.statement_authority = Some(auth.as_str().to_string());
+            r.receipt_blake3 = compute_receipt_blake3_with_metadata(
+                ReceiptDigestInput {
+                    schema: &r.schema,
+                    subject_kind: &r.subject_kind,
+                    trust_model: &r.trust_model,
+                    artifact_blake3: &r.artifact_blake3,
+                    claim_id: &r.claim_id,
+                    source_closure_blake3: &r.source_closure_blake3,
+                    base_closure_blake3: &r.base_closure_blake3,
+                    export_blake3: &r.export_blake3,
+                    lean_binary_sha256: &r.lean_binary_sha256,
+                    libleanshared_sha256: &r.libleanshared_sha256,
+                    leanexport_sha256: &r.leanexport_sha256,
+                    nanoda_sha256: &r.nanoda_sha256,
+                    nanoda_stack_size_bytes: r.nanoda_stack_size_bytes,
+                    con_ron_sha256: &r.con_ron_sha256,
+                    con_ron_declarations_checked: r.con_ron_declarations_checked,
+                    leanchecker_paranoid_sha256: &r.leanchecker_paranoid_sha256,
+                    axioms: &r.axioms,
+                },
+                Some(VerificationDepth::CompilationVerified),
+                Some(auth),
+            );
+            r
+        };
+
+        let r_consumer = mk(OptionBStatementAuthority::ConsumerGenerated);
+        let r_legacy = mk(OptionBStatementAuthority::LegacyCallerSupplied);
+        assert_ne!(
+            r_consumer.receipt_blake3, r_legacy.receipt_blake3,
+            "ConsumerGenerated and LegacyCallerSupplied MUST produce distinct receipt_blake3"
+        );
+
+        let v_ok = r_consumer
+            .revalidate_against(&policy_consumer, artifact, claim)
+            .expect("ConsumerGenerated passes strict consumer-only policy");
+        assert_eq!(v_ok.statement_authority(), Some(OptionBStatementAuthority::ConsumerGenerated));
+
+        let err_legacy = r_legacy
+            .revalidate_against(&policy_consumer, artifact, claim)
+            .expect_err("LegacyCallerSupplied MUST fail strict consumer-only policy");
+        assert_eq!(err_legacy.code, "E_RELEASE_RECEIPT_LEGACY_STATEMENT_FORBIDDEN");
+
+        let v_legacy_compat = r_legacy
+            .revalidate_against(&policy_any, artifact, claim)
+            .expect("LegacyCallerSupplied still passes backward-compat pinned_435()");
+        assert_eq!(
+            v_legacy_compat.statement_authority(),
+            Some(OptionBStatementAuthority::LegacyCallerSupplied)
+        );
+
+        // Tampering legacy -> consumer without re-minting MUST fail closed with E_RELEASE_RECEIPT_TAMPERED!
+        let mut forged = r_legacy;
+        forged.statement_authority =
+            Some(OptionBStatementAuthority::ConsumerGenerated.as_str().to_string());
+        let err_forged = forged
+            .revalidate_against(&policy_consumer, artifact, claim)
+            .expect_err("forged statement_authority MUST fail closed");
+        assert_eq!(err_forged.code, "E_RELEASE_RECEIPT_TAMPERED");
     }
 }

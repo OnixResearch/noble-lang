@@ -1833,10 +1833,15 @@ function isPlausibleHumanReviewerName(name) {
  * signoffs, or missing approvals as `human_approved: true`.
  */
 export function evaluateHumanApproval(dossier, approvalRecord = null) {
+  const CRYPTO_VERIFY_NOTE =
+    'JS dossier check validates schema/hash/hex-format bindings only; run Rust `noble-human-signer verify-approval` for SP 800-208 HSS/LMS cryptographic verification.';
+  const HEX_SIG_RE = /^[0-9a-f]{64,}$/i;
+
   if (approvalRecord && typeof approvalRecord === 'object') {
     if (approvalRecord.self_generated_not_cryptographic_signature === true) {
       return {
         human_approved: false,
+        cryptographic_signature_verified: false,
         approved_by: null,
         reason: 'approval_record_marked_self_generated_not_cryptographic_signature',
       };
@@ -1848,9 +1853,19 @@ export function evaluateHumanApproval(dossier, approvalRecord = null) {
       approvalRecord.dossier_blake3 === dossier?.dossier_blake3 &&
       approvalRecord.spec_id === dossier?.identity?.spec_id;
     const humanReviewer = isPlausibleHumanReviewerName(approvalRecord.approved_by);
-    if (validSchema && hashBound && humanReviewer) {
+    const sigHexCandidate =
+      approvalRecord.hss_signature_hex ??
+      approvalRecord.lms_signature_hex ??
+      approvalRecord.signature_hex ??
+      null;
+    const requiresHexSig = approvalRecord.schema === 'noble-spec-dossier-lms-approval/v1';
+    const sigFormatValid =
+      !requiresHexSig || (typeof sigHexCandidate === 'string' && HEX_SIG_RE.test(sigHexCandidate));
+    if (validSchema && hashBound && humanReviewer && sigFormatValid) {
       return {
         human_approved: true,
+        cryptographic_signature_verified: false,
+        crypto_verification_note: CRYPTO_VERIFY_NOTE,
         approved_by: approvalRecord.approved_by.trim(),
         approved_at_utc: approvalRecord.approved_at_utc ?? null,
         approval_schema: approvalRecord.schema,
@@ -1859,12 +1874,15 @@ export function evaluateHumanApproval(dossier, approvalRecord = null) {
     }
     return {
       human_approved: false,
+      cryptographic_signature_verified: false,
       approved_by: null,
       reason: !validSchema
         ? 'unrecognized_approval_record_schema'
         : !hashBound
           ? 'approval_record_hash_binding_mismatch'
-          : 'approval_record_missing_human_reviewer',
+          : !sigFormatValid
+            ? 'approval_record_missing_valid_hex_signature'
+            : 'approval_record_missing_human_reviewer',
     };
   }
 
@@ -1872,6 +1890,7 @@ export function evaluateHumanApproval(dossier, approvalRecord = null) {
   if (!signoff || typeof signoff !== 'object') {
     return {
       human_approved: false,
+      cryptographic_signature_verified: false,
       approved_by: null,
       reason: 'missing_reviewer_signoff',
     };
@@ -1879,19 +1898,29 @@ export function evaluateHumanApproval(dossier, approvalRecord = null) {
   if (signoff.self_generated_not_cryptographic_signature === true) {
     return {
       human_approved: false,
+      cryptographic_signature_verified: false,
       approved_by: null,
       reason: 'self_generated_not_cryptographic_signature',
     };
   }
+  const embeddedSig =
+    typeof signoff.lms_signature === 'string'
+      ? signoff.lms_signature
+      : typeof signoff.approval_signature === 'string'
+        ? signoff.approval_signature
+        : null;
   if (
     signoff.human_approved === true &&
     isPlausibleHumanReviewerName(signoff.approved_by) &&
     typeof signoff.approved_at_utc === 'string' &&
     signoff.approved_at_utc.length > 0 &&
-    (typeof signoff.lms_signature === 'string' || typeof signoff.approval_signature === 'string')
+    embeddedSig !== null &&
+    HEX_SIG_RE.test(embeddedSig)
   ) {
     return {
       human_approved: true,
+      cryptographic_signature_verified: false,
+      crypto_verification_note: CRYPTO_VERIFY_NOTE,
       approved_by: signoff.approved_by.trim(),
       approved_at_utc: signoff.approved_at_utc,
       approval_schema: 'embedded_human_signoff',
@@ -1900,6 +1929,7 @@ export function evaluateHumanApproval(dossier, approvalRecord = null) {
   }
   return {
     human_approved: false,
+    cryptographic_signature_verified: false,
     approved_by: null,
     reason: 'no_independent_human_approval',
   };

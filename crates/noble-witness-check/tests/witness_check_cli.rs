@@ -3216,4 +3216,57 @@ fn c1_redefined_prog_backdoor_rejected_fail_closed() {
             || err_disconn.code == E_OPTB_EXPECTED_DEF_VALUE_MISMATCH,
         "err={err_disconn}"
     );
+
+    // 5. Gate P1-1 attack regressions:
+    //    (a) Inlining StoreWorldProg/StoreWorldEntryPre (zero referenced StoreWorldProg defs)
+    //        with `--ssa` auto-detect MUST fail closed with E_OPTB_BINDING_MISMATCH!
+    //    (b) Passing an explicit `--prog-def` / `--entry-pre-def` NOT referenced by the target
+    //        theorem MUST fail closed with E_OPTB_BINDING_MISMATCH!
+    let err_inlined = verify_option_b_export_standalone(&OptionBStandaloneRequest {
+        raw_ndjson: &genuine_ndjson,
+        manifest_json: &manifest_genuine_str,
+        pubkey: &pubkey,
+        resolved_sw_imports: &[],
+        target_theorem: "demo_behavioral_spec_thm",
+        artifact_def_name: "demoBytes",
+        artifact_len: artifact_bytes.len(),
+        artifact_chunked: false,
+        expected_candidate_ssa_blake3: &genuine_ssa_hex,
+        expected_artifact_blake3: &artifact_hex,
+        expected_prop_merkle_blake3: None,
+        obligation_sexp: None,
+        ssa_source: Some(ssa_src),
+        prog_def_name: None,
+        entry_pre_def_name: None,
+        spec_def_name: None,
+        spec_ast_blake3: None,
+        require_spec_verified: false,
+        live_replay: None,
+    })
+    .expect_err("target theorem referencing zero StoreWorldProg defs with --ssa MUST fail closed");
+    assert_eq!(err_inlined.code, "E_OPTB_BINDING_MISMATCH", "err={err_inlined}");
+
+    let err_unused_prog_def = verify_option_b_export_standalone(&OptionBStandaloneRequest {
+        raw_ndjson: &genuine_ndjson,
+        manifest_json: &manifest_genuine_str,
+        pubkey: &pubkey,
+        resolved_sw_imports: &[],
+        target_theorem: "demo_behavioral_spec_thm",
+        artifact_def_name: "demoBytes",
+        artifact_len: artifact_bytes.len(),
+        artifact_chunked: false,
+        expected_candidate_ssa_blake3: &genuine_ssa_hex,
+        expected_artifact_blake3: &artifact_hex,
+        expected_prop_merkle_blake3: None,
+        obligation_sexp: None,
+        ssa_source: Some(ssa_src),
+        prog_def_name: Some("demoProg"),
+        entry_pre_def_name: Some("demoEntryPre"),
+        spec_def_name: None,
+        spec_ast_blake3: None,
+        require_spec_verified: false,
+        live_replay: None,
+    })
+    .expect_err("unreferenced explicit --prog-def with --ssa MUST fail closed");
+    assert_eq!(err_unused_prog_def.code, "E_OPTB_BINDING_MISMATCH", "err={err_unused_prog_def}");
 }

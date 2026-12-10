@@ -466,6 +466,7 @@ pub struct ReleaseEvidence {
     certified_max_stack_bytes: Option<u64>,
     trust_model: &'static str,
     verification_depth: VerificationDepth,
+    statement_authority: Option<OptionBStatementAuthority>,
 }
 
 impl ReleaseEvidence {
@@ -585,6 +586,10 @@ impl ReleaseEvidence {
 
     pub const fn verification_depth(&self) -> VerificationDepth {
         self.verification_depth
+    }
+
+    pub const fn statement_authority(&self) -> Option<OptionBStatementAuthority> {
+        self.statement_authority
     }
 }
 
@@ -1005,10 +1010,11 @@ fn validate_option_b_cutover_invariants(
     }
     if replay_verdict.binding() != verified_export.binding()
         || replay_verdict.verification_depth() != verified_export.verification_depth()
+        || replay_verdict.statement_authority() != verified_export.statement_authority()
     {
         return Err(ReleaseDenial::new(
             "E_RELEASE_OPTB_BINDING_MISMATCH",
-            "OptionBReplayVerdict binding or verification_depth disagrees with VerifiedOptionBExport",
+            "OptionBReplayVerdict binding, verification_depth, or statement_authority disagrees with VerifiedOptionBExport",
         ));
     }
     if replay_verdict.trust_model() != RELEASE_TRUST_MODEL {
@@ -1113,6 +1119,7 @@ fn mint_option_b_release_evidence(
         certified_max_stack_bytes: Some(manifest.max_stack_bytes()),
         trust_model: RELEASE_TRUST_MODEL,
         verification_depth: verified_export.verification_depth(),
+        statement_authority: Some(verified_export.statement_authority()),
     })
 }
 
@@ -1219,6 +1226,7 @@ mod tests {
                 subject_kind: subject.kind_tag().to_string(),
                 trust_model: trust_model.to_string(),
                 verification_depth: None,
+                statement_authority: None,
                 artifact_blake3: art_hex,
                 claim_id: claim_hex,
                 source_closure_blake3: closure_hex.clone(),
@@ -1394,6 +1402,7 @@ mod tests {
                 subject_kind: "option_b_verified_export".to_string(),
                 trust_model: RELEASE_TRUST_MODEL.to_string(),
                 verification_depth: Some(depth.as_str().to_string()),
+                statement_authority: None,
                 artifact_blake3: art_hex.clone(),
                 claim_id: claim_hex.clone(),
                 source_closure_blake3: closure_hex.clone(),

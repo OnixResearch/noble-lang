@@ -542,16 +542,26 @@ pub fn verify_option_b_export_standalone(
                 ),
             ));
         }
-        let prog_ast = store_world_prog_to_optb_ast(&parsed);
+        let prog_ast = store_world_prog_to_optb_ast(&parsed)
+            .map_err(WitnessCheckError::from_denial)?;
         let entry_pre_ast = store_world_entry_pre_to_optb_ast(parsed.entry_pre())
             .map_err(WitnessCheckError::from_denial)?;
 
         if let Some(name) = prog_def_name {
+            if !referenced_consts.contains(name) {
+                return Err(werr(
+                    "E_OPTB_BINDING_MISMATCH",
+                    format!(
+                        "target theorem `{target_theorem}` does not reference consumer-pinned --prog-def `{name}` (inlining StoreWorldProg to bypass --ssa binding is forbidden)"
+                    ),
+                ));
+            }
             expected_defs.push(OptionBExpectedDef {
                 name: name.to_string(),
                 expected: OptionBExpectedDefValue::ExactDefValueAst(prog_ast),
             });
         } else {
+            let mut prog_matches = 0usize;
             for cname in &referenced_consts {
                 if index.defs.get(cname).is_some_and(|&ty_id| {
                     index.expr_is_const(ty_id, "X86_64StoreWorldSem.StoreWorldProg")
@@ -560,15 +570,33 @@ pub fn verify_option_b_export_standalone(
                         name: cname.clone(),
                         expected: OptionBExpectedDefValue::ExactDefValueAst(prog_ast.clone()),
                     });
+                    prog_matches = prog_matches.saturating_add(1);
                 }
+            }
+            if prog_matches == 0 {
+                return Err(werr(
+                    "E_OPTB_BINDING_MISMATCH",
+                    format!(
+                        "--ssa was supplied but target theorem `{target_theorem}` references zero X86_64StoreWorldSem.StoreWorldProg defs (inlining StoreWorldProg to bypass --ssa binding is forbidden)"
+                    ),
+                ));
             }
         }
         if let Some(name) = entry_pre_def_name {
+            if !referenced_consts.contains(name) {
+                return Err(werr(
+                    "E_OPTB_BINDING_MISMATCH",
+                    format!(
+                        "target theorem `{target_theorem}` does not reference consumer-pinned --entry-pre-def `{name}` (inlining StoreWorldEntryPre to bypass --ssa binding is forbidden)"
+                    ),
+                ));
+            }
             expected_defs.push(OptionBExpectedDef {
                 name: name.to_string(),
                 expected: OptionBExpectedDefValue::ExactDefValueAst(entry_pre_ast),
             });
         } else {
+            let mut entry_pre_matches = 0usize;
             for cname in &referenced_consts {
                 if index.defs.get(cname).is_some_and(|&ty_id| {
                     index.expr_is_const(ty_id, "X86_64StoreWorldSem.StoreWorldEntryPre")
@@ -577,7 +605,16 @@ pub fn verify_option_b_export_standalone(
                         name: cname.clone(),
                         expected: OptionBExpectedDefValue::ExactDefValueAst(entry_pre_ast.clone()),
                     });
+                    entry_pre_matches = entry_pre_matches.saturating_add(1);
                 }
+            }
+            if entry_pre_matches == 0 {
+                return Err(werr(
+                    "E_OPTB_BINDING_MISMATCH",
+                    format!(
+                        "--ssa was supplied but target theorem `{target_theorem}` references zero X86_64StoreWorldSem.StoreWorldEntryPre defs (inlining StoreWorldEntryPre to bypass --ssa binding is forbidden)"
+                    ),
+                ));
             }
         }
     }

@@ -53,9 +53,12 @@ use noble_pcc::release::spec_manifest::{
     UntrustedSpecProfileManifest, SPEC_PROFILE_MANIFEST_SCHEMA,
 };
 use noble_pcc::release::{
-    certify_option_b, certify_option_b_export, OptionBCertifyRequest, OptionBExportCertifyRequest,
-    PinnedToolchain, ReleaseChecker, ReleasePolicy, UntrustedReceipt, RELEASE_NANODA_STACK_BYTES,
-    RELEASE_RECEIPT_SCHEMA, RELEASE_TRUST_MODEL,
+    certify_option_b_export, certify_option_b_export_from_ssa,
+    certify_option_b_from_ssa, ArtifactByteListLayout, ConsumerStoreWorldSpec,
+    OptionBCertifyRequest, OptionBConsumerSsaCertifyRequest, OptionBExportCertifyRequest,
+    OptionBExportConsumerSsaCertifyRequest, OptionBProgBindingMode, OptionBStatementAuthority,
+    PinnedToolchain, ReleaseChecker, ReleasePolicy, UntrustedReceipt,
+    RELEASE_NANODA_STACK_BYTES, RELEASE_RECEIPT_SCHEMA, RELEASE_TRUST_MODEL,
 };
 use noble_ssa::nssa_call_ir::{CalleeRegistry, LoadWidth, ScalarBinOp};
 use noble_ssa::nssa_store_world_ir::{
@@ -869,10 +872,31 @@ theorem {OPTB_BINDING_THM_NONVACUOUS} :
 fn load_parsed_chacha20_ssa() -> (StoreWorldSsaProgram, [u8; 32]) {
     let ssa_src = fs::read_to_string(repo_root().join("kernels/crypto/chacha20_block.nssa"))
         .expect("read chacha20_block.nssa");
-    let candidate_ssa_blake3 = *blake3::hash(ssa_src.as_bytes()).as_bytes();
     let parsed = parse_store_world_ssa(&ssa_src, &CalleeRegistry::with_builtin_proved_kernels())
         .expect("parse chacha20_block.nssa");
+    let candidate_ssa_blake3 = decode_hex32(parsed.ssa_blake3());
     (parsed, candidate_ssa_blake3)
+}
+
+fn load_frozen_v2_rfc8439_spec_id() -> [u8; 32] {
+    let path = repo_root().join("tools/noble-spec-dossier/dossiers/rfc8439-chacha20-poly1305.v2.json");
+    let raw = fs::read_to_string(&path).expect("read frozen rfc8439 v2 dossier");
+    let v: serde_json::Value = serde_json::from_str(&raw).expect("parse frozen rfc8439 v2 dossier");
+    assert_eq!(
+        v.get("schema").and_then(|s| s.as_str()),
+        Some("noble-frozen-spec-dossier-artifact/v2")
+    );
+    let dossier = v.get("dossier").expect("dossier object");
+    assert_eq!(
+        dossier.get("schema").and_then(|s| s.as_str()),
+        Some("noble-spec-dossier/v2")
+    );
+    let spec_id_hex = dossier
+        .get("identity")
+        .and_then(|id| id.get("spec_id"))
+        .and_then(|s| s.as_str())
+        .expect("identity.spec_id");
+    decode_hex32(spec_id_hex)
 }
 
 fn chacha20_binding(
@@ -881,7 +905,7 @@ fn chacha20_binding(
 ) -> OptionBTargetBinding {
     let artifact_blake3 = decode_hex32(CHACHA20_ARTIFACT_BLAKE3_HEX);
     OptionBTargetBinding {
-        spec_id: *blake3::hash(b"noble-spec/v1:rfc8439-chacha20-block").as_bytes(),
+        spec_id: load_frozen_v2_rfc8439_spec_id(),
         contract_id: *blake3::hash(b"noble-contract/v1:rfc8439-chacha20-block:ctx256-io2048")
             .as_bytes(),
         abi_id: *blake3::hash(b"noble-abi/v1:x86_64-sysv-store-world:stack1032").as_bytes(),
@@ -1406,16 +1430,77 @@ fn live_option_b_facade_certifies_and_revalidates_receipt() {
         CHACHA20_MAX_STACK_BYTES,
     );
 
-    // 2. Live end-to-end admission through top-level public `certify_option_b` façade!
-    let receipt = certify_option_b(
+    // 2. LIVE consumer-owned `certify_option_b_from_ssa` (sandboxed bwrap+prlimit+seccomp +
+    //    consumer-built 15-conjunct AST + triple-kernel replay — ZERO caller-supplied AST!)
+    let consumer_spec = ConsumerStoreWorldSpec {
+        spec_id: binding.spec_id,
+        contract_id: binding.contract_id,
+        abi_id: binding.abi_id,
+        parsed_ssa: &parsed_ssa,
+        artifact_blake3: binding.artifact_blake3,
+        artifact_len: CHACHA20_ARTIFACT_LEN,
+        artifact_layout: ArtifactByteListLayout::ChunkedListOfLists,
+        max_stack_bytes: CHACHA20_MAX_STACK_BYTES,
+        theorem_name: binding.theorem_name.as_str(),
+        artifact_def_name: "NobleRfc8439LoopByteProof.chacha20BlockChunks",
+        prog_def_name: "NobleRfc8439LoopByteProof.chacha20BlockProg",
+        entry_pre_def_name: "NobleRfc8439LoopByteProof.chacha20BlockEntryPre",
+        prog_binding_mode: OptionBProgBindingMode::DirectExactDef,
+        nonvacuous_theorem_name: None,
+        behavioral_spec: None,
+    };
+    let receipt_consumer = certify_option_b_from_ssa(
         toolchain.clone(),
         180_000,
-        OptionBCertifyRequest {
+        OptionBConsumerSsaCertifyRequest {
             sandbox_policy: &policy,
             module_name: "NobleRfc8439LoopByteProof",
             untrusted_lean_source: &proof_src,
             export_roots: &roots,
             staged_base_olean_dir: Some(staged_base.path()),
+            consumer_spec: consumer_spec.clone(),
+            pinned_base: &pinned_base,
+            untrusted_manifest: &good_manifest,
+            pinned_lms_pubkey: &pubkey,
+            admitted_sw_imports: &[],
+        },
+    )
+    .expect("live sandboxed certify_option_b_from_ssa MUST pass on ChaCha20");
+    assert_eq!(receipt_consumer.schema(), RELEASE_RECEIPT_SCHEMA);
+    assert_eq!(receipt_consumer.subject_kind(), "option_b_verified_export");
+    assert_eq!(receipt_consumer.trust_model(), RELEASE_TRUST_MODEL);
+    assert_eq!(
+        receipt_consumer.statement_authority(),
+        Some(OptionBStatementAuthority::ConsumerGenerated)
+    );
+    assert_eq!(receipt_consumer.artifact_blake3(), encode_hex(&binding.artifact_blake3));
+    assert_eq!(receipt_consumer.nanoda_stack_size_bytes(), RELEASE_NANODA_STACK_BYTES);
+    assert!(receipt_consumer.con_ron_declarations_checked() > 4000);
+
+    // 2b. Also exercise consumer-owned `certify_option_b_export_from_ssa` + legacy
+    //     `certify_option_b_export` on `probe_export` to prove cryptographic authority separation!
+    let receipt_export_consumer = certify_option_b_export_from_ssa(
+        toolchain.clone(),
+        180_000,
+        OptionBExportConsumerSsaCertifyRequest {
+            raw_ndjson: probe_export.raw_ndjson(),
+            consumer_spec,
+            pinned_base: &pinned_base,
+            untrusted_manifest: &good_manifest,
+            pinned_lms_pubkey: &pubkey,
+            admitted_sw_imports: &[],
+        },
+    )
+    .expect("live certify_option_b_export_from_ssa MUST pass on ChaCha20");
+    assert_eq!(
+        receipt_export_consumer.statement_authority(),
+        Some(OptionBStatementAuthority::ConsumerGenerated)
+    );
+    let receipt = certify_option_b_export(
+        toolchain.clone(),
+        180_000,
+        OptionBExportCertifyRequest {
+            raw_ndjson: probe_export.raw_ndjson(),
             binding: &binding,
             expected_theorem_ast: &expected_ast,
             pinned_base: &pinned_base,
@@ -1424,20 +1509,46 @@ fn live_option_b_facade_certifies_and_revalidates_receipt() {
             admitted_sw_imports: &[],
         },
     )
-    .expect("live public certify_option_b façade MUST mint a genuine ReleaseReceipt");
-
-    assert_eq!(receipt.schema(), RELEASE_RECEIPT_SCHEMA);
-    assert_eq!(receipt.subject_kind(), "option_b_verified_export");
-    assert_eq!(receipt.trust_model(), RELEASE_TRUST_MODEL);
-    assert_eq!(receipt.artifact_blake3(), encode_hex(&binding.artifact_blake3));
-    assert_eq!(receipt.nanoda_stack_size_bytes(), RELEASE_NANODA_STACK_BYTES);
-    assert!(receipt.con_ron_declarations_checked() > 4000);
+    .expect("live legacy certify_option_b_export MUST mint LegacyCallerSupplied receipt");
+    assert_eq!(
+        receipt.statement_authority(),
+        Some(OptionBStatementAuthority::LegacyCallerSupplied)
+    );
+    assert_ne!(
+        receipt_consumer.receipt_blake3(),
+        receipt.receipt_blake3(),
+        "ConsumerGenerated receipt MUST be cryptographically distinct from LegacyCallerSupplied"
+    );
+    let consumer_receipt_json =
+        serde_json::to_string(&receipt_consumer).expect("serialize consumer ReleaseReceipt");
+    let consumer_untrusted: UntrustedReceipt =
+        serde_json::from_str(&consumer_receipt_json).expect("decode consumer UntrustedReceipt");
+    let consumer_claim_id = decode_hex32(receipt_consumer.claim_id());
+    let validated_consumer = consumer_untrusted
+        .revalidate_against(
+            &ReleasePolicy::pinned_435_consumer_only(),
+            binding.artifact_blake3,
+            consumer_claim_id,
+        )
+        .expect("ConsumerGenerated receipt MUST pass strict pinned_435_consumer_only()");
+    assert_eq!(
+        validated_consumer.statement_authority(),
+        Some(OptionBStatementAuthority::ConsumerGenerated)
+    );
 
     // 3. Serialize ReleaseReceipt -> JSON -> UntrustedReceipt::revalidate_against(&ReleasePolicy::pinned_435())
     let receipt_json = serde_json::to_string(&receipt).expect("serialize ReleaseReceipt");
     let untrusted_receipt: UntrustedReceipt =
         serde_json::from_str(&receipt_json).expect("decode UntrustedReceipt JSON");
     let expected_claim_id = decode_hex32(receipt.claim_id());
+    let err_legacy_policy = untrusted_receipt
+        .revalidate_against(
+            &ReleasePolicy::pinned_435_consumer_only(),
+            binding.artifact_blake3,
+            expected_claim_id,
+        )
+        .expect_err("LegacyCallerSupplied receipt MUST fail pinned_435_consumer_only()");
+    assert_eq!(err_legacy_policy.code, "E_RELEASE_RECEIPT_LEGACY_STATEMENT_FORBIDDEN");
     let validated = untrusted_receipt
         .revalidate_against(
             &ReleasePolicy::pinned_435(),
@@ -1447,6 +1558,10 @@ fn live_option_b_facade_certifies_and_revalidates_receipt() {
         .expect("revalidating minted Option B ReleaseReceipt MUST pass");
     assert_eq!(validated.subject_kind(), "option_b_verified_export");
     assert_eq!(validated.trust_model(), RELEASE_TRUST_MODEL);
+    assert_eq!(
+        validated.statement_authority(),
+        Some(OptionBStatementAuthority::LegacyCallerSupplied)
+    );
     assert!(!validated.is_live_replayed());
 
     // Tampering with the serialized receipt's export_blake3 MUST fail closed.

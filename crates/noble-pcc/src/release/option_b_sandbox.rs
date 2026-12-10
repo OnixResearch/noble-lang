@@ -2127,17 +2127,7 @@ impl OptionBExprAst {
 }
 
 /// Closed authority enum distinguishing consumer-generated theorem statements (Soundness Audit C2)
-/// from legacy caller-supplied statements.
-///
-/// Strictly NO `Deserialize`, NO `Default`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OptionBStatementAuthority {
-    /// Statement AST and value bindings were derived strictly inside `noble-pcc` from parsed `.nssa`.
-    ConsumerGenerated,
-    /// Legacy compatibility path for caller-supplied ASTs (sealed from new public API docs).
-    #[doc(hidden)]
-    LegacyCallerSupplied,
-}
+pub use super::receipt::OptionBStatementAuthority;
 
 /// Consumer-derived binding check enforced on a named declaration inside an Option B `ExportDag`
 /// (closes P0-1, C1, and H1: prevents detached hex strings, unbound `prog`/`entryPre`, and fake
@@ -2539,6 +2529,7 @@ pub struct VerifiedOptionBExport {
     axioms: Vec<String>,
     binding: OptionBTargetBinding,
     verification_depth: VerificationDepth,
+    statement_authority: OptionBStatementAuthority,
 }
 
 impl VerifiedOptionBExport {
@@ -2553,6 +2544,7 @@ impl VerifiedOptionBExport {
     pub fn axioms(&self) -> &[String] { &self.axioms }
     pub fn binding(&self) -> &OptionBTargetBinding { &self.binding }
     pub const fn verification_depth(&self) -> VerificationDepth { self.verification_depth }
+    pub const fn statement_authority(&self) -> OptionBStatementAuthority { self.statement_authority }
 }
 
 // ============================================================================
@@ -4560,6 +4552,8 @@ pub fn verify_option_b_export_file_with_authority(
                         ));
                     }
                     value_bound_consts.insert(key);
+                    exact_def_val_ids.push((name.clone(), val_id));
+                    exact_def_val_ids.push((format!("{name}:type"), def.type_expr));
                     spec_def_keys.push((name.clone(), key));
                 } else if let Some(cthm) = dag.get_thm(key) {
                     if cthm.lp_len != 0 {
@@ -4666,6 +4660,7 @@ pub fn verify_option_b_export_file_with_authority(
             theorem_name: theorem_name.clone(), expected_defs: expected_defs.clone(),
         },
         verification_depth,
+        statement_authority: authority,
     })
 }
 
@@ -4755,6 +4750,7 @@ pub struct OptionBReplayVerdict {
     axioms: Vec<String>,
     binding: OptionBTargetBinding,
     verification_depth: VerificationDepth,
+    statement_authority: OptionBStatementAuthority,
 }
 
 impl OptionBReplayVerdict {
@@ -4767,6 +4763,7 @@ impl OptionBReplayVerdict {
     pub fn axioms(&self) -> &[String] { &self.axioms }
     pub fn binding(&self) -> &OptionBTargetBinding { &self.binding }
     pub const fn verification_depth(&self) -> VerificationDepth { self.verification_depth }
+    pub const fn statement_authority(&self) -> OptionBStatementAuthority { self.statement_authority }
 }
 
 fn validate_paranoid_from_export_output(stdout: &str, stderr: &str) -> Result<(), String> {
@@ -4850,6 +4847,7 @@ pub fn replay_option_b_export_triple_kernel(
         axioms: verified.axioms().to_vec(),
         binding: verified.binding().clone(),
         verification_depth: verified.verification_depth(),
+        statement_authority: verified.statement_authority(),
     })
 }
 
@@ -4948,7 +4946,7 @@ impl AdmittedBaseDeclCache {
         let OptionBReplayVerdict {
             export_blake3, nanoda_declarations_checked, nanoda_stack_size_bytes,
             con_ron_declarations_checked, leanchecker_paranoid_passed, trust_model,
-            axioms: _, binding: _, verification_depth: _,
+            axioms: _, binding: _, verification_depth: _, statement_authority: _,
         } = *verdict;
         if export_blake3 != verified.export_blake3()
             || trust_model != RELEASE_TRUST_MODEL
@@ -5172,9 +5170,13 @@ mod tests {
         }
 
         fn def_nat(&mut self, full: &str, value: &str) {
-            let nid = self.name(full);
             let ty = self.c("Nat");
             let val = self.nat_val(value);
+            self.def_expr(full, ty, val);
+        }
+
+        fn def_expr(&mut self, full: &str, ty: u64, val: u64) {
+            let nid = self.name(full);
             self.lines.push(
                 serde_json::json!({
                     "def": {
@@ -8646,5 +8648,62 @@ theorem optb_target_prop : Nat.add (Nat.succ Nat.zero) (Nat.succ Nat.zero) = Nat
         let v_spec = verify_option_b_export(&raw, &spec_binding, &expected_prop, &base)
             .expect("connected behavioral spec theorem must earn SpecVerified");
         assert_eq!(v_spec.verification_depth(), VerificationDepth::SpecVerified);
+    }
+
+    #[test]
+    fn gate_p1_2_behavioral_spec_def_with_unbound_helper_fails_closed() {
+        let binding = sample_binding(0x11, 0x22, 0x33, 0xAA, 0xBB);
+        let payload = sample_payload(0xBB);
+        let mut b = OptBTestDagBuilder::new();
+        b.ensure_synthetic_byte_prelude();
+        b.add_binding_defs(&binding, &payload);
+        let art_def = "noble_optb_test_artifact_bytes";
+        let list_c = b.c("List");
+        let u8_c = b.c("UInt8");
+        let list_u8 = b.app(list_c, u8_c);
+        let nat_c = b.c("Nat");
+        let eq_c = b.c("Eq");
+        let and_c = b.c("And");
+        // Backdoor attack: `def mySpec := myHelper` where `myHelper` is NOT value-bound!
+        b.def_nat("myHelper", "999");
+        let helper_c = b.c("myHelper");
+        b.def_expr("mySpec", nat_c, helper_c);
+        let my_spec_c = b.c("mySpec");
+        let art_c = b.c(art_def);
+        let eq_spec = b.app_chain(eq_c, &[nat_c, my_spec_c, my_spec_c]);
+        let eq_art = b.app_chain(eq_c, &[list_u8, art_c, art_c]);
+        let target_ty = b.app_chain(and_c, &[eq_spec, eq_art]);
+        let proof = b.c("Eq.refl");
+        b.thm("optb_target_prop", &[], target_ty, proof);
+        let raw = b.finish();
+        let base = synthetic_byte_prelude_closure(&raw, BTreeMap::new(), Vec::new());
+
+        let dag = OptionBExportDag::parse_reader(std::io::Cursor::new(&raw)).expect("parse dag");
+        let spec_key = dag.names.lookup_dotted("mySpec").expect("mySpec key");
+        let spec_val_b3 = dag
+            .expr_merkle_digest(dag.get_def(spec_key).unwrap().value_expr.unwrap())
+            .expect("mySpec shallow digest");
+
+        let c_ast = |s: &str| OptionBExprAst::Const(s.to_string());
+        let list_u8_ast = OptionBExprAst::app(c_ast("List"), c_ast("UInt8"));
+        let expected_prop = OptionBExprAst::app_chain(
+            c_ast("And"),
+            vec![
+                OptionBExprAst::app_chain(c_ast("Eq"), vec![c_ast("Nat"), c_ast("mySpec"), c_ast("mySpec")]),
+                OptionBExprAst::app_chain(c_ast("Eq"), vec![list_u8_ast, c_ast(art_def), c_ast(art_def)]),
+            ],
+        );
+
+        let mut attack_binding = binding;
+        attack_binding.expected_defs.push(OptionBExpectedDef {
+            name: "mySpec".to_string(),
+            expected: OptionBExpectedDefValue::BehavioralSpecAstDigest {
+                expected_ast_blake3: spec_val_b3,
+            },
+        });
+        let err = verify_option_b_export(&raw, &attack_binding, &expected_prop, &base)
+            .expect_err("BehavioralSpecAstDigest def referencing unbound non-base helper MUST fail closed");
+        assert_eq!(err.code, E_OPTB_UNBOUND_NONBASE_CONST, "err={err}");
+        assert!(err.message.contains("myHelper"), "err={err}");
     }
 }

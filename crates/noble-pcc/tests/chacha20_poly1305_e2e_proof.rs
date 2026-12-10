@@ -1279,11 +1279,45 @@ fn render_binding_defs_lean(binding: &OptionBTargetBinding) -> String {
     )
 }
 
+fn load_frozen_v2_dossier_spec_id(dossier_rel_path: &str) -> [u8; 32] {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(dossier_rel_path);
+    let raw = fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("failed reading frozen v2 dossier `{}`: {e}", path.display()));
+    let v: serde_json::Value = serde_json::from_str(&raw)
+        .unwrap_or_else(|e| panic!("failed parsing frozen v2 dossier `{}`: {e}", path.display()));
+    assert_eq!(
+        v.get("schema").and_then(|s| s.as_str()),
+        Some("noble-frozen-spec-dossier-artifact/v2"),
+        "frozen dossier artifact schema must be v2"
+    );
+    let dossier = v.get("dossier").expect("frozen artifact must contain dossier object");
+    assert_eq!(
+        dossier.get("schema").and_then(|s| s.as_str()),
+        Some("noble-spec-dossier/v2"),
+        "frozen dossier schema must be noble-spec-dossier/v2"
+    );
+    let lean_mod = dossier
+        .get("behavioral_spec_binding")
+        .and_then(|b| b.get("lean_module"))
+        .and_then(|s| s.as_str())
+        .expect("frozen v2 dossier must declare behavioral_spec_binding.lean_module");
+    assert!(!lean_mod.is_empty(), "behavioral_spec_binding.lean_module must be non-empty");
+    let spec_id_hex = dossier
+        .get("identity")
+        .and_then(|id| id.get("spec_id"))
+        .and_then(|s| s.as_str())
+        .expect("frozen v2 dossier must declare identity.spec_id");
+    decode_hex32_exact(spec_id_hex)
+}
+
 fn aead_target_binding(parsed: &StoreWorldSsaProgram) -> OptionBTargetBinding {
     let candidate_ssa_blake3 = decode_hex32_exact(parsed.ssa_blake3());
     let artifact_blake3 = *blake3::hash(&AEAD_CT_VERIFY_MACHINE_BYTES).as_bytes();
-    let spec_id = *blake3::hash(b"noble-spec/v1:rfc8439-2.8-chacha20-poly1305-aead-ct-verify")
-        .as_bytes();
+    let spec_id = load_frozen_v2_dossier_spec_id(
+        "tools/noble-spec-dossier/dossiers/rfc8439-chacha20-poly1305.v2.json",
+    );
     let contract_id =
         *blake3::hash(b"noble-contract/v1:rfc8439-ct-verify:tags64-out64").as_bytes();
     let abi_id =
