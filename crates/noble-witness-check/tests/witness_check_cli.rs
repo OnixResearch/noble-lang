@@ -1126,6 +1126,12 @@ fn verify_option_b_export_fail_closed_controls() {
         expected_artifact_blake3: &real_art_hex,
         expected_prop_merkle_blake3: None,
         obligation_sexp: None,
+        ssa_source: None,
+        prog_def_name: None,
+        entry_pre_def_name: None,
+        spec_def_name: None,
+        spec_ast_blake3: None,
+        require_spec_verified: false,
         live_replay: None,
     })
     .expect_err("wrong pubkey");
@@ -1146,6 +1152,12 @@ fn verify_option_b_export_fail_closed_controls() {
         expected_artifact_blake3: &real_art_hex,
         expected_prop_merkle_blake3: None,
         obligation_sexp: None,
+        ssa_source: None,
+        prog_def_name: None,
+        entry_pre_def_name: None,
+        spec_def_name: None,
+        spec_ast_blake3: None,
+        require_spec_verified: false,
         live_replay: None,
     })
     .expect_err("wrong semantics closure");
@@ -1196,6 +1208,12 @@ fn verify_option_b_export_fail_closed_controls() {
         expected_artifact_blake3: &real_art_hex,
         expected_prop_merkle_blake3: None,
         obligation_sexp: None,
+        ssa_source: None,
+        prog_def_name: None,
+        entry_pre_def_name: None,
+        spec_def_name: None,
+        spec_ast_blake3: None,
+        require_spec_verified: false,
         live_replay: None,
     })
     .expect_err("empty ndjson");
@@ -1229,6 +1247,12 @@ fn verify_option_b_export_fail_closed_controls() {
         expected_artifact_blake3: &real_art_hex,
         expected_prop_merkle_blake3: None,
         obligation_sexp: None,
+        ssa_source: None,
+        prog_def_name: None,
+        entry_pre_def_name: None,
+        spec_def_name: None,
+        spec_ast_blake3: None,
+        require_spec_verified: false,
         live_replay: None,
     })
     .expect_err("protected namespace injection");
@@ -1249,6 +1273,12 @@ fn verify_option_b_export_fail_closed_controls() {
         expected_artifact_blake3: &real_art_hex,
         expected_prop_merkle_blake3: None,
         obligation_sexp: None,
+        ssa_source: None,
+        prog_def_name: None,
+        entry_pre_def_name: None,
+        spec_def_name: None,
+        spec_ast_blake3: None,
+        require_spec_verified: false,
         live_replay: None,
     })
     .expect_err("duplicate ndjson key");
@@ -1269,6 +1299,12 @@ fn verify_option_b_export_fail_closed_controls() {
         expected_artifact_blake3: &real_art_hex,
         expected_prop_merkle_blake3: None,
         obligation_sexp: None,
+        ssa_source: None,
+        prog_def_name: None,
+        entry_pre_def_name: None,
+        spec_def_name: None,
+        spec_ast_blake3: None,
+        require_spec_verified: false,
         live_replay: None,
     })
     .expect_err("missing target theorem");
@@ -1409,6 +1445,12 @@ fn p0_1_option_b_decoy_a_spoofed_and_unpinned_cli_fail_closed() {
         expected_artifact_blake3: &real_art_hex,
         expected_prop_merkle_blake3: Some(&wrong_merkle_hex),
         obligation_sexp: None,
+        ssa_source: None,
+        prog_def_name: None,
+        entry_pre_def_name: None,
+        spec_def_name: None,
+        spec_ast_blake3: None,
+        require_spec_verified: false,
         live_replay: None,
     })
     .expect_err("mismatched expected_prop_merkle must fail closed");
@@ -1439,6 +1481,12 @@ fn p0_1_option_b_decoy_a_spoofed_and_unpinned_cli_fail_closed() {
         expected_artifact_blake3: &spoofed_art_hex,
         expected_prop_merkle_blake3: None,
         obligation_sexp: Some(&ob_sexp),
+        ssa_source: None,
+        prog_def_name: None,
+        entry_pre_def_name: None,
+        spec_def_name: None,
+        spec_ast_blake3: None,
+        require_spec_verified: false,
         live_replay: None,
     })
     .expect_err("artifact_blake3 disagreeing with obligation-sexp must fail closed");
@@ -2682,10 +2730,490 @@ fn live_option_b_replay_multisymbol_so_positive_and_all_tamper_controls() {
             "--require-replayed",
         ]);
         assert_eq!(cli_unpinned.status.code(), Some(1), "case `{label}` must fail closed");
-        assert_eq!(
-            parse_stdout_json(&cli_unpinned)["error_code"],
-            "E_WITNESS_UNPINNED_KERNEL",
-            "case `{label}`"
-        );
+    assert_eq!(
+        parse_stdout_json(&cli_unpinned)["error_code"],
+        "E_WITNESS_UNPINNED_KERNEL",
+        "case `{label}`"
+    );
     }
+}
+
+fn export_real_lean_store_world_optb_ndjson(
+    base_olean_dir: &Path,
+    work_dir: &Path,
+    mod_name: &str,
+    lean_src: &str,
+    roots: &[&str],
+) -> Vec<u8> {
+    let lean_path = work_dir.join(format!("{mod_name}.lean"));
+    let olean_path = work_dir.join(format!("{mod_name}.olean"));
+    fs::write(&lean_path, lean_src).expect("write StoreWorld lean src");
+    let lean_dir = Path::new(DEFAULT_LEAN_BIN).parent().expect("lean parent");
+    let leanexport_bin = lean_dir.join("leanexport");
+    let combined_lean_path = format!("{}:{}", work_dir.display(), base_olean_dir.display());
+    let st = Command::new(DEFAULT_LEAN_BIN)
+        .env("LEAN_PATH", &combined_lean_path)
+        .arg("-R")
+        .arg(work_dir)
+        .arg("-o")
+        .arg(&olean_path)
+        .arg(&lean_path)
+        .output()
+        .expect("run lean 4.35 on StoreWorld module");
+    assert!(
+        st.status.success(),
+        "lean failed on {mod_name}: {}\n{}",
+        String::from_utf8_lossy(&st.stdout),
+        String::from_utf8_lossy(&st.stderr)
+    );
+    let mut cmd = Command::new(&leanexport_bin);
+    cmd.env("LEAN_PATH", &combined_lean_path).arg(mod_name).arg("--");
+    for r in roots {
+        cmd.arg(r);
+    }
+    let exp = cmd.output().expect("run leanexport on StoreWorld module");
+    assert!(
+        exp.status.success(),
+        "leanexport failed on {mod_name}: {}",
+        String::from_utf8_lossy(&exp.stderr)
+    );
+    exp.stdout
+}
+
+#[test]
+fn c1_redefined_prog_backdoor_rejected_fail_closed() {
+    use noble_pcc::release::option_b_sandbox::{
+        E_OPTB_EXPECTED_DEF_VALUE_MISMATCH, E_OPTB_SPEC_BINDING_DISCONNECTED,
+        E_OPTB_SPEC_VERIFICATION_REQUIRED, E_OPTB_UNBOUND_NONBASE_CONST,
+    };
+    use noble_ssa::nssa_call_ir::CalleeRegistry;
+    use noble_ssa::nssa_store_world_ir::parse_store_world_ssa;
+    use noble_witness_check::WitnessVerificationDepth;
+
+    // 1. Stage pinned X86_64StoreWorldSem base .oleans into a closure-keyed temp cache dir
+    //    (zero .oleans ever written into repo; parallel wave compilation on cold cache).
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("workspace root");
+    let proof_dir = repo_root.join("verification/gpu-lower/proofs");
+    let sw_closure = OptionBPinnedBaseClosure::compiled_in_store_world().closure_blake3();
+    let closure_tag = &encode_hex(&sw_closure)[..16];
+    let base_dir = std::env::temp_dir().join(format!("noble-witness-sw-base-cache-{closure_tag}"));
+    fs::create_dir_all(&base_dir).expect("mkdir sw_base cache");
+    let dir = TempDir::new("c1-h1-optb");
+    let work_dir = dir.path.join("work");
+    fs::create_dir_all(&work_dir).expect("mkdir work");
+    let compile_one = |module: &str, base: &Path, proofs: &Path| {
+        let out = base.join(format!("{module}.olean"));
+        if out.exists() {
+            return;
+        }
+        let tmp_out = base.join(format!("{module}.{}.tmp.olean", std::process::id()));
+        let src = proofs.join(format!("{module}.lean"));
+        let st = Command::new(DEFAULT_LEAN_BIN)
+            .env("LEAN_PATH", base)
+            .arg("-R")
+            .arg(proofs)
+            .arg("-o")
+            .arg(&tmp_out)
+            .arg(&src)
+            .output()
+            .expect("compile base module");
+        assert!(
+            st.status.success(),
+            "base module `{module}` failed: {}",
+            String::from_utf8_lossy(&st.stderr)
+        );
+        let _ = fs::rename(&tmp_out, &out);
+    };
+    for module in [
+        "NobleMemSem",
+        "X86_64MemSem",
+        "X86_64LoopInv",
+        "X86_64Avx2Sem",
+        "X86_64Fnv1aSem",
+        "X86_64MemEqSem",
+        "X86_64CksumSem",
+        "X86_64RespIndexSem",
+        "X86_64CallLinkSem",
+        "X86_64StoreWorldSem",
+    ] {
+        compile_one(module, &base_dir, &proof_dir);
+    }
+
+    // 2. Parse a genuine .nssa program to derive its alpha-normalized candidate_ssa_blake3
+    //    and exact StoreWorldProg fields (`num_slots`, `frame_bytes`, `ret_slot`).
+    let ssa_src = concat!(
+        "@pre writable_const 0 64\n",
+        "fn c1_demo_kernel(buf.u8 %dst, %a: i64, %b: i64, %c: i64) -> i64 {\n",
+        "  %k = const 42\n",
+        "  %r = i64.add %a, %k\n",
+        "  ret %r\n",
+        "}\n",
+    );
+    let ssa_path = dir.write("c1_demo_kernel.nssa", ssa_src.as_bytes());
+    let parsed = parse_store_world_ssa(ssa_src, &CalleeRegistry::with_builtin_proved_kernels())
+        .expect("parse c1_demo_kernel.nssa");
+    let genuine_ssa_hex = parsed.ssa_blake3().to_string();
+    let has_world_lean = if parsed.entry_pre().has_world_token { "Bool.true" } else { "Bool.false" };
+
+    let artifact_bytes: &[u8] = &[0x48, 0x31, 0xC0, 0xC3];
+    let artifact_hex = encode_hex(blake3::hash(artifact_bytes).as_bytes());
+    let signer = TestLmsSigner::from_seed([0xC1u8; 16], *blake3::hash(b"c1-h1-signer").as_bytes());
+    let pubkey = signer.public_key();
+    let pk_hex = pubkey.to_hex();
+    let spec_id_hex = encode_hex(blake3::hash(b"witness-test-spec-id").as_bytes());
+    let contract_id_hex = encode_hex(blake3::hash(b"witness-test-contract-id").as_bytes());
+    let abi_id_hex = encode_hex(blake3::hash(b"witness-test-abi-id").as_bytes());
+
+    let anchor_roots = [
+        "X86_64StoreWorldSem.StoreWorldProg",
+        "X86_64StoreWorldSem.StoreWorldStmt",
+        "X86_64StoreWorldSem.StoreWorldEntryPre",
+        "X86_64StoreWorldSem.SWEntryPreSat",
+        "X86_64StoreWorldSem.evalStoreWorldProg",
+        "X86_64StoreWorldSem.ExecStoreWorldLinked",
+        "X86_64StoreWorldSem.swStepBound",
+        "X86_64CallLinkSem.CallLinkState",
+        "X86_64CallLinkSem.LinkedCallee",
+        "X86_64CallLinkSem.initCallLinkState",
+        "X86_64CallLinkSem.CallerSavedHavoc",
+        "X86_64CallLinkSem.StackMemDisjoint",
+        "X86_64MemSem.MemAbiInitState",
+        "NobleMemSem.memFramePreserved",
+        "NobleMemSem.MemRange",
+        "NobleMemSem.Mem",
+    ];
+    let binding_defs_lean = format!(
+        concat!(
+            "def noble_optb_spec_id : String := \"{spec}\"\n",
+            "def noble_optb_contract_id : String := \"{contract}\"\n",
+            "def noble_optb_abi_id : String := \"{abi}\"\n",
+            "def noble_optb_candidate_ssa_blake3 : String := \"{ssa}\"\n",
+            "def noble_optb_artifact_blake3 : String := \"{art}\"\n",
+            "def demoBytes : List UInt8 := {bytes}\n",
+            "def demoEntryPre : X86_64StoreWorldSem.StoreWorldEntryPre :=\n",
+            "  X86_64StoreWorldSem.StoreWorldEntryPre.mk [] [(0, 64)] [] [] [] {hw}\n",
+        ),
+        spec = spec_id_hex,
+        contract = contract_id_hex,
+        abi = abi_id_hex,
+        ssa = genuine_ssa_hex,
+        art = artifact_hex,
+        bytes = format_lean_byte_list(artifact_bytes),
+        hw = has_world_lean,
+    );
+
+    // 3. Export A (C1 ATTACK): genuine candidate_ssa_blake3 string, but `demoProg` is REDEFINED
+    //    to backdoored `.nop` body! Target theorem references `demoProg`, `demoEntryPre`, `demoBytes`.
+    let backdoored_lean = format!(
+        concat!(
+            "import X86_64StoreWorldSem\n",
+            "{binding_defs}\n",
+            "def demoProg : X86_64StoreWorldSem.StoreWorldProg :=\n",
+            "  X86_64StoreWorldSem.StoreWorldProg.mk {ns} {fb} X86_64StoreWorldSem.StoreWorldStmt.nop {rs} {hw}\n",
+            "theorem demo_sw_thm :\n",
+            "    (demoProg = demoProg) ∧ (demoEntryPre = demoEntryPre) ∧ (demoBytes = demoBytes) :=\n",
+            "  ⟨rfl, rfl, rfl⟩\n",
+        ),
+        binding_defs = binding_defs_lean,
+        ns = parsed.num_slots(),
+        fb = parsed.frame_bytes(),
+        rs = parsed.ret_slot(),
+        hw = has_world_lean,
+    );
+    let mut backdoor_roots = vec![
+        "demo_sw_thm",
+        "demoBytes",
+        "demoProg",
+        "demoEntryPre",
+        "noble_optb_spec_id",
+        "noble_optb_contract_id",
+        "noble_optb_abi_id",
+        "noble_optb_candidate_ssa_blake3",
+        "noble_optb_artifact_blake3",
+    ];
+    backdoor_roots.extend_from_slice(&anchor_roots);
+    let backdoor_ndjson = export_real_lean_store_world_optb_ndjson(
+        &base_dir, &work_dir, "C1BackdoorMod", &backdoored_lean, &backdoor_roots,
+    );
+    let backdoor_ast_b3 = compute_optb_theorem_ast_blake3_from_ndjson(&backdoor_ndjson, "demo_sw_thm")
+        .expect("backdoor stmt ast");
+    let manifest_backdoor = sign_spec_manifest(&signer, 11, sw_closure, backdoor_ast_b3);
+    let manifest_backdoor_str = serde_json::to_string_pretty(&manifest_backdoor).expect("json");
+    let backdoor_nd_path = dir.write("backdoor.ndjson", &backdoor_ndjson);
+    let backdoor_mf_path = dir.write("backdoor.manifest.json", manifest_backdoor_str.as_bytes());
+
+    // 3a. C1 Attack WITHOUT `--ssa` -> MUST FAIL CLOSED (`E_OPTB_UNBOUND_NONBASE_CONST`) in BOTH library & CLI!
+    let err_lib_no_ssa = verify_option_b_export_standalone(&OptionBStandaloneRequest {
+        raw_ndjson: &backdoor_ndjson,
+        manifest_json: &manifest_backdoor_str,
+        pubkey: &pubkey,
+        resolved_sw_imports: &[],
+        target_theorem: "demo_sw_thm",
+        artifact_def_name: "demoBytes",
+        artifact_len: artifact_bytes.len(),
+        artifact_chunked: false,
+        expected_candidate_ssa_blake3: &genuine_ssa_hex,
+        expected_artifact_blake3: &artifact_hex,
+        expected_prop_merkle_blake3: None,
+        obligation_sexp: None,
+        ssa_source: None,
+        prog_def_name: None,
+        entry_pre_def_name: None,
+        spec_def_name: None,
+        spec_ast_blake3: None,
+        require_spec_verified: false,
+        live_replay: None,
+    })
+    .expect_err("C1 backdoor without --ssa MUST fail closed");
+    assert_eq!(err_lib_no_ssa.code, E_OPTB_UNBOUND_NONBASE_CONST, "err={err_lib_no_ssa}");
+
+    let cli_no_ssa = run_cli(&[
+        "verify-option-b-export",
+        "--ndjson", backdoor_nd_path.to_str().expect("utf8"),
+        "--manifest", backdoor_mf_path.to_str().expect("utf8"),
+        "--lms-pubkey-hex", &pk_hex,
+        "--target-theorem", "demo_sw_thm",
+        "--artifact-def", "demoBytes",
+        "--artifact-len", "4",
+        "--artifact-blake3", &artifact_hex,
+        "--candidate-ssa-blake3", &genuine_ssa_hex,
+    ]);
+    assert_eq!(cli_no_ssa.status.code(), Some(1));
+    assert_eq!(parse_stdout_json(&cli_no_ssa)["error_code"], E_OPTB_UNBOUND_NONBASE_CONST);
+
+    // 3b. C1 Attack WITH `--ssa <c1_demo_kernel.nssa>` -> MUST FAIL CLOSED (`E_OPTB_EXPECTED_DEF_VALUE_MISMATCH`)
+    //     because the export redefined `demoProg` to `.nop` instead of the parsed `.nssa` body!
+    let cli_with_ssa_backdoor = run_cli(&[
+        "verify-option-b-export",
+        "--ndjson", backdoor_nd_path.to_str().expect("utf8"),
+        "--manifest", backdoor_mf_path.to_str().expect("utf8"),
+        "--lms-pubkey-hex", &pk_hex,
+        "--target-theorem", "demo_sw_thm",
+        "--artifact-def", "demoBytes",
+        "--artifact-len", "4",
+        "--artifact-blake3", &artifact_hex,
+        "--candidate-ssa-blake3", &genuine_ssa_hex,
+        "--ssa", ssa_path.to_str().expect("utf8"),
+    ]);
+    assert_eq!(cli_with_ssa_backdoor.status.code(), Some(1));
+    assert_eq!(
+        parse_stdout_json(&cli_with_ssa_backdoor)["error_code"],
+        E_OPTB_EXPECTED_DEF_VALUE_MISMATCH
+    );
+
+    // 4. Export B (GENUINE PROGRAM + BEHAVIORAL SPEC): `demoProg` matches `c1_demo_kernel.nssa`
+    //    exact `StoreWorldProg`, plus connected behavioral spec theorem `demo_behavioral_spec_thm`
+    //    and disconnected def `unrelated_spec_def`.
+    fn render_small_sw_stmt(s: &noble_ssa::nssa_store_world_ir::StoreWorldStmt) -> String {
+        use noble_ssa::nssa_call_ir::ScalarBinOp;
+        use noble_ssa::nssa_store_world_ir::StoreWorldStmt;
+        match s {
+            StoreWorldStmt::Nop => "X86_64StoreWorldSem.StoreWorldStmt.nop".to_string(),
+            StoreWorldStmt::SetConst { dst, imm } => format!(
+                "(X86_64StoreWorldSem.StoreWorldStmt.setConst {dst} (BitVec.ofNat 64 {imm}))"
+            ),
+            StoreWorldStmt::Copy { dst, src } => {
+                format!("(X86_64StoreWorldSem.StoreWorldStmt.copy {dst} {src})")
+            }
+            StoreWorldStmt::BinOp { op: ScalarBinOp::Add, dst, lhs, rhs } => format!(
+                "(X86_64StoreWorldSem.StoreWorldStmt.binOp X86_64CallLinkSem.ScalarBinOp.add {dst} {lhs} {rhs})"
+            ),
+            StoreWorldStmt::Pair(a, b) => format!(
+                "(X86_64StoreWorldSem.StoreWorldStmt.pair {} {})",
+                render_small_sw_stmt(a),
+                render_small_sw_stmt(b)
+            ),
+            other => panic!("unexpected stmt in tiny c1 demo kernel: {other:?}"),
+        }
+    }
+    let genuine_body_lean = render_small_sw_stmt(parsed.body());
+    let genuine_lean = format!(
+        concat!(
+            "import X86_64StoreWorldSem\n",
+            "{binding_defs}\n",
+            "def demoProg : X86_64StoreWorldSem.StoreWorldProg :=\n",
+            "  X86_64StoreWorldSem.StoreWorldProg.mk {ns} {fb} {body} {rs} {hw}\n",
+            "theorem demo_sw_thm :\n",
+            "    (demoProg = demoProg) ∧ (demoEntryPre = demoEntryPre) ∧ (demoBytes = demoBytes) :=\n",
+            "  ⟨rfl, rfl, rfl⟩\n",
+            "theorem demo_behavioral_spec_thm : demoBytes = demoBytes := rfl\n",
+            "def unrelated_spec_def : Nat := 0\n",
+        ),
+        binding_defs = binding_defs_lean,
+        ns = parsed.num_slots(),
+        fb = parsed.frame_bytes(),
+        body = genuine_body_lean,
+        rs = parsed.ret_slot(),
+        hw = has_world_lean,
+    );
+    let mut genuine_roots = backdoor_roots;
+    genuine_roots.push("demo_behavioral_spec_thm");
+    genuine_roots.push("unrelated_spec_def");
+    let genuine_ndjson = export_real_lean_store_world_optb_ndjson(
+        &base_dir, &work_dir, "C1GenuineMod", &genuine_lean, &genuine_roots,
+    );
+    let genuine_ast_b3 = compute_optb_theorem_ast_blake3_from_ndjson(&genuine_ndjson, "demo_sw_thm")
+        .expect("genuine stmt ast");
+    let spec_thm_ast_b3 =
+        compute_optb_theorem_ast_blake3_from_ndjson(&genuine_ndjson, "demo_behavioral_spec_thm")
+            .expect("behavioral spec thm ast");
+    let spec_thm_ast_hex = encode_hex(&spec_thm_ast_b3);
+    let manifest_genuine = sign_spec_manifest(&signer, 12, sw_closure, genuine_ast_b3);
+    let manifest_genuine_str = serde_json::to_string_pretty(&manifest_genuine).expect("json");
+    let genuine_nd_path = dir.write("genuine.ndjson", &genuine_ndjson);
+    let genuine_mf_path = dir.write("genuine.manifest.json", manifest_genuine_str.as_bytes());
+
+    // 4a. Genuine export WITH `--ssa` (no behavioral spec) -> PASSES with `"compilation_verified"`!
+    let cli_comp = run_cli(&[
+        "verify-option-b-export",
+        "--ndjson", genuine_nd_path.to_str().expect("utf8"),
+        "--manifest", genuine_mf_path.to_str().expect("utf8"),
+        "--lms-pubkey-hex", &pk_hex,
+        "--target-theorem", "demo_sw_thm",
+        "--artifact-def", "demoBytes",
+        "--artifact-len", "4",
+        "--artifact-blake3", &artifact_hex,
+        "--candidate-ssa-blake3", &genuine_ssa_hex,
+        "--ssa", ssa_path.to_str().expect("utf8"),
+    ]);
+    assert_eq!(
+        cli_comp.status.code(),
+        Some(0),
+        "genuine --ssa export must pass: {}",
+        String::from_utf8_lossy(&cli_comp.stdout)
+    );
+    let comp_json = parse_stdout_json(&cli_comp);
+    assert_eq!(comp_json["verification_depth"], "compilation_verified");
+
+    // 4b. H1 Negative Control: claiming `--require-spec-verified` without `--spec-def` FAILS CLOSED!
+    let cli_req_spec_fail = run_cli(&[
+        "verify-option-b-export",
+        "--ndjson", genuine_nd_path.to_str().expect("utf8"),
+        "--manifest", genuine_mf_path.to_str().expect("utf8"),
+        "--lms-pubkey-hex", &pk_hex,
+        "--target-theorem", "demo_sw_thm",
+        "--artifact-def", "demoBytes",
+        "--artifact-len", "4",
+        "--artifact-blake3", &artifact_hex,
+        "--candidate-ssa-blake3", &genuine_ssa_hex,
+        "--ssa", ssa_path.to_str().expect("utf8"),
+        "--require-spec-verified",
+    ]);
+    assert_eq!(cli_req_spec_fail.status.code(), Some(1));
+    assert_eq!(
+        parse_stdout_json(&cli_req_spec_fail)["error_code"],
+        E_OPTB_SPEC_VERIFICATION_REQUIRED
+    );
+
+    // 4c. H1 Negative Control: tampered `--spec-ast-blake3` FAILS CLOSED!
+    let wrong_spec_hex = encode_hex(blake3::hash(b"wrong-spec-ast").as_bytes());
+    let cli_wrong_spec = run_cli(&[
+        "verify-option-b-export",
+        "--ndjson", genuine_nd_path.to_str().expect("utf8"),
+        "--manifest", genuine_mf_path.to_str().expect("utf8"),
+        "--lms-pubkey-hex", &pk_hex,
+        "--target-theorem", "demo_sw_thm",
+        "--artifact-def", "demoBytes",
+        "--artifact-len", "4",
+        "--artifact-blake3", &artifact_hex,
+        "--candidate-ssa-blake3", &genuine_ssa_hex,
+        "--ssa", ssa_path.to_str().expect("utf8"),
+        "--spec-def", "demo_behavioral_spec_thm",
+        "--spec-ast-blake3", &wrong_spec_hex,
+        "--require-spec-verified",
+    ]);
+    assert_eq!(cli_wrong_spec.status.code(), Some(1));
+    assert_eq!(
+        parse_stdout_json(&cli_wrong_spec)["error_code"],
+        E_OPTB_EXPECTED_DEF_VALUE_MISMATCH
+    );
+
+    // 4d. H1 Positive Control: genuine `--ssa` + connected `--spec-def` + matching `--spec-ast-blake3`
+    //     + `--require-spec-verified` -> PASSES with `"spec_verified"`!
+    let cli_spec_ok = run_cli(&[
+        "verify-option-b-export",
+        "--ndjson", genuine_nd_path.to_str().expect("utf8"),
+        "--manifest", genuine_mf_path.to_str().expect("utf8"),
+        "--lms-pubkey-hex", &pk_hex,
+        "--target-theorem", "demo_sw_thm",
+        "--artifact-def", "demoBytes",
+        "--artifact-len", "4",
+        "--artifact-blake3", &artifact_hex,
+        "--candidate-ssa-blake3", &genuine_ssa_hex,
+        "--ssa", ssa_path.to_str().expect("utf8"),
+        "--spec-def", "demo_behavioral_spec_thm",
+        "--spec-ast-blake3", &spec_thm_ast_hex,
+        "--require-spec-verified",
+    ]);
+    assert_eq!(
+        cli_spec_ok.status.code(),
+        Some(0),
+        "genuine spec-bound export must pass: {}",
+        String::from_utf8_lossy(&cli_spec_ok.stdout)
+    );
+    let spec_json = parse_stdout_json(&cli_spec_ok);
+    assert_eq!(spec_json["verification_depth"], "spec_verified");
+
+    // 4e. Also verify via library API directly (`WitnessVerificationDepth::SpecVerified` &
+    //     disconnected spec def -> `E_OPTB_SPEC_BINDING_DISCONNECTED`).
+    let lib_spec_ok = verify_option_b_export_standalone(&OptionBStandaloneRequest {
+        raw_ndjson: &genuine_ndjson,
+        manifest_json: &manifest_genuine_str,
+        pubkey: &pubkey,
+        resolved_sw_imports: &[],
+        target_theorem: "demo_sw_thm",
+        artifact_def_name: "demoBytes",
+        artifact_len: artifact_bytes.len(),
+        artifact_chunked: false,
+        expected_candidate_ssa_blake3: &genuine_ssa_hex,
+        expected_artifact_blake3: &artifact_hex,
+        expected_prop_merkle_blake3: None,
+        obligation_sexp: None,
+        ssa_source: Some(ssa_src),
+        prog_def_name: None,
+        entry_pre_def_name: None,
+        spec_def_name: Some("demo_behavioral_spec_thm"),
+        spec_ast_blake3: Some(&spec_thm_ast_hex),
+        require_spec_verified: true,
+        live_replay: None,
+    })
+    .expect("library spec-verified must pass");
+    assert_eq!(lib_spec_ok.verification_depth(), WitnessVerificationDepth::SpecVerified);
+
+    let err_disconn = verify_option_b_export_standalone(&OptionBStandaloneRequest {
+        raw_ndjson: &genuine_ndjson,
+        manifest_json: &manifest_genuine_str,
+        pubkey: &pubkey,
+        resolved_sw_imports: &[],
+        target_theorem: "demo_sw_thm",
+        artifact_def_name: "demoBytes",
+        artifact_len: artifact_bytes.len(),
+        artifact_chunked: false,
+        expected_candidate_ssa_blake3: &genuine_ssa_hex,
+        expected_artifact_blake3: &artifact_hex,
+        expected_prop_merkle_blake3: None,
+        obligation_sexp: None,
+        ssa_source: Some(ssa_src),
+        prog_def_name: None,
+        entry_pre_def_name: None,
+        spec_def_name: Some("unrelated_spec_def"),
+        spec_ast_blake3: Some(&encode_hex(
+            &noble_pcc::release::option_b_sandbox::compute_pinned_base_decl_digest(
+                &genuine_ndjson,
+                "unrelated_spec_def",
+            )
+            .expect("unrelated_spec_def digest"),
+        )),
+        require_spec_verified: true,
+        live_replay: None,
+    })
+    .expect_err("disconnected spec def must fail closed");
+    assert!(
+        err_disconn.code == E_OPTB_SPEC_BINDING_DISCONNECTED
+            || err_disconn.code == E_OPTB_EXPECTED_DEF_VALUE_MISMATCH,
+        "err={err_disconn}"
+    );
 }

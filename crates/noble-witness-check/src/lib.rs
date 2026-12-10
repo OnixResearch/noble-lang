@@ -28,7 +28,7 @@ use noble_pcc::pqc_lms::{
 use noble_pcc::release::option_b_sandbox::OptionBPinnedBaseClosure;
 use noble_pcc::release::receipt::{
     verify_lms_signed_release_receipt, FormatValidatedUnreplayed,
-    LMS_SIGNED_RECEIPT_ENVELOPE_SCHEMA, UntrustedLmsSignedReceiptEnvelope,
+    LMS_SIGNED_RECEIPT_ENVELOPE_SCHEMA, UntrustedLmsSignedReceiptEnvelope, VerificationDepth,
 };
 use noble_pcc::release::spec_manifest::{
     verify_spec_profile_manifest_json, BoundObligationSexp, HardeningPolicy,
@@ -44,6 +44,7 @@ use serde::{Deserialize, Serialize};
 
 pub use live_replay_so::{compute_optb_theorem_ast_blake3_from_ndjson, run_verify_package_so_cli, PackageSoLiveReplayConfig, UntrustedSymbolOptionBExport, VerifiedReplayKernelPins, LIVE_OPTION_B_DUAL_KERNEL_MODE, LIVE_REPLAYED_VERIFIED_STATUS};
 pub use multisym_so::{canonical_symbol_receipt_bundle_signing_message, compute_symbol_receipt_bundle_blake3, verify_package_so_with_live_replay, verify_package_so_with_receipts, SymbolReceiptBundleSigningInputs, SymbolReceiptDigestInput, UntrustedSymbolReceiptBundle, UntrustedSymbolReceiptEntry, VerifiedSymbolReceiptEntry, VerifiedSymbolReceiptsSummary, OFFLINE_SYMBOL_RECEIPTS_MODE, SYMBOL_RECEIPTS_ADMITTED_STATUS, SYMBOL_RECEIPT_BUNDLE_DIGEST_DOMAIN, SYMBOL_RECEIPT_BUNDLE_LMS_SIGNING_DOMAIN, SYMBOL_RECEIPT_BUNDLE_SCHEMA};
+pub use noble_pcc::release::receipt::VerificationDepth as WitnessVerificationDepth;
 pub use option_b::{verify_option_b_export_standalone, verify_option_b_export_with_binding, LiveReplayConfig, OptionBStandaloneRequest, VerifiedOptionBExportWitness};
 pub use package_so::{canonical_boundary_package_signing_message, compute_impl_cert_blake3, verify_package_so_bytes, BoundaryPackageSigningInputs, UntrustedBoundaryPackageLmsEnvelope, VerifiedPackageSoWitness, BOUNDARY_PACKAGE_LMS_ENVELOPE_SCHEMA, BOUNDARY_PACKAGE_LMS_SIGNING_DOMAIN, BOUNDARY_PACKAGE_SCHEMA, TRIPLE_KERNEL_ADMITTED_STATUS, UNVERIFIED_BUILD_ARTIFACT_STATUS};
 
@@ -225,6 +226,7 @@ pub struct VerifiedReceiptWitness {
     status: &'static str,
     admitted: bool,
     verification_mode: &'static str,
+    verification_depth: VerificationDepth,
     live_replayed: bool,
     independent_kernel_verified: bool,
     all_expected_pins_supplied: bool,
@@ -249,6 +251,7 @@ impl VerifiedReceiptWitness {
     pub const fn status(&self) -> &'static str { self.status }
     pub const fn admitted(&self) -> bool { self.admitted }
     pub const fn verification_mode(&self) -> &'static str { self.verification_mode }
+    pub const fn verification_depth(&self) -> VerificationDepth { self.verification_depth }
     pub const fn live_replayed(&self) -> bool { self.live_replayed }
     pub const fn independent_kernel_verified(&self) -> bool { self.independent_kernel_verified }
     pub const fn all_expected_pins_supplied(&self) -> bool { self.all_expected_pins_supplied }
@@ -420,6 +423,7 @@ pub fn verify_receipt_json(
         status: OFFLINE_FORMAT_VALIDATED_STATUS,
         admitted: false,
         verification_mode: OFFLINE_STRUCTURAL_MODE,
+        verification_depth: validated.verification_depth(),
         live_replayed: false,
         independent_kernel_verified: false,
         all_expected_pins_supplied,

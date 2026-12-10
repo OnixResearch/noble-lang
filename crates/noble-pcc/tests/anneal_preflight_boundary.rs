@@ -94,6 +94,7 @@ fn make_valid_untrusted_receipt(artifact: [u8; 32], claim: [u8; 32]) -> Untruste
         schema: RELEASE_RECEIPT_SCHEMA.to_string(),
         subject_kind: "option_b_verified_export".to_string(),
         trust_model: policy.expected_trust_model,
+        verification_depth: None,
         artifact_blake3: artifact_hex,
         claim_id: claim_hex,
         source_closure_blake3: source_hex,

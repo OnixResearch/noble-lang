@@ -120,8 +120,13 @@ fn run_verify_package_so(rest: &[String]) -> Result<(), WitnessCheckError> {
 fn run_verify_option_b_export(rest: &[String]) -> Result<(), WitnessCheckError> {
     check_flag_allowlist(
         rest, "verify-option-b-export",
-        &["--ndjson", "--manifest", "--lms-pubkey-hex", "--target-theorem", "--artifact-def", "--artifact-len", "--candidate-ssa-blake3", "--artifact-blake3", "--expected-prop-merkle", "--obligation-sexp", "--lean-bin", "--timeout-ms"],
-        &["--live-replay", "--artifact-chunked"],
+        &[
+            "--ndjson", "--manifest", "--lms-pubkey-hex", "--target-theorem", "--artifact-def",
+            "--artifact-len", "--candidate-ssa-blake3", "--artifact-blake3",
+            "--expected-prop-merkle", "--obligation-sexp", "--ssa", "--prog-def",
+            "--entry-pre-def", "--spec-def", "--spec-ast-blake3", "--lean-bin", "--timeout-ms",
+        ],
+        &["--live-replay", "--artifact-chunked", "--require-spec-verified"],
     )?;
     let raw_ndjson = read_bytes(&req_arg(rest, "--ndjson", "verify-option-b-export")?, "ndjson")?;
     let raw_manifest = read_text(&req_arg(rest, "--manifest", "verify-option-b-export")?, "manifest")?;
@@ -141,6 +146,15 @@ fn run_verify_option_b_export(rest: &[String]) -> Result<(), WitnessCheckError> 
         Some(p) => Some(read_text(&p, "obligation-sexp")?),
         None => None,
     };
+    let ssa_source = match opt_arg(rest, "--ssa")? {
+        Some(p) => Some(read_text(&p, "ssa")?),
+        None => None,
+    };
+    let prog_def = opt_arg(rest, "--prog-def")?;
+    let entry_pre_def = opt_arg(rest, "--entry-pre-def")?;
+    let spec_def = opt_arg(rest, "--spec-def")?;
+    let spec_ast_b3 = opt_arg(rest, "--spec-ast-blake3")?;
+    let require_spec_verified = cli_has_flag(rest, "--require-spec-verified");
     let lean_bin = opt_arg(rest, "--lean-bin")?.unwrap_or_else(|| DEFAULT_LEAN_BIN.to_string());
     let timeout_ms = parse_opt_u64_checked(rest, "--timeout-ms")
         .map_err(|e| WitnessCheckError::new("E_USAGE", e.message))?
@@ -159,6 +173,12 @@ fn run_verify_option_b_export(rest: &[String]) -> Result<(), WitnessCheckError> 
         expected_artifact_blake3: &artifact_b3,
         expected_prop_merkle_blake3: expected_prop_merkle.as_deref(),
         obligation_sexp: obligation_sexp.as_deref(),
+        ssa_source: ssa_source.as_deref(),
+        prog_def_name: prog_def.as_deref(),
+        entry_pre_def_name: entry_pre_def.as_deref(),
+        spec_def_name: spec_def.as_deref(),
+        spec_ast_blake3: spec_ast_b3.as_deref(),
+        require_spec_verified,
         live_replay: replay_cfg.as_ref(),
     })?;
     emit_ok(&witness);

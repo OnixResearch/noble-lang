@@ -1649,7 +1649,10 @@ pub(crate) fn replay_symbol_option_b_export(
         };
         let pinned_base = OptionBPinnedBaseClosure::compiled_in_store_world();
         let verified = verify_option_b_export(&raw_ndjson, &binding, &expected_prop, &pinned_base).map_err(|d| {
-            let code = if d.code == "E_OPTB_BINDING_MISMATCH" {
+            let code = if d.code == "E_OPTB_BINDING_MISMATCH"
+                || d.code == "E_OPTB_UNBOUND_NONBASE_CONST"
+                || d.code == "E_OPTB_EXPECTED_DEF_VALUE_MISMATCH"
+            {
                 "E_WITNESS_LIVE_REPLAY_BINDING_MISMATCH"
             } else {
                 "E_WITNESS_LIVE_REPLAY_FAILED"

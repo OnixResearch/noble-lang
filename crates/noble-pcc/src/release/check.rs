@@ -21,11 +21,13 @@ use super::custody::{
     RELEASE_TRUST_MODEL,
 };
 use super::option_b_sandbox::{
-    elaborate_and_export_in_sandbox, replay_option_b_export_triple_kernel, verify_option_b_export,
-    OptionBExprAst, OptionBPinnedBaseClosure, OptionBReplayVerdict, OptionBSandboxPolicy,
-    OptionBTargetBinding, VerifiedOptionBExport,
+    elaborate_and_export_in_sandbox, replay_option_b_export_triple_kernel,
+    verify_option_b_export_with_authority, OptionBExprAst, OptionBPinnedBaseClosure,
+    OptionBReplayVerdict, OptionBSandboxPolicy, OptionBStatementAuthority, OptionBTargetBinding,
+    VerifiedOptionBExport,
 };
-use super::receipt::ReleaseReceipt;
+use super::option_b_stmt_builder::{build_consumer_store_world_obligation, ConsumerStoreWorldSpec};
+use super::receipt::{ReleaseReceipt, VerificationDepth};
 use super::spec_manifest::{
     verify_spec_profile_manifest, UntrustedSpecProfileManifest, VerifiedSpecProfileManifest,
 };
@@ -463,6 +465,7 @@ pub struct ReleaseEvidence {
     verified_theorems: Vec<String>,
     certified_max_stack_bytes: Option<u64>,
     trust_model: &'static str,
+    verification_depth: VerificationDepth,
 }
 
 impl ReleaseEvidence {
@@ -579,9 +582,17 @@ impl ReleaseEvidence {
     pub const fn trust_model(&self) -> &'static str {
         self.trust_model
     }
+
+    pub const fn verification_depth(&self) -> VerificationDepth {
+        self.verification_depth
+    }
 }
 
 /// Public input for end-to-end Option B sandboxed certification (`ReleaseChecker::certify_option_b`).
+///
+/// For new callers, prefer [`OptionBConsumerSsaCertifyRequest`] +
+/// [`ReleaseChecker::certify_option_b_from_ssa`], which generates `expected_theorem_ast` and
+/// `expected_defs` strictly inside `noble-pcc` (Soundness Audit C2).
 #[derive(Clone, Debug)]
 pub struct OptionBCertifyRequest<'a> {
     pub sandbox_policy: &'a OptionBSandboxPolicy,
@@ -590,6 +601,7 @@ pub struct OptionBCertifyRequest<'a> {
     pub export_roots: &'a [&'a str],
     pub staged_base_olean_dir: Option<&'a Path>,
     pub binding: &'a OptionBTargetBinding,
+    #[doc(hidden)]
     pub expected_theorem_ast: &'a OptionBExprAst,
     pub pinned_base: &'a OptionBPinnedBaseClosure,
     pub untrusted_manifest: &'a UntrustedSpecProfileManifest,
@@ -599,11 +611,46 @@ pub struct OptionBCertifyRequest<'a> {
 
 /// Public input for certifying an already-exported Option B NDJSON `ExportDag` buffer
 /// (`ReleaseChecker::certify_option_b_export`).
+///
+/// For new callers, prefer [`OptionBExportConsumerSsaCertifyRequest`] +
+/// [`ReleaseChecker::certify_option_b_export_from_ssa`], which generates `expected_theorem_ast`
+/// and `expected_defs` strictly inside `noble-pcc` (Soundness Audit C2).
 #[derive(Clone, Debug)]
 pub struct OptionBExportCertifyRequest<'a> {
     pub raw_ndjson: &'a [u8],
     pub binding: &'a OptionBTargetBinding,
+    #[doc(hidden)]
     pub expected_theorem_ast: &'a OptionBExprAst,
+    pub pinned_base: &'a OptionBPinnedBaseClosure,
+    pub untrusted_manifest: &'a UntrustedSpecProfileManifest,
+    pub pinned_lms_pubkey: &'a LmsPublicKey,
+    pub admitted_sw_imports: &'a [SwImportId],
+}
+
+/// Consumer-owned Option B sandboxed certification request (`ReleaseChecker::certify_option_b_from_ssa`):
+/// takes parsed `.nssa` + artifact + manifest and generates `expected_theorem_ast` AND `expected_defs`
+/// strictly INSIDE `noble-pcc` (ZERO caller-authored statement ASTs — closes Soundness Audit C2!).
+#[derive(Clone, Debug)]
+pub struct OptionBConsumerSsaCertifyRequest<'a> {
+    pub sandbox_policy: &'a OptionBSandboxPolicy,
+    pub module_name: &'a str,
+    pub untrusted_lean_source: &'a str,
+    pub export_roots: &'a [&'a str],
+    pub staged_base_olean_dir: Option<&'a Path>,
+    pub consumer_spec: ConsumerStoreWorldSpec<'a>,
+    pub pinned_base: &'a OptionBPinnedBaseClosure,
+    pub untrusted_manifest: &'a UntrustedSpecProfileManifest,
+    pub pinned_lms_pubkey: &'a LmsPublicKey,
+    pub admitted_sw_imports: &'a [SwImportId],
+}
+
+/// Consumer-owned Option B NDJSON export certification request
+/// (`ReleaseChecker::certify_option_b_export_from_ssa`): generates `expected_theorem_ast` AND
+/// `expected_defs` strictly INSIDE `noble-pcc` (ZERO caller-authored statement ASTs!).
+#[derive(Clone, Debug)]
+pub struct OptionBExportConsumerSsaCertifyRequest<'a> {
+    pub raw_ndjson: &'a [u8],
+    pub consumer_spec: ConsumerStoreWorldSpec<'a>,
     pub pinned_base: &'a OptionBPinnedBaseClosure,
     pub untrusted_manifest: &'a UntrustedSpecProfileManifest,
     pub pinned_lms_pubkey: &'a LmsPublicKey,
@@ -654,6 +701,26 @@ pub fn certify_option_b_export(
     req: OptionBExportCertifyRequest<'_>,
 ) -> Result<ReleaseReceipt, ReleaseDenial> {
     ReleaseChecker::new(toolchain, timeout_ms, None).certify_option_b_export(req)
+}
+
+/// Top-level consumer-owned Option B sandboxed certification façade (generates statement AST &
+/// value bindings strictly inside `noble-pcc` from parsed `.nssa`).
+pub fn certify_option_b_from_ssa(
+    toolchain: PinnedToolchain,
+    timeout_ms: u64,
+    req: OptionBConsumerSsaCertifyRequest<'_>,
+) -> Result<ReleaseReceipt, ReleaseDenial> {
+    ReleaseChecker::new(toolchain, timeout_ms, None).certify_option_b_from_ssa(req)
+}
+
+/// Top-level consumer-owned Option B NDJSON export certification façade (generates statement AST &
+/// value bindings strictly inside `noble-pcc` from parsed `.nssa`).
+pub fn certify_option_b_export_from_ssa(
+    toolchain: PinnedToolchain,
+    timeout_ms: u64,
+    req: OptionBExportConsumerSsaCertifyRequest<'_>,
+) -> Result<ReleaseReceipt, ReleaseDenial> {
+    ReleaseChecker::new(toolchain, timeout_ms, None).certify_option_b_export_from_ssa(req)
 }
 
 /// Option-B-only release-verification authority (`ReleaseChecker`).
@@ -734,6 +801,53 @@ impl ReleaseChecker {
             expected_theorem_ast,
             pinned_base,
             &manifest,
+            OptionBStatementAuthority::LegacyCallerSupplied,
+        )
+    }
+
+    /// Consumer-owned fail-closed Option B sandboxed certification (generates `expected_theorem_ast`
+    /// and `expected_defs` strictly INSIDE `noble-pcc` from parsed `.nssa` — closes Soundness Audit C2).
+    pub fn certify_option_b_from_ssa(
+        &self,
+        req: OptionBConsumerSsaCertifyRequest<'_>,
+    ) -> Result<ReleaseReceipt, ReleaseDenial> {
+        self.ensure_no_olean_cache_configured()?;
+        let OptionBConsumerSsaCertifyRequest {
+            sandbox_policy,
+            module_name,
+            untrusted_lean_source,
+            export_roots,
+            staged_base_olean_dir,
+            consumer_spec,
+            pinned_base,
+            untrusted_manifest,
+            pinned_lms_pubkey,
+            admitted_sw_imports,
+        } = req;
+
+        let built = build_consumer_store_world_obligation(&consumer_spec)?;
+        let manifest = verify_spec_profile_manifest(
+            untrusted_manifest,
+            pinned_lms_pubkey,
+            admitted_sw_imports,
+        )?;
+        check_manifest_pre_binding(&manifest, built.binding(), pinned_base)?;
+
+        let exported = elaborate_and_export_in_sandbox(
+            sandbox_policy,
+            &self.toolchain,
+            module_name,
+            untrusted_lean_source,
+            export_roots,
+            staged_base_olean_dir,
+        )?;
+        self.certify_option_b_export_with_verified_manifest(
+            exported.raw_ndjson(),
+            built.binding(),
+            built.expected_theorem_ast(),
+            pinned_base,
+            &manifest,
+            built.authority(),
         )
     }
 
@@ -766,6 +880,42 @@ impl ReleaseChecker {
             expected_theorem_ast,
             pinned_base,
             &manifest,
+            OptionBStatementAuthority::LegacyCallerSupplied,
+        )
+    }
+
+    /// Consumer-owned fail-closed Option B certification for an untrusted NDJSON `ExportDag` buffer
+    /// (generates `expected_theorem_ast` and `expected_defs` strictly INSIDE `noble-pcc` from
+    /// parsed `.nssa` — closes Soundness Audit C2).
+    pub fn certify_option_b_export_from_ssa(
+        &self,
+        req: OptionBExportConsumerSsaCertifyRequest<'_>,
+    ) -> Result<ReleaseReceipt, ReleaseDenial> {
+        self.ensure_no_olean_cache_configured()?;
+        let OptionBExportConsumerSsaCertifyRequest {
+            raw_ndjson,
+            consumer_spec,
+            pinned_base,
+            untrusted_manifest,
+            pinned_lms_pubkey,
+            admitted_sw_imports,
+        } = req;
+
+        let built = build_consumer_store_world_obligation(&consumer_spec)?;
+        let manifest = verify_spec_profile_manifest(
+            untrusted_manifest,
+            pinned_lms_pubkey,
+            admitted_sw_imports,
+        )?;
+        check_manifest_pre_binding(&manifest, built.binding(), pinned_base)?;
+
+        self.certify_option_b_export_with_verified_manifest(
+            raw_ndjson,
+            built.binding(),
+            built.expected_theorem_ast(),
+            pinned_base,
+            &manifest,
+            built.authority(),
         )
     }
 
@@ -816,9 +966,15 @@ impl ReleaseChecker {
         expected_theorem_ast: &OptionBExprAst,
         pinned_base: &OptionBPinnedBaseClosure,
         manifest: &VerifiedSpecProfileManifest,
+        authority: OptionBStatementAuthority,
     ) -> Result<ReleaseReceipt, ReleaseDenial> {
-        let verified_export =
-            verify_option_b_export(raw_ndjson, binding, expected_theorem_ast, pinned_base)?;
+        let verified_export = verify_option_b_export_with_authority(
+            raw_ndjson,
+            binding,
+            expected_theorem_ast,
+            pinned_base,
+            authority,
+        )?;
         if manifest.target_theorem_ast_blake3() != &verified_export.target_theorem_ast_blake3()
             || manifest.semantics_closure_blake3() != &verified_export.base_closure_blake3()
         {
@@ -847,10 +1003,12 @@ fn validate_option_b_cutover_invariants(
             "OptionBReplayVerdict export_blake3 disagrees with VerifiedOptionBExport",
         ));
     }
-    if replay_verdict.binding() != verified_export.binding() {
+    if replay_verdict.binding() != verified_export.binding()
+        || replay_verdict.verification_depth() != verified_export.verification_depth()
+    {
         return Err(ReleaseDenial::new(
             "E_RELEASE_OPTB_BINDING_MISMATCH",
-            "OptionBReplayVerdict binding disagrees with VerifiedOptionBExport",
+            "OptionBReplayVerdict binding or verification_depth disagrees with VerifiedOptionBExport",
         ));
     }
     if replay_verdict.trust_model() != RELEASE_TRUST_MODEL {
@@ -954,6 +1112,7 @@ fn mint_option_b_release_evidence(
         verified_theorems: vec![verified_export.binding().theorem_name.clone()],
         certified_max_stack_bytes: Some(manifest.max_stack_bytes()),
         trust_model: RELEASE_TRUST_MODEL,
+        verification_depth: verified_export.verification_depth(),
     })
 }
 
@@ -1059,6 +1218,7 @@ mod tests {
                 schema: RELEASE_RECEIPT_SCHEMA.to_string(),
                 subject_kind: subject.kind_tag().to_string(),
                 trust_model: trust_model.to_string(),
+                verification_depth: None,
                 artifact_blake3: art_hex,
                 claim_id: claim_hex,
                 source_closure_blake3: closure_hex.clone(),
@@ -1088,6 +1248,199 @@ mod tests {
                 .unwrap_err()
                 .code,
             "E_RELEASE_RECEIPT_TRUST_MODEL"
+        );
+    }
+
+    #[test]
+    fn c2_consumer_owned_certify_from_ssa_rejects_weakened_statement_and_h1_receipt_depth() {
+        use crate::pqc_lms::{
+            canonical_spec_manifest_signing_message, encode_hex, LmsKeypair,
+            LMS_DOSSIER_APPROVAL_SIGNATURE_KIND,
+        };
+        use crate::release::option_b_sandbox::E_OPTB_TARGET_THEOREM_AST_MISMATCH;
+        use crate::release::option_b_stmt_builder::{
+            ArtifactByteListLayout, OptionBProgBindingMode,
+        };
+        use crate::release::receipt::{compute_receipt_blake3_with_depth, VerificationDepth};
+        use crate::release::spec_manifest::{
+            compute_spec_profile_manifest_blake3, HardeningPolicy, SpecProfileIdentityInput,
+            SPEC_PROFILE_MANIFEST_SCHEMA,
+        };
+        use noble_ssa::nssa_call_ir::CalleeRegistry;
+        use noble_ssa::nssa_store_world_ir::parse_store_world_ssa;
+
+        // 1. C2: `certify_option_b_export_from_ssa` generates `expected_theorem_ast` strictly inside
+        //    `noble-pcc` and MUST reject a weakened target theorem (`True`) with
+        //    `E_OPTB_TARGET_THEOREM_AST_MISMATCH`!
+        let ssa_src = "@pre writable_const 0 64\nfn demo_c2(buf.u8 %dst, %a: i64, %b: i64, %c: i64) -> i64 {\n  %k = const 7\n  %r = i64.add %a, %k\n  ret %r\n}\n";
+        let parsed = parse_store_world_ssa(ssa_src, &CalleeRegistry::with_builtin_proved_kernels())
+            .expect("parse demo_c2");
+        let spec_id = *blake3::hash(b"c2-test-spec").as_bytes();
+        let contract_id = *blake3::hash(b"c2-test-contract").as_bytes();
+        let abi_id = *blake3::hash(b"c2-test-abi").as_bytes();
+        let artifact_blake3 = *blake3::hash(&[0x48, 0x31, 0xC0, 0xC3]).as_bytes();
+        let pinned_base = OptionBPinnedBaseClosure::compiled_in_minimal();
+        let id_in = SpecProfileIdentityInput {
+            spec_id,
+            contract_id,
+            abi_id,
+            semantics_closure_blake3: pinned_base.closure_blake3(),
+            target_theorem_ast_blake3: [0x99u8; 32],
+            allowed_sw_imports: Vec::new(),
+            max_stack_bytes: 128,
+            max_unverified_rx_bytes: 0,
+            hardening_policy: HardeningPolicy::strict_all(),
+        };
+        let mb3 = compute_spec_profile_manifest_blake3(&id_in);
+        let msg = canonical_spec_manifest_signing_message(&mb3, &spec_id, &contract_id, &abi_id);
+        let mut kp = LmsKeypair::from_seed_deterministic([0x61u8; 16], [0x72u8; 32]);
+        let pubkey = kp.public_key();
+        let sig = kp
+            .sign_lms_message_for_key(0, [0x10u8; 32], &msg)
+            .expect("sign manifest");
+        let manifest = UntrustedSpecProfileManifest {
+            schema: SPEC_PROFILE_MANIFEST_SCHEMA.to_string(),
+            spec_id: encode_hex(&spec_id),
+            contract_id: encode_hex(&contract_id),
+            abi_id: encode_hex(&abi_id),
+            semantics_closure_blake3: encode_hex(&pinned_base.closure_blake3()),
+            target_theorem_ast_blake3: encode_hex(&[0x99u8; 32]),
+            allowed_sw_imports: Vec::new(),
+            max_stack_bytes: 128,
+            max_unverified_rx_bytes: 0,
+            hardening_policy: HardeningPolicy::strict_all(),
+            manifest_blake3: encode_hex(&mb3),
+            signature_kind: LMS_DOSSIER_APPROVAL_SIGNATURE_KIND.to_string(),
+            lms_signature_hex: sig.to_hex(),
+            display_metadata: None,
+        };
+        let weakened_ndjson = concat!(
+            "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
+            "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"demo_sw_pcc_sound\"}}\n",
+            "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"True\"}}\n",
+            "{\"in\":3,\"str\":{\"pre\":2,\"str\":\"intro\"}}\n",
+            "{\"ie\":1,\"const\":{\"name\":2,\"us\":[]}}\n",
+            "{\"ie\":2,\"const\":{\"name\":3,\"us\":[]}}\n",
+            "{\"thm\":{\"name\":1,\"levelParams\":[],\"type\":1,\"value\":2}}\n",
+        );
+        let checker = ReleaseChecker::new(PinnedToolchain::pinned_for_test(), 30_000, None);
+        let err_weak = checker
+            .certify_option_b_export_from_ssa(OptionBExportConsumerSsaCertifyRequest {
+                raw_ndjson: weakened_ndjson.as_bytes(),
+                consumer_spec: ConsumerStoreWorldSpec {
+                    parsed_ssa: &parsed,
+                    spec_id,
+                    contract_id,
+                    abi_id,
+                    artifact_blake3,
+                    artifact_len: 4,
+                    artifact_layout: ArtifactByteListLayout::FlatListUInt8,
+                    theorem_name: "demo_sw_pcc_sound",
+                    artifact_def_name: "demoBytes",
+                    prog_def_name: "demoProg",
+                    entry_pre_def_name: "demoEntryPre",
+                    max_stack_bytes: 128,
+                    prog_binding_mode: OptionBProgBindingMode::DirectExactDef,
+                    nonvacuous_theorem_name: None,
+                    behavioral_spec: None,
+                },
+                pinned_base: &pinned_base,
+                untrusted_manifest: &manifest,
+                pinned_lms_pubkey: &pubkey,
+                admitted_sw_imports: &[],
+            })
+            .expect_err("caller-weakened theorem statement MUST fail closed");
+        assert_eq!(err_weak.code, E_OPTB_TARGET_THEOREM_AST_MISMATCH, "err={err_weak}");
+
+        // 2. H1: `UntrustedReceipt` binds `verification_depth` into `receipt_blake3` and fails
+        //    closed on tampered depth (`E_RELEASE_RECEIPT_TAMPERED`) or unknown values
+        //    (`E_RELEASE_RECEIPT_VERIFICATION_DEPTH`).
+        let policy = ReleasePolicy::pinned_435();
+        let art = [0x55u8; 32];
+        let claim = [0x66u8; 32];
+        let closure = [0x77u8; 32];
+        let exp = [0x88u8; 32];
+        let hex32 = |b: &[u8; 32]| blake3::Hash::from_bytes(*b).to_hex().to_string();
+        let art_hex = hex32(&art);
+        let claim_hex = hex32(&claim);
+        let closure_hex = hex32(&closure);
+        let exp_hex = hex32(&exp);
+        let axioms = vec!["propext".to_string()];
+        let make_depth_receipt = |depth: VerificationDepth| {
+            let digest = compute_receipt_blake3_with_depth(
+                crate::release::receipt::ReceiptDigestInput {
+                    schema: RELEASE_RECEIPT_SCHEMA,
+                    subject_kind: "option_b_verified_export",
+                    trust_model: RELEASE_TRUST_MODEL,
+                    artifact_blake3: &art_hex,
+                    claim_id: &claim_hex,
+                    source_closure_blake3: &closure_hex,
+                    base_closure_blake3: &closure_hex,
+                    export_blake3: &exp_hex,
+                    lean_binary_sha256: &policy.expected_lean_binary_sha256,
+                    libleanshared_sha256: &policy.expected_libleanshared_sha256,
+                    leanexport_sha256: &policy.expected_leanexport_sha256,
+                    nanoda_sha256: &policy.expected_nanoda_sha256,
+                    nanoda_stack_size_bytes: RELEASE_NANODA_STACK_BYTES,
+                    con_ron_sha256: &policy.expected_con_ron_sha256,
+                    con_ron_declarations_checked: 42,
+                    leanchecker_paranoid_sha256: &policy.expected_leanchecker_paranoid_sha256,
+                    axioms: &axioms,
+                },
+                Some(depth),
+            );
+            UntrustedReceipt {
+                schema: RELEASE_RECEIPT_SCHEMA.to_string(),
+                subject_kind: "option_b_verified_export".to_string(),
+                trust_model: RELEASE_TRUST_MODEL.to_string(),
+                verification_depth: Some(depth.as_str().to_string()),
+                artifact_blake3: art_hex.clone(),
+                claim_id: claim_hex.clone(),
+                source_closure_blake3: closure_hex.clone(),
+                base_closure_blake3: closure_hex.clone(),
+                export_blake3: exp_hex.clone(),
+                lean_binary_sha256: policy.expected_lean_binary_sha256.clone(),
+                libleanshared_sha256: policy.expected_libleanshared_sha256.clone(),
+                leanexport_sha256: policy.expected_leanexport_sha256.clone(),
+                nanoda_sha256: policy.expected_nanoda_sha256.clone(),
+                nanoda_stack_size_bytes: RELEASE_NANODA_STACK_BYTES,
+                con_ron_sha256: policy.expected_con_ron_sha256.clone(),
+                con_ron_declarations_checked: 42,
+                leanchecker_paranoid_sha256: policy.expected_leanchecker_paranoid_sha256.clone(),
+                axioms: axioms.clone(),
+                receipt_blake3: digest,
+            }
+        };
+
+        let r_comp = make_depth_receipt(VerificationDepth::CompilationVerified);
+        assert_eq!(
+            r_comp
+                .revalidate_against(&policy, art, claim)
+                .expect("compilation_verified valid")
+                .verification_depth(),
+            VerificationDepth::CompilationVerified
+        );
+        let r_spec = make_depth_receipt(VerificationDepth::SpecVerified);
+        assert_eq!(
+            r_spec
+                .revalidate_against(&policy, art, claim)
+                .expect("spec_verified valid")
+                .verification_depth(),
+            VerificationDepth::SpecVerified
+        );
+        // Tampering compilation_verified -> spec_verified MUST fail closed!
+        let mut tampered_depth = r_comp.clone();
+        tampered_depth.verification_depth = Some("spec_verified".to_string());
+        assert_eq!(
+            tampered_depth.revalidate_against(&policy, art, claim).unwrap_err().code,
+            "E_RELEASE_RECEIPT_TAMPERED"
+        );
+        // Invalid depth label MUST fail closed!
+        let mut bogus_depth = r_comp;
+        bogus_depth.verification_depth = Some("fully_verified_trust_me".to_string());
+        assert_eq!(
+            bogus_depth.revalidate_against(&policy, art, claim).unwrap_err().code,
+            "E_RELEASE_RECEIPT_VERIFICATION_DEPTH"
         );
     }
 }

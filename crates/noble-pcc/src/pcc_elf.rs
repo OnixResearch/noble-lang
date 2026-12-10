@@ -2761,9 +2761,7 @@ mod tests {
         elf
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn write_phdr(
-        out: &mut Vec<u8>,
+    struct PhdrSpec {
         p_type: u32,
         p_flags: u32,
         p_offset: u64,
@@ -2771,7 +2769,18 @@ mod tests {
         p_filesz: u64,
         p_memsz: u64,
         p_align: u64,
-    ) {
+    }
+
+    fn write_phdr(out: &mut Vec<u8>, ph: PhdrSpec) {
+        let PhdrSpec {
+            p_type,
+            p_flags,
+            p_offset,
+            p_vaddr,
+            p_filesz,
+            p_memsz,
+            p_align,
+        } = ph;
         out.extend_from_slice(&p_type.to_le_bytes());
         out.extend_from_slice(&p_flags.to_le_bytes());
         out.extend_from_slice(&p_offset.to_le_bytes());
@@ -3309,92 +3318,77 @@ mod tests {
         } else {
             ro_filesz
         };
-        write_phdr(&mut ph_buf, PT_LOAD, 4, 0, 0, ro_filesz, ro_memsz, 0x1000);
+        write_phdr(&mut ph_buf, PhdrSpec { p_type: PT_LOAD, p_flags: 4, p_offset: 0, p_vaddr: 0, p_filesz: ro_filesz, p_memsz: ro_memsz, p_align: 0x1000 });
         let text_flags = if opts.wx_text { 4 | PF_W | PF_X } else { 4 | PF_X };
         let text_load_off = opts.text_load_offset_override.unwrap_or(text_off as u64);
         let text_load_sz = opts
             .text_load_size_override
             .unwrap_or(text_bytes.len() as u64);
         let text_load_align = opts.text_load_align_override.unwrap_or(0x1000);
-        write_phdr(
-            &mut ph_buf,
-            PT_LOAD,
-            text_flags,
-            text_load_off,
-            text_vaddr,
-            text_load_sz,
-            text_load_sz,
-            text_load_align,
-        );
+        write_phdr(&mut ph_buf, PhdrSpec {
+            p_type: PT_LOAD,
+            p_flags: text_flags,
+            p_offset: text_load_off,
+            p_vaddr: text_vaddr,
+            p_filesz: text_load_sz,
+            p_memsz: text_load_sz,
+            p_align: text_load_align,
+        });
         for &(p_flags, p_offset, p_vaddr, p_filesz, p_memsz, p_align) in &opts.extra_pt_loads {
-            write_phdr(
-                &mut ph_buf,
-                PT_LOAD,
-                p_flags,
-                p_offset,
-                p_vaddr,
-                p_filesz,
-                p_memsz,
-                p_align,
-            );
+            write_phdr(&mut ph_buf, PhdrSpec { p_type: PT_LOAD, p_flags, p_offset, p_vaddr, p_filesz, p_memsz, p_align });
         }
         let rw_load_flags = opts.rw_load_flags_override.unwrap_or(PF_R | PF_W);
-        write_phdr(
-            &mut ph_buf,
-            PT_LOAD,
-            rw_load_flags,
-            dynamic_off as u64,
-            dynamic_off as u64,
-            rw_filesz,
-            rw_filesz,
-            0x1000,
-        );
+        write_phdr(&mut ph_buf, PhdrSpec {
+            p_type: PT_LOAD,
+            p_flags: rw_load_flags,
+            p_offset: dynamic_off as u64,
+            p_vaddr: dynamic_off as u64,
+            p_filesz: rw_filesz,
+            p_memsz: rw_filesz,
+            p_align: 0x1000,
+        });
         if opts.multiple_exec_segments {
-            write_phdr(
-                &mut ph_buf,
-                PT_LOAD,
-                PF_R | PF_X,
-                text_off as u64,
-                0x3000,
-                text_bytes.len() as u64,
-                text_bytes.len() as u64,
-                0x1000,
-            );
+            write_phdr(&mut ph_buf, PhdrSpec {
+                p_type: PT_LOAD,
+                p_flags: PF_R | PF_X,
+                p_offset: text_off as u64,
+                p_vaddr: 0x3000,
+                p_filesz: text_bytes.len() as u64,
+                p_memsz: text_bytes.len() as u64,
+                p_align: 0x1000,
+            });
         }
         let dyn_flags = opts.pt_dynamic_flags_override.unwrap_or(PF_R | PF_W);
         if let Some((true, sec_off, sec_len)) = second_dyn_span {
-            write_phdr(
-                &mut ph_buf,
-                PT_DYNAMIC,
-                dyn_flags,
-                sec_off as u64,
-                sec_off as u64,
-                sec_len as u64,
-                sec_len as u64,
-                8,
-            );
+            write_phdr(&mut ph_buf, PhdrSpec {
+                p_type: PT_DYNAMIC,
+                p_flags: dyn_flags,
+                p_offset: sec_off as u64,
+                p_vaddr: sec_off as u64,
+                p_filesz: sec_len as u64,
+                p_memsz: sec_len as u64,
+                p_align: 8,
+            });
         }
-        write_phdr(
-            &mut ph_buf,
-            PT_DYNAMIC,
-            dyn_flags,
-            dynamic_off as u64,
-            dynamic_off as u64,
-            dyn_bytes.len() as u64,
-            dyn_bytes.len() as u64,
-            8,
-        );
+        write_phdr(&mut ph_buf, PhdrSpec {
+            p_type: PT_DYNAMIC,
+            p_flags: dyn_flags,
+            p_offset: dynamic_off as u64,
+            p_vaddr: dynamic_off as u64,
+            p_filesz: dyn_bytes.len() as u64,
+            p_memsz: dyn_bytes.len() as u64,
+            p_align: 8,
+        });
         if let Some((false, sec_off, sec_len)) = second_dyn_span {
-            write_phdr(
-                &mut ph_buf,
-                PT_DYNAMIC,
-                dyn_flags,
-                sec_off as u64,
-                sec_off as u64,
-                sec_len as u64,
-                sec_len as u64,
-                8,
-            );
+            write_phdr(&mut ph_buf, PhdrSpec {
+                p_type: PT_DYNAMIC,
+                p_flags: dyn_flags,
+                p_offset: sec_off as u64,
+                p_vaddr: sec_off as u64,
+                p_filesz: sec_len as u64,
+                p_memsz: sec_len as u64,
+                p_align: 8,
+            });
         }
         if !opts.omit_gnu_stack {
             let stack_flags = if opts.exec_gnu_stack {
@@ -3402,22 +3396,13 @@ mod tests {
             } else {
                 PF_R | PF_W
             };
-            write_phdr(&mut ph_buf, PT_GNU_STACK, stack_flags, 0, 0, 0, 0, 0x10);
+            write_phdr(&mut ph_buf, PhdrSpec { p_type: PT_GNU_STACK, p_flags: stack_flags, p_offset: 0, p_vaddr: 0, p_filesz: 0, p_memsz: 0, p_align: 0x10 });
         }
         if opts.add_pt_tls {
-            write_phdr(&mut ph_buf, PT_TLS, PF_R, 0, 0x4000, 0, 8, 8);
+            write_phdr(&mut ph_buf, PhdrSpec { p_type: PT_TLS, p_flags: PF_R, p_offset: 0, p_vaddr: 0x4000, p_filesz: 0, p_memsz: 8, p_align: 8 });
         }
         for &(p_type, p_flags, p_offset, p_vaddr, p_filesz, p_memsz, p_align) in &opts.extra_phdrs {
-            write_phdr(
-                &mut ph_buf,
-                p_type,
-                p_flags,
-                p_offset,
-                p_vaddr,
-                p_filesz,
-                p_memsz,
-                p_align,
-            );
+            write_phdr(&mut ph_buf, PhdrSpec { p_type, p_flags, p_offset, p_vaddr, p_filesz, p_memsz, p_align });
         }
         elf[ELF64_EHDR_SIZE..ELF64_EHDR_SIZE + ph_buf.len()].copy_from_slice(&ph_buf);
 

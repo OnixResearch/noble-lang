@@ -24,6 +24,7 @@ pub mod boundary_ledger;
 pub mod check;
 pub mod custody;
 pub mod option_b_sandbox;
+pub mod option_b_stmt_builder;
 pub mod receipt;
 mod runner;
 pub mod spec_manifest;
@@ -37,18 +38,31 @@ pub use boundary_ledger::{
     BOUNDARY_LEDGER_DIGEST_DOMAIN, BOUNDARY_LEDGER_SCHEMA, OFFLINE_BOUNDARY_AUDIT_SCHEMA,
 };
 pub use check::{
-    certify_option_b, certify_option_b_export, BoundObligation, OptionBCertifyRequest,
-    OptionBExportCertifyRequest, ReleaseChecker, ReleaseEvidence, Subject,
+    certify_option_b, certify_option_b_export, certify_option_b_export_from_ssa,
+    certify_option_b_from_ssa, BoundObligation, OptionBCertifyRequest,
+    OptionBConsumerSsaCertifyRequest, OptionBExportCertifyRequest,
+    OptionBExportConsumerSsaCertifyRequest, ReleaseChecker, ReleaseEvidence, Subject,
 };
 pub use custody::{
     CustodyMode, PinnedToolchain, ReleaseDenial, LEGACY_DUAL_KERNEL_TRUST_MODEL,
     RELEASE_NANODA_STACK_BYTES, RELEASE_PERMITTED_AXIOMS, RELEASE_TRUST_MODEL,
 };
 pub use option_b_sandbox::{
-    preflight_check_option_b_lean_source, OptionBSandboxError, PreflightReport,
-    E_OPTB_PREFLIGHT_FORBIDDEN_SYNTAX, OPTB_PREFLIGHT_DIGEST_DOMAIN,
+    preflight_check_option_b_lean_source, OptionBSandboxError, OptionBStatementAuthority,
+    PreflightReport, E_OPTB_EXPECTED_DEF_VALUE_MISMATCH, E_OPTB_PREFLIGHT_FORBIDDEN_SYNTAX,
+    E_OPTB_SPEC_BINDING_DISCONNECTED, E_OPTB_SPEC_VERIFICATION_REQUIRED,
+    E_OPTB_TARGET_THEOREM_AST_MISMATCH, E_OPTB_UNBOUND_NONBASE_CONST,
+    OPTB_PREFLIGHT_DIGEST_DOMAIN,
+};
+pub use option_b_stmt_builder::{
+    build_consumer_store_world_obligation, build_regalloc_linked_stmt_ast,
+    build_store_world_nonvacuous_companion_ast, build_store_world_pcc_sound_stmt_ast,
+    build_store_world_prog_eq_companion_ast, store_world_entry_pre_to_optb_ast,
+    store_world_prog_to_optb_ast, store_world_stmt_to_optb_ast, ArtifactByteListLayout,
+    BehavioralSpecPin, ConsumerBuiltObligation, ConsumerStoreWorldSpec, OptionBProgBindingMode,
+    OptionBTheoremShape,
 };
 pub use receipt::{
-    FormatValidatedUnreplayed, ReleasePolicy, ReleaseReceipt, UntrustedReceipt,
-    RELEASE_RECEIPT_SCHEMA,
+    compute_receipt_blake3_with_depth, FormatValidatedUnreplayed, ReleasePolicy, ReleaseReceipt,
+    UntrustedReceipt, VerificationDepth, RELEASE_RECEIPT_SCHEMA,
 };

@@ -32,6 +32,42 @@ pub const RELEASE_RECEIPT_SCHEMA: &str = "noble-pcc-release-receipt/v2";
 /// Domain tag for canonical v2 `receipt_blake3` computation over EVERY field.
 pub const RELEASE_RECEIPT_DIGEST_DOMAIN: &str = "noble-pcc-release-receipt-digest/v2";
 
+/// Honest verification depth distinguishing `.nssa` translation validation from behavioral spec
+/// verification (closes Soundness Audit H1).
+///
+/// Strictly `Serialize` ONLY — ZERO `Deserialize`, ZERO `Default`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerificationDepth {
+    /// Consumer-bound proof establishes only `bytes == evalStoreWorldProg(nssa)` (translation validation).
+    CompilationVerified,
+    /// Consumer-bound proof ALSO replays and value-binds a behavioral specification theorem/def
+    /// against a frozen behavioral digest.
+    SpecVerified,
+}
+
+impl VerificationDepth {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CompilationVerified => "compilation_verified",
+            Self::SpecVerified => "spec_verified",
+        }
+    }
+
+    pub fn parse_strict(raw: &str) -> Result<Self, ReleaseDenial> {
+        match raw {
+            "compilation_verified" => Ok(Self::CompilationVerified),
+            "spec_verified" => Ok(Self::SpecVerified),
+            other => Err(ReleaseDenial::new(
+                "E_RELEASE_RECEIPT_VERIFICATION_DEPTH",
+                format!(
+                    "invalid verification_depth `{other}` (expected `compilation_verified` or `spec_verified`)"
+                ),
+            )),
+        }
+    }
+}
+
 pub(crate) const VALID_SUBJECT_KINDS: [&str; 10] = [
     "leaf",
     "linked",
@@ -71,6 +107,17 @@ pub struct ReceiptDigestInput<'a> {
 
 /// Canonical digest over EVERY receipt field (ZERO `..` wildcards!).
 pub fn compute_receipt_blake3(input: ReceiptDigestInput<'_>) -> String {
+    compute_receipt_blake3_with_depth(input, None)
+}
+
+/// Canonical digest over EVERY receipt field including optional explicit `VerificationDepth`
+/// (ZERO `..` wildcards!). When `verification_depth` is `Some(depth)`, the depth label is
+/// cryptographically bound into `receipt_blake3` so tampering `compilation_verified` <->
+/// `spec_verified` always fails closed with `E_RELEASE_RECEIPT_TAMPERED`.
+pub fn compute_receipt_blake3_with_depth(
+    input: ReceiptDigestInput<'_>,
+    verification_depth: Option<VerificationDepth>,
+) -> String {
     let ReceiptDigestInput {
         schema,
         subject_kind,
@@ -122,6 +169,13 @@ pub fn compute_receipt_blake3(input: ReceiptDigestInput<'_>) -> String {
         h.update(ax.as_bytes());
         h.update(&[0u8]);
     }
+    if let Some(depth) = verification_depth {
+        let tag = depth.as_str();
+        h.update(b"verification_depth\0");
+        h.update(&(tag.len() as u64).to_le_bytes());
+        h.update(tag.as_bytes());
+        h.update(&[0u8]);
+    }
     h.finalize().to_hex().to_string()
 }
 
@@ -136,6 +190,7 @@ pub struct ReleaseReceipt {
     schema: String,
     subject_kind: String,
     trust_model: String,
+    verification_depth: VerificationDepth,
     artifact_blake3: String,
     claim_id: String,
     source_closure_blake3: String,
@@ -159,6 +214,7 @@ impl ReleaseReceipt {
         let schema = RELEASE_RECEIPT_SCHEMA.to_string();
         let subject_kind = evidence.subject().kind_tag().to_string();
         let trust_model = evidence.trust_model().to_string();
+        let verification_depth = evidence.verification_depth();
         let artifact_hex = hex32(evidence.artifact_blake3());
         let claim_hex = hex32(evidence.claim_id());
         let source_closure_hex = hex32(evidence.source_closure_blake3());
@@ -174,30 +230,34 @@ impl ReleaseReceipt {
         let leanchecker_paranoid_sha256 = evidence.leanchecker_paranoid_sha256().to_string();
         let axioms = evidence.axioms().to_vec();
 
-        let receipt_blake3 = compute_receipt_blake3(ReceiptDigestInput {
-            schema: &schema,
-            subject_kind: &subject_kind,
-            trust_model: &trust_model,
-            artifact_blake3: &artifact_hex,
-            claim_id: &claim_hex,
-            source_closure_blake3: &source_closure_hex,
-            base_closure_blake3: &base_closure_hex,
-            export_blake3: &export_hex,
-            lean_binary_sha256: &lean_binary_sha256,
-            libleanshared_sha256: &libleanshared_sha256,
-            leanexport_sha256: &leanexport_sha256,
-            nanoda_sha256: &nanoda_sha256,
-            nanoda_stack_size_bytes,
-            con_ron_sha256: &con_ron_sha256,
-            con_ron_declarations_checked,
-            leanchecker_paranoid_sha256: &leanchecker_paranoid_sha256,
-            axioms: &axioms,
-        });
+        let receipt_blake3 = compute_receipt_blake3_with_depth(
+            ReceiptDigestInput {
+                schema: &schema,
+                subject_kind: &subject_kind,
+                trust_model: &trust_model,
+                artifact_blake3: &artifact_hex,
+                claim_id: &claim_hex,
+                source_closure_blake3: &source_closure_hex,
+                base_closure_blake3: &base_closure_hex,
+                export_blake3: &export_hex,
+                lean_binary_sha256: &lean_binary_sha256,
+                libleanshared_sha256: &libleanshared_sha256,
+                leanexport_sha256: &leanexport_sha256,
+                nanoda_sha256: &nanoda_sha256,
+                nanoda_stack_size_bytes,
+                con_ron_sha256: &con_ron_sha256,
+                con_ron_declarations_checked,
+                leanchecker_paranoid_sha256: &leanchecker_paranoid_sha256,
+                axioms: &axioms,
+            },
+            Some(verification_depth),
+        );
 
         Self {
             schema,
             subject_kind,
             trust_model,
+            verification_depth,
             artifact_blake3: artifact_hex,
             claim_id: claim_hex,
             source_closure_blake3: source_closure_hex,
@@ -226,6 +286,10 @@ impl ReleaseReceipt {
 
     pub fn trust_model(&self) -> &str {
         &self.trust_model
+    }
+
+    pub const fn verification_depth(&self) -> VerificationDepth {
+        self.verification_depth
     }
 
     pub fn artifact_blake3(&self) -> &str {
@@ -327,6 +391,7 @@ impl ReleasePolicy {
 pub struct FormatValidatedUnreplayed {
     subject_kind: String,
     trust_model: String,
+    verification_depth: VerificationDepth,
     artifact_blake3: [u8; 32],
     claim_id: [u8; 32],
     source_closure_blake3: String,
@@ -342,6 +407,10 @@ impl FormatValidatedUnreplayed {
 
     pub fn trust_model(&self) -> &str {
         &self.trust_model
+    }
+
+    pub const fn verification_depth(&self) -> VerificationDepth {
+        self.verification_depth
     }
 
     pub fn artifact_blake3(&self) -> &[u8; 32] {
@@ -393,6 +462,7 @@ pub struct UntrustedReceipt {
     pub schema: String,
     pub subject_kind: String,
     pub trust_model: String,
+    pub verification_depth: Option<String>,
     pub artifact_blake3: String,
     pub claim_id: String,
     pub source_closure_blake3: String,
@@ -425,6 +495,7 @@ impl UntrustedReceipt {
             ref schema,
             ref subject_kind,
             ref trust_model,
+            ref verification_depth,
             ref artifact_blake3,
             ref claim_id,
             ref source_closure_blake3,
@@ -441,6 +512,11 @@ impl UntrustedReceipt {
             ref axioms,
             ref receipt_blake3,
         } = *self;
+
+        let parsed_depth_opt = match verification_depth {
+            Some(raw) => Some(VerificationDepth::parse_strict(raw)?),
+            None => None,
+        };
 
         let ReleasePolicy {
             ref expected_trust_model,
@@ -517,25 +593,28 @@ impl UntrustedReceipt {
         let _ = decode_hex_32(export_blake3, "export_blake3")?;
         let _ = decode_hex_32(receipt_blake3, "receipt_blake3")?;
 
-        let recomputed = compute_receipt_blake3(ReceiptDigestInput {
-            schema,
-            subject_kind,
-            trust_model,
-            artifact_blake3,
-            claim_id,
-            source_closure_blake3,
-            base_closure_blake3,
-            export_blake3,
-            lean_binary_sha256,
-            libleanshared_sha256,
-            leanexport_sha256,
-            nanoda_sha256,
-            nanoda_stack_size_bytes,
-            con_ron_sha256,
-            con_ron_declarations_checked,
-            leanchecker_paranoid_sha256,
-            axioms,
-        });
+        let recomputed = compute_receipt_blake3_with_depth(
+            ReceiptDigestInput {
+                schema,
+                subject_kind,
+                trust_model,
+                artifact_blake3,
+                claim_id,
+                source_closure_blake3,
+                base_closure_blake3,
+                export_blake3,
+                lean_binary_sha256,
+                libleanshared_sha256,
+                leanexport_sha256,
+                nanoda_sha256,
+                nanoda_stack_size_bytes,
+                con_ron_sha256,
+                con_ron_declarations_checked,
+                leanchecker_paranoid_sha256,
+                axioms,
+            },
+            parsed_depth_opt,
+        );
         if recomputed != *receipt_blake3 {
             return Err(ReleaseDenial::new(
                 "E_RELEASE_RECEIPT_TAMPERED",
@@ -567,6 +646,7 @@ impl UntrustedReceipt {
         Ok(FormatValidatedUnreplayed {
             subject_kind: subject_kind.clone(),
             trust_model: trust_model.clone(),
+            verification_depth: parsed_depth_opt.unwrap_or(VerificationDepth::CompilationVerified),
             artifact_blake3: parsed_artifact,
             claim_id: parsed_claim,
             source_closure_blake3: source_closure_blake3.clone(),
@@ -729,6 +809,7 @@ impl ReleaseReceipt {
             schema,
             subject_kind,
             trust_model,
+            verification_depth,
             artifact_blake3,
             claim_id,
             source_closure_blake3,
@@ -745,10 +826,15 @@ impl ReleaseReceipt {
             axioms,
             receipt_blake3,
         } = r;
+        let depth = verification_depth
+            .as_deref()
+            .and_then(|s| VerificationDepth::parse_strict(s).ok())
+            .unwrap_or(VerificationDepth::CompilationVerified);
         Self {
             schema,
             subject_kind,
             trust_model,
+            verification_depth: depth,
             artifact_blake3,
             claim_id,
             source_closure_blake3,
@@ -806,6 +892,7 @@ mod lms_receipt_tests {
             schema: RELEASE_RECEIPT_SCHEMA.to_string(),
             subject_kind: "store_world".to_string(),
             trust_model: policy.expected_trust_model,
+            verification_depth: None,
             artifact_blake3: artifact_hex,
             claim_id: claim_hex,
             source_closure_blake3: source_hex,
