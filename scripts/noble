@@ -30,6 +30,7 @@ Commands:
   skill install --target <dir> [--skill <name>]
                                Install bundled skills safely into `<dir>/<skill>/SKILL.md`
   mcp [args...]                Run untrusted Noble MCP JSON-RPC 2.0 stdio server (`tools/noble-mcp/server.mjs`)
+  pull [args...]               Pull & verify candidates over Iroh QUIC via `tools/noble-iroh-store`
   pqc-silicon [args...]        Run CNSA 2.0 PQC Zen 5 PROT_NONE silicon parity (`./tools/pqc-silicon-harness/run-all.sh`)
   help                         Show this help message
 
@@ -333,6 +334,62 @@ resolve_bun_bin() {
   exit 1
 }
 
+cmd_pull() {
+  local out_dir=""
+  local args=("$@")
+  local i=0
+  while [ "$i" -lt "${#args[@]}" ]; do
+    case "${args[$i]}" in
+      --out-dir)
+        if [ $((i + 1)) -lt "${#args[@]}" ]; then
+          out_dir="${args[$((i + 1))]}"
+        fi
+        i=$((i + 2))
+        ;;
+      --out-dir=*)
+        out_dir="${args[$i]#--out-dir=}"
+        i=$((i + 1))
+        ;;
+      *)
+        i=$((i + 1))
+        ;;
+    esac
+  done
+
+  if [ -n "$out_dir" ]; then
+    local out_clean="$out_dir"
+    while [ "${#out_clean}" -gt 1 ] && [ "${out_clean%/}" != "$out_clean" ]; do
+      out_clean="${out_clean%/}"
+    done
+    case "$out_clean" in
+      -*)
+        echo "ERROR: E_PULL_INVALID_OUT_DIR: refusing option-like --out-dir path '$out_dir' (prefix with './' for a literal relative directory)" >&2
+        exit 2
+        ;;
+    esac
+    check_no_symlink_ancestors "$out_clean"
+    if [ -L "$out_clean" ]; then
+      echo "ERROR: E_PULL_SYMLINK_OUT_DIR: refusing to pull into symlink directory '$out_dir'" >&2
+      exit 1
+    fi
+    if [ -e "$out_clean" ] && [ ! -d "$out_clean" ]; then
+      echo "ERROR: --out-dir exists and is not a directory: '$out_dir'" >&2
+      exit 1
+    fi
+    mkdir -p -- "$out_clean"
+  fi
+
+  local bin_path="$TARGET_DIR/release/noble-iroh-store"
+  if [ -x "$bin_path" ]; then
+    exec "$bin_path" pull "$@"
+  fi
+  local local_bin="$REPO_ROOT/tools/noble-iroh-store/target/release/noble-iroh-store"
+  if [ -x "$local_bin" ]; then
+    exec "$local_bin" pull "$@"
+  fi
+  exec cargo run --offline --manifest-path "$REPO_ROOT/tools/noble-iroh-store/Cargo.toml" -- pull "$@"
+}
+
 if [ $# -eq 0 ]; then
   usage
   exit 0
@@ -379,6 +436,9 @@ case "$cmd" in
   mcp)
     BUN_BIN="$(resolve_bun_bin)"
     exec "$BUN_BIN" "$REPO_ROOT/tools/noble-mcp/server.mjs" "$@"
+    ;;
+  pull)
+    cmd_pull "$@"
     ;;
   pqc-silicon)
     cd "$REPO_ROOT"
