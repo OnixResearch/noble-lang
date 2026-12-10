@@ -1,0 +1,26 @@
+[workspace]
+
+[package]
+name = "noble-chaoscontrol-dst"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Deterministic Simulation Testing (DST) guest workload and campaign controller for Noble via ChaosControl KVM (strictly outside Noble TCB)"
+
+[dependencies]
+blake3 = "1.8.9"
+chaoscontrol-sdk = "0.1.0"
+noble-pcc-core = { path = "../../crates/noble-pcc-core" }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.157"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[[bin]]
+name = "noble-dst-guest"
+path = "src/bin/noble_dst_guest.rs"
+
+[[bin]]
+name = "noble-dst-ctl"
+path = "src/bin/noble_dst_ctl.rs"
