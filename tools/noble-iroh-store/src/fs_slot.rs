@@ -224,33 +224,72 @@ fn atomic_write_via_nofollow_temp(
     Ok(())
 }
 
-fn read_regular_file_nofollow(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
+enum ReadRegularFileError {
+    SymlinkAttack(String),
+    Other,
+}
+
+enum ValidateSlotError {
+    SymlinkAttack(String),
+    Torn,
+}
+
+#[cfg(target_os = "linux")]
+const ELOOP_ERRNO: i32 = 40;
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "dragonfly",
+    target_os = "openbsd",
+    target_os = "netbsd",
+))]
+const ELOOP_ERRNO: i32 = 62;
+
+fn is_eloop_error(err: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        err.raw_os_error() == Some(ELOOP_ERRNO)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = err;
+        false
+    }
+}
+
+fn read_regular_file_nofollow(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Vec<u8>, ReadRegularFileError> {
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
     {
         opts.custom_flags(O_NOFOLLOW_FLAG);
     }
-    let file = opts
-        .open(path)
-        .map_err(|e| format!("open `{}` with O_NOFOLLOW: {e}", path.display()))?;
-    let meta = file
-        .metadata()
-        .map_err(|e| format!("fstat `{}`: {e}", path.display()))?;
+    let file = opts.open(path).map_err(|e| {
+        if is_eloop_error(&e) {
+            ReadRegularFileError::SymlinkAttack(format!(
+                "symlink attack (ELOOP) on open `{}` with O_NOFOLLOW: {e}",
+                path.display()
+            ))
+        } else {
+            ReadRegularFileError::Other
+        }
+    })?;
+    let meta = file.metadata().map_err(|_| ReadRegularFileError::Other)?;
     if !meta.is_file() {
-        return Err(format!("`{}` is not a regular file", path.display()));
+        return Err(ReadRegularFileError::Other);
     }
     let mut bytes = Vec::new();
     let limit = (max_bytes as u64).saturating_add(1);
     file.take(limit)
         .read_to_end(&mut bytes)
-        .map_err(|e| format!("read `{}`: {e}", path.display()))?;
+        .map_err(|_| ReadRegularFileError::Other)?;
     if bytes.len() > max_bytes {
-        return Err(format!(
-            "`{}` exceeds max size {} bytes",
-            path.display(),
-            max_bytes
-        ));
+        return Err(ReadRegularFileError::Other);
     }
     Ok(bytes)
 }
@@ -294,15 +333,24 @@ pub struct SlotDirRecoveryReport {
     pub torn_slot_files: Vec<PathBuf>,
 }
 
+impl From<ReadRegularFileError> for ValidateSlotError {
+    fn from(err: ReadRegularFileError) -> Self {
+        match err {
+            ReadRegularFileError::SymlinkAttack(msg) => Self::SymlinkAttack(msg),
+            ReadRegularFileError::Other => Self::Torn,
+        }
+    }
+}
+
 fn validate_committed_slot_file(
     out_dir: &Path,
     expected_abi_hex: &str,
     receipt_path: &Path,
-) -> Result<CommittedSlotRecord, String> {
+) -> Result<CommittedSlotRecord, ValidateSlotError> {
     let raw = read_regular_file_nofollow(receipt_path, MAX_SLOT_RECEIPT_BYTES)?;
-    reject_duplicate_json_keys(&raw).map_err(|e| e.to_string())?;
-    let wire: SlotReceiptDiskWire = serde_json::from_slice(&raw)
-        .map_err(|e| format!("parse `{}`: {e}", receipt_path.display()))?;
+    reject_duplicate_json_keys(&raw).map_err(|_| ValidateSlotError::Torn)?;
+    let wire: SlotReceiptDiskWire =
+        serde_json::from_slice(&raw).map_err(|_| ValidateSlotError::Torn)?;
     let SlotReceiptDiskWire {
         schema,
         status,
@@ -317,51 +365,40 @@ fn validate_committed_slot_file(
     } = wire;
 
     if schema != "noble-iroh-slot-receipt/v1" {
-        return Err(format!("unexpected slot receipt schema `{schema}`"));
+        return Err(ValidateSlotError::Torn);
     }
     if status != "admitted_live_replayed" {
-        return Err(format!("unexpected slot receipt status `{status}`"));
+        return Err(ValidateSlotError::Torn);
     }
     if checker_summary.is_empty() {
-        return Err("empty checker_summary in slot receipt".to_string());
+        return Err(ValidateSlotError::Torn);
     }
     if wire_abi_hex != expected_abi_hex {
-        return Err(format!(
-            "slot receipt abi_id `{wire_abi_hex}` != filename prefix `{expected_abi_hex}`"
-        ));
+        return Err(ValidateSlotError::Torn);
     }
 
-    let abi_id = AbiId::parse_hex(&wire_abi_hex).map_err(|e| e.to_string())?;
-    let artifact_blake3 = Blake3Hex32::parse_hex(&wire_art_hex).map_err(|e| e.to_string())?;
-    let _bundle_blake3 = BundleHash::parse_hex(&wire_bundle_hex).map_err(|e| e.to_string())?;
+    let abi_id = AbiId::parse_hex(&wire_abi_hex).map_err(|_| ValidateSlotError::Torn)?;
+    let artifact_blake3 =
+        Blake3Hex32::parse_hex(&wire_art_hex).map_err(|_| ValidateSlotError::Torn)?;
+    let _bundle_blake3 =
+        BundleHash::parse_hex(&wire_bundle_hex).map_err(|_| ValidateSlotError::Torn)?;
 
     let expected_filename = format!("{}.{}.artifact.bin", abi_id.to_hex(), artifact_blake3.to_hex());
     if artifact_filename != expected_filename {
-        return Err(format!(
-            "slot receipt artifact_filename `{artifact_filename}` != expected `{expected_filename}`"
-        ));
+        return Err(ValidateSlotError::Torn);
     }
     if artifact_len > MAX_ARTIFACT_BYTES {
-        return Err(format!(
-            "slot receipt artifact_len {artifact_len} exceeds MAX_ARTIFACT_BYTES ({MAX_ARTIFACT_BYTES})"
-        ));
+        return Err(ValidateSlotError::Torn);
     }
 
     let artifact_path = out_dir.join(&expected_filename);
     let art_bytes = read_regular_file_nofollow(&artifact_path, MAX_ARTIFACT_BYTES)?;
     if art_bytes.len() != artifact_len {
-        return Err(format!(
-            "artifact byte length {} != receipt artifact_len {artifact_len}",
-            art_bytes.len()
-        ));
+        return Err(ValidateSlotError::Torn);
     }
     let actual_blake3 = Blake3Hex32::of_bytes(&art_bytes);
     if actual_blake3 != artifact_blake3 {
-        return Err(format!(
-            "artifact BLAKE3 `{}` != receipt artifact_blake3 `{}`",
-            actual_blake3.to_hex(),
-            artifact_blake3.to_hex()
-        ));
+        return Err(ValidateSlotError::Torn);
     }
 
     Ok(CommittedSlotRecord {
@@ -440,7 +477,10 @@ impl AtomicFsSlotTable {
                 if let Some(abi_hex) = name.strip_suffix(".slot.json") {
                     match validate_committed_slot_file(&self.out_dir, abi_hex, &path) {
                         Ok(record) => valid_committed_slots.push(record),
-                        Err(_) => torn_slot_files.push(path),
+                        Err(ValidateSlotError::SymlinkAttack(msg)) => {
+                            return Err(CoreError::Transport(msg));
+                        }
+                        Err(ValidateSlotError::Torn) => torn_slot_files.push(path),
                     }
                 }
             }
@@ -1110,6 +1150,86 @@ mod tests {
             v1_bytes
         );
         assert_eq!(report.torn_slot_files, vec![torn_receipt]);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fs_slot_recover_slot_dir_propagates_symlink_and_eloop_errors_fail_closed() {
+        use std::os::unix::fs::symlink;
+
+        let base = unique_temp_dir("recover-symlink");
+        let out_dir = base.join("out");
+        let external_victim = base.join("external.json");
+        fs::create_dir_all(&base).expect("create base");
+        fs::write(&external_victim, b"{}").expect("write external victim");
+
+        let mut table = AtomicFsSlotTable::new(out_dir.clone()).expect("create slot table");
+        let abi_id = AbiId::from_digest(Blake3Hex32::of_bytes(b"recover-symlink-abi"));
+        let v1_bytes = b"\x48\x31\xc0\xc3";
+        let v1 = make_verified_slot(&abi_id, 100, v1_bytes);
+        table.install_or_swap(v1.clone()).expect("install v1");
+
+        // Case 1: Replace `.slot.json` with a symlink — both `validate_committed_slot_file`
+        // (ELOOP via O_NOFOLLOW) and `recover_slot_dir` MUST propagate Err fail-closed rather
+        // than swallowing into `torn_slot_files`.
+        let receipt_path = table.receipt_path(&abi_id);
+        fs::remove_file(&receipt_path).expect("remove real receipt");
+        symlink(&external_victim, &receipt_path).expect("plant symlinked .slot.json");
+
+        match validate_committed_slot_file(table.out_dir(), &abi_id.to_hex(), &receipt_path) {
+            Err(ValidateSlotError::SymlinkAttack(msg)) => {
+                assert!(
+                    msg.contains("ELOOP"),
+                    "expected ELOOP symlink attack diagnostic, got: {msg}"
+                );
+            }
+            Err(ValidateSlotError::Torn) => {
+                panic!("ELOOP symlink attack was misclassified as Torn");
+            }
+            Ok(_) => panic!("symlinked .slot.json must never validate"),
+        }
+
+        let err_receipt = table
+            .recover_slot_dir()
+            .expect_err("recover_slot_dir MUST return Err fail-closed on symlinked .slot.json");
+        assert!(
+            err_receipt.to_string().contains("symlink"),
+            "expected symlink error from recover_slot_dir, got: {err_receipt}"
+        );
+
+        // Case 2: Restore valid regular `.slot.json` but replace its `.artifact.bin` with a
+        // symlink — both `validate_committed_slot_file` (ELOOP) and `recover_slot_dir` MUST
+        // fail closed with Err!
+        fs::remove_file(&receipt_path).expect("remove symlinked receipt");
+        let v2_bytes = b"\x31\xc0\xc3";
+        let v2 = make_verified_slot(&abi_id, 50, v2_bytes);
+        table.install_or_swap(v2.clone()).expect("install v2");
+        let art_path = table.content_addressed_artifact_path(&abi_id, v2.artifact_blake3());
+        fs::remove_file(&art_path).expect("remove real artifact");
+        symlink(&external_victim, &art_path).expect("plant symlinked .artifact.bin");
+
+        match validate_committed_slot_file(table.out_dir(), &abi_id.to_hex(), &receipt_path) {
+            Err(ValidateSlotError::SymlinkAttack(msg)) => {
+                assert!(
+                    msg.contains("ELOOP"),
+                    "expected ELOOP symlink attack on artifact, got: {msg}"
+                );
+            }
+            Err(ValidateSlotError::Torn) => {
+                panic!("artifact ELOOP symlink attack was misclassified as Torn");
+            }
+            Ok(_) => panic!("symlinked .artifact.bin must never validate"),
+        }
+
+        let err_art = table
+            .recover_slot_dir()
+            .expect_err("recover_slot_dir MUST return Err fail-closed on symlinked .artifact.bin");
+        assert!(
+            err_art.to_string().contains("symlink"),
+            "expected symlink error from recover_slot_dir on artifact, got: {err_art}"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

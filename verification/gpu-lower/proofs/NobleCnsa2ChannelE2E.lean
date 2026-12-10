@@ -1014,25 +1014,99 @@ theorem cnsa2_channel_direction_concrete_separation :
     ctEqBytes (deriveDirIv  .clientToServer ss tr) (deriveDirIv  .serverToClient ss tr) = false :=
   ⟨rfl, rfl⟩
 
+private def nonvacHintBytes : List UInt8 :=
+  [3, 9] ++ List.replicate 73 0 ++ List.replicate 8 2
+
+private def nonvacOracles : HandshakeOracles where
+  G := fun input => (NobleSha3ShakeE2E.sha3_256 input, [0x77, 0x88])
+  H := NobleSha3ShakeE2E.sha3_256
+  J := NobleSha3ShakeE2E.sha3_256
+  kpkeEnc := fun _ek m _r => m
+  kpkeDec := fun _dk ct => ct
+  decodeEkCoeffs := fun _ => List.replicate 1024 17
+  transcriptChall := fun trHash => trHash ++ trHash
+
+private def nonvacTranscript : List UInt8 := [0x43, 0x4e, 0x53, 0x41, 0x32]
+
+private def nonvacClientBundle : HandshakeBundle where
+  dkPke      := [0x01]
+  ek         := [0x02]
+  z          := [0x11]
+  ct         := [0xaa, 0xbb, 0xcc, 0xdd]
+  transcript := nonvacTranscript
+  zNorm      := 1234
+  hintWeight := 2
+  hintBytes  := nonvacHintBytes
+  sigCTilde  := nonvacOracles.transcriptChall (transcriptDigest nonvacTranscript)
+
+private def nonvacServerBundle : HandshakeBundle :=
+  { nonvacClientBundle with dkPke := [0x03], z := [0x22] }
+
+private theorem nonvac_ek_valid :
+    NobleMlKem1024E2E.validateEkCoeffs (List.replicate 1024 17) = 0 :=
+  (NobleMlKem1024E2E.validateEkCoeffs_accept_iff (List.replicate 1024 17)).mpr
+    ⟨List.length_replicate, fun c hc => by
+      have h17 := List.eq_of_mem_replicate hc
+      subst h17; decide⟩
+
 /-- Constructive `NobleNonVacuous` witness proving ALL preconditions of the composed CNSA 2.0
 handshake + record roundtrip (`cnsa2_channel_handshake_and_record_roundtrip`) are jointly
-satisfiable! -/
+satisfiable by a full `(HandshakeOracles, maxSeq, seq, bClient, bServer, aad, pt)` tuple —
+including `hfoC`, `hfoS`, `hSameK`, `validateEkCoeffs`, and `mlDsa87VerifyCheck` — producing
+real `channelOpen` client/server states that roundtrip a non-empty payload verbatim! -/
 theorem cnsa2_channel_e2e_nonvacuous :
-    NobleNonVacuous (fun p : Nat × Nat × List Nat × List UInt8 =>
-      let (maxSeq, seq, ekCoeffs, hintBytes) := p
+    NobleNonVacuous (fun p : HandshakeOracles × Nat × Nat × HandshakeBundle × HandshakeBundle ×
+        List UInt8 × List UInt8 =>
+      let (oracles, maxSeq, seq, bClient, bServer, aad, pt) := p
       0 < seq ∧ seq < maxSeq ∧
-      NobleMlKem1024E2E.validateEkCoeffs ekCoeffs = 0 ∧
-      NobleMlDsa87E2E.hintBitUnpackValid hintBytes = true ∧
-      (hintBytes.getD (NobleMlDsa87E2E.dsaOmega + NobleMlDsa87E2E.dsaK - 1) 0).toNat ≤
-        NobleMlDsa87E2E.dsaOmega) :=
-  noble_nonvacuous_of_witness
-    (1024, 1, List.replicate 1024 17, [3, 9] ++ List.replicate 73 0 ++ List.replicate 8 2)
-    ⟨by decide, by decide,
-     (NobleMlKem1024E2E.validateEkCoeffs_accept_iff (List.replicate 1024 17)).mpr
-       ⟨List.length_replicate, fun c hc => by
-         have h17 := List.eq_of_mem_replicate hc
-         subst h17; decide⟩,
-     rfl, by decide⟩
+      bClient.transcript = bServer.transcript ∧
+      (oracles.G (oracles.kpkeDec bClient.dkPke bClient.ct ++ oracles.H bClient.ek)).1 =
+        (oracles.G (oracles.kpkeDec bServer.dkPke bServer.ct ++ oracles.H bServer.ek)).1 ∧
+      NobleMlKem1024E2E.validateEkCoeffs (oracles.decodeEkCoeffs bClient.ek) = 0 ∧
+      oracles.kpkeEnc bClient.ek (oracles.kpkeDec bClient.dkPke bClient.ct)
+        (oracles.G (oracles.kpkeDec bClient.dkPke bClient.ct ++ oracles.H bClient.ek)).2 = bClient.ct ∧
+      NobleMlDsa87E2E.mlDsa87VerifyCheck bClient.zNorm bClient.hintWeight bClient.hintBytes
+        bClient.sigCTilde (oracles.transcriptChall (transcriptDigest bClient.transcript)) = true ∧
+      NobleMlKem1024E2E.validateEkCoeffs (oracles.decodeEkCoeffs bServer.ek) = 0 ∧
+      oracles.kpkeEnc bServer.ek (oracles.kpkeDec bServer.dkPke bServer.ct)
+        (oracles.G (oracles.kpkeDec bServer.dkPke bServer.ct ++ oracles.H bServer.ek)).2 = bServer.ct ∧
+      NobleMlDsa87E2E.mlDsa87VerifyCheck bServer.zNorm bServer.hintWeight bServer.hintBytes
+        bServer.sigCTilde (oracles.transcriptChall (transcriptDigest bServer.transcript)) = true ∧
+      let cSt := runHandshake oracles (mkChannelInit .client maxSeq) bClient
+      let sSt := runHandshake oracles (mkChannelInit .server maxSeq) bServer
+      cSt.phase = .channelOpen ∧
+      sSt.phase = .channelOpen ∧
+      (∃ rec cSt',
+        channelSeal cSt seq aad pt = some (rec, cSt') ∧
+        cSt'.lastSeq = seq ∧
+        channelOpenRecord sSt aad rec = (true, pt, { sSt with lastSeq := seq })) ∧
+      (∃ rec sSt',
+        channelSeal sSt seq aad pt = some (rec, sSt') ∧
+        sSt'.lastSeq = seq ∧
+        channelOpenRecord cSt aad rec = (true, pt, { cSt with lastSeq := seq }))) := by
+  have hzC : nonvacClientBundle.zNorm < NobleMlDsa87E2E.dsaGamma1 - NobleMlDsa87E2E.dsaBeta := by decide
+  have hhwC : nonvacClientBundle.hintWeight ≤ NobleMlDsa87E2E.dsaOmega := by decide
+  have hhvC : NobleMlDsa87E2E.hintBitUnpackValid nonvacClientBundle.hintBytes = true := rfl
+  have hhmC : nonvacClientBundle.hintWeight =
+      (nonvacClientBundle.hintBytes.getD (NobleMlDsa87E2E.dsaOmega + NobleMlDsa87E2E.dsaK - 1) 0).toNat := by
+    decide
+  have hdsaC : NobleMlDsa87E2E.mlDsa87VerifyCheck nonvacClientBundle.zNorm nonvacClientBundle.hintWeight
+      nonvacClientBundle.hintBytes nonvacClientBundle.sigCTilde
+      (nonvacOracles.transcriptChall (transcriptDigest nonvacClientBundle.transcript)) = true :=
+    (NobleMlDsa87E2E.mldsa87_verify_accept_iff _ _ _ _ _).mpr ⟨hzC, hhwC, hhvC, hhmC, rfl⟩
+  have hOpenC := (cnsa2_channel_handshake_succeeds_exact nonvacOracles .client 1024 nonvacClientBundle
+    (by decide) nonvac_ek_valid rfl hzC hhwC hhvC hhmC rfl).2.2.1
+  have hOpenS := (cnsa2_channel_handshake_succeeds_exact nonvacOracles .server 1024 nonvacServerBundle
+    (by decide) nonvac_ek_valid rfl hzC hhwC hhvC hhmC rfl).2.2.1
+  have hRt := cnsa2_channel_handshake_and_record_roundtrip nonvacOracles 1024 1
+    nonvacClientBundle nonvacServerBundle [0x0a, 0x0b] [0xde, 0xad, 0xbe, 0xef]
+    (by decide) (by decide) rfl rfl
+    nonvac_ek_valid rfl hzC hhwC hhvC hhmC rfl
+    nonvac_ek_valid rfl hzC hhwC hhvC hhmC rfl
+  exact noble_nonvacuous_of_witness
+    (nonvacOracles, 1024, 1, nonvacClientBundle, nonvacServerBundle, [0x0a, 0x0b], [0xde, 0xad, 0xbe, 0xef])
+    ⟨by decide, by decide, rfl, rfl, nonvac_ek_valid, rfl, hdsaC,
+     nonvac_ek_valid, rfl, hdsaC, hOpenC, hOpenS, hRt.1, hRt.2⟩
 
 /-! ============================================================================
     SECTION 5: Verbatim 666-Byte x86-64 Channel Record Gate Hardware Refinement
@@ -1477,5 +1551,333 @@ theorem cnsa2_channel_gate_x86_exhaustion_control (stackMem0 : Mem)
     decide
   rcases hrej hbad with ⟨hrax, hwipe, hpres⟩
   exact ⟨steps, post, hexec, hhalt, hrax, hwipe, hpres chanVec_hdr_out_disjoint⟩
+
+/-! ### Explicit Bridge from 666-Byte x86-64 Leaf Record Gate to `channelOpenRecord` -/
+
+private theorem bv64_add_ofNat_assoc_chan (base : BitVec 64) (a b : Nat) :
+    (base + BitVec.ofNat 64 a) + BitVec.ofNat 64 b = base + BitVec.ofNat 64 (a + b) := by
+  rw [BitVec.add_assoc]
+  congr 1
+  apply BitVec.eq_of_toNat_eq
+  simp [BitVec.toNat_add, BitVec.toNat_ofNat]
+
+private theorem bv8_getLsbD_ge8_chan (x : BitVec 8) (j : Nat) (hj : 8 ≤ j) :
+    x.getLsbD j = false := by
+  simp only [BitVec.getLsbD, Nat.testBit, Nat.shiftRight_eq_div_pow]
+  rw [Nat.div_eq_of_lt (Nat.lt_of_lt_of_le x.isLt (Nat.pow_le_pow_right (by decide) hj))]
+  rfl
+
+private theorem getLsbD_zext8_chan (b : UInt8) (j : Nat) :
+    (BitVec.zeroExtend 64 b.toBitVec).getLsbD j = (decide (j < 8) && b.toBitVec.getLsbD j) := by
+  by_cases hj : j < 8
+  · simp [hj, show j < 64 by omega]
+  · simp only [hj, decide_false, Bool.false_and]
+    by_cases h64 : j < 64
+    · simp [h64, bv8_getLsbD_ge8_chan b.toBitVec j (by omega)]
+    · simp [h64]
+
+private theorem readU64_getLsbD_byte_chan (m : Mem) (p : BitVec 64) (k i : Nat)
+    (hk : k < 8) (hi : i < 8) :
+    (readU64 m p).getLsbD (8 * k + i) = (m (p + BitVec.ofNat 64 k)).toBitVec.getLsbD i := by
+  have hcases : k = 0 ∨ k = 1 ∨ k = 2 ∨ k = 3 ∨ k = 4 ∨ k = 5 ∨ k = 6 ∨ k = 7 := by omega
+  rcases hcases with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
+    simp only [readU64, BitVec.add_zero, BitVec.getLsbD_or, getLsbD_zext8_chan]
+  · simp [hi, show i < 64 by omega, show i < 16 by omega,
+      show i < 24 by omega, show i < 32 by omega, show i < 40 by omega,
+      show i < 48 by omega, show i < 56 by omega]
+  · simp [hi, show 8 + i < 64 by omega, show ¬ (8 + i < 8) by omega,
+      show 8 + i < 16 by omega, show 8 + i < 24 by omega, show 8 + i < 32 by omega,
+      show 8 + i < 40 by omega, show 8 + i < 48 by omega, show 8 + i < 56 by omega,
+      show 8 + i - 8 = i by omega]
+  · simp [hi, show 16 + i < 64 by omega, show ¬ (16 + i < 8) by omega,
+      show ¬ (16 + i < 16) by omega,
+      show 16 + i < 24 by omega, show 16 + i < 32 by omega, show 16 + i < 40 by omega,
+      show 16 + i < 48 by omega, show 16 + i < 56 by omega, show 16 + i - 16 = i by omega,
+      bv8_getLsbD_ge8_chan _ (16 + i - 8) (by omega)]
+  · simp [hi, show 24 + i < 64 by omega, show ¬ (24 + i < 8) by omega,
+      show ¬ (24 + i < 16) by omega, show ¬ (24 + i < 24) by omega,
+      show 24 + i < 32 by omega, show 24 + i < 40 by omega, show 24 + i < 48 by omega,
+      show 24 + i < 56 by omega, show 24 + i - 24 = i by omega,
+      bv8_getLsbD_ge8_chan _ (24 + i - 8) (by omega),
+      bv8_getLsbD_ge8_chan _ (24 + i - 16) (by omega)]
+  · simp [hi, show 32 + i < 64 by omega, show ¬ (32 + i < 8) by omega,
+      show ¬ (32 + i < 16) by omega, show ¬ (32 + i < 24) by omega, show ¬ (32 + i < 32) by omega,
+      show 32 + i < 40 by omega, show 32 + i < 48 by omega, show 32 + i < 56 by omega,
+      show 32 + i - 32 = i by omega,
+      bv8_getLsbD_ge8_chan _ (32 + i - 8) (by omega),
+      bv8_getLsbD_ge8_chan _ (32 + i - 16) (by omega),
+      bv8_getLsbD_ge8_chan _ (32 + i - 24) (by omega)]
+  · simp [hi, show 40 + i < 64 by omega, show ¬ (40 + i < 8) by omega,
+      show ¬ (40 + i < 16) by omega, show ¬ (40 + i < 24) by omega,
+      show ¬ (40 + i < 32) by omega, show ¬ (40 + i < 40) by omega,
+      show 40 + i < 48 by omega, show 40 + i < 56 by omega, show 40 + i - 40 = i by omega,
+      bv8_getLsbD_ge8_chan _ (40 + i - 8) (by omega),
+      bv8_getLsbD_ge8_chan _ (40 + i - 16) (by omega),
+      bv8_getLsbD_ge8_chan _ (40 + i - 24) (by omega),
+      bv8_getLsbD_ge8_chan _ (40 + i - 32) (by omega)]
+  · simp [hi, show 48 + i < 64 by omega, show ¬ (48 + i < 8) by omega,
+      show ¬ (48 + i < 16) by omega, show ¬ (48 + i < 24) by omega,
+      show ¬ (48 + i < 32) by omega, show ¬ (48 + i < 40) by omega,
+      show ¬ (48 + i < 48) by omega, show 48 + i < 56 by omega, show 48 + i - 48 = i by omega,
+      bv8_getLsbD_ge8_chan _ (48 + i - 8) (by omega),
+      bv8_getLsbD_ge8_chan _ (48 + i - 16) (by omega),
+      bv8_getLsbD_ge8_chan _ (48 + i - 24) (by omega),
+      bv8_getLsbD_ge8_chan _ (48 + i - 32) (by omega),
+      bv8_getLsbD_ge8_chan _ (48 + i - 40) (by omega)]
+  · simp [hi, show 56 + i < 64 by omega, show ¬ (56 + i < 8) by omega,
+      show ¬ (56 + i < 16) by omega, show ¬ (56 + i < 24) by omega,
+      show ¬ (56 + i < 32) by omega, show ¬ (56 + i < 40) by omega,
+      show ¬ (56 + i < 48) by omega, show ¬ (56 + i < 56) by omega,
+      show 56 + i - 56 = i by omega,
+      bv8_getLsbD_ge8_chan _ (56 + i - 8) (by omega),
+      bv8_getLsbD_ge8_chan _ (56 + i - 16) (by omega),
+      bv8_getLsbD_ge8_chan _ (56 + i - 24) (by omega),
+      bv8_getLsbD_ge8_chan _ (56 + i - 32) (by omega),
+      bv8_getLsbD_ge8_chan _ (56 + i - 40) (by omega),
+      bv8_getLsbD_ge8_chan _ (56 + i - 48) (by omega)]
+
+private theorem getD_replicate_zero_chan (n k : Nat) :
+    (List.replicate n (0 : UInt8)).getD k 0 = 0 := by
+  by_cases hlt : k < n
+  · simp [List.getD, hlt]
+  · simp [List.getD, hlt]
+
+private theorem readU64_eq_iff_bytes8_eq_chan (m : Mem) (p q : BitVec 64) :
+    readU64 m p = readU64 m q ↔ ∀ k : Nat, k < 8 → m (p + BitVec.ofNat 64 k) = m (q + BitVec.ofNat 64 k) := by
+  constructor
+  · intro heq k hk
+    apply UInt8.eq_of_toBitVec_eq
+    apply BitVec.eq_of_getLsbD_eq
+    intro i hi
+    have h1 := readU64_getLsbD_byte_chan m p k i hk hi
+    have h2 := readU64_getLsbD_byte_chan m q k i hk hi
+    rw [← h1, ← h2, heq]
+  · intro hall
+    have h0 : m p = m q := by simpa [BitVec.add_zero] using hall 0 (by omega)
+    have h1 := hall 1 (by omega); have h2 := hall 2 (by omega); have h3 := hall 3 (by omega)
+    have h4 := hall 4 (by omega); have h5 := hall 5 (by omega); have h6 := hall 6 (by omega)
+    have h7 := hall 7 (by omega)
+    simp only [readU64, h0, h1, h2, h3, h4, h5, h6, h7]
+
+private theorem tag16_words_eq_iff_list_eq_chan (m : Mem) (p q : BitVec 64) (xs ys : List UInt8)
+    (hxLen : xs.length = 16) (hyLen : ys.length = 16)
+    (hxs : ∀ k : Nat, k < 16 → m (p + BitVec.ofNat 64 k) = xs.getD k 0)
+    (hys : ∀ k : Nat, k < 16 → m (q + BitVec.ofNat 64 k) = ys.getD k 0) :
+    (readU64 m p = readU64 m q ∧ readU64 m (p + 8#64) = readU64 m (q + 8#64)) ↔ xs = ys := by
+  constructor
+  · intro ⟨hLo, hHi⟩
+    have hLoB := (readU64_eq_iff_bytes8_eq_chan m p q).mp hLo
+    have hHiB := (readU64_eq_iff_bytes8_eq_chan m (p + 8#64) (q + 8#64)).mp hHi
+    apply List.ext_getElem (by omega)
+    intro k hk1 hk2
+    have hget : xs.getD k 0 = ys.getD k 0 := by
+      by_cases hlt : k < 8
+      · rw [← hxs k (by omega), ← hys k (by omega)]
+        exact hLoB k hlt
+      · have hk' : k - 8 < 8 := by omega
+        have hEqK : 8 + (k - 8) = k := by omega
+        have hb := hHiB (k - 8) hk'
+        rw [bv64_add_ofNat_assoc_chan, bv64_add_ofNat_assoc_chan, hEqK] at hb
+        rw [← hxs k (by omega), ← hys k (by omega)]
+        exact hb
+    simpa [List.getD, List.getElem?_eq_getElem hk1, List.getElem?_eq_getElem hk2] using hget
+  · intro hxy
+    subst hxy
+    constructor
+    · exact (readU64_eq_iff_bytes8_eq_chan m p q).mpr (fun k hk => by
+        rw [hxs k (by omega), hys k (by omega)])
+    · exact (readU64_eq_iff_bytes8_eq_chan m (p + 8#64) (q + 8#64)).mpr (fun k hk => by
+        rw [bv64_add_ofNat_assoc_chan, bv64_add_ofNat_assoc_chan,
+            hxs (8 + k) (by omega), hys (8 + k) (by omega)])
+
+private theorem aeadTag_len16_chan (key nonce aad ct : List UInt8) :
+    (NobleChaCha20Poly1305E2E.aeadTag key nonce aad ct).length = 16 := by
+  unfold NobleChaCha20Poly1305E2E.aeadTag NobleChaCha20Poly1305E2E.ofNatBytes
+  rw [List.length_map]
+  exact NobleRfc8439Sem.poly1305Mac_len _ _
+
+/-- **Theorem 12 (`cnsa2_channel_gate_x86_bridges_channelOpenRecord`)**:
+Explicit end-to-end bridge connecting the verbatim 666-byte x86-64 leaf record gate
+(`cnsa2_channel_record_gate_exec` / `cnsa2ChannelGateChunks.flatten`) directly to
+`channelOpenRecord`'s `seq`/`maxSeq`/tag-check decision, monotone `lastSeq` update, and
+fail-closed zero-wipe output.
+
+**Honest Leaf Gate Scope:**
+- `cnsa2_channel_record_gate_exec` is the verified record-admission leaf gate invoked ONLY
+  while the channel is already in `st.phase = .channelOpen` (caller enforces lifecycle phase
+  and computes `compTag = aeadTag st.keys.kRx nonce aad rec.ct` and candidate plaintext
+  `rawPt = chacha20Xor st.keys.kRx 1 nonce rec.ct` into `out[0..16)`).
+- Its x86-64 reject wipe clears a fixed **16-byte** record plaintext block (`out[0..16)`),
+  corresponding to `rec.ct.length = 16` (longer multi-block records wipe each 16-byte block
+  or invoke the full multi-block AEAD kernel).
+- Under these exact bindings over arbitrary `(stackMem0 : Mem)` and universal `havoc`, the
+  666-byte x86-64 binary's accept/reject return code (`0#64` vs `-43#64`), updated `hdr[0..8)`
+  `lastSeq`, and 16-byte `out[0..16)` buffer match `channelOpenRecord st aad rec` identically! -/
+theorem cnsa2_channel_gate_x86_bridges_channelOpenRecord
+    (st : ChannelState) (aad : List UInt8) (rec : ChannelRecord)
+    (hOpen : st.phase = .channelOpen)
+    (hLastU64 : st.lastSeq < 2 ^ 64)
+    (hSeqU64 : rec.seq < 2 ^ 64)
+    (hMaxU64 : st.maxSeq < 2 ^ 64)
+    (hTagLen : rec.tag.length = 16)
+    (hCtLen : rec.ct.length = 16)
+    (init : MemAbiInitState) (writable : List MemRange) (stackLimit : Nat)
+    (stackMem0 : Mem)
+    (halign : init.rsp0.toNat % 16 = 8)
+    (hstack : 200 ≤ stackLimit)
+    (hdisj : StackMemDisjoint init.rsp0 stackLimit init.readable writable)
+    (hpre : SWEntryPreSat cnsa2ChannelGateEntryPre init writable)
+    (hHdrOutDisj : NobleSha3ShakeE2E.DisjointSpan init.rdi 8 init.rsi 16)
+    (hLastMem : readU64 init.mem0 init.rdi = BitVec.ofNat 64 st.lastSeq)
+    (hSeqArg : init.rdx = BitVec.ofNat 64 rec.seq)
+    (hMaxArg : init.rcx = BitVec.ofNat 64 st.maxSeq)
+    (hCompTagMem :
+      let nonce := deriveRecordNonce st.keys.ivRx rec.seq
+      let compTag := NobleChaCha20Poly1305E2E.aeadTag st.keys.kRx nonce aad rec.ct
+      ∀ k : Nat, k < 16 → init.mem0 (init.rdi + 8#64 + BitVec.ofNat 64 k) = compTag.getD k 0)
+    (hRecTagMem :
+      ∀ k : Nat, k < 16 → init.mem0 (init.rdi + 24#64 + BitVec.ofNat 64 k) = rec.tag.getD k 0)
+    (hOutCandMem :
+      let nonce := deriveRecordNonce st.keys.ivRx rec.seq
+      let rawPt := NobleChaCha20Poly1305E2E.ofNatBytes
+        (NobleRfc8439Sem.chacha20Xor (NobleChaCha20Poly1305E2E.toNatBytes st.keys.kRx) 1
+          (NobleChaCha20Poly1305E2E.toNatBytes nonce) (NobleChaCha20Poly1305E2E.toNatBytes rec.ct))
+      ∀ k : Nat, k < 16 → init.mem0 (init.rsi + BitVec.ofNat 64 k) = rawPt.getD k 0) :
+    let openRes := channelOpenRecord st aad rec
+    ∀ (havoc : Nat → CallerSavedHavoc),
+    ∃ (steps : Nat) (post : CallLinkState),
+      ExecStoreWorldLinked cnsa2ChannelGateChunks.flatten [] havoc steps
+        (initCallLinkState init writable stackLimit stackMem0) post ∧
+      steps ≤ swStepBound cnsa2ChannelGateProg [] init ∧
+      post.halted = true ∧
+      ((post.rax == 0#64) = openRes.1) ∧
+      openRes.2.1.length = 16 ∧
+      (openRes.1 = true →
+        post.rax = 0#64 ∧
+        (readU64 post.mem init.rdi).toNat = openRes.2.2.lastSeq ∧
+        ∀ k : Nat, k < 16 → post.mem (init.rsi + BitVec.ofNat 64 k) = openRes.2.1.getD k 0) ∧
+      (openRes.1 = false →
+        post.rax = (-43#64) ∧
+        (readU64 post.mem init.rdi).toNat = openRes.2.2.lastSeq ∧
+        ∀ k : Nat, k < 16 → post.mem (init.rsi + BitVec.ofNat 64 k) = openRes.2.1.getD k 0) ∧
+      memFramePreserved init.mem0 post.mem writable ∧
+      post.maxStackUsed ≤ 200 := by
+  dsimp only
+  intro havoc
+  let nonce := deriveRecordNonce st.keys.ivRx rec.seq
+  let compTag := NobleChaCha20Poly1305E2E.aeadTag st.keys.kRx nonce aad rec.ct
+  let rawPt := NobleChaCha20Poly1305E2E.ofNatBytes
+    (NobleRfc8439Sem.chacha20Xor (NobleChaCha20Poly1305E2E.toNatBytes st.keys.kRx) 1
+      (NobleChaCha20Poly1305E2E.toNatBytes nonce) (NobleChaCha20Poly1305E2E.toNatBytes rec.ct))
+  have hRawLen : rawPt.length = 16 := by
+    have hEq := NobleChaCha20Poly1305E2E.aeadSeal_ct_len st.keys.kRx nonce aad rec.ct
+    rw [hCtLen] at hEq
+    exact hEq
+  have hRef := cnsa2_channel_gate_x86_refines_spec init writable stackLimit stackMem0
+    halign hstack hdisj hpre havoc
+  rcases hRef with ⟨steps, post, hexec, hsteps, hhalt, hAcc, hRej, hframe, hstk⟩
+  have hLastNat : (readU64 init.mem0 init.rdi).toNat = st.lastSeq := by
+    rw [hLastMem]; simp [BitVec.toNat_ofNat, Nat.mod_eq_of_lt hLastU64]
+  have hSeqNat : init.rdx.toNat = rec.seq := by
+    rw [hSeqArg]; simp [BitVec.toNat_ofNat, Nat.mod_eq_of_lt hSeqU64]
+  have hMaxNat : init.rcx.toNat = st.maxSeq := by
+    rw [hMaxArg]; simp [BitVec.toNat_ofNat, Nat.mod_eq_of_lt hMaxU64]
+  have hTagIff :
+      (readU64 init.mem0 (init.rdi + 8#64) = readU64 init.mem0 (init.rdi + 24#64) ∧
+       readU64 init.mem0 (init.rdi + 16#64) = readU64 init.mem0 (init.rdi + 32#64)) ↔
+      ctEqBytes compTag rec.tag = true := by
+    have h16 : (init.rdi + 8#64) + 8#64 = init.rdi + 16#64 :=
+      bv64_add_ofNat_assoc_chan init.rdi 8 8
+    have h32 : (init.rdi + 24#64) + 8#64 = init.rdi + 32#64 :=
+      bv64_add_ofNat_assoc_chan init.rdi 24 8
+    rw [← h16, ← h32]
+    rw [tag16_words_eq_iff_list_eq_chan init.mem0 (init.rdi + 8#64) (init.rdi + 24#64)
+          compTag rec.tag (aeadTag_len16_chan _ _ _ _) hTagLen hCompTagMem hRecTagMem]
+    exact (ctEqBytes_iff_eq compTag rec.tag).symm
+  have hValidIff :
+      ((readU64 init.mem0 init.rdi).toNat < init.rdx.toNat ∧
+       init.rdx.toNat < init.rcx.toNat ∧
+       readU64 init.mem0 (init.rdi + 8#64) = readU64 init.mem0 (init.rdi + 24#64) ∧
+       readU64 init.mem0 (init.rdi + 16#64) = readU64 init.mem0 (init.rdi + 32#64)) ↔
+      (st.lastSeq < rec.seq ∧ rec.seq < st.maxSeq ∧ ctEqBytes compTag rec.tag = true) := by
+    rw [hLastNat, hSeqNat, hMaxNat]
+    exact ⟨fun ⟨h1, h2, h3, h4⟩ => ⟨h1, h2, hTagIff.mp ⟨h3, h4⟩⟩,
+           fun ⟨h1, h2, h3⟩ => let ⟨ha, hb⟩ := hTagIff.mpr h3; ⟨h1, h2, ha, hb⟩⟩
+  by_cases hOk : st.lastSeq < rec.seq ∧ rec.seq < st.maxSeq ∧ ctEqBytes compTag rec.tag = true
+  · rcases hOk with ⟨hLo, hHi, hTagOk⟩
+    have hOpenEq : channelOpenRecord st aad rec = (true, rawPt, { st with lastSeq := rec.seq }) := by
+      unfold channelOpenRecord NobleChaCha20Poly1305E2E.aeadOpenWithWipe
+      have hCond : (st.phase == .channelOpen && decide (st.lastSeq < rec.seq) && decide (rec.seq < st.maxSeq)) = true := by
+        simp [hOpen, hLo, hHi]
+      rw [hCond]
+      simp only [↓reduceIte]
+      have hTagT : ctEqBytes (NobleChaCha20Poly1305E2E.aeadTag st.keys.kRx (deriveRecordNonce st.keys.ivRx rec.seq) aad rec.ct) rec.tag = true :=
+        hTagOk
+      rw [hTagT]
+      rfl
+    have ⟨hRax, hMem⟩ := hAcc (hValidIff.mpr ⟨hLo, hHi, hTagOk⟩)
+    refine ⟨steps, post, hexec, hsteps, hhalt, ?_, ?_, ?_, ?_, hframe, hstk⟩
+    · rw [hRax, hOpenEq]; rfl
+    · rw [hOpenEq]; exact hRawLen
+    · intro _
+      refine ⟨hRax, ?_, ?_⟩
+      · rw [hMem, hOpenEq, NobleMemSem.readU64_writeU64_same]
+        exact hSeqNat
+      · intro k hk
+        rw [hMem, hOpenEq]
+        dsimp only
+        rw [writeU64_preserves_disjoint_chan init.mem0 init.rdi (init.rsi + BitVec.ofNat 64 k) init.rdx
+              (fun j hj heq => hHdrOutDisj j k hj hk heq.symm)]
+        exact hOutCandMem k hk
+    · intro hF; rw [hOpenEq] at hF; cases hF
+  · have hOpenFalse : (channelOpenRecord st aad rec).1 = false ∧
+        (channelOpenRecord st aad rec).2.1.length = 16 ∧
+        (channelOpenRecord st aad rec).2.2.lastSeq = st.lastSeq ∧
+        (∀ k : Nat, k < 16 → (channelOpenRecord st aad rec).2.1.getD k 0 = 0) := by
+      by_cases hSeq : st.lastSeq < rec.seq ∧ rec.seq < st.maxSeq
+      · have hTagFalse : ctEqBytes compTag rec.tag = false := by
+          cases hc : ctEqBytes compTag rec.tag
+          · rfl
+          · exact absurd ⟨hSeq.1, hSeq.2, hc⟩ hOk
+        have hOpenEq : channelOpenRecord st aad rec = (false, List.replicate rawPt.length 0, st) := by
+          unfold channelOpenRecord NobleChaCha20Poly1305E2E.aeadOpenWithWipe
+          have hCond : (st.phase == .channelOpen && decide (st.lastSeq < rec.seq) && decide (rec.seq < st.maxSeq)) = true := by
+            simp [hOpen, hSeq.1, hSeq.2]
+          rw [hCond]
+          simp only [↓reduceIte]
+          have hTagF : ctEqBytes (NobleChaCha20Poly1305E2E.aeadTag st.keys.kRx (deriveRecordNonce st.keys.ivRx rec.seq) aad rec.ct) rec.tag = false :=
+            hTagFalse
+          rw [hTagF]; rfl
+        rw [hOpenEq]
+        exact ⟨rfl, by rw [List.length_replicate, hRawLen], rfl, fun k _ => getD_replicate_zero_chan rawPt.length k⟩
+      · have hCondF : (decide (st.lastSeq < rec.seq) && decide (rec.seq < st.maxSeq)) = false := by
+          by_cases h1 : st.lastSeq < rec.seq
+          · have h2 : ¬ rec.seq < st.maxSeq := fun h => hSeq ⟨h1, h⟩
+            simp [h1, h2]
+          · simp [h1]
+        have hOpenEq : channelOpenRecord st aad rec = (false, List.replicate rec.ct.length 0, st) := by
+          unfold channelOpenRecord
+          simp only [hOpen, beq_self_eq_true, Bool.true_and]
+          rw [hCondF]; rfl
+        rw [hOpenEq]
+        exact ⟨rfl, by rw [List.length_replicate, hCtLen], rfl, fun k _ => getD_replicate_zero_chan rec.ct.length k⟩
+    have ⟨hRax, hWipe, hPres⟩ := hRej (fun hv => hOk (hValidIff.mp hv))
+    have hPresHdr := hPres hHdrOutDisj
+    refine ⟨steps, post, hexec, hsteps, hhalt, ?_, hOpenFalse.2.1, ?_, ?_, hframe, hstk⟩
+    · rw [hRax, hOpenFalse.1]; decide
+    · intro hT; rw [hOpenFalse.1] at hT; cases hT
+    · intro _
+      refine ⟨hRax, ?_, ?_⟩
+      · have hReadEq : readU64 post.mem init.rdi = readU64 init.mem0 init.rdi := by
+          have h0 : post.mem init.rdi = init.mem0 init.rdi := by
+            simpa [BitVec.add_zero] using hPresHdr 0 (by omega)
+          have h1 := hPresHdr 1 (by omega); have h2 := hPresHdr 2 (by omega)
+          have h3 := hPresHdr 3 (by omega); have h4 := hPresHdr 4 (by omega)
+          have h5 := hPresHdr 5 (by omega); have h6 := hPresHdr 6 (by omega)
+          have h7 := hPresHdr 7 (by omega)
+          simp only [readU64, h0, h1, h2, h3, h4, h5, h6, h7]
+        rw [hReadEq, hLastNat, hOpenFalse.2.2.1]
+      · intro k hk
+        rw [hWipe k hk, hOpenFalse.2.2.2 k hk]
 
 end NobleCnsa2ChannelE2E

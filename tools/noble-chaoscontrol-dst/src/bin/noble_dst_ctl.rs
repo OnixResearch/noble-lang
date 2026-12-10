@@ -15,13 +15,16 @@
 //!   or `denied` for Lattice's native `Condition` node.
 
 use std::collections::BTreeMap;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use noble_chaoscontrol_dst::cafs_disk::PlantedBug;
 use serde_json::{json, Value};
+
+static ATOMIC_JSON_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn blake3_file(path: &Path) -> Result<String, String> {
     let bytes =
@@ -30,19 +33,44 @@ fn blake3_file(path: &Path) -> Result<String, String> {
 }
 
 fn write_json_atomic(path: &Path, value: &Value) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("create dir `{}`: {e}", parent.display()))?;
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => {
+            fs::create_dir_all(p)
+                .map_err(|e| format!("create dir `{}`: {e}", p.display()))?;
+            p
         }
-    }
+        _ => Path::new("."),
+    };
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("invalid target path `{}` (missing file name)", path.display()))?;
     let bytes =
         serde_json::to_vec_pretty(value).map_err(|e| format!("serialize JSON: {e}"))?;
-    let mut file =
-        File::create(path).map_err(|e| format!("create `{}`: {e}", path.display()))?;
-    file.write_all(&bytes)
-        .and_then(|()| file.sync_all())
-        .map_err(|e| format!("write `{}`: {e}", path.display()))
+    let pid = std::process::id();
+    let seq = ATOMIC_JSON_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{pid}.{seq}"));
+
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .map_err(|e| format!("create temp file `{}`: {e}", tmp_path.display()))?;
+    if let Err(e) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("write temp file `{}`: {e}", tmp_path.display()));
+    }
+    drop(file);
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "atomic rename `{}` -> `{}`: {e}",
+            tmp_path.display(),
+            path.display()
+        ));
+    }
+    Ok(())
 }
 
 fn parse_flags(args: &[String]) -> Result<BTreeMap<String, String>, String> {
@@ -847,5 +875,59 @@ fn main() {
     if let Err(err) = res {
         eprintln!("noble-dst-ctl {subcmd} failed: {err}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unique_test_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock")
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "noble-dst-ctl-{tag}-{}-{nanos}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn write_json_atomic_writes_replaces_and_leaves_zero_tmp_files() {
+        let dir = unique_test_dir("atomic-json");
+        let target = dir.join("receipt.json");
+
+        let v1 = json!({ "version": 1, "passed": true });
+        write_json_atomic(&target, &v1).expect("initial atomic write");
+        let parsed1: Value =
+            serde_json::from_str(&fs::read_to_string(&target).expect("read v1")).expect("parse v1");
+        assert_eq!(parsed1, v1);
+
+        let v2 = json!({ "version": 2, "passed": true });
+        write_json_atomic(&target, &v2).expect("atomic overwrite");
+        let parsed2: Value =
+            serde_json::from_str(&fs::read_to_string(&target).expect("read v2")).expect("parse v2");
+        assert_eq!(parsed2, v2);
+
+        // Attempt atomic rename onto a directory -> must fail and clean up its temp file.
+        let dir_target = dir.join("is_a_dir");
+        fs::create_dir_all(&dir_target).expect("create blocking dir");
+        let err = write_json_atomic(&dir_target, &v2)
+            .expect_err("rename over non-empty/directory path must fail");
+        assert!(err.contains("atomic rename"), "unexpected error: {err}");
+
+        let leftover_tmps: Vec<_> = fs::read_dir(&dir)
+            .expect("read_dir")
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(
+            leftover_tmps.is_empty(),
+            "expected zero leftover .tmp.* files, found: {leftover_tmps:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -27,20 +27,25 @@
           `0 ≤ prodTail - consHead ≤ cap` holds invariantly; full ring (`prodTail - visHead = cap`)
           rejects push fail-closed; empty ring (`consHead = visTail`) rejects pop fail-closed;
           dequeued sequence equals exact prefix `enqueued.take deqCount` in strict FIFO order.
-      - Theorem 4 (`smp_tso_sequential_storeworld_lift`):
+      - Theorem 4 (`smp_tso_sequential_storeworld_lift` +
+          `tso_buffered_local_writes_equiv_and_safe_drain`):
           Compositionality with `X86_64StoreWorldSem` — once a slot transitions to `consumerOwned`,
           any concurrent sequence of Producer pushes/drains/local writes leaves the Consumer's
           owned slot + `consArena` byte-for-byte untouched, and any verified `X86_64StoreWorldSem`
           kernel executing on `consArena` + the `consumerOwned` slot preserves `SpscTsoInv` with
           exact sequential `(post.rax, post.mem)` semantics (and symmetrically for Producer on
-          `prodArena`).
+          `prodArena`), plus an explicit TSO-buffer-equivalence theorem proving buffered local
+          arena writes queued in `s.tso.sb` are invisible to the remote core and drain FIFO to the
+          exact same coherent `sharedMem` state.
       - Theorem 5 (`smp_tso_spsc_sw_pcc_sound` + `smp_tso_spsc_sw_pcc_sound_nonvacuous` +
-          store-order & fail-closed refinement theorems):
+          instruction-derived `ExecStoreWorldLogged` machine-code-to-TSO store-order bridges):
           Verbatim 1,002-byte x86-64 machine-byte proof for `smp_tso_spsc_handoff_exec`
           (`op=0` try_push, `op=1` try_pop, `-11` full/empty fail-closed, `-22` invalid op,
           31 slots, 256 B frame, 264 B static stack, 0 callees) over arbitrary `(stackMem0 : Mem)`
-          and universal `havoc`, proving exact store order (payload write strictly precedes tail
-          index publish; payload load strictly precedes head index publish).
+          and universal `havoc`, proving instruction-derived x86-64 store order (decoded
+          `48 89 04 0f` payload store strictly precedes tail publish; payload load strictly
+          precedes head publish), `sbLookupNewest = some v` store-buffer forwarding for `tsoRead`,
+          and direct machine-trace-to-`TsoStep` refinement.
 
   Verification Discipline:
     - Pure Lean 4.35, ZERO `sorry`, ZERO `admit`, ZERO `native_decide`, ZERO `bv_decide`.
@@ -644,6 +649,1508 @@ theorem smpSpsc_invalid_op_fail_closed
   dsimp only [smpSpscProg, spscDispatchEnv]
   exact ⟨rfl, rfl, rfl⟩
 
+/-! ### Machine-Instruction Store-Order Bridge (`ExecStoreWorldLogged` over `smpSpscChunks`)
+Connects the verbatim 1,002-byte x86-64 machine code (`smpSpscChunks.flatten`) decoded via
+`X86_64StoreWorldSem.decodeStoreWorldAt` and executed via `StepStoreWorldNonCall` directly to
+`execSwStoreTrace` (proving every executed `48 89 04 0f` `movq %rax, (%rdi,%rcx)` machine store
+occurs in the exact program order `(payload, then tail)` / `(out, then head)` with zero gap
+between machine execution and AST store trace). -/
+
+/-- Single-step x86-64 machine store event extracted directly from `decodeStoreWorldAt`:
+records `(st.rdi + st.rcx, st.rax)` iff the decoded machine instruction at `st.pc` is a
+64-bit RAM store (`storeMem .u64`, machine bytes `48 89 04 0f`), and `[]` otherwise. -/
+def stepMachineStoreEvents (code : List UInt8) (st : CallLinkState) :
+    List (BitVec 64 × BitVec 64) :=
+  match decodeStoreWorldAt code st.pc with
+  | some (.storeMem .u64, _) => [(st.rdi + st.rcx, st.rax)]
+  | _ => []
+
+/-- Instruction-derived x86-64 machine-execution trace relation (`ExecStoreWorldLogged`):
+executes verbatim `StepStoreWorldNonCall code` steps on raw machine bytes `code` and records
+every executed 64-bit RAM store `(addr, val)` in strict x86-64 program execution order. -/
+inductive ExecStoreWorldLogged (code : List UInt8) :
+    Nat → List (BitVec 64 × BitVec 64) → CallLinkState → CallLinkState → Prop where
+  | zero (st : CallLinkState) : ExecStoreWorldLogged code 0 [] st st
+  | step {n : Nat} {log : List (BitVec 64 × BitVec 64)} {s0 s1 s2 : CallLinkState}
+      (h1 : StepStoreWorldNonCall code s0 s1)
+      (h2 : ExecStoreWorldLogged code n log s1 s2) :
+      ExecStoreWorldLogged code (n + 1) (stepMachineStoreEvents code s0 ++ log) s0 s2
+
+theorem ExecStoreWorldLogged.trans {code : List UInt8} {n1 n2 : Nat}
+    {l1 l2 : List (BitVec 64 × BitVec 64)} {s0 s1 s2 : CallLinkState}
+    (h1 : ExecStoreWorldLogged code n1 l1 s0 s1)
+    (h2 : ExecStoreWorldLogged code n2 l2 s1 s2) :
+    ExecStoreWorldLogged code (n1 + n2) (l1 ++ l2) s0 s2 := by
+  induction h1 with
+  | zero _ => simpa using h2
+  | step hs _ ih =>
+    have htr := ih h2
+    rw [Nat.add_right_comm, List.append_assoc]
+    exact .step hs htr
+
+theorem ExecStoreWorldLogged.single {code : List UInt8} {s0 s1 : CallLinkState}
+    (h : StepStoreWorldNonCall code s0 s1) :
+    ExecStoreWorldLogged code 1 (stepMachineStoreEvents code s0) s0 s1 := by
+  simpa using ExecStoreWorldLogged.step h (.zero s1)
+
+theorem ExecStoreWorldLogged.toExecStoreWorldLinked {code : List UInt8}
+    (havoc : Nat → CallerSavedHavoc) {n : Nat} {log : List (BitVec 64 × BitVec 64)}
+    {s0 s1 : CallLinkState} (h : ExecStoreWorldLogged code n log s0 s1) :
+    ExecStoreWorldLinked code [] havoc n s0 s1 := by
+  induction h with
+  | zero st => exact .zero st
+  | step hs _ ih => exact .step (.callerInstr hs) ih
+
+theorem ExecStoreWorldLinked_nil_to_logged {code : List UInt8}
+    {havoc : Nat → CallerSavedHavoc} {n : Nat} {s0 s1 : CallLinkState}
+    (h : ExecStoreWorldLinked code [] havoc n s0 s1) :
+    ∃ log, ExecStoreWorldLogged code n log s0 s1 := by
+  induction h with
+  | zero st => exact ⟨[], .zero st⟩
+  | step h1 _ ih =>
+    cases h1 with
+    | callerInstr hs =>
+      rcases ih with ⟨log, hlog⟩
+      exact ⟨stepMachineStoreEvents code _ ++ log, .step hs hlog⟩
+    | concreteCall _ _ _ hmem => cases hmem
+
+private theorem stepStoreWorldNonCall_halted_false {code : List UInt8} {s0 s1 : CallLinkState}
+    (h : StepStoreWorldNonCall code s0 s1) : s0.halted = false := by
+  cases h <;> assumption
+
+private theorem stepStoreWorldNonCall_det {code : List UInt8} {s0 s1 s2 : CallLinkState}
+    (h1 : StepStoreWorldNonCall code s0 s1) (h2 : StepStoreWorldNonCall code s0 s2) :
+    s1 = s2 := by
+  cases h1 <;> cases h2 <;> simp_all <;> omega
+
+theorem execStoreWorldLogged_unique_halted {code : List UInt8}
+    {n1 n2 : Nat} {l1 l2 : List (BitVec 64 × BitVec 64)} {s0 p1 p2 : CallLinkState}
+    (h1 : ExecStoreWorldLogged code n1 l1 s0 p1) (hh1 : p1.halted = true)
+    (h2 : ExecStoreWorldLogged code n2 l2 s0 p2) (hh2 : p2.halted = true) :
+    n1 = n2 ∧ l1 = l2 ∧ p1 = p2 := by
+  induction h1 generalizing n2 l2 with
+  | zero st =>
+    cases h2 with
+    | zero _ => exact ⟨rfl, rfl, rfl⟩
+    | step hs _ =>
+      have hf := stepStoreWorldNonCall_halted_false hs
+      rw [hh1] at hf; cases hf
+  | step hs1 _ ih =>
+    cases h2 with
+    | zero _ =>
+      have hf := stepStoreWorldNonCall_halted_false hs1
+      rw [hh2] at hf; cases hf
+    | step hs2 hrest2 =>
+      have hEq := stepStoreWorldNonCall_det hs1 hs2
+      subst hEq
+      rcases ih hh1 hrest2 with ⟨rfl, rfl, rfl⟩
+      exact ⟨rfl, rfl, rfl⟩
+
+/-- Predicate identifying the callee-free, loop-free u64 RAM `StoreWorldStmt` fragment
+used by `smp_tso_spsc_handoff_exec`. -/
+private def swStmtSimpleLogged : StoreWorldStmt → Bool
+  | .nop => true
+  | .setConst _ _ => true
+  | .copy _ _ => true
+  | .binOp .add _ _ _ | .binOp .sub _ _ _ | .binOp .band _ _ _
+  | .binOp .shl _ _ _ | .binOp .eq _ _ _ | .binOp .ult _ _ _ => true
+  | .load .ram .u64 _ _ _ => true
+  | .store .ram .u64 _ _ _ => true
+  | .ifNz _ t e => swStmtSimpleLogged t && swStmtSimpleLogged e
+  | .pair s1 s2 => swStmtSimpleLogged s1 && swStmtSimpleLogged s2
+  | _ => false
+
+private theorem smpSpsc_simple_logged : swStmtSimpleLogged smpSpscProg.body = true := rfl
+
+private theorem smpSpsc_validate_prog :
+    validateStoreWorldProg smpSpscProg [] smpSpscChunks = true := rfl
+
+private structure LocalCursor (code : List UInt8) (cur : List UInt8)
+    (rest : List (List UInt8)) (pc : Nat) : Prop where
+  hdrop : code.drop pc = cur ++ rest.flatten
+  hle   : pc ≤ code.length
+
+private theorem local_popFromRest_sound (rest : List (List UInt8)) (b : UInt8)
+    (bs : List UInt8) (rs : List (List UInt8))
+    (h : popFromRest rest = .some b bs rs) :
+    rest.flatten = b :: (bs ++ rs.flatten) := by
+  induction rest with
+  | nil => simp [popFromRest] at h
+  | cons c r ih =>
+    cases c with
+    | nil => simpa [popFromRest] using ih h
+    | cons x xs =>
+      simp only [popFromRest, PopRes.some.injEq] at h
+      rcases h with ⟨rfl, rfl, rfl⟩
+      simp
+
+private theorem local_consumeBytes_sound (expected : List UInt8) :
+    ∀ (cur cur' : List UInt8) (rest rest' : List (List UInt8)),
+      consumeBytes expected cur rest = .ok cur' rest' →
+      cur ++ rest.flatten = expected ++ (cur' ++ rest'.flatten) := by
+  induction expected with
+  | nil =>
+    intro cur cur' rest rest' h
+    simp only [consumeBytes, ScanRes.ok.injEq] at h
+    rcases h with ⟨rfl, rfl⟩; rfl
+  | cons e es ih =>
+    intro cur cur' rest rest' h
+    cases cur with
+    | cons b bs =>
+      simp only [consumeBytes] at h
+      cases heq : (b == e) with
+      | false => rw [heq] at h; cases h
+      | true =>
+        rw [heq] at h; have hbe : b = e := eq_of_beq heq; subst hbe
+        simpa [List.cons_append] using ih bs cur' rest rest' h
+    | nil =>
+      simp only [consumeBytes] at h
+      cases hp : popFromRest rest with
+      | none => rw [hp] at h; cases h
+      | some b bs rs =>
+        rw [hp] at h; dsimp only at h
+        cases heq : (b == e) with
+        | false => rw [heq] at h; cases h
+        | true =>
+          rw [heq] at h; have hbe : b = e := eq_of_beq heq; subst hbe
+          have hflat := local_popFromRest_sound rest b bs rs hp
+          simpa [hflat, List.cons_append] using ih bs cur' rs rest' h
+
+private theorem local_consumeBytesAt_sound {code : List UInt8}
+    {expected cur cur' : List UInt8} {rest rest' : List (List UInt8)} {pc pc' : Nat}
+    (hm : LocalCursor code cur rest pc)
+    (h : consumeBytesAt expected cur rest pc = .ok cur' rest' pc') :
+    hasBytesAt code pc expected ∧
+    LocalCursor code cur' rest' pc' ∧
+    pc' = pc + expected.length ∧
+    pc' < 2 ^ 31 := by
+  unfold consumeBytesAt at h
+  cases hc : consumeBytes expected cur rest with
+  | err => rw [hc] at h; cases h
+  | ok c1 r1 =>
+    rw [hc] at h; dsimp only at h
+    split at h
+    · rename_i hlt
+      injection h with hc1 hr1 hpc
+      subst hc1; subst hr1
+      have hflat := local_consumeBytes_sound expected cur c1 rest r1 hc
+      have hdrop_eq : code.drop pc = expected ++ (c1 ++ r1.flatten) := by rw [hm.hdrop, hflat]
+      have hdrop' : code.drop (pc + expected.length) = c1 ++ r1.flatten := by
+        have hd := congrArg (List.drop expected.length) hdrop_eq
+        rw [List.drop_drop, List.drop_left] at hd; exact hd
+      have hle' : pc + expected.length ≤ code.length := by
+        have hlen := congrArg List.length hdrop_eq
+        simp only [List.length_drop, List.length_append] at hlen
+        have := hm.hle; omega
+      refine ⟨?_, ⟨by rw [← hpc]; exact hdrop', by omega⟩, hpc.symm, by omega⟩
+      unfold hasBytesAt; rw [hdrop_eq, hdrop']
+    · cases h
+
+private theorem decode_loadSlot {code : List UInt8} {pc s : Nat} {r : SlotReg}
+    (hs : 8 * s < 2 ^ 32) (hb : hasBytesAt code pc (loadSlotBytes r s)) :
+    decodeStoreWorldAt code pc = some (.base (.loadSlot r (8 * s)), 8) := by
+  unfold hasBytesAt at hb
+  have hle := leBytesToU32_u32le (8 * s) hs
+  have hnat : (leBytesToU32
+      (UInt8.ofNat (8 * s % 256))
+      (UInt8.ofNat (8 * s / 256 % 256))
+      (UInt8.ofNat (8 * s / 65536 % 256))
+      (UInt8.ofNat (8 * s / 16777216 % 256))).toNat = 8 * s := by
+    rw [hle]; simp [BitVec.toNat_ofNat, Nat.mod_eq_of_lt hs]
+  cases r <;>
+    simp only [decodeStoreWorldAt, hb, loadSlotBytes, u32le, List.cons_append, List.nil_append,
+               decodeStoreWorldBytes] <;>
+    exact congrArg (fun n => some (StoreWorldInstr.base (CallLinkInstr.loadSlot _ n), 8)) hnat
+
+private theorem decode_storeSlot {code : List UInt8} {pc s : Nat} {r : SlotReg}
+    (hs : 8 * s < 2 ^ 32) (hb : hasBytesAt code pc (storeSlotBytes r s)) :
+    decodeStoreWorldAt code pc = some (.base (.storeSlot r (8 * s)), 8) := by
+  unfold hasBytesAt at hb
+  have hle := leBytesToU32_u32le (8 * s) hs
+  have hnat : (leBytesToU32
+      (UInt8.ofNat (8 * s % 256))
+      (UInt8.ofNat (8 * s / 256 % 256))
+      (UInt8.ofNat (8 * s / 65536 % 256))
+      (UInt8.ofNat (8 * s / 16777216 % 256))).toNat = 8 * s := by
+    rw [hle]; simp [BitVec.toNat_ofNat, Nat.mod_eq_of_lt hs]
+  cases r <;>
+    simp only [decodeStoreWorldAt, hb, storeSlotBytes, u32le, List.cons_append, List.nil_append,
+               decodeStoreWorldBytes] <;>
+    exact congrArg (fun n => some (StoreWorldInstr.base (CallLinkInstr.storeSlot _ n), 8)) hnat
+
+private theorem decode_movabs {code : List UInt8} {pc : Nat} {imm : BitVec 64}
+    (hb : hasBytesAt code pc ([0x48, 0xb8] ++ u64le imm)) :
+    decodeStoreWorldAt code pc = some (.base (.movabsRax imm), 10) := by
+  unfold hasBytesAt at hb
+  simp only [decodeStoreWorldAt, hb, u64le, List.cons_append, List.nil_append, decodeStoreWorldBytes]
+  exact congrArg (fun v => some (StoreWorldInstr.base (CallLinkInstr.movabsRax v), 10))
+    (leBytesToU64_u64le imm)
+
+private theorem decode_pushRbx {code : List UInt8} {pc : Nat} (hb : hasBytesAt code pc [0x53]) :
+    decodeStoreWorldAt code pc = some (.base .pushRbx, 1) := by
+  unfold hasBytesAt at hb; simp [decodeStoreWorldAt, hb, decodeStoreWorldBytes]
+
+private theorem decode_popRbx {code : List UInt8} {pc : Nat} (hb : hasBytesAt code pc [0x5b]) :
+    decodeStoreWorldAt code pc = some (.base .popRbx, 1) := by
+  unfold hasBytesAt at hb; simp [decodeStoreWorldAt, hb, decodeStoreWorldBytes]
+
+private theorem decode_ret {code : List UInt8} {pc : Nat} (hb : hasBytesAt code pc [0xc3]) :
+    decodeStoreWorldAt code pc = some (.base .ret, 1) := by
+  unfold hasBytesAt at hb; simp [decodeStoreWorldAt, hb, decodeStoreWorldBytes]
+
+private theorem decode_subRsp {code : List UInt8} {pc fb : Nat} (hfb : fb < 2 ^ 32)
+    (hb : hasBytesAt code pc ([0x48, 0x81, 0xec] ++ u32le fb)) :
+    decodeStoreWorldAt code pc = some (.base (.subRspImm32 fb), 7) := by
+  unfold hasBytesAt at hb
+  have hle := leBytesToU32_u32le fb hfb
+  have hnat : (leBytesToU32
+      (UInt8.ofNat (fb % 256))
+      (UInt8.ofNat (fb / 256 % 256))
+      (UInt8.ofNat (fb / 65536 % 256))
+      (UInt8.ofNat (fb / 16777216 % 256))).toNat = fb := by
+    rw [hle]; simp [BitVec.toNat_ofNat, Nat.mod_eq_of_lt hfb]
+  simp only [decodeStoreWorldAt, hb, u32le, List.cons_append, List.nil_append, decodeStoreWorldBytes]
+  exact congrArg (fun n => some (StoreWorldInstr.base (CallLinkInstr.subRspImm32 n), 7)) hnat
+
+private theorem decode_addRsp {code : List UInt8} {pc fb : Nat} (hfb : fb < 2 ^ 32)
+    (hb : hasBytesAt code pc ([0x48, 0x81, 0xc4] ++ u32le fb)) :
+    decodeStoreWorldAt code pc = some (.base (.addRspImm32 fb), 7) := by
+  unfold hasBytesAt at hb
+  have hle := leBytesToU32_u32le fb hfb
+  have hnat : (leBytesToU32
+      (UInt8.ofNat (fb % 256))
+      (UInt8.ofNat (fb / 256 % 256))
+      (UInt8.ofNat (fb / 65536 % 256))
+      (UInt8.ofNat (fb / 16777216 % 256))).toNat = fb := by
+    rw [hle]; simp [BitVec.toNat_ofNat, Nat.mod_eq_of_lt hfb]
+  simp only [decodeStoreWorldAt, hb, u32le, List.cons_append, List.nil_append, decodeStoreWorldBytes]
+  exact congrArg (fun n => some (StoreWorldInstr.base (CallLinkInstr.addRspImm32 n), 7)) hnat
+
+private theorem decode_jeRel32 {code : List UInt8} {pc : Nat} {disp : Int}
+    (hlo : -(2 ^ 31 : Int) ≤ disp) (hhi : disp < 2 ^ 31)
+    (hb : hasBytesAt code pc ([0x0f, 0x84] ++ i32le disp)) :
+    ∃ d : BitVec 32, decodeStoreWorldAt code pc = some (.base (.jeRel32 d), 6) ∧ d.toInt = disp := by
+  unfold hasBytesAt at hb
+  let n := (BitVec.ofInt 32 disp).toNat
+  let d := leBytesToU32
+    (UInt8.ofNat (n % 256))
+    (UInt8.ofNat (n / 256 % 256))
+    (UInt8.ofNat (n / 65536 % 256))
+    (UInt8.ofNat (n / 16777216 % 256))
+  refine ⟨d, ?_, ?_⟩
+  · rw [decodeStoreWorldAt, hb]; rfl
+  · exact leBytesToU32_i32le_toInt disp hlo hhi
+
+private theorem decode_jmpRel32 {code : List UInt8} {pc : Nat} {disp : Int}
+    (hlo : -(2 ^ 31 : Int) ≤ disp) (hhi : disp < 2 ^ 31)
+    (hb : hasBytesAt code pc ([0xe9] ++ i32le disp)) :
+    ∃ d : BitVec 32, decodeStoreWorldAt code pc = some (.base (.jmpRel32 d), 5) ∧ d.toInt = disp := by
+  unfold hasBytesAt at hb
+  let n := (BitVec.ofInt 32 disp).toNat
+  let d := leBytesToU32
+    (UInt8.ofNat (n % 256))
+    (UInt8.ofNat (n / 256 % 256))
+    (UInt8.ofNat (n / 65536 % 256))
+    (UInt8.ofNat (n / 16777216 % 256))
+  refine ⟨d, ?_, ?_⟩
+  · rw [decodeStoreWorldAt, hb]; rfl
+  · exact leBytesToU32_i32le_toInt disp hlo hhi
+
+private theorem readU64_writeU64_slot_ne (m : Mem) (rsp : BitVec 64) (s1 s2 : Nat)
+    (hs1 : 8 * s1 < 2 ^ 31) (hs2 : 8 * s2 < 2 ^ 31) (hNe : s1 ≠ s2) (v : BitVec 64) :
+    readU64 (writeU64 m (rsp + BitVec.ofNat 64 (8 * s1)) v) (rsp + BitVec.ofNat 64 (8 * s2)) =
+    readU64 m (rsp + BitVec.ofNat 64 (8 * s2)) := by
+  have hCond : writeU64Cond true m (rsp + BitVec.ofNat 64 (8 * s1)) v =
+      writeU64 m (rsp + BitVec.ofNat 64 (8 * s1)) v := by
+    funext a
+    simp only [writeU64Cond, writeU64, writeU8BvCond, writeU8Bv, writeU8Cond, writeU8, Bool.true_and]
+  rw [← hCond]
+  apply readU64_writeU64Cond_disjoint
+  have hSep : 8 * s1 + 8 ≤ 8 * s2 ∨ 8 * s2 + 8 ≤ 8 * s1 := by omega
+  have hd1 : ((rsp + BitVec.ofNat 64 (8 * s2)) - (rsp + BitVec.ofNat 64 (8 * s1))).toNat =
+      (8 * s2 + 2 ^ 64 - 8 * s1) % 2 ^ 64 := by
+    simp only [BitVec.toNat_sub, BitVec.toNat_add, BitVec.toNat_ofNat]
+    have hb := rsp.isLt; omega
+  have hd2 : ((rsp + BitVec.ofNat 64 (8 * s1)) - (rsp + BitVec.ofNat 64 (8 * s2))).toNat =
+      (8 * s1 + 2 ^ 64 - 8 * s2) % 2 ^ 64 := by
+    simp only [BitVec.toNat_sub, BitVec.toNat_add, BitVec.toNat_ofNat]
+    have hb := rsp.isLt; omega
+  simp only [Bool.and_eq_true, BitVec.ule, decide_eq_true_eq, hd1, hd2, BitVec.toNat_ofNat]
+  omega
+
+private structure SlotFrameInv (st : CallLinkState) (numSlots frameBytes : Nat)
+    (defInit : List Nat) (env : SlotEnv) (w : World) : Prop where
+  hHalted : st.halted = false
+  hAlloc  : st.stackAlloc = frameBytes
+  hMem    : st.mem = w.mem
+  hSlots  : ∀ s, s ∈ defInit → s < numSlots →
+              readU64 st.stackMem (st.rsp + BitVec.ofNat 64 (8 * s)) = env s
+
+private theorem slotFrame_storeSlot (code : List UInt8) (st : CallLinkState)
+    (numSlots frameBytes dst : Nat) (r : SlotReg) (defInit : List Nat) (env : SlotEnv) (w : World)
+    (hInv : SlotFrameInv st numSlots frameBytes defInit env w)
+    (hFb : 8 * numSlots ≤ frameBytes) (hFbLim : frameBytes < 2 ^ 31)
+    (hDst : dst < numSlots)
+    (hb : hasBytesAt code st.pc (storeSlotBytes r dst)) :
+    let st' : CallLinkState :=
+      { st with
+        stackMem := writeU64 st.stackMem (st.rsp + BitVec.ofNat 64 (8 * dst)) (getSlotReg st r),
+        pc := st.pc + 8 }
+    ExecStoreWorldLogged code 1 [] st st' ∧
+    SlotFrameInv st' numSlots frameBytes (addUniqueNat dst defInit)
+      (updateSlot env dst (getSlotReg st r)) w := by
+  have hDec := decode_storeSlot (r := r) (by omega) hb
+  have hEv : stepMachineStoreEvents code st = [] := by
+    unfold stepMachineStoreEvents; rw [hDec]
+  have hStep : StepStoreWorldNonCall code st
+      { st with
+        stackMem := writeU64 st.stackMem (st.rsp + BitVec.ofNat 64 (8 * dst)) (getSlotReg st r),
+        pc := st.pc + 8 } :=
+    StepStoreWorldNonCall.storeSlot hInv.hHalted hDec (by rw [hInv.hAlloc]; omega)
+  refine ⟨by rw [← hEv]; exact ExecStoreWorldLogged.single hStep, ?_⟩
+  refine ⟨hInv.hHalted, hInv.hAlloc, hInv.hMem, fun s hs hlt => ?_⟩
+  by_cases hEq : s = dst
+  · subst hEq
+    simp only [updateSlot, beq_self_eq_true, ↓reduceIte]
+    exact NobleMemSem.readU64_writeU64_same _ _ _
+  · have hsOld : s ∈ defInit := by
+      have hm := (mem_addUniqueNat (s := dst) (x := s) (l := defInit)).mp hs
+      rcases hm with rfl | hOld
+      · exact absurd rfl hEq
+      · exact hOld
+    simp only [updateSlot, beq_false_of_ne hEq, Bool.false_eq_true, ↓reduceIte]
+    rw [readU64_writeU64_slot_ne _ _ dst s (by omega) (by omega) (Ne.symm hEq)]
+    exact hInv.hSlots s hsOld hlt
+
+private theorem slotFrame_loadSlot (code : List UInt8) (st : CallLinkState)
+    (numSlots frameBytes src : Nat) (r : SlotReg) (defInit : List Nat) (env : SlotEnv) (w : World)
+    (hInv : SlotFrameInv st numSlots frameBytes defInit env w)
+    (hFb : 8 * numSlots ≤ frameBytes) (hFbLim : frameBytes < 2 ^ 31)
+    (hSrc : src < numSlots) (hSrcDef : src ∈ defInit)
+    (hb : hasBytesAt code st.pc (loadSlotBytes r src)) :
+    let st' : CallLinkState := { setSlotReg st r (env src) with pc := st.pc + 8 }
+    ExecStoreWorldLogged code 1 [] st st' ∧
+    SlotFrameInv st' numSlots frameBytes defInit env w := by
+  have hDec := decode_loadSlot (r := r) (by omega) hb
+  have hEv : stepMachineStoreEvents code st = [] := by
+    unfold stepMachineStoreEvents; rw [hDec]
+  have hRead : readU64 st.stackMem (st.rsp + BitVec.ofNat 64 (8 * src)) = env src :=
+    hInv.hSlots src hSrcDef hSrc
+  have hStep : StepStoreWorldNonCall code st { setSlotReg st r (env src) with pc := st.pc + 8 } := by
+    rw [← hRead]
+    exact StepStoreWorldNonCall.loadSlot hInv.hHalted hDec (by rw [hInv.hAlloc]; omega)
+  refine ⟨by rw [← hEv]; exact ExecStoreWorldLogged.single hStep, ?_⟩
+  cases r <;> exact ⟨hInv.hHalted, hInv.hAlloc, hInv.hMem, hInv.hSlots⟩
+
+private theorem exec_binOp_core_logged (code : List UInt8) (st : CallLinkState)
+    (op : ScalarBinOp)
+    (hOp : op = .add ∨ op = .sub ∨ op = .band ∨ op = .shl ∨ op = .eq ∨ op = .ult)
+    (hRun : st.halted = false)
+    (hb : hasBytesAt code st.pc (binOpCoreBytes op)) :
+    ∃ n st',
+      ExecStoreWorldLogged code n [] st st' ∧
+      st'.pc = st.pc + (binOpCoreBytes op).length ∧
+      st'.rax = evalScalarBinOp op st.rax st.rcx ∧
+      st'.halted = false ∧
+      st'.rsp = st.rsp ∧
+      st'.stackMem = st.stackMem ∧
+      st'.stackAlloc = st.stackAlloc ∧
+      st'.stackDepth = st.stackDepth ∧
+      st'.stackLimit = st.stackLimit ∧
+      st'.savedRbx = st.savedRbx ∧
+      st'.mem = st.mem ∧
+      st'.readable = st.readable ∧
+      st'.writable = st.writable := by
+  have hMask : ∀ (x : BitVec 64) (b : Bool),
+      ((x &&& 0xFFFFFFFFFFFFFF00#64) ||| (if b then 1#64 else 0#64)) &&& 0xFF#64 =
+      if b then 1#64 else 0#64 := by
+    intro x b
+    cases b <;> apply BitVec.eq_of_getLsbD_eq <;> intro i hi <;>
+      (simp only [BitVec.getLsbD_and, BitVec.getLsbD_or];
+       by_cases h8 : i < 8
+       · have hcases : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3 ∨
+             i = 4 ∨ i = 5 ∨ i = 6 ∨ i = 7 := by omega
+         rcases hcases with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> simp
+       · have hff : (0xFF#64 : BitVec 64).getLsbD i = false := by
+           simp only [BitVec.getLsbD, Nat.testBit, Nat.shiftRight_eq_div_pow]
+           rw [Nat.div_eq_of_lt (Nat.lt_of_lt_of_le (show (0xFF#64 : BitVec 64).toNat < 2 ^ 8 by decide)
+             (Nat.pow_le_pow_right (by decide) (by omega : 8 ≤ i)))]; rfl
+         have h01 : (1#64 : BitVec 64).getLsbD i = false := by
+           simp only [BitVec.getLsbD, Nat.testBit, Nat.shiftRight_eq_div_pow]
+           rw [Nat.div_eq_of_lt (Nat.lt_of_lt_of_le (show (1#64 : BitVec 64).toNat < 2 ^ 8 by decide)
+             (Nat.pow_le_pow_right (by decide) (by omega : 8 ≤ i)))]; rfl
+         simp [hff, h01])
+  rcases hOp with rfl | rfl | rfl | rfl | rfl | rfl
+  · -- .add
+    unfold hasBytesAt at hb
+    have hDec : decodeStoreWorldAt code st.pc = some (.base .addRaxRcx, 3) := by
+      rw [decodeStoreWorldAt, hb]; rfl
+    have hEv : stepMachineStoreEvents code st = [] := by unfold stepMachineStoreEvents; rw [hDec]
+    exact ⟨1, { st with rax := st.rax + st.rcx, pc := st.pc + 3 },
+      by rw [← hEv]; exact .single (.addRaxRcx hRun hDec), rfl, rfl,
+      hRun, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  · -- .sub
+    unfold hasBytesAt at hb
+    have hDec : decodeStoreWorldAt code st.pc = some (.base .subRaxRcx, 3) := by
+      rw [decodeStoreWorldAt, hb]; rfl
+    have hEv : stepMachineStoreEvents code st = [] := by unfold stepMachineStoreEvents; rw [hDec]
+    exact ⟨1, { st with rax := st.rax - st.rcx, pc := st.pc + 3 },
+      by rw [← hEv]; exact .single (.subRaxRcx hRun hDec), rfl, rfl,
+      hRun, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  · -- .band
+    unfold hasBytesAt at hb
+    have hDec : decodeStoreWorldAt code st.pc = some (.base .andRaxRcx, 3) := by
+      rw [decodeStoreWorldAt, hb]; rfl
+    have hEv : stepMachineStoreEvents code st = [] := by unfold stepMachineStoreEvents; rw [hDec]
+    exact ⟨1, { st with rax := st.rax &&& st.rcx, pc := st.pc + 3 },
+      by rw [← hEv]; exact .single (.andRaxRcx hRun hDec), rfl, rfl,
+      hRun, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  · -- .shl
+    unfold hasBytesAt at hb
+    have hDec : decodeStoreWorldAt code st.pc = some (.base .shlRaxCl, 3) := by
+      rw [decodeStoreWorldAt, hb]; rfl
+    have hEv : stepMachineStoreEvents code st = [] := by unfold stepMachineStoreEvents; rw [hDec]
+    exact ⟨1, { st with rax := st.rax <<< (st.rcx.toNat % 64), pc := st.pc + 3 },
+      by rw [← hEv]; exact .single (.shlRaxCl hRun hDec), rfl, rfl,
+      hRun, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  · -- .eq: cmp rax, rcx (3) ; sete al (3) ; movzx rax, al (4)
+    have hSplit : binOpCoreBytes .eq = [0x48, 0x39, 0xc8] ++ ([0x0f, 0x94, 0xc0] ++ [0x48, 0x0f, 0xb6, 0xc0]) := rfl
+    rw [hSplit] at hb
+    have ⟨hb1, hb23⟩ := hasBytesAt_append.mp hb
+    have ⟨hb2, hb3⟩ := hasBytesAt_append.mp hb23
+    dsimp only [List.length] at hb2 hb3
+    have hDec1 : decodeStoreWorldAt code st.pc = some (.base .cmpRaxRcx, 3) := by
+      unfold hasBytesAt at hb1; rw [decodeStoreWorldAt, hb1]; rfl
+    have hDec2 : decodeStoreWorldAt code (st.pc + 3) = some (.base .seteAl, 3) := by
+      unfold hasBytesAt at hb2; rw [decodeStoreWorldAt, hb2]; rfl
+    have hDec3 : decodeStoreWorldAt code (st.pc + 3 + 3) = some (.base .movzxRaxAl, 4) := by
+      unfold hasBytesAt at hb3; rw [decodeStoreWorldAt, hb3]; rfl
+    let st1 : CallLinkState := { st with flags := cmpFlags64 st.rax st.rcx, pc := st.pc + 3 }
+    let st2 : CallLinkState :=
+      { st1 with rax := (st1.rax &&& 0xFFFFFFFFFFFFFF00#64) ||| (if st1.flags.zf then 1#64 else 0#64),
+                 pc := st1.pc + 3 }
+    let st3 : CallLinkState := { st2 with rax := st2.rax &&& 0xFF#64, pc := st2.pc + 4 }
+    have hs1 : StepStoreWorldNonCall code st st1 := .cmpRaxRcx hRun hDec1
+    have hs2 : StepStoreWorldNonCall code st1 st2 := .seteAl (st := st1) hRun hDec2
+    have hs3 : StepStoreWorldNonCall code st2 st3 := .movzxRaxAl (st := st2) hRun hDec3
+    have hEv1 : stepMachineStoreEvents code st = [] := by unfold stepMachineStoreEvents; rw [hDec1]
+    have hEv2 : stepMachineStoreEvents code st1 = [] := by unfold stepMachineStoreEvents; dsimp only [st1]; rw [hDec2]
+    have hEv3 : stepMachineStoreEvents code st2 = [] := by unfold stepMachineStoreEvents; dsimp only [st2, st1]; rw [hDec3]
+    have hRun3 : ExecStoreWorldLogged code 3 [] st st3 := by
+      have h1 := ExecStoreWorldLogged.single hs1; rw [hEv1] at h1
+      have h2 := ExecStoreWorldLogged.single hs2; rw [hEv2] at h2
+      have h3 := ExecStoreWorldLogged.single hs3; rw [hEv3] at h3
+      simpa using h1.trans (h2.trans h3)
+    have hZf : (st.rax - st.rcx == 0#64) = (st.rax == st.rcx) := by
+      by_cases hEq : st.rax = st.rcx
+      · rw [hEq]; simp
+      · have hNe : st.rax - st.rcx ≠ 0#64 := by
+          intro hSub
+          apply hEq
+          apply BitVec.eq_of_toNat_eq
+          have h0 := congrArg BitVec.toNat hSub
+          simp only [BitVec.toNat_sub, BitVec.toNat_ofNat] at h0
+          have := st.rax.isLt; have := st.rcx.isLt; omega
+        simp [beq_false_of_ne hEq, beq_false_of_ne hNe]
+    refine ⟨3, st3, hRun3, by dsimp only [st3, st2, st1, binOpCoreBytes, List.length], ?_,
+      hRun, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+    have hM := hMask st.rax (st.rax - st.rcx == 0#64)
+    have hEqRes : (if (st.rax - st.rcx == 0#64) = true then 1#64 else 0#64) =
+        (if (st.rax == st.rcx) = true then 1#64 else 0#64) := by rw [hZf]
+    exact hM.trans hEqRes
+  · -- .ult: cmp rax, rcx (3) ; setb al (3) ; movzx rax, al (4)
+    have hSplit : binOpCoreBytes .ult = [0x48, 0x39, 0xc8] ++ ([0x0f, 0x92, 0xc0] ++ [0x48, 0x0f, 0xb6, 0xc0]) := rfl
+    rw [hSplit] at hb
+    have ⟨hb1, hb23⟩ := hasBytesAt_append.mp hb
+    have ⟨hb2, hb3⟩ := hasBytesAt_append.mp hb23
+    dsimp only [List.length] at hb2 hb3
+    have hDec1 : decodeStoreWorldAt code st.pc = some (.base .cmpRaxRcx, 3) := by
+      unfold hasBytesAt at hb1; rw [decodeStoreWorldAt, hb1]; rfl
+    have hDec2 : decodeStoreWorldAt code (st.pc + 3) = some (.base .setbAl, 3) := by
+      unfold hasBytesAt at hb2; rw [decodeStoreWorldAt, hb2]; rfl
+    have hDec3 : decodeStoreWorldAt code (st.pc + 3 + 3) = some (.base .movzxRaxAl, 4) := by
+      unfold hasBytesAt at hb3; rw [decodeStoreWorldAt, hb3]; rfl
+    let st1 : CallLinkState := { st with flags := cmpFlags64 st.rax st.rcx, pc := st.pc + 3 }
+    let st2 : CallLinkState :=
+      { st1 with rax := (st1.rax &&& 0xFFFFFFFFFFFFFF00#64) ||| (if st1.flags.cf then 1#64 else 0#64),
+                 pc := st1.pc + 3 }
+    let st3 : CallLinkState := { st2 with rax := st2.rax &&& 0xFF#64, pc := st2.pc + 4 }
+    have hs1 : StepStoreWorldNonCall code st st1 := .cmpRaxRcx hRun hDec1
+    have hs2 : StepStoreWorldNonCall code st1 st2 := .setbAl (st := st1) hRun hDec2
+    have hs3 : StepStoreWorldNonCall code st2 st3 := .movzxRaxAl (st := st2) hRun hDec3
+    have hEv1 : stepMachineStoreEvents code st = [] := by unfold stepMachineStoreEvents; rw [hDec1]
+    have hEv2 : stepMachineStoreEvents code st1 = [] := by unfold stepMachineStoreEvents; dsimp only [st1]; rw [hDec2]
+    have hEv3 : stepMachineStoreEvents code st2 = [] := by unfold stepMachineStoreEvents; dsimp only [st2, st1]; rw [hDec3]
+    have hRun3 : ExecStoreWorldLogged code 3 [] st st3 := by
+      have h1 := ExecStoreWorldLogged.single hs1; rw [hEv1] at h1
+      have h2 := ExecStoreWorldLogged.single hs2; rw [hEv2] at h2
+      have h3 := ExecStoreWorldLogged.single hs3; rw [hEv3] at h3
+      simpa using h1.trans (h2.trans h3)
+    refine ⟨3, st3, hRun3, by dsimp only [st3, st2, st1, binOpCoreBytes, List.length], ?_,
+      hRun, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+    exact hMask st.rax (st.rax.ult st.rcx)
+
+private theorem validateStoreWorldStmt_localCursor
+    (code : List UInt8) (numSlots : Nat) (s : StoreWorldStmt) :
+    ∀ c1 c2 r1 r2 p1 p2,
+      LocalCursor code c1 r1 p1 →
+      validateStoreWorldStmt numSlots [] s c1 r1 p1 = .ok c2 r2 p2 →
+      LocalCursor code c2 r2 p2 := by
+  induction s with
+  | nop =>
+    intro c1 c2 r1 r2 p1 p2 hc hv
+    simp only [validateStoreWorldStmt, ScanResPc.ok.injEq] at hv
+    rcases hv with ⟨rfl, rfl, rfl⟩; exact hc
+  | setConst _ _ =>
+    intro c1 c2 r1 r2 p1 p2 hc hv; simp only [validateStoreWorldStmt] at hv
+    split at hv; exact (local_consumeBytesAt_sound hc hv).2.1; cases hv
+  | copy _ _ =>
+    intro c1 c2 r1 r2 p1 p2 hc hv; simp only [validateStoreWorldStmt] at hv
+    split at hv; exact (local_consumeBytesAt_sound hc hv).2.1; cases hv
+  | binOp _ _ _ _ =>
+    intro c1 c2 r1 r2 p1 p2 hc hv; simp only [validateStoreWorldStmt] at hv
+    split at hv; exact (local_consumeBytesAt_sound hc hv).2.1; cases hv
+  | load _ _ _ _ _ =>
+    intro c1 c2 r1 r2 p1 p2 hc hv; simp only [validateStoreWorldStmt] at hv
+    split at hv; exact (local_consumeBytesAt_sound hc hv).2.1; cases hv
+  | loadBE _ _ _ _ _ =>
+    intro c1 c2 r1 r2 p1 p2 hc hv; simp only [validateStoreWorldStmt] at hv
+    split at hv; exact (local_consumeBytesAt_sound hc hv).2.1; cases hv
+  | store _ _ _ _ _ =>
+    intro c1 c2 r1 r2 p1 p2 hc hv; simp only [validateStoreWorldStmt] at hv
+    split at hv; exact (local_consumeBytesAt_sound hc hv).2.1; cases hv
+  | storeBE _ _ _ _ _ =>
+    intro c1 c2 r1 r2 p1 p2 hc hv; simp only [validateStoreWorldStmt] at hv
+    split at hv; exact (local_consumeBytesAt_sound hc hv).2.1; cases hv
+  | call _ idx _ _ | callSW _ idx _ _ =>
+    intro c1 c2 r1 r2 p1 p2 hc hv; simp only [validateStoreWorldStmt] at hv
+    split at hv; cases ([] : List LinkEntry)[idx]? <;> simp at hv; cases hv
+  | ifNz _ a b iha ihb =>
+    intro c1 c2 r1 r2 p1 p2 hc hv; simp only [validateStoreWorldStmt] at hv
+    split at hv; split at hv
+    · cases h1 : consumeBytesAt _ c1 r1 p1 with
+      | err => rw [h1] at hv; cases hv
+      | ok ca ra pa =>
+        rw [h1] at hv; dsimp only at hv
+        cases h2 : validateStoreWorldStmt numSlots [] a ca ra pa with
+        | err => rw [h2] at hv; cases hv
+        | ok cb rb pb =>
+          rw [h2] at hv; dsimp only at hv
+          split at hv
+          · cases h3 : consumeBytesAt _ cb rb pb with
+            | err => rw [h3] at hv; cases hv
+            | ok cc rc pc_ =>
+              rw [h3] at hv; dsimp only at hv
+              cases h4 : validateStoreWorldStmt numSlots [] b cc rc pc_ with
+              | err => rw [h4] at hv; cases hv
+              | ok cd rd pd =>
+                rw [h4] at hv; dsimp only at hv
+                split at hv
+                · injection hv with ha1 ha2 ha3; subst ha1 ha2 ha3
+                  exact ihb cc cd rc rd pc_ pd
+                    (local_consumeBytesAt_sound (iha ca cb ra rb pa pb (local_consumeBytesAt_sound hc h1).2.1 h2) h3).2.1 h4
+                · cases hv
+          · cases hv
+    · cases hv
+    · cases hv
+  | forLoop _ _ b ihb =>
+    intro c1 c2 r1 r2 p1 p2 hc hv; simp only [validateStoreWorldStmt] at hv
+    split at hv; split at hv
+    · cases h1 : consumeBytesAt _ c1 r1 p1 with
+      | err => rw [h1] at hv; cases hv
+      | ok ca ra pa =>
+        rw [h1] at hv; dsimp only at hv
+        cases h2 : validateStoreWorldStmt numSlots [] b ca ra pa with
+        | err => rw [h2] at hv; cases hv
+        | ok cb rb pb =>
+          rw [h2] at hv; dsimp only at hv
+          split at hv
+          · exact (local_consumeBytesAt_sound (ihb ca cb ra rb pa pb (local_consumeBytesAt_sound hc h1).2.1 h2) hv).2.1
+          · cases hv
+    · cases hv
+    · cases hv
+  | pair a b iha ihb =>
+    intro c1 c2 r1 r2 p1 p2 hc hv; simp only [validateStoreWorldStmt] at hv
+    cases h1 : validateStoreWorldStmt numSlots [] a c1 r1 p1 with
+    | err => rw [h1] at hv; cases hv
+    | ok ca ra pa =>
+      rw [h1] at hv; exact ihb ca c2 ra r2 pa p2 (iha c1 ca r1 ra p1 pa hc h1) hv
+
+private theorem validateStoreWorldStmt_logged_sound
+    (code : List UInt8) (numSlots frameBytes : Nat)
+    (hFb : 8 * numSlots ≤ frameBytes) (hFbLim : frameBytes < 2 ^ 31)
+    (stmt : StoreWorldStmt) :
+    ∀ (cur cur' : List UInt8) (rest rest' : List (List UInt8)) (pc pc' : Nat)
+      (defInit defEnd : List Nat) (st : CallLinkState) (env : SlotEnv) (w : World),
+      LocalCursor code cur rest pc →
+      validateStoreWorldStmt numSlots [] stmt cur rest pc = .ok cur' rest' pc' →
+      swStmtSimpleLogged stmt = true →
+      checkSWStmtDefInit defInit stmt = some defEnd →
+      SWStmtSafe [] st.readable st.writable stmt env w →
+      st.pc = pc →
+      SlotFrameInv st numSlots frameBytes defInit env w →
+      let tr := execSwStoreTrace stmt env w
+      ∃ (n : Nat) (st' : CallLinkState),
+        ExecStoreWorldLogged code n tr.1 st st' ∧
+        LocalCursor code cur' rest' pc' ∧
+        st'.pc = pc' ∧
+        st'.rsp = st.rsp ∧
+        st'.stackDepth = st.stackDepth ∧
+        st'.stackLimit = st.stackLimit ∧
+        st'.savedRbx = st.savedRbx ∧
+        st'.readable = st.readable ∧
+        st'.writable = st.writable ∧
+        SlotFrameInv st' numSlots frameBytes defEnd tr.2.1 tr.2.2 := by
+  induction stmt with
+  | nop =>
+    intro cur cur' rest rest' pc pc' defInit defEnd st env w hCur hVal _ hDef _ hPc hInv
+    simp only [validateStoreWorldStmt, ScanResPc.ok.injEq] at hVal
+    rcases hVal with ⟨rfl, rfl, rfl⟩
+    simp only [checkSWStmtDefInit, Option.some.injEq] at hDef; subst hDef
+    exact ⟨0, st, .zero st, hCur, hPc, rfl, rfl, rfl, rfl, rfl, rfl, hInv⟩
+  | setConst dst imm =>
+    intro cur cur' rest rest' pc pc' defInit defEnd st env w hCur hVal _ hDef _ hPc hInv
+    simp only [validateStoreWorldStmt] at hVal
+    split at hVal
+    · rename_i hDst
+      have ⟨hbAll, hCur', hPc', _⟩ := local_consumeBytesAt_sound hCur hVal
+      simp only [checkSWStmtDefInit, Option.some.injEq] at hDef; subst hDef
+      have hSplit : [0x48, 0xb8] ++ u64le imm ++ storeSlotBytes .rax dst =
+          ([0x48, 0xb8] ++ u64le imm) ++ storeSlotBytes .rax dst := rfl
+      rw [hSplit] at hbAll
+      have ⟨hb1, hb2⟩ := hasBytesAt_append.mp hbAll
+      rw [← hPc] at hb1
+      have hDec1 := decode_movabs hb1
+      have hEv1 : stepMachineStoreEvents code st = [] := by unfold stepMachineStoreEvents; rw [hDec1]
+      have hs1 := StepStoreWorldNonCall.movabsRax hInv.hHalted hDec1
+      have hRun1 : ExecStoreWorldLogged code 1 [] st { st with rax := imm, pc := st.pc + 10 } := by
+        rw [← hEv1]; exact .single hs1
+      have hInv1 : SlotFrameInv { st with rax := imm, pc := st.pc + 10 } numSlots frameBytes defInit env w :=
+        ⟨hInv.hHalted, hInv.hAlloc, hInv.hMem, hInv.hSlots⟩
+      have hLen1 : ([0x48, 0xb8] ++ u64le imm).length = 10 := rfl
+      rw [hLen1, ← hPc] at hb2
+      have ⟨hRun2, hInv2⟩ := slotFrame_storeSlot code { st with rax := imm, pc := st.pc + 10 }
+        numSlots frameBytes dst .rax defInit env w hInv1 hFb hFbLim hDst hb2
+      have hTotLen : ([0x48, 0xb8] ++ u64le imm ++ storeSlotBytes .rax dst).length = 18 := rfl
+      let stEnd : CallLinkState :=
+        { { st with rax := imm, pc := st.pc + 10 } with
+          stackMem := writeU64 st.stackMem (st.rsp + BitVec.ofNat 64 (8 * dst)) imm,
+          pc := st.pc + 10 + 8 }
+      exact ⟨2, stEnd, hRun1.trans hRun2, hCur',
+        by dsimp only [stEnd]; omega, rfl, rfl, rfl, rfl, rfl, rfl, hInv2⟩
+    · cases hVal
+  | copy dst src =>
+    intro cur cur' rest rest' pc pc' defInit defEnd st env w hCur hVal _ hDef _ hPc hInv
+    simp only [validateStoreWorldStmt] at hVal
+    split at hVal
+    · rename_i hBnd
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at hBnd
+      have ⟨hbAll, hCur', hPc', _⟩ := local_consumeBytesAt_sound hCur hVal
+      simp only [checkSWStmtDefInit] at hDef
+      split at hDef
+      · rename_i hSrcMem
+        injection hDef with hDefEq; subst hDefEq
+        have hSrcIn : src ∈ defInit := List.contains_iff_mem.mp hSrcMem
+        have ⟨hb1, hb2⟩ := hasBytesAt_append.mp hbAll
+        rw [← hPc] at hb1
+        have ⟨hRun1, hInv1⟩ := slotFrame_loadSlot code st numSlots frameBytes src .rax defInit env w
+          hInv hFb hFbLim hBnd.2 hSrcIn hb1
+        have hLen1 : (loadSlotBytes .rax src).length = 8 := rfl
+        rw [hLen1, ← hPc] at hb2
+        let st1 : CallLinkState := { setSlotReg st .rax (env src) with pc := st.pc + 8 }
+        have ⟨hRun2, hInv2⟩ := slotFrame_storeSlot code st1
+          numSlots frameBytes dst .rax defInit env w hInv1 hFb hFbLim hBnd.1 hb2
+        have hTotLen : (loadSlotBytes .rax src ++ storeSlotBytes .rax dst).length = 16 := rfl
+        let stEnd : CallLinkState :=
+          { st1 with
+            stackMem := writeU64 st1.stackMem (st1.rsp + BitVec.ofNat 64 (8 * dst)) (getSlotReg st1 .rax),
+            pc := st1.pc + 8 }
+        exact ⟨2, stEnd, hRun1.trans hRun2, hCur',
+          by dsimp only [stEnd, st1]; omega, rfl, rfl, rfl, rfl, rfl, rfl, hInv2⟩
+      · cases hDef
+    · cases hVal
+  | binOp op dst lhs rhs =>
+    intro cur cur' rest rest' pc pc' defInit defEnd st env w hCur hVal hSimp hDef _ hPc hInv
+    have hOp : op = .add ∨ op = .sub ∨ op = .band ∨ op = .shl ∨ op = .eq ∨ op = .ult := by
+      cases op <;> simp [swStmtSimpleLogged] at hSimp ⊢
+    simp only [validateStoreWorldStmt] at hVal
+    split at hVal
+    · rename_i hBnd
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at hBnd
+      have ⟨hbAll, hCur', hPc', _⟩ := local_consumeBytesAt_sound hCur hVal
+      simp only [checkSWStmtDefInit] at hDef
+      split at hDef
+      · rename_i hLR
+        simp only [Bool.and_eq_true] at hLR
+        injection hDef with hDefEq; subst hDefEq
+        have hLIn : lhs ∈ defInit := List.contains_iff_mem.mp hLR.1
+        have hRIn : rhs ∈ defInit := List.contains_iff_mem.mp hLR.2
+        rw [List.append_assoc, List.append_assoc] at hbAll
+        have ⟨hb1, hb234⟩ := hasBytesAt_append.mp hbAll
+        have ⟨hb2, hb34⟩ := hasBytesAt_append.mp hb234
+        have ⟨hb3, hb4⟩ := hasBytesAt_append.mp hb34
+        rw [← hPc] at hb1
+        have ⟨hRun1, hInv1⟩ := slotFrame_loadSlot code st numSlots frameBytes lhs .rax defInit env w
+          hInv hFb hFbLim hBnd.1.2 hLIn hb1
+        have hLen1 : (loadSlotBytes .rax lhs).length = 8 := rfl
+        rw [hLen1, ← hPc] at hb2
+        let st1 : CallLinkState := { setSlotReg st .rax (env lhs) with pc := st.pc + 8 }
+        have ⟨hRun2, hInv2⟩ := slotFrame_loadSlot code st1 numSlots frameBytes rhs .rcx defInit env w
+          hInv1 hFb hFbLim hBnd.2 hRIn hb2
+        have hLen2 : (loadSlotBytes .rcx rhs).length = 8 := rfl
+        let st2 : CallLinkState := { setSlotReg st1 .rcx (env rhs) with pc := st1.pc + 8 }
+        have hPc2 : st2.pc = pc + (loadSlotBytes .rax lhs).length + (loadSlotBytes .rcx rhs).length := by
+          dsimp only [st2, st1]; rw [hLen1, hLen2, hPc]
+        rw [← hPc2] at hb3
+        have ⟨n3, st3, hRun3, hPc3, hRax3, hHalt3, hRsp3, hSM3, hSA3, hSD3, hSL3, hRB3, hMem3, hRd3, hWr3⟩ :=
+          exec_binOp_core_logged code st2 op hOp hInv2.hHalted hb3
+        have hRax3' : st3.rax = evalScalarBinOp op (env lhs) (env rhs) := hRax3
+        have hInv3 : SlotFrameInv st3 numSlots frameBytes defInit env w := by
+          refine ⟨hHalt3, by rw [hSA3]; exact hInv2.hAlloc, by rw [hMem3]; exact hInv2.hMem, ?_⟩
+          intro s hs hlt; rw [hSM3, hRsp3]; exact hInv2.hSlots s hs hlt
+        rw [← hPc2, ← hPc3] at hb4
+        have ⟨hRun4, hInv4⟩ := slotFrame_storeSlot code st3 numSlots frameBytes dst .rax defInit env w
+          hInv3 hFb hFbLim hBnd.1.1 hb4
+        let stEnd : CallLinkState :=
+          { st3 with stackMem := writeU64 st3.stackMem (st3.rsp + BitVec.ofNat 64 (8 * dst)) (getSlotReg st3 .rax),
+                     pc := st3.pc + 8 }
+        have hInv4' : SlotFrameInv stEnd
+            numSlots frameBytes (addUniqueNat dst defInit)
+            (updateSlot env dst (evalScalarBinOp op (env lhs) (env rhs))) w := by
+          have hEqSlot : updateSlot env dst (getSlotReg st3 .rax) =
+              updateSlot env dst (evalScalarBinOp op (env lhs) (env rhs)) :=
+            congrArg (updateSlot env dst) hRax3'
+          rw [← hEqSlot]
+          exact hInv4
+        have hTot : (loadSlotBytes .rax lhs ++ loadSlotBytes .rcx rhs ++ binOpCoreBytes op ++ storeSlotBytes .rax dst).length =
+            8 + 8 + (binOpCoreBytes op).length + 8 := by
+          simp only [List.length_append, hLen1, hLen2, storeSlotBytes, u32le,
+            List.length_cons, List.length_nil]
+        exact ⟨1 + 1 + n3 + 1, stEnd, ((hRun1.trans hRun2).trans hRun3).trans hRun4,
+          hCur', by dsimp only [stEnd]; rw [hPc3, hPc2, hLen1, hLen2, hPc', hTot]; omega,
+          by dsimp only [stEnd]; rw [hRsp3]; rfl,
+          by dsimp only [stEnd]; rw [hSD3]; rfl,
+          by dsimp only [stEnd]; rw [hSL3]; rfl,
+          by dsimp only [stEnd]; rw [hRB3]; rfl,
+          by dsimp only [stEnd]; rw [hRd3]; rfl,
+          by dsimp only [stEnd]; rw [hWr3]; rfl, hInv4'⟩
+      · cases hDef
+    · cases hVal
+  | load rc lw dst base idx =>
+    intro cur cur' rest rest' pc pc' defInit defEnd st env w hCur hVal hSimp hDef hSafe hPc hInv
+    cases rc with
+    | mmioVolatile => simp [swStmtSimpleLogged] at hSimp
+    | ram =>
+      cases lw with
+      | u8 | u16 | u32 => simp [swStmtSimpleLogged] at hSimp
+      | u64 =>
+        simp only [validateStoreWorldStmt] at hVal
+        split at hVal
+        · rename_i hBnd
+          simp only [Bool.and_eq_true, decide_eq_true_eq] at hBnd
+          have ⟨hbAll, hCur', hPc', _⟩ := local_consumeBytesAt_sound hCur hVal
+          simp only [checkSWStmtDefInit] at hDef
+          split at hDef
+          · rename_i hBI
+            simp only [Bool.and_eq_true] at hBI
+            injection hDef with hDefEq; subst hDefEq
+            have hBIn : base ∈ defInit := List.contains_iff_mem.mp hBI.1
+            have hIIn : idx ∈ defInit := List.contains_iff_mem.mp hBI.2
+            rw [List.append_assoc, List.append_assoc] at hbAll
+            have ⟨hb1, hb234⟩ := hasBytesAt_append.mp hbAll
+            have ⟨hb2, hb34⟩ := hasBytesAt_append.mp hb234
+            have ⟨hb3, hb4⟩ := hasBytesAt_append.mp hb34
+            rw [← hPc] at hb1
+            have ⟨hRun1, hInv1⟩ := slotFrame_loadSlot code st numSlots frameBytes base .rdi defInit env w
+              hInv hFb hFbLim hBnd.1.2 hBIn hb1
+            have hLen1 : (loadSlotBytes .rdi base).length = 8 := rfl
+            rw [hLen1, ← hPc] at hb2
+            let st1 : CallLinkState := { setSlotReg st .rdi (env base) with pc := st.pc + 8 }
+            have ⟨hRun2, hInv2⟩ := slotFrame_loadSlot code st1 numSlots frameBytes idx .rcx defInit env w
+              hInv1 hFb hFbLim hBnd.2 hIIn hb2
+            have hLen2 : (loadSlotBytes .rcx idx).length = 8 := rfl
+            let st2 : CallLinkState := { setSlotReg st1 .rcx (env idx) with pc := st1.pc + 8 }
+            have hPc2 : st2.pc = pc + (loadSlotBytes .rdi base).length + (loadSlotBytes .rcx idx).length := by
+              dsimp only [st2, st1]; rw [hLen1, hLen2, hPc]
+            rw [← hPc2] at hb3
+            have hDec3 : decodeStoreWorldAt code st2.pc = some (.base (.loadMem .u64), 4) := by
+              unfold hasBytesAt at hb3; rw [decodeStoreWorldAt, hb3]; rfl
+            have hEv3 : stepMachineStoreEvents code st2 = [] := by unfold stepMachineStoreEvents; rw [hDec3]
+            have hAuth : inAnyRangeSpanB (st2.rdi + st2.rcx) LoadWidth.u64.byteWidth st2.readable = true :=
+              hSafe.2
+            let st3 : CallLinkState := { st2 with rax := readLoadWidth st2.mem (st2.rdi + st2.rcx) .u64, pc := st2.pc + 4 }
+            have hs3 : StepStoreWorldNonCall code st2 st3 := .loadMem hInv2.hHalted hDec3 hAuth
+            have hRun3 : ExecStoreWorldLogged code 1 [] st2 st3 := by rw [← hEv3]; exact .single hs3
+            have hInv3 : SlotFrameInv st3 numSlots frameBytes defInit env w :=
+              ⟨hInv2.hHalted, hInv2.hAlloc, hInv2.hMem, hInv2.hSlots⟩
+            have hLen3 : (loadCoreBytes .u64).length = 4 := rfl
+            have hPc3 : st3.pc = pc + (loadSlotBytes .rdi base).length + (loadSlotBytes .rcx idx).length + (loadCoreBytes .u64).length := by
+              dsimp only [st3]; rw [hPc2, hLen3]
+            rw [← hPc3] at hb4
+            have ⟨hRun4, hInv4⟩ := slotFrame_storeSlot code st3 numSlots frameBytes dst .rax defInit env w
+              hInv3 hFb hFbLim hBnd.1.1 hb4
+            let stEnd : CallLinkState :=
+              { st3 with stackMem := writeU64 st3.stackMem (st3.rsp + BitVec.ofNat 64 (8 * dst)) (getSlotReg st3 .rax),
+                         pc := st3.pc + 8 }
+            have hInv4' : SlotFrameInv stEnd
+                numSlots frameBytes (addUniqueNat dst defInit)
+                (updateSlot env dst (readLoadWidth w.mem (env base + env idx) .u64)) w := by
+              have hEqSlot : updateSlot env dst (getSlotReg st3 .rax) =
+                  updateSlot env dst (readLoadWidth w.mem (env base + env idx) .u64) :=
+                congrArg (updateSlot env dst) (by dsimp only [st3, st2, st1, getSlotReg, setSlotReg]; rw [hInv.hMem])
+              rw [← hEqSlot]
+              exact hInv4
+            have hTot : (loadSlotBytes .rdi base ++ loadSlotBytes .rcx idx ++ loadCoreBytes .u64 ++ storeSlotBytes .rax dst).length = 28 := rfl
+            exact ⟨4, stEnd, ((hRun1.trans hRun2).trans hRun3).trans hRun4,
+              hCur', by dsimp only [stEnd, st3, st2, st1]; omega,
+              rfl, rfl, rfl, rfl, rfl, rfl, hInv4'⟩
+          · cases hDef
+        · cases hVal
+  | loadBE _ _ _ _ _ => intro _ _ _ _ _ _ _ _ _ _ _ _ _ hSimp; simp [swStmtSimpleLogged] at hSimp
+  | store rc sw base idx val =>
+    intro cur cur' rest rest' pc pc' defInit defEnd st env w hCur hVal hSimp hDef hSafe hPc hInv
+    cases rc with
+    | mmioVolatile => simp [swStmtSimpleLogged] at hSimp
+    | ram =>
+      cases sw with
+      | u8 | u16 | u32 => simp [swStmtSimpleLogged] at hSimp
+      | u64 =>
+        simp only [validateStoreWorldStmt] at hVal
+        split at hVal
+        · rename_i hBnd
+          simp only [Bool.and_eq_true, decide_eq_true_eq] at hBnd
+          have ⟨hbAll, hCur', hPc', _⟩ := local_consumeBytesAt_sound hCur hVal
+          simp only [checkSWStmtDefInit] at hDef
+          split at hDef
+          · rename_i hBIV
+            simp only [Bool.and_eq_true] at hBIV
+            injection hDef with hDefEq; subst hDefEq
+            have hBIn : base ∈ defInit := List.contains_iff_mem.mp hBIV.1.1
+            have hIIn : idx ∈ defInit := List.contains_iff_mem.mp hBIV.1.2
+            have hVIn : val ∈ defInit := List.contains_iff_mem.mp hBIV.2
+            rw [List.append_assoc, List.append_assoc] at hbAll
+            have ⟨hb1, hb234⟩ := hasBytesAt_append.mp hbAll
+            have ⟨hb2, hb34⟩ := hasBytesAt_append.mp hb234
+            have ⟨hb3, hb4⟩ := hasBytesAt_append.mp hb34
+            rw [← hPc] at hb1
+            have ⟨hRun1, hInv1⟩ := slotFrame_loadSlot code st numSlots frameBytes base .rdi defInit env w
+              hInv hFb hFbLim hBnd.1.1 hBIn hb1
+            have hLen1 : (loadSlotBytes .rdi base).length = 8 := rfl
+            rw [hLen1, ← hPc] at hb2
+            let st1 : CallLinkState := { setSlotReg st .rdi (env base) with pc := st.pc + 8 }
+            have ⟨hRun2, hInv2⟩ := slotFrame_loadSlot code st1 numSlots frameBytes idx .rcx defInit env w
+              hInv1 hFb hFbLim hBnd.1.2 hIIn hb2
+            have hLen2 : (loadSlotBytes .rcx idx).length = 8 := rfl
+            let st2 : CallLinkState := { setSlotReg st1 .rcx (env idx) with pc := st1.pc + 8 }
+            have hPc2 : st2.pc = pc + (loadSlotBytes .rdi base).length + (loadSlotBytes .rcx idx).length := by
+              dsimp only [st2, st1]; rw [hLen1, hLen2, hPc]
+            rw [← hPc2] at hb3
+            have ⟨hRun3, hInv3⟩ := slotFrame_loadSlot code st2 numSlots frameBytes val .rax defInit env w
+              hInv2 hFb hFbLim hBnd.2 hVIn hb3
+            have hLen3 : (loadSlotBytes .rax val).length = 8 := rfl
+            let st3 : CallLinkState := { setSlotReg st2 .rax (env val) with pc := st2.pc + 8 }
+            have hPc3 : st3.pc = pc + (loadSlotBytes .rdi base).length + (loadSlotBytes .rcx idx).length +
+                (loadSlotBytes .rax val).length := by
+              dsimp only [st3]; rw [hPc2, hLen3]
+            rw [← hPc3] at hb4
+            have hDec4 : decodeStoreWorldAt code st3.pc = some (.storeMem .u64, 4) := by
+              unfold hasBytesAt at hb4; rw [decodeStoreWorldAt, hb4]; rfl
+            have hEv4 : stepMachineStoreEvents code st3 = [(env base + env idx, env val)] := by
+              unfold stepMachineStoreEvents; rw [hDec4]; rfl
+            have hAuth : inAnyRangeSpanB (st3.rdi + st3.rcx) StoreWidth.u64.byteWidth st3.writable = true :=
+              hSafe.2
+            let st4 : CallLinkState :=
+              { st3 with mem := writeStoreWidth st3.mem (st3.rdi + st3.rcx) .u64 st3.rax, pc := st3.pc + 4 }
+            have hs4 : StepStoreWorldNonCall code st3 st4 := .storeMem hInv3.hHalted hDec4 hAuth
+            have hRun4 : ExecStoreWorldLogged code 1 [(env base + env idx, env val)] st3 st4 := by
+              rw [← hEv4]; exact .single hs4
+            have hInv4 : SlotFrameInv st4
+                numSlots frameBytes defInit env { mem := writeStoreWidth w.mem (env base + env idx) .u64 (env val) } := by
+              exact ⟨hInv3.hHalted, hInv3.hAlloc, by dsimp only [st4, st3, st2, st1, setSlotReg]; rw [hInv.hMem], hInv3.hSlots⟩
+            have hTot : (loadSlotBytes .rdi base ++ loadSlotBytes .rcx idx ++ loadSlotBytes .rax val ++ storeCoreBytes .u64).length = 28 := rfl
+            exact ⟨4, st4, ((hRun1.trans hRun2).trans hRun3).trans hRun4,
+              hCur', by dsimp only [st4, st3, st2, st1]; omega,
+              rfl, rfl, rfl, rfl, rfl, rfl, hInv4⟩
+          · cases hDef
+        · cases hVal
+  | storeBE _ _ _ _ _ => intro _ _ _ _ _ _ _ _ _ _ _ _ _ hSimp; simp [swStmtSimpleLogged] at hSimp
+  | call _ _ _ _ => intro _ _ _ _ _ _ _ _ _ _ _ _ _ hSimp; simp [swStmtSimpleLogged] at hSimp
+  | callSW _ _ _ _ => intro _ _ _ _ _ _ _ _ _ _ _ _ _ hSimp; simp [swStmtSimpleLogged] at hSimp
+  | forLoop _ _ _ => intro _ _ _ _ _ _ _ _ _ _ _ _ _ hSimp; simp [swStmtSimpleLogged] at hSimp
+  | ifNz cond t e iht ihe =>
+    intro cur cur' rest rest' pc pc' defInit defEnd st env w hCur hVal hSimp hDef hSafe hPc hInv
+    simp only [swStmtSimpleLogged, Bool.and_eq_true] at hSimp
+    simp only [validateStoreWorldStmt] at hVal
+    split at hVal
+    · rename_i hCondLt
+      split at hVal
+      · rename_i hLens
+        simp only [Bool.and_eq_true, decide_eq_true_eq] at hLens
+        cases hc1 : consumeBytesAt (loadSlotBytes .rax cond ++ [0x48, 0x85, 0xc0, 0x0f, 0x84] ++
+            i32le (swStmtByteLen t + 5 : Nat)) cur rest pc with
+        | err => rw [hc1] at hVal; cases hVal
+        | ok cur1 rest1 pc1 =>
+          rw [hc1] at hVal; dsimp only at hVal
+          cases hvT : validateStoreWorldStmt numSlots [] t cur1 rest1 pc1 with
+          | err => rw [hvT] at hVal; cases hVal
+          | ok cur2 rest2 pc2 =>
+            rw [hvT] at hVal; dsimp only at hVal
+            split at hVal
+            · rename_i hPc2Eq
+              have hPc2 : pc2 = pc1 + swStmtByteLen t := eq_of_beq hPc2Eq
+              cases hc3 : consumeBytesAt ([0xe9] ++ i32le (swStmtByteLen e : Nat)) cur2 rest2 pc2 with
+              | err => rw [hc3] at hVal; cases hVal
+              | ok cur3 rest3 pc3 =>
+                rw [hc3] at hVal; dsimp only at hVal
+                cases hvE : validateStoreWorldStmt numSlots [] e cur3 rest3 pc3 with
+                | err => rw [hvE] at hVal; cases hVal
+                | ok cur4 rest4 pc4 =>
+                  rw [hvE] at hVal; dsimp only at hVal
+                  split at hVal
+                  · rename_i hPc4Eq
+                    have hPc4 : pc4 = pc3 + swStmtByteLen e := eq_of_beq hPc4Eq
+                    injection hVal with hC4 hR4 hP4; subst hC4 hR4 hP4
+                    -- Extract defInit checks
+                    simp only [checkSWStmtDefInit] at hDef
+                    split at hDef
+                    · rename_i hCondMem
+                      have hCondIn : cond ∈ defInit := List.contains_iff_mem.mp hCondMem
+                      cases hdT : checkSWStmtDefInit defInit t with
+                      | none => rw [hdT] at hDef; cases hDef
+                      | some dT =>
+                        rw [hdT] at hDef
+                        cases hdE : checkSWStmtDefInit defInit e with
+                        | none => rw [hdE] at hDef; cases hDef
+                        | some dE =>
+                          rw [hdE] at hDef
+                          simp only [Option.some.injEq] at hDef; subst hDef
+                          -- Decode header: loadSlot rax cond (8), test rax, rax (3), je rel32 (6)
+                          have ⟨hbHdr, hCur1, hPc1, _⟩ := local_consumeBytesAt_sound hCur hc1
+                          rw [List.append_assoc] at hbHdr
+                          have ⟨hbLoad, hbTJ⟩ := hasBytesAt_append.mp hbHdr
+                          have hSplitTJ : [0x48, 0x85, 0xc0, 0x0f, 0x84] ++ i32le (swStmtByteLen t + 5 : Nat) =
+                              [0x48, 0x85, 0xc0] ++ ([0x0f, 0x84] ++ i32le (swStmtByteLen t + 5 : Nat)) := rfl
+                          rw [hSplitTJ] at hbTJ
+                          have ⟨hbTest, hbJe⟩ := hasBytesAt_append.mp hbTJ
+                          rw [← hPc] at hbLoad
+                          have ⟨hRunL, hInvL⟩ := slotFrame_loadSlot code st numSlots frameBytes cond .rax
+                            defInit env w hInv hFb hFbLim hCondLt hCondIn hbLoad
+                          let st1 : CallLinkState := { setSlotReg st .rax (env cond) with pc := st.pc + 8 }
+                          have hLenL : (loadSlotBytes .rax cond).length = 8 := rfl
+                          rw [hLenL, ← hPc] at hbTest
+                          have hDecTest : decodeStoreWorldAt code st1.pc = some (.base .testRaxRax, 3) := by
+                            unfold hasBytesAt at hbTest; rw [decodeStoreWorldAt, hbTest]; rfl
+                          have hEvTest : stepMachineStoreEvents code st1 = [] := by
+                            unfold stepMachineStoreEvents; rw [hDecTest]
+                          let st2 : CallLinkState :=
+                            { st1 with flags := { zf := env cond == 0#64, sf := (env cond).msb, of := false, cf := false },
+                                       pc := st1.pc + 3 }
+                          have hsTest : StepStoreWorldNonCall code st1 st2 := .testRaxRax hInvL.hHalted hDecTest
+                          have hRunT : ExecStoreWorldLogged code 1 [] st1 st2 := by rw [← hEvTest]; exact .single hsTest
+                          dsimp only [List.length] at hbJe
+                          rw [hLenL, ← hPc] at hbJe
+                          have hPc2st : st2.pc = st.pc + 8 + 3 := rfl
+                          rw [← hPc2st] at hbJe
+                          have ⟨dJe, hDecJe, hdJeInt⟩ := decode_jeRel32 (by omega) (by omega) hbJe
+                          have hEvJe : stepMachineStoreEvents code st2 = [] := by
+                            unfold stepMachineStoreEvents; rw [hDecJe]
+                          have hHdrLen : (loadSlotBytes .rax cond ++ [0x48, 0x85, 0xc0, 0x0f, 0x84] ++
+                              i32le (swStmtByteLen t + 5 : Nat)).length = 17 := rfl
+                          have hPc1Val : pc1 = pc + 17 := by rw [hPc1, hHdrLen]
+                          by_cases hNz : (env cond != 0#64) = true
+                          · -- Then branch taken
+                            have hZfF : st2.flags.zf = false := by
+                              dsimp only [st2]
+                              simp only [bne] at hNz; cases h : (env cond == 0#64) <;> simp_all
+                            have hNextJe : (if st2.flags.zf then (st2.pc + 6 : Int) + dJe.toInt else (st2.pc + 6 : Int)) = (pc1 : Int) := by
+                              rw [hZfF]; simp only [Bool.false_eq_true, ↓reduceIte]; dsimp only [st2, st1]; omega
+                            have hsJe := StepStoreWorldNonCall.jeRel32 (st := st2) hInvL.hHalted hDecJe hNextJe
+                            have hRunJe : ExecStoreWorldLogged code 1 [] st2 { st2 with pc := pc1 } := by
+                              rw [← hEvJe]; exact .single hsJe
+                            have hSafeT : SWStmtSafe [] st.readable st.writable t env w := by
+                              simp only [SWStmtSafe, hNz, ↓reduceIte] at hSafe; exact hSafe
+                            have hInvT0 : SlotFrameInv { st2 with pc := pc1 } numSlots frameBytes defInit env w :=
+                              ⟨hInvL.hHalted, hInvL.hAlloc, hInvL.hMem, hInvL.hSlots⟩
+                            have ⟨nT, stT, hRunBody, hCur2, hPcT, hRspT, hSDT, hSLT, hRBT, hRdT, hWrT, hInvT⟩ :=
+                              iht cur1 cur2 rest1 rest2 pc1 pc2 defInit dT { st2 with pc := pc1 } env w
+                                hCur1 hvT hSimp.1 hdT hSafeT rfl hInvT0
+                            -- Decode jmp over else + advance cursor across else
+                            have ⟨hbJmp, hCur3, hPc3, _⟩ := local_consumeBytesAt_sound hCur2 hc3
+                            have hJmpLen : ([0xe9] ++ i32le (swStmtByteLen e : Nat)).length = 5 := rfl
+                            have hPc3Val : pc3 = pc2 + 5 := by rw [hPc3, hJmpLen]
+                            have hCur4 : LocalCursor code cur4 rest4 pc4 :=
+                              validateStoreWorldStmt_localCursor code numSlots e cur3 cur4 rest3 rest4 pc3 pc4 hCur3 hvE
+                            rw [← hPcT] at hbJmp
+                            have ⟨dJmp, hDecJmp, hdJmpInt⟩ := decode_jmpRel32 (by omega) (by omega) hbJmp
+                            have hEvJmp : stepMachineStoreEvents code stT = [] := by
+                              unfold stepMachineStoreEvents; rw [hDecJmp]
+                            have hNextJmp : (stT.pc + 5 : Int) + dJmp.toInt = (pc4 : Int) := by omega
+                            have hsJmp := StepStoreWorldNonCall.jmpRel32 hInvT.hHalted hDecJmp hNextJmp
+                            have hRunJmp : ExecStoreWorldLogged code 1 [] stT { stT with pc := pc4 } := by
+                              rw [← hEvJmp]; exact .single hsJmp
+                            have hInvFinal : SlotFrameInv { stT with pc := pc4 } numSlots frameBytes
+                                (listInterNat dT dE) (execSwStoreTrace t env w).2.1 (execSwStoreTrace t env w).2.2 :=
+                              ⟨hInvT.hHalted, hInvT.hAlloc, hInvT.hMem, fun s hs hlt =>
+                                hInvT.hSlots s ((mem_listInterNat.mp hs).1) hlt⟩
+                            simp only [execSwStoreTrace, hNz, ↓reduceIte]
+                            refine ⟨1 + 1 + 1 + nT + 1, { stT with pc := pc4 },
+                              by simpa using (((hRunL.trans hRunT).trans hRunJe).trans hRunBody).trans hRunJmp,
+                              hCur4, rfl, hRspT, hSDT, hSLT, hRBT, hRdT, hWrT, hInvFinal⟩
+                          · -- Else branch taken
+                            have hNzF : (env cond != 0#64) = false := by
+                              cases h : (env cond != 0#64) <;> simp_all
+                            have hZfT : st2.flags.zf = true := by
+                              dsimp only [st2]
+                              simp only [bne, Bool.not_eq_false'] at hNzF; exact hNzF
+                            -- Advance cursor through t and jmp to get pc3 = pc1 + swStmtByteLen t + 5
+                            have hCur2 : LocalCursor code cur2 rest2 pc2 :=
+                              validateStoreWorldStmt_localCursor code numSlots t cur1 cur2 rest1 rest2 pc1 pc2 hCur1 hvT
+                            have ⟨_, hCur3, hPc3, _⟩ := local_consumeBytesAt_sound hCur2 hc3
+                            have hJmpLen : ([0xe9] ++ i32le (swStmtByteLen e : Nat)).length = 5 := rfl
+                            have hPc3Val : pc3 = pc2 + 5 := by rw [hPc3, hJmpLen]
+                            have hNextJe : (if st2.flags.zf then (st2.pc + 6 : Int) + dJe.toInt else (st2.pc + 6 : Int)) = (pc3 : Int) := by
+                              rw [hZfT]; simp only [↓reduceIte]; dsimp only [st2, st1]; omega
+                            have hsJe := StepStoreWorldNonCall.jeRel32 (st := st2) hInvL.hHalted hDecJe hNextJe
+                            have hRunJe : ExecStoreWorldLogged code 1 [] st2 { st2 with pc := pc3 } := by
+                              rw [← hEvJe]; exact .single hsJe
+                            have hSafeE : SWStmtSafe [] st.readable st.writable e env w := by
+                              simp only [SWStmtSafe, hNzF, Bool.false_eq_true, ↓reduceIte] at hSafe; exact hSafe
+                            have hInvE0 : SlotFrameInv { st2 with pc := pc3 } numSlots frameBytes defInit env w :=
+                              ⟨hInvL.hHalted, hInvL.hAlloc, hInvL.hMem, hInvL.hSlots⟩
+                            have ⟨nE, stE, hRunBody, hCur4, hPcE, hRspE, hSDE, hSLE, hRBE, hRdE, hWrE, hInvE⟩ :=
+                              ihe cur3 cur4 rest3 rest4 pc3 pc4 defInit dE { st2 with pc := pc3 } env w
+                                hCur3 hvE hSimp.2 hdE hSafeE rfl hInvE0
+                            have hInvFinal : SlotFrameInv stE numSlots frameBytes
+                                (listInterNat dT dE) (execSwStoreTrace e env w).2.1 (execSwStoreTrace e env w).2.2 :=
+                              ⟨hInvE.hHalted, hInvE.hAlloc, hInvE.hMem, fun s hs hlt =>
+                                hInvE.hSlots s ((mem_listInterNat.mp hs).2) hlt⟩
+                            simp only [execSwStoreTrace, hNzF, Bool.false_eq_true, ↓reduceIte]
+                            refine ⟨1 + 1 + 1 + nE, stE,
+                              by simpa using ((hRunL.trans hRunT).trans hRunJe).trans hRunBody,
+                              hCur4, hPcE, hRspE, hSDE, hSLE, hRBE, hRdE, hWrE, hInvFinal⟩
+                    · cases hDef
+                  · cases hVal
+            · cases hVal
+      · cases hVal
+    · cases hVal
+  | pair s1 s2 ih1 ih2 =>
+    intro cur cur' rest rest' pc pc' defInit defEnd st env w hCur hVal hSimp hDef hSafe hPc hInv
+    simp only [swStmtSimpleLogged, Bool.and_eq_true] at hSimp
+    simp only [validateStoreWorldStmt] at hVal
+    cases hv1 : validateStoreWorldStmt numSlots [] s1 cur rest pc with
+    | err => rw [hv1] at hVal; cases hVal
+    | ok cur1 rest1 pc1 =>
+      rw [hv1] at hVal
+      simp only [checkSWStmtDefInit] at hDef
+      cases hd1 : checkSWStmtDefInit defInit s1 with
+      | none => rw [hd1] at hDef; cases hDef
+      | some d1 =>
+        rw [hd1] at hDef
+        have hSafe1 := hSafe.1
+        have hSafe2 : SWStmtSafe [] st.readable st.writable s2
+            (execSwStoreTrace s1 env w).2.1 (execSwStoreTrace s1 env w).2.2 := by
+          have hEq := execSwStoreTrace_snd_eq_eval s1 env w
+          have h2 := hSafe.2
+          rw [← hEq] at h2
+          exact h2
+        have ⟨n1, st1, hRun1, hCur1, hPc1, hRsp1, hSD1, hSL1, hRB1, hRd1, hWr1, hInv1⟩ :=
+          ih1 cur cur1 rest rest1 pc pc1 defInit d1 st env w hCur hv1 hSimp.1 hd1 hSafe1 hPc hInv
+        rw [← hRd1, ← hWr1] at hSafe2
+        have ⟨n2, st2, hRun2, hCur2, hPc2, hRsp2, hSD2, hSL2, hRB2, hRd2, hWr2, hInv2⟩ :=
+          ih2 cur1 cur' rest1 rest' pc1 pc' d1 defEnd st1 (execSwStoreTrace s1 env w).2.1
+            (execSwStoreTrace s1 env w).2.2 hCur1 hVal hSimp.2 hDef hSafe2 hPc1 hInv1
+        dsimp only [execSwStoreTrace]
+        exact ⟨n1 + n2, st2, hRun1.trans hRun2, hCur2, hPc2,
+          hRsp2.trans hRsp1, hSD2.trans hSD1, hSL2.trans hSL1, hRB2.trans hRB1,
+          hRd2.trans hRd1, hWr2.trans hWr1, hInv2⟩
+
+private theorem validateStoreWorldProg_logged_sound
+    (prog : StoreWorldProg) (chunks : List (List UInt8))
+    (hVal : validateStoreWorldProg prog [] chunks = true)
+    (hSimp : swStmtSimpleLogged prog.body = true)
+    (init : MemAbiInitState) (writable : List MemRange) (stackLimit : Nat)
+    (stackMem0 : Mem)
+    (hStack : 8 + prog.frameBytes ≤ stackLimit)
+    (hSafe : SWProgSafe prog [] init.rdi init.rsi init.rdx init.rcx init.mem0 init.readable writable) :
+    let tr := execSwStoreTrace prog.body (initSlotEnv init.rdi init.rsi init.rdx init.rcx) { mem := init.mem0 }
+    ∃ (steps : Nat) (post : CallLinkState),
+      ExecStoreWorldLogged chunks.flatten steps tr.1
+        (initCallLinkState init writable stackLimit stackMem0) post ∧
+      post.halted = true ∧
+      post.rax = tr.2.1 prog.retSlot ∧
+      post.mem = tr.2.2.mem := by
+  unfold validateStoreWorldProg at hVal
+  split at hVal
+  · rename_i hHdr
+    simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hHdr
+    have hSlots4 : 4 ≤ prog.numSlots := hHdr.1.1.1.1.1
+    have hRetLt : prog.retSlot < prog.numSlots := hHdr.1.1.1.1.2
+    have hFbGe : 8 * prog.numSlots ≤ prog.frameBytes := hHdr.1.1.2
+    have hFbLim : prog.frameBytes < 2 ^ 31 := hHdr.1.2
+    cases hP : consumeBytesAt (prologueBytes prog.frameBytes) [] chunks 0 with
+    | err => rw [hP] at hVal; cases hVal
+    | ok cur1 rest1 pc1 =>
+      rw [hP] at hVal; dsimp only at hVal
+      cases hB : validateStoreWorldStmt prog.numSlots [] prog.body cur1 rest1 pc1 with
+      | err => rw [hB] at hVal; cases hVal
+      | ok cur2 rest2 pc2 =>
+        rw [hB] at hVal; dsimp only at hVal
+        cases hE : consumeBytesAt (epilogueBytes prog.retSlot prog.frameBytes) cur2 rest2 pc2 with
+        | err => rw [hE] at hVal; cases hVal
+        | ok cur3 rest3 pc3 =>
+          rw [hE] at hVal
+          -- Extract defInit end set from hSafe.1
+          have hDefProg := hSafe.1
+          unfold checkSWProgDefInit at hDefProg
+          cases hDefB : checkSWStmtDefInit [0, 1, 2, 3] prog.body with
+          | none => rw [hDefB] at hDefProg; cases hDefProg
+          | some dEnd =>
+            rw [hDefB] at hDefProg
+            have hRetDef : prog.retSlot ∈ dEnd := List.contains_iff_mem.mp hDefProg
+            -- Prologue cursor
+            have hCur0 : LocalCursor chunks.flatten [] chunks 0 := ⟨by simp, Nat.zero_le _⟩
+            have ⟨hbPro, hCur1, hPc1, _⟩ := local_consumeBytesAt_sound hCur0 hP
+            -- Split prologueBytes: [0x53], [0x48,0x81,0xec] ++ u32le fb, storeSlot 0, 1, 2, 3
+            have hProSplit : prologueBytes prog.frameBytes =
+                [0x53] ++ (([0x48, 0x81, 0xec] ++ u32le prog.frameBytes) ++
+                (storeSlotBytes .rdi 0 ++ (storeSlotBytes .rsi 1 ++
+                (storeSlotBytes .rdx 2 ++ storeSlotBytes .rcx 3)))) := by
+              simp [prologueBytes]
+            rw [hProSplit] at hbPro
+            have ⟨hbPush, hbPro1⟩ := hasBytesAt_append.mp hbPro
+            have ⟨hbSub, hbPro2⟩ := hasBytesAt_append.mp hbPro1
+            have ⟨hbS0, hbPro3⟩ := hasBytesAt_append.mp hbPro2
+            have ⟨hbS1, hbPro4⟩ := hasBytesAt_append.mp hbPro3
+            have ⟨hbS2, hbS3⟩ := hasBytesAt_append.mp hbPro4
+            have hLenSub : ([0x48, 0x81, 0xec] ++ u32le prog.frameBytes).length = 7 := rfl
+            have hLenS0 : (storeSlotBytes .rdi 0).length = 8 := rfl
+            have hLenS1 : (storeSlotBytes .rsi 1).length = 8 := rfl
+            have hLenS2 : (storeSlotBytes .rdx 2).length = 8 := rfl
+            simp only [List.length_cons, List.length_nil, Nat.zero_add, hLenSub, hLenS0, hLenS1, hLenS2] at hbSub hbS0 hbS1 hbS2 hbS3
+            let s0 := initCallLinkState init writable stackLimit stackMem0
+            let s1 : CallLinkState :=
+              { s0 with rsp := s0.rsp - 8#64, stackDepth := s0.stackDepth + 8,
+                        maxStackUsed := Nat.max s0.maxStackUsed (s0.stackDepth + 8),
+                        savedRbx := s0.rbx :: s0.savedRbx, pc := s0.pc + 1 }
+            let s2 : CallLinkState :=
+              { s1 with rsp := s1.rsp - BitVec.ofNat 64 prog.frameBytes,
+                        stackDepth := s1.stackDepth + prog.frameBytes,
+                        stackAlloc := s1.stackAlloc + prog.frameBytes,
+                        maxStackUsed := Nat.max s1.maxStackUsed (s1.stackDepth + prog.frameBytes),
+                        pc := s1.pc + 7 }
+            let s3 : CallLinkState :=
+              { s2 with stackMem := writeU64 s2.stackMem (s2.rsp + BitVec.ofNat 64 (8 * 0)) (getSlotReg s2 .rdi),
+                        pc := s2.pc + 8 }
+            let s4 : CallLinkState :=
+              { s3 with stackMem := writeU64 s3.stackMem (s3.rsp + BitVec.ofNat 64 (8 * 1)) (getSlotReg s3 .rsi),
+                        pc := s3.pc + 8 }
+            let s5 : CallLinkState :=
+              { s4 with stackMem := writeU64 s4.stackMem (s4.rsp + BitVec.ofNat 64 (8 * 2)) (getSlotReg s4 .rdx),
+                        pc := s4.pc + 8 }
+            let s6 : CallLinkState :=
+              { s5 with stackMem := writeU64 s5.stackMem (s5.rsp + BitVec.ofNat 64 (8 * 3)) (getSlotReg s5 .rcx),
+                        pc := s5.pc + 8 }
+            have hPcS0 : s0.pc = 0 := rfl
+            have hPcS1 : s1.pc = 1 := rfl
+            have hPcS2 : s2.pc = 8 := rfl
+            have hPcS3 : s3.pc = 16 := rfl
+            have hPcS4 : s4.pc = 24 := rfl
+            have hPcS5 : s5.pc = 32 := rfl
+            have hAllocS2 : s2.stackAlloc = prog.frameBytes := by
+              change 0 + prog.frameBytes = prog.frameBytes; omega
+            have hDecPush := decode_pushRbx hbPush
+            have hEvPush : stepMachineStoreEvents chunks.flatten s0 = [] := by
+              unfold stepMachineStoreEvents; rw [hPcS0, hDecPush]
+            have hsPush : StepStoreWorldNonCall chunks.flatten s0 s1 :=
+              .pushRbx (st := s0) rfl (by rw [hPcS0]; exact hDecPush) (by change 0 + 8 ≤ stackLimit; omega)
+            have hRunPush : ExecStoreWorldLogged chunks.flatten 1 [] s0 s1 := by
+              rw [← hEvPush]; exact .single hsPush
+            have hDecSub := decode_subRsp (by omega) hbSub
+            have hEvSub : stepMachineStoreEvents chunks.flatten s1 = [] := by
+              unfold stepMachineStoreEvents; rw [hPcS1, hDecSub]
+            have hsSub : StepStoreWorldNonCall chunks.flatten s1 s2 :=
+              .subRspImm32 (st := s1) rfl (by rw [hPcS1]; exact hDecSub) (by change 0 + 8 + prog.frameBytes ≤ stackLimit; omega)
+            have hRunSub : ExecStoreWorldLogged chunks.flatten 1 [] s1 s2 := by
+              rw [← hEvSub]; exact .single hsSub
+            have hDecS0 := decode_storeSlot (r := .rdi) (s := 0) (by omega) hbS0
+            have hEvS0 : stepMachineStoreEvents chunks.flatten s2 = [] := by
+              unfold stepMachineStoreEvents; rw [hPcS2, hDecS0]
+            have hsS0 : StepStoreWorldNonCall chunks.flatten s2 s3 :=
+              .storeSlot (st := s2) rfl (by rw [hPcS2]; exact hDecS0) (by rw [hAllocS2]; omega)
+            have hRunS0 : ExecStoreWorldLogged chunks.flatten 1 [] s2 s3 := by
+              rw [← hEvS0]; exact .single hsS0
+            have hDecS1 := decode_storeSlot (r := .rsi) (s := 1) (by omega) hbS1
+            have hEvS1 : stepMachineStoreEvents chunks.flatten s3 = [] := by
+              unfold stepMachineStoreEvents; rw [hPcS3, hDecS1]
+            have hsS1 : StepStoreWorldNonCall chunks.flatten s3 s4 :=
+              .storeSlot (st := s3) rfl (by rw [hPcS3]; exact hDecS1) (by change s2.stackAlloc ≥ _; rw [hAllocS2]; omega)
+            have hRunS1 : ExecStoreWorldLogged chunks.flatten 1 [] s3 s4 := by
+              rw [← hEvS1]; exact .single hsS1
+            have hDecS2 := decode_storeSlot (r := .rdx) (s := 2) (by omega) hbS2
+            have hEvS2 : stepMachineStoreEvents chunks.flatten s4 = [] := by
+              unfold stepMachineStoreEvents; rw [hPcS4, hDecS2]
+            have hsS2 : StepStoreWorldNonCall chunks.flatten s4 s5 :=
+              .storeSlot (st := s4) rfl (by rw [hPcS4]; exact hDecS2) (by change s2.stackAlloc ≥ _; rw [hAllocS2]; omega)
+            have hRunS2 : ExecStoreWorldLogged chunks.flatten 1 [] s4 s5 := by
+              rw [← hEvS2]; exact .single hsS2
+            have hDecS3 := decode_storeSlot (r := .rcx) (s := 3) (by omega) hbS3
+            have hEvS3 : stepMachineStoreEvents chunks.flatten s5 = [] := by
+              unfold stepMachineStoreEvents; rw [hPcS5, hDecS3]
+            have hsS3 : StepStoreWorldNonCall chunks.flatten s5 s6 :=
+              .storeSlot (st := s5) rfl (by rw [hPcS5]; exact hDecS3) (by change s2.stackAlloc ≥ _; rw [hAllocS2]; omega)
+            have hRunS3 : ExecStoreWorldLogged chunks.flatten 1 [] s5 s6 := by
+              rw [← hEvS3]; exact .single hsS3
+            have hRunPro : ExecStoreWorldLogged chunks.flatten 6 [] s0 s6 :=
+              ((((hRunPush.trans hRunSub).trans hRunS0).trans hRunS1).trans hRunS2).trans hRunS3
+            have hProLen : (prologueBytes prog.frameBytes).length = 40 := by
+              simp [prologueBytes, storeSlotBytes, u32le]
+            have hPc6 : s6.pc = pc1 := by change 40 = pc1; omega
+            have hInv6 : SlotFrameInv s6 prog.numSlots prog.frameBytes [0, 1, 2, 3]
+                (initSlotEnv init.rdi init.rsi init.rdx init.rcx) { mem := init.mem0 } := by
+              refine ⟨rfl, hAllocS2, rfl, fun s hs _ => ?_⟩
+              simp only [List.mem_cons, List.mem_nil_iff, or_false] at hs
+              rcases hs with rfl | rfl | rfl | rfl
+              · change readU64 (writeU64 (writeU64 (writeU64 (writeU64 s2.stackMem
+                    (s2.rsp + BitVec.ofNat 64 (8 * 0)) init.rdi)
+                    (s2.rsp + BitVec.ofNat 64 (8 * 1)) init.rsi)
+                    (s2.rsp + BitVec.ofNat 64 (8 * 2)) init.rdx)
+                    (s2.rsp + BitVec.ofNat 64 (8 * 3)) init.rcx)
+                    (s2.rsp + BitVec.ofNat 64 (8 * 0)) = init.rdi
+                rw [readU64_writeU64_slot_ne _ _ 3 0 (by omega) (by omega) (by decide)]
+                rw [readU64_writeU64_slot_ne _ _ 2 0 (by omega) (by omega) (by decide)]
+                rw [readU64_writeU64_slot_ne _ _ 1 0 (by omega) (by omega) (by decide)]
+                exact NobleMemSem.readU64_writeU64_same _ _ _
+              · change readU64 (writeU64 (writeU64 (writeU64 (writeU64 s2.stackMem
+                    (s2.rsp + BitVec.ofNat 64 (8 * 0)) init.rdi)
+                    (s2.rsp + BitVec.ofNat 64 (8 * 1)) init.rsi)
+                    (s2.rsp + BitVec.ofNat 64 (8 * 2)) init.rdx)
+                    (s2.rsp + BitVec.ofNat 64 (8 * 3)) init.rcx)
+                    (s2.rsp + BitVec.ofNat 64 (8 * 1)) = init.rsi
+                rw [readU64_writeU64_slot_ne _ _ 3 1 (by omega) (by omega) (by decide)]
+                rw [readU64_writeU64_slot_ne _ _ 2 1 (by omega) (by omega) (by decide)]
+                exact NobleMemSem.readU64_writeU64_same _ _ _
+              · change readU64 (writeU64 (writeU64 (writeU64 (writeU64 s2.stackMem
+                    (s2.rsp + BitVec.ofNat 64 (8 * 0)) init.rdi)
+                    (s2.rsp + BitVec.ofNat 64 (8 * 1)) init.rsi)
+                    (s2.rsp + BitVec.ofNat 64 (8 * 2)) init.rdx)
+                    (s2.rsp + BitVec.ofNat 64 (8 * 3)) init.rcx)
+                    (s2.rsp + BitVec.ofNat 64 (8 * 2)) = init.rdx
+                rw [readU64_writeU64_slot_ne _ _ 3 2 (by omega) (by omega) (by decide)]
+                exact NobleMemSem.readU64_writeU64_same _ _ _
+              · change readU64 (writeU64 (writeU64 (writeU64 (writeU64 s2.stackMem
+                    (s2.rsp + BitVec.ofNat 64 (8 * 0)) init.rdi)
+                    (s2.rsp + BitVec.ofNat 64 (8 * 1)) init.rsi)
+                    (s2.rsp + BitVec.ofNat 64 (8 * 2)) init.rdx)
+                    (s2.rsp + BitVec.ofNat 64 (8 * 3)) init.rcx)
+                    (s2.rsp + BitVec.ofNat 64 (8 * 3)) = init.rcx
+                exact NobleMemSem.readU64_writeU64_same _ _ _
+            -- Execute body with logged store trace
+            have ⟨nB, stB, hRunB, hCur2, hPcB, _, hSDB, _, hRBB, _, _, hInvB⟩ :=
+              validateStoreWorldStmt_logged_sound chunks.flatten prog.numSlots prog.frameBytes
+                hFbGe hFbLim prog.body cur1 cur2 rest1 rest2 pc1 pc2 [0, 1, 2, 3] dEnd
+                s6 (initSlotEnv init.rdi init.rsi init.rdx init.rcx) { mem := init.mem0 }
+                hCur1 hB hSimp hDefB hSafe.2 hPc6 hInv6
+            -- Execute epilogue: loadSlot rax retSlot (8), addRsp fb (7), popRbx (1), ret (1)
+            have ⟨hbEpi, _, _, _⟩ := local_consumeBytesAt_sound hCur2 hE
+            have hEpiSplit : epilogueBytes prog.retSlot prog.frameBytes =
+                loadSlotBytes .rax prog.retSlot ++ (([0x48, 0x81, 0xc4] ++ u32le prog.frameBytes) ++
+                ([0x5b] ++ [0xc3])) := by
+              simp [epilogueBytes]
+            rw [hEpiSplit] at hbEpi
+            have ⟨hbRetL, hbEpi1⟩ := hasBytesAt_append.mp hbEpi
+            have ⟨hbAdd, hbEpi2⟩ := hasBytesAt_append.mp hbEpi1
+            have ⟨hbPop, hbRet⟩ := hasBytesAt_append.mp hbEpi2
+            have hS6Depth : s6.stackDepth = 8 + prog.frameBytes := by
+              change 0 + 8 + prog.frameBytes = 8 + prog.frameBytes; omega
+            rw [← hPcB] at hbRetL
+            have ⟨hRunEL, hInvEL⟩ := slotFrame_loadSlot chunks.flatten stB prog.numSlots prog.frameBytes
+              prog.retSlot .rax dEnd (execSwStoreTrace prog.body (initSlotEnv init.rdi init.rsi init.rdx init.rcx) { mem := init.mem0 }).2.1
+              (execSwStoreTrace prog.body (initSlotEnv init.rdi init.rsi init.rdx init.rcx) { mem := init.mem0 }).2.2
+              hInvB hFbGe hFbLim hRetLt hRetDef hbRetL
+            let stE1 : CallLinkState :=
+              { setSlotReg stB .rax ((execSwStoreTrace prog.body (initSlotEnv init.rdi init.rsi init.rdx init.rcx) { mem := init.mem0 }).2.1 prog.retSlot) with
+                pc := stB.pc + 8 }
+            let stE2 : CallLinkState :=
+              { stE1 with rsp := stE1.rsp + BitVec.ofNat 64 prog.frameBytes,
+                          stackDepth := stE1.stackDepth - prog.frameBytes,
+                          stackAlloc := stE1.stackAlloc - prog.frameBytes,
+                          pc := stE1.pc + 7 }
+            let stE3 : CallLinkState :=
+              { stE2 with rbx := s0.rbx, rsp := stE2.rsp + 8#64,
+                          stackDepth := stE2.stackDepth - 8, savedRbx := [], pc := stE2.pc + 1 }
+            let stE4 : CallLinkState := { stE3 with rsp := stE3.rsp + 8#64, halted := true }
+            have hLenRetL : (loadSlotBytes .rax prog.retSlot).length = 8 := rfl
+            rw [hLenRetL, ← hPcB] at hbAdd
+            have hDecAdd := decode_addRsp (by omega) hbAdd
+            have hEvAdd : stepMachineStoreEvents chunks.flatten stE1 = [] := by
+              unfold stepMachineStoreEvents; dsimp only [stE1]; rw [hDecAdd]
+            have hsAdd : StepStoreWorldNonCall chunks.flatten stE1 stE2 :=
+              .addRspImm32 (st := stE1) hInvEL.hHalted hDecAdd
+                (by rw [hInvEL.hAlloc]; exact Nat.le_refl _)
+                (by dsimp only [stE1, setSlotReg]; rw [hSDB, hS6Depth]; omega)
+            have hRunEA : ExecStoreWorldLogged chunks.flatten 1 [] stE1 stE2 := by
+              rw [← hEvAdd]; exact .single hsAdd
+            have hAddLen : ([0x48, 0x81, 0xc4] ++ u32le prog.frameBytes).length = 7 := rfl
+            rw [hLenRetL, hAddLen, ← hPcB] at hbPop
+            have hDecPop := decode_popRbx hbPop
+            have hEvPop : stepMachineStoreEvents chunks.flatten stE2 = [] := by
+              unfold stepMachineStoreEvents; dsimp only [stE2, stE1]; rw [hDecPop]
+            have hPopSaved : stE2.savedRbx = [s0.rbx] := by
+              dsimp only [stE2, stE1, setSlotReg]; exact hRBB
+            have hPopAlloc : stE2.stackAlloc = 0 := by
+              dsimp only [stE2]; rw [hInvEL.hAlloc, Nat.sub_self]
+            have hPopDepth : 8 ≤ stE2.stackDepth := by
+              dsimp only [stE2, stE1, setSlotReg]; rw [hSDB, hS6Depth]; omega
+            have hsPop : StepStoreWorldNonCall chunks.flatten stE2 stE3 :=
+              .popRbx (st := stE2) hInvEL.hHalted hDecPop hPopSaved hPopAlloc hPopDepth
+            have hRunEP : ExecStoreWorldLogged chunks.flatten 1 [] stE2 stE3 := by
+              rw [← hEvPop]; exact .single hsPop
+            have hPopLen : ([0x5b] : List UInt8).length = 1 := rfl
+            rw [hLenRetL, hAddLen, hPopLen, ← hPcB] at hbRet
+            have hDecRet := decode_ret hbRet
+            have hEvRet : stepMachineStoreEvents chunks.flatten stE3 = [] := by
+              unfold stepMachineStoreEvents; dsimp only [stE3, stE2, stE1]; rw [hDecRet]
+            have hRetDepth : stE3.stackDepth = 0 := by
+              dsimp only [stE3, stE2, stE1, setSlotReg]; rw [hSDB, hS6Depth]; omega
+            have hsRet : StepStoreWorldNonCall chunks.flatten stE3 stE4 :=
+              .ret (st := stE3) hInvEL.hHalted hDecRet hRetDepth hPopAlloc rfl
+            have hRunER : ExecStoreWorldLogged chunks.flatten 1 [] stE3 stE4 := by
+              rw [← hEvRet]; exact .single hsRet
+            have hRunAll : ExecStoreWorldLogged chunks.flatten (6 + nB + 4)
+                (execSwStoreTrace prog.body (initSlotEnv init.rdi init.rsi init.rdx init.rcx) { mem := init.mem0 }).1
+                s0 stE4 := by
+              simpa using (hRunPro.trans hRunB).trans (((hRunEL.trans hRunEA).trans hRunEP).trans hRunER)
+            exact ⟨6 + nB + 4, stE4, hRunAll, rfl, rfl, hInvEL.hMem⟩
+  · cases hVal
+
+/-- **Machine-Instruction Store-Order Bridge (`smp_tso_spsc_machine_store_trace_eq_ast`)**:
+Connects the verbatim 1,002-byte x86-64 machine code (`smpSpscChunks.flatten`) directly to
+`execSwStoreTrace smpSpscProg.body`:
+1. Over arbitrary `(stackMem0 : Mem)` and universal `havoc`, `smpSpscChunks.flatten` executes
+   under `ExecStoreWorldLogged` (recording EVERY decoded `48 89 04 0f` `movq %rax, (%rdi,%rcx)`
+   instruction in strict program order) with exact store trace equal to
+   `(execSwStoreTrace smpSpscProg.body ...).1`.
+2. For EVERY halting `ExecStoreWorldLinked smpSpscChunks.flatten [] havoc` run from the same
+   initial state, its unique decoded x86-64 machine-instruction store trace `log` is guaranteed
+   identical to `(execSwStoreTrace smpSpscProg.body ...).1`! -/
+theorem smp_tso_spsc_machine_store_trace_eq_ast
+    (init : MemAbiInitState) (writable : List MemRange) (stackLimit : Nat)
+    (stackMem0 : Mem)
+    (hstack : 264 ≤ stackLimit)
+    (hpre : SWEntryPreSat smpSpscEntryPre init writable) :
+    let tr := execSwStoreTrace smpSpscProg.body (initSlotEnv init.rdi init.rsi init.rdx init.rcx) { mem := init.mem0 }
+    (∃ (steps : Nat) (post : CallLinkState),
+      ExecStoreWorldLogged smpSpscChunks.flatten steps tr.1
+        (initCallLinkState init writable stackLimit stackMem0) post ∧
+      post.halted = true ∧
+      post.rax = tr.2.1 smpSpscProg.retSlot ∧
+      post.mem = tr.2.2.mem) ∧
+    (∀ (havoc : Nat → CallerSavedHavoc) (steps : Nat) (post : CallLinkState),
+      ExecStoreWorldLinked smpSpscChunks.flatten [] havoc steps
+        (initCallLinkState init writable stackLimit stackMem0) post →
+      post.halted = true →
+      ExecStoreWorldLogged smpSpscChunks.flatten steps tr.1
+        (initCallLinkState init writable stackLimit stackMem0) post) := by
+  have hSafe := checkStoreWorldSafe_sound smpSpscProg [] smpSpscEntryPre
+    smpSpsc_safe init writable hpre
+  have hLogged := validateStoreWorldProg_logged_sound smpSpscProg smpSpscChunks
+    smpSpsc_validate_prog smpSpsc_simple_logged init writable stackLimit stackMem0 hstack hSafe
+  refine ⟨hLogged, fun havoc steps post hExec hHalt => ?_⟩
+  rcases hLogged with ⟨steps0, post0, hLog0, hHalt0, _, _⟩
+  rcases ExecStoreWorldLinked_nil_to_logged hExec with ⟨log, hLog⟩
+  rcases execStoreWorldLogged_unique_halted hLog hHalt hLog0 hHalt0 with ⟨rfl, rfl, rfl⟩
+  exact hLog
+
+/-- Machine-instruction store-order theorem for `op = 0` (`try_push`, space available):
+on verbatim 1,002-byte x86-64 machine code `smpSpscChunks.flatten`, the ONLY RAM store
+instructions (`48 89 04 0f`) executed are:
+  1. Payload store to `init.rdi + (((tail &&& 255) <<< 3) + 128)` with value `init.rcx`
+  2. Tail release-store to `init.rdi + 64` with value `tail + 1`
+strictly in that hardware program order! -/
+theorem smpSpsc_machine_push_store_order_payload_before_tail
+    (init : MemAbiInitState) (writable : List MemRange) (stackLimit : Nat)
+    (stackMem0 : Mem)
+    (hstack : 264 ≤ stackLimit)
+    (hpre : SWEntryPreSat smpSpscEntryPre init writable)
+    (hOp : init.rdx = 0#64)
+    (hSpace : BitVec.ult (readU64 init.mem0 (init.rdi + 64#64) - readU64 init.mem0 init.rdi) 256#64 = true) :
+    let tail := readU64 init.mem0 (init.rdi + 64#64)
+    let slotOff := ((tail &&& 255#64) <<< 3#64) + 128#64
+    ∃ (steps : Nat) (post : CallLinkState),
+      ExecStoreWorldLogged smpSpscChunks.flatten steps
+        [(init.rdi + slotOff, init.rcx), (init.rdi + 64#64, tail + 1#64)]
+        (initCallLinkState init writable stackLimit stackMem0) post ∧
+      post.halted = true ∧
+      post.rax = 0#64 ∧
+      post.mem = writeU64 (writeU64 init.mem0 (init.rdi + slotOff) init.rcx) (init.rdi + 64#64) (tail + 1#64) := by
+  have ⟨hLog, _⟩ := smp_tso_spsc_machine_store_trace_eq_ast init writable stackLimit stackMem0 hstack hpre
+  rcases hLog with ⟨steps, post, hExec, hHalt, hRax, hMem⟩
+  rw [hOp] at hExec hRax hMem
+  have ⟨hTr, hRet, hMemEq⟩ := smpSpsc_push_store_order_payload_before_tail init.rdi init.rsi init.rcx init.mem0 hSpace
+  rw [hTr] at hExec; rw [hRet] at hRax; rw [hMemEq] at hMem
+  exact ⟨steps, post, hExec, hHalt, hRax, hMem⟩
+
+/-- Machine-instruction store-order theorem for `op = 1` (`try_pop`, non-empty):
+on verbatim 1,002-byte x86-64 machine code `smpSpscChunks.flatten`, the ONLY RAM store
+instructions (`48 89 04 0f`) executed are:
+  1. Output store to `init.rsi` with loaded payload `v`
+  2. Head release-store to `init.rdi` with value `head + 1`
+strictly in that hardware program order! -/
+theorem smpSpsc_machine_pop_store_order_out_before_head
+    (init : MemAbiInitState) (writable : List MemRange) (stackLimit : Nat)
+    (stackMem0 : Mem)
+    (hstack : 264 ≤ stackLimit)
+    (hpre : SWEntryPreSat smpSpscEntryPre init writable)
+    (hOp : init.rdx = 1#64)
+    (hNonEmpty : BitVec.ult (readU64 init.mem0 init.rdi) (readU64 init.mem0 (init.rdi + 64#64)) = true) :
+    let head := readU64 init.mem0 init.rdi
+    let slotOff := ((head &&& 255#64) <<< 3#64) + 128#64
+    let v := readU64 init.mem0 (init.rdi + slotOff)
+    ∃ (steps : Nat) (post : CallLinkState),
+      ExecStoreWorldLogged smpSpscChunks.flatten steps
+        [(init.rsi, v), (init.rdi, head + 1#64)]
+        (initCallLinkState init writable stackLimit stackMem0) post ∧
+      post.halted = true ∧
+      post.rax = 0#64 ∧
+      post.mem = writeU64 (writeU64 init.mem0 init.rsi v) init.rdi (head + 1#64) := by
+  have ⟨hLog, _⟩ := smp_tso_spsc_machine_store_trace_eq_ast init writable stackLimit stackMem0 hstack hpre
+  rcases hLog with ⟨steps, post, hExec, hHalt, hRax, hMem⟩
+  rw [hOp] at hExec hRax hMem
+  have ⟨hTr, hRet, hMemEq⟩ := smpSpsc_pop_store_order_out_before_head init.rdi init.rsi init.rcx init.mem0 hNonEmpty
+  rw [hTr] at hExec; rw [hRet] at hRax; rw [hMemEq] at hMem
+  exact ⟨steps, post, hExec, hHalt, hRax, hMem⟩
+
+/-- Machine-instruction fail-closed zero-store theorem: on full push, empty pop, or invalid op,
+the verbatim 1,002-byte x86-64 binary `smpSpscChunks.flatten` executes ZERO `storeMem` instructions! -/
+theorem smpSpsc_machine_fail_closed_zero_stores
+    (init : MemAbiInitState) (writable : List MemRange) (stackLimit : Nat)
+    (stackMem0 : Mem)
+    (hstack : 264 ≤ stackLimit)
+    (hpre : SWEntryPreSat smpSpscEntryPre init writable)
+    (hFail :
+      (init.rdx = 0#64 ∧ BitVec.ult (readU64 init.mem0 (init.rdi + 64#64) - readU64 init.mem0 init.rdi) 256#64 = false) ∨
+      (init.rdx = 1#64 ∧ BitVec.ult (readU64 init.mem0 init.rdi) (readU64 init.mem0 (init.rdi + 64#64)) = false) ∨
+      (init.rdx ≠ 0#64 ∧ init.rdx ≠ 1#64)) :
+    ∃ (steps : Nat) (post : CallLinkState),
+      ExecStoreWorldLogged smpSpscChunks.flatten steps []
+        (initCallLinkState init writable stackLimit stackMem0) post ∧
+      post.halted = true ∧
+      post.mem = init.mem0 := by
+  have ⟨hLog, _⟩ := smp_tso_spsc_machine_store_trace_eq_ast init writable stackLimit stackMem0 hstack hpre
+  rcases hLog with ⟨steps, post, hExec, hHalt, _, hMem⟩
+  rcases hFail with ⟨hOp, hFull⟩ | ⟨hOp, hEmpty⟩ | ⟨hNe0, hNe1⟩
+  · rw [hOp] at hExec hMem
+    have ⟨hTr, _, hMemEq⟩ := smpSpsc_push_full_fail_closed init.rdi init.rsi init.rcx init.mem0 hFull
+    rw [hTr] at hExec; rw [hMemEq] at hMem
+    exact ⟨steps, post, hExec, hHalt, hMem⟩
+  · rw [hOp] at hExec hMem
+    have ⟨hTr, _, hMemEq⟩ := smpSpsc_pop_empty_fail_closed init.rdi init.rsi init.rcx init.mem0 hEmpty
+    rw [hTr] at hExec; rw [hMemEq] at hMem
+    exact ⟨steps, post, hExec, hHalt, hMem⟩
+  · have ⟨hTr, _, hMemEq⟩ := smpSpsc_invalid_op_fail_closed init.rdi init.rsi init.rdx init.rcx init.mem0 hNe0 hNe1
+    rw [hTr] at hExec; rw [hMemEq] at hMem
+    exact ⟨steps, post, hExec, hHalt, hMem⟩
+
 /-! ============================================================================
     SECTION 3: Byte-Addressable x86-64 TSO Operational Memory Model
                (Directly over `NobleMemSem.Mem` for Zero-Impedance Composition)
@@ -696,6 +2203,22 @@ def tsoDrain (s : TsoState) (c : CoreId) : TsoState :=
   | w :: rest =>
     { sharedMem := writeU64 s.sharedMem w.addr w.val
       sb := fun c' => if c' == c then rest else s.sb c' }
+
+/-- Queue an ordered list of machine-level `(addr, val)` 64-bit stores into core `c`'s FIFO
+store buffer in exact program execution order (`applyTsoWrites`). -/
+def applyTsoWrites (s : TsoState) (c : CoreId) : List (BitVec 64 × BitVec 64) → TsoState
+  | [] => s
+  | (a, v) :: rest => applyTsoWrites (tsoWrite s c a v) c rest
+
+/-- Drain `n` oldest entries from core `c`'s FIFO store buffer into coherent `sharedMem`. -/
+def tsoDrainN : Nat → TsoState → CoreId → TsoState
+  | 0, s, _ => s
+  | n + 1, s, c => tsoDrainN n (tsoDrain s c) c
+
+/-- Sequentially commit a list of aligned 64-bit `TsoWrite` entries into `mem`. -/
+def commitWritesMem (m : Mem) : List TsoWrite → Mem
+  | [] => m
+  | w :: rest => commitWritesMem (writeU64 m w.addr w.val) rest
 
 private theorem writeU64Cond_true_eq (m : Mem) (p v : BitVec 64) :
     writeU64Cond true m p v = writeU64 m p v := by
@@ -858,39 +2381,46 @@ def canonicalConsWrites (L : RingLayout) (lo hi : Nat) : List TsoWrite :=
     []
 termination_by hi - lo
 
-/-- Arbitrary interleaved multi-core x86-64 TSO transition relation (`TsoStep`), including:
-1. `prodPush`: Producer plain aligned writes (`payload` then `tail + 1`) into FIFO store buffer (zero `mfence`!).
-2. `consAcquire`: Consumer observes `consHead < tail`, acquires slot `consHead % cap` as `.consumerOwned`,
-   reads exact payload via `tsoRead`.
-3. `consLocalExec`: Consumer runs ANY frame-preserving sequential step (e.g. verified `X86_64StoreWorldSem`
-   kernel!) modifying `sharedMem` strictly inside `consArena` and the exclusively `.consumerOwned` slot.
-4. `consRelease`: Consumer publishes `head + 1` into its FIFO store buffer and releases ownership.
-5. `prodLocalExec`: Producer runs ANY frame-preserving sequential step modifying `sharedMem` strictly inside
-   `prodArena`.
+/-- Arbitrary interleaved multi-core x86-64 TSO transition relation (`TsoStep`), with all
+ring-protocol guards and index updates phrased strictly in terms of `tsoRead` (exercising
+store-buffer forwarding `sbLookupNewest = some v` on undrained `tailAddr`/`headAddr` writes):
+1. `prodPush`: Producer reads `tail` & `head` via `tsoRead`, checks space, and queues plain
+   aligned writes (`payload`, then `tail + 1`) into its FIFO store buffer (zero `mfence`!).
+2. `consAcquire`: Consumer reads `head` & `tail` via `tsoRead`, observes `head < tail`,
+   acquires slot `head % cap` as `.consumerOwned`, and reads the payload via `tsoRead`.
+3. `consLocalExec`: Consumer runs ANY frame-preserving sequential step (e.g. verified
+   `X86_64StoreWorldSem` kernel!) modifying `sharedMem` strictly inside `consArena` and the
+   exclusively `.consumerOwned` slot (justified for TSO-buffered local writes by
+   `tso_buffered_local_writes_equiv_and_safe_drain` below).
+4. `consRelease`: Consumer reads `head` via `tsoRead`, publishes `head + 1` into its FIFO
+   store buffer, and releases ownership.
+5. `prodLocalExec`: Producer runs ANY frame-preserving sequential step modifying `sharedMem`
+   strictly inside `prodArena` (justified for TSO-buffered local writes by
+   `tso_buffered_local_writes_equiv_and_safe_drain` below).
 6. `drainProducer` / `drainConsumer`: Nondeterministic x86-64 TSO FIFO store-buffer flush of oldest entry. -/
 inductive TsoStep (L : RingLayout) : SpscTsoState L → SpscTsoState L → Prop where
   | prodPush (s : SpscTsoState L) (payload : BitVec 64)
-      (hSpace : s.prodTail - (tsoRead s.tso .producer L.headAddr).toNat < L.cap)
-      (hNoWrap : s.prodTail + 1 < 2 ^ 64) :
+      (hSpace : (tsoRead s.tso .producer L.tailAddr).toNat - (tsoRead s.tso .producer L.headAddr).toNat < L.cap)
+      (hNoWrap : (tsoRead s.tso .producer L.tailAddr).toNat + 1 < 2 ^ 64) :
       TsoStep L s {
-        tso := tsoWrite (tsoWrite s.tso .producer (L.slotAddr (s.prodTail % L.cap)) payload)
-                        .producer L.tailAddr (BitVec.ofNat 64 (s.prodTail + 1))
+        tso := tsoWrite (tsoWrite s.tso .producer (L.slotAddr ((tsoRead s.tso .producer L.tailAddr).toNat % L.cap)) payload)
+                        .producer L.tailAddr (tsoRead s.tso .producer L.tailAddr + 1#64)
         enqueued := s.enqueued ++ [payload]
         dequeued := s.dequeued
-        prodTail := s.prodTail + 1
+        prodTail := (tsoRead s.tso .producer L.tailAddr).toNat + 1
         consHead := s.consHead
         activeConsSlot := s.activeConsSlot
       }
   | consAcquire (s : SpscTsoState L)
       (hIdle : s.activeConsSlot = none)
-      (hNonEmpty : s.consHead < (tsoRead s.tso .consumer L.tailAddr).toNat) :
+      (hNonEmpty : (tsoRead s.tso .consumer L.headAddr).toNat < (tsoRead s.tso .consumer L.tailAddr).toNat) :
       TsoStep L s {
         tso := s.tso
         enqueued := s.enqueued
-        dequeued := s.dequeued ++ [tsoRead s.tso .consumer (L.slotAddr (s.consHead % L.cap))]
+        dequeued := s.dequeued ++ [tsoRead s.tso .consumer (L.slotAddr ((tsoRead s.tso .consumer L.headAddr).toNat % L.cap))]
         prodTail := s.prodTail
         consHead := s.consHead
-        activeConsSlot := some s.consHead
+        activeConsSlot := some (tsoRead s.tso .consumer L.headAddr).toNat
       }
   | consLocalExec (s : SpscTsoState L) (c : Nat) (mem' : Mem)
       (hActive : s.activeConsSlot = some c)
@@ -899,11 +2429,11 @@ inductive TsoStep (L : RingLayout) : SpscTsoState L → SpscTsoState L → Prop 
   | consRelease (s : SpscTsoState L) (c : Nat)
       (hActive : s.activeConsSlot = some c) :
       TsoStep L s {
-        tso := tsoWrite s.tso .consumer L.headAddr (BitVec.ofNat 64 (s.consHead + 1))
+        tso := tsoWrite s.tso .consumer L.headAddr (tsoRead s.tso .consumer L.headAddr + 1#64)
         enqueued := s.enqueued
         dequeued := s.dequeued
         prodTail := s.prodTail
-        consHead := s.consHead + 1
+        consHead := (tsoRead s.tso .consumer L.headAddr).toNat + 1
         activeConsSlot := none
       }
   | prodLocalExec (s : SpscTsoState L) (mem' : Mem)
@@ -1108,6 +2638,34 @@ private theorem sbLookupNewest_canonicalConsWrites_ne
   · rw [canonicalConsWrites_neg L lo hi h]; rfl
 termination_by hi - lo
 
+/-- Store-buffer forwarding (`sbLookupNewest = some v`) on Producer's `canonicalProdWrites`:
+whenever `lo < hi`, the newest write to `L.tailAddr` in the FIFO store buffer is `BitVec.ofNat 64 hi`! -/
+private theorem sbLookupNewest_canonicalProdWrites_tail
+    (L : RingLayout) (enq : List (BitVec 64)) (lo hi : Nat) (hLt : lo < hi) :
+    sbLookupNewest (canonicalProdWrites L enq lo hi) L.tailAddr = some (BitVec.ofNat 64 hi) := by
+  rw [canonicalProdWrites_pos L enq lo hi hLt]
+  by_cases hNext : lo + 1 < hi
+  · have ih := sbLookupNewest_canonicalProdWrites_tail L enq (lo + 1) hi hNext
+    simp only [sbLookupNewest, ih]
+  · have hEq : lo + 1 = hi := by omega
+    rw [canonicalProdWrites_neg L enq (lo + 1) hi hNext]
+    simp [sbLookupNewest, hEq]
+termination_by hi - lo
+
+/-- Store-buffer forwarding (`sbLookupNewest = some v`) on Consumer's `canonicalConsWrites`:
+whenever `lo < hi`, the newest write to `L.headAddr` in the FIFO store buffer is `BitVec.ofNat 64 hi`! -/
+private theorem sbLookupNewest_canonicalConsWrites_head
+    (L : RingLayout) (lo hi : Nat) (hLt : lo < hi) :
+    sbLookupNewest (canonicalConsWrites L lo hi) L.headAddr = some (BitVec.ofNat 64 hi) := by
+  rw [canonicalConsWrites_pos L lo hi hLt]
+  by_cases hNext : lo + 1 < hi
+  · have ih := sbLookupNewest_canonicalConsWrites_head L (lo + 1) hi hNext
+    simp only [sbLookupNewest, ih]
+  · have hEq : lo + 1 = hi := by omega
+    rw [canonicalConsWrites_neg L (lo + 1) hi hNext]
+    simp [sbLookupNewest, hEq]
+termination_by hi - lo
+
 private theorem canonicalProdWrites_append_one
     (L : RingLayout) (enq : List (BitVec 64)) (lo hi : Nat) (msg : BitVec 64)
     (hLen : enq.length = hi) (hLe : lo ≤ hi) :
@@ -1220,6 +2778,90 @@ private theorem cons_reads_slot {L : RingLayout} (hWf : WfLayout L)
   unfold tsoRead
   rw [hInv.hConsSb, sbLookupNewest_canonicalConsWrites_ne L _ _ (L.slotAddr i) (slot_ne_head L hWf i hi)]
 
+/-- **Store-Buffer Forwarding Hit (Producer `tailAddr`)**:
+Whenever Producer has undrained writes (`visTail s < s.prodTail`), `sbLookupNewest` genuinely
+takes its `some v` store-buffer-forwarding branch and returns `some (BitVec.ofNat 64 s.prodTail)`! -/
+theorem prod_tsoRead_tail_forwarding_hit {L : RingLayout} {s : SpscTsoState L}
+    (hInv : SpscTsoInv L s) (hUndrained : visTail s < s.prodTail) :
+    sbLookupNewest (s.tso.sb .producer) L.tailAddr = some (BitVec.ofNat 64 s.prodTail) := by
+  cases hInv.hProdSb with
+  | inl hEq =>
+    rw [hEq]
+    exact sbLookupNewest_canonicalProdWrites_tail L s.enqueued (visTail s) s.prodTail hUndrained
+  | inr hCase =>
+    rcases hCase with ⟨_, _, hEq⟩
+    rw [hEq]
+    by_cases hMore : visTail s + 1 < s.prodTail
+    · have hTail := sbLookupNewest_canonicalProdWrites_tail L s.enqueued (visTail s + 1) s.prodTail hMore
+      simp only [sbLookupNewest, hTail]
+    · have hEqTail : visTail s + 1 = s.prodTail := by omega
+      rw [canonicalProdWrites_neg L s.enqueued (visTail s + 1) s.prodTail hMore]
+      simp [sbLookupNewest, hEqTail]
+
+/-- **Store-Buffer Forwarding Hit (Consumer `headAddr`)**:
+Whenever Consumer has undrained writes (`visHead s < s.consHead`), `sbLookupNewest` genuinely
+takes its `some v` store-buffer-forwarding branch and returns `some (BitVec.ofNat 64 s.consHead)`! -/
+theorem cons_tsoRead_head_forwarding_hit {L : RingLayout} {s : SpscTsoState L}
+    (hInv : SpscTsoInv L s) (hUndrained : visHead s < s.consHead) :
+    sbLookupNewest (s.tso.sb .consumer) L.headAddr = some (BitVec.ofNat 64 s.consHead) := by
+  rw [hInv.hConsSb]
+  exact sbLookupNewest_canonicalConsWrites_head L (visHead s) s.consHead hUndrained
+
+/-- **Producer Own-Tail Read Theorem (`prod_reads_prodTail`)**:
+Under `SpscTsoInv`, Producer's `tsoRead` of `L.tailAddr` ALWAYS equals `BitVec.ofNat 64 s.prodTail`
+(with `.toNat = s.prodTail`), via store-buffer forwarding (`some v`) when `visTail s < s.prodTail`
+and coherent `sharedMem` (`none`) when `visTail s = s.prodTail`. -/
+theorem prod_reads_prodTail {L : RingLayout} {s : SpscTsoState L}
+    (hInv : SpscTsoInv L s) :
+    tsoRead s.tso .producer L.tailAddr = BitVec.ofNat 64 s.prodTail ∧
+    (tsoRead s.tso .producer L.tailAddr).toNat = s.prodTail := by
+  have hBv : tsoRead s.tso .producer L.tailAddr = BitVec.ofNat 64 s.prodTail := by
+    by_cases hLt : visTail s < s.prodTail
+    · unfold tsoRead
+      rw [prod_tsoRead_tail_forwarding_hit hInv hLt]
+    · have hEqV : visTail s = s.prodTail := by have := hInv.hOrder; omega
+      have hEmpty : s.tso.sb .producer = [] := by
+        cases hInv.hProdSb with
+        | inl hEq => rw [hEq, canonicalProdWrites_neg L s.enqueued (visTail s) s.prodTail hLt]
+        | inr hCase => exact absurd hCase.1 hLt
+      unfold tsoRead
+      rw [hEmpty]
+      dsimp only [sbLookupNewest]
+      rw [← hEqV]
+      unfold visTail
+      exact BitVec.eq_of_toNat_eq (by simp)
+  exact ⟨hBv, by rw [hBv]; exact bv64_toNat_ofNat_lt hInv.hNoWrap⟩
+
+/-- **Consumer Own-Head Read Theorem (`cons_reads_consHead`)**:
+Under `SpscTsoInv`, Consumer's `tsoRead` of `L.headAddr` ALWAYS equals `BitVec.ofNat 64 s.consHead`
+(with `.toNat = s.consHead`), via store-buffer forwarding (`some v`) when `visHead s < s.consHead`
+and coherent `sharedMem` (`none`) when `visHead s = s.consHead`. -/
+theorem cons_reads_consHead {L : RingLayout} {s : SpscTsoState L}
+    (hInv : SpscTsoInv L s) :
+    tsoRead s.tso .consumer L.headAddr = BitVec.ofNat 64 s.consHead ∧
+    (tsoRead s.tso .consumer L.headAddr).toNat = s.consHead := by
+  have hHeadLt : s.consHead < 2 ^ 64 := by
+    have := deqCount_ge_consHead s; have := hInv.hOrder; have := hInv.hNoWrap; omega
+  have hBv : tsoRead s.tso .consumer L.headAddr = BitVec.ofNat 64 s.consHead := by
+    by_cases hLt : visHead s < s.consHead
+    · unfold tsoRead
+      rw [cons_tsoRead_head_forwarding_hit hInv hLt]
+    · have hEqV : visHead s = s.consHead := by have := hInv.hOrder; omega
+      have hEmpty : s.tso.sb .consumer = [] := by
+        rw [hInv.hConsSb, canonicalConsWrites_neg L (visHead s) s.consHead hLt]
+      unfold tsoRead
+      rw [hEmpty]
+      dsimp only [sbLookupNewest]
+      rw [← hEqV]
+      unfold visHead
+      exact BitVec.eq_of_toNat_eq (by simp)
+  exact ⟨hBv, by rw [hBv]; exact bv64_toNat_ofNat_lt hHeadLt⟩
+
+private theorem bv64_ofNat_add_one (n : Nat) :
+    BitVec.ofNat 64 n + 1#64 = BitVec.ofNat 64 (n + 1) := by
+  apply BitVec.eq_of_toNat_eq
+  simp [BitVec.toNat_add, BitVec.toNat_ofNat]
+
 /-- Base case: `spscInit L m0` satisfies `SpscTsoInv L`. -/
 theorem spscTsoInv_init (L : RingLayout) (_hWf : WfLayout L) (m0 : Mem) :
     SpscTsoInv L (spscInit L m0) := by
@@ -1262,7 +2904,11 @@ theorem spscTsoInv_step {L : RingLayout} (hWf : WfLayout L) {s1 s2 : SpscTsoStat
   cases hStep with
   | prodPush payload hSpace hNoWrap =>
     have hReadH := prod_reads_visHead hWf hInv
-    rw [hReadH] at hSpace
+    have ⟨hReadTBv, hReadTNat⟩ := prod_reads_prodTail hInv
+    rw [hReadH, hReadTNat] at hSpace
+    rw [hReadTNat] at hNoWrap
+    have hTailAdd : tsoRead s1.tso .producer L.tailAddr + 1#64 = BitVec.ofNat 64 (s1.prodTail + 1) := by
+      rw [hReadTBv, bv64_ofNat_add_one]
     have hProdSb' : ProdSbShape L
         { tso := tsoWrite (tsoWrite s1.tso .producer (L.slotAddr (s1.prodTail % L.cap)) payload)
                           .producer L.tailAddr (BitVec.ofNat 64 (s1.prodTail + 1))
@@ -1292,6 +2938,7 @@ theorem spscTsoInv_step {L : RingLayout} (hWf : WfLayout L) {s1 s2 : SpscTsoStat
           congr 1
           exact (canonicalProdWrites_append_one L s1.enqueued (visTail s1 + 1) s1.prodTail payload
             hInv.hEnqLen (by omega)).symm
+    rw [hReadTNat, hTailAdd]
     exact {
       hOrder := ⟨hInv.hOrder.1, hInv.hOrder.2.1, by change visTail s1 ≤ s1.prodTail + 1; have := hInv.hOrder; omega⟩
       hActiveForm := hInv.hActiveForm
@@ -1317,7 +2964,8 @@ theorem spscTsoInv_step {L : RingLayout} (hWf : WfLayout L) {s1 s2 : SpscTsoStat
     }
   | consAcquire hIdle hNonEmpty =>
     have hReadT := cons_reads_visTail hInv
-    rw [hReadT] at hNonEmpty
+    have ⟨_, hReadHNat⟩ := cons_reads_consHead hInv
+    rw [hReadT, hReadHNat] at hNonEmpty
     have hDC1 : deqCount s1 = s1.consHead := by simp [deqCount, hIdle]
     have hMod : s1.consHead % L.cap < L.cap := Nat.mod_lt _ hWf.hCapPos
     have hMsgEq : tsoRead s1.tso .consumer (L.slotAddr (s1.consHead % L.cap)) =
@@ -1330,6 +2978,7 @@ theorem spscTsoInv_step {L : RingLayout} (hWf : WfLayout L) {s1 s2 : SpscTsoStat
       have hLenLt : s1.consHead < s1.enqueued.length := by
         rw [hInv.hEnqLen]; have := hInv.hOrder; omega
       exact (take_append_one_eq hLenLt).symm
+    rw [hReadHNat]
     exact {
       hOrder := by
         refine ⟨hInv.hOrder.1, ?_, hInv.hOrder.2.2⟩
@@ -1405,6 +3054,10 @@ theorem spscTsoInv_step {L : RingLayout} (hWf : WfLayout L) {s1 s2 : SpscTsoStat
     }
   | consRelease c hActive =>
     have hDC1 : deqCount s1 = s1.consHead + 1 := by simp [deqCount, hActive]
+    have ⟨hReadHBv, hReadHNat⟩ := cons_reads_consHead hInv
+    have hHeadAdd : tsoRead s1.tso .consumer L.headAddr + 1#64 = BitVec.ofNat 64 (s1.consHead + 1) := by
+      rw [hReadHBv, bv64_ofNat_add_one]
+    rw [hReadHNat, hHeadAdd]
     exact {
       hOrder := by
         have hOrd := hInv.hOrder
@@ -1783,17 +3436,18 @@ theorem smp_tso_fifo_conservation_and_bounded_capacity
 
 /-! ### Theorem 4: Sequential Lift / Compositionality with `X86_64StoreWorldSem` -/
 
-/-- A Producer-side concurrent action (`prodPush`, `prodLocalExec`, or `drainProducer`). -/
+/-- A Producer-side concurrent action (`prodPush`, `prodLocalExec`, or `drainProducer`),
+with `prodPush` reading `tailAddr` & `headAddr` strictly via `tsoRead`. -/
 inductive ProducerOnlyStep (L : RingLayout) : SpscTsoState L → SpscTsoState L → Prop where
   | prodPush (s : SpscTsoState L) (payload : BitVec 64)
-      (hSpace : s.prodTail - (tsoRead s.tso .producer L.headAddr).toNat < L.cap)
-      (hNoWrap : s.prodTail + 1 < 2 ^ 64) :
+      (hSpace : (tsoRead s.tso .producer L.tailAddr).toNat - (tsoRead s.tso .producer L.headAddr).toNat < L.cap)
+      (hNoWrap : (tsoRead s.tso .producer L.tailAddr).toNat + 1 < 2 ^ 64) :
       ProducerOnlyStep L s {
-        tso := tsoWrite (tsoWrite s.tso .producer (L.slotAddr (s.prodTail % L.cap)) payload)
-                        .producer L.tailAddr (BitVec.ofNat 64 (s.prodTail + 1))
+        tso := tsoWrite (tsoWrite s.tso .producer (L.slotAddr ((tsoRead s.tso .producer L.tailAddr).toNat % L.cap)) payload)
+                        .producer L.tailAddr (tsoRead s.tso .producer L.tailAddr + 1#64)
         enqueued := s.enqueued ++ [payload]
         dequeued := s.dequeued
-        prodTail := s.prodTail + 1
+        prodTail := (tsoRead s.tso .producer L.tailAddr).toNat + 1
         consHead := s.consHead
         activeConsSlot := s.activeConsSlot
       }
@@ -2025,5 +3679,492 @@ theorem smp_tso_layout_nonvacuous : NobleNonVacuous WfLayout :=
       hDisjRP   := by decide
       hDisjRC   := by decide
       hDisjPC   := by decide }
+
+/-! ============================================================================
+    SECTION 6: End-to-End Machine-Code-to-TSO Bridge & Buffered Local-Write
+               Observational Equivalence (Closures for P1-2 & P2-2)
+    ============================================================================ -/
+
+private theorem bv64_slotOff_eq_ring256 (x : BitVec 64) :
+    ((x &&& 255#64) <<< 3#64) + 128#64 = BitVec.ofNat 64 (128 + x.toNat % 256 * 8) := by
+  have hAnd : (x &&& 255#64).toNat = x.toNat % 256 := by
+    rw [BitVec.toNat_and]
+    simpa using Nat.and_two_pow_sub_one_eq_mod x.toNat 8
+  have hShl : ((x &&& 255#64) <<< 3#64).toNat = x.toNat % 256 * 8 := by
+    change ((x &&& 255#64) <<< (3#64 : BitVec 64).toNat).toNat = x.toNat % 256 * 8
+    rw [BitVec.toNat_shiftLeft]
+    simp only [hAnd, BitVec.toNat_ofNat]
+    have hMod : x.toNat % 256 < 256 := Nat.mod_lt _ (by decide)
+    rw [Nat.shiftLeft_eq]
+    have hPow8 : 2 ^ (3 % 2 ^ 64) = 8 := by decide
+    rw [hPow8]
+    omega
+  apply BitVec.eq_of_toNat_eq
+  simp only [BitVec.toNat_add, BitVec.toNat_ofNat, hShl]
+  have hMod : x.toNat % 256 < 256 := Nat.mod_lt _ (by decide)
+  omega
+
+/-- **Machine-Code-to-TSO Producer Push Bridge (`smp_tso_machine_push_matches_tsoStep`)**:
+Bridges the verbatim 1,002-byte x86-64 machine binary (`smpSpscChunks.flatten`, executed under
+`ExecStoreWorldLogged`) directly to `TsoStep.prodPush`:
+In ANY reachable `SpscTsoInv L s` state for a 256-slot ring (`L.capPow = 8`), if Producer runs
+`smpSpscChunks.flatten` (`op = 0`) over its TSO-forwarded memory view `init.mem0`
+(matching `tsoRead s.tso .producer` on `L.headAddr` and `L.tailAddr` — genuinely using
+`sbLookupNewest = some v` store-buffer forwarding whenever `visTail s < s.prodTail`!),
+with space available and no 64-bit wraparound:
+1. The decoded x86-64 `48 89 04 0f` store instructions emitted by `smpSpscChunks.flatten` are
+   EXACTLY `log = [(L.slotAddr (curTail % L.cap), payload), (L.tailAddr, curTailBv + 1#64)]`.
+2. Queuing that exact machine-instruction store trace into Producer's TSO store buffer via
+   `applyTsoWrites s.tso .producer log` produces the EXACT post-`tso` state of `TsoStep.prodPush`,
+   which is a valid `TsoStep L` transition preserving `SpscTsoInv L`! -/
+theorem smp_tso_machine_push_matches_tsoStep
+    (L : RingLayout) (hWf : WfLayout L) (hCap256 : L.capPow = 8)
+    (m0 : Mem) (s : SpscTsoState L) (hReach : TsoSteps L (spscInit L m0) s)
+    (init : MemAbiInitState) (writable : List MemRange) (stackLimit : Nat) (stackMem0 : Mem)
+    (hstack : 264 ≤ stackLimit)
+    (hpre : SWEntryPreSat smpSpscEntryPre init writable)
+    (hRing : init.rdi = L.ringBase)
+    (hOp : init.rdx = 0#64)
+    (hViewHead : readU64 init.mem0 L.headAddr = tsoRead s.tso .producer L.headAddr)
+    (hViewTail : readU64 init.mem0 L.tailAddr = tsoRead s.tso .producer L.tailAddr)
+    (hSpace : (tsoRead s.tso .producer L.tailAddr).toNat - (tsoRead s.tso .producer L.headAddr).toNat < L.cap)
+    (hNoWrap : (tsoRead s.tso .producer L.tailAddr).toNat + 1 < 2 ^ 64) :
+    let curTailBv := tsoRead s.tso .producer L.tailAddr
+    let curTail := curTailBv.toNat
+    let log := [(L.slotAddr (curTail % L.cap), init.rcx), (L.tailAddr, curTailBv + 1#64)]
+    let sNext : SpscTsoState L := {
+      tso := applyTsoWrites s.tso .producer log
+      enqueued := s.enqueued ++ [init.rcx]
+      dequeued := s.dequeued
+      prodTail := curTail + 1
+      consHead := s.consHead
+      activeConsSlot := s.activeConsSlot
+    }
+    (∃ (steps : Nat) (post : CallLinkState),
+      ExecStoreWorldLogged smpSpscChunks.flatten steps log
+        (initCallLinkState init writable stackLimit stackMem0) post ∧
+      post.halted = true ∧
+      post.rax = 0#64) ∧
+    TsoStep L s sNext ∧
+    SpscTsoInv L sNext := by
+  have hInv := spscTsoInv_steps hWf (spscTsoInv_init L hWf m0) hReach
+  have hCapEq : L.cap = 256 := by unfold RingLayout.cap; rw [hCap256]
+  have hReadH := prod_reads_visHead hWf hInv
+  have ⟨hReadTBv, hReadTNat⟩ := prod_reads_prodTail hInv
+  have hGe : (tsoRead s.tso .producer L.headAddr).toNat ≤ (tsoRead s.tso .producer L.tailAddr).toNat := by
+    have := deqCount_ge_consHead s; have := hInv.hOrder; omega
+  have hUlt : BitVec.ult (readU64 init.mem0 (init.rdi + 64#64) - readU64 init.mem0 init.rdi) 256#64 = true := by
+    have hH : readU64 init.mem0 init.rdi = tsoRead s.tso .producer L.headAddr := by
+      rw [hRing]; exact hViewHead
+    have hT : readU64 init.mem0 (init.rdi + 64#64) = tsoRead s.tso .producer L.tailAddr := by
+      rw [hRing]; exact hViewTail
+    rw [hH, hT, BitVec.ult_iff_toNat_lt, BitVec.toNat_sub_of_le hGe]
+    simp only [BitVec.toNat_ofNat]
+    omega
+  have hMach := smpSpsc_machine_push_store_order_payload_before_tail
+    init writable stackLimit stackMem0 hstack hpre hOp hUlt
+  rcases hMach with ⟨steps, post, hExec, hHalt, hRax, _⟩
+  have hTAddr : init.rdi + 64#64 = L.tailAddr := by rw [hRing]; rfl
+  have hTailEq : readU64 init.mem0 (init.rdi + 64#64) = tsoRead s.tso .producer L.tailAddr := by
+    rw [hTAddr]; exact hViewTail
+  have hSlotEq : init.rdi + (((readU64 init.mem0 (init.rdi + 64#64) &&& 255#64) <<< 3#64) + 128#64) =
+      L.slotAddr ((tsoRead s.tso .producer L.tailAddr).toNat % L.cap) := by
+    rw [hTailEq, hRing, bv64_slotOff_eq_ring256, hCapEq]
+    rfl
+  rw [hSlotEq, hTailEq, hTAddr] at hExec
+  have hStep : TsoStep L s
+      { tso := applyTsoWrites s.tso .producer
+          [(L.slotAddr ((tsoRead s.tso .producer L.tailAddr).toNat % L.cap), init.rcx),
+           (L.tailAddr, tsoRead s.tso .producer L.tailAddr + 1#64)]
+        enqueued := s.enqueued ++ [init.rcx]
+        dequeued := s.dequeued
+        prodTail := (tsoRead s.tso .producer L.tailAddr).toNat + 1
+        consHead := s.consHead
+        activeConsSlot := s.activeConsSlot } :=
+    TsoStep.prodPush s init.rcx hSpace hNoWrap
+  exact ⟨⟨steps, post, hExec, hHalt, hRax⟩, hStep, spscTsoInv_step hWf hInv hStep⟩
+
+/-- **Machine-Code-to-TSO Consumer Pop Bridge (`smp_tso_machine_pop_matches_tsoStep`)**:
+Bridges the verbatim 1,002-byte x86-64 machine binary (`smpSpscChunks.flatten`, `op = 1`,
+`ExecStoreWorldLogged`) directly to Consumer's `consAcquire` + `consRelease` TSO transitions:
+In ANY reachable `SpscTsoInv L s` state (`activeConsSlot = none`) for a 256-slot ring where
+Consumer observes `head < tail` over its TSO-forwarded memory view `init.mem0`:
+1. The decoded x86-64 `48 89 04 0f` store instructions emitted by `smpSpscChunks.flatten` are
+   EXACTLY `[(init.rsi, s.enqueued.getD curHead 0#64), (L.headAddr, curHeadBv + 1#64)]` —
+   writing the exact FIFO payload to Consumer's output slot STRICTLY BEFORE publishing `head + 1`!
+2. Taking `TsoStep.consAcquire` followed by `TsoStep.consRelease` queues the exact release store
+   `(L.headAddr, curHeadBv + 1#64)` into `s.tso.sb .consumer`, appends the exact popped payload
+   to `s.dequeued`, and preserves `SpscTsoInv L`! -/
+theorem smp_tso_machine_pop_matches_tsoStep
+    (L : RingLayout) (hWf : WfLayout L) (hCap256 : L.capPow = 8)
+    (m0 : Mem) (s : SpscTsoState L) (hReach : TsoSteps L (spscInit L m0) s)
+    (hIdle : s.activeConsSlot = none)
+    (init : MemAbiInitState) (writable : List MemRange) (stackLimit : Nat) (stackMem0 : Mem)
+    (hstack : 264 ≤ stackLimit)
+    (hpre : SWEntryPreSat smpSpscEntryPre init writable)
+    (hRing : init.rdi = L.ringBase)
+    (hOp : init.rdx = 1#64)
+    (hViewHead : readU64 init.mem0 L.headAddr = tsoRead s.tso .consumer L.headAddr)
+    (hViewTail : readU64 init.mem0 L.tailAddr = tsoRead s.tso .consumer L.tailAddr)
+    (hViewSlot : readU64 init.mem0 (L.slotAddr ((tsoRead s.tso .consumer L.headAddr).toNat % L.cap)) =
+      tsoRead s.tso .consumer (L.slotAddr ((tsoRead s.tso .consumer L.headAddr).toNat % L.cap)))
+    (hNonEmpty : (tsoRead s.tso .consumer L.headAddr).toNat < (tsoRead s.tso .consumer L.tailAddr).toNat) :
+    let curHeadBv := tsoRead s.tso .consumer L.headAddr
+    let curHead := curHeadBv.toNat
+    let payload := s.enqueued.getD curHead 0#64
+    let log := [(init.rsi, payload), (L.headAddr, curHeadBv + 1#64)]
+    (∃ (steps : Nat) (post : CallLinkState),
+      ExecStoreWorldLogged smpSpscChunks.flatten steps log
+        (initCallLinkState init writable stackLimit stackMem0) post ∧
+      post.halted = true ∧
+      post.rax = 0#64) ∧
+    (∃ sMid sFinal,
+      TsoStep L s sMid ∧
+      TsoStep L sMid sFinal ∧
+      sFinal.tso = applyTsoWrites s.tso .consumer [(L.headAddr, curHeadBv + 1#64)] ∧
+      sFinal.dequeued = s.dequeued ++ [payload] ∧
+      SpscTsoInv L sFinal) := by
+  have hInv := spscTsoInv_steps hWf (spscTsoInv_init L hWf m0) hReach
+  have hCapEq : L.cap = 256 := by unfold RingLayout.cap; rw [hCap256]
+  have ⟨hReadHBv, hReadHNat⟩ := cons_reads_consHead hInv
+  have hReadT := cons_reads_visTail hInv
+  have hHAddr : init.rdi = L.headAddr := hRing
+  have hTAddr : init.rdi + 64#64 = L.tailAddr := by rw [hRing]; rfl
+  have hUlt : BitVec.ult (readU64 init.mem0 init.rdi) (readU64 init.mem0 (init.rdi + 64#64)) = true := by
+    rw [hTAddr, hHAddr, hViewHead, hViewTail, BitVec.ult_iff_toNat_lt]
+    exact hNonEmpty
+  have hMach := smpSpsc_machine_pop_store_order_out_before_head
+    init writable stackLimit stackMem0 hstack hpre hOp hUlt
+  rcases hMach with ⟨steps, post, hExec, hHalt, hRax, _⟩
+  have hDC : deqCount s = s.consHead := by simp [deqCount, hIdle]
+  have hVis := smp_tso_fifo_release_acquire_visibility L hWf m0 s hReach
+    s.consHead (by omega) (by rw [hReadT]; omega)
+  have hPayEq : readU64 init.mem0 (init.rdi + (((readU64 init.mem0 init.rdi &&& 255#64) <<< 3#64) + 128#64)) =
+      s.enqueued.getD (tsoRead s.tso .consumer L.headAddr).toNat 0#64 := by
+    rw [hHAddr, hViewHead, bv64_slotOff_eq_ring256, ← hCapEq]
+    change readU64 init.mem0 (L.slotAddr ((tsoRead s.tso .consumer L.headAddr).toNat % L.cap)) = _
+    rw [hViewSlot, hReadHNat]
+    exact hVis.1
+  rw [hPayEq, hHAddr, hViewHead] at hExec
+  -- Two-step TSO protocol transition: consAcquire then consRelease
+  let sMid : SpscTsoState L := {
+    tso := s.tso
+    enqueued := s.enqueued
+    dequeued := s.dequeued ++ [tsoRead s.tso .consumer (L.slotAddr ((tsoRead s.tso .consumer L.headAddr).toNat % L.cap))]
+    prodTail := s.prodTail
+    consHead := s.consHead
+    activeConsSlot := some (tsoRead s.tso .consumer L.headAddr).toNat
+  }
+  have hAcq : TsoStep L s sMid := TsoStep.consAcquire s hIdle hNonEmpty
+  have hInvMid := spscTsoInv_step hWf hInv hAcq
+  let sFinal : SpscTsoState L := {
+    tso := tsoWrite sMid.tso .consumer L.headAddr (tsoRead sMid.tso .consumer L.headAddr + 1#64)
+    enqueued := sMid.enqueued
+    dequeued := sMid.dequeued
+    prodTail := sMid.prodTail
+    consHead := (tsoRead sMid.tso .consumer L.headAddr).toNat + 1
+    activeConsSlot := none
+  }
+  have hRel : TsoStep L sMid sFinal := TsoStep.consRelease sMid (tsoRead s.tso .consumer L.headAddr).toNat rfl
+  have hInvFin := spscTsoInv_step hWf hInvMid hRel
+  refine ⟨⟨steps, post, hExec, hHalt, hRax⟩, sMid, sFinal, hAcq, hRel, rfl, ?_, hInvFin⟩
+  dsimp only [sFinal, sMid]
+  rw [hReadHNat, hVis.1]
+
+/-! ### P2-2: TSO-Buffered Local-Write Equivalence & Safe-Drain Theorem
+Justifies `TsoStep.{consLocalExec, prodLocalExec}` under x86-64 TSO store buffering:
+any finite sequence of aligned 64-bit local writes targeting `L.consArena` (or `L.prodArena`),
+even when queued into `s.tso.sb` BEHIND older undrained ring writes (`headAddr` / `tailAddr` /
+`slotAddr`), is:
+  1. Completely invisible to the remote core (`tsoRead` identical on every address),
+  2. Transparent to the local core's ring reads (`tsoRead` identical on `headAddr`, `tailAddr`,
+     and every `slotAddr i`),
+  3. Observationally identical on coherent `sharedMem` after FIFO drain (`tsoDrainN`) to
+     committing the local writes immediately via `TsoStep.{consLocalExec, prodLocalExec}` and
+     then draining the original ring store buffer (by commutativity of `writeU64` on disjoint
+     memory spans)! -/
+
+/-- A 64-bit aligned write `(w.addr, 8#64)` lies wholly inside memory range `r`. -/
+def WriteInArena (w : TsoWrite) (r : MemRange) : Prop :=
+  ∀ k : Nat, k < 8 → inRange (w.addr + BitVec.ofNat 64 k) r
+
+private theorem writeU64_overwrite_in_span (m1 m2 : Mem) (p v a : BitVec 64)
+    (hIn : inRange a (p, 8#64)) :
+    writeU64 m1 p v a = writeU64 m2 p v a := by
+  simp only [inRange, inRangeB, BitVec.ult, decide_eq_true_eq] at hIn
+  have hk : (a - p).toNat < 8 := by simpa [BitVec.toNat_ofNat] using hIn
+  have haP : a = p + BitVec.ofNat 64 (a - p).toNat := by
+    apply BitVec.eq_of_toNat_eq
+    simp only [BitVec.toNat_add, BitVec.toNat_sub, BitVec.toNat_ofNat]
+    have := a.isLt; have := p.isLt; omega
+  have hcases : (a - p).toNat = 0 ∨ (a - p).toNat = 1 ∨ (a - p).toNat = 2 ∨ (a - p).toNat = 3 ∨
+      (a - p).toNat = 4 ∨ (a - p).toNat = 5 ∨ (a - p).toNat = 6 ∨ (a - p).toNat = 7 := by omega
+  unfold writeU64 writeU8Bv writeU8
+  cases h7 : (a == p + 7#64)
+  · cases h6 : (a == p + 6#64)
+    · cases h5 : (a == p + 5#64)
+      · cases h4 : (a == p + 4#64)
+        · cases h3 : (a == p + 3#64)
+          · cases h2 : (a == p + 2#64)
+            · cases h1 : (a == p + 1#64)
+              · cases h0 : (a == p)
+                · exfalso
+                  rcases hcases with h | h | h | h | h | h | h | h <;> rw [h] at haP
+                  · rw [BitVec.add_zero] at haP; subst haP; simp at h0
+                  · subst haP; simp at h1
+                  · subst haP; simp at h2
+                  · subst haP; simp at h3
+                  · subst haP; simp at h4
+                  · subst haP; simp at h5
+                  · subst haP; simp at h6
+                  · subst haP; simp at h7
+                · rfl
+              · rfl
+            · rfl
+          · rfl
+        · rfl
+      · rfl
+    · rfl
+  · rfl
+
+private theorem writeU64_comm_disjoint_ranges (m : Mem) (p q v1 v2 : BitVec 64)
+    (r1 r2 : MemRange) (hw1 : noWrapB r1 = true) (hw2 : noWrapB r2 = true)
+    (hDisj : rangesDisjointB r1 r2 = true)
+    (hp : ∀ k : Nat, k < 8 → inRange (p + BitVec.ofNat 64 k) r1)
+    (hq : ∀ k : Nat, k < 8 → inRange (q + BitVec.ofNat 64 k) r2) :
+    writeU64 (writeU64 m p v1) q v2 = writeU64 (writeU64 m q v2) p v1 := by
+  funext a
+  by_cases ha1 : inRange a (p, 8#64)
+  · have hNotQ : ¬ inRange a (q, 8#64) := by
+      intro ha2
+      simp only [inRange, inRangeB, BitVec.ult, decide_eq_true_eq] at ha1 ha2
+      have hk1 : (a - p).toNat < 8 := by simpa [BitVec.toNat_ofNat] using ha1
+      have hk2 : (a - q).toNat < 8 := by simpa [BitVec.toNat_ofNat] using ha2
+      have haP : a = p + BitVec.ofNat 64 (a - p).toNat := by
+        apply BitVec.eq_of_toNat_eq
+        simp only [BitVec.toNat_add, BitVec.toNat_sub, BitVec.toNat_ofNat]
+        have := a.isLt; have := p.isLt; omega
+      have haQ : a = q + BitVec.ofNat 64 (a - q).toNat := by
+        apply BitVec.eq_of_toNat_eq
+        simp only [BitVec.toNat_add, BitVec.toNat_sub, BitVec.toNat_ofNat]
+        have := a.isLt; have := q.isLt; omega
+      exact rangesDisjointB_sound r1 r2 a hw1 hw2 hDisj
+        (by rw [haP]; exact hp _ hk1) (by rw [haQ]; exact hq _ hk2)
+    rw [writeU64_outside_byte _ q a v2 hNotQ]
+    exact writeU64_overwrite_in_span m (writeU64 m q v2) p v1 a ha1
+  · rw [writeU64_outside_byte _ p a v1 ha1]
+    by_cases ha2 : inRange a (q, 8#64)
+    · exact writeU64_overwrite_in_span (writeU64 m p v1) m q v2 a ha2
+    · rw [writeU64_outside_byte _ q a v2 ha2, writeU64_outside_byte _ p a v1 ha1,
+          writeU64_outside_byte _ q a v2 ha2]
+
+private theorem commitWritesMem_append (m : Mem) (l1 l2 : List TsoWrite) :
+    commitWritesMem m (l1 ++ l2) = commitWritesMem (commitWritesMem m l1) l2 := by
+  induction l1 generalizing m with
+  | nil => rfl
+  | cons w ws ih => exact ih (writeU64 m w.addr w.val)
+
+private theorem commitWritesMem_comm_disjoint (m : Mem) (l1 l2 : List TsoWrite)
+    (r1 r2 : MemRange) (hw1 : noWrapB r1 = true) (hw2 : noWrapB r2 = true)
+    (hDisj : rangesDisjointB r1 r2 = true)
+    (hl1 : ∀ w ∈ l1, WriteInArena w r1)
+    (hl2 : ∀ w ∈ l2, WriteInArena w r2) :
+    commitWritesMem (commitWritesMem m l1) l2 = commitWritesMem (commitWritesMem m l2) l1 := by
+  induction l1 generalizing m with
+  | nil => rfl
+  | cons w1 ws1 ih1 =>
+    have hComm1 : ∀ (m0 : Mem) (l : List TsoWrite), (∀ w ∈ l, WriteInArena w r2) →
+        commitWritesMem (writeU64 m0 w1.addr w1.val) l =
+        writeU64 (commitWritesMem m0 l) w1.addr w1.val := by
+      intro m0 l hl
+      induction l generalizing m0 with
+      | nil => rfl
+      | cons w2 ws2 ih2 =>
+        dsimp only [commitWritesMem]
+        rw [writeU64_comm_disjoint_ranges m0 w1.addr w2.addr w1.val w2.val r1 r2 hw1 hw2 hDisj
+              (hl1 w1 (List.mem_cons_self ..)) (hl w2 (List.mem_cons_self ..))]
+        exact ih2 (writeU64 m0 w2.addr w2.val) (fun w hw => hl w (List.mem_cons_of_mem _ hw))
+    dsimp only [commitWritesMem]
+    rw [ih1 (writeU64 m w1.addr w1.val) (fun w hw => hl1 w (List.mem_cons_of_mem _ hw))]
+    rw [hComm1 m l2 hl2]
+
+private theorem tsoDrainN_exact_len (s : TsoState) (c : CoreId) :
+    (tsoDrainN (s.sb c).length s c).sharedMem = commitWritesMem s.sharedMem (s.sb c) := by
+  suffices h : ∀ (l : List TsoWrite) (st : TsoState), st.sb c = l →
+      (tsoDrainN l.length st c).sharedMem = commitWritesMem st.sharedMem l from
+    h (s.sb c) s rfl
+  intro l
+  induction l with
+  | nil => intro st _; rfl
+  | cons w ws ih =>
+    intro st hsb
+    dsimp only [List.length, tsoDrainN, tsoDrain]
+    rw [hsb]
+    dsimp only
+    exact ih _ (by simp)
+
+private theorem sbLookupNewest_append_none (l1 l2 : List TsoWrite) (a : BitVec 64)
+    (hNone : sbLookupNewest l2 a = none) :
+    sbLookupNewest (l1 ++ l2) a = sbLookupNewest l1 a := by
+  induction l1 with
+  | nil => exact hNone
+  | cons w ws ih =>
+    dsimp only [List.cons_append, sbLookupNewest]
+    rw [ih]
+
+private theorem sbLookupNewest_none_of_disjoint (l : List TsoWrite) (a : BitVec 64)
+    (r1 r2 : MemRange) (hw1 : noWrapB r1 = true) (hw2 : noWrapB r2 = true)
+    (hDisj : rangesDisjointB r1 r2 = true)
+    (ha : inRange a r1) (hl : ∀ w ∈ l, WriteInArena w r2) :
+    sbLookupNewest l a = none := by
+  induction l with
+  | nil => rfl
+  | cons w ws ih =>
+    dsimp only [sbLookupNewest]
+    rw [ih (fun w' hw' => hl w' (List.mem_cons_of_mem _ hw'))]
+    have hNe : w.addr ≠ a := by
+      intro hEq
+      have hw0 : inRange w.addr r2 := by
+        simpa [BitVec.add_zero] using hl w (List.mem_cons_self ..) 0 (by decide)
+      rw [hEq] at hw0
+      exact rangesDisjointB_sound r1 r2 a hw1 hw2 hDisj ha hw0
+    simp [beq_false_of_ne hNe]
+
+private theorem commitWritesMem_frame_preserved (m : Mem) (l : List TsoWrite) (arena : MemRange)
+    (hl : ∀ w ∈ l, WriteInArena w arena) :
+    memFramePreserved m (commitWritesMem m l) [arena] := by
+  induction l generalizing m with
+  | nil => exact memFramePreserved_refl m [arena]
+  | cons w ws ih =>
+    have hStep : memFramePreserved m (writeU64 m w.addr w.val) [arena] := by
+      intro a ha
+      apply writeU64_outside_byte
+      intro hInW
+      simp only [inRange, inRangeB, BitVec.ult, decide_eq_true_eq] at hInW
+      have hk : (a - w.addr).toNat < 8 := by simpa [BitVec.toNat_ofNat] using hInW
+      have haW : a = w.addr + BitVec.ofNat 64 (a - w.addr).toNat := by
+        apply BitVec.eq_of_toNat_eq
+        simp only [BitVec.toNat_add, BitVec.toNat_sub, BitVec.toNat_ofNat]
+        have := a.isLt; have := w.addr.isLt; omega
+      have hInA : inRange a arena := by
+        rw [haW]; exact hl w (List.mem_cons_self ..) _ hk
+      exact ha arena (List.mem_cons_self ..) hInA
+    exact memFramePreserved_trans hStep
+      (ih (writeU64 m w.addr w.val) (fun w' hw' => hl w' (List.mem_cons_of_mem _ hw')))
+
+private theorem sb_producer_writes_in_ring {L : RingLayout} (hWf : WfLayout L)
+    (m0 : Mem) {s : SpscTsoState L} (hReach : TsoSteps L (spscInit L m0) s) :
+    ∀ w ∈ s.tso.sb .producer, WriteInArena w L.ringRange := by
+  have hInv := spscTsoInv_steps hWf (spscTsoInv_init L hWf m0) hReach
+  have hCap := hWf.hCapBound
+  have hOwn := (smp_tso_ownership_disjoint_zero_data_race L hWf m0 s hReach).2.2.1
+  intro w hw k hk
+  rcases hOwn w hw with hT | ⟨idx, _, _, hS, _⟩
+  · rw [hT]; exact inRange_base_off_of_ring L hWf 64 (by unfold RingLayout.ringBytes; omega) k hk
+  · rw [hS]
+    have hMod : idx % L.cap < L.cap := Nat.mod_lt _ hWf.hCapPos
+    exact inRange_base_off_of_ring L hWf (128 + idx % L.cap * 8)
+      (by unfold RingLayout.ringBytes; omega) k hk
+
+private theorem sb_consumer_writes_in_ring {L : RingLayout} (hWf : WfLayout L)
+    (m0 : Mem) {s : SpscTsoState L} (hReach : TsoSteps L (spscInit L m0) s) :
+    ∀ w ∈ s.tso.sb .consumer, WriteInArena w L.ringRange := by
+  have hCap := hWf.hCapBound
+  have hOwn := (smp_tso_ownership_disjoint_zero_data_race L hWf m0 s hReach).2.2.2.1
+  intro w hw k hk
+  rw [hOwn w hw]
+  simpa [RingLayout.headAddr, BitVec.add_zero] using
+    inRange_base_off_of_ring L hWf 0 (by unfold RingLayout.ringBytes; omega) k hk
+
+/-- **P2-2 Closure (`tso_buffered_local_writes_equiv_and_safe_drain`)**:
+Explicit TSO store-buffer equivalence & safe-drain theorem for local arena writes on BOTH cores:
+- **Producer local arena (`L.prodArena`)**: queuing any finite sequence `wsP` of local writes
+  inside `L.prodArena` into `s.tso.sb .producer` (even behind undrained `canonicalProdWrites`!):
+  1. Leaves EVERY `tsoRead` on `.consumer` bit-for-bit unchanged (zero remote visibility),
+  2. Leaves EVERY `tsoRead` on `.producer` for `L.ringRange` addresses (`headAddr`, `tailAddr`,
+     `slotAddr i`) bit-for-bit unchanged,
+  3. Drains in strict FIFO order (`tsoDrainN`) to the EXACT SAME `sharedMem` as committing `wsP`
+     via `TsoStep.prodLocalExec` and then draining `s.tso.sb .producer`, AND `TsoStep.prodLocalExec`
+     preserves `SpscTsoInv L`!
+- **Consumer local arena (`L.consArena`)**: symmetrically, queuing any finite sequence `wsC` of
+  local writes inside `L.consArena` into `s.tso.sb .consumer` (even behind undrained `headAddr`
+  writes!) leaves EVERY remote `.producer` `tsoRead` and EVERY local `.consumer` ring `tsoRead`
+  bit-for-bit unchanged, and drains in strict FIFO order to the EXACT SAME `sharedMem` as
+  committing `wsC` directly and then draining `s.tso.sb .consumer` (and when `activeConsSlot = some c`,
+  matches `TsoStep.consLocalExec` and preserves `SpscTsoInv L`)! -/
+theorem tso_buffered_local_writes_equiv_and_safe_drain
+    (L : RingLayout) (hWf : WfLayout L) (m0 : Mem) (s : SpscTsoState L)
+    (hReach : TsoSteps L (spscInit L m0) s)
+    (wsP wsC : List TsoWrite)
+    (hWsP : ∀ w ∈ wsP, WriteInArena w L.prodArena)
+    (hWsC : ∀ w ∈ wsC, WriteInArena w L.consArena) :
+    let tsoWithP : TsoState :=
+      { s.tso with sb := fun c => if c == .producer then s.tso.sb .producer ++ wsP else s.tso.sb c }
+    let tsoWithC : TsoState :=
+      { s.tso with sb := fun c => if c == .consumer then s.tso.sb .consumer ++ wsC else s.tso.sb c }
+    let sProdDirect : SpscTsoState L :=
+      { s with tso := { s.tso with sharedMem := commitWritesMem s.tso.sharedMem wsP } }
+    -- Producer buffered local writes: remote invisibility + local ring invariance + FIFO drain equivalence
+    (∀ a, tsoRead tsoWithP .consumer a = tsoRead s.tso .consumer a) ∧
+    (∀ a, inRange a L.ringRange → tsoRead tsoWithP .producer a = tsoRead s.tso .producer a) ∧
+    ((tsoDrainN (tsoWithP.sb .producer).length tsoWithP .producer).sharedMem =
+     (tsoDrainN (sProdDirect.tso.sb .producer).length sProdDirect.tso .producer).sharedMem) ∧
+    TsoStep L s sProdDirect ∧
+    SpscTsoInv L sProdDirect ∧
+    -- Consumer buffered local writes: remote invisibility + local ring invariance + FIFO drain equivalence
+    (∀ a, tsoRead tsoWithC .producer a = tsoRead s.tso .producer a) ∧
+    (∀ a, inRange a L.ringRange → tsoRead tsoWithC .consumer a = tsoRead s.tso .consumer a) ∧
+    ((tsoDrainN (tsoWithC.sb .consumer).length tsoWithC .consumer).sharedMem =
+     (tsoDrainN (s.tso.sb .consumer).length
+       { s.tso with sharedMem := commitWritesMem s.tso.sharedMem wsC } .consumer).sharedMem) ∧
+    (∀ c, s.activeConsSlot = some c →
+      let sConsDirect : SpscTsoState L :=
+        { s with tso := { s.tso with sharedMem := commitWritesMem s.tso.sharedMem wsC } }
+      TsoStep L s sConsDirect ∧ SpscTsoInv L sConsDirect) := by
+  have hInv := spscTsoInv_steps hWf (spscTsoInv_init L hWf m0) hReach
+  have hProdRing := sb_producer_writes_in_ring hWf m0 hReach
+  have hConsRing := sb_consumer_writes_in_ring hWf m0 hReach
+  have hFrameP : memFramePreserved s.tso.sharedMem (commitWritesMem s.tso.sharedMem wsP) [L.prodArena] :=
+    commitWritesMem_frame_preserved s.tso.sharedMem wsP L.prodArena hWsP
+  have hStepP : TsoStep L s { s with tso := { s.tso with sharedMem := commitWritesMem s.tso.sharedMem wsP } } :=
+    TsoStep.prodLocalExec s (commitWritesMem s.tso.sharedMem wsP) hFrameP
+  refine ⟨?_, ?_, ?_, hStepP, spscTsoInv_step hWf hInv hStepP, ?_, ?_, ?_, ?_⟩
+  · intro a; unfold tsoRead; simp
+  · intro a ha
+    unfold tsoRead
+    simp only [beq_self_eq_true, ↓reduceIte]
+    rw [sbLookupNewest_append_none _ _ a
+      (sbLookupNewest_none_of_disjoint wsP a L.ringRange L.prodArena hWf.hRingNoW hWf.hProdNoW hWf.hDisjRP ha hWsP)]
+  · rw [tsoDrainN_exact_len, tsoDrainN_exact_len]
+    dsimp only
+    simp only [beq_self_eq_true, ↓reduceIte]
+    rw [commitWritesMem_append]
+    exact commitWritesMem_comm_disjoint s.tso.sharedMem (s.tso.sb .producer) wsP
+      L.ringRange L.prodArena hWf.hRingNoW hWf.hProdNoW hWf.hDisjRP hProdRing hWsP
+  · intro a; unfold tsoRead; simp
+  · intro a ha
+    unfold tsoRead
+    simp only [beq_self_eq_true, ↓reduceIte]
+    rw [sbLookupNewest_append_none _ _ a
+      (sbLookupNewest_none_of_disjoint wsC a L.ringRange L.consArena hWf.hRingNoW hWf.hConsNoW hWf.hDisjRC ha hWsC)]
+  · rw [tsoDrainN_exact_len
+          { s.tso with sb := fun c => if c == .consumer then s.tso.sb .consumer ++ wsC else s.tso.sb c }
+          .consumer,
+        tsoDrainN_exact_len
+          { s.tso with sharedMem := commitWritesMem s.tso.sharedMem wsC }
+          .consumer]
+    dsimp only
+    simp only [beq_self_eq_true, ↓reduceIte]
+    rw [commitWritesMem_append]
+    exact commitWritesMem_comm_disjoint s.tso.sharedMem (s.tso.sb .consumer) wsC
+      L.ringRange L.consArena hWf.hRingNoW hWf.hConsNoW hWf.hDisjRC hConsRing hWsC
+  · intro c hAct
+    have hFrameC0 : memFramePreserved s.tso.sharedMem (commitWritesMem s.tso.sharedMem wsC) [L.consArena] :=
+      commitWritesMem_frame_preserved s.tso.sharedMem wsC L.consArena hWsC
+    have hFrameC : memFramePreserved s.tso.sharedMem (commitWritesMem s.tso.sharedMem wsC)
+        [L.consArena, L.slotRange (c % L.cap)] :=
+      fun a ha => hFrameC0 a (fun r hr => ha r (by simp only [List.mem_singleton] at hr; subst r; exact List.mem_cons_self ..))
+    have hStepC := TsoStep.consLocalExec s c (commitWritesMem s.tso.sharedMem wsC) hAct hFrameC
+    exact ⟨hStepC, spscTsoInv_step hWf hInv hStepC⟩
 
 end NobleSmpTsoSpscE2E
