@@ -28,10 +28,44 @@ pub struct AtomicFsSlotTable {
     last_io_error: Option<String>,
 }
 
+fn reject_symlink_in_path(path: &Path) -> Result<(), CoreError> {
+    let mut prefix = PathBuf::new();
+    for component in path.components() {
+        prefix.push(component);
+        match fs::symlink_metadata(&prefix) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(CoreError::Transport(format!(
+                        "out_dir component `{}` is a symlink (rejected fail-closed)",
+                        prefix.display()
+                    )));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => {
+                return Err(CoreError::Transport(format!(
+                    "stat out_dir component `{}`: {e}",
+                    prefix.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 impl AtomicFsSlotTable {
     pub fn new(out_dir: PathBuf) -> Result<Self, CoreError> {
+        reject_symlink_in_path(&out_dir)?;
         fs::create_dir_all(&out_dir)
             .map_err(|e| CoreError::Transport(format!("create out_dir `{}`: {e}", out_dir.display())))?;
+        let meta = fs::symlink_metadata(&out_dir)
+            .map_err(|e| CoreError::Transport(format!("stat out_dir `{}`: {e}", out_dir.display())))?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(CoreError::Transport(format!(
+                "out_dir `{}` must be a non-symlink directory",
+                out_dir.display()
+            )));
+        }
         Ok(Self {
             out_dir,
             inner: InMemorySlotTable::new(),
@@ -101,7 +135,7 @@ impl SlotTablePort for AtomicFsSlotTable {
         self.inner.current_slot(abi_id)
     }
 
-    fn install_or_swap(&mut self, slot: VerifiedImplSlot) -> SwapOutcome {
+    fn install_or_swap(&mut self, slot: VerifiedImplSlot) -> Result<SwapOutcome, CoreError> {
         let should_persist = match self.inner.current_slot(slot.abi_id()) {
             None => true,
             Some(current) => slot.rank().strictly_better_than(current.rank()),
@@ -109,14 +143,8 @@ impl SlotTablePort for AtomicFsSlotTable {
 
         if should_persist {
             if let Err(err) = self.persist_slot_atomically(&slot) {
-                self.last_io_error = Some(err);
-                if let Some(current) = self.inner.current_slot(slot.abi_id()) {
-                    return SwapOutcome::RetainedCurrent {
-                        abi_id: slot.abi_id().clone(),
-                        current_artifact: current.artifact_blake3().clone(),
-                        candidate_artifact: slot.artifact_blake3().clone(),
-                    };
-                }
+                self.last_io_error = Some(err.clone());
+                return Err(CoreError::Transport(err));
             }
         }
 
@@ -179,4 +207,165 @@ where
     }
 
     Ok(summary)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::{
+        AdmissionReceipt, AdmissionVerdict, AuthorId, Blake3Hex32, BundleHash, CandidateOutcome,
+        ContractId, DocIndexEntry, DocKey, ImplBundle, ImplBundleParams, IsaTarget, SpecId,
+        SyncRejectionReason,
+    };
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unique_temp_dir(prefix: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock")
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "noble-iroh-fs-slot-{prefix}-{}-{nanos}",
+            std::process::id()
+        ))
+    }
+
+    struct SingleBlobStore {
+        hash: BundleHash,
+        bytes: Vec<u8>,
+    }
+
+    impl BlobStorePort for SingleBlobStore {
+        fn put_blob(&self, bytes: &[u8]) -> Result<BundleHash, CoreError> {
+            Ok(BundleHash::of_bytes(bytes))
+        }
+        fn get_blob(&self, hash: &BundleHash, _max_bytes: usize) -> Result<Vec<u8>, CoreError> {
+            if *hash == self.hash {
+                Ok(self.bytes.clone())
+            } else {
+                Err(CoreError::Transport("not found".to_string()))
+            }
+        }
+    }
+
+    struct SingleDocIndex {
+        entry: DocIndexEntry,
+    }
+
+    impl DocIndexPort for SingleDocIndex {
+        fn publish_entry(&self, _entry: DocIndexEntry) -> Result<(), CoreError> {
+            Ok(())
+        }
+        fn list_impls_for_abi(
+            &self,
+            _abi_id: &AbiId,
+            _limit: usize,
+        ) -> Result<Vec<DocIndexEntry>, CoreError> {
+            Ok(vec![self.entry.clone()])
+        }
+    }
+
+    struct AlwaysAcceptVerifier;
+
+    impl AdmissionVerifierPort for AlwaysAcceptVerifier {
+        fn verify_bundle(&self, bundle: &ImplBundle) -> AdmissionVerdict {
+            AdmissionVerdict::Verified(AdmissionReceipt::from_live_verified_verdict(
+                bundle.abi_id().clone(),
+                bundle.artifact_blake3().clone(),
+                bundle.bundle_blake3().clone(),
+                bundle.claimed_step_bound(),
+                bundle.claimed_stack_bytes(),
+                "test-checker".to_string(),
+            ))
+        }
+    }
+
+    #[test]
+    fn fs_slot_persistence_failure_leaves_current_slot_none_no_split_brain() {
+        let out_dir = unique_temp_dir("persist-fail");
+        let mut table = AtomicFsSlotTable::new(out_dir.clone()).expect("create slot table");
+        // Remove out_dir so persist_slot_atomically fails on initial install.
+        fs::remove_dir_all(&out_dir).expect("remove out_dir");
+
+        let spec_id = SpecId::from_digest(Blake3Hex32::of_bytes(b"fs-slot-spec"));
+        let contract_id = ContractId::from_digest(Blake3Hex32::of_bytes(b"fs-slot-contract"));
+        let abi_id = AbiId::from_digest(Blake3Hex32::of_bytes(b"fs-slot-abi"));
+        let bundle = ImplBundle::build(ImplBundleParams {
+            spec_id,
+            contract_id,
+            abi_id: abi_id.clone(),
+            isa_required: IsaTarget::X86_64Baseline,
+            claimed_step_bound: 42,
+            claimed_stack_bytes: 128,
+            artifact_bytes: vec![0x90, 0xc3],
+            witness_payload: "test-witness".to_string(),
+        })
+        .expect("build bundle");
+        let wire = bundle.to_wire_bytes().expect("wire bytes");
+        let blob_hash = BundleHash::of_bytes(&wire);
+        let blobs = SingleBlobStore {
+            hash: blob_hash.clone(),
+            bytes: wire.clone(),
+        };
+        let index = SingleDocIndex {
+            entry: DocIndexEntry {
+                key: DocKey::Impl {
+                    abi_id: abi_id.clone(),
+                    artifact_blake3: bundle.artifact_blake3().clone(),
+                },
+                author: AuthorId::parse("peer-test").expect("author"),
+                blob_hash,
+                claimed_len: wire.len() as u64,
+            },
+        };
+        let mut engine = WorldStoreSyncEngine::new();
+        engine.subscribe(abi_id.clone());
+
+        let report = engine
+            .sync_once(&blobs, &index, &AlwaysAcceptVerifier, &mut table)
+            .expect("sync_once completes with rejection");
+        assert_eq!(report.installed_or_swapped, 0);
+        assert_eq!(report.rejected, 1);
+        assert!(matches!(
+            report.outcomes.as_slice(),
+            [CandidateOutcome::Rejected {
+                reason: SyncRejectionReason::SlotPersistenceFailed(_),
+                ..
+            }]
+        ));
+        assert!(
+            table.current_slot(&abi_id).is_none(),
+            "in-memory slot table must remain empty on disk persistence failure (no split-brain)"
+        );
+        assert!(table.list_slots().is_empty());
+        assert!(table.last_io_error().is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fs_slot_rejects_symlink_out_dir_and_ancestor() {
+        use std::os::unix::fs::symlink;
+
+        let base = unique_temp_dir("symlink");
+        let real_dir = base.join("real");
+        let link_dir = base.join("link");
+        fs::create_dir_all(&real_dir).expect("create real dir");
+        symlink(&real_dir, &link_dir).expect("create symlink");
+
+        let err_direct = AtomicFsSlotTable::new(link_dir.clone())
+            .expect_err("direct symlink out_dir must be rejected");
+        assert!(
+            err_direct.to_string().contains("symlink"),
+            "expected symlink error, got: {err_direct}"
+        );
+
+        let err_nested = AtomicFsSlotTable::new(link_dir.join("nested_child"))
+            .expect_err("symlink ancestor in out_dir must be rejected");
+        assert!(
+            err_nested.to_string().contains("symlink"),
+            "expected symlink error, got: {err_nested}"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

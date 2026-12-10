@@ -4575,22 +4575,16 @@ impl AdmittedBaseDeclCache {
             return Err(ReleaseDenial::new("E_OPTB_DELTA_CACHE_UNVERIFIED", "AdmittedBaseDeclCache admission requires a matching triple-kernel OptionBReplayVerdict"));
         }
         let dag = OptionBExportDag::parse_sealed(verified.sealed_export())?;
-        let mut ctx = DeclDigestCtx::new();
-        let mut staged: BTreeMap<String, [u8; 32]> = BTreeMap::new();
-        let mut new_count = 0usize;
+        let (mut ctx, mut seen, mut staged) = (DeclDigestCtx::new(), BTreeSet::new(), BTreeMap::new());
         for &name_id in dag.all_decls.keys() {
             let decl_name = dag.names.display_lossy(name_id);
+            if !seen.insert(decl_name.clone()) { return Err(ReleaseDenial::new("E_OPTB_EXPORT_INVALID", format!("duplicate declaration name `{decl_name}` in admitted Option B export DAG"))); }
             let (digest, _) = dag.compute_transitive_decl_digest(name_id, &mut ctx, 0)?;
             if let Some(&existing) = self.entries.get(&decl_name) {
-                if existing != digest {
-                    return Err(ReleaseDenial::new(E_OPTB_DELTA_BASE_DIGEST_MISMATCH, format!("admitted base cache conflict on `{decl_name}`: cached `{}` != new `{}`", encode_hex32(&existing), encode_hex32(&digest))));
-                }
-            } else if staged.insert(decl_name.clone(), digest).is_some() {
-                return Err(ReleaseDenial::new("E_OPTB_EXPORT_INVALID", format!("duplicate declaration name `{decl_name}` in admitted Option B export DAG")));
-            } else {
-                new_count += 1;
-            }
+                if existing != digest { return Err(ReleaseDenial::new(E_OPTB_DELTA_BASE_DIGEST_MISMATCH, format!("admitted base cache conflict on `{decl_name}`: cached `{}` != new `{}`", encode_hex32(&existing), encode_hex32(&digest)))); }
+            } else { staged.insert(decl_name, digest); }
         }
+        let new_count = staged.len();
         if self.entries.len().saturating_add(new_count) > MAX_OPTB_DELTA_CACHE_ENTRIES {
             return Err(ReleaseDenial::new("E_OPTB_EXPORT_QUOTA_EXCEEDED", format!("AdmittedBaseDeclCache exceeded hard cap of {MAX_OPTB_DELTA_CACHE_ENTRIES} declarations")));
         }
@@ -4600,20 +4594,15 @@ impl AdmittedBaseDeclCache {
     }
 
     fn analyze_delta_dag(&self, dag: &OptionBExportDag) -> Result<DeltaAnalysis, ReleaseDenial> {
-        let mut ctx = DeclDigestCtx::new();
-        let mut cached_base_decls = 0usize;
-        let mut delta_entries: BTreeMap<String, [u8; 32]> = BTreeMap::new();
+        let (mut ctx, mut seen, mut cached_base_decls, mut delta_entries) = (DeclDigestCtx::new(), BTreeSet::new(), 0usize, BTreeMap::new());
         for &name_id in dag.all_decls.keys() {
             let decl_name = dag.names.display_lossy(name_id);
+            if !seen.insert(decl_name.clone()) { return Err(ReleaseDenial::new("E_OPTB_EXPORT_INVALID", format!("duplicate declaration name `{decl_name}` in candidate Option B export DAG"))); }
             let (digest, _) = dag.compute_transitive_decl_digest(name_id, &mut ctx, 0)?;
             if let Some(&cached_digest) = self.entries.get(&decl_name) {
-                if cached_digest != digest {
-                    return Err(ReleaseDenial::new(E_OPTB_DELTA_BASE_DIGEST_MISMATCH, format!("candidate declaration `{decl_name}` Merkle digest `{}` disagrees with admitted base cache `{}`", encode_hex32(&digest), encode_hex32(&cached_digest))));
-                }
+                if cached_digest != digest { return Err(ReleaseDenial::new(E_OPTB_DELTA_BASE_DIGEST_MISMATCH, format!("candidate declaration `{decl_name}` Merkle digest `{}` disagrees with admitted base cache `{}`", encode_hex32(&digest), encode_hex32(&cached_digest)))); }
                 cached_base_decls += 1;
-            } else if delta_entries.insert(decl_name.clone(), digest).is_some() {
-                return Err(ReleaseDenial::new("E_OPTB_EXPORT_INVALID", format!("duplicate declaration name `{decl_name}` in candidate Option B export DAG")));
-            }
+            } else { delta_entries.insert(decl_name, digest); }
         }
         let delta_decls = delta_entries.len();
         Ok(DeltaAnalysis {

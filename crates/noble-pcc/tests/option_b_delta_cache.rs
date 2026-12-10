@@ -182,6 +182,28 @@ fn delta_cache_empty_is_order_independent_and_deterministic() {
 }
 
 #[test]
+fn delta_cache_rejects_duplicate_decl_name_across_distinct_name_ids() {
+    let cache = AdmittedBaseDeclCache::new();
+    let dup_ndjson = concat!(
+        "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
+        "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"Alpha\"}}\n",
+        "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"Alpha\"}}\n",
+        "{\"ie\":0,\"sort\":0}\n",
+        "{\"def\":{\"name\":1,\"type\":0,\"value\":0,\"levelParams\":[],\"safety\":\"safe\"}}\n",
+        "{\"def\":{\"name\":2,\"type\":0,\"value\":0,\"levelParams\":[],\"safety\":\"safe\"}}\n",
+    );
+    let err = cache
+        .analyze_delta_bytes(dup_ndjson.as_bytes())
+        .expect_err("duplicate decl_name across distinct name_ids must fail closed");
+    assert_eq!(err.code, "E_OPTB_EXPORT_INVALID");
+    assert!(
+        err.message.contains("Alpha"),
+        "expected duplicate decl name `Alpha` in error, got: {}",
+        err.message
+    );
+}
+
+#[test]
 fn delta_cache_live_real_lean_export_delta_closure_determinism() {
     let Some(toolchain) = pinned_toolchain_if_available() else {
         eprintln!("[delta-cache] pinned Lean 4.35 + bwrap not present; skipping live export test");

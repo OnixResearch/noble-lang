@@ -1140,7 +1140,7 @@ pub trait AdmissionVerifierPort {
 /// Local atomic executable slot table port.
 pub trait SlotTablePort {
     fn current_slot(&self, abi_id: &AbiId) -> Option<VerifiedImplSlot>;
-    fn install_or_swap(&mut self, slot: VerifiedImplSlot) -> SwapOutcome;
+    fn install_or_swap(&mut self, slot: VerifiedImplSlot) -> Result<SwapOutcome, CoreError>;
     fn list_slots(&self) -> Vec<VerifiedImplSlot>;
 }
 
@@ -1185,18 +1185,18 @@ impl SlotTablePort for InMemorySlotTable {
         self.slots.get(abi_id).cloned()
     }
 
-    fn install_or_swap(&mut self, slot: VerifiedImplSlot) -> SwapOutcome {
+    fn install_or_swap(&mut self, slot: VerifiedImplSlot) -> Result<SwapOutcome, CoreError> {
         let abi_id = slot.abi_id().clone();
         match self.slots.get(&abi_id) {
             None => {
                 let artifact_blake3 = slot.artifact_blake3().clone();
                 let rank = slot.rank();
                 self.slots.insert(abi_id.clone(), slot);
-                SwapOutcome::InstalledInitial {
+                Ok(SwapOutcome::InstalledInitial {
                     abi_id,
                     artifact_blake3,
                     rank,
-                }
+                })
             }
             Some(current) => {
                 if slot.rank().strictly_better_than(current.rank()) {
@@ -1205,19 +1205,19 @@ impl SlotTablePort for InMemorySlotTable {
                     let new_artifact = slot.artifact_blake3().clone();
                     let new_rank = slot.rank();
                     self.slots.insert(abi_id.clone(), slot);
-                    SwapOutcome::HotSwapped {
+                    Ok(SwapOutcome::HotSwapped {
                         abi_id,
                         previous_artifact,
                         new_artifact,
                         previous_rank,
                         new_rank,
-                    }
+                    })
                 } else {
-                    SwapOutcome::RetainedCurrent {
+                    Ok(SwapOutcome::RetainedCurrent {
                         abi_id,
                         current_artifact: current.artifact_blake3().clone(),
                         candidate_artifact: slot.artifact_blake3().clone(),
-                    }
+                    })
                 }
             }
         }
@@ -1247,6 +1247,7 @@ pub enum SyncRejectionReason {
     BundleArtifactKeyMismatch,
     VerifierRejected { code: String, reason: String },
     ReceiptBindingMismatch { field: &'static str },
+    SlotPersistenceFailed(String),
 }
 
 /// Per-candidate outcome recorded in `SyncReport`.
@@ -1447,7 +1448,9 @@ impl WorldStoreSyncEngine {
         };
 
         let verified_slot = VerifiedImplSlot::admit(bundle, receipt, None)?;
-        Ok(slots.install_or_swap(verified_slot))
+        slots
+            .install_or_swap(verified_slot)
+            .map_err(|e| SyncRejectionReason::SlotPersistenceFailed(e.to_string()))
     }
 }
 
