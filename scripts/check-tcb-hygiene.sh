@@ -27,14 +27,9 @@ pass() {
   echo "[TCB-HYGIENE PASS] $1"
 }
 
-# 1. Zero #[allow(...)] in all hardened R4-R6D, Wave 1-2, PQC LMS, SpecProfileManifest & noble-pcc-core TCB Rust modules
+# 1. Zero #[allow(...)] across ALL of crates/noble-pcc/src/ plus hardened Wave 1-16 TCB/test/tool Rust modules
 if grep -rnE '^[[:space:]]*#\[allow\(' \
-  crates/noble-pcc/src/pcc_store_world_regalloc.rs \
-  crates/noble-pcc/src/loader_image.rs \
-  crates/noble-pcc/src/claim_registry.rs \
-  crates/noble-pcc/src/pqc_lms.rs \
-  crates/noble-pcc/src/release/ \
-  crates/noble-pcc/src/release/spec_manifest.rs \
+  crates/noble-pcc/src/ \
   crates/noble-pcc-legacy/src/pcc_store_world_regalloc.rs \
   crates/noble-pcc-legacy/src/r5_loader_admission.rs \
   crates/noble-pcc-legacy/src/release/ \
@@ -46,7 +41,10 @@ if grep -rnE '^[[:space:]]*#\[allow\(' \
   crates/noble-pcc/tests/mldsa87_poly_option_b_proof.rs \
   crates/noble-pcc/tests/keccak_f1600_option_b_proof.rs \
   crates/noble-pcc/tests/poly1305_option_b_proof.rs \
+  crates/noble-pcc/tests/poly1305_fast_byte_proof.rs \
   crates/noble-pcc/tests/option_b_facade.rs \
+  crates/noble-pcc/tests/option_b_linked_callee_proof.rs \
+  crates/noble-pcc/tests/ct_leakage_and_isa_conformance.rs \
   crates/noble-pcc/tests/anneal_preflight_boundary.rs \
   crates/noble-pcc/tests/kernel_arena_exploits.rs \
   crates/noble-pcc/tests/mean_bean_polyglot_probe.rs \
@@ -62,6 +60,8 @@ if grep -rnE '^[[:space:]]*#\[allow\(' \
   tools/noble-iroh-store/tests/ \
   tools/noble-chaoscontrol-dst/src/ \
   tools/noble-compiler-lab-bench/src/ \
+  tools/noble-human-signer/src/ \
+  tools/noble-pack/src/ \
   crates/noble-pcc-core/src/ \
   crates/noble-witness-check/src/ \
   crates/noble-ssa/src/block_params.rs \
@@ -243,8 +243,9 @@ fi
 #     -> 44,992 (Wave 6) -> 45,156 (Wave 6 audit) -> 45,127 (Wave 8) -> 45,109 (Wave 10)
 #     -> 43,144 (Wave 11 Phase 5) -> 37,458 (Wave 12 Phase 6 + P1-1 closure)
 #     -> 28,065 (Wave 13 Phase 7 TCB diet) -> 28,009 (Wave 14 Octet Tier 1 TCB deny)
-#     -> 15,035 (Wave 15 Phase 8 Option-B-only TCB consolidation; net -97,136 / -86.60% from Wave 1))
-PCC_LOC_CEILING=15035
+#     -> 15,035 (Wave 15 Phase 8 Option-B-only TCB consolidation)
+#     -> 17,137 (Wave 16 Soundness Closure: C1/C2 consumer Option B statement builder + H1 depth binding + M5 2-level SP 800-208 HSS/LMS; net -95,034 / -84.72% from Wave 1))
+PCC_LOC_CEILING=17137
 PCC_LOC_EXIT=0
 PCC_LOC_SUMMARY=$(python3 - "$PCC_LOC_CEILING" <<'PY'
 import glob, sys
