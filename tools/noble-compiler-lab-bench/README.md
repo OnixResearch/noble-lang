@@ -6,11 +6,11 @@
 
 Orchestrated end-to-end as a typed Lattice Nickel DAG ([`workflows/noble-compiler-lab-bench.ncl`](../../workflows/noble-compiler-lab-bench.ncl)):
 
-1. **Arm A (`run-compiler-lab-nssa`) — `OnixResearch/compiler-lab` Differential Verification, Cranelift Cost Scoring & Repeatable Compiler Benchmarks:**
-   - Runs `compiler-lab noble-ssa-diff --regalloc-checker --strict-all-pass` over [`nssa0_corpus.jsonl`](nssa0_corpus.jsonl) (6 scalar `noble-ssa/0` cryptographic and SPSC building-block baseline/candidate pairs) to collect 4-way Cranelift differential verification (`0` discrepancies), `I_x86` (`machine_inst_count_opt`), code size bytes, `machine_inst_ratio`, and `composite_cost_reduction_ratio`.
+1. **Arm A (`run-compiler-lab-nssa`) — `OnixResearch/compiler-lab` Differential Verification, Cranelift Cost/JIT Timing & Repeatable Compiler Benchmarks:**
+   - Runs `compiler-lab noble-ssa-diff --regalloc-checker --strict-all-pass --jit-bench-samples 10` over [`nssa0_corpus.jsonl`](nssa0_corpus.jsonl) (7 scalar `noble-ssa/0` cryptographic and SPSC building-block baseline/candidate pairs exercising `const` bindings and unsigned comparisons `i64.{ult,ule,uge,ne}`) to collect 4-way Cranelift differential verification (`0` discrepancies), `I_x86` (`machine_inst_count_opt`), code size bytes, `machine_inst_ratio`, `composite_cost_reduction_ratio`, and wall-clock Cranelift JIT batch timings (`jit_timing.ns_per_iter_median`).
    - Verifies fail-closed negative control via `compiler-lab noble-ssa-score --inject-fault-control` (`NEURAL_FUZZ_DISCREPANCY` / `E_SSA_FUZZ_DISCREPANCY`).
    - Records honest StoreWorld `.nssa` compatibility probes (`kernels/crypto/chacha20_block.nssa`, `tools/noble-smp-spsc-bench/smp_tso_spsc_handoff.nssa`).
-   - Runs `compiler-lab benchmark` on both `--lane clif --clif-profile ordinary,checked` and `--lane c` with explicit warm-cache boundaries and retained raw per-sample latency distributions.
+   - Runs unified multi-lane `compiler-lab benchmark --lane clif,c --clif-profile ordinary,checked --c-native` with explicit warm-cache boundaries and retained raw per-sample latency distributions across `clif-*`, `clif-checked-*`, `c-O0`, `c-O2`, and `c-O3-native`.
 
 2. **Arm B (`run-zen5-crypto-so`) — Live AMD Zen 5 `libnoble_crypto.so` vs `clang -O2` & `clang -O3 -march=native`:**
    - Compiles apples-to-apples C99 reference implementations ([`ref_crypto_kernels.c`](ref_crypto_kernels.c)) into two standalone shared objects (`libref_crypto_o2.so` and `libref_crypto_o3_native.so` with `NIX_ENFORCE_NO_NATIVE=0`) under `-std=c99 -Wall -Wextra -Werror`.

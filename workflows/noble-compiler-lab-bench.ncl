@@ -150,6 +150,7 @@ let prologue =
   ++ "WARMUPS=\"${NOBLE_BENCH_WARMUPS:-5}\"; "
   ++ "PIN_CPU=\"${NOBLE_BENCH_CPU:-2}\"; "
   ++ "CLAB_SAMPLES=\"${NOBLE_BENCH_CLAB_SAMPLES:-5}\"; "
+  ++ "JIT_SAMPLES=\"${NOBLE_BENCH_JIT_SAMPLES:-10}\"; "
   ++ "mkdir -p \"$OUT_ROOT/bin\" \"$OUT_ROOT/dist\"; "
   ++ "BENCH_BIN=\"${NOBLE_BENCH_CLI_BIN:-$OUT_ROOT/bin/noble-compiler-lab-bench}\"; "
 in
@@ -174,6 +175,7 @@ let run_compiler_lab_nssa_bench_cmd =
   ++ "  --corpus tools/noble-compiler-lab-bench/nssa0_corpus.jsonl "
   ++ "  --clang-bin \"$CLANG\" "
   ++ "  --bench-samples \"$CLAB_SAMPLES\" "
+  ++ "  --jit-bench-samples \"$JIT_SAMPLES\" "
   ++ "  --out-dir \"$OUT_ROOT/arm-a\" "
   ++ "  --receipt-out \"$OUT_ROOT/compiler-lab-nssa-receipt.json\""
 in

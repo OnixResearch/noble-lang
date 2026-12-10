@@ -326,6 +326,7 @@ fn cmd_run_compiler_lab_nssa(args: &[String]) -> Result<(), String> {
     let mut out_dir = PathBuf::new();
     let mut receipt_out = PathBuf::new();
     let mut bench_samples: u32 = 5;
+    let mut jit_bench_samples: u32 = 10;
 
     let mut i = 0;
     while i < args.len() {
@@ -350,6 +351,12 @@ fn cmd_run_compiler_lab_nssa(args: &[String]) -> Result<(), String> {
                 bench_samples = raw
                     .parse::<u32>()
                     .map_err(|e| format!("invalid --bench-samples '{raw}': {e}"))?;
+            }
+            "--jit-bench-samples" => {
+                let raw = parse_flag_value(args, &mut i, "--jit-bench-samples")?;
+                jit_bench_samples = raw
+                    .parse::<u32>()
+                    .map_err(|e| format!("invalid --jit-bench-samples '{raw}': {e}"))?;
             }
             other => return Err(format!("unknown flag for run-compiler-lab-nssa: {other}")),
         }
@@ -376,7 +383,7 @@ fn cmd_run_compiler_lab_nssa(args: &[String]) -> Result<(), String> {
     )?;
     let corpus_blake3 = blake3_file_hex(&corpus_path)?;
 
-    // 1. Run `compiler-lab noble-ssa-diff` with `--regalloc-checker --strict-all-pass`.
+    // 1. Run `compiler-lab noble-ssa-diff` with `--regalloc-checker --strict-all-pass --jit-bench-samples`.
     let diff_dir = out_dir.join("noble-ssa-diff");
     clean_dir_if_exists(&diff_dir)?;
     let diff_stdout = run_checked(
@@ -388,6 +395,8 @@ fn cmd_run_compiler_lab_nssa(args: &[String]) -> Result<(), String> {
             .arg("speed")
             .arg("--regalloc-checker")
             .arg("--strict-all-pass")
+            .arg("--jit-bench-samples")
+            .arg(jit_bench_samples.to_string())
             .arg("--out")
             .arg(&diff_dir),
         "compiler-lab noble-ssa-diff",
@@ -474,46 +483,19 @@ fn fault_probe(%a: i64, %b: i64) -> i64 {
         });
     }
 
-    // 4. Run real `compiler-lab benchmark` campaigns (CLIF ordinary+checked AND C clang lanes, explicit warm cache, raw samples).
-    let bench_clif_dir = out_dir.join("compiler-lab-benchmark-clif");
-    clean_dir_if_exists(&bench_clif_dir)?;
-    let _bench_clif_stdout = run_checked(
+    // 4. Run unified multi-lane `compiler-lab benchmark` (`--lane clif,c --clif-profile ordinary,checked --c-native`).
+    let bench_dir = out_dir.join("compiler-lab-benchmark");
+    clean_dir_if_exists(&bench_dir)?;
+    let _bench_stdout = run_checked(
         Command::new(&compiler_lab_bin)
             .arg("benchmark")
             .arg("--group")
             .arg("compilers")
             .arg("--lane")
-            .arg("clif")
+            .arg("clif,c")
             .arg("--clif-profile")
             .arg("ordinary,checked")
-            .arg("--sizes")
-            .arg("3,24")
-            .arg("--seeds")
-            .arg("1")
-            .arg("--warmup")
-            .arg("1")
-            .arg("--samples")
-            .arg(bench_samples.to_string())
-            .arg("--cache")
-            .arg("warm")
-            .arg("--timeout-ms")
-            .arg("120000")
-            .arg("--min-free-mib")
-            .arg("128")
-            .arg("--out")
-            .arg(&bench_clif_dir),
-        "compiler-lab benchmark --lane clif",
-    )?;
-
-    let bench_c_dir = out_dir.join("compiler-lab-benchmark-c");
-    clean_dir_if_exists(&bench_c_dir)?;
-    let _bench_c_stdout = run_checked(
-        Command::new(&compiler_lab_bin)
-            .arg("benchmark")
-            .arg("--group")
-            .arg("compilers")
-            .arg("--lane")
-            .arg("c")
+            .arg("--c-native")
             .arg("--c-compiler")
             .arg(&clang_bin)
             .arg("--sizes")
@@ -531,81 +513,74 @@ fn fault_probe(%a: i64, %b: i64) -> i64 {
             .arg("--min-free-mib")
             .arg("128")
             .arg("--out")
-            .arg(&bench_c_dir),
-        "compiler-lab benchmark --lane c",
+            .arg(&bench_dir),
+        "compiler-lab benchmark --lane clif,c --c-native",
     )?;
 
     let mut bench_rows = Vec::new();
     let mut all_bench_rows_passed = true;
-    let mut report_blake3s: BTreeMap<String, String> = BTreeMap::new();
+    let report_path = bench_dir.join("report.json");
+    let report_bytes = fs::read(&report_path)
+        .map_err(|e| format!("failed to read {}: {e}", report_path.display()))?;
+    let report_blake3 = blake3::hash(&report_bytes).to_hex().to_string();
+    let bench_report: Value = serde_json::from_slice(&report_bytes)
+        .map_err(|e| format!("failed to parse benchmark report.json: {e}"))?;
 
-    for (lane_label, dir) in [("clif", &bench_clif_dir), ("c", &bench_c_dir)] {
-        let report_path = dir.join("report.json");
-        let report_bytes = fs::read(&report_path)
-            .map_err(|e| format!("failed to read {}: {e}", report_path.display()))?;
-        report_blake3s.insert(
-            lane_label.to_owned(),
-            blake3::hash(&report_bytes).to_hex().to_string(),
-        );
-        let bench_report: Value = serde_json::from_slice(&report_bytes)
-            .map_err(|e| format!("failed to parse {} benchmark report.json: {e}", lane_label))?;
-
-        if let Some(rows) = bench_report.get("rows").and_then(Value::as_array) {
-            for row in rows {
-                let outcome = row
-                    .get("outcome")
+    if let Some(rows) = bench_report.get("rows").and_then(Value::as_array) {
+        for row in rows {
+            let outcome = row
+                .get("outcome")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_owned();
+            if outcome != "pass" {
+                all_bench_rows_passed = false;
+            }
+            let measured_samples = row
+                .get("samples")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter(|s| s.get("warmup").and_then(Value::as_bool) == Some(false))
+                        .count()
+                })
+                .unwrap_or(0);
+            let dists = row.get("distributions");
+            bench_rows.push(CompilerLabBenchRowSummary {
+                backend: row
+                    .get("backend")
                     .and_then(Value::as_str)
                     .unwrap_or("unknown")
-                    .to_owned();
-                if outcome != "pass" {
-                    all_bench_rows_passed = false;
-                }
-                let measured_samples = row
-                    .get("samples")
-                    .and_then(Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter(|s| s.get("warmup").and_then(Value::as_bool) == Some(false))
-                            .count()
-                    })
-                    .unwrap_or(0);
-                let dists = row.get("distributions");
-                bench_rows.push(CompilerLabBenchRowSummary {
-                    backend: row
-                        .get("backend")
-                        .and_then(Value::as_str)
-                        .unwrap_or("unknown")
-                        .to_owned(),
-                    size: row.get("size").and_then(Value::as_u64).unwrap_or(0),
-                    seed: row.get("seed").and_then(Value::as_u64).unwrap_or(0),
-                    cache: row
-                        .get("cache")
-                        .and_then(Value::as_str)
-                        .unwrap_or("unknown")
-                        .to_owned(),
-                    outcome,
-                    measured_samples,
-                    compilation_p50_ns: dists
-                        .and_then(|d| d.get("compilation"))
-                        .and_then(|v| v.get("p50_ns"))
-                        .and_then(Value::as_f64),
-                    execution_p50_ns: dists
-                        .and_then(|d| d.get("execution"))
-                        .and_then(|v| v.get("p50_ns"))
-                        .and_then(Value::as_f64),
-                    total_p50_ns: dists
-                        .and_then(|d| d.get("total"))
-                        .and_then(|v| v.get("p50_ns"))
-                        .and_then(Value::as_f64),
-                    total_p99_ns: dists
-                        .and_then(|d| d.get("total"))
-                        .and_then(|v| v.get("p99_ns"))
-                        .and_then(Value::as_f64),
-                });
-            }
-        } else {
-            all_bench_rows_passed = false;
+                    .to_owned(),
+                size: row.get("size").and_then(Value::as_u64).unwrap_or(0),
+                seed: row.get("seed").and_then(Value::as_u64).unwrap_or(0),
+                cache: row
+                    .get("cache")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown")
+                    .to_owned(),
+                outcome,
+                measured_samples,
+                compilation_p50_ns: dists
+                    .and_then(|d| d.get("compilation"))
+                    .and_then(|v| v.get("p50_ns"))
+                    .and_then(Value::as_f64),
+                execution_p50_ns: dists
+                    .and_then(|d| d.get("execution"))
+                    .and_then(|v| v.get("p50_ns"))
+                    .and_then(Value::as_f64),
+                total_p50_ns: dists
+                    .and_then(|d| d.get("total"))
+                    .and_then(|v| v.get("p50_ns"))
+                    .and_then(Value::as_f64),
+                total_p99_ns: dists
+                    .and_then(|d| d.get("total"))
+                    .and_then(|v| v.get("p99_ns"))
+                    .and_then(Value::as_f64),
+            });
         }
+    } else {
+        all_bench_rows_passed = false;
     }
 
     let diff_ok = diff_json.get("ok").and_then(Value::as_bool) == Some(true)
@@ -621,6 +596,7 @@ fn fault_probe(%a: i64, %b: i64) -> i64 {
         "compiler_lab_version": compiler_lab_version,
         "compiler_lab_blake3": compiler_lab_blake3,
         "corpus_blake3": corpus_blake3,
+        "jit_bench_samples": jit_bench_samples,
         "noble_ssa_diff": diff_json,
         "fault_control": {
             "rejected_fail_closed": fault_control_rejected,
@@ -630,7 +606,9 @@ fn fault_probe(%a: i64, %b: i64) -> i64 {
         },
         "store_world_nssa_probes": store_world_probes,
         "compiler_lab_benchmark": {
-            "report_blake3s": report_blake3s,
+            "report_blake3": report_blake3,
+            "lanes": ["clif", "c"],
+            "c_native_enabled": true,
             "all_rows_passed": all_bench_rows_passed,
             "row_count": bench_rows.len(),
             "cache_state": "warm",
@@ -926,13 +904,29 @@ fn evaluate_benchmark_gates(
         .and_then(|d| d.get("baseline_equivalent_count"))
         .and_then(Value::as_u64)
         .unwrap_or(0);
+    let diff_jit_timings_ok = diff
+        .and_then(|d| d.get("per_candidate"))
+        .and_then(Value::as_array)
+        .is_some_and(|cands| {
+            !cands.is_empty()
+                && cands.iter().all(|c| {
+                    c.get("jit_timing").is_some_and(|jt| {
+                        jt.get("samples").and_then(Value::as_u64).unwrap_or(0) >= 5
+                            && jt
+                                .get("ns_per_iter_median")
+                                .and_then(Value::as_f64)
+                                .is_some_and(|v| v.is_finite() && v > 0.0)
+                    })
+                })
+        });
     let compiler_lab_nssa_diff_ok = diff.and_then(|d| d.get("ok")).and_then(Value::as_bool)
         == Some(true)
         && diff.and_then(|d| d.get("verdict")).and_then(Value::as_str) == Some("PASS")
         && diff.and_then(|d| d.get("discrepancy_count")).and_then(Value::as_u64) == Some(0)
         && diff.and_then(|d| d.get("baseline_mismatch_count")).and_then(Value::as_u64) == Some(0)
         && diff_total >= 4
-        && diff_equiv == diff_total;
+        && diff_equiv == diff_total
+        && diff_jit_timings_ok;
 
     let compiler_lab_fault_control_ok = compiler_lab
         .get("fault_control")
@@ -955,6 +949,11 @@ fn evaluate_benchmark_gates(
             .and_then(Value::as_array)
             .is_some_and(|rows| {
                 !rows.is_empty()
+                    && rows.iter().any(|r| {
+                        r.get("backend")
+                            .and_then(Value::as_str)
+                            .is_some_and(|b| b.contains("O3-native"))
+                    })
                     && rows.iter().all(|r| {
                         r.get("outcome").and_then(Value::as_str) == Some("pass")
                             && r.get("measured_samples").and_then(Value::as_u64).unwrap_or(0) >= 2
@@ -1212,13 +1211,23 @@ mod tests {
             "noble_ssa_diff": {
                 "ok": true,
                 "verdict": "PASS",
-                "total_candidates": 6,
-                "baseline_equivalent_count": 6,
+                "total_candidates": 7,
+                "baseline_equivalent_count": 7,
                 "baseline_mismatch_count": 0,
                 "discrepancy_count": 0,
-                "improved_cost_count": 6,
+                "improved_cost_count": 7,
                 "mean_cost_reduction_ratio": 1.25,
                 "best_cost_reduction_ratio": 1.50,
+                "per_candidate": [
+                    {
+                        "id": "mlkem1024_barrett_reduce",
+                        "jit_timing": {
+                            "samples": 10,
+                            "iters_per_sample": 1000,
+                            "ns_per_iter_median": 2.5
+                        }
+                    }
+                ]
             },
             "fault_control": {
                 "rejected_fail_closed": true,
@@ -1227,10 +1236,10 @@ mod tests {
                 "all_rows_passed": true,
                 "row_count": 4,
                 "rows": [
-                    {"outcome": "pass", "measured_samples": 5, "total_p50_ns": 500000.0},
-                    {"outcome": "pass", "measured_samples": 5, "total_p50_ns": 600000.0},
-                    {"outcome": "pass", "measured_samples": 5, "total_p50_ns": 700000.0},
-                    {"outcome": "pass", "measured_samples": 5, "total_p50_ns": 800000.0}
+                    {"backend": "clif-speed", "outcome": "pass", "measured_samples": 5, "total_p50_ns": 500000.0},
+                    {"backend": "c-O0", "outcome": "pass", "measured_samples": 5, "total_p50_ns": 600000.0},
+                    {"backend": "c-O2", "outcome": "pass", "measured_samples": 5, "total_p50_ns": 700000.0},
+                    {"backend": "c-O3-native", "outcome": "pass", "measured_samples": 5, "total_p50_ns": 800000.0}
                 ]
             }
         });
