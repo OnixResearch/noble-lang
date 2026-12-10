@@ -1,20 +1,20 @@
 #define _GNU_SOURCE
 /*
- * Wave 14: Live Multi-Core AMD Zen 5 Share-Nothing Verified Crypto Worker Pipeline
+ * Wave 15: Live Multi-Core AMD Zen 5 Share-Nothing Verified Crypto Worker Pipeline
  *
  * Composes SIX verbatim Lean 4.35 triple-kernel-proved x86-64 machine-code kernels
- * (27,970 bytes total, ZERO C crypto or ring fallbacks):
- *   1. smp_tso_spsc_handoff     (1,002 B, stack   264 B) — x86-64 TSO SPSC ring push/pop
- *   2. rfc8439_ct_verify        (  436 B, stack   136 B) — constant-time 16-byte tag verify
- *   3. chacha20_block           (4,226 B, stack 1,032 B) — RFC 8439 ChaCha20 block & XOR
- *   4. poly1305_mac             (6,257 B, stack 1,624 B) — RFC 8439 Poly1305 128-bit MAC
- *   5. keccak_f1600             (14,509 B, stack 2,456 B) — FIPS 202 Keccak-f[1600] permute
- *   6. smp_crypto_pipeline_gate (1,540 B, stack   392 B) — branchless CT verify + zero-wipe gate
+ * (8,673 bytes total — down -69.0% from Wave 14's 27,970 B, ZERO C crypto or ring fallbacks):
+ *   1. smp_tso_spsc_handoff     (1,002 B, stack 264 B) — x86-64 TSO SPSC ring push/pop
+ *   2. rfc8439_ct_verify        (  167 B, stack  16 B) — RegAlloc CT 16-byte tag verify
+ *   3. chacha20_block           (  534 B, stack  72 B) — 128-bit SIMD ChaCha20 block & XOR
+ *   4. poly1305_mac             (3,198 B, stack 256 B) — RegAlloc RFC 8439 Poly1305 128-bit MAC
+ *   5. keccak_f1600             (2,232 B, stack  56 B) — Fused rol+BMI1-andn FIPS 202 Keccak-f[1600]
+ *   6. smp_crypto_pipeline_gate (1,540 B, stack 392 B) — branchless CT verify + zero-wipe gate
  *
  * Hardware & Silicon Verification Guarantees:
  *   - W^X-clean code mappings: PROT_NONE | RW -> memcpy -> RX | PROT_NONE
  *   - PROT_NONE guard pages bracketing every ring and every private packet/crypto arena
- *   - 4,096 B stack-frame poisoning (0xA5A5A5A5DEADBEEF, > max 2,456 B static stack bound)
+ *   - 4,096 B stack-frame poisoning (0xA5A5A5A5DEADBEEF, > 10x max 392 B static stack bound)
  *   - Inline-assembly check of all 6 SysV AMD64 callee-saved registers (rbx, rbp, r12..r15)
  *   - Physical Zen 5 core pinning via pthread_setaffinity_np (zero locks, zero mfence)
  *   - 1-core baseline vs 4-core share-nothing sharded pipeline + 6-core async TSO pipeline
@@ -265,7 +265,8 @@ static int64_t call_sw_checked_abi(sw_kernel_fn_t fn,
       "movq %%r15, 88(%%r11)\n\t"
       : "=a"(ret), "+r"(r_rdi), "+r"(r_rsi), "+r"(r_rdx), "+r"(r_rcx), "+r"(r_r10), "+r"(r_r9)
       : [s] "r"(r_r9), [fn] "r"(r_r10)
-      : "r8", "r11", "cc", "memory");
+      : "r8", "r11", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7",
+        "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15", "cc", "memory");
 
   for (int i = 0; i < 6; i++) {
     if (snap.pre[i] != snap.post[i]) {

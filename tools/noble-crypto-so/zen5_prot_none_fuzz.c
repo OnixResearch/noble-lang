@@ -757,13 +757,29 @@ int main(int argc, char **argv) {
                 store_u16_le(io + i * 2, g[i]);
             }
             ref_negacyclic_mul_u16(f, g, exp_prod, 3329u);
-            if (invoke_checked(fn_kem_ntt, ctx, io, NOBLE_MLKEM1024_OP_NTT, 0, &calls_kem_ntt) != 0) g_mismatches++;
-            memcpy(io + 512, io, 512); /* g_hat in io[512..1024) */
-            for (int i = 0; i < 256; i++) store_u16_le(io + i * 2, f[i]);
-            if (invoke_checked(fn_kem_ntt, ctx, io, NOBLE_MLKEM1024_OP_NTT, 0, &calls_kem_ntt) != 0) g_mismatches++;
-            if (invoke_checked(fn_kem_ntt, ctx, io, NOBLE_MLKEM1024_OP_MULTIPLY_NTTS, 0, &calls_kem_ntt) != 0) g_mismatches++;
-            memcpy(io, io + 1024, 512);
-            if (invoke_checked(fn_kem_ntt, ctx, io, NOBLE_MLKEM1024_OP_INTT, 0, &calls_kem_ntt) != 0) g_mismatches++;
+            if ((r % 50) == 0) {
+                /* Self-contained op=1/2/3 path */
+                if (invoke_checked(fn_kem_ntt, ctx, io, NOBLE_MLKEM1024_OP_NTT, 0, &calls_kem_ntt) != 0) g_mismatches++;
+                memcpy(io + 512, io, 512); /* g_hat in io[512..1024) */
+                for (int i = 0; i < 256; i++) store_u16_le(io + i * 2, f[i]);
+                if (invoke_checked(fn_kem_ntt, ctx, io, NOBLE_MLKEM1024_OP_NTT, 0, &calls_kem_ntt) != 0) g_mismatches++;
+                if (invoke_checked(fn_kem_ntt, ctx, io, NOBLE_MLKEM1024_OP_MULTIPLY_NTTS, 0, &calls_kem_ntt) != 0) g_mismatches++;
+                memcpy(io, io + 1024, 512);
+                if (invoke_checked(fn_kem_ntt, ctx, io, NOBLE_MLKEM1024_OP_INTT, 0, &calls_kem_ntt) != 0) g_mismatches++;
+            } else {
+                /* Cached-zeta fast path: op=10 init -> op=11 NTT -> op=13 MultiplyNTTs -> op=12 INTT (ctx read-only) */
+                if (invoke_checked(fn_kem_ntt, ctx, io, NOBLE_MLKEM1024_OP_INIT_ZETAS, 0, &calls_kem_ntt) != 0) g_mismatches++;
+                uint8_t ctx_snap[NOBLE_MLKEM1024_NTT_CTX_BYTES];
+                memcpy(ctx_snap, ctx, NOBLE_MLKEM1024_NTT_CTX_BYTES);
+                if (invoke_checked(fn_kem_ntt, ctx, io, NOBLE_MLKEM1024_OP_NTT_CACHED, 0, &calls_kem_ntt) != 0) g_mismatches++;
+                memcpy(io + 512, io, 512);
+                for (int i = 0; i < 256; i++) store_u16_le(io + i * 2, f[i]);
+                if (invoke_checked(fn_kem_ntt, ctx, io, NOBLE_MLKEM1024_OP_NTT_CACHED, 0, &calls_kem_ntt) != 0) g_mismatches++;
+                if (invoke_checked(fn_kem_ntt, ctx, io, NOBLE_MLKEM1024_OP_MULTIPLY_NTTS_CACHED, 0, &calls_kem_ntt) != 0) g_mismatches++;
+                memcpy(io, io + 1024, 512);
+                if (invoke_checked(fn_kem_ntt, ctx, io, NOBLE_MLKEM1024_OP_INTT_CACHED, 0, &calls_kem_ntt) != 0) g_mismatches++;
+                if (memcmp(ctx, ctx_snap, NOBLE_MLKEM1024_NTT_CTX_BYTES) != 0) g_mismatches++;
+            }
             for (int i = 0; i < 256; i++) {
                 if (load_u16_le(io + i * 2) != exp_prod[i]) { g_mismatches++; break; }
             }
@@ -778,8 +794,8 @@ int main(int argc, char **argv) {
             uint64_t x_bar = rng_u64() % (1ULL << 28);
             int64_t got_b = invoke_checked(fn_kem_ntt, ctx, io, NOBLE_MLKEM1024_OP_BARRETT_REDUCE, (int64_t)x_bar, &calls_kem_ntt);
             if (got_b != (int64_t)(x_bar % 3329ULL)) g_mismatches++;
-        } else {
-            /* NTT -> INTT exact roundtrip */
+        } else if ((r % 2) == 0) {
+            /* Self-contained NTT -> INTT exact roundtrip */
             uint16_t orig[256];
             for (int i = 0; i < 256; i++) {
                 orig[i] = (uint16_t)(rng_u64() % 3329u);
@@ -787,6 +803,22 @@ int main(int argc, char **argv) {
             }
             if (invoke_checked(fn_kem_ntt, ctx, io, NOBLE_MLKEM1024_OP_NTT, 0, &calls_kem_ntt) != 0) g_mismatches++;
             if (invoke_checked(fn_kem_ntt, ctx, io, NOBLE_MLKEM1024_OP_INTT, 0, &calls_kem_ntt) != 0) g_mismatches++;
+            for (int i = 0; i < 256; i++) {
+                if (load_u16_le(io + i * 2) != orig[i]) { g_mismatches++; break; }
+            }
+        } else {
+            /* Cached-zeta op=10 -> op=11 -> op=12 roundtrip + ctx invariance */
+            uint16_t orig[256];
+            for (int i = 0; i < 256; i++) {
+                orig[i] = (uint16_t)(rng_u64() % 3329u);
+                store_u16_le(io + i * 2, orig[i]);
+            }
+            if (invoke_checked(fn_kem_ntt, ctx, io, NOBLE_MLKEM1024_OP_INIT_ZETAS, 0, &calls_kem_ntt) != 0) g_mismatches++;
+            uint8_t ctx_snap[NOBLE_MLKEM1024_NTT_CTX_BYTES];
+            memcpy(ctx_snap, ctx, NOBLE_MLKEM1024_NTT_CTX_BYTES);
+            if (invoke_checked(fn_kem_ntt, ctx, io, NOBLE_MLKEM1024_OP_NTT_CACHED, 0, &calls_kem_ntt) != 0) g_mismatches++;
+            if (invoke_checked(fn_kem_ntt, ctx, io, NOBLE_MLKEM1024_OP_INTT_CACHED, 0, &calls_kem_ntt) != 0) g_mismatches++;
+            if (memcmp(ctx, ctx_snap, NOBLE_MLKEM1024_NTT_CTX_BYTES) != 0) g_mismatches++;
             for (int i = 0; i < 256; i++) {
                 if (load_u16_le(io + i * 2) != orig[i]) { g_mismatches++; break; }
             }
@@ -816,13 +848,29 @@ int main(int argc, char **argv) {
                 store_u32_le(io + i * 4, g[i]);
             }
             ref_negacyclic_mul_u32(f, g, exp_prod, 8380417ULL);
-            if (invoke_checked(fn_dsa_ntt, ctx, io, NOBLE_MLDSA87_OP_NTT, 0, &calls_dsa_ntt) != 0) g_mismatches++;
-            memcpy(io + 1024, io, 1024);
-            for (int i = 0; i < 256; i++) store_u32_le(io + i * 4, f[i]);
-            if (invoke_checked(fn_dsa_ntt, ctx, io, NOBLE_MLDSA87_OP_NTT, 0, &calls_dsa_ntt) != 0) g_mismatches++;
-            if (invoke_checked(fn_dsa_ntt, ctx, io, NOBLE_MLDSA87_OP_MULTIPLY_NTT, 0, &calls_dsa_ntt) != 0) g_mismatches++;
-            memcpy(io, io + 2048, 1024);
-            if (invoke_checked(fn_dsa_ntt, ctx, io, NOBLE_MLDSA87_OP_INTT, 0, &calls_dsa_ntt) != 0) g_mismatches++;
+            if ((r % 50) == 0) {
+                /* Self-contained op=1/2/3 path */
+                if (invoke_checked(fn_dsa_ntt, ctx, io, NOBLE_MLDSA87_OP_NTT, 0, &calls_dsa_ntt) != 0) g_mismatches++;
+                memcpy(io + 1024, io, 1024);
+                for (int i = 0; i < 256; i++) store_u32_le(io + i * 4, f[i]);
+                if (invoke_checked(fn_dsa_ntt, ctx, io, NOBLE_MLDSA87_OP_NTT, 0, &calls_dsa_ntt) != 0) g_mismatches++;
+                if (invoke_checked(fn_dsa_ntt, ctx, io, NOBLE_MLDSA87_OP_MULTIPLY_NTT, 0, &calls_dsa_ntt) != 0) g_mismatches++;
+                memcpy(io, io + 2048, 1024);
+                if (invoke_checked(fn_dsa_ntt, ctx, io, NOBLE_MLDSA87_OP_INTT, 0, &calls_dsa_ntt) != 0) g_mismatches++;
+            } else {
+                /* Cached-zeta fast path: op=10 init -> op=11 NTT -> op=13 MultiplyNTT -> op=12 INTT (ctx read-only) */
+                if (invoke_checked(fn_dsa_ntt, ctx, io, NOBLE_MLDSA87_OP_INIT_ZETAS, 0, &calls_dsa_ntt) != 0) g_mismatches++;
+                uint8_t ctx_snap[NOBLE_MLDSA87_NTT_CTX_BYTES];
+                memcpy(ctx_snap, ctx, NOBLE_MLDSA87_NTT_CTX_BYTES);
+                if (invoke_checked(fn_dsa_ntt, ctx, io, NOBLE_MLDSA87_OP_NTT_CACHED, 0, &calls_dsa_ntt) != 0) g_mismatches++;
+                memcpy(io + 1024, io, 1024);
+                for (int i = 0; i < 256; i++) store_u32_le(io + i * 4, f[i]);
+                if (invoke_checked(fn_dsa_ntt, ctx, io, NOBLE_MLDSA87_OP_NTT_CACHED, 0, &calls_dsa_ntt) != 0) g_mismatches++;
+                if (invoke_checked(fn_dsa_ntt, ctx, io, NOBLE_MLDSA87_OP_MULTIPLY_NTT_CACHED, 0, &calls_dsa_ntt) != 0) g_mismatches++;
+                memcpy(io, io + 2048, 1024);
+                if (invoke_checked(fn_dsa_ntt, ctx, io, NOBLE_MLDSA87_OP_INTT_CACHED, 0, &calls_dsa_ntt) != 0) g_mismatches++;
+                if (memcmp(ctx, ctx_snap, NOBLE_MLDSA87_NTT_CTX_BYTES) != 0) g_mismatches++;
+            }
             for (int i = 0; i < 256; i++) {
                 if (load_u32_le(io + i * 4) != exp_prod[i]) { g_mismatches++; break; }
             }
@@ -836,7 +884,7 @@ int main(int argc, char **argv) {
             uint64_t x_bar = rng_u64() & 0xffffffffULL;
             int64_t got_b = invoke_checked(fn_dsa_ntt, ctx, io, NOBLE_MLDSA87_OP_BARRETT_REDUCE, (int64_t)x_bar, &calls_dsa_ntt);
             if (got_b != (int64_t)(x_bar % 8380417ULL)) g_mismatches++;
-        } else {
+        } else if ((r % 2) == 0) {
             uint32_t orig[256];
             for (int i = 0; i < 256; i++) {
                 orig[i] = (uint32_t)(rng_u64() % 8380417ULL);
@@ -844,6 +892,22 @@ int main(int argc, char **argv) {
             }
             if (invoke_checked(fn_dsa_ntt, ctx, io, NOBLE_MLDSA87_OP_NTT, 0, &calls_dsa_ntt) != 0) g_mismatches++;
             if (invoke_checked(fn_dsa_ntt, ctx, io, NOBLE_MLDSA87_OP_INTT, 0, &calls_dsa_ntt) != 0) g_mismatches++;
+            for (int i = 0; i < 256; i++) {
+                if (load_u32_le(io + i * 4) != orig[i]) { g_mismatches++; break; }
+            }
+        } else {
+            /* Cached-zeta op=10 -> op=11 -> op=12 roundtrip + ctx invariance */
+            uint32_t orig[256];
+            for (int i = 0; i < 256; i++) {
+                orig[i] = (uint32_t)(rng_u64() % 8380417ULL);
+                store_u32_le(io + i * 4, orig[i]);
+            }
+            if (invoke_checked(fn_dsa_ntt, ctx, io, NOBLE_MLDSA87_OP_INIT_ZETAS, 0, &calls_dsa_ntt) != 0) g_mismatches++;
+            uint8_t ctx_snap[NOBLE_MLDSA87_NTT_CTX_BYTES];
+            memcpy(ctx_snap, ctx, NOBLE_MLDSA87_NTT_CTX_BYTES);
+            if (invoke_checked(fn_dsa_ntt, ctx, io, NOBLE_MLDSA87_OP_NTT_CACHED, 0, &calls_dsa_ntt) != 0) g_mismatches++;
+            if (invoke_checked(fn_dsa_ntt, ctx, io, NOBLE_MLDSA87_OP_INTT_CACHED, 0, &calls_dsa_ntt) != 0) g_mismatches++;
+            if (memcmp(ctx, ctx_snap, NOBLE_MLDSA87_NTT_CTX_BYTES) != 0) g_mismatches++;
             for (int i = 0; i < 256; i++) {
                 if (load_u32_le(io + i * 4) != orig[i]) { g_mismatches++; break; }
             }

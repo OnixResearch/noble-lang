@@ -640,7 +640,7 @@ function runLiveKatSmoke(soPath) {
       assert.equal(lib.symbols.noble_poly1305_mac(ptr(ctx), ptr(io), 2n, BigInt(msgBytes.length)), -33n);
     }
 
-    // 4. noble_mlkem1024_ntt (FIPS 203 NTT -> INTT exact roundtrip)
+    // 4. noble_mlkem1024_ntt (FIPS 203 self-contained NTT -> INTT + cached-zeta op=10 -> 11 -> 12)
     {
       const ctx = new Uint8Array(1024);
       const io = new Uint8Array(2048);
@@ -651,13 +651,26 @@ function runLiveKatSmoke(soPath) {
         dv.setUint16(i * 2, orig[i], true);
       }
       assert.equal(lib.symbols.noble_mlkem1024_ntt(ptr(ctx), ptr(io), 1n, 0n), 0n);
+      const nttSelf = new Uint8Array(io.subarray(0, 512));
       assert.equal(lib.symbols.noble_mlkem1024_ntt(ptr(ctx), ptr(io), 2n, 0n), 0n);
       for (let i = 0; i < 256; i++) {
         assert.equal(dv.getUint16(i * 2, true), orig[i], `ML-KEM-1024 NTT/INTT mismatch at ${i}`);
       }
+      // Cached-zeta fast path (op=10 init -> op=11 NTT -> op=12 INTT, ctx preserved)
+      ctx.fill(0);
+      assert.equal(lib.symbols.noble_mlkem1024_ntt(ptr(ctx), ptr(io), 10n, 0n), 0n);
+      const ctxSnap = new Uint8Array(ctx);
+      assert.equal(lib.symbols.noble_mlkem1024_ntt(ptr(ctx), ptr(io), 11n, 0n), 0n);
+      assert.deepEqual(io.subarray(0, 512), nttSelf, "ML-KEM-1024 cached op=11 disagrees with op=1");
+      assert.deepEqual(ctx, ctxSnap, "ML-KEM-1024 op=11 mutated cached ctx");
+      assert.equal(lib.symbols.noble_mlkem1024_ntt(ptr(ctx), ptr(io), 12n, 0n), 0n);
+      assert.deepEqual(ctx, ctxSnap, "ML-KEM-1024 op=12 mutated cached ctx");
+      for (let i = 0; i < 256; i++) {
+        assert.equal(dv.getUint16(i * 2, true), orig[i], `ML-KEM-1024 cached NTT/INTT mismatch at ${i}`);
+      }
     }
 
-    // 5. noble_mldsa87_ntt (FIPS 204 NTT -> INTT exact roundtrip)
+    // 5. noble_mldsa87_ntt (FIPS 204 self-contained NTT -> INTT + cached-zeta op=10 -> 11 -> 12)
     {
       const ctx = new Uint8Array(2048);
       const io = new Uint8Array(4096);
@@ -668,9 +681,22 @@ function runLiveKatSmoke(soPath) {
         dv.setUint32(i * 4, orig[i], true);
       }
       assert.equal(lib.symbols.noble_mldsa87_ntt(ptr(ctx), ptr(io), 1n, 0n), 0n);
+      const nttSelf = new Uint8Array(io.subarray(0, 1024));
       assert.equal(lib.symbols.noble_mldsa87_ntt(ptr(ctx), ptr(io), 2n, 0n), 0n);
       for (let i = 0; i < 256; i++) {
         assert.equal(dv.getUint32(i * 4, true), orig[i], `ML-DSA-87 NTT/INTT mismatch at ${i}`);
+      }
+      // Cached-zeta fast path (op=10 init -> op=11 NTT -> op=12 INTT, ctx preserved)
+      ctx.fill(0);
+      assert.equal(lib.symbols.noble_mldsa87_ntt(ptr(ctx), ptr(io), 10n, 0n), 0n);
+      const ctxSnap = new Uint8Array(ctx);
+      assert.equal(lib.symbols.noble_mldsa87_ntt(ptr(ctx), ptr(io), 11n, 0n), 0n);
+      assert.deepEqual(io.subarray(0, 1024), nttSelf, "ML-DSA-87 cached op=11 disagrees with op=1");
+      assert.deepEqual(ctx, ctxSnap, "ML-DSA-87 op=11 mutated cached ctx");
+      assert.equal(lib.symbols.noble_mldsa87_ntt(ptr(ctx), ptr(io), 12n, 0n), 0n);
+      assert.deepEqual(ctx, ctxSnap, "ML-DSA-87 op=12 mutated cached ctx");
+      for (let i = 0; i < 256; i++) {
+        assert.equal(dv.getUint32(i * 4, true), orig[i], `ML-DSA-87 cached NTT/INTT mismatch at ${i}`);
       }
     }
 
@@ -862,7 +888,11 @@ try {
     runParserNegativeControls();
     verifySoMatchesLeanProofs(elf, manifest);
     for (const sym of manifest.symbols) {
-      const proved = extractLeanStaticStackBound(path.join(REPO_ROOT, sym.lean_proof), sym.lean_prog);
+      const proved = extractLeanStaticStackBound(
+        path.join(REPO_ROOT, sym.lean_proof),
+        sym.lean_prog,
+        sym.lean_plan ?? null,
+      );
       assert.ok(sym.stack_bound_bytes >= proved, `${sym.name} stack bound ${sym.stack_bound_bytes} < proved ${proved}`);
     }
     const verdict = await runVerifyPackageSoGate({ soPath, manifest, elf, scratchDir, witnessBin, signer, liveReplay });
@@ -879,19 +909,26 @@ try {
   runParserNegativeControls();
   const { soPath, manifest, elf } = buildLibNobleCrypto(scratchDir);
   assert.equal(manifest.kernel_count, 9);
+  assert.equal(manifest.text_len_bytes, 13864, "Wave 15 9-kernel PF_X text must equal 13,864 B");
+  assert.equal(manifest.max_stack_bound_bytes, 256, "Wave 15 max stack bound must equal 256 B");
   assert.equal(manifest.unverified_rx_bytes, 0);
   assert.equal(manifest.inter_symbol_padding_bytes, 0);
   assert.equal(manifest.trailing_padding_bytes, 0);
   for (const sym of manifest.symbols) {
-    const proved = extractLeanStaticStackBound(path.join(REPO_ROOT, sym.lean_proof), sym.lean_prog);
+    const proved = extractLeanStaticStackBound(
+      path.join(REPO_ROOT, sym.lean_proof),
+      sym.lean_prog,
+      sym.lean_plan ?? null,
+    );
     assert.equal(sym.stack_bound_bytes, proved, `${sym.name} stack bound mismatch`);
     assert.ok(sym.stack_bound_bytes >= proved);
   }
   const chachaSym = manifest.symbols.find((s) => s.name === "noble_chacha20_block");
-  assert.equal(chachaSym.stack_bound_bytes, 1032, "noble_chacha20_block stack bound must equal proved 1032 B");
+  assert.equal(chachaSym.size_bytes, 534, "noble_chacha20_block size must equal 534 B");
+  assert.equal(chachaSym.stack_bound_bytes, 72, "noble_chacha20_block stack bound must equal proved 72 B");
   const sha3Sym = manifest.symbols.find((s) => s.name === "noble_sha3_sponge_absorb_pad");
-  assert.equal(sha3Sym.size_bytes, 907, "noble_sha3_sponge_absorb_pad size must equal 907 B");
-  assert.equal(sha3Sym.stack_bound_bytes, 248, "noble_sha3_sponge_absorb_pad stack bound must equal proved 248 B");
+  assert.equal(sha3Sym.size_bytes, 246, "noble_sha3_sponge_absorb_pad size must equal 246 B");
+  assert.equal(sha3Sym.stack_bound_bytes, 8, "noble_sha3_sponge_absorb_pad stack bound must equal proved 8 B");
   console.log(
     `[1/6] Built 9-kernel libnoble_crypto.so (${elf.length} B, text=${manifest.text_len_bytes} B, unverified_rx=0 B, max_stack=${manifest.max_stack_bound_bytes} B)`,
   );

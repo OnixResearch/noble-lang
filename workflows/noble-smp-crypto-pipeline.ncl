@@ -178,7 +178,7 @@ let evaluate_verdict_cmd =
   ++ "const bench = JSON.parse(fs.readFileSync(outRoot + \"/bench-receipt.json\", \"utf8\")); "
   ++ "const tamper = JSON.parse(fs.readFileSync(outRoot + \"/tamper-receipt.json\", \"utf8\")); "
   ++ "const ok = "
-  ++ "  ext.kernel_count === 6 && ext.total_proved_code_bytes === 27970 && "
+  ++ "  ext.kernel_count === 6 && ext.total_proved_code_bytes === 8673 && "
   ++ "  bench.status === \"PASS\" && bench.packets_per_phase >= 100000 && "
   ++ "  bench.total_mismatches === 0 && bench.total_callee_saved_clobbers === 0 && "
   ++ "  bench.mfence_instructions === 0 && bench.wx_clean === true && bench.prot_none_guards === true && "
@@ -223,7 +223,7 @@ in
 {
   meta = {
     name = "noble-smp-crypto-pipeline",
-    description = "Wave 14 Verified Multi-Core Share-Nothing Authenticated Crypto Worker Pipeline: extracts 6 verbatim Lean 4.35 triple-kernel-proved x86-64 kernels (27,970 B) and compiles W^X + PROT_NONE + 4 KiB poisoned-stack AMD Zen 5 harness -> parallel 1-core vs 4-core vs 6-core async TSO scaling benchmark (>= 120,000 packets) and exhaustive 128-bit 1-bit tamper zero-wipe verification -> native Merge -> verdict evaluator -> native Condition fail-closed gate.",
+    description = "Wave 15 Verified Multi-Core Share-Nothing Authenticated Crypto Worker Pipeline: extracts 6 verbatim Lean 4.35 triple-kernel-proved x86-64 kernels (8,673 B, -69.0% vs Wave 14) and compiles W^X + PROT_NONE + 4 KiB poisoned-stack AMD Zen 5 harness -> parallel 1-core vs 4-core vs 6-core async TSO scaling benchmark (>= 120,000 packets) and exhaustive 128-bit 1-bit tamper zero-wipe verification -> native Merge -> verdict evaluator -> native Condition fail-closed gate.",
     created = "2026-12-10T06:25:00Z",
     modified = "2026-12-10T06:25:00Z",
   },

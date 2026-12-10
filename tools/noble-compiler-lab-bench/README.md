@@ -14,8 +14,8 @@ Orchestrated end-to-end as a typed Lattice Nickel DAG ([`workflows/noble-compile
 
 2. **Arm B (`run-zen5-crypto-so`) — Live AMD Zen 5 `libnoble_crypto.so` vs `clang -O2` & `clang -O3 -march=native`:**
    - Compiles apples-to-apples C99 reference implementations ([`ref_crypto_kernels.c`](ref_crypto_kernels.c)) into two standalone shared objects (`libref_crypto_o2.so` and `libref_crypto_o3_native.so` with `NIX_ENFORCE_NO_NATIVE=0`) under `-std=c99 -Wall -Wextra -Werror`.
-   - Benchmarks 7 verbatim Lean-proved kernels from `libnoble_crypto.so` (`noble_chacha20_block`, `noble_poly1305_mac`, `noble_keccak_f1600`, `noble_mlkem1024_ntt`, `noble_mldsa87_ntt`, `noble_sha3_sponge_absorb_pad`, `noble_rfc8439_ct_verify`) via identical System V AMD64 `dlopen` function pointers.
-   - Enforces **bit-for-bit output equivalence** across 8 vectors per kernel (56 total) **before timing** (`0` mismatches; fails closed otherwise).
+   - Benchmarks 9 rows across the 7 verbatim Lean-proved kernels from `libnoble_crypto.so`: `noble_chacha20_block`, `noble_poly1305_mac`, `noble_keccak_f1600`, `noble_mlkem1024_ntt` (self-contained `op=1`), `noble_mlkem1024_ntt_cached` (`op=10` once + `op=11` timed), `noble_mldsa87_ntt` (self-contained `op=1`), `noble_mldsa87_ntt_cached` (`op=10` once + `op=11` timed), `noble_sha3_sponge_absorb_pad`, and `noble_rfc8439_ct_verify` via identical System V AMD64 `dlopen` function pointers.
+   - Enforces **bit-for-bit output equivalence** across 8 vectors per row (72 total) **before timing** (`0` mismatches; fails closed otherwise).
    - Pins execution to a single physical CPU core (`sched_setaffinity`), warms caches explicitly, and interleaves `>= 30` (default `40`) timed batches round-robin across all 3 implementations (`CLOCK_MONOTONIC_RAW`) to eliminate boost/thermal drift bias.
    - Retains every raw sample plus `min_ns`, `median_ns`, `p95_ns`, `p99_ns`, `max_ns`, `mean_ns`, `throughput_mops`, `throughput_mib_per_s`, `ratio_vs_clang_o2`, `ratio_vs_clang_o3_native`, ELF64 `.dynsym` `code_bytes`, exact proved `stack_bound_bytes`, and `unverified_rx_bytes = 0`.
 

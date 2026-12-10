@@ -253,66 +253,84 @@ export const KERNEL_SPECS = [
   {
     symbol: "noble_rfc8439_ct_verify",
     nssaPath: "kernels/crypto/rfc8439_ct_verify.nssa",
-    leanPath: "verification/gpu-lower/proofs/NobleChaCha20Poly1305E2E.lean",
-    defName: "aeadCtVerifyChunks",
+    leanPath: "verification/gpu-lower/proofs/NobleCryptoRegAllocByteProof.lean",
+    defName: "aeadCtVerifyRegAllocChunks",
     progName: "aeadCtVerifyProg",
+    planName: "aeadCtVerifyRegAllocPlan",
+    isaRequired: "x86_64",
   },
   {
     symbol: "noble_chacha20_block",
     nssaPath: "kernels/crypto/chacha20_block.nssa",
-    leanPath: "verification/gpu-lower/proofs/NobleRfc8439LoopByteProof.lean",
-    defName: "chacha20BlockChunks",
-    progName: "chacha20BlockProg",
+    leanPath: "verification/gpu-lower/proofs/NobleChaCha20SimdByteProof.lean",
+    defName: "chacha20SimdChunks",
+    progName: "chacha20SimdProg",
+    planName: null,
+    isaRequired: "x86_64+avx2+avx512f+avx512vl",
   },
   {
     symbol: "noble_poly1305_mac",
     nssaPath: "kernels/crypto/poly1305_mac.nssa",
-    leanPath: "verification/gpu-lower/proofs/NoblePoly1305FullByteProof.lean",
-    defName: "poly1305Chunks",
+    leanPath: "verification/gpu-lower/proofs/NobleCryptoRegAllocByteProof.lean",
+    defName: "poly1305RegAllocChunks",
     progName: "poly1305Prog",
+    planName: "poly1305RegAllocPlan",
+    isaRequired: "x86_64",
   },
   {
     symbol: "noble_mlkem1024_ntt",
-    nssaPath: "kernels/crypto/mlkem1024_ntt.nssa",
-    leanPath: "verification/gpu-lower/proofs/NobleMlKem1024FullByteProof.lean",
-    defName: "mlkem1024NttChunks",
-    progName: "mlkem1024NttProg",
+    nssaPath: "kernels/crypto/mlkem1024_ntt_fast.nssa",
+    leanPath: "verification/gpu-lower/proofs/NobleNttFastRegAllocByteProof.lean",
+    defName: "mlkem1024NttFastChunks",
+    progName: "mlkem1024NttFastProg",
+    planName: "mlkem1024NttFastPlan",
+    isaRequired: "x86_64",
   },
   {
     symbol: "noble_mldsa87_ntt",
-    nssaPath: "kernels/crypto/ml_dsa87_ntt.nssa",
-    leanPath: "verification/gpu-lower/proofs/NobleMlDsa87FullByteProof.lean",
-    defName: "mlDsa87NttChunks",
-    progName: "mlDsa87NttProg",
+    nssaPath: "kernels/crypto/ml_dsa87_ntt_fast.nssa",
+    leanPath: "verification/gpu-lower/proofs/NobleNttFastRegAllocByteProof.lean",
+    defName: "mlDsa87NttFastChunks",
+    progName: "mlDsa87NttFastProg",
+    planName: "mlDsa87NttFastPlan",
+    isaRequired: "x86_64",
   },
   {
     symbol: "noble_keccak_f1600",
     nssaPath: "kernels/crypto/keccak_f1600.nssa",
-    leanPath: "verification/gpu-lower/proofs/NobleKeccakF1600FullByteProof.lean",
-    defName: "keccakF1600Chunks",
-    progName: "keccakF1600Prog",
+    leanPath: "verification/gpu-lower/proofs/NobleSha3KeccakFastByteProof.lean",
+    defName: "keccakF1600FastChunks",
+    progName: "keccakF1600FastStaticStackBound",
+    planName: null,
+    isaRequired: "x86_64+avx2+bmi1",
   },
   {
     symbol: "noble_mlkem1024_fo_select_verify",
     nssaPath: "kernels/crypto/mlkem1024_ct_select.nssa",
-    leanPath: "verification/gpu-lower/proofs/NobleMlKem1024E2E.lean",
-    defName: "mlkemCtSelectChunks",
+    leanPath: "verification/gpu-lower/proofs/NobleCryptoRegAllocByteProof.lean",
+    defName: "mlkemCtSelectRegAllocChunks",
     progName: "mlkemCtSelectProg",
+    planName: "mlkemCtSelectRegAllocPlan",
+    isaRequired: "x86_64",
   },
   {
     symbol: "noble_mldsa87_verify_gate",
     nssaPath: "kernels/crypto/ml_dsa87_verify_gate.nssa",
-    leanPath: "verification/gpu-lower/proofs/NobleMlDsa87E2E.lean",
-    defName: "mlDsa87VerifyGateChunks",
+    leanPath: "verification/gpu-lower/proofs/NobleCryptoRegAllocByteProof.lean",
+    defName: "mlDsa87VerifyGateRegAllocChunks",
     progName: "mlDsa87VerifyGateProg",
+    planName: "mlDsa87VerifyGateRegAllocPlan",
+    isaRequired: "x86_64",
   },
   {
     symbol: "noble_sha3_sponge_absorb_pad",
     nssaPath: "verification/gpu-lower/proofs/NobleSha3ShakeE2E.lean#sha3AbsorbPadProg",
     nssaInline: SHA3_SPONGE_ABSORB_PAD_NSSA,
-    leanPath: "verification/gpu-lower/proofs/NobleSha3ShakeE2E.lean",
-    defName: "sha3AbsorbPadChunks",
-    progName: "sha3AbsorbPadProg",
+    leanPath: "verification/gpu-lower/proofs/NobleSha3KeccakFastByteProof.lean",
+    defName: "sha3AbsorbPadFastChunks",
+    progName: "sha3AbsorbPadFastStaticStackBound",
+    planName: null,
+    isaRequired: "x86_64+avx2",
   },
 ];
 
@@ -350,14 +368,12 @@ export function stripLeanComments(src) {
   return out;
 }
 
-/**
- * Strictly parse `def <defName> : List (List UInt8) := [...]` (or `([... ] ++ [...])`)
- * from Lean source text. Strips Lean `--` and `/- ... -/` comments and validates
- * EVERY comma-separated token strictly matches `^0x[0-9a-fA-F]{1,2}$` (rejecting
- * 3+ hex digit literals like `0x100` or stray tokens fail-closed; closes audit-w11 P2-2).
- */
-export function extractLeanChunksFromSource(src, defName, sourceLabel = "<memory>") {
-  const cleanSrc = stripLeanComments(src);
+function extractLeanChunksFromCleanSource(cleanSrc, defName, sourceLabel, visited) {
+  if (visited.has(defName)) {
+    throw new Error(`Cyclic List (List UInt8) definition '${defName}' in ${sourceLabel}`);
+  }
+  visited.add(defName);
+
   const marker = `def ${defName} : List (List UInt8) :=`;
   const start = cleanSrc.indexOf(marker);
   if (start === -1) {
@@ -368,6 +384,28 @@ export function extractLeanChunksFromSource(src, defName, sourceLabel = "<memory
   }
   const rest = cleanSrc.slice(start + marker.length).trimStart();
   const openCh = rest[0];
+
+  // Support named concatenation: `def foo : List (List UInt8) := sub0 ++ sub1 ++ ...`
+  if (openCh && /[A-Za-z_]/.test(openCh)) {
+    const firstLine = rest.split("\n", 1)[0].trim();
+    const parts = firstLine.split("++").map((s) => s.trim()).filter(Boolean);
+    if (parts.length === 0) {
+      throw new Error(`Empty chunk expression for '${defName}' in ${sourceLabel}`);
+    }
+    const combined = [];
+    for (const part of parts) {
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(part)) {
+        throw new Error(`Unexpected chunk reference '${part}' in '${defName}' (${sourceLabel})`);
+      }
+      const subBytes = extractLeanChunksFromCleanSource(cleanSrc, part, sourceLabel, visited);
+      for (const b of subBytes) combined.push(b);
+    }
+    if (combined.length === 0) {
+      throw new Error(`Zero hex bytes extracted for '${defName}' in ${sourceLabel}`);
+    }
+    return Uint8Array.from(combined);
+  }
+
   const closeCh = openCh === "(" ? ")" : openCh === "[" ? "]" : null;
   if (!closeCh) {
     throw new Error(`Expected '(' or '[' list start for '${defName}' in ${sourceLabel}, got '${openCh}'`);
@@ -444,27 +482,64 @@ export function extractLeanChunksFromSource(src, defName, sourceLabel = "<memory
   return Uint8Array.from(outBytes);
 }
 
+/**
+ * Strictly parse `def <defName> : List (List UInt8) := [...]` (or `([... ] ++ [...])`
+ * or `sub0 ++ sub1 ++ ...`) from Lean source text. Strips Lean `--` and `/- ... -/`
+ * comments and validates EVERY comma-separated token strictly matches
+ * `^0x[0-9a-fA-F]{1,2}$` (rejecting 3+ hex digit literals like `0x100` or stray
+ * tokens fail-closed; closes audit-w11 P2-2).
+ */
+export function extractLeanChunksFromSource(src, defName, sourceLabel = "<memory>") {
+  const cleanSrc = stripLeanComments(src);
+  return extractLeanChunksFromCleanSource(cleanSrc, defName, sourceLabel, new Set());
+}
+
 export function extractLeanChunks(leanAbsPath, defName) {
   const src = fs.readFileSync(leanAbsPath, "utf8");
   return extractLeanChunksFromSource(src, defName, leanAbsPath);
 }
 
 /**
- * Parse the exact Lean-proved `swStaticStackBound <progName> [] = N := rfl`
- * theorem from a Lean 4.35 proof module (closes audit-w11 P1-2).
+ * Parse the exact Lean-proved static stack bound from a Lean 4.35 proof module
+ * (closes audit-w11 P1-2):
+ *  - RegAlloc kernels (`planName != null`):
+ *      `raStaticStackBound <planName> <progName> [] = N := rfl`
+ *  - StoreWorld kernels:
+ *      `swStaticStackBound <progName> [] = N := rfl`
+ *  - Direct superopt/AVX2 kernels:
+ *      `def <progName> : Nat := N`
  */
-export function extractLeanStaticStackBound(leanAbsPath, progName) {
+export function extractLeanStaticStackBound(leanAbsPath, progName, planName = null) {
   const cleanSrc = stripLeanComments(fs.readFileSync(leanAbsPath, "utf8"));
-  const re = new RegExp(`swStaticStackBound\\s+${progName}\\s+\\[\\]\\s*=\\s*(\\d+)\\s*:=\\s*rfl`, "g");
-  const matches = [...cleanSrc.matchAll(re)];
+  let matches;
+  let label;
+  if (planName) {
+    const re = new RegExp(
+      `raStaticStackBound\\s+${planName}\\s+${progName}\\s+\\[\\]\\s*=\\s*(\\d+)\\s*:=\\s*rfl`,
+      "g",
+    );
+    matches = [...cleanSrc.matchAll(re)];
+    label = `raStaticStackBound ${planName} ${progName} [] = N := rfl`;
+  } else {
+    const swRe = new RegExp(`swStaticStackBound\\s+${progName}\\s+\\[\\]\\s*=\\s*(\\d+)\\s*:=\\s*rfl`, "g");
+    const swMatches = [...cleanSrc.matchAll(swRe)];
+    if (swMatches.length > 0) {
+      matches = swMatches;
+      label = `swStaticStackBound ${progName} [] = N := rfl`;
+    } else {
+      const defRe = new RegExp(`\\bdef\\s+${progName}\\s*:\\s*Nat\\s*:=\\s*(\\d+)\\b`, "g");
+      matches = [...cleanSrc.matchAll(defRe)];
+      label = `def ${progName} : Nat := N`;
+    }
+  }
   if (matches.length !== 1) {
     throw new Error(
-      `Expected exactly 1 'swStaticStackBound ${progName} [] = N := rfl' in ${leanAbsPath}, found ${matches.length}`,
+      `Expected exactly 1 '${label}' in ${leanAbsPath}, found ${matches.length}`,
     );
   }
   const bound = Number.parseInt(matches[0][1], 10);
   if (!Number.isSafeInteger(bound) || bound <= 0) {
-    throw new Error(`Invalid swStaticStackBound '${matches[0][1]}' for '${progName}' in ${leanAbsPath}`);
+    throw new Error(`Invalid static stack bound '${matches[0][1]}' for '${progName}' in ${leanAbsPath}`);
   }
   return bound;
 }
@@ -861,10 +936,10 @@ export function verifySoMatchesLeanProofs(elf, manifest) {
         `Symbol '${sym.name}' size (${found.size}) != Lean proof '${sym.lean_def}' (${leanBytes.length})`,
       );
     }
-    const provedStack = extractLeanStaticStackBound(leanAbs, sym.lean_prog);
+    const provedStack = extractLeanStaticStackBound(leanAbs, sym.lean_prog, sym.lean_plan ?? null);
     if (sym.stack_bound_bytes < provedStack) {
       throw new Error(
-        `Symbol '${sym.name}' stack_bound_bytes (${sym.stack_bound_bytes}) < Lean-proved swStaticStackBound (${provedStack})`,
+        `Symbol '${sym.name}' stack_bound_bytes (${sym.stack_bound_bytes}) < Lean-proved static stack bound (${provedStack})`,
       );
     }
     const fileOff = rxSeg.pOff + (found.vaddr - rxSeg.pVaddr);
@@ -912,7 +987,7 @@ export function buildLibNobleCrypto(outDir, options = {}) {
   const kernels = specs.map((spec) => {
     const leanAbs = path.join(REPO_ROOT, spec.leanPath);
     const bytes = extractLeanChunks(leanAbs, spec.defName);
-    const stackBoundBytes = extractLeanStaticStackBound(leanAbs, spec.progName);
+    const stackBoundBytes = extractLeanStaticStackBound(leanAbs, spec.progName, spec.planName ?? null);
     const nssaBytes = spec.nssaInline != null
       ? Buffer.from(spec.nssaInline, "utf8")
       : fs.readFileSync(path.join(REPO_ROOT, spec.nssaPath));
@@ -933,6 +1008,19 @@ export function buildLibNobleCrypto(outDir, options = {}) {
   // layout-reordered verified revisions share the exact same spec_id/contract_id/abi_id.
   const canonicalSpecOrder = [...symbolLayout].sort((a, b) => a.symbol.localeCompare(b.symbol));
   const maxStackBytes = Math.max(...symbolLayout.map((s) => s.stackBoundBytes));
+  const isaFeatures = new Set();
+  for (const s of canonicalSpecOrder) {
+    for (const feat of (s.isaRequired || "x86_64").split("+")) {
+      if (feat && feat !== "x86_64") isaFeatures.add(feat);
+    }
+  }
+  const orderedIsaFeatures = ["avx2", "bmi1", "avx512f", "avx512vl"].filter((f) => isaFeatures.has(f));
+  for (const f of [...isaFeatures].sort()) {
+    if (!orderedIsaFeatures.includes(f)) orderedIsaFeatures.push(f);
+  }
+  const aggregateIsaRequired = orderedIsaFeatures.length > 0
+    ? `x86_64+${orderedIsaFeatures.join("+")}`
+    : "x86_64";
   const specId = blake3Domain("noble-spec/v1", [
     "libnoble_crypto/v2",
     ...canonicalSpecOrder.map((s) => `${s.symbol}:${s.nssa_blake3}`),
@@ -948,6 +1036,7 @@ export function buildLibNobleCrypto(outDir, options = {}) {
     contractId,
     "x86_64-unknown-linux-gnu",
     "sysv_amd64",
+    `isa_required:${aggregateIsaRequired}`,
     `max_stack_bytes:${maxStackBytes}`,
   ]);
 
@@ -960,7 +1049,7 @@ export function buildLibNobleCrypto(outDir, options = {}) {
     library_name: soFilename,
     git_commit: currentGitCommit(),
     verification_tier: "T1_NATIVE_BYTES",
-    isa_required: "x86_64",
+    isa_required: aggregateIsaRequired,
     kernel_count: symbolLayout.length,
     spec_id: specId,
     contract_id: contractId,
@@ -997,6 +1086,8 @@ export function buildLibNobleCrypto(outDir, options = {}) {
       lean_proof: s.leanPath,
       lean_def: s.defName,
       lean_prog: s.progName,
+      lean_plan: s.planName ?? null,
+      isa_required: s.isaRequired || "x86_64",
       stack_bound_bytes: s.stackBoundBytes,
     })),
   };
@@ -1029,6 +1120,7 @@ if (import.meta.main) {
     manifest_path: manifestPath,
     git_commit: manifest.git_commit,
     kernel_count: manifest.kernel_count,
+    isa_required: manifest.isa_required,
     abi_id: manifest.abi_id,
     so_blake3: manifest.so_blake3,
     so_size_bytes: manifest.so_size_bytes,
@@ -1042,6 +1134,7 @@ if (import.meta.main) {
       size_bytes: s.size_bytes,
       vaddr: `0x${s.vaddr.toString(16)}`,
       stack_bound_bytes: s.stack_bound_bytes,
+      isa_required: s.isa_required,
     })),
   }, null, 2));
 }

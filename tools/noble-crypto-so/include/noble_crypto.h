@@ -13,7 +13,12 @@
  *   - noble_mldsa87_verify_gate        (NIST FIPS 204 Alg. 8 ML-DSA-87 CT norm/hint/c_tilde verify gate)
  *   - noble_sha3_sponge_absorb_pad     (NIST FIPS 202 SHA3-256 / SHAKE256 sponge rate-absorb XOR & pad10*1)
  *
- * Verification Tier: T1_NATIVE_BYTES (x86_64 System V AMD64, StoreWorld ABI)
+ * Verification Tier: T1_NATIVE_BYTES (x86_64 System V AMD64, StoreWorld/RegAlloc/SIMD ABI)
+ * Required ISA:      Aggregate library ISA is x86_64+avx2+bmi1+avx512f+avx512vl:
+ *                      - noble_chacha20_block         : x86_64+avx2+avx512f+avx512vl
+ *                      - noble_keccak_f1600           : x86_64+avx2+bmi1
+ *                      - noble_sha3_sponge_absorb_pad : x86_64+avx2
+ *                      - all other 6 symbols          : baseline x86_64
  * ELF64 Security:    ET_DYN, zero DT_NEEDED, zero PT_INTERP, zero PT_TLS,
  *                    zero STT_GNU_IFUNC, non-executable PT_GNU_STACK, W^X clean,
  *                    PT_DYNAMIC mapped-byte equal, valid .text section header,
@@ -32,7 +37,8 @@
  *      before `call`, so callee enters with `rsp % 16 == 8`).
  *   4. Stack Headroom: Caller MUST provide at least `NOBLE_*_STACK_BOUND_BYTES` bytes
  *      of contiguous writable stack space below `%rsp` (exact Lean-proved
- *      `swStaticStackBound` values, including saved `rbx` + local frame).
+ *      `raStaticStackBound` / `swStaticStackBound` / superopt static stack bounds,
+ *      including saved callee-saved regs + local frame).
  *   5. Callee-Saved Preservation: Every kernel preserves `rbx, rbp, r12, r13, r14, r15`
  *      and restores `%rsp` identically upon return.
  */
@@ -49,17 +55,17 @@ extern "C" {
 #define NOBLE_RESTRICT restrict
 #endif
 
-/* Exact Lean-proved static stack bounds (`swStaticStackBound`, bytes). */
-#define NOBLE_RFC8439_CT_VERIFY_STACK_BOUND_BYTES    136u
-#define NOBLE_CHACHA20_STACK_BOUND_BYTES             1032u
-#define NOBLE_POLY1305_STACK_BOUND_BYTES             1624u
-#define NOBLE_MLKEM1024_NTT_STACK_BOUND_BYTES        1864u
-#define NOBLE_MLDSA87_NTT_STACK_BOUND_BYTES          1688u
-#define NOBLE_KECCAK_F1600_STACK_BOUND_BYTES         2456u
-#define NOBLE_MLKEM1024_FO_STACK_BOUND_BYTES         280u
-#define NOBLE_MLDSA87_VERIFY_GATE_STACK_BOUND_BYTES  520u
-#define NOBLE_SHA3_SPONGE_ABSORB_PAD_STACK_BOUND_BYTES 248u
-#define NOBLE_CRYPTO_MAX_STACK_BOUND_BYTES           2456u
+/* Exact Lean-proved static stack bounds (bytes, Wave 15 fast regalloc + SIMD kernels). */
+#define NOBLE_RFC8439_CT_VERIFY_STACK_BOUND_BYTES      16u
+#define NOBLE_CHACHA20_STACK_BOUND_BYTES               72u
+#define NOBLE_POLY1305_STACK_BOUND_BYTES               256u
+#define NOBLE_MLKEM1024_NTT_STACK_BOUND_BYTES          176u
+#define NOBLE_MLDSA87_NTT_STACK_BOUND_BYTES            176u
+#define NOBLE_KECCAK_F1600_STACK_BOUND_BYTES           56u
+#define NOBLE_MLKEM1024_FO_STACK_BOUND_BYTES           80u
+#define NOBLE_MLDSA87_VERIFY_GATE_STACK_BOUND_BYTES    80u
+#define NOBLE_SHA3_SPONGE_ABSORB_PAD_STACK_BOUND_BYTES 8u
+#define NOBLE_CRYPTO_MAX_STACK_BOUND_BYTES             256u
 
 /* Required caller-allocated buffer sizes (bytes) & operation codes per kernel. */
 #define NOBLE_RFC8439_CT_VERIFY_TAGS_BYTES           64u
@@ -82,6 +88,10 @@ extern "C" {
 #define NOBLE_MLKEM1024_OP_MULTIPLY_NTTS             3
 #define NOBLE_MLKEM1024_OP_MONT_REDUCE               4
 #define NOBLE_MLKEM1024_OP_BARRETT_REDUCE            5
+#define NOBLE_MLKEM1024_OP_INIT_ZETAS                10
+#define NOBLE_MLKEM1024_OP_NTT_CACHED                11
+#define NOBLE_MLKEM1024_OP_INTT_CACHED               12
+#define NOBLE_MLKEM1024_OP_MULTIPLY_NTTS_CACHED      13
 
 #define NOBLE_MLDSA87_NTT_CTX_BYTES                  2048u
 #define NOBLE_MLDSA87_NTT_IO_BYTES                   4096u
@@ -90,6 +100,10 @@ extern "C" {
 #define NOBLE_MLDSA87_OP_MULTIPLY_NTT                3
 #define NOBLE_MLDSA87_OP_MONT_REDUCE                 4
 #define NOBLE_MLDSA87_OP_BARRETT_REDUCE              5
+#define NOBLE_MLDSA87_OP_INIT_ZETAS                  10
+#define NOBLE_MLDSA87_OP_NTT_CACHED                  11
+#define NOBLE_MLDSA87_OP_INTT_CACHED                 12
+#define NOBLE_MLDSA87_OP_MULTIPLY_NTT_CACHED         13
 
 #define NOBLE_KECCAK_F1600_CTX_BYTES                 1024u
 #define NOBLE_KECCAK_F1600_IO_BYTES                  2048u
@@ -127,7 +141,8 @@ extern "C" {
  *     [16..32) expected 128-bit tag
  *   out  : non-NULL, writable 64 B, disjoint from `tags`
  *     [0..16)  plaintext block (preserved on match, zeroed on mismatch)
- *   Stack bound: NOBLE_RFC8439_CT_VERIFY_STACK_BOUND_BYTES (136 B).
+ *   ISA        : x86_64
+ *   Stack bound: NOBLE_RFC8439_CT_VERIFY_STACK_BOUND_BYTES (16 B).
  * Returns 0 on match, -33 on mismatch.
  */
 int64_t noble_rfc8439_ct_verify(
@@ -148,7 +163,8 @@ int64_t noble_rfc8439_ct_verify(
  *     2 (NOBLE_CHACHA20_OP_XOR)  : XORs io[0..len) -> io[1024..1024+len), len <= 1024,
  *                                  returns len (or -1 on len > 1024).
  *     other                      : returns -44.
- *   Stack bound: NOBLE_CHACHA20_STACK_BOUND_BYTES (1032 B).
+ *   ISA        : x86_64+avx2+avx512f+avx512vl
+ *   Stack bound: NOBLE_CHACHA20_STACK_BOUND_BYTES (72 B).
  */
 int64_t noble_chacha20_block(
     uint8_t * NOBLE_RESTRICT ctx,
@@ -167,7 +183,8 @@ int64_t noble_chacha20_block(
  *     1 (NOBLE_POLY1305_OP_MAC)   : writes 16-byte tag to ctx[32..48), returns 16.
  *     2 (NOBLE_POLY1305_OP_VERIFY): returns 0 on match, -33 on mismatch.
  *     other                       : returns -44 (-1 if len > 1024).
- *   Stack bound: NOBLE_POLY1305_STACK_BOUND_BYTES (1624 B).
+ *   ISA        : x86_64
+ *   Stack bound: NOBLE_POLY1305_STACK_BOUND_BYTES (256 B).
  */
 int64_t noble_poly1305_mac(
     uint8_t * NOBLE_RESTRICT ctx,
@@ -177,19 +194,26 @@ int64_t noble_poly1305_mac(
 
 /*
  * NIST FIPS 203 ML-KEM-1024 NTT / INTT / MultiplyNTTs / Reduction (q = 3329, n = 256).
- *   ctx : non-NULL, writable 1024 B scratch, disjoint from `io`
+ *   ctx : non-NULL, writable 1024 B scratch / cached zeta table, disjoint from `io`
+ *     [0..256)   pow17[0..128) (128 x u16 LE, populated by op=1/2/3/10)
+ *     [256..512) zeta[0..128)  (128 x u16 LE, 17^{BitRev7(k)} mod 3329, read-only for op=11/12/13)
  *   io  : non-NULL, writable 2048 B, disjoint from `ctx`
  *     [0..512)     poly f   (256 x u16 LE in [0, 3329))
- *     [512..1024)  poly g   (256 x u16 LE in [0, 3329), for op=3)
- *     [1024..1536) poly out (256 x u16 LE, for op=3)
+ *     [512..1024)  poly g   (256 x u16 LE in [0, 3329), for op=3 / op=13)
+ *     [1024..1536) poly out (256 x u16 LE, for op=3 / op=13)
  *   op  :
- *     1 (NOBLE_MLKEM1024_OP_NTT)           : forward NTT in-place on io[0..512), returns 0.
- *     2 (NOBLE_MLKEM1024_OP_INTT)          : inverse NTT in-place on io[0..512), returns 0.
- *     3 (NOBLE_MLKEM1024_OP_MULTIPLY_NTTS) : BaseCaseMultiply f x g -> out, returns 0.
- *     4 (NOBLE_MLKEM1024_OP_MONT_REDUCE)   : arg * 2^{-16} mod 3329 (0 <= arg < 3329*65536).
- *     5 (NOBLE_MLKEM1024_OP_BARRETT_REDUCE): arg mod 3329 (0 <= arg < 2^28).
- *     other                                : returns -44.
- *   Stack bound: NOBLE_MLKEM1024_NTT_STACK_BOUND_BYTES (1864 B).
+ *     1  (NOBLE_MLKEM1024_OP_NTT)                 : self-contained forward NTT in-place on io[0..512), returns 0.
+ *     2  (NOBLE_MLKEM1024_OP_INTT)                : self-contained inverse NTT in-place on io[0..512), returns 0.
+ *     3  (NOBLE_MLKEM1024_OP_MULTIPLY_NTTS)       : self-contained BaseCaseMultiply f x g -> out, returns 0.
+ *     4  (NOBLE_MLKEM1024_OP_MONT_REDUCE)         : arg * 2^{-16} mod 3329 (0 <= arg < 3329*65536).
+ *     5  (NOBLE_MLKEM1024_OP_BARRETT_REDUCE)      : arg mod 3329 (0 <= arg < 2^28).
+ *     10 (NOBLE_MLKEM1024_OP_INIT_ZETAS)          : populate FIPS 203 zeta table in ctx (leaves io untouched), returns 0.
+ *     11 (NOBLE_MLKEM1024_OP_NTT_CACHED)          : cached-zeta forward NTT using pre-init ctx (ctx read-only), returns 0.
+ *     12 (NOBLE_MLKEM1024_OP_INTT_CACHED)         : cached-zeta inverse NTT using pre-init ctx (ctx read-only), returns 0.
+ *     13 (NOBLE_MLKEM1024_OP_MULTIPLY_NTTS_CACHED): cached-zeta BaseCaseMultiply using pre-init ctx (ctx read-only), returns 0.
+ *     other                                       : returns -44 with zero memory mutation.
+ *   ISA        : x86_64
+ *   Stack bound: NOBLE_MLKEM1024_NTT_STACK_BOUND_BYTES (176 B).
  */
 int64_t noble_mlkem1024_ntt(
     uint8_t * NOBLE_RESTRICT ctx,
@@ -199,19 +223,26 @@ int64_t noble_mlkem1024_ntt(
 
 /*
  * NIST FIPS 204 ML-DSA-87 NTT / INTT / Pointwise Multiply / Reduction (q = 8380417, n = 256).
- *   ctx : non-NULL, writable 2048 B scratch, disjoint from `io`
+ *   ctx : non-NULL, writable 2048 B scratch / cached Montgomery zeta table, disjoint from `io`
+ *     [0..1024)    pow_zeta_R[0..256) (256 x u32 LE, populated by op=1/2/10)
+ *     [1024..2048) zeta_mont[0..256)  (256 x u32 LE, (1753^{BitRev8(k)}*2^32) mod q, read-only for op=11/12/13)
  *   io  : non-NULL, writable 4096 B, disjoint from `ctx`
  *     [0..1024)    poly f   (256 x u32 LE in [0, 8380417))
- *     [1024..2048) poly g   (256 x u32 LE in [0, 8380417), for op=3)
- *     [2048..3072) poly out (256 x u32 LE, for op=3)
+ *     [1024..2048) poly g   (256 x u32 LE in [0, 8380417), for op=3 / op=13)
+ *     [2048..3072) poly out (256 x u32 LE, for op=3 / op=13)
  *   op  :
- *     1 (NOBLE_MLDSA87_OP_NTT)           : forward NTT in-place on io[0..1024), returns 0.
- *     2 (NOBLE_MLDSA87_OP_INTT)          : inverse NTT in-place on io[0..1024), returns 0.
- *     3 (NOBLE_MLDSA87_OP_MULTIPLY_NTT)  : pointwise (f[i]*g[i]) mod q -> out, returns 0.
- *     4 (NOBLE_MLDSA87_OP_MONT_REDUCE)   : arg * 2^{-32} mod 8380417 (0 <= arg < q*2^32).
- *     5 (NOBLE_MLDSA87_OP_BARRETT_REDUCE): arg mod 8380417 (0 <= arg < 2^32).
- *     other                              : returns -44.
- *   Stack bound: NOBLE_MLDSA87_NTT_STACK_BOUND_BYTES (1688 B).
+ *     1  (NOBLE_MLDSA87_OP_NTT)                : self-contained forward NTT in-place on io[0..1024), returns 0.
+ *     2  (NOBLE_MLDSA87_OP_INTT)               : self-contained inverse NTT in-place on io[0..1024), returns 0.
+ *     3  (NOBLE_MLDSA87_OP_MULTIPLY_NTT)       : pointwise (f[i]*g[i]) mod q -> out, returns 0.
+ *     4  (NOBLE_MLDSA87_OP_MONT_REDUCE)        : arg * 2^{-32} mod 8380417 (0 <= arg < q*2^32).
+ *     5  (NOBLE_MLDSA87_OP_BARRETT_REDUCE)     : arg mod 8380417 (0 <= arg < 2^32).
+ *     10 (NOBLE_MLDSA87_OP_INIT_ZETAS)         : populate FIPS 204 Montgomery zeta table in ctx (leaves io untouched), returns 0.
+ *     11 (NOBLE_MLDSA87_OP_NTT_CACHED)         : cached-zeta forward NTT using pre-init ctx (ctx read-only), returns 0.
+ *     12 (NOBLE_MLDSA87_OP_INTT_CACHED)        : cached-zeta inverse NTT using pre-init ctx (ctx read-only), returns 0.
+ *     13 (NOBLE_MLDSA87_OP_MULTIPLY_NTT_CACHED): cached-zeta pointwise MultiplyNTT (ctx read-only), returns 0.
+ *     other                                    : returns -44 with zero memory mutation.
+ *   ISA        : x86_64
+ *   Stack bound: NOBLE_MLDSA87_NTT_STACK_BOUND_BYTES (176 B).
  */
 int64_t noble_mldsa87_ntt(
     uint8_t * NOBLE_RESTRICT ctx,
@@ -232,7 +263,8 @@ int64_t noble_mldsa87_ntt(
  *     3 (NOBLE_KECCAK_OP_SHA3_512): SHA3-512 (len <= 1024), returns 64 (or -1).
  *     4 (NOBLE_KECCAK_OP_SHAKE256): SHAKE256 (len <= 1024, out <= 512), returns out_len (or -1).
  *     other                       : returns -44.
- *   Stack bound: NOBLE_KECCAK_F1600_STACK_BOUND_BYTES (2456 B).
+ *   ISA        : x86_64+avx2+bmi1
+ *   Stack bound: NOBLE_KECCAK_F1600_STACK_BOUND_BYTES (56 B).
  */
 int64_t noble_keccak_f1600(
     uint8_t * NOBLE_RESTRICT ctx,
@@ -250,7 +282,8 @@ int64_t noble_keccak_f1600(
  *   out  : non-NULL, writable 64 B
  *     [0..32)  selected 32-byte shared secret K (4 x u64 LE)
  *   ct_eq: 0 iff re-encrypted ciphertext equals input ciphertext; non-zero on mismatch
- *   Stack bound: NOBLE_MLKEM1024_FO_STACK_BOUND_BYTES (280 B).
+ *   ISA        : x86_64
+ *   Stack bound: NOBLE_MLKEM1024_FO_STACK_BOUND_BYTES (80 B).
  * Returns 1 when ct_eq == 0 (K' selected), 0 when ct_eq != 0 (K_bar selected).
  */
 int64_t noble_mlkem1024_fo_select_verify(
@@ -268,7 +301,8 @@ int64_t noble_mlkem1024_fo_select_verify(
  *     [0..8)    branchless acceptance flag (1 on valid signature, 0 on rejection)
  *   z_norm   : unsigned ||z||_inf (valid iff < 524168 = gamma1 - beta)
  *   hint_cnt : unsigned hint weight (valid iff <= 75 = omega)
- *   Stack bound: NOBLE_MLDSA87_VERIFY_GATE_STACK_BOUND_BYTES (520 B).
+ *   ISA        : x86_64
+ *   Stack bound: NOBLE_MLDSA87_VERIFY_GATE_STACK_BOUND_BYTES (80 B).
  * Returns 0 iff z_norm < 524168 && hint_cnt <= 75 && c_tilde == c_tilde', else -55 fail-closed.
  */
 int64_t noble_mldsa87_verify_gate(
@@ -292,8 +326,9 @@ int64_t noble_mldsa87_verify_gate(
  *     0..135 : XORs 17 rate lanes, then XORs domain byte at state[pad_pos] and 0x80 at state[135]
  *     136    : full rate-block absorb XOR only (skips `pad10*1`)
  *     > 136 (unsigned, including < 0): fails closed returning -22 with ZERO memory mutation
+ *   ISA        : x86_64+avx2
  *   Alignment  : 1-byte minimum (8-byte recommended); SysV call-site `rsp % 16 == 0`.
- *   Stack bound: NOBLE_SHA3_SPONGE_ABSORB_PAD_STACK_BOUND_BYTES (248 B).
+ *   Stack bound: NOBLE_SHA3_SPONGE_ABSORB_PAD_STACK_BOUND_BYTES (8 B).
  * Returns 136 (NOBLE_SHA3_SPONGE_RATE_BYTES) on success, or -22 (NOBLE_CRYPTO_ERR_INVALID_ARG)
  * fail-closed with zero memory mutation.
  */

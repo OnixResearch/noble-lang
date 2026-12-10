@@ -1,18 +1,18 @@
 #!/usr/bin/env bun
 /**
- * Comment-aware verbatim x86-64 machine-byte extractor for Wave 14 Verified
+ * Comment-aware verbatim x86-64 machine-byte extractor for Wave 15 Verified
  * Multi-Core Share-Nothing Crypto Worker Pipeline.
  *
  * Extracts all 6 verbatim Lean 4.35 triple-kernel proved x86-64 kernels directly
  * from `verification/gpu-lower/proofs/*.lean` (stripping nested block comments
  * and line comments, validating every single `^0x[0-9a-fA-F]{1,2}$` literal,
- * and parsing exact `swStaticStackBound <prog> [] = N := rfl` theorems):
- *   1. smp_tso_spsc_handoff      (NobleSmpTsoSpscE2E.lean :: smpSpscChunks)
- *   2. rfc8439_ct_verify         (NobleChaCha20Poly1305E2E.lean :: aeadCtVerifyChunks)
- *   3. chacha20_block            (NobleRfc8439LoopByteProof.lean :: chacha20BlockChunks)
- *   4. poly1305_mac              (NoblePoly1305FullByteProof.lean :: poly1305Chunks)
- *   5. keccak_f1600              (NobleKeccakF1600FullByteProof.lean :: keccakF1600Chunks)
- *   6. smp_crypto_pipeline_gate  (NobleSmpCryptoPipelineE2E.lean :: smpCryptoGateChunks)
+ * and parsing exact Lean-proved static stack bounds):
+ *   1. smp_tso_spsc_handoff      (NobleSmpTsoSpscE2E.lean :: smpSpscChunks, 1,002 B, 264 B stack)
+ *   2. rfc8439_ct_verify         (NobleCryptoRegAllocByteProof.lean :: aeadCtVerifyRegAllocChunks, 167 B, 16 B stack)
+ *   3. chacha20_block            (NobleChaCha20SimdByteProof.lean :: chacha20SimdChunks, 534 B, 72 B stack)
+ *   4. poly1305_mac              (NobleCryptoRegAllocByteProof.lean :: poly1305RegAllocChunks, 3,198 B, 256 B stack)
+ *   5. keccak_f1600              (NobleSha3KeccakFastByteProof.lean :: keccakF1600FastChunks, 2,232 B, 56 B stack)
+ *   6. smp_crypto_pipeline_gate  (NobleSmpCryptoPipelineE2E.lean :: smpCryptoGateChunks, 1,540 B, 392 B stack)
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -28,34 +28,39 @@ const KERNELS = [
     leanPath: "verification/gpu-lower/proofs/NobleSmpTsoSpscE2E.lean",
     defName: "smpSpscChunks",
     progName: "smpSpscProg",
+    planName: null,
   },
   {
     macroPrefix: "RFC8439_CT_VERIFY",
     name: "rfc8439_ct_verify",
-    leanPath: "verification/gpu-lower/proofs/NobleChaCha20Poly1305E2E.lean",
-    defName: "aeadCtVerifyChunks",
+    leanPath: "verification/gpu-lower/proofs/NobleCryptoRegAllocByteProof.lean",
+    defName: "aeadCtVerifyRegAllocChunks",
     progName: "aeadCtVerifyProg",
+    planName: "aeadCtVerifyRegAllocPlan",
   },
   {
     macroPrefix: "CHACHA20_BLOCK",
     name: "chacha20_block",
-    leanPath: "verification/gpu-lower/proofs/NobleRfc8439LoopByteProof.lean",
-    defName: "chacha20BlockChunks",
-    progName: "chacha20BlockProg",
+    leanPath: "verification/gpu-lower/proofs/NobleChaCha20SimdByteProof.lean",
+    defName: "chacha20SimdChunks",
+    progName: "chacha20SimdProg",
+    planName: null,
   },
   {
     macroPrefix: "POLY1305_MAC",
     name: "poly1305_mac",
-    leanPath: "verification/gpu-lower/proofs/NoblePoly1305FullByteProof.lean",
-    defName: "poly1305Chunks",
+    leanPath: "verification/gpu-lower/proofs/NobleCryptoRegAllocByteProof.lean",
+    defName: "poly1305RegAllocChunks",
     progName: "poly1305Prog",
+    planName: "poly1305RegAllocPlan",
   },
   {
     macroPrefix: "KECCAK_F1600",
     name: "keccak_f1600",
-    leanPath: "verification/gpu-lower/proofs/NobleKeccakF1600FullByteProof.lean",
-    defName: "keccakF1600Chunks",
-    progName: "keccakF1600Prog",
+    leanPath: "verification/gpu-lower/proofs/NobleSha3KeccakFastByteProof.lean",
+    defName: "keccakF1600FastChunks",
+    progName: "keccakF1600FastStaticStackBound",
+    planName: null,
   },
   {
     macroPrefix: "SMP_CRYPTO_GATE",
@@ -63,6 +68,7 @@ const KERNELS = [
     leanPath: "verification/gpu-lower/proofs/NobleSmpCryptoPipelineE2E.lean",
     defName: "smpCryptoGateChunks",
     progName: "smpCryptoGateProg",
+    planName: null,
   },
 ];
 
@@ -210,17 +216,36 @@ function extractLeanChunks(cleanSrc, defName, sourceLabel) {
   return Uint8Array.from(outBytes);
 }
 
-function extractStaticStackBound(cleanSrc, progName, sourceLabel) {
-  const re = new RegExp(`swStaticStackBound\\s+${progName}\\s+\\[\\]\\s*=\\s*(\\d+)\\s*:=\\s*rfl`, "g");
-  const matches = [...cleanSrc.matchAll(re)];
+function extractStaticStackBound(cleanSrc, progName, planName, sourceLabel) {
+  let matches;
+  let label;
+  if (planName) {
+    const re = new RegExp(
+      `raStaticStackBound\\s+${planName}\\s+${progName}\\s+\\[\\]\\s*=\\s*(\\d+)\\s*:=\\s*rfl`,
+      "g",
+    );
+    matches = [...cleanSrc.matchAll(re)];
+    label = `raStaticStackBound ${planName} ${progName} [] = N := rfl`;
+  } else {
+    const swRe = new RegExp(`swStaticStackBound\\s+${progName}\\s+\\[\\]\\s*=\\s*(\\d+)\\s*:=\\s*rfl`, "g");
+    const swMatches = [...cleanSrc.matchAll(swRe)];
+    if (swMatches.length > 0) {
+      matches = swMatches;
+      label = `swStaticStackBound ${progName} [] = N := rfl`;
+    } else {
+      const defRe = new RegExp(`\\bdef\\s+${progName}\\s*:\\s*Nat\\s*:=\\s*(\\d+)\\b`, "g");
+      matches = [...cleanSrc.matchAll(defRe)];
+      label = `def ${progName} : Nat := N`;
+    }
+  }
   if (matches.length !== 1) {
     throw new Error(
-      `Expected exactly 1 'swStaticStackBound ${progName} [] = N := rfl' in ${sourceLabel}, found ${matches.length}`,
+      `Expected exactly 1 '${label}' in ${sourceLabel}, found ${matches.length}`,
     );
   }
   const bound = Number.parseInt(matches[0][1], 10);
   if (!Number.isSafeInteger(bound) || bound <= 0) {
-    throw new Error(`Invalid swStaticStackBound '${matches[0][1]}' for '${progName}'`);
+    throw new Error(`Invalid static stack bound '${matches[0][1]}' for '${progName}'`);
   }
   return bound;
 }
@@ -254,7 +279,7 @@ for (const k of KERNELS) {
   const absPath = path.join(repoRoot, k.leanPath);
   const cleanSrc = stripLeanComments(fs.readFileSync(absPath, "utf8"));
   const bytes = extractLeanChunks(cleanSrc, k.defName, k.leanPath);
-  const stackBound = extractStaticStackBound(cleanSrc, k.progName, k.leanPath);
+  const stackBound = extractStaticStackBound(cleanSrc, k.progName, k.planName ?? null, k.leanPath);
   totalBytes += bytes.length;
 
   lines.push(`/* ${k.name} (${k.leanPath} :: ${k.defName}, ${bytes.length} B, stack ${stackBound} B) */`);

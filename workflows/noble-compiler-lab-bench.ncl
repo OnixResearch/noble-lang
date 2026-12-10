@@ -220,7 +220,7 @@ in
 {
   meta = {
     name = "noble-compiler-lab-bench",
-    description = "Wave 14 Repeatable Multi-Compiler Benchmark DAG: (0) build_libnoble_crypto (builds noble-compiler-lab-bench CLI + 9-kernel libnoble_crypto.so with 0 unverified RX bytes) -> parallel (1) run_compiler_lab_nssa_bench (Arm A: OnixResearch/compiler-lab noble-ssa-diff + fault-control + compiler-lab benchmark CLIF/C raw samples) & (2) run_zen5_crypto_so_bench (Arm B: live AMD Zen 5 benchmark of 7 Lean-proved libnoble_crypto.so kernels vs clang -O2 and clang -O3 -march=native with 56 bit-for-bit equiv checks & >= 30 raw samples/kernel) -> native Merge -> compiled Rust summarize_and_gate -> native Condition fail-closed gate.",
+    description = "Wave 15 Repeatable Multi-Compiler Benchmark DAG: (0) build_libnoble_crypto (builds noble-compiler-lab-bench CLI + 9-kernel 13,864 B libnoble_crypto.so with 0 unverified RX bytes) -> parallel (1) run_compiler_lab_nssa_bench (Arm A: OnixResearch/compiler-lab noble-ssa-diff + fault-control + compiler-lab benchmark CLIF/C raw samples) & (2) run_zen5_crypto_so_bench (Arm B: live AMD Zen 5 benchmark of 9 rows across 7 Lean-proved libnoble_crypto.so kernels including cached-zeta ML-KEM/ML-DSA NTT vs clang -O2 and clang -O3 -march=native with 72 bit-for-bit equiv checks & >= 30 raw samples/kernel) -> native Merge -> compiled Rust summarize_and_gate -> native Condition fail-closed gate.",
     created = "2026-12-10T05:55:00Z",
     modified = "2026-12-10T05:55:00Z",
   },

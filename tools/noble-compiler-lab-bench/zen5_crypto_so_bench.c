@@ -157,22 +157,27 @@ typedef enum {
     KID_POLY1305 = 1,
     KID_KECCAK = 2,
     KID_MLKEM1024_NTT = 3,
-    KID_MLDSA87_NTT = 4,
-    KID_SHA3_ABSORB_PAD = 5,
-    KID_RFC8439_CT_VERIFY = 6,
-    KID_COUNT = 7
+    KID_MLKEM1024_NTT_CACHED = 4,
+    KID_MLDSA87_NTT = 5,
+    KID_MLDSA87_NTT_CACHED = 6,
+    KID_SHA3_ABSORB_PAD = 7,
+    KID_RFC8439_CT_VERIFY = 8,
+    KID_COUNT = 9
 } KernelId;
 
 typedef struct {
     KernelId id;
     const char *noble_symbol;
+    const char *elf_symbol;
     const char *ref_symbol;
     const char *workload_desc;
     const char *baseline_notes;
     size_t buf0_bytes;
     size_t buf1_bytes;
     size_t payload_bytes;
-    int64_t op;
+    int64_t init_op;
+    int64_t noble_op;
+    int64_t ref_op;
     int64_t arg;
     uint32_t iters_per_sample;
     uint32_t stack_bound_bytes;
@@ -182,96 +187,151 @@ static const KernelSpec KERNELS[KID_COUNT] = {
     {
         KID_CHACHA20,
         "noble_chacha20_block",
+        "noble_chacha20_block",
         "ref_chacha20_block",
         "RFC 8439 ChaCha20 64-byte keystream block (op=1)",
-        "Apples-to-apples scalar C99 ChaCha20 20-round block via identical SysV 4-arg ABI",
+        "Apples-to-apples C99 ChaCha20 20-round block via identical SysV 4-arg ABI vs Noble 128-bit SIMD ChaCha20",
         NOBLE_CHACHA20_CTX_BYTES,
         NOBLE_CHACHA20_IO_BYTES,
         64u,
+        0,
+        NOBLE_CHACHA20_OP_BLOCK,
         NOBLE_CHACHA20_OP_BLOCK,
         0,
-        2000u,
+        5000u,
         NOBLE_CHACHA20_STACK_BOUND_BYTES
     },
     {
         KID_POLY1305,
         "noble_poly1305_mac",
+        "noble_poly1305_mac",
         "ref_poly1305_mac",
         "RFC 8439 Poly1305 130-bit MAC over 1024-byte message (op=1)",
-        "Apples-to-apples C99 5x26-bit limb Poly1305 MAC over 1024B message",
+        "Apples-to-apples C99 5x26-bit limb Poly1305 MAC over 1024B message vs Noble RegAlloc Poly1305",
         NOBLE_POLY1305_CTX_BYTES,
         NOBLE_POLY1305_IO_BYTES,
         1024u,
+        0,
+        NOBLE_POLY1305_OP_MAC,
         NOBLE_POLY1305_OP_MAC,
         1024,
-        1000u,
+        2000u,
         NOBLE_POLY1305_STACK_BOUND_BYTES
     },
     {
         KID_KECCAK,
         "noble_keccak_f1600",
+        "noble_keccak_f1600",
         "ref_keccak_f1600",
         "NIST FIPS 202 Keccak-f[1600] 24-round permutation (200 B state, op=1)",
-        "Apples-to-apples C99 24-round Keccak-f[1600] state permutation",
+        "Apples-to-apples C99 24-round Keccak-f[1600] state permutation vs Noble fused rol+BMI1-andn Keccak",
         NOBLE_KECCAK_F1600_CTX_BYTES,
         NOBLE_KECCAK_F1600_IO_BYTES,
         200u,
+        0,
+        NOBLE_KECCAK_OP_PERMUTE,
         NOBLE_KECCAK_OP_PERMUTE,
         200,
-        1000u,
+        2000u,
         NOBLE_KECCAK_F1600_STACK_BOUND_BYTES
     },
     {
         KID_MLKEM1024_NTT,
         "noble_mlkem1024_ntt",
+        "noble_mlkem1024_ntt",
         "ref_mlkem1024_ntt",
-        "NIST FIPS 203 ML-KEM-1024 forward NTT (256 x u16 mod 3329, op=1)",
-        "Honest real-world C99 FIPS 203 Alg 9 uses static const zeta table; Noble proved kernel is zero-.rodata self-contained and rebuilds zeta table in ctx per call",
+        "NIST FIPS 203 ML-KEM-1024 self-contained forward NTT (256 x u16 mod 3329, op=1)",
+        "Honest real-world C99 FIPS 203 Alg 9 uses static const zeta table; self-contained op=1 rebuilds zeta table in ctx per call (see noble_mlkem1024_ntt_cached for cached-zeta op=11 parity)",
         NOBLE_MLKEM1024_NTT_CTX_BYTES,
         NOBLE_MLKEM1024_NTT_IO_BYTES,
         512u,
+        0,
+        NOBLE_MLKEM1024_OP_NTT,
         NOBLE_MLKEM1024_OP_NTT,
         0,
-        500u,
+        1000u,
+        NOBLE_MLKEM1024_NTT_STACK_BOUND_BYTES
+    },
+    {
+        KID_MLKEM1024_NTT_CACHED,
+        "noble_mlkem1024_ntt_cached",
+        "noble_mlkem1024_ntt",
+        "ref_mlkem1024_ntt",
+        "NIST FIPS 203 ML-KEM-1024 cached-zeta forward NTT (op=10 once + op=11 timed)",
+        "True apples-to-apples cached-zeta FIPS 203 Alg 9: Noble calls op=10 once to populate ctx zeta table, then times op=11 (ctx read-only) vs C99 static const MLKEM_ZETAS",
+        NOBLE_MLKEM1024_NTT_CTX_BYTES,
+        NOBLE_MLKEM1024_NTT_IO_BYTES,
+        512u,
+        NOBLE_MLKEM1024_OP_INIT_ZETAS,
+        NOBLE_MLKEM1024_OP_NTT_CACHED,
+        NOBLE_MLKEM1024_OP_NTT,
+        0,
+        1000u,
         NOBLE_MLKEM1024_NTT_STACK_BOUND_BYTES
     },
     {
         KID_MLDSA87_NTT,
         "noble_mldsa87_ntt",
+        "noble_mldsa87_ntt",
         "ref_mldsa87_ntt",
-        "NIST FIPS 204 ML-DSA-87 forward NTT (256 x u32 mod 8380417, op=1)",
-        "Honest real-world C99 FIPS 204 Alg 41 uses precomputed Montgomery zeta table; Noble proved kernel is zero-.rodata self-contained and rebuilds zeta table in ctx per call",
+        "NIST FIPS 204 ML-DSA-87 self-contained forward NTT (256 x u32 mod 8380417, op=1)",
+        "Honest real-world C99 FIPS 204 Alg 41 uses precomputed Montgomery zeta table; self-contained op=1 rebuilds zeta table in ctx per call (see noble_mldsa87_ntt_cached for cached-zeta op=11 parity)",
         NOBLE_MLDSA87_NTT_CTX_BYTES,
         NOBLE_MLDSA87_NTT_IO_BYTES,
         1024u,
+        0,
+        NOBLE_MLDSA87_OP_NTT,
         NOBLE_MLDSA87_OP_NTT,
         0,
-        500u,
+        1000u,
+        NOBLE_MLDSA87_NTT_STACK_BOUND_BYTES
+    },
+    {
+        KID_MLDSA87_NTT_CACHED,
+        "noble_mldsa87_ntt_cached",
+        "noble_mldsa87_ntt",
+        "ref_mldsa87_ntt",
+        "NIST FIPS 204 ML-DSA-87 cached-zeta forward NTT (op=10 once + op=11 timed)",
+        "True apples-to-apples cached-zeta FIPS 204 Alg 41: Noble calls op=10 once to populate ctx Montgomery zeta table, then times op=11 (ctx read-only) vs C99 precomputed g_mldsa_zetas_mont",
+        NOBLE_MLDSA87_NTT_CTX_BYTES,
+        NOBLE_MLDSA87_NTT_IO_BYTES,
+        1024u,
+        NOBLE_MLDSA87_OP_INIT_ZETAS,
+        NOBLE_MLDSA87_OP_NTT_CACHED,
+        NOBLE_MLDSA87_OP_NTT,
+        0,
+        1000u,
         NOBLE_MLDSA87_NTT_STACK_BOUND_BYTES
     },
     {
         KID_SHA3_ABSORB_PAD,
         "noble_sha3_sponge_absorb_pad",
+        "noble_sha3_sponge_absorb_pad",
         "ref_sha3_sponge_absorb_pad",
         "NIST FIPS 202 SHA3-256 sponge 136-byte rate absorb XOR + pad10*1 (mode=0, pad_pos=100)",
-        "Apples-to-apples C99 17-lane u64 XOR + domain pad10*1 with capacity preservation",
+        "Apples-to-apples C99 17-lane u64 XOR + domain pad10*1 with capacity preservation vs Noble AVX2 absorb/pad",
         NOBLE_SHA3_SPONGE_STATE_BYTES,
         NOBLE_SHA3_SPONGE_BLK_BYTES,
         136u,
+        0,
+        NOBLE_SHA3_SPONGE_MODE_SHA3_256,
         NOBLE_SHA3_SPONGE_MODE_SHA3_256,
         100,
-        20000u,
+        50000u,
         NOBLE_SHA3_SPONGE_ABSORB_PAD_STACK_BOUND_BYTES
     },
     {
         KID_RFC8439_CT_VERIFY,
         "noble_rfc8439_ct_verify",
+        "noble_rfc8439_ct_verify",
         "ref_rfc8439_ct_verify",
         "RFC 8439 constant-time 128-bit tag verify & conditional plaintext wipe (16 B tag)",
-        "Apples-to-apples C99 branchless 128-bit tag verify & wipe",
+        "Apples-to-apples C99 branchless 128-bit tag verify & wipe vs Noble RegAlloc ct_verify",
         NOBLE_RFC8439_CT_VERIFY_TAGS_BYTES,
         NOBLE_RFC8439_CT_VERIFY_OUT_BYTES,
         16u,
+        0,
+        0,
         0,
         0,
         50000u,
@@ -284,12 +344,14 @@ static void init_kernel_inputs(
     uint8_t *b0,
     uint8_t *b1,
     uint32_t vector_idx,
-    int64_t *out_op,
+    int64_t *out_noble_op,
+    int64_t *out_ref_op,
     int64_t *out_arg
 ) {
     memset(b0, 0, k->buf0_bytes);
     memset(b1, 0, k->buf1_bytes);
-    *out_op = k->op;
+    *out_noble_op = k->noble_op;
+    *out_ref_op = k->ref_op;
     *out_arg = k->arg;
 
     switch (k->id) {
@@ -304,12 +366,14 @@ static void init_kernel_inputs(
             rng_fill(b1, 200u);
             break;
         case KID_MLKEM1024_NTT:
+        case KID_MLKEM1024_NTT_CACHED:
             for (size_t i = 0; i < 256u; i++) {
                 uint16_t v = (uint16_t)(rng_next() % 3329ULL);
                 memcpy(b1 + i * 2u, &v, 2);
             }
             break;
         case KID_MLDSA87_NTT:
+        case KID_MLDSA87_NTT_CACHED:
             for (size_t i = 0; i < 256u; i++) {
                 uint32_t v = (uint32_t)(rng_next() % 8380417ULL);
                 memcpy(b1 + i * 4u, &v, 4);
@@ -319,13 +383,16 @@ static void init_kernel_inputs(
             rng_fill(b0, NOBLE_SHA3_SPONGE_STATE_BYTES);
             rng_fill(b1, NOBLE_SHA3_SPONGE_BLK_BYTES);
             if (vector_idx == 1u) {
-                *out_op = NOBLE_SHA3_SPONGE_MODE_SHAKE256;
+                *out_noble_op = NOBLE_SHA3_SPONGE_MODE_SHAKE256;
+                *out_ref_op = NOBLE_SHA3_SPONGE_MODE_SHAKE256;
                 *out_arg = 135;
             } else if (vector_idx == 2u) {
-                *out_op = NOBLE_SHA3_SPONGE_MODE_SHA3_256;
+                *out_noble_op = NOBLE_SHA3_SPONGE_MODE_SHA3_256;
+                *out_ref_op = NOBLE_SHA3_SPONGE_MODE_SHA3_256;
                 *out_arg = 136;
             } else if (vector_idx == 3u) {
-                *out_op = NOBLE_SHA3_SPONGE_MODE_SHA3_256;
+                *out_noble_op = NOBLE_SHA3_SPONGE_MODE_SHA3_256;
+                *out_ref_op = NOBLE_SHA3_SPONGE_MODE_SHA3_256;
                 *out_arg = 0;
             }
             break;
@@ -359,8 +426,10 @@ static int compare_kernel_outputs(
         case KID_KECCAK:
             return memcmp(a1 + 1024u, b1 + 1024u, 200u) == 0;
         case KID_MLKEM1024_NTT:
+        case KID_MLKEM1024_NTT_CACHED:
             return memcmp(a1, b1, 512u) == 0;
         case KID_MLDSA87_NTT:
+        case KID_MLDSA87_NTT_CACHED:
             return memcmp(a1, b1, 1024u) == 0;
         case KID_SHA3_ABSORB_PAD:
             return memcmp(a0, b0, NOBLE_SHA3_SPONGE_STATE_BYTES) == 0 &&
@@ -533,7 +602,7 @@ int main(int argc, char **argv) {
 
     for (size_t ki = 0; ki < (size_t)KID_COUNT; ki++) {
         const KernelSpec *k = &KERNELS[ki];
-        kernel_fn_t fn_noble = must_dlsym(h_noble, k->noble_symbol);
+        kernel_fn_t fn_noble = must_dlsym(h_noble, k->elf_symbol);
         kernel_fn_t fn_o2    = must_dlsym(h_o2, k->ref_symbol);
         kernel_fn_t fn_o3    = must_dlsym(h_o3, k->ref_symbol);
 
@@ -541,16 +610,25 @@ int main(int argc, char **argv) {
         uint64_t k_checks = 0u;
         uint64_t k_mismatches = 0u;
         for (uint32_t vec = 0; vec < 8u; vec++) {
-            int64_t op = 0, arg = 0;
-            init_kernel_inputs(k, n0, n1, vec, &op, &arg);
+            int64_t op_noble = 0, op_ref = 0, arg = 0;
+            init_kernel_inputs(k, n0, n1, vec, &op_noble, &op_ref, &arg);
             memcpy(c0, n0, k->buf0_bytes);
             memcpy(c1, n1, k->buf1_bytes);
             memcpy(v0, n0, k->buf0_bytes);
             memcpy(v1, n1, k->buf1_bytes);
 
-            int64_t rc_n  = fn_noble(n0, n1, op, arg);
-            int64_t rc_o2 = fn_o2(c0, c1, op, arg);
-            int64_t rc_o3 = fn_o3(v0, v1, op, arg);
+            if (k->init_op != 0) {
+                int64_t rc_init = fn_noble(n0, n1, k->init_op, 0);
+                if (rc_init != 0) {
+                    fprintf(stderr, "FAIL-CLOSED: init_op %" PRId64 " failed on %s: rc=%" PRId64 "\n",
+                            k->init_op, k->noble_symbol, rc_init);
+                    return 1;
+                }
+            }
+
+            int64_t rc_n  = fn_noble(n0, n1, op_noble, arg);
+            int64_t rc_o2 = fn_o2(c0, c1, op_ref, arg);
+            int64_t rc_o3 = fn_o3(v0, v1, op_ref, arg);
 
             k_checks++;
             total_equiv_vectors++;
@@ -573,18 +651,26 @@ int main(int argc, char **argv) {
         }
 
         /* Step 2: Prepare canonical benchmark inputs (vector 0) separately for each impl */
-        int64_t op = 0, arg = 0;
-        init_kernel_inputs(k, n0, n1, 0u, &op, &arg);
+        int64_t op_noble = 0, op_ref = 0, arg = 0;
+        init_kernel_inputs(k, n0, n1, 0u, &op_noble, &op_ref, &arg);
         memcpy(c0, n0, k->buf0_bytes);
         memcpy(c1, n1, k->buf1_bytes);
         memcpy(v0, n0, k->buf0_bytes);
         memcpy(v1, n1, k->buf1_bytes);
+        if (k->init_op != 0) {
+            int64_t rc_init = fn_noble(n0, n1, k->init_op, 0);
+            if (rc_init != 0) {
+                fprintf(stderr, "FAIL-CLOSED: benchmark init_op %" PRId64 " failed on %s: rc=%" PRId64 "\n",
+                        k->init_op, k->noble_symbol, rc_init);
+                return 1;
+            }
+        }
 
         /* Step 3: Explicit warm-cache warmups */
         for (uint32_t w = 0; w < warmups; w++) {
-            (void)run_batch(fn_noble, n0, n1, op, arg, k->iters_per_sample, &sink);
-            (void)run_batch(fn_o2,    c0, c1, op, arg, k->iters_per_sample, &sink);
-            (void)run_batch(fn_o3,    v0, v1, op, arg, k->iters_per_sample, &sink);
+            (void)run_batch(fn_noble, n0, n1, op_noble, arg, k->iters_per_sample, &sink);
+            (void)run_batch(fn_o2,    c0, c1, op_ref,   arg, k->iters_per_sample, &sink);
+            (void)run_batch(fn_o3,    v0, v1, op_ref,   arg, k->iters_per_sample, &sink);
         }
 
         /* Step 4: Interleaved round-robin timed batches (eliminates thermal/boost ordering bias) */
@@ -592,15 +678,15 @@ int main(int argc, char **argv) {
             for (uint32_t slot = 0; slot < 3u; slot++) {
                 uint32_t which = (s + slot) % 3u;
                 if (which == 0u) {
-                    uint64_t dt = run_batch(fn_noble, n0, n1, op, arg, k->iters_per_sample, &sink);
+                    uint64_t dt = run_batch(fn_noble, n0, n1, op_noble, arg, k->iters_per_sample, &sink);
                     buf_bt_n[s] = dt;
                     buf_ns_n[s] = (double)dt / (double)k->iters_per_sample;
                 } else if (which == 1u) {
-                    uint64_t dt = run_batch(fn_o2, c0, c1, op, arg, k->iters_per_sample, &sink);
+                    uint64_t dt = run_batch(fn_o2, c0, c1, op_ref, arg, k->iters_per_sample, &sink);
                     buf_bt_o2[s] = dt;
                     buf_ns_o2[s] = (double)dt / (double)k->iters_per_sample;
                 } else {
-                    uint64_t dt = run_batch(fn_o3, v0, v1, op, arg, k->iters_per_sample, &sink);
+                    uint64_t dt = run_batch(fn_o3, v0, v1, op_ref, arg, k->iters_per_sample, &sink);
                     buf_bt_o3[s] = dt;
                     buf_ns_o3[s] = (double)dt / (double)k->iters_per_sample;
                 }
@@ -638,6 +724,7 @@ int main(int argc, char **argv) {
             : 0.0;
         printf("    {\n");
         printf("      \"symbol\": \"%s\",\n", k->noble_symbol);
+        printf("      \"elf_symbol\": \"%s\",\n", k->elf_symbol);
         printf("      \"ref_symbol\": \"%s\",\n", k->ref_symbol);
         printf("      \"workload\": \"%s\",\n", k->workload_desc);
         printf("      \"baseline_notes\": \"%s\",\n", k->baseline_notes);

@@ -8,12 +8,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-const REQUIRED_CRYPTO_KERNELS: [&str; 7] = [
+const REQUIRED_CRYPTO_KERNELS: [&str; 9] = [
     "noble_chacha20_block",
     "noble_poly1305_mac",
     "noble_keccak_f1600",
     "noble_mlkem1024_ntt",
+    "noble_mlkem1024_ntt_cached",
     "noble_mldsa87_ntt",
+    "noble_mldsa87_ntt_cached",
     "noble_sha3_sponge_absorb_pad",
     "noble_rfc8439_ct_verify",
 ];
@@ -794,15 +796,20 @@ fn cmd_run_zen5_crypto_so(args: &[String]) -> Result<(), String> {
                 .and_then(Value::as_str)
                 .ok_or_else(|| "benchmark kernel entry missing symbol".to_owned())?
                 .to_owned();
+            let elf_sym = entry
+                .get("elf_symbol")
+                .and_then(Value::as_str)
+                .unwrap_or(&sym)
+                .to_owned();
             let ref_sym = entry
                 .get("ref_symbol")
                 .and_then(Value::as_str)
                 .ok_or_else(|| "benchmark kernel entry missing ref_symbol".to_owned())?
                 .to_owned();
             let noble_code_bytes = noble_sizes
-                .get(&sym)
+                .get(&elf_sym)
                 .copied()
-                .ok_or_else(|| format!("ELF64 .dynsym missing Noble symbol '{sym}'"))?;
+                .ok_or_else(|| format!("ELF64 .dynsym missing Noble symbol '{elf_sym}'"))?;
             let o2_code_bytes = o2_sizes
                 .get(&ref_sym)
                 .copied()
@@ -868,7 +875,7 @@ struct GateFlags {
     compiler_lab_benchmark: bool,
     zen5_zero_mismatches: bool,
     zen5_zero_unverified_rx: bool,
-    zen5_all_7_kernels_complete: bool,
+    zen5_all_9_kernels_complete: bool,
     zen5_raw_samples_complete: bool,
 }
 
@@ -880,7 +887,7 @@ impl GateFlags {
             && self.compiler_lab_benchmark
             && self.zen5_zero_mismatches
             && self.zen5_zero_unverified_rx
-            && self.zen5_all_7_kernels_complete
+            && self.zen5_all_9_kernels_complete
             && self.zen5_raw_samples_complete
     }
 }
@@ -977,7 +984,7 @@ fn evaluate_benchmark_gates(
             .and_then(|b| b.get("equivalence_vectors_checked"))
             .and_then(Value::as_u64)
             .unwrap_or(0)
-            >= 56;
+            >= 72;
 
     let zen5_zero_unverified_rx =
         zen5_bench.get("unverified_rx_bytes").and_then(Value::as_u64) == Some(0);
@@ -1055,7 +1062,7 @@ fn evaluate_benchmark_gates(
         raw_samples_ok = false;
     }
 
-    let zen5_all_7_kernels_complete = REQUIRED_CRYPTO_KERNELS
+    let zen5_all_9_kernels_complete = REQUIRED_CRYPTO_KERNELS
         .iter()
         .all(|sym| seen_kernels.contains_key(*sym));
 
@@ -1066,8 +1073,8 @@ fn evaluate_benchmark_gates(
         compiler_lab_benchmark: compiler_lab_benchmark_ok,
         zen5_zero_mismatches,
         zen5_zero_unverified_rx,
-        zen5_all_7_kernels_complete,
-        zen5_raw_samples_complete: raw_samples_ok && zen5_all_7_kernels_complete,
+        zen5_all_9_kernels_complete,
+        zen5_raw_samples_complete: raw_samples_ok && zen5_all_9_kernels_complete,
     };
 
     let all_passed = gates.all_passed();
@@ -1270,7 +1277,7 @@ mod tests {
             "unverified_rx_bytes": 0,
             "benchmark": {
                 "passed": true,
-                "equivalence_vectors_checked": 56,
+                "equivalence_vectors_checked": 72,
                 "equivalence_mismatches": 0,
                 "kernels": kernels,
             }
@@ -1324,6 +1331,20 @@ mod tests {
         );
         assert_eq!(
             verdict["gates"]["compiler_lab_fault_control"],
+            Value::Bool(false)
+        );
+    }
+
+    #[test]
+    fn gate_evaluator_rejects_missing_cached_zeta_ntt_row() {
+        let (b, c, mut z) = synthetic_valid_inputs();
+        if let Some(arr) = z["benchmark"]["kernels"].as_array_mut() {
+            arr.retain(|k| k["symbol"] != "noble_mlkem1024_ntt_cached");
+        }
+        let (passed, verdict) = evaluate_benchmark_gates(&b, &c, &z);
+        assert!(!passed);
+        assert_eq!(
+            verdict["gates"]["zen5_all_9_kernels_complete"],
             Value::Bool(false)
         );
     }
