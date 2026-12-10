@@ -1,0 +1,29 @@
+[workspace]
+
+[workspace.metadata.octet]
+default_scope = ["-p", "noble-human-signer"]
+cargo_check_args = ["--lib"]
+
+[package]
+name = "noble-human-signer"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Outside-TCB stateful 2-level NIST SP 800-208 HSS/LMS human-approval signer CLI for Noble spec dossiers."
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lib]
+name = "noble_human_signer"
+path = "src/lib.rs"
+
+[[bin]]
+name = "noble-human-signer"
+path = "src/main.rs"
+
+[dependencies]
+blake3 = "1.8.9"
+noble-pcc = { path = "../../crates/noble-pcc" }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.157"
