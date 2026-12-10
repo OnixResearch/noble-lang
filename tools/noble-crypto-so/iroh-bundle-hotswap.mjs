@@ -694,16 +694,25 @@ export function findWitnessCheckBin() {
 }
 
 export function findIrohStoreBin() {
+  if (process.env.NOBLE_IROH_STORE && fs.existsSync(process.env.NOBLE_IROH_STORE)) {
+    return process.env.NOBLE_IROH_STORE;
+  }
+  const home = os.homedir();
   const candidates = [
-    process.env.NOBLE_IROH_STORE,
-    path.join(REPO_ROOT, "target", "iroh", "debug", "noble-iroh-store"),
+    process.env.CARGO_TARGET_DIR && path.join(process.env.CARGO_TARGET_DIR, "release", "noble-iroh-store"),
+    process.env.CARGO_TARGET_DIR && path.join(process.env.CARGO_TARGET_DIR, "debug", "noble-iroh-store"),
     path.join(REPO_ROOT, "target", "iroh", "release", "noble-iroh-store"),
+    path.join(REPO_ROOT, "target", "iroh", "debug", "noble-iroh-store"),
+    path.join(REPO_ROOT, "target-iroh", "release", "noble-iroh-store"),
     path.join(REPO_ROOT, "target-iroh", "debug", "noble-iroh-store"),
-    path.join(REPO_ROOT, "tools", "noble-iroh-store", "target", "debug", "noble-iroh-store"),
     path.join(REPO_ROOT, "tools", "noble-iroh-store", "target", "release", "noble-iroh-store"),
-  ].filter(Boolean);
-  for (const c of candidates) {
-    if (fs.existsSync(c)) return c;
+    path.join(REPO_ROOT, "tools", "noble-iroh-store", "target", "debug", "noble-iroh-store"),
+    path.join(home, ".cargo-target", "release", "noble-iroh-store"),
+    path.join(home, ".cargo-target", "debug", "noble-iroh-store"),
+  ].filter((c) => Boolean(c) && fs.existsSync(c));
+  if (candidates.length > 0) {
+    candidates.sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs);
+    return candidates[0];
   }
   const builtDir = path.join(REPO_ROOT, "target", "iroh");
   const build = spawnSync(
@@ -1005,6 +1014,7 @@ async function runLiveIrohQuicServeAndPullCheck({
 export async function runIrohHotSwapE2E(opts = {}) {
   const ownTemp = !opts.workDir;
   const workDir = opts.workDir || fs.mkdtempSync(path.join(os.tmpdir(), "noble-iroh-hotswap-"));
+  fs.mkdirSync(workDir, { recursive: true });
   const witnessBin = opts.witnessBin || findWitnessCheckBin();
   const irohBin = opts.irohBin || findIrohStoreBin();
   const liveReplay = opts.liveReplay !== false;

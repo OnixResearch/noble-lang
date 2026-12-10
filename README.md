@@ -38,10 +38,11 @@ noble-lang/
 │   │                                #   builder (C1/C2), <1 ms syntactic pre-flight, bwrap+prlimit+cBPF seccomp
 │   │                                #   sandbox, parallel triple-kernel runner, SP 800-208 1/2-level HSS/LMS,
 │   │                                #   BoundObligationSexp, BoundaryAuditLedger
-│   ├── noble-witness-check/         # TRUSTED (standalone out-of-tree witness checker, 4,522 prod LOC;
+│   ├── noble-witness-check/         # TRUSTED (standalone out-of-tree witness checker, 5,731 prod LOC;
 │   │                                #   ZERO compiler/legacy/research/embed deps):
-│   │                                #   verify-lms-manifest, verify-receipt, verify-package-so,
-│   │                                #   verify-option-b-export (--ssa), self-disclosure
+│   │                                #   verify-npkg (default .npkg container), verify-lms-manifest,
+│   │                                #   verify-receipt, verify-package-so, verify-option-b-export (--ssa),
+│   │                                #   self-disclosure
 │   ├── noble-ssa/                   # MIXED (19,312 prod LOC imported subset / 28,873 prod LOC full crate):
 │   │                                #   .nssa StoreWorld/Call/BlockParam IR, noble-merkle-ssa/v1 alpha-normalized
 │   │                                #   BLAKE3 hashing, os_roles / v2 SwImportId, definite-assignment & linearity
@@ -72,7 +73,7 @@ noble-lang/
 - `noble-pcc-core` (**TRUSTED, Verus `#![no_std]`, `13,532` prod LOC**; `3,962` prod LOC in 100% Zero-Z3 Vermilion core) → *(zero dependencies)*
 - `noble-ssa` (**MIXED, `19,312` prod LOC transitively imported / `28,873` prod LOC full crate**) → `blake3`, `serde`, `serde_json`
 - `noble-pcc` (**TRUSTED, Option-B-only TCB: `17,269` prod LOC**) → `noble-pcc-core`, `noble-ssa`, `blake3`, `serde`, `serde_json` *(NEVER depends on `noble-lower`, `noble-research`, `noble-pcc-legacy`, or `noble-embed`)*
-- `noble-witness-check` (**TRUSTED, standalone CLI: `4,522` prod LOC**) → `noble-pcc`, `noble-pcc-core`, `noble-ssa`, `blake3`, `serde`, `serde_json` *(ZERO compiler, legacy, research, or embed dependencies)*
+- `noble-witness-check` (**TRUSTED, standalone CLI: `5,731` prod LOC**) → `noble-pcc`, `noble-pcc-core`, `noble-ssa`, `blake3`, `serde`, `serde_json` *(ZERO compiler, legacy, research, or embed dependencies)*
 - `noble-pcc-legacy` (**`66,806` prod LOC**, outside Option B admission path; required ONLY for legacy Option A reflective CLIs), `noble-research`, `noble-lower`, `noble-embed` → strictly outside `noble-pcc` and `noble-witness-check`
 
 ### 2.1 Honest Total Option B Receipt-Dependency TCB Accounting (`H3`)
@@ -83,11 +84,11 @@ Reproducible via **`bun scripts/tcb-footprint-report.mjs`** (machine-verified Ru
 |---|---|---:|---:|
 | `crates/noble-pcc/src/` | Option-B-only TCB consumer (hygiene ratchet `PCC_LOC_CEILING=17269`, `-84.6%` from `112,171`) | **17,269** | 33,450 |
 | `crates/noble-pcc-core/src/` | Verus-verified `#![no_std]` core (`3,962` prod LOC in 100% Zero-Z3 Vermilion core) | **13,532** | 13,532 |
-| `crates/noble-witness-check/src/` | Standalone Option B witness verifier CLI | **4,522** | 4,562 |
+| `crates/noble-witness-check/src/` | Standalone Option B & `.npkg` witness verifier CLI | **5,731** | 5,771 |
 | `crates/noble-ssa/src/` | Transitively imported parser/AST subset (`8/13` files) / full crate (`13/13` files) | **19,312** / 28,873 | 24,818 / 36,443 |
-| **Total Option B Rust TCB** | Imported `noble-ssa` subset / full `noble-ssa` Cargo upper bound | **54,635** / **64,196** | — |
+| **Total Option B Rust TCB** | Imported `noble-ssa` subset / full `noble-ssa` Cargo upper bound | **55,844** / **65,405** | — |
 | `verification/gpu-lower/proofs/` | Pinned Lean 4.35 base closure (7 core semantics modules / 13-file full transitive closure) | **48,183** / **73,532** | 48,183 / 73,532 |
-| **Total Option B Receipt Dependency** | Rust TCB + pinned Lean base closure (subset+7-mod / full+transitive) | **102,818** / **137,728** | — |
+| **Total Option B Receipt Dependency** | Rust TCB + pinned Lean base closure (subset+7-mod / full+transitive) | **104,027** / **138,937** | — |
 | *Separate Disclosure (Outside Option B)* | `crates/noble-pcc-legacy/src/` (`29` files; required **only** for legacy Option A reflective CLIs) | *66,806* | *123,565* |
 
 External SHA-256-pinned verifier binaries outside repo LOC (`lean 4.35.0`, `libleanshared.so`, `libInit_shared.so`, `leanexport`, `nanoda_bin`, `con-ron`, `leanchecker-paranoid`) and pinned `brittonr/vermilion` revision (`ce38109a2fa49adefa76c0305236d36d68dc96bf`) are recorded in [`flake.nix`](flake.nix) (`nix eval --offline .#verifierProvenance --json`) and enforced by [`crates/noble-pcc/src/pcc_elf.rs`](crates/noble-pcc/src/pcc_elf.rs) and [`scripts/verify-vermilion-core.sh`](scripts/verify-vermilion-core.sh) (`M4`).
@@ -100,7 +101,7 @@ Every metric below is traced to committed receipts in [`docs/vault/05`..`14`](do
 
 | Area | Artifact / Profile | Formal Verification & Empirical Parity | Receipt |
 |---|---|---|---|
-| **TCB Consolidation & Honest Receipt Accounting (`H3`)** | `crates/noble-pcc/src/` (`112,171 -> 17,269` prod LOC, **`-84.6%`**) + standalone `crates/noble-witness-check` (`4,522` prod LOC); full Option B receipt-dependency TCB **`54,635`–`64,196` Rust prod LOC** + **`48,183`–`73,532` Lean base LOC** (`noble-pcc-legacy` `66,806` prod LOC disclosed separately for Option A CLIs) | Enforced by `./scripts/check-tcb-hygiene.sh` (`10/10` PASS, downward ceiling `PCC_LOC_CEILING=17269`), `bun scripts/tcb-footprint-report.mjs`, `cargo tree` zero-dep CI assertions, `#![forbid(unsafe_code)]`, zero `#[allow(...)]` across all of `crates/noble-pcc/src/`, zero `Deserialize` on proof witnesses | [Vault 12](docs/vault/12-wave3-audit-tcb-slimming-mlkem-vermilion-receipts.adoc), [Vault 14](docs/vault/14-wave5-audit-keccak-sub50k-tcb-vermilion-100pct-core-receipts.adoc), [Vault 20](docs/vault/20-wave15-zen5-simd-goose-iroh-optb-tcb-receipts.adoc) |
+| **TCB Consolidation & Honest Receipt Accounting (`H3`)** | `crates/noble-pcc/src/` (`112,171 -> 17,269` prod LOC, **`-84.6%`**) + standalone `crates/noble-witness-check` (`5,731` prod LOC, incl. zero-unsafe `verify-npkg`); full Option B receipt-dependency TCB **`55,844`–`65,405` Rust prod LOC** + **`48,183`–`73,532` Lean base LOC** (`noble-pcc-legacy` `66,806` prod LOC disclosed separately for Option A CLIs) | Enforced by `./scripts/check-tcb-hygiene.sh` (`10/10` PASS, downward ceiling `PCC_LOC_CEILING=17269`), `bun scripts/tcb-footprint-report.mjs`, `cargo tree` zero-dep CI assertions, `#![forbid(unsafe_code)]`, zero `#[allow(...)]` across all of `crates/noble-pcc/src/`, zero `Deserialize` on proof witnesses | [Vault 12](docs/vault/12-wave3-audit-tcb-slimming-mlkem-vermilion-receipts.adoc), [Vault 14](docs/vault/14-wave5-audit-keccak-sub50k-tcb-vermilion-100pct-core-receipts.adoc), [Vault 20](docs/vault/20-wave15-zen5-simd-goose-iroh-optb-tcb-receipts.adoc) |
 | **100.0% Zero-Z3 Vermilion Core Verification (`M4`)** | All 3 production `noble-pcc-core` TCB modules: `extent_math` (`135/135`), `interval_math` (`307/307`), `elf64_loader` (`238/238`) | **`680/680` obligations (`100.0%`), `57/57` functions `#vrml_audit`-clean** strictly on `["propext", "Classical.choice", "Quot.sound"]` with **zero Z3** (`./scripts/verify-vermilion-core.sh`, pinned to `brittonr/vermilion` rev `ce38109a2fa49adefa76c0305236d36d68dc96bf`); pinned Verus (`400/400`, `0` errors) remains mandatory across all 9 modules | [Vault 14](docs/vault/14-wave5-audit-keccak-sub50k-tcb-vermilion-100pct-core-receipts.adoc) |
 | **Option B + Compositional Linking (`H4`)** | `option_b_sandbox.rs`, `certify_option_b` façade, `option_b_linked_callee_proof.rs` (non-empty `List LinkedCallee`), `BoundaryAuditLedger`, `skills/` (4 skills), `tools/noble-mcp/` (`101/101` gate) | `< 1 ms` default-deny syntactic pre-flight gate (`E_OPTB_PREFLIGHT_FORBIDDEN_SYNTAX`), `bwrap`+`prlimit`+`cBPF seccomp` (`Seccomp: 2`), Merkle-pinned base + 3 standard axioms, parallel triple-kernel (`nanoda_bin` 8 MiB + `con-ron` + `leanchecker-paranoid`), LMS-signed `VerifiedSpecProfileManifest`, real non-empty hash-bound linked callee Option B proof | [Vault 10](docs/vault/10-100x-ai-native-swarm-receipts.adoc), [Vault 13](docs/vault/13-wave4-audit-mldsa87-phase3-tcb-vermilion-elf64-100-receipts.adoc) |
 | **CNSA 2.0 + RFC 8439 Piece-Wise Machine-Byte Proofs (`M7`)** | Verbatim x86-64 hot kernels: **ChaCha20 (`4,226 B`)**, **ML-KEM-1024 NTT (`7,171 B`) + poly/FO-select helpers**, **ML-DSA-87 NTT (`6,390 B`) + poly/verify-gate helpers**, **Keccak-f[1600]/SHA3/SHAKE256 (`14,509 B`, bounded to `len <= 1,024` bytes)** | Piece-wise hot-kernel byte proofs (`compilation_verified` bytes↔`.nssa` + Lean functional specs for NTT/poly/FO-select/verify-gate/Keccak `len <= 1,024` composed with Lean protocol specs — NOT a single monolithic ML-KEM Encaps/Decaps or ML-DSA Verify binary yet) across **all 3 proof kernels** (`0 sorryAx`, `0` native axioms); backed by `12,020` RFC 8439 + `17,820` PQC Zen 5 `PROT_NONE` calls | [Vault 11](docs/vault/11-wave2-audit-cutover-tcb-diet-vermilion-receipts.adoc), [Vault 12](docs/vault/12-wave3-audit-tcb-slimming-mlkem-vermilion-receipts.adoc), [Vault 13](docs/vault/13-wave4-audit-mldsa87-phase3-tcb-vermilion-elf64-100-receipts.adoc), [Vault 14](docs/vault/14-wave5-audit-keccak-sub50k-tcb-vermilion-100pct-core-receipts.adoc) |
