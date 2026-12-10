@@ -7,15 +7,20 @@
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(test)]
 use noble_ssa::nssa_call_ir::Blake3Hex;
-#[cfg(test)]
+use noble_ssa::nssa_call_ir::{
+    BuiltinCalleeKind, CalleeRegistry, LoadWidth, ResolvedCallee, ScalarBinOp,
+};
 use noble_ssa::nssa_store_world_ir::{
-    StoreWorldCalleeOrigin, StoreWorldCalleeRecord, StoreWorldCalleeStore, StoreWorldSsaProgram,
+    compute_portable_store_world_prog_blake3, parse_store_world_ssa_with_exact_imports, parse_store_world_ssa_with_sw_store,
+    resolve_and_validate_builtin_callee, MemRegionClass, ResolvedStoreWorldCallee,
+    ResolvedSwImport, StoreWidth, StoreWorldCalleeOrigin, StoreWorldCalleeRecord,
+    StoreWorldCalleeStore, StoreWorldSsaProgram, StoreWorldStmt, UnifiedStoreWorldCallee,
+};
+use noble_ssa::os_roles::{
+    ExactImportCatalog, OwnedEffectSet, PortableSwContract, SwImportId,
 };
 #[cfg(test)]
-use noble_ssa::os_roles::{
-    ExactImportCatalog, OwnedEffectSet, ParamContractKind, PermitConsumptionSpec,
-    PermitProductionSpec,
-};
+use noble_ssa::os_roles::{ParamContractKind, PermitConsumptionSpec, PermitProductionSpec};
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
@@ -25,19 +30,1571 @@ use std::process::Command;
 use serde::{Deserialize, Serialize};
 
 use noble_ssa::ir::blake3_domain;
-use noble_ssa::nssa_call_ir::CalleeRegistry;
-use noble_ssa::nssa_store_world_ir::{
-    parse_store_world_ssa_with_exact_imports, parse_store_world_ssa_with_sw_store,
-};
 use noble_ssa::pcc_ssa::{hash_pcc_text_bytes, PccElfError};
 
 use noble_pcc::pcc_elf::{
     apply_scrubbed_lean_env_with_paths, extract_elf_dynamic_symbol_text_loader_view_only,
     set_mode_checked, LeanTrustOptions, MAX_PCC_LINKED_TEXT_BYTES,
 };
-use noble_pcc::pcc_store_world::PINNED_STORE_WORLD_SEMANTICS_BLAKE3;
-use crate::pcc_store_world_cli::read_and_hash_store_world_semantics_snapshot;
+use noble_pcc::pcc_store_world::{
+    AdmittedStoreWorldCalleeOlean, AuthenticatedSwCalleeBinding, CanonicalStoreWorldCalleeIds,
+    PINNED_STORE_WORLD_SEMANTICS_BLAKE3,
+};
+use crate::pcc_store_world_cli::{
+    read_and_hash_store_world_semantics_snapshot, verify_and_read_sw_callee_olean_binding_with_trust,
+};
 pub use noble_pcc::pcc_store_world_regalloc::*;
+
+/// Strictly data-only emit-mode tag inside `noble-regalloc-linked-map/v1`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RegallocEmitModeInput {
+    OptimizedLeaf,
+    CanonicalLinkedPcc,
+}
+
+
+/// Typed ABI kind of a placed callee in a linked regalloc image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RegallocCalleeAbiKindInput {
+    StackStoreWorld,
+    RegallocStoreWorld,
+    BuiltinLeaf,
+}
+
+/// Canonical linked per-slot storage home (`noble-regalloc-linked-map/v1`):
+/// zero `FusedCond`, zero `Dead`, explicit `disp: u32` (`8..=32768`, 8B-aligned).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RegallocLinkedSlotLocInput {
+    Reg { reg: String },
+    Spill { disp: u32, fits_disp8: bool },
+    Const { value: u64 },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegallocLinkedSlotEntryInput {
+    pub slot: usize,
+    #[serde(flatten)]
+    pub location: RegallocLinkedSlotLocInput,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegallocLinkedCalleePlacementInput {
+    pub callee_idx: usize,
+    pub name: String,
+    pub selector_kind: RegallocCalleeSelectorKindInput,
+    pub callee_hash: String,
+    pub abi_kind: RegallocCalleeAbiKindInput,
+    pub target_offset: usize,
+    pub byte_len: usize,
+    pub arity: usize,
+    pub static_stack_bytes: usize,
+    pub raw_text_blake3: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegallocLinkedAllocMapInput {
+    pub schema: String,
+    pub emit_mode: RegallocEmitModeInput,
+    pub fn_name: String,
+    pub ssa_blake3: String,
+    pub arg_count: usize,
+    pub num_slots: usize,
+    pub ret_slot: usize,
+    pub slot_locations: Vec<RegallocLinkedSlotEntryInput>,
+    pub callee_saved_pushed: Vec<String>,
+    pub frame_bytes: usize,
+    pub max_spill_off: u32,
+    pub wide_spills_triggered: bool,
+    pub caller_stack_bytes: usize,
+    pub max_child_call_stack_bytes: usize,
+    pub static_stack_bound_bytes: usize,
+    pub pre_call_rsp_16_aligned: bool,
+    pub reg_pool: Vec<String>,
+    pub regs_allocated: usize,
+    pub spilled_slots: usize,
+    pub spill_frame_slots: usize,
+    pub const_folded_slots: usize,
+    pub callee_placements: Vec<RegallocLinkedCalleePlacementInput>,
+}
+
+
+
+#[derive(Clone, Debug)]
+pub struct DerivedSwImportCatalog<'a> {
+    catalog: ExactImportCatalog,
+    pub by_import_id: BTreeMap<String, Vec<&'a StoreWorldCalleeRecord>>,
+    bindings_by_import_id: BTreeMap<SwImportId, SwImportRoleBinding>,
+}
+
+impl<'a> DerivedSwImportCatalog<'a> {
+    pub fn catalog(&self) -> &ExactImportCatalog {
+        &self.catalog
+    }
+
+    pub fn records_for_import_id(&self, import_id: &SwImportId) -> Option<&[&'a StoreWorldCalleeRecord]> {
+        self.by_import_id.get(&import_id.to_hex()).map(Vec::as_slice)
+    }
+
+    pub fn role_binding_for_import_id(&self, import_id: &SwImportId) -> Option<&SwImportRoleBinding> {
+        self.bindings_by_import_id.get(import_id)
+    }
+}
+
+
+
+fn check_linked_ram_only_effects(stmt: &StoreWorldStmt) -> Result<(), PccElfError> {
+    match stmt {
+        StoreWorldStmt::Nop
+        | StoreWorldStmt::SetConst { dst: _, imm: _ }
+        | StoreWorldStmt::Copy { dst: _, src: _ }
+        | StoreWorldStmt::BinOp {
+            op: _,
+            dst: _,
+            lhs: _,
+            rhs: _,
+        }
+        | StoreWorldStmt::Call {
+            dst: _,
+            callee_idx: _,
+            callee_hash: _,
+            args: _,
+        }
+        | StoreWorldStmt::CallSW {
+            dst: _,
+            callee_idx: _,
+            callee_hash: _,
+            args: _,
+        } => Ok(()),
+        StoreWorldStmt::Load {
+            rc,
+            width: _,
+            dst: _,
+            base: _,
+            idx: _,
+        }
+        | StoreWorldStmt::LoadBE {
+            rc,
+            width: _,
+            dst: _,
+            base: _,
+            idx: _,
+        }
+        | StoreWorldStmt::Store {
+            rc,
+            width: _,
+            base: _,
+            idx: _,
+            val: _,
+        }
+        | StoreWorldStmt::StoreBE {
+            rc,
+            width: _,
+            base: _,
+            idx: _,
+            val: _,
+        } => {
+            if *rc != MemRegionClass::Ram {
+                return Err(PccElfError::new(
+                    "E_PCC_REGALLOC_UNSUPPORTED_OP",
+                    format!(
+                        "X86_64RegAllocLinkedSem refuses non-Ram memory region class `{rc:?}`"
+                    ),
+                ));
+            }
+            Ok(())
+        }
+        StoreWorldStmt::IfNz {
+            cond: _,
+            then_body,
+            else_body,
+        } => {
+            check_linked_ram_only_effects(then_body)?;
+            check_linked_ram_only_effects(else_body)
+        }
+        StoreWorldStmt::ForLoop {
+            count_slot: _,
+            iter_slot: _,
+            body,
+        } => check_linked_ram_only_effects(body),
+        StoreWorldStmt::Pair(a, b) => {
+            check_linked_ram_only_effects(a)?;
+            check_linked_ram_only_effects(b)
+        }
+    }
+}
+
+fn ra_spill_inst_len(disp: u32) -> usize {
+    if disp <= 128 {
+        4
+    } else {
+        7
+    }
+}
+
+fn ra_mov_imm_len(dst_is_ext: bool, imm: u64) -> usize {
+    if imm == 0 {
+        if dst_is_ext {
+            3
+        } else {
+            2
+        }
+    } else if imm < (1u64 << 31) {
+        if dst_is_ext {
+            6
+        } else {
+            5
+        }
+    } else {
+        10
+    }
+}
+
+fn ra_load_loc_to_reg_len(dst_reg: Option<LeanGpr>, loc: LeanLinkedSlotLoc) -> usize {
+    match loc {
+        LeanLinkedSlotLoc::Reg(r) => {
+            if dst_reg == Some(r) {
+                0
+            } else {
+                3
+            }
+        }
+        LeanLinkedSlotLoc::Spill(d) => ra_spill_inst_len(d),
+        LeanLinkedSlotLoc::Const(imm) => {
+            ra_mov_imm_len(dst_reg.is_some_and(LeanGpr::is_ext), imm)
+        }
+    }
+}
+
+fn ra_store_non_alloc_reg_to_loc_len(loc: LeanLinkedSlotLoc) -> Result<usize, PccElfError> {
+    match loc {
+        LeanLinkedSlotLoc::Reg(_) => Ok(3),
+        LeanLinkedSlotLoc::Spill(d) => Ok(ra_spill_inst_len(d)),
+        LeanLinkedSlotLoc::Const(_) => Err(PccElfError::new(
+            "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
+            "cannot store runtime value into const-folded slot",
+        )),
+    }
+}
+
+fn ra_binop_core_len(op: ScalarBinOp) -> usize {
+    match op {
+        ScalarBinOp::Add
+        | ScalarBinOp::Sub
+        | ScalarBinOp::Band
+        | ScalarBinOp::Bor
+        | ScalarBinOp::Bxor
+        | ScalarBinOp::Shl
+        | ScalarBinOp::Shr => 3,
+        ScalarBinOp::Mul => 4,
+        ScalarBinOp::Eq
+        | ScalarBinOp::Ne
+        | ScalarBinOp::Ult
+        | ScalarBinOp::Ule
+        | ScalarBinOp::Slt
+        | ScalarBinOp::Sle => 9,
+    }
+}
+
+fn ra_load_mem_core_len(w: LoadWidth) -> usize {
+    match w {
+        LoadWidth::U8 | LoadWidth::U16 => 5,
+        LoadWidth::U32 | LoadWidth::U64 => 4,
+    }
+}
+
+fn ra_bswap_load_len(w: LoadWidth) -> usize {
+    match w {
+        LoadWidth::U8 => 0,
+        LoadWidth::U16 => 4,
+        LoadWidth::U32 => 2,
+        LoadWidth::U64 => 3,
+    }
+}
+
+fn ra_store_mem_core_len(w: StoreWidth) -> usize {
+    match w {
+        StoreWidth::U8 | StoreWidth::U32 | StoreWidth::U64 => 4,
+        StoreWidth::U16 => 5,
+    }
+}
+
+fn ra_bswap_store_len(w: StoreWidth) -> usize {
+    match w {
+        StoreWidth::U8 => 0,
+        StoreWidth::U16 => 4,
+        StoreWidth::U32 => 2,
+        StoreWidth::U64 => 3,
+    }
+}
+
+/// Exact caller `.text` length matching `X86_64RegAllocLinkedSem.emitRALinkedStmtLen`.
+fn compute_ra_stmt_len(
+    stmt: &StoreWorldStmt,
+    slot_locs: &[LeanLinkedSlotLoc],
+) -> Result<usize, PccElfError> {
+    let get_loc = |slot: usize| -> Result<LeanLinkedSlotLoc, PccElfError> {
+        slot_locs.get(slot).copied().ok_or_else(|| {
+            PccElfError::new(
+                "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
+                format!("slot {slot} out of bounds for linked alloc-map"),
+            )
+        })
+    };
+    match stmt {
+        StoreWorldStmt::Nop => Ok(0),
+        StoreWorldStmt::SetConst { dst, imm } => match get_loc(*dst)? {
+            LeanLinkedSlotLoc::Const(_) => Ok(0),
+            LeanLinkedSlotLoc::Reg(r) => Ok(ra_mov_imm_len(r.is_ext(), *imm)),
+            LeanLinkedSlotLoc::Spill(d) => Ok(ra_mov_imm_len(false, *imm) + ra_spill_inst_len(d)),
+        },
+        StoreWorldStmt::Copy { dst, src } => {
+            let loc_src = get_loc(*src)?;
+            match get_loc(*dst)? {
+                LeanLinkedSlotLoc::Reg(r_dst) => Ok(ra_load_loc_to_reg_len(Some(r_dst), loc_src)),
+                LeanLinkedSlotLoc::Spill(d_dst) => {
+                    Ok(ra_load_loc_to_reg_len(None, loc_src) + ra_spill_inst_len(d_dst))
+                }
+                LeanLinkedSlotLoc::Const(_) => Err(PccElfError::new(
+                    "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
+                    format!("copy destination slot {dst} cannot be const-folded"),
+                )),
+            }
+        }
+        StoreWorldStmt::BinOp { op, dst, lhs, rhs } => {
+            let l = ra_load_loc_to_reg_len(None, get_loc(*lhs)?);
+            let r = ra_load_loc_to_reg_len(None, get_loc(*rhs)?);
+            let d = ra_store_non_alloc_reg_to_loc_len(get_loc(*dst)?)?;
+            Ok(l + r + ra_binop_core_len(*op) + d)
+        }
+        StoreWorldStmt::Load {
+            rc: _,
+            width,
+            dst,
+            base,
+            idx,
+        } => {
+            let b = ra_load_loc_to_reg_len(None, get_loc(*base)?);
+            let i = ra_load_loc_to_reg_len(None, get_loc(*idx)?);
+            let d = ra_store_non_alloc_reg_to_loc_len(get_loc(*dst)?)?;
+            Ok(b + i + ra_load_mem_core_len(*width) + d)
+        }
+        StoreWorldStmt::LoadBE {
+            rc: _,
+            width,
+            dst,
+            base,
+            idx,
+        } => {
+            let b = ra_load_loc_to_reg_len(None, get_loc(*base)?);
+            let i = ra_load_loc_to_reg_len(None, get_loc(*idx)?);
+            let d = ra_store_non_alloc_reg_to_loc_len(get_loc(*dst)?)?;
+            Ok(b + i + ra_load_mem_core_len(*width) + ra_bswap_load_len(*width) + d)
+        }
+        StoreWorldStmt::Store {
+            rc: _,
+            width,
+            base,
+            idx,
+            val,
+        } => {
+            let b = ra_load_loc_to_reg_len(None, get_loc(*base)?);
+            let i = ra_load_loc_to_reg_len(None, get_loc(*idx)?);
+            let v = ra_load_loc_to_reg_len(None, get_loc(*val)?);
+            Ok(b + i + v + ra_store_mem_core_len(*width))
+        }
+        StoreWorldStmt::StoreBE {
+            rc: _,
+            width,
+            base,
+            idx,
+            val,
+        } => {
+            let b = ra_load_loc_to_reg_len(None, get_loc(*base)?);
+            let i = ra_load_loc_to_reg_len(None, get_loc(*idx)?);
+            let v = ra_load_loc_to_reg_len(None, get_loc(*val)?);
+            Ok(b + i + v + ra_bswap_store_len(*width) + ra_store_mem_core_len(*width))
+        }
+        StoreWorldStmt::Call {
+            dst,
+            callee_idx: _,
+            callee_hash: _,
+            args,
+        }
+        | StoreWorldStmt::CallSW {
+            dst,
+            callee_idx: _,
+            callee_hash: _,
+            args,
+        } => {
+            let mut arg_len = 0usize;
+            for &a in args {
+                arg_len += ra_load_loc_to_reg_len(None, get_loc(a)?);
+            }
+            let st_len = ra_store_non_alloc_reg_to_loc_len(get_loc(*dst)?)?;
+            Ok(arg_len + 5 + st_len)
+        }
+        StoreWorldStmt::IfNz {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            let test_len = match get_loc(*cond)? {
+                LeanLinkedSlotLoc::Reg(_) => 3,
+                other => ra_load_loc_to_reg_len(None, other) + 3,
+            };
+            Ok(test_len
+                + 6
+                + compute_ra_stmt_len(then_body, slot_locs)?
+                + 5
+                + compute_ra_stmt_len(else_body, slot_locs)?)
+        }
+        StoreWorldStmt::ForLoop {
+            count_slot,
+            iter_slot,
+            body,
+        } => {
+            let loc_cnt = get_loc(*count_slot)?;
+            let loc_iter = get_loc(*iter_slot)?;
+            let (init_len, inc_len) = match loc_iter {
+                LeanLinkedSlotLoc::Reg(r) => (if r.is_ext() { 3 } else { 2 }, 3),
+                LeanLinkedSlotLoc::Spill(d) => {
+                    let s = ra_spill_inst_len(d);
+                    (2 + s, s + 3 + s)
+                }
+                LeanLinkedSlotLoc::Const(_) => {
+                    return Err(PccElfError::new(
+                        "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
+                        format!("forLoop iter_slot {iter_slot} cannot be const-folded"),
+                    ));
+                }
+            };
+            let cmp_len =
+                ra_load_loc_to_reg_len(None, loc_iter) + ra_load_loc_to_reg_len(None, loc_cnt) + 3;
+            Ok(init_len + cmp_len + 6 + compute_ra_stmt_len(body, slot_locs)? + inc_len + 5)
+        }
+        StoreWorldStmt::Pair(a, b) => {
+            Ok(compute_ra_stmt_len(a, slot_locs)? + compute_ra_stmt_len(b, slot_locs)?)
+        }
+    }
+}
+
+/// Exact caller `.text` length matching `X86_64RegAllocLinkedSem.emitRACallerLen`.
+fn compute_ra_caller_len(
+    prog: &StoreWorldSsaProgram,
+    arg_count: usize,
+    slot_locs: &[LeanLinkedSlotLoc],
+    saved_callee_regs: &[LeanGpr],
+    frame_bytes: usize,
+) -> Result<usize, PccElfError> {
+    let saved_push_pop_len: usize = saved_callee_regs
+        .iter()
+        .map(|r| if r.is_ext() { 2 } else { 1 })
+        .sum();
+    let rsp_adj_len = if frame_bytes <= 127 { 4 } else { 7 };
+    let pro_save_len = saved_push_pop_len
+        + if frame_bytes > 0 {
+            1 + 3 + rsp_adj_len
+        } else {
+            0
+        };
+    let mut pro_arg_len = 0usize;
+    for idx in 0..arg_count {
+        let loc = slot_locs.get(idx).copied().ok_or_else(|| {
+            PccElfError::new(
+                "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
+                format!("entry argument slot {idx} out of bounds"),
+            )
+        })?;
+        pro_arg_len += ra_store_non_alloc_reg_to_loc_len(loc)?;
+    }
+    let body_len = compute_ra_stmt_len(prog.body(), slot_locs)?;
+    let ret_loc = slot_locs.get(prog.ret_slot()).copied().ok_or_else(|| {
+        PccElfError::new(
+            "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
+            format!("ret_slot {} out of bounds", prog.ret_slot()),
+        )
+    })?;
+    let epi_len = ra_load_loc_to_reg_len(None, ret_loc)
+        + if frame_bytes > 0 { rsp_adj_len + 1 } else { 0 }
+        + saved_push_pop_len
+        + 1;
+    Ok(pro_save_len + pro_arg_len + body_len + epi_len)
+}
+
+fn compute_max_child_call_stack(
+    stmt: &StoreWorldStmt,
+    callees: &[VerifiedLinkedRegallocCallee],
+) -> usize {
+    match stmt {
+        StoreWorldStmt::Call {
+            callee_idx,
+            dst: _,
+            callee_hash: _,
+            args: _,
+        }
+        | StoreWorldStmt::CallSW {
+            callee_idx,
+            dst: _,
+            callee_hash: _,
+            args: _,
+        } => callees
+            .get(*callee_idx)
+            .map_or(0, |c| 8usize.saturating_add(c.static_stack_bytes)),
+        StoreWorldStmt::IfNz {
+            cond: _,
+            then_body,
+            else_body,
+        } => compute_max_child_call_stack(then_body, callees)
+            .max(compute_max_child_call_stack(else_body, callees)),
+        StoreWorldStmt::ForLoop {
+            count_slot: _,
+            iter_slot: _,
+            body,
+        } => compute_max_child_call_stack(body, callees),
+        StoreWorldStmt::Pair(a, b) => compute_max_child_call_stack(a, callees)
+            .max(compute_max_child_call_stack(b, callees)),
+        StoreWorldStmt::Nop
+        | StoreWorldStmt::SetConst { dst: _, imm: _ }
+        | StoreWorldStmt::Copy { dst: _, src: _ }
+        | StoreWorldStmt::BinOp {
+            op: _,
+            dst: _,
+            lhs: _,
+            rhs: _,
+        }
+        | StoreWorldStmt::Load {
+            rc: _,
+            width: _,
+            dst: _,
+            base: _,
+            idx: _,
+        }
+        | StoreWorldStmt::LoadBE {
+            rc: _,
+            width: _,
+            dst: _,
+            base: _,
+            idx: _,
+        }
+        | StoreWorldStmt::Store {
+            rc: _,
+            width: _,
+            base: _,
+            idx: _,
+            val: _,
+        }
+        | StoreWorldStmt::StoreBE {
+            rc: _,
+            width: _,
+            base: _,
+            idx: _,
+            val: _,
+        } => 0,
+    }
+}
+
+fn authenticate_sw_callee_and_transitive_oleans(
+    rec: &StoreWorldCalleeRecord,
+    sw_store: &StoreWorldCalleeStore,
+    sw_semantics_blake3: &str,
+    trust: &LeanTrustOptions,
+    seen_mods: &mut BTreeSet<String>,
+    admitted_out: &mut Vec<AdmittedStoreWorldCalleeOlean>,
+) -> Result<CanonicalStoreWorldCalleeIds, PccElfError> {
+    let admitted =
+        verify_and_read_sw_callee_olean_binding_with_trust(rec, sw_semantics_blake3, trust)?;
+    let canon_ids = admitted.canon_ids().clone();
+    if seen_mods.insert(canon_ids.lean_module().to_string()) {
+        admitted_out.push(admitted);
+    }
+
+    let StoreWorldCalleeOrigin::CertifiedStoreWorld {
+        depth: _,
+        lean_module: _,
+        lean_callee_fn: _,
+        lean_contract_theorem: _,
+        lean_frame_theorem: _,
+        lean_resource_theorem: _,
+        olean_dir: _,
+        olean_blake3: _,
+        callee_target_offsets,
+        parsed_prog,
+    } = &rec.origin
+    else {
+        return Err(PccElfError::new(
+            "E_SW_STORE_BUILTIN_FORBIDDEN",
+            format!(
+                "StoreWorld callee `{}` has forbidden non-CertifiedStoreWorld origin",
+                rec.canonical_name
+            ),
+        ));
+    };
+
+    let offset_map: BTreeMap<usize, usize> = callee_target_offsets.iter().copied().collect();
+    for u in parsed_prog.unified_link_callees() {
+        match u {
+            UnifiedStoreWorldCallee::StoreWorld(gc) => {
+                if !offset_map.contains_key(&gc.callee_idx) {
+                    return Err(PccElfError::new(
+                        "E_PCC_SW_CALLEE_BINDING_MISMATCH",
+                        format!(
+                            "StoreWorld callee `{}` missing callee_target_offsets for grandchild idx {}",
+                            rec.canonical_name, gc.callee_idx
+                        ),
+                    ));
+                }
+                let gc_rec = sw_store
+                    .find_by_ssa_and_raw_hash(gc.ssa_blake3.as_str(), gc.raw_text_blake3.as_str())
+                    .ok_or_else(|| {
+                        PccElfError::new(
+                            "E_PCC_SW_CALLEE_BINDING_MISMATCH",
+                            format!(
+                                "transitive StoreWorld callee `{}` missing from authenticated --callee-store",
+                                gc.canonical_name
+                            ),
+                        )
+                    })?;
+                authenticate_sw_callee_and_transitive_oleans(
+                    gc_rec,
+                    sw_store,
+                    sw_semantics_blake3,
+                    trust,
+                    seen_mods,
+                    admitted_out,
+                )?;
+            }
+            UnifiedStoreWorldCallee::Builtin(b) => {
+                if !offset_map.contains_key(&b.callee_idx) {
+                    return Err(PccElfError::new(
+                        "E_PCC_SW_CALLEE_BINDING_MISMATCH",
+                        format!(
+                            "StoreWorld callee `{}` missing callee_target_offsets for builtin `{}`",
+                            rec.canonical_name, b.canonical_name
+                        ),
+                    ));
+                }
+                let (kind, canon_rec) = resolve_and_validate_builtin_callee(b)
+                    .map_err(|e| PccElfError::new("E_PCC_REGALLOC_CALLEE_HASH_MISMATCH", e.message))?;
+                CalleeRegistry::verify_record_integrity(&canon_rec)
+                    .map_err(|e| PccElfError::new("E_PCC_REGALLOC_CALLEE_HASH_MISMATCH", e.message))?;
+                if kind != BuiltinCalleeKind::Fnv1aHashU8 {
+                    return Err(PccElfError::new(
+                        "E_PCC_REGALLOC_UNSUPPORTED_CALLEE",
+                        format!(
+                            "transitive builtin callee kind `{kind:?}` inside `{}` is not yet supported by X86_64RegAllocLinkedSem",
+                            rec.canonical_name
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok(canon_ids)
+}
+
+
+/// Deterministically derive a permit-aware `SwImportId` for a certified `StoreWorldCalleeRecord`
+/// using an explicit consumer-owned [`SwImportRoleBinding`].
+pub fn derive_sw_import_id_for_record_with_role_binding(
+    rec: &StoreWorldCalleeRecord,
+    binding: &SwImportRoleBinding,
+) -> Result<(SwImportId, PortableSwContract, OwnedEffectSet), PccElfError> {
+    match &rec.origin {
+        StoreWorldCalleeOrigin::CertifiedStoreWorld {
+            depth: _,
+            lean_module: _,
+            lean_callee_fn: _,
+            lean_contract_theorem: _,
+            lean_frame_theorem: _,
+            lean_resource_theorem: _,
+            olean_dir: _,
+            olean_blake3: _,
+            callee_target_offsets: _,
+            parsed_prog,
+        } => derive_sw_import_id_with_role_binding(parsed_prog, binding),
+        StoreWorldCalleeOrigin::Builtin { name } => Err(PccElfError::new(
+            "E_SW_STORE_BUILTIN_FORBIDDEN",
+            format!("cannot derive SwImportId for forbidden Builtin store record `{name}`"),
+        )),
+    }
+}
+
+/// Deterministically derive the canonical `SwImportId` for a certified `StoreWorldCalleeRecord`
+/// from its embedded authenticated `parsed_prog` (default empty role binding).
+pub fn derive_canonical_sw_import_id_for_record(
+    rec: &StoreWorldCalleeRecord,
+) -> Result<(SwImportId, PortableSwContract, OwnedEffectSet), PccElfError> {
+    derive_sw_import_id_for_record_with_role_binding(rec, &SwImportRoleBinding::default())
+}
+
+/// Resolve the [`SwImportRoleBinding`] for `rec` under `role_policy` (keyed by alpha-invariant
+/// `portable_prog_blake3`) and derive its permit-aware `SwImportId`.
+pub fn derive_sw_import_id_for_record_with_policy(
+    rec: &StoreWorldCalleeRecord,
+    role_policy: &SwImportRolePolicy,
+) -> Result<(SwImportId, PortableSwContract, OwnedEffectSet, SwImportRoleBinding), PccElfError> {
+    let parsed_prog = match &rec.origin {
+        StoreWorldCalleeOrigin::CertifiedStoreWorld {
+            depth: _,
+            lean_module: _,
+            lean_callee_fn: _,
+            lean_contract_theorem: _,
+            lean_frame_theorem: _,
+            lean_resource_theorem: _,
+            olean_dir: _,
+            olean_blake3: _,
+            callee_target_offsets: _,
+            parsed_prog,
+        } => parsed_prog,
+        StoreWorldCalleeOrigin::Builtin { name } => {
+            return Err(PccElfError::new(
+                "E_SW_STORE_BUILTIN_FORBIDDEN",
+                format!("cannot derive SwImportId for forbidden Builtin store record `{name}`"),
+            ));
+        }
+    };
+    let portable_prog_b3 = compute_portable_store_world_prog_blake3(parsed_prog).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_REGALLOC_SELECTOR_MISMATCH",
+            format!(
+                "failed hashing portable StoreWorld program `{}`: {e}",
+                rec.canonical_name
+            ),
+        )
+    })?;
+    let binding = match role_policy.binding_for_portable_prog(&portable_prog_b3) {
+        Some(b) => b.clone(),
+        None if role_policy.is_strict() => {
+            return Err(PccElfError::new(
+                "E_PCC_REGALLOC_SELECTOR_MISMATCH",
+                format!(
+                    "strict SwImportRolePolicy missing explicit role binding for store callee `{}`",
+                    rec.canonical_name
+                ),
+            ));
+        }
+        None => SwImportRoleBinding::default(),
+    };
+    let (import_id, contract, owned_effects) =
+        derive_sw_import_id_with_role_binding(parsed_prog, &binding)?;
+    Ok((import_id, contract, owned_effects, binding))
+}
+
+/// Build the consumer-owned authenticated [`DerivedSwImportCatalog`] directly from a verified
+/// [`StoreWorldCalleeStore`] and [`SwImportRolePolicy`].
+///
+/// The returned `DerivedSwImportCatalog::catalog()` is the exact [`ExactImportCatalog`] used
+/// for both `os_roles::check_os_node` and linked PCC verification.
+pub fn build_derived_sw_import_catalog<'a>(
+    store: &'a StoreWorldCalleeStore,
+    role_policy: &SwImportRolePolicy,
+) -> Result<DerivedSwImportCatalog<'a>, PccElfError> {
+    let mut catalog = ExactImportCatalog::new();
+    let mut by_import_id: BTreeMap<String, Vec<&'a StoreWorldCalleeRecord>> = BTreeMap::new();
+    let mut bindings_by_import_id: BTreeMap<SwImportId, SwImportRoleBinding> = BTreeMap::new();
+    for rec in store.all() {
+        let parsed_prog = match &rec.origin {
+            StoreWorldCalleeOrigin::CertifiedStoreWorld {
+                depth: _,
+                lean_module: _,
+                lean_callee_fn: _,
+                lean_contract_theorem: _,
+                lean_frame_theorem: _,
+                lean_resource_theorem: _,
+                olean_dir: _,
+                olean_blake3: _,
+                callee_target_offsets: _,
+                parsed_prog,
+            } => parsed_prog,
+            StoreWorldCalleeOrigin::Builtin { name } => {
+                return Err(PccElfError::new(
+                    "E_SW_STORE_BUILTIN_FORBIDDEN",
+                    format!("forbidden Builtin record `{name}` in authenticated callee store"),
+                ));
+            }
+        };
+        let (import_id, contract, owned_effects, binding) =
+            derive_sw_import_id_for_record_with_policy(rec, role_policy)?;
+        let import_hex = import_id.to_hex();
+        if import_hex == rec.raw_text_blake3.as_str()
+            || import_hex == rec.text_blake3.as_str()
+            || import_hex == rec.ssa_blake3.as_str()
+        {
+            return Err(PccElfError::new(
+                "E_PCC_REGALLOC_SELECTOR_MISMATCH",
+                format!(
+                    "derived SwImportId `{import_hex}` collided with legacy hash domain for `{}`",
+                    rec.canonical_name
+                ),
+            ));
+        }
+        let registered = catalog
+            .register(&rec.canonical_name, parsed_prog, contract, owned_effects)
+            .map_err(|e| {
+                PccElfError::new(
+                    "E_PCC_REGALLOC_SELECTOR_MISMATCH",
+                    format!(
+                        "failed registering `{}` in derived ExactImportCatalog: {e}",
+                        rec.canonical_name
+                    ),
+                )
+            })?;
+        if registered != import_id {
+            return Err(PccElfError::new(
+                "E_PCC_REGALLOC_SELECTOR_MISMATCH",
+                format!(
+                    "catalog registration SwImportId `{registered}` disagreed with derived `{import_id}`"
+                ),
+            ));
+        }
+        catalog.record_legacy_wrong_domain_hash(rec.raw_text_blake3.clone(), "raw_text_blake3");
+        catalog.record_legacy_wrong_domain_hash(rec.text_blake3.clone(), "text_blake3");
+        by_import_id.entry(import_hex).or_default().push(rec);
+        bindings_by_import_id.insert(import_id, binding);
+    }
+    Ok(DerivedSwImportCatalog {
+        catalog,
+        by_import_id,
+        bindings_by_import_id,
+    })
+}
+
+enum ExpectedLinkedCallee<'a> {
+    Builtin(&'a ResolvedCallee),
+    StoreWorldV1(&'a ResolvedStoreWorldCallee),
+    SwImportV2(&'a ResolvedSwImport),
+}
+
+impl<'a> ExpectedLinkedCallee<'a> {
+    fn callee_idx(&self) -> usize {
+        match self {
+            Self::Builtin(c) => c.callee_idx,
+            Self::StoreWorldV1(c) => c.callee_idx,
+            Self::SwImportV2(c) => c.callee_idx,
+        }
+    }
+}
+
+fn collect_expected_linked_callees<'a>(
+    prog: &'a StoreWorldSsaProgram,
+) -> Result<Vec<ExpectedLinkedCallee<'a>>, PccElfError> {
+    if !prog.sw_callees().is_empty() && !prog.sw_imports().is_empty() {
+        return Err(PccElfError::new(
+            "E_PCC_REGALLOC_SELECTOR_MISMATCH",
+            "program cannot mix legacy v1 raw_text_blake3 sw_callees with v2 SwImportId sw_imports",
+        ));
+    }
+    let mut expected = Vec::with_capacity(
+        prog.callees().len() + prog.sw_callees().len() + prog.sw_imports().len(),
+    );
+    for c in prog.callees() {
+        expected.push(ExpectedLinkedCallee::Builtin(c));
+    }
+    for sw in prog.sw_callees() {
+        expected.push(ExpectedLinkedCallee::StoreWorldV1(sw));
+    }
+    for imp in prog.sw_imports() {
+        expected.push(ExpectedLinkedCallee::SwImportV2(imp));
+    }
+    expected.sort_by_key(ExpectedLinkedCallee::callee_idx);
+    Ok(expected)
+}
+
+/// Independently validate a linked regalloc allocation map (`noble-regalloc-linked-map/v1`),
+/// authenticate all direct & transitive callees from the single-read `CheckedCalleeStoreSnapshot`
+/// using the consumer-owned [`SwImportRolePolicy`], and verify exact ELF64 `.text` layout
+/// (caller + padding + placed callees + ZERO trailing bytes).
+pub fn validate_and_build_linked_regalloc_plan(
+    prog: &StoreWorldSsaProgram,
+    alloc_map: &RegallocLinkedAllocMapInput,
+    elf_text_bytes: &[u8],
+    store_snapshot: Option<&CheckedCalleeStoreSnapshot>,
+    sw_semantics_blake3: &str,
+    trust: &LeanTrustOptions,
+    role_policy: &SwImportRolePolicy,
+) -> Result<ValidatedLinkedRegallocPlan, PccElfError> {
+    // Exhaustive destructuring: ZERO `..` wildcards!
+    let RegallocLinkedAllocMapInput {
+        ref schema,
+        emit_mode,
+        ref fn_name,
+        ref ssa_blake3,
+        arg_count,
+        num_slots,
+        ret_slot,
+        ref slot_locations,
+        ref callee_saved_pushed,
+        frame_bytes,
+        max_spill_off,
+        wide_spills_triggered,
+        caller_stack_bytes,
+        max_child_call_stack_bytes,
+        static_stack_bound_bytes,
+        pre_call_rsp_16_aligned,
+        ref reg_pool,
+        regs_allocated,
+        spilled_slots,
+        spill_frame_slots,
+        const_folded_slots,
+        ref callee_placements,
+    } = *alloc_map;
+
+    if schema != REGALLOC_LINKED_ALLOC_MAP_SCHEMA {
+        return Err(PccElfError::new(
+            "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
+            format!(
+                "linked alloc-map schema `{schema}` disagrees with expected `{REGALLOC_LINKED_ALLOC_MAP_SCHEMA}`"
+            ),
+        ));
+    }
+    if emit_mode != RegallocEmitModeInput::CanonicalLinkedPcc {
+        return Err(PccElfError::new(
+            "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
+            format!(
+                "linked alloc-map emit_mode `{emit_mode:?}` must be `canonical_linked_pcc`"
+            ),
+        ));
+    }
+    if fn_name != prog.fn_name() {
+        return Err(PccElfError::new(
+            "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
+            format!(
+                "linked alloc-map fn_name `{fn_name}` disagrees with `.nssa` fn_name `{}`",
+                prog.fn_name()
+            ),
+        ));
+    }
+    if ssa_blake3 != prog.ssa_blake3() {
+        return Err(PccElfError::new(
+            "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
+            format!(
+                "linked alloc-map ssa_blake3 `{ssa_blake3}` disagrees with `.nssa` ssa_blake3 `{}`",
+                prog.ssa_blake3()
+            ),
+        ));
+    }
+    if arg_count != prog.arity() || arg_count > 4 || arg_count > num_slots {
+        return Err(PccElfError::new(
+            "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
+            format!(
+                "linked alloc-map arg_count ({arg_count}) disagrees with `.nssa` arity ({})",
+                prog.arity()
+            ),
+        ));
+    }
+    if num_slots != prog.num_slots() || num_slots == 0 {
+        return Err(PccElfError::new(
+            "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
+            format!(
+                "linked alloc-map num_slots ({num_slots}) disagrees with `.nssa` ({})",
+                prog.num_slots()
+            ),
+        ));
+    }
+    if ret_slot != prog.ret_slot() || ret_slot >= num_slots {
+        return Err(PccElfError::new(
+            "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
+            format!(
+                "linked alloc-map ret_slot ({ret_slot}) disagrees with `.nssa` ({})",
+                prog.ret_slot()
+            ),
+        ));
+    }
+    if slot_locations.len() != num_slots {
+        return Err(PccElfError::new(
+            "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
+            format!(
+                "linked alloc-map slot_locations.len() ({}) != num_slots ({num_slots})",
+                slot_locations.len()
+            ),
+        ));
+    }
+    let expected_pool: Vec<String> = ALLOCATABLE_REG_NAMES
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    if reg_pool != &expected_pool {
+        return Err(PccElfError::new(
+            "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
+            format!(
+                "linked alloc-map reg_pool {reg_pool:?} disagrees with expected {expected_pool:?}"
+            ),
+        ));
+    }
+    if frame_bytes > MAX_CANONICAL_LINKED_FRAME_BYTES || frame_bytes % 8 != 0 {
+        return Err(PccElfError::new(
+            "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
+            format!(
+                "linked alloc-map frame_bytes ({frame_bytes}) must be a multiple of 8 and <= {MAX_CANONICAL_LINKED_FRAME_BYTES}"
+            ),
+        ));
+    }
+
+    check_linked_ram_only_effects(prog.body())?;
+
+    // Validate `callee_saved_pushed` (all unique allocatable callee-saved registers).
+    let (saved_callee_regs, saved_set) = validate_callee_saved_pushed(callee_saved_pushed)?;
+
+    // Strict 16-byte pre-call RSP alignment invariant (System V AMD64 ABI + X86_64RegAllocLinkedSem).
+    let expected_caller_stack_bytes = saved_callee_regs
+        .len()
+        .saturating_mul(8)
+        .saturating_add(if frame_bytes > 0 {
+            frame_bytes.saturating_add(8)
+        } else {
+            0
+        });
+    if !pre_call_rsp_16_aligned || expected_caller_stack_bytes % 16 != 8 {
+        return Err(PccElfError::new(
+            "E_PCC_REGALLOC_STACK_ALIGNMENT",
+            format!(
+                "linked regalloc caller violates 16-byte pre-call RSP alignment (pre_call_rsp_16_aligned={pre_call_rsp_16_aligned}, caller_stack_bytes={expected_caller_stack_bytes}, mod 16 = {})",
+                expected_caller_stack_bytes % 16
+            ),
+        ));
+    }
+    if caller_stack_bytes != expected_caller_stack_bytes {
+        return Err(PccElfError::new(
+            "E_PCC_REGALLOC_STACK_ALIGNMENT",
+            format!(
+                "linked alloc-map caller_stack_bytes ({caller_stack_bytes}) disagrees with derived ({expected_caller_stack_bytes})"
+            ),
+        ));
+    }
+
+    let audit = SlotAccessAudit::audit(prog);
+    let mut slot_locs: Vec<LeanLinkedSlotLoc> = Vec::with_capacity(num_slots);
+    let mut count_reg = 0usize;
+    let mut count_spill = 0usize;
+    let mut count_const = 0usize;
+    let mut distinct_spill_offs: BTreeSet<u32> = BTreeSet::new();
+
+    for (idx, entry) in slot_locations.iter().enumerate() {
+        let RegallocLinkedSlotEntryInput { slot, ref location } = *entry;
+        if slot != idx {
+            return Err(PccElfError::new(
+                "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
+                format!("slot_locations[{idx}] has mismatched slot index {slot}"),
+            ));
+        }
+        match location {
+            RegallocLinkedSlotLocInput::Reg { reg } => {
+                let gpr = validate_alloc_slot_gpr(idx, reg, &saved_set)?;
+                slot_locs.push(LeanLinkedSlotLoc::Reg(gpr));
+                count_reg += 1;
+            }
+            RegallocLinkedSlotLocInput::Spill { disp, fits_disp8 } => {
+                let expected_fits = *disp <= 128;
+                if *disp < 8
+                    || (*disp as usize) > frame_bytes
+                    || (*disp as usize) > MAX_CANONICAL_LINKED_FRAME_BYTES
+                    || *disp % 8 != 0
+                    || *fits_disp8 != expected_fits
+                {
+                    return Err(PccElfError::new(
+                        "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
+                        format!(
+                            "slot {idx} has invalid linked spill disp={disp} (fits_disp8={fits_disp8}, expected_fits={expected_fits}, frame_bytes={frame_bytes})"
+                        ),
+                    ));
+                }
+                distinct_spill_offs.insert(*disp);
+                slot_locs.push(LeanLinkedSlotLoc::Spill(*disp));
+                count_spill += 1;
+            }
+            RegallocLinkedSlotLocInput::Const { value } => {
+                validate_const_folded_slot(idx, arg_count, *value, &audit, "linked alloc-map")?;
+                slot_locs.push(LeanLinkedSlotLoc::Const(*value));
+                count_const += 1;
+            }
+        }
+    }
+
+    let derived_max_spill_off = distinct_spill_offs.iter().copied().max().unwrap_or(0);
+    let derived_wide_spills = derived_max_spill_off > 128;
+    if count_reg != regs_allocated
+        || count_spill != spilled_slots
+        || count_const != const_folded_slots
+        || spill_frame_slots != distinct_spill_offs.len()
+        || spill_frame_slots.saturating_mul(8) > frame_bytes
+        || max_spill_off != derived_max_spill_off
+        || wide_spills_triggered != derived_wide_spills
+    {
+        return Err(PccElfError::new(
+            "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
+            format!(
+                "linked alloc-map summary disagrees with slot_locations (regs={count_reg}/{regs_allocated}, spills={count_spill}/{spilled_slots}, frame_slots={}/{spill_frame_slots}, consts={count_const}/{const_folded_slots}, max_spill_off={derived_max_spill_off}/{max_spill_off}, wide={derived_wide_spills}/{wide_spills_triggered})",
+                distinct_spill_offs.len()
+            ),
+        ));
+    }
+
+    let caller_text_len =
+        compute_ra_caller_len(prog, arg_count, &slot_locs, &saved_callee_regs, frame_bytes)?;
+    if caller_text_len > elf_text_bytes.len() {
+        return Err(PccElfError::new(
+            "E_PCC_REGALLOC_BYTES_MISMATCH",
+            format!(
+                "derived caller_text_len ({caller_text_len}) exceeds extracted ELF `.text` length ({})",
+                elf_text_bytes.len()
+            ),
+        ));
+    }
+
+    let expected_callees = collect_expected_linked_callees(prog)?;
+    if callee_placements.len() != expected_callees.len() {
+        return Err(PccElfError::new(
+            "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
+            format!(
+                "linked alloc-map callee_placements.len() ({}) disagrees with parsed `.nssa` callees ({})",
+                callee_placements.len(),
+                expected_callees.len()
+            ),
+        ));
+    }
+
+    let derived_sw_import_index = if !prog.sw_imports().is_empty() {
+        let snapshot = store_snapshot.ok_or_else(|| {
+            PccElfError::new(
+                "E_PCC_CALLEE_STORE_PIN_REQUIRED",
+                "v2 SwImportId callees require authenticated --callee-store",
+            )
+        })?;
+        Some(build_derived_sw_import_catalog(snapshot.store(), role_policy)?)
+    } else {
+        None
+    };
+
+    let mut verified_callees: Vec<VerifiedLinkedRegallocCallee> =
+        Vec::with_capacity(expected_callees.len());
+    let mut seen_mods: BTreeSet<String> = BTreeSet::new();
+    let mut admitted_sw_oleans: Vec<AdmittedStoreWorldCalleeOlean> = Vec::new();
+    let mut prev_end = caller_text_len;
+
+    for (idx, (expected_callee, placement)) in
+        expected_callees.iter().zip(callee_placements.iter()).enumerate()
+    {
+        // Exhaustive destructuring: ZERO `..` wildcards!
+        let RegallocLinkedCalleePlacementInput {
+            callee_idx,
+            ref name,
+            selector_kind,
+            ref callee_hash,
+            abi_kind,
+            target_offset,
+            byte_len,
+            arity,
+            static_stack_bytes,
+            ref raw_text_blake3,
+        } = *placement;
+
+        if callee_idx != idx || expected_callee.callee_idx() != idx {
+            return Err(PccElfError::new(
+                "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
+                format!(
+                    "callee_placements[{idx}].callee_idx ({callee_idx}) disagrees with expected index {idx}"
+                ),
+            ));
+        }
+
+        let (rec_arity, rec_stack, rec_bytes, verified_kind) = match expected_callee {
+            ExpectedLinkedCallee::Builtin(c) => {
+                if name != &c.canonical_name {
+                    return Err(PccElfError::new(
+                        "E_PCC_REGALLOC_CALLEE_HASH_MISMATCH",
+                        format!(
+                            "callee_placements[{idx}].name `{name}` disagrees with parsed `.nssa` callee `{}`",
+                            c.canonical_name
+                        ),
+                    ));
+                }
+                if selector_kind != RegallocCalleeSelectorKindInput::RawTextBlake3 {
+                    return Err(PccElfError::new(
+                        "E_PCC_REGALLOC_SELECTOR_MISMATCH",
+                        format!(
+                            "callee_placements[{idx}] (`{name}`) has selector_kind `{selector_kind:?}`, but builtin callee binds strictly by `raw_text_blake3`"
+                        ),
+                    ));
+                }
+                if callee_hash != &c.raw_text_blake3 || raw_text_blake3 != &c.raw_text_blake3 {
+                    return Err(PccElfError::new(
+                        "E_PCC_REGALLOC_SELECTOR_MISMATCH",
+                        format!(
+                            "callee_placements[{idx}] (`{name}`) hash (`{callee_hash}` / `{raw_text_blake3}`) disagrees with parsed `.nssa` raw_text_blake3 `{}`",
+                            c.raw_text_blake3
+                        ),
+                    ));
+                }
+                if abi_kind != RegallocCalleeAbiKindInput::BuiltinLeaf {
+                    return Err(PccElfError::new(
+                        "E_PCC_REGALLOC_CALLEE_ABI_MISMATCH",
+                        format!(
+                            "builtin callee `{name}` declared abi_kind `{abi_kind:?}` (expected `builtin_leaf`)"
+                        ),
+                    ));
+                }
+                let (kind, rec) = resolve_and_validate_builtin_callee(c).map_err(|e| {
+                    PccElfError::new("E_PCC_REGALLOC_CALLEE_HASH_MISMATCH", e.message)
+                })?;
+                CalleeRegistry::verify_record_integrity(&rec).map_err(|e| {
+                    PccElfError::new("E_PCC_REGALLOC_CALLEE_HASH_MISMATCH", e.message)
+                })?;
+                if kind != BuiltinCalleeKind::Fnv1aHashU8 {
+                    return Err(PccElfError::new(
+                        "E_PCC_REGALLOC_UNSUPPORTED_CALLEE",
+                        format!(
+                            "builtin callee `{name}` ({kind:?}) is not yet supported by X86_64RegAllocLinkedSem"
+                        ),
+                    ));
+                }
+                if rec.raw_text_blake3 != *raw_text_blake3 {
+                    return Err(PccElfError::new(
+                        "E_PCC_REGALLOC_CALLEE_HASH_MISMATCH",
+                        format!(
+                            "builtin callee `{name}` raw_text_blake3 mismatch ({raw_text_blake3} vs {})",
+                            rec.raw_text_blake3
+                        ),
+                    ));
+                }
+                (
+                    rec.arity,
+                    rec.static_stack_bytes,
+                    rec.text_bytes,
+                    VerifiedLinkedCalleeKind::BuiltinFnv1a {
+                        raw_text_blake3: rec.raw_text_blake3,
+                    },
+                )
+            }
+            ExpectedLinkedCallee::StoreWorldV1(sw) => {
+                if name != &sw.canonical_name {
+                    return Err(PccElfError::new(
+                        "E_PCC_REGALLOC_CALLEE_HASH_MISMATCH",
+                        format!(
+                            "callee_placements[{idx}].name `{name}` disagrees with parsed `.nssa` callee `{}`",
+                            sw.canonical_name
+                        ),
+                    ));
+                }
+                // Strict typed selector domain enforcement: `SwImportId` and `RawTextBlake3` are NEVER interchangeable!
+                if selector_kind != RegallocCalleeSelectorKindInput::RawTextBlake3 {
+                    return Err(PccElfError::new(
+                        "E_PCC_REGALLOC_SELECTOR_MISMATCH",
+                        format!(
+                            "callee_placements[{idx}] (`{name}`) has selector_kind `{selector_kind:?}`, but parsed `.nssa` binds by `raw_text_blake3`"
+                        ),
+                    ));
+                }
+                if callee_hash != sw.raw_text_blake3.as_str()
+                    || raw_text_blake3 != sw.raw_text_blake3.as_str()
+                {
+                    return Err(PccElfError::new(
+                        "E_PCC_REGALLOC_SELECTOR_MISMATCH",
+                        format!(
+                            "callee_placements[{idx}] (`{name}`) hash (`{callee_hash}` / `{raw_text_blake3}`) disagrees with parsed `.nssa` raw_text_blake3 `{}`",
+                            sw.raw_text_blake3
+                        ),
+                    ));
+                }
+                if abi_kind != RegallocCalleeAbiKindInput::StackStoreWorld {
+                    return Err(PccElfError::new(
+                        "E_PCC_REGALLOC_CALLEE_ABI_MISMATCH",
+                        format!(
+                            "StoreWorld callee `{name}` declared abi_kind `{abi_kind:?}`, but authenticated StoreWorldCalleeStore certifies `stack_store_world`"
+                        ),
+                    ));
+                }
+                let snapshot = store_snapshot.ok_or_else(|| {
+                    PccElfError::new(
+                        "E_PCC_CALLEE_STORE_PIN_REQUIRED",
+                        format!("StoreWorld callee `{name}` requires authenticated --callee-store"),
+                    )
+                })?;
+                let rec = snapshot
+                    .store()
+                    .find_by_ssa_and_raw_hash(sw.ssa_blake3.as_str(), sw.raw_text_blake3.as_str())
+                    .ok_or_else(|| {
+                        PccElfError::new(
+                            "E_PCC_REGALLOC_CALLEE_HASH_MISMATCH",
+                            format!(
+                                "StoreWorld callee `{name}` missing from authenticated --callee-store"
+                            ),
+                        )
+                    })?;
+                let canon_ids = authenticate_sw_callee_and_transitive_oleans(
+                    rec,
+                    snapshot.store(),
+                    sw_semantics_blake3,
+                    trust,
+                    &mut seen_mods,
+                    &mut admitted_sw_oleans,
+                )?;
+                (
+                    rec.arity,
+                    rec.static_stack_bytes,
+                    rec.text_bytes.clone(),
+                    VerifiedLinkedCalleeKind::StackStoreWorld {
+                        binding: Box::new(AuthenticatedSwCalleeBinding {
+                            canon_ids,
+                            record: rec.clone(),
+                        }),
+                        selector_kind: RegallocCalleeSelectorKindInput::RawTextBlake3,
+                        call_site_hash: sw.raw_text_blake3.as_str().to_string(),
+                    },
+                )
+            }
+            ExpectedLinkedCallee::SwImportV2(imp) => {
+                // Strict typed selector domain enforcement: v2 `SwImportId` MUST NEVER accept `RawTextBlake3`!
+                if selector_kind != RegallocCalleeSelectorKindInput::SwImportId {
+                    return Err(PccElfError::new(
+                        "E_PCC_REGALLOC_SELECTOR_MISMATCH",
+                        format!(
+                            "callee_placements[{idx}] (`{name}`) has selector_kind `{selector_kind:?}`, but parsed `.nssa` binds strictly by `sw_import_id`"
+                        ),
+                    ));
+                }
+                if callee_hash != imp.import_id_hex.as_str() {
+                    return Err(PccElfError::new(
+                        "E_PCC_REGALLOC_SELECTOR_MISMATCH",
+                        format!(
+                            "callee_placements[{idx}] (`{name}`) callee_hash `{callee_hash}` disagrees with parsed `.nssa` SwImportId `{}`",
+                            imp.import_id_hex
+                        ),
+                    ));
+                }
+                if callee_hash == raw_text_blake3 {
+                    return Err(PccElfError::new(
+                        "E_PCC_REGALLOC_SELECTOR_MISMATCH",
+                        format!(
+                            "callee_placements[{idx}] (`{name}`) conflates SwImportId `{callee_hash}` with raw_text_blake3"
+                        ),
+                    ));
+                }
+                if abi_kind != RegallocCalleeAbiKindInput::StackStoreWorld {
+                    return Err(PccElfError::new(
+                        "E_PCC_REGALLOC_CALLEE_ABI_MISMATCH",
+                        format!(
+                            "SwImportId callee `{name}` declared abi_kind `{abi_kind:?}`, but authenticated StoreWorldCalleeStore certifies `stack_store_world`"
+                        ),
+                    ));
+                }
+                let snapshot = store_snapshot.ok_or_else(|| {
+                    PccElfError::new(
+                        "E_PCC_CALLEE_STORE_PIN_REQUIRED",
+                        format!("SwImportId callee `{name}` requires authenticated --callee-store"),
+                    )
+                })?;
+                let import_index = derived_sw_import_index.as_ref().ok_or_else(|| {
+                    PccElfError::new(
+                        "E_PCC_CALLEE_STORE_PIN_REQUIRED",
+                        "missing derived SwImportId index for authenticated store",
+                    )
+                })?;
+                let candidates = import_index
+                    .by_import_id
+                    .get(imp.import_id_hex.as_str())
+                    .ok_or_else(|| {
+                        PccElfError::new(
+                            "E_PCC_REGALLOC_CALLEE_HASH_MISMATCH",
+                            format!(
+                                "SwImportId `{}` (`{name}`) missing from authenticated --callee-store",
+                                imp.import_id_hex
+                            ),
+                        )
+                    })?;
+                let matched: Vec<&StoreWorldCalleeRecord> = candidates
+                    .iter()
+                    .copied()
+                    .filter(|cand| cand.raw_text_blake3.as_str() == raw_text_blake3.as_str())
+                    .collect();
+                if matched.len() != 1 {
+                    return Err(PccElfError::new(
+                        "E_PCC_REGALLOC_CALLEE_HASH_MISMATCH",
+                        format!(
+                            "SwImportId `{}` (`{name}`) expected unique authenticated record matching raw_text_blake3 `{raw_text_blake3}`, found {}",
+                            imp.import_id_hex,
+                            matched.len()
+                        ),
+                    ));
+                }
+                let rec = matched[0];
+                let (re_derived_id, _, _, _) =
+                    derive_sw_import_id_for_record_with_policy(rec, role_policy)?;
+                if re_derived_id.to_hex() != imp.import_id_hex.as_str() {
+                    return Err(PccElfError::new(
+                        "E_PCC_REGALLOC_SELECTOR_MISMATCH",
+                        format!(
+                            "re-derived SwImportId `{re_derived_id}` for `{}` disagrees with `{}`",
+                            rec.canonical_name, imp.import_id_hex
+                        ),
+                    ));
+                }
+                if name != &rec.canonical_name {
+                    return Err(PccElfError::new(
+                        "E_PCC_REGALLOC_CALLEE_HASH_MISMATCH",
+                        format!(
+                            "callee_placements[{idx}].name `{name}` disagrees with authenticated SwImportId record `{}`",
+                            rec.canonical_name
+                        ),
+                    ));
+                }
+                if rec.arity != imp.arity
+                    || rec.entry_pre != imp.entry_pre
+                    || rec.static_stack_bytes != imp.static_stack_bytes
+                    || rec.depth != imp.depth
+                {
+                    return Err(PccElfError::new(
+                        "E_PCC_REGALLOC_CALLEE_HASH_MISMATCH",
+                        format!(
+                            "authenticated SwImportId record `{}` contract/ABI disagrees with parsed ResolvedSwImport",
+                            rec.canonical_name
+                        ),
+                    ));
+                }
+                let canon_ids = authenticate_sw_callee_and_transitive_oleans(
+                    rec,
+                    snapshot.store(),
+                    sw_semantics_blake3,
+                    trust,
+                    &mut seen_mods,
+                    &mut admitted_sw_oleans,
+                )?;
+                (
+                    rec.arity,
+                    rec.static_stack_bytes,
+                    rec.text_bytes.clone(),
+                    VerifiedLinkedCalleeKind::StackStoreWorld {
+                        binding: Box::new(AuthenticatedSwCalleeBinding {
+                            canon_ids,
+                            record: rec.clone(),
+                        }),
+                        selector_kind: RegallocCalleeSelectorKindInput::SwImportId,
+                        call_site_hash: imp.import_id_hex.as_str().to_string(),
+                    },
+                )
+            }
+        };
+
+        if arity != rec_arity || byte_len != rec_bytes.len() {
+            return Err(PccElfError::new(
+                "E_PCC_REGALLOC_CALLEE_HASH_MISMATCH",
+                format!(
+                    "callee_placements[{idx}] (`{name}`) arity/byte_len ({arity}/{byte_len}) disagrees with authenticated store ({rec_arity}/{})",
+                    rec_bytes.len()
+                ),
+            ));
+        }
+        if static_stack_bytes != rec_stack {
+            return Err(PccElfError::new(
+                "E_PCC_REGALLOC_STACK_BOUND_MISMATCH",
+                format!(
+                    "callee_placements[{idx}] (`{name}`) static_stack_bytes ({static_stack_bytes}) disagrees with authenticated store ({rec_stack})"
+                ),
+            ));
+        }
+
+        if target_offset < prev_end {
+            return Err(PccElfError::new(
+                "E_PCC_REGALLOC_CALLEE_BYTES_MISMATCH",
+                format!(
+                    "callee_placements[{idx}] (`{name}`) target_offset ({target_offset}) overlaps prior extent ending at {prev_end}"
+                ),
+            ));
+        }
+        let Some(end_off) = target_offset.checked_add(byte_len) else {
+            return Err(PccElfError::new(
+                "E_PCC_REGALLOC_CALLEE_BYTES_MISMATCH",
+                format!("callee_placements[{idx}] (`{name}`) offset overflow"),
+            ));
+        };
+        if end_off > elf_text_bytes.len() {
+            return Err(PccElfError::new(
+                "E_PCC_REGALLOC_CALLEE_BYTES_MISMATCH",
+                format!(
+                    "callee_placements[{idx}] (`{name}`) extent [{target_offset}..{end_off}) exceeds extracted ELF `.text` length ({})",
+                    elf_text_bytes.len()
+                ),
+            ));
+        }
+
+        // Verify inter-section padding bytes strictly (`0xCC` INT3 or `0x90` NOP only).
+        for (pad_idx, &b) in elf_text_bytes[prev_end..target_offset].iter().enumerate() {
+            if b != 0xCC && b != 0x90 {
+                return Err(PccElfError::new(
+                    "E_PCC_REGALLOC_BYTES_MISMATCH",
+                    format!(
+                        "non-padding byte 0x{b:02x} at offset {} between prior extent ({prev_end}) and callee `{name}` ({target_offset})",
+                        prev_end + pad_idx
+                    ),
+                ));
+            }
+        }
+
+        // Independently verify exact raw placed callee bytes inside loader-view ELF64 `.text`!
+        let placed_slice = &elf_text_bytes[target_offset..end_off];
+        if placed_slice != rec_bytes.as_slice() {
+            return Err(PccElfError::new(
+                "E_PCC_REGALLOC_CALLEE_BYTES_MISMATCH",
+                format!(
+                    "placed bytes for callee `{name}` at [{target_offset}..{end_off}) disagree with authenticated store bytes"
+                ),
+            ));
+        }
+
+        prev_end = end_off;
+        verified_callees.push(VerifiedLinkedRegallocCallee {
+            callee_idx: idx,
+            target_offset,
+            static_stack_bytes: rec_stack,
+            kind: verified_kind,
+        });
+    }
+
+    // Enforce ZERO trailing unchecked bytes beyond caller + padding + all placed callees!
+    if prev_end != elf_text_bytes.len() {
+        return Err(PccElfError::new(
+            "E_PCC_REGALLOC_TRAILING_BYTES",
+            format!(
+                "extracted ELF `.text` ({} B) contains {} trailing unchecked bytes past final placed callee end ({prev_end} B)",
+                elf_text_bytes.len(),
+                elf_text_bytes.len().saturating_sub(prev_end)
+            ),
+        ));
+    }
+
+    let derived_max_child_stack = compute_max_child_call_stack(prog.body(), &verified_callees);
+    let derived_static_stack = expected_caller_stack_bytes.saturating_add(derived_max_child_stack);
+    if max_child_call_stack_bytes != derived_max_child_stack
+        || static_stack_bound_bytes != derived_static_stack
+    {
+        return Err(PccElfError::new(
+            "E_PCC_REGALLOC_STACK_BOUND_MISMATCH",
+            format!(
+                "linked alloc-map stack bounds (max_child={max_child_call_stack_bytes}, total={static_stack_bound_bytes}) disagree with derived (max_child={derived_max_child_stack}, total={derived_static_stack})"
+            ),
+        ));
+    }
+
+    Ok(ValidatedLinkedRegallocPlan::from_validated_parts(
+        arg_count,
+        num_slots,
+        slot_locs,
+        saved_callee_regs,
+        frame_bytes,
+        derived_static_stack,
+        caller_text_len,
+        elf_text_bytes.len(),
+        verified_callees,
+        admitted_sw_oleans,
+    ))
+}
+
+
 
 pub fn parse_regalloc_alloc_map_data_only(raw_json: &str) -> Result<RegallocAllocMapInput, PccElfError> {
     let val = noble_ssa::nssa_call_ir::parse_strict_json_object(raw_json).map_err(|e| {

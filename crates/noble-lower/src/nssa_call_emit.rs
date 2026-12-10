@@ -1073,7 +1073,7 @@ fn smoke_caller(buf.u8 %buf, %n: i64, %seed: i64) -> i64 {
                 );
             }
             let wjson = serde_json::to_string(&art.witness).unwrap();
-            let parsed_w = noble_pcc::pcc_linked::parse_linked_witness_data_only(&wjson)
+            let parsed_w = noble_pcc_legacy::pcc_linked::parse_linked_witness_data_only(&wjson)
                 .expect("noble-pcc data-only witness parse must succeed");
             assert_eq!(parsed_w, art.witness);
         }

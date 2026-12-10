@@ -16,8 +16,8 @@ use serde::{Deserialize, Serialize};
 use noble_ssa::ir::blake3_domain;
 use noble_ssa::nssa_call_ir::{
     BuiltinCalleeKind, CalleeMemoryEffect, CalleeOrigin, CalleeRecord, CalleeRegistry,
-    CodeBodySubrange, EntryExtentPre, IsaRequirement, LinkedCallWitness, ParsedScalarCallFn,
-    ResolvedCallee, ScalarCallStmt, LINKED_CALL_WITNESS_SCHEMA,
+    CodeBodySubrange, EntryExtentPre, IsaRequirement, ParsedScalarCallFn, ResolvedCallee,
+    ScalarCallStmt,
 };
 use noble_ssa::nssa_store_world_ir::validate_code_body_subranges;
 use noble_ssa::pcc_ssa::PccElfError;
@@ -89,7 +89,7 @@ pub const CALL_LINK_LEAN_MODULES: &[&str] = &[
     "X86_64ContractSwapSem",
 ];
 
-const ALLOWED_WITNESS_KEYS: &[&str] = &[
+pub const ALLOWED_WITNESS_KEYS: &[&str] = &[
     "schema",
     "fn_name",
     "caller_len",
@@ -99,7 +99,7 @@ const ALLOWED_WITNESS_KEYS: &[&str] = &[
     "callees",
 ];
 
-const ALLOWED_WITNESS_CALLEE_KEYS: &[&str] = &[
+pub const ALLOWED_WITNESS_CALLEE_KEYS: &[&str] = &[
     "callee_idx",
     "name",
     "ssa_blake3",
@@ -126,72 +126,6 @@ pub struct VerifiedCallSiteInfo {
     pub callee_ssa_blake3: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub callee_contract_blake3: Option<String>,
-}
-
-/// Parse an untrusted `LinkedCallWitness` JSON payload fail-closed.
-/// Rejects any forbidden tactic/Lean fields or unknown keys with `E_PCC_UNTRUSTED_TACTIC_FORBIDDEN`.
-pub fn parse_linked_witness_data_only(raw_json: &str) -> Result<LinkedCallWitness, PccElfError> {
-    let val: serde_json::Value = serde_json::from_str(raw_json).map_err(|e| {
-        PccElfError::new(
-            "E_PCC_INVALID_WITNESS",
-            format!("invalid JSON in linked call witness: {e}"),
-        )
-    })?;
-    let obj = val.as_object().ok_or_else(|| {
-        PccElfError::new(
-            "E_PCC_INVALID_WITNESS",
-            "linked call witness JSON must be an object",
-        )
-    })?;
-    for forbidden in ["lean_proof_tactic", "lean_stub", "lean_source", "proof_script"] {
-        if obj.contains_key(forbidden) {
-            return Err(PccElfError::new(
-                "E_PCC_UNTRUSTED_TACTIC_FORBIDDEN",
-                format!("witness carries forbidden field `{forbidden}`; witness must be strictly data-only"),
-            ));
-        }
-    }
-    let schema = obj.get("schema").and_then(|v| v.as_str());
-    if schema != Some(LINKED_CALL_WITNESS_SCHEMA) {
-        return Err(PccElfError::new(
-            "E_PCC_UNTRUSTED_TACTIC_FORBIDDEN",
-            format!(
-                "unsupported witness schema {schema:?} (expected `{LINKED_CALL_WITNESS_SCHEMA}`)"
-            ),
-        ));
-    }
-    for key in obj.keys() {
-        if !ALLOWED_WITNESS_KEYS.contains(&key.as_str()) {
-            return Err(PccElfError::new(
-                "E_PCC_UNTRUSTED_TACTIC_FORBIDDEN",
-                format!("witness carries forbidden unknown key `{key}`"),
-            ));
-        }
-    }
-    if let Some(arr) = obj.get("callees").and_then(|v| v.as_array()) {
-        for (i, item) in arr.iter().enumerate() {
-            let Some(cobj) = item.as_object() else {
-                return Err(PccElfError::new(
-                    "E_PCC_INVALID_WITNESS",
-                    format!("witness callees[{i}] must be a JSON object"),
-                ));
-            };
-            for key in cobj.keys() {
-                if !ALLOWED_WITNESS_CALLEE_KEYS.contains(&key.as_str()) {
-                    return Err(PccElfError::new(
-                        "E_PCC_UNTRUSTED_TACTIC_FORBIDDEN",
-                        format!("witness callees[{i}] carries forbidden unknown key `{key}`"),
-                    ));
-                }
-            }
-        }
-    }
-    serde_json::from_value(val).map_err(|e| {
-        PccElfError::new(
-            "E_PCC_INVALID_WITNESS",
-            format!("invalid LinkedCallWitness structure: {e}"),
-        )
-    })
 }
 
 // ============================================================================
@@ -226,7 +160,7 @@ impl VerifiedOleanBytes {
     }
 
     /// Authenticate `.olean` bytes against an expected BLAKE3 digest fail-closed.
-    pub(crate) fn from_authenticated_bytes(
+    pub fn from_authenticated_bytes(
         bytes: Vec<u8>,
         expected_blake3: &str,
         err_code: &'static str,
@@ -520,7 +454,7 @@ pub struct CalleeOleanBinding {
     pub binding_blake3: String,
 }
 
-fn combine_callee_memory_effects(
+pub fn combine_callee_memory_effects(
     a: CalleeMemoryEffect,
     b: CalleeMemoryEffect,
 ) -> CalleeMemoryEffect {
@@ -609,6 +543,8 @@ pub fn compute_linked_module_name_for_record(
         semantics_blake3,
     )
 }
+
+
 
 /// Compute a canonical domain-separated BLAKE3 digest of a certified callee's exported contract.
 /// Exhaustively destructures EVERY field (ZERO `..` wildcards).

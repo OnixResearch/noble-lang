@@ -21,7 +21,6 @@ use noble_ssa::nssa_call_ir::{
     IsaRequirement, LinkedCallWitness, ParsedScalarCallFn, ScalarCallProg, ScalarCallStmt,
     TargetIsaProfile,
 };
-#[cfg(test)]
 use noble_ssa::nssa_call_ir::LINKED_CALL_WITNESS_SCHEMA;
 use noble_ssa::nssa_store_world_ir::validate_code_body_subranges;
 use noble_ssa::pcc_ssa::{bytes_to_hex, hash_pcc_text_bytes, PccElfError};
@@ -40,6 +39,74 @@ use noble_pcc::release::custody::{
 use noble_pcc::release::receipt::ReleaseReceipt;
 
 pub use noble_pcc::pcc_linked::*;
+
+/// Parse an untrusted `LinkedCallWitness` JSON payload fail-closed.
+/// Rejects any forbidden tactic/Lean fields or unknown keys with `E_PCC_UNTRUSTED_TACTIC_FORBIDDEN`.
+pub fn parse_linked_witness_data_only(raw_json: &str) -> Result<LinkedCallWitness, PccElfError> {
+    let val: serde_json::Value = serde_json::from_str(raw_json).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_INVALID_WITNESS",
+            format!("invalid JSON in linked call witness: {e}"),
+        )
+    })?;
+    let obj = val.as_object().ok_or_else(|| {
+        PccElfError::new(
+            "E_PCC_INVALID_WITNESS",
+            "linked call witness JSON must be an object",
+        )
+    })?;
+    for forbidden in ["lean_proof_tactic", "lean_stub", "lean_source", "proof_script"] {
+        if obj.contains_key(forbidden) {
+            return Err(PccElfError::new(
+                "E_PCC_UNTRUSTED_TACTIC_FORBIDDEN",
+                format!("witness carries forbidden field `{forbidden}`; witness must be strictly data-only"),
+            ));
+        }
+    }
+    let schema = obj.get("schema").and_then(|v| v.as_str());
+    if schema != Some(LINKED_CALL_WITNESS_SCHEMA) {
+        return Err(PccElfError::new(
+            "E_PCC_UNTRUSTED_TACTIC_FORBIDDEN",
+            format!(
+                "unsupported witness schema {schema:?} (expected `{LINKED_CALL_WITNESS_SCHEMA}`)"
+            ),
+        ));
+    }
+    for key in obj.keys() {
+        if !ALLOWED_WITNESS_KEYS.contains(&key.as_str()) {
+            return Err(PccElfError::new(
+                "E_PCC_UNTRUSTED_TACTIC_FORBIDDEN",
+                format!("witness carries forbidden unknown key `{key}`"),
+            ));
+        }
+    }
+    if let Some(arr) = obj.get("callees").and_then(|v| v.as_array()) {
+        for (i, item) in arr.iter().enumerate() {
+            let Some(cobj) = item.as_object() else {
+                return Err(PccElfError::new(
+                    "E_PCC_INVALID_WITNESS",
+                    format!("witness callees[{i}] must be a JSON object"),
+                ));
+            };
+            for key in cobj.keys() {
+                if !ALLOWED_WITNESS_CALLEE_KEYS.contains(&key.as_str()) {
+                    return Err(PccElfError::new(
+                        "E_PCC_UNTRUSTED_TACTIC_FORBIDDEN",
+                        format!("witness callees[{i}] carries forbidden unknown key `{key}`"),
+                    ));
+                }
+            }
+        }
+    }
+    serde_json::from_value(val).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_INVALID_WITNESS",
+            format!("invalid LinkedCallWitness structure: {e}"),
+        )
+    })
+}
+
+
 pub use crate::pcc_legacy_runner::{parse_and_validate_pure_kernel_axioms, validate_leanchecker_paranoid_output, BaseOleansManifest, LegacyOleanBytes};
 
 const LINKED_OLEAN_BUILD_TIMEOUT_MS: u64 = 300_000;
