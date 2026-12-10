@@ -729,6 +729,11 @@ fn rv_emit_sw_stmt(
             asm.j(&head_lbl);
             asm.label(&done_lbl);
         }
+        StoreWorldStmt::BreakIf { cond_slot } => {
+            return Err(format!(
+                "E_MULTI_ISA_UNSUPPORTED_BREAK_IF: rv64 backend does not support break_if (cond_slot={cond_slot})"
+            ));
+        }
         StoreWorldStmt::Pair(a, b) => {
             rv_emit_sw_stmt(asm, prefix, a, lbl_counter)?;
             rv_emit_sw_stmt(asm, prefix, b, lbl_counter)?;
@@ -1986,6 +1991,11 @@ fn a64_emit_sw_stmt(
             asm.str(a64::X10, a64::SP, (*iter_slot * 8) as u32);
             asm.b(&head_lbl);
             asm.label(&done_lbl);
+        }
+        StoreWorldStmt::BreakIf { cond_slot } => {
+            return Err(format!(
+                "E_MULTI_ISA_UNSUPPORTED_BREAK_IF: aarch64 backend does not support break_if (cond_slot={cond_slot})"
+            ));
         }
         StoreWorldStmt::Pair(a, b) => {
             a64_emit_sw_stmt(asm, prefix, a, lbl_counter)?;

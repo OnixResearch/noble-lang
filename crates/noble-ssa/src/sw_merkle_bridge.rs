@@ -64,6 +64,7 @@ const TAG_STMT_IF_NZ: u8 = 0x09;
 const TAG_STMT_FOR_LOOP: u8 = 0x0A;
 const TAG_STMT_PAIR: u8 = 0x0B;
 const TAG_STMT_CALL_SW: u8 = 0x0C;
+const TAG_STMT_BREAK_IF: u8 = 0x0D;
 
 /// Name-free, target-byte-free canonical callee edge committed into [`StoreWorldMerkleNode`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -515,6 +516,10 @@ fn encode_stmt_merkle_v2(
             push_checked_u32(*count_slot, "for_loop.count_slot", out)?;
             push_checked_u32(*iter_slot, "for_loop.iter_slot", out)?;
             encode_stmt_merkle_v2(body, edges_by_idx, out)?;
+        }
+        StoreWorldStmt::BreakIf { cond_slot } => {
+            out.push(TAG_STMT_BREAK_IF);
+            push_checked_u32(*cond_slot, "break_if.cond_slot", out)?;
         }
         StoreWorldStmt::Pair(lhs, rhs) => {
             out.push(TAG_STMT_PAIR);

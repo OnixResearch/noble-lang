@@ -274,6 +274,7 @@ pub fn sw_stmt_encoded_len(stmt: &StoreWorldStmt) -> usize {
             ..
         } => 22 + sw_stmt_encoded_len(then_body) + sw_stmt_encoded_len(else_body),
         StoreWorldStmt::ForLoop { body, .. } => 59 + sw_stmt_encoded_len(body),
+        StoreWorldStmt::BreakIf { cond_slot: _ } => 17,
         StoreWorldStmt::Pair(a, b) => sw_stmt_encoded_len(a) + sw_stmt_encoded_len(b),
     }
 }
@@ -284,6 +285,7 @@ fn emit_sw_stmt(
     expected_call_hashes: &[String],
     out: &mut Vec<u8>,
     call_sites: &mut Vec<CallSitePatch>,
+    loop_break_patches: &mut Vec<Vec<usize>>,
 ) -> Result<(), CallError> {
     let start_len = out.len();
     match stmt {
@@ -437,10 +439,24 @@ fn emit_sw_stmt(
             emit_load_slot(out, MODRM_RAX, *cond)?;
             out.extend_from_slice(&[0x48, 0x85, 0xc0, 0x0f, 0x84]);
             out.extend_from_slice(&je_disp.to_le_bytes());
-            emit_sw_stmt(then_body, callees, expected_call_hashes, out, call_sites)?;
+            emit_sw_stmt(
+                then_body,
+                callees,
+                expected_call_hashes,
+                out,
+                call_sites,
+                loop_break_patches,
+            )?;
             out.push(0xe9);
             out.extend_from_slice(&jmp_disp.to_le_bytes());
-            emit_sw_stmt(else_body, callees, expected_call_hashes, out, call_sites)?;
+            emit_sw_stmt(
+                else_body,
+                callees,
+                expected_call_hashes,
+                out,
+                call_sites,
+                loop_break_patches,
+            )?;
         }
         StoreWorldStmt::ForLoop {
             count_slot,
@@ -466,16 +482,62 @@ fn emit_sw_stmt(
             emit_load_slot(out, MODRM_RCX, *count_slot)?;
             out.extend_from_slice(&[0x48, 0x39, 0xc8, 0x0f, 0x83]); // cmp rax, rcx; jae
             out.extend_from_slice(&exit_disp.to_le_bytes());
-            emit_sw_stmt(body, callees, expected_call_hashes, out, call_sites)?;
+            loop_break_patches.push(Vec::new());
+            let body_res = emit_sw_stmt(
+                body,
+                callees,
+                expected_call_hashes,
+                out,
+                call_sites,
+                loop_break_patches,
+            );
+            let break_patches = loop_break_patches.pop().unwrap_or_default();
+            body_res?;
             emit_load_slot(out, MODRM_RAX, *iter_slot)?;
             out.extend_from_slice(&[0x48, 0xff, 0xc0]); // inc rax
             emit_store_slot(out, MODRM_RAX, *iter_slot)?;
             out.push(0xe9); // jmp
             out.extend_from_slice(&back_disp.to_le_bytes());
+            let exit_pc = out.len();
+            for disp_off in break_patches {
+                let rel = (exit_pc as i64) - ((disp_off + 4) as i64);
+                let disp32 = i32::try_from(rel).map_err(|_| {
+                    CallError::new(
+                        "E_STORE_WORLD_EMIT",
+                        "break_if target displacement exceeds i32 rel32",
+                    )
+                })?;
+                out[disp_off..disp_off + 4].copy_from_slice(&disp32.to_le_bytes());
+            }
+        }
+        StoreWorldStmt::BreakIf { cond_slot } => {
+            let Some(top) = loop_break_patches.last_mut() else {
+                return Err(CallError::new(
+                    "E_SW_BREAK_OUTSIDE_LOOP",
+                    "break_if emitted outside any enclosing `for` loop",
+                ));
+            };
+            emit_load_slot(out, MODRM_RAX, *cond_slot)?;
+            out.extend_from_slice(&[0x48, 0x85, 0xc0, 0x0f, 0x85, 0, 0, 0, 0]);
+            top.push(out.len() - 4);
         }
         StoreWorldStmt::Pair(a, b) => {
-            emit_sw_stmt(a, callees, expected_call_hashes, out, call_sites)?;
-            emit_sw_stmt(b, callees, expected_call_hashes, out, call_sites)?;
+            emit_sw_stmt(
+                a,
+                callees,
+                expected_call_hashes,
+                out,
+                call_sites,
+                loop_break_patches,
+            )?;
+            emit_sw_stmt(
+                b,
+                callees,
+                expected_call_hashes,
+                out,
+                call_sites,
+                loop_break_patches,
+            )?;
         }
     }
     debug_assert_eq!(out.len() - start_len, sw_stmt_encoded_len(stmt));
@@ -1452,6 +1514,10 @@ fn encode_sw_stmt_for_hash(stmt: &StoreWorldStmt, out: &mut Vec<u8>) -> Result<(
             push_checked_u32_emit(*iter_slot, "iter_slot", out)?;
             encode_sw_stmt_for_hash(body, out)?;
         }
+        StoreWorldStmt::BreakIf { cond_slot } => {
+            out.push(13);
+            push_checked_u32_emit(*cond_slot, "cond_slot", out)?;
+        }
         StoreWorldStmt::Pair(a, b) => {
             out.push(11);
             encode_sw_stmt_for_hash(a, out)?;
@@ -1674,6 +1740,7 @@ struct LinkInputSwParser<'a> {
     slots: BTreeMap<String, usize>,
     defined: BTreeSet<String>,
     nesting_depth: usize,
+    loop_depth: usize,
     next_slot: usize,
     builtin_callees: Vec<ResolvedCallee>,
     sw_link_entries: Vec<LinkResolvedSwEntry<'a>>,
@@ -1700,6 +1767,7 @@ impl<'a> LinkInputSwParser<'a> {
             slots: BTreeMap::new(),
             defined: BTreeSet::new(),
             nesting_depth: 0,
+            loop_depth: 0,
             next_slot: 4,
             builtin_callees: Vec::new(),
             sw_link_entries: Vec::new(),
@@ -2257,6 +2325,23 @@ impl<'a> LinkInputSwParser<'a> {
                 stmts.push(stmt);
                 continue;
             }
+            if line == "break_if" {
+                return Err(CallError::new(
+                    "E_SW_PARSE",
+                    format!("line {line_no}: `break_if` requires a condition operand"),
+                ));
+            }
+            if let Some(arg) = line.strip_prefix("break_if ") {
+                if self.loop_depth == 0 {
+                    return Err(CallError::new(
+                        "E_SW_BREAK_OUTSIDE_LOOP",
+                        format!("line {line_no}: `break_if` is only permitted inside a `for` loop"),
+                    ));
+                }
+                let cond_slot = self.resolve_operand(arg, line_no, &mut stmts)?;
+                stmts.push(StoreWorldStmt::BreakIf { cond_slot });
+                continue;
+            }
             if let Some(rest) = line.strip_prefix("buf.store_be.") {
                 self.parse_buf_store(true, rest, line_no, &mut stmts)?;
                 continue;
@@ -2745,7 +2830,9 @@ impl<'a> LinkInputSwParser<'a> {
             ));
         }
         self.nesting_depth += 1;
+        self.loop_depth += 1;
         let body_res = self.parse_block(false);
+        self.loop_depth -= 1;
         self.nesting_depth -= 1;
         let (body_stmts, _) = body_res?;
         self.defined = pre_defined;
@@ -3031,7 +3118,8 @@ fn sw_max_callee_call_stack_witness(
         | StoreWorldStmt::Load { .. }
         | StoreWorldStmt::LoadBE { .. }
         | StoreWorldStmt::Store { .. }
-        | StoreWorldStmt::StoreBE { .. } => 0,
+        | StoreWorldStmt::StoreBE { .. }
+        | StoreWorldStmt::BreakIf { cond_slot: _ } => 0,
         StoreWorldStmt::Call { callee_idx, .. } | StoreWorldStmt::CallSW { callee_idx, .. } => {
             callees
                 .get(*callee_idx)
@@ -3170,12 +3258,14 @@ fn emit_linked_store_world_artifact(
     debug_assert_eq!(caller_bytes.len(), PROLOGUE_LEN);
 
     let mut call_sites = Vec::new();
+    let mut loop_break_patches = Vec::new();
     emit_sw_stmt(
         body,
         &witness_callees,
         &expected_call_hashes,
         &mut caller_bytes,
         &mut call_sites,
+        &mut loop_break_patches,
     )?;
 
     emit_load_slot(&mut caller_bytes, MODRM_RAX, ret_slot)?;
@@ -3316,26 +3406,32 @@ pub(crate) fn eval_store_world_ssa_with_link_inputs(
         }
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum LinkEvalFlow {
+        Continue,
+        Break,
+    }
+
     fn eval_stmt(
         stmt: &StoreWorldStmt,
         slots: &mut [u64],
         mem: &mut BTreeMap<u64, u8>,
         sw_hash_by_idx: &BTreeMap<usize, String>,
         child_asts: &BTreeMap<String, StoreWorldSsaProgram>,
-    ) -> Result<(), CallError> {
+    ) -> Result<LinkEvalFlow, CallError> {
         match stmt {
-            StoreWorldStmt::Nop => Ok(()),
+            StoreWorldStmt::Nop => Ok(LinkEvalFlow::Continue),
             StoreWorldStmt::SetConst { dst, imm } => {
                 slots[*dst] = *imm;
-                Ok(())
+                Ok(LinkEvalFlow::Continue)
             }
             StoreWorldStmt::Copy { dst, src } => {
                 slots[*dst] = slots[*src];
-                Ok(())
+                Ok(LinkEvalFlow::Continue)
             }
             StoreWorldStmt::BinOp { op, dst, lhs, rhs } => {
                 slots[*dst] = op.eval(slots[*lhs], slots[*rhs]);
-                Ok(())
+                Ok(LinkEvalFlow::Continue)
             }
             StoreWorldStmt::Load {
                 rc: _,
@@ -3346,7 +3442,7 @@ pub(crate) fn eval_store_world_ssa_with_link_inputs(
             } => {
                 let addr = slots[*base].wrapping_add(slots[*idx]);
                 slots[*dst] = read_mem_le(mem, addr, load_width_bytes(*width));
-                Ok(())
+                Ok(LinkEvalFlow::Continue)
             }
             StoreWorldStmt::LoadBE {
                 rc: _,
@@ -3357,7 +3453,7 @@ pub(crate) fn eval_store_world_ssa_with_link_inputs(
             } => {
                 let addr = slots[*base].wrapping_add(slots[*idx]);
                 slots[*dst] = read_mem_be(mem, addr, load_width_bytes(*width));
-                Ok(())
+                Ok(LinkEvalFlow::Continue)
             }
             StoreWorldStmt::Store {
                 rc: _,
@@ -3368,7 +3464,7 @@ pub(crate) fn eval_store_world_ssa_with_link_inputs(
             } => {
                 let addr = slots[*base].wrapping_add(slots[*idx]);
                 write_mem_le(mem, addr, store_width_bytes(*width), slots[*val]);
-                Ok(())
+                Ok(LinkEvalFlow::Continue)
             }
             StoreWorldStmt::StoreBE {
                 rc: _,
@@ -3379,7 +3475,7 @@ pub(crate) fn eval_store_world_ssa_with_link_inputs(
             } => {
                 let addr = slots[*base].wrapping_add(slots[*idx]);
                 write_mem_be(mem, addr, store_width_bytes(*width), slots[*val]);
-                Ok(())
+                Ok(LinkEvalFlow::Continue)
             }
             StoreWorldStmt::Call { callee_idx, .. } => Err(CallError::new(
                 "E_SW_EVAL",
@@ -3402,7 +3498,7 @@ pub(crate) fn eval_store_world_ssa_with_link_inputs(
                     cargs[i] = slots[*slot_idx];
                 }
                 slots[*dst] = eval_store_world_ssa(child, cargs, mem)?;
-                Ok(())
+                Ok(LinkEvalFlow::Continue)
             }
             StoreWorldStmt::IfNz {
                 cond,
@@ -3421,23 +3517,46 @@ pub(crate) fn eval_store_world_ssa_with_link_inputs(
                 body,
             } => {
                 let limit = slots[*count_slot];
+                slots[*iter_slot] = 0;
                 for i in 0..limit {
-                    slots[*iter_slot] = i;
-                    eval_stmt(body, slots, mem, sw_hash_by_idx, child_asts)?;
+                    match eval_stmt(body, slots, mem, sw_hash_by_idx, child_asts)? {
+                        LinkEvalFlow::Continue => {
+                            slots[*iter_slot] = i.wrapping_add(1);
+                        }
+                        LinkEvalFlow::Break => {
+                            break;
+                        }
+                    }
                 }
-                Ok(())
+                Ok(LinkEvalFlow::Continue)
+            }
+            StoreWorldStmt::BreakIf { cond_slot } => {
+                if slots[*cond_slot] != 0 {
+                    Ok(LinkEvalFlow::Break)
+                } else {
+                    Ok(LinkEvalFlow::Continue)
+                }
             }
             StoreWorldStmt::Pair(a, b) => {
-                eval_stmt(a, slots, mem, sw_hash_by_idx, child_asts)?;
-                eval_stmt(b, slots, mem, sw_hash_by_idx, child_asts)
+                match eval_stmt(a, slots, mem, sw_hash_by_idx, child_asts)? {
+                    LinkEvalFlow::Continue => {
+                        eval_stmt(b, slots, mem, sw_hash_by_idx, child_asts)
+                    }
+                    LinkEvalFlow::Break => Ok(LinkEvalFlow::Break),
+                }
             }
         }
     }
 
     let mut slots = vec![0u64; parsed.num_slots];
     slots[0..4].copy_from_slice(&args);
-    eval_stmt(&parsed.body, &mut slots, mem, &sw_hash_by_idx, child_asts)?;
-    Ok(slots[parsed.ret_slot])
+    match eval_stmt(&parsed.body, &mut slots, mem, &sw_hash_by_idx, child_asts)? {
+        LinkEvalFlow::Continue => Ok(slots[parsed.ret_slot]),
+        LinkEvalFlow::Break => Err(CallError::new(
+            "E_SW_BREAK_OUTSIDE_LOOP",
+            "break_if escaped top-level StoreWorld body outside any `for` loop",
+        )),
+    }
 }
 
 #[cfg(test)]

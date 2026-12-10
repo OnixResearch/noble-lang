@@ -1836,7 +1836,8 @@ fn walk_sw_stmt_call_sites_unified(stmt: &StoreWorldStmt, prog: &StoreWorldSsaPr
         | StoreWorldStmt::BinOp { op: _, dst: _, lhs: _, rhs: _ } | StoreWorldStmt::Load { rc: _, width: _, dst: _, base: _, idx: _ }
         | StoreWorldStmt::LoadBE { rc: _, width: _, dst: _, base: _, idx: _ }
         | StoreWorldStmt::Store { rc: _, width: _, base: _, idx: _, val: _ }
-        | StoreWorldStmt::StoreBE { rc: _, width: _, base: _, idx: _, val: _ } => Ok(()),
+        | StoreWorldStmt::StoreBE { rc: _, width: _, base: _, idx: _, val: _ }
+        | StoreWorldStmt::BreakIf { cond_slot: _ } => Ok(()),
         StoreWorldStmt::Call { dst: _, callee_idx, callee_hash, args: _ } => {
             let (entry, name_map) = match mode {
                 SwCallSiteWalkMode::V2 { import_catalog: _, import_id_to_impl_id: _, builtin_name_to_impl_id } => (

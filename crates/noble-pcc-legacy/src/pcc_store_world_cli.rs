@@ -811,7 +811,8 @@ pub fn collect_verified_store_world_ssa_call_sites(
             | StoreWorldStmt::Load { .. }
             | StoreWorldStmt::LoadBE { .. }
             | StoreWorldStmt::Store { .. }
-            | StoreWorldStmt::StoreBE { .. } => Ok(()),
+            | StoreWorldStmt::StoreBE { .. }
+            | StoreWorldStmt::BreakIf { cond_slot: _ } => Ok(()),
             StoreWorldStmt::Call { callee_idx, .. }
             | StoreWorldStmt::CallSW { callee_idx, .. } => {
                 let callee = verified_callees.get(*callee_idx).ok_or_else(|| {

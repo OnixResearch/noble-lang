@@ -3792,6 +3792,10 @@ fn build_store_world_stmt_expr_spec(stmt: &StoreWorldStmt) -> ExpectedExprSpec {
             "X86_64StoreWorldSem.StoreWorldStmt.forLoop",
             vec![nat(*count_slot), nat(*iter_slot), build_store_world_stmt_expr_spec(body)],
         ),
+        StoreWorldStmt::BreakIf { cond_slot } => app(
+            "NobleBoundedBreakSem.SWBreakStmt.breakIf",
+            vec![nat(*cond_slot)],
+        ),
         StoreWorldStmt::Pair(a, b) => app(
             "X86_64StoreWorldSem.StoreWorldStmt.pair",
             vec![build_store_world_stmt_expr_spec(a), build_store_world_stmt_expr_spec(b)],

@@ -300,6 +300,9 @@ fn fmt_stmt(stmt: &StoreWorldStmt, out: &mut String, indent: usize) {
             fmt_stmt(body, out, indent + 2);
             out.push(')');
         }
+        StoreWorldStmt::BreakIf { cond_slot } => {
+            let _ = write!(out, "(.breakIf {cond_slot})");
+        }
         StoreWorldStmt::Pair(a, b) => {
             let _ = writeln!(out, "(.pair");
             let _ = write!(out, "{pad}  ");

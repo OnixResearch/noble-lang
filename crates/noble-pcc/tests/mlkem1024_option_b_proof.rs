@@ -528,6 +528,10 @@ fn store_world_stmt_to_option_b_ast(stmt: &StoreWorldStmt) -> OptionBExprAst {
                 store_world_stmt_to_option_b_ast(body),
             ],
         ),
+        StoreWorldStmt::BreakIf { cond_slot } => OptionBExprAst::app_chain(
+            ast_const("NobleBoundedBreakSem.SWBreakStmt.breakIf"),
+            vec![ast_usize_lit(*cond_slot)],
+        ),
         StoreWorldStmt::Pair(s1, s2) => OptionBExprAst::app_chain(
             ast_const("X86_64StoreWorldSem.StoreWorldStmt.pair"),
             vec![
@@ -920,6 +924,9 @@ fn render_store_world_stmt_lean(stmt: &StoreWorldStmt, out: &mut String) {
             );
             render_store_world_stmt_lean(body, out);
             out.push(')');
+        }
+        StoreWorldStmt::BreakIf { cond_slot } => {
+            out.push_str(&format!("(NobleBoundedBreakSem.SWBreakStmt.breakIf {cond_slot})"));
         }
         StoreWorldStmt::Pair(s1, s2) => {
             out.push_str("(X86_64StoreWorldSem.StoreWorldStmt.pair ");

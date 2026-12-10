@@ -501,6 +501,9 @@ fn eval_sw_stmt_tracked(
             }
             Ok(())
         }
+        StoreWorldStmt::BreakIf { cond_slot } => Err(format!(
+            "E_SYNTH_UNSUPPORTED_BREAK_IF: break_if (cond_slot={cond_slot}) not supported in synth tracked eval"
+        )),
         StoreWorldStmt::Pair(a, b) => {
             eval_sw_stmt_tracked(a, slots, nvme, io, writes)?;
             eval_sw_stmt_tracked(b, slots, nvme, io, writes)
@@ -2623,7 +2626,10 @@ fn bit_or_upper(a: u64, b: u64) -> u64 {
 
 fn collect_written_slots(stmt: &StoreWorldStmt, out: &mut BTreeSet<usize>) {
     match stmt {
-        StoreWorldStmt::Nop | StoreWorldStmt::Store { .. } | StoreWorldStmt::StoreBE { .. } => {}
+        StoreWorldStmt::Nop
+        | StoreWorldStmt::Store { .. }
+        | StoreWorldStmt::StoreBE { .. }
+        | StoreWorldStmt::BreakIf { cond_slot: _ } => {}
         StoreWorldStmt::SetConst { dst, .. }
         | StoreWorldStmt::Copy { dst, .. }
         | StoreWorldStmt::BinOp { dst, .. }
@@ -3302,6 +3308,7 @@ fn eval_abs_stmt(
             *state = inv;
             Ok(())
         }
+        StoreWorldStmt::BreakIf { cond_slot: _ } => Ok(()),
         StoreWorldStmt::Pair(a, b) => {
             eval_abs_stmt(a, state, buf_spans)?;
             eval_abs_stmt(b, state, buf_spans)
@@ -3561,6 +3568,9 @@ fn eval_sw_stmt_generic(
             }
             Ok(())
         }
+        StoreWorldStmt::BreakIf { cond_slot } => Err(format!(
+            "E_SYNTH_UNSUPPORTED_BREAK_IF: break_if (cond_slot={cond_slot}) not supported in generic synth eval"
+        )),
         StoreWorldStmt::Pair(a, b) => {
             eval_sw_stmt_generic(a, slots, mem, writes)?;
             eval_sw_stmt_generic(b, slots, mem, writes)

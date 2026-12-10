@@ -2132,6 +2132,14 @@ impl<'a> CheckContext<'a> {
                 iter_slot,
                 body,
             } => self.check_for_loop(*count_slot, *iter_slot, body, env),
+            StoreWorldStmt::BreakIf { cond_slot } => {
+                if is_pointer_prov(&env.slots[*cond_slot].prov) {
+                    return Err(OsTypeError::ProvenanceViolation(format!(
+                        "break_if condition slot {cond_slot} cannot be a pointer/opaque handle"
+                    )));
+                }
+                Ok(())
+            }
             StoreWorldStmt::Pair(a, b) => {
                 self.check_stmt(a, env)?;
                 self.check_stmt(b, env)

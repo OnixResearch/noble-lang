@@ -281,6 +281,7 @@ fn check_linked_ram_only_effects(stmt: &StoreWorldStmt) -> Result<(), PccElfErro
         }
         StoreWorldStmt::IfNz { cond: _, then_body, else_body } => { check_linked_ram_only_effects(then_body)?; check_linked_ram_only_effects(else_body) }
         StoreWorldStmt::ForLoop { count_slot: _, iter_slot: _, body } => check_linked_ram_only_effects(body),
+        StoreWorldStmt::BreakIf { cond_slot } => bail_ra!("E_PCC_REGALLOC_UNSUPPORTED_OP", "legacy X86_64RegAllocLinkedSem does not support break_if (cond_slot={cond_slot}); use NobleBoundedBreakSem"),
         StoreWorldStmt::Pair(a, b) => { check_linked_ram_only_effects(a)?; check_linked_ram_only_effects(b) }
     }
 }
@@ -357,6 +358,7 @@ fn compute_ra_stmt_len(stmt: &StoreWorldStmt, slot_locs: &[LeanLinkedSlotLoc]) -
             };
             Ok(((((((init_len.saturating_add(ra_load_loc_to_reg_len(None, loc_iter))).saturating_add(ra_load_loc_to_reg_len(None, loc_cnt))).saturating_add(3)).saturating_add(6)).saturating_add(compute_ra_stmt_len(body, slot_locs)?)).saturating_add(inc_len)).saturating_add(5))
         }
+        StoreWorldStmt::BreakIf { cond_slot } => bail_ra!("E_PCC_REGALLOC_UNSUPPORTED_OP", "legacy X86_64RegAllocLinkedSem does not support break_if (cond_slot={cond_slot})"),
         StoreWorldStmt::Pair(a, b) => Ok((compute_ra_stmt_len(a, slot_locs)?).saturating_add(compute_ra_stmt_len(b, slot_locs)?)),
     }
 }
@@ -387,7 +389,8 @@ fn compute_max_child_call_stack(stmt: &StoreWorldStmt, callees: &[VerifiedLinked
         StoreWorldStmt::Nop | StoreWorldStmt::SetConst { dst: _, imm: _ } | StoreWorldStmt::Copy { dst: _, src: _ }
         | StoreWorldStmt::BinOp { op: _, dst: _, lhs: _, rhs: _ } | StoreWorldStmt::Load { rc: _, width: _, dst: _, base: _, idx: _ }
         | StoreWorldStmt::LoadBE { rc: _, width: _, dst: _, base: _, idx: _ } | StoreWorldStmt::Store { rc: _, width: _, base: _, idx: _, val: _ }
-        | StoreWorldStmt::StoreBE { rc: _, width: _, base: _, idx: _, val: _ } => 0,
+        | StoreWorldStmt::StoreBE { rc: _, width: _, base: _, idx: _, val: _ }
+        | StoreWorldStmt::BreakIf { cond_slot: _ } => 0,
     }
 }
 
@@ -490,7 +493,8 @@ fn sw_stmt_has_call(stmt: &StoreWorldStmt) -> bool {
         | StoreWorldStmt::Load { rc: _, width: _, dst: _, base: _, idx: _ }
         | StoreWorldStmt::LoadBE { rc: _, width: _, dst: _, base: _, idx: _ }
         | StoreWorldStmt::Store { rc: _, width: _, base: _, idx: _, val: _ }
-        | StoreWorldStmt::StoreBE { rc: _, width: _, base: _, idx: _, val: _ } => false,
+        | StoreWorldStmt::StoreBE { rc: _, width: _, base: _, idx: _, val: _ }
+        | StoreWorldStmt::BreakIf { cond_slot: _ } => false,
     }
 }
 
@@ -698,6 +702,7 @@ impl SlotAccessAudit {
             StoreWorldStmt::Call { callee_idx: _, callee_hash: _, dst, args } | StoreWorldStmt::CallSW { callee_idx: _, callee_hash: _, dst, args } => { for &a in args { self.note_read(a); } self.note_write(*dst, in_cf); }
             StoreWorldStmt::IfNz { cond, then_body, else_body } => { self.note_read(*cond); self.walk(then_body, true); self.walk(else_body, true); }
             StoreWorldStmt::ForLoop { count_slot, iter_slot, body } => { self.note_read(*count_slot); self.note_read(*iter_slot); self.note_write(*iter_slot, true); self.walk(body, true); }
+            StoreWorldStmt::BreakIf { cond_slot } => { self.note_read(*cond_slot); }
             StoreWorldStmt::Pair(a, b) => { self.walk(a, in_cf); self.walk(b, in_cf); }
         }
     }
@@ -756,6 +761,7 @@ fn lower_stmt_for_validator(stmt: &StoreWorldStmt, resolutions: &[SlotResolution
         StoreWorldStmt::Call { callee_idx: _, callee_hash: _, dst: _, args: _ } | StoreWorldStmt::CallSW { callee_idx: _, callee_hash: _, dst: _, args: _ } => bail_ra!("E_PCC_REGALLOC_NON_LEAF", "leaf X86_64RegAllocSem lowering does not accept call/call_sw (linked callers must use X86_64RegAllocLinkedSem)"),
         StoreWorldStmt::IfNz { cond, then_body, else_body } => Ok(LeanRegAllocStmt::IfNz { cond: require_mat(*cond, "ifNz cond")?, then_body: Box::new(lower_stmt_for_validator(then_body, resolutions)?), else_body: Box::new(lower_stmt_for_validator(else_body, resolutions)?) }),
         StoreWorldStmt::ForLoop { count_slot, iter_slot, body } => Ok(LeanRegAllocStmt::ForLoop { count_slot: require_mat(*count_slot, "forLoop count")?, iter_slot: require_mat(*iter_slot, "forLoop iter")?, body: Box::new(lower_stmt_for_validator(body, resolutions)?) }),
+        StoreWorldStmt::BreakIf { cond_slot } => bail_ra!("E_PCC_REGALLOC_UNSUPPORTED_OP", "leaf X86_64RegAllocSem lowering does not accept break_if (cond_slot={cond_slot})"),
         StoreWorldStmt::Pair(a, b) => Ok(simplify_seq(lower_stmt_for_validator(a, resolutions)?, lower_stmt_for_validator(b, resolutions)?)),
     }
 }

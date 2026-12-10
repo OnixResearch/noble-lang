@@ -478,7 +478,10 @@ fn flatten_pairs<'a>(stmt: &'a StoreWorldStmt, out: &mut Vec<&'a StoreWorldStmt>
 
 fn collect_written_slots(stmt: &StoreWorldStmt, out: &mut BTreeMap<usize, usize>) {
     match stmt {
-        StoreWorldStmt::Nop | StoreWorldStmt::Store { .. } | StoreWorldStmt::StoreBE { .. } => {}
+        StoreWorldStmt::Nop
+        | StoreWorldStmt::Store { .. }
+        | StoreWorldStmt::StoreBE { .. }
+        | StoreWorldStmt::BreakIf { cond_slot: _ } => {}
         StoreWorldStmt::SetConst { dst, .. }
         | StoreWorldStmt::Copy { dst, .. }
         | StoreWorldStmt::BinOp { dst, .. }
@@ -595,6 +598,9 @@ fn collect_scoped_single_def_consts(
                 for &a in args {
                     ctx.seen_read.insert(a);
                 }
+            }
+            StoreWorldStmt::BreakIf { cond_slot } => {
+                ctx.seen_read.insert(*cond_slot);
             }
             StoreWorldStmt::Nop => {}
         }
@@ -1117,6 +1123,7 @@ fn count_slot_reads(stmt: &StoreWorldStmt, reads: &mut BTreeMap<usize, usize>) {
             bump(*count_slot);
             count_slot_reads(body, reads);
         }
+        StoreWorldStmt::BreakIf { cond_slot } => bump(*cond_slot),
         StoreWorldStmt::Pair(a, b) => {
             count_slot_reads(a, reads);
             count_slot_reads(b, reads);
@@ -1260,6 +1267,9 @@ fn find_foldable_addr_indices(
                     ctx.non_mem_idx_uses.insert(a);
                 }
             }
+            StoreWorldStmt::BreakIf { cond_slot } => {
+                ctx.non_mem_idx_uses.insert(*cond_slot);
+            }
             StoreWorldStmt::Nop | StoreWorldStmt::SetConst { .. } => {}
         }
     }
@@ -1331,7 +1341,10 @@ fn collect_known_u32_slots(
         changed: &mut bool,
     ) {
         match stmt {
-            StoreWorldStmt::Nop | StoreWorldStmt::Store { .. } | StoreWorldStmt::StoreBE { .. } => {}
+            StoreWorldStmt::Nop
+        | StoreWorldStmt::Store { .. }
+        | StoreWorldStmt::StoreBE { .. }
+        | StoreWorldStmt::BreakIf { cond_slot: _ } => {}
             StoreWorldStmt::Pair(a, b) => {
                 prune_non_u32_writes(a, consts, known, changed);
                 prune_non_u32_writes(b, consts, known, changed);
@@ -2112,6 +2125,11 @@ impl LiveStats {
         };
 
         match stmt {
+            StoreWorldStmt::BreakIf { cond_slot } => {
+                let p = self.pos;
+                self.pos += 1;
+                touch_use(self, *cond_slot, p);
+            }
             StoreWorldStmt::Nop => {}
             StoreWorldStmt::Pair(a, b) => {
                 self.scan(a, depth, ctx, loop_ord);
@@ -4633,6 +4651,13 @@ impl<'a> SuperoptEmitter<'a> {
                     self.emit_scalar_for_loop(*count_slot, *iter_slot, body)
                 }
             }
+
+            StoreWorldStmt::BreakIf { cond_slot } => Err(CallError::new(
+                "E_SUPEROPT_UNSUPPORTED_BREAK_IF",
+                format!(
+                    "superopt backend does not support break_if (cond_slot={cond_slot}); use store_world_regalloc or store_world_emit"
+                ),
+            )),
         }
     }
 }

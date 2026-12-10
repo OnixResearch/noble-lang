@@ -1007,6 +1007,11 @@ impl SlotAnalysis {
                     }
                 }
             }
+            StoreWorldStmt::BreakIf { cond_slot } => {
+                let p = self.pos;
+                self.pos += 1;
+                self.note_read(*cond_slot, weight, p);
+            }
             StoreWorldStmt::Pair(a, b) => {
                 self.walk(a, loop_depth, in_cf);
                 self.walk(b, loop_depth, in_cf);
@@ -1061,6 +1066,7 @@ fn mark_reads_in_stmt(stmt: &StoreWorldStmt, seen_read: &mut [bool]) {
             mark(*iter_slot);
             mark_reads_in_stmt(body, seen_read);
         }
+        StoreWorldStmt::BreakIf { cond_slot } => mark(*cond_slot),
         StoreWorldStmt::Pair(a, b) => {
             mark_reads_in_stmt(a, seen_read);
             mark_reads_in_stmt(b, seen_read);
@@ -1127,6 +1133,23 @@ fn collect_fused_conds(
                     fused[*dst] = true;
                     collect_fused_conds(then_body, analysis, ret_slot, fused);
                     collect_fused_conds(else_body, analysis, ret_slot, fused);
+                    i += 2;
+                    continue;
+                }
+            } else if let (
+                StoreWorldStmt::BinOp { op, dst, .. },
+                StoreWorldStmt::BreakIf { cond_slot },
+            ) = (seq[i], seq[i + 1])
+            {
+                if is_cmp_op(*op)
+                    && *dst == *cond_slot
+                    && *dst >= 4
+                    && *dst != ret_slot
+                    && *dst < fused.len()
+                    && analysis.writes[*dst] == 1
+                    && analysis.reads[*dst] == 1
+                {
+                    fused[*dst] = true;
                     i += 2;
                     continue;
                 }
@@ -1227,7 +1250,8 @@ fn sw_slot_not_written(slot: usize, stmt: &StoreWorldStmt) -> bool {
             base: _,
             idx: _,
             val: _,
-        } => true,
+        }
+        | StoreWorldStmt::BreakIf { cond_slot: _ } => true,
         StoreWorldStmt::SetConst { dst, imm: _ }
         | StoreWorldStmt::Copy { dst, src: _ }
         | StoreWorldStmt::BinOp {
@@ -1321,6 +1345,7 @@ fn canonical_check_stmt_valid_flow(
     slot_locs: &[SlotLoc],
     stmt: &StoreWorldStmt,
     valid: &BTreeSet<usize>,
+    loop_inv: Option<&BTreeSet<usize>>,
 ) -> Result<BTreeSet<usize>, CallError> {
     let require_valid = |s: usize, set: &BTreeSet<usize>| -> Result<(), CallError> {
         if set.contains(&s) {
@@ -1464,8 +1489,8 @@ fn canonical_check_stmt_valid_flow(
             else_body,
         } => {
             require_valid(*cond, valid)?;
-            let vt = canonical_check_stmt_valid_flow(slot_locs, then_body, valid)?;
-            let ve = canonical_check_stmt_valid_flow(slot_locs, else_body, valid)?;
+            let vt = canonical_check_stmt_valid_flow(slot_locs, then_body, valid, loop_inv)?;
+            let ve = canonical_check_stmt_valid_flow(slot_locs, else_body, valid, loop_inv)?;
             Ok(vt.intersection(&ve).copied().collect())
         }
         StoreWorldStmt::ForLoop {
@@ -1488,12 +1513,12 @@ fn canonical_check_stmt_valid_flow(
             }
             let mut valid0 = canonical_evict_same_loc(slot_locs, *iter_slot, valid);
             valid0.insert(*iter_slot);
-            let loop_inv = if body.call_count() > 0 {
+            let inner_loop_inv = if body.call_count() > 0 {
                 canonical_filter_call_preserved(slot_locs, &valid0)
             } else {
                 valid0
             };
-            if !loop_inv.contains(count_slot) || !loop_inv.contains(iter_slot) {
+            if !inner_loop_inv.contains(count_slot) || !inner_loop_inv.contains(iter_slot) {
                 return Err(CallError::new(
                     "E_REGALLOC_CANONICAL_FLOW",
                     format!(
@@ -1501,18 +1526,35 @@ fn canonical_check_stmt_valid_flow(
                     ),
                 ));
             }
-            let valid_body_out = canonical_check_stmt_valid_flow(slot_locs, body, &loop_inv)?;
-            if !loop_inv.is_subset(&valid_body_out) {
+            let valid_body_out =
+                canonical_check_stmt_valid_flow(slot_locs, body, &inner_loop_inv, Some(&inner_loop_inv))?;
+            if !inner_loop_inv.is_subset(&valid_body_out) {
                 return Err(CallError::new(
                     "E_REGALLOC_CANONICAL_FLOW",
                     "CanonicalLinkedPcc forLoop body evicted a slot required by loopInv",
                 ));
             }
-            Ok(loop_inv)
+            Ok(inner_loop_inv)
+        }
+        StoreWorldStmt::BreakIf { cond_slot } => {
+            let Some(inv) = loop_inv else {
+                return Err(CallError::new(
+                    "E_SW_BREAK_OUTSIDE_LOOP",
+                    "CanonicalLinkedPcc break_if outside any enclosing `for` loop",
+                ));
+            };
+            require_valid(*cond_slot, valid)?;
+            if !inv.is_subset(valid) {
+                return Err(CallError::new(
+                    "E_REGALLOC_CANONICAL_FLOW",
+                    "CanonicalLinkedPcc break_if jumps to loop exit after evicting a slot required by loopInv",
+                ));
+            }
+            Ok(valid.clone())
         }
         StoreWorldStmt::Pair(a, b) => {
-            let v1 = canonical_check_stmt_valid_flow(slot_locs, a, valid)?;
-            canonical_check_stmt_valid_flow(slot_locs, b, &v1)
+            let v1 = canonical_check_stmt_valid_flow(slot_locs, a, valid, loop_inv)?;
+            canonical_check_stmt_valid_flow(slot_locs, b, &v1, loop_inv)
         }
     }
 }
@@ -1536,7 +1578,7 @@ fn verify_canonical_valid_flow(
             }
         }
     }
-    let valid_end = canonical_check_stmt_valid_flow(slot_locs, prog.body, &valid0)?;
+    let valid_end = canonical_check_stmt_valid_flow(slot_locs, prog.body, &valid0, None)?;
     if !valid_end.contains(&prog.ret_slot) {
         return Err(CallError::new(
             "E_REGALLOC_CANONICAL_FLOW",
@@ -1573,7 +1615,8 @@ fn check_supported_linked_effects(stmt: &StoreWorldStmt) -> Result<(), CallError
             callee_idx: _,
             callee_hash: _,
             args: _,
-        } => Ok(()),
+        }
+        | StoreWorldStmt::BreakIf { cond_slot: _ } => Ok(()),
         StoreWorldStmt::Load {
             rc,
             width: _,
@@ -1637,7 +1680,11 @@ struct CallLivenessReport {
     per_call_live_across: BTreeMap<usize, BTreeSet<usize>>,
 }
 
-fn live_before_stmt_only(stmt: &StoreWorldStmt, live_after: &BTreeSet<usize>) -> BTreeSet<usize> {
+fn live_before_stmt_only(
+    stmt: &StoreWorldStmt,
+    live_after: &BTreeSet<usize>,
+    loop_exit_live: Option<&BTreeSet<usize>>,
+) -> BTreeSet<usize> {
     match stmt {
         StoreWorldStmt::Nop => live_after.clone(),
         StoreWorldStmt::SetConst { dst, imm: _ } => {
@@ -1727,8 +1774,8 @@ fn live_before_stmt_only(stmt: &StoreWorldStmt, live_after: &BTreeSet<usize>) ->
             then_body,
             else_body,
         } => {
-            let mut out = live_before_stmt_only(then_body, live_after);
-            out.extend(live_before_stmt_only(else_body, live_after));
+            let mut out = live_before_stmt_only(then_body, live_after, loop_exit_live);
+            out.extend(live_before_stmt_only(else_body, live_after, loop_exit_live));
             out.insert(*cond);
             out
         }
@@ -1741,7 +1788,7 @@ fn live_before_stmt_only(stmt: &StoreWorldStmt, live_after: &BTreeSet<usize>) ->
             loop_head.insert(*count_slot);
             loop_head.insert(*iter_slot);
             loop {
-                let body_in = live_before_stmt_only(body, &loop_head);
+                let body_in = live_before_stmt_only(body, &loop_head, Some(live_after));
                 let mut next = loop_head.clone();
                 next.extend(body_in);
                 if next == loop_head {
@@ -1754,9 +1801,17 @@ fn live_before_stmt_only(stmt: &StoreWorldStmt, live_after: &BTreeSet<usize>) ->
             loop_head.insert(*count_slot);
             loop_head
         }
+        StoreWorldStmt::BreakIf { cond_slot } => {
+            let mut out = live_after.clone();
+            if let Some(exit_live) = loop_exit_live {
+                out.extend(exit_live.iter().copied());
+            }
+            out.insert(*cond_slot);
+            out
+        }
         StoreWorldStmt::Pair(a, b) => {
-            let mid = live_before_stmt_only(b, live_after);
-            live_before_stmt_only(a, &mid)
+            let mid = live_before_stmt_only(b, live_after, loop_exit_live);
+            live_before_stmt_only(a, &mid, loop_exit_live)
         }
     }
 }
@@ -1765,6 +1820,7 @@ fn collect_call_liveness(
     stmt: &StoreWorldStmt,
     base_ord: usize,
     live_after: &BTreeSet<usize>,
+    loop_exit_live: Option<&BTreeSet<usize>>,
     per_call: &mut BTreeMap<usize, BTreeSet<usize>>,
     loop_call_preserved: &mut BTreeSet<usize>,
 ) -> BTreeSet<usize> {
@@ -1799,6 +1855,7 @@ fn collect_call_liveness(
                 then_body,
                 base_ord,
                 live_after,
+                loop_exit_live,
                 per_call,
                 loop_call_preserved,
             );
@@ -1806,6 +1863,7 @@ fn collect_call_liveness(
                 else_body,
                 base_ord + then_calls,
                 live_after,
+                loop_exit_live,
                 per_call,
                 loop_call_preserved,
             ));
@@ -1821,7 +1879,7 @@ fn collect_call_liveness(
             loop_head.insert(*count_slot);
             loop_head.insert(*iter_slot);
             loop {
-                let body_in = live_before_stmt_only(body, &loop_head);
+                let body_in = live_before_stmt_only(body, &loop_head, Some(live_after));
                 let mut next = loop_head.clone();
                 next.extend(body_in);
                 if next == loop_head {
@@ -1838,6 +1896,7 @@ fn collect_call_liveness(
                 body,
                 base_ord,
                 &loop_head,
+                Some(live_after),
                 per_call,
                 loop_call_preserved,
             );
@@ -1851,12 +1910,13 @@ fn collect_call_liveness(
                 b,
                 base_ord + a_calls,
                 live_after,
+                loop_exit_live,
                 per_call,
                 loop_call_preserved,
             );
-            collect_call_liveness(a, base_ord, &mid, per_call, loop_call_preserved)
+            collect_call_liveness(a, base_ord, &mid, loop_exit_live, per_call, loop_call_preserved)
         }
-        other => live_before_stmt_only(other, live_after),
+        other => live_before_stmt_only(other, live_after, loop_exit_live),
     }
 }
 
@@ -1873,6 +1933,7 @@ fn compute_call_liveness_for_mode(
         stmt,
         0,
         &exit_live,
+        None,
         &mut per_call_live_across,
         &mut loop_call_preserved,
     );
@@ -2817,6 +2878,7 @@ struct RegallocEmitter<'a> {
     locs: &'a [SlotLoc],
     out: Vec<u8>,
     linked: Option<LinkedEmitState<'a>>,
+    loop_break_patches: Vec<Vec<usize>>,
 }
 
 impl<'a> RegallocEmitter<'a> {
@@ -2825,6 +2887,7 @@ impl<'a> RegallocEmitter<'a> {
             locs,
             out: Vec::with_capacity(512),
             linked: None,
+            loop_break_patches: Vec::new(),
         }
     }
 
@@ -2842,6 +2905,7 @@ impl<'a> RegallocEmitter<'a> {
                 next_call_ord: 0,
                 pending_calls: Vec::new(),
             }),
+            loop_break_patches: Vec::new(),
         }
     }
 
@@ -2958,6 +3022,9 @@ impl<'a> RegallocEmitter<'a> {
             }
             StoreWorldStmt::BinOp { dst, .. } => {
                 matches!(self.locs.get(*dst), Some(SlotLoc::Dead))
+            }
+            StoreWorldStmt::BreakIf { cond_slot } => {
+                matches!(self.locs.get(*cond_slot), Some(SlotLoc::Const(0)))
             }
             StoreWorldStmt::Pair(a, b) => {
                 self.is_effectively_nop(a) && self.is_effectively_nop(b)
@@ -3203,6 +3270,28 @@ impl<'a> RegallocEmitter<'a> {
                                 else_body,
                             )?;
                         }
+                        i += 2;
+                        continue;
+                    }
+                } else if let (
+                    StoreWorldStmt::BinOp { op, dst, lhs, rhs },
+                    StoreWorldStmt::BreakIf { cond_slot },
+                ) = (seq[i], seq[i + 1])
+                {
+                    if is_cmp_op(*op)
+                        && *dst == *cond_slot
+                        && self.loc(*dst)? == SlotLoc::FusedCond
+                    {
+                        self.emit_cmp_slots(*lhs, *rhs)?;
+                        let Some(top) = self.loop_break_patches.last_mut() else {
+                            return Err(CallError::new(
+                                "E_SW_BREAK_OUTSIDE_LOOP",
+                                "break_if emitted outside any enclosing `for` loop",
+                            ));
+                        };
+                        self.out
+                            .extend_from_slice(&[0x0f, cmp_jcc_op2(*op, true), 0, 0, 0, 0]);
+                        top.push(self.out.len() - 4);
                         i += 2;
                         continue;
                     }
@@ -3511,7 +3600,10 @@ impl<'a> RegallocEmitter<'a> {
                 self.out.extend_from_slice(&[0x0f, 0x83, 0, 0, 0, 0]);
                 let exit_disp_off = self.out.len() - 4;
 
-                self.emit_stmt(body)?;
+                self.loop_break_patches.push(Vec::new());
+                let body_res = self.emit_stmt(body);
+                let break_patches = self.loop_break_patches.pop().unwrap_or_default();
+                body_res?;
 
                 match iter_loc {
                     SlotLoc::Reg(ir) => emit_inc_r(&mut self.out, ir),
@@ -3528,7 +3620,58 @@ impl<'a> RegallocEmitter<'a> {
                 patch_rel32(&mut self.out, back_disp_off, loop_head)?;
 
                 let exit_pc = self.out.len();
-                patch_rel32(&mut self.out, exit_disp_off, exit_pc)
+                patch_rel32(&mut self.out, exit_disp_off, exit_pc)?;
+                for disp_off in break_patches {
+                    patch_rel32(&mut self.out, disp_off, exit_pc)?;
+                }
+                Ok(())
+            }
+
+            StoreWorldStmt::BreakIf { cond_slot } => {
+                let loc_c = self.loc(*cond_slot)?;
+                match loc_c {
+                    SlotLoc::Const(0) => Ok(()),
+                    SlotLoc::Const(_) => {
+                        let Some(top) = self.loop_break_patches.last_mut() else {
+                            return Err(CallError::new(
+                                "E_SW_BREAK_OUTSIDE_LOOP",
+                                "break_if emitted outside any enclosing `for` loop",
+                            ));
+                        };
+                        self.out.extend_from_slice(&[0xe9, 0, 0, 0, 0]);
+                        top.push(self.out.len() - 4);
+                        Ok(())
+                    }
+                    SlotLoc::Reg(cr) => {
+                        let Some(top) = self.loop_break_patches.last_mut() else {
+                            return Err(CallError::new(
+                                "E_SW_BREAK_OUTSIDE_LOOP",
+                                "break_if emitted outside any enclosing `for` loop",
+                            ));
+                        };
+                        emit_test_rr(&mut self.out, cr);
+                        self.out.extend_from_slice(&[0x0f, 0x85, 0, 0, 0, 0]);
+                        top.push(self.out.len() - 4);
+                        Ok(())
+                    }
+                    SlotLoc::Stack(off) => {
+                        let Some(top) = self.loop_break_patches.last_mut() else {
+                            return Err(CallError::new(
+                                "E_SW_BREAK_OUTSIDE_LOOP",
+                                "break_if emitted outside any enclosing `for` loop",
+                            ));
+                        };
+                        emit_load_stack(&mut self.out, Gpr::Rax, off)?;
+                        emit_test_rr(&mut self.out, Gpr::Rax);
+                        self.out.extend_from_slice(&[0x0f, 0x85, 0, 0, 0, 0]);
+                        top.push(self.out.len() - 4);
+                        Ok(())
+                    }
+                    SlotLoc::Dead | SlotLoc::FusedCond => Err(CallError::new(
+                        "E_REGALLOC_DEAD_READ",
+                        format!("break_if cond_slot {cond_slot} has non-materialized {loc_c:?}"),
+                    )),
+                }
             }
         }
     }
@@ -3855,7 +3998,10 @@ impl<'a> RegallocEmitter<'a> {
                 emit_alu_rr(&mut self.out, 0x39, Gpr::Rax, Gpr::Rcx);
                 self.out.extend_from_slice(&[0x0f, 0x83, 0, 0, 0, 0]);
                 let exit_disp_off = self.out.len() - 4;
-                self.emit_canonical_linked_stmt(body)?;
+                self.loop_break_patches.push(Vec::new());
+                let body_res = self.emit_canonical_linked_stmt(body);
+                let break_patches = self.loop_break_patches.pop().unwrap_or_default();
+                body_res?;
                 match iter_loc {
                     SlotLoc::Reg(ir) => emit_inc_r(&mut self.out, ir),
                     SlotLoc::Stack(off) => {
@@ -3869,7 +4015,39 @@ impl<'a> RegallocEmitter<'a> {
                 let back_disp_off = self.out.len() - 4;
                 patch_rel32(&mut self.out, back_disp_off, loop_head)?;
                 let exit_pc = self.out.len();
-                patch_rel32(&mut self.out, exit_disp_off, exit_pc)
+                patch_rel32(&mut self.out, exit_disp_off, exit_pc)?;
+                for disp_off in break_patches {
+                    patch_rel32(&mut self.out, disp_off, exit_pc)?;
+                }
+                Ok(())
+            }
+            StoreWorldStmt::BreakIf { cond_slot } => {
+                let loc_c = self.loc(*cond_slot)?;
+                match loc_c {
+                    SlotLoc::Reg(cr) => emit_test_rr(&mut self.out, cr),
+                    SlotLoc::Stack(_) | SlotLoc::Const(_) => {
+                        emit_load_loc_canonical(&mut self.out, Gpr::Rax, loc_c)?;
+                        emit_test_rr(&mut self.out, Gpr::Rax);
+                    }
+                    SlotLoc::Dead | SlotLoc::FusedCond => {
+                        return Err(CallError::new(
+                            "E_REGALLOC_CANONICAL_SLOT_LOC",
+                            format!(
+                                "CanonicalLinkedPcc break_if cond {cond_slot} has non-canonical {loc_c:?}"
+                            ),
+                        ));
+                    }
+                }
+                let Some(top) = self.loop_break_patches.last_mut() else {
+                    return Err(CallError::new(
+                        "E_SW_BREAK_OUTSIDE_LOOP",
+                        "CanonicalLinkedPcc break_if emitted outside any enclosing `for` loop",
+                    ));
+                };
+                // `jnz exit_pc` (`0f 85 rel32`)
+                self.out.extend_from_slice(&[0x0f, 0x85, 0, 0, 0, 0]);
+                top.push(self.out.len() - 4);
+                Ok(())
             }
         }
     }
@@ -4152,7 +4330,8 @@ fn max_child_call_stack_checked(
             base: _,
             idx: _,
             val: _,
-        } => Ok(0),
+        }
+        | StoreWorldStmt::BreakIf { cond_slot: _ } => Ok(0),
         StoreWorldStmt::Call {
             dst: _,
             callee_idx,
@@ -4949,6 +5128,10 @@ fn encode_sw_stmt_for_regalloc_hash(
             push_checked_u32_regalloc(*iter_slot, "iter_slot", out)?;
             encode_sw_stmt_for_regalloc_hash(body, out)?;
         }
+        StoreWorldStmt::BreakIf { cond_slot } => {
+            out.push(13);
+            push_checked_u32_regalloc(*cond_slot, "cond_slot", out)?;
+        }
         StoreWorldStmt::Pair(a, b) => {
             out.push(11);
             encode_sw_stmt_for_regalloc_hash(a, out)?;
@@ -5166,6 +5349,7 @@ struct RegallocLinkTableParser<'a> {
     slots: BTreeMap<String, usize>,
     defined: BTreeSet<String>,
     nesting_depth: usize,
+    loop_depth: usize,
     next_slot: usize,
     builtin_callees: Vec<ResolvedCallee>,
     sw_link_entries: Vec<RegallocSwLinkEntry<'a>>,
@@ -5192,6 +5376,7 @@ impl<'a> RegallocLinkTableParser<'a> {
             slots: BTreeMap::new(),
             defined: BTreeSet::new(),
             nesting_depth: 0,
+            loop_depth: 0,
             next_slot: 4,
             builtin_callees: Vec::new(),
             sw_link_entries: Vec::new(),
@@ -5744,6 +5929,23 @@ impl<'a> RegallocLinkTableParser<'a> {
                 stmts.push(stmt);
                 continue;
             }
+            if line == "break_if" {
+                return Err(CallError::new(
+                    "E_SW_PARSE",
+                    format!("line {line_no}: `break_if` requires a condition operand"),
+                ));
+            }
+            if let Some(arg) = line.strip_prefix("break_if ") {
+                if self.loop_depth == 0 {
+                    return Err(CallError::new(
+                        "E_SW_BREAK_OUTSIDE_LOOP",
+                        format!("line {line_no}: `break_if` is only permitted inside a `for` loop"),
+                    ));
+                }
+                let cond_slot = self.resolve_operand(arg, line_no, &mut stmts)?;
+                stmts.push(StoreWorldStmt::BreakIf { cond_slot });
+                continue;
+            }
             if let Some(rest) = line.strip_prefix("buf.store_be.") {
                 self.parse_buf_store(true, rest, line_no, &mut stmts)?;
                 continue;
@@ -6230,7 +6432,9 @@ impl<'a> RegallocLinkTableParser<'a> {
             ));
         }
         self.nesting_depth += 1;
+        self.loop_depth += 1;
         let body_res = self.parse_block(false);
+        self.loop_depth -= 1;
         self.nesting_depth -= 1;
         let (body_stmts, _) = body_res?;
         self.defined = pre_defined;

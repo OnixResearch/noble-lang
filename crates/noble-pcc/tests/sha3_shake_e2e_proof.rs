@@ -696,6 +696,10 @@ fn store_world_stmt_to_optb_ast(stmt: &StoreWorldStmt) -> OptionBExprAst {
                 store_world_stmt_to_optb_ast(body),
             ],
         ),
+        StoreWorldStmt::BreakIf { cond_slot } => app(
+            c("NobleBoundedBreakSem.SWBreakStmt.breakIf"),
+            vec![nat_usize(*cond_slot)],
+        ),
         StoreWorldStmt::Pair(s1, s2) => app(
             c("X86_64StoreWorldSem.StoreWorldStmt.pair"),
             vec![
@@ -824,6 +828,9 @@ fn render_store_world_stmt_lean(stmt: &StoreWorldStmt, out: &mut String) {
             ));
             render_store_world_stmt_lean(body, out);
             out.push(')');
+        }
+        StoreWorldStmt::BreakIf { cond_slot } => {
+            out.push_str(&format!("(NobleBoundedBreakSem.SWBreakStmt.breakIf {cond_slot})"));
         }
         StoreWorldStmt::Pair(s1, s2) => {
             out.push_str("(X86_64StoreWorldSem.StoreWorldStmt.pair ");

@@ -202,6 +202,10 @@ pub enum StoreWorldStmt {
         iter_slot: usize,
         body: Box<StoreWorldStmt>,
     },
+    /// Bounded early exit from the innermost enclosing `ForLoop` when `cond_slot != 0`.
+    BreakIf {
+        cond_slot: usize,
+    },
     Pair(Box<StoreWorldStmt>, Box<StoreWorldStmt>),
 }
 
@@ -218,7 +222,8 @@ impl StoreWorldStmt {
             | Self::Store { .. }
             | Self::StoreBE { .. }
             | Self::Call { .. }
-            | Self::CallSW { .. } => 1,
+            | Self::CallSW { .. }
+            | Self::BreakIf { cond_slot: _ } => 1,
             Self::IfNz {
                 then_body,
                 else_body,
@@ -247,7 +252,8 @@ impl StoreWorldStmt {
             | Self::Load { .. }
             | Self::LoadBE { .. }
             | Self::Store { .. }
-            | Self::StoreBE { .. } => 0,
+            | Self::StoreBE { .. }
+            | Self::BreakIf { cond_slot: _ } => 0,
         }
     }
 
@@ -267,7 +273,8 @@ impl StoreWorldStmt {
             | Self::Load { .. }
             | Self::LoadBE { .. }
             | Self::Store { .. }
-            | Self::StoreBE { .. } => 0,
+            | Self::StoreBE { .. }
+            | Self::BreakIf { cond_slot: _ } => 0,
             Self::Call { callee_idx, .. } => callees
                 .iter()
                 .find(|c| c.callee_idx == *callee_idx)
@@ -2411,6 +2418,7 @@ fn validate_sw_stmt_def_init_and_depth(
     sw_imports: &[ResolvedSwImport],
     defined: &mut BTreeSet<usize>,
     nesting_depth: usize,
+    loop_depth: usize,
 ) -> Result<(), CallError> {
     let check_read = |slot: usize, defined: &BTreeSet<usize>| -> Result<(), CallError> {
         if slot >= num_slots {
@@ -2609,6 +2617,7 @@ fn validate_sw_stmt_def_init_and_depth(
                 sw_imports,
                 &mut then_def,
                 nesting_depth.saturating_add(1),
+                loop_depth,
             )?;
             let mut else_def = defined.clone();
             validate_sw_stmt_def_init_and_depth(
@@ -2619,6 +2628,7 @@ fn validate_sw_stmt_def_init_and_depth(
                 sw_imports,
                 &mut else_def,
                 nesting_depth.saturating_add(1),
+                loop_depth,
             )?;
             *defined = then_def.intersection(&else_def).copied().collect();
             Ok(())
@@ -2654,9 +2664,19 @@ fn validate_sw_stmt_def_init_and_depth(
                 sw_imports,
                 &mut body_def,
                 nesting_depth.saturating_add(1),
+                loop_depth.saturating_add(1),
             )?;
             *defined = pre_def;
             Ok(())
+        }
+        StoreWorldStmt::BreakIf { cond_slot } => {
+            if loop_depth == 0 {
+                return Err(CallError::new(
+                    "E_SW_BREAK_OUTSIDE_LOOP",
+                    "break_if is only permitted inside a `for` loop",
+                ));
+            }
+            check_read(*cond_slot, defined)
         }
         StoreWorldStmt::Pair(a, b) => {
             validate_sw_stmt_def_init_and_depth(
@@ -2667,6 +2687,7 @@ fn validate_sw_stmt_def_init_and_depth(
                 sw_imports,
                 defined,
                 nesting_depth,
+                loop_depth,
             )?;
             validate_sw_stmt_def_init_and_depth(
                 b,
@@ -2676,6 +2697,7 @@ fn validate_sw_stmt_def_init_and_depth(
                 sw_imports,
                 defined,
                 nesting_depth,
+                loop_depth,
             )
         }
     }
@@ -2846,6 +2868,7 @@ impl TryFrom<RawStoreWorldSsaProgram> for StoreWorldSsaProgram {
             &sw_callees,
             &sw_imports,
             &mut defined,
+            0,
             0,
         )?;
         if !defined.contains(&ret_slot) {
@@ -3156,6 +3179,10 @@ fn encode_sw_stmt_canonical(stmt: &StoreWorldStmt, out: &mut Vec<u8>) -> Result<
             push_checked_u32(*iter_slot, "iter_slot", out)?;
             encode_sw_stmt_canonical(body, out)?;
         }
+        StoreWorldStmt::BreakIf { cond_slot } => {
+            out.push(13);
+            push_checked_u32(*cond_slot, "cond_slot", out)?;
+        }
         StoreWorldStmt::Pair(a, b) => {
             out.push(11);
             encode_sw_stmt_canonical(a, out)?;
@@ -3465,6 +3492,10 @@ fn encode_sw_stmt_portable(
             push_checked_u32(*count_slot, "count_slot", out)?;
             push_checked_u32(*iter_slot, "iter_slot", out)?;
             encode_sw_stmt_portable(body, callees, sw_callees, sw_imports, out)?;
+        }
+        StoreWorldStmt::BreakIf { cond_slot } => {
+            out.push(13);
+            push_checked_u32(*cond_slot, "cond_slot", out)?;
         }
         StoreWorldStmt::Pair(a, b) => {
             out.push(11);
@@ -3780,6 +3811,7 @@ struct SwParser<'a> {
     slots: BTreeMap<String, usize>,
     defined: BTreeSet<String>,
     nesting_depth: usize,
+    loop_depth: usize,
     next_slot: usize,
     callees: Vec<ResolvedCallee>,
     sw_callees: Vec<ResolvedStoreWorldCallee>,
@@ -3813,6 +3845,7 @@ impl<'a> SwParser<'a> {
             slots: BTreeMap::new(),
             defined: BTreeSet::new(),
             nesting_depth: 0,
+            loop_depth: 0,
             next_slot: 4, // slots 0..3 reserved for System V args (rdi, rsi, rdx, rcx)
             callees: Vec::new(),
             sw_callees: Vec::new(),
@@ -4401,6 +4434,24 @@ impl<'a> SwParser<'a> {
                 continue;
             }
 
+            if line == "break_if" {
+                return Err(CallError::new(
+                    "E_SW_PARSE",
+                    format!("line {line_no}: `break_if` requires a condition operand"),
+                ));
+            }
+            if let Some(arg) = line.strip_prefix("break_if ") {
+                if self.loop_depth == 0 {
+                    return Err(CallError::new(
+                        "E_SW_BREAK_OUTSIDE_LOOP",
+                        format!("line {line_no}: `break_if` is only permitted inside a `for` loop"),
+                    ));
+                }
+                let cond_slot = self.resolve_operand(arg, line_no, &mut stmts)?;
+                stmts.push(StoreWorldStmt::BreakIf { cond_slot });
+                continue;
+            }
+
             if let Some(rest) = line.strip_prefix("buf.store_be.") {
                 self.parse_buf_store(true, rest, line_no, &mut stmts)?;
                 continue;
@@ -4949,7 +5000,9 @@ impl<'a> SwParser<'a> {
             ));
         }
         self.nesting_depth = self.nesting_depth.saturating_add(1);
+        self.loop_depth = self.loop_depth.saturating_add(1);
         let body_res = self.parse_block(BlockMode::ClosedOnly);
+        self.loop_depth = self.loop_depth.saturating_sub(1);
         self.nesting_depth = self.nesting_depth.saturating_sub(1);
         let (body_stmts, _, close) = body_res?;
         debug_assert_eq!(close, BlockClose::Brace);
@@ -5147,6 +5200,12 @@ fn eval_builtin_callee(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LoopFlow {
+    Continue,
+    Break,
+}
+
 fn eval_sw_stmt(
     stmt: &StoreWorldStmt,
     callees: &[ResolvedCallee],
@@ -5155,20 +5214,20 @@ fn eval_sw_stmt(
     slots: &mut [u64],
     mem: &mut BTreeMap<u64, u8>,
     call_depth: usize,
-) -> Result<(), CallError> {
+) -> Result<LoopFlow, CallError> {
     match stmt {
-        StoreWorldStmt::Nop => Ok(()),
+        StoreWorldStmt::Nop => Ok(LoopFlow::Continue),
         StoreWorldStmt::SetConst { dst, imm } => {
             slots[*dst] = *imm;
-            Ok(())
+            Ok(LoopFlow::Continue)
         }
         StoreWorldStmt::Copy { dst, src } => {
             slots[*dst] = slots[*src];
-            Ok(())
+            Ok(LoopFlow::Continue)
         }
         StoreWorldStmt::BinOp { op, dst, lhs, rhs } => {
             slots[*dst] = op.eval(slots[*lhs], slots[*rhs]);
-            Ok(())
+            Ok(LoopFlow::Continue)
         }
         StoreWorldStmt::Load {
             width,
@@ -5179,7 +5238,7 @@ fn eval_sw_stmt(
         } => {
             let addr = slots[*base].wrapping_add(slots[*idx]);
             slots[*dst] = mem_read_le(mem, addr, *width);
-            Ok(())
+            Ok(LoopFlow::Continue)
         }
         StoreWorldStmt::LoadBE {
             width,
@@ -5190,7 +5249,7 @@ fn eval_sw_stmt(
         } => {
             let addr = slots[*base].wrapping_add(slots[*idx]);
             slots[*dst] = mem_read_be(mem, addr, *width);
-            Ok(())
+            Ok(LoopFlow::Continue)
         }
         StoreWorldStmt::Store {
             width,
@@ -5201,7 +5260,7 @@ fn eval_sw_stmt(
         } => {
             let addr = slots[*base].wrapping_add(slots[*idx]);
             mem_write_le(mem, addr, *width, slots[*val]);
-            Ok(())
+            Ok(LoopFlow::Continue)
         }
         StoreWorldStmt::StoreBE {
             width,
@@ -5212,7 +5271,7 @@ fn eval_sw_stmt(
         } => {
             let addr = slots[*base].wrapping_add(slots[*idx]);
             mem_write_be(mem, addr, *width, slots[*val]);
-            Ok(())
+            Ok(LoopFlow::Continue)
         }
         StoreWorldStmt::Call {
             dst,
@@ -5231,7 +5290,7 @@ fn eval_sw_stmt(
                 })?;
             let arg_vals: Vec<u64> = args.iter().map(|&s| slots[s]).collect();
             slots[*dst] = eval_builtin_callee(callee, &arg_vals, mem)?;
-            Ok(())
+            Ok(LoopFlow::Continue)
         }
         StoreWorldStmt::CallSW {
             dst,
@@ -5300,7 +5359,7 @@ fn eval_sw_stmt(
                 Some(store),
                 call_depth.saturating_add(1),
             )?;
-            Ok(())
+            Ok(LoopFlow::Continue)
         }
         StoreWorldStmt::IfNz {
             cond,
@@ -5343,14 +5402,31 @@ fn eval_sw_stmt(
             }
             slots[*iter_slot] = 0;
             for i in 0..cnt {
-                eval_sw_stmt(body, callees, sw_callees, sw_store, slots, mem, call_depth)?;
-                slots[*iter_slot] = i.wrapping_add(1);
+                match eval_sw_stmt(body, callees, sw_callees, sw_store, slots, mem, call_depth)? {
+                    LoopFlow::Continue => {
+                        slots[*iter_slot] = i.wrapping_add(1);
+                    }
+                    LoopFlow::Break => {
+                        break;
+                    }
+                }
             }
-            Ok(())
+            Ok(LoopFlow::Continue)
+        }
+        StoreWorldStmt::BreakIf { cond_slot } => {
+            if slots[*cond_slot] != 0 {
+                Ok(LoopFlow::Break)
+            } else {
+                Ok(LoopFlow::Continue)
+            }
         }
         StoreWorldStmt::Pair(a, b) => {
-            eval_sw_stmt(a, callees, sw_callees, sw_store, slots, mem, call_depth)?;
-            eval_sw_stmt(b, callees, sw_callees, sw_store, slots, mem, call_depth)
+            match eval_sw_stmt(a, callees, sw_callees, sw_store, slots, mem, call_depth)? {
+                LoopFlow::Continue => {
+                    eval_sw_stmt(b, callees, sw_callees, sw_store, slots, mem, call_depth)
+                }
+                LoopFlow::Break => Ok(LoopFlow::Break),
+            }
         }
     }
 }
@@ -5373,7 +5449,7 @@ fn eval_store_world_ssa_depth(
     }
     let mut slots = vec![0u64; prog.num_slots];
     slots[0..4].copy_from_slice(&args);
-    eval_sw_stmt(
+    let flow = eval_sw_stmt(
         &prog.body,
         &prog.callees,
         &prog.sw_callees,
@@ -5382,7 +5458,13 @@ fn eval_store_world_ssa_depth(
         mem,
         call_depth,
     )?;
-    Ok(slots[prog.ret_slot])
+    match flow {
+        LoopFlow::Continue => Ok(slots[prog.ret_slot]),
+        LoopFlow::Break => Err(CallError::new(
+            "E_SW_BREAK_OUTSIDE_LOOP",
+            "break_if escaped top-level StoreWorld body outside any `for` loop",
+        )),
+    }
 }
 
 /// Pure Rust reference evaluator resolving any `call_sw` child AST strictly from the single
@@ -6555,5 +6637,194 @@ fn bad_double(%a: i64) -> i64 {
         let err_double_else = parse_store_world_ssa(bad_double_else, &reg)
             .expect_err("duplicate `} else {` must be rejected fail-closed");
         assert_eq!(err_double_else.code, "E_SW_PARSE");
+    }
+
+    #[test]
+    fn break_if_parsing_eval_nested_loops_and_fail_closed_controls() {
+        let reg = CalleeRegistry::with_builtin_proved_kernels();
+        let mut mem = BTreeMap::new();
+
+        // 1. Early exit skips post-break tail and remaining iterations, preserving iter value:
+        let src_a = r#"
+fn find_first(%bound: i64, %target: i64) -> i64 {
+  let mut %acc = const 0
+  let mut %stopped_at = const 999
+  for %i in 0..%bound {
+    %hit = i64.eq %i, %target
+    if %hit {
+      %stopped_at = copy %i
+      break_if %hit
+    }
+    %acc = i64.add %acc, 1
+  }
+  %res = i64.mul %stopped_at, 1000
+  %out = i64.add %res, %acc
+  ret %out
+}
+"#;
+        let prog_a = parse_store_world_ssa(src_a, &reg).expect("parse break_if loop");
+        // target=3 < bound=20 -> breaks at i=3 before incrementing %acc, so acc=3, stopped_at=3 -> 3003
+        assert_eq!(eval_store_world_ssa(&prog_a, [20, 3, 0, 0], &mut mem).unwrap(), 3003);
+        // target=0 < bound=20 -> breaks on first iteration, acc=0, stopped_at=0 -> 0
+        assert_eq!(eval_store_world_ssa(&prog_a, [20, 0, 0, 0], &mut mem).unwrap(), 0);
+        // target=50 >= bound=10 -> never breaks, acc=10, stopped_at=999 -> 999010
+        assert_eq!(eval_store_world_ssa(&prog_a, [10, 50, 0, 0], &mut mem).unwrap(), 999_010);
+
+        // 2. Alpha-invariance under fn/var renaming and comments:
+        let src_b = r#"
+// renamed copy
+fn renamed_find(%n: i64, %k: i64) -> i64 {
+  let mut %s = const 0
+  let mut %at = const 999
+  for %j in 0..%n {
+    %eq = i64.eq %j, %k
+    if %eq {
+      %at = copy %j
+      break_if %eq
+    }
+    %s = i64.add %s, 1
+  }
+  %hi = i64.mul %at, 1000
+  %ans = i64.add %hi, %s
+  ret %ans
+}
+"#;
+        let prog_b = parse_store_world_ssa(src_b, &reg).expect("parse renamed break_if");
+        assert_eq!(prog_a.ssa_blake3(), prog_b.ssa_blake3());
+        assert_eq!(
+            compute_portable_store_world_prog_blake3(&prog_a).unwrap(),
+            compute_portable_store_world_prog_blake3(&prog_b).unwrap()
+        );
+
+        // 3. Nested loops: inner break_if exits ONLY the innermost loop!
+        let nested_src = r#"
+fn nested_break(%outer_n: i64, %inner_n: i64, %stop: i64) -> i64 {
+  let mut %total = const 0
+  for %o in 0..%outer_n {
+    for %i in 0..%inner_n {
+      %done = i64.eq %i, %stop
+      break_if %done
+      %total = i64.add %total, 1
+    }
+    %total = i64.add %total, 100
+  }
+  ret %total
+}
+"#;
+        let nested_prog = parse_store_world_ssa(nested_src, &reg).expect("parse nested break_if");
+        // outer=3, inner=10, stop=2 -> each outer iter runs inner twice (+2) then +100 => 3 * 102 = 306
+        assert_eq!(eval_store_world_ssa(&nested_prog, [3, 10, 2, 0], &mut mem).unwrap(), 306);
+
+        // 4. Fail-closed: break_if outside any `for` loop (top-level and inside top-level `if`)
+        let outside_top = r#"
+fn bad_top(%c: i64) -> i64 {
+  break_if %c
+  ret %c
+}
+"#;
+        assert_eq!(
+            parse_store_world_ssa(outside_top, &reg)
+                .expect_err("top-level break_if MUST fail closed")
+                .code,
+            "E_SW_BREAK_OUTSIDE_LOOP"
+        );
+        let outside_if = r#"
+fn bad_if(%c: i64) -> i64 {
+  if %c {
+    break_if %c
+  }
+  ret %c
+}
+"#;
+        assert_eq!(
+            parse_store_world_ssa(outside_if, &reg)
+                .expect_err("break_if in top-level if MUST fail closed")
+                .code,
+            "E_SW_BREAK_OUTSIDE_LOOP"
+        );
+
+        // 5. Fail-closed deserialization (`TryFrom<RawStoreWorldSsaProgram>`): forged BreakIf outside loop!
+        let forged_body = StoreWorldStmt::BreakIf { cond_slot: 0 };
+        let forged_hash = compute_store_world_ssa_blake3(
+            1,
+            4,
+            32,
+            0,
+            &forged_body,
+            &StoreWorldEntryPre::default(),
+            &[],
+            &[],
+        )
+        .unwrap();
+        let forged_json = serde_json::json!({
+            "fn_name": "forged_break",
+            "arity": 1,
+            "num_slots": 4,
+            "frame_bytes": 32,
+            "body": forged_body,
+            "ret_slot": 0,
+            "entry_pre": StoreWorldEntryPre::default(),
+            "callees": [],
+            "sw_callees": [],
+            "sw_imports": [],
+            "ssa_blake3": forged_hash
+        });
+        let forged_err = serde_json::from_value::<StoreWorldSsaProgram>(forged_json)
+            .expect_err("deserialized top-level BreakIf MUST fail closed");
+        assert!(forged_err.to_string().contains("E_SW_BREAK_OUTSIDE_LOOP"));
+
+        // 6. Definite assignment (`CheckedDefInit`):
+        // (a) Uninitialized condition operand rejected:
+        let uninit_cond = r#"
+fn bad_cond(%n: i64) -> i64 {
+  for %i in 0..%n {
+    break_if %never_defined
+  }
+  ret %n
+}
+"#;
+        assert_eq!(
+            parse_store_world_ssa(uninit_cond, &reg)
+                .expect_err("uninit break_if cond MUST fail closed")
+                .code,
+            "E_SW_UNINIT_VAR"
+        );
+        // (b) Post-break assignment inside `for` loop is NOT definite after loop:
+        let post_loop_uninit = r#"
+fn bad_post_loop(%n: i64, %c: i64) -> i64 {
+  for %i in 0..%n {
+    break_if %c
+    %post = const 7
+  }
+  ret %post
+}
+"#;
+        assert_eq!(
+            parse_store_world_ssa(post_loop_uninit, &reg)
+                .expect_err("post-break assignment inside loop MUST NOT be definite after loop")
+                .code,
+            "E_SW_UNINIT_VAR"
+        );
+        // (c) `break_if` in `then` branch does NOT make missing assignment definite at `if` join:
+        let if_branch_uninit = r#"
+fn bad_if_break(%n: i64, %flag: i64, %c: i64) -> i64 {
+  let mut %out = const 0
+  for %i in 0..%n {
+    if %flag {
+      break_if %c
+    } else {
+      %x = const 5
+    }
+    %out = copy %x
+  }
+  ret %out
+}
+"#;
+        assert_eq!(
+            parse_store_world_ssa(if_branch_uninit, &reg)
+                .expect_err("break_if in then-branch MUST NOT make else-only var definite")
+                .code,
+            "E_SW_UNINIT_VAR"
+        );
     }
 }

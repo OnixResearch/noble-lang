@@ -223,6 +223,9 @@ fn fmt_lean_sw_stmt(stmt: &StoreWorldStmt, out: &mut String, indent: usize) {
             fmt_lean_sw_stmt(body, out, indent.saturating_add(2));
             out.push(')');
         }
+        StoreWorldStmt::BreakIf { cond_slot } => {
+            out.push_str(&format!(".breakIf {cond_slot}"));
+        }
         StoreWorldStmt::Pair(a, b) => {
             out.push_str(&format!(".pair\n{pad}("));
             fmt_lean_sw_stmt(a, out, indent.saturating_add(2));
