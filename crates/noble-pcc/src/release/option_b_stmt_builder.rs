@@ -305,6 +305,10 @@ pub fn store_world_stmt_to_optb_ast(stmt: &StoreWorldStmt) -> OptionBExprAst {
             c("X86_64StoreWorldSem.StoreWorldStmt.pair"),
             vec![store_world_stmt_to_optb_ast(s1), store_world_stmt_to_optb_ast(s2)],
         ),
+        StoreWorldStmt::BreakIf { cond_slot } => app(
+            c("NobleBoundedBreakSem.SWBreakStmt.breakIf"),
+            vec![nat_usize(*cond_slot)],
+        ),
     }
 }
 
