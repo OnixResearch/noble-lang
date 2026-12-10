@@ -792,8 +792,8 @@ try {
   assert.ok(npkgPath && fs.existsSync(npkgPath), "buildLibNobleCrypto must emit libnoble_crypto.npkg by default");
   assert.equal(blake3Hex(npkgBytes), npkgBlake3);
   assert.equal(manifest.kernel_count, 9);
-  assert.equal(manifest.text_len_bytes, 13864, "Wave 15 9-kernel PF_X text must equal 13,864 B");
-  assert.equal(manifest.max_stack_bound_bytes, 256, "Wave 15 max stack bound must equal 256 B");
+  assert.equal(manifest.text_len_bytes, 8502, "Wave 17 9-kernel PF_X text must equal 8,502 B");
+  assert.equal(manifest.max_stack_bound_bytes, 80, "Wave 17 max stack bound must equal 80 B");
   assert.equal(manifest.unverified_rx_bytes, 0);
   assert.equal(manifest.inter_symbol_padding_bytes, 0);
   assert.equal(manifest.trailing_padding_bytes, 0);
@@ -809,6 +809,30 @@ try {
   const chachaSym = manifest.symbols.find((s) => s.name === "noble_chacha20_block");
   assert.equal(chachaSym.size_bytes, 534, "noble_chacha20_block size must equal 534 B");
   assert.equal(chachaSym.stack_bound_bytes, 72, "noble_chacha20_block stack bound must equal proved 72 B");
+  const polySym = manifest.symbols.find((s) => s.name === "noble_poly1305_mac");
+  assert.equal(polySym.size_bytes, 454, "noble_poly1305_mac size must equal 454 B");
+  assert.equal(polySym.stack_bound_bytes, 72, "noble_poly1305_mac stack bound must equal proved 72 B");
+  assert.equal(
+    polySym.artifact_blake3,
+    "5b6bd963acf8d62625898b476470d399ccfa0fc48e4d9dd7081526e9917203e9",
+    "noble_poly1305_mac artifact BLAKE3 must match proved poly1305FastChunks",
+  );
+  const kemNttSym = manifest.symbols.find((s) => s.name === "noble_mlkem1024_ntt");
+  assert.equal(kemNttSym.size_bytes, 1846, "noble_mlkem1024_ntt size must equal 1,846 B");
+  assert.equal(kemNttSym.stack_bound_bytes, 8, "noble_mlkem1024_ntt stack bound must equal proved 8 B");
+  assert.equal(
+    kemNttSym.artifact_blake3,
+    "bb5acc27bef7f3c66466011a556898eb845b4fa56cf3ff33fae7f74c27387871",
+    "noble_mlkem1024_ntt artifact BLAKE3 must match proved mlkem1024NttAvx2Chunks",
+  );
+  const dsaNttSym = manifest.symbols.find((s) => s.name === "noble_mldsa87_ntt");
+  assert.equal(dsaNttSym.size_bytes, 2021, "noble_mldsa87_ntt size must equal 2,021 B");
+  assert.equal(dsaNttSym.stack_bound_bytes, 8, "noble_mldsa87_ntt stack bound must equal proved 8 B");
+  assert.equal(
+    dsaNttSym.artifact_blake3,
+    "249dea12136df8736c033d91b2def745e2bd2e6b2362e10fe0914a2221414cda",
+    "noble_mldsa87_ntt artifact BLAKE3 must match proved mlDsa87NttAvx2Chunks",
+  );
   const sha3Sym = manifest.symbols.find((s) => s.name === "noble_sha3_sponge_absorb_pad");
   assert.equal(sha3Sym.size_bytes, 246, "noble_sha3_sponge_absorb_pad size must equal 246 B");
   assert.equal(sha3Sym.stack_bound_bytes, 8, "noble_sha3_sponge_absorb_pad stack bound must equal proved 8 B");

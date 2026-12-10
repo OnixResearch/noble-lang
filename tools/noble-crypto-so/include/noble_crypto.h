@@ -17,8 +17,10 @@
  * Required ISA:      Aggregate library ISA is x86_64+avx2+bmi1+avx512f+avx512vl:
  *                      - noble_chacha20_block         : x86_64+avx2+avx512f+avx512vl
  *                      - noble_keccak_f1600           : x86_64+avx2+bmi1
+ *                      - noble_mlkem1024_ntt          : x86_64+avx2
+ *                      - noble_mldsa87_ntt            : x86_64+avx2
  *                      - noble_sha3_sponge_absorb_pad : x86_64+avx2
- *                      - all other 6 symbols          : baseline x86_64
+ *                      - all other 4 symbols          : baseline x86_64
  * ELF64 Security:    ET_DYN, zero DT_NEEDED, zero PT_INTERP, zero PT_TLS,
  *                    zero STT_GNU_IFUNC, non-executable PT_GNU_STACK, W^X clean,
  *                    PT_DYNAMIC mapped-byte equal, valid .text section header,
@@ -55,17 +57,17 @@ extern "C" {
 #define NOBLE_RESTRICT restrict
 #endif
 
-/* Exact Lean-proved static stack bounds (bytes, Wave 15 fast regalloc + SIMD kernels). */
+/* Exact Lean-proved static stack bounds (bytes, Wave 17 radix-2^64 + AVX2 NTT + SIMD kernels). */
 #define NOBLE_RFC8439_CT_VERIFY_STACK_BOUND_BYTES      16u
 #define NOBLE_CHACHA20_STACK_BOUND_BYTES               72u
-#define NOBLE_POLY1305_STACK_BOUND_BYTES               256u
-#define NOBLE_MLKEM1024_NTT_STACK_BOUND_BYTES          176u
-#define NOBLE_MLDSA87_NTT_STACK_BOUND_BYTES            176u
+#define NOBLE_POLY1305_STACK_BOUND_BYTES               72u
+#define NOBLE_MLKEM1024_NTT_STACK_BOUND_BYTES          8u
+#define NOBLE_MLDSA87_NTT_STACK_BOUND_BYTES            8u
 #define NOBLE_KECCAK_F1600_STACK_BOUND_BYTES           56u
 #define NOBLE_MLKEM1024_FO_STACK_BOUND_BYTES           80u
 #define NOBLE_MLDSA87_VERIFY_GATE_STACK_BOUND_BYTES    80u
 #define NOBLE_SHA3_SPONGE_ABSORB_PAD_STACK_BOUND_BYTES 8u
-#define NOBLE_CRYPTO_MAX_STACK_BOUND_BYTES             256u
+#define NOBLE_CRYPTO_MAX_STACK_BOUND_BYTES             80u
 
 /* Required caller-allocated buffer sizes (bytes) & operation codes per kernel. */
 #define NOBLE_RFC8439_CT_VERIFY_TAGS_BYTES           64u
@@ -184,7 +186,7 @@ int64_t noble_chacha20_block(
  *     2 (NOBLE_POLY1305_OP_VERIFY): returns 0 on match, -33 on mismatch.
  *     other                       : returns -44 (-1 if len > 1024).
  *   ISA        : x86_64
- *   Stack bound: NOBLE_POLY1305_STACK_BOUND_BYTES (256 B).
+ *   Stack bound: NOBLE_POLY1305_STACK_BOUND_BYTES (72 B).
  */
 int64_t noble_poly1305_mac(
     uint8_t * NOBLE_RESTRICT ctx,
@@ -212,8 +214,8 @@ int64_t noble_poly1305_mac(
  *     12 (NOBLE_MLKEM1024_OP_INTT_CACHED)         : cached-zeta inverse NTT using pre-init ctx (ctx read-only), returns 0.
  *     13 (NOBLE_MLKEM1024_OP_MULTIPLY_NTTS_CACHED): cached-zeta BaseCaseMultiply using pre-init ctx (ctx read-only), returns 0.
  *     other                                       : returns -44 with zero memory mutation.
- *   ISA        : x86_64
- *   Stack bound: NOBLE_MLKEM1024_NTT_STACK_BOUND_BYTES (176 B).
+ *   ISA        : x86_64+avx2
+ *   Stack bound: NOBLE_MLKEM1024_NTT_STACK_BOUND_BYTES (8 B).
  */
 int64_t noble_mlkem1024_ntt(
     uint8_t * NOBLE_RESTRICT ctx,
@@ -241,8 +243,8 @@ int64_t noble_mlkem1024_ntt(
  *     12 (NOBLE_MLDSA87_OP_INTT_CACHED)        : cached-zeta inverse NTT using pre-init ctx (ctx read-only), returns 0.
  *     13 (NOBLE_MLDSA87_OP_MULTIPLY_NTT_CACHED): cached-zeta pointwise MultiplyNTT (ctx read-only), returns 0.
  *     other                                    : returns -44 with zero memory mutation.
- *   ISA        : x86_64
- *   Stack bound: NOBLE_MLDSA87_NTT_STACK_BOUND_BYTES (176 B).
+ *   ISA        : x86_64+avx2
+ *   Stack bound: NOBLE_MLDSA87_NTT_STACK_BOUND_BYTES (8 B).
  */
 int64_t noble_mldsa87_ntt(
     uint8_t * NOBLE_RESTRICT ctx,

@@ -5,19 +5,32 @@
 
 ## Exported Symbols (`include/noble_crypto.h`)
 
-All 9 x86-64 System V AMD64 kernels (**13,864 B** total executable bytes — down `-67.3%` from Wave 14's `42,354 B`; max stack **256 B** — down `-89.6%` from `2,456 B`; **0** unverified RX bytes, **0** inter-symbol padding, **0** trailing padding) are extracted verbatim from Noble's triple-kernel-verified Lean 4.35 proofs (`verification/gpu-lower/proofs/`), with exact static stack bounds parsed directly from each proof:
+All 9 x86-64 System V AMD64 kernels (**8,502 B** total executable bytes — down `-38.7%` from Wave 15's `13,864 B` and `-79.9%` from Wave 14's `42,354 B`; max stack **80 B** — down `-68.8%` from Wave 15's `256 B` and `-96.7%` from Wave 14's `2,456 B`; **0** unverified RX bytes, **0** inter-symbol padding, **0** trailing padding) are extracted verbatim from Noble's triple-kernel-verified Lean 4.35 proofs (`verification/gpu-lower/proofs/`), with exact static stack bounds parsed directly from each proof:
 
 | Exported Symbol | Standard | ISA Required | Size (B) | Proved Stack (B) | Lean 4.35 Proof Source |
 |---|---|---|---:|---:|---|
 | `noble_rfc8439_ct_verify` | RFC 8439 CT 128-bit tag verify & wipe | `x86_64` | 167 | 16 | `NobleCryptoRegAllocByteProof.lean` (`aeadCtVerifyRegAllocChunks`) |
 | `noble_chacha20_block` | RFC 8439 §2.3.2 / §2.4.2 128-bit SIMD ChaCha20 | `x86_64+avx2+avx512f+avx512vl` | 534 | 72 | `NobleChaCha20SimdByteProof.lean` (`chacha20SimdChunks`) |
-| `noble_poly1305_mac` | RFC 8439 §2.5 RegAlloc Poly1305 MAC & CT verify | `x86_64` | 3,198 | 256 | `NobleCryptoRegAllocByteProof.lean` (`poly1305RegAllocChunks`) |
-| `noble_mlkem1024_ntt` | NIST FIPS 203 ML-KEM-1024 RegAlloc + Cached-Zeta (`op=10..13`) NTT/INTT/Mul | `x86_64` | 3,182 | 176 | `NobleNttFastRegAllocByteProof.lean` (`mlkem1024NttFastChunks`) |
-| `noble_mldsa87_ntt` | NIST FIPS 204 ML-DSA-87 RegAlloc + Cached-Zeta (`op=10..13`) NTT/INTT/Mul | `x86_64` | 3,303 | 176 | `NobleNttFastRegAllocByteProof.lean` (`mlDsa87NttFastChunks`) |
+| `noble_poly1305_mac` | RFC 8439 §2.5 Radix-$2^{64}$ (`mul`/`add`/`adc`) Poly1305 MAC & CT verify | `x86_64` | 454 | 72 | `NoblePoly1305FastByteProof.lean` (`poly1305FastChunks`) |
+| `noble_mlkem1024_ntt` | NIST FIPS 203 ML-KEM-1024 16×i16 AVX2 Seiler-Montgomery NTT/INTT/Mul (`op=1..5,10..13`) | `x86_64+avx2` | 1,846 | 8 | `NobleNttAvx2SimdByteProof.lean` (`mlkem1024NttAvx2Chunks`) |
+| `noble_mldsa87_ntt` | NIST FIPS 204 ML-DSA-87 8×i32 AVX2 Montgomery NTT/INTT/Mul (`op=1..5,10..13`) | `x86_64+avx2` | 2,021 | 8 | `NobleNttAvx2SimdByteProof.lean` (`mlDsa87NttAvx2Chunks`) |
 | `noble_keccak_f1600` | NIST FIPS 202 Fused `rol`+BMI1 `andn` Keccak-f[1600] / SHA3 / SHAKE256 | `x86_64+avx2+bmi1` | 2,232 | 56 | `NobleSha3KeccakFastByteProof.lean` (`keccakF1600FastChunks`) |
 | `noble_mlkem1024_fo_select_verify` | NIST FIPS 203 Alg. 18 RegAlloc CT FO implicit-reject select | `x86_64` | 399 | 80 | `NobleCryptoRegAllocByteProof.lean` (`mlkemCtSelectRegAllocChunks`) |
 | `noble_mldsa87_verify_gate` | NIST FIPS 204 Alg. 8 RegAlloc CT norm/hint/c_tilde gate | `x86_64` | 603 | 80 | `NobleCryptoRegAllocByteProof.lean` (`mlDsa87VerifyGateRegAllocChunks`) |
 | `noble_sha3_sponge_absorb_pad` | NIST FIPS 202 AVX2 SHA3-256 / SHAKE256 sponge rate-absorb XOR & `pad10*1` | `x86_64+avx2` | 246 | 8 | `NobleSha3KeccakFastByteProof.lean` (`sha3AbsorbPadFastChunks`) |
+
+## Live AMD Zen 5 Interleaved Performance Receipts (`tools/noble-compiler-lab-bench`)
+
+Measured on pinned CPU 2 (`aspen3`, 40 interleaved samples, 5 warmups, 72/72 bit-for-bit equivalence checks, `0` mismatches, `0` unverified RX bytes) against `clang 21.1.8 -O3 -march=native`:
+
+| Kernel | Wave 15 Baseline | Wave 17 Upgraded | `clang 21.1.8 -O3 -march=native` | Speedup vs Wave 15 / vs Clang `-O3 native` |
+|---|---:|---:|---:|---|
+| `noble_poly1305_mac` (1,024 B) | `1,741.89 ns` | **`224.09 ns`** (`4,358 MiB/s`) | `657.80 ns` | **`7.77x` / `2.94x` faster** |
+| `noble_mlkem1024_ntt` (`op=11` cached) | `2,426.00 ns` | **`92.09 ns`** (`5,302 MiB/s`) | `763.51 ns` | **`26.34x` / `8.29x` faster** |
+| `noble_mldsa87_ntt` (`op=11` cached) | `4,275.46 ns` | **`237.04 ns`** (`4,120 MiB/s`) | `876.71 ns` | **`18.04x` / `3.70x` faster** |
+| `noble_keccak_f1600` (200 B) | `228.97 ns` | **`238.79 ns`** | `486.74 ns` | **`2.04x` faster than Clang** |
+| `noble_sha3_sponge_absorb_pad` (136 B) | `5.25 ns` | **`5.52 ns`** | `9.32 ns` | **`1.69x` faster than Clang** |
+| `noble_chacha20_block` (64 B) | `93.20 ns` | **`94.52 ns`** | `114.61 ns` | **`1.21x` faster than Clang** |
 
 ## ELF64 Security Invariants
 
