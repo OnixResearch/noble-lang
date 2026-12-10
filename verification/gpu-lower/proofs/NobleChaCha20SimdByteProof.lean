@@ -715,6 +715,20 @@ def flagsOfAdd64 (a b : BitVec 64) : X86Flags :=
     sf  := (a + b).msb
     of_ := (a.msb == b.msb) && ((a + b).msb != a.msb) }
 
+/-- Intel SDM 64-bit `shl r64, imm8` (`sh = imm8 % 64`) architectural flag semantics:
+    - `sh = 0`: flags unchanged (`prev`).
+    - `sh > 0`: `ZF = (res == 0)`, `SF = MSB(res)`, `CF = last bit shifted out = a[64 - sh]`,
+      `OF = (MSB(res) XOR CF)` for `sh = 1`, else undefined (explicitly cleared to `false`). -/
+def flagsOfShl64 (a : BitVec 64) (sh : Nat) (prev : X86Flags) : X86Flags :=
+  if sh == 0 then prev
+  else
+    let res := a <<< sh
+    let cf := a.getLsbD (64 - sh)
+    { zf  := (res == 0#64)
+      cf  := cf
+      sf  := res.msb
+      of_ := if sh == 1 then (res.msb != cf) else false }
+
 /-- Single-instruction step with explicit read/write memory authorization (`inAnyRangeSpanB`).
 Returns `Sum.inl st'` on normal step, `Sum.inr st'` on `ret`, or `none` on decode/bounds fault. -/
 def stepSimd (readRanges writeRanges : List MemRange) (code : List UInt8) (st : SimdState) :
@@ -779,8 +793,12 @@ def stepSimd (readRanges writeRanges : List MemRange) (code : List UInt8) (st : 
         flags := flagsOfSub32 a b
         pc    := nextPc })
     | .shlRI8 dst imm =>
+      let a := st.regs dst
       let sh := (imm.toNat) % 64
-      some (.inl { st with regs := updateReg st.regs dst (st.regs dst <<< sh), pc := nextPc })
+      some (.inl { st with
+        regs  := updateReg st.regs dst (a <<< sh)
+        flags := flagsOfShl64 a sh st.flags
+        pc    := nextPc })
     | .orRR64 dst src =>
       let res := st.regs dst ||| st.regs src
       some (.inl { st with
@@ -2073,12 +2091,13 @@ private theorem setup_exec (rr wr : List MemRange) (ctx : BitVec 64)
         some (.inl { regs := r2, ymms := y2, flags := flags, mem := mem, pc := 0x01a }) := by
       unfold stepSimd; rw [dec_0x016]; dsimp only [r1]
       rw [updateReg_ne _ _ (by decide), hrdi, hse20, hspan32]; rfl
+    let f_shl := flagsOfShl64 (BitVec.zeroExtend 64 v_n0) 32 flags
     have hs5 : stepSimd rr wr chacha20SimdBytes
         { regs := r2, ymms := y2, flags := flags, mem := mem, pc := 0x01a } =
-        some (.inl { regs := r3, ymms := y2, flags := flags, mem := mem, pc := 0x01e }) := by
+        some (.inl { regs := r3, ymms := y2, flags := f_shl, mem := mem, pc := 0x01e }) := by
       unfold stepSimd; rw [dec_0x01a]; dsimp only [r2]; rw [updateReg_eq]; rfl
     have hs6 : stepSimd rr wr chacha20SimdBytes
-        { regs := r3, ymms := y2, flags := flags, mem := mem, pc := 0x01e } =
+        { regs := r3, ymms := y2, flags := f_shl, mem := mem, pc := 0x01e } =
         some (.inl { regs := r4, ymms := y2, flags := flagsOfTest v_or, mem := mem, pc := 0x021 }) := by
       unfold stepSimd; rw [dec_0x01e]; dsimp only [r3, r2, r1]
       rw [updateReg_eq, updateReg_ne _ _ (by decide), updateReg_ne _ _ (by decide), updateReg_eq]
@@ -4050,7 +4069,8 @@ theorem chacha20Simd_op2_refines_rfc8439
       readMemBytes stFin.mem (io + 1024#64) len =
         chacha20Xor key ctr nonce (readMemBytes mem0 io len) ∧
       memFramePreserved mem0 stFin.mem wr ∧
-      sysvCalleeSavedPreserved regs0 stFin.regs := by
+      sysvCalleeSavedPreserved regs0 stFin.regs ∧
+      (len > 0 → ∀ r : YmmReg, BitVec.extractLsb' 128 128 (stFin.ymms r) = 0#128) := by
   dsimp only
   let rr : List MemRange := [(ctx, 48#64), (io, BitVec.ofNat 64 len), (rsp0 - 64#64, 64#64)]
   let wr : List MemRange := [(io + 1024#64, BitVec.ofNat 64 len), (rsp0 - 64#64, 64#64)]
@@ -4125,7 +4145,7 @@ theorem chacha20Simd_op2_refines_rfc8439
       exact execSimdN_then_execSimd rr wr chacha20SimdBytes 2 1 _ _ _
         (execN_step hs8 (execN_step hs9 rfl)) (execSimd_ret hs10)
     have hexec := execSimdN_then_execSimd rr wr chacha20SimdBytes 7 3 _ _ _ h7 h3
-    refine ⟨10, stFin, hexec, by dsimp only [stFin]; exact updateReg_eq _ _ _, ?_, execSimd_preserves_frame hexec, ?_⟩
+    refine ⟨10, stFin, hexec, by dsimp only [stFin]; exact updateReg_eq _ _ _, ?_, execSimd_preserves_frame hexec, ?_, fun h => by omega⟩
     · rfl
     · refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> (dsimp only [stFin]; exact updateReg_ne _ _ (by decide))
   | succ len' =>
@@ -4175,7 +4195,7 @@ theorem chacha20Simd_op2_refines_rfc8439
       (by rw [hregs1 .rsp (by decide) (by decide)]; dsimp only [r_p2, r_p1]; rw [updateReg_ne _ _ (by decide), updateReg_ne _ _ (by decide), hrsp])
       (by rw [Nat.add_zero]; exact hinit)
       (by rw [hctr_bv]; exact hymm7) with
-      ⟨fuel_loop, stFin, hexec_loop, hrax_fin, hread_fin, hsysv_loop, _⟩
+      ⟨fuel_loop, stFin, hexec_loop, hrax_fin, hread_fin, hsysv_loop, hvzu_fin⟩
     have hexec_loop_lift : execSimd rr wr chacha20SimdBytes fuel_loop
         { regs := regs1, ymms := ymms1, flags := flags1, mem := mem0, pc := 0x055 } = some stFin :=
       execSimd_mono
@@ -4188,7 +4208,7 @@ theorem chacha20Simd_op2_refines_rfc8439
           rw [h0] at h; exact h)
         hexec_loop
     have hexec := execSimdN_then_execSimd rr wr chacha20SimdBytes 26 fuel_loop _ _ _ h26 hexec_loop_lift
-    refine ⟨26 + fuel_loop, stFin, hexec, hrax_fin, ?_, execSimd_preserves_frame hexec, ?_⟩
+    refine ⟨26 + fuel_loop, stFin, hexec, hrax_fin, ?_, execSimd_preserves_frame hexec, ?_, fun _ => hvzu_fin⟩
     · have h0 : io + BitVec.ofNat 64 0 = io := BitVec.add_zero _
       have h0b : (io + 1024#64) + BitVec.ofNat 64 0 = io + 1024#64 := BitVec.add_zero _
       rw [h0, h0b, Nat.add_zero] at hread_fin
@@ -4289,7 +4309,7 @@ theorem chacha20Simd_rfc8439_2_4_2_kat
       readMemBytes stFin.mem (io + 1024#64) 114 = rfc242ExpectedCiphertext := by
   rcases chacha20Simd_op2_refines_rfc8439 ctx io rsp0 pre 114 (by omega) regs0 ymms0 flags0 mem0
       hrdi hrsi hrdx hrcx hrsp with
-    ⟨fuel, stFin, hexec, hrax, hout, _, _⟩
+    ⟨fuel, stFin, hexec, hrax, hout, _, _, _⟩
   rw [hkey, hnonce, hctr, hpt, rfc8439_2_4_2_chacha20_xor_vector] at hout
   exact ⟨fuel, stFin, hexec, hrax, hout⟩
 

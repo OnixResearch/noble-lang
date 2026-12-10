@@ -494,6 +494,21 @@ function runProcessAsync(bin, args, opts = {}) {
   });
 }
 
+/**
+ * Export a standalone Lean 4.35 byte-identity `rfl` Option B transport smoke artifact
+ * (`<sym>_chunks = <sym>_chunks := rfl`) binding the exact `.so` PF_X slice and 4-layer
+ * metadata definitions (`spec_id`, `contract_id`, `abi_id`, `candidate_ssa_blake3`,
+ * `artifact_blake3`) for `noble-witness-check verify-package-so --require-replayed`.
+ *
+ * Honest scope disclosure (TCB Invariants #1/#15): this is a byte-identity `rfl` Option B
+ * transport smoke replay (exercising real `leanexport`, `ExportDag`, `nanoda_bin` 8 MiB,
+ * `con-ron`, and `leanchecker-paranoid --fresh --from-export` replay wiring), strictly
+ * distinct from the full per-module semantic triple-kernel proofs independently verified
+ * under `verification/gpu-lower/proofs/`.
+ */
+export const OPTION_B_SMOKE_REPLAY_SCOPE =
+  "byte-identity rfl Option B transport smoke replay (distinct from per-module semantic triple-kernel proofs verified in verification/gpu-lower/proofs/)";
+
 export async function exportLeanSymbolOptBAsync({
   leanWorkDir,
   exportsDir,

@@ -6,7 +6,7 @@
 //! `create_new(true)` + parent-traversal/symlink rejection + temp-fsync-rename
 //! durability primitives.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -20,7 +20,8 @@ use crate::core::{
 use crate::fs_slot::{
     atomic_write_via_nofollow_temp, atomic_write_via_nofollow_temp_mode, next_atomic_write_seq,
     read_regular_file_nofollow, reject_symlink_in_path, resolve_out_dir_path,
-    verify_existing_dir_no_symlinks, AtomicFsSlotTable, ReadRegularFileError,
+    verify_existing_dir_no_symlinks, write_new_nofollow_temp_mode, AtomicFsSlotTable,
+    ReadRegularFileError,
 };
 
 /// Hard capacity cap on persisted blobs in `DiskBlobStore`.
@@ -29,6 +30,8 @@ pub const MAX_DISK_BLOBS: usize = 4096;
 pub const MAX_DISK_DOC_ENTRIES: usize = 4096;
 /// Hard capacity cap on persisted remote peers in `DiskPeerBook`.
 pub const MAX_PERSISTED_PEERS: usize = 256;
+/// Reserved slots in `DiskPeerBook` protected for configured seed peers (never evicted by gossip).
+pub const MAX_RESERVED_SEED_PEERS: usize = 64;
 /// Hard capacity cap on gossip seen/quarantine inventory entries.
 pub const MAX_GOSSIP_INV_ENTRIES: usize = 1024;
 /// Hard cap on `peers.json` file size (512 KiB).
@@ -40,6 +43,8 @@ pub const NODE_KEY_FILE_MODE: u32 = 0o600;
 
 const DISK_DOC_KEY_DOMAIN: &[u8] = b"noble-disk-doc/v1\0";
 const MAX_NODE_KEY_FILE_BYTES: usize = 128;
+const GC_LOCK_FILENAME: &str = ".gc.lock";
+const MAX_GC_LOCK_BYTES: usize = 64;
 
 fn map_read_err(path: &Path, err: ReadRegularFileError) -> CoreError {
     match err {
@@ -72,6 +77,32 @@ fn ensure_hardened_dir(dir: &Path) -> Result<PathBuf, CoreError> {
         .map_err(|e| CoreError::Transport(format!("create dir `{}`: {e}", resolved.display())))?;
     verify_existing_dir_no_symlinks(&resolved)?;
     Ok(resolved)
+}
+
+/// Atomically write `bytes` to `path` via `create_new(true)` + `O_NOFOLLOW` temp file
+/// after verifying parent directory traversal & symlink invariants fail-closed.
+pub fn write_file_atomic_nofollow(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
+    let resolved = resolve_out_dir_path(path)?;
+    reject_symlink_in_path(&resolved, true)?;
+    let parent = resolved.parent().ok_or_else(|| {
+        CoreError::Transport(format!("target path `{}` has no parent directory", resolved.display()))
+    })?;
+    let verified_parent = ensure_hardened_dir(parent)?;
+    let file_name = resolved
+        .file_name()
+        .ok_or_else(|| {
+            CoreError::Transport(format!("target path `{}` has no file name", resolved.display()))
+        })?
+        .to_string_lossy()
+        .into_owned();
+    let dest = verified_parent.join(&file_name);
+    reject_symlink_dest(&dest)?;
+    let seq = next_atomic_write_seq();
+    let tmp_path = verified_parent.join(format!(
+        ".{file_name}.tmp.{}.{seq}",
+        std::process::id()
+    ));
+    atomic_write_via_nofollow_temp(&tmp_path, &dest, bytes).map_err(CoreError::Transport)
 }
 
 /// Validated, symlink-free on-disk directory layout for a persistent daemon node.
@@ -299,18 +330,33 @@ impl BlobStorePort for DiskBlobStore {
         let dest = self.blob_path(&hash);
         reject_symlink_dest(&dest)?;
 
-        // Idempotent if already persisted and intact.
-        if dest.is_file() {
-            let existing = read_regular_file_nofollow(&dest, MAX_BUNDLE_BYTES)
-                .map_err(|e| map_read_err(&dest, e))?;
-            if BundleHash::of_bytes(&existing) == hash {
-                return Ok(hash);
+        // Idempotent if already persisted and intact; inspect strictly via lstat (never follows symlinks).
+        match fs::symlink_metadata(&dest) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(CoreError::Transport(format!(
+                        "blob destination `{}` must be a non-symlink regular file",
+                        dest.display()
+                    )));
+                }
+                let existing = read_regular_file_nofollow(&dest, MAX_BUNDLE_BYTES)
+                    .map_err(|e| map_read_err(&dest, e))?;
+                if BundleHash::of_bytes(&existing) == hash {
+                    return Ok(hash);
+                }
             }
-        } else {
-            let existing_count = self.count_blobs()?;
-            if existing_count >= MAX_DISK_BLOBS {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let existing_count = self.count_blobs()?;
+                if existing_count >= MAX_DISK_BLOBS {
+                    return Err(CoreError::Transport(format!(
+                        "disk blob store at capacity MAX_DISK_BLOBS ({MAX_DISK_BLOBS})"
+                    )));
+                }
+            }
+            Err(e) => {
                 return Err(CoreError::Transport(format!(
-                    "disk blob store at capacity MAX_DISK_BLOBS ({MAX_DISK_BLOBS})"
+                    "stat blob destination `{}`: {e}",
+                    dest.display()
                 )));
             }
         }
@@ -477,11 +523,27 @@ impl DocIndexPort for DiskDocIndex {
         let dest = self.docs_dir.join(format!("{record_id}.doc.json"));
         reject_symlink_dest(&dest)?;
 
-        if !dest.is_file() {
-            let existing = self.count_docs()?;
-            if existing >= MAX_DISK_DOC_ENTRIES {
+        match fs::symlink_metadata(&dest) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(CoreError::Transport(format!(
+                        "doc destination `{}` must be a non-symlink regular file",
+                        dest.display()
+                    )));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let existing = self.count_docs()?;
+                if existing >= MAX_DISK_DOC_ENTRIES {
+                    return Err(CoreError::Transport(format!(
+                        "disk doc index at capacity MAX_DISK_DOC_ENTRIES ({MAX_DISK_DOC_ENTRIES})"
+                    )));
+                }
+            }
+            Err(e) => {
                 return Err(CoreError::Transport(format!(
-                    "disk doc index at capacity MAX_DISK_DOC_ENTRIES ({MAX_DISK_DOC_ENTRIES})"
+                    "stat doc destination `{}`: {e}",
+                    dest.display()
                 )));
             }
         }
@@ -546,10 +608,15 @@ struct PeerBookWire {
 const PEER_BOOK_SCHEMA: &str = "noble-world-peer-book/v1";
 
 /// Bounded, crash-safe persistent peer book stored atomically in `<data_dir>/peers.json`.
+///
+/// Reserves up to `MAX_RESERVED_SEED_PEERS` slots for configured seed peers so gossip
+/// discovery can never eclipse seed connectivity, and rotates oldest non-seed peers on cap.
 #[derive(Debug, Clone)]
 pub struct DiskPeerBook {
     peers_path: PathBuf,
     peers: BTreeMap<EndpointId, EndpointAddr>,
+    seed_peers: BTreeSet<EndpointId>,
+    non_seed_order: VecDeque<EndpointId>,
 }
 
 impl DiskPeerBook {
@@ -561,6 +628,7 @@ impl DiskPeerBook {
         reject_symlink_dest(&peers_path)?;
 
         let mut peers = BTreeMap::new();
+        let mut non_seed_order = VecDeque::new();
         match fs::symlink_metadata(&peers_path) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() || !meta.is_file() {
@@ -587,7 +655,11 @@ impl DiskPeerBook {
                     if peers.len() >= MAX_PERSISTED_PEERS && !peers.contains_key(&addr.id) {
                         break;
                     }
-                    peers.insert(addr.id, addr);
+                    let is_new = !peers.contains_key(&addr.id);
+                    peers.insert(addr.id, addr.clone());
+                    if is_new && non_seed_order.len() < MAX_PERSISTED_PEERS {
+                        non_seed_order.push_back(addr.id);
+                    }
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -599,17 +671,104 @@ impl DiskPeerBook {
             }
         }
 
-        Ok(Self { peers_path, peers })
+        Ok(Self {
+            peers_path,
+            peers,
+            seed_peers: BTreeSet::new(),
+            non_seed_order,
+        })
     }
 
-    /// Insert or update a peer address, bounded strictly by `MAX_PERSISTED_PEERS`.
-    /// Returns `true` if inserted/updated, or `false` if full and peer was unknown.
-    pub fn upsert_peer(&mut self, addr: EndpointAddr) -> bool {
-        if self.peers.len() >= MAX_PERSISTED_PEERS && !self.peers.contains_key(&addr.id) {
+    /// Register a protected seed peer. Seed peers are never evicted by gossip intake;
+    /// if the peer book is full, the oldest non-seed peer is evicted to make room.
+    pub fn register_seed_peer(&mut self, addr: EndpointAddr) -> bool {
+        if !self.seed_peers.contains(&addr.id) && self.seed_peers.len() >= MAX_RESERVED_SEED_PEERS {
             return false;
         }
+        if !self.peers.contains_key(&addr.id) && self.peers.len() >= MAX_PERSISTED_PEERS {
+            let mut evicted = false;
+            while let Some(oldest) = self.non_seed_order.pop_front() {
+                if !self.seed_peers.contains(&oldest) && self.peers.remove(&oldest).is_some() {
+                    evicted = true;
+                    break;
+                }
+            }
+            if !evicted {
+                return false;
+            }
+        }
+        self.non_seed_order.retain(|id| *id != addr.id);
+        self.seed_peers.insert(addr.id);
         self.peers.insert(addr.id, addr);
         true
+    }
+
+    /// Insert or update a direct peer address, bounded strictly by `MAX_PERSISTED_PEERS`.
+    /// Preserves seed status if already registered as a seed.
+    pub fn upsert_peer(&mut self, addr: EndpointAddr) -> bool {
+        if let std::collections::btree_map::Entry::Occupied(mut e) = self.peers.entry(addr.id) {
+            e.insert(addr);
+            return true;
+        }
+        if self.peers.len() >= MAX_PERSISTED_PEERS {
+            return false;
+        }
+        let id = addr.id;
+        self.peers.insert(id, addr);
+        if !self.seed_peers.contains(&id) && self.non_seed_order.len() < MAX_PERSISTED_PEERS {
+            self.non_seed_order.push_back(id);
+        }
+        true
+    }
+
+    /// Insert or update a gossip-learned (non-seed) peer while strictly reserving
+    /// `MAX_RESERVED_SEED_PEERS` slots for seeds and evicting the oldest non-seed peer
+    /// when non-seed capacity is reached. Never evicts or downgrades a seed peer.
+    pub fn upsert_learned_peer(&mut self, addr: EndpointAddr) -> bool {
+        if let std::collections::btree_map::Entry::Occupied(mut e) = self.peers.entry(addr.id) {
+            e.insert(addr);
+            return true;
+        }
+        let reserved = self.seed_peers.len().max(MAX_RESERVED_SEED_PEERS);
+        let max_non_seed = MAX_PERSISTED_PEERS.saturating_sub(reserved);
+        if max_non_seed == 0 {
+            return false;
+        }
+        let current_non_seed = self.peers.len().saturating_sub(self.seed_peers.len());
+        if current_non_seed >= max_non_seed {
+            let mut evicted = false;
+            while let Some(oldest) = self.non_seed_order.pop_front() {
+                if !self.seed_peers.contains(&oldest) && self.peers.remove(&oldest).is_some() {
+                    evicted = true;
+                    break;
+                }
+            }
+            if !evicted {
+                return false;
+            }
+        }
+        let id = addr.id;
+        self.peers.insert(id, addr);
+        if self.non_seed_order.len() < MAX_PERSISTED_PEERS {
+            self.non_seed_order.push_back(id);
+        }
+        true
+    }
+
+    /// Evict an unreachable non-seed peer from the peer book. Seed peers are never evicted.
+    pub fn evict_non_seed_peer(&mut self, id: &EndpointId) -> bool {
+        if self.seed_peers.contains(id) {
+            return false;
+        }
+        if self.peers.remove(id).is_some() {
+            self.non_seed_order.retain(|existing| existing != id);
+            return true;
+        }
+        false
+    }
+
+    pub fn is_seed(&self, id: &EndpointId) -> bool {
+        self.seed_peers.contains(id)
     }
 
     /// Atomically persist the peer book to `peers.json` via `create_new` + `O_NOFOLLOW`.
@@ -677,6 +836,79 @@ pub struct GcReport {
     pub reclaimed_bytes: u64,
 }
 
+fn parse_tmp_pid(name: &str) -> Option<u32> {
+    let idx = name.find(".tmp.")?;
+    let after = name.get(idx.saturating_add(5)..)?;
+    let pid_part = after.split('.').next()?;
+    pid_part.parse::<u32>().ok()
+}
+
+fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    if pid == std::process::id() {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Path::new(&format!("/proc/{pid}")).exists()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+struct GcLockGuard {
+    lock_path: PathBuf,
+}
+
+impl Drop for GcLockGuard {
+    fn drop(&mut self) {
+        match fs::remove_file(&self.lock_path) {
+            Ok(()) | Err(_) => {}
+        }
+    }
+}
+
+fn acquire_gc_lock(root_dir: &Path) -> Result<GcLockGuard, CoreError> {
+    verify_existing_dir_no_symlinks(root_dir)?;
+    let lock_path = root_dir.join(GC_LOCK_FILENAME);
+    reject_symlink_dest(&lock_path)?;
+    let payload = format!("{}\n", std::process::id());
+    if write_new_nofollow_temp_mode(&lock_path, payload.as_bytes(), Some(0o600)).is_ok() {
+        return Ok(GcLockGuard { lock_path });
+    }
+
+    // Lockfile already exists: inspect holder PID strictly via O_NOFOLLOW.
+    let existing = read_regular_file_nofollow(&lock_path, MAX_GC_LOCK_BYTES)
+        .map_err(|e| map_read_err(&lock_path, e))?;
+    let text = std::str::from_utf8(&existing)
+        .map_err(|e| CoreError::Transport(format!("corrupt gc lockfile `{}`: {e}", lock_path.display())))?
+        .trim();
+    if let Ok(holder_pid) = text.parse::<u32>() {
+        if is_pid_alive(holder_pid) {
+            return Err(CoreError::Transport(format!(
+                "gc lock `{}` is already held by live process pid {holder_pid}",
+                lock_path.display()
+            )));
+        }
+        // Stale lock left by a dead process: remove and atomically re-acquire once.
+        fs::remove_file(&lock_path).map_err(|e| {
+            CoreError::Transport(format!("remove stale gc lock `{}`: {e}", lock_path.display()))
+        })?;
+        write_new_nofollow_temp_mode(&lock_path, payload.as_bytes(), Some(0o600))
+            .map_err(CoreError::Transport)?;
+        return Ok(GcLockGuard { lock_path });
+    }
+
+    Err(CoreError::Transport(format!(
+        "gc lock `{}` exists with invalid holder metadata (refusing concurrent GC)",
+        lock_path.display()
+    )))
+}
+
 fn sweep_stale_tmps_in_dir(dir: &Path) -> Result<(usize, u64), CoreError> {
     verify_existing_dir_no_symlinks(dir)?;
     let mut deleted = 0usize;
@@ -697,6 +929,11 @@ fn sweep_stale_tmps_in_dir(dir: &Path) -> Result<(usize, u64), CoreError> {
         }
         let name = entry.file_name().to_string_lossy().into_owned();
         if name.starts_with('.') && name.contains(".tmp.") && meta.is_file() {
+            if let Some(pid) = parse_tmp_pid(&name) {
+                if is_pid_alive(pid) {
+                    continue;
+                }
+            }
             let file_len = meta.len();
             fs::remove_file(&path).map_err(|e| {
                 CoreError::Transport(format!("remove stale tmp `{}`: {e}", path.display()))
@@ -709,6 +946,10 @@ fn sweep_stale_tmps_in_dir(dir: &Path) -> Result<(usize, u64), CoreError> {
 }
 
 /// Garbage-collect unreferenced/orphan blobs and stale `.tmp.*` files safely.
+///
+/// Acquires an exclusive atomic `<data_dir>/.gc.lock` lockfile and skips any
+/// `.tmp.<live-pid>.*` files belonging to live processes so concurrent daemon
+/// atomic writes are never unlinked mid-flight.
 ///
 /// Retains EVERY blob referenced by:
 /// - any active in-memory `VerifiedImplSlot` (`active_slots`),
@@ -724,6 +965,8 @@ pub fn gc_unreferenced_blobs(
     verify_existing_dir_no_symlinks(layout.root_dir())?;
     verify_existing_dir_no_symlinks(blob_store.blobs_dir())?;
     verify_existing_dir_no_symlinks(doc_index.docs_dir())?;
+
+    let _gc_lock = acquire_gc_lock(layout.root_dir())?;
 
     // 1. Collect all pinned blob hashes (wire hashes) & bundle digests (inner bundle_blake3).
     let mut pinned_blob_hashes: BTreeSet<BundleHash> = BTreeSet::new();
@@ -903,10 +1146,10 @@ mod tests {
         })
         .unwrap();
 
-        // Add an orphan blob NOT referenced by any slot or doc record + a stale .tmp file.
+        // Add an orphan blob NOT referenced by any slot or doc record + a stale .tmp file from a dead PID.
         let orphan_bytes = b"orphan-unreferenced-blob-payload".to_vec();
         let orphan_hash = blobs.put_blob(&orphan_bytes).unwrap();
-        let stale_tmp = layout.blobs_dir().join(".stale.blob.tmp.1.1");
+        let stale_tmp = layout.blobs_dir().join(".stale.blob.tmp.4194305.1");
         fs::write(&stale_tmp, b"partial-tmp").unwrap();
 
         // Save peer book and reload.
@@ -939,6 +1182,82 @@ mod tests {
         assert!(blobs2.contains_blob(&active_blob_hash).unwrap());
         assert!(blobs2.contains_blob(&doc_blob_hash).unwrap());
         assert!(!blobs2.contains_blob(&orphan_hash).unwrap());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gc_lock_blocks_concurrent_gc_and_preserves_live_pid_tmp_files() {
+        let dir = temp_data_dir("gc-lock-live-tmp");
+        let layout = DataDirLayout::open(dir.clone()).unwrap();
+        let blobs = DiskBlobStore::open(layout.blobs_dir().to_path_buf()).unwrap();
+        let docs = DiskDocIndex::open(layout.docs_dir().to_path_buf()).unwrap();
+        let slots = AtomicFsSlotTable::new(layout.slots_dir().to_path_buf()).unwrap();
+
+        let live_tmp = layout
+            .blobs_dir()
+            .join(format!(".inflight.blob.tmp.{}.77", std::process::id()));
+        let dead_tmp = layout.blobs_dir().join(".stale.blob.tmp.4194305.88");
+        fs::write(&live_tmp, b"live-in-flight").unwrap();
+        fs::write(&dead_tmp, b"dead-process-tmp").unwrap();
+
+        // Simulate concurrent live GC holder via `.gc.lock` containing our live PID.
+        let lock_path = layout.root_dir().join(".gc.lock");
+        fs::write(&lock_path, format!("{}\n", std::process::id())).unwrap();
+        let locked_err = gc_unreferenced_blobs(&layout, &blobs, &docs, &slots, &[]).unwrap_err();
+        assert!(
+            locked_err.to_string().contains("already held by live process"),
+            "expected live gc lock rejection, got: {locked_err}"
+        );
+        // Remove live lock and verify stale lock recovery + live-PID tmp preservation.
+        fs::remove_file(&lock_path).unwrap();
+        fs::write(&lock_path, "4194305\n").unwrap();
+
+        let gc = gc_unreferenced_blobs(&layout, &blobs, &docs, &slots, &[]).unwrap();
+        assert_eq!(gc.stale_tmps_deleted, 1, "must sweep only dead-PID tmp");
+        assert!(live_tmp.exists(), "live-PID in-flight tmp must NOT be unlinked by GC");
+        assert!(!dead_tmp.exists(), "dead-PID stale tmp must be removed");
+        assert!(!lock_path.exists(), "GC lockfile must be cleaned up on drop");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_file_atomic_nofollow_and_peer_book_seed_reservation_hardening() {
+        let dir = temp_data_dir("atomic-nofollow-seed-book");
+        let layout = DataDirLayout::open(dir.clone()).unwrap();
+        let status_path = dir.join("status.json");
+        write_file_atomic_nofollow(&status_path, br#"{"status":"ok"}"#).unwrap();
+        assert_eq!(fs::read_to_string(&status_path).unwrap(), r#"{"status":"ok"}"#);
+
+        #[cfg(unix)]
+        {
+            let target = dir.join("real-target.txt");
+            fs::write(&target, b"untouched").unwrap();
+            let symlink_status = dir.join("symlink-status.json");
+            std::os::unix::fs::symlink(&target, &symlink_status).unwrap();
+            assert!(
+                write_file_atomic_nofollow(&symlink_status, br#"{"pwned":true}"#).is_err(),
+                "symlink destination MUST fail closed"
+            );
+            assert_eq!(fs::read(&target).unwrap(), b"untouched");
+        }
+
+        // Seed-peer reservation: flooding 300 gossip-learned peers can never evict seed peers.
+        let mut book = DiskPeerBook::open(layout.peers_path().to_path_buf()).unwrap();
+        let seed_a = EndpointAddr::new(SecretKey::generate().public());
+        let seed_b = EndpointAddr::new(SecretKey::generate().public());
+        assert!(book.register_seed_peer(seed_a.clone()));
+        assert!(book.register_seed_peer(seed_b.clone()));
+        for _ in 0..300 {
+            let learned = EndpointAddr::new(SecretKey::generate().public());
+            assert!(book.upsert_learned_peer(learned));
+        }
+        assert!(book.contains(&seed_a.id), "seed A must survive non-seed flood");
+        assert!(book.contains(&seed_b.id), "seed B must survive non-seed flood");
+        assert!(book.is_seed(&seed_a.id));
+        assert!(!book.evict_non_seed_peer(&seed_a.id), "seed peers must never be evicted");
+        assert!(book.len() <= MAX_PERSISTED_PEERS);
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -221,19 +221,19 @@ static int validate_relptr_pool(const uint8_t *pool, int64_t buf_len, uint32_t *
         uint32_t lrel = load_u32_le(pool, noff + 4u);
         uint32_t rrel = load_u32_le(pool, noff + 8u);
         if (lrel != 0u) {
-            if (lrel < 12u || (lrel % 12u) != 0u || noff + lrel >= exp_len) {
+            if (lrel < 12u || (lrel % 12u) != 0u || lrel >= exp_len - noff) {
                 return 0;
             }
-            uint32_t lk = load_u32_le(pool, noff + lrel);
+            uint32_t lk = load_u32_le(pool, (size_t)noff + (size_t)lrel);
             if (!(lk < nkey)) {
                 return 0;
             }
         }
         if (rrel != 0u) {
-            if (rrel < 12u || (rrel % 12u) != 0u || noff + rrel >= exp_len) {
+            if (rrel < 12u || (rrel % 12u) != 0u || rrel >= exp_len - noff) {
                 return 0;
             }
-            uint32_t rk = load_u32_le(pool, noff + rrel);
+            uint32_t rk = load_u32_le(pool, (size_t)noff + (size_t)rrel);
             if (!(rk > nkey)) {
                 return 0;
             }

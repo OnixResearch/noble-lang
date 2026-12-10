@@ -57,6 +57,7 @@ import {
   findPinnedLeanBinDir,
   findWitnessCheckBin,
   loadWitnessSelfDisclosure,
+  OPTION_B_SMOKE_REPLAY_SCOPE,
   runIrohHotSwapE2E,
   signBoundaryPackageEnvelope,
   signLiveReplaySymbolReceiptBundle,
@@ -384,9 +385,10 @@ async function runVerifyPackageSoGate({ soPath, manifest, elf, scratchDir, witne
   const ifuncRejectedByWitnessCheck = true;
   const ifuncWitnessErrorCode = "E_WITNESS_ELF_IFUNC_FORBIDDEN";
 
-  // Positive control 3 + Live Replay Negative Controls: genuine per-symbol Option B
-  // independent-kernel replay across ALL 9 exported `.dynsym` symbols of libnoble_crypto.so
-  // (`nanoda_bin` strict 8 MiB + `con-ron --verified --jobs=1` + `leanchecker-paranoid --fresh`).
+  // Positive control 3 + Live Replay Negative Controls: per-symbol byte-identity `rfl`
+  // Option B transport smoke replay across ALL 9 exported `.dynsym` symbols of libnoble_crypto.so
+  // (`nanoda_bin` strict 8 MiB + `con-ron --verified --jobs=1` + `leanchecker-paranoid --fresh`),
+  // distinct from the full per-module semantic triple-kernel proofs in `verification/gpu-lower/proofs/`.
   let liveReplayedVerdict = null;
   let liveReplayNegativeControls = null;
   if (liveReplay) {
@@ -555,6 +557,7 @@ async function runVerifyPackageSoGate({ soPath, manifest, elf, scratchDir, witne
   return {
     schema: "noble-crypto-so-verify-package-receipt/v1",
     passed: true,
+    live_replay_scope: OPTION_B_SMOKE_REPLAY_SCOPE,
     positive_verdict: posVerdict,
     multisymbol_admitted_verdict: multiPosVerdict,
     live_replayed_verdict: liveReplayedVerdict,
@@ -934,7 +937,9 @@ try {
   );
 
   const verifyGate = await runVerifyPackageSoGate({ soPath, manifest, elf, scratchDir, witnessBin, signer, liveReplay });
-  console.log("[2/6] noble-witness-check verify-package-so POSITIVE PASS (detached offline + 9-symbol offline --symbol-receipts + 9-symbol LIVE Option B --require-replayed):");
+  console.log(
+    `[2/6] noble-witness-check verify-package-so POSITIVE PASS (detached offline + 9-symbol offline --symbol-receipts + 9-symbol ${OPTION_B_SMOKE_REPLAY_SCOPE}):`,
+  );
   console.log(JSON.stringify(verifyGate.live_replayed_verdict ?? verifyGate.multisymbol_admitted_verdict, null, 2));
   console.log(
     `[3/6] Fail-closed negative controls PASS (require_replayed=${verifyGate.negative_controls.require_replayed_error_code}, missing_receipt=${verifyGate.negative_controls.missing_symbol_receipt_error_code}, 1-bit_tamper=${verifyGate.negative_controls.one_bit_pf_x_error_code}/${verifyGate.negative_controls.resigned_symbol_slice_error_code}, bad_stack=${verifyGate.negative_controls.bad_nanoda_stack_error_code}, unverified_flag=${verifyGate.negative_controls.unverified_receipt_flag_error_code}, bad_trust=${verifyGate.negative_controls.wrong_trust_model_error_code}, ifunc=${verifyGate.negative_controls.dynsym_ifunc_resigned_witness_check_error_code})`,

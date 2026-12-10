@@ -392,11 +392,11 @@ async fn daemon_crash_restart_persistence_restores_identity_slots_peers_and_gcs_
         active_bundle.artifact_blake3()
     );
 
-    // Plant an unreferenced orphan blob and stale .tmp files before simulated crash/stop.
+    // Plant an unreferenced orphan blob and stale .tmp files (dead PID) before simulated crash/stop.
     let orphan_payload = b"orphan-blob-not-pinned-by-slot-or-doc".to_vec();
     let orphan_hash = node1.blobs().put_blob(&orphan_payload).unwrap();
-    let stale_blob_tmp = node1.layout().blobs_dir().join(".stale.blob.tmp.99.1");
-    let stale_slot_tmp = node1.layout().slots_dir().join(".stale.slot.json.tmp.99.2");
+    let stale_blob_tmp = node1.layout().blobs_dir().join(".stale.blob.tmp.4194305.1");
+    let stale_slot_tmp = node1.layout().slots_dir().join(".stale.slot.json.tmp.4194305.2");
     fs::write(&stale_blob_tmp, b"partial-blob").unwrap();
     fs::write(&stale_slot_tmp, b"partial-slot").unwrap();
 
@@ -474,7 +474,7 @@ fn package_so_subprocess_verifier_positive_and_fail_closed_negative_controls() {
     let work = temp_dir("package-so-verifier");
     let abi_id = AbiId::from_digest(Blake3Hex32::of_bytes(b"abi-package-so"));
 
-    // Write a mock checker that validates exact CLI flags and reads expected so_blake3 from --manifest.
+    // Write a mock checker that validates exact CLI flags and reads expected identity from --manifest JSON.
     let checker_path = work.join("mock-pkg-so.sh");
     let script = r#"#!/usr/bin/env bash
 set -euo pipefail
@@ -500,31 +500,37 @@ done
 if [ "$REQ_REPLAYED" -ne 1 ] || [ -z "$SO_PATH" ] || [ -z "$MANIFEST" ] || [ -z "$SYM_RCPTS" ] || [ -z "$SYM_DIR" ]; then
   exit 3
 fi
-SO_HEX="$(cat -- "$MANIFEST")"
+extract_field() {
+  sed -n "s/.*\"$1\":\"\([^\"]*\)\".*/\1/p" "$MANIFEST"
+}
+SO_HEX="$(extract_field so_blake3)"
+SPEC_HEX="$(extract_field spec_id)"
+CONTRACT_HEX="$(extract_field contract_id)"
+ABI_HEX="$(extract_field abi_id)"
 MODE="$(cat -- "$SO_PATH" | cut -d: -f2)"
 case "$MODE" in
   OK)
-    printf '{"status":"verified_live_replayed","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"unverified_text_bytes":0,"wx_clean":true,"so_blake3":"%s","verification_mode":"live_option_b_dual_kernel_replayed","symbol_receipts":{"exported_symbol_count":3,"verified_symbol_count":3,"all_exported_symbols_bound":true,"live_replayed":true,"bundle_blake3":"%s"}}\n' "$SO_HEX" "$SO_HEX"
+    printf '{"status":"verified_live_replayed","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"unverified_text_bytes":0,"wx_clean":true,"spec_id":"%s","contract_id":"%s","abi_id":"%s","so_blake3":"%s","verification_mode":"live_option_b_dual_kernel_replayed","symbol_receipts":{"exported_symbol_count":3,"verified_symbol_count":3,"all_exported_symbols_bound":true,"live_replayed":true,"bundle_blake3":"%s"}}\n' "$SPEC_HEX" "$CONTRACT_HEX" "$ABI_HEX" "$SO_HEX" "$SO_HEX"
     exit 0
     ;;
   OFFLINE)
-    printf '{"status":"offline_symbol_receipts_format_validated","admitted":false,"verified":false,"live_replayed":false,"independent_kernel_verified":false,"unverified_text_bytes":0,"wx_clean":true,"so_blake3":"%s","symbol_receipts":{"exported_symbol_count":3,"verified_symbol_count":3,"all_exported_symbols_bound":true,"live_replayed":false}}\n' "$SO_HEX"
+    printf '{"status":"offline_symbol_receipts_format_validated","admitted":false,"verified":false,"live_replayed":false,"independent_kernel_verified":false,"unverified_text_bytes":0,"wx_clean":true,"spec_id":"%s","contract_id":"%s","abi_id":"%s","so_blake3":"%s","symbol_receipts":{"exported_symbol_count":3,"verified_symbol_count":3,"all_exported_symbols_bound":true,"live_replayed":false}}\n' "$SPEC_HEX" "$CONTRACT_HEX" "$ABI_HEX" "$SO_HEX"
     exit 0
     ;;
   NOT_REPLAYED)
-    printf '{"status":"verified_live_replayed","admitted":true,"verified":true,"live_replayed":false,"independent_kernel_verified":true,"unverified_text_bytes":0,"wx_clean":true,"so_blake3":"%s","symbol_receipts":{"exported_symbol_count":3,"verified_symbol_count":3,"all_exported_symbols_bound":true,"live_replayed":false}}\n' "$SO_HEX"
+    printf '{"status":"verified_live_replayed","admitted":true,"verified":true,"live_replayed":false,"independent_kernel_verified":true,"unverified_text_bytes":0,"wx_clean":true,"spec_id":"%s","contract_id":"%s","abi_id":"%s","so_blake3":"%s","symbol_receipts":{"exported_symbol_count":3,"verified_symbol_count":3,"all_exported_symbols_bound":true,"live_replayed":false}}\n' "$SPEC_HEX" "$CONTRACT_HEX" "$ABI_HEX" "$SO_HEX"
     exit 0
     ;;
   UNVERIFIED_TEXT)
-    printf '{"status":"verified_live_replayed","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"unverified_text_bytes":64,"wx_clean":true,"so_blake3":"%s","symbol_receipts":{"exported_symbol_count":3,"verified_symbol_count":3,"all_exported_symbols_bound":true,"live_replayed":true}}\n' "$SO_HEX"
+    printf '{"status":"verified_live_replayed","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"unverified_text_bytes":64,"wx_clean":true,"spec_id":"%s","contract_id":"%s","abi_id":"%s","so_blake3":"%s","symbol_receipts":{"exported_symbol_count":3,"verified_symbol_count":3,"all_exported_symbols_bound":true,"live_replayed":true}}\n' "$SPEC_HEX" "$CONTRACT_HEX" "$ABI_HEX" "$SO_HEX"
     exit 0
     ;;
   MISMATCH_HASH)
-    printf '{"status":"verified_live_replayed","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"unverified_text_bytes":0,"wx_clean":true,"so_blake3":"0000000000000000000000000000000000000000000000000000000000000000","symbol_receipts":{"exported_symbol_count":3,"verified_symbol_count":3,"all_exported_symbols_bound":true,"live_replayed":true}}\n'
+    printf '{"status":"verified_live_replayed","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"unverified_text_bytes":0,"wx_clean":true,"spec_id":"%s","contract_id":"%s","abi_id":"%s","so_blake3":"0000000000000000000000000000000000000000000000000000000000000000","symbol_receipts":{"exported_symbol_count":3,"verified_symbol_count":3,"all_exported_symbols_bound":true,"live_replayed":true}}\n' "$SPEC_HEX" "$CONTRACT_HEX" "$ABI_HEX"
     exit 0
     ;;
   DUP_KEY)
-    printf '{"status":"rejected","status":"verified_live_replayed","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"unverified_text_bytes":0,"wx_clean":true,"so_blake3":"%s","symbol_receipts":{"exported_symbol_count":3,"verified_symbol_count":3,"all_exported_symbols_bound":true,"live_replayed":true}}\n' "$SO_HEX"
+    printf '{"status":"rejected","status":"verified_live_replayed","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"unverified_text_bytes":0,"wx_clean":true,"spec_id":"%s","contract_id":"%s","abi_id":"%s","so_blake3":"%s","symbol_receipts":{"exported_symbol_count":3,"verified_symbol_count":3,"all_exported_symbols_bound":true,"live_replayed":true}}\n' "$SPEC_HEX" "$CONTRACT_HEX" "$ABI_HEX" "$SO_HEX"
     exit 0
     ;;
   *)
@@ -544,6 +550,17 @@ esac
     fs::create_dir_all(&exports_dir).unwrap();
     fs::write(&receipts_path, "{}").unwrap();
 
+    let write_manifest = |b: &ImplBundle, stack_bytes: u64| {
+        let json = serde_json::json!({
+            "spec_id": b.spec_id().to_hex(),
+            "contract_id": b.contract_id().to_hex(),
+            "abi_id": b.abi_id().to_hex(),
+            "so_blake3": b.artifact_blake3().to_hex(),
+            "static_stack_bound_bytes": stack_bytes,
+        });
+        fs::write(&manifest_path, serde_json::to_vec(&json).unwrap()).unwrap();
+    };
+
     let verifier = SubprocessPackageSoVerifier::new(PackageSoWitnessConfig {
         binary_path: checker_path,
         manifest_path: manifest_path.clone(),
@@ -560,7 +577,7 @@ esac
 
     // Positive control: verified_live_replayed + all symbols bound + 0 unverified text -> admitted!
     let ok_bundle = make_tagged_so_bundle(&abi_id, "OK");
-    fs::write(&manifest_path, ok_bundle.artifact_blake3().to_hex()).unwrap();
+    write_manifest(&ok_bundle, 32);
     let mut engine = WorldStoreSyncEngine::new();
     engine.subscribe(abi_id.clone());
     let mut slots = AtomicFsSlotTable::new(work.join("slots")).unwrap();
@@ -581,7 +598,7 @@ esac
     ];
     for (mode, expected_code) in neg_cases {
         let bad_bundle = make_tagged_so_bundle(&abi_id, mode);
-        fs::write(&manifest_path, bad_bundle.artifact_blake3().to_hex()).unwrap();
+        write_manifest(&bad_bundle, 32);
         let verdict = verifier.verify_bundle(&bad_bundle);
         assert!(
             matches!(verdict, AdmissionVerdict::Rejected { ref code, .. } if code == expected_code),

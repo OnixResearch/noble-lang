@@ -15,22 +15,36 @@
 //!   `artifact_blake3` / `so_blake3` fail-closed.
 
 use std::fs;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use serde::Deserialize;
 
 use crate::core::{
     reject_duplicate_json_keys, AbiId, AdmissionReceipt, AdmissionVerdict, AdmissionVerifierPort,
-    Blake3Hex32, ImplBundle,
+    Blake3Hex32, ContractId, ImplBundle, SpecId,
 };
 use crate::fs_slot::{
-    reject_symlink_in_path, resolve_out_dir_path, verify_existing_dir_no_symlinks,
-    write_new_nofollow_temp_mode,
+    read_regular_file_nofollow, reject_symlink_in_path, resolve_out_dir_path,
+    verify_existing_dir_no_symlinks, write_new_nofollow_temp_mode, ReadRegularFileError,
 };
 
 static NEXT_STAGING_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Deterministic pinned `proven_step_bound` used in `verify-package-so` mode, where
+/// `noble-witness-check` proves ELF/symbol integrity and LMS-signed `static_stack_bound_bytes`
+/// rather than a per-call step bound (never trusts untrusted `bundle.claimed_step_bound()`).
+pub const PACKAGE_SO_PINNED_STEP_BOUND: u64 = u64::MAX;
+
+/// Hard cap on stdout bytes read from a `noble-witness-check` subprocess (1 MiB).
+pub const MAX_WITNESS_STDOUT_BYTES: usize = 1024 * 1024;
+/// Hard cap on stderr bytes read from a `noble-witness-check` subprocess (256 KiB).
+pub const MAX_WITNESS_STDERR_BYTES: usize = 256 * 1024;
+/// Hard cap on LMS-signed manifest bytes read in `verify-package-so` mode (256 KiB).
+const MAX_PACKAGE_SO_MANIFEST_BYTES: usize = 256 * 1024;
 
 /// Configuration for invoking out-of-tree `noble-witness-check verify-option-b-export --live-replay`.
 #[derive(Debug, Clone)]
@@ -78,17 +92,18 @@ struct WitnessCheckStdoutWire {
 }
 
 /// Untrusted JSON nested `symbol_receipts` summary parsed from `verify-package-so` stdout.
+/// `live_replayed` is mandatory (`bool`, zero `Option` bypass).
 #[derive(Debug, Deserialize)]
 struct PackageSoSymbolReceiptsWire {
     exported_symbol_count: usize,
     verified_symbol_count: usize,
     all_exported_symbols_bound: bool,
-    live_replayed: Option<bool>,
+    live_replayed: bool,
     bundle_blake3: Option<String>,
 }
 
 /// Untrusted JSON output wire struct parsed from `noble-witness-check verify-package-so` stdout.
-/// Not a proof witness type; validated immediately and discarded.
+/// `spec_id`, `contract_id`, `abi_id`, and `symbol_receipts` are all mandatory (zero `Option` bypass).
 #[derive(Debug, Deserialize)]
 struct PackageSoStdoutWire {
     status: String,
@@ -98,10 +113,162 @@ struct PackageSoStdoutWire {
     independent_kernel_verified: bool,
     unverified_text_bytes: u64,
     wx_clean: bool,
+    spec_id: String,
+    contract_id: String,
+    abi_id: String,
     so_blake3: String,
-    abi_id: Option<String>,
+    static_stack_bound_bytes: Option<u64>,
     verification_mode: Option<String>,
-    symbol_receipts: Option<PackageSoSymbolReceiptsWire>,
+    symbol_receipts: PackageSoSymbolReceiptsWire,
+}
+
+/// Minimal field subset extracted from the LMS-signed package manifest BEFORE handing
+/// an immutable staged copy of those exact bytes to `noble-witness-check verify-package-so`.
+#[derive(Debug, Deserialize)]
+struct PackageSoManifestStackWire {
+    static_stack_bound_bytes: u64,
+}
+
+struct BoundedSubprocessOutput {
+    exit_code: Option<i32>,
+    stdout: Vec<u8>,
+}
+
+/// Minimal explicit `PATH` supplied to scrubbed verifier subprocesses after `env_clear()`.
+const MINIMAL_SUBPROCESS_PATH: &str = "/run/current-system/sw/bin:/usr/bin:/bin";
+const SUBPROCESS_POLL_INTERVAL_MS: u64 = 10;
+
+#[derive(Debug)]
+enum SubprocessRunError {
+    Spawn(String),
+    TimedOut(u64),
+    OutputTooLarge { actual: usize, max: usize },
+    Io(String),
+}
+
+fn read_bounded_stream<R: std::io::Read>(mut reader: R, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::new();
+    let cap = (max_bytes as u64).saturating_add(1);
+    reader
+        .by_ref()
+        .take(cap)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("read subprocess pipe: {e}"))?;
+    Ok(buf)
+}
+
+fn run_bounded_subprocess(
+    cmd: &mut Command,
+    timeout_ms: u64,
+) -> Result<BoundedSubprocessOutput, SubprocessRunError> {
+    cmd.env_clear();
+    cmd.env("PATH", MINIMAL_SUBPROCESS_PATH);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| SubprocessRunError::Spawn(e.to_string()))?;
+
+    let stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| SubprocessRunError::Io("missing piped stdout".to_string()))?;
+    let stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| SubprocessRunError::Io("missing piped stderr".to_string()))?;
+
+    let out_handle = std::thread::spawn(move || read_bounded_stream(stdout_pipe, MAX_WITNESS_STDOUT_BYTES));
+    let err_handle = std::thread::spawn(move || read_bounded_stream(stderr_pipe, MAX_WITNESS_STDERR_BYTES));
+
+    let effective_timeout_ms = timeout_ms.max(1);
+    let max_polls = effective_timeout_ms
+        .saturating_add(SUBPROCESS_POLL_INTERVAL_MS.saturating_sub(1))
+        / SUBPROCESS_POLL_INTERVAL_MS;
+    let mut polls_elapsed = 0u64;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if polls_elapsed >= max_polls {
+                    match child.kill() {
+                        Ok(()) | Err(_) => {}
+                    }
+                    match child.wait() {
+                        Ok(_) | Err(_) => {}
+                    }
+                    match out_handle.join() {
+                        Ok(_) | Err(_) => {}
+                    }
+                    match err_handle.join() {
+                        Ok(_) | Err(_) => {}
+                    }
+                    return Err(SubprocessRunError::TimedOut(effective_timeout_ms));
+                }
+                std::thread::sleep(Duration::from_millis(SUBPROCESS_POLL_INTERVAL_MS));
+                polls_elapsed = polls_elapsed.saturating_add(1);
+            }
+            Err(e) => {
+                match child.kill() {
+                    Ok(()) | Err(_) => {}
+                }
+                match child.wait() {
+                    Ok(_) | Err(_) => {}
+                }
+                match out_handle.join() {
+                    Ok(_) | Err(_) => {}
+                }
+                match err_handle.join() {
+                    Ok(_) | Err(_) => {}
+                }
+                return Err(SubprocessRunError::Io(format!("try_wait failed: {e}")));
+            }
+        }
+    };
+
+    let stdout = out_handle
+        .join()
+        .map_err(|_| SubprocessRunError::Io("stdout reader thread panicked".to_string()))?
+        .map_err(SubprocessRunError::Io)?;
+    let _stderr = err_handle
+        .join()
+        .map_err(|_| SubprocessRunError::Io("stderr reader thread panicked".to_string()))?
+        .map_err(SubprocessRunError::Io)?;
+
+    if stdout.len() > MAX_WITNESS_STDOUT_BYTES {
+        return Err(SubprocessRunError::OutputTooLarge {
+            actual: stdout.len(),
+            max: MAX_WITNESS_STDOUT_BYTES,
+        });
+    }
+
+    Ok(BoundedSubprocessOutput {
+        exit_code: status.code(),
+        stdout,
+    })
+}
+
+fn reject_subprocess_error(err: SubprocessRunError, label: &str) -> AdmissionVerdict {
+    match err {
+        SubprocessRunError::Spawn(msg) => AdmissionVerdict::Rejected {
+            code: "E_WITNESS_SPAWN".to_string(),
+            reason: format!("failed invoking {label}: {msg}"),
+        },
+        SubprocessRunError::TimedOut(ms) => AdmissionVerdict::Rejected {
+            code: "E_WITNESS_TIMEOUT".to_string(),
+            reason: format!("{label} exceeded wall-clock timeout ({ms} ms)"),
+        },
+        SubprocessRunError::OutputTooLarge { actual, max } => AdmissionVerdict::Rejected {
+            code: "E_WITNESS_OUTPUT_TOO_LARGE".to_string(),
+            reason: format!("{label} stdout exceeded cap ({actual} > {max} bytes)"),
+        },
+        SubprocessRunError::Io(msg) => AdmissionVerdict::Rejected {
+            code: "E_WITNESS_IO".to_string(),
+            reason: format!("{label} subprocess I/O failed: {msg}"),
+        },
+    }
 }
 
 /// Real subprocess verifier calling `noble-witness-check verify-option-b-export --live-replay`.
@@ -241,11 +408,16 @@ pub fn parse_witness_check_output(
 }
 
 /// Strictly validate exit code + stdout JSON from `noble-witness-check verify-package-so --require-replayed`
-/// and bind the verdict to `bundle`.
+/// and bind the verdict to `bundle` AND the checker-verified LMS-signed `verified_manifest_stack_bytes`.
+///
+/// Never trusts untrusted `bundle.claimed_step_bound()` or `bundle.claimed_stack_bytes()` to stamp
+/// `AdmissionReceipt`: binds `proven_stack_bytes = verified_manifest_stack_bytes` and pins
+/// `proven_step_bound = PACKAGE_SO_PINNED_STEP_BOUND`.
 pub fn parse_package_so_witness_output(
     exit_code: Option<i32>,
     stdout: &[u8],
     bundle: &ImplBundle,
+    verified_manifest_stack_bytes: u64,
 ) -> AdmissionVerdict {
     if exit_code != Some(0) {
         return AdmissionVerdict::Rejected {
@@ -279,8 +451,11 @@ pub fn parse_package_so_witness_output(
         independent_kernel_verified,
         unverified_text_bytes,
         wx_clean,
-        so_blake3,
+        spec_id,
+        contract_id,
         abi_id,
+        so_blake3,
+        static_stack_bound_bytes,
         verification_mode,
         symbol_receipts,
     } = parsed;
@@ -345,37 +520,65 @@ pub fn parse_package_so_witness_output(
         };
     }
 
-    if let Some(ref abi_hex) = abi_id {
-        let checked_abi = match AbiId::parse_hex(abi_hex) {
-            Ok(a) => a,
-            Err(err) => {
-                return AdmissionVerdict::Rejected {
-                    code: "E_WITNESS_ABI_MISMATCH".to_string(),
-                    reason: format!("invalid checker abi_id `{abi_hex}`: {err}"),
-                };
-            }
-        };
-        if &checked_abi != bundle.abi_id() {
+    let checked_spec = match SpecId::parse_hex(&spec_id) {
+        Ok(s) => s,
+        Err(err) => {
             return AdmissionVerdict::Rejected {
-                code: "E_WITNESS_ABI_MISMATCH".to_string(),
-                reason: format!(
-                    "checker abi_id `{}` != bundle abi_id `{}`",
-                    checked_abi.to_hex(),
-                    bundle.abi_id().to_hex()
-                ),
-            };
-        }
-    }
-
-    let sr = match symbol_receipts {
-        Some(sr) => sr,
-        None => {
-            return AdmissionVerdict::Rejected {
-                code: "E_WITNESS_MISSING_SYMBOL_RECEIPTS".to_string(),
-                reason: "verify-package-so output missing symbol_receipts summary".to_string(),
+                code: "E_WITNESS_SPEC_MISMATCH".to_string(),
+                reason: format!("invalid checker spec_id `{spec_id}`: {err}"),
             };
         }
     };
+    if &checked_spec != bundle.spec_id() {
+        return AdmissionVerdict::Rejected {
+            code: "E_WITNESS_SPEC_MISMATCH".to_string(),
+            reason: format!(
+                "checker spec_id `{}` != bundle spec_id `{}`",
+                checked_spec.to_hex(),
+                bundle.spec_id().to_hex()
+            ),
+        };
+    }
+
+    let checked_contract = match ContractId::parse_hex(&contract_id) {
+        Ok(c) => c,
+        Err(err) => {
+            return AdmissionVerdict::Rejected {
+                code: "E_WITNESS_CONTRACT_MISMATCH".to_string(),
+                reason: format!("invalid checker contract_id `{contract_id}`: {err}"),
+            };
+        }
+    };
+    if &checked_contract != bundle.contract_id() {
+        return AdmissionVerdict::Rejected {
+            code: "E_WITNESS_CONTRACT_MISMATCH".to_string(),
+            reason: format!(
+                "checker contract_id `{}` != bundle contract_id `{}`",
+                checked_contract.to_hex(),
+                bundle.contract_id().to_hex()
+            ),
+        };
+    }
+
+    let checked_abi = match AbiId::parse_hex(&abi_id) {
+        Ok(a) => a,
+        Err(err) => {
+            return AdmissionVerdict::Rejected {
+                code: "E_WITNESS_ABI_MISMATCH".to_string(),
+                reason: format!("invalid checker abi_id `{abi_id}`: {err}"),
+            };
+        }
+    };
+    if &checked_abi != bundle.abi_id() {
+        return AdmissionVerdict::Rejected {
+            code: "E_WITNESS_ABI_MISMATCH".to_string(),
+            reason: format!(
+                "checker abi_id `{}` != bundle abi_id `{}`",
+                checked_abi.to_hex(),
+                bundle.abi_id().to_hex()
+            ),
+        };
+    }
 
     let PackageSoSymbolReceiptsWire {
         exported_symbol_count,
@@ -383,17 +586,38 @@ pub fn parse_package_so_witness_output(
         all_exported_symbols_bound,
         live_replayed: sr_live_replayed,
         bundle_blake3: sr_bundle_blake3,
-    } = sr;
+    } = symbol_receipts;
 
     if !all_exported_symbols_bound
         || exported_symbol_count == 0
         || exported_symbol_count != verified_symbol_count
-        || sr_live_replayed == Some(false)
+        || !sr_live_replayed
     {
         return AdmissionVerdict::Rejected {
             code: "E_WITNESS_SYMBOL_RECEIPTS_INCOMPLETE".to_string(),
             reason: format!(
-                "symbol_receipts not fully bound & live replayed (bound={all_exported_symbols_bound}, exported={exported_symbol_count}, verified={verified_symbol_count}, sr_live_replayed={sr_live_replayed:?})"
+                "symbol_receipts not fully bound & live replayed (bound={all_exported_symbols_bound}, exported={exported_symbol_count}, verified={verified_symbol_count}, sr_live_replayed={sr_live_replayed})"
+            ),
+        };
+    }
+
+    if let Some(stdout_stack) = static_stack_bound_bytes {
+        if stdout_stack != verified_manifest_stack_bytes {
+            return AdmissionVerdict::Rejected {
+                code: "E_WITNESS_STACK_BOUND_MISMATCH".to_string(),
+                reason: format!(
+                    "checker static_stack_bound_bytes ({stdout_stack}) != verified manifest stack bound ({verified_manifest_stack_bytes})"
+                ),
+            };
+        }
+    }
+
+    if bundle.claimed_stack_bytes() < verified_manifest_stack_bytes {
+        return AdmissionVerdict::Rejected {
+            code: "E_WITNESS_STACK_CLAIM_BELOW_PROVEN".to_string(),
+            reason: format!(
+                "bundle claimed_stack_bytes ({}) is below verified manifest static_stack_bound_bytes ({verified_manifest_stack_bytes})",
+                bundle.claimed_stack_bytes()
             ),
         };
     }
@@ -401,15 +625,15 @@ pub fn parse_package_so_witness_output(
     let mode_str = verification_mode.unwrap_or_else(|| "live_option_b_dual_kernel_replayed".to_string());
     let sr_b3 = sr_bundle_blake3.unwrap_or_else(|| "unreported".to_string());
     let summary = format!(
-        "noble-witness-check:verify-package-so:{mode_str}:syms={verified_symbol_count}/{exported_symbol_count}:bundle={sr_b3}"
+        "noble-witness-check:verify-package-so:{mode_str}:syms={verified_symbol_count}/{exported_symbol_count}:stack={verified_manifest_stack_bytes}:bundle={sr_b3}"
     );
 
     AdmissionVerdict::Verified(AdmissionReceipt::from_live_verified_verdict(
-        bundle.abi_id().clone(),
+        checked_abi,
         checked_so_hash,
         bundle.bundle_blake3().clone(),
-        bundle.claimed_step_bound(),
-        bundle.claimed_stack_bytes(),
+        PACKAGE_SO_PINNED_STEP_BOUND,
+        verified_manifest_stack_bytes,
         summary,
     ))
 }
@@ -470,7 +694,7 @@ impl AdmissionVerifierPort for SubprocessWitnessVerifier {
             cmd.arg("--lean-bin").arg(lean_bin);
         }
 
-        let output_res = cmd.output();
+        let output_res = run_bounded_subprocess(&mut cmd, self.config.timeout_ms);
         if let Err(cleanup_err) = cleanup_staged_file(&ndjson_path) {
             return AdmissionVerdict::Rejected {
                 code: "E_STAGING_CLEANUP".to_string(),
@@ -479,11 +703,8 @@ impl AdmissionVerifierPort for SubprocessWitnessVerifier {
         }
 
         match output_res {
-            Ok(out) => parse_witness_check_output(out.status.code(), &out.stdout, bundle),
-            Err(err) => AdmissionVerdict::Rejected {
-                code: "E_WITNESS_SPAWN".to_string(),
-                reason: format!("failed invoking noble-witness-check: {err}"),
-            },
+            Ok(out) => parse_witness_check_output(out.exit_code, &out.stdout, bundle),
+            Err(err) => reject_subprocess_error(err, "noble-witness-check"),
         }
     }
 }
@@ -500,14 +721,71 @@ impl AdmissionVerifierPort for SubprocessPackageSoVerifier {
             }
         };
 
+        // Read the LMS-signed manifest ONCE into memory (zero TOCTOU), extract
+        // `static_stack_bound_bytes`, and stage those exact bytes for `noble-witness-check`
+        // to cryptographically verify its LMS signature against.
+        let manifest_bytes = match read_regular_file_nofollow(
+            &self.config.manifest_path,
+            MAX_PACKAGE_SO_MANIFEST_BYTES,
+        ) {
+            Ok(bytes) => bytes,
+            Err(ReadRegularFileError::SymlinkAttack(msg)) => {
+                return AdmissionVerdict::Rejected {
+                    code: "E_WITNESS_MANIFEST_SYMLINK".to_string(),
+                    reason: msg,
+                };
+            }
+            Err(ReadRegularFileError::Other) => {
+                return AdmissionVerdict::Rejected {
+                    code: "E_WITNESS_MANIFEST_READ".to_string(),
+                    reason: format!(
+                        "failed reading package-so manifest `{}`",
+                        self.config.manifest_path.display()
+                    ),
+                };
+            }
+        };
+        if let Err(err) = reject_duplicate_json_keys(&manifest_bytes) {
+            return AdmissionVerdict::Rejected {
+                code: "E_WITNESS_MANIFEST_JSON".to_string(),
+                reason: err.to_string(),
+            };
+        }
+        let manifest_stack: PackageSoManifestStackWire = match serde_json::from_slice(&manifest_bytes) {
+            Ok(m) => m,
+            Err(err) => {
+                return AdmissionVerdict::Rejected {
+                    code: "E_WITNESS_MANIFEST_JSON".to_string(),
+                    reason: format!("package-so manifest missing static_stack_bound_bytes: {err}"),
+                };
+            }
+        };
+        let verified_manifest_stack_bytes = manifest_stack.static_stack_bound_bytes;
+
         let seq = NEXT_STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
         let so_path = staging_dir.join(format!(
             "candidate-{}-{}-{seq}.so",
             std::process::id(),
             bundle.bundle_blake3().to_hex()
         ));
+        let staged_manifest_path = staging_dir.join(format!(
+            "candidate-{}-{}-{seq}.manifest.json",
+            std::process::id(),
+            bundle.bundle_blake3().to_hex()
+        ));
 
         if let Err(reason) = write_new_nofollow_temp_mode(&so_path, bundle.artifact_bytes(), None) {
+            return AdmissionVerdict::Rejected {
+                code: "E_STAGING_WRITE".to_string(),
+                reason,
+            };
+        }
+        if let Err(reason) =
+            write_new_nofollow_temp_mode(&staged_manifest_path, &manifest_bytes, None)
+        {
+            match cleanup_staged_file(&so_path) {
+                Ok(()) | Err(_) => {}
+            }
             return AdmissionVerdict::Rejected {
                 code: "E_STAGING_WRITE".to_string(),
                 reason,
@@ -519,7 +797,7 @@ impl AdmissionVerifierPort for SubprocessPackageSoVerifier {
             .arg("--so")
             .arg(&so_path)
             .arg("--manifest")
-            .arg(&self.config.manifest_path)
+            .arg(&staged_manifest_path)
             .arg("--lms-pubkey-hex")
             .arg(&self.config.lms_pubkey_hex)
             .arg("--symbol-receipts")
@@ -543,8 +821,10 @@ impl AdmissionVerifierPort for SubprocessPackageSoVerifier {
             cmd.arg("--leanchecker-paranoid-bin").arg(paranoid_bin);
         }
 
-        let output_res = cmd.output();
-        if let Err(cleanup_err) = cleanup_staged_file(&so_path) {
+        let output_res = run_bounded_subprocess(&mut cmd, self.config.timeout_ms);
+        let so_cleanup = cleanup_staged_file(&so_path);
+        let manifest_cleanup = cleanup_staged_file(&staged_manifest_path);
+        if let Err(cleanup_err) = so_cleanup.and(manifest_cleanup) {
             return AdmissionVerdict::Rejected {
                 code: "E_STAGING_CLEANUP".to_string(),
                 reason: cleanup_err,
@@ -552,11 +832,13 @@ impl AdmissionVerifierPort for SubprocessPackageSoVerifier {
         }
 
         match output_res {
-            Ok(out) => parse_package_so_witness_output(out.status.code(), &out.stdout, bundle),
-            Err(err) => AdmissionVerdict::Rejected {
-                code: "E_WITNESS_SPAWN".to_string(),
-                reason: format!("failed invoking noble-witness-check verify-package-so: {err}"),
-            },
+            Ok(out) => parse_package_so_witness_output(
+                out.exit_code,
+                &out.stdout,
+                bundle,
+                verified_manifest_stack_bytes,
+            ),
+            Err(err) => reject_subprocess_error(err, "noble-witness-check verify-package-so"),
         }
     }
 }
@@ -689,8 +971,10 @@ mod tests {
             "independent_kernel_verified": true,
             "unverified_text_bytes": 0,
             "wx_clean": true,
-            "so_blake3": bundle.artifact_blake3().to_hex(),
+            "spec_id": bundle.spec_id().to_hex(),
+            "contract_id": bundle.contract_id().to_hex(),
             "abi_id": bundle.abi_id().to_hex(),
+            "so_blake3": bundle.artifact_blake3().to_hex(),
             "verification_mode": "live_option_b_dual_kernel_replayed",
             "symbol_receipts": {
                 "exported_symbol_count": 4,
@@ -701,16 +985,23 @@ mod tests {
             }
         });
         let raw = serde_json::to_vec(&ok_json).unwrap();
-        assert!(matches!(
-            parse_package_so_witness_output(Some(0), &raw, &bundle),
-            AdmissionVerdict::Verified(_)
-        ));
+        let verdict = parse_package_so_witness_output(Some(0), &raw, &bundle, 32);
+        match verdict {
+            AdmissionVerdict::Verified(receipt) => {
+                assert_eq!(receipt.proven_step_bound(), PACKAGE_SO_PINNED_STEP_BOUND);
+                assert_eq!(receipt.proven_stack_bytes(), 32);
+            }
+            other => panic!("expected verified verdict, got {other:?}"),
+        }
     }
 
     #[test]
     fn package_so_rejects_offline_unreplayed_unverified_text_wx_mismatch_and_dup_keys() {
         let bundle = sample_bundle();
         let art = bundle.artifact_blake3().to_hex();
+        let spec = bundle.spec_id().to_hex();
+        let contract = bundle.contract_id().to_hex();
+        let abi = bundle.abi_id().to_hex();
 
         let offline = serde_json::json!({
             "status": "offline_symbol_receipts_format_validated",
@@ -720,15 +1011,19 @@ mod tests {
             "independent_kernel_verified": false,
             "unverified_text_bytes": 0,
             "wx_clean": true,
+            "spec_id": spec,
+            "contract_id": contract,
+            "abi_id": abi,
             "so_blake3": art,
             "symbol_receipts": {
                 "exported_symbol_count": 4,
                 "verified_symbol_count": 4,
-                "all_exported_symbols_bound": true
+                "all_exported_symbols_bound": true,
+                "live_replayed": false
             }
         });
         assert!(matches!(
-            parse_package_so_witness_output(Some(0), &serde_json::to_vec(&offline).unwrap(), &bundle),
+            parse_package_so_witness_output(Some(0), &serde_json::to_vec(&offline).unwrap(), &bundle, 32),
             AdmissionVerdict::Rejected { ref code, .. } if code == "E_UNREPLAYED_STATUS"
         ));
 
@@ -740,15 +1035,19 @@ mod tests {
             "independent_kernel_verified": true,
             "unverified_text_bytes": 0,
             "wx_clean": true,
+            "spec_id": spec,
+            "contract_id": contract,
+            "abi_id": abi,
             "so_blake3": art,
             "symbol_receipts": {
                 "exported_symbol_count": 4,
                 "verified_symbol_count": 4,
-                "all_exported_symbols_bound": true
+                "all_exported_symbols_bound": true,
+                "live_replayed": true
             }
         });
         assert!(matches!(
-            parse_package_so_witness_output(Some(0), &serde_json::to_vec(&not_replayed).unwrap(), &bundle),
+            parse_package_so_witness_output(Some(0), &serde_json::to_vec(&not_replayed).unwrap(), &bundle, 32),
             AdmissionVerdict::Rejected { ref code, .. } if code == "E_WITNESS_NOT_ADMITTED"
         ));
 
@@ -760,15 +1059,19 @@ mod tests {
             "independent_kernel_verified": true,
             "unverified_text_bytes": 16,
             "wx_clean": true,
+            "spec_id": spec,
+            "contract_id": contract,
+            "abi_id": abi,
             "so_blake3": art,
             "symbol_receipts": {
                 "exported_symbol_count": 4,
                 "verified_symbol_count": 4,
-                "all_exported_symbols_bound": true
+                "all_exported_symbols_bound": true,
+                "live_replayed": true
             }
         });
         assert!(matches!(
-            parse_package_so_witness_output(Some(0), &serde_json::to_vec(&unverified_text).unwrap(), &bundle),
+            parse_package_so_witness_output(Some(0), &serde_json::to_vec(&unverified_text).unwrap(), &bundle, 32),
             AdmissionVerdict::Rejected { ref code, .. } if code == "E_WITNESS_UNVERIFIED_TEXT_BYTES"
         ));
 
@@ -780,15 +1083,19 @@ mod tests {
             "independent_kernel_verified": true,
             "unverified_text_bytes": 0,
             "wx_clean": false,
+            "spec_id": spec,
+            "contract_id": contract,
+            "abi_id": abi,
             "so_blake3": art,
             "symbol_receipts": {
                 "exported_symbol_count": 4,
                 "verified_symbol_count": 4,
-                "all_exported_symbols_bound": true
+                "all_exported_symbols_bound": true,
+                "live_replayed": true
             }
         });
         assert!(matches!(
-            parse_package_so_witness_output(Some(0), &serde_json::to_vec(&wx_bad).unwrap(), &bundle),
+            parse_package_so_witness_output(Some(0), &serde_json::to_vec(&wx_bad).unwrap(), &bundle, 32),
             AdmissionVerdict::Rejected { ref code, .. } if code == "E_WITNESS_WX_VIOLATION"
         ));
 
@@ -800,15 +1107,19 @@ mod tests {
             "independent_kernel_verified": true,
             "unverified_text_bytes": 0,
             "wx_clean": true,
+            "spec_id": spec,
+            "contract_id": contract,
+            "abi_id": abi,
             "so_blake3": Blake3Hex32::of_bytes(b"different-so").to_hex(),
             "symbol_receipts": {
                 "exported_symbol_count": 4,
                 "verified_symbol_count": 4,
-                "all_exported_symbols_bound": true
+                "all_exported_symbols_bound": true,
+                "live_replayed": true
             }
         });
         assert!(matches!(
-            parse_package_so_witness_output(Some(0), &serde_json::to_vec(&wrong_hash).unwrap(), &bundle),
+            parse_package_so_witness_output(Some(0), &serde_json::to_vec(&wrong_hash).unwrap(), &bundle, 32),
             AdmissionVerdict::Rejected { ref code, .. } if code == "E_WITNESS_SO_HASH_MISMATCH"
         ));
 
@@ -820,24 +1131,281 @@ mod tests {
             "independent_kernel_verified": true,
             "unverified_text_bytes": 0,
             "wx_clean": true,
+            "spec_id": spec,
+            "contract_id": contract,
+            "abi_id": abi,
             "so_blake3": art,
             "symbol_receipts": {
                 "exported_symbol_count": 4,
                 "verified_symbol_count": 3,
-                "all_exported_symbols_bound": true
+                "all_exported_symbols_bound": true,
+                "live_replayed": true
             }
         });
         assert!(matches!(
-            parse_package_so_witness_output(Some(0), &serde_json::to_vec(&partial_syms).unwrap(), &bundle),
+            parse_package_so_witness_output(Some(0), &serde_json::to_vec(&partial_syms).unwrap(), &bundle, 32),
             AdmissionVerdict::Rejected { ref code, .. } if code == "E_WITNESS_SYMBOL_RECEIPTS_INCOMPLETE"
         ));
 
         let dup_raw = format!(
-            "{{\"status\":\"rejected\",\"status\":\"verified_live_replayed\",\"admitted\":true,\"verified\":true,\"live_replayed\":true,\"independent_kernel_verified\":true,\"unverified_text_bytes\":0,\"wx_clean\":true,\"so_blake3\":\"{art}\",\"symbol_receipts\":{{\"exported_symbol_count\":1,\"verified_symbol_count\":1,\"all_exported_symbols_bound\":true}}}}"
+            "{{\"status\":\"rejected\",\"status\":\"verified_live_replayed\",\"admitted\":true,\"verified\":true,\"live_replayed\":true,\"independent_kernel_verified\":true,\"unverified_text_bytes\":0,\"wx_clean\":true,\"spec_id\":\"{spec}\",\"contract_id\":\"{contract}\",\"abi_id\":\"{abi}\",\"so_blake3\":\"{art}\",\"symbol_receipts\":{{\"exported_symbol_count\":1,\"verified_symbol_count\":1,\"all_exported_symbols_bound\":true,\"live_replayed\":true}}}}"
         );
         assert!(matches!(
-            parse_package_so_witness_output(Some(0), dup_raw.as_bytes(), &bundle),
+            parse_package_so_witness_output(Some(0), dup_raw.as_bytes(), &bundle, 32),
             AdmissionVerdict::Rejected { ref code, .. } if code == "E_WITNESS_JSON_STRUCTURE"
         ));
+    }
+
+    #[test]
+    fn package_so_rejects_omitted_or_mismatched_identity_and_prevents_downgrade_hotswap() {
+        use crate::core::{InMemorySlotTable, SlotTablePort, SwapOutcome, WorldStoreSyncEngine};
+
+        let spec_id = SpecId::from_digest(Blake3Hex32::of_bytes(b"pkg-spec"));
+        let contract_id = ContractId::from_digest(Blake3Hex32::of_bytes(b"pkg-contract"));
+        let abi_id = AbiId::from_digest(Blake3Hex32::of_bytes(b"pkg-abi"));
+
+        let new_so = ImplBundle::build(ImplBundleParams {
+            spec_id: spec_id.clone(),
+            contract_id: contract_id.clone(),
+            abi_id: abi_id.clone(),
+            isa_required: IsaTarget::X86_64Avx512,
+            claimed_step_bound: 500,
+            claimed_stack_bytes: 128,
+            artifact_bytes: vec![0x7f, b'E', b'L', b'F', 0x02, 0xc3],
+            witness_payload: "new".to_string(),
+        })
+        .unwrap();
+
+        // 1. Omitted abi_id or omitted symbol_receipts.live_replayed MUST fail JSON parse (zero Option bypass!)
+        let missing_abi = serde_json::json!({
+            "status": "verified_live_replayed",
+            "admitted": true,
+            "verified": true,
+            "live_replayed": true,
+            "independent_kernel_verified": true,
+            "unverified_text_bytes": 0,
+            "wx_clean": true,
+            "spec_id": spec_id.to_hex(),
+            "contract_id": contract_id.to_hex(),
+            "so_blake3": new_so.artifact_blake3().to_hex(),
+            "symbol_receipts": {
+                "exported_symbol_count": 4,
+                "verified_symbol_count": 4,
+                "all_exported_symbols_bound": true,
+                "live_replayed": true
+            }
+        });
+        assert!(matches!(
+            parse_package_so_witness_output(Some(0), &serde_json::to_vec(&missing_abi).unwrap(), &new_so, 128),
+            AdmissionVerdict::Rejected { ref code, .. } if code == "E_WITNESS_JSON_PARSE"
+        ));
+
+        let missing_sr_replayed = serde_json::json!({
+            "status": "verified_live_replayed",
+            "admitted": true,
+            "verified": true,
+            "live_replayed": true,
+            "independent_kernel_verified": true,
+            "unverified_text_bytes": 0,
+            "wx_clean": true,
+            "spec_id": spec_id.to_hex(),
+            "contract_id": contract_id.to_hex(),
+            "abi_id": abi_id.to_hex(),
+            "so_blake3": new_so.artifact_blake3().to_hex(),
+            "symbol_receipts": {
+                "exported_symbol_count": 4,
+                "verified_symbol_count": 4,
+                "all_exported_symbols_bound": true
+            }
+        });
+        assert!(matches!(
+            parse_package_so_witness_output(Some(0), &serde_json::to_vec(&missing_sr_replayed).unwrap(), &new_so, 128),
+            AdmissionVerdict::Rejected { ref code, .. } if code == "E_WITNESS_JSON_PARSE"
+        ));
+
+        // 2. Mismatched spec_id / contract_id / abi_id MUST fail closed!
+        let wrong_spec = serde_json::json!({
+            "status": "verified_live_replayed",
+            "admitted": true,
+            "verified": true,
+            "live_replayed": true,
+            "independent_kernel_verified": true,
+            "unverified_text_bytes": 0,
+            "wx_clean": true,
+            "spec_id": Blake3Hex32::of_bytes(b"other-spec").to_hex(),
+            "contract_id": contract_id.to_hex(),
+            "abi_id": abi_id.to_hex(),
+            "so_blake3": new_so.artifact_blake3().to_hex(),
+            "symbol_receipts": {
+                "exported_symbol_count": 4,
+                "verified_symbol_count": 4,
+                "all_exported_symbols_bound": true,
+                "live_replayed": true
+            }
+        });
+        assert!(matches!(
+            parse_package_so_witness_output(Some(0), &serde_json::to_vec(&wrong_spec).unwrap(), &new_so, 128),
+            AdmissionVerdict::Rejected { ref code, .. } if code == "E_WITNESS_SPEC_MISMATCH"
+        ));
+
+        // 3. Install verified new_so (verified manifest stack = 128 B).
+        let new_ok_json = serde_json::json!({
+            "status": "verified_live_replayed",
+            "admitted": true,
+            "verified": true,
+            "live_replayed": true,
+            "independent_kernel_verified": true,
+            "unverified_text_bytes": 0,
+            "wx_clean": true,
+            "spec_id": spec_id.to_hex(),
+            "contract_id": contract_id.to_hex(),
+            "abi_id": abi_id.to_hex(),
+            "so_blake3": new_so.artifact_blake3().to_hex(),
+            "symbol_receipts": {
+                "exported_symbol_count": 4,
+                "verified_symbol_count": 4,
+                "all_exported_symbols_bound": true,
+                "live_replayed": true
+            }
+        });
+        let new_receipt = match parse_package_so_witness_output(
+            Some(0),
+            &serde_json::to_vec(&new_ok_json).unwrap(),
+            &new_so,
+            128,
+        ) {
+            AdmissionVerdict::Verified(r) => r,
+            other => panic!("expected verified new_so, got {other:?}"),
+        };
+        let mut engine = WorldStoreSyncEngine::new();
+        engine.subscribe(abi_id.clone());
+        let mut slots = InMemorySlotTable::new();
+        assert!(matches!(
+            engine.admit_verified_receipt(new_so.clone(), new_receipt, &mut slots).unwrap(),
+            SwapOutcome::InstalledInitial { .. }
+        ));
+
+        // 4. Byzantine peer wraps older verified .so (manifest stack = 256 B) with
+        //    claimed_step_bound = 0, claimed_stack_bytes = 0 -> MUST BE REJECTED fail-closed!
+        let downgrade_zero = ImplBundle::build(ImplBundleParams {
+            spec_id: spec_id.clone(),
+            contract_id: contract_id.clone(),
+            abi_id: abi_id.clone(),
+            isa_required: IsaTarget::X86_64Avx512,
+            claimed_step_bound: 0,
+            claimed_stack_bytes: 0,
+            artifact_bytes: vec![0x7f, b'E', b'L', b'F', 0x01, 0xc3],
+            witness_payload: "old".to_string(),
+        })
+        .unwrap();
+        let old_ok_json = serde_json::json!({
+            "status": "verified_live_replayed",
+            "admitted": true,
+            "verified": true,
+            "live_replayed": true,
+            "independent_kernel_verified": true,
+            "unverified_text_bytes": 0,
+            "wx_clean": true,
+            "spec_id": spec_id.to_hex(),
+            "contract_id": contract_id.to_hex(),
+            "abi_id": abi_id.to_hex(),
+            "so_blake3": downgrade_zero.artifact_blake3().to_hex(),
+            "symbol_receipts": {
+                "exported_symbol_count": 4,
+                "verified_symbol_count": 4,
+                "all_exported_symbols_bound": true,
+                "live_replayed": true
+            }
+        });
+        assert!(matches!(
+            parse_package_so_witness_output(Some(0), &serde_json::to_vec(&old_ok_json).unwrap(), &downgrade_zero, 256),
+            AdmissionVerdict::Rejected { ref code, .. } if code == "E_WITNESS_STACK_CLAIM_BELOW_PROVEN"
+        ));
+
+        // 5. Even if Byzantine peer sets claimed_stack_bytes = 256 and claimed_step_bound = 0,
+        //    proven_step_bound is pinned (u64::MAX) and proven_stack_bytes is 256 (> 128), so
+        //    the active slot MUST NOT downgrade!
+        let downgrade_step0 = ImplBundle::build(ImplBundleParams {
+            spec_id: spec_id.clone(),
+            contract_id: contract_id.clone(),
+            abi_id: abi_id.clone(),
+            isa_required: IsaTarget::X86_64Avx512,
+            claimed_step_bound: 0,
+            claimed_stack_bytes: 256,
+            artifact_bytes: vec![0x7f, b'E', b'L', b'F', 0x01, 0xc3],
+            witness_payload: "old".to_string(),
+        })
+        .unwrap();
+        let old_receipt = match parse_package_so_witness_output(
+            Some(0),
+            &serde_json::to_vec(&old_ok_json).unwrap(),
+            &downgrade_step0,
+            256,
+        ) {
+            AdmissionVerdict::Verified(r) => r,
+            other => panic!("expected verified old_so, got {other:?}"),
+        };
+        assert_eq!(old_receipt.proven_step_bound(), PACKAGE_SO_PINNED_STEP_BOUND);
+        assert_eq!(old_receipt.proven_stack_bytes(), 256);
+        assert!(matches!(
+            engine.admit_verified_receipt(downgrade_step0, old_receipt, &mut slots).unwrap(),
+            SwapOutcome::RetainedCurrent { .. }
+        ));
+        assert_eq!(
+            slots.current_slot(&abi_id).unwrap().artifact_blake3(),
+            new_so.artifact_blake3(),
+            "Byzantine peer MUST NOT force downgrade hot-swap via forged claimed_step_bound=0"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn subprocess_runner_enforces_env_clear_timeout_and_stdout_cap() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "noble-iroh-subproc-hardening-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Timeout enforcement: sleeping child killed promptly with E_WITNESS_TIMEOUT.
+        let sleep_script = dir.join("hang.sh");
+        fs::write(&sleep_script, "#!/usr/bin/env bash\nsleep 5\n").unwrap();
+        fs::set_permissions(&sleep_script, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut hang_cmd = Command::new(&sleep_script);
+        let hang_res = run_bounded_subprocess(&mut hang_cmd, 120);
+        assert!(matches!(hang_res, Err(SubprocessRunError::TimedOut(_))));
+
+        // 2. env_clear() enforcement: parent env vars other than PATH are absent.
+        let env_script = dir.join("check-env.sh");
+        fs::write(&env_script, "#!/usr/bin/env bash\nenv | wc -l\n").unwrap();
+        fs::set_permissions(&env_script, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut env_cmd = Command::new(&env_script);
+        let env_out = run_bounded_subprocess(&mut env_cmd, 5_000).unwrap();
+        let line_count: usize = std::str::from_utf8(&env_out.stdout)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(
+            line_count <= 4,
+            "env_clear() should leave only minimal PATH (+ shell baseline), got {line_count} vars"
+        );
+
+        // 3. Bounded stdout cap: > 1 MiB output rejected fail-closed with OutputTooLarge.
+        let flood_script = dir.join("flood.sh");
+        fs::write(
+            &flood_script,
+            "#!/usr/bin/env bash\nhead -c 1100000 /dev/zero | tr '\\0' 'A'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&flood_script, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut flood_cmd = Command::new(&flood_script);
+        let flood_res = run_bounded_subprocess(&mut flood_cmd, 5_000);
+        assert!(matches!(flood_res, Err(SubprocessRunError::OutputTooLarge { .. })));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

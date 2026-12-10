@@ -17,7 +17,7 @@ use noble_iroh_store::core::{
     InMemorySlotTable, IsaTarget, SlotTablePort, SpecId, WorldStoreSyncEngine,
 };
 use noble_iroh_store::disk_store::{
-    gc_unreferenced_blobs, DataDirLayout, DiskBlobStore, DiskDocIndex,
+    gc_unreferenced_blobs, write_file_atomic_nofollow, DataDirLayout, DiskBlobStore, DiskDocIndex,
 };
 use noble_iroh_store::fs_slot::{run_watch_sync_bounded, AtomicFsSlotTable};
 use noble_iroh_store::gossip_mesh::{GossipMeshConfig, GossipMeshNode, PeerExchangePolicy};
@@ -392,23 +392,9 @@ fn build_daemon_verifier(
 }
 
 fn write_status_file(path: &Path, value: &serde_json::Value) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("create status parent dir `{}`: {e}", parent.display()))?;
-        }
-    }
     let bytes = serde_json::to_vec_pretty(value)
         .map_err(|e| format!("serialize daemon status: {e}"))?;
-    let file_name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "status.json".to_string());
-    let tmp = path.with_file_name(format!(".{file_name}.tmp.{}", process::id()));
-    fs::write(&tmp, &bytes).map_err(|e| format!("write status tmp `{}`: {e}", tmp.display()))?;
-    fs::rename(&tmp, path)
-        .map_err(|e| format!("rename status `{}` -> `{}`: {e}", tmp.display(), path.display()))?;
-    Ok(())
+    write_file_atomic_nofollow(path, &bytes).map_err(|e| e.to_string())
 }
 
 #[cfg(unix)]

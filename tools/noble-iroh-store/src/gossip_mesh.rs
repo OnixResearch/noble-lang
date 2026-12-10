@@ -10,7 +10,7 @@
 //! cost-claim checked, and verified across `AdmissionVerifierPort` BEFORE it
 //! is persisted to disk, committed to any local slot, or re-gossiped to peers.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -18,6 +18,7 @@ use std::time::Duration;
 use iroh::endpoint::presets;
 use iroh::{Endpoint, EndpointAddr, EndpointId};
 use serde::{Deserialize, Serialize};
+use tokio::sync::Semaphore;
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::core::{
@@ -45,6 +46,20 @@ pub const MAX_GOSSIP_FRAME_BYTES: usize = 256 * 1024;
 pub const MAX_GOSSIP_PEERS_PER_MSG: usize = 64;
 /// Hard cap on subscribed ABI hex strings included in a single `GossipHello`.
 pub const MAX_GOSSIP_ABIS_PER_HELLO: usize = 128;
+/// Hard cap on concurrent inbound QUIC connections handled by `spawn_accept_loop`.
+pub const MAX_CONCURRENT_QUIC_CONNS: usize = 64;
+/// Hard cap on concurrent inbound QUIC bidirectional streams across all connections.
+pub const MAX_CONCURRENT_QUIC_STREAMS: usize = 256;
+/// Hard cap on concurrent blocking `AdmissionVerifierPort` subprocess jobs.
+pub const MAX_CONCURRENT_VERIFIER_JOBS: usize = 8;
+/// Hard cap on concurrent in-flight announcement fetch/verify operations.
+pub const MAX_IN_FLIGHT_ANNOUNCES: usize = 256;
+/// Hard cap on transitive non-seed peers accepted from any single peer `EndpointId`.
+pub const MAX_LEARNED_PEERS_PER_SENDER: usize = 8;
+/// Number of invalid/malicious announcements from one peer before strike backoff triggers.
+pub const MAX_PEER_STRIKES_BEFORE_BACKOFF: u32 = 4;
+/// Hard cap on tracked per-peer strike/intake state records.
+pub const MAX_TRACKED_PEER_RECORDS: usize = 512;
 
 const GOSSIP_STATUS_OK: u8 = 0x00;
 const GOSSIP_STATUS_ERR: u8 = 0x01;
@@ -158,10 +173,62 @@ pub struct GossipMeshConfig {
 type AnnounceDedupKey = (BundleHash, AbiId, u64, u64);
 type QuarantineKey = (BundleHash, AbiId);
 
+/// Bounded FIFO-evicting map for per-peer strike and transitive intake tracking.
+#[derive(Debug, Clone)]
+struct BoundedPeerMap<V> {
+    capacity: usize,
+    map: BTreeMap<EndpointId, V>,
+    order: VecDeque<EndpointId>,
+}
+
+impl<V> BoundedPeerMap<V> {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            map: BTreeMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn get(&self, id: &EndpointId) -> Option<&V> {
+        self.map.get(id)
+    }
+
+    fn get_mut(&mut self, id: &EndpointId) -> Option<&mut V> {
+        self.map.get_mut(id)
+    }
+
+    fn insert(&mut self, id: EndpointId, value: V) {
+        if let std::collections::btree_map::Entry::Occupied(mut e) = self.map.entry(id) {
+            e.insert(value);
+            return;
+        }
+        while self.map.len() >= self.capacity {
+            if let Some(oldest) = self.order.pop_front() {
+                self.map.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.map.insert(id, value);
+        self.order.push_back(id);
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PeerStrikeRecord {
+    strikes: u32,
+    blocked_until_epoch: u64,
+}
+
 struct MeshInnerState {
     peer_book: DiskPeerBook,
     seen_announces: BoundedKeySet<AnnounceDedupKey>,
+    in_flight_announces: BTreeSet<AnnounceDedupKey>,
     quarantined: BoundedKeySet<QuarantineKey>,
+    peer_strikes: BoundedPeerMap<PeerStrikeRecord>,
+    learned_peers_by_sender: BoundedPeerMap<usize>,
+    backoff_epoch: u64,
     engine: WorldStoreSyncEngine,
     slots: AtomicFsSlotTable,
     peer_exchange: PeerExchangePolicy,
@@ -170,6 +237,77 @@ struct MeshInnerState {
     announces_quarantined: u64,
     announces_deduped: u64,
     slots_admitted_or_swapped: u64,
+}
+
+impl MeshInnerState {
+    fn is_peer_rate_limited(&self, peer_id: &EndpointId) -> bool {
+        match self.peer_strikes.get(peer_id) {
+            Some(rec) => rec.blocked_until_epoch > self.backoff_epoch,
+            None => false,
+        }
+    }
+
+    fn record_peer_strike(&mut self, peer_id: EndpointId) -> u32 {
+        let next_strikes = self
+            .peer_strikes
+            .get(&peer_id)
+            .map(|r| r.strikes.saturating_add(1))
+            .unwrap_or(1);
+        let blocked_until_epoch = if next_strikes >= MAX_PEER_STRIKES_BEFORE_BACKOFF {
+            let exp = next_strikes
+                .saturating_sub(MAX_PEER_STRIKES_BEFORE_BACKOFF)
+                .min(6);
+            let rounds = 2u64.saturating_pow(exp);
+            self.backoff_epoch.saturating_add(rounds)
+        } else {
+            0
+        };
+        self.peer_strikes.insert(
+            peer_id,
+            PeerStrikeRecord {
+                strikes: next_strikes,
+                blocked_until_epoch,
+            },
+        );
+        next_strikes
+    }
+
+    fn try_learn_transitive_peer(&mut self, sender_id: EndpointId, candidate: EndpointAddr) -> bool {
+        if self.peer_book.contains(&candidate.id) {
+            return self.peer_book.upsert_learned_peer(candidate);
+        }
+        let used = self
+            .learned_peers_by_sender
+            .get(&sender_id)
+            .copied()
+            .unwrap_or(0);
+        if used >= MAX_LEARNED_PEERS_PER_SENDER {
+            return false;
+        }
+        if self.peer_book.upsert_learned_peer(candidate) {
+            let next = used.saturating_add(1);
+            if let Some(slot) = self.learned_peers_by_sender.get_mut(&sender_id) {
+                *slot = next;
+            } else {
+                self.learned_peers_by_sender.insert(sender_id, next);
+            }
+            return true;
+        }
+        false
+    }
+}
+
+struct InFlightGuard {
+    state: Arc<Mutex<MeshInnerState>>,
+    key: AnnounceDedupKey,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.in_flight_announces.remove(&self.key);
+        }
+    }
 }
 
 /// Persistent multi-hop gossip & world-store node running over real `iroh 1.5.0` QUIC.
@@ -181,6 +319,9 @@ pub struct GossipMeshNode {
     docs: DiskDocIndex,
     verifier: Arc<dyn AdmissionVerifierPort + Send + Sync>,
     state: Arc<Mutex<MeshInnerState>>,
+    conn_sem: Arc<Semaphore>,
+    stream_sem: Arc<Semaphore>,
+    verifier_sem: Arc<Semaphore>,
 }
 
 impl GossipMeshNode {
@@ -219,7 +360,7 @@ impl GossipMeshNode {
         let self_id = endpoint.id();
         let mut peer_book_changed = false;
         for peer in seed_peers {
-            if peer.id != self_id && peer_book.upsert_peer(peer) {
+            if peer.id != self_id && peer_book.register_seed_peer(peer) {
                 peer_book_changed = true;
             }
         }
@@ -235,7 +376,11 @@ impl GossipMeshNode {
         let state = Arc::new(Mutex::new(MeshInnerState {
             peer_book,
             seen_announces: BoundedKeySet::new(MAX_GOSSIP_INV_ENTRIES),
+            in_flight_announces: BTreeSet::new(),
             quarantined: BoundedKeySet::new(MAX_GOSSIP_INV_ENTRIES),
+            peer_strikes: BoundedPeerMap::new(MAX_TRACKED_PEER_RECORDS),
+            learned_peers_by_sender: BoundedPeerMap::new(MAX_TRACKED_PEER_RECORDS),
+            backoff_epoch: 0,
             engine,
             slots,
             peer_exchange,
@@ -254,6 +399,9 @@ impl GossipMeshNode {
                 docs,
                 verifier,
                 state,
+                conn_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_QUIC_CONNS)),
+                stream_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_QUIC_STREAMS)),
+                verifier_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_VERIFIER_JOBS)),
             },
             recovery,
         ))
@@ -321,6 +469,19 @@ impl GossipMeshNode {
             .contains(&(bundle_hash.clone(), abi_id.clone())))
     }
 
+    /// Return current strike count recorded against a remote peer `EndpointId`.
+    pub fn peer_strikes(&self, peer_id: &EndpointId) -> Result<u32, CoreError> {
+        let guard = self
+            .state
+            .lock()
+            .map_err(|_| CoreError::Transport("mesh state lock poisoned".to_string()))?;
+        Ok(guard
+            .peer_strikes
+            .get(peer_id)
+            .map(|r| r.strikes)
+            .unwrap_or(0))
+    }
+
     /// Return current mesh observability counters.
     pub fn stats(&self) -> Result<GossipMeshStats, CoreError> {
         let guard = self
@@ -385,6 +546,7 @@ impl GossipMeshNode {
             known_peers,
             subscribed_abis,
         };
+        let peer_id = peer_addr.id;
         let reply = send_gossip_message(&self.endpoint, peer_addr, &hello).await?;
 
         let mut discovered = 0usize;
@@ -396,7 +558,10 @@ impl GossipMeshNode {
                     .map_err(|_| CoreError::Transport("mesh state lock poisoned".to_string()))?;
                 let mut changed = false;
                 for p in peers.into_iter().take(MAX_GOSSIP_PEERS_PER_MSG) {
-                    if p.id != self_addr.id && !guard.peer_book.contains(&p.id) && guard.peer_book.upsert_peer(p) {
+                    if p.id != self_addr.id
+                        && !guard.peer_book.contains(&p.id)
+                        && guard.try_learn_transitive_peer(peer_id, p)
+                    {
                         discovered = discovered.saturating_add(1);
                         changed = true;
                     }
@@ -438,11 +603,19 @@ impl GossipMeshNode {
             guard.engine.subscribed_abis().contains(bundle.abi_id())
         };
         if is_subscribed {
+            let _verify_permit = tokio::time::timeout(
+                GOSSIP_RPC_TIMEOUT,
+                Arc::clone(&self.verifier_sem).acquire_owned(),
+            )
+            .await
+            .map_err(|_| CoreError::Verifier("timed out waiting for verifier semaphore".to_string()))?
+            .map_err(|_| CoreError::Verifier("verifier semaphore closed".to_string()))?;
             let verifier = Arc::clone(&self.verifier);
             let bundle_clone = bundle.clone();
             let verdict = tokio::task::spawn_blocking(move || verifier.verify_bundle(&bundle_clone))
                 .await
                 .map_err(|e| CoreError::Verifier(format!("verifier task join error: {e}")))?;
+            drop(_verify_permit);
             if let AdmissionVerdict::Verified(receipt) = verdict {
                 let mut guard = self
                     .state
@@ -451,7 +624,11 @@ impl GossipMeshNode {
                 let MeshInnerState {
                     peer_book: _,
                     seen_announces: _,
+                    in_flight_announces: _,
                     quarantined: _,
+                    peer_strikes: _,
+                    learned_peers_by_sender: _,
+                    backoff_epoch: _,
                     engine,
                     slots,
                     peer_exchange: _,
@@ -503,18 +680,43 @@ impl GossipMeshNode {
         Ok(blob_hash)
     }
 
-    /// Execute one periodic gossip maintenance round: hello all known peers and
-    /// re-announce locally persisted valid bundles.
+    /// Execute one periodic gossip maintenance round: advance strike-backoff epoch,
+    /// hello all known peers, evict unreachable non-seed peers, and re-announce valid bundles.
     pub async fn gossip_round(&self) -> Result<GossipRoundReport, CoreError> {
+        {
+            let mut guard = self
+                .state
+                .lock()
+                .map_err(|_| CoreError::Transport("mesh state lock poisoned".to_string()))?;
+            guard.backoff_epoch = guard.backoff_epoch.saturating_add(1);
+        }
         let peers = self.known_peers()?;
         let mut peers_contacted = 0usize;
         let mut peers_discovered = 0usize;
 
+        let mut evicted_any = false;
         for peer in peers {
-            if let Ok(new_peers) = self.connect_and_hello(peer).await {
-                peers_contacted = peers_contacted.saturating_add(1);
-                peers_discovered = peers_discovered.saturating_add(new_peers);
+            let peer_id = peer.id;
+            match self.connect_and_hello(peer).await {
+                Ok(new_peers) => {
+                    peers_contacted = peers_contacted.saturating_add(1);
+                    peers_discovered = peers_discovered.saturating_add(new_peers);
+                }
+                Err(_) => {
+                    if let Ok(mut guard) = self.state.lock() {
+                        if guard.peer_book.evict_non_seed_peer(&peer_id) {
+                            evicted_any = true;
+                        }
+                    }
+                }
             }
+        }
+        if evicted_any {
+            let guard = self
+                .state
+                .lock()
+                .map_err(|_| CoreError::Transport("mesh state lock poisoned".to_string()))?;
+            guard.peer_book.save()?;
         }
 
         let current_peers = self.known_peers()?;
@@ -551,24 +753,35 @@ impl GossipMeshNode {
     }
 
     /// Spawn the background QUIC accept loop serving BOTH `NOBLE_WORLD_STORE_ALPN`
-    /// and `NOBLE_WORLD_GOSSIP_ALPN`.
+    /// and `NOBLE_WORLD_GOSSIP_ALPN` under bounded connection and stream semaphores.
     pub fn spawn_accept_loop(&self) -> JoinHandle<()> {
         let node = self.clone();
         tokio::spawn(async move {
             let mut conn_tasks: JoinSet<()> = JoinSet::new();
             while let Some(incoming) = node.endpoint.accept().await {
                 while conn_tasks.try_join_next().is_some() {}
+                let Ok(conn_permit) = Arc::clone(&node.conn_sem).try_acquire_owned() else {
+                    drop(incoming);
+                    continue;
+                };
                 let node_conn = node.clone();
                 conn_tasks.spawn(async move {
+                    let _conn_permit = conn_permit;
                     if let Ok(conn) = incoming.await {
                         let alpn = conn.alpn().to_vec();
                         let remote_id = conn.remote_id();
                         let mut stream_tasks: JoinSet<()> = JoinSet::new();
                         while let Ok((mut send, mut recv)) = conn.accept_bi().await {
                             while stream_tasks.try_join_next().is_some() {}
+                            let Ok(stream_permit) =
+                                Arc::clone(&node_conn.stream_sem).try_acquire_owned()
+                            else {
+                                continue;
+                            };
                             let node_stream = node_conn.clone();
                             let alpn_stream = alpn.clone();
                             stream_tasks.spawn(async move {
+                                let _stream_permit = stream_permit;
                                 if alpn_stream.as_slice() == NOBLE_WORLD_STORE_ALPN {
                                     match handle_world_store_bi_stream(
                                         &node_stream.blobs,
@@ -615,25 +828,30 @@ impl GossipMeshNode {
         recv: &mut iroh::endpoint::RecvStream,
     ) -> Result<(), CoreError> {
         let mut len_buf = [0u8; 4];
-        recv.read_exact(&mut len_buf)
+        tokio::time::timeout(GOSSIP_RPC_TIMEOUT, recv.read_exact(&mut len_buf))
             .await
+            .map_err(|_| CoreError::Transport("read gossip req len timed out".to_string()))?
             .map_err(|e| CoreError::Transport(format!("read gossip req len failed: {e}")))?;
         let req_len = u32::from_be_bytes(len_buf) as usize;
         if req_len > MAX_GOSSIP_FRAME_BYTES {
+            self.record_strike_only(remote_id);
             return write_frame(send, GOSSIP_STATUS_ERR, b"gossip frame exceeds cap").await;
         }
         let mut req_buf = vec![0u8; req_len];
-        recv.read_exact(&mut req_buf)
+        tokio::time::timeout(GOSSIP_RPC_TIMEOUT, recv.read_exact(&mut req_buf))
             .await
+            .map_err(|_| CoreError::Transport("read gossip req body timed out".to_string()))?
             .map_err(|e| CoreError::Transport(format!("read gossip req body failed: {e}")))?;
 
         if let Err(e) = reject_duplicate_json_keys(&req_buf) {
+            self.record_strike_only(remote_id);
             return write_frame(send, GOSSIP_STATUS_ERR, e.to_string().as_bytes()).await;
         }
 
         let msg: GossipWireMessage = match serde_json::from_slice(&req_buf) {
             Ok(m) => m,
             Err(e) => {
+                self.record_strike_only(remote_id);
                 let err_msg = format!("invalid gossip message: {e}");
                 return write_frame(send, GOSSIP_STATUS_ERR, err_msg.as_bytes()).await;
             }
@@ -646,6 +864,7 @@ impl GossipMeshNode {
                 subscribed_abis,
             } => {
                 if sender_addr.id != remote_id {
+                    self.record_strike_only(remote_id);
                     return write_frame(
                         send,
                         GOSSIP_STATUS_ERR,
@@ -656,6 +875,7 @@ impl GossipMeshNode {
                 if known_peers.len() > MAX_GOSSIP_PEERS_PER_MSG
                     || subscribed_abis.len() > MAX_GOSSIP_ABIS_PER_HELLO
                 {
+                    self.record_strike_only(remote_id);
                     return write_frame(
                         send,
                         GOSSIP_STATUS_ERR,
@@ -665,6 +885,7 @@ impl GossipMeshNode {
                 }
                 for abi_hex in &subscribed_abis {
                     if let Err(e) = AbiId::parse_hex(abi_hex) {
+                        self.record_strike_only(remote_id);
                         return write_frame(send, GOSSIP_STATUS_ERR, e.to_string().as_bytes()).await;
                     }
                 }
@@ -676,12 +897,17 @@ impl GossipMeshNode {
                         .lock()
                         .map_err(|_| CoreError::Transport("mesh state lock poisoned".to_string()))?;
                     let mut changed = false;
-                    if sender_addr.id != self_addr.id && guard.peer_book.upsert_peer(sender_addr) {
+                    if sender_addr.id != self_addr.id
+                        && guard.peer_book.upsert_learned_peer(sender_addr)
+                    {
                         changed = true;
                     }
                     if matches!(guard.peer_exchange, PeerExchangePolicy::FullMeshDiscovery) {
                         for p in known_peers {
-                            if p.id != self_addr.id && guard.peer_book.upsert_peer(p) {
+                            if p.id != self_addr.id
+                                && p.id != remote_id
+                                && guard.try_learn_transitive_peer(remote_id, p)
+                            {
                                 changed = true;
                             }
                         }
@@ -711,6 +937,7 @@ impl GossipMeshNode {
             }
             GossipWireMessage::GossipPeerList { peers } => {
                 if peers.len() > MAX_GOSSIP_PEERS_PER_MSG {
+                    self.record_strike_only(remote_id);
                     return write_frame(
                         send,
                         GOSSIP_STATUS_ERR,
@@ -727,7 +954,9 @@ impl GossipMeshNode {
                     if matches!(guard.peer_exchange, PeerExchangePolicy::FullMeshDiscovery) {
                         let mut changed = false;
                         for p in peers {
-                            if p.id != self_id && guard.peer_book.upsert_peer(p) {
+                            if p.id != self_id
+                                && guard.try_learn_transitive_peer(remote_id, p)
+                            {
                                 changed = true;
                             }
                         }
@@ -801,21 +1030,33 @@ impl GossipMeshNode {
         let dedup_key = (bundle_hash.clone(), abi_id.clone(), step_bound, stack_bytes);
         let quarantine_key = (bundle_hash.clone(), abi_id.clone());
 
-        // 1. Check seen / quarantine sets and snapshot fetch candidate peers.
+        // 1. Enforce per-peer strike backoff, check quarantine/seen/in-flight sets,
+        //    and register bounded in-flight guard (NEVER insert `seen_announces` before fetch+verify!).
         let candidate_peers: Vec<EndpointAddr> = {
             let mut guard = self
                 .state
                 .lock()
                 .map_err(|_| "mesh state lock poisoned".to_string())?;
             guard.announces_received = guard.announces_received.saturating_add(1);
+            if guard.is_peer_rate_limited(&sender_id) {
+                guard.announces_quarantined = guard.announces_quarantined.saturating_add(1);
+                return Err("peer rate-limited after repeated invalid announcements".to_string());
+            }
             if guard.quarantined.contains(&quarantine_key) {
                 guard.announces_quarantined = guard.announces_quarantined.saturating_add(1);
+                guard.record_peer_strike(sender_id);
                 return Err("quarantined bundle rejected".to_string());
             }
-            if !guard.seen_announces.insert(dedup_key) {
+            if guard.seen_announces.contains(&dedup_key)
+                || guard.in_flight_announces.contains(&dedup_key)
+            {
                 guard.announces_deduped = guard.announces_deduped.saturating_add(1);
                 return Ok(());
             }
+            if guard.in_flight_announces.len() >= MAX_IN_FLIGHT_ANNOUNCES {
+                return Err("in-flight announce capacity reached".to_string());
+            }
+            guard.in_flight_announces.insert(dedup_key.clone());
 
             let mut fetch_list = Vec::new();
             if let Some(sender_addr) = guard.peer_book.get(&sender_id) {
@@ -827,6 +1068,10 @@ impl GossipMeshNode {
                 }
             }
             fetch_list
+        };
+        let _in_flight_guard = InFlightGuard {
+            state: Arc::clone(&self.state),
+            key: dedup_key.clone(),
         };
 
         // 2. Fetch bundle bytes (from local DiskBlobStore if already present, else over QUIC).
@@ -853,7 +1098,10 @@ impl GossipMeshNode {
                 match fetched {
                     Some(b) => b,
                     None => {
+                        // Transient fetch failure / withheld blob: do NOT poison `seen_announces`
+                        // or `quarantined` so a later honest peer announcement still succeeds!
                         self.record_quarantine(
+                            sender_id,
                             quarantine_key,
                             QuarantineScope::RejectAnnouncementOnly,
                         );
@@ -863,43 +1111,61 @@ impl GossipMeshNode {
             }
         };
 
-        // 3. Content-hash check, strict ImplBundle parse, and exact cost-claim match!
+        // 3. Content-hash check, strict ImplBundle parse, and exact metadata/cost-claim match!
         if BundleHash::of_bytes(&raw_bytes) != bundle_hash {
-            self.record_quarantine(quarantine_key, QuarantineScope::RecordBundle);
+            self.record_quarantine(sender_id, quarantine_key, QuarantineScope::RecordBundle);
             return Err("fetched blob BLAKE3 mismatch (quarantined)".to_string());
         }
 
         let bundle = match ImplBundle::from_wire_bytes(&raw_bytes) {
             Ok(b) => b,
             Err(e) => {
-                self.record_quarantine(quarantine_key, QuarantineScope::RecordBundle);
+                self.record_quarantine(sender_id, quarantine_key, QuarantineScope::RecordBundle);
                 return Err(format!("invalid ImplBundle (quarantined): {e}"));
             }
         };
 
         if bundle.abi_id() != &abi_id || bundle.artifact_blake3() != &artifact_blake3 {
-            self.record_quarantine(quarantine_key, QuarantineScope::RecordBundle);
+            // Forged announcement metadata (e.g. forged artifact_blake3 for an honest bundle):
+            // NEVER poison `(bundle_hash, abi_id)` or `seen_announces`; reject announcement & strike sender!
+            self.record_quarantine(
+                sender_id,
+                quarantine_key,
+                QuarantineScope::RejectAnnouncementOnly,
+            );
             return Err("bundle abi_id/artifact_blake3 disagrees with gossip announce".to_string());
         }
 
         if bundle.claimed_step_bound() != step_bound || bundle.claimed_stack_bytes() != stack_bytes
         {
             // Forged cost advertisement: do not poison the real bundle hash, just reject & never forward!
-            self.record_quarantine(quarantine_key, QuarantineScope::RejectAnnouncementOnly);
+            self.record_quarantine(
+                sender_id,
+                quarantine_key,
+                QuarantineScope::RejectAnnouncementOnly,
+            );
             return Err("forged cost claim in gossip announce (rejected)".to_string());
         }
 
-        // 4. Zero-trust verification across AdmissionVerifierPort (off async worker thread).
+        // 4. Zero-trust verification across AdmissionVerifierPort (bounded concurrency semaphore).
+        let _verify_permit = tokio::time::timeout(
+            GOSSIP_RPC_TIMEOUT,
+            Arc::clone(&self.verifier_sem).acquire_owned(),
+        )
+        .await
+        .map_err(|_| "timed out waiting for verifier semaphore".to_string())?
+        .map_err(|_| "verifier semaphore closed".to_string())?;
         let verifier = Arc::clone(&self.verifier);
         let bundle_for_verify = bundle.clone();
         let verdict = tokio::task::spawn_blocking(move || verifier.verify_bundle(&bundle_for_verify))
             .await
             .map_err(|e| format!("verifier task join error: {e}"))?;
+        drop(_verify_permit);
 
         let receipt = match verdict {
             AdmissionVerdict::Verified(r) => r,
             AdmissionVerdict::Rejected { code, reason } => {
-                self.record_quarantine(quarantine_key, QuarantineScope::RecordBundle);
+                self.record_quarantine(sender_id, quarantine_key, QuarantineScope::RecordBundle);
                 return Err(format!("verifier rejected ({code}): {reason}"));
             }
         };
@@ -907,10 +1173,10 @@ impl GossipMeshNode {
         if receipt.abi_id() != &abi_id
             || receipt.artifact_blake3() != &artifact_blake3
             || receipt.bundle_blake3() != bundle.bundle_blake3()
-            || receipt.proven_step_bound() != step_bound
-            || receipt.proven_stack_bytes() != stack_bytes
+            || receipt.proven_step_bound() > step_bound
+            || receipt.proven_stack_bytes() > stack_bytes
         {
-            self.record_quarantine(quarantine_key, QuarantineScope::RecordBundle);
+            self.record_quarantine(sender_id, quarantine_key, QuarantineScope::RecordBundle);
             return Err("verifier receipt binding or proven bound mismatch (quarantined)".to_string());
         }
 
@@ -935,17 +1201,23 @@ impl GossipMeshNode {
             })
             .map_err(|e| format!("persist verified doc entry: {e}"))?;
 
-        // 6. Commit to local AtomicFsSlotTable if subscribed, and snapshot forward targets.
+        // 6. Record in `seen_announces` now that verification+persistence succeeded,
+        //    commit to local AtomicFsSlotTable if subscribed, and snapshot forward targets.
         let forward_peers = {
             let mut guard = self
                 .state
                 .lock()
                 .map_err(|_| "mesh state lock poisoned".to_string())?;
+            guard.seen_announces.insert(dedup_key);
             if guard.engine.subscribed_abis().contains(&abi_id) {
                 let MeshInnerState {
                     peer_book: _,
                     seen_announces: _,
+                    in_flight_announces: _,
                     quarantined: _,
+                    peer_strikes: _,
+                    learned_peers_by_sender: _,
+                    backoff_epoch: _,
                     engine,
                     slots,
                     peer_exchange: _,
@@ -1011,9 +1283,21 @@ impl GossipMeshNode {
         Ok(())
     }
 
-    fn record_quarantine(&self, key: QuarantineKey, scope: QuarantineScope) {
+    fn record_strike_only(&self, sender_id: EndpointId) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.record_peer_strike(sender_id);
+        }
+    }
+
+    fn record_quarantine(
+        &self,
+        sender_id: EndpointId,
+        key: QuarantineKey,
+        scope: QuarantineScope,
+    ) {
         if let Ok(mut guard) = self.state.lock() {
             guard.announces_quarantined = guard.announces_quarantined.saturating_add(1);
+            guard.record_peer_strike(sender_id);
             match scope {
                 QuarantineScope::RecordBundle => {
                     guard.quarantined.insert(key);
@@ -1113,6 +1397,7 @@ async fn send_gossip_message_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::AdmissionReceipt;
     use std::fs;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1192,6 +1477,282 @@ mod tests {
         node_a.close().await;
         node_b.close().await;
         node_c.close().await;
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    struct AcceptTaggedVerifier;
+    impl AdmissionVerifierPort for AcceptTaggedVerifier {
+        fn verify_bundle(&self, bundle: &ImplBundle) -> AdmissionVerdict {
+            if bundle.witness_payload() == "HONEST_OK" {
+                AdmissionVerdict::Verified(AdmissionReceipt::from_live_verified_verdict(
+                    bundle.abi_id().clone(),
+                    bundle.artifact_blake3().clone(),
+                    bundle.bundle_blake3().clone(),
+                    bundle.claimed_step_bound(),
+                    bundle.claimed_stack_bytes(),
+                    "test-honest-ok".to_string(),
+                ))
+            } else {
+                AdmissionVerdict::Rejected {
+                    code: "E_BAD_WITNESS".to_string(),
+                    reason: "rejected".to_string(),
+                }
+            }
+        }
+    }
+
+    fn build_test_bundle(abi_id: &AbiId, step: u64, stack: u64, bytes: &[u8], witness: &str) -> ImplBundle {
+        use crate::core::{ContractId, ImplBundleParams, IsaTarget, SpecId};
+        ImplBundle::build(ImplBundleParams {
+            spec_id: SpecId::from_digest(Blake3Hex32::of_bytes(b"p1-spec")),
+            contract_id: ContractId::from_digest(Blake3Hex32::of_bytes(b"p1-contract")),
+            abi_id: abi_id.clone(),
+            isa_required: IsaTarget::X86_64Avx512,
+            claimed_step_bound: step,
+            claimed_stack_bytes: stack,
+            artifact_bytes: bytes.to_vec(),
+            witness_payload: witness.to_string(),
+        })
+        .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn forged_artifact_blake3_and_withheld_blob_do_not_censor_honest_bundle() {
+        let seq = MESH_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let work = std::env::temp_dir().join(format!(
+            "noble-iroh-mesh-anticensorship-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&work);
+        let abi_id = AbiId::from_digest(Blake3Hex32::of_bytes(b"abi-anticensorship"));
+        let verifier: Arc<dyn AdmissionVerifierPort + Send + Sync> = Arc::new(AcceptTaggedVerifier);
+
+        let (victim, _) = GossipMeshNode::open_and_bind(
+            GossipMeshConfig {
+                data_dir: work.join("victim"),
+                subscribed_abis: vec![abi_id.clone()],
+                seed_peers: Vec::new(),
+                peer_exchange: PeerExchangePolicy::DirectPeersOnly,
+            },
+            Arc::clone(&verifier),
+        )
+        .await
+        .unwrap();
+        let victim_task = victim.spawn_accept_loop();
+
+        let (byz, _) = GossipMeshNode::open_and_bind(
+            GossipMeshConfig {
+                data_dir: work.join("byz"),
+                subscribed_abis: Vec::new(),
+                seed_peers: vec![victim.endpoint_addr()],
+                peer_exchange: PeerExchangePolicy::DirectPeersOnly,
+            },
+            Arc::clone(&verifier),
+        )
+        .await
+        .unwrap();
+        let byz_task = byz.spawn_accept_loop();
+
+        let (honest, _) = GossipMeshNode::open_and_bind(
+            GossipMeshConfig {
+                data_dir: work.join("honest"),
+                subscribed_abis: Vec::new(),
+                seed_peers: vec![victim.endpoint_addr()],
+                peer_exchange: PeerExchangePolicy::DirectPeersOnly,
+            },
+            Arc::clone(&verifier),
+        )
+        .await
+        .unwrap();
+        let honest_task = honest.spawn_accept_loop();
+
+        byz.connect_and_hello(victim.endpoint_addr()).await.unwrap();
+        honest.connect_and_hello(victim.endpoint_addr()).await.unwrap();
+
+        // Prepare honest bundle b1 (NOT yet stored on honest or byz -> blob withholding attack!)
+        let b1 = build_test_bundle(&abi_id, 100, 64, b"\x31\xc0\xc3", "HONEST_OK");
+        let b1_wire = b1.to_wire_bytes().unwrap();
+        let b1_hash = BundleHash::of_bytes(&b1_wire);
+
+        // Attack A (P1-1b): Byz announces b1's exact dedup_key while withholding the blob!
+        let withheld_announce = GossipWireMessage::GossipAnnounce {
+            origin_peer_id: byz.endpoint_id().to_string(),
+            abi_id: abi_id.to_hex(),
+            artifact_blake3: b1.artifact_blake3().to_hex(),
+            bundle_hash: b1_hash.to_hex(),
+            step_bound: 100,
+            stack_bytes: 64,
+            hop_ttl: MAX_GOSSIP_HOPS,
+        };
+        assert!(
+            send_gossip_message(byz.endpoint(), victim.endpoint_addr(), &withheld_announce)
+                .await
+                .is_err(),
+            "withheld blob announcement must fail fetch"
+        );
+        assert!(!victim.is_quarantined(&b1_hash, &abi_id).unwrap());
+
+        // Attack B (P1-1a): Store b1 on byz, then Byz announces b1's real (bundle_hash, abi_id)
+        // with a FORGED artifact_blake3! Must NOT quarantine (b1_hash, abi_id) or poison seen_announces!
+        byz.blobs().put_blob(&b1_wire).unwrap();
+        let forged_art_announce = GossipWireMessage::GossipAnnounce {
+            origin_peer_id: byz.endpoint_id().to_string(),
+            abi_id: abi_id.to_hex(),
+            artifact_blake3: Blake3Hex32::of_bytes(b"forged-artifact-digest").to_hex(),
+            bundle_hash: b1_hash.to_hex(),
+            step_bound: 100,
+            stack_bytes: 64,
+            hop_ttl: MAX_GOSSIP_HOPS,
+        };
+        assert!(
+            send_gossip_message(byz.endpoint(), victim.endpoint_addr(), &forged_art_announce)
+                .await
+                .is_err(),
+            "forged artifact_blake3 announcement must be rejected"
+        );
+        assert!(
+            !victim.is_quarantined(&b1_hash, &abi_id).unwrap(),
+            "forged artifact_blake3 must NOT quarantine honest (bundle_hash, abi_id)"
+        );
+
+        // Now honest peer publishes & gossips the real b1 -> victim MUST accept & admit it!
+        honest
+            .publish_and_gossip(AuthorId::parse("honest").unwrap(), &b1)
+            .await
+            .unwrap();
+        let admitted = victim
+            .current_slot(&abi_id)
+            .unwrap()
+            .expect("victim must admit honest b1 after prior withheld + forged-artifact attacks");
+        assert_eq!(admitted.artifact_blake3(), b1.artifact_blake3());
+
+        victim_task.abort();
+        byz_task.abort();
+        honest_task.abort();
+        victim.close().await;
+        byz.close().await;
+        honest.close().await;
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn peer_strike_cap_and_seed_peer_eclipse_resistance() {
+        let seq = MESH_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let work = std::env::temp_dir().join(format!(
+            "noble-iroh-mesh-dos-eclipse-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&work);
+        let abi_id = AbiId::from_digest(Blake3Hex32::of_bytes(b"abi-dos-eclipse"));
+        let verifier: Arc<dyn AdmissionVerifierPort + Send + Sync> = Arc::new(AcceptTaggedVerifier);
+
+        let seed_addr = EndpointAddr::new(iroh::SecretKey::generate().public());
+        let (victim, _) = GossipMeshNode::open_and_bind(
+            GossipMeshConfig {
+                data_dir: work.join("victim"),
+                subscribed_abis: vec![abi_id.clone()],
+                seed_peers: vec![seed_addr.clone()],
+                peer_exchange: PeerExchangePolicy::FullMeshDiscovery,
+            },
+            Arc::clone(&verifier),
+        )
+        .await
+        .unwrap();
+        let victim_task = victim.spawn_accept_loop();
+
+        let (attacker, _) = GossipMeshNode::open_and_bind(
+            GossipMeshConfig {
+                data_dir: work.join("attacker"),
+                subscribed_abis: Vec::new(),
+                seed_peers: vec![victim.endpoint_addr()],
+                peer_exchange: PeerExchangePolicy::FullMeshDiscovery,
+            },
+            Arc::clone(&verifier),
+        )
+        .await
+        .unwrap();
+        let attacker_task = attacker.spawn_accept_loop();
+
+        // 1. Seed-peer eclipse resistance: attacker sends MAX_GOSSIP_PEERS_PER_MSG (64) fake peers in GossipHello.
+        let fake_peers: Vec<EndpointAddr> = (0..MAX_GOSSIP_PEERS_PER_MSG)
+            .map(|_| EndpointAddr::new(iroh::SecretKey::generate().public()))
+            .collect();
+        let flood_hello = GossipWireMessage::GossipHello {
+            sender_addr: attacker.endpoint_addr(),
+            known_peers: fake_peers,
+            subscribed_abis: Vec::new(),
+        };
+        send_gossip_message(attacker.endpoint(), victim.endpoint_addr(), &flood_hello)
+            .await
+            .unwrap();
+
+        let peers_after = victim.known_peers().unwrap();
+        assert!(
+            peers_after.iter().any(|p| p.id == seed_addr.id),
+            "seed peer must NEVER be evicted by attacker peer flood"
+        );
+        // Victim should have at most: seed_addr + attacker + MAX_LEARNED_PEERS_PER_SENDER!
+        assert!(
+            peers_after.len() <= 2 + MAX_LEARNED_PEERS_PER_SENDER,
+            "single sender transitive peer intake must be capped at {MAX_LEARNED_PEERS_PER_SENDER}, got {}",
+            peers_after.len()
+        );
+
+        // 2. Per-peer strike cap: attacker sends bad bundle to populate quarantine, then floods junk announces.
+        let bad_bundle = build_test_bundle(&abi_id, 10, 16, b"\xcc\xc3", "BAD_WITNESS");
+        let bad_wire = bad_bundle.to_wire_bytes().unwrap();
+        let bad_hash = attacker.blobs().put_blob(&bad_wire).unwrap();
+        let bad_announce = GossipWireMessage::GossipAnnounce {
+            origin_peer_id: attacker.endpoint_id().to_string(),
+            abi_id: abi_id.to_hex(),
+            artifact_blake3: bad_bundle.artifact_blake3().to_hex(),
+            bundle_hash: bad_hash.to_hex(),
+            step_bound: 10,
+            stack_bytes: 16,
+            hop_ttl: MAX_GOSSIP_HOPS,
+        };
+        assert!(
+            send_gossip_message(attacker.endpoint(), victim.endpoint_addr(), &bad_announce)
+                .await
+                .is_err()
+        );
+        assert!(victim.is_quarantined(&bad_hash, &abi_id).unwrap());
+
+        // Trigger remaining strikes to hit MAX_PEER_STRIKES_BEFORE_BACKOFF, then verify rate-limit fires!
+        let mut saw_rate_limit = false;
+        for idx in 0..(MAX_PEER_STRIKES_BEFORE_BACKOFF + 3) {
+            let junk_hash = BundleHash::of_bytes(&idx.to_le_bytes());
+            let junk = GossipWireMessage::GossipAnnounce {
+                origin_peer_id: attacker.endpoint_id().to_string(),
+                abi_id: abi_id.to_hex(),
+                artifact_blake3: Blake3Hex32::of_bytes(&idx.to_le_bytes()).to_hex(),
+                bundle_hash: junk_hash.to_hex(),
+                step_bound: 1,
+                stack_bytes: 1,
+                hop_ttl: 1,
+            };
+            let err = send_gossip_message(attacker.endpoint(), victim.endpoint_addr(), &junk)
+                .await
+                .unwrap_err();
+            if err.to_string().contains("rate-limited") {
+                saw_rate_limit = true;
+                break;
+            }
+        }
+        assert!(
+            saw_rate_limit,
+            "attacker must hit per-EndpointId rate-limit backoff after {MAX_PEER_STRIKES_BEFORE_BACKOFF} strikes"
+        );
+        assert!(victim.peer_strikes(&attacker.endpoint_id()).unwrap() >= MAX_PEER_STRIKES_BEFORE_BACKOFF);
+        assert!(
+            victim.is_quarantined(&bad_hash, &abi_id).unwrap(),
+            "rate-limited attacker must not be able to evict quarantined malicious bundle"
+        );
+
+        victim_task.abort();
+        attacker_task.abort();
+        victim.close().await;
+        attacker.close().await;
         let _ = fs::remove_dir_all(&work);
     }
 }

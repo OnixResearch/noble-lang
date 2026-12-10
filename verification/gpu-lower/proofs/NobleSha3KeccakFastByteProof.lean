@@ -530,6 +530,21 @@ theorem decodeFastKeccakPrefix_encodeFastKeccakInst (inst : FastKeccakInst)
 
 /-! ### Execution Semantics for `FastKeccakInst` & Certified Straight-Line Block Executors -/
 
+/-- Intel SDM 64-bit `rol r64, imm8` / `rol r64, 1` (`sh = shamt % 64`) flag semantics:
+    - `sh = 0`: flags unchanged (`prev`).
+    - `sh > 0`: `ZF` and `SF` are preserved per Intel SDM, `CF = LSB(res)` (the bit shifted
+      from MSB into LSB), and `OF = (MSB(res) XOR CF)` for `sh = 1`, else undefined
+      (explicitly cleared to `false`). -/
+def flagsOfRol64 (res : BitVec 64) (sh : Nat) (prev : X86Flags) : X86Flags :=
+  let c := sh % 64
+  if c == 0 then prev
+  else
+    let cf := res.getLsbD 0
+    { zf  := prev.zf
+      cf  := cf
+      sf  := prev.sf
+      of_ := if c == 1 then (res.msb != cf) else false }
+
 /-- Execute a single decoded `FastKeccakInst` on `SuperoptState`. -/
 def stepFastKeccakInst (inst : FastKeccakInst) (st : SuperoptState) (nextPc : Nat) :
     Option SuperoptState :=
@@ -537,10 +552,18 @@ def stepFastKeccakInst (inst : FastKeccakInst) (st : SuperoptState) (nextPc : Na
   | .superopt si => stepSuperoptInst si st nextPc
   | .rolImm8 dst shamt =>
     let res := bvRol64 (st.regs dst) shamt.toNat
-    some { st with regs := updateReg st.regs dst res, pc := nextPc, steps := st.steps + 1 }
+    some { st with
+      regs  := updateReg st.regs dst res
+      flags := flagsOfRol64 res shamt.toNat st.flags
+      pc    := nextPc
+      steps := st.steps + 1 }
   | .rolOne dst =>
     let res := bvRol64 (st.regs dst) 1
-    some { st with regs := updateReg st.regs dst res, pc := nextPc, steps := st.steps + 1 }
+    some { st with
+      regs  := updateReg st.regs dst res
+      flags := flagsOfRol64 res 1 st.flags
+      pc    := nextPc
+      steps := st.steps + 1 }
   | .xorMemDisp dst base disp =>
     let addr := st.regs base + disp.toBV64
     let res := st.regs dst ^^^ readU64 st.mem addr
@@ -3937,7 +3960,7 @@ private theorem kThetaDLane_exec (dReg rotSrc xorSrc : Gpr) (hne : dReg ≠ xorS
   let v1 := bvRol64 v0 1
   let v2 := v1 ^^^ st.regs xorSrc
   let st1 : SuperoptState := { st  with regs := updateReg st.regs dReg v0,  pc := st.pc + 3, steps := st.steps + 1 }
-  let st2 : SuperoptState := { st1 with regs := updateReg st1.regs dReg v1, pc := st.pc + 6, steps := st1.steps + 1 }
+  let st2 : SuperoptState := { st1 with regs := updateReg st1.regs dReg v1, flags := flagsOfRol64 v1 1 st1.flags, pc := st.pc + 6, steps := st1.steps + 1 }
   let st3 : SuperoptState := { st2 with regs := updateReg st2.regs dReg v2, flags := flagsOfTest v2, pc := st.pc + 9, steps := st2.steps + 1 }
   have hneB : (xorSrc == dReg) = false := beq_false_of_ne hne.symm
   have hblk : execFastBlock (kThetaDLaneInsts dReg rotSrc xorSrc) st = some st3 := by
@@ -4028,7 +4051,7 @@ private theorem kLoadXorRot_exec (dst dReg : Gpr) (lane rot : Nat)
     · subst hr1
       let i2 := FastKeccakInst.rolOne dst
       let l2 := (encodeFastKeccakInst i2).length
-      let st3 : SuperoptState := { st2 with regs := updateReg st2.regs dst (bvRol64 v1 1), pc := st.pc + l0 + l1 + l2, steps := st2.steps + 1 }
+      let st3 : SuperoptState := { st2 with regs := updateReg st2.regs dst (bvRol64 v1 1), flags := flagsOfRol64 (bvRol64 v1 1) 1 st2.flags, pc := st.pc + l0 + l1 + l2, steps := st2.steps + 1 }
       have hb3 : execFastBlock [i2] st2 = some st3 :=
         execFastBlock_cons (st1 := st3) (len := l2) rfl hnh (by simp only [i2, stepFastKeccakInst, st2, st3, updateReg, beq_self_eq_true, ↓reduceIte]) rfl rfl
       refine ⟨st3, ?_, hnh, ?_, by simp only [st3, updateReg, beq_self_eq_true, ↓reduceIte, v1, v0],
@@ -4041,7 +4064,7 @@ private theorem kLoadXorRot_exec (dst dReg : Gpr) (lane rot : Nat)
       let l2 := (encodeFastKeccakInst i2).length
       have hmod : (UInt8.ofNat rot).toNat = rot := by
         simp [UInt8.toNat_ofNat, Nat.mod_eq_of_lt (by omega : rot < 256)]
-      let st3 : SuperoptState := { st2 with regs := updateReg st2.regs dst (bvRol64 v1 rot), pc := st.pc + l0 + l1 + l2, steps := st2.steps + 1 }
+      let st3 : SuperoptState := { st2 with regs := updateReg st2.regs dst (bvRol64 v1 rot), flags := flagsOfRol64 (bvRol64 v1 rot) rot st2.flags, pc := st.pc + l0 + l1 + l2, steps := st2.steps + 1 }
       have hb3 : execFastBlock [i2] st2 = some st3 :=
         execFastBlock_cons (st1 := st3) (len := l2) rfl hnh (by simp only [i2, stepFastKeccakInst, st2, st3, updateReg, beq_self_eq_true, ↓reduceIte, hmod]) rfl rfl
       refine ⟨st3, ?_, hnh, ?_, by simp only [st3, updateReg, beq_self_eq_true, ↓reduceIte, v1, v0],
