@@ -3,7 +3,7 @@ name = "noble-pcc-legacy"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
-description = "Legacy pre-StoreWorld PCC verifiers (scalar/mem BTV, Alive2 refinement store, FFI ELF cert verifier) extracted out of the core noble-pcc TCB."
+description = "Legacy Option A reflective PCC verifiers and CLIs (leaf/linked/StoreWorld/regalloc reflective runners, linkset checker, Alive2 refinement store, FFI ELF cert verifier) separated outside the Option-B-only noble-pcc TCB."
 
 [lints]
 workspace = true

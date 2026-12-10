@@ -19700,7 +19700,7 @@ fn r37_rep_nested(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
                 clobbers: vec![],
                 step_grade: None,
                 caps: vec![],
-                oom_success_region: OomSuccessRegion::default(),
+                oom_success_region: OomSuccessRegion::Scalar(0),
                 repr_id: None,
                 repr_descriptor: None,
                 rx_pages: vec![0],

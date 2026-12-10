@@ -167,7 +167,6 @@ pub struct StructuredOomRegion {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum OomSuccessRegion { Scalar(u64), Structured(StructuredOomRegion) }
-impl Default for OomSuccessRegion { fn default() -> Self { Self::Scalar(0) } }
 
 impl OomSuccessRegion {
     pub fn subsumes(&self, assumed: &Self) -> bool {
@@ -196,7 +195,7 @@ pub struct CallSiteAssumption {
     pub target_fabric: TargetFabric, pub max_stack_bytes: u64, pub allowed_clobbers: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub step_grade: Option<u64>,
     pub caps: Vec<String>,
-    #[serde(default)] pub oom_success_region: OomSuccessRegion,
+    pub oom_success_region: OomSuccessRegion,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub expected_repr_id: Option<String>,
     pub caller_live_stack: u64, pub call_overhead: u64,
 }
@@ -213,7 +212,7 @@ pub struct LinkNode {
     pub checker_id: String, pub max_stack_bytes: u64, pub live_stack_bytes: u64, pub clobbers: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub step_grade: Option<u64>,
     pub caps: Vec<String>,
-    #[serde(default)] pub oom_success_region: OomSuccessRegion,
+    pub oom_success_region: OomSuccessRegion,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub repr_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub repr_descriptor: Option<ReprDescriptor>,
     pub rx_pages: Vec<u64>,
@@ -4872,5 +4871,43 @@ fn os_step_root_nvme_auth_exec(buf.u8 %world, buf.u8 %io, %event: i64, %arg: i64
         )
         .expect_err("mismatched Child 3 code hash MUST fail closed");
         assert_eq!(err_hash.code, E_LINKSET_EMBEDDED_SLICE_HASH_MISMATCH);
+    }
+
+    #[test]
+    fn m7_missing_oom_success_region_fails_closed() {
+        let mut manifest = make_shared_state_diamond();
+        let mut val = serde_json::to_value(&manifest).expect("serialize manifest");
+
+        // Omitting `oom_success_region` on a LinkNode MUST fail closed (no silent Scalar(0) default).
+        val["nodes"][0]
+            .as_object_mut()
+            .expect("node object")
+            .remove("oom_success_region");
+        let err_node = serde_json::from_value::<LinksetManifest>(val.clone())
+            .expect_err("LinkNode omitting oom_success_region MUST fail closed");
+        assert!(
+            err_node.to_string().contains("oom_success_region"),
+            "expected missing field error for LinkNode.oom_success_region, got: {err_node}"
+        );
+
+        // Omitting `oom_success_region` on a CallSiteAssumption MUST also fail closed.
+        let mut val_site = serde_json::to_value(&manifest).expect("serialize manifest");
+        val_site["nodes"][3]["callee_assumptions"][0]
+            .as_object_mut()
+            .expect("assumption object")
+            .remove("oom_success_region");
+        let err_site = serde_json::from_value::<LinksetManifest>(val_site)
+            .expect_err("CallSiteAssumption omitting oom_success_region MUST fail closed");
+        assert!(
+            err_site.to_string().contains("oom_success_region"),
+            "expected missing field error for CallSiteAssumption.oom_success_region, got: {err_site}"
+        );
+
+        // Explicit Scalar(0) callee fails subsumption against a non-zero assumed OOM region.
+        manifest.nodes[0].oom_success_region = OomSuccessRegion::Scalar(0);
+        rehash(&mut manifest);
+        let err_shrunk = check_locked(&manifest)
+            .expect_err("Scalar(0) callee MUST NOT subsume Scalar(512) assumption");
+        assert_eq!(err_shrunk.code, E_LINKSET_OOM_REGION_SHRUNK);
     }
 }

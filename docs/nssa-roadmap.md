@@ -74,7 +74,11 @@ noble/
 
 ## 4. Milestone Plan (`NSSA-0` → `NSSA-3`)
 
-> **Hard Gate:** Until **`NSSA-1`** passes, do **not** add new unverified shell features or bespoke per-leaf proof scripts.
+> **Hard Gate & Option A / Option B Kill-Criterion Reconciliation (`H4`):**
+> Noble explicitly separates two complementary verification lanes so the `NSSA-1` scaling gate is never conflated with untrusted-prover cryptography/SIMD proofs:
+> 1. **Option A Reflective Path (Zero Bespoke Per-Function Lean):** Governs general OS / `StoreWorld` `.nssa` services (`kernels/os/*.nssa`). New OS/service callers MUST certify reflectively (`validateStoreWorldLinked_sound` + `checkStoreWorldSafeWithCallees_sound`) with linear `nanoda_bin` check time and **zero bespoke per-function Lean scripts**.
+> 2. **Option B Untrusted-Prover Path (Bespoke Producer Proofs Checked by Fixed Small Consumer):** Explicitly **permitted** for flagship cryptography, SIMD/AVX2, TSO concurrency, and deep algebraic equivalence proofs (e.g., ChaCha20, ML-KEM-1024 NTT/poly, ML-DSA-87 NTT/poly, Keccak-f[1600]/SHA-3). Proof **production** is untrusted and may use arbitrary pure Lean 4.35 proofs (`⊆ ["propext", "Classical.choice", "Quot.sound"]`), while consumer **checking** (`noble-pcc` / `noble-witness-check` + triple-kernel replay) remains fixed, small, and independent of proof-script complexity.
+> 3. **Compositional Hash-Bound Linking in Both Lanes:** Hash-bound compositional linking (`call` / `call_sw` with non-empty `List LinkedCallee`, NOT `nil_link`) is exercised end-to-end in both Option A (`verify-store-world-pcc`) and Option B (`crates/noble-pcc/tests/option_b_linked_callee_proof.rs`).
 
 ### `NSSA-0` — Clean Cutover & 3-Crate Split
 - **Archive v0:** Create git tag `v0-final` preserving 100% of concatenative Noble (`crates/noble-{kernel,contracts,wasm,cli,syndicate,ngraph*}`, Octet policy, `proofs/`).
@@ -90,7 +94,7 @@ noble/
   - Bounded KV lookup calling separately certified `fnv1a_hash_u8` + `bytes_eq_avx512`, and/or
   - Ethernet/IPv4/TCP header validator calling separately certified `rfc1071_cksum_u8`.
   Certify result, frame, ABI, and stack bound with **zero hand-written per-function Lean**, plus reject mismatched callee hash / unmet extent precondition fail-closed.
-- **Kill Criterion:** Superlinear `nanoda_bin` check-time growth across 3 caller sizes, OR any bespoke per-function Lean proof.
+- **Kill Criterion (Scoped to Option A Reflective General-Purpose Pipeline — `H4` Reconciled):** Superlinear `nanoda_bin` check-time growth across 3 caller sizes, OR requiring bespoke per-function Lean proofs for general Option A OS / `StoreWorld` services (`kernels/os/*.nssa`). Untrusted-prover Option B bespoke proofs for flagship crypto, SIMD/AVX2, TSO concurrency, and algebraic equivalence theorems checked by the fixed Option B consumer are explicitly permitted outside this Option A kill criterion (see Hard Gate above).
 
 ### `NSSA-2` — Packed Wire Views, Tagged Enums, Bounded Slices, Linear `World` State & Pure-Noble Browser WASM MVP
 - **Language / IR:**

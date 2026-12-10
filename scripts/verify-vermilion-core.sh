@@ -17,6 +17,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
+EXPECTED_VERMILION_REV="ce38109a2fa49adefa76c0305236d36d68dc96bf"
+ALLOW_UNPINNED_VERMILION=0
 VERMILION_ROOT_ARG="${VERMILION_ROOT:-${VERMILION_HOME:-}}"
 MODULES_CSV="extent_math,interval_math,elf64_loader"
 ALL_CORE_MODULES_CSV="extent_math,interval_math,elf64_loader,ca_fs,cap_arena,linear_ring,mesh_proto,pvh_pt_audit,sip_loader"
@@ -34,6 +36,10 @@ while [[ $# -gt 0 ]]; do
             fi
             VERMILION_ROOT_ARG="$2"
             shift 2
+            ;;
+        --allow-unpinned-vermilion)
+            ALLOW_UNPINNED_VERMILION=1
+            shift 1
             ;;
         --modules)
             if [[ $# -lt 2 ]]; then
@@ -56,7 +62,7 @@ while [[ $# -gt 0 ]]; do
         --smt-timeout)
             SMT_TIMEOUT="$2"; shift 2 ;;
         -h|--help)
-            echo "Usage: $0 [--vermilion-root <dir>] [--modules m1,m2,... | --all-modules] [--rung-budget N] [--saturate-budget N] [--smt-budget N] [--smt-timeout SECS]" >&2
+            echo "Usage: $0 [--vermilion-root <dir>] [--allow-unpinned-vermilion] [--modules m1,m2,... | --all-modules] [--rung-budget N] [--saturate-budget N] [--smt-budget N] [--smt-timeout SECS]" >&2
             exit 0
             ;;
         *)
@@ -78,6 +84,7 @@ done
 # Prefer explicit --vermilion-root / $VERMILION_ROOT / $VERMILION_HOME, then relative
 # sibling checkouts, then read-only /nix/store/*-vermilion-*/share/vermilion packages.
 VERMILION_INSTALLED_HOME=""
+VERMILION_GIT_ROOT=""
 DISCOVERED_LAYOUT="none"
 
 check_installed_home() {
@@ -100,9 +107,14 @@ try_vermilion_root() {
     local root="$1"
     local label="$2"
     [[ -n "${root}" && -d "${root}" ]] || return 1
-    check_installed_home "${root}" "${label}" && return 0
-    check_installed_home "${root}/share/vermilion" "${label}" && return 0
-    check_installed_home "${root}/result/share/vermilion" "${label}" && return 0
+    if check_installed_home "${root}" "${label}" \
+        || check_installed_home "${root}/share/vermilion" "${label}" \
+        || check_installed_home "${root}/result/share/vermilion" "${label}"; then
+        if git -C "${root}" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+            VERMILION_GIT_ROOT="$(git -C "${root}" rev-parse --show-toplevel)"
+        fi
+        return 0
+    fi
     return 1
 }
 
@@ -167,8 +179,22 @@ if [[ -z "${PYTHON_BIN}" ]]; then
 fi
 
 TOOLCHAIN_READY=0
+OBSERVED_VERMILION_REV=""
+VERMILION_REV_VERIFIED=0
 if [[ -n "${VERMILION_INSTALLED_HOME}" ]]; then
     TOOLCHAIN_READY=1
+    if [[ -n "${VERMILION_GIT_ROOT}" ]]; then
+        OBSERVED_VERMILION_REV="$(git -C "${VERMILION_GIT_ROOT}" rev-parse HEAD 2>/dev/null || true)"
+    fi
+    if [[ -n "${OBSERVED_VERMILION_REV}" && "${OBSERVED_VERMILION_REV}" == "${EXPECTED_VERMILION_REV}" ]]; then
+        VERMILION_REV_VERIFIED=1
+    elif [[ "${ALLOW_UNPINNED_VERMILION}" -eq 0 ]]; then
+        echo "ERROR [E_VERMILION_REVISION_MISMATCH]: brittonr/vermilion provenance check failed." >&2
+        echo "  expected rev : ${EXPECTED_VERMILION_REV}" >&2
+        echo "  observed rev : ${OBSERVED_VERMILION_REV:-<unverifiable: non-git path / ${DISCOVERED_LAYOUT}>}" >&2
+        echo "  Pass a brittonr/vermilion git checkout at ${EXPECTED_VERMILION_REV} via --vermilion-root <dir>, or pass --allow-unpinned-vermilion for dev only." >&2
+        exit 1
+    fi
 fi
 
 TMP_WORK="$(mktemp -d)"
@@ -326,7 +352,11 @@ fi
     "${RUNG_BUDGET}" \
     "${SATURATE_BUDGET}" \
     "${SMT_BUDGET}" \
-    "${SMT_TIMEOUT}" <<'PY'
+    "${SMT_TIMEOUT}" \
+    "${EXPECTED_VERMILION_REV}" \
+    "${OBSERVED_VERMILION_REV}" \
+    "${VERMILION_REV_VERIFIED}" \
+    "${ALLOW_UNPINNED_VERMILION}" <<'PY'
 import json
 import os
 import re
@@ -348,7 +378,11 @@ from collections import defaultdict
     saturate_budget_s,
     smt_budget_s,
     smt_timeout_s,
-) = sys.argv[1:15]
+    expected_vermilion_rev,
+    observed_vermilion_rev,
+    vermilion_rev_verified_s,
+    allow_unpinned_vermilion_s,
+) = sys.argv[1:19]
 
 toolchain_ready = toolchain_ready_s == "1"
 target_modules = [m for m in modules_csv.split(",") if m]
@@ -550,6 +584,10 @@ report = {
     "vermilion_toolchain": {
         "discovered_layout": layout,
         "toolchain_ready": toolchain_ready,
+        "expected_vermilion_rev": expected_vermilion_rev,
+        "observed_vermilion_rev": observed_vermilion_rev if observed_vermilion_rev else None,
+        "revision_verified": (vermilion_rev_verified_s == "1"),
+        "allow_unpinned_vermilion": (allow_unpinned_vermilion_s == "1"),
         "budgets": {
             "rung_budget": int(rung_budget_s),
             "saturate_budget": int(saturate_budget_s),

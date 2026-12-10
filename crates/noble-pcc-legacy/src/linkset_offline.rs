@@ -9459,7 +9459,7 @@ mod tests {
                 clobbers: vec![],
                 step_grade: step,
                 caps: vec![],
-                oom_success_region: OomSuccessRegion::default(),
+                oom_success_region: OomSuccessRegion::Scalar(0),
                 repr_id: None,
                 repr_descriptor: None,
                 rx_pages: vec![rank],

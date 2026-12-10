@@ -1,8 +1,16 @@
-# Canonical specification family
+# Archived pre-NSSA v0 specification family (SUPERSEDED)
+
+> **ARCHIVED / SUPERSEDED (`M6`):** This directory and `.cairn/specs/` document the **archived concatenative Noble v0** specification family (`crates/noble-{kernel,contracts,wasm,cli,syndicate,ngraph*}`, archived at git tag `v0-final` / `bf3f4403`). Do **not** implement active `Noble SSA` (`.nssa`) features from these archived specs.
+>
+> **Single Canonical Source of Truth:** Use [`README.md`](../README.md), [`AGENTS.md`](../AGENTS.md), and [`docs/vault/`](../docs/vault/) for the active `Noble SSA` PCC system, TCB boundaries, and verified receipts.
+>
+> **Legacy Proof Exclusion:** Historical v0 milestone proofs under `proofs/m2/`, `proofs/m3/`, `proofs/mc1/`, and `proofs/mc2/` (which use `native_decide`) are archived pre-NSSA history strictly **excluded** from the canonical NSSA proof set (`verification/gpu-lower/proofs/`, where `sorry`, `admit`, `native_decide`, and `bv_decide` are banned and gated by `./scripts/check-tcb-hygiene.sh`).
+
+*Historical v0 specification index retained below for provenance only:*
 
 Revision: 0.1.0-draft.5
 
-**Implement from [the Cairn specifications](../.cairn/README.md), not from the archived previews.** This is one canonical working family with explicit open contracts. It is not a stable language release.
+*(Historical v0 instruction — superseded:)* Implement from [the Cairn specifications](../.cairn/README.md), not from the archived previews. This is one historical v0 working family with explicit open contracts. It is not a stable language release.
 
 The sixteen normative documents now live under `.cairn/specs/`. Their old paths contain generated compatibility views, not separate authority. This directory retains the scenario designs, proof ledger, roadmap, status, and supporting documents.
 

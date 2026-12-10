@@ -1,6 +1,12 @@
-# Noble handoff review — historical record
+# Noble handoff review — archived pre-NSSA historical record
 
-**Current direction: [canonical specs](specs/README.md) and [review resolutions](specs/REVIEW-RESOLUTION.md).**
+> **ARCHIVED / SUPERSEDED (`M6`):** This document is a historical September 2026 handoff review from before the `Noble SSA` (`.nssa`) PCC architecture and the archiving of concatenative Noble v0 (`v0-final`, `bf3f4403`). It is **not** an active specification or work plan.
+>
+> **Single Canonical Source of Truth:** Use [`README.md`](README.md), [`AGENTS.md`](AGENTS.md), and [`docs/vault/`](docs/vault/) for the current architecture, TCB rules, and verified receipts. Legacy milestone proofs under `proofs/m2/`, `proofs/m3/`, `proofs/mc1/`, and `proofs/mc2/` (which contain historical `native_decide` calls) are archived pre-NSSA history strictly excluded from the canonical NSSA proof set under `verification/gpu-lower/proofs/`.
+
+*Original historical record retained verbatim below:*
+
+**Historical direction (superseded): [archived specs](specs/README.md) and [review resolutions](specs/REVIEW-RESOLUTION.md).**
 
 The user confirmed that Noble starts from scratch. Repository-recovery recommendations below are superseded. The original findings remain here as review evidence.
 
