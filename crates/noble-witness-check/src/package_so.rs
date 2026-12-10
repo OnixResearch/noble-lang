@@ -430,7 +430,9 @@ fn audit_so_exec_zero_unverified(
     let dynsym = map_vaddr_range_in_pt_loads(so_bytes, pt_loads, dyn_meta.dt_symtab, symtab_bytes, "DT_SYMTAB")?;
     if !dynsym[..24].iter().all(|&b| b == 0) { return Err(werr("E_WITNESS_ELF_DYNSYM", "STN_UNDEF dynsym[0] must be all zero")); }
 
-    let mut func_ranges: Vec<(usize, usize)> = Vec::with_capacity(usize::try_from(nchain).unwrap_or(0));
+    let nchain_cap = usize::try_from(nchain).map_err(|_| werr("E_WITNESS_ELF_DYNSYM", "nchain overflow"))?;
+    let max_dynsym = usize::try_from(MAX_DYNSYM_ENTRIES).map_err(|_| werr("E_WITNESS_ELF_DYNSYM", "cap overflow"))?;
+    let mut func_ranges: Vec<(usize, usize)> = Vec::with_capacity(nchain_cap);
     let mut exported_symbols: BTreeMap<String, ([u8; 32], usize, u64)> = BTreeMap::new();
     let mut seen_names: BTreeSet<&str> = BTreeSet::new();
     let mut selected_sym: Option<(u64, usize, usize)> = None;
@@ -468,7 +470,7 @@ fn audit_so_exec_zero_unverified(
             }
             let rel_s = usize::try_from(st_value.saturating_sub(seg.p_vaddr)).map_err(|_| werr("E_WITNESS_ELF_SYMBOL_BOUNDS", "rel_start overflow"))?;
             let rel_e = usize::try_from(sym_end.saturating_sub(seg.p_vaddr)).map_err(|_| werr("E_WITNESS_ELF_SYMBOL_BOUNDS", "rel_end overflow"))?;
-            if func_ranges.len() < usize::try_from(MAX_DYNSYM_ENTRIES).unwrap_or(0) {
+            if func_ranges.len() < max_dynsym && exported_symbols.len() < max_dynsym {
                 func_ranges.push((rel_s, rel_e));
                 exported_symbols.insert(sym_str.to_string(), (*blake3::hash(&exec_slice[rel_s..rel_e]).as_bytes(), rel_e.saturating_sub(rel_s), st_value));
             }

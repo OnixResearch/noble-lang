@@ -20,7 +20,7 @@ use std::fs;
 use std::io::{BufRead as _, BufReader, Read as _};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use noble_pcc::cli::{cli_arg_val_checked, cli_has_flag, parse_opt_u64_checked};
 use noble_pcc::pcc_elf::{
@@ -53,6 +53,7 @@ pub const LIVE_OPTION_B_DUAL_KERNEL_MODE: &str = "live_option_b_dual_kernel_repl
 const MAX_SYMBOL_EXPORT_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_DECODED_BYTES: usize = 1024 * 1024;
 const MAX_DECODE_STEPS: usize = 4_000_000;
+const MAX_DAG_LINES: usize = 4_000_000;
 const MAX_AST_DEPTH: usize = 512;
 const MAX_DIAG_BYTES: usize = 256 * 1024;
 
@@ -268,7 +269,7 @@ fn validate_safe_rel_path(rel_path: &str, label: &str) -> Result<Vec<String>, Wi
             format!("forbidden {label} `{rel_path}` (empty, absolute, NUL, or backslash)"),
         ));
     }
-    let mut parts = Vec::new();
+    let mut parts = Vec::with_capacity(16);
     for comp in Path::new(rel_path).components() {
         match comp {
             Component::Normal(seg) => {
@@ -278,9 +279,12 @@ fn validate_safe_rel_path(rel_path: &str, label: &str) -> Result<Vec<String>, Wi
                 if s.is_empty() || s == "." || s == ".." {
                     return Err(werr("E_WITNESS_EXPORT_PATH_FORBIDDEN", format!("forbidden path component `{s}` in {label}")));
                 }
+                if parts.len() >= 64 {
+                    return Err(werr("E_WITNESS_EXPORT_PATH_FORBIDDEN", format!("path depth exceeds 64 in {label}")));
+                }
                 parts.push(s.to_string());
             }
-            _ => {
+            Component::CurDir | Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                 return Err(werr(
                     "E_WITNESS_EXPORT_PATH_FORBIDDEN",
                     format!("path traversal or non-relative component forbidden in {label} `{rel_path}`"),
@@ -663,6 +667,9 @@ impl ParsedExportDag {
                 if map.len() != 2 || exprs.contains_key(&id) {
                     return Err(inv(format!("malformed or duplicate `ie` record {id} at line {line_no}")));
                 }
+                if exprs.len() >= MAX_DAG_LINES {
+                    return Err(inv(format!("expression table exceeds {MAX_DAG_LINES} at line {line_no}")));
+                }
                 let expr = parse_dag_expr(map, &names, &levels, &exprs, line_no)?;
                 exprs.insert(id, expr);
             } else if map.len() == 1 {
@@ -857,7 +864,20 @@ impl ParsedExportDag {
                     id = *body_id;
                     env = Some(next_env);
                 }
-                _ => return Ok((id, env)),
+                Some(DagExprKind::MData(inner)) => {
+                    id = *inner;
+                }
+                Some(
+                    DagExprKind::Sort(_)
+                    | DagExprKind::Const(_)
+                    | DagExprKind::App(_, _)
+                    | DagExprKind::Lam(_, _)
+                    | DagExprKind::ForallE(_, _)
+                    | DagExprKind::Proj(_, _, _)
+                    | DagExprKind::NatVal(_)
+                    | DagExprKind::StrVal(_),
+                )
+                | None => return Ok((id, env)),
             }
         }
         Err(werr("E_WITNESS_LIVE_REPLAY_BINDING_MISMATCH", "lexical resolution depth exceeded"))
@@ -868,7 +888,7 @@ impl ParsedExportDag {
         mut id: u64,
         mut env: Option<std::rc::Rc<ByteEvalEnv>>,
     ) -> Result<(u64, Vec<ByteEvalTerm>), WitnessCheckError> {
-        let mut args = Vec::new();
+        let mut args = Vec::with_capacity(MAX_AST_DEPTH.saturating_add(1));
         for _ in 0..=MAX_AST_DEPTH {
             (id, env) = self.resolve_lexical(id, env)?;
             if let Some(DagExpr { digest: _, kind: DagExprKind::App(f, a) }) = self.exprs.get(&id) {
@@ -886,7 +906,16 @@ impl ParsedExportDag {
         let clean = self.strip_mdata(id).ok()?;
         match self.exprs.get(&clean)?.kind {
             DagExprKind::Const(nid) => self.name_strings.get(&nid).map(String::as_str),
-            _ => None,
+            DagExprKind::BVar(_)
+            | DagExprKind::Sort(_)
+            | DagExprKind::App(_, _)
+            | DagExprKind::Lam(_, _)
+            | DagExprKind::ForallE(_, _)
+            | DagExprKind::LetE(_, _, _)
+            | DagExprKind::Proj(_, _, _)
+            | DagExprKind::NatVal(_)
+            | DagExprKind::StrVal(_)
+            | DagExprKind::MData(_) => None,
         }
     }
 
@@ -929,7 +958,19 @@ impl ParsedExportDag {
                 "E_WITNESS_LIVE_REPLAY_BINDING_MISMATCH",
                 format!("bound string def `{def_name}` = `{s}` != expected `{expected}`"),
             )),
-            _ => Err(werr(
+            Some(
+                DagExprKind::BVar(_)
+                | DagExprKind::Sort(_)
+                | DagExprKind::Const(_)
+                | DagExprKind::App(_, _)
+                | DagExprKind::Lam(_, _)
+                | DagExprKind::ForallE(_, _)
+                | DagExprKind::LetE(_, _, _)
+                | DagExprKind::Proj(_, _, _)
+                | DagExprKind::NatVal(_)
+                | DagExprKind::MData(_),
+            )
+            | None => Err(werr(
                 "E_WITNESS_LIVE_REPLAY_BINDING_MISMATCH",
                 format!("bound string def `{def_name}` is not a literal String"),
             )),
@@ -943,7 +984,19 @@ impl ParsedExportDag {
             Some(DagExprKind::Const(nid)) if self.name_strings.get(nid).map(String::as_str) == Some("Nat.zero") => {
                 Ok("0".to_string())
             }
-            _ => Err(werr("E_WITNESS_LIVE_REPLAY_BINDING_MISMATCH", format!("expected Nat literal at expr {clean}"))),
+            Some(
+                DagExprKind::BVar(_)
+                | DagExprKind::Sort(_)
+                | DagExprKind::Const(_)
+                | DagExprKind::App(_, _)
+                | DagExprKind::Lam(_, _)
+                | DagExprKind::ForallE(_, _)
+                | DagExprKind::LetE(_, _, _)
+                | DagExprKind::Proj(_, _, _)
+                | DagExprKind::StrVal(_)
+                | DagExprKind::MData(_),
+            )
+            | None => Err(werr("E_WITNESS_LIVE_REPLAY_BINDING_MISMATCH", format!("expected Nat literal at expr {clean}"))),
         }
     }
 
@@ -1286,8 +1339,8 @@ struct PrivateSandboxDir {
 
 impl PrivateSandboxDir {
     fn create(prefix: &str) -> Result<Self, WitnessCheckError> {
-        let base = std::env::temp_dir();
-        let path = create_unique_private_sandbox_root(&base, prefix)
+        let base = Path::new("/tmp");
+        let path = create_unique_private_sandbox_root(base, prefix)
             .map_err(|e| werr("E_WITNESS_LIVE_REPLAY_FAILED", format!("failed creating private replay sandbox: {e}")))?;
         Ok(Self { path })
     }
@@ -1296,7 +1349,7 @@ impl PrivateSandboxDir {
 
 impl Drop for PrivateSandboxDir {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
+        if let Err(_err) = fs::remove_dir_all(&self.path) {}
     }
 }
 
@@ -1308,7 +1361,9 @@ struct CmdOutcome {
 
 fn read_bounded<R: std::io::Read>(mut r: R, limit: usize) -> Vec<u8> {
     let mut buf = Vec::new();
-    let _ = (&mut r).take(limit as u64).read_to_end(&mut buf);
+    if let Err(_err) = (&mut r).take(limit as u64).read_to_end(&mut buf) {
+        return buf;
+    }
     let mut drain = [0u8; 4096];
     while r.read(&mut drain).ok().filter(|&n| n > 0).is_some() {}
     buf
@@ -1327,20 +1382,22 @@ fn run_pinned_subprocess(
     let stderr_pipe = child.stderr.take().ok_or_else(|| werr("E_WITNESS_LIVE_REPLAY_FAILED", format!("{label}: missing stderr")))?;
     let t_out = std::thread::spawn(move || read_bounded(stdout_pipe, MAX_DIAG_BYTES));
     let t_err = std::thread::spawn(move || read_bounded(stderr_pipe, MAX_DIAG_BYTES));
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1_000));
+    let budget_ms = timeout_ms.max(1_000);
+    let mut elapsed_ms = 0u64;
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break st,
             Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                if elapsed_ms >= budget_ms {
+                    if let Err(_err) = child.kill() {}
+                    if let Err(_err) = child.wait() {}
                     return Err(werr("E_WITNESS_LIVE_REPLAY_FAILED", format!("{label} timed out after {timeout_ms} ms")));
                 }
                 std::thread::sleep(Duration::from_millis(5));
+                elapsed_ms = elapsed_ms.saturating_add(5);
             }
             Err(e) => {
-                let _ = child.kill();
+                if let Err(_err) = child.kill() {}
                 return Err(werr("E_WITNESS_LIVE_REPLAY_FAILED", format!("{label} wait error: {e}")));
             }
         }

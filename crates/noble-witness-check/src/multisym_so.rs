@@ -140,6 +140,10 @@ pub fn compute_symbol_receipt_bundle_blake3(
 }
 
 /// Untrusted JSON wire entry for one exported `.dynsym` symbol's pinned `ReleaseReceipt`.
+fn default_none_option<T>() -> Option<T> {
+    None
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UntrustedSymbolReceiptEntry {
@@ -153,9 +157,9 @@ pub struct UntrustedSymbolReceiptEntry {
     pub release_receipt_blake3: String,
     pub release_receipt: UntrustedReceipt,
     pub lms_receipt_signature_hex: Option<String>,
-    #[serde(default)]
+    #[serde(default = "default_none_option")]
     pub option_b_export_path: Option<String>,
-    #[serde(default)]
+    #[serde(default = "default_none_option")]
     pub option_b_export: Option<UntrustedSymbolOptionBExport>,
 }
 
