@@ -1,0 +1,53 @@
+= Wave 15 Receipts: Proved Zen 5 SIMD/Regalloc Crypto Beating Clang (`20.9x` Keccak, `12.4x` ChaCha20, `6.4x` SHA-3, `2.97M pkt/s` 4-Core TSO Pipeline), Goose-Inspired `checkfree` CSR BFS & Packed RelPtr Arenas, Persistent Multi-Hop Iroh World Daemon, & Option-B-Only TCB Diet Phase 8 (`15,035` Prod LOC / `-86.6%`)
+:scope: noble
+:repo: OnixResearch/noble-lang
+:tags: noble, wave15, simd, avx2, chacha20, keccak, sha3, ntt, regalloc, superopt, goose, checkfree, relptr, iroh-daemon, gossip, option-b, tcb-diet, lattice, receipts
+:updated: 2026-12-10
+
+== 1. Executive Summary
+
+Wave 15 executed via a 10-worker Neon swarm on `OnixResearch/noble-lang` (`af85530e..dd735a29`) directly closing the Wave 14 Zen 5 benchmark gaps, adopting high-leverage flat-data & `checkfree` systems primitives inspired by Goose (`aardappel/goose`), upgrading `tools/noble-iroh-store/` into a persistent multi-hop QUIC gossip daemon with native `verify-package-so --require-replayed`, and collapsing `crates/noble-pcc/src/` to a strictly **Option-B-only TCB (`28,009 -> 15,035` prod LOC, `-46.32%` in Wave 15 / `-86.60%` cumulative from Wave 1)**:
+
+1. **All 9 `libnoble_crypto.so` Kernels Upgraded to Triple-Kernel-Proved SIMD / Regalloc / Cached-Zeta (`34f833c3`, `3c84e263`, `62d8bac6`, `eb1fbea7`, `13ed89db`):**
+   - **Pure Lean 4.35 triple-kernel proofs (`0 sorryAx`, `0 bv_decide`, `0 native_decide`, axioms `<= [propext, Classical.choice, Quot.sound]`, strict 8 MiB `nanoda_bin` + `con-ron --verified --jobs=1` + `leanchecker-paranoid --fresh`):**
+     * `NobleChaCha20SimdByteProof.lean` (`34f833c3`): 534 B (`-87.4%`), 72 B stack (`-93.0%`), 128-bit AVX2/AVX-512VL 4-row `vprold` ChaCha20 (`nanoda_bin` 8 MiB `3,803` decls, `con-ron` `3,381`, `6,000` live Zen 5 `PROT_NONE` calls `0` errors).
+     * `NobleSha3KeccakFastByteProof.lean` (`3c84e263`): 246 B AVX2 `sha3_sponge_absorb_pad` (`8 B` stack, `-72.9%` code) + 2,232 B fused `rol`+BMI1 `andn` `keccak_f1600` (`56 B` stack, `-84.6%` code, all 4 ops + 5 NIST FIPS 202 KATs; `nanoda_bin` 8 MiB `5,992` decls, `con-ron` `5,490`, `12,000` live Zen 5 `PROT_NONE` calls `0` errors).
+     * `NobleNttFastRegAllocByteProof.lean` (`62d8bac6`): 3,182 B ML-KEM-1024 NTT (`-55.6%`, `176 B` stack) + 3,303 B ML-DSA-87 NTT (`-48.3%`, `176 B` stack) with proved cached-zeta `op=10` init & `op=11/12/13 == op=1/2/3` over all $2^{64}$ bytes (`nanoda_bin` 8 MiB `6,418` decls, `con-ron` `5,905`, `10,000+` live Zen 5 `PROT_NONE` calls `0` errors).
+     * `NobleCryptoRegAllocByteProof.lean` (`eb1fbea7`): regalloc `poly1305_mac` (`3,198 B`, `-48.9%`, `256 B` stack `-84.2%`), `rfc8439_ct_verify` (`167 B`, `-61.7%`, `16 B` stack), `mlkem1024_ct_select` (`399 B`, `-56.7%`, `80 B` stack), `ml_dsa87_verify_gate` (`603 B`, `-60.7%`, `80 B` stack; `nanoda_bin` 8 MiB `6,318` decls, `con-ron` `5,783`, `6,003` live Zen 5 `PROT_NONE` calls `0` errors).
+   - **End-to-End `libnoble_crypto.so` + Live AMD Zen 5 Lattice DAGs (`13ed89db`):**
+     * `libnoble_crypto.so`: `PF_X` collapsed **`42,354 B -> 13,864 B` (`-67.3%` / `3.05x` smaller)**, max proved static stack **`2,456 B -> 256 B` (`-89.6%` / `9.6x` smaller)**, **`0` unverified RX bytes**, **`9/9` live Option B triple-kernel replayed** (`verified_live_replayed`, `11,449` live Zen 5 `PROT_NONE` calls, `lattice run noble-crypto-so-release` `status: "succeeded"`).
+     * **Live Zen 5 `noble-compiler-lab-bench` (`72/72` bit-for-bit equiv, `0` mismatches, pinned CPU 2, 40 interleaved samples, `clang 21.1.8`):**
+       - `noble_keccak_f1600`: `4,536.7 ns ->` **`216.64 ns` (`20.94x` speedup; `2.45x` faster than `clang -O2` `531.70 ns`, `2.00x` faster than `clang -O3 -march=native` `434.05 ns`)**
+       - `noble_chacha20_block`: `942.0 ns ->` **`75.93 ns` (`12.41x` speedup; `1.23x` faster than `clang -O3 -march=native` `93.13 ns`)**
+       - `noble_sha3_sponge_absorb_pad`: `28.51 ns ->` **`4.44 ns` (`29,202 MiB/s`, `6.42x` speedup; `1.24x` faster than `clang -O2` `5.50 ns`, `1.31x` faster than `clang -O3 -march=native` `5.83 ns`)**
+       - `noble_mldsa87_ntt`: `14,955.2 ns ->` **`5,680.5 ns` (`op=1`, `2.63x`) / `3,457.1 ns` (`op=10+11` cached zeta, `4.33x`)**
+       - `noble_mlkem1024_ntt`: `6,719.1 ns ->` **`3,129.5 ns` (`op=1`, `2.15x`) / `2,306.5 ns` (`op=10+11` cached zeta, `2.91x`)**
+       - `noble_poly1305_mac`: `2,511.6 ns ->` **`1,608.0 ns` (`1.56x`)** | `noble_rfc8439_ct_verify`: `2.96 ns ->` **`2.32 ns` (`1.27x`, `1.25x` of `-O3 native`)**
+     * **Live Zen 5 `noble-smp-crypto-pipeline` (`8,673 B` proved code `-69.0%`, `0 mfence`, `PROT_NONE` guards, `128/128` 1-bit tamper zero-wipe):**
+       - 1-core: `104.1k ->` **`882.4k pkt/s` (`8.47x`)**
+       - 4-core sharded: `389.5k ->` **`2,971,240.6 pkt/s` (`7.63x`)**
+       - 6-core live async cross-core TSO: `379.5k ->` **`2,000,137.5 pkt/s` (`5.27x`)**
+
+2. **First-Class `noble-lower compile-store-world-superopt` CLI & Hardware `rol64`/`rol32` Peepholes (`af85530e`):**
+   - Wired `compile-store-world-superopt` in `crates/noble-lower/src/main.rs` (100% untrusted, data-only `SuperoptWitness`) with hardware `rol64`/`rol32` + 32-bit wrapped ALU peepholes + priority register coloring (`8/8` lib tests + `2/2` integration tests, `6,000` live Zen 5 `PROT_NONE` calls `0` errors; `1.63x–4.10x` speedups and `-54%..-82%` code size across all 8 crypto `.nssa` kernels).
+
+3. **Goose-Inspired Verified Systems Primitives & Honest Flat-Data Benchmark DAG (`d3906e2a`, `36948fc2`, `a5cf14f7`):**
+   - **Verified `checkfree` CSR Graph BFS (`d3906e2a`):** `kernels/graph/csr_bfs_checkfree.nssa` + `NobleCheckFreeCsrBfsE2E.lean` (`2,790 B` regalloc, `336 B` stack; `nanoda_bin` 8 MiB `5,948` decls + `con-ron` `5,437` + `leanchecker-paranoid --fresh`): proves `op=0` establishes `CsrValid` and `op=1` runs with zero inner-loop bounds checks safely & identically to `op=2`; **`1.407x–1.462x` same-compiler Zen 5 speedup**, `7,800` live `PROT_NONE` calls `0` errors.
+   - **Variable-Size Packed `Shape..` + 12 B Relative-Link BST + Zero-Copy `from_bytes` (`36948fc2`):** `kernels/data/packed_relptr_arena.nssa` + `NoblePackedRelPtrE2E.lean` (`5,054 B` regalloc, `368 B` stack; `nanoda_bin` 8 MiB `6,347` decls + `con-ron` `5,807` + `leanchecker-paranoid --fresh`): proves `single_bit_flip_not_div12`, `verify_from_bytes_acyclic_and_safe`, and `packed_relptr_hardware_relocation_invariance` across arbitrary base addresses; **`5.08x` less memory** on 500 `Shape..` records (`2,364 B` vs `12,000 B`), **`2.65x` less memory** on 256-node BST (`3,088 B` vs `8,192 B`), **`4.91x` faster zero-copy `from_bytes`** vs C99 `malloc` BST (`1,527 ns` vs `7,503 ns`), `9,945` live `PROT_NONE` calls `0` errors.
+   - **Honest Flat-Data Benchmark Suite (`a5cf14f7`):** `tools/noble-goose-bench/` + typed Lattice DAG `workflows/noble-goose-bench.ncl` (`status: "succeeded"`, `46/46` bit-equiv, `58/58` tamper rejected, explicit win/near_tie/loss classification: `7` wins, `0` ties, `14` losses; `2.00x` Noble `checkfree` speedup, `3.45x` allocator-observed memory reduction, `0.541x` Noble `from_bytes` vs Clang `-O3 native` heap BST).
+
+4. **Persistent Multi-Hop QUIC Gossip World Store Daemon (`60336bce`):**
+   - Upgraded `tools/noble-iroh-store/` (zero new Cargo deps, strictly outside TCB) with crash-safe `DiskBlobStore`/`DiskDocIndex`/`DiskPeerBook` + `0o600` `node.key` + pinned-slot `gc` (`src/disk_store.rs`), multi-hop `iroh 1.5.0` QUIC gossip mesh (`noble-world-gossip/v1` + Byzantine quarantine, `src/gossip_mesh.rs`), native `SubprocessPackageSoVerifier` (`verify-package-so --require-replayed`, `src/witness_adapter.rs`), and `daemon`/`gc` CLI subcommands. **`30/30` tests PASS**, **`0` clippy warnings**, **`cargo-octet check`: `54 -> 0` findings (`0` errors, `0` warnings)**.
+
+5. **TCB Diet Phase 8 — Option-B-Only TCB Consolidation (`dd735a29`):**
+   - Collapsed `crates/noble-pcc/src/` from **`28,009 -> 15,035` prod LOC (`-12,974` LOC / `-46.32%` in Wave 15, `-86.60%` cumulative from Wave 1 `112,171`)** and TCB ledger `bedrock_total_prod_loc` from **`35,495 -> 25,623`** by relocating Option A reflective Lean emission, `.olean` base-cache compilation, and R5 static-PVH loader extensions into `crates/noble-pcc-legacy/` (zero dependency inversion, full private-constructor encapsulation preserved).
+   - Fixed `validate_and_build_linked_regalloc_plan` so `caller_stack_bytes % 16 == 8` is required only when `sw_stmt_has_call(prog.body())` is true (matching `X86_64RegAllocLinkedSem.wfRALinkedPlan:2027`).
+   - All integrated gates PASS: `cargo-octet check` (`Errors: 0`, warnings `21 -> 5`), `./scripts/check-tcb-hygiene.sh` (`10/10`, `prod_loc=15035 <= 15035`), `bun scripts/check-tcb-rule-ledger.mjs` (`30/30` rules, `72` symbols, `100` tests, `tcb_lock_verified: true`), `noble-witness-check` (`15/15`), `verify-release-claims.mjs --check-only` (`passed`), and `libnoble_crypto.so` `verify-and-smoke.mjs` (`6/6`, `9/9` live replayed).
+
+== 2. Honest Residual Boundaries
+
+* **ISA Requirements for Fast SIMD Crypto Kernels:** `noble_chacha20_block` requires `x86_64+avx2+avx512f+avx512vl`; `noble_keccak_f1600` requires `x86_64+avx2+bmi1`; `noble_sha3_sponge_absorb_pad` requires `x86_64+avx2`. All ISA requirements are explicitly declared in `noble_crypto.h` and `impl_cert.isa_required`.
+* **Scalar Loop Early-Exit (`break`/`while`) & NTT SIMD:** `StoreWorldStmt` still lacks early-exit `break`/`while`, causing fixed-trip loop tails on `bst_lookup`, `packed_sum_eval`, and `csr_bfs` (`2.2x–5.1x` vs Clang on identical flat layout), and ML-KEM/ML-DSA NTT butterflies remain scalar regalloc (`2.17x–3.18x` vs Clang `-O2`) pending AVX2 16-lane NTT vectorization.
+* **Remaining Octet Warnings:** `cargo-octet check` reports `Errors: 0` and only `5` non-blocking `raw_bool_parameter` warnings across the 4 TCB crates (`noble-pcc-core: 0`, `noble-pcc: 1`, `noble-ssa: 2`, `noble-witness-check: 2`).
+
+Upstream Friction: OnixResearch/noble-lang: validate_and_build_linked_regalloc_plan unconditionally enforced caller_stack_bytes % 16 == 8 on 0-call leaf functions -> fixed in dd735a29; StoreWorldStmt lacks early-exit break/while & X86_64RegAllocSem.stepInst omits flagsOfSub on aluRI8 .sub -> tracked for Wave 16; OnixResearch/octet: cargo-octet runs cargo metadata without --filter-platform <host> under --offline -> logged for upstream fix
