@@ -40,6 +40,22 @@ use noble_pcc::release::receipt::ReleaseReceipt;
 
 pub use noble_pcc::pcc_linked::*;
 
+pub const PCC_LINKED_SEMANTICS_DOMAIN: &str = "noble-pcc-linked-semantics/v1";
+pub const BASE_OLEANS_MANIFEST_SCHEMA: &str = "noble-pcc-calllink-base-oleans/v1";
+pub const BASE_OLEANS_MANIFEST_FILENAME: &str = "base-oleans-manifest.json";
+pub const BASE_OLEANS_MANIFEST_DOMAIN: &str = "noble-pcc-calllink-base-oleans-manifest/v1";
+pub const DEFAULT_MAX_FEASIBLE_STACK_BYTES: usize = 64 * 1024 * 1024;
+pub const NANODA_STRICT_STACK_BYTES: u64 = 8_388_608;
+pub const DEFAULT_LINKED_LEAN_TIMEOUT_MS: u64 = 120_000;
+pub const ALLOWED_WITNESS_KEYS: &[&str] = &[
+    "schema", "fn_name", "caller_len", "linked_text_len", "frame_bytes",
+    "static_stack_bound_bytes", "callees",
+];
+pub const ALLOWED_WITNESS_CALLEE_KEYS: &[&str] = &[
+    "callee_idx", "name", "ssa_blake3", "raw_text_blake3", "text_blake3",
+    "target_offset", "byte_len", "arity", "static_stack_bytes", "contract_blake3",
+];
+
 /// Parse an untrusted `LinkedCallWitness` JSON payload fail-closed.
 /// Rejects any forbidden tactic/Lean fields or unknown keys with `E_PCC_UNTRUSTED_TACTIC_FORBIDDEN`.
 pub fn parse_linked_witness_data_only(raw_json: &str) -> Result<LinkedCallWitness, PccElfError> {

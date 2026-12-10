@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 
 use noble_pcc::cli::cli_arg_val_checked;
 use noble_pcc::pcc_elf::{current_effective_uid, PccElfError};
-use noble_pcc::refinement_store::RefinementError;
+use noble_pcc_legacy::refinement_store::RefinementError;
 use noble_ssa::ir::blake3_domain;
 use noble_ssa::nssa_call_ir::canonical_store_lock_path;
 

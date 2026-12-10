@@ -16,6 +16,11 @@ use noble_ssa::nssa_store_world_ir::validate_code_body_subranges;
 use noble_ssa::pcc_ssa::hash_pcc_text_bytes;
 
 use noble_pcc::linkset::*;
+
+pub const PCC_RECEIPT_BUNDLE_SCHEMA: &str = "noble-pcc-receipt-bundle/v1";
+pub const PCC_RECEIPT_CANON_DOMAIN: &str = "noble-pcc-receipt/v1";
+pub const PCC_TRUST_MODEL_LEAN_ONLY: &str = "lean4.35-only";
+pub const ADMISSION_AUTHORITY_OFFLINE_CONSISTENCY_ONLY: &str = "offline-json-consistency-only";
 use noble_pcc::pcc_elf::{PINNED_LEANCHECKER_PARANOID_435_SHA256, PINNED_LEANEXPORT_435_SHA256, PINNED_LEAN_435_BINARY_SHA256, PINNED_NANODA_435_SHA256};
 use crate::pcc_leaf::{
     canonical_leaf_text_hex, compute_leaf_ssa_blake3, compute_leaf_stmt_blake3,
@@ -27,13 +32,14 @@ use crate::pcc_linked::{
     run_verify_linked_pcc_with_profile, VerifiedCallSiteInfo, VerifyLinkedPccArgs,
     VerifyLinkedPccReceipt, PCC_LINKED_RECEIPT_SCHEMA, PINNED_CALL_LINK_SEMANTICS_BLAKE3,
 };
-use noble_pcc::pcc_report::{
+use crate::pcc_report::{
     PINNED_RESP_INDEX_AVX512_SEMANTICS_BLAKE3, REQUIRED_NANODA_STACK_BYTES,
 };
 use crate::pcc_report::{
     build_v2_release_receipt_check, parse_optional_untrusted_release_receipt, validate_v2_release_receipt_against_outer, OwnedV2ReleaseReceiptCheck,
 };
-use noble_pcc::pcc_store_world::{StoreWorldProgram, VerifyStoreWorldPccReceipt, PCC_STORE_WORLD_RECEIPT_SCHEMA, PINNED_STORE_WORLD_SEMANTICS_BLAKE3};
+use noble_pcc::pcc_store_world::{StoreWorldProgram, PCC_STORE_WORLD_RECEIPT_SCHEMA, PINNED_STORE_WORLD_SEMANTICS_BLAKE3};
+use crate::pcc_store_world_cli::VerifyStoreWorldPccReceipt;
 use crate::pcc_store_world_cli::{run_verify_store_world_pcc, VerifyStoreWorldPccArgs};
 use noble_pcc::refinement_store::ProofScope;
 use noble_pcc::release::check::{decode_hex_32, Subject};
@@ -812,7 +818,7 @@ macro_rules! impl_as_ind_kernel_provenance {
 
 impl_as_ind_kernel_provenance!(
     crate::pcc_linked::LinkedNanodaReport,
-    noble_pcc::pcc_store_world::StoreWorldIndependentKernelReport,
+    crate::pcc_store_world_cli::StoreWorldIndependentKernelReport,
     crate::pcc_leaf::LeafIndependentKernelReport,
     crate::pcc_mem::IndependentKernelRecheckReport,
 );
@@ -3999,7 +4005,7 @@ mod tests {
             base_olean_pins: BTreeMap::new(),
             authenticated_base_olean_pins: None,
             independent_kernel_recheck: Some(
-                noble_pcc::pcc_store_world::StoreWorldIndependentKernelReport {
+                crate::pcc_store_world_cli::StoreWorldIndependentKernelReport {
                     nanoda_passed: true,
                     nanoda_ms: 30,
                     nanoda_declarations_checked: 64,
@@ -5030,7 +5036,7 @@ mod tests {
             base_olean_pins: BTreeMap::new(),
             authenticated_base_olean_pins: None,
             independent_kernel_recheck: Some(
-                noble_pcc::pcc_store_world::StoreWorldIndependentKernelReport {
+                crate::pcc_store_world_cli::StoreWorldIndependentKernelReport {
                     nanoda_passed: true,
                     nanoda_ms: 20,
                     nanoda_declarations_checked: 64,
@@ -7197,7 +7203,7 @@ mod tests {
                     base_olean_pins: BTreeMap::new(),
                     authenticated_base_olean_pins: None,
                     independent_kernel_recheck: Some(
-                        noble_pcc::pcc_store_world::StoreWorldIndependentKernelReport {
+                        crate::pcc_store_world_cli::StoreWorldIndependentKernelReport {
                             nanoda_passed: true,
                             nanoda_ms: 15,
                             nanoda_declarations_checked: 48,
@@ -8443,7 +8449,7 @@ mod tests {
             base_olean_pins: BTreeMap::new(),
             authenticated_base_olean_pins: None,
             independent_kernel_recheck: Some(
-                noble_pcc::pcc_store_world::StoreWorldIndependentKernelReport {
+                crate::pcc_store_world_cli::StoreWorldIndependentKernelReport {
                     nanoda_passed: true,
                     nanoda_ms: 15,
                     nanoda_declarations_checked: 48,
@@ -8876,7 +8882,7 @@ mod tests {
                 base_olean_pins: BTreeMap::new(),
                 authenticated_base_olean_pins: None,
                 independent_kernel_recheck: Some(
-                    noble_pcc::pcc_store_world::StoreWorldIndependentKernelReport {
+                    crate::pcc_store_world_cli::StoreWorldIndependentKernelReport {
                         nanoda_passed: true,
                         nanoda_ms: 10,
                         nanoda_declarations_checked: 64,
@@ -9065,7 +9071,7 @@ mod tests {
             base_olean_pins: BTreeMap::new(),
             authenticated_base_olean_pins: None,
             independent_kernel_recheck: Some(
-                noble_pcc::pcc_store_world::StoreWorldIndependentKernelReport {
+                crate::pcc_store_world_cli::StoreWorldIndependentKernelReport {
                     nanoda_passed: true,
                     nanoda_ms: 10,
                     nanoda_declarations_checked: 64,
@@ -9355,7 +9361,7 @@ mod tests {
                 base_olean_pins: BTreeMap::new(),
                 authenticated_base_olean_pins: None,
                 independent_kernel_recheck: Some(
-                    noble_pcc::pcc_store_world::StoreWorldIndependentKernelReport {
+                    crate::pcc_store_world_cli::StoreWorldIndependentKernelReport {
                         nanoda_passed: true,
                         nanoda_ms: 10,
                         nanoda_declarations_checked: 64,
@@ -9735,7 +9741,7 @@ mod tests {
                 base_olean_pins: BTreeMap::new(),
                 authenticated_base_olean_pins: None,
                 independent_kernel_recheck: Some(
-                    noble_pcc::pcc_store_world::StoreWorldIndependentKernelReport {
+                    crate::pcc_store_world_cli::StoreWorldIndependentKernelReport {
                         nanoda_passed: true,
                         nanoda_ms: 40,
                         nanoda_declarations_checked: 120,
@@ -9911,7 +9917,7 @@ mod tests {
             LinkedNanodaReport, VerifyLinkedPccReceipt, PCC_LINKED_RECEIPT_SCHEMA,
             PINNED_CALL_LINK_SEMANTICS_BLAKE3,
         };
-        use noble_pcc::pcc_report::REQUIRED_NANODA_STACK_BYTES;
+        use crate::pcc_report::REQUIRED_NANODA_STACK_BYTES;
         use noble_ssa::ir::blake3_domain;
         use noble_ssa::pcc_ssa::{bytes_to_hex, hash_pcc_text_bytes};
 

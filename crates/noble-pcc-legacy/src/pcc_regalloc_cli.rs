@@ -45,6 +45,17 @@ use crate::pcc_store_world_cli::{
 };
 pub use noble_pcc::pcc_store_world_regalloc::*;
 
+pub const REGALLOC_LINKED_ALLOC_MAP_SCHEMA: &str = "noble-regalloc-linked-map/v1";
+pub const MAX_CANONICAL_LINKED_FRAME_BYTES: usize = 32_768;
+pub const REGALLOC_VERIFICATION_SCOPE_LEAF: &str = "component_elf_so_regalloc_leaf";
+pub const REGALLOC_VERIFICATION_SCOPE_LINKED: &str = "component_elf_so_regalloc_linked";
+pub const PCC_REGALLOC_SEMANTICS_DOMAIN: &str = "noble-pcc-regalloc-semantics/v1";
+pub const PCC_REGALLOC_LINKED_SEMANTICS_DOMAIN: &str = "noble-pcc-regalloc-linked-semantics/v1";
+pub const REGALLOC_NANODA_STACK_BYTES: u64 = 8_388_608;
+pub const DEFAULT_REGALLOC_LEAN_TIMEOUT_MS: u64 = 180_000;
+pub const MAX_REGALLOC_SUBPROCESS_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_REGALLOC_LEANEXPORT_OUTPUT_BYTES: usize = 256 * 1024 * 1024;
+
 /// Strictly data-only emit-mode tag inside `noble-regalloc-linked-map/v1`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

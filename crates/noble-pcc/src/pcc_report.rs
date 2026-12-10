@@ -81,269 +81,155 @@ use crate::release::check::{
 use crate::release::custody::{ApprovedSourceClosure, CustodyMode, PinnedToolchain};
 use crate::release::receipt::{ReleasePolicy, ReleaseReceipt, UntrustedReceipt};
 
-/// Strict 8 MiB `nanoda_bin` stack limit enforced under `--require-independent-kernel`.
-pub const REQUIRED_NANODA_STACK_BYTES: u64 = 8_388_608;
-/// Hard upper bound (64 MiB) on cumulative `PT_LOAD` mapped file bytes hashed by loader-view ELF parsing.
-pub const MAX_ELF_LOADER_HASH_BYTES: u64 = 64 * 1024 * 1024;
-/// Domain tag for canonical loader-view `image_id` BLAKE3 digest.
-pub const PCC_IMAGE_ID_DOMAIN: &str = "noble-pcc-image-id/v1";
-/// Compiled-in BLAKE3 pin of `resp-index-avx512` semantics closure (`noble-pcc-mem-semantics/v6-resp-index-avx512`).
-pub const PINNED_RESP_INDEX_AVX512_SEMANTICS_BLAKE3: &str =
-    "76e267415a66f5d6c25e28ec257d7cd54243d7e3fdac1bd1c6f829d64da9ec88";
+macro_rules! pcc_map { ($res:expr) => { $res.map_err(|e| PccElfError::new(e.code, e.message)) }; }
+macro_rules! bail_pcc { ($code:expr, $($arg:tt)+) => { return Err(pcc_err($code, format!($($arg)+))) }; }
+macro_rules! ensure_pcc { ($cond:expr, $code:expr, $($arg:tt)+) => { if !($cond) { bail_pcc!($code, $($arg)+); } }; }
 
-macro_rules! pcc_map {
-    ($res:expr) => {
-        $res.map_err(|e| PccElfError::new(e.code, e.message))
-    };
-}
-
-fn pcc_err(code: &'static str, msg: impl Into<String>) -> PccElfError {
-    PccElfError::new(code, msg.into())
-}
-
+fn pcc_err(code: &'static str, msg: impl Into<String>) -> PccElfError { PccElfError::new(code, msg.into()) }
 fn read_text(path: &Path, label: &str) -> Result<String, PccElfError> {
-    fs::read_to_string(path)
-        .map_err(|e| pcc_err("E_IO", format!("failed reading {label} `{}`: {e}", path.display())))
+    fs::read_to_string(path).map_err(|e| pcc_err("E_IO", format!("failed reading {label} `{}`: {e}", path.display())))
 }
-
 fn load_static_pvh_image(elf_path: &Path, generation: u64) -> Result<LoaderImage<StaticPvh>, PccElfError> {
-    let bytes = fs::read(elf_path)
-        .map_err(|e| pcc_err("E_IO", format!("failed reading ELF `{}`: {e}", elf_path.display())))?;
+    let bytes = fs::read(elf_path).map_err(|e| pcc_err("E_IO", format!("failed reading ELF `{}`: {e}", elf_path.display())))?;
     pcc_map!(LoaderImage::<StaticPvh>::from_bytes(bytes, generation))
 }
-
-fn parse_sw_ssa_file(
-    path: &Path,
-    label: &str,
-    builtins: &CalleeRegistry,
-) -> Result<StoreWorldSsaProgram, PccElfError> {
+fn parse_sw_ssa_file(path: &Path, label: &str, builtins: &CalleeRegistry) -> Result<StoreWorldSsaProgram, PccElfError> {
     let src = read_text(path, label)?;
-    parse_store_world_ssa(&src, builtins).map_err(|e| {
-        pcc_err("E_PCC_SW_PARSE", format!("failed parsing {label} `{}`: {e}", path.display()))
-    })
+    parse_store_world_ssa(&src, builtins)
+        .map_err(|e| pcc_err("E_PCC_SW_PARSE", format!("failed parsing {label} `{}`: {e}", path.display())))
 }
 
 /// Reject empty, malformed, uppercase, whitespace-padded, or repeating placeholder 64-hex digests.
 pub fn validate_non_placeholder_digest(val: &str, field_name: &str) -> Result<(), PccElfError> {
-    if val.len() != 64 || !val.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) {
-        return Err(pcc_err(
-            "E_PCC_PLACEHOLDER_DIGEST",
-            format!("receipt field `{field_name}` must be an exact 64-lowercase-hex cryptographic digest with no whitespace (got len={})", val.len()),
-        ));
-    }
+    ensure_pcc!(
+        val.len() == 64 && val.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+        "E_PCC_PLACEHOLDER_DIGEST",
+        "receipt field `{field_name}` must be an exact 64-lowercase-hex cryptographic digest with no whitespace (got len={})",
+        val.len()
+    );
     let bytes = val.as_bytes();
     for period in [1usize, 2, 4, 8] {
         let pat = &bytes[..period];
-        if bytes.chunks_exact(period).all(|c| c == pat) {
-            return Err(pcc_err(
-                "E_PCC_PLACEHOLDER_DIGEST",
-                format!("receipt field `{field_name}` contains a forged/placeholder repeating hex digest `{}`", &val[..16]),
-            ));
-        }
+        ensure_pcc!(
+            !bytes.chunks_exact(period).all(|c| c == pat),
+            "E_PCC_PLACEHOLDER_DIGEST",
+            "receipt field `{field_name}` contains a forged/placeholder repeating hex digest `{}`",
+            &val[..16]
+        );
     }
     Ok(())
 }
 
-/// Schema tag for `verify-static-pvh-entry` canonical JSON reports.
 pub const PCC_STATIC_PVH_ENTRY_SCHEMA: &str = "noble-pcc-static-pvh-entry/v1";
-/// Error code when a verified `LoaderImage<StaticPvh>` RX range BLAKE3 digest disagrees with `--expected-blake3`.
 pub const E_LOADER_RANGE_BLAKE3_MISMATCH: &str = "E_LOADER_RANGE_BLAKE3_MISMATCH";
-/// Schema tag for `check-claim-registry` / `evaluate_release_claim_bundle` reports.
 pub const PCC_CLAIM_BUNDLE_REPORT_SCHEMA: &str = "noble-pcc-claim-bundle-report/v1";
 
-/// CLI/library arguments for `noble-pcc verify-static-pvh-entry`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifyStaticPvhEntryArgs {
-    pub elf_path: PathBuf,
-    pub vaddr: u64,
-    pub len: u64,
-    pub expected_blake3: Option<String>,
-    pub generation: u64,
+    pub elf_path: PathBuf, pub vaddr: u64, pub len: u64,
+    pub expected_blake3: Option<String>, pub generation: u64,
 }
 
-/// Canonical JSON report emitted by `noble-pcc verify-static-pvh-entry`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StaticPvhEntryReport {
-    pub schema: String,
-    pub status: String,
-    pub verified: bool,
-    pub image_blake3: String,
-    pub image_generation: u64,
-    pub vaddr: u64,
-    pub file_offset: u64,
-    pub len: u64,
-    pub range_blake3: String,
-    pub file_backed: bool,
-    pub wx_enforced: bool,
+    pub schema: String, pub status: String, pub verified: bool, pub image_blake3: String,
+    pub image_generation: u64, pub vaddr: u64, pub file_offset: u64, pub len: u64,
+    pub range_blake3: String, pub file_backed: bool, pub wx_enforced: bool,
 }
 
-/// Validate a static bare-metal PVH ELF64 image via [`LoaderImage<StaticPvh>`] and verify a
-/// strictly file-backed, W^X-compliant executable range `[vaddr, vaddr + len)`.
-pub fn run_verify_static_pvh_entry(
-    args: &VerifyStaticPvhEntryArgs,
-) -> Result<StaticPvhEntryReport, PccElfError> {
+pub fn run_verify_static_pvh_entry(args: &VerifyStaticPvhEntryArgs) -> Result<StaticPvhEntryReport, PccElfError> {
     let VerifyStaticPvhEntryArgs { elf_path, vaddr, len, expected_blake3, generation } = args;
     let expected_hex = match expected_blake3 {
-        Some(raw) => Some(Blake3Hex::parse(raw).map_err(|_| {
-            pcc_err("E_USAGE", format!("invalid --expected-blake3 `{raw}` (expected 64-hex BLAKE3 digest)"))
-        })?),
+        Some(raw) => Some(Blake3Hex::parse(raw).map_err(|_| pcc_err("E_USAGE", format!("invalid --expected-blake3 `{raw}` (expected 64-hex BLAKE3 digest)")))?),
         None => None,
     };
     let img = load_static_pvh_image(elf_path, *generation)?;
     let rx = pcc_map!(img.rx_range(*vaddr, *len))?;
     let range_blake3 = bytes_to_hex(&rx.range_blake3());
     if let Some(expected) = expected_hex {
-        if range_blake3 != expected.as_str() {
-            return Err(pcc_err(
-                E_LOADER_RANGE_BLAKE3_MISMATCH,
-                format!(
-                    "static PVH RX range [0x{:x}..+0x{:x}) BLAKE3 `{range_blake3}` disagrees with --expected-blake3 `{}`",
-                    rx.vaddr(), rx.len(), expected.as_str()
-                ),
-            ));
-        }
+        ensure_pcc!(
+            range_blake3 == expected.as_str(), E_LOADER_RANGE_BLAKE3_MISMATCH,
+            "static PVH RX range [0x{:x}..+0x{:x}) BLAKE3 `{range_blake3}` disagrees with --expected-blake3 `{}`",
+            rx.vaddr(), rx.len(), expected.as_str()
+        );
     }
     Ok(StaticPvhEntryReport {
-        schema: PCC_STATIC_PVH_ENTRY_SCHEMA.to_string(),
-        status: "verified".to_string(),
-        verified: true,
-        image_blake3: bytes_to_hex(&rx.image_blake3()),
-        image_generation: rx.image_generation(),
-        vaddr: rx.vaddr(),
-        file_offset: rx.file_offset(),
-        len: rx.len(),
-        range_blake3,
-        file_backed: true,
-        wx_enforced: true,
+        schema: PCC_STATIC_PVH_ENTRY_SCHEMA.to_string(), status: "verified".to_string(), verified: true,
+        image_blake3: bytes_to_hex(&rx.image_blake3()), image_generation: rx.image_generation(),
+        vaddr: rx.vaddr(), file_offset: rx.file_offset(), len: rx.len(), range_blake3,
+        file_backed: true, wx_enforced: true,
     })
 }
 
-/// Required release-kernel 4-tuple checked against a closed [`ClaimRegistry`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReleaseKernelQuery {
-    pub spec_id: [u8; 32],
-    pub contract_id: [u8; 32],
-    pub canonical_ssa_blake3: [u8; 32],
-    pub artifact_blake3: [u8; 32],
+    pub spec_id: [u8; 32], pub contract_id: [u8; 32],
+    pub canonical_ssa_blake3: [u8; 32], pub artifact_blake3: [u8; 32],
 }
 
-/// Hex-formatted summary of a verified joined (`SourceProperty` + `ByteRefinement`) kernel claim.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JoinedKernelClaimSummary {
-    pub source_property_claim_id: String,
-    pub byte_refinement_claim_id: String,
-    pub entry_symbol: String,
-    pub spec_id: String,
-    pub contract_id: String,
-    pub abi_id: String,
-    pub canonical_ssa_blake3: String,
-    pub artifact_blake3: String,
-    pub source_observation_model: String,
-    pub target_observation_model: String,
-    pub composition_theorem: String,
-    pub provenance: String,
+    pub source_property_claim_id: String, pub byte_refinement_claim_id: String, pub entry_symbol: String,
+    pub spec_id: String, pub contract_id: String, pub abi_id: String,
+    pub canonical_ssa_blake3: String, pub artifact_blake3: String,
+    pub source_observation_model: String, pub target_observation_model: String,
+    pub composition_theorem: String, pub provenance: String,
 }
 
-/// Packager-gate report produced from a closed [`ClaimRegistry`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReleaseClaimBundleReport {
-    pub schema: String,
-    pub status: String,
-    pub passed: bool,
-    pub provenance: String,
-    pub total_records: usize,
-    pub model_theorem_count: usize,
-    pub source_property_count: usize,
-    pub byte_refinement_count: usize,
-    pub image_composition_count: usize,
-    pub observed_run_count: usize,
-    pub joined_kernels: Vec<JoinedKernelClaimSummary>,
-    pub vault_claim_table: String,
+    pub schema: String, pub status: String, pub passed: bool, pub provenance: String,
+    pub total_records: usize, pub model_theorem_count: usize, pub source_property_count: usize,
+    pub byte_refinement_count: usize, pub image_composition_count: usize, pub observed_run_count: usize,
+    pub joined_kernels: Vec<JoinedKernelClaimSummary>, pub vault_claim_table: String,
 }
 
-/// Evaluate a release claim bundle against a closed [`ClaimRegistry`].
 pub fn evaluate_release_claim_bundle(
-    registry: &ClaimRegistry,
-    required_kernels: &[ReleaseKernelQuery],
+    registry: &ClaimRegistry, required_kernels: &[ReleaseKernelQuery],
 ) -> Result<ReleaseClaimBundleReport, PccElfError> {
-    if required_kernels.is_empty() {
-        return Err(pcc_err(
-            "E_CLAIM_NO_REQUIRED_KERNELS",
-            "evaluate_release_claim_bundle requires at least one required kernel (0 joins cannot pass)",
-        ));
-    }
+    ensure_pcc!(!required_kernels.is_empty(), "E_CLAIM_NO_REQUIRED_KERNELS", "evaluate_release_claim_bundle requires at least one required kernel (0 joins cannot pass)");
     let mut joined_kernels = Vec::with_capacity(required_kernels.len());
     let mut all_replayed = true;
     for query in required_kernels {
         let ReleaseKernelQuery { spec_id, contract_id, canonical_ssa_blake3, artifact_blake3 } = query;
-        let joined = pcc_map!(registry.require_release_kernel(
-            *spec_id, *contract_id, *canonical_ssa_blake3, *artifact_blake3,
-        ))?;
-        if joined.provenance != ClaimProvenance::CheckerReplayed {
-            all_replayed = false;
-        }
+        let joined = pcc_map!(registry.require_release_kernel(*spec_id, *contract_id, *canonical_ssa_blake3, *artifact_blake3))?;
+        if joined.provenance != ClaimProvenance::CheckerReplayed { all_replayed = false; }
         joined_kernels.push(JoinedKernelClaimSummary {
             source_property_claim_id: bytes_to_hex(&joined.source_property_claim_id),
             byte_refinement_claim_id: bytes_to_hex(&joined.byte_refinement_claim_id),
-            entry_symbol: joined.entry_symbol,
-            spec_id: bytes_to_hex(&joined.spec_id),
-            contract_id: bytes_to_hex(&joined.contract_id),
-            abi_id: bytes_to_hex(&joined.abi_id),
+            entry_symbol: joined.entry_symbol, spec_id: bytes_to_hex(&joined.spec_id),
+            contract_id: bytes_to_hex(&joined.contract_id), abi_id: bytes_to_hex(&joined.abi_id),
             canonical_ssa_blake3: bytes_to_hex(&joined.canonical_ssa_blake3),
             artifact_blake3: bytes_to_hex(&joined.artifact_blake3),
             source_observation_model: joined.source_observation_model,
             target_observation_model: joined.target_observation_model,
-            composition_theorem: joined.composition_theorem,
-            provenance: joined.provenance.tag().to_string(),
+            composition_theorem: joined.composition_theorem, provenance: joined.provenance.tag().to_string(),
         });
     }
     let vault_claim_table = registry.render_vault_claim_table();
     let ClaimKindCounts {
-        total: total_records,
-        model_theorem: model_theorem_count,
-        source_property: source_property_count,
-        byte_refinement: byte_refinement_count,
-        image_composition: image_composition_count,
+        total: total_records, model_theorem: model_theorem_count, source_property: source_property_count,
+        byte_refinement: byte_refinement_count, image_composition: image_composition_count,
         observed_run: observed_run_count,
     } = registry.kind_counts();
-    let bundle_provenance = if all_replayed {
-        ClaimProvenance::CheckerReplayed
-    } else {
-        ClaimProvenance::DeclarativeDisplayOnly
-    };
+    let bundle_provenance = if all_replayed { ClaimProvenance::CheckerReplayed } else { ClaimProvenance::DeclarativeDisplayOnly };
     Ok(ReleaseClaimBundleReport {
-        schema: PCC_CLAIM_BUNDLE_REPORT_SCHEMA.to_string(),
-        status: "passed".to_string(),
-        passed: true,
-        provenance: bundle_provenance.tag().to_string(),
-        total_records,
-        model_theorem_count,
-        source_property_count,
-        byte_refinement_count,
-        image_composition_count,
-        observed_run_count,
-        joined_kernels,
-        vault_claim_table,
+        schema: PCC_CLAIM_BUNDLE_REPORT_SCHEMA.to_string(), status: "passed".to_string(), passed: true,
+        provenance: bundle_provenance.tag().to_string(), total_records, model_theorem_count,
+        source_property_count, byte_refinement_count, image_composition_count, observed_run_count,
+        joined_kernels, vault_claim_table,
     })
 }
 
 fn parse_blake3_32(raw: &str, field: &str) -> Result<[u8; 32], PccElfError> {
-    let parsed = Blake3Hex::parse(raw)
-        .map_err(|_| pcc_err("E_USAGE", format!("invalid 64-hex BLAKE3 digest for `{field}`: `{raw}`")))?;
-    let bytes = hex_to_bytes(parsed.as_str())
-        .map_err(|_| pcc_err("E_USAGE", format!("failed decoding 64-hex BLAKE3 digest for `{field}`: `{raw}`")))?;
+    let parsed = Blake3Hex::parse(raw).map_err(|_| pcc_err("E_USAGE", format!("invalid 64-hex BLAKE3 digest for `{field}`: `{raw}`")))?;
+    let bytes = hex_to_bytes(parsed.as_str()).map_err(|_| pcc_err("E_USAGE", format!("failed decoding 64-hex BLAKE3 digest for `{field}`: `{raw}`")))?;
     bytes.try_into().map_err(|_| pcc_err("E_USAGE", format!("expected 32 bytes for `{field}`")))
 }
 
-/// Parse `--require-kernel <spec_id:contract_id:ssa_b3:artifact_b3>` into a [`ReleaseKernelQuery`].
 pub fn parse_require_kernel_spec(raw: &str) -> Result<ReleaseKernelQuery, PccElfError> {
     let parts: Vec<&str> = raw.split(':').collect();
-    if parts.len() != 4 {
-        return Err(pcc_err(
-            "E_USAGE",
-            format!("--require-kernel expects `<spec_id:contract_id:ssa_b3:artifact_b3>` (4 colon-separated 64-hex digests), got `{raw}`"),
-        ));
-    }
+    ensure_pcc!(parts.len() == 4, "E_USAGE", "--require-kernel expects `<spec_id:contract_id:ssa_b3:artifact_b3>` (4 colon-separated 64-hex digests), got `{raw}`");
     Ok(ReleaseKernelQuery {
         spec_id: parse_blake3_32(parts[0], "require_kernel.spec_id")?,
         contract_id: parse_blake3_32(parts[1], "require_kernel.contract_id")?,
@@ -355,56 +241,33 @@ pub fn parse_require_kernel_spec(raw: &str) -> Result<ReleaseKernelQuery, PccElf
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ClaimRecordJson {
-    claim_id: String,
-    kind: String,
-    proposition: String,
-    artifact_blake3: String,
-    entry_symbol: String,
-    spec_id: String,
-    contract_id: String,
-    abi_id: String,
-    canonical_ssa_blake3: String,
-    observation_model: String,
-    composition_theorem: Option<String>,
-    assumptions: Vec<String>,
-    checker_closure: String,
-    dependencies: Vec<String>,
+    claim_id: String, kind: String, proposition: String, artifact_blake3: String, entry_symbol: String,
+    spec_id: String, contract_id: String, abi_id: String, canonical_ssa_blake3: String,
+    observation_model: String, composition_theorem: Option<String>, assumptions: Vec<String>,
+    checker_closure: String, dependencies: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ClaimRegistryJsonFile {
-    records: Vec<ClaimRecordJson>,
-}
+struct ClaimRegistryJsonFile { records: Vec<ClaimRecordJson> }
 
 fn parse_claim_kind_str(raw: &str) -> Result<ClaimKind, PccElfError> {
     match raw {
-        "ModelTheorem" => Ok(ClaimKind::ModelTheorem),
-        "SourceProperty" => Ok(ClaimKind::SourceProperty),
-        "ByteRefinement" => Ok(ClaimKind::ByteRefinement),
-        "ImageComposition" => Ok(ClaimKind::ImageComposition),
+        "ModelTheorem" => Ok(ClaimKind::ModelTheorem), "SourceProperty" => Ok(ClaimKind::SourceProperty),
+        "ByteRefinement" => Ok(ClaimKind::ByteRefinement), "ImageComposition" => Ok(ClaimKind::ImageComposition),
         "ObservedRun" => Ok(ClaimKind::ObservedRun),
         other => Err(pcc_err("E_CLAIM_INVALID_KIND", format!("unsupported ClaimKind `{other}`"))),
     }
 }
 
-/// Load a closed [`ClaimRegistry`] from a strict JSON file (`{"records": [...]}`), tagging
-/// every loaded record as [`ClaimProvenance::DeclarativeDisplayOnly`].
 pub fn load_claim_registry_json(path: &Path) -> Result<ClaimRegistry, PccElfError> {
     let raw = read_text(path, "claim registry")?;
     let val = parse_strict_json_object(&raw).map_err(|e| match e {
-        StrictJsonError::DuplicateKey(k) => pcc_err(
-            "E_PCC_DUPLICATE_JSON_KEY",
-            format!("duplicate JSON key `{k}` in claim registry `{}`", path.display()),
-        ),
-        other => pcc_err(
-            "E_CLAIM_REGISTRY_PARSE",
-            format!("invalid JSON in claim registry `{}`: {other}", path.display()),
-        ),
+        StrictJsonError::DuplicateKey(k) => pcc_err("E_PCC_DUPLICATE_JSON_KEY", format!("duplicate JSON key `{k}` in claim registry `{}`", path.display())),
+        other => pcc_err("E_CLAIM_REGISTRY_PARSE", format!("invalid JSON in claim registry `{}`: {other}", path.display())),
     })?;
-    let file: ClaimRegistryJsonFile = serde_json::from_value(val).map_err(|e| {
-        pcc_err("E_CLAIM_REGISTRY_PARSE", format!("invalid claim registry schema in `{}`: {e}", path.display()))
-    })?;
+    let file: ClaimRegistryJsonFile = serde_json::from_value(val)
+        .map_err(|e| pcc_err("E_CLAIM_REGISTRY_PARSE", format!("invalid claim registry schema in `{}`: {e}", path.display())))?;
     let mut registry = ClaimRegistry::new();
     for rec in file.records {
         let ClaimRecordJson {
@@ -412,57 +275,36 @@ pub fn load_claim_registry_json(path: &Path) -> Result<ClaimRegistry, PccElfErro
             abi_id, canonical_ssa_blake3, observation_model, composition_theorem, assumptions,
             checker_closure, dependencies,
         } = rec;
-        let dep_ids = dependencies
-            .iter()
-            .map(|d| parse_blake3_32(d, "claim.dependency"))
-            .collect::<Result<Vec<_>, _>>()?;
+        let dep_ids = dependencies.iter().map(|d| parse_blake3_32(d, "claim.dependency")).collect::<Result<Vec<_>, _>>()?;
         let record = ClaimRecord {
-            claim_id: parse_blake3_32(&claim_id, "claim.claim_id")?,
-            kind: parse_claim_kind_str(&kind)?,
-            proposition,
-            artifact_blake3: parse_blake3_32(&artifact_blake3, "claim.artifact_blake3")?,
-            entry_symbol,
-            spec_id: parse_blake3_32(&spec_id, "claim.spec_id")?,
+            claim_id: parse_blake3_32(&claim_id, "claim.claim_id")?, kind: parse_claim_kind_str(&kind)?,
+            proposition, artifact_blake3: parse_blake3_32(&artifact_blake3, "claim.artifact_blake3")?,
+            entry_symbol, spec_id: parse_blake3_32(&spec_id, "claim.spec_id")?,
             contract_id: parse_blake3_32(&contract_id, "claim.contract_id")?,
             abi_id: parse_blake3_32(&abi_id, "claim.abi_id")?,
             canonical_ssa_blake3: parse_blake3_32(&canonical_ssa_blake3, "claim.canonical_ssa_blake3")?,
-            observation_model,
-            composition_theorem,
-            assumptions,
-            checker_closure,
-            dependencies: dep_ids,
+            observation_model, composition_theorem, assumptions, checker_closure, dependencies: dep_ids,
         };
         pcc_map!(registry.register_declarative(record))?;
     }
     Ok(registry)
 }
 
-/// CLI/library arguments for `noble-pcc check-claim-registry`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CheckClaimRegistryArgs {
-    pub registry_path: PathBuf,
-    pub required_kernels: Vec<ReleaseKernelQuery>,
-    pub out_adoc_path: Option<PathBuf>,
+    pub registry_path: PathBuf, pub required_kernels: Vec<ReleaseKernelQuery>, pub out_adoc_path: Option<PathBuf>,
 }
 
-/// Execute `noble-pcc check-claim-registry`.
-pub fn run_check_claim_registry(
-    args: &CheckClaimRegistryArgs,
-) -> Result<ReleaseClaimBundleReport, PccElfError> {
+pub fn run_check_claim_registry(args: &CheckClaimRegistryArgs) -> Result<ReleaseClaimBundleReport, PccElfError> {
     let CheckClaimRegistryArgs { registry_path, required_kernels, out_adoc_path } = args;
     let registry = load_claim_registry_json(registry_path)?;
     let report = evaluate_release_claim_bundle(&registry, required_kernels)?;
     if let Some(out_path) = out_adoc_path {
-        fs::write(out_path, &report.vault_claim_table).map_err(|e| {
-            pcc_err("E_IO", format!("failed writing vault claim table `{}`: {e}", out_path.display()))
-        })?;
+        fs::write(out_path, &report.vault_claim_table)
+            .map_err(|e| pcc_err("E_IO", format!("failed writing vault claim table `{}`: {e}", out_path.display())))?;
     }
     Ok(report)
 }
-
-// ============================================================================
-// Compiled-In Release Profiles (`R5HwNvmeConnected`, `R5HwFull`, Composed NVMe)
-// ============================================================================
 
 pub const PCC_RELEASE_PROFILE_REPORT_SCHEMA: &str = "noble-pcc-release-profile/v1";
 pub const DEFAULT_R5_NVME_SSA_PATH: &str = "kernels/os/os_nvme_queue.nssa";
@@ -487,7 +329,6 @@ pub const R5_HW_TOTAL_RX_BYTES: u64 = R5_RX_PAGE_COUNT * PAGE_SIZE;
 pub const R5_HW_NVME_CONNECTED_MAX_UNVERIFIED_RX_BYTES: u64 = R5_HW_TOTAL_RX_BYTES - R5_NVME_LEN;
 pub const R5_HW_FULL_MAX_UNVERIFIED_RX_BYTES: u64 = R5_HW_TOTAL_RX_BYTES - R5_NVME_LEN - R5_GPU_LEN;
 
-// Step 2/3 Composed Authorized NVMe Release Profile Constants
 pub const DEFAULT_R5_COMPOSED_ROOT_SSA_PATH: &str = "kernels/os/os_step_root_nvme_auth_v2.nssa";
 pub const PINNED_R5_COMPOSED_ROOT_TEMPLATE_BLAKE3: &str = "0f6556c1434b6e78347380a34207c4d7af6cec7e668a9424898cac8451fcc732";
 pub const E_PROFILE_ROOT_TEMPLATE_MISMATCH: &str = "E_PROFILE_ROOT_TEMPLATE_MISMATCH";
@@ -497,10 +338,8 @@ pub const R5_COMPOSED_FROZEN_CONTRACT_ID: &str = "02dfe41056c9411574be9513f6b04d
 pub const R5_COMPOSED_FROZEN_ABI_ID: &str = "ba0e0ba3fb888d87f8fda49e87f4ddd02cf0522bdc310ea332f553ce03885b99";
 pub const R5_COMPOSED_ROOT_LINKED_LEN: u64 = 13_891;
 pub const R5_COMPOSED_PROVEN_BODY_UNION_BYTES: u64 = R5_COMPOSED_ROOT_CALLER_LEN
-    + R5_COMPOSED_NVME_BOOT_INIT_LEN
-    + R5_COMPOSED_CAP_ARENA_LEN
-    + R5_COMPOSED_GPU_AUTH_LEN
-    + R5_COMPOSED_NVME_QUEUE_V2_LEN;
+    + R5_COMPOSED_NVME_BOOT_INIT_LEN + R5_COMPOSED_CAP_ARENA_LEN
+    + R5_COMPOSED_GPU_AUTH_LEN + R5_COMPOSED_NVME_QUEUE_V2_LEN;
 pub const R5_COMPOSED_ROOT_PADDING_BYTES: u64 = R5_COMPOSED_ROOT_LINKED_LEN - R5_COMPOSED_PROVEN_BODY_UNION_BYTES;
 pub const R5_COMPOSED_TOTAL_RX_BYTES: u64 = R5_COMPOSED_RX_PAGE_COUNT * PAGE_SIZE;
 pub const R5_COMPOSED_MEASURED_UNVERIFIED_RX_BYTES: u64 = R5_COMPOSED_TOTAL_RX_BYTES - R5_COMPOSED_PROVEN_BODY_UNION_BYTES;
@@ -535,20 +374,12 @@ const R5_COMPOSED_STACK_LEN: u64 = 0x4000;
 const R5_COMPOSED_STATE_OFF_NVME_BAR0: u64 = 0x08;
 const R5_COMPOSED_STATE_OFF_NVME_DB_STRIDE: u64 = 0x10;
 
-/// Exact compiled-in placement & digest pins for the 4 certified Step 2 child leaves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct R5ComposedChildSpec {
-    pub callee_idx: usize,
-    pub impl_id: &'static str,
-    pub fn_name: &'static str,
-    pub ssa_filename: &'static str,
-    pub vaddr: u64,
-    pub offset_in_root: usize,
-    pub len: u64,
-    pub static_stack_bytes: usize,
-    pub raw_text_blake3: &'static str,
-    pub sw_import_id_hex: &'static str,
-    pub canonical_ssa_blake3: &'static str,
+    pub callee_idx: usize, pub impl_id: &'static str, pub fn_name: &'static str,
+    pub ssa_filename: &'static str, pub vaddr: u64, pub offset_in_root: usize, pub len: u64,
+    pub static_stack_bytes: usize, pub raw_text_blake3: &'static str,
+    pub sw_import_id_hex: &'static str, pub canonical_ssa_blake3: &'static str,
 }
 
 pub const R5_COMPOSED_CHILDREN: [R5ComposedChildSpec; 4] = [
@@ -596,104 +427,63 @@ pub const E_PROFILE_MISSING_CANDIDATE_SSA: &str = "E_PROFILE_MISSING_CANDIDATE_S
 pub const E_PROFILE_PARAMETRIC_LAYOUT_INVALID: &str = "E_PROFILE_PARAMETRIC_LAYOUT_INVALID";
 
 fn decode_const_hex_32(hex: &str) -> [u8; 32] {
-    hex_to_bytes(hex)
-        .expect("compiled-in 64-hex BLAKE3 digest must decode")
-        .try_into()
-        .expect("compiled-in BLAKE3 digest must be exactly 32 bytes")
+    hex_to_bytes(hex).expect("compiled-in 64-hex BLAKE3 digest").try_into().expect("32-byte BLAKE3 digest")
 }
 
-/// Decoupled 3-layer behavioral identity derived via `noble_ssa::identity`
-/// (`noble-spec/v1`, `noble-contract/v1`, `noble-abi/v1`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DerivedBehavioralIdentity {
-    pub spec_id: [u8; 32],
-    pub contract_id: [u8; 32],
-    pub abi_id: [u8; 32],
-    pub spec_canonical_json: String,
-    pub contract_canonical_json: String,
-    pub abi_canonical_json: String,
+    pub spec_id: [u8; 32], pub contract_id: [u8; 32], pub abi_id: [u8; 32],
+    pub spec_canonical_json: String, pub contract_canonical_json: String, pub abi_canonical_json: String,
 }
 
-const SYSV_4ARG_CLOBBERS: [&str; 10] = [
-    "rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11", "rflags",
-];
-const COMPOSED_4ARG_CLOBBERS: [&str; 10] = [
-    "r10", "r11", "r8", "r9", "rax", "rcx", "rdi", "rdx", "rflags", "rsi",
-];
+const SYSV_4ARG_CLOBBERS: [&str; 10] = ["rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11", "rflags"];
+const COMPOSED_4ARG_CLOBBERS: [&str; 10] = ["r10", "r11", "r8", "r9", "rax", "rcx", "rdi", "rdx", "rflags", "rsi"];
 
 struct BehavioralIdentityInput<'a> {
-    pure_spec_ast: serde_json::Value,
-    spec_sem_id: &'a str,
-    types: serde_json::Value,
-    ownership: serde_json::Value,
-    capabilities: Vec<String>,
-    sparse_grades: serde_json::Value,
-    target: &'a str,
-    calling_conv: &'a str,
-    max_stack_bytes: u64,
-    allowed_clobbers: &'a [&'a str],
+    pure_spec_ast: serde_json::Value, spec_sem_id: &'a str, types: serde_json::Value,
+    ownership: serde_json::Value, capabilities: Vec<String>, sparse_grades: serde_json::Value,
+    target: &'a str, calling_conv: &'a str, max_stack_bytes: u64, allowed_clobbers: &'a [&'a str],
 }
 
 fn derive_behavioral_identity(input: BehavioralIdentityInput<'_>) -> DerivedBehavioralIdentity {
-    let spec_layer = compute_spec_id(&input.pure_spec_ast, input.spec_sem_id)
-        .expect("compiled-in behavioral spec must canonicalize");
+    let spec_layer = compute_spec_id(&input.pure_spec_ast, input.spec_sem_id).expect("behavioral spec");
     let contract_layer = compute_contract_id(&ContractInput {
-        spec_id: spec_layer.spec_id.clone(),
-        types: input.types,
-        ownership: input.ownership,
-        capabilities: input.capabilities,
-        sparse_grades: input.sparse_grades,
+        spec_id: spec_layer.spec_id.clone(), types: input.types, ownership: input.ownership,
+        capabilities: input.capabilities, sparse_grades: input.sparse_grades,
         oom_success_region: serde_json::json!("no_dynamic_allocation"),
-    })
-    .expect("compiled-in portable contract must canonicalize");
+    }).expect("portable contract");
     let abi_layer = compute_abi_id(&AbiInput {
-        contract_id: contract_layer.contract_id.clone(),
-        target: input.target.to_string(),
-        calling_conv: input.calling_conv.to_string(),
-        max_stack_bytes: input.max_stack_bytes,
+        contract_id: contract_layer.contract_id.clone(), target: input.target.to_string(),
+        calling_conv: input.calling_conv.to_string(), max_stack_bytes: input.max_stack_bytes,
         allowed_clobbers: input.allowed_clobbers.iter().map(|s| (*s).to_string()).collect(),
-    })
-    .expect("compiled-in target ABI must canonicalize");
+    }).expect("target ABI");
     DerivedBehavioralIdentity {
-        spec_id: decode_const_hex_32(&spec_layer.spec_id),
-        contract_id: decode_const_hex_32(&contract_layer.contract_id),
-        abi_id: decode_const_hex_32(&abi_layer.abi_id),
-        spec_canonical_json: spec_layer.canonical_json,
-        contract_canonical_json: contract_layer.canonical_json,
-        abi_canonical_json: abi_layer.canonical_json,
+        spec_id: decode_const_hex_32(&spec_layer.spec_id), contract_id: decode_const_hex_32(&contract_layer.contract_id),
+        abi_id: decode_const_hex_32(&abi_layer.abi_id), spec_canonical_json: spec_layer.canonical_json,
+        contract_canonical_json: contract_layer.canonical_json, abi_canonical_json: abi_layer.canonical_json,
     }
 }
 
-fn ram_4arg_contract_meta(
-    entry_symbol: &str,
-    state_buf: &str,
-) -> (serde_json::Value, serde_json::Value, serde_json::Value) {
-    let state_span = format!("{state_buf}[0..4096)");
+fn ram_4arg_contract_meta(entry_symbol: &str, state_buf: &str) -> (serde_json::Value, serde_json::Value, serde_json::Value) {
     (
         serde_json::json!({
             "entry_symbol": entry_symbol,
             "params": [
                 { "index": 0, "name": state_buf, "kind": "buf.u8", "min_bytes": 4096, "access": "writable_ram" },
                 { "index": 1, "name": "io", "kind": "buf.u8", "min_bytes": 64, "access": "writable_ram" },
-                { "index": 2, "name": "op", "kind": "i64" },
-                { "index": 3, "name": "arg", "kind": "i64" },
-            ],
-            "ret": "i64",
+                { "index": 2, "name": "op", "kind": "i64" }, { "index": 3, "name": "arg", "kind": "i64" },
+            ], "ret": "i64",
         }),
         serde_json::json!({
             "disjoint_buffers": [[state_buf, "io"]],
-            "frame_preserved_outside": [state_span, "io[0..64)"],
+            "frame_preserved_outside": [format!("{state_buf}[0..4096)"), "io[0..64)"],
             "memory_effect": "ram_only",
         }),
         serde_json::json!({ "termination": "total_bounded_step", "mmio_direct": "forbidden" }),
     )
 }
 
-fn derive_r5_nvme_behavioral_identity_with(
-    capabilities: Vec<String>,
-    target: &str,
-    max_stack_bytes: u64,
-) -> DerivedBehavioralIdentity {
+fn derive_r5_nvme_behavioral_identity_with(capabilities: Vec<String>, target: &str, max_stack_bytes: u64) -> DerivedBehavioralIdentity {
     let pure_spec_ast = serde_json::json!({
         "entry_symbol": "os_nvme_queue_exec", "arithmetic_width_bits": 64,
         "counter_difference_semantics": "unsigned_wrapping_u64_sub",
@@ -701,10 +491,7 @@ fn derive_r5_nvme_behavioral_identity_with(
         "proved_cases": ["submit_full", "submit_accept", "poll_error_cqe", "poll_stale_cqe"],
         "out_of_scope_unproved_cases": ["bad_qsize", "bad_cmd", "bad_op", "poll_ok_sf_zero"],
         "cases": {
-            "submit_full": {
-                "precond": "Qsize16 && op == 1 && ValidSubmit && u64_sub(submitted, completed) >= 16",
-                "return_i64": -97, "memory_effect": "unchanged",
-            },
+            "submit_full": { "precond": "Qsize16 && op == 1 && ValidSubmit && u64_sub(submitted, completed) >= 16", "return_i64": -97, "memory_effect": "unchanged" },
             "submit_accept": {
                 "precond": "Qsize16 && op == 1 && ValidSubmit && u64_sub(submitted, completed) < 16",
                 "return_i64": 0, "sq_slot": "sq_tail & 15", "cid_rule": "submitted & 0xFFFF",
@@ -715,44 +502,26 @@ fn derive_r5_nvme_behavioral_identity_with(
                 "precond": "Qsize16 && op == 2 && (cqe_status & 1) == cq_phase && (cqe_status & 0xFFFE) != 0",
                 "return_i64": -96, "cq_head_update": "(cq_head + 1) & 15",
                 "cq_phase_update": "cq_phase ^ (((cq_head + 1) & 15) == 0 ? 1 : 0)",
-                "completed_update": "u64_add(completed, 1)",
-                "io_outputs": { "cid_off": 32, "new_head_off": 40, "new_phase_off": 48 },
+                "completed_update": "u64_add(completed, 1)", "io_outputs": { "cid_off": 32, "new_head_off": 40, "new_phase_off": 48 },
             },
-            "poll_stale_cqe": {
-                "precond": "Qsize16 && op == 2 && (cqe_status & 1) != cq_phase",
-                "return_i64": 1, "memory_effect": "unchanged",
-            },
+            "poll_stale_cqe": { "precond": "Qsize16 && op == 2 && (cqe_status & 1) != cq_phase", "return_i64": 1, "memory_effect": "unchanged" },
         },
     });
     let (types, ownership, sparse_grades) = ram_4arg_contract_meta("os_nvme_queue_exec", "nvme");
     derive_behavioral_identity(BehavioralIdentityInput {
-        pure_spec_ast,
-        spec_sem_id: "noble-nvme-queue-behavioral-sem/v2",
-        types,
-        ownership,
-        capabilities,
-        sparse_grades,
-        target,
-        calling_conv: "sysv_amd64_storeworld_4arg",
-        max_stack_bytes,
-        allowed_clobbers: &SYSV_4ARG_CLOBBERS,
+        pure_spec_ast, spec_sem_id: "noble-nvme-queue-behavioral-sem/v2", types, ownership, capabilities,
+        sparse_grades, target, calling_conv: "sysv_amd64_storeworld_4arg", max_stack_bytes, allowed_clobbers: &SYSV_4ARG_CLOBBERS,
     })
 }
 
-/// Derive canonical 4-layer behavioral `(spec_id, contract_id, abi_id)` for `os_nvme_queue_exec`.
 pub fn derive_r5_nvme_behavioral_identity() -> DerivedBehavioralIdentity {
     derive_r5_nvme_behavioral_identity_with(
         vec!["nvme.queue.ram_state".to_string(), "nvme.queue.io_mailbox".to_string()],
-        "x86_64-sysv-pvh",
-        R5_NVME_STATIC_STACK_BOUND_BYTES as u64,
+        "x86_64-sysv-pvh", R5_NVME_STATIC_STACK_BOUND_BYTES as u64,
     )
 }
 
-fn derive_r5_gpu_pre_dossier_identity_with(
-    capabilities: Vec<String>,
-    target: &str,
-    max_stack_bytes: u64,
-) -> DerivedBehavioralIdentity {
+fn derive_r5_gpu_pre_dossier_identity_with(capabilities: Vec<String>, target: &str, max_stack_bytes: u64) -> DerivedBehavioralIdentity {
     let pure_spec_ast = serde_json::json!({
         "arithmetic_width_bits": 64,
         "cases": {
@@ -760,71 +529,38 @@ fn derive_r5_gpu_pre_dossier_identity_with(
                 "fb_pixel_fill": "for r in 0..sh_u8, c in 0..sw_u8: u32 at disp + 1088 + ((((sy+r)<<4)+(sx+c))<<2) & 0x3FC <- new_rgba",
                 "frame_seq_update": "u64_add(frame_seq, 1) at disp + 40",
                 "precond": "op == 2 && slot < 8 && s_active == 1 && s_owner == caller_sip",
-                "return_i64": "u64_mul(sw_u8, sh_u8)",
-                "surface_rgba_update": "new_rgba = a1 & 0xFFFFFFFF at disp + 64 + 64 * slot + 48",
+                "return_i64": "u64_mul(sw_u8, sh_u8)", "surface_rgba_update": "new_rgba = a1 & 0xFFFFFFFF at disp + 64 + 64 * slot + 48",
             },
-            "composite_denied": {
-                "memory_effect": "unchanged",
-                "precond": "op == 2 && !(slot < 8 && s_active == 1 && s_owner == caller_sip)",
-                "return_i64": -30,
-            },
+            "composite_denied": { "memory_effect": "unchanged", "precond": "op == 2 && !(slot < 8 && s_active == 1 && s_owner == caller_sip)", "return_i64": -30 },
             "create_accept": {
                 "header_updates": { "fb_height": 16, "fb_width": 16, "surface_count": "u64_add(sc0, s_active == 0 ? 1 : 0)" },
                 "precond": "op == 1 && slot < 8 && valid_rect_16x16(x, y, w, h) && (s_active == 0 || s_owner == req_owner)",
-                "return_i64": 0,
-                "surface_slot_update": "disp + 64 + 64 * slot <- (1, req_owner, x, y, w, h, rgba & 0xFFFFFFFF, z)",
+                "return_i64": 0, "surface_slot_update": "disp + 64 + 64 * slot <- (1, req_owner, x, y, w, h, rgba & 0xFFFFFFFF, z)",
             },
-            "create_denied": {
-                "memory_effect": "unchanged",
-                "precond": "op == 1 && slot < 8 && valid_rect_16x16(x, y, w, h) && s_active != 0 && s_owner != req_owner",
-                "return_i64": -30,
-            },
-            "create_oob": {
-                "memory_effect": "unchanged",
-                "precond": "op == 1 && !(slot < 8 && valid_rect_16x16(x, y, w, h))",
-                "return_i64": -90,
-            },
-            "invalid_op": {
-                "memory_effect": "unchanged",
-                "precond": "op != 1 && op != 2 && op != 3 && op != 4",
-                "return_i64": -2,
-            },
+            "create_denied": { "memory_effect": "unchanged", "precond": "op == 1 && slot < 8 && valid_rect_16x16(x, y, w, h) && s_active != 0 && s_owner != req_owner", "return_i64": -30 },
+            "create_oob": { "memory_effect": "unchanged", "precond": "op == 1 && !(slot < 8 && valid_rect_16x16(x, y, w, h))", "return_i64": -90 },
+            "invalid_op": { "memory_effect": "unchanged", "precond": "op != 1 && op != 2 && op != 3 && op != 4", "return_i64": -2 },
         },
-        "entry_symbol": "os_gpu_compositor_exec",
-        "fb_dim": 16, "fb_tile_bytes": 1024, "fb_tile_offset": 1088, "max_surfaces": 8,
-        "out_of_scope_unproved_cases": ["submit_gpu_job", "migrate_surface_snapshot"],
+        "entry_symbol": "os_gpu_compositor_exec", "fb_dim": 16, "fb_tile_bytes": 1024, "fb_tile_offset": 1088,
+        "max_surfaces": 8, "out_of_scope_unproved_cases": ["submit_gpu_job", "migrate_surface_snapshot"],
         "proved_cases": ["create_oob", "create_denied", "create_accept", "composite_denied", "composite_accept", "invalid_op"],
         "surface_entry_bytes": 64,
     });
     let (types, ownership, sparse_grades) = ram_4arg_contract_meta("os_gpu_compositor_exec", "disp");
     derive_behavioral_identity(BehavioralIdentityInput {
-        pure_spec_ast,
-        spec_sem_id: "noble-gpu-compositor-behavioral-sem/v1",
-        types,
-        ownership,
-        capabilities,
-        sparse_grades,
-        target,
-        calling_conv: "sysv_amd64_storeworld_4arg",
-        max_stack_bytes,
-        allowed_clobbers: &SYSV_4ARG_CLOBBERS,
+        pure_spec_ast, spec_sem_id: "noble-gpu-compositor-behavioral-sem/v1", types, ownership, capabilities,
+        sparse_grades, target, calling_conv: "sysv_amd64_storeworld_4arg", max_stack_bytes, allowed_clobbers: &SYSV_4ARG_CLOBBERS,
     })
 }
 
-/// Derive canonical 4-layer behavioral `(spec_id, contract_id, abi_id)` for `os_gpu_compositor_exec`.
 pub fn derive_r5_gpu_pre_dossier_identity() -> DerivedBehavioralIdentity {
     derive_r5_gpu_pre_dossier_identity_with(
         vec!["gpu.compositor.disp_state".to_string(), "gpu.compositor.io_mailbox".to_string()],
-        "x86_64-sysv-pvh",
-        R5_GPU_STATIC_STACK_BOUND_BYTES as u64,
+        "x86_64-sysv-pvh", R5_GPU_STATIC_STACK_BOUND_BYTES as u64,
     )
 }
 
-fn derive_r5_composed_auth_nvme_behavioral_identity_with(
-    capabilities: Vec<String>,
-    target: &str,
-    max_stack_bytes: u64,
-) -> DerivedBehavioralIdentity {
+fn derive_r5_composed_auth_nvme_behavioral_identity_with(capabilities: Vec<String>, target: &str, max_stack_bytes: u64) -> DerivedBehavioralIdentity {
     const POLL_SLOT: &str = "poll_cqe_16b_slot(cq_head&15)";
     const COND_POLL: &str = "sub_op==2 ? poll_cqe_16b_slot(cq_head&15) : none";
     let dt_row = |case: &str, guard: &str, rc: i64, cap_ok: bool, invoked: bool, accepted: bool, dev: &str, pre_fp: &str, root_fp: &str| {
@@ -849,79 +585,52 @@ fn derive_r5_composed_auth_nvme_behavioral_identity_with(
         dt_row("poll_ok_sf_zero", "sub_op == 2 && cap_check_ok && (cqe_status & 1) == cq_phase && ((cqe_status >> 1) & 0x7fff) == 0", 0, true, true, true, "cq1_head_doorbell", POLL_SLOT, "cq_header_only"),
     ];
     let pure_spec_ast = serde_json::json!({
-        "arithmetic_width_bits": 64, "blk_scheme_id": 5,
-        "counter_difference_semantics": "unsigned_wrapping_u64_sub",
-        "cqe_status_width_bits": 16, "decision_table": decision_table,
-        "dispatch_scope": "nvme_event_3_dispatch_only",
-        "distinct_observations": [
-            "cap_check_ok", "queue_child_invoked", "queue_accepted",
-            "device_notified", "bridge_pre_root_write_footprint", "root_nvme_write_footprint",
-        ],
+        "arithmetic_width_bits": 64, "blk_scheme_id": 5, "counter_difference_semantics": "unsigned_wrapping_u64_sub",
+        "cqe_status_width_bits": 16, "decision_table": decision_table, "dispatch_scope": "nvme_event_3_dispatch_only",
+        "distinct_observations": ["cap_check_ok", "queue_child_invoked", "queue_accepted", "device_notified", "bridge_pre_root_write_footprint", "root_nvme_write_footprint"],
         "frame_conditions": {
-            "denial_preserves_nvme_subarena_from_root_entry": true,
-            "poll_cqe_bridge_ingress_scoped_to_16b_slot_before_root_entry": true,
-            "poll_cqe_ingress_slot_formula": "nvme_state + 1088 + 16 * (cq_head & 15), len=16",
-            "unauthorized_path_forbids_sq1_and_cq1_doorbell": true,
+            "denial_preserves_nvme_subarena_from_root_entry": true, "poll_cqe_bridge_ingress_scoped_to_16b_slot_before_root_entry": true,
+            "poll_cqe_ingress_slot_formula": "nvme_state + 1088 + 16 * (cq_head & 15), len=16", "unauthorized_path_forbids_sq1_and_cq1_doorbell": true,
         },
-        "input_domain_invariants": {
-            "cq_phase_range": "0_or_1", "cqe_status_type": "uint16_only_0_to_65535",
-            "opcode_type": "uint8_integer_only_0_to_255", "sq_tail_and_cq_head_range": "0_to_15",
-        },
+        "input_domain_invariants": { "cq_phase_range": "0_or_1", "cqe_status_type": "uint16_only_0_to_65535", "opcode_type": "uint8_integer_only_0_to_255", "sq_tail_and_cq_head_range": "0_to_15" },
         "nvme_event_id": 3,
         "out_of_scope_events_note": "event=0 (boot) and event=1 (cap_arena mint/attenuate/revoke) are governed by their separate contracts; any non-3 event supplied to this NVMe dispatch contract resolves to bad_event (-2).",
         "queue_depth_limit": 16,
-        "right_policy": {
-            "poll_sub_op_2": 1, "submit_opcode_0_flush": 2, "submit_opcode_1_write": 2,
-            "submit_opcode_2_read": 1, "submit_other_opcode_default_right": 1,
-        },
+        "right_policy": { "poll_sub_op_2": 1, "submit_opcode_0_flush": 2, "submit_opcode_1_write": 2, "submit_opcode_2_read": 1, "submit_other_opcode_default_right": 1 },
         "root_entry_symbol": "os_step_root_nvme_auth_exec",
         "state_transitions": {
             "all_other_outcomes": "state_unchanged_from_root_entry",
             "poll_consumed": {
-                "completed_increment": 1, "completed_next": "u64_add(completed, 1)",
-                "cq_head_increment": 1, "cq_head_next": "(cq_head + 1) & 15",
-                "cq_phase_next": "cq_phase ^ (cq_head_next == 0 ? 1 : 0)",
-                "outcomes": ["poll_error_cqe", "poll_ok_sf_zero"],
-                "sq_tail_next": "sq_tail", "submitted_next": "submitted",
+                "completed_increment": 1, "completed_next": "u64_add(completed, 1)", "cq_head_increment": 1,
+                "cq_head_next": "(cq_head + 1) & 15", "cq_phase_next": "cq_phase ^ (cq_head_next == 0 ? 1 : 0)",
+                "outcomes": ["poll_error_cqe", "poll_ok_sf_zero"], "sq_tail_next": "sq_tail", "submitted_next": "submitted",
             },
             "submit_accept": {
                 "completed_next": "completed", "cq_head_next": "cq_head", "cq_phase_next": "cq_phase",
                 "sq_tail_increment": 1, "sq_tail_next": "(sq_tail + 1) & 15",
-                "sqe_cdw0": "(((submitted & 0xffff) << 16) | opcode) & 0xffffffff",
-                "sqe_cdw12": "nlb - 1", "sqe_nsid": "nsid", "sqe_prp1": "prp1", "sqe_slba": "slba",
-                "sqe_slot": "sq_tail & 15", "submitted_increment": 1, "submitted_next": "u64_add(submitted, 1)",
+                "sqe_cdw0": "(((submitted & 0xffff) << 16) | opcode) & 0xffffffff", "sqe_cdw12": "nlb - 1",
+                "sqe_nsid": "nsid", "sqe_prp1": "prp1", "sqe_slba": "slba", "sqe_slot": "sq_tail & 15",
+                "submitted_increment": 1, "submitted_next": "u64_add(submitted, 1)",
             },
         },
-        "submit_cmd_constraints": {
-            "lba_bounds": "slba <= max_lba && nlb <= max_lba - slba",
-            "nlb_max": 8, "nlb_min": 1, "prp1_alignment_bytes": 4096,
-            "required_nsid": 1, "valid_opcodes": [0, 1, 2],
-        },
+        "submit_cmd_constraints": { "lba_bounds": "slba <= max_lba && nlb <= max_lba - slba", "nlb_max": 8, "nlb_min": 1, "prp1_alignment_bytes": 4096, "required_nsid": 1, "valid_opcodes": [0, 1, 2] },
         "write_layout": {
-            "cqe_base_offset": 1088, "cqe_len_bytes": 16,
-            "cqe_offset_formula": "1088 + 16 * (cq_head & 15), len=16",
-            "cqe_ring_slots": 16, "cqe_stride_bytes": 16,
-            "sqe_base_offset": 64, "sqe_len_bytes": 64,
-            "sqe_offset_formula": "64 + 64 * (sq_tail & 15), len=64",
-            "sqe_ring_slots": 16, "sqe_stride_bytes": 64,
+            "cqe_base_offset": 1088, "cqe_len_bytes": 16, "cqe_offset_formula": "1088 + 16 * (cq_head & 15), len=16", "cqe_ring_slots": 16, "cqe_stride_bytes": 16,
+            "sqe_base_offset": 64, "sqe_len_bytes": 64, "sqe_offset_formula": "64 + 64 * (sq_tail & 15), len=64", "sqe_ring_slots": 16, "sqe_stride_bytes": 64,
         },
     });
     derive_behavioral_identity(BehavioralIdentityInput {
-        pure_spec_ast,
-        spec_sem_id: "noble-composed-auth-nvme-behavioral-sem/v1",
+        pure_spec_ast, spec_sem_id: "noble-composed-auth-nvme-behavioral-sem/v1",
         types: serde_json::json!({
             "entry_symbol": "os_step_root_nvme_auth_exec",
             "params": [
                 { "access": "writable_ram_partitioned", "index": 0, "kind": "buf.u8", "min_bytes": 16384, "name": "world" },
                 { "access": "writable_ram_mailbox", "index": 1, "kind": "buf.u8", "min_bytes": 128, "name": "io" },
-                { "index": 2, "kind": "i64", "name": "event" },
-                { "index": 3, "kind": "i64", "name": "arg" },
-            ],
-            "ret": "i64",
+                { "index": 2, "kind": "i64", "name": "event" }, { "index": 3, "kind": "i64", "name": "arg" },
+            ], "ret": "i64",
         }),
         ownership: serde_json::json!({
-            "disjoint_buffers": [["world", "io"]],
-            "frame_preserved_outside": ["world[0..16384)", "io[0..128)"],
+            "disjoint_buffers": [["world", "io"]], "frame_preserved_outside": ["world[0..16384)", "io[0..128)"],
             "memory_effect": "ram_only_root_plus_checked_bridge_mmio_and_16b_poll_cqe_ingress",
             "protected_subarenas": {
                 "cap_arena": { "base": "world", "len": 2048, "offset": 0, "owner": "os_cap_arena_exec" },
@@ -930,39 +639,21 @@ fn derive_r5_composed_auth_nvme_behavioral_identity_with(
             },
         }),
         capabilities,
-        sparse_grades: serde_json::json!({
-            "bridge_direct_subsystem_edges": "zero",
-            "direct_mmio_in_root": "forbidden",
-            "termination": "total_bounded_step",
-        }),
-        target,
-        calling_conv: "sysv_amd64_storeworld_4arg_composed_root",
-        max_stack_bytes,
-        allowed_clobbers: &COMPOSED_4ARG_CLOBBERS,
+        sparse_grades: serde_json::json!({ "bridge_direct_subsystem_edges": "zero", "direct_mmio_in_root": "forbidden", "termination": "total_bounded_step" }),
+        target, calling_conv: "sysv_amd64_storeworld_4arg_composed_root", max_stack_bytes, allowed_clobbers: &COMPOSED_4ARG_CLOBBERS,
     })
 }
 
-/// Derive canonical 4-layer behavioral `(spec_id, contract_id, abi_id)` for `os_step_root_nvme_auth_exec`.
 pub fn derive_r5_composed_auth_nvme_behavioral_identity() -> DerivedBehavioralIdentity {
     derive_r5_composed_auth_nvme_behavioral_identity_with(
-        vec![
-            "os.cap_arena.check_op2_permit_producer".to_string(),
-            "os.nvme.boot_init.event0_only".to_string(),
-            "os.nvme.queue.permit_consumer_arg3".to_string(),
-        ],
-        "x86_64-sysv-pvh",
-        R5_COMPOSED_ROOT_ABI_MAX_STACK_BYTES,
+        vec!["os.cap_arena.check_op2_permit_producer".to_string(), "os.nvme.boot_init.event0_only".to_string(), "os.nvme.queue.permit_consumer_arg3".to_string()],
+        "x86_64-sysv-pvh", R5_COMPOSED_ROOT_ABI_MAX_STACK_BYTES,
     )
 }
 
-/// Compiled-in product release profiles enforced by `noble-pcc verify-release-profile`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ReleaseProfile {
-    R5HwNvmeConnected,
-    R5HwFull,
-    R5HwNvmeGenericBytesOnly,
-    R5HwComposedAuthorizedNvme,
-    R5HwAuthorizedNvmeSubmit,
+    R5HwNvmeConnected, R5HwFull, R5HwNvmeGenericBytesOnly, R5HwComposedAuthorizedNvme, R5HwAuthorizedNvmeSubmit,
 }
 
 fn pinned_candidate(ssa_hex: &str, art_hex: &str) -> CandidatePinPolicy {
@@ -973,28 +664,17 @@ fn pinned_candidate(ssa_hex: &str, art_hex: &str) -> CandidatePinPolicy {
 }
 
 fn make_profile_entry(
-    entry_symbol: &str,
-    entry_vaddr: u64,
-    expected_len: u64,
-    id: &DerivedBehavioralIdentity,
-    candidate_pin: CandidatePinPolicy,
-    theorem: &str,
-    assumptions: &[&str],
+    entry_symbol: &str, entry_vaddr: u64, expected_len: u64, id: &DerivedBehavioralIdentity,
+    candidate_pin: CandidatePinPolicy, theorem: &str, assumptions: &[&str],
 ) -> ProfileEntry {
     ProfileEntry {
-        entry_symbol: entry_symbol.to_string(),
-        entry_vaddr,
-        expected_len,
-        expected_spec_id: id.spec_id,
-        expected_contract_id: id.contract_id,
-        expected_abi_id: id.abi_id,
-        candidate_pin,
-        required_source_observation_model: "noble-storeworld-ssa".to_string(),
+        entry_symbol: entry_symbol.to_string(), entry_vaddr, expected_len,
+        expected_spec_id: id.spec_id, expected_contract_id: id.contract_id, expected_abi_id: id.abi_id,
+        candidate_pin, required_source_observation_model: "noble-storeworld-ssa".to_string(),
         required_target_observation_model: "x86_64-sysv-pvh".to_string(),
         required_composition_theorem: theorem.to_string(),
         required_assumptions: assumptions.iter().map(|s| (*s).to_string()).collect(),
-        connected_proof_available: true,
-        missing_obligation_reason: None,
+        connected_proof_available: true, missing_obligation_reason: None,
     }
 }
 
@@ -1006,12 +686,7 @@ impl ReleaseProfile {
             "r5-hw-nvme-generic-bytes-only" => Ok(Self::R5HwNvmeGenericBytesOnly),
             "r5-hw-composed-authorized-nvme" => Ok(Self::R5HwComposedAuthorizedNvme),
             "r5-hw-authorized-nvme-submit" => Ok(Self::R5HwAuthorizedNvmeSubmit),
-            other => Err(pcc_err(
-                "E_USAGE",
-                format!(
-                    "unsupported --profile `{other}` (expected `r5-hw-nvme-connected`, `r5-hw-full`, `r5-hw-nvme-generic-bytes-only`, `r5-hw-composed-authorized-nvme`, or `r5-hw-authorized-nvme-submit`)"
-                ),
-            )),
+            other => Err(pcc_err("E_USAGE", format!("unsupported --profile `{other}` (expected `r5-hw-nvme-connected`, `r5-hw-full`, `r5-hw-nvme-generic-bytes-only`, `r5-hw-composed-authorized-nvme`, or `r5-hw-authorized-nvme-submit`)"))),
         }
     }
 
@@ -1025,42 +700,26 @@ impl ReleaseProfile {
         }
     }
 
-    /// Return the compiled-in profile specification with fixed boot geometry, 4-layer behavioral
-    /// identities, and frozen absolute uncovered RX byte ceiling.
     pub fn compiled_spec(self) -> CompiledReleaseProfile {
-        let nvme_entry = || {
-            make_profile_entry(
-                "os_nvme_queue_exec",
-                R5_NVME_VADDR,
-                R5_NVME_LEN,
-                &derive_r5_nvme_behavioral_identity(),
-                pinned_candidate(R5_NVME_CANONICAL_SSA_BLAKE3, R5_NVME_ARTIFACT_BLAKE3),
-                "consumer_sw_pcc_sound_connected_e2e",
-                &["single-core-if=0", "nvme-controller-phase-compliance", "wx-4kib-pvh-loader"],
-            )
-        };
+        let nvme_entry = || make_profile_entry(
+            "os_nvme_queue_exec", R5_NVME_VADDR, R5_NVME_LEN, &derive_r5_nvme_behavioral_identity(),
+            pinned_candidate(R5_NVME_CANONICAL_SSA_BLAKE3, R5_NVME_ARTIFACT_BLAKE3),
+            "consumer_sw_pcc_sound_connected_e2e",
+            &["single-core-if=0", "nvme-controller-phase-compliance", "wx-4kib-pvh-loader"],
+        );
         match self {
             Self::R5HwNvmeConnected | Self::R5HwNvmeGenericBytesOnly => CompiledReleaseProfile {
-                profile: self,
-                boot_entry_vaddr: R5_BOOT_ENTRY,
-                pml4_vaddr: R5_PML4_VADDR,
-                guard_vaddr: R5_GUARD_VADDR,
-                max_unverified_rx_bytes: R5_HW_NVME_CONNECTED_MAX_UNVERIFIED_RX_BYTES,
+                profile: self, boot_entry_vaddr: R5_BOOT_ENTRY, pml4_vaddr: R5_PML4_VADDR,
+                guard_vaddr: R5_GUARD_VADDR, max_unverified_rx_bytes: R5_HW_NVME_CONNECTED_MAX_UNVERIFIED_RX_BYTES,
                 entries: vec![nvme_entry()],
             },
             Self::R5HwFull => CompiledReleaseProfile {
-                profile: self,
-                boot_entry_vaddr: R5_BOOT_ENTRY,
-                pml4_vaddr: R5_PML4_VADDR,
-                guard_vaddr: R5_GUARD_VADDR,
-                max_unverified_rx_bytes: R5_HW_FULL_MAX_UNVERIFIED_RX_BYTES,
+                profile: self, boot_entry_vaddr: R5_BOOT_ENTRY, pml4_vaddr: R5_PML4_VADDR,
+                guard_vaddr: R5_GUARD_VADDR, max_unverified_rx_bytes: R5_HW_FULL_MAX_UNVERIFIED_RX_BYTES,
                 entries: vec![
                     nvme_entry(),
                     make_profile_entry(
-                        "os_gpu_compositor_exec",
-                        R5_GPU_VADDR,
-                        R5_GPU_LEN,
-                        &derive_r5_gpu_pre_dossier_identity(),
+                        "os_gpu_compositor_exec", R5_GPU_VADDR, R5_GPU_LEN, &derive_r5_gpu_pre_dossier_identity(),
                         pinned_candidate(R5_GPU_CANONICAL_SSA_BLAKE3, R5_GPU_ARTIFACT_BLAKE3),
                         CONNECTED_GPU_E2E_THEOREM,
                         &["single-core-if=0", "ring0-authenticated-caller-cap", "wx-4kib-pvh-loader"],
@@ -1072,34 +731,20 @@ impl ReleaseProfile {
                 let (expected_len, pin, theorem, assumptions) = match self {
                     Self::R5HwComposedAuthorizedNvme => (
                         R5_COMPOSED_ROOT_LINKED_LEN,
-                        pinned_candidate(
-                            R5_COMPOSED_ROOT_CANONICAL_SSA_BLAKE3,
-                            R5_COMPOSED_ROOT_ARTIFACT_BLAKE3,
-                        ),
-                        COMPOSED_NVME_AUTH_E2E_THEOREM,
-                        COMPOSED_NVME_AUTH_E2E_ASSUMPTIONS.as_slice(),
+                        pinned_candidate(R5_COMPOSED_ROOT_CANONICAL_SSA_BLAKE3, R5_COMPOSED_ROOT_ARTIFACT_BLAKE3),
+                        COMPOSED_NVME_AUTH_E2E_THEOREM, COMPOSED_NVME_AUTH_E2E_ASSUMPTIONS.as_slice(),
                     ),
                     _ => (
-                        R5_COMPOSED_PARAMETRIC_ROOT_MAX_LINKED_LEN,
-                        CandidatePinPolicy::BehavioralContractOnly,
-                        COMPOSED_NVME_AUTH_PARAMETRIC_THEOREM,
-                        COMPOSED_NVME_AUTH_PARAMETRIC_ASSUMPTIONS.as_slice(),
+                        R5_COMPOSED_PARAMETRIC_ROOT_MAX_LINKED_LEN, CandidatePinPolicy::BehavioralContractOnly,
+                        COMPOSED_NVME_AUTH_PARAMETRIC_THEOREM, COMPOSED_NVME_AUTH_PARAMETRIC_ASSUMPTIONS.as_slice(),
                     ),
                 };
                 CompiledReleaseProfile {
-                    profile: self,
-                    boot_entry_vaddr: R5_COMPOSED_BOOT_ENTRY,
-                    pml4_vaddr: R5_COMPOSED_PML4_VADDR,
-                    guard_vaddr: R5_COMPOSED_GUARD_VADDR,
-                    max_unverified_rx_bytes: R5_HW_COMPOSED_MAX_UNVERIFIED_RX_BYTES,
+                    profile: self, boot_entry_vaddr: R5_COMPOSED_BOOT_ENTRY, pml4_vaddr: R5_COMPOSED_PML4_VADDR,
+                    guard_vaddr: R5_COMPOSED_GUARD_VADDR, max_unverified_rx_bytes: R5_HW_COMPOSED_MAX_UNVERIFIED_RX_BYTES,
                     entries: vec![make_profile_entry(
-                        "os_step_root_nvme_auth_exec",
-                        R5_COMPOSED_ROOT_VADDR,
-                        expected_len,
-                        &composed_id,
-                        pin,
-                        theorem,
-                        assumptions,
+                        "os_step_root_nvme_auth_exec", R5_COMPOSED_ROOT_VADDR, expected_len,
+                        &composed_id, pin, theorem, assumptions,
                     )],
                 }
             }
@@ -1107,169 +752,84 @@ impl ReleaseProfile {
     }
 }
 
-/// Compiled-in static PVH release profile specification.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompiledReleaseProfile {
-    pub profile: ReleaseProfile,
-    pub boot_entry_vaddr: u64,
-    pub pml4_vaddr: u64,
-    pub guard_vaddr: u64,
-    pub max_unverified_rx_bytes: u64,
-    pub entries: Vec<ProfileEntry>,
+    pub profile: ReleaseProfile, pub boot_entry_vaddr: u64, pub pml4_vaddr: u64,
+    pub guard_vaddr: u64, pub max_unverified_rx_bytes: u64, pub entries: Vec<ProfileEntry>,
 }
 
-/// CLI/library arguments for `noble-pcc verify-release-profile`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifyReleaseProfileArgs {
-    pub profile: ReleaseProfile,
-    pub elf_path: PathBuf,
-    pub require_live_replay: bool,
-    pub ssa_path: Option<PathBuf>,
-    pub candidate_nvme_ssa_path: Option<PathBuf>,
-    pub proof_dir: PathBuf,
-    pub lean_bin: PathBuf,
-    pub olean_dir: Option<PathBuf>,
-    pub timeout_ms: u64,
-    pub generation: u64,
-    pub trust: LeanTrustOptions,
+    pub profile: ReleaseProfile, pub elf_path: PathBuf, pub require_live_replay: bool,
+    pub ssa_path: Option<PathBuf>, pub candidate_nvme_ssa_path: Option<PathBuf>,
+    pub proof_dir: PathBuf, pub lean_bin: PathBuf, pub olean_dir: Option<PathBuf>,
+    pub timeout_ms: u64, pub generation: u64, pub trust: LeanTrustOptions,
 }
 
-/// Verus-verified initial embedded page-table & boot facts reported by `verify-release-profile`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReleaseProfileBootAuditSummary {
-    pub boot_entry_vaddr: u64,
-    pub xen_phys32_entry: u32,
-    pub pml4_vaddr: u64,
-    pub guard_vaddr: u64,
-    pub pt_load_count: u16,
-    pub table_pages_visited: u16,
-    pub present_2m_leaves: u16,
-    pub present_4k_leaves: u16,
-    pub exec_leaf_count: u16,
-    pub writable_leaf_count: u16,
+    pub boot_entry_vaddr: u64, pub xen_phys32_entry: u32, pub pml4_vaddr: u64, pub guard_vaddr: u64,
+    pub pt_load_count: u16, pub table_pages_visited: u16, pub present_2m_leaves: u16,
+    pub present_4k_leaves: u16, pub exec_leaf_count: u16, pub writable_leaf_count: u16,
     pub initial_embedded_mappings_only: bool,
 }
 
-/// Per-slot verification summary inside [`ReleaseProfileReport`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReleaseProfileEntrySummary {
-    pub entry_symbol: String,
-    pub entry_vaddr: u64,
-    pub file_offset: u64,
-    pub len: u64,
-    pub range_blake3: String,
-    pub spec_id: String,
-    pub contract_id: String,
-    pub abi_id: String,
-    pub canonical_ssa_blake3: String,
-    pub source_observation_model: String,
-    pub target_observation_model: String,
-    pub composition_theorem: String,
-    pub live_replayed: bool,
-    pub release_receipt_blake3: Option<String>,
+    pub entry_symbol: String, pub entry_vaddr: u64, pub file_offset: u64, pub len: u64,
+    pub range_blake3: String, pub spec_id: String, pub contract_id: String, pub abi_id: String,
+    pub canonical_ssa_blake3: String, pub source_observation_model: String,
+    pub target_observation_model: String, pub composition_theorem: String,
+    pub live_replayed: bool, pub release_receipt_blake3: Option<String>,
 }
 
-/// Summary of the permit-aware 5-node [`CertifiedRootGraph`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReleaseProfileRootGraphSummary {
-    pub graph_blake3: String,
-    pub linkset_blake3: String,
-    pub policy_blake3: String,
-    pub root_impl_id: String,
-    pub root_entry_vaddr: u64,
-    pub node_count: usize,
-    pub edge_count: usize,
-    pub verified_three_way_sites: usize,
-    pub required_services_verified: usize,
-    pub proven_body_union_bytes: u64,
-    pub root_padding_bytes: u64,
-    pub root_peak_stack_bytes: u64,
+    pub graph_blake3: String, pub linkset_blake3: String, pub policy_blake3: String,
+    pub root_impl_id: String, pub root_entry_vaddr: u64, pub node_count: usize, pub edge_count: usize,
+    pub verified_three_way_sites: usize, pub required_services_verified: usize,
+    pub proven_body_union_bytes: u64, pub root_padding_bytes: u64, pub root_peak_stack_bytes: u64,
     pub admitted: bool,
 }
 
-/// Summary of the hardened composed NVMe hardware-bridge audit ([`ComposedNvmeBridgeReceipt`]).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReleaseProfileComposedBridgeSummary {
-    pub receipt_blake3: String,
-    pub elf_e_entry: u64,
-    pub derived_mode64_entry_vaddr: u64,
-    pub derived_cr3_pml4_vaddr: u64,
-    pub derived_idt_vector_count: usize,
-    pub boot_mmio_mapper_audited: bool,
-    pub boot_region_unreachable_from_runtime: bool,
-    pub runtime_loop_entry_vaddr: u64,
-    pub os_step_vaddr: u64,
-    pub decoded_bridge_insns: usize,
-    pub boot_insns: usize,
-    pub runtime_insns: usize,
-    pub idt_handler_insns: usize,
-    pub verified_helper_count: usize,
-    pub verified_submit_tx_count: usize,
-    pub verified_poll_tx_count: usize,
-    pub bridge_to_root_edges: usize,
-    pub bridge_to_nonroot_subsystem_edges: usize,
-    pub total_exec_mapped_bytes: u64,
-    pub proven_body_bytes: u64,
-    pub unverified_rx_bytes: u64,
+    pub receipt_blake3: String, pub elf_e_entry: u64, pub derived_mode64_entry_vaddr: u64,
+    pub derived_cr3_pml4_vaddr: u64, pub derived_idt_vector_count: usize,
+    pub boot_mmio_mapper_audited: bool, pub boot_region_unreachable_from_runtime: bool,
+    pub runtime_loop_entry_vaddr: u64, pub os_step_vaddr: u64, pub decoded_bridge_insns: usize,
+    pub boot_insns: usize, pub runtime_insns: usize, pub idt_handler_insns: usize,
+    pub verified_helper_count: usize, pub verified_submit_tx_count: usize, pub verified_poll_tx_count: usize,
+    pub bridge_to_root_edges: usize, pub bridge_to_nonroot_subsystem_edges: usize,
+    pub total_exec_mapped_bytes: u64, pub proven_body_bytes: u64, pub unverified_rx_bytes: u64,
 }
 
-/// Summary of the dual-gate monotonic RX ratchet verdict ([`RatchetVerdict`]).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReleaseProfileRatchetSummary {
-    pub verdict_blake3: String,
-    pub profile_id: String,
-    pub predecessor_baseline_blake3: String,
-    pub predecessor_image_blake3: String,
-    pub predecessor_unverified_rx_bytes: u64,
-    pub candidate_unverified_rx_bytes: u64,
-    pub frozen_ceiling: u64,
-    pub delta_vs_predecessor: i64,
-    pub strict_reduction_satisfied: bool,
-    pub bridge_to_nonroot_subsystem_edges: usize,
+    pub verdict_blake3: String, pub profile_id: String, pub predecessor_baseline_blake3: String,
+    pub predecessor_image_blake3: String, pub predecessor_unverified_rx_bytes: u64,
+    pub candidate_unverified_rx_bytes: u64, pub frozen_ceiling: u64, pub delta_vs_predecessor: i64,
+    pub strict_reduction_satisfied: bool, pub bridge_to_nonroot_subsystem_edges: usize,
 }
 
-/// Per-child certified leaf summary emitted inside [`ReleaseProfileReport`] for composed profiles.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReleaseProfileChildEntrySummary {
-    pub impl_id: String,
-    pub fn_name: String,
-    pub sw_import_id: String,
-    pub entry_vaddr: u64,
-    pub offset_in_root: usize,
-    pub len: u64,
-    pub raw_text_blake3: String,
-    pub canonical_ssa_blake3: String,
-    pub static_stack_bound_bytes: usize,
-    pub live_replayed: bool,
-    pub release_receipt_blake3: Option<String>,
+    pub impl_id: String, pub fn_name: String, pub sw_import_id: String, pub entry_vaddr: u64,
+    pub offset_in_root: usize, pub len: u64, pub raw_text_blake3: String,
+    pub canonical_ssa_blake3: String, pub static_stack_bound_bytes: usize,
+    pub live_replayed: bool, pub release_receipt_blake3: Option<String>,
 }
 
-/// Explicitly disclosed hardware/VMM assumption entry carried from [`ComposedNvmeBridgeReceipt`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReleaseProfileHardwareAssumption {
-    pub id: String,
-    pub category: String,
-    pub statement: String,
-}
+pub struct ReleaseProfileHardwareAssumption { pub id: String, pub category: String, pub statement: String }
 
-/// Canonical JSON report emitted by `noble-pcc verify-release-profile`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReleaseProfileReport {
-    pub schema: String,
-    pub profile: String,
-    pub status: String,
-    pub passed: bool,
-    pub admitted: bool,
-    pub live_replayed: bool,
-    pub authority_mode: String,
-    pub image_blake3: String,
-    pub image_generation: u64,
-    pub admitted_os_image_digest: Option<String>,
-    pub boot_audit: ReleaseProfileBootAuditSummary,
-    pub total_exec_rx_bytes: u64,
-    pub covered_rx_bytes: u64,
-    pub unverified_rx_bytes: u64,
-    pub max_unverified_rx_bytes: u64,
+    pub schema: String, pub profile: String, pub status: String, pub passed: bool, pub admitted: bool,
+    pub live_replayed: bool, pub authority_mode: String, pub image_blake3: String,
+    pub image_generation: u64, pub admitted_os_image_digest: Option<String>,
+    pub boot_audit: ReleaseProfileBootAuditSummary, pub total_exec_rx_bytes: u64,
+    pub covered_rx_bytes: u64, pub unverified_rx_bytes: u64, pub max_unverified_rx_bytes: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trailing_0xcc_padding_bytes: Option<u64>,
     pub entries: Vec<ReleaseProfileEntrySummary>,
@@ -1293,10 +853,8 @@ pub struct ReleaseProfileReport {
 
 #[derive(Default)]
 struct ComposedReportExtras {
-    trailing_0xcc_padding_bytes: Option<u64>,
-    dossier_blake3: Option<String>,
-    dossier_approval_blake3: Option<String>,
-    release_receipt: Option<serde_json::Value>,
+    trailing_0xcc_padding_bytes: Option<u64>, dossier_blake3: Option<String>,
+    dossier_approval_blake3: Option<String>, release_receipt: Option<serde_json::Value>,
     certified_root_graph: Option<ReleaseProfileRootGraphSummary>,
     composed_bridge_audit: Option<ReleaseProfileComposedBridgeSummary>,
     ratchet_verdict: Option<ReleaseProfileRatchetSummary>,
@@ -1305,18 +863,11 @@ struct ComposedReportExtras {
 }
 
 enum ReportAuthority<'a> {
-    Static {
-        img: &'a LoaderImage<StaticPvh>,
-        coverage: &'a RxCoverageSummary,
-        max_unverified_rx_bytes: u64,
-    },
+    Static { img: &'a LoaderImage<StaticPvh>, coverage: &'a RxCoverageSummary, max_unverified_rx_bytes: u64 },
     Admitted(&'a AdmittedOsImage),
 }
 
-fn require_pinned_candidate(
-    profile: ReleaseProfile,
-    entry: &ProfileEntry,
-) -> Result<([u8; 32], [u8; 32]), PccElfError> {
+fn require_pinned_candidate(profile: ReleaseProfile, entry: &ProfileEntry) -> Result<([u8; 32], [u8; 32]), PccElfError> {
     let ProfileEntry {
         entry_symbol, entry_vaddr, expected_len, expected_spec_id: _, expected_contract_id: _,
         expected_abi_id: _, candidate_pin, required_source_observation_model: _,
@@ -1324,231 +875,133 @@ fn require_pinned_candidate(
         required_assumptions: _, connected_proof_available: _, missing_obligation_reason: _,
     } = entry;
     match candidate_pin {
-        CandidatePinPolicy::PinnedCandidate {
-            expected_canonical_ssa_blake3,
-            expected_artifact_blake3,
-        } => Ok((*expected_canonical_ssa_blake3, *expected_artifact_blake3)),
-        CandidatePinPolicy::BehavioralContractOnly => Err(pcc_err(
+        CandidatePinPolicy::PinnedCandidate { expected_canonical_ssa_blake3, expected_artifact_blake3 } =>
+            Ok((*expected_canonical_ssa_blake3, *expected_artifact_blake3)),
+        CandidatePinPolicy::BehavioralContractOnly => bail_pcc!(
             E_PROFILE_BEHAVIORAL_ONLY_UNSUPPORTED,
-            format!(
-                "profile `{}` denied: entry `{entry_symbol}` (0x{entry_vaddr:x}, {expected_len} B) uses CandidatePinPolicy::BehavioralContractOnly, which is unsupported until Step 3 candidate-parametric obligations land",
-                profile.as_str()
-            ),
-        )),
+            "profile `{}` denied: entry `{entry_symbol}` (0x{entry_vaddr:x}, {expected_len} B) uses CandidatePinPolicy::BehavioralContractOnly, which is unsupported until Step 3 candidate-parametric obligations land",
+            profile.as_str()
+        ),
     }
 }
 
 fn verify_and_summarize_boot_audit(
-    facts: R5BootFacts,
-    spec: &CompiledReleaseProfile,
-    profile: ReleaseProfile,
-    label: &str,
+    facts: R5BootFacts, spec: &CompiledReleaseProfile, profile: ReleaseProfile, label: &str,
 ) -> Result<ReleaseProfileBootAuditSummary, PccElfError> {
-    if facts.boot_entry_vaddr != spec.boot_entry_vaddr
-        || u64::from(facts.xen_phys32_entry) != spec.boot_entry_vaddr
-        || facts.pml4_vaddr != spec.pml4_vaddr
-        || facts.guard_vaddr != spec.guard_vaddr
-        || !facts.initial_embedded_mappings_only
-    {
-        return Err(pcc_err(
-            crate::loader_image::E_PROFILE_BOOT_POLICY_MISMATCH,
-            format!("{label} facts disagree with compiled profile `{}`", profile.as_str()),
-        ));
-    }
+    ensure_pcc!(
+        facts.boot_entry_vaddr == spec.boot_entry_vaddr && u64::from(facts.xen_phys32_entry) == spec.boot_entry_vaddr
+            && facts.pml4_vaddr == spec.pml4_vaddr && facts.guard_vaddr == spec.guard_vaddr && facts.initial_embedded_mappings_only,
+        crate::loader_image::E_PROFILE_BOOT_POLICY_MISMATCH,
+        "{label} facts disagree with compiled profile `{}`", profile.as_str()
+    );
     Ok(ReleaseProfileBootAuditSummary {
-        boot_entry_vaddr: facts.boot_entry_vaddr,
-        xen_phys32_entry: facts.xen_phys32_entry,
-        pml4_vaddr: facts.pml4_vaddr,
-        guard_vaddr: facts.guard_vaddr,
-        pt_load_count: facts.pt_load_count,
-        table_pages_visited: facts.table_pages_visited,
-        present_2m_leaves: facts.present_2m_leaves,
-        present_4k_leaves: facts.present_4k_leaves,
-        exec_leaf_count: facts.exec_leaf_count,
+        boot_entry_vaddr: facts.boot_entry_vaddr, xen_phys32_entry: facts.xen_phys32_entry,
+        pml4_vaddr: facts.pml4_vaddr, guard_vaddr: facts.guard_vaddr, pt_load_count: facts.pt_load_count,
+        table_pages_visited: facts.table_pages_visited, present_2m_leaves: facts.present_2m_leaves,
+        present_4k_leaves: facts.present_4k_leaves, exec_leaf_count: facts.exec_leaf_count,
         writable_leaf_count: facts.writable_leaf_count,
         initial_embedded_mappings_only: facts.initial_embedded_mappings_only,
     })
 }
 
 fn init_pinned_release_checker(
-    lean_bin: &Path,
-    trust: &LeanTrustOptions,
-    proof_dir: &Path,
-    timeout_ms: u64,
-    olean_dir: &Option<PathBuf>,
-    custody_label: &str,
+    lean_bin: &Path, trust: &LeanTrustOptions, proof_dir: &Path, timeout_ms: u64,
+    olean_dir: &Option<PathBuf>, custody_label: &str,
 ) -> Result<(ReleaseChecker, PathBuf), PccElfError> {
     let verified_tc = resolve_and_verify_lean_toolchain(lean_bin, trust)?;
     let pinned_tc = match PinnedToolchain::classify(&verified_tc.lean_bin, trust)? {
         CustodyMode::PinnedRelease(tc) => tc,
-        CustodyMode::DevUnpinned { reason, lean_bin: _, lean_binary_sha256: _ } => {
-            return Err(pcc_err(
-                "E_RELEASE_UNPINNED_TOOLCHAIN",
-                format!("--require-live-replay demands pinned Lean 4.35 {custody_label} custody: {reason}"),
-            ));
-        }
+        CustodyMode::DevUnpinned { reason, lean_bin: _, lean_binary_sha256: _ } =>
+            bail_pcc!("E_RELEASE_UNPINNED_TOOLCHAIN", "--require-live-replay demands pinned Lean 4.35 {custody_label} custody: {reason}"),
     };
     Ok((ReleaseChecker::new(pinned_tc, timeout_ms, olean_dir.clone()), canonicalize_store_world_proof_dir(proof_dir)?))
 }
 
 fn leaf_sw_obligation<'a>(
-    parsed: &'a StoreWorldSsaProgram,
-    fn_name: &'a str,
-    bytes: &'a [u8],
-    static_stack_bound_bytes: usize,
-    proof_dir: &'a Path,
-    empty_bindings: &'a BTreeMap<usize, crate::pcc_store_world::AuthenticatedSwCalleeBinding>,
+    parsed: &'a StoreWorldSsaProgram, fn_name: &'a str, bytes: &'a [u8], static_stack_bound_bytes: usize,
+    proof_dir: &'a Path, empty_bindings: &'a BTreeMap<usize, crate::pcc_store_world::AuthenticatedSwCalleeBinding>,
 ) -> Result<BoundObligation<'a>, PccElfError> {
     Ok(BoundObligation::for_store_world_ssa(StoreWorldSsaObligationInput {
-        parsed,
-        fn_name,
-        caller_len: bytes.len(),
-        linked_image_bytes: bytes,
-        verified_callees: &[],
-        direct_sw_bindings: empty_bindings,
-        sw_store: None,
-        admitted_sw_oleans: &[],
-        export_lifted: false,
-        static_stack_bound_bytes,
-        proof_dir,
+        parsed, fn_name, caller_len: bytes.len(), linked_image_bytes: bytes, verified_callees: &[],
+        direct_sw_bindings: empty_bindings, sw_store: None, admitted_sw_oleans: &[],
+        export_lifted: false, static_stack_bound_bytes, proof_dir,
     })?)
 }
 
 fn replayed_claim_for_entry(
-    evidence: &crate::release::check::ReleaseEvidence,
-    entry: &ProfileEntry,
-    canonical_ssa_blake3: [u8; 32],
+    evidence: &crate::release::check::ReleaseEvidence, entry: &ProfileEntry, canonical_ssa_blake3: [u8; 32],
 ) -> Result<ReplayedKernelClaim, PccElfError> {
-    pcc_map!(ReplayedKernelClaim::from_release_evidence(
-        evidence,
-        ConnectedEvidenceIdentity {
-            entry_symbol: entry.entry_symbol.clone(),
-            slot_vaddr: Some(entry.entry_vaddr),
-            spec_id: entry.expected_spec_id,
-            contract_id: entry.expected_contract_id,
-            abi_id: entry.expected_abi_id,
-            canonical_ssa_blake3,
-            composition_theorem: entry.required_composition_theorem.clone(),
-        },
-    ))
+    pcc_map!(ReplayedKernelClaim::from_release_evidence(evidence, ConnectedEvidenceIdentity {
+        entry_symbol: entry.entry_symbol.clone(), slot_vaddr: Some(entry.entry_vaddr),
+        spec_id: entry.expected_spec_id, contract_id: entry.expected_contract_id,
+        abi_id: entry.expected_abi_id, canonical_ssa_blake3,
+        composition_theorem: entry.required_composition_theorem.clone(),
+    }))
 }
 
 fn summarize_admitted_entry(admitted: &AdmittedEntry, receipt_blake3: String) -> ReleaseProfileEntrySummary {
     let rx = admitted.rx_range();
     ReleaseProfileEntrySummary {
-        entry_symbol: admitted.entry_symbol().to_string(),
-        entry_vaddr: admitted.entry_vaddr(),
-        file_offset: rx.file_offset(),
-        len: rx.len(),
-        range_blake3: bytes_to_hex(&rx.range_blake3()),
-        spec_id: bytes_to_hex(&admitted.spec_id()),
-        contract_id: bytes_to_hex(&admitted.contract_id()),
-        abi_id: bytes_to_hex(&admitted.abi_id()),
-        canonical_ssa_blake3: bytes_to_hex(&admitted.canonical_ssa_blake3()),
+        entry_symbol: admitted.entry_symbol().to_string(), entry_vaddr: admitted.entry_vaddr(),
+        file_offset: rx.file_offset(), len: rx.len(), range_blake3: bytes_to_hex(&rx.range_blake3()),
+        spec_id: bytes_to_hex(&admitted.spec_id()), contract_id: bytes_to_hex(&admitted.contract_id()),
+        abi_id: bytes_to_hex(&admitted.abi_id()), canonical_ssa_blake3: bytes_to_hex(&admitted.canonical_ssa_blake3()),
         source_observation_model: admitted.source_observation_model().to_string(),
         target_observation_model: admitted.target_observation_model().to_string(),
         composition_theorem: admitted.composition_theorem_name().to_string(),
-        live_replayed: true,
-        release_receipt_blake3: Some(receipt_blake3),
+        live_replayed: true, release_receipt_blake3: Some(receipt_blake3),
     }
 }
 
-fn summarize_static_entry(
-    entry: &ProfileEntry,
-    rx: &RxRange,
-    canonical_ssa_blake3: String,
-) -> ReleaseProfileEntrySummary {
+fn summarize_static_entry(entry: &ProfileEntry, rx: &RxRange, canonical_ssa_blake3: String) -> ReleaseProfileEntrySummary {
     ReleaseProfileEntrySummary {
-        entry_symbol: entry.entry_symbol.clone(),
-        entry_vaddr: rx.vaddr(),
-        file_offset: rx.file_offset(),
-        len: rx.len(),
-        range_blake3: bytes_to_hex(&rx.range_blake3()),
-        spec_id: bytes_to_hex(&entry.expected_spec_id),
-        contract_id: bytes_to_hex(&entry.expected_contract_id),
-        abi_id: bytes_to_hex(&entry.expected_abi_id),
-        canonical_ssa_blake3,
+        entry_symbol: entry.entry_symbol.clone(), entry_vaddr: rx.vaddr(), file_offset: rx.file_offset(),
+        len: rx.len(), range_blake3: bytes_to_hex(&rx.range_blake3()),
+        spec_id: bytes_to_hex(&entry.expected_spec_id), contract_id: bytes_to_hex(&entry.expected_contract_id),
+        abi_id: bytes_to_hex(&entry.expected_abi_id), canonical_ssa_blake3,
         source_observation_model: entry.required_source_observation_model.clone(),
         target_observation_model: entry.required_target_observation_model.clone(),
         composition_theorem: entry.required_composition_theorem.clone(),
-        live_replayed: false,
-        release_receipt_blake3: None,
+        live_replayed: false, release_receipt_blake3: None,
     }
 }
 
 fn build_profile_report(
-    profile: ReleaseProfile,
-    authority: ReportAuthority<'_>,
-    boot_audit: ReleaseProfileBootAuditSummary,
-    entries: Vec<ReleaseProfileEntrySummary>,
-    extras: ComposedReportExtras,
+    profile: ReleaseProfile, authority: ReportAuthority<'_>, boot_audit: ReleaseProfileBootAuditSummary,
+    entries: Vec<ReleaseProfileEntrySummary>, extras: ComposedReportExtras,
 ) -> ReleaseProfileReport {
-    let (status, admitted, authority_mode, image_blake3, image_generation, admitted_os_image_digest, total_rx, covered_rx, unverified_rx, max_unverified) = match authority {
+    let (status, admitted, authority_mode, image_blake3, image_generation, admitted_os_image_digest, total_exec_rx_bytes, covered_rx_bytes, unverified_rx_bytes, max_unverified_rx_bytes) = match authority {
         ReportAuthority::Static { img, coverage, max_unverified_rx_bytes } => (
-            "verified_static_unreplayed",
-            false,
-            "static-profile-check-unreplayed",
-            bytes_to_hex(&img.image_blake3()),
-            img.image_generation(),
-            None,
-            coverage.total_exec_rx_bytes,
-            coverage.admitted_rx_union_bytes,
-            coverage.unverified_rx_bytes,
-            max_unverified_rx_bytes,
+            "verified_static_unreplayed", false, "static-profile-check-unreplayed",
+            bytes_to_hex(&img.image_blake3()), img.image_generation(), None,
+            coverage.total_exec_rx_bytes, coverage.admitted_rx_union_bytes, coverage.unverified_rx_bytes, max_unverified_rx_bytes,
         ),
         ReportAuthority::Admitted(os) => (
-            "admitted",
-            true,
-            "live-replayed-admitted-os-image",
-            bytes_to_hex(&os.image_blake3()),
-            os.image_generation(),
-            Some(bytes_to_hex(&os.admitted_image_digest())),
-            os.total_exec_rx_bytes(),
-            os.admitted_rx_union_bytes(),
-            os.unverified_rx_bytes(),
-            os.max_unverified_rx_bytes(),
+            "admitted", true, "live-replayed-admitted-os-image",
+            bytes_to_hex(&os.image_blake3()), os.image_generation(), Some(bytes_to_hex(&os.admitted_image_digest())),
+            os.total_exec_rx_bytes(), os.admitted_rx_union_bytes(), os.unverified_rx_bytes(), os.max_unverified_rx_bytes(),
         ),
     };
     ReleaseProfileReport {
-        schema: PCC_RELEASE_PROFILE_REPORT_SCHEMA.to_string(),
-        profile: profile.as_str().to_string(),
-        status: status.to_string(),
-        passed: true,
-        admitted,
-        live_replayed: admitted,
-        authority_mode: authority_mode.to_string(),
-        image_blake3,
-        image_generation,
-        admitted_os_image_digest,
-        boot_audit,
-        total_exec_rx_bytes: total_rx,
-        covered_rx_bytes: covered_rx,
-        unverified_rx_bytes: unverified_rx,
-        max_unverified_rx_bytes: max_unverified,
-        trailing_0xcc_padding_bytes: extras.trailing_0xcc_padding_bytes,
-        entries,
-        dossier_blake3: extras.dossier_blake3,
-        dossier_approval_blake3: extras.dossier_approval_blake3,
-        release_receipt: extras.release_receipt,
-        certified_root_graph: extras.certified_root_graph,
-        composed_bridge_audit: extras.composed_bridge_audit,
-        ratchet_verdict: extras.ratchet_verdict,
-        child_entries: extras.child_entries,
-        hardware_assumptions: extras.hardware_assumptions,
+        schema: PCC_RELEASE_PROFILE_REPORT_SCHEMA.to_string(), profile: profile.as_str().to_string(),
+        status: status.to_string(), passed: true, admitted, live_replayed: admitted,
+        authority_mode: authority_mode.to_string(), image_blake3, image_generation,
+        admitted_os_image_digest, boot_audit, total_exec_rx_bytes, covered_rx_bytes,
+        unverified_rx_bytes, max_unverified_rx_bytes,
+        trailing_0xcc_padding_bytes: extras.trailing_0xcc_padding_bytes, entries,
+        dossier_blake3: extras.dossier_blake3, dossier_approval_blake3: extras.dossier_approval_blake3,
+        release_receipt: extras.release_receipt, certified_root_graph: extras.certified_root_graph,
+        composed_bridge_audit: extras.composed_bridge_audit, ratchet_verdict: extras.ratchet_verdict,
+        child_entries: extras.child_entries, hardware_assumptions: extras.hardware_assumptions,
     }
 }
 
-/// Execute `noble-pcc verify-release-profile`.
-pub fn run_verify_release_profile(
-    args: &VerifyReleaseProfileArgs,
-) -> Result<ReleaseProfileReport, PccElfError> {
-    let spec = args.profile.compiled_spec();
-    run_verify_release_profile_with_spec(args, &spec)
+pub fn run_verify_release_profile(args: &VerifyReleaseProfileArgs) -> Result<ReleaseProfileReport, PccElfError> {
+    run_verify_release_profile_with_spec(args, &args.profile.compiled_spec())
 }
 
 pub(crate) fn run_verify_release_profile_with_spec(
-    args: &VerifyReleaseProfileArgs,
-    spec: &CompiledReleaseProfile,
+    args: &VerifyReleaseProfileArgs, spec: &CompiledReleaseProfile,
 ) -> Result<ReleaseProfileReport, PccElfError> {
     if matches!(args.profile, ReleaseProfile::R5HwComposedAuthorizedNvme | ReleaseProfile::R5HwAuthorizedNvmeSubmit) {
         return run_verify_composed_nvme_profile_unified(
@@ -1561,75 +1014,44 @@ pub(crate) fn run_verify_release_profile_with_spec(
         proof_dir, lean_bin, olean_dir, timeout_ms, generation, trust,
     } = args;
 
-    if spec.entries.is_empty() {
-        return Err(pcc_err(
-            crate::loader_image::E_PROFILE_EMPTY_SPEC,
-            format!("profile `{}` specification must contain at least one required entry", profile.as_str()),
-        ));
-    }
-    // Astra Amendment #1: unconditionally refuse `BehavioralContractOnly` before any extraction/replay.
-    let pinned_digests: Vec<([u8; 32], [u8; 32])> = spec
-        .entries
-        .iter()
-        .map(|entry| require_pinned_candidate(*profile, entry))
-        .collect::<Result<Vec<_>, _>>()?;
+    ensure_pcc!(!spec.entries.is_empty(), crate::loader_image::E_PROFILE_EMPTY_SPEC, "profile `{}` specification must contain at least one required entry", profile.as_str());
+    let pinned_digests: Vec<([u8; 32], [u8; 32])> = spec.entries.iter().map(|e| require_pinned_candidate(*profile, e)).collect::<Result<_, _>>()?;
 
     let img = load_static_pvh_image(elf_path, *generation)?;
     let boot_audit = pcc_map!(img.audit_r5_boot_bound())?;
     let boot_summary = verify_and_summarize_boot_audit(boot_audit.facts(), spec, *profile, "R5 boot audit")?;
-    let extracted_ranges: Vec<RxRange> = spec
-        .entries
-        .iter()
-        .map(|e| pcc_map!(img.rx_range(e.entry_vaddr, e.expected_len)))
-        .collect::<Result<Vec<_>, _>>()?;
+    let extracted_ranges: Vec<RxRange> = spec.entries.iter().map(|e| pcc_map!(img.rx_range(e.entry_vaddr, e.expected_len))).collect::<Result<_, _>>()?;
 
     for entry in &spec.entries {
-        if !entry.connected_proof_available {
-            let detail = entry
-                .missing_obligation_reason
-                .as_deref()
-                .unwrap_or("connected evalStoreWorldProg proof obligation is missing");
-            return Err(pcc_err(
-                E_PROFILE_MISSING_CONNECTED_OBLIGATION,
-                format!(
-                    "profile `{}` denied: required entry `{}` (0x{:x}, {} B) lacks a connected proof obligation — {detail}",
-                    profile.as_str(), entry.entry_symbol, entry.entry_vaddr, entry.expected_len
-                ),
-            ));
-        }
+        ensure_pcc!(
+            entry.connected_proof_available, E_PROFILE_MISSING_CONNECTED_OBLIGATION,
+            "profile `{}` denied: required entry `{}` (0x{:x}, {} B) lacks a connected proof obligation — {}",
+            profile.as_str(), entry.entry_symbol, entry.entry_vaddr, entry.expected_len,
+            entry.missing_obligation_reason.as_deref().unwrap_or("connected evalStoreWorldProg proof obligation is missing")
+        );
     }
     for ((entry, rx), &(_, expected_art)) in spec.entries.iter().zip(&extracted_ranges).zip(&pinned_digests) {
-        if rx.range_blake3() != expected_art {
-            return Err(pcc_err(
-                E_LOADER_RANGE_BLAKE3_MISMATCH,
-                format!(
-                    "profile `{}` entry `{}` [0x{:x}..+0x{:x}) BLAKE3 `{}` disagrees with compiled profile digest `{}`",
-                    profile.as_str(), entry.entry_symbol, rx.vaddr(), rx.len(),
-                    bytes_to_hex(&rx.range_blake3()), bytes_to_hex(&expected_art)
-                ),
-            ));
-        }
+        ensure_pcc!(
+            rx.range_blake3() == expected_art, E_LOADER_RANGE_BLAKE3_MISMATCH,
+            "profile `{}` entry `{}` [0x{:x}..+0x{:x}) BLAKE3 `{}` disagrees with compiled profile digest `{}`",
+            profile.as_str(), entry.entry_symbol, rx.vaddr(), rx.len(),
+            bytes_to_hex(&rx.range_blake3()), bytes_to_hex(&expected_art)
+        );
     }
 
     let coverage = pcc_map!(img.compute_rx_coverage(&extracted_ranges))?;
-    if coverage.unverified_rx_bytes > spec.max_unverified_rx_bytes {
-        return Err(pcc_err(
-            E_PROFILE_UNVERIFIED_RX_CEILING_EXCEEDED,
-            format!(
-                "profile `{}` uncovered RX bytes ({}) exceed frozen ceiling ({}); total_exec_rx_bytes={}, covered_rx_bytes={}",
-                profile.as_str(), coverage.unverified_rx_bytes, spec.max_unverified_rx_bytes,
-                coverage.total_exec_rx_bytes, coverage.admitted_rx_union_bytes
-            ),
-        ));
-    }
+    ensure_pcc!(
+        coverage.unverified_rx_bytes <= spec.max_unverified_rx_bytes, E_PROFILE_UNVERIFIED_RX_CEILING_EXCEEDED,
+        "profile `{}` uncovered RX bytes ({}) exceed frozen ceiling ({}); total_exec_rx_bytes={}, covered_rx_bytes={}",
+        profile.as_str(), coverage.unverified_rx_bytes, spec.max_unverified_rx_bytes,
+        coverage.total_exec_rx_bytes, coverage.admitted_rx_union_bytes
+    );
 
     if *require_live_replay {
-        let (checker, canonical_proof_dir) =
-            init_pinned_release_checker(lean_bin, trust, proof_dir, *timeout_ms, olean_dir, "dual-kernel")?;
+        let (checker, canonical_proof_dir) = init_pinned_release_checker(lean_bin, trust, proof_dir, *timeout_ms, olean_dir, "dual-kernel")?;
         let builtins = CalleeRegistry::with_builtin_proved_kernels();
         let empty_bindings = BTreeMap::new();
-        let mut admitted_entries = Vec::with_capacity(spec.entries.len());
-        let mut entry_summaries = Vec::with_capacity(spec.entries.len());
+        let (mut admitted_entries, mut entry_summaries) = (Vec::with_capacity(spec.entries.len()), Vec::with_capacity(spec.entries.len()));
         for ((entry, rx), &(expected_ssa_b3, _)) in spec.entries.iter().zip(&extracted_ranges).zip(&pinned_digests) {
             let ssa_file = match entry.entry_symbol.as_str() {
                 "os_gpu_compositor_exec" => PathBuf::from(DEFAULT_R5_GPU_SSA_PATH),
@@ -1637,38 +1059,22 @@ pub(crate) fn run_verify_release_profile_with_spec(
             };
             let parsed = parse_sw_ssa_file(&ssa_file, "SSA", &builtins)?;
             let expected_ssa_hex = bytes_to_hex(&expected_ssa_b3);
-            if parsed.ssa_blake3() != expected_ssa_hex {
-                return Err(pcc_err(
-                    "E_PCC_SSA_HASH_MISMATCH",
-                    format!("SSA `{}` canonical_ssa_blake3 `{}` disagrees with compiled profile `{expected_ssa_hex}`", ssa_file.display(), parsed.ssa_blake3()),
-                ));
-            }
+            ensure_pcc!(parsed.ssa_blake3() == expected_ssa_hex, "E_PCC_SSA_HASH_MISMATCH", "SSA `{}` canonical_ssa_blake3 `{}` disagrees with compiled profile `{expected_ssa_hex}`", ssa_file.display(), parsed.ssa_blake3());
             let slice = pcc_map!(img.rx_slice(rx))?;
             let obligation = match (*profile, entry.entry_symbol.as_str()) {
-                (ReleaseProfile::R5HwNvmeConnected | ReleaseProfile::R5HwFull, "os_nvme_queue_exec") => {
+                (ReleaseProfile::R5HwNvmeConnected | ReleaseProfile::R5HwFull, "os_nvme_queue_exec") =>
                     BoundObligation::for_store_world_connected_nvme(StoreWorldConnectedNvmeObligationInput {
                         parsed: &parsed, fn_name: &entry.entry_symbol, extracted_bytes: slice,
                         static_stack_bound_bytes: R5_NVME_STATIC_STACK_BOUND_BYTES, proof_dir: &canonical_proof_dir,
-                    })?
-                }
-                (ReleaseProfile::R5HwFull, "os_gpu_compositor_exec") => {
+                    })?,
+                (ReleaseProfile::R5HwFull, "os_gpu_compositor_exec") =>
                     BoundObligation::for_gpu_connected_e2e(GpuConnectedE2EObligationInput {
                         parsed: &parsed, fn_name: &entry.entry_symbol, extracted_bytes: slice,
                         static_stack_bound_bytes: R5_GPU_STATIC_STACK_BOUND_BYTES, proof_dir: &canonical_proof_dir,
-                    })?
-                }
-                (ReleaseProfile::R5HwNvmeGenericBytesOnly, "os_nvme_queue_exec") => {
-                    leaf_sw_obligation(
-                        &parsed, &entry.entry_symbol, slice, R5_NVME_STATIC_STACK_BOUND_BYTES,
-                        &canonical_proof_dir, &empty_bindings,
-                    )?
-                }
-                _ => {
-                    return Err(pcc_err(
-                        E_PROFILE_MISSING_CONNECTED_OBLIGATION,
-                        format!("no connected release obligation binder for profile `{}` entry `{}`", profile.as_str(), entry.entry_symbol),
-                    ));
-                }
+                    })?,
+                (ReleaseProfile::R5HwNvmeGenericBytesOnly, "os_nvme_queue_exec") =>
+                    leaf_sw_obligation(&parsed, &entry.entry_symbol, slice, R5_NVME_STATIC_STACK_BOUND_BYTES, &canonical_proof_dir, &empty_bindings)?,
+                _ => bail_pcc!(E_PROFILE_MISSING_CONNECTED_OBLIGATION, "no connected release obligation binder for profile `{}` entry `{}`", profile.as_str(), entry.entry_symbol),
             };
             let evidence = checker.certify(obligation)?;
             let receipt = ReleaseReceipt::from_evidence(&evidence);
@@ -1680,42 +1086,24 @@ pub(crate) fn run_verify_release_profile_with_spec(
         let admitted_os = pcc_map!(AdmittedOsImage::admit_static_pvh(
             &img,
             &StaticPvhProfileContract {
-                profile_name: profile.as_str(),
-                expected_boot_entry_vaddr: spec.boot_entry_vaddr,
-                expected_pml4_vaddr: spec.pml4_vaddr,
-                expected_guard_vaddr: spec.guard_vaddr,
-                max_unverified_rx_bytes: spec.max_unverified_rx_bytes,
-                required_entries: &spec.entries,
+                profile_name: profile.as_str(), expected_boot_entry_vaddr: spec.boot_entry_vaddr,
+                expected_pml4_vaddr: spec.pml4_vaddr, expected_guard_vaddr: spec.guard_vaddr,
+                max_unverified_rx_bytes: spec.max_unverified_rx_bytes, required_entries: &spec.entries,
             },
-            boot_audit,
-            admitted_entries,
+            boot_audit, admitted_entries,
         ))?;
-        return Ok(build_profile_report(
-            *profile, ReportAuthority::Admitted(&admitted_os), boot_summary,
-            entry_summaries, ComposedReportExtras::default(),
-        ));
+        return Ok(build_profile_report(*profile, ReportAuthority::Admitted(&admitted_os), boot_summary, entry_summaries, ComposedReportExtras::default()));
     }
 
-    if *profile == ReleaseProfile::R5HwNvmeGenericBytesOnly {
-        return Err(pcc_err(
-            E_CLAIM_THEOREM_NOT_PROVED_IN_EVIDENCE,
-            "profile `r5-hw-nvme-generic-bytes-only` binds only generic StoreWorld byte-refinement (`sw_store_world_pcc_sound`), which does NOT prove required connected theorem `consumer_sw_pcc_sound_connected_e2e` for `os_nvme_queue_exec`",
-        ));
-    }
-
-    let entry_summaries = spec
-        .entries
-        .iter()
-        .zip(&extracted_ranges)
-        .zip(&pinned_digests)
-        .map(|((entry, rx), &(ssa_b3, _))| summarize_static_entry(entry, rx, bytes_to_hex(&ssa_b3)))
-        .collect();
+    ensure_pcc!(
+        *profile != ReleaseProfile::R5HwNvmeGenericBytesOnly, E_CLAIM_THEOREM_NOT_PROVED_IN_EVIDENCE,
+        "profile `r5-hw-nvme-generic-bytes-only` binds only generic StoreWorld byte-refinement (`sw_store_world_pcc_sound`), which does NOT prove required connected theorem `consumer_sw_pcc_sound_connected_e2e` for `os_nvme_queue_exec`"
+    );
+    let entry_summaries = spec.entries.iter().zip(&extracted_ranges).zip(&pinned_digests)
+        .map(|((entry, rx), &(ssa_b3, _))| summarize_static_entry(entry, rx, bytes_to_hex(&ssa_b3))).collect();
     Ok(build_profile_report(
-        *profile,
-        ReportAuthority::Static { img: &img, coverage: &coverage, max_unverified_rx_bytes: spec.max_unverified_rx_bytes },
-        boot_summary,
-        entry_summaries,
-        ComposedReportExtras::default(),
+        *profile, ReportAuthority::Static { img: &img, coverage: &coverage, max_unverified_rx_bytes: spec.max_unverified_rx_bytes },
+        boot_summary, entry_summaries, ComposedReportExtras::default(),
     ))
 }
 
@@ -1725,23 +1113,16 @@ fn compiled_r5_hw_predecessor_baseline_for_profile(profile: ReleaseProfile) -> P
     let witness_payload = format!(
         "profile=r5-hw-nvme-connected|image={R5_HW_PREDECESSOR_IMAGE_BLAKE3}|nvme_artifact={R5_NVME_ARTIFACT_BLAKE3}|total_rx={R5_HW_TOTAL_RX_BYTES}|proven={R5_NVME_LEN}|unverified={R5_HW_NVME_CONNECTED_MAX_UNVERIFIED_RX_BYTES}"
     );
-    let predecessor_witness_blake3 = decode_const_hex_32(&blake3_domain(
-        "noble-r5-hw-nvme-connected-predecessor-witness/v1",
-        witness_payload.as_bytes(),
-    ));
+    let predecessor_witness_blake3 = decode_const_hex_32(&blake3_domain("noble-r5-hw-nvme-connected-predecessor-witness/v1", witness_payload.as_bytes()));
     let baseline_blake3 = PredecessorBaseline::compute_digest(
         &profile_id, &predecessor_image_blake3, &predecessor_witness_blake3,
         R5_HW_TOTAL_RX_BYTES, R5_NVME_LEN, R5_HW_NVME_CONNECTED_MAX_UNVERIFIED_RX_BYTES, 0,
     );
     PredecessorBaseline {
-        profile_id,
-        predecessor_image_blake3,
-        predecessor_witness_blake3,
-        total_exec_mapped_bytes: R5_HW_TOTAL_RX_BYTES,
-        proven_body_bytes: R5_NVME_LEN,
+        profile_id, predecessor_image_blake3, predecessor_witness_blake3,
+        total_exec_mapped_bytes: R5_HW_TOTAL_RX_BYTES, proven_body_bytes: R5_NVME_LEN,
         unverified_rx_bytes: R5_HW_NVME_CONNECTED_MAX_UNVERIFIED_RX_BYTES,
-        bridge_to_nonroot_subsystem_edges: 0,
-        baseline_blake3,
+        bridge_to_nonroot_subsystem_edges: 0, baseline_blake3,
     }
 }
 
@@ -1750,123 +1131,73 @@ pub fn compiled_r5_hw_predecessor_baseline() -> PredecessorBaseline {
 }
 
 struct ComposedRoleAndAstBundle {
-    catalog: ExactImportCatalog,
-    child_progs: Vec<StoreWorldSsaProgram>,
-    child_import_ids: Vec<SwImportId>,
-    cand_nvme_stack_bytes: usize,
-    root_peak_stack_bytes: usize,
-    root_prog: StoreWorldSsaProgram,
-    parsed_root_sites: Vec<ParsedCallSwSite>,
+    catalog: ExactImportCatalog, child_progs: Vec<StoreWorldSsaProgram>, child_import_ids: Vec<SwImportId>,
+    cand_nvme_stack_bytes: usize, root_peak_stack_bytes: usize,
+    root_prog: StoreWorldSsaProgram, parsed_root_sites: Vec<ParsedCallSwSite>,
 }
 
 #[cfg(test)]
-fn load_and_check_r5_composed_ssa_and_roles(
-    root_ssa_path: &Path,
-) -> Result<ComposedRoleAndAstBundle, PccElfError> {
+fn load_and_check_r5_composed_ssa_and_roles(root_ssa_path: &Path) -> Result<ComposedRoleAndAstBundle, PccElfError> {
     load_and_check_r5_composed_ssa_and_roles_unified(root_ssa_path, None)
 }
-
 #[cfg(test)]
-fn load_and_check_r5_composed_parametric_ssa_and_roles(
-    root_ssa_path: &Path,
-    cand_nvme_ssa_path: &Path,
-) -> Result<ComposedRoleAndAstBundle, PccElfError> {
+fn load_and_check_r5_composed_parametric_ssa_and_roles(root_ssa_path: &Path, cand_nvme_ssa_path: &Path) -> Result<ComposedRoleAndAstBundle, PccElfError> {
     load_and_check_r5_composed_ssa_and_roles_unified(root_ssa_path, Some(cand_nvme_ssa_path))
 }
 
 fn protected_region(region_id: &str, authority_id: &str, byte_len: u64) -> ProtectedRegionSpec {
-    ProtectedRegionSpec {
-        region_id: region_id.to_string(),
-        authority_id: authority_id.to_string(),
-        byte_len,
-        writable: true,
-    }
+    ProtectedRegionSpec { region_id: region_id.to_string(), authority_id: authority_id.to_string(), byte_len, writable: true }
 }
+fn scalar_param() -> ParamRole { ParamRole::Scalar { min: 0, max: u64::MAX } }
 
-fn scalar_param() -> ParamRole {
-    ParamRole::Scalar { min: 0, max: u64::MAX }
-}
-
-fn primitive_child_rule(
-    node_name: &str,
-    region: &ProtectedRegionSpec,
-    scratch_len: u64,
-    exported_permit_kind: Option<PermitKind>,
-) -> ProfileNodeRule {
+fn primitive_child_rule(node_name: &str, region: &ProtectedRegionSpec, scratch_len: u64, exported_permit_kind: Option<PermitKind>) -> ProfileNodeRule {
     ProfileNodeRule {
         node_name: node_name.to_string(),
         role: NodeRole::Primitive {
-            authority_id: region.authority_id.clone(),
-            exclusive_state_region: region.clone(),
-            allows_mmio_volatile: false,
-            allowed_imports: Vec::new(),
-            exported_permit_kind,
+            authority_id: region.authority_id.clone(), exclusive_state_region: region.clone(),
+            allows_mmio_volatile: false, allowed_imports: Vec::new(), exported_permit_kind,
         },
         param_roles: vec![
             ParamRole::ProtectedRegion(region.clone()),
             ParamRole::ScratchBuffer { len_bytes: scratch_len, writable: true },
-            scalar_param(),
-            scalar_param(),
+            scalar_param(), scalar_param(),
         ],
         allow_pure_builtins: false,
     }
 }
 
 struct ChildRoleBindingSpec<'a> {
-    contract_name: &'a str,
-    region: &'a ProtectedRegionSpec,
-    io_bytes: u64,
-    arg3: ParamContractKind,
-    produces_permit: PermitProductionSpec,
-    consumes_permit: Option<PermitConsumptionSpec>,
-    exported_permits: Vec<PermitKind>,
-    consumed_permits: Vec<PermitKind>,
-    required_authority: &'a str,
+    contract_name: &'a str, region: &'a ProtectedRegionSpec, io_bytes: u64, arg3: ParamContractKind,
+    produces_permit: PermitProductionSpec, consumes_permit: Option<PermitConsumptionSpec>,
+    exported_permits: Vec<PermitKind>, consumed_permits: Vec<PermitKind>, required_authority: &'a str,
 }
 
 fn build_child_role_binding(spec: ChildRoleBindingSpec<'_>) -> SwImportRoleBinding {
     SwImportRoleBinding {
-        spec_id_override: None,
-        contract_name: Some(spec.contract_name.to_string()),
+        spec_id_override: None, contract_name: Some(spec.contract_name.to_string()),
         param_kinds_override: Some(vec![
             ParamContractKind::ProtectedRegion(spec.region.clone()),
-            ParamContractKind::WritableBuffer { byte_len: spec.io_bytes },
-            ParamContractKind::Scalar,
-            spec.arg3,
+            ParamContractKind::WritableBuffer { byte_len: spec.io_bytes }, ParamContractKind::Scalar, spec.arg3,
         ]),
-        produces_permit: spec.produces_permit,
-        consumes_permit: spec.consumes_permit,
+        produces_permit: spec.produces_permit, consumes_permit: spec.consumes_permit,
         owned_effects: OwnedEffectSet {
-            owned_regions: vec![spec.region.clone()],
-            allows_mmio_volatile: false,
-            exported_permits: spec.exported_permits,
-            consumed_permits: spec.consumed_permits,
+            owned_regions: vec![spec.region.clone()], allows_mmio_volatile: false,
+            exported_permits: spec.exported_permits, consumed_permits: spec.consumed_permits,
             required_authorities: vec![spec.required_authority.to_string()],
         },
     }
 }
 
-fn plain_child_binding(
-    contract_name: &str,
-    region: &ProtectedRegionSpec,
-    io_bytes: u64,
-) -> SwImportRoleBinding {
+fn plain_child_binding(contract_name: &str, region: &ProtectedRegionSpec, io_bytes: u64) -> SwImportRoleBinding {
     build_child_role_binding(ChildRoleBindingSpec {
-        contract_name,
-        region,
-        io_bytes,
-        arg3: ParamContractKind::Scalar,
-        produces_permit: PermitProductionSpec::None,
-        consumes_permit: None,
-        exported_permits: Vec::new(),
-        consumed_permits: Vec::new(),
-        required_authority: &region.authority_id,
+        contract_name, region, io_bytes, arg3: ParamContractKind::Scalar,
+        produces_permit: PermitProductionSpec::None, consumes_permit: None,
+        exported_permits: Vec::new(), consumed_permits: Vec::new(), required_authority: &region.authority_id,
     })
 }
 
 fn load_and_check_r5_composed_ssa_and_roles_unified(
-    root_ssa_path: &Path,
-    cand_nvme_ssa_path: Option<&Path>,
+    root_ssa_path: &Path, cand_nvme_ssa_path: Option<&Path>,
 ) -> Result<ComposedRoleAndAstBundle, PccElfError> {
     let is_parametric = cand_nvme_ssa_path.is_some();
     let ssa_dir = root_ssa_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
@@ -1878,57 +1209,32 @@ fn load_and_check_r5_composed_ssa_and_roles_unified(
     let nvme_spec = protected_region("nvme_state", "nvme_queue_authority", 4096);
 
     let pinned_children = if is_parametric { &R5_COMPOSED_CHILDREN[..3] } else { &R5_COMPOSED_CHILDREN[..] };
-    let mut child_progs: Vec<StoreWorldSsaProgram> = Vec::with_capacity(4);
+    let mut child_progs = Vec::with_capacity(4);
     for child in pinned_children {
         let child_path = ssa_dir.join(child.ssa_filename);
         let prog = parse_sw_ssa_file(&child_path, "composed child SSA", &builtins)?;
-        if prog.fn_name() != child.fn_name {
-            return Err(pcc_err("E_PCC_SW_PARSE", format!("child SSA `{}` fn_name `{}` != expected `{}`", child_path.display(), prog.fn_name(), child.fn_name)));
-        }
-        if prog.ssa_blake3() != child.canonical_ssa_blake3 {
-            return Err(pcc_err("E_PCC_SSA_HASH_MISMATCH", format!("child SSA `{}` canonical_ssa_blake3 `{}` disagrees with compiled profile `{}`", child_path.display(), prog.ssa_blake3(), child.canonical_ssa_blake3)));
-        }
+        ensure_pcc!(prog.fn_name() == child.fn_name, "E_PCC_SW_PARSE", "child SSA `{}` fn_name `{}` != expected `{}`", child_path.display(), prog.fn_name(), child.fn_name);
+        ensure_pcc!(prog.ssa_blake3() == child.canonical_ssa_blake3, "E_PCC_SSA_HASH_MISMATCH", "child SSA `{}` canonical_ssa_blake3 `{}` disagrees with compiled profile `{}`", child_path.display(), prog.ssa_blake3(), child.canonical_ssa_blake3);
         child_progs.push(prog);
     }
 
     let (cand_nvme_stack_bytes, root_peak_stack_bytes) = if let Some(cand_path) = cand_nvme_ssa_path {
         let cand_prog = parse_sw_ssa_file(cand_path, "candidate NVMe SSA", &builtins)?;
-        if cand_prog.arity() != 4 {
-            return Err(pcc_err("E_PCC_SW_PARSE", format!("candidate NVMe SSA `{}` arity {} != required 4", cand_prog.fn_name(), cand_prog.arity())));
-        }
-        if !cand_prog.callees().is_empty() || !cand_prog.sw_callees().is_empty() || !cand_prog.sw_imports().is_empty() {
-            return Err(pcc_err("E_OS_INVALID_ROLE_RULE", format!("candidate NVMe SSA `{}` must be a call-free Primitive leaf", cand_prog.fn_name())));
-        }
+        ensure_pcc!(cand_prog.arity() == 4, "E_PCC_SW_PARSE", "candidate NVMe SSA `{}` arity {} != required 4", cand_prog.fn_name(), cand_prog.arity());
+        ensure_pcc!(cand_prog.callees().is_empty() && cand_prog.sw_callees().is_empty() && cand_prog.sw_imports().is_empty(), "E_OS_INVALID_ROLE_RULE", "candidate NVMe SSA `{}` must be a call-free Primitive leaf", cand_prog.fn_name());
         let cand_pre = cand_prog.entry_pre();
-        if cand_pre.writable_const.len() != 2
-            || !cand_pre.writable_const.contains(&(0, 4096))
-            || !cand_pre.writable_const.contains(&(1, 128))
-            || !cand_pre.readable_const.is_empty()
-            || !cand_pre.readable_slices.is_empty()
-            || !cand_pre.writable_tables.is_empty()
-            || !cand_pre.arg_bounds.is_empty()
-            || !cand_pre.has_world_token
-        {
-            return Err(pcc_err(
-                "E_OS_INVALID_ROLE_RULE",
-                format!("candidate NVMe SSA `{}` entry preconditions must match frozen childPre_3 (`@pre writable_const 0 4096`, `@pre writable_const 1 128`, hasWorldToken=true)", cand_prog.fn_name()),
-            ));
-        }
+        ensure_pcc!(
+            cand_pre.writable_const.len() == 2 && cand_pre.writable_const.contains(&(0, 4096))
+                && cand_pre.writable_const.contains(&(1, 128)) && cand_pre.readable_const.is_empty()
+                && cand_pre.readable_slices.is_empty() && cand_pre.writable_tables.is_empty()
+                && cand_pre.arg_bounds.is_empty() && cand_pre.has_world_token,
+            "E_OS_INVALID_ROLE_RULE",
+            "candidate NVMe SSA `{}` entry preconditions must match frozen childPre_3 (`@pre writable_const 0 4096`, `@pre writable_const 1 128`, hasWorldToken=true)", cand_prog.fn_name()
+        );
         let cand_stack = cand_prog.static_stack_bound_bytes();
-        if cand_stack == 0 || cand_stack % 8 != 0 || cand_stack > COMPOSED_NVME_PARAMETRIC_CHILD3_MAX_STACK_BYTES {
-            return Err(pcc_err(
-                "E_RELEASE_STACK_BOUND_INVALID",
-                format!("candidate NVMe SSA `{}` static stack bound {cand_stack} B exceeds parametric budget {COMPOSED_NVME_PARAMETRIC_CHILD3_MAX_STACK_BYTES} B", cand_prog.fn_name()),
-            ));
-        }
-        let root_peak = COMPOSED_NVME_PARAMETRIC_ROOT_CALLER_OVERHEAD_STACK_BYTES
-            + COMPOSED_NVME_PARAMETRIC_PINNED_CHILDREN_MAX_STACK_BYTES.max(cand_stack);
-        if root_peak > COMPOSED_NVME_PARAMETRIC_ROOT_MAX_STACK_BYTES {
-            return Err(pcc_err(
-                "E_RELEASE_STACK_BOUND_INVALID",
-                format!("computed composed root peak stack {root_peak} B exceeds ABI budget {COMPOSED_NVME_PARAMETRIC_ROOT_MAX_STACK_BYTES} B"),
-            ));
-        }
+        ensure_pcc!(cand_stack != 0 && cand_stack % 8 == 0 && cand_stack <= COMPOSED_NVME_PARAMETRIC_CHILD3_MAX_STACK_BYTES, "E_RELEASE_STACK_BOUND_INVALID", "candidate NVMe SSA `{}` static stack bound {cand_stack} B exceeds parametric budget {COMPOSED_NVME_PARAMETRIC_CHILD3_MAX_STACK_BYTES} B", cand_prog.fn_name());
+        let root_peak = COMPOSED_NVME_PARAMETRIC_ROOT_CALLER_OVERHEAD_STACK_BYTES + COMPOSED_NVME_PARAMETRIC_PINNED_CHILDREN_MAX_STACK_BYTES.max(cand_stack);
+        ensure_pcc!(root_peak <= COMPOSED_NVME_PARAMETRIC_ROOT_MAX_STACK_BYTES, "E_RELEASE_STACK_BOUND_INVALID", "computed composed root peak stack {root_peak} B exceeds ABI budget {COMPOSED_NVME_PARAMETRIC_ROOT_MAX_STACK_BYTES} B");
         child_progs.push(cand_prog);
         (cand_stack, root_peak)
     } else {
@@ -1942,102 +1248,65 @@ fn load_and_check_r5_composed_ssa_and_roles_unified(
         primitive_child_rule(child_progs[3].fn_name(), &nvme_spec, 128, None),
     ];
     for (idx, (prog, rule)) in child_progs.iter().zip(&child_rules).enumerate() {
-        let checked = check_os_node(prog, rule, &empty_catalog).map_err(|e| {
-            pcc_err(e.code(), format!("parametric composed child[{idx}] `{}` failed os_roles::check_os_node: {}", prog.fn_name(), e.message()))
-        })?;
-        if checked.role_kind() != CheckedNodeRoleKind::Primitive {
-            return Err(pcc_err("E_OS_INVALID_ROLE_RULE", format!("parametric composed child `{}` checked role is not Primitive", prog.fn_name())));
-        }
+        let checked = check_os_node(prog, rule, &empty_catalog)
+            .map_err(|e| pcc_err(e.code(), format!("parametric composed child[{idx}] `{}` failed os_roles::check_os_node: {}", prog.fn_name(), e.message())))?;
+        ensure_pcc!(checked.role_kind() == CheckedNodeRoleKind::Primitive, "E_OS_INVALID_ROLE_RULE", "parametric composed child `{}` checked role is not Primitive", prog.fn_name());
     }
 
     let mut role_policy = SwImportRolePolicy::strict();
     let boot_import_id = pcc_map!(role_policy.bind_program(&child_progs[0], plain_child_binding("os.nvme.boot_init.event0_only", &nvme_spec, 128)))?;
-    let cap_import_id = pcc_map!(role_policy.bind_program(
-        &child_progs[1],
-        build_child_role_binding(ChildRoleBindingSpec {
-            contract_name: "os.cap_arena.check_op2_permit_producer",
-            region: &cap_spec,
-            io_bytes: 64,
-            arg3: ParamContractKind::Scalar,
-            produces_permit: PermitProductionSpec::ReturnValue {
-                authority_id: "cap_arena_authority".to_string(),
-                permit_kind: PermitKind::CapabilityGrant,
-                success_pred: SuccessPredicate::ReturnEqZero,
-                required_op_const: Some((2, 2)),
-                required_mailbox_consts: vec![
-                    MailboxWordInvariant::exact(1, 16, 5),
-                    MailboxWordInvariant::in_range(1, 24, 1, 2),
-                ],
-                bound_request_arg_indices: vec![1],
-            },
-            consumes_permit: None,
-            exported_permits: vec![PermitKind::CapabilityGrant],
-            consumed_permits: Vec::new(),
-            required_authority: "cap_arena_authority",
-        }),
-    ))?;
+    let cap_import_id = pcc_map!(role_policy.bind_program(&child_progs[1], build_child_role_binding(ChildRoleBindingSpec {
+        contract_name: "os.cap_arena.check_op2_permit_producer", region: &cap_spec, io_bytes: 64, arg3: ParamContractKind::Scalar,
+        produces_permit: PermitProductionSpec::ReturnValue {
+            authority_id: "cap_arena_authority".to_string(), permit_kind: PermitKind::CapabilityGrant,
+            success_pred: SuccessPredicate::ReturnEqZero, required_op_const: Some((2, 2)),
+            required_mailbox_consts: vec![MailboxWordInvariant::exact(1, 16, 5), MailboxWordInvariant::in_range(1, 24, 1, 2)],
+            bound_request_arg_indices: vec![1],
+        },
+        consumes_permit: None, exported_permits: vec![PermitKind::CapabilityGrant],
+        consumed_permits: Vec::new(), required_authority: "cap_arena_authority",
+    })))?;
     let gpu_import_id = pcc_map!(role_policy.bind_program(&child_progs[2], plain_child_binding("os.gpu.compositor.auth", &gpu_spec, 64)))?;
-    let cand_nvme_import_id = pcc_map!(role_policy.bind_program(
-        &child_progs[3],
-        build_child_role_binding(ChildRoleBindingSpec {
-            contract_name: "os.nvme.queue.permit_consumer_arg3",
-            region: &nvme_spec,
-            io_bytes: 128,
-            arg3: ParamContractKind::AffinePermit { kind: PermitKind::CapabilityGrant },
-            produces_permit: PermitProductionSpec::None,
-            consumes_permit: Some(PermitConsumptionSpec {
-                permit_arg_idx: 3,
-                required_kind: PermitKind::CapabilityGrant,
-                required_authority_id: "cap_arena_authority".to_string(),
-                required_authority_import_id: Some(cap_import_id),
-                bound_request_arg_indices: vec![1],
-            }),
-            exported_permits: Vec::new(),
-            consumed_permits: vec![PermitKind::CapabilityGrant],
-            required_authority: "cap_arena_authority",
+    let cand_nvme_import_id = pcc_map!(role_policy.bind_program(&child_progs[3], build_child_role_binding(ChildRoleBindingSpec {
+        contract_name: "os.nvme.queue.permit_consumer_arg3", region: &nvme_spec, io_bytes: 128,
+        arg3: ParamContractKind::AffinePermit { kind: PermitKind::CapabilityGrant },
+        produces_permit: PermitProductionSpec::None,
+        consumes_permit: Some(PermitConsumptionSpec {
+            permit_arg_idx: 3, required_kind: PermitKind::CapabilityGrant,
+            required_authority_id: "cap_arena_authority".to_string(),
+            required_authority_import_id: Some(cap_import_id), bound_request_arg_indices: vec![1],
         }),
-    ))?;
+        exported_permits: Vec::new(), consumed_permits: vec![PermitKind::CapabilityGrant], required_authority: "cap_arena_authority",
+    })))?;
 
     let child_import_ids = vec![boot_import_id, cap_import_id, gpu_import_id, cand_nvme_import_id];
-    let mut catalog = ExactImportCatalog::new();
-    let mut import_to_impl_id: BTreeMap<SwImportId, String> = BTreeMap::new();
+    let (mut catalog, mut import_to_impl_id) = (ExactImportCatalog::new(), BTreeMap::new());
     for (idx, (spec, &derived_id)) in R5_COMPOSED_CHILDREN.iter().zip(&child_import_ids).enumerate() {
         let prog = &child_progs[idx];
-        if (!is_parametric || idx < 3) && derived_id.to_hex() != spec.sw_import_id_hex {
-            return Err(pcc_err("E_OS_INVALID_IMPORT_SELECTOR", format!("derived SwImportId `{}` for pinned child `{}` disagrees with compiled profile `{}`", derived_id.to_hex(), spec.fn_name, spec.sw_import_id_hex)));
-        }
+        ensure_pcc!((is_parametric && idx >= 3) || derived_id.to_hex() == spec.sw_import_id_hex, "E_OS_INVALID_IMPORT_SELECTOR", "derived SwImportId `{}` for pinned child `{}` disagrees with compiled profile `{}`", derived_id.to_hex(), spec.fn_name, spec.sw_import_id_hex);
         let p_b3 = pcc_map!(compute_portable_store_world_prog_blake3(prog))?;
-        let binding = role_policy
-            .binding_for_portable_prog(&p_b3)
+        let binding = role_policy.binding_for_portable_prog(&p_b3)
             .ok_or_else(|| pcc_err("E_OS_INVALID_ROLE_RULE", format!("missing SwImportRoleBinding for `{}`", prog.fn_name())))?;
         let (recheck_id, contract, effects) = derive_sw_import_id_with_role_binding(prog, binding)?;
-        if recheck_id != derived_id {
-            return Err(pcc_err("E_OS_INVALID_IMPORT_SELECTOR", format!("SwImportId re-derivation mismatch for `{}`", prog.fn_name())));
-        }
+        ensure_pcc!(recheck_id == derived_id, "E_OS_INVALID_IMPORT_SELECTOR", "SwImportId re-derivation mismatch for `{}`", prog.fn_name());
         let reg_id = catalog.register(prog.fn_name(), prog, contract, effects)
             .map_err(|e| PccElfError::new(e.code(), e.message().to_string()))?;
-        if reg_id != derived_id {
-            return Err(pcc_err("E_OS_INVALID_IMPORT_SELECTOR", format!("ExactImportCatalog registration mismatch for `{}`", prog.fn_name())));
-        }
+        ensure_pcc!(reg_id == derived_id, "E_OS_INVALID_IMPORT_SELECTOR", "ExactImportCatalog registration mismatch for `{}`", prog.fn_name());
         import_to_impl_id.insert(derived_id, spec.impl_id.to_string());
     }
 
     let root_src_effective = if is_parametric {
         let root_template_src = read_text(root_ssa_path, "composed root SSA template")?;
         let root_template_b3 = blake3::hash(root_template_src.as_bytes()).to_hex().to_string();
-        if root_template_b3 != PINNED_R5_COMPOSED_ROOT_TEMPLATE_BLAKE3 {
-            return Err(pcc_err(E_PROFILE_ROOT_TEMPLATE_MISMATCH, format!("composed root SSA template `{}` BLAKE3 `{root_template_b3}` disagrees with pinned Step 2/3 template `{PINNED_R5_COMPOSED_ROOT_TEMPLATE_BLAKE3}`", root_ssa_path.display())));
-        }
-        let default_hex = R5_COMPOSED_CHILDREN[3].sw_import_id_hex;
-        let cand_hex = cand_nvme_import_id.to_hex();
-        let compact = format!("call_sw @os_nvme_queue_v2_exec#{default_hex}(");
-        let spaced = format!("call_sw @os_nvme_queue_v2_exec#{default_hex} (");
+        ensure_pcc!(root_template_b3 == PINNED_R5_COMPOSED_ROOT_TEMPLATE_BLAKE3, E_PROFILE_ROOT_TEMPLATE_MISMATCH, "composed root SSA template `{}` BLAKE3 `{root_template_b3}` disagrees with pinned Step 2/3 template `{PINNED_R5_COMPOSED_ROOT_TEMPLATE_BLAKE3}`", root_ssa_path.display());
+        let (default_hex, cand_hex) = (R5_COMPOSED_CHILDREN[3].sw_import_id_hex, cand_nvme_import_id.to_hex());
+        let (compact, spaced) = (format!("call_sw @os_nvme_queue_v2_exec#{default_hex}("), format!("call_sw @os_nvme_queue_v2_exec#{default_hex} ("));
         if root_template_src.matches(&compact).count() == 1 {
             root_template_src.replacen(&compact, &format!("call_sw @os_nvme_queue_v2_exec#{cand_hex}("), 1)
         } else if root_template_src.matches(&spaced).count() == 1 {
             root_template_src.replacen(&spaced, &format!("call_sw @os_nvme_queue_v2_exec#{cand_hex} ("), 1)
         } else {
-            return Err(pcc_err("E_OS_INVALID_IMPORT_SELECTOR", format!("composed root SSA template `{}` must contain exactly one Child 3 call_sw site `{compact}`", root_ssa_path.display())));
+            bail_pcc!("E_OS_INVALID_IMPORT_SELECTOR", "composed root SSA template `{}` must contain exactly one Child 3 call_sw site `{compact}`", root_ssa_path.display());
         }
     } else {
         read_text(root_ssa_path, "composed root SSA")?
@@ -2050,8 +1319,7 @@ fn load_and_check_r5_composed_ssa_and_roles_unified(
         node_name: "os_step_root_nvme_auth_exec".to_string(),
         role: NodeRole::Root {
             entry_event_dispatch: EventDispatchSpec { event_arg_idx: 2, required_event_ids: vec![0, 1, 2, 3] },
-            allowed_imports: all_imports.clone(),
-            required_services: all_imports,
+            allowed_imports: all_imports.clone(), required_services: all_imports,
         },
         param_roles: vec![
             ParamRole::WorldArena {
@@ -2063,171 +1331,108 @@ fn load_and_check_r5_composed_ssa_and_roles_unified(
                     ArenaSubregion { start_offset: 8192, len_bytes: 4096, kind: ArenaSubregionKind::Protected(nvme_spec) },
                 ],
             },
-            ParamRole::ScratchBuffer { len_bytes: 128, writable: true },
-            scalar_param(),
-            scalar_param(),
+            ParamRole::ScratchBuffer { len_bytes: 128, writable: true }, scalar_param(), scalar_param(),
         ],
         allow_pure_builtins: false,
     };
-    let checked_root = check_os_node(&root_prog, &root_rule, &catalog).map_err(|e| {
-        pcc_err(e.code(), format!("parametric composed root `{}` failed os_roles::check_os_node: {}", root_prog.fn_name(), e.message()))
-    })?;
-    if checked_root.role_kind() != CheckedNodeRoleKind::Root
-        || checked_root.consumed_permits().len() != 1
-        || checked_root.consumed_permits()[0].kind() != &PermitKind::CapabilityGrant
-    {
-        return Err(pcc_err("E_OS_MISSING_REQUIRED_SINK", "parametric composed root did not establish required Root role with 1 CapabilityGrant permit sink"));
-    }
+    let checked_root = check_os_node(&root_prog, &root_rule, &catalog)
+        .map_err(|e| pcc_err(e.code(), format!("parametric composed root `{}` failed os_roles::check_os_node: {}", root_prog.fn_name(), e.message())))?;
+    ensure_pcc!(
+        checked_root.role_kind() == CheckedNodeRoleKind::Root && checked_root.consumed_permits().len() == 1
+            && checked_root.consumed_permits()[0].kind() == &PermitKind::CapabilityGrant,
+        "E_OS_MISSING_REQUIRED_SINK", "parametric composed root did not establish required Root role with 1 CapabilityGrant permit sink"
+    );
 
     let parsed_root_sites = pcc_map!(ParsedCallSwSite::extract_from_store_world_ast_v2(&root_prog, &catalog, &import_to_impl_id, &BTreeMap::new()))?;
-    if parsed_root_sites.len() != 14 {
-        return Err(pcc_err("E_GRAPH_THREE_WAY_SITE_MISMATCH", format!("parametric composed root expected exactly 14 v2 call_sw sites, got {}", parsed_root_sites.len())));
-    }
+    ensure_pcc!(parsed_root_sites.len() == 14, "E_GRAPH_THREE_WAY_SITE_MISMATCH", "parametric composed root expected exactly 14 v2 call_sw sites, got {}", parsed_root_sites.len());
 
-    Ok(ComposedRoleAndAstBundle {
-        catalog, child_progs, child_import_ids, cand_nvme_stack_bytes,
-        root_peak_stack_bytes, root_prog, parsed_root_sites,
-    })
+    Ok(ComposedRoleAndAstBundle { catalog, child_progs, child_import_ids, cand_nvme_stack_bytes, root_peak_stack_bytes, root_prog, parsed_root_sites })
 }
 
 fn build_consumer_composed_nvme_bridge_spec(
-    root_linked_vaddr: u64,
-    root_linked_len: u64,
-    root_caller_len: u64,
-    child_vaddr_lens: &[(u64, u64)],
+    root_linked_vaddr: u64, root_linked_len: u64, root_caller_len: u64, child_vaddr_lens: &[(u64, u64)],
 ) -> ComposedNvmeBridgeSpec {
-    let admitted_nonroot_ranges: Vec<BridgeVaddrRange> =
-        child_vaddr_lens.iter().map(|&(va, len)| BridgeVaddrRange::new(va, len)).collect();
+    let admitted_nonroot_ranges: Vec<BridgeVaddrRange> = child_vaddr_lens.iter().map(|&(va, len)| BridgeVaddrRange::new(va, len)).collect();
     let mut proven_body_ranges = Vec::with_capacity(1 + child_vaddr_lens.len());
     proven_body_ranges.push(BridgeVaddrRange::new(root_linked_vaddr, root_caller_len));
     proven_body_ranges.extend(admitted_nonroot_ranges.iter().copied());
     ComposedNvmeBridgeSpec {
         bridge_rx_range: BridgeVaddrRange::new(R5_COMPOSED_BOOT_ENTRY, R5_COMPOSED_BRIDGE_LEN),
-        os_step_vaddr: root_linked_vaddr,
-        root_rx_range: BridgeVaddrRange::new(root_linked_vaddr, root_linked_len),
-        admitted_nonroot_ranges,
-        proven_body_ranges,
-        allow_int3_trap_padding: true,
-        pml4_vaddr: R5_COMPOSED_PML4_VADDR,
+        os_step_vaddr: root_linked_vaddr, root_rx_range: BridgeVaddrRange::new(root_linked_vaddr, root_linked_len),
+        admitted_nonroot_ranges, proven_body_ranges, allow_int3_trap_padding: true, pml4_vaddr: R5_COMPOSED_PML4_VADDR,
         page_tables_range: BridgeVaddrRange::new(R5_COMPOSED_PML4_VADDR, R5_COMPOSED_PAGE_TABLES_LEN),
         gdt_idt_range: BridgeVaddrRange::new(R5_COMPOSED_GDT_IDT_VADDR, R5_COMPOSED_GDT_IDT_LEN),
         mmio_pt_pool_range: BridgeVaddrRange::new(R5_COMPOSED_MMIO_PT_POOL_VADDR, R5_COMPOSED_MMIO_PT_POOL_LEN),
         stack_guard_range: BridgeVaddrRange::new(R5_COMPOSED_GUARD_VADDR, PAGE_SIZE),
         stack_range: BridgeVaddrRange::new(R5_COMPOSED_STACK_VADDR, R5_COMPOSED_STACK_LEN),
-        os_world_vaddr: R5_COMPOSED_OS_WORLD_VADDR,
-        io_buf_vaddr: R5_COMPOSED_IO_BUF_VADDR,
-        io_buf_len: R5_COMPOSED_IO_BUF_LEN,
+        os_world_vaddr: R5_COMPOSED_OS_WORLD_VADDR, io_buf_vaddr: R5_COMPOSED_IO_BUF_VADDR, io_buf_len: R5_COMPOSED_IO_BUF_LEN,
         bridge_state_range: BridgeVaddrRange::new(R5_COMPOSED_BRIDGE_STATE_VADDR, R5_COMPOSED_BRIDGE_STATE_LEN),
         runtime_dma_ranges: vec![BridgeVaddrRange::new(R5_COMPOSED_DMA_BUF_VADDR, R5_COMPOSED_DMA_BUF_LEN)],
-        nvme_iosq_vaddr: R5_COMPOSED_NVME_IOSQ_VADDR,
-        nvme_iocq_vaddr: R5_COMPOSED_NVME_IOCQ_VADDR,
+        nvme_iosq_vaddr: R5_COMPOSED_NVME_IOSQ_VADDR, nvme_iocq_vaddr: R5_COMPOSED_NVME_IOCQ_VADDR,
         nvme_admin_queues_range: BridgeVaddrRange::new(R5_COMPOSED_NVME_ADMIN_QUEUES_VADDR, R5_COMPOSED_NVME_ADMIN_QUEUES_LEN),
         runtime_loop_entry_vaddr: R5_COMPOSED_RUNTIME_LOOP_ENTRY_VADDR,
-        state_off_nvme_bar0: R5_COMPOSED_STATE_OFF_NVME_BAR0,
-        state_off_nvme_db_stride: R5_COMPOSED_STATE_OFF_NVME_DB_STRIDE,
+        state_off_nvme_bar0: R5_COMPOSED_STATE_OFF_NVME_BAR0, state_off_nvme_db_stride: R5_COMPOSED_STATE_OFF_NVME_DB_STRIDE,
     }
 }
 
-fn summarize_composed_bridge(
-    receipt: &ComposedNvmeBridgeReceipt,
-) -> (ReleaseProfileComposedBridgeSummary, Vec<ReleaseProfileHardwareAssumption>) {
+fn summarize_composed_bridge(receipt: &ComposedNvmeBridgeReceipt) -> (ReleaseProfileComposedBridgeSummary, Vec<ReleaseProfileHardwareAssumption>) {
     let summary = ReleaseProfileComposedBridgeSummary {
-        receipt_blake3: bytes_to_hex(&receipt.receipt_blake3()),
-        elf_e_entry: receipt.elf_e_entry(),
-        derived_mode64_entry_vaddr: receipt.derived_mode64_entry_vaddr(),
-        derived_cr3_pml4_vaddr: receipt.derived_cr3_pml4_vaddr(),
-        derived_idt_vector_count: receipt.derived_idt_vector_count(),
-        boot_mmio_mapper_audited: receipt.boot_mmio_mapper_audited(),
+        receipt_blake3: bytes_to_hex(&receipt.receipt_blake3()), elf_e_entry: receipt.elf_e_entry(),
+        derived_mode64_entry_vaddr: receipt.derived_mode64_entry_vaddr(), derived_cr3_pml4_vaddr: receipt.derived_cr3_pml4_vaddr(),
+        derived_idt_vector_count: receipt.derived_idt_vector_count(), boot_mmio_mapper_audited: receipt.boot_mmio_mapper_audited(),
         boot_region_unreachable_from_runtime: receipt.boot_region_unreachable_from_runtime(),
-        runtime_loop_entry_vaddr: receipt.runtime_loop_entry_vaddr(),
-        os_step_vaddr: receipt.os_step_vaddr(),
-        decoded_bridge_insns: receipt.decoded_bridge_insns(),
-        boot_insns: receipt.boot_insns(),
-        runtime_insns: receipt.runtime_insns(),
-        idt_handler_insns: receipt.idt_handler_insns(),
-        verified_helper_count: receipt.verified_helper_count(),
-        verified_submit_tx_count: receipt.verified_submit_tx_count(),
-        verified_poll_tx_count: receipt.verified_poll_tx_count(),
-        bridge_to_root_edges: receipt.bridge_to_root_edges(),
+        runtime_loop_entry_vaddr: receipt.runtime_loop_entry_vaddr(), os_step_vaddr: receipt.os_step_vaddr(),
+        decoded_bridge_insns: receipt.decoded_bridge_insns(), boot_insns: receipt.boot_insns(),
+        runtime_insns: receipt.runtime_insns(), idt_handler_insns: receipt.idt_handler_insns(),
+        verified_helper_count: receipt.verified_helper_count(), verified_submit_tx_count: receipt.verified_submit_tx_count(),
+        verified_poll_tx_count: receipt.verified_poll_tx_count(), bridge_to_root_edges: receipt.bridge_to_root_edges(),
         bridge_to_nonroot_subsystem_edges: receipt.bridge_to_nonroot_subsystem_edges(),
-        total_exec_mapped_bytes: receipt.total_exec_mapped_bytes(),
-        proven_body_bytes: receipt.proven_body_bytes(),
+        total_exec_mapped_bytes: receipt.total_exec_mapped_bytes(), proven_body_bytes: receipt.proven_body_bytes(),
         unverified_rx_bytes: receipt.unverified_rx_bytes(),
     };
-    let assumptions = receipt
-        .hardware_assumptions()
-        .iter()
-        .map(|a| ReleaseProfileHardwareAssumption {
-            id: a.id.clone(),
-            category: a.category.clone(),
-            statement: a.statement.clone(),
-        })
-        .collect();
+    let assumptions = receipt.hardware_assumptions().iter().map(|a| ReleaseProfileHardwareAssumption {
+        id: a.id.clone(), category: a.category.clone(), statement: a.statement.clone(),
+    }).collect();
     (summary, assumptions)
 }
 
-fn summarize_ratchet_verdict(
-    verdict: &RatchetVerdict,
-    predecessor: &PredecessorBaseline,
-) -> ReleaseProfileRatchetSummary {
+fn summarize_ratchet_verdict(verdict: &RatchetVerdict, predecessor: &PredecessorBaseline) -> ReleaseProfileRatchetSummary {
     ReleaseProfileRatchetSummary {
-        verdict_blake3: bytes_to_hex(&verdict.verdict_blake3()),
-        profile_id: verdict.profile_id().to_string(),
+        verdict_blake3: bytes_to_hex(&verdict.verdict_blake3()), profile_id: verdict.profile_id().to_string(),
         predecessor_baseline_blake3: bytes_to_hex(&verdict.predecessor_baseline_blake3()),
         predecessor_image_blake3: bytes_to_hex(&predecessor.predecessor_image_blake3),
         predecessor_unverified_rx_bytes: verdict.predecessor_unverified_rx_bytes(),
-        candidate_unverified_rx_bytes: verdict.unverified_rx_bytes(),
-        frozen_ceiling: verdict.frozen_ceiling(),
-        delta_vs_predecessor: verdict.delta_vs_predecessor(),
-        strict_reduction_satisfied: verdict.strict_reduction_satisfied(),
+        candidate_unverified_rx_bytes: verdict.unverified_rx_bytes(), frozen_ceiling: verdict.frozen_ceiling(),
+        delta_vs_predecessor: verdict.delta_vs_predecessor(), strict_reduction_satisfied: verdict.strict_reduction_satisfied(),
         bridge_to_nonroot_subsystem_edges: verdict.bridge_to_nonroot_subsystem_edges(),
     }
 }
 
 fn summarize_certified_root_graph(graph: &CertifiedRootGraph) -> ReleaseProfileRootGraphSummary {
     ReleaseProfileRootGraphSummary {
-        graph_blake3: bytes_to_hex(&graph.graph_blake3()),
-        linkset_blake3: graph.linkset_blake3().to_string(),
-        policy_blake3: graph.policy_blake3().to_string(),
-        root_impl_id: graph.root_impl_id().to_string(),
-        root_entry_vaddr: graph.root_entry_vaddr(),
-        node_count: graph.node_count(),
-        edge_count: graph.edge_count(),
-        verified_three_way_sites: graph.verified_three_way_sites(),
-        required_services_verified: graph.required_services_verified(),
-        proven_body_union_bytes: graph.proven_body_union_bytes(),
-        root_padding_bytes: graph.root_padding_bytes(),
-        root_peak_stack_bytes: graph.root_peak_stack_bytes(),
-        admitted: graph.admit_receipt().admitted,
+        graph_blake3: bytes_to_hex(&graph.graph_blake3()), linkset_blake3: graph.linkset_blake3().to_string(),
+        policy_blake3: graph.policy_blake3().to_string(), root_impl_id: graph.root_impl_id().to_string(),
+        root_entry_vaddr: graph.root_entry_vaddr(), node_count: graph.node_count(), edge_count: graph.edge_count(),
+        verified_three_way_sites: graph.verified_three_way_sites(), required_services_verified: graph.required_services_verified(),
+        proven_body_union_bytes: graph.proven_body_union_bytes(), root_padding_bytes: graph.root_padding_bytes(),
+        root_peak_stack_bytes: graph.root_peak_stack_bytes(), admitted: graph.admit_receipt().admitted,
     }
 }
 
 #[cfg(test)]
-pub(crate) struct ComposedRatchetTestOverride {
-    pub(crate) predecessor: PredecessorBaseline,
-    pub(crate) policy: RatchetPolicy,
-}
-
+pub(crate) struct ComposedRatchetTestOverride { pub(crate) predecessor: PredecessorBaseline, pub(crate) policy: RatchetPolicy }
 #[cfg(not(test))]
-struct ComposedRatchetTestOverride {
-    predecessor: PredecessorBaseline,
-    policy: RatchetPolicy,
-}
+struct ComposedRatchetTestOverride { predecessor: PredecessorBaseline, policy: RatchetPolicy }
 
 #[cfg(test)]
 pub(crate) fn run_verify_composed_nvme_profile_with_ratchet_override(
-    args: &VerifyReleaseProfileArgs,
-    spec: &CompiledReleaseProfile,
-    override_ratchet: ComposedRatchetTestOverride,
+    args: &VerifyReleaseProfileArgs, spec: &CompiledReleaseProfile, override_ratchet: ComposedRatchetTestOverride,
 ) -> Result<ReleaseProfileReport, PccElfError> {
     run_verify_composed_nvme_profile_unified(args, spec, Some(override_ratchet), None, false)
 }
-
 #[cfg(test)]
 pub(crate) fn run_verify_composed_nvme_profile_with_approval_path_for_test(
-    args: &VerifyReleaseProfileArgs,
-    spec: &CompiledReleaseProfile,
-    approval_path: &Path,
+    args: &VerifyReleaseProfileArgs, spec: &CompiledReleaseProfile, approval_path: &Path,
 ) -> Result<ReleaseProfileReport, PccElfError> {
     run_verify_composed_nvme_profile_unified(args, spec, None, Some(approval_path), false)
 }
@@ -2236,121 +1441,67 @@ fn resolve_step2_dossier_approval_path(proof_dir: &Path, root_ssa_file: &Path) -
     for anchor in [proof_dir, root_ssa_file] {
         for ancestor in anchor.ancestors().filter(|a| !a.as_os_str().is_empty()) {
             let cand = ancestor.join(STEP2_COMPOSED_AUTH_NVME_APPROVAL_REL_PATH);
-            if cand.is_file() {
-                return cand;
-            }
+            if cand.is_file() { return cand; }
         }
     }
     PathBuf::from(STEP2_COMPOSED_AUTH_NVME_APPROVAL_REL_PATH)
 }
 
 fn mint_and_revalidate_v2_receipt(
-    ev: &crate::release::check::ReleaseEvidence,
-    policy: &ReleasePolicy,
-    expected_closure: ApprovedSourceClosure,
-    label: &str,
+    ev: &crate::release::check::ReleaseEvidence, policy: &ReleasePolicy, expected_closure: ApprovedSourceClosure, label: &str,
 ) -> Result<ReleaseReceipt, PccElfError> {
     let v2_rec = ReleaseReceipt::from_evidence(ev);
-    let rec_json = serde_json::to_string(&v2_rec)
-        .map_err(|e| pcc_err("E_RELEASE_RECEIPT_INVALID", format!("failed serializing {label} v2 ReleaseReceipt: {e}")))?;
-    let untrusted: UntrustedReceipt = serde_json::from_str(&rec_json)
-        .map_err(|e| pcc_err("E_RELEASE_RECEIPT_INVALID", format!("failed parsing {label} v2 ReleaseReceipt: {e}")))?;
+    let rec_json = serde_json::to_string(&v2_rec).map_err(|e| pcc_err("E_RELEASE_RECEIPT_INVALID", format!("failed serializing {label} v2 ReleaseReceipt: {e}")))?;
+    let untrusted: UntrustedReceipt = serde_json::from_str(&rec_json).map_err(|e| pcc_err("E_RELEASE_RECEIPT_INVALID", format!("failed parsing {label} v2 ReleaseReceipt: {e}")))?;
     let reval = untrusted.revalidate_against(policy, *ev.artifact_blake3(), *ev.claim_id())?;
-    if reval.subject_kind() != ev.subject().kind_tag()
-        || reval.source_closure_blake3() != expected_closure.pinned_source_closure_blake3()
-    {
-        return Err(pcc_err("E_RELEASE_RECEIPT_INVALID", format!("{label} v2 ReleaseReceipt subject/closure mismatch after revalidation")));
-    }
+    ensure_pcc!(reval.subject_kind() == ev.subject().kind_tag() && reval.source_closure_blake3() == expected_closure.pinned_source_closure_blake3(), "E_RELEASE_RECEIPT_INVALID", "{label} v2 ReleaseReceipt subject/closure mismatch after revalidation");
     Ok(v2_rec)
 }
 
-const COMPOSED_ROOT_INTER_GAPS: [(usize, usize); 4] = [
-    (2_966, 2_976), (3_545, 3_552), (6_279, 6_288), (10_360, 10_368),
-];
+const COMPOSED_ROOT_INTER_GAPS: [(usize, usize); 4] = [(2_966, 2_976), (3_545, 3_552), (6_279, 6_288), (10_360, 10_368)];
 
-fn verify_all_0xcc(
-    slice: &[u8],
-    base_offset: usize,
-    err_code: &'static str,
-    kind: &str,
-) -> Result<(), PccElfError> {
+fn verify_all_0xcc(slice: &[u8], base_offset: usize, err_code: &'static str, kind: &str) -> Result<(), PccElfError> {
     for (rel, &byte) in slice.iter().enumerate() {
-        if byte != 0xCC {
-            return Err(pcc_err(err_code, format!("non-0xCC {kind} byte 0x{byte:02x} at root offset +{}", base_offset + rel)));
-        }
+        ensure_pcc!(byte == 0xCC, err_code, "non-0xCC {kind} byte 0x{byte:02x} at root offset +{}", base_offset + rel);
     }
     Ok(())
 }
 
 fn summarize_composed_child(
-    idx: usize,
-    role_bundle: &ComposedRoleAndAstBundle,
-    rx: RxRange,
-    stack_bytes: usize,
-    receipt_blake3: Option<String>,
+    idx: usize, role_bundle: &ComposedRoleAndAstBundle, rx: RxRange, stack_bytes: usize, receipt_blake3: Option<String>,
 ) -> ReleaseProfileChildEntrySummary {
     let c = &R5_COMPOSED_CHILDREN[idx];
     ReleaseProfileChildEntrySummary {
-        impl_id: c.impl_id.to_string(),
-        fn_name: role_bundle.child_progs[idx].fn_name().to_string(),
-        sw_import_id: role_bundle.child_import_ids[idx].to_hex(),
-        entry_vaddr: rx.vaddr(),
-        offset_in_root: c.offset_in_root,
-        len: rx.len(),
-        raw_text_blake3: bytes_to_hex(&rx.range_blake3()),
+        impl_id: c.impl_id.to_string(), fn_name: role_bundle.child_progs[idx].fn_name().to_string(),
+        sw_import_id: role_bundle.child_import_ids[idx].to_hex(), entry_vaddr: rx.vaddr(),
+        offset_in_root: c.offset_in_root, len: rx.len(), raw_text_blake3: bytes_to_hex(&rx.range_blake3()),
         canonical_ssa_blake3: role_bundle.child_progs[idx].ssa_blake3().to_string(),
-        static_stack_bound_bytes: stack_bytes,
-        live_replayed: receipt_blake3.is_some(),
+        static_stack_bound_bytes: stack_bytes, live_replayed: receipt_blake3.is_some(),
         release_receipt_blake3: receipt_blake3,
     }
 }
 
 struct ComposedLinkNodeSpec<'a> {
-    impl_id: &'a str,
-    att: &'a NodeReceiptAttestation,
-    max_stack_bytes: u64,
-    live_stack_bytes: u64,
-    clobbers: Vec<String>,
-    rx_bytes: u64,
-    arena_bytes: u64,
-    rank: u64,
-    callee_assumptions: Vec<CallSiteAssumption>,
+    impl_id: &'a str, att: &'a NodeReceiptAttestation, max_stack_bytes: u64, live_stack_bytes: u64,
+    clobbers: Vec<String>, rx_bytes: u64, arena_bytes: u64, rank: u64, callee_assumptions: Vec<CallSiteAssumption>,
 }
 
 fn build_composed_link_node(spec: ComposedLinkNodeSpec<'_>) -> LinkNode {
     LinkNode {
-        impl_id: spec.impl_id.to_string(),
-        spec_id: None,
-        contract_id: spec.att.contract_id().to_string(),
-        abi_id: spec.att.abi_id().to_string(),
-        artifact_blake3: Some(spec.att.artifact_blake3().to_string()),
-        receipt_blake3: Some(spec.att.receipt_blake3().to_string()),
-        target_fabric: TargetFabric::X86_64,
-        tier: VerifyTier::T1NativeBytes,
-        isa_required: Vec::new(),
-        checker_id: PCC_CHECKER_ID_LEAN435_V1.to_string(),
-        max_stack_bytes: spec.max_stack_bytes,
-        live_stack_bytes: spec.live_stack_bytes,
-        clobbers: spec.clobbers,
-        step_grade: None,
-        caps: Vec::new(),
-        oom_success_region: OomSuccessRegion::Scalar(0),
-        repr_id: None,
-        repr_descriptor: None,
-        rx_pages: Vec::new(),
-        rx_bytes: spec.rx_bytes,
-        arena_bytes: spec.arena_bytes,
-        rank: spec.rank,
-        callee_assumptions: spec.callee_assumptions,
+        impl_id: spec.impl_id.to_string(), spec_id: None, contract_id: spec.att.contract_id().to_string(),
+        abi_id: spec.att.abi_id().to_string(), artifact_blake3: Some(spec.att.artifact_blake3().to_string()),
+        receipt_blake3: Some(spec.att.receipt_blake3().to_string()), target_fabric: TargetFabric::X86_64,
+        tier: VerifyTier::T1NativeBytes, isa_required: Vec::new(), checker_id: PCC_CHECKER_ID_LEAN435_V1.to_string(),
+        max_stack_bytes: spec.max_stack_bytes, live_stack_bytes: spec.live_stack_bytes, clobbers: spec.clobbers,
+        step_grade: None, caps: Vec::new(), oom_success_region: OomSuccessRegion::Scalar(0),
+        repr_id: None, repr_descriptor: None, rx_pages: Vec::new(), rx_bytes: spec.rx_bytes,
+        arena_bytes: spec.arena_bytes, rank: spec.rank, callee_assumptions: spec.callee_assumptions,
     }
 }
 
 fn run_verify_composed_nvme_profile_unified(
-    args: &VerifyReleaseProfileArgs,
-    spec: &CompiledReleaseProfile,
-    ratchet_override: Option<ComposedRatchetTestOverride>,
-    approval_path_override: Option<&Path>,
-    is_parametric: bool,
+    args: &VerifyReleaseProfileArgs, spec: &CompiledReleaseProfile,
+    ratchet_override: Option<ComposedRatchetTestOverride>, approval_path_override: Option<&Path>, is_parametric: bool,
 ) -> Result<ReleaseProfileReport, PccElfError> {
     let VerifyReleaseProfileArgs {
         profile, elf_path, require_live_replay, ssa_path, candidate_nvme_ssa_path,
@@ -2358,20 +1509,13 @@ fn run_verify_composed_nvme_profile_unified(
     } = args;
 
     let cand_nvme_ssa_file = if is_parametric {
-        if *profile != ReleaseProfile::R5HwAuthorizedNvmeSubmit {
-            return Err(pcc_err(E_PROFILE_BEHAVIORAL_ONLY_UNSUPPORTED, format!("parametric verifier only serves `r5-hw-authorized-nvme-submit`, got `{}`", profile.as_str())));
-        }
-        let Some(f) = candidate_nvme_ssa_path.as_deref() else {
-            return Err(pcc_err(E_PROFILE_MISSING_CANDIDATE_SSA, "profile `r5-hw-authorized-nvme-submit` requires `--candidate-nvme-ssa <PATH>`"));
-        };
-        Some(f)
+        ensure_pcc!(*profile == ReleaseProfile::R5HwAuthorizedNvmeSubmit, E_PROFILE_BEHAVIORAL_ONLY_UNSUPPORTED, "parametric verifier only serves `r5-hw-authorized-nvme-submit`, got `{}`", profile.as_str());
+        Some(candidate_nvme_ssa_path.as_deref().ok_or_else(|| pcc_err(E_PROFILE_MISSING_CANDIDATE_SSA, "profile `r5-hw-authorized-nvme-submit` requires `--candidate-nvme-ssa <PATH>`"))?)
     } else {
         None
     };
 
-    if spec.entries.len() != 1 {
-        return Err(pcc_err(crate::loader_image::E_PROFILE_EMPTY_SPEC, format!("profile `{}` requires exactly 1 root entry, got {}", profile.as_str(), spec.entries.len())));
-    }
+    ensure_pcc!(spec.entries.len() == 1, crate::loader_image::E_PROFILE_EMPTY_SPEC, "profile `{}` requires exactly 1 root entry, got {}", profile.as_str(), spec.entries.len());
     let root_entry = &spec.entries[0];
     let ProfileEntry {
         entry_symbol, entry_vaddr, expected_len, expected_spec_id: _, expected_contract_id: _,
@@ -2381,21 +1525,14 @@ fn run_verify_composed_nvme_profile_unified(
     } = root_entry;
 
     let fixed_root_pins = if is_parametric {
-        if *candidate_pin != CandidatePinPolicy::BehavioralContractOnly {
-            return Err(pcc_err(crate::loader_image::E_PROFILE_COMPOSED_WITNESS_MISMATCH, format!("profile `{}` root entry must use CandidatePinPolicy::BehavioralContractOnly", profile.as_str())));
-        }
+        ensure_pcc!(*candidate_pin == CandidatePinPolicy::BehavioralContractOnly, crate::loader_image::E_PROFILE_COMPOSED_WITNESS_MISMATCH, "profile `{}` root entry must use CandidatePinPolicy::BehavioralContractOnly", profile.as_str());
         None
     } else {
         Some(require_pinned_candidate(*profile, root_entry)?)
     };
-    if !*connected_proof_available {
-        let reason = missing_obligation_reason.as_deref().unwrap_or("connected composed NVMe proof obligation is missing");
-        return Err(pcc_err(E_PROFILE_MISSING_CONNECTED_OBLIGATION, format!("profile `{}` denied: {reason}", profile.as_str())));
-    }
+    ensure_pcc!(*connected_proof_available, E_PROFILE_MISSING_CONNECTED_OBLIGATION, "profile `{}` denied: {}", profile.as_str(), missing_obligation_reason.as_deref().unwrap_or("connected composed NVMe proof obligation is missing"));
 
-    // Read ELF ONCE into ONE immutable LoaderImage<StaticPvh> (single generation, zero TOCTOU).
     let img = load_static_pvh_image(elf_path, *generation)?;
-
     let (linked_len, trailing_0xcc_opt, boot_layout) = if is_parametric {
         let kernel_window_rx = pcc_map!(img.rx_range(*entry_vaddr, R5_COMPOSED_KERNEL_RX_WINDOW_BYTES))?;
         let cand_len = extract_parametric_child3_len_zero_hint(pcc_map!(img.rx_slice(&kernel_window_rx))?)?;
@@ -2403,52 +1540,36 @@ fn run_verify_composed_nvme_profile_unified(
         let dyn_linked_len = COMPOSED_NVME_PARAMETRIC_CHILD3_OFFSET as u64 + cand_len_u64;
         let trailing_pad = R5_COMPOSED_KERNEL_RX_WINDOW_BYTES.saturating_sub(dyn_linked_len);
         let mut dynamic_boot_layout = R5_COMPOSED_BOOT_LAYOUT;
-        dynamic_boot_layout.exec_intervals[5] = ExecInterval {
-            start_vaddr: R5_COMPOSED_NVME_QUEUE_V2_VADDR,
-            end_vaddr: R5_COMPOSED_NVME_QUEUE_V2_VADDR + cand_len_u64,
-        };
-        if !is_valid_static_pvh_boot_layout(&dynamic_boot_layout) {
-            return Err(pcc_err(E_LOADER_R5_BOOT_AUDIT, format!("dynamic StaticPvhBootLayout with Child 3 len {cand_len} B failed is_valid_static_pvh_boot_layout")));
-        }
+        dynamic_boot_layout.exec_intervals[5] = ExecInterval { start_vaddr: R5_COMPOSED_NVME_QUEUE_V2_VADDR, end_vaddr: R5_COMPOSED_NVME_QUEUE_V2_VADDR + cand_len_u64 };
+        ensure_pcc!(is_valid_static_pvh_boot_layout(&dynamic_boot_layout), E_LOADER_R5_BOOT_AUDIT, "dynamic StaticPvhBootLayout with Child 3 len {cand_len} B failed is_valid_static_pvh_boot_layout");
         (dyn_linked_len, Some(trailing_pad), dynamic_boot_layout)
     } else {
         (*expected_len, None, R5_COMPOSED_BOOT_LAYOUT)
     };
 
-    // Witness 1: Verus static PVH boot & initial embedded 4-level page-table audit.
     let boot_audit = pcc_map!(img.audit_static_pvh_boot_bound(&boot_layout))?;
     let boot_summary = verify_and_summarize_boot_audit(boot_audit.facts(), spec, *profile, "Verus static PVH boot")?;
 
     let root_linked_rx = pcc_map!(img.rx_range(*entry_vaddr, linked_len))?;
     if let Some((_, expected_root_art)) = fixed_root_pins {
-        if root_linked_rx.range_blake3() != expected_root_art {
-            return Err(pcc_err(
-                E_LOADER_RANGE_BLAKE3_MISMATCH,
-                format!(
-                    "profile `{}` root `{entry_symbol}` [0x{:x}..+0x{:x}) BLAKE3 `{}` disagrees with compiled profile `{}`",
-                    profile.as_str(), root_linked_rx.vaddr(), root_linked_rx.len(),
-                    bytes_to_hex(&root_linked_rx.range_blake3()), bytes_to_hex(&expected_root_art)
-                ),
-            ));
-        }
+        ensure_pcc!(
+            root_linked_rx.range_blake3() == expected_root_art, E_LOADER_RANGE_BLAKE3_MISMATCH,
+            "profile `{}` root `{entry_symbol}` [0x{:x}..+0x{:x}) BLAKE3 `{}` disagrees with compiled profile `{}`",
+            profile.as_str(), root_linked_rx.vaddr(), root_linked_rx.len(),
+            bytes_to_hex(&root_linked_rx.range_blake3()), bytes_to_hex(&expected_root_art)
+        );
     }
     let root_caller_rx = pcc_map!(img.rx_range(*entry_vaddr, R5_COMPOSED_ROOT_CALLER_LEN))?;
 
-    let mut child_rx_ranges = Vec::with_capacity(4);
-    let mut child_vaddr_lens = Vec::with_capacity(4);
+    let (mut child_rx_ranges, mut child_vaddr_lens) = (Vec::with_capacity(4), Vec::with_capacity(4));
     let pinned_children = if is_parametric { &R5_COMPOSED_CHILDREN[..3] } else { &R5_COMPOSED_CHILDREN[..] };
     for child in pinned_children {
         let rx = pcc_map!(img.rx_range(child.vaddr, child.len))?;
-        if rx.range_blake3() != decode_const_hex_32(child.raw_text_blake3) {
-            return Err(pcc_err(
-                E_LOADER_RANGE_BLAKE3_MISMATCH,
-                format!(
-                    "profile `{}` child `{}` [0x{:x}..+0x{:x}) BLAKE3 `{}` disagrees with compiled profile `{}`",
-                    profile.as_str(), child.fn_name, rx.vaddr(), rx.len(),
-                    bytes_to_hex(&rx.range_blake3()), child.raw_text_blake3
-                ),
-            ));
-        }
+        ensure_pcc!(
+            rx.range_blake3() == decode_const_hex_32(child.raw_text_blake3), E_LOADER_RANGE_BLAKE3_MISMATCH,
+            "profile `{}` child `{}` [0x{:x}..+0x{:x}) BLAKE3 `{}` disagrees with compiled profile `{}`",
+            profile.as_str(), child.fn_name, rx.vaddr(), rx.len(), bytes_to_hex(&rx.range_blake3()), child.raw_text_blake3
+        );
         child_vaddr_lens.push((child.vaddr, child.len));
         child_rx_ranges.push(rx);
     }
@@ -2461,9 +1582,7 @@ fn run_verify_composed_nvme_profile_unified(
     let linked_slice = pcc_map!(img.rx_slice(&root_linked_rx))?;
     if !is_parametric {
         let pad_count = (linked_slice.len() as u64).saturating_sub(R5_COMPOSED_PROVEN_BODY_UNION_BYTES);
-        if pad_count != R5_COMPOSED_ROOT_PADDING_BYTES || linked_slice.len() != R5_COMPOSED_ROOT_LINKED_LEN as usize {
-            return Err(pcc_err(E_LOADER_RANGE_BLAKE3_MISMATCH, format!("root padding bytes ({pad_count}) disagrees with expected ({R5_COMPOSED_ROOT_PADDING_BYTES})")));
-        }
+        ensure_pcc!(pad_count == R5_COMPOSED_ROOT_PADDING_BYTES && linked_slice.len() == R5_COMPOSED_ROOT_LINKED_LEN as usize, E_LOADER_RANGE_BLAKE3_MISMATCH, "root padding bytes ({pad_count}) disagrees with expected ({R5_COMPOSED_ROOT_PADDING_BYTES})");
         for (start, end) in COMPOSED_ROOT_INTER_GAPS {
             verify_all_0xcc(&linked_slice[start..end], start, E_LOADER_RANGE_BLAKE3_MISMATCH, "inter-function gap")?;
         }
@@ -2474,24 +1593,17 @@ fn run_verify_composed_nvme_profile_unified(
     non_padding_ranges.extend(child_rx_ranges.iter().copied());
     let rx_coverage = pcc_map!(img.compute_rx_coverage(&non_padding_ranges))?;
 
-    // Witness 2: Hardened composed NVMe hardware-bridge audit on the SAME immutable `img`.
-    let bridge_spec = build_consumer_composed_nvme_bridge_spec(
-        *entry_vaddr, linked_len, R5_COMPOSED_ROOT_CALLER_LEN, &child_vaddr_lens,
-    );
+    let bridge_spec = build_consumer_composed_nvme_bridge_spec(*entry_vaddr, linked_len, R5_COMPOSED_ROOT_CALLER_LEN, &child_vaddr_lens);
     let bridge_receipt = pcc_map!(audit_composed_nvme_bridge_for_image(&img, &bridge_spec))?;
-    if bridge_receipt.image_blake3() != img.image_blake3()
-        || bridge_receipt.image_generation() != img.image_generation()
-        || bridge_receipt.proven_body_bytes() != rx_coverage.admitted_rx_union_bytes
-        || bridge_receipt.total_exec_mapped_bytes() != rx_coverage.total_exec_rx_bytes
-        || bridge_receipt.unverified_rx_bytes() != rx_coverage.unverified_rx_bytes
-    {
-        return Err(pcc_err(
-            crate::loader_image::E_PROFILE_COMPOSED_WITNESS_MISMATCH,
-            "ComposedNvmeBridgeReceipt accounting or generation disagrees with LoaderImage non-padding RX coverage",
-        ));
-    }
+    ensure_pcc!(
+        bridge_receipt.image_blake3() == img.image_blake3() && bridge_receipt.image_generation() == img.image_generation()
+            && bridge_receipt.proven_body_bytes() == rx_coverage.admitted_rx_union_bytes
+            && bridge_receipt.total_exec_mapped_bytes() == rx_coverage.total_exec_rx_bytes
+            && bridge_receipt.unverified_rx_bytes() == rx_coverage.unverified_rx_bytes,
+        crate::loader_image::E_PROFILE_COMPOSED_WITNESS_MISMATCH,
+        "ComposedNvmeBridgeReceipt accounting or generation disagrees with LoaderImage non-padding RX coverage"
+    );
 
-    // Witness 5: Dual-gate monotonic RX ratchet on the SAME generation.
     let (predecessor, ratchet_policy) = match ratchet_override {
         Some(ov) => (ov.predecessor, ov.policy),
         None => {
@@ -2501,109 +1613,65 @@ fn run_verify_composed_nvme_profile_unified(
                 (compiled_r5_hw_predecessor_baseline(), R5_HW_PREDECESSOR_BASELINE_BLAKE3)
             };
             let expected_pred_b3 = decode_const_hex_32(expected_pred_hex);
-            if pred.baseline_blake3 != expected_pred_b3 {
-                return Err(pcc_err(
-                    crate::bridge_audit::E_RATCHET_UNAUTHENTICATED_PREDECESSOR,
-                    format!("compiled predecessor baseline digest `{}` disagrees with pinned `{expected_pred_hex}`", bytes_to_hex(&pred.baseline_blake3)),
-                ));
-            }
+            ensure_pcc!(pred.baseline_blake3 == expected_pred_b3, crate::bridge_audit::E_RATCHET_UNAUTHENTICATED_PREDECESSOR, "compiled predecessor baseline digest `{}` disagrees with pinned `{expected_pred_hex}`", bytes_to_hex(&pred.baseline_blake3));
             (pred, RatchetPolicy {
-                profile_id: profile.as_str().to_string(),
-                frozen_ceiling: spec.max_unverified_rx_bytes,
-                require_strict_reduction: true,
-                expected_predecessor_baseline_blake3: expected_pred_b3,
+                profile_id: profile.as_str().to_string(), frozen_ceiling: spec.max_unverified_rx_bytes,
+                require_strict_reduction: true, expected_predecessor_baseline_blake3: expected_pred_b3,
             })
         }
     };
     let ratchet_verdict = pcc_map!(evaluate_composed_nvme_ratchets(&bridge_receipt, &predecessor, &ratchet_policy))?;
-    if ratchet_verdict.image_generation() != img.image_generation() {
-        return Err(pcc_err(
-            crate::loader_image::E_LOADER_IMAGE_MISMATCH,
-            format!("RatchetVerdict generation ({}) disagrees with LoaderImage generation ({})", ratchet_verdict.image_generation(), img.image_generation()),
-        ));
-    }
+    ensure_pcc!(ratchet_verdict.image_generation() == img.image_generation(), crate::loader_image::E_LOADER_IMAGE_MISMATCH, "RatchetVerdict generation ({}) disagrees with LoaderImage generation ({})", ratchet_verdict.image_generation(), img.image_generation());
 
     let root_ssa_file = ssa_path.clone().unwrap_or_else(|| PathBuf::from(DEFAULT_R5_COMPOSED_ROOT_SSA_PATH));
-    let approval_path = approval_path_override
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| resolve_step2_dossier_approval_path(proof_dir, &root_ssa_file));
+    let approval_path = approval_path_override.map(Path::to_path_buf).unwrap_or_else(|| resolve_step2_dossier_approval_path(proof_dir, &root_ssa_file));
     let dossier_approval = pcc_map!(VerifiedDossierApproval::verify_step2_composed_nvme_approval_path(&approval_path))?;
     let dossier_approval_blake3_hex = bytes_to_hex(&dossier_approval.approval_blake3());
     let role_bundle = load_and_check_r5_composed_ssa_and_roles_unified(&root_ssa_file, cand_nvme_ssa_file)?;
     if let Some((expected_root_ssa_blake3, _)) = fixed_root_pins {
         let expected_root_ssa_hex = bytes_to_hex(&expected_root_ssa_blake3);
-        if role_bundle.root_prog.ssa_blake3() != expected_root_ssa_hex {
-            return Err(pcc_err(
-                "E_PCC_SSA_HASH_MISMATCH",
-                format!("composed root SSA `{}` canonical_ssa_blake3 `{}` disagrees with compiled profile `{expected_root_ssa_hex}`", root_ssa_file.display(), role_bundle.root_prog.ssa_blake3()),
-            ));
-        }
+        ensure_pcc!(role_bundle.root_prog.ssa_blake3() == expected_root_ssa_hex, "E_PCC_SSA_HASH_MISMATCH", "composed root SSA `{}` canonical_ssa_blake3 `{}` disagrees with compiled profile `{expected_root_ssa_hex}`", root_ssa_file.display(), role_bundle.root_prog.ssa_blake3());
     }
 
-    let child_stacks: [usize; 4] = [
-        R5_COMPOSED_CHILDREN[0].static_stack_bytes,
-        R5_COMPOSED_CHILDREN[1].static_stack_bytes,
-        R5_COMPOSED_CHILDREN[2].static_stack_bytes,
-        role_bundle.cand_nvme_stack_bytes,
+    let child_stacks = [
+        R5_COMPOSED_CHILDREN[0].static_stack_bytes, R5_COMPOSED_CHILDREN[1].static_stack_bytes,
+        R5_COMPOSED_CHILDREN[2].static_stack_bytes, role_bundle.cand_nvme_stack_bytes,
     ];
     let (bridge_summary, hw_assumptions) = summarize_composed_bridge(&bridge_receipt);
-    let ratchet_summary = summarize_ratchet_verdict(&ratchet_verdict, &predecessor);
     let mut extras = ComposedReportExtras {
         trailing_0xcc_padding_bytes: trailing_0xcc_opt,
         dossier_blake3: Some(R5_COMPOSED_FROZEN_DOSSIER_BLAKE3.to_string()),
         dossier_approval_blake3: Some(dossier_approval_blake3_hex.clone()),
-        release_receipt: None,
-        certified_root_graph: None,
-        composed_bridge_audit: Some(bridge_summary),
-        ratchet_verdict: Some(ratchet_summary),
-        child_entries: None,
-        hardware_assumptions: Some(hw_assumptions),
+        release_receipt: None, certified_root_graph: None, composed_bridge_audit: Some(bridge_summary),
+        ratchet_verdict: Some(summarize_ratchet_verdict(&ratchet_verdict, &predecessor)),
+        child_entries: None, hardware_assumptions: Some(hw_assumptions),
     };
 
     if !*require_live_replay {
-        extras.child_entries = Some(
-            (0..4)
-                .map(|idx| summarize_composed_child(idx, &role_bundle, child_rx_ranges[idx], child_stacks[idx], None))
-                .collect(),
-        );
-        let entry_summary =
-            summarize_static_entry(root_entry, &root_linked_rx, role_bundle.root_prog.ssa_blake3().to_string());
+        extras.child_entries = Some((0..4).map(|idx| summarize_composed_child(idx, &role_bundle, child_rx_ranges[idx], child_stacks[idx], None)).collect());
+        let entry_summary = summarize_static_entry(root_entry, &root_linked_rx, role_bundle.root_prog.ssa_blake3().to_string());
         return Ok(build_profile_report(
-            *profile,
-            ReportAuthority::Static { img: &img, coverage: &rx_coverage, max_unverified_rx_bytes: spec.max_unverified_rx_bytes },
-            boot_summary,
-            vec![entry_summary],
-            extras,
+            *profile, ReportAuthority::Static { img: &img, coverage: &rx_coverage, max_unverified_rx_bytes: spec.max_unverified_rx_bytes },
+            boot_summary, vec![entry_summary], extras,
         ));
     }
 
-    // Witness 4: Live triple-kernel Lean 4.35 certification for ALL 4 child leaves AND composed root.
-    let (checker, canonical_proof_dir) =
-        init_pinned_release_checker(lean_bin, trust, proof_dir, *timeout_ms, olean_dir, "triple-kernel")?;
-    let child_slices: [&[u8]; 4] = [
-        pcc_map!(img.rx_slice(&child_rx_ranges[0]))?,
-        pcc_map!(img.rx_slice(&child_rx_ranges[1]))?,
-        pcc_map!(img.rx_slice(&child_rx_ranges[2]))?,
-        pcc_map!(img.rx_slice(&child_rx_ranges[3]))?,
+    let (checker, canonical_proof_dir) = init_pinned_release_checker(lean_bin, trust, proof_dir, *timeout_ms, olean_dir, "triple-kernel")?;
+    let child_slices = [
+        pcc_map!(img.rx_slice(&child_rx_ranges[0]))?, pcc_map!(img.rx_slice(&child_rx_ranges[1]))?,
+        pcc_map!(img.rx_slice(&child_rx_ranges[2]))?, pcc_map!(img.rx_slice(&child_rx_ranges[3]))?,
     ];
     let cand_import_id_hex = role_bundle.child_import_ids[3].to_hex();
     let empty_bindings = BTreeMap::new();
-    let mut obligations: Vec<BoundObligation<'_>> = Vec::with_capacity(5);
+    let mut obligations = Vec::with_capacity(5);
     let root_closure = if is_parametric {
-        obligations.push(BoundObligation::for_composed_nvme_auth_parametric(
-            ComposedNvmeAuthParametricObligationInput {
-                cand_root_prog: &role_bundle.root_prog,
-                cand_nvme_prog: &role_bundle.child_progs[3],
-                cand_nvme_import_id_hex: &cand_import_id_hex,
-                fn_name: entry_symbol,
-                linked_root_bytes: linked_slice,
-                pinned_child_bytes: [child_slices[0], child_slices[1], child_slices[2]],
-                cand_nvme_bytes: child_slices[3],
-                cand_nvme_stack_bytes: role_bundle.cand_nvme_stack_bytes,
-                root_peak_stack_bytes: role_bundle.root_peak_stack_bytes,
-                proof_dir: &canonical_proof_dir,
-            },
-        )?);
+        obligations.push(BoundObligation::for_composed_nvme_auth_parametric(ComposedNvmeAuthParametricObligationInput {
+            cand_root_prog: &role_bundle.root_prog, cand_nvme_prog: &role_bundle.child_progs[3],
+            cand_nvme_import_id_hex: &cand_import_id_hex, fn_name: entry_symbol, linked_root_bytes: linked_slice,
+            pinned_child_bytes: [child_slices[0], child_slices[1], child_slices[2]], cand_nvme_bytes: child_slices[3],
+            cand_nvme_stack_bytes: role_bundle.cand_nvme_stack_bytes, root_peak_stack_bytes: role_bundle.root_peak_stack_bytes,
+            proof_dir: &canonical_proof_dir,
+        })?);
         ApprovedSourceClosure::ComposedNvmeAuthParametric
     } else {
         ApprovedSourceClosure::ComposedNvmeAuthE2E
@@ -2622,163 +1690,107 @@ fn run_verify_composed_nvme_profile_unified(
         })?);
     }
 
-    let mut evidences =
-        checker.certify_batch_sharing_cold_base(root_closure, &canonical_proof_dir, obligations)?;
-    if evidences.len() != 5 {
-        return Err(pcc_err("E_RELEASE_GATE_FAILED", format!("expected 5 certified evidences (composed root + 4 children), got {}", evidences.len())));
-    }
-    let root_evidence = if is_parametric {
-        evidences.remove(0)
-    } else {
-        evidences.pop().ok_or_else(|| pcc_err("E_RELEASE_GATE_FAILED", "missing composed root evidence"))?
-    };
+    let mut evidences = checker.certify_batch_sharing_cold_base(root_closure, &canonical_proof_dir, obligations)?;
+    ensure_pcc!(evidences.len() == 5, "E_RELEASE_GATE_FAILED", "expected 5 certified evidences (composed root + 4 children), got {}", evidences.len());
+    let root_evidence = if is_parametric { evidences.remove(0) } else { evidences.pop().ok_or_else(|| pcc_err("E_RELEASE_GATE_FAILED", "missing composed root evidence"))? };
     let child_evidences = evidences;
 
     let release_policy = ReleasePolicy::pinned_435();
-    let child_v2_receipts: Vec<ReleaseReceipt> = child_evidences
-        .iter()
-        .enumerate()
+    let child_v2_receipts: Vec<ReleaseReceipt> = child_evidences.iter().enumerate()
         .map(|(idx, ev)| mint_and_revalidate_v2_receipt(ev, &release_policy, ApprovedSourceClosure::StoreWorld, &format!("child[{idx}]")))
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect::<Result<_, _>>()?;
     let root_v2_receipt = mint_and_revalidate_v2_receipt(&root_evidence, &release_policy, root_closure, "root")?;
 
-    // Witness 3 (Full Live Graph): mint ALL 5 live `NodeReceiptAttestation`s and validate `CertifiedRootGraph`.
-    let mut child_raw_b3 = Vec::with_capacity(4);
-    let mut child_attestations = Vec::with_capacity(4);
-    let mut child_summaries = Vec::with_capacity(4);
+    let (mut child_raw_b3, mut child_attestations, mut child_summaries) = (Vec::with_capacity(4), Vec::with_capacity(4), Vec::with_capacity(4));
     for idx in 0..4 {
-        let bytes = child_slices[idx];
-        let v2_rec = &child_v2_receipts[idx];
+        let (bytes, v2_rec) = (child_slices[idx], &child_v2_receipts[idx]);
         let att = pcc_map!(NodeReceiptAttestation::from_live_release_evidence(LiveReleaseEvidenceAttestationInput {
-            impl_id: R5_COMPOSED_CHILDREN[idx].impl_id,
-            evidence: &child_evidences[idx],
-            receipt: v2_rec,
-            artifact_bytes: bytes,
-            caller_len: bytes.len(),
-            proved_stack_bound: child_stacks[idx] as u64,
-            embedded_callees: Vec::new(),
-            call_sites: Vec::new(),
+            impl_id: R5_COMPOSED_CHILDREN[idx].impl_id, evidence: &child_evidences[idx], receipt: v2_rec,
+            artifact_bytes: bytes, caller_len: bytes.len(), proved_stack_bound: child_stacks[idx] as u64,
+            embedded_callees: Vec::new(), call_sites: Vec::new(),
         }))?;
-        child_summaries.push(summarize_composed_child(
-            idx, &role_bundle, child_rx_ranges[idx], child_stacks[idx], Some(v2_rec.receipt_blake3().to_string()),
-        ));
+        child_summaries.push(summarize_composed_child(idx, &role_bundle, child_rx_ranges[idx], child_stacks[idx], Some(v2_rec.receipt_blake3().to_string())));
         child_raw_b3.push(bytes_to_hex(&child_rx_ranges[idx].range_blake3()));
         child_attestations.push(att);
     }
 
-    let root_embedded_callees: Vec<VerifiedEmbeddedCallee> = (0..4)
-        .map(|idx| {
-            let child_len = child_rx_ranges[idx].len();
-            VerifiedEmbeddedCallee {
-                fn_name: role_bundle.child_progs[idx].fn_name().to_string(),
-                code_blake3: child_raw_b3[idx].clone(),
-                text_blake3: hash_pcc_text_bytes(child_slices[idx]),
-                ssa_blake3: role_bundle.child_progs[idx].ssa_blake3().to_string(),
-                contract_blake3: None,
-                text_offset: Some(R5_COMPOSED_CHILDREN[idx].offset_in_root as u64),
-                text_size_bytes: Some(child_len as usize),
-                body_subranges: vec![CodeBodySubrange { start_offset: 0, end_offset: child_len }],
-            }
-        })
-        .collect();
+    let root_embedded_callees: Vec<VerifiedEmbeddedCallee> = (0..4).map(|idx| {
+        let child_len = child_rx_ranges[idx].len();
+        VerifiedEmbeddedCallee {
+            fn_name: role_bundle.child_progs[idx].fn_name().to_string(), code_blake3: child_raw_b3[idx].clone(),
+            text_blake3: hash_pcc_text_bytes(child_slices[idx]), ssa_blake3: role_bundle.child_progs[idx].ssa_blake3().to_string(),
+            contract_blake3: None, text_offset: Some(R5_COMPOSED_CHILDREN[idx].offset_in_root as u64),
+            text_size_bytes: Some(child_len as usize), body_subranges: vec![CodeBodySubrange { start_offset: 0, end_offset: child_len }],
+        }
+    }).collect();
 
-    let impl_id_to_child_idx: BTreeMap<&str, usize> =
-        R5_COMPOSED_CHILDREN.iter().enumerate().map(|(i, c)| (c.impl_id, i)).collect();
-    let root_call_sites_info: Vec<VerifiedCallSiteInfo> = role_bundle
-        .parsed_root_sites
-        .iter()
-        .map(|site| {
-            let &cidx = impl_id_to_child_idx.get(site.callee_impl_id.as_str()).ok_or_else(|| {
-                pcc_err("E_GRAPH_THREE_WAY_SITE_MISMATCH", format!("unexpected parsed call_sw callee impl_id `{}` at site {}", site.callee_impl_id, site.site_id))
-            })?;
-            Ok(VerifiedCallSiteInfo {
-                site_id: format!("site_{}", site.site_id),
-                callee_index: cidx,
-                callee_fn: role_bundle.child_progs[cidx].fn_name().to_string(),
-                callee_code_blake3: child_raw_b3[cidx].clone(),
-                callee_ssa_blake3: role_bundle.child_progs[cidx].ssa_blake3().to_string(),
-                callee_contract_blake3: None,
-            })
+    let impl_id_to_child_idx: BTreeMap<&str, usize> = R5_COMPOSED_CHILDREN.iter().enumerate().map(|(i, c)| (c.impl_id, i)).collect();
+    let root_call_sites_info: Vec<VerifiedCallSiteInfo> = role_bundle.parsed_root_sites.iter().map(|site| {
+        let &cidx = impl_id_to_child_idx.get(site.callee_impl_id.as_str())
+            .ok_or_else(|| pcc_err("E_GRAPH_THREE_WAY_SITE_MISMATCH", format!("unexpected parsed call_sw callee impl_id `{}` at site {}", site.callee_impl_id, site.site_id)))?;
+        Ok(VerifiedCallSiteInfo {
+            site_id: format!("site_{}", site.site_id), callee_index: cidx,
+            callee_fn: role_bundle.child_progs[cidx].fn_name().to_string(), callee_code_blake3: child_raw_b3[cidx].clone(),
+            callee_ssa_blake3: role_bundle.child_progs[cidx].ssa_blake3().to_string(), callee_contract_blake3: None,
         })
-        .collect::<Result<Vec<_>, PccElfError>>()?;
+    }).collect::<Result<_, PccElfError>>()?;
 
     const ROOT_IMPL_ID: &str = "impl_os_step_root_nvme_auth";
     let root_att = pcc_map!(NodeReceiptAttestation::from_live_release_evidence(LiveReleaseEvidenceAttestationInput {
-        impl_id: ROOT_IMPL_ID,
-        evidence: &root_evidence,
-        receipt: &root_v2_receipt,
-        artifact_bytes: linked_slice,
-        caller_len: R5_COMPOSED_ROOT_CALLER_LEN as usize,
-        proved_stack_bound: role_bundle.root_peak_stack_bytes as u64,
-        embedded_callees: root_embedded_callees,
-        call_sites: root_call_sites_info,
+        impl_id: ROOT_IMPL_ID, evidence: &root_evidence, receipt: &root_v2_receipt, artifact_bytes: linked_slice,
+        caller_len: R5_COMPOSED_ROOT_CALLER_LEN as usize, proved_stack_bound: role_bundle.root_peak_stack_bytes as u64,
+        embedded_callees: root_embedded_callees, call_sites: root_call_sites_info,
     }))?;
 
     let clobbers = derive_sysv_x86_64_clobbers(&BTreeSet::new());
     let sorted_order: [(usize, u64); 4] = [(1, 2048), (2, 4096), (0, 4096), (3, 4096)];
-    let mut impl_to_node_idx: BTreeMap<&str, usize> = BTreeMap::new();
-    let mut nodes: Vec<LinkNode> = Vec::with_capacity(5);
-    let mut attestations: Vec<NodeReceiptAttestation> = Vec::with_capacity(5);
-    let mut bindings: Vec<RootGraphNodeBinding> = Vec::with_capacity(5);
+    let (mut impl_to_node_idx, mut nodes, mut attestations, mut bindings) = (BTreeMap::new(), Vec::with_capacity(5), Vec::with_capacity(5), Vec::with_capacity(5));
     for (node_idx, &(cidx, arena_bytes)) in sorted_order.iter().enumerate() {
         let c = &R5_COMPOSED_CHILDREN[cidx];
         impl_to_node_idx.insert(c.impl_id, node_idx);
         nodes.push(build_composed_link_node(ComposedLinkNodeSpec {
-            impl_id: c.impl_id, att: &child_attestations[cidx],
-            max_stack_bytes: child_stacks[cidx] as u64, live_stack_bytes: child_stacks[cidx] as u64,
-            clobbers: clobbers.clone(), rx_bytes: child_rx_ranges[cidx].len(),
+            impl_id: c.impl_id, att: &child_attestations[cidx], max_stack_bytes: child_stacks[cidx] as u64,
+            live_stack_bytes: child_stacks[cidx] as u64, clobbers: clobbers.clone(), rx_bytes: child_rx_ranges[cidx].len(),
             arena_bytes, rank: 0, callee_assumptions: Vec::new(),
         }));
         attestations.push(child_attestations[cidx].clone());
         let sw_entry = role_bundle.catalog.resolve_exact(&role_bundle.child_import_ids[cidx])
             .map_err(|e| PccElfError::new(e.code(), e.message().to_string()))?.clone();
         bindings.push(RootGraphNodeBinding {
-            impl_id: c.impl_id.to_string(), sw_import_entry: Some(sw_entry),
-            rx_range: child_rx_ranges[cidx], entry_vaddr: c.vaddr,
-            caller_code_len: None, parsed_call_sw_sites: Vec::new(),
+            impl_id: c.impl_id.to_string(), sw_import_entry: Some(sw_entry), rx_range: child_rx_ranges[cidx],
+            entry_vaddr: c.vaddr, caller_code_len: None, parsed_call_sw_sites: Vec::new(),
         });
     }
 
-    let mut root_assumptions = Vec::with_capacity(role_bundle.parsed_root_sites.len());
-    let mut edges = Vec::with_capacity(role_bundle.parsed_root_sites.len());
+    let (mut root_assumptions, mut edges) = (Vec::with_capacity(role_bundle.parsed_root_sites.len()), Vec::with_capacity(role_bundle.parsed_root_sites.len()));
     for site in &role_bundle.parsed_root_sites {
-        let &callee_node_idx = impl_to_node_idx.get(site.callee_impl_id.as_str())
-            .ok_or_else(|| pcc_err("E_GRAPH_THREE_WAY_SITE_MISMATCH", format!("unknown callee impl_id `{}`", site.callee_impl_id)))?;
-        let &cidx = impl_id_to_child_idx.get(site.callee_impl_id.as_str())
-            .ok_or_else(|| pcc_err("E_GRAPH_THREE_WAY_SITE_MISMATCH", format!("unknown callee child idx `{}`", site.callee_impl_id)))?;
+        let &callee_node_idx = impl_to_node_idx.get(site.callee_impl_id.as_str()).ok_or_else(|| pcc_err("E_GRAPH_THREE_WAY_SITE_MISMATCH", format!("unknown callee impl_id `{}`", site.callee_impl_id)))?;
+        let &cidx = impl_id_to_child_idx.get(site.callee_impl_id.as_str()).ok_or_else(|| pcc_err("E_GRAPH_THREE_WAY_SITE_MISMATCH", format!("unknown callee child idx `{}`", site.callee_impl_id)))?;
         root_assumptions.push(CallSiteAssumption {
-            site_id: site.site_id,
-            expected_contract_id: child_attestations[cidx].contract_id().to_string(),
+            site_id: site.site_id, expected_contract_id: child_attestations[cidx].contract_id().to_string(),
             expected_spec_id: None, assumed_abi_id: None, target_fabric: TargetFabric::X86_64,
             max_stack_bytes: child_stacks[cidx] as u64, allowed_clobbers: clobbers.clone(),
             step_grade: None, caps: Vec::new(), oom_success_region: OomSuccessRegion::Scalar(0),
             expected_repr_id: None, caller_live_stack: R5_COMPOSED_ROOT_LIVE_STACK_BYTES, call_overhead: 8,
         });
-        edges.push(LinkEdge {
-            caller_idx: 4, site_id: site.site_id, callee_idx: callee_node_idx,
-            state_token: None, subsumption_blake3: None,
-        });
+        edges.push(LinkEdge { caller_idx: 4, site_id: site.site_id, callee_idx: callee_node_idx, state_token: None, subsumption_blake3: None });
     }
 
     nodes.push(build_composed_link_node(ComposedLinkNodeSpec {
-        impl_id: ROOT_IMPL_ID, att: &root_att,
-        max_stack_bytes: role_bundle.root_peak_stack_bytes as u64,
-        live_stack_bytes: R5_COMPOSED_ROOT_LIVE_STACK_BYTES, clobbers,
-        rx_bytes: linked_len, arena_bytes: 16384, rank: 1, callee_assumptions: root_assumptions,
+        impl_id: ROOT_IMPL_ID, att: &root_att, max_stack_bytes: role_bundle.root_peak_stack_bytes as u64,
+        live_stack_bytes: R5_COMPOSED_ROOT_LIVE_STACK_BYTES, clobbers, rx_bytes: linked_len, arena_bytes: 16384,
+        rank: 1, callee_assumptions: root_assumptions,
     }));
     attestations.push(root_att);
     bindings.push(RootGraphNodeBinding {
-        impl_id: ROOT_IMPL_ID.to_string(), sw_import_entry: None,
-        rx_range: root_linked_rx, entry_vaddr: *entry_vaddr,
-        caller_code_len: Some(R5_COMPOSED_ROOT_CALLER_LEN),
-        parsed_call_sw_sites: role_bundle.parsed_root_sites.clone(),
+        impl_id: ROOT_IMPL_ID.to_string(), sw_import_entry: None, rx_range: root_linked_rx, entry_vaddr: *entry_vaddr,
+        caller_code_len: Some(R5_COMPOSED_ROOT_CALLER_LEN), parsed_call_sw_sites: role_bundle.parsed_root_sites.clone(),
     });
 
     let mut manifest = LinksetManifest {
-        schema: LINKSET_SCHEMA.to_string(), root_idx: 4, nodes, edges,
-        rx_page_budget: 16, rx_page_size: Some(DEFAULT_RX_PAGE_SIZE), rx_byte_budget: Some(65_536),
-        heap_budget: 65_536, max_instances: 16,
-        root_max_stack_bytes: Some(R5_COMPOSED_ROOT_ABI_MAX_STACK_BYTES),
+        schema: LINKSET_SCHEMA.to_string(), root_idx: 4, nodes, edges, rx_page_budget: 16,
+        rx_page_size: Some(DEFAULT_RX_PAGE_SIZE), rx_byte_budget: Some(65_536), heap_budget: 65_536,
+        max_instances: 16, root_max_stack_bytes: Some(R5_COMPOSED_ROOT_ABI_MAX_STACK_BYTES),
         state_token_aliases: Vec::new(), linkset_blake3: None,
     };
     manifest.linkset_blake3 = Some(compute_linkset_blake3(&manifest));
@@ -2787,49 +1799,34 @@ fn run_verify_composed_nvme_profile_unified(
         ("nvme_boot_init", "EV_BOOT_INIT", 0), ("cap_arena", "EV_CAP_CHECK", 1),
         ("gpu_compositor_auth", "EV_GPU_OP", 2), ("nvme_queue_v2", "EV_NVME_OP", 3),
     ];
-    let required_services = SERVICE_SPECS
-        .iter()
-        .map(|&(svc, ev_id, cidx)| {
-            let impl_id = R5_COMPOSED_CHILDREN[cidx].impl_id;
-            let site_id = role_bundle.parsed_root_sites.iter()
-                .find(|s| s.callee_impl_id == impl_id).map(|s| s.site_id)
-                .ok_or_else(|| pcc_err("E_GRAPH_DORMANT_OR_UNREACHABLE_SERVICE", format!("parametric composed root has no parsed call_sw site calling `{impl_id}`")))?;
-            Ok(RequiredServiceEdge {
-                service_name: svc.to_string(), required_event_id: ev_id.to_string(),
-                root_event_site_id: site_id, service_impl_id: impl_id.to_string(),
-                expected_contract_id: child_attestations[cidx].contract_id().to_string(),
-            })
+    let required_services = SERVICE_SPECS.iter().map(|&(svc, ev_id, cidx)| {
+        let impl_id = R5_COMPOSED_CHILDREN[cidx].impl_id;
+        let site_id = role_bundle.parsed_root_sites.iter().find(|s| s.callee_impl_id == impl_id).map(|s| s.site_id)
+            .ok_or_else(|| pcc_err("E_GRAPH_DORMANT_OR_UNREACHABLE_SERVICE", format!("parametric composed root has no parsed call_sw site calling `{impl_id}`")))?;
+        Ok(RequiredServiceEdge {
+            service_name: svc.to_string(), required_event_id: ev_id.to_string(), root_event_site_id: site_id,
+            service_impl_id: impl_id.to_string(), expected_contract_id: child_attestations[cidx].contract_id().to_string(),
         })
-        .collect::<Result<Vec<_>, PccElfError>>()?;
+    }).collect::<Result<Vec<_>, PccElfError>>()?;
 
     let graph_policy = RootGraphReleasePolicy {
-        declared_root_impl_ids: vec![ROOT_IMPL_ID.to_string()],
-        required_services,
+        declared_root_impl_ids: vec![ROOT_IMPL_ID.to_string()], required_services,
         admit_policy: AdmitPolicy {
-            allowed_tiers: vec![VerifyTier::T1NativeBytes],
-            banned_checkers: vec!["legacy-broken-checker-v0".to_string()],
-            revoked_impls: Vec::new(),
-            isa_profile: Vec::new(),
+            allowed_tiers: vec![VerifyTier::T1NativeBytes], banned_checkers: vec!["legacy-broken-checker-v0".to_string()],
+            revoked_impls: Vec::new(), isa_profile: Vec::new(),
         },
-        approved_subsumptions: BTreeMap::new(),
-        require_independent_kernel: true,
+        approved_subsumptions: BTreeMap::new(), require_independent_kernel: true,
     };
-    let certified_graph = pcc_map!(CertifiedRootGraph::validate_with_import_catalog(
-        &img, &manifest, &graph_policy, &attestations, &bindings, &role_bundle.catalog,
-    ))?;
+    let certified_graph = pcc_map!(CertifiedRootGraph::validate_with_import_catalog(&img, &manifest, &graph_policy, &attestations, &bindings, &role_bundle.catalog))?;
 
     let root_ssa_b3 = decode_hex_32(role_bundle.root_prog.ssa_blake3(), "root_ssa_blake3")?;
     let replayed_claim = replayed_claim_for_entry(&root_evidence, root_entry, root_ssa_b3)?;
     let contract = ComposedNvmePvhContract {
-        profile_name: profile.as_str(),
-        expected_boot_entry_vaddr: spec.boot_entry_vaddr,
-        expected_pml4_vaddr: spec.pml4_vaddr,
-        expected_guard_vaddr: spec.guard_vaddr,
+        profile_name: profile.as_str(), expected_boot_entry_vaddr: spec.boot_entry_vaddr,
+        expected_pml4_vaddr: spec.pml4_vaddr, expected_guard_vaddr: spec.guard_vaddr,
         expected_dossier_blake3: decode_const_hex_32(R5_COMPOSED_FROZEN_DOSSIER_BLAKE3),
-        dossier_approval: &dossier_approval,
-        max_unverified_rx_bytes: spec.max_unverified_rx_bytes,
-        root_entry,
-        expected_child_count: 4,
+        dossier_approval: &dossier_approval, max_unverified_rx_bytes: spec.max_unverified_rx_bytes,
+        root_entry, expected_child_count: 4,
     };
     let admitted_os = if is_parametric {
         let root_admitted = pcc_map!(img.admit_entry_parametric(root_entry, &replayed_claim, &root_evidence, linked_len))?;
@@ -2844,79 +1841,38 @@ fn run_verify_composed_nvme_profile_unified(
         ))?
     };
 
-    let root_v2_receipt_json = serde_json::to_value(&root_v2_receipt).map_err(|e| {
-        pcc_err("E_RELEASE_RECEIPT_INVALID", format!("failed serializing parametric root v2 ReleaseReceipt JSON: {e}"))
-    })?;
-    let root_entry_summary = summarize_admitted_entry(
-        &admitted_os.admitted_entries()[0],
-        root_v2_receipt.receipt_blake3().to_string(),
-    );
-    extras.dossier_approval_blake3 = Some(
-        admitted_os.dossier_approval_blake3().map(|b| bytes_to_hex(&b)).unwrap_or(dossier_approval_blake3_hex),
-    );
+    let root_v2_receipt_json = serde_json::to_value(&root_v2_receipt).map_err(|e| pcc_err("E_RELEASE_RECEIPT_INVALID", format!("failed serializing parametric root v2 ReleaseReceipt JSON: {e}")))?;
+    let root_entry_summary = summarize_admitted_entry(&admitted_os.admitted_entries()[0], root_v2_receipt.receipt_blake3().to_string());
+    extras.dossier_approval_blake3 = Some(admitted_os.dossier_approval_blake3().map(|b| bytes_to_hex(&b)).unwrap_or(dossier_approval_blake3_hex));
     extras.release_receipt = Some(root_v2_receipt_json);
     extras.certified_root_graph = Some(summarize_certified_root_graph(&certified_graph));
     extras.child_entries = Some(child_summaries);
-    Ok(build_profile_report(
-        *profile, ReportAuthority::Admitted(&admitted_os), boot_summary, vec![root_entry_summary], extras,
-    ))
+    Ok(build_profile_report(*profile, ReportAuthority::Admitted(&admitted_os), boot_summary, vec![root_entry_summary], extras))
 }
 
-/// Authenticated `--r5-hw` (`58,007 B` unverified RX) predecessor baseline for Step 3 parametric profile.
 pub fn compiled_r5_hw_parametric_predecessor_baseline() -> PredecessorBaseline {
     compiled_r5_hw_predecessor_baseline_for_profile(ReleaseProfile::R5HwAuthorizedNvmeSubmit)
 }
 
-/// Zero-hint trailing-`0xCC` extraction of Child 3 from the immutable `16,384 B` kernel RX window.
-pub(crate) fn extract_parametric_child3_len_zero_hint(
-    kernel_window: &[u8],
-) -> Result<usize, PccElfError> {
-    if kernel_window.len() != R5_COMPOSED_KERNEL_RX_WINDOW_BYTES as usize {
-        return Err(pcc_err(
-            E_PROFILE_PARAMETRIC_LAYOUT_INVALID,
-            format!("kernel RX window len {} != expected {}", kernel_window.len(), R5_COMPOSED_KERNEL_RX_WINDOW_BYTES),
-        ));
-    }
+pub(crate) fn extract_parametric_child3_len_zero_hint(kernel_window: &[u8]) -> Result<usize, PccElfError> {
+    ensure_pcc!(kernel_window.len() == R5_COMPOSED_KERNEL_RX_WINDOW_BYTES as usize, E_PROFILE_PARAMETRIC_LAYOUT_INVALID, "kernel RX window len {} != expected {}", kernel_window.len(), R5_COMPOSED_KERNEL_RX_WINDOW_BYTES);
     for (start, end) in COMPOSED_ROOT_INTER_GAPS {
         verify_all_0xcc(&kernel_window[start..end], start, E_PROFILE_PARAMETRIC_LAYOUT_INVALID, "inter-function gap")?;
     }
     let child3_slot = &kernel_window[COMPOSED_NVME_PARAMETRIC_CHILD3_OFFSET..];
-    let Some(last_non_cc) = child3_slot.iter().rposition(|&b| b != 0xCC) else {
-        return Err(pcc_err(
-            E_PROFILE_PARAMETRIC_LAYOUT_INVALID,
-            "Child 3 slot [0x00203880..0x00205000) is entirely 0xCC padding (empty candidate)",
-        ));
-    };
+    let last_non_cc = child3_slot.iter().rposition(|&b| b != 0xCC)
+        .ok_or_else(|| pcc_err(E_PROFILE_PARAMETRIC_LAYOUT_INVALID, "Child 3 slot [0x00203880..0x00205000) is entirely 0xCC padding (empty candidate)"))?;
     let cand_len = last_non_cc + 1;
-    if cand_len == 0 || cand_len > COMPOSED_NVME_PARAMETRIC_CHILD3_MAX_CODE_BYTES {
-        return Err(pcc_err(
-            E_PROFILE_PARAMETRIC_LAYOUT_INVALID,
-            format!("extracted Child 3 length {cand_len} B outside allowed range 1..={COMPOSED_NVME_PARAMETRIC_CHILD3_MAX_CODE_BYTES} B"),
-        ));
-    }
-    if child3_slot[0] == 0xCC {
-        return Err(pcc_err(
-            E_PROFILE_PARAMETRIC_LAYOUT_INVALID,
-            "Child 3 entry at offset +10368 (0x00203880) starts with 0xCC padding (wrong Child 3 offset)",
-        ));
-    }
-    if child3_slot[cand_len - 1] != 0xC3 {
-        return Err(pcc_err(
-            E_PROFILE_PARAMETRIC_LAYOUT_INVALID,
-            format!("extracted Child 3 last byte is 0x{:02x}, required 0xC3 (ret)", child3_slot[cand_len - 1]),
-        ));
-    }
-    verify_all_0xcc(
-        &child3_slot[cand_len..],
-        COMPOSED_NVME_PARAMETRIC_CHILD3_OFFSET + cand_len,
-        E_PROFILE_PARAMETRIC_LAYOUT_INVALID,
-        "trailing",
-    )?;
+    ensure_pcc!(cand_len != 0 && cand_len <= COMPOSED_NVME_PARAMETRIC_CHILD3_MAX_CODE_BYTES, E_PROFILE_PARAMETRIC_LAYOUT_INVALID, "extracted Child 3 length {cand_len} B outside allowed range 1..={COMPOSED_NVME_PARAMETRIC_CHILD3_MAX_CODE_BYTES} B");
+    ensure_pcc!(child3_slot[0] != 0xCC, E_PROFILE_PARAMETRIC_LAYOUT_INVALID, "Child 3 entry at offset +10368 (0x00203880) starts with 0xCC padding (wrong Child 3 offset)");
+    ensure_pcc!(child3_slot[cand_len - 1] == 0xC3, E_PROFILE_PARAMETRIC_LAYOUT_INVALID, "extracted Child 3 last byte is 0x{:02x}, required 0xC3 (ret)", child3_slot[cand_len - 1]);
+    verify_all_0xcc(&child3_slot[cand_len..], COMPOSED_NVME_PARAMETRIC_CHILD3_OFFSET + cand_len, E_PROFILE_PARAMETRIC_LAYOUT_INVALID, "trailing")?;
     Ok(cand_len)
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::release::custody::RELEASE_NANODA_STACK_BYTES as REQUIRED_NANODA_STACK_BYTES;
     use crate::pcc_elf::{
         ELF64_EHDR_SIZE, ELFCLASS64, ELFDATA2LSB, ELF_MAGIC,
         PINNED_LEANCHECKER_PARANOID_435_SHA256, PINNED_LEANEXPORT_435_SHA256,

@@ -1,30 +1,5 @@
 #![forbid(unsafe_code)]
-//! Round 5 Track 1: TRUSTED Consumer-Owned Register-Allocated `StoreWorld` Proof-Carrying Code
-//! Verifier (`noble-pcc verify-store-world-regalloc-pcc`).
-//!
-//! **Strict TCB Architecture (`AGENTS.md §3`):**
-//! - `crates/noble-pcc` has **EXCLUSIVE** ownership of Lean theorem statement generation and
-//!   ELF64 acceptance (`noble-lower` NEVER emits Lean source or proof tactics, and `noble-pcc`
-//!   NEVER depends on or invokes `noble-lower`).
-//! - Verification flow (`verify-store-world-regalloc-pcc`):
-//!   1. Independently parses `--ssa <FILE.nssa>` via `noble-ssa` (`parse_store_world_ssa`),
-//!      rejecting non-leaf programs (`E_PCC_REGALLOC_NON_LEAF`).
-//!   2. Strictly parses `--alloc-map <FILE.json>` as data-only JSON (`parse_strict_json_object` +
-//!      `#[serde(deny_unknown_fields)]`), exhaustively validating every field with ZERO `..`
-//!      struct wildcards and independently verifying constant-folded/dead/materialized slot
-//!      claims against the parsed `.nssa` AST (`E_PCC_REGALLOC_ALLOC_MAP_INVALID`).
-//!   3. Independently extracts loader-view executable `PT_LOAD` (`PF_X`) symbol bytes from
-//!      `--elf <FILE.elf>` via `extract_elf_dynamic_symbol_text_loader_view_only`.
-//!   4. Emits a consumer-owned Lean 4.35 proof module importing `X86_64RegAllocSem`, proving
-//!      `validateRegAllocProg regallocPlan regallocProg regallocElfBytes = true := rfl` and
-//!      instantiating `X86_64RegAllocSem.validateRegAllocProg_sound` directly on the extracted
-//!      ELF64 `.text` bytes (`<= 32 B` chunks for strict 8 MiB `nanoda_bin` stack).
-//!   5. Compiles `X86_64RegAllocSem.olean` and the consumer module strictly inside a private
-//!      temp/cache directory (NEVER writing `.olean` files into `verification/gpu-lower/proofs/`),
-//!      auditing `#print axioms ⊆ ["propext", "Classical.choice", "Quot.sound"]`.
-//!   6. When `--independent-kernel` is passed, runs BOTH:
-//!      - `leanexport` + `nanoda_bin` (strict `8_388_608` byte stack, `unpermitted_axiom_hard_error: true`), AND
-//!      - `leanchecker-paranoid --fresh --verbose <Module>`.
+//! Trusted consumer-owned Register-Allocated `StoreWorld` PCC verifier & Lean renderer.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -39,85 +14,36 @@ use noble_ssa::nssa_store_world_ir::{
     StoreWorldStmt, UnifiedStoreWorldCallee,
 };
 use noble_ssa::os_roles::{
-    OwnedEffectSet, ParamContractKind, PermitConsumptionSpec,
-    PermitProductionSpec, PortableSwContract, SwImportId,
+    OwnedEffectSet, ParamContractKind, PermitConsumptionSpec, PermitProductionSpec,
+    PortableSwContract, SwImportId,
 };
 use noble_ssa::pcc_ssa::PccElfError;
 
 use crate::pcc_store_world::{
     emit_builtin_linked_callee_entry, emit_lean_list_mem_proof, emit_sw_child_prog_pre_bytes,
-    emit_sw_child_res_and_binding, fmt_lean_sw_entry_pre, fmt_lean_sw_stmt,
-    format_lean_byte_chunks, resolve_sw_grandchild, validate_callee_store_pin, AdmittedStoreWorldCalleeOlean,
-    AuthenticatedSwCalleeBinding, CanonicalStoreWorldCalleeIds,
+    emit_sw_child_res_and_binding, emit_sw_pre_map_sound_body, fmt_lean_sw_entry_pre,
+    fmt_lean_sw_stmt, format_lean_byte_chunks, resolve_sw_grandchild, validate_callee_store_pin,
+    AdmittedStoreWorldCalleeOlean, AuthenticatedSwCalleeBinding, CanonicalStoreWorldCalleeIds,
 };
 
-/// Receipt schema tag for `verify-store-world-regalloc-pcc`.
 pub const PCC_REGALLOC_RECEIPT_SCHEMA: &str = "noble-pcc-store-world-regalloc-verify/v1";
-
-/// Expected data-only allocation map schema emitted by leaf `noble-lower compile-store-world-regalloc`.
 pub const REGALLOC_ALLOC_MAP_SCHEMA: &str = "noble-regalloc-map/v1";
-
-/// Expected data-only allocation & placement map schema emitted by linked
-/// `noble-lower compile-store-world-regalloc --canonical-linked-pcc`.
-pub const REGALLOC_LINKED_ALLOC_MAP_SCHEMA: &str = "noble-regalloc-linked-map/v1";
-
-/// Maximum frame size supported by `X86_64RegAllocLinkedSem` (32 KiB, 8-byte aligned).
-pub const MAX_CANONICAL_LINKED_FRAME_BYTES: usize = 32_768;
-
-/// Honest component verification scope tags (explicitly distinct from shipping PVH boot admission).
-pub const REGALLOC_VERIFICATION_SCOPE_LEAF: &str = "component_elf_so_regalloc_leaf";
-pub const REGALLOC_VERIFICATION_SCOPE_LINKED: &str = "component_elf_so_regalloc_linked";
-
-/// Domain tag for hashing consumer-generated leaf regalloc Lean proof statements (`stmt_blake3`).
 pub const PCC_REGALLOC_STMT_DOMAIN: &str = "noble-pcc-regalloc-stmt/v1";
-
-/// Domain tag for hashing consumer-generated linked regalloc Lean proof statements (`stmt_blake3`).
 pub const PCC_REGALLOC_LINKED_STMT_DOMAIN: &str = "noble-pcc-regalloc-linked-stmt/v1";
-
-/// Domain tag for hashing `X86_64RegAllocSem.lean` (`semantics_blake3`).
-pub const PCC_REGALLOC_SEMANTICS_DOMAIN: &str = "noble-pcc-regalloc-semantics/v1";
-
-/// Domain tag for hashing the 12-module `X86_64RegAllocLinkedSem` closure (`semantics_blake3`).
-pub const PCC_REGALLOC_LINKED_SEMANTICS_DOMAIN: &str = "noble-pcc-regalloc-linked-semantics/v1";
-
-/// Compiled-in BLAKE3 pin of `verification/gpu-lower/proofs/X86_64RegAllocSem.lean`.
 pub const PINNED_REGALLOC_SEMANTICS_BLAKE3: &str =
     "50e00d5978c9dcb1f43b568d1b9ecb51e7ba4b577eab14aeccdb3d457f2b1712";
-
-/// Compiled-in BLAKE3 pin of the 12-module `X86_64RegAllocLinkedSem` Lean semantics closure.
 pub const PINNED_REGALLOC_LINKED_SEMANTICS_BLAKE3: &str =
     "8c34e3abfaea0ec0c8ee1d94073fc42e9e2832d3b9b2093d02909136e5b86234";
-
-/// Strict 8 MiB stack size enforced for `nanoda_bin` (`AGENTS.md §5.1`).
-pub const REGALLOC_NANODA_STACK_BYTES: u64 = 8_388_608;
-
-/// Chunk size (bytes) for Lean `List (List UInt8)` byte literals (`O(N)` 8 MiB `nanoda_bin`).
 pub const REGALLOC_LEAN_CHUNK_BYTES: usize = 32;
-
-/// Default Lean 4.35 verification timeout (ms).
-pub const DEFAULT_REGALLOC_LEAN_TIMEOUT_MS: u64 = 180_000;
-
-/// Minimum timeout (ms) for independent dual-kernel replay (`leanchecker-paranoid --fresh`).
 pub const DEFAULT_REGALLOC_INDEPENDENT_KERNEL_TIMEOUT_MS: u64 = 300_000;
-
-/// Maximum buffered stdout/stderr bytes per diagnostic subprocess in `run_cmd_timeout` (16 MiB).
-pub const MAX_REGALLOC_SUBPROCESS_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
-
-/// Maximum buffered stdout bytes for `leanexport` NDJSON proof closure (256 MiB).
-pub const MAX_REGALLOC_LEANEXPORT_OUTPUT_BYTES: usize = 256 * 1024 * 1024;
-
-/// Exact 9-register allocatable pool in `X86_64RegAllocSem.lean`.
-pub const ALLOCATABLE_REG_NAMES: &[&str] = &[
-    "r8", "r9", "r10", "r11", "rbx", "r12", "r13", "r14", "r15",
-];
-
-/// Callee-saved subset of `ALLOCATABLE_REG_NAMES`.
+pub const ALLOCATABLE_REG_NAMES: &[&str] =
+    &["r8", "r9", "r10", "r11", "rbx", "r12", "r13", "r14", "r15"];
 const CALLEE_SAVED_ALLOC_REGS: &[&str] = &["rbx", "r12", "r13", "r14", "r15"];
+pub const PCC_SW_STORE_PORTABLE_SPEC_DOMAIN: &str = "noble-sw-store-portable-spec/v1";
+pub const PCC_SW_STORE_CANONICAL_CONTRACT_NAME: &str = "noble-sw-store-canonical-contract/v1";
 
-
-// ============================================================================
-// Strictly Data-Only Allocation Map Input Types (ZERO `..` Wildcards!)
-// ============================================================================
+fn ra_err(code: &'static str, msg: impl Into<String>) -> PccElfError { PccElfError::new(code, msg) }
+fn invalid_alloc(msg: impl Into<String>) -> PccElfError { ra_err("E_PCC_REGALLOC_ALLOC_MAP_INVALID", msg) }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -157,92 +83,42 @@ pub struct RegallocAllocMapInput {
     pub dead_slots: usize,
 }
 
-/// Typed selector domain identifying how a placed callee binds to caller `call`/`call_sw` sites.
-/// `SwImportId` and `RawTextBlake3` are strictly separate domains and NEVER interchangeable!
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum RegallocCalleeSelectorKindInput {
-    SwImportId,
-    RawTextBlake3,
-}
-
-/// CLI / library arguments for `verify-store-world-regalloc-pcc`.
-/// Domain tag for deriving portable StoreWorld `spec_id` values in `SwImportId` derivation.
-pub const PCC_SW_STORE_PORTABLE_SPEC_DOMAIN: &str = "noble-sw-store-portable-spec/v1";
-
-/// Canonical contract name for StoreWorld `SwImportId` derivation.
-pub const PCC_SW_STORE_CANONICAL_CONTRACT_NAME: &str = "noble-sw-store-canonical-contract/v1";
+pub enum RegallocCalleeSelectorKindInput { SwImportId, RawTextBlake3 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum LeanGpr {
-    R8,
-    R9,
-    R10,
-    R11,
-    Rbx,
-    R12,
-    R13,
-    R14,
-    R15,
-}
+pub enum LeanGpr { R8, R9, R10, R11, Rbx, R12, R13, R14, R15 }
 
 impl LeanGpr {
     pub fn parse_allocatable(name: &str) -> Option<Self> {
         match name {
-            "r8" => Some(Self::R8),
-            "r9" => Some(Self::R9),
-            "r10" => Some(Self::R10),
-            "r11" => Some(Self::R11),
-            "rbx" => Some(Self::Rbx),
-            "r12" => Some(Self::R12),
-            "r13" => Some(Self::R13),
-            "r14" => Some(Self::R14),
-            "r15" => Some(Self::R15),
+            "r8" => Some(Self::R8), "r9" => Some(Self::R9), "r10" => Some(Self::R10),
+            "r11" => Some(Self::R11), "rbx" => Some(Self::Rbx), "r12" => Some(Self::R12),
+            "r13" => Some(Self::R13), "r14" => Some(Self::R14), "r15" => Some(Self::R15),
             _ => None,
         }
     }
-
     pub const fn lean_ident(self) -> &'static str {
         match self {
-            Self::R8 => ".r8",
-            Self::R9 => ".r9",
-            Self::R10 => ".r10",
-            Self::R11 => ".r11",
-            Self::Rbx => ".rbx",
-            Self::R12 => ".r12",
-            Self::R13 => ".r13",
-            Self::R14 => ".r14",
-            Self::R15 => ".r15",
+            Self::R8 => ".r8", Self::R9 => ".r9", Self::R10 => ".r10", Self::R11 => ".r11",
+            Self::Rbx => ".rbx", Self::R12 => ".r12", Self::R13 => ".r13",
+            Self::R14 => ".r14", Self::R15 => ".r15",
         }
     }
-
     pub const fn is_callee_saved(self) -> bool {
-        matches!(
-            self,
-            Self::Rbx | Self::R12 | Self::R13 | Self::R14 | Self::R15
-        )
+        matches!(self, Self::Rbx | Self::R12 | Self::R13 | Self::R14 | Self::R15)
     }
-
-    pub const fn is_ext(self) -> bool {
-        !matches!(self, Self::Rbx)
-    }
+    pub const fn is_ext(self) -> bool { !matches!(self, Self::Rbx) }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum LeanSlotLoc {
-    Reg(LeanGpr),
-    Spill(u32),
-}
+enum LeanSlotLoc { Reg(LeanGpr), Spill(u32) }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LeanLinkedSlotLoc {
-    Reg(LeanGpr),
-    Spill(u32),
-    Const(u64),
-}
+pub enum LeanLinkedSlotLoc { Reg(LeanGpr), Spill(u32), Const(u64) }
 
-/// Private-constructor proof witness for a single-read authenticated `StoreWorldCalleeStore`
-/// loaded BEFORE `.nssa` parsing and leaf/linked classification (NO `Deserialize`, NO `Default`).
+/// Private-constructor proof witness for a single-read authenticated `StoreWorldCalleeStore`.
 #[derive(Clone, Debug)]
 pub struct CheckedCalleeStoreSnapshot {
     store: StoreWorldCalleeStore,
@@ -251,26 +127,12 @@ pub struct CheckedCalleeStoreSnapshot {
 }
 
 impl CheckedCalleeStoreSnapshot {
-    pub fn store(&self) -> &StoreWorldCalleeStore {
-        &self.store
-    }
-
-    pub fn blake3(&self) -> &str {
-        &self.store_blake3
-    }
-
-    pub fn is_pinned(&self) -> bool {
-        self.pinned
-    }
+    pub fn store(&self) -> &StoreWorldCalleeStore { &self.store }
+    pub fn blake3(&self) -> &str { &self.store_blake3 }
+    pub fn is_pinned(&self) -> bool { self.pinned }
 }
 
-/// Load ONE single-read authenticated `StoreWorldCalleeStore` snapshot BEFORE `.nssa` parsing
-/// and leaf/linked classification.
-///
-/// Enforces Astra Amendment #3:
-/// - Rejects disk-smuggled `StoreWorldCalleeOrigin::Builtin` records (`E_SW_STORE_BUILTIN_FORBIDDEN`),
-/// - In release custody (`--independent-kernel` without dev unpinned overrides), UNCONDITIONALLY
-///   requires `--expected-callee-store-blake3` even when `--require-pinned-store` is omitted!
+/// Load ONE single-read authenticated `StoreWorldCalleeStore` snapshot BEFORE `.nssa` parsing.
 pub fn load_and_authenticate_callee_store_snapshot(
     callee_store_path: Option<&Path>,
     expected_callee_store_blake3: Option<&str>,
@@ -285,18 +147,12 @@ pub fn load_and_authenticate_callee_store_snapshot(
         }
         None => None,
     };
-
-    // Strict fail-closed store pinning: release custody ALWAYS requires a consumer-authorized
-    // BLAKE3 pin even when `--require-pinned-store` is omitted; non-release invocations ALSO
-    // require a pin whenever `--callee-store` is supplied (`allow_unpinned_callee_store = false`).
-    let actual_b3 = loaded.as_ref().map(|(_, b3)| b3.as_str());
     validate_callee_store_pin(
-        actual_b3,
+        loaded.as_ref().map(|(_, b3)| b3.as_str()),
         expected_callee_store_blake3,
         require_pinned_store || is_release_custody,
         false,
     )?;
-
     Ok(loaded.map(|(store, store_blake3)| CheckedCalleeStoreSnapshot {
         store,
         store_blake3,
@@ -304,12 +160,9 @@ pub fn load_and_authenticate_callee_store_snapshot(
     }))
 }
 
-/// Authenticated placed callee resolved independently by `noble-pcc` for a linked regalloc caller.
 #[derive(Clone, Debug)]
 pub enum VerifiedLinkedCalleeKind {
-    BuiltinFnv1a {
-        raw_text_blake3: String,
-    },
+    BuiltinFnv1a { raw_text_blake3: String },
     StackStoreWorld {
         binding: Box<AuthenticatedSwCalleeBinding>,
         selector_kind: RegallocCalleeSelectorKindInput,
@@ -325,8 +178,6 @@ pub struct VerifiedLinkedRegallocCallee {
     pub kind: VerifiedLinkedCalleeKind,
 }
 
-/// Private-constructor validated linked regalloc plan + authenticated callees + transitive
-/// `.olean`s (NO `Deserialize`, NO `Default`).
 #[derive(Clone, Debug)]
 pub struct ValidatedLinkedRegallocPlan {
     arg_count: usize,
@@ -344,14 +195,9 @@ pub struct ValidatedLinkedRegallocPlan {
 impl ValidatedLinkedRegallocPlan {
     #[doc(hidden)]
     pub fn from_validated_parts(
-        arg_count: usize,
-        num_slots: usize,
-        slot_locs: Vec<LeanLinkedSlotLoc>,
-        saved_callee_regs: Vec<LeanGpr>,
-        frame_bytes: usize,
-        static_stack_bound_bytes: usize,
-        caller_text_len: usize,
-        whole_linked_text_len: usize,
+        arg_count: usize, num_slots: usize, slot_locs: Vec<LeanLinkedSlotLoc>,
+        saved_callee_regs: Vec<LeanGpr>, frame_bytes: usize, static_stack_bound_bytes: usize,
+        caller_text_len: usize, whole_linked_text_len: usize,
         callees: Vec<VerifiedLinkedRegallocCallee>,
         admitted_sw_oleans: Vec<AdmittedStoreWorldCalleeOlean>,
     ) -> Self {
@@ -361,62 +207,26 @@ impl ValidatedLinkedRegallocPlan {
             callees, admitted_sw_oleans,
         }
     }
-
-    pub fn frame_bytes(&self) -> usize {
-        self.frame_bytes
-    }
-
-    pub fn static_stack_bound_bytes(&self) -> usize {
-        self.static_stack_bound_bytes
-    }
-
-    pub fn caller_text_len(&self) -> usize {
-        self.caller_text_len
-    }
-
-    pub fn whole_linked_text_len(&self) -> usize {
-        self.whole_linked_text_len
-    }
-
-    pub fn callees(&self) -> &[VerifiedLinkedRegallocCallee] {
-        &self.callees
-    }
-
-    pub fn admitted_sw_oleans(&self) -> &[AdmittedStoreWorldCalleeOlean] {
-        &self.admitted_sw_oleans
-    }
+    pub fn frame_bytes(&self) -> usize { self.frame_bytes }
+    pub fn static_stack_bound_bytes(&self) -> usize { self.static_stack_bound_bytes }
+    pub fn caller_text_len(&self) -> usize { self.caller_text_len }
+    pub fn whole_linked_text_len(&self) -> usize { self.whole_linked_text_len }
+    pub fn callees(&self) -> &[VerifiedLinkedRegallocCallee] { &self.callees }
+    pub fn admitted_sw_oleans(&self) -> &[AdmittedStoreWorldCalleeOlean] { &self.admitted_sw_oleans }
 }
 
-/// Ordered element inside `raChildLinkedCallees_<tag>` audited structurally by `ExportDag`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RenderedTransitiveChildMeta {
-    StoreWorld {
-        lean_callee_fn: String,
-        target_offset: usize,
-    },
-    BuiltinFnv1a {
-        target_offset: usize,
-        raw_text_blake3: String,
-    },
+    StoreWorld { lean_callee_fn: String, target_offset: usize },
+    BuiltinFnv1a { target_offset: usize, raw_text_blake3: String },
 }
 
-/// Ordered element inside top-level `raCallees` audited structurally by `ExportDag`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RenderedDirectCalleeMeta {
-    StackStoreWorld {
-        lean_callee_fn: String,
-        target_offset: usize,
-        retag_hash: Option<String>,
-    },
-    BuiltinFnv1a {
-        target_offset: usize,
-        raw_text_blake3: String,
-    },
+    StackStoreWorld { lean_callee_fn: String, target_offset: usize, retag_hash: Option<String> },
+    BuiltinFnv1a { target_offset: usize, raw_text_blake3: String },
 }
 
-/// Metadata for one consumer-emitted child binding theorem (`sw_ra_callee_binding_<tag>`),
-/// used by `release/check.rs` to audit every binding let-value, conjunct, and child byte-chunk
-/// definition in `ExportDag` without re-deriving tag structure.
 #[derive(Clone, Debug)]
 pub struct RenderedChildBindingMeta {
     pub(crate) tag: String,
@@ -429,7 +239,6 @@ pub struct RenderedChildBindingMeta {
     pub(crate) transitive_children: Vec<RenderedTransitiveChildMeta>,
 }
 
-/// Complete consumer-rendered linked regalloc Lean 4.35 module + metadata for `ExportDag` audit.
 #[derive(Clone, Debug)]
 pub struct RenderedRegallocLinkedModule {
     pub mod_name: String,
@@ -448,9 +257,7 @@ pub struct ConsumerRegAllocPlan {
 }
 
 impl ConsumerRegAllocPlan {
-    pub fn frame_bytes(&self) -> usize {
-        self.frame_bytes
-    }
+    pub fn frame_bytes(&self) -> usize { self.frame_bytes }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -475,17 +282,9 @@ pub struct ConsumerRegAllocProg {
 }
 
 impl ConsumerRegAllocProg {
-    pub fn num_slots(&self) -> usize {
-        self.num_slots
-    }
-    pub fn ret_slot(&self) -> usize {
-        self.ret_slot
-    }
+    pub fn num_slots(&self) -> usize { self.num_slots }
+    pub fn ret_slot(&self) -> usize { self.ret_slot }
 }
-
-// ============================================================================
-// Independent Consumer-Owned Verification of `alloc_map` Against `.nssa`
-// ============================================================================
 
 pub struct SlotAccessAudit {
     reads: Vec<usize>,
@@ -499,28 +298,18 @@ impl SlotAccessAudit {
     pub fn audit(prog: &StoreWorldSsaProgram) -> Self {
         let n = prog.num_slots();
         let mut s = Self {
-            reads: vec![0; n],
-            writes: vec![0; n],
-            written_in_cf: vec![false; n],
-            top_level_const: vec![None; n],
-            read_before_const_def: vec![false; n],
+            reads: vec![0; n], writes: vec![0; n], written_in_cf: vec![false; n],
+            top_level_const: vec![None; n], read_before_const_def: vec![false; n],
         };
-        for slot in 0..4.min(n) {
-            s.writes[slot] = 1;
-        }
+        for slot in 0..4.min(n) { s.writes[slot] = 1; }
         s.walk(prog.body(), false);
-        let ret = prog.ret_slot();
-        if ret < n {
-            s.reads[ret] += 1;
-        }
+        if prog.ret_slot() < n { s.reads[prog.ret_slot()] += 1; }
         s
     }
 
     fn note_read(&mut self, slot: usize) {
         if slot < self.reads.len() {
-            if self.top_level_const[slot].is_none() {
-                self.read_before_const_def[slot] = true;
-            }
+            if self.top_level_const[slot].is_none() { self.read_before_const_def[slot] = true; }
             self.reads[slot] += 1;
         }
     }
@@ -528,9 +317,7 @@ impl SlotAccessAudit {
     fn note_write(&mut self, slot: usize, in_cf: bool) {
         if slot < self.writes.len() {
             self.writes[slot] += 1;
-            if in_cf {
-                self.written_in_cf[slot] = true;
-            }
+            if in_cf { self.written_in_cf[slot] = true; }
         }
     }
 
@@ -543,111 +330,39 @@ impl SlotAccessAudit {
                     self.top_level_const[*dst] = Some(*imm);
                 }
             }
-            StoreWorldStmt::Copy { dst, src } => {
-                self.note_read(*src);
+            StoreWorldStmt::Copy { dst, src } => { self.note_read(*src); self.note_write(*dst, in_cf); }
+            StoreWorldStmt::BinOp { op: _, dst, lhs, rhs } => {
+                self.note_read(*lhs); self.note_read(*rhs); self.note_write(*dst, in_cf);
+            }
+            StoreWorldStmt::Load { rc: _, width: _, dst, base, idx }
+            | StoreWorldStmt::LoadBE { rc: _, width: _, dst, base, idx } => {
+                self.note_read(*base); self.note_read(*idx); self.note_write(*dst, in_cf);
+            }
+            StoreWorldStmt::Store { rc: _, width: _, base, idx, val }
+            | StoreWorldStmt::StoreBE { rc: _, width: _, base, idx, val } => {
+                self.note_read(*base); self.note_read(*idx); self.note_read(*val);
+            }
+            StoreWorldStmt::Call { callee_idx: _, callee_hash: _, dst, args }
+            | StoreWorldStmt::CallSW { callee_idx: _, callee_hash: _, dst, args } => {
+                for &a in args { self.note_read(a); }
                 self.note_write(*dst, in_cf);
             }
-            StoreWorldStmt::BinOp {
-                op: _,
-                dst,
-                lhs,
-                rhs,
-            } => {
-                self.note_read(*lhs);
-                self.note_read(*rhs);
-                self.note_write(*dst, in_cf);
+            StoreWorldStmt::IfNz { cond, then_body, else_body } => {
+                self.note_read(*cond); self.walk(then_body, true); self.walk(else_body, true);
             }
-            StoreWorldStmt::Load {
-                rc: _,
-                width: _,
-                dst,
-                base,
-                idx,
+            StoreWorldStmt::ForLoop { count_slot, iter_slot, body } => {
+                self.note_read(*count_slot); self.note_read(*iter_slot);
+                self.note_write(*iter_slot, true); self.walk(body, true);
             }
-            | StoreWorldStmt::LoadBE {
-                rc: _,
-                width: _,
-                dst,
-                base,
-                idx,
-            } => {
-                self.note_read(*base);
-                self.note_read(*idx);
-                self.note_write(*dst, in_cf);
-            }
-            StoreWorldStmt::Store {
-                rc: _,
-                width: _,
-                base,
-                idx,
-                val,
-            }
-            | StoreWorldStmt::StoreBE {
-                rc: _,
-                width: _,
-                base,
-                idx,
-                val,
-            } => {
-                self.note_read(*base);
-                self.note_read(*idx);
-                self.note_read(*val);
-            }
-            StoreWorldStmt::Call {
-                callee_idx: _,
-                callee_hash: _,
-                dst,
-                args,
-            }
-            | StoreWorldStmt::CallSW {
-                callee_idx: _,
-                callee_hash: _,
-                dst,
-                args,
-            } => {
-                for &a in args {
-                    self.note_read(a);
-                }
-                self.note_write(*dst, in_cf);
-            }
-            StoreWorldStmt::IfNz {
-                cond,
-                then_body,
-                else_body,
-            } => {
-                self.note_read(*cond);
-                self.walk(then_body, true);
-                self.walk(else_body, true);
-            }
-            StoreWorldStmt::ForLoop {
-                count_slot,
-                iter_slot,
-                body,
-            } => {
-                self.note_read(*count_slot);
-                self.note_read(*iter_slot);
-                self.note_write(*iter_slot, true);
-                self.walk(body, true);
-            }
-            StoreWorldStmt::Pair(a, b) => {
-                self.walk(a, in_cf);
-                self.walk(b, in_cf);
-            }
+            StoreWorldStmt::Pair(a, b) => { self.walk(a, in_cf); self.walk(b, in_cf); }
         }
     }
 }
 
-enum SlotResolution {
-    Materialized(usize),
-    Const(u64),
-    Dead,
-}
+enum SlotResolution { Materialized(usize), Const(u64), Dead }
 
 fn is_commutative_alu(op: ScalarBinOp) -> bool {
-    matches!(
-        op,
-        ScalarBinOp::Add | ScalarBinOp::Band | ScalarBinOp::Bor | ScalarBinOp::Bxor
-    )
+    matches!(op, ScalarBinOp::Add | ScalarBinOp::Band | ScalarBinOp::Bor | ScalarBinOp::Bxor)
 }
 
 fn simplify_seq(a: LeanRegAllocStmt, b: LeanRegAllocStmt) -> LeanRegAllocStmt {
@@ -661,304 +376,141 @@ fn lower_stmt_for_validator(
     stmt: &StoreWorldStmt,
     resolutions: &[SlotResolution],
 ) -> Result<LeanRegAllocStmt, PccElfError> {
-    let get_res = |slot: usize| -> Result<&SlotResolution, PccElfError> {
-        resolutions.get(slot).ok_or_else(|| {
-            PccElfError::new(
-                "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
-                format!("slot {slot} out of bounds for alloc-map"),
-            )
-        })
+    let get_res = |slot: usize| {
+        resolutions.get(slot).ok_or_else(|| invalid_alloc(format!("slot {slot} out of bounds for alloc-map")))
     };
-    let require_mat = |slot: usize, role: &str| -> Result<usize, PccElfError> {
-        match get_res(slot)? {
-            SlotResolution::Materialized(idx) => Ok(*idx),
-            SlotResolution::Const(_) => Err(PccElfError::new(
-                "E_PCC_REGALLOC_UNSUPPORTED_OP",
-                format!("{role} slot {slot} is const-folded in a position requiring a materialized slot"),
-            )),
-            SlotResolution::Dead => Err(PccElfError::new(
-                "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
-                format!("{role} slot {slot} is marked Dead but referenced in `.nssa`"),
-            )),
-        }
+    let require_mat = |slot: usize, role: &str| match get_res(slot)? {
+        SlotResolution::Materialized(idx) => Ok(*idx),
+        SlotResolution::Const(_) => Err(ra_err("E_PCC_REGALLOC_UNSUPPORTED_OP",
+            format!("{role} slot {slot} is const-folded in a position requiring a materialized slot"))),
+        SlotResolution::Dead => Err(invalid_alloc(format!("{role} slot {slot} is marked Dead but referenced in `.nssa`"))),
     };
 
     match stmt {
         StoreWorldStmt::Nop => Ok(LeanRegAllocStmt::Nop),
         StoreWorldStmt::SetConst { dst, imm } => match get_res(*dst)? {
-            SlotResolution::Const(c) => {
-                if *c != *imm {
-                    return Err(PccElfError::new(
-                        "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
-                        format!(
-                            "alloc-map claims const slot {dst} = {c}, but `.nssa` sets it to {imm}"
-                        ),
-                    ));
-                }
-                Ok(LeanRegAllocStmt::Nop)
-            }
+            SlotResolution::Const(c) if *c == *imm => Ok(LeanRegAllocStmt::Nop),
+            SlotResolution::Const(c) => Err(invalid_alloc(
+                format!("alloc-map claims const slot {dst} = {c}, but `.nssa` sets it to {imm}"))),
             SlotResolution::Dead => Ok(LeanRegAllocStmt::Nop),
-            SlotResolution::Materialized(dst_idx) => Ok(LeanRegAllocStmt::SetConst {
-                dst: *dst_idx,
-                imm: *imm,
-            }),
+            SlotResolution::Materialized(dst) => Ok(LeanRegAllocStmt::SetConst { dst: *dst, imm: *imm }),
         },
         StoreWorldStmt::Copy { dst, src } => match get_res(*dst)? {
             SlotResolution::Dead => Ok(LeanRegAllocStmt::Nop),
-            SlotResolution::Const(_) => Err(PccElfError::new(
-                "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
-                format!("copy destination slot {dst} cannot be const-folded"),
-            )),
-            SlotResolution::Materialized(dst_idx) => match get_res(*src)? {
-                SlotResolution::Materialized(src_idx) => Ok(LeanRegAllocStmt::Copy {
-                    dst: *dst_idx,
-                    src: *src_idx,
-                }),
-                SlotResolution::Const(imm) => Ok(LeanRegAllocStmt::SetConst {
-                    dst: *dst_idx,
-                    imm: *imm,
-                }),
-                SlotResolution::Dead => Err(PccElfError::new(
-                    "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
-                    format!("copy source slot {src} is marked Dead"),
-                )),
+            SlotResolution::Const(_) => Err(invalid_alloc(format!("copy destination slot {dst} cannot be const-folded"))),
+            SlotResolution::Materialized(dst) => match get_res(*src)? {
+                SlotResolution::Materialized(src) => Ok(LeanRegAllocStmt::Copy { dst: *dst, src: *src }),
+                SlotResolution::Const(imm) => Ok(LeanRegAllocStmt::SetConst { dst: *dst, imm: *imm }),
+                SlotResolution::Dead => Err(invalid_alloc(format!("copy source slot {src} is marked Dead"))),
             },
         },
         StoreWorldStmt::BinOp { op, dst, lhs, rhs } => match get_res(*dst)? {
             SlotResolution::Dead => Ok(LeanRegAllocStmt::Nop),
-            SlotResolution::Const(_) => Err(PccElfError::new(
-                "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
-                format!("binop destination slot {dst} cannot be const-folded"),
-            )),
-            SlotResolution::Materialized(dst_idx) => match (get_res(*lhs)?, get_res(*rhs)?) {
-                (SlotResolution::Materialized(l), SlotResolution::Materialized(r)) => {
-                    Ok(LeanRegAllocStmt::BinOp {
-                        op: *op,
-                        dst: *dst_idx,
-                        lhs: *l,
-                        rhs: *r,
-                    })
-                }
-                (SlotResolution::Materialized(l), SlotResolution::Const(imm)) => {
-                    Ok(LeanRegAllocStmt::BinOpImm {
-                        op: *op,
-                        dst: *dst_idx,
-                        lhs: *l,
-                        imm: *imm,
-                    })
-                }
-                (SlotResolution::Const(imm), SlotResolution::Materialized(r))
-                    if is_commutative_alu(*op) =>
-                {
-                    Ok(LeanRegAllocStmt::BinOpImm {
-                        op: *op,
-                        dst: *dst_idx,
-                        lhs: *r,
-                        imm: *imm,
-                    })
-                }
-                _ => Err(PccElfError::new(
-                    "E_PCC_REGALLOC_UNSUPPORTED_OP",
-                    format!(
-                        "binop {:?} on slots ({lhs}, {rhs}) has unsupported const/dead operand combination",
-                        op
-                    ),
-                )),
+            SlotResolution::Const(_) => Err(invalid_alloc(format!("binop destination slot {dst} cannot be const-folded"))),
+            SlotResolution::Materialized(dst) => match (get_res(*lhs)?, get_res(*rhs)?) {
+                (SlotResolution::Materialized(l), SlotResolution::Materialized(r)) =>
+                    Ok(LeanRegAllocStmt::BinOp { op: *op, dst: *dst, lhs: *l, rhs: *r }),
+                (SlotResolution::Materialized(l), SlotResolution::Const(imm)) =>
+                    Ok(LeanRegAllocStmt::BinOpImm { op: *op, dst: *dst, lhs: *l, imm: *imm }),
+                (SlotResolution::Const(imm), SlotResolution::Materialized(r)) if is_commutative_alu(*op) =>
+                    Ok(LeanRegAllocStmt::BinOpImm { op: *op, dst: *dst, lhs: *r, imm: *imm }),
+                _ => Err(ra_err("E_PCC_REGALLOC_UNSUPPORTED_OP",
+                    format!("binop {op:?} on slots ({lhs}, {rhs}) has unsupported const/dead operand combination"))),
             },
         },
-        StoreWorldStmt::Load {
-            rc: _,
-            width,
-            dst,
-            base,
-            idx,
-        } => {
+        StoreWorldStmt::Load { rc: _, width, dst, base, idx } => {
             if *width != LoadWidth::U64 {
-                return Err(PccElfError::new(
-                    "E_PCC_REGALLOC_UNSUPPORTED_OP",
-                    format!(
-                        "X86_64RegAllocSem supports 64-bit loads only (found {:?})",
-                        width
-                    ),
-                ));
+                return Err(ra_err("E_PCC_REGALLOC_UNSUPPORTED_OP",
+                    format!("X86_64RegAllocSem supports 64-bit loads only (found {width:?})")));
             }
-            let dst_idx = require_mat(*dst, "load dst")?;
-            let base_idx = require_mat(*base, "load base")?;
-            let idx_idx = require_mat(*idx, "load idx")?;
             Ok(LeanRegAllocStmt::Load64 {
-                dst: dst_idx,
-                base: base_idx,
-                idx: idx_idx,
+                dst: require_mat(*dst, "load dst")?,
+                base: require_mat(*base, "load base")?,
+                idx: require_mat(*idx, "load idx")?,
             })
         }
-        StoreWorldStmt::Store {
-            rc: _,
-            width,
-            base,
-            idx,
-            val,
-        } => {
+        StoreWorldStmt::Store { rc: _, width, base, idx, val } => {
             if *width != StoreWidth::U64 {
-                return Err(PccElfError::new(
-                    "E_PCC_REGALLOC_UNSUPPORTED_OP",
-                    format!(
-                        "X86_64RegAllocSem supports 64-bit stores only (found {:?})",
-                        width
-                    ),
-                ));
+                return Err(ra_err("E_PCC_REGALLOC_UNSUPPORTED_OP",
+                    format!("X86_64RegAllocSem supports 64-bit stores only (found {width:?})")));
             }
-            let base_idx = require_mat(*base, "store base")?;
-            let idx_idx = require_mat(*idx, "store idx")?;
-            let val_idx = require_mat(*val, "store val")?;
             Ok(LeanRegAllocStmt::Store64 {
-                base: base_idx,
-                idx: idx_idx,
-                val: val_idx,
+                base: require_mat(*base, "store base")?,
+                idx: require_mat(*idx, "store idx")?,
+                val: require_mat(*val, "store val")?,
             })
         }
-        StoreWorldStmt::LoadBE {
-            rc: _,
-            width: _,
-            dst: _,
-            base: _,
-            idx: _,
-        }
-        | StoreWorldStmt::StoreBE {
-            rc: _,
-            width: _,
-            base: _,
-            idx: _,
-            val: _,
-        } => Err(PccElfError::new(
+        StoreWorldStmt::LoadBE { rc: _, width: _, dst: _, base: _, idx: _ }
+        | StoreWorldStmt::StoreBE { rc: _, width: _, base: _, idx: _, val: _ } => Err(ra_err(
             "E_PCC_REGALLOC_UNSUPPORTED_OP",
             "X86_64RegAllocSem does not yet model big-endian byte-swapped loads/stores",
         )),
-        StoreWorldStmt::Call {
-            callee_idx: _,
-            callee_hash: _,
-            dst: _,
-            args: _,
-        }
-        | StoreWorldStmt::CallSW {
-            callee_idx: _,
-            callee_hash: _,
-            dst: _,
-            args: _,
-        } => Err(PccElfError::new(
+        StoreWorldStmt::Call { callee_idx: _, callee_hash: _, dst: _, args: _ }
+        | StoreWorldStmt::CallSW { callee_idx: _, callee_hash: _, dst: _, args: _ } => Err(ra_err(
             "E_PCC_REGALLOC_NON_LEAF",
             "leaf X86_64RegAllocSem lowering does not accept call/call_sw (linked callers must use X86_64RegAllocLinkedSem)",
         )),
-        StoreWorldStmt::IfNz {
-            cond,
-            then_body,
-            else_body,
-        } => {
-            let cond_idx = require_mat(*cond, "ifNz cond")?;
-            let t = lower_stmt_for_validator(then_body, resolutions)?;
-            let e = lower_stmt_for_validator(else_body, resolutions)?;
-            Ok(LeanRegAllocStmt::IfNz {
-                cond: cond_idx,
-                then_body: Box::new(t),
-                else_body: Box::new(e),
-            })
-        }
-        StoreWorldStmt::ForLoop {
-            count_slot,
-            iter_slot,
-            body,
-        } => {
-            let cnt_idx = require_mat(*count_slot, "forLoop count")?;
-            let iter_idx = require_mat(*iter_slot, "forLoop iter")?;
-            let b = lower_stmt_for_validator(body, resolutions)?;
-            Ok(LeanRegAllocStmt::ForLoop {
-                count_slot: cnt_idx,
-                iter_slot: iter_idx,
-                body: Box::new(b),
-            })
-        }
-        StoreWorldStmt::Pair(a, b) => {
-            let la = lower_stmt_for_validator(a, resolutions)?;
-            let lb = lower_stmt_for_validator(b, resolutions)?;
-            Ok(simplify_seq(la, lb))
-        }
+        StoreWorldStmt::IfNz { cond, then_body, else_body } => Ok(LeanRegAllocStmt::IfNz {
+            cond: require_mat(*cond, "ifNz cond")?,
+            then_body: Box::new(lower_stmt_for_validator(then_body, resolutions)?),
+            else_body: Box::new(lower_stmt_for_validator(else_body, resolutions)?),
+        }),
+        StoreWorldStmt::ForLoop { count_slot, iter_slot, body } => Ok(LeanRegAllocStmt::ForLoop {
+            count_slot: require_mat(*count_slot, "forLoop count")?,
+            iter_slot: require_mat(*iter_slot, "forLoop iter")?,
+            body: Box::new(lower_stmt_for_validator(body, resolutions)?),
+        }),
+        StoreWorldStmt::Pair(a, b) => Ok(simplify_seq(
+            lower_stmt_for_validator(a, resolutions)?,
+            lower_stmt_for_validator(b, resolutions)?,
+        )),
     }
 }
 
 pub fn validate_callee_saved_pushed(
     callee_saved_pushed: &[String],
 ) -> Result<(Vec<LeanGpr>, BTreeSet<LeanGpr>), PccElfError> {
-    let mut saved_callee_regs = Vec::with_capacity(callee_saved_pushed.len());
-    let mut saved_set = BTreeSet::new();
+    let mut saved = Vec::with_capacity(callee_saved_pushed.len());
+    let mut set = BTreeSet::new();
     for reg_name in callee_saved_pushed {
         if !CALLEE_SAVED_ALLOC_REGS.contains(&reg_name.as_str()) {
-            return Err(PccElfError::new(
-                "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
-                format!("invalid register `{reg_name}` in callee_saved_pushed"),
-            ));
+            return Err(invalid_alloc(format!("invalid register `{reg_name}` in callee_saved_pushed")));
         }
-        let gpr = LeanGpr::parse_allocatable(reg_name).ok_or_else(|| {
-            PccElfError::new(
-                "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
-                format!("unknown register `{reg_name}` in callee_saved_pushed"),
-            )
-        })?;
-        if !saved_set.insert(gpr) {
-            return Err(PccElfError::new(
-                "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
-                format!("duplicate register `{reg_name}` in callee_saved_pushed"),
-            ));
+        let gpr = LeanGpr::parse_allocatable(reg_name)
+            .ok_or_else(|| invalid_alloc(format!("unknown register `{reg_name}` in callee_saved_pushed")))?;
+        if !set.insert(gpr) {
+            return Err(invalid_alloc(format!("duplicate register `{reg_name}` in callee_saved_pushed")));
         }
-        saved_callee_regs.push(gpr);
+        saved.push(gpr);
     }
-    Ok((saved_callee_regs, saved_set))
+    Ok((saved, set))
 }
 
 pub fn validate_const_folded_slot(
-    idx: usize,
-    arg_count: usize,
-    value: u64,
-    audit: &SlotAccessAudit,
-    map_label: &str,
+    idx: usize, arg_count: usize, value: u64, audit: &SlotAccessAudit, map_label: &str,
 ) -> Result<(), PccElfError> {
     if idx < arg_count {
-        return Err(PccElfError::new(
-            "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
-            format!("entry argument slot {idx} cannot be const-folded"),
-        ));
+        return Err(invalid_alloc(format!("entry argument slot {idx} cannot be const-folded")));
     }
-    if audit.writes[idx] != 1
-        || audit.written_in_cf[idx]
-        || audit.read_before_const_def[idx]
-        || audit.top_level_const[idx] != Some(value)
+    if audit.writes[idx] != 1 || audit.written_in_cf[idx]
+        || audit.read_before_const_def[idx] || audit.top_level_const[idx] != Some(value)
     {
-        return Err(PccElfError::new(
-            "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
-            format!(
-                "{map_label} claims slot {idx} is Const({value}), contradicting `.nssa` source audit"
-            ),
-        ));
+        return Err(invalid_alloc(format!(
+            "{map_label} claims slot {idx} is Const({value}), contradicting `.nssa` source audit"
+        )));
     }
     Ok(())
 }
 
 pub fn validate_alloc_slot_gpr(
-    idx: usize,
-    reg: &str,
-    saved_set: &BTreeSet<LeanGpr>,
+    idx: usize, reg: &str, saved_set: &BTreeSet<LeanGpr>,
 ) -> Result<LeanGpr, PccElfError> {
-    let gpr = LeanGpr::parse_allocatable(reg).ok_or_else(|| {
-        PccElfError::new(
-            "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
-            format!("slot {idx} assigned non-allocatable register `{reg}`"),
-        )
-    })?;
+    let gpr = LeanGpr::parse_allocatable(reg)
+        .ok_or_else(|| invalid_alloc(format!("slot {idx} assigned non-allocatable register `{reg}`")))?;
     if gpr.is_callee_saved() && !saved_set.contains(&gpr) {
-        return Err(PccElfError::new(
-            "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
-            format!(
-                "slot {idx} uses callee-saved register `{reg}` missing from callee_saved_pushed"
-            ),
-        ));
+        return Err(invalid_alloc(format!(
+            "slot {idx} uses callee-saved register `{reg}` missing from callee_saved_pushed"
+        )));
     }
     Ok(gpr)
 }
@@ -969,171 +521,76 @@ pub fn validate_and_build_consumer_plan_and_prog(
 ) -> Result<(ConsumerRegAllocPlan, ConsumerRegAllocProg), PccElfError> {
     // Exhaustive destructuring: ZERO `..` wildcards!
     let RegallocAllocMapInput {
-        ref schema,
-        ref fn_name,
-        ref ssa_blake3,
-        num_slots,
-        ret_slot,
-        ref slot_locations,
-        ref callee_saved_pushed,
-        frame_bytes,
-        static_stack_bound_bytes,
-        ref reg_pool,
-        regs_allocated,
-        spilled_slots,
-        spill_frame_slots,
-        const_folded_slots,
-        fused_cond_slots,
-        dead_slots,
+        ref schema, ref fn_name, ref ssa_blake3, num_slots, ret_slot,
+        ref slot_locations, ref callee_saved_pushed, frame_bytes, static_stack_bound_bytes,
+        ref reg_pool, regs_allocated, spilled_slots, spill_frame_slots,
+        const_folded_slots, fused_cond_slots, dead_slots,
     } = *alloc_map;
 
     if schema != REGALLOC_ALLOC_MAP_SCHEMA {
-        return Err(PccElfError::new(
-            "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
-            format!(
-                "alloc-map schema `{schema}` disagrees with expected `{REGALLOC_ALLOC_MAP_SCHEMA}`"
-            ),
-        ));
+        return Err(invalid_alloc(format!("alloc-map schema `{schema}` disagrees with expected `{REGALLOC_ALLOC_MAP_SCHEMA}`")));
     }
     if fn_name != prog.fn_name() {
-        return Err(PccElfError::new(
-            "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
-            format!(
-                "alloc-map fn_name `{fn_name}` disagrees with `.nssa` fn_name `{}`",
-                prog.fn_name()
-            ),
-        ));
+        return Err(invalid_alloc(format!("alloc-map fn_name `{fn_name}` disagrees with `.nssa` fn_name `{}`", prog.fn_name())));
     }
     if ssa_blake3 != prog.ssa_blake3() {
-        return Err(PccElfError::new(
-            "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
-            format!(
-                "alloc-map ssa_blake3 `{ssa_blake3}` disagrees with `.nssa` ssa_blake3 `{}`",
-                prog.ssa_blake3()
-            ),
-        ));
+        return Err(invalid_alloc(format!("alloc-map ssa_blake3 `{ssa_blake3}` disagrees with `.nssa` ssa_blake3 `{}`", prog.ssa_blake3())));
     }
     if num_slots != prog.num_slots() || num_slots < 4 {
-        return Err(PccElfError::new(
-            "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
-            format!(
-                "alloc-map num_slots ({num_slots}) disagrees with `.nssa` ({}) or < 4",
-                prog.num_slots()
-            ),
-        ));
+        return Err(invalid_alloc(format!("alloc-map num_slots ({num_slots}) disagrees with `.nssa` ({}) or < 4", prog.num_slots())));
     }
     if ret_slot != prog.ret_slot() || ret_slot >= num_slots {
-        return Err(PccElfError::new(
-            "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
-            format!(
-                "alloc-map ret_slot ({ret_slot}) disagrees with `.nssa` ({})",
-                prog.ret_slot()
-            ),
-        ));
+        return Err(invalid_alloc(format!("alloc-map ret_slot ({ret_slot}) disagrees with `.nssa` ({})", prog.ret_slot())));
     }
     if slot_locations.len() != num_slots {
-        return Err(PccElfError::new(
-            "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
-            format!(
-                "alloc-map slot_locations.len() ({}) != num_slots ({num_slots})",
-                slot_locations.len()
-            ),
-        ));
+        return Err(invalid_alloc(format!("alloc-map slot_locations.len() ({}) != num_slots ({num_slots})", slot_locations.len())));
     }
-    let expected_pool: Vec<String> = ALLOCATABLE_REG_NAMES
-        .iter()
-        .map(|s| (*s).to_string())
-        .collect();
+    let expected_pool: Vec<String> = ALLOCATABLE_REG_NAMES.iter().map(|s| (*s).to_string()).collect();
     if reg_pool != &expected_pool {
-        return Err(PccElfError::new(
-            "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
-            format!("alloc-map reg_pool {reg_pool:?} disagrees with expected {expected_pool:?}"),
-        ));
+        return Err(invalid_alloc(format!("alloc-map reg_pool {reg_pool:?} disagrees with expected {expected_pool:?}")));
     }
     if frame_bytes > 120 || frame_bytes % 8 != 0 {
-        return Err(PccElfError::new(
-            "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
-            format!("alloc-map frame_bytes ({frame_bytes}) must be a multiple of 8 and <= 120"),
-        ));
+        return Err(invalid_alloc(format!("alloc-map frame_bytes ({frame_bytes}) must be a multiple of 8 and <= 120")));
     }
 
-    // Validate `callee_saved_pushed` (all unique allocatable callee-saved registers).
     let (saved_callee_regs, saved_set) = validate_callee_saved_pushed(callee_saved_pushed)?;
-
-    let frame_stack_bytes = if frame_bytes > 0 {
-        frame_bytes.saturating_add(8)
-    } else {
-        0
-    };
-    let expected_stack_bound = callee_saved_pushed
-        .len()
-        .saturating_mul(8)
-        .saturating_add(frame_stack_bytes);
+    let frame_stack_bytes = if frame_bytes > 0 { frame_bytes.saturating_add(8) } else { 0 };
+    let expected_stack_bound = callee_saved_pushed.len().saturating_mul(8).saturating_add(frame_stack_bytes);
     if static_stack_bound_bytes != expected_stack_bound {
-        return Err(PccElfError::new(
-            "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
-            format!(
-                "alloc-map static_stack_bound_bytes ({static_stack_bound_bytes}) != expected ({expected_stack_bound})"
-            ),
-        ));
+        return Err(invalid_alloc(format!("alloc-map static_stack_bound_bytes ({static_stack_bound_bytes}) != expected ({expected_stack_bound})")));
     }
 
     let audit = SlotAccessAudit::audit(prog);
-
-    let mut count_reg = 0usize;
-    let mut count_spill = 0usize;
-    let mut count_const = 0usize;
-    let mut count_dead = 0usize;
-
-    let mut compact_slot_locs: Vec<LeanSlotLoc> = Vec::new();
-    let mut seen_locs: BTreeSet<LeanSlotLoc> = BTreeSet::new();
-    let mut resolutions: Vec<SlotResolution> = Vec::with_capacity(num_slots);
+    let (mut count_reg, mut count_spill, mut count_const, mut count_dead) = (0usize, 0usize, 0usize, 0usize);
+    let mut compact_slot_locs = Vec::new();
+    let mut seen_locs = BTreeSet::new();
+    let mut resolutions = Vec::with_capacity(num_slots);
 
     for (idx, entry) in slot_locations.iter().enumerate() {
         let RegallocAllocSlotEntry { slot, ref location } = *entry;
         if slot != idx {
-            return Err(PccElfError::new(
-                "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
-                format!("slot_locations[{idx}] has mismatched slot index {slot}"),
-            ));
+            return Err(invalid_alloc(format!("slot_locations[{idx}] has mismatched slot index {slot}")));
         }
         match location {
             RegallocAllocSlotLoc::Reg { reg } => {
-                let gpr = validate_alloc_slot_gpr(idx, reg, &saved_set)?;
-                let loc = LeanSlotLoc::Reg(gpr);
+                let loc = LeanSlotLoc::Reg(validate_alloc_slot_gpr(idx, reg, &saved_set)?);
                 if !seen_locs.insert(loc) {
-                    return Err(PccElfError::new(
-                        "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
-                        format!(
-                            "register-color collision: register `{reg}` assigned to multiple slots (slot {idx})"
-                        ),
-                    ));
+                    return Err(invalid_alloc(format!("register-color collision: register `{reg}` assigned to multiple slots (slot {idx})")));
                 }
-                let compact_idx = compact_slot_locs.len();
+                resolutions.push(SlotResolution::Materialized(compact_slot_locs.len()));
                 compact_slot_locs.push(loc);
-                resolutions.push(SlotResolution::Materialized(compact_idx));
                 count_reg += 1;
             }
             RegallocAllocSlotLoc::Spill { disp8, fits_disp8 } => {
-                if !*fits_disp8 || *disp8 < 8 || (*disp8 as usize) > frame_bytes || *disp8 % 8 != 0
-                {
-                    return Err(PccElfError::new(
-                        "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
-                        format!(
-                            "slot {idx} has invalid spill disp8={disp8} (fits_disp8={fits_disp8}, frame_bytes={frame_bytes})"
-                        ),
-                    ));
+                if !*fits_disp8 || *disp8 < 8 || (*disp8 as usize) > frame_bytes || *disp8 % 8 != 0 {
+                    return Err(invalid_alloc(format!("slot {idx} has invalid spill disp8={disp8} (fits_disp8={fits_disp8}, frame_bytes={frame_bytes})")));
                 }
                 let loc = LeanSlotLoc::Spill(*disp8);
                 if !seen_locs.insert(loc) {
-                    return Err(PccElfError::new(
-                        "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
-                        format!("spill slot collision at disp8={disp8} (slot {idx})"),
-                    ));
+                    return Err(invalid_alloc(format!("spill slot collision at disp8={disp8} (slot {idx})")));
                 }
-                let compact_idx = compact_slot_locs.len();
+                resolutions.push(SlotResolution::Materialized(compact_slot_locs.len()));
                 compact_slot_locs.push(loc);
-                resolutions.push(SlotResolution::Materialized(compact_idx));
                 count_spill += 1;
             }
             RegallocAllocSlotLoc::Const { value } => {
@@ -1142,27 +599,17 @@ pub fn validate_and_build_consumer_plan_and_prog(
                 count_const += 1;
             }
             RegallocAllocSlotLoc::FusedCond => {
-                return Err(PccElfError::new(
-                    "E_PCC_REGALLOC_UNSUPPORTED_OP",
-                    format!(
-                        "slot {idx} uses FusedCond, which is outside the current X86_64RegAllocSem validator subset"
-                    ),
-                ));
+                return Err(ra_err("E_PCC_REGALLOC_UNSUPPORTED_OP",
+                    format!("slot {idx} uses FusedCond, which is outside the current X86_64RegAllocSem validator subset")));
             }
             RegallocAllocSlotLoc::Dead => {
                 if idx < 4 {
-                    return Err(PccElfError::new(
-                        "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
-                        format!(
-                            "entry argument slot {idx} is marked Dead (X86_64RegAllocSem requires all 4 ABI args materialized)"
-                        ),
-                    ));
+                    return Err(invalid_alloc(format!(
+                        "entry argument slot {idx} is marked Dead (X86_64RegAllocSem requires all 4 ABI args materialized)"
+                    )));
                 }
                 if audit.reads[idx] > 0 || idx == ret_slot {
-                    return Err(PccElfError::new(
-                        "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
-                        format!("slot {idx} is marked Dead in alloc-map but read/returned in `.nssa`"),
-                    ));
+                    return Err(invalid_alloc(format!("slot {idx} is marked Dead in alloc-map but read/returned in `.nssa`")));
                 }
                 resolutions.push(SlotResolution::Dead);
                 count_dead += 1;
@@ -1170,174 +617,84 @@ pub fn validate_and_build_consumer_plan_and_prog(
         }
     }
 
-    if count_reg != regs_allocated
-        || count_spill != spilled_slots
-        || count_const != const_folded_slots
-        || fused_cond_slots != 0
-        || count_dead != dead_slots
+    if count_reg != regs_allocated || count_spill != spilled_slots || count_const != const_folded_slots
+        || fused_cond_slots != 0 || count_dead != dead_slots
         || (count_spill == 0 && spill_frame_slots != 0)
         || (count_spill > 0 && spill_frame_slots == 0)
     {
-        return Err(PccElfError::new(
-            "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
-            "alloc-map summary counts disagree with slot_locations entries",
-        ));
+        return Err(invalid_alloc("alloc-map summary counts disagree with slot_locations entries"));
     }
-
-    // Entry args 0..3 must occupy compact indices 0..3.
     for arg in 0..4 {
-        match resolutions.get(arg) {
-            Some(SlotResolution::Materialized(c)) if *c == arg => {}
-            _ => {
-                return Err(PccElfError::new(
-                    "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
-                    format!("entry argument slot {arg} must map to compact index {arg}"),
-                ));
-            }
+        if !matches!(resolutions.get(arg), Some(SlotResolution::Materialized(c)) if *c == arg) {
+            return Err(invalid_alloc(format!("entry argument slot {arg} must map to compact index {arg}")));
         }
     }
-
     let compact_ret_slot = match resolutions.get(ret_slot) {
         Some(SlotResolution::Materialized(idx)) => *idx,
-        _ => {
-            return Err(PccElfError::new(
-                "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
-                format!("ret_slot ({ret_slot}) must be a materialized register/spill slot"),
-            ));
-        }
+        _ => return Err(invalid_alloc(format!("ret_slot ({ret_slot}) must be a materialized register/spill slot"))),
     };
 
     let body = lower_stmt_for_validator(prog.body(), &resolutions)?;
     let compact_num_slots = compact_slot_locs.len();
-
     Ok((
-        ConsumerRegAllocPlan {
-            slot_locs: compact_slot_locs,
-            saved_callee_regs,
-            frame_bytes,
-        },
-        ConsumerRegAllocProg {
-            num_slots: compact_num_slots,
-            body,
-            ret_slot: compact_ret_slot,
-        },
+        ConsumerRegAllocPlan { slot_locs: compact_slot_locs, saved_callee_regs, frame_bytes },
+        ConsumerRegAllocProg { num_slots: compact_num_slots, body, ret_slot: compact_ret_slot },
     ))
 }
 
-// ============================================================================
-// Consumer-Owned Lean 4.35 Proof Module Renderer (`import X86_64RegAllocSem`)
-// ============================================================================
-
 fn render_lean_binop(op: ScalarBinOp) -> &'static str {
     match op {
-        ScalarBinOp::Add => ".add",
-        ScalarBinOp::Sub => ".sub",
-        ScalarBinOp::Mul => ".mul",
-        ScalarBinOp::Band => ".band",
-        ScalarBinOp::Bor => ".bor",
-        ScalarBinOp::Bxor => ".bxor",
-        ScalarBinOp::Shl => ".shl",
-        ScalarBinOp::Shr => ".shr",
-        ScalarBinOp::Eq => ".eq",
-        ScalarBinOp::Ne => ".ne",
-        ScalarBinOp::Ult => ".ult",
-        ScalarBinOp::Ule => ".ule",
-        ScalarBinOp::Slt => ".slt",
-        ScalarBinOp::Sle => ".sle",
+        ScalarBinOp::Add => ".add", ScalarBinOp::Sub => ".sub", ScalarBinOp::Mul => ".mul",
+        ScalarBinOp::Band => ".band", ScalarBinOp::Bor => ".bor", ScalarBinOp::Bxor => ".bxor",
+        ScalarBinOp::Shl => ".shl", ScalarBinOp::Shr => ".shr", ScalarBinOp::Eq => ".eq",
+        ScalarBinOp::Ne => ".ne", ScalarBinOp::Ult => ".ult", ScalarBinOp::Ule => ".ule",
+        ScalarBinOp::Slt => ".slt", ScalarBinOp::Sle => ".sle",
     }
-}
-
-fn render_lean_bv64(v: u64) -> String {
-    format!("0x{v:x}#64")
 }
 
 fn render_lean_stmt(stmt: &LeanRegAllocStmt, indent: usize) -> String {
     let pad = " ".repeat(indent);
     match stmt {
         LeanRegAllocStmt::Nop => format!("{pad}.nop"),
-        LeanRegAllocStmt::SetConst { dst, imm } => {
-            format!("{pad}.setConst {dst} ({})", render_lean_bv64(*imm))
-        }
+        LeanRegAllocStmt::SetConst { dst, imm } => format!("{pad}.setConst {dst} (0x{imm:x}#64)"),
         LeanRegAllocStmt::Copy { dst, src } => format!("{pad}.copy {dst} {src}"),
-        LeanRegAllocStmt::BinOp { op, dst, lhs, rhs } => {
-            format!("{pad}.binOp {} {dst} {lhs} {rhs}", render_lean_binop(*op))
-        }
-        LeanRegAllocStmt::BinOpImm { op, dst, lhs, imm } => {
-            format!(
-                "{pad}.binOpImm {} {dst} {lhs} ({})",
-                render_lean_binop(*op),
-                render_lean_bv64(*imm)
-            )
-        }
-        LeanRegAllocStmt::Load64 { dst, base, idx } => {
-            format!("{pad}.load64 {dst} {base} {idx}")
-        }
-        LeanRegAllocStmt::Store64 { base, idx, val } => {
-            format!("{pad}.store64 {base} {idx} {val}")
-        }
-        LeanRegAllocStmt::IfNz {
-            cond,
-            then_body,
-            else_body,
-        } => {
-            format!(
-                "{pad}.ifNz {cond}\n{pad}  (\n{}\n{pad}  )\n{pad}  (\n{}\n{pad}  )",
-                render_lean_stmt(then_body, indent + 4),
-                render_lean_stmt(else_body, indent + 4)
-            )
-        }
-        LeanRegAllocStmt::ForLoop {
-            count_slot,
-            iter_slot,
-            body,
-        } => {
-            format!(
-                "{pad}.forLoop {count_slot} {iter_slot}\n{pad}  (\n{}\n{pad}  )",
-                render_lean_stmt(body, indent + 4)
-            )
-        }
-        LeanRegAllocStmt::Seq(a, b) => {
-            format!(
-                "{pad}.seq\n{pad}  (\n{}\n{pad}  )\n{pad}  (\n{}\n{pad}  )",
-                render_lean_stmt(a, indent + 4),
-                render_lean_stmt(b, indent + 4)
-            )
-        }
+        LeanRegAllocStmt::BinOp { op, dst, lhs, rhs } => format!("{pad}.binOp {} {dst} {lhs} {rhs}", render_lean_binop(*op)),
+        LeanRegAllocStmt::BinOpImm { op, dst, lhs, imm } =>
+            format!("{pad}.binOpImm {} {dst} {lhs} (0x{imm:x}#64)", render_lean_binop(*op)),
+        LeanRegAllocStmt::Load64 { dst, base, idx } => format!("{pad}.load64 {dst} {base} {idx}"),
+        LeanRegAllocStmt::Store64 { base, idx, val } => format!("{pad}.store64 {base} {idx} {val}"),
+        LeanRegAllocStmt::IfNz { cond, then_body, else_body } => format!(
+            "{pad}.ifNz {cond}\n{pad}  (\n{}\n{pad}  )\n{pad}  (\n{}\n{pad}  )",
+            render_lean_stmt(then_body, indent + 4), render_lean_stmt(else_body, indent + 4)
+        ),
+        LeanRegAllocStmt::ForLoop { count_slot, iter_slot, body } => format!(
+            "{pad}.forLoop {count_slot} {iter_slot}\n{pad}  (\n{}\n{pad}  )",
+            render_lean_stmt(body, indent + 4)
+        ),
+        LeanRegAllocStmt::Seq(a, b) => format!(
+            "{pad}.seq\n{pad}  (\n{}\n{pad}  )\n{pad}  (\n{}\n{pad}  )",
+            render_lean_stmt(a, indent + 4), render_lean_stmt(b, indent + 4)
+        ),
     }
 }
 
 fn render_lean_chunked_bytes(bytes: &[u8]) -> String {
-    if bytes.is_empty() {
-        return "[]".to_string();
-    }
-    let mut lines = Vec::new();
-    for chunk in bytes.chunks(REGALLOC_LEAN_CHUNK_BYTES) {
-        let items: Vec<String> = chunk.iter().map(|b| format!("0x{b:02x}")).collect();
-        lines.push(format!("    [{}]", items.join(", ")));
-    }
+    if bytes.is_empty() { return "[]".to_string(); }
+    let lines: Vec<String> = bytes.chunks(REGALLOC_LEAN_CHUNK_BYTES)
+        .map(|c| format!("    [{}]", c.iter().map(|b| format!("0x{b:02x}")).collect::<Vec<_>>().join(", ")))
+        .collect();
     format!("List.flatten [\n{}\n  ]", lines.join(",\n"))
 }
 
 pub fn render_regalloc_pcc_lean_module(
-    mod_name: &str,
-    fn_name: &str,
-    plan: &ConsumerRegAllocPlan,
-    prog: &ConsumerRegAllocProg,
+    mod_name: &str, fn_name: &str, plan: &ConsumerRegAllocPlan, prog: &ConsumerRegAllocProg,
     elf_text_bytes: &[u8],
 ) -> String {
-    let slot_locs_str: Vec<String> = plan
-        .slot_locs
-        .iter()
-        .map(|loc| match loc {
-            LeanSlotLoc::Reg(r) => format!(".reg {}", r.lean_ident()),
-            LeanSlotLoc::Spill(d) => format!(".spill {d}"),
-        })
-        .collect();
-    let saved_regs_str: Vec<&'static str> = plan
-        .saved_callee_regs
-        .iter()
-        .map(|r| r.lean_ident())
-        .collect();
+    let slot_locs = plan.slot_locs.iter().map(|loc| match loc {
+        LeanSlotLoc::Reg(r) => format!(".reg {}", r.lean_ident()),
+        LeanSlotLoc::Spill(d) => format!(".spill {d}"),
+    }).collect::<Vec<_>>().join(", ");
+    let saved_regs = plan.saved_callee_regs.iter().map(|r| r.lean_ident()).collect::<Vec<_>>().join(", ");
     let body_str = render_lean_stmt(&prog.body, 4);
     let bytes_str = render_lean_chunked_bytes(elf_text_bytes);
 
@@ -1392,63 +749,31 @@ end {mod_name}
 #print axioms {mod_name}.regalloc_elf_validates
 #print axioms {mod_name}.regalloc_elf_sound
 "#,
-        mod_name = mod_name,
-        fn_name = fn_name,
-        byte_len = elf_text_bytes.len(),
-        bytes_str = bytes_str,
-        slot_locs = slot_locs_str.join(", "),
-        saved_regs = saved_regs_str.join(", "),
-        frame_bytes = plan.frame_bytes,
-        num_slots = prog.num_slots,
-        body_str = body_str,
-        ret_slot = prog.ret_slot,
+        byte_len = elf_text_bytes.len(), frame_bytes = plan.frame_bytes,
+        num_slots = prog.num_slots, ret_slot = prog.ret_slot,
     )
 }
 
-/// Consumer-owned per-callee role, protected-region, affine permit, and owned-effect binding
-/// used to derive permit-aware single-domain `SwImportId`s (`noble-sw-import/v2`) and populate
-/// the authenticated [`ExactImportCatalog`] shared between `os_roles::check_os_node` and linked
-/// PCC verification.
-///
-/// The [`Default`] value preserves Step 1's empty-permit, empty-effect behavior.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SwImportRoleBinding {
-    /// Optional portable `spec_id` override; when `None`, deterministically derived from
-    /// `BLAKE3(PCC_SW_STORE_PORTABLE_SPEC_DOMAIN, portable_prog_blake3)`.
     pub spec_id_override: Option<Blake3Hex>,
-    /// Optional portable contract name; when `None`, defaults to
-    /// `PCC_SW_STORE_CANONICAL_CONTRACT_NAME`.
     pub contract_name: Option<String>,
-    /// Optional explicit per-parameter contract kinds (e.g., `ProtectedRegion(...)`,
-    /// `WritableBuffer`, `AffinePermit { .. }`). When `None`, derived from `entry_pre`.
     pub param_kinds_override: Option<Vec<ParamContractKind>>,
-    /// Affine permit production specification (including `required_op_const`,
-    /// `required_mailbox_consts`, and `bound_request_arg_indices`).
     pub produces_permit: PermitProductionSpec,
-    /// Optional affine permit consumption specification (with non-empty
-    /// `bound_request_arg_indices` when consuming a request-bound permit).
     pub consumes_permit: Option<PermitConsumptionSpec>,
-    /// Owned protected regions, MMIO allowance, exported/consumed permits, and required
-    /// authorities committed inside `SwImportId`.
     pub owned_effects: OwnedEffectSet,
 }
 
 impl Default for SwImportRoleBinding {
     fn default() -> Self {
         Self {
-            spec_id_override: None,
-            contract_name: None,
-            param_kinds_override: None,
-            produces_permit: PermitProductionSpec::None,
-            consumes_permit: None,
+            spec_id_override: None, contract_name: None, param_kinds_override: None,
+            produces_permit: PermitProductionSpec::None, consumes_permit: None,
             owned_effects: OwnedEffectSet::default(),
         }
     }
 }
 
-/// Consumer-owned policy binding authenticated `StoreWorldCalleeStore` programs (keyed strictly
-/// by alpha-invariant `portable_prog_blake3: [u8; 32]`, NEVER by mutable names!) to their
-/// [`SwImportRoleBinding`]s when deriving an [`ExactImportCatalog`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SwImportRolePolicy {
     bindings_by_portable_prog: BTreeMap<[u8; 32], SwImportRoleBinding>,
@@ -1456,162 +781,73 @@ pub struct SwImportRolePolicy {
 }
 
 impl SwImportRolePolicy {
-    /// Create a default policy (unlisted programs fall back to default empty role bindings,
-    /// matching Step 1 callers and tests).
-    pub fn new() -> Self {
-        Self::default()
-    }
+    pub fn new() -> Self { Self::default() }
+    pub fn strict() -> Self { Self { bindings_by_portable_prog: BTreeMap::new(), require_explicit_binding_for_all: true } }
 
-    /// Create a strict policy that FAILS CLOSED if ANY program in `StoreWorldCalleeStore`
-    /// lacks an explicit consumer-owned [`SwImportRoleBinding`].
-    pub fn strict() -> Self {
-        Self {
-            bindings_by_portable_prog: BTreeMap::new(),
-            require_explicit_binding_for_all: true,
-        }
-    }
-
-    /// Validate `binding` against parsed `prog`, bind it by alpha-invariant
-    /// `portable_prog_blake3`, and return the exact derived `SwImportId` so downstream sink
-    /// bindings can pin `required_authority_import_id: Some(auth_id)` directly.
-    pub fn bind_program(
-        &mut self,
-        prog: &StoreWorldSsaProgram,
-        binding: SwImportRoleBinding,
-    ) -> Result<SwImportId, PccElfError> {
+    pub fn bind_program(&mut self, prog: &StoreWorldSsaProgram, binding: SwImportRoleBinding) -> Result<SwImportId, PccElfError> {
         let portable_prog_b3 = compute_portable_store_world_prog_blake3(prog).map_err(|e| {
-            PccElfError::new(
-                "E_PCC_REGALLOC_SELECTOR_MISMATCH",
-                format!(
-                    "failed hashing portable StoreWorld program `{}`: {e}",
-                    prog.fn_name()
-                ),
-            )
+            ra_err("E_PCC_REGALLOC_SELECTOR_MISMATCH", format!("failed hashing portable StoreWorld program `{}`: {e}", prog.fn_name()))
         })?;
         let (import_id, _, _) = derive_sw_import_id_with_role_binding(prog, &binding)?;
         self.bind_portable_prog_blake3(portable_prog_b3, binding)?;
         Ok(import_id)
     }
 
-    /// Bind an explicit [`SwImportRoleBinding`] to a precomputed alpha-invariant
-    /// `portable_prog_blake3`, rejecting conflicting rebindings fail-closed.
-    pub fn bind_portable_prog_blake3(
-        &mut self,
-        portable_prog_blake3: [u8; 32],
-        binding: SwImportRoleBinding,
-    ) -> Result<(), PccElfError> {
+    pub fn bind_portable_prog_blake3(&mut self, portable_prog_blake3: [u8; 32], binding: SwImportRoleBinding) -> Result<(), PccElfError> {
         if let Some(existing) = self.bindings_by_portable_prog.get(&portable_prog_blake3) {
-            if existing == &binding {
-                return Ok(());
-            }
-            return Err(PccElfError::new(
-                "E_PCC_REGALLOC_SELECTOR_MISMATCH",
-                "conflicting SwImportRoleBinding registered for identical portable_prog_blake3",
-            ));
+            return if existing == &binding { Ok(()) } else {
+                Err(ra_err("E_PCC_REGALLOC_SELECTOR_MISMATCH",
+                    "conflicting SwImportRoleBinding registered for identical portable_prog_blake3"))
+            };
         }
-        self.bindings_by_portable_prog
-            .insert(portable_prog_blake3, binding);
+        self.bindings_by_portable_prog.insert(portable_prog_blake3, binding);
         Ok(())
     }
 
-    pub fn binding_for_portable_prog(
-        &self,
-        portable_prog_blake3: &[u8; 32],
-    ) -> Option<&SwImportRoleBinding> {
+    pub fn binding_for_portable_prog(&self, portable_prog_blake3: &[u8; 32]) -> Option<&SwImportRoleBinding> {
         self.bindings_by_portable_prog.get(portable_prog_blake3)
     }
-
-    pub fn is_strict(&self) -> bool {
-        self.require_explicit_binding_for_all
-    }
-
-    pub fn len(&self) -> usize {
-        self.bindings_by_portable_prog.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.bindings_by_portable_prog.is_empty()
-    }
+    pub fn is_strict(&self) -> bool { self.require_explicit_binding_for_all }
+    pub fn len(&self) -> usize { self.bindings_by_portable_prog.len() }
+    pub fn is_empty(&self) -> bool { self.bindings_by_portable_prog.is_empty() }
 }
 
-/// Consumer-owned derived `ExactImportCatalog` + authenticated store record index.
-///
-/// Private fields + NO `Deserialize`: guarantees that `os_roles::check_os_node` and linked
-/// regalloc PCC verification consume the **EXACT SAME** authenticated `ExactImportCatalog`.
-/// Deterministically derive a consumer-owned single-domain `SwImportId` (`noble-sw-import/v2`),
-/// `PortableSwContract`, and `OwnedEffectSet` from a parsed `StoreWorldSsaProgram` and an
-/// explicit [`SwImportRoleBinding`] (supporting `required_op_const`, `required_mailbox_consts`,
-/// non-empty `bound_request_arg_indices`, `PermitConsumptionSpec`, `ProtectedRegion` params,
-/// and arbitrary authenticated leaf roles such as one-shot boot-init leaves).
 pub fn derive_sw_import_id_with_role_binding(
     prog: &StoreWorldSsaProgram,
     binding: &SwImportRoleBinding,
 ) -> Result<(SwImportId, PortableSwContract, OwnedEffectSet), PccElfError> {
     // Exhaustive destructuring: ZERO `..` wildcards!
     let SwImportRoleBinding {
-        ref spec_id_override,
-        ref contract_name,
-        ref param_kinds_override,
-        ref produces_permit,
-        ref consumes_permit,
-        ref owned_effects,
+        ref spec_id_override, ref contract_name, ref param_kinds_override,
+        ref produces_permit, ref consumes_permit, ref owned_effects,
     } = *binding;
 
     let portable_prog_b3 = compute_portable_store_world_prog_blake3(prog).map_err(|e| {
-        PccElfError::new(
-            "E_PCC_REGALLOC_SELECTOR_MISMATCH",
-            format!("failed hashing portable StoreWorld program `{}`: {e}", prog.fn_name()),
-        )
+        ra_err("E_PCC_REGALLOC_SELECTOR_MISMATCH", format!("failed hashing portable StoreWorld program `{}`: {e}", prog.fn_name()))
     })?;
     let spec_id = match spec_id_override {
         Some(explicit) => explicit.clone(),
-        None => {
-            let spec_hex = blake3_domain(PCC_SW_STORE_PORTABLE_SPEC_DOMAIN, &portable_prog_b3);
-            Blake3Hex::parse(&spec_hex).map_err(|e| {
-                PccElfError::new(
-                    "E_PCC_REGALLOC_SELECTOR_MISMATCH",
-                    format!("invalid derived portable spec_id: {e}"),
-                )
-            })?
-        }
+        None => Blake3Hex::parse(&blake3_domain(PCC_SW_STORE_PORTABLE_SPEC_DOMAIN, &portable_prog_b3))
+            .map_err(|e| ra_err("E_PCC_REGALLOC_SELECTOR_MISMATCH", format!("invalid derived portable spec_id: {e}")))?,
     };
-
     let entry_pre = prog.entry_pre();
     let param_kinds = match param_kinds_override {
         Some(explicit) => explicit.clone(),
-        None => {
-            let mut derived = Vec::with_capacity(prog.arity());
-            for arg_idx in 0..prog.arity() {
-                let max_writable = entry_pre
-                    .writable_const
-                    .iter()
-                    .filter_map(|&(a, n)| (a == arg_idx && n > 0 && n < (1u64 << 62)).then_some(n))
-                    .max();
-                let max_readable = entry_pre
-                    .readable_const
-                    .iter()
-                    .filter_map(|&(a, n)| (a == arg_idx && n > 0 && n < (1u64 << 62)).then_some(n))
-                    .max();
-                if let Some(byte_len) = max_writable {
-                    derived.push(ParamContractKind::WritableBuffer { byte_len });
-                } else if let Some(byte_len) = max_readable {
-                    derived.push(ParamContractKind::ReadableBuffer { byte_len });
-                } else {
-                    derived.push(ParamContractKind::Scalar);
-                }
+        None => (0..prog.arity()).map(|arg_idx| {
+            let max_in = |xs: &[(usize, u64)]| xs.iter()
+                .filter_map(|&(a, n)| (a == arg_idx && n > 0 && n < (1u64 << 62)).then_some(n)).max();
+            if let Some(byte_len) = max_in(&entry_pre.writable_const) {
+                ParamContractKind::WritableBuffer { byte_len }
+            } else if let Some(byte_len) = max_in(&entry_pre.readable_const) {
+                ParamContractKind::ReadableBuffer { byte_len }
+            } else {
+                ParamContractKind::Scalar
             }
-            derived
-        }
+        }).collect(),
     };
-
-    let resolved_contract_name = match contract_name {
-        Some(name) => name.clone(),
-        None => PCC_SW_STORE_CANONICAL_CONTRACT_NAME.to_string(),
-    };
-
     let contract = PortableSwContract {
         spec_id,
-        contract_name: resolved_contract_name,
+        contract_name: contract_name.clone().unwrap_or_else(|| PCC_SW_STORE_CANONICAL_CONTRACT_NAME.to_string()),
         arity: prog.arity(),
         param_kinds,
         entry_pre: entry_pre.clone(),
@@ -1620,32 +856,17 @@ pub fn derive_sw_import_id_with_role_binding(
     };
     let owned_effects_cloned = owned_effects.clone();
     let import_id = SwImportId::derive(prog, &contract, &owned_effects_cloned).map_err(|e| {
-        PccElfError::new(
-            "E_PCC_REGALLOC_SELECTOR_MISMATCH",
-            format!(
-                "failed deriving canonical SwImportId for `{}`: {e}",
-                prog.fn_name()
-            ),
-        )
+        ra_err("E_PCC_REGALLOC_SELECTOR_MISMATCH", format!("failed deriving canonical SwImportId for `{}`: {e}", prog.fn_name()))
     })?;
     Ok((import_id, contract, owned_effects_cloned))
 }
 
-/// Deterministically derive the canonical single-domain `SwImportId` (`noble-sw-import/v2`),
-/// `PortableSwContract`, and `OwnedEffectSet` directly from a parsed `StoreWorldSsaProgram`
-/// using the default empty role binding.
-///
-/// The derived identity depends ONLY on portable program semantics + entry preconditions (ZERO
-/// target machine bytes, ZERO function/variable names), and is guaranteed distinct from legacy v1
-/// `raw_text_blake3`/`text_blake3`/`ssa_blake3` domains.
 pub fn derive_canonical_sw_import_id_for_program(
     prog: &StoreWorldSsaProgram,
 ) -> Result<(SwImportId, PortableSwContract, OwnedEffectSet), PccElfError> {
     derive_sw_import_id_with_role_binding(prog, &SwImportRoleBinding::default())
 }
 
-/// Private fuel-determinism lemma for stack-ABI `StoreWorldCallee` executors (needed inside
-/// consumer modules because `X86_64RegAllocLinkedSem.runSWLinkedDet_fuel_det` is private).
 const CONSUMER_RUN_SW_LINKED_DET_FUEL_DET_LEAN: &str = r#"private theorem consumer_runSWLinkedDet_fuel_det
     {linkedImage : List UInt8} {callees : List LinkedCallee}
     {hres : ∀ lc ∈ callees, CalleeResourceSound lc.execFn lc.peakStackFn lc.calleeBytes lc.contract}
@@ -1722,22 +943,12 @@ fn emit_ra_sw_child_binding(
 ) -> Result<(), PccElfError> {
     let EmitRaSwChildBindingInput { mod_name, tag, target_offset, canon_ids, rec, sw_store } = input;
     let StoreWorldCalleeOrigin::CertifiedStoreWorld {
-        depth: _,
-        lean_module: _,
-        lean_callee_fn: _,
-        lean_contract_theorem: _,
-        lean_frame_theorem: _,
-        lean_resource_theorem: _,
-        olean_dir: _,
-        olean_blake3: _,
-        callee_target_offsets,
-        parsed_prog,
-    } = &rec.origin
-    else {
-        return Err(PccElfError::new(
-            "E_SW_STORE_BUILTIN_FORBIDDEN",
-            format!("cannot bind non-CertifiedStoreWorld callee `{}`", rec.canonical_name),
-        ));
+        depth: _, lean_module: _, lean_callee_fn: _, lean_contract_theorem: _,
+        lean_frame_theorem: _, lean_resource_theorem: _, olean_dir: _, olean_blake3: _,
+        callee_target_offsets, parsed_prog,
+    } = &rec.origin else {
+        return Err(ra_err("E_SW_STORE_BUILTIN_FORBIDDEN",
+            format!("cannot bind non-CertifiedStoreWorld callee `{}`", rec.canonical_name)));
     };
 
     imported_sw_mods.insert(canon_ids.lean_module().to_string());
@@ -1751,42 +962,25 @@ fn emit_ra_sw_child_binding(
             let gc_tag = format!("{tag}_{}", gc.callee_idx);
             emit_ra_sw_child_binding(
                 EmitRaSwChildBindingInput {
-                    mod_name,
-                    tag: &gc_tag,
-                    target_offset: gc_target_off,
-                    canon_ids: &gc_ids,
-                    rec: gc_rec,
-                    sw_store,
+                    mod_name, tag: &gc_tag, target_offset: gc_target_off,
+                    canon_ids: &gc_ids, rec: gc_rec, sw_store,
                 },
-                out,
-                imported_sw_mods,
-                child_bindings,
+                out, imported_sw_mods, child_bindings,
             )?;
-            child_sw_entries.insert(
-                gc.callee_idx,
-                (
-                    gc_ids.lean_callee_fn().to_string(),
-                    gc_target_off,
-                    gc_ids.lean_resource_theorem().to_string(),
-                    gc_ids.lean_frame_theorem().to_string(),
-                    gc_tag,
-                ),
-            );
+            child_sw_entries.insert(gc.callee_idx, (
+                gc_ids.lean_callee_fn().to_string(), gc_target_off,
+                gc_ids.lean_resource_theorem().to_string(), gc_ids.lean_frame_theorem().to_string(), gc_tag,
+            ));
         }
     }
 
     emit_sw_child_prog_pre_bytes(
-        out,
-        &format!("-- Consumer-owned child binding & CalleeInterfaceHolds lift for `{}`\n", canon_ids.lean_module()),
-        "ra",
-        tag,
-        parsed_prog,
-        &rec.text_bytes,
-        !child_sw_entries.is_empty(),
+        out, &format!("-- Consumer-owned child binding & CalleeInterfaceHolds lift for `{}`\n", canon_ids.lean_module()),
+        "ra", tag, parsed_prog, &rec.text_bytes, !child_sw_entries.is_empty(),
     )?;
-    let mut child_res_proofs: Vec<String> = Vec::with_capacity(unified.len());
-    let mut child_loc_frame_proofs: Vec<String> = Vec::with_capacity(unified.len());
-    let mut transitive_children: Vec<RenderedTransitiveChildMeta> = Vec::with_capacity(unified.len());
+    let (mut child_res_proofs, mut child_loc_frame_proofs, mut transitive_children) = (
+        Vec::with_capacity(unified.len()), Vec::with_capacity(unified.len()), Vec::with_capacity(unified.len()),
+    );
     for (i, u) in unified.iter().enumerate() {
         let comma = if i + 1 < unified.len() { "," } else { "" };
         match u {
@@ -1795,27 +989,20 @@ fn emit_ra_sw_child_binding(
                 out.push_str(&format!("  ({fn_ident} {off} ymmInit zmmHiInit kInit).linked{comma}\n"));
                 child_res_proofs.push(format!("{res_thm} {off} ymmInit zmmHiInit kInit"));
                 child_loc_frame_proofs.push(format!("⟨raChild_local_{gc_tag} ymmInit zmmHiInit kInit, {frm_thm} {off} ymmInit zmmHiInit kInit⟩"));
-                transitive_children.push(RenderedTransitiveChildMeta::StoreWorld {
-                    lean_callee_fn: fn_ident.clone(),
-                    target_offset: *off,
-                });
+                transitive_children.push(RenderedTransitiveChildMeta::StoreWorld { lean_callee_fn: fn_ident.clone(), target_offset: *off });
             }
             UnifiedStoreWorldCallee::Builtin(b) => {
-                let off = offset_map.get(&b.callee_idx).copied().ok_or_else(|| {
-                    PccElfError::new(
-                        "E_PCC_SW_CALLEE_BINDING_MISMATCH",
-                        format!("StoreWorld callee `{}` missing callee_target_offsets for builtin `{}`", rec.canonical_name, b.canonical_name),
-                    )
-                })?;
+                let off = offset_map.get(&b.callee_idx).copied().ok_or_else(|| ra_err(
+                    "E_PCC_SW_CALLEE_BINDING_MISMATCH",
+                    format!("StoreWorld callee `{}` missing callee_target_offsets for builtin `{}`", rec.canonical_name, b.canonical_name),
+                ))?;
                 let (kind, canon_rec) = resolve_and_validate_builtin_callee(b)
-                    .map_err(|e| PccElfError::new("E_PCC_REGALLOC_CALLEE_HASH_MISMATCH", e.message))?;
+                    .map_err(|e| ra_err("E_PCC_REGALLOC_CALLEE_HASH_MISMATCH", e.message))?;
                 let raw_hex = Blake3Hex::parse(&canon_rec.raw_text_blake3)
-                    .map_err(|e| PccElfError::new("E_PCC_REGALLOC_CALLEE_HASH_MISMATCH", e.message))?;
+                    .map_err(|e| ra_err("E_PCC_REGALLOC_CALLEE_HASH_MISMATCH", e.message))?;
                 if kind != BuiltinCalleeKind::Fnv1aHashU8 {
-                    return Err(PccElfError::new(
-                        "E_PCC_REGALLOC_UNSUPPORTED_CALLEE",
-                        format!("unsupported transitive builtin callee `{kind:?}` inside `{}`", rec.canonical_name),
-                    ));
+                    return Err(ra_err("E_PCC_REGALLOC_UNSUPPORTED_CALLEE",
+                        format!("unsupported transitive builtin callee `{kind:?}` inside `{}`", rec.canonical_name)));
                 }
                 let (_, res_prf) = emit_builtin_linked_callee_entry(out, kind, off, &raw_hex, comma, "")?;
                 child_res_proofs.push(res_prf);
@@ -1823,8 +1010,7 @@ fn emit_ra_sw_child_binding(
                     "⟨(builtinCallee_fnv1a_satisfies_interface {off} \"{raw_hex}\").2.2, fnv1a_frame_preserving \"{raw_hex}\"⟩"
                 ));
                 transitive_children.push(RenderedTransitiveChildMeta::BuiltinFnv1a {
-                    target_offset: off,
-                    raw_text_blake3: raw_hex.as_str().to_string(),
+                    target_offset: off, raw_text_blake3: raw_hex.as_str().to_string(),
                 });
             }
         }
@@ -1834,10 +1020,11 @@ fn emit_ra_sw_child_binding(
     let binding_short = format!("sw_ra_callee_binding_{tag}");
     emit_sw_child_res_and_binding(out, ("ra", &binding_short, tag), target_offset, canon_ids, rec, &child_res_proofs);
 
+    let (cfn, cmod) = (canon_ids.lean_callee_fn(), canon_ids.lean_module());
     out.push_str(&format!(
         "private theorem raChild_local_{tag}\n\
          \x20\x20(ymmInit : YmmReg → Ymm) (zmmHiInit : YmmReg → BitVec 256) (kInit : KReg → BitVec 64) :\n\
-         \x20\x20CalleeMemLocal ({} {target_offset} ymmInit zmmHiInit kInit).linked.contract := by\n\
+         \x20\x20CalleeMemLocal ({cfn} {target_offset} ymmInit zmmHiInit kInit).linked.contract := by\n\
          \x20\x20intro a0 a1 a2 a3 m1 m2 readable writable hag hpre\n\
          \x20\x20have hb := {binding_short} ymmInit zmmHiInit kInit\n\
          \x20\x20dsimp only at hb\n\
@@ -1852,25 +1039,30 @@ fn emit_ra_sw_child_binding(
          \x20\x20\x20\x20raChildProg_{tag}\n\
          \x20\x20\x20\x20((raChildLinkedCallees_{tag} ymmInit zmmHiInit kInit).map LinkedCallee.toLinkEntry)\n\
          \x20\x20\x20\x20raChildEntryPre_{tag}\n\
-         \x20\x20\x20\x20{}.swPreMap\n\
-         \x20\x20\x20\x20({}.sw_check_safe ymmInit zmmHiInit kInit)\n\
-         \x20\x20\x20\x20({}.sw_pre_map_sound ymmInit zmmHiInit kInit)\n\
+         \x20\x20\x20\x20{cmod}.swPreMap\n\
+         \x20\x20\x20\x20({cmod}.sw_check_safe ymmInit zmmHiInit kInit)\n\
+         \x20\x20\x20\x20({cmod}.sw_pre_map_sound ymmInit zmmHiInit kInit)\n\
          \x20\x20\x20\x20initTmp writable hpre\n\
          \x20\x20have hlocs : ∀ e ∈ (raChildLinkedCallees_{tag} ymmInit zmmHiInit kInit).map LinkedCallee.toLinkEntry,\n\
-         \x20\x20\x20\x20CalleeMemLocal e.contract ∧ CalleeFramePreserving e.contract := by\n",
-        canon_ids.lean_callee_fn(),
-        canon_ids.lean_module(),
-        canon_ids.lean_module(),
-        canon_ids.lean_module(),
+         \x20\x20\x20\x20CalleeMemLocal e.contract ∧ CalleeFramePreserving e.contract := by\n"
     ));
     emit_lean_list_mem_proof(
-        out,
-        "e",
-        "he",
-        &format!("raChildLinkedCallees_{tag}, List.map_cons, List.map_nil"),
-        &child_loc_frame_proofs,
-        "    ",
-        false,
+        out, "e", "he", &format!("raChildLinkedCallees_{tag}, List.map_cons, List.map_nil"),
+        &child_loc_frame_proofs, "    ", false,
+    );
+    let fuel_det_case = |vars: &str, proj: &str, fn_name: &str| format!(
+        "  · intro init writable f1 f2 {vars} h1 h2\n\
+         \x20\x20\x20\x20rw [{proj}] at h1 h2\n\
+         \x20\x20\x20\x20simp only [{fn_name}] at h1 h2\n\
+         \x20\x20\x20\x20cases hr1 : runSWLinkedConcreteDetInclusiveState _ _ _ _ f1 _ with\n\
+         \x20\x20\x20\x20| none => rw [hr1] at h1; cases h1\n\
+         \x20\x20\x20\x20| some s1 =>\n\
+         \x20\x20\x20\x20\x20\x20rw [hr1] at h1; injection h1 with hp1; subst hp1\n\
+         \x20\x20\x20\x20\x20\x20cases hr2 : runSWLinkedConcreteDetInclusiveState _ _ _ _ f2 _ with\n\
+         \x20\x20\x20\x20\x20\x20| none => rw [hr2] at h2; cases h2\n\
+         \x20\x20\x20\x20\x20\x20| some s2 =>\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20rw [hr2] at h2; injection h2 with hp2; subst hp2\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20rw [consumer_runSWLinkedDet_fuel_det f1 f2 _ s1 s2 hr1 hr2]\n"
     );
     out.push_str(&format!(
         "  obtain ⟨_, henvEq, hmemEq⟩ := evalStoreWorldStmt_local_rw\n\
@@ -1884,58 +1076,122 @@ fn emit_ra_sw_child_binding(
          \x20\x20\x20\x20exact hmemEq a ⟨r, List.mem_append.mpr (Or.inr hr), hin⟩\n\n\
          private theorem raChild_satisfies_interface_{tag}\n\
          \x20\x20(ymmInit : YmmReg → Ymm) (zmmHiInit : YmmReg → BitVec 256) (kInit : KReg → BitVec 64) :\n\
-         \x20\x20CalleeInterfaceHolds (RALinkedCallee.ofLinkedCallee ({} {target_offset} ymmInit zmmHiInit kInit).linked) := by\n\
+         \x20\x20CalleeInterfaceHolds (RALinkedCallee.ofLinkedCallee ({cfn} {target_offset} ymmInit zmmHiInit kInit).linked) := by\n\
          \x20\x20have hb := {binding_short} ymmInit zmmHiInit kInit\n\
          \x20\x20dsimp only at hb\n\
-         \x20\x20apply storeWorldCallee_satisfies_interface ({} {target_offset} ymmInit zmmHiInit kInit)\n\
-         \x20\x20· intro init writable f1 f2 p1 p2 h1 h2\n\
-         \x20\x20\x20\x20rw [hb.2.2.2.2.1] at h1 h2\n\
-         \x20\x20\x20\x20simp only [execSWLinkedCalleeInclusiveFn] at h1 h2\n\
-         \x20\x20\x20\x20cases hr1 : runSWLinkedConcreteDetInclusiveState _ _ _ _ f1 _ with\n\
-         \x20\x20\x20\x20| none => rw [hr1] at h1; cases h1\n\
-         \x20\x20\x20\x20| some s1 =>\n\
-         \x20\x20\x20\x20\x20\x20rw [hr1] at h1; injection h1 with hp1; subst hp1\n\
-         \x20\x20\x20\x20\x20\x20cases hr2 : runSWLinkedConcreteDetInclusiveState _ _ _ _ f2 _ with\n\
-         \x20\x20\x20\x20\x20\x20| none => rw [hr2] at h2; cases h2\n\
-         \x20\x20\x20\x20\x20\x20| some s2 =>\n\
-         \x20\x20\x20\x20\x20\x20\x20\x20rw [hr2] at h2; injection h2 with hp2; subst hp2\n\
-         \x20\x20\x20\x20\x20\x20\x20\x20rw [consumer_runSWLinkedDet_fuel_det f1 f2 _ s1 s2 hr1 hr2]\n\
-         \x20\x20· intro init writable f1 f2 pk1 pk2 h1 h2\n\
-         \x20\x20\x20\x20rw [hb.2.2.2.2.2] at h1 h2\n\
-         \x20\x20\x20\x20simp only [peakStackSWLinkedCalleeInclusiveFn] at h1 h2\n\
-         \x20\x20\x20\x20cases hr1 : runSWLinkedConcreteDetInclusiveState _ _ _ _ f1 _ with\n\
-         \x20\x20\x20\x20| none => rw [hr1] at h1; cases h1\n\
-         \x20\x20\x20\x20| some s1 =>\n\
-         \x20\x20\x20\x20\x20\x20rw [hr1] at h1; injection h1 with hp1; subst hp1\n\
-         \x20\x20\x20\x20\x20\x20cases hr2 : runSWLinkedConcreteDetInclusiveState _ _ _ _ f2 _ with\n\
-         \x20\x20\x20\x20\x20\x20| none => rw [hr2] at h2; cases h2\n\
-         \x20\x20\x20\x20\x20\x20| some s2 =>\n\
-         \x20\x20\x20\x20\x20\x20\x20\x20rw [hr2] at h2; injection h2 with hp2; subst hp2\n\
-         \x20\x20\x20\x20\x20\x20\x20\x20rw [consumer_runSWLinkedDet_fuel_det f1 f2 _ s1 s2 hr1 hr2]\n\
+         \x20\x20apply storeWorldCallee_satisfies_interface ({cfn} {target_offset} ymmInit zmmHiInit kInit)\n\
+         {}{}\
          \x20\x20· exact raChild_local_{tag} ymmInit zmmHiInit kInit\n\n",
-        canon_ids.lean_callee_fn(),
-        canon_ids.lean_callee_fn(),
+        fuel_det_case("p1 p2", "hb.2.2.2.2.1", "execSWLinkedCalleeInclusiveFn"),
+        fuel_det_case("pk1 pk2", "hb.2.2.2.2.2", "peakStackSWLinkedCalleeInclusiveFn"),
     ));
 
     child_bindings.push(RenderedChildBindingMeta {
-        tag: tag.to_string(),
-        binding_theorem: format!("{mod_name}.{binding_short}"),
-        lean_callee_fn: canon_ids.lean_callee_fn().to_string(),
-        target_offset,
-        raw_text_blake3: rec.raw_text_blake3.as_str().to_string(),
-        arity: rec.arity,
-        text_bytes: rec.text_bytes.clone(),
-        transitive_children,
+        tag: tag.to_string(), binding_theorem: format!("{mod_name}.{binding_short}"),
+        lean_callee_fn: cfn.to_string(), target_offset, raw_text_blake3: rec.raw_text_blake3.as_str().to_string(),
+        arity: rec.arity, text_bytes: rec.text_bytes.clone(), transitive_children,
     });
     Ok(())
 }
 
-/// Render the complete consumer-owned Lean 4.35 verification module importing
-/// `X86_64RegAllocLinkedSem` + ONLY enumerated authenticated child `.olean`s, discharging ALL
-/// `EntryOK` premises (`sw_ra_callee_binding_*`, `checkStoreWorldSafeWithCallees`,
-/// `SWPreMapSound`, `CalleeInterfaceHolds`, `validateRALinked`, `raStaticStackBound`,
-/// `SWEntryPreSat` non-vacuity) and instantiating `validateRALinked_sound` directly on extracted
-/// loader-view ELF64 `.text` bytes!
+const RA_VALIDATE_CONGR_AND_CHECK_SAFE_LEAN: &str = "\
+private theorem ra_link_table_eq\n\
+  (ymmInit : YmmReg → Ymm) (zmmHiInit : YmmReg → BitVec 256) (kInit : KReg → BitVec 64) :\n\
+  (raCallees ymmInit zmmHiInit kInit).map RALinkedCallee.toLinkEntry =\n\
+  raCalleesClosed.map RALinkedCallee.toLinkEntry := rfl\n\n\
+private theorem ra_placed_callees_eq\n\
+  (ymmInit : YmmReg → Ymm) (zmmHiInit : YmmReg → BitVec 256) (kInit : KReg → BitVec 64)\n\
+  (cur : List UInt8) (rest : List (List UInt8)) (pc : Nat) :\n\
+  validatePlacedCallees (raCallees ymmInit zmmHiInit kInit) cur rest pc =\n\
+  validatePlacedCallees raCalleesClosed cur rest pc := rfl\n\n\
+theorem ra_linked_validates_closed :\n\
+  validateRALinked raProg raPlan raCalleesClosed raImageChunks = true := rfl\n\n\
+private theorem ra_validate_congr\n\
+  (prog : StoreWorldProg) (plan : RALinkedPlan)\n\
+  (c1 c2 : List RALinkedCallee) (imageChunks : List (List UInt8))\n\
+  (hmap : c1.map RALinkedCallee.toLinkEntry = c2.map RALinkedCallee.toLinkEntry)\n\
+  (hplaced : ∀ cur rest pc, validatePlacedCallees c1 cur rest pc = validatePlacedCallees c2 cur rest pc) :\n\
+  validateRALinked prog plan c1 imageChunks = validateRALinked prog plan c2 imageChunks := by\n\
+  unfold validateRALinked\n\
+  dsimp only\n\
+  rw [hmap]\n\
+  cases wfRALinkedPlan plan prog && linkTableWellFormed (c2.map RALinkedCallee.toLinkEntry) with\n\
+  | false => rfl\n\
+  | true =>\n\
+    simp only [↓reduceIte]\n\
+    cases consumeLinkedInsts (prologueSaveInsts plan) [] imageChunks 0 with\n\
+    | err => rfl\n\
+    | ok c1' r1' pc1' =>\n\
+      dsimp only\n\
+      cases validatePrologueArgs plan 0 raArgGprs c1' r1' pc1' [] with\n\
+      | err => rfl\n\
+      | ok c2' r2' pc2' v0 =>\n\
+        dsimp only\n\
+        cases validateRALinkedStmt plan (c2.map RALinkedCallee.toLinkEntry) prog.body c2' r2' pc2' v0 with\n\
+        | err => rfl\n\
+        | ok c3' r3' pc3' vEnd =>\n\
+          dsimp only\n\
+          cases vEnd.contains prog.retSlot with\n\
+          | false => rfl\n\
+          | true =>\n\
+            simp only [↓reduceIte]\n\
+            cases plan.loc? prog.retSlot with\n\
+            | none => rfl\n\
+            | some retLoc =>\n\
+              dsimp only\n\
+              cases consumeLinkedInsts (epilogueRestoreInsts plan retLoc) c3' r3' pc3' with\n\
+              | err => rfl\n\
+              | ok c4' r4' pc4' => exact hplaced c4' r4' pc4'\n\n\
+private theorem ra_linked_validates\n\
+  (ymmInit : YmmReg → Ymm) (zmmHiInit : YmmReg → BitVec 256) (kInit : KReg → BitVec 64) :\n\
+  validateRALinked raProg raPlan (raCallees ymmInit zmmHiInit kInit) raImageChunks = true :=\n\
+  (ra_validate_congr raProg raPlan (raCallees ymmInit zmmHiInit kInit) raCalleesClosed raImageChunks\n\
+    (ra_link_table_eq ymmInit zmmHiInit kInit) (ra_placed_callees_eq ymmInit zmmHiInit kInit)).trans ra_linked_validates_closed\n\n\
+theorem ra_check_safe_closed :\n\
+  checkStoreWorldSafeWithCallees raProg (raCalleesClosed.map RALinkedCallee.toLinkEntry) raEntryPre raSWPreMap = true := rfl\n\n\
+private theorem ra_check_safe\n\
+  (ymmInit : YmmReg → Ymm) (zmmHiInit : YmmReg → BitVec 256) (kInit : KReg → BitVec 64) :\n\
+  checkStoreWorldSafeWithCallees raProg ((raCallees ymmInit zmmHiInit kInit).map RALinkedCallee.toLinkEntry) raEntryPre raSWPreMap = true := by\n\
+  rw [ra_link_table_eq ymmInit zmmHiInit kInit]\n\
+  exact ra_check_safe_closed\n\n";
+
+const RA_CONSUMER_SOUND_LEAN: &str = "\
+theorem consumer_ra_linked_pcc_sound\n\
+  (ymmInit : YmmReg → Ymm)\n\
+  (zmmHiInit : YmmReg → BitVec 256)\n\
+  (kInit : KReg → BitVec 64)\n\
+  (init : MemAbiInitState)\n\
+  (writable : List MemRange)\n\
+  (stackLimit : Nat)\n\
+  (stackMem0 : Mem)\n\
+  (havoc : RAHavoc)\n\
+  (halign : init.rsp0.toNat % 16 = 8)\n\
+  (hstack : raStaticStackBound raPlan raProg ((raCallees ymmInit zmmHiInit kInit).map RALinkedCallee.toLinkEntry) ≤ stackLimit)\n\
+  (hdisj : StackMemDisjoint init.rsp0 stackLimit init.readable writable)\n\
+  (hpre : SWEntryPreSat raEntryPre init writable) :\n\
+  ∃ (steps : Nat) (post : RALinkedState),\n\
+    ExecRALinked raImageChunks.flatten (raCallees ymmInit zmmHiInit kInit)\n\
+      init.readable writable havoc steps\n\
+      (mkInitialRAState init stackLimit stackMem0) post ∧\n\
+    steps ≤ raCallerStepBound raProg raPlan\n\
+      ((raCallees ymmInit zmmHiInit kInit).map RALinkedCallee.toLinkEntry)\n\
+      init.rdi init.rsi init.rdx init.rcx init.mem0 ∧\n\
+    LinkedPost raProg raPlan (raCallees ymmInit zmmHiInit kInit)\n\
+      init writable stackLimit post := by\n\
+  have hsafe := checkStoreWorldSafeWithCallees_sound\n\
+    raProg\n\
+    ((raCallees ymmInit zmmHiInit kInit).map RALinkedCallee.toLinkEntry)\n\
+    raEntryPre\n\
+    raSWPreMap\n\
+    (ra_check_safe ymmInit zmmHiInit kInit)\n\
+    (ra_sw_pre_map_sound ymmInit zmmHiInit kInit)\n\
+    init writable hpre\n\
+  exact validateRALinked_sound\n\
+    raProg raPlan (raCallees ymmInit zmmHiInit kInit) raImageChunks\n\
+    (ra_linked_validates ymmInit zmmHiInit kInit)\n\
+    init writable stackLimit stackMem0 havoc\n\
+    ⟨halign, hstack, hdisj, hsafe.2, ra_callees_interface_holds ymmInit zmmHiInit kInit⟩\n\n";
+
 pub fn render_regalloc_linked_pcc_lean_module(
     parsed: &StoreWorldSsaProgram,
     plan: &ValidatedLinkedRegallocPlan,
@@ -1946,74 +1202,39 @@ pub fn render_regalloc_linked_pcc_lean_module(
     let raw_text_blake3 = blake3::hash(elf_text_bytes).to_hex().to_string();
     let mod_id_hash = blake3_domain(
         "noble-pcc-regalloc-linked-mod/v1",
-        format!(
-            "{}:{}:{}:{}",
-            parsed.fn_name(),
-            parsed.ssa_blake3(),
-            raw_text_blake3,
-            alloc_map_blake3
-        )
-        .as_bytes(),
+        format!("{}:{}:{raw_text_blake3}:{alloc_map_blake3}", parsed.fn_name(), parsed.ssa_blake3()).as_bytes(),
     );
     let mod_name = format!("NoblePccRegAllocLinked_{}", &mod_id_hash[..16]);
 
-    let mut imported_sw_mods: BTreeSet<String> = BTreeSet::new();
-    let mut child_bindings_src = String::new();
-    let mut child_bindings: Vec<RenderedChildBindingMeta> = Vec::new();
-    let mut has_stack_sw_child = false;
-    let mut has_retagged_sw_child = false;
-
+    let (mut imported_sw_mods, mut child_bindings_src, mut child_bindings) =
+        (BTreeSet::new(), String::new(), Vec::new());
+    let (mut has_stack_sw_child, mut has_retagged_sw_child) = (false, false);
     for c in &plan.callees {
-        if let VerifiedLinkedCalleeKind::StackStoreWorld {
-            ref binding,
-            selector_kind,
-            call_site_hash: _,
-        } = c.kind
-        {
+        if let VerifiedLinkedCalleeKind::StackStoreWorld { ref binding, selector_kind, call_site_hash: _ } = c.kind {
             has_stack_sw_child = true;
-            if selector_kind == RegallocCalleeSelectorKindInput::SwImportId {
-                has_retagged_sw_child = true;
-            }
-            let tag = c.callee_idx.to_string();
+            if selector_kind == RegallocCalleeSelectorKindInput::SwImportId { has_retagged_sw_child = true; }
             emit_ra_sw_child_binding(
                 EmitRaSwChildBindingInput {
-                    mod_name: &mod_name,
-                    tag: &tag,
-                    target_offset: c.target_offset,
-                    canon_ids: &binding.canon_ids,
-                    rec: &binding.record,
-                    sw_store,
+                    mod_name: &mod_name, tag: &c.callee_idx.to_string(),
+                    target_offset: c.target_offset, canon_ids: &binding.canon_ids,
+                    rec: &binding.record, sw_store,
                 },
-                &mut child_bindings_src,
-                &mut imported_sw_mods,
-                &mut child_bindings,
+                &mut child_bindings_src, &mut imported_sw_mods, &mut child_bindings,
             )?;
         }
     }
 
-    let mut out =
-        String::with_capacity(elf_text_bytes.len() * 6 + child_bindings_src.len() + 8192);
-    out.push_str("/- Consumer-owned hash-pinned Noble PCC verification module (`verify-store-world-regalloc-pcc` linked). -/\n");
-    out.push_str("import X86_64RegAllocLinkedSem\n");
-    for child_mod in &imported_sw_mods {
-        out.push_str(&format!("import {child_mod}\n"));
-    }
-    out.push('\n');
-    out.push_str("open NobleMemSem\n");
-    out.push_str("open X86_64MemSem\n");
-    out.push_str("open X86_64Avx2Sem\n");
-    out.push_str("open X86_64CallLinkSem\n");
-    out.push_str("open X86_64StoreWorldSem\n");
-    out.push_str("open X86_64RegAllocLinkedSem\n");
-    out.push_str("open X86_64RegAllocSem (Gpr)\n\n");
-    out.push_str("set_option maxRecDepth 65536\n");
-    out.push_str("set_option maxHeartbeats 16000000\n");
-    out.push_str("set_option linter.unusedVariables false\n\n");
+    let mut out = String::with_capacity(elf_text_bytes.len() * 6 + child_bindings_src.len() + 8192);
+    out.push_str("/- Consumer-owned hash-pinned Noble PCC verification module (`verify-store-world-regalloc-pcc` linked). -/\nimport X86_64RegAllocLinkedSem\n");
+    for child_mod in &imported_sw_mods { out.push_str(&format!("import {child_mod}\n")); }
+    out.push_str(
+        "\nopen NobleMemSem\nopen X86_64MemSem\nopen X86_64Avx2Sem\nopen X86_64CallLinkSem\n\
+         open X86_64StoreWorldSem\nopen X86_64RegAllocLinkedSem\nopen X86_64RegAllocSem (Gpr)\n\n\
+         set_option maxRecDepth 65536\nset_option maxHeartbeats 16000000\n\
+         set_option linter.unusedVariables false\n\n"
+    );
     out.push_str(&format!("namespace {mod_name}\n\n"));
-
-    if has_stack_sw_child {
-        out.push_str(CONSUMER_RUN_SW_LINKED_DET_FUEL_DET_LEAN);
-    }
+    if has_stack_sw_child { out.push_str(CONSUMER_RUN_SW_LINKED_DET_FUEL_DET_LEAN); }
     if has_retagged_sw_child {
         out.push_str(
             "def retagRACalleeHash (lc : RALinkedCallee) (newHash : String) : RALinkedCallee :=\n\
@@ -2023,232 +1244,92 @@ pub fn render_regalloc_linked_pcc_lean_module(
              \x20\x20\x20\x20CalleeInterfaceHolds (retagRACalleeHash lc newHash) := h\n\n",
         );
     }
-    if !child_bindings_src.is_empty() {
-        out.push_str(&child_bindings_src);
-    }
+    out.push_str(&child_bindings_src);
 
-    // 1. Consumer-parsed caller `StoreWorldProg`, `StoreWorldEntryPre`, `RALinkedPlan`, and ELF bytes.
     out.push_str(&format!(
         "def raProg : StoreWorldProg where\n  numSlots := {}\n  frameBytes := {}\n  retSlot := {}\n  body :=\n    ",
-        parsed.num_slots(),
-        parsed.frame_bytes(),
-        parsed.ret_slot()
+        parsed.num_slots(), parsed.frame_bytes(), parsed.ret_slot()
     ));
     fmt_lean_sw_stmt(parsed.body(), &mut out, 6);
-    out.push_str("\n\n");
-
-    out.push_str("def raEntryPre : StoreWorldEntryPre where\n");
+    out.push_str("\n\ndef raEntryPre : StoreWorldEntryPre where\n");
     fmt_lean_sw_entry_pre(parsed.entry_pre(), &mut out)?;
     out.push('\n');
 
-    let slot_locs_lean: Vec<String> = plan
-        .slot_locs
-        .iter()
-        .map(|loc| match *loc {
-            LeanLinkedSlotLoc::Reg(g) => format!("RALinkedSlotLoc.reg {}", g.lean_ident()),
-            LeanLinkedSlotLoc::Spill(d) => format!("RALinkedSlotLoc.spill {d}"),
-            LeanLinkedSlotLoc::Const(v) => format!("RALinkedSlotLoc.const (0x{v:016x}#64)"),
-        })
-        .collect();
-    let saved_regs_lean: Vec<&'static str> = plan
-        .saved_callee_regs
-        .iter()
-        .map(|g| g.lean_ident())
-        .collect();
+    let slot_locs_lean = plan.slot_locs.iter().map(|loc| match *loc {
+        LeanLinkedSlotLoc::Reg(g) => format!("RALinkedSlotLoc.reg {}", g.lean_ident()),
+        LeanLinkedSlotLoc::Spill(d) => format!("RALinkedSlotLoc.spill {d}"),
+        LeanLinkedSlotLoc::Const(v) => format!("RALinkedSlotLoc.const (0x{v:016x}#64)"),
+    }).collect::<Vec<_>>().join(", ");
+    let saved_regs_lean = plan.saved_callee_regs.iter().map(|g| g.lean_ident()).collect::<Vec<_>>().join(", ");
     out.push_str(&format!(
-        "def raPlan : RALinkedPlan where\n  numSlots := {}\n  argCount := {}\n  slotLocs := [{}]\n  savedRegs := [{}]\n  frameBytes := {}\n\n",
-        plan.num_slots,
-        plan.arg_count,
-        slot_locs_lean.join(", "),
-        saved_regs_lean.join(", "),
-        plan.frame_bytes
+        "def raPlan : RALinkedPlan where\n  numSlots := {}\n  argCount := {}\n  slotLocs := [{slot_locs_lean}]\n  savedRegs := [{saved_regs_lean}]\n  frameBytes := {}\n\n\
+         def raImageChunks : List (List UInt8) :=\n{}\n\n",
+        plan.num_slots, plan.arg_count, plan.frame_bytes, format_lean_byte_chunks(elf_text_bytes)
     ));
 
-    out.push_str("def raImageChunks : List (List UInt8) :=\n");
-    out.push_str(&format_lean_byte_chunks(elf_text_bytes));
-    out.push_str("\n\n");
-
-    // 2. Placed `RALinkedCallee` table parameterized universally over `(ymmInit, zmmHiInit, kInit)`.
-    let nc = if has_stack_sw_child {
-        "noncomputable "
-    } else {
-        ""
-    };
+    let nc = if has_stack_sw_child { "noncomputable " } else { "" };
     out.push_str(&format!(
-        "{nc}def raCallees\n\
-         \x20\x20(ymmInit : YmmReg → Ymm) (zmmHiInit : YmmReg → BitVec 256) (kInit : KReg → BitVec 64) :\n\
-         \x20\x20List RALinkedCallee := [\n"
+        "{nc}def raCallees\n  (ymmInit : YmmReg → Ymm) (zmmHiInit : YmmReg → BitVec 256) (kInit : KReg → BitVec 64) :\n  List RALinkedCallee := [\n"
     ));
-    let mut iface_proofs: Vec<String> = Vec::with_capacity(plan.callees.len());
-    let mut pre_map_entries: Vec<(usize, String)> = Vec::new();
-    let mut pre_sound_proofs: Vec<(usize, String)> = Vec::new();
-    let mut direct_callees: Vec<RenderedDirectCalleeMeta> = Vec::with_capacity(plan.callees.len());
+    let (mut iface_proofs, mut pre_map_entries, mut pre_sound_proofs, mut direct_callees) = (
+        Vec::with_capacity(plan.callees.len()), Vec::new(), Vec::new(), Vec::with_capacity(plan.callees.len()),
+    );
     for (i, c) in plan.callees.iter().enumerate() {
         let comma = if i + 1 < plan.callees.len() { "," } else { "" };
         match &c.kind {
-            VerifiedLinkedCalleeKind::StackStoreWorld {
-                binding,
-                selector_kind,
-                call_site_hash,
-            } => {
-                let swc_expr = format!(
-                    "({} {} ymmInit zmmHiInit kInit)",
-                    binding.canon_ids.lean_callee_fn(),
-                    c.target_offset
-                );
+            VerifiedLinkedCalleeKind::StackStoreWorld { binding, selector_kind, call_site_hash } => {
+                let cfn = binding.canon_ids.lean_callee_fn();
+                let swc_expr = format!("({cfn} {} ymmInit zmmHiInit kInit)", c.target_offset);
                 let base_ra_expr = format!("RALinkedCallee.ofLinkedCallee {swc_expr}.linked");
-                match selector_kind {
-                    RegallocCalleeSelectorKindInput::RawTextBlake3 => {
-                        out.push_str(&format!("  {base_ra_expr}{comma}\n"));
-                        iface_proofs.push(format!(
-                            "raChild_satisfies_interface_{} ymmInit zmmHiInit kInit",
-                            c.callee_idx
-                        ));
-                        direct_callees.push(RenderedDirectCalleeMeta::StackStoreWorld {
-                            lean_callee_fn: binding.canon_ids.lean_callee_fn().to_string(),
-                            target_offset: c.target_offset,
-                            retag_hash: None,
-                        });
-                    }
-                    RegallocCalleeSelectorKindInput::SwImportId => {
-                        out.push_str(&format!(
-                            "  retagRACalleeHash ({base_ra_expr}) \"{call_site_hash}\"{comma}\n"
-                        ));
-                        iface_proofs.push(format!(
-                            "retagRACalleeHash_interface ({base_ra_expr}) \"{call_site_hash}\" (raChild_satisfies_interface_{} ymmInit zmmHiInit kInit)",
-                            c.callee_idx
-                        ));
-                        direct_callees.push(RenderedDirectCalleeMeta::StackStoreWorld {
-                            lean_callee_fn: binding.canon_ids.lean_callee_fn().to_string(),
-                            target_offset: c.target_offset,
-                            retag_hash: Some(call_site_hash.clone()),
-                        });
-                    }
-                }
+                let (entry, prf, retag_hash) = match selector_kind {
+                    RegallocCalleeSelectorKindInput::RawTextBlake3 => (
+                        base_ra_expr,
+                        format!("raChild_satisfies_interface_{} ymmInit zmmHiInit kInit", c.callee_idx),
+                        None,
+                    ),
+                    RegallocCalleeSelectorKindInput::SwImportId => (
+                        format!("retagRACalleeHash ({base_ra_expr}) \"{call_site_hash}\""),
+                        format!("retagRACalleeHash_interface ({base_ra_expr}) \"{call_site_hash}\" (raChild_satisfies_interface_{} ymmInit zmmHiInit kInit)", c.callee_idx),
+                        Some(call_site_hash.clone()),
+                    ),
+                };
+                out.push_str(&format!("  {entry}{comma}\n"));
+                iface_proofs.push(prf);
+                direct_callees.push(RenderedDirectCalleeMeta::StackStoreWorld {
+                    lean_callee_fn: cfn.to_string(), target_offset: c.target_offset, retag_hash,
+                });
                 pre_map_entries.push((c.callee_idx, format!("raChildEntryPre_{}", c.callee_idx)));
                 pre_sound_proofs.push((c.callee_idx, format!("{swc_expr}.pre_sound")));
             }
             VerifiedLinkedCalleeKind::BuiltinFnv1a { raw_text_blake3 } => {
-                out.push_str(&format!(
-                    "  fnv1aRACallee {} \"{raw_text_blake3}\"{comma}\n",
-                    c.target_offset
-                ));
-                iface_proofs.push(format!(
-                    "builtinCallee_fnv1a_satisfies_interface {} \"{raw_text_blake3}\"",
-                    c.target_offset
-                ));
+                out.push_str(&format!("  fnv1aRACallee {} \"{raw_text_blake3}\"{comma}\n", c.target_offset));
+                iface_proofs.push(format!("builtinCallee_fnv1a_satisfies_interface {} \"{raw_text_blake3}\"", c.target_offset));
                 direct_callees.push(RenderedDirectCalleeMeta::BuiltinFnv1a {
-                    target_offset: c.target_offset,
-                    raw_text_blake3: raw_text_blake3.clone(),
+                    target_offset: c.target_offset, raw_text_blake3: raw_text_blake3.clone(),
                 });
             }
         }
     }
-    out.push_str("]\n\n");
-
     out.push_str(&format!(
-        "{nc}def raCalleesClosed : List RALinkedCallee :=\n  raCallees (fun _ => 0#256) (fun _ => 0#256) (fun _ => 0#64)\n\n"
+        "]\n\n{nc}def raCalleesClosed : List RALinkedCallee :=\n  raCallees (fun _ => 0#256) (fun _ => 0#256) (fun _ => 0#64)\n\n\
+         def raSWPreMap : List (Nat × StoreWorldEntryPre) := [\n"
     ));
-
-    out.push_str("def raSWPreMap : List (Nat × StoreWorldEntryPre) := [\n");
     for (i, (cidx, pre_ident)) in pre_map_entries.iter().enumerate() {
-        let comma = if i + 1 < pre_map_entries.len() {
-            ","
-        } else {
-            ""
-        };
+        let comma = if i + 1 < pre_map_entries.len() { "," } else { "" };
         out.push_str(&format!("  ({cidx}, {pre_ident}){comma}\n"));
     }
     out.push_str("]\n\n");
-
-    // 3. Closed-term reflective checks + O(1) congruence over `(ymmInit, zmmHiInit, kInit)`.
-    out.push_str(
-        "private theorem ra_link_table_eq\n\
-         \x20\x20(ymmInit : YmmReg → Ymm) (zmmHiInit : YmmReg → BitVec 256) (kInit : KReg → BitVec 64) :\n\
-         \x20\x20(raCallees ymmInit zmmHiInit kInit).map RALinkedCallee.toLinkEntry =\n\
-         \x20\x20raCalleesClosed.map RALinkedCallee.toLinkEntry := rfl\n\n\
-         private theorem ra_placed_callees_eq\n\
-         \x20\x20(ymmInit : YmmReg → Ymm) (zmmHiInit : YmmReg → BitVec 256) (kInit : KReg → BitVec 64)\n\
-         \x20\x20(cur : List UInt8) (rest : List (List UInt8)) (pc : Nat) :\n\
-         \x20\x20validatePlacedCallees (raCallees ymmInit zmmHiInit kInit) cur rest pc =\n\
-         \x20\x20validatePlacedCallees raCalleesClosed cur rest pc := rfl\n\n\
-         theorem ra_linked_validates_closed :\n\
-         \x20\x20validateRALinked raProg raPlan raCalleesClosed raImageChunks = true := rfl\n\n\
-         private theorem ra_validate_congr\n\
-         \x20\x20(prog : StoreWorldProg) (plan : RALinkedPlan)\n\
-         \x20\x20(c1 c2 : List RALinkedCallee) (imageChunks : List (List UInt8))\n\
-         \x20\x20(hmap : c1.map RALinkedCallee.toLinkEntry = c2.map RALinkedCallee.toLinkEntry)\n\
-         \x20\x20(hplaced : ∀ cur rest pc, validatePlacedCallees c1 cur rest pc = validatePlacedCallees c2 cur rest pc) :\n\
-         \x20\x20validateRALinked prog plan c1 imageChunks = validateRALinked prog plan c2 imageChunks := by\n\
-         \x20\x20unfold validateRALinked\n\
-         \x20\x20dsimp only\n\
-         \x20\x20rw [hmap]\n\
-         \x20\x20cases wfRALinkedPlan plan prog && linkTableWellFormed (c2.map RALinkedCallee.toLinkEntry) with\n\
-         \x20\x20| false => rfl\n\
-         \x20\x20| true =>\n\
-         \x20\x20\x20\x20simp only [↓reduceIte]\n\
-         \x20\x20\x20\x20cases consumeLinkedInsts (prologueSaveInsts plan) [] imageChunks 0 with\n\
-         \x20\x20\x20\x20| err => rfl\n\
-         \x20\x20\x20\x20| ok c1' r1' pc1' =>\n\
-         \x20\x20\x20\x20\x20\x20dsimp only\n\
-         \x20\x20\x20\x20\x20\x20cases validatePrologueArgs plan 0 raArgGprs c1' r1' pc1' [] with\n\
-         \x20\x20\x20\x20\x20\x20| err => rfl\n\
-         \x20\x20\x20\x20\x20\x20| ok c2' r2' pc2' v0 =>\n\
-         \x20\x20\x20\x20\x20\x20\x20\x20dsimp only\n\
-         \x20\x20\x20\x20\x20\x20\x20\x20cases validateRALinkedStmt plan (c2.map RALinkedCallee.toLinkEntry) prog.body c2' r2' pc2' v0 with\n\
-         \x20\x20\x20\x20\x20\x20\x20\x20| err => rfl\n\
-         \x20\x20\x20\x20\x20\x20\x20\x20| ok c3' r3' pc3' vEnd =>\n\
-         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20dsimp only\n\
-         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20cases vEnd.contains prog.retSlot with\n\
-         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20| false => rfl\n\
-         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20| true =>\n\
-         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20simp only [↓reduceIte]\n\
-         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20cases plan.loc? prog.retSlot with\n\
-         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20| none => rfl\n\
-         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20| some retLoc =>\n\
-         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20dsimp only\n\
-         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20cases consumeLinkedInsts (epilogueRestoreInsts plan retLoc) c3' r3' pc3' with\n\
-         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20| err => rfl\n\
-         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20| ok c4' r4' pc4' => exact hplaced c4' r4' pc4'\n\n\
-         private theorem ra_linked_validates\n\
-         \x20\x20(ymmInit : YmmReg → Ymm) (zmmHiInit : YmmReg → BitVec 256) (kInit : KReg → BitVec 64) :\n\
-         \x20\x20validateRALinked raProg raPlan (raCallees ymmInit zmmHiInit kInit) raImageChunks = true :=\n\
-         \x20\x20(ra_validate_congr raProg raPlan (raCallees ymmInit zmmHiInit kInit) raCalleesClosed raImageChunks\n\
-         \x20\x20\x20\x20(ra_link_table_eq ymmInit zmmHiInit kInit) (ra_placed_callees_eq ymmInit zmmHiInit kInit)).trans ra_linked_validates_closed\n\n",
-    );
-
-    out.push_str(
-        "theorem ra_check_safe_closed :\n\
-         \x20\x20checkStoreWorldSafeWithCallees raProg (raCalleesClosed.map RALinkedCallee.toLinkEntry) raEntryPre raSWPreMap = true := rfl\n\n\
-         private theorem ra_check_safe\n\
-         \x20\x20(ymmInit : YmmReg → Ymm) (zmmHiInit : YmmReg → BitVec 256) (kInit : KReg → BitVec 64) :\n\
-         \x20\x20checkStoreWorldSafeWithCallees raProg ((raCallees ymmInit zmmHiInit kInit).map RALinkedCallee.toLinkEntry) raEntryPre raSWPreMap = true := by\n\
-         \x20\x20rw [ra_link_table_eq ymmInit zmmHiInit kInit]\n\
-         \x20\x20exact ra_check_safe_closed\n\n",
-    );
+    out.push_str(RA_VALIDATE_CONGR_AND_CHECK_SAFE_LEAN);
 
     let static_stack = plan.static_stack_bound_bytes;
     out.push_str(&format!(
         "theorem ra_static_stack_bound_closed :\n\
-         \x20\x20raStaticStackBound raPlan raProg (raCalleesClosed.map RALinkedCallee.toLinkEntry) = {static_stack} := rfl\n\n"
-    ));
-
-    out.push_str(
-        "theorem ra_sw_pre_map_sound\n\
+         \x20\x20raStaticStackBound raPlan raProg (raCalleesClosed.map RALinkedCallee.toLinkEntry) = {static_stack} := rfl\n\n\
+         theorem ra_sw_pre_map_sound\n\
          \x20\x20(ymmInit : YmmReg → Ymm) (zmmHiInit : YmmReg → BitVec 256) (kInit : KReg → BitVec 64) :\n\
-         \x20\x20SWPreMapSound ((raCallees ymmInit zmmHiInit kInit).map RALinkedCallee.toLinkEntry) raSWPreMap := by\n",
-    );
-    if pre_sound_proofs.is_empty() {
-        out.push_str("  exact SWPreMapSound.nil _\n\n");
-    } else {
-        out.push_str("  unfold raSWPreMap\n");
-        for (cidx, pre_prf) in &pre_sound_proofs {
-            out.push_str(&format!(
-                "  refine SWPreMapSound.cons (idx := {cidx}) (hget := rfl) (hpre := {pre_prf}) ?_\n"
-            ));
-        }
-        out.push_str("  exact SWPreMapSound.nil _\n\n");
-    }
+         \x20\x20SWPreMapSound ((raCallees ymmInit zmmHiInit kInit).map RALinkedCallee.toLinkEntry) raSWPreMap := by\n"
+    ));
+    emit_sw_pre_map_sound_body(&mut out, "raSWPreMap", &pre_sound_proofs);
 
     out.push_str(
         "theorem ra_callees_interface_holds\n\
@@ -2256,7 +1337,6 @@ pub fn render_regalloc_linked_pcc_lean_module(
          \x20\x20∀ lc ∈ raCallees ymmInit zmmHiInit kInit, CalleeInterfaceHolds lc := by\n",
     );
     emit_lean_list_mem_proof(&mut out, "lc", "hlc", "raCallees", &iface_proofs, "  ", true);
-
     out.push_str(&format!(
         "theorem ra_entry_pre_nonvacuous :\n\
          \x20\x20∃ (init : MemAbiInitState) (writable : List MemRange),\n\
@@ -2265,61 +1345,17 @@ pub fn render_regalloc_linked_pcc_lean_module(
          \x20\x20\x20\x20SWEntryPreSat raEntryPre init writable :=\n\
          \x20\x20checkSWEntryPreSat_sound_full raEntryPre {static_stack} (by decide) rfl\n\n"
     ));
-
-    // 4. Top-level consumer soundness theorem instantiating `X86_64RegAllocLinkedSem.validateRALinked_sound`,
-    //    explicitly retaining `SWEntryPreSat raEntryPre` AND `raStaticStackBound ... ≤ stackLimit`!
-    out.push_str(
-        "theorem consumer_ra_linked_pcc_sound\n\
-         \x20\x20(ymmInit : YmmReg → Ymm)\n\
-         \x20\x20(zmmHiInit : YmmReg → BitVec 256)\n\
-         \x20\x20(kInit : KReg → BitVec 64)\n\
-         \x20\x20(init : MemAbiInitState)\n\
-         \x20\x20(writable : List MemRange)\n\
-         \x20\x20(stackLimit : Nat)\n\
-         \x20\x20(stackMem0 : Mem)\n\
-         \x20\x20(havoc : RAHavoc)\n\
-         \x20\x20(halign : init.rsp0.toNat % 16 = 8)\n\
-         \x20\x20(hstack : raStaticStackBound raPlan raProg ((raCallees ymmInit zmmHiInit kInit).map RALinkedCallee.toLinkEntry) ≤ stackLimit)\n\
-         \x20\x20(hdisj : StackMemDisjoint init.rsp0 stackLimit init.readable writable)\n\
-         \x20\x20(hpre : SWEntryPreSat raEntryPre init writable) :\n\
-         \x20\x20∃ (steps : Nat) (post : RALinkedState),\n\
-         \x20\x20\x20\x20ExecRALinked raImageChunks.flatten (raCallees ymmInit zmmHiInit kInit)\n\
-         \x20\x20\x20\x20\x20\x20init.readable writable havoc steps\n\
-         \x20\x20\x20\x20\x20\x20(mkInitialRAState init stackLimit stackMem0) post ∧\n\
-         \x20\x20\x20\x20steps ≤ raCallerStepBound raProg raPlan\n\
-         \x20\x20\x20\x20\x20\x20((raCallees ymmInit zmmHiInit kInit).map RALinkedCallee.toLinkEntry)\n\
-         \x20\x20\x20\x20\x20\x20init.rdi init.rsi init.rdx init.rcx init.mem0 ∧\n\
-         \x20\x20\x20\x20LinkedPost raProg raPlan (raCallees ymmInit zmmHiInit kInit)\n\
-         \x20\x20\x20\x20\x20\x20init writable stackLimit post := by\n\
-         \x20\x20have hsafe := checkStoreWorldSafeWithCallees_sound\n\
-         \x20\x20\x20\x20raProg\n\
-         \x20\x20\x20\x20((raCallees ymmInit zmmHiInit kInit).map RALinkedCallee.toLinkEntry)\n\
-         \x20\x20\x20\x20raEntryPre\n\
-         \x20\x20\x20\x20raSWPreMap\n\
-         \x20\x20\x20\x20(ra_check_safe ymmInit zmmHiInit kInit)\n\
-         \x20\x20\x20\x20(ra_sw_pre_map_sound ymmInit zmmHiInit kInit)\n\
-         \x20\x20\x20\x20init writable hpre\n\
-         \x20\x20exact validateRALinked_sound\n\
-         \x20\x20\x20\x20raProg raPlan (raCallees ymmInit zmmHiInit kInit) raImageChunks\n\
-         \x20\x20\x20\x20(ra_linked_validates ymmInit zmmHiInit kInit)\n\
-         \x20\x20\x20\x20init writable stackLimit stackMem0 havoc\n\
-         \x20\x20\x20\x20⟨halign, hstack, hdisj, hsafe.2, ra_callees_interface_holds ymmInit zmmHiInit kInit⟩\n\n",
-    );
-
+    out.push_str(RA_CONSUMER_SOUND_LEAN);
     out.push_str(&format!("end {mod_name}\n\n"));
 
-    let mut print_axioms_targets: Vec<String> = Vec::new();
+    let mut print_axioms_targets = Vec::new();
     for cb in &child_bindings {
         out.push_str(&format!("#print axioms {}\n", cb.binding_theorem));
         print_axioms_targets.push(cb.binding_theorem.clone());
     }
     for short in [
-        "ra_linked_validates_closed",
-        "ra_check_safe_closed",
-        "ra_static_stack_bound_closed",
-        "ra_sw_pre_map_sound",
-        "ra_callees_interface_holds",
-        "ra_entry_pre_nonvacuous",
+        "ra_linked_validates_closed", "ra_check_safe_closed", "ra_static_stack_bound_closed",
+        "ra_sw_pre_map_sound", "ra_callees_interface_holds", "ra_entry_pre_nonvacuous",
         "consumer_ra_linked_pcc_sound",
     ] {
         let full = format!("{mod_name}.{short}");
@@ -2328,14 +1364,5 @@ pub fn render_regalloc_linked_pcc_lean_module(
     }
 
     let stmt_blake3 = blake3_domain(PCC_REGALLOC_LINKED_STMT_DOMAIN, out.as_bytes());
-    Ok(RenderedRegallocLinkedModule {
-        mod_name,
-        lean_source: out,
-        stmt_blake3,
-        child_bindings,
-        direct_callees,
-        print_axioms_targets,
-    })
+    Ok(RenderedRegallocLinkedModule { mod_name, lean_source: out, stmt_blake3, child_bindings, direct_callees, print_axioms_targets })
 }
-
-

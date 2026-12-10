@@ -47,584 +47,274 @@ use crate::release::receipt::{
 pub const LINKSET_SCHEMA: &str = "noble-linkset/v1";
 pub const LINKSET_HASH_DOMAIN: &str = "noble-linkset/v1";
 pub const POLICY_HASH_DOMAIN: &str = "noble-policy/v1";
-pub const PCC_RECEIPT_BUNDLE_SCHEMA: &str = "noble-pcc-receipt-bundle/v1";
-pub const PCC_RECEIPT_CANON_DOMAIN: &str = "noble-pcc-receipt/v1";
-/// Dedicated domain tag for linkset receipt envelopes (distinct from Layer-4
-/// `noble_ssa::identity::DOMAIN_IMPL_CERT = "noble-impl-cert/v1"`).
 pub const PCC_RECEIPT_ENVELOPE_DOMAIN: &str = "noble-linkset-receipt-envelope/v1";
-/// Distinct verifier-derived receipt identity domain tags (R20 P2 #1 — disjoint from
-/// `noble_ssa::identity::{DOMAIN_CONTRACT, DOMAIN_ABI, DOMAIN_IMPL_CERT}`).
 pub const PCC_RECEIPT_CONTRACT_DOMAIN: &str = "noble-linkset-receipt-contract/v1";
 pub const PCC_RECEIPT_ABI_DOMAIN: &str = "noble-linkset-receipt-abi/v1";
 pub const PCC_RECEIPT_CERT_DOMAIN: &str = "noble-linkset-receipt-cert/v1";
 pub const PCC_RECEIPT_DERIVED_IMPL_DOMAIN: &str = "noble-linkset-receipt-impl/v1";
 pub const PCC_CHECKER_ID_LEAN435_V1: &str = "noble-pcc-lean435-v1";
 pub const PCC_TRUST_MODEL_DUAL_KERNEL: &str = "lean4.35+nanoda-8MB+leanchecker-paranoid";
-pub const PCC_TRUST_MODEL_LEAN_ONLY: &str = "lean4.35-only";
-
 pub const ADMISSION_AUTHORITY_STRUCTURAL_ONLY: &str = "structural-policy-only";
-pub const ADMISSION_AUTHORITY_OFFLINE_CONSISTENCY_ONLY: &str = "offline-json-consistency-only";
 pub const ADMISSION_AUTHORITY_LIVE_IN_PROCESS: &str = "live-in-process-verified";
 pub const ADMISSION_AUTHORITY_LIVE_TRUSTED_COMMITMENT: &str = "live-consumer-trusted-commitment";
 pub const ADMISSION_AUTHORITY_LIVE_MIXED: &str = "live-in-process-and-trusted-commitment";
 
-// ---------------------------------------------------------------------------
-// Exact Fail-Closed Error Codes
-// ---------------------------------------------------------------------------
+macro_rules! err_codes { ($($n:ident),+ $(,)?) => { $(pub const $n: &str = stringify!($n);)+ }; }
+err_codes!(
+    E_LINKSET_SCHEMA, E_LINKSET_HASH_MISMATCH, E_LINKSET_REPR_HASH_MISMATCH,
+    E_LINKSET_UNSORTED_NODES, E_LINKSET_UNSORTED_EDGES, E_LINKSET_UNSORTED_SITES,
+    E_LINKSET_NON_CANONICAL, E_LINKSET_INVALID_ROOT, E_LINKSET_UNBOUND_SITE,
+    E_LINKSET_DANGLING_EDGE, E_LINKSET_UNREACHABLE_NODE, E_LINKSET_CONTRACT_MISMATCH,
+    E_LINKSET_CROSS_FABRIC_CALL, E_LINKSET_STACK_EXCEEDED, E_LINKSET_ABSENT_STEP_GRADE,
+    E_LINKSET_STEP_GRADE_EXCEEDED, E_LINKSET_EXTRA_CLOBBER, E_LINKSET_CAP_LEAK,
+    E_LINKSET_OOM_REGION_SHRUNK, E_LINKSET_CYCLE, E_LINKSET_REPR_MISMATCH,
+    E_LINKSET_RX_BUDGET_EXCEEDED, E_LINKSET_HEAP_BUDGET_EXCEEDED, E_LINKSET_INSTANCE_LIMIT_EXCEEDED,
+    E_LINKSET_TIER_DISALLOWED, E_LINKSET_BANNED_CHECKER, E_LINKSET_REVOKED_CERT,
+    E_LINKSET_ISA_UNSUPPORTED, E_LINKSET_MISSING_RECEIPT, E_LINKSET_UNVERIFIED_RECEIPT,
+    E_LINKSET_RECEIPT_MISMATCH, E_LINKSET_UNPROVED_RESOURCE_BOUND, E_LINKSET_ISA_UNPROVED_OR_MISMATCH,
+    E_LINKSET_BINDING_MISMATCH, E_LINKSET_LEAF_CANONICAL_BYTES_MISSING, E_LINKSET_LEAF_NONCANONICAL_BYTES,
+    E_LINKSET_TARGET_FABRIC_MISMATCH, E_LINKSET_ROOT_STACK_EXCEEDED,
+    E_LINKSET_RX_BUDGET_BELOW_VERIFIED_BYTES, E_LINKSET_EDGE_CONTRACT_UNATTESTED,
+    E_LINKSET_RX_PAGE_OVERCOMMIT, E_LINKSET_UNDECLARED_EMBEDDED_CALLEE,
+    E_LINKSET_EMBEDDED_CALLEE_SEMANTIC_MISMATCH, E_LINKSET_UNVERIFIED_MANIFEST_EDGE,
+    E_LINKSET_CALL_SITE_COUNT_MISMATCH, E_LINKSET_CALL_SITE_MISMATCH,
+    E_LINKSET_INVALID_CALL_SITE_ORDINAL, E_LINKSET_MISSING_SSA_BLAKE3,
+    E_LINKSET_SURPLUS_ATTESTATION, E_LINKSET_INVALID_EMBEDDED_GEOMETRY,
+    E_LINKSET_EMBEDDED_SLICE_HASH_MISMATCH, E_LINKSET_OVERLAPPING_EMBEDDED_CALLEES,
+    E_GRAPH_MISSING_OR_MULTIPLE_ROOTS, E_GRAPH_DORMANT_OR_UNREACHABLE_SERVICE,
+    E_GRAPH_DISCONNECTED_NODE, E_GRAPH_CYCLE_DETECTED, E_GRAPH_THREE_WAY_SITE_MISMATCH,
+    E_GRAPH_SUBSUMPTION_OR_REVOCATION_FAILED, E_GRAPH_POLICY_INVALID, E_GRAPH_IMAGE_BINDING_MISMATCH,
+);
 
-pub const E_LINKSET_SCHEMA: &str = "E_LINKSET_SCHEMA";
-pub const E_LINKSET_HASH_MISMATCH: &str = "E_LINKSET_HASH_MISMATCH";
-pub const E_LINKSET_REPR_HASH_MISMATCH: &str = "E_LINKSET_REPR_HASH_MISMATCH";
-pub const E_LINKSET_UNSORTED_NODES: &str = "E_LINKSET_UNSORTED_NODES";
-pub const E_LINKSET_UNSORTED_EDGES: &str = "E_LINKSET_UNSORTED_EDGES";
-pub const E_LINKSET_UNSORTED_SITES: &str = "E_LINKSET_UNSORTED_SITES";
-pub const E_LINKSET_NON_CANONICAL: &str = "E_LINKSET_NON_CANONICAL";
-pub const E_LINKSET_INVALID_ROOT: &str = "E_LINKSET_INVALID_ROOT";
-pub const E_LINKSET_UNBOUND_SITE: &str = "E_LINKSET_UNBOUND_SITE";
-pub const E_LINKSET_DANGLING_EDGE: &str = "E_LINKSET_DANGLING_EDGE";
-pub const E_LINKSET_UNREACHABLE_NODE: &str = "E_LINKSET_UNREACHABLE_NODE";
-pub const E_LINKSET_CONTRACT_MISMATCH: &str = "E_LINKSET_CONTRACT_MISMATCH";
-pub const E_LINKSET_CROSS_FABRIC_CALL: &str = "E_LINKSET_CROSS_FABRIC_CALL";
-pub const E_LINKSET_STACK_EXCEEDED: &str = "E_LINKSET_STACK_EXCEEDED";
-pub const E_LINKSET_ABSENT_STEP_GRADE: &str = "E_LINKSET_ABSENT_STEP_GRADE";
-pub const E_LINKSET_STEP_GRADE_EXCEEDED: &str = "E_LINKSET_STEP_GRADE_EXCEEDED";
-pub const E_LINKSET_EXTRA_CLOBBER: &str = "E_LINKSET_EXTRA_CLOBBER";
-pub const E_LINKSET_CAP_LEAK: &str = "E_LINKSET_CAP_LEAK";
-pub const E_LINKSET_OOM_REGION_SHRUNK: &str = "E_LINKSET_OOM_REGION_SHRUNK";
-pub const E_LINKSET_CYCLE: &str = "E_LINKSET_CYCLE";
-pub const E_LINKSET_REPR_MISMATCH: &str = "E_LINKSET_REPR_MISMATCH";
-pub const E_LINKSET_RX_BUDGET_EXCEEDED: &str = "E_LINKSET_RX_BUDGET_EXCEEDED";
-pub const E_LINKSET_HEAP_BUDGET_EXCEEDED: &str = "E_LINKSET_HEAP_BUDGET_EXCEEDED";
-pub const E_LINKSET_INSTANCE_LIMIT_EXCEEDED: &str = "E_LINKSET_INSTANCE_LIMIT_EXCEEDED";
-pub const E_LINKSET_TIER_DISALLOWED: &str = "E_LINKSET_TIER_DISALLOWED";
-pub const E_LINKSET_BANNED_CHECKER: &str = "E_LINKSET_BANNED_CHECKER";
-pub const E_LINKSET_REVOKED_CERT: &str = "E_LINKSET_REVOKED_CERT";
-pub const E_LINKSET_ISA_UNSUPPORTED: &str = "E_LINKSET_ISA_UNSUPPORTED";
-pub const E_LINKSET_MISSING_RECEIPT: &str = "E_LINKSET_MISSING_RECEIPT";
-pub const E_LINKSET_UNVERIFIED_RECEIPT: &str = "E_LINKSET_UNVERIFIED_RECEIPT";
-pub const E_LINKSET_RECEIPT_MISMATCH: &str = "E_LINKSET_RECEIPT_MISMATCH";
-pub const E_LINKSET_UNPROVED_RESOURCE_BOUND: &str = "E_LINKSET_UNPROVED_RESOURCE_BOUND";
-pub const E_LINKSET_ISA_UNPROVED_OR_MISMATCH: &str = "E_LINKSET_ISA_UNPROVED_OR_MISMATCH";
-pub const E_LINKSET_BINDING_MISMATCH: &str = "E_LINKSET_BINDING_MISMATCH";
-pub const E_LINKSET_LEAF_CANONICAL_BYTES_MISSING: &str = "E_LINKSET_LEAF_CANONICAL_BYTES_MISSING";
-pub const E_LINKSET_LEAF_NONCANONICAL_BYTES: &str = "E_LINKSET_LEAF_NONCANONICAL_BYTES";
-pub const E_LINKSET_TARGET_FABRIC_MISMATCH: &str = "E_LINKSET_TARGET_FABRIC_MISMATCH";
-pub const E_LINKSET_ROOT_STACK_EXCEEDED: &str = "E_LINKSET_ROOT_STACK_EXCEEDED";
-pub const E_LINKSET_RX_BUDGET_BELOW_VERIFIED_BYTES: &str =
-    "E_LINKSET_RX_BUDGET_BELOW_VERIFIED_BYTES";
-pub const E_LINKSET_EDGE_CONTRACT_UNATTESTED: &str = "E_LINKSET_EDGE_CONTRACT_UNATTESTED";
-pub const E_LINKSET_RX_PAGE_OVERCOMMIT: &str = "E_LINKSET_RX_PAGE_OVERCOMMIT";
-pub const E_LINKSET_UNDECLARED_EMBEDDED_CALLEE: &str = "E_LINKSET_UNDECLARED_EMBEDDED_CALLEE";
-pub const E_LINKSET_EMBEDDED_CALLEE_SEMANTIC_MISMATCH: &str =
-    "E_LINKSET_EMBEDDED_CALLEE_SEMANTIC_MISMATCH";
-pub const E_LINKSET_UNVERIFIED_MANIFEST_EDGE: &str = "E_LINKSET_UNVERIFIED_MANIFEST_EDGE";
-pub const E_LINKSET_CALL_SITE_COUNT_MISMATCH: &str = "E_LINKSET_CALL_SITE_COUNT_MISMATCH";
-pub const E_LINKSET_CALL_SITE_MISMATCH: &str = "E_LINKSET_CALL_SITE_MISMATCH";
-pub const E_LINKSET_INVALID_CALL_SITE_ORDINAL: &str = "E_LINKSET_INVALID_CALL_SITE_ORDINAL";
-pub const E_LINKSET_MISSING_SSA_BLAKE3: &str = "E_LINKSET_MISSING_SSA_BLAKE3";
-pub const E_LINKSET_SURPLUS_ATTESTATION: &str = "E_LINKSET_SURPLUS_ATTESTATION";
-pub const E_LINKSET_INVALID_EMBEDDED_GEOMETRY: &str = "E_LINKSET_INVALID_EMBEDDED_GEOMETRY";
-pub const E_LINKSET_EMBEDDED_SLICE_HASH_MISMATCH: &str = "E_LINKSET_EMBEDDED_SLICE_HASH_MISMATCH";
-pub const E_LINKSET_OVERLAPPING_EMBEDDED_CALLEES: &str = "E_LINKSET_OVERLAPPING_EMBEDDED_CALLEES";
-
-// CertifiedRootGraph Release-Graph Invariant Error Codes
-pub const E_GRAPH_MISSING_OR_MULTIPLE_ROOTS: &str = "E_GRAPH_MISSING_OR_MULTIPLE_ROOTS";
-pub const E_GRAPH_DORMANT_OR_UNREACHABLE_SERVICE: &str = "E_GRAPH_DORMANT_OR_UNREACHABLE_SERVICE";
-pub const E_GRAPH_DISCONNECTED_NODE: &str = "E_GRAPH_DISCONNECTED_NODE";
-pub const E_GRAPH_CYCLE_DETECTED: &str = "E_GRAPH_CYCLE_DETECTED";
-pub const E_GRAPH_THREE_WAY_SITE_MISMATCH: &str = "E_GRAPH_THREE_WAY_SITE_MISMATCH";
-pub const E_GRAPH_SUBSUMPTION_OR_REVOCATION_FAILED: &str =
-    "E_GRAPH_SUBSUMPTION_OR_REVOCATION_FAILED";
-pub const E_GRAPH_POLICY_INVALID: &str = "E_GRAPH_POLICY_INVALID";
-pub const E_GRAPH_IMAGE_BINDING_MISMATCH: &str = "E_GRAPH_IMAGE_BINDING_MISMATCH";
-
-macro_rules! bail_ls {
-    ($code:expr, $($arg:tt)+) => {
-        return Err(LinksetError::new($code, format!($($arg)+)))
-    };
-}
-
-macro_rules! ensure_ls {
-    ($cond:expr, $code:expr, $($arg:tt)+) => {
-        if !($cond) {
-            return Err(LinksetError::new($code, format!($($arg)+)));
-        }
-    };
-}
-
+macro_rules! bail_ls { ($code:expr, $($arg:tt)+) => { return Err(LinksetError::new($code, format!($($arg)+))) }; }
+macro_rules! ensure_ls { ($cond:expr, $code:expr, $($arg:tt)+) => { if !($cond) { bail_ls!($code, $($arg)+); } }; }
 fn ls_err(code: &str, msg: impl Into<String>) -> LinksetError { LinksetError::new(code, msg) }
-
 fn hex32(b: &[u8; 32]) -> String { blake3::Hash::from_bytes(*b).to_hex().to_string() }
-
-fn sort_dedup<T: Ord + Clone>(xs: &[T]) -> Vec<T> {
-    let mut out = xs.to_vec();
-    out.sort();
-    out.dedup();
-    out
-}
-
-fn canon_domain_hash<T: Serialize>(
-    domain: &str,
-    payload: &T,
-    err_code: &str,
-    label: &str,
-) -> Result<String, LinksetError> {
-    let bytes = canonical_json_bytes(payload)
-        .map_err(|e| ls_err(err_code, format!("failed canonicalizing {label}: {e}")))?;
+fn sort_dedup<T: Ord + Clone>(xs: &[T]) -> Vec<T> { let mut out = xs.to_vec(); out.sort(); out.dedup(); out }
+fn canon_domain_hash<T: Serialize>(domain: &str, payload: &T, err_code: &str, label: &str) -> Result<String, LinksetError> {
+    let bytes = canonical_json_bytes(payload).map_err(|e| ls_err(err_code, format!("failed canonicalizing {label}: {e}")))?;
     Ok(blake3_domain(domain, &bytes))
 }
 
-/// Canonical sorted System V AMD64 caller-saved GPR clobber set for verified pure-scalar `x86_64` code.
-pub const SYSV_X86_64_CALLER_SAVED_CLOBBERS: &[&str] = &[
-    "r10", "r11", "r8", "r9", "rax", "rcx", "rdi", "rdx", "rsi",
-];
+pub const SYSV_X86_64_CALLER_SAVED_CLOBBERS: &[&str] = &["r10", "r11", "r8", "r9", "rax", "rcx", "rdi", "rdx", "rsi"];
 
-/// Dynamically derive the canonical sorted System V AMD64 caller-saved clobber set from verified
-/// hardware ISA requirements (R20 P1 #2).
 pub fn derive_sysv_x86_64_clobbers(isa_required: &BTreeSet<String>) -> Vec<String> {
-    let mut clobbers: BTreeSet<String> = SYSV_X86_64_CALLER_SAVED_CLOBBERS
-        .iter()
-        .map(|r| (*r).to_string())
-        .collect();
-    let has_avx512 = isa_required
-        .iter()
-        .any(|f| f.starts_with("avx512") || f == "xcr0_zmm" || f == "xcr0_opmask");
-    let has_avx2 = has_avx512
-        || isa_required.iter().any(|f| matches!(f.as_str(), "avx2" | "avx" | "xcr0_ymm"));
+    let mut clobbers: BTreeSet<String> = SYSV_X86_64_CALLER_SAVED_CLOBBERS.iter().map(|r| (*r).to_string()).collect();
+    let has_avx512 = isa_required.iter().any(|f| f.starts_with("avx512") || f == "xcr0_zmm" || f == "xcr0_opmask");
+    let has_avx2 = has_avx512 || isa_required.iter().any(|f| matches!(f.as_str(), "avx2" | "avx" | "xcr0_ymm"));
     let has_sse = has_avx2 || isa_required.iter().any(|f| f.starts_with("sse"));
-    if has_sse {
-        clobbers.extend((0..16).map(|i| format!("xmm{i}")));
-    }
-    if has_avx2 {
-        clobbers.extend((0..16).map(|i| format!("ymm{i}")));
-    }
-    if has_avx512 {
-        clobbers.extend((0..32).map(|i| format!("zmm{i}")));
-        clobbers.extend((0..8).map(|i| format!("k{i}")));
-    }
+    if has_sse { clobbers.extend((0..16).map(|i| format!("xmm{i}"))); }
+    if has_avx2 { clobbers.extend((0..16).map(|i| format!("ymm{i}"))); }
+    if has_avx512 { clobbers.extend((0..32).map(|i| format!("zmm{i}"))); clobbers.extend((0..8).map(|i| format!("k{i}"))); }
     clobbers.into_iter().collect()
 }
 
 pub const DEFAULT_RX_PAGE_SIZE: u64 = 4096;
 
-// ---------------------------------------------------------------------------
-// Core Data Schema (unified across Rust D1, JS D2, and `NobleLinksetSem.lean`)
-// ---------------------------------------------------------------------------
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TargetFabric {
-    #[serde(rename = "x86_64")]
-    X86_64,
-    #[serde(rename = "aarch64")]
-    Aarch64,
-    #[serde(rename = "riscv64")]
-    Riscv64,
-    #[serde(rename = "wasm32")]
-    Wasm32,
-    #[serde(rename = "fpga_rtl")]
-    FpgaRtl,
-    #[serde(rename = "gpu_ptx")]
-    GpuPtx,
+    #[serde(rename = "x86_64")] X86_64,
+    #[serde(rename = "aarch64")] Aarch64,
+    #[serde(rename = "riscv64")] Riscv64,
+    #[serde(rename = "wasm32")] Wasm32,
+    #[serde(rename = "fpga_rtl")] FpgaRtl,
+    #[serde(rename = "gpu_ptx")] GpuPtx,
 }
 
 impl TargetFabric {
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::X86_64 => "x86_64",
-            Self::Aarch64 => "aarch64",
-            Self::Riscv64 => "riscv64",
-            Self::Wasm32 => "wasm32",
-            Self::FpgaRtl => "fpga_rtl",
-            Self::GpuPtx => "gpu_ptx",
+            Self::X86_64 => "x86_64", Self::Aarch64 => "aarch64", Self::Riscv64 => "riscv64",
+            Self::Wasm32 => "wasm32", Self::FpgaRtl => "fpga_rtl", Self::GpuPtx => "gpu_ptx",
         }
     }
-
     pub fn as_lean_ctor(self) -> &'static str {
         match self {
-            Self::X86_64 => ".x86_64",
-            Self::Aarch64 => ".aarch64",
-            Self::Riscv64 => ".riscv64",
-            Self::Wasm32 => ".wasm32",
-            Self::FpgaRtl => ".fpgaRtl",
-            Self::GpuPtx => ".gpuPtx",
+            Self::X86_64 => ".x86_64", Self::Aarch64 => ".aarch64", Self::Riscv64 => ".riscv64",
+            Self::Wasm32 => ".wasm32", Self::FpgaRtl => ".fpgaRtl", Self::GpuPtx => ".gpuPtx",
         }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum VerifyTier {
-    #[serde(rename = "T1_NATIVE_BYTES")]
-    T1NativeBytes,
-    #[serde(rename = "T1_RTL_HARDWARE")]
-    T1RtlHardware,
-    #[serde(rename = "T2_PORTABLE_BYTECODE", alias = "T2_WASM_BYTECODE")]
-    T2PortableBytecode,
-    #[serde(rename = "T3_ACCEL_IR", alias = "T3_GPU_IR")]
-    T3AccelIr,
+    #[serde(rename = "T1_NATIVE_BYTES")] T1NativeBytes,
+    #[serde(rename = "T1_RTL_HARDWARE")] T1RtlHardware,
+    #[serde(rename = "T2_PORTABLE_BYTECODE", alias = "T2_WASM_BYTECODE")] T2PortableBytecode,
+    #[serde(rename = "T3_ACCEL_IR", alias = "T3_GPU_IR")] T3AccelIr,
 }
 
 impl VerifyTier {
     pub fn as_lean_ctor(self) -> &'static str {
         match self {
-            Self::T1NativeBytes => ".t1NativeBytes",
-            Self::T1RtlHardware => ".t1RtlHardware",
-            Self::T2PortableBytecode => ".t2PortableBytecode",
-            Self::T3AccelIr => ".t3AccelIr",
+            Self::T1NativeBytes => ".t1NativeBytes", Self::T1RtlHardware => ".t1RtlHardware",
+            Self::T2PortableBytecode => ".t2PortableBytecode", Self::T3AccelIr => ".t3AccelIr",
         }
     }
 }
 
-/// Computes canonical domain-separated BLAKE3 `noble-repr/v1` identity matching
-/// `crates/noble-ssa/src/identity.rs` and `tools/noble-spec-dossier/dossier.mjs`.
 pub fn compute_repr_id(desc: &ReprDescriptor) -> Result<String, LinksetError> {
-    compute_repr_id_result(desc).map_err(|e| LinksetError::new(E_LINKSET_REPR_HASH_MISMATCH, e.message))
+    compute_repr_id_result(desc).map_err(|e| ls_err(E_LINKSET_REPR_HASH_MISMATCH, e.message))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StructuredOomRegion {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub min_guaranteed_capacity: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_entry_bytes: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub min_free_arena_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub min_guaranteed_capacity: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub max_entry_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub min_free_arena_bytes: Option<u64>,
 }
 
-/// OOM success region supporting both scalar capacity lower bounds (Lean D1) and
-/// structured 3-dimensional regions (Dossier / D2).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
-pub enum OomSuccessRegion {
-    Scalar(u64),
-    Structured(StructuredOomRegion),
-}
-
-impl Default for OomSuccessRegion {
-    fn default() -> Self {
-        Self::Scalar(0)
-    }
-}
+pub enum OomSuccessRegion { Scalar(u64), Structured(StructuredOomRegion) }
+impl Default for OomSuccessRegion { fn default() -> Self { Self::Scalar(0) } }
 
 impl OomSuccessRegion {
-    /// Checks `self ⊇ assumed` (callee guarantees at least as wide an OOM-free region as assumed).
     pub fn subsumes(&self, assumed: &Self) -> bool {
         match (self, assumed) {
             (Self::Scalar(c), Self::Scalar(a)) => c >= a,
-            (Self::Structured(c), Self::Structured(a)) => {
-                if let Some(req_cap) = a.min_guaranteed_capacity {
-                    if c.min_guaranteed_capacity.is_none_or(|got| got < req_cap) {
-                        return false;
-                    }
-                }
-                if let Some(req_entry) = a.max_entry_bytes {
-                    if c.max_entry_bytes.is_none_or(|got| got < req_entry) {
-                        return false;
-                    }
-                }
-                if let Some(req_free) = a.min_free_arena_bytes {
-                    if c.min_free_arena_bytes.is_none_or(|got| got > req_free) {
-                        return false;
-                    }
-                }
-                true
-            }
+            (Self::Structured(c), Self::Structured(a)) =>
+                a.min_guaranteed_capacity.is_none_or(|r| c.min_guaranteed_capacity.is_some_and(|g| g >= r))
+                && a.max_entry_bytes.is_none_or(|r| c.max_entry_bytes.is_some_and(|g| g >= r))
+                && a.min_free_arena_bytes.is_none_or(|r| c.min_free_arena_bytes.is_some_and(|g| g <= r)),
             (Self::Structured(_), Self::Scalar(0)) => true,
-            (Self::Scalar(_), Self::Structured(a)) => {
-                a.min_guaranteed_capacity.is_none()
-                    && a.max_entry_bytes.is_none()
-                    && a.min_free_arena_bytes.is_none()
-            }
-            (Self::Structured(c), Self::Scalar(a)) => {
-                c.min_guaranteed_capacity.is_some_and(|got| got >= *a)
-            }
+            (Self::Scalar(_), Self::Structured(a)) =>
+                a.min_guaranteed_capacity.is_none() && a.max_entry_bytes.is_none() && a.min_free_arena_bytes.is_none(),
+            (Self::Structured(c), Self::Scalar(a)) => c.min_guaranteed_capacity.is_some_and(|g| g >= *a),
         }
     }
 }
 
-fn is_zero_u64(v: &u64) -> bool {
-    *v == 0
-}
+fn is_zero_u64(v: &u64) -> bool { *v == 0 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CallSiteAssumption {
-    pub site_id: u64,
-    pub expected_contract_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expected_spec_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub assumed_abi_id: Option<String>,
-    pub target_fabric: TargetFabric,
-    pub max_stack_bytes: u64,
-    pub allowed_clobbers: Vec<String>,
-    /// `None` = caller imposes no step bound; `Some(b)` = callee MUST supply `Some(a)` with `a <= b`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub step_grade: Option<u64>,
+    pub site_id: u64, pub expected_contract_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub expected_spec_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub assumed_abi_id: Option<String>,
+    pub target_fabric: TargetFabric, pub max_stack_bytes: u64, pub allowed_clobbers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub step_grade: Option<u64>,
     pub caps: Vec<String>,
-    #[serde(default)]
-    pub oom_success_region: OomSuccessRegion,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expected_repr_id: Option<String>,
-    pub caller_live_stack: u64,
-    pub call_overhead: u64,
+    #[serde(default)] pub oom_success_region: OomSuccessRegion,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub expected_repr_id: Option<String>,
+    pub caller_live_stack: u64, pub call_overhead: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LinkNode {
     pub impl_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub spec_id: Option<String>,
-    pub contract_id: String,
-    pub abi_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub artifact_blake3: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub receipt_blake3: Option<String>,
-    pub target_fabric: TargetFabric,
-    pub tier: VerifyTier,
-    pub isa_required: Vec<String>,
-    pub checker_id: String,
-    pub max_stack_bytes: u64,
-    pub live_stack_bytes: u64,
-    pub clobbers: Vec<String>,
-    /// Absent guarantee = `None` = unconstrained `⊤` (NEVER `0`!).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub step_grade: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub spec_id: Option<String>,
+    pub contract_id: String, pub abi_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub artifact_blake3: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub receipt_blake3: Option<String>,
+    pub target_fabric: TargetFabric, pub tier: VerifyTier, pub isa_required: Vec<String>,
+    pub checker_id: String, pub max_stack_bytes: u64, pub live_stack_bytes: u64, pub clobbers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub step_grade: Option<u64>,
     pub caps: Vec<String>,
-    #[serde(default)]
-    pub oom_success_region: OomSuccessRegion,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub repr_id: Option<String>,
-    /// Optional structured representation descriptor; when present, `compute_repr_id` MUST
-    /// equal `repr_id` (fail-closed `E_LINKSET_REPR_HASH_MISMATCH`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub repr_descriptor: Option<ReprDescriptor>,
+    #[serde(default)] pub oom_success_region: OomSuccessRegion,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub repr_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub repr_descriptor: Option<ReprDescriptor>,
     pub rx_pages: Vec<u64>,
-    /// Optional unpaged RX byte footprint (used when `rx_pages` is empty for RX page-knapsack sizing).
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub rx_bytes: u64,
-    pub arena_bytes: u64,
-    /// Supplied strict topological rank: `rank(callee) < rank(caller)` on every edge (C3).
-    pub rank: u64,
-    pub callee_assumptions: Vec<CallSiteAssumption>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")] pub rx_bytes: u64,
+    pub arena_bytes: u64, pub rank: u64, pub callee_assumptions: Vec<CallSiteAssumption>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LinkEdge {
-    pub caller_idx: usize,
-    pub site_id: u64,
-    pub callee_idx: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub state_token: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub subsumption_blake3: Option<String>,
+    pub caller_idx: usize, pub site_id: u64, pub callee_idx: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub state_token: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub subsumption_blake3: Option<String>,
 }
 
-/// Immutable locked linkset manifest (`noble-linkset/v1`).
-///
-/// Crucially, `LinksetManifest` carries ZERO runtime policy epoch, revocations, or banned
-/// checker lists — those live strictly in `AdmitPolicy` so `linkset_blake3` is permanently
-/// invariant across policy/revocation updates!
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LinksetManifest {
-    pub schema: String,
-    pub root_idx: usize,
-    pub nodes: Vec<LinkNode>,
-    pub edges: Vec<LinkEdge>,
+    pub schema: String, pub root_idx: usize, pub nodes: Vec<LinkNode>, pub edges: Vec<LinkEdge>,
     pub rx_page_budget: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rx_page_size: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rx_byte_budget: Option<u64>,
-    pub heap_budget: u64,
-    pub max_instances: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub root_max_stack_bytes: Option<u64>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub state_token_aliases: Vec<[u64; 2]>,
-    /// Optional untrusted hash claimed by producer; when present, `check_locked` MUST verify
-    /// exact equality against `compute_linkset_blake3(manifest)`!
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub linkset_blake3: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub rx_page_size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub rx_byte_budget: Option<u64>,
+    pub heap_budget: u64, pub max_instances: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub root_max_stack_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub state_token_aliases: Vec<[u64; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub linkset_blake3: Option<String>,
 }
 
-/// Runtime admission policy evaluated strictly by `authorize_now` (C5).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdmitPolicy {
-    pub allowed_tiers: Vec<VerifyTier>,
-    pub banned_checkers: Vec<String>,
-    pub revoked_impls: Vec<String>,
-    pub isa_profile: Vec<String>,
+    pub allowed_tiers: Vec<VerifyTier>, pub banned_checkers: Vec<String>,
+    pub revoked_impls: Vec<String>, pub isa_profile: Vec<String>,
 }
 
-
-/// Caller-supplied node binding when verifying a raw `noble-pcc` receipt JSON or binding an
-/// in-process verifier witness (`InProcessVerifiedWitness`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NodeReceiptBinding {
-    pub impl_id: String,
-    pub contract_id: String,
-    pub abi_id: String,
-    pub target_fabric: TargetFabric,
-    pub expected_artifact_blake3: String,
-    /// Certificate digest carried and bound into the receipt envelope:
-    /// - For in-process verifier bindings (`InProcessVerifiedWitness` / `from_in_process_verified`):
-    ///   MUST equal the verifier-derived `"noble-linkset-receipt-cert/v1"` (`PCC_RECEIPT_CERT_DOMAIN`)
-    ///   receipt cert digest from `derive_node_identity` (strictly distinct from canonical Layer-4
-    ///   `"noble-impl-cert/v1"`).
-    /// - For external `PccReceiptBundle` / raw-receipt bindings: carries the bundle's certificate
-    ///   digest (e.g., canonical Layer-4 `"noble-impl-cert/v1"`) sealed into `receipt_envelope_blake3`.
-    pub impl_cert_blake3: String,
-    pub isa_required: Vec<String>,
-    pub max_stack_bytes: u64,
-    pub clobbers: Vec<String>,
-    pub step_grade: Option<u64>,
+    pub impl_id: String, pub contract_id: String, pub abi_id: String, pub target_fabric: TargetFabric,
+    pub expected_artifact_blake3: String, pub impl_cert_blake3: String, pub isa_required: Vec<String>,
+    pub max_stack_bytes: u64, pub clobbers: Vec<String>, pub step_grade: Option<u64>,
 }
 
-/// Verifier-derived canonical contract, ABI, receipt-derived cert/impl digests, and ABI clobbers
-/// for an in-process verified PCC receipt (R19 P0 #1, R20 P1 #1/#2, R20 P2 #1).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct DerivedInProcessNodeIdentity {
-    pub derived_impl_id: String,
-    pub contract_id: String,
-    pub abi_id: String,
-    pub impl_cert_blake3: String,
-    pub target_fabric: TargetFabric,
-    pub isa_required: Vec<String>,
-    pub clobbers: Vec<String>,
+    pub derived_impl_id: String, pub contract_id: String, pub abi_id: String,
+    pub impl_cert_blake3: String, pub target_fabric: TargetFabric,
+    pub isa_required: Vec<String>, pub clobbers: Vec<String>,
 }
 
-/// Authority provenance of a live `NodeReceiptAttestation`.
-///
-/// Offline JSON consistency checks have their own distinct type (`OfflineNodeReceiptConsistency`)
-/// and can NEVER construct an `AttestationAuthority` or `NodeReceiptAttestation`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
-pub enum AttestationAuthority {
-    /// Verified in this process by a `noble-pcc` verifier (`InProcessVerifiedWitness`).
-    InProcessVerified,
-    /// Authenticated against a required consumer-trusted external commitment
-    /// (`expected_receipt_envelope_blake3` + `TrustedNodeCommitment`).
-    ConsumerTrustedCommitment,
-}
+pub enum AttestationAuthority { InProcessVerified, ConsumerTrustedCommitment }
 
-/// Verified embedded callee metadata retained from `VerifyLinkedPccReceipt` (`pcc_linked.rs`)
-/// and `VerifyStoreWorldPccReceipt` (`pcc_store_world.rs`) for bidirectional manifest-vs-receipt
-/// dependency graph closure and embedded-child revocation (R21 P0-1).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct VerifiedEmbeddedCallee {
-    pub fn_name: String,
-    pub code_blake3: String,
-    pub text_blake3: String,
-    pub ssa_blake3: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub contract_blake3: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub text_offset: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub text_size_bytes: Option<usize>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub body_subranges: Vec<CodeBodySubrange>,
+    pub fn_name: String, pub code_blake3: String, pub text_blake3: String, pub ssa_blake3: String,
+    #[serde(skip_serializing_if = "Option::is_none")] pub contract_blake3: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub text_offset: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub text_size_bytes: Option<usize>,
+    #[serde(skip_serializing_if = "Vec::is_empty")] pub body_subranges: Vec<CodeBodySubrange>,
 }
 
-/// Internal verified receipt facts extracted strictly from an authenticated `noble-pcc` receipt.
-///
-/// **Never-Backfill Invariant (R18 P1 #1 / R19 P0-1, P1 #1–#4):**
-/// `proved_stack_bound`, `proved_step_bound`, `proved_caller_step_bound`, `bounded_step_bound`,
-/// `proof_scope`, `target_fabric`, `verified_artifact_bytes`, `receipt_proved_isa_required`, and
-/// `embedded_callees` are populated EXCLUSIVELY from the inner verified PCC receipt and NEVER
-/// backfilled from untrusted bundle claims! `proved_isa_required` is the union of
-/// `receipt_proved_isa_required` and any envelope-committed ISA features (so stronger envelope ISA
-/// claims are never dropped).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[doc(hidden)]
 pub struct VerifiedReceiptCore {
-    pub impl_id: String,
-    pub derived_impl_id: String,
-    pub contract_id: String,
-    pub abi_id: String,
-    pub target_fabric: TargetFabric,
-    pub artifact_blake3: String,
-    pub code_blake3: String,
-    pub verified_artifact_bytes: u64,
-    pub ssa_blake3: String,
-    #[serde(skip)]
-    pub canonical_callee_ssa_blake3: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub behavioral_contract_blake3: Option<String>,
-    pub stmt_blake3: String,
-    pub semantics_blake3: String,
-    pub impl_cert_blake3: String,
-    pub receipt_envelope_blake3: String,
-    pub receipt_schema: String,
-    pub receipt_blake3: String,
-    pub checker_id: String,
-    pub tier: VerifyTier,
-    pub verified: bool,
-    pub independent_kernel_recheck: bool,
-    #[serde(skip)]
-    pub v2_release_receipt_validated: bool,
+    pub impl_id: String, pub derived_impl_id: String, pub contract_id: String, pub abi_id: String,
+    pub target_fabric: TargetFabric, pub artifact_blake3: String, pub code_blake3: String,
+    pub verified_artifact_bytes: u64, pub ssa_blake3: String,
+    #[serde(skip)] pub canonical_callee_ssa_blake3: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub behavioral_contract_blake3: Option<String>,
+    pub stmt_blake3: String, pub semantics_blake3: String, pub impl_cert_blake3: String,
+    pub receipt_envelope_blake3: String, pub receipt_schema: String, pub receipt_blake3: String,
+    pub checker_id: String, pub tier: VerifyTier, pub verified: bool, pub independent_kernel_recheck: bool,
+    #[serde(skip)] pub v2_release_receipt_validated: bool,
     pub trust_model: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub proved_stack_bound: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub proved_step_bound: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub proved_caller_step_bound: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub bounded_step_bound: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub proof_scope: Option<ProofScope>,
-    pub receipt_proved_isa_required: BTreeSet<String>,
-    pub proved_isa_required: BTreeSet<String>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub proved_stack_bound: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub proved_step_bound: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub proved_caller_step_bound: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub bounded_step_bound: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub proof_scope: Option<ProofScope>,
+    pub receipt_proved_isa_required: BTreeSet<String>, pub proved_isa_required: BTreeSet<String>,
     pub clobbers: Vec<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub embedded_callees: Vec<VerifiedEmbeddedCallee>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub verified_call_sites: Vec<VerifiedCallSiteInfo>,
-    #[serde(skip)]
-    pub origin: ReceiptVerificationOrigin,
+    #[serde(skip_serializing_if = "Vec::is_empty")] pub embedded_callees: Vec<VerifiedEmbeddedCallee>,
+    #[serde(skip_serializing_if = "Vec::is_empty")] pub verified_call_sites: Vec<VerifiedCallSiteInfo>,
+    #[serde(skip)] pub origin: ReceiptVerificationOrigin,
 }
 
-/// Inputs for minting a live [`NodeReceiptAttestation`] directly from sealed in-process v2
-/// triple-kernel [`ReleaseEvidence`] + [`ReleaseReceipt`] (zero legacy `Deserialize` adapters,
-/// zero fabricated boolean fields).
 pub(crate) struct LiveReleaseEvidenceAttestationInput<'a> {
-    pub(crate) impl_id: &'a str,
-    pub(crate) evidence: &'a ReleaseEvidence,
-    pub(crate) receipt: &'a ReleaseReceipt,
-    pub(crate) artifact_bytes: &'a [u8],
-    pub(crate) caller_len: usize,
-    pub(crate) proved_stack_bound: u64,
-    pub(crate) embedded_callees: Vec<VerifiedEmbeddedCallee>,
-    pub(crate) call_sites: Vec<VerifiedCallSiteInfo>,
+    pub(crate) impl_id: &'a str, pub(crate) evidence: &'a ReleaseEvidence, pub(crate) receipt: &'a ReleaseReceipt,
+    pub(crate) artifact_bytes: &'a [u8], pub(crate) caller_len: usize, pub(crate) proved_stack_bound: u64,
+    pub(crate) embedded_callees: Vec<VerifiedEmbeddedCallee>, pub(crate) call_sites: Vec<VerifiedCallSiteInfo>,
 }
 
-/// Cryptographically validated PCC receipt attestation authorized for **live linkset admission**
-/// (`admitted: true, certificate_bundles_verified: true`).
-///
-/// **Make Invalid States Unrepresentable (`AGENTS.md §3`, R18 P0-1):**
-/// - All fields are private and `Deserialize` is intentionally NOT implemented.
-/// - Can ONLY be constructed via:
-///   1. `NodeReceiptAttestation::from_in_process_verified` (requiring a `pub(crate)`-constructible
-///      `InProcessVerifiedWitness` from an in-process `noble-pcc` verifier), OR
-///   2. `NodeReceiptAttestation::verify_from_trusted_commitment_bundle_json` /
-///      `verify_from_trusted_commitment_bundle` (requiring a REQUIRED non-optional consumer-pinned
-///      `expected_receipt_envelope_blake3: &str` AND `expected_node_binding: &TrustedNodeCommitment`).
-/// - Unanchored offline JSON bundles CANNOT construct a `NodeReceiptAttestation`.
+/// Cryptographically validated PCC receipt attestation (private fields, NO `Deserialize`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct NodeReceiptAttestation {
-    #[serde(flatten)]
-    core: VerifiedReceiptCore,
+    #[serde(flatten)] core: VerifiedReceiptCore,
     authority: AttestationAuthority,
-    #[serde(skip)]
-    _sealed: (),
+    #[serde(skip)] _sealed: (),
 }
 
 impl NodeReceiptAttestation {
@@ -883,375 +573,173 @@ pub fn verify_tier_to_identity_tier(tier: VerifyTier) -> noble_ssa::identity::Ve
     }
 }
 
-pub fn canonical_abi_clobbers_for_fabric(
-    target_fabric: TargetFabric,
-    proved_isa_required: &BTreeSet<String>,
-) -> Result<(&'static str, Vec<String>), LinksetError> {
+pub fn canonical_abi_clobbers_for_fabric(target_fabric: TargetFabric, proved_isa_required: &BTreeSet<String>) -> Result<(&'static str, Vec<String>), LinksetError> {
     match target_fabric {
-        TargetFabric::X86_64 => Ok((
-            "sysv_amd64",
-            derive_sysv_x86_64_clobbers(proved_isa_required),
-        )),
-        other => Err(LinksetError::new(
-            E_LINKSET_TARGET_FABRIC_MISMATCH,
-            format!(
-                "in-process verifier identity derivation unsupported for target_fabric `{}`",
-                other.as_str()
-            ),
-        )),
+        TargetFabric::X86_64 => Ok(("sysv_amd64", derive_sysv_x86_64_clobbers(proved_isa_required))),
+        other => bail_ls!(E_LINKSET_TARGET_FABRIC_MISMATCH, "in-process verifier identity derivation unsupported for target_fabric `{}`", other.as_str()),
     }
 }
 
 pub struct VerifierIdentityInputs<'a> {
-    pub ssa_blake3: &'a str,
-    pub stmt_blake3: &'a str,
-    pub semantics_blake3: &'a str,
-    pub artifact_blake3: &'a str,
-    pub target_fabric: TargetFabric,
-    pub proved_stack_bound: Option<u64>,
-    pub proved_step_bound: Option<u64>,
-    pub proved_isa_required: &'a BTreeSet<String>,
-    pub checker_id: &'a str,
-    pub tier: VerifyTier,
+    pub ssa_blake3: &'a str, pub stmt_blake3: &'a str, pub semantics_blake3: &'a str,
+    pub artifact_blake3: &'a str, pub target_fabric: TargetFabric, pub proved_stack_bound: Option<u64>,
+    pub proved_step_bound: Option<u64>, pub proved_isa_required: &'a BTreeSet<String>,
+    pub checker_id: &'a str, pub tier: VerifyTier,
 }
 
-pub fn derive_in_process_node_identity_from_inputs(
-    inputs: VerifierIdentityInputs<'_>,
-) -> Result<DerivedInProcessNodeIdentity, LinksetError> {
+pub fn derive_in_process_node_identity_from_inputs(inputs: VerifierIdentityInputs<'_>) -> Result<DerivedInProcessNodeIdentity, LinksetError> {
     let VerifierIdentityInputs {
         ssa_blake3, stmt_blake3, semantics_blake3, artifact_blake3, target_fabric,
         proved_stack_bound, proved_step_bound, proved_isa_required, checker_id, tier,
     } = inputs;
-
-    let (calling_conv, clobbers) =
-        canonical_abi_clobbers_for_fabric(target_fabric, proved_isa_required)?;
+    let (calling_conv, clobbers) = canonical_abi_clobbers_for_fabric(target_fabric, proved_isa_required)?;
     let isa_required: Vec<String> = proved_isa_required.iter().cloned().collect();
 
     #[derive(Serialize)]
-    struct DerivedContractPayload<'a> {
-        ssa_blake3: &'a str, stmt_blake3: &'a str, semantics_blake3: &'a str,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        proved_step_bound: Option<u64>,
-    }
-    let contract_id = canon_domain_hash(
-        PCC_RECEIPT_CONTRACT_DOMAIN,
-        &DerivedContractPayload { ssa_blake3, stmt_blake3, semantics_blake3, proved_step_bound },
-        E_LINKSET_BINDING_MISMATCH,
-        "derived contract payload",
-    )?;
+    struct C<'a> { ssa_blake3: &'a str, stmt_blake3: &'a str, semantics_blake3: &'a str, #[serde(skip_serializing_if = "Option::is_none")] proved_step_bound: Option<u64> }
+    let contract_id = canon_domain_hash(PCC_RECEIPT_CONTRACT_DOMAIN, &C { ssa_blake3, stmt_blake3, semantics_blake3, proved_step_bound }, E_LINKSET_BINDING_MISMATCH, "derived contract payload")?;
 
     #[derive(Serialize)]
-    struct DerivedAbiPayload<'a> {
-        contract_id: &'a str, target_fabric: TargetFabric, calling_conv: &'a str,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        max_stack_bytes: Option<u64>,
-        allowed_clobbers: &'a [String],
-    }
-    let abi_id = canon_domain_hash(
-        PCC_RECEIPT_ABI_DOMAIN,
-        &DerivedAbiPayload {
-            contract_id: &contract_id, target_fabric, calling_conv,
-            max_stack_bytes: proved_stack_bound, allowed_clobbers: &clobbers,
-        },
-        E_LINKSET_BINDING_MISMATCH,
-        "derived ABI payload",
-    )?;
+    struct A<'a> { contract_id: &'a str, target_fabric: TargetFabric, calling_conv: &'a str, #[serde(skip_serializing_if = "Option::is_none")] max_stack_bytes: Option<u64>, allowed_clobbers: &'a [String] }
+    let abi_id = canon_domain_hash(PCC_RECEIPT_ABI_DOMAIN, &A { contract_id: &contract_id, target_fabric, calling_conv, max_stack_bytes: proved_stack_bound, allowed_clobbers: &clobbers }, E_LINKSET_BINDING_MISMATCH, "derived ABI payload")?;
 
     #[derive(Serialize)]
-    struct DerivedCertPayload<'a> {
-        abi_id: &'a str, artifact_blake3: &'a str, core_sem_id: &'a str, target_sem_id: &'a str,
-        checker_id: &'a str, verification_tier: noble_ssa::identity::VerificationTier,
-        isa_required: &'a [String], target: &'a str,
-    }
-    let impl_cert_blake3 = canon_domain_hash(
-        PCC_RECEIPT_CERT_DOMAIN,
-        &DerivedCertPayload {
-            abi_id: &abi_id, artifact_blake3, core_sem_id: semantics_blake3,
-            target_sem_id: semantics_blake3, checker_id,
-            verification_tier: verify_tier_to_identity_tier(tier),
-            isa_required: &isa_required, target: target_fabric.as_str(),
-        },
-        E_LINKSET_BINDING_MISMATCH,
-        "derived receipt cert payload",
-    )?;
+    struct Cert<'a> { abi_id: &'a str, artifact_blake3: &'a str, core_sem_id: &'a str, target_sem_id: &'a str, checker_id: &'a str, verification_tier: noble_ssa::identity::VerificationTier, isa_required: &'a [String], target: &'a str }
+    let impl_cert_blake3 = canon_domain_hash(PCC_RECEIPT_CERT_DOMAIN, &Cert {
+        abi_id: &abi_id, artifact_blake3, core_sem_id: semantics_blake3, target_sem_id: semantics_blake3,
+        checker_id, verification_tier: verify_tier_to_identity_tier(tier), isa_required: &isa_required, target: target_fabric.as_str(),
+    }, E_LINKSET_BINDING_MISMATCH, "derived receipt cert payload")?;
 
     #[derive(Serialize)]
-    struct DerivedImplIdPayload<'a> {
-        contract_id: &'a str, abi_id: &'a str, impl_cert_blake3: &'a str, artifact_blake3: &'a str,
-        ssa_blake3: &'a str, stmt_blake3: &'a str, semantics_blake3: &'a str,
-    }
-    let derived_impl_id = canon_domain_hash(
-        PCC_RECEIPT_DERIVED_IMPL_DOMAIN,
-        &DerivedImplIdPayload {
-            contract_id: &contract_id, abi_id: &abi_id, impl_cert_blake3: &impl_cert_blake3,
-            artifact_blake3, ssa_blake3, stmt_blake3, semantics_blake3,
-        },
-        E_LINKSET_BINDING_MISMATCH,
-        "derived impl identity payload",
-    )?;
+    struct Imp<'a> { contract_id: &'a str, abi_id: &'a str, impl_cert_blake3: &'a str, artifact_blake3: &'a str, ssa_blake3: &'a str, stmt_blake3: &'a str, semantics_blake3: &'a str }
+    let derived_impl_id = canon_domain_hash(PCC_RECEIPT_DERIVED_IMPL_DOMAIN, &Imp {
+        contract_id: &contract_id, abi_id: &abi_id, impl_cert_blake3: &impl_cert_blake3,
+        artifact_blake3, ssa_blake3, stmt_blake3, semantics_blake3,
+    }, E_LINKSET_BINDING_MISMATCH, "derived impl identity payload")?;
 
-    Ok(DerivedInProcessNodeIdentity {
-        derived_impl_id, contract_id, abi_id, impl_cert_blake3, target_fabric, isa_required, clobbers,
-    })
+    Ok(DerivedInProcessNodeIdentity { derived_impl_id, contract_id, abi_id, impl_cert_blake3, target_fabric, isa_required, clobbers })
 }
 
-/// Canonical domain-separated `noble-linkset-receipt-envelope/v1` commitment binding a linkset
-/// node's metadata AND canonical Layer-4 `impl_cert_blake3` (`noble-impl-cert/v1`) to a concrete
-/// verified PCC receipt (`receipt_schema`, `receipt_blake3`, `code_blake3`).
-pub fn derive_in_process_node_identity(
-    core: &VerifiedReceiptCore,
-) -> Result<DerivedInProcessNodeIdentity, LinksetError> {
+pub fn derive_in_process_node_identity(core: &VerifiedReceiptCore) -> Result<DerivedInProcessNodeIdentity, LinksetError> {
     let VerifiedReceiptCore {
-        impl_id: _, derived_impl_id: _, contract_id: _, abi_id: _, target_fabric,
-        artifact_blake3: _, code_blake3, verified_artifact_bytes: _, ssa_blake3,
-        canonical_callee_ssa_blake3: _, behavioral_contract_blake3: _, stmt_blake3,
-        semantics_blake3, impl_cert_blake3: _, receipt_envelope_blake3: _,
-        receipt_schema: _, receipt_blake3: _, checker_id, tier, verified: _,
-        independent_kernel_recheck: _, v2_release_receipt_validated: _, trust_model: _,
-        proved_stack_bound, proved_step_bound, proved_caller_step_bound: _,
-        bounded_step_bound: _, proof_scope: _, receipt_proved_isa_required,
-        proved_isa_required: _, clobbers: _, embedded_callees: _,
-        verified_call_sites: _, origin: _,
+        impl_id: _, derived_impl_id: _, contract_id: _, abi_id: _, target_fabric, artifact_blake3: _, code_blake3,
+        verified_artifact_bytes: _, ssa_blake3, canonical_callee_ssa_blake3: _, behavioral_contract_blake3: _,
+        stmt_blake3, semantics_blake3, impl_cert_blake3: _, receipt_envelope_blake3: _, receipt_schema: _,
+        receipt_blake3: _, checker_id, tier, verified: _, independent_kernel_recheck: _,
+        v2_release_receipt_validated: _, trust_model: _, proved_stack_bound, proved_step_bound,
+        proved_caller_step_bound: _, bounded_step_bound: _, proof_scope: _, receipt_proved_isa_required,
+        proved_isa_required: _, clobbers: _, embedded_callees: _, verified_call_sites: _, origin: _,
     } = core;
-
     derive_in_process_node_identity_from_inputs(VerifierIdentityInputs {
-        ssa_blake3, stmt_blake3, semantics_blake3, artifact_blake3: code_blake3,
-        target_fabric: *target_fabric, proved_stack_bound: *proved_stack_bound,
-        proved_step_bound: *proved_step_bound, proved_isa_required: receipt_proved_isa_required,
-        checker_id, tier: *tier,
+        ssa_blake3, stmt_blake3, semantics_blake3, artifact_blake3: code_blake3, target_fabric: *target_fabric,
+        proved_stack_bound: *proved_stack_bound, proved_step_bound: *proved_step_bound,
+        proved_isa_required: receipt_proved_isa_required, checker_id, tier: *tier,
     })
 }
 
 pub fn compute_receipt_envelope_blake3(
-    binding: &NodeReceiptBinding,
-    code_blake3: &str,
-    receipt_schema: &str,
-    receipt_blake3: &str,
-    checker_id: &str,
-    tier: VerifyTier,
+    binding: &NodeReceiptBinding, code_blake3: &str, receipt_schema: &str,
+    receipt_blake3: &str, checker_id: &str, tier: VerifyTier,
 ) -> Result<String, LinksetError> {
     let NodeReceiptBinding {
         impl_id, contract_id, abi_id, target_fabric, expected_artifact_blake3,
         impl_cert_blake3, isa_required, max_stack_bytes, clobbers, step_grade,
     } = binding;
-
     validate_non_placeholder_digest_linkset(impl_cert_blake3, "impl_cert_blake3")?;
-    let canon_isa = sort_dedup(isa_required);
-    let canon_clobbers = sort_dedup(clobbers);
-
+    let (canon_isa, canon_clobbers) = (sort_dedup(isa_required), sort_dedup(clobbers));
     #[derive(Serialize)]
-    struct ReceiptEnvelopeDigestPayload<'a> {
+    struct Env<'a> {
         impl_id: &'a str, contract_id: &'a str, abi_id: &'a str, target_fabric: TargetFabric,
         artifact_blake3: &'a str, code_blake3: &'a str, impl_cert_blake3: &'a str,
         receipt_schema: &'a str, receipt_blake3: &'a str, checker_id: &'a str, tier: VerifyTier,
         isa_required: &'a [String], max_stack_bytes: u64, clobbers: &'a [String],
-        #[serde(skip_serializing_if = "Option::is_none")]
-        step_grade: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")] step_grade: Option<u64>,
     }
-
-    canon_domain_hash(
-        PCC_RECEIPT_ENVELOPE_DOMAIN,
-        &ReceiptEnvelopeDigestPayload {
-            impl_id, contract_id, abi_id, target_fabric: *target_fabric,
-            artifact_blake3: expected_artifact_blake3, code_blake3, impl_cert_blake3,
-            receipt_schema, receipt_blake3, checker_id, tier, isa_required: &canon_isa,
-            max_stack_bytes: *max_stack_bytes, clobbers: &canon_clobbers, step_grade: *step_grade,
-        },
-        E_LINKSET_RECEIPT_MISMATCH,
-        "receipt envelope payload",
-    )
+    canon_domain_hash(PCC_RECEIPT_ENVELOPE_DOMAIN, &Env {
+        impl_id, contract_id, abi_id, target_fabric: *target_fabric, artifact_blake3: expected_artifact_blake3,
+        code_blake3, impl_cert_blake3, receipt_schema, receipt_blake3, checker_id, tier,
+        isa_required: &canon_isa, max_stack_bytes: *max_stack_bytes, clobbers: &canon_clobbers, step_grade: *step_grade,
+    }, E_LINKSET_RECEIPT_MISMATCH, "receipt envelope payload")
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LinksetError {
-    pub code: String,
-    pub message: String,
-}
-
-impl LinksetError {
-    pub fn new(code: &str, message: impl Into<String>) -> Self {
-        Self {
-            code: code.to_string(),
-            message: message.into(),
-        }
-    }
-}
+pub struct LinksetError { pub code: String, pub message: String }
+impl LinksetError { pub fn new(code: &str, message: impl Into<String>) -> Self { Self { code: code.to_string(), message: message.into() } } }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LockedCheckReceipt {
-    pub status: String,
-    pub verified: bool,
-    pub schema: String,
-    pub linkset_blake3: String,
-    pub root_idx: usize,
-    pub node_count: usize,
-    pub edge_count: usize,
-    pub distinct_rx_pages: u64,
-    pub rx_page_budget: u64,
-    pub total_rx_bytes: u64,
-    pub root_peak_stack_bytes: u64,
-    pub root_max_stack_bytes: u64,
-    pub total_arena_bytes: u64,
-    pub heap_budget: u64,
-    pub max_instances: usize,
-    pub coherent_state_origins: usize,
-    /// Number of nodes backed by live `NodeReceiptAttestation`s (`0` for structural-only or
-    /// offline JSON consistency checks).
-    pub receipt_backed_nodes: usize,
-    /// Number of nodes verified by offline JSON receipt consistency (`0` for structural-only or
-    /// live attested admission).
-    #[serde(default)]
-    pub offline_consistent_nodes: usize,
+    pub status: String, pub verified: bool, pub schema: String, pub linkset_blake3: String,
+    pub root_idx: usize, pub node_count: usize, pub edge_count: usize, pub distinct_rx_pages: u64,
+    pub rx_page_budget: u64, pub total_rx_bytes: u64, pub root_peak_stack_bytes: u64,
+    pub root_max_stack_bytes: u64, pub total_arena_bytes: u64, pub heap_budget: u64,
+    pub max_instances: usize, pub coherent_state_origins: usize, pub receipt_backed_nodes: usize,
+    #[serde(default)] pub offline_consistent_nodes: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdmitReceipt {
-    /// - `"structural_policy_ok"`: structural C1–C7 + C5 policy only (`admitted: false`).
-    /// - `"offline_receipt_consistency_ok"`: offline JSON receipt bundles checked for internal
-    ///   consistency ONLY without an external consumer-trusted commitment (`admitted: false`,
-    ///   `certificate_bundles_verified: false`, `offline_receipt_consistency_ok: true`).
-    /// - `"admitted"`: EVERY node backed by a live `NodeReceiptAttestation` (in-process verified
-    ///   or consumer-trusted external commitment).
-    pub status: String,
-    /// `true` ONLY when `status == "admitted"` (live `NodeReceiptAttestation` for every node).
-    pub admitted: bool,
-    /// `true` whenever C1–C7 structural + C5 live policy rules passed.
-    pub structural_policy_ok: bool,
-    /// `true` ONLY when every node resolved to a live `NodeReceiptAttestation` (NEVER `true` for
-    /// unanchored offline JSON bundles!).
-    pub certificate_bundles_verified: bool,
-    /// `true` when offline JSON receipt bundles passed internal consistency + manifest/resource
-    /// checks without establishing live admission authority.
-    #[serde(default)]
-    pub offline_receipt_consistency_ok: bool,
-    /// Explicit authority disclosure (`"structural-policy-only"`,
-    /// `"offline-json-consistency-only"`, `"live-in-process-verified"`,
-    /// `"live-consumer-trusted-commitment"`, or `"live-in-process-and-trusted-commitment"`).
-    pub admission_authority: String,
-    pub linkset_blake3: String,
-    pub policy_blake3: String,
+    pub status: String, pub admitted: bool, pub structural_policy_ok: bool,
+    pub certificate_bundles_verified: bool, #[serde(default)] pub offline_receipt_consistency_ok: bool,
+    pub admission_authority: String, pub linkset_blake3: String, pub policy_blake3: String,
     pub locked: LockedCheckReceipt,
 }
 
-// ---------------------------------------------------------------------------
-// Canonical Sorted-Key Domain-Separated BLAKE3 Hashing (`noble-linkset/v1` & `noble-policy/v1`)
-// ---------------------------------------------------------------------------
-
 #[derive(Serialize)]
 struct CanonicalLinksetPayload<'a> {
-    schema: &'a str,
-    root_idx: usize,
-    nodes: &'a [LinkNode],
-    edges: &'a [LinkEdge],
-    rx_page_budget: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    rx_page_size: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    rx_byte_budget: Option<u64>,
-    heap_budget: u64,
-    max_instances: usize,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    root_max_stack_bytes: Option<u64>,
-    #[serde(skip_serializing_if = "<[[u64; 2]]>::is_empty")]
-    state_token_aliases: &'a [[u64; 2]],
+    schema: &'a str, root_idx: usize, nodes: &'a [LinkNode], edges: &'a [LinkEdge], rx_page_budget: u64,
+    #[serde(skip_serializing_if = "Option::is_none")] rx_page_size: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")] rx_byte_budget: Option<u64>,
+    heap_budget: u64, max_instances: usize,
+    #[serde(skip_serializing_if = "Option::is_none")] root_max_stack_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "<[[u64; 2]]>::is_empty")] state_token_aliases: &'a [[u64; 2]],
 }
 
-/// Computes the immutable domain-separated BLAKE3 digest `noble-linkset/v1` over canonical
-/// sorted-key JSON — bit-for-bit identical to `tools/noble-linkset/solve.mjs:computeLinksetBlake3`!
-///
-/// Explicitly excludes `linkset_blake3` itself and any runtime `AdmitPolicy` fields
-/// (revocations, banned checkers, hardware ISA profile, policy epoch).
 pub fn compute_linkset_blake3(manifest: &LinksetManifest) -> String {
     let payload = CanonicalLinksetPayload {
-        schema: &manifest.schema,
-        root_idx: manifest.root_idx,
-        nodes: &manifest.nodes,
-        edges: &manifest.edges,
-        rx_page_budget: manifest.rx_page_budget,
-        rx_page_size: manifest.rx_page_size,
-        rx_byte_budget: manifest.rx_byte_budget,
-        heap_budget: manifest.heap_budget,
-        max_instances: manifest.max_instances,
-        root_max_stack_bytes: manifest.root_max_stack_bytes,
+        schema: &manifest.schema, root_idx: manifest.root_idx, nodes: &manifest.nodes, edges: &manifest.edges,
+        rx_page_budget: manifest.rx_page_budget, rx_page_size: manifest.rx_page_size,
+        rx_byte_budget: manifest.rx_byte_budget, heap_budget: manifest.heap_budget,
+        max_instances: manifest.max_instances, root_max_stack_bytes: manifest.root_max_stack_bytes,
         state_token_aliases: &manifest.state_token_aliases,
     };
-    let bytes = canonical_json_bytes(&payload)
-        .expect("CanonicalLinksetPayload canonical JSON serialization is infallible");
-    blake3_domain(LINKSET_HASH_DOMAIN, &bytes)
+    blake3_domain(LINKSET_HASH_DOMAIN, &canonical_json_bytes(&payload).expect("CanonicalLinksetPayload"))
 }
 
-/// Computes a canonical domain-separated BLAKE3 digest `noble-policy/v1` for an `AdmitPolicy`
-/// snapshot — bit-for-bit identical to `tools/noble-linkset/solve.mjs:computeAdmitPolicyBlake3`!
 pub fn compute_policy_blake3(policy: &AdmitPolicy) -> String {
     let canon = AdmitPolicy {
-        allowed_tiers: sort_dedup(&policy.allowed_tiers),
-        banned_checkers: sort_dedup(&policy.banned_checkers),
-        revoked_impls: sort_dedup(&policy.revoked_impls),
-        isa_profile: sort_dedup(&policy.isa_profile),
+        allowed_tiers: sort_dedup(&policy.allowed_tiers), banned_checkers: sort_dedup(&policy.banned_checkers),
+        revoked_impls: sort_dedup(&policy.revoked_impls), isa_profile: sort_dedup(&policy.isa_profile),
     };
-    let bytes =
-        canonical_json_bytes(&canon).expect("AdmitPolicy canonical JSON serialization is infallible");
-    blake3_domain(POLICY_HASH_DOMAIN, &bytes)
+    blake3_domain(POLICY_HASH_DOMAIN, &canonical_json_bytes(&canon).expect("AdmitPolicy"))
 }
 
 fn is_strictly_sorted_str(xs: &[String]) -> bool { xs.windows(2).all(|w| w[0] < w[1]) }
 fn is_strictly_sorted_u64(xs: &[u64]) -> bool { xs.windows(2).all(|w| w[0] < w[1]) }
 fn is_subset_str(sub: &[String], sup: &[String]) -> bool { sub.iter().all(|s| sup.iter().any(|t| t == s)) }
-
 fn is_valid_non_placeholder_hex64(s: &str) -> bool {
-    s.len() == 64
-        && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-        && !s.bytes().all(|b| b == s.as_bytes()[0])
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) && !s.bytes().all(|b| b == s.as_bytes()[0])
 }
 
-fn bfs_reachable<I: IntoIterator<Item = usize>>(
-    n: usize,
-    start: usize,
-    stop: Option<usize>,
-    neighbors: impl Fn(usize) -> I,
-) -> Vec<bool> {
-    let mut visited = vec![false; n];
-    let mut queue = VecDeque::new();
+fn bfs_reachable<I: IntoIterator<Item = usize>>(n: usize, start: usize, stop: Option<usize>, neighbors: impl Fn(usize) -> I) -> Vec<bool> {
+    let (mut visited, mut queue) = (vec![false; n], VecDeque::from([start]));
     visited[start] = true;
-    queue.push_back(start);
     while let Some(u) = queue.pop_front() {
-        if stop == Some(u) {
-            break;
-        }
-        for v in neighbors(u) {
-            if !visited[v] {
-                visited[v] = true;
-                queue.push_back(v);
-            }
-        }
+        if stop == Some(u) { break; }
+        for v in neighbors(u) { if !visited[v] { visited[v] = true; queue.push_back(v); } }
     }
     visited
 }
 
 fn check_rx_page_and_byte_budgets(
-    distinct_rx_len: usize,
-    unpaged_rx_bytes: u64,
-    total_rx_bytes: u64,
-    rx_page_size: u64,
-    manifest: &LinksetManifest,
-    prefix: &str,
+    distinct_rx_len: usize, unpaged_rx_bytes: u64, total_rx_bytes: u64,
+    rx_page_size: u64, manifest: &LinksetManifest, prefix: &str,
 ) -> Result<u64, LinksetError> {
     let unpaged_pages = if unpaged_rx_bytes == 0 { 0 } else { unpaged_rx_bytes.div_ceil(rx_page_size) };
-    let distinct_rx_count = (distinct_rx_len as u64)
-        .checked_add(unpaged_pages)
+    let distinct_rx_count = (distinct_rx_len as u64).checked_add(unpaged_pages)
         .ok_or_else(|| ls_err(E_LINKSET_RX_BUDGET_EXCEEDED, format!("{prefix}rx page count overflowed u64")))?;
-    ensure_ls!(
-        distinct_rx_count <= manifest.rx_page_budget,
-        E_LINKSET_RX_BUDGET_EXCEEDED,
-        "{prefix}distinct RX pages {distinct_rx_count} exceeds rx_page_budget {}",
-        manifest.rx_page_budget
-    );
+    ensure_ls!(distinct_rx_count <= manifest.rx_page_budget, E_LINKSET_RX_BUDGET_EXCEEDED, "{prefix}distinct RX pages {distinct_rx_count} exceeds rx_page_budget {}", manifest.rx_page_budget);
     if let Some(byte_budget) = manifest.rx_byte_budget {
-        ensure_ls!(
-            total_rx_bytes <= byte_budget,
-            E_LINKSET_RX_BUDGET_EXCEEDED,
-            "{prefix}total RX bytes {total_rx_bytes} exceeds rx_byte_budget {byte_budget}"
-        );
+        ensure_ls!(total_rx_bytes <= byte_budget, E_LINKSET_RX_BUDGET_EXCEEDED, "{prefix}total RX bytes {total_rx_bytes} exceeds rx_byte_budget {byte_budget}");
     }
     Ok(distinct_rx_count)
 }
@@ -1931,14 +1419,6 @@ fn check_bidirectional_depgraph_closure(
     Ok(())
 }
 
-fn check_locked_with_verified_cores(
-    manifest: &LinksetManifest,
-    cores: &[&VerifiedReceiptCore],
-    require_independent_kernel: bool,
-) -> Result<LockedCheckReceipt, LinksetError> {
-    check_locked_with_verified_cores_inner(manifest, cores, require_independent_kernel, None)
-}
-
 fn check_unconditional_step_bound(
     proof_scope: Option<&ProofScope>,
     proved_step_bound: Option<u64>,
@@ -2163,41 +1643,22 @@ fn check_locked_with_verified_cores_inner(
 
 #[doc(hidden)]
 pub fn check_locked_with_verified_cores_for_legacy(
-    manifest: &LinksetManifest,
-    cores: &[&VerifiedReceiptCore],
-    require_independent_kernel: bool,
+    manifest: &LinksetManifest, cores: &[&VerifiedReceiptCore], require_independent_kernel: bool,
 ) -> Result<LockedCheckReceipt, LinksetError> {
     check_locked_with_verified_cores_inner(manifest, cores, require_independent_kernel, None)
 }
-
 #[doc(hidden)]
 pub fn check_policy_nodes_for_legacy(manifest: &LinksetManifest, policy: &AdmitPolicy) -> Result<(), LinksetError> {
     check_policy_nodes(manifest, policy)
 }
-
 #[doc(hidden)]
 pub fn check_policy_verified_cores_for_legacy(cores: &[&VerifiedReceiptCore], policy: &AdmitPolicy) -> Result<(), LinksetError> {
     check_policy_verified_cores(cores, policy)
 }
 
-/// Live receipt-backed locked verification: runs `check_locked` AND binds every node in the
-/// linkset to a live `NodeReceiptAttestation`.
-pub fn check_locked_with_receipts(
-    manifest: &LinksetManifest,
-    receipts: &[NodeReceiptAttestation],
-    require_independent_kernel: bool,
-) -> Result<LockedCheckReceipt, LinksetError> {
-    let cores: Vec<&VerifiedReceiptCore> = receipts.iter().map(|r| &r.core).collect();
-    let mut locked = check_locked_with_verified_cores(manifest, &cores, require_independent_kernel)?;
-    locked.receipt_backed_nodes = manifest.nodes.len();
-    locked.offline_consistent_nodes = 0;
-    Ok(locked)
-}
-
 fn is_revoked_identifier(revoked_impls: &[String], candidate: &str, case_insensitive_hex: bool) -> bool {
     revoked_impls.iter().any(|r| if case_insensitive_hex { r.eq_ignore_ascii_case(candidate) } else { r == candidate })
 }
-
 fn any_revoked(revoked_impls: &[String], exact: &[&str], hex: &[&str], opt_hex: &[Option<&str>]) -> bool {
     exact.iter().any(|&s| is_revoked_identifier(revoked_impls, s, false))
         || hex.iter().any(|&s| is_revoked_identifier(revoked_impls, s, true))
@@ -2214,11 +1675,7 @@ fn check_policy_nodes(manifest: &LinksetManifest, policy: &AdmitPolicy) -> Resul
     Ok(())
 }
 
-/// Enforce live C5 policy directly against every attested `VerifiedReceiptCore` (R20 P1 #1 + R21 P0-1).
-fn check_policy_verified_cores(
-    cores: &[&VerifiedReceiptCore],
-    policy: &AdmitPolicy,
-) -> Result<(), LinksetError> {
+fn check_policy_verified_cores(cores: &[&VerifiedReceiptCore], policy: &AdmitPolicy) -> Result<(), LinksetError> {
     let profile_set: BTreeSet<String> = policy.isa_profile.iter().cloned().collect();
     for core in cores {
         let VerifiedReceiptCore {
@@ -2236,35 +1693,16 @@ fn check_policy_verified_cores(
         ensure_ls!(policy.allowed_tiers.iter().any(|t| t == tier), E_LINKSET_TIER_DISALLOWED, "node `{impl_id}` attested tier {tier:?} not in policy.allowed_tiers {:?}", policy.allowed_tiers);
         ensure_ls!(!policy.banned_checkers.iter().any(|c| c == checker_id), E_LINKSET_BANNED_CHECKER, "node `{impl_id}` attested checker_id `{checker_id}` is banned by policy");
         ensure_ls!(
-            !any_revoked(
-                &policy.revoked_impls,
-                &[impl_id],
-                &[derived_impl_id, impl_cert_blake3, artifact_blake3, code_blake3, ssa_blake3],
-                &[canonical_callee_ssa_blake3.as_deref(), behavioral_contract_blake3.as_deref()],
-            ),
-            E_LINKSET_REVOKED_CERT,
-            "node `{impl_id}` is revoked by policy (derived_impl_id=`{derived_impl_id}`, impl_cert_blake3=`{impl_cert_blake3}`, artifact_blake3=`{artifact_blake3}`)"
+            !any_revoked(&policy.revoked_impls, &[impl_id], &[derived_impl_id, impl_cert_blake3, artifact_blake3, code_blake3, ssa_blake3], &[canonical_callee_ssa_blake3.as_deref(), behavioral_contract_blake3.as_deref()]),
+            E_LINKSET_REVOKED_CERT, "node `{impl_id}` is revoked by policy (derived_impl_id=`{derived_impl_id}`, impl_cert_blake3=`{impl_cert_blake3}`, artifact_blake3=`{artifact_blake3}`)"
         );
         for emb in embedded_callees {
-            let VerifiedEmbeddedCallee {
-                fn_name, code_blake3: emb_code, text_blake3: emb_text, ssa_blake3: emb_ssa,
-                contract_blake3: emb_contract, text_offset: _, text_size_bytes: _, body_subranges: _,
-            } = emb;
-            ensure_ls!(
-                !any_revoked(&policy.revoked_impls, &[fn_name], &[emb_code, emb_text, emb_ssa], &[emb_contract.as_deref()]),
-                E_LINKSET_REVOKED_CERT,
-                "node `{impl_id}` embeds revoked callee `{fn_name}` (code_blake3=`{emb_code}`, ssa_blake3=`{emb_ssa}`, contract_blake3={emb_contract:?})"
-            );
+            let VerifiedEmbeddedCallee { fn_name, code_blake3: emb_code, text_blake3: emb_text, ssa_blake3: emb_ssa, contract_blake3: emb_contract, text_offset: _, text_size_bytes: _, body_subranges: _ } = emb;
+            ensure_ls!(!any_revoked(&policy.revoked_impls, &[fn_name], &[emb_code, emb_text, emb_ssa], &[emb_contract.as_deref()]), E_LINKSET_REVOKED_CERT, "node `{impl_id}` embeds revoked callee `{fn_name}` (code_blake3=`{emb_code}`, ssa_blake3=`{emb_ssa}`, contract_blake3={emb_contract:?})");
         }
         for site in verified_call_sites {
-            let VerifiedCallSiteInfo {
-                site_id, callee_index: _, callee_fn, callee_code_blake3, callee_ssa_blake3, callee_contract_blake3,
-            } = site;
-            ensure_ls!(
-                !any_revoked(&policy.revoked_impls, &[callee_fn], &[callee_code_blake3, callee_ssa_blake3], &[callee_contract_blake3.as_deref()]),
-                E_LINKSET_REVOKED_CERT,
-                "node `{impl_id}` call site `{site_id}` invokes revoked callee `{callee_fn}` (code_blake3=`{callee_code_blake3}`, ssa_blake3=`{callee_ssa_blake3}`, contract_blake3={callee_contract_blake3:?})"
-            );
+            let VerifiedCallSiteInfo { site_id, callee_index: _, callee_fn, callee_code_blake3, callee_ssa_blake3, callee_contract_blake3 } = site;
+            ensure_ls!(!any_revoked(&policy.revoked_impls, &[callee_fn], &[callee_code_blake3, callee_ssa_blake3], &[callee_contract_blake3.as_deref()]), E_LINKSET_REVOKED_CERT, "node `{impl_id}` call site `{site_id}` invokes revoked callee `{callee_fn}` (code_blake3=`{callee_code_blake3}`, ssa_blake3=`{callee_ssa_blake3}`, contract_blake3={callee_contract_blake3:?})");
         }
         if !proved_isa_required.is_subset(&profile_set) {
             let missing: Vec<&String> = proved_isa_required.difference(&profile_set).collect();
@@ -2274,250 +1712,108 @@ fn check_policy_verified_cores(
     Ok(())
 }
 
-/// Verifies `check_locked(manifest)` AND enforces C5 runtime admission policy (allowed tiers,
-/// banned checkers, revoked certs, hardware ISA profile) without mutating `linkset_blake3`.
-///
-/// Honestly reports `status = "structural_policy_ok"` (`admitted = false`,
-/// `certificate_bundles_verified = false`, `offline_receipt_consistency_ok = false`,
-/// `admission_authority = "structural-policy-only"`) because no per-node consumer attestations
-/// were resolved.
-pub fn authorize_now(
-    manifest: &LinksetManifest,
-    policy: &AdmitPolicy,
-) -> Result<AdmitReceipt, LinksetError> {
+pub fn authorize_now(manifest: &LinksetManifest, policy: &AdmitPolicy) -> Result<AdmitReceipt, LinksetError> {
     let locked = check_locked(manifest)?;
     check_policy_nodes(manifest, policy)?;
-    let policy_blake3 = compute_policy_blake3(policy);
     Ok(AdmitReceipt {
-        status: "structural_policy_ok".to_string(),
-        admitted: false,
-        structural_policy_ok: true,
-        certificate_bundles_verified: false,
-        offline_receipt_consistency_ok: false,
+        status: "structural_policy_ok".to_string(), admitted: false, structural_policy_ok: true,
+        certificate_bundles_verified: false, offline_receipt_consistency_ok: false,
         admission_authority: ADMISSION_AUTHORITY_STRUCTURAL_ONLY.to_string(),
-        linkset_blake3: locked.linkset_blake3.clone(),
-        policy_blake3,
-        locked,
+        linkset_blake3: locked.linkset_blake3.clone(), policy_blake3: compute_policy_blake3(policy), locked,
     })
 }
 
-
-/// Live receipt-backed admission check: enforces `check_locked_with_receipts` + C5 policy,
-/// returning `status = "admitted"` (`admitted = true`, `certificate_bundles_verified = true`)
-/// ONLY when EVERY node's `impl_id` resolves to a live `NodeReceiptAttestation` (either verified
-/// in-process via `InProcessVerifiedWitness` or anchored to a consumer-trusted external commitment)!
-pub fn authorize_now_with_receipts(
-    manifest: &LinksetManifest,
-    policy: &AdmitPolicy,
-    receipts: &[NodeReceiptAttestation],
-    require_independent_kernel: bool,
-) -> Result<AdmitReceipt, LinksetError> {
-    authorize_now_with_receipts_inner(manifest, policy, receipts, require_independent_kernel, None)
-}
-
 fn authorize_now_with_receipts_inner(
-    manifest: &LinksetManifest,
-    policy: &AdmitPolicy,
-    receipts: &[NodeReceiptAttestation],
-    require_independent_kernel: bool,
-    approved_subsumptions: Option<&BTreeMap<String, (String, String)>>,
+    manifest: &LinksetManifest, policy: &AdmitPolicy, receipts: &[NodeReceiptAttestation],
+    require_independent_kernel: bool, approved_subsumptions: Option<&BTreeMap<String, (String, String)>>,
 ) -> Result<AdmitReceipt, LinksetError> {
     let cores: Vec<&VerifiedReceiptCore> = receipts.iter().map(|r| &r.core).collect();
-    let mut locked = check_locked_with_verified_cores_inner(
-        manifest,
-        &cores,
-        require_independent_kernel,
-        approved_subsumptions,
-    )?;
+    let mut locked = check_locked_with_verified_cores_inner(manifest, &cores, require_independent_kernel, approved_subsumptions)?;
     locked.receipt_backed_nodes = manifest.nodes.len();
     locked.offline_consistent_nodes = 0;
     check_policy_nodes(manifest, policy)?;
     check_policy_verified_cores(&cores, policy)?;
-    let policy_blake3 = compute_policy_blake3(policy);
-
-    let has_in_process = receipts
-        .iter()
-        .any(|r| r.authority == AttestationAuthority::InProcessVerified);
-    let has_trusted_commitment = receipts
-        .iter()
-        .any(|r| r.authority == AttestationAuthority::ConsumerTrustedCommitment);
-    let admission_authority = match (has_in_process, has_trusted_commitment) {
+    let has_in = receipts.iter().any(|r| r.authority == AttestationAuthority::InProcessVerified);
+    let has_tc = receipts.iter().any(|r| r.authority == AttestationAuthority::ConsumerTrustedCommitment);
+    let admission_authority = match (has_in, has_tc) {
         (true, false) => ADMISSION_AUTHORITY_LIVE_IN_PROCESS,
         (false, true) => ADMISSION_AUTHORITY_LIVE_TRUSTED_COMMITMENT,
         (true, true) => ADMISSION_AUTHORITY_LIVE_MIXED,
-        (false, false) => {
-            return Err(LinksetError::new(
-                E_LINKSET_MISSING_RECEIPT,
-                "cannot admit empty receipt set",
-            ));
-        }
+        (false, false) => bail_ls!(E_LINKSET_MISSING_RECEIPT, "cannot admit empty receipt set"),
     };
-
     Ok(AdmitReceipt {
-        status: "admitted".to_string(),
-        admitted: true,
-        structural_policy_ok: true,
-        certificate_bundles_verified: true,
-        offline_receipt_consistency_ok: false,
+        status: "admitted".to_string(), admitted: true, structural_policy_ok: true,
+        certificate_bundles_verified: true, offline_receipt_consistency_ok: false,
         admission_authority: admission_authority.to_string(),
-        linkset_blake3: locked.linkset_blake3.clone(),
-        policy_blake3,
-        locked,
+        linkset_blake3: locked.linkset_blake3.clone(), policy_blake3: compute_policy_blake3(policy), locked,
     })
 }
 
-/// Alias for `authorize_now_with_receipts` (live receipt-backed linkset admission).
-pub fn admit_linkset_with_receipts(
-    manifest: &LinksetManifest,
-    policy: &AdmitPolicy,
-    receipts: &[NodeReceiptAttestation],
-    require_independent_kernel: bool,
-) -> Result<AdmitReceipt, LinksetError> {
-    authorize_now_with_receipts(manifest, policy, receipts, require_independent_kernel)
-}
-
-// ---------------------------------------------------------------------------
-// `CertifiedRootGraph`: Release-Graph Invariants & Three-Way Site Bijection
-// ---------------------------------------------------------------------------
-
 const CERTIFIED_ROOT_GRAPH_DOMAIN: &str = "noble-pcc-certified-root-graph/v1";
 
-/// Required service obligation pinned by the release policy: `service_impl_id` MUST be reachable
-/// from the single root specifically through the root's event-dispatch edge `root_event_site_id`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RequiredServiceEdge {
-    pub service_name: String,
-    pub required_event_id: String,
-    pub root_event_site_id: u64,
-    pub service_impl_id: String,
-    pub expected_contract_id: String,
+    pub service_name: String, pub required_event_id: String, pub root_event_site_id: u64,
+    pub service_impl_id: String, pub expected_contract_id: String,
 }
 
-/// Independently frozen release policy for validating a [`CertifiedRootGraph`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RootGraphReleasePolicy {
-    /// Declared root `impl_id`s; MUST contain EXACTLY ONE root matching `manifest.root_idx`.
-    pub declared_root_impl_ids: Vec<String>,
-    /// Required services that MUST each be reachable from the root through their declared
-    /// `root_event_site_id`.
-    pub required_services: Vec<RequiredServiceEdge>,
-    /// Live runtime C5 admission policy (allowed tiers, banned checkers, revocations, ISA profile).
-    pub admit_policy: AdmitPolicy,
-    /// Independently verified directional subsumption proofs:
-    /// `subsumption_blake3 -> (callee_contract_id, assumed_contract_id)` for `c_new ⊑ c_old`.
-    pub approved_subsumptions: BTreeMap<String, (String, String)>,
-    /// Whether live receipts MUST carry independent dual-kernel recheck (`nanoda_bin` 8 MiB + paranoid).
+    pub declared_root_impl_ids: Vec<String>, pub required_services: Vec<RequiredServiceEdge>,
+    pub admit_policy: AdmitPolicy, pub approved_subsumptions: BTreeMap<String, (String, String)>,
     pub require_independent_kernel: bool,
 }
 
-/// Closed selector domain for a parsed `call_sw` / `call` site.
-///
-/// **TCB Invariant:** Portable `SwImportId` (`noble-sw-import/v2`) and target-specific
-/// `RawArtifactBlake3` are NEVER interchangeable and NEVER compared across domains!
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ParsedCallSelector {
-    /// Legacy v1 target-specific raw ELF/text BLAKE3 artifact digest (64-char hex).
-    RawArtifactBlake3(String),
-    /// Portable single-domain `noble-sw-import/v2` [`SwImportId`], resolved strictly via
-    /// authenticated [`SwImportEntry`] -> attested child receipt (`ssa_blake3` + `code_blake3`) ->
-    /// exact placed ELF `RxRange`.
-    PortableSwImport(SwImportId),
-}
+pub enum ParsedCallSelector { RawArtifactBlake3(String), PortableSwImport(SwImportId) }
 
-/// One parsed `call_sw` / `call` site extracted from a node's StoreWorld AST in exact source order.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ParsedCallSwSite {
-    pub site_id: u64,
-    pub callee_impl_id: String,
-    pub selector: ParsedCallSelector,
-}
+pub struct ParsedCallSwSite { pub site_id: u64, pub callee_impl_id: String, pub selector: ParsedCallSelector }
 
 impl ParsedCallSwSite {
-    /// Extract all legacy v1 `CallSW` / `Call` sites from a parsed [`StoreWorldSsaProgram`].
-    pub fn extract_from_store_world_ast(
-        prog: &StoreWorldSsaProgram,
-        callee_name_to_impl_id: &BTreeMap<String, String>,
-    ) -> Result<Vec<Self>, LinksetError> {
-        let mut out = Vec::new();
-        let mut next_site_id = 0u64;
-        walk_sw_stmt_call_sites_unified(
-            prog.body(), prog, &SwCallSiteWalkMode::V1 { callee_name_to_impl_id }, &mut next_site_id, &mut out,
-        )?;
+    pub fn extract_from_store_world_ast(prog: &StoreWorldSsaProgram, callee_name_to_impl_id: &BTreeMap<String, String>) -> Result<Vec<Self>, LinksetError> {
+        let (mut out, mut next_site_id) = (Vec::new(), 0u64);
+        walk_sw_stmt_call_sites_unified(prog.body(), prog, &SwCallSiteWalkMode::V1 { callee_name_to_impl_id }, &mut next_site_id, &mut out)?;
         Ok(out)
     }
-
-    /// Extract all v2 portable `SwImportId` `CallSW` (and optional builtin `Call`) sites from a
-    /// parsed [`StoreWorldSsaProgram`], authenticating every selector against `import_catalog`.
     pub fn extract_from_store_world_ast_v2(
-        prog: &StoreWorldSsaProgram,
-        import_catalog: &ExactImportCatalog,
-        import_id_to_impl_id: &BTreeMap<SwImportId, String>,
-        builtin_name_to_impl_id: &BTreeMap<String, String>,
+        prog: &StoreWorldSsaProgram, import_catalog: &ExactImportCatalog,
+        import_id_to_impl_id: &BTreeMap<SwImportId, String>, builtin_name_to_impl_id: &BTreeMap<String, String>,
     ) -> Result<Vec<Self>, LinksetError> {
-        ensure_ls!(
-            prog.sw_callees().is_empty(),
-            E_GRAPH_THREE_WAY_SITE_MISMATCH,
-            "v2 SwImportId call-site extraction forbids legacy v1 raw_text_blake3 sw_callees"
-        );
-        let mut out = Vec::new();
-        let mut next_site_id = 0u64;
-        walk_sw_stmt_call_sites_unified(
-            prog.body(), prog,
-            &SwCallSiteWalkMode::V2 { import_catalog, import_id_to_impl_id, builtin_name_to_impl_id },
-            &mut next_site_id, &mut out,
-        )?;
+        ensure_ls!(prog.sw_callees().is_empty(), E_GRAPH_THREE_WAY_SITE_MISMATCH, "v2 SwImportId call-site extraction forbids legacy v1 raw_text_blake3 sw_callees");
+        let (mut out, mut next_site_id) = (Vec::new(), 0u64);
+        walk_sw_stmt_call_sites_unified(prog.body(), prog, &SwCallSiteWalkMode::V2 { import_catalog, import_id_to_impl_id, builtin_name_to_impl_id }, &mut next_site_id, &mut out)?;
         Ok(out)
     }
 }
 
 enum SwCallSiteWalkMode<'a> {
-    V2 {
-        import_catalog: &'a ExactImportCatalog,
-        import_id_to_impl_id: &'a BTreeMap<SwImportId, String>,
-        builtin_name_to_impl_id: &'a BTreeMap<String, String>,
-    },
+    V2 { import_catalog: &'a ExactImportCatalog, import_id_to_impl_id: &'a BTreeMap<SwImportId, String>, builtin_name_to_impl_id: &'a BTreeMap<String, String> },
     V1 { callee_name_to_impl_id: &'a BTreeMap<String, String> },
 }
 
-fn push_parsed_call_site(
-    next_site_id: &mut u64,
-    out: &mut Vec<ParsedCallSwSite>,
-    callee_impl_id: String,
-    selector: ParsedCallSelector,
-) -> Result<(), LinksetError> {
+fn push_parsed_call_site(next_site_id: &mut u64, out: &mut Vec<ParsedCallSwSite>, callee_impl_id: String, selector: ParsedCallSelector) -> Result<(), LinksetError> {
     let site_id = *next_site_id;
-    *next_site_id = next_site_id.checked_add(1)
-        .ok_or_else(|| ls_err(E_GRAPH_THREE_WAY_SITE_MISMATCH, "site_id overflow"))?;
+    *next_site_id = next_site_id.checked_add(1).ok_or_else(|| ls_err(E_GRAPH_THREE_WAY_SITE_MISMATCH, "site_id overflow"))?;
     out.push(ParsedCallSwSite { site_id, callee_impl_id, selector });
     Ok(())
 }
 
-fn walk_sw_stmt_call_sites_unified(
-    stmt: &StoreWorldStmt,
-    prog: &StoreWorldSsaProgram,
-    mode: &SwCallSiteWalkMode<'_>,
-    next_site_id: &mut u64,
-    out: &mut Vec<ParsedCallSwSite>,
-) -> Result<(), LinksetError> {
+fn walk_sw_stmt_call_sites_unified(stmt: &StoreWorldStmt, prog: &StoreWorldSsaProgram, mode: &SwCallSiteWalkMode<'_>, next_site_id: &mut u64, out: &mut Vec<ParsedCallSwSite>) -> Result<(), LinksetError> {
     match stmt {
-        StoreWorldStmt::Nop
-        | StoreWorldStmt::SetConst { dst: _, imm: _ }
-        | StoreWorldStmt::Copy { dst: _, src: _ }
-        | StoreWorldStmt::BinOp { op: _, dst: _, lhs: _, rhs: _ }
-        | StoreWorldStmt::Load { rc: _, width: _, dst: _, base: _, idx: _ }
+        StoreWorldStmt::Nop | StoreWorldStmt::SetConst { dst: _, imm: _ } | StoreWorldStmt::Copy { dst: _, src: _ }
+        | StoreWorldStmt::BinOp { op: _, dst: _, lhs: _, rhs: _ } | StoreWorldStmt::Load { rc: _, width: _, dst: _, base: _, idx: _ }
         | StoreWorldStmt::LoadBE { rc: _, width: _, dst: _, base: _, idx: _ }
         | StoreWorldStmt::Store { rc: _, width: _, base: _, idx: _, val: _ }
         | StoreWorldStmt::StoreBE { rc: _, width: _, base: _, idx: _, val: _ } => Ok(()),
         StoreWorldStmt::Call { dst: _, callee_idx, callee_hash, args: _ } => {
             let (entry, name_map) = match mode {
                 SwCallSiteWalkMode::V2 { import_catalog: _, import_id_to_impl_id: _, builtin_name_to_impl_id } => (
-                    prog.callees().iter().find(|c| c.callee_idx == *callee_idx)
-                        .ok_or_else(|| ls_err(E_GRAPH_THREE_WAY_SITE_MISMATCH, format!("StoreWorld AST Call references unknown callee_idx {callee_idx}")))?,
+                    prog.callees().iter().find(|c| c.callee_idx == *callee_idx).ok_or_else(|| ls_err(E_GRAPH_THREE_WAY_SITE_MISMATCH, format!("StoreWorld AST Call references unknown callee_idx {callee_idx}")))?,
                     *builtin_name_to_impl_id,
                 ),
                 SwCallSiteWalkMode::V1 { callee_name_to_impl_id } => (
-                    prog.callees().get(*callee_idx)
-                        .ok_or_else(|| ls_err(E_GRAPH_THREE_WAY_SITE_MISMATCH, format!("StoreWorld AST Call references out-of-range callee_idx {callee_idx}")))?,
+                    prog.callees().get(*callee_idx).ok_or_else(|| ls_err(E_GRAPH_THREE_WAY_SITE_MISMATCH, format!("StoreWorld AST Call references out-of-range callee_idx {callee_idx}")))?,
                     *callee_name_to_impl_id,
                 ),
             };
@@ -2527,100 +1823,42 @@ fn walk_sw_stmt_call_sites_unified(
         StoreWorldStmt::CallSW { dst: _, callee_idx, callee_hash, args: _ } => {
             let (impl_id, selector) = match mode {
                 SwCallSiteWalkMode::V2 { import_catalog, import_id_to_impl_id, builtin_name_to_impl_id: _ } => {
-                    let imp = prog.sw_imports().iter().find(|i| i.callee_idx == *callee_idx)
-                        .ok_or_else(|| ls_err(E_GRAPH_THREE_WAY_SITE_MISMATCH, format!("StoreWorld v2 AST CallSW references unknown sw_imports callee_idx {callee_idx}")))?;
+                    let imp = prog.sw_imports().iter().find(|i| i.callee_idx == *callee_idx).ok_or_else(|| ls_err(E_GRAPH_THREE_WAY_SITE_MISMATCH, format!("StoreWorld v2 AST CallSW references unknown sw_imports callee_idx {callee_idx}")))?;
                     ensure_ls!(imp.import_id_hex == *callee_hash, E_GRAPH_THREE_WAY_SITE_MISMATCH, "StoreWorld v2 CallSW callee_hash `{callee_hash}` disagrees with sw_imports[{callee_idx}] `{}`", imp.import_id_hex);
-                    let cat_entry = import_catalog.resolve_selector(callee_hash.as_str())
-                        .map_err(|e| ls_err(E_GRAPH_THREE_WAY_SITE_MISMATCH, format!("failed resolving portable SwImportId `{callee_hash}`: {e}")))?;
+                    let cat_entry = import_catalog.resolve_selector(callee_hash.as_str()).map_err(|e| ls_err(E_GRAPH_THREE_WAY_SITE_MISMATCH, format!("failed resolving portable SwImportId `{callee_hash}`: {e}")))?;
                     let import_id = cat_entry.import_id();
-                    let impl_id = import_id_to_impl_id.get(&import_id).cloned()
-                        .ok_or_else(|| ls_err(E_GRAPH_THREE_WAY_SITE_MISMATCH, format!("portable SwImportId `{import_id}` (`{}`) has no mapped impl_id in graph binding table", cat_entry.diagnostic_label())))?;
+                    let impl_id = import_id_to_impl_id.get(&import_id).cloned().ok_or_else(|| ls_err(E_GRAPH_THREE_WAY_SITE_MISMATCH, format!("portable SwImportId `{import_id}` (`{}`) has no mapped impl_id in graph binding table", cat_entry.diagnostic_label())))?;
                     (impl_id, ParsedCallSelector::PortableSwImport(import_id))
                 }
                 SwCallSiteWalkMode::V1 { callee_name_to_impl_id } => {
-                    let entry = prog.sw_callees().get(*callee_idx)
-                        .ok_or_else(|| ls_err(E_GRAPH_THREE_WAY_SITE_MISMATCH, format!("StoreWorld AST CallSW references out-of-range callee_idx {callee_idx}")))?;
-                    let impl_id = callee_name_to_impl_id.get(&entry.canonical_name).cloned().unwrap_or_else(|| entry.canonical_name.clone());
-                    (impl_id, ParsedCallSelector::RawArtifactBlake3(callee_hash.as_str().to_string()))
+                    let entry = prog.sw_callees().get(*callee_idx).ok_or_else(|| ls_err(E_GRAPH_THREE_WAY_SITE_MISMATCH, format!("StoreWorld AST CallSW references out-of-range callee_idx {callee_idx}")))?;
+                    (callee_name_to_impl_id.get(&entry.canonical_name).cloned().unwrap_or_else(|| entry.canonical_name.clone()), ParsedCallSelector::RawArtifactBlake3(callee_hash.as_str().to_string()))
                 }
             };
             push_parsed_call_site(next_site_id, out, impl_id, selector)
         }
-        StoreWorldStmt::IfNz { cond: _, then_body, else_body } => {
-            walk_sw_stmt_call_sites_unified(then_body, prog, mode, next_site_id, out)?;
-            walk_sw_stmt_call_sites_unified(else_body, prog, mode, next_site_id, out)
-        }
-        StoreWorldStmt::ForLoop { count_slot: _, iter_slot: _, body } => {
-            walk_sw_stmt_call_sites_unified(body, prog, mode, next_site_id, out)
-        }
-        StoreWorldStmt::Pair(a, b) => {
-            walk_sw_stmt_call_sites_unified(a, prog, mode, next_site_id, out)?;
-            walk_sw_stmt_call_sites_unified(b, prog, mode, next_site_id, out)
-        }
+        StoreWorldStmt::IfNz { cond: _, then_body, else_body } => { walk_sw_stmt_call_sites_unified(then_body, prog, mode, next_site_id, out)?; walk_sw_stmt_call_sites_unified(else_body, prog, mode, next_site_id, out) }
+        StoreWorldStmt::ForLoop { count_slot: _, iter_slot: _, body } => walk_sw_stmt_call_sites_unified(body, prog, mode, next_site_id, out),
+        StoreWorldStmt::Pair(a, b) => { walk_sw_stmt_call_sites_unified(a, prog, mode, next_site_id, out)?; walk_sw_stmt_call_sites_unified(b, prog, mode, next_site_id, out) }
     }
 }
 
-/// LoaderImage placement + parsed `call_sw` call sites for one node in a `LinksetManifest`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RootGraphNodeBinding {
-    pub impl_id: String,
-    /// Optional authenticated [`SwImportEntry`] (minted exclusively by `ExactImportCatalog::register`)
-    /// binding a portable `SwImportId` (`noble-sw-import/v2`) to this child node's attested
-    /// `ssa_blake3` -> attested `code_blake3` -> exact placed ELF `RxRange`.
-    /// Required whenever any incoming edge selects this node via
-    /// [`ParsedCallSelector::PortableSwImport`].
-    pub sw_import_entry: Option<SwImportEntry>,
-    /// Verified executable range bound strictly to the `&LoaderImage<StaticPvh>` being certified.
-    /// For composite/linked nodes this is the full linked-image range (`root_linked_range`).
-    pub rx_range: RxRange,
-    /// Exact entry virtual address of this node (MUST equal `rx_range.vaddr()`).
-    pub entry_vaddr: u64,
-    /// For contiguous composite nodes whose `rx_range` embeds child blobs after the caller prefix,
-    /// specifies the exact caller-only non-padding prefix length
-    /// `[entry_vaddr, entry_vaddr + caller_code_len)` decoded for outgoing `call rel32` sites and
-    /// counted in the consumer-derived non-padding body union. `None` uses the entire `rx_range`.
-    pub caller_code_len: Option<u64>,
-    /// Parsed `call_sw` sites of this node in exact `site_id` / emission order.
-    pub parsed_call_sw_sites: Vec<ParsedCallSwSite>,
+    pub impl_id: String, pub sw_import_entry: Option<SwImportEntry>, pub rx_range: RxRange,
+    pub entry_vaddr: u64, pub caller_code_len: Option<u64>, pub parsed_call_sw_sites: Vec<ParsedCallSwSite>,
 }
 
-/// Private-constructor release witness certifying an entire connected OS root graph against
-/// an immutable `&LoaderImage<StaticPvh>`, live [`NodeReceiptAttestation`]s, and
-/// [`RootGraphReleasePolicy`].
-///
-/// - ALL fields are private.
-/// - Intentionally does NOT implement `Deserialize` or `Default`.
-/// - Minted ONLY by [`CertifiedRootGraph::validate`] / [`CertifiedRootGraph::validate_with_import_catalog`].
-/// - Retains BOTH full linked-image identity ([`Self::root_linked_range`]) AND exact
-///   consumer-derived non-padding body union ([`Self::proven_body_ranges`],
-///   [`Self::proven_body_union_bytes`]), strictly excluding inter-function `0xCC` alignment padding!
+/// Private-constructor release witness certifying an entire connected OS root graph (NO `Deserialize`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CertifiedRootGraph {
-    image_blake3: [u8; 32],
-    image_generation: u64,
-    linkset_blake3: String,
-    policy_blake3: String,
-    root_idx: usize,
-    root_impl_id: String,
-    root_entry_vaddr: u64,
-    root_rx_range: RxRange,
-    root_caller_body_range: RxRange,
-    nonroot_rx_ranges: Vec<RxRange>,
-    proven_body_ranges: Vec<RxRange>,
-    proven_body_union_bytes: u64,
-    root_padding_bytes: u64,
-    node_count: usize,
-    edge_count: usize,
-    verified_three_way_sites: usize,
-    required_services_verified: usize,
-    root_peak_stack_bytes: u64,
-    distinct_rx_pages: u64,
-    total_rx_bytes: u64,
-    total_arena_bytes: u64,
-    import_catalog_verified: bool,
-    admit_receipt: AdmitReceipt,
-    graph_blake3: [u8; 32],
-    _sealed: (),
+    image_blake3: [u8; 32], image_generation: u64, linkset_blake3: String, policy_blake3: String,
+    root_idx: usize, root_impl_id: String, root_entry_vaddr: u64, root_rx_range: RxRange,
+    root_caller_body_range: RxRange, nonroot_rx_ranges: Vec<RxRange>, proven_body_ranges: Vec<RxRange>,
+    proven_body_union_bytes: u64, root_padding_bytes: u64, node_count: usize, edge_count: usize,
+    verified_three_way_sites: usize, required_services_verified: usize, root_peak_stack_bytes: u64,
+    distinct_rx_pages: u64, total_rx_bytes: u64, total_arena_bytes: u64,
+    import_catalog_verified: bool, admit_receipt: AdmitReceipt, graph_blake3: [u8; 32], _sealed: (),
 }
 
 fn verify_cc_padding_gap(
@@ -3114,7 +2352,7 @@ mod tests {
         PINNED_LEANCHECKER_PARANOID_435_SHA256, PINNED_LEANEXPORT_435_SHA256,
         PINNED_LEAN_435_BINARY_SHA256, PINNED_NANODA_435_SHA256,
     };
-    use crate::pcc_report::REQUIRED_NANODA_STACK_BYTES;
+    use crate::release::custody::RELEASE_NANODA_STACK_BYTES as REQUIRED_NANODA_STACK_BYTES;
     use crate::pcc_store_world::{
         VerifyStoreWorldPccReceipt, PCC_STORE_WORLD_RECEIPT_SCHEMA,
         PINNED_STORE_WORLD_SEMANTICS_BLAKE3,

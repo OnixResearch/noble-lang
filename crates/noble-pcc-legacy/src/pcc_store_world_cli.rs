@@ -116,6 +116,114 @@ use noble_pcc::pcc_elf::{
 use noble_pcc::pcc_linked::VerifiedCallSiteInfo;
 pub use noble_pcc::pcc_store_world::*;
 
+pub const STORE_WORLD_WITNESS_SCHEMA: &str = "noble-store-world-witness/v1";
+pub const PCC_STORE_WORLD_SEMANTICS_DOMAIN: &str = "noble-pcc-store-world-semantics/v1";
+pub const PCC_SW_CONTRACT_DIGEST_DOMAIN: &str = "noble-sw-callee-contract/v1";
+pub const SW_OLEAN_BINDING_SCHEMA: &str = "noble-pcc-sw-olean-binding/v1";
+pub const PCC_SW_OLEAN_BINDING_DOMAIN: &str = "noble-sw-olean-binding/v1";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoreWorldCalleeWitness {
+    pub callee_idx: usize,
+    pub name: String,
+    pub ssa_blake3: String,
+    pub raw_text_blake3: String,
+    pub text_blake3: String,
+    pub target_offset: usize,
+    pub byte_len: usize,
+    pub arity: usize,
+    pub static_stack_bytes: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoreWorldWitness {
+    pub schema: String,
+    pub program: String,
+    pub fn_name: String,
+    pub caller_len: usize,
+    pub linked_text_len: usize,
+    pub frame_bytes: usize,
+    pub static_stack_bound_bytes: usize,
+    pub callees: Vec<StoreWorldCalleeWitness>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssa_blake3: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoreWorldIndependentKernelReport {
+    pub nanoda_passed: bool,
+    pub nanoda_ms: u64,
+    pub nanoda_declarations_checked: usize,
+    pub nanoda_stack_size_bytes: u64,
+    pub leanexport_ms: u64,
+    pub exported_bytes: usize,
+    pub export_blake3: String,
+    pub export_format_version: String,
+    pub axioms: Vec<String>,
+    pub leanexport_sha256: String,
+    pub nanoda_sha256: String,
+    pub leanchecker_paranoid_passed: bool,
+    pub leanchecker_paranoid_ms: u64,
+    pub leanchecker_paranoid_sha256: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exported_theorem_roots: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifyStoreWorldPccReceipt {
+    pub schema: String,
+    pub status: String,
+    pub verified: bool,
+    pub trust_model: String,
+    pub program: String,
+    pub fn_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssa_blake3: Option<String>,
+    pub stmt_blake3: String,
+    pub semantics_blake3: String,
+    #[serde(default)]
+    pub elf_blake3: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extraction_mode: Option<StoreWorldExtractionMode>,
+    pub caller_len: usize,
+    pub linked_text_len: usize,
+    pub frame_bytes: usize,
+    pub static_stack_bound_bytes: usize,
+    pub linked_text_blake3: String,
+    pub raw_linked_text_blake3: String,
+    pub verified_linked_text_hex: String,
+    pub vaddr_start: u64,
+    pub vaddr_end: u64,
+    pub callees: Vec<VerifiedStoreWorldCalleeInfo>,
+    #[serde(default)]
+    pub call_sites: Vec<VerifiedCallSiteInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub transitive_isa_required: Vec<String>,
+    pub lean_binary_sha256: String,
+    pub lean_ms: u64,
+    pub axioms: Vec<String>,
+    #[serde(default)]
+    pub inclusive_resource_verified: bool,
+    #[serde(default)]
+    pub entry_pre_nonvacuous_verified: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub base_olean_pins: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authenticated_base_olean_pins: Option<BTreeMap<String, String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub independent_kernel_recheck: Option<StoreWorldIndependentKernelReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub builtin_manifest_blake3: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_cert_blake3: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_receipt_blake3: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", skip_deserializing)]
+    pub release_receipt: Option<ReleaseReceipt>,
+}
+
 /// Cryptographic sidecar (`<lean_module>.olean.binding.json`) authenticating a registered
 /// `StoreWorld` callee's `.olean` against its exact SSA, machine bytes, contract digest,
 /// semantics closure, and dual-kernel provenance.

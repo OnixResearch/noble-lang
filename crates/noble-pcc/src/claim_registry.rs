@@ -1,25 +1,5 @@
 #![forbid(unsafe_code)]
 //! Closed Claim Registry separating formal proof kinds, observation models, and provenance.
-//!
-//! Enforces strict separation between:
-//! - `ModelTheorem`
-//! - `SourceProperty`
-//! - `ByteRefinement`
-//! - `ImageComposition`
-//! - `ObservedRun`
-//!
-//! And strict provenance separation between:
-//! - `ClaimProvenance::DeclarativeDisplayOnly` (JSON-indexed reporting/ledger claims — CANNOT
-//!   construct `ReplayedKernelClaim` or `AdmittedOsImage`), and
-//! - `ClaimProvenance::CheckerReplayed` (backed by an in-memory sealed `ReplayedKernelClaim`
-//!   minted from live `ReleaseChecker::certify` evidence).
-//!
-//! An `ObservedRun` or `ModelTheorem` can NEVER satisfy `ByteRefinement` or `ImageComposition`.
-//! Joining a `SourceProperty` (e.g., `observation_model = "noble-storeworld-ssa"`) and a
-//! `ByteRefinement` (e.g., `observation_model = "x86_64-sysv-pvh"`) represents both observation
-//! models separately on [`JoinedKernelClaim`] and requires an explicit non-empty
-//! `composition_theorem` relating them, over identical `(spec_id, contract_id, abi_id,
-//! entry_symbol, canonical_ssa_blake3)` and identical `assumptions`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -27,7 +7,6 @@ use std::fmt;
 use crate::loader_image::ReplayedKernelClaim;
 
 pub const CLAIM_RECORD_DOMAIN: &str = "noble-claim-record/v2";
-
 pub const E_CLAIM_ID_MISMATCH: &str = "E_CLAIM_ID_MISMATCH";
 pub const E_CLAIM_MISSING_DEPENDENCY: &str = "E_CLAIM_MISSING_DEPENDENCY";
 pub const E_CLAIM_CYCLE_DETECTED: &str = "E_CLAIM_CYCLE_DETECTED";
@@ -39,37 +18,20 @@ pub const E_CLAIM_ASSUMPTION_MISMATCH: &str = "E_CLAIM_ASSUMPTION_MISMATCH";
 pub const E_CLAIM_PROVENANCE_BINDING_MISMATCH: &str = "E_CLAIM_PROVENANCE_BINDING_MISMATCH";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ClaimRegistryError {
-    pub code: String,
-    pub message: String,
-}
+pub struct ClaimRegistryError { pub code: String, pub message: String }
 
 impl ClaimRegistryError {
     pub fn new(code: &'static str, message: impl Into<String>) -> Self {
-        Self {
-            code: code.to_string(),
-            message: message.into(),
-        }
+        Self { code: code.to_string(), message: message.into() }
     }
 }
-
 impl fmt::Display for ClaimRegistryError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}: {}", self.code, self.message)
-    }
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "{}: {}", self.code, self.message) }
 }
-
 impl std::error::Error for ClaimRegistryError {}
 
-/// Closed taxonomy of verification and observation claims.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum ClaimKind {
-    ModelTheorem,
-    SourceProperty,
-    ByteRefinement,
-    ImageComposition,
-    ObservedRun,
-}
+pub enum ClaimKind { ModelTheorem, SourceProperty, ByteRefinement, ImageComposition, ObservedRun }
 
 impl ClaimKind {
     pub fn tag(self) -> &'static str {
@@ -81,50 +43,26 @@ impl ClaimKind {
             Self::ObservedRun => "ObservedRun",
         }
     }
-
     pub fn all() -> [Self; 5] {
-        [
-            Self::ModelTheorem,
-            Self::SourceProperty,
-            Self::ByteRefinement,
-            Self::ImageComposition,
-            Self::ObservedRun,
-        ]
+        [Self::ModelTheorem, Self::SourceProperty, Self::ByteRefinement, Self::ImageComposition, Self::ObservedRun]
     }
 }
 
-/// Authority provenance distinguishing declarative JSON display entries from live
-/// checker-replayed proof claims.
-///
-/// `DeclarativeDisplayOnly` entries CANNOT construct `ReplayedKernelClaim` or `AdmittedOsImage`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum ClaimProvenance {
-    DeclarativeDisplayOnly,
-    CheckerReplayed,
-}
+pub enum ClaimProvenance { DeclarativeDisplayOnly, CheckerReplayed }
 
 impl ClaimProvenance {
     pub fn tag(self) -> &'static str {
-        match self {
-            Self::DeclarativeDisplayOnly => "declarative-display-only",
-            Self::CheckerReplayed => "checker-replayed",
-        }
+        match self { Self::DeclarativeDisplayOnly => "declarative-display-only", Self::CheckerReplayed => "checker-replayed" }
     }
 }
 
-/// Typed per-kind counts exposed directly by [`ClaimRegistry::kind_counts`] so callers never
-/// parse counts back out of rendered AsciiDoc text.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ClaimKindCounts {
-    pub total: usize,
-    pub model_theorem: usize,
-    pub source_property: usize,
-    pub byte_refinement: usize,
-    pub image_composition: usize,
-    pub observed_run: usize,
+    pub total: usize, pub model_theorem: usize, pub source_property: usize,
+    pub byte_refinement: usize, pub image_composition: usize, pub observed_run: usize,
 }
 
-/// Content-addressed verification or observation claim record.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClaimRecord {
     pub claim_id: [u8; 32],
@@ -148,26 +86,11 @@ fn update_len_prefixed_str(hasher: &mut blake3::Hasher, s: &str) {
     hasher.update(s.as_bytes());
 }
 
-/// Exhaustively compute the canonical BLAKE3 `claim_id` over every non-id field of
-/// [`ClaimRecord`]. Zero `..` wildcards permitted.
 pub fn compute_claim_id(record: &ClaimRecord) -> [u8; 32] {
     let ClaimRecord {
-        claim_id: _,
-        kind,
-        proposition,
-        artifact_blake3,
-        entry_symbol,
-        spec_id,
-        contract_id,
-        abi_id,
-        canonical_ssa_blake3,
-        observation_model,
-        composition_theorem,
-        assumptions,
-        checker_closure,
-        dependencies,
+        claim_id: _, kind, proposition, artifact_blake3, entry_symbol, spec_id, contract_id, abi_id,
+        canonical_ssa_blake3, observation_model, composition_theorem, assumptions, checker_closure, dependencies,
     } = record;
-
     let mut hasher = blake3::Hasher::new();
     hasher.update(CLAIM_RECORD_DOMAIN.as_bytes());
     hasher.update(&[0u8]);
@@ -181,30 +104,17 @@ pub fn compute_claim_id(record: &ClaimRecord) -> [u8; 32] {
     hasher.update(canonical_ssa_blake3);
     update_len_prefixed_str(&mut hasher, observation_model);
     match composition_theorem {
-        Some(thm) => {
-            hasher.update(&[1u8]);
-            update_len_prefixed_str(&mut hasher, thm);
-        }
-        None => {
-            hasher.update(&[0u8]);
-        }
+        Some(thm) => { hasher.update(&[1u8]); update_len_prefixed_str(&mut hasher, thm); }
+        None => { hasher.update(&[0u8]); }
     }
     hasher.update(&(assumptions.len() as u64).to_le_bytes());
-    for assumption in assumptions {
-        update_len_prefixed_str(&mut hasher, assumption);
-    }
+    for a in assumptions { update_len_prefixed_str(&mut hasher, a); }
     update_len_prefixed_str(&mut hasher, checker_closure);
     hasher.update(&(dependencies.len() as u64).to_le_bytes());
-    for dep in dependencies {
-        hasher.update(dep);
-    }
+    for dep in dependencies { hasher.update(dep); }
     *hasher.finalize().as_bytes()
 }
 
-/// Joined release-kernel evidence pairing a `SourceProperty` and a `ByteRefinement`
-/// over the exact same `(entry_symbol, spec_id, contract_id, abi_id, canonical_ssa_blake3)`
-/// and identical `assumptions`, keeping `source_observation_model` and `target_observation_model`
-/// distinct and explicitly linked by `composition_theorem`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JoinedKernelClaim {
     pub source_property_claim_id: [u8; 32],
@@ -222,50 +132,22 @@ pub struct JoinedKernelClaim {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct RegisteredClaim {
-    record: ClaimRecord,
-    provenance: ClaimProvenance,
-}
+struct RegisteredClaim { record: ClaimRecord, provenance: ClaimProvenance }
 
-/// Deterministic, fail-closed registry of content-addressed [`ClaimRecord`]s with explicit
-/// [`ClaimProvenance`] tagging.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ClaimRegistry {
-    records: BTreeMap<[u8; 32], RegisteredClaim>,
-}
+pub struct ClaimRegistry { records: BTreeMap<[u8; 32], RegisteredClaim> }
 
 impl ClaimRegistry {
-    pub fn new() -> Self {
-        Self {
-            records: BTreeMap::new(),
-        }
-    }
+    pub fn new() -> Self { Self { records: BTreeMap::new() } }
+    pub fn len(&self) -> usize { self.records.len() }
+    pub fn is_empty(&self) -> bool { self.records.is_empty() }
+    pub fn get(&self, claim_id: &[u8; 32]) -> Option<&ClaimRecord> { self.records.get(claim_id).map(|e| &e.record) }
+    pub fn provenance(&self, claim_id: &[u8; 32]) -> Option<ClaimProvenance> { self.records.get(claim_id).map(|e| e.provenance) }
 
-    pub fn len(&self) -> usize {
-        self.records.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.records.is_empty()
-    }
-
-    pub fn get(&self, claim_id: &[u8; 32]) -> Option<&ClaimRecord> {
-        self.records.get(claim_id).map(|entry| &entry.record)
-    }
-
-    pub fn provenance(&self, claim_id: &[u8; 32]) -> Option<ClaimProvenance> {
-        self.records.get(claim_id).map(|entry| entry.provenance)
-    }
-
-    /// Return typed per-[`ClaimKind`] counts directly from registry entries (zero AsciiDoc parsing).
     pub fn kind_counts(&self) -> ClaimKindCounts {
         let mut counts = ClaimKindCounts {
-            total: self.records.len(),
-            model_theorem: 0,
-            source_property: 0,
-            byte_refinement: 0,
-            image_composition: 0,
-            observed_run: 0,
+            total: self.records.len(), model_theorem: 0, source_property: 0,
+            byte_refinement: 0, image_composition: 0, observed_run: 0,
         };
         for entry in self.records.values() {
             match entry.record.kind {
@@ -279,43 +161,23 @@ impl ClaimRegistry {
         counts
     }
 
-    fn insert_validated(
-        &mut self,
-        record: ClaimRecord,
-        provenance: ClaimProvenance,
-    ) -> Result<(), ClaimRegistryError> {
-        let expected = compute_claim_id(&record);
-        if record.claim_id != expected {
-            return Err(ClaimRegistryError::new(
-                E_CLAIM_ID_MISMATCH,
-                "ClaimRecord.claim_id does not match canonical BLAKE3 digest",
-            ));
+    fn insert_validated(&mut self, record: ClaimRecord, provenance: ClaimProvenance) -> Result<(), ClaimRegistryError> {
+        if record.claim_id != compute_claim_id(&record) {
+            return Err(ClaimRegistryError::new(E_CLAIM_ID_MISMATCH, "ClaimRecord.claim_id does not match canonical BLAKE3 digest"));
         }
-
         for dep in &record.dependencies {
             if *dep == record.claim_id {
-                return Err(ClaimRegistryError::new(
-                    E_CLAIM_CYCLE_DETECTED,
-                    "ClaimRecord depends on itself",
-                ));
+                return Err(ClaimRegistryError::new(E_CLAIM_CYCLE_DETECTED, "ClaimRecord depends on itself"));
             }
             if !self.records.contains_key(dep) {
-                return Err(ClaimRegistryError::new(
-                    E_CLAIM_MISSING_DEPENDENCY,
-                    "ClaimRecord references an unregistered dependency claim_id",
-                ));
+                return Err(ClaimRegistryError::new(E_CLAIM_MISSING_DEPENDENCY, "ClaimRecord references an unregistered dependency claim_id"));
             }
         }
-
-        // Check that no existing dependency transitively points back to `record.claim_id`.
-        let mut stack: Vec<[u8; 32]> = record.dependencies.clone();
-        let mut visited: BTreeSet<[u8; 32]> = BTreeSet::new();
+        let mut stack = record.dependencies.clone();
+        let mut visited = BTreeSet::new();
         while let Some(curr) = stack.pop() {
             if curr == record.claim_id {
-                return Err(ClaimRegistryError::new(
-                    E_CLAIM_CYCLE_DETECTED,
-                    "ClaimRecord dependency graph contains a cycle",
-                ));
+                return Err(ClaimRegistryError::new(E_CLAIM_CYCLE_DETECTED, "ClaimRecord dependency graph contains a cycle"));
             }
             if visited.insert(curr) {
                 if let Some(node) = self.records.get(&curr) {
@@ -323,34 +185,18 @@ impl ClaimRegistry {
                 }
             }
         }
-
-        self.records.insert(
-            record.claim_id,
-            RegisteredClaim { record, provenance },
-        );
+        self.records.insert(record.claim_id, RegisteredClaim { record, provenance });
         Ok(())
     }
 
-    /// Register a declarative/JSON-indexed [`ClaimRecord`], explicitly tagged
-    /// [`ClaimProvenance::DeclarativeDisplayOnly`].
     pub fn register_declarative(&mut self, record: ClaimRecord) -> Result<(), ClaimRegistryError> {
         self.insert_validated(record, ClaimProvenance::DeclarativeDisplayOnly)
     }
-
-    /// Register a [`ClaimRecord`] after verifying `claim_id`, dependencies, and acyclicity.
-    ///
-    /// Always tags externally supplied records as [`ClaimProvenance::DeclarativeDisplayOnly`].
     pub fn register(&mut self, record: ClaimRecord) -> Result<(), ClaimRegistryError> {
         self.register_declarative(record)
     }
 
-    /// Register a checker-replayed [`ClaimRecord`] backed by a sealed [`ReplayedKernelClaim`]
-    /// minted inside `noble-pcc` from live `ReleaseEvidence`.
-    pub fn register_replayed(
-        &mut self,
-        record: ClaimRecord,
-        replayed: &ReplayedKernelClaim,
-    ) -> Result<(), ClaimRegistryError> {
+    pub fn register_replayed(&mut self, record: ClaimRecord, replayed: &ReplayedKernelClaim) -> Result<(), ClaimRegistryError> {
         if record.entry_symbol != replayed.entry_symbol()
             || record.spec_id != replayed.spec_id()
             || record.contract_id != replayed.contract_id()
@@ -358,198 +204,99 @@ impl ClaimRegistry {
             || record.canonical_ssa_blake3 != replayed.canonical_ssa_blake3()
             || record.assumptions.as_slice() != replayed.assumptions()
         {
-            return Err(ClaimRegistryError::new(
-                E_CLAIM_PROVENANCE_BINDING_MISMATCH,
-                "ClaimRecord identity or assumptions disagree with sealed ReplayedKernelClaim",
-            ));
+            return Err(ClaimRegistryError::new(E_CLAIM_PROVENANCE_BINDING_MISMATCH, "ClaimRecord identity or assumptions disagree with sealed ReplayedKernelClaim"));
         }
         match record.kind {
-            ClaimKind::SourceProperty => {
-                if record.observation_model != replayed.source_observation_model() {
-                    return Err(ClaimRegistryError::new(
-                        E_CLAIM_PROVENANCE_BINDING_MISMATCH,
-                        "SourceProperty observation_model disagrees with ReplayedKernelClaim",
-                    ));
-                }
+            ClaimKind::SourceProperty if record.observation_model != replayed.source_observation_model() => {
+                return Err(ClaimRegistryError::new(E_CLAIM_PROVENANCE_BINDING_MISMATCH, "SourceProperty observation_model disagrees with ReplayedKernelClaim"));
             }
-            ClaimKind::ByteRefinement => {
+            ClaimKind::ByteRefinement
                 if record.artifact_blake3 != replayed.artifact_blake3()
                     || record.observation_model != replayed.target_observation_model()
-                    || record.composition_theorem.as_deref()
-                        != Some(replayed.composition_theorem_name())
-                {
-                    return Err(ClaimRegistryError::new(
-                        E_CLAIM_PROVENANCE_BINDING_MISMATCH,
-                        "ByteRefinement artifact, observation_model, or composition_theorem disagrees with ReplayedKernelClaim",
-                    ));
-                }
+                    || record.composition_theorem.as_deref() != Some(replayed.composition_theorem_name()) =>
+            {
+                return Err(ClaimRegistryError::new(E_CLAIM_PROVENANCE_BINDING_MISMATCH, "ByteRefinement artifact, observation_model, or composition_theorem disagrees with ReplayedKernelClaim"));
             }
+            ClaimKind::SourceProperty | ClaimKind::ByteRefinement => {}
             other => {
                 return Err(ClaimRegistryError::new(
                     E_CLAIM_PROVENANCE_BINDING_MISMATCH,
-                    format!(
-                        "register_replayed accepts only SourceProperty or ByteRefinement, got {}",
-                        other.tag()
-                    ),
+                    format!("register_replayed accepts only SourceProperty or ByteRefinement, got {}", other.tag()),
                 ));
             }
         }
         self.insert_validated(record, ClaimProvenance::CheckerReplayed)
     }
 
-    /// Fail-closed release-kernel join gate: requires BOTH a `ClaimKind::ByteRefinement`
-    /// AND a `ClaimKind::SourceProperty` matching the exact same
-    /// `(entry_symbol, spec_id, contract_id, abi_id, canonical_ssa_blake3)` and identical
-    /// `assumptions`, with the `ByteRefinement` bound to `artifact_blake3` and carrying an
-    /// explicit non-empty `composition_theorem` connecting `source_observation_model` to
-    /// `target_observation_model` (NEVER demanding identical observation strings).
     pub fn require_release_kernel(
-        &self,
-        spec_id: [u8; 32],
-        contract_id: [u8; 32],
-        canonical_ssa_blake3: [u8; 32],
-        artifact_blake3: [u8; 32],
+        &self, spec_id: [u8; 32], contract_id: [u8; 32], canonical_ssa_blake3: [u8; 32], artifact_blake3: [u8; 32],
     ) -> Result<JoinedKernelClaim, ClaimRegistryError> {
-        let byte_refs: Vec<&RegisteredClaim> = self
-            .records
-            .values()
-            .filter(|entry| {
-                let r = &entry.record;
-                r.kind == ClaimKind::ByteRefinement
-                    && r.spec_id == spec_id
-                    && r.contract_id == contract_id
-                    && r.canonical_ssa_blake3 == canonical_ssa_blake3
-                    && r.artifact_blake3 == artifact_blake3
-            })
-            .collect();
-
+        let byte_refs: Vec<&RegisteredClaim> = self.records.values().filter(|e| {
+            let r = &e.record;
+            r.kind == ClaimKind::ByteRefinement && r.spec_id == spec_id && r.contract_id == contract_id
+                && r.canonical_ssa_blake3 == canonical_ssa_blake3 && r.artifact_blake3 == artifact_blake3
+        }).collect();
         if byte_refs.is_empty() {
-            return Err(ClaimRegistryError::new(
-                E_CLAIM_MISSING_BYTE_REFINEMENT,
-                "no matching ClaimKind::ByteRefinement found for release kernel",
-            ));
+            return Err(ClaimRegistryError::new(E_CLAIM_MISSING_BYTE_REFINEMENT, "no matching ClaimKind::ByteRefinement found for release kernel"));
         }
-
-        let source_props: Vec<&RegisteredClaim> = self
-            .records
-            .values()
-            .filter(|entry| {
-                let r = &entry.record;
-                r.kind == ClaimKind::SourceProperty
-                    && r.spec_id == spec_id
-                    && r.contract_id == contract_id
-                    && r.canonical_ssa_blake3 == canonical_ssa_blake3
-            })
-            .collect();
-
+        let source_props: Vec<&RegisteredClaim> = self.records.values().filter(|e| {
+            let r = &e.record;
+            r.kind == ClaimKind::SourceProperty && r.spec_id == spec_id && r.contract_id == contract_id
+                && r.canonical_ssa_blake3 == canonical_ssa_blake3
+        }).collect();
         if source_props.is_empty() {
-            return Err(ClaimRegistryError::new(
-                E_CLAIM_MISSING_SOURCE_PROPERTY,
-                "no matching ClaimKind::SourceProperty found for release kernel",
-            ));
+            return Err(ClaimRegistryError::new(E_CLAIM_MISSING_SOURCE_PROPERTY, "no matching ClaimKind::SourceProperty found for release kernel"));
         }
-
-        let mut metadata_matched = false;
-        let mut theorem_matched = false;
+        let (mut metadata_matched, mut theorem_matched) = (false, false);
         for br_entry in &byte_refs {
             let br = &br_entry.record;
             for sp_entry in &source_props {
                 let sp = &sp_entry.record;
-                if br.entry_symbol == sp.entry_symbol
-                    && br.abi_id == sp.abi_id
-                    && !sp.observation_model.trim().is_empty()
-                    && !br.observation_model.trim().is_empty()
+                if br.entry_symbol == sp.entry_symbol && br.abi_id == sp.abi_id
+                    && !sp.observation_model.trim().is_empty() && !br.observation_model.trim().is_empty()
                 {
                     metadata_matched = true;
-                    let Some(composition_theorem) = br
-                        .composition_theorem
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    else {
-                        continue;
-                    };
+                    let Some(composition_theorem) = br.composition_theorem.as_deref().map(str::trim).filter(|s| !s.is_empty()) else { continue; };
                     theorem_matched = true;
                     if br.assumptions == sp.assumptions {
-                        let provenance = if br_entry.provenance == ClaimProvenance::CheckerReplayed
-                            && sp_entry.provenance == ClaimProvenance::CheckerReplayed
-                        {
+                        let provenance = if br_entry.provenance == ClaimProvenance::CheckerReplayed && sp_entry.provenance == ClaimProvenance::CheckerReplayed {
                             ClaimProvenance::CheckerReplayed
                         } else {
                             ClaimProvenance::DeclarativeDisplayOnly
                         };
                         return Ok(JoinedKernelClaim {
-                            source_property_claim_id: sp.claim_id,
-                            byte_refinement_claim_id: br.claim_id,
-                            entry_symbol: br.entry_symbol.clone(),
-                            spec_id,
-                            contract_id,
-                            abi_id: br.abi_id,
-                            canonical_ssa_blake3,
-                            artifact_blake3,
+                            source_property_claim_id: sp.claim_id, byte_refinement_claim_id: br.claim_id,
+                            entry_symbol: br.entry_symbol.clone(), spec_id, contract_id, abi_id: br.abi_id,
+                            canonical_ssa_blake3, artifact_blake3,
                             source_observation_model: sp.observation_model.clone(),
                             target_observation_model: br.observation_model.clone(),
-                            composition_theorem: composition_theorem.to_string(),
-                            provenance,
+                            composition_theorem: composition_theorem.to_string(), provenance,
                         });
                     }
                 }
             }
         }
-
         if !metadata_matched {
-            return Err(ClaimRegistryError::new(
-                E_CLAIM_METADATA_MISMATCH,
-                "SourceProperty and ByteRefinement entry_symbol, abi_id, or non-empty observation_model do not match",
-            ));
+            return Err(ClaimRegistryError::new(E_CLAIM_METADATA_MISMATCH, "SourceProperty and ByteRefinement entry_symbol, abi_id, or non-empty observation_model do not match"));
         }
-
         if !theorem_matched {
-            return Err(ClaimRegistryError::new(
-                E_CLAIM_MISSING_COMPOSITION_THEOREM,
-                "ByteRefinement lacks an explicit non-empty composition_theorem connecting source_observation_model to target_observation_model",
-            ));
+            return Err(ClaimRegistryError::new(E_CLAIM_MISSING_COMPOSITION_THEOREM, "ByteRefinement lacks an explicit non-empty composition_theorem connecting source_observation_model to target_observation_model"));
         }
-
-        Err(ClaimRegistryError::new(
-            E_CLAIM_ASSUMPTION_MISMATCH,
-            "SourceProperty and ByteRefinement assumptions do not match",
-        ))
+        Err(ClaimRegistryError::new(E_CLAIM_ASSUMPTION_MISMATCH, "SourceProperty and ByteRefinement assumptions do not match"))
     }
 
-    /// Render a deterministic AsciiDoc claim table cleanly separating each [`ClaimKind`] and
-    /// disclosing observation models, composition theorems, and provenance.
     pub fn render_vault_claim_table(&self) -> String {
         let mut out = String::new();
         for kind in ClaimKind::all() {
-            out.push_str(&format!("=== {}\n\n", kind.tag()));
-            out.push_str("|===\n");
-            out.push_str(
-                "| Claim ID | Entry Symbol | Observation Model | Composition Theorem | Provenance | Proposition | Checker Closure | Assumptions\n",
-            );
+            out.push_str(&format!("=== {}\n\n|===\n| Claim ID | Entry Symbol | Observation Model | Composition Theorem | Provenance | Proposition | Checker Closure | Assumptions\n", kind.tag()));
             for entry in self.records.values().filter(|e| e.record.kind == kind) {
                 let rec = &entry.record;
-                let id_hex = short_hex(&rec.claim_id);
-                let theorem = rec
-                    .composition_theorem
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or("none");
-                let assumptions = if rec.assumptions.is_empty() {
-                    "none".to_string()
-                } else {
-                    rec.assumptions.join("; ")
-                };
+                let theorem = rec.composition_theorem.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or("none");
+                let assumptions = if rec.assumptions.is_empty() { "none".to_string() } else { rec.assumptions.join("; ") };
                 out.push_str(&format!(
                     "| `{}` | `{}` | `{}` | `{}` | `{}` | {} | `{}` | {}\n",
-                    id_hex,
-                    rec.entry_symbol,
-                    rec.observation_model,
-                    theorem,
-                    entry.provenance.tag(),
-                    rec.proposition,
-                    rec.checker_closure,
-                    assumptions
+                    short_hex(&rec.claim_id), rec.entry_symbol, rec.observation_model, theorem,
+                    entry.provenance.tag(), rec.proposition, rec.checker_closure, assumptions
                 ));
             }
             out.push_str("|===\n\n");
@@ -559,11 +306,7 @@ impl ClaimRegistry {
 }
 
 fn short_hex(bytes: &[u8; 32]) -> String {
-    let mut s = String::with_capacity(16);
-    for b in &bytes[..8] {
-        s.push_str(&format!("{b:02x}"));
-    }
-    s
+    bytes[..8].iter().map(|b| format!("{b:02x}")).collect()
 }
 
 #[cfg(test)]

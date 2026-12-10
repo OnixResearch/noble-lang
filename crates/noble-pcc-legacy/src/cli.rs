@@ -8,8 +8,12 @@ use std::path::PathBuf;
 use noble_ssa::ir::X86_64_TRIPLE;
 
 use noble_pcc::cli::{
-    cli_arg_val, cli_arg_val_checked, cli_arg_vals, cli_has_flag, parse_lean_trust_options, parse_opt_u64_checked,
+    cli_arg_val_checked, cli_arg_vals, cli_has_flag, parse_lean_trust_options, parse_opt_u64_checked,
 };
+
+pub fn cli_arg_val(args: &[String], flag: &str) -> Option<String> {
+    args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
+}
 use crate::pcc_report::{
     run_check_coverage_gate_with_options, run_coverage_report, CoverageGateOptions,
     CoverageReportArgs, StoreWorldCoveragePolicy,
@@ -26,9 +30,10 @@ use crate::pcc_mem::{
     DEFAULT_MEM_LEAN_TIMEOUT_MS, DEFAULT_MEM_UNROLL,
 };
 use crate::refinement_store::{
-    parse_u64_dec_or_hex, resolve_and_check_call, run_register_refinement_with_options,
-    run_resolve_pinned, ProofScope, RegisterRefinementArgs, RegisterRefinementOptions,
-    ResolveAndCheckCallArgs, ResolvePinnedArgs, TargetCpuCapabilities, DEFAULT_TARGET_CPU,
+    parse_proof_scope_cli, parse_u64_dec_or_hex, resolve_and_check_call,
+    run_register_refinement_with_options, run_resolve_pinned, RegisterRefinementArgs,
+    RegisterRefinementOptions, ResolveAndCheckCallArgs, ResolvePinnedArgs, TargetCpuCapabilities,
+    DEFAULT_TARGET_CPU,
 };
 use crate::verify_elf::{verify_elf_file_with_expectations, VerifyElfExpectations};
 
@@ -277,7 +282,7 @@ pub fn parse_register_refinement_args(
     };
     let proof_scope = match cli_arg_val_checked(rest, "--proof-scope")? {
         Some(raw) => {
-            Some(ProofScope::parse_cli(&raw).map_err(|e| PccElfError::new(e.code, e.message))?)
+            Some(parse_proof_scope_cli(&raw).map_err(|e| PccElfError::new(e.code, e.message))?)
         }
         None => None,
     };
@@ -2256,7 +2261,8 @@ mod coverage_cli_tests {
     use super::*;
     use noble_pcc::pcc_elf::{PINNED_LEANCHECKER_PARANOID_435_SHA256, PINNED_LEANEXPORT_435_SHA256, PINNED_LEAN_435_BINARY_SHA256, PINNED_NANODA_435_SHA256};
     use noble_ssa::pcc_ssa::{bytes_to_hex, hash_pcc_text_bytes};
-    use noble_pcc::pcc_store_world::{StoreWorldExtractionMode, StoreWorldIndependentKernelReport, VerifyStoreWorldPccReceipt, PCC_STORE_WORLD_RECEIPT_SCHEMA, PINNED_STORE_WORLD_SEMANTICS_BLAKE3};
+    use noble_pcc::pcc_store_world::{StoreWorldExtractionMode, PCC_STORE_WORLD_RECEIPT_SCHEMA, PINNED_STORE_WORLD_SEMANTICS_BLAKE3};
+    use crate::pcc_store_world_cli::{StoreWorldIndependentKernelReport, VerifyStoreWorldPccReceipt};
 
     fn to_args(slice: &[&str]) -> Vec<String> {
         slice.iter().map(|s| (*s).to_string()).collect()

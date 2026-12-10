@@ -35,6 +35,65 @@ use noble_pcc::release::custody::{
 use noble_pcc::release::receipt::ReleaseReceipt;
 
 pub use noble_pcc::pcc_leaf::*;
+use noble_ssa::nssa_call_ir::{
+    BYTES_EQ_TEXT_HEX, FNV1A_TEXT_HEX, RESP_INDEX_LF_TEXT_HEX, RFC1071_CKSUM_TEXT_HEX,
+};
+
+pub const PCC_LEAF_MANIFEST_SCHEMA: &str = "noble-pcc-leaf-manifest/v1";
+pub const LEAF_EXTRACTION_MODE_STATIC_PVH_VADDR: &str = "static_pvh_vaddr";
+pub const LEAF_EXTRACTION_MODE_DYNAMIC_SYMBOL: &str = "dynamic_symbol";
+pub const VIRTIO_RX_CONSUME_VALIDATE_TEXT_HEX: &str = "0fb74702440fb7024439c0744f0faee84589c14181e1ff000000468b54cf04468b5ccf084181fa000100007332420fb6041683f80175304939cb7f3342c604160041ffc04181e0ffff00004c89024c8952084c895a10b801000000c331c0c348c7c0ffffffffc348c7c0feffffffc348c7c0fdffffffc3";
+pub const VIRTIO_RX_RECYCLE_AVAIL_TEXT_HEX: &str = "4881f900010000733b0fb6040e85c0753bc6040e01440fb7024589c14181e1ff0000006642894c4f040faef841ffc04181e0ffff000066448947024c8902b801000000c348c7c0ffffffffc348c7c0feffffffc3";
+pub const VIRTIO_TX_RECLAIM_USED_TEXT_HEX: &str = "0fb74702440fb7024439c074400faee84589c14181e1ff000000468b54cf044181fa000100007328420fb6041683f801752642c604160041ffc04181e0ffff00004c89024c8911b801000000c331c0c348c7c0ffffffffc348c7c0feffffffc3";
+pub const VIRTIO_TX_SUBMIT_AVAIL_TEXT_HEX: &str = "4881f900010000733b0fb6040e85c0753bc6040e01440fb7024589c14181e1ff0000006642894c4f040faef841ffc04181e0ffff000066448947024c8902b801000000c348c7c0ffffffffc348c7c0feffffffc3";
+pub const PCC_LEAF_SEMANTICS_DOMAIN: &str = "noble-pcc-leaf-semantics/v1";
+pub const LEAF_MODULE_SOURCE_DOMAIN: &str = "noble-pcc-leaf-mod-src/v1";
+pub const LEAF_BASE_OLEANS_MANIFEST_SCHEMA: &str = "noble-pcc-leaf-base-oleans/v1";
+pub const LEAF_BASE_OLEANS_MANIFEST_FILENAME: &str = "leaf-base-oleans-manifest.json";
+pub const LEAF_BASE_OLEANS_MANIFEST_DOMAIN: &str = "noble-pcc-leaf-base-oleans-manifest/v1";
+pub const LEAF_NANODA_STRICT_STACK_BYTES: u64 = 8_388_608;
+pub const DEFAULT_LEAF_LEAN_TIMEOUT_MS: u64 = 120_000;
+pub const PINNED_LEAF_CLOSURE_RESP_INDEX_LF_AVX512: &str =
+    LeafKernel::RespIndexLfAvx512.pinned_semantics_blake3();
+pub const PINNED_LEAF_CLOSURE_FNV1A_HASH_U8: &str =
+    LeafKernel::Fnv1aHashU8.pinned_semantics_blake3();
+pub const PINNED_LEAF_CLOSURE_BYTES_EQ_AVX512: &str =
+    LeafKernel::BytesEqAvx512.pinned_semantics_blake3();
+pub const PINNED_LEAF_CLOSURE_RFC1071_CKSUM_U8: &str =
+    LeafKernel::Rfc1071CksumU8.pinned_semantics_blake3();
+pub const PINNED_LEAF_CLOSURE_VIRTIO_RX_CONSUME_VALIDATE: &str =
+    LeafKernel::VirtioRxConsumeValidate.pinned_semantics_blake3();
+pub const PINNED_LEAF_CLOSURE_VIRTIO_RX_RECYCLE_AVAIL: &str =
+    LeafKernel::VirtioRxRecycleAvail.pinned_semantics_blake3();
+pub const PINNED_LEAF_CLOSURE_VIRTIO_TX_RECLAIM_USED: &str =
+    LeafKernel::VirtioTxReclaimUsed.pinned_semantics_blake3();
+pub const PINNED_LEAF_CLOSURE_VIRTIO_TX_SUBMIT_AVAIL: &str =
+    LeafKernel::VirtioTxSubmitAvail.pinned_semantics_blake3();
+pub const ALL_LEAF_CACHE_MODULES: &[&str] = &[
+    "NobleMemSem",
+    "X86_64MemSem",
+    "X86_64LoopInv",
+    "X86_64Avx2Sem",
+    "X86_64RespIndexSem",
+    "X86_64Fnv1aSem",
+    "X86_64MemEqSem",
+    "X86_64CksumSem",
+    "X86_64VirtioDmaSem",
+    "X86_64VirtioTxSem",
+];
+
+pub const fn canonical_leaf_text_hex(leaf: LeafKernel) -> &'static str {
+    match leaf {
+        LeafKernel::Fnv1aHashU8 => FNV1A_TEXT_HEX,
+        LeafKernel::BytesEqAvx512 => BYTES_EQ_TEXT_HEX,
+        LeafKernel::Rfc1071CksumU8 => RFC1071_CKSUM_TEXT_HEX,
+        LeafKernel::RespIndexLfAvx512 => RESP_INDEX_LF_TEXT_HEX,
+        LeafKernel::VirtioRxConsumeValidate => VIRTIO_RX_CONSUME_VALIDATE_TEXT_HEX,
+        LeafKernel::VirtioRxRecycleAvail => VIRTIO_RX_RECYCLE_AVAIL_TEXT_HEX,
+        LeafKernel::VirtioTxReclaimUsed => VIRTIO_TX_RECLAIM_USED_TEXT_HEX,
+        LeafKernel::VirtioTxSubmitAvail => VIRTIO_TX_SUBMIT_AVAIL_TEXT_HEX,
+    }
+}
 use noble_pcc_core::elf64_loader::{validate_pvh_physical_placement as core_validate_pvh_physical_placement, ElfCoreError, PtLoadEntry};
 use noble_pcc::pcc_elf::{read_u16_le, read_u32_le, read_u64_le};
 use crate::pcc_report::ExecSegmentRange;

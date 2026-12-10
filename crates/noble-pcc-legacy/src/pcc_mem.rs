@@ -25,10 +25,11 @@ use crate::pcc_elf_btv::{
 use crate::pcc_elf_btv::{
     build_mem_tcb_disclosure, compute_proof_cache_key, TcbDisclosure, PCC_AUDIT_NONCE_PREFIX, PCC_NOTE_OWNER, PCC_NOTE_SECTION, PCC_NOTE_TYPE_PROOF,
 };
-use noble_pcc::pcc_report::{
+use crate::pcc_report::{
     PINNED_RESP_INDEX_AVX512_SEMANTICS_BLAKE3, REQUIRED_NANODA_STACK_BYTES,
 };
-use noble_pcc::refinement_store::{ProofScope, DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN};
+use noble_pcc::refinement_store::ProofScope;
+use crate::refinement_store::DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN;
 
 use crate::pcc_elf_btv::{
     ensure_authenticated_oleans, EnsureOleansRequest, VerifyElfPccFailure,

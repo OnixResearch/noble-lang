@@ -18,7 +18,8 @@ use noble_lower::certify_pipeline::{
     run_build_native, run_certify_kernel, run_unified_certify, BuildNativeArgs,
 };
 use noble_research::certify::CertifyArgs;
-use noble_pcc::cli::{cli_arg_val, cli_has_flag, try_dispatch_pcc_cli};
+use noble_pcc::cli::{cli_has_flag, try_dispatch_pcc_cli};
+use noble_pcc_legacy::cli::cli_arg_val;
 use noble_lower::emit_kernels::{
     run_emit_bytes_eq_pcc, run_emit_fnv1a_pcc, run_emit_rfc1071_cksum_pcc,
     EmitBytesEqPccArgs, EmitFnv1aPccArgs, EmitRfc1071CksumPccArgs,

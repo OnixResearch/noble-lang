@@ -37,7 +37,8 @@ use noble_ssa::ssa_surface::{
     alpha_normalize_ssa, lower_noble_ssa_to_native_llvm, OrderedSsaParam, OrderedSsaParamKind,
 };
 
-use noble_pcc::linkset::{PCC_TRUST_MODEL_DUAL_KERNEL, PCC_TRUST_MODEL_LEAN_ONLY};
+use noble_pcc::linkset::PCC_TRUST_MODEL_DUAL_KERNEL;
+use crate::linkset_offline::PCC_TRUST_MODEL_LEAN_ONLY;
 use noble_pcc::pcc_elf::{hash_pcc_ssa_source, PINNED_LEANCHECKER_PARANOID_435_SHA256, PINNED_LEANEXPORT_435_SHA256, PINNED_LEAN_435_BINARY_SHA256, PINNED_NANODA_435_SHA256};
 use crate::pcc_leaf::{ExpectedManifestPin, ManifestFileLock};
 use crate::pcc_mem::{
@@ -47,10 +48,11 @@ use crate::pcc_mem::{
     ANCHORED_AVX512_SOURCE_CLOSURE, ANCHORED_SOURCE_CLOSURE, PCC_MEM_PROOF_SCHEMA,
     PCC_MEM_PROOF_SCHEMA_V3,
 };
-use noble_pcc::pcc_report::{
-    validate_non_placeholder_digest, REQUIRED_NANODA_STACK_BYTES,
+use noble_pcc::pcc_report::validate_non_placeholder_digest;
+use crate::pcc_report::{
+    verify_mem_receipt_isa_consistency, PinnedMemProofEntry, PinnedMemProofManifest,
+    REQUIRED_NANODA_STACK_BYTES,
 };
-use crate::pcc_report::{verify_mem_receipt_isa_consistency, PinnedMemProofEntry, PinnedMemProofManifest};
 
 pub const REFINEMENT_STORE_SCHEMA: &str = "noble-refinement-store/v1";
 pub const REFINEMENT_RECORD_DOMAIN: &str = "noble-refinement-record/v1";
@@ -64,10 +66,120 @@ pub const DEFAULT_PROVER: &str = "alive2";
 pub const DEFAULT_PROVER_VERSION: &str = "21.0";
 pub const DEFAULT_PRECONDITIONS: [&str; 2] = ["--disable-poison-input", "--disable-undef-input"];
 pub const DEFAULT_TARGET_CPU: &str = "native";
-pub use noble_pcc::refinement_store::{
-    parse_u64_dec_or_hex, ProofScope, RefinementError, DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN,
-    DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN_STR, UNBOUNDED_MAX_N_EXCLUSIVE,
-};
+pub use noble_pcc::refinement_store::ProofScope;
+
+pub const UNBOUNDED_MAX_N_EXCLUSIVE: u64 =
+    noble_pcc_core::extent_math::UNBOUNDED_MAX_N_EXCLUSIVE;
+pub const DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN: u64 =
+    noble_pcc_core::extent_math::MAX_ADMISSIBLE_UNBOUNDED_LEN;
+pub const DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN_STR: &str = "4611686018427387903";
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct RefinementError {
+    pub code: String,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub details: Option<Value>,
+}
+
+impl RefinementError {
+    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self { code: code.into(), message: message.into(), details: None }
+    }
+
+    pub fn with_details(mut self, details: Value) -> Self {
+        self.details = Some(details);
+        self
+    }
+
+    pub fn to_json(&self) -> Value {
+        let mut obj = json!({
+            "status": "rejected",
+            "admission_status": "rejected",
+            "verified": false,
+            "numeric_preflight_ok": false,
+            "call_admitted": false,
+            "unconditional_call_admitted": false,
+            "code": self.code,
+            "error": self.message,
+        });
+        if let Some(d) = &self.details {
+            obj["details"] = d.clone();
+        }
+        obj
+    }
+}
+
+impl std::fmt::Display for RefinementError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+
+pub fn parse_u64_dec_or_hex(raw: &str, flag: &str) -> Result<u64, RefinementError> {
+    let trimmed = raw.trim();
+    if let Some(hex) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16)
+            .map_err(|_| RefinementError::new("E_USAGE", format!("invalid hex u64 `{raw}` for {flag}")))
+    } else {
+        trimmed
+            .parse::<u64>()
+            .map_err(|_| RefinementError::new("E_USAGE", format!("invalid u64 `{raw}` for {flag}")))
+    }
+}
+
+pub fn parse_proof_scope_cli(raw: &str) -> Result<ProofScope, RefinementError> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("unbounded") {
+        return Ok(ProofScope::default_unbounded());
+    }
+    if let Some(rest) = trimmed.strip_prefix("unbounded:").or_else(|| trimmed.strip_prefix("UNBOUNDED:")) {
+        let max_admissible_len = rest.trim().parse::<u64>().map_err(|_| {
+            RefinementError::new("E_USAGE", format!("invalid unbounded max length `{rest}` in --proof-scope"))
+        })?;
+        return Ok(ProofScope::Unbounded { max_admissible_len });
+    }
+    if trimmed.eq_ignore_ascii_case("loop-free") || trimmed.eq_ignore_ascii_case("loop_free") {
+        return Ok(ProofScope::LoopFree);
+    }
+    if let Some(rest) = trimmed.strip_prefix("bounded:").or_else(|| trimmed.strip_prefix("BOUNDED:")) {
+        let mut lengths = Vec::new();
+        for part in rest.split(',') {
+            let p = part.trim();
+            if p.is_empty() {
+                continue;
+            }
+            let v = p.parse::<u64>().map_err(|_| {
+                RefinementError::new("E_USAGE", format!("invalid bounded length `{p}` in --proof-scope"))
+            })?;
+            if !lengths.contains(&v) {
+                lengths.push(v);
+            }
+        }
+        if lengths.is_empty() {
+            return Err(RefinementError::new(
+                "E_USAGE",
+                "--proof-scope bounded:<csv> requires at least one length (e.g. bounded:0,1,2,4)",
+            ));
+        }
+        return Ok(ProofScope::Bounded { lengths });
+    }
+    Err(RefinementError::new(
+        "E_USAGE",
+        format!("invalid --proof-scope `{raw}` (expected `unbounded`, `unbounded:<MAX>`, `bounded:<0,1,2,4>`, or `loop-free`)"),
+    ))
+}
+
+pub fn format_proof_scope_relation_op(scope: &ProofScope) -> String {
+    match scope {
+        ProofScope::Unbounded { max_admissible_len } => format!("⊑[∀n≤{max_admissible_len}]"),
+        ProofScope::Bounded { lengths } => {
+            let items = lengths.iter().map(ToString::to_string).collect::<Vec<_>>().join(",");
+            format!("⊑[n∈{{{items}}}]")
+        }
+        ProofScope::LoopFree => "⊑[loop-free]".to_string(),
+    }
+}
 /// Default caller-side `--stack-bytes` CLI headroom for `resolve-and-check-call` (NEVER used to
 /// fabricate a callee's `required_stack_bytes` on `RefinementRecord`!).
 pub const DEFAULT_CALL_STACK_BYTES: u64 = 4096;
@@ -5464,7 +5576,7 @@ pub fn run_register_refinement_with_options(
     let rel_op = record
         .proof_scope
         .as_ref()
-        .map(ProofScope::format_relation_op)
+        .map(format_proof_scope_relation_op)
         .unwrap_or_else(|| "⊑".to_string());
     // Derive from FULL admission policy (`R42-P1-C`): diagnostic/unpinned registration
     // (`prover_pinned == false`) OR `UnrolledDiagnosticOnly` CFG coverage MUST NEVER emit
@@ -5996,7 +6108,7 @@ fn check_call_len_scope(rec: &RefinementRecord, call_len: Option<u64>) -> Result
                 "E_REFINEMENT_SCOPE_EXCEEDED",
                 format!(
                     "call length {n} exceeds proved scope {} for `{}` ({} ⊑ {})",
-                    scope.format_relation_op(),
+                    format_proof_scope_relation_op(scope),
                     rec.fn_name,
                     short_hash_tag(&rec.impl_fast_hash),
                     short_hash_tag(&rec.target_ref_hash)
@@ -6106,7 +6218,7 @@ fn format_resolved_record_json(
     let rel_op = rec
         .proof_scope
         .as_ref()
-        .map(ProofScope::format_relation_op)
+        .map(format_proof_scope_relation_op)
         .unwrap_or_else(|| "⊑".to_string());
     let isa_req = derive_effective_isa_requirements(rec, None);
     let isa_requires_avx2_popcnt = isa_req.requires_avx2 && isa_req.requires_popcnt;
@@ -7263,7 +7375,7 @@ fn resolve_and_check_call_impl(
     let rel_op = rec
         .proof_scope
         .as_ref()
-        .map(ProofScope::format_relation_op)
+        .map(format_proof_scope_relation_op)
         .unwrap_or_else(|| "⊑".to_string());
     let effective_max_admissible_len_str = match &rec.proof_scope {
         Some(ProofScope::Unbounded { max_admissible_len }) => Some(
@@ -7757,7 +7869,7 @@ mod tests {
             }
             ProofMode::RespIndexAvx512 => (
                 blake3_domain("noble-test-resp-stmt/v1", code_bytes),
-                noble_pcc::pcc_report::PINNED_RESP_INDEX_AVX512_SEMANTICS_BLAKE3.to_string(),
+                crate::pcc_report::PINNED_RESP_INDEX_AVX512_SEMANTICS_BLAKE3.to_string(),
                 ProofScope::default_unbounded(),
             ),
             ProofMode::Bounded => (
@@ -7776,7 +7888,7 @@ mod tests {
                 nanoda_passed: true,
                 nanoda_ms: 12,
                 nanoda_declarations_checked: 64,
-                nanoda_stack_size_bytes: noble_pcc::pcc_report::REQUIRED_NANODA_STACK_BYTES,
+                nanoda_stack_size_bytes: crate::pcc_report::REQUIRED_NANODA_STACK_BYTES,
                 leanchecker_paranoid_passed: true,
                 leanchecker_paranoid_ms: 34,
                 leanexport_ms: 8,
@@ -8048,20 +8160,20 @@ mod tests {
 
         // CLI parser roundtrip
         assert_eq!(
-            ProofScope::parse_cli("unbounded").unwrap(),
+            parse_proof_scope_cli("unbounded").unwrap(),
             ProofScope::default_unbounded()
         );
         assert_eq!(
-            ProofScope::parse_cli("bounded:0,1,2,4").unwrap(),
+            parse_proof_scope_cli("bounded:0,1,2,4").unwrap(),
             ProofScope::Bounded {
                 lengths: vec![0, 1, 2, 4]
             }
         );
         assert_eq!(
-            ProofScope::parse_cli("loop-free").unwrap(),
+            parse_proof_scope_cli("loop-free").unwrap(),
             ProofScope::LoopFree
         );
-        assert!(ProofScope::parse_cli("bogus").is_err());
+        assert!(parse_proof_scope_cli("bogus").is_err());
     }
 
     #[test]

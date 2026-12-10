@@ -1,132 +1,18 @@
 #![forbid(unsafe_code)]
-//! Consumer-Owned Leaf-Kernel Core Primitives (`noble-pcc`).
-//!
-//! Core `LeafKernel` metadata, statement rendering (`render_leaf_verification_lean`), static-PVH
-//! `--vaddr` policy/extraction (`enforce_static_pvh_vaddr_policy`, `extract_static_pvh_vaddr_bytes`),
-//! and fail-closed manifest/path locking (`ExpectedManifestPin`, `ManifestFileLock`,
-//! `ResolvedOutputPath`). The legacy `verify-leaf-pcc` CLI runner and manifest publication live in
-//! `noble-pcc-legacy::pcc_leaf`.
+//! Consumer-owned leaf-kernel core primitives (`noble-pcc`).
+//! Legacy `verify-leaf-pcc` CLI runner, hex tables, and manifest publication live in `noble-pcc-legacy::pcc_leaf`.
 
 use serde::{Deserialize, Serialize};
 
 use noble_ssa::ir::blake3_domain;
-use noble_ssa::nssa_call_ir::{
-    BYTES_EQ_TEXT_HEX, FNV1A_TEXT_HEX, RESP_INDEX_LF_TEXT_HEX, RFC1071_CKSUM_TEXT_HEX,
-};
 use noble_ssa::pcc_ssa::PccElfError;
 
 use crate::pcc_elf::emit_lean_byte_list;
 
-/// Schema tag for `verify-leaf-pcc` verification receipts.
 pub const PCC_LEAF_RECEIPT_SCHEMA: &str = "noble-pcc-leaf-verify/v1";
+const PCC_LEAF_STMT_DOMAIN: &str = "noble-pcc-leaf-stmt/v1";
+const PCC_LEAF_SPEC_DOMAIN: &str = "noble-pcc-leaf-spec/v1";
 
-/// Schema tag for hash-pinned canonical leaf provenance manifests (`R35 P1-2`).
-pub const PCC_LEAF_MANIFEST_SCHEMA: &str = "noble-pcc-leaf-manifest/v1";
-
-/// Extraction mode recorded when `verify-leaf-pcc` extracts bytes via static PVH `--vaddr`.
-pub const LEAF_EXTRACTION_MODE_STATIC_PVH_VADDR: &str = "static_pvh_vaddr";
-
-/// Extraction mode recorded when `verify-leaf-pcc` extracts bytes via dynamic `--symbol`.
-pub const LEAF_EXTRACTION_MODE_DYNAMIC_SYMBOL: &str = "dynamic_symbol";
-
-/// Canonical proved 119-byte standalone PIC x86_64 machine code for `virtio_rx_consume_validate`
-/// (`X86_64VirtioDmaSem.virtioRxConsumeValidateBytes`).
-pub const VIRTIO_RX_CONSUME_VALIDATE_TEXT_HEX: &str = "0fb74702440fb7024439c0744f0faee84589c14181e1ff000000468b54cf04468b5ccf084181fa000100007332420fb6041683f80175304939cb7f3342c604160041ffc04181e0ffff00004c89024c8952084c895a10b801000000c331c0c348c7c0ffffffffc348c7c0feffffffc348c7c0fdffffffc3";
-
-/// Canonical proved 84-byte standalone PIC x86_64 machine code for `virtio_rx_recycle_avail`
-/// (`X86_64VirtioDmaSem.virtioRxRecycleAvailBytes`).
-pub const VIRTIO_RX_RECYCLE_AVAIL_TEXT_HEX: &str = "4881f900010000733b0fb6040e85c0753bc6040e01440fb7024589c14181e1ff0000006642894c4f040faef841ffc04181e0ffff000066448947024c8902b801000000c348c7c0ffffffffc348c7c0feffffffc3";
-
-/// Canonical proved 96-byte standalone PIC x86_64 machine code for `virtio_tx_reclaim_used`
-/// (`X86_64VirtioTxSem.virtioTxReclaimUsedBytes`).
-pub const VIRTIO_TX_RECLAIM_USED_TEXT_HEX: &str = "0fb74702440fb7024439c074400faee84589c14181e1ff000000468b54cf044181fa000100007328420fb6041683f801752642c604160041ffc04181e0ffff00004c89024c8911b801000000c331c0c348c7c0ffffffffc348c7c0feffffffc3";
-
-/// Canonical proved 84-byte standalone PIC x86_64 machine code for `virtio_tx_submit_avail`
-/// (`X86_64VirtioTxSem.virtioTxSubmitAvailBytes`).
-pub const VIRTIO_TX_SUBMIT_AVAIL_TEXT_HEX: &str = "4881f900010000733b0fb6040e85c0753bc6040e01440fb7024589c14181e1ff0000006642894c4f040faef841ffc04181e0ffff000066448947024c8902b801000000c348c7c0ffffffffc348c7c0feffffffc3";
-
-/// Domain tag for hashing a leaf's full topological Lean source closure (`semantics_blake3`).
-pub const PCC_LEAF_SEMANTICS_DOMAIN: &str = "noble-pcc-leaf-semantics/v1";
-
-/// Domain tag for hashing consumer-generated leaf verification Lean source (`stmt_blake3`).
-pub const PCC_LEAF_STMT_DOMAIN: &str = "noble-pcc-leaf-stmt/v1";
-
-/// Domain tag for synthesizing canonical leaf specification identity (`ssa_blake3`).
-pub const PCC_LEAF_SPEC_DOMAIN: &str = "noble-pcc-leaf-spec/v1";
-
-/// Domain tag for hashing individual Lean source files inside `LeafBaseOleansManifest`.
-pub const LEAF_MODULE_SOURCE_DOMAIN: &str = "noble-pcc-leaf-mod-src/v1";
-
-/// Schema tag for the shared leaf base `.olean` cache sidecar manifest.
-pub const LEAF_BASE_OLEANS_MANIFEST_SCHEMA: &str = "noble-pcc-leaf-base-oleans/v1";
-
-/// Filename of the cryptographic sidecar manifest stored inside the leaf `.olean` cache dir.
-pub const LEAF_BASE_OLEANS_MANIFEST_FILENAME: &str = "leaf-base-oleans-manifest.json";
-
-/// Domain tag for authenticating `LeafBaseOleansManifest`.
-pub const LEAF_BASE_OLEANS_MANIFEST_DOMAIN: &str = "noble-pcc-leaf-base-oleans-manifest/v1";
-
-/// Strict 8 MiB stack size enforced for `nanoda_bin` (`AGENTS.md §5.1`).
-pub const LEAF_NANODA_STRICT_STACK_BYTES: u64 = 8_388_608;
-
-/// Default Lean timeout (ms) for leaf verification.
-pub const DEFAULT_LEAF_LEAN_TIMEOUT_MS: u64 = 120_000;
-
-/// Compiled-in full transitive closure BLAKE3 pin for `resp_index_lf_avx512`
-/// (`NobleMemSem`, `X86_64MemSem`, `X86_64LoopInv`, `X86_64Avx2Sem`, `X86_64RespIndexSem`).
-pub const PINNED_LEAF_CLOSURE_RESP_INDEX_LF_AVX512: &str =
-    "0e5a3ea55022ec0787c3ed464c1aacd74f28c648c8c10169302d8a6f0766134e";
-
-/// Compiled-in full transitive closure BLAKE3 pin for `fnv1a_hash_u8`
-/// (`NobleMemSem`, `X86_64MemSem`, `X86_64LoopInv`, `X86_64Fnv1aSem`).
-pub const PINNED_LEAF_CLOSURE_FNV1A_HASH_U8: &str =
-    "5328307e8ea5c00471b81ca2f74f9b17885ecd0ef479ab4f7728958c65689573";
-
-/// Compiled-in full transitive closure BLAKE3 pin for `bytes_eq_avx512`
-/// (`NobleMemSem`, `X86_64MemSem`, `X86_64LoopInv`, `X86_64Avx2Sem`, `X86_64MemEqSem`).
-pub const PINNED_LEAF_CLOSURE_BYTES_EQ_AVX512: &str =
-    "55a1756c6ea7e1e7d3102b936138826ab2ebeaf3437d5c042134c5dadf92b0de";
-
-/// Compiled-in full transitive closure BLAKE3 pin for `rfc1071_cksum_u8`
-/// (`NobleMemSem`, `X86_64MemSem`, `X86_64LoopInv`, `X86_64CksumSem`).
-pub const PINNED_LEAF_CLOSURE_RFC1071_CKSUM_U8: &str =
-    "83f2644a5a55fd65d8b5c533cdd1349ea9891bc673e78445006b57e4d7fe992d";
-
-/// Compiled-in full transitive closure BLAKE3 pin for `virtio_rx_consume_validate`
-/// (`NobleMemSem`, `X86_64MemSem`, `X86_64LoopInv`, `X86_64VirtioDmaSem`).
-pub const PINNED_LEAF_CLOSURE_VIRTIO_RX_CONSUME_VALIDATE: &str =
-    "f37bb8961c6458126a217f1f4c300a4d02155cfe6d360fccaa6c6f84779cd26b";
-
-/// Compiled-in full transitive closure BLAKE3 pin for `virtio_rx_recycle_avail`
-/// (`NobleMemSem`, `X86_64MemSem`, `X86_64LoopInv`, `X86_64VirtioDmaSem`).
-pub const PINNED_LEAF_CLOSURE_VIRTIO_RX_RECYCLE_AVAIL: &str =
-    "f37bb8961c6458126a217f1f4c300a4d02155cfe6d360fccaa6c6f84779cd26b";
-
-/// Compiled-in full transitive closure BLAKE3 pin for `virtio_tx_reclaim_used`
-/// (`NobleMemSem`, `X86_64MemSem`, `X86_64LoopInv`, `X86_64VirtioDmaSem`, `X86_64VirtioTxSem`).
-pub const PINNED_LEAF_CLOSURE_VIRTIO_TX_RECLAIM_USED: &str =
-    "3b886ecfe1ff214820a10c90f178fa98fb8e9fe3e8f1bc3e9d441b43e95add5c";
-
-/// Compiled-in full transitive closure BLAKE3 pin for `virtio_tx_submit_avail`
-/// (`NobleMemSem`, `X86_64MemSem`, `X86_64LoopInv`, `X86_64VirtioDmaSem`, `X86_64VirtioTxSem`).
-pub const PINNED_LEAF_CLOSURE_VIRTIO_TX_SUBMIT_AVAIL: &str =
-    "3b886ecfe1ff214820a10c90f178fa98fb8e9fe3e8f1bc3e9d441b43e95add5c";
-
-/// Union of all 10 Lean modules appearing across the 8 proved leaf closures.
-pub const ALL_LEAF_CACHE_MODULES: &[&str] = &[
-    "NobleMemSem",
-    "X86_64MemSem",
-    "X86_64LoopInv",
-    "X86_64Avx2Sem",
-    "X86_64RespIndexSem",
-    "X86_64Fnv1aSem",
-    "X86_64MemEqSem",
-    "X86_64CksumSem",
-    "X86_64VirtioDmaSem",
-    "X86_64VirtioTxSem",
-];
-
-/// Consumer-owned selector for the 8 proved standalone PIC leaf kernels (6 HW-56 + 2 NSSA-3B VirtIO TX).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LeafKernel {
@@ -140,253 +26,150 @@ pub enum LeafKernel {
     VirtioTxSubmitAvail,
 }
 
+struct LeafMeta {
+    name: &'static str,
+    len: usize,
+    lean_module: &'static str,
+    bytes_ident: &'static str,
+    theorem_ident: &'static str,
+    closure_modules: &'static [&'static str],
+    pinned_semantics_blake3: &'static str,
+}
+
+const LEAF_META: [LeafMeta; 8] = [
+    LeafMeta {
+        name: "resp_index_lf_avx512", len: 191, lean_module: "X86_64RespIndexSem",
+        bytes_ident: "X86_64RespIndexSem.respIndexLfAvx512Bytes",
+        theorem_ident: "X86_64RespIndexSem.resp_index_lf_avx512_unbounded_refines",
+        closure_modules: &["NobleMemSem", "X86_64MemSem", "X86_64LoopInv", "X86_64Avx2Sem", "X86_64RespIndexSem"],
+        pinned_semantics_blake3: "0e5a3ea55022ec0787c3ed464c1aacd74f28c648c8c10169302d8a6f0766134e",
+    },
+    LeafMeta {
+        name: "fnv1a_hash_u8", len: 47, lean_module: "X86_64Fnv1aSem",
+        bytes_ident: "X86_64Fnv1aSem.fnv1aHashU8Bytes",
+        theorem_ident: "X86_64Fnv1aSem.fnv1a_hash_u8_unbounded_refines",
+        closure_modules: &["NobleMemSem", "X86_64MemSem", "X86_64LoopInv", "X86_64Fnv1aSem"],
+        pinned_semantics_blake3: "5328307e8ea5c00471b81ca2f74f9b17885ecd0ef479ab4f7728958c65689573",
+    },
+    LeafMeta {
+        name: "bytes_eq_avx512", len: 134, lean_module: "X86_64MemEqSem",
+        bytes_ident: "X86_64MemEqSem.bytesEqAvx512Bytes",
+        theorem_ident: "X86_64MemEqSem.bytes_eq_avx512_unbounded_refines",
+        closure_modules: &["NobleMemSem", "X86_64MemSem", "X86_64LoopInv", "X86_64Avx2Sem", "X86_64MemEqSem"],
+        pinned_semantics_blake3: "55a1756c6ea7e1e7d3102b936138826ab2ebeaf3437d5c042134c5dadf92b0de",
+    },
+    LeafMeta {
+        name: "rfc1071_cksum_u8", len: 215, lean_module: "X86_64CksumSem",
+        bytes_ident: "X86_64CksumSem.rfc1071CksumBytes",
+        theorem_ident: "X86_64CksumSem.rfc1071_cksum_u8_unbounded_refines",
+        closure_modules: &["NobleMemSem", "X86_64MemSem", "X86_64LoopInv", "X86_64CksumSem"],
+        pinned_semantics_blake3: "83f2644a5a55fd65d8b5c533cdd1349ea9891bc673e78445006b57e4d7fe992d",
+    },
+    LeafMeta {
+        name: "virtio_rx_consume_validate", len: 119, lean_module: "X86_64VirtioDmaSem",
+        bytes_ident: "X86_64VirtioDmaSem.virtioRxConsumeValidateBytes",
+        theorem_ident: "X86_64VirtioDmaSem.virtio_rx_consume_validate_sound",
+        closure_modules: &["NobleMemSem", "X86_64MemSem", "X86_64LoopInv", "X86_64VirtioDmaSem"],
+        pinned_semantics_blake3: "f37bb8961c6458126a217f1f4c300a4d02155cfe6d360fccaa6c6f84779cd26b",
+    },
+    LeafMeta {
+        name: "virtio_rx_recycle_avail", len: 84, lean_module: "X86_64VirtioDmaSem",
+        bytes_ident: "X86_64VirtioDmaSem.virtioRxRecycleAvailBytes",
+        theorem_ident: "X86_64VirtioDmaSem.virtio_rx_recycle_avail_sound",
+        closure_modules: &["NobleMemSem", "X86_64MemSem", "X86_64LoopInv", "X86_64VirtioDmaSem"],
+        pinned_semantics_blake3: "f37bb8961c6458126a217f1f4c300a4d02155cfe6d360fccaa6c6f84779cd26b",
+    },
+    LeafMeta {
+        name: "virtio_tx_reclaim_used", len: 96, lean_module: "X86_64VirtioTxSem",
+        bytes_ident: "X86_64VirtioTxSem.virtioTxReclaimUsedBytes",
+        theorem_ident: "X86_64VirtioTxSem.virtio_tx_reclaim_used_sound",
+        closure_modules: &["NobleMemSem", "X86_64MemSem", "X86_64LoopInv", "X86_64VirtioDmaSem", "X86_64VirtioTxSem"],
+        pinned_semantics_blake3: "3b886ecfe1ff214820a10c90f178fa98fb8e9fe3e8f1bc3e9d441b43e95add5c",
+    },
+    LeafMeta {
+        name: "virtio_tx_submit_avail", len: 84, lean_module: "X86_64VirtioTxSem",
+        bytes_ident: "X86_64VirtioTxSem.virtioTxSubmitAvailBytes",
+        theorem_ident: "X86_64VirtioTxSem.virtio_tx_submit_avail_sound",
+        closure_modules: &["NobleMemSem", "X86_64MemSem", "X86_64LoopInv", "X86_64VirtioDmaSem", "X86_64VirtioTxSem"],
+        pinned_semantics_blake3: "3b886ecfe1ff214820a10c90f178fa98fb8e9fe3e8f1bc3e9d441b43e95add5c",
+    },
+];
+
 impl LeafKernel {
     pub const ALL: &'static [Self] = &[
-        Self::RespIndexLfAvx512,
-        Self::Fnv1aHashU8,
-        Self::BytesEqAvx512,
-        Self::Rfc1071CksumU8,
-        Self::VirtioRxConsumeValidate,
-        Self::VirtioRxRecycleAvail,
-        Self::VirtioTxReclaimUsed,
-        Self::VirtioTxSubmitAvail,
+        Self::RespIndexLfAvx512, Self::Fnv1aHashU8, Self::BytesEqAvx512, Self::Rfc1071CksumU8,
+        Self::VirtioRxConsumeValidate, Self::VirtioRxRecycleAvail,
+        Self::VirtioTxReclaimUsed, Self::VirtioTxSubmitAvail,
     ];
 
+    const fn meta(self) -> &'static LeafMeta {
+        &LEAF_META[match self {
+            Self::RespIndexLfAvx512 => 0, Self::Fnv1aHashU8 => 1,
+            Self::BytesEqAvx512 => 2, Self::Rfc1071CksumU8 => 3,
+            Self::VirtioRxConsumeValidate => 4, Self::VirtioRxRecycleAvail => 5,
+            Self::VirtioTxReclaimUsed => 6, Self::VirtioTxSubmitAvail => 7,
+        }]
+    }
+
     pub fn parse_cli(raw: &str) -> Result<Self, PccElfError> {
-        match raw.trim() {
-            "resp_index_lf_avx512" => Ok(Self::RespIndexLfAvx512),
-            "fnv1a_hash_u8" => Ok(Self::Fnv1aHashU8),
-            "bytes_eq_avx512" => Ok(Self::BytesEqAvx512),
-            "rfc1071_cksum_u8" => Ok(Self::Rfc1071CksumU8),
-            "virtio_rx_consume_validate" => Ok(Self::VirtioRxConsumeValidate),
-            "virtio_rx_recycle_avail" => Ok(Self::VirtioRxRecycleAvail),
-            "virtio_tx_reclaim_used" => Ok(Self::VirtioTxReclaimUsed),
-            "virtio_tx_submit_avail" => Ok(Self::VirtioTxSubmitAvail),
-            other => Err(PccElfError::new(
+        let trimmed = raw.trim();
+        Self::ALL.iter().copied().find(|k| k.canonical_name() == trimmed).ok_or_else(|| {
+            PccElfError::new(
                 "E_PCC_LEAF_UNKNOWN",
-                format!(
-                    "unknown --leaf `{other}` (expected one of: resp_index_lf_avx512, fnv1a_hash_u8, bytes_eq_avx512, rfc1071_cksum_u8, virtio_rx_consume_validate, virtio_rx_recycle_avail, virtio_tx_reclaim_used, virtio_tx_submit_avail)"
-                ),
-            )),
-        }
+                format!("unknown --leaf `{trimmed}` (expected one of: resp_index_lf_avx512, fnv1a_hash_u8, bytes_eq_avx512, rfc1071_cksum_u8, virtio_rx_consume_validate, virtio_rx_recycle_avail, virtio_tx_reclaim_used, virtio_tx_submit_avail)"),
+            )
+        })
     }
 
-    pub const fn canonical_name(self) -> &'static str {
-        match self {
-            Self::RespIndexLfAvx512 => "resp_index_lf_avx512",
-            Self::Fnv1aHashU8 => "fnv1a_hash_u8",
-            Self::BytesEqAvx512 => "bytes_eq_avx512",
-            Self::Rfc1071CksumU8 => "rfc1071_cksum_u8",
-            Self::VirtioRxConsumeValidate => "virtio_rx_consume_validate",
-            Self::VirtioRxRecycleAvail => "virtio_rx_recycle_avail",
-            Self::VirtioTxReclaimUsed => "virtio_tx_reclaim_used",
-            Self::VirtioTxSubmitAvail => "virtio_tx_submit_avail",
-        }
-    }
-
-    pub const fn expected_len(self) -> usize {
-        match self {
-            Self::RespIndexLfAvx512 => 191,
-            Self::Fnv1aHashU8 => 47,
-            Self::BytesEqAvx512 => 134,
-            Self::Rfc1071CksumU8 => 215,
-            Self::VirtioRxConsumeValidate => 119,
-            Self::VirtioRxRecycleAvail => 84,
-            Self::VirtioTxReclaimUsed => 96,
-            Self::VirtioTxSubmitAvail => 84,
-        }
-    }
-
-    pub const fn lean_module(self) -> &'static str {
-        match self {
-            Self::RespIndexLfAvx512 => "X86_64RespIndexSem",
-            Self::Fnv1aHashU8 => "X86_64Fnv1aSem",
-            Self::BytesEqAvx512 => "X86_64MemEqSem",
-            Self::Rfc1071CksumU8 => "X86_64CksumSem",
-            Self::VirtioRxConsumeValidate | Self::VirtioRxRecycleAvail => "X86_64VirtioDmaSem",
-            Self::VirtioTxReclaimUsed | Self::VirtioTxSubmitAvail => "X86_64VirtioTxSem",
-        }
-    }
-
-    pub const fn lean_bytes_ident(self) -> &'static str {
-        match self {
-            Self::RespIndexLfAvx512 => "X86_64RespIndexSem.respIndexLfAvx512Bytes",
-            Self::Fnv1aHashU8 => "X86_64Fnv1aSem.fnv1aHashU8Bytes",
-            Self::BytesEqAvx512 => "X86_64MemEqSem.bytesEqAvx512Bytes",
-            Self::Rfc1071CksumU8 => "X86_64CksumSem.rfc1071CksumBytes",
-            Self::VirtioRxConsumeValidate => "X86_64VirtioDmaSem.virtioRxConsumeValidateBytes",
-            Self::VirtioRxRecycleAvail => "X86_64VirtioDmaSem.virtioRxRecycleAvailBytes",
-            Self::VirtioTxReclaimUsed => "X86_64VirtioTxSem.virtioTxReclaimUsedBytes",
-            Self::VirtioTxSubmitAvail => "X86_64VirtioTxSem.virtioTxSubmitAvailBytes",
-        }
-    }
-
-    pub const fn lean_theorem_ident(self) -> &'static str {
-        match self {
-            Self::RespIndexLfAvx512 => "X86_64RespIndexSem.resp_index_lf_avx512_unbounded_refines",
-            Self::Fnv1aHashU8 => "X86_64Fnv1aSem.fnv1a_hash_u8_unbounded_refines",
-            Self::BytesEqAvx512 => "X86_64MemEqSem.bytes_eq_avx512_unbounded_refines",
-            Self::Rfc1071CksumU8 => "X86_64CksumSem.rfc1071_cksum_u8_unbounded_refines",
-            Self::VirtioRxConsumeValidate => {
-                "X86_64VirtioDmaSem.virtio_rx_consume_validate_sound"
-            }
-            Self::VirtioRxRecycleAvail => "X86_64VirtioDmaSem.virtio_rx_recycle_avail_sound",
-            Self::VirtioTxReclaimUsed => "X86_64VirtioTxSem.virtio_tx_reclaim_used_sound",
-            Self::VirtioTxSubmitAvail => "X86_64VirtioTxSem.virtio_tx_submit_avail_sound",
-        }
-    }
-
-    /// Strict topological module closure required to compile and verify this leaf.
-    pub const fn closure_modules(self) -> &'static [&'static str] {
-        match self {
-            Self::RespIndexLfAvx512 => &[
-                "NobleMemSem",
-                "X86_64MemSem",
-                "X86_64LoopInv",
-                "X86_64Avx2Sem",
-                "X86_64RespIndexSem",
-            ],
-            Self::Fnv1aHashU8 => &[
-                "NobleMemSem",
-                "X86_64MemSem",
-                "X86_64LoopInv",
-                "X86_64Fnv1aSem",
-            ],
-            Self::BytesEqAvx512 => &[
-                "NobleMemSem",
-                "X86_64MemSem",
-                "X86_64LoopInv",
-                "X86_64Avx2Sem",
-                "X86_64MemEqSem",
-            ],
-            Self::Rfc1071CksumU8 => &[
-                "NobleMemSem",
-                "X86_64MemSem",
-                "X86_64LoopInv",
-                "X86_64CksumSem",
-            ],
-            Self::VirtioRxConsumeValidate | Self::VirtioRxRecycleAvail => &[
-                "NobleMemSem",
-                "X86_64MemSem",
-                "X86_64LoopInv",
-                "X86_64VirtioDmaSem",
-            ],
-            Self::VirtioTxReclaimUsed | Self::VirtioTxSubmitAvail => &[
-                "NobleMemSem",
-                "X86_64MemSem",
-                "X86_64LoopInv",
-                "X86_64VirtioDmaSem",
-                "X86_64VirtioTxSem",
-            ],
-        }
-    }
-
-    pub const fn pinned_semantics_blake3(self) -> &'static str {
-        match self {
-            Self::RespIndexLfAvx512 => PINNED_LEAF_CLOSURE_RESP_INDEX_LF_AVX512,
-            Self::Fnv1aHashU8 => PINNED_LEAF_CLOSURE_FNV1A_HASH_U8,
-            Self::BytesEqAvx512 => PINNED_LEAF_CLOSURE_BYTES_EQ_AVX512,
-            Self::Rfc1071CksumU8 => PINNED_LEAF_CLOSURE_RFC1071_CKSUM_U8,
-            Self::VirtioRxConsumeValidate => PINNED_LEAF_CLOSURE_VIRTIO_RX_CONSUME_VALIDATE,
-            Self::VirtioRxRecycleAvail => PINNED_LEAF_CLOSURE_VIRTIO_RX_RECYCLE_AVAIL,
-            Self::VirtioTxReclaimUsed => PINNED_LEAF_CLOSURE_VIRTIO_TX_RECLAIM_USED,
-            Self::VirtioTxSubmitAvail => PINNED_LEAF_CLOSURE_VIRTIO_TX_SUBMIT_AVAIL,
-        }
-    }
-
-    /// Static stack usage (bytes) for each standalone PIC leaf (zero stack frame, leaf-only).
-    pub const fn static_stack_bound_bytes(self) -> u64 {
-        0
-    }
+    pub const fn canonical_name(self) -> &'static str { self.meta().name }
+    pub const fn expected_len(self) -> usize { self.meta().len }
+    pub const fn lean_module(self) -> &'static str { self.meta().lean_module }
+    pub const fn lean_bytes_ident(self) -> &'static str { self.meta().bytes_ident }
+    pub const fn lean_theorem_ident(self) -> &'static str { self.meta().theorem_ident }
+    pub const fn closure_modules(self) -> &'static [&'static str] { self.meta().closure_modules }
+    pub const fn pinned_semantics_blake3(self) -> &'static str { self.meta().pinned_semantics_blake3 }
+    pub const fn static_stack_bound_bytes(self) -> u64 { 0 }
 }
 
-/// Single-source-of-truth canonical proved machine-code hex bytes for ALL 8 proved leaf kernels.
-///
-/// Exhaustive match over `LeafKernel` so adding any new leaf variant forces explicit handling.
-pub const fn canonical_leaf_text_hex(leaf: LeafKernel) -> &'static str {
-    match leaf {
-        LeafKernel::Fnv1aHashU8 => FNV1A_TEXT_HEX,
-        LeafKernel::BytesEqAvx512 => BYTES_EQ_TEXT_HEX,
-        LeafKernel::Rfc1071CksumU8 => RFC1071_CKSUM_TEXT_HEX,
-        LeafKernel::RespIndexLfAvx512 => RESP_INDEX_LF_TEXT_HEX,
-        LeafKernel::VirtioRxConsumeValidate => VIRTIO_RX_CONSUME_VALIDATE_TEXT_HEX,
-        LeafKernel::VirtioRxRecycleAvail => VIRTIO_RX_RECYCLE_AVAIL_TEXT_HEX,
-        LeafKernel::VirtioTxReclaimUsed => VIRTIO_TX_RECLAIM_USED_TEXT_HEX,
-        LeafKernel::VirtioTxSubmitAvail => VIRTIO_TX_SUBMIT_AVAIL_TEXT_HEX,
-    }
-}
-
-/// Parse a decimal or `0x`/`0X`-prefixed hexadecimal `u64` virtual address.
 pub fn parse_vaddr_dec_or_hex(raw: &str) -> Result<u64, PccElfError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(PccElfError::new("E_USAGE", "--vaddr must be non-empty"));
     }
-    let parsed = if let Some(hex) = trimmed
-        .strip_prefix("0x")
-        .or_else(|| trimmed.strip_prefix("0X"))
-    {
-        u64::from_str_radix(hex, 16)
-    } else {
-        trimmed.parse::<u64>()
+    let parsed = match trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
+        Some(hex) => u64::from_str_radix(hex, 16),
+        None => trimmed.parse::<u64>(),
     };
-    parsed.map_err(|_| {
-        PccElfError::new(
-            "E_USAGE",
-            format!("invalid --vaddr `{raw}` (expected decimal or 0x... hexadecimal u64)"),
-        )
-    })
+    parsed.map_err(|_| PccElfError::new("E_USAGE", format!("invalid --vaddr `{raw}` (expected decimal or 0x... hexadecimal u64)")))
 }
 
-/// Compute canonical leaf specification identity digest (`ssa_blake3`).
 pub fn compute_leaf_ssa_blake3(leaf: LeafKernel, semantics_blake3: &str) -> String {
     let payload = format!(
         "{}\0{}\0{}\0{}\0{}",
-        leaf.canonical_name(),
-        leaf.lean_module(),
-        leaf.lean_bytes_ident(),
-        leaf.lean_theorem_ident(),
-        semantics_blake3
+        leaf.canonical_name(), leaf.lean_module(), leaf.lean_bytes_ident(), leaf.lean_theorem_ident(), semantics_blake3
     );
     blake3_domain(PCC_LEAF_SPEC_DOMAIN, payload.as_bytes())
 }
 
-/// Render 100% consumer-owned Lean 4.35 leaf verification module.
 pub fn render_leaf_verification_lean(leaf: LeafKernel, extracted_bytes: &[u8]) -> String {
     let tag = leaf.canonical_name();
     let byte_list = emit_lean_byte_list(extracted_bytes);
     format!(
-        "import {mod_name}\n\n\
-         set_option maxRecDepth 4096 in\n\
-         def emittedBytes_{tag} : List UInt8 := {byte_list}\n\n\
-         set_option maxRecDepth 4096 in\n\
-         theorem emittedBytes_eq_proved : emittedBytes_{tag} = {bytes_ident} := rfl\n\n\
-         #print axioms {thm_ident}\n\
-         #print axioms emittedBytes_eq_proved\n",
-        mod_name = leaf.lean_module(),
-        tag = tag,
-        byte_list = byte_list,
-        bytes_ident = leaf.lean_bytes_ident(),
-        thm_ident = leaf.lean_theorem_ident(),
+        "import {}\n\nset_option maxRecDepth 4096 in\ndef emittedBytes_{tag} : List UInt8 := {byte_list}\n\n\
+         set_option maxRecDepth 4096 in\ntheorem emittedBytes_eq_proved : emittedBytes_{tag} = {} := rfl\n\n\
+         #print axioms {}\n#print axioms emittedBytes_eq_proved\n",
+        leaf.lean_module(), leaf.lean_bytes_ident(), leaf.lean_theorem_ident()
     )
 }
 
-/// Compute canonical domain-tagged (`noble-pcc-leaf-stmt/v1`) BLAKE3 over consumer-rendered
-/// leaf verification Lean source (`stmt_blake3`).
 pub fn compute_leaf_stmt_blake3(lean_source: &str) -> String {
     blake3_domain(PCC_LEAF_STMT_DOMAIN, lean_source.as_bytes())
 }
 
-// ============================================================================
-// Private Sandbox, Shared Authenticated `.olean` Cache & Dual-Kernel Replay
-// ============================================================================
-
-
-
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use noble_ssa::nssa_call_ir::FNV1A_TEXT_HEX;
     use std::fs;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt as _;

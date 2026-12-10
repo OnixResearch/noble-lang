@@ -49,33 +49,24 @@ const RATCHET_VERDICT_DOMAIN: &str = "noble-pcc-ratchet-verdict/v1";
 // Exact Fail-Closed Error Codes
 // ---------------------------------------------------------------------------
 
-pub const E_BRIDGE_DIRECT_SUBSYSTEM_CALL: &str = "E_BRIDGE_DIRECT_SUBSYSTEM_CALL";
-pub const E_BRIDGE_UNAPPROVED_EXIT_TARGET: &str = "E_BRIDGE_UNAPPROVED_EXIT_TARGET";
-pub const E_BRIDGE_INDIRECT_TRANSFER_FORBIDDEN: &str = "E_BRIDGE_INDIRECT_TRANSFER_FORBIDDEN";
-pub const E_BRIDGE_UNCLASSIFIED_RX_BYTES: &str = "E_BRIDGE_UNCLASSIFIED_RX_BYTES";
-pub const E_BRIDGE_UNCLASSIFIED_INSTRUCTION: &str = "E_BRIDGE_UNCLASSIFIED_INSTRUCTION";
-pub const E_BRIDGE_TRUNCATED_INSTRUCTION: &str = "E_BRIDGE_TRUNCATED_INSTRUCTION";
-pub const E_BRIDGE_FALLTHROUGH_OUT_OF_BOUNDS: &str = "E_BRIDGE_FALLTHROUGH_OUT_OF_BOUNDS";
-pub const E_BRIDGE_UNALIGNED_TARGET: &str = "E_BRIDGE_UNALIGNED_TARGET";
-pub const E_BRIDGE_ROOT_UNREACHABLE: &str = "E_BRIDGE_ROOT_UNREACHABLE";
-pub const E_BRIDGE_ENTRY_MISMATCH: &str = "E_BRIDGE_ENTRY_MISMATCH";
-pub const E_BRIDGE_OVERLAPPING_REGIONS: &str = "E_BRIDGE_OVERLAPPING_REGIONS";
-pub const E_BRIDGE_INVALID_POLICY: &str = "E_BRIDGE_INVALID_POLICY";
-pub const E_BRIDGE_UNAUTHORIZED_MMIO: &str = "E_BRIDGE_UNAUTHORIZED_MMIO";
-pub const E_BRIDGE_BOOT_INVARIANT_VIOLATION: &str = "E_BRIDGE_BOOT_INVARIANT_VIOLATION";
-pub const E_BRIDGE_FORBIDDEN_RUNTIME_WRITE: &str = "E_BRIDGE_FORBIDDEN_RUNTIME_WRITE";
-pub const E_BRIDGE_UNSAFE_HELPER_RET: &str = "E_BRIDGE_UNSAFE_HELPER_RET";
-pub const E_BRIDGE_SUBMIT_TX_VIOLATION: &str = "E_BRIDGE_SUBMIT_TX_VIOLATION";
-pub const E_BRIDGE_POLL_TX_VIOLATION: &str = "E_BRIDGE_POLL_TX_VIOLATION";
-pub const E_BRIDGE_BOOT_REACHABLE_FROM_RUNTIME: &str = "E_BRIDGE_BOOT_REACHABLE_FROM_RUNTIME";
+macro_rules! err_codes {
+    ($($name:ident),* $(,)?) => { $(pub const $name: &str = stringify!($name);)* };
+}
 
-pub const E_RATCHET_UNVERIFIED_RX_REGRESSION: &str = "E_RATCHET_UNVERIFIED_RX_REGRESSION";
-pub const E_RATCHET_STRICT_REDUCTION_REQUIRED: &str = "E_RATCHET_STRICT_REDUCTION_REQUIRED";
-pub const E_RATCHET_CEILING_EXCEEDED: &str = "E_RATCHET_CEILING_EXCEEDED";
-pub const E_RATCHET_PREDECESSOR_TAMPERED: &str = "E_RATCHET_PREDECESSOR_TAMPERED";
-pub const E_RATCHET_UNAUTHENTICATED_PREDECESSOR: &str = "E_RATCHET_UNAUTHENTICATED_PREDECESSOR";
-pub const E_RATCHET_PROFILE_MISMATCH: &str = "E_RATCHET_PROFILE_MISMATCH";
-pub const E_RATCHET_SELF_BASELINE_FORBIDDEN: &str = "E_RATCHET_SELF_BASELINE_FORBIDDEN";
+err_codes!(
+    E_BRIDGE_DIRECT_SUBSYSTEM_CALL, E_BRIDGE_UNAPPROVED_EXIT_TARGET,
+    E_BRIDGE_INDIRECT_TRANSFER_FORBIDDEN, E_BRIDGE_UNCLASSIFIED_RX_BYTES,
+    E_BRIDGE_UNCLASSIFIED_INSTRUCTION, E_BRIDGE_TRUNCATED_INSTRUCTION,
+    E_BRIDGE_FALLTHROUGH_OUT_OF_BOUNDS, E_BRIDGE_UNALIGNED_TARGET,
+    E_BRIDGE_ROOT_UNREACHABLE, E_BRIDGE_ENTRY_MISMATCH, E_BRIDGE_OVERLAPPING_REGIONS,
+    E_BRIDGE_INVALID_POLICY, E_BRIDGE_UNAUTHORIZED_MMIO, E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+    E_BRIDGE_FORBIDDEN_RUNTIME_WRITE, E_BRIDGE_UNSAFE_HELPER_RET,
+    E_BRIDGE_SUBMIT_TX_VIOLATION, E_BRIDGE_POLL_TX_VIOLATION,
+    E_BRIDGE_BOOT_REACHABLE_FROM_RUNTIME, E_RATCHET_UNVERIFIED_RX_REGRESSION,
+    E_RATCHET_STRICT_REDUCTION_REQUIRED, E_RATCHET_CEILING_EXCEEDED,
+    E_RATCHET_PREDECESSOR_TAMPERED, E_RATCHET_UNAUTHENTICATED_PREDECESSOR,
+    E_RATCHET_PROFILE_MISMATCH, E_RATCHET_SELF_BASELINE_FORBIDDEN,
+);
 
 // ---------------------------------------------------------------------------
 // Public Input & Diagnostic Types
@@ -147,6 +138,17 @@ fn hash_str(h: &mut blake3::Hasher, s: &str) {
     hash_u64(h, s.len() as u64);
     h.update(s.as_bytes());
     h.update(&[0u8]);
+}
+fn push_worklist<K: Ord + Clone, S>(
+    states: &mut BTreeMap<K, S>, queue: &mut VecDeque<K>, key: K, st: S,
+    join: impl FnOnce(&mut S, &S) -> bool,
+) {
+    if let Some(existing) = states.get_mut(&key) {
+        if join(existing, &st) { queue.push_back(key); }
+    } else {
+        states.insert(key.clone(), st);
+        queue.push_back(key);
+    }
 }
 
 impl fmt::Display for BridgeAuditError {
@@ -1588,35 +1590,25 @@ fn reject_unclassified(cond: bool, vaddr: u64, msg: &str) -> Result<(), BridgeAu
 fn read_byte_checked(bytes: &[u8], off: usize, vaddr: u64, what: &str) -> Result<u8, BridgeAuditError> {
     bytes.get(off).copied().ok_or_else(|| BridgeAuditError::at(E_BRIDGE_TRUNCATED_INSTRUCTION, vaddr, format!("truncated {what} at 0x{vaddr:x}")))
 }
+fn read_u16_checked(bytes: &[u8], off: usize, vaddr: u64, what: &str) -> Result<u16, BridgeAuditError> {
+    read_u16_le(bytes, off).ok_or_else(|| BridgeAuditError::at(E_BRIDGE_TRUNCATED_INSTRUCTION, vaddr, format!("truncated {what} at 0x{vaddr:x}")))
+}
+fn read_u32_checked(bytes: &[u8], off: usize, vaddr: u64, what: &str) -> Result<u32, BridgeAuditError> {
+    read_u32_le(bytes, off).ok_or_else(|| BridgeAuditError::at(E_BRIDGE_TRUNCATED_INSTRUCTION, vaddr, format!("truncated {what} at 0x{vaddr:x}")))
+}
+fn read_u64_checked(bytes: &[u8], off: usize, vaddr: u64, what: &str) -> Result<u64, BridgeAuditError> {
+    read_u64_le(bytes, off).ok_or_else(|| BridgeAuditError::at(E_BRIDGE_TRUNCATED_INSTRUCTION, vaddr, format!("truncated {what} at 0x{vaddr:x}")))
+}
 
-fn decode_detailed_insn(
-    bytes: &[u8],
-    start: usize,
-    vaddr: u64,
-    mode: DecodeMode,
-) -> Result<DetailedInsn, BridgeAuditError> {
-    let mut cur = start;
-    let mut has_66 = false;
-    let mut has_f3 = false;
+fn decode_detailed_insn(bytes: &[u8], start: usize, vaddr: u64, mode: DecodeMode) -> Result<DetailedInsn, BridgeAuditError> {
+    let (mut cur, mut has_66, mut has_f3) = (start, false, false);
     loop {
         let b = read_byte_checked(bytes, cur, vaddr, "prefix")?;
         match b {
-            0x66 => {
-                reject_unclassified(has_66, vaddr, "duplicate 0x66 prefix")?;
-                has_66 = true;
-                cur += 1;
-            }
-            0xF3 => {
-                reject_unclassified(has_f3, vaddr, "duplicate 0xF3 prefix")?;
-                has_f3 = true;
-                cur += 1;
-            }
+            0x66 => { reject_unclassified(has_66, vaddr, "duplicate 0x66 prefix")?; has_66 = true; cur += 1; }
+            0xF3 => { reject_unclassified(has_f3, vaddr, "duplicate 0xF3 prefix")?; has_f3 = true; cur += 1; }
             0x26 | 0x2E | 0x36 | 0x3E | 0x64 | 0x65 | 0x67 | 0xF0 | 0xF2 => {
-                return Err(BridgeAuditError::at(
-                    E_BRIDGE_UNCLASSIFIED_INSTRUCTION,
-                    vaddr,
-                    format!("forbidden legacy prefix 0x{b:02x} at 0x{vaddr:x}"),
-                ));
+                bail_at!(E_BRIDGE_UNCLASSIFIED_INSTRUCTION, vaddr, "forbidden legacy prefix 0x{b:02x} at 0x{vaddr:x}");
             }
             _ => break,
         }
@@ -1625,10 +1617,7 @@ fn decode_detailed_insn(
     let mut rex: Option<u8> = None;
     if mode == DecodeMode::Mode64 {
         let b = read_byte_checked(bytes, cur, vaddr, "opcode after prefix")?;
-        if (0x40..=0x4F).contains(&b) {
-            rex = Some(b);
-            cur += 1;
-        }
+        if (0x40..=0x4F).contains(&b) { rex = Some(b); cur += 1; }
     }
     let rex_w = rex.is_some_and(|r| (r & 0x08) != 0);
     let rex_b = rex.map_or(0u8, |r| r & 1);
@@ -1643,97 +1632,52 @@ fn decode_detailed_insn(
 
     let (end, op) = match opcode {
         0x9A | 0xC2 | 0xCA | 0xCB | 0xCD | 0xCE => {
-            return Err(BridgeAuditError::at(
-                E_BRIDGE_INDIRECT_TRANSFER_FORBIDDEN,
-                vaddr,
-                format!("forbidden indirect/far/interrupt transfer opcode 0x{opcode:02x} at 0x{vaddr:x}"),
-            ));
+            bail_at!(E_BRIDGE_INDIRECT_TRANSFER_FORBIDDEN, vaddr, "forbidden indirect/far/interrupt transfer opcode 0x{opcode:02x} at 0x{vaddr:x}");
         }
-        0xE8 => {
-            reject_unclassified(any_pfx, vaddr, "forbidden prefix on CALL rel32")?;
+        0xE8 | 0xE9 => {
+            reject_unclassified(any_pfx, vaddr, "forbidden prefix on CALL/JMP rel32")?;
             let disp32 = read_i32_le_checked(bytes, cur, vaddr)?;
             let end = cur + 4;
             let target = checked_rel_target(vaddr, end - start, i64::from(disp32))?;
-            (end, DetailedOp::CallRel32 { disp32, target })
-        }
-        0xE9 => {
-            reject_unclassified(any_pfx, vaddr, "forbidden prefix on JMP rel32")?;
-            let disp32 = read_i32_le_checked(bytes, cur, vaddr)?;
-            let end = cur + 4;
-            let target = checked_rel_target(vaddr, end - start, i64::from(disp32))?;
-            (end, DetailedOp::JmpRel { target })
+            (end, if opcode == 0xE8 { DetailedOp::CallRel32 { disp32, target } } else { DetailedOp::JmpRel { target } })
         }
         0xEA => {
-            if mode != DecodeMode::Mode32Boot || any_pfx {
-                return Err(BridgeAuditError::at(
-                    E_BRIDGE_INDIRECT_TRANSFER_FORBIDDEN,
-                    vaddr,
-                    format!("far jump 0xEA forbidden outside 32-bit PVH boot prefix at 0x{vaddr:x}"),
-                ));
-            }
-            let off32 = read_u32_le(bytes, cur).ok_or_else(|| {
-                BridgeAuditError::at(E_BRIDGE_TRUNCATED_INSTRUCTION, vaddr, format!("truncated 0xEA offset at 0x{vaddr:x}"))
-            })?;
-            let sel = read_u16_le(bytes, cur + 4).ok_or_else(|| {
-                BridgeAuditError::at(E_BRIDGE_TRUNCATED_INSTRUCTION, vaddr, format!("truncated 0xEA selector at 0x{vaddr:x}"))
-            })?;
+            ensure_at!(mode == DecodeMode::Mode32Boot && !any_pfx, E_BRIDGE_INDIRECT_TRANSFER_FORBIDDEN, vaddr, "far jump 0xEA forbidden outside 32-bit PVH boot prefix at 0x{vaddr:x}");
+            let off32 = read_u32_checked(bytes, cur, vaddr, "0xEA offset")?;
+            let sel = read_u16_checked(bytes, cur + 4, vaddr, "0xEA selector")?;
             (cur + 6, DetailedOp::FarJmp32To64 { target: u64::from(off32), selector: sel })
         }
-        0xEB => {
-            reject_unclassified(any_pfx, vaddr, "forbidden prefix on JMP rel8")?;
-            let rel8 = read_i8(bytes, cur, vaddr)?;
-            let end = cur + 1;
-            let target = checked_rel_target(vaddr, end - start, i64::from(rel8))?;
-            (end, DetailedOp::JmpRel { target })
-        }
-        0x70..=0x7F | 0xE0..=0xE3 => {
+        0xEB | 0x70..=0x7F | 0xE0..=0xE3 => {
             reject_unclassified(any_pfx, vaddr, "forbidden prefix on short branch")?;
             let rel8 = read_i8(bytes, cur, vaddr)?;
             let end = cur + 1;
             let target = checked_rel_target(vaddr, end - start, i64::from(rel8))?;
-            let dop = if opcode <= 0x7F {
-                DetailedOp::Jcc { cond: JccCond::from_low_nibble(opcode), target }
-            } else {
-                DetailedOp::LoopRel8 { target }
+            let dop = match opcode {
+                0xEB => DetailedOp::JmpRel { target },
+                0x70..=0x7F => DetailedOp::Jcc { cond: JccCond::from_low_nibble(opcode), target },
+                _ => DetailedOp::LoopRel8 { target },
             };
             (end, dop)
         }
-        0xC3 => {
-            reject_unclassified(any_pfx, vaddr, "forbidden prefix on RET")?;
-            (cur, DetailedOp::Ret)
-        }
+        0xC3 => { reject_unclassified(any_pfx, vaddr, "forbidden prefix on RET")?; (cur, DetailedOp::Ret) }
         0xCF => {
             reject_unclassified(mode != DecodeMode::Mode64 || has_66 || has_f3 || rex != Some(0x48), vaddr, "0xCF requires exact 64-bit iretq (`0x48 0xCF`)")?;
             (cur, DetailedOp::Iretq)
         }
-        0xF4 => {
-            reject_unclassified(any_pfx, vaddr, "forbidden prefix on HLT")?;
-            (cur, DetailedOp::Hlt)
-        }
+        0xF4 => { reject_unclassified(any_pfx, vaddr, "forbidden prefix on HLT")?; (cur, DetailedOp::Hlt) }
         0x90 => {
             reject_unclassified(rex_b != 0 && has_f3, vaddr, "forbidden 0xF3 prefix on REX.B XCHG 0x90")?;
-            let dop = if rex_b == 0 {
-                DetailedOp::Nop
-            } else {
-                DetailedOp::XchgRegReg { a: REG_RAX, b: rex_b << 3, width: op_width, a_high8: false, b_high8: false }
-            };
+            let dop = if rex_b == 0 { DetailedOp::Nop } else { DetailedOp::XchgRegReg { a: REG_RAX, b: rex_b << 3, width: op_width, a_high8: false, b_high8: false } };
             (cur, dop)
         }
         0xFA..=0xFD => {
             reject_unclassified(any_pfx, vaddr, "forbidden prefix on flag op")?;
-            let dop = match opcode {
-                0xFA => DetailedOp::Cli,
-                0xFB => DetailedOp::Sti,
-                0xFC => DetailedOp::Cld,
-                _ => DetailedOp::Std,
-            };
-            (cur, dop)
+            (cur, match opcode { 0xFA => DetailedOp::Cli, 0xFB => DetailedOp::Sti, 0xFC => DetailedOp::Cld, _ => DetailedOp::Std })
         }
         0x50..=0x5F => {
             reject_unclassified(has_66 || has_f3, vaddr, "forbidden 0x66/0xF3 prefix on push/pop")?;
             let reg = (rex_b << 3) | (opcode & 0x07);
-            let dop = if opcode < 0x58 { DetailedOp::PushReg { src: reg } } else { DetailedOp::PopReg { dst: reg } };
-            (cur, dop)
+            (cur, if opcode < 0x58 { DetailedOp::PushReg { src: reg } } else { DetailedOp::PopReg { dst: reg } })
         }
         0x63 if mode == DecodeMode::Mode64 => {
             reject_unclassified(has_f3, vaddr, "forbidden 0xF3 prefix on MOVSXD")?;
@@ -1754,18 +1698,10 @@ fn decode_detailed_insn(
             reject_unclassified(has_f3, vaddr, "forbidden 0xF3 prefix on XCHG")?;
             (cur, DetailedOp::XchgRegReg { a: REG_RAX, b: (rex_b << 3) | (opcode - 0x90), width: op_width, a_high8: false, b_high8: false })
         }
-        0x99 => {
-            reject_unclassified(has_f3, vaddr, "forbidden 0xF3 prefix on CDQ/CQO")?;
-            (cur, DetailedOp::UnaryReg { dst: REG_RDX })
-        }
+        0x99 => { reject_unclassified(has_f3, vaddr, "forbidden 0xF3 prefix on CDQ/CQO")?; (cur, DetailedOp::UnaryReg { dst: REG_RDX }) }
         0xA4 | 0xA5 | 0xAA | 0xAB | 0xAC | 0xAD => {
             let w = if matches!(opcode, 0xA4 | 0xAA | 0xAC) { 1 } else { op_width };
-            let dop = match opcode {
-                0xA4 | 0xA5 => DetailedOp::RepMovs { width: w, rep: has_f3 },
-                0xAA | 0xAB => DetailedOp::RepStos { width: w, rep: has_f3 },
-                _ => DetailedOp::Lods { width: w, rep: has_f3 },
-            };
-            (cur, dop)
+            (cur, match opcode { 0xA4 | 0xA5 => DetailedOp::RepMovs { width: w, rep: has_f3 }, 0xAA | 0xAB => DetailedOp::RepStos { width: w, rep: has_f3 }, _ => DetailedOp::Lods { width: w, rep: has_f3 } })
         }
         0xB0..=0xB7 => {
             reject_unclassified(has_f3, vaddr, "forbidden 0xF3 prefix on MOV r8, imm8")?;
@@ -1777,11 +1713,11 @@ fn decode_detailed_insn(
             reject_unclassified(has_f3, vaddr, "forbidden 0xF3 prefix on MOV r, imm")?;
             let dst = (rex_b << 3) | (opcode - 0xB8);
             let (imm, end) = if rex_w {
-                (read_u64_le(bytes, cur).ok_or_else(|| BridgeAuditError::at(E_BRIDGE_TRUNCATED_INSTRUCTION, vaddr, format!("truncated mov imm64 at 0x{vaddr:x}")))?, cur + 8)
+                (read_u64_checked(bytes, cur, vaddr, "mov imm64")?, cur + 8)
             } else if has_66 {
-                (u64::from(read_u16_le(bytes, cur).ok_or_else(|| BridgeAuditError::at(E_BRIDGE_TRUNCATED_INSTRUCTION, vaddr, format!("truncated mov imm16 at 0x{vaddr:x}")))?), cur + 2)
+                (u64::from(read_u16_checked(bytes, cur, vaddr, "mov imm16")?), cur + 2)
             } else {
-                (u64::from(read_u32_le(bytes, cur).ok_or_else(|| BridgeAuditError::at(E_BRIDGE_TRUNCATED_INSTRUCTION, vaddr, format!("truncated mov imm32 at 0x{vaddr:x}")))?), cur + 4)
+                (u64::from(read_u32_checked(bytes, cur, vaddr, "mov imm32")?), cur + 4)
             };
             (end, DetailedOp::MovRegImm { dst, imm, width: op_width, high8: false })
         }
@@ -1789,19 +1725,16 @@ fn decode_detailed_insn(
             reject_unclassified(has_f3, vaddr, "forbidden 0xF3 prefix on port I/O")?;
             let port = read_byte_checked(bytes, cur, vaddr, "port imm8")?;
             let w = if matches!(opcode, 0xE4 | 0xE6) { 1 } else if has_66 { 2 } else { 4 };
-            let dop = if opcode <= 0xE5 { DetailedOp::PortIn { port_imm: Some(port), width: w } } else { DetailedOp::PortOut { port_imm: Some(port), width: w } };
-            (cur + 1, dop)
+            (cur + 1, if opcode <= 0xE5 { DetailedOp::PortIn { port_imm: Some(port), width: w } } else { DetailedOp::PortOut { port_imm: Some(port), width: w } })
         }
         0xEC..=0xEF => {
             reject_unclassified(has_f3, vaddr, "forbidden 0xF3 prefix on port I/O")?;
             let w = if matches!(opcode, 0xEC | 0xEE) { 1 } else if has_66 { 2 } else { 4 };
-            let dop = if opcode <= 0xED { DetailedOp::PortIn { port_imm: None, width: w } } else { DetailedOp::PortOut { port_imm: None, width: w } };
-            (cur, dop)
+            (cur, if opcode <= 0xED { DetailedOp::PortIn { port_imm: None, width: w } } else { DetailedOp::PortOut { port_imm: None, width: w } })
         }
         0x00..=0x05 | 0x08..=0x0D | 0x10..=0x15 | 0x18..=0x1D | 0x20..=0x25 | 0x28..=0x2D | 0x30..=0x35 | 0x38..=0x3D => {
             reject_unclassified(has_f3, vaddr, "forbidden 0xF3 prefix on ALU")?;
-            let group = opcode >> 3;
-            let sub = opcode & 0x07;
+            let (group, sub) = (opcode >> 3, opcode & 0x07);
             let w = if matches!(sub, 0 | 2 | 4) { 1 } else { op_width };
             match sub {
                 0..=3 => {
@@ -1812,11 +1745,8 @@ fn decode_detailed_insn(
                         (Some(r), None) => {
                             let (r_norm, _) = normalize_reg_for_width(r, w, rex);
                             let (dst, src) = if rm_is_dst { (r_norm, reg_norm) } else { (reg_norm, r_norm) };
-                            if group == 7 {
-                                DetailedOp::CmpTestRegReg { is_test: false, a: dst, b: src, width: w }
-                            } else {
-                                DetailedOp::AluRegReg { op: alu_op_from_ext(group).unwrap_or(AluOp::Add), dst, src, width: w }
-                            }
+                            if group == 7 { DetailedOp::CmpTestRegReg { is_test: false, a: dst, b: src, width: w } }
+                            else { DetailedOp::AluRegReg { op: alu_op_from_ext(group).unwrap_or(AluOp::Add), dst, src, width: w } }
                         }
                         (None, Some(mem)) if group == 7 => DetailedOp::CmpTestMem { mem },
                         (None, Some(mem)) if rm_is_dst => DetailedOp::AluMemReg { op: alu_op_from_ext(group).unwrap_or(AluOp::Add), mem, src: reg_norm, width: w },
@@ -1827,11 +1757,8 @@ fn decode_detailed_insn(
                 }
                 4 | 5 => {
                     let (imm, end) = read_signed_imm(bytes, cur, if sub == 4 { 1 } else { imm_sz }, vaddr)?;
-                    let dop = if group == 7 {
-                        DetailedOp::CmpTestRegImm { is_test: false, a: REG_RAX, imm, width: w, high8: false }
-                    } else {
-                        DetailedOp::AluRegImm { op: alu_op_from_ext(group).unwrap_or(AluOp::Add), dst: REG_RAX, imm, width: w, high8: false }
-                    };
+                    let dop = if group == 7 { DetailedOp::CmpTestRegImm { is_test: false, a: REG_RAX, imm, width: w, high8: false } }
+                    else { DetailedOp::AluRegImm { op: alu_op_from_ext(group).unwrap_or(AluOp::Add), dst: REG_RAX, imm, width: w, high8: false } };
                     (end, dop)
                 }
                 _ => unreachable!(),
@@ -1857,11 +1784,8 @@ fn decode_detailed_insn(
             let dop = match (m.rm_reg, m.mem) {
                 (Some(r), None) => {
                     let (r_norm, high8) = normalize_reg_for_width(r, w, rex);
-                    if m.reg_raw == 7 {
-                        DetailedOp::CmpTestRegImm { is_test: false, a: r_norm, imm, width: w, high8 }
-                    } else {
-                        DetailedOp::AluRegImm { op: alu_op_from_ext(m.reg_raw).unwrap_or(AluOp::Add), dst: r_norm, imm, width: w, high8 }
-                    }
+                    if m.reg_raw == 7 { DetailedOp::CmpTestRegImm { is_test: false, a: r_norm, imm, width: w, high8 } }
+                    else { DetailedOp::AluRegImm { op: alu_op_from_ext(m.reg_raw).unwrap_or(AluOp::Add), dst: r_norm, imm, width: w, high8 } }
                 }
                 (None, Some(mem)) if m.reg_raw == 7 => DetailedOp::CmpTestMem { mem },
                 (None, Some(mem)) => DetailedOp::AluMemImm { op: alu_op_from_ext(m.reg_raw).unwrap_or(AluOp::Add), mem, imm, width: w },
@@ -1920,10 +1844,7 @@ fn decode_detailed_insn(
                 _ => (true, None, m.next_off),
             };
             let dop = match (m.rm_reg, m.mem) {
-                (Some(r), None) if !by_cl => {
-                    let (r_norm, high8) = normalize_reg_for_width(r, w, rex);
-                    DetailedOp::AluRegImm { op: aop, dst: r_norm, imm: imm_opt.unwrap_or(1), width: w, high8 }
-                }
+                (Some(r), None) if !by_cl => { let (r_norm, high8) = normalize_reg_for_width(r, w, rex); DetailedOp::AluRegImm { op: aop, dst: r_norm, imm: imm_opt.unwrap_or(1), width: w, high8 } }
                 (Some(r), None) => DetailedOp::AluRegReg { op: aop, dst: normalize_reg_for_width(r, w, rex).0, src: REG_RCX, width: w },
                 (None, Some(mem)) if !by_cl => DetailedOp::AluMemImm { op: aop, mem, imm: imm_opt.unwrap_or(1), width: w },
                 (None, Some(mem)) => DetailedOp::AluMemReg { op: aop, mem, src: REG_RCX, width: w },
@@ -1938,10 +1859,7 @@ fn decode_detailed_insn(
             reject_unclassified(m.reg_raw != 0, vaddr, "unsupported 0xC6/0xC7 non-zero /reg")?;
             let (imm, end) = read_signed_imm(bytes, m.next_off, if opcode == 0xC6 { 1 } else { imm_sz }, vaddr)?;
             let dop = match (m.rm_reg, m.mem) {
-                (Some(r), None) => {
-                    let (r_norm, high8) = normalize_reg_for_width(r, w, rex);
-                    DetailedOp::MovRegImm { dst: r_norm, imm: imm as u64, width: w, high8 }
-                }
+                (Some(r), None) => { let (r_norm, high8) = normalize_reg_for_width(r, w, rex); DetailedOp::MovRegImm { dst: r_norm, imm: imm as u64, width: w, high8 } }
                 (None, Some(mem)) => DetailedOp::StoreMemImm { mem, imm, width: w },
                 _ => unreachable!(),
             };
@@ -1954,10 +1872,7 @@ fn decode_detailed_insn(
             if m.reg_raw <= 1 {
                 let (imm, end) = read_signed_imm(bytes, m.next_off, if opcode == 0xF6 { 1 } else { imm_sz }, vaddr)?;
                 let dop = match (m.rm_reg, m.mem) {
-                    (Some(r), None) => {
-                        let (r_norm, high8) = normalize_reg_for_width(r, w, rex);
-                        DetailedOp::CmpTestRegImm { is_test: true, a: r_norm, imm, width: w, high8 }
-                    }
+                    (Some(r), None) => { let (r_norm, high8) = normalize_reg_for_width(r, w, rex); DetailedOp::CmpTestRegImm { is_test: true, a: r_norm, imm, width: w, high8 } }
                     (None, Some(mem)) => DetailedOp::CmpTestMem { mem },
                     _ => unreachable!(),
                 };
@@ -1989,40 +1904,17 @@ fn decode_detailed_insn(
                 }
                 (0xFF, 6) => {
                     reject_unclassified(has_66, vaddr, "forbidden 0x66 16-bit prefix on 0xFF /6 push")?;
-                    let dop = match (m.rm_reg, m.mem) {
-                        (Some(r), None) => DetailedOp::PushReg { src: r },
-                        (None, Some(mem)) => DetailedOp::PushMem { mem },
-                        _ => unreachable!(),
-                    };
-                    (m.next_off, dop)
+                    (m.next_off, match (m.rm_reg, m.mem) { (Some(r), None) => DetailedOp::PushReg { src: r }, (None, Some(mem)) => DetailedOp::PushMem { mem }, _ => unreachable!() })
                 }
-                (0xFF, 2..=5) => {
-                    return Err(BridgeAuditError::at(
-                        E_BRIDGE_INDIRECT_TRANSFER_FORBIDDEN,
-                        vaddr,
-                        format!("forbidden indirect control transfer `0xFF /{}` at 0x{vaddr:x}", m.reg_raw),
-                    ));
-                }
-                _ => {
-                    return Err(BridgeAuditError::at(
-                        E_BRIDGE_UNCLASSIFIED_INSTRUCTION,
-                        vaddr,
-                        format!("undefined 0x{opcode:02x} /{} opcode at 0x{vaddr:x}", m.reg_raw),
-                    ));
-                }
+                (0xFF, 2..=5) => bail_at!(E_BRIDGE_INDIRECT_TRANSFER_FORBIDDEN, vaddr, "forbidden indirect control transfer `0xFF /{}` at 0x{vaddr:x}", m.reg_raw),
+                _ => bail_at!(E_BRIDGE_UNCLASSIFIED_INSTRUCTION, vaddr, "undefined 0x{opcode:02x} /{} opcode at 0x{vaddr:x}", m.reg_raw),
             }
         }
         0x0F => {
             let op2 = read_byte_checked(bytes, cur, vaddr, "0x0F second opcode byte")?;
             cur += 1;
             match op2 {
-                0x05 | 0x07 | 0x34 | 0x35 => {
-                    return Err(BridgeAuditError::at(
-                        E_BRIDGE_INDIRECT_TRANSFER_FORBIDDEN,
-                        vaddr,
-                        format!("forbidden syscall/sysenter transfer `0x0F 0x{op2:02x}` at 0x{vaddr:x}"),
-                    ));
-                }
+                0x05 | 0x07 | 0x34 | 0x35 => bail_at!(E_BRIDGE_INDIRECT_TRANSFER_FORBIDDEN, vaddr, "forbidden syscall/sysenter transfer `0x0F 0x{op2:02x}` at 0x{vaddr:x}"),
                 0x80..=0x8F => {
                     reject_unclassified(any_pfx, vaddr, "forbidden prefix on Jcc rel32")?;
                     let disp32 = read_i32_le_checked(bytes, cur, vaddr)?;
@@ -2033,35 +1925,24 @@ fn decode_detailed_insn(
                 0x01 => {
                     reject_unclassified(has_66 || has_f3, vaddr, "forbidden prefix on 0x0F 0x01")?;
                     let m = decode_modrm_detailed(bytes, cur, vaddr, mode, rex)?;
-                    let Some(mem) = m.mem else {
-                        return Err(BridgeAuditError::at(E_BRIDGE_UNCLASSIFIED_INSTRUCTION, vaddr, format!("forbidden 0x0F 0x01 reg variant at 0x{vaddr:x}")));
-                    };
+                    let Some(mem) = m.mem else { bail_at!(E_BRIDGE_UNCLASSIFIED_INSTRUCTION, vaddr, "forbidden 0x0F 0x01 reg variant at 0x{vaddr:x}"); };
                     let dop = match m.reg_raw {
-                        2 => DetailedOp::Lgdt { mem },
-                        3 => DetailedOp::Lidt { mem },
-                        7 => DetailedOp::Invlpg { mem },
-                        _ => return Err(BridgeAuditError::at(E_BRIDGE_UNCLASSIFIED_INSTRUCTION, vaddr, format!("forbidden 0x0F 0x01 /{} at 0x{vaddr:x}", m.reg_raw))),
+                        2 => DetailedOp::Lgdt { mem }, 3 => DetailedOp::Lidt { mem }, 7 => DetailedOp::Invlpg { mem },
+                        _ => bail_at!(E_BRIDGE_UNCLASSIFIED_INSTRUCTION, vaddr, "forbidden 0x0F 0x01 /{} at 0x{vaddr:x}", m.reg_raw),
                     };
                     (m.next_off, dop)
                 }
-                0x1F => {
-                    let m = decode_modrm_detailed(bytes, cur, vaddr, mode, rex)?;
-                    (m.next_off, DetailedOp::Nop)
-                }
+                0x1F => (decode_modrm_detailed(bytes, cur, vaddr, mode, rex)?.next_off, DetailedOp::Nop),
                 0x20 | 0x22 => {
                     reject_unclassified(has_66 || has_f3, vaddr, "forbidden prefix on CR move")?;
                     let m = decode_modrm_detailed(bytes, cur, vaddr, mode, rex)?;
-                    let Some(r) = m.rm_reg else {
-                        return Err(BridgeAuditError::at(E_BRIDGE_UNCLASSIFIED_INSTRUCTION, vaddr, format!("invalid CR move mem operand at 0x{vaddr:x}")));
-                    };
+                    let Some(r) = m.rm_reg else { bail_at!(E_BRIDGE_UNCLASSIFIED_INSTRUCTION, vaddr, "invalid CR move mem operand at 0x{vaddr:x}"); };
                     reject_unclassified(!matches!(m.reg_raw, 0 | 2 | 3 | 4), vaddr, "invalid CR number")?;
-                    let dop = if op2 == 0x20 { DetailedOp::MovFromCr { cr: m.reg_raw, dst: r } } else { DetailedOp::MovToCr { cr: m.reg_raw, src: r } };
-                    (m.next_off, dop)
+                    (m.next_off, if op2 == 0x20 { DetailedOp::MovFromCr { cr: m.reg_raw, dst: r } } else { DetailedOp::MovToCr { cr: m.reg_raw, src: r } })
                 }
                 0x30..=0x32 => {
                     reject_unclassified(any_pfx, vaddr, "forbidden prefix on MSR/RDTSC")?;
-                    let dop = match op2 { 0x30 => DetailedOp::Wrmsr, 0x31 => DetailedOp::Rdtsc, _ => DetailedOp::Rdmsr };
-                    (cur, dop)
+                    (cur, match op2 { 0x30 => DetailedOp::Wrmsr, 0x31 => DetailedOp::Rdtsc, _ => DetailedOp::Rdmsr })
                 }
                 0xAE => {
                     reject_unclassified(any_pfx, vaddr, "forbidden prefix on fence 0x0F 0xAE")?;
@@ -2074,25 +1955,13 @@ fn decode_detailed_insn(
                     let m = decode_modrm_detailed(bytes, cur, vaddr, mode, rex)?;
                     let dop = match op2 {
                         0x40..=0x4F => DetailedOp::CmovReg { dst: m.reg_full },
-                        0x90..=0x9F => match (m.rm_reg, m.mem) {
-                            (Some(r), None) => DetailedOp::SetccReg { dst: r },
-                            (None, Some(mem)) => DetailedOp::SetccMem { mem },
-                            _ => unreachable!(),
-                        },
-                        0xAF => match (m.rm_reg, m.mem) {
-                            (Some(r), None) => DetailedOp::AluRegReg { op: AluOp::Imul, dst: m.reg_full, src: r, width: op_width },
-                            (None, Some(mem)) => DetailedOp::AluRegMem { op: AluOp::Imul, dst: m.reg_full, mem, width: op_width },
-                            _ => unreachable!(),
-                        },
+                        0x90..=0x9F => match (m.rm_reg, m.mem) { (Some(r), None) => DetailedOp::SetccReg { dst: r }, (None, Some(mem)) => DetailedOp::SetccMem { mem }, _ => unreachable!() },
+                        0xAF => match (m.rm_reg, m.mem) { (Some(r), None) => DetailedOp::AluRegReg { op: AluOp::Imul, dst: m.reg_full, src: r, width: op_width }, (None, Some(mem)) => DetailedOp::AluRegMem { op: AluOp::Imul, dst: m.reg_full, mem, width: op_width }, _ => unreachable!() },
                         _ => {
-                            let src_w = if matches!(op2, 0xB6 | 0xBE) { 1 } else { 2 };
-                            let sign_extend = matches!(op2, 0xBE | 0xBF);
+                            let (src_w, sign_extend) = (if matches!(op2, 0xB6 | 0xBE) { 1 } else { 2 }, matches!(op2, 0xBE | 0xBF));
                             let extend = if sign_extend { ExtendKind::SignExtend } else { ExtendKind::ZeroExtend };
                             match (m.rm_reg, m.mem) {
-                                (Some(r), None) => {
-                                    let (src_norm, src_high8) = normalize_reg_for_width(r, src_w, rex);
-                                    DetailedOp::MovExtendRegReg { dst: m.reg_full, src: src_norm, dst_width: op_width, src_width: src_w, extend, src_high8 }
-                                }
+                                (Some(r), None) => { let (src_norm, src_high8) = normalize_reg_for_width(r, src_w, rex); DetailedOp::MovExtendRegReg { dst: m.reg_full, src: src_norm, dst_width: op_width, src_width: src_w, extend, src_high8 } }
                                 (None, Some(mem)) => DetailedOp::LoadMem { dst: m.reg_full, mem, width: src_w, sign_extend },
                                 _ => unreachable!(),
                             }
@@ -2103,13 +1972,7 @@ fn decode_detailed_insn(
                 0xBA => {
                     reject_unclassified(has_f3, vaddr, "forbidden 0xF3 prefix on 0x0F 0xBA")?;
                     let m = decode_modrm_detailed(bytes, cur, vaddr, mode, rex)?;
-                    let aop = match m.reg_raw {
-                        4 => AluOp::Bt,
-                        5 => AluOp::Bts,
-                        6 => AluOp::Btr,
-                        7 => AluOp::Btc,
-                        _ => return Err(BridgeAuditError::at(E_BRIDGE_UNCLASSIFIED_INSTRUCTION, vaddr, format!("undefined 0x0F 0xBA /{} at 0x{vaddr:x}", m.reg_raw))),
-                    };
+                    let aop = match m.reg_raw { 4 => AluOp::Bt, 5 => AluOp::Bts, 6 => AluOp::Btr, 7 => AluOp::Btc, _ => bail_at!(E_BRIDGE_UNCLASSIFIED_INSTRUCTION, vaddr, "undefined 0x0F 0xBA /{} at 0x{vaddr:x}", m.reg_raw) };
                     let bit = i64::from(read_byte_checked(bytes, m.next_off, vaddr, "bt imm8")?);
                     let dop = match (m.rm_reg, m.mem) {
                         (Some(r), None) => DetailedOp::AluRegImm { op: aop, dst: r, imm: bit, width: op_width, high8: false },
@@ -2119,26 +1982,11 @@ fn decode_detailed_insn(
                     };
                     (m.next_off + 1, dop)
                 }
-                0xC8..=0xCF => {
-                    reject_unclassified(has_66 || has_f3, vaddr, "forbidden prefix on BSWAP")?;
-                    (cur, DetailedOp::UnaryReg { dst: (rex_b << 3) | (op2 - 0xC8) })
-                }
-                other => {
-                    return Err(BridgeAuditError::at(
-                        E_BRIDGE_UNCLASSIFIED_INSTRUCTION,
-                        vaddr,
-                        format!("unclassified two-byte opcode `0x0F 0x{other:02x}` at 0x{vaddr:x}"),
-                    ));
-                }
+                0xC8..=0xCF => { reject_unclassified(has_66 || has_f3, vaddr, "forbidden prefix on BSWAP")?; (cur, DetailedOp::UnaryReg { dst: (rex_b << 3) | (op2 - 0xC8) }) }
+                other => bail_at!(E_BRIDGE_UNCLASSIFIED_INSTRUCTION, vaddr, "unclassified two-byte opcode `0x0F 0x{other:02x}` at 0x{vaddr:x}"),
             }
         }
-        other => {
-            return Err(BridgeAuditError::at(
-                E_BRIDGE_UNCLASSIFIED_INSTRUCTION,
-                vaddr,
-                format!("unclassified opcode `0x{other:02x}` at 0x{vaddr:x}"),
-            ));
-        }
+        other => bail_at!(E_BRIDGE_UNCLASSIFIED_INSTRUCTION, vaddr, "unclassified opcode `0x{other:02x}` at 0x{vaddr:x}"),
     };
 
     Ok(DetailedInsn { vaddr, len: end - start, mode, op })
@@ -2735,14 +2583,7 @@ fn audit_mode64_boot_prologue_and_idt(
         }
 
         if let Some(succs) = intra_succs.get(&pc) {
-            for &succ in succs {
-                if let Some(existing) = states.get_mut(&succ) {
-                    if existing.join_from(&st) { queue.push_back(succ); }
-                } else {
-                    states.insert(succ, st.clone());
-                    queue.push_back(succ);
-                }
-            }
+            for &succ in succs { push_worklist(&mut states, &mut queue, succ, st.clone(), BootPrologueState::join_from); }
         }
     }
 
@@ -3369,13 +3210,9 @@ fn audit_boot_mmio_mapper(inp: &BootMmioAuditInput<'_>) -> Result<bool, BridgeAu
         let (mut verified_pml4_root, mut verified_pml4_alloc, mut verified_pdpt_alloc, mut verified_2m_nx_leaf_store, mut verified_cr3_reload) = (false, false, false, false, false);
 
         let push_mmio = |states: &mut BTreeMap<MmioWorkKey, BootMmioState>, queue: &mut VecDeque<MmioWorkKey>, succ: u64, next_st: BootMmioState| {
-            if !body.contains(&succ) { return; }
-            let key: MmioWorkKey = (succ, next_st.table_level_key());
-            if let Some(existing) = states.get_mut(&key) {
-                if existing.join_from(&next_st) { queue.push_back(key); }
-            } else {
-                states.insert(key, next_st);
-                queue.push_back(key);
+            if body.contains(&succ) {
+                let key: MmioWorkKey = (succ, next_st.table_level_key());
+                push_worklist(states, queue, key, next_st, BootMmioState::join_from);
             }
         };
 
@@ -3689,32 +3526,11 @@ impl SymVal {
     const fn is_tx_or_cqe_token(self) -> bool {
         matches!(
             self,
-            Self::SubmitStatus(_)
-                | Self::PollStatus(_)
-                | Self::SubmitNewTail(_)
-                | Self::SubmitOldTailRaw(_)
-                | Self::SubmitSlotScaled {
-                    tx_id: _,
-                    factor: _
-                }
-                | Self::SubmitSqeSrcPtr(_)
-                | Self::SubmitSqeDstPtr(_)
-                | Self::PollCqHead(_)
-                | Self::PollSlotScaled {
-                    obs_id: _,
-                    factor: _
-                }
-                | Self::PollCqeSrcPtr {
-                    obs_id: _,
-                    byte_off: _
-                }
-                | Self::PollCqeDstPtr {
-                    obs_id: _,
-                    byte_off: _
-                }
-                | Self::PollCqeWord0(_)
-                | Self::PollCqeWord1(_)
-                | Self::PollNewHead(_)
+            Self::SubmitStatus(_) | Self::PollStatus(_) | Self::SubmitNewTail(_) | Self::SubmitOldTailRaw(_)
+            | Self::SubmitSlotScaled { tx_id: _, factor: _ } | Self::SubmitSqeSrcPtr(_) | Self::SubmitSqeDstPtr(_)
+            | Self::PollCqHead(_) | Self::PollSlotScaled { obs_id: _, factor: _ }
+            | Self::PollCqeSrcPtr { obs_id: _, byte_off: _ } | Self::PollCqeDstPtr { obs_id: _, byte_off: _ }
+            | Self::PollCqeWord0(_) | Self::PollCqeWord1(_) | Self::PollNewHead(_)
         )
     }
 }
@@ -3731,46 +3547,24 @@ enum FlagsKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum ActiveTx {
     None,
-    Submit {
-        tx_site: u64,
-        tx_id: u64,
-        domain: u8,
-        sqe_copied: bool,
-        doorbell_count: u8,
-    },
-    Poll {
-        tx_site: u64,
-        tx_id: u64,
-        domain: u8,
-        doorbell_count: u8,
-    },
+    Submit { tx_site: u64, tx_id: u64, domain: u8, sqe_copied: bool, doorbell_count: u8 },
+    Poll { tx_site: u64, tx_id: u64, domain: u8, doorbell_count: u8 },
 }
 
 fn compute_tx_instance_id(call_stack: &[u64], call_pc: u64, tx_epoch: u64) -> u64 {
-    let mut h = blake3::Hasher::new();
-    h.update(b"noble-pcc-bridge-tx-instance/v2\0");
-    h.update(&(call_stack.len() as u64).to_le_bytes());
-    for &ret_pc in call_stack {
-        h.update(&ret_pc.to_le_bytes());
-    }
-    h.update(&call_pc.to_le_bytes());
-    h.update(&tx_epoch.to_le_bytes());
+    let mut h = hash_domain("noble-pcc-bridge-tx-instance/v2");
+    hash_u64(&mut h, call_stack.len() as u64);
+    for &ret_pc in call_stack { hash_u64(&mut h, ret_pc); }
+    hash_u64(&mut h, call_pc);
+    hash_u64(&mut h, tx_epoch);
     let digest = h.finalize();
-    let bytes = digest.as_bytes();
-    let raw = u64::from_le_bytes([
-        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-    ]);
+    let b = digest.as_bytes();
+    let raw = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
     if raw == 0 { 1 } else { raw }
 }
 
 fn span_covers_word(start: u64, len: u64, word_off: u64) -> bool {
-    let Some(end) = start.checked_add(len) else {
-        return false;
-    };
-    let Some(word_end) = word_off.checked_add(8) else {
-        return false;
-    };
-    start <= word_off && end >= word_end
+    start.checked_add(len).zip(word_off.checked_add(8)).is_some_and(|(end, word_end)| start <= word_off && end >= word_end)
 }
 
 fn is_allowed_runtime_port_in(port: u16, width: u8) -> bool {
@@ -3779,44 +3573,26 @@ fn is_allowed_runtime_port_in(port: u16, width: u8) -> bool {
 
 fn is_allowed_runtime_port_out(port: u16, width: u8) -> bool {
     match port {
-        // COM1 16550 UART serial output (8-bit register accesses)
-        0x03F8..=0x03FF => width == 1,
-        // Cloud Hypervisor ACPI GED S5 sleep trigger (8-bit)
-        0x03C0 => width == 1,
-        // QEMU ISA debug-exit (8-bit)
-        0x0501 => width == 1,
-        // Cloud Hypervisor 54.0 PM S5 sleep control (8-bit / 16-bit)
+        0x03F8..=0x03FF | 0x03C0 | 0x0501 | 0x0CF9 => width == 1,
         0x0600 => width == 1 || width == 2,
-        // QEMU / Bochs ACPI PM1a S5 poweroff (16-bit)
         0x0604 | 0xB004 => width == 2,
-        // ICH / PIIX system reset (8-bit ONLY; width=1 cannot straddle PCI 0x0CFC!)
-        0x0CF9 => width == 1,
         _ => false,
     }
 }
 
-fn compute_dfs_back_edges(
-    entries: impl IntoIterator<Item = u64>,
-    intra_succs: &BTreeMap<u64, Vec<u64>>,
-) -> BTreeSet<(u64, u64)> {
+fn compute_dfs_back_edges(entries: impl IntoIterator<Item = u64>, intra_succs: &BTreeMap<u64, Vec<u64>>) -> BTreeSet<(u64, u64)> {
     let mut back_edges = BTreeSet::new();
     for entry in entries {
-        let mut color: BTreeMap<u64, u8> = BTreeMap::new(); // 0=white, 1=gray, 2=black
+        let mut color: BTreeMap<u64, u8> = BTreeMap::from([(entry, 1)]);
         let mut stack: Vec<(u64, usize)> = vec![(entry, 0)];
-        color.insert(entry, 1);
         while let Some((u, idx)) = stack.pop() {
             let succs = intra_succs.get(&u).map(Vec::as_slice).unwrap_or(&[]);
             if idx < succs.len() {
                 stack.push((u, idx + 1));
                 let v = succs[idx];
                 match color.get(&v).copied().unwrap_or(0) {
-                    1 => {
-                        back_edges.insert((u, v));
-                    }
-                    0 => {
-                        color.insert(v, 1);
-                        stack.push((v, 0));
-                    }
+                    1 => { back_edges.insert((u, v)); }
+                    0 => { color.insert(v, 1); stack.push((v, 0)); }
                     _ => {}
                 }
             } else {
@@ -4407,12 +4183,7 @@ fn audit_runtime_semantics(env: &RuntimeAuditEnv<'_>) -> Result<RuntimeAuditOutc
 
     let push_state = |states: &mut BTreeMap<RuntimeStateKey, RuntimeState>, queue: &mut VecDeque<RuntimeStateKey>, call_stack: Vec<u64>, succ_pc: u64, st: RuntimeState| {
         let key: RuntimeStateKey = (call_stack, succ_pc, st.active_tx, st.cqe_ingress);
-        if let Some(existing) = states.get_mut(&key) {
-            if existing.join_from(&st) { queue.push_back(key); }
-        } else {
-            states.insert(key.clone(), st);
-            queue.push_back(key);
-        }
+        push_worklist(states, queue, key, st, RuntimeState::join_from);
     };
 
     let push_intra_edge = |states: &mut BTreeMap<RuntimeStateKey, RuntimeState>, queue: &mut VecDeque<RuntimeStateKey>, from_pc: u64, call_stack: Vec<u64>, succ_pc: u64, mut st: RuntimeState| -> Result<(), BridgeAuditError> {

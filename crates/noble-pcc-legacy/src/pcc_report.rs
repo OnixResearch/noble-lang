@@ -56,9 +56,13 @@ use crate::pcc_mem::{
     ANCHORED_SOURCE_CLOSURE, PCC_MEM_PROOF_SCHEMA, PCC_MEM_PROOF_SCHEMA_V3,
     PINNED_BOUNDED_MEM_SEMANTICS_BLAKE3,
 };
-pub use noble_pcc::pcc_report::{
-    validate_non_placeholder_digest, MAX_ELF_LOADER_HASH_BYTES, PCC_IMAGE_ID_DOMAIN, PINNED_RESP_INDEX_AVX512_SEMANTICS_BLAKE3, REQUIRED_NANODA_STACK_BYTES,
-};
+pub use noble_pcc::pcc_report::validate_non_placeholder_digest;
+
+pub const REQUIRED_NANODA_STACK_BYTES: u64 = 8_388_608;
+pub const MAX_ELF_LOADER_HASH_BYTES: u64 = 64 * 1024 * 1024;
+pub const PCC_IMAGE_ID_DOMAIN: &str = "noble-pcc-image-id/v1";
+pub const PINNED_RESP_INDEX_AVX512_SEMANTICS_BLAKE3: &str =
+    "76e267415a66f5d6c25e28ec257d7cd54243d7e3fdac1bd1c6f829d64da9ec88";
 
 // Extracted from noble_pcc::pcc_report (Wave 5 Phase 4 TCB slimming)
 const ELFCLASS64: u8 = 2;
@@ -487,10 +491,11 @@ pub fn parse_elf64_loader_view(bytes: &[u8]) -> Result<LoaderViewElf, PccElfErro
 
 
 
-use noble_pcc::pcc_store_world::{render_store_world_pcc_lean_module, CodeBodySubrange, StoreWorldExtractionMode, StoreWorldProgram, VerifiedStoreWorldCalleeInfo, VerifyStoreWorldPccReceipt, PCC_STORE_WORLD_RECEIPT_SCHEMA, PCC_STORE_WORLD_STMT_DOMAIN, PINNED_STORE_WORLD_SEMANTICS_BLAKE3};
-use crate::pcc_store_world_cli::{collect_verified_store_world_builtin_call_sites, collect_verified_store_world_ssa_call_sites, validate_builtin_store_world_entry};
+use noble_pcc::pcc_store_world::{render_store_world_pcc_lean_module, CodeBodySubrange, StoreWorldExtractionMode, StoreWorldProgram, VerifiedStoreWorldCalleeInfo, PCC_STORE_WORLD_RECEIPT_SCHEMA, PCC_STORE_WORLD_STMT_DOMAIN, PINNED_STORE_WORLD_SEMANTICS_BLAKE3};
+use crate::pcc_store_world_cli::{collect_verified_store_world_builtin_call_sites, collect_verified_store_world_ssa_call_sites, validate_builtin_store_world_entry, VerifyStoreWorldPccReceipt};
 pub use crate::pcc_store_world_cli::{PinnedBuiltinStoreWorldEntry, PinnedBuiltinStoreWorldManifestFile, PCC_BUILTIN_SW_MANIFEST_SCHEMA};
-use noble_pcc::refinement_store::{ProofScope, DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN};
+use noble_pcc::refinement_store::ProofScope;
+use crate::refinement_store::DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN;
 use noble_pcc::release::check::{decode_hex_32, Subject};
 use noble_pcc::release::custody::{
     ApprovedSourceClosure, LEGACY_DUAL_KERNEL_TRUST_MODEL, RELEASE_TRUST_MODEL,
@@ -5087,7 +5092,7 @@ macro_rules! impl_as_ind_recheck {
 
 impl_as_ind_recheck!(
     crate::pcc_linked::LinkedNanodaReport,
-    noble_pcc::pcc_store_world::StoreWorldIndependentKernelReport,
+    crate::pcc_store_world_cli::StoreWorldIndependentKernelReport,
     crate::pcc_mem::IndependentKernelRecheckReport,
     crate::pcc_leaf::LeafIndependentKernelReport,
 );
@@ -7907,7 +7912,7 @@ mod tests {
                 base_olean_pins: std::collections::BTreeMap::new(),
             authenticated_base_olean_pins: None,
                 independent_kernel_recheck: Some(
-                    noble_pcc::pcc_store_world::StoreWorldIndependentKernelReport {
+                    crate::pcc_store_world_cli::StoreWorldIndependentKernelReport {
                         nanoda_passed: true,
                         nanoda_ms: 120,
                         nanoda_declarations_checked: 4100,
@@ -8475,7 +8480,7 @@ mod tests {
             base_olean_pins: std::collections::BTreeMap::new(),
             authenticated_base_olean_pins: None,
             independent_kernel_recheck: Some(
-                noble_pcc::pcc_store_world::StoreWorldIndependentKernelReport {
+                crate::pcc_store_world_cli::StoreWorldIndependentKernelReport {
                     nanoda_passed: true,
                     nanoda_ms: 120,
                     nanoda_declarations_checked: 4100,
@@ -8621,7 +8626,7 @@ mod tests {
             base_olean_pins: std::collections::BTreeMap::new(),
             authenticated_base_olean_pins: None,
             independent_kernel_recheck: Some(
-                noble_pcc::pcc_store_world::StoreWorldIndependentKernelReport {
+                crate::pcc_store_world_cli::StoreWorldIndependentKernelReport {
                     nanoda_passed: true,
                     nanoda_ms: 120,
                     nanoda_declarations_checked: 4100,
@@ -8928,7 +8933,7 @@ mod tests {
             schema: PCC_MEM_PROOF_SCHEMA_V3.to_string(),
             proof_mode: crate::pcc_mem::ProofMode::RespIndexAvx512,
             proof_scope: noble_pcc::refinement_store::ProofScope::Unbounded {
-                max_admissible_len: noble_pcc::refinement_store::DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN,
+                max_admissible_len: crate::refinement_store::DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN,
             },
             max_admissible_len_str: None,
             error_code: None,
@@ -9623,7 +9628,7 @@ mod tests {
         let unbounded_legacy_fuel = mk_receipt(
             ProofMode::RespIndexAvx512,
             ProofScope::Unbounded {
-                max_admissible_len: noble_pcc::refinement_store::DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN,
+                max_admissible_len: crate::refinement_store::DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN,
             },
             2048,
             PINNED_RESP_INDEX_AVX512_SEMANTICS_BLAKE3,
@@ -9649,7 +9654,7 @@ mod tests {
         assert_eq!(
             rec_unbounded.proof_scope,
             Some(ProofScope::Unbounded {
-                max_admissible_len: noble_pcc::refinement_store::DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN,
+                max_admissible_len: crate::refinement_store::DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN,
             })
         );
 
@@ -9657,7 +9662,7 @@ mod tests {
         let bounded_mode_unbounded_scope = mk_receipt(
             ProofMode::Bounded,
             ProofScope::Unbounded {
-                max_admissible_len: noble_pcc::refinement_store::DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN,
+                max_admissible_len: crate::refinement_store::DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN,
             },
             2048,
             PINNED_BOUNDED_MEM_SEMANTICS_BLAKE3,
@@ -9784,7 +9789,7 @@ mod tests {
         let cross_mode = mk_receipt(
             ProofMode::Unbounded,
             ProofScope::Unbounded {
-                max_admissible_len: noble_pcc::refinement_store::DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN,
+                max_admissible_len: crate::refinement_store::DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN,
             },
             0,
             PINNED_BOUNDED_MEM_SEMANTICS_BLAKE3,
@@ -14357,7 +14362,7 @@ fn kv_batch_outer(buf.u8 %state, %delta: i64) -> i64 {{
                 base_olean_pins: std::collections::BTreeMap::new(),
                 authenticated_base_olean_pins: None,
                 independent_kernel_recheck: Some(
-                    noble_pcc::pcc_store_world::StoreWorldIndependentKernelReport {
+                    crate::pcc_store_world_cli::StoreWorldIndependentKernelReport {
                         nanoda_passed: true,
                         nanoda_ms: 120,
                         nanoda_declarations_checked: 4100,
@@ -16853,7 +16858,7 @@ fn kv_batch_outer(buf.u8 %state, %delta: i64) -> i64 {{
             base_olean_pins: std::collections::BTreeMap::new(),
             authenticated_base_olean_pins: None,
             independent_kernel_recheck: exp.map(|e| {
-                noble_pcc::pcc_store_world::StoreWorldIndependentKernelReport {
+                crate::pcc_store_world_cli::StoreWorldIndependentKernelReport {
                     nanoda_passed: true,
                     nanoda_ms: 120,
                     nanoda_declarations_checked: 4100,
@@ -19469,7 +19474,7 @@ fn r37_rep_nested(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
             base_olean_pins: std::collections::BTreeMap::new(),
             authenticated_base_olean_pins: None,
             independent_kernel_recheck: Some(
-                noble_pcc::pcc_store_world::StoreWorldIndependentKernelReport {
+                crate::pcc_store_world_cli::StoreWorldIndependentKernelReport {
                     nanoda_passed: true,
                     nanoda_ms: 120,
                     nanoda_declarations_checked: 4100,
@@ -19528,10 +19533,11 @@ fn r37_rep_nested(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
         use noble_pcc::linkset::{
             compute_linkset_blake3, compute_receipt_envelope_blake3, AdmitPolicy, LinkNode,
             LinksetManifest, NodeReceiptBinding, OomSuccessRegion, TargetFabric, VerifyTier,
-            LINKSET_SCHEMA, PCC_CHECKER_ID_LEAN435_V1, PCC_RECEIPT_BUNDLE_SCHEMA,
+            LINKSET_SCHEMA, PCC_CHECKER_ID_LEAN435_V1,
         };
         use crate::linkset_offline::{
             compute_pcc_receipt_blake3, PccReceiptBundle, TrustedNodeCommitment,
+            PCC_RECEIPT_BUNDLE_SCHEMA,
         };
         use noble_pcc::pcc_elf::{LeanTrustOptions, DEFAULT_LEAN_BIN};
         use crate::pcc_leaf::{run_verify_leaf_pcc, LeafElfTarget, VerifyLeafPccArgs};

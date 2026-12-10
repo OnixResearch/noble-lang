@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use noble_pcc::pcc_elf::{
     bytes_to_hex, hash_pcc_ssa_source, hash_pcc_text_bytes, validate_carrier_fn_name, PccElfError,
 };
-use noble_pcc::pcc_mem::{
+use noble_ssa::pcc_ssa::{
     parse_pcc_mem_ssa_function, PccMemBinOp, PccMemFunction, PccMemOperand, PccMemParamKind,
     PccMemStmt,
 };
