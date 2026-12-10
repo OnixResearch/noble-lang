@@ -42,9 +42,13 @@ resolve_bin() {
 
 BUN_BIN="$(resolve_bin bun "${NOBLE_BUN_BIN:-}" \
   /nix/store/ffgyf7g2n4gbhi1zgbcphssivfah1c4s-bun-1.3.10/bin/bun)"
-CLANG_BIN="$(resolve_bin clang "${NOBLE_CLANG_BIN:-}" \
-  /nix/store/2msw5nclhpsm80z65dqmjiv8kkras989-clang-wrapper-21.1.8/bin/clang \
-  /run/current-system/sw/bin/clang)"
+if [[ -n "${NOBLE_CLANG_BIN:-}" && -x "${NOBLE_CLANG_BIN}" ]]; then
+  CLANG_BIN="${NOBLE_CLANG_BIN}"
+elif [[ -x /nix/store/2msw5nclhpsm80z65dqmjiv8kkras989-clang-wrapper-21.1.8/bin/clang ]]; then
+  CLANG_BIN="/nix/store/2msw5nclhpsm80z65dqmjiv8kkras989-clang-wrapper-21.1.8/bin/clang"
+else
+  CLANG_BIN="$(resolve_bin cc "" /run/current-system/sw/bin/clang)"
+fi
 
 PIN_CPU="${NOBLE_RSI_PIN_CPU:-2}"
 BENCH_SAMPLES="${NOBLE_AUTORESEARCH_SAMPLES:-61}"

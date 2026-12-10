@@ -1,0 +1,40 @@
+= Wave 17 Exponential Self-Improvement Swarm, AVX2 SIMD NTTs, and Vermilion Wave 4 Receipts
+:scope: noble
+:revdate: 2026-12-10
+:status: verified
+
+== 1. Executive Summary
+
+Wave 17 landed all 5 exponential self-improvement tracks (adapting `brittonr/terrane`'s FCIS `autoresearch` + `proof-review` + `check-ensures` discipline) alongside Wave 16's two flagship finish-line deliverables (`perf-ntt-avx2-simd` and `vermilion-pt-w4`):
+
+1. **Parallel Triple-Kernel Replay + Verified Base `.olean` Stage (`d022886b`):**
+   - `replay_option_b_export_triple_kernel` now executes `nanoda_bin` (8 MiB), `con-ron --verified --jobs=1`, and `leanchecker-paranoid --fresh --from-export` concurrently via `std::thread::scope` over the `0o400` sealed export.
+   - `VerifiedBaseOleanStage` (`crates/noble-pcc/src/release/base_olean_stage.rs`, `348` prod LOC, `#![forbid(unsafe_code)]`, `0` Deserialize, `0` Octet errors) + `.#nobleBaseOleans` in `flake.nix` cut live `option_b_linked_callee_proof` latency **`346.5s -> 59.85s` (`5.79x` faster overall, `32.5x` faster base staging `294.7s -> 9.07s`)** with bit-for-bit identical `receipt_blake3`.
+2. **Minimal-Definition 26x–40x TCB Split (`92e127dc`):**
+   - Extracted **`crates/noble-ssa-ast/`** (`1,918` prod LOC, single dep `blake3 = 1.8.8`, `0` Octet errors, `46/46` real `kernels/{crypto,os}/*.nssa` bit-for-bit `ssa_blake3` parity — **`10.07x / 15.05x`** smaller than `crates/noble-ssa`).
+   - Extracted **`verification/gpu-lower/proofs/NobleBaseDefs.lean`** (`639` LOC, `0` local imports, `0` tactics, `0` helper lemmas; triple-kernel verified: `nanoda_bin` 8 MiB `1,385` decls, `con-ron` `1,151`, `leanchecker-paranoid --fresh` — **`75.40x / 115.07x`** smaller than the full Lean base closure).
+   - Combined minimal tier: **`2,557` LOC** (`26.40x / 40.05x` reduction; `39,089` projected total receipt-dependency LOC, `-71.87%` vs `138,937`).
+3. **DreamCoder Proof Combinators + Sub-Second Proof Oracle (`d495d093`):**
+   - Extended **`verification/gpu-lower/proofs/NobleOptionBTactics.lean`** with 46 distilled combinators (`52/52` theorems triple-kernel proved: `nanoda_bin` 8 MiB `4,022` decls, `con-ron` `3,636`, `leanchecker-paranoid --fresh`).
+   - Ported Terrane's FCIS Nickel policy (`proof-review/{contracts.ncl,policy.ncl}`, `nickel export` 1.18.0 PASS) and built `tools/noble-proof-oracle/` (`scan`, sub-second `~144–169 ms` live Lean 4.35 `diagnose`, `distill`, bounded `review-loop`; `19/19` tests, `104` assertions PASS; `51/51` Verus pub fns in `noble-pcc-core` clean of missing/vacuous `ensures`).
+4. **Terrane Autoresearch Harness + 4-Stage Lattice RSI Factory DAG (`331ce39a`):**
+   - Added `autoresearch.{md,sh,checks.sh}` and 10-node typed Lattice Nickel DAG `workflows/noble-rsi-factory.ncl` (`tools/noble-rsi-factory/`).
+   - **LIVE Autonomous Promotion via `lattice run --allow-local-effects`:** promoted Wave 16 `noble_poly1305_fast` (`454 B`, `72 B` stack) over Wave 15 `noble_poly1305_mac` (`3,198 B`, `256 B` stack) after `3,619` Zen 5 `PROT_NONE` calls (`26.52 ms`), frozen v2 dossier + `M1` subsumption + `verify-npkg`, Zen 5 Pareto bench (`11.83x` speedup under load), atomic slot install, chained `ledger.jsonl`, and `noble-pack sql-export` SQLite projection. All 3 anti-cheat negative controls killed fail-closed (1-bit bug killed in `0.023 ms`, `64 B` alignment killed `E_SUBSUMPTION_STRONGER_PRECONDITION`, slower candidate killed `E_RSI_NO_SPEEDUP`).
+5. **AVX2 SIMD ML-KEM-1024 & ML-DSA-87 NTTs + Default `libnoble_crypto.npkg` Upgrade (`cb20469a`, `15a4e864`, `f9f166c1`):**
+   - Pure Lean 4.35 triple-kernel-proved `NobleNttAvx2SimdByteProof.lean` (`nanoda_bin` 8 MiB `4,092` decls, `con-ron` `3,691`, `leanchecker-paranoid --fresh`, `10,902` live Zen 5 `PROT_NONE` calls `0` mismatches): `mlkem1024NttAvx2Chunks` (`1,846 B`, `8 B` stack) and `mlDsa87NttAvx2Chunks` (`2,021 B`, `8 B` stack).
+   - Wired radix-$2^{64}$ Poly1305 + AVX2 ML-KEM-1024 + ML-DSA-87 NTTs into default `libnoble_crypto.npkg`: total verified `.text` shrunk **`13,864 B -> 8,502 B`** (`-38.7%` vs Wave 15, `-79.9%` vs Wave 14), max static stack **`256 B -> 80 B`** (`-96.7%` vs Wave 14), `6/6` live `verify-and-smoke.mjs` PASS (`verify-npkg --require-replayed`, zero-copy `mmap`, `11,449` `PROT_NONE` calls, Iroh QUIC hot-swap).
+   - **Live Pinned CPU 2 AMD Zen 5 Interleaved Benchmarks (`zen5_crypto_so_bench.c`, `72/72` equiv checks = `0` mismatches):**
+     - `noble_poly1305_mac` (1,024 B): **`224.09 ns`** (`4,358 MiB/s`) — **`7.77x` faster** than Wave 15, **`2.94x` faster than `clang 21.1.8 -O3 -march=native`** (`657.80 ns`).
+     - `noble_mlkem1024_ntt` (`op=11` cached): **`92.09 ns`** (`5,302 MiB/s`) — **`26.34x` faster** than Wave 15, **`8.29x` faster than `clang -O3 -march=native`** (`763.51 ns`); self-contained `op=1` **`732.06 ns`** (`1.07x` faster than clang).
+     - `noble_mldsa87_ntt` (`op=11` cached): **`237.04 ns`** (`4,120 MiB/s`) — **`18.04x` faster** than Wave 15, **`3.70x` faster than `clang -O3 -march=native`** (`876.71 ns`).
+6. **Upstream `brittonr/vermilion` Wave 4 (`e73578c`, Zero-Z3 `pvh_pt_audit` Breakthrough):**
+   - `pvh_pt_audit` (`--smt-budget 0`) jumped **`826/1,252` (`4` timeouts) -> `1,077/1,252` (`86.02%`, `+251` VCs, `0/54` timeouts)**, `25/25` `#vrml_audit` (`--twin-check`) PASS; 3-core **`680/680` (`100%`)** `0` regressions; 8-module suite **`1,413/1,486` (`95.09%`)**; differential parity **`24/24` (`c303..c326`)** PASS; `nix build .#vermilion` `0` warnings.
+
+== 2. Integrated Gate Summary
+
+* `./scripts/check-tcb-hygiene.sh`: **10/10 PASS** (`prod_loc=17659 <= 17659`, `AGENTS.md <= 22000`, `0` stray `.olean`s).
+* `bun scripts/check-tcb-rule-ledger.mjs`: **30/30 rules**, `22` bedrock files, `tcb_lock_verified: true`.
+* `cargo-octet check`: **`Errors: 0`** across all TCB crates + `crates/noble-ssa-ast`.
+* `./autoresearch.sh` + `./autoresearch.checks.sh`: **5/5 PASS**.
+
+Upstream Friction: brittonr/vermilion (vermilion_direct): ref_mut_array_unsizing_coercion lowers unlinked post-state variables on ~12 audit_* call_requires VCs -> deferred to follow-up lowering wave (Wave 4 Lean solver landed at e73578c)
