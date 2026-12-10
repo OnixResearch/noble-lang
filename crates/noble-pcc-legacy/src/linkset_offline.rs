@@ -15,7 +15,7 @@ use noble_ssa::nssa_call_ir::{
 use noble_ssa::nssa_store_world_ir::validate_code_body_subranges;
 use noble_ssa::pcc_ssa::hash_pcc_text_bytes;
 
-use noble_pcc::linkset::*;
+use crate::linkset::*;
 
 pub const PCC_RECEIPT_BUNDLE_SCHEMA: &str = "noble-pcc-receipt-bundle/v1";
 pub const PCC_RECEIPT_CANON_DOMAIN: &str = "noble-pcc-receipt/v1";
@@ -41,7 +41,7 @@ use crate::pcc_report::{
 use noble_pcc::pcc_store_world::{StoreWorldProgram, PCC_STORE_WORLD_RECEIPT_SCHEMA, PINNED_STORE_WORLD_SEMANTICS_BLAKE3};
 use crate::pcc_store_world_cli::VerifyStoreWorldPccReceipt;
 use crate::pcc_store_world_cli::{run_verify_store_world_pcc, VerifyStoreWorldPccArgs};
-use noble_pcc::refinement_store::ProofScope;
+use crate::refinement_store::ProofScope;
 use noble_pcc::release::check::{decode_hex_32, Subject};
 use noble_pcc::release::custody::{ApprovedSourceClosure, RELEASE_TRUST_MODEL};
 
@@ -2469,7 +2469,7 @@ pub fn execute_admit_linkset_bundles(
     if raw_bundles.is_empty() {
         // Structural/policy-only check: NEVER returns `admitted: true` or
         // `certificate_bundles_verified: true`.
-        return noble_pcc::linkset::authorize_now(manifest, policy);
+        return crate::linkset::authorize_now(manifest, policy);
     }
 
     let Some(commitments) = trusted_commitments else {

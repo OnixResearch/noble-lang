@@ -1,20 +1,16 @@
 #![forbid(unsafe_code)]
 
-use noble_pcc::cli::{cli_arg_val_checked, cli_arg_vals, try_dispatch_pcc_cli};
-use noble_pcc::linkset::{authorize_now, check_locked, AdmitPolicy, LinksetManifest};
+use noble_pcc::cli::try_dispatch_pcc_cli;
 
 fn print_usage() {
     eprintln!(
         "noble-pcc 0.1.0 — Trusted Noble SSA Proof-Carrying Code Consumer\n\n\
          Subcommands:\n\
-           check-linkset           Verify locked linkset manifest C1–C4, C6–C7 + noble-linkset/v1 BLAKE3 integrity\n\
-           admit-linkset           Verify locked linkset + C5 runtime policy admission (--policy <POLICY.json>) without mutating linkset_blake3\n\
            verify-static-pvh-entry Verify a strictly file-backed, W^X-compliant StaticPvh ELF64 RX range via LoaderImage<StaticPvh>\n\
-           verify-release-profile  Verify a compiled-in R5 static PVH release profile via Verus static PVH boot/PT audit, bridge/graph/ratchet gates & optional `--require-live-replay`\n\
            verify-lms-envelope     Verify a CNSA 2.0 NIST SP 800-208 LMS (`LMS_SHAKE_M32_H5`) signed envelope\n\
            boundary-audit          Re-validate a ReleaseReceipt offline and emit an honest Proven/Assumed/Residual-TCB boundary audit report\n\
            check-claim-registry    Evaluate closed ClaimRegistry release-kernel gates & emit deterministic AsciiDoc vault claim table\n\
-           (Legacy pre-Option-B CLI subcommands live in `noble-pcc-legacy`.)"
+           (Legacy pre-Option-B CLI subcommands — including check-linkset, admit-linkset, and verify-release-profile — live in `noble-pcc-legacy`.)"
     );
 }
 
@@ -29,60 +25,14 @@ fn exit_json_err(status: &str, bool_key: &str, code: impl AsRef<str>, msg: &str,
     std::process::exit(exit_code);
 }
 
-fn read_json_or_exit<T: serde::de::DeserializeOwned>(path: &str, label: &str, bool_key: &str, parse_code: &str) -> T {
-    let raw = std::fs::read_to_string(path).unwrap_or_else(|e| {
-        exit_json_err("error", bool_key, "E_IO", &format!("failed reading {label} `{path}`: {e}"), 2)
-    });
-    serde_json::from_str(&raw).unwrap_or_else(|e| {
-        exit_json_err("rejected", bool_key, parse_code, &format!("invalid {label} JSON: {e}"), 1)
-    })
-}
-
-fn checked_arg_or_exit(rest: &[String], flag: &str, bool_key: &str) -> Option<String> {
-    cli_arg_val_checked(rest, flag).unwrap_or_else(|e| exit_json_err("error", bool_key, e.code, &e.message, 2))
-}
-
-fn dispatch_check_linkset(rest: &[String]) {
-    let Some(path) = rest.first().filter(|s| !s.trim().is_empty() && !s.starts_with("--")) else {
-        exit_json_err("error", "verified", "E_USAGE", "check-linkset requires <MANIFEST.json>", 2);
-    };
-    let manifest: LinksetManifest = read_json_or_exit(path, "linkset manifest", "verified", "E_LINKSET_PARSE");
-    match check_locked(&manifest) {
-        Ok(receipt) => println!("{}", serde_json::to_string_pretty(&receipt).unwrap_or_default()),
-        Err(err) => exit_json_err("rejected", "verified", err.code, &err.message, 1),
-    }
-}
-
-fn dispatch_admit_linkset(rest: &[String]) {
-    let Some(manifest_path) = rest.first().filter(|s| !s.trim().is_empty() && !s.starts_with("--")) else {
-        exit_json_err("error", "admitted", "E_USAGE", "admit-linkset requires <MANIFEST.json> --policy <POLICY.json>", 2);
-    };
-    let flags = &rest[1..];
-    let Some(policy_path) = checked_arg_or_exit(flags, "--policy", "admitted") else {
-        exit_json_err("error", "admitted", "E_USAGE", "admit-linkset requires --policy <POLICY.json>", 2);
-    };
-    let bundles = cli_arg_vals(flags, "--receipt-bundle")
-        .unwrap_or_else(|msg| exit_json_err("error", "admitted", "E_USAGE", &msg, 2));
-    if !bundles.is_empty() || checked_arg_or_exit(flags, "--trusted-commitments", "admitted").is_some() {
-        exit_json_err("error", "admitted", "E_USAGE", "legacy offline --receipt-bundle/--trusted-commitments linkset admission lives in `noble-pcc-legacy admit-linkset`", 2);
-    }
-    let manifest: LinksetManifest = read_json_or_exit(manifest_path, "linkset manifest", "admitted", "E_LINKSET_PARSE");
-    let policy: AdmitPolicy = read_json_or_exit(&policy_path, "policy", "admitted", "E_POLICY_PARSE");
-    match authorize_now(&manifest, &policy) {
-        Ok(receipt) => println!("{}", serde_json::to_string_pretty(&receipt).unwrap_or_default()),
-        Err(err) => exit_json_err("rejected", "admitted", err.code, &err.message, 1),
-    }
-}
-
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() == 2 && args[1] == "--version" { println!("noble-pcc 0.1.0"); return; }
     if args.len() == 2 && matches!(args[1].as_str(), "--help" | "-h") { print_usage(); return; }
     if let Some(sub) = args.get(1).map(String::as_str) {
         match sub {
-            "check-linkset" => { dispatch_check_linkset(&args[2..]); return; }
-            "admit-linkset" => { dispatch_admit_linkset(&args[2..]); return; }
-            "list-contracts" | "verify-linked-pcc" | "verify-store-world-pcc" | "verify-store-world-regalloc-pcc" => {
+            "check-linkset" | "admit-linkset" | "list-contracts" | "verify-linked-pcc"
+            | "verify-store-world-pcc" | "verify-store-world-regalloc-pcc" => {
                 exit_json_err("error", "verified", "E_USAGE", &format!("legacy `{sub}` lives in `noble-pcc-legacy {sub}`"), 2);
             }
             _ => {}

@@ -6814,7 +6814,7 @@ mod tests {
         emit_avx512_nibble_lut_text, package_pic_text_as_elf64_so, synthesize_avx512_nibble_lut,
     };
     use noble_pcc_legacy::pcc_mem::{embed_mem_pcc_note_in_elf, UnboundedLoopSpec};
-    use noble_pcc::refinement_store::ProofScope;
+    use noble_pcc_legacy::refinement_store::ProofScope;
 
     fn make_minimal_pvh_elf(p_flags_exec: u32, include_pvh_note: bool, note_type: u32) -> Vec<u8> {
         let mut buf = vec![0u8; 8192];

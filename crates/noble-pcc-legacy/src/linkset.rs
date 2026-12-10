@@ -23,24 +23,22 @@ use noble_ssa::os_roles::{ExactImportCatalog, SwImportEntry, SwImportId};
 use noble_ssa::pcc_ssa::hash_pcc_text_bytes;
 
 use crate::bridge_audit::decode_direct_call_rel32_sites;
-use crate::loader_image::{LoaderImage, RxRange, StaticPvh};
-use crate::pcc_linked::VerifiedCallSiteInfo;
-use crate::pcc_report::validate_non_placeholder_digest;
 use crate::refinement_store::ProofScope;
-#[cfg(test)]
-use crate::release::check::decode_hex_32;
-use crate::release::check::{
+use noble_pcc::loader_image::{LoaderImage, RxRange, StaticPvh};
+use noble_pcc::pcc_linked::VerifiedCallSiteInfo;
+use noble_pcc::pcc_report::validate_non_placeholder_digest;
+use noble_pcc::release::check::{
     ReleaseEvidence, Subject, COMPOSED_NVME_AUTH_E2E_THEOREM,
     COMPOSED_NVME_AUTH_PARAMETRIC_THEOREM, COMPOSED_NVME_PARAMETRIC_CHILD3_MAX_STACK_BYTES,
     COMPOSED_NVME_PARAMETRIC_CHILD3_OFFSET, COMPOSED_NVME_PARAMETRIC_PINNED_CHILDREN_MAX_STACK_BYTES,
     COMPOSED_NVME_PARAMETRIC_ROOT_CALLER_OVERHEAD_STACK_BYTES,
     COMPOSED_NVME_PARAMETRIC_ROOT_MAX_STACK_BYTES,
 };
-use crate::release::custody::{
+use noble_pcc::release::custody::{
     ApprovedSourceClosure, RELEASE_NANODA_STACK_BYTES, RELEASE_PERMITTED_AXIOMS,
     RELEASE_TRUST_MODEL,
 };
-use crate::release::receipt::{
+use noble_pcc::release::receipt::{
     ReleasePolicy, ReleaseReceipt, UntrustedReceipt, RELEASE_RECEIPT_SCHEMA,
 };
 
@@ -317,6 +315,15 @@ pub struct NodeReceiptAttestation {
     #[serde(skip)] _sealed: (),
 }
 
+struct ValidatedLiveEvidenceView<'a> {
+    subject: &'a Subject,
+    artifact_blake3: [u8; 32],
+    certified_max_stack_bytes: Option<u64>,
+    revalidated_closure_hex: &'a str,
+    receipt_schema: &'a str,
+    receipt_blake3: &'a str,
+}
+
 impl NodeReceiptAttestation {
     pub fn impl_id(&self) -> &str { &self.core.impl_id }
     pub fn derived_impl_id(&self) -> &str { &self.core.derived_impl_id }
@@ -358,16 +365,6 @@ impl NodeReceiptAttestation {
             proved_stack_bound, embedded_callees, call_sites,
         } = input;
 
-        ensure_ls!(!impl_id.trim().is_empty(), E_LINKSET_BINDING_MISMATCH, "from_live_release_evidence requires non-empty impl_id");
-        ensure_ls!(!artifact_bytes.is_empty(), E_LINKSET_INVALID_EMBEDDED_GEOMETRY, "live release node `{impl_id}` has empty artifact_bytes");
-        let Some(ev_stack_bound) = evidence.certified_max_stack_bytes() else {
-            bail_ls!(E_LINKSET_BINDING_MISMATCH, "live release node `{impl_id}` ReleaseEvidence lacks structurally certified_max_stack_bytes");
-        };
-        ensure_ls!(ev_stack_bound != 0 && ev_stack_bound % 8 == 0, E_LINKSET_BINDING_MISMATCH, "live release node `{impl_id}` ReleaseEvidence has invalid certified_max_stack_bytes {ev_stack_bound}");
-        ensure_ls!(proved_stack_bound == ev_stack_bound, E_LINKSET_BINDING_MISMATCH, "live release node `{impl_id}` caller proved_stack_bound {proved_stack_bound} != ReleaseEvidence.certified_max_stack_bytes {ev_stack_bound}");
-
-        let raw_art_hash = *blake3::hash(artifact_bytes).as_bytes();
-        ensure_ls!(raw_art_hash == *evidence.artifact_blake3(), E_LINKSET_RECEIPT_MISMATCH, "live release node `{impl_id}` artifact_bytes BLAKE3 disagrees with ReleaseEvidence.artifact_blake3");
         ensure_ls!(
             evidence.trust_model() == RELEASE_TRUST_MODEL
                 && evidence.nanoda_stack_size_bytes() == RELEASE_NANODA_STACK_BYTES
@@ -395,7 +392,44 @@ impl NodeReceiptAttestation {
             "live v2 ReleaseReceipt for `{impl_id}` disagreed with ReleaseEvidence after revalidation"
         );
 
-        let (receipt_kind, subject_label, fn_name, ssa_b3, elf_b3, stmt_b3, expected_closure) = match evidence.subject() {
+        let view = ValidatedLiveEvidenceView {
+            subject: evidence.subject(),
+            artifact_blake3: *evidence.artifact_blake3(),
+            certified_max_stack_bytes: evidence.certified_max_stack_bytes(),
+            revalidated_closure_hex: reval.source_closure_blake3(),
+            receipt_schema: receipt.schema(),
+            receipt_blake3: receipt.receipt_blake3(),
+        };
+        Self::from_live_evidence_view(
+            impl_id, &view, artifact_bytes, caller_len, proved_stack_bound, embedded_callees, call_sites,
+        )
+    }
+
+    fn from_live_evidence_view(
+        impl_id: &str,
+        view: &ValidatedLiveEvidenceView<'_>,
+        artifact_bytes: &[u8],
+        caller_len: usize,
+        proved_stack_bound: u64,
+        embedded_callees: Vec<VerifiedEmbeddedCallee>,
+        call_sites: Vec<VerifiedCallSiteInfo>,
+    ) -> Result<Self, LinksetError> {
+        let ValidatedLiveEvidenceView {
+            subject, artifact_blake3, certified_max_stack_bytes,
+            revalidated_closure_hex, receipt_schema, receipt_blake3,
+        } = *view;
+        ensure_ls!(!impl_id.trim().is_empty(), E_LINKSET_BINDING_MISMATCH, "from_live_release_evidence requires non-empty impl_id");
+        ensure_ls!(!artifact_bytes.is_empty(), E_LINKSET_INVALID_EMBEDDED_GEOMETRY, "live release node `{impl_id}` has empty artifact_bytes");
+        let Some(ev_stack_bound) = certified_max_stack_bytes else {
+            bail_ls!(E_LINKSET_BINDING_MISMATCH, "live release node `{impl_id}` ReleaseEvidence lacks structurally certified_max_stack_bytes");
+        };
+        ensure_ls!(ev_stack_bound != 0 && ev_stack_bound % 8 == 0, E_LINKSET_BINDING_MISMATCH, "live release node `{impl_id}` ReleaseEvidence has invalid certified_max_stack_bytes {ev_stack_bound}");
+        ensure_ls!(proved_stack_bound == ev_stack_bound, E_LINKSET_BINDING_MISMATCH, "live release node `{impl_id}` caller proved_stack_bound {proved_stack_bound} != ReleaseEvidence.certified_max_stack_bytes {ev_stack_bound}");
+
+        let raw_art_hash = *blake3::hash(artifact_bytes).as_bytes();
+        ensure_ls!(raw_art_hash == artifact_blake3, E_LINKSET_RECEIPT_MISMATCH, "live release node `{impl_id}` artifact_bytes BLAKE3 disagrees with ReleaseEvidence.artifact_blake3");
+
+        let (receipt_kind, subject_label, fn_name, ssa_b3, elf_b3, stmt_b3, expected_closure) = match subject {
             Subject::StoreWorld { fn_name, ssa_blake3, elf_text_blake3, stmt_blake3 } => (
                 "ReleaseEvidence::StoreWorld", "StoreWorld", fn_name.as_str(), ssa_blake3, elf_text_blake3, stmt_blake3,
                 ApprovedSourceClosure::StoreWorld.pinned_source_closure_blake3(),
@@ -453,11 +487,11 @@ impl NodeReceiptAttestation {
             | Subject::TransitionSpec { spec_name: _, spec_blake3: _, stmt_blake3: _ }
             | Subject::OptionBVerifiedExport { spec_id: _, contract_id: _, abi_id: _, candidate_ssa_blake3: _, artifact_blake3: _, theorem_name: _, target_theorem_ast_blake3: _ }
             | Subject::StoreWorldSuperopt { fn_name: _, kernel: _, elf_text_blake3: _, stmt_blake3: _ } => {
-                bail_ls!(E_LINKSET_UNVERIFIED_RECEIPT, "from_live_release_evidence does not support subject kind `{}` for node `{impl_id}`", evidence.subject().kind_tag());
+                bail_ls!(E_LINKSET_UNVERIFIED_RECEIPT, "from_live_release_evidence does not support subject kind `{}` for node `{impl_id}`", subject.kind_tag());
             }
         };
         ensure_ls!(elf_b3 == &raw_art_hash, E_LINKSET_RECEIPT_MISMATCH, "live {subject_label} node `{impl_id}` Subject.elf_text_blake3 disagrees with artifact_bytes");
-        ensure_ls!(reval.source_closure_blake3() == expected_closure, E_LINKSET_UNVERIFIED_RECEIPT, "live {subject_label} node `{impl_id}` source_closure_blake3 `{}` != pinned `{expected_closure}`", reval.source_closure_blake3());
+        ensure_ls!(revalidated_closure_hex == expected_closure, E_LINKSET_UNVERIFIED_RECEIPT, "live {subject_label} node `{impl_id}` source_closure_blake3 `{revalidated_closure_hex}` != pinned `{expected_closure}`");
         let (ssa_hex, stmt_hex, semantics_hex) = (hex32(ssa_b3), hex32(stmt_b3), expected_closure.to_string());
 
         validate_embedded_callee_geometry(receipt_kind, fn_name, caller_len, artifact_bytes, &embedded_callees)?;
@@ -479,7 +513,7 @@ impl NodeReceiptAttestation {
             max_stack_bytes: ev_stack_bound, clobbers: derived.clobbers.clone(), step_grade: None,
         };
         let receipt_envelope_blake3 = compute_receipt_envelope_blake3(
-            &binding, &code_blake3, receipt.schema(), receipt.receipt_blake3(),
+            &binding, &code_blake3, receipt_schema, receipt_blake3,
             PCC_CHECKER_ID_LEAN435_V1, VerifyTier::T1NativeBytes,
         )?;
         let core = VerifiedReceiptCore {
@@ -490,7 +524,7 @@ impl NodeReceiptAttestation {
             canonical_callee_ssa_blake3: None, behavioral_contract_blake3: None,
             stmt_blake3: stmt_hex, semantics_blake3: semantics_hex,
             impl_cert_blake3: derived.impl_cert_blake3.clone(), receipt_envelope_blake3,
-            receipt_schema: receipt.schema().to_string(), receipt_blake3: receipt.receipt_blake3().to_string(),
+            receipt_schema: receipt_schema.to_string(), receipt_blake3: receipt_blake3.to_string(),
             checker_id: PCC_CHECKER_ID_LEAN435_V1.to_string(), tier: VerifyTier::T1NativeBytes,
             verified: true, independent_kernel_recheck: true, v2_release_receipt_validated: true,
             trust_model: RELEASE_TRUST_MODEL.to_string(), proved_stack_bound: Some(ev_stack_bound),
@@ -506,7 +540,7 @@ impl NodeReceiptAttestation {
     #[cfg(test)]
     pub(crate) fn for_store_world_receipt_unit_test(
         impl_id: &str,
-        rec: &crate::pcc_store_world::VerifyStoreWorldPccReceipt,
+        rec: &crate::pcc_store_world_cli::VerifyStoreWorldPccReceipt,
     ) -> Self {
         let code_bytes = noble_ssa::nssa_call_ir::hex_to_bytes(&rec.verified_linked_text_hex)
             .expect("valid test hex bytes");
@@ -514,28 +548,26 @@ impl NodeReceiptAttestation {
             .ssa_blake3
             .as_deref()
             .expect("test VerifyStoreWorldPccReceipt must have ssa_blake3");
-        let ssa_b3 = decode_hex_32(ssa_b3_str, "ssa_blake3").expect("valid test ssa_blake3");
+        let ssa_b3 = noble_pcc::release::check::decode_hex_32(ssa_b3_str, "ssa_blake3")
+            .expect("valid test ssa_blake3");
         let elf_b3 = *blake3::hash(&code_bytes).as_bytes();
-        let stmt_b3 = decode_hex_32(&rec.stmt_blake3, "stmt_blake3")
+        let stmt_b3 = noble_pcc::release::check::decode_hex_32(&rec.stmt_blake3, "stmt_blake3")
             .unwrap_or_else(|_| *blake3::hash(rec.stmt_blake3.as_bytes()).as_bytes());
-        let closure_b3 = decode_hex_32(
-            ApprovedSourceClosure::StoreWorld.pinned_source_closure_blake3(),
-            "source_closure_blake3",
-        )
-        .expect("pinned StoreWorld closure hex");
         let subject = Subject::StoreWorld {
             fn_name: rec.fn_name.clone(),
             ssa_blake3: ssa_b3,
             elf_text_blake3: elf_b3,
             stmt_blake3: stmt_b3,
         };
-        let ev = ReleaseEvidence::for_unit_test_with_subject_closure_and_stack(
-            subject,
-            vec!["sw_store_world_pcc_sound".to_string()],
-            closure_b3,
-            Some(rec.static_stack_bound_bytes as u64),
-        );
-        let rc = ReleaseReceipt::from_evidence(&ev);
+        let receipt_b3 = blake3::hash(&elf_b3).to_hex().to_string();
+        let view = ValidatedLiveEvidenceView {
+            subject: &subject,
+            artifact_blake3: elf_b3,
+            certified_max_stack_bytes: Some(rec.static_stack_bound_bytes as u64),
+            revalidated_closure_hex: ApprovedSourceClosure::StoreWorld.pinned_source_closure_blake3(),
+            receipt_schema: RELEASE_RECEIPT_SCHEMA,
+            receipt_blake3: &receipt_b3,
+        };
         let embedded_callees: Vec<VerifiedEmbeddedCallee> = rec
             .callees
             .iter()
@@ -550,16 +582,15 @@ impl NodeReceiptAttestation {
                 body_subranges: c.body_subranges.clone(),
             })
             .collect();
-        Self::from_live_release_evidence(LiveReleaseEvidenceAttestationInput {
+        Self::from_live_evidence_view(
             impl_id,
-            evidence: &ev,
-            receipt: &rc,
-            artifact_bytes: &code_bytes,
-            caller_len: rec.caller_len,
-            proved_stack_bound: rec.static_stack_bound_bytes as u64,
+            &view,
+            &code_bytes,
+            rec.caller_len,
+            rec.static_stack_bound_bytes as u64,
             embedded_callees,
-            call_sites: rec.call_sites.clone(),
-        })
+            rec.call_sites.clone(),
+        )
         .expect("for_store_world_receipt_unit_test must mint valid NodeReceiptAttestation")
     }
 }
@@ -2348,12 +2379,12 @@ fn detect_cycle_dfs(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pcc_elf::{
+    use noble_pcc::pcc_elf::{
         PINNED_LEANCHECKER_PARANOID_435_SHA256, PINNED_LEANEXPORT_435_SHA256,
         PINNED_LEAN_435_BINARY_SHA256, PINNED_NANODA_435_SHA256,
     };
-    use crate::release::custody::RELEASE_NANODA_STACK_BYTES as REQUIRED_NANODA_STACK_BYTES;
-    use crate::pcc_store_world::{
+    use noble_pcc::release::custody::RELEASE_NANODA_STACK_BYTES as REQUIRED_NANODA_STACK_BYTES;
+    use crate::pcc_store_world_cli::{
         VerifyStoreWorldPccReceipt, PCC_STORE_WORLD_RECEIPT_SCHEMA,
         PINNED_STORE_WORLD_SEMANTICS_BLAKE3,
     };
@@ -3100,7 +3131,7 @@ mod tests {
                              c_len: usize,
                              vaddr_start: u64,
                              stack_bound: u64,
-                             callees: Vec<crate::pcc_store_world::VerifiedStoreWorldCalleeInfo>,
+                             callees: Vec<noble_pcc::pcc_store_world::VerifiedStoreWorldCalleeInfo>,
                              call_sites: Vec<VerifiedCallSiteInfo>| {
             VerifyStoreWorldPccReceipt {
                 schema: PCC_STORE_WORLD_RECEIPT_SCHEMA.to_string(),
@@ -3114,7 +3145,7 @@ mod tests {
                 semantics_blake3: PINNED_STORE_WORLD_SEMANTICS_BLAKE3.to_string(),
                 elf_blake3: blake3::Hash::from_bytes(image.image_blake3()).to_hex().to_string(),
                 extraction_mode: Some(
-                    crate::pcc_store_world::StoreWorldExtractionMode::StaticPvhVaddr,
+                    noble_pcc::pcc_store_world::StoreWorldExtractionMode::StaticPvhVaddr,
                 ),
                 caller_len: c_len,
                 linked_text_len: code.len(),
@@ -3136,7 +3167,7 @@ mod tests {
                 base_olean_pins: BTreeMap::new(),
                 authenticated_base_olean_pins: None,
                 independent_kernel_recheck: Some(
-                    crate::pcc_store_world::StoreWorldIndependentKernelReport {
+                    crate::pcc_store_world_cli::StoreWorldIndependentKernelReport {
                         nanoda_passed: true,
                         nanoda_ms: 8,
                         nanoda_declarations_checked: 64,
@@ -3190,7 +3221,7 @@ mod tests {
             ROOT_VADDR,
             128,
             vec![
-                crate::pcc_store_world::VerifiedStoreWorldCalleeInfo {
+                noble_pcc::pcc_store_world::VerifiedStoreWorldCalleeInfo {
                     callee_idx: 0,
                     name: "os_cap_authority".to_string(),
                     builtin_kind: None,
@@ -3207,7 +3238,7 @@ mod tests {
                         end_offset: cap_bytes.len() as u64,
                     }],
                 },
-                crate::pcc_store_world::VerifiedStoreWorldCalleeInfo {
+                noble_pcc::pcc_store_world::VerifiedStoreWorldCalleeInfo {
                     callee_idx: 1,
                     name: "os_gpu_compositor".to_string(),
                     builtin_kind: None,
@@ -3245,7 +3276,7 @@ mod tests {
             ],
         );
 
-        let attest = |impl_id: &str, rec: &crate::pcc_store_world::VerifyStoreWorldPccReceipt| -> NodeReceiptAttestation {
+        let attest = |impl_id: &str, rec: &crate::pcc_store_world_cli::VerifyStoreWorldPccReceipt| -> NodeReceiptAttestation {
             NodeReceiptAttestation::for_store_world_receipt_unit_test(impl_id, rec)
         };
 
@@ -3851,7 +3882,7 @@ fn os_nvme_queue_exec(buf.u8 %s, buf.u8 %io, %sub: i64, %permit: i64) -> i64 {
         .expect("parse nvme");
 
         // Derive portable SwImportIds through `pcc_store_world_regalloc::SwImportRoleBinding`!
-        let cap_binding = crate::pcc_store_world_regalloc::SwImportRoleBinding {
+        let cap_binding = noble_pcc::pcc_store_world_regalloc::SwImportRoleBinding {
             spec_id_override: None,
             contract_name: Some("os.cap_arena.check_op2_permit_producer".to_string()),
             param_kinds_override: Some(vec![
@@ -3881,13 +3912,13 @@ fn os_nvme_queue_exec(buf.u8 %s, buf.u8 %io, %sub: i64, %permit: i64) -> i64 {
             },
         };
         let (cap_id, cap_contract, cap_effects) =
-            crate::pcc_store_world_regalloc::derive_sw_import_id_with_role_binding(
+            noble_pcc::pcc_store_world_regalloc::derive_sw_import_id_with_role_binding(
                 &cap_prog,
                 &cap_binding,
             )
             .expect("derive cap");
 
-        let boot_binding = crate::pcc_store_world_regalloc::SwImportRoleBinding {
+        let boot_binding = noble_pcc::pcc_store_world_regalloc::SwImportRoleBinding {
             spec_id_override: None,
             contract_name: Some("os.nvme.boot_init.event0_only".to_string()),
             param_kinds_override: Some(vec![
@@ -3907,13 +3938,13 @@ fn os_nvme_queue_exec(buf.u8 %s, buf.u8 %io, %sub: i64, %permit: i64) -> i64 {
             },
         };
         let (boot_id, boot_contract, boot_effects) =
-            crate::pcc_store_world_regalloc::derive_sw_import_id_with_role_binding(
+            noble_pcc::pcc_store_world_regalloc::derive_sw_import_id_with_role_binding(
                 &boot_prog,
                 &boot_binding,
             )
             .expect("derive boot");
 
-        let nvme_binding = crate::pcc_store_world_regalloc::SwImportRoleBinding {
+        let nvme_binding = noble_pcc::pcc_store_world_regalloc::SwImportRoleBinding {
             spec_id_override: None,
             contract_name: Some("os.nvme.queue.permit_consumer_arg3".to_string()),
             param_kinds_override: Some(vec![
@@ -3941,7 +3972,7 @@ fn os_nvme_queue_exec(buf.u8 %s, buf.u8 %io, %sub: i64, %permit: i64) -> i64 {
             },
         };
         let (nvme_id, nvme_contract, nvme_effects) =
-            crate::pcc_store_world_regalloc::derive_sw_import_id_with_role_binding(
+            noble_pcc::pcc_store_world_regalloc::derive_sw_import_id_with_role_binding(
                 &nvme_prog,
                 &nvme_binding,
             )
@@ -4046,7 +4077,7 @@ fn os_step_root_nvme_auth_exec(buf.u8 %world, buf.u8 %io, %event: i64, %arg: i64
                           c_len: usize,
                           vaddr_start: u64,
                           stack_bound: u64,
-                          callees: Vec<crate::pcc_store_world::VerifiedStoreWorldCalleeInfo>,
+                          callees: Vec<noble_pcc::pcc_store_world::VerifiedStoreWorldCalleeInfo>,
                           call_sites: Vec<VerifiedCallSiteInfo>| {
                 VerifyStoreWorldPccReceipt {
                     schema: PCC_STORE_WORLD_RECEIPT_SCHEMA.to_string(),
@@ -4062,7 +4093,7 @@ fn os_step_root_nvme_auth_exec(buf.u8 %world, buf.u8 %io, %event: i64, %arg: i64
                         .to_hex()
                         .to_string(),
                     extraction_mode: Some(
-                        crate::pcc_store_world::StoreWorldExtractionMode::StaticPvhVaddr,
+                        noble_pcc::pcc_store_world::StoreWorldExtractionMode::StaticPvhVaddr,
                     ),
                     caller_len: c_len,
                     linked_text_len: code.len(),
@@ -4084,7 +4115,7 @@ fn os_step_root_nvme_auth_exec(buf.u8 %world, buf.u8 %io, %event: i64, %arg: i64
                     base_olean_pins: BTreeMap::new(),
                     authenticated_base_olean_pins: None,
                     independent_kernel_recheck: Some(
-                        crate::pcc_store_world::StoreWorldIndependentKernelReport {
+                        crate::pcc_store_world_cli::StoreWorldIndependentKernelReport {
                             nanoda_passed: true,
                             nanoda_ms: 6,
                             nanoda_declarations_checked: 64,
@@ -4148,7 +4179,7 @@ fn os_step_root_nvme_auth_exec(buf.u8 %world, buf.u8 %io, %event: i64, %arg: i64
                 ROOT_VADDR,
                 128,
                 vec![
-                    crate::pcc_store_world::VerifiedStoreWorldCalleeInfo {
+                    noble_pcc::pcc_store_world::VerifiedStoreWorldCalleeInfo {
                         callee_idx: 0,
                         name: "os_nvme_boot_init_exec".to_string(),
                         builtin_kind: None,
@@ -4165,7 +4196,7 @@ fn os_step_root_nvme_auth_exec(buf.u8 %world, buf.u8 %io, %event: i64, %arg: i64
                             end_offset: boot_bytes.len() as u64,
                         }],
                     },
-                    crate::pcc_store_world::VerifiedStoreWorldCalleeInfo {
+                    noble_pcc::pcc_store_world::VerifiedStoreWorldCalleeInfo {
                         callee_idx: 1,
                         name: "os_cap_arena_exec".to_string(),
                         builtin_kind: None,
@@ -4182,7 +4213,7 @@ fn os_step_root_nvme_auth_exec(buf.u8 %world, buf.u8 %io, %event: i64, %arg: i64
                             end_offset: cap_bytes.len() as u64,
                         }],
                     },
-                    crate::pcc_store_world::VerifiedStoreWorldCalleeInfo {
+                    noble_pcc::pcc_store_world::VerifiedStoreWorldCalleeInfo {
                         callee_idx: 2,
                         name: "os_nvme_queue_exec".to_string(),
                         builtin_kind: None,
@@ -4228,7 +4259,7 @@ fn os_step_root_nvme_auth_exec(buf.u8 %world, buf.u8 %io, %event: i64, %arg: i64
                 ],
             );
 
-            let attest = |impl_id: &str, rec: &crate::pcc_store_world::VerifyStoreWorldPccReceipt| -> NodeReceiptAttestation {
+            let attest = |impl_id: &str, rec: &crate::pcc_store_world_cli::VerifyStoreWorldPccReceipt| -> NodeReceiptAttestation {
                 NodeReceiptAttestation::for_store_world_receipt_unit_test(impl_id, rec)
             };
 
@@ -4624,11 +4655,8 @@ fn os_step_root_nvme_auth_exec(buf.u8 %world, buf.u8 %io, %event: i64, %arg: i64
     fn from_live_release_evidence_binds_certified_max_stack_bytes_and_rejects_mismatch_or_none() {
         let artifact = vec![0x31u8, 0xC0, 0xC3]; // xor eax, eax; ret
         let elf_b3 = *blake3::hash(&artifact).as_bytes();
-        let sw_closure = decode_hex_32(
-            ApprovedSourceClosure::StoreWorld.pinned_source_closure_blake3(),
-            "sw_closure",
-        )
-        .expect("pinned StoreWorld closure hex");
+        let sw_closure = ApprovedSourceClosure::StoreWorld.pinned_source_closure_blake3();
+        let rec_b3 = blake3::hash(&elf_b3).to_hex().to_string();
         let subject = Subject::StoreWorld {
             fn_name: "os_nvme_boot_init_exec".to_string(),
             ssa_blake3: [0x11u8; 32],
@@ -4637,40 +4665,23 @@ fn os_step_root_nvme_auth_exec(buf.u8 %world, buf.u8 %io, %event: i64, %arg: i64
         };
 
         // 1. POSITIVE: matching certified_max_stack_bytes (136 B) succeeds and records 136 B.
-        let ev_ok = ReleaseEvidence::for_unit_test_with_subject_closure_and_stack(
-            subject.clone(),
-            vec!["sw_store_world_pcc_sound".to_string()],
-            sw_closure,
-            Some(136),
-        );
-        let rec_ok = ReleaseReceipt::from_evidence(&ev_ok);
-        let att_ok = NodeReceiptAttestation::from_live_release_evidence(
-            LiveReleaseEvidenceAttestationInput {
-                impl_id: "impl_nvme_boot_init",
-                evidence: &ev_ok,
-                receipt: &rec_ok,
-                artifact_bytes: &artifact,
-                caller_len: artifact.len(),
-                proved_stack_bound: 136,
-                embedded_callees: Vec::new(),
-                call_sites: Vec::new(),
-            },
+        let view_ok = ValidatedLiveEvidenceView {
+            subject: &subject,
+            artifact_blake3: elf_b3,
+            certified_max_stack_bytes: Some(136),
+            revalidated_closure_hex: sw_closure,
+            receipt_schema: RELEASE_RECEIPT_SCHEMA,
+            receipt_blake3: &rec_b3,
+        };
+        let att_ok = NodeReceiptAttestation::from_live_evidence_view(
+            "impl_nvme_boot_init", &view_ok, &artifact, artifact.len(), 136, Vec::new(), Vec::new(),
         )
         .expect("matching ReleaseEvidence certified_max_stack_bytes MUST succeed");
         assert_eq!(att_ok.proved_stack_bound(), Some(136));
 
         // 2. NEGATIVE A: mismatched caller proved_stack_bound (64 != 136) FAILS CLOSED!
-        let err_mismatch = NodeReceiptAttestation::from_live_release_evidence(
-            LiveReleaseEvidenceAttestationInput {
-                impl_id: "impl_nvme_boot_init",
-                evidence: &ev_ok,
-                receipt: &rec_ok,
-                artifact_bytes: &artifact,
-                caller_len: artifact.len(),
-                proved_stack_bound: 64,
-                embedded_callees: Vec::new(),
-                call_sites: Vec::new(),
-            },
+        let err_mismatch = NodeReceiptAttestation::from_live_evidence_view(
+            "impl_nvme_boot_init", &view_ok, &artifact, artifact.len(), 64, Vec::new(), Vec::new(),
         )
         .expect_err("mismatched proved_stack_bound MUST fail closed");
         assert_eq!(err_mismatch.code, E_LINKSET_BINDING_MISMATCH);
@@ -4681,24 +4692,16 @@ fn os_step_root_nvme_auth_exec(buf.u8 %world, buf.u8 %io, %event: i64, %arg: i64
         );
 
         // 3. NEGATIVE B: ReleaseEvidence lacking certified_max_stack_bytes (`None`) FAILS CLOSED!
-        let ev_none = ReleaseEvidence::for_unit_test_with_subject_closure_and_stack(
-            subject,
-            vec!["sw_store_world_pcc_sound".to_string()],
-            sw_closure,
-            None,
-        );
-        let rec_none = ReleaseReceipt::from_evidence(&ev_none);
-        let err_none = NodeReceiptAttestation::from_live_release_evidence(
-            LiveReleaseEvidenceAttestationInput {
-                impl_id: "impl_nvme_boot_init",
-                evidence: &ev_none,
-                receipt: &rec_none,
-                artifact_bytes: &artifact,
-                caller_len: artifact.len(),
-                proved_stack_bound: 136,
-                embedded_callees: Vec::new(),
-                call_sites: Vec::new(),
-            },
+        let view_none = ValidatedLiveEvidenceView {
+            subject: &subject,
+            artifact_blake3: elf_b3,
+            certified_max_stack_bytes: None,
+            revalidated_closure_hex: sw_closure,
+            receipt_schema: RELEASE_RECEIPT_SCHEMA,
+            receipt_blake3: &rec_b3,
+        };
+        let err_none = NodeReceiptAttestation::from_live_evidence_view(
+            "impl_nvme_boot_init", &view_none, &artifact, artifact.len(), 136, Vec::new(), Vec::new(),
         )
         .expect_err("ReleaseEvidence without certified_max_stack_bytes MUST fail closed");
         assert_eq!(err_none.code, E_LINKSET_BINDING_MISMATCH);
@@ -4707,8 +4710,8 @@ fn os_step_root_nvme_auth_exec(buf.u8 %world, buf.u8 %io, %event: i64, %arg: i64
     #[test]
     fn from_live_release_evidence_composed_nvme_auth_parametric_dynamic_stack_and_negative_controls(
     ) {
-        use crate::pcc_elf::bytes_to_hex;
-        use crate::release::check::COMPOSED_NVME_AUTH_PARAMETRIC_THEOREM;
+        use noble_pcc::pcc_elf::bytes_to_hex;
+        use noble_pcc::release::check::COMPOSED_NVME_AUTH_PARAMETRIC_THEOREM;
 
         let mut artifact = vec![0x90u8; 10_368 + 64];
         artifact[10_368 + 63] = 0xC3;
@@ -4720,11 +4723,8 @@ fn os_step_root_nvme_auth_exec(buf.u8 %world, buf.u8 %io, %event: i64, %arg: i64
         let stmt_b3 = *blake3::hash(b"s3-linkset-test-stmt").as_bytes();
         let import_id = *blake3::hash(b"s3-linkset-test-import-id").as_bytes();
         let bad_child3_code = *blake3::hash(b"s3-linkset-test-bad-child3-code").as_bytes();
-        let param_closure = decode_hex_32(
-            ApprovedSourceClosure::ComposedNvmeAuthParametric.pinned_source_closure_blake3(),
-            "param_closure",
-        )
-        .expect("pinned ComposedNvmeAuthParametric closure hex");
+        let param_closure = ApprovedSourceClosure::ComposedNvmeAuthParametric.pinned_source_closure_blake3();
+        let rec_b3 = blake3::hash(&elf_b3).to_hex().to_string();
 
         let mk_embedded_callees = |child3_offset: u64, child3_code: [u8; 32]| {
             let c0 = &artifact[2976..2976 + 569];
@@ -4739,10 +4739,7 @@ fn os_step_root_nvme_auth_exec(buf.u8 %world, buf.u8 %io, %event: i64, %arg: i64
                     contract_blake3: None,
                     text_offset: Some(2976),
                     text_size_bytes: Some(569),
-                    body_subranges: vec![CodeBodySubrange {
-                        start_offset: 0,
-                        end_offset: 569,
-                    }],
+                    body_subranges: vec![CodeBodySubrange { start_offset: 0, end_offset: 569 }],
                 },
                 VerifiedEmbeddedCallee {
                     fn_name: "os_cap_arena_exec".to_string(),
@@ -4752,10 +4749,7 @@ fn os_step_root_nvme_auth_exec(buf.u8 %world, buf.u8 %io, %event: i64, %arg: i64
                     contract_blake3: None,
                     text_offset: Some(3552),
                     text_size_bytes: Some(2727),
-                    body_subranges: vec![CodeBodySubrange {
-                        start_offset: 0,
-                        end_offset: 2727,
-                    }],
+                    body_subranges: vec![CodeBodySubrange { start_offset: 0, end_offset: 2727 }],
                 },
                 VerifiedEmbeddedCallee {
                     fn_name: "os_gpu_compositor_auth_exec".to_string(),
@@ -4765,10 +4759,7 @@ fn os_step_root_nvme_auth_exec(buf.u8 %world, buf.u8 %io, %event: i64, %arg: i64
                     contract_blake3: None,
                     text_offset: Some(6288),
                     text_size_bytes: Some(4072),
-                    body_subranges: vec![CodeBodySubrange {
-                        start_offset: 0,
-                        end_offset: 4072,
-                    }],
+                    body_subranges: vec![CodeBodySubrange { start_offset: 0, end_offset: 4072 }],
                 },
                 VerifiedEmbeddedCallee {
                     fn_name: "os_nvme_queue_alt_exec".to_string(),
@@ -4778,65 +4769,36 @@ fn os_step_root_nvme_auth_exec(buf.u8 %world, buf.u8 %io, %event: i64, %arg: i64
                     contract_blake3: None,
                     text_offset: Some(child3_offset),
                     text_size_bytes: Some(child3_bytes.len()),
-                    body_subranges: vec![CodeBodySubrange {
-                        start_offset: 0,
-                        end_offset: child3_bytes.len() as u64,
-                    }],
+                    body_subranges: vec![CodeBodySubrange { start_offset: 0, end_offset: child3_bytes.len() as u64 }],
                 },
             ]
         };
 
         let mk_call_sites = |callees: &[VerifiedEmbeddedCallee]| -> Vec<VerifiedCallSiteInfo> {
-            callees
-                .iter()
-                .enumerate()
-                .map(|(i, c)| VerifiedCallSiteInfo {
-                    site_id: format!("site_{i}"),
-                    callee_index: i,
-                    callee_fn: c.fn_name.clone(),
-                    callee_code_blake3: c.code_blake3.clone(),
-                    callee_ssa_blake3: c.ssa_blake3.clone(),
-                    callee_contract_blake3: None,
-                })
-                .collect()
+            callees.iter().enumerate().map(|(i, c)| VerifiedCallSiteInfo {
+                site_id: format!("site_{i}"), callee_index: i, callee_fn: c.fn_name.clone(),
+                callee_code_blake3: c.code_blake3.clone(), callee_ssa_blake3: c.ssa_blake3.clone(),
+                callee_contract_blake3: None,
+            }).collect()
         };
 
-        // 1. POSITIVE: dynamic stacks across the full valid envelope (e.g., 856 -> 1112, 1200 -> 1360, 1376 -> 1536)
-        for (cand_stack, expected_root_peak) in [(856u64, 1_112u64), (1_200, 1_360), (1_376, 1_536)]
-        {
+        // 1. POSITIVE: dynamic stacks across the full valid envelope (856 -> 1112, 1200 -> 1360, 1376 -> 1536)
+        for (cand_stack, expected_root_peak) in [(856u64, 1_112u64), (1_200, 1_360), (1_376, 1_536)] {
             let subj = Subject::ComposedNvmeAuthParametric {
-                fn_name: "os_step_root_nvme_auth_exec".to_string(),
-                ssa_blake3: root_ssa,
-                elf_text_blake3: elf_b3,
-                stmt_blake3: stmt_b3,
-                cand_nvme_ssa_blake3: child3_ssa,
-                cand_nvme_import_id: import_id,
-                cand_nvme_bytes_blake3: child3_b3,
-                cand_nvme_stack_bytes: cand_stack,
-                root_peak_stack_bytes: expected_root_peak,
-                connected_theorem: COMPOSED_NVME_AUTH_PARAMETRIC_THEOREM.to_string(),
-                callee_count: 4,
+                fn_name: "os_step_root_nvme_auth_exec".to_string(), ssa_blake3: root_ssa,
+                elf_text_blake3: elf_b3, stmt_blake3: stmt_b3, cand_nvme_ssa_blake3: child3_ssa,
+                cand_nvme_import_id: import_id, cand_nvme_bytes_blake3: child3_b3,
+                cand_nvme_stack_bytes: cand_stack, root_peak_stack_bytes: expected_root_peak,
+                connected_theorem: COMPOSED_NVME_AUTH_PARAMETRIC_THEOREM.to_string(), callee_count: 4,
             };
-            let ev = ReleaseEvidence::for_unit_test_with_subject_closure_and_stack(
-                subj,
-                vec![COMPOSED_NVME_AUTH_PARAMETRIC_THEOREM.to_string()],
-                param_closure,
-                Some(expected_root_peak),
-            );
-            let rec = ReleaseReceipt::from_evidence(&ev);
+            let view = ValidatedLiveEvidenceView {
+                subject: &subj, artifact_blake3: elf_b3, certified_max_stack_bytes: Some(expected_root_peak),
+                revalidated_closure_hex: param_closure, receipt_schema: RELEASE_RECEIPT_SCHEMA, receipt_blake3: &rec_b3,
+            };
             let callees = mk_embedded_callees(10_368, child3_b3);
             let sites = mk_call_sites(&callees);
-            let att = NodeReceiptAttestation::from_live_release_evidence(
-                LiveReleaseEvidenceAttestationInput {
-                    impl_id: "impl_os_step_root_nvme_auth",
-                    evidence: &ev,
-                    receipt: &rec,
-                    artifact_bytes: &artifact,
-                    caller_len: 2_966,
-                    proved_stack_bound: expected_root_peak,
-                    embedded_callees: callees,
-                    call_sites: sites,
-                },
+            let att = NodeReceiptAttestation::from_live_evidence_view(
+                "impl_os_step_root_nvme_auth", &view, &artifact, 2_966, expected_root_peak, callees, sites,
             )
             .expect("valid dynamic-stack ComposedNvmeAuthParametric evidence MUST succeed");
             assert_eq!(att.proved_stack_bound(), Some(expected_root_peak));
@@ -4844,80 +4806,43 @@ fn os_step_root_nvme_auth_exec(buf.u8 %world, buf.u8 %io, %event: i64, %arg: i64
 
         // 2. NEGATIVE A: Child 3 stack > 1,376 B (e.g., 1,384 -> root 1,544 > 1,536) MUST fail closed!
         let subj_over = Subject::ComposedNvmeAuthParametric {
-            fn_name: "os_step_root_nvme_auth_exec".to_string(),
-            ssa_blake3: root_ssa,
-            elf_text_blake3: elf_b3,
-            stmt_blake3: stmt_b3,
-            cand_nvme_ssa_blake3: child3_ssa,
-            cand_nvme_import_id: import_id,
-            cand_nvme_bytes_blake3: child3_b3,
-            cand_nvme_stack_bytes: 1_384,
-            root_peak_stack_bytes: 1_544,
-            connected_theorem: COMPOSED_NVME_AUTH_PARAMETRIC_THEOREM.to_string(),
-            callee_count: 4,
+            fn_name: "os_step_root_nvme_auth_exec".to_string(), ssa_blake3: root_ssa,
+            elf_text_blake3: elf_b3, stmt_blake3: stmt_b3, cand_nvme_ssa_blake3: child3_ssa,
+            cand_nvme_import_id: import_id, cand_nvme_bytes_blake3: child3_b3,
+            cand_nvme_stack_bytes: 1_384, root_peak_stack_bytes: 1_544,
+            connected_theorem: COMPOSED_NVME_AUTH_PARAMETRIC_THEOREM.to_string(), callee_count: 4,
         };
-        let ev_over = ReleaseEvidence::for_unit_test_with_subject_closure_and_stack(
-            subj_over,
-            vec![COMPOSED_NVME_AUTH_PARAMETRIC_THEOREM.to_string()],
-            param_closure,
-            Some(1_544),
-        );
-        let rec_over = ReleaseReceipt::from_evidence(&ev_over);
+        let view_over = ValidatedLiveEvidenceView {
+            subject: &subj_over, artifact_blake3: elf_b3, certified_max_stack_bytes: Some(1_544),
+            revalidated_closure_hex: param_closure, receipt_schema: RELEASE_RECEIPT_SCHEMA, receipt_blake3: &rec_b3,
+        };
         let callees_over = mk_embedded_callees(10_368, child3_b3);
         let sites_over = mk_call_sites(&callees_over);
-        let err_over = NodeReceiptAttestation::from_live_release_evidence(
-            LiveReleaseEvidenceAttestationInput {
-                impl_id: "impl_os_step_root_nvme_auth",
-                evidence: &ev_over,
-                receipt: &rec_over,
-                artifact_bytes: &artifact,
-                caller_len: 2_966,
-                proved_stack_bound: 1_544,
-                embedded_callees: callees_over,
-                call_sites: sites_over,
-            },
+        let err_over = NodeReceiptAttestation::from_live_evidence_view(
+            "impl_os_step_root_nvme_auth", &view_over, &artifact, 2_966, 1_544, callees_over, sites_over,
         )
         .expect_err("Child 3 stack > 1,376 B MUST fail closed");
         assert_eq!(err_over.code, E_LINKSET_BINDING_MISMATCH);
 
-        // 3. NEGATIVE B: wrong Child 3 offset (10,384 != 10,368), even when artifact bytes at
-        //    [10,384..10,384+64) hash to `child3_b3`, MUST fail closed at `E_LINKSET_BINDING_MISMATCH`!
+        // 3. NEGATIVE B: wrong Child 3 offset (10,384 != 10,368) MUST fail closed!
         let mut shifted_artifact = vec![0x90u8; 10_384 + 64];
         shifted_artifact[10_384..10_384 + 64].copy_from_slice(child3_bytes);
         let shifted_elf_b3 = *blake3::hash(&shifted_artifact).as_bytes();
         let subj_shifted = Subject::ComposedNvmeAuthParametric {
-            fn_name: "os_step_root_nvme_auth_exec".to_string(),
-            ssa_blake3: root_ssa,
-            elf_text_blake3: shifted_elf_b3,
-            stmt_blake3: stmt_b3,
-            cand_nvme_ssa_blake3: child3_ssa,
-            cand_nvme_import_id: import_id,
-            cand_nvme_bytes_blake3: child3_b3,
-            cand_nvme_stack_bytes: 1_200,
-            root_peak_stack_bytes: 1_360,
-            connected_theorem: COMPOSED_NVME_AUTH_PARAMETRIC_THEOREM.to_string(),
-            callee_count: 4,
+            fn_name: "os_step_root_nvme_auth_exec".to_string(), ssa_blake3: root_ssa,
+            elf_text_blake3: shifted_elf_b3, stmt_blake3: stmt_b3, cand_nvme_ssa_blake3: child3_ssa,
+            cand_nvme_import_id: import_id, cand_nvme_bytes_blake3: child3_b3,
+            cand_nvme_stack_bytes: 1_200, root_peak_stack_bytes: 1_360,
+            connected_theorem: COMPOSED_NVME_AUTH_PARAMETRIC_THEOREM.to_string(), callee_count: 4,
         };
-        let ev_shifted = ReleaseEvidence::for_unit_test_with_subject_closure_and_stack(
-            subj_shifted,
-            vec![COMPOSED_NVME_AUTH_PARAMETRIC_THEOREM.to_string()],
-            param_closure,
-            Some(1_360),
-        );
-        let rec_shifted = ReleaseReceipt::from_evidence(&ev_shifted);
+        let view_shifted = ValidatedLiveEvidenceView {
+            subject: &subj_shifted, artifact_blake3: shifted_elf_b3, certified_max_stack_bytes: Some(1_360),
+            revalidated_closure_hex: param_closure, receipt_schema: RELEASE_RECEIPT_SCHEMA, receipt_blake3: &rec_b3,
+        };
         let callees_off = mk_embedded_callees(10_384, child3_b3);
         let sites_off = mk_call_sites(&callees_off);
-        let err_off = NodeReceiptAttestation::from_live_release_evidence(
-            LiveReleaseEvidenceAttestationInput {
-                impl_id: "impl_os_step_root_nvme_auth",
-                evidence: &ev_shifted,
-                receipt: &rec_shifted,
-                artifact_bytes: &shifted_artifact,
-                caller_len: 2_966,
-                proved_stack_bound: 1_360,
-                embedded_callees: callees_off,
-                call_sites: sites_off,
-            },
+        let err_off = NodeReceiptAttestation::from_live_evidence_view(
+            "impl_os_step_root_nvme_auth", &view_shifted, &shifted_artifact, 2_966, 1_360, callees_off, sites_off,
         )
         .expect_err("wrong Child 3 offset MUST fail closed");
         assert_eq!(err_off.code, E_LINKSET_EMBEDDED_SLICE_HASH_MISMATCH);
@@ -4929,38 +4854,20 @@ fn os_step_root_nvme_auth_exec(buf.u8 %world, buf.u8 %io, %event: i64, %arg: i64
 
         // 4. NEGATIVE C: wrong Child 3 code hash MUST fail closed!
         let subj_ok = Subject::ComposedNvmeAuthParametric {
-            fn_name: "os_step_root_nvme_auth_exec".to_string(),
-            ssa_blake3: root_ssa,
-            elf_text_blake3: elf_b3,
-            stmt_blake3: stmt_b3,
-            cand_nvme_ssa_blake3: child3_ssa,
-            cand_nvme_import_id: import_id,
-            cand_nvme_bytes_blake3: child3_b3,
-            cand_nvme_stack_bytes: 1_200,
-            root_peak_stack_bytes: 1_360,
-            connected_theorem: COMPOSED_NVME_AUTH_PARAMETRIC_THEOREM.to_string(),
-            callee_count: 4,
+            fn_name: "os_step_root_nvme_auth_exec".to_string(), ssa_blake3: root_ssa,
+            elf_text_blake3: elf_b3, stmt_blake3: stmt_b3, cand_nvme_ssa_blake3: child3_ssa,
+            cand_nvme_import_id: import_id, cand_nvme_bytes_blake3: child3_b3,
+            cand_nvme_stack_bytes: 1_200, root_peak_stack_bytes: 1_360,
+            connected_theorem: COMPOSED_NVME_AUTH_PARAMETRIC_THEOREM.to_string(), callee_count: 4,
         };
-        let ev_ok = ReleaseEvidence::for_unit_test_with_subject_closure_and_stack(
-            subj_ok,
-            vec![COMPOSED_NVME_AUTH_PARAMETRIC_THEOREM.to_string()],
-            param_closure,
-            Some(1_360),
-        );
-        let rec_ok = ReleaseReceipt::from_evidence(&ev_ok);
+        let view_ok = ValidatedLiveEvidenceView {
+            subject: &subj_ok, artifact_blake3: elf_b3, certified_max_stack_bytes: Some(1_360),
+            revalidated_closure_hex: param_closure, receipt_schema: RELEASE_RECEIPT_SCHEMA, receipt_blake3: &rec_b3,
+        };
         let callees_hash = mk_embedded_callees(10_368, bad_child3_code);
         let sites_hash = mk_call_sites(&callees_hash);
-        let err_hash = NodeReceiptAttestation::from_live_release_evidence(
-            LiveReleaseEvidenceAttestationInput {
-                impl_id: "impl_os_step_root_nvme_auth",
-                evidence: &ev_ok,
-                receipt: &rec_ok,
-                artifact_bytes: &artifact,
-                caller_len: 2_966,
-                proved_stack_bound: 1_360,
-                embedded_callees: callees_hash,
-                call_sites: sites_hash,
-            },
+        let err_hash = NodeReceiptAttestation::from_live_evidence_view(
+            "impl_os_step_root_nvme_auth", &view_ok, &artifact, 2_966, 1_360, callees_hash, sites_hash,
         )
         .expect_err("mismatched Child 3 code hash MUST fail closed");
         assert_eq!(err_hash.code, E_LINKSET_EMBEDDED_SLICE_HASH_MISMATCH);

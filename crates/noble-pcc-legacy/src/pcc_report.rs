@@ -494,7 +494,7 @@ pub fn parse_elf64_loader_view(bytes: &[u8]) -> Result<LoaderViewElf, PccElfErro
 use noble_pcc::pcc_store_world::{render_store_world_pcc_lean_module, CodeBodySubrange, StoreWorldExtractionMode, StoreWorldProgram, VerifiedStoreWorldCalleeInfo, PCC_STORE_WORLD_RECEIPT_SCHEMA, PCC_STORE_WORLD_STMT_DOMAIN, PINNED_STORE_WORLD_SEMANTICS_BLAKE3};
 use crate::pcc_store_world_cli::{collect_verified_store_world_builtin_call_sites, collect_verified_store_world_ssa_call_sites, validate_builtin_store_world_entry, VerifyStoreWorldPccReceipt};
 pub use crate::pcc_store_world_cli::{PinnedBuiltinStoreWorldEntry, PinnedBuiltinStoreWorldManifestFile, PCC_BUILTIN_SW_MANIFEST_SCHEMA};
-use noble_pcc::refinement_store::ProofScope;
+use crate::refinement_store::ProofScope;
 use crate::refinement_store::DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN;
 use noble_pcc::release::check::{decode_hex_32, Subject};
 use noble_pcc::release::custody::{
@@ -8932,7 +8932,7 @@ mod tests {
             verified: true,
             schema: PCC_MEM_PROOF_SCHEMA_V3.to_string(),
             proof_mode: crate::pcc_mem::ProofMode::RespIndexAvx512,
-            proof_scope: noble_pcc::refinement_store::ProofScope::Unbounded {
+            proof_scope: crate::refinement_store::ProofScope::Unbounded {
                 max_admissible_len: crate::refinement_store::DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN,
             },
             max_admissible_len_str: None,
@@ -19530,7 +19530,7 @@ fn r37_rep_nested(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
     #[test]
     #[ignore = "requires pinned Nix Lean 4.35 triple-kernel toolchain (run explicitly in self-hosted CI)"]
     fn s1_live_producer_to_pcc_report_and_linkset_v2_leaf_roundtrip() {
-        use noble_pcc::linkset::{
+        use crate::linkset::{
             compute_linkset_blake3, compute_receipt_envelope_blake3, AdmitPolicy, LinkNode,
             LinksetManifest, NodeReceiptBinding, OomSuccessRegion, TargetFabric, VerifyTier,
             LINKSET_SCHEMA, PCC_CHECKER_ID_LEAN435_V1,

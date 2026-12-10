@@ -610,6 +610,7 @@ function verifyBehavioralIdentityVectors(nxNvme, p2bGpu) {
 
 function main() {
   const noblePccBin = resolveBinary("NOBLE_PCC_BIN", "noble-pcc");
+  const noblePccLegacyBin = resolveBinary("NOBLE_PCC_LEGACY_BIN", "noble-pcc-legacy");
   const nobleLowerBin = resolveBinary("NOBLE_LOWER_BIN", "noble-lower");
 
   const nxNvme = readReceipt("verification/gpu-lower/receipts/nx-nvme-connected-e2e-receipt.json");
@@ -641,7 +642,7 @@ function main() {
 
     // Stage 1A Positive Control: `verify-release-profile --profile r5-hw-nvme-connected`
     const profileRes = runCmd(
-      noblePccBin,
+      noblePccLegacyBin,
       [
         "verify-release-profile",
         "--profile",
@@ -680,7 +681,7 @@ function main() {
     // requiring BOTH connected NVMe (`3,433 B` @ `0x0020d000`) AND connected GPU (`4,070 B` @ `0x0020e000`)
     // with monotonic RX ceiling `53,937 B` (`-4,070 B` below `r5-hw-nvme-connected`!).
     const fullPosRes = runCmd(
-      noblePccBin,
+      noblePccLegacyBin,
       [
         "verify-release-profile",
         "--profile",
@@ -769,7 +770,7 @@ function main() {
     fs.writeFileSync(tamperedElfPath, elfBytes);
 
     const profileTamperRes = runCmd(
-      noblePccBin,
+      noblePccLegacyBin,
       [
         "verify-release-profile",
         "--profile",
@@ -819,7 +820,7 @@ function main() {
     gpuTamperedBytes[gpuReport.file_offset] ^= 0x01;
     fs.writeFileSync(tamperedGpuElfPath, gpuTamperedBytes);
     const fullGpuTamperRes = runCmd(
-      noblePccBin,
+      noblePccLegacyBin,
       [
         "verify-release-profile",
         "--profile",
@@ -844,7 +845,7 @@ function main() {
     // supplying generic StoreWorld byte-refinement-only (`r5-hw-nvme-generic-bytes-only`)
     // MUST be DENIED fail-closed with `E_CLAIM_THEOREM_NOT_PROVED_IN_EVIDENCE`!
     const genericNegRes = runCmd(
-      noblePccBin,
+      noblePccLegacyBin,
       [
         "verify-release-profile",
         "--profile",
@@ -871,7 +872,7 @@ function main() {
     if (LIVE_REPLAY) {
       const oleanArgs = OLEAN_DIR ? ["--olean-dir", OLEAN_DIR] : [];
       const livePosRes = runCmd(
-        noblePccBin,
+        noblePccLegacyBin,
         [
           "verify-release-profile",
           "--profile",
@@ -902,7 +903,7 @@ function main() {
       assert.match(livePosReport.entries[0].release_receipt_blake3, /^[0-9a-f]{64}$/);
 
       const liveGenericNegRes = runCmd(
-        noblePccBin,
+        noblePccLegacyBin,
         [
           "verify-release-profile",
           "--profile",
@@ -925,7 +926,7 @@ function main() {
       );
 
       const liveFullPosRes = runCmd(
-        noblePccBin,
+        noblePccLegacyBin,
         [
           "verify-release-profile",
           "--profile",
@@ -984,7 +985,7 @@ function main() {
     });
 
     const composedStaticRes = runCmd(
-      noblePccBin,
+      noblePccLegacyBin,
       [
         "verify-release-profile",
         "--profile",
@@ -1028,7 +1029,7 @@ function main() {
     composedBytes[FROZEN_COMPOSED_IDENTITY.rootFileOffset + 17] ^= 0x01;
     fs.writeFileSync(composedTamperPath, composedBytes);
     const composedTamperRes = runCmd(
-      noblePccBin,
+      noblePccLegacyBin,
       [
         "verify-release-profile",
         "--profile",
@@ -1052,7 +1053,7 @@ function main() {
     if (LIVE_REPLAY) {
       const oleanArgs = OLEAN_DIR ? ["--olean-dir", OLEAN_DIR] : [];
       const composedLiveRes = runCmd(
-        noblePccBin,
+        noblePccLegacyBin,
         [
           "verify-release-profile",
           "--profile",
@@ -1149,7 +1150,7 @@ function main() {
     );
     const step3StaticA = JSON.parse(
       runCmd(
-        noblePccBin,
+        noblePccLegacyBin,
         [
           "verify-release-profile",
           "--profile",
@@ -1164,7 +1165,7 @@ function main() {
     );
     const step3StaticB = JSON.parse(
       runCmd(
-        noblePccBin,
+        noblePccLegacyBin,
         [
           "verify-release-profile",
           "--profile",

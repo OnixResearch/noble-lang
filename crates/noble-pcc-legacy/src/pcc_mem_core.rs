@@ -37,7 +37,7 @@ use noble_pcc::pcc_elf::{emit_lean_byte_list, hash_pcc_ssa_source, PccElfError};
 use crate::pcc_elf_btv::{
     TcbDisclosure, PCC_AUDIT_NONCE_PREFIX,
 };
-use noble_pcc::refinement_store::ProofScope;
+use crate::refinement_store::ProofScope;
 use crate::refinement_store::DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN;
 
 /// Compiled-in BLAKE3 anchor for the bounded memory semantics source closure

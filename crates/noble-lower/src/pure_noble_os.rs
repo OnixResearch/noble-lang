@@ -10527,10 +10527,10 @@ pub struct CompiledR5ComposedOsImage {
 }
 
 impl CompiledR5ComposedOsImage {
-    /// Construct the exact [`noble_pcc::bridge_audit::ComposedNvmeBridgeSpec`] for this image
-    /// so `noble_pcc::bridge_audit::audit_composed_nvme_bridge` audits every instruction and layout invariant.
-    pub fn bridge_audit_spec(&self) -> noble_pcc::bridge_audit::ComposedNvmeBridgeSpec {
-        use noble_pcc::bridge_audit::{ComposedNvmeBridgeSpec, VaddrRange};
+    /// Construct the exact [`noble_pcc_legacy::bridge_audit::ComposedNvmeBridgeSpec`] for this image
+    /// so `noble_pcc_legacy::bridge_audit::audit_composed_nvme_bridge` audits every instruction and layout invariant.
+    pub fn bridge_audit_spec(&self) -> noble_pcc_legacy::bridge_audit::ComposedNvmeBridgeSpec {
+        use noble_pcc_legacy::bridge_audit::{ComposedNvmeBridgeSpec, VaddrRange};
 
         let mut admitted_nonroot_ranges = Vec::with_capacity(self.callees.len());
         let mut proven_body_ranges = Vec::with_capacity(1 + self.callees.len());
@@ -10808,7 +10808,7 @@ fn emit_r5c_nvme_admin_init(a: &mut TrampolineAsm) -> Result<usize, CallError> {
 /// Emit frozen runtime NVMe SUBMIT + CQ1 POLL helper (`fn_nvme_exec_io() -> rax`).
 ///
 /// Assumes caller has populated `io_buf[0]=slot, [8]=epoch, [32..72)=(opcode,nsid,slba,nlb,prp1)`.
-/// Satisfies every check of `noble_pcc::bridge_audit::audit_composed_nvme_bridge`:
+/// Satisfies every check of `noble_pcc_legacy::bridge_audit::audit_composed_nvme_bridge`:
 /// - Calls ONLY `R5C_OS_STEP_VADDR` (`os_step_root_nvme_auth_exec`) with exact `rdi=os_world, rsi=io_buf`.
 /// - 64-bit `test rax, rax; jnz` skips SQE copy, SQ1 doorbell, and POLL on any non-zero SUBMIT rc.
 /// - Strictly on `rax == 0`: loads `[io_buf + 112]` (`new_tail`), copies exact 64B SQE via `rep movsq`,
@@ -11312,7 +11312,7 @@ fn emit_r5_composed_pvh_elf64(
 
 /// Build the complete Step 2/3 `--r5-hw-composed` zero-bypass PVH ELF64 shipping candidate
 /// parameterized over any candidate Child 3 NVMe queue `.nssa` source, verifying exact `0xCC`
-/// inter-function + trailing padding and `noble_pcc::bridge_audit::audit_composed_nvme_bridge`.
+/// inter-function + trailing padding and `noble_pcc_legacy::bridge_audit::audit_composed_nvme_bridge`.
 pub fn build_pure_noble_os_r5_composed_image_with_nvme_ssa(
     nvme_queue_ssa: &str,
 ) -> Result<CompiledR5ComposedOsImage, CallError> {
@@ -11379,9 +11379,9 @@ pub fn build_pure_noble_os_r5_composed_image_with_nvme_ssa(
         callees: compiled.callees,
     };
 
-    // Fail-closed strict bridge audit (`noble_pcc::bridge_audit::audit_composed_nvme_bridge`)!
+    // Fail-closed strict bridge audit (`noble_pcc_legacy::bridge_audit::audit_composed_nvme_bridge`)!
     let spec = img.bridge_audit_spec();
-    let audit = noble_pcc::bridge_audit::audit_composed_nvme_bridge(&img.elf_bytes, &spec)
+    let audit = noble_pcc_legacy::bridge_audit::audit_composed_nvme_bridge(&img.elf_bytes, &spec)
         .map_err(|e| CallError::new("E_PURE_OS_R5_COMPOSED_BRIDGE_AUDIT", e.to_string()))?;
     if audit.bridge_to_nonroot_subsystem_edges() != 0 {
         return Err(CallError::new(
@@ -11404,7 +11404,7 @@ pub fn build_pure_noble_os_r5_composed_image_with_nvme_ssa(
 }
 
 /// Build the complete Step 2 Wave 2 `--r5-hw-composed` zero-bypass PVH ELF64 shipping candidate,
-/// verifying it against `noble_pcc::bridge_audit::audit_composed_nvme_bridge`.
+/// verifying it against `noble_pcc_legacy::bridge_audit::audit_composed_nvme_bridge`.
 pub fn build_pure_noble_os_r5_composed_image() -> Result<CompiledR5ComposedOsImage, CallError> {
     build_pure_noble_os_r5_composed_image_with_nvme_ssa(OS_NVME_QUEUE_V2_SSA)
 }
@@ -11908,7 +11908,7 @@ mod tests {
 
     #[test]
     fn builds_and_passes_bridge_audit_for_composed_root_pvh_elf() {
-        use noble_pcc::bridge_audit::{
+        use noble_pcc_legacy::bridge_audit::{
             audit_bridge_closure, decode_direct_call_rel32_sites, BridgePolicy, VaddrRange,
         };
         use noble_pcc::loader_image::{LoaderImage, StaticPvh};
@@ -11985,7 +11985,7 @@ mod tests {
 
     #[test]
     fn legacy_r5_hw_pvh_elf_rejected_by_bridge_audit_with_direct_subsystem_call() {
-        use noble_pcc::bridge_audit::{
+        use noble_pcc_legacy::bridge_audit::{
             audit_bridge_closure, BridgePolicy, VaddrRange, E_BRIDGE_DIRECT_SUBSYSTEM_CALL,
         };
         use noble_pcc::loader_image::{LoaderImage, StaticPvh};
@@ -12591,7 +12591,7 @@ mod tests {
         let img = build_pure_noble_os_r5_composed_image()
             .expect("--r5-hw-composed PVH ELF MUST build and pass audit_composed_nvme_bridge");
         let spec = img.bridge_audit_spec();
-        let audit = noble_pcc::bridge_audit::audit_composed_nvme_bridge(&img.elf_bytes, &spec)
+        let audit = noble_pcc_legacy::bridge_audit::audit_composed_nvme_bridge(&img.elf_bytes, &spec)
             .expect("audit_composed_nvme_bridge MUST succeed");
         println!(
             "R5_COMPOSED_ELF: elf_bytes={} bridge_bytes={} pm32_boot_len={} rt_entry=0x{:x} total_rx={} proven_body={} padding={} unverified_rx={} submit_tx={} poll_tx={} nonroot_edges={}",
@@ -12849,7 +12849,7 @@ mod tests {
     #[test]
     fn builds_and_audits_r5_hw_composed_pvh_elf_with_alternate_nvme_queue_candidate() {
         use crate::store_world_emit::eval_store_world_ssa_with_link_inputs;
-        use noble_pcc::bridge_audit::audit_composed_nvme_bridge_for_image;
+        use noble_pcc_legacy::bridge_audit::audit_composed_nvme_bridge_for_image;
         use noble_pcc::loader_image::{LoaderImage, StaticPvh};
         use std::collections::BTreeMap;
 

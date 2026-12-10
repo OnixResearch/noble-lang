@@ -44,15 +44,15 @@ const REPO_ROOT = join(__dirname, '..', '..');
 const RECEIPT_PATH = join(__dirname, 'receipts', 'linkset-d2-receipt.json');
 function resolveNoblePccBin() {
   const candidates = [
-    process.env.NOBLE_PCC_BIN,
-    process.env.CARGO_TARGET_DIR ? join(process.env.CARGO_TARGET_DIR, 'release', 'noble-pcc') : null,
-    join(REPO_ROOT, 'target', 'release', 'noble-pcc'),
-    process.env.HOME ? join(process.env.HOME, '.cargo-target', 'release', 'noble-pcc') : null,
+    process.env.NOBLE_PCC_LEGACY_BIN,
+    process.env.CARGO_TARGET_DIR ? join(process.env.CARGO_TARGET_DIR, 'release', 'noble-pcc-legacy') : null,
+    join(REPO_ROOT, 'target', 'release', 'noble-pcc-legacy'),
+    process.env.HOME ? join(process.env.HOME, '.cargo-target', 'release', 'noble-pcc-legacy') : null,
   ].filter(Boolean);
   for (const cand of candidates) {
     if (existsSync(cand)) return cand;
   }
-  return candidates[0] || join(REPO_ROOT, 'target', 'release', 'noble-pcc');
+  return candidates[0] || join(REPO_ROOT, 'target', 'release', 'noble-pcc-legacy');
 }
 const RUST_NOBLE_PCC_BIN = resolveNoblePccBin();
 

@@ -8,11 +8,75 @@ use std::path::PathBuf;
 use noble_ssa::ir::X86_64_TRIPLE;
 
 use noble_pcc::cli::{
-    cli_arg_val_checked, cli_arg_vals, cli_has_flag, parse_lean_trust_options, parse_opt_u64_checked,
+    check_flag_allowlist, cli_arg_val_checked, cli_arg_vals, cli_has_flag,
+    parse_lean_trust_options, parse_opt_u64_checked,
 };
 
 pub fn cli_arg_val(args: &[String], flag: &str) -> Option<String> {
     args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
+}
+
+pub fn parse_verify_release_profile_args(
+    rest: &[String],
+) -> Result<crate::r5_release_profile::VerifyReleaseProfileArgs, PccElfError> {
+    use crate::r5_release_profile::{
+        ReleaseProfile, VerifyReleaseProfileArgs, E_PROFILE_MISSING_CANDIDATE_SSA,
+    };
+    const VALUE_FLAGS: &[&str] = &[
+        "--profile", "--elf", "--ssa", "--candidate-nvme-ssa", "--proof-dir", "--lean-bin", "--olean-dir",
+        "--timeout-ms", "--generation", "--expected-lean-sha256", "--expected-libleanshared-sha256",
+        "--expected-source-closure", "--expected-olean-blake3",
+    ];
+    const BOOL_FLAGS: &[&str] = &[
+        "--require-live-replay", "--allow-unpinned-lean", "--allow-unpinned-semantics",
+        "--require-pinned-oleans", "--allow-unpinned-base-cache",
+    ];
+    check_flag_allowlist(rest, "verify-release-profile", VALUE_FLAGS, BOOL_FLAGS, "E_USAGE")?;
+    let profile_raw = cli_arg_val_checked(rest, "--profile")?.ok_or_else(|| {
+        PccElfError::new(
+            "E_USAGE",
+            "verify-release-profile requires --profile <r5-hw-nvme-connected|r5-hw-full|r5-hw-composed-authorized-nvme|r5-hw-authorized-nvme-submit> --elf <PATH> [--require-live-replay] [--ssa <PATH>] [--candidate-nvme-ssa <PATH>] [--proof-dir <DIR>] [--lean-bin <PATH>] [--olean-dir <DIR>] [--timeout-ms <MS>] [--generation <U64>]",
+        )
+    })?;
+    let profile = ReleaseProfile::parse_cli(&profile_raw)?;
+    let elf_path = PathBuf::from(
+        cli_arg_val_checked(rest, "--elf")?
+            .ok_or_else(|| PccElfError::new("E_USAGE", "verify-release-profile requires --elf <PATH>"))?,
+    );
+    let candidate_nvme_ssa_path = cli_arg_val_checked(rest, "--candidate-nvme-ssa")?.map(PathBuf::from);
+    if profile == ReleaseProfile::R5HwAuthorizedNvmeSubmit && candidate_nvme_ssa_path.is_none() {
+        return Err(PccElfError::new(
+            E_PROFILE_MISSING_CANDIDATE_SSA,
+            "verify-release-profile --profile r5-hw-authorized-nvme-submit requires --candidate-nvme-ssa <PATH>",
+        ));
+    }
+    if profile != ReleaseProfile::R5HwAuthorizedNvmeSubmit && candidate_nvme_ssa_path.is_some() {
+        return Err(PccElfError::new(
+            "E_USAGE",
+            format!(
+                "verify-release-profile: --candidate-nvme-ssa is only valid with --profile r5-hw-authorized-nvme-submit (got --profile {})",
+                profile.as_str()
+            ),
+        ));
+    }
+    Ok(VerifyReleaseProfileArgs {
+        profile,
+        elf_path,
+        require_live_replay: cli_has_flag(rest, "--require-live-replay"),
+        ssa_path: cli_arg_val_checked(rest, "--ssa")?.map(PathBuf::from),
+        candidate_nvme_ssa_path,
+        proof_dir: PathBuf::from(
+            cli_arg_val_checked(rest, "--proof-dir")?.unwrap_or_else(|| DEFAULT_PROOF_DIR.to_string()),
+        ),
+        lean_bin: PathBuf::from(
+            cli_arg_val_checked(rest, "--lean-bin")?.unwrap_or_else(|| DEFAULT_LEAN_BIN.to_string()),
+        ),
+        olean_dir: cli_arg_val_checked(rest, "--olean-dir")?.map(PathBuf::from),
+        timeout_ms: parse_opt_u64_checked(rest, "--timeout-ms")?
+            .unwrap_or(noble_pcc::pcc_store_world::DEFAULT_STORE_WORLD_INDEPENDENT_KERNEL_TIMEOUT_MS),
+        generation: parse_opt_u64_checked(rest, "--generation")?.unwrap_or(0),
+        trust: parse_lean_trust_options(rest)?,
+    })
 }
 use crate::pcc_report::{
     run_check_coverage_gate_with_options, run_coverage_report, CoverageGateOptions,
@@ -2737,5 +2801,93 @@ mod coverage_cli_tests {
         );
     }
 
+    #[test]
+    fn verify_release_profile_cli_parser_enforces_strict_allowlist_and_parametric_flags() {
+        use crate::r5_release_profile::{ReleaseProfile, E_PROFILE_MISSING_CANDIDATE_SSA};
 
+        let prof_ok = parse_verify_release_profile_args(&to_args(&[
+            "--profile", "r5-hw-nvme-connected", "--elf", "r5-hw.elf",
+            "--require-live-replay", "--generation", "5",
+        ]))
+        .expect("valid verify-release-profile args");
+        assert_eq!(prof_ok.profile, ReleaseProfile::R5HwNvmeConnected);
+        assert_eq!(prof_ok.elf_path, PathBuf::from("r5-hw.elf"));
+        assert!(prof_ok.require_live_replay);
+        assert_eq!(prof_ok.generation, 5);
+
+        let prof_full = parse_verify_release_profile_args(&to_args(&[
+            "--profile", "r5-hw-full", "--elf", "r5-hw.elf",
+        ]))
+        .expect("r5-hw-full profile must parse");
+        assert_eq!(prof_full.profile, ReleaseProfile::R5HwFull);
+        assert!(!prof_full.require_live_replay);
+
+        let prof_composed = parse_verify_release_profile_args(&to_args(&[
+            "--profile", "r5-hw-composed-authorized-nvme", "--elf", "r5-hw-composed.elf",
+            "--require-live-replay", "--generation", "9",
+        ]))
+        .expect("r5-hw-composed-authorized-nvme profile must parse");
+        assert_eq!(prof_composed.profile, ReleaseProfile::R5HwComposedAuthorizedNvme);
+        assert!(prof_composed.require_live_replay);
+        assert_eq!(prof_composed.generation, 9);
+
+        assert_eq!(
+            parse_verify_release_profile_args(&to_args(&["--profile", "unknown-profile", "--elf", "r5-hw.elf"]))
+                .expect_err("unknown profile must fail closed").code,
+            "E_USAGE"
+        );
+        assert_eq!(
+            parse_verify_release_profile_args(&to_args(&["--profile", "r5-hw-nvme-connected"]))
+                .expect_err("missing --elf must fail closed").code,
+            "E_USAGE"
+        );
+        let prof_param = parse_verify_release_profile_args(&to_args(&[
+            "--profile", "r5-hw-authorized-nvme-submit", "--elf", "r5-hw-param.elf",
+            "--candidate-nvme-ssa", "kernels/os/os_nvme_queue_v2.nssa",
+            "--require-live-replay", "--generation", "11",
+        ]))
+        .expect("r5-hw-authorized-nvme-submit with --candidate-nvme-ssa must parse");
+        assert_eq!(prof_param.profile, ReleaseProfile::R5HwAuthorizedNvmeSubmit);
+        assert_eq!(prof_param.candidate_nvme_ssa_path, Some(PathBuf::from("kernels/os/os_nvme_queue_v2.nssa")));
+        assert_eq!(
+            parse_verify_release_profile_args(&to_args(&["--profile", "r5-hw-authorized-nvme-submit", "--elf", "r5-hw-param.elf"]))
+                .expect_err("missing --candidate-nvme-ssa MUST fail closed").code,
+            E_PROFILE_MISSING_CANDIDATE_SSA
+        );
+        assert_eq!(
+            parse_verify_release_profile_args(&to_args(&[
+                "--profile", "r5-hw-authorized-nvme-submit", "--elf", "r5-hw-param.elf",
+                "--candidate-nvme-ssa", "a.nssa", "--candidate-nvme-ssa", "b.nssa",
+            ])).expect_err("duplicate --candidate-nvme-ssa MUST fail closed").code,
+            "E_USAGE"
+        );
+        assert_eq!(
+            parse_verify_release_profile_args(&to_args(&[
+                "--profile", "r5-hw-authorized-nvme-submit", "--elf", "r5-hw-param.elf",
+                "--candidate-nvme-ssa", "a.nssa", "--require-live-reply",
+            ])).expect_err("unknown typo flag MUST fail closed").code,
+            "E_USAGE"
+        );
+        assert_eq!(
+            parse_verify_release_profile_args(&to_args(&[
+                "--profile", "r5-hw-composed-authorized-nvme", "--elf", "r5-hw-composed.elf",
+                "--require-live-replay", "--require-live-replay",
+            ])).expect_err("duplicate bool flag MUST fail closed").code,
+            "E_USAGE"
+        );
+        assert_eq!(
+            parse_verify_release_profile_args(&to_args(&[
+                "--profile", "r5-hw-composed-authorized-nvme", "--elf", "r5-hw-composed.elf",
+                "unexpected-positional",
+            ])).expect_err("unexpected positional MUST fail closed").code,
+            "E_USAGE"
+        );
+        assert_eq!(
+            parse_verify_release_profile_args(&to_args(&[
+                "--profile", "r5-hw-composed-authorized-nvme", "--elf", "r5-hw-composed.elf",
+                "--candidate-nvme-ssa", "a.nssa",
+            ])).expect_err("--candidate-nvme-ssa on non-parametric profile MUST fail closed").code,
+            "E_USAGE"
+        );
+    }
 }

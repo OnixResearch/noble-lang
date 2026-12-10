@@ -28,7 +28,7 @@ use crate::pcc_elf_btv::{
 use crate::pcc_report::{
     PINNED_RESP_INDEX_AVX512_SEMANTICS_BLAKE3, REQUIRED_NANODA_STACK_BYTES,
 };
-use noble_pcc::refinement_store::ProofScope;
+use crate::refinement_store::ProofScope;
 use crate::refinement_store::DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN;
 
 use crate::pcc_elf_btv::{

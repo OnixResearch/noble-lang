@@ -37,7 +37,7 @@ use noble_ssa::ssa_surface::{
     alpha_normalize_ssa, lower_noble_ssa_to_native_llvm, OrderedSsaParam, OrderedSsaParamKind,
 };
 
-use noble_pcc::linkset::PCC_TRUST_MODEL_DUAL_KERNEL;
+use crate::linkset::PCC_TRUST_MODEL_DUAL_KERNEL;
 use crate::linkset_offline::PCC_TRUST_MODEL_LEAN_ONLY;
 use noble_pcc::pcc_elf::{hash_pcc_ssa_source, PINNED_LEANCHECKER_PARANOID_435_SHA256, PINNED_LEANEXPORT_435_SHA256, PINNED_LEAN_435_BINARY_SHA256, PINNED_NANODA_435_SHA256};
 use crate::pcc_leaf::{ExpectedManifestPin, ManifestFileLock};
@@ -66,7 +66,89 @@ pub const DEFAULT_PROVER: &str = "alive2";
 pub const DEFAULT_PROVER_VERSION: &str = "21.0";
 pub const DEFAULT_PRECONDITIONS: [&str; 2] = ["--disable-poison-input", "--disable-undef-input"];
 pub const DEFAULT_TARGET_CPU: &str = "native";
-pub use noble_pcc::refinement_store::ProofScope;
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProofScope {
+    Unbounded { max_admissible_len: u64 },
+    Bounded { lengths: Vec<u64> },
+    LoopFree,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+enum ProofScopeWire {
+    Unbounded {
+        #[serde(default)]
+        max_admissible_len: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_admissible_len_str: Option<String>,
+    },
+    Bounded { lengths: Vec<u64> },
+    LoopFree,
+}
+
+impl Serialize for ProofScope {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let wire = match self {
+            ProofScope::Unbounded { max_admissible_len } => ProofScopeWire::Unbounded {
+                max_admissible_len: Some(*max_admissible_len),
+                max_admissible_len_str: Some(max_admissible_len.to_string()),
+            },
+            ProofScope::Bounded { lengths } => ProofScopeWire::Bounded { lengths: lengths.clone() },
+            ProofScope::LoopFree => ProofScopeWire::LoopFree,
+        };
+        wire.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ProofScope {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match ProofScopeWire::deserialize(deserializer)? {
+            ProofScopeWire::Unbounded { max_admissible_len, max_admissible_len_str } => {
+                match (max_admissible_len, max_admissible_len_str) {
+                    (Some(n), Some(s)) => {
+                        let parsed = s.parse::<u64>().map_err(serde::de::Error::custom)?;
+                        if parsed != n {
+                            return Err(serde::de::Error::custom(format!(
+                                "ProofScope::Unbounded max_admissible_len ({n}) != max_admissible_len_str (`{s}`)"
+                            )));
+                        }
+                        Ok(ProofScope::Unbounded { max_admissible_len: n })
+                    }
+                    (Some(n), None) => Ok(ProofScope::Unbounded { max_admissible_len: n }),
+                    (None, Some(s)) => Ok(ProofScope::Unbounded {
+                        max_admissible_len: s.parse::<u64>().map_err(serde::de::Error::custom)?,
+                    }),
+                    (None, None) => Err(serde::de::Error::custom(
+                        "ProofScope::Unbounded requires max_admissible_len or max_admissible_len_str",
+                    )),
+                }
+            }
+            ProofScopeWire::Bounded { lengths } => Ok(ProofScope::Bounded { lengths }),
+            ProofScopeWire::LoopFree => Ok(ProofScope::LoopFree),
+        }
+    }
+}
+
+impl ProofScope {
+    pub fn default_unbounded() -> Self {
+        Self::Unbounded { max_admissible_len: DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN }
+    }
+
+    pub fn max_admissible_len_str(&self) -> Option<String> {
+        match self {
+            ProofScope::Unbounded { max_admissible_len } => Some(max_admissible_len.to_string()),
+            _ => None,
+        }
+    }
+
+    pub fn admits_call_len(&self, call_len: u64) -> bool {
+        match self {
+            ProofScope::Unbounded { max_admissible_len } => call_len <= *max_admissible_len,
+            ProofScope::Bounded { lengths } => lengths.contains(&call_len),
+            ProofScope::LoopFree => true,
+        }
+    }
+}
 
 pub const UNBOUNDED_MAX_N_EXCLUSIVE: u64 =
     noble_pcc_core::extent_math::UNBOUNDED_MAX_N_EXCLUSIVE;

@@ -157,10 +157,10 @@
       ],
       "positive_tests": [
         { "path": "crates/noble-pcc-core/src/lib.rs", "test_name": "interval_math_merge_canonical_containment_and_monotonic_gate" },
-        { "path": "crates/noble-pcc/src/bridge_audit.rs", "test_name": "positive_clean_bridge_calling_only_os_step_passes_and_computes_exact_unverified_rx" }
+        { "path": "crates/noble-pcc-legacy/src/bridge_audit.rs", "test_name": "positive_clean_bridge_calling_only_os_step_passes_and_computes_exact_unverified_rx" }
       ],
       "negative_exploit_tests": [
-        { "path": "crates/noble-pcc/src/bridge_audit.rs", "test_name": "kill6_unverified_rx_regression_and_ratchet_invariants_fail_closed" },
+        { "path": "crates/noble-pcc-legacy/src/bridge_audit.rs", "test_name": "kill6_unverified_rx_regression_and_ratchet_invariants_fail_closed" },
         { "path": "crates/noble-pcc/src/loader_image.rs", "test_name": "kill_right_proof_for_wrong_slot_denied" }
       ]
     },
@@ -185,8 +185,8 @@
       "title": "Single-Read Verified Snapshots & Non-Widening ProofScope",
       "severity": "P0_SOUNDNESS",
       "enforced_in": [
-        { "path": "crates/noble-pcc/src/refinement_store.rs", "symbol": "ProofScope" },
-        { "path": "crates/noble-pcc/src/refinement_store.rs", "symbol": "admits_call_len" }
+        { "path": "crates/noble-pcc-legacy/src/refinement_store.rs", "symbol": "ProofScope" },
+        { "path": "crates/noble-pcc-legacy/src/refinement_store.rs", "symbol": "admits_call_len" }
       ],
       "positive_tests": [
         { "path": "crates/noble-pcc-legacy/src/refinement_store.rs", "test_name": "proof_scope_exact_u64_string_and_resolve_and_check_call_5_preconditions" }
@@ -257,7 +257,7 @@
         { "path": "crates/noble-ssa/src/nssa_store_world_ir.rs", "symbol": "CheckedDefInit" }
       ],
       "positive_tests": [
-        { "path": "crates/noble-pcc/src/linkset.rs", "test_name": "from_live_release_evidence_binds_certified_max_stack_bytes_and_rejects_mismatch_or_none" }
+        { "path": "crates/noble-pcc-legacy/src/linkset.rs", "test_name": "from_live_release_evidence_binds_certified_max_stack_bytes_and_rejects_mismatch_or_none" }
       ],
       "negative_exploit_tests": [
         { "path": "crates/noble-pcc/src/release/check.rs", "test_name": "p2_2_option_b_evidence_has_no_fake_empty_olean_sentinel" },
