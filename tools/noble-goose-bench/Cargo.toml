@@ -1,0 +1,16 @@
+[workspace]
+
+[package]
+name = "noble-goose-bench"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Wave 15 Goose-inspired flat-data & checkfree benchmark suite and Lattice DAG controller (strictly outside Noble TCB)"
+
+[dependencies]
+blake3 = "1.8.9"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.157"
+
+[lints.rust]
+unsafe_code = "forbid"

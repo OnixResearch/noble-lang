@@ -1,0 +1,383 @@
+// Goose-style 12-byte position-independent relative-link BST pool (`relptr_bst`).
+//
+// Serialized binary layout (zero-copy `to_bytes` / `from_bytes`, position-independent):
+//   Header (16 bytes at offset 0):
+//     [0..4)   magic: u32 = 0x47534254 ("TBGS")
+//     [4..8)   meta:  u32 = count | (max_depth << 16)
+//     [8..12)  root_rel: u32 = 16 (byte offset of root node from pool base)
+//     [12..16) checksum: u32 (32-bit FNV-1a word mix over header[0..12) and all count*3 node u32 words)
+//   Nodes (12 bytes each at offset 16 + i * 12, for i in 0..count):
+//     [+0..+4) key: u32
+//     [+4..+8) left_rel: u32  (0 = null; else positive byte delta child_off - node_off, multiple of 12)
+//     [+8..+12) right_rel: u32 (0 = null; else positive byte delta child_off - node_off, multiple of 12)
+//
+// Total serialized footprint for 256 nodes = 16 + 256 * 12 = 3,088 bytes.
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   fn noble_relptr_bst_exec(buf.u8 %pool, buf.u8 %io, %op: i64, %count: i64) -> i64
+//   %op = 1 : Insert %count (1..=256) distinct u32 keys from %io[0..count*4) into %pool.
+//             Returns serialized byte length (16 + count*12) on success, -22 on error.
+//   %op = 2 : Zero-copy `from_bytes` validation on %pool (length %count <= 4096).
+//             Verifies magic, count/depth bounds, root_rel, FNV-1a checksum, forward 12-byte-aligned
+//             relative links, and strict BST key ordering. Returns 0 on valid, -22 on tamper.
+//   %op = 3 : Execute %count (1..=10000) u32 lookups from %io[0..count*4) on validated %pool.
+//             Writes acc checksum to %io[40960..40968) and hit count to %io[40968..40976).
+//             Returns hit count on success, -22 on invalid count.
+@pre writable_const 0 4096
+@pre writable_const 1 65536
+fn noble_relptr_bst_exec(buf.u8 %pool, buf.u8 %io, %op: i64, %count: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c3 = const 3
+  %c4 = const 4
+  %c8 = const 8
+  %c12 = const 12
+  %c16 = const 16
+  %c35 = const 35
+  %max_nodes = const 256
+  %max_pool = const 4096
+  %max_queries = const 10000
+  %magic = const 0x47534254
+  %fnv_init = const 0x811c9dc5
+  %fnv_prime = const 0x01000193
+  %mask16 = const 0xffff
+  %mask32 = const 0xffffffff
+  %div12_mul = const 0xaaaaaaab
+  %out_acc_off = const 40960
+  %out_hits_off = const 40968
+  %err_einval = const -22
+
+  let mut %rc = -22
+
+  %is_op1 = i64.eq %op, %c1
+  if %is_op1 {
+    %ge1 = i64.uge %count, %c1
+    %le256 = i64.ule %count, %max_nodes
+    %cnt_ok = i64.and %ge1, %le256
+    if %cnt_ok {
+      // Insert root node (index 0) at byte offset 16.
+      %k0 = buf.load.u32 %io, %c0
+      buf.store.u32 %pool, %c16, %k0
+      %root_l = i64.add %c16, %c4
+      %root_r = i64.add %c16, %c8
+      buf.store.u32 %pool, %root_l, %c0
+      buf.store.u32 %pool, %root_r, %c0
+
+      let mut %max_depth = 1
+      let mut %dup_err = 0
+      %rem = i64.sub %count, %c1
+
+      for %idx0 in 0..%rem {
+        if %dup_err {
+        } else {
+          %ni = i64.add %idx0, %c1
+          %k_off = i64.shl %ni, %c2
+          %new_key = buf.load.u32 %io, %k_off
+          %ni12 = i64.mul %ni, %c12
+          %new_off = i64.add %c16, %ni12
+          buf.store.u32 %pool, %new_off, %new_key
+          %nl = i64.add %new_off, %c4
+          %nr = i64.add %new_off, %c8
+          buf.store.u32 %pool, %nl, %c0
+          buf.store.u32 %pool, %nr, %c0
+
+          let mut %cur = 16
+          let mut %active = 1
+          let mut %depth = 1
+          %steps = copy %max_depth
+
+          for %st in 0..%steps {
+            if %active {
+              %ck = buf.load.u32 %pool, %cur
+              %is_eq = i64.eq %new_key, %ck
+              if %is_eq {
+                %dup_err = copy %c1
+                %active = copy %c0
+              } else {
+                %go_left = i64.ult %new_key, %ck
+                if %go_left {
+                  %slot = i64.add %cur, %c4
+                  %rel = buf.load.u32 %pool, %slot
+                  %is_null = i64.eq %rel, %c0
+                  if %is_null {
+                    %delta = i64.sub %new_off, %cur
+                    buf.store.u32 %pool, %slot, %delta
+                    %depth = i64.add %depth, %c1
+                    %active = copy %c0
+                  } else {
+                    %cur = i64.add %cur, %rel
+                    %depth = i64.add %depth, %c1
+                  }
+                } else {
+                  %slot = i64.add %cur, %c8
+                  %rel = buf.load.u32 %pool, %slot
+                  %is_null = i64.eq %rel, %c0
+                  if %is_null {
+                    %delta = i64.sub %new_off, %cur
+                    buf.store.u32 %pool, %slot, %delta
+                    %depth = i64.add %depth, %c1
+                    %active = copy %c0
+                  } else {
+                    %cur = i64.add %cur, %rel
+                    %depth = i64.add %depth, %c1
+                  }
+                }
+              }
+            } else {
+            }
+          }
+
+          %deeper = i64.ugt %depth, %max_depth
+          if %deeper {
+            %max_depth = copy %depth
+          } else {
+          }
+        }
+      }
+
+      if %dup_err {
+        %rc = copy %err_einval
+      } else {
+        %d_shl = i64.shl %max_depth, %c16
+        %meta = i64.or %count, %d_shl
+        buf.store.u32 %pool, %c0, %magic
+        buf.store.u32 %pool, %c4, %meta
+        buf.store.u32 %pool, %c8, %c16
+
+        // Compute 32-bit FNV-1a word checksum over header[0..12) + all count*3 node u32 words.
+        let mut %h = copy %fnv_init
+        %hx0 = i64.xor %h, %magic
+        %hm0 = i64.mul %hx0, %fnv_prime
+        %h = i64.and %hm0, %mask32
+
+        %hx1 = i64.xor %h, %meta
+        %hm1 = i64.mul %hx1, %fnv_prime
+        %h = i64.and %hm1, %mask32
+
+        %hx2 = i64.xor %h, %c16
+        %hm2 = i64.mul %hx2, %fnv_prime
+        %h = i64.and %hm2, %mask32
+
+        %node_words = i64.mul %count, %c3
+        for %wi in 0..%node_words {
+          %w4 = i64.shl %wi, %c2
+          %woff = i64.add %c16, %w4
+          %wv = buf.load.u32 %pool, %woff
+          %hx = i64.xor %h, %wv
+          %hm = i64.mul %hx, %fnv_prime
+          %h = i64.and %hm, %mask32
+        }
+
+        buf.store.u32 %pool, %c12, %h
+        %n12 = i64.mul %count, %c12
+        %rc = i64.add %c16, %n12
+      }
+    } else {
+    }
+  } else {
+    %is_op2 = i64.eq %op, %c2
+    if %is_op2 {
+      // Zero-copy `from_bytes` validation on %pool (length = %count).
+      %ge16 = i64.uge %count, %c16
+      %le4096 = i64.ule %count, %max_pool
+      %len_ok = i64.and %ge16, %le4096
+      if %len_ok {
+        %h_magic = buf.load.u32 %pool, %c0
+        %h_meta = buf.load.u32 %pool, %c4
+        %h_root = buf.load.u32 %pool, %c8
+        %h_cksum = buf.load.u32 %pool, %c12
+
+        %n_cnt = i64.and %h_meta, %mask16
+        %m_dep = i64.shr %h_meta, %c16
+
+        %ok_magic = i64.eq %h_magic, %magic
+        %ok_root = i64.eq %h_root, %c16
+        %ok_n1 = i64.uge %n_cnt, %c1
+        %ok_n2 = i64.ule %n_cnt, %max_nodes
+        %ok_d1 = i64.uge %m_dep, %c1
+        %ok_d2 = i64.ule %m_dep, %n_cnt
+        %exp_body = i64.mul %n_cnt, %c12
+        %exp_len = i64.add %c16, %exp_body
+        %ok_sz = i64.ule %exp_len, %count
+
+        %hdr_a = i64.and %ok_magic, %ok_root
+        %hdr_b = i64.and %ok_n1, %ok_n2
+        %hdr_c = i64.and %ok_d1, %ok_d2
+        %hdr_ab = i64.and %hdr_a, %hdr_b
+        %hdr_cd = i64.and %hdr_c, %ok_sz
+        %hdr_ok = i64.and %hdr_ab, %hdr_cd
+
+        if %hdr_ok {
+          // Verify FNV-1a word checksum across header + all node words.
+          let mut %vh = copy %fnv_init
+          %vx0 = i64.xor %vh, %h_magic
+          %vm0 = i64.mul %vx0, %fnv_prime
+          %vh = i64.and %vm0, %mask32
+
+          %vx1 = i64.xor %vh, %h_meta
+          %vm1 = i64.mul %vx1, %fnv_prime
+          %vh = i64.and %vm1, %mask32
+
+          %vx2 = i64.xor %vh, %h_root
+          %vm2 = i64.mul %vx2, %fnv_prime
+          %vh = i64.and %vm2, %mask32
+
+          %vwords = i64.mul %n_cnt, %c3
+          for %vwi in 0..%vwords {
+            %vw4 = i64.shl %vwi, %c2
+            %vwoff = i64.add %c16, %vw4
+            %vwv = buf.load.u32 %pool, %vwoff
+            %vx = i64.xor %vh, %vwv
+            %vm = i64.mul %vx, %fnv_prime
+            %vh = i64.and %vm, %mask32
+          }
+
+          %ck_ok = i64.eq %vh, %h_cksum
+          if %ck_ok {
+            // Structural & BST-order audit of every node's relative links.
+            let mut %bad = 0
+            for %vi in 0..%n_cnt {
+              if %bad {
+              } else {
+                %vi12 = i64.mul %vi, %c12
+                %noff = i64.add %c16, %vi12
+                %nkey = buf.load.u32 %pool, %noff
+                %lslot = i64.add %noff, %c4
+                %rslot = i64.add %noff, %c8
+                %lrel = buf.load.u32 %pool, %lslot
+                %rrel = buf.load.u32 %pool, %rslot
+
+                %has_l = i64.ne %lrel, %c0
+                if %has_l {
+                  %l_ge12 = i64.uge %lrel, %c12
+                  %l_dst = i64.add %noff, %lrel
+                  %l_in = i64.ult %l_dst, %exp_len
+                  %l_prod = i64.mul %lrel, %div12_mul
+                  %l_q = i64.shr %l_prod, %c35
+                  %l_chk = i64.mul %l_q, %c12
+                  %l_al = i64.eq %l_chk, %lrel
+                  %l_a = i64.and %l_ge12, %l_in
+                  %l_ok = i64.and %l_a, %l_al
+                  if %l_ok {
+                    %lk = buf.load.u32 %pool, %l_dst
+                    %l_ord = i64.ult %lk, %nkey
+                    if %l_ord {
+                    } else {
+                      %bad = copy %c1
+                    }
+                  } else {
+                    %bad = copy %c1
+                  }
+                } else {
+                }
+
+                %has_r = i64.ne %rrel, %c0
+                if %has_r {
+                  %r_ge12 = i64.uge %rrel, %c12
+                  %r_dst = i64.add %noff, %rrel
+                  %r_in = i64.ult %r_dst, %exp_len
+                  %r_prod = i64.mul %rrel, %div12_mul
+                  %r_q = i64.shr %r_prod, %c35
+                  %r_chk = i64.mul %r_q, %c12
+                  %r_al = i64.eq %r_chk, %rrel
+                  %r_a = i64.and %r_ge12, %r_in
+                  %r_ok = i64.and %r_a, %r_al
+                  if %r_ok {
+                    %rk = buf.load.u32 %pool, %r_dst
+                    %r_ord = i64.ugt %rk, %nkey
+                    if %r_ord {
+                    } else {
+                      %bad = copy %c1
+                    }
+                  } else {
+                    %bad = copy %c1
+                  }
+                } else {
+                }
+              }
+            }
+
+            if %bad {
+              %rc = copy %err_einval
+            } else {
+              %rc = copy %c0
+            }
+          } else {
+            %rc = copy %err_einval
+          }
+        } else {
+          %rc = copy %err_einval
+        }
+      } else {
+      }
+    } else {
+      %is_op3 = i64.eq %op, %c3
+      if %is_op3 {
+        // Execute %count (1..=10000) u32 lookups on validated relative-link pool.
+        %q_ge1 = i64.uge %count, %c1
+        %q_le = i64.ule %count, %max_queries
+        %q_ok = i64.and %q_ge1, %q_le
+        if %q_ok {
+          %q_meta = buf.load.u32 %pool, %c4
+          %q_depth = i64.shr %q_meta, %c16
+          %q_root = buf.load.u32 %pool, %c8
+
+          let mut %hits = 0
+          let mut %acc = 0
+
+          for %qi in 0..%count {
+            %qoff = i64.shl %qi, %c2
+            %target = buf.load.u32 %io, %qoff
+            let mut %qcur = copy %q_root
+            let mut %qact = 1
+
+            for %qst in 0..%q_depth {
+              if %qact {
+                %qk = buf.load.u32 %pool, %qcur
+                %qeq = i64.eq %target, %qk
+                if %qeq {
+                  %hits = i64.add %hits, %c1
+                  %qi1 = i64.add %qi, %c1
+                  %qx = i64.xor %target, %qi1
+                  %acc = i64.add %acc, %qx
+                  %qact = copy %c0
+                } else {
+                  %qlt = i64.ult %target, %qk
+                  if %qlt {
+                    %qls = i64.add %qcur, %c4
+                    %qlr = buf.load.u32 %pool, %qls
+                    %ql0 = i64.eq %qlr, %c0
+                    if %ql0 {
+                      %qact = copy %c0
+                    } else {
+                      %qcur = i64.add %qcur, %qlr
+                    }
+                  } else {
+                    %qrs = i64.add %qcur, %c8
+                    %qrr = buf.load.u32 %pool, %qrs
+                    %qr0 = i64.eq %qrr, %c0
+                    if %qr0 {
+                      %qact = copy %c0
+                    } else {
+                      %qcur = i64.add %qcur, %qrr
+                    }
+                  }
+                }
+              } else {
+              }
+            }
+          }
+
+          buf.store.u64 %io, %out_acc_off, %acc
+          buf.store.u64 %io, %out_hits_off, %hits
+          %rc = copy %hits
+        } else {
+        }
+      } else {
+      }
+    }
+  }
+
+  ret %rc
+}

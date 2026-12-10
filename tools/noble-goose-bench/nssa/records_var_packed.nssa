@@ -1,0 +1,122 @@
+// Goose-style flat variable-size inline record stream accumulator (`records_var`).
+//
+// Packed inline record stream layout (zero inter-record padding, zero heap pointers):
+//   Tag 0 (Dot,    1 B): [tag: u8 = 0]
+//     contribution = 1
+//   Tag 1 (Circle, 9 B): [tag: u8 = 1, x: u32 LE, r: u32 LE]
+//     contribution = x + r * r
+//   Tag 2 (Rect,  17 B): [tag: u8 = 2, x: u32 LE, y: u32 LE, w: u32 LE, h: u32 LE]
+//     contribution = (x ^ y) + w * h
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   fn noble_records_var_sum(buf.u8 %stream, buf.u8 %out, %count: i64, %stream_len: i64) -> i64
+//   %stream     : readable 262144 B (256 KiB; 10,000 records <= 170,000 B)
+//   %out        : writable 64 B
+//     [0..8)    64-bit accumulated checksum (written on rc == 0; zeroed on error)
+//     [8..16)   exact bytes consumed (equals %stream_len on rc == 0)
+//   %count      : number of records to decode (<= 10000)
+//   %stream_len : exact serialized stream length in bytes (<= 262144)
+//
+// Returns:
+//     0  on valid stream with exact %pos == %stream_len
+//   -22  fail-closed on unknown tag, truncated record, or length mismatch
+@pre readable_const 0 262144
+@pre writable_const 1 64
+fn noble_records_var_sum(buf.u8 %stream, buf.u8 %out, %count: i64, %stream_len: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c5 = const 5
+  %c8 = const 8
+  %c9 = const 9
+  %c13 = const 13
+  %c17 = const 17
+  %max_len = const 262144
+  %err_einval = const -22
+
+  let mut %rc = -22
+  let mut %pos = 0
+  let mut %acc = 0
+  let mut %err = 0
+
+  %len_ok = i64.ule %stream_len, %max_len
+  if %len_ok {
+    for %i in 0..%count {
+      if %err {
+      } else {
+        %has1 = i64.ult %pos, %stream_len
+        if %has1 {
+          %tag = buf.load.u8 %stream, %pos
+          %is_dot = i64.eq %tag, %c0
+          if %is_dot {
+            %acc = i64.add %acc, %c1
+            %pos = i64.add %pos, %c1
+          } else {
+            %is_circ = i64.eq %tag, %c1
+            if %is_circ {
+              %end9 = i64.add %pos, %c9
+              %ok9 = i64.ule %end9, %stream_len
+              if %ok9 {
+                %p1 = i64.add %pos, %c1
+                %p5 = i64.add %pos, %c5
+                %x = buf.load.u32 %stream, %p1
+                %r = buf.load.u32 %stream, %p5
+                %rr = i64.mul %r, %r
+                %contrib = i64.add %x, %rr
+                %acc = i64.add %acc, %contrib
+                %pos = copy %end9
+              } else {
+                %err = copy %c1
+              }
+            } else {
+              %is_rect = i64.eq %tag, %c2
+              if %is_rect {
+                %end17 = i64.add %pos, %c17
+                %ok17 = i64.ule %end17, %stream_len
+                if %ok17 {
+                  %p1 = i64.add %pos, %c1
+                  %p5 = i64.add %pos, %c5
+                  %p9 = i64.add %pos, %c9
+                  %p13 = i64.add %pos, %c13
+                  %x = buf.load.u32 %stream, %p1
+                  %y = buf.load.u32 %stream, %p5
+                  %w = buf.load.u32 %stream, %p9
+                  %h = buf.load.u32 %stream, %p13
+                  %xy = i64.xor %x, %y
+                  %wh = i64.mul %w, %h
+                  %contrib = i64.add %xy, %wh
+                  %acc = i64.add %acc, %contrib
+                  %pos = copy %end17
+                } else {
+                  %err = copy %c1
+                }
+              } else {
+                %err = copy %c1
+              }
+            }
+          }
+        } else {
+          %err = copy %c1
+        }
+      }
+    }
+
+    %exact = i64.eq %pos, %stream_len
+    %no_err = i64.eq %err, %c0
+    %all_ok = i64.and %exact, %no_err
+    if %all_ok {
+      buf.store.u64 %out, %c0, %acc
+      buf.store.u64 %out, %c8, %pos
+      %rc = copy %c0
+    } else {
+      buf.store.u64 %out, %c0, %c0
+      buf.store.u64 %out, %c8, %c0
+      %rc = copy %err_einval
+    }
+  } else {
+    buf.store.u64 %out, %c0, %c0
+    buf.store.u64 %out, %c8, %c0
+  }
+
+  ret %rc
+}

@@ -1,0 +1,128 @@
+// Goose-style one-time ingress validator for CSR graph `checkfree` admission.
+//
+// CSR binary layout (`buf.u8 %graph`, <= 32768 B):
+//   [0..4)     num_nodes: u32 (1..=1024)
+//   [4..8)     num_edges: u32 (0..=4096)
+//   [8..12)    magic: u32 = 0x43535231 ("1RSC")
+//   [12..16)   flags: u32 = 0
+//   [16 .. 16 + (num_nodes + 1)*4)                row_ptr: [u32; num_nodes + 1]
+//   [16 + (num_nodes + 1)*4 .. + num_edges*4)     col_idx: [u32; num_edges]
+//
+// Verifies:
+//   - magic == 0x43535231, flags == 0
+//   - 1 <= num_nodes <= 1024, num_edges <= 4096
+//   - exact serialized length <= %buf_len <= 32768
+//   - row_ptr[0] == 0, monotonic row_ptr[v] <= row_ptr[v+1], row_ptr[num_nodes] == num_edges
+//   - every edge destination col_idx[e] < num_nodes
+//
+// Returns 0 on valid CSR graph (admitted for `checkfree` BFS), -22 on any violation.
+@pre readable_const 0 32768
+@pre writable_const 1 64
+fn noble_csr_validate(buf.u8 %graph, buf.u8 %out, %buf_len: i64, %unused: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c4 = const 4
+  %c8 = const 8
+  %c12 = const 12
+  %c16 = const 16
+  %max_nodes = const 1024
+  %max_edges = const 4096
+  %max_buf = const 32768
+  %magic = const 0x43535231
+  %err_einval = const -22
+
+  let mut %rc = -22
+
+  %ge16 = i64.uge %buf_len, %c16
+  %le32k = i64.ule %buf_len, %max_buf
+  %blen_ok = i64.and %ge16, %le32k
+  if %blen_ok {
+    %n = buf.load.u32 %graph, %c0
+    %m = buf.load.u32 %graph, %c4
+    %mg = buf.load.u32 %graph, %c8
+    %fl = buf.load.u32 %graph, %c12
+
+    %ok_mg = i64.eq %mg, %magic
+    %ok_fl = i64.eq %fl, %c0
+    %ok_n1 = i64.uge %n, %c1
+    %ok_n2 = i64.ule %n, %max_nodes
+    %ok_m = i64.ule %m, %max_edges
+
+    %np1 = i64.add %n, %c1
+    %row_bytes = i64.shl %np1, %c2
+    %col_off = i64.add %c16, %row_bytes
+    %col_bytes = i64.shl %m, %c2
+    %total_bytes = i64.add %col_off, %col_bytes
+    %ok_len = i64.ule %total_bytes, %buf_len
+
+    %ha = i64.and %ok_mg, %ok_fl
+    %hb = i64.and %ok_n1, %ok_n2
+    %hc = i64.and %ok_m, %ok_len
+    %hab = i64.and %ha, %hb
+    %hdr_ok = i64.and %hab, %hc
+
+    if %hdr_ok {
+      let mut %bad = 0
+      %r0 = buf.load.u32 %graph, %c16
+      %r0_ok = i64.eq %r0, %c0
+      if %r0_ok {
+      } else {
+        %bad = copy %c1
+      }
+
+      let mut %prev = copy %r0
+      for %v in 0..%n {
+        if %bad {
+        } else {
+          %vp1 = i64.add %v, %c1
+          %vp1_4 = i64.shl %vp1, %c2
+          %roff = i64.add %c16, %vp1_4
+          %cur = buf.load.u32 %graph, %roff
+          %mono = i64.ule %prev, %cur
+          %in_m = i64.ule %cur, %m
+          %ok_step = i64.and %mono, %in_m
+          if %ok_step {
+            %prev = copy %cur
+          } else {
+            %bad = copy %c1
+          }
+        }
+      }
+
+      %end_ok = i64.eq %prev, %m
+      if %end_ok {
+      } else {
+        %bad = copy %c1
+      }
+
+      for %e in 0..%m {
+        if %bad {
+        } else {
+          %e4 = i64.shl %e, %c2
+          %eoff = i64.add %col_off, %e4
+          %dst = buf.load.u32 %graph, %eoff
+          %dst_ok = i64.ult %dst, %n
+          if %dst_ok {
+          } else {
+            %bad = copy %c1
+          }
+        }
+      }
+
+      if %bad {
+        buf.store.u64 %out, %c0, %c0
+        %rc = copy %err_einval
+      } else {
+        buf.store.u64 %out, %c0, %total_bytes
+        %rc = copy %c0
+      }
+    } else {
+      buf.store.u64 %out, %c0, %c0
+    }
+  } else {
+    buf.store.u64 %out, %c0, %c0
+  }
+
+  ret %rc
+}

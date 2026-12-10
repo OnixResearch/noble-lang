@@ -1,0 +1,185 @@
+// Defensive per-vertex & per-edge bounds-checked CSR Graph BFS (1,024 nodes / 4,096 edges).
+//
+// Baseline counterpart to `noble_csr_bfs_checkfree`: performs defensive runtime bounds checks
+// on header, row_ptr monotonicity & edge range, every col_idx[e] < num_nodes, and queue tail
+// capacity inside the BFS traversal loops.
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   fn noble_csr_bfs_checked(buf.u8 %graph, buf.u8 %work, %src: i64, %buf_len: i64) -> i64
+//   %graph   : readable 32768 B (unvalidated CSR buffer)
+//   %work    : writable 8192 B ([0..4096) dist u32, [4096..8192) queue u32)
+//   %src     : start vertex
+//   %buf_len : total length of %graph in bytes
+//
+// Returns weighted distance checksum on valid graph, or -22 fail-closed on any bounds violation.
+@pre readable_const 0 32768
+@pre writable_const 1 8192
+fn noble_csr_bfs_checked(buf.u8 %graph, buf.u8 %work, %src: i64, %buf_len: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c4 = const 4
+  %c8 = const 8
+  %c12 = const 12
+  %c16 = const 16
+  %max_nodes = const 1024
+  %max_edges = const 4096
+  %max_buf = const 32768
+  %magic = const 0x43535231
+  %qbase = const 4096
+  %unvisited = const 0xffffffff
+  %err_einval = const -22
+
+  let mut %rc = -22
+
+  %ge16 = i64.uge %buf_len, %c16
+  %le32k = i64.ule %buf_len, %max_buf
+  %blen_ok = i64.and %ge16, %le32k
+  if %blen_ok {
+    %n = buf.load.u32 %graph, %c0
+    %m = buf.load.u32 %graph, %c4
+    %mg = buf.load.u32 %graph, %c8
+    %fl = buf.load.u32 %graph, %c12
+
+    %ok_mg = i64.eq %mg, %magic
+    %ok_fl = i64.eq %fl, %c0
+    %ok_n1 = i64.uge %n, %c1
+    %ok_n2 = i64.ule %n, %max_nodes
+    %ok_m = i64.ule %m, %max_edges
+    %ok_src = i64.ult %src, %n
+
+    %np1 = i64.add %n, %c1
+    %row_bytes = i64.shl %np1, %c2
+    %col_off = i64.add %c16, %row_bytes
+    %col_bytes = i64.shl %m, %c2
+    %total_bytes = i64.add %col_off, %col_bytes
+    %ok_len = i64.ule %total_bytes, %buf_len
+
+    %ha = i64.and %ok_mg, %ok_fl
+    %hb = i64.and %ok_n1, %ok_n2
+    %hc = i64.and %ok_m, %ok_src
+    %hab = i64.and %ha, %hb
+    %hcd = i64.and %hc, %ok_len
+    %hdr_ok = i64.and %hab, %hcd
+
+    if %hdr_ok {
+      for %vi in 0..%n {
+        %voff = i64.shl %vi, %c2
+        buf.store.u32 %work, %voff, %unvisited
+      }
+
+      %src_off = i64.shl %src, %c2
+      buf.store.u32 %work, %src_off, %c0
+      buf.store.u32 %work, %qbase, %src
+
+      let mut %qhead = 0
+      let mut %qtail = 1
+      let mut %bad = 0
+
+      for %step in 0..%n {
+        if %bad {
+        } else {
+          %has_item = i64.ult %qhead, %qtail
+          if %has_item {
+            %qh_in = i64.ult %qhead, %n
+            if %qh_in {
+              %qh4 = i64.shl %qhead, %c2
+              %qhoff = i64.add %qbase, %qh4
+              %u = buf.load.u32 %work, %qhoff
+              %qhead = i64.add %qhead, %c1
+
+              %u_in = i64.ult %u, %n
+              if %u_in {
+                %u4 = i64.shl %u, %c2
+                %du = buf.load.u32 %work, %u4
+                %du1 = i64.add %du, %c1
+
+                %rstart_off = i64.add %c16, %u4
+                %rend_off = i64.add %rstart_off, %c4
+                %rstart = buf.load.u32 %graph, %rstart_off
+                %rend = buf.load.u32 %graph, %rend_off
+
+                %rs_ok = i64.ule %rstart, %rend
+                %re_ok = i64.ule %rend, %m
+                %rng_ok = i64.and %rs_ok, %re_ok
+                if %rng_ok {
+                  %deg = i64.sub %rend, %rstart
+                  for %ei in 0..%deg {
+                    if %bad {
+                    } else {
+                      %eidx = i64.add %rstart, %ei
+                      %e_in = i64.ult %eidx, %m
+                      if %e_in {
+                        %e4 = i64.shl %eidx, %c2
+                        %eoff = i64.add %col_off, %e4
+                        %eend = i64.add %eoff, %c4
+                        %ebuf_ok = i64.ule %eend, %buf_len
+                        if %ebuf_ok {
+                          %v = buf.load.u32 %graph, %eoff
+                          %v_in = i64.ult %v, %n
+                          if %v_in {
+                            %v4 = i64.shl %v, %c2
+                            %dv = buf.load.u32 %work, %v4
+                            %is_unvis = i64.eq %dv, %unvisited
+                            if %is_unvis {
+                              %qt_in = i64.ult %qtail, %n
+                              if %qt_in {
+                                buf.store.u32 %work, %v4, %du1
+                                %qt4 = i64.shl %qtail, %c2
+                                %qtoff = i64.add %qbase, %qt4
+                                buf.store.u32 %work, %qtoff, %v
+                                %qtail = i64.add %qtail, %c1
+                              } else {
+                                %bad = copy %c1
+                              }
+                            } else {
+                            }
+                          } else {
+                            %bad = copy %c1
+                          }
+                        } else {
+                          %bad = copy %c1
+                        }
+                      } else {
+                        %bad = copy %c1
+                      }
+                    }
+                  }
+                } else {
+                  %bad = copy %c1
+                }
+              } else {
+                %bad = copy %c1
+              }
+            } else {
+              %bad = copy %c1
+            }
+          } else {
+          }
+        }
+      }
+
+      if %bad {
+        %rc = copy %err_einval
+      } else {
+        let mut %acc = 0
+        for %ci in 0..%n {
+          %coff = i64.shl %ci, %c2
+          %cd = buf.load.u32 %work, %coff
+          %vis = i64.ne %cd, %unvisited
+          if %vis {
+            %w = i64.add %ci, %c1
+            %term = i64.mul %cd, %w
+            %acc = i64.add %acc, %term
+          } else {
+          }
+        }
+        %rc = copy %acc
+      }
+    } else {
+    }
+  } else {
+  }
+
+  ret %rc
+}

@@ -1,0 +1,113 @@
+// Goose-style `checkfree` CSR Graph BFS (1,024 nodes / 4,096 edges).
+//
+// Assumes `%graph` has been validated ONCE at ingress via `noble_csr_validate`:
+//   - row_ptr[0] == 0, monotonic row_ptr[v] <= row_ptr[v+1], row_ptr[n] == m
+//   - every col_idx[e] < n
+// Therefore the BFS hot loop eliminates ALL per-vertex and per-edge bounds checks!
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   fn noble_csr_bfs_checkfree(buf.u8 %graph, buf.u8 %work, %src: i64, %unused: i64) -> i64
+//   %graph : readable 32768 B (pre-validated CSR buffer)
+//   %work  : writable 8192 B
+//     [0..4096)    dist:  [u32; 1024] (0xFFFFFFFF = unvisited)
+//     [4096..8192) queue: [u32; 1024] (BFS FIFO queue)
+//   %src   : start vertex in 0..num_nodes
+//
+// Returns sum_{v=0}^{n-1} ((dist[v] == 0xFFFFFFFF ? 0 : dist[v]) * (v + 1)), or -22 if src >= n.
+@pre readable_const 0 32768
+@pre writable_const 1 8192
+fn noble_csr_bfs_checkfree(buf.u8 %graph, buf.u8 %work, %src: i64, %unused: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c4 = const 4
+  %c16 = const 16
+  %qbase = const 4096
+  %unvisited = const 0xffffffff
+  %err_einval = const -22
+
+  let mut %rc = -22
+
+  %n = buf.load.u32 %graph, %c0
+  %src_ok = i64.ult %src, %n
+  if %src_ok {
+    %np1 = i64.add %n, %c1
+    %row_bytes = i64.shl %np1, %c2
+    %col_off = i64.add %c16, %row_bytes
+
+    // Initialize dist[0..n) = 0xFFFFFFFF.
+    for %vi in 0..%n {
+      %voff = i64.shl %vi, %c2
+      buf.store.u32 %work, %voff, %unvisited
+    }
+
+    // Seed BFS queue with %src at distance 0.
+    %src_off = i64.shl %src, %c2
+    buf.store.u32 %work, %src_off, %c0
+    buf.store.u32 %work, %qbase, %src
+
+    let mut %qhead = 0
+    let mut %qtail = 1
+
+    for %step in 0..%n {
+      %has_item = i64.ult %qhead, %qtail
+      if %has_item {
+        %qh4 = i64.shl %qhead, %c2
+        %qhoff = i64.add %qbase, %qh4
+        %u = buf.load.u32 %work, %qhoff
+        %qhead = i64.add %qhead, %c1
+
+        %u4 = i64.shl %u, %c2
+        %du = buf.load.u32 %work, %u4
+        %du1 = i64.add %du, %c1
+
+        %rstart_off = i64.add %c16, %u4
+        %rend_off = i64.add %rstart_off, %c4
+        %rstart = buf.load.u32 %graph, %rstart_off
+        %rend = buf.load.u32 %graph, %rend_off
+        %deg = i64.sub %rend, %rstart
+
+        %estart4 = i64.shl %rstart, %c2
+        %ep_base = i64.add %col_off, %estart4
+
+        for %ei in 0..%deg {
+          %ei4 = i64.shl %ei, %c2
+          %eoff = i64.add %ep_base, %ei4
+          %v = buf.load.u32 %graph, %eoff
+          %v4 = i64.shl %v, %c2
+          %dv = buf.load.u32 %work, %v4
+          %is_unvis = i64.eq %dv, %unvisited
+          if %is_unvis {
+            buf.store.u32 %work, %v4, %du1
+            %qt4 = i64.shl %qtail, %c2
+            %qtoff = i64.add %qbase, %qt4
+            buf.store.u32 %work, %qtoff, %v
+            %qtail = i64.add %qtail, %c1
+          } else {
+          }
+        }
+      } else {
+      }
+    }
+
+    // Deterministic weighted distance checksum.
+    let mut %acc = 0
+    for %ci in 0..%n {
+      %coff = i64.shl %ci, %c2
+      %cd = buf.load.u32 %work, %coff
+      %vis = i64.ne %cd, %unvisited
+      if %vis {
+        %w = i64.add %ci, %c1
+        %term = i64.mul %cd, %w
+        %acc = i64.add %acc, %term
+      } else {
+      }
+    }
+
+    %rc = copy %acc
+  } else {
+    %rc = copy %err_einval
+  }
+
+  ret %rc
+}
