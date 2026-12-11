@@ -1,0 +1,400 @@
+#![forbid(unsafe_code)]
+//! Deterministic, zero-ReDoS secret-exfiltration, credential-leak, host-path-leak,
+//! and prompt-injection smuggling scanner over bounded JSON trees.
+
+use crate::error::{
+    FirewallError, E_EGRESS_PATH_BLOCKED, E_EGRESS_SECRET_BLOCKED, E_JSON_DEPTH_EXCEEDED,
+    E_PROMPT_INJECTION,
+};
+
+/// Known secret / credential token prefixes blocked on egress (and optionally ingress).
+const SECRET_PREFIXES: &[(&str, &str)] = &[
+    ("AKIA", "aws_access_key"),
+    ("ASIA", "aws_temp_key"),
+    ("ghp_", "github_pat"),
+    ("gho_", "github_oauth"),
+    ("ghs_", "github_server_token"),
+    ("github_pat_", "github_fine_grained_pat"),
+    ("sk-ant-", "anthropic_api_key"),
+    ("sk-proj-", "openai_project_key"),
+    ("sk-live-", "live_secret_key"),
+    ("xoxb-", "slack_bot_token"),
+    ("xoxp-", "slack_user_token"),
+    ("-----BEGIN PRIVATE KEY-----", "pem_private_key"),
+    ("-----BEGIN RSA PRIVATE KEY-----", "pem_rsa_private_key"),
+    ("-----BEGIN EC PRIVATE KEY-----", "pem_ec_private_key"),
+    ("-----BEGIN OPENSSH PRIVATE KEY-----", "openssh_private_key"),
+    ("-----BEGIN PGP PRIVATE KEY BLOCK-----", "pgp_private_key"),
+];
+
+/// Host-local sensitive path indicators blocked on egress.
+const SENSITIVE_HOST_PATHS: &[&str] = &[
+    "/etc/shadow",
+    "/etc/passwd",
+    "/etc/sudoers",
+    "/root/",
+    "/.ssh/",
+    "/.aws/",
+    "/.gnupg/",
+    "/proc/self/environ",
+    "/proc/1/environ",
+    "/home/",
+    "/Users/",
+    "/var/run/secrets/",
+];
+
+/// Sensitive JSON key names whose non-trivial string values trigger secret exfiltration blocking.
+const SENSITIVE_KEY_NAMES: &[&str] = &[
+    "password",
+    "passwd",
+    "secret",
+    "api_key",
+    "apikey",
+    "private_key",
+    "access_token",
+    "refresh_token",
+    "auth_token",
+    "client_secret",
+    "aws_secret_access_key",
+    "lms_seed",
+];
+
+/// Closed enum describing a matched security violation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ScanFinding {
+    SecretExfiltration { rule: String },
+    HostPathLeak { rule: String },
+    PromptInjection { rule: String },
+}
+
+impl ScanFinding {
+    pub fn into_error(self) -> FirewallError {
+        match self {
+            Self::SecretExfiltration { rule } => FirewallError::new(
+                E_EGRESS_SECRET_BLOCKED,
+                format!("egress blocked: secret/credential leak matched rule `{rule}`"),
+            ),
+            Self::HostPathLeak { rule } => FirewallError::new(
+                E_EGRESS_PATH_BLOCKED,
+                format!("egress blocked: sensitive host path matched `{rule}`"),
+            ),
+            Self::PromptInjection { rule } => FirewallError::new(
+                E_PROMPT_INJECTION,
+                format!("ingress blocked: disallowed smuggling/injection pattern `{rule}`"),
+            ),
+        }
+    }
+}
+
+/// Closed policy enum for sensitive host-path exfiltration filtering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostPathFilter {
+    BlockSensitiveHostPaths,
+    AllowHostPaths,
+}
+
+const MAX_SCAN_NODES: usize = 65_536;
+
+/// Scan an egress JSON value iteratively (zero recursion, bounded by `max_depth` and node cap)
+/// for credential/secret leaks and sensitive host-local path leaks.
+pub fn scan_egress_value(
+    value: &serde_json::Value,
+    extra_blocked_substrings: &[String],
+    host_path_filter: HostPathFilter,
+    max_depth: usize,
+) -> Result<(), FirewallError> {
+    let mut stack: Vec<(&serde_json::Value, Option<&str>, usize)> = Vec::with_capacity(64);
+    stack.push((value, None, 0));
+    let mut visited: usize = 0;
+
+    while let Some((cur, parent_key, depth)) = stack.pop() {
+        if depth > max_depth {
+            return Err(FirewallError::new(
+                E_JSON_DEPTH_EXCEEDED,
+                format!("egress JSON depth {depth} exceeds max {max_depth}"),
+            ));
+        }
+        visited = visited.saturating_add(1);
+        if visited > MAX_SCAN_NODES {
+            return Err(FirewallError::new(
+                E_JSON_DEPTH_EXCEEDED,
+                "egress JSON node count exceeded bounded scan limit",
+            ));
+        }
+        match cur {
+            serde_json::Value::Null
+            | serde_json::Value::Bool(_)
+            | serde_json::Value::Number(_) => {}
+            serde_json::Value::String(s) => {
+                if let Some(finding) =
+                    scan_egress_str(s, parent_key, extra_blocked_substrings, host_path_filter)
+                {
+                    return Err(finding.into_error());
+                }
+            }
+            serde_json::Value::Array(items) => {
+                let next_depth = depth.saturating_add(1);
+                for item in items.iter().rev() {
+                    stack.push((item, parent_key, next_depth));
+                }
+            }
+            serde_json::Value::Object(map) => {
+                let next_depth = depth.saturating_add(1);
+                for (k, v) in map {
+                    if let Some(finding) =
+                        scan_egress_str(k, None, extra_blocked_substrings, host_path_filter)
+                    {
+                        return Err(finding.into_error());
+                    }
+                    stack.push((v, Some(k.as_str()), next_depth));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Scan ingress tool arguments iteratively (zero recursion) for null-byte smuggling and
+/// policy-denied patterns.
+pub fn scan_ingress_arguments(
+    value: &serde_json::Value,
+    blocked_patterns: &[String],
+    max_depth: usize,
+) -> Result<(), FirewallError> {
+    let mut stack: Vec<(&serde_json::Value, usize)> = Vec::with_capacity(64);
+    stack.push((value, 0));
+    let mut visited: usize = 0;
+
+    while let Some((cur, depth)) = stack.pop() {
+        if depth > max_depth {
+            return Err(FirewallError::new(
+                E_JSON_DEPTH_EXCEEDED,
+                format!("ingress JSON depth {depth} exceeds max {max_depth}"),
+            ));
+        }
+        visited = visited.saturating_add(1);
+        if visited > MAX_SCAN_NODES {
+            return Err(FirewallError::new(
+                E_JSON_DEPTH_EXCEEDED,
+                "ingress JSON node count exceeded bounded scan limit",
+            ));
+        }
+        match cur {
+            serde_json::Value::Null
+            | serde_json::Value::Bool(_)
+            | serde_json::Value::Number(_) => {}
+            serde_json::Value::String(s) => {
+                if s.as_bytes().contains(&0) {
+                    return Err(ScanFinding::PromptInjection {
+                        rule: "null_byte_smuggling".to_string(),
+                    }
+                    .into_error());
+                }
+                for pat in blocked_patterns {
+                    if !pat.is_empty() && s.contains(pat.as_str()) {
+                        return Err(ScanFinding::PromptInjection {
+                            rule: format!("blocked_arg_pattern:{pat}"),
+                        }
+                        .into_error());
+                    }
+                }
+            }
+            serde_json::Value::Array(items) => {
+                let next_depth = depth.saturating_add(1);
+                for item in items.iter().rev() {
+                    stack.push((item, next_depth));
+                }
+            }
+            serde_json::Value::Object(map) => {
+                let next_depth = depth.saturating_add(1);
+                for (k, v) in map {
+                    if k.as_bytes().contains(&0) {
+                        return Err(ScanFinding::PromptInjection {
+                            rule: "null_byte_key_smuggling".to_string(),
+                        }
+                        .into_error());
+                    }
+                    stack.push((v, next_depth));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn scan_egress_str(
+    text: &str,
+    parent_key: Option<&str>,
+    extra_blocked_substrings: &[String],
+    host_path_filter: HostPathFilter,
+) -> Option<ScanFinding> {
+    for &(prefix, rule) in SECRET_PREFIXES {
+        if contains_secret_token(text, prefix) {
+            return Some(ScanFinding::SecretExfiltration {
+                rule: rule.to_string(),
+            });
+        }
+    }
+
+    if contains_bearer_token(text) {
+        return Some(ScanFinding::SecretExfiltration {
+            rule: "bearer_authorization_token".to_string(),
+        });
+    }
+
+    if contains_jwt_token(text) {
+        return Some(ScanFinding::SecretExfiltration {
+            rule: "jwt_token".to_string(),
+        });
+    }
+
+    if contains_url_embedded_credentials(text) {
+        return Some(ScanFinding::SecretExfiltration {
+            rule: "url_embedded_credentials".to_string(),
+        });
+    }
+
+    if let Some(key) = parent_key {
+        let key_lower = key.to_ascii_lowercase();
+        let is_sensitive_key = SENSITIVE_KEY_NAMES
+            .iter()
+            .any(|&cand| key_lower == cand || key_lower.ends_with(&format!("_{cand}")));
+        if is_sensitive_key && text.trim().len() >= 8 {
+            return Some(ScanFinding::SecretExfiltration {
+                rule: format!("sensitive_field:{key_lower}"),
+            });
+        }
+    }
+
+    for pat in extra_blocked_substrings {
+        if !pat.is_empty() && text.contains(pat.as_str()) {
+            return Some(ScanFinding::SecretExfiltration {
+                rule: format!("policy_egress_rule:{pat}"),
+            });
+        }
+    }
+
+    match host_path_filter {
+        HostPathFilter::BlockSensitiveHostPaths => {
+            for &path_pat in SENSITIVE_HOST_PATHS {
+                if text.contains(path_pat) {
+                    return Some(ScanFinding::HostPathLeak {
+                        rule: path_pat.to_string(),
+                    });
+                }
+            }
+        }
+        HostPathFilter::AllowHostPaths => {}
+    }
+
+    None
+}
+
+fn contains_secret_token(text: &str, prefix: &str) -> bool {
+    if prefix.starts_with("-----BEGIN") {
+        return text.contains(prefix);
+    }
+    let mut search = text;
+    while let Some(idx) = search.find(prefix) {
+        let after = &search[idx.saturating_add(prefix.len())..];
+        let token_len = after
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+            .count();
+        if prefix == "AKIA" || prefix == "ASIA" {
+            let is_all_upper_alnum = after
+                .bytes()
+                .take(16)
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit());
+            if token_len >= 16 && is_all_upper_alnum {
+                return true;
+            }
+        } else if token_len >= 12 {
+            return true;
+        }
+        let step = idx.saturating_add(prefix.len());
+        if step >= search.len() {
+            break;
+        }
+        search = &search[step..];
+    }
+    false
+}
+
+fn contains_bearer_token(text: &str) -> bool {
+    let mut search = text;
+    while let Some(idx) = search.find("Bearer ") {
+        let after = &search[idx.saturating_add(7)..];
+        let tok_len = after
+            .bytes()
+            .take_while(|b| {
+                b.is_ascii_alphanumeric() || matches!(*b, b'.' | b'-' | b'_' | b'~' | b'+' | b'/' | b'=')
+            })
+            .count();
+        if tok_len >= 16 {
+            return true;
+        }
+        let step = idx.saturating_add(7);
+        if step >= search.len() {
+            break;
+        }
+        search = &search[step..];
+    }
+    false
+}
+
+fn contains_jwt_token(text: &str) -> bool {
+    let mut search = text;
+    while let Some(idx) = search.find("eyJ") {
+        let candidate = &search[idx..];
+        let tok: &str = match candidate.find(|c: char| {
+            !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        }) {
+            Some(end) => &candidate[..end],
+            None => candidate,
+        };
+        let mut parts = tok.split('.');
+        let p1 = parts.next();
+        let p2 = parts.next();
+        let p3 = parts.next();
+        let p4 = parts.next();
+        if let (Some(a), Some(b), Some(c), None) = (p1, p2, p3, p4) {
+            if a.len() >= 10 && b.len() >= 10 && c.len() >= 10 {
+                return true;
+            }
+        }
+        let step = idx.saturating_add(3);
+        if step >= search.len() {
+            break;
+        }
+        search = &search[step..];
+    }
+    false
+}
+
+fn contains_url_embedded_credentials(text: &str) -> bool {
+    let mut search = text;
+    while let Some(idx) = search.find("://") {
+        let after = &search[idx.saturating_add(3)..];
+        let authority_end = after
+            .find(|c: char| matches!(c, '/' | '?' | '#' | ' ' | '\t' | '\n' | '\r' | '"'))
+            .unwrap_or(after.len());
+        let authority = &after[..authority_end];
+        if let Some(at_pos) = authority.find('@') {
+            let userinfo = &authority[..at_pos];
+            if let Some(colon_pos) = userinfo.find(':') {
+                let user = &userinfo[..colon_pos];
+                let pass = &userinfo[colon_pos.saturating_add(1)..];
+                if !user.is_empty() && pass.len() >= 4 {
+                    return true;
+                }
+            }
+        }
+        let step = idx.saturating_add(3);
+        if step >= search.len() {
+            break;
+        }
+        search = &search[step..];
+    }
+    false
+}

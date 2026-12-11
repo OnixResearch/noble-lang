@@ -1,0 +1,39 @@
+[workspace]
+
+[workspace.metadata.octet]
+default_scope = ["-p", "noble-agent-firewall"]
+cargo_check_args = ["--lib", "--bins"]
+
+[package]
+name = "noble-agent-firewall"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Fail-closed JSON-RPC 2.0 MCP security proxy authenticated by proof-carrying .npkg policy bundles (SP 800-208 LMS + keyless BLAKE3 pinned-spec-manifest) with RFC 8259 strict JSON, secret-exfiltration egress filtering, and BLAKE3-chained tamper-evident audit logs."
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lib]
+name = "noble_agent_firewall"
+path = "src/lib.rs"
+
+[[bin]]
+name = "noble-agent-firewall"
+path = "src/main.rs"
+
+[dependencies]
+noble-witness-check = { path = "../../crates/noble-witness-check" }
+noble-pcc = { path = "../../crates/noble-pcc" }
+noble-pcc-core = { path = "../../crates/noble-pcc-core" }
+blake3 = "1.5"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[profile.dev]
+panic = "unwind"
+overflow-checks = true
+
+[profile.release]
+panic = "unwind"
+overflow-checks = true

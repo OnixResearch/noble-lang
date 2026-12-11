@@ -201,6 +201,28 @@ pub open spec fn spec_scheme_registry_unique(bindings: Seq<SchemeBinding>) -> bo
             ==> bindings[i].scheme != bindings[j].scheme
 }
 
+/// Instantiates pairwise disjointness from `spec_valid_disjoint_arena_table`.
+proof fn lemma_disjoint_table_at(arenas: Seq<ArenaDescriptor>, p: int, q: int)
+    requires
+        spec_valid_disjoint_arena_table(arenas),
+        0 <= p < q < arenas.len(),
+    ensures
+        spec_arenas_disjoint(arenas[p], arenas[q]),
+{
+}
+
+/// Instantiates uniqueness from `spec_scheme_registry_unique`.
+proof fn lemma_scheme_registry_unique_at(bindings: Seq<SchemeBinding>, p: int, q: int)
+    requires
+        spec_scheme_registry_unique(bindings),
+        0 <= p < q < bindings.len(),
+        bindings[p].active,
+        bindings[q].active,
+    ensures
+        bindings[p].scheme != bindings[q].scheme,
+{
+}
+
 /// Exact bit-level identities for capability right constants.
 pub proof fn lemma_cap_right_constants_exact()
     ensures
@@ -324,9 +346,17 @@ proof fn lemma_count_update_one(
     let n = before.len();
     let b_init = before.drop_last();
     let a_init = after.drop_last();
+    assert(before.len() > 0 && after.len() > 0);
     if idx == n - 1 {
+        assert(before.last() == before[idx]);
+        assert(after.last() == after[idx]);
+        assert(forall|k: int| 0 <= k < b_init.len() ==> a_init[k] == b_init[k]);
         assert(a_init =~= b_init);
+        assert(spec_count_arenas_owned_by(a_init, sip) == spec_count_arenas_owned_by(b_init, sip));
     } else {
+        assert(b_init[idx] == before[idx]);
+        assert(a_init[idx] == after[idx]);
+        assert(after[n - 1] == before[n - 1]);
         assert(after.last() == before.last());
         assert(forall|k: int| 0 <= k < b_init.len() && k != idx ==> a_init[k] == b_init[k]);
         lemma_count_update_one(b_init, a_init, idx, sip);
@@ -374,11 +404,25 @@ pub proof fn lemma_transfer_preserves_arena_count(
 {
     lemma_count_update_one(before, after, idx, from_sip);
     lemma_count_update_one(before, after, idx, to_sip);
+    if from_sip != to_sip {
+        assert(before[idx].owner_sip == from_sip);
+        assert(after[idx].owner_sip != from_sip);
+        assert(spec_count_arenas_owned_by(after, from_sip) + 1nat == spec_count_arenas_owned_by(before, from_sip));
+        assert(before[idx].owner_sip != to_sip);
+        assert(after[idx].owner_sip == to_sip);
+        assert(spec_count_arenas_owned_by(after, to_sip) == spec_count_arenas_owned_by(before, to_sip) + 1nat);
+    } else {
+        assert(before[idx].owner_sip == from_sip);
+        assert(after[idx].owner_sip == from_sip);
+        assert(spec_count_arenas_owned_by(after, from_sip) == spec_count_arenas_owned_by(before, from_sip));
+    }
     assert forall|other_sip: u16|
         other_sip != from_sip && other_sip != to_sip implies
         #[trigger] spec_count_arenas_owned_by(after, other_sip)
             == spec_count_arenas_owned_by(before, other_sip) by {
         lemma_count_update_one(before, after, idx, other_sip);
+        assert(before[idx].owner_sip != other_sip);
+        assert(after[idx].owner_sip != other_sip);
     };
 }
 
@@ -499,6 +543,7 @@ pub fn validate_arena_table_disjoint(arenas: &[ArenaDescriptor]) -> Result<(), C
         #[cfg_attr(verus_keep_ghost, verus_spec(
             invariant
                 n == arenas.len(),
+                0 <= left as int,
                 left < n,
                 left < right,
                 right <= n,
@@ -513,8 +558,20 @@ pub fn validate_arena_table_disjoint(arenas: &[ArenaDescriptor]) -> Result<(), C
         ))]
         while right < n {
             let b = arenas[right];
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(spec_valid_arena(arenas@[right as int]));
+            }
             let b_end = b.base.saturating_add(b.len);
             if !(a_end <= b.base || b_end <= a.base) {
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    assert(!spec_arenas_disjoint(arenas@[left as int], arenas@[right as int]));
+                    if spec_valid_disjoint_arena_table(arenas@) {
+                        lemma_disjoint_table_at(arenas@, left as int, right as int);
+                    }
+                    assert(!spec_valid_disjoint_arena_table(arenas@));
+                }
                 return Err(CapArenaError::ArenaOverlap);
             }
             right = right.saturating_add(1);
@@ -620,10 +677,31 @@ pub fn transfer_arena_ownership(
         assert(spec_valid_disjoint_arena_table(arenas@)) by {
             assert forall|k: int| 0 <= k < arenas.len() implies #[trigger] spec_valid_arena(arenas[k]) by {
                 assert(spec_valid_arena(old(arenas)[k]));
+                if k == idx as int {
+                    assert(arenas[k].base == old(arenas)[idx as int].base);
+                    assert(arenas[k].len == old(arenas)[idx as int].len);
+                    assert(arenas[k].flags == old(arenas)[idx as int].flags);
+                    assert(spec_valid_arena(arenas[k]));
+                } else {
+                    assert(arenas[k] == old(arenas)[k]);
+                    assert(spec_valid_arena(arenas[k]));
+                }
             };
             assert forall|p: int, q: int| #![trigger arenas[p], arenas[q]]
                 0 <= p < q < arenas.len() implies spec_arenas_disjoint(arenas[p], arenas[q]) by {
                 assert(spec_arenas_disjoint(old(arenas)[p], old(arenas)[q]));
+                if p == idx as int {
+                    assert(arenas[p].base == old(arenas)[p].base);
+                    assert(arenas[p].len == old(arenas)[p].len);
+                    assert(arenas[q] == old(arenas)[q]);
+                } else if q == idx as int {
+                    assert(arenas[p] == old(arenas)[p]);
+                    assert(arenas[q].base == old(arenas)[q].base);
+                    assert(arenas[q].len == old(arenas)[q].len);
+                } else {
+                    assert(arenas[p] == old(arenas)[p]);
+                    assert(arenas[q] == old(arenas)[q]);
+                }
             };
         };
         lemma_transfer_preserves_arena_count(old(arenas)@, arenas@, idx as int, from_sip, to_sip);
@@ -773,7 +851,15 @@ pub fn delegate_cap_handle(
     proof! {
         lemma_cap_right_constants_exact();
     }
-    let src_entry = lookup_cap_handle(table, src_handle, from_sip, CAP_RIGHT_DELEGATE)?;
+    let src_entry = match lookup_cap_handle(table, src_handle, from_sip, CAP_RIGHT_DELEGATE) {
+        Ok(v) => v,
+        Err(e) => return Err(e),
+    };
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(spec_cap_lookup_valid(old(table)@, src_handle, from_sip, CAP_RIGHT_DELEGATE));
+        assert(src_entry == old(table)[src_handle.slot as int]);
+    }
     if dst_slot >= table.len() || dst_slot > (u16::MAX as usize) {
         return Err(CapArenaError::InvalidCapSlot);
     }
@@ -785,10 +871,13 @@ pub fn delegate_cap_handle(
         return Err(CapArenaError::GenerationMismatch);
     }
     let effective_parent_rights = src_entry.rights & src_handle.rights;
-    let child_rights = attenuate_rights(effective_parent_rights, rights_mask)?;
+    let child_rights = match attenuate_rights(effective_parent_rights, rights_mask) {
+        Ok(v) => v,
+        Err(e) => return Err(e),
+    };
     let new_gen = dst_old.gen.saturating_add(1);
     let new_handle = CapHandle {
-        slot: if dst_slot <= u16::MAX as usize { dst_slot as u16 } else { return Err(CapArenaError::InvalidCapSlot); },
+        slot: dst_slot as u16,
         gen: new_gen,
         rights: child_rights,
     };
@@ -807,6 +896,28 @@ pub fn delegate_cap_handle(
             rights_mask,
             CAP_RIGHT_ALL,
         );
+        assert(dst_old == old(table)[dst_slot as int]);
+        assert(dst_slot <= u16::MAX as usize);
+        assert(new_handle.slot as usize == dst_slot);
+        assert(new_handle.gen == old(table)[dst_slot as int].gen + 1);
+        assert(new_handle.gen > old(table)[dst_slot as int].gen);
+        assert(dst_slot as int != src_handle.slot as int);
+        assert(table@[dst_slot as int].active);
+        assert(table@[dst_slot as int].gen == new_handle.gen);
+        assert(table@[dst_slot as int].owner_sip == to_sip);
+        assert(table@[dst_slot as int].arena_id == old(table)[src_handle.slot as int].arena_id);
+        assert(table@[dst_slot as int].rights == new_handle.rights);
+        assert(forall|k: int|
+            0 <= k < table.len() && k != dst_slot as int
+                ==> table@[k] == old(table)[k]);
+        assert forall|stale: CapHandle, sip: u16, req: u32|
+            stale.slot == new_handle.slot
+                && stale.gen <= old(table)[dst_slot as int].gen
+            implies !#[trigger] spec_cap_lookup_valid(table@, stale, sip, req) by {
+            assert((stale.slot as int) == (dst_slot as int));
+            assert(table@[stale.slot as int].gen == new_gen);
+            assert(stale.gen != table@[stale.slot as int].gen);
+        };
     }
     Ok(new_handle)
 }
@@ -820,18 +931,17 @@ pub fn delegate_cap_handle(
     )
 )]
 pub fn scheme_kind_eq(a: SchemeKind, b: SchemeKind) -> bool {
-    matches!(
-        (a, b),
-        (SchemeKind::Tty, SchemeKind::Tty)
-            | (SchemeKind::Sys, SchemeKind::Sys)
-            | (SchemeKind::Net, SchemeKind::Net)
-            | (SchemeKind::Kv, SchemeKind::Kv)
-            | (SchemeKind::Proc, SchemeKind::Proc)
-            | (SchemeKind::Blk, SchemeKind::Blk)
-            | (SchemeKind::Fs, SchemeKind::Fs)
-            | (SchemeKind::Exec, SchemeKind::Exec)
-            | (SchemeKind::Mesh, SchemeKind::Mesh)
-    )
+    match a {
+        SchemeKind::Tty => matches!(b, SchemeKind::Tty),
+        SchemeKind::Sys => matches!(b, SchemeKind::Sys),
+        SchemeKind::Net => matches!(b, SchemeKind::Net),
+        SchemeKind::Kv => matches!(b, SchemeKind::Kv),
+        SchemeKind::Proc => matches!(b, SchemeKind::Proc),
+        SchemeKind::Blk => matches!(b, SchemeKind::Blk),
+        SchemeKind::Fs => matches!(b, SchemeKind::Fs),
+        SchemeKind::Exec => matches!(b, SchemeKind::Exec),
+        SchemeKind::Mesh => matches!(b, SchemeKind::Mesh),
+    }
 }
 
 /// Validates that no two active entries in `bindings` claim the same [`SchemeKind`].
@@ -868,6 +978,7 @@ pub fn validate_scheme_registry(bindings: &[SchemeBinding]) -> Result<(), CapAre
             #[cfg_attr(verus_keep_ghost, verus_spec(
                 invariant
                     n == bindings.len(),
+                    0 <= i as int,
                     i < n,
                     i < j,
                     j <= n,
@@ -882,8 +993,17 @@ pub fn validate_scheme_registry(bindings: &[SchemeBinding]) -> Result<(), CapAre
             ))]
             while j < n {
                 let b = bindings[j];
-                if b.active && scheme_kind_eq(a.scheme, b.scheme) {
-                    return Err(CapArenaError::DuplicateSchemeBinding);
+                if b.active {
+                    if scheme_kind_eq(a.scheme, b.scheme) {
+                        #[cfg(verus_keep_ghost)]
+                        proof! {
+                            if spec_scheme_registry_unique(bindings@) {
+                                lemma_scheme_registry_unique_at(bindings@, i as int, j as int);
+                            }
+                            assert(!spec_scheme_registry_unique(bindings@));
+                        }
+                        return Err(CapArenaError::DuplicateSchemeBinding);
+                    }
                 }
                 j = j.saturating_add(1);
             }
@@ -950,27 +1070,44 @@ pub fn lookup_scheme_provider(
     ))]
     while i < n {
         let entry = bindings[i];
-        if entry.active && scheme_kind_eq(entry.scheme, scheme) {
-            #[cfg(verus_keep_ghost)]
-            proof! {
-                assert(bindings[i as int] == entry);
-                if spec_scheme_registry_unique(bindings@) {
-                    assert forall|j: int|
-                        0 <= j < bindings.len()
-                            && (#[trigger] bindings[j]).active
-                            && bindings[j].scheme == scheme
-                        implies bindings[j] == entry by {
-                        if j < i as int {
-                            assert(!(bindings[j].active && bindings[j].scheme == scheme));
-                        } else if (i as int) < j {
-                            assert(bindings[i as int].scheme != bindings[j].scheme);
-                        }
-                    };
+        if entry.active {
+            if scheme_kind_eq(entry.scheme, scheme) {
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    assert(bindings[i as int] == entry);
+                    assert(exists|k: int| 0 <= k < bindings.len() && bindings[k] == entry);
+                    if spec_scheme_registry_unique(bindings@) {
+                        assert forall|j: int|
+                            0 <= j < bindings.len()
+                                && (#[trigger] bindings[j]).active
+                                && bindings[j].scheme == scheme
+                            implies bindings[j] == entry by {
+                            if j < i as int {
+                                assert(!(bindings[j].active && bindings[j].scheme == scheme));
+                            } else if (i as int) < j {
+                                assert(bindings[i as int].scheme != bindings[j].scheme);
+                            }
+                        };
+                    }
                 }
+                return Ok(entry);
             }
-            return Ok(entry);
         }
-        i = i.saturating_add(1);
+        let next_i = i.saturating_add(1);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(!(bindings@[i as int].active && bindings@[i as int].scheme == scheme));
+            assert(next_i as int == (i as int) + 1);
+            assert forall|k: int|
+                0 <= k < next_i implies !((#[trigger] bindings[k]).active && bindings[k].scheme == scheme) by {
+                if k < i as int {
+                    assert(!(bindings[k].active && bindings[k].scheme == scheme));
+                } else {
+                    assert(k == i as int);
+                }
+            };
+        }
+        i = next_i;
     }
 
     Err(CapArenaError::SchemeNotBound)
