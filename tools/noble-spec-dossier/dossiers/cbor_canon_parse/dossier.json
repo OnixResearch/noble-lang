@@ -1,0 +1,189 @@
+{
+  "schema": "noble-frozen-spec-dossier-artifact/v2",
+  "frozen": true,
+  "entry_symbol": "noble_cbor_canon_parse",
+  "standard": "IETF RFC 8949 §4.2 Deterministic CBOR",
+  "identity": {
+    "spec_domain": "noble-spec/v1",
+    "spec_sem_id": "noble-rfc8949-cbor-canon-parse-sem/v1",
+    "spec_id": "5c9ff48089cd1f5581ebb99ce2e37628d8f78090170ddef28853ce70883cf485",
+    "contract_id": "59459073c6459720bb19af623a2c81e615a80db6c6636cc89fc29525018ca983",
+    "abi_id": "3e8efe351e2069e6f22c056674fb92e3c424ece26fdfb6fd06a1f8007379420b",
+    "ssa_blake3": "56c6d35d82f66012afbb563ce83980d3682ead028c40e5f20f05d1f9e5e8476f",
+    "lean_module": "verification/gpu-lower/proofs/NobleCborCanonByteProof.lean",
+    "lean_spec_def": "NobleCborCanonByteProof.cborCanonGateSpec"
+  },
+  "spec_canonical_json": "{\"pure_spec_ast\":{\"entry_symbol\":\"noble_cbor_canon_parse\",\"invariants\":[\"forbid_indefinite_length_ai_31\",\"forbid_reserved_additional_info_28_30\",\"enforce_minimal_additional_info_24_25_26_27\",\"forbid_non_canonical_simple_value_lt_32\",\"forbid_truncated_arg_and_payload\",\"forbid_nesting_depth_gt_31\",\"forbid_trailing_junk\"],\"max_depth\":31,\"max_packet_bytes\":4096,\"min_packet_bytes\":1,\"return_codes\":{\"bad_len\":-1,\"depth_overflow\":-6,\"indefinite_ai31\":-2,\"non_canonical_ai\":-4,\"ok\":0,\"reserved_ai28_30\":-3,\"trailing_junk\":-7,\"truncated\":-5,\"unknown_op\":-44},\"standard\":\"RFC-8949-4.2\"},\"spec_sem_id\":\"noble-rfc8949-cbor-canon-parse-sem/v1\"}",
+  "contract_canonical_json": "{\"capabilities\":[\"parse.rfc8949.cbor_canon\"],\"oom_success_region\":{\"max_entry_bytes\":4096,\"min_free_arena_bytes\":4224,\"min_guaranteed_capacity\":1},\"ownership\":{\"disjoint_buffers\":[[\"ctx\",\"io\"]],\"frame_preserved_outside\":[\"ctx[0..32)\"],\"memory_effect\":\"ram_only\"},\"sparse_grades\":{\"mmio_direct\":\"forbidden\",\"termination\":\"total_bounded_step\"},\"spec_id\":\"5c9ff48089cd1f5581ebb99ce2e37628d8f78090170ddef28853ce70883cf485\",\"types\":{\"entry_symbol\":\"noble_cbor_canon_parse\",\"params\":[{\"access\":\"writable_ram\",\"index\":0,\"kind\":\"buf.u8\",\"min_bytes\":128,\"name\":\"ctx\"},{\"access\":\"readonly_ram\",\"index\":1,\"kind\":\"buf.u8\",\"min_bytes\":4096,\"name\":\"io\"},{\"index\":2,\"kind\":\"i64\",\"name\":\"op\"},{\"index\":3,\"kind\":\"i64\",\"name\":\"len\"}],\"ret\":\"i64\"}}",
+  "abi_canonical_json": "{\"allowed_clobbers\":[\"r10\",\"r11\",\"r8\",\"r9\",\"rax\",\"rcx\",\"rdi\",\"rdx\",\"rflags\",\"rsi\"],\"calling_conv\":\"sysv64\",\"contract_id\":\"59459073c6459720bb19af623a2c81e615a80db6c6636cc89fc29525018ca983\",\"max_stack_bytes\":64,\"target\":\"x86_64-linux-sysv\"}",
+  "decision_table": [
+    {
+      "case": "op != 1",
+      "rc": -44,
+      "mutation": "none"
+    },
+    {
+      "case": "len < 1 or len > 4096",
+      "rc": -1,
+      "mutation": "none"
+    },
+    {
+      "case": "indefinite-length item ai=31",
+      "rc": -2,
+      "mutation": "ctx[0..32) audit"
+    },
+    {
+      "case": "reserved additional info ai=28..30",
+      "rc": -3,
+      "mutation": "ctx[0..32) audit"
+    },
+    {
+      "case": "non-canonical ai=24..27 or simple < 32",
+      "rc": -4,
+      "mutation": "ctx[0..32) audit"
+    },
+    {
+      "case": "truncated argument, string payload, or container",
+      "rc": -5,
+      "mutation": "ctx[0..32) audit"
+    },
+    {
+      "case": "container nesting depth > 31",
+      "rc": -6,
+      "mutation": "ctx[0..32) audit"
+    },
+    {
+      "case": "trailing junk after root CBOR item",
+      "rc": -7,
+      "mutation": "ctx[0..32) audit"
+    },
+    {
+      "case": "valid RFC 8949 §4.2 deterministic CBOR item",
+      "rc": 0,
+      "mutation": "ctx[0..32) audit"
+    }
+  ],
+  "dual_spec_agreement": {
+    "agreed": true,
+    "cases_checked": 20,
+    "agreement_blake3": "e2aad3d4ce372de3da4bff128149270fe461105d3c3e06e5831e6f357574c7f3"
+  },
+  "mutation_kill_summary": {
+    "total_mutants": 12,
+    "killed_count": 12,
+    "kill_rate": 1.0,
+    "mutation_evidence_scope": "test_corpus_discriminating_power_only_not_human_intent",
+    "results": [
+      {
+        "id": "M1_allow_bad_op",
+        "description": "Accept op != 1",
+        "killed": true,
+        "killed_by_case": "reject_bad_op",
+        "expected_rc": -44,
+        "mutant_rc": 0,
+        "violated_clause": "op_dispatch_eq_1"
+      },
+      {
+        "id": "M2_allow_empty_buf",
+        "description": "Skip 1..=4096 buffer bounds guard",
+        "killed": true,
+        "killed_by_case": "reject_empty_buf",
+        "expected_rc": -1,
+        "mutant_rc": -5,
+        "violated_clause": "min_cbor_bytes_ge_1"
+      },
+      {
+        "id": "M3_allow_indefinite_ai31",
+        "description": "Accept RFC 8949 indefinite-length ai=31",
+        "killed": true,
+        "killed_by_case": "reject_indefinite_array_ai31",
+        "expected_rc": -2,
+        "mutant_rc": -7,
+        "violated_clause": "rfc8949_4_2_1_forbid_indefinite_ai31"
+      },
+      {
+        "id": "M4_allow_reserved_ai28_30",
+        "description": "Accept reserved additional info ai=28..30",
+        "killed": true,
+        "killed_by_case": "reject_reserved_ai28",
+        "expected_rc": -3,
+        "mutant_rc": 0,
+        "violated_clause": "rfc8949_forbid_reserved_ai28_30"
+      },
+      {
+        "id": "M5_allow_non_canon_ai24",
+        "description": "Accept non-canonical ai=24 with val < 24",
+        "killed": true,
+        "killed_by_case": "reject_non_canon_ai24_val23",
+        "expected_rc": -4,
+        "mutant_rc": 0,
+        "violated_clause": "rfc8949_4_2_1_minimal_ai24"
+      },
+      {
+        "id": "M6_allow_non_canon_ai25",
+        "description": "Accept non-canonical ai=25 with val < 256",
+        "killed": true,
+        "killed_by_case": "reject_non_canon_ai25_val255",
+        "expected_rc": -4,
+        "mutant_rc": 0,
+        "violated_clause": "rfc8949_4_2_1_minimal_ai25"
+      },
+      {
+        "id": "M7_allow_non_canon_ai26",
+        "description": "Accept non-canonical ai=26 with val < 65536",
+        "killed": true,
+        "killed_by_case": "reject_non_canon_ai26_val65535",
+        "expected_rc": -4,
+        "mutant_rc": 0,
+        "violated_clause": "rfc8949_4_2_1_minimal_ai26"
+      },
+      {
+        "id": "M8_allow_non_canon_ai27",
+        "description": "Accept non-canonical ai=27 with val < 2^32",
+        "killed": true,
+        "killed_by_case": "reject_non_canon_ai27_val_u32max",
+        "expected_rc": -4,
+        "mutant_rc": 0,
+        "violated_clause": "rfc8949_4_2_1_minimal_ai27"
+      },
+      {
+        "id": "M9_allow_non_canon_simple",
+        "description": "Accept major 7 ai=24 simple value < 32",
+        "killed": true,
+        "killed_by_case": "reject_non_canon_simple_lt32",
+        "expected_rc": -4,
+        "mutant_rc": 0,
+        "violated_clause": "rfc8949_3_3_simple_value_ge_32"
+      },
+      {
+        "id": "M10_allow_truncated_payload",
+        "description": "Accept truncated byte/text string payload",
+        "killed": true,
+        "killed_by_case": "reject_truncated_bstr",
+        "expected_rc": -5,
+        "mutant_rc": 0,
+        "violated_clause": "cbor_payload_within_buffer"
+      },
+      {
+        "id": "M11_allow_depth_overflow",
+        "description": "Accept CBOR nesting depth overflow >= 32",
+        "killed": true,
+        "killed_by_case": "reject_depth_overflow",
+        "expected_rc": -6,
+        "mutant_rc": 0,
+        "violated_clause": "cbor_nesting_depth_le_31"
+      },
+      {
+        "id": "M12_allow_trailing_junk",
+        "description": "Accept trailing bytes after root CBOR item",
+        "killed": true,
+        "killed_by_case": "reject_trailing_junk",
+        "expected_rc": -7,
+        "mutant_rc": 0,
+        "violated_clause": "cbor_single_item_no_trailing_junk"
+      }
+    ]
+  },
+  "verification_tier": "T1_NATIVE_BYTES",
+  "dossier_blake3": "7c355949aac9f764c9f4889c012e1c4150f08c9d8d48053c6893306fd98846a4"
+}

@@ -1,0 +1,171 @@
+{
+  "schema": "noble-frozen-spec-dossier-artifact/v2",
+  "frozen": true,
+  "entry_symbol": "noble_asn1_der_parse",
+  "standard": "ITU-T X.690 / RFC 5280 ASN.1 DER",
+  "identity": {
+    "spec_domain": "noble-spec/v1",
+    "spec_sem_id": "noble-x690-asn1-der-parse-sem/v1",
+    "spec_id": "5ad5607c67e0a6cde30d4d65c44ce73df129b7e74fea9f23c459525d61054b56",
+    "contract_id": "f1ae8e628c02db93570b1a326eef38ac852129a23838e66112021790109fd511",
+    "abi_id": "93f2988140b3ee5215b97a119d43d8ac50b4cc52bbe58ada68f97180880f0203",
+    "ssa_blake3": "d07effd39253be0b8e76f5c66b78604679c5f3f53bf62dbd4f1d63d6caee640c",
+    "lean_module": "verification/gpu-lower/proofs/NobleAsn1DerByteProof.lean",
+    "lean_spec_def": "NobleAsn1DerByteProof.asn1DerGateSpec"
+  },
+  "spec_canonical_json": "{\"pure_spec_ast\":{\"entry_symbol\":\"noble_asn1_der_parse\",\"invariants\":[\"forbid_indefinite_length_0x80\",\"forbid_non_minimal_long_form_length_lt_128\",\"forbid_leading_zero_long_form_length\",\"forbid_len_octets_gt_4_and_0xff\",\"forbid_high_tag_overflow_and_non_minimal_base128\",\"forbid_length_exceeding_remaining_buffer\",\"forbid_nesting_depth_gt_31\",\"forbid_trailing_junk\"],\"max_depth\":31,\"max_len_octets\":4,\"max_packet_bytes\":4096,\"min_packet_bytes\":2,\"return_codes\":{\"bad_high_tag\":-4,\"bad_len\":-1,\"depth_overflow\":-6,\"indefinite_len\":-2,\"non_minimal_or_bad_len\":-3,\"ok\":0,\"trailing_junk\":-7,\"truncated\":-5,\"unknown_op\":-44},\"standard\":\"X.690-DER\"},\"spec_sem_id\":\"noble-x690-asn1-der-parse-sem/v1\"}",
+  "contract_canonical_json": "{\"capabilities\":[\"parse.x690.asn1_der\"],\"oom_success_region\":{\"max_entry_bytes\":4096,\"min_free_arena_bytes\":4224,\"min_guaranteed_capacity\":1},\"ownership\":{\"disjoint_buffers\":[[\"ctx\",\"io\"]],\"frame_preserved_outside\":[\"ctx[0..32)\"],\"memory_effect\":\"ram_only\"},\"sparse_grades\":{\"mmio_direct\":\"forbidden\",\"termination\":\"total_bounded_step\"},\"spec_id\":\"5ad5607c67e0a6cde30d4d65c44ce73df129b7e74fea9f23c459525d61054b56\",\"types\":{\"entry_symbol\":\"noble_asn1_der_parse\",\"params\":[{\"access\":\"writable_ram\",\"index\":0,\"kind\":\"buf.u8\",\"min_bytes\":128,\"name\":\"ctx\"},{\"access\":\"readonly_ram\",\"index\":1,\"kind\":\"buf.u8\",\"min_bytes\":4096,\"name\":\"io\"},{\"index\":2,\"kind\":\"i64\",\"name\":\"op\"},{\"index\":3,\"kind\":\"i64\",\"name\":\"len\"}],\"ret\":\"i64\"}}",
+  "abi_canonical_json": "{\"allowed_clobbers\":[\"r10\",\"r11\",\"r8\",\"r9\",\"rax\",\"rcx\",\"rdi\",\"rdx\",\"rflags\",\"rsi\"],\"calling_conv\":\"sysv64\",\"contract_id\":\"f1ae8e628c02db93570b1a326eef38ac852129a23838e66112021790109fd511\",\"max_stack_bytes\":64,\"target\":\"x86_64-linux-sysv\"}",
+  "decision_table": [
+    {
+      "case": "op != 1",
+      "rc": -44,
+      "mutation": "none"
+    },
+    {
+      "case": "len < 2 or len > 4096",
+      "rc": -1,
+      "mutation": "none"
+    },
+    {
+      "case": "indefinite length 0x80",
+      "rc": -2,
+      "mutation": "ctx[0..32) audit"
+    },
+    {
+      "case": "non-minimal long-form length / leading zero / len_octets > 4 / 0xFF",
+      "rc": -3,
+      "mutation": "ctx[0..32) audit"
+    },
+    {
+      "case": "high-tag-number overflow or non-minimal base-128",
+      "rc": -4,
+      "mutation": "ctx[0..32) audit"
+    },
+    {
+      "case": "truncated header or content_len > remaining",
+      "rc": -5,
+      "mutation": "ctx[0..32) audit"
+    },
+    {
+      "case": "constructed nesting depth > 31",
+      "rc": -6,
+      "mutation": "ctx[0..32) audit"
+    },
+    {
+      "case": "trailing junk or unclosed container",
+      "rc": -7,
+      "mutation": "ctx[0..32) audit"
+    },
+    {
+      "case": "valid strict DER TLV tree",
+      "rc": 0,
+      "mutation": "ctx[0..32) audit"
+    }
+  ],
+  "dual_spec_agreement": {
+    "agreed": true,
+    "cases_checked": 18,
+    "agreement_blake3": "0bbd6513027fd44f1c09fd789289f844b75f71a2ef7fc759775f6086ef3c148c"
+  },
+  "mutation_kill_summary": {
+    "total_mutants": 10,
+    "killed_count": 10,
+    "kill_rate": 1.0,
+    "mutation_evidence_scope": "test_corpus_discriminating_power_only_not_human_intent",
+    "results": [
+      {
+        "id": "M1_allow_bad_op",
+        "description": "Accept op != 1",
+        "killed": true,
+        "killed_by_case": "reject_bad_op",
+        "expected_rc": -44,
+        "mutant_rc": 0,
+        "violated_clause": "op_dispatch_eq_1"
+      },
+      {
+        "id": "M2_allow_short_buf",
+        "description": "Skip min/max buffer length guard",
+        "killed": true,
+        "killed_by_case": "reject_short_len_1",
+        "expected_rc": -1,
+        "mutant_rc": -5,
+        "violated_clause": "min_tlv_bytes_ge_2"
+      },
+      {
+        "id": "M3_allow_indefinite_0x80",
+        "description": "Accept DER indefinite length 0x80",
+        "killed": true,
+        "killed_by_case": "reject_indefinite_length_0x80",
+        "expected_rc": -2,
+        "mutant_rc": -7,
+        "violated_clause": "x690_10_1_forbid_indefinite_length"
+      },
+      {
+        "id": "M4_allow_non_minimal_long_len",
+        "description": "Accept long-form length for content < 128",
+        "killed": true,
+        "killed_by_case": "reject_non_minimal_long_len_127",
+        "expected_rc": -3,
+        "mutant_rc": 0,
+        "violated_clause": "x690_10_1_minimal_length_encoding"
+      },
+      {
+        "id": "M5_allow_leading_zero_len",
+        "description": "Accept leading 0x00 octet in multi-byte length",
+        "killed": true,
+        "killed_by_case": "reject_leading_zero_long_len",
+        "expected_rc": -3,
+        "mutant_rc": 0,
+        "violated_clause": "x690_10_1_no_leading_zero_length"
+      },
+      {
+        "id": "M6_allow_len_octs_gt4",
+        "description": "Accept length-of-length > 4 or 0xFF",
+        "killed": true,
+        "killed_by_case": "reject_len_octets_gt4",
+        "expected_rc": -3,
+        "mutant_rc": -5,
+        "violated_clause": "der_len_octets_le_4"
+      },
+      {
+        "id": "M7_allow_bad_high_tag",
+        "description": "Accept non-minimal or overflowing high-tag-number",
+        "killed": true,
+        "killed_by_case": "reject_high_tag_non_minimal_lt31",
+        "expected_rc": -4,
+        "mutant_rc": 0,
+        "violated_clause": "x690_8_1_2_4_high_tag_ge_31"
+      },
+      {
+        "id": "M8_allow_truncated_payload",
+        "description": "Accept content_len exceeding remaining buffer",
+        "killed": true,
+        "killed_by_case": "reject_truncated_payload",
+        "expected_rc": -5,
+        "mutant_rc": 0,
+        "violated_clause": "tlv_length_within_remaining_buffer"
+      },
+      {
+        "id": "M9_allow_depth_overflow",
+        "description": "Accept ASN.1 nesting depth >= 32",
+        "killed": true,
+        "killed_by_case": "reject_depth_overflow_32",
+        "expected_rc": -6,
+        "mutant_rc": 0,
+        "violated_clause": "der_nesting_depth_le_31"
+      },
+      {
+        "id": "M10_allow_trailing_junk",
+        "description": "Accept trailing bytes after root DER TLV",
+        "killed": true,
+        "killed_by_case": "reject_trailing_junk",
+        "expected_rc": -7,
+        "mutant_rc": 0,
+        "violated_clause": "der_no_trailing_junk"
+      }
+    ]
+  },
+  "verification_tier": "T1_NATIVE_BYTES",
+  "dossier_blake3": "49754400dc8ba13506e32db2276f8009234d719ac4930b235ecc5c3ec49edf23"
+}

@@ -1,0 +1,429 @@
+// Generated deterministically by tools/noble-rust-to-nssa from `noble_asn1_der_parse` (UNTRUSTED transpiler; TCB verifies ONLY this .nssa + frozen spec_id).
+@pre writable_const 0 512
+@pre readable_const 1 4096
+fn noble_asn1_der_parse(buf.u8 %ctx, buf.u8 %io, %op: i64, %len: i64) -> i64 {
+  %t0 = const 44
+  %t1 = const 0
+  %t2 = i64.sub %t1, %t0
+  let mut %rc = copy %t2
+  %t3 = const 1
+  %t4 = i64.eq %op, %t3
+  if %t4 {
+    %ulen = copy %len
+    %t5 = const 2
+    %t6 = i64.uge %ulen, %t5
+    %t7 = const 4096
+    %t8 = i64.ule %ulen, %t7
+    %t10 = const 0
+    %t11 = i64.ne %t6, %t10
+    %t12 = i64.ne %t8, %t10
+    %t9 = i64.and %t11, %t12
+    if %t9 {
+      %t13 = const 0
+      let mut %err = copy %t13
+      %t14 = const 0
+      let mut %off = copy %t14
+      %t15 = const 0
+      let mut %depth = copy %t15
+      %t16 = const 0
+      let mut %max_depth = copy %t16
+      %t17 = const 0
+      let mut %tlv_count = copy %t17
+      %t18 = const 0
+      let mut %done = copy %t18
+      %t19 = const 2048
+      for %_step in 0..%t19 {
+        %t20 = const 0
+        %t21 = i64.ne %err, %t20
+        %t22 = const 0
+        %t23 = i64.ne %done, %t22
+        %t25 = const 0
+        %t26 = i64.ne %t21, %t25
+        %t27 = i64.ne %t23, %t25
+        %t24 = i64.or %t26, %t27
+        break_if %t24
+        %t28 = const 32
+        for %_pop in 0..%t28 {
+          %t29 = const 0
+          %t30 = i64.eq %depth, %t29
+          %t31 = const 0
+          %t32 = i64.ne %err, %t31
+          %t34 = const 0
+          %t35 = i64.ne %t30, %t34
+          %t36 = i64.ne %t32, %t34
+          %t33 = i64.or %t35, %t36
+          break_if %t33
+          %t37 = const 32
+          %t38 = const 1
+          %t39 = i64.sub %depth, %t38
+          %t40 = const 3
+          %t41 = i64.shl %t39, %t40
+          %t42 = i64.add %t37, %t41
+          %top_slot = copy %t42
+          %t43 = buf.load.u64 %ctx, %top_slot
+          %top_end = copy %t43
+          %t44 = i64.eq %off, %top_end
+          if %t44 {
+            %t45 = const 1
+            %t46 = i64.sub %depth, %t45
+            %depth = copy %t46
+          } else {
+            %t47 = i64.ugt %off, %top_end
+            if %t47 {
+              %t48 = const 7
+              %t49 = const 0
+              %t50 = i64.sub %t49, %t48
+              %err = copy %t50
+            } else {
+              %t51 = const 1
+              break_if %t51
+            }
+          }
+        }
+        %t52 = const 0
+        %t53 = i64.eq %err, %t52
+        if %t53 {
+          %t54 = const 0
+          %t55 = i64.eq %depth, %t54
+          %t56 = const 0
+          %t57 = i64.ugt %tlv_count, %t56
+          %t59 = const 0
+          %t60 = i64.ne %t55, %t59
+          %t61 = i64.ne %t57, %t59
+          %t58 = i64.and %t60, %t61
+          if %t58 {
+            %t62 = i64.ne %off, %ulen
+            if %t62 {
+              %t63 = const 7
+              %t64 = const 0
+              %t65 = i64.sub %t64, %t63
+              %err = copy %t65
+            } else {
+              %t66 = const 1
+              %done = copy %t66
+            }
+          } else {
+            %t67 = i64.uge %off, %ulen
+            if %t67 {
+              %t68 = const 5
+              %t69 = const 0
+              %t70 = i64.sub %t69, %t68
+              %err = copy %t70
+            } else {
+              let mut %cur_limit = copy %ulen
+              %t71 = const 0
+              %t72 = i64.ne %depth, %t71
+              if %t72 {
+                %t73 = const 32
+                %t74 = const 1
+                %t75 = i64.sub %depth, %t74
+                %t76 = const 3
+                %t77 = i64.shl %t75, %t76
+                %t78 = i64.add %t73, %t77
+                %lim_slot = copy %t78
+                %t79 = buf.load.u64 %ctx, %lim_slot
+                %cur_limit = copy %t79
+              }
+              %t80 = const 4095
+              %t81 = i64.and %off, %t80
+              %t82 = buf.load.u8 %io, %t81
+              %tag = copy %t82
+              %t83 = const 1
+              %t84 = i64.add %off, %t83
+              %off = copy %t84
+              %t85 = const 5
+              %t86 = i64.shr %tag, %t85
+              %t87 = const 1
+              %t88 = i64.and %t86, %t87
+              %is_constructed = copy %t88
+              %t89 = const 31
+              %t90 = i64.and %tag, %t89
+              %tag_low = copy %t90
+              %t91 = const 31
+              %t92 = i64.eq %tag_low, %t91
+              if %t92 {
+                %t93 = const 0
+                let mut %tag_val = copy %t93
+                %t94 = const 0
+                let mut %tag_done = copy %t94
+                %t95 = const 4
+                for %ti in 0..%t95 {
+                  %t96 = const 0
+                  %t97 = i64.ne %tag_done, %t96
+                  %t98 = const 0
+                  %t99 = i64.ne %err, %t98
+                  %t101 = const 0
+                  %t102 = i64.ne %t97, %t101
+                  %t103 = i64.ne %t99, %t101
+                  %t100 = i64.or %t102, %t103
+                  break_if %t100
+                  %t104 = i64.uge %off, %cur_limit
+                  if %t104 {
+                    %t105 = const 4
+                    %t106 = const 0
+                    %t107 = i64.sub %t106, %t105
+                    %err = copy %t107
+                  } else {
+                    %t108 = const 4095
+                    %t109 = i64.and %off, %t108
+                    %t110 = buf.load.u8 %io, %t109
+                    %tb = copy %t110
+                    %t111 = const 1
+                    %t112 = i64.add %off, %t111
+                    %off = copy %t112
+                    %t113 = const 0
+                    %t114 = i64.eq %ti, %t113
+                    %t115 = const 127
+                    %t116 = i64.and %tb, %t115
+                    %t117 = const 0
+                    %t118 = i64.eq %t116, %t117
+                    %t120 = const 0
+                    %t121 = i64.ne %t114, %t120
+                    %t122 = i64.ne %t118, %t120
+                    %t119 = i64.and %t121, %t122
+                    if %t119 {
+                      %t123 = const 4
+                      %t124 = const 0
+                      %t125 = i64.sub %t124, %t123
+                      %err = copy %t125
+                    } else {
+                      %t126 = const 7
+                      %t127 = i64.shl %tag_val, %t126
+                      %t128 = const 127
+                      %t129 = i64.and %tb, %t128
+                      %t130 = i64.or %t127, %t129
+                      %tag_val = copy %t130
+                      %t131 = const 128
+                      %t132 = i64.and %tb, %t131
+                      %t133 = const 0
+                      %t134 = i64.eq %t132, %t133
+                      if %t134 {
+                        %t135 = const 1
+                        %tag_done = copy %t135
+                      }
+                    }
+                  }
+                }
+                %t136 = const 0
+                %t137 = i64.eq %err, %t136
+                %t138 = const 0
+                %t139 = i64.eq %tag_done, %t138
+                %t140 = const 31
+                %t141 = i64.ult %tag_val, %t140
+                %t143 = const 0
+                %t144 = i64.ne %t139, %t143
+                %t145 = i64.ne %t141, %t143
+                %t142 = i64.or %t144, %t145
+                %t147 = const 0
+                %t148 = i64.ne %t137, %t147
+                %t149 = i64.ne %t142, %t147
+                %t146 = i64.and %t148, %t149
+                if %t146 {
+                  %t150 = const 4
+                  %t151 = const 0
+                  %t152 = i64.sub %t151, %t150
+                  %err = copy %t152
+                }
+              }
+              %t153 = const 0
+              %t154 = i64.eq %err, %t153
+              if %t154 {
+                %t155 = i64.uge %off, %cur_limit
+                if %t155 {
+                  %t156 = const 5
+                  %t157 = const 0
+                  %t158 = i64.sub %t157, %t156
+                  %err = copy %t158
+                } else {
+                  %t159 = const 4095
+                  %t160 = i64.and %off, %t159
+                  %t161 = buf.load.u8 %io, %t160
+                  %len_byte = copy %t161
+                  %t162 = const 1
+                  %t163 = i64.add %off, %t162
+                  %off = copy %t163
+                  %t164 = const 0
+                  let mut %content_len = copy %t164
+                  %t165 = const 128
+                  %t166 = i64.eq %len_byte, %t165
+                  if %t166 {
+                    %t167 = const 2
+                    %t168 = const 0
+                    %t169 = i64.sub %t168, %t167
+                    %err = copy %t169
+                  } else {
+                    %t170 = const 255
+                    %t171 = i64.eq %len_byte, %t170
+                    if %t171 {
+                      %t172 = const 3
+                      %t173 = const 0
+                      %t174 = i64.sub %t173, %t172
+                      %err = copy %t174
+                    } else {
+                      %t175 = const 128
+                      %t176 = i64.ult %len_byte, %t175
+                      if %t176 {
+                        %content_len = copy %len_byte
+                      } else {
+                        %t177 = const 127
+                        %t178 = i64.and %len_byte, %t177
+                        %num_octs = copy %t178
+                        %t179 = const 4
+                        %t180 = i64.ugt %num_octs, %t179
+                        if %t180 {
+                          %t181 = const 3
+                          %t182 = const 0
+                          %t183 = i64.sub %t182, %t181
+                          %err = copy %t183
+                        } else {
+                          %t184 = i64.add %off, %num_octs
+                          %t185 = i64.ugt %t184, %cur_limit
+                          if %t185 {
+                            %t186 = const 5
+                            %t187 = const 0
+                            %t188 = i64.sub %t187, %t186
+                            %err = copy %t188
+                          } else {
+                            %t189 = const 4095
+                            %t190 = i64.and %off, %t189
+                            %t191 = buf.load.u8 %io, %t190
+                            %first_oct = copy %t191
+                            %t192 = const 1
+                            %t193 = i64.ugt %num_octs, %t192
+                            %t194 = const 0
+                            %t195 = i64.eq %first_oct, %t194
+                            %t197 = const 0
+                            %t198 = i64.ne %t193, %t197
+                            %t199 = i64.ne %t195, %t197
+                            %t196 = i64.and %t198, %t199
+                            if %t196 {
+                              %t200 = const 3
+                              %t201 = const 0
+                              %t202 = i64.sub %t201, %t200
+                              %err = copy %t202
+                            } else {
+                              for %_li in 0..%num_octs {
+                                %t203 = const 4095
+                                %t204 = i64.and %off, %t203
+                                %t205 = buf.load.u8 %io, %t204
+                                %lb = copy %t205
+                                %t206 = const 8
+                                %t207 = i64.shl %content_len, %t206
+                                %t208 = i64.or %t207, %lb
+                                %content_len = copy %t208
+                                %t209 = const 1
+                                %t210 = i64.add %off, %t209
+                                %off = copy %t210
+                              }
+                              %t211 = const 128
+                              %t212 = i64.ult %content_len, %t211
+                              if %t212 {
+                                %t213 = const 3
+                                %t214 = const 0
+                                %t215 = i64.sub %t214, %t213
+                                %err = copy %t215
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                  %t216 = const 0
+                  %t217 = i64.eq %err, %t216
+                  if %t217 {
+                    %t218 = i64.sub %cur_limit, %off
+                    %rem_avail = copy %t218
+                    %t219 = i64.ugt %content_len, %rem_avail
+                    if %t219 {
+                      %t220 = const 5
+                      %t221 = const 0
+                      %t222 = i64.sub %t221, %t220
+                      %err = copy %t222
+                    } else {
+                      %t223 = i64.add %off, %content_len
+                      %tlv_end = copy %t223
+                      %t224 = const 1
+                      %t225 = i64.add %tlv_count, %t224
+                      %tlv_count = copy %t225
+                      %t226 = const 0
+                      %t227 = i64.ne %is_constructed, %t226
+                      if %t227 {
+                        %t228 = const 0
+                        %t229 = i64.ugt %content_len, %t228
+                        if %t229 {
+                          %t230 = const 31
+                          %t231 = i64.uge %depth, %t230
+                          if %t231 {
+                            %t232 = const 6
+                            %t233 = const 0
+                            %t234 = i64.sub %t233, %t232
+                            %err = copy %t234
+                          } else {
+                            %t235 = const 32
+                            %t236 = const 3
+                            %t237 = i64.shl %depth, %t236
+                            %t238 = i64.add %t235, %t237
+                            %push_slot = copy %t238
+                            buf.store.u64 %ctx, %push_slot, %tlv_end
+                            %t239 = const 1
+                            %t240 = i64.add %depth, %t239
+                            %depth = copy %t240
+                            %t241 = i64.ugt %depth, %max_depth
+                            if %t241 {
+                              %max_depth = copy %depth
+                            }
+                          }
+                        }
+                      } else {
+                        %off = copy %tlv_end
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      %t242 = const 0
+      %t243 = i64.eq %err, %t242
+      if %t243 {
+        %t244 = const 0
+        %t245 = i64.ne %depth, %t244
+        %t246 = i64.ne %off, %ulen
+        %t248 = const 0
+        %t249 = i64.ne %t245, %t248
+        %t250 = i64.ne %t246, %t248
+        %t247 = i64.or %t249, %t250
+        %t251 = const 0
+        %t252 = i64.eq %done, %t251
+        %t254 = const 0
+        %t255 = i64.ne %t247, %t254
+        %t256 = i64.ne %t252, %t254
+        %t253 = i64.or %t255, %t256
+        if %t253 {
+          %t257 = const 7
+          %t258 = const 0
+          %t259 = i64.sub %t258, %t257
+          %err = copy %t259
+        }
+      }
+      %rc = copy %err
+      %t260 = const 0
+      buf.store.u64 %ctx, %t260, %rc
+      %t261 = const 8
+      buf.store.u64 %ctx, %t261, %tlv_count
+      %t262 = const 16
+      buf.store.u64 %ctx, %t262, %max_depth
+      %t263 = const 24
+      buf.store.u64 %ctx, %t263, %off
+    } else {
+      %t264 = const 1
+      %t265 = const 0
+      %t266 = i64.sub %t265, %t264
+      %rc = copy %t266
+    }
+  }
+  ret %rc
+}
