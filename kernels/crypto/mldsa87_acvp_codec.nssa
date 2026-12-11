@@ -1,0 +1,467 @@
+// NIST FIPS 204 ML-DSA-87 ACVP BitPack, HintBitUnpack & Z-Norm Gate Kernels (Pure Noble SSA).
+//   - Op 1: SimpleBitPack_10   (FIPS 204 Algorithm 16, 10-bit t1 packing: 256 coeffs -> 320 B;
+//                               rejects any coeff >= 1024 fail-closed with -55 + scrub)
+//   - Op 2: SimpleBitUnpack_10 (FIPS 204 Algorithm 18, 320 B -> 256 coeffs in [0, 1024))
+//   - Op 3: BitPack_20         (FIPS 204 Algorithm 17, 20-bit z packing, gamma1 = 524288:
+//                               256 coeffs in Z_q representing [-(gamma1-1), gamma1] -> 640 B;
+//                               rejects any out-of-range coeff fail-closed with -55 + scrub)
+//   - Op 4: BitUnpack_20       (FIPS 204 Algorithm 19, 640 B -> 256 coeffs in Z_q)
+//   - Op 5: HintBitUnpack      (FIPS 204 Algorithm 21, k = 8, omega = 75, 83 B -> 8x256 B;
+//                               enforces strictly increasing indices, omega <= 75, and zero
+//                               trailing bytes; returns hint count 0..=75, or -55 + full scrub)
+//   - Op 6: ZNormGate          (||z||_inf < gamma1 - beta = 524168 AND all coeffs < q = 8380417;
+//                               writes max_norm to ctx[0..4), returns 0 if valid else -55)
+//
+// Certified mathematically in `verification/gpu-lower/proofs/NobleFipsAcvpCodecSem.lean`
+// and fuzzed live on AMD Zen 5 with PROT_NONE guard pages in `tools/pqc-silicon-harness/`.
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   fn mldsa87_acvp_codec_exec(buf.u8 %ctx, buf.u8 %io, %op: i64, %arg: i64) -> i64
+//   %ctx : writable 64 B
+//     [0..4)      u32 LE max_norm (written by Op 6 ZNormGate)
+//   %io  : writable 4096 B
+//     [0..1024)   256 x u32 LE coefficients (Ops 1..4, 6) OR 83 B encoded hint y (Op 5)
+//     [1024..3072) packed bytes (320 B Ops 1..2, 640 B Ops 3..4) OR unpacked h[8][256] (2048 B Op 5)
+//     [3072..4096) reserved
+//   Unknown %op returns -44.
+@pre writable_const 0 64
+@pre writable_const 1 4096
+fn mldsa87_acvp_codec_exec(buf.u8 %ctx, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c3 = const 3
+  %c4 = const 4
+  %c5 = const 5
+  %c6 = const 6
+  %c8 = const 8
+  %c12 = const 12
+  %c16 = const 16
+  %c40 = const 40
+  %c64 = const 64
+  %c75 = const 75
+  %c80 = const 80
+  %c128 = const 128
+  %c256 = const 256
+  %c320 = const 320
+  %c640 = const 640
+  %c1024 = const 1024
+  %m2 = const 0x03
+  %m4 = const 0x0f
+  %m6 = const 0x3f
+  %m8 = const 0xff
+  %m127 = const 127
+  %m1023 = const 1023
+  %m2047 = const 2047
+  %q = const 8380417
+  %half_q = const 4190208
+  %gamma1 = const 524288
+  %neg_lo = const 7856130
+  %q_plus_g1 = const 8904705
+  %norm_bound = const 524168
+
+  %p_bytes = i64.add %io, %c1024
+  let mut %rc = -44
+
+  %is_op1 = i64.eq %op, %c1
+  %is_op2 = i64.eq %op, %c2
+  %is_op3 = i64.eq %op, %c3
+  %is_op4 = i64.eq %op, %c4
+  %is_op5 = i64.eq %op, %c5
+  %is_op6 = i64.eq %op, %c6
+
+  // Op 1: SimpleBitPack_10 (FIPS 204 Algorithm 16, 256 x 10-bit -> 320 B)
+  if %is_op1 {
+    let mut %bad1 = 0
+    for %g1 in 0..%c64 {
+      %f1_0_raw = i64.shl %g1, %c4
+      %f1_0 = i64.and %f1_0_raw, %m1023
+      %f1_1_raw = i64.add %f1_0_raw, %c4
+      %f1_1 = i64.and %f1_1_raw, %m1023
+      %f1_2_raw = i64.add %f1_0_raw, %c8
+      %f1_2 = i64.and %f1_2_raw, %m1023
+      %f1_3_raw = i64.add %f1_0_raw, %c12
+      %f1_3 = i64.and %f1_3_raw, %m1023
+
+      %x0 = buf.load.u32 %io, %f1_0
+      %x1 = buf.load.u32 %io, %f1_1
+      %x2 = buf.load.u32 %io, %f1_2
+      %x3 = buf.load.u32 %io, %f1_3
+
+      %b0_oob = i64.uge %x0, %c1024
+      %b1_oob = i64.uge %x1, %c1024
+      %b2_oob = i64.uge %x2, %c1024
+      %b3_oob = i64.uge %x3, %c1024
+      %boob01 = i64.or %b0_oob, %b1_oob
+      %boob23 = i64.or %b2_oob, %b3_oob
+      %boob = i64.or %boob01, %boob23
+      %bad1 = i64.or %bad1, %boob
+
+      %p1_b0 = i64.and %x0, %m8
+      %x0_hi = i64.shr %x0, %c8
+      %x0_hi2 = i64.and %x0_hi, %m2
+      %x1_lo6 = i64.and %x1, %m6
+      %x1_lo6_s = i64.shl %x1_lo6, %c2
+      %p1_b1 = i64.or %x0_hi2, %x1_lo6_s
+
+      %x1_hi = i64.shr %x1, %c6
+      %x1_hi4 = i64.and %x1_hi, %m4
+      %x2_lo4 = i64.and %x2, %m4
+      %x2_lo4_s = i64.shl %x2_lo4, %c4
+      %p1_b2 = i64.or %x1_hi4, %x2_lo4_s
+
+      %x2_hi = i64.shr %x2, %c4
+      %x2_hi6 = i64.and %x2_hi, %m6
+      %x3_lo2 = i64.and %x3, %m2
+      %x3_lo2_s = i64.shl %x3_lo2, %c6
+      %p1_b3 = i64.or %x2_hi6, %x3_lo2_s
+
+      %x3_hi = i64.shr %x3, %c2
+      %p1_b4 = i64.and %x3_hi, %m8
+
+      %o1_0_raw = i64.mul %g1, %c5
+      %o1_0 = i64.and %o1_0_raw, %m1023
+      %o1_1_raw = i64.add %o1_0_raw, %c1
+      %o1_1 = i64.and %o1_1_raw, %m1023
+      %o1_2_raw = i64.add %o1_0_raw, %c2
+      %o1_2 = i64.and %o1_2_raw, %m1023
+      %o1_3_raw = i64.add %o1_0_raw, %c3
+      %o1_3 = i64.and %o1_3_raw, %m1023
+      %o1_4_raw = i64.add %o1_0_raw, %c4
+      %o1_4 = i64.and %o1_4_raw, %m1023
+
+      buf.store.u8 %p_bytes, %o1_0, %p1_b0
+      buf.store.u8 %p_bytes, %o1_1, %p1_b1
+      buf.store.u8 %p_bytes, %o1_2, %p1_b2
+      buf.store.u8 %p_bytes, %o1_3, %p1_b3
+      buf.store.u8 %p_bytes, %o1_4, %p1_b4
+    }
+    if %bad1 {
+      for %s1 in 0..%c40 {
+        %s1_raw = i64.shl %s1, %c3
+        %s1_off = i64.and %s1_raw, %m1023
+        buf.store.u64 %p_bytes, %s1_off, %c0
+      }
+      %rc = const -55
+    } else {
+      %rc = copy %c320
+    }
+  } else {
+  }
+
+  // Op 2: SimpleBitUnpack_10 (FIPS 204 Algorithm 18, 320 B -> 256 x 10-bit)
+  if %is_op2 {
+    for %g2 in 0..%c64 {
+      %i2_0_raw = i64.mul %g2, %c5
+      %i2_0 = i64.and %i2_0_raw, %m1023
+      %i2_1_raw = i64.add %i2_0_raw, %c1
+      %i2_1 = i64.and %i2_1_raw, %m1023
+      %i2_2_raw = i64.add %i2_0_raw, %c2
+      %i2_2 = i64.and %i2_2_raw, %m1023
+      %i2_3_raw = i64.add %i2_0_raw, %c3
+      %i2_3 = i64.and %i2_3_raw, %m1023
+      %i2_4_raw = i64.add %i2_0_raw, %c4
+      %i2_4 = i64.and %i2_4_raw, %m1023
+
+      %ub0 = buf.load.u8 %p_bytes, %i2_0
+      %ub1 = buf.load.u8 %p_bytes, %i2_1
+      %ub2 = buf.load.u8 %p_bytes, %i2_2
+      %ub3 = buf.load.u8 %p_bytes, %i2_3
+      %ub4 = buf.load.u8 %p_bytes, %i2_4
+
+      %ub1_lo2 = i64.and %ub1, %m2
+      %ub1_lo2_s = i64.shl %ub1_lo2, %c8
+      %u0 = i64.or %ub0, %ub1_lo2_s
+
+      %ub1_hi6 = i64.shr %ub1, %c2
+      %ub2_lo4 = i64.and %ub2, %m4
+      %ub2_lo4_s = i64.shl %ub2_lo4, %c6
+      %u1 = i64.or %ub1_hi6, %ub2_lo4_s
+
+      %ub2_hi4 = i64.shr %ub2, %c4
+      %ub3_lo6 = i64.and %ub3, %m6
+      %ub3_lo6_s = i64.shl %ub3_lo6, %c4
+      %u2 = i64.or %ub2_hi4, %ub3_lo6_s
+
+      %ub3_hi2 = i64.shr %ub3, %c6
+      %ub4_s = i64.shl %ub4, %c2
+      %u3 = i64.or %ub3_hi2, %ub4_s
+
+      %f2_0_raw = i64.shl %g2, %c4
+      %f2_0 = i64.and %f2_0_raw, %m1023
+      %f2_1_raw = i64.add %f2_0_raw, %c4
+      %f2_1 = i64.and %f2_1_raw, %m1023
+      %f2_2_raw = i64.add %f2_0_raw, %c8
+      %f2_2 = i64.and %f2_2_raw, %m1023
+      %f2_3_raw = i64.add %f2_0_raw, %c12
+      %f2_3 = i64.and %f2_3_raw, %m1023
+
+      buf.store.u32 %io, %f2_0, %u0
+      buf.store.u32 %io, %f2_1, %u1
+      buf.store.u32 %io, %f2_2, %u2
+      buf.store.u32 %io, %f2_3, %u3
+    }
+    %rc = copy %c0
+  } else {
+  }
+
+  // Op 3: BitPack_20 (FIPS 204 Algorithm 17, ML-DSA-87 z in [-(gamma1-1), gamma1] -> 640 B)
+  if %is_op3 {
+    let mut %bad3 = 0
+    for %g3 in 0..%c128 {
+      %f3_0_raw = i64.shl %g3, %c3
+      %f3_0 = i64.and %f3_0_raw, %m1023
+      %f3_1_raw = i64.add %f3_0_raw, %c4
+      %f3_1 = i64.and %f3_1_raw, %m1023
+
+      %z0 = buf.load.u32 %io, %f3_0
+      %z1 = buf.load.u32 %io, %f3_1
+
+      let mut %v0 = 0
+      %z0_pos = i64.ule %z0, %gamma1
+      if %z0_pos {
+        %v0 = i64.sub %gamma1, %z0
+      } else {
+        %z0_ge_lo = i64.uge %z0, %neg_lo
+        %z0_lt_q = i64.ult %z0, %q
+        %z0_neg_ok = i64.and %z0_ge_lo, %z0_lt_q
+        if %z0_neg_ok {
+          %v0 = i64.sub %q_plus_g1, %z0
+        } else {
+          %bad3 = copy %c1
+        }
+      }
+
+      let mut %v1 = 0
+      %z1_pos = i64.ule %z1, %gamma1
+      if %z1_pos {
+        %v1 = i64.sub %gamma1, %z1
+      } else {
+        %z1_ge_lo = i64.uge %z1, %neg_lo
+        %z1_lt_q = i64.ult %z1, %q
+        %z1_neg_ok = i64.and %z1_ge_lo, %z1_lt_q
+        if %z1_neg_ok {
+          %v1 = i64.sub %q_plus_g1, %z1
+        } else {
+          %bad3 = copy %c1
+        }
+      }
+
+      %p3_b0 = i64.and %v0, %m8
+      %v0_s8 = i64.shr %v0, %c8
+      %p3_b1 = i64.and %v0_s8, %m8
+      %v0_s16 = i64.shr %v0, %c16
+      %v0_hi4 = i64.and %v0_s16, %m4
+      %v1_lo4 = i64.and %v1, %m4
+      %v1_lo4_s = i64.shl %v1_lo4, %c4
+      %p3_b2 = i64.or %v0_hi4, %v1_lo4_s
+      %v1_s4 = i64.shr %v1, %c4
+      %p3_b3 = i64.and %v1_s4, %m8
+      %v1_s12 = i64.shr %v1, %c12
+      %p3_b4 = i64.and %v1_s12, %m8
+
+      %o3_0_raw = i64.mul %g3, %c5
+      %o3_0 = i64.and %o3_0_raw, %m1023
+      %o3_1_raw = i64.add %o3_0_raw, %c1
+      %o3_1 = i64.and %o3_1_raw, %m1023
+      %o3_2_raw = i64.add %o3_0_raw, %c2
+      %o3_2 = i64.and %o3_2_raw, %m1023
+      %o3_3_raw = i64.add %o3_0_raw, %c3
+      %o3_3 = i64.and %o3_3_raw, %m1023
+      %o3_4_raw = i64.add %o3_0_raw, %c4
+      %o3_4 = i64.and %o3_4_raw, %m1023
+
+      buf.store.u8 %p_bytes, %o3_0, %p3_b0
+      buf.store.u8 %p_bytes, %o3_1, %p3_b1
+      buf.store.u8 %p_bytes, %o3_2, %p3_b2
+      buf.store.u8 %p_bytes, %o3_3, %p3_b3
+      buf.store.u8 %p_bytes, %o3_4, %p3_b4
+    }
+    if %bad3 {
+      for %s3 in 0..%c80 {
+        %s3_raw = i64.shl %s3, %c3
+        %s3_off = i64.and %s3_raw, %m1023
+        buf.store.u64 %p_bytes, %s3_off, %c0
+      }
+      %rc = const -55
+    } else {
+      %rc = copy %c640
+    }
+  } else {
+  }
+
+  // Op 4: BitUnpack_20 (FIPS 204 Algorithm 19, 640 B -> 256 coeffs in Z_q)
+  if %is_op4 {
+    for %g4 in 0..%c128 {
+      %i4_0_raw = i64.mul %g4, %c5
+      %i4_0 = i64.and %i4_0_raw, %m1023
+      %i4_1_raw = i64.add %i4_0_raw, %c1
+      %i4_1 = i64.and %i4_1_raw, %m1023
+      %i4_2_raw = i64.add %i4_0_raw, %c2
+      %i4_2 = i64.and %i4_2_raw, %m1023
+      %i4_3_raw = i64.add %i4_0_raw, %c3
+      %i4_3 = i64.and %i4_3_raw, %m1023
+      %i4_4_raw = i64.add %i4_0_raw, %c4
+      %i4_4 = i64.and %i4_4_raw, %m1023
+
+      %zb0 = buf.load.u8 %p_bytes, %i4_0
+      %zb1 = buf.load.u8 %p_bytes, %i4_1
+      %zb2 = buf.load.u8 %p_bytes, %i4_2
+      %zb3 = buf.load.u8 %p_bytes, %i4_3
+      %zb4 = buf.load.u8 %p_bytes, %i4_4
+
+      %zb1_s8 = i64.shl %zb1, %c8
+      %zb2_lo4 = i64.and %zb2, %m4
+      %zb2_lo4_s16 = i64.shl %zb2_lo4, %c16
+      %uv0_a = i64.or %zb0, %zb1_s8
+      %uv0 = i64.or %uv0_a, %zb2_lo4_s16
+
+      %zb2_hi4 = i64.shr %zb2, %c4
+      %zb3_s4 = i64.shl %zb3, %c4
+      %zb4_s12 = i64.shl %zb4, %c12
+      %uv1_a = i64.or %zb2_hi4, %zb3_s4
+      %uv1 = i64.or %uv1_a, %zb4_s12
+
+      let mut %uz0 = 0
+      %uv0_le = i64.ule %uv0, %gamma1
+      if %uv0_le {
+        %uz0 = i64.sub %gamma1, %uv0
+      } else {
+        %uz0 = i64.sub %q_plus_g1, %uv0
+      }
+
+      let mut %uz1 = 0
+      %uv1_le = i64.ule %uv1, %gamma1
+      if %uv1_le {
+        %uz1 = i64.sub %gamma1, %uv1
+      } else {
+        %uz1 = i64.sub %q_plus_g1, %uv1
+      }
+
+      %f4_0_raw = i64.shl %g4, %c3
+      %f4_0 = i64.and %f4_0_raw, %m1023
+      %f4_1_raw = i64.add %f4_0_raw, %c4
+      %f4_1 = i64.and %f4_1_raw, %m1023
+      buf.store.u32 %io, %f4_0, %uz0
+      buf.store.u32 %io, %f4_1, %uz1
+    }
+    %rc = copy %c0
+  } else {
+  }
+
+  // Op 5: HintBitUnpack (FIPS 204 Algorithm 21, k = 8, omega = 75, 83 B -> 2048 B)
+  //   Enforces strictly increasing indices per polynomial, total weight <= 75,
+  //   and zero trailing bytes y[index..75). Fail-closed (-55 + 2048 B zero-scrub).
+  if %is_op5 {
+    for %z5 in 0..%c256 {
+      %z5_raw = i64.shl %z5, %c3
+      %z5_off = i64.and %z5_raw, %m2047
+      buf.store.u64 %p_bytes, %z5_off, %c0
+    }
+
+    let mut %index = 0
+    let mut %bad5 = 0
+    for %poly in 0..%c8 {
+      %lim_off = i64.add %c75, %poly
+      %limit = buf.load.u8 %io, %lim_off
+      %lim_lt_idx = i64.ult %limit, %index
+      %lim_gt_om = i64.ugt %limit, %c75
+      %lim_bad = i64.or %lim_lt_idx, %lim_gt_om
+      %bad5 = i64.or %bad5, %lim_bad
+
+      %ok5 = i64.eq %bad5, %c0
+      if %ok5 {
+        %first = copy %index
+        %cnt = i64.sub %limit, %first
+        %poly_base = i64.shl %poly, %c8
+        for %step in 0..%cnt {
+          %idx_m = i64.and %index, %m127
+          %pos = buf.load.u8 %io, %idx_m
+          %gt_first = i64.ugt %index, %first
+          if %gt_first {
+            %prev_idx = i64.sub %index, %c1
+            %prev_m = i64.and %prev_idx, %m127
+            %prev_pos = buf.load.u8 %io, %prev_m
+            %not_asc = i64.ule %pos, %prev_pos
+            %bad5 = i64.or %bad5, %not_asc
+          } else {
+          }
+          %dst_raw = i64.add %poly_base, %pos
+          %dst_off = i64.and %dst_raw, %m2047
+          buf.store.u8 %p_bytes, %dst_off, %c1
+          %index = i64.add %index, %c1
+        }
+      } else {
+      }
+    }
+
+    %ok5_trail = i64.eq %bad5, %c0
+    if %ok5_trail {
+      %rem = i64.sub %c75, %index
+      for %tr in 0..%rem {
+        %j_raw = i64.add %index, %tr
+        %j_m = i64.and %j_raw, %m127
+        %tb = buf.load.u8 %io, %j_m
+        %tb_nz = i64.ne %tb, %c0
+        %bad5 = i64.or %bad5, %tb_nz
+      }
+    } else {
+    }
+
+    if %bad5 {
+      for %sc5 in 0..%c256 {
+        %sc5_raw = i64.shl %sc5, %c3
+        %sc5_off = i64.and %sc5_raw, %m2047
+        buf.store.u64 %p_bytes, %sc5_off, %c0
+      }
+      %rc = const -55
+    } else {
+      %rc = copy %index
+    }
+  } else {
+  }
+
+  // Op 6: ZNormGate (||z||_inf < gamma1 - beta = 524168 AND all coeffs < q = 8380417)
+  if %is_op6 {
+    let mut %max_norm = 0
+    let mut %bad_range = 0
+    for %i6 in 0..%c256 {
+      %bo6_raw = i64.shl %i6, %c2
+      %bo6 = i64.and %bo6_raw, %m1023
+      %zx = buf.load.u32 %io, %bo6
+      %zx_oob = i64.uge %zx, %q
+      %bad_range = i64.or %bad_range, %zx_oob
+
+      let mut %mag = %zx
+      %zx_gt_half = i64.ugt %zx, %half_q
+      %zx_lt_q = i64.ult %zx, %q
+      %zx_neg = i64.and %zx_gt_half, %zx_lt_q
+      if %zx_neg {
+        %mag = i64.sub %q, %zx
+      } else {
+      }
+
+      %is_new_max = i64.ugt %mag, %max_norm
+      if %is_new_max {
+        %max_norm = copy %mag
+      } else {
+      }
+    }
+
+    if %bad_range {
+      buf.store.u32 %ctx, %c0, %c0
+      %rc = const -55
+    } else {
+      buf.store.u32 %ctx, %c0, %max_norm
+      %norm_ok = i64.ult %max_norm, %norm_bound
+      if %norm_ok {
+        %rc = copy %c0
+      } else {
+        %rc = const -55
+      }
+    }
+  } else {
+  }
+
+  ret %rc
+}

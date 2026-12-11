@@ -1,0 +1,1152 @@
+// Official BLAKE3 Full Streaming Tree & XOF Kernel (Pure Noble SSA, `.nssa`).
+//
+// Implements the complete BLAKE3 streaming state machine (BLAKE3 Spec §2 & §5.1):
+//   - Chunk chaining with exact `CHUNK_START (1)` and `CHUNK_END (2)` flags
+//   - Binary Merkle CV stack (`54 x 32 B` entries, supporting arbitrary inputs up to 2^64 B)
+//     with exact `PARENT (4)` subtree merging whenever `total_chunks` has trailing zeros
+//   - Exact `ROOT (8)` flag placement at tree finalization
+//   - Arbitrary-length streaming (`OP_UPDATE` in chunks up to 4096 B per call)
+//   - Arbitrary multi-block XOF output extraction (`OP_XOF_BLOCK` for any 64-bit counter)
+//   - Single unified 7-round BLAKE3 compression core matching `noble_blake3_compress`
+//
+// Certified mathematically in `verification/gpu-lower/proofs/NobleFipsAcvpCodecSem.lean`
+// and cross-checked bit-for-bit against the Rust `blake3` crate and live AMD Zen 5 silicon.
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   fn blake3_streaming_tree_exec(buf.u8 %ctx, buf.u8 %io, %op: i64, %arg: i64) -> i64
+//   %ctx : writable 2048 B (streaming BLAKE3 hasher state)
+//     [0..32)     key[0..7]            (8 x u32 LE = BLAKE3 IV)
+//     [32..64)    chunk_cv[0..7]       (8 x u32 LE running chunk CV)
+//     [64..72)    chunk_counter        (u64 LE)
+//     [72..136)   block_buf[0..64)     (current block buffer, zero-padded past block_len)
+//     [136..140)  block_len            (u32 LE, 0..=64)
+//     [140..144)  blocks_compressed    (u32 LE, 0..=15)
+//     [144..148)  cv_stack_len         (u32 LE, 0..=54)
+//     [148..152)  base_flags           (u32 LE, 0 for standard hash)
+//     [152..156)  finalized            (u32 LE, 0 = streaming, 1 = root ready)
+//     [160..192)  root_cv[0..7]        (8 x u32 LE saved root output CV)
+//     [192..256)  root_block[0..15]    (16 x u32 LE saved root output block)
+//     [256..260)  root_block_len       (u32 LE)
+//     [260..264)  root_flags           (u32 LE, includes ROOT = 8)
+//     [288..2016) cv_stack[0..54]      (54 x 32 B binary Merkle CV stack)
+//   %io  : writable 4096 B
+//     Op 1 (INIT):      initializes %ctx; returns 0
+//     Op 2 (UPDATE):    ingests %arg bytes (0 <= %arg <= 4096) from %io[0..%arg); returns %arg
+//     Op 3 (FINALIZE):  collapses Merkle CV stack to ROOT, writes XOF block 0 to %io[0..64); returns 64
+//     Op 4 (XOF_BLOCK): writes 64-byte XOF block at counter %arg to %io[0..64); returns 64
+//   Invalid state or %arg returns -22; unknown %op returns -44.
+@pre writable_const 0 2048
+@pre writable_const 1 4096
+fn blake3_streaming_tree_exec(buf.u8 %ctx, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c3 = const 3
+  %c4 = const 4
+  %c5 = const 5
+  %c7 = const 7
+  %c8 = const 8
+  %c12 = const 12
+  %c15 = const 15
+  %c16 = const 16
+  %c20 = const 20
+  %c24 = const 24
+  %c25 = const 25
+  %c28 = const 28
+  %c32 = const 32
+  %c36 = const 36
+  %c40 = const 40
+  %c44 = const 44
+  %c48 = const 48
+  %c52 = const 52
+  %c54 = const 54
+  %c56 = const 56
+  %c60 = const 60
+  %c64 = const 64
+  %c72 = const 72
+  %c136 = const 136
+  %c140 = const 140
+  %c144 = const 144
+  %c148 = const 148
+  %c152 = const 152
+  %c160 = const 160
+  %c164 = const 164
+  %c168 = const 168
+  %c172 = const 172
+  %c176 = const 176
+  %c180 = const 180
+  %c184 = const 184
+  %c188 = const 188
+  %c192 = const 192
+  %c256 = const 256
+  %c260 = const 260
+  %c288 = const 288
+  %c4096 = const 4096
+  %m32 = const 0xffffffff
+  %m63 = const 63
+  %m2047 = const 2047
+  %m4095 = const 4095
+
+  // Official BLAKE3 IV[0..7]
+  %iv0 = const 0x6a09e667
+  %iv1 = const 0xbb67ae85
+  %iv2 = const 0x3c6ef372
+  %iv3 = const 0xa54ff53a
+  %iv4 = const 0x510e527f
+  %iv5 = const 0x9b05688c
+  %iv6 = const 0x1f83d9ab
+  %iv7 = const 0x5be0cd19
+
+  %p_blk = i64.add %ctx, %c72
+  %p_root_blk = i64.add %ctx, %c192
+  %p_stack = i64.add %ctx, %c288
+
+  let mut %rc = -44
+  let mut %run_loop = 0
+  let mut %mode = 0
+  let mut %max_iters = 0
+
+  let mut %pos = 0
+  let mut %cur_ctr = 0
+  let mut %cur_blen = 0
+  let mut %cur_bc = 0
+  let mut %cur_slen = 0
+  let mut %base_flags = 0
+  let mut %total_chunks = 0
+  let mut %err = 0
+  let mut %done = 0
+
+  let mut %pend0 = 0
+  let mut %pend1 = 0
+  let mut %pend2 = 0
+  let mut %pend3 = 0
+  let mut %pend4 = 0
+  let mut %pend5 = 0
+  let mut %pend6 = 0
+  let mut %pend7 = 0
+
+  let mut %out_cv0 = 0
+  let mut %out_cv1 = 0
+  let mut %out_cv2 = 0
+  let mut %out_cv3 = 0
+  let mut %out_cv4 = 0
+  let mut %out_cv5 = 0
+  let mut %out_cv6 = 0
+  let mut %out_cv7 = 0
+  let mut %out_m0 = 0
+  let mut %out_m1 = 0
+  let mut %out_m2 = 0
+  let mut %out_m3 = 0
+  let mut %out_m4 = 0
+  let mut %out_m5 = 0
+  let mut %out_m6 = 0
+  let mut %out_m7 = 0
+  let mut %out_m8 = 0
+  let mut %out_m9 = 0
+  let mut %out_m10 = 0
+  let mut %out_m11 = 0
+  let mut %out_m12 = 0
+  let mut %out_m13 = 0
+  let mut %out_m14 = 0
+  let mut %out_m15 = 0
+  let mut %out_ctr = 0
+  let mut %out_blen = 0
+  let mut %out_flags = 0
+
+  %is_op1 = i64.eq %op, %c1
+  %is_op2 = i64.eq %op, %c2
+  %is_op3 = i64.eq %op, %c3
+  %is_op4 = i64.eq %op, %c4
+
+  // Op 1: INIT
+  if %is_op1 {
+    buf.store.u32 %ctx, %c0, %iv0
+    buf.store.u32 %ctx, %c4, %iv1
+    buf.store.u32 %ctx, %c8, %iv2
+    buf.store.u32 %ctx, %c12, %iv3
+    buf.store.u32 %ctx, %c16, %iv4
+    buf.store.u32 %ctx, %c20, %iv5
+    buf.store.u32 %ctx, %c24, %iv6
+    buf.store.u32 %ctx, %c28, %iv7
+
+    buf.store.u32 %ctx, %c32, %iv0
+    buf.store.u32 %ctx, %c36, %iv1
+    buf.store.u32 %ctx, %c40, %iv2
+    buf.store.u32 %ctx, %c44, %iv3
+    buf.store.u32 %ctx, %c48, %iv4
+    buf.store.u32 %ctx, %c52, %iv5
+    buf.store.u32 %ctx, %c56, %iv6
+    buf.store.u32 %ctx, %c60, %iv7
+
+    buf.store.u64 %ctx, %c64, %c0
+    buf.store.u64 %p_blk, %c0, %c0
+    buf.store.u64 %p_blk, %c8, %c0
+    buf.store.u64 %p_blk, %c16, %c0
+    buf.store.u64 %p_blk, %c24, %c0
+    buf.store.u64 %p_blk, %c32, %c0
+    buf.store.u64 %p_blk, %c40, %c0
+    buf.store.u64 %p_blk, %c48, %c0
+    buf.store.u64 %p_blk, %c56, %c0
+
+    buf.store.u32 %ctx, %c136, %c0
+    buf.store.u32 %ctx, %c140, %c0
+    buf.store.u32 %ctx, %c144, %c0
+    buf.store.u32 %ctx, %c148, %c0
+    buf.store.u32 %ctx, %c152, %c0
+    %rc = copy %c0
+  } else {
+  }
+
+  // Op 2: UPDATE (%arg bytes in %io[0..%arg))
+  if %is_op2 {
+    %fin2 = buf.load.u32 %ctx, %c152
+    %cur_ctr = buf.load.u64 %ctx, %c64
+    %cur_blen = buf.load.u32 %ctx, %c136
+    %cur_bc = buf.load.u32 %ctx, %c140
+    %cur_slen = buf.load.u32 %ctx, %c144
+    %base_flags = buf.load.u32 %ctx, %c148
+
+    %b_arg = i64.ugt %arg, %c4096
+    %b_fin = i64.ne %fin2, %c0
+    %b_bl = i64.ugt %cur_blen, %c64
+    %b_bc = i64.ugt %cur_bc, %c15
+    %b_sl = i64.ugt %cur_slen, %c54
+    %b2_a = i64.or %b_arg, %b_fin
+    %b2_b = i64.or %b_bl, %b_bc
+    %b2_c = i64.or %b2_a, %b2_b
+    %b2_any = i64.or %b2_c, %b_sl
+    if %b2_any {
+      %rc = const -22
+    } else {
+      %mode = copy %c1
+      %max_iters = copy %c256
+      %run_loop = copy %c1
+      %rc = copy %arg
+    }
+  } else {
+  }
+
+  // Op 3: FINALIZE (collapse Merkle CV stack to ROOT + output XOF block 0)
+  if %is_op3 {
+    %fin3 = buf.load.u32 %ctx, %c152
+    %cur_ctr = buf.load.u64 %ctx, %c64
+    %cur_blen = buf.load.u32 %ctx, %c136
+    %cur_bc = buf.load.u32 %ctx, %c140
+    %cur_slen = buf.load.u32 %ctx, %c144
+    %base_flags = buf.load.u32 %ctx, %c148
+
+    %b3_fin = i64.ne %fin3, %c0
+    %b3_bl = i64.ugt %cur_blen, %c64
+    %b3_bc = i64.ugt %cur_bc, %c15
+    %b3_sl = i64.ugt %cur_slen, %c54
+    %b3_a = i64.or %b3_fin, %b3_bl
+    %b3_b = i64.or %b3_bc, %b3_sl
+    %b3_any = i64.or %b3_a, %b3_b
+    if %b3_any {
+      %rc = const -22
+    } else {
+      %out_cv0 = buf.load.u32 %ctx, %c32
+      %out_cv1 = buf.load.u32 %ctx, %c36
+      %out_cv2 = buf.load.u32 %ctx, %c40
+      %out_cv3 = buf.load.u32 %ctx, %c44
+      %out_cv4 = buf.load.u32 %ctx, %c48
+      %out_cv5 = buf.load.u32 %ctx, %c52
+      %out_cv6 = buf.load.u32 %ctx, %c56
+      %out_cv7 = buf.load.u32 %ctx, %c60
+
+      %out_m0 = buf.load.u32 %p_blk, %c0
+      %out_m1 = buf.load.u32 %p_blk, %c4
+      %out_m2 = buf.load.u32 %p_blk, %c8
+      %out_m3 = buf.load.u32 %p_blk, %c12
+      %out_m4 = buf.load.u32 %p_blk, %c16
+      %out_m5 = buf.load.u32 %p_blk, %c20
+      %out_m6 = buf.load.u32 %p_blk, %c24
+      %out_m7 = buf.load.u32 %p_blk, %c28
+      %out_m8 = buf.load.u32 %p_blk, %c32
+      %out_m9 = buf.load.u32 %p_blk, %c36
+      %out_m10 = buf.load.u32 %p_blk, %c40
+      %out_m11 = buf.load.u32 %p_blk, %c44
+      %out_m12 = buf.load.u32 %p_blk, %c48
+      %out_m13 = buf.load.u32 %p_blk, %c52
+      %out_m14 = buf.load.u32 %p_blk, %c56
+      %out_m15 = buf.load.u32 %p_blk, %c60
+
+      %out_ctr = copy %cur_ctr
+      %out_blen = copy %cur_blen
+      %is_bc0 = i64.eq %cur_bc, %c0
+      %f3_start = i64.mul %is_bc0, %c1
+      %f3_a = i64.or %base_flags, %f3_start
+      %out_flags = i64.or %f3_a, %c2
+
+      %mode = copy %c3
+      %max_iters = copy %c64
+      %run_loop = copy %c1
+    }
+  } else {
+  }
+
+  // Op 4: XOF_BLOCK (extract 64-byte output block at counter %arg)
+  if %is_op4 {
+    %fin4 = buf.load.u32 %ctx, %c152
+    %not_fin4 = i64.ne %fin4, %c1
+    if %not_fin4 {
+      %rc = const -22
+    } else {
+      %mode = copy %c4
+      %max_iters = copy %c1
+      %run_loop = copy %c1
+    }
+  } else {
+  }
+
+  // Unified BLAKE3 state-machine + single 7-round compression core
+  if %run_loop {
+    let mut %cv0 = 0
+    let mut %cv1 = 0
+    let mut %cv2 = 0
+    let mut %cv3 = 0
+    let mut %cv4 = 0
+    let mut %cv5 = 0
+    let mut %cv6 = 0
+    let mut %cv7 = 0
+    let mut %m0 = 0
+    let mut %m1 = 0
+    let mut %m2 = 0
+    let mut %m3 = 0
+    let mut %m4 = 0
+    let mut %m5 = 0
+    let mut %m6 = 0
+    let mut %m7 = 0
+    let mut %m8 = 0
+    let mut %m9 = 0
+    let mut %m10 = 0
+    let mut %m11 = 0
+    let mut %m12 = 0
+    let mut %m13 = 0
+    let mut %m14 = 0
+    let mut %m15 = 0
+    let mut %t0 = 0
+    let mut %t1 = 0
+    let mut %blen = 0
+    let mut %flags = 0
+
+    for %step in 0..%max_iters {
+      break_if %done
+
+      let mut %do_compress = 0
+      let mut %post_action = 0
+
+      // Mode 1: UPDATE byte ingestion & full-block flush
+      %is_m1 = i64.eq %mode, %c1
+      if %is_m1 {
+        %pos_done = i64.uge %pos, %arg
+        if %pos_done {
+          %done = copy %c1
+        } else {
+          %blk_not_full = i64.ult %cur_blen, %c64
+          if %blk_not_full {
+            for %cp in 0..%c64 {
+              %cp_p = i64.uge %pos, %arg
+              %cp_b = i64.uge %cur_blen, %c64
+              %cp_stop = i64.or %cp_p, %cp_b
+              break_if %cp_stop
+
+              %pos_m = i64.and %pos, %m4095
+              %byte_in = buf.load.u8 %io, %pos_m
+              %bl_m = i64.and %cur_blen, %m63
+              buf.store.u8 %p_blk, %bl_m, %byte_in
+              %pos = i64.add %pos, %c1
+              %cur_blen = i64.add %cur_blen, %c1
+            }
+            %pos_after = i64.uge %pos, %arg
+            if %pos_after {
+              %done = copy %c1
+            } else {
+            }
+          } else {
+            // Full 64-byte block buffered AND more input bytes remain -> compress block
+            %cv0 = buf.load.u32 %ctx, %c32
+            %cv1 = buf.load.u32 %ctx, %c36
+            %cv2 = buf.load.u32 %ctx, %c40
+            %cv3 = buf.load.u32 %ctx, %c44
+            %cv4 = buf.load.u32 %ctx, %c48
+            %cv5 = buf.load.u32 %ctx, %c52
+            %cv6 = buf.load.u32 %ctx, %c56
+            %cv7 = buf.load.u32 %ctx, %c60
+
+            %m0 = buf.load.u32 %p_blk, %c0
+            %m1 = buf.load.u32 %p_blk, %c4
+            %m2 = buf.load.u32 %p_blk, %c8
+            %m3 = buf.load.u32 %p_blk, %c12
+            %m4 = buf.load.u32 %p_blk, %c16
+            %m5 = buf.load.u32 %p_blk, %c20
+            %m6 = buf.load.u32 %p_blk, %c24
+            %m7 = buf.load.u32 %p_blk, %c28
+            %m8 = buf.load.u32 %p_blk, %c32
+            %m9 = buf.load.u32 %p_blk, %c36
+            %m10 = buf.load.u32 %p_blk, %c40
+            %m11 = buf.load.u32 %p_blk, %c44
+            %m12 = buf.load.u32 %p_blk, %c48
+            %m13 = buf.load.u32 %p_blk, %c52
+            %m14 = buf.load.u32 %p_blk, %c56
+            %m15 = buf.load.u32 %p_blk, %c60
+
+            %t0 = i64.and %cur_ctr, %m32
+            %t1 = i64.shr %cur_ctr, %c32
+            %blen = copy %c64
+            %is_first_blk = i64.eq %cur_bc, %c0
+            %is_last_blk = i64.eq %cur_bc, %c15
+            %fs1 = i64.mul %is_first_blk, %c1
+            %fe1 = i64.mul %is_last_blk, %c2
+            %ft1 = i64.or %base_flags, %fs1
+            %flags = i64.or %ft1, %fe1
+            %do_compress = copy %c1
+            %post_action = copy %c1
+          }
+        }
+      } else {
+      }
+
+      // Mode 2: UPDATE binary Merkle CV stack parent merge loop
+      %is_m2 = i64.eq %mode, %c2
+      if %is_m2 {
+        %tc_lsb = i64.and %total_chunks, %c1
+        %tc_even = i64.eq %tc_lsb, %c0
+        %has_st2 = i64.ugt %cur_slen, %c0
+        %do_merge2 = i64.and %tc_even, %has_st2
+        if %do_merge2 {
+          %cur_slen = i64.sub %cur_slen, %c1
+          %total_chunks = i64.shr %total_chunks, %c1
+
+          %st2_base = i64.shl %cur_slen, %c5
+          %st2_0 = i64.and %st2_base, %m2047
+          %st2_1_raw = i64.add %st2_base, %c4
+          %st2_1 = i64.and %st2_1_raw, %m2047
+          %st2_2_raw = i64.add %st2_base, %c8
+          %st2_2 = i64.and %st2_2_raw, %m2047
+          %st2_3_raw = i64.add %st2_base, %c12
+          %st2_3 = i64.and %st2_3_raw, %m2047
+          %st2_4_raw = i64.add %st2_base, %c16
+          %st2_4 = i64.and %st2_4_raw, %m2047
+          %st2_5_raw = i64.add %st2_base, %c20
+          %st2_5 = i64.and %st2_5_raw, %m2047
+          %st2_6_raw = i64.add %st2_base, %c24
+          %st2_6 = i64.and %st2_6_raw, %m2047
+          %st2_7_raw = i64.add %st2_base, %c28
+          %st2_7 = i64.and %st2_7_raw, %m2047
+
+          %m0 = buf.load.u32 %p_stack, %st2_0
+          %m1 = buf.load.u32 %p_stack, %st2_1
+          %m2 = buf.load.u32 %p_stack, %st2_2
+          %m3 = buf.load.u32 %p_stack, %st2_3
+          %m4 = buf.load.u32 %p_stack, %st2_4
+          %m5 = buf.load.u32 %p_stack, %st2_5
+          %m6 = buf.load.u32 %p_stack, %st2_6
+          %m7 = buf.load.u32 %p_stack, %st2_7
+          %m8 = copy %pend0
+          %m9 = copy %pend1
+          %m10 = copy %pend2
+          %m11 = copy %pend3
+          %m12 = copy %pend4
+          %m13 = copy %pend5
+          %m14 = copy %pend6
+          %m15 = copy %pend7
+
+          %cv0 = buf.load.u32 %ctx, %c0
+          %cv1 = buf.load.u32 %ctx, %c4
+          %cv2 = buf.load.u32 %ctx, %c8
+          %cv3 = buf.load.u32 %ctx, %c12
+          %cv4 = buf.load.u32 %ctx, %c16
+          %cv5 = buf.load.u32 %ctx, %c20
+          %cv6 = buf.load.u32 %ctx, %c24
+          %cv7 = buf.load.u32 %ctx, %c28
+          %t0 = copy %c0
+          %t1 = copy %c0
+          %blen = copy %c64
+          %flags = i64.or %base_flags, %c4
+          %do_compress = copy %c1
+          %post_action = copy %c2
+        } else {
+          // Push pending CV onto cv_stack and start next chunk
+          %st_full = i64.uge %cur_slen, %c54
+          if %st_full {
+            %err = copy %c1
+            %rc = const -22
+            %done = copy %c1
+          } else {
+            %ps_base = i64.shl %cur_slen, %c5
+            %ps_0 = i64.and %ps_base, %m2047
+            %ps_1_raw = i64.add %ps_base, %c4
+            %ps_1 = i64.and %ps_1_raw, %m2047
+            %ps_2_raw = i64.add %ps_base, %c8
+            %ps_2 = i64.and %ps_2_raw, %m2047
+            %ps_3_raw = i64.add %ps_base, %c12
+            %ps_3 = i64.and %ps_3_raw, %m2047
+            %ps_4_raw = i64.add %ps_base, %c16
+            %ps_4 = i64.and %ps_4_raw, %m2047
+            %ps_5_raw = i64.add %ps_base, %c20
+            %ps_5 = i64.and %ps_5_raw, %m2047
+            %ps_6_raw = i64.add %ps_base, %c24
+            %ps_6 = i64.and %ps_6_raw, %m2047
+            %ps_7_raw = i64.add %ps_base, %c28
+            %ps_7 = i64.and %ps_7_raw, %m2047
+
+            buf.store.u32 %p_stack, %ps_0, %pend0
+            buf.store.u32 %p_stack, %ps_1, %pend1
+            buf.store.u32 %p_stack, %ps_2, %pend2
+            buf.store.u32 %p_stack, %ps_3, %pend3
+            buf.store.u32 %p_stack, %ps_4, %pend4
+            buf.store.u32 %p_stack, %ps_5, %pend5
+            buf.store.u32 %p_stack, %ps_6, %pend6
+            buf.store.u32 %p_stack, %ps_7, %pend7
+            %cur_slen = i64.add %cur_slen, %c1
+
+            // Reset chunk state for chunk_counter + 1
+            %rk0 = buf.load.u32 %ctx, %c0
+            %rk1 = buf.load.u32 %ctx, %c4
+            %rk2 = buf.load.u32 %ctx, %c8
+            %rk3 = buf.load.u32 %ctx, %c12
+            %rk4 = buf.load.u32 %ctx, %c16
+            %rk5 = buf.load.u32 %ctx, %c20
+            %rk6 = buf.load.u32 %ctx, %c24
+            %rk7 = buf.load.u32 %ctx, %c28
+            buf.store.u32 %ctx, %c32, %rk0
+            buf.store.u32 %ctx, %c36, %rk1
+            buf.store.u32 %ctx, %c40, %rk2
+            buf.store.u32 %ctx, %c44, %rk3
+            buf.store.u32 %ctx, %c48, %rk4
+            buf.store.u32 %ctx, %c52, %rk5
+            buf.store.u32 %ctx, %c56, %rk6
+            buf.store.u32 %ctx, %c60, %rk7
+
+            %cur_ctr = i64.add %cur_ctr, %c1
+            %cur_bc = copy %c0
+            %cur_blen = copy %c0
+            %mode = copy %c1
+          }
+        }
+      } else {
+      }
+
+      // Mode 3: FINALIZE Merkle stack collapse + ROOT XOF block 0
+      %is_m3 = i64.eq %mode, %c3
+      if %is_m3 {
+        %has_st3 = i64.ugt %cur_slen, %c0
+        if %has_st3 {
+          %cv0 = copy %out_cv0
+          %cv1 = copy %out_cv1
+          %cv2 = copy %out_cv2
+          %cv3 = copy %out_cv3
+          %cv4 = copy %out_cv4
+          %cv5 = copy %out_cv5
+          %cv6 = copy %out_cv6
+          %cv7 = copy %out_cv7
+          %m0 = copy %out_m0
+          %m1 = copy %out_m1
+          %m2 = copy %out_m2
+          %m3 = copy %out_m3
+          %m4 = copy %out_m4
+          %m5 = copy %out_m5
+          %m6 = copy %out_m6
+          %m7 = copy %out_m7
+          %m8 = copy %out_m8
+          %m9 = copy %out_m9
+          %m10 = copy %out_m10
+          %m11 = copy %out_m11
+          %m12 = copy %out_m12
+          %m13 = copy %out_m13
+          %m14 = copy %out_m14
+          %m15 = copy %out_m15
+          %t0 = i64.and %out_ctr, %m32
+          %t1 = i64.shr %out_ctr, %c32
+          %blen = copy %out_blen
+          %flags = copy %out_flags
+          %do_compress = copy %c1
+          %post_action = copy %c3
+        } else {
+          // Stack empty: commit ROOT output node to %ctx and emit XOF block 0
+          %root_f = i64.or %out_flags, %c8
+          buf.store.u32 %ctx, %c160, %out_cv0
+          buf.store.u32 %ctx, %c164, %out_cv1
+          buf.store.u32 %ctx, %c168, %out_cv2
+          buf.store.u32 %ctx, %c172, %out_cv3
+          buf.store.u32 %ctx, %c176, %out_cv4
+          buf.store.u32 %ctx, %c180, %out_cv5
+          buf.store.u32 %ctx, %c184, %out_cv6
+          buf.store.u32 %ctx, %c188, %out_cv7
+
+          buf.store.u32 %p_root_blk, %c0, %out_m0
+          buf.store.u32 %p_root_blk, %c4, %out_m1
+          buf.store.u32 %p_root_blk, %c8, %out_m2
+          buf.store.u32 %p_root_blk, %c12, %out_m3
+          buf.store.u32 %p_root_blk, %c16, %out_m4
+          buf.store.u32 %p_root_blk, %c20, %out_m5
+          buf.store.u32 %p_root_blk, %c24, %out_m6
+          buf.store.u32 %p_root_blk, %c28, %out_m7
+          buf.store.u32 %p_root_blk, %c32, %out_m8
+          buf.store.u32 %p_root_blk, %c36, %out_m9
+          buf.store.u32 %p_root_blk, %c40, %out_m10
+          buf.store.u32 %p_root_blk, %c44, %out_m11
+          buf.store.u32 %p_root_blk, %c48, %out_m12
+          buf.store.u32 %p_root_blk, %c52, %out_m13
+          buf.store.u32 %p_root_blk, %c56, %out_m14
+          buf.store.u32 %p_root_blk, %c60, %out_m15
+
+          buf.store.u32 %ctx, %c256, %out_blen
+          buf.store.u32 %ctx, %c260, %root_f
+          buf.store.u32 %ctx, %c152, %c1
+
+          %cv0 = copy %out_cv0
+          %cv1 = copy %out_cv1
+          %cv2 = copy %out_cv2
+          %cv3 = copy %out_cv3
+          %cv4 = copy %out_cv4
+          %cv5 = copy %out_cv5
+          %cv6 = copy %out_cv6
+          %cv7 = copy %out_cv7
+          %m0 = copy %out_m0
+          %m1 = copy %out_m1
+          %m2 = copy %out_m2
+          %m3 = copy %out_m3
+          %m4 = copy %out_m4
+          %m5 = copy %out_m5
+          %m6 = copy %out_m6
+          %m7 = copy %out_m7
+          %m8 = copy %out_m8
+          %m9 = copy %out_m9
+          %m10 = copy %out_m10
+          %m11 = copy %out_m11
+          %m12 = copy %out_m12
+          %m13 = copy %out_m13
+          %m14 = copy %out_m14
+          %m15 = copy %out_m15
+          %t0 = copy %c0
+          %t1 = copy %c0
+          %blen = copy %out_blen
+          %flags = copy %root_f
+          %do_compress = copy %c1
+          %post_action = copy %c4
+        }
+      } else {
+      }
+
+      // Mode 4: XOF_BLOCK output extraction at counter %arg
+      %is_m4 = i64.eq %mode, %c4
+      if %is_m4 {
+        %cv0 = buf.load.u32 %ctx, %c160
+        %cv1 = buf.load.u32 %ctx, %c164
+        %cv2 = buf.load.u32 %ctx, %c168
+        %cv3 = buf.load.u32 %ctx, %c172
+        %cv4 = buf.load.u32 %ctx, %c176
+        %cv5 = buf.load.u32 %ctx, %c180
+        %cv6 = buf.load.u32 %ctx, %c184
+        %cv7 = buf.load.u32 %ctx, %c188
+
+        %m0 = buf.load.u32 %p_root_blk, %c0
+        %m1 = buf.load.u32 %p_root_blk, %c4
+        %m2 = buf.load.u32 %p_root_blk, %c8
+        %m3 = buf.load.u32 %p_root_blk, %c12
+        %m4 = buf.load.u32 %p_root_blk, %c16
+        %m5 = buf.load.u32 %p_root_blk, %c20
+        %m6 = buf.load.u32 %p_root_blk, %c24
+        %m7 = buf.load.u32 %p_root_blk, %c28
+        %m8 = buf.load.u32 %p_root_blk, %c32
+        %m9 = buf.load.u32 %p_root_blk, %c36
+        %m10 = buf.load.u32 %p_root_blk, %c40
+        %m11 = buf.load.u32 %p_root_blk, %c44
+        %m12 = buf.load.u32 %p_root_blk, %c48
+        %m13 = buf.load.u32 %p_root_blk, %c52
+        %m14 = buf.load.u32 %p_root_blk, %c56
+        %m15 = buf.load.u32 %p_root_blk, %c60
+
+        %t0 = i64.and %arg, %m32
+        %t1 = i64.shr %arg, %c32
+        %blen = buf.load.u32 %ctx, %c256
+        %flags = buf.load.u32 %ctx, %c260
+        %do_compress = copy %c1
+        %post_action = copy %c4
+      } else {
+      }
+
+      // Single unified BLAKE3 7-round compression core (exact `noble_blake3_compress` semantics)
+      if %do_compress {
+        let mut %v0 = %cv0
+        let mut %v1 = %cv1
+        let mut %v2 = %cv2
+        let mut %v3 = %cv3
+        let mut %v4 = %cv4
+        let mut %v5 = %cv5
+        let mut %v6 = %cv6
+        let mut %v7 = %cv7
+        let mut %v8 = %iv0
+        let mut %v9 = %iv1
+        let mut %v10 = %iv2
+        let mut %v11 = %iv3
+        let mut %v12 = %t0
+        let mut %v13 = %t1
+        let mut %v14 = %blen
+        let mut %v15 = %flags
+
+        for %r in 0..%c7 {
+          // Column 0: G(0, 4, 8, 12, m0, m1)
+          %a0_0 = i64.add %v0, %v4
+          %a0_1 = i64.add %a0_0, %m0
+          %v0 = i64.and %a0_1, %m32
+          %d0_0 = i64.xor %v12, %v0
+          %d0_r = i64.shr %d0_0, %c16
+          %d0_l = i64.shl %d0_0, %c16
+          %d0_o = i64.or %d0_r, %d0_l
+          %v12 = i64.and %d0_o, %m32
+          %c0_0 = i64.add %v8, %v12
+          %v8 = i64.and %c0_0, %m32
+          %b0_0 = i64.xor %v4, %v8
+          %b0_r = i64.shr %b0_0, %c12
+          %b0_l = i64.shl %b0_0, %c20
+          %b0_o = i64.or %b0_r, %b0_l
+          %v4 = i64.and %b0_o, %m32
+          %a0_2 = i64.add %v0, %v4
+          %a0_3 = i64.add %a0_2, %m1
+          %v0 = i64.and %a0_3, %m32
+          %d0_1 = i64.xor %v12, %v0
+          %d0_r2 = i64.shr %d0_1, %c8
+          %d0_l2 = i64.shl %d0_1, %c24
+          %d0_o2 = i64.or %d0_r2, %d0_l2
+          %v12 = i64.and %d0_o2, %m32
+          %c0_1 = i64.add %v8, %v12
+          %v8 = i64.and %c0_1, %m32
+          %b0_1 = i64.xor %v4, %v8
+          %b0_r2 = i64.shr %b0_1, %c7
+          %b0_l2 = i64.shl %b0_1, %c25
+          %b0_o2 = i64.or %b0_r2, %b0_l2
+          %v4 = i64.and %b0_o2, %m32
+
+          // Column 1: G(1, 5, 9, 13, m2, m3)
+          %a1_0 = i64.add %v1, %v5
+          %a1_1 = i64.add %a1_0, %m2
+          %v1 = i64.and %a1_1, %m32
+          %d1_0 = i64.xor %v13, %v1
+          %d1_r = i64.shr %d1_0, %c16
+          %d1_l = i64.shl %d1_0, %c16
+          %d1_o = i64.or %d1_r, %d1_l
+          %v13 = i64.and %d1_o, %m32
+          %c1_0 = i64.add %v9, %v13
+          %v9 = i64.and %c1_0, %m32
+          %b1_0 = i64.xor %v5, %v9
+          %b1_r = i64.shr %b1_0, %c12
+          %b1_l = i64.shl %b1_0, %c20
+          %b1_o = i64.or %b1_r, %b1_l
+          %v5 = i64.and %b1_o, %m32
+          %a1_2 = i64.add %v1, %v5
+          %a1_3 = i64.add %a1_2, %m3
+          %v1 = i64.and %a1_3, %m32
+          %d1_1 = i64.xor %v13, %v1
+          %d1_r2 = i64.shr %d1_1, %c8
+          %d1_l2 = i64.shl %d1_1, %c24
+          %d1_o2 = i64.or %d1_r2, %d1_l2
+          %v13 = i64.and %d1_o2, %m32
+          %c1_1 = i64.add %v9, %v13
+          %v9 = i64.and %c1_1, %m32
+          %b1_1 = i64.xor %v5, %v9
+          %b1_r2 = i64.shr %b1_1, %c7
+          %b1_l2 = i64.shl %b1_1, %c25
+          %b1_o2 = i64.or %b1_r2, %b1_l2
+          %v5 = i64.and %b1_o2, %m32
+
+          // Column 2: G(2, 6, 10, 14, m4, m5)
+          %a2_0 = i64.add %v2, %v6
+          %a2_1 = i64.add %a2_0, %m4
+          %v2 = i64.and %a2_1, %m32
+          %d2_0 = i64.xor %v14, %v2
+          %d2_r = i64.shr %d2_0, %c16
+          %d2_l = i64.shl %d2_0, %c16
+          %d2_o = i64.or %d2_r, %d2_l
+          %v14 = i64.and %d2_o, %m32
+          %c2_0 = i64.add %v10, %v14
+          %v10 = i64.and %c2_0, %m32
+          %b2_0 = i64.xor %v6, %v10
+          %b2_r = i64.shr %b2_0, %c12
+          %b2_l = i64.shl %b2_0, %c20
+          %b2_o = i64.or %b2_r, %b2_l
+          %v6 = i64.and %b2_o, %m32
+          %a2_2 = i64.add %v2, %v6
+          %a2_3 = i64.add %a2_2, %m5
+          %v2 = i64.and %a2_3, %m32
+          %d2_1 = i64.xor %v14, %v2
+          %d2_r2 = i64.shr %d2_1, %c8
+          %d2_l2 = i64.shl %d2_1, %c24
+          %d2_o2 = i64.or %d2_r2, %d2_l2
+          %v14 = i64.and %d2_o2, %m32
+          %c2_1 = i64.add %v10, %v14
+          %v10 = i64.and %c2_1, %m32
+          %b2_1 = i64.xor %v6, %v10
+          %b2_r2 = i64.shr %b2_1, %c7
+          %b2_l2 = i64.shl %b2_1, %c25
+          %b2_o2 = i64.or %b2_r2, %b2_l2
+          %v6 = i64.and %b2_o2, %m32
+
+          // Column 3: G(3, 7, 11, 15, m6, m7)
+          %a3_0 = i64.add %v3, %v7
+          %a3_1 = i64.add %a3_0, %m6
+          %v3 = i64.and %a3_1, %m32
+          %d3_0 = i64.xor %v15, %v3
+          %d3_r = i64.shr %d3_0, %c16
+          %d3_l = i64.shl %d3_0, %c16
+          %d3_o = i64.or %d3_r, %d3_l
+          %v15 = i64.and %d3_o, %m32
+          %c3_0 = i64.add %v11, %v15
+          %v11 = i64.and %c3_0, %m32
+          %b3_0 = i64.xor %v7, %v11
+          %b3_r = i64.shr %b3_0, %c12
+          %b3_l = i64.shl %b3_0, %c20
+          %b3_o = i64.or %b3_r, %b3_l
+          %v7 = i64.and %b3_o, %m32
+          %a3_2 = i64.add %v3, %v7
+          %a3_3 = i64.add %a3_2, %m7
+          %v3 = i64.and %a3_3, %m32
+          %d3_1 = i64.xor %v15, %v3
+          %d3_r2 = i64.shr %d3_1, %c8
+          %d3_l2 = i64.shl %d3_1, %c24
+          %d3_o2 = i64.or %d3_r2, %d3_l2
+          %v15 = i64.and %d3_o2, %m32
+          %c3_1 = i64.add %v11, %v15
+          %v11 = i64.and %c3_1, %m32
+          %b3_1 = i64.xor %v7, %v11
+          %b3_r2 = i64.shr %b3_1, %c7
+          %b3_l2 = i64.shl %b3_1, %c25
+          %b3_o2 = i64.or %b3_r2, %b3_l2
+          %v7 = i64.and %b3_o2, %m32
+
+          // Diagonal 0: G(0, 5, 10, 15, m8, m9)
+          %a4_0 = i64.add %v0, %v5
+          %a4_1 = i64.add %a4_0, %m8
+          %v0 = i64.and %a4_1, %m32
+          %d4_0 = i64.xor %v15, %v0
+          %d4_r = i64.shr %d4_0, %c16
+          %d4_l = i64.shl %d4_0, %c16
+          %d4_o = i64.or %d4_r, %d4_l
+          %v15 = i64.and %d4_o, %m32
+          %c4_0 = i64.add %v10, %v15
+          %v10 = i64.and %c4_0, %m32
+          %b4_0 = i64.xor %v5, %v10
+          %b4_r = i64.shr %b4_0, %c12
+          %b4_l = i64.shl %b4_0, %c20
+          %b4_o = i64.or %b4_r, %b4_l
+          %v5 = i64.and %b4_o, %m32
+          %a4_2 = i64.add %v0, %v5
+          %a4_3 = i64.add %a4_2, %m9
+          %v0 = i64.and %a4_3, %m32
+          %d4_1 = i64.xor %v15, %v0
+          %d4_r2 = i64.shr %d4_1, %c8
+          %d4_l2 = i64.shl %d4_1, %c24
+          %d4_o2 = i64.or %d4_r2, %d4_l2
+          %v15 = i64.and %d4_o2, %m32
+          %c4_1 = i64.add %v10, %v15
+          %v10 = i64.and %c4_1, %m32
+          %b4_1 = i64.xor %v5, %v10
+          %b4_r2 = i64.shr %b4_1, %c7
+          %b4_l2 = i64.shl %b4_1, %c25
+          %b4_o2 = i64.or %b4_r2, %b4_l2
+          %v5 = i64.and %b4_o2, %m32
+
+          // Diagonal 1: G(1, 6, 11, 12, m10, m11)
+          %a5_0 = i64.add %v1, %v6
+          %a5_1 = i64.add %a5_0, %m10
+          %v1 = i64.and %a5_1, %m32
+          %d5_0 = i64.xor %v12, %v1
+          %d5_r = i64.shr %d5_0, %c16
+          %d5_l = i64.shl %d5_0, %c16
+          %d5_o = i64.or %d5_r, %d5_l
+          %v12 = i64.and %d5_o, %m32
+          %c5_0 = i64.add %v11, %v12
+          %v11 = i64.and %c5_0, %m32
+          %b5_0 = i64.xor %v6, %v11
+          %b5_r = i64.shr %b5_0, %c12
+          %b5_l = i64.shl %b5_0, %c20
+          %b5_o = i64.or %b5_r, %b5_l
+          %v6 = i64.and %b5_o, %m32
+          %a5_2 = i64.add %v1, %v6
+          %a5_3 = i64.add %a5_2, %m11
+          %v1 = i64.and %a5_3, %m32
+          %d5_1 = i64.xor %v12, %v1
+          %d5_r2 = i64.shr %d5_1, %c8
+          %d5_l2 = i64.shl %d5_1, %c24
+          %d5_o2 = i64.or %d5_r2, %d5_l2
+          %v12 = i64.and %d5_o2, %m32
+          %c5_1 = i64.add %v11, %v12
+          %v11 = i64.and %c5_1, %m32
+          %b5_1 = i64.xor %v6, %v11
+          %b5_r2 = i64.shr %b5_1, %c7
+          %b5_l2 = i64.shl %b5_1, %c25
+          %b5_o2 = i64.or %b5_r2, %b5_l2
+          %v6 = i64.and %b5_o2, %m32
+
+          // Diagonal 2: G(2, 7, 8, 13, m12, m13)
+          %a6_0 = i64.add %v2, %v7
+          %a6_1 = i64.add %a6_0, %m12
+          %v2 = i64.and %a6_1, %m32
+          %d6_0 = i64.xor %v13, %v2
+          %d6_r = i64.shr %d6_0, %c16
+          %d6_l = i64.shl %d6_0, %c16
+          %d6_o = i64.or %d6_r, %d6_l
+          %v13 = i64.and %d6_o, %m32
+          %c6_0 = i64.add %v8, %v13
+          %v8 = i64.and %c6_0, %m32
+          %b6_0 = i64.xor %v7, %v8
+          %b6_r = i64.shr %b6_0, %c12
+          %b6_l = i64.shl %b6_0, %c20
+          %b6_o = i64.or %b6_r, %b6_l
+          %v7 = i64.and %b6_o, %m32
+          %a6_2 = i64.add %v2, %v7
+          %a6_3 = i64.add %a6_2, %m13
+          %v2 = i64.and %a6_3, %m32
+          %d6_1 = i64.xor %v13, %v2
+          %d6_r2 = i64.shr %d6_1, %c8
+          %d6_l2 = i64.shl %d6_1, %c24
+          %d6_o2 = i64.or %d6_r2, %d6_l2
+          %v13 = i64.and %d6_o2, %m32
+          %c6_1 = i64.add %v8, %v13
+          %v8 = i64.and %c6_1, %m32
+          %b6_1 = i64.xor %v7, %v8
+          %b6_r2 = i64.shr %b6_1, %c7
+          %b6_l2 = i64.shl %b6_1, %c25
+          %b6_o2 = i64.or %b6_r2, %b6_l2
+          %v7 = i64.and %b6_o2, %m32
+
+          // Diagonal 3: G(3, 4, 9, 14, m14, m15)
+          %a7_0 = i64.add %v3, %v4
+          %a7_1 = i64.add %a7_0, %m14
+          %v3 = i64.and %a7_1, %m32
+          %d7_0 = i64.xor %v14, %v3
+          %d7_r = i64.shr %d7_0, %c16
+          %d7_l = i64.shl %d7_0, %c16
+          %d7_o = i64.or %d7_r, %d7_l
+          %v14 = i64.and %d7_o, %m32
+          %c7_0 = i64.add %v9, %v14
+          %v9 = i64.and %c7_0, %m32
+          %b7_0 = i64.xor %v4, %v9
+          %b7_r = i64.shr %b7_0, %c12
+          %b7_l = i64.shl %b7_0, %c20
+          %b7_o = i64.or %b7_r, %b7_l
+          %v4 = i64.and %b7_o, %m32
+          %a7_2 = i64.add %v3, %v4
+          %a7_3 = i64.add %a7_2, %m15
+          %v3 = i64.and %a7_3, %m32
+          %d7_1 = i64.xor %v14, %v3
+          %d7_r2 = i64.shr %d7_1, %c8
+          %d7_l2 = i64.shl %d7_1, %c24
+          %d7_o2 = i64.or %d7_r2, %d7_l2
+          %v14 = i64.and %d7_o2, %m32
+          %c7_1 = i64.add %v9, %v14
+          %v9 = i64.and %c7_1, %m32
+          %b7_1 = i64.xor %v4, %v9
+          %b7_r2 = i64.shr %b7_1, %c7
+          %b7_l2 = i64.shl %b7_1, %c25
+          %b7_o2 = i64.or %b7_r2, %b7_l2
+          %v4 = i64.and %b7_o2, %m32
+
+          // Message schedule permutation: [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8]
+          %pm0 = copy %m2
+          %pm1 = copy %m6
+          %pm2 = copy %m3
+          %pm3 = copy %m10
+          %pm4 = copy %m7
+          %pm5 = copy %m0
+          %pm6 = copy %m4
+          %pm7 = copy %m13
+          %pm8 = copy %m1
+          %pm9 = copy %m11
+          %pm10 = copy %m12
+          %pm11 = copy %m5
+          %pm12 = copy %m9
+          %pm13 = copy %m14
+          %pm14 = copy %m15
+          %pm15 = copy %m8
+          %m0 = copy %pm0
+          %m1 = copy %pm1
+          %m2 = copy %pm2
+          %m3 = copy %pm3
+          %m4 = copy %pm4
+          %m5 = copy %pm5
+          %m6 = copy %pm6
+          %m7 = copy %pm7
+          %m8 = copy %pm8
+          %m9 = copy %pm9
+          %m10 = copy %pm10
+          %m11 = copy %pm11
+          %m12 = copy %pm12
+          %m13 = copy %pm13
+          %m14 = copy %pm14
+          %m15 = copy %pm15
+        }
+
+        // Feed-forward output words out[0..7] = v[0..7] ^ v[8..15]
+        %o0 = i64.xor %v0, %v8
+        %o1 = i64.xor %v1, %v9
+        %o2 = i64.xor %v2, %v10
+        %o3 = i64.xor %v3, %v11
+        %o4 = i64.xor %v4, %v12
+        %o5 = i64.xor %v5, %v13
+        %o6 = i64.xor %v6, %v14
+        %o7 = i64.xor %v7, %v15
+
+        // Post-action 1: UPDATE chunk block completed
+        %is_pa1 = i64.eq %post_action, %c1
+        if %is_pa1 {
+          buf.store.u64 %p_blk, %c0, %c0
+          buf.store.u64 %p_blk, %c8, %c0
+          buf.store.u64 %p_blk, %c16, %c0
+          buf.store.u64 %p_blk, %c24, %c0
+          buf.store.u64 %p_blk, %c32, %c0
+          buf.store.u64 %p_blk, %c40, %c0
+          buf.store.u64 %p_blk, %c48, %c0
+          buf.store.u64 %p_blk, %c56, %c0
+          %cur_blen = copy %c0
+
+          %chunk_cont = i64.ult %cur_bc, %c15
+          if %chunk_cont {
+            buf.store.u32 %ctx, %c32, %o0
+            buf.store.u32 %ctx, %c36, %o1
+            buf.store.u32 %ctx, %c40, %o2
+            buf.store.u32 %ctx, %c44, %o3
+            buf.store.u32 %ctx, %c48, %o4
+            buf.store.u32 %ctx, %c52, %o5
+            buf.store.u32 %ctx, %c56, %o6
+            buf.store.u32 %ctx, %c60, %o7
+            %cur_bc = i64.add %cur_bc, %c1
+          } else {
+            %pend0 = copy %o0
+            %pend1 = copy %o1
+            %pend2 = copy %o2
+            %pend3 = copy %o3
+            %pend4 = copy %o4
+            %pend5 = copy %o5
+            %pend6 = copy %o6
+            %pend7 = copy %o7
+            %total_chunks = i64.add %cur_ctr, %c1
+            %mode = copy %c2
+          }
+        } else {
+        }
+
+        // Post-action 2: UPDATE parent merge step completed
+        %is_pa2 = i64.eq %post_action, %c2
+        if %is_pa2 {
+          %pend0 = copy %o0
+          %pend1 = copy %o1
+          %pend2 = copy %o2
+          %pend3 = copy %o3
+          %pend4 = copy %o4
+          %pend5 = copy %o5
+          %pend6 = copy %o6
+          %pend7 = copy %o7
+        } else {
+        }
+
+        // Post-action 3: FINALIZE parent merge step completed
+        %is_pa3 = i64.eq %post_action, %c3
+        if %is_pa3 {
+          %cur_slen = i64.sub %cur_slen, %c1
+          %st3_base = i64.shl %cur_slen, %c5
+          %st3_0 = i64.and %st3_base, %m2047
+          %st3_1_raw = i64.add %st3_base, %c4
+          %st3_1 = i64.and %st3_1_raw, %m2047
+          %st3_2_raw = i64.add %st3_base, %c8
+          %st3_2 = i64.and %st3_2_raw, %m2047
+          %st3_3_raw = i64.add %st3_base, %c12
+          %st3_3 = i64.and %st3_3_raw, %m2047
+          %st3_4_raw = i64.add %st3_base, %c16
+          %st3_4 = i64.and %st3_4_raw, %m2047
+          %st3_5_raw = i64.add %st3_base, %c20
+          %st3_5 = i64.and %st3_5_raw, %m2047
+          %st3_6_raw = i64.add %st3_base, %c24
+          %st3_6 = i64.and %st3_6_raw, %m2047
+          %st3_7_raw = i64.add %st3_base, %c28
+          %st3_7 = i64.and %st3_7_raw, %m2047
+
+          %out_m0 = buf.load.u32 %p_stack, %st3_0
+          %out_m1 = buf.load.u32 %p_stack, %st3_1
+          %out_m2 = buf.load.u32 %p_stack, %st3_2
+          %out_m3 = buf.load.u32 %p_stack, %st3_3
+          %out_m4 = buf.load.u32 %p_stack, %st3_4
+          %out_m5 = buf.load.u32 %p_stack, %st3_5
+          %out_m6 = buf.load.u32 %p_stack, %st3_6
+          %out_m7 = buf.load.u32 %p_stack, %st3_7
+          %out_m8 = copy %o0
+          %out_m9 = copy %o1
+          %out_m10 = copy %o2
+          %out_m11 = copy %o3
+          %out_m12 = copy %o4
+          %out_m13 = copy %o5
+          %out_m14 = copy %o6
+          %out_m15 = copy %o7
+
+          %out_cv0 = buf.load.u32 %ctx, %c0
+          %out_cv1 = buf.load.u32 %ctx, %c4
+          %out_cv2 = buf.load.u32 %ctx, %c8
+          %out_cv3 = buf.load.u32 %ctx, %c12
+          %out_cv4 = buf.load.u32 %ctx, %c16
+          %out_cv5 = buf.load.u32 %ctx, %c20
+          %out_cv6 = buf.load.u32 %ctx, %c24
+          %out_cv7 = buf.load.u32 %ctx, %c28
+          %out_ctr = copy %c0
+          %out_blen = copy %c64
+          %out_flags = i64.or %base_flags, %c4
+        } else {
+        }
+
+        // Post-action 4: Write full 64-byte XOF block out[0..15] to %io[0..64)
+        %is_pa4 = i64.eq %post_action, %c4
+        if %is_pa4 {
+          %o8 = i64.xor %v8, %cv0
+          %o9 = i64.xor %v9, %cv1
+          %o10 = i64.xor %v10, %cv2
+          %o11 = i64.xor %v11, %cv3
+          %o12 = i64.xor %v12, %cv4
+          %o13 = i64.xor %v13, %cv5
+          %o14 = i64.xor %v14, %cv6
+          %o15 = i64.xor %v15, %cv7
+
+          buf.store.u32 %io, %c0, %o0
+          buf.store.u32 %io, %c4, %o1
+          buf.store.u32 %io, %c8, %o2
+          buf.store.u32 %io, %c12, %o3
+          buf.store.u32 %io, %c16, %o4
+          buf.store.u32 %io, %c20, %o5
+          buf.store.u32 %io, %c24, %o6
+          buf.store.u32 %io, %c28, %o7
+          buf.store.u32 %io, %c32, %o8
+          buf.store.u32 %io, %c36, %o9
+          buf.store.u32 %io, %c40, %o10
+          buf.store.u32 %io, %c44, %o11
+          buf.store.u32 %io, %c48, %o12
+          buf.store.u32 %io, %c52, %o13
+          buf.store.u32 %io, %c56, %o14
+          buf.store.u32 %io, %c60, %o15
+          %rc = copy %c64
+          %done = copy %c1
+        } else {
+        }
+      } else {
+      }
+    }
+
+    // Persist updated streaming counters back to %ctx
+    %no_err = i64.eq %err, %c0
+    %save_upd = i64.and %is_op2, %no_err
+    if %save_upd {
+      buf.store.u64 %ctx, %c64, %cur_ctr
+      buf.store.u32 %ctx, %c136, %cur_blen
+      buf.store.u32 %ctx, %c140, %cur_bc
+      buf.store.u32 %ctx, %c144, %cur_slen
+    } else {
+    }
+    %save_fin = i64.and %is_op3, %no_err
+    if %save_fin {
+      buf.store.u32 %ctx, %c144, %cur_slen
+    } else {
+    }
+  } else {
+  }
+
+  ret %rc
+}
