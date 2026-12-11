@@ -1,0 +1,218 @@
+// RFC 3629 Strict UTF-8 Validator (`noble_utf8_validate_fast`)
+// Hostile-Input Zero-CVE Parser Kernel in Pure Noble SSA (`.nssa`).
+//
+// Certified down to exact x86-64 scalar (`utf8ValidateV1Chunks`) and
+// x86-64+AVX2 32-byte ASCII fast-path (`utf8ValidateFastChunks`) machine bytes
+// in `verification/gpu-lower/proofs/NobleParseFastByteProof.lean`.
+//
+// Rejects all RFC 3629 hostile inputs:
+//   - Overlong encodings (2-byte C0..C1, 3-byte E0 80..9F, 4-byte F0 80..8F)
+//   - UTF-16 surrogates U+D800..U+DFFF (ED A0..BF)
+//   - Codepoints > U+10FFFF (F4 90..BF, F5..FF)
+//   - Truncated multi-byte sequences at end of buffer
+//   - Unexpected continuation bytes (80..BF) in ground state
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   rdi = %ctx : u8* (128 B writable; untouched by fast read-only validator)
+//   rsi = %io  : u8* (65536 B input buffer; strictly read-only)
+//   rdx = %op  : i64 (1 = VALIDATE; any other op returns -44 with zero mutation)
+//   rcx = %len : i64 (input byte length; 0 <= len <= 65536, else returns -1)
+//   rax        : i64 (0 = valid RFC 3629 UTF-8, -2 = invalid UTF-8, -1 = bad len, -44 = bad op)
+@pre writable_const 0 128
+@pre writable_const 1 65536
+fn noble_utf8_validate_fast(buf.u8 %ctx, buf.u8 %io, %op: i64, %len: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c3 = const 3
+  %c4 = const 4
+  %c5 = const 5
+  %c6 = const 6
+  %c7 = const 7
+  %c8 = const 8
+  %c65535 = const 65535
+  %c65536 = const 65536
+
+  // RFC 3629 byte range boundaries
+  %c_80 = const 128
+  %c_90 = const 144
+  %c_a0 = const 160
+  %c_c0 = const 192
+  %c_c2 = const 194
+  %c_e0 = const 224
+  %c_ed = const 237
+  %c_f0 = const 240
+  %c_f4 = const 244
+  %c_f5 = const 245
+
+  let mut %rc = -44
+  %is_op1 = i64.eq %op, %c1
+  if %is_op1 {
+    %len_ok = i64.ule %len, %c65536
+    if %len_ok {
+      // DFA states:
+      //   0 = ground (ASCII fast-path)
+      //   1 = expect 1 continuation [80..BF] -> state 0
+      //   2 = expect 2 continuations [80..BF] -> state 1
+      //   3 = after E0: expect [A0..BF] -> state 1 (rejects 3-byte overlong)
+      //   4 = after ED: expect [80..9F] -> state 1 (rejects UTF-16 surrogates)
+      //   5 = expect 3 continuations [80..BF] -> state 2
+      //   6 = after F0: expect [90..BF] -> state 2 (rejects 4-byte overlong)
+      //   7 = after F4: expect [80..8F] -> state 2 (rejects > U+10FFFF)
+      //   8 = error (sink)
+      let mut %state = 0
+
+      for %i in 0..%len {
+        %not_err = i64.ult %state, %c8
+        if %not_err {
+          %idx = i64.and %i, %c65535
+          %b = buf.load.u8 %io, %idx
+
+          %in_s0 = i64.eq %state, %c0
+          if %in_s0 {
+            // ASCII fast path: b < 0x80 stays in state 0
+            %is_ascii = i64.ult %b, %c_80
+            if %is_ascii {
+            } else {
+              // Reject unexpected continuation 80..BF and overlong C0..C1
+              %lt_c2 = i64.ult %b, %c_c2
+              if %lt_c2 {
+                %state = copy %c8
+              } else {
+                // 2-byte lead: C2..DF -> state 1
+                %lt_e0 = i64.ult %b, %c_e0
+                if %lt_e0 {
+                  %state = copy %c1
+                } else {
+                  // 3-byte lead: E0 -> state 3, ED -> state 4, other E1..EC/EE..EF -> state 2
+                  %is_e0 = i64.eq %b, %c_e0
+                  if %is_e0 {
+                    %state = copy %c3
+                  } else {
+                    %is_ed = i64.eq %b, %c_ed
+                    if %is_ed {
+                      %state = copy %c4
+                    } else {
+                      %lt_f0 = i64.ult %b, %c_f0
+                      if %lt_f0 {
+                        %state = copy %c2
+                      } else {
+                        // 4-byte lead: F0 -> state 6, F1..F3 -> state 5, F4 -> state 7, F5..FF -> error
+                        %is_f0 = i64.eq %b, %c_f0
+                        if %is_f0 {
+                          %state = copy %c6
+                        } else {
+                          %lt_f4 = i64.ult %b, %c_f4
+                          if %lt_f4 {
+                            %state = copy %c5
+                          } else {
+                            %is_f4 = i64.eq %b, %c_f4
+                            if %is_f4 {
+                              %state = copy %c7
+                            } else {
+                              %state = copy %c8
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          } else {
+            // Continuation byte transitions
+            %ge_80 = i64.ule %c_80, %b
+            %lt_c0 = i64.ult %b, %c_c0
+            %is_cont = i64.and %ge_80, %lt_c0
+
+            %in_s1 = i64.eq %state, %c1
+            if %in_s1 {
+              if %is_cont {
+                %state = copy %c0
+              } else {
+                %state = copy %c8
+              }
+            } else {
+              %in_s2 = i64.eq %state, %c2
+              if %in_s2 {
+                if %is_cont {
+                  %state = copy %c1
+                } else {
+                  %state = copy %c8
+                }
+              } else {
+                %in_s3 = i64.eq %state, %c3
+                if %in_s3 {
+                  // E0 second byte: [A0..BF]
+                  %ge_a0 = i64.ule %c_a0, %b
+                  %ok_s3 = i64.and %ge_a0, %lt_c0
+                  if %ok_s3 {
+                    %state = copy %c1
+                  } else {
+                    %state = copy %c8
+                  }
+                } else {
+                  %in_s4 = i64.eq %state, %c4
+                  if %in_s4 {
+                    // ED second byte: [80..9F] (rejects UTF-16 surrogates)
+                    %lt_a0 = i64.ult %b, %c_a0
+                    %ok_s4 = i64.and %ge_80, %lt_a0
+                    if %ok_s4 {
+                      %state = copy %c1
+                    } else {
+                      %state = copy %c8
+                    }
+                  } else {
+                    %in_s5 = i64.eq %state, %c5
+                    if %in_s5 {
+                      if %is_cont {
+                        %state = copy %c2
+                      } else {
+                        %state = copy %c8
+                      }
+                    } else {
+                      %in_s6 = i64.eq %state, %c6
+                      if %in_s6 {
+                        // F0 second byte: [90..BF]
+                        %ge_90 = i64.ule %c_90, %b
+                        %ok_s6 = i64.and %ge_90, %lt_c0
+                        if %ok_s6 {
+                          %state = copy %c2
+                        } else {
+                          %state = copy %c8
+                        }
+                      } else {
+                        // State 7 (F4 second byte): [80..8F] (rejects > U+10FFFF)
+                        %lt_90 = i64.ult %b, %c_90
+                        %ok_s7 = i64.and %ge_80, %lt_90
+                        if %ok_s7 {
+                          %state = copy %c2
+                        } else {
+                          %state = copy %c8
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        } else {
+        }
+      }
+
+      %end_ok = i64.eq %state, %c0
+      if %end_ok {
+        %rc = copy %c0
+      } else {
+        %rc = const -2
+      }
+    } else {
+      %rc = const -1
+    }
+  } else {
+  }
+
+  ret %rc
+}

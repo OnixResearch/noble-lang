@@ -1,0 +1,916 @@
+{
+  "schema": "noble-frozen-spec-dossier-artifact/v2",
+  "spec_canonical_json": "{\"behavioral_spec_binding\":{\"canonical_behavioral_spec_blake3\":\"e0f6608d3534446b4cd16108578912209210094bd0304302a60a6cca8c90a9fe\",\"lean_defs\":[\"DnsNameState\",\"dnsDecodeName\",\"dnsNameStep\",\"dnsParseRecords\",\"dnsWalkNameFuel\",\"dnsWireParseSpec\"],\"lean_module\":\"verification/gpu-lower/proofs/NobleParseFastByteProof.lean\"},\"canonical_behavioral_spec_source\":\"structure DnsNameState where err : Int cur : Nat nameLen : Nat jumped : Bool wireEnd : Nat done : Bool deriving DecidableEq, Repr\\ndef dnsDecodeName (pkt : List Nat) (startOff : Nat) : Int × Nat := let init : DnsNameState := { err := 0, cur := startOff, nameLen := 0, jumped := false, wireEnd := startOff, done := false } let res := dnsWalkNameFuel pkt 64 init if res.err != 0 then (res.err, res.wireEnd) else if !res.done then (-3, res.wireEnd) else (0, res.wireEnd)\\ndef dnsNameStep (pkt : List Nat) (st : DnsNameState) : DnsNameState := if st.err != 0 || st.done then st else if st.cur ≥ pkt.length then { st with err := -2 } else let tag := pkt.getD st.cur 0 if tag == 0 then let nl := st.nameLen + 1 if nl > 255 then { st with err := -5 } else { st with nameLen := nl wireEnd := if st.jumped then st.wireEnd else st.cur + 1 done := true } else if (tag &&& 0xC0) == 0xC0 then if st.cur + 1 ≥ pkt.length then { st with err := -2 } else let lo := pkt.getD (st.cur + 1) 0 let ptr := ((tag &&& 0x3F) <<< 8) ||| lo if 12 ≤ ptr && ptr < st.cur then { st with cur := ptr jumped := true wireEnd := if st.jumped then st.wireEnd else st.cur + 2 } else { st with err := -3 } else if (tag &&& 0xC0) == 0 then let adv := tag + 1 let nextCur := st.cur + adv if nextCur > pkt.length then { st with err := -2 } else let nl := st.nameLen + adv if nl > 255 then { st with err := -5 } else { st with cur := nextCur, nameLen := nl } else { st with err := -4 }\\ndef dnsParseRecords (pkt : List Nat) (qdCount : Nat) : Nat → Nat → Nat → Int | 0, _, _ => 0 | rem + 1, recIdx, off => let (nErr, nextOff) := dnsDecodeName pkt off if nErr != 0 then nErr else if recIdx < qdCount then if nextOff + 4 > pkt.length then -2 else dnsParseRecords pkt qdCount rem (recIdx + 1) (nextOff + 4) else if nextOff + 10 > pkt.length then -2 else let rdLen := (pkt.getD (nextOff + 8) 0 <<< 8) ||| pkt.getD (nextOff + 9) 0 if nextOff + 10 + rdLen > pkt.length then -2 else dnsParseRecords pkt qdCount rem (recIdx + 1) (nextOff + 10 + rdLen)\\ndef dnsWalkNameFuel (pkt : List Nat) : Nat → DnsNameState → DnsNameState | 0, st => st | k + 1, st => dnsWalkNameFuel pkt k (dnsNameStep pkt st)\\ndef dnsWireParseSpec (op : Int) (pkt : List Nat) : Int := if op != 1 then -44 else if pkt.length < 12 || pkt.length > 512 then -1 else let qd := (pkt.getD 4 0 <<< 8) ||| pkt.getD 5 0 let an := (pkt.getD 6 0 <<< 8) ||| pkt.getD 7 0 let ns := (pkt.getD 8 0 <<< 8) ||| pkt.getD 9 0 let ar := (pkt.getD 10 0 <<< 8) ||| pkt.getD 11 0 let totalRecs := qd + an + ns + ar if totalRecs > 128 then -2 else dnsParseRecords pkt qd totalRecs 0 12\",\"pure_spec_ast\":{\"entry_symbol\":\"noble_dns_wire_parse\",\"invariants\":[\"strict_backward_compression_pointers_12_le_ptr_lt_cur\",\"reject_self_loop_and_mutual_compression_cycles\",\"reject_forward_and_header_compression_pointers\",\"reject_label_len_gt_63_reserved_tags\",\"reject_total_expanded_name_len_gt_255\",\"reject_truncated_header_question_rr_and_rdata\"],\"max_label_bytes\":63,\"max_name_bytes\":255,\"max_packet_bytes\":512,\"min_packet_bytes\":12,\"return_codes\":{\"bad_len\":-1,\"label_gt_63\":-4,\"name_gt_255\":-5,\"ok\":0,\"ptr_loop_or_fwd\":-3,\"truncated\":-2,\"unknown_op\":-44},\"standard\":\"RFC-1035\"},\"spec_sem_id\":\"noble-rfc1035-dns-wire-parse-sem/v1\"}",
+  "contract_canonical_json": "{\"capabilities\":[\"parse.rfc1035.dns_wire\"],\"oom_success_region\":{\"max_entry_bytes\":512,\"min_free_arena_bytes\":640,\"min_guaranteed_capacity\":1},\"ownership\":{\"disjoint_buffers\":[[\"ctx\",\"io\"]],\"frame_preserved_outside\":[\"ctx[0..32)\"],\"memory_effect\":\"ram_only\"},\"sparse_grades\":{\"mmio_direct\":\"forbidden\",\"termination\":\"total_bounded_step\"},\"spec_id\":\"c47b83ecb727d416f7adc0251de8393ab80634c75d2c763301b89daaca6b1a31\",\"types\":{\"entry_symbol\":\"noble_dns_wire_parse\",\"params\":[{\"access\":\"writable_ram\",\"index\":0,\"kind\":\"buf.u8\",\"min_bytes\":128,\"name\":\"ctx\"},{\"access\":\"readonly_ram\",\"index\":1,\"kind\":\"buf.u8\",\"min_bytes\":512,\"name\":\"io\"},{\"index\":2,\"kind\":\"i64\",\"name\":\"op\"},{\"index\":3,\"kind\":\"i64\",\"name\":\"len\"}],\"ret\":\"i64\"}}",
+  "abi_canonical_json": "{\"allowed_clobbers\":[\"r10\",\"r11\",\"r8\",\"r9\",\"rax\",\"rcx\",\"rdi\",\"rdx\",\"rflags\",\"rsi\"],\"calling_conv\":\"sysv64\",\"contract_id\":\"6e3a73917c2cb9404931e09d6bdf38f3896a073a428e452a6a6e00e39882ee36\",\"max_stack_bytes\":256,\"target\":\"x86_64-linux-sysv\"}",
+  "dossier": {
+    "assumption_ledger": [],
+    "behavioral_spec_binding": {
+      "canonical_behavioral_spec_blake3": "e0f6608d3534446b4cd16108578912209210094bd0304302a60a6cca8c90a9fe",
+      "lean_defs": [
+        "DnsNameState",
+        "dnsDecodeName",
+        "dnsNameStep",
+        "dnsParseRecords",
+        "dnsWalkNameFuel",
+        "dnsWireParseSpec"
+      ],
+      "lean_module": "verification/gpu-lower/proofs/NobleParseFastByteProof.lean"
+    },
+    "capability_manifest": [
+      "parse.rfc1035.dns_wire"
+    ],
+    "decision_table": [
+      {
+        "case": "op != 1",
+        "mutation": "none",
+        "rc": -44
+      },
+      {
+        "case": "len < 12 or len > 512",
+        "mutation": "none",
+        "rc": -1
+      },
+      {
+        "case": "truncated label / question / RR / RDATA",
+        "mutation": "audit tuple in ctx[0..32)",
+        "rc": -2
+      },
+      {
+        "case": "compression loop, forward ptr, or header ptr (<12)",
+        "mutation": "audit tuple in ctx[0..32)",
+        "rc": -3
+      },
+      {
+        "case": "label len > 63 (0x40..0xBF)",
+        "mutation": "audit tuple in ctx[0..32)",
+        "rc": -4
+      },
+      {
+        "case": "expanded domain name > 255 B",
+        "mutation": "audit tuple in ctx[0..32)",
+        "rc": -5
+      },
+      {
+        "case": "valid RFC 1035 packet",
+        "mutation": "audit tuple in ctx[0..32)",
+        "rc": 0
+      }
+    ],
+    "dual_spec_agreement": {
+      "agreed": true,
+      "agreement_blake3": "7551d7560bb44d60c2a4f207c850301ecb4d74bacd73c4872a175b8e8cf0f2a9",
+      "cases_checked": 10,
+      "exhaustive_cases": 10,
+      "outcome_counts": {
+        "ok": 10
+      },
+      "random_cases": 0
+    },
+    "frozen": true,
+    "identity": {
+      "abi_ids": [
+        {
+          "abi_id": "70e351c81912ed5b43604d5df9c509da5e8f4d555711b0c4fd6bf6fb2acf1497",
+          "calling_conv": "sysv64",
+          "fabric": "ooo_cpu",
+          "max_stack_bytes": 256,
+          "target": "x86_64-linux-sysv"
+        }
+      ],
+      "contract_id": "6e3a73917c2cb9404931e09d6bdf38f3896a073a428e452a6a6e00e39882ee36",
+      "spec_binding_kind": "behavioral_lean_v2",
+      "spec_domain": "noble-spec/v2",
+      "spec_id": "c47b83ecb727d416f7adc0251de8393ab80634c75d2c763301b89daaca6b1a31",
+      "spec_sem_id": "noble-rfc1035-dns-wire-parse-sem/v1"
+    },
+    "mutation_kill_summary": {
+      "corpus_mutation_kill_rate": 1,
+      "independent_human_review_required": true,
+      "kill_rate": 1,
+      "killed_count": 8,
+      "mutation_evidence_scope": "test_corpus_discriminating_power_only_not_human_intent",
+      "results": [
+        {
+          "description": "Accept op != 1",
+          "id": "M1_allow_bad_op",
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": null,
+            "mutant_outcome": null,
+            "test_name": "bad_op",
+            "violated_clause": "exact_rfc1035_dns_equality"
+          }
+        },
+        {
+          "description": "Accept truncated header < 12 B",
+          "id": "M2_allow_short_hdr",
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": null,
+            "mutant_outcome": null,
+            "test_name": "short_header",
+            "violated_clause": "exact_rfc1035_dns_equality"
+          }
+        },
+        {
+          "description": "Accept self-loop compression pointer",
+          "id": "M3_allow_self_loop",
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": null,
+            "mutant_outcome": null,
+            "test_name": "self_loop_ptr",
+            "violated_clause": "exact_rfc1035_dns_equality"
+          }
+        },
+        {
+          "description": "Accept forward compression pointer",
+          "id": "M4_allow_forward_ptr",
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": null,
+            "mutant_outcome": null,
+            "test_name": "forward_ptr",
+            "violated_clause": "exact_rfc1035_dns_equality"
+          }
+        },
+        {
+          "description": "Accept pointer into DNS header (< 12)",
+          "id": "M5_allow_header_ptr",
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": null,
+            "mutant_outcome": null,
+            "test_name": "header_ptr_lt_12",
+            "violated_clause": "exact_rfc1035_dns_equality"
+          }
+        },
+        {
+          "description": "Accept reserved label tag / len > 63",
+          "id": "M6_allow_label_gt_63",
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": null,
+            "mutant_outcome": null,
+            "test_name": "label_gt_63_tag40",
+            "violated_clause": "exact_rfc1035_dns_equality"
+          }
+        },
+        {
+          "description": "Accept expanded name length > 255",
+          "id": "M7_allow_name_gt_255",
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": null,
+            "mutant_outcome": null,
+            "test_name": "name_gt_255",
+            "violated_clause": "exact_rfc1035_dns_equality"
+          }
+        },
+        {
+          "description": "Accept truncated RR RDATA bounds",
+          "id": "M8_allow_truncated_rr",
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": null,
+            "mutant_outcome": null,
+            "test_name": "truncated_rr_rdata",
+            "violated_clause": "exact_rfc1035_dns_equality"
+          }
+        }
+      ],
+      "total_mutants": 8
+    },
+    "oom_success_region": {
+      "max_entry_bytes": 512,
+      "min_free_arena_bytes": 640,
+      "min_guaranteed_capacity": 1
+    },
+    "oracle_vectors": [
+      {
+        "expected": {
+          "ok": false,
+          "rc": -44
+        },
+        "input": {
+          "bytes": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "op": 0
+        },
+        "name": "bad_op",
+        "vector_blake3": "f0b14788557d4dbb6914e6b89fbf0778c93102ad85faa5fd377533cbc64db4b8"
+      },
+      {
+        "expected": {
+          "ok": false,
+          "rc": -1
+        },
+        "input": {
+          "bytes": [
+            1,
+            2,
+            3,
+            4
+          ],
+          "op": 1
+        },
+        "name": "short_header",
+        "vector_blake3": "c7656357cac955d8b0a29f64b8e90451e64f5f1c013bfc84f3eaeafaeca78d05"
+      },
+      {
+        "expected": {
+          "ok": true,
+          "rc": 0
+        },
+        "input": {
+          "bytes": [
+            18,
+            52,
+            1,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            7,
+            101,
+            120,
+            97,
+            109,
+            112,
+            108,
+            101,
+            3,
+            99,
+            111,
+            109,
+            0,
+            0,
+            1,
+            0,
+            1
+          ],
+          "op": 1
+        },
+        "name": "valid_a_query",
+        "vector_blake3": "2c55d53b16c8e5816fdbb56cb3c57a2946f9ce10b98110ffa4cedc21f4150381"
+      },
+      {
+        "expected": {
+          "ok": true,
+          "rc": 0
+        },
+        "input": {
+          "bytes": [
+            18,
+            52,
+            129,
+            128,
+            0,
+            1,
+            0,
+            1,
+            0,
+            0,
+            0,
+            0,
+            1,
+            97,
+            0,
+            0,
+            1,
+            0,
+            1,
+            192,
+            12,
+            0,
+            1,
+            0,
+            1,
+            0,
+            0,
+            0,
+            60,
+            0,
+            4,
+            1,
+            2,
+            3,
+            4
+          ],
+          "op": 1
+        },
+        "name": "valid_compressed_resp",
+        "vector_blake3": "13789a5af333a1fa7c6d7c6419282bb6545b676b23c1efabe1530a91e183d541"
+      },
+      {
+        "expected": {
+          "ok": false,
+          "rc": -3
+        },
+        "input": {
+          "bytes": [
+            18,
+            52,
+            1,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            192,
+            12,
+            0,
+            1,
+            0,
+            1
+          ],
+          "op": 1
+        },
+        "name": "self_loop_ptr",
+        "vector_blake3": "582c6e1b8be9a741eb542e760e152e1cd2add34e70a28e0d167156e2cae21f83"
+      },
+      {
+        "expected": {
+          "ok": false,
+          "rc": -3
+        },
+        "input": {
+          "bytes": [
+            18,
+            52,
+            1,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            192,
+            14,
+            1,
+            97,
+            0,
+            0,
+            1,
+            0,
+            1
+          ],
+          "op": 1
+        },
+        "name": "forward_ptr",
+        "vector_blake3": "29de2796fdabb5f17320d011f9f2e3e23d25aa0dd70fa5a983a4c7cbc9d534f9"
+      },
+      {
+        "expected": {
+          "ok": false,
+          "rc": -3
+        },
+        "input": {
+          "bytes": [
+            18,
+            52,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            192,
+            2,
+            0,
+            1,
+            0,
+            1
+          ],
+          "op": 1
+        },
+        "name": "header_ptr_lt_12",
+        "vector_blake3": "eb787bcd0325923c3b278c75e9575be5b4b1f0a37c29319b7342cfa2f42d4af2"
+      },
+      {
+        "expected": {
+          "ok": false,
+          "rc": -4
+        },
+        "input": {
+          "bytes": [
+            18,
+            52,
+            1,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            64,
+            97,
+            0,
+            0,
+            1,
+            0,
+            1
+          ],
+          "op": 1
+        },
+        "name": "label_gt_63_tag40",
+        "vector_blake3": "4f9baf23a3053761a3c0baff4c44162b4771c0835c4fd62e78d6132b3d78fc0d"
+      },
+      {
+        "expected": {
+          "ok": false,
+          "rc": -5
+        },
+        "input": {
+          "bytes": [
+            18,
+            52,
+            1,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            60,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            60,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            60,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            60,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            60,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            0,
+            0,
+            1,
+            0,
+            1
+          ],
+          "op": 1
+        },
+        "name": "name_gt_255",
+        "vector_blake3": "26406ae8dc5fe1e243e18db8b38bf7b34f72285d71255d670d7c3a20fda7a378"
+      },
+      {
+        "expected": {
+          "ok": false,
+          "rc": -2
+        },
+        "input": {
+          "bytes": [
+            18,
+            52,
+            129,
+            128,
+            0,
+            1,
+            0,
+            1,
+            0,
+            0,
+            0,
+            0,
+            1,
+            97,
+            0,
+            0,
+            1,
+            0,
+            1,
+            192,
+            12,
+            0,
+            1,
+            0,
+            1,
+            0,
+            0,
+            0,
+            60,
+            0,
+            8,
+            1,
+            2
+          ],
+          "op": 1
+        },
+        "name": "truncated_rr_rdata",
+        "vector_blake3": "f9f2dbc862f6ae44a36bca684059216b1145221179c760b2c62a4125c8dd2279"
+      }
+    ],
+    "pod_store_invariant": "ram_only_fixed_128B_ctx_and_512B_io_zero_pointers",
+    "preconditions": {
+      "custom_predicates": [
+        "op_eq_1_else_neg44",
+        "len_in_12_512_else_neg1"
+      ],
+      "disjoint_buffers": true,
+      "max_input_bytes": 512,
+      "min_buffer_bytes": {
+        "ctx": 128,
+        "io": 512
+      },
+      "required_alignment_bytes": 1,
+      "required_isa": [
+        "x86_64"
+      ]
+    },
+    "requirement_blake3": "65fa1ff91eb76672339f771f827109f7412ab787d1dd3c3ddca22a4787815ea1",
+    "requirement_id": "NOBLE-PARSE-DNS-RFC1035-V1",
+    "requirement_text": "Content-addressed behavioral specification bound to canonical Lean 4 RFC 1035 definitions in NobleParseFastByteProof.lean. Rejects compression pointer loops/forward pointers, label length > 63, expanded name length > 255, and truncated RR bounds.",
+    "reviewer_signoff": {
+      "note": "Bound to canonical Lean 4 definitions in NobleParseFastByteProof.lean.",
+      "self_generated_not_cryptographic_signature": true,
+      "spec_impl_separation_enforced": true,
+      "status": "front_gate_checked_pending_independent_human_approval"
+    },
+    "satisfiability_witnesses": [
+      {
+        "name": "bad_op",
+        "ok": false,
+        "rc": -44
+      },
+      {
+        "name": "short_header",
+        "ok": false,
+        "rc": -1
+      },
+      {
+        "name": "valid_a_query",
+        "ok": true,
+        "rc": 0
+      },
+      {
+        "name": "valid_compressed_resp",
+        "ok": true,
+        "rc": 0
+      },
+      {
+        "name": "self_loop_ptr",
+        "ok": false,
+        "rc": -3
+      },
+      {
+        "name": "forward_ptr",
+        "ok": false,
+        "rc": -3
+      },
+      {
+        "name": "header_ptr_lt_12",
+        "ok": false,
+        "rc": -3
+      },
+      {
+        "name": "label_gt_63_tag40",
+        "ok": false,
+        "rc": -4
+      },
+      {
+        "name": "name_gt_255",
+        "ok": false,
+        "rc": -5
+      },
+      {
+        "name": "truncated_rr_rdata",
+        "ok": false,
+        "rc": -2
+      }
+    ],
+    "schema": "noble-spec-dossier/v2",
+    "spec_binding_kind": "behavioral_lean_v2",
+    "title": "RFC 1035 Strict DNS Wire-Format & Compression-Loop-Free Parser Behavioral Spec v1",
+    "dossier_blake3": "a46e889e2121002c78ee094e8e994994b5809c14b69dacaa17ca9769b1237470"
+  }
+}
