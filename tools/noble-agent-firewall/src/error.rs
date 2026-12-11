@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
 //! Fail-closed structured error codes for `noble-agent-firewall`.
 
+use alloc::{format, string::String};
+use core::fmt;
+
 pub const E_USAGE: &str = "E_FW_USAGE";
 pub const E_IO: &str = "E_FW_IO";
 pub const E_NOT_REGULAR_FILE: &str = "E_FW_NOT_REGULAR_FILE";
@@ -43,7 +46,15 @@ impl FirewallError {
         }
     }
 
+    #[cfg(feature = "posix-host")]
     pub fn from_witness(err: &noble_witness_check::WitnessCheckError) -> Self {
+        Self {
+            code: E_NPKG_ADMISSION_FAILED,
+            message: format!("{}: {}", err.code, err.message),
+        }
+    }
+
+    pub fn from_verify_core(err: &noble_verify_core::NpkgCoreError) -> Self {
         Self {
             code: E_NPKG_ADMISSION_FAILED,
             message: format!("{}: {}", err.code, err.message),
@@ -59,10 +70,10 @@ impl FirewallError {
     }
 }
 
-impl std::fmt::Display for FirewallError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for FirewallError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}: {}", self.code, self.message)
     }
 }
 
-impl std::error::Error for FirewallError {}
+impl core::error::Error for FirewallError {}
