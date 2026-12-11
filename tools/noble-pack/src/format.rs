@@ -1,9 +1,10 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
 use crate::elf::{extract_elf64_exec, ElfError, ElfKind};
+use crate::isa::{HostIsaCaps, IsaProfile, TargetArch, WASM_BINARY_MAGIC};
 
 pub const NPKG_MAGIC: [u8; 8] = *b"NPKG\x01\x00\x00\x00";
 pub const NPKG_VERSION: u32 = 1;
@@ -16,14 +17,25 @@ pub const NPKG_SYM_ISA_MAX: usize = 48;
 pub const NPKG_MAX_SYMBOLS: u32 = 4096;
 pub const NPKG_MAX_METADATA_BYTES: u64 = 16 * 1024 * 1024;
 pub const NPKG_MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
+pub const NPKG_MAX_ISA_SLICES: usize = 16;
+
+pub const NPKG_FAT_METADATA_SCHEMA: &str = "npkg-fat-metadata/v1";
+pub const NFAT_PAYLOAD_MAGIC: [u8; 8] = *b"NFAT\x01\x00\x00\x00";
+pub const NFAT_PAYLOAD_HEADER_SIZE: usize = 16;
+pub const NFAT_SLICE_RECORD_SIZE: usize = 64;
 
 pub const FLAG_HAS_EXEC_TEXT: u32 = 1 << 0;
 pub const FLAG_HAS_WITNESS: u32 = 1 << 1;
 pub const FLAG_HAS_APPROVAL: u32 = 1 << 2;
 pub const FLAG_ELF_EXEC: u32 = 1 << 3;
 pub const FLAG_ELF_DYN: u32 = 1 << 4;
-pub const KNOWN_FLAGS_MASK: u32 =
-    FLAG_HAS_EXEC_TEXT | FLAG_HAS_WITNESS | FLAG_HAS_APPROVAL | FLAG_ELF_EXEC | FLAG_ELF_DYN;
+pub const FLAG_FAT_MULTI_ISA: u32 = 1 << 5;
+pub const KNOWN_FLAGS_MASK: u32 = FLAG_HAS_EXEC_TEXT
+    | FLAG_HAS_WITNESS
+    | FLAG_HAS_APPROVAL
+    | FLAG_ELF_EXEC
+    | FLAG_ELF_DYN
+    | FLAG_FAT_MULTI_ISA;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NpkgHeader {
@@ -88,6 +100,104 @@ pub struct NpkgMetadataSymbol {
     pub lean_def: Option<String>,
 }
 
+/// Per-ISA verified slice descriptor inside a multi-ISA fat `.npkg` metadata block.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NpkgIsaSlice {
+    pub isa_profile: IsaProfile,
+    pub target_arch: TargetArch,
+    pub spec_id: String,
+    pub contract_id: String,
+    pub abi_id: String,
+    pub artifact_blake3: String,
+    pub exec_blake3: String,
+    pub exec_offset: u64,
+    pub size_bytes: u64,
+    pub payload_offset: u64,
+    pub payload_size_bytes: u64,
+    pub stack_bound_bytes: u32,
+    pub verification_tier: String,
+    pub symbols: Vec<NpkgMetadataSymbol>,
+}
+
+/// Private-constructor verified ISA slice view minted solely by [`parse_and_verify_npkg_integrity`].
+/// Intentionally does NOT derive `Deserialize`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct VerifiedIsaSlice {
+    isa_profile: IsaProfile,
+    target_arch: TargetArch,
+    spec_id: [u8; 32],
+    contract_id: [u8; 32],
+    abi_id: [u8; 32],
+    artifact_blake3: [u8; 32],
+    exec_blake3: [u8; 32],
+    exec_offset: u64,
+    size_bytes: u64,
+    payload_offset: u64,
+    payload_size_bytes: u64,
+    stack_bound_bytes: u32,
+    verification_tier: String,
+    symbols: Vec<NpkgSymbolEntry>,
+}
+
+impl VerifiedIsaSlice {
+    pub const fn isa_profile(&self) -> IsaProfile {
+        self.isa_profile
+    }
+
+    pub const fn target_arch(&self) -> TargetArch {
+        self.target_arch
+    }
+
+    pub const fn spec_id(&self) -> &[u8; 32] {
+        &self.spec_id
+    }
+
+    pub const fn contract_id(&self) -> &[u8; 32] {
+        &self.contract_id
+    }
+
+    pub const fn abi_id(&self) -> &[u8; 32] {
+        &self.abi_id
+    }
+
+    pub const fn artifact_blake3(&self) -> &[u8; 32] {
+        &self.artifact_blake3
+    }
+
+    pub const fn exec_blake3(&self) -> &[u8; 32] {
+        &self.exec_blake3
+    }
+
+    pub const fn exec_offset(&self) -> u64 {
+        self.exec_offset
+    }
+
+    pub const fn size_bytes(&self) -> u64 {
+        self.size_bytes
+    }
+
+    pub const fn payload_offset(&self) -> u64 {
+        self.payload_offset
+    }
+
+    pub const fn payload_size_bytes(&self) -> u64 {
+        self.payload_size_bytes
+    }
+
+    pub const fn stack_bound_bytes(&self) -> u32 {
+        self.stack_bound_bytes
+    }
+
+    pub fn verification_tier(&self) -> &str {
+        &self.verification_tier
+    }
+
+    pub fn symbols(&self) -> &[NpkgSymbolEntry] {
+        &self.symbols
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NpkgMetadata {
     pub schema: String,
@@ -108,6 +218,8 @@ pub struct NpkgMetadata {
     pub max_stack_bound_bytes: Option<u32>,
     #[serde(default)]
     pub symbols: Vec<NpkgMetadataSymbol>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub isa_slices: Vec<NpkgIsaSlice>,
 }
 
 fn default_verification_tier() -> String {
@@ -124,6 +236,7 @@ fn default_isa() -> String {
 pub struct VerifiedNpkg {
     header: NpkgHeader,
     symbols: Vec<NpkgSymbolEntry>,
+    isa_slices: Vec<VerifiedIsaSlice>,
     metadata: NpkgMetadata,
     metadata_bytes: Vec<u8>,
     exec_text: Vec<u8>,
@@ -139,6 +252,42 @@ impl VerifiedNpkg {
 
     pub fn symbols(&self) -> &[NpkgSymbolEntry] {
         &self.symbols
+    }
+
+    pub fn isa_slices(&self) -> &[VerifiedIsaSlice] {
+        &self.isa_slices
+    }
+
+    pub const fn is_fat_multi_isa(&self) -> bool {
+        (self.header.flags & FLAG_FAT_MULTI_ISA) != 0
+    }
+
+    /// Deterministically selects the highest-priority verified ISA slice compatible with
+    /// `host_caps`, or fails closed with [`NpkgError::NoCompatibleIsa`] (`E_NPKG_NO_COMPATIBLE_ISA`).
+    pub fn select_best_isa_slice(
+        &self,
+        host_caps: HostIsaCaps,
+    ) -> Result<&VerifiedIsaSlice, NpkgError> {
+        let mut best: Option<&VerifiedIsaSlice> = None;
+        for slice in &self.isa_slices {
+            if host_caps.supports(slice.isa_profile) {
+                let replace = match best {
+                    None => true,
+                    Some(cur) => slice.isa_profile.priority_rank() > cur.isa_profile.priority_rank(),
+                };
+                if replace {
+                    best = Some(slice);
+                }
+            }
+        }
+        best.ok_or_else(|| NpkgError::NoCompatibleIsa {
+            host_arch: host_caps.arch,
+            available: self
+                .isa_slices
+                .iter()
+                .map(|s| s.isa_profile.as_str().to_string())
+                .collect(),
+        })
     }
 
     pub fn metadata(&self) -> &NpkgMetadata {
@@ -200,6 +349,17 @@ pub enum NpkgError {
     InvalidHexHash { field: &'static str, detail: String },
     ElfParse(ElfError),
     PackValidation(String),
+    DuplicateIsaProfile(IsaProfile),
+    SliceSpecIdMismatch { isa: IsaProfile },
+    SliceContractIdMismatch { isa: IsaProfile },
+    SliceArchMismatch { isa: IsaProfile, detail: String },
+    SliceHashMismatch { isa: IsaProfile, section: &'static str },
+    InvalidFatPayload(String),
+    UnknownIsaProfile(String),
+    NoCompatibleIsa {
+        host_arch: TargetArch,
+        available: Vec<String>,
+    },
 }
 
 impl fmt::Display for NpkgError {
@@ -263,6 +423,35 @@ impl fmt::Display for NpkgError {
             }
             Self::ElfParse(e) => write!(f, "{e}"),
             Self::PackValidation(msg) => write!(f, "E_NPKG_PACK_INVALID: {msg}"),
+            Self::DuplicateIsaProfile(isa) => {
+                write!(f, "E_NPKG_DUPLICATE_ISA_PROFILE: duplicate ISA slice `{isa}`")
+            }
+            Self::SliceSpecIdMismatch { isa } => write!(
+                f,
+                "E_NPKG_SLICE_SPEC_ID_MISMATCH: ISA slice `{isa}` spec_id disagrees with canonical bundle spec_id"
+            ),
+            Self::SliceContractIdMismatch { isa } => write!(
+                f,
+                "E_NPKG_SLICE_CONTRACT_ID_MISMATCH: ISA slice `{isa}` contract_id disagrees with canonical bundle contract_id"
+            ),
+            Self::SliceArchMismatch { isa, detail } => {
+                write!(f, "E_NPKG_SLICE_ARCH_MISMATCH({isa}): {detail}")
+            }
+            Self::SliceHashMismatch { isa, section } => {
+                write!(f, "E_NPKG_SLICE_HASH_MISMATCH({isa}): BLAKE3 mismatch in {section}")
+            }
+            Self::InvalidFatPayload(msg) => write!(f, "E_NPKG_INVALID_FAT_PAYLOAD: {msg}"),
+            Self::UnknownIsaProfile(raw) => {
+                write!(f, "E_NPKG_UNKNOWN_ISA_PROFILE: unsupported ISA profile `{raw}`")
+            }
+            Self::NoCompatibleIsa {
+                host_arch,
+                available,
+            } => write!(
+                f,
+                "E_NPKG_NO_COMPATIBLE_ISA: no verified ISA slice compatible with host arch `{host_arch}` (available: [{}])",
+                available.join(", ")
+            ),
         }
     }
 }
@@ -524,6 +713,7 @@ fn decode_symtab(
     bytes: &[u8],
     count: u32,
     exec_text_len: u64,
+    is_fat_multi_isa: bool,
 ) -> Result<Vec<NpkgSymbolEntry>, NpkgError> {
     let expected_len = usize::try_from(count)
         .ok()
@@ -532,16 +722,15 @@ fn decode_symtab(
     if bytes.len() != expected_len {
         return Err(NpkgError::SectionOutOfBounds { name: "symtab" });
     }
-    let mut out = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
-    let mut seen = BTreeSet::new();
-    for idx in 0..usize::try_from(count).unwrap_or(0) {
-        let base = idx * NPKG_SYMTAB_ENTRY_SIZE;
-        let entry = &bytes[base..base + NPKG_SYMTAB_ENTRY_SIZE];
+    let count_usize = usize::try_from(count).map_err(|_| NpkgError::TooManySymbols(count))?;
+    let mut out = Vec::with_capacity(count_usize);
+    let mut seen_v1 = BTreeSet::new();
+    let mut seen_fat = BTreeSet::new();
+    for idx in 0..count_usize {
+        let base = idx.saturating_mul(NPKG_SYMTAB_ENTRY_SIZE);
+        let entry = &bytes[base..base.saturating_add(NPKG_SYMTAB_ENTRY_SIZE)];
         let name = decode_nul_padded_str(&entry[0..64], "name")
             .map_err(|reason| NpkgError::BadSymbolEntry { index: idx, reason })?;
-        if !seen.insert(name.clone()) {
-            return Err(NpkgError::DuplicateSymbol(name));
-        }
         let offset = u32::from_le_bytes([entry[64], entry[65], entry[66], entry[67]]);
         let size = u32::from_le_bytes([entry[68], entry[69], entry[70], entry[71]]);
         let stack_bound = u32::from_le_bytes([entry[72], entry[73], entry[74], entry[75]]);
@@ -572,6 +761,16 @@ fn decode_symtab(
         }
         let isa = decode_nul_padded_str(&entry[80..128], "isa")
             .map_err(|reason| NpkgError::BadSymbolEntry { index: idx, reason })?;
+        if is_fat_multi_isa {
+            if IsaProfile::parse_strict(&isa).is_none() {
+                return Err(NpkgError::UnknownIsaProfile(isa));
+            }
+            if !seen_fat.insert((name.clone(), isa.clone())) {
+                return Err(NpkgError::DuplicateSymbol(format!("{name}@{isa}")));
+            }
+        } else if !seen_v1.insert(name.clone()) {
+            return Err(NpkgError::DuplicateSymbol(name));
+        }
         out.push(NpkgSymbolEntry {
             name,
             offset,
@@ -828,6 +1027,782 @@ pub fn pack_npkg(inputs: PackInputs<'_>) -> Result<(Vec<u8>, VerifiedNpkg), Npkg
     Ok((out, verified))
 }
 
+/// One ISA slice input for [`pack_fat_npkg`].
+#[derive(Debug, Clone)]
+pub struct FatSliceInput<'a> {
+    pub isa_profile: IsaProfile,
+    pub spec_id: String,
+    pub contract_id: String,
+    pub abi_id: String,
+    pub artifact_bytes: &'a [u8],
+    pub stack_bound_bytes: u32,
+    pub verification_tier: Option<String>,
+    pub symbols: Vec<NpkgMetadataSymbol>,
+}
+
+/// Inputs for packing a multi-ISA fat `.npkg` container sharing ONE canonical `spec_id`
+/// and `contract_id` across all ISA slices (`x86_64-avx512vl`, `x86_64-avx2`, `x86_64-baseline`,
+/// `aarch64-neon`, `wasm32`).
+pub struct FatPackInputs<'a> {
+    pub package_name: String,
+    pub git_commit: Option<String>,
+    pub spec_id: String,
+    pub contract_id: String,
+    pub slices: Vec<FatSliceInput<'a>>,
+    pub witness_bytes: Option<&'a [u8]>,
+    pub approval_bytes: Option<&'a [u8]>,
+}
+
+fn validate_slice_artifact(
+    isa_profile: IsaProfile,
+    artifact_bytes: &[u8],
+) -> Result<(Vec<u8>, Option<ElfKind>, Option<u64>), NpkgError> {
+    match isa_profile.target_arch() {
+        TargetArch::X86_64 | TargetArch::Aarch64 => {
+            let extracted = extract_elf64_exec(artifact_bytes)?;
+            let expected_machine = isa_profile
+                .target_arch()
+                .expected_elf_machine()
+                .ok_or_else(|| NpkgError::SliceArchMismatch {
+                    isa: isa_profile,
+                    detail: "missing expected ELF e_machine".into(),
+                })?;
+            if extracted.e_machine != expected_machine {
+                return Err(NpkgError::SliceArchMismatch {
+                    isa: isa_profile,
+                    detail: format!(
+                        "ELF e_machine {} != expected {} for {}",
+                        extracted.e_machine,
+                        expected_machine,
+                        isa_profile.target_arch()
+                    ),
+                });
+            }
+            Ok((
+                extracted.exec_text,
+                Some(extracted.kind),
+                Some(extracted.text_vaddr),
+            ))
+        }
+        TargetArch::Wasm32 => {
+            if artifact_bytes.len() < WASM_BINARY_MAGIC.len()
+                || artifact_bytes[0..8] != WASM_BINARY_MAGIC
+            {
+                return Err(NpkgError::SliceArchMismatch {
+                    isa: isa_profile,
+                    detail: "wasm32 slice must start with \\0asm\\x01\\x00\\x00\\x00 magic".into(),
+                });
+            }
+            Ok((artifact_bytes.to_vec(), None, None))
+        }
+    }
+}
+
+/// Packs multiple ISA-specific artifacts (`x86_64-avx512vl`, `x86_64-avx2`, `x86_64-baseline`,
+/// `aarch64-neon`, `wasm32`) sharing ONE canonical `spec_id` and `contract_id` into a
+/// single page-aligned multi-ISA fat `.npkg` container and immediately self-verifies it.
+pub fn pack_fat_npkg(inputs: FatPackInputs<'_>) -> Result<(Vec<u8>, VerifiedNpkg), NpkgError> {
+    let FatPackInputs {
+        package_name,
+        git_commit,
+        spec_id: bundle_spec_id_hex,
+        contract_id: bundle_contract_id_hex,
+        slices,
+        witness_bytes,
+        approval_bytes,
+    } = inputs;
+
+    if slices.is_empty() {
+        return Err(NpkgError::PackValidation(
+            "fat .npkg requires at least 1 ISA slice".into(),
+        ));
+    }
+    if slices.len() > NPKG_MAX_ISA_SLICES {
+        return Err(NpkgError::PackValidation(format!(
+            "fat .npkg slice count {} exceeds max {NPKG_MAX_ISA_SLICES}",
+            slices.len()
+        )));
+    }
+
+    let bundle_spec_id = decode_hex_32("spec_id", &bundle_spec_id_hex)?;
+    let bundle_contract_id = decode_hex_32("contract_id", &bundle_contract_id_hex)?;
+    let canonical_spec_hex = hex_encode(&bundle_spec_id);
+    let canonical_contract_hex = hex_encode(&bundle_contract_id);
+
+    let page_sz = usize::try_from(NPKG_PAGE_SIZE)
+        .map_err(|_| NpkgError::PackValidation("page size overflow".into()))?;
+
+    let mut seen_profiles: BTreeSet<IsaProfile> = BTreeSet::new();
+    let mut native_elf_kind: Option<ElfKind> = None;
+    let mut fat_exec_text: Vec<u8> = Vec::new();
+    let mut sym_entries: Vec<NpkgSymbolEntry> = Vec::new();
+    let mut flat_meta_symbols: Vec<NpkgMetadataSymbol> = Vec::new();
+    let mut meta_slices: Vec<NpkgIsaSlice> = Vec::with_capacity(slices.len());
+    let mut primary_abi_id: Option<[u8; 32]> = None;
+    let mut primary_isa: Option<IsaProfile> = None;
+    let mut max_stack: u32 = 0;
+
+    // Prepare payload directory + payload blob layout (`NFAT\x01\x00\x00\x00`).
+    let dir_bytes_len = NFAT_PAYLOAD_HEADER_SIZE
+        .checked_add(
+            slices
+                .len()
+                .checked_mul(NFAT_SLICE_RECORD_SIZE)
+                .ok_or_else(|| NpkgError::PackValidation("fat payload directory overflow".into()))?,
+        )
+        .ok_or_else(|| NpkgError::PackValidation("fat payload header overflow".into()))?;
+    let mut fat_payload = vec![0u8; dir_bytes_len];
+    fat_payload[0..8].copy_from_slice(&NFAT_PAYLOAD_MAGIC);
+    let slice_count_u32 = u32::try_from(slices.len())
+        .map_err(|_| NpkgError::PackValidation("slice count overflow".into()))?;
+    fat_payload[8..12].copy_from_slice(&slice_count_u32.to_le_bytes());
+    // bytes [12..16] reserved_zero = 0
+
+    for (slice_idx, slice_in) in slices.into_iter().enumerate() {
+        let FatSliceInput {
+            isa_profile,
+            spec_id: slice_spec_hex,
+            contract_id: slice_contract_hex,
+            abi_id: slice_abi_hex,
+            artifact_bytes,
+            stack_bound_bytes,
+            verification_tier,
+            symbols: mut slice_meta_syms,
+        } = slice_in;
+
+        if !seen_profiles.insert(isa_profile) {
+            return Err(NpkgError::DuplicateIsaProfile(isa_profile));
+        }
+
+        let slice_spec_id = decode_hex_32("slice.spec_id", &slice_spec_hex)?;
+        if slice_spec_id != bundle_spec_id {
+            return Err(NpkgError::SliceSpecIdMismatch { isa: isa_profile });
+        }
+        let slice_contract_id = decode_hex_32("slice.contract_id", &slice_contract_hex)?;
+        if slice_contract_id != bundle_contract_id {
+            return Err(NpkgError::SliceContractIdMismatch { isa: isa_profile });
+        }
+        let slice_abi_id = decode_hex_32("slice.abi_id", &slice_abi_hex)?;
+        if primary_abi_id.is_none() {
+            primary_abi_id = Some(slice_abi_id);
+            primary_isa = Some(isa_profile);
+        }
+
+        let (slice_exec_bytes, maybe_kind, maybe_text_vaddr) =
+            validate_slice_artifact(isa_profile, artifact_bytes)?;
+        if let Some(k) = maybe_kind {
+            if let Some(prev) = native_elf_kind {
+                if prev != k {
+                    return Err(NpkgError::PackValidation(
+                        "mixed ET_EXEC and ET_DYN native slices in one fat .npkg are forbidden"
+                            .into(),
+                    ));
+                }
+            } else {
+                native_elf_kind = Some(k);
+            }
+        }
+
+        let slice_exec_off_usize = align_up(fat_exec_text.len(), page_sz)?;
+        fat_exec_text.resize(slice_exec_off_usize, 0);
+        let slice_exec_offset = u64::try_from(slice_exec_off_usize)
+            .map_err(|_| NpkgError::PackValidation("slice exec_offset overflow".into()))?;
+        let slice_exec_len = u64::try_from(slice_exec_bytes.len())
+            .map_err(|_| NpkgError::PackValidation("slice size_bytes overflow".into()))?;
+        let slice_exec_blake3 = *blake3::hash(&slice_exec_bytes).as_bytes();
+        fat_exec_text.extend_from_slice(&slice_exec_bytes);
+
+        let slice_pay_off_usize = align_up(fat_payload.len(), 8)?;
+        fat_payload.resize(slice_pay_off_usize, 0);
+        let slice_payload_offset = u64::try_from(slice_pay_off_usize)
+            .map_err(|_| NpkgError::PackValidation("slice payload_offset overflow".into()))?;
+        let slice_payload_len = u64::try_from(artifact_bytes.len())
+            .map_err(|_| NpkgError::PackValidation("slice payload_size overflow".into()))?;
+        let slice_artifact_blake3 = *blake3::hash(artifact_bytes).as_bytes();
+        fat_payload.extend_from_slice(artifact_bytes);
+
+        // Write 64-byte directory record in fat_payload header.
+        let rec_off = NFAT_PAYLOAD_HEADER_SIZE
+            .checked_add(slice_idx.saturating_mul(NFAT_SLICE_RECORD_SIZE))
+            .ok_or_else(|| NpkgError::PackValidation("fat record offset overflow".into()))?;
+        fat_payload[rec_off..rec_off + 4]
+            .copy_from_slice(&isa_profile.wire_id().to_le_bytes());
+        // rec_off + 4..8 reserved zero
+        fat_payload[rec_off + 8..rec_off + 16]
+            .copy_from_slice(&slice_payload_offset.to_le_bytes());
+        fat_payload[rec_off + 16..rec_off + 24]
+            .copy_from_slice(&slice_payload_len.to_le_bytes());
+        // rec_off + 24..32 reserved zero
+        fat_payload[rec_off + 32..rec_off + 64].copy_from_slice(&slice_artifact_blake3);
+
+        let mut seen_slice_syms: BTreeSet<String> = BTreeSet::new();
+        for sym in &mut slice_meta_syms {
+            if !seen_slice_syms.insert(sym.name.clone()) {
+                return Err(NpkgError::DuplicateSymbol(format!(
+                    "{}@{}",
+                    sym.name, isa_profile
+                )));
+            }
+            let rel_offset: u32 = match (sym.exec_offset, sym.vaddr, maybe_text_vaddr) {
+                (Some(off), _, _) => off,
+                (None, Some(va), Some(base_va)) => {
+                    let delta = va.checked_sub(base_va).ok_or_else(|| {
+                        NpkgError::PackValidation(format!(
+                            "symbol `{}` vaddr 0x{va:x} < slice text_vaddr 0x{base_va:x}",
+                            sym.name
+                        ))
+                    })?;
+                    u32::try_from(delta).map_err(|_| {
+                        NpkgError::PackValidation(format!(
+                            "symbol `{}` relative offset exceeds u32",
+                            sym.name
+                        ))
+                    })?
+                }
+                _ => {
+                    return Err(NpkgError::PackValidation(format!(
+                        "symbol `{}` in slice `{isa_profile}` must specify exec_offset (or vaddr for ELF)",
+                        sym.name
+                    )));
+                }
+            };
+            let rel_end = u64::from(rel_offset)
+                .checked_add(u64::from(sym.size_bytes))
+                .ok_or_else(|| NpkgError::PackValidation("symbol span overflow".into()))?;
+            if sym.size_bytes == 0 || rel_end > slice_exec_len {
+                return Err(NpkgError::PackValidation(format!(
+                    "symbol `{}` span [{rel_offset}..{rel_end}) outside slice `{isa_profile}` ({slice_exec_len} B)",
+                    sym.name
+                )));
+            }
+            if sym.stack_bound_bytes > stack_bound_bytes {
+                return Err(NpkgError::PackValidation(format!(
+                    "symbol `{}` stack_bound_bytes ({}) exceeds slice `{isa_profile}` stack_bound_bytes ({stack_bound_bytes})",
+                    sym.name, sym.stack_bound_bytes
+                )));
+            }
+            let abs_exec_off = slice_exec_offset
+                .checked_add(u64::from(rel_offset))
+                .and_then(|v| u32::try_from(v).ok())
+                .ok_or_else(|| {
+                    NpkgError::PackValidation("absolute fat symbol exec_offset exceeds u32".into())
+                })?;
+            sym.exec_offset = Some(abs_exec_off);
+            sym.isa_required = isa_profile.as_str().to_string();
+
+            sym_entries.push(NpkgSymbolEntry {
+                name: sym.name.clone(),
+                offset: abs_exec_off,
+                size: sym.size_bytes,
+                stack_bound: sym.stack_bound_bytes,
+                isa: isa_profile.as_str().to_string(),
+            });
+            flat_meta_symbols.push(sym.clone());
+        }
+
+        if stack_bound_bytes > max_stack {
+            max_stack = stack_bound_bytes;
+        }
+
+        meta_slices.push(NpkgIsaSlice {
+            isa_profile,
+            target_arch: isa_profile.target_arch(),
+            spec_id: canonical_spec_hex.clone(),
+            contract_id: canonical_contract_hex.clone(),
+            abi_id: hex_encode(&slice_abi_id),
+            artifact_blake3: hex_encode(&slice_artifact_blake3),
+            exec_blake3: hex_encode(&slice_exec_blake3),
+            exec_offset: slice_exec_offset,
+            size_bytes: slice_exec_len,
+            payload_offset: slice_payload_offset,
+            payload_size_bytes: slice_payload_len,
+            stack_bound_bytes,
+            verification_tier: verification_tier
+                .unwrap_or_else(|| isa_profile.default_verification_tier().to_string()),
+            symbols: slice_meta_syms,
+        });
+    }
+
+    let primary_abi = primary_abi_id
+        .ok_or_else(|| NpkgError::PackValidation("missing primary slice abi_id".into()))?;
+    let primary_isa_str = primary_isa
+        .map(|p| p.as_str().to_string())
+        .unwrap_or_else(|| "x86_64-baseline".to_string());
+
+    let symtab_count = u32::try_from(sym_entries.len())
+        .map_err(|_| NpkgError::TooManySymbols(u32::MAX))?;
+    if symtab_count > NPKG_MAX_SYMBOLS {
+        return Err(NpkgError::TooManySymbols(symtab_count));
+    }
+
+    let mut symtab_bytes = Vec::with_capacity(sym_entries.len().saturating_mul(NPKG_SYMTAB_ENTRY_SIZE));
+    for entry in &sym_entries {
+        symtab_bytes.extend_from_slice(&encode_symtab_entry(entry)?);
+    }
+
+    let metadata = NpkgMetadata {
+        schema: NPKG_FAT_METADATA_SCHEMA.to_string(),
+        package_name,
+        git_commit,
+        verification_tier: meta_slices[0].verification_tier.clone(),
+        isa_required: primary_isa_str,
+        spec_id: canonical_spec_hex,
+        contract_id: canonical_contract_hex,
+        abi_id: hex_encode(&primary_abi),
+        text_vaddr: None,
+        max_stack_bound_bytes: Some(max_stack),
+        symbols: flat_meta_symbols,
+        isa_slices: meta_slices,
+    };
+
+    let metadata_bytes = serde_json::to_vec(&metadata)
+        .map_err(|e| NpkgError::InvalidMetadataJson(e.to_string()))?;
+    if u64::try_from(metadata_bytes.len()).unwrap_or(u64::MAX) > NPKG_MAX_METADATA_BYTES {
+        return Err(NpkgError::PackValidation("metadata exceeds max limit".into()));
+    }
+
+    let witness_slice = witness_bytes.unwrap_or(&[]);
+    let approval_slice = approval_bytes.unwrap_or(&[]);
+
+    let mut out = vec![0u8; NPKG_HEADER_SIZE];
+    let symtab_off = if symtab_bytes.is_empty() {
+        0u64
+    } else {
+        let off = out.len();
+        out.extend_from_slice(&symtab_bytes);
+        u64::try_from(off).map_err(|_| NpkgError::PackValidation("symtab_off overflow".into()))?
+    };
+
+    let meta_off_usize = align_up(out.len(), 8)?;
+    out.resize(meta_off_usize, 0);
+    let metadata_off = u64::try_from(meta_off_usize)
+        .map_err(|_| NpkgError::PackValidation("metadata_off overflow".into()))?;
+    let metadata_len = u64::try_from(metadata_bytes.len())
+        .map_err(|_| NpkgError::PackValidation("metadata_len overflow".into()))?;
+    out.extend_from_slice(&metadata_bytes);
+
+    let exec_off_usize = align_up(out.len(), page_sz)?;
+    out.resize(exec_off_usize, 0);
+    let exec_text_off = u64::try_from(exec_off_usize)
+        .map_err(|_| NpkgError::PackValidation("exec_text_off overflow".into()))?;
+    let exec_text_len = u64::try_from(fat_exec_text.len())
+        .map_err(|_| NpkgError::PackValidation("exec_text_len overflow".into()))?;
+    out.extend_from_slice(&fat_exec_text);
+
+    let pay_off_usize = align_up(out.len(), page_sz)?;
+    out.resize(pay_off_usize, 0);
+    let payload_off = u64::try_from(pay_off_usize)
+        .map_err(|_| NpkgError::PackValidation("payload_off overflow".into()))?;
+    let payload_len = u64::try_from(fat_payload.len())
+        .map_err(|_| NpkgError::PackValidation("payload_len overflow".into()))?;
+    out.extend_from_slice(&fat_payload);
+
+    let (witness_off, witness_len) = if witness_slice.is_empty() {
+        (0u64, 0u64)
+    } else {
+        let off = align_up(out.len(), 8)?;
+        out.resize(off, 0);
+        out.extend_from_slice(witness_slice);
+        (
+            u64::try_from(off)
+                .map_err(|_| NpkgError::PackValidation("witness_off overflow".into()))?,
+            u64::try_from(witness_slice.len())
+                .map_err(|_| NpkgError::PackValidation("witness_len overflow".into()))?,
+        )
+    };
+
+    let (approval_off, approval_len) = if approval_slice.is_empty() {
+        (0u64, 0u64)
+    } else {
+        let off = align_up(out.len(), 8)?;
+        out.resize(off, 0);
+        out.extend_from_slice(approval_slice);
+        (
+            u64::try_from(off)
+                .map_err(|_| NpkgError::PackValidation("approval_off overflow".into()))?,
+            u64::try_from(approval_slice.len())
+                .map_err(|_| NpkgError::PackValidation("approval_len overflow".into()))?,
+        )
+    };
+
+    let total_file_len = u64::try_from(out.len())
+        .map_err(|_| NpkgError::PackValidation("total_file_len overflow".into()))?;
+
+    let mut flags = FLAG_HAS_EXEC_TEXT | FLAG_FAT_MULTI_ISA;
+    flags |= match native_elf_kind.unwrap_or(ElfKind::Dyn) {
+        ElfKind::Exec => FLAG_ELF_EXEC,
+        ElfKind::Dyn => FLAG_ELF_DYN,
+    };
+    if !witness_slice.is_empty() {
+        flags |= FLAG_HAS_WITNESS;
+    }
+    if !approval_slice.is_empty() {
+        flags |= FLAG_HAS_APPROVAL;
+    }
+
+    let symtab_blake3 = *blake3::hash(&symtab_bytes).as_bytes();
+    let metadata_blake3 = *blake3::hash(&metadata_bytes).as_bytes();
+    let payload_blake3 = *blake3::hash(&fat_payload).as_bytes();
+    let exec_text_blake3 = *blake3::hash(&fat_exec_text).as_bytes();
+    let witness_blake3 = *blake3::hash(witness_slice).as_bytes();
+    let approval_blake3 = *blake3::hash(approval_slice).as_bytes();
+
+    let mut header = NpkgHeader {
+        magic: NPKG_MAGIC,
+        version: NPKG_VERSION,
+        flags,
+        spec_id: bundle_spec_id,
+        contract_id: bundle_contract_id,
+        abi_id: primary_abi,
+        artifact_blake3: payload_blake3,
+        symtab_off,
+        symtab_count,
+        symtab_entry_size: u32::try_from(NPKG_SYMTAB_ENTRY_SIZE).unwrap_or(128),
+        metadata_off,
+        metadata_len,
+        payload_off,
+        payload_len,
+        exec_text_off,
+        exec_text_len,
+        witness_off,
+        witness_len,
+        approval_off,
+        approval_len,
+        total_file_len,
+        reserved_zero: 0,
+        symtab_blake3,
+        metadata_blake3,
+        payload_blake3,
+        exec_text_blake3,
+        witness_blake3,
+        approval_blake3,
+        padding_zero: [0u8; 32],
+        header_blake3: [0u8; 32],
+    };
+
+    let pre_hash_bytes = encode_header(&header);
+    header.header_blake3 = *blake3::hash(&pre_hash_bytes[0..NPKG_HEADER_HASH_COVERED]).as_bytes();
+    let final_header_bytes = encode_header(&header);
+    out[0..NPKG_HEADER_SIZE].copy_from_slice(&final_header_bytes);
+
+    let verified = parse_and_verify_npkg_integrity(&out)?;
+    Ok((out, verified))
+}
+
+fn verify_fat_slices(
+    header: &NpkgHeader,
+    metadata: &NpkgMetadata,
+    symbols: &[NpkgSymbolEntry],
+    exec_text: &[u8],
+    payload: &[u8],
+) -> Result<Vec<VerifiedIsaSlice>, NpkgError> {
+    if metadata.schema != NPKG_FAT_METADATA_SCHEMA {
+        return Err(NpkgError::InvalidMetadataJson(format!(
+            "fat .npkg metadata schema `{}` != `{NPKG_FAT_METADATA_SCHEMA}`",
+            metadata.schema
+        )));
+    }
+    if metadata.isa_slices.is_empty() || metadata.isa_slices.len() > NPKG_MAX_ISA_SLICES {
+        return Err(NpkgError::InvalidFatPayload(format!(
+            "fat .npkg must contain 1..={NPKG_MAX_ISA_SLICES} isa_slices, found {}",
+            metadata.isa_slices.len()
+        )));
+    }
+    if payload.len() < NFAT_PAYLOAD_HEADER_SIZE || payload[0..8] != NFAT_PAYLOAD_MAGIC {
+        return Err(NpkgError::InvalidFatPayload(
+            "fat payload missing NFAT\\x01\\x00\\x00\\x00 magic".into(),
+        ));
+    }
+    let dir_count = read_u32_le(payload, 8)?;
+    let dir_reserved = read_u32_le(payload, 12)?;
+    if dir_reserved != 0 {
+        return Err(NpkgError::InvalidFatPayload(
+            "fat payload header reserved field must be zero".into(),
+        ));
+    }
+    if usize::try_from(dir_count).ok() != Some(metadata.isa_slices.len()) {
+        return Err(NpkgError::InvalidFatPayload(format!(
+            "fat payload slice_count ({dir_count}) != metadata isa_slices ({})",
+            metadata.isa_slices.len()
+        )));
+    }
+    let dir_end = NFAT_PAYLOAD_HEADER_SIZE
+        .checked_add(
+            metadata
+                .isa_slices
+                .len()
+                .checked_mul(NFAT_SLICE_RECORD_SIZE)
+                .ok_or_else(|| NpkgError::InvalidFatPayload("directory size overflow".into()))?,
+        )
+        .ok_or_else(|| NpkgError::InvalidFatPayload("directory end overflow".into()))?;
+    if dir_end > payload.len() {
+        return Err(NpkgError::InvalidFatPayload(
+            "fat payload truncated inside directory".into(),
+        ));
+    }
+
+    let mut seen_profiles: BTreeSet<IsaProfile> = BTreeSet::new();
+    let mut exec_regions: Vec<(usize, usize, &'static str)> =
+        Vec::with_capacity(metadata.isa_slices.len());
+    let mut pay_regions: Vec<(usize, usize, &'static str)> =
+        Vec::with_capacity(metadata.isa_slices.len().saturating_add(1));
+    pay_regions.push((0, dir_end, "fat_dir"));
+
+    let mut symtab_by_key: BTreeMap<(String, String), &NpkgSymbolEntry> = BTreeMap::new();
+    for s in symbols {
+        symtab_by_key.insert((s.name.clone(), s.isa.clone()), s);
+    }
+    let mut matched_sym_count: usize = 0;
+    let mut verified_slices: Vec<VerifiedIsaSlice> = Vec::with_capacity(metadata.isa_slices.len());
+
+    for (idx, slice) in metadata.isa_slices.iter().enumerate() {
+        let NpkgIsaSlice {
+            isa_profile,
+            target_arch,
+            spec_id: slice_spec_hex,
+            contract_id: slice_contract_hex,
+            abi_id: slice_abi_hex,
+            artifact_blake3: slice_artifact_hex,
+            exec_blake3: slice_exec_hex,
+            exec_offset,
+            size_bytes,
+            payload_offset,
+            payload_size_bytes,
+            stack_bound_bytes,
+            verification_tier,
+            symbols: slice_meta_syms,
+        } = slice;
+
+        if !seen_profiles.insert(*isa_profile) {
+            return Err(NpkgError::DuplicateIsaProfile(*isa_profile));
+        }
+        if *target_arch != isa_profile.target_arch() {
+            return Err(NpkgError::SliceArchMismatch {
+                isa: *isa_profile,
+                detail: format!(
+                    "target_arch `{target_arch}` disagrees with profile `{isa_profile}`"
+                ),
+            });
+        }
+        let slice_spec_id = decode_hex_32("slice.spec_id", slice_spec_hex)?;
+        if slice_spec_id != header.spec_id {
+            return Err(NpkgError::SliceSpecIdMismatch { isa: *isa_profile });
+        }
+        let slice_contract_id = decode_hex_32("slice.contract_id", slice_contract_hex)?;
+        if slice_contract_id != header.contract_id {
+            return Err(NpkgError::SliceContractIdMismatch { isa: *isa_profile });
+        }
+        let slice_abi_id = decode_hex_32("slice.abi_id", slice_abi_hex)?;
+        let expected_artifact_b3 = decode_hex_32("slice.artifact_blake3", slice_artifact_hex)?;
+        let expected_exec_b3 = decode_hex_32("slice.exec_blake3", slice_exec_hex)?;
+
+        // Check NFAT binary directory record matches metadata 1-to-1.
+        let rec_off = NFAT_PAYLOAD_HEADER_SIZE
+            .checked_add(idx.saturating_mul(NFAT_SLICE_RECORD_SIZE))
+            .ok_or_else(|| NpkgError::InvalidFatPayload("record offset overflow".into()))?;
+        let rec_isa_id = read_u32_le(payload, rec_off)?;
+        let rec_rsv0 = read_u32_le(payload, rec_off + 4)?;
+        let rec_pay_off = read_u64_le(payload, rec_off + 8)?;
+        let rec_pay_len = read_u64_le(payload, rec_off + 16)?;
+        let rec_rsv1 = read_u64_le(payload, rec_off + 24)?;
+        let rec_b3 = read_arr_32(payload, rec_off + 32)?;
+        if rec_rsv0 != 0 || rec_rsv1 != 0 {
+            return Err(NpkgError::InvalidFatPayload(
+                "fat directory record reserved fields must be zero".into(),
+            ));
+        }
+        let rec_isa = IsaProfile::from_wire_id(rec_isa_id).ok_or_else(|| {
+            NpkgError::InvalidFatPayload(format!("unknown fat wire isa id {rec_isa_id}"))
+        })?;
+        if rec_isa != *isa_profile
+            || rec_pay_off != *payload_offset
+            || rec_pay_len != *payload_size_bytes
+            || rec_b3 != expected_artifact_b3
+        {
+            return Err(NpkgError::InvalidFatPayload(format!(
+                "fat directory record[{idx}] disagrees with metadata for `{isa_profile}`"
+            )));
+        }
+
+        if *size_bytes == 0 || *exec_offset % NPKG_PAGE_SIZE != 0 {
+            return Err(NpkgError::UnalignedSection {
+                name: "fat_exec_slice",
+                offset: *exec_offset,
+            });
+        }
+        let slice_exec_bytes = checked_slice(exec_text, *exec_offset, *size_bytes, "fat_exec_slice")?;
+        if *blake3::hash(slice_exec_bytes).as_bytes() != expected_exec_b3 {
+            return Err(NpkgError::SliceHashMismatch {
+                isa: *isa_profile,
+                section: "exec_text",
+            });
+        }
+
+        if *payload_size_bytes == 0 {
+            return Err(NpkgError::SectionOutOfBounds {
+                name: "fat_payload_slice",
+            });
+        }
+        let slice_pay_bytes =
+            checked_slice(payload, *payload_offset, *payload_size_bytes, "fat_payload_slice")?;
+        if *blake3::hash(slice_pay_bytes).as_bytes() != expected_artifact_b3 {
+            return Err(NpkgError::SliceHashMismatch {
+                isa: *isa_profile,
+                section: "artifact",
+            });
+        }
+
+        // Cross-verify raw artifact in payload equals slice_exec_bytes bit-for-bit!
+        let (reextracted_exec, _, _) = validate_slice_artifact(*isa_profile, slice_pay_bytes)?;
+        if reextracted_exec.as_slice() != slice_exec_bytes {
+            return Err(NpkgError::SliceHashMismatch {
+                isa: *isa_profile,
+                section: "payload_vs_exec",
+            });
+        }
+
+        let ex_start = usize::try_from(*exec_offset)
+            .map_err(|_| NpkgError::SectionOutOfBounds { name: "fat_exec_slice" })?;
+        let ex_len = usize::try_from(*size_bytes)
+            .map_err(|_| NpkgError::SectionOutOfBounds { name: "fat_exec_slice" })?;
+        let ex_end = ex_start
+            .checked_add(ex_len)
+            .ok_or(NpkgError::SectionOutOfBounds { name: "fat_exec_slice" })?;
+        exec_regions.push((ex_start, ex_end, isa_profile.as_str()));
+
+        let pay_start = usize::try_from(*payload_offset)
+            .map_err(|_| NpkgError::SectionOutOfBounds { name: "fat_payload_slice" })?;
+        let pay_len = usize::try_from(*payload_size_bytes)
+            .map_err(|_| NpkgError::SectionOutOfBounds { name: "fat_payload_slice" })?;
+        let pay_end = pay_start
+            .checked_add(pay_len)
+            .ok_or(NpkgError::SectionOutOfBounds { name: "fat_payload_slice" })?;
+        pay_regions.push((pay_start, pay_end, isa_profile.as_str()));
+
+        let slice_exec_end = exec_offset
+            .checked_add(*size_bytes)
+            .ok_or(NpkgError::SectionOutOfBounds { name: "fat_exec_slice" })?;
+        let mut slice_syms: Vec<NpkgSymbolEntry> = Vec::with_capacity(slice_meta_syms.len());
+        for ms in slice_meta_syms {
+            if ms.isa_required != isa_profile.as_str() {
+                return Err(NpkgError::SliceArchMismatch {
+                    isa: *isa_profile,
+                    detail: format!(
+                        "symbol `{}` isa_required `{}` != slice `{isa_profile}`",
+                        ms.name, ms.isa_required
+                    ),
+                });
+            }
+            let Some(flat_sym) =
+                symtab_by_key.get(&(ms.name.clone(), isa_profile.as_str().to_string()))
+            else {
+                return Err(NpkgError::BadSymbolEntry {
+                    index: idx,
+                    reason: format!(
+                        "metadata symbol `{}@{isa_profile}` missing from binary symtab",
+                        ms.name
+                    ),
+                });
+            };
+            let sym_start = u64::from(flat_sym.offset);
+            let sym_end = sym_start
+                .checked_add(u64::from(flat_sym.size))
+                .ok_or(NpkgError::SectionOutOfBounds { name: "symtab" })?;
+            if sym_start < *exec_offset || sym_end > slice_exec_end {
+                return Err(NpkgError::BadSymbolEntry {
+                    index: idx,
+                    reason: format!(
+                        "symbol `{}@{isa_profile}` span [{sym_start}..{sym_end}) outside slice [{exec_offset}..{slice_exec_end})",
+                        ms.name
+                    ),
+                });
+            }
+            if flat_sym.size != ms.size_bytes
+                || flat_sym.stack_bound != ms.stack_bound_bytes
+                || flat_sym.stack_bound > *stack_bound_bytes
+                || ms.exec_offset != Some(flat_sym.offset)
+            {
+                return Err(NpkgError::BadSymbolEntry {
+                    index: idx,
+                    reason: format!(
+                        "symbol `{}@{isa_profile}` metadata disagrees with binary symtab",
+                        ms.name
+                    ),
+                });
+            }
+            matched_sym_count = matched_sym_count.saturating_add(1);
+            slice_syms.push((*flat_sym).clone());
+        }
+
+        verified_slices.push(VerifiedIsaSlice {
+            isa_profile: *isa_profile,
+            target_arch: *target_arch,
+            spec_id: slice_spec_id,
+            contract_id: slice_contract_id,
+            abi_id: slice_abi_id,
+            artifact_blake3: expected_artifact_b3,
+            exec_blake3: expected_exec_b3,
+            exec_offset: *exec_offset,
+            size_bytes: *size_bytes,
+            payload_offset: *payload_offset,
+            payload_size_bytes: *payload_size_bytes,
+            stack_bound_bytes: *stack_bound_bytes,
+            verification_tier: verification_tier.clone(),
+            symbols: slice_syms,
+        });
+    }
+
+    if matched_sym_count != symbols.len() {
+        return Err(NpkgError::InvalidFatPayload(format!(
+            "binary symtab has {} symbols, but fat isa_slices cover {}",
+            symbols.len(),
+            matched_sym_count
+        )));
+    }
+
+    // Verify pairwise non-overlap and zero-only inter-slice padding inside exec_text and payload.
+    verify_non_overlapping_zero_gaps(exec_text, &mut exec_regions)?;
+    verify_non_overlapping_zero_gaps(payload, &mut pay_regions)?;
+
+    Ok(verified_slices)
+}
+
+fn verify_non_overlapping_zero_gaps(
+    buf: &[u8],
+    regions: &mut [(usize, usize, &'static str)],
+) -> Result<(), NpkgError> {
+    regions.sort_by_key(|&(start, end, _)| (start, end));
+    let mut cursor: usize = 0;
+    let mut prev_name: &'static str = "start";
+    for &(start, end, name) in regions.iter() {
+        if start < cursor {
+            return Err(NpkgError::OverlappingRegions {
+                first: prev_name,
+                second: name,
+            });
+        }
+        for (rel, &b) in buf[cursor..start].iter().enumerate() {
+            if b != 0 {
+                return Err(NpkgError::NonZeroPaddingByte {
+                    offset: cursor.saturating_add(rel),
+                    value: b,
+                });
+            }
+        }
+        cursor = end;
+        prev_name = name;
+    }
+    for (rel, &b) in buf[cursor..].iter().enumerate() {
+        if b != 0 {
+            return Err(NpkgError::NonZeroPaddingByte {
+                offset: cursor.saturating_add(rel),
+                value: b,
+            });
+        }
+    }
+    Ok(())
+}
+
 fn checked_slice<'a>(
     bytes: &'a [u8],
     off: u64,
@@ -1028,7 +2003,13 @@ pub fn parse_and_verify_npkg_integrity(bytes: &[u8]) -> Result<VerifiedNpkg, Npk
         return Err(NpkgError::SectionHashMismatch("approval"));
     }
 
-    let symbols = decode_symtab(symtab_slice, header.symtab_count, header.exec_text_len)?;
+    let is_fat_multi_isa = (header.flags & FLAG_FAT_MULTI_ISA) != 0;
+    let symbols = decode_symtab(
+        symtab_slice,
+        header.symtab_count,
+        header.exec_text_len,
+        is_fat_multi_isa,
+    )?;
 
     let metadata: NpkgMetadata = serde_json::from_slice(metadata_slice)
         .map_err(|e| NpkgError::InvalidMetadataJson(e.to_string()))?;
@@ -1042,9 +2023,44 @@ pub fn parse_and_verify_npkg_integrity(bytes: &[u8]) -> Result<VerifiedNpkg, Npk
         return Err(NpkgError::MetadataIdMismatch("abi_id"));
     }
 
+    let isa_slices = if is_fat_multi_isa {
+        verify_fat_slices(&header, &metadata, &symbols, exec_text_slice, payload_slice)?
+    } else {
+        if !metadata.isa_slices.is_empty() {
+            return Err(NpkgError::InconsistentFlags(
+                "single-ISA v1 .npkg must not declare metadata.isa_slices without FLAG_FAT_MULTI_ISA",
+            ));
+        }
+        match IsaProfile::parse_v1_compatible(&metadata.isa_required) {
+            Some(profile) => {
+                let stack_bound_bytes = metadata
+                    .max_stack_bound_bytes
+                    .unwrap_or_else(|| symbols.iter().map(|s| s.stack_bound).max().unwrap_or(0));
+                vec![VerifiedIsaSlice {
+                    isa_profile: profile,
+                    target_arch: profile.target_arch(),
+                    spec_id: header.spec_id,
+                    contract_id: header.contract_id,
+                    abi_id: header.abi_id,
+                    artifact_blake3: header.artifact_blake3,
+                    exec_blake3: header.exec_text_blake3,
+                    exec_offset: 0,
+                    size_bytes: header.exec_text_len,
+                    payload_offset: 0,
+                    payload_size_bytes: header.payload_len,
+                    stack_bound_bytes,
+                    verification_tier: metadata.verification_tier.clone(),
+                    symbols: symbols.clone(),
+                }]
+            }
+            None => Vec::new(),
+        }
+    };
+
     Ok(VerifiedNpkg {
         header,
         symbols,
+        isa_slices,
         metadata,
         metadata_bytes: metadata_slice.to_vec(),
         exec_text: exec_text_slice.to_vec(),

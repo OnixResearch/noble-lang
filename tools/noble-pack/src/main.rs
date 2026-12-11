@@ -5,12 +5,14 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use noble_pack::format::{
-    hex_encode, pack_npkg, parse_and_verify_npkg_integrity, NpkgMetadata, PackInputs,
+    hex_encode, pack_fat_npkg, pack_npkg, parse_and_verify_npkg_integrity, FatPackInputs,
+    FatSliceInput, NpkgMetadata, NpkgMetadataSymbol, PackInputs, VerifiedIsaSlice,
     NPKG_HEADER_SIZE, NPKG_PAGE_SIZE,
 };
+use noble_pack::isa::{HostIsaCaps, IsaProfile};
 use noble_pack::sql::{generate_sqlite_projection, maybe_query_with_sqlite3};
 use noble_pack::verify::{verify_npkg_bytes, VerifyOptions};
 
@@ -90,12 +92,125 @@ struct SqlExportOutput {
     query_output: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FatPackSliceConfig {
+    isa_profile: IsaProfile,
+    #[serde(default)]
+    spec_id: Option<String>,
+    #[serde(default)]
+    contract_id: Option<String>,
+    abi_id: String,
+    artifact_path: PathBuf,
+    stack_bound_bytes: u32,
+    #[serde(default)]
+    verification_tier: Option<String>,
+    symbols: Vec<NpkgMetadataSymbol>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FatPackConfig {
+    package_name: String,
+    #[serde(default)]
+    git_commit: Option<String>,
+    spec_id: String,
+    contract_id: String,
+    slices: Vec<FatPackSliceConfig>,
+}
+
+#[derive(Serialize)]
+struct InspectIsaSliceSummary {
+    isa_profile: String,
+    target_arch: String,
+    spec_id: String,
+    contract_id: String,
+    abi_id: String,
+    artifact_blake3: String,
+    exec_blake3: String,
+    exec_offset: u64,
+    size_bytes: u64,
+    payload_offset: u64,
+    payload_size_bytes: u64,
+    stack_bound_bytes: u32,
+    verification_tier: String,
+    symbol_count: usize,
+    symbols: Vec<InspectSymbol>,
+}
+
+#[derive(Serialize)]
+struct InspectIsaOutput {
+    package_name: String,
+    is_fat_multi_isa: bool,
+    spec_id: String,
+    contract_id: String,
+    header_blake3: String,
+    available_isa_profiles: Vec<String>,
+    selected_isa_profile: Option<String>,
+    selected_slice: Option<InspectIsaSliceSummary>,
+    slices: Vec<InspectIsaSliceSummary>,
+}
+
+#[derive(Serialize)]
+struct FatPackOutput {
+    out_path: String,
+    npkg_blake3: String,
+    package_name: String,
+    is_fat_multi_isa: bool,
+    total_file_len: u64,
+    exec_text_off: u64,
+    exec_text_len: u64,
+    payload_off: u64,
+    payload_len: u64,
+    slice_count: usize,
+    isa_profiles: Vec<String>,
+    symbol_count: usize,
+    spec_id: String,
+    contract_id: String,
+    header_blake3: String,
+}
+
+fn summarize_verified_slice(slice: &VerifiedIsaSlice) -> InspectIsaSliceSummary {
+    InspectIsaSliceSummary {
+        isa_profile: slice.isa_profile().as_str().to_string(),
+        target_arch: slice.target_arch().as_str().to_string(),
+        spec_id: hex_encode(slice.spec_id()),
+        contract_id: hex_encode(slice.contract_id()),
+        abi_id: hex_encode(slice.abi_id()),
+        artifact_blake3: hex_encode(slice.artifact_blake3()),
+        exec_blake3: hex_encode(slice.exec_blake3()),
+        exec_offset: slice.exec_offset(),
+        size_bytes: slice.size_bytes(),
+        payload_offset: slice.payload_offset(),
+        payload_size_bytes: slice.payload_size_bytes(),
+        stack_bound_bytes: slice.stack_bound_bytes(),
+        verification_tier: slice.verification_tier().to_string(),
+        symbol_count: slice.symbols().len(),
+        symbols: slice
+            .symbols()
+            .iter()
+            .map(|s| InspectSymbol {
+                name: s.name.clone(),
+                exec_offset: s.offset,
+                size_bytes: s.size,
+                stack_bound_bytes: s.stack_bound,
+                isa_required: s.isa.clone(),
+                artifact_blake3: None,
+                nssa_source: None,
+                lean_proof: None,
+            })
+            .collect(),
+    }
+}
+
 fn print_usage() {
     eprintln!(
         "noble-pack 0.1.0 — Single-file page-aligned .npkg container tool (out-of-TCB)\n\
          Subcommands:\n\
          \x20 pack --input|--elf <SO_OR_BIN> --metadata <META.json> [--witness <FILE>] [--approval <FILE>] --output|--out <OUT.npkg>\n\
+         \x20 fat-pack --config <FAT_CONFIG.json> [--witness <FILE>] [--approval <FILE>] --output|--out <OUT.npkg>\n\
          \x20 inspect <PKG.npkg>\n\
+         \x20 inspect-isa <PKG.npkg> [--host-isa <ISA_PROFILE> | --detect-host]\n\
          \x20 sql-export <PKG.npkg> --out-sql <OUT.sql> [--query <SQL>] [--db <OUT.sqlite>]\n\
          \x20 verify <PKG.npkg> [--witness-bin <BIN>] [--manifest <JSON>] [--lms-pubkey-hex <HEX>] [--symbol-receipts <JSON>] [--require-replayed]"
     );
@@ -390,6 +505,188 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_fat_pack(args: &[String]) -> Result<(), String> {
+    let mut config_path: Option<PathBuf> = None;
+    let mut witness_path: Option<PathBuf> = None;
+    let mut approval_path: Option<PathBuf> = None;
+    let mut out_path: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--config" => config_path = Some(PathBuf::from(next_arg(args, &mut i, "--config")?)),
+            "--witness" => witness_path = Some(PathBuf::from(next_arg(args, &mut i, "--witness")?)),
+            "--approval" => {
+                approval_path = Some(PathBuf::from(next_arg(args, &mut i, "--approval")?))
+            }
+            "--out" | "--output" => {
+                let flag = args[i].as_str();
+                out_path = Some(PathBuf::from(next_arg(args, &mut i, flag)?));
+            }
+            other => return Err(format!("unknown argument to fat-pack: {other}")),
+        }
+        i += 1;
+    }
+
+    let cfg_p = config_path.ok_or("fat-pack requires --config <FAT_CONFIG.json>")?;
+    let out_p = out_path.ok_or("fat-pack requires --output/--out <OUT.npkg>")?;
+
+    let cfg_bytes =
+        fs::read(&cfg_p).map_err(|e| format!("failed reading {}: {e}", cfg_p.display()))?;
+    let cfg: FatPackConfig = serde_json::from_slice(&cfg_bytes)
+        .map_err(|e| format!("failed parsing fat-pack config {}: {e}", cfg_p.display()))?;
+    let cfg_dir = cfg_p.parent().unwrap_or_else(|| std::path::Path::new("."));
+
+    let mut loaded_artifacts: Vec<Vec<u8>> = Vec::with_capacity(cfg.slices.len());
+    for slice in &cfg.slices {
+        let art_path = if slice.artifact_path.is_absolute() {
+            slice.artifact_path.clone()
+        } else {
+            cfg_dir.join(&slice.artifact_path)
+        };
+        let bytes = fs::read(&art_path)
+            .map_err(|e| format!("failed reading slice artifact {}: {e}", art_path.display()))?;
+        loaded_artifacts.push(bytes);
+    }
+
+    let witness_vec = match witness_path {
+        Some(p) => Some(fs::read(&p).map_err(|e| format!("failed reading {}: {e}", p.display()))?),
+        None => None,
+    };
+    let approval_vec = match approval_path {
+        Some(p) => Some(fs::read(&p).map_err(|e| format!("failed reading {}: {e}", p.display()))?),
+        None => None,
+    };
+
+    let slice_inputs: Vec<FatSliceInput<'_>> = cfg
+        .slices
+        .into_iter()
+        .zip(loaded_artifacts.iter())
+        .map(|(s, art)| FatSliceInput {
+            isa_profile: s.isa_profile,
+            spec_id: s.spec_id.unwrap_or_else(|| cfg.spec_id.clone()),
+            contract_id: s.contract_id.unwrap_or_else(|| cfg.contract_id.clone()),
+            abi_id: s.abi_id,
+            artifact_bytes: art.as_slice(),
+            stack_bound_bytes: s.stack_bound_bytes,
+            verification_tier: s.verification_tier,
+            symbols: s.symbols,
+        })
+        .collect();
+
+    let (pkg_bytes, verified) = pack_fat_npkg(FatPackInputs {
+        package_name: cfg.package_name,
+        git_commit: cfg.git_commit,
+        spec_id: cfg.spec_id,
+        contract_id: cfg.contract_id,
+        slices: slice_inputs,
+        witness_bytes: witness_vec.as_deref(),
+        approval_bytes: approval_vec.as_deref(),
+    })
+    .map_err(|e| e.to_string())?;
+
+    fs::write(&out_p, &pkg_bytes)
+        .map_err(|e| format!("failed writing {}: {e}", out_p.display()))?;
+
+    let npkg_blake3 = hex_encode(blake3::hash(&pkg_bytes).as_bytes());
+    let h = verified.header();
+    let out = FatPackOutput {
+        out_path: out_p.to_string_lossy().into_owned(),
+        npkg_blake3,
+        package_name: verified.metadata().package_name.clone(),
+        is_fat_multi_isa: verified.is_fat_multi_isa(),
+        total_file_len: h.total_file_len,
+        exec_text_off: h.exec_text_off,
+        exec_text_len: h.exec_text_len,
+        payload_off: h.payload_off,
+        payload_len: h.payload_len,
+        slice_count: verified.isa_slices().len(),
+        isa_profiles: verified
+            .isa_slices()
+            .iter()
+            .map(|s| s.isa_profile().as_str().to_string())
+            .collect(),
+        symbol_count: verified.symbols().len(),
+        spec_id: hex_encode(&h.spec_id),
+        contract_id: hex_encode(&h.contract_id),
+        header_blake3: hex_encode(&h.header_blake3),
+    };
+    let json = serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?;
+    println!("{json}");
+    Ok(())
+}
+
+fn cmd_inspect_isa(args: &[String]) -> Result<(), String> {
+    let mut pkg_path: Option<PathBuf> = None;
+    let mut host_isa: Option<String> = None;
+    let mut detect_host = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--host-isa" => host_isa = Some(next_arg(args, &mut i, "--host-isa")?),
+            "--detect-host" => detect_host = true,
+            other if !other.starts_with("--") && pkg_path.is_none() => {
+                pkg_path = Some(PathBuf::from(other));
+            }
+            other => return Err(format!("unknown argument to inspect-isa: {other}")),
+        }
+        i += 1;
+    }
+
+    if host_isa.is_some() && detect_host {
+        return Err("inspect-isa: pass either --host-isa or --detect-host, not both".to_string());
+    }
+    let pkg_p = pkg_path.ok_or("inspect-isa requires <PKG.npkg>")?;
+    let bytes =
+        fs::read(&pkg_p).map_err(|e| format!("failed reading {}: {e}", pkg_p.display()))?;
+    let verified = parse_and_verify_npkg_integrity(&bytes).map_err(|e| e.to_string())?;
+
+    let requested_caps = if let Some(raw_profile) = host_isa {
+        let profile = IsaProfile::parse_strict(&raw_profile).ok_or_else(|| {
+            format!("E_NPKG_UNKNOWN_ISA_PROFILE: unsupported --host-isa `{raw_profile}`")
+        })?;
+        Some(HostIsaCaps::from_profile(profile))
+    } else if detect_host {
+        Some(HostIsaCaps::detect_current_host())
+    } else {
+        None
+    };
+
+    let selected = match requested_caps {
+        Some(caps) => Some(
+            verified
+                .select_best_isa_slice(caps)
+                .map_err(|e| e.to_string())?,
+        ),
+        None => None,
+    };
+
+    let h = verified.header();
+    let out = InspectIsaOutput {
+        package_name: verified.metadata().package_name.clone(),
+        is_fat_multi_isa: verified.is_fat_multi_isa(),
+        spec_id: hex_encode(&h.spec_id),
+        contract_id: hex_encode(&h.contract_id),
+        header_blake3: hex_encode(&h.header_blake3),
+        available_isa_profiles: verified
+            .isa_slices()
+            .iter()
+            .map(|s| s.isa_profile().as_str().to_string())
+            .collect(),
+        selected_isa_profile: selected.map(|s| s.isa_profile().as_str().to_string()),
+        selected_slice: selected.map(summarize_verified_slice),
+        slices: verified
+            .isa_slices()
+            .iter()
+            .map(summarize_verified_slice)
+            .collect(),
+    };
+    let json = serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?;
+    println!("{json}");
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let Some((cmd, rest)) = args.split_first() else {
@@ -399,7 +696,9 @@ fn main() -> ExitCode {
 
     let res = match cmd.as_str() {
         "pack" => cmd_pack(rest),
+        "fat-pack" => cmd_fat_pack(rest),
         "inspect" => cmd_inspect(rest),
+        "inspect-isa" => cmd_inspect_isa(rest),
         "sql-export" => cmd_sql_export(rest),
         "verify" => cmd_verify(rest),
         "--help" | "-h" | "help" => {

@@ -27,6 +27,9 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+pub mod npkg;
+pub use npkg::*;
+
 use noble_pcc::loader_image::{DynamicCarrier, LoaderImage};
 use noble_pcc::pcc_elf::extract_elf_dynamic_symbol_text_loader_view_only;
 use noble_pcc::pqc_lms::{
@@ -169,10 +172,15 @@ impl<'de> serde::de::Visitor<'de> for StrictJsonValueSeed<'_> {
     where
         A: serde::de::SeqAccess<'de>,
     {
-        let mut vec = Vec::new();
+        const MAX_JSON_SEQ_LEN: usize = 65_536;
+        let initial = seq.size_hint().unwrap_or(0).min(MAX_JSON_SEQ_LEN);
+        let mut vec = Vec::with_capacity(initial);
         while let Some(elem) = seq.next_element_seed(StrictJsonValueSeed {
             dup_key: self.dup_key,
         })? {
+            if vec.len() >= MAX_JSON_SEQ_LEN {
+                return Err(serde::de::Error::custom("JSON array exceeds maximum length"));
+            }
             vec.push(elem);
         }
         Ok(serde_json::Value::Array(vec))
@@ -199,7 +207,7 @@ impl<'de> serde::de::Visitor<'de> for StrictJsonValueSeed<'_> {
     }
 }
 
-fn parse_strict_json_object(raw: &str) -> Result<serde_json::Value, EmbedError> {
+pub(crate) fn parse_strict_json_object(raw: &str) -> Result<serde_json::Value, EmbedError> {
     let mut dup_key = None;
     let mut de = serde_json::Deserializer::from_str(raw);
     let parsed = serde::de::DeserializeSeed::deserialize(
@@ -281,7 +289,12 @@ pub fn canonical_boundary_package_signing_message(inputs: &BoundaryPackageSignin
         claim_id,
     } = *inputs;
 
-    let mut msg = Vec::with_capacity(BOUNDARY_PACKAGE_LMS_SIGNING_DOMAIN.len() + 1 + 10 * 33 + 8);
+    let msg_cap = BOUNDARY_PACKAGE_LMS_SIGNING_DOMAIN
+        .len()
+        .saturating_add(1)
+        .saturating_add(10usize.saturating_mul(33))
+        .saturating_add(8);
+    let mut msg = Vec::with_capacity(msg_cap);
     msg.extend_from_slice(BOUNDARY_PACKAGE_LMS_SIGNING_DOMAIN.as_bytes());
     msg.push(0u8);
     msg.extend_from_slice(&spec_id);
@@ -541,14 +554,18 @@ fn validate_hex_64(raw: &str, field: &str) -> Result<String, EmbedError> {
     Ok(trimmed.to_ascii_lowercase())
 }
 
-fn decode_hex_32(raw: &str, field: &str) -> Result<[u8; 32], EmbedError> {
+pub(crate) fn decode_hex_32(raw: &str, field: &str) -> Result<[u8; 32], EmbedError> {
     let hex = validate_hex_64(raw, field)?;
     let bytes = hex.as_bytes();
     let mut out = [0u8; 32];
-    for i in 0..32 {
-        let hi = match bytes[i * 2] {
-            b'0'..=b'9' => bytes[i * 2] - b'0',
-            b'a'..=b'f' => bytes[i * 2] - b'a' + 10,
+    for (i, slot) in out.iter_mut().enumerate() {
+        let hi_idx = i.saturating_mul(2);
+        let lo_idx = hi_idx.saturating_add(1);
+        let hi_b = bytes[hi_idx];
+        let lo_b = bytes[lo_idx];
+        let hi = match hi_b {
+            b'0'..=b'9' => hi_b.saturating_sub(b'0'),
+            b'a'..=b'f' => hi_b.saturating_sub(b'a').saturating_add(10),
             _ => {
                 return Err(EmbedError::new(
                     "E_EMBED_INVALID_DIGEST",
@@ -556,9 +573,9 @@ fn decode_hex_32(raw: &str, field: &str) -> Result<[u8; 32], EmbedError> {
                 ));
             }
         };
-        let lo = match bytes[i * 2 + 1] {
-            b'0'..=b'9' => bytes[i * 2 + 1] - b'0',
-            b'a'..=b'f' => bytes[i * 2 + 1] - b'a' + 10,
+        let lo = match lo_b {
+            b'0'..=b'9' => lo_b.saturating_sub(b'0'),
+            b'a'..=b'f' => lo_b.saturating_sub(b'a').saturating_add(10),
             _ => {
                 return Err(EmbedError::new(
                     "E_EMBED_INVALID_DIGEST",
@@ -566,39 +583,48 @@ fn decode_hex_32(raw: &str, field: &str) -> Result<[u8; 32], EmbedError> {
                 ));
             }
         };
-        out[i] = (hi << 4) | lo;
+        *slot = (hi << 4) | lo;
     }
     Ok(out)
 }
 
-fn read_u16_le(bytes: &[u8], off: usize) -> Result<u16, EmbedError> {
+pub(crate) fn read_u16_le(bytes: &[u8], off: usize) -> Result<u16, EmbedError> {
+    let end = off
+        .checked_add(2)
+        .ok_or_else(|| EmbedError::new("E_EMBED_ELF_TRUNCATED", "u16 offset overflow"))?;
     let slice = bytes
-        .get(off..off + 2)
+        .get(off..end)
         .ok_or_else(|| EmbedError::new("E_EMBED_ELF_TRUNCATED", "ELF truncated reading u16"))?;
     let mut arr = [0u8; 2];
     arr.copy_from_slice(slice);
     Ok(u16::from_le_bytes(arr))
 }
 
-fn read_u32_le(bytes: &[u8], off: usize) -> Result<u32, EmbedError> {
+pub(crate) fn read_u32_le(bytes: &[u8], off: usize) -> Result<u32, EmbedError> {
+    let end = off
+        .checked_add(4)
+        .ok_or_else(|| EmbedError::new("E_EMBED_ELF_TRUNCATED", "u32 offset overflow"))?;
     let slice = bytes
-        .get(off..off + 4)
+        .get(off..end)
         .ok_or_else(|| EmbedError::new("E_EMBED_ELF_TRUNCATED", "ELF truncated reading u32"))?;
     let mut arr = [0u8; 4];
     arr.copy_from_slice(slice);
     Ok(u32::from_le_bytes(arr))
 }
 
-fn read_u64_le(bytes: &[u8], off: usize) -> Result<u64, EmbedError> {
+pub(crate) fn read_u64_le(bytes: &[u8], off: usize) -> Result<u64, EmbedError> {
+    let end = off
+        .checked_add(8)
+        .ok_or_else(|| EmbedError::new("E_EMBED_ELF_TRUNCATED", "u64 offset overflow"))?;
     let slice = bytes
-        .get(off..off + 8)
+        .get(off..end)
         .ok_or_else(|| EmbedError::new("E_EMBED_ELF_TRUNCATED", "ELF truncated reading u64"))?;
     let mut arr = [0u8; 8];
     arr.copy_from_slice(slice);
     Ok(u64::from_le_bytes(arr))
 }
 
-fn read_i64_le(bytes: &[u8], off: usize) -> Result<i64, EmbedError> {
+pub(crate) fn read_i64_le(bytes: &[u8], off: usize) -> Result<i64, EmbedError> {
     Ok(i64::from_le_bytes(read_u64_le(bytes, off)?.to_le_bytes()))
 }
 
@@ -702,7 +728,7 @@ fn inspect_so_loader_view(
             "PF_X PT_LOAD smaller than extracted symbol length",
         ));
     }
-    let trailing_len = exec_filesz - extracted.bytes.len();
+    let trailing_len = exec_filesz.saturating_sub(extracted.bytes.len());
     if trailing_len > MAX_BOUNDARY_EXEC_PADDING_BYTES {
         return Err(EmbedError::new(
             "E_EMBED_UNVERIFIED_EXEC_BYTES",
@@ -762,14 +788,14 @@ fn inspect_so_loader_view(
             .checked_add(i.saturating_mul(e_phentsize))
             .ok_or_else(|| EmbedError::new("E_EMBED_ELF_PHDR", "PHDR offset overflow"))?;
         let p_type = read_u32_le(so_bytes, ph)?;
-        let p_flags = read_u32_le(so_bytes, ph + 4)?;
-        let p_offset = usize::try_from(read_u64_le(so_bytes, ph + 8)?)
+        let p_flags = read_u32_le(so_bytes, ph.saturating_add(4))?;
+        let p_offset = usize::try_from(read_u64_le(so_bytes, ph.saturating_add(8))?)
             .map_err(|_| EmbedError::new("E_EMBED_ELF_PHDR", "p_offset overflows usize"))?;
-        let p_filesz = usize::try_from(read_u64_le(so_bytes, ph + 32)?)
+        let p_filesz = usize::try_from(read_u64_le(so_bytes, ph.saturating_add(32))?)
             .map_err(|_| EmbedError::new("E_EMBED_ELF_PHDR", "p_filesz overflows usize"))?;
 
         if p_type == PT_LOAD {
-            pt_load_count += 1;
+            pt_load_count = pt_load_count.saturating_add(1);
             if (p_flags & PF_W) != 0 && (p_flags & PF_X) != 0 {
                 wx_clean = false;
             }
@@ -782,14 +808,14 @@ fn inspect_so_loader_view(
                     EmbedError::new("E_EMBED_ELF_DYNAMIC", "PT_DYNAMIC out of bounds")
                 })?;
             let mut pos = p_offset;
-            while pos + 16 <= dyn_end {
+            while pos.saturating_add(16) <= dyn_end {
                 let d_tag = read_i64_le(so_bytes, pos)?;
-                pos += 16;
+                pos = pos.saturating_add(16);
                 if d_tag == DT_NULL {
                     break;
                 }
                 match d_tag {
-                    DT_NEEDED => dt_needed_count += 1,
+                    DT_NEEDED => dt_needed_count = dt_needed_count.saturating_add(1),
                     DT_INIT | DT_INIT_ARRAY => dt_init_present = true,
                     DT_FINI | DT_FINI_ARRAY => dt_fini_present = true,
                     DT_TEXTREL => dt_textrel_present = true,

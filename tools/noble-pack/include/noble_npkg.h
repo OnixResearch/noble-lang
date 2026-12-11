@@ -40,7 +40,10 @@
 #include <unistd.h>
 
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <cpuid.h>
 #include <immintrin.h>
+#elif defined(__aarch64__) && defined(__linux__)
+#include <sys/auxv.h>
 #endif
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -69,7 +72,15 @@ extern "C" {
 #define NOBLE_NPKG_FLAG_HAS_APPROVAL    (1u << 2)
 #define NOBLE_NPKG_FLAG_ELF_EXEC        (1u << 3)
 #define NOBLE_NPKG_FLAG_ELF_DYN         (1u << 4)
-#define NOBLE_NPKG_KNOWN_FLAGS_MASK     0x1Fu
+#define NOBLE_NPKG_FLAG_FAT_MULTI_ISA   (1u << 5)
+#define NOBLE_NPKG_KNOWN_FLAGS_MASK     0x3Fu
+
+/* Host ISA capability bitmask for deterministic multi-ISA fat .npkg dispatch */
+#define NOBLE_NPKG_ISA_X86_64_BASELINE  (1u << 0)
+#define NOBLE_NPKG_ISA_X86_64_AVX2      (1u << 1)
+#define NOBLE_NPKG_ISA_X86_64_AVX512VL  (1u << 2)
+#define NOBLE_NPKG_ISA_AARCH64_NEON     (1u << 3)
+#define NOBLE_NPKG_ISA_WASM32           (1u << 4)
 
 /* Open mode flags for noble_npkg_open_ex() */
 #define NOBLE_NPKG_OPEN_FULL            0u
@@ -759,6 +770,7 @@ static bool noble_npkg_parse_header_buf_(const uint8_t buf[NOBLE_NPKG_HEADER_SIZ
 
 static bool noble_npkg_parse_symtab_buf_(const uint8_t *buf, uint32_t count,
                                          uint64_t exec_text_len,
+                                         uint32_t header_flags,
                                          noble_npkg_sym_t **out_syms,
                                          const char **err_out) {
     if (count == 0) {
@@ -770,6 +782,7 @@ static bool noble_npkg_parse_symtab_buf_(const uint8_t *buf, uint32_t count,
         noble_npkg_set_err_(err_out, "E_OOM");
         return false;
     }
+    bool is_fat = (header_flags & NOBLE_NPKG_FLAG_FAT_MULTI_ISA) != 0u;
     for (uint32_t i = 0; i < count; ++i) {
         const uint8_t *e = buf + (size_t)i * NOBLE_NPKG_SYMTAB_ENTRY_SIZE;
         if (!noble_npkg_check_nul_padded_(e, 64) || !noble_npkg_check_nul_padded_(e + 80, 48)) {
@@ -790,7 +803,10 @@ static bool noble_npkg_parse_symtab_buf_(const uint8_t *buf, uint32_t count,
             return false;
         }
         for (uint32_t j = 0; j < i; ++j) {
-            if (strcmp(syms[j].name, syms[i].name) == 0) {
+            bool dup = is_fat
+                ? (strcmp(syms[j].name, syms[i].name) == 0 && strcmp(syms[j].isa, syms[i].isa) == 0)
+                : (strcmp(syms[j].name, syms[i].name) == 0);
+            if (dup) {
                 free(syms);
                 noble_npkg_set_err_(err_out, "E_NPKG_DUPLICATE_SYMBOL");
                 return false;
@@ -896,7 +912,8 @@ static bool noble_npkg_verify_full_fd_(int fd, noble_npkg_header_t *hdr_out,
     if (syms_out != NULL) {
         const uint8_t *sym_ptr = (sym_len > 0) ? (ro + hdr_out->symtab_off) : NULL;
         if (!noble_npkg_parse_symtab_buf_(sym_ptr, hdr_out->symtab_count,
-                                          hdr_out->exec_text_len, syms_out, err_out)) {
+                                          hdr_out->exec_text_len, hdr_out->flags,
+                                          syms_out, err_out)) {
             goto cleanup;
         }
     }
@@ -1020,7 +1037,8 @@ static NOBLE_NPKG_UNUSED bool noble_npkg_open_ex(const char *path, unsigned open
         return false;
     }
     if (!noble_npkg_parse_symtab_buf_(sym_ptr, out->header.symtab_count,
-                                      out->header.exec_text_len, &out->syms, err_out)) {
+                                      out->header.exec_text_len, out->header.flags,
+                                      &out->syms, err_out)) {
         munmap(map, (size_t)out->header.exec_text_len);
         close(fd);
         return false;
@@ -1049,10 +1067,196 @@ static NOBLE_NPKG_UNUSED bool noble_npkg_open(const char *path, noble_npkg_t *ou
     return noble_npkg_open_ex(path, NOBLE_NPKG_OPEN_FULL, out, err_out);
 }
 
+/* =========================================================================
+ * 4. Portable Host ISA Detection (CPUID Leaf 7 / aarch64 AT_HWCAP) &
+ *    Deterministic Multi-ISA Symbol Dispatch
+ * ========================================================================= */
+
+static NOBLE_NPKG_UNUSED uint32_t noble_npkg_detect_host_isa_caps(void) {
+#if defined(__x86_64__)
+    uint32_t caps = NOBLE_NPKG_ISA_X86_64_BASELINE;
+#if defined(__GNUC__) || defined(__clang__)
+    unsigned int max_leaf = __get_cpuid_max(0, NULL);
+    if (max_leaf >= 7u) {
+        unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+        if (__get_cpuid_count(7u, 0u, &eax, &ebx, &ecx, &edx)) {
+            bool hw_bmi1 = (ebx & (1u << 3)) != 0u;
+            bool hw_avx2 = (ebx & (1u << 5)) != 0u;
+            bool hw_avx512f = (ebx & (1u << 16)) != 0u;
+            bool hw_avx512vl = (ebx & (1u << 31)) != 0u;
+            if (hw_bmi1 && hw_avx2 && __builtin_cpu_supports("avx2")) {
+                caps |= NOBLE_NPKG_ISA_X86_64_AVX2;
+                if (hw_avx512f && hw_avx512vl &&
+                    __builtin_cpu_supports("avx512f") &&
+                    __builtin_cpu_supports("avx512vl")) {
+                    caps |= NOBLE_NPKG_ISA_X86_64_AVX512VL;
+                }
+            }
+        }
+    }
+#endif
+    return caps;
+#elif defined(__aarch64__)
+    uint32_t caps = 0u;
+#if defined(__linux__) && defined(AT_HWCAP)
+    unsigned long hwcap = getauxval(AT_HWCAP);
+#ifdef HWCAP_ASIMD
+    if ((hwcap & HWCAP_ASIMD) != 0UL) {
+        caps |= NOBLE_NPKG_ISA_AARCH64_NEON;
+    }
+#else
+    if ((hwcap & (1UL << 1)) != 0UL) {
+        caps |= NOBLE_NPKG_ISA_AARCH64_NEON;
+    }
+#endif
+#elif defined(__ARM_NEON)
+    caps |= NOBLE_NPKG_ISA_AARCH64_NEON;
+#endif
+    return caps;
+#elif defined(__wasm32__)
+    return NOBLE_NPKG_ISA_WASM32;
+#else
+    return 0u;
+#endif
+}
+
+static NOBLE_NPKG_UNUSED uint32_t noble_npkg_isa_required_caps(const char *isa_str) {
+    if (isa_str == NULL || isa_str[0] == '\0') {
+        return 0u;
+    }
+    if (strcmp(isa_str, "x86_64-avx512vl") == 0) {
+        return NOBLE_NPKG_ISA_X86_64_BASELINE | NOBLE_NPKG_ISA_X86_64_AVX2 | NOBLE_NPKG_ISA_X86_64_AVX512VL;
+    }
+    if (strcmp(isa_str, "x86_64-avx2") == 0) {
+        return NOBLE_NPKG_ISA_X86_64_BASELINE | NOBLE_NPKG_ISA_X86_64_AVX2;
+    }
+    if (strcmp(isa_str, "x86_64-baseline") == 0 || strcmp(isa_str, "x86_64") == 0) {
+        return NOBLE_NPKG_ISA_X86_64_BASELINE;
+    }
+    if (strcmp(isa_str, "aarch64-neon") == 0 || strcmp(isa_str, "aarch64+neon") == 0 ||
+        strcmp(isa_str, "aarch64") == 0) {
+        return NOBLE_NPKG_ISA_AARCH64_NEON;
+    }
+    if (strcmp(isa_str, "wasm32") == 0) {
+        return NOBLE_NPKG_ISA_WASM32;
+    }
+    /* Legacy v1 x86_64+feat1+feat2 feature string compatibility (strict token allowlist). */
+    if (strncmp(isa_str, "x86_64+", 7) == 0) {
+        uint32_t req = NOBLE_NPKG_ISA_X86_64_BASELINE;
+        const char *p = isa_str + 7;
+        while (*p != '\0') {
+            const char *sep = strchr(p, '+');
+            size_t tok_len = (sep != NULL) ? (size_t)(sep - p) : strlen(p);
+            if (tok_len == 0) return 0u;
+            if ((tok_len == 7 && memcmp(p, "avx512f", 7) == 0) ||
+                (tok_len == 8 && memcmp(p, "avx512vl", 8) == 0) ||
+                (tok_len == 8 && memcmp(p, "avx512bw", 8) == 0) ||
+                (tok_len == 8 && memcmp(p, "avx512dq", 8) == 0)) {
+                req |= NOBLE_NPKG_ISA_X86_64_AVX2 | NOBLE_NPKG_ISA_X86_64_AVX512VL;
+            } else if ((tok_len == 4 && memcmp(p, "avx2", 4) == 0) ||
+                       (tok_len == 4 && memcmp(p, "bmi1", 4) == 0) ||
+                       (tok_len == 4 && memcmp(p, "bmi2", 4) == 0) ||
+                       (tok_len == 3 && memcmp(p, "fma", 3) == 0)) {
+                req |= NOBLE_NPKG_ISA_X86_64_AVX2;
+            } else if ((tok_len == 4 && memcmp(p, "sse2", 4) == 0) ||
+                       (tok_len == 6 && memcmp(p, "sse4.1", 6) == 0) ||
+                       (tok_len == 6 && memcmp(p, "sse4.2", 6) == 0) ||
+                       (tok_len == 8 && memcmp(p, "baseline", 8) == 0)) {
+                /* baseline x86_64 */
+            } else {
+                return 0u;
+            }
+            if (sep == NULL) break;
+            p = sep + 1;
+        }
+        return req;
+    }
+    return 0u;
+}
+
+static NOBLE_NPKG_UNUSED int noble_npkg_isa_priority(uint32_t req_caps) {
+    if (req_caps == 0u) return -1;
+    if ((req_caps & NOBLE_NPKG_ISA_X86_64_AVX512VL) != 0u) return 300;
+    if ((req_caps & NOBLE_NPKG_ISA_X86_64_AVX2) != 0u) return 200;
+    if ((req_caps & NOBLE_NPKG_ISA_AARCH64_NEON) != 0u) return 200;
+    if ((req_caps & NOBLE_NPKG_ISA_X86_64_BASELINE) != 0u) return 100;
+    if ((req_caps & NOBLE_NPKG_ISA_WASM32) != 0u) return 50;
+    return -1;
+}
+
+static NOBLE_NPKG_UNUSED const noble_npkg_sym_t *noble_npkg_select_sym_for_isa(
+    const noble_npkg_t *handle,
+    const char *symbol_name,
+    uint32_t host_caps,
+    const char **err_out) {
+    if (handle == NULL || symbol_name == NULL || handle->syms == NULL) {
+        noble_npkg_set_err_(err_out, "E_NPKG_NULL_ARG");
+        return NULL;
+    }
+    bool saw_symbol = false;
+    const noble_npkg_sym_t *best = NULL;
+    int best_prio = -1;
+    for (size_t i = 0; i < handle->sym_count; ++i) {
+        if (strcmp(handle->syms[i].name, symbol_name) != 0) {
+            continue;
+        }
+        saw_symbol = true;
+        uint32_t req = noble_npkg_isa_required_caps(handle->syms[i].isa);
+        if (req == 0u || (host_caps & req) != req) {
+            continue;
+        }
+        int prio = noble_npkg_isa_priority(req);
+        if (prio > best_prio) {
+            best_prio = prio;
+            best = &handle->syms[i];
+        }
+    }
+    if (best == NULL) {
+        noble_npkg_set_err_(err_out, saw_symbol ? "E_NPKG_NO_COMPATIBLE_ISA" : "E_NPKG_SYMBOL_NOT_FOUND");
+    }
+    return best;
+}
+
+static NOBLE_NPKG_UNUSED void *noble_npkg_select_symbol_for_isa(
+    const noble_npkg_t *handle,
+    const char *symbol_name,
+    uint32_t host_caps,
+    const noble_npkg_sym_t **sym_out,
+    const char **err_out) {
+    if (sym_out != NULL) {
+        *sym_out = NULL;
+    }
+    if (handle == NULL || handle->exec_map == NULL) {
+        noble_npkg_set_err_(err_out, "E_NPKG_NULL_ARG");
+        return NULL;
+    }
+    const noble_npkg_sym_t *sym = noble_npkg_select_sym_for_isa(handle, symbol_name, host_caps, err_out);
+    if (sym == NULL) {
+        return NULL;
+    }
+    if (sym_out != NULL) {
+        *sym_out = sym;
+    }
+    return (uint8_t *)handle->exec_map + sym->offset;
+}
+
+static NOBLE_NPKG_UNUSED void *noble_npkg_select_symbol_for_host(
+    const noble_npkg_t *handle,
+    const char *symbol_name,
+    const noble_npkg_sym_t **sym_out,
+    const char **err_out) {
+    return noble_npkg_select_symbol_for_isa(
+        handle, symbol_name, noble_npkg_detect_host_isa_caps(), sym_out, err_out);
+}
+
 static NOBLE_NPKG_UNUSED const noble_npkg_sym_t *noble_npkg_lookup_sym(const noble_npkg_t *handle,
                                                                        const char *symbol_name) {
     if (handle == NULL || symbol_name == NULL || handle->syms == NULL) {
         return NULL;
+    }
+    if ((handle->header.flags & NOBLE_NPKG_FLAG_FAT_MULTI_ISA) != 0u) {
+        return noble_npkg_select_sym_for_isa(
+            handle, symbol_name, noble_npkg_detect_host_isa_caps(), NULL);
     }
     for (size_t i = 0; i < handle->sym_count; ++i) {
         if (strcmp(handle->syms[i].name, symbol_name) == 0) {

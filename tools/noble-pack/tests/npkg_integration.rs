@@ -8,8 +8,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use noble_pack::elf::find_elf64_symtab_symbol;
 use noble_pack::format::{
-    pack_npkg, parse_and_verify_npkg_integrity, NpkgError, NpkgMetadata, NpkgMetadataSymbol,
-    PackInputs, NPKG_HEADER_HASH_COVERED, NPKG_PAGE_SIZE,
+    pack_fat_npkg, pack_npkg, parse_and_verify_npkg_integrity, FatPackInputs, FatSliceInput,
+    NpkgError, NpkgMetadata, NpkgMetadataSymbol, PackInputs, NPKG_HEADER_HASH_COVERED,
+    NPKG_PAGE_SIZE,
+};
+use noble_pack::isa::{
+    HostIsaCaps, IsaProfile, TargetArch, ELF_MACHINE_AARCH64, ELF_MACHINE_X86_64, WASM_BINARY_MAGIC,
 };
 use noble_pack::sql::{generate_sqlite_projection, maybe_query_with_sqlite3};
 use noble_pack::verify::{verify_npkg_bytes, VerifyOptions};
@@ -103,6 +107,7 @@ fn sample_metadata() -> NpkgMetadata {
                 lean_def: Some("demoBChunks".to_string()),
             },
         ],
+        isa_slices: Vec::new(),
     }
 }
 
@@ -460,6 +465,7 @@ fn test_live_noble_exec_bench_parity_and_tamper_controls() {
             lean_proof: None,
             lean_def: None,
         }],
+        isa_slices: Vec::new(),
     };
     let (tiny_npkg_bytes, _) = pack_npkg(PackInputs {
         elf_bytes: &tiny_bytes,
@@ -634,6 +640,448 @@ fn test_noble_npkg_h_c99_smoke_and_cli_input_output_flags() {
     assert_eq!(smoke_json["dlopen_used"], false);
     assert_eq!(smoke_json["chacha20_kat_exact"], true);
     assert_eq!(smoke_json["tamper_rejected_before_mmap"], true);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+fn build_synthetic_elf64_so_for_machine(e_machine: u16, code: &[u8]) -> Vec<u8> {
+    let mut elf = build_synthetic_elf64_so(code);
+    elf[18..20].copy_from_slice(&e_machine.to_le_bytes());
+    elf
+}
+
+fn build_synthetic_wasm32_module(payload_tail: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(WASM_BINARY_MAGIC.len() + payload_tail.len());
+    out.extend_from_slice(&WASM_BINARY_MAGIC);
+    out.extend_from_slice(payload_tail);
+    out
+}
+
+fn fat_symbol_meta(name: &str, size_bytes: u32, stack_bound_bytes: u32, isa: IsaProfile) -> NpkgMetadataSymbol {
+    NpkgMetadataSymbol {
+        name: name.to_string(),
+        vaddr: None,
+        exec_offset: Some(0),
+        size_bytes,
+        stack_bound_bytes,
+        isa_required: isa.as_str().to_string(),
+        artifact_blake3: None,
+        nssa_source: None,
+        lean_proof: None,
+        lean_def: None,
+    }
+}
+
+#[test]
+fn test_fat_multi_isa_pack_dispatch_and_negative_controls() {
+    let spec_id = "aa".repeat(32);
+    let contract_id = "bb".repeat(32);
+
+    // Distinct valid code per ISA profile (x86_64: mov eax, <tag>; ret)
+    let code_avx512: [u8; 6] = [0xb8, 0x10, 0x05, 0x00, 0x00, 0xc3]; // returns 0x510
+    let code_avx2: [u8; 6] = [0xb8, 0x02, 0x02, 0x00, 0x00, 0xc3]; // returns 0x202
+    let code_base: [u8; 6] = [0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3]; // returns 0x001
+    let code_arm64: [u8; 8] = [0x80, 0x08, 0x80, 0xd2, 0xc0, 0x03, 0x5f, 0xd6]; // mov x0, #0x44; ret
+    let wasm_mod = build_synthetic_wasm32_module(&[0x00, 0x01, 0x00, 0x0b]);
+
+    let elf_avx512 = build_synthetic_elf64_so_for_machine(ELF_MACHINE_X86_64, &code_avx512);
+    let elf_avx2 = build_synthetic_elf64_so_for_machine(ELF_MACHINE_X86_64, &code_avx2);
+    let elf_base = build_synthetic_elf64_so_for_machine(ELF_MACHINE_X86_64, &code_base);
+    let elf_arm64 = build_synthetic_elf64_so_for_machine(ELF_MACHINE_AARCH64, &code_arm64);
+
+    let (fat_bytes, verified) = pack_fat_npkg(FatPackInputs {
+        package_name: "fat_demo.npkg".to_string(),
+        git_commit: Some("cafebabe".to_string()),
+        spec_id: spec_id.clone(),
+        contract_id: contract_id.clone(),
+        slices: vec![
+            FatSliceInput {
+                isa_profile: IsaProfile::X86_64Avx512Vl,
+                spec_id: spec_id.clone(),
+                contract_id: contract_id.clone(),
+                abi_id: "11".repeat(32),
+                artifact_bytes: &elf_avx512,
+                stack_bound_bytes: 32,
+                verification_tier: None,
+                symbols: vec![fat_symbol_meta("noble_demo_tag", 6, 16, IsaProfile::X86_64Avx512Vl)],
+            },
+            FatSliceInput {
+                isa_profile: IsaProfile::X86_64Avx2,
+                spec_id: spec_id.clone(),
+                contract_id: contract_id.clone(),
+                abi_id: "22".repeat(32),
+                artifact_bytes: &elf_avx2,
+                stack_bound_bytes: 48,
+                verification_tier: None,
+                symbols: vec![fat_symbol_meta("noble_demo_tag", 6, 24, IsaProfile::X86_64Avx2)],
+            },
+            FatSliceInput {
+                isa_profile: IsaProfile::X86_64Baseline,
+                spec_id: spec_id.clone(),
+                contract_id: contract_id.clone(),
+                abi_id: "33".repeat(32),
+                artifact_bytes: &elf_base,
+                stack_bound_bytes: 64,
+                verification_tier: None,
+                symbols: vec![fat_symbol_meta("noble_demo_tag", 6, 32, IsaProfile::X86_64Baseline)],
+            },
+            FatSliceInput {
+                isa_profile: IsaProfile::Aarch64Neon,
+                spec_id: spec_id.clone(),
+                contract_id: contract_id.clone(),
+                abi_id: "44".repeat(32),
+                artifact_bytes: &elf_arm64,
+                stack_bound_bytes: 32,
+                verification_tier: None,
+                symbols: vec![fat_symbol_meta("noble_demo_tag", 8, 16, IsaProfile::Aarch64Neon)],
+            },
+            FatSliceInput {
+                isa_profile: IsaProfile::Wasm32,
+                spec_id: spec_id.clone(),
+                contract_id: contract_id.clone(),
+                abi_id: "55".repeat(32),
+                artifact_bytes: &wasm_mod,
+                stack_bound_bytes: 0,
+                verification_tier: Some("T2_PORTABLE_BYTECODE".to_string()),
+                symbols: vec![fat_symbol_meta(
+                    "noble_demo_tag",
+                    u32::try_from(wasm_mod.len()).expect("wasm len"),
+                    0,
+                    IsaProfile::Wasm32,
+                )],
+            },
+        ],
+        witness_bytes: None,
+        approval_bytes: None,
+    })
+    .expect("pack_fat_npkg succeeds for all 5 ISA profiles");
+
+    assert!(verified.is_fat_multi_isa());
+    assert_eq!(verified.isa_slices().len(), 5);
+    assert_eq!(verified.symbols().len(), 5);
+
+    // Deterministic host-capability dispatch selection
+    assert_eq!(
+        verified
+            .select_best_isa_slice(HostIsaCaps::x86_64_avx512vl())
+            .expect("avx512")
+            .isa_profile(),
+        IsaProfile::X86_64Avx512Vl
+    );
+    assert_eq!(
+        verified
+            .select_best_isa_slice(HostIsaCaps::x86_64_avx2())
+            .expect("avx2")
+            .isa_profile(),
+        IsaProfile::X86_64Avx2
+    );
+    assert_eq!(
+        verified
+            .select_best_isa_slice(HostIsaCaps::x86_64_baseline())
+            .expect("baseline")
+            .isa_profile(),
+        IsaProfile::X86_64Baseline
+    );
+    assert_eq!(
+        verified
+            .select_best_isa_slice(HostIsaCaps::aarch64_neon())
+            .expect("neon")
+            .isa_profile(),
+        IsaProfile::Aarch64Neon
+    );
+    assert_eq!(
+        verified
+            .select_best_isa_slice(HostIsaCaps::wasm32())
+            .expect("wasm32")
+            .isa_profile(),
+        IsaProfile::Wasm32
+    );
+
+    // Incompatible host CPU caps MUST fail closed with E_NPKG_NO_COMPATIBLE_ISA
+    let err_no_neon = verified
+        .select_best_isa_slice(HostIsaCaps::aarch64_no_neon())
+        .expect_err("aarch64 without neon must fail closed");
+    assert!(
+        err_no_neon.to_string().contains("E_NPKG_NO_COMPATIBLE_ISA"),
+        "got: {err_no_neon}"
+    );
+    assert!(matches!(
+        err_no_neon,
+        NpkgError::NoCompatibleIsa {
+            host_arch: TargetArch::Aarch64,
+            ..
+        }
+    ));
+
+    // 1-bit tamper in EVERY ISA slice (both exec_text and payload artifact) MUST fail closed!
+    let h = verified.header();
+    for slice in verified.isa_slices() {
+        let mut tampered_exec = fat_bytes.clone();
+        let exec_pos = usize::try_from(h.exec_text_off + slice.exec_offset()).expect("pos");
+        tampered_exec[exec_pos] ^= 0x01;
+        assert_eq!(
+            parse_and_verify_npkg_integrity(&tampered_exec),
+            Err(NpkgError::SectionHashMismatch("exec_text"))
+        );
+
+        let mut tampered_pay = fat_bytes.clone();
+        let pay_pos = usize::try_from(h.payload_off + slice.payload_offset()).expect("pos");
+        tampered_pay[pay_pos] ^= 0x01;
+        assert_eq!(
+            parse_and_verify_npkg_integrity(&tampered_pay),
+            Err(NpkgError::SectionHashMismatch("payload"))
+        );
+    }
+
+    // Even if attacker recomputes outer section + header hashes after tampering a slice's exec byte,
+    // per-slice BLAKE3 verification MUST catch it!
+    let mut deep_tamper = fat_bytes.clone();
+    let s1_off = usize::try_from(h.exec_text_off + verified.isa_slices()[1].exec_offset()).expect("off");
+    deep_tamper[s1_off] ^= 0x80;
+    let ex_start = usize::try_from(h.exec_text_off).expect("ex_start");
+    let ex_end = ex_start + usize::try_from(h.exec_text_len).expect("ex_len");
+    let new_ex_hash = *blake3::hash(&deep_tamper[ex_start..ex_end]).as_bytes();
+    deep_tamper[352..384].copy_from_slice(&new_ex_hash);
+    recompute_header_hash(&mut deep_tamper);
+    assert_eq!(
+        parse_and_verify_npkg_integrity(&deep_tamper),
+        Err(NpkgError::SliceHashMismatch {
+            isa: IsaProfile::X86_64Avx2,
+            section: "exec_text",
+        })
+    );
+
+    // Negative: duplicate ISA profile rejected
+    let dup_err = pack_fat_npkg(FatPackInputs {
+        package_name: "dup.npkg".to_string(),
+        git_commit: None,
+        spec_id: spec_id.clone(),
+        contract_id: contract_id.clone(),
+        slices: vec![
+            FatSliceInput {
+                isa_profile: IsaProfile::X86_64Avx2,
+                spec_id: spec_id.clone(),
+                contract_id: contract_id.clone(),
+                abi_id: "22".repeat(32),
+                artifact_bytes: &elf_avx2,
+                stack_bound_bytes: 48,
+                verification_tier: None,
+                symbols: vec![fat_symbol_meta("f", 6, 16, IsaProfile::X86_64Avx2)],
+            },
+            FatSliceInput {
+                isa_profile: IsaProfile::X86_64Avx2,
+                spec_id: spec_id.clone(),
+                contract_id: contract_id.clone(),
+                abi_id: "23".repeat(32),
+                artifact_bytes: &elf_avx2,
+                stack_bound_bytes: 48,
+                verification_tier: None,
+                symbols: vec![fat_symbol_meta("f", 6, 16, IsaProfile::X86_64Avx2)],
+            },
+        ],
+        witness_bytes: None,
+        approval_bytes: None,
+    })
+    .expect_err("duplicate ISA profile must fail closed");
+    assert_eq!(dup_err, NpkgError::DuplicateIsaProfile(IsaProfile::X86_64Avx2));
+
+    // Negative: mismatched spec_id across ISA slices rejected
+    let spec_err = pack_fat_npkg(FatPackInputs {
+        package_name: "bad_spec.npkg".to_string(),
+        git_commit: None,
+        spec_id: spec_id.clone(),
+        contract_id: contract_id.clone(),
+        slices: vec![
+            FatSliceInput {
+                isa_profile: IsaProfile::X86_64Avx2,
+                spec_id: spec_id.clone(),
+                contract_id: contract_id.clone(),
+                abi_id: "22".repeat(32),
+                artifact_bytes: &elf_avx2,
+                stack_bound_bytes: 48,
+                verification_tier: None,
+                symbols: vec![fat_symbol_meta("f", 6, 16, IsaProfile::X86_64Avx2)],
+            },
+            FatSliceInput {
+                isa_profile: IsaProfile::X86_64Baseline,
+                spec_id: "ff".repeat(32),
+                contract_id: contract_id.clone(),
+                abi_id: "33".repeat(32),
+                artifact_bytes: &elf_base,
+                stack_bound_bytes: 48,
+                verification_tier: None,
+                symbols: vec![fat_symbol_meta("f", 6, 16, IsaProfile::X86_64Baseline)],
+            },
+        ],
+        witness_bytes: None,
+        approval_bytes: None,
+    })
+    .expect_err("mismatched spec_id across slices must fail closed");
+    assert_eq!(
+        spec_err,
+        NpkgError::SliceSpecIdMismatch {
+            isa: IsaProfile::X86_64Baseline
+        }
+    );
+
+    // Negative: x86_64 ELF passed as aarch64-neon rejected
+    let arch_err = pack_fat_npkg(FatPackInputs {
+        package_name: "bad_arch.npkg".to_string(),
+        git_commit: None,
+        spec_id: spec_id.clone(),
+        contract_id: contract_id.clone(),
+        slices: vec![FatSliceInput {
+            isa_profile: IsaProfile::Aarch64Neon,
+            spec_id: spec_id.clone(),
+            contract_id: contract_id.clone(),
+            abi_id: "44".repeat(32),
+            artifact_bytes: &elf_avx2,
+            stack_bound_bytes: 32,
+            verification_tier: None,
+            symbols: vec![fat_symbol_meta("f", 6, 16, IsaProfile::Aarch64Neon)],
+        }],
+        witness_bytes: None,
+        approval_bytes: None,
+    })
+    .expect_err("ELF machine arch mismatch must fail closed");
+    assert!(matches!(
+        arch_err,
+        NpkgError::SliceArchMismatch {
+            isa: IsaProfile::Aarch64Neon,
+            ..
+        }
+    ));
+
+    // CLI roundtrip: `noble-pack fat-pack` + `noble-pack inspect-isa`
+    let tmp = unique_temp_dir("fat-cli");
+    let avx2_so = tmp.join("slice_avx2.so");
+    let base_so = tmp.join("slice_base.so");
+    fs::write(&avx2_so, &elf_avx2).expect("write avx2 so");
+    fs::write(&base_so, &elf_base).expect("write base so");
+
+    let cfg_path = tmp.join("fat_config.json");
+    let cfg_json = serde_json::json!({
+        "package_name": "cli_fat_demo.npkg",
+        "spec_id": spec_id,
+        "contract_id": contract_id,
+        "slices": [
+            {
+                "isa_profile": "x86_64-avx2",
+                "abi_id": "22".repeat(32),
+                "artifact_path": "slice_avx2.so",
+                "stack_bound_bytes": 48,
+                "symbols": [{
+                    "name": "noble_demo_tag",
+                    "exec_offset": 0,
+                    "size_bytes": 6,
+                    "stack_bound_bytes": 24,
+                    "isa_required": "x86_64-avx2"
+                }]
+            },
+            {
+                "isa_profile": "x86_64-baseline",
+                "abi_id": "33".repeat(32),
+                "artifact_path": "slice_base.so",
+                "stack_bound_bytes": 64,
+                "symbols": [{
+                    "name": "noble_demo_tag",
+                    "exec_offset": 0,
+                    "size_bytes": 6,
+                    "stack_bound_bytes": 32,
+                    "isa_required": "x86_64-baseline"
+                }]
+            }
+        ]
+    });
+    fs::write(&cfg_path, serde_json::to_vec_pretty(&cfg_json).expect("json")).expect("write cfg");
+    let out_fat = tmp.join("cli_fat_demo.npkg");
+
+    let fp_out = Command::new(env!("CARGO_BIN_EXE_noble-pack"))
+        .args(["fat-pack", "--config"])
+        .arg(&cfg_path)
+        .arg("--output")
+        .arg(&out_fat)
+        .output()
+        .expect("run fat-pack");
+    assert!(
+        fp_out.status.success(),
+        "fat-pack failed: {}",
+        String::from_utf8_lossy(&fp_out.stderr)
+    );
+    let fp_val: serde_json::Value = serde_json::from_slice(&fp_out.stdout).expect("fat-pack json");
+    assert_eq!(fp_val["is_fat_multi_isa"], true);
+    assert_eq!(fp_val["slice_count"], 2);
+
+    // inspect-isa with --host-isa x86_64-avx512vl picks highest available (x86_64-avx2)
+    let insp_ok = Command::new(env!("CARGO_BIN_EXE_noble-pack"))
+        .args(["inspect-isa"])
+        .arg(&out_fat)
+        .args(["--host-isa", "x86_64-avx512vl"])
+        .output()
+        .expect("run inspect-isa");
+    assert!(
+        insp_ok.status.success(),
+        "inspect-isa failed: {}",
+        String::from_utf8_lossy(&insp_ok.stderr)
+    );
+    let insp_val: serde_json::Value = serde_json::from_slice(&insp_ok.stdout).expect("inspect json");
+    assert_eq!(insp_val["selected_isa_profile"], "x86_64-avx2");
+
+    // inspect-isa with incompatible --host-isa aarch64-neon MUST fail closed!
+    let insp_bad = Command::new(env!("CARGO_BIN_EXE_noble-pack"))
+        .args(["inspect-isa"])
+        .arg(&out_fat)
+        .args(["--host-isa", "aarch64-neon"])
+        .output()
+        .expect("run inspect-isa incompatible");
+    assert!(!insp_bad.status.success());
+    assert!(String::from_utf8_lossy(&insp_bad.stderr).contains("E_NPKG_NO_COMPATIBLE_ISA"));
+
+    // Live C99 zero-copy multi-ISA dispatch test (`examples/ff-consumer-demo/multi_isa_dispatch_test.c`)
+    let fat5_path = tmp.join("fat5_demo.npkg");
+    fs::write(&fat5_path, &fat_bytes).expect("write fat5_demo.npkg");
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let repo_root = manifest_dir
+        .parent()
+        .and_then(Path::parent)
+        .expect("repo root")
+        .to_path_buf();
+    let Some(cc_bin) = find_working_c_compiler(&tmp) else {
+        panic!("working C compiler not found in PATH");
+    };
+    let dispatch_src = repo_root.join("examples/ff-consumer-demo/multi_isa_dispatch_test.c");
+    let dispatch_bin = tmp.join("multi_isa_dispatch_test");
+    let cc_out = Command::new(&cc_bin)
+        .args(["-std=c99", "-O2", "-Wall", "-Wextra", "-Werror"])
+        .arg(format!(
+            "-I{}",
+            repo_root.join("tools/noble-crypto-so/include").display()
+        ))
+        .arg(&dispatch_src)
+        .arg("-o")
+        .arg(&dispatch_bin)
+        .output()
+        .expect("compile multi_isa_dispatch_test.c");
+    assert!(
+        cc_out.status.success(),
+        "multi_isa_dispatch_test.c compile failed: {}",
+        String::from_utf8_lossy(&cc_out.stderr)
+    );
+    let run_dispatch = Command::new(&dispatch_bin)
+        .arg(&fat5_path)
+        .output()
+        .expect("run multi_isa_dispatch_test");
+    assert!(
+        run_dispatch.status.success(),
+        "multi_isa_dispatch_test failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&run_dispatch.stdout),
+        String::from_utf8_lossy(&run_dispatch.stderr)
+    );
+    let disp_val: serde_json::Value =
+        serde_json::from_slice(&run_dispatch.stdout).expect("dispatch json");
+    assert_eq!(disp_val["passed"], true);
+    assert_eq!(disp_val["slices_verified"], 5);
+    assert_eq!(disp_val["fail_closed_verified"], true);
 
     let _ = fs::remove_dir_all(&tmp);
 }
