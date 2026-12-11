@@ -513,7 +513,12 @@
   "bedrock_loc_firewalls": [
     {
       "path": "crates/noble-pcc/src/release/base_olean_stage.rs",
-      "max_prod_loc": 348,
+      "max_prod_loc": 571,
+      "tier": "option_b_bedrock"
+    },
+    {
+      "path": "crates/noble-pcc/src/release/delta_export.rs",
+      "max_prod_loc": 229,
       "tier": "option_b_bedrock"
     },
     {

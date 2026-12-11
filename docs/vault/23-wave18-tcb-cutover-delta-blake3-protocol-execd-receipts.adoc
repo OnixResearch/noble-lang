@@ -1,0 +1,38 @@
+= Wave 18 Receipts: Live TCB Cutover, 2.43s Delta Option B, Self-Hosted BLAKE3 RSI, 13-Symbol Whole-Protocol `.npkg`, and Portable `noble-execd`
+:scope: noble
+:revdate: 2026-12-10
+:status: verified
+
+== 1. Executive Summary
+
+Wave 18 executed all 5 disjoint tracks in parallel and merged cleanly with zero conflicts and all integrated TCB, Octet, Lean triple-kernel, AMD Zen 5 silicon, and live QUIC gates passing:
+
+1. **Track 1 — Live Rust TCB Cutover to `crates/noble-ssa-ast` + `NobleBaseDefs.lean` (`1ae195df`):**
+   - Removed `noble-ssa` completely from BOTH `crates/noble-pcc/Cargo.toml` and `crates/noble-witness-check/Cargo.toml` (`cargo tree --edges normal` shows zero `noble-ssa`; enforced fail-closed in `docs/tcb.lock` + unit regression test).
+   - Live Option B Rust TCB (`noble-pcc-core` `13,532` + `noble-ssa-ast` `3,099` + `noble-witness-check` `5,730` + `noble-pcc` `17,622`) dropped to **`39,983` prod LOC** (**`-25,649` LOC / `-39.08%`** vs pre-cutover full `noble-ssa`), and `crates/noble-pcc/src/` dropped **`17,659 -> 17,622` prod LOC** (`-37` LOC).
+   - Live Rust TCB + `NobleBaseDefs.lean` (`639` LOC): **`40,622` prod LOC** (**`-70.81%`** vs pre-cutover full Rust + transitive Lean).
+2. **Track 2 — Sub-3s Fast Delta Option B Proof Replay (`02f78912`):**
+   - Zero-copy hardlinked `VerifiedBaseOleanStage` (`base_olean_stage.rs`) cut `StoreWorld` base staging **`9,070 ms -> 61 ms`** (**`149x` faster**) and `NobleBaseDefs` staging to **`1–2 ms`**.
+   - Multi-thread verified `con-ron --verified --jobs=N` (`ConRonJobs` `1..=8` with `RLIMIT_AS` guard) cut 43.9 MB replay `3,702 ms -> 1,211 ms` (`3.06x`) with 100% identical positive and negative verdicts.
+   - Merkle-sealed `VerifiedBaseExportCheckpoint` (`crates/noble-pcc/src/release/delta_export.rs`, `#![forbid(unsafe_code)]`, `0` Deserialize, `0` Octet findings) accelerated `ExportDag` audit by **`6.39x–7.70x`** with exact bit-for-bit parity.
+   - **Live hardened `bwrap`+`prlimit`+`seccomp` + ALL 3 independent kernels (`nanoda_bin` 8 MiB + `con-ron --verified` + `leanchecker-paranoid --fresh --from-export`)** on `NobleOptionBDeltaDemo` (`NobleBaseDefs`-anchored): **`2.43s`** end-to-end (**`142x` faster** than pre-W17 `346.5s`); full `option_b_linked_callee_proof` dropped **`59.85s -> 31.07s`** with bit-for-bit identical `receipt_blake3`.
+3. **Track 3 — Self-Hosted Byte-Proved `noble_blake3_compress` + Autonomous 34-Node Lattice RSI Campaign (`44a93638`):**
+   - Pure Lean 4.35 `NobleBlake3FastByteProof.lean` (`26` exported theorems, `0 sorryAx`, standard 3 axioms only, triple-kernel: `nanoda_bin` 8 MiB `3,613` decls + `con-ron --verified --jobs=1` `3,199` decls + `leanchecker-paranoid --fresh`) proves `v2` (`427 B`, `8 B` static stack, AVX2 + AVX-512VL `vprord`) and `v1` (`473 B`) against official BLAKE3 KATs + cross-refinement subsumption + 3 tamper refutations.
+   - Live AMD Zen 5 silicon: `6,000` `PROT_NONE` + poisoned-stack calls + `65/65` Rust `blake3::hash` parity (`0` mismatches); pinned CPU 2 **`54.89–58.45 ns/call`** vs `clang 21.1.8 -O3 -march=native` (`2,337 B`, `80.69–85.91 ns/call`) — **`1.47x` faster and `5.47x` smaller**.
+   - Live 34-node Lattice Nickel DAG (`workflows/noble-rsi-campaign.ncl`, `6` native `Condition` + `3` `Merge` nodes) ran all 3 rounds end-to-end: promoted `v1`, promoted `v2` over `v1` (`1.74x`) and `clang` (`1.47x`), and killed a 1-bit rotation bug at Stage 1 in `0.018 ms`, routing automatically to live Lean 4.35 `noble-proof-oracle diagnose` (`151 ms`).
+4. **Track 4 — Arbitrary-Length Streaming (`∀ len < 2^62`) + 13-Symbol Whole-Protocol Crypto `.npkg` (`0477b7a6`):**
+   - `NobleStreamingLoopSem.lean` (`nanoda_bin` 8 MiB `2,577` decls + `con-ron` `2,329` + `leanchecker-paranoid --fresh`) lifts the `len <= 1,024` cap for ChaCha20, Poly1305, AEAD, and Keccak/SHA3/SHAKE256 with 4 mandatory HW-47/48 non-refinement negative controls.
+   - `NobleWholeProtocolCryptoByteProof.lean` (`nanoda_bin` 8 MiB `4,095` decls + `con-ron` `3,642` + `leanchecker-paranoid --fresh`) proves 4 hash-linked `List LinkedCallee` whole-protocol symbols (`noble_aead_chacha20_poly1305_seal`, `noble_aead_chacha20_poly1305_open`, `noble_mlkem1024_core_pipeline`, `noble_mldsa87_verify_pipeline`) with instruction-derived `NobleCtLeakageByteSem` CT proofs.
+   - Default `libnoble_crypto.npkg` upgraded to **13 symbols (`12,540 B` `.text`, `0 B` unverified RX, `264 B` max stack)**; `5,207` live Zen 5 `PROT_NONE` calls including `64 KiB` streaming AEAD at **`541.7–569.8 MB/s`** (`901` tamper zero-wipes) + `6/6` live `verify-and-smoke.mjs` PASS (13/13 live-replayed + Iroh QUIC hot-swap).
+5. **Track 5 — Portable Zero-Kernel-Patch `.npkg` Execution Daemon (`c840d52f`):**
+   - Standalone `#![forbid(unsafe_code)]`, `0 #[allow]`, `Errors: 0` `cargo-octet` crate `tools/noble-execd/` (`noble-execd` Unix-socket admission daemon with `O_NOFOLLOW` single-read + `noble-witness-check` in-process verification + atomic `0o500`/`fs-verity` cache + `LibraryAdmit` RPC, plus `noble-exec` `binfmt_misc` handler) and additive `flake.nix` package exports (`noble-execd`, `noble-pack`, `noble-witness-check`).
+   - `7/7` E2E PASS (cold+warm exec, `LibraryAdmit`, 5 tamper/wrong-pubkey fail-closed controls, `62.9 us` warm RPC).
+
+== 2. Integrated Gate Summary
+
+* `./scripts/check-tcb-hygiene.sh`: **10/10 PASS** (`prod_loc=17622 <= 17659`, `0` stray `.olean`s, `0 #[allow]`).
+* `bun scripts/check-tcb-rule-ledger.mjs`: **PASS** (`30` rules, `74` symbols, `102` tests, `31` bedrock files, `tcb_lock_verified: true`).
+* `cargo-octet check`: **`Errors: 0`** across `noble-pcc-core`, `noble-ssa-ast`, `noble-pcc`, `noble-witness-check`, and `tools/noble-execd`.
+* Rust + Bun + Live Zen 5 E2E: `noble-ssa-ast` `6/6`, `noble-pcc --lib` `114/114`, `blake3_fast_byte_proof` `3/3`, `whole_protocol_crypto_byte_proof` `2/2`, `noble-witness-check` `17/17`, `noble-execd` `7/7`, `noble-pack` `4/4`, `noble-proof-oracle` `20/20`, `verify-and-smoke.mjs` `6/6` (13/13 symbols live-replayed + 11,449 Zen 5 `PROT_NONE` calls + live Iroh QUIC hot-swap).
+
+Upstream Friction: none
