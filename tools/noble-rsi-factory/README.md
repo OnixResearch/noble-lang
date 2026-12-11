@@ -61,4 +61,27 @@ Orchestrates a bounded, deterministic 3-round self-hosted BLAKE3 (`noble_blake3_
 bun tools/noble-rsi-factory/run-campaign-e2e.mjs
 ```
 
+## Autonomous Multi-Kernel RSI Superoptimizer Factory (`workflows/noble-rsi-multi-kernel-fleet.ncl`, Wave 26 Track 4)
+
+Generalizes the Lattice RSI Factory into a typed **101-node** Nickel DAG (`115` edges, `22` native `Condition` gates, `6` native `Merge` collectors) covering all **5 flagship crypto & hostile-input parser kernels** (`blake3_compress`, `poly1305_mac`, `utf8_validate_simd`, `http1_req_parse`, `dns_wire_parse`) plus **6 built-in fail-closed anti-cheat negative controls**:
+
+- **All 5 Hard Admission Locks per Kernel:**
+  1. Frozen `behavioral_lean_v2` Dual-Spec Dossier (`100%` mutation kill rate, `E_SPEC_WRITE_FORBIDDEN` armed; includes `dossiers/blake3-compress.v1.json` anchored to `NobleBlake3FastByteProof.lean` with `9/9` mutants killed).
+  2. `M1` Contract Subsumption (`preconditionImplies` + `checkSubsumption`, rejecting stronger preconditions with `E_SUBSUMPTION_STRONGER_PRECONDITION`).
+  3. Lean 4.35 proof pin (`0 sorry`/`admit`/`native_decide`/`bv_decide`) + W^X-clean ELF64 `.so` (`0` unverified RX bytes) + SP 800-208 LMS `.npkg` verified by trusted zero-unsafe `noble-witness-check verify-npkg` (`nanoda_stack_size_bytes == 8388608`).
+  4. Live AMD Zen 5 `PROT_NONE` guard-page + `0xA5A5A5A5DEADBEEF` poisoned-stack + 6 callee-saved GPR canary parity (`>= 5,000` calls per kernel, `0` mismatches/clobbers/SIGSEGV).
+  5. Strict Pareto speedup gate (`E_RSI_NO_SPEEDUP`) comparing against BOTH prior Noble baseline AND `clang 21.1.8 -O3 -march=native` (`NIX_ENFORCE_NO_NATIVE=0`).
+- **Built-In Fail-Closed Anti-Cheat Negative Controls (`6/6` rejected):**
+  - `neg_1bit_bug` -> Lock 4 `E_RSI_FAST_KILL_MISMATCH`
+  - `neg_stronger_precond` -> Lock 2 `E_SUBSUMPTION_STRONGER_PRECONDITION`
+  - `neg_slower_regression` -> Lock 5 `E_RSI_NO_SPEEDUP`
+  - `neg_tampered_npkg` -> Lock 3 `E_RSI_NPKG_VERIFY_FAILED`
+  - `neg_missing_dossier` -> Lock 1 `E_SPEC_DOSSIER_MISSING`
+  - `neg_spec_write_forbidden` -> Lock 1 `E_SPEC_WRITE_FORBIDDEN`
+
+```bash
+# Validate 101-node multi-kernel Nickel DAG and run all 5 kernels + 6 anti-cheat controls LIVE
+bun tools/noble-rsi-factory/run-multi-kernel-fleet-e2e.mjs --record-ledger
+```
+
 Upstream Friction: none

@@ -50,8 +50,9 @@
 
 typedef int64_t (*noble_poly1305_fn)(uint8_t *ctx, uint8_t *io, int64_t op, int64_t len);
 
-/* Reference C BLAKE3 compression compiled with `clang -O3 -march=native` in clang_blake3_ref.c. */
+/* Reference C BLAKE3 & Poly1305 kernels compiled with `clang -O3 -march=native`. */
 extern int64_t clang_blake3_compress_o3_native(uint8_t *ctx, uint8_t *io, int64_t op, int64_t len);
+extern int64_t clang_poly1305_mac_o3_native(uint8_t *ctx, uint8_t *io, int64_t op, int64_t len);
 
 /* SysV AMD64 trampoline: poisons 8 KiB stack with 0xA5A5A5A5DEADBEEF and verifies
  * all 6 callee-saved registers (rbx, rbp, r12, r13, r14, r15) are preserved. */
@@ -767,18 +768,23 @@ static int run_bench(
     GuardedCode gc_base = load_guarded_code(base_path);
     GuardedCode gc_cand = load_guarded_code(cand_path);
 
-    uint8_t ctx_b[128], ctx_c[128], io[1024];
+    uint8_t ctx_b[128], ctx_c[128], ctx_g[128], io[1024];
     memset(ctx_b, 0, sizeof(ctx_b));
     memset(ctx_c, 0, sizeof(ctx_c));
+    memset(ctx_g, 0, sizeof(ctx_g));
     memcpy(ctx_b, RFC8439_KAT_KEY, 32);
     memcpy(ctx_c, RFC8439_KAT_KEY, 32);
+    memcpy(ctx_g, RFC8439_KAT_KEY, 32);
     for (int i = 0; i < 1024; i++) io[i] = (uint8_t)((i * 37 + 13) & 0xFF);
 
-    /* Mandatory pre-benchmark bit-for-bit equivalence check */
+    /* Mandatory pre-benchmark bit-for-bit equivalence check across baseline, candidate, and clang -O3 -march=native */
     int64_t rb = gc_base.fn(ctx_b, io, 1, msg_len);
     int64_t rc = gc_cand.fn(ctx_c, io, 1, msg_len);
-    if (rb != 16 || rc != 16 || memcmp(ctx_b + 32, ctx_c + 32, 16) != 0) {
-        fprintf(stderr, "BENCH PRECHECK FAILED: baseline vs candidate tag mismatch\n");
+    int64_t rg = clang_poly1305_mac_o3_native(ctx_g, io, 1, msg_len);
+    if (rb != 16 || rc != 16 || rg != 16 ||
+        memcmp(ctx_b + 32, ctx_c + 32, 16) != 0 ||
+        memcmp(ctx_b + 32, ctx_g + 32, 16) != 0) {
+        fprintf(stderr, "BENCH PRECHECK FAILED: baseline vs candidate vs clang tag mismatch\n");
         return 4;
     }
 
@@ -786,79 +792,83 @@ static int run_bench(
     for (int w = 0; w < 2000; w++) {
         (void)gc_base.fn(ctx_b, io, 1, msg_len);
         (void)gc_cand.fn(ctx_c, io, 1, msg_len);
+        (void)clang_poly1305_mac_o3_native(ctx_g, io, 1, msg_len);
     }
 
     double *base_ns = (double *)calloc((size_t)samples, sizeof(double));
     double *cand_ns = (double *)calloc((size_t)samples, sizeof(double));
+    double *clang_ns = (double *)calloc((size_t)samples, sizeof(double));
     double *base_cyc = (double *)calloc((size_t)samples, sizeof(double));
     double *cand_cyc = (double *)calloc((size_t)samples, sizeof(double));
-    if (!base_ns || !cand_ns || !base_cyc || !cand_cyc) {
+    double *clang_cyc = (double *)calloc((size_t)samples, sizeof(double));
+    if (!base_ns || !cand_ns || !clang_ns || !base_cyc || !cand_cyc || !clang_cyc) {
         perror("calloc");
         return 2;
     }
 
     int64_t sink = 0;
     for (int s = 0; s < samples; s++) {
-        if ((s & 1) == 0) {
+        int order = s % 3;
+        for (int k = 0; k < 3; k++) {
+            int who = (order + k) % 3;
             uint64_t t0 = now_ns();
             uint64_t c0 = read_rdtscp();
-            for (int i = 0; i < iters; i++) sink ^= gc_base.fn(ctx_b, io, 1, msg_len);
-            uint64_t c1 = read_rdtscp();
-            uint64_t t1 = now_ns();
-            base_ns[s] = (double)(t1 - t0) / (double)iters;
-            base_cyc[s] = (double)(c1 - c0) / (double)iters;
-
-            t0 = now_ns();
-            c0 = read_rdtscp();
-            for (int i = 0; i < iters; i++) sink ^= gc_cand.fn(ctx_c, io, 1, msg_len);
-            c1 = read_rdtscp();
-            t1 = now_ns();
-            cand_ns[s] = (double)(t1 - t0) / (double)iters;
-            cand_cyc[s] = (double)(c1 - c0) / (double)iters;
-        } else {
-            uint64_t t0 = now_ns();
-            uint64_t c0 = read_rdtscp();
-            for (int i = 0; i < iters; i++) sink ^= gc_cand.fn(ctx_c, io, 1, msg_len);
-            uint64_t c1 = read_rdtscp();
-            uint64_t t1 = now_ns();
-            cand_ns[s] = (double)(t1 - t0) / (double)iters;
-            cand_cyc[s] = (double)(c1 - c0) / (double)iters;
-
-            t0 = now_ns();
-            c0 = read_rdtscp();
-            for (int i = 0; i < iters; i++) sink ^= gc_base.fn(ctx_b, io, 1, msg_len);
-            c1 = read_rdtscp();
-            t1 = now_ns();
-            base_ns[s] = (double)(t1 - t0) / (double)iters;
-            base_cyc[s] = (double)(c1 - c0) / (double)iters;
+            if (who == 0) {
+                for (int i = 0; i < iters; i++) sink ^= gc_base.fn(ctx_b, io, 1, msg_len);
+                uint64_t c1 = read_rdtscp();
+                uint64_t t1 = now_ns();
+                base_ns[s] = (double)(t1 - t0) / (double)iters;
+                base_cyc[s] = (double)(c1 - c0) / (double)iters;
+            } else if (who == 1) {
+                for (int i = 0; i < iters; i++) sink ^= gc_cand.fn(ctx_c, io, 1, msg_len);
+                uint64_t c1 = read_rdtscp();
+                uint64_t t1 = now_ns();
+                cand_ns[s] = (double)(t1 - t0) / (double)iters;
+                cand_cyc[s] = (double)(c1 - c0) / (double)iters;
+            } else {
+                for (int i = 0; i < iters; i++) sink ^= clang_poly1305_mac_o3_native(ctx_g, io, 1, msg_len);
+                uint64_t c1 = read_rdtscp();
+                uint64_t t1 = now_ns();
+                clang_ns[s] = (double)(t1 - t0) / (double)iters;
+                clang_cyc[s] = (double)(c1 - c0) / (double)iters;
+            }
         }
     }
 
-    double base_sum = 0.0, cand_sum = 0.0;
+    double base_sum = 0.0, cand_sum = 0.0, clang_sum = 0.0;
     for (int s = 0; s < samples; s++) {
         base_sum += base_ns[s];
         cand_sum += cand_ns[s];
+        clang_sum += clang_ns[s];
     }
     qsort(base_ns, (size_t)samples, sizeof(double), cmp_double);
     qsort(cand_ns, (size_t)samples, sizeof(double), cmp_double);
+    qsort(clang_ns, (size_t)samples, sizeof(double), cmp_double);
     qsort(base_cyc, (size_t)samples, sizeof(double), cmp_double);
     qsort(cand_cyc, (size_t)samples, sizeof(double), cmp_double);
+    qsort(clang_cyc, (size_t)samples, sizeof(double), cmp_double);
 
     int mid = samples / 2;
     int p10 = samples / 10;
     double b_med = base_ns[mid];
     double c_med = cand_ns[mid];
+    double g_med = clang_ns[mid];
     double b_p10 = base_ns[p10];
     double c_p10 = cand_ns[p10];
+    double g_p10 = clang_ns[p10];
     double b_mean = base_sum / (double)samples;
     double c_mean = cand_sum / (double)samples;
+    double g_mean = clang_sum / (double)samples;
     double b_mib = ((double)msg_len / (1024.0 * 1024.0)) / (b_med * 1e-9);
     double c_mib = ((double)msg_len / (1024.0 * 1024.0)) / (c_med * 1e-9);
+    double g_mib = ((double)msg_len / (1024.0 * 1024.0)) / (g_med * 1e-9);
     double speedup = b_med / (c_med > 0.0 ? c_med : 1e-9);
+    double speedup_clang = g_med / (c_med > 0.0 ? c_med : 1e-9);
 
     printf(
         "{\n"
         "  \"schema\": \"noble-rsi-zen5-bench-raw/v1\",\n"
+        "  \"kernel\": \"poly1305\",\n"
         "  \"pinned_cpu\": %d,\n"
         "  \"msg_len_bytes\": %d,\n"
         "  \"samples\": %d,\n"
@@ -883,7 +893,16 @@ static int run_bench(
         "    \"median_cycles\": %.1f,\n"
         "    \"mib_per_s\": %.1f\n"
         "  },\n"
-        "  \"speedup_x\": %.3f\n"
+        "  \"clang_o3_native\": {\n"
+        "    \"median_ns\": %.2f,\n"
+        "    \"p10_ns\": %.2f,\n"
+        "    \"min_ns\": %.2f,\n"
+        "    \"mean_ns\": %.2f,\n"
+        "    \"median_cycles\": %.1f,\n"
+        "    \"mib_per_s\": %.1f\n"
+        "  },\n"
+        "  \"speedup_x\": %.3f,\n"
+        "  \"speedup_vs_clang_x\": %.3f\n"
         "}\n",
         pinned,
         msg_len,
@@ -895,13 +914,17 @@ static int run_bench(
         b_med, b_p10, base_ns[0], b_mean, base_cyc[mid], b_mib,
         gc_cand.code_len,
         c_med, c_p10, cand_ns[0], c_mean, cand_cyc[mid], c_mib,
-        speedup
+        g_med, g_p10, clang_ns[0], g_mean, clang_cyc[mid], g_mib,
+        speedup,
+        speedup_clang
     );
 
     free(base_ns);
     free(cand_ns);
+    free(clang_ns);
     free(base_cyc);
     free(cand_cyc);
+    free(clang_cyc);
     free_guarded_code(&gc_base);
     free_guarded_code(&gc_cand);
     return 0;
