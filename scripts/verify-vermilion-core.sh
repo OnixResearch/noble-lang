@@ -17,10 +17,10 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
-EXPECTED_VERMILION_REV="ce38109a2fa49adefa76c0305236d36d68dc96bf"
+EXPECTED_VERMILION_REV="e73578c7cc307cfd333f506ac2b0ab063e3bdd3a"
 ALLOW_UNPINNED_VERMILION=0
 VERMILION_ROOT_ARG="${VERMILION_ROOT:-${VERMILION_HOME:-}}"
-MODULES_CSV="extent_math,interval_math,elf64_loader"
+MODULES_CSV="extent_math,interval_math,elf64_loader,ca_fs,cap_arena,linear_ring,mesh_proto,sip_loader"
 ALL_CORE_MODULES_CSV="extent_math,interval_math,elf64_loader,ca_fs,cap_arena,linear_ring,mesh_proto,pvh_pt_audit,sip_loader"
 RUNG_BUDGET="${VRML_RUNG_BUDGET:-5000}"
 SATURATE_BUDGET="${VRML_SATURATE_BUDGET:-160000}"

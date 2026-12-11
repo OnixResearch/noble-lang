@@ -115,6 +115,105 @@ pub open spec fn spec_count_owner(slots: Seq<RingDescriptor>, who: SlotOwner) ->
     }
 }
 
+/// Explicit non-negativity of `spec_count_owner` in integer arithmetic.
+proof fn lemma_count_owner_nonneg(slots: Seq<RingDescriptor>, who: SlotOwner)
+    ensures
+        spec_count_owner(slots, who) as int >= 0,
+    decreases slots.len(),
+{
+    if slots.len() > 0 {
+        lemma_count_owner_nonneg(slots.drop_last(), who);
+        match slots.last().owner {
+            SlotOwner::Producer => {},
+            SlotOwner::Consumer => {},
+        }
+    }
+}
+
+/// One-step unfolding of `spec_count_owner` on prefix `subrange(0, m)`.
+proof fn lemma_count_owner_take_step(slots: Seq<RingDescriptor>, m: int, who: SlotOwner)
+    requires
+        0 < m <= slots.len(),
+    ensures
+        spec_count_owner(slots.subrange(0, m), who) as int
+            == spec_count_owner(slots.subrange(0, m - 1), who) as int
+                + spec_owner_match(slots[m - 1].owner, who) as int,
+{
+    let p = slots.subrange(0, m);
+    assert(p.len() == m);
+    assert(p.drop_last() == slots.subrange(0, m - 1));
+    assert(p.last() == slots[m - 1]);
+    lemma_count_owner_nonneg(slots.subrange(0, m - 1), who);
+    match slots[m - 1].owner {
+        SlotOwner::Producer => {},
+        SlotOwner::Consumer => {},
+    }
+}
+
+/// Prefix congruence for `spec_count_owner` without sequence extensionality.
+proof fn lemma_count_owner_prefix_eq(
+    a: Seq<RingDescriptor>,
+    b: Seq<RingDescriptor>,
+    m: int,
+    who: SlotOwner,
+)
+    requires
+        0 <= m <= a.len(),
+        m <= b.len(),
+        forall|k: int| 0 <= k < m ==> #[trigger] a[k] == b[k],
+    ensures
+        spec_count_owner(a.subrange(0, m), who) == spec_count_owner(b.subrange(0, m), who),
+    decreases m,
+{
+    if m > 0 {
+        lemma_count_owner_prefix_eq(a, b, m - 1, who);
+        lemma_count_owner_take_step(a, m, who);
+        lemma_count_owner_take_step(b, m, who);
+        assert(a[m - 1] == b[m - 1]);
+        assert(spec_count_owner(a.subrange(0, m), who) == spec_count_owner(b.subrange(0, m), who));
+    } else {
+        assert(m == 0);
+        assert(a.subrange(0, m) == Seq::<RingDescriptor>::empty());
+        assert(b.subrange(0, m) == Seq::<RingDescriptor>::empty());
+        assert(spec_count_owner(a.subrange(0, m), who) == spec_count_owner(b.subrange(0, m), who));
+    }
+}
+
+/// Prefix conservation helper avoiding `natClip` in recursive induction.
+proof fn lemma_owner_conservation_prefix(slots: Seq<RingDescriptor>, m: int)
+    requires
+        0 <= m <= slots.len(),
+    ensures
+        spec_count_owner(slots.subrange(0, m), SlotOwner::Producer) as int
+            + spec_count_owner(slots.subrange(0, m), SlotOwner::Consumer) as int == m,
+    decreases m,
+{
+    if m > 0 {
+        lemma_owner_conservation_prefix(slots, m - 1);
+        lemma_count_owner_take_step(slots, m, SlotOwner::Producer);
+        lemma_count_owner_take_step(slots, m, SlotOwner::Consumer);
+        match slots[m - 1].owner {
+            SlotOwner::Producer => {
+                assert(spec_owner_match(slots[m - 1].owner, SlotOwner::Producer) == 1nat);
+                assert(spec_owner_match(slots[m - 1].owner, SlotOwner::Consumer) == 0nat);
+            },
+            SlotOwner::Consumer => {
+                assert(spec_owner_match(slots[m - 1].owner, SlotOwner::Producer) == 0nat);
+                assert(spec_owner_match(slots[m - 1].owner, SlotOwner::Consumer) == 1nat);
+            },
+        }
+        assert(spec_count_owner(slots.subrange(0, m), SlotOwner::Producer) as int
+            + spec_count_owner(slots.subrange(0, m), SlotOwner::Consumer) as int == m);
+    } else {
+        assert(m == 0);
+        assert(slots.subrange(0, m) == Seq::<RingDescriptor>::empty());
+        assert(spec_count_owner(slots.subrange(0, m), SlotOwner::Producer) == 0nat);
+        assert(spec_count_owner(slots.subrange(0, m), SlotOwner::Consumer) == 0nat);
+        assert(spec_count_owner(slots.subrange(0, m), SlotOwner::Producer) as int
+            + spec_count_owner(slots.subrange(0, m), SlotOwner::Consumer) as int == m);
+    }
+}
+
 /// Linear slot ownership conservation theorem: every slot in `slots` is owned
 /// by either `Producer` or `Consumer` (exclusively), so their counts always sum
 /// to `slots.len()`.
@@ -122,15 +221,11 @@ pub proof fn lemma_owner_conservation(slots: Seq<RingDescriptor>)
     ensures
         spec_count_owner(slots, SlotOwner::Producer)
             + spec_count_owner(slots, SlotOwner::Consumer) == slots.len(),
-    decreases slots.len(),
 {
-    if slots.len() > 0 {
-        lemma_owner_conservation(slots.drop_last());
-        match slots.last().owner {
-            SlotOwner::Producer => {},
-            SlotOwner::Consumer => {},
-        }
-    }
+    lemma_count_owner_nonneg(slots, SlotOwner::Producer);
+    lemma_count_owner_nonneg(slots, SlotOwner::Consumer);
+    lemma_owner_conservation_prefix(slots, slots.len() as int);
+    assert(slots.subrange(0, slots.len() as int) == slots);
 }
 
 /// Proves that masking any `u32` index cast to `usize` with `mask == cap - 1`
@@ -180,6 +275,43 @@ pub proof fn lemma_wrapping_in_flight_consume(prod_idx: u32, cons_idx: u32)
 {
 }
 
+/// Prefix induction for single-slot owner accounting without `natClip` or `=~=`.
+proof fn lemma_count_owner_update_prefix(
+    before: Seq<RingDescriptor>,
+    after: Seq<RingDescriptor>,
+    idx: int,
+    m: int,
+    who: SlotOwner,
+)
+    requires
+        0 <= idx < m <= before.len(),
+        m <= after.len(),
+        forall|k: int| 0 <= k < m && k != idx ==> #[trigger] after[k] == before[k],
+    ensures
+        spec_count_owner(after.subrange(0, m), who) as int
+            + spec_owner_match(before[idx].owner, who) as int
+            == spec_count_owner(before.subrange(0, m), who) as int
+                + spec_owner_match(after[idx].owner, who) as int,
+    decreases m,
+{
+    lemma_count_owner_take_step(before, m, who);
+    lemma_count_owner_take_step(after, m, who);
+    if m - 1 == idx {
+        lemma_count_owner_prefix_eq(before, after, idx, who);
+        assert(spec_count_owner(after.subrange(0, m), who) as int
+            + spec_owner_match(before[idx].owner, who) as int
+            == spec_count_owner(before.subrange(0, m), who) as int
+                + spec_owner_match(after[idx].owner, who) as int);
+    } else {
+        assert(after[m - 1] == before[m - 1]);
+        lemma_count_owner_update_prefix(before, after, idx, m - 1, who);
+        assert(spec_count_owner(after.subrange(0, m), who) as int
+            + spec_owner_match(before[idx].owner, who) as int
+            == spec_count_owner(before.subrange(0, m), who) as int
+                + spec_owner_match(after[idx].owner, who) as int);
+    }
+}
+
 /// Inductive accounting lemma for updating a single ring slot descriptor.
 proof fn lemma_count_owner_update_one(
     before: Seq<RingDescriptor>,
@@ -190,25 +322,90 @@ proof fn lemma_count_owner_update_one(
     requires
         before.len() == after.len(),
         0 <= idx < before.len(),
-        forall|k: int| 0 <= k < before.len() && k != idx ==> after[k] == before[k],
+        forall|k: int| 0 <= k < before.len() && k != idx ==> #[trigger] after[k] == before[k],
     ensures
+        spec_count_owner(before, who) as int >= 0,
+        spec_count_owner(after, who) as int >= 0,
         spec_count_owner(after, who)
             + spec_owner_match(before[idx].owner, who)
             == spec_count_owner(before, who)
                 + spec_owner_match(after[idx].owner, who),
-    decreases before.len(),
 {
-    let n = before.len();
-    let b_init = before.drop_last();
-    let a_init = after.drop_last();
-    if idx == n - 1 {
-        assert(forall|k: int| 0 <= k < b_init.len() ==> a_init[k] == b_init[k]);
-        assert(a_init =~= b_init);
-    } else {
-        assert(after[n - 1] == before[n - 1]);
-        assert(after.last() == before.last());
-        assert(forall|k: int| 0 <= k < b_init.len() && k != idx ==> a_init[k] == b_init[k]);
-        lemma_count_owner_update_one(b_init, a_init, idx, who);
+    lemma_count_owner_nonneg(before, who);
+    lemma_count_owner_nonneg(after, who);
+    lemma_count_owner_update_prefix(before, after, idx, before.len() as int, who);
+    assert(before.subrange(0, before.len() as int) == before);
+    assert(after.subrange(0, after.len() as int) == after);
+}
+
+/// Focused Producer -> Consumer slot-transition accounting helper.
+proof fn lemma_produce_slot_counts(
+    before: Seq<RingDescriptor>,
+    after: Seq<RingDescriptor>,
+    idx: int,
+)
+    requires
+        before.len() == after.len(),
+        0 <= idx < before.len(),
+        before[idx].owner == SlotOwner::Producer,
+        after[idx].owner == SlotOwner::Consumer,
+        forall|k: int| 0 <= k < before.len() && k != idx ==> #[trigger] after[k] == before[k],
+    ensures
+        spec_count_owner(before, SlotOwner::Producer) >= 1nat,
+        spec_count_owner(after, SlotOwner::Producer)
+            == spec_count_owner(before, SlotOwner::Producer) - 1,
+        spec_count_owner(after, SlotOwner::Consumer)
+            == spec_count_owner(before, SlotOwner::Consumer) + 1,
+{
+    lemma_count_owner_update_one(before, after, idx, SlotOwner::Producer);
+    lemma_count_owner_update_one(before, after, idx, SlotOwner::Consumer);
+    assert(spec_owner_match(before[idx].owner, SlotOwner::Producer) == 1nat);
+    assert(spec_owner_match(after[idx].owner, SlotOwner::Producer) == 0nat);
+    assert(spec_owner_match(before[idx].owner, SlotOwner::Consumer) == 0nat);
+    assert(spec_owner_match(after[idx].owner, SlotOwner::Consumer) == 1nat);
+}
+
+/// Focused Consumer -> Producer slot-transition accounting helper.
+proof fn lemma_consume_slot_counts(
+    before: Seq<RingDescriptor>,
+    after: Seq<RingDescriptor>,
+    idx: int,
+)
+    requires
+        before.len() == after.len(),
+        0 <= idx < before.len(),
+        before[idx].owner == SlotOwner::Consumer,
+        after[idx].owner == SlotOwner::Producer,
+        forall|k: int| 0 <= k < before.len() && k != idx ==> #[trigger] after[k] == before[k],
+    ensures
+        spec_count_owner(before, SlotOwner::Consumer) >= 1nat,
+        spec_count_owner(after, SlotOwner::Producer)
+            == spec_count_owner(before, SlotOwner::Producer) + 1,
+        spec_count_owner(after, SlotOwner::Consumer)
+            == spec_count_owner(before, SlotOwner::Consumer) - 1,
+{
+    lemma_count_owner_update_one(before, after, idx, SlotOwner::Producer);
+    lemma_count_owner_update_one(before, after, idx, SlotOwner::Consumer);
+    assert(spec_owner_match(before[idx].owner, SlotOwner::Producer) == 0nat);
+    assert(spec_owner_match(after[idx].owner, SlotOwner::Producer) == 1nat);
+    assert(spec_owner_match(before[idx].owner, SlotOwner::Consumer) == 1nat);
+    assert(spec_owner_match(after[idx].owner, SlotOwner::Consumer) == 0nat);
+}
+
+/// Non-consumer slot contributes `0` to `Consumer` owner count.
+proof fn lemma_not_consumer_match_zero(owner: SlotOwner)
+    requires
+        owner != SlotOwner::Consumer,
+    ensures
+        spec_owner_match(owner, SlotOwner::Consumer) == 0nat,
+{
+    match owner {
+        SlotOwner::Producer => {
+            assert(spec_owner_match(owner, SlotOwner::Consumer) == 0nat);
+        },
+        SlotOwner::Consumer => {
+            assert(spec_owner_match(owner, SlotOwner::Consumer) == 0nat);
+        },
     }
 }
 
@@ -242,10 +439,14 @@ pub proof fn lemma_full_cycle_preserves_conservation(
         spec_count_owner(s2, SlotOwner::Producer)
             + spec_count_owner(s2, SlotOwner::Consumer) == s0.len(),
 {
-    lemma_count_owner_update_one(s0, s1, prod_slot, SlotOwner::Producer);
-    lemma_count_owner_update_one(s0, s1, prod_slot, SlotOwner::Consumer);
-    lemma_count_owner_update_one(s1, s2, cons_slot, SlotOwner::Producer);
-    lemma_count_owner_update_one(s1, s2, cons_slot, SlotOwner::Consumer);
+    lemma_produce_slot_counts(s0, s1, prod_slot);
+    lemma_consume_slot_counts(s1, s2, cons_slot);
+    lemma_count_owner_nonneg(s0, SlotOwner::Producer);
+    lemma_count_owner_nonneg(s0, SlotOwner::Consumer);
+    lemma_count_owner_nonneg(s1, SlotOwner::Producer);
+    lemma_count_owner_nonneg(s1, SlotOwner::Consumer);
+    lemma_count_owner_nonneg(s2, SlotOwner::Producer);
+    lemma_count_owner_nonneg(s2, SlotOwner::Consumer);
     lemma_owner_conservation(s2);
 }
 
@@ -295,6 +496,68 @@ pub fn init_linear_ring(cap: usize) -> Result<LinearRingState, LinearRingError> 
 )]
 pub fn ring_in_flight(state: &LinearRingState) -> u32 {
     state.prod_idx.wrapping_sub(state.cons_idx)
+}
+
+/// Exact equality predicate for `SlotOwner::Producer` with biconditional Verus spec.
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            res <==> (owner == SlotOwner::Producer),
+    )
+)]
+fn is_producer_owner(owner: SlotOwner) -> bool {
+    match owner {
+        SlotOwner::Producer => true,
+        SlotOwner::Consumer => false,
+    }
+}
+
+/// Exact equality predicate for `SlotOwner::Consumer` with biconditional Verus spec.
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            res <==> (owner == SlotOwner::Consumer),
+    )
+)]
+fn is_consumer_owner(owner: SlotOwner) -> bool {
+    match owner {
+        SlotOwner::Producer => false,
+        SlotOwner::Consumer => true,
+    }
+}
+
+/// Masks a wrapping `u32` ring cursor into an in-bounds slot index, keeping Lean VCs compact.
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        requires
+            spec_is_pow2_cap(_cap),
+            mask == (_cap - 1) as usize,
+        ensures
+            res == ((idx as usize) & mask),
+            res < _cap,
+    )
+)]
+fn ring_slot_index(idx: u32, _cap: usize, mask: usize) -> usize {
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        lemma_mask_in_bounds(idx, _cap, mask);
+    }
+    (idx as usize) & mask
+}
+
+/// Wrapping `+ 1` on `u32` ring cursors with clean spec postcondition.
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            res == spec_wrapping_add_u32(idx, 1u32),
+    )
+)]
+fn ring_wrapping_inc_u32(idx: u32) -> u32 {
+    idx.wrapping_add(1)
 }
 
 /// Attempts to produce a descriptor into the ring by transferring linear slot
@@ -382,13 +645,8 @@ pub fn ring_try_produce(
         return Err(LinearRingError::RingFull);
     }
 
-    #[cfg(verus_keep_ghost)]
-    proof! {
-        lemma_mask_in_bounds(state.prod_idx, state.cap, state.mask);
-    }
-
-    let slot_idx = (state.prod_idx as usize) & state.mask;
-    if !matches!(slots[slot_idx].owner, SlotOwner::Producer) {
+    let slot_idx = ring_slot_index(state.prod_idx, state.cap, state.mask);
+    if !is_producer_owner(slots[slot_idx].owner) {
         return Err(LinearRingError::SlotNotOwnedByProducer);
     }
 
@@ -399,14 +657,16 @@ pub fn ring_try_produce(
         byte_len,
         seq,
     };
-    state.prod_idx = state.prod_idx.wrapping_add(1);
+    let next_prod = ring_wrapping_inc_u32(state.prod_idx);
+    state.prod_idx = next_prod;
 
     #[cfg(verus_keep_ghost)]
     proof! {
         lemma_wrapping_in_flight_produce(old(state).prod_idx, old(state).cons_idx);
-        lemma_count_owner_update_one(old(slots)@, slots@, slot_idx as int, SlotOwner::Producer);
-        lemma_count_owner_update_one(old(slots)@, slots@, slot_idx as int, SlotOwner::Consumer);
+        lemma_produce_slot_counts(old(slots)@, slots@, slot_idx as int);
         lemma_owner_conservation(slots@);
+        assert(forall|k: int|
+            0 <= k < slots@.len() && k != slot_idx as int ==> slots@[k] == old(slots)@[k]);
     }
 
     Ok(slot_idx)
@@ -493,14 +753,9 @@ pub fn ring_try_consume(
         return Err(LinearRingError::RingEmpty);
     }
 
-    #[cfg(verus_keep_ghost)]
-    proof! {
-        lemma_mask_in_bounds(state.cons_idx, state.cap, state.mask);
-    }
-
-    let slot_idx = (state.cons_idx as usize) & state.mask;
+    let slot_idx = ring_slot_index(state.cons_idx, state.cap, state.mask);
     let desc = slots[slot_idx];
-    if !matches!(desc.owner, SlotOwner::Consumer) {
+    if !is_consumer_owner(desc.owner) {
         return Err(LinearRingError::SlotNotOwnedByConsumer);
     }
 
@@ -510,14 +765,16 @@ pub fn ring_try_consume(
         byte_len: desc.byte_len,
         seq: desc.seq,
     };
-    state.cons_idx = state.cons_idx.wrapping_add(1);
+    let next_cons = ring_wrapping_inc_u32(state.cons_idx);
+    state.cons_idx = next_cons;
 
     #[cfg(verus_keep_ghost)]
     proof! {
         lemma_wrapping_in_flight_consume(old(state).prod_idx, old(state).cons_idx);
-        lemma_count_owner_update_one(old(slots)@, slots@, slot_idx as int, SlotOwner::Producer);
-        lemma_count_owner_update_one(old(slots)@, slots@, slot_idx as int, SlotOwner::Consumer);
+        lemma_consume_slot_counts(old(slots)@, slots@, slot_idx as int);
         lemma_owner_conservation(slots@);
+        assert(forall|k: int|
+            0 <= k < slots@.len() && k != slot_idx as int ==> slots@[k] == old(slots)@[k]);
     }
 
     Ok((slot_idx, desc.arena_id, desc.byte_len))
@@ -588,20 +845,36 @@ pub fn validate_ring_ownership(
         decreases cap - i,
     ))]
     while i < cap {
+        let next_i = i.saturating_add(1);
         #[cfg(verus_keep_ghost)]
         proof! {
-            assert(slots@.take((i + 1) as int).drop_last() =~= slots@.take(i as int));
-            assert(slots@.take((i + 1) as int).last() == slots[i as int]);
+            assert(next_i as int == (i as int) + 1);
+            lemma_count_owner_take_step(slots@, next_i as int, SlotOwner::Consumer);
         }
-        if matches!(slots[i].owner, SlotOwner::Consumer) {
-            cons_count = cons_count.saturating_add(1);
+        if is_consumer_owner(slots[i].owner) {
+            let next_cons = cons_count.saturating_add(1);
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(slots@[i as int].owner == SlotOwner::Consumer);
+                assert(spec_owner_match(slots@[i as int].owner, SlotOwner::Consumer) == 1nat);
+                assert(next_cons as int == (cons_count as int) + 1);
+                assert(next_cons as nat == spec_count_owner(slots@.take(next_i as int), SlotOwner::Consumer));
+            }
+            cons_count = next_cons;
+        } else {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(slots@[i as int].owner != SlotOwner::Consumer);
+                lemma_not_consumer_match_zero(slots@[i as int].owner);
+                assert(cons_count as nat == spec_count_owner(slots@.take(next_i as int), SlotOwner::Consumer));
+            }
         }
-        i = i.saturating_add(1);
+        i = next_i;
     }
 
     #[cfg(verus_keep_ghost)]
     proof! {
-        assert(slots@.take(cap as int) =~= slots@);
+        assert(slots@.take(cap as int) == slots@);
         lemma_owner_conservation(slots@);
     }
 

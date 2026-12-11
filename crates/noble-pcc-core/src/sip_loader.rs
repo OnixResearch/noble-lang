@@ -218,6 +218,168 @@ pub proof fn lemma_sip_arena_flags_exact()
     assert((3u32 & 1u32) != 0u32) by (bit_vector);
 }
 
+/// Sequence-push prefix indexing helper with minimal Lean context.
+proof fn lemma_seq_push_index_old(s: Seq<ArenaDescriptor>, x: ArenaDescriptor, i: int)
+    requires
+        0 <= i < s.len(),
+    ensures
+        s.push(x)[i] == s[i],
+{
+}
+
+/// Symmetry of `spec_arenas_disjoint` with minimal Lean context.
+proof fn lemma_arenas_disjoint_sym(a: ArenaDescriptor, b: ArenaDescriptor)
+    requires
+        spec_arenas_disjoint(a, b),
+    ensures
+        spec_arenas_disjoint(b, a),
+{
+}
+
+/// Instantiates disjointness of admitted `rx`/`rw` arenas against `existing[i]`.
+proof fn lemma_sip_admission_disjoint_at(
+    c: SipContract,
+    code_rx_base: u64,
+    world_rw_base: u64,
+    existing: Seq<ArenaDescriptor>,
+    i: int,
+)
+    requires
+        spec_sip_admission_ok(c, code_rx_base, world_rw_base, existing),
+        0 <= i < existing.len(),
+    ensures
+        spec_arenas_disjoint(spec_sip_rx_arena(code_rx_base), existing[i]),
+        spec_arenas_disjoint(
+            spec_sip_rw_arena(world_rw_base, c.world_arena_pages),
+            existing[i],
+        ),
+{
+}
+
+/// Multiple of 4096 has zero remainder mod 4096 (minimal context).
+proof fn lemma_mul_4096_mod(p: int)
+    ensures
+        (p * (PAGE_SIZE_4K as int)) % (PAGE_SIZE_4K as int) == 0,
+{
+}
+
+/// Assembles `spec_sip_admission_ok` from its 5 validated conjuncts (minimal context).
+proof fn lemma_build_sip_admission_ok(
+    c: SipContract,
+    code_rx_base: u64,
+    world_rw_base: u64,
+    existing: Seq<ArenaDescriptor>,
+)
+    requires
+        spec_sip_contract_wellformed(c),
+        spec_page_base_ok(code_rx_base, PAGE_SIZE_4K as int),
+        spec_page_base_ok(world_rw_base, spec_sip_world_len(c.world_arena_pages)),
+        spec_arenas_disjoint(
+            spec_sip_rx_arena(code_rx_base),
+            spec_sip_rw_arena(world_rw_base, c.world_arena_pages),
+        ),
+        forall|i: int| #![trigger existing[i]]
+            0 <= i < existing.len() ==> (
+                spec_arenas_disjoint(spec_sip_rx_arena(code_rx_base), existing[i])
+                    && spec_arenas_disjoint(
+                        spec_sip_rw_arena(world_rw_base, c.world_arena_pages),
+                        existing[i],
+                    )
+            ),
+    ensures
+        spec_sip_admission_ok(c, code_rx_base, world_rw_base, existing),
+{
+}
+
+/// Proves `spec_valid_arena` for both admitted `rx` and `rw` arenas (minimal context).
+proof fn lemma_sip_rx_rw_valid(
+    c: SipContract,
+    code_rx_base: u64,
+    world_rw_base: u64,
+)
+    requires
+        spec_sip_contract_wellformed(c),
+        spec_page_base_ok(code_rx_base, PAGE_SIZE_4K as int),
+        spec_page_base_ok(world_rw_base, spec_sip_world_len(c.world_arena_pages)),
+    ensures
+        spec_valid_arena(spec_sip_rx_arena(code_rx_base)),
+        spec_valid_arena(spec_sip_rw_arena(world_rw_base, c.world_arena_pages)),
+{
+    lemma_sip_arena_flags_exact();
+    lemma_mul_4096_mod(c.world_arena_pages as int);
+    assert(1 <= c.world_arena_pages as int && c.world_arena_pages as int <= 64);
+    assert(PAGE_SIZE_4K as int == 4096);
+    assert(spec_sip_world_len(c.world_arena_pages) == (c.world_arena_pages as int) * 4096);
+    assert(4096 <= spec_sip_world_len(c.world_arena_pages) && spec_sip_world_len(c.world_arena_pages) <= 64 * 4096);
+    assert(spec_sip_world_len(c.world_arena_pages) % (PAGE_SIZE_4K as int) == 0);
+}
+
+/// Pairwise disjointness at indices `(i, j)` in `existing ++ [rx, rw]`.
+proof fn lemma_extended_table_pair_disjoint(
+    c: SipContract,
+    code_rx_base: u64,
+    world_rw_base: u64,
+    existing: Seq<ArenaDescriptor>,
+    i: int,
+    j: int,
+)
+    requires
+        spec_sip_admission_ok(c, code_rx_base, world_rw_base, existing),
+        spec_valid_disjoint_arena_table(existing),
+        0 <= i < j < existing.len() + 2,
+    ensures
+        spec_arenas_disjoint(
+            existing
+                .push(spec_sip_rx_arena(code_rx_base))
+                .push(spec_sip_rw_arena(world_rw_base, c.world_arena_pages))[i],
+            existing
+                .push(spec_sip_rx_arena(code_rx_base))
+                .push(spec_sip_rw_arena(world_rw_base, c.world_arena_pages))[j],
+        ),
+{
+    let rx = spec_sip_rx_arena(code_rx_base);
+    let rw = spec_sip_rw_arena(world_rw_base, c.world_arena_pages);
+    let ext1 = existing.push(rx);
+    let ext = ext1.push(rw);
+    let n: int = existing.len() as int;
+    assert(ext1.len() == n + 1);
+    assert(ext.len() == n + 2);
+    if j < n {
+        lemma_seq_push_index_old(existing, rx, i);
+        lemma_seq_push_index_old(ext1, rw, i);
+        lemma_seq_push_index_old(existing, rx, j);
+        lemma_seq_push_index_old(ext1, rw, j);
+        assert(ext[i] == existing[i]);
+        assert(ext[j] == existing[j]);
+        assert(spec_arenas_disjoint(existing[i], existing[j]));
+        assert(spec_arenas_disjoint(ext[i], ext[j]));
+    } else if i < n {
+        lemma_seq_push_index_old(existing, rx, i);
+        lemma_seq_push_index_old(ext1, rw, i);
+        assert(ext[i] == existing[i]);
+        lemma_sip_admission_disjoint_at(c, code_rx_base, world_rw_base, existing, i);
+        if j == n {
+            lemma_seq_push_index_old(ext1, rw, n);
+            assert(ext[j] == rx);
+            lemma_arenas_disjoint_sym(rx, existing[i]);
+            assert(spec_arenas_disjoint(ext[i], ext[j]));
+        } else {
+            assert(j == n + 1);
+            assert(ext[j] == rw);
+            lemma_arenas_disjoint_sym(rw, existing[i]);
+            assert(spec_arenas_disjoint(ext[i], ext[j]));
+        }
+        assert(spec_arenas_disjoint(ext[i], ext[j]));
+    } else {
+        assert(i == n && j == n + 1);
+        lemma_seq_push_index_old(ext1, rw, n);
+        assert(ext[i] == rx);
+        assert(ext[j] == rw);
+        assert(spec_arenas_disjoint(rx, rw));
+        assert(spec_arenas_disjoint(ext[i], ext[j]));
+    }
+}
+
 /// Admitted code/world arenas extend any valid disjoint arena table into a
 /// valid disjoint arena table (`existing ++ [rx, rw]`).
 pub proof fn lemma_admitted_arenas_extend_valid_table(
@@ -241,6 +403,7 @@ pub proof fn lemma_admitted_arenas_extend_valid_table(
     lemma_sip_arena_flags_exact();
     let rx = spec_sip_rx_arena(code_rx_base);
     let rw = spec_sip_rw_arena(world_rw_base, c.world_arena_pages);
+    lemma_mul_4096_mod(c.world_arena_pages as int);
     assert(spec_sip_world_len(c.world_arena_pages) % 4096 == 0);
     assert(spec_valid_arena(rx));
     assert(spec_valid_arena(rw));
@@ -254,6 +417,8 @@ pub proof fn lemma_admitted_arenas_extend_valid_table(
     assert(ext[n] == rx);
     assert(ext[n + 1] == rw);
     assert forall|i: int| 0 <= i < n implies #[trigger] ext[i] == existing[i] by {
+        lemma_seq_push_index_old(existing, rx, i);
+        lemma_seq_push_index_old(ext1, rw, i);
         assert(ext1[i] == existing[i]);
         assert(ext[i] == ext1[i]);
     };
@@ -261,36 +426,19 @@ pub proof fn lemma_admitted_arenas_extend_valid_table(
         if i < n {
             assert(ext[i] == existing[i]);
             assert(spec_valid_arena(existing[i]));
+            assert(spec_valid_arena(ext[i]));
         } else if i == n {
             assert(ext[i] == rx);
+            assert(spec_valid_arena(ext[i]));
         } else {
             assert(i == n + 1);
             assert(ext[i] == rw);
+            assert(spec_valid_arena(ext[i]));
         }
     };
     assert forall|i: int, j: int| #![trigger ext[i], ext[j]]
         0 <= i < j < ext.len() implies spec_arenas_disjoint(ext[i], ext[j]) by {
-        if j < n {
-            assert(ext[i] == existing[i]);
-            assert(ext[j] == existing[j]);
-            assert(spec_arenas_disjoint(existing[i], existing[j]));
-        } else if i < n {
-            assert(ext[i] == existing[i]);
-            if j == n {
-                assert(ext[j] == rx);
-                assert(spec_arenas_disjoint(rx, existing[i]));
-            } else {
-                assert(j == n + 1);
-                assert(ext[j] == rw);
-                assert(spec_arenas_disjoint(rw, existing[i]));
-            }
-        } else {
-            assert(i == n);
-            assert(j == n + 1);
-            assert(ext[i] == rx);
-            assert(ext[j] == rw);
-            assert(spec_arenas_disjoint(rx, rw));
-        }
+        lemma_extended_table_pair_disjoint(c, code_rx_base, world_rw_base, existing, i, j);
     };
 }
 
@@ -387,6 +535,294 @@ pub proof fn lemma_no_split_brain_after_transfer(trace: Seq<SipRunState>)
 
 } // verus!
 
+/// Overflow-checked `base + len` helper keeping Lean VC terms compact.
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            match res {
+                Some(end) => {
+                    (base as int) + (len as int) <= u64::MAX as int
+                        && end as int == (base as int) + (len as int)
+                },
+                None => (base as int) + (len as int) > u64::MAX as int,
+            },
+    )
+)]
+fn checked_add_u64_end(base: u64, len: u64) -> Option<u64> {
+    base.checked_add(len)
+}
+
+/// Computes `pages * 4096` as a `u64` with clean modular & range postconditions.
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        requires
+            0u32 < pages && pages <= SIP_MAX_WORLD_PAGES,
+        ensures
+            match res {
+                Some(len) => {
+                    len as int == spec_sip_world_len(pages)
+                        && (len as int) % (PAGE_SIZE_4K as int) == 0
+                        && len > 0u64
+                },
+                None => false,
+            },
+    )
+)]
+fn compute_sip_world_len(pages: u32) -> Option<u64> {
+    let len = (pages as u64).checked_mul(PAGE_SIZE_4K)?;
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert((pages as int) * (PAGE_SIZE_4K as int) <= u64::MAX as int);
+        lemma_mul_4096_mod(pages as int);
+    }
+    Some(len)
+}
+
+/// Checks pairwise physical disjointness between `a` (with precomputed `a_end`) and `b`.
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        requires
+            a_end as int == (a.base as int) + (a.len as int),
+        ensures
+            res <==> spec_arenas_disjoint(a, b),
+    )
+)]
+fn check_arena_disjoint_with_end(a: ArenaDescriptor, a_end: u64, b: ArenaDescriptor) -> bool {
+    match checked_add_u64_end(b.base, b.len) {
+        Some(b_end) => a_end <= b.base || b_end <= a.base,
+        None => a_end <= b.base,
+    }
+}
+
+/// Scans `existing` for the first arena overlapping either `rx` or `rw`.
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        requires
+            rx_end as int == (rx.base as int) + (rx.len as int),
+            rw_end as int == (rw.base as int) + (rw.len as int),
+        ensures
+            match res {
+                Some(idx) => {
+                    (idx as int) < existing.len()
+                        && !(
+                            spec_arenas_disjoint(rx, existing[idx as int])
+                                && spec_arenas_disjoint(rw, existing[idx as int])
+                        )
+                },
+                None => forall|k: int| #![trigger existing[k]]
+                    0 <= k < existing.len() ==> (
+                        spec_arenas_disjoint(rx, existing[k])
+                            && spec_arenas_disjoint(rw, existing[k])
+                    ),
+            },
+    )
+)]
+fn find_conflicting_arena(
+    rx: ArenaDescriptor,
+    rx_end: u64,
+    rw: ArenaDescriptor,
+    rw_end: u64,
+    existing: &[ArenaDescriptor],
+) -> Option<usize> {
+    let n = existing.len();
+    let mut i: usize = 0;
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            n == existing.len(),
+            i <= n,
+            rx_end as int == (rx.base as int) + (rx.len as int),
+            rw_end as int == (rw.base as int) + (rw.len as int),
+            forall|k: int| #![trigger existing[k]]
+                0 <= k < i ==> (
+                    spec_arenas_disjoint(rx, existing[k])
+                        && spec_arenas_disjoint(rw, existing[k])
+                ),
+        decreases n - i,
+    ))]
+    while i < n {
+        let e = existing[i];
+        let rx_disjoint = check_arena_disjoint_with_end(rx, rx_end, e);
+        let rw_disjoint = check_arena_disjoint_with_end(rw, rw_end, e);
+        if !(rx_disjoint && rw_disjoint) {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(existing[i as int] == e);
+                assert(!(spec_arenas_disjoint(rx, existing[i as int])
+                    && spec_arenas_disjoint(rw, existing[i as int])));
+            }
+            return Some(i);
+        }
+        let next_i = i.saturating_add(1);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(next_i as int == (i as int) + 1);
+            assert(spec_arenas_disjoint(rx, existing[i as int])
+                && spec_arenas_disjoint(rw, existing[i as int]));
+            assert forall|k: int| #![trigger existing[k]]
+                0 <= k < next_i implies (
+                    spec_arenas_disjoint(rx, existing[k])
+                        && spec_arenas_disjoint(rw, existing[k])
+                ) by {
+                if k < i as int {
+                    assert(spec_arenas_disjoint(rx, existing[k])
+                        && spec_arenas_disjoint(rw, existing[k]));
+                } else {
+                    assert(k == i as int);
+                }
+            };
+        }
+        i = next_i;
+    }
+
+    None
+}
+
+/// Validated arena plus its exact non-wrapping end address `base + len`.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CheckedArena {
+    arena: ArenaDescriptor,
+    end: u64,
+}
+
+/// Validates and constructs the 4 KiB `R|X` code arena plus its non-wrapping end address.
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            match res {
+                Some(c) => {
+                    spec_page_base_ok(code_rx_base, PAGE_SIZE_4K as int)
+                        && c.arena == spec_sip_rx_arena(code_rx_base)
+                        && c.arena.base == code_rx_base
+                        && c.arena.len == PAGE_SIZE_4K
+                        && c.arena.flags == SIP_CODE_FLAGS
+                        && c.end as int == (code_rx_base as int) + (PAGE_SIZE_4K as int)
+                        && c.end as int == (c.arena.base as int) + (c.arena.len as int)
+                },
+                None => !spec_page_base_ok(code_rx_base, PAGE_SIZE_4K as int),
+            },
+    )
+)]
+fn validate_sip_rx_arena(code_rx_base: u64) -> Option<CheckedArena> {
+    let code_rem = code_rx_base % PAGE_SIZE_4K;
+    if code_rx_base == 0 || code_rem != 0 {
+        return None;
+    }
+    let rx_end = match checked_add_u64_end(code_rx_base, PAGE_SIZE_4K) {
+        Some(v) => v,
+        None => return None,
+    };
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(spec_page_base_ok(code_rx_base, PAGE_SIZE_4K as int));
+    }
+    let rx = ArenaDescriptor {
+        base: code_rx_base,
+        len: PAGE_SIZE_4K,
+        owner_sip: SIP_LOADER_OWNER,
+        flags: SIP_CODE_FLAGS,
+    };
+    Some(CheckedArena { arena: rx, end: rx_end })
+}
+
+/// Validates and constructs the `R|W` world arena plus its non-wrapping end address.
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        requires
+            0u32 < world_arena_pages && world_arena_pages <= SIP_MAX_WORLD_PAGES,
+        ensures
+            match res {
+                Some(c) => {
+                    spec_page_base_ok(world_rw_base, spec_sip_world_len(world_arena_pages))
+                        && c.arena == spec_sip_rw_arena(world_rw_base, world_arena_pages)
+                        && c.arena.base == world_rw_base
+                        && (c.arena.len as int) == spec_sip_world_len(world_arena_pages)
+                        && c.arena.flags == SIP_WORLD_FLAGS
+                        && c.end as int
+                            == (world_rw_base as int) + spec_sip_world_len(world_arena_pages)
+                        && c.end as int == (c.arena.base as int) + (c.arena.len as int)
+                },
+                None => !spec_page_base_ok(world_rw_base, spec_sip_world_len(world_arena_pages)),
+            },
+    )
+)]
+fn validate_sip_rw_arena(world_arena_pages: u32, world_rw_base: u64) -> Option<CheckedArena> {
+    let world_len: u64 = match compute_sip_world_len(world_arena_pages) {
+        Some(v) => v,
+        None => return None,
+    };
+    let world_rem = world_rw_base % PAGE_SIZE_4K;
+    if world_rw_base == 0 || world_rem != 0 {
+        return None;
+    }
+    let rw_end = match checked_add_u64_end(world_rw_base, world_len) {
+        Some(v) => v,
+        None => return None,
+    };
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(rw_end as int == (world_rw_base as int) + (world_len as int));
+        assert(rw_end as int == (world_rw_base as int) + spec_sip_world_len(world_arena_pages));
+        assert(spec_page_base_ok(world_rw_base, spec_sip_world_len(world_arena_pages)));
+    }
+    let rw = ArenaDescriptor {
+        base: world_rw_base,
+        len: world_len,
+        owner_sip: SIP_LOADER_OWNER,
+        flags: SIP_WORLD_FLAGS,
+    };
+    Some(CheckedArena { arena: rw, end: rw_end })
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+proof fn lemma_sip_admission_conflict_rejects(
+    c: SipContract,
+    code_rx_base: u64,
+    world_rw_base: u64,
+    existing: Seq<ArenaDescriptor>,
+    idx: int,
+)
+    requires
+        0 <= idx < existing.len(),
+        !(
+            spec_arenas_disjoint(spec_sip_rx_arena(code_rx_base), existing[idx])
+                && spec_arenas_disjoint(
+                    spec_sip_rw_arena(world_rw_base, c.world_arena_pages),
+                    existing[idx],
+                )
+        ),
+    ensures
+        !spec_sip_admission_ok(c, code_rx_base, world_rw_base, existing),
+        exists|i: int| #![trigger existing[i]]
+            0 <= i < existing.len() && !(
+                spec_arenas_disjoint(spec_sip_rx_arena(code_rx_base), existing[i])
+                    && spec_arenas_disjoint(
+                        spec_sip_rw_arena(world_rw_base, c.world_arena_pages),
+                        existing[i],
+                    )
+            ),
+{
+    if spec_sip_admission_ok(c, code_rx_base, world_rw_base, existing) {
+        lemma_sip_admission_disjoint_at(c, code_rx_base, world_rw_base, existing, idx);
+    }
+    assert(0 <= idx < existing.len() && !(
+        spec_arenas_disjoint(spec_sip_rx_arena(code_rx_base), existing[idx])
+            && spec_arenas_disjoint(
+                spec_sip_rw_arena(world_rw_base, c.world_arena_pages),
+                existing[idx],
+            )
+    ));
+}
+}
+
 /// Validates dynamic admission of a SIP image described by `contract`, placing
 /// its code page at `code_rx_base` (`R|X`) and its world arena at
 /// `world_rw_base` (`R|W`) against the already-admitted `existing` arenas.
@@ -408,69 +844,98 @@ pub proof fn lemma_no_split_brain_after_transfer(trace: Seq<SipRunState>)
                         && rw == spec_sip_rw_arena(world_rw_base, contract.world_arena_pages)
                         && spec_valid_arena(rx)
                         && spec_valid_arena(rw)
-                        && (rx.flags & ARENA_FLAG_WRITE) == 0u32
+                },
+                Err(_) => true,
+            },
+            match res {
+                Ok((rx, rw)) => {
+                    (rx.flags & ARENA_FLAG_WRITE) == 0u32
                         && (rx.flags & ARENA_FLAG_EXEC) != 0u32
                         && (rx.flags & ARENA_FLAG_READ) != 0u32
                         && (rw.flags & ARENA_FLAG_EXEC) == 0u32
                         && (rw.flags & ARENA_FLAG_WRITE) != 0u32
                         && (rw.flags & ARENA_FLAG_READ) != 0u32
-                        && (contract.code_len as int) <= (rx.len as int)
+                },
+                Err(_) => true,
+            },
+            match res {
+                Ok((rx, rw)) => {
+                    (contract.code_len as int) <= (rx.len as int)
                         && (rw.len as int) == spec_sip_world_len(contract.world_arena_pages)
                         && spec_arenas_disjoint(rx, rw)
-                        && (forall|i: int| #![trigger existing[i]]
-                            0 <= i < existing.len() ==> (
-                                spec_arenas_disjoint(rx, existing[i])
-                                    && spec_arenas_disjoint(rw, existing[i])
-                            ))
-                        && (spec_valid_disjoint_arena_table(existing@)
-                            ==> spec_valid_disjoint_arena_table(existing@.push(rx).push(rw)))
                 },
-                Err(SipLoaderError::InvalidCodeLen) => !spec_sip_code_len_ok(*contract),
-                Err(SipLoaderError::InvalidWorldArena) => {
-                    spec_sip_code_len_ok(*contract) && !spec_sip_world_pages_ok(*contract)
-                },
-                Err(SipLoaderError::InvalidCaps) => {
-                    spec_sip_code_len_ok(*contract)
-                        && spec_sip_world_pages_ok(*contract)
-                        && !spec_valid_rights(contract.required_caps)
-                },
-                Err(SipLoaderError::CodePageUnalignedOrNull) => {
-                    spec_sip_contract_wellformed(*contract)
-                        && !spec_page_base_ok(code_rx_base, PAGE_SIZE_4K as int)
-                },
-                Err(SipLoaderError::WorldArenaUnalignedOrNull) => {
-                    spec_sip_contract_wellformed(*contract)
-                        && spec_page_base_ok(code_rx_base, PAGE_SIZE_4K as int)
-                        && !spec_page_base_ok(world_rw_base, spec_sip_world_len(contract.world_arena_pages))
-                },
-                Err(SipLoaderError::CodeWorldOverlap) => {
-                    spec_sip_contract_wellformed(*contract)
-                        && spec_page_base_ok(code_rx_base, PAGE_SIZE_4K as int)
-                        && spec_page_base_ok(world_rw_base, spec_sip_world_len(contract.world_arena_pages))
-                        && !spec_arenas_disjoint(
-                            spec_sip_rx_arena(code_rx_base),
-                            spec_sip_rw_arena(world_rw_base, contract.world_arena_pages),
-                        )
-                },
-                Err(SipLoaderError::ArenaConflict) => {
-                    spec_sip_contract_wellformed(*contract)
-                        && spec_page_base_ok(code_rx_base, PAGE_SIZE_4K as int)
-                        && spec_page_base_ok(world_rw_base, spec_sip_world_len(contract.world_arena_pages))
-                        && spec_arenas_disjoint(
-                            spec_sip_rx_arena(code_rx_base),
-                            spec_sip_rw_arena(world_rw_base, contract.world_arena_pages),
-                        )
-                        && (exists|i: int| #![trigger existing[i]]
-                            0 <= i < existing.len() && !(
-                                spec_arenas_disjoint(spec_sip_rx_arena(code_rx_base), existing[i])
-                                    && spec_arenas_disjoint(
-                                        spec_sip_rw_arena(world_rw_base, contract.world_arena_pages),
-                                        existing[i],
-                                    )
-                            ))
-                },
-                Err(_) => false,
+                Err(_) => true,
             },
+            match res {
+                Ok((rx, rw)) => {
+                    forall|i: int| #![trigger existing[i]]
+                        0 <= i < existing.len() ==> (
+                            spec_arenas_disjoint(rx, existing[i])
+                                && spec_arenas_disjoint(rw, existing[i])
+                        )
+                },
+                Err(_) => true,
+            },
+            match res {
+                Ok((rx, rw)) => {
+                    spec_valid_disjoint_arena_table(existing@)
+                        ==> spec_valid_disjoint_arena_table(existing@.push(rx).push(rw))
+                },
+                Err(_) => true,
+            },
+            res == Err(SipLoaderError::InvalidCodeLen) ==> !spec_sip_code_len_ok(*contract),
+            res == Err(SipLoaderError::InvalidWorldArena) ==> {
+                spec_sip_code_len_ok(*contract) && !spec_sip_world_pages_ok(*contract)
+            },
+            res == Err(SipLoaderError::InvalidCaps) ==> {
+                spec_sip_code_len_ok(*contract)
+                    && spec_sip_world_pages_ok(*contract)
+                    && !spec_valid_rights(contract.required_caps)
+            },
+            res == Err(SipLoaderError::CodePageUnalignedOrNull) ==> {
+                spec_sip_contract_wellformed(*contract)
+                    && !spec_page_base_ok(code_rx_base, PAGE_SIZE_4K as int)
+            },
+            res == Err(SipLoaderError::WorldArenaUnalignedOrNull) ==> {
+                spec_sip_contract_wellformed(*contract)
+                    && spec_page_base_ok(code_rx_base, PAGE_SIZE_4K as int)
+                    && !spec_page_base_ok(world_rw_base, spec_sip_world_len(contract.world_arena_pages))
+            },
+            res == Err(SipLoaderError::CodeWorldOverlap) ==> {
+                spec_sip_contract_wellformed(*contract)
+                    && spec_page_base_ok(code_rx_base, PAGE_SIZE_4K as int)
+                    && spec_page_base_ok(world_rw_base, spec_sip_world_len(contract.world_arena_pages))
+                    && !spec_arenas_disjoint(
+                        spec_sip_rx_arena(code_rx_base),
+                        spec_sip_rw_arena(world_rw_base, contract.world_arena_pages),
+                    )
+            },
+            res == Err(SipLoaderError::ArenaConflict) ==> {
+                spec_sip_contract_wellformed(*contract)
+                    && spec_page_base_ok(code_rx_base, PAGE_SIZE_4K as int)
+                    && spec_page_base_ok(world_rw_base, spec_sip_world_len(contract.world_arena_pages))
+                    && spec_arenas_disjoint(
+                        spec_sip_rx_arena(code_rx_base),
+                        spec_sip_rw_arena(world_rw_base, contract.world_arena_pages),
+                    )
+                    && (exists|i: int| #![trigger existing[i]]
+                        0 <= i < existing.len() && !(
+                            spec_arenas_disjoint(spec_sip_rx_arena(code_rx_base), existing[i])
+                                && spec_arenas_disjoint(
+                                    spec_sip_rw_arena(world_rw_base, contract.world_arena_pages),
+                                    existing[i],
+                                )
+                        ))
+            },
+            res.is_err() ==> (
+                res == Err(SipLoaderError::InvalidCodeLen)
+                    || res == Err(SipLoaderError::InvalidWorldArena)
+                    || res == Err(SipLoaderError::InvalidCaps)
+                    || res == Err(SipLoaderError::CodePageUnalignedOrNull)
+                    || res == Err(SipLoaderError::WorldArenaUnalignedOrNull)
+                    || res == Err(SipLoaderError::CodeWorldOverlap)
+                    || res == Err(SipLoaderError::ArenaConflict)
+            ),
     )
 )]
 pub fn validate_sip_admission(
@@ -479,10 +944,6 @@ pub fn validate_sip_admission(
     world_rw_base: u64,
     existing: &[ArenaDescriptor],
 ) -> Result<(ArenaDescriptor, ArenaDescriptor), SipLoaderError> {
-    #[cfg(verus_keep_ghost)]
-    proof! {
-        lemma_sip_arena_flags_exact();
-    }
     if contract.code_len == 0 || contract.code_len > SIP_MAX_CODE_BYTES {
         return Err(SipLoaderError::InvalidCodeLen);
     }
@@ -493,137 +954,56 @@ pub fn validate_sip_admission(
         return Err(SipLoaderError::InvalidCaps);
     }
 
-    let code_rem = code_rx_base % PAGE_SIZE_4K;
-    if code_rx_base == 0 || code_rem != 0 {
-        return Err(SipLoaderError::CodePageUnalignedOrNull);
-    }
-    let rx_end = match code_rx_base.checked_add(PAGE_SIZE_4K) {
+    let rx_checked = match validate_sip_rx_arena(code_rx_base) {
         Some(v) => v,
         None => return Err(SipLoaderError::CodePageUnalignedOrNull),
     };
-
-    let world_len: u64 = match (contract.world_arena_pages as u64).checked_mul(PAGE_SIZE_4K) { Some(v) => v, None => return Err(SipLoaderError::WorldArenaUnalignedOrNull) };
-    #[cfg(verus_keep_ghost)]
-    proof! {
-        assert((contract.world_arena_pages as int) * (PAGE_SIZE_4K as int) <= u64::MAX as int);
-        assert(world_len as int == spec_sip_world_len(contract.world_arena_pages));
-    }
-    let world_rem = world_rw_base % PAGE_SIZE_4K;
-    if world_rw_base == 0 || world_rem != 0 {
-        return Err(SipLoaderError::WorldArenaUnalignedOrNull);
-    }
-    let rw_end = match world_rw_base.checked_add(world_len) {
+    let rw_checked = match validate_sip_rw_arena(contract.world_arena_pages, world_rw_base) {
         Some(v) => v,
         None => return Err(SipLoaderError::WorldArenaUnalignedOrNull),
     };
-    #[cfg(verus_keep_ghost)]
-    proof! {
-        assert(rw_end as int == (world_rw_base as int) + (world_len as int));
-        assert(rw_end as int == (world_rw_base as int) + spec_sip_world_len(contract.world_arena_pages));
-    }
-
-    let rx = ArenaDescriptor {
-        base: code_rx_base,
-        len: PAGE_SIZE_4K,
-        owner_sip: SIP_LOADER_OWNER,
-        flags: SIP_CODE_FLAGS,
-    };
-    let rw = ArenaDescriptor {
-        base: world_rw_base,
-        len: world_len,
-        owner_sip: SIP_LOADER_OWNER,
-        flags: SIP_WORLD_FLAGS,
-    };
-
+    let rx = rx_checked.arena;
+    let rx_end = rx_checked.end;
+    let rw = rw_checked.arena;
+    let rw_end = rw_checked.end;
     if !(rx_end <= world_rw_base || rw_end <= code_rx_base) {
         return Err(SipLoaderError::CodeWorldOverlap);
     }
 
-    let n = existing.len();
-    let mut i: usize = 0;
-
-    #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant
-            n == existing.len(),
-            i <= n,
-            rx == spec_sip_rx_arena(code_rx_base),
-            rw == spec_sip_rw_arena(world_rw_base, contract.world_arena_pages),
-            rx_end as int == (code_rx_base as int) + (PAGE_SIZE_4K as int),
-            rw_end as int == (world_rw_base as int) + spec_sip_world_len(contract.world_arena_pages),
-            spec_sip_contract_wellformed(*contract),
-            spec_page_base_ok(code_rx_base, PAGE_SIZE_4K as int),
-            spec_page_base_ok(world_rw_base, spec_sip_world_len(contract.world_arena_pages)),
-            spec_arenas_disjoint(rx, rw),
-            forall|k: int| #![trigger existing[k]]
-                0 <= k < i ==> (
-                    spec_arenas_disjoint(rx, existing[k])
-                        && spec_arenas_disjoint(rw, existing[k])
-                ),
-        decreases n - i,
-    ))]
-    while i < n {
-        let e = existing[i];
-        let rx_disjoint: bool;
-        let rw_disjoint: bool;
-        match e.base.checked_add(e.len) {
-            Some(e_end) => {
-                rx_disjoint = rx_end <= e.base || e_end <= code_rx_base;
-                rw_disjoint = rw_end <= e.base || e_end <= world_rw_base;
-                #[cfg(verus_keep_ghost)]
-                proof! {
-                    assert(e_end as int == (e.base as int) + (e.len as int));
-                    assert(rx_disjoint <==> spec_arenas_disjoint(rx, e));
-                    assert(rw_disjoint <==> spec_arenas_disjoint(rw, e));
-                }
-            }
-            None => {
-                rx_disjoint = rx_end <= e.base;
-                rw_disjoint = rw_end <= e.base;
-                #[cfg(verus_keep_ghost)]
-                proof! {
-                    assert((e.base as int) + (e.len as int) > u64::MAX as int);
-                    assert(rx_disjoint <==> spec_arenas_disjoint(rx, e));
-                    assert(rw_disjoint <==> spec_arenas_disjoint(rw, e));
-                }
-            }
-        }
-        if !(rx_disjoint && rw_disjoint) {
-            #[cfg(verus_keep_ghost)]
-            proof! {
-                assert(existing[i as int] == e);
-                assert(!(spec_arenas_disjoint(rx, existing[i as int])
-                    && spec_arenas_disjoint(rw, existing[i as int])));
-                if spec_sip_admission_ok(*contract, code_rx_base, world_rw_base, existing@) {
-                    assert(spec_arenas_disjoint(rx, existing[i as int])
-                        && spec_arenas_disjoint(rw, existing[i as int]));
-                }
-            }
-            return Err(SipLoaderError::ArenaConflict);
-        }
+    if let Some(_conflict_idx) = find_conflicting_arena(rx, rx_end, rw, rw_end, existing) {
         #[cfg(verus_keep_ghost)]
         proof! {
-            assert(spec_arenas_disjoint(rx, existing[i as int])
-                && spec_arenas_disjoint(rw, existing[i as int]));
+            lemma_sip_admission_conflict_rejects(
+                *contract,
+                code_rx_base,
+                world_rw_base,
+                existing@,
+                _conflict_idx as int,
+            );
         }
-        i = i.saturating_add(1);
+        return Err(SipLoaderError::ArenaConflict);
     }
 
     #[cfg(verus_keep_ghost)]
     proof! {
+        assert forall|i: int| #![trigger existing@[i]] 0 <= i < existing@.len() implies (
+            spec_arenas_disjoint(spec_sip_rx_arena(code_rx_base), existing@[i])
+                && spec_arenas_disjoint(
+                    spec_sip_rw_arena(world_rw_base, contract.world_arena_pages),
+                    existing@[i],
+                )
+        ) by {
+            assert(0 <= i < existing.len());
+            assert(spec_arenas_disjoint(rx, existing[i]) && spec_arenas_disjoint(rw, existing[i]));
+        };
+        lemma_build_sip_admission_ok(*contract, code_rx_base, world_rw_base, existing@);
+        lemma_sip_rx_rw_valid(*contract, code_rx_base, world_rw_base);
         lemma_sip_arena_flags_exact();
-        assert(spec_sip_admission_ok(*contract, code_rx_base, world_rw_base, existing@));
         if spec_valid_disjoint_arena_table(existing@) {
             lemma_admitted_arenas_extend_valid_table(*contract, code_rx_base, world_rw_base, existing@);
         }
-        assert(rx.flags == SIP_CODE_FLAGS);
-        assert(rw.flags == SIP_WORLD_FLAGS);
-        assert((rx.base as int) + (rx.len as int) <= u64::MAX as int);
+        assert((contract.code_len as int) <= (rx.len as int));
         assert(spec_valid_arena(rx));
-        let pages_int: int = contract.world_arena_pages as int;
-        assert(spec_sip_world_len(contract.world_arena_pages) == pages_int * 4096);
-        assert((pages_int * 4096) % 4096 == 0);
-        assert(spec_sip_world_len(contract.world_arena_pages) % 4096 == 0);
-        assert((rw.len as int) == spec_sip_world_len(contract.world_arena_pages));
         assert(spec_valid_arena(rw));
     }
 
