@@ -30,6 +30,7 @@ impl ElfKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtractedElfExec {
     pub kind: ElfKind,
+    pub e_machine: u16,
     pub entry_vaddr: u64,
     pub text_vaddr: u64,
     pub text_file_offset: u64,
@@ -116,6 +117,7 @@ pub fn extract_elf64_exec(bytes: &[u8]) -> Result<ExtractedElfExec, ElfError> {
         ET_DYN => ElfKind::Dyn,
         other => return Err(ElfError::UnsupportedType(other)),
     };
+    let e_machine = read_u16_le(bytes, 18).ok_or(ElfError::TooShort)?;
 
     let entry_vaddr = read_u64_le(bytes, 24).ok_or(ElfError::TooShort)?;
     let e_phoff = read_u64_le(bytes, 32).ok_or(ElfError::TooShort)?;
@@ -183,6 +185,7 @@ pub fn extract_elf64_exec(bytes: &[u8]) -> Result<ExtractedElfExec, ElfError> {
 
     Ok(ExtractedElfExec {
         kind,
+        e_machine,
         entry_vaddr,
         text_vaddr,
         text_file_offset,

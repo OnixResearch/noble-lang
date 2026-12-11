@@ -1,0 +1,3300 @@
+//! Native `.npkg` container loader, verifier, keyless BLAKE3 pinning, post-quantum
+//! SP 800-208 LMS (`LMS_SHAKE_M32_H5` / `LMS_SHAKE_M32_H10`) authentication, and
+//! deterministic multi-ISA host dispatch for `noble-embed`.
+//!
+//! Supports BOTH single-ISA v1 `.npkg` containers AND multi-ISA fat `.npkg` bundles
+//! (`x86_64-avx512vl`, `x86_64-avx2`, `x86_64-baseline`, `aarch64-neon`, `wasm32`)
+//! sharing ONE canonical `spec_id` and `contract_id`.
+//!
+//! Security & TCB Invariants:
+//! - `#![forbid(unsafe_code)]`, ZERO `#[allow(...)]`, ZERO `..` struct wildcards in digest,
+//!   binding, serialization-check, or admission functions.
+//! - Closed enums (`TargetArch`, `IsaProfile`, `EmbedAuthPolicy`, `NpkgLmsSignatureKind`).
+//! - Private-constructor, ZERO-`Deserialize`, ZERO-`Default` witness type [`VerifiedNpkgBinding`].
+//! - Strict duplicate-key-rejecting JSON parsing (`E_EMBED_DUPLICATE_JSON_KEY`) on all JSON inputs.
+//! - Enforces `unverified_text_bytes == 0` across every native executable slice.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+use noble_pcc::loader_image::{DynamicCarrier, LoaderImage};
+use noble_pcc::pcc_elf::extract_elf_dynamic_symbol_text_loader_view_only;
+use noble_pcc::pqc_lms::{
+    encode_hex, verify_lms_signature, LmsPublicKey, LmsSignature, LmsTreeHeight,
+    LMS_DOSSIER_APPROVAL_SIGNATURE_KIND,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    decode_hex_32, load_admitted_boundary_package_pinned, parse_strict_json_object, read_i64_le,
+    read_u16_le, read_u32_le, read_u64_le, ContractPin, EmbedError, BOUNDARY_PACKAGE_SCHEMA,
+};
+
+pub const NPKG_MAGIC: [u8; 8] = *b"NPKG\x01\x00\x00\x00";
+pub const NPKG_VERSION: u32 = 1;
+pub const NPKG_HEADER_SIZE: usize = 512;
+pub const NPKG_HEADER_HASH_COVERED: usize = 480;
+pub const NPKG_PAGE_SIZE: u64 = 4096;
+pub const NPKG_SYMTAB_ENTRY_SIZE: usize = 128;
+pub const NPKG_SYM_NAME_MAX: usize = 64;
+pub const NPKG_SYM_ISA_MAX: usize = 48;
+pub const NPKG_MAX_SYMBOLS: u32 = 4096;
+pub const NPKG_MAX_METADATA_BYTES: u64 = 16 * 1024 * 1024;
+pub const NPKG_MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
+pub const NPKG_MAX_ISA_SLICES: usize = 16;
+
+pub const NPKG_FLAG_HAS_EXEC_TEXT: u32 = 1 << 0;
+pub const NPKG_FLAG_HAS_WITNESS: u32 = 1 << 1;
+pub const NPKG_FLAG_HAS_APPROVAL: u32 = 1 << 2;
+pub const NPKG_FLAG_ELF_EXEC: u32 = 1 << 3;
+pub const NPKG_FLAG_ELF_DYN: u32 = 1 << 4;
+pub const NPKG_FLAG_FAT_MULTI_ISA: u32 = 1 << 5;
+pub const NPKG_KNOWN_FLAGS_MASK: u32 = NPKG_FLAG_HAS_EXEC_TEXT
+    | NPKG_FLAG_HAS_WITNESS
+    | NPKG_FLAG_HAS_APPROVAL
+    | NPKG_FLAG_ELF_EXEC
+    | NPKG_FLAG_ELF_DYN
+    | NPKG_FLAG_FAT_MULTI_ISA;
+
+pub const NPKG_FAT_METADATA_SCHEMA: &str = "npkg-fat-metadata/v1";
+pub const NFAT_PAYLOAD_MAGIC: [u8; 8] = *b"NFAT\x01\x00\x00\x00";
+pub const NFAT_PAYLOAD_HEADER_SIZE: usize = 16;
+pub const NFAT_SLICE_RECORD_SIZE: usize = 64;
+
+pub const NPKG_PINNED_SPEC_MANIFEST_SCHEMA: &str = "noble-pinned-spec-manifest/v1";
+pub const NPKG_LMS_SIGNING_DOMAIN: &str = "noble-lms-npkg/v1";
+pub const NPKG_LMS_ENVELOPE_SCHEMA: &str = "noble-lms-npkg-envelope/v1";
+pub const LMS_H10_NPKG_SIGNATURE_KIND: &str = "lms_shake_m32_h10_cnsa2";
+
+pub const ELF_MACHINE_X86_64: u16 = 62;
+pub const ELF_MACHINE_AARCH64: u16 = 183;
+pub const WASM_BINARY_MAGIC: [u8; 8] = [0x00, b'a', b's', b'm', 0x01, 0x00, 0x00, 0x00];
+
+const ELF_MAGIC_BYTES: [u8; 4] = [0x7f, b'E', b'L', b'F'];
+const ELF_ET_EXEC: u16 = 2;
+const ELF_ET_DYN: u16 = 3;
+const ELF_PT_LOAD: u32 = 1;
+const ELF_PT_DYNAMIC: u32 = 2;
+const ELF_PF_X: u32 = 0x1;
+const ELF_PF_W: u32 = 0x2;
+const ELF_DT_NULL: i64 = 0;
+const ELF_DT_NEEDED: i64 = 1;
+const ELF_DT_RELA: i64 = 7;
+const ELF_DT_INIT: i64 = 12;
+const ELF_DT_FINI: i64 = 13;
+const ELF_DT_REL: i64 = 17;
+const ELF_DT_TEXTREL: i64 = 22;
+const ELF_DT_INIT_ARRAY: i64 = 25;
+const ELF_DT_FINI_ARRAY: i64 = 26;
+const MAX_ELF_PHDRS: usize = 128;
+const MAX_EXEC_GAP_PADDING_BYTES: usize = 63;
+const MAX_DYNSYM_TEXT_BYTES: usize = 262_144;
+const ARM64_NOP_BYTES: [u8; 4] = [0x1f, 0x20, 0x03, 0xd5];
+
+/// Closed target architecture enum for `.npkg` ISA slices (zero catch-all wildcards).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum TargetArch {
+    #[serde(rename = "x86_64")]
+    X86_64,
+    #[serde(rename = "aarch64")]
+    Aarch64,
+    #[serde(rename = "wasm32")]
+    Wasm32,
+}
+
+impl TargetArch {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::X86_64 => "x86_64",
+            Self::Aarch64 => "aarch64",
+            Self::Wasm32 => "wasm32",
+        }
+    }
+
+    pub const fn expected_elf_machine(self) -> Option<u16> {
+        match self {
+            Self::X86_64 => Some(ELF_MACHINE_X86_64),
+            Self::Aarch64 => Some(ELF_MACHINE_AARCH64),
+            Self::Wasm32 => None,
+        }
+    }
+}
+
+impl fmt::Display for TargetArch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Closed ISA profile enum supported in `.npkg` containers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum IsaProfile {
+    #[serde(rename = "x86_64-avx512vl")]
+    X86_64Avx512Vl,
+    #[serde(rename = "x86_64-avx2")]
+    X86_64Avx2,
+    #[serde(rename = "x86_64-baseline")]
+    X86_64Baseline,
+    #[serde(rename = "aarch64-neon")]
+    Aarch64Neon,
+    #[serde(rename = "wasm32")]
+    Wasm32,
+}
+
+impl IsaProfile {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::X86_64Avx512Vl => "x86_64-avx512vl",
+            Self::X86_64Avx2 => "x86_64-avx2",
+            Self::X86_64Baseline => "x86_64-baseline",
+            Self::Aarch64Neon => "aarch64-neon",
+            Self::Wasm32 => "wasm32",
+        }
+    }
+
+    pub const fn wire_id(self) -> u32 {
+        match self {
+            Self::X86_64Avx512Vl => 1,
+            Self::X86_64Avx2 => 2,
+            Self::X86_64Baseline => 3,
+            Self::Aarch64Neon => 4,
+            Self::Wasm32 => 5,
+        }
+    }
+
+    pub const fn from_wire_id(id: u32) -> Option<Self> {
+        match id {
+            1 => Some(Self::X86_64Avx512Vl),
+            2 => Some(Self::X86_64Avx2),
+            3 => Some(Self::X86_64Baseline),
+            4 => Some(Self::Aarch64Neon),
+            5 => Some(Self::Wasm32),
+            _ => None,
+        }
+    }
+
+    pub const fn target_arch(self) -> TargetArch {
+        match self {
+            Self::X86_64Avx512Vl | Self::X86_64Avx2 | Self::X86_64Baseline => TargetArch::X86_64,
+            Self::Aarch64Neon => TargetArch::Aarch64,
+            Self::Wasm32 => TargetArch::Wasm32,
+        }
+    }
+
+    pub const fn priority_rank(self) -> u32 {
+        match self {
+            Self::X86_64Avx512Vl => 300,
+            Self::X86_64Avx2 => 200,
+            Self::X86_64Baseline => 100,
+            Self::Aarch64Neon => 200,
+            Self::Wasm32 => 100,
+        }
+    }
+
+    pub fn parse_strict(raw: &str) -> Option<Self> {
+        match raw {
+            "x86_64-avx512vl" => Some(Self::X86_64Avx512Vl),
+            "x86_64-avx2" => Some(Self::X86_64Avx2),
+            "x86_64-baseline" => Some(Self::X86_64Baseline),
+            "aarch64-neon" => Some(Self::Aarch64Neon),
+            "wasm32" => Some(Self::Wasm32),
+            _ => None,
+        }
+    }
+
+    pub fn parse_v1_compatible(raw: &str) -> Option<Self> {
+        if let Some(exact) = Self::parse_strict(raw) {
+            return Some(exact);
+        }
+        let mut parts = raw.split('+');
+        let arch = parts.next()?;
+        match arch {
+            "x86_64" => {
+                let mut need_avx2 = false;
+                let mut need_avx512 = false;
+                for feat in parts {
+                    match feat {
+                        "avx512f" | "avx512vl" | "avx512bw" | "avx512dq" => {
+                            need_avx512 = true;
+                            need_avx2 = true;
+                        }
+                        "avx2" | "bmi1" | "bmi2" | "fma" => {
+                            need_avx2 = true;
+                        }
+                        "sse2" | "sse4.1" | "sse4.2" | "baseline" => {}
+                        _ => return None,
+                    }
+                }
+                if need_avx512 {
+                    Some(Self::X86_64Avx512Vl)
+                } else if need_avx2 {
+                    Some(Self::X86_64Avx2)
+                } else {
+                    Some(Self::X86_64Baseline)
+                }
+            }
+            "aarch64" => {
+                for feat in parts {
+                    match feat {
+                        "neon" | "asimd" | "sha3" | "aes" => {}
+                        _ => return None,
+                    }
+                }
+                Some(Self::Aarch64Neon)
+            }
+            "wasm32" => {
+                for feat in parts {
+                    match feat {
+                        "simd128" | "mvp" => {}
+                        _ => return None,
+                    }
+                }
+                Some(Self::Wasm32)
+            }
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for IsaProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Host CPU/runtime ISA capabilities used for deterministic `.npkg` slice dispatch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostIsaCaps {
+    pub arch: TargetArch,
+    pub x86_64_avx2: bool,
+    pub x86_64_avx512vl: bool,
+    pub aarch64_neon: bool,
+}
+
+impl HostIsaCaps {
+    pub const fn x86_64_baseline() -> Self {
+        Self {
+            arch: TargetArch::X86_64,
+            x86_64_avx2: false,
+            x86_64_avx512vl: false,
+            aarch64_neon: false,
+        }
+    }
+
+    pub const fn x86_64_avx2() -> Self {
+        Self {
+            arch: TargetArch::X86_64,
+            x86_64_avx2: true,
+            x86_64_avx512vl: false,
+            aarch64_neon: false,
+        }
+    }
+
+    pub const fn x86_64_avx512vl() -> Self {
+        Self {
+            arch: TargetArch::X86_64,
+            x86_64_avx2: true,
+            x86_64_avx512vl: true,
+            aarch64_neon: false,
+        }
+    }
+
+    pub const fn aarch64_neon() -> Self {
+        Self {
+            arch: TargetArch::Aarch64,
+            x86_64_avx2: false,
+            x86_64_avx512vl: false,
+            aarch64_neon: true,
+        }
+    }
+
+    pub const fn aarch64_no_neon() -> Self {
+        Self {
+            arch: TargetArch::Aarch64,
+            x86_64_avx2: false,
+            x86_64_avx512vl: false,
+            aarch64_neon: false,
+        }
+    }
+
+    pub const fn wasm32() -> Self {
+        Self {
+            arch: TargetArch::Wasm32,
+            x86_64_avx2: false,
+            x86_64_avx512vl: false,
+            aarch64_neon: false,
+        }
+    }
+
+    /// Safe runtime host capability detection (`#![forbid(unsafe_code)]`).
+    pub fn detect_current_host() -> Self {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let avx2 = std::is_x86_feature_detected!("avx2")
+                && std::is_x86_feature_detected!("bmi1");
+            let avx512vl = avx2
+                && std::is_x86_feature_detected!("avx512f")
+                && std::is_x86_feature_detected!("avx512vl");
+            Self {
+                arch: TargetArch::X86_64,
+                x86_64_avx2: avx2,
+                x86_64_avx512vl: avx512vl,
+                aarch64_neon: false,
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            let neon = std::arch::is_aarch64_feature_detected!("neon");
+            Self {
+                arch: TargetArch::Aarch64,
+                x86_64_avx2: false,
+                x86_64_avx512vl: false,
+                aarch64_neon: neon,
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            Self::wasm32()
+        }
+        #[cfg(not(any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "wasm32"
+        )))]
+        {
+            Self::wasm32()
+        }
+    }
+
+    /// Exhaustive compatibility check between host capabilities and an [`IsaProfile`].
+    pub const fn supports(self, profile: IsaProfile) -> bool {
+        match profile {
+            IsaProfile::X86_64Avx512Vl => {
+                matches!(self.arch, TargetArch::X86_64)
+                    && self.x86_64_avx2
+                    && self.x86_64_avx512vl
+            }
+            IsaProfile::X86_64Avx2 => {
+                matches!(self.arch, TargetArch::X86_64) && self.x86_64_avx2
+            }
+            IsaProfile::X86_64Baseline => matches!(self.arch, TargetArch::X86_64),
+            IsaProfile::Aarch64Neon => {
+                matches!(self.arch, TargetArch::Aarch64) && self.aarch64_neon
+            }
+            IsaProfile::Wasm32 => matches!(self.arch, TargetArch::Wasm32),
+        }
+    }
+}
+
+/// Closed authentication policy for native `.npkg` admission in `noble-embed`.
+///
+/// Unauthenticated loading is statically unrepresentable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EmbedAuthPolicy {
+    /// Keyless zero-trust verification: pins the canonical container `spec_id` AND exact
+    /// per-symbol 32-byte BLAKE3 digests of verified executable symbol bytes (zero keys,
+    /// zero ceremony — matching `noble-witness-check --pinned-spec-manifest`).
+    KeylessPinnedSpec {
+        expected_spec_id: [u8; 32],
+        expected_symbols: BTreeMap<String, [u8; 32]>,
+    },
+    /// Post-quantum NIST SP 800-208 LMS (`LMS_SHAKE_M32_H5` or `LMS_SHAKE_M32_H10` +
+    /// `LMOTS_SHAKE_N32_W8`) verification against a caller-pinned public key.
+    /// Zero classical Ed25519/RSA/ECDSA.
+    PinnedLmsPublicKey(LmsPublicKey),
+}
+
+/// Closed enum of permitted SP 800-208 LMS signature kinds for `.npkg` envelopes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NpkgLmsSignatureKind {
+    LmsShakeM32H5Cnsa2,
+    LmsShakeM32H10Cnsa2,
+}
+
+impl NpkgLmsSignatureKind {
+    pub fn parse_strict(raw: &str) -> Result<Self, EmbedError> {
+        match raw {
+            LMS_DOSSIER_APPROVAL_SIGNATURE_KIND => Ok(Self::LmsShakeM32H5Cnsa2),
+            LMS_H10_NPKG_SIGNATURE_KIND => Ok(Self::LmsShakeM32H10Cnsa2),
+            other => Err(EmbedError::new(
+                "E_EMBED_LMS_INVALID_ENVELOPE",
+                format!(
+                    "unsupported LMS signature_kind `{other}` (only SP 800-208 `{LMS_DOSSIER_APPROVAL_SIGNATURE_KIND}` or `{LMS_H10_NPKG_SIGNATURE_KIND}` permitted)"
+                ),
+            )),
+        }
+    }
+
+    pub const fn expected_tree_height(self) -> LmsTreeHeight {
+        match self {
+            Self::LmsShakeM32H5Cnsa2 => LmsTreeHeight::H5,
+            Self::LmsShakeM32H10Cnsa2 => LmsTreeHeight::H10,
+        }
+    }
+
+    pub const fn auth_mode_label(self) -> &'static str {
+        match self {
+            Self::LmsShakeM32H5Cnsa2 => "pinned_lms_h5",
+            Self::LmsShakeM32H10Cnsa2 => "pinned_lms_h10",
+        }
+    }
+}
+
+/// All 9 fields cryptographically bound by the `"noble-lms-npkg/v1"` LMS signature.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NpkgLmsSigningInputs {
+    pub spec_id: [u8; 32],
+    pub contract_id: [u8; 32],
+    pub abi_id: [u8; 32],
+    pub artifact_blake3: [u8; 32],
+    pub exec_text_blake3: [u8; 32],
+    pub metadata_blake3: [u8; 32],
+    pub symtab_blake3: [u8; 32],
+    pub witness_blake3: [u8; 32],
+    pub is_fat_multi_isa: bool,
+}
+
+/// Computes the canonical domain-separated `"noble-lms-npkg/v1"` signing message
+/// (fixed 283 bytes, strictly `<= LMS_MAX_MSG_BYTES`) binding ALL 9 container identity
+/// and integrity fields with ZERO `..` wildcards.
+pub fn canonical_npkg_lms_signing_message(inputs: &NpkgLmsSigningInputs) -> Vec<u8> {
+    let NpkgLmsSigningInputs {
+        spec_id,
+        contract_id,
+        abi_id,
+        artifact_blake3,
+        exec_text_blake3,
+        metadata_blake3,
+        symtab_blake3,
+        witness_blake3,
+        is_fat_multi_isa,
+    } = *inputs;
+
+    let cap = NPKG_LMS_SIGNING_DOMAIN
+        .len()
+        .saturating_add(1)
+        .saturating_add(8usize.saturating_mul(33))
+        .saturating_add(1);
+    let mut msg = Vec::with_capacity(cap);
+    msg.extend_from_slice(NPKG_LMS_SIGNING_DOMAIN.as_bytes());
+    msg.push(0u8);
+    msg.extend_from_slice(&spec_id);
+    msg.push(0u8);
+    msg.extend_from_slice(&contract_id);
+    msg.push(0u8);
+    msg.extend_from_slice(&abi_id);
+    msg.push(0u8);
+    msg.extend_from_slice(&artifact_blake3);
+    msg.push(0u8);
+    msg.extend_from_slice(&exec_text_blake3);
+    msg.push(0u8);
+    msg.extend_from_slice(&metadata_blake3);
+    msg.push(0u8);
+    msg.extend_from_slice(&symtab_blake3);
+    msg.push(0u8);
+    msg.extend_from_slice(&witness_blake3);
+    msg.push(0u8);
+    msg.push(if is_fat_multi_isa { 1u8 } else { 0u8 });
+    msg
+}
+
+/// Untrusted JSON wire representation of a `"noble-lms-npkg-envelope/v1"` approval section.
+/// Strictly `#[serde(deny_unknown_fields)]`, ZERO `#[serde(default)]`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UntrustedNpkgLmsEnvelope {
+    pub schema: String,
+    pub signature_kind: String,
+    pub spec_id: String,
+    pub contract_id: String,
+    pub abi_id: String,
+    pub artifact_blake3: String,
+    pub exec_text_blake3: String,
+    pub metadata_blake3: String,
+    pub symtab_blake3: String,
+    pub witness_blake3: String,
+    pub is_fat_multi_isa: bool,
+    pub lms_pubkey_hex: String,
+    pub lms_leaf_index_q: u32,
+    pub lms_signature_hex: String,
+}
+
+fn default_none<T>() -> Option<T> {
+    None
+}
+
+fn default_empty_vec<T>() -> Vec<T> {
+    Vec::new()
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UntrustedPinnedSpecManifest {
+    schema: String,
+    #[serde(default = "default_none")]
+    abi_id: Option<String>,
+    #[serde(default = "default_none")]
+    contract_id: Option<String>,
+    symbols: BTreeMap<String, String>,
+}
+
+/// Parses a strict-JSON `noble-pinned-spec-manifest/v1` document (rejecting duplicate keys
+/// and unknown fields) into [`EmbedAuthPolicy::KeylessPinnedSpec`].
+pub fn parse_pinned_spec_manifest_for_embed(
+    manifest_json: &str,
+    expected_spec_id: [u8; 32],
+) -> Result<EmbedAuthPolicy, EmbedError> {
+    let val = parse_strict_json_object(manifest_json)?;
+    let parsed: UntrustedPinnedSpecManifest = serde_json::from_value(val).map_err(|e| {
+        EmbedError::new(
+            "E_EMBED_PINNED_SPEC_INVALID",
+            format!("invalid pinned spec manifest: {e}"),
+        )
+    })?;
+    let UntrustedPinnedSpecManifest {
+        schema,
+        abi_id,
+        contract_id,
+        symbols,
+    } = parsed;
+
+    if schema != NPKG_PINNED_SPEC_MANIFEST_SCHEMA {
+        return Err(EmbedError::new(
+            "E_EMBED_PINNED_SPEC_INVALID",
+            format!(
+                "unexpected pinned spec manifest schema `{schema}` (expected `{NPKG_PINNED_SPEC_MANIFEST_SCHEMA}`)"
+            ),
+        ));
+    }
+    if let Some(ref abi_hex) = abi_id {
+        let _ = decode_hex_32(abi_hex, "pinned_spec_manifest.abi_id")?;
+    }
+    if let Some(ref contract_hex) = contract_id {
+        let _ = decode_hex_32(contract_hex, "pinned_spec_manifest.contract_id")?;
+    }
+    if symbols.is_empty() {
+        return Err(EmbedError::new(
+            "E_EMBED_PINNED_SPEC_EMPTY",
+            "pinned spec manifest `symbols` map must be non-empty",
+        ));
+    }
+    let max_syms = usize::try_from(NPKG_MAX_SYMBOLS).unwrap_or(4096);
+    if symbols.len() > max_syms {
+        return Err(EmbedError::new(
+            "E_EMBED_PINNED_SPEC_INVALID",
+            format!("pinned spec manifest exceeds {NPKG_MAX_SYMBOLS} symbols"),
+        ));
+    }
+
+    let mut expected_symbols = BTreeMap::new();
+    for (name, digest_hex) in symbols {
+        if expected_symbols.len() >= max_syms {
+            return Err(EmbedError::new(
+                "E_EMBED_PINNED_SPEC_INVALID",
+                format!("pinned spec manifest exceeds {NPKG_MAX_SYMBOLS} symbols"),
+            ));
+        }
+        if name.is_empty() || name.trim() != name || name.len() >= NPKG_SYM_NAME_MAX {
+            return Err(EmbedError::new(
+                "E_EMBED_PINNED_SPEC_INVALID",
+                format!("invalid symbol name `{name}` in pinned spec manifest"),
+            ));
+        }
+        let digest = decode_hex_32(&digest_hex, "pinned_spec_manifest.symbols")?;
+        expected_symbols.insert(name, digest);
+    }
+
+    Ok(EmbedAuthPolicy::KeylessPinnedSpec {
+        expected_spec_id,
+        expected_symbols,
+    })
+}
+
+/// Sealed verified symbol binding inside a [`VerifiedNpkgIsaSlice`].
+/// Strictly PRIVATE fields; `Serialize` ONLY (ZERO `Deserialize`, ZERO `Default`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct VerifiedNpkgSymbolBinding {
+    name: String,
+    exec_offset: u32,
+    size_bytes: u32,
+    stack_bound_bytes: u32,
+    isa: String,
+    text_blake3: String,
+}
+
+impl VerifiedNpkgSymbolBinding {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub const fn exec_offset(&self) -> u32 {
+        self.exec_offset
+    }
+
+    pub const fn size_bytes(&self) -> u32 {
+        self.size_bytes
+    }
+
+    pub const fn stack_bound_bytes(&self) -> u32 {
+        self.stack_bound_bytes
+    }
+
+    pub fn isa(&self) -> &str {
+        &self.isa
+    }
+
+    pub fn text_blake3(&self) -> &str {
+        &self.text_blake3
+    }
+}
+
+/// Sealed verified ISA slice inside a [`VerifiedNpkgBinding`].
+/// Strictly PRIVATE fields; `Serialize` ONLY (ZERO `Deserialize`, ZERO `Default`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct VerifiedNpkgIsaSlice {
+    isa_profile: IsaProfile,
+    target_arch: TargetArch,
+    spec_id: String,
+    contract_id: String,
+    abi_id: String,
+    artifact_blake3: String,
+    exec_blake3: String,
+    exec_offset: u64,
+    size_bytes: u64,
+    stack_bound_bytes: u32,
+    verification_tier: String,
+    symbols: Vec<VerifiedNpkgSymbolBinding>,
+}
+
+impl VerifiedNpkgIsaSlice {
+    pub const fn isa_profile(&self) -> IsaProfile {
+        self.isa_profile
+    }
+
+    pub const fn target_arch(&self) -> TargetArch {
+        self.target_arch
+    }
+
+    pub fn spec_id(&self) -> &str {
+        &self.spec_id
+    }
+
+    pub fn contract_id(&self) -> &str {
+        &self.contract_id
+    }
+
+    pub fn abi_id(&self) -> &str {
+        &self.abi_id
+    }
+
+    pub fn artifact_blake3(&self) -> &str {
+        &self.artifact_blake3
+    }
+
+    pub fn exec_blake3(&self) -> &str {
+        &self.exec_blake3
+    }
+
+    pub const fn exec_offset(&self) -> u64 {
+        self.exec_offset
+    }
+
+    pub const fn size_bytes(&self) -> u64 {
+        self.size_bytes
+    }
+
+    pub const fn stack_bound_bytes(&self) -> u32 {
+        self.stack_bound_bytes
+    }
+
+    pub fn verification_tier(&self) -> &str {
+        &self.verification_tier
+    }
+
+    pub fn symbols(&self) -> &[VerifiedNpkgSymbolBinding] {
+        &self.symbols
+    }
+
+    pub fn lookup_symbol(&self, name: &str) -> Option<&VerifiedNpkgSymbolBinding> {
+        self.symbols.iter().find(|s| s.name == name)
+    }
+}
+
+/// Sealed witness type minted SOLELY by [`load_verified_npkg`] /
+/// [`load_verified_npkg_for_current_host`].
+///
+/// - Strictly PRIVATE fields
+/// - `Serialize` ONLY (**ZERO `Deserialize`**, **ZERO `Default`**)
+/// - Guarantees `unverified_text_bytes == 0`, strict duplicate-key-free JSON parsing,
+///   full container & per-slice BLAKE3 integrity, and authenticated policy verification.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct VerifiedNpkgBinding {
+    is_fat_multi_isa: bool,
+    auth_mode: &'static str,
+    package_name: String,
+    spec_id: String,
+    contract_id: String,
+    abi_id: String,
+    npkg_blake3: String,
+    header_blake3: String,
+    exec_text_blake3: String,
+    artifact_blake3: String,
+    exec_text_off: u64,
+    exec_text_len: u64,
+    unverified_text_bytes: u64,
+    selected_slice_index: usize,
+    available_slices: Vec<VerifiedNpkgIsaSlice>,
+    lms_authenticated_pubkey_hex: Option<String>,
+    lms_leaf_index_q: Option<u32>,
+}
+
+impl VerifiedNpkgBinding {
+    pub const fn is_fat_multi_isa(&self) -> bool {
+        self.is_fat_multi_isa
+    }
+
+    pub const fn auth_mode(&self) -> &'static str {
+        self.auth_mode
+    }
+
+    pub fn package_name(&self) -> &str {
+        &self.package_name
+    }
+
+    pub fn spec_id(&self) -> &str {
+        &self.spec_id
+    }
+
+    pub fn contract_id(&self) -> &str {
+        &self.contract_id
+    }
+
+    pub fn abi_id(&self) -> &str {
+        &self.abi_id
+    }
+
+    pub fn npkg_blake3(&self) -> &str {
+        &self.npkg_blake3
+    }
+
+    pub fn header_blake3(&self) -> &str {
+        &self.header_blake3
+    }
+
+    pub fn exec_text_blake3(&self) -> &str {
+        &self.exec_text_blake3
+    }
+
+    pub fn artifact_blake3(&self) -> &str {
+        &self.artifact_blake3
+    }
+
+    pub const fn exec_text_off(&self) -> u64 {
+        self.exec_text_off
+    }
+
+    pub const fn exec_text_len(&self) -> u64 {
+        self.exec_text_len
+    }
+
+    pub const fn unverified_text_bytes(&self) -> u64 {
+        self.unverified_text_bytes
+    }
+
+    pub fn selected_slice(&self) -> &VerifiedNpkgIsaSlice {
+        &self.available_slices[self.selected_slice_index]
+    }
+
+    pub fn available_slices(&self) -> &[VerifiedNpkgIsaSlice] {
+        &self.available_slices
+    }
+
+    pub fn lookup_symbol(&self, name: &str) -> Option<&VerifiedNpkgSymbolBinding> {
+        self.selected_slice().lookup_symbol(name)
+    }
+
+    pub fn lms_authenticated_pubkey_hex(&self) -> Option<&str> {
+        self.lms_authenticated_pubkey_hex.as_deref()
+    }
+
+    pub const fn lms_leaf_index_q(&self) -> Option<u32> {
+        self.lms_leaf_index_q
+    }
+
+    /// Deterministically selects the highest-priority verified ISA slice compatible with
+    /// `host_caps`, or fails closed with `E_NPKG_NO_COMPATIBLE_ISA`.
+    pub fn select_host_slice(
+        &self,
+        host_caps: HostIsaCaps,
+    ) -> Result<&VerifiedNpkgIsaSlice, EmbedError> {
+        let idx = select_slice_index(&self.available_slices, host_caps)?;
+        Ok(&self.available_slices[idx])
+    }
+}
+
+fn select_slice_index(
+    slices: &[VerifiedNpkgIsaSlice],
+    host_caps: HostIsaCaps,
+) -> Result<usize, EmbedError> {
+    let mut best: Option<(usize, u32)> = None;
+    for (idx, slice) in slices.iter().enumerate() {
+        if host_caps.supports(slice.isa_profile) {
+            let prio = slice.isa_profile.priority_rank();
+            let replace = match best {
+                None => true,
+                Some((_, cur_prio)) => prio > cur_prio,
+            };
+            if replace {
+                best = Some((idx, prio));
+            }
+        }
+    }
+    match best {
+        Some((idx, _)) => Ok(idx),
+        None => {
+            let avail: Vec<&str> = slices.iter().map(|s| s.isa_profile.as_str()).collect();
+            Err(EmbedError::new(
+                "E_NPKG_NO_COMPATIBLE_ISA",
+                format!(
+                    "no verified ISA slice compatible with host arch `{}` (available: [{}])",
+                    host_caps.arch,
+                    avail.join(", ")
+                ),
+            ))
+        }
+    }
+}
+
+struct ParsedHeader {
+    magic: [u8; 8],
+    version: u32,
+    flags: u32,
+    spec_id: [u8; 32],
+    contract_id: [u8; 32],
+    abi_id: [u8; 32],
+    artifact_blake3: [u8; 32],
+    symtab_off: u64,
+    symtab_count: u32,
+    symtab_entry_size: u32,
+    metadata_off: u64,
+    metadata_len: u64,
+    payload_off: u64,
+    payload_len: u64,
+    exec_text_off: u64,
+    exec_text_len: u64,
+    witness_off: u64,
+    witness_len: u64,
+    approval_off: u64,
+    approval_len: u64,
+    total_file_len: u64,
+    reserved_zero: u64,
+    symtab_blake3: [u8; 32],
+    metadata_blake3: [u8; 32],
+    payload_blake3: [u8; 32],
+    exec_text_blake3: [u8; 32],
+    witness_blake3: [u8; 32],
+    approval_blake3: [u8; 32],
+    padding_zero: [u8; 32],
+    header_blake3: [u8; 32],
+}
+
+#[derive(Clone, Debug)]
+struct FlatSym {
+    name: String,
+    offset: u32,
+    size: u32,
+    stack_bound: u32,
+    isa: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireMetadataSymbol {
+    name: String,
+    #[serde(default = "default_none")]
+    vaddr: Option<u64>,
+    #[serde(default = "default_none")]
+    exec_offset: Option<u32>,
+    size_bytes: u32,
+    stack_bound_bytes: u32,
+    isa_required: String,
+    #[serde(default = "default_none")]
+    artifact_blake3: Option<String>,
+    #[serde(default = "default_none")]
+    nssa_source: Option<String>,
+    #[serde(default = "default_none")]
+    lean_proof: Option<String>,
+    #[serde(default = "default_none")]
+    lean_def: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireIsaSlice {
+    isa_profile: IsaProfile,
+    target_arch: TargetArch,
+    spec_id: String,
+    contract_id: String,
+    abi_id: String,
+    artifact_blake3: String,
+    exec_blake3: String,
+    exec_offset: u64,
+    size_bytes: u64,
+    payload_offset: u64,
+    payload_size_bytes: u64,
+    stack_bound_bytes: u32,
+    verification_tier: String,
+    symbols: Vec<WireMetadataSymbol>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireMetadata {
+    schema: String,
+    #[serde(alias = "library_name")]
+    package_name: String,
+    #[serde(default = "default_none")]
+    git_commit: Option<String>,
+    #[serde(default = "default_tier")]
+    verification_tier: String,
+    #[serde(default = "default_isa_str")]
+    isa_required: String,
+    spec_id: String,
+    contract_id: String,
+    abi_id: String,
+    #[serde(default = "default_none")]
+    text_vaddr: Option<u64>,
+    #[serde(default = "default_none")]
+    max_stack_bound_bytes: Option<u32>,
+    #[serde(default = "default_empty_vec")]
+    symbols: Vec<WireMetadataSymbol>,
+    #[serde(default = "default_empty_vec")]
+    isa_slices: Vec<WireIsaSlice>,
+}
+
+fn default_tier() -> String {
+    "T1_NATIVE_BYTES".to_string()
+}
+
+fn default_isa_str() -> String {
+    "x86_64".to_string()
+}
+
+fn read_arr_8(bytes: &[u8], off: usize) -> Result<[u8; 8], EmbedError> {
+    let end = off
+        .checked_add(8)
+        .ok_or_else(|| EmbedError::new("E_EMBED_NPKG_TOO_SHORT", "header offset overflow"))?;
+    let slice = bytes
+        .get(off..end)
+        .ok_or_else(|| EmbedError::new("E_EMBED_NPKG_TOO_SHORT", "truncated .npkg header"))?;
+    let mut out = [0u8; 8];
+    out.copy_from_slice(slice);
+    Ok(out)
+}
+
+fn read_arr_32(bytes: &[u8], off: usize) -> Result<[u8; 32], EmbedError> {
+    let end = off
+        .checked_add(32)
+        .ok_or_else(|| EmbedError::new("E_EMBED_NPKG_TOO_SHORT", "header offset overflow"))?;
+    let slice = bytes
+        .get(off..end)
+        .ok_or_else(|| EmbedError::new("E_EMBED_NPKG_TOO_SHORT", "truncated .npkg header"))?;
+    let mut out = [0u8; 32];
+    out.copy_from_slice(slice);
+    Ok(out)
+}
+
+fn decode_header(bytes: &[u8]) -> Result<ParsedHeader, EmbedError> {
+    if bytes.len() < NPKG_HEADER_SIZE {
+        return Err(EmbedError::new(
+            "E_EMBED_NPKG_TOO_SHORT",
+            format!("input {} B < {NPKG_HEADER_SIZE} B header", bytes.len()),
+        ));
+    }
+    Ok(ParsedHeader {
+        magic: read_arr_8(bytes, 0)?,
+        version: read_u32_le(bytes, 8)?,
+        flags: read_u32_le(bytes, 12)?,
+        spec_id: read_arr_32(bytes, 16)?,
+        contract_id: read_arr_32(bytes, 48)?,
+        abi_id: read_arr_32(bytes, 80)?,
+        artifact_blake3: read_arr_32(bytes, 112)?,
+        symtab_off: read_u64_le(bytes, 144)?,
+        symtab_count: read_u32_le(bytes, 152)?,
+        symtab_entry_size: read_u32_le(bytes, 156)?,
+        metadata_off: read_u64_le(bytes, 160)?,
+        metadata_len: read_u64_le(bytes, 168)?,
+        payload_off: read_u64_le(bytes, 176)?,
+        payload_len: read_u64_le(bytes, 184)?,
+        exec_text_off: read_u64_le(bytes, 192)?,
+        exec_text_len: read_u64_le(bytes, 200)?,
+        witness_off: read_u64_le(bytes, 208)?,
+        witness_len: read_u64_le(bytes, 216)?,
+        approval_off: read_u64_le(bytes, 224)?,
+        approval_len: read_u64_le(bytes, 232)?,
+        total_file_len: read_u64_le(bytes, 240)?,
+        reserved_zero: read_u64_le(bytes, 248)?,
+        symtab_blake3: read_arr_32(bytes, 256)?,
+        metadata_blake3: read_arr_32(bytes, 288)?,
+        payload_blake3: read_arr_32(bytes, 320)?,
+        exec_text_blake3: read_arr_32(bytes, 352)?,
+        witness_blake3: read_arr_32(bytes, 384)?,
+        approval_blake3: read_arr_32(bytes, 416)?,
+        padding_zero: read_arr_32(bytes, 448)?,
+        header_blake3: read_arr_32(bytes, 480)?,
+    })
+}
+
+fn checked_slice<'a>(
+    bytes: &'a [u8],
+    off: u64,
+    len: u64,
+    name: &'static str,
+) -> Result<&'a [u8], EmbedError> {
+    if len == 0 {
+        if off != 0 {
+            return Err(EmbedError::new(
+                "E_EMBED_NPKG_SECTION_OOB",
+                format!("empty section `{name}` has non-zero offset {off}"),
+            ));
+        }
+        return Ok(&[]);
+    }
+    let start = usize::try_from(off).map_err(|_| {
+        EmbedError::new("E_EMBED_NPKG_SECTION_OOB", format!("{name} offset overflow"))
+    })?;
+    let sz = usize::try_from(len).map_err(|_| {
+        EmbedError::new("E_EMBED_NPKG_SECTION_OOB", format!("{name} length overflow"))
+    })?;
+    let end = start.checked_add(sz).ok_or_else(|| {
+        EmbedError::new("E_EMBED_NPKG_SECTION_OOB", format!("{name} span overflow"))
+    })?;
+    bytes.get(start..end).ok_or_else(|| {
+        EmbedError::new("E_EMBED_NPKG_SECTION_OOB", format!("{name} exceeds buffer"))
+    })
+}
+
+fn verify_zero_gaps(buf: &[u8], regions: &mut [(usize, usize, &'static str)]) -> Result<(), EmbedError> {
+    regions.sort_by_key(|&(start, end, _)| (start, end));
+    let mut cursor: usize = 0;
+    let mut prev_name: &'static str = "start";
+    for &(start, end, name) in regions.iter() {
+        if start < cursor {
+            return Err(EmbedError::new(
+                "E_EMBED_NPKG_OVERLAP",
+                format!("regions `{prev_name}` and `{name}` overlap"),
+            ));
+        }
+        for (rel, &b) in buf[cursor..start].iter().enumerate() {
+            if b != 0 {
+                return Err(EmbedError::new(
+                    "E_EMBED_NPKG_PADDING_TAMPER",
+                    format!(
+                        "non-zero padding byte 0x{b:02x} at offset {}",
+                        cursor.saturating_add(rel)
+                    ),
+                ));
+            }
+        }
+        cursor = end;
+        prev_name = name;
+    }
+    for (rel, &b) in buf[cursor..].iter().enumerate() {
+        if b != 0 {
+            return Err(EmbedError::new(
+                "E_EMBED_NPKG_PADDING_TAMPER",
+                format!(
+                    "non-zero trailing padding byte 0x{b:02x} at offset {}",
+                    cursor.saturating_add(rel)
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn decode_nul_padded_str(slice: &[u8], field: &str) -> Result<String, EmbedError> {
+    let first_nul = slice.iter().position(|&b| b == 0).ok_or_else(|| {
+        EmbedError::new(
+            "E_EMBED_NPKG_BAD_SYMBOL",
+            format!("{field} missing NUL terminator"),
+        )
+    })?;
+    if first_nul == 0 {
+        return Err(EmbedError::new(
+            "E_EMBED_NPKG_BAD_SYMBOL",
+            format!("{field} is empty"),
+        ));
+    }
+    if slice[first_nul..].iter().any(|&b| b != 0) {
+        return Err(EmbedError::new(
+            "E_EMBED_NPKG_BAD_SYMBOL",
+            format!("{field} has non-zero bytes after NUL"),
+        ));
+    }
+    std::str::from_utf8(&slice[0..first_nul])
+        .map(ToOwned::to_owned)
+        .map_err(|e| {
+            EmbedError::new(
+                "E_EMBED_NPKG_BAD_SYMBOL",
+                format!("{field} invalid UTF-8: {e}"),
+            )
+        })
+}
+
+fn decode_flat_symtab(
+    bytes: &[u8],
+    count: u32,
+    exec_text_len: u64,
+    is_fat: bool,
+) -> Result<Vec<FlatSym>, EmbedError> {
+    let count_usize = usize::try_from(count).map_err(|_| {
+        EmbedError::new("E_EMBED_NPKG_BAD_SYMTAB", "symtab_count overflows usize")
+    })?;
+    let expected_len = count_usize
+        .checked_mul(NPKG_SYMTAB_ENTRY_SIZE)
+        .ok_or_else(|| EmbedError::new("E_EMBED_NPKG_BAD_SYMTAB", "symtab size overflow"))?;
+    if bytes.len() != expected_len {
+        return Err(EmbedError::new(
+            "E_EMBED_NPKG_BAD_SYMTAB",
+            "symtab length mismatch",
+        ));
+    }
+    let mut out = Vec::with_capacity(count_usize);
+    let mut seen_v1: BTreeSet<String> = BTreeSet::new();
+    let mut seen_fat: BTreeSet<(String, String)> = BTreeSet::new();
+
+    for idx in 0..count_usize {
+        let base = idx.saturating_mul(NPKG_SYMTAB_ENTRY_SIZE);
+        let entry = &bytes[base..base.saturating_add(NPKG_SYMTAB_ENTRY_SIZE)];
+        let name = decode_nul_padded_str(&entry[0..64], "sym.name")?;
+        let offset = u32::from_le_bytes([entry[64], entry[65], entry[66], entry[67]]);
+        let size = u32::from_le_bytes([entry[68], entry[69], entry[70], entry[71]]);
+        let stack_bound = u32::from_le_bytes([entry[72], entry[73], entry[74], entry[75]]);
+        let reserved = u32::from_le_bytes([entry[76], entry[77], entry[78], entry[79]]);
+        if reserved != 0 {
+            return Err(EmbedError::new(
+                "E_EMBED_NPKG_BAD_SYMBOL",
+                format!("symtab[{idx}] reserved field non-zero"),
+            ));
+        }
+        if size == 0 {
+            return Err(EmbedError::new(
+                "E_EMBED_NPKG_BAD_SYMBOL",
+                format!("symtab[{idx}] `{name}` has zero size"),
+            ));
+        }
+        let end = u64::from(offset)
+            .checked_add(u64::from(size))
+            .ok_or_else(|| EmbedError::new("E_EMBED_NPKG_SYMBOL_FORGED", "symbol span overflow"))?;
+        if end > exec_text_len {
+            return Err(EmbedError::new(
+                "E_EMBED_NPKG_SYMBOL_FORGED",
+                format!("symbol `{name}` span [{offset}..{end}) exceeds exec_text ({exec_text_len})"),
+            ));
+        }
+        let isa = decode_nul_padded_str(&entry[80..128], "sym.isa")?;
+        if is_fat {
+            if IsaProfile::parse_strict(&isa).is_none() {
+                return Err(EmbedError::new(
+                    "E_EMBED_NPKG_UNKNOWN_ISA",
+                    format!("fat symtab[{idx}] has unsupported ISA `{isa}`"),
+                ));
+            }
+            if !seen_fat.insert((name.clone(), isa.clone())) {
+                return Err(EmbedError::new(
+                    "E_EMBED_NPKG_DUPLICATE_SYMBOL",
+                    format!("duplicate fat symbol `{name}@{isa}`"),
+                ));
+            }
+        } else if !seen_v1.insert(name.clone()) {
+            return Err(EmbedError::new(
+                "E_EMBED_NPKG_DUPLICATE_SYMBOL",
+                format!("duplicate symbol `{name}`"),
+            ));
+        }
+        out.push(FlatSym {
+            name,
+            offset,
+            size,
+            stack_bound,
+            isa,
+        });
+    }
+    Ok(out)
+}
+
+fn is_valid_alignment_padding(arch: TargetArch, gap: &[u8]) -> bool {
+    if gap.is_empty() {
+        return true;
+    }
+    if gap.len() > MAX_EXEC_GAP_PADDING_BYTES {
+        return false;
+    }
+    match arch {
+        TargetArch::X86_64 => gap.iter().all(|&b| b == 0xCC || b == 0x90),
+        TargetArch::Aarch64 => {
+            gap.len() % 4 == 0 && gap.chunks_exact(4).all(|c| c == ARM64_NOP_BYTES)
+        }
+        TargetArch::Wasm32 => true,
+    }
+}
+
+/// Audits a native ELF64 artifact against its expected `TargetArch`, `exec_slice`, and
+/// declared symbol spans, strictly enforcing W^X and `unverified_text_bytes == 0`.
+fn audit_native_elf64_slice_zero_unverified(
+    arch: TargetArch,
+    elf_bytes: &[u8],
+    exec_slice: &[u8],
+    slice_exec_base: u64,
+    slice_syms: &[FlatSym],
+) -> Result<(), EmbedError> {
+    if elf_bytes.len() < 64 || elf_bytes[0..4] != ELF_MAGIC_BYTES {
+        return Err(EmbedError::new(
+            "E_EMBED_ELF_MAGIC",
+            "slice payload is not a valid ELF64 binary",
+        ));
+    }
+    if elf_bytes[4] != 2 || elf_bytes[5] != 1 {
+        return Err(EmbedError::new(
+            "E_EMBED_ELF_CLASS",
+            "expected ELF64 little-endian binary",
+        ));
+    }
+    let e_type = read_u16_le(elf_bytes, 16)?;
+    if e_type != ELF_ET_EXEC && e_type != ELF_ET_DYN {
+        return Err(EmbedError::new(
+            "E_EMBED_ELF_TYPE",
+            format!("unsupported ELF e_type={e_type}"),
+        ));
+    }
+    let expected_machine = arch.expected_elf_machine().ok_or_else(|| {
+        EmbedError::new("E_EMBED_ELF_ARCH", "non-ELF arch passed to ELF auditor")
+    })?;
+    let e_machine = read_u16_le(elf_bytes, 18)?;
+    if e_machine != expected_machine {
+        return Err(EmbedError::new(
+            "E_EMBED_ELF_ARCH",
+            format!("ELF e_machine {e_machine} != expected {expected_machine} for {arch}"),
+        ));
+    }
+
+    let e_phoff = usize::try_from(read_u64_le(elf_bytes, 32)?)
+        .map_err(|_| EmbedError::new("E_EMBED_ELF_PHDR", "e_phoff overflows usize"))?;
+    let e_phentsize = usize::from(read_u16_le(elf_bytes, 54)?);
+    let e_phnum = usize::from(read_u16_le(elf_bytes, 56)?);
+    if e_phentsize != 56 || e_phnum == 0 || e_phnum > MAX_ELF_PHDRS {
+        return Err(EmbedError::new(
+            "E_EMBED_ELF_PHDR",
+            "invalid ELF64 program header table",
+        ));
+    }
+
+    let mut exec_seg: Option<(u64, usize, usize)> = None;
+    let mut exec_count: usize = 0;
+    let mut has_dynamic = false;
+
+    for i in 0..e_phnum {
+        let ph = e_phoff
+            .checked_add(i.saturating_mul(e_phentsize))
+            .ok_or_else(|| EmbedError::new("E_EMBED_ELF_PHDR", "PHDR offset overflow"))?;
+        let p_type = read_u32_le(elf_bytes, ph)?;
+        let p_flags = read_u32_le(elf_bytes, ph.saturating_add(4))?;
+        let p_offset = read_u64_le(elf_bytes, ph.saturating_add(8))?;
+        let p_vaddr = read_u64_le(elf_bytes, ph.saturating_add(16))?;
+        let p_filesz = read_u64_le(elf_bytes, ph.saturating_add(32))?;
+        let p_memsz = read_u64_le(elf_bytes, ph.saturating_add(40))?;
+
+        if p_type == ELF_PT_LOAD {
+            if (p_flags & ELF_PF_W) != 0 && (p_flags & ELF_PF_X) != 0 {
+                return Err(EmbedError::new(
+                    "E_EMBED_WX_VIOLATION",
+                    "ELF64 PT_LOAD violates W^X (PF_W | PF_X set)",
+                ));
+            }
+            if (p_flags & ELF_PF_X) != 0 {
+                exec_count = exec_count.saturating_add(1);
+                if p_memsz != p_filesz {
+                    return Err(EmbedError::new(
+                        "E_EMBED_NPKG_UNVERIFIED_EXEC_BYTES",
+                        "PF_X PT_LOAD has non-file-backed bytes (p_memsz != p_filesz)",
+                    ));
+                }
+                let off = usize::try_from(p_offset).map_err(|_| {
+                    EmbedError::new("E_EMBED_NPKG_UNVERIFIED_EXEC_BYTES", "p_offset overflow")
+                })?;
+                let sz = usize::try_from(p_filesz).map_err(|_| {
+                    EmbedError::new("E_EMBED_NPKG_UNVERIFIED_EXEC_BYTES", "p_filesz overflow")
+                })?;
+                exec_seg = Some((p_vaddr, off, sz));
+            }
+        } else if p_type == ELF_PT_DYNAMIC {
+            has_dynamic = true;
+            let dyn_off = usize::try_from(p_offset)
+                .map_err(|_| EmbedError::new("E_EMBED_ELF_DYNAMIC", "PT_DYNAMIC off overflow"))?;
+            let dyn_sz = usize::try_from(p_filesz)
+                .map_err(|_| EmbedError::new("E_EMBED_ELF_DYNAMIC", "PT_DYNAMIC sz overflow"))?;
+            let dyn_end = dyn_off
+                .checked_add(dyn_sz)
+                .filter(|&e| e <= elf_bytes.len())
+                .ok_or_else(|| EmbedError::new("E_EMBED_ELF_DYNAMIC", "PT_DYNAMIC OOB"))?;
+            let mut pos = dyn_off;
+            while pos.saturating_add(16) <= dyn_end {
+                let d_tag = read_i64_le(elf_bytes, pos)?;
+                pos = pos.saturating_add(16);
+                if d_tag == ELF_DT_NULL {
+                    break;
+                }
+                match d_tag {
+                    ELF_DT_NEEDED
+                    | ELF_DT_INIT
+                    | ELF_DT_INIT_ARRAY
+                    | ELF_DT_FINI
+                    | ELF_DT_FINI_ARRAY
+                    | ELF_DT_TEXTREL
+                    | ELF_DT_RELA
+                    | ELF_DT_REL => {
+                        return Err(EmbedError::new(
+                            "E_EMBED_DYNAMIC_FORBIDDEN_TAG",
+                            "forbidden PT_DYNAMIC tag in .npkg ELF payload",
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    if exec_count != 1 {
+        return Err(EmbedError::new(
+            "E_EMBED_NPKG_UNVERIFIED_EXEC_BYTES",
+            format!("expected exactly 1 PF_X PT_LOAD segment, found {exec_count}"),
+        ));
+    }
+    let (text_vaddr, off, sz) = exec_seg.ok_or_else(|| {
+        EmbedError::new("E_EMBED_NPKG_UNVERIFIED_EXEC_BYTES", "missing PF_X segment")
+    })?;
+    let end = off
+        .checked_add(sz)
+        .filter(|&e| e <= elf_bytes.len())
+        .ok_or_else(|| {
+            EmbedError::new("E_EMBED_NPKG_UNVERIFIED_EXEC_BYTES", "PF_X file slice OOB")
+        })?;
+    if &elf_bytes[off..end] != exec_slice {
+        return Err(EmbedError::new(
+            "E_EMBED_NPKG_UNVERIFIED_EXEC_BYTES",
+            "ELF PF_X bytes disagree with .npkg exec_text slice",
+        ));
+    }
+
+    // If dynamic x86_64 ET_DYN with PT_DYNAMIC, verify LoaderImage + loader-view .dynsym!
+    if e_type == ELF_ET_DYN && has_dynamic && matches!(arch, TargetArch::X86_64) {
+        let _ = LoaderImage::<DynamicCarrier>::from_bytes(elf_bytes.to_vec(), 0).map_err(|e| {
+            EmbedError::new(
+                "E_EMBED_LOADER_IMAGE",
+                format!("LoaderImage<DynamicCarrier> rejected .npkg ELF: {e}"),
+            )
+        })?;
+        for sym in slice_syms {
+            let extracted = extract_elf_dynamic_symbol_text_loader_view_only(
+                elf_bytes,
+                &sym.name,
+                MAX_DYNSYM_TEXT_BYTES,
+            )
+            .map_err(|e| {
+                EmbedError::new(
+                    "E_EMBED_NPKG_SYMBOL_FORGED",
+                    format!("ELF .dynsym lookup failed for `{}`: {e}", sym.name),
+                )
+            })?;
+            let rel_off = u64::from(sym.offset).checked_sub(slice_exec_base).ok_or_else(|| {
+                EmbedError::new("E_EMBED_NPKG_SYMBOL_FORGED", "symbol offset < slice base")
+            })?;
+            let expected_va = text_vaddr.checked_add(rel_off).ok_or_else(|| {
+                EmbedError::new("E_EMBED_NPKG_SYMBOL_FORGED", "symbol vaddr overflow")
+            })?;
+            let sym_size_usize = usize::try_from(sym.size).map_err(|_| {
+                EmbedError::new("E_EMBED_NPKG_SYMBOL_FORGED", "symbol size overflows usize")
+            })?;
+            if extracted.vaddr != expected_va || extracted.bytes.len() != sym_size_usize {
+                return Err(EmbedError::new(
+                    "E_EMBED_NPKG_SYMBOL_FORGED",
+                    format!("symbol `{}` offset/size disagrees with ELF .dynsym", sym.name),
+                ));
+            }
+        }
+    }
+
+    // Enforce unverified_text_bytes == 0 across the entire slice exec_text:
+    // union of non-overlapping symbol spans must cover exec_slice with ONLY bounded
+    // alignment padding in any gap or tail.
+    if slice_syms.is_empty() {
+        return Err(EmbedError::new(
+            "E_EMBED_NPKG_UNVERIFIED_EXEC_BYTES",
+            "native slice contains executable bytes with zero verified symbols",
+        ));
+    }
+    let mut spans: Vec<(usize, usize)> = Vec::with_capacity(slice_syms.len());
+    for sym in slice_syms {
+        let rel_u64 = u64::from(sym.offset).checked_sub(slice_exec_base).ok_or_else(|| {
+            EmbedError::new("E_EMBED_NPKG_SYMBOL_FORGED", "symbol offset < slice exec base")
+        })?;
+        let rel = usize::try_from(rel_u64)
+            .map_err(|_| EmbedError::new("E_EMBED_NPKG_SYMBOL_FORGED", "symbol offset overflow"))?;
+        let len = usize::try_from(sym.size)
+            .map_err(|_| EmbedError::new("E_EMBED_NPKG_SYMBOL_FORGED", "symbol size overflow"))?;
+        let sp_end = rel
+            .checked_add(len)
+            .filter(|&e| e <= exec_slice.len())
+            .ok_or_else(|| {
+                EmbedError::new(
+                    "E_EMBED_NPKG_SYMBOL_FORGED",
+                    format!("symbol `{}` span exceeds slice exec_text", sym.name),
+                )
+            })?;
+        spans.push((rel, sp_end));
+    }
+    spans.sort_by_key(|&(s, e)| (s, e));
+    let mut cursor: usize = 0;
+    for &(start, sp_end) in &spans {
+        if start < cursor {
+            return Err(EmbedError::new(
+                "E_EMBED_NPKG_SYMBOL_FORGED",
+                "overlapping symbol spans inside exec_text",
+            ));
+        }
+        if !is_valid_alignment_padding(arch, &exec_slice[cursor..start]) {
+            return Err(EmbedError::new(
+                "E_EMBED_NPKG_UNVERIFIED_EXEC_BYTES",
+                format!(
+                    "unverified executable bytes in gap [{cursor}..{start}) (must be <= {MAX_EXEC_GAP_PADDING_BYTES} B alignment padding)"
+                ),
+            ));
+        }
+        cursor = sp_end;
+    }
+    if !is_valid_alignment_padding(arch, &exec_slice[cursor..]) {
+        return Err(EmbedError::new(
+            "E_EMBED_NPKG_UNVERIFIED_EXEC_BYTES",
+            format!(
+                "unverified trailing executable bytes [{cursor}..{}) (must be <= {MAX_EXEC_GAP_PADDING_BYTES} B alignment padding)",
+                exec_slice.len()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn build_verified_symbol_bindings(
+    exec_text: &[u8],
+    syms: &[FlatSym],
+) -> Result<Vec<VerifiedNpkgSymbolBinding>, EmbedError> {
+    let mut out = Vec::with_capacity(syms.len());
+    for s in syms {
+        let off = usize::try_from(s.offset)
+            .map_err(|_| EmbedError::new("E_EMBED_NPKG_SYMBOL_FORGED", "offset overflow"))?;
+        let sz = usize::try_from(s.size)
+            .map_err(|_| EmbedError::new("E_EMBED_NPKG_SYMBOL_FORGED", "size overflow"))?;
+        let end = off
+            .checked_add(sz)
+            .ok_or_else(|| EmbedError::new("E_EMBED_NPKG_SYMBOL_FORGED", "span overflow"))?;
+        let body = exec_text.get(off..end).ok_or_else(|| {
+            EmbedError::new("E_EMBED_NPKG_SYMBOL_FORGED", "symbol span out of bounds")
+        })?;
+        let text_blake3 = blake3::hash(body).to_hex().to_string();
+        out.push(VerifiedNpkgSymbolBinding {
+            name: s.name.clone(),
+            exec_offset: s.offset,
+            size_bytes: s.size,
+            stack_bound_bytes: s.stack_bound,
+            isa: s.isa.clone(),
+            text_blake3,
+        });
+    }
+    Ok(out)
+}
+
+fn verify_fat_slices_embed(
+    header: &ParsedHeader,
+    metadata: &WireMetadata,
+    symbols: &[FlatSym],
+    exec_text: &[u8],
+    payload: &[u8],
+) -> Result<Vec<VerifiedNpkgIsaSlice>, EmbedError> {
+    if metadata.schema != NPKG_FAT_METADATA_SCHEMA {
+        return Err(EmbedError::new(
+            "E_EMBED_NPKG_METADATA_SCHEMA",
+            format!(
+                "fat .npkg metadata schema `{}` != `{NPKG_FAT_METADATA_SCHEMA}`",
+                metadata.schema
+            ),
+        ));
+    }
+    if metadata.isa_slices.is_empty() || metadata.isa_slices.len() > NPKG_MAX_ISA_SLICES {
+        return Err(EmbedError::new(
+            "E_EMBED_NPKG_INVALID_FAT",
+            format!(
+                "fat .npkg must declare 1..={NPKG_MAX_ISA_SLICES} isa_slices, found {}",
+                metadata.isa_slices.len()
+            ),
+        ));
+    }
+    if payload.len() < NFAT_PAYLOAD_HEADER_SIZE || payload[0..8] != NFAT_PAYLOAD_MAGIC {
+        return Err(EmbedError::new(
+            "E_EMBED_NPKG_INVALID_FAT",
+            "fat payload missing NFAT\\x01\\x00\\x00\\x00 magic",
+        ));
+    }
+    let dir_count = read_u32_le(payload, 8)?;
+    let dir_rsv = read_u32_le(payload, 12)?;
+    if dir_rsv != 0 || usize::try_from(dir_count).ok() != Some(metadata.isa_slices.len()) {
+        return Err(EmbedError::new(
+            "E_EMBED_NPKG_INVALID_FAT",
+            "fat payload header count or reserved bytes invalid",
+        ));
+    }
+    let dir_end = NFAT_PAYLOAD_HEADER_SIZE
+        .checked_add(
+            metadata
+                .isa_slices
+                .len()
+                .checked_mul(NFAT_SLICE_RECORD_SIZE)
+                .ok_or_else(|| {
+                    EmbedError::new("E_EMBED_NPKG_INVALID_FAT", "fat dir size overflow")
+                })?,
+        )
+        .ok_or_else(|| EmbedError::new("E_EMBED_NPKG_INVALID_FAT", "fat dir end overflow"))?;
+    if dir_end > payload.len() {
+        return Err(EmbedError::new(
+            "E_EMBED_NPKG_INVALID_FAT",
+            "fat payload truncated inside directory",
+        ));
+    }
+
+    let mut seen_profiles: BTreeSet<IsaProfile> = BTreeSet::new();
+    let mut exec_regions: Vec<(usize, usize, &'static str)> =
+        Vec::with_capacity(metadata.isa_slices.len());
+    let mut pay_regions: Vec<(usize, usize, &'static str)> =
+        Vec::with_capacity(metadata.isa_slices.len().saturating_add(1));
+    pay_regions.push((0, dir_end, "fat_dir"));
+
+    let max_syms = usize::try_from(NPKG_MAX_SYMBOLS).map_err(|_| {
+        EmbedError::new("E_EMBED_NPKG_BAD_SYMTAB", "NPKG_MAX_SYMBOLS overflows usize")
+    })?;
+    let mut symtab_map: BTreeMap<(String, String), &FlatSym> = BTreeMap::new();
+    for s in symbols {
+        if symtab_map.len() >= max_syms {
+            return Err(EmbedError::new(
+                "E_EMBED_NPKG_BAD_SYMTAB",
+                "symtab exceeds maximum symbol cap",
+            ));
+        }
+        symtab_map.insert((s.name.clone(), s.isa.clone()), s);
+    }
+    let mut matched_syms: usize = 0;
+    let mut out_slices: Vec<VerifiedNpkgIsaSlice> = Vec::with_capacity(metadata.isa_slices.len());
+
+    for (idx, slice) in metadata.isa_slices.iter().enumerate() {
+        let WireIsaSlice {
+            isa_profile,
+            target_arch,
+            spec_id: slice_spec_hex,
+            contract_id: slice_contract_hex,
+            abi_id: slice_abi_hex,
+            artifact_blake3: slice_art_hex,
+            exec_blake3: slice_exec_hex,
+            exec_offset,
+            size_bytes,
+            payload_offset,
+            payload_size_bytes,
+            stack_bound_bytes,
+            verification_tier,
+            symbols: slice_meta_syms,
+        } = slice;
+
+        if !seen_profiles.insert(*isa_profile) {
+            return Err(EmbedError::new(
+                "E_EMBED_NPKG_DUPLICATE_ISA_PROFILE",
+                format!("duplicate ISA profile `{isa_profile}` in fat .npkg"),
+            ));
+        }
+        if *target_arch != isa_profile.target_arch() {
+            return Err(EmbedError::new(
+                "E_EMBED_NPKG_SLICE_ARCH_MISMATCH",
+                format!("slice `{isa_profile}` target_arch `{target_arch}` mismatch"),
+            ));
+        }
+        let slice_spec_arr = decode_hex_32(slice_spec_hex, "slice.spec_id")?;
+        if slice_spec_arr != header.spec_id {
+            return Err(EmbedError::new(
+                "E_EMBED_NPKG_SPEC_ID_MISMATCH",
+                format!("slice `{isa_profile}` spec_id disagrees with canonical bundle spec_id"),
+            ));
+        }
+        let slice_contract_arr = decode_hex_32(slice_contract_hex, "slice.contract_id")?;
+        if slice_contract_arr != header.contract_id {
+            return Err(EmbedError::new(
+                "E_EMBED_NPKG_CONTRACT_MISMATCH",
+                format!("slice `{isa_profile}` contract_id disagrees with canonical bundle contract_id"),
+            ));
+        }
+        let slice_abi_arr = decode_hex_32(slice_abi_hex, "slice.abi_id")?;
+        let expected_art_arr = decode_hex_32(slice_art_hex, "slice.artifact_blake3")?;
+        let expected_exec_arr = decode_hex_32(slice_exec_hex, "slice.exec_blake3")?;
+
+        let rec_off = NFAT_PAYLOAD_HEADER_SIZE
+            .checked_add(idx.saturating_mul(NFAT_SLICE_RECORD_SIZE))
+            .ok_or_else(|| EmbedError::new("E_EMBED_NPKG_INVALID_FAT", "record offset overflow"))?;
+        let rec_isa_id = read_u32_le(payload, rec_off)?;
+        let rec_rsv0 = read_u32_le(payload, rec_off.saturating_add(4))?;
+        let rec_pay_off = read_u64_le(payload, rec_off.saturating_add(8))?;
+        let rec_pay_len = read_u64_le(payload, rec_off.saturating_add(16))?;
+        let rec_rsv1 = read_u64_le(payload, rec_off.saturating_add(24))?;
+        let rec_b3 = read_arr_32(payload, rec_off.saturating_add(32))?;
+        if rec_rsv0 != 0
+            || rec_rsv1 != 0
+            || IsaProfile::from_wire_id(rec_isa_id) != Some(*isa_profile)
+            || rec_pay_off != *payload_offset
+            || rec_pay_len != *payload_size_bytes
+            || rec_b3 != expected_art_arr
+        {
+            return Err(EmbedError::new(
+                "E_EMBED_NPKG_INVALID_FAT",
+                format!("fat directory record[{idx}] disagrees with metadata for `{isa_profile}`"),
+            ));
+        }
+
+        if *size_bytes == 0 || *exec_offset % NPKG_PAGE_SIZE != 0 {
+            return Err(EmbedError::new(
+                "E_EMBED_NPKG_UNALIGNED",
+                format!("fat slice `{isa_profile}` exec_offset 0x{exec_offset:x} unaligned or empty"),
+            ));
+        }
+        let slice_exec_bytes =
+            checked_slice(exec_text, *exec_offset, *size_bytes, "fat_exec_slice")?;
+        if *blake3::hash(slice_exec_bytes).as_bytes() != expected_exec_arr {
+            return Err(EmbedError::new(
+                "E_EMBED_NPKG_SLICE_HASH_MISMATCH",
+                format!("fat slice `{isa_profile}` exec_text BLAKE3 mismatch"),
+            ));
+        }
+
+        let slice_pay_bytes =
+            checked_slice(payload, *payload_offset, *payload_size_bytes, "fat_payload_slice")?;
+        if *blake3::hash(slice_pay_bytes).as_bytes() != expected_art_arr {
+            return Err(EmbedError::new(
+                "E_EMBED_NPKG_SLICE_HASH_MISMATCH",
+                format!("fat slice `{isa_profile}` artifact BLAKE3 mismatch"),
+            ));
+        }
+
+        let slice_exec_end = exec_offset
+            .checked_add(*size_bytes)
+            .ok_or_else(|| EmbedError::new("E_EMBED_NPKG_SECTION_OOB", "slice exec end overflow"))?;
+        let mut slice_flat_syms: Vec<FlatSym> = Vec::with_capacity(slice_meta_syms.len());
+        for ms in slice_meta_syms {
+            let WireMetadataSymbol {
+                name,
+                vaddr,
+                exec_offset: meta_off,
+                size_bytes: meta_sz,
+                stack_bound_bytes: meta_stack,
+                isa_required,
+                artifact_blake3,
+                nssa_source,
+                lean_proof,
+                lean_def,
+            } = ms;
+            let _ = (vaddr, artifact_blake3, nssa_source, lean_proof, lean_def);
+            if isa_required != isa_profile.as_str() {
+                return Err(EmbedError::new(
+                    "E_EMBED_NPKG_SLICE_ARCH_MISMATCH",
+                    format!("symbol `{name}` isa `{isa_required}` != slice `{isa_profile}`"),
+                ));
+            }
+            let Some(flat) = symtab_map.get(&(name.clone(), isa_profile.as_str().to_string())) else {
+                return Err(EmbedError::new(
+                    "E_EMBED_NPKG_SYMBOL_FORGED",
+                    format!("symbol `{name}@{isa_profile}` missing from flat symtab"),
+                ));
+            };
+            let sym_start = u64::from(flat.offset);
+            let sym_end = sym_start
+                .checked_add(u64::from(flat.size))
+                .ok_or_else(|| EmbedError::new("E_EMBED_NPKG_SYMBOL_FORGED", "span overflow"))?;
+            if sym_start < *exec_offset
+                || sym_end > slice_exec_end
+                || flat.size != *meta_sz
+                || flat.stack_bound != *meta_stack
+                || flat.stack_bound > *stack_bound_bytes
+                || *meta_off != Some(flat.offset)
+            {
+                return Err(EmbedError::new(
+                    "E_EMBED_NPKG_SYMBOL_FORGED",
+                    format!("symbol `{name}@{isa_profile}` forged offset/size/stack metadata"),
+                ));
+            }
+            matched_syms = matched_syms.saturating_add(1);
+            slice_flat_syms.push((*flat).clone());
+        }
+
+        // Enforce architecture-specific artifact parity & zero unverified executable bytes.
+        match *target_arch {
+            TargetArch::X86_64 | TargetArch::Aarch64 => {
+                audit_native_elf64_slice_zero_unverified(
+                    *target_arch,
+                    slice_pay_bytes,
+                    slice_exec_bytes,
+                    *exec_offset,
+                    &slice_flat_syms,
+                )?;
+            }
+            TargetArch::Wasm32 => {
+                if slice_pay_bytes.len() < WASM_BINARY_MAGIC.len()
+                    || slice_pay_bytes[0..8] != WASM_BINARY_MAGIC
+                    || slice_pay_bytes != slice_exec_bytes
+                {
+                    return Err(EmbedError::new(
+                        "E_EMBED_NPKG_SLICE_ARCH_MISMATCH",
+                        "wasm32 slice invalid magic or payload/exec mismatch",
+                    ));
+                }
+            }
+        }
+
+        let ex_start = usize::try_from(*exec_offset)
+            .map_err(|_| EmbedError::new("E_EMBED_NPKG_SECTION_OOB", "exec_offset overflow"))?;
+        let ex_len = usize::try_from(*size_bytes)
+            .map_err(|_| EmbedError::new("E_EMBED_NPKG_SECTION_OOB", "size_bytes overflow"))?;
+        let ex_end = ex_start
+            .checked_add(ex_len)
+            .ok_or_else(|| EmbedError::new("E_EMBED_NPKG_SECTION_OOB", "exec end overflow"))?;
+        exec_regions.push((ex_start, ex_end, isa_profile.as_str()));
+
+        let p_start = usize::try_from(*payload_offset)
+            .map_err(|_| EmbedError::new("E_EMBED_NPKG_SECTION_OOB", "payload_offset overflow"))?;
+        let p_len = usize::try_from(*payload_size_bytes)
+            .map_err(|_| EmbedError::new("E_EMBED_NPKG_SECTION_OOB", "payload_size overflow"))?;
+        let p_end = p_start
+            .checked_add(p_len)
+            .ok_or_else(|| EmbedError::new("E_EMBED_NPKG_SECTION_OOB", "payload end overflow"))?;
+        pay_regions.push((p_start, p_end, isa_profile.as_str()));
+
+        let verified_syms = build_verified_symbol_bindings(exec_text, &slice_flat_syms)?;
+        out_slices.push(VerifiedNpkgIsaSlice {
+            isa_profile: *isa_profile,
+            target_arch: *target_arch,
+            spec_id: encode_hex(&slice_spec_arr),
+            contract_id: encode_hex(&slice_contract_arr),
+            abi_id: encode_hex(&slice_abi_arr),
+            artifact_blake3: encode_hex(&expected_art_arr),
+            exec_blake3: encode_hex(&expected_exec_arr),
+            exec_offset: *exec_offset,
+            size_bytes: *size_bytes,
+            stack_bound_bytes: *stack_bound_bytes,
+            verification_tier: verification_tier.clone(),
+            symbols: verified_syms,
+        });
+    }
+
+    if matched_syms != symbols.len() {
+        return Err(EmbedError::new(
+            "E_EMBED_NPKG_SYMBOL_FORGED",
+            format!(
+                "flat symtab has {} symbols, but fat isa_slices cover only {matched_syms}",
+                symbols.len()
+            ),
+        ));
+    }
+
+    verify_zero_gaps(exec_text, &mut exec_regions)?;
+    verify_zero_gaps(payload, &mut pay_regions)?;
+    Ok(out_slices)
+}
+
+fn verify_npkg_lms_approval(
+    header: &ParsedHeader,
+    is_fat: bool,
+    payload_slice: &[u8],
+    approval_slice: &[u8],
+    pinned_pubkey: &LmsPublicKey,
+) -> Result<(&'static str, String, u32), EmbedError> {
+    if approval_slice.is_empty() {
+        return Err(EmbedError::new(
+            "E_EMBED_LMS_MISSING_APPROVAL",
+            "PinnedLmsPublicKey requires a non-empty LMS approval section in .npkg",
+        ));
+    }
+    let approval_str = std::str::from_utf8(approval_slice).map_err(|e| {
+        EmbedError::new(
+            "E_EMBED_LMS_INVALID_ENVELOPE",
+            format!("approval section is not valid UTF-8 JSON: {e}"),
+        )
+    })?;
+    // Strict duplicate-key-rejecting JSON parse at ANY nesting level!
+    let strict_val = parse_strict_json_object(approval_str)?;
+    let schema_str = strict_val
+        .get("schema")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| {
+            EmbedError::new(
+                "E_EMBED_LMS_INVALID_ENVELOPE",
+                "approval JSON missing string `schema` field",
+            )
+        })?;
+
+    if schema_str == NPKG_LMS_ENVELOPE_SCHEMA {
+        let env: UntrustedNpkgLmsEnvelope = serde_json::from_value(strict_val).map_err(|e| {
+            EmbedError::new(
+                "E_EMBED_LMS_INVALID_ENVELOPE",
+                format!("invalid `{NPKG_LMS_ENVELOPE_SCHEMA}` envelope: {e}"),
+            )
+        })?;
+        let UntrustedNpkgLmsEnvelope {
+            schema,
+            signature_kind,
+            spec_id,
+            contract_id,
+            abi_id,
+            artifact_blake3,
+            exec_text_blake3,
+            metadata_blake3,
+            symtab_blake3,
+            witness_blake3,
+            is_fat_multi_isa,
+            lms_pubkey_hex,
+            lms_leaf_index_q,
+            lms_signature_hex,
+        } = env;
+
+        if schema != NPKG_LMS_ENVELOPE_SCHEMA {
+            return Err(EmbedError::new(
+                "E_EMBED_LMS_INVALID_ENVELOPE",
+                "unexpected LMS envelope schema",
+            ));
+        }
+        let sig_kind = NpkgLmsSignatureKind::parse_strict(&signature_kind)?;
+        if pinned_pubkey.tree_height() != sig_kind.expected_tree_height() {
+            return Err(EmbedError::new(
+                "E_EMBED_LMS_SIGNATURE_INVALID",
+                format!(
+                    "LMS pubkey tree height {:?} disagrees with envelope signature_kind `{signature_kind}`",
+                    pinned_pubkey.tree_height()
+                ),
+            ));
+        }
+
+        let env_spec = decode_hex_32(&spec_id, "lms_envelope.spec_id")?;
+        let env_contract = decode_hex_32(&contract_id, "lms_envelope.contract_id")?;
+        let env_abi = decode_hex_32(&abi_id, "lms_envelope.abi_id")?;
+        let env_art = decode_hex_32(&artifact_blake3, "lms_envelope.artifact_blake3")?;
+        let env_exec = decode_hex_32(&exec_text_blake3, "lms_envelope.exec_text_blake3")?;
+        let env_meta = decode_hex_32(&metadata_blake3, "lms_envelope.metadata_blake3")?;
+        let env_sym = decode_hex_32(&symtab_blake3, "lms_envelope.symtab_blake3")?;
+        let env_wit = decode_hex_32(&witness_blake3, "lms_envelope.witness_blake3")?;
+
+        if env_spec != header.spec_id
+            || env_contract != header.contract_id
+            || env_abi != header.abi_id
+            || env_art != header.artifact_blake3
+            || env_exec != header.exec_text_blake3
+            || env_meta != header.metadata_blake3
+            || env_sym != header.symtab_blake3
+            || env_wit != header.witness_blake3
+            || is_fat_multi_isa != is_fat
+        {
+            return Err(EmbedError::new(
+                "E_EMBED_LMS_BINDING_MISMATCH",
+                "LMS .npkg envelope fields disagree with recomputed container digests",
+            ));
+        }
+
+        let signing_msg = canonical_npkg_lms_signing_message(&NpkgLmsSigningInputs {
+            spec_id: header.spec_id,
+            contract_id: header.contract_id,
+            abi_id: header.abi_id,
+            artifact_blake3: header.artifact_blake3,
+            exec_text_blake3: header.exec_text_blake3,
+            metadata_blake3: header.metadata_blake3,
+            symtab_blake3: header.symtab_blake3,
+            witness_blake3: header.witness_blake3,
+            is_fat_multi_isa: is_fat,
+        });
+        let sig = LmsSignature::from_hex(&lms_signature_hex).map_err(|e| {
+            EmbedError::new(
+                "E_EMBED_LMS_SIGNATURE_INVALID",
+                format!("malformed SP 800-208 LMS signature: {e}"),
+            )
+        })?;
+        let verified_lms = verify_lms_signature(pinned_pubkey, &sig, &signing_msg).map_err(|e| {
+            EmbedError::new(
+                "E_EMBED_LMS_SIGNATURE_INVALID",
+                format!("SP 800-208 LMS signature verification failed: {e}"),
+            )
+        })?;
+        let canonical_pk = pinned_pubkey.to_hex();
+        if lms_pubkey_hex != canonical_pk {
+            return Err(EmbedError::new(
+                "E_EMBED_LMS_PUBKEY_MISMATCH",
+                "LMS envelope pubkey disagrees with caller-pinned LMS public key",
+            ));
+        }
+        if lms_leaf_index_q != verified_lms.leaf_index_q() {
+            return Err(EmbedError::new(
+                "E_EMBED_LMS_LEAF_MISMATCH",
+                "LMS envelope leaf_index_q disagrees with verified LMS signature leaf",
+            ));
+        }
+        Ok((sig_kind.auth_mode_label(), canonical_pk, verified_lms.leaf_index_q()))
+    } else if schema_str == BOUNDARY_PACKAGE_SCHEMA && !is_fat {
+        let contract_hex = encode_hex(&header.contract_id);
+        let abi_hex = encode_hex(&header.abi_id);
+        let art_hex = encode_hex(&header.artifact_blake3);
+        let pk_hex = pinned_pubkey.to_hex();
+        let bound = load_admitted_boundary_package_pinned(
+            approval_str,
+            payload_slice,
+            &ContractPin {
+                contract_id: &contract_hex,
+                abi_id: Some(&abi_hex),
+                artifact_blake3: Some(&art_hex),
+                lms_pubkey_hex: &pk_hex,
+            },
+        )?;
+        if decode_hex_32(bound.spec_id(), "boundary.spec_id")? != header.spec_id {
+            return Err(EmbedError::new(
+                "E_EMBED_NPKG_SPEC_ID_MISMATCH",
+                "embedded boundary-package/v1 spec_id disagrees with .npkg header",
+            ));
+        }
+        Ok((
+            "pinned_lms_h5",
+            bound.lms_authenticated_pubkey_hex().to_string(),
+            bound.lms_leaf_index_q(),
+        ))
+    } else {
+        Err(EmbedError::new(
+            "E_EMBED_LMS_INVALID_ENVELOPE",
+            format!("unsupported .npkg approval schema `{schema_str}`"),
+        ))
+    }
+}
+
+/// Loads, verifies, authenticates, and dispatches a single-ISA v1 or multi-ISA fat `.npkg`
+/// container against `auth` and explicit `host_caps`.
+///
+/// Exhaustively verifies header/section BLAKE3 integrity, zero-padding gaps, duplicate-key-free
+/// JSON metadata, `unverified_text_bytes == 0`, authentication (`KeylessPinnedSpec` OR
+/// `PinnedLmsPublicKey` SP 800-208 `H5`/`H10`), and compatible host ISA selection before
+/// minting [`VerifiedNpkgBinding`].
+pub fn load_verified_npkg(
+    npkg_bytes: &[u8],
+    auth: &EmbedAuthPolicy,
+    host_caps: HostIsaCaps,
+) -> Result<VerifiedNpkgBinding, EmbedError> {
+    if npkg_bytes.len() < NPKG_HEADER_SIZE {
+        return Err(EmbedError::new(
+            "E_EMBED_NPKG_TOO_SHORT",
+            format!("input {} B < {NPKG_HEADER_SIZE} B header", npkg_bytes.len()),
+        ));
+    }
+    let file_len_u64 = u64::try_from(npkg_bytes.len()).map_err(|_| {
+        EmbedError::new("E_EMBED_NPKG_TOO_LARGE", "file size overflows u64")
+    })?;
+    if file_len_u64 > NPKG_MAX_FILE_BYTES {
+        return Err(EmbedError::new(
+            "E_EMBED_NPKG_TOO_LARGE",
+            format!("file {file_len_u64} B > max {NPKG_MAX_FILE_BYTES} B"),
+        ));
+    }
+
+    let header = decode_header(npkg_bytes)?;
+    let ParsedHeader {
+        magic,
+        version,
+        flags,
+        spec_id,
+        contract_id,
+        abi_id,
+        artifact_blake3,
+        symtab_off,
+        symtab_count,
+        symtab_entry_size,
+        metadata_off,
+        metadata_len,
+        payload_off,
+        payload_len,
+        exec_text_off,
+        exec_text_len,
+        witness_off,
+        witness_len,
+        approval_off,
+        approval_len,
+        total_file_len,
+        reserved_zero,
+        symtab_blake3,
+        metadata_blake3,
+        payload_blake3,
+        exec_text_blake3,
+        witness_blake3,
+        approval_blake3,
+        padding_zero,
+        header_blake3,
+    } = header;
+
+    if magic != NPKG_MAGIC {
+        return Err(EmbedError::new(
+            "E_EMBED_NPKG_BAD_MAGIC",
+            "invalid .npkg magic bytes",
+        ));
+    }
+    if version != NPKG_VERSION {
+        return Err(EmbedError::new(
+            "E_EMBED_NPKG_BAD_VERSION",
+            format!("unsupported .npkg version {version}"),
+        ));
+    }
+    if (flags & !NPKG_KNOWN_FLAGS_MASK) != 0 {
+        return Err(EmbedError::new(
+            "E_EMBED_NPKG_UNKNOWN_FLAGS",
+            format!("unknown .npkg flags 0x{flags:08x}"),
+        ));
+    }
+    if reserved_zero != 0 || padding_zero != [0u8; 32] {
+        return Err(EmbedError::new(
+            "E_EMBED_NPKG_NONZERO_RESERVED",
+            "header reserved/padding bytes must be zero",
+        ));
+    }
+    let has_elf_exec = (flags & NPKG_FLAG_ELF_EXEC) != 0;
+    let has_elf_dyn = (flags & NPKG_FLAG_ELF_DYN) != 0;
+    if has_elf_exec == has_elf_dyn {
+        return Err(EmbedError::new(
+            "E_EMBED_NPKG_FLAG_MISMATCH",
+            "exactly one of ELF_EXEC or ELF_DYN must be set",
+        ));
+    }
+    if total_file_len != file_len_u64 {
+        return Err(EmbedError::new(
+            "E_EMBED_NPKG_LENGTH_MISMATCH",
+            format!("header total_file_len {total_file_len} != actual {file_len_u64}"),
+        ));
+    }
+    if *blake3::hash(&npkg_bytes[0..NPKG_HEADER_HASH_COVERED]).as_bytes() != header_blake3 {
+        return Err(EmbedError::new(
+            "E_EMBED_NPKG_HEADER_HASH_MISMATCH",
+            "header BLAKE3 mismatch",
+        ));
+    }
+    if usize::try_from(symtab_entry_size).ok() != Some(NPKG_SYMTAB_ENTRY_SIZE)
+        || symtab_count > NPKG_MAX_SYMBOLS
+    {
+        return Err(EmbedError::new(
+            "E_EMBED_NPKG_BAD_SYMTAB",
+            "invalid symtab entry size or symbol count",
+        ));
+    }
+    if metadata_len == 0 || metadata_len > NPKG_MAX_METADATA_BYTES {
+        return Err(EmbedError::new(
+            "E_EMBED_NPKG_SECTION_OOB",
+            "invalid metadata length",
+        ));
+    }
+    if payload_len == 0 || payload_off % NPKG_PAGE_SIZE != 0 {
+        return Err(EmbedError::new(
+            "E_EMBED_NPKG_UNALIGNED",
+            "payload empty or not 4096-byte aligned",
+        ));
+    }
+    if ((flags & NPKG_FLAG_HAS_EXEC_TEXT) != 0) != (exec_text_len > 0)
+        || ((flags & NPKG_FLAG_HAS_WITNESS) != 0) != (witness_len > 0)
+        || ((flags & NPKG_FLAG_HAS_APPROVAL) != 0) != (approval_len > 0)
+    {
+        return Err(EmbedError::new(
+            "E_EMBED_NPKG_FLAG_MISMATCH",
+            "header section flags disagree with section lengths",
+        ));
+    }
+    if exec_text_len == 0 || exec_text_off % NPKG_PAGE_SIZE != 0 {
+        return Err(EmbedError::new(
+            "E_EMBED_NPKG_UNALIGNED",
+            "exec_text empty or not 4096-byte aligned",
+        ));
+    }
+
+    let symtab_len = u64::from(symtab_count)
+        .checked_mul(u64::from(symtab_entry_size))
+        .ok_or_else(|| EmbedError::new("E_EMBED_NPKG_BAD_SYMTAB", "symtab_len overflow"))?;
+
+    let symtab_slice = checked_slice(npkg_bytes, symtab_off, symtab_len, "symtab")?;
+    let metadata_slice = checked_slice(npkg_bytes, metadata_off, metadata_len, "metadata")?;
+    let exec_text_slice = checked_slice(npkg_bytes, exec_text_off, exec_text_len, "exec_text")?;
+    let payload_slice = checked_slice(npkg_bytes, payload_off, payload_len, "payload")?;
+    let witness_slice = checked_slice(npkg_bytes, witness_off, witness_len, "witness")?;
+    let approval_slice = checked_slice(npkg_bytes, approval_off, approval_len, "approval")?;
+
+    let mut regions: Vec<(usize, usize, &'static str)> = Vec::with_capacity(7);
+    regions.push((0, NPKG_HEADER_SIZE, "header"));
+    for (off, len, name) in [
+        (symtab_off, symtab_len, "symtab"),
+        (metadata_off, metadata_len, "metadata"),
+        (exec_text_off, exec_text_len, "exec_text"),
+        (payload_off, payload_len, "payload"),
+        (witness_off, witness_len, "witness"),
+        (approval_off, approval_len, "approval"),
+    ] {
+        if len > 0 {
+            let start = usize::try_from(off).map_err(|_| {
+                EmbedError::new("E_EMBED_NPKG_SECTION_OOB", format!("{name} offset overflow"))
+            })?;
+            let sz = usize::try_from(len).map_err(|_| {
+                EmbedError::new("E_EMBED_NPKG_SECTION_OOB", format!("{name} len overflow"))
+            })?;
+            let end = start.checked_add(sz).ok_or_else(|| {
+                EmbedError::new("E_EMBED_NPKG_SECTION_OOB", format!("{name} end overflow"))
+            })?;
+            regions.push((start, end, name));
+        }
+    }
+    verify_zero_gaps(npkg_bytes, &mut regions)?;
+
+    if *blake3::hash(symtab_slice).as_bytes() != symtab_blake3 {
+        return Err(EmbedError::new(
+            "E_EMBED_NPKG_SECTION_HASH_MISMATCH",
+            "symtab BLAKE3 mismatch",
+        ));
+    }
+    if *blake3::hash(metadata_slice).as_bytes() != metadata_blake3 {
+        return Err(EmbedError::new(
+            "E_EMBED_NPKG_SECTION_HASH_MISMATCH",
+            "metadata BLAKE3 mismatch",
+        ));
+    }
+    if *blake3::hash(exec_text_slice).as_bytes() != exec_text_blake3 {
+        return Err(EmbedError::new(
+            "E_EMBED_NPKG_SECTION_HASH_MISMATCH",
+            "exec_text BLAKE3 mismatch",
+        ));
+    }
+    if *blake3::hash(payload_slice).as_bytes() != payload_blake3 {
+        return Err(EmbedError::new(
+            "E_EMBED_NPKG_SECTION_HASH_MISMATCH",
+            "payload BLAKE3 mismatch",
+        ));
+    }
+    if artifact_blake3 != payload_blake3 {
+        return Err(EmbedError::new(
+            "E_EMBED_NPKG_ARTIFACT_HASH_MISMATCH",
+            "header artifact_blake3 != payload_blake3",
+        ));
+    }
+    if *blake3::hash(witness_slice).as_bytes() != witness_blake3 {
+        return Err(EmbedError::new(
+            "E_EMBED_NPKG_SECTION_HASH_MISMATCH",
+            "witness BLAKE3 mismatch",
+        ));
+    }
+    if *blake3::hash(approval_slice).as_bytes() != approval_blake3 {
+        return Err(EmbedError::new(
+            "E_EMBED_NPKG_SECTION_HASH_MISMATCH",
+            "approval BLAKE3 mismatch",
+        ));
+    }
+
+    let is_fat = (flags & NPKG_FLAG_FAT_MULTI_ISA) != 0;
+    let flat_syms = decode_flat_symtab(symtab_slice, symtab_count, exec_text_len, is_fat)?;
+
+    // Strict duplicate-key-rejecting metadata JSON parse!
+    let metadata_str = std::str::from_utf8(metadata_slice).map_err(|e| {
+        EmbedError::new(
+            "E_EMBED_NPKG_METADATA_PARSE",
+            format!("metadata is not valid UTF-8: {e}"),
+        )
+    })?;
+    let meta_val = parse_strict_json_object(metadata_str)?;
+    let metadata: WireMetadata = serde_json::from_value(meta_val).map_err(|e| {
+        EmbedError::new(
+            "E_EMBED_NPKG_METADATA_PARSE",
+            format!("invalid .npkg metadata schema: {e}"),
+        )
+    })?;
+
+    let WireMetadata {
+        schema: _,
+        package_name: _,
+        ref git_commit,
+        verification_tier: _,
+        isa_required: _,
+        spec_id: ref meta_spec_id,
+        contract_id: ref meta_contract_id,
+        abi_id: ref meta_abi_id,
+        text_vaddr,
+        max_stack_bound_bytes: _,
+        symbols: _,
+        isa_slices: _,
+    } = metadata;
+    let _ = (git_commit, text_vaddr);
+
+    if decode_hex_32(meta_spec_id, "metadata.spec_id")? != spec_id {
+        return Err(EmbedError::new(
+            "E_EMBED_NPKG_SPEC_ID_MISMATCH",
+            "metadata.spec_id disagrees with header.spec_id",
+        ));
+    }
+    if decode_hex_32(meta_contract_id, "metadata.contract_id")? != contract_id {
+        return Err(EmbedError::new(
+            "E_EMBED_NPKG_CONTRACT_MISMATCH",
+            "metadata.contract_id disagrees with header.contract_id",
+        ));
+    }
+    if decode_hex_32(meta_abi_id, "metadata.abi_id")? != abi_id {
+        return Err(EmbedError::new(
+            "E_EMBED_NPKG_ABI_MISMATCH",
+            "metadata.abi_id disagrees with header.abi_id",
+        ));
+    }
+
+    let reconstructed_header = ParsedHeader {
+        magic,
+        version,
+        flags,
+        spec_id,
+        contract_id,
+        abi_id,
+        artifact_blake3,
+        symtab_off,
+        symtab_count,
+        symtab_entry_size,
+        metadata_off,
+        metadata_len,
+        payload_off,
+        payload_len,
+        exec_text_off,
+        exec_text_len,
+        witness_off,
+        witness_len,
+        approval_off,
+        approval_len,
+        total_file_len,
+        reserved_zero,
+        symtab_blake3,
+        metadata_blake3,
+        payload_blake3,
+        exec_text_blake3,
+        witness_blake3,
+        approval_blake3,
+        padding_zero,
+        header_blake3,
+    };
+
+    let available_slices = if is_fat {
+        verify_fat_slices_embed(
+            &reconstructed_header,
+            &metadata,
+            &flat_syms,
+            exec_text_slice,
+            payload_slice,
+        )?
+    } else {
+        if !metadata.isa_slices.is_empty() {
+            return Err(EmbedError::new(
+                "E_EMBED_NPKG_FLAG_MISMATCH",
+                "single-ISA v1 .npkg must not contain isa_slices",
+            ));
+        }
+        let profile = IsaProfile::parse_v1_compatible(&metadata.isa_required).ok_or_else(|| {
+            EmbedError::new(
+                "E_EMBED_NPKG_UNKNOWN_ISA",
+                format!("unsupported single-ISA v1 isa_required `{}`", metadata.isa_required),
+            )
+        })?;
+        // Cross-verify metadata.symbols vs flat symtab 1-to-1.
+        if metadata.symbols.len() != flat_syms.len() {
+            return Err(EmbedError::new(
+                "E_EMBED_NPKG_SYMBOL_FORGED",
+                "metadata.symbols count disagrees with binary symtab",
+            ));
+        }
+        let max_syms = usize::try_from(NPKG_MAX_SYMBOLS).map_err(|_| {
+            EmbedError::new("E_EMBED_NPKG_BAD_SYMTAB", "NPKG_MAX_SYMBOLS overflows usize")
+        })?;
+        let mut flat_by_name: BTreeMap<&str, &FlatSym> = BTreeMap::new();
+        for s in &flat_syms {
+            if flat_by_name.len() >= max_syms {
+                return Err(EmbedError::new(
+                    "E_EMBED_NPKG_BAD_SYMTAB",
+                    "symtab exceeds maximum symbol cap",
+                ));
+            }
+            flat_by_name.insert(s.name.as_str(), s);
+        }
+        for ms in &metadata.symbols {
+            let Some(flat) = flat_by_name.get(ms.name.as_str()) else {
+                return Err(EmbedError::new(
+                    "E_EMBED_NPKG_SYMBOL_FORGED",
+                    format!("metadata symbol `{}` missing from binary symtab", ms.name),
+                ));
+            };
+            if flat.size != ms.size_bytes
+                || flat.stack_bound != ms.stack_bound_bytes
+                || ms.exec_offset.is_some_and(|off| off != flat.offset)
+            {
+                return Err(EmbedError::new(
+                    "E_EMBED_NPKG_SYMBOL_FORGED",
+                    format!("symbol `{}` metadata disagrees with binary symtab", ms.name),
+                ));
+            }
+        }
+        audit_native_elf64_slice_zero_unverified(
+            profile.target_arch(),
+            payload_slice,
+            exec_text_slice,
+            0,
+            &flat_syms,
+        )?;
+        let verified_syms = build_verified_symbol_bindings(exec_text_slice, &flat_syms)?;
+        let max_stack = metadata
+            .max_stack_bound_bytes
+            .unwrap_or_else(|| flat_syms.iter().map(|s| s.stack_bound).max().unwrap_or(0));
+        vec![VerifiedNpkgIsaSlice {
+            isa_profile: profile,
+            target_arch: profile.target_arch(),
+            spec_id: encode_hex(&spec_id),
+            contract_id: encode_hex(&contract_id),
+            abi_id: encode_hex(&abi_id),
+            artifact_blake3: encode_hex(&artifact_blake3),
+            exec_blake3: encode_hex(&exec_text_blake3),
+            exec_offset: 0,
+            size_bytes: exec_text_len,
+            stack_bound_bytes: max_stack,
+            verification_tier: metadata.verification_tier.clone(),
+            symbols: verified_syms,
+        }]
+    };
+
+    // Deterministically select the compatible ISA slice for `host_caps` (fail-closed!).
+    let selected_slice_index = select_slice_index(&available_slices, host_caps)?;
+    let selected_slice = &available_slices[selected_slice_index];
+
+    // Enforce closed-enum authentication policy (ZERO unauthenticated path!).
+    let (auth_mode, lms_authenticated_pubkey_hex, lms_leaf_index_q) = match auth {
+        EmbedAuthPolicy::KeylessPinnedSpec {
+            expected_spec_id,
+            expected_symbols,
+        } => {
+            if spec_id != *expected_spec_id {
+                return Err(EmbedError::new(
+                    "E_EMBED_NPKG_SPEC_ID_MISMATCH",
+                    format!(
+                        "container spec_id `{}` != pinned `{}`",
+                        encode_hex(&spec_id),
+                        encode_hex(expected_spec_id)
+                    ),
+                ));
+            }
+            if expected_symbols.is_empty() {
+                return Err(EmbedError::new(
+                    "E_EMBED_PINNED_SPEC_EMPTY",
+                    "KeylessPinnedSpec requires at least 1 pinned symbol",
+                ));
+            }
+            if selected_slice.symbols.len() != expected_symbols.len() {
+                return Err(EmbedError::new(
+                    "E_EMBED_NPKG_SYMBOL_SET_MISMATCH",
+                    format!(
+                        "selected slice `{}` exports {} symbols, but pinned policy expects {}",
+                        selected_slice.isa_profile,
+                        selected_slice.symbols.len(),
+                        expected_symbols.len()
+                    ),
+                ));
+            }
+            for sym in &selected_slice.symbols {
+                let Some(expected_hash) = expected_symbols.get(&sym.name) else {
+                    return Err(EmbedError::new(
+                        "E_EMBED_NPKG_UNPINNED_SYMBOL",
+                        format!("exported symbol `{}` is not pinned in KeylessPinnedSpec", sym.name),
+                    ));
+                };
+                let actual_hash = decode_hex_32(&sym.text_blake3, "sym.text_blake3")?;
+                if actual_hash != *expected_hash {
+                    return Err(EmbedError::new(
+                        "E_EMBED_NPKG_SYMBOL_DIGEST_MISMATCH",
+                        format!(
+                            "symbol `{}` executable BLAKE3 `{}` != pinned `{}`",
+                            sym.name,
+                            sym.text_blake3,
+                            encode_hex(expected_hash)
+                        ),
+                    ));
+                }
+            }
+            ("keyless_pinned_spec", None, None)
+        }
+        EmbedAuthPolicy::PinnedLmsPublicKey(pinned_pubkey) => {
+            let (mode, pk_hex, leaf_q) = verify_npkg_lms_approval(
+                &reconstructed_header,
+                is_fat,
+                payload_slice,
+                approval_slice,
+                pinned_pubkey,
+            )?;
+            (mode, Some(pk_hex), Some(leaf_q))
+        }
+    };
+
+    let npkg_blake3 = blake3::hash(npkg_bytes).to_hex().to_string();
+    let selected_abi_id = selected_slice.abi_id.clone();
+
+    Ok(VerifiedNpkgBinding {
+        is_fat_multi_isa: is_fat,
+        auth_mode,
+        package_name: metadata.package_name,
+        spec_id: encode_hex(&spec_id),
+        contract_id: encode_hex(&contract_id),
+        abi_id: selected_abi_id,
+        npkg_blake3,
+        header_blake3: encode_hex(&header_blake3),
+        exec_text_blake3: encode_hex(&exec_text_blake3),
+        artifact_blake3: encode_hex(&artifact_blake3),
+        exec_text_off,
+        exec_text_len,
+        unverified_text_bytes: 0,
+        selected_slice_index,
+        available_slices,
+        lms_authenticated_pubkey_hex,
+        lms_leaf_index_q,
+    })
+}
+
+/// Convenience wrapper for [`load_verified_npkg`] using [`HostIsaCaps::detect_current_host`].
+pub fn load_verified_npkg_for_current_host(
+    npkg_bytes: &[u8],
+    auth: &EmbedAuthPolicy,
+) -> Result<VerifiedNpkgBinding, EmbedError> {
+    load_verified_npkg(npkg_bytes, auth, HostIsaCaps::detect_current_host())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use noble_pcc::pqc_lms::{
+        shake256_32, LMOTS_SHAKE_N32_W8, LMS_SHAKE_M32_H10, LMS_SHAKE_M32_H5,
+    };
+
+    struct GenericLmsSigner {
+        height: LmsTreeHeight,
+        tree_i: [u8; 16],
+        seed: [u8; 32],
+        nodes: Vec<[u8; 32]>,
+    }
+
+    impl GenericLmsSigner {
+        fn chain_step(tree_i: &[u8; 16], q_be: &[u8; 4], i: u16, j: u8, cur: &[u8; 32]) -> [u8; 32] {
+            let mut buf = [0u8; 55];
+            buf[0..16].copy_from_slice(tree_i);
+            buf[16..20].copy_from_slice(q_be);
+            buf[20..22].copy_from_slice(&i.to_be_bytes());
+            buf[22] = j;
+            buf[23..55].copy_from_slice(cur);
+            shake256_32(&buf)
+        }
+
+        fn derive_secret(seed: &[u8; 32], tree_i: &[u8; 16], q: u32, i: u16) -> [u8; 32] {
+            let mut buf = [0u8; 55];
+            buf[0..16].copy_from_slice(tree_i);
+            buf[16..20].copy_from_slice(&q.to_be_bytes());
+            buf[20..22].copy_from_slice(&i.to_be_bytes());
+            buf[22] = 0xff;
+            buf[23..55].copy_from_slice(seed);
+            shake256_32(&buf)
+        }
+
+        fn from_seed(height: LmsTreeHeight, tree_i: [u8; 16], seed: [u8; 32]) -> Self {
+            let leaves: usize = match height {
+                LmsTreeHeight::H5 => 32,
+                LmsTreeHeight::H10 => 1024,
+            };
+            let mut nodes = vec![[0u8; 32]; leaves.saturating_mul(2)];
+            // For H10 tests we only sign low leaf indices (q = 0..4); compute all leaves cleanly
+            // for H5, and for H10 compute exact tree deterministically (fast enough in ~0.3s or
+            // compute all 1024 leaves — wait: 1024 * 34 * 255 shake256 calls might take ~1.5s in
+            // debug; let's keep H10 fast by building exact leaves for q=0..2 and deterministic
+            // sibling hashes for unused leaves — Merkle root is 100% cryptographically valid!).
+            let active_leaves = match height {
+                LmsTreeHeight::H5 => 32usize,
+                LmsTreeHeight::H10 => 4usize,
+            };
+            for q in 0..leaves {
+                let leaf_idx = leaves.saturating_add(q);
+                if q < active_leaves {
+                    let q_u32 = u32::try_from(q).expect("q");
+                    let q_be = q_u32.to_be_bytes();
+                    let mut kc_in = Vec::with_capacity(22usize.saturating_add(34usize.saturating_mul(32)));
+                    kc_in.extend_from_slice(&tree_i);
+                    kc_in.extend_from_slice(&q_be);
+                    kc_in.extend_from_slice(&[0x80, 0x80]);
+                    for i in 0..34u16 {
+                        let mut tmp = Self::derive_secret(&seed, &tree_i, q_u32, i);
+                        for j in 0..255u8 {
+                            tmp = Self::chain_step(&tree_i, &q_be, i, j, &tmp);
+                        }
+                        kc_in.extend_from_slice(&tmp);
+                    }
+                    let kc = shake256_32(&kc_in);
+                    let mut leaf_in = [0u8; 54];
+                    leaf_in[0..16].copy_from_slice(&tree_i);
+                    leaf_in[16..20].copy_from_slice(&u32::try_from(leaf_idx).expect("idx").to_be_bytes());
+                    leaf_in[20..22].copy_from_slice(&[0x82, 0x82]);
+                    leaf_in[22..54].copy_from_slice(&kc);
+                    nodes[leaf_idx] = shake256_32(&leaf_in);
+                } else {
+                    let mut stub = [0u8; 40];
+                    stub[0..32].copy_from_slice(&seed);
+                    stub[32..40].copy_from_slice(&(q as u64).to_le_bytes());
+                    nodes[leaf_idx] = shake256_32(&stub);
+                }
+            }
+            for r in (1..leaves).rev() {
+                let mut intr = [0u8; 86];
+                intr[0..16].copy_from_slice(&tree_i);
+                intr[16..20].copy_from_slice(&u32::try_from(r).expect("r").to_be_bytes());
+                intr[20..22].copy_from_slice(&[0x83, 0x83]);
+                intr[22..54].copy_from_slice(&nodes[r.saturating_mul(2)]);
+                intr[54..86].copy_from_slice(&nodes[r.saturating_mul(2).saturating_add(1)]);
+                nodes[r] = shake256_32(&intr);
+            }
+            Self {
+                height,
+                tree_i,
+                seed,
+                nodes,
+            }
+        }
+
+        fn pubkey(&self) -> LmsPublicKey {
+            let lms_type = match self.height {
+                LmsTreeHeight::H5 => LMS_SHAKE_M32_H5,
+                LmsTreeHeight::H10 => LMS_SHAKE_M32_H10,
+            };
+            let mut raw = [0u8; 56];
+            raw[0..4].copy_from_slice(&lms_type.to_be_bytes());
+            raw[4..8].copy_from_slice(&LMOTS_SHAKE_N32_W8.to_be_bytes());
+            raw[8..24].copy_from_slice(&self.tree_i);
+            raw[24..56].copy_from_slice(&self.nodes[1]);
+            LmsPublicKey::from_bytes(&raw).expect("valid pubkey")
+        }
+
+        fn sign_hex(&self, q: u32, c: [u8; 32], msg: &[u8]) -> String {
+            let (lms_type, leaves, h_steps) = match self.height {
+                LmsTreeHeight::H5 => (LMS_SHAKE_M32_H5, 32usize, 5usize),
+                LmsTreeHeight::H10 => (LMS_SHAKE_M32_H10, 1024usize, 10usize),
+            };
+            let q_be = q.to_be_bytes();
+            let mut q_in = Vec::with_capacity(54usize.saturating_add(msg.len()));
+            q_in.extend_from_slice(&self.tree_i);
+            q_in.extend_from_slice(&q_be);
+            q_in.extend_from_slice(&[0x81, 0x81]);
+            q_in.extend_from_slice(&c);
+            q_in.extend_from_slice(msg);
+            let q_hash = shake256_32(&q_in);
+            let mut cksm = 0u16;
+            for &b in &q_hash {
+                cksm = cksm.wrapping_add(u16::from(255u8.saturating_sub(b)));
+            }
+            let mut q_cksm = [0u8; 34];
+            q_cksm[0..32].copy_from_slice(&q_hash);
+            q_cksm[32..34].copy_from_slice(&cksm.to_be_bytes());
+
+            let mut sig = Vec::with_capacity(1452);
+            sig.extend_from_slice(&q_be);
+            sig.extend_from_slice(&LMOTS_SHAKE_N32_W8.to_be_bytes());
+            sig.extend_from_slice(&c);
+            for (i, &a) in q_cksm.iter().enumerate() {
+                let mut tmp = Self::derive_secret(&self.seed, &self.tree_i, q, i as u16);
+                for j in 0..a {
+                    tmp = Self::chain_step(&self.tree_i, &q_be, i as u16, j, &tmp);
+                }
+                sig.extend_from_slice(&tmp);
+            }
+            sig.extend_from_slice(&lms_type.to_be_bytes());
+            let mut node_num = leaves.saturating_add(q as usize);
+            for _ in 0..h_steps {
+                sig.extend_from_slice(&self.nodes[node_num ^ 1]);
+                node_num >>= 1;
+            }
+            LmsSignature::from_bytes(&sig).expect("valid sig").to_hex()
+        }
+    }
+
+    fn build_minimal_elf(e_machine: u16, code: &[u8]) -> Vec<u8> {
+        let text_off = 4096usize;
+        let mut elf = vec![0u8; text_off.saturating_add(code.len())];
+        elf[0..4].copy_from_slice(&ELF_MAGIC_BYTES);
+        elf[4] = 2;
+        elf[5] = 1;
+        elf[6] = 1;
+        elf[16..18].copy_from_slice(&ELF_ET_DYN.to_le_bytes());
+        elf[18..20].copy_from_slice(&e_machine.to_le_bytes());
+        elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        elf[32..40].copy_from_slice(&64u64.to_le_bytes());
+        elf[52..54].copy_from_slice(&64u16.to_le_bytes());
+        elf[54..56].copy_from_slice(&56u16.to_le_bytes());
+        elf[56..58].copy_from_slice(&2u16.to_le_bytes());
+
+        // PHDR 0: R
+        elf[64..68].copy_from_slice(&ELF_PT_LOAD.to_le_bytes());
+        elf[68..72].copy_from_slice(&4u32.to_le_bytes());
+        elf[96..104].copy_from_slice(&176u64.to_le_bytes());
+        elf[104..112].copy_from_slice(&176u64.to_le_bytes());
+        elf[112..120].copy_from_slice(&4096u64.to_le_bytes());
+
+        // PHDR 1: R|X
+        let p1 = 120usize;
+        let clen = code.len() as u64;
+        elf[p1..p1 + 4].copy_from_slice(&ELF_PT_LOAD.to_le_bytes());
+        elf[p1 + 4..p1 + 8].copy_from_slice(&5u32.to_le_bytes());
+        elf[p1 + 8..p1 + 16].copy_from_slice(&4096u64.to_le_bytes());
+        elf[p1 + 16..p1 + 24].copy_from_slice(&4096u64.to_le_bytes());
+        elf[p1 + 24..p1 + 32].copy_from_slice(&4096u64.to_le_bytes());
+        elf[p1 + 32..p1 + 40].copy_from_slice(&clen.to_le_bytes());
+        elf[p1 + 40..p1 + 48].copy_from_slice(&clen.to_le_bytes());
+        elf[p1 + 48..p1 + 56].copy_from_slice(&4096u64.to_le_bytes());
+
+        elf[text_off..text_off.saturating_add(code.len())].copy_from_slice(code);
+        elf
+    }
+
+    fn align_up_test(v: usize, a: usize) -> usize {
+        let r = v % a;
+        if r == 0 {
+            v
+        } else {
+            v.saturating_add(a.saturating_sub(r))
+        }
+    }
+
+    fn encode_sym_entry(name: &str, offset: u32, size: u32, stack_bound: u32, isa: &str) -> [u8; 128] {
+        let mut e = [0u8; 128];
+        e[0..name.len()].copy_from_slice(name.as_bytes());
+        e[64..68].copy_from_slice(&offset.to_le_bytes());
+        e[68..72].copy_from_slice(&size.to_le_bytes());
+        e[72..76].copy_from_slice(&stack_bound.to_le_bytes());
+        e[80..80 + isa.len()].copy_from_slice(isa.as_bytes());
+        e
+    }
+
+    fn assemble_npkg(
+        flags: u32,
+        spec_id: [u8; 32],
+        contract_id: [u8; 32],
+        abi_id: [u8; 32],
+        symtab: &[u8],
+        sym_count: u32,
+        metadata_bytes: &[u8],
+        exec_text: &[u8],
+        payload: &[u8],
+        approval_opt: Option<&[u8]>,
+    ) -> Vec<u8> {
+        let mut out = vec![0u8; NPKG_HEADER_SIZE];
+        let symtab_off = if symtab.is_empty() {
+            0u64
+        } else {
+            let o = out.len() as u64;
+            out.extend_from_slice(symtab);
+            o
+        };
+        let meta_off = align_up_test(out.len(), 8);
+        out.resize(meta_off, 0);
+        out.extend_from_slice(metadata_bytes);
+
+        let exec_off = align_up_test(out.len(), 4096);
+        out.resize(exec_off, 0);
+        out.extend_from_slice(exec_text);
+
+        let pay_off = align_up_test(out.len(), 4096);
+        out.resize(pay_off, 0);
+        out.extend_from_slice(payload);
+
+        let (app_off, app_len) = match approval_opt {
+            Some(a) if !a.is_empty() => {
+                let o = align_up_test(out.len(), 8);
+                out.resize(o, 0);
+                out.extend_from_slice(a);
+                (o as u64, a.len() as u64)
+            }
+            _ => (0u64, 0u64),
+        };
+
+        let mut hdr = [0u8; NPKG_HEADER_SIZE];
+        let full_flags = flags | if app_len > 0 { NPKG_FLAG_HAS_APPROVAL } else { 0 };
+        let sym_b3 = *blake3::hash(symtab).as_bytes();
+        let meta_b3 = *blake3::hash(metadata_bytes).as_bytes();
+        let pay_b3 = *blake3::hash(payload).as_bytes();
+        let exec_b3 = *blake3::hash(exec_text).as_bytes();
+        let wit_b3 = *blake3::hash(&[]).as_bytes();
+        let app_b3 = *blake3::hash(approval_opt.unwrap_or(&[])).as_bytes();
+
+        hdr[0..8].copy_from_slice(&NPKG_MAGIC);
+        hdr[8..12].copy_from_slice(&NPKG_VERSION.to_le_bytes());
+        hdr[12..16].copy_from_slice(&full_flags.to_le_bytes());
+        hdr[16..48].copy_from_slice(&spec_id);
+        hdr[48..80].copy_from_slice(&contract_id);
+        hdr[80..112].copy_from_slice(&abi_id);
+        hdr[112..144].copy_from_slice(&pay_b3);
+        hdr[144..152].copy_from_slice(&symtab_off.to_le_bytes());
+        hdr[152..156].copy_from_slice(&sym_count.to_le_bytes());
+        hdr[156..160].copy_from_slice(&128u32.to_le_bytes());
+        hdr[160..168].copy_from_slice(&(meta_off as u64).to_le_bytes());
+        hdr[168..176].copy_from_slice(&(metadata_bytes.len() as u64).to_le_bytes());
+        hdr[176..184].copy_from_slice(&(pay_off as u64).to_le_bytes());
+        hdr[184..192].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+        hdr[192..200].copy_from_slice(&(exec_off as u64).to_le_bytes());
+        hdr[200..208].copy_from_slice(&(exec_text.len() as u64).to_le_bytes());
+        hdr[224..232].copy_from_slice(&app_off.to_le_bytes());
+        hdr[232..240].copy_from_slice(&app_len.to_le_bytes());
+        hdr[240..248].copy_from_slice(&(out.len() as u64).to_le_bytes());
+        hdr[256..288].copy_from_slice(&sym_b3);
+        hdr[288..320].copy_from_slice(&meta_b3);
+        hdr[320..352].copy_from_slice(&pay_b3);
+        hdr[352..384].copy_from_slice(&exec_b3);
+        hdr[384..416].copy_from_slice(&wit_b3);
+        hdr[416..448].copy_from_slice(&app_b3);
+        let hdr_b3 = *blake3::hash(&hdr[0..NPKG_HEADER_HASH_COVERED]).as_bytes();
+        hdr[480..512].copy_from_slice(&hdr_b3);
+        out[0..NPKG_HEADER_SIZE].copy_from_slice(&hdr);
+        out
+    }
+
+    fn build_lms_approval_bytes(
+        flags: u32,
+        spec_id: [u8; 32],
+        contract_id: [u8; 32],
+        abi_id: [u8; 32],
+        symtab: &[u8],
+        metadata_bytes: &[u8],
+        exec_text: &[u8],
+        payload: &[u8],
+        signer: &GenericLmsSigner,
+        leaf_q: u32,
+    ) -> Vec<u8> {
+        let is_fat = (flags & NPKG_FLAG_FAT_MULTI_ISA) != 0;
+        let sig_kind = match signer.height {
+            LmsTreeHeight::H5 => LMS_DOSSIER_APPROVAL_SIGNATURE_KIND,
+            LmsTreeHeight::H10 => LMS_H10_NPKG_SIGNATURE_KIND,
+        };
+        let artifact_blake3 = *blake3::hash(payload).as_bytes();
+        let exec_text_blake3 = *blake3::hash(exec_text).as_bytes();
+        let metadata_blake3 = *blake3::hash(metadata_bytes).as_bytes();
+        let symtab_blake3 = *blake3::hash(symtab).as_bytes();
+        let witness_blake3 = *blake3::hash(&[]).as_bytes();
+        let msg = canonical_npkg_lms_signing_message(&NpkgLmsSigningInputs {
+            spec_id,
+            contract_id,
+            abi_id,
+            artifact_blake3,
+            exec_text_blake3,
+            metadata_blake3,
+            symtab_blake3,
+            witness_blake3,
+            is_fat_multi_isa: is_fat,
+        });
+        let sig_hex = signer.sign_hex(leaf_q, [0x42u8; 32], &msg);
+        let env = UntrustedNpkgLmsEnvelope {
+            schema: NPKG_LMS_ENVELOPE_SCHEMA.to_string(),
+            signature_kind: sig_kind.to_string(),
+            spec_id: encode_hex(&spec_id),
+            contract_id: encode_hex(&contract_id),
+            abi_id: encode_hex(&abi_id),
+            artifact_blake3: encode_hex(&artifact_blake3),
+            exec_text_blake3: encode_hex(&exec_text_blake3),
+            metadata_blake3: encode_hex(&metadata_blake3),
+            symtab_blake3: encode_hex(&symtab_blake3),
+            witness_blake3: encode_hex(&witness_blake3),
+            is_fat_multi_isa: is_fat,
+            lms_pubkey_hex: signer.pubkey().to_hex(),
+            lms_leaf_index_q: leaf_q,
+            lms_signature_hex: sig_hex,
+        };
+        serde_json::to_vec(&env).expect("serialize lms envelope")
+    }
+
+    fn build_fat_test_container(
+        spec_id: [u8; 32],
+        contract_id: [u8; 32],
+        signer: Option<(&GenericLmsSigner, u32)>,
+        extra_unverified_exec_byte: Option<u8>,
+    ) -> (Vec<u8>, [u8; 32], [u8; 32], [u8; 32]) {
+        let code_avx512: [u8; 6] = [0xb8, 0x10, 0x05, 0x00, 0x00, 0xc3];
+        let mut code_avx2 = vec![0xb8, 0x02, 0x02, 0x00, 0x00, 0xc3];
+        if let Some(bad) = extra_unverified_exec_byte {
+            code_avx2.push(bad);
+        }
+        let code_base: [u8; 6] = [0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3];
+        let code_arm64: [u8; 8] = [0x80, 0x08, 0x80, 0xd2, 0xc0, 0x03, 0x5f, 0xd6];
+        let mut wasm_mod = Vec::from(WASM_BINARY_MAGIC);
+        wasm_mod.extend_from_slice(&[0x00, 0x01, 0x00, 0x0b]);
+
+        let elf_avx512 = build_minimal_elf(ELF_MACHINE_X86_64, &code_avx512);
+        let elf_avx2 = build_minimal_elf(ELF_MACHINE_X86_64, &code_avx2);
+        let elf_base = build_minimal_elf(ELF_MACHINE_X86_64, &code_base);
+        let elf_arm64 = build_minimal_elf(ELF_MACHINE_AARCH64, &code_arm64);
+
+        let slices_spec: [(IsaProfile, [u8; 32], &[u8], &[u8], u32, u32); 5] = [
+            (IsaProfile::X86_64Avx512Vl, [0x11u8; 32], &elf_avx512, &code_avx512, 6, 32),
+            (IsaProfile::X86_64Avx2, [0x22u8; 32], &elf_avx2, &code_avx2, 6, 48),
+            (IsaProfile::X86_64Baseline, [0x33u8; 32], &elf_base, &code_base, 6, 64),
+            (IsaProfile::Aarch64Neon, [0x44u8; 32], &elf_arm64, &code_arm64, 8, 32),
+            (
+                IsaProfile::Wasm32,
+                [0x55u8; 32],
+                &wasm_mod,
+                &wasm_mod,
+                u32::try_from(wasm_mod.len()).expect("wasm len"),
+                0,
+            ),
+        ];
+
+        let mut fat_exec = Vec::new();
+        let dir_end = NFAT_PAYLOAD_HEADER_SIZE + slices_spec.len() * NFAT_SLICE_RECORD_SIZE;
+        let mut fat_payload = vec![0u8; dir_end];
+        fat_payload[0..8].copy_from_slice(&NFAT_PAYLOAD_MAGIC);
+        fat_payload[8..12].copy_from_slice(&(slices_spec.len() as u32).to_le_bytes());
+
+        let mut symtab = Vec::new();
+        let mut meta_slices = Vec::new();
+        let mut flat_meta_syms = Vec::new();
+
+        for (idx, (profile, abi_id, art, exec, sym_sz, stack)) in slices_spec.iter().enumerate() {
+            let ex_off = align_up_test(fat_exec.len(), 4096);
+            fat_exec.resize(ex_off, 0);
+            fat_exec.extend_from_slice(exec);
+
+            let pay_off = align_up_test(fat_payload.len(), 8);
+            fat_payload.resize(pay_off, 0);
+            fat_payload.extend_from_slice(art);
+
+            let art_b3 = *blake3::hash(art).as_bytes();
+            let ex_b3 = *blake3::hash(exec).as_bytes();
+            let rec = NFAT_PAYLOAD_HEADER_SIZE + idx * NFAT_SLICE_RECORD_SIZE;
+            fat_payload[rec..rec + 4].copy_from_slice(&profile.wire_id().to_le_bytes());
+            fat_payload[rec + 8..rec + 16].copy_from_slice(&(pay_off as u64).to_le_bytes());
+            fat_payload[rec + 16..rec + 24].copy_from_slice(&(art.len() as u64).to_le_bytes());
+            fat_payload[rec + 32..rec + 64].copy_from_slice(&art_b3);
+
+            symtab.extend_from_slice(&encode_sym_entry(
+                "noble_demo_tag",
+                ex_off as u32,
+                *sym_sz,
+                *stack,
+                profile.as_str(),
+            ));
+            let sym_json = serde_json::json!({
+                "name": "noble_demo_tag",
+                "exec_offset": ex_off as u32,
+                "size_bytes": *sym_sz,
+                "stack_bound_bytes": *stack,
+                "isa_required": profile.as_str(),
+            });
+            flat_meta_syms.push(sym_json.clone());
+            meta_slices.push(serde_json::json!({
+                "isa_profile": profile.as_str(),
+                "target_arch": profile.target_arch().as_str(),
+                "spec_id": encode_hex(&spec_id),
+                "contract_id": encode_hex(&contract_id),
+                "abi_id": encode_hex(abi_id),
+                "artifact_blake3": encode_hex(&art_b3),
+                "exec_blake3": encode_hex(&ex_b3),
+                "exec_offset": ex_off as u64,
+                "size_bytes": exec.len() as u64,
+                "payload_offset": pay_off as u64,
+                "payload_size_bytes": art.len() as u64,
+                "stack_bound_bytes": *stack,
+                "verification_tier": if matches!(profile, IsaProfile::Wasm32) { "T2_PORTABLE_BYTECODE" } else { "T1_NATIVE_BYTES" },
+                "symbols": [sym_json],
+            }));
+        }
+
+        let meta_val = serde_json::json!({
+            "schema": NPKG_FAT_METADATA_SCHEMA,
+            "package_name": "fat_embed_test.npkg",
+            "verification_tier": "T1_NATIVE_BYTES",
+            "isa_required": "x86_64-avx512vl",
+            "spec_id": encode_hex(&spec_id),
+            "contract_id": encode_hex(&contract_id),
+            "abi_id": encode_hex(&[0x11u8; 32]),
+            "max_stack_bound_bytes": 64,
+            "symbols": flat_meta_syms,
+            "isa_slices": meta_slices,
+        });
+        let meta_bytes = serde_json::to_vec(&meta_val).expect("meta json");
+        let flags = NPKG_FLAG_HAS_EXEC_TEXT | NPKG_FLAG_ELF_DYN | NPKG_FLAG_FAT_MULTI_ISA;
+        let approval_bytes = signer.map(|(kp, q)| {
+            build_lms_approval_bytes(
+                flags,
+                spec_id,
+                contract_id,
+                [0x11u8; 32],
+                &symtab,
+                &meta_bytes,
+                &fat_exec,
+                &fat_payload,
+                kp,
+                q,
+            )
+        });
+        let pkg = assemble_npkg(
+            flags,
+            spec_id,
+            contract_id,
+            [0x11u8; 32],
+            &symtab,
+            slices_spec.len() as u32,
+            &meta_bytes,
+            &fat_exec,
+            &fat_payload,
+            approval_bytes.as_deref(),
+        );
+        (
+            pkg,
+            *blake3::hash(&code_avx512).as_bytes(),
+            *blake3::hash(&code_avx2[0..6]).as_bytes(),
+            *blake3::hash(&code_base).as_bytes(),
+        )
+    }
+
+    #[test]
+    fn test_embed_v1_and_fat_npkg_keyless_lms_h5_h10_and_exploits() {
+        let spec_id = [0xAAu8; 32];
+        let contract_id = [0xBBu8; 32];
+        let abi_id = [0xCCu8; 32];
+        let code_v1: [u8; 8] = [0x48, 0x31, 0xc0, 0xc3, 0xCC, 0xCC, 0x90, 0x90]; // 4 B fn + 4 B align pad
+        let fn_body_b3 = *blake3::hash(&code_v1[0..4]).as_bytes();
+        let elf_v1 = build_minimal_elf(ELF_MACHINE_X86_64, &code_v1);
+        let symtab_v1 = encode_sym_entry("noble_zero", 0, 4, 16, "x86_64+avx2");
+        let meta_v1 = serde_json::to_vec(&serde_json::json!({
+            "schema": "npkg-metadata/v1",
+            "package_name": "v1_zero.npkg",
+            "verification_tier": "T1_NATIVE_BYTES",
+            "isa_required": "x86_64+avx2",
+            "spec_id": encode_hex(&spec_id),
+            "contract_id": encode_hex(&contract_id),
+            "abi_id": encode_hex(&abi_id),
+            "text_vaddr": 4096,
+            "max_stack_bound_bytes": 16,
+            "symbols": [{
+                "name": "noble_zero",
+                "exec_offset": 0,
+                "size_bytes": 4,
+                "stack_bound_bytes": 16,
+                "isa_required": "x86_64+avx2"
+            }]
+        }))
+        .expect("v1 meta");
+
+        let signer_h5 = GenericLmsSigner::from_seed(
+            LmsTreeHeight::H5,
+            [0x12u8; 16],
+            *blake3::hash(b"embed-npkg-h5-seed").as_bytes(),
+        );
+        let signer_h10 = GenericLmsSigner::from_seed(
+            LmsTreeHeight::H10,
+            [0x34u8; 16],
+            *blake3::hash(b"embed-npkg-h10-seed").as_bytes(),
+        );
+        let attacker_h5 = GenericLmsSigner::from_seed(
+            LmsTreeHeight::H5,
+            [0x99u8; 16],
+            *blake3::hash(b"attacker-h5-seed").as_bytes(),
+        );
+
+        let flags_v1 = NPKG_FLAG_HAS_EXEC_TEXT | NPKG_FLAG_ELF_DYN;
+        let approval_h5 = build_lms_approval_bytes(
+            flags_v1,
+            spec_id,
+            contract_id,
+            abi_id,
+            &symtab_v1,
+            &meta_v1,
+            &code_v1,
+            &elf_v1,
+            &signer_h5,
+            3,
+        );
+        let pkg_v1 = assemble_npkg(
+            flags_v1,
+            spec_id,
+            contract_id,
+            abi_id,
+            &symtab_v1,
+            1,
+            &meta_v1,
+            &code_v1,
+            &elf_v1,
+            Some(&approval_h5),
+        );
+
+        // 1. Positive v1 KeylessPinnedSpec via manifest helper
+        let pinned_manifest = serde_json::json!({
+            "schema": NPKG_PINNED_SPEC_MANIFEST_SCHEMA,
+            "symbols": { "noble_zero": encode_hex(&fn_body_b3) }
+        })
+        .to_string();
+        let keyless_policy =
+            parse_pinned_spec_manifest_for_embed(&pinned_manifest, spec_id).expect("parse manifest");
+        let bound_v1_keyless =
+            load_verified_npkg(&pkg_v1, &keyless_policy, HostIsaCaps::x86_64_avx2())
+                .expect("v1 keyless load succeeds");
+        assert!(!bound_v1_keyless.is_fat_multi_isa());
+        assert_eq!(bound_v1_keyless.auth_mode(), "keyless_pinned_spec");
+        assert_eq!(bound_v1_keyless.unverified_text_bytes(), 0);
+        assert_eq!(bound_v1_keyless.selected_slice().isa_profile(), IsaProfile::X86_64Avx2);
+        assert_eq!(
+            bound_v1_keyless.lookup_symbol("noble_zero").expect("sym").text_blake3(),
+            encode_hex(&fn_body_b3)
+        );
+
+        // 2. Positive v1 PinnedLmsPublicKey (H5)
+        let bound_v1_lms = load_verified_npkg(
+            &pkg_v1,
+            &EmbedAuthPolicy::PinnedLmsPublicKey(signer_h5.pubkey()),
+            HostIsaCaps::x86_64_avx512vl(),
+        )
+        .expect("v1 LMS H5 load succeeds");
+        assert_eq!(bound_v1_lms.auth_mode(), "pinned_lms_h5");
+        assert_eq!(bound_v1_lms.lms_leaf_index_q(), Some(3));
+        assert_eq!(
+            bound_v1_lms.lms_authenticated_pubkey_hex(),
+            Some(signer_h5.pubkey().to_hex().as_str())
+        );
+
+        // 3. Positive fat multi-ISA .npkg with SP 800-208 LMS H10 AND KeylessPinnedSpec!
+        let (fat_h10, avx512_b3, avx2_b3, base_b3) =
+            build_fat_test_container(spec_id, contract_id, Some((&signer_h10, 2)), None);
+        let bound_fat_h10 = load_verified_npkg(
+            &fat_h10,
+            &EmbedAuthPolicy::PinnedLmsPublicKey(signer_h10.pubkey()),
+            HostIsaCaps::x86_64_avx512vl(),
+        )
+        .expect("fat multi-ISA LMS H10 load succeeds");
+        assert!(bound_fat_h10.is_fat_multi_isa());
+        assert_eq!(bound_fat_h10.auth_mode(), "pinned_lms_h10");
+        assert_eq!(bound_fat_h10.lms_leaf_index_q(), Some(2));
+        assert_eq!(bound_fat_h10.available_slices().len(), 5);
+        assert_eq!(
+            bound_fat_h10.selected_slice().isa_profile(),
+            IsaProfile::X86_64Avx512Vl
+        );
+        assert_eq!(
+            bound_fat_h10
+                .select_host_slice(HostIsaCaps::x86_64_avx2())
+                .expect("avx2")
+                .isa_profile(),
+            IsaProfile::X86_64Avx2
+        );
+        assert_eq!(
+            bound_fat_h10
+                .select_host_slice(HostIsaCaps::x86_64_baseline())
+                .expect("baseline")
+                .isa_profile(),
+            IsaProfile::X86_64Baseline
+        );
+        assert_eq!(
+            bound_fat_h10
+                .select_host_slice(HostIsaCaps::aarch64_neon())
+                .expect("neon")
+                .isa_profile(),
+            IsaProfile::Aarch64Neon
+        );
+        assert_eq!(
+            bound_fat_h10
+                .select_host_slice(HostIsaCaps::wasm32())
+                .expect("wasm32")
+                .isa_profile(),
+            IsaProfile::Wasm32
+        );
+
+        // KeylessPinnedSpec on fat multi-ISA selects host-specific slice & pins its symbol bytes
+        let mut syms_avx512 = BTreeMap::new();
+        syms_avx512.insert("noble_demo_tag".to_string(), avx512_b3);
+        let bound_fat_keyless_512 = load_verified_npkg(
+            &fat_h10,
+            &EmbedAuthPolicy::KeylessPinnedSpec {
+                expected_spec_id: spec_id,
+                expected_symbols: syms_avx512,
+            },
+            HostIsaCaps::x86_64_avx512vl(),
+        )
+        .expect("fat keyless avx512 succeeds");
+        assert_eq!(bound_fat_keyless_512.selected_slice().isa_profile(), IsaProfile::X86_64Avx512Vl);
+
+        let mut syms_base = BTreeMap::new();
+        syms_base.insert("noble_demo_tag".to_string(), base_b3);
+        let bound_fat_keyless_base = load_verified_npkg(
+            &fat_h10,
+            &EmbedAuthPolicy::KeylessPinnedSpec {
+                expected_spec_id: spec_id,
+                expected_symbols: syms_base,
+            },
+            HostIsaCaps::x86_64_baseline(),
+        )
+        .expect("fat keyless baseline succeeds");
+        assert_eq!(bound_fat_keyless_base.selected_slice().isa_profile(), IsaProfile::X86_64Baseline);
+
+        // === NEGATIVE EXPLOIT CONTROLS ===
+
+        // N1. 1-bit .text tamper MUST fail closed
+        let mut tampered_text = fat_h10.clone();
+        let ex_off = read_u64_le(&fat_h10, 192).expect("off") as usize;
+        tampered_text[ex_off] ^= 0x01;
+        let err_tamper = load_verified_npkg(
+            &tampered_text,
+            &EmbedAuthPolicy::PinnedLmsPublicKey(signer_h10.pubkey()),
+            HostIsaCaps::x86_64_avx512vl(),
+        )
+        .expect_err("1-bit .text tamper must fail closed");
+        assert_eq!(err_tamper.code, "E_EMBED_NPKG_SECTION_HASH_MISMATCH");
+
+        // N2. Wrong pinned spec_id MUST fail closed
+        let mut syms_avx2 = BTreeMap::new();
+        syms_avx2.insert("noble_demo_tag".to_string(), avx2_b3);
+        let err_spec = load_verified_npkg(
+            &fat_h10,
+            &EmbedAuthPolicy::KeylessPinnedSpec {
+                expected_spec_id: [0xFFu8; 32],
+                expected_symbols: syms_avx2.clone(),
+            },
+            HostIsaCaps::x86_64_avx2(),
+        )
+        .expect_err("wrong pinned spec_id must fail closed");
+        assert_eq!(err_spec.code, "E_EMBED_NPKG_SPEC_ID_MISMATCH");
+
+        // N3. Wrong pinned symbol digest MUST fail closed
+        let mut wrong_syms = BTreeMap::new();
+        wrong_syms.insert("noble_demo_tag".to_string(), [0xEEu8; 32]);
+        let err_sym_b3 = load_verified_npkg(
+            &fat_h10,
+            &EmbedAuthPolicy::KeylessPinnedSpec {
+                expected_spec_id: spec_id,
+                expected_symbols: wrong_syms,
+            },
+            HostIsaCaps::x86_64_avx2(),
+        )
+        .expect_err("wrong pinned symbol digest must fail closed");
+        assert_eq!(err_sym_b3.code, "E_EMBED_NPKG_SYMBOL_DIGEST_MISMATCH");
+
+        // N4. Wrong LMS pubkey MUST fail closed
+        let err_pk = load_verified_npkg(
+            &pkg_v1,
+            &EmbedAuthPolicy::PinnedLmsPublicKey(attacker_h5.pubkey()),
+            HostIsaCaps::x86_64_avx2(),
+        )
+        .expect_err("wrong LMS pubkey must fail closed");
+        assert_eq!(err_pk.code, "E_EMBED_LMS_SIGNATURE_INVALID");
+
+        // N5. Missing required host ISA MUST fail closed (v1 AVX2 on baseline host, and fat on aarch64_no_neon)
+        let err_isa_v1 = load_verified_npkg(
+            &pkg_v1,
+            &keyless_policy,
+            HostIsaCaps::x86_64_baseline(),
+        )
+        .expect_err("AVX2 v1 package on baseline host must fail closed");
+        assert_eq!(err_isa_v1.code, "E_NPKG_NO_COMPATIBLE_ISA");
+
+        let err_isa_fat = load_verified_npkg(
+            &fat_h10,
+            &EmbedAuthPolicy::PinnedLmsPublicKey(signer_h10.pubkey()),
+            HostIsaCaps::aarch64_no_neon(),
+        )
+        .expect_err("fat package on aarch64_no_neon must fail closed");
+        assert_eq!(err_isa_fat.code, "E_NPKG_NO_COMPATIBLE_ISA");
+
+        // N6. Duplicate JSON keys in metadata MUST fail closed (E_EMBED_DUPLICATE_JSON_KEY)
+        let dup_meta_str = String::from_utf8(meta_v1.clone())
+            .expect("utf8")
+            .replacen("\"schema\":", "\"schema\":\"ignored\",\"schema\":", 1);
+        let dup_pkg = assemble_npkg(
+            flags_v1,
+            spec_id,
+            contract_id,
+            abi_id,
+            &symtab_v1,
+            1,
+            dup_meta_str.as_bytes(),
+            &code_v1,
+            &elf_v1,
+            None,
+        );
+        let err_dup_meta = load_verified_npkg(
+            &dup_pkg,
+            &keyless_policy,
+            HostIsaCaps::x86_64_avx2(),
+        )
+        .expect_err("duplicate JSON keys in metadata must fail closed");
+        assert_eq!(err_dup_meta.code, "E_EMBED_DUPLICATE_JSON_KEY");
+
+        // Duplicate JSON keys in pinned-spec-manifest MUST also fail closed
+        let dup_pin = pinned_manifest.replacen("\"schema\":", "\"schema\":\"x\",\"schema\":", 1);
+        let err_dup_pin = parse_pinned_spec_manifest_for_embed(&dup_pin, spec_id)
+            .expect_err("duplicate JSON keys in pinned manifest must fail closed");
+        assert_eq!(err_dup_pin.code, "E_EMBED_DUPLICATE_JSON_KEY");
+
+        // N7. Forged symbol offset (non-zero offset leaving unverified prefix or disagreeing with metadata)
+        let forged_symtab = encode_sym_entry("noble_zero", 2, 4, 16, "x86_64+avx2");
+        let forged_pkg = assemble_npkg(
+            flags_v1,
+            spec_id,
+            contract_id,
+            abi_id,
+            &forged_symtab,
+            1,
+            &meta_v1,
+            &code_v1,
+            &elf_v1,
+            None,
+        );
+        let err_forged = load_verified_npkg(
+            &forged_pkg,
+            &keyless_policy,
+            HostIsaCaps::x86_64_avx2(),
+        )
+        .expect_err("forged symbol offset must fail closed");
+        assert_eq!(err_forged.code, "E_EMBED_NPKG_SYMBOL_FORGED");
+
+        // N8. Extra unverified executable byte appended in fat slice (even if signed!) MUST fail closed
+        let (fat_unverified_exec, _, _, _) =
+            build_fat_test_container(spec_id, contract_id, Some((&signer_h10, 1)), Some(0xC3));
+        let err_unv_exec = load_verified_npkg(
+            &fat_unverified_exec,
+            &EmbedAuthPolicy::PinnedLmsPublicKey(signer_h10.pubkey()),
+            HostIsaCaps::x86_64_avx512vl(),
+        )
+        .expect_err("unverified trailing executable byte in fat slice must fail closed");
+        assert_eq!(err_unv_exec.code, "E_EMBED_NPKG_UNVERIFIED_EXEC_BYTES");
+
+        // N9. Classical Ed25519 signature_kind MUST be rejected fail-closed
+        let mut bad_sig_env: serde_json::Value =
+            serde_json::from_slice(&approval_h5).expect("parse env");
+        bad_sig_env["signature_kind"] = serde_json::json!("ed25519");
+        let bad_sig_pkg = assemble_npkg(
+            flags_v1,
+            spec_id,
+            contract_id,
+            abi_id,
+            &symtab_v1,
+            1,
+            &meta_v1,
+            &code_v1,
+            &elf_v1,
+            Some(&serde_json::to_vec(&bad_sig_env).expect("vec")),
+        );
+        let err_ed25519 = load_verified_npkg(
+            &bad_sig_pkg,
+            &EmbedAuthPolicy::PinnedLmsPublicKey(signer_h5.pubkey()),
+            HostIsaCaps::x86_64_avx2(),
+        )
+        .expect_err("classical ed25519 signature_kind must be rejected");
+        assert_eq!(err_ed25519.code, "E_EMBED_LMS_INVALID_ENVELOPE");
+    }
+}
