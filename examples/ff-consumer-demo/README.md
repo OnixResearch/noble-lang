@@ -1,36 +1,42 @@
 # Noble Zero-Dependency C99 Consumer Demo
 
-This example demonstrates calling Noble's **14-symbol proof-carrying `libnoble_crypto.npkg`** (`12,967 B` `.text`, `0 B` unverified executable code, `264 B` max static stack) directly from plain C99 with:
+This example demonstrates calling Noble's proof-carrying `.npkg` bundles directly from plain C99 with:
 
 - **Zero Nix, zero Rust, zero Lean** at consumer runtime
 - **Zero `dlopen`, zero `-ldl`, zero `ld-linux.so`** dynamic linker involvement (`noble_npkg_open()` BLAKE3-verifies the entire container before `mmap(PROT_READ | PROT_EXEC)`)
+- **Explicit fail-closed CPUID gating** (`noble_npkg_detect_host_isa_caps()`): checks required ISA capabilities before calling any AVX-512VL / AVX2 / BMI1 symbol so non-AVX-512 hosts never hit raw `SIGILL`.
 
-## What `demo.c` Verifies Live (4 Verified Pipelines)
+## Shipped Proof-Carrying `.npkg` Bundles Exercised by `demo.c`
 
-1. **Official BLAKE3 7-Round SIMD Compression** (`noble_blake3_compress`):
-   - Runs verbatim Lean-proved 427-byte EVEX `vprord` compression (`8 B` stack) and verifies bit-for-bit equality against the official BLAKE3 empty-input test vector (`af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262`) in both `op=1` (64 B full output) and `op=2` (32 B CV) modes, plus fail-closed `-44` rejection with zero mutation on invalid `op`.
-2. **RFC 8439 §2.8.2 "Sunscreen" AEAD ChaCha20-Poly1305** (`noble_aead_chacha20_poly1305_seal` + `noble_aead_chacha20_poly1305_open`):
-   - Seals and opens the official RFC 8439 §2.8.2 114-byte test vector and verifies exact ciphertext and 128-bit Poly1305 tag.
-   - Flips 1 bit of ciphertext and proves fail-closed rejection (`-33`) plus complete 114-byte plaintext zero-wipe.
-3. **Post-Quantum NIST FIPS 203 ML-KEM-1024 Core Pipeline** (`noble_mlkem1024_core_pipeline`):
-   - Runs AVX2 NTT + polynomial arithmetic + constant-time Fujisaki-Okamoto shared-secret selection (`K'` on match, implicit rejection `K_bar` on 1-bit mismatch).
-4. **Post-Quantum NIST FIPS 204 ML-DSA-87 Verification Pipeline** (`noble_mldsa87_verify_pipeline`):
-   - Runs AVX2 NTT + polynomial subtraction + constant-time Algorithm 8 verification gate (accepts valid norm/hints, rejects `||z||_inf >= 524168` fail-closed with `-55`).
+1. **`libnoble_crypto.npkg`** (14 symbols, `12,967 B` `.text`, `0 B` unverified RX, `264 B` max static stack):
+   - **Official BLAKE3 7-Round SIMD Compression** (`noble_blake3_compress`, 427 B EVEX, `8 B` stack): exact empty-input KAT (`af1349b9...`) in `op=1` (64 B) and `op=2` (32 B CV) modes + fail-closed `-44` with zero mutation.
+   - **RFC 8439 §2.8.2 "Sunscreen" AEAD ChaCha20-Poly1305** (`noble_aead_chacha20_poly1305_{seal,open}`): seal + open + 1-bit ciphertext tamper reject (`-33`) & full 114-byte plaintext zero-wipe.
+   - **NIST FIPS 203 ML-KEM-1024 Core Pipeline** (`noble_mlkem1024_core_pipeline`): AVX2 NTT + polynomial arithmetic + constant-time Fujisaki-Okamoto accept (`K'`) & implicit reject (`K_bar`).
+   - **NIST FIPS 204 ML-DSA-87 Verification Pipeline** (`noble_mldsa87_verify_pipeline`): AVX2 NTT + polynomial subtraction + constant-time Alg. 8 norm/hint gate accept (`0`) & reject (`-55`).
+2. **`libnoble_parse.npkg`** (3 zero-CVE parsers, `5,368 B` `.text`, `0 B` unverified RX, `352 B` max static stack):
+   - **RFC 3629 AVX2 UTF-8 Validator** (`noble_utf8_validate_fast`, 506 B, `8 B` stack): valid 64B+ AVX2 fast-path + multi-byte UTF-8 (`0`), overlong/surrogate/`> U+10FFFF` rejection (`-2`), bad op (`-44`).
+   - **RFC 9112 HTTP/1.1 Anti-Smuggling Parser** (`noble_http1_req_parse`): valid request (`0`), CL+TE smuggling (`-7`), bare LF (`-2`), bad op (`-44`).
+   - **RFC 1035 DNS Wire Parser** (`noble_dns_wire_parse`): valid query (`0`), compression-pointer self-loop rejection (`-3`), bad op (`-44`).
+3. **`libnoble_crypto_fat.npkg`** (4-ISA Multi-ISA Fat `.npkg` under ONE canonical `spec_id`):
+   - Bundles `x86_64-avx512vl` (14 symbols, `T1_NATIVE_BYTES`), `x86_64-avx2` (9 pure-AVX2/baseline symbols including 473 B AVX2 `noble_blake3_compress`, `T1_NATIVE_BYTES`), `aarch64-neon` (freestanding `EM_AARCH64` ELF64, `T2_PORTABLE_BYTECODE`), and `wasm32` (WebAssembly 1.0 `\0asm\x01\x00\x00\x00`, `T2_PORTABLE_BYTECODE`).
+   - Demonstrates `noble_npkg_select_symbol_for_host()`, explicit per-ISA dispatch via `noble_npkg_select_symbol_for_isa()`, and fail-closed `E_NPKG_NO_COMPATIBLE_ISA` / `E_NPKG_SYMBOL_NOT_FOUND`.
 
 ## Build & Run
 
 From an unpacked consumer release bundle:
 
 ```sh
-make run
+./verify-and-run.sh
 ```
 
-Or pass an explicit `.npkg` path and any stock C99 compiler (`cc`, `gcc`, or `clang`):
+Or via `make`:
 
 ```sh
-make CC=gcc NPKG=/path/to/libnoble_crypto.npkg run
+cd examples/ff-consumer-demo && make run
 ```
 
-### Hardware Requirement
+Or pass an explicit C99 compiler (`cc`, `gcc`, or `clang`):
 
-`libnoble_crypto.npkg` executes verbatim Lean-proved x86-64 machine code targeting **`x86_64+avx2+bmi1+avx512f+avx512vl`** (`noble_blake3_compress` and `noble_aead_chacha20_poly1305_{seal,open}` use AVX-512VL; ML-KEM-1024 and ML-DSA-87 pipelines use AVX2).
+```sh
+make CC=clang run
+```

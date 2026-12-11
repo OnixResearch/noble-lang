@@ -180,7 +180,7 @@ export function blake3Hex(input) {
   return Buffer.from(blake3Bytes(input)).toString("hex");
 }
 
-function blake3Domain(domain, parts) {
+export function blake3Domain(domain, parts) {
   const enc = new TextEncoder();
   const chunks = [enc.encode(domain), new Uint8Array([0])];
   for (const p of parts) {
@@ -664,7 +664,8 @@ function alignUp(val, align) {
   return (val + (align - 1)) & ~(align - 1);
 }
 
-export function buildElf64SharedObject(kernels) {
+export function buildElf64SharedObject(kernels, options = {}) {
+  const eMachine = options.eMachine ?? 62; // EM_X86_64 = 62, EM_AARCH64 = 183
   if (!Array.isArray(kernels) || kernels.length === 0) {
     throw new Error("buildElf64SharedObject requires at least 1 kernel");
   }
@@ -790,7 +791,7 @@ export function buildElf64SharedObject(kernels) {
   // ELF64 Header
   elf.set([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0], 0); // ELF64, LSB, EV_CURRENT, SYSV
   dv.setUint16(16, 3, true);          // e_type = ET_DYN
-  dv.setUint16(18, 62, true);         // e_machine = EM_X86_64
+  dv.setUint16(18, eMachine, true);   // e_machine (default EM_X86_64 = 62)
   dv.setUint32(20, 1, true);          // e_version = EV_CURRENT
   dv.setBigUint64(24, 0n, true);      // e_entry = 0
   dv.setBigUint64(32, BigInt(phdrOff), true);

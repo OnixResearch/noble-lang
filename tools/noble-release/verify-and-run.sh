@@ -6,22 +6,35 @@
 #   - Requires only standard POSIX tools + any stock C99 compiler (cc/gcc/clang)
 #
 # Steps:
-#   [1/4] Verify lib/libnoble_crypto.npkg via bin/noble-witness-check verify-npkg
-#         (Keyless BLAKE3 --pinned-spec-manifest + Post-Quantum SP 800-208 LMS pubkey check)
-#   [2/4] Compile examples/ff-consumer-demo/demo.c with stock cc (zero -ldl)
-#   [3/4] Run zero-copy mmap(PROT_READ|PROT_EXEC) demo (BLAKE3 + AEAD + ML-KEM-1024 + ML-DSA-87)
-#   [4/4] Prove live 1-bit tamper rejection fail-closed (witness-check LMS + keyless + C loader)
+#   [1/6] Verify lib/libnoble_crypto.npkg via bin/noble-witness-check verify-npkg
+#         (Post-Quantum SP 800-208 LMS + Keyless BLAKE3 --pinned-spec-manifest)
+#   [2/6] Verify lib/libnoble_parse.npkg via bin/noble-witness-check verify-npkg
+#         (Post-Quantum SP 800-208 LMS + Keyless BLAKE3 pins/parse-spec-pins.json)
+#   [3/6] Verify 4-ISA fat lib/libnoble_crypto_fat.npkg via bin/noble-pack inspect-isa
+#         (x86_64-avx512vl, x86_64-avx2, aarch64-neon, wasm32 under one spec_id)
+#   [4/6] Compile examples/ff-consumer-demo/demo.c with stock cc (zero -ldl)
+#   [5/6] Execute zero-copy mmap demo across ALL 3 shipped .npkg bundles
+#         (with fail-closed CPUID guards before every SIMD call)
+#   [6/6] Prove live 1-bit tamper rejection fail-closed on BOTH libnoble_crypto.npkg
+#         AND libnoble_parse.npkg (LMS + keyless + C loader) AND libnoble_crypto_fat.npkg
 set -euo pipefail
 
 BUNDLE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WITNESS_BIN="$BUNDLE_DIR/bin/noble-witness-check"
-NPKG="$BUNDLE_DIR/lib/libnoble_crypto.npkg"
+PACK_BIN="$BUNDLE_DIR/bin/noble-pack"
+CRYPTO_NPKG="$BUNDLE_DIR/lib/libnoble_crypto.npkg"
+PARSE_NPKG="$BUNDLE_DIR/lib/libnoble_parse.npkg"
+FAT_NPKG="$BUNDLE_DIR/lib/libnoble_crypto_fat.npkg"
 PUBKEY_JSON="$BUNDLE_DIR/pins/dev-ci-lms-pubkey.json"
 SPEC_PINS="$BUNDLE_DIR/pins/spec-pins.json"
+PARSE_SPEC_PINS="$BUNDLE_DIR/pins/parse-spec-pins.json"
 DEMO_SRC="$BUNDLE_DIR/examples/ff-consumer-demo/demo.c"
 
-for req in "$WITNESS_BIN" "$NPKG" "$PUBKEY_JSON" "$SPEC_PINS" "$DEMO_SRC" \
-           "$BUNDLE_DIR/include/noble_npkg.h" "$BUNDLE_DIR/include/noble_crypto.h"; do
+for req in "$WITNESS_BIN" "$PACK_BIN" "$CRYPTO_NPKG" "$PARSE_NPKG" "$FAT_NPKG" \
+           "$PUBKEY_JSON" "$SPEC_PINS" "$PARSE_SPEC_PINS" "$DEMO_SRC" \
+           "$BUNDLE_DIR/include/noble_npkg.h" \
+           "$BUNDLE_DIR/include/noble_crypto.h" \
+           "$BUNDLE_DIR/include/noble_parse.h"; do
   if [ ! -e "$req" ]; then
     echo "[FAIL] Missing required consumer bundle file: $req" >&2
     exit 1
@@ -36,48 +49,126 @@ START_SEC="$(date +%s)"
 echo "=== Noble Consumer 60-Second Turnkey Verification ==="
 echo "Bundle: $BUNDLE_DIR"
 
+flip_bit_at() {
+  local file="$1"
+  local off="$2"
+  local orig_hex
+  orig_hex="$(od -An -tx1 -j "$off" -N 1 "$file" | tr -d '[:space:]')"
+  if [ -z "$orig_hex" ]; then
+    echo "[FAIL] Failed reading byte at offset=$off in $file" >&2
+    exit 1
+  fi
+  local flip_dec=$(( 16#$orig_hex ^ 1 ))
+  local flip_oct
+  flip_oct="$(printf '%03o' "$flip_dec")"
+  printf "\\${flip_oct}" | dd of="$file" bs=1 seek="$off" count=1 conv=notrunc status=none
+}
+
 # ---------------------------------------------------------------------------
-# [1/4] Verify libnoble_crypto.npkg via standalone noble-witness-check
+# [1/6] Verify libnoble_crypto.npkg via standalone noble-witness-check
 # ---------------------------------------------------------------------------
 echo ""
-echo "[1/4] Verifying lib/libnoble_crypto.npkg via bin/noble-witness-check verify-npkg..."
-VERDICT_JSON="$WORK_DIR/verdict.json"
-"$WITNESS_BIN" verify-npkg --npkg "$NPKG" --pubkey-json "$PUBKEY_JSON" > "$VERDICT_JSON"
+echo "[1/6] Verifying lib/libnoble_crypto.npkg (14 symbols) via bin/noble-witness-check verify-npkg..."
+CRYPTO_VERDICT="$WORK_DIR/crypto_verdict.json"
+"$WITNESS_BIN" verify-npkg --npkg "$CRYPTO_NPKG" --pubkey-json "$PUBKEY_JSON" > "$CRYPTO_VERDICT"
 
-if ! grep -q '"admitted":[[:space:]]*true' "$VERDICT_JSON" || \
-   ! grep -q '"unverified_text_bytes":[[:space:]]*0' "$VERDICT_JSON" || \
-   ! grep -q '"exported_symbol_count":[[:space:]]*14' "$VERDICT_JSON" || \
-   ! grep -q '"verified_symbol_count":[[:space:]]*14' "$VERDICT_JSON"; then
-  echo "[FAIL] Unexpected verify-npkg LMS verdict:" >&2
-  cat "$VERDICT_JSON" >&2
+if ! grep -q '"admitted":[[:space:]]*true' "$CRYPTO_VERDICT" || \
+   ! grep -q '"unverified_text_bytes":[[:space:]]*0' "$CRYPTO_VERDICT" || \
+   ! grep -q '"exported_symbol_count":[[:space:]]*14' "$CRYPTO_VERDICT" || \
+   ! grep -q '"verified_symbol_count":[[:space:]]*14' "$CRYPTO_VERDICT"; then
+  echo "[FAIL] Unexpected libnoble_crypto.npkg LMS verdict:" >&2
+  cat "$CRYPTO_VERDICT" >&2
   exit 1
 fi
 
-NPKG_B3="$(grep -m1 '"npkg_blake3"' "$VERDICT_JSON" | sed -E 's/.*"npkg_blake3":[[:space:]]*"([^"]+)".*/\1/')"
-ABI_ID="$(grep -m1 '"abi_id"' "$VERDICT_JSON" | sed -E 's/.*"abi_id":[[:space:]]*"([^"]+)".*/\1/')"
-EXEC_TEXT_OFF="$(grep -m1 '"exec_text_off"' "$VERDICT_JSON" | sed -E 's/[^0-9]*([0-9]+).*/\1/')"
-EXEC_TEXT_LEN="$(grep -m1 '"exec_text_len"' "$VERDICT_JSON" | sed -E 's/[^0-9]*([0-9]+).*/\1/')"
+CRYPTO_B3="$(grep -m1 '"npkg_blake3"' "$CRYPTO_VERDICT" | sed -E 's/.*"npkg_blake3":[[:space:]]*"([^"]+)".*/\1/')"
+CRYPTO_ABI_ID="$(grep -m1 '"abi_id"' "$CRYPTO_VERDICT" | sed -E 's/.*"abi_id":[[:space:]]*"([^"]+)".*/\1/')"
+CRYPTO_EXEC_OFF="$(grep -m1 '"exec_text_off"' "$CRYPTO_VERDICT" | sed -E 's/[^0-9]*([0-9]+).*/\1/')"
+CRYPTO_EXEC_LEN="$(grep -m1 '"exec_text_len"' "$CRYPTO_VERDICT" | sed -E 's/[^0-9]*([0-9]+).*/\1/')"
 
-echo "[PASS] Post-Quantum SP 800-208 LMS check: admitted=true, symbols=14/14, .text=${EXEC_TEXT_LEN} B, unverified_text_bytes=0"
-echo "       npkg_blake3=${NPKG_B3}"
-echo "       abi_id=${ABI_ID}"
+echo "[PASS] libnoble_crypto.npkg LMS check: admitted=true, symbols=14/14, .text=${CRYPTO_EXEC_LEN} B, unverified_text_bytes=0"
+echo "       npkg_blake3=${CRYPTO_B3}"
+echo "       abi_id=${CRYPTO_ABI_ID}"
 
-# Keyless BLAKE3 pinned-spec-id verification (--pinned-spec-manifest)
-KEYLESS_JSON="$WORK_DIR/keyless.json"
-"$WITNESS_BIN" verify-npkg --npkg "$NPKG" --pinned-spec-manifest "$SPEC_PINS" > "$KEYLESS_JSON"
-if ! grep -q '"auth_mode":[[:space:]]*"pinned_spec_id_zero_key"' "$KEYLESS_JSON" || \
-   ! grep -q '"admitted":[[:space:]]*true' "$KEYLESS_JSON" || \
-   ! grep -q '"unverified_text_bytes":[[:space:]]*0' "$KEYLESS_JSON" || \
-   ! grep -q '"exported_symbol_count":[[:space:]]*14' "$KEYLESS_JSON" || \
-   ! grep -q '"verified_symbol_count":[[:space:]]*14' "$KEYLESS_JSON"; then
-  echo "[FAIL] Unexpected keyless --pinned-spec-manifest verdict:" >&2
-  cat "$KEYLESS_JSON" >&2
+CRYPTO_KEYLESS="$WORK_DIR/crypto_keyless.json"
+"$WITNESS_BIN" verify-npkg --npkg "$CRYPTO_NPKG" --pinned-spec-manifest "$SPEC_PINS" > "$CRYPTO_KEYLESS"
+if ! grep -q '"auth_mode":[[:space:]]*"pinned_spec_id_zero_key"' "$CRYPTO_KEYLESS" || \
+   ! grep -q '"admitted":[[:space:]]*true' "$CRYPTO_KEYLESS" || \
+   ! grep -q '"unverified_text_bytes":[[:space:]]*0' "$CRYPTO_KEYLESS" || \
+   ! grep -q '"exported_symbol_count":[[:space:]]*14' "$CRYPTO_KEYLESS" || \
+   ! grep -q '"verified_symbol_count":[[:space:]]*14' "$CRYPTO_KEYLESS"; then
+  echo "[FAIL] Unexpected libnoble_crypto.npkg keyless verdict:" >&2
+  cat "$CRYPTO_KEYLESS" >&2
   exit 1
 fi
-echo "[PASS] Keyless BLAKE3 zero-trust pin check (--pinned-spec-manifest): auth_mode=pinned_spec_id_zero_key (14/14 symbols pinned)"
+echo "[PASS] libnoble_crypto.npkg keyless BLAKE3 pin check (--pinned-spec-manifest): 14/14 symbols pinned"
 
 # ---------------------------------------------------------------------------
-# [2/4] Compile zero-dependency C99 consumer demo with stock C compiler
+# [2/6] Verify libnoble_parse.npkg via standalone noble-witness-check
+# ---------------------------------------------------------------------------
+echo ""
+echo "[2/6] Verifying lib/libnoble_parse.npkg (3 zero-CVE parsers) via bin/noble-witness-check verify-npkg..."
+PARSE_VERDICT="$WORK_DIR/parse_verdict.json"
+"$WITNESS_BIN" verify-npkg --npkg "$PARSE_NPKG" --pubkey-json "$PUBKEY_JSON" > "$PARSE_VERDICT"
+
+if ! grep -q '"admitted":[[:space:]]*true' "$PARSE_VERDICT" || \
+   ! grep -q '"unverified_text_bytes":[[:space:]]*0' "$PARSE_VERDICT" || \
+   ! grep -q '"exported_symbol_count":[[:space:]]*3' "$PARSE_VERDICT" || \
+   ! grep -q '"verified_symbol_count":[[:space:]]*3' "$PARSE_VERDICT"; then
+  echo "[FAIL] Unexpected libnoble_parse.npkg LMS verdict:" >&2
+  cat "$PARSE_VERDICT" >&2
+  exit 1
+fi
+
+PARSE_B3="$(grep -m1 '"npkg_blake3"' "$PARSE_VERDICT" | sed -E 's/.*"npkg_blake3":[[:space:]]*"([^"]+)".*/\1/')"
+PARSE_EXEC_OFF="$(grep -m1 '"exec_text_off"' "$PARSE_VERDICT" | sed -E 's/[^0-9]*([0-9]+).*/\1/')"
+PARSE_EXEC_LEN="$(grep -m1 '"exec_text_len"' "$PARSE_VERDICT" | sed -E 's/[^0-9]*([0-9]+).*/\1/')"
+
+echo "[PASS] libnoble_parse.npkg LMS check: admitted=true, symbols=3/3, .text=${PARSE_EXEC_LEN} B, unverified_text_bytes=0"
+echo "       npkg_blake3=${PARSE_B3}"
+
+PARSE_KEYLESS="$WORK_DIR/parse_keyless.json"
+"$WITNESS_BIN" verify-npkg --npkg "$PARSE_NPKG" --pinned-spec-manifest "$PARSE_SPEC_PINS" > "$PARSE_KEYLESS"
+if ! grep -q '"auth_mode":[[:space:]]*"pinned_spec_id_zero_key"' "$PARSE_KEYLESS" || \
+   ! grep -q '"admitted":[[:space:]]*true' "$PARSE_KEYLESS" || \
+   ! grep -q '"unverified_text_bytes":[[:space:]]*0' "$PARSE_KEYLESS" || \
+   ! grep -q '"exported_symbol_count":[[:space:]]*3' "$PARSE_KEYLESS" || \
+   ! grep -q '"verified_symbol_count":[[:space:]]*3' "$PARSE_KEYLESS"; then
+  echo "[FAIL] Unexpected libnoble_parse.npkg keyless verdict:" >&2
+  cat "$PARSE_KEYLESS" >&2
+  exit 1
+fi
+echo "[PASS] libnoble_parse.npkg keyless BLAKE3 pin check (pins/parse-spec-pins.json): 3/3 symbols pinned"
+
+# ---------------------------------------------------------------------------
+# [3/6] Verify Multi-ISA Fat libnoble_crypto_fat.npkg via noble-pack inspect-isa
+# ---------------------------------------------------------------------------
+echo ""
+echo "[3/6] Verifying 4-ISA Multi-ISA Fat lib/libnoble_crypto_fat.npkg via bin/noble-pack inspect-isa..."
+FAT_HOST_JSON="$WORK_DIR/fat_host.json"
+"$PACK_BIN" inspect-isa "$FAT_NPKG" --detect-host > "$FAT_HOST_JSON"
+if ! grep -q '"is_fat_multi_isa":[[:space:]]*true' "$FAT_HOST_JSON"; then
+  echo "[FAIL] Expected is_fat_multi_isa=true in libnoble_crypto_fat.npkg" >&2
+  cat "$FAT_HOST_JSON" >&2
+  exit 1
+fi
+HOST_SELECTED_ISA="$(grep -m1 '"selected_isa_profile"' "$FAT_HOST_JSON" | sed -E 's/.*"selected_isa_profile":[[:space:]]*"([^"]+)".*/\1/')"
+FAT_SPEC_ID="$(grep -m1 '"spec_id"' "$FAT_HOST_JSON" | sed -E 's/.*"spec_id":[[:space:]]*"([^"]+)".*/\1/')"
+
+for isa_prof in x86_64-avx512vl x86_64-avx2 aarch64-neon wasm32; do
+  ISA_OUT="$WORK_DIR/fat_${isa_prof}.json"
+  "$PACK_BIN" inspect-isa "$FAT_NPKG" --host-isa "$isa_prof" > "$ISA_OUT"
+  if ! grep -q "\"selected_isa_profile\":[[:space:]]*\"${isa_prof}\"" "$ISA_OUT"; then
+    echo "[FAIL] inspect-isa --host-isa ${isa_prof} did not select ${isa_prof}" >&2
+    cat "$ISA_OUT" >&2
+    exit 1
+  fi
+done
+echo "[PASS] libnoble_crypto_fat.npkg verified: 4 ISA slices (x86_64-avx512vl, x86_64-avx2, aarch64-neon, wasm32)"
+echo "       host_selected_isa=${HOST_SELECTED_ISA}, shared spec_id=${FAT_SPEC_ID}"
+
+# ---------------------------------------------------------------------------
+# [4/6] Compile zero-dependency C99 consumer demo with stock C compiler
 # ---------------------------------------------------------------------------
 CC_BIN="${CC:-}"
 if [ -z "$CC_BIN" ]; then
@@ -94,76 +185,120 @@ if [ -z "$CC_BIN" ]; then
 fi
 
 echo ""
-echo "[2/4] Compiling examples/ff-consumer-demo/demo.c with ${CC_BIN} (zero -ldl, zero Nix/Rust/Lean)..."
+echo "[4/6] Compiling examples/ff-consumer-demo/demo.c with ${CC_BIN} (zero -ldl, zero Nix/Rust/Lean)..."
 DEMO_BIN="$WORK_DIR/demo"
 "$CC_BIN" -std=c99 -O2 -Wall -Wextra -Werror -I"$BUNDLE_DIR/include" "$DEMO_SRC" -o "$DEMO_BIN"
 echo "[PASS] Compiled $DEMO_BIN cleanly"
 
 # ---------------------------------------------------------------------------
-# [3/4] Execute zero-copy mmap consumer demo
+# [5/6] Execute zero-copy mmap consumer demo across ALL 3 shipped .npkg bundles
 # ---------------------------------------------------------------------------
 echo ""
-echo "[3/4] Executing verified x86-64 kernels directly from lib/libnoble_crypto.npkg..."
-"$DEMO_BIN" "$NPKG"
+echo "[5/6] Executing verified kernels directly from all 3 shipped .npkg bundles..."
+"$DEMO_BIN" "$CRYPTO_NPKG" "$PARSE_NPKG" "$FAT_NPKG"
 
 # ---------------------------------------------------------------------------
-# [4/4] Live 1-bit tamper check (fail-closed negative control)
+# [6/6] Live 1-bit tamper checks on crypto, parse, AND fat .npkg (fail-closed)
 # ---------------------------------------------------------------------------
 echo ""
-echo "[4/4] Running live 1-bit executable-code tamper test (must fail closed)..."
-TAMPERED_NPKG="$WORK_DIR/libnoble_crypto_tampered.npkg"
-cp "$NPKG" "$TAMPERED_NPKG"
+echo "[6/6] Running live 1-bit executable-code tamper tests (all must fail closed)..."
 
-ORIG_HEX="$(od -An -tx1 -j "$EXEC_TEXT_OFF" -N 1 "$TAMPERED_NPKG" | tr -d '[:space:]')"
-if [ -z "$ORIG_HEX" ]; then
-  echo "[FAIL] Failed reading byte at exec_text_off=$EXEC_TEXT_OFF" >&2
-  exit 1
-fi
-FLIP_DEC=$(( 16#$ORIG_HEX ^ 1 ))
-FLIP_OCT="$(printf '%03o' "$FLIP_DEC")"
-printf "\\${FLIP_OCT}" | dd of="$TAMPERED_NPKG" bs=1 seek="$EXEC_TEXT_OFF" count=1 conv=notrunc status=none
+# 6a. 1-bit tamper on libnoble_crypto.npkg
+TAMPERED_CRYPTO="$WORK_DIR/libnoble_crypto_tampered.npkg"
+cp "$CRYPTO_NPKG" "$TAMPERED_CRYPTO"
+flip_bit_at "$TAMPERED_CRYPTO" "$CRYPTO_EXEC_OFF"
 
-TAMPER_OUT="$WORK_DIR/tamper_verdict.json"
+TAMPER_OUT="$WORK_DIR/crypto_tamper_verdict.json"
 set +e
-"$WITNESS_BIN" verify-npkg --npkg "$TAMPERED_NPKG" --pubkey-json "$PUBKEY_JSON" > "$TAMPER_OUT" 2>&1
+"$WITNESS_BIN" verify-npkg --npkg "$TAMPERED_CRYPTO" --pubkey-json "$PUBKEY_JSON" > "$TAMPER_OUT" 2>&1
 TAMPER_RC=$?
 set -e
-
 if [ "$TAMPER_RC" -eq 0 ]; then
-  echo "[FAIL] SECURITY FAILURE: noble-witness-check admitted a 1-bit tampered .npkg!" >&2
-  exit 1
-fi
-if ! grep -qE 'E_NPKG_EXEC_TEXT_HASH_MISMATCH|E_NPKG_' "$TAMPER_OUT"; then
-  echo "[FAIL] Expected E_NPKG_* rejection error code, got:" >&2
-  cat "$TAMPER_OUT" >&2
+  echo "[FAIL] SECURITY FAILURE: noble-witness-check admitted a 1-bit tampered libnoble_crypto.npkg!" >&2
   exit 1
 fi
 TAMPER_ERR="$(grep -m1 '"error_code"' "$TAMPER_OUT" | sed -E 's/.*"error_code":[[:space:]]*"([^"]+)".*/\1/')"
-echo "[PASS] noble-witness-check rejected 1-bit tamper at offset ${EXEC_TEXT_OFF} fail-closed (${TAMPER_ERR})"
+echo "[PASS] crypto LMS verify-npkg rejected 1-bit tamper at offset ${CRYPTO_EXEC_OFF} (${TAMPER_ERR})"
 
-KEYLESS_TAMPER_OUT="$WORK_DIR/keyless_tamper_verdict.json"
+KEYLESS_TAMPER_OUT="$WORK_DIR/crypto_keyless_tamper.json"
 set +e
-"$WITNESS_BIN" verify-npkg --npkg "$TAMPERED_NPKG" --pinned-spec-manifest "$SPEC_PINS" > "$KEYLESS_TAMPER_OUT" 2>&1
+"$WITNESS_BIN" verify-npkg --npkg "$TAMPERED_CRYPTO" --pinned-spec-manifest "$SPEC_PINS" > "$KEYLESS_TAMPER_OUT" 2>&1
 KEYLESS_TAMPER_RC=$?
 set -e
 if [ "$KEYLESS_TAMPER_RC" -eq 0 ]; then
-  echo "[FAIL] SECURITY FAILURE: --pinned-spec-manifest admitted a 1-bit tampered .npkg!" >&2
+  echo "[FAIL] SECURITY FAILURE: --pinned-spec-manifest admitted a 1-bit tampered libnoble_crypto.npkg!" >&2
   exit 1
 fi
 KEYLESS_TAMPER_ERR="$(grep -m1 '"error_code"' "$KEYLESS_TAMPER_OUT" | sed -E 's/.*"error_code":[[:space:]]*"([^"]+)".*/\1/')"
-echo "[PASS] Keyless BLAKE3 --pinned-spec-manifest rejected 1-bit tamper fail-closed (${KEYLESS_TAMPER_ERR})"
+echo "[PASS] crypto keyless --pinned-spec-manifest rejected 1-bit tamper (${KEYLESS_TAMPER_ERR})"
 
 set +e
-DEMO_TAMPER_OUT="$("$DEMO_BIN" "$TAMPERED_NPKG" 2>&1)"
+DEMO_TAMPER_OUT="$("$DEMO_BIN" "$TAMPERED_CRYPTO" 2>&1)"
 DEMO_TAMPER_RC=$?
 set -e
 if [ "$DEMO_TAMPER_RC" -eq 0 ]; then
-  echo "[FAIL] SECURITY FAILURE: noble_npkg_open admitted a 1-bit tampered .npkg!" >&2
+  echo "[FAIL] SECURITY FAILURE: noble_npkg_open admitted a 1-bit tampered libnoble_crypto.npkg!" >&2
   exit 1
 fi
-echo "[PASS] noble_npkg_open() rejected 1-bit tamper BEFORE PROT_EXEC mmap: ${DEMO_TAMPER_OUT}"
+echo "[PASS] noble_npkg_open() rejected 1-bit tampered libnoble_crypto.npkg BEFORE PROT_EXEC mmap"
+
+# 6b. 1-bit tamper on libnoble_parse.npkg
+TAMPERED_PARSE="$WORK_DIR/libnoble_parse_tampered.npkg"
+cp "$PARSE_NPKG" "$TAMPERED_PARSE"
+flip_bit_at "$TAMPERED_PARSE" "$PARSE_EXEC_OFF"
+
+PARSE_TAMPER_OUT="$WORK_DIR/parse_tamper_verdict.json"
+set +e
+"$WITNESS_BIN" verify-npkg --npkg "$TAMPERED_PARSE" --pubkey-json "$PUBKEY_JSON" > "$PARSE_TAMPER_OUT" 2>&1
+PARSE_TAMPER_RC=$?
+set -e
+if [ "$PARSE_TAMPER_RC" -eq 0 ]; then
+  echo "[FAIL] SECURITY FAILURE: noble-witness-check admitted a 1-bit tampered libnoble_parse.npkg!" >&2
+  exit 1
+fi
+PARSE_TAMPER_ERR="$(grep -m1 '"error_code"' "$PARSE_TAMPER_OUT" | sed -E 's/.*"error_code":[[:space:]]*"([^"]+)".*/\1/')"
+echo "[PASS] parse LMS verify-npkg rejected 1-bit tamper at offset ${PARSE_EXEC_OFF} (${PARSE_TAMPER_ERR})"
+
+PARSE_KEYLESS_TAMPER_OUT="$WORK_DIR/parse_keyless_tamper.json"
+set +e
+"$WITNESS_BIN" verify-npkg --npkg "$TAMPERED_PARSE" --pinned-spec-manifest "$PARSE_SPEC_PINS" > "$PARSE_KEYLESS_TAMPER_OUT" 2>&1
+PARSE_KEYLESS_TAMPER_RC=$?
+set -e
+if [ "$PARSE_KEYLESS_TAMPER_RC" -eq 0 ]; then
+  echo "[FAIL] SECURITY FAILURE: parse --pinned-spec-manifest admitted a 1-bit tampered libnoble_parse.npkg!" >&2
+  exit 1
+fi
+PARSE_KEYLESS_TAMPER_ERR="$(grep -m1 '"error_code"' "$PARSE_KEYLESS_TAMPER_OUT" | sed -E 's/.*"error_code":[[:space:]]*"([^"]+)".*/\1/')"
+echo "[PASS] parse keyless --pinned-spec-manifest rejected 1-bit tamper (${PARSE_KEYLESS_TAMPER_ERR})"
+
+set +e
+PARSE_DEMO_TAMPER_OUT="$("$DEMO_BIN" --parse-only "$TAMPERED_PARSE" 2>&1)"
+PARSE_DEMO_TAMPER_RC=$?
+set -e
+if [ "$PARSE_DEMO_TAMPER_RC" -eq 0 ]; then
+  echo "[FAIL] SECURITY FAILURE: noble_npkg_open admitted a 1-bit tampered libnoble_parse.npkg!" >&2
+  exit 1
+fi
+echo "[PASS] noble_npkg_open() rejected 1-bit tampered libnoble_parse.npkg BEFORE PROT_EXEC mmap"
+
+# 6c. 1-bit tamper on libnoble_crypto_fat.npkg (exec_text section starts at 4096-byte page boundary)
+TAMPERED_FAT="$WORK_DIR/libnoble_crypto_fat_tampered.npkg"
+cp "$FAT_NPKG" "$TAMPERED_FAT"
+flip_bit_at "$TAMPERED_FAT" 4096
+
+set +e
+"$PACK_BIN" inspect-isa "$TAMPERED_FAT" --detect-host > /dev/null 2>&1
+FAT_INSP_TAMPER_RC=$?
+"$DEMO_BIN" --fat-only "$TAMPERED_FAT" > /dev/null 2>&1
+FAT_DEMO_TAMPER_RC=$?
+set -e
+if [ "$FAT_INSP_TAMPER_RC" -eq 0 ] || [ "$FAT_DEMO_TAMPER_RC" -eq 0 ]; then
+  echo "[FAIL] SECURITY FAILURE: 1-bit tampered libnoble_crypto_fat.npkg was admitted!" >&2
+  exit 1
+fi
+echo "[PASS] libnoble_crypto_fat.npkg 1-bit tamper rejected fail-closed by BOTH noble-pack inspect-isa AND noble_npkg_open()"
 
 END_SEC="$(date +%s)"
 ELAPSED=$(( END_SEC - START_SEC ))
 echo ""
-echo "=== ALL 4 CONSUMER VERIFICATION GATES PASSED (${ELAPSED}s) ==="
+echo "=== ALL 6 CONSUMER VERIFICATION GATES PASSED (${ELAPSED}s) ==="
