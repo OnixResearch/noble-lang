@@ -485,9 +485,24 @@ static int run_fat_bundle(const char *path, uint32_t host_caps) {
 
     if (!p_512 || !sym_512 || strcmp(sym_512->isa, "x86_64-avx512vl") != 0 ||
         !p_avx2 || !sym_avx2 || strcmp(sym_avx2->isa, "x86_64-avx2") != 0 ||
-        !p_arm || !sym_arm || strcmp(sym_arm->isa, "aarch64-neon") != 0 || sym_arm->size == 0u ||
+        !p_arm || !sym_arm || strcmp(sym_arm->isa, "aarch64-neon") != 0 ||
+        sym_arm->size != 448u || sym_arm->stack_bound != 0u ||
         !p_wasm || !sym_wasm || strcmp(sym_wasm->isa, "wasm32") != 0) {
         fprintf(stderr, "[FAIL] Multi-ISA fat slice resolution mismatch in %s\n", path);
+        noble_npkg_close(&pkg);
+        return 0;
+    }
+
+    /* Verify exact triple-kernel-proved AArch64 T1_NATIVE_BYTES slice BLAKE3 (448 B) */
+    uint8_t arm_exp_b3[32];
+    uint8_t arm_got_b3[32];
+    if (!hex2bin("9f06a7b64cfe4824c1dd3a922216294a4a10c0ced9548c6daf69e78460a5ae9a", arm_exp_b3, 32)) {
+        noble_npkg_close(&pkg);
+        return 0;
+    }
+    noble_npkg_blake3((const uint8_t *)p_arm, (size_t)sym_arm->size, arm_got_b3);
+    if (memcmp(arm_got_b3, arm_exp_b3, 32) != 0) {
+        fprintf(stderr, "[FAIL] aarch64-neon T1_NATIVE_BYTES slice BLAKE3 mismatch in %s\n", path);
         noble_npkg_close(&pkg);
         return 0;
     }
@@ -541,7 +556,7 @@ static int run_fat_bundle(const char *path, uint32_t host_caps) {
         }
     }
 
-    printf("[PASS] Multi-ISA Fat Dispatch: x86_64-avx512vl (%u B) + x86_64-avx2 (%u B) + aarch64-neon (%u B) + wasm32 (%u B \\0asm) + fail-closed\n",
+    printf("[PASS] Multi-ISA Fat Dispatch: x86_64-avx512vl (%u B T1) + x86_64-avx2 (%u B T1) + aarch64-neon (%u B T1_NATIVE_BYTES, BLAKE3 pinned) + wasm32 (%u B \\0asm) + fail-closed\n",
            (unsigned)sym_512->size, (unsigned)sym_avx2->size,
            (unsigned)sym_arm->size, (unsigned)sym_wasm->size);
     noble_npkg_close(&pkg);

@@ -15,6 +15,7 @@
 #          0 unverified RX) via BOTH keyless BLAKE3 `--pinned-spec-manifest` AND
 #          PQ SP 800-208 LMS
 #        - `bin/noble-pack inspect-isa` PASS on 4-ISA `libnoble_crypto_fat.npkg`
+#          (multi-ISA T1_NATIVE_BYTES: x86_64-avx512vl + x86_64-avx2 + aarch64-neon 448 B)
 #        - Compiles `examples/ff-consumer-demo/demo.c` with stock `cc` (zero `-ldl`)
 #        - Runs zero-copy `mmap` crypto + parser + multi-ISA fat dispatch demo PASS
 #        - Live 1-bit tamper checks rejected fail-closed on ALL 3 `.npkg` bundles PASS

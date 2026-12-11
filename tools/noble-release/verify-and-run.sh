@@ -155,6 +155,7 @@ fi
 HOST_SELECTED_ISA="$(grep -m1 '"selected_isa_profile"' "$FAT_HOST_JSON" | sed -E 's/.*"selected_isa_profile":[[:space:]]*"([^"]+)".*/\1/')"
 FAT_SPEC_ID="$(grep -m1 '"spec_id"' "$FAT_HOST_JSON" | sed -E 's/.*"spec_id":[[:space:]]*"([^"]+)".*/\1/')"
 
+EXPECTED_AARCH64_BLAKE3="9f06a7b64cfe4824c1dd3a922216294a4a10c0ced9548c6daf69e78460a5ae9a"
 for isa_prof in x86_64-avx512vl x86_64-avx2 aarch64-neon wasm32; do
   ISA_OUT="$WORK_DIR/fat_${isa_prof}.json"
   "$PACK_BIN" inspect-isa "$FAT_NPKG" --host-isa "$isa_prof" > "$ISA_OUT"
@@ -163,9 +164,19 @@ for isa_prof in x86_64-avx512vl x86_64-avx2 aarch64-neon wasm32; do
     cat "$ISA_OUT" >&2
     exit 1
   fi
+  if [ "$isa_prof" = "aarch64-neon" ]; then
+    if ! grep -q "\"verification_tier\":[[:space:]]*\"T1_NATIVE_BYTES\"" "$ISA_OUT" || \
+       ! grep -q "\"exec_blake3\":[[:space:]]*\"${EXPECTED_AARCH64_BLAKE3}\"" "$ISA_OUT" || \
+       ! grep -q "\"size_bytes\":[[:space:]]*448" "$ISA_OUT"; then
+      echo "[FAIL] aarch64-neon slice in libnoble_crypto_fat.npkg failed T1_NATIVE_BYTES / 448 B / BLAKE3 pin check" >&2
+      cat "$ISA_OUT" >&2
+      exit 1
+    fi
+  fi
 done
-echo "[PASS] libnoble_crypto_fat.npkg verified: 4 ISA slices (x86_64-avx512vl, x86_64-avx2, aarch64-neon, wasm32)"
+echo "[PASS] libnoble_crypto_fat.npkg verified: 4 ISA slices (x86_64-avx512vl T1, x86_64-avx2 T1, aarch64-neon 448 B T1_NATIVE_BYTES, wasm32 T2)"
 echo "       host_selected_isa=${HOST_SELECTED_ISA}, shared spec_id=${FAT_SPEC_ID}"
+echo "       aarch64-neon exec_blake3=${EXPECTED_AARCH64_BLAKE3}"
 
 # ---------------------------------------------------------------------------
 # [4/6] Compile zero-dependency C99 consumer demo with stock C compiler
