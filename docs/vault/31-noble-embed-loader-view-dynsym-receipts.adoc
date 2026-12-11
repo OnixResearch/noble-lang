@@ -1,0 +1,33 @@
+= `noble-embed` Reads Dynamic Exports Through `PT_DYNAMIC` and Loads the Shipped Packages
+:scope: noble
+:milestone: noble-embed-loader-view-dynsym
+:status: verified
+
+== 1. Finding (Vault 30 §4, Audit F11)
+
+`noble-embed` rejected every package in the release bundle before authentication. For x86-64 `ET_DYN` payloads with `PT_DYNAMIC` it called noble-pcc's `extract_elf_dynamic_symbol_text_loader_view_only`, which requires a `.dynsym` section header and failed with `E_PCC_DYNSYM_MISSING`; the release packer writes only `.text` and `.shstrtab` section headers. AArch64 dynamic payloads had no export check at all: on the pre-fix tree, an AArch64 payload whose dynamic symbol table placed `helper` inside `entry` was admitted.
+
+== 2. Fix
+
+* New private module `crates/noble-embed/src/loader_view.rs` reads exports the way the dynamic loader does: `DT_SYMTAB`, `DT_STRTAB` and `DT_STRSZ` mapped through non-executable `PT_LOAD`s, and `DT_HASH` for the symbol count and for name lookup. This is the same approach `noble-witness-check verify-npkg` takes.
+* The exported `STT_FUNC` symbols must be exactly the slice's `.npkg` symbols, at the same addresses and sizes, in both directions, and each must be reachable through `DT_HASH`.
+* Refused: `IFUNC`, weak, hidden, undefined or duplicate symbols; non-function symbols inside the executable segment; loader tables inside the executable segment; dynamic tags other than `DT_HASH`, `DT_STRTAB`, `DT_SYMTAB`, `DT_STRSZ`, `DT_SYMENT` and `DT_SONAME` (so `DT_GNU_HASH` too); program headers other than `PT_NULL`, `PT_LOAD`, `PT_DYNAMIC` and one non-executable `PT_GNU_STACK`; overlapping `PT_LOAD`s.
+* Routing: x86-64 payloads that carry a `.dynsym` section header keep noble-pcc's section-versus-loader cross-check, unchanged. x86-64 payloads without one, and all AArch64 dynamic payloads, use the new check.
+* noble-pcc is unchanged: its extractor is strict by design, and its production-LOC ceiling is untouched.
+
+== 3. Receipts
+
+* `crates/noble-embed/tests/loader_view_dynsym.rs` `8/8` PASS. On the pre-fix tree `7/8` fail, including the release-shaped x86-64 payload being rejected and the AArch64 payload with a moved export being admitted.
+* `cargo test --locked -p noble-embed`: `19` passed, `0` failed, `0` ignored.
+* Mutation checks: dropping the extra-export check, the `DT_HASH` reachability check, the address comparison, or the AArch64 routing each fails at least one test.
+* Real release bundle (built for vault 29), keyless with the shipped v2 pin files: `libnoble_crypto.npkg` (AVX-512 host, `14` symbols), `libnoble_parse.npkg` (AVX2 host, `3` symbols) and `libnoble_crypto_fat.npkg` (AVX-512 host) load with `0` unverified bytes. Each native slice of the fat package (`x86_64-avx512vl` at offset `0`, `x86_64-avx2` at `16,384`, `aarch64-neon` at `28,672`) loads on its host with pins derived from that slice. Changing one offset in the shipped pin file by one byte is refused with `E_EMBED_NPKG_SYMBOL_OFFSET_MISMATCH`.
+* `cargo clippy -p noble-embed --all-targets`: no findings in the new code. `./scripts/check-tcb-hygiene.sh` `10/10` PASS; rule ledger PASS; workspace `cargo check --all-targets` clean.
+
+== 4. Honest Boundaries Still Open
+
+* LMS mode still cannot load the shipped packages. Their approval sections use `noble-lms-boundary-package-envelope/v1`, which `noble-witness-check` verifies, while `noble-embed`'s `.npkg` LMS mode accepts only `noble-lms-npkg-envelope/v1` (`E_EMBED_LMS_INVALID_ENVELOPE`). The fat package carries no approval (`E_EMBED_LMS_MISSING_APPROVAL`).
+* The bundle ships one keyless pin file per single-ISA package. A consumer pinning the fat package's AVX2 or AArch64 slice has to derive pins for that slice.
+* Payloads checked through `PT_DYNAMIC` alone are not compared with their section headers, so tools that read section headers may list different symbols.
+* No CI job loads the release bundle through `noble-embed`.
+
+Upstream Friction: none

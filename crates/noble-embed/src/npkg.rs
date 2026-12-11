@@ -13,6 +13,9 @@
 //! - Private-constructor, ZERO-`Deserialize`, ZERO-`Default` witness type [`VerifiedNpkgBinding`].
 //! - Strict duplicate-key-rejecting JSON parsing (`E_EMBED_DUPLICATE_JSON_KEY`) on all JSON inputs.
 //! - Enforces `unverified_text_bytes == 0` across every native executable slice.
+//! - A dynamic ELF payload must export exactly its slice's symbols, as the dynamic loader
+//!   resolves them through `PT_DYNAMIC` and `DT_HASH` (plus noble-pcc's `.dynsym` section
+//!   cross-check on x86-64 payloads that carry that section).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -25,6 +28,7 @@ use noble_pcc::pqc_lms::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::loader_view::{has_dynsym_section, verify_dynamic_exports, ExpectedExport};
 use crate::{
     decode_hex_32, load_admitted_boundary_package_pinned, parse_strict_json_object, read_i64_le,
     read_u16_le, read_u32_le, read_u64_le, ContractPin, EmbedError, BOUNDARY_PACKAGE_SCHEMA,
@@ -1583,40 +1587,32 @@ fn audit_native_elf64_slice_zero_unverified(
         ));
     }
 
-    // If dynamic x86_64 ET_DYN with PT_DYNAMIC, verify LoaderImage + loader-view .dynsym!
-    if e_type == ELF_ET_DYN && has_dynamic && matches!(arch, TargetArch::X86_64) {
-        let _ = LoaderImage::<DynamicCarrier>::from_bytes(elf_bytes.to_vec(), 0).map_err(|e| {
-            EmbedError::new(
-                "E_EMBED_LOADER_IMAGE",
-                format!("LoaderImage<DynamicCarrier> rejected .npkg ELF: {e}"),
-            )
-        })?;
-        for sym in slice_syms {
-            let extracted = extract_elf_dynamic_symbol_text_loader_view_only(
-                elf_bytes,
-                &sym.name,
-                MAX_DYNSYM_TEXT_BYTES,
-            )
-            .map_err(|e| {
-                EmbedError::new(
-                    "E_EMBED_NPKG_SYMBOL_FORGED",
-                    format!("ELF .dynsym lookup failed for `{}`: {e}", sym.name),
-                )
-            })?;
-            let rel_off = u64::from(sym.offset).checked_sub(slice_exec_base).ok_or_else(|| {
-                EmbedError::new("E_EMBED_NPKG_SYMBOL_FORGED", "symbol offset < slice base")
-            })?;
-            let expected_va = text_vaddr.checked_add(rel_off).ok_or_else(|| {
-                EmbedError::new("E_EMBED_NPKG_SYMBOL_FORGED", "symbol vaddr overflow")
-            })?;
-            let sym_size_usize = usize::try_from(sym.size).map_err(|_| {
-                EmbedError::new("E_EMBED_NPKG_SYMBOL_FORGED", "symbol size overflows usize")
-            })?;
-            if extracted.vaddr != expected_va || extracted.bytes.len() != sym_size_usize {
-                return Err(EmbedError::new(
-                    "E_EMBED_NPKG_SYMBOL_FORGED",
-                    format!("symbol `{}` offset/size disagrees with ELF .dynsym", sym.name),
-                ));
+    // A dynamic ET_DYN payload must export exactly the slice's symbols, as a dynamic loader
+    // resolves them. x86-64 payloads that carry a `.dynsym` section header also get noble-pcc's
+    // section-versus-loader cross-check. Payloads without one (the release packer writes only
+    // `.text` and `.shstrtab`) and AArch64 payloads are checked through `PT_DYNAMIC` alone.
+    if e_type == ELF_ET_DYN && has_dynamic {
+        match arch {
+            TargetArch::X86_64 => {
+                let _ = LoaderImage::<DynamicCarrier>::from_bytes(elf_bytes.to_vec(), 0).map_err(|e| {
+                    EmbedError::new(
+                        "E_EMBED_LOADER_IMAGE",
+                        format!("LoaderImage<DynamicCarrier> rejected .npkg ELF: {e}"),
+                    )
+                })?;
+                if has_dynsym_section(elf_bytes)? {
+                    verify_symbols_via_dynsym_section(elf_bytes, text_vaddr, slice_exec_base, slice_syms)?;
+                } else {
+                    let expected = expected_dynamic_exports(text_vaddr, slice_exec_base, slice_syms)?;
+                    verify_dynamic_exports(elf_bytes, &expected, MAX_DYNSYM_TEXT_BYTES)?;
+                }
+            }
+            TargetArch::Aarch64 => {
+                let expected = expected_dynamic_exports(text_vaddr, slice_exec_base, slice_syms)?;
+                verify_dynamic_exports(elf_bytes, &expected, MAX_DYNSYM_TEXT_BYTES)?;
+            }
+            TargetArch::Wasm32 => {
+                return Err(EmbedError::new("E_EMBED_ELF_ARCH", "wasm32 slices carry no ELF payload"));
             }
         }
     }
@@ -1624,6 +1620,81 @@ fn audit_native_elf64_slice_zero_unverified(
     // Enforce unverified_text_bytes == 0 across the entire slice exec_text:
     // union of non-overlapping symbol spans must cover exec_slice with ONLY bounded
     // alignment padding in any gap or tail.
+    check_exec_coverage(arch, exec_slice, slice_exec_base, slice_syms)
+}
+
+/// Where each slice symbol must sit in the ELF's loaded image: `text_vaddr` plus its offset
+/// inside the slice's `exec_text`.
+fn expected_dynamic_exports(
+    text_vaddr: u64,
+    slice_exec_base: u64,
+    slice_syms: &[FlatSym],
+) -> Result<Vec<ExpectedExport<'_>>, EmbedError> {
+    slice_syms
+        .iter()
+        .map(|sym| {
+            let rel_off = u64::from(sym.offset).checked_sub(slice_exec_base).ok_or_else(|| {
+                EmbedError::new("E_EMBED_NPKG_SYMBOL_FORGED", "symbol offset < slice base")
+            })?;
+            let vaddr = text_vaddr.checked_add(rel_off).ok_or_else(|| {
+                EmbedError::new("E_EMBED_NPKG_SYMBOL_FORGED", "symbol vaddr overflow")
+            })?;
+            Ok(ExpectedExport {
+                name: &sym.name,
+                vaddr,
+                size: u64::from(sym.size),
+            })
+        })
+        .collect()
+}
+
+/// noble-pcc's strict extractor: requires a `.dynsym` section and cross-checks it against the
+/// loader view, then each slice symbol must sit where its `.dynsym` entry says.
+fn verify_symbols_via_dynsym_section(
+    elf_bytes: &[u8],
+    text_vaddr: u64,
+    slice_exec_base: u64,
+    slice_syms: &[FlatSym],
+) -> Result<(), EmbedError> {
+    for sym in slice_syms {
+        let extracted = extract_elf_dynamic_symbol_text_loader_view_only(
+            elf_bytes,
+            &sym.name,
+            MAX_DYNSYM_TEXT_BYTES,
+        )
+        .map_err(|e| {
+            EmbedError::new(
+                "E_EMBED_NPKG_SYMBOL_FORGED",
+                format!("ELF .dynsym lookup failed for `{}`: {e}", sym.name),
+            )
+        })?;
+        let rel_off = u64::from(sym.offset).checked_sub(slice_exec_base).ok_or_else(|| {
+            EmbedError::new("E_EMBED_NPKG_SYMBOL_FORGED", "symbol offset < slice base")
+        })?;
+        let expected_va = text_vaddr.checked_add(rel_off).ok_or_else(|| {
+            EmbedError::new("E_EMBED_NPKG_SYMBOL_FORGED", "symbol vaddr overflow")
+        })?;
+        let sym_size_usize = usize::try_from(sym.size).map_err(|_| {
+            EmbedError::new("E_EMBED_NPKG_SYMBOL_FORGED", "symbol size overflows usize")
+        })?;
+        if extracted.vaddr != expected_va || extracted.bytes.len() != sym_size_usize {
+            return Err(EmbedError::new(
+                "E_EMBED_NPKG_SYMBOL_FORGED",
+                format!("symbol `{}` offset/size disagrees with ELF .dynsym", sym.name),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// `unverified_text_bytes == 0`: the slice's symbol spans must cover its whole `exec_text`,
+/// apart from bounded alignment padding in gaps and at the tail.
+fn check_exec_coverage(
+    arch: TargetArch,
+    exec_slice: &[u8],
+    slice_exec_base: u64,
+    slice_syms: &[FlatSym],
+) -> Result<(), EmbedError> {
     if slice_syms.is_empty() {
         return Err(EmbedError::new(
             "E_EMBED_NPKG_UNVERIFIED_EXEC_BYTES",
