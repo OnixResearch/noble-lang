@@ -27,9 +27,8 @@ use noble_pcc::release::option_b_stmt_builder::{
 };
 use noble_pcc::release::receipt::VerificationDepth;
 use noble_pcc::release::spec_manifest::{verify_spec_profile_manifest_json, BoundObligationSexp};
-use noble_ssa::nssa_call_ir::{parse_strict_json_object, CalleeRegistry};
-use noble_ssa::nssa_store_world_ir::parse_store_world_ssa;
-use noble_ssa::os_roles::SwImportId;
+use noble_pcc::strict_json::parse_strict_json_object;
+use noble_ssa_ast::{parse_store_world_ssa_with_resolver, BuiltinCalleeResolver, SwImportId};
 use serde::Serialize;
 
 use crate::{
@@ -530,7 +529,7 @@ pub fn verify_option_b_export_standalone(
     // trusted consumer, enforce `parsed.ssa_blake3() == candidate_ssa_blake3`, and bind the
     // canonical `StoreWorldProg` and `StoreWorldEntryPre` value ASTs via `ExactDefValueAst`.
     if let Some(ssa_src) = ssa_source {
-        let parsed = parse_store_world_ssa(ssa_src, &CalleeRegistry::with_builtin_proved_kernels())
+        let parsed = parse_store_world_ssa_with_resolver(ssa_src, &BuiltinCalleeResolver::with_builtin_proved_kernels())
             .map_err(|e| werr("E_OPTB_SSA_PARSE_FAILED", format!("failed parsing --ssa source: {e:?}")))?;
         let parsed_ssa_b3 = decode_strict_hex_32(parsed.ssa_blake3(), "parsed_ssa_blake3")?;
         if parsed_ssa_b3 != candidate_ssa_blake3 {

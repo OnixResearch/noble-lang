@@ -37,9 +37,9 @@ use noble_pcc::release::{
     PinnedToolchain, ReleaseChecker, ReleasePolicy, UntrustedReceipt, RELEASE_NANODA_STACK_BYTES,
     RELEASE_RECEIPT_SCHEMA, RELEASE_TRUST_MODEL,
 };
-use noble_ssa::nssa_call_ir::{CalleeRegistry, LoadWidth, ScalarBinOp};
-use noble_ssa::nssa_store_world_ir::{
-    parse_store_world_ssa, MemRegionClass, StoreWidth, StoreWorldEntryPre, StoreWorldSsaProgram,
+use noble_ssa_ast::{BuiltinCalleeResolver, LoadWidth, ScalarBinOp};
+use noble_ssa_ast::{
+    parse_store_world_ssa_with_resolver, MemRegionClass, StoreWidth, StoreWorldEntryPre, StoreWorldSsaProgram,
     StoreWorldStmt, WritableTableExtent,
 };
 
@@ -1592,7 +1592,7 @@ fn chacha20_poly1305_ssa_identity_preflight_and_negative_controls() {
     let root = repo_root();
     let ssa_path = root.join("kernels/crypto/rfc8439_ct_verify.nssa");
     let ssa_src = fs::read_to_string(&ssa_path).expect("read kernels/crypto/rfc8439_ct_verify.nssa");
-    let parsed = parse_store_world_ssa(&ssa_src, &CalleeRegistry::with_builtin_proved_kernels())
+    let parsed = parse_store_world_ssa_with_resolver(&ssa_src, &BuiltinCalleeResolver::with_builtin_proved_kernels())
         .expect("parse kernels/crypto/rfc8439_ct_verify.nssa as StoreWorldSsaProgram");
     assert_eq!(parsed.fn_name(), "rfc8439_ct_verify_exec");
     assert_eq!(parsed.num_slots(), 16);
@@ -1725,7 +1725,7 @@ fn live_chacha20_poly1305_certify_option_b_boundary_ledger_and_tamper_controls()
 
     let ssa_src = fs::read_to_string(root.join("kernels/crypto/rfc8439_ct_verify.nssa"))
         .expect("read kernels/crypto/rfc8439_ct_verify.nssa");
-    let parsed = parse_store_world_ssa(&ssa_src, &CalleeRegistry::with_builtin_proved_kernels())
+    let parsed = parse_store_world_ssa_with_resolver(&ssa_src, &BuiltinCalleeResolver::with_builtin_proved_kernels())
         .expect("parse kernels/crypto/rfc8439_ct_verify.nssa");
     let binding = aead_target_binding(&parsed);
     let expected_ast = expected_aead_sw_pcc_sound_ast();

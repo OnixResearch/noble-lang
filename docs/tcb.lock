@@ -6,7 +6,8 @@
     "noble-lower",
     "noble-research",
     "noble-pcc-legacy",
-    "noble-embed"
+    "noble-embed",
+    "noble-ssa"
   ],
   "workspace_tcb_crates": [
     {
@@ -23,20 +24,18 @@
       "direct_external_deps": []
     },
     {
-      "name": "noble-ssa",
+      "name": "noble-ssa-ast",
       "version": "0.1.0",
-      "manifest_path": "crates/noble-ssa/Cargo.toml",
+      "manifest_path": "crates/noble-ssa-ast/Cargo.toml",
       "root_files": [
-        "crates/noble-ssa/src/lib.rs"
+        "crates/noble-ssa-ast/src/lib.rs"
       ],
       "no_std": false,
       "forbid_unsafe_code": true,
       "verus_verified": false,
       "direct_workspace_deps": [],
       "direct_external_deps": [
-        "blake3",
-        "serde",
-        "serde_json"
+        "blake3"
       ]
     },
     {
@@ -52,7 +51,7 @@
       "verus_verified": false,
       "direct_workspace_deps": [
         "noble-pcc-core",
-        "noble-ssa"
+        "noble-ssa-ast"
       ],
       "direct_external_deps": [
         "blake3",
@@ -74,7 +73,7 @@
       "direct_workspace_deps": [
         "noble-pcc",
         "noble-pcc-core",
-        "noble-ssa"
+        "noble-ssa-ast"
       ],
       "direct_external_deps": [
         "blake3",

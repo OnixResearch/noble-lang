@@ -5,10 +5,9 @@
 //! directly from parsed `StoreWorldSsaProgram` + `StoreWorldEntryPre` + artifact metadata strictly
 //! INSIDE `noble-pcc` — ZERO caller-authored statement ASTs.
 
-use noble_ssa::nssa_call_ir::{LoadWidth, ScalarBinOp};
-use noble_ssa::nssa_store_world_ir::{
-    MemRegionClass, StoreWidth, StoreWorldEntryPre, StoreWorldSsaProgram, StoreWorldStmt,
-    WritableTableExtent,
+use noble_ssa_ast::{
+    LoadWidth, MemRegionClass, ScalarBinOp, StoreWidth, StoreWorldEntryPre, StoreWorldSsaProgram,
+    StoreWorldStmt, WritableTableExtent,
 };
 
 use super::check::decode_hex_32;
@@ -916,8 +915,7 @@ pub fn build_consumer_store_world_obligation(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use noble_ssa::nssa_call_ir::CalleeRegistry;
-    use noble_ssa::nssa_store_world_ir::parse_store_world_ssa;
+    use noble_ssa_ast::{parse_store_world_ssa_with_resolver, BuiltinCalleeResolver};
 
     const SAMPLE_SW_SSA: &str = r#"
 @pre writable_const 0 64
@@ -930,8 +928,11 @@ fn add_const_demo(buf.u8 %dst, %a: i64, %b: i64, %c: i64) -> i64 {
 
     #[test]
     fn consumer_stmt_builder_derives_store_world_and_regalloc_asts_without_caller_ast() {
-        let parsed = parse_store_world_ssa(SAMPLE_SW_SSA, &CalleeRegistry::with_builtin_proved_kernels())
-            .expect("parse sample StoreWorld SSA");
+        let parsed = parse_store_world_ssa_with_resolver(
+            SAMPLE_SW_SSA,
+            &BuiltinCalleeResolver::with_builtin_proved_kernels(),
+        )
+        .expect("parse sample StoreWorld SSA");
         let built = build_consumer_store_world_obligation(&ConsumerStoreWorldSpec {
             parsed_ssa: &parsed,
             spec_id: [0x11u8; 32],

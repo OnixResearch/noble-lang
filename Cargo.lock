@@ -108,7 +108,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "noble-pcc-core",
- "noble-ssa",
+ "noble-ssa-ast",
  "serde",
  "serde_json",
 ]
@@ -144,8 +144,16 @@ name = "noble-ssa"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "noble-ssa-ast",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "noble-ssa-ast"
+version = "0.1.0"
+dependencies = [
+ "blake3",
 ]
 
 [[package]]
@@ -155,7 +163,7 @@ dependencies = [
  "blake3",
  "noble-pcc",
  "noble-pcc-core",
- "noble-ssa",
+ "noble-ssa-ast",
  "serde",
  "serde_json",
 ]

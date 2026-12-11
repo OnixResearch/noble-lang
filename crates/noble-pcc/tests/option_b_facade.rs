@@ -58,9 +58,9 @@ use noble_pcc::release::{
     VerifiedBaseOleanStage, ENV_NOBLE_PCC_BASE_OLEANS_DIR, RELEASE_NANODA_STACK_BYTES,
     RELEASE_RECEIPT_SCHEMA, RELEASE_TRUST_MODEL,
 };
-use noble_ssa::nssa_call_ir::{CalleeRegistry, LoadWidth, ScalarBinOp};
-use noble_ssa::nssa_store_world_ir::{
-    parse_store_world_ssa, MemRegionClass, StoreWidth, StoreWorldEntryPre, StoreWorldSsaProgram,
+use noble_ssa_ast::{BuiltinCalleeResolver, LoadWidth, ScalarBinOp};
+use noble_ssa_ast::{
+    parse_store_world_ssa_with_resolver, MemRegionClass, StoreWidth, StoreWorldEntryPre, StoreWorldSsaProgram,
     StoreWorldStmt, WritableTableExtent,
 };
 
@@ -841,7 +841,7 @@ theorem {OPTB_BINDING_THM_NONVACUOUS} :
 fn load_parsed_chacha20_ssa() -> (StoreWorldSsaProgram, [u8; 32]) {
     let ssa_src = fs::read_to_string(repo_root().join("kernels/crypto/chacha20_block.nssa"))
         .expect("read chacha20_block.nssa");
-    let parsed = parse_store_world_ssa(&ssa_src, &CalleeRegistry::with_builtin_proved_kernels())
+    let parsed = parse_store_world_ssa_with_resolver(&ssa_src, &BuiltinCalleeResolver::with_builtin_proved_kernels())
         .expect("parse chacha20_block.nssa");
     let candidate_ssa_blake3 = decode_hex32(parsed.ssa_blake3());
     (parsed, candidate_ssa_blake3)

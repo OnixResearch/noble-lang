@@ -279,6 +279,36 @@ function testExistsInFile(relPath, content, testName) {
   return new RegExp(`\\b${esc}\\b`).test(content);
 }
 
+function parseAllCargoDependencies(tomlText) {
+  const lines = tomlText.split(/\r?\n/);
+  let inDeps = false;
+  const deps = [];
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (trimmed.startsWith("[")) {
+      inDeps =
+        trimmed === "[dependencies]" ||
+        trimmed === "[dev-dependencies]" ||
+        trimmed === "[build-dependencies]" ||
+        /^\[target\..*\.(?:dev-|build-)?dependencies\]$/.test(trimmed);
+      continue;
+    }
+    if (!inDeps || trimmed.length === 0 || trimmed.startsWith("#")) {
+      continue;
+    }
+    const eqIdx = trimmed.indexOf("=");
+    const dotIdx = trimmed.indexOf(".");
+    let cut = trimmed.length;
+    if (eqIdx !== -1 && eqIdx < cut) cut = eqIdx;
+    if (dotIdx !== -1 && dotIdx < cut) cut = dotIdx;
+    const depName = trimmed.slice(0, cut).trim();
+    if (depName.length > 0) {
+      deps.push(depName);
+    }
+  }
+  return deps;
+}
+
 function parseCargoDependenciesSection(tomlText) {
   const lines = tomlText.split(/\r?\n/);
   let inDeps = false;
@@ -495,6 +525,39 @@ if (ledger !== null) {
       }
     }
   }
+  let leanMinimalDefsChecked = 0;
+  let leanMinimalDefsTotalLoc = 0;
+  if (Array.isArray(ledger.lean_minimal_defs_firewalls)) {
+    for (const lfw of ledger.lean_minimal_defs_firewalls) {
+      if (!lfw || typeof lfw.path !== "string" || !Number.isInteger(lfw.max_loc) || lfw.max_loc <= 0) {
+        fail(`${LEDGER_REL}: invalid lean_minimal_defs_firewalls entry ${JSON.stringify(lfw)}`);
+        continue;
+      }
+      const text = readRepoFile(lfw.path);
+      if (text === null) {
+        fail(`${LEDGER_REL}: lean minimal defs firewall file missing: "${lfw.path}"`);
+        continue;
+      }
+      const lines = text.split(/\r?\n/);
+      if (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
+      const loc = lines.length;
+      leanMinimalDefsTotalLoc += loc;
+      if (loc > lfw.max_loc) {
+        fail(`${LEDGER_REL}: lean minimal defs LOC firewall breached for ${lfw.path}: loc=${loc} > max_loc=${lfw.max_loc}`);
+      } else {
+        leanMinimalDefsChecked += 1;
+      }
+      if (lfw.zero_local_imports === true) {
+        for (const line of lines) {
+          if (/^import\s+/.test(line.trim())) {
+            fail(`${LEDGER_REL}: ${lfw.path} declares forbidden import "${line.trim()}" (zero_local_imports=true)`);
+          }
+        }
+      }
+    }
+  }
+  ledger._leanMinimalDefsChecked = leanMinimalDefsChecked;
+  ledger._leanMinimalDefsTotalLoc = leanMinimalDefsTotalLoc;
 }
 
 // ============================================================================
@@ -524,9 +587,10 @@ if (tcbLock !== null) {
       if (manifestText === null) {
         fail(`${LOCK_REL}: missing workspace manifest ${wc.manifest_path}`);
       } else {
+        const allManifestDeps = parseAllCargoDependencies(manifestText);
         for (const forb of forbiddenDeps) {
           const under = forb.replace(/-/g, "_");
-          if (manifestText.includes(forb) || manifestText.includes(under)) {
+          if (allManifestDeps.includes(forb) || allManifestDeps.includes(under)) {
             fail(`${LOCK_REL}: forbidden dependency "${forb}" found in ${wc.manifest_path}`);
           }
         }
@@ -750,6 +814,8 @@ console.log(
     tests_verified: testsVerified,
     bedrock_files_checked: bedrockFilesChecked,
     bedrock_total_prod_loc: bedrockTotalProdLoc,
+    lean_minimal_defs_checked: ledger?._leanMinimalDefsChecked ?? 0,
+    lean_minimal_defs_total_loc: ledger?._leanMinimalDefsTotalLoc ?? 0,
     tcb_lock_verified: tcbLockVerified,
   })
 );

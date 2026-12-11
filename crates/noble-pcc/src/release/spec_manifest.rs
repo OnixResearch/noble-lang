@@ -25,9 +25,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use noble_ssa::nssa_call_ir::{parse_strict_json_object, StrictJsonError};
-use noble_ssa::os_roles::SwImportId;
+pub use noble_ssa_ast::SwImportId;
 use serde::{Deserialize, Serialize};
+
+use crate::strict_json::{parse_strict_json_object, StrictJsonError};
 
 use crate::pqc_lms::{
     canonical_spec_manifest_signing_message, decode_hex, encode_hex, verify_lms_signature,
@@ -264,6 +265,15 @@ pub fn compute_spec_profile_manifest_blake3(input: &SpecProfileIdentityInput) ->
 ///   after exhaustive digest recomputation, SP 800-208 LMS signature verification under
 ///   `"noble-lms-spec-manifest/v1"`, and exact resolution of every declared `SwImportId` against
 ///   consumer-derived [`SwImportId`] witnesses.
+fn serialize_sw_import_ids<S: serde::Serializer>(ids: &[SwImportId], s: S) -> Result<S::Ok, S::Error> {
+    use serde::ser::SerializeSeq as _;
+    let mut seq = s.serialize_seq(Some(ids.len()))?;
+    for id in ids {
+        seq.serialize_element(&id.to_hex())?;
+    }
+    seq.end()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct VerifiedSpecProfileManifest {
     schema: String,
@@ -273,6 +283,7 @@ pub struct VerifiedSpecProfileManifest {
     abi_id: String,
     semantics_closure_blake3: String,
     target_theorem_ast_blake3: String,
+    #[serde(serialize_with = "serialize_sw_import_ids")]
     allowed_sw_imports: Vec<SwImportId>,
     max_stack_bytes: u64,
     max_unverified_rx_bytes: u64,
@@ -1939,8 +1950,7 @@ mod tests {
     use super::*;
     use crate::pcc_store_world_regalloc::derive_canonical_sw_import_id_for_program;
     use crate::pqc_lms::LmsKeypair;
-    use noble_ssa::nssa_call_ir::CalleeRegistry;
-    use noble_ssa::nssa_store_world_ir::parse_store_world_ssa;
+    use noble_ssa_ast::{parse_store_world_ssa_with_resolver, BuiltinCalleeResolver};
 
     fn hash_label(label: &[u8]) -> [u8; 32] {
         *blake3::hash(label).as_bytes()
@@ -1953,8 +1963,8 @@ mod tests {
     }
 
     fn derive_test_sw_import_id(ssa: &str) -> SwImportId {
-        let builtins = CalleeRegistry::with_builtin_proved_kernels();
-        let prog = parse_store_world_ssa(ssa, &builtins).expect("parse test .nssa");
+        let builtins = BuiltinCalleeResolver::with_builtin_proved_kernels();
+        let prog = parse_store_world_ssa_with_resolver(ssa, &builtins).expect("parse test .nssa");
         let (import_id, _contract, _effects) =
             derive_canonical_sw_import_id_for_program(&prog).expect("derive genuine SwImportId");
         import_id

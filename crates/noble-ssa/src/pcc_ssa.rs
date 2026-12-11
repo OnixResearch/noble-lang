@@ -5,156 +5,31 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde::{Deserialize, Serialize};
-
-use crate::ir::blake3_domain;
 use crate::ssa_surface::is_valid_noble_fn_ident;
 
-pub const PCC_TEXT_DOMAIN: &str = "noble-pcc-text/v1";
-pub const PCC_SSA_DOMAIN: &str = "noble-pcc-ssa/v1";
-pub const MAX_PCC_SSA_BYTES: usize = 32_768;
+pub use noble_ssa_ast::pcc_types::{
+    bytes_to_hex, hash_pcc_ssa_source, hash_pcc_text_bytes, validate_carrier_fn_name,
+    validate_carrier_ssa_ident, PccElfError, MAX_PCC_SSA_BYTES, PCC_SSA_DOMAIN, PCC_TEXT_DOMAIN,
+};
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-pub struct PccElfError {
-    pub code: String,
-    pub message: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub lean_ms: Option<u64>,
-    #[serde(default = "crate::serde_default_vec", skip_serializing_if = "Vec::is_empty")]
-    pub axioms: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub lean_output: Option<String>,
-}
-
-impl PccElfError {
-    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
-        Self {
-            code: code.into(),
-            message: message.into(),
-            lean_ms: None,
-            axioms: Vec::new(),
-            lean_output: None,
-        }
-    }
-
-    pub fn with_lean_details(
-        mut self,
-        lean_ms: u64,
-        axioms: Vec<String>,
-        lean_output: Option<String>,
-    ) -> Self {
-        self.lean_ms = Some(lean_ms);
-        self.axioms = axioms;
-        self.lean_output = lean_output;
-        self
-    }
-
-    pub fn to_verify_json(
-        &self,
-        fn_name: &str,
-        text_blake3: Option<&str>,
-        ssa_blake3: Option<&str>,
-    ) -> serde_json::Value {
-        serde_json::json!({
-            "status": "rejected",
-            "verified": false,
-            "error_code": self.code,
-            "error": self.message,
-            "fn_name": fn_name,
-            "text_blake3": text_blake3,
-            "ssa_blake3": ssa_blake3,
-            "lean_ms": self.lean_ms.unwrap_or(0),
-            "axioms": self.axioms,
-            "lean_output": self.lean_output,
-        })
-    }
-}
-
-impl std::fmt::Display for PccElfError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}: {}", self.code, self.message)
-    }
-}
-
-
-pub fn bytes_to_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut s = String::with_capacity((bytes.len()).saturating_mul(2));
-    for &b in bytes {
-        s.push(HEX[(b >> 4) as usize] as char);
-        s.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    s
-}
-
-pub fn hash_pcc_text_bytes(text_bytes: &[u8]) -> String {
-    blake3_domain(PCC_TEXT_DOMAIN, text_bytes)
-}
-
-pub fn hash_pcc_ssa_source(ssa_source: &str) -> String {
-    blake3_domain(PCC_SSA_DOMAIN, ssa_source.as_bytes())
-}
-
-/// Validates strict carrier grammar for function names (`^[A-Za-z_][A-Za-z0-9_]{0,63}$`).
-pub fn validate_carrier_fn_name(fn_name: &str) -> Result<(), PccElfError> {
-    let bytes = fn_name.as_bytes();
-    if bytes.is_empty() || bytes.len() > 64 {
-        return Err(PccElfError::new(
-            "E_PCC_INVALID_CARRIER_SYNTAX",
-            format!(
-                "invalid fn_name `{fn_name}`: length {} must be in 1..=64",
-                bytes.len()
-            ),
-        ));
-    }
-    let first = bytes[0];
-    if !(first.is_ascii_alphabetic() || first == b'_') {
-        return Err(PccElfError::new(
-            "E_PCC_INVALID_CARRIER_SYNTAX",
-            format!("invalid fn_name `{fn_name}`: must match ^[A-Za-z_][A-Za-z0-9_]{{0,63}}$"),
-        ));
-    }
-    if !bytes
-        .iter()
-        .all(|&b| b.is_ascii_alphanumeric() || b == b'_')
-    {
-        return Err(PccElfError::new(
-            "E_PCC_INVALID_CARRIER_SYNTAX",
-            format!("invalid fn_name `{fn_name}`: must match ^[A-Za-z_][A-Za-z0-9_]{{0,63}}$"),
-        ));
-    }
-    Ok(())
-}
-
-/// Validates strict carrier grammar for SSA identifiers (`^%[A-Za-z_][A-Za-z0-9_]{0,63}$`).
-pub fn validate_carrier_ssa_ident(ident: &str) -> Result<(), PccElfError> {
-    let Some(rest) = ident.strip_prefix('%') else {
-        return Err(PccElfError::new(
-            "E_PCC_INVALID_CARRIER_SYNTAX",
-            format!("invalid SSA identifier `{ident}`: must start with `%`"),
-        ));
-    };
-    let bytes = rest.as_bytes();
-    if bytes.is_empty() || bytes.len() > 64 {
-        return Err(PccElfError::new(
-            "E_PCC_INVALID_CARRIER_SYNTAX",
-            format!(
-                "invalid SSA identifier `{ident}`: name length {} must be in 1..=64",
-                bytes.len()
-            ),
-        ));
-    }
-    if !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
-        || !bytes
-            .iter()
-            .all(|&b| b.is_ascii_alphanumeric() || b == b'_')
-    {
-        return Err(PccElfError::new(
-            "E_PCC_INVALID_CARRIER_SYNTAX",
-            format!("invalid SSA identifier `{ident}`: must match ^%[A-Za-z_][A-Za-z0-9_]{{0,63}}$"),
-        ));
-    }
-    Ok(())
+pub fn pcc_elf_error_to_verify_json(
+    err: &PccElfError,
+    fn_name: &str,
+    text_blake3: Option<&str>,
+    ssa_blake3: Option<&str>,
+) -> serde_json::Value {
+    serde_json::json!({
+        "status": "rejected",
+        "verified": false,
+        "error_code": err.code,
+        "error": err.message,
+        "fn_name": fn_name,
+        "text_blake3": text_blake3,
+        "ssa_blake3": ssa_blake3,
+        "lean_ms": err.lean_ms.unwrap_or(0),
+        "axioms": err.axioms,
+        "lean_output": err.lean_output,
+    })
 }
 
 

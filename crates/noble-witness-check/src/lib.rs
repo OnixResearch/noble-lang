@@ -39,8 +39,8 @@ use noble_pcc::release::{
     ReleaseDenial, ReleasePolicy, UntrustedReceipt, RELEASE_NANODA_STACK_BYTES,
     RELEASE_PERMITTED_AXIOMS, RELEASE_RECEIPT_SCHEMA, RELEASE_TRUST_MODEL,
 };
-use noble_ssa::nssa_call_ir::{parse_strict_json_object, StrictJsonError};
-use noble_ssa::os_roles::SwImportId;
+use noble_pcc::strict_json::{parse_strict_json_object, StrictJsonError};
+use noble_ssa_ast::SwImportId;
 use serde::{Deserialize, Serialize};
 
 pub use live_replay_so::{compute_optb_theorem_ast_blake3_from_ndjson, run_verify_package_so_cli, PackageSoLiveReplayConfig, UntrustedSymbolOptionBExport, VerifiedReplayKernelPins, LIVE_OPTION_B_DUAL_KERNEL_MODE, LIVE_REPLAYED_VERIFIED_STATUS};
@@ -542,13 +542,14 @@ mod tcb_boundary_tests {
         }
         let deps = manifest.split("[dependencies]").nth(1).expect("missing [dependencies]");
         let deps = deps.split('[').next().unwrap_or(deps);
-        let allowed = ["noble-pcc", "noble-pcc-core", "noble-ssa", "blake3", "serde", "serde_json"];
+        let allowed = ["noble-pcc", "noble-pcc-core", "noble-ssa-ast", "blake3", "serde", "serde_json"];
         for line in deps.lines() {
             let trimmed = line.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') {
                 continue;
             }
             let name = trimmed.split(['=', '.']).next().unwrap_or("").trim();
+            assert_ne!(name, "noble-ssa", "TCB VIOLATION: noble-witness-check must depend on noble-ssa-ast, never noble-ssa");
             assert!(allowed.contains(&name), "TCB VIOLATION: unexpected dependency `{name}`");
         }
     }

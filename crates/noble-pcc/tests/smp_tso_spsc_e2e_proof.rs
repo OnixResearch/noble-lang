@@ -37,9 +37,9 @@ use noble_pcc::release::{
     PinnedToolchain, ReleaseChecker, ReleasePolicy, UntrustedReceipt, RELEASE_NANODA_STACK_BYTES,
     RELEASE_RECEIPT_SCHEMA, RELEASE_TRUST_MODEL,
 };
-use noble_ssa::nssa_call_ir::{CalleeRegistry, LoadWidth, ScalarBinOp};
-use noble_ssa::nssa_store_world_ir::{
-    parse_store_world_ssa, MemRegionClass, StoreWidth, StoreWorldEntryPre, StoreWorldSsaProgram,
+use noble_ssa_ast::{BuiltinCalleeResolver, LoadWidth, ScalarBinOp};
+use noble_ssa_ast::{
+    parse_store_world_ssa_with_resolver, MemRegionClass, StoreWidth, StoreWorldEntryPre, StoreWorldSsaProgram,
     StoreWorldStmt, WritableTableExtent,
 };
 
@@ -1642,9 +1642,9 @@ fn expected_smp_spsc_sw_pcc_sound_ast() -> OptionBExprAst {
 #[test]
 fn smp_tso_spsc_ssa_identity_preflight_and_manifest_negative_controls() {
     let root = repo_root();
-    let parsed = parse_store_world_ssa(
+    let parsed = parse_store_world_ssa_with_resolver(
         SMP_TSO_SPSC_HANDOFF_NSSA,
-        &CalleeRegistry::with_builtin_proved_kernels(),
+        &BuiltinCalleeResolver::with_builtin_proved_kernels(),
     )
     .expect("parse smp_tso_spsc_handoff_exec as StoreWorldSsaProgram");
     assert_eq!(parsed.fn_name(), "smp_tso_spsc_handoff_exec");
@@ -1770,9 +1770,9 @@ fn live_smp_tso_spsc_certify_option_b_boundary_ledger_and_tamper_controls() {
         );
     }
 
-    let parsed = parse_store_world_ssa(
+    let parsed = parse_store_world_ssa_with_resolver(
         SMP_TSO_SPSC_HANDOFF_NSSA,
-        &CalleeRegistry::with_builtin_proved_kernels(),
+        &BuiltinCalleeResolver::with_builtin_proved_kernels(),
     )
     .expect("parse smp_tso_spsc_handoff_exec");
     let binding = smp_spsc_target_binding(&parsed);

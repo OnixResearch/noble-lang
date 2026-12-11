@@ -34,7 +34,7 @@ use noble_ssa::nssa_call_ir::{
 use noble_ssa::nssa_store_world_ir::{
     StoreWorldCalleeStore, StoreWorldEntryPre, StoreWorldSsaProgram, StoreWorldStmt,
 };
-use noble_ssa::os_roles::SwImportId;
+use noble_pcc::release::spec_manifest::SwImportId;
 use noble_ssa::pcc_ssa::hash_pcc_text_bytes;
 
 use noble_pcc::pcc_elf::{LeanTrustOptions, PINNED_LEAN_435_BINARY_SHA256};

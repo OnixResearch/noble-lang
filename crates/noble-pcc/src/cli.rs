@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use noble_ssa::nssa_call_ir::{parse_strict_json_object, StrictJsonError};
+use crate::strict_json::{parse_strict_json_object, StrictJsonError};
 
 use crate::loader_image::{verify_lms_signed_dossier_approval, UntrustedLmsDossierApproval};
 use crate::pcc_elf::{

@@ -9,10 +9,9 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use noble_ssa::nssa_call_ir::{
-    hex_to_bytes, parse_strict_json_object, Blake3Hex, StrictJsonError,
-};
-use noble_ssa::pcc_ssa::{bytes_to_hex, PccElfError};
+use noble_ssa_ast::{bytes_to_hex, decode_hex_bytes as hex_to_bytes, Blake3Hex, PccElfError};
+
+use crate::strict_json::{parse_strict_json_object, StrictJsonError};
 
 use crate::claim_registry::{
     ClaimKind, ClaimKindCounts, ClaimProvenance, ClaimRecord, ClaimRegistry,

@@ -2790,8 +2790,7 @@ fn c1_redefined_prog_backdoor_rejected_fail_closed() {
         E_OPTB_EXPECTED_DEF_VALUE_MISMATCH, E_OPTB_SPEC_BINDING_DISCONNECTED,
         E_OPTB_SPEC_VERIFICATION_REQUIRED, E_OPTB_UNBOUND_NONBASE_CONST,
     };
-    use noble_ssa::nssa_call_ir::CalleeRegistry;
-    use noble_ssa::nssa_store_world_ir::parse_store_world_ssa;
+    use noble_ssa_ast::{parse_store_world_ssa_with_resolver, BuiltinCalleeResolver};
     use noble_witness_check::WitnessVerificationDepth;
 
     // 1. Stage pinned X86_64StoreWorldSem base .oleans into a closure-keyed temp cache dir
@@ -2857,8 +2856,11 @@ fn c1_redefined_prog_backdoor_rejected_fail_closed() {
         "}\n",
     );
     let ssa_path = dir.write("c1_demo_kernel.nssa", ssa_src.as_bytes());
-    let parsed = parse_store_world_ssa(ssa_src, &CalleeRegistry::with_builtin_proved_kernels())
-        .expect("parse c1_demo_kernel.nssa");
+    let parsed = parse_store_world_ssa_with_resolver(
+        ssa_src,
+        &BuiltinCalleeResolver::with_builtin_proved_kernels(),
+    )
+    .expect("parse c1_demo_kernel.nssa");
     let genuine_ssa_hex = parsed.ssa_blake3().to_string();
     let has_world_lean = if parsed.entry_pre().has_world_token { "Bool.true" } else { "Bool.false" };
 
@@ -3011,9 +3013,8 @@ fn c1_redefined_prog_backdoor_rejected_fail_closed() {
     // 4. Export B (GENUINE PROGRAM + BEHAVIORAL SPEC): `demoProg` matches `c1_demo_kernel.nssa`
     //    exact `StoreWorldProg`, plus connected behavioral spec theorem `demo_behavioral_spec_thm`
     //    and disconnected def `unrelated_spec_def`.
-    fn render_small_sw_stmt(s: &noble_ssa::nssa_store_world_ir::StoreWorldStmt) -> String {
-        use noble_ssa::nssa_call_ir::ScalarBinOp;
-        use noble_ssa::nssa_store_world_ir::StoreWorldStmt;
+    fn render_small_sw_stmt(s: &noble_ssa_ast::StoreWorldStmt) -> String {
+        use noble_ssa_ast::{ScalarBinOp, StoreWorldStmt};
         match s {
             StoreWorldStmt::Nop => "X86_64StoreWorldSem.StoreWorldStmt.nop".to_string(),
             StoreWorldStmt::SetConst { dst, imm } => format!(

@@ -15,8 +15,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use noble_ssa::nssa_call_ir::CalleeRegistry;
-use noble_ssa::nssa_store_world_ir::{parse_store_world_ssa, StoreWorldSsaProgram};
+use noble_ssa_ast::BuiltinCalleeResolver;
+use noble_ssa_ast::{parse_store_world_ssa_with_resolver, StoreWorldSsaProgram};
 
 struct KernelSpec {
     name: &'static str,
@@ -488,7 +488,7 @@ fn test_all_four_crypto_regalloc_ast_plan_and_chunk_bindings() {
         "NobleCryptoRegAllocByteProof.lean must import strictly X86_64StoreWorldSem and X86_64RegAllocLinkedSem"
     );
 
-    let registry = CalleeRegistry::with_builtin_proved_kernels();
+    let registry = BuiltinCalleeResolver::with_builtin_proved_kernels();
     let noble_lower = find_noble_lower_binary(&root);
     let tmp = PrivateTempDir::create("crypto-ra-repro");
 
@@ -496,7 +496,7 @@ fn test_all_four_crypto_regalloc_ast_plan_and_chunk_bindings() {
         // 2. Parse canonical `.nssa` and verify exact identity & entry precondition
         let nssa_src = fs::read_to_string(root.join(spec.nssa_rel_path))
             .unwrap_or_else(|e| panic!("failed reading {}: {e}", spec.nssa_rel_path));
-        let parsed = parse_store_world_ssa(&nssa_src, &registry)
+        let parsed = parse_store_world_ssa_with_resolver(&nssa_src, &registry)
             .unwrap_or_else(|e| panic!("failed parsing {}: {}", spec.nssa_rel_path, e.message));
         assert_eq!(parsed.fn_name(), spec.fn_name, "fn_name mismatch for {}", spec.name);
         assert_eq!(parsed.ssa_blake3(), spec.expected_ssa_blake3, "ssa_blake3 mismatch for {}", spec.name);
@@ -593,7 +593,7 @@ fn test_all_four_crypto_regalloc_fail_closed_tamper_controls() {
     let proof_path = root.join("verification/gpu-lower/proofs/NobleCryptoRegAllocByteProof.lean");
     let proof_src = fs::read_to_string(&proof_path)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", proof_path.display()));
-    let registry = CalleeRegistry::with_builtin_proved_kernels();
+    let registry = BuiltinCalleeResolver::with_builtin_proved_kernels();
 
     // 1. Verify all Lean-proved theorem declarations and fail-closed negative controls exist
     let required_decls = [
@@ -635,7 +635,7 @@ fn test_all_four_crypto_regalloc_fail_closed_tamper_controls() {
     // 2. Fail-closed tamper controls on every extracted regalloc binary & plan
     for spec in &KERNEL_SPECS {
         let nssa_src = fs::read_to_string(root.join(spec.nssa_rel_path)).expect("read nssa");
-        let parsed = parse_store_world_ssa(&nssa_src, &registry).expect("parse nssa");
+        let parsed = parse_store_world_ssa_with_resolver(&nssa_src, &registry).expect("parse nssa");
         let plan = extract_lean_ra_plan(&proof_src, spec.regalloc_plan_ident);
         let bytes = extract_lean_byte_chunks(&proof_src, spec.regalloc_chunks_ident);
 

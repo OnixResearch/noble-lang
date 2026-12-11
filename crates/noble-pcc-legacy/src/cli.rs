@@ -1155,7 +1155,8 @@ pub fn try_dispatch_legacy_pcc_cli(args: &[String]) -> bool {
                 Err(fail) => {
                     println!(
                         "{}",
-                        serde_json::to_string_pretty(&fail.error.to_verify_json(
+                        serde_json::to_string_pretty(&noble_ssa::pcc_ssa::pcc_elf_error_to_verify_json(
+                            &fail.error,
                             &fn_name,
                             fail.text_blake3.as_deref(),
                             fail.ssa_blake3.as_deref(),
@@ -1236,7 +1237,8 @@ pub fn try_dispatch_legacy_pcc_cli(args: &[String]) -> bool {
                 Err(fail) => {
                     println!(
                         "{}",
-                        serde_json::to_string_pretty(&fail.error.to_verify_json(
+                        serde_json::to_string_pretty(&noble_ssa::pcc_ssa::pcc_elf_error_to_verify_json(
+                            &fail.error,
                             &fn_name,
                             fail.text_blake3.as_deref(),
                             fail.ssa_blake3.as_deref(),

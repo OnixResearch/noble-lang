@@ -1,17 +1,22 @@
 #![forbid(unsafe_code)]
-//! Minimal zero-codegen Noble SSA (`StoreWorld`) AST, deterministic parser, and alpha-normalized
-//! BLAKE3 Merkle hasher (`noble-ssa-ast`).
+//! Minimal zero-codegen Noble SSA (`StoreWorld`) AST, deterministic parser, alpha-normalized
+//! BLAKE3 Merkle hasher, and portable `SwImportId` roles (`noble-ssa-ast`).
 //!
 //! Extracted strictly for the Option B PCC TCB (`noble-pcc` / `noble-witness-check`):
 //! - `#![forbid(unsafe_code)]`
 //! - ZERO `#[allow(...)]`, ZERO raw `bool` parameters, ZERO `..` wildcards in hashing
 //! - ZERO LLVM lowering, ZERO x86_64/WASM codegen, ZERO `Command::new` / `std::process`
+//! - Single external dependency: `blake3` (ZERO `serde`, ZERO `serde_json`)
 //! - Bit-for-bit identical `ssa_blake3` (`noble-pcc-store-world-ssa/v1`), portable program digest
-//!   (`noble-sw-portable-prog/v2`), and `noble-merkle-ssa/v1` digests as `noble-ssa`.
+//!   (`noble-sw-portable-prog/v2`), `noble-merkle-ssa/v1`, and `SwImportId` (`noble-sw-import/v2`)
+//!   digests as `noble-ssa`.
 
 pub mod ast;
+pub mod builtins;
 pub mod merkle;
 pub mod parser;
+pub mod pcc_types;
+pub mod roles;
 
 pub use ast::{
     AstError, Blake3Hex, BuiltinCalleeKind, ByteOrder, CalleeLookup, EmptyCalleeResolver,
@@ -20,6 +25,7 @@ pub use ast::{
     StoreWorldStmt, WritableTableExtent, MAX_STORE_WORLD_SSA_BYTES, MAX_SW_CALL_DEPTH,
     MAX_SW_FRAME_BYTES, MAX_SW_NESTING_DEPTH, MAX_SW_SLOTS, MAX_SW_STATIC_STACK_BYTES,
 };
+pub use builtins::BuiltinCalleeResolver;
 pub use merkle::{
     blake3_domain, blake3_domain_raw, compute_portable_store_world_prog_blake3,
     compute_store_world_ssa_blake3, decode_hex_bytes, encode_hex_bytes,
@@ -29,3 +35,13 @@ pub use merkle::{
     SW_MERKLE_V2_DOMAIN, SW_PORTABLE_PROG_DOMAIN,
 };
 pub use parser::{parse_store_world_ssa, parse_store_world_ssa_with_resolver, seq_sw_stmts};
+pub use pcc_types::{
+    bytes_to_hex, hash_pcc_ssa_source, hash_pcc_text_bytes, validate_carrier_fn_name,
+    validate_carrier_ssa_ident, PccElfError, MAX_PCC_SSA_BYTES, PCC_SSA_DOMAIN, PCC_TEXT_DOMAIN,
+};
+pub use roles::{
+    MailboxWordInvariant, OsTypeError, OwnedEffectSet, ParamContractKind, PermitConsumptionSpec,
+    PermitKind, PermitProductionSpec, PortableSwContract, ProtectedRegionSpec, SuccessPredicate,
+    SwImportId, E_OS_INVALID_ROLE_RULE, SW_IMPORT_ID_DOMAIN, SW_OWNED_EFFECTS_DOMAIN,
+    SW_PORTABLE_CONTRACT_DOMAIN,
+};

@@ -40,7 +40,7 @@ use noble_pcc::release::option_b_sandbox::{
     OPTB_BINDING_DEF_ABI_ID, OPTB_BINDING_DEF_ARTIFACT, OPTB_BINDING_DEF_CANDIDATE_SSA,
     OPTB_BINDING_DEF_CONTRACT_ID, OPTB_BINDING_DEF_SPEC_ID,
 };
-use noble_ssa::nssa_call_ir::parse_strict_json_object;
+use noble_pcc::strict_json::parse_strict_json_object;
 use serde::{Deserialize, Serialize};
 
 use crate::multisym_so::verify_package_so_with_live_replay;

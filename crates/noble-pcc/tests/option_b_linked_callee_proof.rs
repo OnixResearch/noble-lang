@@ -65,15 +65,12 @@ use noble_pcc::release::{
     ENV_NOBLE_PCC_BASE_OLEANS_DIR, RELEASE_NANODA_STACK_BYTES, RELEASE_RECEIPT_SCHEMA,
     RELEASE_TRUST_MODEL,
 };
-use noble_ssa::nssa_call_ir::{
-    Blake3Hex, CalleeRegistry, IsaRequirement, LoadWidth, ScalarBinOp,
+use noble_ssa_ast::{
+    parse_store_world_ssa_with_resolver, AstError, Blake3Hex, BuiltinCalleeResolver, CalleeLookup,
+    LoadWidth, MemRegionClass, ResolvedBuiltinCallee, ResolvedSwCallee, ResolvedSwTarget,
+    ScalarBinOp, StoreWidth, StoreWorldEntryPre, StoreWorldSsaProgram, StoreWorldStmt,
+    WritableTableExtent,
 };
-use noble_ssa::nssa_store_world_ir::{
-    parse_store_world_ssa, parse_store_world_ssa_with_sw_store, CodeBodySubrange, MemRegionClass,
-    StoreWidth, StoreWorldCalleeOrigin, StoreWorldCalleeRecord, StoreWorldCalleeStore,
-    StoreWorldEntryPre, StoreWorldSsaProgram, StoreWorldStmt, WritableTableExtent,
-};
-use noble_ssa::pcc_ssa::{bytes_to_hex, hash_pcc_text_bytes};
 
 const INNER_CALLEE_NSSA: &str = "\
 @pre writable_const 0 8
@@ -1668,60 +1665,63 @@ fn live_option_b_non_empty_hash_bound_linked_callee_proof_and_negative_controls(
     .expect("verify pinned Lean 4.35 triple-kernel toolchain");
 
     // 1. Parse Layer 1 inner callee `.nssa` live and emit its exact 157 B x86-64 machine code.
-    let reg = CalleeRegistry::with_builtin_proved_kernels();
-    let inner_prog = parse_store_world_ssa(INNER_CALLEE_NSSA, &reg)
+    let reg = BuiltinCalleeResolver::with_builtin_proved_kernels();
+    let inner_prog = parse_store_world_ssa_with_resolver(INNER_CALLEE_NSSA, &reg)
         .expect("parse optb_inner_bump.nssa");
     let inner_ssa_hex = inner_prog.ssa_blake3().to_string();
     let inner_bytes = emit_sw_prog_bytes(&inner_prog, &[]);
     let inner_bytes_blake3 = *blake3::hash(&inner_bytes).as_bytes();
     let inner_raw_hex = encode_hex(&inner_bytes_blake3);
-    let inner_text_hex = hash_pcc_text_bytes(&inner_bytes);
 
-    // 2. Register inner callee in a real StoreWorldCalleeStore and parse Layer 2 outer `.nssa`
+    // 2. Resolve inner callee via a minimal CalleeLookup and parse Layer 2 outer `.nssa`
     //    containing TWO real `call_sw @optb_inner_bump#<inner_ssa_blake3>(...)` sites!
-    let mut sw_store = StoreWorldCalleeStore::new();
-    let inner_record = StoreWorldCalleeRecord {
-        origin: StoreWorldCalleeOrigin::CertifiedStoreWorld {
-            depth: 1,
-            lean_module: MODULE_NAME.to_string(),
-            lean_callee_fn: "optbInnerLinkedCallee".to_string(),
-            lean_contract_theorem: "optbInner_callee_sound".to_string(),
-            lean_frame_theorem: "optbInner_frame_preserving".to_string(),
-            lean_resource_theorem: "optbInner_callee_sound".to_string(),
-            olean_dir: None,
-            olean_blake3: None,
-            callee_target_offsets: Vec::new(),
-            parsed_prog: Box::new(inner_prog.clone()),
-        },
-        program: "ssa:optb_inner_bump".to_string(),
-        canonical_name: "optb_inner_bump".to_string(),
-        depth: 1,
-        arity: 2,
-        frame_bytes: inner_prog.frame_bytes(),
-        static_stack_bytes: INNER_STACK_BYTES,
-        isa_required: IsaRequirement::BaselineX86_64,
-        ssa_blake3: Blake3Hex::parse(&inner_ssa_hex).expect("valid inner ssa_blake3"),
-        stmt_blake3: encode_hex(blake3::hash(b"optb-linked-inner-stmt/v1").as_bytes()),
-        raw_text_blake3: Blake3Hex::parse(&inner_raw_hex).expect("valid inner raw_text_blake3"),
-        text_blake3: Blake3Hex::parse(&inner_text_hex).expect("valid inner text_blake3"),
-        text_bytes: inner_bytes.clone(),
-        text_hex: bytes_to_hex(&inner_bytes),
-        body_subranges: vec![CodeBodySubrange {
-            start_offset: 0,
-            end_offset: u64::try_from(inner_bytes.len()).expect("inner_bytes.len() fits u64"),
-        }],
+    struct SingleSwCalleeResolver {
+        expected_ssa_hex: String,
+        raw_text_hex: String,
+        entry_pre: StoreWorldEntryPre,
+    }
+    impl CalleeLookup for SingleSwCalleeResolver {
+        fn resolve_builtin(
+            &self,
+            hash_selector: &str,
+            arity: usize,
+            callee_idx: usize,
+        ) -> Result<ResolvedBuiltinCallee, AstError> {
+            BuiltinCalleeResolver::with_builtin_proved_kernels()
+                .resolve_builtin(hash_selector, arity, callee_idx)
+        }
+        fn resolve_sw(
+            &self,
+            hash_selector: &str,
+            arity: usize,
+            callee_idx: usize,
+        ) -> Result<ResolvedSwTarget, AstError> {
+            if !self.expected_ssa_hex.starts_with(hash_selector) {
+                return Err(AstError::new(
+                    "E_SW_CALLEE_UNKNOWN_HASH",
+                    format!("unexpected hash `{hash_selector}`"),
+                ));
+            }
+            if arity != 2 {
+                return Err(AstError::new("E_SW_CALLEE_ARITY", "expected arity 2"));
+            }
+            Ok(ResolvedSwTarget::V1Callee(ResolvedSwCallee {
+                callee_idx,
+                canonical_name: "optb_inner_bump".to_string(),
+                depth: 1,
+                arity: 2,
+                static_stack_bytes: INNER_STACK_BYTES,
+                ssa_blake3: Blake3Hex::parse(&self.expected_ssa_hex)?,
+                raw_text_blake3: Blake3Hex::parse(&self.raw_text_hex)?,
+                entry_pre: self.entry_pre.clone(),
+            }))
+        }
+    }
+    let sw_resolver = SingleSwCalleeResolver {
+        expected_ssa_hex: inner_ssa_hex.clone(),
+        raw_text_hex: inner_raw_hex.clone(),
         entry_pre: inner_prog.entry_pre().clone(),
-        independent_kernel_verified: true,
-        trust_model: RELEASE_TRUST_MODEL.to_string(),
-        export_blake3: Some(encode_hex(blake3::hash(b"optb-linked-inner-export/v1").as_bytes())),
-        semantics_closure_blake3: encode_hex(
-            &OptionBPinnedBaseClosure::compiled_in_store_world().closure_blake3(),
-        ),
-        dependency_sw_hashes: Vec::new(),
     };
-    sw_store
-        .register_record(inner_record)
-        .expect("insert optb_inner_bump into StoreWorldCalleeStore");
 
     let outer_nssa = format!(
         "@pre writable_const 0 8\n\
@@ -1732,7 +1732,7 @@ fn live_option_b_non_empty_hash_bound_linked_callee_proof_and_negative_controls(
            ret %sum\n\
          }}\n"
     );
-    let outer_prog = parse_store_world_ssa_with_sw_store(&outer_nssa, &reg, Some(&sw_store))
+    let outer_prog = parse_store_world_ssa_with_resolver(&outer_nssa, &sw_resolver)
         .expect("parse optb_outer_chain.nssa with hash-bound call_sw");
     assert_eq!(
         outer_prog.sw_callees().len(),

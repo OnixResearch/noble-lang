@@ -303,5 +303,80 @@ fn source_hygiene_zero_unsafe_allow_command_or_bool_params() {
             }
         }
     }
-    assert_eq!(file_count, 4);
+    assert_eq!(file_count, 7);
+}
+
+#[test]
+fn builtin_resolver_and_sw_import_id_and_pcc_types_parity() {
+    use noble_ssa_ast::{
+        bytes_to_hex, hash_pcc_ssa_source, hash_pcc_text_bytes, validate_carrier_fn_name,
+        validate_carrier_ssa_ident, BuiltinCalleeResolver, OwnedEffectSet, ParamContractKind,
+        PermitProductionSpec, PortableSwContract, SwImportId,
+    };
+    let resolver = BuiltinCalleeResolver::with_builtin_proved_kernels();
+    // Resolve fnv1a_hash_u8 by ssa_blake3 prefix
+    let src = "\
+@pre readable_slice 0 1 1024
+fn call_fnv1a(buf.u8 %buf, %n: i64) -> i64 {
+  %h = call @fnv1a_hash_u8#8e0f023e72f4(%buf, %n)
+  ret %h
+}
+";
+    let prog = parse_store_world_ssa_with_resolver(src, &resolver).expect("parse builtin call");
+    assert_eq!(prog.callees().len(), 1);
+    assert_eq!(prog.callees()[0].builtin_kind, BuiltinCalleeKind::Fnv1aHashU8);
+
+    // Derive SwImportId from parsed leaf program (alpha-invariant)
+    let leaf_a = "\
+@pre writable_const 0 8
+fn leaf_a(buf.u8 %buf, %delta: i64) -> i64 {
+  %z = const 0
+  %v = buf.load.u64 %buf, %z
+  %r = i64.add %v, %delta
+  buf.store.u64 %buf, %z, %r
+  ret %r
+}
+";
+    let leaf_b = "\
+@pre writable_const 0 8
+fn leaf_renamed(buf.u8 %ptr, %inc: i64) -> i64 {
+  %zero = const 0
+  %cur = buf.load.u64 %ptr, %zero
+  %out = i64.add %cur, %inc
+  buf.store.u64 %ptr, %zero, %out
+  ret %out
+}
+";
+    let pa = parse_store_world_ssa(leaf_a).expect("parse leaf_a");
+    let pb = parse_store_world_ssa(leaf_b).expect("parse leaf_b");
+    let spec_id = Blake3Hex::parse(&noble_ssa_ast::blake3_domain(
+        "noble-sw-store-portable-spec/v1",
+        &compute_portable_store_world_prog_blake3(&pa).expect("portable hash"),
+    ))
+    .expect("spec_id");
+    let contract = PortableSwContract {
+        spec_id,
+        contract_name: "noble-sw-store-canonical-contract/v1".to_string(),
+        arity: 2,
+        param_kinds: vec![
+            ParamContractKind::WritableBuffer { byte_len: 8 },
+            ParamContractKind::Scalar,
+        ],
+        entry_pre: pa.entry_pre().clone(),
+        produces_permit: PermitProductionSpec::None,
+        consumes_permit: None,
+    };
+    let effects = OwnedEffectSet::default();
+    let id_a = SwImportId::derive(&pa, &contract, &effects).expect("derive id_a");
+    let id_b = SwImportId::derive(&pb, &contract, &effects).expect("derive id_b");
+    assert_eq!(id_a, id_b, "SwImportId MUST be alpha-invariant across renames");
+    assert_eq!(id_a.to_hex().len(), 64);
+
+    assert_eq!(bytes_to_hex(&[0xde, 0xad, 0xbe, 0xef]), "deadbeef");
+    assert_eq!(hash_pcc_text_bytes(b"\xc3").len(), 64);
+    assert_eq!(hash_pcc_ssa_source(leaf_a).len(), 64);
+    validate_carrier_fn_name("valid_fn_1").expect("valid fn");
+    validate_carrier_ssa_ident("%x0").expect("valid ssa ident");
+    assert!(validate_carrier_fn_name("1bad").is_err());
+    assert!(validate_carrier_ssa_ident("no_pct").is_err());
 }

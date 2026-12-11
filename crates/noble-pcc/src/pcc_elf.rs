@@ -212,7 +212,7 @@ const R_X86_64_REX_GOTPCRELX: u32 = 42;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-pub use noble_ssa::pcc_ssa::{
+pub use noble_ssa_ast::pcc_types::{
     bytes_to_hex, hash_pcc_ssa_source, hash_pcc_text_bytes, validate_carrier_fn_name,
     validate_carrier_ssa_ident, PccElfError, MAX_PCC_SSA_BYTES, PCC_SSA_DOMAIN, PCC_TEXT_DOMAIN,
 };

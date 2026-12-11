@@ -5,7 +5,7 @@
 //! constructed solely from live checker-authenticated `ReleaseReceipt` + optional `VerifiedSpecProfileManifest`.
 
 use std::collections::BTreeSet;
-use noble_ssa::nssa_call_ir::{parse_strict_json_object, StrictJsonError};
+use crate::strict_json::{parse_strict_json_object, StrictJsonError};
 use serde::{Deserialize, Serialize};
 use super::check::decode_hex_32;
 use super::custody::{ReleaseDenial, RELEASE_NANODA_STACK_BYTES, RELEASE_PERMITTED_AXIOMS, RELEASE_TRUST_MODEL};

@@ -78,9 +78,9 @@ use noble_pcc::release::{
     PinnedToolchain, ReleaseChecker, ReleasePolicy, UntrustedReceipt, RELEASE_NANODA_STACK_BYTES,
     RELEASE_PERMITTED_AXIOMS, RELEASE_RECEIPT_SCHEMA, RELEASE_TRUST_MODEL,
 };
-use noble_ssa::nssa_call_ir::{CalleeRegistry, LoadWidth, ScalarBinOp};
-use noble_ssa::nssa_store_world_ir::{
-    parse_store_world_ssa, MemRegionClass, StoreWidth, StoreWorldEntryPre, StoreWorldSsaProgram,
+use noble_ssa_ast::{BuiltinCalleeResolver, LoadWidth, ScalarBinOp};
+use noble_ssa_ast::{
+    parse_store_world_ssa_with_resolver, MemRegionClass, StoreWidth, StoreWorldEntryPre, StoreWorldSsaProgram,
     StoreWorldStmt, WritableTableExtent,
 };
 
@@ -1596,7 +1596,7 @@ fn mlkem1024_poly_ssa_identity_preflight_and_consumer_binding() {
         "raw SSA digest of kernels/crypto/mlkem1024_poly.nssa drifted"
     );
 
-    let parsed = parse_store_world_ssa(&ssa_src, &CalleeRegistry::with_builtin_proved_kernels())
+    let parsed = parse_store_world_ssa_with_resolver(&ssa_src, &BuiltinCalleeResolver::with_builtin_proved_kernels())
         .expect("parse kernels/crypto/mlkem1024_poly.nssa as StoreWorldSsaProgram");
     assert_eq!(
         parsed.ssa_blake3(),
@@ -1774,7 +1774,7 @@ fn live_mlkem1024_poly_certify_option_b_facade_boundary_ledger_and_negative_cont
 
     let ssa_src = fs::read_to_string(root.join("kernels/crypto/mlkem1024_poly.nssa"))
         .expect("read kernels/crypto/mlkem1024_poly.nssa");
-    let parsed = parse_store_world_ssa(&ssa_src, &CalleeRegistry::with_builtin_proved_kernels())
+    let parsed = parse_store_world_ssa_with_resolver(&ssa_src, &BuiltinCalleeResolver::with_builtin_proved_kernels())
         .expect("parse kernels/crypto/mlkem1024_poly.nssa");
     let binding = mlkem_poly_target_binding(&parsed);
     let expected_ast = expected_mlkem_poly_sw_pcc_sound_ast();

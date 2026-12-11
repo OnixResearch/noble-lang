@@ -31,9 +31,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use noble_pcc::release::option_b_sandbox::preflight_check_option_b_lean_source;
 use noble_pcc::release::RELEASE_NANODA_STACK_BYTES;
-use noble_ssa::nssa_call_ir::{CalleeRegistry, LoadWidth, ScalarBinOp};
-use noble_ssa::nssa_store_world_ir::{
-    parse_store_world_ssa, MemRegionClass, StoreWidth, StoreWorldStmt,
+use noble_ssa_ast::{BuiltinCalleeResolver, LoadWidth, ScalarBinOp};
+use noble_ssa_ast::{
+    parse_store_world_ssa_with_resolver, MemRegionClass, StoreWidth, StoreWorldStmt,
 };
 use serde::Deserialize;
 
@@ -368,7 +368,7 @@ fn csr_bfs_nssa_lower_and_lean_ast_plan_bytes_parity() {
         .expect("NobleCheckFreeCsrBfsE2E.lean must pass Option B syntactic preflight");
 
     // 2. Parse .nssa and compile via noble-lower --canonical-linked-pcc
-    let parsed = parse_store_world_ssa(&ssa_src, &CalleeRegistry::with_builtin_proved_kernels())
+    let parsed = parse_store_world_ssa_with_resolver(&ssa_src, &BuiltinCalleeResolver::with_builtin_proved_kernels())
         .expect("parse csr_bfs_checkfree.nssa");
     assert_eq!(parsed.num_slots(), EXPECTED_NUM_SLOTS);
     assert_eq!(parsed.ret_slot(), EXPECTED_RET_SLOT);
@@ -521,7 +521,7 @@ fn csr_bfs_triple_kernel_pure_lean_verification() {
     //    AND kernel-check exact definitional equality between parsed .nssa AST and csrBfsProg!
     let ssa_src = fs::read_to_string(root.join("kernels/graph/csr_bfs_checkfree.nssa"))
         .expect("read csr_bfs_checkfree.nssa");
-    let parsed = parse_store_world_ssa(&ssa_src, &CalleeRegistry::with_builtin_proved_kernels())
+    let parsed = parse_store_world_ssa_with_resolver(&ssa_src, &BuiltinCalleeResolver::with_builtin_proved_kernels())
         .expect("parse csr_bfs_checkfree.nssa");
     let mut ax_file_src = String::from("import NobleCheckFreeCsrBfsE2E\n");
     let _ = writeln!(ax_file_src, "open X86_64StoreWorldSem");

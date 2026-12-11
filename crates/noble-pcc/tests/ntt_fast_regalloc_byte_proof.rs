@@ -37,8 +37,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use noble_pcc::pcc_elf::extract_elf_symbol_text;
 use noble_pcc::release::{RELEASE_NANODA_STACK_BYTES, RELEASE_PERMITTED_AXIOMS};
-use noble_ssa::nssa_call_ir::CalleeRegistry;
-use noble_ssa::nssa_store_world_ir::{parse_store_world_ssa, StoreWorldEntryPre};
+use noble_ssa_ast::BuiltinCalleeResolver;
+use noble_ssa_ast::{parse_store_world_ssa_with_resolver, StoreWorldEntryPre};
 
 const PINNED_LEAN_BIN_DIR: &str =
     "/nix/store/kwvw84h9r7w0q40d3cm5xgfz0rpv7yzc-noble-lean-release-4.35.0/bin";
@@ -254,7 +254,7 @@ fn assert_zero_banned_lean_tokens(lean_src: &str) {
 #[test]
 fn ntt_fast_nssa_parse_and_blake3_pins() {
     let root = repo_root();
-    let reg = CalleeRegistry::with_builtin_proved_kernels();
+    let reg = BuiltinCalleeResolver::with_builtin_proved_kernels();
 
     let kem_src = fs::read_to_string(root.join("kernels/crypto/mlkem1024_ntt_fast.nssa"))
         .expect("read kernels/crypto/mlkem1024_ntt_fast.nssa");
@@ -263,7 +263,7 @@ fn ntt_fast_nssa_parse_and_blake3_pins() {
         KEM_FAST_RAW_SSA_BLAKE3,
         "mlkem1024_ntt_fast.nssa raw BLAKE3 pin mismatch"
     );
-    let kem_prog = parse_store_world_ssa(&kem_src, &reg).expect("parse mlkem1024_ntt_fast.nssa");
+    let kem_prog = parse_store_world_ssa_with_resolver(&kem_src, &reg).expect("parse mlkem1024_ntt_fast.nssa");
     assert_eq!(kem_prog.fn_name(), "mlkem1024_ntt_fast_exec");
     assert_eq!(kem_prog.arity(), 4);
     assert_eq!(kem_prog.num_slots(), 50);
@@ -294,7 +294,7 @@ fn ntt_fast_nssa_parse_and_blake3_pins() {
         DSA_FAST_RAW_SSA_BLAKE3,
         "ml_dsa87_ntt_fast.nssa raw BLAKE3 pin mismatch"
     );
-    let dsa_prog = parse_store_world_ssa(&dsa_src, &reg).expect("parse ml_dsa87_ntt_fast.nssa");
+    let dsa_prog = parse_store_world_ssa_with_resolver(&dsa_src, &reg).expect("parse ml_dsa87_ntt_fast.nssa");
     assert_eq!(dsa_prog.fn_name(), "ml_dsa87_ntt_fast_exec");
     assert_eq!(dsa_prog.arity(), 4);
     assert_eq!(dsa_prog.num_slots(), 53);

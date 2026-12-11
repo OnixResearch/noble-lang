@@ -201,15 +201,16 @@
       "title": "Whole-Input Parser Exhaustion & Structural AST Fidelity",
       "severity": "P0_SOUNDNESS",
       "enforced_in": [
-        { "path": "crates/noble-ssa/src/nssa_call_ir.rs", "symbol": "parse_strict_json_object" },
-        { "path": "crates/noble-ssa/src/nssa_store_world_ir.rs", "symbol": "parse_store_world_ssa" }
+        { "path": "crates/noble-pcc/src/strict_json.rs", "symbol": "parse_strict_json_object" },
+        { "path": "crates/noble-ssa-ast/src/parser.rs", "symbol": "parse_store_world_ssa" }
       ],
       "positive_tests": [
-        { "path": "crates/noble-ssa/src/nssa_store_world_ir.rs", "test_name": "parse_and_eval_be_roundtrip_and_alpha_invariance" }
+        { "path": "crates/noble-ssa-ast/tests/golden_parity.rs", "test_name": "golden_parity_all_46_crypto_and_os_kernels" },
+        { "path": "crates/noble-ssa-ast/tests/golden_parity.rs", "test_name": "alpha_renaming_and_comment_invariance" }
       ],
       "negative_exploit_tests": [
-        { "path": "crates/noble-ssa/src/nssa_call_ir.rs", "test_name": "trailing_source_and_unreachable_after_ret_fail_closed" },
-        { "path": "crates/noble-ssa/src/nssa_store_world_ir.rs", "test_name": "parser_rejects_trailing_source_fail_closed" }
+        { "path": "crates/noble-pcc/src/strict_json.rs", "test_name": "strict_json_rejects_duplicate_keys_and_non_object_roots" },
+        { "path": "crates/noble-ssa-ast/tests/golden_parity.rs", "test_name": "fail_closed_negative_controls" }
       ]
     },
     {
@@ -235,14 +236,16 @@
       "severity": "P1_ISOLATION",
       "enforced_in": [
         { "path": "crates/noble-pcc/src/lib.rs", "symbol": "noble_pcc_has_zero_dependency_on_noble_lower" },
+        { "path": "crates/noble-pcc/src/lib.rs", "symbol": "noble_pcc_and_witness_check_never_depend_on_noble_ssa" },
         { "path": "crates/noble-pcc/src/claim_registry.rs", "symbol": "observed_run_and_model_theorem_cannot_satisfy_release_kernel" }
       ],
       "positive_tests": [
         { "path": "crates/noble-pcc/src/lib.rs", "test_name": "noble_pcc_has_zero_dependency_on_noble_lower" },
+        { "path": "crates/noble-pcc/src/lib.rs", "test_name": "noble_pcc_and_witness_check_never_depend_on_noble_ssa" },
         { "path": "crates/noble-pcc/src/claim_registry.rs", "test_name": "separated_observation_models_join_cleanly_with_composition_theorem_and_provenance" }
       ],
       "negative_exploit_tests": [
-        { "path": "crates/noble-pcc-legacy/src/pcc_linked.rs", "test_name": "noble_ssa_source_tree_contains_zero_command_new_or_clang_invocations" },
+        { "path": "crates/noble-ssa-ast/tests/golden_parity.rs", "test_name": "source_hygiene_zero_unsafe_allow_command_or_bool_params" },
         { "path": "crates/noble-pcc/src/claim_registry.rs", "test_name": "observed_run_and_model_theorem_cannot_satisfy_release_kernel" }
       ]
     },
@@ -254,7 +257,8 @@
         { "path": "crates/noble-pcc-legacy/src/pcc_linked_core.rs", "symbol": "CanonicalCalleeIdentifiers" },
         { "path": "crates/noble-pcc-legacy/src/pcc_linked_core.rs", "symbol": "compute_callee_contract_digest" },
         { "path": "crates/noble-pcc-legacy/src/pcc_store_world.rs", "symbol": "StoreWorldExtractionMode" },
-        { "path": "crates/noble-ssa/src/nssa_store_world_ir.rs", "symbol": "CheckedDefInit" }
+        { "path": "crates/noble-ssa-ast/src/ast.rs", "symbol": "CheckedDefInit" },
+        { "path": "crates/noble-ssa-ast/src/roles.rs", "symbol": "SwImportId" }
       ],
       "positive_tests": [
         { "path": "crates/noble-pcc-legacy/src/linkset.rs", "test_name": "from_live_release_evidence_binds_certified_max_stack_bytes_and_rejects_mismatch_or_none" }
@@ -616,6 +620,54 @@
       "path": "crates/noble-pcc-core/src/pvh_pt_audit.rs",
       "max_prod_loc": 6097,
       "tier": "verus_core_bedrock"
+    },
+    {
+      "path": "crates/noble-pcc/src/strict_json.rs",
+      "max_prod_loc": 90,
+      "tier": "pcc_core_bedrock"
+    },
+    {
+      "path": "crates/noble-ssa-ast/src/lib.rs",
+      "max_prod_loc": 47,
+      "tier": "ssa_ast_bedrock"
+    },
+    {
+      "path": "crates/noble-ssa-ast/src/ast.rs",
+      "max_prod_loc": 460,
+      "tier": "ssa_ast_bedrock"
+    },
+    {
+      "path": "crates/noble-ssa-ast/src/merkle.rs",
+      "max_prod_loc": 661,
+      "tier": "ssa_ast_bedrock"
+    },
+    {
+      "path": "crates/noble-ssa-ast/src/parser.rs",
+      "max_prod_loc": 766,
+      "tier": "ssa_ast_bedrock"
+    },
+    {
+      "path": "crates/noble-ssa-ast/src/pcc_types.rs",
+      "max_prod_loc": 129,
+      "tier": "ssa_ast_bedrock"
+    },
+    {
+      "path": "crates/noble-ssa-ast/src/builtins.rs",
+      "max_prod_loc": 169,
+      "tier": "ssa_ast_bedrock"
+    },
+    {
+      "path": "crates/noble-ssa-ast/src/roles.rs",
+      "max_prod_loc": 867,
+      "tier": "ssa_ast_bedrock"
+    }
+  ],
+  "lean_minimal_defs_firewalls": [
+    {
+      "path": "verification/gpu-lower/proofs/NobleBaseDefs.lean",
+      "max_loc": 639,
+      "zero_local_imports": true,
+      "tier": "lean_minimal_defs"
     }
   ]
 }

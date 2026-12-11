@@ -153,7 +153,7 @@ impl VerifiedLmsDossierApproval {
                 format!("LMS dossier approval is not valid UTF-8: {e}"),
             )
         })?;
-        let val = noble_ssa::nssa_call_ir::parse_strict_json_object(raw_str).map_err(|e| {
+        let val = crate::strict_json::parse_strict_json_object(raw_str).map_err(|e| {
             LoaderImageError::new(
                 E_PROFILE_DOSSIER_APPROVAL_INVALID,
                 format!("strict JSON parse failed on LMS dossier approval: {e}"),

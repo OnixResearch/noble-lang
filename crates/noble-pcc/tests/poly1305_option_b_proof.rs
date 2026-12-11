@@ -36,9 +36,9 @@ use noble_pcc::release::{
     PinnedToolchain, ReleaseChecker, ReleasePolicy, UntrustedReceipt, RELEASE_NANODA_STACK_BYTES,
     RELEASE_RECEIPT_SCHEMA, RELEASE_TRUST_MODEL,
 };
-use noble_ssa::nssa_call_ir::{CalleeRegistry, LoadWidth, ScalarBinOp};
-use noble_ssa::nssa_store_world_ir::{
-    parse_store_world_ssa, MemRegionClass, StoreWidth, StoreWorldEntryPre, StoreWorldSsaProgram,
+use noble_ssa_ast::{BuiltinCalleeResolver, LoadWidth, ScalarBinOp};
+use noble_ssa_ast::{
+    parse_store_world_ssa_with_resolver, MemRegionClass, StoreWidth, StoreWorldEntryPre, StoreWorldSsaProgram,
     StoreWorldStmt, WritableTableExtent,
 };
 
@@ -1544,7 +1544,7 @@ fn poly1305_ssa_identity_preflight_and_consumer_binding() {
         "raw SSA digest of kernels/crypto/poly1305_mac.nssa drifted"
     );
 
-    let parsed = parse_store_world_ssa(&ssa_src, &CalleeRegistry::with_builtin_proved_kernels())
+    let parsed = parse_store_world_ssa_with_resolver(&ssa_src, &BuiltinCalleeResolver::with_builtin_proved_kernels())
         .expect("parse kernels/crypto/poly1305_mac.nssa as StoreWorldSsaProgram");
     assert_eq!(
         parsed.ssa_blake3(),
@@ -1715,7 +1715,7 @@ fn live_poly1305_certify_option_b_facade_boundary_ledger_and_negative_controls()
 
     let ssa_src = fs::read_to_string(root.join("kernels/crypto/poly1305_mac.nssa"))
         .expect("read kernels/crypto/poly1305_mac.nssa");
-    let parsed = parse_store_world_ssa(&ssa_src, &CalleeRegistry::with_builtin_proved_kernels())
+    let parsed = parse_store_world_ssa_with_resolver(&ssa_src, &BuiltinCalleeResolver::with_builtin_proved_kernels())
         .expect("parse kernels/crypto/poly1305_mac.nssa");
     let binding = poly1305_target_binding(&parsed);
     let expected_ast = expected_poly1305_sw_pcc_sound_ast();

@@ -62,9 +62,9 @@ use noble_pcc::release::spec_manifest::{
 use noble_pcc::release::{
     BoundObligation, PinnedToolchain, RELEASE_NANODA_STACK_BYTES, RELEASE_TRUST_MODEL,
 };
-use noble_ssa::nssa_call_ir::{CalleeRegistry, LoadWidth, ScalarBinOp};
-use noble_ssa::nssa_store_world_ir::{
-    parse_store_world_ssa, MemRegionClass, StoreWidth, StoreWorldEntryPre, StoreWorldSsaProgram,
+use noble_ssa_ast::{BuiltinCalleeResolver, LoadWidth, ScalarBinOp};
+use noble_ssa_ast::{
+    parse_store_world_ssa_with_resolver, MemRegionClass, StoreWidth, StoreWorldEntryPre, StoreWorldSsaProgram,
     StoreWorldStmt, WritableTableExtent,
 };
 
@@ -1590,8 +1590,8 @@ fn mldsa87_ntt_ssa_digest_and_option_b_binding_structure() {
     );
 
     let ssa_src = String::from_utf8(ssa_bytes).expect("ml_dsa87_ntt.nssa is valid UTF-8");
-    let reg = CalleeRegistry::with_builtin_proved_kernels();
-    let parsed = parse_store_world_ssa(&ssa_src, &reg).expect("parse ml_dsa87_ntt.nssa");
+    let reg = BuiltinCalleeResolver::with_builtin_proved_kernels();
+    let parsed = parse_store_world_ssa_with_resolver(&ssa_src, &reg).expect("parse ml_dsa87_ntt.nssa");
     assert_eq!(parsed.fn_name(), "ml_dsa87_ntt_exec");
     assert_eq!(
         u64::try_from(parsed.static_stack_bound_bytes()).expect("stack bound fits in u64"),
@@ -1762,8 +1762,8 @@ fn live_option_b_mldsa87_6390b_triple_kernel_and_lms_manifest_binding() {
     //    for kernels/crypto/ml_dsa87_ntt.nssa.
     let ssa_src = fs::read_to_string(root.join("kernels/crypto/ml_dsa87_ntt.nssa"))
         .expect("read kernels/crypto/ml_dsa87_ntt.nssa");
-    let reg = CalleeRegistry::with_builtin_proved_kernels();
-    let parsed = parse_store_world_ssa(&ssa_src, &reg).expect("parse ml_dsa87_ntt.nssa");
+    let reg = BuiltinCalleeResolver::with_builtin_proved_kernels();
+    let parsed = parse_store_world_ssa_with_resolver(&ssa_src, &reg).expect("parse ml_dsa87_ntt.nssa");
     assert_eq!(parsed.ssa_blake3(), MLDSA87_NTT_ALPHA_SSA_BLAKE3_HEX);
     let binding = mldsa87_target_binding(&parsed);
 

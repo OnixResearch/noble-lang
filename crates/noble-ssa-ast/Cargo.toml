@@ -1,22 +1,16 @@
-[workspace]
-
-[workspace.metadata.octet]
-default_scope = ["-p", "noble-ssa-ast"]
-cargo_check_args = ["--offline", "--lib"]
-
 [package]
 name = "noble-ssa-ast"
-version = "0.1.0"
-edition = "2021"
-publish = false
-description = "Minimal zero-codegen Noble SSA StoreWorld AST, deterministic parser, and alpha-normalized BLAKE3 Merkle hasher for the Option B PCC TCB."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Minimal zero-codegen Noble SSA StoreWorld AST, deterministic parser, alpha-normalized BLAKE3 Merkle hasher, and portable SwImportId roles for the Option B PCC TCB."
 
-[lints.rust]
-unsafe_code = "forbid"
+[lints]
+workspace = true
 
 [lib]
 name = "noble_ssa_ast"
 path = "src/lib.rs"
 
 [dependencies]
-blake3 = "1.8.8"
+blake3.workspace = true

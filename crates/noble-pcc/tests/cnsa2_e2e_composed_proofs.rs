@@ -38,9 +38,9 @@ use noble_pcc::release::{
     PinnedToolchain, ReleaseChecker, ReleasePolicy, UntrustedReceipt, RELEASE_NANODA_STACK_BYTES,
     RELEASE_RECEIPT_SCHEMA, RELEASE_TRUST_MODEL,
 };
-use noble_ssa::nssa_call_ir::{CalleeRegistry, LoadWidth, ScalarBinOp};
-use noble_ssa::nssa_store_world_ir::{
-    parse_store_world_ssa, MemRegionClass, StoreWidth, StoreWorldEntryPre, StoreWorldSsaProgram,
+use noble_ssa_ast::{BuiltinCalleeResolver, LoadWidth, ScalarBinOp};
+use noble_ssa_ast::{
+    parse_store_world_ssa_with_resolver, MemRegionClass, StoreWidth, StoreWorldEntryPre, StoreWorldSsaProgram,
     StoreWorldStmt, WritableTableExtent,
 };
 
@@ -1747,7 +1747,7 @@ fn run_live_cnsa2_option_b_certification(
     staged_base_dir: &Path,
 ) {
     let ssa_src = fs::read_to_string(root.join(spec.ssa_rel_path)).expect("read CNSA 2.0 .nssa");
-    let parsed = parse_store_world_ssa(&ssa_src, &CalleeRegistry::with_builtin_proved_kernels())
+    let parsed = parse_store_world_ssa_with_resolver(&ssa_src, &BuiltinCalleeResolver::with_builtin_proved_kernels())
         .expect("parse CNSA 2.0 StoreWorldSsaProgram");
     assert_eq!(parsed.fn_name(), spec.fn_name);
     assert_eq!(parsed.num_slots(), spec.num_slots);
@@ -2047,7 +2047,7 @@ fn cnsa2_e2e_ssa_identity_preflight_and_manifest_negative_controls() {
 
     for spec in [&MLKEM_SPEC, &MLDSA87_SPEC] {
         let ssa_src = fs::read_to_string(root.join(spec.ssa_rel_path)).expect("read .nssa");
-        let parsed = parse_store_world_ssa(&ssa_src, &CalleeRegistry::with_builtin_proved_kernels())
+        let parsed = parse_store_world_ssa_with_resolver(&ssa_src, &BuiltinCalleeResolver::with_builtin_proved_kernels())
             .expect("parse StoreWorldSsaProgram");
         assert_eq!(parsed.fn_name(), spec.fn_name);
         assert_eq!(parsed.num_slots(), spec.num_slots);

@@ -63,6 +63,7 @@ if grep -rnE '^[[:space:]]*#\[allow\(' \
   tools/noble-human-signer/src/ \
   tools/noble-pack/src/ \
   crates/noble-pcc-core/src/ \
+  crates/noble-ssa-ast/src/ \
   crates/noble-witness-check/src/ \
   crates/noble-ssa/src/block_params.rs \
   crates/noble-ssa/src/sw_merkle_bridge.rs \
@@ -80,7 +81,7 @@ fi
 
 # 2. Every Rust crate root must declare #![forbid(unsafe_code)]
 MISSING_FORBID=0
-for f in crates/noble-pcc/src/lib.rs crates/noble-pcc-legacy/src/lib.rs crates/noble-witness-check/src/lib.rs crates/noble-witness-check/src/main.rs crates/noble-ssa/src/lib.rs crates/noble-lower/src/lib.rs crates/noble-pcc-core/src/lib.rs crates/noble-embed/src/lib.rs crates/noble-research/src/lib.rs; do
+for f in crates/noble-pcc/src/lib.rs crates/noble-pcc-legacy/src/lib.rs crates/noble-witness-check/src/lib.rs crates/noble-witness-check/src/main.rs crates/noble-ssa-ast/src/lib.rs crates/noble-ssa/src/lib.rs crates/noble-lower/src/lib.rs crates/noble-pcc-core/src/lib.rs crates/noble-embed/src/lib.rs crates/noble-research/src/lib.rs; do
   if [ -f "$f" ] && ! grep -q '#!\[forbid(unsafe_code)\]' "$f"; then
     echo "  missing #![forbid(unsafe_code)] in $f" >&2
     MISSING_FORBID=1
@@ -192,6 +193,7 @@ required_files = [
     "verification/gpu-lower/proofs/NobleSmpTsoSpscE2E.lean",
     "verification/gpu-lower/proofs/NobleSmpCryptoPipelineE2E.lean",
     "verification/gpu-lower/proofs/X86_64RegAllocSuperoptSem.lean",
+    "verification/gpu-lower/proofs/NobleBaseDefs.lean",
 ]
 hits = []
 for lf in required_files:

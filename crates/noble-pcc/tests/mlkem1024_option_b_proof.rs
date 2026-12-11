@@ -58,9 +58,9 @@ use noble_pcc::release::spec_manifest::{
 use noble_pcc::release::{
     BoundObligation, PinnedToolchain, RELEASE_NANODA_STACK_BYTES, RELEASE_TRUST_MODEL,
 };
-use noble_ssa::nssa_call_ir::{CalleeRegistry, LoadWidth, ScalarBinOp};
-use noble_ssa::nssa_store_world_ir::{
-    parse_store_world_ssa, MemRegionClass, StoreWidth, StoreWorldEntryPre, StoreWorldSsaProgram,
+use noble_ssa_ast::{BuiltinCalleeResolver, LoadWidth, ScalarBinOp};
+use noble_ssa_ast::{
+    parse_store_world_ssa_with_resolver, MemRegionClass, StoreWidth, StoreWorldEntryPre, StoreWorldSsaProgram,
     StoreWorldStmt, WritableTableExtent,
 };
 
@@ -1311,8 +1311,8 @@ fn mlkem1024_ntt_ssa_digest_and_option_b_binding_structure() {
     );
 
     let ssa_src = String::from_utf8(ssa_bytes).expect("mlkem1024_ntt.nssa is valid UTF-8");
-    let reg = CalleeRegistry::with_builtin_proved_kernels();
-    let parsed = parse_store_world_ssa(&ssa_src, &reg).expect("parse mlkem1024_ntt.nssa");
+    let reg = BuiltinCalleeResolver::with_builtin_proved_kernels();
+    let parsed = parse_store_world_ssa_with_resolver(&ssa_src, &reg).expect("parse mlkem1024_ntt.nssa");
     assert_eq!(parsed.fn_name(), "mlkem1024_ntt_exec");
     assert_eq!(
         parsed.ssa_blake3(),
@@ -1456,8 +1456,8 @@ fn live_option_b_mlkem1024_7171b_triple_kernel_and_lms_manifest_binding() {
     //    requirements for kernels/crypto/mlkem1024_ntt.nssa.
     let ssa_src = fs::read_to_string(root.join("kernels/crypto/mlkem1024_ntt.nssa"))
         .expect("read kernels/crypto/mlkem1024_ntt.nssa");
-    let reg = CalleeRegistry::with_builtin_proved_kernels();
-    let parsed = parse_store_world_ssa(&ssa_src, &reg).expect("parse mlkem1024_ntt.nssa");
+    let reg = BuiltinCalleeResolver::with_builtin_proved_kernels();
+    let parsed = parse_store_world_ssa_with_resolver(&ssa_src, &reg).expect("parse mlkem1024_ntt.nssa");
     assert_eq!(parsed.ssa_blake3(), MLKEM1024_NTT_ALPHA_SSA_BLAKE3_HEX);
     let binding = mlkem1024_target_binding(&parsed);
 

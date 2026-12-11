@@ -12,7 +12,7 @@
 
 use std::path::{Path, PathBuf};
 
-use noble_ssa::os_roles::SwImportId;
+use noble_ssa_ast::SwImportId;
 
 use crate::pqc_lms::LmsPublicKey;
 
@@ -1274,15 +1274,17 @@ mod tests {
             compute_spec_profile_manifest_blake3, HardeningPolicy, SpecProfileIdentityInput,
             SPEC_PROFILE_MANIFEST_SCHEMA,
         };
-        use noble_ssa::nssa_call_ir::CalleeRegistry;
-        use noble_ssa::nssa_store_world_ir::parse_store_world_ssa;
+        use noble_ssa_ast::{parse_store_world_ssa_with_resolver, BuiltinCalleeResolver};
 
         // 1. C2: `certify_option_b_export_from_ssa` generates `expected_theorem_ast` strictly inside
         //    `noble-pcc` and MUST reject a weakened target theorem (`True`) with
         //    `E_OPTB_TARGET_THEOREM_AST_MISMATCH`!
         let ssa_src = "@pre writable_const 0 64\nfn demo_c2(buf.u8 %dst, %a: i64, %b: i64, %c: i64) -> i64 {\n  %k = const 7\n  %r = i64.add %a, %k\n  ret %r\n}\n";
-        let parsed = parse_store_world_ssa(ssa_src, &CalleeRegistry::with_builtin_proved_kernels())
-            .expect("parse demo_c2");
+        let parsed = parse_store_world_ssa_with_resolver(
+            ssa_src,
+            &BuiltinCalleeResolver::with_builtin_proved_kernels(),
+        )
+        .expect("parse demo_c2");
         let spec_id = *blake3::hash(b"c2-test-spec").as_bytes();
         let contract_id = *blake3::hash(b"c2-test-contract").as_bytes();
         let abi_id = *blake3::hash(b"c2-test-abi").as_bytes();

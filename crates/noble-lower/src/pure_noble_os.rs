@@ -15,7 +15,7 @@
 
 use std::path::{Path, PathBuf};
 
-use noble_pcc::pcc_store_world_regalloc::{
+use noble_pcc_legacy::pcc_store_world_regalloc::{
     derive_sw_import_id_with_role_binding, SwImportRoleBinding, SwImportRolePolicy,
 };
 use noble_ssa::nssa_call_ir::{Blake3Hex, CallError, CalleeRegistry};

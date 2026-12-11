@@ -28,11 +28,121 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use noble_pcc::pcc_elf::{LeanTrustOptions, DEFAULT_LEAN_BIN};
 use noble_pcc::release::option_b_sandbox::preflight_check_option_b_lean_source;
 use noble_pcc::release::PinnedToolchain;
-use noble_ssa::nssa_call_ir::CalleeRegistry;
-use noble_ssa::nssa_store_world_ir::{
-    eval_store_world_ssa, parse_store_world_ssa, StoreWorldEntryPre, StoreWorldSsaProgram,
-    StoreWorldStmt,
+use noble_ssa_ast::{
+    parse_store_world_ssa_with_resolver, AstError, BuiltinCalleeResolver, LoadWidth, ScalarBinOp,
+    StoreWidth, StoreWorldEntryPre, StoreWorldSsaProgram, StoreWorldStmt,
 };
+
+fn eval_store_world_ssa(
+    prog: &StoreWorldSsaProgram,
+    args: [u64; 4],
+    mem: &mut BTreeMap<u64, u8>,
+) -> Result<u64, AstError> {
+    fn step(
+        stmt: &StoreWorldStmt,
+        slots: &mut [u64],
+        mem: &mut BTreeMap<u64, u8>,
+    ) -> Result<bool, AstError> {
+        match stmt {
+            StoreWorldStmt::Nop => Ok(false),
+            StoreWorldStmt::SetConst { dst, imm } => {
+                slots[*dst] = *imm;
+                Ok(false)
+            }
+            StoreWorldStmt::Copy { dst, src } => {
+                slots[*dst] = slots[*src];
+                Ok(false)
+            }
+            StoreWorldStmt::BinOp { op, dst, lhs, rhs } => {
+                let (a, b) = (slots[*lhs], slots[*rhs]);
+                slots[*dst] = match op {
+                    ScalarBinOp::Add => a.wrapping_add(b),
+                    ScalarBinOp::Sub => a.wrapping_sub(b),
+                    ScalarBinOp::Mul => a.wrapping_mul(b),
+                    ScalarBinOp::Band => a & b,
+                    ScalarBinOp::Bor => a | b,
+                    ScalarBinOp::Bxor => a ^ b,
+                    ScalarBinOp::Shl => a.wrapping_shl((b & 63) as u32),
+                    ScalarBinOp::Shr => a.wrapping_shr((b & 63) as u32),
+                    ScalarBinOp::Eq => u64::from(a == b),
+                    ScalarBinOp::Ne => u64::from(a != b),
+                    ScalarBinOp::Ult => u64::from(a < b),
+                    ScalarBinOp::Ule => u64::from(a <= b),
+                    ScalarBinOp::Slt => u64::from((a as i64) < (b as i64)),
+                    ScalarBinOp::Sle => u64::from((a as i64) <= (b as i64)),
+                };
+                Ok(false)
+            }
+            StoreWorldStmt::Load { rc: _, width, dst, base, idx } => {
+                let addr = slots[*base].wrapping_add(slots[*idx]);
+                let n = width.byte_len();
+                let mut acc = 0u64;
+                for i in 0..n {
+                    let b = u64::from(*mem.get(&addr.wrapping_add(i as u64)).unwrap_or(&0));
+                    acc |= b << (i * 8);
+                }
+                slots[*dst] = acc;
+                Ok(false)
+            }
+            StoreWorldStmt::LoadBE { rc: _, width, dst, base, idx } => {
+                let addr = slots[*base].wrapping_add(slots[*idx]);
+                let n = width.byte_len();
+                let mut acc = 0u64;
+                for i in 0..n {
+                    let b = u64::from(*mem.get(&addr.wrapping_add(i as u64)).unwrap_or(&0));
+                    acc = (acc << 8) | b;
+                }
+                slots[*dst] = acc;
+                Ok(false)
+            }
+            StoreWorldStmt::Store { rc: _, width, base, idx, val } => {
+                let addr = slots[*base].wrapping_add(slots[*idx]);
+                let v = slots[*val];
+                for i in 0..width.byte_len() {
+                    mem.insert(addr.wrapping_add(i as u64), ((v >> (i * 8)) & 0xff) as u8);
+                }
+                Ok(false)
+            }
+            StoreWorldStmt::StoreBE { rc: _, width, base, idx, val } => {
+                let addr = slots[*base].wrapping_add(slots[*idx]);
+                let v = slots[*val];
+                let n = width.byte_len();
+                for i in 0..n {
+                    mem.insert(addr.wrapping_add(i as u64), ((v >> ((n - 1 - i) * 8)) & 0xff) as u8);
+                }
+                Ok(false)
+            }
+            StoreWorldStmt::IfNz { cond, then_body, else_body } => {
+                if slots[*cond] != 0 { step(then_body, slots, mem) } else { step(else_body, slots, mem) }
+            }
+            StoreWorldStmt::ForLoop { count_slot, iter_slot, body } => {
+                let cnt = slots[*count_slot];
+                slots[*iter_slot] = 0;
+                for i in 0..cnt {
+                    if step(body, slots, mem)? {
+                        break;
+                    }
+                    slots[*iter_slot] = i.wrapping_add(1);
+                }
+                Ok(false)
+            }
+            StoreWorldStmt::BreakIf { cond_slot } => Ok(slots[*cond_slot] != 0),
+            StoreWorldStmt::Pair(a, b) => {
+                if step(a, slots, mem)? { Ok(true) } else { step(b, slots, mem) }
+            }
+            StoreWorldStmt::Call { .. } | StoreWorldStmt::CallSW { .. } => {
+                Err(AstError::new("E_SW_EVAL", "leaf test evaluator does not support calls"))
+            }
+        }
+    }
+    let _ = (LoadWidth::U8, StoreWidth::U8);
+    let mut slots = vec![0u64; prog.num_slots()];
+    slots[0..4].copy_from_slice(&args);
+    if step(prog.body(), &mut slots, mem)? {
+        return Err(AstError::new("E_SW_BREAK_OUTSIDE_LOOP", "break escaped top level"));
+    }
+    Ok(slots[prog.ret_slot()])
+}
 
 const BST_BREAK_EXPECTED_FN: &str = "bst_lookup_relptr_break";
 const BST_BREAK_EXPECTED_SSA_BLAKE3: &str =
@@ -497,10 +607,10 @@ fn render_lean_bst_break_prog(parsed: &StoreWorldSsaProgram) -> String {
 
 #[test]
 fn bounded_break_ssa_identity_eval_and_fail_closed_controls() {
-    let reg = CalleeRegistry::with_builtin_proved_kernels();
-    let prog_break = parse_store_world_ssa(BST_LOOKUP_RELPTR_BREAK_NSSA, &reg)
+    let reg = BuiltinCalleeResolver::with_builtin_proved_kernels();
+    let prog_break = parse_store_world_ssa_with_resolver(BST_LOOKUP_RELPTR_BREAK_NSSA, &reg)
         .expect("parse bst_lookup_relptr_break.nssa");
-    let prog_full = parse_store_world_ssa(BST_LOOKUP_RELPTR_FULL_NSSA, &reg)
+    let prog_full = parse_store_world_ssa_with_resolver(BST_LOOKUP_RELPTR_FULL_NSSA, &reg)
         .expect("parse bst_lookup_relptr_full.nssa");
 
     assert_eq!(prog_break.fn_name(), BST_BREAK_EXPECTED_FN);
@@ -552,7 +662,7 @@ fn bounded_break_ssa_identity_eval_and_fail_closed_controls() {
     // Fail-closed break_if outside loop:
     let bad_src = "fn bad_break(%c: i64) -> i64 {\n  break_if %c\n  ret %c\n}\n";
     assert_eq!(
-        parse_store_world_ssa(bad_src, &reg)
+        parse_store_world_ssa_with_resolver(bad_src, &reg)
             .expect_err("break_if outside loop must fail closed")
             .code,
         "E_SW_BREAK_OUTSIDE_LOOP"
@@ -561,8 +671,8 @@ fn bounded_break_ssa_identity_eval_and_fail_closed_controls() {
 
 #[test]
 fn bounded_break_lean_preflight_ast_parity_and_toolchain_pin() {
-    let reg = CalleeRegistry::with_builtin_proved_kernels();
-    let parsed = parse_store_world_ssa(BST_LOOKUP_RELPTR_BREAK_NSSA, &reg)
+    let reg = BuiltinCalleeResolver::with_builtin_proved_kernels();
+    let parsed = parse_store_world_ssa_with_resolver(BST_LOOKUP_RELPTR_BREAK_NSSA, &reg)
         .expect("parse bst_lookup_relptr_break.nssa");
     let expected_prog = render_lean_bst_break_prog(&parsed);
 
