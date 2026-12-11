@@ -6,13 +6,28 @@ use std::fs;
 use std::path::PathBuf;
 
 use noble_pcc::cli::{cli_arg_val_checked, cli_has_flag, parse_opt_u64_checked};
-use noble_pcc::pcc_elf::DEFAULT_LEAN_BIN;
+use noble_pcc::pcc_elf::{resolve_default_lean_bin, ToolchainSearchEnv, NOBLE_TOOLCHAIN_DIR_ENV};
 use noble_pcc::pcc_store_world::DEFAULT_STORE_WORLD_INDEPENDENT_KERNEL_TIMEOUT_MS;
+use noble_witness_check::npkg::run_verify_npkg_cli_with_env;
 use noble_witness_check::{
-    parse_lms_pubkey_hex, run_verify_npkg_cli, run_verify_package_so_cli, self_disclosure,
+    parse_lms_pubkey_hex, run_verify_package_so_cli, self_disclosure,
     verify_lms_manifest_json, verify_option_b_export_standalone, verify_receipt_json,
     LiveReplayConfig, OptionBStandaloneRequest, ReceiptCheckOptions, WitnessCheckError,
 };
+
+fn capture_toolchain_env() -> ToolchainSearchEnv {
+    let toolchain_dir = std::env::var_os(NOBLE_TOOLCHAIN_DIR_ENV)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let path_dirs = std::env::var_os("PATH")
+        .map(|v| {
+            std::env::split_paths(&v)
+                .filter(|d| !d.as_os_str().is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    ToolchainSearchEnv { toolchain_dir, path_dirs }
+}
 
 fn print_usage() {
     eprintln!(
@@ -119,7 +134,8 @@ fn run_verify_package_so(rest: &[String]) -> Result<(), WitnessCheckError> {
 }
 
 fn run_verify_npkg(rest: &[String]) -> Result<(), WitnessCheckError> {
-    emit_ok(&run_verify_npkg_cli(rest)?);
+    let tc_env = capture_toolchain_env();
+    emit_ok(&run_verify_npkg_cli_with_env(rest, &tc_env)?);
     Ok(())
 }
 
@@ -161,11 +177,14 @@ fn run_verify_option_b_export(rest: &[String]) -> Result<(), WitnessCheckError> 
     let spec_def = opt_arg(rest, "--spec-def")?;
     let spec_ast_b3 = opt_arg(rest, "--spec-ast-blake3")?;
     let require_spec_verified = cli_has_flag(rest, "--require-spec-verified");
-    let lean_bin = opt_arg(rest, "--lean-bin")?.unwrap_or_else(|| DEFAULT_LEAN_BIN.to_string());
+    let tc_env = capture_toolchain_env();
+    let lean_bin = opt_arg(rest, "--lean-bin")?
+        .map(PathBuf::from)
+        .unwrap_or_else(|| resolve_default_lean_bin(&tc_env));
     let timeout_ms = parse_opt_u64_checked(rest, "--timeout-ms")
         .map_err(|e| WitnessCheckError::new("E_USAGE", e.message))?
         .unwrap_or(DEFAULT_STORE_WORLD_INDEPENDENT_KERNEL_TIMEOUT_MS);
-    let replay_cfg = cli_has_flag(rest, "--live-replay").then(|| LiveReplayConfig { lean_bin: PathBuf::from(lean_bin), timeout_ms });
+    let replay_cfg = cli_has_flag(rest, "--live-replay").then(|| LiveReplayConfig { lean_bin, timeout_ms });
     let witness = verify_option_b_export_standalone(&OptionBStandaloneRequest {
         raw_ndjson: &raw_ndjson,
         manifest_json: &raw_manifest,

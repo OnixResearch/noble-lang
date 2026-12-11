@@ -3982,4 +3982,194 @@ fn verify_npkg_positive_static_and_live_triple_kernel_replay_plus_all_tamper_con
     ]);
     assert_eq!(cli_both_pk.status.code(), Some(2));
     assert_eq!(parse_stdout_json(&cli_both_pk)["error_code"], "E_USAGE");
+
+    // 11. Wave 19 Keyless Zero-Trust `--pinned-spec-id` / `--pinned-spec-manifest` mode
+    assert_eq!(w_static.auth_mode(), "lms_pubkey");
+    assert_eq!(js["auth_mode"], "lms_pubkey");
+
+    let spec_manifest_json = serde_json::json!({
+        "schema": "noble-pinned-spec-manifest/v1",
+        "abi_id": env.abi_id,
+        "contract_id": env.contract_id,
+        "symbols": {
+            "sym_alpha": spec_alpha,
+            "sym_beta": spec_beta,
+        }
+    });
+    let spec_manifest_path = dir.write(
+        "spec_pins.json",
+        serde_json::to_string_pretty(&spec_manifest_json).expect("spec pins json").as_bytes(),
+    );
+
+    // 11a. Positive keyless static `--pinned-spec-manifest`
+    let cli_keyless_static = run_cli(&[
+        "verify-npkg",
+        "--npkg", npkg_path.to_str().expect("utf8"),
+        "--pinned-spec-manifest", spec_manifest_path.to_str().expect("utf8"),
+    ]);
+    assert!(
+        cli_keyless_static.status.success(),
+        "keyless static verify-npkg failed: {}",
+        String::from_utf8_lossy(&cli_keyless_static.stdout)
+    );
+    let jks = parse_stdout_json(&cli_keyless_static);
+    assert_eq!(jks["auth_mode"], "pinned_spec_id_zero_key");
+    assert_eq!(jks["status"], "verified_static_unreplayed");
+    assert_eq!(jks["admitted"], true);
+    assert_eq!(jks["verified"], true);
+    assert_eq!(jks["live_replayed"], false);
+    assert_eq!(jks["exported_symbol_count"], 2);
+    assert_eq!(jks["verified_symbol_count"], 2);
+    assert_eq!(jks["pinned_spec_ids"]["sym_alpha"], spec_alpha);
+    assert_eq!(jks["pinned_spec_ids"]["sym_beta"], spec_beta);
+
+    // 11b. Positive keyless LIVE triple-kernel replay (`--pinned-spec-manifest --require-replayed`)
+    let cli_keyless_live = run_cli(&[
+        "verify-npkg",
+        "--npkg", npkg_path.to_str().expect("utf8"),
+        "--pinned-spec-manifest", spec_manifest_path.to_str().expect("utf8"),
+        "--symbol-exports-dir", exports_dir.to_str().expect("utf8"),
+        "--require-replayed",
+    ]);
+    assert!(
+        cli_keyless_live.status.success(),
+        "keyless live verify-npkg failed: {}",
+        String::from_utf8_lossy(&cli_keyless_live.stdout)
+    );
+    let jkl = parse_stdout_json(&cli_keyless_live);
+    assert_eq!(jkl["auth_mode"], "pinned_spec_id_zero_key");
+    assert_eq!(jkl["status"], "verified_live_replayed");
+    assert_eq!(jkl["live_replayed"], true);
+    assert_eq!(jkl["independent_kernel_verified"], true);
+    assert_eq!(jkl["verified_symbol_count"], 2);
+
+    // 11c. Positive keyless repeatable `--pinned-spec-id` flags on an `.npkg` with NO `approval` section
+    let (zero_approval_npkg, _) = build_test_npkg(
+        &env.spec_id,
+        &env.contract_id,
+        &env.abi_id,
+        0x1000,
+        &text_bytes,
+        &so_bytes,
+        &syms,
+        Some(bundle_json.as_bytes()),
+        None,
+    );
+    let zero_approval_path = dir.write("keyless_only.npkg", &zero_approval_npkg);
+    let cli_rep_pins = run_cli(&[
+        "verify-npkg",
+        "--npkg", zero_approval_path.to_str().expect("utf8"),
+        "--pinned-spec-id", &format!("sym_alpha={spec_alpha}"),
+        "--pinned-spec-id", &format!("sym_beta={spec_beta}"),
+    ]);
+    assert!(
+        cli_rep_pins.status.success(),
+        "repeatable --pinned-spec-id on zero-approval .npkg failed: {}",
+        String::from_utf8_lossy(&cli_rep_pins.stdout)
+    );
+    let jrp = parse_stdout_json(&cli_rep_pins);
+    assert_eq!(jrp["auth_mode"], "pinned_spec_id_zero_key");
+    assert_eq!(jrp["verified_symbol_count"], 2);
+
+    // 11d. Negative: neither --pubkey-* nor --pinned-spec-* -> fail closed E_USAGE
+    let cli_no_auth = run_cli(&[
+        "verify-npkg",
+        "--npkg", npkg_path.to_str().expect("utf8"),
+    ]);
+    assert_eq!(cli_no_auth.status.code(), Some(2));
+    assert_eq!(parse_stdout_json(&cli_no_auth)["error_code"], "E_USAGE");
+
+    // 11e. Negative: 1-bit tampered spec_id -> E_NPKG_PINNED_SPEC_MISMATCH
+    let mut tampered_spec_alpha = spec_alpha.clone();
+    let last_ch = if tampered_spec_alpha.ends_with('0') { '1' } else { '0' };
+    tampered_spec_alpha.pop();
+    tampered_spec_alpha.push(last_ch);
+    let bad_spec_manifest = dir.write(
+        "spec_pins_tampered.json",
+        serde_json::json!({
+            "schema": "noble-pinned-spec-manifest/v1",
+            "abi_id": env.abi_id,
+            "symbols": {
+                "sym_alpha": tampered_spec_alpha,
+                "sym_beta": spec_beta,
+            }
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    let cli_tampered_spec = run_cli(&[
+        "verify-npkg",
+        "--npkg", npkg_path.to_str().expect("utf8"),
+        "--pinned-spec-manifest", bad_spec_manifest.to_str().expect("utf8"),
+    ]);
+    assert_eq!(cli_tampered_spec.status.code(), Some(1));
+    assert_eq!(parse_stdout_json(&cli_tampered_spec)["error_code"], "E_NPKG_PINNED_SPEC_MISMATCH");
+
+    // 11f. Negative: extra unpinned exported symbol in .npkg -> E_NPKG_PINNED_SPEC_MISSING
+    let partial_spec_manifest = dir.write(
+        "spec_pins_partial.json",
+        serde_json::json!({
+            "schema": "noble-pinned-spec-manifest/v1",
+            "symbols": {
+                "sym_alpha": spec_alpha,
+            }
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    let cli_missing_pin = run_cli(&[
+        "verify-npkg",
+        "--npkg", npkg_path.to_str().expect("utf8"),
+        "--pinned-spec-manifest", partial_spec_manifest.to_str().expect("utf8"),
+    ]);
+    assert_eq!(cli_missing_pin.status.code(), Some(1));
+    assert_eq!(parse_stdout_json(&cli_missing_pin)["error_code"], "E_NPKG_PINNED_SPEC_MISSING");
+
+    // 11g. Negative: consumer pinned extra symbol not in .npkg -> E_NPKG_PINNED_SPEC_MISSING
+    let extra_pin_manifest = dir.write(
+        "spec_pins_extra.json",
+        serde_json::json!({
+            "schema": "noble-pinned-spec-manifest/v1",
+            "symbols": {
+                "sym_alpha": spec_alpha,
+                "sym_beta": spec_beta,
+                "sym_gamma": encode_hex(blake3::hash(b"npkg:spec:sym_gamma").as_bytes()),
+            }
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    let cli_extra_pin = run_cli(&[
+        "verify-npkg",
+        "--npkg", npkg_path.to_str().expect("utf8"),
+        "--pinned-spec-manifest", extra_pin_manifest.to_str().expect("utf8"),
+    ]);
+    assert_eq!(cli_extra_pin.status.code(), Some(1));
+    assert_eq!(parse_stdout_json(&cli_extra_pin)["error_code"], "E_NPKG_PINNED_SPEC_MISSING");
+
+    // 11h. Negative: tampered abi_id in pinned manifest -> E_NPKG_PINNED_SPEC_MISMATCH
+    let mut bad_abi = env.abi_id.clone();
+    let bad_abi_last = if bad_abi.ends_with('0') { '1' } else { '0' };
+    bad_abi.pop();
+    bad_abi.push(bad_abi_last);
+    let bad_abi_manifest = dir.write(
+        "spec_pins_bad_abi.json",
+        serde_json::json!({
+            "schema": "noble-pinned-spec-manifest/v1",
+            "abi_id": bad_abi,
+            "symbols": {
+                "sym_alpha": spec_alpha,
+                "sym_beta": spec_beta,
+            }
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    let cli_bad_abi = run_cli(&[
+        "verify-npkg",
+        "--npkg", npkg_path.to_str().expect("utf8"),
+        "--pinned-spec-manifest", bad_abi_manifest.to_str().expect("utf8"),
+    ]);
+    assert_eq!(cli_bad_abi.status.code(), Some(1));
+    assert_eq!(parse_stdout_json(&cli_bad_abi)["error_code"], "E_NPKG_PINNED_SPEC_MISMATCH");
 }

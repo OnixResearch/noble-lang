@@ -33,17 +33,19 @@
         inherit pkgs;
         selection = selectionPolicy;
       };
-      # M4 Verifier Provenance Ledger:
-      # Exact SHA-256 hashes and Nix store prefix enforced fail-closed at runtime by
-      # `crates/noble-pcc/src/pcc_elf.rs` (`PINNED_LEAN_435_*`) and `scripts/verify-vermilion-core.sh`.
+      # M4/Wave 19 Verifier Provenance Ledger:
+      # Exact SHA-256 hashes enforced fail-closed at runtime by `crates/noble-pcc/src/pcc_elf.rs`
+      # (`PINNED_LEAN_435_*`).
       #
-      # Provenance transparency note (M4):
-      # - `lean` 4.35.0 is built from the SHA-256-pinned upstream release archive via `nix/lean-release.nix`
-      #   (`policy/tool-selection.json`).
-      # - `leanexport`, `nanoda_bin`, `con-ron`, and `leanchecker-paranoid` are currently bundled inside
-      #   the pinned `/nix/store/kwvw84h9r7w0q40d3cm5xgfz0rpv7yzc-noble-lean-release-4.35.0` closure and
-      #   authenticated at runtime by SHA-256 + store-prefix anchoring; full from-source Nix flake builds
-      #   for each independent checker remain tracked for end-to-end source-rebuild auditability.
+      # Content-Addressed SHA-256 Portability Model (Wave 19):
+      # - Tool binaries (`lean`, `libleanshared.so`, `libInit_shared.so`, `leanexport`, `nanoda_bin`,
+      #   `con-ron`, `leanchecker-paranoid`) are resolved portably in precedence order:
+      #     explicit CLI/API path -> `$NOBLE_TOOLCHAIN_DIR/bin/<tool>` -> sibling `bin/<tool>` -> `PATH` -> Nix fallback.
+      # - Every resolved binary and sibling `.so` MUST match its exact compiled-in SHA-256 digest below;
+      #   any non-`/nix/store/` toolchain root is additionally enforced symlink-free, regular-file-only,
+      #   and non-group/world-writable (`mode & 0o022 == 0`). Thus any `x86_64-linux` host (Nix store
+      #   with any store hash or unpacked release tarball) achieves the identical strict triple-kernel
+      #   `trust_model` with zero host-local store-path hardcoding.
       # - `brittonr/vermilion` is pinned to exact git commit `ce38109a2fa49adefa76c0305236d36d68dc96bf`
       #   and enforced fail-closed by `scripts/verify-vermilion-core.sh` (unless `--allow-unpinned-vermilion`).
       verifierProvenance = {
@@ -297,6 +299,7 @@ EOF
       devShells.${system}.default = pkgs.mkShell {
         packages = [
           rust
+          lean
           pkgs.bun
           pkgs.git
           pkgs.pre-commit
@@ -308,6 +311,7 @@ EOF
         shellHook = ''
           unset DYLINT_RUSTFLAGS RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER
           unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS
+          export NOBLE_TOOLCHAIN_DIR="${lean}"
         '';
       };
     };

@@ -14,11 +14,12 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use crate::pcc_elf::{
-    resolve_and_verify_independent_kernel_tools, resolve_and_verify_lean_toolchain,
-    LeanTrustOptions, PccElfError, VerifiedIndependentKernelTools,
-    PINNED_CON_RON_435_SHA256, PINNED_LEANCHECKER_PARANOID_435_SHA256,
-    PINNED_LEANEXPORT_435_SHA256, PINNED_LEAN_435_BINARY_SHA256,
-    PINNED_LIBINIT_SHARED_435_SHA256, PINNED_LIBLEANSHARED_435_SHA256, PINNED_NANODA_435_SHA256,
+    resolve_and_verify_independent_kernel_tools_with_env, resolve_and_verify_lean_toolchain_with_env,
+    resolve_default_lean_bin, LeanTrustOptions, PccElfError, ToolchainSearchEnv,
+    VerifiedIndependentKernelTools, PINNED_CON_RON_435_SHA256,
+    PINNED_LEANCHECKER_PARANOID_435_SHA256, PINNED_LEANEXPORT_435_SHA256,
+    PINNED_LEAN_435_BINARY_SHA256, PINNED_LIBINIT_SHARED_435_SHA256,
+    PINNED_LIBLEANSHARED_435_SHA256, PINNED_NANODA_435_SHA256,
 };
 
 /// Historical dual-kernel trust model label (pre-con-ron v1 receipts; rejected by v2 policy).
@@ -160,22 +161,22 @@ impl PinnedToolchain {
         None
     }
 
-    /// Verify that `lean_bin` and its sibling independent kernel tools match the exact compiled-in
-    /// Lean 4.35 release SHA-256 pins and `/nix/store/` anchoring, with ZERO unpinned overrides.
-    pub fn verify(lean_bin: &Path, trust: &LeanTrustOptions) -> Result<Self, ReleaseDenial> {
+    pub fn verify_default(trust: &LeanTrustOptions, env: &ToolchainSearchEnv) -> Result<Self, ReleaseDenial> { Self::verify_with_env(&resolve_default_lean_bin(env), trust, env) }
+    pub fn verify(lean_bin: &Path, trust: &LeanTrustOptions) -> Result<Self, ReleaseDenial> { Self::verify_with_env(lean_bin, trust, &ToolchainSearchEnv::default()) }
+    pub fn verify_with_env(lean_bin: &Path, trust: &LeanTrustOptions, env: &ToolchainSearchEnv) -> Result<Self, ReleaseDenial> {
         if let Some(reason) = Self::unpinned_reason(trust) {
             return Err(ReleaseDenial::new("E_RELEASE_UNPINNED_TOOLCHAIN", reason));
         }
 
-        let tc = resolve_and_verify_lean_toolchain(lean_bin, trust)
+        let tc = resolve_and_verify_lean_toolchain_with_env(lean_bin, trust, env)
             .map_err(|e| ReleaseDenial::new("E_RELEASE_TOOLCHAIN_VERIFY_FAILED", e.to_string()))?;
-        let ind = resolve_and_verify_independent_kernel_tools(&tc.lean_bin, trust)
+        let ind = resolve_and_verify_independent_kernel_tools_with_env(&tc.lean_bin, trust, env)
             .map_err(|e| ReleaseDenial::new("E_RELEASE_INDEPENDENT_TOOLS_FAILED", e.to_string()))?;
 
         if !tc.nix_store_anchored {
             return Err(ReleaseDenial::new(
                 "E_RELEASE_UNPINNED_TOOLCHAIN",
-                "Lean 4.35 binary is not anchored in immutable /nix/store/",
+                "Lean 4.35 binary failed immutable /nix/store/ or hygienic directory anchoring",
             ));
         }
         let VerifiedIndependentKernelTools {
@@ -228,8 +229,12 @@ impl PinnedToolchain {
     /// Classify a toolchain invocation into either `CustodyMode::PinnedRelease(PinnedToolchain)`
     /// or `CustodyMode::DevUnpinned` (for `--allow-unpinned-*` / custom SHA overrides).
     pub fn classify(lean_bin: &Path, trust: &LeanTrustOptions) -> Result<CustodyMode, ReleaseDenial> {
+        Self::classify_with_env(lean_bin, trust, &ToolchainSearchEnv::default())
+    }
+
+    pub fn classify_with_env(lean_bin: &Path, trust: &LeanTrustOptions, env: &ToolchainSearchEnv) -> Result<CustodyMode, ReleaseDenial> {
         if let Some(reason) = Self::unpinned_reason(trust) {
-            let tc = resolve_and_verify_lean_toolchain(lean_bin, trust).map_err(|e| {
+            let tc = resolve_and_verify_lean_toolchain_with_env(lean_bin, trust, env).map_err(|e| {
                 ReleaseDenial::new("E_RELEASE_TOOLCHAIN_VERIFY_FAILED", e.to_string())
             })?;
             return Ok(CustodyMode::DevUnpinned {
@@ -238,89 +243,53 @@ impl PinnedToolchain {
                 lean_binary_sha256: tc.lean_binary_sha256,
             });
         }
-        Ok(CustodyMode::PinnedRelease(Self::verify(lean_bin, trust)?))
+        Ok(CustodyMode::PinnedRelease(Self::verify_with_env(lean_bin, trust, env)?))
     }
 
     #[cfg(test)]
     pub(crate) fn pinned_for_test() -> Self {
+        let env = ToolchainSearchEnv {
+            toolchain_dir: std::env::var_os(crate::pcc_elf::NOBLE_TOOLCHAIN_DIR_ENV)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from),
+            path_dirs: std::env::var_os("PATH")
+                .map(|v| std::env::split_paths(&v).filter(|d| !d.as_os_str().is_empty()).collect())
+                .unwrap_or_default(),
+        };
+        let lean_bin = resolve_default_lean_bin(&env);
+        let tool = |name: &str| {
+            crate::pcc_elf::resolve_portable_tool_path(name, None, Some(&lean_bin), &env)
+        };
         Self {
             inner: Box::new(PinnedToolchainInner {
-                lean_bin: PathBuf::from(
-                    "/nix/store/kwvw84h9r7w0q40d3cm5xgfz0rpv7yzc-noble-lean-release-4.35.0/bin/lean",
-                ),
+                leanexport_bin: tool("leanexport"),
+                nanoda_bin: tool("nanoda_bin"),
+                con_ron_bin: tool("con-ron"),
+                leanchecker_paranoid_bin: tool("leanchecker-paranoid"),
+                lean_bin,
                 lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256.to_string(),
                 libleanshared_sha256: PINNED_LIBLEANSHARED_435_SHA256.to_string(),
                 libinit_shared_sha256: PINNED_LIBINIT_SHARED_435_SHA256.to_string(),
-                leanexport_bin: PathBuf::from(
-                    "/nix/store/kwvw84h9r7w0q40d3cm5xgfz0rpv7yzc-noble-lean-release-4.35.0/bin/leanexport",
-                ),
                 leanexport_sha256: PINNED_LEANEXPORT_435_SHA256.to_string(),
-                nanoda_bin: PathBuf::from(
-                    "/nix/store/kwvw84h9r7w0q40d3cm5xgfz0rpv7yzc-noble-lean-release-4.35.0/bin/nanoda_bin",
-                ),
                 nanoda_sha256: PINNED_NANODA_435_SHA256.to_string(),
                 nanoda_stack_bytes: RELEASE_NANODA_STACK_BYTES,
-                con_ron_bin: PathBuf::from(
-                    "/nix/store/kwvw84h9r7w0q40d3cm5xgfz0rpv7yzc-noble-lean-release-4.35.0/bin/con-ron",
-                ),
                 con_ron_sha256: PINNED_CON_RON_435_SHA256.to_string(),
-                leanchecker_paranoid_bin: PathBuf::from(
-                    "/nix/store/kwvw84h9r7w0q40d3cm5xgfz0rpv7yzc-noble-lean-release-4.35.0/bin/leanchecker-paranoid",
-                ),
                 leanchecker_paranoid_sha256: PINNED_LEANCHECKER_PARANOID_435_SHA256.to_string(),
             }),
         }
     }
 
-    pub fn lean_bin(&self) -> &Path {
-        &self.inner.lean_bin
-    }
-
-    pub fn lean_binary_sha256(&self) -> &str {
-        &self.inner.lean_binary_sha256
-    }
-
-    pub fn libleanshared_sha256(&self) -> &str {
-        &self.inner.libleanshared_sha256
-    }
-
-    pub fn libinit_shared_sha256(&self) -> &str {
-        &self.inner.libinit_shared_sha256
-    }
-
-    pub fn leanexport_bin(&self) -> &Path {
-        &self.inner.leanexport_bin
-    }
-
-    pub fn leanexport_sha256(&self) -> &str {
-        &self.inner.leanexport_sha256
-    }
-
-    pub fn nanoda_bin(&self) -> &Path {
-        &self.inner.nanoda_bin
-    }
-
-    pub fn nanoda_sha256(&self) -> &str {
-        &self.inner.nanoda_sha256
-    }
-
-    pub fn nanoda_stack_bytes(&self) -> u64 {
-        self.inner.nanoda_stack_bytes
-    }
-
-    pub fn con_ron_bin(&self) -> &Path {
-        &self.inner.con_ron_bin
-    }
-
-    pub fn con_ron_sha256(&self) -> &str {
-        &self.inner.con_ron_sha256
-    }
-
-    pub fn leanchecker_paranoid_bin(&self) -> &Path {
-        &self.inner.leanchecker_paranoid_bin
-    }
-
-    pub fn leanchecker_paranoid_sha256(&self) -> &str {
-        &self.inner.leanchecker_paranoid_sha256
-    }
+    pub fn lean_bin(&self) -> &Path { &self.inner.lean_bin }
+    pub fn lean_binary_sha256(&self) -> &str { &self.inner.lean_binary_sha256 }
+    pub fn libleanshared_sha256(&self) -> &str { &self.inner.libleanshared_sha256 }
+    pub fn libinit_shared_sha256(&self) -> &str { &self.inner.libinit_shared_sha256 }
+    pub fn leanexport_bin(&self) -> &Path { &self.inner.leanexport_bin }
+    pub fn leanexport_sha256(&self) -> &str { &self.inner.leanexport_sha256 }
+    pub fn nanoda_bin(&self) -> &Path { &self.inner.nanoda_bin }
+    pub fn nanoda_sha256(&self) -> &str { &self.inner.nanoda_sha256 }
+    pub fn nanoda_stack_bytes(&self) -> u64 { self.inner.nanoda_stack_bytes }
+    pub fn con_ron_bin(&self) -> &Path { &self.inner.con_ron_bin }
+    pub fn con_ron_sha256(&self) -> &str { &self.inner.con_ron_sha256 }
+    pub fn leanchecker_paranoid_bin(&self) -> &Path { &self.inner.leanchecker_paranoid_bin }
+    pub fn leanchecker_paranoid_sha256(&self) -> &str { &self.inner.leanchecker_paranoid_sha256 }
 }

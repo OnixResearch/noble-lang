@@ -548,7 +548,7 @@
     },
     {
       "path": "crates/noble-pcc/src/release/custody.rs",
-      "max_prod_loc": 296,
+      "max_prod_loc": 263,
       "tier": "option_b_bedrock"
     },
     {
@@ -568,12 +568,12 @@
     },
     {
       "path": "crates/noble-witness-check/src/main.rs",
-      "max_prod_loc": 223,
+      "max_prod_loc": 242,
       "tier": "witness_check_bedrock"
     },
     {
       "path": "crates/noble-witness-check/src/npkg.rs",
-      "max_prod_loc": 1199,
+      "max_prod_loc": 2232,
       "tier": "witness_check_bedrock"
     },
     {
@@ -593,7 +593,7 @@
     },
     {
       "path": "crates/noble-pcc/src/pcc_elf.rs",
-      "max_prod_loc": 2494,
+      "max_prod_loc": 2552,
       "tier": "pcc_core_bedrock"
     },
     {

@@ -28,26 +28,18 @@ use noble_pcc_core::elf64_loader::{
 
 pub const DEFAULT_LEAN_BIN: &str =
     "/nix/store/kwvw84h9r7w0q40d3cm5xgfz0rpv7yzc-noble-lean-release-4.35.0/bin/lean";
-/// Immutable read-only Nix store prefix anchoring the pinned Lean 4.35.0 release toolchain closure.
-/// Any relocated copy (even with identical SHA-256!) outside this prefix is rejected fail-closed
-/// with `E_PCC_LEAN_UNANCHORED_PATH` unless `--allow-unpinned-lean` is explicitly specified.
+pub const PINNED_LEAN_435_BINARY_PATH: &str = DEFAULT_LEAN_BIN;
+pub const NOBLE_TOOLCHAIN_DIR_ENV: &str = "NOBLE_TOOLCHAIN_DIR";
+/// Compiled-in Nix store fallback prefix for the pinned Lean 4.35.0 release toolchain closure.
 pub const PINNED_LEAN_435_STORE_PREFIX: &str =
     "/nix/store/kwvw84h9r7w0q40d3cm5xgfz0rpv7yzc-noble-lean-release-4.35.0/";
 /// Cryptographic SHA-256 of the pinned Lean 4.35.0 release executable bytes on disk.
-/// Verifiers fail closed with `E_PCC_LEAN_BINARY_MISMATCH` before spawning any `lean` binary
-/// whose SHA-256 does not match this anchor (unless explicitly overridden via
-/// `--expected-lean-sha256` or explicitly opted out via `--allow-unpinned-lean`).
 pub const PINNED_LEAN_435_BINARY_SHA256: &str =
     "f494cd9b0cbe5b85fe87ab98e31b4b1d2b3857db19db4acbfd5eb0c0af39380c";
-/// Cryptographic SHA-256 of the pinned Lean 4.35.0 runtime shared library
-/// (`../lib/lean/libleanshared.so` sibling to `lean`).
-/// Verifiers fail closed with `E_PCC_LIBLEANSHARED_MISMATCH` before spawning any `lean` binary
-/// whose sibling `libleanshared.so` is missing or whose SHA-256 differs (unless explicitly
-/// overridden via `--expected-libleanshared-sha256` or opted out via `--allow-unpinned-lean`).
+/// Cryptographic SHA-256 of sibling `../lib/lean/libleanshared.so`.
 pub const PINNED_LIBLEANSHARED_435_SHA256: &str =
     "efef27df56f2197139afe12f1a2b63913a05f1aba81ce88824c44100431ed8c4";
-/// Cryptographic SHA-256 of the pinned Lean 4.35.0 `libInit_shared.so` sibling shared library
-/// (`../lib/lean/libInit_shared.so`).
+/// Cryptographic SHA-256 of sibling `../lib/lean/libInit_shared.so`.
 pub const PINNED_LIBINIT_SHARED_435_SHA256: &str =
     "7831b707e868cee76c353d26649fbd8981b2f4d7e0329af55bbf4fa9e0c69350";
 /// Cryptographic SHA-256 of the pinned Lean 4.35.0 `leanexport` executable.
@@ -2372,9 +2364,37 @@ pub fn parse_expected_olean_blake3_csv(raw: &str) -> Result<BTreeMap<String, Str
     Ok(map)
 }
 
-fn resolve_lean_executable_path(lean_bin: &Path) -> Result<PathBuf, PccElfError> {
-    ensure_elf!(lean_bin.exists(), "E_PCC_LEAN_UNAVAILABLE", "Lean executable `{}` does not exist", lean_bin.display());
-    Ok(lean_bin.to_path_buf())
+/// Explicit shell-captured toolchain environment (FCIS: zero ambient `std::env` reads in core).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ToolchainSearchEnv {
+    pub toolchain_dir: Option<PathBuf>,
+    pub path_dirs: Vec<PathBuf>,
+}
+
+/// Resolves a pinned Lean 4.35 toolchain binary in strict precedence order:
+/// explicit path -> `$NOBLE_TOOLCHAIN_DIR/bin/<tool>` -> sibling of `lean` -> `PATH` -> Nix fallback.
+pub fn resolve_portable_tool_path(tool_name: &str, explicit: Option<&Path>, sibling_lean: Option<&Path>, env: &ToolchainSearchEnv) -> PathBuf {
+    if let Some(p) = explicit.filter(|p| !p.as_os_str().is_empty() && !(tool_name == "lean" && *p == Path::new(PINNED_LEAN_435_BINARY_PATH))) {
+        return p.to_path_buf();
+    }
+    if let Some(dir) = env.toolchain_dir.as_deref().filter(|d| !d.as_os_str().is_empty()) {
+        return dir.join("bin").join(tool_name);
+    }
+    if let Some(sib) = sibling_lean.and_then(Path::parent).map(|d| d.join(tool_name)).filter(|p| p.symlink_metadata().is_ok()) {
+        return sib;
+    }
+    if let Some(found) = env.path_dirs.iter().filter(|d| !d.as_os_str().is_empty()).map(|d| d.join(tool_name)).find(|p| p.symlink_metadata().is_ok()) {
+        return found;
+    }
+    Path::new(PINNED_LEAN_435_STORE_PREFIX).join("bin").join(tool_name)
+}
+
+pub fn resolve_default_lean_bin(env: &ToolchainSearchEnv) -> PathBuf { resolve_portable_tool_path("lean", None, None, env) }
+
+fn resolve_lean_executable_path(lean_bin: &Path, env: &ToolchainSearchEnv) -> Result<PathBuf, PccElfError> {
+    let cand = resolve_portable_tool_path("lean", Some(lean_bin), None, env);
+    ensure_elf!(cand.exists(), "E_PCC_LEAN_UNAVAILABLE", "Lean executable `{}` does not exist", cand.display());
+    Ok(cand)
 }
 
 /// Verified Lean 4.35 toolchain closure.
@@ -2406,8 +2426,44 @@ fn sibling_lean_lib_path(lean_bin: &Path, filename: &str) -> Option<PathBuf> {
     lean_bin.parent().and_then(|d| d.parent()).map(|p| p.join("lib").join("lean").join(filename))
 }
 
-/// Verifies BOTH `path` and its canonicalized target reside inside `expected_prefix`.
+fn verify_hygienic_relocated_tool_path(path: &Path, label: &str) -> Result<PathBuf, PccElfError> {
+    ensure_elf!(!path.components().any(|c| matches!(c, std::path::Component::ParentDir)), "E_PCC_LEAN_UNANCHORED_PATH", "refusing {label} `{}` with `..`", path.display());
+    let raw_meta = fs::symlink_metadata(path).map_err(|e| elf_err("E_PCC_LEAN_UNANCHORED_PATH", format!("stat {label} `{}`: {e}", path.display())))?;
+    ensure_elf!(!raw_meta.file_type().is_symlink() && raw_meta.file_type().is_file(), "E_PCC_LEAN_UNANCHORED_PATH", "refusing symlink/non-regular {label} `{}`", path.display());
+    let abs = if path.is_absolute() { path.to_path_buf() } else {
+        fs::canonicalize(path).map_err(|e| elf_err("E_PCC_LEAN_UNANCHORED_PATH", format!("canonicalize {label} `{}`: {e}", path.display())))?
+    };
+    let fmeta = fs::symlink_metadata(&abs).map_err(|e| elf_err("E_PCC_LEAN_UNANCHORED_PATH", format!("stat {label} `{}`: {e}", abs.display())))?;
+    ensure_elf!(!fmeta.file_type().is_symlink() && fmeta.file_type().is_file(), "E_PCC_LEAN_UNANCHORED_PATH", "refusing symlink/non-regular {label} `{}`", abs.display());
+    #[cfg(unix)]
+    {
+        let euid = current_effective_uid()?;
+        ensure_elf!((fmeta.mode() & 0o022) == 0 && (fmeta.uid() == 0 || fmeta.uid() == euid), "E_PCC_LEAN_UNANCHORED_PATH", "refusing writable/foreign {label} `{}` (mode=0o{:o})", abs.display(), fmeta.mode() & 0o7777);
+        let strict_depth: usize = if label.ends_with(".so") { 3 } else { 2 };
+        let (mut depth, mut cur) = (0usize, abs.parent());
+        while let Some(dir) = cur {
+            depth = depth.saturating_add(1);
+            let dm = fs::symlink_metadata(dir).map_err(|e| elf_err("E_PCC_LEAN_UNANCHORED_PATH", format!("stat ancestor `{}` for {label}: {e}", dir.display())))?;
+            ensure_elf!(!dm.file_type().is_symlink() && dm.file_type().is_dir(), "E_PCC_LEAN_UNANCHORED_PATH", "refusing symlink/non-dir ancestor `{}` for {label}", dir.display());
+            let sticky_root_ok = depth > strict_depth && dm.uid() == 0 && (dm.mode() & 0o1000) != 0;
+            ensure_elf!((dm.uid() == 0 || dm.uid() == euid) && ((dm.mode() & 0o022) == 0 || sticky_root_ok), "E_PCC_LEAN_UNANCHORED_PATH", "refusing writable/foreign dir `{}` (mode=0o{:o}) for {label}", dir.display(), dm.mode() & 0o7777);
+            cur = dir.parent();
+        }
+    }
+    Ok(abs)
+}
+
+/// Verifies immutable `/nix/store/` anchoring OR (for content-addressed pinned 4.35 tools)
+/// strict non-symlink, regular-file, non-group/world-writable directory hygiene.
 pub fn verify_nix_store_anchored_path(path: &Path, expected_prefix: &str, label: &str) -> Result<PathBuf, PccElfError> {
+    if expected_prefix == PINNED_LEAN_435_STORE_PREFIX {
+        if path.to_string_lossy().starts_with("/nix/store/") {
+            let canon = fs::canonicalize(path).map_err(|e| elf_err("E_PCC_LEAN_UNANCHORED_PATH", format!("failed canonicalizing {label} `{}`: {e}", path.display())))?;
+            ensure_elf!(canon.to_string_lossy().starts_with("/nix/store/"), "E_PCC_LEAN_UNANCHORED_PATH", "refusing canonical {label} `{}` outside /nix/store/", canon.display());
+            return Ok(canon);
+        }
+        return verify_hygienic_relocated_tool_path(path, label);
+    }
     ensure_elf!(path.to_string_lossy().starts_with(expected_prefix), "E_PCC_LEAN_UNANCHORED_PATH", "refusing unanchored {label} path `{}` outside immutable Nix store prefix `{expected_prefix}`", path.display());
     let canon = fs::canonicalize(path)
         .map_err(|e| elf_err("E_PCC_LEAN_UNANCHORED_PATH", format!("failed canonicalizing {label} path `{}` for Nix store anchoring: {e}", path.display())))?;
@@ -2415,9 +2471,11 @@ pub fn verify_nix_store_anchored_path(path: &Path, expected_prefix: &str, label:
     Ok(canon)
 }
 
-/// Resolves and verifies Lean 4.35 binary + sibling `libleanshared.so` + `libInit_shared.so` + Nix store anchoring.
 pub fn resolve_and_verify_lean_toolchain(lean_bin: &Path, trust: &LeanTrustOptions) -> Result<VerifiedLeanToolchain, PccElfError> {
-    let resolved = resolve_lean_executable_path(lean_bin)?;
+    resolve_and_verify_lean_toolchain_with_env(lean_bin, trust, &ToolchainSearchEnv::default())
+}
+pub fn resolve_and_verify_lean_toolchain_with_env(lean_bin: &Path, trust: &LeanTrustOptions, env: &ToolchainSearchEnv) -> Result<VerifiedLeanToolchain, PccElfError> {
+    let resolved = resolve_lean_executable_path(lean_bin, env)?;
     let actual_sha256 = hash_file_sha256_hex(&resolved)?;
     let expected_opt = if let Some(explicit) = &trust.expected_lean_sha256 {
         Some(normalize_hash_64_hex(explicit, "--expected-lean-sha256")?)
@@ -2505,12 +2563,12 @@ pub fn resolve_and_verify_lean_toolchain(lean_bin: &Path, trust: &LeanTrustOptio
     })
 }
 
-/// Resolves and cryptographically pins the independent Lean kernel replay suite sibling to `lean_bin`.
 pub fn resolve_and_verify_independent_kernel_tools(lean_bin: &Path, trust: &LeanTrustOptions) -> Result<VerifiedIndependentKernelTools, PccElfError> {
-    let bin_dir = lean_bin.parent()
-        .ok_or_else(|| elf_err("E_PCC_INDEPENDENT_KERNEL_FAILED", format!("cannot resolve sibling independent kernel binaries from `{}`", lean_bin.display())))?;
+    resolve_and_verify_independent_kernel_tools_with_env(lean_bin, trust, &ToolchainSearchEnv::default())
+}
+pub fn resolve_and_verify_independent_kernel_tools_with_env(lean_bin: &Path, trust: &LeanTrustOptions, env: &ToolchainSearchEnv) -> Result<VerifiedIndependentKernelTools, PccElfError> {
     let verify_tool = |name: &str, expected_sha: &str| -> Result<(PathBuf, String), PccElfError> {
-        let p = bin_dir.join(name);
+        let p = resolve_portable_tool_path(name, None, Some(lean_bin), env);
         ensure_elf!(p.is_file(), "E_PCC_INDEPENDENT_KERNEL_FAILED", "missing required independent kernel tool `{}`", p.display());
         let bytes = fs::read(&p).map_err(|e| elf_err("E_PCC_INDEPENDENT_KERNEL_FAILED", format!("failed reading `{}` for SHA-256 verification: {e}", p.display())))?;
         let actual_sha = sha256_hex(&bytes);
