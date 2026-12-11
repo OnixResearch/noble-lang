@@ -8,9 +8,14 @@ use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 use crate::engine::{FirewallEngine, ValidatedMcpRequest};
-use crate::error::{FirewallError, E_IO, E_NON_LOOPBACK_BIND, E_PAYLOAD_TOO_LARGE, E_TRANSPORT};
+use crate::error::{
+    FirewallError, E_IO, E_NON_LOOPBACK_BIND, E_PAYLOAD_TOO_LARGE, E_SYMLINK_REJECTED, E_TRANSPORT,
+};
 
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
+const MAX_HTTP_HEADERS: usize = 64;
+const MAX_HTTP_HEADER_LINE_BYTES: usize = 4096;
+const MAX_OVERSIZED_DRAIN_BYTES: usize = 1024 * 1024;
 const STREAM_IO_TIMEOUT_SECS: u64 = 30;
 
 /// Persistent child-process MCP stdio upstream adapter.
@@ -78,6 +83,8 @@ impl Drop for ChildStdioUpstream {
 }
 
 /// Read a single newline-delimited frame bounded strictly by `max_bytes` (never allocates unbounded).
+/// When an oversized line is detected, drains the remainder of that line up to `\n` (bounded by
+/// `MAX_OVERSIZED_DRAIN_BYTES`) so trailing bytes can never desync or smuggle a second frame.
 pub fn read_bounded_line<R: std::io::BufRead>(
     reader: &mut R,
     max_bytes: usize,
@@ -85,6 +92,8 @@ pub fn read_bounded_line<R: std::io::BufRead>(
     let cap = max_bytes.saturating_add(2);
     let mut out = Vec::with_capacity(cap.min(4096));
     let mut total: usize = 0;
+    let mut oversized = false;
+    let mut drained: usize = 0;
     loop {
         let buf = reader
             .fill_buf()
@@ -93,6 +102,13 @@ pub fn read_bounded_line<R: std::io::BufRead>(
             break;
         }
         if let Some(nl_pos) = buf.iter().position(|&b| b == b'\n') {
+            if oversized {
+                reader.consume(nl_pos.saturating_add(1));
+                return Err(FirewallError::new(
+                    E_PAYLOAD_TOO_LARGE,
+                    format!("line frame exceeds max {max_bytes} B"),
+                ));
+            }
             let chunk = &buf[..nl_pos];
             let next_total = total.saturating_add(chunk.len());
             if next_total > max_bytes {
@@ -106,19 +122,35 @@ pub fn read_bounded_line<R: std::io::BufRead>(
             reader.consume(nl_pos.saturating_add(1));
             break;
         }
-        let next_total = total.saturating_add(buf.len());
-        if next_total > max_bytes {
-            let len = buf.len();
+        let len = buf.len();
+        if oversized {
             reader.consume(len);
-            return Err(FirewallError::new(
-                E_PAYLOAD_TOO_LARGE,
-                format!("line frame exceeds max {max_bytes} B"),
-            ));
+            drained = drained.saturating_add(len);
+            if drained > MAX_OVERSIZED_DRAIN_BYTES {
+                return Err(FirewallError::new(
+                    E_TRANSPORT,
+                    "oversized line exceeded bounded drain cap without newline",
+                ));
+            }
+            continue;
+        }
+        let next_total = total.saturating_add(len);
+        if next_total > max_bytes {
+            oversized = true;
+            drained = len;
+            out.clear();
+            reader.consume(len);
+            continue;
         }
         out.extend_from_slice(buf);
         total = next_total;
-        let len = buf.len();
         reader.consume(len);
+    }
+    if oversized {
+        return Err(FirewallError::new(
+            E_PAYLOAD_TOO_LARGE,
+            format!("line frame exceeds max {max_bytes} B"),
+        ));
     }
     if out.last() == Some(&b'\r') {
         out.pop();
@@ -188,13 +220,44 @@ pub fn serve_unix_socket<F>(
 where
     F: FnMut(&ValidatedMcpRequest) -> Result<Vec<u8>, FirewallError>,
 {
-    if socket_path.exists() {
-        std::fs::remove_file(socket_path).map_err(|e| {
-            FirewallError::new(
+    match std::fs::symlink_metadata(socket_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(FirewallError::new(
+                    E_SYMLINK_REJECTED,
+                    format!(
+                        "refusing to unlink symlink at Unix socket path `{}`",
+                        socket_path.display()
+                    ),
+                ));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::FileTypeExt as _;
+                if !meta.file_type().is_socket() {
+                    return Err(FirewallError::new(
+                        E_TRANSPORT,
+                        format!(
+                            "refusing to unlink non-socket path `{}`",
+                            socket_path.display()
+                        ),
+                    ));
+                }
+            }
+            std::fs::remove_file(socket_path).map_err(|e| {
+                FirewallError::new(
+                    E_TRANSPORT,
+                    format!("cannot remove stale socket `{}`: {e}", socket_path.display()),
+                )
+            })?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(FirewallError::new(
                 E_TRANSPORT,
-                format!("cannot remove stale socket `{}`: {e}", socket_path.display()),
-            )
-        })?;
+                format!("cannot stat socket path `{}`: {e}", socket_path.display()),
+            ));
+        }
     }
     let listener = UnixListener::bind(socket_path).map_err(|e| {
         FirewallError::new(
@@ -302,7 +365,14 @@ where
     for conn in listener.incoming() {
         let stream = conn
             .map_err(|e| FirewallError::new(E_TRANSPORT, format!("HTTP accept failed: {e}")))?;
-        handle_http_connection(engine, stream, &mut upstream)?;
+        match handle_http_connection(engine, stream, &mut upstream) {
+            Ok(()) => {}
+            Err(err) if err.code() == E_IO => {
+                // Hostile or prematurely disconnected HTTP peer; fail-closed on this connection
+                // without crashing the server loop.
+            }
+            Err(err) => return Err(err),
+        }
         handled = handled.saturating_add(1);
         if let Some(limit) = max_requests {
             if handled >= limit {
@@ -311,6 +381,34 @@ where
         }
     }
     Ok(handled)
+}
+
+fn is_valid_http_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+fn has_disallowed_http_ctrl(s: &str) -> bool {
+    s.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
 }
 
 fn handle_http_connection<F>(
@@ -334,39 +432,169 @@ where
         .map_err(|e| FirewallError::new(E_IO, format!("TcpStream clone failed: {e}")))?;
     let mut reader = BufReader::new(cloned);
 
-    let request_line = read_bounded_line(&mut reader, 2048)?;
-    let req_str = std::str::from_utf8(&request_line)
-        .map_err(|e| FirewallError::new(E_TRANSPORT, format!("invalid HTTP request line: {e}")))?;
-    let mut parts = req_str.split_whitespace();
-    let http_method = parts.next().unwrap_or("");
-    let http_path = parts.next().unwrap_or("");
+    let request_line = match read_bounded_line(&mut reader, 2048) {
+        Ok(line) if !line.is_empty() => line,
+        Ok(_) => {
+            return write_http_response(
+                &mut stream,
+                "400 Bad Request",
+                br#"{"error":"empty request line"}"#,
+            );
+        }
+        Err(err) if err.code() == E_PAYLOAD_TOO_LARGE => {
+            return write_http_response(
+                &mut stream,
+                "414 URI Too Long",
+                br#"{"error":"request line too long"}"#,
+            );
+        }
+        Err(_) => {
+            return write_http_response(
+                &mut stream,
+                "400 Bad Request",
+                br#"{"error":"malformed request line"}"#,
+            );
+        }
+    };
+    let Ok(req_str) = std::str::from_utf8(&request_line) else {
+        return write_http_response(
+            &mut stream,
+            "400 Bad Request",
+            br#"{"error":"non-utf8 request line"}"#,
+        );
+    };
+    if has_disallowed_http_ctrl(req_str) {
+        return write_http_response(
+            &mut stream,
+            "400 Bad Request",
+            br#"{"error":"control char in request line"}"#,
+        );
+    }
+    let parts: Vec<&str> = req_str.split(' ').collect();
+    if parts.len() != 3 || parts[2] != "HTTP/1.1" {
+        return write_http_response(
+            &mut stream,
+            "400 Bad Request",
+            br#"{"error":"strict HTTP/1.1 request line required"}"#,
+        );
+    }
+    let http_method = parts[0];
+    let http_path = parts[1];
 
-    let mut content_length: usize = 0;
+    let mut content_length: Option<usize> = None;
     let mut header_bytes: usize = request_line.len();
+    let mut header_count: usize = 0;
     loop {
-        let hdr_line = read_bounded_line(&mut reader, 4096)?;
+        let hdr_line = match read_bounded_line(&mut reader, MAX_HTTP_HEADER_LINE_BYTES) {
+            Ok(line) => line,
+            Err(err) if err.code() == E_PAYLOAD_TOO_LARGE => {
+                return write_http_response(
+                    &mut stream,
+                    "431 Request Header Fields Too Large",
+                    br#"{"error":"header line too large"}"#,
+                );
+            }
+            Err(_) => {
+                return write_http_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    br#"{"error":"malformed header stream"}"#,
+                );
+            }
+        };
         if hdr_line.is_empty() {
             break;
         }
+        header_count = header_count.saturating_add(1);
         header_bytes = header_bytes.saturating_add(hdr_line.len());
-        if header_bytes > MAX_HTTP_HEADER_BYTES {
-            write_http_response(&mut stream, "431 Request Header Fields Too Large", br#"{"error":"headers too large"}"#)?;
-            return Ok(());
+        if header_count > MAX_HTTP_HEADERS || header_bytes > MAX_HTTP_HEADER_BYTES {
+            return write_http_response(
+                &mut stream,
+                "431 Request Header Fields Too Large",
+                br#"{"error":"headers too large"}"#,
+            );
         }
-        if let Ok(line_str) = std::str::from_utf8(&hdr_line) {
-            if let Some(colon) = line_str.find(':') {
-                let name = line_str[..colon].trim();
-                let val = line_str[colon.saturating_add(1)..].trim();
-                if name.eq_ignore_ascii_case("content-length") {
-                    content_length = val.parse::<usize>().map_err(|_| {
-                        FirewallError::new(E_TRANSPORT, "invalid Content-Length header")
-                    })?;
-                }
+        let Ok(line_str) = std::str::from_utf8(&hdr_line) else {
+            return write_http_response(
+                &mut stream,
+                "400 Bad Request",
+                br#"{"error":"non-utf8 header"}"#,
+            );
+        };
+        if has_disallowed_http_ctrl(line_str) {
+            return write_http_response(
+                &mut stream,
+                "400 Bad Request",
+                br#"{"error":"control char in header"}"#,
+            );
+        }
+        // Reject obs-fold (leading SP/HTAB) fail-closed per RFC 9112 §5.2.
+        if line_str.starts_with(' ') || line_str.starts_with('\t') {
+            return write_http_response(
+                &mut stream,
+                "400 Bad Request",
+                br#"{"error":"obs-fold header forbidden"}"#,
+            );
+        }
+        let Some(colon) = line_str.find(':') else {
+            return write_http_response(
+                &mut stream,
+                "400 Bad Request",
+                br#"{"error":"header missing colon"}"#,
+            );
+        };
+        // RFC 9112 §5.1: NO whitespace allowed between header field-name and colon!
+        let name = &line_str[..colon];
+        if !is_valid_http_header_name(name) {
+            return write_http_response(
+                &mut stream,
+                "400 Bad Request",
+                br#"{"error":"invalid header field name"}"#,
+            );
+        }
+        let val = line_str[colon.saturating_add(1)..].trim_matches(|c| c == ' ' || c == '\t');
+        if name.eq_ignore_ascii_case("transfer-encoding") {
+            return write_http_response(
+                &mut stream,
+                "400 Bad Request",
+                br#"{"error":"Transfer-Encoding forbidden (anti-smuggling)"}"#,
+            );
+        }
+        if name.eq_ignore_ascii_case("content-length") {
+            if content_length.is_some() {
+                return write_http_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    br#"{"error":"duplicate Content-Length header forbidden"}"#,
+                );
             }
+            if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                return write_http_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    br#"{"error":"invalid Content-Length header"}"#,
+                );
+            }
+            let Ok(parsed_cl) = val.parse::<usize>() else {
+                return write_http_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    br#"{"error":"Content-Length overflow"}"#,
+                );
+            };
+            content_length = Some(parsed_cl);
         }
     }
 
+    let content_length_val = content_length.unwrap_or(0);
     if http_method == "GET" && http_path == "/health" {
+        if content_length_val > 0 {
+            return write_http_response(
+                &mut stream,
+                "400 Bad Request",
+                br#"{"error":"GET /health must not carry a request body"}"#,
+            );
+        }
         let health = serde_json::json!({
             "schema": "noble-agent-firewall-health/v1",
             "status": "ok",
@@ -388,18 +616,20 @@ where
     }
 
     let max_payload = engine.bundle().policy().max_payload_bytes();
-    if content_length > max_payload {
+    if content_length_val > max_payload {
         let oversized = vec![b' '; max_payload.saturating_add(1)];
         let turn = engine.proxy_single_request(&oversized, |req| upstream(req))?;
         write_http_response(&mut stream, "413 Payload Too Large", &turn.response_json_bytes)?;
         return Ok(());
     }
 
-    let mut body = vec![0u8; content_length];
-    if content_length > 0 {
-        reader
-            .read_exact(&mut body)
-            .map_err(|e| FirewallError::new(E_IO, format!("HTTP body read failed: {e}")))?;
+    let mut body = vec![0u8; content_length_val];
+    if content_length_val > 0 && reader.read_exact(&mut body).is_err() {
+        return write_http_response(
+            &mut stream,
+            "400 Bad Request",
+            br#"{"error":"truncated HTTP request body"}"#,
+        );
     }
     let turn = engine.proxy_single_request(&body, |req| upstream(req))?;
     write_http_response(&mut stream, "200 OK", &turn.response_json_bytes)?;

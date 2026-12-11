@@ -614,7 +614,9 @@ fn authenticate_via_execd(
         .read_exact(&mut resp_buf)
         .map_err(|e| FirewallError::new(E_EXECD_PROTOCOL, format!("failed reading RPC reply body: {e}")))?;
 
-    let resp: ExecdResponse = serde_json::from_slice(&resp_buf)
+    let strict_resp = parse_strict_json_object_bounded(&resp_buf, resp_len, 16)
+        .map_err(|e| FirewallError::new(E_EXECD_PROTOCOL, format!("invalid noble-execd RPC JSON: {}", e.message())))?;
+    let resp: ExecdResponse = serde_json::from_value(strict_resp)
         .map_err(|e| FirewallError::new(E_EXECD_PROTOCOL, format!("invalid noble-execd RPC JSON: {e}")))?;
 
     match resp {
