@@ -37,6 +37,7 @@ import {
   blake3Hex,
   buildLibNobleCrypto,
   KERNEL_SPECS,
+  LINKED_PREFIX_OFFSETS,
   packLibNobleCryptoNpkg,
 } from "./build-so.mjs";
 
@@ -763,7 +764,7 @@ export function runNpkgZeroCopyKats({ npkgPath, tamperTmpDir = null, scratchDir,
   assert.equal(run.status, 0, `npkg_zero_copy_kats failed:\n${run.stdout}\n${run.stderr}`);
   const receipt = JSON.parse(run.stdout);
   assert.equal(receipt.passed, true);
-  assert.equal(receipt.kernels_verified, 9);
+  assert.equal(receipt.kernels_verified, 13);
   assert.equal(receipt.zero_copy_mmap, true);
   assert.equal(receipt.dlopen_used, false);
   assert.equal(receipt.tamper_mmap_prot_exec_calls, 0);
@@ -1034,13 +1035,13 @@ export async function runIrohHotSwapE2E(opts = {}) {
     const rev1Dir = path.join(workDir, "rev1");
     const rev2Dir = path.join(workDir, "rev2");
     const rev1 = buildLibNobleCrypto(rev1Dir);
-    const rev2Order = [
-      "noble_mlkem1024_fo_select_verify",
-      "noble_mldsa87_verify_gate",
-      ...KERNEL_SPECS.map((s) => s.symbol).filter(
-        (n) => n !== "noble_mlkem1024_fo_select_verify" && n !== "noble_mldsa87_verify_gate",
-      ),
-    ];
+    // Preserve the exact 10-symbol fixed hash-linked prefix (0..9608 B) so all
+    // Lean-proved `call rel32` displacements remain verbatim identical, and reorder
+    // the trailing 100% PIC leaf kernels (indices 10..12) for a distinct rev2 build.
+    const linkedPrefix = LINKED_PREFIX_OFFSETS.map((e) => e.symbol);
+    const linkedSet = new Set(linkedPrefix);
+    const trailingPic = KERNEL_SPECS.map((s) => s.symbol).filter((n) => !linkedSet.has(n));
+    const rev2Order = [...linkedPrefix, ...trailingPic.reverse()];
     const rev2 = buildLibNobleCrypto(rev2Dir, { symbolOrder: rev2Order });
     assert.equal(rev1.manifest.abi_id, rev2.manifest.abi_id, "rev1 and rev2 must share exact abi_id");
     assert.notEqual(rev1.manifest.so_blake3, rev2.manifest.so_blake3, "rev1 and rev2 must be distinct .so builds");

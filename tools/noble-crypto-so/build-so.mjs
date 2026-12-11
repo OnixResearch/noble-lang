@@ -11,9 +11,13 @@
  * packs them by default into a single-file 4096-byte page-aligned `.npkg`
  * container (`libnoble_crypto.npkg`) via `noble-pack pack` (opt out with `--no-npkg`).
  *
- * All 9 exported kernels are packed contiguously inside the single PF_R|PF_X
- * PT_LOAD segment with ZERO inter-symbol padding and ZERO trailing padding:
- * every single executable byte is verbatim Lean-proved (0 unverified RX bytes).
+ * All 13 exported kernels (9 primitives + 4 whole-protocol hash-linked compositions)
+ * are packed contiguously inside the single PF_R|PF_X PT_LOAD segment with ZERO
+ * inter-symbol padding and ZERO trailing padding: every single executable byte is
+ * verbatim Lean-proved (0 unverified RX bytes). Indices 0..9 form the fixed
+ * hash-linked prefix (0..9608 B) whose exact relative `call rel32` displacements
+ * are proved in `NobleWholeProtocolCryptoByteProof.lean`; indices 10..12 are 100%
+ * PIC leaf kernels (`9608..12540` B).
  * Includes a minimal valid 3-entry section header table (NULL, .text, .shstrtab)
  * inside the non-executable RO page so every .dynsym entry's st_shndx=1 points
  * to a real SHT_PROGBITS SHF_ALLOC|SHF_EXECINSTR .text section.
@@ -253,7 +257,51 @@ fn sha3_sponge_absorb_pad_exec(buf.u8 %state, buf.u8 %blk, %mode: i64, %pad_pos:
 }
 `;
 
+const AEAD_SEAL_COMPOSED_NSSA = `-- Whole-protocol RFC 8439 §2.8 AEAD ChaCha20-Poly1305 Seal (arbitrary-length streaming, aad_len < 2^61, pt_len < 2^61)
+-- Composes call rel32 -> noble_chacha20_block (block-0 OTK + multi-block XOR stream) + radix-2^26 Poly1305 MAC.
+-- Proved in verification/gpu-lower/proofs/NobleWholeProtocolCryptoByteProof.lean + NobleStreamingLoopSem.lean.
+fn noble_aead_chacha20_poly1305_seal(buf.u8 %ctx, buf.u8 %io, %aad_len: i64, %pt_len: i64) -> i64
+`;
+
+const AEAD_OPEN_COMPOSED_NSSA = `-- Whole-protocol RFC 8439 §2.8 AEAD ChaCha20-Poly1305 Open (verify-then-decrypt + full-length zero-wipe on tamper)
+-- Composes call rel32 -> noble_chacha20_block + noble_rfc8439_ct_verify + radix-2^26 Poly1305 MAC.
+-- Proved in verification/gpu-lower/proofs/NobleWholeProtocolCryptoByteProof.lean + NobleStreamingLoopSem.lean.
+fn noble_aead_chacha20_poly1305_open(buf.u8 %ctx, buf.u8 %io, %aad_len: i64, %ct_len: i64) -> i64
+`;
+
+const MLKEM1024_CORE_PIPELINE_NSSA = `-- Whole-protocol NIST FIPS 203 ML-KEM-1024 core pipeline (NTT + MultiplyNTTs + INTT + branchless +e mod 3329 + CT compare + FO select)
+-- Composes 4x call rel32 -> noble_mlkem1024_ntt + 1x call rel32 -> noble_mlkem1024_fo_select_verify.
+-- Proved in verification/gpu-lower/proofs/NobleWholeProtocolCryptoByteProof.lean.
+fn noble_mlkem1024_core_pipeline(buf.u8 %ctx, buf.u8 %io, %op: i64, %ct_eq: i64) -> i64
+`;
+
+const MLDSA87_VERIFY_PIPELINE_NSSA = `-- Whole-protocol NIST FIPS 204 ML-DSA-87 Alg. 8 verification pipeline (NTT + MultiplyNTT + INTT + branchless -t1_2d mod q + verify gate)
+-- Composes 4x call rel32 -> noble_mldsa87_ntt + 1x call rel32 -> noble_mldsa87_verify_gate.
+-- Proved in verification/gpu-lower/proofs/NobleWholeProtocolCryptoByteProof.lean.
+fn noble_mldsa87_verify_pipeline(buf.u8 %ctx, buf.u8 %io, %z_norm: i64, %h_count: i64) -> i64
+`;
+
+/**
+ * Exact 10-symbol fixed hash-linked prefix (`0..9608` B) whose relative `call rel32`
+ * displacements are formally verified in `NobleWholeProtocolCryptoByteProof.lean`.
+ * Any alternative layout revision (e.g., Iroh hot-swap `rev2`) MUST preserve this
+ * prefix verbatim and only reorder the trailing 100% PIC leaf kernels.
+ */
+export const LINKED_PREFIX_OFFSETS = [
+  { symbol: "noble_rfc8439_ct_verify", offset: 0 },
+  { symbol: "noble_chacha20_block", offset: 167 },
+  { symbol: "noble_mlkem1024_ntt", offset: 701 },
+  { symbol: "noble_mldsa87_ntt", offset: 2547 },
+  { symbol: "noble_mlkem1024_fo_select_verify", offset: 4568 },
+  { symbol: "noble_mldsa87_verify_gate", offset: 4967 },
+  { symbol: "noble_aead_chacha20_poly1305_seal", offset: 5570 },
+  { symbol: "noble_aead_chacha20_poly1305_open", offset: 7243 },
+  { symbol: "noble_mlkem1024_core_pipeline", offset: 9072 },
+  { symbol: "noble_mldsa87_verify_pipeline", offset: 9364 },
+];
+
 export const KERNEL_SPECS = [
+  // ---- Fixed Hash-Linked Prefix (0..9608 B, indices 0..9) ----
   {
     symbol: "noble_rfc8439_ct_verify",
     nssaPath: "kernels/crypto/rfc8439_ct_verify.nssa",
@@ -271,15 +319,6 @@ export const KERNEL_SPECS = [
     progName: "chacha20SimdProg",
     planName: null,
     isaRequired: "x86_64+avx2+avx512f+avx512vl",
-  },
-  {
-    symbol: "noble_poly1305_mac",
-    nssaPath: "kernels/crypto/poly1305_mac.nssa",
-    leanPath: "verification/gpu-lower/proofs/NoblePoly1305FastByteProof.lean",
-    defName: "poly1305FastChunks",
-    progName: "poly1305FastProg",
-    planName: null,
-    isaRequired: "x86_64",
   },
   {
     symbol: "noble_mlkem1024_ntt",
@@ -300,15 +339,6 @@ export const KERNEL_SPECS = [
     isaRequired: "x86_64+avx2",
   },
   {
-    symbol: "noble_keccak_f1600",
-    nssaPath: "kernels/crypto/keccak_f1600.nssa",
-    leanPath: "verification/gpu-lower/proofs/NobleSha3KeccakFastByteProof.lean",
-    defName: "keccakF1600FastChunks",
-    progName: "keccakF1600FastStaticStackBound",
-    planName: null,
-    isaRequired: "x86_64+avx2+bmi1",
-  },
-  {
     symbol: "noble_mlkem1024_fo_select_verify",
     nssaPath: "kernels/crypto/mlkem1024_ct_select.nssa",
     leanPath: "verification/gpu-lower/proofs/NobleCryptoRegAllocByteProof.lean",
@@ -325,6 +355,65 @@ export const KERNEL_SPECS = [
     progName: "mlDsa87VerifyGateProg",
     planName: "mlDsa87VerifyGateRegAllocPlan",
     isaRequired: "x86_64",
+  },
+  {
+    symbol: "noble_aead_chacha20_poly1305_seal",
+    nssaPath: "verification/gpu-lower/proofs/NobleWholeProtocolCryptoByteProof.lean#aeadSealComposedInsts",
+    nssaInline: AEAD_SEAL_COMPOSED_NSSA,
+    leanPath: "verification/gpu-lower/proofs/NobleWholeProtocolCryptoByteProof.lean",
+    defName: "aeadSealComposedChunks",
+    progName: "aeadSealComposedStaticStackBound",
+    planName: null,
+    isaRequired: "x86_64+avx2+avx512f+avx512vl",
+  },
+  {
+    symbol: "noble_aead_chacha20_poly1305_open",
+    nssaPath: "verification/gpu-lower/proofs/NobleWholeProtocolCryptoByteProof.lean#aeadOpenComposedInsts",
+    nssaInline: AEAD_OPEN_COMPOSED_NSSA,
+    leanPath: "verification/gpu-lower/proofs/NobleWholeProtocolCryptoByteProof.lean",
+    defName: "aeadOpenComposedChunks",
+    progName: "aeadOpenComposedStaticStackBound",
+    planName: null,
+    isaRequired: "x86_64+avx2+avx512f+avx512vl",
+  },
+  {
+    symbol: "noble_mlkem1024_core_pipeline",
+    nssaPath: "verification/gpu-lower/proofs/NobleWholeProtocolCryptoByteProof.lean#mlkemCorePipelineInsts",
+    nssaInline: MLKEM1024_CORE_PIPELINE_NSSA,
+    leanPath: "verification/gpu-lower/proofs/NobleWholeProtocolCryptoByteProof.lean",
+    defName: "mlkemCorePipelineChunks",
+    progName: "mlkemCorePipelineStaticStackBound",
+    planName: null,
+    isaRequired: "x86_64+avx2",
+  },
+  {
+    symbol: "noble_mldsa87_verify_pipeline",
+    nssaPath: "verification/gpu-lower/proofs/NobleWholeProtocolCryptoByteProof.lean#mldsaVerifyPipelineInsts",
+    nssaInline: MLDSA87_VERIFY_PIPELINE_NSSA,
+    leanPath: "verification/gpu-lower/proofs/NobleWholeProtocolCryptoByteProof.lean",
+    defName: "mldsaVerifyPipelineChunks",
+    progName: "mldsaVerifyPipelineStaticStackBound",
+    planName: null,
+    isaRequired: "x86_64+avx2",
+  },
+  // ---- Trailing 100% PIC Leaf Kernels (9608..12540 B, indices 10..12) ----
+  {
+    symbol: "noble_poly1305_mac",
+    nssaPath: "kernels/crypto/poly1305_mac.nssa",
+    leanPath: "verification/gpu-lower/proofs/NoblePoly1305FastByteProof.lean",
+    defName: "poly1305FastChunks",
+    progName: "poly1305FastProg",
+    planName: null,
+    isaRequired: "x86_64",
+  },
+  {
+    symbol: "noble_keccak_f1600",
+    nssaPath: "kernels/crypto/keccak_f1600.nssa",
+    leanPath: "verification/gpu-lower/proofs/NobleSha3KeccakFastByteProof.lean",
+    defName: "keccakF1600FastChunks",
+    progName: "keccakF1600FastStaticStackBound",
+    planName: null,
+    isaRequired: "x86_64+avx2+bmi1",
   },
   {
     symbol: "noble_sha3_sponge_absorb_pad",
@@ -959,6 +1048,19 @@ export function verifySoMatchesLeanProofs(elf, manifest) {
     throw new Error(
       `Unverified RX bytes detected: coveredEnd=0x${coveredEnd.toString(16)} != rxEnd=0x${rxEnd.toString(16)}`,
     );
+  }
+  // Enforce exact Lean-proved relative offsets across the 10-symbol fixed hash-linked prefix
+  for (const req of LINKED_PREFIX_OFFSETS) {
+    const sym = sortedSyms.find((s) => s.name === req.symbol);
+    if (!sym) {
+      throw new Error(`Missing required linked-prefix symbol '${req.symbol}'`);
+    }
+    const actualOff = sym.vaddr - rxSeg.pVaddr;
+    if (actualOff !== req.offset) {
+      throw new Error(
+        `Linked-prefix offset mismatch for '${req.symbol}': expected ${req.offset}, got ${actualOff}`,
+      );
+    }
   }
   return {
     verified_symbols: sortedSyms.length,

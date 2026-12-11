@@ -79,7 +79,7 @@ static noble_kernel_fn_t lookup_kernel(const noble_npkg_t *pkg, const char *name
     return fn;
 }
 
-static bool run_all_9_kernel_kats(const noble_npkg_t *pkg) {
+static bool run_all_13_kernel_kats(const noble_npkg_t *pkg) {
     noble_kernel_fn_t fn_ct_verify = lookup_kernel(pkg, "noble_rfc8439_ct_verify");
     noble_kernel_fn_t fn_chacha20  = lookup_kernel(pkg, "noble_chacha20_block");
     noble_kernel_fn_t fn_poly1305  = lookup_kernel(pkg, "noble_poly1305_mac");
@@ -89,9 +89,14 @@ static bool run_all_9_kernel_kats(const noble_npkg_t *pkg) {
     noble_kernel_fn_t fn_fo_select = lookup_kernel(pkg, "noble_mlkem1024_fo_select_verify");
     noble_kernel_fn_t fn_dsa_gate  = lookup_kernel(pkg, "noble_mldsa87_verify_gate");
     noble_kernel_fn_t fn_sha3_pad  = lookup_kernel(pkg, "noble_sha3_sponge_absorb_pad");
+    noble_kernel_fn_t fn_aead_seal = lookup_kernel(pkg, "noble_aead_chacha20_poly1305_seal");
+    noble_kernel_fn_t fn_aead_open = lookup_kernel(pkg, "noble_aead_chacha20_poly1305_open");
+    noble_kernel_fn_t fn_kem_pipe  = lookup_kernel(pkg, "noble_mlkem1024_core_pipeline");
+    noble_kernel_fn_t fn_dsa_pipe  = lookup_kernel(pkg, "noble_mldsa87_verify_pipeline");
 
     if (!fn_ct_verify || !fn_chacha20 || !fn_poly1305 || !fn_mlkem_ntt ||
-        !fn_mldsa_ntt || !fn_keccak || !fn_fo_select || !fn_dsa_gate || !fn_sha3_pad) {
+        !fn_mldsa_ntt || !fn_keccak || !fn_fo_select || !fn_dsa_gate || !fn_sha3_pad ||
+        !fn_aead_seal || !fn_aead_open || !fn_kem_pipe || !fn_dsa_pipe) {
         return false;
     }
 
@@ -402,6 +407,183 @@ static bool run_all_9_kernel_kats(const noble_npkg_t *pkg) {
         }
     }
 
+    /* 10 & 11. noble_aead_chacha20_poly1305_seal + open (RFC 8439 §2.8.2 Sunscreen + 64 KiB streaming + tamper wipe) */
+    {
+        uint8_t ctx[512] = {0};
+        uint8_t io[256] = {0};
+        uint8_t aad[12], pt[114], exp_ct[114], exp_tag[16];
+        hex_to_bytes("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f", ctx, 32);
+        hex_to_bytes("070000004041424344454647", ctx + 32, 12);
+        hex_to_bytes("50515253c0c1c2c3c4c5c6c7", aad, 12);
+        const char *sunscreen =
+            "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
+        memcpy(pt, sunscreen, 114);
+        hex_to_bytes(
+            "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d6"
+            "3dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b36"
+            "92ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc"
+            "3ff4def08e4b7a9de576d26586cec64b6116",
+            exp_ct, 114);
+        hex_to_bytes("1ae10b594f09e26a7e902ecbd0600691", exp_tag, 16);
+
+        memcpy(io, aad, 12);
+        memcpy(io + 12, pt, 114);
+        if (fn_aead_seal(ctx, io, 12, 114) != 114 ||
+            memcmp(io + 12, exp_ct, 114) != 0 ||
+            memcmp(ctx + 48, exp_tag, 16) != 0) {
+            fprintf(stderr, "KAT 10 (AEAD seal RFC 8439 §2.8.2 Sunscreen) failed\n");
+            return false;
+        }
+        if (fn_aead_open(ctx, io, 12, 114) != 114 ||
+            memcmp(io + 12, pt, 114) != 0) {
+            fprintf(stderr, "KAT 11 (AEAD open RFC 8439 §2.8.2 Sunscreen) failed\n");
+            return false;
+        }
+        /* 1-bit tamper -> -33 + full zero-wipe */
+        memcpy(io + 12, exp_ct, 114);
+        io[12 + 57] ^= 0x01u;
+        if (fn_aead_open(ctx, io, 12, 114) != -33) {
+            fprintf(stderr, "KAT 11 (AEAD open tamper rc) failed\n");
+            return false;
+        }
+        for (size_t i = 0; i < 114; ++i) {
+            if (io[12 + i] != 0u) {
+                fprintf(stderr, "KAT 11 (AEAD open tamper zero-wipe) failed\n");
+                return false;
+            }
+        }
+        /* Multi-KiB streaming roundtrip (65,536 B > 1,024 B old cap!) + bad-len -1 */
+        const size_t stream_aad = 37;
+        const size_t stream_pt = 65536;
+        uint8_t *big_io = (uint8_t *)malloc(stream_aad + stream_pt);
+        uint8_t *big_orig = (uint8_t *)malloc(stream_pt);
+        if (!big_io || !big_orig) { free(big_io); free(big_orig); return false; }
+        for (size_t i = 0; i < stream_aad; ++i) big_io[i] = (uint8_t)(i * 7u + 3u);
+        for (size_t i = 0; i < stream_pt; ++i) {
+            big_orig[i] = (uint8_t)((i * 31u + 17u) & 0xFFu);
+            big_io[stream_aad + i] = big_orig[i];
+        }
+        bool stream_ok =
+            (fn_aead_seal(ctx, big_io, (int64_t)stream_aad, (int64_t)stream_pt) == (int64_t)stream_pt) &&
+            (memcmp(big_io + stream_aad, big_orig, stream_pt) != 0) &&
+            (fn_aead_open(ctx, big_io, (int64_t)stream_aad, (int64_t)stream_pt) == (int64_t)stream_pt) &&
+            (memcmp(big_io + stream_aad, big_orig, stream_pt) == 0);
+        if (stream_ok) {
+            /* Tamper last byte of 64 KiB ciphertext -> verify ALL 65,536 bytes wiped to 0 */
+            fn_aead_seal(ctx, big_io, (int64_t)stream_aad, (int64_t)stream_pt);
+            big_io[stream_aad + stream_pt - 1] ^= 0x80u;
+            if (fn_aead_open(ctx, big_io, (int64_t)stream_aad, (int64_t)stream_pt) != -33) {
+                stream_ok = false;
+            } else {
+                for (size_t i = 0; i < stream_pt; ++i) {
+                    if (big_io[stream_aad + i] != 0u) { stream_ok = false; break; }
+                }
+            }
+        }
+        free(big_io);
+        free(big_orig);
+        if (!stream_ok) {
+            fprintf(stderr, "KAT 10/11 (AEAD 64 KiB streaming roundtrip/tamper-wipe) failed\n");
+            return false;
+        }
+        if (fn_aead_seal(ctx, io, (int64_t)(1ULL << 61), 0) != -1 ||
+            fn_aead_open(ctx, io, 0, (int64_t)(1ULL << 61)) != -1) {
+            fprintf(stderr, "KAT 10/11 (AEAD pre-wrap bad-len -1) failed\n");
+            return false;
+        }
+    }
+
+    /* 12. noble_mlkem1024_core_pipeline (NTT + Mul + INTT + +e mod 3329 + CT cmp + FO select) */
+    {
+        uint8_t ctx[2048] = {0};
+        uint8_t io[2048] = {0};
+        uint8_t k_prime[32], k_bar[32];
+        hex_to_bytes("1111111111111111222222222222222233333333333333334444444444444444", k_prime, 32);
+        hex_to_bytes("bebafecaefbeadde67452301cefaedfe10325476efcdab895a5a5a5aa5a5a5a5", k_bar, 32);
+        memcpy(ctx + 1024, k_prime, 32);
+        memcpy(ctx + 1056, k_bar, 32);
+        for (size_t i = 0; i < 256; ++i) {
+            uint16_t f = (i == 0) ? 1u : 0u;
+            uint16_t g = (uint16_t)((i * 13u + 5u) % 3329u);
+            uint16_t e = (uint16_t)((i * 7u + 11u) % 3329u);
+            uint16_t h = (uint16_t)((g + e) % 3329u);
+            wr_u16_le(io + i * 2, f);
+            wr_u16_le(io + 512 + i * 2, g);
+            wr_u16_le(ctx + 1280 + i * 2, e);
+            wr_u16_le(io + 1536 + i * 2, h);
+        }
+        if (fn_kem_pipe(ctx, io, 1, 0) != 1 ||
+            memcmp(ctx + 1152, k_prime, 32) != 0 ||
+            memcmp(io + 1024, io + 1536, 512) != 0) {
+            fprintf(stderr, "KAT 12 (ML-KEM-1024 core pipeline accept) failed\n");
+            return false;
+        }
+        /* Restore f, g and tamper expected h by 1 bit -> implicit reject (0, K_bar) */
+        for (size_t i = 0; i < 256; ++i) {
+            wr_u16_le(io + i * 2, (i == 0) ? 1u : 0u);
+            wr_u16_le(io + 512 + i * 2, (uint16_t)((i * 13u + 5u) % 3329u));
+        }
+        io[1536 + 200] ^= 0x01u;
+        if (fn_kem_pipe(ctx, io, 1, 0) != 0 || memcmp(ctx + 1152, k_bar, 32) != 0) {
+            fprintf(stderr, "KAT 12 (ML-KEM-1024 core pipeline implicit reject) failed\n");
+            return false;
+        }
+        if (fn_kem_pipe(ctx, io, 99, 0) != -44) {
+            fprintf(stderr, "KAT 12 (ML-KEM-1024 core pipeline bad op -44) failed\n");
+            return false;
+        }
+    }
+
+    /* 13. noble_mldsa87_verify_pipeline (NTT + Mul + INTT + -t1_2d mod q + verify gate) */
+    {
+        uint8_t ctx[4096] = {0};
+        uint8_t io[4096] = {0};
+        for (size_t i = 0; i < 64; ++i) {
+            ctx[2048 + i] = (uint8_t)((i * 23u + 7u) & 0xFFu);
+            ctx[2112 + i] = ctx[2048 + i];
+        }
+        for (size_t i = 0; i < 256; ++i) {
+            uint32_t a = (i == 0) ? 1u : 0u;
+            uint32_t z = (uint32_t)((i * 4099u + 123u) % 8380417u);
+            uint32_t t = (uint32_t)((i * 7919u + 456u) % 8380417u);
+            wr_u32_le(io + i * 4, a);
+            wr_u32_le(io + 1024 + i * 4, z);
+            wr_u32_le(ctx + 2240 + i * 4, t);
+        }
+        if (fn_dsa_pipe(ctx, io, 524167, 75) != 0 || rd_u64_le(ctx + 2176) != 1ULL) {
+            fprintf(stderr, "KAT 13 (ML-DSA-87 verify pipeline accept) failed\n");
+            return false;
+        }
+        for (size_t i = 0; i < 256; ++i) {
+            uint32_t z = (uint32_t)((i * 4099u + 123u) % 8380417u);
+            uint32_t t = (uint32_t)((i * 7919u + 456u) % 8380417u);
+            uint32_t exp_w = (z + 8380417u - t) % 8380417u;
+            if (rd_u32_le(io + 2048 + i * 4) != exp_w) {
+                fprintf(stderr, "KAT 13 (ML-DSA-87 verify pipeline poly sub) mismatch at %zu\n", i);
+                return false;
+            }
+        }
+        /* Norm reject (524168) -> -55, flag=0 */
+        for (size_t i = 0; i < 256; ++i) {
+            wr_u32_le(io + i * 4, (i == 0) ? 1u : 0u);
+            wr_u32_le(io + 1024 + i * 4, (uint32_t)((i * 4099u + 123u) % 8380417u));
+        }
+        if (fn_dsa_pipe(ctx, io, 524168, 75) != -55 || rd_u64_le(ctx + 2176) != 0ULL) {
+            fprintf(stderr, "KAT 13 (ML-DSA-87 verify pipeline norm reject) failed\n");
+            return false;
+        }
+        /* Challenge tamper -> -55, flag=0 */
+        ctx[2112 + 31] ^= 0x01u;
+        for (size_t i = 0; i < 256; ++i) {
+            wr_u32_le(io + i * 4, (i == 0) ? 1u : 0u);
+            wr_u32_le(io + 1024 + i * 4, (uint32_t)((i * 4099u + 123u) % 8380417u));
+        }
+        if (fn_dsa_pipe(ctx, io, 0, 0) != -55 || rd_u64_le(ctx + 2176) != 0ULL) {
+            fprintf(stderr, "KAT 13 (ML-DSA-87 verify pipeline challenge reject) failed\n");
+            return false;
+        }
+    }
+
     return true;
 }
 
@@ -472,13 +654,13 @@ int main(int argc, char **argv) {
         fprintf(stderr, "noble_npkg_open(%s) failed: %s\n", npkg_path, err ? err : "(null)");
         return 1;
     }
-    if (pkg.sym_count != 9u) {
-        fprintf(stderr, "expected 9 symbols in %s, got %zu\n", npkg_path, pkg.sym_count);
+    if (pkg.sym_count != 13u) {
+        fprintf(stderr, "expected 13 symbols in %s, got %zu\n", npkg_path, pkg.sym_count);
         noble_npkg_close(&pkg);
         return 1;
     }
 
-    bool kats_ok = run_all_9_kernel_kats(&pkg);
+    bool kats_ok = run_all_13_kernel_kats(&pkg);
     noble_npkg_header_t hdr = pkg.header;
     noble_npkg_close(&pkg);
     if (!kats_ok) {
@@ -490,7 +672,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "noble_npkg_open_ex(FAST_PIC) failed: %s\n", err ? err : "(null)");
         return 1;
     }
-    bool fast_ok = run_all_9_kernel_kats(&pkg);
+    bool fast_ok = run_all_13_kernel_kats(&pkg);
     noble_npkg_close(&pkg);
     if (!fast_ok) {
         return 1;
@@ -543,7 +725,7 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    printf("{\"passed\":true,\"kernels_verified\":9,\"zero_copy_mmap\":true,\"dlopen_used\":false,"
+    printf("{\"passed\":true,\"kernels_verified\":13,\"zero_copy_mmap\":true,\"dlopen_used\":false,"
            "\"fast_pic_verified\":true,\"tamper_controls_checked\":%d,\"tamper_mmap_prot_exec_calls\":%llu}\n",
            tamper_checked, (unsigned long long)tamper_mmaps);
     return 0;

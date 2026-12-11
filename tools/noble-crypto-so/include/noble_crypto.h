@@ -1,8 +1,9 @@
 /*
  * noble_crypto.h — Drop-In Proof-Carrying C99 ABI for libnoble_crypto.so
  *
- * Exports 9 formally verified x86-64 System V AMD64 cryptographic kernels
- * extracted verbatim from Noble's Lean 4.35 triple-kernel proofs:
+ * Exports 13 formally verified x86-64 System V AMD64 cryptographic kernels
+ * extracted verbatim from Noble's Lean 4.35 triple-kernel proofs (9 primitives +
+ * 4 hash-linked whole-protocol compositions):
  *   - noble_rfc8439_ct_verify          (RFC 8439 constant-time 128-bit tag verify & wipe)
  *   - noble_chacha20_block             (RFC 8439 §2.3.2 ChaCha20 block & §2.4.2 XOR)
  *   - noble_poly1305_mac               (RFC 8439 §2.5 Poly1305 130-bit MAC & CT verify)
@@ -12,6 +13,10 @@
  *   - noble_mlkem1024_fo_select_verify (NIST FIPS 203 Alg. 18 ML-KEM-1024 CT FO implicit-reject select)
  *   - noble_mldsa87_verify_gate        (NIST FIPS 204 Alg. 8 ML-DSA-87 CT norm/hint/c_tilde verify gate)
  *   - noble_sha3_sponge_absorb_pad     (NIST FIPS 202 SHA3-256 / SHAKE256 sponge rate-absorb XOR & pad10*1)
+ *   - noble_aead_chacha20_poly1305_seal (RFC 8439 §2.8 arbitrary-length streaming AEAD Seal)
+ *   - noble_aead_chacha20_poly1305_open (RFC 8439 §2.8 arbitrary-length streaming AEAD Open + zero-wipe)
+ *   - noble_mlkem1024_core_pipeline    (NIST FIPS 203 ML-KEM-1024 NTT + poly add + CT compare + FO select)
+ *   - noble_mldsa87_verify_pipeline    (NIST FIPS 204 ML-DSA-87 NTT + poly sub + verify gate)
  *
  * Verification Tier: T1_NATIVE_BYTES (x86_64 System V AMD64, StoreWorld/RegAlloc/SIMD ABI)
  * Required ISA:      Aggregate library ISA is x86_64+avx2+bmi1+avx512f+avx512vl:
@@ -57,17 +62,29 @@ extern "C" {
 #define NOBLE_RESTRICT restrict
 #endif
 
-/* Exact Lean-proved static stack bounds (bytes, Wave 17 radix-2^64 + AVX2 NTT + SIMD kernels). */
-#define NOBLE_RFC8439_CT_VERIFY_STACK_BOUND_BYTES      16u
-#define NOBLE_CHACHA20_STACK_BOUND_BYTES               72u
-#define NOBLE_POLY1305_STACK_BOUND_BYTES               72u
-#define NOBLE_MLKEM1024_NTT_STACK_BOUND_BYTES          8u
-#define NOBLE_MLDSA87_NTT_STACK_BOUND_BYTES            8u
-#define NOBLE_KECCAK_F1600_STACK_BOUND_BYTES           56u
-#define NOBLE_MLKEM1024_FO_STACK_BOUND_BYTES           80u
-#define NOBLE_MLDSA87_VERIFY_GATE_STACK_BOUND_BYTES    80u
-#define NOBLE_SHA3_SPONGE_ABSORB_PAD_STACK_BOUND_BYTES 8u
-#define NOBLE_CRYPTO_MAX_STACK_BOUND_BYTES             80u
+/* Exact Lean-proved static stack bounds (bytes, Wave 18 whole-protocol + AVX2/SIMD kernels). */
+#define NOBLE_RFC8439_CT_VERIFY_STACK_BOUND_BYTES          16u
+#define NOBLE_CHACHA20_STACK_BOUND_BYTES                   72u
+#define NOBLE_POLY1305_STACK_BOUND_BYTES                   72u
+#define NOBLE_MLKEM1024_NTT_STACK_BOUND_BYTES              8u
+#define NOBLE_MLDSA87_NTT_STACK_BOUND_BYTES                8u
+#define NOBLE_KECCAK_F1600_STACK_BOUND_BYTES               56u
+#define NOBLE_MLKEM1024_FO_STACK_BOUND_BYTES               80u
+#define NOBLE_MLDSA87_VERIFY_GATE_STACK_BOUND_BYTES        80u
+#define NOBLE_SHA3_SPONGE_ABSORB_PAD_STACK_BOUND_BYTES     8u
+#define NOBLE_AEAD_SEAL_STACK_BOUND_BYTES                  264u
+#define NOBLE_AEAD_OPEN_STACK_BOUND_BYTES                  264u
+#define NOBLE_MLKEM1024_CORE_PIPELINE_STACK_BOUND_BYTES    176u
+#define NOBLE_MLDSA87_VERIFY_PIPELINE_STACK_BOUND_BYTES    176u
+#define NOBLE_CRYPTO_MAX_STACK_BOUND_BYTES                 264u
+
+/* Whole-protocol composed kernel buffer sizes & ops. */
+#define NOBLE_AEAD_CTX_BYTES                               512u
+#define NOBLE_MLKEM1024_CORE_PIPELINE_CTX_BYTES            2048u
+#define NOBLE_MLKEM1024_CORE_PIPELINE_IO_BYTES             2048u
+#define NOBLE_MLKEM1024_CORE_PIPELINE_OP_RUN               1
+#define NOBLE_MLDSA87_VERIFY_PIPELINE_CTX_BYTES            4096u
+#define NOBLE_MLDSA87_VERIFY_PIPELINE_IO_BYTES             4096u
 
 /* Required caller-allocated buffer sizes (bytes) & operation codes per kernel. */
 #define NOBLE_RFC8439_CT_VERIFY_TAGS_BYTES           64u
@@ -339,6 +356,102 @@ int64_t noble_sha3_sponge_absorb_pad(
     uint8_t * NOBLE_RESTRICT blk,
     int64_t mode,
     int64_t pad_pos);
+
+/*
+ * Whole-Protocol RFC 8439 §2.8 AEAD ChaCha20-Poly1305 Seal (arbitrary-length streaming;
+ * ZERO 1024-byte cap; pre-wrap guard rejects aad_len >= 2^61 or pt_len >= 2^61 with -1).
+ *   ctx : non-NULL, writable 512 B, disjoint from `io`
+ *     [0..32)   256-bit key
+ *     [32..44)  96-bit nonce
+ *     [48..64)  output 128-bit Poly1305 authentication tag
+ *     [64..512) internal scratch (ChaCha20 block-0 OTK & keystream block)
+ *   io  : non-NULL, writable `aad_len + pt_len` bytes, disjoint from `ctx`
+ *     [0..aad_len)                 associated data (AAD, read-only)
+ *     [aad_len..aad_len + pt_len)  plaintext in -> ciphertext out (in-place)
+ *   ISA        : x86_64+avx2+avx512f+avx512vl
+ *   Stack bound: NOBLE_AEAD_SEAL_STACK_BOUND_BYTES (264 B, inclusive of noble_chacha20_block).
+ * Returns `pt_len` on success, or -1 (NOBLE_CRYPTO_ERR_BAD_LEN) on out-of-range length.
+ */
+int64_t noble_aead_chacha20_poly1305_seal(
+    uint8_t * NOBLE_RESTRICT ctx,
+    uint8_t * NOBLE_RESTRICT io,
+    int64_t aad_len,
+    int64_t pt_len);
+
+/*
+ * Whole-Protocol RFC 8439 §2.8 AEAD ChaCha20-Poly1305 Open (arbitrary-length streaming;
+ * verify-then-decrypt + full-length zero-wipe of `io[aad_len..aad_len+ct_len)` on tamper).
+ *   ctx : non-NULL, writable 512 B, disjoint from `io`
+ *     [0..32)   256-bit key
+ *     [32..44)  96-bit nonce
+ *     [48..64)  expected 128-bit Poly1305 authentication tag
+ *     [64..512) internal scratch
+ *   io  : non-NULL, writable `aad_len + ct_len` bytes, disjoint from `ctx`
+ *     [0..aad_len)                 associated data (AAD, read-only)
+ *     [aad_len..aad_len + ct_len)  ciphertext in -> plaintext out (or all-zero on tamper!)
+ *   ISA        : x86_64+avx2+avx512f+avx512vl
+ *   Stack bound: NOBLE_AEAD_OPEN_STACK_BOUND_BYTES (264 B, inclusive of callees).
+ * Returns `ct_len` on match, -33 (NOBLE_CRYPTO_ERR_TAG_MISMATCH) on tamper (with zero-wipe),
+ * or -1 (NOBLE_CRYPTO_ERR_BAD_LEN) on out-of-range length.
+ */
+int64_t noble_aead_chacha20_poly1305_open(
+    uint8_t * NOBLE_RESTRICT ctx,
+    uint8_t * NOBLE_RESTRICT io,
+    int64_t aad_len,
+    int64_t ct_len);
+
+/*
+ * Whole-Protocol NIST FIPS 203 ML-KEM-1024 Core Pipeline (hash-linked composition of
+ * 4x noble_mlkem1024_ntt + branchless mod-3329 poly add + CT 256-coeff compare +
+ * noble_mlkem1024_fo_select_verify).
+ *   ctx : non-NULL, writable 2048 B, disjoint from `io`
+ *     [0..1024)    NTT scratch / cached zeta table
+ *     [1024..1056) K'    (32 B real shared secret)
+ *     [1056..1088) K_bar (32 B implicit-rejection key)
+ *     [1152..1216) out K (selected 32 B shared secret at [1152..1184))
+ *     [1280..1792) poly e (256 x u16 LE in [0, 3329))
+ *   io  : non-NULL, writable 2048 B, disjoint from `ctx`
+ *     [0..512)     poly f (256 x u16 LE in [0, 3329), mutated to NTT(f))
+ *     [512..1024)  poly g (256 x u16 LE in [0, 3329), mutated to NTT(g))
+ *     [1024..1536) output poly = (INTT(NTT(f) * NTT(g)) + e) mod 3329
+ *     [1536..2048) expected poly h (256 x u16 LE for CT comparison)
+ *   op    : 1 (NOBLE_MLKEM1024_CORE_PIPELINE_OP_RUN); any other value returns -44 (zero mutation)
+ *   ct_eq : caller mismatch accumulator (0 if prior checks passed; ORed with poly CT diff)
+ *   ISA        : x86_64+avx2
+ *   Stack bound: NOBLE_MLKEM1024_CORE_PIPELINE_STACK_BOUND_BYTES (176 B, inclusive).
+ * Returns 1 (K' selected) iff out == h && ct_eq == 0, 0 (K_bar selected) on mismatch, -44 on bad op.
+ */
+int64_t noble_mlkem1024_core_pipeline(
+    uint8_t * NOBLE_RESTRICT ctx,
+    uint8_t * NOBLE_RESTRICT io,
+    int64_t op,
+    int64_t ct_eq);
+
+/*
+ * Whole-Protocol NIST FIPS 204 ML-DSA-87 Alg. 8 Verification Pipeline (hash-linked
+ * composition of 4x noble_mldsa87_ntt + branchless mod-8380417 poly sub +
+ * noble_mldsa87_verify_gate).
+ *   ctx : non-NULL, writable 4096 B, disjoint from `io`
+ *     [0..2048)    NTT scratch / cached Montgomery zeta table
+ *     [2048..2112) candidate c_tilde  (64 B)
+ *     [2112..2176) recomputed c_tilde' (64 B)
+ *     [2176..2240) gate output (u64 LE at [2176..2184): 1 on accept, 0 on reject)
+ *     [2240..3264) poly t1_2d (256 x u32 LE in [0, 8380417))
+ *   io  : non-NULL, writable 4096 B, disjoint from `ctx`
+ *     [0..1024)    poly a (256 x u32 LE in [0, 8380417), mutated to NTT(a))
+ *     [1024..2048) poly z (256 x u32 LE in [0, 8380417), mutated to NTT(z))
+ *     [2048..3072) output poly w = (INTT(NTT(a) * NTT(z)) - t1_2d) mod 8380417
+ *   z_norm   : unsigned ||z||_inf (valid iff < 524168)
+ *   hint_cnt : unsigned hint weight (valid iff <= 75)
+ *   ISA        : x86_64+avx2
+ *   Stack bound: NOBLE_MLDSA87_VERIFY_PIPELINE_STACK_BOUND_BYTES (176 B, inclusive).
+ * Returns 0 iff z_norm < 524168 && hint_cnt <= 75 && c_tilde == c_tilde', else -55.
+ */
+int64_t noble_mldsa87_verify_pipeline(
+    uint8_t * NOBLE_RESTRICT ctx,
+    uint8_t * NOBLE_RESTRICT io,
+    int64_t z_norm,
+    int64_t hint_cnt);
 
 #ifdef __cplusplus
 }

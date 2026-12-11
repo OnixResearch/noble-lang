@@ -791,9 +791,9 @@ try {
   const { soPath, manifestPath, manifest, elf, npkgPath, npkgBytes, npkgBlake3 } = buildLibNobleCrypto(scratchDir);
   assert.ok(npkgPath && fs.existsSync(npkgPath), "buildLibNobleCrypto must emit libnoble_crypto.npkg by default");
   assert.equal(blake3Hex(npkgBytes), npkgBlake3);
-  assert.equal(manifest.kernel_count, 9);
-  assert.equal(manifest.text_len_bytes, 8502, "Wave 17 9-kernel PF_X text must equal 8,502 B");
-  assert.equal(manifest.max_stack_bound_bytes, 80, "Wave 17 max stack bound must equal 80 B");
+  assert.equal(manifest.kernel_count, 13);
+  assert.equal(manifest.text_len_bytes, 12540, "Wave 18 13-kernel PF_X text must equal 12,540 B");
+  assert.equal(manifest.max_stack_bound_bytes, 264, "Wave 18 max stack bound must equal 264 B");
   assert.equal(manifest.unverified_rx_bytes, 0);
   assert.equal(manifest.inter_symbol_padding_bytes, 0);
   assert.equal(manifest.trailing_padding_bytes, 0);
@@ -836,8 +836,20 @@ try {
   const sha3Sym = manifest.symbols.find((s) => s.name === "noble_sha3_sponge_absorb_pad");
   assert.equal(sha3Sym.size_bytes, 246, "noble_sha3_sponge_absorb_pad size must equal 246 B");
   assert.equal(sha3Sym.stack_bound_bytes, 8, "noble_sha3_sponge_absorb_pad stack bound must equal proved 8 B");
+  const aeadSealSym = manifest.symbols.find((s) => s.name === "noble_aead_chacha20_poly1305_seal");
+  assert.equal(aeadSealSym.size_bytes, 1673, "noble_aead_chacha20_poly1305_seal size must equal 1,673 B");
+  assert.equal(aeadSealSym.stack_bound_bytes, 264, "noble_aead_chacha20_poly1305_seal stack bound must equal proved 264 B");
+  const aeadOpenSym = manifest.symbols.find((s) => s.name === "noble_aead_chacha20_poly1305_open");
+  assert.equal(aeadOpenSym.size_bytes, 1829, "noble_aead_chacha20_poly1305_open size must equal 1,829 B");
+  assert.equal(aeadOpenSym.stack_bound_bytes, 264, "noble_aead_chacha20_poly1305_open stack bound must equal proved 264 B");
+  const kemPipeSym = manifest.symbols.find((s) => s.name === "noble_mlkem1024_core_pipeline");
+  assert.equal(kemPipeSym.size_bytes, 292, "noble_mlkem1024_core_pipeline size must equal 292 B");
+  assert.equal(kemPipeSym.stack_bound_bytes, 176, "noble_mlkem1024_core_pipeline stack bound must equal proved 176 B");
+  const dsaPipeSym = manifest.symbols.find((s) => s.name === "noble_mldsa87_verify_pipeline");
+  assert.equal(dsaPipeSym.size_bytes, 244, "noble_mldsa87_verify_pipeline size must equal 244 B");
+  assert.equal(dsaPipeSym.stack_bound_bytes, 176, "noble_mldsa87_verify_pipeline stack bound must equal proved 176 B");
   console.log(
-    `[1/6] Built 9-kernel libnoble_crypto.npkg (${npkgBytes.length} B, blake3=${npkgBlake3.slice(0, 12)}) + libnoble_crypto.so (${elf.length} B, text=${manifest.text_len_bytes} B, unverified_rx=0 B, max_stack=${manifest.max_stack_bound_bytes} B)`,
+    `[1/6] Built 13-kernel libnoble_crypto.npkg (${npkgBytes.length} B, blake3=${npkgBlake3.slice(0, 12)}) + libnoble_crypto.so (${elf.length} B, text=${manifest.text_len_bytes} B, unverified_rx=0 B, max_stack=${manifest.max_stack_bound_bytes} B)`,
   );
 
   const verifyGate = await runVerifyPackageSoGate({ soPath, manifest, elf, scratchDir, witnessBin, signer, liveReplay });
