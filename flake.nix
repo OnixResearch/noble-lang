@@ -239,11 +239,53 @@ EOF
           runHook postInstall
         '';
       };
+      rustPlatform = pkgs.makeRustPlatform {
+        cargo = rust;
+        rustc = rust;
+      };
+      noble-execd = rustPlatform.buildRustPackage {
+        pname = "noble-execd";
+        version = "0.1.0";
+        src = self;
+        cargoRoot = "tools/noble-execd";
+        buildAndTestSubdir = "tools/noble-execd";
+        cargoLock.lockFile = ./tools/noble-execd/Cargo.lock;
+        postInstall = ''
+          install -Dm0644 tools/noble-execd/packaging/noble-execd.service "$out/share/noble-execd/noble-execd.service"
+          install -Dm0644 tools/noble-execd/packaging/noble-npkg.conf "$out/share/noble-execd/noble-npkg.conf"
+        '';
+        meta = {
+          description = "Portable zero-kernel-patch .npkg execution daemon (noble-execd) and binfmt_misc handler (noble-exec)";
+          mainProgram = "noble-execd";
+        };
+      };
+      noble-pack = rustPlatform.buildRustPackage {
+        pname = "noble-pack";
+        version = "0.1.0";
+        src = ./tools/noble-pack;
+        cargoLock.lockFile = ./tools/noble-pack/Cargo.lock;
+        meta = {
+          description = "Single-file page-aligned proof-carrying .npkg container packer, inspector, SQL projector, and verifier";
+          mainProgram = "noble-pack";
+        };
+      };
+      noble-witness-check = rustPlatform.buildRustPackage {
+        pname = "noble-witness-check";
+        version = "0.1.0";
+        src = self;
+        cargoBuildFlags = [ "-p" "noble-witness-check" ];
+        cargoLock.lockFile = ./Cargo.lock;
+        doCheck = false;
+        meta = {
+          description = "Standalone zero-compiler-dependency Noble PCC witness, LMS manifest, .so, and .npkg verifier";
+          mainProgram = "noble-witness-check";
+        };
+      };
     in
     {
       inherit verifierProvenance;
       packages.${system} = {
-        inherit rust lean nobleBaseOleans;
+        inherit rust lean nobleBaseOleans noble-execd noble-pack noble-witness-check;
         bun = pkgs.bun;
         b3sum = pkgs.b3sum;
         node = pkgs.nodejs_24;

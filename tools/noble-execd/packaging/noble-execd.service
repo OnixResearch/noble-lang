@@ -1,0 +1,42 @@
+[Unit]
+Description=Noble .npkg Execution Admission & Verified Cache Daemon
+Documentation=https://github.com/OnixResearch/noble-lang/tree/main/tools/noble-execd
+After=local-fs.target
+Before=systemd-binfmt.service
+
+[Service]
+Type=simple
+User=noble-execd
+Group=noble-execd
+RuntimeDirectory=noble-execd
+RuntimeDirectoryMode=0755
+CacheDirectory=noble-exec
+CacheDirectoryMode=0755
+ExecStart=/usr/bin/noble-execd \
+  --socket /run/noble-execd/execd.sock \
+  --cache-dir /var/cache/noble-exec \
+  --pubkey-json /etc/noble-execd/root-pubkey.json \
+  --fsverity auto \
+  --cache-verify rehash \
+  --socket-mode 0666
+Restart=on-failure
+RestartSec=1s
+
+# Hardening (zero kernel patch; fail-closed userspace TCB)
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+ReadWritePaths=/run/noble-execd /var/cache/noble-exec
+ReadOnlyPaths=/etc/noble-execd
+
+[Install]
+WantedBy=multi-user.target

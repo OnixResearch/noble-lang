@@ -1,0 +1,43 @@
+[workspace]
+
+[workspace.metadata.octet]
+default_scope = ["-p", "noble-execd"]
+cargo_check_args = ["--lib", "--bins"]
+
+[package]
+name = "noble-execd"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Portable zero-kernel-patch .npkg execution admission daemon (noble-execd) and binfmt_misc handler (noble-exec) for NixOS and OnixOS."
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lib]
+name = "noble_execd"
+path = "src/lib.rs"
+
+[[bin]]
+name = "noble-execd"
+path = "src/bin/noble-execd.rs"
+
+[[bin]]
+name = "noble-exec"
+path = "src/bin/noble-exec.rs"
+
+[dependencies]
+noble-witness-check = { path = "../../crates/noble-witness-check" }
+noble-pcc = { path = "../../crates/noble-pcc" }
+noble-pcc-core = { path = "../../crates/noble-pcc-core" }
+blake3 = "1.5"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[profile.dev]
+panic = "unwind"
+overflow-checks = true
+
+[profile.release]
+panic = "unwind"
+overflow-checks = true
