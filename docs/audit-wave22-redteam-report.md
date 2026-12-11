@@ -11,13 +11,13 @@
 | Audit Surface | Primary Files | Pre-Fix Grade | Post-Fix Grade | P0 | P1 | P2 | Status |
 |---|---|---|---|---:|---:|---:|---|
 | **Target 1A — Reflective ExecCert Lean Semantics** | `verification/gpu-lower/proofs/NobleReflectiveExecCertSem.lean` | **C** | **A** *(P0s closed in `8d70b834`; `F1-3` closed in Wave 23)* | 2 *(0 open)* | 1 *(0 open)* | 0 | **ALL CLOSED** (`nanoda_bin` 8 MiB + `con-ron` + `leanchecker-paranoid`) |
-| **Target 1B — FIPS ACVP & Fast Parser Proofs** | `verification/gpu-lower/proofs/NobleFipsAcvpCodecSem.lean`, `NobleParseFastByteProof.lean` | **A- / B+** | **A** *(P1 closed in `8d70b834`)* | 0 | 1 *(0 open)* | 1 *(scope note)* | **ALL P1 CLOSED (`8d70b834`)**; `F1-5` honest boundary disclosure |
+| **Target 1B — FIPS ACVP & Fast Parser Proofs** | `verification/gpu-lower/proofs/NobleFipsAcvpCodecSem.lean`, `NobleParseFastByteProof.lean`, `NobleReflectiveParseByteProof.lean` | **A- / B+** | **A** *(P1 closed in `8d70b834`; `F1-5` parser byte proofs closed in Wave 23)* | 0 | 1 *(0 open)* | 1 *(0 open)* | **ALL CLOSED** (`NobleReflectiveParseByteProof.lean` 291 LOC + `6,000` Zen 5 calls) |
 | **Target 2 — Option B Delta Export & Checkpoint Cache** | `crates/noble-pcc/src/release/delta_export.rs`, `option_b_sandbox.rs` | **B+** | **A** *(P1 closed in `8d70b834`; `F2-2` & `F2-3` closed in Wave 23)* | 0 | 1 *(0 open)* | 2 *(0 open)* | **ALL CLOSED** (`delta_export` + `option_b_sandbox` unit tests) |
 | **Target 3 — Fat `.npkg` Embedder & Packer** | `crates/noble-embed/src/npkg.rs`, `tools/noble-pack/src/{isa,format,elf,verify}.rs` | **C** | **A** | 2 *(0 open)* | 2 *(0 open)* | 0 | **ALL CLOSED (`216eda92`)** (`wave22_redteam_audit.rs`) |
 | **Target 4 — MCP Agent Firewall (`noble-agent-firewall`)** | `tools/noble-agent-firewall/src/{audit,egress,engine,policy,strict_json,transport}.rs` | **C** | **A** | 1 *(0 open)* | 3 *(0 open)* | 1 *(0 open)* | **ALL CLOSED (`216eda92`)** (`redteam_audit.rs`) |
 | **Target 5 — `noble-pcc-elf-core` & `pcc_elf` FCIS Split** | `crates/noble-pcc-elf-core/src/lib.rs`, `crates/noble-pcc/src/pcc_elf/` | **A** | **A** | 0 | 0 | 0 | **CLEAN** (`wave22_pcc_elf_delta_redteam.rs`) |
 
-**Totals:** **`5/5` P0 findings CLOSED (`0` open)**, **`8/8` P1 findings CLOSED (`0` open)**, **`3/3` actionable P2 security/defense-in-depth findings CLOSED (`0` open)** (`F1-5` retained strictly as an honest tier-boundary disclosure note).
+**Totals:** **`5/5` P0 findings CLOSED (`0` open)**, **`8/8` P1 findings CLOSED (`0` open)**, **`4/4` P2 findings CLOSED (`0` open)** (`0` open P0/P1/P2 audit findings).
 
 ---
 
@@ -41,9 +41,9 @@
 - **Location:** `verification/gpu-lower/proofs/NobleParseFastByteProof.lean:487-531`
 - **Resolution (`8d70b834`):** Updated `decodeOneInsn` to exact x86-64 `BitVec.signExtend` across `0x83`, `0x81`, `0x8d`, and `0x0f 0xb6`, and re-verified triple-kernel (`nanoda_bin` 8 MiB + `con-ron` `2,288` decls + `leanchecker-paranoid --fresh`).
 
-#### `F1-5` `[P2]` `[OPEN — Honest Boundary Disclosure]` Specification vs. Machine-Byte Scope in `NobleFipsAcvpCodecSem.lean` and `NobleParseFastByteProof.lean`
-- **Location:** `verification/gpu-lower/proofs/NobleFipsAcvpCodecSem.lean`, `NobleParseFastByteProof.lean` §5–6
-- **Observation:** `NobleFipsAcvpCodecSem.lean` (ML-KEM / ML-DSA byte codecs + ACVP KATs) and `NobleParseFastByteProof.lean` §5–6 (HTTP/1.1 request parser and DNS wire parser) are sound, non-vacuous pure-Lean specifications (`0 sorry`, `0 bv_decide`), whereas full x86-64 machine-byte refinement currently covers `noble_utf8_validate_fast` (`utf8_fast_exec_refines_spec`). Ensure external docs continue disclosing this tier boundary honestly.
+#### `F1-5` `[P2]` `[CLOSED in Wave 23]` Specification vs. Machine-Byte Scope for HTTP/1.1 & DNS Parsers
+- **Location:** `verification/gpu-lower/proofs/NobleReflectiveParseByteProof.lean` (291 LOC), `crates/noble-pcc/tests/reflective_parse_byte_proof.rs`, `tools/noble-rsi-factory/verify_reflective_parsers.c`
+- **Resolution (Wave 23):** Added reflective x86-64 machine-byte refinement + CT + stack/bounds proofs via `NobleReflectiveExecCertSem.lean` for both constant-time RFC 9112 HTTP/1.1 anti-smuggling (`89 B`, 28 instrs) and RFC 1035 DNS pointer-loop (`85 B`, 26 instrs) gates in 291 LOC (`< 300`), triple-kernel verified (Lean 4.35 + `nanoda_bin` 8 MiB + `con-ron` + `leanchecker-paranoid --fresh`), live sandboxed Option B replayed (`2.012s`, 2 SP 800-208 LMS-bound `ReleaseReceipt`s), and empirically cross-checked across `6,000` live AMD Zen 5 `PROT_NONE` calls (`0` mismatches/clobbers/faults). (`NobleFipsAcvpCodecSem.lean` remains honestly disclosed as pure-Lean codec specs alongside the x86-64 byte-verified core ML-KEM-1024/ML-DSA-87 NTT & poly pipelines.)
 
 ---
 

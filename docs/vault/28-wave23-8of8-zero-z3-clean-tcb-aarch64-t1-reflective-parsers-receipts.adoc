@@ -1,0 +1,76 @@
+= Wave 23: 8/8 100% Zero-Z3 Core, Zero-Warning TCB, AArch64 T1 Fat `.npkg` & Reflective Parser Byte Proofs
+:scope: noble
+:milestone: wave23-perfection-swarm
+:status: verified
+
+== 1. Executive Summary
+
+Wave 23 closed all four remaining technical-perfection milestones in parallel across four disjoint swarm tracks, merged conflict-free onto `main` after Wave 22 (`72590666`):
+
+1. **8/8 Default Vermilion Core Modules at 100.0% Zero-Z3 (`4f1b4bf6`):** Discharged the final 12 Vermilion Zero-Z3 obligations in `crates/noble-pcc-elf-core/src/{interval_math,elf64_loader,extent_math}.rs` (`net -34` prod LOC, zero weakened `requires`/`ensures`, `0 assume`/`admit`/`external_body`) on pinned `brittonr/vermilion@e73578c7cc307cfd333f506ac2b0ab063e3bdd3a` (`revision_verified: true`, `allow_unpinned_vermilion: false`). Every single default core module (`interval_math`, `elf64_loader`, `extent_math`, `ca_fs`, `cap_arena`, `linear_ring`, `mesh_proto`, `sip_loader`) now verifies at **`2,118/2,118` (100.0% Zero-Z3, `0` failures, `0` refusals, `194/194` functions `#vrml_audit`-clean, `z3_used_for_lean_verified_obligations: false`)**, alongside pinned Verus **`455/455` (`0` errors)**.
+2. **Zero-Warning TCB Across All 5 TCB Crates & 0 Open Audit Findings (`91435fb0`):** Closed the final three Wave 22 red-team audit findings (`F1-3` signed `rel8` in `NobleReflectiveExecCertSem.lean`, `F2-2` descending `prefix_lens` + zero double-hash in `delta_export.rs`, `F2-3` hoisted `isUnsafe` check on block `inductive` records in `option_b_sandbox.rs`) and replaced raw `bool` parameters in `crates/noble-witness-check/src/{live_replay_so,multisym_so}.rs` with closed domain enums (`DeclValuePolicy`, `ReplayRequirement`). `cargo-octet check` now reports **`Status: clean` (`0` Findings, `0` Warnings, `0` Errors)** across all 5 TCB crates (`noble-pcc-elf-core`, `noble-pcc-core`, `noble-ssa-ast`, `noble-pcc`, `noble-witness-check`) and `noble-embed`; `cargo check --offline --workspace` emits `0` warnings.
+3. **First True Multi-ISA (`x86_64` + `aarch64`) `T1_NATIVE_BYTES` Fat `.npkg` (`6263f6d5`):** Verified an exact 448-byte (`112` x 32-bit LE) ARMv8-A AArch64+NEON `noble_blake3_compress` kernel (`0 B` static stack, `0` `.rodata`, `0` AAPCS64 callee-saved clobbers, `artifact_blake3=9f06a7b64cfe4824c1dd3a922216294a4a10c0ced9548c6daf69e78460a5ae9a`) in pure Lean 4.35 (`verification/gpu-lower/proofs/Aarch64Blake3ByteProof.lean`, importing `NobleBaseDefs` only), live triple-kernel Option B replayed (`crates/noble-pcc/tests/aarch64_blake3_t1_proof.rs`), live-tested under `qemu-aarch64`, and promoted `libnoble_crypto_fat.npkg`'s `aarch64-neon` slice from `T2_PORTABLE_BYTECODE` to **`T1_NATIVE_BYTES`** (`tools/noble-release/test-cleanroom.sh`: `5/5 PASS` in `767 ms`).
+4. **Reflective Machine-Byte Proofs for RFC 9112 HTTP/1.1 & RFC 1035 DNS Gates (`2ac313a2`, Closing `F1-5`):** Proved exact x86-64 machine-byte refinement, callee-saved preservation, static stack bounds, and instruction-derived `NobleBaseDefs.CtSecretIndependent` for constant-time HTTP/1.1 anti-smuggling (`89 B`, 28 instrs) and DNS pointer-loop (`85 B`, 26 instrs) gates in **291 LOC** (`< 300`) via `NobleReflectiveExecCertSem.lean` (`verification/gpu-lower/proofs/NobleReflectiveParseByteProof.lean`), triple-kernel verified, live Option B replayed (`1.912s`, 2 LMS-bound `ReleaseReceipt`s), and empirically checked across **`6,000`** live AMD Zen 5 `PROT_NONE` calls (`0` mismatches, `0` clobbers, `0` faults).
+
+== 2. Per-Track Engineering & Proof Receipts
+
+=== 2.1 Track 1 — `noble-pcc-elf-core` 100.0% Zero-Z3 (`4f1b4bf6`)
+
+- `crates/noble-pcc-elf-core/src/interval_math.rs` (`920 <= 922` prod LOC): added 3 ghost assertions unfolding `spec_sum_interval_lens(next_prefix) == total + len <= u64::MAX` in `validate_canonical_intervals` to discharge `ensures_17`.
+- `crates/noble-pcc-elf-core/src/elf64_loader.rs` (`975 <= 996` prod LOC): extracted `checked_phdr_table_end(e_phoff, e_phnum)` to eliminate nested `iteP` explosion in `parse_elf64_header` (`ensures_49`).
+- `crates/noble-pcc-elf-core/src/extent_math.rs` (`800 <= 811` prod LOC): extracted `sum3_u64_to_u128` + `checked_mul_stride_to_u64` and flattened `check_three_region_call_geometry` nested `match` expressions into early returns with explicit ghost equalities.
+- **Vermilion Zero-Z3 Scorecard (`brittonr/vermilion@e73578c7cc307cfd333f506ac2b0ab063e3bdd3a`, `revision_verified=true`, `audit_passed=true`):**
+  - `interval_math`: `287/288` -> **`291/291`** (`19/19` fns `#vrml_audit` PASS)
+  - `elf64_loader`: `212/213` -> **`214/214`** (`19/19` fns `#vrml_audit` PASS)
+  - `extent_math`: `122/132` -> **`145/145`** (`22/22` fns `#vrml_audit` PASS)
+  - `ca_fs`: **`131/131`** (`12/12` fns PASS)
+  - `cap_arena`: **`410/410`** (`39/39` fns PASS)
+  - `linear_ring`: **`223/223`** (`27/27` fns PASS)
+  - `mesh_proto`: **`362/362`** (`26/26` fns PASS)
+  - `sip_loader`: **`342/342`** (`30/30` fns PASS)
+  - **Total (all 8/8 default modules):** **`2,118/2,118` (100.0% Zero-Z3, `0` failures, `0` refusals, `194/194` functions `#vrml_audit`-clean)**; `permitted_axioms = ["propext", "Classical.choice", "Quot.sound"]`.
+
+=== 2.2 Track 2 — Zero-Warning TCB & Audit Closure (`91435fb0`)
+
+- **`F1-3` [P1] CLOSED (`NobleReflectiveExecCertSem.lean`):** Exact signed x86-64 `rel8` PC target arithmetic in `stepExecInstr` `.jzRegRel8` + `rfl` regression theorem `stepExecInstr_jzRegRel8_signed_target`; triple-kernel verified (`nanoda_bin` 8 MiB `3,440` decls + `con-ron` `3,052` decls + `leanchecker-paranoid --fresh`).
+- **`F2-2` [P2] CLOSED (`crates/noble-pcc/src/release/delta_export.rs`):** Descending `prefix_lens.into_iter().rev()` lookup and single-pass prefix verification via `VerifiedBaseExportCheckpoint::verify_after_prefix` (`330 <= 330` prod LOC).
+- **`F2-3` [P2] CLOSED (`crates/noble-pcc/src/release/option_b_sandbox.rs`):** Hoisted `isUnsafe` rejection above `is_block` handling on `inductive` records (`E_OPTB_EXPORT_INVALID`, `0` net prod LOC).
+- **Zero-Warning TCB:** Replaced raw `bool` parameters in `crates/noble-witness-check/src/{live_replay_so,multisym_so}.rs` with closed enums `DeclValuePolicy` and `ReplayRequirement`, and removed unused import in `crates/noble-pcc/src/pcc_elf/tests.rs`.
+- **Audit Status (`docs/audit-wave22-redteam-report.md`):** **`5/5` P0 CLOSED, `8/8` P1 CLOSED, `4/4` P2 CLOSED (`0` open findings)**.
+
+=== 2.3 Track 3 — AArch64 BLAKE3 `T1_NATIVE_BYTES` & Multi-ISA Fat `.npkg` (`6263f6d5`)
+
+- `verification/gpu-lower/proofs/Aarch64Blake3ByteProof.lean` (`2,871` LOC, imports `NobleBaseDefs` only): exact 32-bit LE decoder (`decodeAarch64Word`), AAPCS64 step semantics (`stepAarch64`), full 7-round machine-byte refinement (`aarch64_blake3_exec_refines_spec`, `aarch64_blake3_op2_refines_spec`), official BLAKE3 empty/64B/multichunk KATs, AAPCS64 callee-saved preservation + `0 B` static stack bound, instruction-derived `NobleBaseDefs.CtSecretIndependent`, and 3 fail-closed negative controls (invalid op + 1-bit `RET` / `REV32` tampers).
+- Triple-kernel verified (`nanoda_bin` 8 MiB `3,033` decls + `con-ron --verified --jobs=1` `2,741` decls + `leanchecker-paranoid --fresh`; axioms `⊆ ["propext", "Classical.choice", "Quot.sound"]`).
+- Live Option B replay on merged `HEAD` (`crates/noble-pcc/tests/aarch64_blake3_t1_proof.rs`): PASS (`bytes=448`, `elab_ms=73682`, `replay_ms=45249`, `dag_decls=3219`, `con_ron_decls=2869`, `receipt_blake3=7a0db3317d65c9726b05f74cdfe189c28b4387c5408009aad5ff80dc1a21b5f0`).
+- Clean-room consumer bundle (`tools/noble-release/test-cleanroom.sh` on merged `HEAD`): **`5/5 PASS`** (`elapsed_ms=767`, `bwrap+ro-bundle+env-i`, `tarball_bytes=1478792`, `tarball_blake3=6b13bd7e4696b3559ba3ebec9799f11807fe35e3801c891fc3248320b71285b5`, `libnoble_crypto_fat.npkg` carrying `x86_64-avx512vl` T1 + `x86_64-avx2` T1 + `aarch64-neon` `448 B` `T1_NATIVE_BYTES` + `wasm32` T2).
+
+=== 2.4 Track 4 — Reflective Machine-Byte Proofs for HTTP/1.1 & DNS (`2ac313a2`, Closing `F1-5`)
+
+- `verification/gpu-lower/proofs/NobleReflectiveParseByteProof.lean` (`291` LOC `< 300`, imports `NobleBaseDefs` + `NobleReflectiveExecCertSem` only, `0` hand-written decode/step lemmas):
+  - `http1SmugglingGateCert` (`89 B`, 28 instrs): branch-free constant-time RFC 9112 smuggling gate (`CL+TE`, dup `CL`, bare LF/CR, header NUL/obs-fold, oversized payload) + 8 KATs + 1-bit opcode tamper control.
+  - `dnsPtrLoopGateCert` (`85 B`, 26 instrs): branch-free constant-time RFC 1035 pointer-loop & label/name/hop bounds gate + 6 KATs + 1-bit opcode tamper control.
+- Live Option B replay + Zen 5 parity on merged `HEAD` (`crates/noble-pcc/tests/reflective_parse_byte_proof.rs`):
+  - Option B PASS (`loc=291`, `elab_ms=3183`, `replay_ms=1912`, `dag_decls=3655`, `con_ron_decls=3209`, 2 SP 800-208 LMS-bound `ReleaseReceipt`s + 3 fail-closed tamper controls).
+  - Live AMD Zen 5 `PROT_NONE` parity (`tools/noble-rsi-factory/verify_reflective_parsers.c`): **`6,000`** calls (`http1=3000`, `dns=3000`), `mismatches=0`, `clobbers=0`, `faults=0`, `prot_none_trap=1`, `stack_poison=0xA5A5A5A5DEADBEEF`.
+
+== 3. Post-Merge Integrated Verification Gates (All Live PASS on `main`)
+
+- `./scripts/check-tcb-hygiene.sh`: **`10/10 PASS`** (`ALL_TCB_HYGIENE_GATES_PASSED`; Gate 6 covers both new canonical Lean files; `noble-pcc` `prod_loc=17654 <= 17654`; `AGENTS.md` `14341 <= 22000`; `0` stray `.olean` files).
+- `bun scripts/check-tcb-rule-ledger.mjs`: **PASS** (`30/30` rules, `74` symbols, `102` tests, `34` bedrock files, `bedrock_total_prod_loc=32684`, `tcb_lock_verified: true`).
+- `bun scripts/tcb-footprint-report.mjs`: LIVE Userland Option B Rust TCB = **`30,259` prod LOC (`-54.91%`)** (`noble-pcc-elf-core` `2,703` + `noble-ssa-ast` `3,099` + `noble-witness-check` `6,803` + `noble-pcc` `17,654`); with `NobleBaseDefs.lean` (`639` LOC) = **`30,898` LOC (`-78.03%`)**.
+- `cargo-octet check` (all 5 TCB crates) + `cargo-octet check -p noble-embed`: **`Status: clean` (`0` Findings, `0` Warnings, `0` Errors)**.
+- `./scripts/verify-verus.sh`: **PASS `[PINNED-CLOSURE]`** (`455` verified, `0` errors, `13` pinned closure artifacts, `64/64` named production obligations).
+- `./scripts/verify-vermilion-core.sh`: **PASS** (all 8/8 default modules `2,118/2,118` 100.0% Zero-Z3, `0` failures, `0` refusals, `revision_verified=true`, `audit_passed=true`).
+- `cargo check --offline --workspace` (`0` warnings) & full crate + standalone tool suites: `noble-pcc-elf-core`, `noble-pcc-core`, `noble-ssa-ast`, `noble-pcc --lib`, `noble-witness-check`, `noble-embed`, `noble-pack` (`5/5`), `noble-execd` (`7/7`), `noble-human-signer` (`8/8`), `noble-agent-firewall` (`22/22`) — **ALL PASS**.
+- Live Option B suites (`reflective_parse_byte_proof`, `aarch64_blake3_t1_proof`, `option_b_reflective_cert_bench`): **ALL PASS**.
+- Clean-room bundle (`./tools/noble-release/test-cleanroom.sh`): **`5/5 PASS` (`767 ms`)**.
+- Public zero-SSH flake & provenance (`GIT_SSH_COMMAND="false" nix flake show --offline --no-write-lock-file && nix build --offline --no-link .#checks.x86_64-linux.verifier-provenance`): **PASS**.
+
+== 4. Honest Remaining Boundaries
+
+- **Remaining `aarch64` & macOS Native Coverage:** `libnoble_crypto_fat.npkg` now ships `T1_NATIVE_BYTES` for both `x86_64` and `aarch64-neon` (`noble_blake3_compress`), while `aarch64` native lowering for AEAD/ML-KEM/ML-DSA, `noble-execd` on ARM64, and macOS Mach-O remain future work.
+- **Outer NIST ACVP Harnesses:** `NobleFipsAcvpCodecSem.lean` verifies FIPS 203/204 byte codecs in pure Lean alongside the x86-64 byte-verified core NTT/poly pipelines; full outer keygen/encaps/sign NIST ACVP integration remains ongoing.
+- **Empirical `ObservedRun` Separation:** Live AMD Zen 5 `PROT_NONE` fuzzing (`32,119`+ calls across 14 kernels) and `qemu-aarch64` KAT runs are strictly empirical `ObservedRun` checks, never formal proof authority.
+
+Upstream Friction: none

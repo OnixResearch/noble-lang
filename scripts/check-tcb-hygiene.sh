@@ -200,6 +200,8 @@ required_files = [
     "verification/gpu-lower/proofs/NobleReflectiveCertDemo.lean",
     "verification/gpu-lower/proofs/NobleFipsAcvpCodecSem.lean",
     "verification/gpu-lower/proofs/NobleParseFastByteProof.lean",
+    "verification/gpu-lower/proofs/NobleReflectiveParseByteProof.lean",
+    "verification/gpu-lower/proofs/Aarch64Blake3ByteProof.lean",
 ]
 hits = []
 for lf in required_files:
