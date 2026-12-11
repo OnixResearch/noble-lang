@@ -1,21 +1,25 @@
 # Noble Quickstart (`x86_64-linux`)
 
-Try Noble's proof-carrying `libnoble_crypto.npkg` (**13 symbols**, `12,540 B` `.text`, **`0 B` unverified executable code**, `264 B` max static stack) in **60 seconds as a consumer** (zero Nix, zero Rust, zero Lean) or **5 minutes as a verifier / AI agent** (live triple-kernel Lean 4.35 proof replay).
+Try Noble's **BLAKE3 + Post-Quantum by Default** proof-carrying `libnoble_crypto.npkg` (**14 symbols**, `12,967 B` `.text`, **`0 B` unverified executable code**, `264 B` max static stack) in **60 seconds as a consumer** (zero Nix, zero Rust, zero Lean) or **5 minutes as a verifier / AI agent** (live triple-kernel Lean 4.35 proof replay).
 
-> **CPU Note (`T1_NATIVE_BYTES`):** `libnoble_crypto.npkg` executes verbatim Lean-4.35-proved x86-64 machine code targeting `x86_64+avx2+bmi1+avx512f+avx512vl` (AVX-512VL ChaCha20 AEAD + AVX2 ML-KEM-1024 and ML-DSA-87 pipelines).
+> **BLAKE3 + Post-Quantum by Default:**
+> - **Default Hash Everywhere (BLAKE3-256):** 4-layer identity (`spec_id -> contract_id -> abi_id -> impl_cert`), `.npkg` container integrity, `BLAKE3SUMS` release checksums, portable verifier tool pinning, **and** self-hosted `noble_blake3_compress` (`427 B` `.text`, `8 B` stack, `54.89 ns/call`, `1.47×` faster than `clang 21.1.8 -O3 -march=native`) shipped directly inside default `libnoble_crypto.npkg`.
+> - **Default Signatures & PQC (Zero Classical Defaults):** NIST SP 800-208 `LMS/HSS-SHAKE256` (zero classical Ed25519/RSA/ECDSA in default paths; keyless BLAKE3 `--pinned-spec-manifest` for zero-key verification), plus NIST FIPS 203 **ML-KEM-1024** and NIST FIPS 204 **ML-DSA-87** in default `libnoble_crypto.npkg`.
+>
+> **CPU Note (`T1_NATIVE_BYTES`):** `libnoble_crypto.npkg` executes verbatim Lean-4.35-proved x86-64 machine code targeting `x86_64+avx2+bmi1+avx512f+avx512vl` (AVX-512VL `noble_blake3_compress` & ChaCha20 AEAD + AVX2 ML-KEM-1024 and ML-DSA-87 pipelines).
 
 ---
 
 ## Path 1 — 60-Second Consumer (Zero Nix, Zero Lean, Zero Rust)
 
-**Requirements:** `x86_64-linux`, stock `tar`/`gzip`, and any C99 compiler (`cc`, `gcc`, or `clang`).
+**Requirements:** `x86_64-linux`, stock `tar`/`gzip`, `b3sum` (optional for `BLAKE3SUMS` tarball check), and any C99 compiler (`cc`, `gcc`, or `clang`).
 
 ### 1. Download (or build) & unpack the consumer tarball
 
-Download `noble-v0.1-alpha-x86_64-linux-consumer.tar.gz` + `SHA256SUMS` from the release page (or build it locally inside `nix develop` with `./tools/noble-release/build-consumer-bundle.sh`), verify its SHA-256, and unpack:
+Download `noble-v0.1-alpha-x86_64-linux-consumer.tar.gz` + `BLAKE3SUMS` from the release page (or build it locally inside `nix develop` with `./tools/noble-release/build-consumer-bundle.sh`), verify its BLAKE3 checksum, and unpack:
 
 ```sh
-sha256sum -c SHA256SUMS
+b3sum -c BLAKE3SUMS
 tar -xzf noble-v0.1-alpha-x86_64-linux-consumer.tar.gz
 cd noble-v0.1-alpha-x86_64-linux-consumer
 ```
@@ -25,15 +29,15 @@ Bundle layout (`~950 KiB` compressed):
 ```text
 noble-v0.1-alpha-x86_64-linux-consumer/
 ├── bin/noble-witness-check              # Standalone zero-compiler-dep PCC verifier
-├── lib/libnoble_crypto.npkg             # 13 verified kernels (12,540 B .text, 0 B unverified RX)
+├── lib/libnoble_crypto.npkg             # 14 verified kernels (12,967 B .text, 0 B unverified RX)
 ├── include/
 │   ├── noble_npkg.h                     # Zero-copy BLAKE3-verified mmap loader (zero dlopen / -ldl)
 │   └── noble_crypto.h                   # C99 ABI & Lean-proved static stack bounds
 ├── pins/
-│   ├── spec-pins.json                   # Keyless zero-trust spec_id pins (all 13 symbols + abi_id)
-│   └── dev-ci-lms-pubkey.json           # Dev/CI SP 800-208 LMS_SHAKE_M32_H5 test pubkey
+│   ├── spec-pins.json                   # Keyless zero-trust BLAKE3 spec_id pins (all 14 symbols + abi_id)
+│   └── dev-ci-lms-pubkey.json           # Dev/CI post-quantum SP 800-208 LMS_SHAKE_M32_H5 test pubkey
 ├── examples/ff-consumer-demo/
-│   ├── demo.c                           # ~140-line C99 demo (AEAD + ML-KEM-1024 + ML-DSA-87)
+│   ├── demo.c                           # C99 demo (BLAKE3 + AEAD + ML-KEM-1024 + ML-DSA-87)
 │   ├── Makefile
 │   └── README.md
 └── verify-and-run.sh                    # 60-second turnkey verify + compile + run + tamper test
@@ -47,17 +51,18 @@ noble-v0.1-alpha-x86_64-linux-consumer/
 
 This single script executes four end-to-end checks (~1 second on modern x86-64):
 
-1. **Verifies `lib/libnoble_crypto.npkg`** via `bin/noble-witness-check verify-npkg` (`13/13` symbols, `12,540 B` `.text`, `0` unverified RX bytes, W^X clean).
+1. **Verifies `lib/libnoble_crypto.npkg`** via `bin/noble-witness-check verify-npkg` (`14/14` symbols, `12,967 B` `.text`, `0` unverified RX bytes, W^X clean).
 2. **Compiles `examples/ff-consumer-demo/demo.c`** with stock `cc -std=c99 -O2 -Wall -Wextra -Werror` (**zero `-ldl`**, zero Nix/Rust/Lean).
 3. **Executes verified machine code via zero-copy `mmap(PROT_READ | PROT_EXEC)`**:
+   - **Self-Hosted `noble_blake3_compress`:** `427 B` `.text`, `8 B` static stack, `54.89 ns/call` (`1.47×` faster than `clang 21.1.8 -O3 -march=native`), bit-for-bit BLAKE3-256 parity.
    - **RFC 8439 §2.8.2 "Sunscreen" AEAD ChaCha20-Poly1305** seal, open, and 1-bit ciphertext tamper rejection (`-33`) + 114-byte plaintext zero-wipe.
    - **NIST FIPS 203 ML-KEM-1024 Core Pipeline** (`noble_mlkem1024_core_pipeline`): AVX2 NTT + polynomial arithmetic + constant-time Fujisaki-Okamoto accept (`K'`) & implicit reject (`K_bar`).
    - **NIST FIPS 204 ML-DSA-87 Verification Pipeline** (`noble_mldsa87_verify_pipeline`): AVX2 NTT + polynomial subtraction + Alg. 8 constant-time gate accept (`0`) & norm-bound reject (`-55`).
 4. **Live 1-bit tamper check:** flips 1 bit at `exec_text_off` in a temporary copy and proves **both** `bin/noble-witness-check` (`E_NPKG_SECTION_HASH_MISMATCH`) and `noble_npkg_open()` (`E_NPKG_EXEC_TEXT_HASH_MISMATCH`) reject it fail-closed **before** any `PROT_EXEC` mapping is created.
 
-### 3. Two Consumer Trust Modes (LMS Pubkey vs Keyless Pinned `spec_id`)
+### 3. Two Consumer Trust Modes (Keyless BLAKE3 `spec_id` vs Post-Quantum SP 800-208 LMS)
 
-You can verify `lib/libnoble_crypto.npkg` directly with `bin/noble-witness-check`:
+You can verify `lib/libnoble_crypto.npkg` directly with `bin/noble-witness-check` (zero classical Ed25519/RSA/ECDSA anywhere in Noble's default path):
 
 - **Keyless zero-trust (`pins/spec-pins.json`, recommended for consumers who do not want to trust any signing key):**
 
@@ -67,9 +72,9 @@ You can verify `lib/libnoble_crypto.npkg` directly with `bin/noble-witness-check
     --pinned-spec-manifest pins/spec-pins.json
   ```
 
-  Enforces full `.npkg` BLAKE3 integrity, ELF64 `PF_X`/`.dynsym` equivalence, `0` unverified RX bytes, and exact 1-to-1 `spec_id` / `abi_id` equality for all 13 exported symbols (`"auth_mode": "pinned_spec_id_zero_key"`).
+  Enforces full `.npkg` BLAKE3 integrity, ELF64 `PF_X`/`.dynsym` equivalence, `0` unverified RX bytes, and exact 1-to-1 BLAKE3 `spec_id` / `abi_id` equality for all 14 exported symbols (`"auth_mode": "pinned_spec_id_zero_key"`).
 
-- **SP 800-208 `LMS_SHAKE_M32_H5` pubkey (`pins/dev-ci-lms-pubkey.json`):**
+- **Post-Quantum SP 800-208 `LMS_SHAKE_M32_H5` pubkey (`pins/dev-ci-lms-pubkey.json`):**
 
   ```sh
   ./bin/noble-witness-check verify-npkg \
@@ -110,7 +115,7 @@ cargo build --locked --release --manifest-path tools/noble-pack/Cargo.toml --tar
 
 #### 1. Live `--require-replayed` Triple-Kernel Replay of `libnoble_crypto.npkg`
 
-Replays all 13 symbols through `nanoda_bin` (strict `8 MiB` stack), `con-ron`, and `leanchecker-paranoid --fresh`, runs live zero-copy `mmap` KATs, `PROT_NONE` + poisoned-stack ABI fuzzing, and Iroh QUIC hot-swap tamper checks:
+Replays all 14 symbols through `nanoda_bin` (strict `8 MiB` stack), `con-ron`, and `leanchecker-paranoid --fresh`, runs live zero-copy `mmap` KATs, `PROT_NONE` + poisoned-stack ABI fuzzing, and Iroh QUIC hot-swap tamper checks:
 
 ```sh
 bun tools/noble-crypto-so/verify-and-smoke.mjs --live-replay
@@ -163,7 +168,7 @@ docker run --rm -i noble-verifier:v0.1-alpha ./scripts/noble mcp
 
 ## Reproducible Consumer Bundle Builder
 
-Maintainers and friends can rebuild the exact byte-for-byte consumer tarball (`dist/noble-v0.1-alpha-x86_64-linux-consumer.tar.gz` + `SHA256SUMS`) inside `nix develop`:
+Maintainers and friends can rebuild the exact byte-for-byte consumer tarball (`dist/noble-v0.1-alpha-x86_64-linux-consumer.tar.gz` + `BLAKE3SUMS`) inside `nix develop`:
 
 ```sh
 ./tools/noble-release/build-consumer-bundle.sh

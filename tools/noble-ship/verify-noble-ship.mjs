@@ -2,14 +2,16 @@
 /**
  * GOAT Track 4 End-to-End Verification Gate (`tools/noble-ship/verify-noble-ship.mjs`)
  *
- * Runs full `nobleShip` on `crates/noble-core/examples/sandbox_policy.ncore`:
+ * Runs full `nobleShip` on `kernels/os/os_sandbox_policy.nssa`:
  *   1. Certifies base PCC cache ONCE (`noble-pcc certify-sw-base`)
- *   2. Proves `sandbox_policy.ncore` in `< 25 s` (`lean4.35+nanoda-8MB+pinned-paranoid-base`,
+ *   2. Proves `os_sandbox_policy.nssa` in `< 25 s` (`lean4.35+nanoda-8MB+pinned-paranoid-base`,
  *      `0 sorryAx`, strict 8 MiB `nanoda_bin`, `base_cert_blake3` bound)
- *   3. Signs real Ed25519 `impl_cert` & proves fail-closed `E_SHIP_BAD_SIGNATURE` on:
- *      - 1-bit flip in Ed25519 signature
- *      - 1-bit flip in `impl_cert.payload`
- *      - Wrong Ed25519 public key
+ *   3. Signs real NIST SP 800-208 `LMS_SHAKE_M32_H5` (`LMOTS_SHAKE_N32_W8`) + BLAKE3 `impl_cert`,
+ *      cross-verifies against trusted Rust `noble-pcc verify-lms-envelope`, & proves 4/4 fail-closed controls:
+ *      - 1-bit flip in PQ LMS signature -> `E_SHIP_BAD_SIGNATURE`
+ *      - 1-bit flip in `impl_cert.payload` -> `E_SHIP_BAD_SIGNATURE`
+ *      - Wrong PQ LMS public key -> `E_SHIP_BAD_SIGNATURE`
+ *      - Classical `"ed25519"` signature algorithm -> `E_SHIP_CLASSICAL_SIG_FORBIDDEN`
  *   4. Verifies live `wasm32` execution + live 2-node QEMU KVM `--nos7` Code-Over-Wire W^X
  *      deployment (`DEPLOY_EXEC_OK val=55`, tamper control `ERR_CAPSULE_TAMPER -35`,
  *      both KVM nodes clean `shutdown` `rc=0`)
@@ -27,15 +29,19 @@ import { fileURLToPath } from 'node:url';
 
 import {
   ERR_SHIP_BAD_SIGNATURE,
+  ERR_SHIP_CLASSICAL_SIG_FORBIDDEN,
   EXPECTED_TRUST_MODEL,
+  LMS_SHAKE_M32_H5_SIGNATURE_BYTES,
   PERMITTED_AXIOMS,
+  PQ_SIGNATURE_ALGORITHM,
   REPO_ROOT,
   VERIFICATION_TIER,
   ensureCertifiedBaseCache,
-  generateSigningKeyPair,
+  generateShipKeyPair,
   listProofDirOleans,
   nobleShip,
   verifySignedImplCert,
+  verifySignedImplCertWithRustPcc,
 } from './noble-ship.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -87,7 +93,7 @@ async function main() {
     );
 
     console.log(`\n=== [Pipeline] Running full 5-stage \`nobleShip\` on ${SSA_FILE} ===`);
-    const signingKeyPair = generateSigningKeyPair();
+    const signingKeyPair = generateShipKeyPair();
     const shipRes = await nobleShip({
       ssaFile: SSA_FILE,
       baseCacheDir,
@@ -138,22 +144,25 @@ async function main() {
       `  [Stage 3] PASS fast PCC: wall=${pcc.wall_ms} ms (< ${MAX_PCC_WALL_MS} ms), lean=${pcc.lean_ms} ms, nanoda_8mb=${pcc.nanoda_ms} ms (${pcc.nanoda_decl_count} decls), axioms=[${pcc.axioms.join(', ')}]`,
     );
 
-    // Stage 4 assertions + 3 Ed25519 fail-closed negative controls
-    const cert = shipRes.stage4_ed25519_impl_cert.signed_impl_cert;
-    assert.equal(shipRes.stage4_ed25519_impl_cert.verify_ok, true);
-    assert.equal(cert.signature_algorithm, 'ed25519');
-    assert.equal(cert.signature_bytes, 64);
+    // Stage 4 assertions + Rust cross-verify + 4 PQ LMS fail-closed negative controls
+    const cert = shipRes.stage4_pq_lms_impl_cert.signed_impl_cert;
+    assert.equal(shipRes.stage4_pq_lms_impl_cert.verify_ok, true);
+    assert.equal(cert.signature_algorithm, PQ_SIGNATURE_ALGORITHM);
+    assert.equal(cert.signature_bytes, LMS_SHAKE_M32_H5_SIGNATURE_BYTES);
     assert.equal(cert.payload.verification_tier, VERIFICATION_TIER);
     assert.equal(cert.payload.base_cert_blake3, baseInfo.cert.cert_blake3);
     assert.equal(cert.payload.nanoda_decl_count, pcc.nanoda_decl_count);
 
-    // Neg 1: 1-bit flip in Ed25519 signature -> E_SHIP_BAD_SIGNATURE
+    const rustCheck = verifySignedImplCertWithRustPcc(cert, signingKeyPair.publicKeyHex);
+    assert.equal(rustCheck.ok, true, `Rust noble-pcc cross-verify failed: ${rustCheck.reason}`);
+
+    // Neg 1: 1-bit flip in PQ LMS signature -> E_SHIP_BAD_SIGNATURE
     const badSigCert = {
       ...cert,
       signature_hex: flipOneHexBit(cert.signature_hex),
     };
-    const negSig = verifySignedImplCert(badSigCert, signingKeyPair.publicKeyPem);
-    assert.equal(negSig.ok, false, '1-bit signature flip MUST fail closed');
+    const negSig = verifySignedImplCert(badSigCert, signingKeyPair.publicKeyHex);
+    assert.equal(negSig.ok, false, '1-bit PQ LMS signature flip MUST fail closed');
     assert.equal(negSig.error_code, ERR_SHIP_BAD_SIGNATURE);
 
     // Neg 2: 1-bit flip in impl_cert.payload -> E_SHIP_BAD_SIGNATURE
@@ -164,23 +173,32 @@ async function main() {
         x86_64_linked_text_blake3: flipOneHexBit(cert.payload.x86_64_linked_text_blake3),
       },
     };
-    const negPayload = verifySignedImplCert(badPayloadCert, signingKeyPair.publicKeyPem);
+    const negPayload = verifySignedImplCert(badPayloadCert, signingKeyPair.publicKeyHex);
     assert.equal(negPayload.ok, false, '1-bit payload flip MUST fail closed');
     assert.equal(negPayload.error_code, ERR_SHIP_BAD_SIGNATURE);
 
-    // Neg 3: wrong Ed25519 public key -> E_SHIP_BAD_SIGNATURE
-    const wrongKeyPair = generateSigningKeyPair();
-    const negKey = verifySignedImplCert(cert, wrongKeyPair.publicKeyPem);
-    assert.equal(negKey.ok, false, 'wrong Ed25519 public key MUST fail closed');
+    // Neg 3: wrong PQ LMS public key -> E_SHIP_BAD_SIGNATURE
+    const wrongKeyPair = generateShipKeyPair();
+    const negKey = verifySignedImplCert(cert, wrongKeyPair.publicKeyHex);
+    assert.equal(negKey.ok, false, 'wrong PQ LMS public key MUST fail closed');
     assert.equal(negKey.error_code, ERR_SHIP_BAD_SIGNATURE);
 
+    // Neg 4: classical "ed25519" signature algorithm -> E_SHIP_CLASSICAL_SIG_FORBIDDEN
+    const classicalCert = {
+      ...cert,
+      signature_algorithm: 'ed25519',
+    };
+    const negClassical = verifySignedImplCert(classicalCert, signingKeyPair.publicKeyHex);
+    assert.equal(negClassical.ok, false, 'classical ed25519 signature MUST fail closed');
+    assert.equal(negClassical.error_code, ERR_SHIP_CLASSICAL_SIG_FORBIDDEN);
+
     console.log(
-      `  [Stage 4] PASS Ed25519 impl_cert signed (64 B sig) + 3/3 fail-closed negative controls rejected with ${ERR_SHIP_BAD_SIGNATURE}`,
+      `  [Stage 4] PASS PQ SP 800-208 ${PQ_SIGNATURE_ALGORITHM} impl_cert signed (${LMS_SHAKE_M32_H5_SIGNATURE_BYTES} B sig, Rust noble-pcc cross-verified) + 4/4 fail-closed controls rejected`,
     );
 
     // Stage 5 assertions (live wasm32 + live 2-node QEMU KVM --nos7 cluster)
     const s5 = shipRes.stage5_live_cluster_ship;
-    assert.equal(s5.admission_ed25519_verified, true);
+    assert.equal(s5.admission_pq_lms_verified, true);
     assert.equal(s5.wasm32_live_smoke.instantiated, true);
     assert.equal(s5.wasm32_live_smoke.checks_passed, 5);
     assert.equal(s5.cluster_deploy.ok, true);
@@ -228,12 +246,14 @@ async function main() {
       stage1_spec_and_nssa: shipRes.stage1_spec_and_nssa,
       stage2_dual_target: shipRes.stage2_dual_target,
       stage3_fast_pcc: shipRes.stage3_fast_pcc,
-      stage4_ed25519_impl_cert: {
+      stage4_pq_lms_impl_cert: {
         signed_impl_cert: cert,
+        public_key_blake3: signingKeyPair.publicKeyBlake3,
         verify_ok: true,
+        rust_pcc_cross_verified: rustCheck.ok,
         negative_controls: [
           {
-            name: 'flip_1bit_ed25519_signature',
+            name: 'flip_1bit_pq_lms_signature',
             expected_error_code: ERR_SHIP_BAD_SIGNATURE,
             actual_error_code: negSig.error_code,
             rejected: !negSig.ok,
@@ -245,13 +265,19 @@ async function main() {
             rejected: !negPayload.ok,
           },
           {
-            name: 'wrong_ed25519_public_key',
+            name: 'wrong_pq_lms_public_key',
             expected_error_code: ERR_SHIP_BAD_SIGNATURE,
             actual_error_code: negKey.error_code,
             rejected: !negKey.ok,
           },
+          {
+            name: 'classical_ed25519_forbidden',
+            expected_error_code: ERR_SHIP_CLASSICAL_SIG_FORBIDDEN,
+            actual_error_code: negClassical.error_code,
+            rejected: !negClassical.ok,
+          },
         ],
-        wall_ms: shipRes.stage4_ed25519_impl_cert.wall_ms,
+        wall_ms: shipRes.stage4_pq_lms_impl_cert.wall_ms,
       },
       stage5_live_cluster_ship: s5,
       proofs_dir_olean_count: 0,
@@ -269,7 +295,7 @@ async function main() {
     fs.writeFileSync(RECEIPT_PATH, receiptStr);
     console.log(`\nWrote clean receipt: tools/noble-ship/receipts/goat-noble-ship-receipt.json`);
     console.log(
-      `\nALL 5 STAGES PASSED! fast_pcc=${pcc.wall_ms} ms (${pcc.nanoda_decl_count} decls), Ed25519=OK (3/3 tamper controls rejected), live 2-node KVM --nos7 deploy=DEPLOY_EXEC_OK val=55 (rc=0/0)!`,
+      `\nALL 5 STAGES PASSED! fast_pcc=${pcc.wall_ms} ms (${pcc.nanoda_decl_count} decls), PQ LMS_SHAKE_M32_H5=OK (Rust cross-verified, 4/4 tamper/classical controls rejected), live 2-node KVM --nos7 deploy=DEPLOY_EXEC_OK val=55 (rc=0/0)!`,
     );
   } finally {
     fs.rmSync(baseCacheDir, { recursive: true, force: true });

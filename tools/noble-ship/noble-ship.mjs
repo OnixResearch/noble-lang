@@ -4,17 +4,19 @@
  * (`tools/noble-ship/noble-ship.mjs`)
  *
  * End-to-end pipeline:
- *   Stage 1: Spec Gate & 4-Layer BLAKE3 Identity + Rust `noble-core compile` -> `.nssa`
+ *   Stage 1: Spec Gate & 4-Layer BLAKE3 Identity on pure Noble SSA (`.nssa`)
  *   Stage 2: Dual-Target Compile (0 Clang / 0 `wasm-ld`) -> x86_64 ELF64 + `wasm32`
  *   Stage 3: Fast Certified-Base PCC Proof (`< 25 s`, `lean4.35+nanoda-8MB+pinned-paranoid-base`, 0 `sorryAx`)
- *   Stage 4: Real Ed25519 Signed `impl_cert` (`node:crypto`) + fail-closed `verifySignedImplCert` (`E_SHIP_BAD_SIGNATURE`)
- *   Stage 5: Live Zero-Downtime Cluster Ship (Ed25519 verify -> `os_gossip_peer.nssa` placement ->
+ *   Stage 4: Post-Quantum NIST SP 800-208 `LMS_SHAKE_M32_H5` (`LMOTS_SHAKE_N32_W8`) + BLAKE3
+ *            Signed `impl_cert` + fail-closed `verifySignedImplCert` (`E_SHIP_BAD_SIGNATURE`,
+ *            `E_SHIP_CLASSICAL_SIG_FORBIDDEN`)
+ *   Stage 5: Live Zero-Downtime Cluster Ship (PQ LMS verify -> `os_gossip_peer.nssa` placement ->
  *            live 0-C11 QEMU KVM `--nos7` Code-Over-Wire W^X `DEPLOY_EXEC_OK val=55` + live `wasm32` peer instantiation)
  *
  * Zero external dependencies. Runs natively on Bun 1.3+.
  *
  * CLI usage:
- *   bun tools/noble-ship/noble-ship.mjs <coreFile.ncore> [--base-cache-dir <dir>] [--spec-id <hex64>] [--skip-cluster]
+ *   bun tools/noble-ship/noble-ship.mjs <ssaFile.nssa> [--base-cache-dir <dir>] [--spec-id <hex64>] [--skip-cluster]
  */
 
 import { spawnSync } from 'node:child_process';
@@ -42,7 +44,50 @@ export const PERMITTED_AXIOMS = Object.freeze(['propext', 'Classical.choice', 'Q
 const PERMITTED_AXIOM_SET = new Set(PERMITTED_AXIOMS);
 export const EXPECTED_TRUST_MODEL = 'lean4.35+nanoda-8MB+pinned-paranoid-base';
 export const VERIFICATION_TIER = 'T1_NATIVE_BYTES+T2_PORTABLE_BYTECODE';
+export const PQ_SIGNATURE_ALGORITHM = 'lms_shake_m32_h5';
+export const PQ_LMS_PARAMETERS = 'LMS_SHAKE_M32_H5+LMOTS_SHAKE_N32_W8';
+export const LMS_SHAKE_M32_H5_TYPECODE = 0x0000000f;
+export const LMOTS_SHAKE_N32_W8_TYPECODE = 0x0000000c;
+export const LMS_SHAKE_M32_H5_PUBKEY_BYTES = 56;
+export const LMS_SHAKE_M32_H5_SIGNATURE_BYTES = 1292;
+export const LMS_SHAKE_M32_H5_MAX_LEAVES = 32;
+export const SHIP_LMS_SIGNING_DOMAIN = 'noble-ship-impl-cert-lms/v1';
 export const ERR_SHIP_BAD_SIGNATURE = 'E_SHIP_BAD_SIGNATURE';
+export const ERR_SHIP_CLASSICAL_SIG_FORBIDDEN = 'E_SHIP_CLASSICAL_SIG_FORBIDDEN';
+export const ERR_SHIP_LMS_KEY_EXHAUSTED = 'E_SHIP_LMS_KEY_EXHAUSTED';
+
+const LMS_TREE_HEIGHT = 5;
+const LMOTS_P = 34;
+const LMS_MAX_MSG_BYTES = 1024;
+const LMS_D_PBLC = Uint8Array.from([0x80, 0x80]);
+const LMS_D_MESG = Uint8Array.from([0x81, 0x81]);
+const LMS_D_LEAF = Uint8Array.from([0x82, 0x82]);
+const LMS_D_INTR = Uint8Array.from([0x83, 0x83]);
+
+const FORBIDDEN_CLASSICAL_ALGORITHMS = new Set([
+  'ed25519',
+  'ed448',
+  'rsa',
+  'rsa-pss',
+  'rsa-pkcs1',
+  'rs256',
+  'rs384',
+  'rs512',
+  'ps256',
+  'ps384',
+  'ps512',
+  'ecdsa',
+  'es256',
+  'es384',
+  'es512',
+  'secp256k1',
+  'secp256r1',
+  'p256',
+  'p384',
+  'p521',
+  'dsa',
+  'schnorr',
+]);
 
 const TEXT_ENCODER = new TextEncoder();
 
@@ -195,119 +240,544 @@ export function ensureCertifiedBaseCache({
 }
 
 /* =========================================================================
- * Stage 4: Real Ed25519 Signed `impl_cert` & Fail-Closed Verifier
+ * Stage 4: Post-Quantum NIST SP 800-208 `LMS_SHAKE_M32_H5` + BLAKE3
+ * Signed `impl_cert` & Fail-Closed Verifier (ZERO classical signatures)
  * ========================================================================= */
 
-export function generateSigningKeyPair() {
-  const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519', {
-    publicKeyEncoding: { type: 'spki', format: 'pem' },
-    privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
-  });
-  const publicKeyBlake3 = blake3Hex(TEXT_ENCODER.encode(publicKey));
-  return {
-    algorithm: 'ed25519',
-    publicKeyPem: publicKey,
-    privateKeyPem: privateKey,
-    publicKeyBlake3,
-  };
+function shake256_32(buf) {
+  return new Uint8Array(crypto.createHash('shake256', { outputLength: 32 }).update(buf).digest());
+}
+
+function u32be(v) {
+  const b = new Uint8Array(4);
+  new DataView(b.buffer).setUint32(0, v >>> 0, false);
+  return b;
+}
+
+function u16be(v) {
+  const b = new Uint8Array(2);
+  new DataView(b.buffer).setUint16(0, v & 0xffff, false);
+  return b;
+}
+
+function readU32Be(bytes, off) {
+  return new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(off, false);
+}
+
+function ctRootEq(a, b) {
+  if (a.length !== 32 || b.length !== 32) return false;
+  let diff = 0;
+  for (let i = 0; i < 32; i++) {
+    diff |= a[i] ^ b[i];
+  }
+  return diff === 0;
+}
+
+function lmotsChainStep(treeI, qBe, i, j, tmp) {
+  const buf = new Uint8Array(55);
+  buf.set(treeI, 0);
+  buf.set(qBe, 16);
+  buf.set(u16be(i), 20);
+  buf[22] = j & 0xff;
+  buf.set(tmp, 23);
+  return shake256_32(buf);
+}
+
+function lmotsOtsSecret(treeI, seed, q, i) {
+  const buf = new Uint8Array(55);
+  buf.set(treeI, 0);
+  buf.set(u32be(q), 16);
+  buf.set(u16be(i), 20);
+  buf[22] = 0xff;
+  buf.set(seed, 23);
+  return shake256_32(buf);
+}
+
+function lmotsQWithChecksum(qHash) {
+  let sum = 0;
+  for (let k = 0; k < 32; k++) {
+    sum += 255 - qHash[k];
+  }
+  const out = new Uint8Array(LMOTS_P);
+  out.set(qHash, 0);
+  out.set(u16be(sum), 32);
+  return out;
+}
+
+function lmsLeafHash(treeI, q, kc) {
+  const buf = new Uint8Array(54);
+  buf.set(treeI, 0);
+  buf.set(u32be(LMS_SHAKE_M32_H5_MAX_LEAVES + q), 16);
+  buf.set(LMS_D_LEAF, 20);
+  buf.set(kc, 22);
+  return shake256_32(buf);
+}
+
+function lmsInternalHash(treeI, nodeNum, left, right) {
+  const buf = new Uint8Array(86);
+  buf.set(treeI, 0);
+  buf.set(u32be(nodeNum), 16);
+  buf.set(LMS_D_INTR, 20);
+  buf.set(left, 22);
+  buf.set(right, 54);
+  return shake256_32(buf);
+}
+
+function isForbiddenClassicalAlgorithm(alg) {
+  if (typeof alg !== 'string') return false;
+  const norm = alg.trim().toLowerCase();
+  if (FORBIDDEN_CLASSICAL_ALGORITHMS.has(norm)) return true;
+  return (
+    norm.startsWith('ed25519') ||
+    norm.startsWith('ed448') ||
+    norm.startsWith('rsa') ||
+    norm.startsWith('ecdsa') ||
+    norm.startsWith('secp256') ||
+    norm.startsWith('dsa')
+  );
 }
 
 /**
- * Sign a canonical `impl_cert` payload with a real Ed25519 private key.
+ * Canonical 60-byte domain-separated LMS signing message for an `impl_cert` payload:
+ * `UTF8("noble-ship-impl-cert-lms/v1\0") || BLAKE3(canonicalJson(payload))[32]`
+ *
+ * Always 60 bytes (<= `LMS_MAX_MSG_BYTES = 1024`), matching `crates/noble-pcc/src/pqc_lms.rs`.
  */
-export function signImplCert(payload, privateKeyPem, publicKeyPem = null) {
-  const canonicalBytes = Buffer.from(canonicalJson(payload), 'utf8');
-  const payloadBlake3 = blake3Hex(new Uint8Array(canonicalBytes));
-  const sigBuf = crypto.sign(null, canonicalBytes, privateKeyPem);
-  const signatureHex = sigBuf.toString('hex');
+export function buildImplCertSigningMessage(payloadBlake3Hex) {
+  if (typeof payloadBlake3Hex !== 'string' || !/^[0-9a-f]{64}$/i.test(payloadBlake3Hex)) {
+    throw new Error('buildImplCertSigningMessage requires 64-hex-char BLAKE3 digest');
+  }
+  const prefix = TEXT_ENCODER.encode(`${SHIP_LMS_SIGNING_DOMAIN}\0`);
+  const digestBytes = Buffer.from(payloadBlake3Hex, 'hex');
+  const out = new Uint8Array(prefix.length + digestBytes.length);
+  out.set(prefix, 0);
+  out.set(digestBytes, prefix.length);
+  return out;
+}
 
-  let publicKeyBlake3 = null;
-  if (publicKeyPem) {
-    publicKeyBlake3 = blake3Hex(TEXT_ENCODER.encode(publicKeyPem));
-  } else {
-    const derivedPub = crypto.createPublicKey(privateKeyPem).export({ type: 'spki', format: 'pem' });
-    publicKeyBlake3 = blake3Hex(TEXT_ENCODER.encode(String(derivedPub)));
+/**
+ * Generate a NIST SP 800-208 `LMS_SHAKE_M32_H5` (`LMOTS_SHAKE_N32_W8`) post-quantum
+ * signing keypair (56-byte public key, 32 one-time Merkle leaves, 1,292-byte signatures).
+ *
+ * Strictly enforces monotonic non-reuse of LM-OTS leaves (`0..31`) in memory.
+ */
+export function generateShipKeyPair({ treeI = null, seed = null } = {}) {
+  const actualTreeI = treeI ? new Uint8Array(treeI) : new Uint8Array(crypto.randomBytes(16));
+  const actualSeed = seed ? new Uint8Array(seed) : new Uint8Array(crypto.randomBytes(32));
+  if (actualTreeI.length !== 16) {
+    throw new Error(`LMS tree identifier I must be 16 bytes, got ${actualTreeI.length}`);
+  }
+  if (actualSeed.length !== 32) {
+    throw new Error(`LMS seed must be 32 bytes, got ${actualSeed.length}`);
+  }
+
+  const nodes = Array.from({ length: 2 * LMS_SHAKE_M32_H5_MAX_LEAVES }, () => new Uint8Array(32));
+  for (let q = 0; q < LMS_SHAKE_M32_H5_MAX_LEAVES; q++) {
+    const qBe = u32be(q);
+    const kcBuf = new Uint8Array(22 + LMOTS_P * 32);
+    kcBuf.set(actualTreeI, 0);
+    kcBuf.set(qBe, 16);
+    kcBuf.set(LMS_D_PBLC, 20);
+    for (let i = 0; i < LMOTS_P; i++) {
+      let tmp = lmotsOtsSecret(actualTreeI, actualSeed, q, i);
+      for (let j = 0; j < 255; j++) {
+        tmp = lmotsChainStep(actualTreeI, qBe, i, j, tmp);
+      }
+      kcBuf.set(tmp, 22 + i * 32);
+    }
+    const kc = shake256_32(kcBuf);
+    nodes[LMS_SHAKE_M32_H5_MAX_LEAVES + q] = lmsLeafHash(actualTreeI, q, kc);
+  }
+  for (let r = LMS_SHAKE_M32_H5_MAX_LEAVES - 1; r >= 1; r--) {
+    nodes[r] = lmsInternalHash(actualTreeI, r, nodes[2 * r], nodes[2 * r + 1]);
+  }
+
+  const publicKeyBytes = new Uint8Array(LMS_SHAKE_M32_H5_PUBKEY_BYTES);
+  publicKeyBytes.set(u32be(LMS_SHAKE_M32_H5_TYPECODE), 0);
+  publicKeyBytes.set(u32be(LMOTS_SHAKE_N32_W8_TYPECODE), 4);
+  publicKeyBytes.set(actualTreeI, 8);
+  publicKeyBytes.set(nodes[1], 24);
+  const publicKeyHex = Buffer.from(publicKeyBytes).toString('hex');
+  const publicKeyBlake3 = blake3Hex(publicKeyBytes);
+
+  let nextLeafQ = 0;
+  const usedLeaves = new Set();
+
+  function signMessage(msgBytes, { leafQ = null, nonce = null } = {}) {
+    const msg = msgBytes instanceof Uint8Array ? msgBytes : new Uint8Array(msgBytes);
+    if (msg.length > LMS_MAX_MSG_BYTES) {
+      throw new Error(`LMS message length ${msg.length} exceeds ${LMS_MAX_MSG_BYTES} bytes`);
+    }
+    const q = leafQ === null || leafQ === undefined ? nextLeafQ : leafQ;
+    if (!Number.isInteger(q) || q < 0 || q >= LMS_SHAKE_M32_H5_MAX_LEAVES) {
+      const err = new Error(
+        `SP 800-208 LMS_SHAKE_M32_H5 leaf index exhausted or out of bounds (q=${q}, max=${LMS_SHAKE_M32_H5_MAX_LEAVES})`,
+      );
+      err.code = ERR_SHIP_LMS_KEY_EXHAUSTED;
+      throw err;
+    }
+    if (usedLeaves.has(q)) {
+      const err = new Error(`Refusing LM-OTS leaf reuse at q=${q} (stateful OTS invariant)`);
+      err.code = ERR_SHIP_LMS_KEY_EXHAUSTED;
+      throw err;
+    }
+    usedLeaves.add(q);
+    if (q >= nextLeafQ) {
+      nextLeafQ = q + 1;
+    }
+
+    const c = nonce ? new Uint8Array(nonce) : new Uint8Array(crypto.randomBytes(32));
+    if (c.length !== 32) {
+      throw new Error(`LMS nonce C must be 32 bytes, got ${c.length}`);
+    }
+
+    const qBe = u32be(q);
+    const qIn = new Uint8Array(54 + msg.length);
+    qIn.set(actualTreeI, 0);
+    qIn.set(qBe, 16);
+    qIn.set(LMS_D_MESG, 20);
+    qIn.set(c, 22);
+    qIn.set(msg, 54);
+    const qHash = shake256_32(qIn);
+    const qCksm = lmotsQWithChecksum(qHash);
+
+    const sig = new Uint8Array(LMS_SHAKE_M32_H5_SIGNATURE_BYTES);
+    let off = 0;
+    sig.set(qBe, off);
+    off += 4;
+    sig.set(u32be(LMOTS_SHAKE_N32_W8_TYPECODE), off);
+    off += 4;
+    sig.set(c, off);
+    off += 32;
+    for (let i = 0; i < LMOTS_P; i++) {
+      let tmp = lmotsOtsSecret(actualTreeI, actualSeed, q, i);
+      for (let j = 0; j < qCksm[i]; j++) {
+        tmp = lmotsChainStep(actualTreeI, qBe, i, j, tmp);
+      }
+      sig.set(tmp, off);
+      off += 32;
+    }
+    sig.set(u32be(LMS_SHAKE_M32_H5_TYPECODE), off);
+    off += 4;
+    let node = LMS_SHAKE_M32_H5_MAX_LEAVES + q;
+    for (let k = 0; k < LMS_TREE_HEIGHT; k++) {
+      sig.set(nodes[node ^ 1], off);
+      off += 32;
+      node >>= 1;
+    }
+    return {
+      q,
+      signatureBytes: sig,
+      signatureHex: Buffer.from(sig).toString('hex'),
+    };
   }
 
   return {
-    schema: 'noble-ship-signed-impl-cert/v1',
-    signature_algorithm: 'ed25519',
-    payload,
-    payload_blake3: payloadBlake3,
-    public_key_blake3: publicKeyBlake3,
-    signature_hex: signatureHex,
-    signature_bytes: sigBuf.length,
+    algorithm: PQ_SIGNATURE_ALGORITHM,
+    lmsParameters: PQ_LMS_PARAMETERS,
+    publicKeyBytes,
+    publicKeyHex,
+    publicKeyBlake3,
+    maxLeaves: LMS_SHAKE_M32_H5_MAX_LEAVES,
+    remainingLeaves: () => LMS_SHAKE_M32_H5_MAX_LEAVES - usedLeaves.size,
+    signMessage,
   };
 }
 
+export const generateSigningKeyPair = generateShipKeyPair;
+
 /**
- * Fail-closed Ed25519 verification of a signed `impl_cert`.
- * Rejects ANY 1-bit tamper in `impl_cert.payload`, `payload_blake3`, `signature_hex`,
- * or mismatched public key with `error_code: "E_SHIP_BAD_SIGNATURE"`.
+ * Sign a canonical `impl_cert` payload with NIST SP 800-208 `LMS_SHAKE_M32_H5`
+ * (`LMOTS_SHAKE_N32_W8`) over the domain-separated BLAKE3 payload digest.
  */
-export function verifySignedImplCert(cert, pubKeyPem) {
-  const fail = (reason) => ({
+export function signImplCert(payload, signingKeyPair, opts = {}) {
+  if (!payload || typeof payload !== 'object') {
+    throw new Error('signImplCert requires an object `payload`');
+  }
+  if (
+    !signingKeyPair ||
+    typeof signingKeyPair.signMessage !== 'function' ||
+    typeof signingKeyPair.publicKeyHex !== 'string'
+  ) {
+    throw new Error(
+      'signImplCert requires a post-quantum LMS signingKeyPair from generateShipKeyPair()',
+    );
+  }
+
+  const canonicalBytes = Buffer.from(canonicalJson(payload), 'utf8');
+  const payloadBlake3 = blake3Hex(new Uint8Array(canonicalBytes));
+  const signingMessage = buildImplCertSigningMessage(payloadBlake3);
+  const { q, signatureBytes, signatureHex } = signingKeyPair.signMessage(signingMessage, opts);
+
+  return {
+    schema: 'noble-ship-signed-impl-cert/v2',
+    signature_algorithm: PQ_SIGNATURE_ALGORITHM,
+    lms_parameters: PQ_LMS_PARAMETERS,
+    hash_algorithm: 'blake3',
+    signing_domain: SHIP_LMS_SIGNING_DOMAIN,
+    payload,
+    payload_blake3: payloadBlake3,
+    public_key_blake3: signingKeyPair.publicKeyBlake3,
+    leaf_index_q: q,
+    signature_hex: signatureHex,
+    signature_bytes: signatureBytes.length,
+  };
+}
+
+function extractLmsPublicKeyHex(pubKeyHexOrPair) {
+  if (typeof pubKeyHexOrPair === 'string') {
+    return pubKeyHexOrPair.trim();
+  }
+  if (pubKeyHexOrPair && typeof pubKeyHexOrPair.publicKeyHex === 'string') {
+    return pubKeyHexOrPair.publicKeyHex.trim();
+  }
+  return null;
+}
+
+/**
+ * Fail-closed NIST SP 800-208 `LMS_SHAKE_M32_H5` verification of a signed `impl_cert`.
+ *
+ * - Classical signature algorithms (e.g. `"ed25519"`, `"rsa"`, `"ecdsa"`) are explicitly
+ *   rejected fail-closed with `error_code: "E_SHIP_CLASSICAL_SIG_FORBIDDEN"`.
+ * - ANY 1-bit tamper in `impl_cert.payload`, `payload_blake3`, `signature_hex`,
+ *   or mismatched PQ LMS public key fails closed with `error_code: "E_SHIP_BAD_SIGNATURE"`.
+ */
+export function verifySignedImplCert(cert, pubKeyHexOrPair) {
+  const fail = (reason, errorCode = ERR_SHIP_BAD_SIGNATURE) => ({
     ok: false,
-    error_code: ERR_SHIP_BAD_SIGNATURE,
+    error_code: errorCode,
     reason,
   });
 
   if (!cert || typeof cert !== 'object') {
     return fail('missing or non-object impl_cert');
   }
-  if (!pubKeyPem || typeof pubKeyPem !== 'string') {
-    return fail('missing Ed25519 public key PEM');
+  if (isForbiddenClassicalAlgorithm(cert.signature_algorithm)) {
+    return fail(
+      `classical signature algorithm \`${cert.signature_algorithm}\` is forbidden; use post-quantum \`${PQ_SIGNATURE_ALGORITHM}\``,
+      ERR_SHIP_CLASSICAL_SIG_FORBIDDEN,
+    );
   }
-  if (cert.signature_algorithm !== 'ed25519') {
-    return fail(`unsupported signature_algorithm: ${cert.signature_algorithm}`);
+  if (cert.signature_algorithm !== PQ_SIGNATURE_ALGORITHM) {
+    return fail(
+      `unsupported signature_algorithm: ${cert.signature_algorithm} (required \`${PQ_SIGNATURE_ALGORITHM}\`)`,
+    );
   }
+
+  const pubKeyHex = extractLmsPublicKeyHex(pubKeyHexOrPair);
+  if (!pubKeyHex || !/^[0-9a-f]{112}$/i.test(pubKeyHex)) {
+    return fail(
+      `missing or malformed SP 800-208 LMS_SHAKE_M32_H5 public key hex (expected ${LMS_SHAKE_M32_H5_PUBKEY_BYTES} bytes / 112 hex chars)`,
+    );
+  }
+
+  const pubBytes = new Uint8Array(Buffer.from(pubKeyHex, 'hex'));
+  const pubLmsType = readU32Be(pubBytes, 0);
+  const pubOtsType = readU32Be(pubBytes, 4);
+  if (pubLmsType !== LMS_SHAKE_M32_H5_TYPECODE || pubOtsType !== LMOTS_SHAKE_N32_W8_TYPECODE) {
+    return fail(
+      `unsupported LMS public key typecodes (lms=0x${pubLmsType.toString(16)}, lmots=0x${pubOtsType.toString(16)})`,
+    );
+  }
+
   if (!cert.payload || typeof cert.payload !== 'object') {
     return fail('missing impl_cert.payload');
   }
-  if (typeof cert.signature_hex !== 'string' || !/^[0-9a-f]{128}$/i.test(cert.signature_hex)) {
-    return fail('malformed Ed25519 signature_hex (expected 64-byte / 128-hex)');
+  if (
+    typeof cert.signature_hex !== 'string' ||
+    !/^[0-9a-f]{2584}$/i.test(cert.signature_hex)
+  ) {
+    return fail(
+      `malformed SP 800-208 LMS_SHAKE_M32_H5 signature_hex (expected ${LMS_SHAKE_M32_H5_SIGNATURE_BYTES} bytes / 2584 hex chars)`,
+    );
+  }
+  if (
+    cert.signature_bytes !== undefined &&
+    cert.signature_bytes !== LMS_SHAKE_M32_H5_SIGNATURE_BYTES
+  ) {
+    return fail(
+      `invalid signature_bytes=${cert.signature_bytes} (expected ${LMS_SHAKE_M32_H5_SIGNATURE_BYTES})`,
+    );
   }
 
-  // Check canonical payload digest consistency
-  let canonicalBytes;
+  // Recompute canonical BLAKE3 digest and domain-separated signing message
   let computedPayloadBlake3;
+  let signingMessage;
   try {
-    canonicalBytes = Buffer.from(canonicalJson(cert.payload), 'utf8');
+    const canonicalBytes = Buffer.from(canonicalJson(cert.payload), 'utf8');
     computedPayloadBlake3 = blake3Hex(new Uint8Array(canonicalBytes));
+    signingMessage = buildImplCertSigningMessage(computedPayloadBlake3);
   } catch (err) {
     return fail(`canonicalization failed: ${err.message}`);
   }
-  if (cert.payload_blake3 && cert.payload_blake3 !== computedPayloadBlake3) {
-    return fail('payload_blake3 mismatch against canonical payload');
+  if (
+    typeof cert.payload_blake3 !== 'string' ||
+    cert.payload_blake3 !== computedPayloadBlake3
+  ) {
+    return fail('payload_blake3 missing or mismatch against canonical BLAKE3 payload digest');
   }
 
-  // Check public key binding if present
-  const providedPubBlake3 = blake3Hex(TEXT_ENCODER.encode(pubKeyPem));
-  if (cert.public_key_blake3 && cert.public_key_blake3 !== providedPubBlake3) {
-    return fail('public_key_blake3 mismatch against provided Ed25519 public key');
+  // Verify BLAKE3 binding of the 56-byte SP 800-208 LMS public key
+  const providedPubBlake3 = blake3Hex(pubBytes);
+  if (
+    typeof cert.public_key_blake3 !== 'string' ||
+    cert.public_key_blake3 !== providedPubBlake3
+  ) {
+    return fail('public_key_blake3 missing or mismatch against provided PQ LMS public key');
   }
 
-  // Real cryptographic Ed25519 signature verification via OpenSSL/BoringSSL in node:crypto
-  try {
-    const sigBuf = Buffer.from(cert.signature_hex, 'hex');
-    if (sigBuf.length !== 64) {
-      return fail(`invalid Ed25519 signature length: ${sigBuf.length}`);
+  // Real NIST SP 800-208 LMS_SHAKE_M32_H5 + LMOTS_SHAKE_N32_W8 verification
+  const sigBytes = new Uint8Array(Buffer.from(cert.signature_hex, 'hex'));
+  if (sigBytes.length !== LMS_SHAKE_M32_H5_SIGNATURE_BYTES) {
+    return fail(`invalid LMS signature length: ${sigBytes.length}`);
+  }
+
+  const q = readU32Be(sigBytes, 0);
+  const sigOtsType = readU32Be(sigBytes, 4);
+  const sigLmsType = readU32Be(sigBytes, 1128);
+  if (sigOtsType !== LMOTS_SHAKE_N32_W8_TYPECODE || sigLmsType !== LMS_SHAKE_M32_H5_TYPECODE) {
+    return fail(
+      `unsupported LMS signature typecodes (lmots=0x${sigOtsType.toString(16)}, lms=0x${sigLmsType.toString(16)})`,
+    );
+  }
+  if (q >= LMS_SHAKE_M32_H5_MAX_LEAVES) {
+    return fail(`LMS leaf index q=${q} out of bounds (< ${LMS_SHAKE_M32_H5_MAX_LEAVES})`);
+  }
+  if (cert.leaf_index_q !== undefined && cert.leaf_index_q !== q) {
+    return fail(`leaf_index_q=${cert.leaf_index_q} disagrees with signature q=${q}`);
+  }
+
+  const treeI = pubBytes.subarray(8, 24);
+  const expectedRoot = pubBytes.subarray(24, 56);
+  const c = sigBytes.subarray(8, 40);
+  const qBe = u32be(q);
+
+  const qIn = new Uint8Array(54 + signingMessage.length);
+  qIn.set(treeI, 0);
+  qIn.set(qBe, 16);
+  qIn.set(LMS_D_MESG, 20);
+  qIn.set(c, 22);
+  qIn.set(signingMessage, 54);
+  const qHash = shake256_32(qIn);
+  const qCksm = lmotsQWithChecksum(qHash);
+
+  const kcBuf = new Uint8Array(22 + LMOTS_P * 32);
+  kcBuf.set(treeI, 0);
+  kcBuf.set(qBe, 16);
+  kcBuf.set(LMS_D_PBLC, 20);
+  for (let i = 0; i < LMOTS_P; i++) {
+    let tmp = sigBytes.subarray(40 + i * 32, 40 + (i + 1) * 32);
+    for (let j = qCksm[i]; j < 255; j++) {
+      tmp = lmotsChainStep(treeI, qBe, i, j, tmp);
     }
-    const valid = crypto.verify(null, canonicalBytes, pubKeyPem, sigBuf);
-    if (!valid) {
-      return fail('Ed25519 cryptographic signature verification failed');
-    }
-  } catch (err) {
-    return fail(`Ed25519 verify threw: ${err.message}`);
+    kcBuf.set(tmp, 22 + i * 32);
+  }
+  const kc = shake256_32(kcBuf);
+
+  let nodeNum = LMS_SHAKE_M32_H5_MAX_LEAVES + q;
+  let cur = lmsLeafHash(treeI, q, kc);
+  for (let k = 0; k < LMS_TREE_HEIGHT; k++) {
+    const isRightChild = (nodeNum & 1) === 1;
+    nodeNum >>>= 1;
+    const sibling = sigBytes.subarray(1132 + k * 32, 1132 + (k + 1) * 32);
+    cur = isRightChild
+      ? lmsInternalHash(treeI, nodeNum, sibling, cur)
+      : lmsInternalHash(treeI, nodeNum, cur, sibling);
+  }
+
+  if (!ctRootEq(cur, expectedRoot)) {
+    return fail('SP 800-208 LMS_SHAKE_M32_H5 Merkle root mismatch');
   }
 
   return {
     ok: true,
     error_code: null,
-    algorithm: 'ed25519',
+    algorithm: PQ_SIGNATURE_ALGORITHM,
+    lms_parameters: PQ_LMS_PARAMETERS,
+    leaf_index_q: q,
     payload_blake3: computedPayloadBlake3,
     public_key_blake3: providedPubBlake3,
+    signing_message_hex: Buffer.from(signingMessage).toString('hex'),
   };
+}
+
+/**
+ * Cross-verify a signed `impl_cert` against the trusted Rust `noble-pcc verify-lms-envelope --kind raw`
+ * binary (`crates/noble-pcc/src/pqc_lms.rs`), recomputing the canonical BLAKE3 signing message
+ * directly from `cert.payload`.
+ */
+export function verifySignedImplCertWithRustPcc(
+  cert,
+  pubKeyHexOrPair,
+  { noblePccBin = resolveNobleBin('noble-pcc') } = {},
+) {
+  if (!cert || typeof cert !== 'object') {
+    return { ok: false, error_code: ERR_SHIP_BAD_SIGNATURE, reason: 'missing impl_cert' };
+  }
+  if (isForbiddenClassicalAlgorithm(cert.signature_algorithm)) {
+    return {
+      ok: false,
+      error_code: ERR_SHIP_CLASSICAL_SIG_FORBIDDEN,
+      reason: `classical signature algorithm \`${cert.signature_algorithm}\` is forbidden`,
+    };
+  }
+  if (cert.signature_algorithm !== PQ_SIGNATURE_ALGORITHM) {
+    return {
+      ok: false,
+      error_code: ERR_SHIP_BAD_SIGNATURE,
+      reason: `unsupported signature_algorithm: ${cert.signature_algorithm}`,
+    };
+  }
+  const pubKeyHex = extractLmsPublicKeyHex(pubKeyHexOrPair);
+  if (!pubKeyHex) {
+    return { ok: false, error_code: ERR_SHIP_BAD_SIGNATURE, reason: 'missing LMS public key hex' };
+  }
+  const canonicalBytes = Buffer.from(canonicalJson(cert.payload), 'utf8');
+  const computedPayloadBlake3 = blake3Hex(new Uint8Array(canonicalBytes));
+  const signingMessage = buildImplCertSigningMessage(computedPayloadBlake3);
+  const msgHex = Buffer.from(signingMessage).toString('hex');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'noble-ship-lms-rust-'));
+  try {
+    const envPath = path.join(tmpDir, 'raw-lms-envelope.json');
+    fs.writeFileSync(
+      envPath,
+      JSON.stringify({ msg_hex: msgHex, sig_hex: String(cert.signature_hex || '') }),
+    );
+    const res = runCmd(noblePccBin, [
+      'verify-lms-envelope',
+      '--kind',
+      'raw',
+      '--input',
+      envPath,
+      '--pubkey-hex',
+      pubKeyHex,
+    ]);
+    let parsed = null;
+    try {
+      parsed = JSON.parse(String(res.stdout || '').trim());
+    } catch {
+      parsed = null;
+    }
+    if (res.status !== 0 || !parsed || parsed.verified !== true) {
+      return {
+        ok: false,
+        error_code: ERR_SHIP_BAD_SIGNATURE,
+        rust_error_code: parsed?.error_code || null,
+        reason: parsed?.error || res.stderr || `noble-pcc verify-lms-envelope rc=${res.status}`,
+      };
+    }
+    return {
+      ok: true,
+      error_code: null,
+      algorithm: PQ_SIGNATURE_ALGORITHM,
+      payload_blake3: computedPayloadBlake3,
+      signing_message_blake3: blake3Hex(signingMessage),
+      rust_verdict: parsed,
+    };
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 }
 
 /* =========================================================================
@@ -421,7 +891,7 @@ function runLiveWasm32Smoke(wasmBytes, fnName) {
  * @param {string} opts.ssaFile - Path to pure Noble SSA `.nssa` source (absolute or relative to REPO_ROOT)
  * @param {string} [opts.specId] - Optional frozen `spec_id` (computed deterministically if omitted)
  * @param {string} [opts.baseCacheDir] - Path to certified base PCC cache dir (reused or created once)
- * @param {{ publicKeyPem: string, privateKeyPem: string }} [opts.signingKeyPair] - Ed25519 keypair (generated if omitted)
+ * @param {ReturnType<typeof generateShipKeyPair>} [opts.signingKeyPair] - SP 800-208 LMS_SHAKE_M32_H5 keypair (generated if omitted)
  * @param {'nos7-cluster'|'none'} [opts.clusterTarget='nos7-cluster'] - Live cluster deployment target
  * @param {boolean} [opts.testTamperControl=true] - Also run live KVM `mesh-tx deploy-tamper` negative control
  * @param {boolean} [opts.keepTempWork=false] - Keep temporary `/tmp/noble-ship-*` artifacts
@@ -589,10 +1059,10 @@ export async function nobleShip({
     assertPureAxioms(recheck.axioms, 'independent_kernel_recheck');
 
     // =========================================================================
-    // Stage 4: Real Ed25519 Signed `impl_cert`
+    // Stage 4: Post-Quantum NIST SP 800-208 `LMS_SHAKE_M32_H5` Signed `impl_cert`
     // =========================================================================
     const s4T0 = performance.now();
-    const keyPair = signingKeyPair || generateSigningKeyPair();
+    const keyPair = signingKeyPair || generateShipKeyPair();
     const implCertPayload = {
       schema: 'noble-ship-impl-cert/v1',
       spec_id: computedSpecId,
@@ -616,24 +1086,22 @@ export async function nobleShip({
         'T2_PORTABLE_BYTECODE (wasm32): host/browser WebAssembly JIT explicitly disclosed outside Lean TCB',
       ],
     };
-    const signedImplCert = signImplCert(
-      implCertPayload,
-      keyPair.privateKeyPem,
-      keyPair.publicKeyPem,
-    );
-    const sigCheck = verifySignedImplCert(signedImplCert, keyPair.publicKeyPem);
+    const signedImplCert = signImplCert(implCertPayload, keyPair);
+    const sigCheck = verifySignedImplCert(signedImplCert, keyPair.publicKeyHex);
     if (!sigCheck.ok) {
-      throw new Error(`Stage 4 Ed25519 self-verify failed (${sigCheck.error_code}): ${sigCheck.reason}`);
+      throw new Error(
+        `Stage 4 SP 800-208 LMS self-verify failed (${sigCheck.error_code}): ${sigCheck.reason}`,
+      );
     }
     const stage4Ms = Number((performance.now() - s4T0).toFixed(3));
 
     // =========================================================================
-    // Stage 5: Live Zero-Downtime Cluster Ship (Ed25519 gate -> wasm32 + KVM --nos7)
+    // Stage 5: Live Zero-Downtime Cluster Ship (PQ LMS gate -> wasm32 + KVM --nos7)
     // =========================================================================
     const s5T0 = performance.now();
 
-    // Gate: re-verify Ed25519 impl_cert before any cluster admission!
-    const admissionVerify = verifySignedImplCert(signedImplCert, keyPair.publicKeyPem);
+    // Gate: re-verify SP 800-208 LMS_SHAKE_M32_H5 impl_cert before any cluster admission!
+    const admissionVerify = verifySignedImplCert(signedImplCert, keyPair.publicKeyHex);
     if (!admissionVerify.ok) {
       const err = new Error(
         `Cluster admission rejected signed impl_cert (${admissionVerify.error_code}): ${admissionVerify.reason}`,
@@ -740,14 +1208,15 @@ export async function nobleShip({
         nanoda_stack_size_bytes: recheck.nanoda_stack_size_bytes,
         stmt_blake3: pccJson.stmt_blake3,
       },
-      stage4_ed25519_impl_cert: {
+      stage4_pq_lms_impl_cert: {
         signed_impl_cert: signedImplCert,
-        public_key_pem: keyPair.publicKeyPem,
+        public_key_hex: keyPair.publicKeyHex,
+        public_key_blake3: keyPair.publicKeyBlake3,
         verify_ok: sigCheck.ok,
         wall_ms: stage4Ms,
       },
       stage5_live_cluster_ship: {
-        admission_ed25519_verified: admissionVerify.ok,
+        admission_pq_lms_verified: admissionVerify.ok,
         wasm32_live_smoke: wasmLiveSmoke,
         cluster_target: clusterTarget,
         cluster_deploy: clusterResult,
@@ -772,11 +1241,11 @@ async function cliMain() {
   const args = process.argv.slice(2);
   if (args.length === 0 || args.includes('--help') || args.includes('-h')) {
     console.log(
-      'Usage: bun tools/noble-ship/noble-ship.mjs <coreFile.ncore> [--base-cache-dir <dir>] [--spec-id <hex64>] [--skip-cluster]',
+      'Usage: bun tools/noble-ship/noble-ship.mjs <ssaFile.nssa> [--base-cache-dir <dir>] [--spec-id <hex64>] [--skip-cluster]',
     );
     process.exit(0);
   }
-  const coreFile = args.find((a) => !a.startsWith('--'));
+  const ssaFile = args.find((a) => !a.startsWith('--'));
   const getFlag = (name) => {
     const idx = args.indexOf(name);
     return idx >= 0 && idx + 1 < args.length ? args[idx + 1] : null;
@@ -786,20 +1255,12 @@ async function cliMain() {
   const skipCluster = args.includes('--skip-cluster');
 
   const res = await nobleShip({
-    coreFile,
+    ssaFile,
     specId,
     baseCacheDir,
     clusterTarget: skipCluster ? 'none' : 'nos7-cluster',
   });
-  // Omit PEM from compact CLI stdout unless requested
-  const out = {
-    ...res,
-    stage4_ed25519_impl_cert: {
-      ...res.stage4_ed25519_impl_cert,
-      public_key_pem: undefined,
-    },
-  };
-  console.log(JSON.stringify(out, null, 2));
+  console.log(JSON.stringify(res, null, 2));
 }
 
 if (import.meta.main) {
