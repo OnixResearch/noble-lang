@@ -31,6 +31,7 @@ mod loader_view;
 pub mod npkg;
 pub use npkg::*;
 
+use loader_view::{has_dynsym_section, sole_export_text};
 use noble_pcc::loader_image::{DynamicCarrier, LoaderImage};
 use noble_pcc::pcc_elf::extract_elf_dynamic_symbol_text_loader_view_only;
 use noble_pcc::pqc_lms::{
@@ -667,22 +668,30 @@ fn inspect_so_loader_view(
         )
     })?;
 
-    let extracted = extract_elf_dynamic_symbol_text_loader_view_only(
-        so_bytes,
-        fn_name,
-        MAX_BOUNDARY_TEXT_BYTES,
-    )
-    .map_err(|e| {
-        EmbedError::new(
-            "E_EMBED_SYMBOL_EXTRACT",
-            format!("loader-view dynamic symbol extraction failed for `{fn_name}`: {e}"),
+    // A `.dynsym` section header gets noble-pcc's section-versus-loader cross-check. Without one
+    // (the release packer writes only `.text` and `.shstrtab`), `fn_name` is resolved through
+    // `PT_DYNAMIC` as the dynamic loader does, and must be the only exported function.
+    let (extracted_vaddr, extracted_bytes) = if has_dynsym_section(so_bytes)? {
+        let extracted = extract_elf_dynamic_symbol_text_loader_view_only(
+            so_bytes,
+            fn_name,
+            MAX_BOUNDARY_TEXT_BYTES,
         )
-    })?;
+        .map_err(|e| {
+            EmbedError::new(
+                "E_EMBED_SYMBOL_EXTRACT",
+                format!("loader-view dynamic symbol extraction failed for `{fn_name}`: {e}"),
+            )
+        })?;
+        (extracted.vaddr, extracted.bytes)
+    } else {
+        sole_export_text(so_bytes, fn_name, MAX_BOUNDARY_TEXT_BYTES)?
+    };
 
     // Enforce `unverified_text_bytes == 0` across ALL `PF_X` `PT_LOAD` segments:
     // - Exactly one `PF_X` `PT_LOAD` segment,
     // - File-backed only (`p_memsz == p_filesz`),
-    // - Starts at exact certified symbol vaddr (`p_vaddr == extracted.vaddr`),
+    // - Starts at exact certified symbol vaddr (`p_vaddr == extracted_vaddr`),
     // - Exact certified symbol body followed ONLY by bounded (`<= 63` B) `0xCC`/`0x90` padding.
     let exec_segs: Vec<_> = loader_img
         .pt_loads()
@@ -708,12 +717,12 @@ fn inspect_so_loader_view(
             ),
         ));
     }
-    if exec_seg.p_vaddr != extracted.vaddr {
+    if exec_seg.p_vaddr != extracted_vaddr {
         return Err(EmbedError::new(
             "E_EMBED_UNVERIFIED_EXEC_BYTES",
             format!(
                 "PF_X PT_LOAD vaddr 0x{:x} != certified symbol vaddr 0x{:x} (unverified prefix bytes)",
-                exec_seg.p_vaddr, extracted.vaddr
+                exec_seg.p_vaddr, extracted_vaddr
             ),
         ));
     }
@@ -723,13 +732,13 @@ fn inspect_so_loader_view(
     let exec_off = usize::try_from(exec_seg.p_offset).map_err(|_| {
         EmbedError::new("E_EMBED_UNVERIFIED_EXEC_BYTES", "PF_X p_offset overflows usize")
     })?;
-    if exec_filesz < extracted.bytes.len() {
+    if exec_filesz < extracted_bytes.len() {
         return Err(EmbedError::new(
             "E_EMBED_UNVERIFIED_EXEC_BYTES",
             "PF_X PT_LOAD smaller than extracted symbol length",
         ));
     }
-    let trailing_len = exec_filesz.saturating_sub(extracted.bytes.len());
+    let trailing_len = exec_filesz.saturating_sub(extracted_bytes.len());
     if trailing_len > MAX_BOUNDARY_EXEC_PADDING_BYTES {
         return Err(EmbedError::new(
             "E_EMBED_UNVERIFIED_EXEC_BYTES",
@@ -748,13 +757,13 @@ fn inspect_so_loader_view(
             )
         })?;
     let exec_slice = &so_bytes[exec_off..exec_end];
-    if &exec_slice[..extracted.bytes.len()] != extracted.bytes.as_slice() {
+    if &exec_slice[..extracted_bytes.len()] != extracted_bytes.as_slice() {
         return Err(EmbedError::new(
             "E_EMBED_UNVERIFIED_EXEC_BYTES",
             "PF_X PT_LOAD body disagrees with loader-view extracted symbol bytes",
         ));
     }
-    if !exec_slice[extracted.bytes.len()..]
+    if !exec_slice[extracted_bytes.len()..]
         .iter()
         .all(|&b| b == 0xCC || b == 0x90)
     {
@@ -862,8 +871,8 @@ fn inspect_so_loader_view(
             dt_textrel_present,
             dt_reloc_present,
         },
-        extracted.vaddr,
-        extracted.bytes,
+        extracted_vaddr,
+        extracted_bytes,
     ))
 }
 
@@ -1771,6 +1780,8 @@ mod tests {
         payload: WireManifestPayload,
     }
 
+    const FIXTURE_FN_NAME: &str = "mcp_json_egress_gatekeeper";
+
     fn make_admitted_fixture_with_opts(
         code: &[u8],
         trailing_exec_bytes: &[u8],
@@ -1778,9 +1789,27 @@ mod tests {
         contract_id: &str,
         abi_id: &str,
     ) -> AdmittedFixture {
-        let fn_name = "mcp_json_egress_gatekeeper";
         let so_bytes =
-            build_minimal_et_dyn_so_with_trailing(fn_name, code, trailing_exec_bytes);
+            build_minimal_et_dyn_so_with_trailing(FIXTURE_FN_NAME, code, trailing_exec_bytes);
+        make_admitted_fixture_for_so(so_bytes, code, signer, contract_id, abi_id)
+    }
+
+    /// The same `.so` with its section header table dropped, as the release packer's payloads
+    /// carry no `.dynsym` section header.
+    fn strip_section_headers(mut so_bytes: Vec<u8>) -> Vec<u8> {
+        so_bytes[40..48].copy_from_slice(&0u64.to_le_bytes());
+        so_bytes[58..64].copy_from_slice(&[0u8; 6]);
+        so_bytes
+    }
+
+    fn make_admitted_fixture_for_so(
+        so_bytes: Vec<u8>,
+        code: &[u8],
+        signer: &TestLmsSigner,
+        contract_id: &str,
+        abi_id: &str,
+    ) -> AdmittedFixture {
+        let fn_name = FIXTURE_FN_NAME;
         let so_b3_arr = *blake3::hash(&so_bytes).as_bytes();
         let so_blake3 = blake3::Hash::from_bytes(so_b3_arr).to_hex().to_string();
         let sym_b3_arr = *blake3::hash(code).as_bytes();
@@ -1971,6 +2000,51 @@ mod tests {
             artifact_blake3: "3333333333333333333333333333333333333333333333333333333333333333",
             lms_pubkey_hex: "0000000f0000000c333333333333333333333333333333330000000000000000000000000000000000000000000000000000000000000000",
         }
+    }
+
+    #[test]
+    fn boundary_so_without_a_dynsym_section_is_resolved_through_pt_dynamic() {
+        let signer = TestLmsSigner::from_seed(
+            [0x44u8; 16],
+            *blake3::hash(b"noble-embed-sectionless-seed").as_bytes(),
+        );
+        let contract_id = "3333333333333333333333333333333333333333333333333333333333333333";
+        let abi_id = "4444444444444444444444444444444444444444444444444444444444444444";
+        let code = [0x48u8, 0x31, 0xc0, 0xc3]; // xor rax, rax; ret
+        let so_bytes = strip_section_headers(build_minimal_et_dyn_so_with_trailing(
+            FIXTURE_FN_NAME,
+            &code,
+            &[0xCCu8; 12],
+        ));
+        let fix = make_admitted_fixture_for_so(so_bytes, &code, &signer, contract_id, abi_id);
+        let pin = ContractPin {
+            contract_id: &fix.contract_id,
+            abi_id: Some(&fix.abi_id),
+            artifact_blake3: Some(&fix.so_blake3),
+            lms_pubkey_hex: &fix.pubkey_hex,
+        };
+        let bound = load_admitted_boundary_package_pinned(&fix.manifest_json, &fix.so_bytes, &pin)
+            .expect("section-less boundary .so must load through PT_DYNAMIC");
+        assert_eq!(bound.artifact_blake3(), fix.so_blake3);
+
+        // The signed .so must export the certified function under its own name.
+        let mut renamed = strip_section_headers(build_minimal_et_dyn_so_with_trailing(
+            FIXTURE_FN_NAME,
+            &code,
+            &[0xCCu8; 12],
+        ));
+        renamed[0x401] = b'x'; // `mcp_...` -> `xcp_...` in DT_STRTAB
+        let fix = make_admitted_fixture_for_so(renamed, &code, &signer, contract_id, abi_id);
+        let pin = ContractPin {
+            contract_id: &fix.contract_id,
+            abi_id: Some(&fix.abi_id),
+            artifact_blake3: Some(&fix.so_blake3),
+            lms_pubkey_hex: &fix.pubkey_hex,
+        };
+        let err = load_admitted_boundary_package_pinned(&fix.manifest_json, &fix.so_bytes, &pin)
+            .expect_err("a .so that does not export the certified name must fail closed");
+        assert_eq!(err.code, "E_EMBED_SYMBOL_EXTRACT", "{}", err.message);
+        assert!(err.message.contains("not `mcp_json_egress_gatekeeper`"), "{}", err.message);
     }
 
     #[test]

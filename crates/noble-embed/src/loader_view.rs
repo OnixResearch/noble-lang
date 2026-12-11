@@ -342,23 +342,119 @@ impl SysvHash<'_> {
     }
 }
 
+/// The executable `PT_LOAD`'s address range and file bytes.
+struct ExecSegment<'a> {
+    start: u64,
+    end: u64,
+    bytes: &'a [u8],
+}
+
+fn exec_segment<'a>(elf: &'a [u8], loads: &[LoadSegment]) -> Result<ExecSegment<'a>, EmbedError> {
+    let mut exec_segments = loads.iter().filter(|seg| seg.executable);
+    let (Some(exec), None) = (exec_segments.next(), exec_segments.next()) else {
+        return Err(err("E_EMBED_NPKG_UNVERIFIED_EXEC_BYTES", "expected exactly 1 PF_X PT_LOAD segment"));
+    };
+    let end = exec
+        .vaddr
+        .checked_add(exec.filesz)
+        .ok_or_else(|| err("E_EMBED_ELF_PHDR", "PF_X PT_LOAD end overflows"))?;
+    let start = to_usize(exec.file_off, "PF_X offset")?;
+    let bytes = start
+        .checked_add(to_usize(exec.filesz, "PF_X size")?)
+        .and_then(|stop| elf.get(start..stop))
+        .ok_or_else(|| err("E_EMBED_ELF_PHDR", "PF_X PT_LOAD is outside the file"))?;
+    Ok(ExecSegment {
+        start: exec.vaddr,
+        end,
+        bytes,
+    })
+}
+
 /// Require the functions the ELF exports through `PT_DYNAMIC` to be exactly `expected`.
 pub(crate) fn verify_dynamic_exports(
     elf: &[u8],
     expected: &[ExpectedExport<'_>],
     max_symbol_bytes: usize,
 ) -> Result<(), EmbedError> {
+    let mut exports = read_dynamic_exports(elf, max_symbol_bytes)?;
+    for want in expected {
+        match exports.remove(want.name) {
+            Some((vaddr, size)) if vaddr == want.vaddr && size == want.size => {}
+            Some((vaddr, size)) => {
+                return Err(err(
+                    "E_EMBED_NPKG_SYMBOL_FORGED",
+                    format!(
+                        "symbol `{}` is at 0x{:x} (+{}) per the .npkg but 0x{vaddr:x} (+{size}) per the ELF's dynamic symbol table",
+                        want.name, want.vaddr, want.size
+                    ),
+                ));
+            }
+            None => {
+                return Err(err(
+                    "E_EMBED_NPKG_SYMBOL_FORGED",
+                    format!("symbol `{}` is not exported by the ELF's dynamic symbol table", want.name),
+                ));
+            }
+        }
+    }
+    if let Some(extra) = exports.keys().next() {
+        return Err(err(
+            "E_EMBED_NPKG_SYMBOL_FORGED",
+            format!("the ELF exports `{extra}`, which the .npkg symbol table does not list"),
+        ));
+    }
+    Ok(())
+}
+
+/// For a single-function boundary `.so`: `fn_name` must be the ELF's only exported function.
+/// Returns its address and its bytes in the executable segment.
+pub(crate) fn sole_export_text(
+    elf: &[u8],
+    fn_name: &str,
+    max_symbol_bytes: usize,
+) -> Result<(u64, Vec<u8>), EmbedError> {
+    let exports = read_dynamic_exports(elf, max_symbol_bytes)?;
+    let mut names = exports.keys();
+    let (Some(only), None) = (names.next(), names.next()) else {
+        return Err(err(
+            "E_EMBED_SYMBOL_EXTRACT",
+            format!("boundary .so must export exactly one function, found {}", exports.len()),
+        ));
+    };
+    if only != fn_name {
+        return Err(err(
+            "E_EMBED_SYMBOL_EXTRACT",
+            format!("boundary .so exports `{only}`, not `{fn_name}`"),
+        ));
+    }
+    let &(vaddr, size) = exports
+        .get(fn_name)
+        .ok_or_else(|| err("E_EMBED_SYMBOL_EXTRACT", format!("`{fn_name}` is not exported")))?;
+    let (loads, _) = read_program_headers(elf)?;
+    let exec = exec_segment(elf, &loads)?;
+    let start = to_usize(vaddr.saturating_sub(exec.start), "symbol offset")?;
+    let bytes = start
+        .checked_add(to_usize(size, "symbol size")?)
+        .and_then(|stop| exec.bytes.get(start..stop))
+        .ok_or_else(|| {
+            err("E_EMBED_SYMBOL_EXTRACT", format!("`{fn_name}` is outside the executable segment"))
+        })?;
+    Ok((vaddr, bytes.to_vec()))
+}
+
+/// The functions the ELF exports through `PT_DYNAMIC`, as `name -> (address, size)`, after
+/// checking the loader tables and every dynamic symbol.
+fn read_dynamic_exports(
+    elf: &[u8],
+    max_symbol_bytes: usize,
+) -> Result<BTreeMap<String, (u64, u64)>, EmbedError> {
     let max_symbol_bytes = u64::try_from(max_symbol_bytes).unwrap_or(u64::MAX);
     let (loads, dynamic) = read_program_headers(elf)?;
-    let mut exec_segments = loads.iter().filter(|seg| seg.executable);
-    let (Some(exec), None) = (exec_segments.next(), exec_segments.next()) else {
-        return Err(err("E_EMBED_NPKG_UNVERIFIED_EXEC_BYTES", "expected exactly 1 PF_X PT_LOAD segment"));
-    };
-    let exec_start = exec.vaddr;
-    let exec_end = exec
-        .vaddr
-        .checked_add(exec.filesz)
-        .ok_or_else(|| err("E_EMBED_ELF_PHDR", "PF_X PT_LOAD end overflows"))?;
+    let ExecSegment {
+        start: exec_start,
+        end: exec_end,
+        bytes: _,
+    } = exec_segment(elf, &loads)?;
 
     let DynamicTables {
         hash,
@@ -405,7 +501,7 @@ pub(crate) fn verify_dynamic_exports(
     }
 
     let mut names: BTreeSet<&str> = BTreeSet::new();
-    let mut exports: BTreeMap<&str, (u64, u64)> = BTreeMap::new();
+    let mut exports: BTreeMap<String, (u64, u64)> = BTreeMap::new();
     for idx in 1..nchain {
         let base = to_usize(u64::from(idx), "symbol index")?.saturating_mul(ELF64_SYM_SIZE);
         let st_name = read_u32_le(dynsym, base)?;
@@ -457,34 +553,8 @@ pub(crate) fn verify_dynamic_exports(
                 format!("a DT_HASH lookup of `{name}` does not reach its symbol table entry"),
             ));
         }
-        exports.insert(name, (st_value, st_size));
+        exports.insert(name.to_string(), (st_value, st_size));
     }
 
-    for want in expected {
-        match exports.remove(want.name) {
-            Some((vaddr, size)) if vaddr == want.vaddr && size == want.size => {}
-            Some((vaddr, size)) => {
-                return Err(err(
-                    "E_EMBED_NPKG_SYMBOL_FORGED",
-                    format!(
-                        "symbol `{}` is at 0x{:x} (+{}) per the .npkg but 0x{vaddr:x} (+{size}) per the ELF's dynamic symbol table",
-                        want.name, want.vaddr, want.size
-                    ),
-                ));
-            }
-            None => {
-                return Err(err(
-                    "E_EMBED_NPKG_SYMBOL_FORGED",
-                    format!("symbol `{}` is not exported by the ELF's dynamic symbol table", want.name),
-                ));
-            }
-        }
-    }
-    if let Some(extra) = exports.keys().next() {
-        return Err(err(
-            "E_EMBED_NPKG_SYMBOL_FORGED",
-            format!("the ELF exports `{extra}`, which the .npkg symbol table does not list"),
-        ));
-    }
-    Ok(())
+    Ok(exports)
 }
