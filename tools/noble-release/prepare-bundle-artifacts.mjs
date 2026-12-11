@@ -346,8 +346,18 @@ const scratchDir = fs.mkdtempSync(path.join(os.tmpdir(), "noble-release-stage-")
 try {
   const libDir = path.join(stageDir, "lib");
   const pinsDir = path.join(stageDir, "pins");
+  const includeDir = path.join(stageDir, "include");
   fs.mkdirSync(libDir, { recursive: true });
   fs.mkdirSync(pinsDir, { recursive: true });
+  fs.mkdirSync(includeDir, { recursive: true });
+
+  // Ship freestanding C99 core + bare-metal port + optional POSIX adapter headers in bundle include/
+  for (const hdr of ["noble_npkg_core.h", "noble_npkg_port_baremetal.h", "noble_npkg.h"]) {
+    const src = path.join(REPO_ROOT, "tools", "noble-pack", "include", hdr);
+    const dst = path.join(includeDir, hdr);
+    fs.copyFileSync(src, dst);
+    fs.chmodSync(dst, 0o644);
+  }
 
   const gitCommit = currentGitCommit();
   const disclosure = loadWitnessSelfDisclosure(witnessBin);
