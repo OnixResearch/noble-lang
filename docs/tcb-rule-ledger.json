@@ -69,7 +69,7 @@
       "title": "Exact Tool-Pin Equality in trust_model & Registration",
       "severity": "P0_SOUNDNESS",
       "enforced_in": [
-        { "path": "crates/noble-pcc/src/pcc_elf.rs", "symbol": "PINNED_LEAN_435_BINARY_SHA256" },
+        { "path": "crates/noble-pcc/src/pcc_elf/toolchain.rs", "symbol": "PINNED_LEAN_435_BINARY_SHA256" },
         { "path": "crates/noble-pcc-legacy/src/release/check.rs", "symbol": "is_release_pinned_trust" },
         { "path": "crates/noble-pcc/src/release/custody.rs", "symbol": "PinnedToolchain" }
       ],
@@ -77,8 +77,8 @@
         { "path": "crates/noble-pcc-legacy/src/pcc_leaf_core.rs", "test_name": "leaf_release_authority_cutover_downgrades_unpinned_and_binds_approved_closure" }
       ],
       "negative_exploit_tests": [
-        { "path": "crates/noble-pcc/src/pcc_elf.rs", "test_name": "sha256_fips_vectors_and_pinned_lean_binary_fail_closed" },
-        { "path": "crates/noble-pcc/src/pcc_elf.rs", "test_name": "hw50_libleanshared_pin_and_env_scrub_fail_closed" }
+        { "path": "crates/noble-pcc/src/pcc_elf/tests.rs", "test_name": "sha256_fips_vectors_and_pinned_lean_binary_fail_closed" },
+        { "path": "crates/noble-pcc/src/pcc_elf/tests.rs", "test_name": "hw50_libleanshared_pin_and_env_scrub_fail_closed" }
       ]
     },
     {
@@ -119,15 +119,15 @@
       "title": "Static-PVH Physical Non-Overlap Across ALL PT_LOADs",
       "severity": "P0_SOUNDNESS",
       "enforced_in": [
-        { "path": "crates/noble-pcc-core/src/elf64_loader.rs", "symbol": "validate_pvh_physical_placement" },
+        { "path": "crates/noble-pcc-elf-core/src/elf64_loader.rs", "symbol": "validate_pvh_physical_placement" },
         { "path": "crates/noble-pcc-core/src/pvh_pt_audit.rs", "symbol": "audit_static_pvh_boot_image" }
       ],
       "positive_tests": [
-        { "path": "crates/noble-pcc-core/src/lib.rs", "test_name": "elf64_pt_load_geometry_pvh_containment_and_hashes" }
+        { "path": "crates/noble-pcc-elf-core/src/lib.rs", "test_name": "elf64_pt_load_geometry_pvh_containment_and_hashes" }
       ],
       "negative_exploit_tests": [
         { "path": "crates/noble-pcc-core/src/pvh_pt_audit.rs", "test_name": "negative_writable_aliases_4k_and_2m_and_wx_leaf_rejected" },
-        { "path": "crates/noble-pcc/src/pcc_elf.rs", "test_name": "r21_p1_3_rejects_page_rounded_pt_load_overlap_and_page_incongruence" }
+        { "path": "crates/noble-pcc/src/pcc_elf/tests.rs", "test_name": "r21_p1_3_rejects_page_rounded_pt_load_overlap_and_page_incongruence" }
       ]
     },
     {
@@ -135,15 +135,15 @@
       "title": "PT_DYNAMIC Mapped-Byte Equality & Closed Dynamic Tag Allowlist",
       "severity": "P0_SOUNDNESS",
       "enforced_in": [
-        { "path": "crates/noble-pcc/src/pcc_elf.rs", "symbol": "parse_elf64_full" },
-        { "path": "crates/noble-pcc/src/pcc_elf.rs", "symbol": "extract_elf_dynamic_symbol_text_loader_view_only" }
+        { "path": "crates/noble-pcc/src/pcc_elf/elf_view.rs", "symbol": "parse_elf64_full" },
+        { "path": "crates/noble-pcc/src/pcc_elf/elf_view.rs", "symbol": "extract_elf_dynamic_symbol_text_loader_view_only" }
       ],
       "positive_tests": [
-        { "path": "crates/noble-pcc/src/pcc_elf.rs", "test_name": "r32_p2_a_reconciles_pt_dynamic_flags_with_containing_pt_load" }
+        { "path": "crates/noble-pcc/src/pcc_elf/tests.rs", "test_name": "r32_p2_a_reconciles_pt_dynamic_flags_with_containing_pt_load" }
       ],
       "negative_exploit_tests": [
-        { "path": "crates/noble-pcc/src/pcc_elf.rs", "test_name": "pt_dynamic_loader_view_mismatch_fails_closed" },
-        { "path": "crates/noble-pcc/src/pcc_elf.rs", "test_name": "r30_p1_a_strict_closed_dynamic_tag_allowlist_and_duplicate_rejection" }
+        { "path": "crates/noble-pcc/src/pcc_elf/tests.rs", "test_name": "pt_dynamic_loader_view_mismatch_fails_closed" },
+        { "path": "crates/noble-pcc/src/pcc_elf/tests.rs", "test_name": "r30_p1_a_strict_closed_dynamic_tag_allowlist_and_duplicate_rejection" }
       ]
     },
     {
@@ -151,12 +151,12 @@
       "title": "Authoritative Loader-View Coverage & Recomputed Gate Invariants",
       "severity": "P0_SOUNDNESS",
       "enforced_in": [
-        { "path": "crates/noble-pcc-core/src/interval_math.rs", "symbol": "compute_unverified_exec_bytes" },
-        { "path": "crates/noble-pcc-core/src/interval_math.rs", "symbol": "check_monotonic_unverified_gate" },
+        { "path": "crates/noble-pcc-elf-core/src/interval_math.rs", "symbol": "compute_unverified_exec_bytes" },
+        { "path": "crates/noble-pcc-elf-core/src/interval_math.rs", "symbol": "check_monotonic_unverified_gate" },
         { "path": "crates/noble-pcc/src/pcc_report.rs", "symbol": "run_verify_static_pvh_entry" }
       ],
       "positive_tests": [
-        { "path": "crates/noble-pcc-core/src/lib.rs", "test_name": "interval_math_merge_canonical_containment_and_monotonic_gate" },
+        { "path": "crates/noble-pcc-elf-core/src/lib.rs", "test_name": "interval_math_merge_canonical_containment_and_monotonic_gate" },
         { "path": "crates/noble-pcc-legacy/src/bridge_audit.rs", "test_name": "positive_clean_bridge_calling_only_os_step_passes_and_computes_exact_unverified_rx" }
       ],
       "negative_exploit_tests": [
@@ -479,13 +479,13 @@
       "title": "Verus & Vermilion Zero-Z3 #![no_std] TCB Core (elf64_loader, interval_math, extent_math, pvh_pt_audit)",
       "severity": "P0_SOUNDNESS",
       "enforced_in": [
-        { "path": "crates/noble-pcc-core/src/elf64_loader.rs", "symbol": "parse_elf64_header" },
-        { "path": "crates/noble-pcc-core/src/interval_math.rs", "symbol": "validate_canonical_intervals" },
-        { "path": "crates/noble-pcc-core/src/extent_math.rs", "symbol": "check_three_region_call_geometry" },
+        { "path": "crates/noble-pcc-elf-core/src/elf64_loader.rs", "symbol": "parse_elf64_header" },
+        { "path": "crates/noble-pcc-elf-core/src/interval_math.rs", "symbol": "validate_canonical_intervals" },
+        { "path": "crates/noble-pcc-elf-core/src/extent_math.rs", "symbol": "check_three_region_call_geometry" },
         { "path": "crates/noble-pcc-core/src/pvh_pt_audit.rs", "symbol": "audit_r5_boot_image" }
       ],
       "positive_tests": [
-        { "path": "crates/noble-pcc-core/src/lib.rs", "test_name": "extent_math_loop_extents_stack_arena_and_three_region_geometry" },
+        { "path": "crates/noble-pcc-elf-core/src/lib.rs", "test_name": "extent_math_loop_extents_stack_arena_and_three_region_geometry" },
         { "path": "crates/noble-pcc-core/src/pvh_pt_audit.rs", "test_name": "positive_r5_fixture_passes_with_exact_facts" }
       ],
       "negative_exploit_tests": [
@@ -592,8 +592,18 @@
       "tier": "pcc_core_bedrock"
     },
     {
-      "path": "crates/noble-pcc/src/pcc_elf.rs",
-      "max_prod_loc": 2552,
+      "path": "crates/noble-pcc/src/pcc_elf/mod.rs",
+      "max_prod_loc": 62,
+      "tier": "pcc_core_bedrock"
+    },
+    {
+      "path": "crates/noble-pcc/src/pcc_elf/elf_view.rs",
+      "max_prod_loc": 1927,
+      "tier": "pcc_core_bedrock"
+    },
+    {
+      "path": "crates/noble-pcc/src/pcc_elf/toolchain.rs",
+      "max_prod_loc": 504,
       "tier": "pcc_core_bedrock"
     },
     {
@@ -602,23 +612,28 @@
       "tier": "pcc_core_bedrock"
     },
     {
-      "path": "crates/noble-pcc-core/src/lib.rs",
-      "max_prod_loc": 1233,
-      "tier": "verus_core_bedrock"
+      "path": "crates/noble-pcc-elf-core/src/lib.rs",
+      "max_prod_loc": 8,
+      "tier": "verus_elf_core_bedrock"
     },
     {
-      "path": "crates/noble-pcc-core/src/elf64_loader.rs",
+      "path": "crates/noble-pcc-elf-core/src/elf64_loader.rs",
       "max_prod_loc": 996,
-      "tier": "verus_core_bedrock"
+      "tier": "verus_elf_core_bedrock"
     },
     {
-      "path": "crates/noble-pcc-core/src/extent_math.rs",
-      "max_prod_loc": 817,
-      "tier": "verus_core_bedrock"
+      "path": "crates/noble-pcc-elf-core/src/extent_math.rs",
+      "max_prod_loc": 811,
+      "tier": "verus_elf_core_bedrock"
     },
     {
-      "path": "crates/noble-pcc-core/src/interval_math.rs",
+      "path": "crates/noble-pcc-elf-core/src/interval_math.rs",
       "max_prod_loc": 922,
+      "tier": "verus_elf_core_bedrock"
+    },
+    {
+      "path": "crates/noble-pcc-core/src/lib.rs",
+      "max_prod_loc": 22,
       "tier": "verus_core_bedrock"
     },
     {

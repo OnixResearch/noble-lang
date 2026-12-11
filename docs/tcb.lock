@@ -11,6 +11,20 @@
   ],
   "workspace_tcb_crates": [
     {
+      "name": "noble-pcc-elf-core",
+      "version": "0.1.0",
+      "manifest_path": "crates/noble-pcc-elf-core/Cargo.toml",
+      "root_files": [
+        "crates/noble-pcc-elf-core/src/lib.rs"
+      ],
+      "no_std": true,
+      "forbid_unsafe_code": true,
+      "verus_verified": true,
+      "vermilion_zero_z3_verified": true,
+      "direct_workspace_deps": [],
+      "direct_external_deps": []
+    },
+    {
       "name": "noble-pcc-core",
       "version": "0.1.0",
       "manifest_path": "crates/noble-pcc-core/Cargo.toml",
@@ -20,7 +34,10 @@
       "no_std": true,
       "forbid_unsafe_code": true,
       "verus_verified": true,
-      "direct_workspace_deps": [],
+      "optional_pvh_os_extension": true,
+      "direct_workspace_deps": [
+        "noble-pcc-elf-core"
+      ],
       "direct_external_deps": []
     },
     {
@@ -50,8 +67,12 @@
       "forbid_unsafe_code": true,
       "verus_verified": false,
       "direct_workspace_deps": [
+        "noble-pcc-elf-core",
         "noble-pcc-core",
         "noble-ssa-ast"
+      ],
+      "optional_workspace_deps": [
+        "noble-pcc-core"
       ],
       "direct_external_deps": [
         "blake3",
@@ -72,7 +93,7 @@
       "verus_verified": false,
       "direct_workspace_deps": [
         "noble-pcc",
-        "noble-pcc-core",
+        "noble-pcc-elf-core",
         "noble-ssa-ast"
       ],
       "direct_external_deps": [
@@ -230,7 +251,7 @@
   ],
   "pinned_toolchain": {
     "source_files": [
-      "crates/noble-pcc/src/pcc_elf.rs",
+      "crates/noble-pcc/src/pcc_elf/toolchain.rs",
       "crates/noble-pcc/src/release/custody.rs",
       "crates/noble-pcc/src/release/option_b_sandbox.rs",
       "crates/noble-pcc/src/pqc_lms.rs"

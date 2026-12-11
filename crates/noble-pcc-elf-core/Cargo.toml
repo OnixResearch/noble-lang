@@ -1,0 +1,13 @@
+[package]
+name = "noble-pcc-elf-core"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Verus + 100% Zero-Z3 Vermilion-verified #![no_std] zero-dependency ELF64 loader geometry, canonical interval union, and checked extent math TCB core for userland Option B and .npkg verification."
+
+[lints]
+workspace = true
+
+[lib]
+name = "noble_pcc_elf_core"
+path = "src/lib.rs"

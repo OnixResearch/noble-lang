@@ -19,7 +19,7 @@ use noble_pcc::pcc_elf::{resolve_default_lean_bin, resolve_portable_tool_path, T
 use noble_pcc::pcc_store_world::DEFAULT_STORE_WORLD_INDEPENDENT_KERNEL_TIMEOUT_MS;
 use noble_pcc::pqc_lms::{encode_hex, LmsPublicKey};
 use noble_pcc::release::{ReleasePolicy, RELEASE_PERMITTED_AXIOMS};
-use noble_pcc_core::elf64_loader::{
+use noble_pcc_elf_core::elf64_loader::{
     parse_elf64_header, read_u16_le, read_u32_le, read_u64_le, PtLoadEntry, ELF64_PHENTSIZE,
     ET_DYN, PF_R, PF_W, PF_X,
 };

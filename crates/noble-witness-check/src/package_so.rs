@@ -13,7 +13,7 @@ use noble_pcc::release::{
     ReleasePolicy, UntrustedReceipt, RELEASE_NANODA_STACK_BYTES, RELEASE_RECEIPT_SCHEMA,
     RELEASE_TRUST_MODEL,
 };
-use noble_pcc_core::elf64_loader::{
+use noble_pcc_elf_core::elf64_loader::{
     parse_elf64_header, read_u16_le, read_u32_le, read_u64_le, PtLoadEntry, ELF64_PHENTSIZE,
     ET_DYN, PF_R, PF_W, PF_X,
 };

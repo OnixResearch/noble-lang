@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! Standalone Out-of-Tree Proof-Carrying Code Witness Checker (`noble-witness-check`).
 //!
-//! Strict TCB dependency isolation: depends ONLY on `noble-pcc`, `noble-pcc-core`,
+//! Strict TCB dependency isolation: depends ONLY on `noble-pcc`, `noble-pcc-elf-core`,
 //! `noble-ssa`, `blake3`, `serde`, and `serde_json` — ZERO dependency on `noble-lower`,
 //! `noble-research`, `noble-pcc-legacy`, or `noble-embed`.
 
@@ -502,7 +502,7 @@ pub fn self_disclosure() -> SelfDisclosure {
         crate_version: env!("CARGO_PKG_VERSION"),
         forbid_unsafe_code: true,
         zero_compiler_deps: true,
-        allowed_dependencies: ["noble-pcc", "noble-pcc-core", "noble-ssa", "blake3", "serde", "serde_json"],
+        allowed_dependencies: ["noble-pcc", "noble-pcc-elf-core", "noble-ssa-ast", "blake3", "serde", "serde_json"],
         forbidden_dependencies: ["noble-lower", "noble-research", "noble-pcc-legacy", "noble-embed"],
         pinned_trust_model: RELEASE_TRUST_MODEL,
         pinned_receipt_schema: RELEASE_RECEIPT_SCHEMA,
@@ -542,7 +542,7 @@ mod tcb_boundary_tests {
         }
         let deps = manifest.split("[dependencies]").nth(1).expect("missing [dependencies]");
         let deps = deps.split('[').next().unwrap_or(deps);
-        let allowed = ["noble-pcc", "noble-pcc-core", "noble-ssa-ast", "blake3", "serde", "serde_json"];
+        let allowed = ["noble-pcc", "noble-pcc-elf-core", "noble-ssa-ast", "blake3", "serde", "serde_json"];
         for line in deps.lines() {
             let trimmed = line.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -550,6 +550,7 @@ mod tcb_boundary_tests {
             }
             let name = trimmed.split(['=', '.']).next().unwrap_or("").trim();
             assert_ne!(name, "noble-ssa", "TCB VIOLATION: noble-witness-check must depend on noble-ssa-ast, never noble-ssa");
+            assert_ne!(name, "noble-pcc-core", "TCB VIOLATION: noble-witness-check must depend on minimal noble-pcc-elf-core, never full OS noble-pcc-core");
             assert!(allowed.contains(&name), "TCB VIOLATION: unexpected dependency `{name}`");
         }
     }

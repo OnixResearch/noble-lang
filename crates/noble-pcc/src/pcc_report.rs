@@ -243,7 +243,7 @@ pub fn run_check_claim_registry(args: &CheckClaimRegistryArgs) -> Result<Release
 mod tests {
     use super::*;
     use crate::pcc_elf::{ELF64_EHDR_SIZE, ELFCLASS64, ELFDATA2LSB, ELF_MAGIC};
-    use noble_pcc_core::elf64_loader::{PF_W, PF_X};
+    use noble_pcc_elf_core::elf64_loader::{PF_W, PF_X};
 
     const EV_CURRENT: u8 = 1;
     const ET_EXEC: u16 = 2;
@@ -291,7 +291,7 @@ mod tests {
         use crate::loader_image::{
             E_LOADER_NON_FILE_BACKED_RX, E_LOADER_PT_LOAD_GEOMETRY,
         };
-        use noble_pcc_core::elf64_loader::PF_R;
+        use noble_pcc_elf_core::elf64_loader::PF_R;
 
         let dir = std::env::temp_dir().join(format!(
             "noble-p3-static-pvh-entry-{}",

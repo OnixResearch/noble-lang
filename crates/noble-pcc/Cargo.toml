@@ -16,8 +16,13 @@ path = "src/lib.rs"
 name = "noble-pcc"
 path = "src/main.rs"
 
+[features]
+default = ["pvh-audit"]
+pvh-audit = ["dep:noble-pcc-core"]
+
 [dependencies]
-noble-pcc-core = { path = "../noble-pcc-core" }
+noble-pcc-elf-core = { path = "../noble-pcc-elf-core" }
+noble-pcc-core = { path = "../noble-pcc-core", optional = true }
 noble-ssa-ast = { path = "../noble-ssa-ast" }
 blake3.workspace = true
 serde.workspace = true

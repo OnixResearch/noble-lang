@@ -32,7 +32,7 @@ use noble_pcc::release::{
     ReleasePolicy, LEGACY_DUAL_KERNEL_TRUST_MODEL, RELEASE_NANODA_STACK_BYTES,
     RELEASE_RECEIPT_SCHEMA, RELEASE_TRUST_MODEL,
 };
-use noble_pcc_core::elf64_loader::{
+use noble_pcc_elf_core::elf64_loader::{
     ELF64_EHDR_SIZE, ELF64_PHENTSIZE, ELFCLASS64, ELFDATA2LSB, ELF_MAGIC, EM_X86_64, ET_DYN,
     EV_CURRENT, PF_R, PF_W, PF_X,
 };

@@ -11,3 +11,6 @@ workspace = true
 [lib]
 name = "noble_pcc_core"
 path = "src/lib.rs"
+
+[dependencies]
+noble-pcc-elf-core = { path = "../noble-pcc-elf-core" }

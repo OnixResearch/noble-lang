@@ -716,7 +716,7 @@ if (tcbLock !== null) {
 
   // Verify pinned toolchain constants directly against Rust TCB sources.
   const tc = tcbLock.pinned_toolchain;
-  const pccElfSrc = readRepoFile("crates/noble-pcc/src/pcc_elf.rs");
+  const pccElfSrc = readRepoFile("crates/noble-pcc/src/pcc_elf/toolchain.rs");
   const custodySrc = readRepoFile("crates/noble-pcc/src/release/custody.rs");
   const optbSrc = readRepoFile("crates/noble-pcc/src/release/option_b_sandbox.rs");
   const lmsSrc = readRepoFile("crates/noble-pcc/src/pqc_lms.rs");
@@ -737,7 +737,7 @@ if (tcbLock !== null) {
     for (const cName of pccElfStrConsts) {
       const actual = extractRustConstString(pccElfSrc, cName);
       if (actual === null || actual !== tc[cName]) {
-        fail(`${LOCK_REL}: pinned_toolchain.${cName} drifted from crates/noble-pcc/src/pcc_elf.rs`);
+        fail(`${LOCK_REL}: pinned_toolchain.${cName} drifted from crates/noble-pcc/src/pcc_elf/toolchain.rs`);
       }
     }
 

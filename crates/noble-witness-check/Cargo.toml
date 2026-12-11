@@ -17,8 +17,8 @@ name = "noble-witness-check"
 path = "src/main.rs"
 
 [dependencies]
-noble-pcc = { path = "../noble-pcc" }
-noble-pcc-core = { path = "../noble-pcc-core" }
+noble-pcc = { path = "../noble-pcc", default-features = false }
+noble-pcc-elf-core = { path = "../noble-pcc-elf-core" }
 noble-ssa-ast = { path = "../noble-ssa-ast" }
 blake3.workspace = true
 serde.workspace = true

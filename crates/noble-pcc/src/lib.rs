@@ -1,10 +1,11 @@
 #![forbid(unsafe_code)]
 //! TRUSTED minimal Proof-Carrying Code consumer (`noble-pcc`).
 //!
-//! Strict one-way dependency boundary: `noble-pcc` depends ONLY on `noble-pcc-core`
-//! (Verus-verified `#![no_std]` zero-dependency TCB core), `noble-ssa-ast` (minimal zero-codegen
-//! AST/parser/Merkle/roles crate), `blake3`, `serde`, and `serde_json` — **never** on untrusted
-//! `noble-lower` or full `noble-ssa`!
+//! Strict one-way dependency boundary: `noble-pcc` depends ONLY on `noble-pcc-elf-core`
+//! (Verus + 100% Zero-Z3 Vermilion-verified `#![no_std]` zero-dependency ELF64/interval/extent
+//! core), optional `noble-pcc-core` (behind feature `pvh-audit` for static-PVH page-table audit),
+//! `noble-ssa-ast` (minimal zero-codegen AST/parser/Merkle/roles crate), `blake3`, `serde`, and
+//! `serde_json` — **never** on untrusted `noble-lower` or full `noble-ssa`!
 //!
 //! Responsibilities:
 //! - Zero-trust loader-view ELF64 extraction (`pcc_elf`, `verify_elf`)
@@ -68,8 +69,20 @@ mod tcb_boundary_tests {
                 "TCB VIOLATION: crates/noble-pcc/Cargo.toml MUST NEVER depend on {forb}!"
             );
         }
-        let allowed = ["noble-pcc-core", "noble-ssa-ast", "blake3", "serde", "serde_json"];
-        for dep_name in extract_normal_deps(&manifest) {
+        let allowed = [
+            "noble-pcc-elf-core",
+            "noble-pcc-core",
+            "noble-ssa-ast",
+            "blake3",
+            "serde",
+            "serde_json",
+        ];
+        let deps = extract_normal_deps(&manifest);
+        assert!(
+            deps.iter().any(|d| d == "noble-pcc-elf-core"),
+            "TCB VIOLATION: crates/noble-pcc/Cargo.toml MUST depend on minimal noble-pcc-elf-core!"
+        );
+        for dep_name in deps {
             assert_ne!(
                 dep_name, "noble-ssa",
                 "TCB VIOLATION: crates/noble-pcc/Cargo.toml MUST depend on noble-ssa-ast, NEVER noble-ssa!"

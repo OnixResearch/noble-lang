@@ -18,11 +18,12 @@ use std::path::Path;
 
 use serde::Serialize;
 
-use noble_pcc_core::elf64_loader::{
+use noble_pcc_elf_core::elf64_loader::{
     ELF64_PHENTSIZE, ElfCoreError, PF_R, PF_W, PF_X, PtLoadEntry, find_containing_pt_load,
     parse_elf64_header, read_u32_le, read_u64_le, validate_pt_load_geometry,
     validate_pvh_physical_placement,
 };
+#[cfg(feature = "pvh-audit")]
 use noble_pcc_core::pvh_pt_audit::{
     R5BootFacts, StaticPvhBootLayout, audit_r5_boot_image, audit_static_pvh_boot_image,
 };
@@ -71,8 +72,6 @@ pub const PINNED_STEP2_COMPOSED_AUTH_NVME_LMS_PUBKEY_HEX: &str =
     "0000000f0000000cff65e9b9f0d64bcbea4ea481ddb079bbe11315b2ace3cdd20964f989c8d3a75a5ddeedd0f1c6b3e8be6f01ff2b893cf9";
 pub const PINNED_STEP2_COMPOSED_AUTH_NVME_LMS_APPROVAL_BLAKE3: &str =
     "201c554ed04dcc54831b6148f39dd6af8bac47ca58c8de9a6549f6505f06272b";
-
-
 /// Canonical schema tag for CNSA 2.0 LMS-signed detached spec dossier approvals.
 pub const LMS_DOSSIER_APPROVAL_SCHEMA: &str = "noble-spec-dossier-lms-approval/v1";
 
@@ -764,6 +763,7 @@ impl LoaderImage<StaticPvh> {
 
     /// Execute the Verus-verified fixed-profile R5 PVH ELF & 4-level initial embedded
     /// page-table auditor directly on this exact immutable ELF byte slice.
+    #[cfg(feature = "pvh-audit")]
     pub fn audit_r5_boot(&self) -> Result<R5BootFacts, LoaderImageError> {
         audit_r5_boot_image(&self.bytes).map_err(|e| {
             LoaderImageError::new(
@@ -773,9 +773,9 @@ impl LoaderImage<StaticPvh> {
         })
     }
 
-
     /// Execute the Verus-verified parameterized static PVH ELF & 4-level initial embedded
     /// page-table auditor (`audit_static_pvh_boot_image`) directly on this immutable ELF slice.
+    #[cfg(feature = "pvh-audit")]
     pub fn audit_static_pvh_boot(
         &self,
         layout: &StaticPvhBootLayout,

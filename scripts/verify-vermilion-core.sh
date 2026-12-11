@@ -73,12 +73,22 @@ while [[ $# -gt 0 ]]; do
 done
 
 IFS=',' read -r -a TARGET_MODULES <<< "${MODULES_CSV}"
+ALL_IN_ELF_CORE=1
 for mod in "${TARGET_MODULES[@]}"; do
-    if [[ ! -f "${REPO_ROOT}/crates/noble-pcc-core/src/${mod}.rs" ]]; then
-        echo "ERROR: missing target source file: crates/noble-pcc-core/src/${mod}.rs" >&2
+    if [[ -f "${REPO_ROOT}/crates/noble-pcc-elf-core/src/${mod}.rs" ]]; then
+        continue
+    elif [[ -f "${REPO_ROOT}/crates/noble-pcc-core/src/${mod}.rs" ]]; then
+        ALL_IN_ELF_CORE=0
+    else
+        echo "ERROR: missing target source file in crates/noble-pcc-elf-core/src/ or crates/noble-pcc-core/src/: ${mod}.rs" >&2
         exit 1
     fi
 done
+if [[ "${ALL_IN_ELF_CORE}" -eq 1 ]]; then
+    TARGET_CRATE_ROOT="${REPO_ROOT}/crates/noble-pcc-elf-core/src/lib.rs"
+else
+    TARGET_CRATE_ROOT="${REPO_ROOT}/crates/noble-pcc-core/src/lib.rs"
+fi
 
 # Discover a built Vermilion installed home strictly read-only.
 # Prefer explicit --vermilion-root / $VERMILION_ROOT / $VERMILION_HOME, then relative
@@ -215,7 +225,7 @@ if [[ "${TOOLCHAIN_READY}" -eq 1 ]]; then
     VIR_PATH="${TMP_WORK}/noble-pcc-core.vir.bin"
     set +e
     VERUS_VIR_EXPORT="${VIR_PATH}" "${VERMILION_INSTALLED_HOME}/bin/rust_verify" \
-        "${REPO_ROOT}/crates/noble-pcc-core/src/lib.rs" \
+        "${TARGET_CRATE_ROOT}" \
         --crate-type=lib --no-verify --cfg verus_keep_ghost \
         >"${FRONTEND_LOG}" 2>&1
     FRONTEND_EXIT=$?
@@ -409,7 +419,9 @@ tot_fns_with_obls = 0
 all_audits_passed = True
 
 for mod in target_modules:
-    rel = f"crates/noble-pcc-core/src/{mod}.rs"
+    elf_rel = f"crates/noble-pcc-elf-core/src/{mod}.rs"
+    core_rel = f"crates/noble-pcc-core/src/{mod}.rs"
+    rel = elf_rel if os.path.isfile(os.path.join(repo_root, elf_rel)) else core_rel
     src = open(os.path.join(repo_root, rel), encoding="utf-8").read()
     spec_fns = re.findall(r'\b(?:pub\s+)?(?:open\s+|closed\s+)?spec\s+fn\s+([A-Za-z0-9_]+)', src)
     proof_fns = re.findall(r'\b(?:pub\s+)?proof\s+fn\s+([A-Za-z0-9_]+)', src)
