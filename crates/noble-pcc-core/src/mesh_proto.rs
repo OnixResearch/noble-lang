@@ -205,25 +205,154 @@ pub proof fn lemma_mesh_op_roundtrip(op: MeshOp, b: u8)
         spec_mesh_op_from_u8(spec_mesh_op_to_u8(op)) == Some(op),
         spec_mesh_op_from_u8(b) is Some ==> spec_mesh_op_to_u8(spec_mesh_op_from_u8(b)->Some_0) == b,
 {
+    match op {
+        MeshOp::Ping => {
+            assert(spec_mesh_op_to_u8(op) == 1u8);
+            assert(spec_mesh_op_from_u8(spec_mesh_op_to_u8(op)) == Some(op));
+        },
+        MeshOp::KvGet => {
+            assert(spec_mesh_op_to_u8(op) == 2u8);
+            assert(spec_mesh_op_from_u8(spec_mesh_op_to_u8(op)) == Some(op));
+        },
+        MeshOp::KvSet => {
+            assert(spec_mesh_op_to_u8(op) == 3u8);
+            assert(spec_mesh_op_from_u8(spec_mesh_op_to_u8(op)) == Some(op));
+        },
+        MeshOp::FsRead => {
+            assert(spec_mesh_op_to_u8(op) == 4u8);
+            assert(spec_mesh_op_from_u8(spec_mesh_op_to_u8(op)) == Some(op));
+        },
+        MeshOp::FsWrite => {
+            assert(spec_mesh_op_to_u8(op) == 5u8);
+            assert(spec_mesh_op_from_u8(spec_mesh_op_to_u8(op)) == Some(op));
+        },
+        MeshOp::SipLoad => {
+            assert(spec_mesh_op_to_u8(op) == 6u8);
+            assert(spec_mesh_op_from_u8(spec_mesh_op_to_u8(op)) == Some(op));
+        },
+        MeshOp::SipMigrate => {
+            assert(spec_mesh_op_to_u8(op) == 7u8);
+            assert(spec_mesh_op_from_u8(spec_mesh_op_to_u8(op)) == Some(op));
+        },
+        MeshOp::CapDelegate => {
+            assert(spec_mesh_op_to_u8(op) == 8u8);
+            assert(spec_mesh_op_from_u8(spec_mesh_op_to_u8(op)) == Some(op));
+        },
+    }
     if b == 1u8 {
         assert(spec_mesh_op_from_u8(b) == Some(MeshOp::Ping));
+        assert(spec_mesh_op_from_u8(b)->Some_0 == MeshOp::Ping);
+        assert(spec_mesh_op_to_u8(MeshOp::Ping) == 1u8);
+        assert(spec_mesh_op_from_u8(b) is Some ==> spec_mesh_op_to_u8(spec_mesh_op_from_u8(b)->Some_0) == b);
     } else if b == 2u8 {
         assert(spec_mesh_op_from_u8(b) == Some(MeshOp::KvGet));
+        assert(spec_mesh_op_from_u8(b)->Some_0 == MeshOp::KvGet);
+        assert(spec_mesh_op_to_u8(MeshOp::KvGet) == 2u8);
+        assert(spec_mesh_op_from_u8(b) is Some ==> spec_mesh_op_to_u8(spec_mesh_op_from_u8(b)->Some_0) == b);
     } else if b == 3u8 {
         assert(spec_mesh_op_from_u8(b) == Some(MeshOp::KvSet));
+        assert(spec_mesh_op_from_u8(b)->Some_0 == MeshOp::KvSet);
+        assert(spec_mesh_op_to_u8(MeshOp::KvSet) == 3u8);
+        assert(spec_mesh_op_from_u8(b) is Some ==> spec_mesh_op_to_u8(spec_mesh_op_from_u8(b)->Some_0) == b);
     } else if b == 4u8 {
         assert(spec_mesh_op_from_u8(b) == Some(MeshOp::FsRead));
+        assert(spec_mesh_op_from_u8(b)->Some_0 == MeshOp::FsRead);
+        assert(spec_mesh_op_to_u8(MeshOp::FsRead) == 4u8);
+        assert(spec_mesh_op_from_u8(b) is Some ==> spec_mesh_op_to_u8(spec_mesh_op_from_u8(b)->Some_0) == b);
     } else if b == 5u8 {
         assert(spec_mesh_op_from_u8(b) == Some(MeshOp::FsWrite));
+        assert(spec_mesh_op_from_u8(b)->Some_0 == MeshOp::FsWrite);
+        assert(spec_mesh_op_to_u8(MeshOp::FsWrite) == 5u8);
+        assert(spec_mesh_op_from_u8(b) is Some ==> spec_mesh_op_to_u8(spec_mesh_op_from_u8(b)->Some_0) == b);
     } else if b == 6u8 {
         assert(spec_mesh_op_from_u8(b) == Some(MeshOp::SipLoad));
+        assert(spec_mesh_op_from_u8(b)->Some_0 == MeshOp::SipLoad);
+        assert(spec_mesh_op_to_u8(MeshOp::SipLoad) == 6u8);
+        assert(spec_mesh_op_from_u8(b) is Some ==> spec_mesh_op_to_u8(spec_mesh_op_from_u8(b)->Some_0) == b);
     } else if b == 7u8 {
         assert(spec_mesh_op_from_u8(b) == Some(MeshOp::SipMigrate));
+        assert(spec_mesh_op_from_u8(b)->Some_0 == MeshOp::SipMigrate);
+        assert(spec_mesh_op_to_u8(MeshOp::SipMigrate) == 7u8);
+        assert(spec_mesh_op_from_u8(b) is Some ==> spec_mesh_op_to_u8(spec_mesh_op_from_u8(b)->Some_0) == b);
     } else if b == 8u8 {
         assert(spec_mesh_op_from_u8(b) == Some(MeshOp::CapDelegate));
+        assert(spec_mesh_op_from_u8(b)->Some_0 == MeshOp::CapDelegate);
+        assert(spec_mesh_op_to_u8(MeshOp::CapDelegate) == 8u8);
+        assert(spec_mesh_op_from_u8(b) is Some ==> spec_mesh_op_to_u8(spec_mesh_op_from_u8(b)->Some_0) == b);
     } else {
         assert(spec_mesh_op_from_u8(b) == None::<MeshOp>);
+        assert(spec_mesh_op_from_u8(b) is Some ==> spec_mesh_op_to_u8(spec_mesh_op_from_u8(b)->Some_0) == b);
     }
+}
+
+/// Focused decoder-evaluation helper with minimal context for Zero-Z3 discharge.
+proof fn lemma_decode_mesh_header_ok(b: Seq<u8>, op: MeshOp)
+    requires
+        b.len() >= MESH_HEADER_BYTES,
+        spec_u32_le_bits(b, 0) == MESH_MAGIC,
+        spec_u16_le_bits(b, 4) == MESH_VERSION,
+        !(spec_mesh_op_from_u8(b[6]) is None),
+        spec_mesh_op_from_u8(b[6])->Some_0 == op,
+        b[7] <= MESH_MAX_HOPS,
+        spec_valid_rights(spec_u32_le_bits(b, 12)),
+        spec_u32_le_bits(b, 20) <= MESH_MAX_PAYLOAD_BYTES,
+    ensures
+        spec_decode_mesh_header(b) == Ok::<MeshHeader, MeshProtoError>(MeshHeader {
+            op,
+            src_node: spec_u16_le_bits(b, 8),
+            dst_node: spec_u16_le_bits(b, 10),
+            hop_count: b[7],
+            cap_rights: spec_u32_le_bits(b, 12),
+            seq: spec_u32_le_bits(b, 16),
+            payload_len: spec_u32_le_bits(b, 20),
+        }),
+{
+}
+
+/// Frame-preservation helper for 16-bit LE fields across a disjoint slice write.
+proof fn lemma_disjoint_write_preserves_u16(
+    old_s: Seq<u8>,
+    new_s: Seq<u8>,
+    target_off: int,
+    write_off: int,
+    write_len: int,
+)
+    requires
+        0 <= target_off && target_off + 2 <= old_s.len(),
+        new_s.len() == old_s.len(),
+        target_off + 2 <= write_off || target_off >= write_off + write_len,
+        forall|k: int|
+            0 <= k < new_s.len() && (k < write_off || k >= write_off + write_len)
+                ==> #[trigger] new_s[k] == old_s[k],
+    ensures
+        spec_u16_le_bits(new_s, target_off) == spec_u16_le_bits(old_s, target_off),
+{
+    assert(new_s[target_off] == old_s[target_off]);
+    assert(new_s[target_off + 1] == old_s[target_off + 1]);
+}
+
+/// Frame-preservation helper for 32-bit LE fields across a disjoint slice write.
+proof fn lemma_disjoint_write_preserves_u32(
+    old_s: Seq<u8>,
+    new_s: Seq<u8>,
+    target_off: int,
+    write_off: int,
+    write_len: int,
+)
+    requires
+        0 <= target_off && target_off + 4 <= old_s.len(),
+        new_s.len() == old_s.len(),
+        target_off + 4 <= write_off || target_off >= write_off + write_len,
+        forall|k: int|
+            0 <= k < new_s.len() && (k < write_off || k >= write_off + write_len)
+                ==> #[trigger] new_s[k] == old_s[k],
+    ensures
+        spec_u32_le_bits(new_s, target_off) == spec_u32_le_bits(old_s, target_off),
+{
+    assert(new_s[target_off] == old_s[target_off]);
+    assert(new_s[target_off + 1] == old_s[target_off + 1]);
+    assert(new_s[target_off + 2] == old_s[target_off + 2]);
+    assert(new_s[target_off + 3] == old_s[target_off + 3]);
 }
 
 /// Little-endian `u16` split/rejoin identity.
@@ -264,6 +393,19 @@ pub proof fn lemma_mesh_header_roundtrip(hdr: MeshHeader, b: Seq<u8>)
         spec_decode_mesh_header(b.subrange(0, MESH_HEADER_BYTES as int))
             == Ok::<MeshHeader, MeshProtoError>(hdr),
 {
+    assert(b.len() >= MESH_HEADER_BYTES);
+    assert(spec_u32_le_bits(b, 0) == MESH_MAGIC);
+    assert(spec_u16_le_bits(b, 4) == MESH_VERSION);
+    assert(b[6] == spec_mesh_op_to_u8(hdr.op));
+    assert(b[7] == hdr.hop_count);
+    assert(b[7] <= MESH_MAX_HOPS);
+    assert(spec_u16_le_bits(b, 8) == hdr.src_node);
+    assert(spec_u16_le_bits(b, 10) == hdr.dst_node);
+    assert(spec_u32_le_bits(b, 12) == hdr.cap_rights);
+    assert(spec_valid_rights(spec_u32_le_bits(b, 12)));
+    assert(spec_u32_le_bits(b, 16) == hdr.seq);
+    assert(spec_u32_le_bits(b, 20) == hdr.payload_len);
+    assert(spec_u32_le_bits(b, 20) <= MESH_MAX_PAYLOAD_BYTES);
     lemma_mesh_op_roundtrip(hdr.op, b[6]);
     assert(spec_mesh_op_from_u8(b[6]) == Some(hdr.op));
     lemma_option_mesh_op_cases(spec_mesh_op_from_u8(b[6]));
@@ -278,8 +420,10 @@ pub proof fn lemma_mesh_header_roundtrip(hdr: MeshHeader, b: Seq<u8>)
         seq: hdr.seq,
         payload_len: hdr.payload_len,
     } == hdr);
+    lemma_decode_mesh_header_ok(b, hdr.op);
     let p = b.subrange(0, MESH_HEADER_BYTES as int);
     assert forall|k: int| 0 <= k < 24 implies #[trigger] p[k] == b[k] by {};
+    assert(p.len() >= MESH_HEADER_BYTES);
     assert(spec_u32_le_bits(p, 0) == spec_u32_le_bits(b, 0));
     assert(spec_u16_le_bits(p, 4) == spec_u16_le_bits(b, 4));
     assert(p[6] == b[6]);
@@ -293,6 +437,7 @@ pub proof fn lemma_mesh_header_roundtrip(hdr: MeshHeader, b: Seq<u8>)
     assert(spec_u32_le_bits(p, 12) == spec_u32_le_bits(b, 12));
     assert(spec_u32_le_bits(p, 16) == spec_u32_le_bits(b, 16));
     assert(spec_u32_le_bits(p, 20) == spec_u32_le_bits(b, 20));
+    lemma_decode_mesh_header_ok(p, hdr.op);
 }
 
 /// Canonicality theorem: the decoder accepts ONLY canonical encodings — any
@@ -326,6 +471,7 @@ pub proof fn lemma_mesh_decode_canonical(b: Seq<u8>)
         seq: spec_u32_le_bits(b, 16),
         payload_len: spec_u32_le_bits(b, 20),
     };
+    lemma_decode_mesh_header_ok(b, op);
     assert(spec_decode_mesh_header(b) == Ok::<MeshHeader, MeshProtoError>(hdr));
     assert(spec_decode_mesh_header(b)->Ok_0 == hdr);
 }
@@ -482,6 +628,133 @@ fn write_u32_le(out: &mut [u8], off: usize, v: u32) {
     }
 }
 
+/// Writes two consecutive bytes `b0, b1` into `out[off..off + 2]`.
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(
+        requires
+            (off as int) + 2 <= old(out).len(),
+        ensures
+            final(out).len() == old(out).len(),
+            final(out)@[off as int] == b0,
+            final(out)@[(off as int) + 1] == b1,
+            forall|k: int|
+                0 <= k < final(out).len() && (k < off as int || k >= (off as int) + 2)
+                    ==> #[trigger] final(out)@[k] == old(out)@[k],
+    )
+)]
+fn write_two_bytes(out: &mut [u8], off: usize, b0: u8, b1: u8) {
+    out[off] = b0;
+    out[off.saturating_add(1)] = b1;
+}
+
+/// Writes header bytes `0..8` (`magic`, `version`, `op`, `hop_count`).
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(
+        requires
+            old(out).len() >= MESH_HEADER_BYTES,
+        ensures
+            final(out).len() == old(out).len(),
+            spec_u32_le_bits(final(out)@, 0) == MESH_MAGIC,
+            spec_u16_le_bits(final(out)@, 4) == MESH_VERSION,
+            final(out)@[6] == spec_mesh_op_to_u8(hdr.op),
+            final(out)@[7] == hdr.hop_count,
+            forall|k: int|
+                8 <= k < final(out).len() ==> #[trigger] final(out)@[k] == old(out)@[k],
+    )
+)]
+fn write_mesh_header_0_8(hdr: &MeshHeader, out: &mut [u8]) {
+    write_u32_le(out, 0, MESH_MAGIC);
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost s0: Seq<u8> = out@; }
+    write_u16_le(out, 4, MESH_VERSION);
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost s1: Seq<u8> = out@; }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        lemma_disjoint_write_preserves_u32(s0, s1, 0, 4, 2);
+    }
+    write_two_bytes(out, 6, mesh_op_to_u8(hdr.op), hdr.hop_count);
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost s2: Seq<u8> = out@; }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        lemma_disjoint_write_preserves_u32(s1, s2, 0, 6, 2);
+        lemma_disjoint_write_preserves_u16(s1, s2, 4, 6, 2);
+        assert forall|k: int| 8 <= k < s2.len() implies #[trigger] s2[k] == old(out)@[k] by {
+            assert(s2[k] == s1[k]);
+            assert(s1[k] == s0[k]);
+            assert(s0[k] == old(out)@[k]);
+        };
+    }
+}
+
+/// Writes header bytes `8..16` (`src_node`, `dst_node`, `cap_rights`).
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(
+        requires
+            old(out).len() >= MESH_HEADER_BYTES,
+        ensures
+            final(out).len() == old(out).len(),
+            spec_u16_le_bits(final(out)@, 8) == hdr.src_node,
+            spec_u16_le_bits(final(out)@, 10) == hdr.dst_node,
+            spec_u32_le_bits(final(out)@, 12) == hdr.cap_rights,
+            forall|k: int|
+                0 <= k < final(out).len() && (k < 8 || k >= 16)
+                    ==> #[trigger] final(out)@[k] == old(out)@[k],
+    )
+)]
+fn write_mesh_header_8_16(hdr: &MeshHeader, out: &mut [u8]) {
+    write_u16_le(out, 8, hdr.src_node);
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost s0: Seq<u8> = out@; }
+    write_u16_le(out, 10, hdr.dst_node);
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost s1: Seq<u8> = out@; }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        lemma_disjoint_write_preserves_u16(s0, s1, 8, 10, 2);
+    }
+    write_u32_le(out, 12, hdr.cap_rights);
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost s2: Seq<u8> = out@; }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        lemma_disjoint_write_preserves_u16(s1, s2, 8, 12, 4);
+        lemma_disjoint_write_preserves_u16(s1, s2, 10, 12, 4);
+    }
+}
+
+/// Writes header bytes `16..24` (`seq`, `payload_len`).
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(
+        requires
+            old(out).len() >= MESH_HEADER_BYTES,
+        ensures
+            final(out).len() == old(out).len(),
+            spec_u32_le_bits(final(out)@, 16) == hdr.seq,
+            spec_u32_le_bits(final(out)@, 20) == hdr.payload_len,
+            forall|k: int|
+                0 <= k < final(out).len() && (k < 16 || k >= 24)
+                    ==> #[trigger] final(out)@[k] == old(out)@[k],
+    )
+)]
+fn write_mesh_header_16_24(hdr: &MeshHeader, out: &mut [u8]) {
+    write_u32_le(out, 16, hdr.seq);
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost s0: Seq<u8> = out@; }
+    write_u32_le(out, 20, hdr.payload_len);
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost s1: Seq<u8> = out@; }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        lemma_disjoint_write_preserves_u32(s0, s1, 16, 20, 4);
+    }
+}
+
 /// Encodes `hdr` as the exact 24-byte little-endian mesh header into `out[0..24]`.
 ///
 /// Proves that on success `out[0..24]` is the canonical layout of `hdr`, all
@@ -542,20 +815,40 @@ pub fn encode_mesh_header(hdr: &MeshHeader, out: &mut [u8]) -> Result<usize, Mes
         return Err(MeshProtoError::BufferTooShort);
     }
 
-    write_u32_le(out, 0, MESH_MAGIC);
-    write_u16_le(out, 4, MESH_VERSION);
-    out[6] = mesh_op_to_u8(hdr.op);
-    out[7] = hdr.hop_count;
-    write_u16_le(out, 8, hdr.src_node);
-    write_u16_le(out, 10, hdr.dst_node);
-    write_u32_le(out, 12, hdr.cap_rights);
-    write_u32_le(out, 16, hdr.seq);
-    write_u32_le(out, 20, hdr.payload_len);
-
+    write_mesh_header_0_8(hdr, out);
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost s0: Seq<u8> = out@; }
+    write_mesh_header_8_16(hdr, out);
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost s1: Seq<u8> = out@; }
     #[cfg(verus_keep_ghost)]
     proof! {
+        lemma_disjoint_write_preserves_u32(s0, s1, 0, 8, 8);
+        lemma_disjoint_write_preserves_u16(s0, s1, 4, 8, 8);
+        assert(s1[6] == s0[6]);
+        assert(s1[7] == s0[7]);
+    }
+    write_mesh_header_16_24(hdr, out);
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost s2: Seq<u8> = out@; }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        lemma_disjoint_write_preserves_u32(s1, s2, 0, 16, 8);
+        lemma_disjoint_write_preserves_u16(s1, s2, 4, 16, 8);
+        assert(s2[6] == s1[6]);
+        assert(s2[7] == s1[7]);
+        lemma_disjoint_write_preserves_u16(s1, s2, 8, 16, 8);
+        lemma_disjoint_write_preserves_u16(s1, s2, 10, 16, 8);
+        lemma_disjoint_write_preserves_u32(s1, s2, 12, 16, 8);
         assert(spec_mesh_header_layout(*hdr, out@));
         lemma_mesh_header_roundtrip(*hdr, out@);
+        assert forall|k: int|
+            MESH_HEADER_BYTES as int <= k < out@.len()
+                implies #[trigger] out@[k] == old(out)@[k] by {
+            assert(s2[k] == s1[k]);
+            assert(s1[k] == s0[k]);
+            assert(s0[k] == old(out)@[k]);
+        };
     }
 
     Ok(MESH_HEADER_BYTES)

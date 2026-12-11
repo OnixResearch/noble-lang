@@ -325,6 +325,94 @@ pub proof fn lemma_valid_arena_table_unique_owner(
     }
 }
 
+/// Explicit non-negativity of `spec_count_arenas_owned_by` in integer arithmetic.
+proof fn lemma_count_arenas_nonneg(arenas: Seq<ArenaDescriptor>, sip: u16)
+    ensures
+        spec_count_arenas_owned_by(arenas, sip) as int >= 0,
+    decreases arenas.len(),
+{
+    if arenas.len() > 0 {
+        lemma_count_arenas_nonneg(arenas.drop_last(), sip);
+    }
+}
+
+/// One-step unfolding of `spec_count_arenas_owned_by` on prefix `subrange(0, m)`.
+proof fn lemma_count_arenas_take_step(arenas: Seq<ArenaDescriptor>, m: int, sip: u16)
+    requires
+        0 < m <= arenas.len(),
+    ensures
+        spec_count_arenas_owned_by(arenas.subrange(0, m), sip) as int
+            == spec_count_arenas_owned_by(arenas.subrange(0, m - 1), sip) as int
+                + (if arenas[m - 1].owner_sip == sip { 1int } else { 0int }),
+{
+    let p = arenas.subrange(0, m);
+    assert(p.len() == m);
+    assert(p.drop_last() == arenas.subrange(0, m - 1));
+    assert(p.last() == arenas[m - 1]);
+    lemma_count_arenas_nonneg(arenas.subrange(0, m - 1), sip);
+}
+
+/// Prefix congruence for `spec_count_arenas_owned_by` without sequence extensionality.
+proof fn lemma_count_arenas_prefix_eq(
+    a: Seq<ArenaDescriptor>,
+    b: Seq<ArenaDescriptor>,
+    m: int,
+    sip: u16,
+)
+    requires
+        0 <= m <= a.len(),
+        m <= b.len(),
+        forall|k: int| 0 <= k < m ==> #[trigger] a[k] == b[k],
+    ensures
+        spec_count_arenas_owned_by(a.subrange(0, m), sip)
+            == spec_count_arenas_owned_by(b.subrange(0, m), sip),
+    decreases m,
+{
+    if m > 0 {
+        lemma_count_arenas_prefix_eq(a, b, m - 1, sip);
+        lemma_count_arenas_take_step(a, m, sip);
+        lemma_count_arenas_take_step(b, m, sip);
+        assert(a[m - 1] == b[m - 1]);
+        assert(spec_count_arenas_owned_by(a.subrange(0, m), sip)
+            == spec_count_arenas_owned_by(b.subrange(0, m), sip));
+    } else {
+        assert(m == 0);
+        assert(a.subrange(0, m) == Seq::<ArenaDescriptor>::empty());
+        assert(b.subrange(0, m) == Seq::<ArenaDescriptor>::empty());
+        assert(spec_count_arenas_owned_by(a.subrange(0, m), sip)
+            == spec_count_arenas_owned_by(b.subrange(0, m), sip));
+    }
+}
+
+/// Prefix induction for single-element ownership accounting.
+proof fn lemma_count_update_prefix(
+    before: Seq<ArenaDescriptor>,
+    after: Seq<ArenaDescriptor>,
+    idx: int,
+    m: int,
+    sip: u16,
+)
+    requires
+        0 <= idx < m <= before.len(),
+        m <= after.len(),
+        forall|k: int| 0 <= k < m && k != idx ==> #[trigger] after[k] == before[k],
+    ensures
+        spec_count_arenas_owned_by(after.subrange(0, m), sip) as int
+            + (if before[idx].owner_sip == sip { 1int } else { 0int })
+            == spec_count_arenas_owned_by(before.subrange(0, m), sip) as int
+                + (if after[idx].owner_sip == sip { 1int } else { 0int }),
+    decreases m,
+{
+    lemma_count_arenas_take_step(before, m, sip);
+    lemma_count_arenas_take_step(after, m, sip);
+    if m - 1 == idx {
+        lemma_count_arenas_prefix_eq(before, after, idx, sip);
+    } else {
+        assert(after[m - 1] == before[m - 1]);
+        lemma_count_update_prefix(before, after, idx, m - 1, sip);
+    }
+}
+
 /// Inductive accounting lemma for updating a single arena's `owner_sip`.
 proof fn lemma_count_update_one(
     before: Seq<ArenaDescriptor>,
@@ -335,32 +423,20 @@ proof fn lemma_count_update_one(
     requires
         before.len() == after.len(),
         0 <= idx < before.len(),
-        forall|k: int| 0 <= k < before.len() && k != idx ==> after[k] == before[k],
+        forall|k: int| 0 <= k < before.len() && k != idx ==> #[trigger] after[k] == before[k],
     ensures
+        spec_count_arenas_owned_by(before, sip) as int >= 0,
+        spec_count_arenas_owned_by(after, sip) as int >= 0,
         spec_count_arenas_owned_by(after, sip)
             + (if before[idx].owner_sip == sip { 1nat } else { 0nat })
             == spec_count_arenas_owned_by(before, sip)
                 + (if after[idx].owner_sip == sip { 1nat } else { 0nat }),
-    decreases before.len(),
 {
-    let n = before.len();
-    let b_init = before.drop_last();
-    let a_init = after.drop_last();
-    assert(before.len() > 0 && after.len() > 0);
-    if idx == n - 1 {
-        assert(before.last() == before[idx]);
-        assert(after.last() == after[idx]);
-        assert(forall|k: int| 0 <= k < b_init.len() ==> a_init[k] == b_init[k]);
-        assert(a_init =~= b_init);
-        assert(spec_count_arenas_owned_by(a_init, sip) == spec_count_arenas_owned_by(b_init, sip));
-    } else {
-        assert(b_init[idx] == before[idx]);
-        assert(a_init[idx] == after[idx]);
-        assert(after[n - 1] == before[n - 1]);
-        assert(after.last() == before.last());
-        assert(forall|k: int| 0 <= k < b_init.len() && k != idx ==> a_init[k] == b_init[k]);
-        lemma_count_update_one(b_init, a_init, idx, sip);
-    }
+    lemma_count_arenas_nonneg(before, sip);
+    lemma_count_arenas_nonneg(after, sip);
+    lemma_count_update_prefix(before, after, idx, before.len() as int, sip);
+    assert(before.subrange(0, before.len() as int) == before);
+    assert(after.subrange(0, after.len() as int) == after);
 }
 
 /// Linear arena ownership conservation theorem: transferring arena `idx` from
@@ -407,10 +483,15 @@ pub proof fn lemma_transfer_preserves_arena_count(
     if from_sip != to_sip {
         assert(before[idx].owner_sip == from_sip);
         assert(after[idx].owner_sip != from_sip);
-        assert(spec_count_arenas_owned_by(after, from_sip) + 1nat == spec_count_arenas_owned_by(before, from_sip));
+        assert(spec_count_arenas_owned_by(after, from_sip) as int >= 0);
+        assert(spec_count_arenas_owned_by(before, from_sip) as int >= 0);
+        assert(spec_count_arenas_owned_by(after, from_sip) as int + 1 == spec_count_arenas_owned_by(before, from_sip) as int);
+        assert(spec_count_arenas_owned_by(before, from_sip) >= 1);
         assert(before[idx].owner_sip != to_sip);
         assert(after[idx].owner_sip == to_sip);
-        assert(spec_count_arenas_owned_by(after, to_sip) == spec_count_arenas_owned_by(before, to_sip) + 1nat);
+        assert(spec_count_arenas_owned_by(after, to_sip) as int >= 0);
+        assert(spec_count_arenas_owned_by(before, to_sip) as int >= 0);
+        assert(spec_count_arenas_owned_by(after, to_sip) as int == spec_count_arenas_owned_by(before, to_sip) as int + 1);
     } else {
         assert(before[idx].owner_sip == from_sip);
         assert(after[idx].owner_sip == from_sip);
@@ -423,6 +504,8 @@ pub proof fn lemma_transfer_preserves_arena_count(
         lemma_count_update_one(before, after, idx, other_sip);
         assert(before[idx].owner_sip != other_sip);
         assert(after[idx].owner_sip != other_sip);
+        assert(spec_count_arenas_owned_by(after, other_sip) as int >= 0);
+        assert(spec_count_arenas_owned_by(before, other_sip) as int >= 0);
     };
 }
 
@@ -790,6 +873,136 @@ pub fn lookup_cap_handle(
     Ok(entry)
 }
 
+/// Compact wrapper over `lookup_cap_handle(..., CAP_RIGHT_DELEGATE)` for `delegate_cap_handle`.
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            match res {
+                Ok(entry) => {
+                    spec_cap_lookup_valid(table@, src_handle, from_sip, CAP_RIGHT_DELEGATE)
+                        && (src_handle.slot as int) < table@.len()
+                        && table@[src_handle.slot as int].active
+                        && entry == table@[src_handle.slot as int]
+                },
+                Err(_) => true,
+            },
+    )
+)]
+fn lookup_delegate_src(
+    table: &[CapEntry],
+    src_handle: CapHandle,
+    from_sip: u16,
+) -> Result<CapEntry, CapArenaError> {
+    lookup_cap_handle(table, src_handle, from_sip, CAP_RIGHT_DELEGATE)
+}
+
+/// Compact wrapper over `attenuate_rights` + `lemma_delegate_rights_subset` for `delegate_cap_handle`.
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            match res {
+                Ok(child_rights) => {
+                    (child_rights & !src_entry_rights) == 0u32
+                        && (child_rights & !src_handle_rights) == 0u32
+                        && (child_rights & !rights_mask) == 0u32
+                        && (child_rights & !CAP_RIGHT_ALL) == 0u32
+                },
+                Err(_) => true,
+            },
+    )
+)]
+fn attenuate_delegate_rights(
+    src_entry_rights: u32,
+    src_handle_rights: u32,
+    rights_mask: u32,
+) -> Result<u32, CapArenaError> {
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        lemma_cap_right_constants_exact();
+    }
+    let effective_parent_rights = src_entry_rights & src_handle_rights;
+    let child_rights = match attenuate_rights(effective_parent_rights, rights_mask) {
+        Ok(v) => v,
+        Err(e) => return Err(e),
+    };
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(child_rights == ((src_entry_rights & src_handle_rights) & rights_mask));
+        lemma_delegate_rights_subset(
+            src_entry_rights,
+            src_handle_rights,
+            rights_mask,
+            CAP_RIGHT_ALL,
+        );
+    }
+    Ok(child_rights)
+}
+
+/// Checked `u32` generation increment helper keeping Lean VC terms compact.
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            match res {
+                Some(ng) => g < u32::MAX && ng as int == (g as int) + 1 && ng > g,
+                None => g == u32::MAX,
+            },
+    )
+)]
+fn checked_inc_gen(g: u32) -> Option<u32> {
+    g.checked_add(1)
+}
+
+/// Checked narrowing from `usize` slot index to `u16` keeping Lean VC terms compact.
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            match res {
+                Some(s) => slot <= u16::MAX as usize && s as usize == slot,
+                None => slot > u16::MAX as usize,
+            },
+    )
+)]
+fn checked_slot_u16(slot: usize) -> Option<u16> {
+    if slot <= u16::MAX as usize {
+        Some(slot as u16)
+    } else {
+        None
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+/// Helper proving stale handles targeting `dst_slot` with generation `<= old_gen` fail lookup.
+proof fn lemma_delegate_stale_handles_invalid(
+    table: Seq<CapEntry>,
+    dst_slot: int,
+    old_gen: u32,
+    new_handle: CapHandle,
+)
+    requires
+        0 <= dst_slot < table.len(),
+        (new_handle.slot as int) == dst_slot,
+        table[dst_slot].gen == new_handle.gen,
+        new_handle.gen > old_gen,
+    ensures
+        forall|stale: CapHandle, sip: u16, req: u32|
+            stale.slot == new_handle.slot && stale.gen <= old_gen
+                ==> !#[trigger] spec_cap_lookup_valid(table, stale, sip, req),
+{
+    assert forall|stale: CapHandle, sip: u16, req: u32|
+        stale.slot == new_handle.slot && stale.gen <= old_gen
+        implies !#[trigger] spec_cap_lookup_valid(table, stale, sip, req) by {
+        assert((stale.slot as int) == dst_slot);
+        assert(table[stale.slot as int].gen == new_handle.gen);
+        assert(stale.gen != table[stale.slot as int].gen);
+    };
+}
+}
+
 /// Delegates an attenuated copy of `src_handle` from `from_sip` into inactive slot
 /// `dst_slot` for `to_sip`, advancing `table[dst_slot].gen` strictly by `+ 1` so
 /// no previously issued handle for `dst_slot` can ever validate again.
@@ -808,34 +1021,64 @@ pub fn lookup_cap_handle(
         ensures
             final(table).len() == old(table).len(),
             match res {
-                Ok(new_handle) => {
+                Ok(_) => {
                     spec_cap_lookup_valid(old(table)@, src_handle, from_sip, CAP_RIGHT_DELEGATE)
                         && dst_slot < old(table).len()
                         && dst_slot <= u16::MAX as usize
                         && !old(table)[dst_slot as int].active
                         && old(table)[dst_slot as int].gen < u32::MAX
                         && dst_slot as int != src_handle.slot as int
-                        && new_handle.slot as usize == dst_slot
+                },
+                Err(_) => final(table)@ == old(table)@,
+            },
+            match res {
+                Ok(new_handle) => {
+                    new_handle.slot as usize == dst_slot
                         && new_handle.gen == old(table)[dst_slot as int].gen + 1
                         && new_handle.gen > old(table)[dst_slot as int].gen
-                        && final(table)[dst_slot as int].active
+                },
+                Err(_) => true,
+            },
+            match res {
+                Ok(new_handle) => {
+                    final(table)[dst_slot as int].active
                         && final(table)[dst_slot as int].gen == new_handle.gen
                         && final(table)[dst_slot as int].owner_sip == to_sip
                         && final(table)[dst_slot as int].arena_id == old(table)[src_handle.slot as int].arena_id
                         && final(table)[dst_slot as int].rights == new_handle.rights
-                        && (new_handle.rights & !old(table)[src_handle.slot as int].rights) == 0u32
-                        && (new_handle.rights & !src_handle.rights) == 0u32
-                        && (new_handle.rights & !rights_mask) == 0u32
-                        && (new_handle.rights & !CAP_RIGHT_ALL) == 0u32
-                        && (forall|k: int|
-                            0 <= k < final(table).len() && k != dst_slot as int
-                                ==> final(table)[k] == old(table)[k])
-                        && (forall|stale: CapHandle, sip: u16, req: u32|
-                            stale.slot == new_handle.slot
-                                && stale.gen <= old(table)[dst_slot as int].gen
-                                ==> !#[trigger] spec_cap_lookup_valid(final(table)@, stale, sip, req))
                 },
-                Err(_) => final(table)@ == old(table)@,
+                Err(_) => true,
+            },
+            match res {
+                Ok(new_handle) => {
+                    (new_handle.rights & !old(table)[src_handle.slot as int].rights) == 0u32
+                        && (new_handle.rights & !src_handle.rights) == 0u32
+                },
+                Err(_) => true,
+            },
+            match res {
+                Ok(new_handle) => {
+                    (new_handle.rights & !rights_mask) == 0u32
+                        && (new_handle.rights & !CAP_RIGHT_ALL) == 0u32
+                },
+                Err(_) => true,
+            },
+            match res {
+                Ok(_) => {
+                    forall|k: int|
+                        0 <= k < final(table).len() && k != dst_slot as int
+                            ==> final(table)[k] == old(table)[k]
+                },
+                Err(_) => true,
+            },
+            match res {
+                Ok(new_handle) => {
+                    forall|stale: CapHandle, sip: u16, req: u32|
+                        stale.slot == new_handle.slot
+                            && stale.gen <= old(table)[dst_slot as int].gen
+                            ==> !#[trigger] spec_cap_lookup_valid(final(table)@, stale, sip, req)
+                },
+                Err(_) => true,
             },
     )
 )]
@@ -847,37 +1090,31 @@ pub fn delegate_cap_handle(
     to_sip: u16,
     rights_mask: u32,
 ) -> Result<CapHandle, CapArenaError> {
-    #[cfg(verus_keep_ghost)]
-    proof! {
-        lemma_cap_right_constants_exact();
-    }
-    let src_entry = match lookup_cap_handle(table, src_handle, from_sip, CAP_RIGHT_DELEGATE) {
+    let src_entry = match lookup_delegate_src(table, src_handle, from_sip) {
         Ok(v) => v,
         Err(e) => return Err(e),
     };
-    #[cfg(verus_keep_ghost)]
-    proof! {
-        assert(spec_cap_lookup_valid(old(table)@, src_handle, from_sip, CAP_RIGHT_DELEGATE));
-        assert(src_entry == old(table)[src_handle.slot as int]);
-    }
-    if dst_slot >= table.len() || dst_slot > (u16::MAX as usize) {
+    if dst_slot >= table.len() {
         return Err(CapArenaError::InvalidCapSlot);
     }
+    let dst_slot_u16 = match checked_slot_u16(dst_slot) {
+        Some(s) => s,
+        None => return Err(CapArenaError::InvalidCapSlot),
+    };
     let dst_old = table[dst_slot];
     if dst_old.active {
         return Err(CapArenaError::InvalidCapSlot);
     }
-    if dst_old.gen == u32::MAX {
-        return Err(CapArenaError::GenerationMismatch);
-    }
-    let effective_parent_rights = src_entry.rights & src_handle.rights;
-    let child_rights = match attenuate_rights(effective_parent_rights, rights_mask) {
+    let new_gen = match checked_inc_gen(dst_old.gen) {
+        Some(g) => g,
+        None => return Err(CapArenaError::GenerationMismatch),
+    };
+    let child_rights = match attenuate_delegate_rights(src_entry.rights, src_handle.rights, rights_mask) {
         Ok(v) => v,
         Err(e) => return Err(e),
     };
-    let new_gen = dst_old.gen.saturating_add(1);
     let new_handle = CapHandle {
-        slot: if dst_slot <= u16::MAX as usize { dst_slot as u16 } else { return Err(CapArenaError::InvalidCapSlot); },
+        slot: dst_slot_u16,
         gen: new_gen,
         rights: child_rights,
     };
@@ -890,34 +1127,19 @@ pub fn delegate_cap_handle(
     };
     #[cfg(verus_keep_ghost)]
     proof! {
-        lemma_delegate_rights_subset(
-            src_entry.rights,
-            src_handle.rights,
-            rights_mask,
-            CAP_RIGHT_ALL,
-        );
-        assert(dst_old == old(table)[dst_slot as int]);
-        assert(dst_slot <= u16::MAX as usize);
-        assert(new_handle.slot as usize == dst_slot);
-        assert(new_handle.gen == old(table)[dst_slot as int].gen + 1);
-        assert(new_handle.gen > old(table)[dst_slot as int].gen);
+        assert(dst_slot < old(table).len());
         assert(dst_slot as int != src_handle.slot as int);
-        assert(table@[dst_slot as int].active);
-        assert(table@[dst_slot as int].gen == new_handle.gen);
-        assert(table@[dst_slot as int].owner_sip == to_sip);
-        assert(table@[dst_slot as int].arena_id == old(table)[src_handle.slot as int].arena_id);
-        assert(table@[dst_slot as int].rights == new_handle.rights);
+        assert(src_entry.arena_id == old(table)[src_handle.slot as int].arena_id);
+        assert(src_entry.rights == old(table)[src_handle.slot as int].rights);
+        assert((child_rights & !old(table)[src_handle.slot as int].rights) == 0u32);
+        assert((new_handle.rights & !old(table)[src_handle.slot as int].rights) == 0u32);
+        assert((new_handle.rights & !src_handle.rights) == 0u32);
+        assert((new_handle.rights & !rights_mask) == 0u32);
+        assert((new_handle.rights & !CAP_RIGHT_ALL) == 0u32);
         assert(forall|k: int|
             0 <= k < table.len() && k != dst_slot as int
                 ==> table@[k] == old(table)[k]);
-        assert forall|stale: CapHandle, sip: u16, req: u32|
-            stale.slot == new_handle.slot
-                && stale.gen <= old(table)[dst_slot as int].gen
-            implies !#[trigger] spec_cap_lookup_valid(table@, stale, sip, req) by {
-            assert((stale.slot as int) == (dst_slot as int));
-            assert(table@[stale.slot as int].gen == new_gen);
-            assert(stale.gen != table@[stale.slot as int].gen);
-        };
+        lemma_delegate_stale_handles_invalid(table@, dst_slot as int, dst_old.gen, new_handle);
     }
     Ok(new_handle)
 }
