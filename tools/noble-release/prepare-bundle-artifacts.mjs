@@ -655,7 +655,44 @@ try {
     `max_stack_bytes:${avx2MaxStack}`,
   ]);
 
-  // 3b. Real freestanding AArch64 (`EM_AARCH64 = 183`) & WebAssembly 1.0 (`wasm32`) slices
+  // 3b. Real triple-kernel-proved AArch64 (`EM_AARCH64 = 183`, T1_NATIVE_BYTES) & WebAssembly 1.0 (`wasm32`) slices
+  const arm64LeanRel = "verification/gpu-lower/proofs/Aarch64Blake3ByteProof.lean";
+  const arm64LeanAbs = path.join(REPO_ROOT, arm64LeanRel);
+  const arm64TextBytes = extractLeanChunks(arm64LeanAbs, "aarch64Blake3Chunks");
+  const arm64TextBlake3 = blake3Hex(arm64TextBytes);
+  const EXPECTED_AARCH64_BLAKE3_LEN = 448;
+  const EXPECTED_AARCH64_BLAKE3_HASH =
+    "9f06a7b64cfe4824c1dd3a922216294a4a10c0ced9548c6daf69e78460a5ae9a";
+  assert.equal(
+    arm64TextBytes.length,
+    EXPECTED_AARCH64_BLAKE3_LEN,
+    `Aarch64Blake3ByteProof.lean aarch64Blake3Chunks length mismatch: ${arm64TextBytes.length} != ${EXPECTED_AARCH64_BLAKE3_LEN}`,
+  );
+  assert.equal(
+    arm64TextBlake3,
+    EXPECTED_AARCH64_BLAKE3_HASH,
+    `Aarch64Blake3ByteProof.lean aarch64Blake3Chunks BLAKE3 mismatch: ${arm64TextBlake3} != ${EXPECTED_AARCH64_BLAKE3_HASH}`,
+  );
+  const { elf: arm64DetElf } = buildElf64SharedObject(
+    [
+      {
+        symbol: "noble_blake3_compress",
+        bytes: arm64TextBytes,
+        stackBoundBytes: 0,
+      },
+    ],
+    { eMachine: 183 },
+  );
+  const arm64SoPath = path.join(scratchDir, "libnoble_crypto_arm64.so");
+  fs.writeFileSync(arm64SoPath, arm64DetElf);
+  const arm64AbiId = blake3Domain("noble-abi/v1", [
+    manifest.contract_id,
+    "aarch64-unknown-linux-gnu",
+    "aapcs64",
+    "isa_required:aarch64-neon",
+    "max_stack_bytes:0",
+  ]);
+
   const clangExe = resolveExecutable("clang", "NOBLE_CLANG_BIN", [
     "/nix/store/kwvw84h9r7w0q40d3cm5xgfz0rpv7yzc-noble-lean-release-4.35.0/bin/clang",
     "/nix/store/0skhb15j2szcq05929gs9m1dbpiydhb7-clang-21.1.8/bin/clang",
@@ -668,58 +705,6 @@ try {
   const freestandingSrcPath = path.join(scratchDir, "noble_blake3_freestanding.c");
   fs.writeFileSync(freestandingSrcPath, FREESTANDING_BLAKE3_C);
   const freestandingEnv = { ...process.env, NIX_HARDENING_ENABLE: "" };
-
-  // Compile AArch64 object -> shared object -> extract pure PIC .text -> wrap in deterministic EM_AARCH64 ELF64
-  const arm64ObjPath = path.join(scratchDir, "b3_arm64.o");
-  const arm64RawSoPath = path.join(scratchDir, "b3_arm64_raw.so");
-  const arm64Cc = spawnSync(
-    clangExe,
-    [
-      "--target=aarch64-unknown-linux-gnu",
-      "-ffreestanding",
-      "-fno-stack-protector",
-      "-fno-plt",
-      "-fPIC",
-      "-O2",
-      "-c",
-      freestandingSrcPath,
-      "-o",
-      arm64ObjPath,
-    ],
-    { encoding: "utf8", env: freestandingEnv },
-  );
-  assert.equal(arm64Cc.status, 0, `clang aarch64 failed:\n${arm64Cc.stdout}\n${arm64Cc.stderr}`);
-
-  const arm64Ld = spawnSync(
-    lldExe,
-    ["-shared", "-z", "noexecstack", "--build-id=none", arm64ObjPath, "-o", arm64RawSoPath],
-    { encoding: "utf8", env: freestandingEnv },
-  );
-  assert.equal(arm64Ld.status, 0, `ld.lld aarch64 failed:\n${arm64Ld.stdout}\n${arm64Ld.stderr}`);
-
-  const arm64TextBytes = extractElf64SingleExecSegment(
-    new Uint8Array(fs.readFileSync(arm64RawSoPath)),
-    183, // EM_AARCH64
-  );
-  const { elf: arm64DetElf } = buildElf64SharedObject(
-    [
-      {
-        symbol: "noble_blake3_compress",
-        bytes: arm64TextBytes,
-        stackBoundBytes: 256,
-      },
-    ],
-    { eMachine: 183 },
-  );
-  const arm64SoPath = path.join(scratchDir, "libnoble_crypto_arm64.so");
-  fs.writeFileSync(arm64SoPath, arm64DetElf);
-  const arm64AbiId = blake3Domain("noble-abi/v1", [
-    manifest.contract_id,
-    "aarch64-unknown-linux-gnu",
-    "aapcs64",
-    "isa_required:aarch64-neon",
-    "max_stack_bytes:256",
-  ]);
 
   // Compile wasm32 WebAssembly 1.0 module via clang + `ld.lld -flavor wasm` and live-KAT verify in WebAssembly!
   const wasmObjPath = path.join(scratchDir, "b3_wasm32.o");
@@ -841,17 +826,19 @@ try {
         isa_profile: "aarch64-neon",
         abi_id: arm64AbiId,
         artifact_path: path.basename(arm64SoPath),
-        stack_bound_bytes: 256,
-        verification_tier: "T2_PORTABLE_BYTECODE",
+        stack_bound_bytes: 0,
+        verification_tier: "T1_NATIVE_BYTES",
         symbols: [
           {
             name: "noble_blake3_compress",
             exec_offset: 0,
             size_bytes: arm64TextBytes.length,
-            stack_bound_bytes: 256,
+            stack_bound_bytes: 0,
             isa_required: "aarch64-neon",
-            artifact_blake3: blake3Hex(arm64TextBytes),
+            artifact_blake3: arm64TextBlake3,
             nssa_source: "kernels/crypto/blake3_compress.nssa",
+            lean_proof: arm64LeanRel,
+            lean_def: "aarch64Blake3Chunks",
           },
         ],
       },
@@ -909,6 +896,12 @@ try {
     assert.equal(parsed.selected_isa_profile, profile);
     assert.equal(parsed.spec_id, manifest.spec_id);
     assert.equal(parsed.slices.length, 4);
+    if (profile === "aarch64-neon") {
+      assert.equal(parsed.selected_slice.verification_tier, "T1_NATIVE_BYTES");
+      assert.equal(parsed.selected_slice.size_bytes, EXPECTED_AARCH64_BLAKE3_LEN);
+      assert.equal(parsed.selected_slice.stack_bound_bytes, 0);
+      assert.equal(parsed.selected_slice.exec_blake3, EXPECTED_AARCH64_BLAKE3_HASH);
+    }
   }
   const hostInsp = spawnSync(packBin, ["inspect-isa", fatNpkgOutPath, "--detect-host"], {
     encoding: "utf8",
