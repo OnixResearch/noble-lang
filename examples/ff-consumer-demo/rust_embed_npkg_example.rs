@@ -1,12 +1,14 @@
 //! Rust `noble-embed` Consumer Example for Native `.npkg` Admission (Single-ISA v1 & Multi-ISA Fat).
 //!
-//! Demonstrates BOTH zero-key BLAKE3 spec pinning (`EmbedAuthPolicy::KeylessPinnedSpec`)
+//! Demonstrates BOTH zero-key exact-code pinning (`EmbedAuthPolicy::KeylessPinnedSpec`: per-symbol
+//! BLAKE3 of the executable bytes plus slice-relative `exec_offset`)
 //! AND post-quantum SP 800-208 LMS (`LMS_SHAKE_M32_H5` / `H10`, `EmbedAuthPolicy::PinnedLmsPublicKey`)
 //! with deterministic host-ISA slice dispatch (`HostIsaCaps::detect_current_host()`).
 //!
 //! Usage (from a workspace consumer binary depending on `noble-embed` and `noble-pcc`):
-//!   - Keyless mode (zero keys, zero ceremony):
-//!       `noble_embed::parse_pinned_spec_manifest_for_embed(...)`
+//!   - Keyless mode (zero keys, zero ceremony), from the bundle's
+//!     `noble-pinned-spec-manifest/v2` pins (the file `noble-witness-check` also reads):
+//!       `noble_embed::parse_pinned_spec_manifest_for_embed(&pins_json, expected_spec_id)`
 //!       `noble_embed::load_verified_npkg_for_current_host(&npkg_bytes, &policy)`
 //!   - Post-quantum SP 800-208 LMS mode:
 //!       `let pk = noble_pcc::pqc_lms::LmsPublicKey::from_hex(PINNED_LMS_PUBKEY_HEX)?;`
@@ -19,17 +21,19 @@ use std::fs;
 use std::path::Path;
 
 use noble_embed::{
-    load_verified_npkg, load_verified_npkg_for_current_host, EmbedAuthPolicy, EmbedError,
-    HostIsaCaps, VerifiedNpkgBinding,
+    load_verified_npkg, load_verified_npkg_for_current_host, parse_pinned_spec_manifest_for_embed,
+    EmbedAuthPolicy, EmbedError, HostIsaCaps, PinnedSymbolCode, VerifiedNpkgBinding,
 };
 use noble_pcc::pqc_lms::LmsPublicKey;
 
-/// Keyless zero-trust `.npkg` admission: pins canonical `spec_id` and per-symbol BLAKE3 digests
-/// with zero keys and zero signing ceremony.
+/// Keyless `.npkg` admission with zero keys and zero signing ceremony: pins the canonical
+/// `spec_id` and, per exported symbol, the BLAKE3 of its exact executable bytes and its offset
+/// from the start of the selected ISA slice. Without the offsets, the same symbol bytes could be
+/// re-laid-out so relative calls between kernels land mid-function.
 pub fn admit_npkg_keyless(
     npkg_path: &Path,
     expected_spec_id: [u8; 32],
-    expected_symbols: BTreeMap<String, [u8; 32]>,
+    expected_symbols: BTreeMap<String, PinnedSymbolCode>,
 ) -> Result<VerifiedNpkgBinding, EmbedError> {
     let npkg_bytes = fs::read(npkg_path).map_err(|e| {
         EmbedError::new(
@@ -41,6 +45,31 @@ pub fn admit_npkg_keyless(
         expected_spec_id,
         expected_symbols,
     };
+    let binding = load_verified_npkg_for_current_host(&npkg_bytes, &auth)?;
+    debug_assert_eq!(binding.unverified_text_bytes(), 0);
+    Ok(binding)
+}
+
+/// Keyless admission from a `noble-pinned-spec-manifest/v2` pin file (e.g. the bundle's
+/// `pins/spec-pins.json`). v1 pin files, which carry no offsets, are rejected.
+pub fn admit_npkg_keyless_from_pin_file(
+    npkg_path: &Path,
+    pins_path: &Path,
+    expected_spec_id: [u8; 32],
+) -> Result<VerifiedNpkgBinding, EmbedError> {
+    let pins_json = fs::read_to_string(pins_path).map_err(|e| {
+        EmbedError::new(
+            "E_CONSUMER_IO",
+            format!("failed reading {}: {e}", pins_path.display()),
+        )
+    })?;
+    let npkg_bytes = fs::read(npkg_path).map_err(|e| {
+        EmbedError::new(
+            "E_CONSUMER_IO",
+            format!("failed reading {}: {e}", npkg_path.display()),
+        )
+    })?;
+    let auth = parse_pinned_spec_manifest_for_embed(&pins_json, expected_spec_id)?;
     let binding = load_verified_npkg_for_current_host(&npkg_bytes, &auth)?;
     debug_assert_eq!(binding.unverified_text_bytes(), 0);
     Ok(binding)

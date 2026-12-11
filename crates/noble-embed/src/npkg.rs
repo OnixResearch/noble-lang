@@ -61,7 +61,12 @@ pub const NFAT_PAYLOAD_MAGIC: [u8; 8] = *b"NFAT\x01\x00\x00\x00";
 pub const NFAT_PAYLOAD_HEADER_SIZE: usize = 16;
 pub const NFAT_SLICE_RECORD_SIZE: usize = 64;
 
-pub const NPKG_PINNED_SPEC_MANIFEST_SCHEMA: &str = "noble-pinned-spec-manifest/v1";
+/// Consumer pin manifest read by [`parse_pinned_spec_manifest_for_embed`]; the same file
+/// `noble-witness-check verify-npkg --pinned-spec-manifest` reads.
+pub const NPKG_PINNED_SPEC_MANIFEST_SCHEMA: &str = "noble-pinned-spec-manifest/v2";
+/// Superseded pin schema without per-symbol offsets; rejected with
+/// `E_EMBED_PINNED_SPEC_V1_REJECTED`.
+pub const NPKG_PINNED_SPEC_MANIFEST_SCHEMA_V1: &str = "noble-pinned-spec-manifest/v1";
 pub const NPKG_LMS_SIGNING_DOMAIN: &str = "noble-lms-npkg/v1";
 pub const NPKG_LMS_ENVELOPE_SCHEMA: &str = "noble-lms-npkg-envelope/v1";
 pub const LMS_H10_NPKG_SIGNATURE_KIND: &str = "lms_shake_m32_h10_cnsa2";
@@ -404,17 +409,37 @@ impl HostIsaCaps {
     }
 }
 
+/// One consumer-pinned exported symbol under [`EmbedAuthPolicy::KeylessPinnedSpec`]: the exact
+/// executable bytes and where they sit.
+///
+/// `exec_offset` counts from the start of the selected ISA slice's `exec_text`; in a single-ISA
+/// package that equals the absolute `exec_text` offset, so one pin file fits both a single-ISA
+/// package and the same code inside a fat package's slice. Offsets are pinned because composed
+/// kernels reach each other through relative `call rel32` displacements: identical symbol bytes
+/// moved by inserted alignment padding would land those calls mid-function.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PinnedSymbolCode {
+    /// BLAKE3 of the symbol's exact executable bytes (`artifact_blake3` in the v2 manifest).
+    pub text_blake3: [u8; 32],
+    /// Byte offset of the symbol from the start of the selected slice's `exec_text`.
+    pub exec_offset: u32,
+}
+
 /// Closed authentication policy for native `.npkg` admission in `noble-embed`.
 ///
 /// Unauthenticated loading is statically unrepresentable.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EmbedAuthPolicy {
-    /// Keyless zero-trust verification: pins the canonical container `spec_id` AND exact
-    /// per-symbol 32-byte BLAKE3 digests of verified executable symbol bytes (zero keys,
-    /// zero ceremony — matching `noble-witness-check --pinned-spec-manifest`).
+    /// Keyless verification (zero keys, zero ceremony). Pins the container `spec_id` and, for
+    /// every symbol the selected host slice exports, its exact code bytes and slice-relative
+    /// offset. A keyless package carries no signature and its other digests can be recomputed by
+    /// whoever builds it, so these consumer pins are what authenticate the code; the `spec_id`
+    /// check only matches a public label. [`parse_pinned_spec_manifest_for_embed`] builds this
+    /// from the same `noble-pinned-spec-manifest/v2` file as
+    /// `noble-witness-check verify-npkg --pinned-spec-manifest`.
     KeylessPinnedSpec {
         expected_spec_id: [u8; 32],
-        expected_symbols: BTreeMap<String, [u8; 32]>,
+        expected_symbols: BTreeMap<String, PinnedSymbolCode>,
     },
     /// Post-quantum NIST SP 800-208 LMS (`LMS_SHAKE_M32_H5` or `LMS_SHAKE_M32_H10` +
     /// `LMOTS_SHAKE_N32_W8`) verification against a caller-pinned public key.
@@ -553,16 +578,41 @@ struct UntrustedPinnedSpecManifest {
     abi_id: Option<String>,
     #[serde(default = "default_none")]
     contract_id: Option<String>,
-    symbols: BTreeMap<String, String>,
+    symbols: BTreeMap<String, UntrustedPinnedSymbol>,
 }
 
-/// Parses a strict-JSON `noble-pinned-spec-manifest/v1` document (rejecting duplicate keys
-/// and unknown fields) into [`EmbedAuthPolicy::KeylessPinnedSpec`].
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UntrustedPinnedSymbol {
+    spec_id: String,
+    artifact_blake3: String,
+    exec_offset: u32,
+}
+
+/// Parses a strict-JSON `noble-pinned-spec-manifest/v2` document (rejecting duplicate keys,
+/// unknown fields, and v1 pins without offsets) into [`EmbedAuthPolicy::KeylessPinnedSpec`].
+///
+/// Each symbol's `artifact_blake3` and `exec_offset` become its [`PinnedSymbolCode`], which the
+/// loader enforces. `noble-embed` does not parse witness receipts, so the per-symbol `spec_id`
+/// and the optional `abi_id` / `contract_id` are only checked for form here; check them against
+/// the package's receipts with `noble-witness-check verify-npkg --pinned-spec-manifest`.
 pub fn parse_pinned_spec_manifest_for_embed(
     manifest_json: &str,
     expected_spec_id: [u8; 32],
 ) -> Result<EmbedAuthPolicy, EmbedError> {
     let val = parse_strict_json_object(manifest_json)?;
+    // Name v1 before decoding: its `symbols` values are bare digest strings with no offsets.
+    let schema_field = val.get("schema").and_then(serde_json::Value::as_str);
+    if schema_field == Some(NPKG_PINNED_SPEC_MANIFEST_SCHEMA_V1) {
+        return Err(EmbedError::new(
+            "E_EMBED_PINNED_SPEC_V1_REJECTED",
+            format!(
+                "`{NPKG_PINNED_SPEC_MANIFEST_SCHEMA_V1}` pins do not fix symbol offsets, so the same symbol bytes \
+                 can be re-laid-out; regenerate the pins as `{NPKG_PINNED_SPEC_MANIFEST_SCHEMA}` with per-symbol \
+                 `spec_id`, `artifact_blake3` and `exec_offset`"
+            ),
+        ));
+    }
     let parsed: UntrustedPinnedSpecManifest = serde_json::from_value(val).map_err(|e| {
         EmbedError::new(
             "E_EMBED_PINNED_SPEC_INVALID",
@@ -605,7 +655,7 @@ pub fn parse_pinned_spec_manifest_for_embed(
     }
 
     let mut expected_symbols = BTreeMap::new();
-    for (name, digest_hex) in symbols {
+    for (name, entry) in symbols {
         if expected_symbols.len() >= max_syms {
             return Err(EmbedError::new(
                 "E_EMBED_PINNED_SPEC_INVALID",
@@ -618,8 +668,21 @@ pub fn parse_pinned_spec_manifest_for_embed(
                 format!("invalid symbol name `{name}` in pinned spec manifest"),
             ));
         }
-        let digest = decode_hex_32(&digest_hex, "pinned_spec_manifest.symbols")?;
-        expected_symbols.insert(name, digest);
+        let UntrustedPinnedSymbol {
+            spec_id,
+            artifact_blake3,
+            exec_offset,
+        } = entry;
+        let _ = decode_hex_32(&spec_id, "pinned_spec_manifest.symbols.spec_id")?;
+        let text_blake3 =
+            decode_hex_32(&artifact_blake3, "pinned_spec_manifest.symbols.artifact_blake3")?;
+        expected_symbols.insert(
+            name,
+            PinnedSymbolCode {
+                text_blake3,
+                exec_offset,
+            },
+        );
     }
 
     Ok(EmbedAuthPolicy::KeylessPinnedSpec {
@@ -2588,12 +2651,16 @@ pub fn load_verified_npkg(
                         format!("duplicate exported symbol `{}` during KeylessPinnedSpec check", sym.name),
                     ));
                 }
-                let Some(expected_hash) = expected_symbols.get(&sym.name) else {
+                let Some(pin) = expected_symbols.get(&sym.name) else {
                     return Err(EmbedError::new(
                         "E_EMBED_NPKG_UNPINNED_SYMBOL",
                         format!("exported symbol `{}` is not pinned in KeylessPinnedSpec", sym.name),
                     ));
                 };
+                let PinnedSymbolCode {
+                    text_blake3: ref expected_hash,
+                    exec_offset: expected_offset,
+                } = *pin;
                 let actual_hash = decode_hex_32(&sym.text_blake3, "sym.text_blake3")?;
                 if actual_hash != *expected_hash {
                     return Err(EmbedError::new(
@@ -2603,6 +2670,20 @@ pub fn load_verified_npkg(
                             sym.name,
                             sym.text_blake3,
                             encode_hex(expected_hash)
+                        ),
+                    ));
+                }
+                // Same bytes elsewhere in the slice would retarget relative calls between symbols.
+                let slice_offset = u64::from(sym.exec_offset)
+                    .checked_sub(selected_slice.exec_offset)
+                    .and_then(|rel| u32::try_from(rel).ok());
+                if slice_offset != Some(expected_offset) {
+                    return Err(EmbedError::new(
+                        "E_EMBED_NPKG_SYMBOL_OFFSET_MISMATCH",
+                        format!(
+                            "symbol `{}` sits at exec_text offset {} (slice starts at {}), \
+                             but is pinned at slice offset {expected_offset}",
+                            sym.name, sym.exec_offset, selected_slice.exec_offset
                         ),
                     ));
                 }
@@ -3227,10 +3308,16 @@ mod tests {
             Some(&approval_h5),
         );
 
-        // 1. Positive v1 KeylessPinnedSpec via manifest helper
+        // 1. Positive single-ISA v1 package under KeylessPinnedSpec via the v2 manifest helper
         let pinned_manifest = serde_json::json!({
             "schema": NPKG_PINNED_SPEC_MANIFEST_SCHEMA,
-            "symbols": { "noble_zero": encode_hex(&fn_body_b3) }
+            "symbols": {
+                "noble_zero": {
+                    "spec_id": encode_hex(&spec_id),
+                    "artifact_blake3": encode_hex(&fn_body_b3),
+                    "exec_offset": 0
+                }
+            }
         })
         .to_string();
         let keyless_policy =
@@ -3309,7 +3396,13 @@ mod tests {
 
         // KeylessPinnedSpec on fat multi-ISA selects host-specific slice & pins its symbol bytes
         let mut syms_avx512 = BTreeMap::new();
-        syms_avx512.insert("noble_demo_tag".to_string(), avx512_b3);
+        syms_avx512.insert(
+            "noble_demo_tag".to_string(),
+            PinnedSymbolCode {
+                text_blake3: avx512_b3,
+                exec_offset: 0,
+            },
+        );
         let bound_fat_keyless_512 = load_verified_npkg(
             &fat_h10,
             &EmbedAuthPolicy::KeylessPinnedSpec {
@@ -3322,7 +3415,15 @@ mod tests {
         assert_eq!(bound_fat_keyless_512.selected_slice().isa_profile(), IsaProfile::X86_64Avx512Vl);
 
         let mut syms_base = BTreeMap::new();
-        syms_base.insert("noble_demo_tag".to_string(), base_b3);
+        // Pins are slice-relative: the baseline slice starts past the avx512/avx2 slices, yet its
+        // symbol is pinned at offset 0, exactly as in a single-ISA baseline package.
+        syms_base.insert(
+            "noble_demo_tag".to_string(),
+            PinnedSymbolCode {
+                text_blake3: base_b3,
+                exec_offset: 0,
+            },
+        );
         let bound_fat_keyless_base = load_verified_npkg(
             &fat_h10,
             &EmbedAuthPolicy::KeylessPinnedSpec {
@@ -3333,6 +3434,17 @@ mod tests {
         )
         .expect("fat keyless baseline succeeds");
         assert_eq!(bound_fat_keyless_base.selected_slice().isa_profile(), IsaProfile::X86_64Baseline);
+        let base_slice_start = bound_fat_keyless_base.selected_slice().exec_offset();
+        assert!(base_slice_start > 0, "baseline slice must not start at exec_text offset 0");
+        assert_eq!(
+            u64::from(
+                bound_fat_keyless_base
+                    .lookup_symbol("noble_demo_tag")
+                    .expect("baseline symbol")
+                    .exec_offset()
+            ),
+            base_slice_start
+        );
 
         // === NEGATIVE EXPLOIT CONTROLS ===
 
@@ -3350,7 +3462,13 @@ mod tests {
 
         // N2. Wrong pinned spec_id MUST fail closed
         let mut syms_avx2 = BTreeMap::new();
-        syms_avx2.insert("noble_demo_tag".to_string(), avx2_b3);
+        syms_avx2.insert(
+            "noble_demo_tag".to_string(),
+            PinnedSymbolCode {
+                text_blake3: avx2_b3,
+                exec_offset: 0,
+            },
+        );
         let err_spec = load_verified_npkg(
             &fat_h10,
             &EmbedAuthPolicy::KeylessPinnedSpec {
@@ -3364,7 +3482,13 @@ mod tests {
 
         // N3. Wrong pinned symbol digest MUST fail closed
         let mut wrong_syms = BTreeMap::new();
-        wrong_syms.insert("noble_demo_tag".to_string(), [0xEEu8; 32]);
+        wrong_syms.insert(
+            "noble_demo_tag".to_string(),
+            PinnedSymbolCode {
+                text_blake3: [0xEEu8; 32],
+                exec_offset: 0,
+            },
+        );
         let err_sym_b3 = load_verified_npkg(
             &fat_h10,
             &EmbedAuthPolicy::KeylessPinnedSpec {
@@ -3375,6 +3499,27 @@ mod tests {
         )
         .expect_err("wrong pinned symbol digest must fail closed");
         assert_eq!(err_sym_b3.code, "E_EMBED_NPKG_SYMBOL_DIGEST_MISMATCH");
+
+        // N3b. Right bytes pinned at the absolute exec_text offset instead of the slice-relative
+        // one MUST fail closed: pins name a place inside the slice, not inside the fat container.
+        let mut absolute_syms = BTreeMap::new();
+        absolute_syms.insert(
+            "noble_demo_tag".to_string(),
+            PinnedSymbolCode {
+                text_blake3: base_b3,
+                exec_offset: u32::try_from(base_slice_start).expect("slice start fits u32"),
+            },
+        );
+        let err_sym_off = load_verified_npkg(
+            &fat_h10,
+            &EmbedAuthPolicy::KeylessPinnedSpec {
+                expected_spec_id: spec_id,
+                expected_symbols: absolute_syms,
+            },
+            HostIsaCaps::x86_64_baseline(),
+        )
+        .expect_err("absolute-offset pin must fail closed");
+        assert_eq!(err_sym_off.code, "E_EMBED_NPKG_SYMBOL_OFFSET_MISMATCH");
 
         // N4. Wrong LMS pubkey MUST fail closed
         let err_pk = load_verified_npkg(
