@@ -30,8 +30,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::loader_view::{has_dynsym_section, verify_dynamic_exports, ExpectedExport};
 use crate::{
-    decode_hex_32, load_admitted_boundary_package_pinned, parse_strict_json_object, read_i64_le,
-    read_u16_le, read_u32_le, read_u64_le, ContractPin, EmbedError, BOUNDARY_PACKAGE_SCHEMA,
+    canonical_boundary_package_signing_message, decode_hex_32, load_admitted_boundary_package_pinned,
+    parse_strict_json_object, read_i64_le, read_u16_le, read_u32_le, read_u64_le,
+    BoundaryPackageSigningInputs, ContractPin, EmbedError, UntrustedBoundaryPackageLmsEnvelope,
+    BOUNDARY_PACKAGE_LMS_ENVELOPE_SCHEMA, BOUNDARY_PACKAGE_SCHEMA,
 };
 
 pub const NPKG_MAGIC: [u8; 8] = *b"NPKG\x01\x00\x00\x00";
@@ -448,6 +450,11 @@ pub enum EmbedAuthPolicy {
     /// Post-quantum NIST SP 800-208 LMS (`LMS_SHAKE_M32_H5` or `LMS_SHAKE_M32_H10` +
     /// `LMOTS_SHAKE_N32_W8`) verification against a caller-pinned public key.
     /// Zero classical Ed25519/RSA/ECDSA.
+    ///
+    /// The `.npkg` approval section may hold a `noble-lms-npkg-envelope/v1` (signs every container
+    /// digest); a bare `noble-lms-boundary-package-envelope/v1`, as the release packer writes it
+    /// (signs the ELF payload, the identities, the executable text and the static stack bound;
+    /// single-ISA only); or a full `boundary-package/v1` document (single-ISA only).
     PinnedLmsPublicKey(LmsPublicKey),
 }
 
@@ -2112,6 +2119,8 @@ fn verify_npkg_lms_approval(
     header: &ParsedHeader,
     is_fat: bool,
     payload_slice: &[u8],
+    exec_text: &[u8],
+    slices: &[VerifiedNpkgIsaSlice],
     approval_slice: &[u8],
     pinned_pubkey: &LmsPublicKey,
 ) -> Result<(&'static str, String, u32), EmbedError> {
@@ -2268,12 +2277,145 @@ fn verify_npkg_lms_approval(
             bound.lms_authenticated_pubkey_hex().to_string(),
             bound.lms_leaf_index_q(),
         ))
+    } else if schema_str == BOUNDARY_PACKAGE_LMS_ENVELOPE_SCHEMA {
+        let ([slice], false) = (slices, is_fat) else {
+            return Err(EmbedError::new(
+                "E_EMBED_LMS_INVALID_ENVELOPE",
+                format!("`{BOUNDARY_PACKAGE_LMS_ENVELOPE_SCHEMA}` approvals sign one ELF payload; fat .npkg files need `{NPKG_LMS_ENVELOPE_SCHEMA}`"),
+            ));
+        };
+        verify_boundary_envelope_approval(header, exec_text, slice, strict_val, pinned_pubkey)
     } else {
         Err(EmbedError::new(
             "E_EMBED_LMS_INVALID_ENVELOPE",
             format!("unsupported .npkg approval schema `{schema_str}`"),
         ))
     }
+}
+
+/// A bare `noble-lms-boundary-package-envelope/v1` approval, the form the release packer writes and
+/// `noble-witness-check verify-npkg` checks.
+///
+/// Its signature covers the ELF payload (`so_blake3`), the three identities, the executable text
+/// (`symbol_text_blake3`), the package's static stack bound, and attested proof digests
+/// (`dossier_blake3`, `impl_cert_blake3`, `merkle_v2_blake3`, `receipt_blake3`, `claim_id`) that
+/// `noble-embed` cannot check without the receipts. It does not cover the container's symbol table
+/// or metadata: the loader has already tied the symbol table to the signed payload's dynamic
+/// exports, and this check ties the slice's stack bound to the signed one. Per-symbol stack bounds
+/// are not individually signed.
+fn verify_boundary_envelope_approval(
+    header: &ParsedHeader,
+    exec_text: &[u8],
+    slice: &VerifiedNpkgIsaSlice,
+    envelope_json: serde_json::Value,
+    pinned_pubkey: &LmsPublicKey,
+) -> Result<(&'static str, String, u32), EmbedError> {
+    let envelope: UntrustedBoundaryPackageLmsEnvelope = serde_json::from_value(envelope_json).map_err(|e| {
+        EmbedError::new(
+            "E_EMBED_LMS_INVALID_ENVELOPE",
+            format!("invalid `{BOUNDARY_PACKAGE_LMS_ENVELOPE_SCHEMA}` envelope: {e}"),
+        )
+    })?;
+    let UntrustedBoundaryPackageLmsEnvelope {
+        schema,
+        signature_kind,
+        spec_id,
+        contract_id,
+        abi_id,
+        dossier_blake3,
+        so_blake3,
+        impl_cert_blake3,
+        merkle_v2_blake3,
+        static_stack_bound_bytes,
+        receipt_blake3,
+        symbol_text_blake3,
+        claim_id,
+        lms_signature_hex,
+    } = envelope;
+    if schema != BOUNDARY_PACKAGE_LMS_ENVELOPE_SCHEMA {
+        return Err(EmbedError::new("E_EMBED_LMS_INVALID_ENVELOPE", "unexpected LMS envelope schema"));
+    }
+    if signature_kind != LMS_DOSSIER_APPROVAL_SIGNATURE_KIND
+        || pinned_pubkey.tree_height() != LmsTreeHeight::H5
+    {
+        return Err(EmbedError::new(
+            "E_EMBED_LMS_SIGNATURE_INVALID",
+            format!(
+                "boundary envelope signature_kind `{signature_kind}` needs `{LMS_DOSSIER_APPROVAL_SIGNATURE_KIND}` and an H5 public key (pinned key is {:?})",
+                pinned_pubkey.tree_height()
+            ),
+        ));
+    }
+    let inputs = BoundaryPackageSigningInputs {
+        spec_id: decode_hex_32(&spec_id, "lms_envelope.spec_id")?,
+        contract_id: decode_hex_32(&contract_id, "lms_envelope.contract_id")?,
+        abi_id: decode_hex_32(&abi_id, "lms_envelope.abi_id")?,
+        dossier_blake3: decode_hex_32(&dossier_blake3, "lms_envelope.dossier_blake3")?,
+        so_blake3: decode_hex_32(&so_blake3, "lms_envelope.so_blake3")?,
+        impl_cert_blake3: decode_hex_32(&impl_cert_blake3, "lms_envelope.impl_cert_blake3")?,
+        merkle_v2_blake3: decode_hex_32(&merkle_v2_blake3, "lms_envelope.merkle_v2_blake3")?,
+        static_stack_bound_bytes,
+        receipt_blake3: decode_hex_32(&receipt_blake3, "lms_envelope.receipt_blake3")?,
+        symbol_text_blake3: decode_hex_32(&symbol_text_blake3, "lms_envelope.symbol_text_blake3")?,
+        claim_id: decode_hex_32(&claim_id, "lms_envelope.claim_id")?,
+    };
+
+    // `header.artifact_blake3` is already proven to be the BLAKE3 of the payload bytes.
+    let identities_match = inputs.spec_id == header.spec_id
+        && inputs.contract_id == header.contract_id
+        && inputs.abi_id == header.abi_id
+        && inputs.so_blake3 == header.artifact_blake3;
+    let stack_bound_matches = inputs.static_stack_bound_bytes == u64::from(slice.stack_bound_bytes)
+        && slice.symbols.iter().all(|sym| sym.stack_bound_bytes <= slice.stack_bound_bytes);
+    if !identities_match
+        || !stack_bound_matches
+        || !signed_text_matches(exec_text, slice, &inputs.symbol_text_blake3)?
+    {
+        return Err(EmbedError::new(
+            "E_EMBED_LMS_BINDING_MISMATCH",
+            "boundary-package envelope disagrees with the .npkg header, executable text or stack bound",
+        ));
+    }
+
+    let sig = LmsSignature::from_hex(&lms_signature_hex).map_err(|e| {
+        EmbedError::new(
+            "E_EMBED_LMS_SIGNATURE_INVALID",
+            format!("malformed SP 800-208 LMS signature: {e}"),
+        )
+    })?;
+    let signing_msg = canonical_boundary_package_signing_message(&inputs);
+    let verified_lms = verify_lms_signature(pinned_pubkey, &sig, &signing_msg)
+        .map_err(|e| {
+            EmbedError::new(
+                "E_EMBED_LMS_SIGNATURE_INVALID",
+                format!("SP 800-208 LMS boundary-package signature verification failed: {e}"),
+            )
+        })?;
+    Ok(("pinned_lms_h5", pinned_pubkey.to_hex(), verified_lms.leaf_index_q()))
+}
+
+/// `symbol_text_blake3` names the executable text up to the end of the last symbol, or, when
+/// alignment padding follows it, the whole text (the rule `noble-witness-check` applies).
+fn signed_text_matches(
+    exec_text: &[u8],
+    slice: &VerifiedNpkgIsaSlice,
+    signed: &[u8; 32],
+) -> Result<bool, EmbedError> {
+    let mut text_end = 0u64;
+    for sym in &slice.symbols {
+        let end = u64::from(sym.exec_offset)
+            .checked_add(u64::from(sym.size_bytes))
+            .and_then(|end| end.checked_sub(slice.exec_offset))
+            .ok_or_else(|| EmbedError::new("E_EMBED_NPKG_SYMBOL_FORGED", "symbol span overflow"))?;
+        text_end = text_end.max(end);
+    }
+    let text_end = usize::try_from(text_end)
+        .map_err(|_| EmbedError::new("E_EMBED_NPKG_SYMBOL_FORGED", "symbol span overflows usize"))?;
+    let symbols_text = exec_text
+        .get(..text_end)
+        .ok_or_else(|| EmbedError::new("E_EMBED_NPKG_SYMBOL_FORGED", "symbol span exceeds exec_text"))?;
+    Ok(blake3::hash(symbols_text).as_bytes() == signed
+        || (text_end < exec_text.len() && blake3::hash(exec_text).as_bytes() == signed))
 }
 
 /// Loads, verifies, authenticates, and dispatches a single-ISA v1 or multi-ISA fat `.npkg`
@@ -2772,6 +2914,8 @@ pub fn load_verified_npkg(
                 &reconstructed_header,
                 is_fat,
                 payload_slice,
+                exec_text_slice,
+                &available_slices,
                 approval_slice,
                 pinned_pubkey,
             )?;
