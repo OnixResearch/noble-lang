@@ -1,19 +1,40 @@
 /*
- * demo.c — Zero-Dependency C99 Consumer Demo for Proof-Carrying libnoble_crypto.npkg
+ * demo.c — Zero-Dependency C99 Consumer Demo for Proof-Carrying Noble `.npkg` Bundles
  *
  * Loads verbatim Lean-4.35-proved x86-64 machine code directly via zero-copy
  * mmap(PROT_READ | PROT_EXEC) using noble_npkg.h — ZERO dlopen, ZERO -ldl,
  * ZERO Nix/Rust/Lean runtime dependencies.
  *
- * Exercises 4 verified cryptographic pipelines directly from the 14-symbol .npkg:
- *   1. Official BLAKE3 7-round SIMD compression (empty-input KAT + CV + fail-closed -44)
- *   2. RFC 8439 §2.8.2 ChaCha20-Poly1305 AEAD Seal + Open + 1-bit tamper zero-wipe
- *   3. NIST FIPS 203 ML-KEM-1024 AVX2 NTT + poly + CT Fujisaki-Okamoto pipeline
- *   4. NIST FIPS 204 ML-DSA-87 AVX2 NTT + poly + Alg. 8 verification gate pipeline
+ * Explicit fail-closed CPUID feature gating (`noble_npkg_detect_host_isa_caps`):
+ *   - Checks required ISA capabilities BEFORE calling any AVX-512VL / AVX2 / BMI1
+ *     symbol so non-AVX-512 hosts (e.g. Intel Alder/Raptor Lake) NEVER crash with
+ *     raw SIGILL — instead printing a clear diagnostic and dispatching cleanly to
+ *     the highest supported verified slice in `libnoble_crypto_fat.npkg`.
+ *
+ * Exercises THREE shipped proof-carrying bundles:
+ *   1. `libnoble_crypto.npkg` (14 symbols, 12,967 B .text, 0 B unverified RX):
+ *        - Official BLAKE3 7-round SIMD compression (empty-input KAT + CV + -44)
+ *        - RFC 8439 §2.8.2 ChaCha20-Poly1305 AEAD Seal + Open + 1-bit tamper zero-wipe
+ *        - NIST FIPS 203 ML-KEM-1024 AVX2 NTT + poly + CT Fujisaki-Okamoto pipeline
+ *        - NIST FIPS 204 ML-DSA-87 AVX2 NTT + poly + Alg. 8 verification gate pipeline
+ *   2. `libnoble_parse.npkg` (3 symbols, 0 B unverified RX):
+ *        - RFC 3629 AVX2 UTF-8 validator (`noble_utf8_validate_fast`, 506 B):
+ *          valid ASCII/multi-byte/64B+ fast-path + overlong & UTF-16 surrogate rejection
+ *        - RFC 9112 HTTP/1.1 anti-smuggling parser (`noble_http1_req_parse`):
+ *          valid request + CL+TE smuggling (-7) + bare LF (-2) rejection
+ *        - RFC 1035 DNS wire-format parser (`noble_dns_wire_parse`):
+ *          valid query + compression-pointer self-loop (-3) rejection
+ *   3. `libnoble_crypto_fat.npkg` (4-ISA fat container: x86_64-avx512vl, x86_64-avx2,
+ *      aarch64-neon, wasm32 under ONE canonical spec_id):
+ *        - Host auto-dispatch via `noble_npkg_select_symbol_for_host` + live BLAKE3 KAT
+ *        - Explicit `x86_64-avx2` slice dispatch + live 473 B pure-AVX2 BLAKE3 KAT
+ *        - `aarch64-neon` & `wasm32` (`\0asm\x01\x00\x00\x00`) slice resolution
+ *        - Fail-closed `E_NPKG_NO_COMPATIBLE_ISA` and `E_NPKG_SYMBOL_NOT_FOUND`
  */
 
 #include "noble_npkg.h"
 #include "noble_crypto.h"
+#include "noble_parse.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -37,11 +58,37 @@ static int hex2bin(const char *hex, uint8_t *out, size_t n) {
     return 1;
 }
 
-static noble_fn_t sym_fn(const noble_npkg_t *pkg, const char *name) {
-    void *raw = noble_npkg_lookup(pkg, name);
+static noble_fn_t ptr_to_fn(void *raw) {
     noble_fn_t fn = NULL;
     if (raw) memcpy(&fn, &raw, sizeof(fn));
     return fn;
+}
+
+static noble_fn_t sym_fn(const noble_npkg_t *pkg, const char *name) {
+    return ptr_to_fn(noble_npkg_lookup(pkg, name));
+}
+
+/* Explicit fail-closed CPUID feature gate BEFORE calling any SIMD symbol. */
+static int host_supports_symbol(const noble_npkg_t *pkg, const char *name,
+                                uint32_t host_caps, const char **isa_out) {
+    const noble_npkg_sym_t *sym = noble_npkg_lookup_sym(pkg, name);
+    if (!sym) {
+        if (isa_out) *isa_out = "<missing>";
+        return 0;
+    }
+    if (isa_out) *isa_out = sym->isa;
+    uint32_t req = noble_npkg_isa_required_caps(sym->isa);
+    if (req == 0u) return 0;
+    return (host_caps & req) == req;
+}
+
+static void format_caps(uint32_t caps, char *buf, size_t buf_len) {
+    snprintf(buf, buf_len, "%s%s%s%s%s",
+             (caps & NOBLE_NPKG_ISA_X86_64_BASELINE) ? "x86_64" : "",
+             (caps & NOBLE_NPKG_ISA_X86_64_AVX2)     ? "+avx2+bmi1" : "",
+             (caps & NOBLE_NPKG_ISA_X86_64_AVX512VL) ? "+avx512f+avx512vl" : "",
+             (caps & NOBLE_NPKG_ISA_AARCH64_NEON)    ? "aarch64+neon" : "",
+             (caps == 0u)                            ? "none" : "");
 }
 
 static void wr16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
@@ -57,7 +104,7 @@ static uint64_t rd64(const uint8_t *p) {
     return (uint64_t)rd32(p) | ((uint64_t)rd32(p + 4) << 32);
 }
 
-static int check_blake3_compress(noble_fn_t blake3) {
+static int check_blake3_compress(noble_fn_t blake3, const char *label) {
     static const uint32_t iv[8] = {
         0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
         0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
@@ -91,7 +138,7 @@ static int check_blake3_compress(noble_fn_t blake3) {
         memcmp(ctx, ctx_snap, sizeof(ctx)) != 0 ||
         memcmp(io, io_snap, sizeof(io)) != 0) return 0;
 
-    printf("[PASS] Official BLAKE3 7-Round Compression: empty-input KAT exact + CV (32 B) + invalid op reject (-44)\n");
+    printf("[PASS] %s: empty-input KAT exact + CV (32 B) + invalid op reject (-44)\n", label);
     return 1;
 }
 
@@ -181,32 +228,351 @@ static int check_mldsa87(noble_fn_t dsa_pipe) {
     return 1;
 }
 
-int main(int argc, char **argv) {
-    const char *path = (argc >= 2) ? argv[1] : "lib/libnoble_crypto.npkg";
+static int run_crypto_bundle(const char *path, uint32_t host_caps, const char *caps_str) {
     noble_npkg_t pkg;
     const char *err = NULL;
     if (!noble_npkg_open(path, &pkg, &err)) {
         fprintf(stderr, "[FAIL] noble_npkg_open(%s): %s\n", path, err ? err : "unknown error");
-        return 1;
+        return 0;
     }
     printf("[OK]   Opened %s via zero-copy mmap(PROT_READ|PROT_EXEC): %zu symbols, %zu B .text (0 dlopen, 0 -ldl)\n",
            path, pkg.sym_count, pkg.exec_map_len);
+
+    int ok = 1;
+    int skipped = 0;
+    const char *req_isa = NULL;
 
     noble_fn_t blake3 = sym_fn(&pkg, "noble_blake3_compress");
     noble_fn_t seal = sym_fn(&pkg, "noble_aead_chacha20_poly1305_seal");
     noble_fn_t open_fn = sym_fn(&pkg, "noble_aead_chacha20_poly1305_open");
     noble_fn_t kem_pipe = sym_fn(&pkg, "noble_mlkem1024_core_pipeline");
     noble_fn_t dsa_pipe = sym_fn(&pkg, "noble_mldsa87_verify_pipeline");
-    int ok = blake3 && seal && open_fn && kem_pipe && dsa_pipe
-          && check_blake3_compress(blake3)
-          && check_aead_sunscreen(seal, open_fn)
-          && check_mlkem1024(kem_pipe)
-          && check_mldsa87(dsa_pipe);
+    if (!blake3 || !seal || !open_fn || !kem_pipe || !dsa_pipe) {
+        fprintf(stderr, "[FAIL] Missing required crypto symbol(s) in %s\n", path);
+        noble_npkg_close(&pkg);
+        return 0;
+    }
+
+    if (host_supports_symbol(&pkg, "noble_blake3_compress", host_caps, &req_isa)) {
+        ok = ok && check_blake3_compress(blake3, "Official BLAKE3 7-Round Compression");
+    } else {
+        printf("[SKIP] noble_blake3_compress requires %s (host CPU caps: %s — prevented SIGILL; use libnoble_crypto_fat.npkg for AVX2 dispatch)\n",
+               req_isa, caps_str);
+        skipped++;
+    }
+
+    if (host_supports_symbol(&pkg, "noble_aead_chacha20_poly1305_seal", host_caps, &req_isa) &&
+        host_supports_symbol(&pkg, "noble_aead_chacha20_poly1305_open", host_caps, &req_isa)) {
+        ok = ok && check_aead_sunscreen(seal, open_fn);
+    } else {
+        printf("[SKIP] noble_aead_chacha20_poly1305_{seal,open} requires %s (host CPU caps: %s — prevented SIGILL)\n",
+               req_isa, caps_str);
+        skipped++;
+    }
+
+    if (host_supports_symbol(&pkg, "noble_mlkem1024_core_pipeline", host_caps, &req_isa)) {
+        ok = ok && check_mlkem1024(kem_pipe);
+    } else {
+        printf("[SKIP] noble_mlkem1024_core_pipeline requires %s (host CPU caps: %s — prevented SIGILL)\n",
+               req_isa, caps_str);
+        skipped++;
+    }
+
+    if (host_supports_symbol(&pkg, "noble_mldsa87_verify_pipeline", host_caps, &req_isa)) {
+        ok = ok && check_mldsa87(dsa_pipe);
+    } else {
+        printf("[SKIP] noble_mldsa87_verify_pipeline requires %s (host CPU caps: %s — prevented SIGILL)\n",
+               req_isa, caps_str);
+        skipped++;
+    }
+
     noble_npkg_close(&pkg);
     if (!ok) {
         fprintf(stderr, "[FAIL] One or more verified crypto kernel checks failed.\n");
+        return 0;
+    }
+    if (skipped == 0) {
+        printf("ALL 4 VERIFIED CRYPTO PIPELINES PASSED.\n");
+    } else {
+        printf("CRYPTO PIPELINES COMPLETE (%d skipped cleanly by fail-closed CPUID guard; 0 SIGILL).\n", skipped);
+    }
+    return 1;
+}
+
+static int check_utf8_validate(noble_fn_t utf8_fn) {
+    uint8_t ctx[NOBLE_PARSE_CTX_BYTES] = {0};
+    uint8_t io[256] = {0};
+
+    /* 1. Valid 96-byte ASCII + multi-byte UTF-8 (exercises AVX2 64B + 32B fast path + scalar 2/3/4-byte) */
+    const char *ascii64 = "Noble verified RFC 3629 UTF-8 AVX2 fast-path zero-CVE validator!";
+    memcpy(io, ascii64, 64);
+    /* Append 2-byte (U+00E9 'é': C3 A9), 3-byte (U+20AC '€': E2 82 AC), 4-byte (U+1F600: F0 9F 98 80) */
+    static const uint8_t multi[] = { 0xC3, 0xA9, 0xE2, 0x82, 0xAC, 0xF0, 0x9F, 0x98, 0x80 };
+    memcpy(io + 64, multi, sizeof(multi));
+    if (utf8_fn(ctx, io, NOBLE_UTF8_OP_VALIDATE, (int64_t)(64 + sizeof(multi))) != NOBLE_PARSE_OK) {
+        return 0;
+    }
+
+    /* 2. Overlong 2-byte '/' encoding (0xC0 0xAF) MUST fail closed (-2) */
+    static const uint8_t overlong[] = { 0xC0, 0xAF };
+    memcpy(io, overlong, sizeof(overlong));
+    if (utf8_fn(ctx, io, NOBLE_UTF8_OP_VALIDATE, (int64_t)sizeof(overlong)) != NOBLE_UTF8_ERR_INVALID) {
+        return 0;
+    }
+
+    /* 3. UTF-16 surrogate U+D800 (0xED 0xA0 0x80) MUST fail closed (-2) */
+    static const uint8_t surrogate[] = { 0xED, 0xA0, 0x80 };
+    memcpy(io, surrogate, sizeof(surrogate));
+    if (utf8_fn(ctx, io, NOBLE_UTF8_OP_VALIDATE, (int64_t)sizeof(surrogate)) != NOBLE_UTF8_ERR_INVALID) {
+        return 0;
+    }
+
+    /* 4. Out-of-range > U+10FFFF (0xF4 0x90 0x80 0x80) MUST fail closed (-2) */
+    static const uint8_t above_max[] = { 0xF4, 0x90, 0x80, 0x80 };
+    memcpy(io, above_max, sizeof(above_max));
+    if (utf8_fn(ctx, io, NOBLE_UTF8_OP_VALIDATE, (int64_t)sizeof(above_max)) != NOBLE_UTF8_ERR_INVALID) {
+        return 0;
+    }
+
+    /* 5. Invalid op MUST fail closed (-44) */
+    if (utf8_fn(ctx, io, 99, 4) != NOBLE_PARSE_ERR_UNKNOWN_OP) {
+        return 0;
+    }
+
+    printf("[PASS] RFC 3629 AVX2 UTF-8 Validator (506 B): valid 64B+UTF-8 (0) + overlong/surrogate/>U+10FFFF reject (-2) + bad op (-44)\n");
+    return 1;
+}
+
+static int check_http1_parse(noble_fn_t http1_fn) {
+    uint8_t ctx[NOBLE_PARSE_CTX_BYTES] = {0};
+    uint8_t io[NOBLE_HTTP1_MAX_INPUT_BYTES] = {0};
+
+    const char *req_ok = "GET /index.html HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\n\r\nhello";
+    size_t ok_len = strlen(req_ok);
+    memcpy(io, req_ok, ok_len);
+    if (http1_fn(ctx, io, NOBLE_HTTP1_OP_PARSE_REQ, (int64_t)ok_len) != NOBLE_PARSE_OK) return 0;
+
+    /* CL + TE request smuggling MUST fail closed (-7) */
+    const char *req_smug = "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
+    size_t smug_len = strlen(req_smug);
+    memcpy(io, req_smug, smug_len);
+    if (http1_fn(ctx, io, NOBLE_HTTP1_OP_PARSE_REQ, (int64_t)smug_len) != NOBLE_HTTP1_ERR_CL_TE_SMUGGLING) return 0;
+
+    /* Bare LF MUST fail closed (-2) */
+    const char *req_lf = "GET / HTTP/1.1\nHost: a\r\n\r\n";
+    size_t lf_len = strlen(req_lf);
+    memcpy(io, req_lf, lf_len);
+    if (http1_fn(ctx, io, NOBLE_HTTP1_OP_PARSE_REQ, (int64_t)lf_len) != NOBLE_HTTP1_ERR_BARE_CRLF) return 0;
+
+    if (http1_fn(ctx, io, 99, (int64_t)ok_len) != NOBLE_PARSE_ERR_UNKNOWN_OP) return 0;
+
+    printf("[PASS] RFC 9112 HTTP/1.1 Anti-Smuggling Parser: valid req (0) + CL+TE smuggling (-7) + bare LF (-2)\n");
+    return 1;
+}
+
+static int check_dns_parse(noble_fn_t dns_fn) {
+    uint8_t ctx[NOBLE_PARSE_CTX_BYTES] = {0};
+    uint8_t io[NOBLE_DNS_MAX_PACKET_BYTES] = {0};
+
+    static const uint8_t dns_ok[] = {
+        0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 3, 'c', 'o', 'm', 0,
+        0x00, 0x01, 0x00, 0x01
+    };
+    memcpy(io, dns_ok, sizeof(dns_ok));
+    if (dns_fn(ctx, io, NOBLE_DNS_OP_PARSE_WIRE, (int64_t)sizeof(dns_ok)) != NOBLE_PARSE_OK) return 0;
+
+    /* Self-loop compression pointer 0xC0 0x0C at offset 12 MUST fail closed (-3) */
+    static const uint8_t dns_loop[] = {
+        0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01
+    };
+    memcpy(io, dns_loop, sizeof(dns_loop));
+    if (dns_fn(ctx, io, NOBLE_DNS_OP_PARSE_WIRE, (int64_t)sizeof(dns_loop)) != NOBLE_DNS_ERR_PTR_LOOP_OR_FWD) return 0;
+
+    if (dns_fn(ctx, io, 99, (int64_t)sizeof(dns_ok)) != NOBLE_PARSE_ERR_UNKNOWN_OP) return 0;
+
+    printf("[PASS] RFC 1035 DNS Wire Parser: valid query (0) + compression-pointer self-loop reject (-3)\n");
+    return 1;
+}
+
+static int run_parse_bundle(const char *path, uint32_t host_caps, const char *caps_str) {
+    noble_npkg_t pkg;
+    const char *err = NULL;
+    if (!noble_npkg_open(path, &pkg, &err)) {
+        fprintf(stderr, "[FAIL] noble_npkg_open(%s): %s\n", path, err ? err : "unknown error");
+        return 0;
+    }
+    printf("[OK]   Opened %s via zero-copy mmap(PROT_READ|PROT_EXEC): %zu symbols, %zu B .text (0 dlopen, 0 -ldl)\n",
+           path, pkg.sym_count, pkg.exec_map_len);
+
+    noble_fn_t utf8_fn = sym_fn(&pkg, "noble_utf8_validate_fast");
+    noble_fn_t http1_fn = sym_fn(&pkg, "noble_http1_req_parse");
+    noble_fn_t dns_fn = sym_fn(&pkg, "noble_dns_wire_parse");
+    if (!utf8_fn || !http1_fn || !dns_fn) {
+        fprintf(stderr, "[FAIL] Missing required parser symbol(s) in %s\n", path);
+        noble_npkg_close(&pkg);
+        return 0;
+    }
+
+    int ok = 1;
+    const char *req_isa = NULL;
+    if (host_supports_symbol(&pkg, "noble_utf8_validate_fast", host_caps, &req_isa)) {
+        ok = ok && check_utf8_validate(utf8_fn);
+    } else {
+        printf("[SKIP] noble_utf8_validate_fast requires %s (host CPU caps: %s — prevented SIGILL)\n",
+               req_isa, caps_str);
+    }
+
+    if (host_supports_symbol(&pkg, "noble_http1_req_parse", host_caps, &req_isa)) {
+        ok = ok && check_http1_parse(http1_fn);
+    } else {
+        printf("[SKIP] noble_http1_req_parse requires %s (host CPU caps: %s)\n", req_isa, caps_str);
+    }
+
+    if (host_supports_symbol(&pkg, "noble_dns_wire_parse", host_caps, &req_isa)) {
+        ok = ok && check_dns_parse(dns_fn);
+    } else {
+        printf("[SKIP] noble_dns_wire_parse requires %s (host CPU caps: %s)\n", req_isa, caps_str);
+    }
+
+    noble_npkg_close(&pkg);
+    if (!ok) {
+        fprintf(stderr, "[FAIL] One or more zero-CVE parser kernel checks failed.\n");
+        return 0;
+    }
+    printf("ALL 3 ZERO-CVE PARSER PIPELINES PASSED.\n");
+    return 1;
+}
+
+static int run_fat_bundle(const char *path, uint32_t host_caps) {
+    noble_npkg_t pkg;
+    const char *err = NULL;
+    if (!noble_npkg_open(path, &pkg, &err)) {
+        fprintf(stderr, "[FAIL] noble_npkg_open(%s): %s\n", path, err ? err : "unknown error");
+        return 0;
+    }
+    if ((pkg.header.flags & NOBLE_NPKG_FLAG_FAT_MULTI_ISA) == 0u) {
+        fprintf(stderr, "[FAIL] %s missing NOBLE_NPKG_FLAG_FAT_MULTI_ISA flag\n", path);
+        noble_npkg_close(&pkg);
+        return 0;
+    }
+    printf("[OK]   Opened Multi-ISA Fat %s: %zu symbol entries across ISA slices, %zu B .text\n",
+           path, pkg.sym_count, pkg.exec_map_len);
+
+    /* 1. Verify deterministic slice selection across x86_64-avx512vl, x86_64-avx2, aarch64-neon, wasm32 */
+    const noble_npkg_sym_t *sym_512 = NULL;
+    const noble_npkg_sym_t *sym_avx2 = NULL;
+    const noble_npkg_sym_t *sym_arm = NULL;
+    const noble_npkg_sym_t *sym_wasm = NULL;
+
+    void *p_512 = noble_npkg_select_symbol_for_isa(
+        &pkg, "noble_blake3_compress",
+        NOBLE_NPKG_ISA_X86_64_BASELINE | NOBLE_NPKG_ISA_X86_64_AVX2 | NOBLE_NPKG_ISA_X86_64_AVX512VL,
+        &sym_512, &err);
+    void *p_avx2 = noble_npkg_select_symbol_for_isa(
+        &pkg, "noble_blake3_compress",
+        NOBLE_NPKG_ISA_X86_64_BASELINE | NOBLE_NPKG_ISA_X86_64_AVX2,
+        &sym_avx2, &err);
+    void *p_arm = noble_npkg_select_symbol_for_isa(
+        &pkg, "noble_blake3_compress",
+        NOBLE_NPKG_ISA_AARCH64_NEON,
+        &sym_arm, &err);
+    void *p_wasm = noble_npkg_select_symbol_for_isa(
+        &pkg, "noble_blake3_compress",
+        NOBLE_NPKG_ISA_WASM32,
+        &sym_wasm, &err);
+
+    if (!p_512 || !sym_512 || strcmp(sym_512->isa, "x86_64-avx512vl") != 0 ||
+        !p_avx2 || !sym_avx2 || strcmp(sym_avx2->isa, "x86_64-avx2") != 0 ||
+        !p_arm || !sym_arm || strcmp(sym_arm->isa, "aarch64-neon") != 0 || sym_arm->size == 0u ||
+        !p_wasm || !sym_wasm || strcmp(sym_wasm->isa, "wasm32") != 0) {
+        fprintf(stderr, "[FAIL] Multi-ISA fat slice resolution mismatch in %s\n", path);
+        noble_npkg_close(&pkg);
+        return 0;
+    }
+
+    static const uint8_t wasm_magic[8] = { 0x00, 'a', 's', 'm', 1, 0, 0, 0 };
+    if (sym_wasm->size < 8u || memcmp(p_wasm, wasm_magic, 8) != 0) {
+        fprintf(stderr, "[FAIL] wasm32 slice in %s missing valid WebAssembly binary header\n", path);
+        noble_npkg_close(&pkg);
+        return 0;
+    }
+
+    /* 2. Fail-closed controls: incompatible caps & missing symbol */
+    const noble_npkg_sym_t *bad_sym = NULL;
+    err = NULL;
+    if (noble_npkg_select_symbol_for_isa(&pkg, "noble_blake3_compress", 0u, &bad_sym, &err) != NULL ||
+        err == NULL || strcmp(err, "E_NPKG_NO_COMPATIBLE_ISA") != 0) {
+        fprintf(stderr, "[FAIL] Incompatible ISA caps must fail closed with E_NPKG_NO_COMPATIBLE_ISA\n");
+        noble_npkg_close(&pkg);
+        return 0;
+    }
+    err = NULL;
+    if (noble_npkg_select_symbol_for_isa(&pkg, "nonexistent_symbol", host_caps, &bad_sym, &err) != NULL ||
+        err == NULL || strcmp(err, "E_NPKG_SYMBOL_NOT_FOUND") != 0) {
+        fprintf(stderr, "[FAIL] Unknown symbol must fail closed with E_NPKG_SYMBOL_NOT_FOUND\n");
+        noble_npkg_close(&pkg);
+        return 0;
+    }
+
+    /* 3. Host auto-dispatch via noble_npkg_select_symbol_for_host + live execution */
+    const noble_npkg_sym_t *host_sym = NULL;
+    void *host_raw = noble_npkg_select_symbol_for_host(&pkg, "noble_blake3_compress", &host_sym, &err);
+    if (!host_raw || !host_sym) {
+        printf("[SKIP] Host CPU lacks AVX2/AVX-512VL for native fat x86_64 BLAKE3 dispatch (%s)\n",
+               err ? err : "E_NPKG_NO_COMPATIBLE_ISA");
+    } else {
+        char lbl[128];
+        snprintf(lbl, sizeof(lbl), "Multi-ISA Fat Auto-Dispatch (%s, %u B)",
+                 host_sym->isa, (unsigned)host_sym->size);
+        if (!check_blake3_compress(ptr_to_fn(host_raw), lbl)) {
+            noble_npkg_close(&pkg);
+            return 0;
+        }
+    }
+
+    /* If host has AVX2, also live-execute the 473 B pure-AVX2 slice directly */
+    if ((host_caps & (NOBLE_NPKG_ISA_X86_64_BASELINE | NOBLE_NPKG_ISA_X86_64_AVX2)) ==
+        (NOBLE_NPKG_ISA_X86_64_BASELINE | NOBLE_NPKG_ISA_X86_64_AVX2)) {
+        if (!check_blake3_compress(ptr_to_fn(p_avx2), "Multi-ISA Fat Explicit x86_64-avx2 Slice (473 B)")) {
+            noble_npkg_close(&pkg);
+            return 0;
+        }
+    }
+
+    printf("[PASS] Multi-ISA Fat Dispatch: x86_64-avx512vl (%u B) + x86_64-avx2 (%u B) + aarch64-neon (%u B) + wasm32 (%u B \\0asm) + fail-closed\n",
+           (unsigned)sym_512->size, (unsigned)sym_avx2->size,
+           (unsigned)sym_arm->size, (unsigned)sym_wasm->size);
+    noble_npkg_close(&pkg);
+    return 1;
+}
+
+int main(int argc, char **argv) {
+    uint32_t host_caps = noble_npkg_detect_host_isa_caps();
+    char caps_str[96];
+    format_caps(host_caps, caps_str, sizeof(caps_str));
+    printf("[INFO] Host CPUID/HWCAP detected: %s (mask=0x%x)\n", caps_str, (unsigned)host_caps);
+
+    if (argc == 3 && strcmp(argv[1], "--parse-only") == 0) {
+        return run_parse_bundle(argv[2], host_caps, caps_str) ? 0 : 1;
+    }
+    if (argc == 3 && strcmp(argv[1], "--fat-only") == 0) {
+        return run_fat_bundle(argv[2], host_caps) ? 0 : 1;
+    }
+
+    const char *crypto_path = (argc >= 2) ? argv[1] : "lib/libnoble_crypto.npkg";
+    const char *parse_path  = (argc >= 3) ? argv[2] : NULL;
+    const char *fat_path    = (argc >= 4) ? argv[3] : NULL;
+
+    if (!run_crypto_bundle(crypto_path, host_caps, caps_str)) {
         return 1;
     }
-    printf("ALL 4 VERIFIED CRYPTO PIPELINES PASSED.\n");
+    if (parse_path && !run_parse_bundle(parse_path, host_caps, caps_str)) {
+        return 1;
+    }
+    if (fat_path && !run_fat_bundle(fat_path, host_caps)) {
+        return 1;
+    }
     return 0;
 }

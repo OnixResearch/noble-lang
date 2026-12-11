@@ -7,11 +7,15 @@
 #   - Rust workspace binaries: noble-witness-check, noble-pcc, noble-pack, noble-synth-check
 #   - Bun runtime + bundled AI agent skills (`./scripts/noble skill list`) + MCP server (`./scripts/noble mcp`)
 #
-# Build:
+# Build (zero private SSH keys required — uses public Nix inputs only):
 #   docker build -f tools/noble-release/Dockerfile.verifier -t noble-verifier:v0.1-alpha .
 #
 # Run default live triple-kernel replay check:
 #   docker run --rm noble-verifier:v0.1-alpha
+#
+# Build & verify the clean-room consumer tarball (crypto + parse + 4-ISA fat .npkg):
+#   docker run --rm noble-verifier:v0.1-alpha \
+#     nix develop --offline --command ./tools/noble-release/test-cleanroom.sh
 #
 # Run 2.43s NobleBaseDefs fast delta Option B check:
 #   docker run --rm noble-verifier:v0.1-alpha \

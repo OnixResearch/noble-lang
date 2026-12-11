@@ -10,15 +10,18 @@
 #   3. Unpacks the tarball into an isolated temp directory and executes
 #      `verify-and-run.sh` under `env -i` (and inside `bwrap` with read-only
 #      system runtime mounts + ZERO repository mount whenever `bwrap` is present):
-#        - `bin/noble-witness-check verify-npkg` PASS (14/14 symbols, 0 unverified RX)
-#          via BOTH keyless BLAKE3 `--pinned-spec-manifest` AND PQ SP 800-208 LMS
+#        - `bin/noble-witness-check verify-npkg` PASS on BOTH `libnoble_crypto.npkg`
+#          (14/14 symbols, 0 unverified RX) AND `libnoble_parse.npkg` (3/3 symbols,
+#          0 unverified RX) via BOTH keyless BLAKE3 `--pinned-spec-manifest` AND
+#          PQ SP 800-208 LMS
+#        - `bin/noble-pack inspect-isa` PASS on 4-ISA `libnoble_crypto_fat.npkg`
 #        - Compiles `examples/ff-consumer-demo/demo.c` with stock `cc` (zero `-ldl`)
-#        - Runs zero-copy `mmap` BLAKE3 + AEAD + ML-KEM-1024 + ML-DSA-87 demo PASS
-#        - Live 1-bit tamper check rejected fail-closed PASS
+#        - Runs zero-copy `mmap` crypto + parser + multi-ISA fat dispatch demo PASS
+#        - Live 1-bit tamper checks rejected fail-closed on ALL 3 `.npkg` bundles PASS
 #   4. Also tests `examples/ff-consumer-demo/Makefile` if `make` is available.
 #
 # Usage:
-#   ./tools/noble-release/test-cleanroom.sh [--version <VER>] [--witness-bin <PATH>] [--pack-bin <PATH>]
+#   ./tools/noble-release/test-cleanroom.sh [--version <VER>] [--witness-bin <PATH>] [--pack-bin <PATH>] [--lower-bin <PATH>]
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -40,6 +43,10 @@ while [ $# -gt 0 ]; do
       ;;
     --pack-bin)
       EXTRA_BUILD_ARGS+=(--pack-bin "$2")
+      shift 2
+      ;;
+    --lower-bin)
+      EXTRA_BUILD_ARGS+=(--lower-bin "$2")
       shift 2
       ;;
     *)

@@ -6,15 +6,18 @@
 #
 # Contents:
 #   - lib/libnoble_crypto.npkg       (14 symbols, 12,967 B .text, 0 B unverified RX)
+#   - lib/libnoble_parse.npkg        (3 symbols: UTF-8 AVX2 506 B + HTTP/1.1 + DNS, 0 B unverified RX)
+#   - lib/libnoble_crypto_fat.npkg   (4-ISA multi-ISA fat .npkg: x86_64-avx512vl, x86_64-avx2, aarch64-neon, wasm32)
 #   - bin/noble-witness-check        (standalone zero-compiler-dep PCC verifier)
-#   - include/{noble_npkg.h,noble_crypto.h}
-#   - pins/{spec-pins.json,dev-ci-lms-pubkey.json}
+#   - bin/noble-pack                 (standalone multi-ISA .npkg inspector & SQLite exporter)
+#   - include/{noble_npkg.h,noble_crypto.h,noble_parse.h}
+#   - pins/{spec-pins.json,parse-spec-pins.json,dev-ci-lms-pubkey.json}
 #   - examples/ff-consumer-demo/{demo.c,Makefile,README.md}
 #   - verify-and-run.sh              (60-second turnkey verify + compile + run + tamper test)
 #
 # Usage:
 #   ./tools/noble-release/build-consumer-bundle.sh [--out-dir <DIR>] [--version <VER>]
-#       [--witness-bin <PATH>] [--pack-bin <PATH>]
+#       [--witness-bin <PATH>] [--pack-bin <PATH>] [--lower-bin <PATH>]
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -24,6 +27,7 @@ OUT_DIR="$REPO_ROOT/dist"
 VERSION="v0.1-alpha"
 WITNESS_BIN=""
 PACK_BIN=""
+LOWER_BIN=""
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -43,8 +47,12 @@ while [ $# -gt 0 ]; do
       PACK_BIN="$2"
       shift 2
       ;;
+    --lower-bin)
+      LOWER_BIN="$2"
+      shift 2
+      ;;
     --help|-h)
-      sed -n '2,20p' "$0"
+      sed -n '2,22p' "$0"
       exit 0
       ;;
     *)
@@ -83,7 +91,7 @@ if [ -z "$WITNESS_BIN" ]; then
     echo "ERROR: 'cargo' not found on PATH (run inside 'nix develop' or pass --witness-bin)" >&2
     exit 1
   fi
-  echo "[1/4] Building release noble-witness-check..."
+  echo "[1/5] Building release noble-witness-check..."
   (cd "$REPO_ROOT" && "$CARGO_BIN" build --offline --locked --release -p noble-witness-check)
   TARGET_DIR="$(resolve_cargo_target_dir)"
   WITNESS_BIN="$TARGET_DIR/release/noble-witness-check"
@@ -98,7 +106,7 @@ if [ -z "$PACK_BIN" ]; then
     echo "ERROR: 'cargo' not found on PATH (run inside 'nix develop' or pass --pack-bin)" >&2
     exit 1
   fi
-  echo "[2/4] Building release noble-pack..."
+  echo "[2/5] Building release noble-pack..."
   TARGET_DIR="$(resolve_cargo_target_dir)"
   PACK_TARGET_DIR="$TARGET_DIR/noble-pack"
   (cd "$REPO_ROOT" && "$CARGO_BIN" build --offline --locked --release --manifest-path tools/noble-pack/Cargo.toml --target-dir "$PACK_TARGET_DIR")
@@ -109,6 +117,21 @@ if [ ! -x "$PACK_BIN" ]; then
   exit 1
 fi
 
+if [ -z "$LOWER_BIN" ]; then
+  if [ -z "$CARGO_BIN" ] || [ ! -x "$CARGO_BIN" ]; then
+    echo "ERROR: 'cargo' not found on PATH (run inside 'nix develop' or pass --lower-bin)" >&2
+    exit 1
+  fi
+  echo "[3/5] Building release noble-lower..."
+  (cd "$REPO_ROOT" && "$CARGO_BIN" build --offline --locked --release -p noble-lower --bin noble-lower)
+  TARGET_DIR="$(resolve_cargo_target_dir)"
+  LOWER_BIN="$TARGET_DIR/release/noble-lower"
+fi
+if [ ! -x "$LOWER_BIN" ]; then
+  echo "ERROR: noble-lower binary not executable: $LOWER_BIN" >&2
+  exit 1
+fi
+
 WORK_DIR="$(mktemp -d)"
 trap 'rm -rf "$WORK_DIR"' EXIT
 
@@ -116,19 +139,23 @@ BUNDLE_NAME="noble-${VERSION}-x86_64-linux-consumer"
 STAGE_DIR="$WORK_DIR/$BUNDLE_NAME"
 mkdir -p "$STAGE_DIR/bin" "$STAGE_DIR/include" "$STAGE_DIR/lib" "$STAGE_DIR/pins" "$STAGE_DIR/examples/ff-consumer-demo"
 
-echo "[3/4] Building fresh 14-symbol libnoble_crypto.npkg + pins/spec-pins.json..."
+echo "[4/5] Building libnoble_crypto.npkg + libnoble_parse.npkg + 4-ISA libnoble_crypto_fat.npkg + pins..."
 ARTIFACT_META="$("$BUN_BIN" "$SCRIPT_DIR/prepare-bundle-artifacts.mjs" \
   --stage-dir "$STAGE_DIR" \
   --witness-bin "$WITNESS_BIN" \
-  --pack-bin "$PACK_BIN")"
+  --pack-bin "$PACK_BIN" \
+  --lower-bin "$LOWER_BIN")"
 
 install -m 0755 "$WITNESS_BIN" "$STAGE_DIR/bin/noble-witness-check"
+install -m 0755 "$PACK_BIN" "$STAGE_DIR/bin/noble-pack"
 if command -v strip >/dev/null 2>&1; then
   strip --strip-unneeded "$STAGE_DIR/bin/noble-witness-check" 2>/dev/null || true
+  strip --strip-unneeded "$STAGE_DIR/bin/noble-pack" 2>/dev/null || true
 fi
 
 install -m 0644 "$REPO_ROOT/tools/noble-pack/include/noble_npkg.h" "$STAGE_DIR/include/noble_npkg.h"
 install -m 0644 "$REPO_ROOT/tools/noble-crypto-so/include/noble_crypto.h" "$STAGE_DIR/include/noble_crypto.h"
+install -m 0644 "$REPO_ROOT/tools/noble-crypto-so/include/noble_parse.h" "$STAGE_DIR/include/noble_parse.h"
 install -m 0644 "$REPO_ROOT/examples/ff-consumer-demo/demo.c" "$STAGE_DIR/examples/ff-consumer-demo/demo.c"
 install -m 0644 "$REPO_ROOT/examples/ff-consumer-demo/Makefile" "$STAGE_DIR/examples/ff-consumer-demo/Makefile"
 install -m 0644 "$REPO_ROOT/examples/ff-consumer-demo/README.md" "$STAGE_DIR/examples/ff-consumer-demo/README.md"
@@ -141,7 +168,7 @@ mkdir -p "$OUT_DIR"
 TARBALL_NAME="${BUNDLE_NAME}.tar.gz"
 TARBALL_PATH="$OUT_DIR/$TARBALL_NAME"
 
-echo "[4/4] Packaging reproducible tarball: $TARBALL_PATH"
+echo "[5/5] Packaging reproducible tarball: $TARBALL_PATH"
 if tar --version 2>/dev/null | grep -qi 'GNU tar'; then
   tar --sort=name \
       --mtime='UTC 2026-01-01 00:00:00' \
