@@ -1,3 +1,4 @@
+#![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
 //! `noble-embed` — `inlean`-Inspired Hash-Addressed Rust Consumer Boundary Crate.
 //!
@@ -7,7 +8,7 @@
 //! self-asserted manifest keys as identity.
 //!
 //! Security & TCB Invariants:
-//! - `#![forbid(unsafe_code)]`, ZERO `#[allow(...)]`, ZERO `..` struct wildcards in digest,
+//! - `#![cfg_attr(not(feature = "std"), no_std)]` + `#![forbid(unsafe_code)]`, ZERO `#[allow(...)]`, ZERO `..` struct wildcards in digest,
 //!   binding, serialization-check, or admission functions.
 //! - Strict JSON parsing rejects duplicate keys at ANY nesting level (`E_EMBED_DUPLICATE_JSON_KEY`),
 //!   unknown fields (`#[serde(deny_unknown_fields)]`), and `#[serde(default)]` on security fields.
@@ -24,20 +25,36 @@
 //!      `(spec_id, contract_id, abi_id, dossier_blake3, so_blake3, impl_cert_blake3,
 //!        merkle_v2_blake3, static_stack_bound_bytes, receipt_blake3, symbol_text_blake3, claim_id)`.
 
-use std::collections::BTreeMap;
-use std::fmt;
+extern crate alloc;
+#[cfg(test)]
+extern crate std;
+
+#[cfg(feature = "std")]
+use alloc::{
+    borrow::ToOwned,
+    collections::BTreeMap,
+    format,
+    string::ToString,
+};
+use alloc::{string::String, vec::Vec};
+use core::fmt;
 
 pub mod npkg;
 pub use npkg::*;
 
+#[cfg(feature = "std")]
 use noble_pcc::loader_image::{DynamicCarrier, LoaderImage};
+#[cfg(feature = "std")]
 use noble_pcc::pcc_elf::extract_elf_dynamic_symbol_text_loader_view_only;
+#[cfg(feature = "std")]
 use noble_pcc::pqc_lms::{
     verify_lms_signature, LmsPublicKey, LmsSignature, LMS_DOSSIER_APPROVAL_SIGNATURE_KIND,
 };
+#[cfg(feature = "std")]
 use noble_pcc::release::custody::{
     PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD, PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD_REGALLOC,
 };
+#[cfg(feature = "std")]
 use noble_pcc::release::{
     ReleasePolicy, Subject, UntrustedReceipt, RELEASE_NANODA_STACK_BYTES, RELEASE_TRUST_MODEL,
 };
@@ -62,26 +79,45 @@ pub const BOUNDARY_PACKAGE_LMS_SIGNING_DOMAIN: &str = "noble-lms-boundary-packag
 /// Schema identifier for LMS-authenticated boundary package envelopes.
 pub const BOUNDARY_PACKAGE_LMS_ENVELOPE_SCHEMA: &str = "noble-lms-boundary-package-envelope/v1";
 
+#[cfg(feature = "std")]
 const MANIFEST_MAC_KEY_CONTEXT: &str = "noble/boundary-package/v1/manifest-mac";
+#[cfg(feature = "std")]
 const MAX_BOUNDARY_TEXT_BYTES: usize = 262_144;
+#[cfg(feature = "std")]
 const MAX_BOUNDARY_EXEC_PADDING_BYTES: usize = 63;
 
+#[cfg(feature = "std")]
 const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
+#[cfg(feature = "std")]
 const ET_DYN: u16 = 3;
+#[cfg(feature = "std")]
 const EM_X86_64: u16 = 62;
+#[cfg(feature = "std")]
 const PT_LOAD: u32 = 1;
+#[cfg(feature = "std")]
 const PT_DYNAMIC: u32 = 2;
+#[cfg(feature = "std")]
 const PF_X: u32 = 0x1;
+#[cfg(feature = "std")]
 const PF_W: u32 = 0x2;
 
+#[cfg(feature = "std")]
 const DT_NULL: i64 = 0;
+#[cfg(feature = "std")]
 const DT_NEEDED: i64 = 1;
+#[cfg(feature = "std")]
 const DT_RELA: i64 = 7;
+#[cfg(feature = "std")]
 const DT_INIT: i64 = 12;
+#[cfg(feature = "std")]
 const DT_FINI: i64 = 13;
+#[cfg(feature = "std")]
 const DT_REL: i64 = 17;
+#[cfg(feature = "std")]
 const DT_TEXTREL: i64 = 22;
+#[cfg(feature = "std")]
 const DT_INIT_ARRAY: i64 = 25;
+#[cfg(feature = "std")]
 const DT_FINI_ARRAY: i64 = 26;
 
 /// Fail-closed structured error returned by `noble-embed` admission checks.
@@ -106,13 +142,15 @@ impl fmt::Display for EmbedError {
     }
 }
 
-impl std::error::Error for EmbedError {}
+impl core::error::Error for EmbedError {}
 
 /// Strict duplicate-key-rejecting JSON object parser (mirrors `noble_ssa::nssa_call_ir::parse_strict_json_object`).
+#[cfg(feature = "std")]
 struct StrictJsonValueSeed<'a> {
     dup_key: &'a mut Option<String>,
 }
 
+#[cfg(feature = "std")]
 impl<'de> serde::de::DeserializeSeed<'de> for StrictJsonValueSeed<'_> {
     type Value = serde_json::Value;
 
@@ -124,6 +162,7 @@ impl<'de> serde::de::DeserializeSeed<'de> for StrictJsonValueSeed<'_> {
     }
 }
 
+#[cfg(feature = "std")]
 impl<'de> serde::de::Visitor<'de> for StrictJsonValueSeed<'_> {
     type Value = serde_json::Value;
 
@@ -207,6 +246,7 @@ impl<'de> serde::de::Visitor<'de> for StrictJsonValueSeed<'_> {
     }
 }
 
+#[cfg(feature = "std")]
 pub(crate) fn parse_strict_json_object(raw: &str) -> Result<serde_json::Value, EmbedError> {
     let mut dup_key = None;
     let mut de = serde_json::Deserializer::from_str(raw);
@@ -444,6 +484,7 @@ pub struct UntrustedBoundaryPackageLmsEnvelope {
     pub lms_signature_hex: String,
 }
 
+#[cfg(feature = "std")]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WireElfSecuritySummary {
@@ -457,6 +498,7 @@ struct WireElfSecuritySummary {
     dt_reloc_present: bool,
 }
 
+#[cfg(feature = "std")]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WirePccAdmission {
@@ -477,6 +519,7 @@ struct WirePccAdmission {
     lms_envelope: UntrustedBoundaryPackageLmsEnvelope,
 }
 
+#[cfg(feature = "std")]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 struct WireManifestPayload {
     schema: String,
@@ -509,6 +552,7 @@ struct WireManifestPayload {
 
 /// Flat wire envelope deserialization struct so `#[serde(deny_unknown_fields)]` works strictly
 /// without `#[serde(flatten)]` and with ZERO `#[serde(default)]` on any security field.
+#[cfg(feature = "std")]
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WireManifestEnvelope {
@@ -543,6 +587,7 @@ struct WireManifestEnvelope {
     export_aliases: BTreeMap<String, String>,
 }
 
+#[cfg(feature = "std")]
 fn validate_hex_64(raw: &str, field: &str) -> Result<String, EmbedError> {
     let trimmed = raw.trim();
     if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -554,6 +599,7 @@ fn validate_hex_64(raw: &str, field: &str) -> Result<String, EmbedError> {
     Ok(trimmed.to_ascii_lowercase())
 }
 
+#[cfg(feature = "std")]
 pub(crate) fn decode_hex_32(raw: &str, field: &str) -> Result<[u8; 32], EmbedError> {
     let hex = validate_hex_64(raw, field)?;
     let bytes = hex.as_bytes();
@@ -588,6 +634,7 @@ pub(crate) fn decode_hex_32(raw: &str, field: &str) -> Result<[u8; 32], EmbedErr
     Ok(out)
 }
 
+#[cfg(feature = "std")]
 pub(crate) fn read_u16_le(bytes: &[u8], off: usize) -> Result<u16, EmbedError> {
     let end = off
         .checked_add(2)
@@ -600,6 +647,7 @@ pub(crate) fn read_u16_le(bytes: &[u8], off: usize) -> Result<u16, EmbedError> {
     Ok(u16::from_le_bytes(arr))
 }
 
+#[cfg(feature = "std")]
 pub(crate) fn read_u32_le(bytes: &[u8], off: usize) -> Result<u32, EmbedError> {
     let end = off
         .checked_add(4)
@@ -612,6 +660,7 @@ pub(crate) fn read_u32_le(bytes: &[u8], off: usize) -> Result<u32, EmbedError> {
     Ok(u32::from_le_bytes(arr))
 }
 
+#[cfg(feature = "std")]
 pub(crate) fn read_u64_le(bytes: &[u8], off: usize) -> Result<u64, EmbedError> {
     let end = off
         .checked_add(8)
@@ -624,10 +673,12 @@ pub(crate) fn read_u64_le(bytes: &[u8], off: usize) -> Result<u64, EmbedError> {
     Ok(u64::from_le_bytes(arr))
 }
 
+#[cfg(feature = "std")]
 pub(crate) fn read_i64_le(bytes: &[u8], off: usize) -> Result<i64, EmbedError> {
     Ok(i64::from_le_bytes(read_u64_le(bytes, off)?.to_le_bytes()))
 }
 
+#[cfg(feature = "std")]
 fn inspect_so_loader_view(
     so_bytes: &[u8],
     fn_name: &str,
@@ -866,6 +917,7 @@ fn inspect_so_loader_view(
     ))
 }
 
+#[cfg(feature = "std")]
 fn compute_manifest_digests(payload: &WireManifestPayload) -> Result<(String, String), EmbedError> {
     let canon = serde_json::to_vec(payload).map_err(|e| {
         EmbedError::new(
@@ -887,6 +939,7 @@ fn compute_manifest_digests(payload: &WireManifestPayload) -> Result<(String, St
     Ok((payload_blake3, keyed_mac_blake3))
 }
 
+#[cfg(feature = "std")]
 fn compute_impl_cert_blake3(
     abi_id: &str,
     so_blake3: &str,
@@ -918,6 +971,7 @@ fn compute_impl_cert_blake3(
 /// public key (`pin.lms_pubkey_hex`).
 ///
 /// Exhaustively destructures every manifest, receipt, and LMS envelope field (ZERO `..` wildcards).
+#[cfg(feature = "std")]
 pub fn load_admitted_boundary_package_pinned(
     manifest_json: &str,
     so_bytes: &[u8],
@@ -1414,6 +1468,7 @@ pub fn load_admitted_boundary_package_pinned(
 /// SP 800-208 `lms_pubkey_hex`.
 ///
 /// Unauthenticated bindings without `lms_pubkey_hex` are statically impossible.
+#[cfg(feature = "std")]
 #[macro_export]
 macro_rules! noble_bind_contract {
     (
@@ -1468,7 +1523,7 @@ macro_rules! noble_bind_contract {
     };
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "std"))]
 mod tests {
     use super::*;
     use noble_pcc::pqc_lms::{

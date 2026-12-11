@@ -8,9 +8,17 @@ description = "inlean-inspired hash-addressed Rust consumer crate for triple-ker
 [lints]
 workspace = true
 
+[features]
+default = ["std"]
+std = ["dep:noble-pcc", "blake3/std", "serde/std", "serde_json/std"]
+
 [dependencies]
-blake3.workspace = true
-serde.workspace = true
-serde_json.workspace = true
-noble-pcc = { path = "../noble-pcc" }
+blake3 = { version = "1.5", default-features = false, features = ["pure"] }
+serde = { version = "1.0", default-features = false, features = ["derive", "alloc"] }
+serde_json = { version = "1.0", default-features = false, features = ["alloc"] }
+noble-pcc = { path = "../noble-pcc", optional = true }
 noble-verify-core = { path = "../noble-verify-core" }
+
+[[test]]
+name = "wave22_redteam_audit"
+required-features = ["std"]

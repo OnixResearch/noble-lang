@@ -14,25 +14,47 @@
 //! - Strict duplicate-key-rejecting JSON parsing (`E_EMBED_DUPLICATE_JSON_KEY`) on all JSON inputs.
 //! - Enforces `unverified_text_bytes == 0` across every native executable slice.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
+#[cfg(feature = "std")]
+use alloc::{
+    collections::{BTreeMap, BTreeSet},
+    string::ToString,
+    vec,
+};
+use alloc::{format, string::String, vec::Vec};
+use core::fmt;
 
+#[cfg(feature = "std")]
 use noble_pcc::loader_image::{DynamicCarrier, LoaderImage};
+#[cfg(feature = "std")]
 use noble_pcc::pcc_elf::extract_elf_dynamic_symbol_text_loader_view_only;
+#[cfg(feature = "std")]
 use noble_pcc::pqc_lms::{
     encode_hex, verify_lms_signature, LmsPublicKey, LmsSignature, LmsTreeHeight,
     LMS_DOSSIER_APPROVAL_SIGNATURE_KIND,
 };
+#[cfg(feature = "std")]
+use noble_verify_core::npkg_core::verify_npkg_structural_bytes;
 use noble_verify_core::npkg_core::{
     canonical_npkg_lms_signing_message as core_canonical_npkg_lms_signing_message,
-    verify_npkg_structural_bytes, NpkgCoreError, NpkgCoreErrorKind, NpkgFatLayoutMode,
-    NpkgLmsSigningInputs as CoreNpkgLmsSigningInputs,
+    NpkgFatLayoutMode, NpkgLmsSigningInputs as CoreNpkgLmsSigningInputs,
+};
+use noble_verify_core::pqc_lms::ct_root_eq;
+pub use noble_verify_core::npkg_core::{
+    NpkgAuthVerdict, NpkgContainerFormat, NpkgContainerView, NpkgCoreAuth, NpkgCoreError,
+    NpkgCoreErrorKind, NpkgCoreIsaProfile, NpkgElfKind, NpkgFatSliceRecord, NpkgFlatSymbolEntry,
+    NpkgStructuralView,
+};
+pub use noble_verify_core::ports::{
+    ArtifactByteSourcePort, HashKernelPort, LmsVerifierPort, MonotonicClockPort, NpkgVerifierPort,
+    RustHashKernel, RustLmsVerifier, RustNpkgVerifier,
 };
 use serde::{Deserialize, Serialize};
 
+use crate::EmbedError;
+#[cfg(feature = "std")]
 use crate::{
     decode_hex_32, load_admitted_boundary_package_pinned, parse_strict_json_object, read_i64_le,
-    read_u16_le, read_u32_le, read_u64_le, ContractPin, EmbedError, BOUNDARY_PACKAGE_SCHEMA,
+    read_u16_le, read_u32_le, read_u64_le, ContractPin, BOUNDARY_PACKAGE_SCHEMA,
 };
 
 pub const NPKG_MAGIC: [u8; 8] = *b"NPKG\x01\x00\x00\x00";
@@ -75,42 +97,79 @@ pub const ELF_MACHINE_X86_64: u16 = 62;
 pub const ELF_MACHINE_AARCH64: u16 = 183;
 pub const WASM_BINARY_MAGIC: [u8; 8] = [0x00, b'a', b's', b'm', 0x01, 0x00, 0x00, 0x00];
 
+#[cfg(feature = "std")]
 const ELF_MAGIC_BYTES: [u8; 4] = [0x7f, b'E', b'L', b'F'];
+#[cfg(feature = "std")]
 const ELF_ET_EXEC: u16 = 2;
+#[cfg(feature = "std")]
 const ELF_ET_DYN: u16 = 3;
+#[cfg(feature = "std")]
 const ELF_PT_LOAD: u32 = 1;
+#[cfg(feature = "std")]
 const ELF_PT_DYNAMIC: u32 = 2;
+#[cfg(feature = "std")]
 const ELF_PT_INTERP: u32 = 3;
+#[cfg(feature = "std")]
 const ELF_PF_X: u32 = 0x1;
+#[cfg(feature = "std")]
 const ELF_PF_W: u32 = 0x2;
+#[cfg(feature = "std")]
 const ELF_DT_NULL: i64 = 0;
+#[cfg(feature = "std")]
 const ELF_DT_NEEDED: i64 = 1;
+#[cfg(feature = "std")]
 const ELF_DT_PLTRELSZ: i64 = 2;
+#[cfg(feature = "std")]
 const ELF_DT_PLTGOT: i64 = 3;
+#[cfg(feature = "std")]
 const ELF_DT_RELA: i64 = 7;
+#[cfg(feature = "std")]
 const ELF_DT_INIT: i64 = 12;
+#[cfg(feature = "std")]
 const ELF_DT_FINI: i64 = 13;
+#[cfg(feature = "std")]
 const ELF_DT_REL: i64 = 17;
+#[cfg(feature = "std")]
 const ELF_DT_PLTREL: i64 = 20;
+#[cfg(feature = "std")]
 const ELF_DT_TEXTREL: i64 = 22;
+#[cfg(feature = "std")]
 const ELF_DT_JMPREL: i64 = 23;
+#[cfg(feature = "std")]
 const ELF_DT_BIND_NOW: i64 = 24;
+#[cfg(feature = "std")]
 const ELF_DT_INIT_ARRAY: i64 = 25;
+#[cfg(feature = "std")]
 const ELF_DT_FINI_ARRAY: i64 = 26;
+#[cfg(feature = "std")]
 const ELF_DT_FLAGS: i64 = 30;
+#[cfg(feature = "std")]
 const ELF_DT_PREINIT_ARRAY: i64 = 32;
+#[cfg(feature = "std")]
 const ELF_DT_PREINIT_ARRAYSZ: i64 = 33;
+#[cfg(feature = "std")]
 const ELF_DT_RELRSZ: i64 = 35;
+#[cfg(feature = "std")]
 const ELF_DT_RELR: i64 = 36;
+#[cfg(feature = "std")]
 const ELF_DT_RELRENT: i64 = 37;
+#[cfg(feature = "std")]
 const ELF_DT_DEPAUDIT: i64 = 0x6fff_fefb;
+#[cfg(feature = "std")]
 const ELF_DT_AUDIT: i64 = 0x6fff_fefc;
+#[cfg(feature = "std")]
 const ELF_DT_FLAGS_1: i64 = 0x6fff_fffb;
+#[cfg(feature = "std")]
 const ELF_DT_AUXILIARY: i64 = 0x7fff_fffd;
+#[cfg(feature = "std")]
 const ELF_DT_FILTER: i64 = 0x7fff_ffff;
+#[cfg(feature = "std")]
 const MAX_ELF_PHDRS: usize = 128;
+#[cfg(feature = "std")]
 const MAX_EXEC_GAP_PADDING_BYTES: usize = 63;
+#[cfg(feature = "std")]
 const MAX_DYNSYM_TEXT_BYTES: usize = 262_144;
+#[cfg(feature = "std")]
 const ARM64_NOP_BYTES: [u8; 4] = [0x1f, 0x20, 0x03, 0xd5];
 
 /// Closed target architecture enum for `.npkg` ISA slices (zero catch-all wildcards).
@@ -349,9 +408,10 @@ impl HostIsaCaps {
         }
     }
 
-    /// Safe runtime host capability detection (`#![forbid(unsafe_code)]`).
+    /// Safe runtime host capability detection (`#![forbid(unsafe_code)]`, `std`) or
+    /// compile-time target capability detection (`#![no_std]`).
     pub fn detect_current_host() -> Self {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(feature = "std", target_arch = "x86_64"))]
         {
             let avx2 = std::is_x86_feature_detected!("avx2")
                 && std::is_x86_feature_detected!("bmi1");
@@ -365,9 +425,31 @@ impl HostIsaCaps {
                 aarch64_neon: false,
             }
         }
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(not(feature = "std"), target_arch = "x86_64"))]
+        {
+            let avx2 = cfg!(all(target_feature = "avx2", target_feature = "bmi1"));
+            let avx512vl = avx2
+                && cfg!(all(target_feature = "avx512f", target_feature = "avx512vl"));
+            Self {
+                arch: TargetArch::X86_64,
+                x86_64_avx2: avx2,
+                x86_64_avx512vl: avx512vl,
+                aarch64_neon: false,
+            }
+        }
+        #[cfg(all(feature = "std", target_arch = "aarch64"))]
         {
             let neon = std::arch::is_aarch64_feature_detected!("neon");
+            Self {
+                arch: TargetArch::Aarch64,
+                x86_64_avx2: false,
+                x86_64_avx512vl: false,
+                aarch64_neon: neon,
+            }
+        }
+        #[cfg(all(not(feature = "std"), target_arch = "aarch64"))]
+        {
+            let neon = cfg!(target_feature = "neon");
             Self {
                 arch: TargetArch::Aarch64,
                 x86_64_avx2: false,
@@ -412,6 +494,7 @@ impl HostIsaCaps {
 /// Closed authentication policy for native `.npkg` admission in `noble-embed`.
 ///
 /// Unauthenticated loading is statically unrepresentable.
+#[cfg(feature = "std")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EmbedAuthPolicy {
     /// Keyless zero-trust verification: pins the canonical container `spec_id` AND exact
@@ -428,12 +511,14 @@ pub enum EmbedAuthPolicy {
 }
 
 /// Closed enum of permitted SP 800-208 LMS signature kinds for `.npkg` envelopes.
+#[cfg(feature = "std")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NpkgLmsSignatureKind {
     LmsShakeM32H5Cnsa2,
     LmsShakeM32H10Cnsa2,
 }
 
+#[cfg(feature = "std")]
 impl NpkgLmsSignatureKind {
     pub fn parse_strict(raw: &str) -> Result<Self, EmbedError> {
         match raw {
@@ -531,14 +616,17 @@ pub struct UntrustedNpkgLmsEnvelope {
     pub lms_signature_hex: String,
 }
 
+#[cfg(feature = "std")]
 fn default_none<T>() -> Option<T> {
     None
 }
 
+#[cfg(feature = "std")]
 fn default_empty_vec<T>() -> Vec<T> {
     Vec::new()
 }
 
+#[cfg(feature = "std")]
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct UntrustedPinnedSpecManifest {
@@ -552,6 +640,7 @@ struct UntrustedPinnedSpecManifest {
 
 /// Parses a strict-JSON `noble-pinned-spec-manifest/v1` document (rejecting duplicate keys
 /// and unknown fields) into [`EmbedAuthPolicy::KeylessPinnedSpec`].
+#[cfg(feature = "std")]
 pub fn parse_pinned_spec_manifest_for_embed(
     manifest_json: &str,
     expected_spec_id: [u8; 32],
@@ -877,6 +966,7 @@ fn select_slice_index(
     }
 }
 
+#[cfg(feature = "std")]
 struct ParsedHeader {
     flags: u32,
     spec_id: [u8; 32],
@@ -889,6 +979,7 @@ struct ParsedHeader {
     witness_blake3: [u8; 32],
 }
 
+#[cfg(feature = "std")]
 #[derive(Clone, Debug)]
 struct FlatSym {
     name: String,
@@ -898,6 +989,7 @@ struct FlatSym {
     isa: String,
 }
 
+#[cfg(feature = "std")]
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WireMetadataSymbol {
@@ -919,6 +1011,7 @@ struct WireMetadataSymbol {
     lean_def: Option<String>,
 }
 
+#[cfg(feature = "std")]
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WireIsaSlice {
@@ -938,6 +1031,7 @@ struct WireIsaSlice {
     symbols: Vec<WireMetadataSymbol>,
 }
 
+#[cfg(feature = "std")]
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WireMetadata {
@@ -963,10 +1057,12 @@ struct WireMetadata {
     isa_slices: Vec<WireIsaSlice>,
 }
 
+#[cfg(feature = "std")]
 fn default_tier() -> String {
     "T1_NATIVE_BYTES".to_string()
 }
 
+#[cfg(feature = "std")]
 fn default_isa_str() -> String {
     "x86_64".to_string()
 }
@@ -1003,6 +1099,49 @@ fn map_core_npkg_error(err: NpkgCoreError) -> EmbedError {
     EmbedError::new(code, err.message)
 }
 
+/// Pure `#![no_std]` + `alloc`, zero-POSIX `.npkg` container admission via an explicit
+/// [`NpkgVerifierPort`] (e.g. [`RustNpkgVerifier`] or a future Lean-proved `.nssa` verifier).
+pub fn verify_npkg_bytes_with_port<'a, V: NpkgVerifierPort>(
+    npkg_bytes: &'a [u8],
+    auth: &NpkgCoreAuth<'_>,
+    verifier: &V,
+) -> Result<NpkgContainerView<'a>, EmbedError> {
+    verifier
+        .verify_container(npkg_bytes, auth)
+        .map_err(map_core_npkg_error)
+}
+
+/// Pure `#![no_std]` + `alloc`, zero-POSIX `.npkg` container admission using the default
+/// [`RustNpkgVerifier`] port implementation.
+pub fn verify_npkg_bytes_nostd<'a>(
+    npkg_bytes: &'a [u8],
+    auth: &NpkgCoreAuth<'_>,
+) -> Result<NpkgContainerView<'a>, EmbedError> {
+    verify_npkg_bytes_with_port(npkg_bytes, auth, &RustNpkgVerifier::new())
+}
+
+/// Loads raw `.npkg` bytes strictly by 32-byte content-addressed BLAKE3 digest via
+/// [`ArtifactByteSourcePort`] and verifies the loaded digest in constant time via
+/// [`HashKernelPort`] (zero filesystem paths, zero POSIX).
+pub fn load_npkg_bytes_from_source<S: ArtifactByteSourcePort, H: HashKernelPort>(
+    expected_npkg_blake3: &[u8; 32],
+    source: &S,
+    hasher: &H,
+) -> Result<Vec<u8>, EmbedError> {
+    let raw = source
+        .load_bytes(expected_npkg_blake3)
+        .map_err(map_core_npkg_error)?;
+    let actual = hasher.blake3_256(&raw);
+    if !ct_root_eq(&actual, expected_npkg_blake3) {
+        return Err(EmbedError::new(
+            "E_EMBED_NPKG_ARTIFACT_HASH_MISMATCH",
+            "loaded .npkg bytes disagree with requested content-addressed BLAKE3 id",
+        ));
+    }
+    Ok(raw)
+}
+
+#[cfg(feature = "std")]
 fn read_arr_32(bytes: &[u8], off: usize) -> Result<[u8; 32], EmbedError> {
     let end = off
         .checked_add(32)
@@ -1015,6 +1154,7 @@ fn read_arr_32(bytes: &[u8], off: usize) -> Result<[u8; 32], EmbedError> {
     Ok(out)
 }
 
+#[cfg(feature = "std")]
 fn checked_slice<'a>(
     bytes: &'a [u8],
     off: u64,
@@ -1044,6 +1184,7 @@ fn checked_slice<'a>(
     })
 }
 
+#[cfg(feature = "std")]
 fn verify_zero_gaps(buf: &[u8], regions: &mut [(usize, usize, &'static str)]) -> Result<(), EmbedError> {
     regions.sort_by_key(|&(start, end, _)| (start, end));
     let mut cursor: usize = 0;
@@ -1083,6 +1224,7 @@ fn verify_zero_gaps(buf: &[u8], regions: &mut [(usize, usize, &'static str)]) ->
     Ok(())
 }
 
+#[cfg(feature = "std")]
 fn is_valid_alignment_padding(arch: TargetArch, gap: &[u8]) -> bool {
     if gap.is_empty() {
         return true;
@@ -1102,6 +1244,7 @@ fn is_valid_alignment_padding(arch: TargetArch, gap: &[u8]) -> bool {
 /// Audits a native ELF64 artifact against its expected `TargetArch`, expected `e_type`,
 /// `exec_slice`, and declared symbol spans, strictly enforcing W^X, `PT_INTERP` refusal,
 /// `PT_DYNAMIC` mapped-byte equality (Invariant 9), and `unverified_text_bytes == 0`.
+#[cfg(feature = "std")]
 fn audit_native_elf64_slice_zero_unverified(
     arch: TargetArch,
     expected_e_type: u16,
@@ -1459,6 +1602,7 @@ fn audit_native_elf64_slice_zero_unverified(
     Ok(())
 }
 
+#[cfg(feature = "std")]
 fn build_verified_symbol_bindings(
     exec_text: &[u8],
     syms: &[FlatSym],
@@ -1488,6 +1632,7 @@ fn build_verified_symbol_bindings(
     Ok(out)
 }
 
+#[cfg(feature = "std")]
 fn verify_fat_slices_embed(
     header: &ParsedHeader,
     metadata: &WireMetadata,
@@ -1815,6 +1960,7 @@ fn verify_fat_slices_embed(
     Ok(out_slices)
 }
 
+#[cfg(feature = "std")]
 fn verify_npkg_lms_approval(
     header: &ParsedHeader,
     is_fat: bool,
@@ -1828,7 +1974,7 @@ fn verify_npkg_lms_approval(
             "PinnedLmsPublicKey requires a non-empty LMS approval section in .npkg",
         ));
     }
-    let approval_str = std::str::from_utf8(approval_slice).map_err(|e| {
+    let approval_str = core::str::from_utf8(approval_slice).map_err(|e| {
         EmbedError::new(
             "E_EMBED_LMS_INVALID_ENVELOPE",
             format!("approval section is not valid UTF-8 JSON: {e}"),
@@ -1990,6 +2136,7 @@ fn verify_npkg_lms_approval(
 /// JSON metadata, `unverified_text_bytes == 0`, authentication (`KeylessPinnedSpec` OR
 /// `PinnedLmsPublicKey` SP 800-208 `H5`/`H10`), and compatible host ISA selection before
 /// minting [`VerifiedNpkgBinding`].
+#[cfg(feature = "std")]
 pub fn load_verified_npkg(
     npkg_bytes: &[u8],
     auth: &EmbedAuthPolicy,
@@ -2030,7 +2177,7 @@ pub fn load_verified_npkg(
         .collect();
 
     // Strict duplicate-key-rejecting metadata JSON parse!
-    let metadata_str = std::str::from_utf8(metadata_slice).map_err(|e| {
+    let metadata_str = core::str::from_utf8(metadata_slice).map_err(|e| {
         EmbedError::new(
             "E_EMBED_NPKG_METADATA_PARSE",
             format!("metadata is not valid UTF-8: {e}"),
@@ -2303,6 +2450,7 @@ pub fn load_verified_npkg(
 }
 
 /// Convenience wrapper for [`load_verified_npkg`] using [`HostIsaCaps::detect_current_host`].
+#[cfg(feature = "std")]
 pub fn load_verified_npkg_for_current_host(
     npkg_bytes: &[u8],
     auth: &EmbedAuthPolicy,
@@ -2311,6 +2459,174 @@ pub fn load_verified_npkg_for_current_host(
 }
 
 #[cfg(test)]
+mod nostd_port_tests {
+    use super::*;
+    use alloc::{collections::BTreeMap, vec};
+
+    struct InMemoryArtifactStore {
+        blobs: BTreeMap<[u8; 32], Vec<u8>>,
+    }
+
+    impl ArtifactByteSourcePort for InMemoryArtifactStore {
+        fn load_bytes(&self, id: &[u8; 32]) -> Result<Vec<u8>, NpkgCoreError> {
+            self.blobs.get(id).cloned().ok_or_else(|| {
+                NpkgCoreError::new(
+                    NpkgCoreErrorKind::ArtifactHashMismatch,
+                    "requested content-addressed .npkg digest not found in store",
+                )
+            })
+        }
+    }
+
+    fn align_up_nostd(v: usize, a: usize) -> usize {
+        let r = v % a;
+        if r == 0 {
+            v
+        } else {
+            v.saturating_add(a.saturating_sub(r))
+        }
+    }
+
+    fn build_minimal_nostd_v1_npkg(spec_id: [u8; 32], exec_code: &[u8]) -> Vec<u8> {
+        let contract_id = [0x22u8; 32];
+        let abi_id = [0x33u8; 32];
+        let metadata = br#"{"schema":"npkg-metadata/v1","package_name":"nostd_port_demo.npkg"}"#;
+        let payload = exec_code;
+
+        let mut sym = [0u8; 128];
+        let name = b"noble_nostd_entry";
+        sym[0..name.len()].copy_from_slice(name);
+        sym[64..68].copy_from_slice(&0u32.to_le_bytes());
+        sym[68..72].copy_from_slice(&(exec_code.len() as u32).to_le_bytes());
+        sym[72..76].copy_from_slice(&16u32.to_le_bytes());
+        let isa = b"x86_64-baseline";
+        sym[80..80 + isa.len()].copy_from_slice(isa);
+
+        let mut out = vec![0u8; NPKG_HEADER_SIZE];
+        let symtab_off = out.len();
+        out.extend_from_slice(&sym);
+
+        let meta_off = align_up_nostd(out.len(), 8);
+        out.resize(meta_off, 0);
+        out.extend_from_slice(metadata);
+
+        let exec_off = align_up_nostd(out.len(), 4096);
+        out.resize(exec_off, 0);
+        out.extend_from_slice(exec_code);
+
+        let pay_off = align_up_nostd(out.len(), 4096);
+        out.resize(pay_off, 0);
+        out.extend_from_slice(payload);
+
+        let hasher = RustHashKernel::new();
+        let sym_b3 = hasher.blake3_256(&sym);
+        let meta_b3 = hasher.blake3_256(metadata);
+        let pay_b3 = hasher.blake3_256(payload);
+        let exec_b3 = hasher.blake3_256(exec_code);
+        let empty_b3 = hasher.blake3_256(&[]);
+        let flags = NPKG_FLAG_HAS_EXEC_TEXT | NPKG_FLAG_ELF_DYN;
+
+        let mut hdr = [0u8; NPKG_HEADER_SIZE];
+        hdr[0..8].copy_from_slice(&NPKG_MAGIC);
+        hdr[8..12].copy_from_slice(&NPKG_VERSION.to_le_bytes());
+        hdr[12..16].copy_from_slice(&flags.to_le_bytes());
+        hdr[16..48].copy_from_slice(&spec_id);
+        hdr[48..80].copy_from_slice(&contract_id);
+        hdr[80..112].copy_from_slice(&abi_id);
+        hdr[112..144].copy_from_slice(&pay_b3);
+        hdr[144..152].copy_from_slice(&(symtab_off as u64).to_le_bytes());
+        hdr[152..156].copy_from_slice(&1u32.to_le_bytes());
+        hdr[156..160].copy_from_slice(&128u32.to_le_bytes());
+        hdr[160..168].copy_from_slice(&(meta_off as u64).to_le_bytes());
+        hdr[168..176].copy_from_slice(&(metadata.len() as u64).to_le_bytes());
+        hdr[176..184].copy_from_slice(&(pay_off as u64).to_le_bytes());
+        hdr[184..192].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+        hdr[192..200].copy_from_slice(&(exec_off as u64).to_le_bytes());
+        hdr[200..208].copy_from_slice(&(exec_code.len() as u64).to_le_bytes());
+        hdr[240..248].copy_from_slice(&(out.len() as u64).to_le_bytes());
+        hdr[256..288].copy_from_slice(&sym_b3);
+        hdr[288..320].copy_from_slice(&meta_b3);
+        hdr[320..352].copy_from_slice(&pay_b3);
+        hdr[352..384].copy_from_slice(&exec_b3);
+        hdr[384..416].copy_from_slice(&empty_b3);
+        hdr[416..448].copy_from_slice(&empty_b3);
+        let hdr_b3 = hasher.blake3_256(&hdr[0..NPKG_HEADER_HASH_COVERED]);
+        hdr[480..512].copy_from_slice(&hdr_b3);
+        out[0..NPKG_HEADER_SIZE].copy_from_slice(&hdr);
+        out
+    }
+
+    #[test]
+    fn nostd_zero_posix_npkg_admission_via_hexagonal_ports() {
+        let hasher = RustHashKernel::new();
+        let verifier = RustNpkgVerifier::new();
+        let spec_id = [0xA5u8; 32];
+        let exec_code = [0x48u8, 0x31, 0xc0, 0xc3]; // xor rax, rax; ret
+        let pkg_bytes = build_minimal_nostd_v1_npkg(spec_id, &exec_code);
+        let pkg_id = hasher.blake3_256(&pkg_bytes);
+        let exec_b3 = hasher.blake3_256(&exec_code);
+
+        let mut blobs = BTreeMap::new();
+        blobs.insert(pkg_id, pkg_bytes.clone());
+        let poisoned_id = [0x77u8; 32];
+        blobs.insert(poisoned_id, pkg_bytes.clone());
+        let store = InMemoryArtifactStore { blobs };
+
+        // 1. Positive zero-POSIX content-addressed load + port admission
+        let loaded = load_npkg_bytes_from_source(&pkg_id, &store, &hasher)
+            .expect("content-addressed load must succeed");
+        let auth = NpkgCoreAuth::KeylessBlake3Pin {
+            expected_spec_id: spec_id,
+            expected_exec_text_blake3: exec_b3,
+            expected_artifact_blake3: Some(exec_b3),
+        };
+        let view = verify_npkg_bytes_with_port(&loaded, &auth, &verifier)
+            .expect("zero-POSIX port admission must succeed");
+        assert_eq!(view.spec_id(), &spec_id);
+        assert_eq!(view.exec_text_slice(), &exec_code);
+        assert_eq!(view.symbols().len(), 1);
+        assert_eq!(view.symbols()[0].name(), "noble_nostd_entry");
+
+        // 2. Convenience verify_npkg_bytes_nostd wrapper agrees
+        let view_default = verify_npkg_bytes_nostd(&loaded, &auth)
+            .expect("verify_npkg_bytes_nostd must succeed");
+        assert_eq!(view_default.spec_id(), &spec_id);
+
+        // 3. Negative control: store serving bytes whose BLAKE3 != requested id fails closed
+        let err_poison = load_npkg_bytes_from_source(&poisoned_id, &store, &hasher)
+            .expect_err("content-addressed digest mismatch must fail closed");
+        assert_eq!(err_poison.code, "E_EMBED_NPKG_ARTIFACT_HASH_MISMATCH");
+
+        // 4. Negative control: 1-bit tamper in exec_text fails closed through NpkgVerifierPort
+        let mut tampered = loaded.clone();
+        let exec_off = u64::from_le_bytes([
+            tampered[192],
+            tampered[193],
+            tampered[194],
+            tampered[195],
+            tampered[196],
+            tampered[197],
+            tampered[198],
+            tampered[199],
+        ]) as usize;
+        tampered[exec_off] ^= 0x01;
+        let err_tamper = verify_npkg_bytes_with_port(&tampered, &auth, &verifier)
+            .expect_err("tampered exec_text must fail closed");
+        assert_eq!(err_tamper.code, "E_EMBED_NPKG_SECTION_HASH_MISMATCH");
+
+        // 5. Negative control: wrong pinned spec_id fails closed
+        let wrong_auth = NpkgCoreAuth::KeylessBlake3Pin {
+            expected_spec_id: [0xFFu8; 32],
+            expected_exec_text_blake3: exec_b3,
+            expected_artifact_blake3: None,
+        };
+        let err_spec = verify_npkg_bytes_nostd(&loaded, &wrong_auth)
+            .expect_err("wrong spec_id pin must fail closed");
+        assert_eq!(err_spec.code, "E_EMBED_NPKG_SPEC_ID_MISMATCH");
+    }
+}
+
+#[cfg(all(test, feature = "std"))]
 mod tests {
     use super::*;
     use noble_pcc::pqc_lms::{

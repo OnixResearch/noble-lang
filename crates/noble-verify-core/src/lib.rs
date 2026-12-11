@@ -14,7 +14,13 @@ extern crate alloc;
 extern crate std;
 
 pub mod npkg_core;
+pub mod ports;
 pub mod pqc_lms;
+
+pub use ports::{
+    ArtifactByteSourcePort, HashKernelPort, LmsVerifierPort, MonotonicClockPort, NpkgVerifierPort,
+    RustHashKernel, RustLmsVerifier, RustNpkgVerifier,
+};
 
 pub use npkg_core::{
     canonical_npkg_lms_signing_message, verify_npkg_container_bytes, verify_npkg_structural_bytes,
