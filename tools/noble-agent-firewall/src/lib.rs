@@ -1,10 +1,16 @@
+#![cfg_attr(not(feature = "posix-host"), no_std)]
 #![forbid(unsafe_code)]
 //! Verified AI Agent MCP Firewall (`noble-agent-firewall`).
 //!
-//! Drop-in fail-closed JSON-RPC 2.0 MCP security proxy (`stdio`, Unix-domain socket, and
-//! loopback-only HTTP/1.1) authenticated by a verified `.npkg` gatekeeper policy bundle via
-//! `noble-witness-check` (supporting BOTH post-quantum SP 800-208 `LMS_SHAKE_M32_H5` pubkeys
-//! AND keyless BLAKE3 `--pinned-spec-manifest`, plus optional `noble-execd` `LibraryAdmit` RPC).
+//! Pure `#![no_std]` + `alloc` FCIS Hexagonal core (`error`, `strict_json`, `egress`, `engine`,
+//! `audit`, `policy`, `ports`) compiling offline on bare-metal targets (`x86_64-unknown-none`,
+//! `aarch64-unknown-none`) with direct `noble-verify-core` keyless BLAKE3 + SP 800-208 LMS/HSS
+//! `.npkg` authentication, plus an optional `posix-host` shell (`stdio`, Unix-domain socket,
+//! loopback-only HTTP/1.1, `noble-witness-check`, and `noble-execd` `LibraryAdmit` RPC).
+
+extern crate alloc;
+#[cfg(test)]
+extern crate std;
 
 pub mod audit;
 pub mod egress;

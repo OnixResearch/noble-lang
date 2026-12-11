@@ -5,6 +5,14 @@
 //! or path APIs), allowing the full fail-closed MCP firewall engine, BLAKE3 audit chain, and
 //! `.npkg` policy admission pipeline to run in freestanding / `--no-default-features` contexts.
 
+use alloc::{
+    collections::VecDeque,
+    format,
+    string::{String, ToString},
+    vec,
+    vec::Vec,
+};
+
 /// Hard upper bound on frames buffered in a [`SliceFrameTransport`].
 pub const MAX_QUEUED_FRAMES: usize = 65_536;
 
@@ -176,7 +184,7 @@ pub trait RpcFrameTransportPort {
 /// Zero-POSIX pure in-memory [`RpcFrameTransportPort`] with bounded queues and strict
 /// frame-boundary preservation on oversized request rejection.
 pub struct SliceFrameTransport {
-    inbound: std::collections::VecDeque<Vec<u8>>,
+    inbound: VecDeque<Vec<u8>>,
     outbound: Vec<Vec<u8>>,
     max_frames: usize,
 }
@@ -184,7 +192,7 @@ pub struct SliceFrameTransport {
 impl SliceFrameTransport {
     pub fn new(inbound_frames: Vec<Vec<u8>>) -> Self {
         let mut queue =
-            std::collections::VecDeque::with_capacity(inbound_frames.len().min(MAX_QUEUED_FRAMES));
+            VecDeque::with_capacity(inbound_frames.len().min(MAX_QUEUED_FRAMES));
         for frame in inbound_frames.into_iter().take(MAX_QUEUED_FRAMES) {
             queue.push_back(frame);
         }
@@ -203,7 +211,7 @@ impl SliceFrameTransport {
             ));
         }
         Ok(Self {
-            inbound: std::collections::VecDeque::from(inbound_frames),
+            inbound: VecDeque::from(inbound_frames),
             outbound: Vec::with_capacity(bounded.min(64)),
             max_frames: bounded,
         })

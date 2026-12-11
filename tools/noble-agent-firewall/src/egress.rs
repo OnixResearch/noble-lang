@@ -2,6 +2,12 @@
 //! Deterministic, zero-ReDoS secret-exfiltration, credential-leak, host-path-leak,
 //! and prompt-injection smuggling scanner over bounded JSON trees.
 
+use alloc::{
+    format,
+    string::{String, ToString},
+    vec::Vec,
+};
+
 use crate::error::{
     FirewallError, E_EGRESS_PATH_BLOCKED, E_EGRESS_SECRET_BLOCKED, E_JSON_DEPTH_EXCEEDED,
     E_PROMPT_INJECTION,

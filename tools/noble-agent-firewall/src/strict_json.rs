@@ -7,7 +7,8 @@
 //! - Trailing-token rejection
 //! - Null-byte / control-character smuggling defense in keys
 
-use std::fmt;
+use alloc::{borrow::ToOwned, format, string::String, vec::Vec};
+use core::fmt;
 
 use crate::error::{
     FirewallError, E_DUPLICATE_JSON_KEY, E_JSON_DEPTH_EXCEEDED, E_JSON_SYNTAX, E_NON_OBJECT_ROOT,
@@ -172,7 +173,7 @@ pub fn parse_strict_json_object_bounded(
             format!("payload size {} B exceeds max {max_bytes} B", raw_bytes.len()),
         ));
     }
-    let raw_str = std::str::from_utf8(raw_bytes)
+    let raw_str = core::str::from_utf8(raw_bytes)
         .map_err(|e| FirewallError::new(E_JSON_SYNTAX, format!("payload is not valid UTF-8: {e}")))?;
 
     let mut failure = None;

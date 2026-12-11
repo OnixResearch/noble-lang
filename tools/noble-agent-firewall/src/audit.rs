@@ -4,6 +4,12 @@
 //! Every ingress and egress decision produces an [`AuditChainEntry`] chained with
 //! domain-separated BLAKE3 over EVERY field (zero `..` struct wildcards!).
 
+use alloc::{
+    format,
+    string::{String, ToString},
+    vec::Vec,
+};
+
 use serde::{Deserialize, Serialize};
 
 use crate::error::{FirewallError, E_AUDIT_CAPACITY, E_AUDIT_CHAIN_TAMPERED};

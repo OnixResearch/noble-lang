@@ -5,6 +5,12 @@
 //! (ZERO `Deserialize`, ZERO `Default`). Every decision is atomically recorded in the
 //! BLAKE3-chained [`AuditLogChain`] before being returned to the caller.
 
+use alloc::{
+    format,
+    string::{String, ToString},
+    vec::Vec,
+};
+
 use serde::Serialize;
 
 use crate::audit::{AuditChainEntry, AuditDirection, AuditLogChain, AuditOutcome};

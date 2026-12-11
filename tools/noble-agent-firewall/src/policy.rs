@@ -10,20 +10,37 @@
 //! [`VerifiedPolicyBundle`] has strictly private fields and implements ZERO `Deserialize`
 //! and ZERO `Default`. A [`crate::engine::FirewallEngine`] cannot be constructed without it.
 
-use std::collections::BTreeSet;
+use alloc::{
+    borrow::ToOwned,
+    collections::BTreeSet,
+    format,
+    string::{String, ToString},
+    vec::Vec,
+};
 #[cfg(feature = "posix-host")]
 use std::path::{Path, PathBuf};
 
+#[cfg(feature = "posix-host")]
 use noble_pcc::pqc_lms::LmsPublicKey;
 #[cfg(feature = "posix-host")]
-use noble_witness_check::npkg::NPKG_MAX_FILE_BYTES;
+use noble_verify_core::npkg_core::verify_npkg_structural_bytes;
+use noble_verify_core::npkg_core::{
+    verify_npkg_container_bytes, NpkgAuthVerdict, NpkgCoreAuth,
+};
+use noble_verify_core::pqc_lms::{
+    encode_hex, HssPublicKey as CoreHssPublicKey, HssSignature as CoreHssSignature,
+    LmsPublicKey as CoreLmsPublicKey, LmsSignature as CoreLmsSignature,
+};
+#[cfg(feature = "posix-host")]
 use noble_witness_check::npkg::{
     verify_npkg_bytes_with_policy, NpkgAuthPolicy, NpkgReplayPolicy, NpkgVerifyPolicyRequest,
-    PinnedSpecPolicy,
+    PinnedSpecPolicy, NPKG_MAX_FILE_BYTES,
 };
 use serde::{Deserialize, Serialize};
 
-use crate::error::{FirewallError, E_NPKG_ADMISSION_FAILED, E_POLICY_INVALID, E_POLICY_UNVERIFIED};
+#[cfg(feature = "posix-host")]
+use crate::error::E_NPKG_ADMISSION_FAILED;
+use crate::error::{FirewallError, E_POLICY_INVALID, E_POLICY_UNVERIFIED};
 #[cfg(feature = "posix-host")]
 use crate::io::read_regular_file_bounded;
 use crate::strict_json::parse_strict_json_object_bounded;
@@ -293,11 +310,36 @@ pub fn parse_firewall_policy_json(raw_bytes: &[u8]) -> Result<FirewallPolicy, Fi
 /// NEVER permits unauthenticated operation and NEVER uses classical Ed25519/RSA/ECDSA.
 #[derive(Clone, Debug)]
 pub enum PolicyAuthMode {
+    /// Pure `#![no_std]` keyless zero-trust BLAKE3 pin verified directly via
+    /// `noble_verify_core::npkg_core::verify_npkg_container_bytes` (constant-time `ct_root_eq`
+    /// over `spec_id`, `exec_text_blake3`, and optional `artifact_blake3`).
+    KeylessBlake3Pin {
+        expected_spec_id: [u8; 32],
+        expected_exec_text_blake3: [u8; 32],
+        expected_artifact_blake3: Option<[u8; 32]>,
+    },
+    /// Pure `#![no_std]` post-quantum SP 800-208 1-level LMS (`H5` / `H10`) signature verified
+    /// directly via `noble_verify_core::npkg_core::verify_npkg_container_bytes` + `pqc_lms` over
+    /// the canonical 9-field `"noble-lms-npkg/v1"` signing message.
+    PinnedLmsSignature {
+        pubkey: CoreLmsPublicKey,
+        signature: CoreLmsSignature,
+    },
+    /// Pure `#![no_std]` post-quantum SP 800-208 2-level HSS (`L = 2`, `H5` / `H10`) signature
+    /// verified directly via `noble_verify_core::npkg_core::verify_npkg_container_bytes` +
+    /// `pqc_lms` over the canonical 9-field `"noble-lms-npkg/v1"` signing message.
+    PinnedHssSignature {
+        pubkey: CoreHssPublicKey,
+        signature: CoreHssSignature,
+    },
     /// Post-quantum SP 800-208 `LMS_SHAKE_M32_H5` public key verification via `noble-witness-check`.
+    #[cfg(feature = "posix-host")]
     LmsPubkey(LmsPublicKey),
     /// Keyless zero-trust BLAKE3 `--pinned-spec-manifest` verification via `noble-witness-check`.
+    #[cfg(feature = "posix-host")]
     PinnedSpecZeroKey(PinnedSpecPolicy),
     /// Defense-in-depth: BOTH SP 800-208 LMS pubkey AND keyless pinned `spec_id` manifest.
+    #[cfg(feature = "posix-host")]
     LmsPubkeyAndPinnedSpec {
         pubkey: LmsPublicKey,
         pinned_specs: PinnedSpecPolicy,
@@ -403,9 +445,25 @@ pub fn authenticate_policy_bundle_from_paths(
                 policy,
             })
         }
-        PolicyAuthMode::LmsPubkey(_)
+        PolicyAuthMode::KeylessBlake3Pin {
+            expected_spec_id: _,
+            expected_exec_text_blake3: _,
+            expected_artifact_blake3: _,
+        }
+        | PolicyAuthMode::PinnedLmsSignature {
+            pubkey: _,
+            signature: _,
+        }
+        | PolicyAuthMode::PinnedHssSignature {
+            pubkey: _,
+            signature: _,
+        }
+        | PolicyAuthMode::LmsPubkey(_)
         | PolicyAuthMode::PinnedSpecZeroKey(_)
-        | PolicyAuthMode::LmsPubkeyAndPinnedSpec { .. } => {
+        | PolicyAuthMode::LmsPubkeyAndPinnedSpec {
+            pubkey: _,
+            pinned_specs: _,
+        } => {
             let npkg_bytes =
                 read_regular_file_bounded(npkg_path, NPKG_MAX_FILE_BYTES, "gatekeeper .npkg")?;
             authenticate_policy_bundle_bytes(&npkg_bytes, policy, auth_mode)
@@ -413,31 +471,143 @@ pub fn authenticate_policy_bundle_from_paths(
     }
 }
 
-/// Authenticate in-memory `.npkg` gatekeeper bytes via `noble-witness-check` (SP 800-208 LMS
-/// and/or keyless BLAKE3 pinned-spec-manifest) and bind the verified witness to `policy`.
+fn check_required_symbol(
+    policy: &FirewallPolicy,
+    verified_symbols: &[String],
+) -> Result<(), FirewallError> {
+    if let Some(req_sym) = policy.expected_npkg_symbol() {
+        if !verified_symbols.iter().any(|s| s == req_sym) {
+            return Err(FirewallError::new(
+                E_POLICY_UNVERIFIED,
+                format!(
+                    "verified .npkg does not export required gatekeeper symbol `{req_sym}`"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Pure `#![no_std]` container authentication directly on `noble_verify_core::npkg_core`
+/// + `noble_verify_core::pqc_lms`, shared identically by bare-metal (`--no-default-features`)
+/// and `posix-host` builds.
+fn authenticate_policy_bundle_core_bytes(
+    npkg_bytes: &[u8],
+    policy: FirewallPolicy,
+    core_auth: &NpkgCoreAuth<'_>,
+) -> Result<VerifiedPolicyBundle, FirewallError> {
+    let view = verify_npkg_container_bytes(npkg_bytes, core_auth)
+        .map_err(|e| FirewallError::from_verify_core(&e))?;
+
+    let computed_npkg_blake3 = blake3::hash(npkg_bytes).to_hex().to_string();
+    let mut verified_symbols = Vec::with_capacity(view.symbols().len());
+    for sym in view.symbols() {
+        verified_symbols.push(sym.name().to_owned());
+    }
+    check_required_symbol(&policy, &verified_symbols)?;
+
+    let auth_label = match view.auth_verdict() {
+        NpkgAuthVerdict::KeylessBlake3Pin => "keyless_blake3_pin",
+        NpkgAuthVerdict::LmsVerified(_) => "pinned_lms_signature",
+        NpkgAuthVerdict::HssVerified(_) => "pinned_hss_signature",
+    };
+
+    let policy_blake3 = policy.canonical_blake3_hex();
+    Ok(VerifiedPolicyBundle {
+        auth_mode: auth_label.to_owned(),
+        npkg_blake3: computed_npkg_blake3,
+        header_blake3: encode_hex(view.header_blake3()),
+        spec_id: encode_hex(view.spec_id()),
+        contract_id: encode_hex(view.contract_id()),
+        abi_id: encode_hex(view.abi_id()),
+        artifact_blake3: encode_hex(view.artifact_blake3()),
+        verified_symbols,
+        policy_blake3,
+        policy,
+    })
+}
+
+/// Authenticate in-memory `.npkg` gatekeeper bytes via `noble-verify-core` (keyless BLAKE3 pin
+/// and SP 800-208 LMS/HSS in `#![no_std]`) or `noble-witness-check` (in `posix-host` mode),
+/// and bind the verified witness to `policy`.
 pub fn authenticate_policy_bundle_bytes(
     npkg_bytes: &[u8],
     policy: FirewallPolicy,
     auth_mode: &PolicyAuthMode,
 ) -> Result<VerifiedPolicyBundle, FirewallError> {
-    let witness_auth = match auth_mode {
-        PolicyAuthMode::LmsPubkey(pk) => NpkgAuthPolicy::LmsPubkey(pk),
-        PolicyAuthMode::PinnedSpecZeroKey(ps) => NpkgAuthPolicy::PinnedSpecZeroKey(ps),
+    match auth_mode {
+        PolicyAuthMode::KeylessBlake3Pin {
+            expected_spec_id,
+            expected_exec_text_blake3,
+            expected_artifact_blake3,
+        } => authenticate_policy_bundle_core_bytes(
+            npkg_bytes,
+            policy,
+            &NpkgCoreAuth::KeylessBlake3Pin {
+                expected_spec_id: *expected_spec_id,
+                expected_exec_text_blake3: *expected_exec_text_blake3,
+                expected_artifact_blake3: *expected_artifact_blake3,
+            },
+        ),
+        PolicyAuthMode::PinnedLmsSignature { pubkey, signature } => {
+            authenticate_policy_bundle_core_bytes(
+                npkg_bytes,
+                policy,
+                &NpkgCoreAuth::PinnedLmsSignature { pubkey, signature },
+            )
+        }
+        PolicyAuthMode::PinnedHssSignature { pubkey, signature } => {
+            authenticate_policy_bundle_core_bytes(
+                npkg_bytes,
+                policy,
+                &NpkgCoreAuth::PinnedHssSignature { pubkey, signature },
+            )
+        }
+        #[cfg(feature = "posix-host")]
+        PolicyAuthMode::LmsPubkey(pk) => authenticate_policy_bundle_witness_bytes(
+            npkg_bytes,
+            policy,
+            NpkgAuthPolicy::LmsPubkey(pk),
+        ),
+        #[cfg(feature = "posix-host")]
+        PolicyAuthMode::PinnedSpecZeroKey(ps) => authenticate_policy_bundle_witness_bytes(
+            npkg_bytes,
+            policy,
+            NpkgAuthPolicy::PinnedSpecZeroKey(ps),
+        ),
+        #[cfg(feature = "posix-host")]
         PolicyAuthMode::LmsPubkeyAndPinnedSpec {
             pubkey,
             pinned_specs,
-        } => NpkgAuthPolicy::LmsPubkeyAndPinnedSpec {
-            pubkey,
-            pinned_specs,
-        },
+        } => authenticate_policy_bundle_witness_bytes(
+            npkg_bytes,
+            policy,
+            NpkgAuthPolicy::LmsPubkeyAndPinnedSpec {
+                pubkey,
+                pinned_specs,
+            },
+        ),
         #[cfg(feature = "posix-host")]
-        PolicyAuthMode::ExecdLibraryAdmit { .. } => {
-            return Err(FirewallError::new(
-                E_POLICY_UNVERIFIED,
-                "ExecdLibraryAdmit requires a filesystem .npkg path via authenticate_policy_bundle_from_paths",
-            ));
-        }
-    };
+        PolicyAuthMode::ExecdLibraryAdmit {
+            socket_path: _,
+            expected_npkg_blake3_hex: _,
+        } => Err(FirewallError::new(
+            E_POLICY_UNVERIFIED,
+            "ExecdLibraryAdmit requires a filesystem .npkg path via authenticate_policy_bundle_from_paths",
+        )),
+    }
+}
+
+#[cfg(feature = "posix-host")]
+fn authenticate_policy_bundle_witness_bytes(
+    npkg_bytes: &[u8],
+    policy: FirewallPolicy,
+    witness_auth: NpkgAuthPolicy<'_>,
+) -> Result<VerifiedPolicyBundle, FirewallError> {
+    // Share the `#![no_std]` container verifier as an authoritative fail-closed structural
+    // pre-check before delegating ELF64/receipt/approval verification to `noble-witness-check`.
+    let core_view = verify_npkg_structural_bytes(npkg_bytes)
+        .map_err(|e| FirewallError::from_verify_core(&e))?;
 
     let witness = verify_npkg_bytes_with_policy(&NpkgVerifyPolicyRequest {
         npkg_bytes,
@@ -459,6 +629,18 @@ pub fn authenticate_policy_bundle_bytes(
         ));
     }
 
+    if encode_hex(core_view.header_blake3()) != witness.header_blake3()
+        || encode_hex(core_view.spec_id()) != witness.spec_id()
+        || encode_hex(core_view.contract_id()) != witness.contract_id()
+        || encode_hex(core_view.abi_id()) != witness.abi_id()
+        || encode_hex(core_view.artifact_blake3()) != witness.artifact_blake3()
+    {
+        return Err(FirewallError::new(
+            E_NPKG_ADMISSION_FAILED,
+            "noble-verify-core container digests disagreed with noble-witness-check witness",
+        ));
+    }
+
     let computed_npkg_blake3 = blake3::hash(npkg_bytes).to_hex().to_string();
     if computed_npkg_blake3 != witness.npkg_blake3() {
         return Err(FirewallError::new(
@@ -469,29 +651,19 @@ pub fn authenticate_policy_bundle_bytes(
 
     let mut verified_symbols = Vec::with_capacity(witness.symbols().len());
     for sym in witness.symbols() {
-        verified_symbols.push(sym.name().to_string());
+        verified_symbols.push(sym.name().to_owned());
     }
-
-    if let Some(req_sym) = policy.expected_npkg_symbol() {
-        if !verified_symbols.iter().any(|s| s == req_sym) {
-            return Err(FirewallError::new(
-                E_POLICY_UNVERIFIED,
-                format!(
-                    "verified .npkg does not export required gatekeeper symbol `{req_sym}`"
-                ),
-            ));
-        }
-    }
+    check_required_symbol(&policy, &verified_symbols)?;
 
     let policy_blake3 = policy.canonical_blake3_hex();
     Ok(VerifiedPolicyBundle {
-        auth_mode: witness.auth_mode().to_string(),
+        auth_mode: witness.auth_mode().to_owned(),
         npkg_blake3: computed_npkg_blake3,
-        header_blake3: witness.header_blake3().to_string(),
-        spec_id: witness.spec_id().to_string(),
-        contract_id: witness.contract_id().to_string(),
-        abi_id: witness.abi_id().to_string(),
-        artifact_blake3: witness.artifact_blake3().to_string(),
+        header_blake3: witness.header_blake3().to_owned(),
+        spec_id: witness.spec_id().to_owned(),
+        contract_id: witness.contract_id().to_owned(),
+        abi_id: witness.abi_id().to_owned(),
+        artifact_blake3: witness.artifact_blake3().to_owned(),
         verified_symbols,
         policy_blake3,
         policy,
