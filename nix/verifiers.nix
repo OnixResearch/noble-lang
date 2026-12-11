@@ -100,7 +100,7 @@ let
     };
     vermilion = {
       repo = "brittonr/vermilion";
-      expected_rev = "ce38109a2fa49adefa76c0305236d36d68dc96bf";
+      expected_rev = "e73578c7cc307cfd333f506ac2b0ab063e3bdd3a";
       enforced_by = "scripts/verify-vermilion-core.sh";
       dev_override_flag = "--allow-unpinned-vermilion";
     };

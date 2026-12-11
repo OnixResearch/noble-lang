@@ -1,0 +1,48 @@
+= Wave 22 Receipts: v1.0 Gate Closure & External Systems Readiness (Public Zero-SSH Nix Flake, Shipped Fat Multi-ISA & Parser `.npkg` Bundles, H10xH10 SP 800-208 LMS Ceremony, 100% Zero-Z3 5-Module OS Core, & Adversarial Red-Team Audit)
+:scope: noble
+:revdate: 2026-12-11
+:status: verified
+
+== 1. Executive Summary
+
+Wave 22 executed 5 file-disjoint parallel tracks plus coordinator-level P0/P1 audit closures (`8d70b834`), merging cleanly with zero conflicts and passing every integrated TCB, Octet, Verus, Vermilion, triple-kernel, zero-SSH Nix flake, and clean-room consumer gate:
+
+1. **Track A — Shipped `libnoble_parse.npkg`, 4-ISA Fat `libnoble_crypto_fat.npkg` & CPUID-Gated Clean-Room Consumer Bundle (`afd2640c`):**
+   - Upgraded `tools/noble-release/` turnkey clean-room consumer bundle (`1,480,652 B` reproducible tarball, `BLAKE3SUMS`, zero host-local paths) to ship all 3 bundles:
+     * `lib/libnoble_crypto.npkg` (`83,464 B`, `14` symbols, `12,967 B` `.text`, `0 B` unverified RX, `264 B` max stack, SP 800-208 LMS + keyless `pins/spec-pins.json`).
+     * `lib/libnoble_parse.npkg` (`35,136 B`, `3` symbols: `noble_utf8_validate_fast` 506 B AVX2 + `noble_http1_req_parse` 3,682 B + `noble_dns_wire_parse` 1,180 B; `5,368 B` `.text`, `0 B` unverified RX, `352 B` max stack, SP 800-208 LMS + keyless `pins/parse-spec-pins.json` + `include/noble_parse.h`).
+     * `lib/libnoble_crypto_fat.npkg` (`102,011 B`, `4` ISA slices / `25` symbol entries / `34,291 B` `.text` under one canonical `spec_id`: `x86_64-avx512vl`, `x86_64-avx2` zero-AVX-512, `aarch64-neon` `EM_AARCH64` ELF64, and live-KAT-verified WebAssembly 1.0 `wasm32`).
+   - Added explicit fail-closed CPUID guards (`noble_npkg_detect_host_isa_caps` / `noble_npkg_isa_required_caps`) in `examples/ff-consumer-demo/demo.c` before every SIMD invocation (preventing raw `SIGILL` on non-AVX-512 hosts) and verified `tools/noble-release/test-cleanroom.sh` **5/5 PASS in `829 ms`** (`bwrap+ro-bundle+env-i`, 6/6 consumer gates, 7/7 1-bit tamper rejections across all 3 bundles).
+2. **Track B — Air-Gapped SP 800-208 `H10xH10` HSS/LMS Ceremony & External Systems Docs Refresh (`c28ba97d`):**
+   - Extended `tools/noble-human-signer/` (`src/ceremony/{mod,store,ops,cli}.rs`) with `ceremony-init`, `ceremony-delegate`, `ceremony-sign-artifact`, and `ceremony-verify` enforcing `0o700`/`0o600` atomic `O_NOFOLLOW` storage, git-repo refusal, monotonic leaf-index anti-reuse journal (`E_CEREMONY_LEAF_REUSE`, `E_CEREMONY_EXHAUSTED`), sealed `VerifiedCeremonyChain` witness (`0 Deserialize`), and fail-closed classical signature rejection (`8/8` PASS, `0` Octet errors).
+   - Added operational runbook `docs/KEY_CEREMONY.md` and refreshed `README.md`, `docs/SCOPE_CARD.md`, and `docs/QUICKSTART.md` with exact Wave 21/22 metrics in a clean, de-jargoned external systems-engineering voice (zero host-local paths).
+3. **Track C — 100.0% Zero-Z3 Vermilion Across All 5 Non-PVH OS Modules & Pinned Vermilion Rev (`e3fdc73a`):**
+   - Discharged every remaining Zero-Z3 obligation across all 5 non-PVH OS modules in `crates/noble-pcc-core/src/` with zero weakened contracts, `0 assume`/`admit`/`external_body`/`unsafe`/`#[allow]`, and `0` Octet errors:
+     * `ca_fs`: **`131/131`** (`100.0%`, `12/12` fns `#vrml_audit`-clean)
+     * `mesh_proto`: `176/183 ->` **`362/362`** (`100.0%`, `26/26` fns `#vrml_audit`-clean)
+     * `linear_ring`: `123/136 ->` **`223/223`** (`100.0%`, `27/27` fns `#vrml_audit`-clean)
+     * `cap_arena`: `320/332 ->` **`410/410`** (`100.0%`, `39/39` fns `#vrml_audit`-clean)
+     * `sip_loader`: `186/197 ->` **`342/342`** (`100.0%`, `30/30` fns `#vrml_audit`-clean)
+     * **5-module OS core total: `1,468/1,468` (100.0% Zero-Z3, `134/134` functions audited, `0` refused).**
+   - Pinned `EXPECTED_VERMILION_REV="e73578c7cc307cfd333f506ac2b0ab063e3bdd3a"` across `scripts/verify-vermilion-core.sh`, `flake.nix`, and `nix/verifiers.nix` (default 8-module gate `2,089/2,101` `99.43%`, `revision_verified=true` without `--allow-unpinned-vermilion`; 12 pre-existing `noble-pcc-elf-core` VCs kept visible in default `MODULES_CSV`), while pinned Verus reached **`452/452` (`0` errors)**.
+4. **Track D + Coordinator Closures — Wave 22 Adversarial Red-Team Audit (`216eda92` + `8d70b834`):**
+   - Full Fable/Astra-style audit across all Wave 21 surfaces (`docs/audit-wave22-redteam-report.md`): **`5/5` P0 findings CLOSED (`0` open)** and **`7/8` P1 findings CLOSED** (sole remaining `F1-3` is unreachable/gated-off `.jzRegRel8`):
+     * `F1-1` [P0] + `F1-2` [P0] (`NobleReflectiveExecCertSem.lean`): exact x86-64 ModRM sign-extension `disp8ToSext64`, `disp8 < 128` guard, `8 <= staticStackBytes <= maxStackLimit`, `.rsp` forbidden in `memBounds`, `ValidEntryState` stack coupling, plus Negative Controls 5 & 6 (`8d70b834`, triple-kernel re-verified: `nanoda_bin` 8 MiB + `con-ron` `3,042` decls + `leanchecker-paranoid --fresh`).
+     * `F1-4` [P1] (`NobleParseFastByteProof.lean`): exact `BitVec.signExtend` on `0x83`/`0x81`/`0x8d`/`0x0f 0xb6` (`8d70b834`, triple-kernel re-verified: `con-ron` `2,288` decls).
+     * `F2-1` [P1] (`delta_export.rs`): O(1) `Seek` trailing-`b'\n'` check in `build_and_verify_base` & `seal_from_parsed` (`8d70b834`).
+     * `F3-1..F3-4` [P0/P1] (`noble-embed`, `noble-pack`): duplicate symbol smuggling closed, `KeylessPinnedSpec` restricted to single authenticated slice, full Invariant 9 `PT_DYNAMIC` mapped-byte equality across x86-64/AArch64, strict duplicate-key JSON metadata & `0o600` atomic temp files (`216eda92`, `7/7` `noble-embed` PASS, `0` Octet findings).
+     * `F4-1..F4-5` [P0/P1/P2] (`noble-agent-firewall`): RFC 9112 smuggling & DoS fixed, stdio desync & symlink unlink closed, `O_NOFOLLOW`/`0o600`/`fstat` audit sink & genesis-fork protection, egress/ingress bypasses closed (`216eda92`, `22/22` PASS, `0` Octet errors).
+5. **Track E — Public Zero-SSH Nix Flake & Transparent Verifier Provenance (`e635c55e`):**
+   - Removed all private `git+ssh://` (`OnixResearch/octet`, `OnixResearch/cairn`) and unused `aeneas`/`aeneas-lean` inputs from `flake.nix` / `flake.lock` (`2,455 -> 49` lines), pinning direct public `NixOS/nixpkgs` and `oxalica/rust-overlay` with exact store `outPath` parity (`lean` + `nobleBaseOleans` + `rust`).
+   - Documented exact raw upstream vs `autoPatchelfHook`-patched BLAKE3/SHA-256 digests in `nix/lean-release.nix` & `nix/verifiers.nix`, added `packages.x86_64-linux.noble-agent-firewall`, and added `checks.x86_64-linux.verifier-provenance` (`GIT_SSH_COMMAND="false" nix flake show --offline`, `nix flake check --offline`, and `nix build --offline` across all 5 targets PASS).
+
+== 2. Integrated Final Gate Summary
+
+* `./scripts/check-tcb-hygiene.sh`: **10/10 PASS** (`prod_loc=17654 <= 17654`, `0` stray `.olean`s, `0 #[allow]`).
+* `bun scripts/check-tcb-rule-ledger.mjs`: **PASS** (`30` rules, `74` symbols, `102` tests, `34` bedrock files, `tcb_lock_verified: true`).
+* `cargo-octet check`: **`Errors: 0`** across all 5 TCB crates, `noble-embed` (`0` findings), `noble-agent-firewall`, and `noble-human-signer`.
+* `./scripts/verify-verus.sh`: **PASS [PINNED-CLOSURE]** (`452` verified, `0` errors, `13` pinned closure artifacts, all `64` named production obligations).
+* `./tools/noble-release/test-cleanroom.sh`: **5/5 PASS (`829 ms`, `bwrap+ro-bundle+env-i`, 3 shipped `.npkg` bundles, 7/7 tamper kills)**.
+* `GIT_SSH_COMMAND="false" nix flake show --offline` & `nix build --offline .#checks.x86_64-linux.verifier-provenance`: **PASS** (`0` private `git+ssh://` inputs).
+
+Upstream Friction: none (pinned `brittonr/vermilion@e73578c7` verified cleanly without `--allow-unpinned-vermilion`; remaining 12 pre-existing `noble-pcc-elf-core` Vermilion VCs remain honestly tracked in default `MODULES_CSV` alongside mandatory Verus `452/452`).

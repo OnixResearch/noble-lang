@@ -96,7 +96,7 @@ fn ensure_trailing_newline(base_sealed: &SealedExportFile) -> Result<(), Release
     let len = base_sealed.byte_len();
     if len == 0 { return Err(ReleaseDenial::new(E_OPTB_DELTA_PREFIX_MISMATCH, "base export checkpoint cannot be empty")); }
     let (mut f, mut b) = (base_sealed.open_verified()?, [0u8; 1]);
-    std::io::Seek::seek(&mut f, io::SeekFrom::Start(len - 1)).map_err(|e| ReleaseDenial::new(E_OPTB_DELTA_PREFIX_MISMATCH, format!("failed seeking base export tail: {e}")))?;
+    std::io::Seek::seek(&mut f, io::SeekFrom::Start(len.saturating_sub(1))).map_err(|e| ReleaseDenial::new(E_OPTB_DELTA_PREFIX_MISMATCH, format!("failed seeking base export tail: {e}")))?;
     f.read_exact(&mut b).map_err(|e| ReleaseDenial::new(E_OPTB_DELTA_PREFIX_MISMATCH, format!("failed reading base export tail: {e}")))?;
     if b[0] != b'\n' { return Err(ReleaseDenial::new(E_OPTB_DELTA_PREFIX_MISMATCH, "base export checkpoint MUST end with trailing newline")); }
     Ok(())

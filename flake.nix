@@ -47,7 +47,7 @@
       #   revision above, any `x86_64-linux` host building `.#lean` reproduces the exact store path and
       #   byte-for-byte patched binary hashes (unpatched upstream tarball hashes are also recorded in
       #   `verifierProvenance` for transparent ELF/Nix auditability).
-      # - `brittonr/vermilion` is pinned to exact git commit `ce38109a2fa49adefa76c0305236d36d68dc96bf`
+      # - `brittonr/vermilion` is pinned to exact git commit `e73578c7cc307cfd333f506ac2b0ab063e3bdd3a`
       #   and enforced fail-closed by `scripts/verify-vermilion-core.sh` (unless `--allow-unpinned-vermilion`).
       verifiers = import ./nix/verifiers.nix {
         inherit pkgs lean nixpkgsRev;

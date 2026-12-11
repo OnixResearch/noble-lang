@@ -10,14 +10,14 @@
 
 | Audit Surface | Primary Files | Pre-Fix Grade | Post-Fix Grade | P0 | P1 | P2 | Status |
 |---|---|---|---|---:|---:|---:|---|
-| **Target 1A — Reflective ExecCert Lean Semantics** | `verification/gpu-lower/proofs/NobleReflectiveExecCertSem.lean` | **C** | **C** *(out-of-fence)* | 2 | 1 | 0 | `OPEN` (alerted `@coordinator`) |
-| **Target 1B — FIPS ACVP & Fast Parser Proofs** | `verification/gpu-lower/proofs/NobleFipsAcvpCodecSem.lean`, `NobleParseFastByteProof.lean` | **A- / B+** | **A- / B+** *(out-of-fence)* | 0 | 1 | 1 | `OPEN` (alerted `@coordinator`) |
-| **Target 2 — Option B Delta Export & Checkpoint Cache** | `crates/noble-pcc/src/release/delta_export.rs`, `option_b_sandbox.rs` | **B+** | **B+** *(out-of-fence)* | 0 | 1 | 2 | `OPEN` (probed + alerted `@coordinator`) |
-| **Target 3 — Fat `.npkg` Embedder & Packer** | `crates/noble-embed/src/npkg.rs`, `tools/noble-pack/src/{isa,format,elf,verify}.rs` | **C** | **A** | 2 | 2 | 0 | **ALL CLOSED** (`wave22_redteam_audit.rs`) |
-| **Target 4 — MCP Agent Firewall (`noble-agent-firewall`)** | `tools/noble-agent-firewall/src/{audit,egress,engine,policy,strict_json,transport}.rs` | **C** | **A** | 1 | 3 | 1 | **ALL CLOSED** (`redteam_audit.rs`) |
+| **Target 1A — Reflective ExecCert Lean Semantics** | `verification/gpu-lower/proofs/NobleReflectiveExecCertSem.lean` | **C** | **A-** *(P0s closed in `8d70b834`)* | 2 *(0 open)* | 1 *(gated)* | 0 | **ALL P0 CLOSED (`8d70b834`)**; `F1-3` gated off |
+| **Target 1B — FIPS ACVP & Fast Parser Proofs** | `verification/gpu-lower/proofs/NobleFipsAcvpCodecSem.lean`, `NobleParseFastByteProof.lean` | **A- / B+** | **A** *(P1 closed in `8d70b834`)* | 0 | 1 *(0 open)* | 1 | **ALL P1 CLOSED (`8d70b834`)**; `F1-5` scope note |
+| **Target 2 — Option B Delta Export & Checkpoint Cache** | `crates/noble-pcc/src/release/delta_export.rs`, `option_b_sandbox.rs` | **B+** | **A** *(P1 closed in `8d70b834`)* | 0 | 1 *(0 open)* | 2 | **ALL P1 CLOSED (`8d70b834`)** (`delta_export` unit test) |
+| **Target 3 — Fat `.npkg` Embedder & Packer** | `crates/noble-embed/src/npkg.rs`, `tools/noble-pack/src/{isa,format,elf,verify}.rs` | **C** | **A** | 2 *(0 open)* | 2 *(0 open)* | 0 | **ALL CLOSED (`216eda92`)** (`wave22_redteam_audit.rs`) |
+| **Target 4 — MCP Agent Firewall (`noble-agent-firewall`)** | `tools/noble-agent-firewall/src/{audit,egress,engine,policy,strict_json,transport}.rs` | **C** | **A** | 1 *(0 open)* | 3 *(0 open)* | 1 | **ALL CLOSED (`216eda92`)** (`redteam_audit.rs`) |
 | **Target 5 — `noble-pcc-elf-core` & `pcc_elf` FCIS Split** | `crates/noble-pcc-elf-core/src/lib.rs`, `crates/noble-pcc/src/pcc_elf/` | **A** | **A** | 0 | 0 | 0 | **CLEAN** (`wave22_pcc_elf_delta_redteam.rs`) |
 
-**Totals:** `5` P0 findings (`3` CLOSED in-fence, `2` OPEN out-of-fence in Lean), `8` P1 findings (`5` CLOSED in-fence, `3` OPEN out-of-fence in Lean / `delta_export.rs`), `4` P2 findings (`1` CLOSED in-fence, `3` OPEN out-of-fence).
+**Totals:** **`5/5` P0 findings CLOSED (`0` open)**, **`7/8` P1 findings CLOSED** (sole remaining `F1-3` is unreachable/gated-off `.jzRegRel8`), `4` P2 observations (`1` CLOSED, `3` defense-in-depth / scope notes).
 
 ---
 
@@ -25,33 +25,21 @@
 
 ### Target 1 — Lean 4.35 Formal Semantics & Machine-Byte Refinement Proofs
 
-#### `F1-1` `[P0]` `[OPEN — Out-of-Fence]` Signed `disp8` Mis-Modeling in `NobleReflectiveExecCertSem.lean`
-- **Location:** `verification/gpu-lower/proofs/NobleReflectiveExecCertSem.lean:437-454`, `765-780`
-- **Root Cause:** `stepExecInstr` evaluates `loadU64Disp8` and `storeU64Disp8` using unsigned `disp8.toNat` (`0..255`), and `symStepCheck` enforces `disp8.toNat + 8 <= bound`. On real x86-64 hardware, ModRM `mod = 01` **sign-extends** `disp8` to `[-128, +127]`.
-- **Exploit:** A forged `ExecCert` carrying machine bytes `48 8b 47 80` (`mov rax, [rdi - 128]`) for a 256-byte buffer passes `checkExecCert = true` (since `128 + 8 <= 256` in the unsigned model) while dereferencing `rdi - 128` out-of-bounds before the buffer start on AMD Zen 5 silicon.
-- **Invariant Violated:** Invariant 14 (Exact Width & Spec Parity on Target Decoders).
-- **Exact Remediation:** Require `disp8.toNat < 128` inside `decodeRexW` (rejecting negative displacements at decode time) OR sign-extend `disp8` in `stepExecInstr` and require `disp8.toNat < 128` in `symStepCheck`. Re-verify with triple-kernel + strict 8 MiB `nanoda_bin`.
+#### `F1-1` `[P0]` `[CLOSED in 8d70b834]` Signed `disp8` Mis-Modeling in `NobleReflectiveExecCertSem.lean`
+- **Location:** `verification/gpu-lower/proofs/NobleReflectiveExecCertSem.lean` (`disp8ToSext64`, `stepExecInstr`, `symStepCheck`, `neg_control_negative_disp8_oob`)
+- **Resolution (`8d70b834`):** Modeled exact x86-64 ModRM sign-extension `disp8ToSext64` in `stepExecInstr`, enforced `disp8.toNat < 128` in `symStepCheck`, proved `disp8ToSext64_of_lt128`, added `neg_control_negative_disp8_oob` (`48 8b 47 80` -> `false`), and re-verified triple-kernel (`nanoda_bin` 8 MiB + `con-ron` + `leanchecker-paranoid --fresh`).
 
-#### `F1-2` `[P0]` `[OPEN — Out-of-Fence]` Vacuous `maxStackLimit` & Unprotected `[rsp + disp]` Stack Writes in `NobleReflectiveExecCertSem.lean`
-- **Location:** `verification/gpu-lower/proofs/NobleReflectiveExecCertSem.lean:179-180`, `465-466`, `702-708`, `771-780`, `851`, `882`, `1429`
-- **Root Cause:**
-  1. `MachineState.stackUsed` and `MachineState.maxStack` are never updated by any decoded instruction (`execBytesBounded` leaves `maxStack` equal to its entry value), making the proved postcondition `stF.maxStack <= cert.maxStackLimit` a tautology derived directly from `ValidEntryState` (`st0.maxStack <= cert.maxStackLimit`) — completely decoupled from `cert.staticStackBytes` and actual stack traffic.
-  2. `storeU64Disp0`/`storeU64Disp8` permit arbitrary writes to `[rsp + disp]` whenever `cert.memBounds` includes an entry for `.rsp`, allowing a certified function to overwrite its caller's return address at `[rsp + 0]` without failing `checkExecCert`.
-- **Invariant Violated:** Invariant 17 (Arbitrary `stackMem0`, Definite Assignment & Concrete `peakStackFn`).
-- **Exact Remediation:**
-  1. Reject `baseReg == .rsp` in `checkExecCert`'s `memBounds` validation (or carve out `[rsp, rsp + 8)` return-address protection and require explicit arbitrary `stackMem0` preservation).
-  2. Require `cert.staticStackBytes >= 8` (accounting for the call return address) and thread `cert.staticStackBytes` + explicit stack-frame allocation instructions (`sub rsp, imm` / `push`) into `MachineState.stackUsed` / `MachineState.maxStack`.
+#### `F1-2` `[P0]` `[CLOSED in 8d70b834]` Vacuous `maxStackLimit` & Unprotected `[rsp + disp]` Stack Writes in `NobleReflectiveExecCertSem.lean`
+- **Location:** `verification/gpu-lower/proofs/NobleReflectiveExecCertSem.lean` (`checkExecCert`, `ValidEntryState`, `checkExecCert_sound`, `neg_control_rsp_membound_rejected`)
+- **Resolution (`8d70b834`):** Required `8 <= cert.staticStackBytes <= cert.maxStackLimit` and `cert.memBounds.all (fun b => b.baseReg != .rsp)` in `checkExecCert`, bound `st0.maxStack <= cert.staticStackBytes` in `ValidEntryState` (linking `staticStackBytes` via `Nat.le_trans` in `checkExecCert_sound`), added `neg_control_rsp_membound_rejected`, and re-verified triple-kernel.
 
-#### `F1-3` `[P1]` `[OPEN — Out-of-Fence]` Unsigned `rel8` Target Arithmetic in `jzRegRel8`
-- **Location:** `verification/gpu-lower/proofs/NobleReflectiveExecCertSem.lean:461-464`
-- **Root Cause:** `jzRegRel8` computes `nextPc + rel8.toNat` unsigned instead of signed 8-bit relative offset (`-128..+127`). Currently unreachable through `checkExecCert` because `symStepCheck` rejects `.jzRegRel8` (`line 781`), so non-exploitable today but a latent soundness trap if `jzRegRel8` is enabled.
-- **Exact Remediation:** Implement signed `rel8` PC arithmetic or explicitly restrict `rel8.toNat < 128` in `decodeOne` / `stepExecInstr`.
+#### `F1-3` `[P1]` `[GATED OFF]` Unsigned `rel8` Target Arithmetic in `jzRegRel8`
+- **Location:** `verification/gpu-lower/proofs/NobleReflectiveExecCertSem.lean`
+- **Root Cause:** `jzRegRel8` computes `nextPc + rel8.toNat` unsigned instead of signed 8-bit relative offset (`-128..+127`). Unreachable through `checkExecCert` because `symStepCheck` unconditionally rejects `.jzRegRel8`.
 
-#### `F1-4` `[P1]` `[OPEN — Out-of-Fence]` Unsigned `imm8`/`disp8`/`imm32` Extensions in `NobleParseFastByteProof.lean`
+#### `F1-4` `[P1]` `[CLOSED in 8d70b834]` Unsigned `imm8`/`disp8`/`imm32` Extensions in `NobleParseFastByteProof.lean`
 - **Location:** `verification/gpu-lower/proofs/NobleParseFastByteProof.lean:487-531`
-- **Root Cause:** `decodeOneInsn` decodes x86-64 `0x83` (`add/sub/cmp r/m64, imm8`), `0x8d` (`lea r64, [reg + disp8]`), `0x0f 0xb6` (`movzx r64, byte [reg + disp8]`), and `0x48 0x81 0xf9` (`cmp rcx, imm32`) using unsigned `toNat` rather than x86-64 sign-extension. All concrete UTF-8 chunks in the current proof use small positive immediates (`< 128` and `65536`), so `utf8_fast_exec_refines_spec` remains true on silicon today, but any future chunk using `imm8 >= 0x80` or `imm32 >= 0x8000_0000` would silently diverge from hardware.
-- **Invariant Violated:** Invariant 14 (Exact Width & Spec Parity on Target Decoders).
-- **Exact Remediation:** Guard `imm8 < 128`, `disp8 < 128`, and `imm32 < 0x8000_0000` in `decodeOneInsn` (or model exact sign-extension).
+- **Resolution (`8d70b834`):** Updated `decodeOneInsn` to exact x86-64 `BitVec.signExtend` across `0x83`, `0x81`, `0x8d`, and `0x0f 0xb6`, and re-verified triple-kernel (`nanoda_bin` 8 MiB + `con-ron` `2,288` decls + `leanchecker-paranoid --fresh`).
 
 #### `F1-5` `[P2]` `[OPEN — Honest Boundary Disclosure]` Specification vs. Machine-Byte Scope in `NobleFipsAcvpCodecSem.lean` and `NobleParseFastByteProof.lean`
 - **Location:** `verification/gpu-lower/proofs/NobleFipsAcvpCodecSem.lean`, `NobleParseFastByteProof.lean` §5–6
@@ -61,12 +49,9 @@
 
 ### Target 2 — `crates/noble-pcc/src/release/delta_export.rs` & `option_b_sandbox.rs`
 
-#### `F2-1` `[P1]` `[OPEN — Out-of-Fence]` Missing Trailing-Newline Boundary Check in `VerifiedBaseExportCheckpoint` (NDJSON Line-Splice Discrepancy)
-- **Location:** `crates/noble-pcc/src/release/delta_export.rs:136-209`
-- **Root Cause:** `VerifiedBaseExportCheckpoint::build_and_verify_base` and `seal_from_parsed` do not verify that `base_sealed` ends with `b'\n'`. Because `OptionBExportDag::parse_ndjson_lines_into` uses `BufRead::read_line`, a non-`\n`-terminated base export parses cleanly as `base_sealed`. If a candidate export is formed as `base_no_nl || delta` (spliced without `\n` onto the final base JSON line), full `verify_option_b_export_file` **rejects** it (`E_OPTB_EXPORT_INVALID`), whereas `verify_candidate_export_file_with_clock` hashes `base_no_nl` (`0..prefix_byte_len`), matches `prefix_blake3`, and then reads `delta` from byte `prefix_byte_len` as a fresh line — **accepting** a candidate that full verification and independent kernels reject!
-- **Note on Security Severity:** Independent triple-kernel replay (`nanoda_bin`, `con-ron`, `leanchecker-paranoid`) runs over the full candidate export file and rejects malformed spliced NDJSON, preventing a full proof forgery; however, this breaks semantic equivalence between full and delta Option B AST verification.
-- **Repro Probe:** `crates/noble-pcc/tests/wave22_pcc_elf_delta_redteam.rs::redteam_delta_export_cache_bounds_and_line_splice_probe` proves the precondition (`compute_pinned_base_decl_digest` accepts non-`\n`-terminated NDJSON base) and proves full `verify_option_b_export` rejects the line-spliced candidate with `E_OPTB_EXPORT_INVALID`.
-- **Exact Remediation:** Enforce that `base_sealed` ends with `b'\n'` inside both `build_and_verify_base` and `seal_from_parsed` (returning `E_OPTB_DELTA_CHECKPOINT_UNVERIFIED` if the final byte is not `b'\n'`).
+#### `F2-1` `[P1]` `[CLOSED in 8d70b834]` Missing Trailing-Newline Boundary Check in `VerifiedBaseExportCheckpoint` (NDJSON Line-Splice Discrepancy)
+- **Location:** `crates/noble-pcc/src/release/delta_export.rs` (`ensure_trailing_newline`, `build_and_verify_base`, `seal_from_parsed`)
+- **Resolution (`8d70b834`):** Enforced O(1) `Seek` trailing-`b'\n'` verification (`E_OPTB_DELTA_PREFIX_MISMATCH`) inside both `build_and_verify_base` and `seal_from_parsed` plus negative regression unit test in `delta_export::tests::delta_checkpoint_parity_and_tamper_negative_controls`.
 
 #### `F2-2` `[P2]` `[OPEN — Out-of-Fence]` Ascending `prefix_lens` Scan Order & Duplicate Prefix Hash in `BaseExportCheckpointCache`
 - **Location:** `crates/noble-pcc/src/release/delta_export.rs:298-320`
