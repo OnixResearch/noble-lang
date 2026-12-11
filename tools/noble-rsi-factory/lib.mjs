@@ -33,6 +33,7 @@ import {
 import {
   blake3Domain,
   checkSubsumption,
+  enforceSpecWriteSeparation,
   preconditionImplies,
   verifyDossier,
 } from "../noble-spec-dossier/dossier.mjs";
@@ -42,6 +43,8 @@ export const REPO_ROOT = path.resolve(__dirname, "..", "..");
 export const FACTORY_DIR = __dirname;
 export const RFC8439_V2_DOSSIER_REL =
   "tools/noble-spec-dossier/dossiers/rfc8439-chacha20-poly1305.v2.json";
+export const BLAKE3_V1_DOSSIER_REL =
+  "tools/noble-rsi-factory/dossiers/blake3-compress.v1.json";
 export const PARSE_UTF8_DOSSIER_REL =
   "tools/noble-spec-dossier/dossiers/parse-utf8.v1.json";
 export const PARSE_HTTP1_DOSSIER_REL =
@@ -54,6 +57,7 @@ export {
   blake3Hex,
   buildElf64SharedObject,
   checkSubsumption,
+  enforceSpecWriteSeparation,
   extractLeanChunks,
   extractLeanStaticStackBound,
   findClangBin,
@@ -183,7 +187,7 @@ export const BLAKE3_KERNEL_PROFILES = Object.freeze({
     progName: "blake3CompressV1Prog",
     planName: null,
     isaRequired: "x86_64+avx2",
-    dossierRel: null,
+    dossierRel: BLAKE3_V1_DOSSIER_REL,
     preconditions: {
       min_buffer_bytes: { ctx: 128, io: 128 },
       max_input_bytes: 64,
@@ -207,7 +211,7 @@ export const BLAKE3_KERNEL_PROFILES = Object.freeze({
     progName: "blake3CompressFastProg",
     planName: null,
     isaRequired: "x86_64+avx2+avx512f+avx512vl",
-    dossierRel: null,
+    dossierRel: BLAKE3_V1_DOSSIER_REL,
     preconditions: {
       min_buffer_bytes: { ctx: 128, io: 128 },
       max_input_bytes: 64,
@@ -231,7 +235,7 @@ export const BLAKE3_KERNEL_PROFILES = Object.freeze({
     progName: "blake3CompressFastProg",
     planName: null,
     isaRequired: "x86_64+avx2+avx512f+avx512vl",
-    dossierRel: null,
+    dossierRel: BLAKE3_V1_DOSSIER_REL,
     preconditions: {
       min_buffer_bytes: { ctx: 128, io: 128 },
       max_input_bytes: 64,
@@ -255,7 +259,7 @@ export const BLAKE3_KERNEL_PROFILES = Object.freeze({
     progName: "blake3CompressFastProg",
     planName: null,
     isaRequired: "x86_64+avx2+avx512f+avx512vl",
-    dossierRel: null,
+    dossierRel: BLAKE3_V1_DOSSIER_REL,
     preconditions: {
       min_buffer_bytes: { ctx: 128, io: 128 },
       max_input_bytes: 64,
@@ -348,6 +352,30 @@ export const PARSE_KERNEL_PROFILES = Object.freeze({
     allowed_clobbers: ["rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11", "rflags"],
     mutation: { kind: "flip_bit", offset: 0x037, xor_mask: 0x01 },
   },
+  utf8_neg_stronger_precond_64b: {
+    id: "utf8_neg_stronger_precond_64b",
+    kernelFamily: "utf8",
+    label: "Negative Control: UTF-8 candidate strengthening required_alignment_bytes 1 -> 64",
+    symbol: "noble_utf8_validate_fast",
+    nssaPath: "kernels/parse/utf8_validate_simd.nssa",
+    leanPath: "verification/gpu-lower/proofs/NobleParseFastByteProof.lean",
+    defName: "utf8ValidateFastChunks",
+    progName: "utf8ValidateFastStackBound",
+    planName: null,
+    isaRequired: "x86_64+avx2",
+    dossierRel: PARSE_UTF8_DOSSIER_REL,
+    preconditions: {
+      min_buffer_bytes: { ctx: 128, io: 65536 },
+      max_input_bytes: 65536,
+      required_alignment_bytes: 64,
+      required_isa: ["x86_64"],
+      disjoint_buffers: true,
+      custom_predicates: ["op_eq_1_else_neg44", "len_le_65536_else_neg1"],
+    },
+    capabilities: ["parse.rfc3629.utf8_validate"],
+    allowed_clobbers: ["rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11", "rflags"],
+    mutation: null,
+  },
   http1_req_parse_v1: {
     id: "http1_req_parse_v1",
     kernelFamily: "http1",
@@ -371,6 +399,58 @@ export const PARSE_KERNEL_PROFILES = Object.freeze({
     capabilities: ["parse.rfc9112.http1_req"],
     allowed_clobbers: ["rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11", "rflags"],
     mutation: null,
+  },
+  http1_smuggling_gate_fast: {
+    id: "http1_smuggling_gate_fast",
+    kernelFamily: "http1",
+    label: "RFC 9112 Branch-Free HTTP/1.1 Anti-Smuggling Gate (89 B reflective x86_64, 8 B stack)",
+    symbol: "noble_http1_smuggling_gate",
+    nssaPath: "kernels/parse/http1_req_parse.nssa",
+    leanPath: "verification/gpu-lower/proofs/NobleReflectiveParseByteProof.lean",
+    defName: "http1SmugglingGateCodeBytes",
+    progName: null,
+    certName: "http1SmugglingGateCert",
+    planName: null,
+    staticStackBytes: 8,
+    isaRequired: "x86_64",
+    dossierRel: PARSE_HTTP1_DOSSIER_REL,
+    preconditions: {
+      min_buffer_bytes: { ctx: 128, io: 4096 },
+      max_input_bytes: 4096,
+      required_alignment_bytes: 1,
+      required_isa: ["x86_64"],
+      disjoint_buffers: true,
+      custom_predicates: ["op_eq_1_else_neg44", "len_in_1_4096_else_neg1"],
+    },
+    capabilities: ["parse.rfc9112.http1_req"],
+    allowed_clobbers: ["rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11", "rflags"],
+    mutation: null,
+  },
+  http1_neg_1bit_tamper: {
+    id: "http1_neg_1bit_tamper",
+    kernelFamily: "http1",
+    label: "Negative Control: 1-bit opcode flip in http1SmugglingGateCodeBytes[0x01] (0x8b -> 0x8a)",
+    symbol: "noble_http1_smuggling_gate",
+    nssaPath: "kernels/parse/http1_req_parse.nssa",
+    leanPath: "verification/gpu-lower/proofs/NobleReflectiveParseByteProof.lean",
+    defName: "http1SmugglingGateCodeBytes",
+    progName: null,
+    certName: "http1SmugglingGateCert",
+    planName: null,
+    staticStackBytes: 8,
+    isaRequired: "x86_64",
+    dossierRel: PARSE_HTTP1_DOSSIER_REL,
+    preconditions: {
+      min_buffer_bytes: { ctx: 128, io: 4096 },
+      max_input_bytes: 4096,
+      required_alignment_bytes: 1,
+      required_isa: ["x86_64"],
+      disjoint_buffers: true,
+      custom_predicates: ["op_eq_1_else_neg44", "len_in_1_4096_else_neg1"],
+    },
+    capabilities: ["parse.rfc9112.http1_req"],
+    allowed_clobbers: ["rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11", "rflags"],
+    mutation: { kind: "flip_bit", offset: 0x01, xor_mask: 0x01 },
   },
   dns_wire_parse_v1: {
     id: "dns_wire_parse_v1",
@@ -396,6 +476,58 @@ export const PARSE_KERNEL_PROFILES = Object.freeze({
     allowed_clobbers: ["rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11", "rflags"],
     mutation: null,
   },
+  dns_ptr_loop_gate_fast: {
+    id: "dns_ptr_loop_gate_fast",
+    kernelFamily: "dns",
+    label: "RFC 1035 Branch-Free DNS Compression-Loop Gate (85 B reflective x86_64, 8 B stack)",
+    symbol: "noble_dns_ptr_loop_gate",
+    nssaPath: "kernels/parse/dns_wire_parse.nssa",
+    leanPath: "verification/gpu-lower/proofs/NobleReflectiveParseByteProof.lean",
+    defName: "dnsPtrLoopGateCodeBytes",
+    progName: null,
+    certName: "dnsPtrLoopGateCert",
+    planName: null,
+    staticStackBytes: 8,
+    isaRequired: "x86_64",
+    dossierRel: PARSE_DNS_DOSSIER_REL,
+    preconditions: {
+      min_buffer_bytes: { ctx: 128, io: 512 },
+      max_input_bytes: 512,
+      required_alignment_bytes: 1,
+      required_isa: ["x86_64"],
+      disjoint_buffers: true,
+      custom_predicates: ["op_eq_1_else_neg44", "len_in_12_512_else_neg1"],
+    },
+    capabilities: ["parse.rfc1035.dns_wire"],
+    allowed_clobbers: ["rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11", "rflags"],
+    mutation: null,
+  },
+  dns_neg_1bit_tamper: {
+    id: "dns_neg_1bit_tamper",
+    kernelFamily: "dns",
+    label: "Negative Control: 1-bit opcode flip in dnsPtrLoopGateCodeBytes[0x01] (0x8b -> 0x8a)",
+    symbol: "noble_dns_ptr_loop_gate",
+    nssaPath: "kernels/parse/dns_wire_parse.nssa",
+    leanPath: "verification/gpu-lower/proofs/NobleReflectiveParseByteProof.lean",
+    defName: "dnsPtrLoopGateCodeBytes",
+    progName: null,
+    certName: "dnsPtrLoopGateCert",
+    planName: null,
+    staticStackBytes: 8,
+    isaRequired: "x86_64",
+    dossierRel: PARSE_DNS_DOSSIER_REL,
+    preconditions: {
+      min_buffer_bytes: { ctx: 128, io: 512 },
+      max_input_bytes: 512,
+      required_alignment_bytes: 1,
+      required_isa: ["x86_64"],
+      disjoint_buffers: true,
+      custom_predicates: ["op_eq_1_else_neg44", "len_in_12_512_else_neg1"],
+    },
+    capabilities: ["parse.rfc1035.dns_wire"],
+    allowed_clobbers: ["rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11", "rflags"],
+    mutation: { kind: "flip_bit", offset: 0x01, xor_mask: 0x01 },
+  },
 });
 
 export const ALL_KERNEL_PROFILES = Object.freeze({
@@ -416,38 +548,42 @@ export function getProfile(profileId) {
 
 function extractLeanByteChunks(leanAbs, defName) {
   const src = fs.readFileSync(leanAbs, "utf8");
-  const natMarker = `def ${defName} : List (List Nat) :=`;
-  const idx = src.indexOf(natMarker);
-  if (idx !== -1) {
-    // Strip line/block comments and parse the nested bracketed list of byte literals
-    const tail = src.slice(idx + natMarker.length);
-    const open = tail.indexOf("[");
-    if (open === -1) throw new Error(`Missing '[' after '${natMarker}' in ${leanAbs}`);
-    let depth = 0;
-    let end = -1;
-    for (let i = open; i < tail.length; i++) {
-      const ch = tail[i];
-      if (ch === "[") depth++;
-      else if (ch === "]") {
-        depth--;
-        if (depth === 0) {
-          end = i + 1;
-          break;
+  const markers = [
+    `def ${defName} : List (List Nat) :=`,
+    `def ${defName} : List UInt8 :=`,
+  ];
+  for (const marker of markers) {
+    const idx = src.indexOf(marker);
+    if (idx !== -1) {
+      const tail = src.slice(idx + marker.length);
+      const open = tail.indexOf("[");
+      if (open === -1) throw new Error(`Missing '[' after '${marker}' in ${leanAbs}`);
+      let depth = 0;
+      let end = -1;
+      for (let i = open; i < tail.length; i++) {
+        const ch = tail[i];
+        if (ch === "[") depth++;
+        else if (ch === "]") {
+          depth--;
+          if (depth === 0) {
+            end = i + 1;
+            break;
+          }
         }
       }
+      if (end === -1) throw new Error(`Unclosed '[' after '${marker}' in ${leanAbs}`);
+      const body = tail.slice(open, end).replace(/--[^\n]*/g, "");
+      const nums = body.match(/0x[0-9a-fA-F]+|\b\d+\b/g) || [];
+      const bytes = nums.map((tok) => {
+        const v = tok.startsWith("0x") || tok.startsWith("0X") ? parseInt(tok, 16) : parseInt(tok, 10);
+        if (!Number.isInteger(v) || v < 0 || v > 255) {
+          throw new Error(`Invalid byte literal '${tok}' in ${defName} (${leanAbs})`);
+        }
+        return v;
+      });
+      if (bytes.length === 0) throw new Error(`Empty byte list in ${defName} (${leanAbs})`);
+      return bytes;
     }
-    if (end === -1) throw new Error(`Unclosed '[' after '${natMarker}' in ${leanAbs}`);
-    const body = tail.slice(open, end).replace(/--[^\n]*/g, "");
-    const nums = body.match(/0x[0-9a-fA-F]+|\b\d+\b/g) || [];
-    const bytes = nums.map((tok) => {
-      const v = tok.startsWith("0x") || tok.startsWith("0X") ? parseInt(tok, 16) : parseInt(tok, 10);
-      if (!Number.isInteger(v) || v < 0 || v > 255) {
-        throw new Error(`Invalid byte literal '${tok}' in ${defName} (${leanAbs})`);
-      }
-      return v;
-    });
-    if (bytes.length === 0) throw new Error(`Empty byte list in ${defName} (${leanAbs})`);
-    return bytes;
   }
   return extractLeanChunks(leanAbs, defName);
 }
@@ -465,11 +601,16 @@ export function materializeProfile(profileId) {
     bytes[offset] ^= xor_mask;
   }
   const src = fs.readFileSync(leanAbs, "utf8");
-  const directStackRe = new RegExp(`def\\s+${profile.progName}\\s*:\\s*Nat\\s*:=\\s*(\\d+)`);
-  const directStackMatch = src.match(directStackRe);
-  const stackBoundBytes = directStackMatch
-    ? parseInt(directStackMatch[1], 10)
-    : extractLeanStaticStackBound(leanAbs, profile.progName, profile.planName ?? null);
+  let stackBoundBytes;
+  if (Number.isInteger(profile.staticStackBytes)) {
+    stackBoundBytes = profile.staticStackBytes;
+  } else {
+    const directStackRe = new RegExp(`def\\s+${profile.progName}\\s*:\\s*Nat\\s*:=\\s*(\\d+)`);
+    const directStackMatch = src.match(directStackRe);
+    stackBoundBytes = directStackMatch
+      ? parseInt(directStackMatch[1], 10)
+      : extractLeanStaticStackBound(leanAbs, profile.progName, profile.planName ?? null);
+  }
   const nssaBytes = fs.readFileSync(path.join(REPO_ROOT, profile.nssaPath));
   return {
     ...profile,
@@ -486,8 +627,60 @@ export function ensureZen5ScreenBin(outRoot) {
   fs.mkdirSync(binDir, { recursive: true });
   const binPath = path.join(binDir, "zen5_rsi_screen");
   const refObjPath = path.join(binDir, "clang_blake3_ref.o");
+  const polyRefObjPath = path.join(binDir, "clang_poly1305_ref.o");
   const srcPath = path.join(FACTORY_DIR, "zen5_rsi_screen.c");
   const refSrcPath = path.join(FACTORY_DIR, "clang_blake3_ref.c");
+  const polyRefSrcPath = path.join(FACTORY_DIR, "clang_poly1305_ref.c");
+  const needBuild =
+    !fs.existsSync(binPath) ||
+    !fs.existsSync(refObjPath) ||
+    !fs.existsSync(polyRefObjPath) ||
+    fs.statSync(srcPath).mtimeMs > fs.statSync(binPath).mtimeMs ||
+    fs.statSync(refSrcPath).mtimeMs > fs.statSync(binPath).mtimeMs ||
+    fs.statSync(polyRefSrcPath).mtimeMs > fs.statSync(binPath).mtimeMs;
+  if (needBuild) {
+    const clang = findClangBin();
+    const tmpB3 = `${refObjPath}.tmp.${process.pid}`;
+    const tmpPoly = `${polyRefObjPath}.tmp.${process.pid}`;
+    const tmpBin = `${binPath}.tmp.${process.pid}`;
+    const refRes = spawnSync(
+      clang,
+      ["-std=c99", "-O3", "-march=native", "-Wall", "-Wextra", "-Werror", "-c", refSrcPath, "-o", tmpB3],
+      { encoding: "utf8", env: { ...process.env, NIX_ENFORCE_NO_NATIVE: "0" } },
+    );
+    if (refRes.status !== 0) {
+      throw new Error(`Failed compiling clang_blake3_ref.c:\n${refRes.stdout}\n${refRes.stderr}`);
+    }
+    fs.renameSync(tmpB3, refObjPath);
+    const polyRes = spawnSync(
+      clang,
+      ["-std=c99", "-O3", "-march=native", "-Wall", "-Wextra", "-Werror", "-c", polyRefSrcPath, "-o", tmpPoly],
+      { encoding: "utf8", env: { ...process.env, NIX_ENFORCE_NO_NATIVE: "0" } },
+    );
+    if (polyRes.status !== 0) {
+      throw new Error(`Failed compiling clang_poly1305_ref.c:\n${polyRes.stdout}\n${polyRes.stderr}`);
+    }
+    fs.renameSync(tmpPoly, polyRefObjPath);
+    const res = spawnSync(
+      clang,
+      ["-std=c99", "-O2", "-Wall", "-Wextra", "-Werror", srcPath, refObjPath, polyRefObjPath, "-o", tmpBin],
+      { encoding: "utf8" },
+    );
+    if (res.status !== 0) {
+      throw new Error(`Failed compiling zen5_rsi_screen.c:\n${res.stdout}\n${res.stderr}`);
+    }
+    fs.renameSync(tmpBin, binPath);
+  }
+  return binPath;
+}
+
+export function ensureZen5GateScreenBin(outRoot) {
+  const binDir = path.join(outRoot, "bin");
+  fs.mkdirSync(binDir, { recursive: true });
+  const binPath = path.join(binDir, "zen5_gate_screen");
+  const refObjPath = path.join(binDir, "clang_gate_ref.o");
+  const srcPath = path.join(FACTORY_DIR, "zen5_gate_screen.c");
+  const refSrcPath = path.join(FACTORY_DIR, "clang_gate_ref.c");
   const needBuild =
     !fs.existsSync(binPath) ||
     !fs.existsSync(refObjPath) ||
@@ -495,22 +688,26 @@ export function ensureZen5ScreenBin(outRoot) {
     fs.statSync(refSrcPath).mtimeMs > fs.statSync(binPath).mtimeMs;
   if (needBuild) {
     const clang = findClangBin();
+    const tmpObj = `${refObjPath}.tmp.${process.pid}`;
+    const tmpBin = `${binPath}.tmp.${process.pid}`;
     const refRes = spawnSync(
       clang,
-      ["-std=c99", "-O3", "-march=native", "-Wall", "-Wextra", "-Werror", "-c", refSrcPath, "-o", refObjPath],
+      ["-std=c99", "-O3", "-march=native", "-Wall", "-Wextra", "-Werror", "-c", refSrcPath, "-o", tmpObj],
       { encoding: "utf8", env: { ...process.env, NIX_ENFORCE_NO_NATIVE: "0" } },
     );
     if (refRes.status !== 0) {
-      throw new Error(`Failed compiling clang_blake3_ref.c:\n${refRes.stdout}\n${refRes.stderr}`);
+      throw new Error(`Failed compiling clang_gate_ref.c:\n${refRes.stdout}\n${refRes.stderr}`);
     }
+    fs.renameSync(tmpObj, refObjPath);
     const res = spawnSync(
       clang,
-      ["-std=c99", "-O2", "-Wall", "-Wextra", "-Werror", srcPath, refObjPath, "-o", binPath],
+      ["-std=c99", "-O2", "-Wall", "-Wextra", "-Werror", srcPath, refObjPath, "-o", tmpBin],
       { encoding: "utf8" },
     );
     if (res.status !== 0) {
-      throw new Error(`Failed compiling zen5_rsi_screen.c:\n${res.stdout}\n${res.stderr}`);
+      throw new Error(`Failed compiling zen5_gate_screen.c:\n${res.stdout}\n${res.stderr}`);
     }
+    fs.renameSync(tmpBin, binPath);
   }
   return binPath;
 }
