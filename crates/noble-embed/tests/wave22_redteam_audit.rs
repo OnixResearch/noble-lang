@@ -6,8 +6,9 @@ use std::collections::BTreeMap;
 
 use noble_embed::npkg::{
     canonical_npkg_lms_signing_message, load_verified_npkg, EmbedAuthPolicy, HostIsaCaps,
-    IsaProfile, NpkgLmsSigningInputs, UntrustedNpkgLmsEnvelope, ELF_MACHINE_AARCH64,
-    ELF_MACHINE_X86_64, LMS_H10_NPKG_SIGNATURE_KIND, NFAT_PAYLOAD_HEADER_SIZE, NFAT_PAYLOAD_MAGIC,
+    IsaProfile, NpkgLmsSigningInputs, PinnedSymbolCode, UntrustedNpkgLmsEnvelope,
+    ELF_MACHINE_AARCH64, ELF_MACHINE_X86_64, LMS_H10_NPKG_SIGNATURE_KIND,
+    NFAT_PAYLOAD_HEADER_SIZE, NFAT_PAYLOAD_MAGIC,
     NFAT_SLICE_RECORD_SIZE, NPKG_FAT_METADATA_SCHEMA, NPKG_FLAG_ELF_DYN, NPKG_FLAG_ELF_EXEC,
     NPKG_FLAG_FAT_MULTI_ISA, NPKG_FLAG_HAS_APPROVAL, NPKG_FLAG_HAS_EXEC_TEXT,
     NPKG_HEADER_HASH_COVERED, NPKG_HEADER_SIZE, NPKG_LMS_ENVELOPE_SCHEMA, NPKG_MAGIC,
@@ -30,6 +31,13 @@ fn align_up(v: usize, a: usize) -> usize {
         v
     } else {
         v.saturating_add(a.saturating_sub(r))
+    }
+}
+
+fn pin(text_blake3: [u8; 32], exec_offset: u32) -> PinnedSymbolCode {
+    PinnedSymbolCode {
+        text_blake3,
+        exec_offset,
     }
 }
 
@@ -381,8 +389,8 @@ fn redteam_p0_duplicate_wasm32_meta_symbol_cannot_bypass_keyless_pin() {
     );
 
     let mut pinned = BTreeMap::new();
-    pinned.insert("fn_a".to_string(), wasm_b3);
-    pinned.insert("fn_b_missing".to_string(), [0xEEu8; 32]);
+    pinned.insert("fn_a".to_string(), pin(wasm_b3, 0));
+    pinned.insert("fn_b_missing".to_string(), pin([0xEEu8; 32], 0));
     let err = load_verified_npkg(
         &pkg,
         &EmbedAuthPolicy::KeylessPinnedSpec {
@@ -497,7 +505,7 @@ fn redteam_p0_keyless_pinned_spec_never_exposes_unpinned_sibling_slices() {
     );
 
     let mut expected = BTreeMap::new();
-    expected.insert("gate".to_string(), ex0);
+    expected.insert("gate".to_string(), pin(ex0, 0));
     let bound = load_verified_npkg(
         &pkg,
         &EmbedAuthPolicy::KeylessPinnedSpec {
@@ -554,8 +562,8 @@ fn redteam_p1_v1_duplicate_metadata_symbol_rejected() {
         None,
     );
     let mut pins = BTreeMap::new();
-    pins.insert("fn_a".to_string(), *blake3::hash(&code[0..4]).as_bytes());
-    pins.insert("fn_b".to_string(), *blake3::hash(&code[4..8]).as_bytes());
+    pins.insert("fn_a".to_string(), pin(*blake3::hash(&code[0..4]).as_bytes(), 0));
+    pins.insert("fn_b".to_string(), pin(*blake3::hash(&code[4..8]).as_bytes(), 4));
     let err = load_verified_npkg(
         &pkg,
         &EmbedAuthPolicy::KeylessPinnedSpec {
@@ -590,7 +598,7 @@ fn redteam_p1_elf_type_mismatch_pt_interp_and_aarch64_pt_dynamic_split_view_reje
     }))
     .expect("meta");
     let mut pins = BTreeMap::new();
-    pins.insert("f".to_string(), code_b3);
+    pins.insert("f".to_string(), pin(code_b3, 0));
     let auth = EmbedAuthPolicy::KeylessPinnedSpec {
         expected_spec_id: spec_id,
         expected_symbols: pins,
@@ -678,7 +686,7 @@ fn redteam_p1_elf_type_mismatch_pt_interp_and_aarch64_pt_dynamic_split_view_reje
         None,
     );
     let mut arm_pins = BTreeMap::new();
-    arm_pins.insert("f".to_string(), arm_b3);
+    arm_pins.insert("f".to_string(), pin(arm_b3, 0));
     let err3 = load_verified_npkg(
         &pkg_arm,
         &EmbedAuthPolicy::KeylessPinnedSpec {
