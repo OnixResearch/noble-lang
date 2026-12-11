@@ -27,6 +27,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+mod loader_view;
 pub mod npkg;
 pub use npkg::*;
 
