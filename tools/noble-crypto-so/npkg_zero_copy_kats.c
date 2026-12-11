@@ -1,5 +1,5 @@
 /*
- * npkg_zero_copy_kats.c — Live AMD Zen 5 9-Kernel KAT & Fail-Closed Tamper Suite
+ * npkg_zero_copy_kats.c — Live AMD Zen 5 14-Kernel KAT & Fail-Closed Tamper Suite
  * executing directly from libnoble_crypto.npkg via zero-copy mmap (noble_npkg.h).
  *
  * ZERO dlopen, ZERO libdl, ZERO ld-linux.so involvement.
@@ -79,7 +79,7 @@ static noble_kernel_fn_t lookup_kernel(const noble_npkg_t *pkg, const char *name
     return fn;
 }
 
-static bool run_all_13_kernel_kats(const noble_npkg_t *pkg) {
+static bool run_all_14_kernel_kats(const noble_npkg_t *pkg) {
     noble_kernel_fn_t fn_ct_verify = lookup_kernel(pkg, "noble_rfc8439_ct_verify");
     noble_kernel_fn_t fn_chacha20  = lookup_kernel(pkg, "noble_chacha20_block");
     noble_kernel_fn_t fn_poly1305  = lookup_kernel(pkg, "noble_poly1305_mac");
@@ -93,10 +93,11 @@ static bool run_all_13_kernel_kats(const noble_npkg_t *pkg) {
     noble_kernel_fn_t fn_aead_open = lookup_kernel(pkg, "noble_aead_chacha20_poly1305_open");
     noble_kernel_fn_t fn_kem_pipe  = lookup_kernel(pkg, "noble_mlkem1024_core_pipeline");
     noble_kernel_fn_t fn_dsa_pipe  = lookup_kernel(pkg, "noble_mldsa87_verify_pipeline");
+    noble_kernel_fn_t fn_blake3    = lookup_kernel(pkg, "noble_blake3_compress");
 
     if (!fn_ct_verify || !fn_chacha20 || !fn_poly1305 || !fn_mlkem_ntt ||
         !fn_mldsa_ntt || !fn_keccak || !fn_fo_select || !fn_dsa_gate || !fn_sha3_pad ||
-        !fn_aead_seal || !fn_aead_open || !fn_kem_pipe || !fn_dsa_pipe) {
+        !fn_aead_seal || !fn_aead_open || !fn_kem_pipe || !fn_dsa_pipe || !fn_blake3) {
         return false;
     }
 
@@ -584,6 +585,93 @@ static bool run_all_13_kernel_kats(const noble_npkg_t *pkg) {
         }
     }
 
+    /* 14. noble_blake3_compress (Official BLAKE3 empty, 64-byte block, multi-chunk + fail-closed -44) */
+    {
+        static const uint32_t b3_iv[8] = {
+            0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+            0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
+        };
+        uint8_t ctx[128] = {0};
+        uint8_t io[128] = {0};
+        uint8_t exp[64];
+
+        /* 14a. Official BLAKE3 empty-input vector (cv=IV, counter=0, block_len=0, flags=11) */
+        for (size_t i = 0; i < 8; ++i) wr_u32_le(ctx + i * 4, b3_iv[i]);
+        wr_u64_le(ctx + 32, 0ULL);
+        wr_u32_le(ctx + 40, 0u);
+        wr_u32_le(ctx + 44, 11u);
+        hex_to_bytes(
+            "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
+            "e00f03e7b69af26b7faaf09fcd333050338ddfe085b8cc869ca98b206c08243a",
+            exp, 64);
+        if (fn_blake3(ctx, io, 1, 0) != 64 || memcmp(io + 64, exp, 64) != 0) {
+            fprintf(stderr, "KAT 14 (BLAKE3 empty op=1 full 64B) mismatch\n");
+            return false;
+        }
+        memset(io + 64, 0xCC, 64);
+        if (fn_blake3(ctx, io, 2, 0) != 32 || memcmp(io + 64, exp, 32) != 0) {
+            fprintf(stderr, "KAT 14 (BLAKE3 empty op=2 CV 32B) mismatch\n");
+            return false;
+        }
+        for (size_t i = 96; i < 128; ++i) {
+            if (io[i] != 0xCCu) {
+                fprintf(stderr, "KAT 14 (BLAKE3 empty op=2 clobbered io[96..128)) failed\n");
+                return false;
+            }
+        }
+
+        /* 14b. Official BLAKE3 64-byte block vector (0x00..0x3f, counter=0, block_len=64, flags=11) */
+        memset(io, 0, sizeof(io));
+        for (size_t i = 0; i < 64; ++i) io[i] = (uint8_t)i;
+        wr_u64_le(ctx + 32, 0ULL);
+        wr_u32_le(ctx + 40, 64u);
+        wr_u32_le(ctx + 44, 11u);
+        hex_to_bytes(
+            "4eed7141ea4a5cd4b788606bd23f46e212af9cacebacdc7d1f4c6dc7f2511b98"
+            "fc9cc56cb831ffe33ea8e7e1d1df09b26efd2767670066aa82d023b1dfe8ab1b",
+            exp, 64);
+        if (fn_blake3(ctx, io, 1, 0) != 64 || memcmp(io + 64, exp, 64) != 0) {
+            fprintf(stderr, "KAT 14 (BLAKE3 64B block op=1) mismatch\n");
+            return false;
+        }
+
+        /* 14c. Multi-chunk non-IV CV + 64-bit counter + flags=5 (CHUNK_START | PARENT) */
+        static const uint32_t mc_cv[8] = {
+            0x11223344u, 0x55667788u, 0x99aabbccu, 0xddeeff00u,
+            0x0f1e2d3cu, 0x4b5a6978u, 0x8796a5b4u, 0xc3d2e1f0u
+        };
+        for (size_t i = 0; i < 8; ++i) wr_u32_le(ctx + i * 4, mc_cv[i]);
+        wr_u64_le(ctx + 32, 0x0102030405060708ULL);
+        wr_u32_le(ctx + 40, 64u);
+        wr_u32_le(ctx + 44, 5u);
+        for (size_t i = 0; i < 16; ++i) {
+            uint32_t w = (uint32_t)(i + 1u) * 0x01010101u;
+            wr_u32_le(io + i * 4, w);
+        }
+        memset(io + 64, 0, 64);
+        hex_to_bytes(
+            "b1b4d831cdd68905f19d3123f6f6085f59c289a599c9eea8072c6025504a234b"
+            "2956ab8bb02bfcc40846581e5ebbd2d24980a65457fb45b963566bca05b620d2",
+            exp, 64);
+        if (fn_blake3(ctx, io, 1, 0) != 64 || memcmp(io + 64, exp, 64) != 0) {
+            fprintf(stderr, "KAT 14 (BLAKE3 multi-chunk op=1) mismatch\n");
+            return false;
+        }
+
+        /* 14d. Fail-closed invalid op -> -44 with ZERO memory mutation */
+        uint8_t ctx_snap[128], io_snap[128];
+        memcpy(ctx_snap, ctx, sizeof(ctx));
+        memcpy(io_snap, io, sizeof(io));
+        if (fn_blake3(ctx, io, 0, 0) != -44 ||
+            fn_blake3(ctx, io, 3, 0) != -44 ||
+            fn_blake3(ctx, io, -1, 0) != -44 ||
+            memcmp(ctx, ctx_snap, sizeof(ctx)) != 0 ||
+            memcmp(io, io_snap, sizeof(io)) != 0) {
+            fprintf(stderr, "KAT 14 (BLAKE3 invalid op fail-closed -44) failed\n");
+            return false;
+        }
+    }
+
     return true;
 }
 
@@ -654,13 +742,13 @@ int main(int argc, char **argv) {
         fprintf(stderr, "noble_npkg_open(%s) failed: %s\n", npkg_path, err ? err : "(null)");
         return 1;
     }
-    if (pkg.sym_count != 13u) {
-        fprintf(stderr, "expected 13 symbols in %s, got %zu\n", npkg_path, pkg.sym_count);
+    if (pkg.sym_count != 14u) {
+        fprintf(stderr, "expected 14 symbols in %s, got %zu\n", npkg_path, pkg.sym_count);
         noble_npkg_close(&pkg);
         return 1;
     }
 
-    bool kats_ok = run_all_13_kernel_kats(&pkg);
+    bool kats_ok = run_all_14_kernel_kats(&pkg);
     noble_npkg_header_t hdr = pkg.header;
     noble_npkg_close(&pkg);
     if (!kats_ok) {
@@ -672,7 +760,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "noble_npkg_open_ex(FAST_PIC) failed: %s\n", err ? err : "(null)");
         return 1;
     }
-    bool fast_ok = run_all_13_kernel_kats(&pkg);
+    bool fast_ok = run_all_14_kernel_kats(&pkg);
     noble_npkg_close(&pkg);
     if (!fast_ok) {
         return 1;
@@ -725,7 +813,7 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    printf("{\"passed\":true,\"kernels_verified\":13,\"zero_copy_mmap\":true,\"dlopen_used\":false,"
+    printf("{\"passed\":true,\"kernels_verified\":14,\"zero_copy_mmap\":true,\"dlopen_used\":false,"
            "\"fast_pic_verified\":true,\"tamper_controls_checked\":%d,\"tamper_mmap_prot_exec_calls\":%llu}\n",
            tamper_checked, (unsigned long long)tamper_mmaps);
     return 0;

@@ -2,10 +2,10 @@
 # build-consumer-bundle.sh — Reproducible Noble x86_64-linux Consumer Tarball Builder
 #
 # Builds a self-contained, zero-Nix / zero-Lean / zero-Rust consumer tarball:
-#   <out-dir>/noble-<version>-x86_64-linux-consumer.tar.gz + SHA256SUMS
+#   <out-dir>/noble-<version>-x86_64-linux-consumer.tar.gz + BLAKE3SUMS
 #
 # Contents:
-#   - lib/libnoble_crypto.npkg       (13 symbols, 12,540 B .text, 0 B unverified RX)
+#   - lib/libnoble_crypto.npkg       (14 symbols, 12,967 B .text, 0 B unverified RX)
 #   - bin/noble-witness-check        (standalone zero-compiler-dep PCC verifier)
 #   - include/{noble_npkg.h,noble_crypto.h}
 #   - pins/{spec-pins.json,dev-ci-lms-pubkey.json}
@@ -116,7 +116,7 @@ BUNDLE_NAME="noble-${VERSION}-x86_64-linux-consumer"
 STAGE_DIR="$WORK_DIR/$BUNDLE_NAME"
 mkdir -p "$STAGE_DIR/bin" "$STAGE_DIR/include" "$STAGE_DIR/lib" "$STAGE_DIR/pins" "$STAGE_DIR/examples/ff-consumer-demo"
 
-echo "[3/4] Building fresh 13-symbol libnoble_crypto.npkg + pins/spec-pins.json..."
+echo "[3/4] Building fresh 14-symbol libnoble_crypto.npkg + pins/spec-pins.json..."
 ARTIFACT_META="$("$BUN_BIN" "$SCRIPT_DIR/prepare-bundle-artifacts.mjs" \
   --stage-dir "$STAGE_DIR" \
   --witness-bin "$WITNESS_BIN" \
@@ -151,15 +151,20 @@ else
   tar -cf - -C "$WORK_DIR" "$BUNDLE_NAME" | gzip -n -9 > "$TARBALL_PATH"
 fi
 
-(cd "$OUT_DIR" && sha256sum "$TARBALL_NAME" > SHA256SUMS)
+if command -v b3sum >/dev/null 2>&1; then
+  (cd "$OUT_DIR" && b3sum "$TARBALL_NAME" > BLAKE3SUMS)
+else
+  TARBALL_B3_HEX="$("$BUN_BIN" "$SCRIPT_DIR/prepare-bundle-artifacts.mjs" --blake3-file "$TARBALL_PATH")"
+  printf '%s  %s\n' "$TARBALL_B3_HEX" "$TARBALL_NAME" > "$OUT_DIR/BLAKE3SUMS"
+fi
 
 TARBALL_BYTES="$(wc -c < "$TARBALL_PATH" | tr -d '[:space:]')"
-TARBALL_SHA256="$(cut -d' ' -f1 < "$OUT_DIR/SHA256SUMS")"
+TARBALL_BLAKE3="$(awk '{print $1}' "$OUT_DIR/BLAKE3SUMS")"
 
 echo ""
 echo "Consumer release bundle ready:"
 echo "  tarball: $TARBALL_PATH"
 echo "  size:    ${TARBALL_BYTES} bytes"
-echo "  sha256:  ${TARBALL_SHA256}"
-echo "  sums:    $OUT_DIR/SHA256SUMS"
+echo "  blake3:  ${TARBALL_BLAKE3}"
+echo "  sums:    $OUT_DIR/BLAKE3SUMS"
 echo "$ARTIFACT_META"

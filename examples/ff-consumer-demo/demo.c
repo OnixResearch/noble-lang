@@ -5,10 +5,11 @@
  * mmap(PROT_READ | PROT_EXEC) using noble_npkg.h — ZERO dlopen, ZERO -ldl,
  * ZERO Nix/Rust/Lean runtime dependencies.
  *
- * Exercises 3 whole-protocol verified kernels:
- *   1. RFC 8439 §2.8.2 ChaCha20-Poly1305 AEAD Seal + Open + 1-bit tamper zero-wipe
- *   2. NIST FIPS 203 ML-KEM-1024 AVX2 NTT + poly + CT Fujisaki-Okamoto pipeline
- *   3. NIST FIPS 204 ML-DSA-87 AVX2 NTT + poly + Alg. 8 verification gate pipeline
+ * Exercises 4 verified cryptographic pipelines directly from the 14-symbol .npkg:
+ *   1. Official BLAKE3 7-round SIMD compression (empty-input KAT + CV + fail-closed -44)
+ *   2. RFC 8439 §2.8.2 ChaCha20-Poly1305 AEAD Seal + Open + 1-bit tamper zero-wipe
+ *   3. NIST FIPS 203 ML-KEM-1024 AVX2 NTT + poly + CT Fujisaki-Okamoto pipeline
+ *   4. NIST FIPS 204 ML-DSA-87 AVX2 NTT + poly + Alg. 8 verification gate pipeline
  */
 
 #include "noble_npkg.h"
@@ -54,6 +55,44 @@ static uint32_t rd32(const uint8_t *p) {
 }
 static uint64_t rd64(const uint8_t *p) {
     return (uint64_t)rd32(p) | ((uint64_t)rd32(p + 4) << 32);
+}
+
+static int check_blake3_compress(noble_fn_t blake3) {
+    static const uint32_t iv[8] = {
+        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
+    };
+    uint8_t ctx[NOBLE_BLAKE3_COMPRESS_CTX_BYTES] = {0};
+    uint8_t io[NOBLE_BLAKE3_COMPRESS_IO_BYTES] = {0};
+    uint8_t exp_hash[32];
+    if (!hex2bin("af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262", exp_hash, 32)) {
+        return 0;
+    }
+    for (size_t i = 0; i < 8; ++i) wr32(ctx + i * 4, iv[i]);
+    wr32(ctx + 40, 0u);
+    wr32(ctx + 44, NOBLE_BLAKE3_FLAG_CHUNK_START | NOBLE_BLAKE3_FLAG_CHUNK_END | NOBLE_BLAKE3_FLAG_ROOT);
+
+    /* op=1 (64 B full output): verify exact official BLAKE3 empty-input digest */
+    if (blake3(ctx, io, NOBLE_BLAKE3_OP_COMPRESS_FULL, 0) != 64 ||
+        memcmp(io + 64, exp_hash, 32) != 0) return 0;
+
+    /* op=2 (32 B CV): verify exact 32 B digest and zero mutation of io[96..128) */
+    memset(io + 64, 0xCC, 64);
+    if (blake3(ctx, io, NOBLE_BLAKE3_OP_COMPRESS_CV, 0) != 32 ||
+        memcmp(io + 64, exp_hash, 32) != 0) return 0;
+    for (size_t i = 96; i < 128; ++i) if (io[i] != 0xCCu) return 0;
+
+    /* Invalid op MUST fail closed (-44) with zero memory mutation */
+    uint8_t ctx_snap[NOBLE_BLAKE3_COMPRESS_CTX_BYTES];
+    uint8_t io_snap[NOBLE_BLAKE3_COMPRESS_IO_BYTES];
+    memcpy(ctx_snap, ctx, sizeof(ctx));
+    memcpy(io_snap, io, sizeof(io));
+    if (blake3(ctx, io, 99, 0) != NOBLE_CRYPTO_ERR_UNKNOWN_OP ||
+        memcmp(ctx, ctx_snap, sizeof(ctx)) != 0 ||
+        memcmp(io, io_snap, sizeof(io)) != 0) return 0;
+
+    printf("[PASS] Official BLAKE3 7-Round Compression: empty-input KAT exact + CV (32 B) + invalid op reject (-44)\n");
+    return 1;
 }
 
 static int check_aead_sunscreen(noble_fn_t seal, noble_fn_t open_fn) {
@@ -153,11 +192,13 @@ int main(int argc, char **argv) {
     printf("[OK]   Opened %s via zero-copy mmap(PROT_READ|PROT_EXEC): %zu symbols, %zu B .text (0 dlopen, 0 -ldl)\n",
            path, pkg.sym_count, pkg.exec_map_len);
 
+    noble_fn_t blake3 = sym_fn(&pkg, "noble_blake3_compress");
     noble_fn_t seal = sym_fn(&pkg, "noble_aead_chacha20_poly1305_seal");
     noble_fn_t open_fn = sym_fn(&pkg, "noble_aead_chacha20_poly1305_open");
     noble_fn_t kem_pipe = sym_fn(&pkg, "noble_mlkem1024_core_pipeline");
     noble_fn_t dsa_pipe = sym_fn(&pkg, "noble_mldsa87_verify_pipeline");
-    int ok = seal && open_fn && kem_pipe && dsa_pipe
+    int ok = blake3 && seal && open_fn && kem_pipe && dsa_pipe
+          && check_blake3_compress(blake3)
           && check_aead_sunscreen(seal, open_fn)
           && check_mlkem1024(kem_pipe)
           && check_mldsa87(dsa_pipe);
@@ -166,6 +207,6 @@ int main(int argc, char **argv) {
         fprintf(stderr, "[FAIL] One or more verified crypto kernel checks failed.\n");
         return 1;
     }
-    printf("ALL 3 VERIFIED CRYPTO PIPELINES PASSED.\n");
+    printf("ALL 4 VERIFIED CRYPTO PIPELINES PASSED.\n");
     return 0;
 }

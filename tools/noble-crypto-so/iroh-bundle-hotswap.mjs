@@ -764,7 +764,7 @@ export function runNpkgZeroCopyKats({ npkgPath, tamperTmpDir = null, scratchDir,
   assert.equal(run.status, 0, `npkg_zero_copy_kats failed:\n${run.stdout}\n${run.stderr}`);
   const receipt = JSON.parse(run.stdout);
   assert.equal(receipt.passed, true);
-  assert.equal(receipt.kernels_verified, 13);
+  assert.equal(receipt.kernels_verified, 14);
   assert.equal(receipt.zero_copy_mmap, true);
   assert.equal(receipt.dlopen_used, false);
   assert.equal(receipt.tamper_mmap_prot_exec_calls, 0);
@@ -1037,7 +1037,7 @@ export async function runIrohHotSwapE2E(opts = {}) {
     const rev1 = buildLibNobleCrypto(rev1Dir);
     // Preserve the exact 10-symbol fixed hash-linked prefix (0..9608 B) so all
     // Lean-proved `call rel32` displacements remain verbatim identical, and reorder
-    // the trailing 100% PIC leaf kernels (indices 10..12) for a distinct rev2 build.
+    // the trailing 100% PIC leaf kernels (indices 10..13) for a distinct rev2 build.
     const linkedPrefix = LINKED_PREFIX_OFFSETS.map((e) => e.symbol);
     const linkedSet = new Set(linkedPrefix);
     const trailingPic = KERNEL_SPECS.map((s) => s.symbol).filter((n) => !linkedSet.has(n));

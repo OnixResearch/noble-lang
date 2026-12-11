@@ -399,8 +399,8 @@ fn test_live_noble_exec_bench_parity_and_tamper_controls() {
         approval_bytes: None,
     })
     .expect("pack libnoble_crypto.npkg");
-    assert_eq!(crypto_verified.symbols().len(), 13);
-    assert_eq!(crypto_verified.header().exec_text_len, 12540);
+    assert_eq!(crypto_verified.symbols().len(), 14);
+    assert_eq!(crypto_verified.header().exec_text_len, 12967);
     assert_eq!(crypto_verified.header().exec_text_off % NPKG_PAGE_SIZE, 0);
     assert_eq!(crypto_verified.header().payload_off % NPKG_PAGE_SIZE, 0);
     let crypto_npkg_path = tmp.join("libnoble_crypto.npkg");
@@ -587,7 +587,7 @@ fn test_noble_npkg_h_c99_smoke_and_cli_input_output_flags() {
     );
     let pack_json: serde_json::Value =
         serde_json::from_slice(&pack_out.stdout).expect("parse pack output JSON");
-    assert_eq!(pack_json["symbol_count"], 13);
+    assert_eq!(pack_json["symbol_count"], 14);
     assert!(pack_json["witness_len"].as_u64().unwrap_or(0) > 0);
     assert!(pack_json["approval_len"].as_u64().unwrap_or(0) > 0);
     assert_eq!(

@@ -5,14 +5,15 @@
 # standalone on x86_64-linux with ZERO repository access and ZERO host state:
 #   1. Builds a fresh reproducible consumer tarball into an ephemeral build dir
 #      (keeps the repository working tree 100% clean).
-#   2. Verifies SHA256SUMS and audits all text/script/header/pin files inside the
+#   2. Verifies BLAKE3SUMS and audits all text/script/header/pin files inside the
 #      unpacked tarball for zero host-local paths.
 #   3. Unpacks the tarball into an isolated temp directory and executes
 #      `verify-and-run.sh` under `env -i` (and inside `bwrap` with read-only
 #      system runtime mounts + ZERO repository mount whenever `bwrap` is present):
-#        - `bin/noble-witness-check verify-npkg` PASS (13/13 symbols, 0 unverified RX)
+#        - `bin/noble-witness-check verify-npkg` PASS (14/14 symbols, 0 unverified RX)
+#          via BOTH keyless BLAKE3 `--pinned-spec-manifest` AND PQ SP 800-208 LMS
 #        - Compiles `examples/ff-consumer-demo/demo.c` with stock `cc` (zero `-ldl`)
-#        - Runs zero-copy `mmap` AEAD + ML-KEM-1024 + ML-DSA-87 demo PASS
+#        - Runs zero-copy `mmap` BLAKE3 + AEAD + ML-KEM-1024 + ML-DSA-87 demo PASS
 #        - Live 1-bit tamper check rejected fail-closed PASS
 #   4. Also tests `examples/ff-consumer-demo/Makefile` if `make` is available.
 #
@@ -61,11 +62,26 @@ echo "=== [Clean-Room 1/5] Building consumer bundle into ephemeral dir ==="
 TARBALL_NAME="noble-${VERSION}-x86_64-linux-consumer.tar.gz"
 TARBALL_PATH="$BUILD_DIR/$TARBALL_NAME"
 TARBALL_BYTES="$(wc -c < "$TARBALL_PATH" | tr -d '[:space:]')"
-TARBALL_SHA256="$(cut -d' ' -f1 < "$BUILD_DIR/SHA256SUMS")"
+TARBALL_BLAKE3="$(awk '{print $1}' "$BUILD_DIR/BLAKE3SUMS")"
 
 echo ""
-echo "=== [Clean-Room 2/5] Verifying SHA256SUMS & unpacking tarball ==="
-(cd "$BUILD_DIR" && sha256sum -c SHA256SUMS)
+echo "=== [Clean-Room 2/5] Verifying BLAKE3SUMS & unpacking tarball ==="
+if command -v b3sum >/dev/null 2>&1; then
+  (cd "$BUILD_DIR" && b3sum -c BLAKE3SUMS)
+else
+  BUN_BIN="${NOBLE_BUN_BIN:-$(command -v bun 2>/dev/null || true)}"
+  if [ -z "$BUN_BIN" ] || [ ! -x "$BUN_BIN" ]; then
+    echo "[FAIL] Neither b3sum nor bun found to verify BLAKE3SUMS" >&2
+    exit 1
+  fi
+  ACTUAL_B3="$("$BUN_BIN" "$SCRIPT_DIR/prepare-bundle-artifacts.mjs" --blake3-file "$TARBALL_PATH")"
+  EXPECTED_FILE="$(awk '{print $2}' "$BUILD_DIR/BLAKE3SUMS")"
+  if [ "$ACTUAL_B3" != "$TARBALL_BLAKE3" ] || [ "$EXPECTED_FILE" != "$TARBALL_NAME" ]; then
+    echo "[FAIL] BLAKE3SUMS mismatch: expected ${TARBALL_BLAKE3} ${TARBALL_NAME}, got ${ACTUAL_B3} ${EXPECTED_FILE}" >&2
+    exit 1
+  fi
+  echo "${TARBALL_NAME}: OK (portable BLAKE3 verifier)"
+fi
 tar -xzf "$TARBALL_PATH" -C "$UNPACK_DIR"
 
 BUNDLE_ROOT="$UNPACK_DIR/noble-${VERSION}-x86_64-linux-consumer"
@@ -75,9 +91,10 @@ if [ ! -d "$BUNDLE_ROOT" ]; then
 fi
 
 echo ""
-echo "=== [Clean-Room 3/5] Auditing shipped text files for zero host-local paths ==="
+echo "=== [Clean-Room 3/5] Auditing shipped text files & BLAKE3SUMS for zero host-local paths ==="
 FORBIDDEN_HOST_RE='/[h]ome/|/[U]sers/|/[t]mp/|as[p]en3'
 LEAK_HITS="$(grep -rnE "$FORBIDDEN_HOST_RE" \
+  "$BUILD_DIR/BLAKE3SUMS" \
   "$BUNDLE_ROOT/verify-and-run.sh" \
   "$BUNDLE_ROOT/pins" \
   "$BUNDLE_ROOT/include" \
@@ -192,6 +209,6 @@ echo ""
 echo "=== CLEAN-ROOM VERIFICATION PASSED ==="
 echo "  tarball:        $TARBALL_NAME"
 echo "  tarball_bytes:  $TARBALL_BYTES"
-echo "  tarball_sha256: $TARBALL_SHA256"
+echo "  tarball_blake3: $TARBALL_BLAKE3"
 echo "  isolation:      $ISOLATION_MODE"
 echo "  elapsed_ms:     $CLEANROOM_MS"

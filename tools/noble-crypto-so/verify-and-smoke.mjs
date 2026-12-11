@@ -791,9 +791,9 @@ try {
   const { soPath, manifestPath, manifest, elf, npkgPath, npkgBytes, npkgBlake3 } = buildLibNobleCrypto(scratchDir);
   assert.ok(npkgPath && fs.existsSync(npkgPath), "buildLibNobleCrypto must emit libnoble_crypto.npkg by default");
   assert.equal(blake3Hex(npkgBytes), npkgBlake3);
-  assert.equal(manifest.kernel_count, 13);
-  assert.equal(manifest.text_len_bytes, 12540, "Wave 18 13-kernel PF_X text must equal 12,540 B");
-  assert.equal(manifest.max_stack_bound_bytes, 264, "Wave 18 max stack bound must equal 264 B");
+  assert.equal(manifest.kernel_count, 14);
+  assert.equal(manifest.text_len_bytes, 12967, "Wave 20 14-kernel PF_X text must equal 12,967 B");
+  assert.equal(manifest.max_stack_bound_bytes, 264, "Wave 20 max stack bound must equal 264 B");
   assert.equal(manifest.unverified_rx_bytes, 0);
   assert.equal(manifest.inter_symbol_padding_bytes, 0);
   assert.equal(manifest.trailing_padding_bytes, 0);
@@ -848,8 +848,14 @@ try {
   const dsaPipeSym = manifest.symbols.find((s) => s.name === "noble_mldsa87_verify_pipeline");
   assert.equal(dsaPipeSym.size_bytes, 244, "noble_mldsa87_verify_pipeline size must equal 244 B");
   assert.equal(dsaPipeSym.stack_bound_bytes, 176, "noble_mldsa87_verify_pipeline stack bound must equal proved 176 B");
+  const blake3Sym = manifest.symbols.find((s) => s.name === "noble_blake3_compress");
+  assert.ok(blake3Sym, "manifest must export noble_blake3_compress");
+  assert.equal(blake3Sym.size_bytes, 427, "noble_blake3_compress size must equal 427 B");
+  assert.equal(blake3Sym.stack_bound_bytes, 8, "noble_blake3_compress stack bound must equal proved 8 B");
+  assert.equal(blake3Sym.vaddr, 0x1000 + 12540, "noble_blake3_compress must be appended right after 12,540 B prefix");
+  assert.equal(blake3Sym.isa_required, "x86_64+avx2+avx512f+avx512vl");
   console.log(
-    `[1/6] Built 13-kernel libnoble_crypto.npkg (${npkgBytes.length} B, blake3=${npkgBlake3.slice(0, 12)}) + libnoble_crypto.so (${elf.length} B, text=${manifest.text_len_bytes} B, unverified_rx=0 B, max_stack=${manifest.max_stack_bound_bytes} B)`,
+    `[1/6] Built 14-kernel libnoble_crypto.npkg (${npkgBytes.length} B, blake3=${npkgBlake3.slice(0, 12)}) + libnoble_crypto.so (${elf.length} B, text=${manifest.text_len_bytes} B, unverified_rx=0 B, max_stack=${manifest.max_stack_bound_bytes} B)`,
   );
 
   const verifyGate = await runVerifyPackageSoGate({ soPath, manifest, elf, scratchDir, witnessBin, signer, liveReplay });
@@ -882,7 +888,7 @@ try {
     katsBin,
   });
   console.log(
-    `[4/6] Live AMD Zen 5 zero-copy mmap (.npkg via noble_npkg.h, ZERO dlopen) KATs PASS (all ${katReceipt.kernels_verified} kernels matched RFC 8439 + FIPS 202/203/204 + FO + DSA gate + SHA3 sponge absorb/pad; ${katReceipt.tamper_controls_checked} tamper controls rejected BEFORE mmap, 0 PROT_EXEC mmaps)`,
+    `[4/6] Live AMD Zen 5 zero-copy mmap (.npkg via noble_npkg.h, ZERO dlopen) KATs PASS (all ${katReceipt.kernels_verified} kernels matched BLAKE3 + RFC 8439 + FIPS 202/203/204 + FO + DSA gate + SHA3 sponge absorb/pad; ${katReceipt.tamper_controls_checked} tamper controls rejected BEFORE mmap, 0 PROT_EXEC mmaps)`,
   );
 
   const fuzzReceipt = runZen5ProtNoneFuzz(soPath, scratchDir);

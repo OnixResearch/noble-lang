@@ -542,6 +542,54 @@ static void ref_negacyclic_mul_u32(
     }
 }
 
+static inline uint32_t rotr32(uint32_t x, int n) {
+    return (x >> n) | (x << (32 - n));
+}
+
+static void blake3_g(uint32_t s[16], int a, int b, int c, int d, uint32_t mx, uint32_t my) {
+    s[a] = s[a] + s[b] + mx;
+    s[d] = rotr32(s[d] ^ s[a], 16);
+    s[c] = s[c] + s[d];
+    s[b] = rotr32(s[b] ^ s[c], 12);
+    s[a] = s[a] + s[b] + my;
+    s[d] = rotr32(s[d] ^ s[a], 8);
+    s[c] = s[c] + s[d];
+    s[b] = rotr32(s[b] ^ s[c], 7);
+}
+
+static void ref_blake3_compress(const uint8_t ctx[48], const uint8_t block[64], uint8_t out[64]) {
+    static const uint32_t iv[4] = { 0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au };
+    static const int perm[16] = { 2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8 };
+    uint32_t cv[8], m[16], s[16];
+    for (int i = 0; i < 8; i++) {
+        cv[i] = load_u32_le(ctx + i * 4);
+        s[i] = cv[i];
+    }
+    for (int i = 0; i < 4; i++) s[8 + i] = iv[i];
+    for (int i = 0; i < 4; i++) s[12 + i] = load_u32_le(ctx + 32 + i * 4);
+    for (int i = 0; i < 16; i++) m[i] = load_u32_le(block + i * 4);
+    for (int r = 0; r < 7; r++) {
+        blake3_g(s, 0, 4, 8,  12, m[0],  m[1]);
+        blake3_g(s, 1, 5, 9,  13, m[2],  m[3]);
+        blake3_g(s, 2, 6, 10, 14, m[4],  m[5]);
+        blake3_g(s, 3, 7, 11, 15, m[6],  m[7]);
+        blake3_g(s, 0, 5, 10, 15, m[8],  m[9]);
+        blake3_g(s, 1, 6, 11, 12, m[10], m[11]);
+        blake3_g(s, 2, 7, 8,  13, m[12], m[13]);
+        blake3_g(s, 3, 4, 9,  14, m[14], m[15]);
+        if (r < 6) {
+            uint32_t next[16];
+            for (int i = 0; i < 16; i++) next[i] = m[perm[i]];
+            memcpy(m, next, sizeof(m));
+        }
+    }
+    for (int i = 0; i < 8; i++) {
+        s[i] ^= s[i + 8];
+        s[i + 8] ^= cv[i];
+    }
+    for (int i = 0; i < 16; i++) store_u32_le(out + i * 4, s[i]);
+}
+
 /* -------------------------------------------------------------------------
  * Global Counters & Signal Handler
  * ------------------------------------------------------------------------- */
@@ -622,13 +670,14 @@ int main(int argc, char **argv) {
     noble_kernel_fn fn_kem_fo     = must_sym(handle, "noble_mlkem1024_fo_select_verify");
     noble_kernel_fn fn_dsa_gate   = must_sym(handle, "noble_mldsa87_verify_gate");
     noble_kernel_fn fn_sha3_pad   = must_sym(handle, "noble_sha3_sponge_absorb_pad");
+    noble_kernel_fn fn_blake3     = must_sym(handle, "noble_blake3_compress");
 
     GuardedRegion reg_a = guarded_alloc(4096);
     GuardedRegion reg_b = guarded_alloc(4096);
 
     uint64_t calls_ct = 0, calls_chacha = 0, calls_poly = 0;
     uint64_t calls_kem_ntt = 0, calls_dsa_ntt = 0, calls_keccak = 0;
-    uint64_t calls_kem_fo = 0, calls_dsa_gate = 0, calls_sha3_pad = 0;
+    uint64_t calls_kem_fo = 0, calls_dsa_gate = 0, calls_sha3_pad = 0, calls_blake3 = 0;
     uint64_t neg_controls_passed = 0;
 
     /* ---------------------------------------------------------------------
@@ -1182,6 +1231,58 @@ int main(int argc, char **argv) {
         }
     }
 
+    /* ---------------------------------------------------------------------
+     * Kernel 10: noble_blake3_compress (op=1 64 B full, op=2 32 B CV,
+     *            fail-closed -44 invalid op, zero mutation on ctx / io[0..64))
+     * --------------------------------------------------------------------- */
+    for (uint64_t r = 0; r < rounds; r++) {
+        int edge = (int)(r & 1);
+        uint8_t *ctx = guarded_place(&reg_a, NOBLE_BLAKE3_COMPRESS_CTX_BYTES, edge);
+        uint8_t *io  = guarded_place(&reg_b, NOBLE_BLAKE3_COMPRESS_IO_BYTES, 1 - edge);
+        rng_fill(ctx, NOBLE_BLAKE3_COMPRESS_CTX_BYTES);
+        rng_fill(io, NOBLE_BLAKE3_COMPRESS_IO_BYTES);
+        uint8_t saved_ctx[NOBLE_BLAKE3_COMPRESS_CTX_BYTES];
+        uint8_t saved_io[NOBLE_BLAKE3_COMPRESS_IO_BYTES];
+        memcpy(saved_ctx, ctx, sizeof(saved_ctx));
+        memcpy(saved_io, io, sizeof(saved_io));
+
+        uint8_t exp_out[64];
+        ref_blake3_compress(ctx, io, exp_out);
+
+        if ((r % 10) == 0) {
+            int64_t bad_op = (r % 30 == 0) ? 0 : ((r % 30 == 10) ? 3 : -1);
+            int64_t rc = invoke_checked(fn_blake3, ctx, io, bad_op, 0, &calls_blake3);
+            if (rc != NOBLE_CRYPTO_ERR_UNKNOWN_OP ||
+                memcmp(ctx, saved_ctx, sizeof(saved_ctx)) != 0 ||
+                memcmp(io, saved_io, sizeof(saved_io)) != 0) {
+                g_mismatches++;
+            } else {
+                neg_controls_passed++;
+            }
+        } else if ((r & 1) == 0) {
+            int64_t rc = invoke_checked(fn_blake3, ctx, io, NOBLE_BLAKE3_OP_COMPRESS_FULL, 0, &calls_blake3);
+            if (rc != 64 ||
+                memcmp(ctx, saved_ctx, sizeof(saved_ctx)) != 0 ||
+                memcmp(io, saved_io, 64) != 0 ||
+                memcmp(io + 64, exp_out, 64) != 0) {
+                g_mismatches++;
+            }
+        } else {
+            int64_t rc = invoke_checked(fn_blake3, ctx, io, NOBLE_BLAKE3_OP_COMPRESS_CV, 0, &calls_blake3);
+            if (rc != 32 ||
+                memcmp(ctx, saved_ctx, sizeof(saved_ctx)) != 0 ||
+                memcmp(io, saved_io, 64) != 0 ||
+                memcmp(io + 64, exp_out, 32) != 0 ||
+                memcmp(io + 96, saved_io + 96, 32) != 0) {
+                g_mismatches++;
+            }
+        }
+        if (!guarded_check_canaries(&reg_a, ctx, NOBLE_BLAKE3_COMPRESS_CTX_BYTES) ||
+            !guarded_check_canaries(&reg_b, io, NOBLE_BLAKE3_COMPRESS_IO_BYTES)) {
+            g_canary_violations++;
+        }
+    }
+
     guarded_free(&reg_a);
     guarded_free(&reg_b);
     dlclose(handle);
@@ -1213,7 +1314,8 @@ int main(int argc, char **argv) {
         "    \"noble_keccak_f1600\": %" PRIu64 ",\n"
         "    \"noble_mlkem1024_fo_select_verify\": %" PRIu64 ",\n"
         "    \"noble_mldsa87_verify_gate\": %" PRIu64 ",\n"
-        "    \"noble_sha3_sponge_absorb_pad\": %" PRIu64 "\n"
+        "    \"noble_sha3_sponge_absorb_pad\": %" PRIu64 ",\n"
+        "    \"noble_blake3_compress\": %" PRIu64 "\n"
         "  }\n"
         "}\n",
         passed ? "true" : "false",
@@ -1231,7 +1333,8 @@ int main(int argc, char **argv) {
         calls_keccak,
         calls_kem_fo,
         calls_dsa_gate,
-        calls_sha3_pad
+        calls_sha3_pad,
+        calls_blake3
     );
 
     return passed ? 0 : 1;

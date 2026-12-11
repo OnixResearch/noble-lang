@@ -46,7 +46,7 @@ RUN nix build --no-link .#lean && \
       ./scripts/noble skill list \
     '
 
-# Default verifier command: live --require-replayed triple-kernel replay of 13-symbol libnoble_crypto.npkg
+# Default verifier command: live --require-replayed triple-kernel replay of 14-symbol libnoble_crypto.npkg
 CMD ["nix", "develop", "--command", "bash", "-euo", "pipefail", "-c", "\
   echo '=== [1/3] Bundled AI Agent Skills ===' && \
   ./scripts/noble skill list && \

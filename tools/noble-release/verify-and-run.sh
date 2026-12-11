@@ -7,10 +7,10 @@
 #
 # Steps:
 #   [1/4] Verify lib/libnoble_crypto.npkg via bin/noble-witness-check verify-npkg
-#         (SP 800-208 LMS pubkey check + keyless pinned-spec-id manifest check)
+#         (Keyless BLAKE3 --pinned-spec-manifest + Post-Quantum SP 800-208 LMS pubkey check)
 #   [2/4] Compile examples/ff-consumer-demo/demo.c with stock cc (zero -ldl)
-#   [3/4] Run zero-copy mmap(PROT_READ|PROT_EXEC) demo (AEAD + ML-KEM-1024 + ML-DSA-87)
-#   [4/4] Prove live 1-bit tamper rejection fail-closed (witness-check + C loader)
+#   [3/4] Run zero-copy mmap(PROT_READ|PROT_EXEC) demo (BLAKE3 + AEAD + ML-KEM-1024 + ML-DSA-87)
+#   [4/4] Prove live 1-bit tamper rejection fail-closed (witness-check LMS + keyless + C loader)
 set -euo pipefail
 
 BUNDLE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -46,8 +46,9 @@ VERDICT_JSON="$WORK_DIR/verdict.json"
 
 if ! grep -q '"admitted":[[:space:]]*true' "$VERDICT_JSON" || \
    ! grep -q '"unverified_text_bytes":[[:space:]]*0' "$VERDICT_JSON" || \
-   ! grep -q '"exported_symbol_count":[[:space:]]*13' "$VERDICT_JSON"; then
-  echo "[FAIL] Unexpected verify-npkg verdict:" >&2
+   ! grep -q '"exported_symbol_count":[[:space:]]*14' "$VERDICT_JSON" || \
+   ! grep -q '"verified_symbol_count":[[:space:]]*14' "$VERDICT_JSON"; then
+  echo "[FAIL] Unexpected verify-npkg LMS verdict:" >&2
   cat "$VERDICT_JSON" >&2
   exit 1
 fi
@@ -57,41 +58,23 @@ ABI_ID="$(grep -m1 '"abi_id"' "$VERDICT_JSON" | sed -E 's/.*"abi_id":[[:space:]]
 EXEC_TEXT_OFF="$(grep -m1 '"exec_text_off"' "$VERDICT_JSON" | sed -E 's/[^0-9]*([0-9]+).*/\1/')"
 EXEC_TEXT_LEN="$(grep -m1 '"exec_text_len"' "$VERDICT_JSON" | sed -E 's/[^0-9]*([0-9]+).*/\1/')"
 
-echo "[PASS] LMS pubkey check: admitted=true, symbols=13/13, .text=${EXEC_TEXT_LEN} B, unverified_text_bytes=0"
+echo "[PASS] Post-Quantum SP 800-208 LMS check: admitted=true, symbols=14/14, .text=${EXEC_TEXT_LEN} B, unverified_text_bytes=0"
 echo "       npkg_blake3=${NPKG_B3}"
 echo "       abi_id=${ABI_ID}"
 
-# Keyless pinned-spec-id verification (native --pinned-spec-manifest when supported)
+# Keyless BLAKE3 pinned-spec-id verification (--pinned-spec-manifest)
 KEYLESS_JSON="$WORK_DIR/keyless.json"
-set +e
-"$WITNESS_BIN" verify-npkg --npkg "$NPKG" --pinned-spec-manifest "$SPEC_PINS" > "$KEYLESS_JSON" 2>&1
-KEYLESS_RC=$?
-set -e
-
-if [ "$KEYLESS_RC" -eq 0 ]; then
-  if ! grep -q '"auth_mode":[[:space:]]*"pinned_spec_id_zero_key"' "$KEYLESS_JSON"; then
-    echo "[FAIL] --pinned-spec-manifest did not report auth_mode=pinned_spec_id_zero_key" >&2
-    cat "$KEYLESS_JSON" >&2
-    exit 1
-  fi
-  echo "[PASS] Keyless zero-trust pin check (--pinned-spec-manifest): auth_mode=pinned_spec_id_zero_key (13/13 symbols pinned)"
-elif grep -q 'unknown argument.*--pinned-spec-manifest' "$KEYLESS_JSON"; then
-  # Verify abi_id + all 13 symbol names in pins/spec-pins.json match the verified verdict
-  if ! grep -q "\"abi_id\":[[:space:]]*\"${ABI_ID}\"" "$SPEC_PINS"; then
-    echo "[FAIL] pins/spec-pins.json abi_id mismatch" >&2
-    exit 1
-  fi
-  PINNED_SYMS="$(grep -E '"noble_[a-z0-9_]+":[[:space:]]*"[0-9a-f]{64}"' "$SPEC_PINS" | wc -l | tr -d '[:space:]')"
-  if [ "$PINNED_SYMS" -ne 13 ]; then
-    echo "[FAIL] Expected 13 pinned symbols in pins/spec-pins.json, found $PINNED_SYMS" >&2
-    exit 1
-  fi
-  echo "[PASS] pins/spec-pins.json validated (abi_id + 13/13 symbol spec_id pins match; ready for --pinned-spec-manifest)"
-else
-  echo "[FAIL] Keyless --pinned-spec-manifest verification failed (exit=$KEYLESS_RC):" >&2
+"$WITNESS_BIN" verify-npkg --npkg "$NPKG" --pinned-spec-manifest "$SPEC_PINS" > "$KEYLESS_JSON"
+if ! grep -q '"auth_mode":[[:space:]]*"pinned_spec_id_zero_key"' "$KEYLESS_JSON" || \
+   ! grep -q '"admitted":[[:space:]]*true' "$KEYLESS_JSON" || \
+   ! grep -q '"unverified_text_bytes":[[:space:]]*0' "$KEYLESS_JSON" || \
+   ! grep -q '"exported_symbol_count":[[:space:]]*14' "$KEYLESS_JSON" || \
+   ! grep -q '"verified_symbol_count":[[:space:]]*14' "$KEYLESS_JSON"; then
+  echo "[FAIL] Unexpected keyless --pinned-spec-manifest verdict:" >&2
   cat "$KEYLESS_JSON" >&2
   exit 1
 fi
+echo "[PASS] Keyless BLAKE3 zero-trust pin check (--pinned-spec-manifest): auth_mode=pinned_spec_id_zero_key (14/14 symbols pinned)"
 
 # ---------------------------------------------------------------------------
 # [2/4] Compile zero-dependency C99 consumer demo with stock C compiler
@@ -158,19 +141,17 @@ fi
 TAMPER_ERR="$(grep -m1 '"error_code"' "$TAMPER_OUT" | sed -E 's/.*"error_code":[[:space:]]*"([^"]+)".*/\1/')"
 echo "[PASS] noble-witness-check rejected 1-bit tamper at offset ${EXEC_TEXT_OFF} fail-closed (${TAMPER_ERR})"
 
-if [ "$KEYLESS_RC" -eq 0 ]; then
-  KEYLESS_TAMPER_OUT="$WORK_DIR/keyless_tamper_verdict.json"
-  set +e
-  "$WITNESS_BIN" verify-npkg --npkg "$TAMPERED_NPKG" --pinned-spec-manifest "$SPEC_PINS" > "$KEYLESS_TAMPER_OUT" 2>&1
-  KEYLESS_TAMPER_RC=$?
-  set -e
-  if [ "$KEYLESS_TAMPER_RC" -eq 0 ]; then
-    echo "[FAIL] SECURITY FAILURE: --pinned-spec-manifest admitted a 1-bit tampered .npkg!" >&2
-    exit 1
-  fi
-  KEYLESS_TAMPER_ERR="$(grep -m1 '"error_code"' "$KEYLESS_TAMPER_OUT" | sed -E 's/.*"error_code":[[:space:]]*"([^"]+)".*/\1/')"
-  echo "[PASS] Keyless --pinned-spec-manifest rejected 1-bit tamper fail-closed (${KEYLESS_TAMPER_ERR})"
+KEYLESS_TAMPER_OUT="$WORK_DIR/keyless_tamper_verdict.json"
+set +e
+"$WITNESS_BIN" verify-npkg --npkg "$TAMPERED_NPKG" --pinned-spec-manifest "$SPEC_PINS" > "$KEYLESS_TAMPER_OUT" 2>&1
+KEYLESS_TAMPER_RC=$?
+set -e
+if [ "$KEYLESS_TAMPER_RC" -eq 0 ]; then
+  echo "[FAIL] SECURITY FAILURE: --pinned-spec-manifest admitted a 1-bit tampered .npkg!" >&2
+  exit 1
 fi
+KEYLESS_TAMPER_ERR="$(grep -m1 '"error_code"' "$KEYLESS_TAMPER_OUT" | sed -E 's/.*"error_code":[[:space:]]*"([^"]+)".*/\1/')"
+echo "[PASS] Keyless BLAKE3 --pinned-spec-manifest rejected 1-bit tamper fail-closed (${KEYLESS_TAMPER_ERR})"
 
 set +e
 DEMO_TAMPER_OUT="$("$DEMO_BIN" "$TAMPERED_NPKG" 2>&1)"

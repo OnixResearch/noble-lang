@@ -1,8 +1,8 @@
 /*
  * noble_crypto.h — Drop-In Proof-Carrying C99 ABI for libnoble_crypto.so
  *
- * Exports 13 formally verified x86-64 System V AMD64 cryptographic kernels
- * extracted verbatim from Noble's Lean 4.35 triple-kernel proofs (9 primitives +
+ * Exports 14 formally verified x86-64 System V AMD64 cryptographic kernels
+ * extracted verbatim from Noble's Lean 4.35 triple-kernel proofs (10 primitives +
  * 4 hash-linked whole-protocol compositions):
  *   - noble_rfc8439_ct_verify          (RFC 8439 constant-time 128-bit tag verify & wipe)
  *   - noble_chacha20_block             (RFC 8439 §2.3.2 ChaCha20 block & §2.4.2 XOR)
@@ -13,6 +13,7 @@
  *   - noble_mlkem1024_fo_select_verify (NIST FIPS 203 Alg. 18 ML-KEM-1024 CT FO implicit-reject select)
  *   - noble_mldsa87_verify_gate        (NIST FIPS 204 Alg. 8 ML-DSA-87 CT norm/hint/c_tilde verify gate)
  *   - noble_sha3_sponge_absorb_pad     (NIST FIPS 202 SHA3-256 / SHAKE256 sponge rate-absorb XOR & pad10*1)
+ *   - noble_blake3_compress            (Official BLAKE3 7-round SIMD compression: 64 B full / 32 B CV)
  *   - noble_aead_chacha20_poly1305_seal (RFC 8439 §2.8 arbitrary-length streaming AEAD Seal)
  *   - noble_aead_chacha20_poly1305_open (RFC 8439 §2.8 arbitrary-length streaming AEAD Open + zero-wipe)
  *   - noble_mlkem1024_core_pipeline    (NIST FIPS 203 ML-KEM-1024 NTT + poly add + CT compare + FO select)
@@ -21,9 +22,11 @@
  * Verification Tier: T1_NATIVE_BYTES (x86_64 System V AMD64, StoreWorld/RegAlloc/SIMD ABI)
  * Required ISA:      Aggregate library ISA is x86_64+avx2+bmi1+avx512f+avx512vl:
  *                      - noble_chacha20_block         : x86_64+avx2+avx512f+avx512vl
+ *                      - noble_blake3_compress        : x86_64+avx2+avx512f+avx512vl
+ *                      - noble_aead_chacha20_poly1305_{seal,open}: x86_64+avx2+avx512f+avx512vl
  *                      - noble_keccak_f1600           : x86_64+avx2+bmi1
- *                      - noble_mlkem1024_ntt          : x86_64+avx2
- *                      - noble_mldsa87_ntt            : x86_64+avx2
+ *                      - noble_mlkem1024_ntt / _core_pipeline : x86_64+avx2
+ *                      - noble_mldsa87_ntt / _verify_pipeline : x86_64+avx2
  *                      - noble_sha3_sponge_absorb_pad : x86_64+avx2
  *                      - all other 4 symbols          : baseline x86_64
  * ELF64 Security:    ET_DYN, zero DT_NEEDED, zero PT_INTERP, zero PT_TLS,
@@ -72,6 +75,7 @@ extern "C" {
 #define NOBLE_MLKEM1024_FO_STACK_BOUND_BYTES               80u
 #define NOBLE_MLDSA87_VERIFY_GATE_STACK_BOUND_BYTES        80u
 #define NOBLE_SHA3_SPONGE_ABSORB_PAD_STACK_BOUND_BYTES     8u
+#define NOBLE_BLAKE3_COMPRESS_STACK_BOUND_BYTES            8u
 #define NOBLE_AEAD_SEAL_STACK_BOUND_BYTES                  264u
 #define NOBLE_AEAD_OPEN_STACK_BOUND_BYTES                  264u
 #define NOBLE_MLKEM1024_CORE_PIPELINE_STACK_BOUND_BYTES    176u
@@ -144,6 +148,15 @@ extern "C" {
 #define NOBLE_SHA3_SPONGE_RATE_BYTES                 136
 #define NOBLE_SHA3_SPONGE_MODE_SHA3_256              0
 #define NOBLE_SHA3_SPONGE_MODE_SHAKE256              1
+
+#define NOBLE_BLAKE3_COMPRESS_CTX_BYTES              128u
+#define NOBLE_BLAKE3_COMPRESS_IO_BYTES               128u
+#define NOBLE_BLAKE3_OP_COMPRESS_FULL                1
+#define NOBLE_BLAKE3_OP_COMPRESS_CV                  2
+#define NOBLE_BLAKE3_FLAG_CHUNK_START                1u
+#define NOBLE_BLAKE3_FLAG_CHUNK_END                  2u
+#define NOBLE_BLAKE3_FLAG_PARENT                     4u
+#define NOBLE_BLAKE3_FLAG_ROOT                       8u
 
 /* Common return status codes. */
 #define NOBLE_CRYPTO_OK                              0
@@ -452,6 +465,35 @@ int64_t noble_mldsa87_verify_pipeline(
     uint8_t * NOBLE_RESTRICT io,
     int64_t z_norm,
     int64_t hint_cnt);
+
+/*
+ * Official BLAKE3 7-Round Cryptographic Compression Function (BLAKE3 Spec §2.1 & §2.2).
+ * Certified down to exact 427-byte x86-64+AVX2+AVX-512VL machine code in
+ * `verification/gpu-lower/proofs/NobleBlake3FastByteProof.lean` (`blake3CompressFastChunks`).
+ *   ctx : non-NULL, writable 128 B (read-only by kernel), disjoint from `io`
+ *     [0..32)    cv[0..7]   (8 x u32 LE chaining value; IV for first chunk block)
+ *     [32..40)   counter    (u64 LE block counter: t0 at [32..36), t1 at [36..40))
+ *     [40..44)   block_len  (u32 LE input byte count in [0, 64])
+ *     [44..48)   flags      (u32 LE domain separation flags: CHUNK_START|CHUNK_END|PARENT|ROOT)
+ *     [48..128)  reserved   (untouched)
+ *   io  : non-NULL, writable 128 B, disjoint from `ctx`
+ *     [0..64)    block[0..15] (16 x u32 LE input block words, read-only)
+ *     [64..128)  out[0..15]   (16 x u32 LE output words: op=1 writes [64..128), op=2 writes [64..96))
+ *   op  :
+ *     1 (NOBLE_BLAKE3_OP_COMPRESS_FULL): writes 64 B full output out[0..15] to io[64..128), returns 64.
+ *     2 (NOBLE_BLAKE3_OP_COMPRESS_CV)  : writes 32 B chaining value out[0..7] to io[64..96), returns 32
+ *                                        (leaves io[96..128) untouched).
+ *     other                            : fails closed returning -44 (NOBLE_CRYPTO_ERR_UNKNOWN_OP) with
+ *                                        ZERO memory mutation.
+ *   len : reserved (ignored; pass 0).
+ *   ISA        : x86_64+avx2+avx512f+avx512vl
+ *   Stack bound: NOBLE_BLAKE3_COMPRESS_STACK_BOUND_BYTES (8 B).
+ */
+int64_t noble_blake3_compress(
+    uint8_t * NOBLE_RESTRICT ctx,
+    uint8_t * NOBLE_RESTRICT io,
+    int64_t op,
+    int64_t len);
 
 #ifdef __cplusplus
 }

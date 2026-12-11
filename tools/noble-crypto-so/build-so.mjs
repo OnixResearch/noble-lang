@@ -11,13 +11,13 @@
  * packs them by default into a single-file 4096-byte page-aligned `.npkg`
  * container (`libnoble_crypto.npkg`) via `noble-pack pack` (opt out with `--no-npkg`).
  *
- * All 13 exported kernels (9 primitives + 4 whole-protocol hash-linked compositions)
+ * All 14 exported kernels (10 primitives + 4 whole-protocol hash-linked compositions)
  * are packed contiguously inside the single PF_R|PF_X PT_LOAD segment with ZERO
  * inter-symbol padding and ZERO trailing padding: every single executable byte is
  * verbatim Lean-proved (0 unverified RX bytes). Indices 0..9 form the fixed
  * hash-linked prefix (0..9608 B) whose exact relative `call rel32` displacements
- * are proved in `NobleWholeProtocolCryptoByteProof.lean`; indices 10..12 are 100%
- * PIC leaf kernels (`9608..12540` B).
+ * are proved in `NobleWholeProtocolCryptoByteProof.lean`; indices 10..13 are 100%
+ * PIC leaf kernels (`9608..12967` B).
  * Includes a minimal valid 3-entry section header table (NULL, .text, .shstrtab)
  * inside the non-executable RO page so every .dynsym entry's st_shndx=1 points
  * to a real SHT_PROGBITS SHF_ALLOC|SHF_EXECINSTR .text section.
@@ -396,7 +396,7 @@ export const KERNEL_SPECS = [
     planName: null,
     isaRequired: "x86_64+avx2",
   },
-  // ---- Trailing 100% PIC Leaf Kernels (9608..12540 B, indices 10..12) ----
+  // ---- Trailing 100% PIC Leaf Kernels (9608..12967 B, indices 10..13) ----
   {
     symbol: "noble_poly1305_mac",
     nssaPath: "kernels/crypto/poly1305_mac.nssa",
@@ -424,6 +424,15 @@ export const KERNEL_SPECS = [
     progName: "sha3AbsorbPadFastStaticStackBound",
     planName: null,
     isaRequired: "x86_64+avx2",
+  },
+  {
+    symbol: "noble_blake3_compress",
+    nssaPath: "kernels/crypto/blake3_compress.nssa",
+    leanPath: "verification/gpu-lower/proofs/NobleBlake3FastByteProof.lean",
+    defName: "blake3CompressFastChunks",
+    progName: "blake3CompressFastProg",
+    planName: null,
+    isaRequired: "x86_64+avx2+avx512f+avx512vl",
   },
 ];
 

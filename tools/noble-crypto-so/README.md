@@ -5,19 +5,24 @@
 
 ## Exported Symbols (`include/noble_crypto.h`)
 
-All 9 x86-64 System V AMD64 kernels (**8,502 B** total executable bytes — down `-38.7%` from Wave 15's `13,864 B` and `-79.9%` from Wave 14's `42,354 B`; max stack **80 B** — down `-68.8%` from Wave 15's `256 B` and `-96.7%` from Wave 14's `2,456 B`; **0** unverified RX bytes, **0** inter-symbol padding, **0** trailing padding) are extracted verbatim from Noble's triple-kernel-verified Lean 4.35 proofs (`verification/gpu-lower/proofs/`), with exact static stack bounds parsed directly from each proof:
+All 14 x86-64 System V AMD64 kernels (10 primitives + 4 hash-linked whole-protocol compositions; **12,967 B** total executable bytes, **264 B** max static stack, **0** unverified RX bytes, **0** inter-symbol padding, **0** trailing padding) are extracted verbatim from Noble's triple-kernel-verified Lean 4.35 proofs (`verification/gpu-lower/proofs/`), with exact static stack bounds parsed directly from each proof:
 
 | Exported Symbol | Standard | ISA Required | Size (B) | Proved Stack (B) | Lean 4.35 Proof Source |
 |---|---|---|---:|---:|---|
 | `noble_rfc8439_ct_verify` | RFC 8439 CT 128-bit tag verify & wipe | `x86_64` | 167 | 16 | `NobleCryptoRegAllocByteProof.lean` (`aeadCtVerifyRegAllocChunks`) |
 | `noble_chacha20_block` | RFC 8439 §2.3.2 / §2.4.2 128-bit SIMD ChaCha20 | `x86_64+avx2+avx512f+avx512vl` | 534 | 72 | `NobleChaCha20SimdByteProof.lean` (`chacha20SimdChunks`) |
-| `noble_poly1305_mac` | RFC 8439 §2.5 Radix-$2^{64}$ (`mul`/`add`/`adc`) Poly1305 MAC & CT verify | `x86_64` | 454 | 72 | `NoblePoly1305FastByteProof.lean` (`poly1305FastChunks`) |
 | `noble_mlkem1024_ntt` | NIST FIPS 203 ML-KEM-1024 16×i16 AVX2 Seiler-Montgomery NTT/INTT/Mul (`op=1..5,10..13`) | `x86_64+avx2` | 1,846 | 8 | `NobleNttAvx2SimdByteProof.lean` (`mlkem1024NttAvx2Chunks`) |
 | `noble_mldsa87_ntt` | NIST FIPS 204 ML-DSA-87 8×i32 AVX2 Montgomery NTT/INTT/Mul (`op=1..5,10..13`) | `x86_64+avx2` | 2,021 | 8 | `NobleNttAvx2SimdByteProof.lean` (`mlDsa87NttAvx2Chunks`) |
-| `noble_keccak_f1600` | NIST FIPS 202 Fused `rol`+BMI1 `andn` Keccak-f[1600] / SHA3 / SHAKE256 | `x86_64+avx2+bmi1` | 2,232 | 56 | `NobleSha3KeccakFastByteProof.lean` (`keccakF1600FastChunks`) |
 | `noble_mlkem1024_fo_select_verify` | NIST FIPS 203 Alg. 18 RegAlloc CT FO implicit-reject select | `x86_64` | 399 | 80 | `NobleCryptoRegAllocByteProof.lean` (`mlkemCtSelectRegAllocChunks`) |
 | `noble_mldsa87_verify_gate` | NIST FIPS 204 Alg. 8 RegAlloc CT norm/hint/c_tilde gate | `x86_64` | 603 | 80 | `NobleCryptoRegAllocByteProof.lean` (`mlDsa87VerifyGateRegAllocChunks`) |
+| `noble_aead_chacha20_poly1305_seal` | RFC 8439 §2.8 Arbitrary-length streaming AEAD Seal | `x86_64+avx2+avx512f+avx512vl` | 1,673 | 264 | `NobleWholeProtocolCryptoByteProof.lean` (`aeadSealComposedChunks`) |
+| `noble_aead_chacha20_poly1305_open` | RFC 8439 §2.8 Arbitrary-length streaming AEAD Open + zero-wipe | `x86_64+avx2+avx512f+avx512vl` | 1,829 | 264 | `NobleWholeProtocolCryptoByteProof.lean` (`aeadOpenComposedChunks`) |
+| `noble_mlkem1024_core_pipeline` | NIST FIPS 203 ML-KEM-1024 NTT + poly add + CT compare + FO select | `x86_64+avx2` | 292 | 176 | `NobleWholeProtocolCryptoByteProof.lean` (`mlkemCorePipelineChunks`) |
+| `noble_mldsa87_verify_pipeline` | NIST FIPS 204 ML-DSA-87 NTT + poly sub + Alg. 8 verify gate | `x86_64+avx2` | 244 | 176 | `NobleWholeProtocolCryptoByteProof.lean` (`mldsaVerifyPipelineChunks`) |
+| `noble_poly1305_mac` | RFC 8439 §2.5 Radix-$2^{64}$ (`mul`/`add`/`adc`) Poly1305 MAC & CT verify | `x86_64` | 454 | 72 | `NoblePoly1305FastByteProof.lean` (`poly1305FastChunks`) |
+| `noble_keccak_f1600` | NIST FIPS 202 Fused `rol`+BMI1 `andn` Keccak-f[1600] / SHA3 / SHAKE256 | `x86_64+avx2+bmi1` | 2,232 | 56 | `NobleSha3KeccakFastByteProof.lean` (`keccakF1600FastChunks`) |
 | `noble_sha3_sponge_absorb_pad` | NIST FIPS 202 AVX2 SHA3-256 / SHAKE256 sponge rate-absorb XOR & `pad10*1` | `x86_64+avx2` | 246 | 8 | `NobleSha3KeccakFastByteProof.lean` (`sha3AbsorbPadFastChunks`) |
+| `noble_blake3_compress` | Official BLAKE3 7-round EVEX `vprord` SIMD compression (`op=1` 64 B / `op=2` 32 B) | `x86_64+avx2+avx512f+avx512vl` | 427 | 8 | `NobleBlake3FastByteProof.lean` (`blake3CompressFastChunks`) |
 
 ## Live AMD Zen 5 Interleaved Performance Receipts (`tools/noble-compiler-lab-bench`)
 
