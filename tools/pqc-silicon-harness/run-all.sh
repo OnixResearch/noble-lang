@@ -85,9 +85,12 @@ KERNELS=(
   ml_dsa87_ntt
   ml_dsa87_poly
   ml_dsa87_verify_gate
+  mlkem1024_acvp_codec
+  mldsa87_acvp_codec
+  blake3_streaming_tree
 )
 
-echo "[pqc-silicon] Compiling ${#KERNELS[@]} pure .nssa kernels (SW + regalloc = 18 x86-64 ELF64 .so)..."
+echo "[pqc-silicon] Compiling ${#KERNELS[@]} pure .nssa kernels (SW + regalloc = 24 x86-64 ELF64 .so)..."
 for k in "${KERNELS[@]}"; do
   "$NOBLE_LOWER" compile-store-world \
     --ssa "$REPO_ROOT/kernels/crypto/${k}.nssa" \
@@ -105,6 +108,7 @@ echo "[pqc-silicon] Building PROT_NONE + poisoned-stack silicon harnesses with $
 "$CC_BIN" -O2 -Wall -Wextra -shared -fPIC -o "$BUILD_DIR/libzen5_guard.so" "$HARNESS_DIR/zen5_guard.c" -ldl
 "$CC_BIN" -O2 -Wall -Wextra -o "$BUILD_DIR/mlkem1024_parity" "$HARNESS_DIR/mlkem1024_parity.c" -ldl
 "$CC_BIN" -O2 -Wall -Wextra -o "$BUILD_DIR/mldsa87_parity" "$HARNESS_DIR/mldsa87_parity.c" -ldl
+"$CC_BIN" -O2 -Wall -Wextra -o "$BUILD_DIR/acvp_streaming_parity" "$HARNESS_DIR/acvp_streaming_parity.c" -ldl
 
 echo "[pqc-silicon] Running Track 1 (FIPS 202 Keccak/SHA-3/SHAKE256 + SP 800-208 LMS)..."
 T1_JSON="$(python3 "$HARNESS_DIR/keccak_lms_parity.py" --build-dir "$BUILD_DIR")"
@@ -118,24 +122,29 @@ echo "[pqc-silicon] Running Track 3 (FIPS 204 ML-DSA-87 + hint/norm regressions)
 T3_JSON="$("$BUILD_DIR/mldsa87_parity" "$BUILD_DIR")"
 echo "$T3_JSON"
 
-python3 - "$T1_JSON" "$T2_JSON" "$T3_JSON" <<'PY'
+echo "[pqc-silicon] Running Track 4 (FIPS 203/204 ACVP Codecs + Multi-Chunk Streaming BLAKE3)..."
+T4_JSON="$("$BUILD_DIR/acvp_streaming_parity" "$BUILD_DIR")"
+echo "$T4_JSON"
+
+python3 - "$T1_JSON" "$T2_JSON" "$T3_JSON" "$T4_JSON" <<'PY'
 import json, sys
 
-t1, t2, t3 = [json.loads(arg) for arg in sys.argv[1:4]]
-total_calls = t1["total_calls"] + t2["total_calls"] + t3["total_calls"]
-mismatches = t1["mismatches"] + t2["mismatches"] + t3["mismatches"]
-clobbers = t1["abi_clobbers"] + t2["abi_clobbers"] + t3["abi_clobbers"]
-assert t1["status"] == "PASS" and t2["status"] == "PASS" and t3["status"] == "PASS"
+t1, t2, t3, t4 = [json.loads(arg) for arg in sys.argv[1:5]]
+total_calls = t1["total_calls"] + t2["total_calls"] + t3["total_calls"] + t4["total_calls"]
+mismatches = t1["mismatches"] + t2["mismatches"] + t3["mismatches"] + t4["mismatches"]
+clobbers = t1["abi_clobbers"] + t2["abi_clobbers"] + t3["abi_clobbers"] + t4["abi_clobbers"]
+assert t1["status"] == "PASS" and t2["status"] == "PASS" and t3["status"] == "PASS" and t4["status"] == "PASS"
 assert mismatches == 0 and clobbers == 0
 
 summary = {
     "status": "PASS",
-    "kernels_compiled": 9,
-    "elf64_binaries_tested": 18,
+    "kernels_compiled": 12,
+    "elf64_binaries_tested": 24,
     "total_live_prot_none_calls": total_calls,
     "track1_keccak_lms_calls": t1["total_calls"],
     "track2_mlkem1024_calls": t2["total_calls"],
     "track3_mldsa87_calls": t3["total_calls"],
+    "track4_acvp_streaming_calls": t4["total_calls"],
     "mismatches": mismatches,
     "sigsegv": 0,
     "abi_clobbers": clobbers,
@@ -144,6 +153,7 @@ summary = {
         "mlkem_decode12_scrub_calls": t2["decode12_scrub_regression_calls"],
         "mldsa_usehint_invalid_hint_calls": t3["usehint_invalid_regression_calls"],
         "mldsa_checknorm_coeff_geq_q_calls": t3["checknorm_geq_regression_calls"],
+        "acvp_streaming_negative_controls": t4["negative_controls_passed"],
     },
 }
 print(json.dumps(summary, indent=2))
