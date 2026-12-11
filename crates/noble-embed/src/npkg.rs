@@ -23,6 +23,11 @@ use noble_pcc::pqc_lms::{
     encode_hex, verify_lms_signature, LmsPublicKey, LmsSignature, LmsTreeHeight,
     LMS_DOSSIER_APPROVAL_SIGNATURE_KIND,
 };
+use noble_verify_core::npkg_core::{
+    canonical_npkg_lms_signing_message as core_canonical_npkg_lms_signing_message,
+    verify_npkg_structural_bytes, NpkgCoreError, NpkgCoreErrorKind, NpkgFatLayoutMode,
+    NpkgLmsSigningInputs as CoreNpkgLmsSigningInputs,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -487,33 +492,22 @@ pub fn canonical_npkg_lms_signing_message(inputs: &NpkgLmsSigningInputs) -> Vec<
         witness_blake3,
         is_fat_multi_isa,
     } = *inputs;
-
-    let cap = NPKG_LMS_SIGNING_DOMAIN
-        .len()
-        .saturating_add(1)
-        .saturating_add(8usize.saturating_mul(33))
-        .saturating_add(1);
-    let mut msg = Vec::with_capacity(cap);
-    msg.extend_from_slice(NPKG_LMS_SIGNING_DOMAIN.as_bytes());
-    msg.push(0u8);
-    msg.extend_from_slice(&spec_id);
-    msg.push(0u8);
-    msg.extend_from_slice(&contract_id);
-    msg.push(0u8);
-    msg.extend_from_slice(&abi_id);
-    msg.push(0u8);
-    msg.extend_from_slice(&artifact_blake3);
-    msg.push(0u8);
-    msg.extend_from_slice(&exec_text_blake3);
-    msg.push(0u8);
-    msg.extend_from_slice(&metadata_blake3);
-    msg.push(0u8);
-    msg.extend_from_slice(&symtab_blake3);
-    msg.push(0u8);
-    msg.extend_from_slice(&witness_blake3);
-    msg.push(0u8);
-    msg.push(if is_fat_multi_isa { 1u8 } else { 0u8 });
-    msg
+    let layout = if is_fat_multi_isa {
+        NpkgFatLayoutMode::FatMultiIsa
+    } else {
+        NpkgFatLayoutMode::SingleIsa
+    };
+    core_canonical_npkg_lms_signing_message(&CoreNpkgLmsSigningInputs {
+        spec_id,
+        contract_id,
+        abi_id,
+        artifact_blake3,
+        exec_text_blake3,
+        metadata_blake3,
+        symtab_blake3,
+        witness_blake3,
+        layout,
+    })
 }
 
 /// Untrusted JSON wire representation of a `"noble-lms-npkg-envelope/v1"` approval section.
@@ -884,36 +878,15 @@ fn select_slice_index(
 }
 
 struct ParsedHeader {
-    magic: [u8; 8],
-    version: u32,
     flags: u32,
     spec_id: [u8; 32],
     contract_id: [u8; 32],
     abi_id: [u8; 32],
     artifact_blake3: [u8; 32],
-    symtab_off: u64,
-    symtab_count: u32,
-    symtab_entry_size: u32,
-    metadata_off: u64,
-    metadata_len: u64,
-    payload_off: u64,
-    payload_len: u64,
-    exec_text_off: u64,
-    exec_text_len: u64,
-    witness_off: u64,
-    witness_len: u64,
-    approval_off: u64,
-    approval_len: u64,
-    total_file_len: u64,
-    reserved_zero: u64,
     symtab_blake3: [u8; 32],
     metadata_blake3: [u8; 32],
-    payload_blake3: [u8; 32],
     exec_text_blake3: [u8; 32],
     witness_blake3: [u8; 32],
-    approval_blake3: [u8; 32],
-    padding_zero: [u8; 32],
-    header_blake3: [u8; 32],
 }
 
 #[derive(Clone, Debug)]
@@ -998,16 +971,36 @@ fn default_isa_str() -> String {
     "x86_64".to_string()
 }
 
-fn read_arr_8(bytes: &[u8], off: usize) -> Result<[u8; 8], EmbedError> {
-    let end = off
-        .checked_add(8)
-        .ok_or_else(|| EmbedError::new("E_EMBED_NPKG_TOO_SHORT", "header offset overflow"))?;
-    let slice = bytes
-        .get(off..end)
-        .ok_or_else(|| EmbedError::new("E_EMBED_NPKG_TOO_SHORT", "truncated .npkg header"))?;
-    let mut out = [0u8; 8];
-    out.copy_from_slice(slice);
-    Ok(out)
+fn map_core_npkg_error(err: NpkgCoreError) -> EmbedError {
+    let code = match err.kind {
+        NpkgCoreErrorKind::TooShort => "E_EMBED_NPKG_TOO_SHORT",
+        NpkgCoreErrorKind::TooLarge => "E_EMBED_NPKG_TOO_LARGE",
+        NpkgCoreErrorKind::BadMagic => "E_EMBED_NPKG_BAD_MAGIC",
+        NpkgCoreErrorKind::BadVersion => "E_EMBED_NPKG_BAD_VERSION",
+        NpkgCoreErrorKind::UnknownFlags => "E_EMBED_NPKG_UNKNOWN_FLAGS",
+        NpkgCoreErrorKind::NonZeroReserved => "E_EMBED_NPKG_NONZERO_RESERVED",
+        NpkgCoreErrorKind::FlagMismatch => "E_EMBED_NPKG_FLAG_MISMATCH",
+        NpkgCoreErrorKind::LengthMismatch => "E_EMBED_NPKG_LENGTH_MISMATCH",
+        NpkgCoreErrorKind::HeaderHashMismatch => "E_EMBED_NPKG_HEADER_HASH_MISMATCH",
+        NpkgCoreErrorKind::BadSymtab => "E_EMBED_NPKG_BAD_SYMTAB",
+        NpkgCoreErrorKind::SectionOob => "E_EMBED_NPKG_SECTION_OOB",
+        NpkgCoreErrorKind::Unaligned => "E_EMBED_NPKG_UNALIGNED",
+        NpkgCoreErrorKind::Overlap => "E_EMBED_NPKG_OVERLAP",
+        NpkgCoreErrorKind::PaddingTamper => "E_EMBED_NPKG_PADDING_TAMPER",
+        NpkgCoreErrorKind::SectionHashMismatch => "E_EMBED_NPKG_SECTION_HASH_MISMATCH",
+        NpkgCoreErrorKind::ArtifactHashMismatch => "E_EMBED_NPKG_ARTIFACT_HASH_MISMATCH",
+        NpkgCoreErrorKind::BadSymbol => "E_EMBED_NPKG_BAD_SYMBOL",
+        NpkgCoreErrorKind::SymbolForged => "E_EMBED_NPKG_SYMBOL_FORGED",
+        NpkgCoreErrorKind::DuplicateSymbol => "E_EMBED_NPKG_DUPLICATE_SYMBOL",
+        NpkgCoreErrorKind::UnknownIsa => "E_EMBED_NPKG_UNKNOWN_ISA",
+        NpkgCoreErrorKind::InvalidFat => "E_EMBED_NPKG_INVALID_FAT",
+        NpkgCoreErrorKind::DuplicateIsaProfile => "E_EMBED_NPKG_DUPLICATE_ISA_PROFILE",
+        NpkgCoreErrorKind::SliceHashMismatch => "E_EMBED_NPKG_SLICE_HASH_MISMATCH",
+        NpkgCoreErrorKind::SpecIdMismatch => "E_EMBED_NPKG_SPEC_ID_MISMATCH",
+        NpkgCoreErrorKind::ExecTextHashMismatch => "E_EMBED_NPKG_SECTION_HASH_MISMATCH",
+        NpkgCoreErrorKind::LmsSignatureInvalid => "E_EMBED_LMS_SIGNATURE_INVALID",
+    };
+    EmbedError::new(code, err.message)
 }
 
 fn read_arr_32(bytes: &[u8], off: usize) -> Result<[u8; 32], EmbedError> {
@@ -1020,47 +1013,6 @@ fn read_arr_32(bytes: &[u8], off: usize) -> Result<[u8; 32], EmbedError> {
     let mut out = [0u8; 32];
     out.copy_from_slice(slice);
     Ok(out)
-}
-
-fn decode_header(bytes: &[u8]) -> Result<ParsedHeader, EmbedError> {
-    if bytes.len() < NPKG_HEADER_SIZE {
-        return Err(EmbedError::new(
-            "E_EMBED_NPKG_TOO_SHORT",
-            format!("input {} B < {NPKG_HEADER_SIZE} B header", bytes.len()),
-        ));
-    }
-    Ok(ParsedHeader {
-        magic: read_arr_8(bytes, 0)?,
-        version: read_u32_le(bytes, 8)?,
-        flags: read_u32_le(bytes, 12)?,
-        spec_id: read_arr_32(bytes, 16)?,
-        contract_id: read_arr_32(bytes, 48)?,
-        abi_id: read_arr_32(bytes, 80)?,
-        artifact_blake3: read_arr_32(bytes, 112)?,
-        symtab_off: read_u64_le(bytes, 144)?,
-        symtab_count: read_u32_le(bytes, 152)?,
-        symtab_entry_size: read_u32_le(bytes, 156)?,
-        metadata_off: read_u64_le(bytes, 160)?,
-        metadata_len: read_u64_le(bytes, 168)?,
-        payload_off: read_u64_le(bytes, 176)?,
-        payload_len: read_u64_le(bytes, 184)?,
-        exec_text_off: read_u64_le(bytes, 192)?,
-        exec_text_len: read_u64_le(bytes, 200)?,
-        witness_off: read_u64_le(bytes, 208)?,
-        witness_len: read_u64_le(bytes, 216)?,
-        approval_off: read_u64_le(bytes, 224)?,
-        approval_len: read_u64_le(bytes, 232)?,
-        total_file_len: read_u64_le(bytes, 240)?,
-        reserved_zero: read_u64_le(bytes, 248)?,
-        symtab_blake3: read_arr_32(bytes, 256)?,
-        metadata_blake3: read_arr_32(bytes, 288)?,
-        payload_blake3: read_arr_32(bytes, 320)?,
-        exec_text_blake3: read_arr_32(bytes, 352)?,
-        witness_blake3: read_arr_32(bytes, 384)?,
-        approval_blake3: read_arr_32(bytes, 416)?,
-        padding_zero: read_arr_32(bytes, 448)?,
-        header_blake3: read_arr_32(bytes, 480)?,
-    })
 }
 
 fn checked_slice<'a>(
@@ -1129,117 +1081,6 @@ fn verify_zero_gaps(buf: &[u8], regions: &mut [(usize, usize, &'static str)]) ->
         }
     }
     Ok(())
-}
-
-fn decode_nul_padded_str(slice: &[u8], field: &str) -> Result<String, EmbedError> {
-    let first_nul = slice.iter().position(|&b| b == 0).ok_or_else(|| {
-        EmbedError::new(
-            "E_EMBED_NPKG_BAD_SYMBOL",
-            format!("{field} missing NUL terminator"),
-        )
-    })?;
-    if first_nul == 0 {
-        return Err(EmbedError::new(
-            "E_EMBED_NPKG_BAD_SYMBOL",
-            format!("{field} is empty"),
-        ));
-    }
-    if slice[first_nul..].iter().any(|&b| b != 0) {
-        return Err(EmbedError::new(
-            "E_EMBED_NPKG_BAD_SYMBOL",
-            format!("{field} has non-zero bytes after NUL"),
-        ));
-    }
-    std::str::from_utf8(&slice[0..first_nul])
-        .map(ToOwned::to_owned)
-        .map_err(|e| {
-            EmbedError::new(
-                "E_EMBED_NPKG_BAD_SYMBOL",
-                format!("{field} invalid UTF-8: {e}"),
-            )
-        })
-}
-
-fn decode_flat_symtab(
-    bytes: &[u8],
-    count: u32,
-    exec_text_len: u64,
-    is_fat: bool,
-) -> Result<Vec<FlatSym>, EmbedError> {
-    let count_usize = usize::try_from(count).map_err(|_| {
-        EmbedError::new("E_EMBED_NPKG_BAD_SYMTAB", "symtab_count overflows usize")
-    })?;
-    let expected_len = count_usize
-        .checked_mul(NPKG_SYMTAB_ENTRY_SIZE)
-        .ok_or_else(|| EmbedError::new("E_EMBED_NPKG_BAD_SYMTAB", "symtab size overflow"))?;
-    if bytes.len() != expected_len {
-        return Err(EmbedError::new(
-            "E_EMBED_NPKG_BAD_SYMTAB",
-            "symtab length mismatch",
-        ));
-    }
-    let mut out = Vec::with_capacity(count_usize);
-    let mut seen_v1: BTreeSet<String> = BTreeSet::new();
-    let mut seen_fat: BTreeSet<(String, String)> = BTreeSet::new();
-
-    for idx in 0..count_usize {
-        let base = idx.saturating_mul(NPKG_SYMTAB_ENTRY_SIZE);
-        let entry = &bytes[base..base.saturating_add(NPKG_SYMTAB_ENTRY_SIZE)];
-        let name = decode_nul_padded_str(&entry[0..64], "sym.name")?;
-        let offset = u32::from_le_bytes([entry[64], entry[65], entry[66], entry[67]]);
-        let size = u32::from_le_bytes([entry[68], entry[69], entry[70], entry[71]]);
-        let stack_bound = u32::from_le_bytes([entry[72], entry[73], entry[74], entry[75]]);
-        let reserved = u32::from_le_bytes([entry[76], entry[77], entry[78], entry[79]]);
-        if reserved != 0 {
-            return Err(EmbedError::new(
-                "E_EMBED_NPKG_BAD_SYMBOL",
-                format!("symtab[{idx}] reserved field non-zero"),
-            ));
-        }
-        if size == 0 {
-            return Err(EmbedError::new(
-                "E_EMBED_NPKG_BAD_SYMBOL",
-                format!("symtab[{idx}] `{name}` has zero size"),
-            ));
-        }
-        let end = u64::from(offset)
-            .checked_add(u64::from(size))
-            .ok_or_else(|| EmbedError::new("E_EMBED_NPKG_SYMBOL_FORGED", "symbol span overflow"))?;
-        if end > exec_text_len {
-            return Err(EmbedError::new(
-                "E_EMBED_NPKG_SYMBOL_FORGED",
-                format!("symbol `{name}` span [{offset}..{end}) exceeds exec_text ({exec_text_len})"),
-            ));
-        }
-        let isa = decode_nul_padded_str(&entry[80..128], "sym.isa")?;
-        if is_fat {
-            if IsaProfile::parse_strict(&isa).is_none() {
-                return Err(EmbedError::new(
-                    "E_EMBED_NPKG_UNKNOWN_ISA",
-                    format!("fat symtab[{idx}] has unsupported ISA `{isa}`"),
-                ));
-            }
-            if !seen_fat.insert((name.clone(), isa.clone())) {
-                return Err(EmbedError::new(
-                    "E_EMBED_NPKG_DUPLICATE_SYMBOL",
-                    format!("duplicate fat symbol `{name}@{isa}`"),
-                ));
-            }
-        } else if !seen_v1.insert(name.clone()) {
-            return Err(EmbedError::new(
-                "E_EMBED_NPKG_DUPLICATE_SYMBOL",
-                format!("duplicate symbol `{name}`"),
-            ));
-        }
-        out.push(FlatSym {
-            name,
-            offset,
-            size,
-            stack_bound,
-            isa,
-        });
-    }
-    Ok(out)
 }
 
 fn is_valid_alignment_padding(arch: TargetArch, gap: &[u8]) -> bool {
@@ -2154,217 +1995,39 @@ pub fn load_verified_npkg(
     auth: &EmbedAuthPolicy,
     host_caps: HostIsaCaps,
 ) -> Result<VerifiedNpkgBinding, EmbedError> {
-    if npkg_bytes.len() < NPKG_HEADER_SIZE {
-        return Err(EmbedError::new(
-            "E_EMBED_NPKG_TOO_SHORT",
-            format!("input {} B < {NPKG_HEADER_SIZE} B header", npkg_bytes.len()),
-        ));
-    }
-    let file_len_u64 = u64::try_from(npkg_bytes.len()).map_err(|_| {
-        EmbedError::new("E_EMBED_NPKG_TOO_LARGE", "file size overflows u64")
-    })?;
-    if file_len_u64 > NPKG_MAX_FILE_BYTES {
-        return Err(EmbedError::new(
-            "E_EMBED_NPKG_TOO_LARGE",
-            format!("file {file_len_u64} B > max {NPKG_MAX_FILE_BYTES} B"),
-        ));
-    }
-
-    let header = decode_header(npkg_bytes)?;
-    let ParsedHeader {
-        magic,
-        version,
-        flags,
-        spec_id,
-        contract_id,
-        abi_id,
-        artifact_blake3,
-        symtab_off,
-        symtab_count,
-        symtab_entry_size,
-        metadata_off,
-        metadata_len,
-        payload_off,
-        payload_len,
-        exec_text_off,
-        exec_text_len,
-        witness_off,
-        witness_len,
-        approval_off,
-        approval_len,
-        total_file_len,
-        reserved_zero,
-        symtab_blake3,
-        metadata_blake3,
-        payload_blake3,
-        exec_text_blake3,
-        witness_blake3,
-        approval_blake3,
-        padding_zero,
-        header_blake3,
-    } = header;
-
-    if magic != NPKG_MAGIC {
-        return Err(EmbedError::new(
-            "E_EMBED_NPKG_BAD_MAGIC",
-            "invalid .npkg magic bytes",
-        ));
-    }
-    if version != NPKG_VERSION {
-        return Err(EmbedError::new(
-            "E_EMBED_NPKG_BAD_VERSION",
-            format!("unsupported .npkg version {version}"),
-        ));
-    }
-    if (flags & !NPKG_KNOWN_FLAGS_MASK) != 0 {
-        return Err(EmbedError::new(
-            "E_EMBED_NPKG_UNKNOWN_FLAGS",
-            format!("unknown .npkg flags 0x{flags:08x}"),
-        ));
-    }
-    if reserved_zero != 0 || padding_zero != [0u8; 32] {
-        return Err(EmbedError::new(
-            "E_EMBED_NPKG_NONZERO_RESERVED",
-            "header reserved/padding bytes must be zero",
-        ));
-    }
+    // Delegate 100% of binary header, section-bounds, zero-gap, BLAKE3, flat symtab, and
+    // NFAT fat-directory verification to the `#![no_std]` zero-POSIX `noble-verify-core` crate!
+    let core_view = verify_npkg_structural_bytes(npkg_bytes).map_err(map_core_npkg_error)?;
+    let flags = core_view.flags();
+    let spec_id = *core_view.spec_id();
+    let contract_id = *core_view.contract_id();
+    let abi_id = *core_view.abi_id();
+    let artifact_blake3 = *core_view.artifact_blake3();
+    let header_blake3 = *core_view.header_blake3();
+    let symtab_blake3 = *core_view.symtab_blake3();
+    let metadata_blake3 = *core_view.metadata_blake3();
+    let exec_text_blake3 = *core_view.exec_text_blake3();
+    let witness_blake3 = *core_view.witness_blake3();
+    let exec_text_off = core_view.exec_text_off();
+    let exec_text_len = core_view.exec_text_len();
     let has_elf_exec = (flags & NPKG_FLAG_ELF_EXEC) != 0;
-    let has_elf_dyn = (flags & NPKG_FLAG_ELF_DYN) != 0;
-    if has_elf_exec == has_elf_dyn {
-        return Err(EmbedError::new(
-            "E_EMBED_NPKG_FLAG_MISMATCH",
-            "exactly one of ELF_EXEC or ELF_DYN must be set",
-        ));
-    }
-    if total_file_len != file_len_u64 {
-        return Err(EmbedError::new(
-            "E_EMBED_NPKG_LENGTH_MISMATCH",
-            format!("header total_file_len {total_file_len} != actual {file_len_u64}"),
-        ));
-    }
-    if *blake3::hash(&npkg_bytes[0..NPKG_HEADER_HASH_COVERED]).as_bytes() != header_blake3 {
-        return Err(EmbedError::new(
-            "E_EMBED_NPKG_HEADER_HASH_MISMATCH",
-            "header BLAKE3 mismatch",
-        ));
-    }
-    if usize::try_from(symtab_entry_size).ok() != Some(NPKG_SYMTAB_ENTRY_SIZE)
-        || symtab_count > NPKG_MAX_SYMBOLS
-    {
-        return Err(EmbedError::new(
-            "E_EMBED_NPKG_BAD_SYMTAB",
-            "invalid symtab entry size or symbol count",
-        ));
-    }
-    if metadata_len == 0 || metadata_len > NPKG_MAX_METADATA_BYTES {
-        return Err(EmbedError::new(
-            "E_EMBED_NPKG_SECTION_OOB",
-            "invalid metadata length",
-        ));
-    }
-    if payload_len == 0 || payload_off % NPKG_PAGE_SIZE != 0 {
-        return Err(EmbedError::new(
-            "E_EMBED_NPKG_UNALIGNED",
-            "payload empty or not 4096-byte aligned",
-        ));
-    }
-    if ((flags & NPKG_FLAG_HAS_EXEC_TEXT) != 0) != (exec_text_len > 0)
-        || ((flags & NPKG_FLAG_HAS_WITNESS) != 0) != (witness_len > 0)
-        || ((flags & NPKG_FLAG_HAS_APPROVAL) != 0) != (approval_len > 0)
-    {
-        return Err(EmbedError::new(
-            "E_EMBED_NPKG_FLAG_MISMATCH",
-            "header section flags disagree with section lengths",
-        ));
-    }
-    if exec_text_len == 0 || exec_text_off % NPKG_PAGE_SIZE != 0 {
-        return Err(EmbedError::new(
-            "E_EMBED_NPKG_UNALIGNED",
-            "exec_text empty or not 4096-byte aligned",
-        ));
-    }
+    let is_fat = core_view.is_fat_multi_isa();
 
-    let symtab_len = u64::from(symtab_count)
-        .checked_mul(u64::from(symtab_entry_size))
-        .ok_or_else(|| EmbedError::new("E_EMBED_NPKG_BAD_SYMTAB", "symtab_len overflow"))?;
-
-    let symtab_slice = checked_slice(npkg_bytes, symtab_off, symtab_len, "symtab")?;
-    let metadata_slice = checked_slice(npkg_bytes, metadata_off, metadata_len, "metadata")?;
-    let exec_text_slice = checked_slice(npkg_bytes, exec_text_off, exec_text_len, "exec_text")?;
-    let payload_slice = checked_slice(npkg_bytes, payload_off, payload_len, "payload")?;
-    let witness_slice = checked_slice(npkg_bytes, witness_off, witness_len, "witness")?;
-    let approval_slice = checked_slice(npkg_bytes, approval_off, approval_len, "approval")?;
-
-    let mut regions: Vec<(usize, usize, &'static str)> = Vec::with_capacity(7);
-    regions.push((0, NPKG_HEADER_SIZE, "header"));
-    for (off, len, name) in [
-        (symtab_off, symtab_len, "symtab"),
-        (metadata_off, metadata_len, "metadata"),
-        (exec_text_off, exec_text_len, "exec_text"),
-        (payload_off, payload_len, "payload"),
-        (witness_off, witness_len, "witness"),
-        (approval_off, approval_len, "approval"),
-    ] {
-        if len > 0 {
-            let start = usize::try_from(off).map_err(|_| {
-                EmbedError::new("E_EMBED_NPKG_SECTION_OOB", format!("{name} offset overflow"))
-            })?;
-            let sz = usize::try_from(len).map_err(|_| {
-                EmbedError::new("E_EMBED_NPKG_SECTION_OOB", format!("{name} len overflow"))
-            })?;
-            let end = start.checked_add(sz).ok_or_else(|| {
-                EmbedError::new("E_EMBED_NPKG_SECTION_OOB", format!("{name} end overflow"))
-            })?;
-            regions.push((start, end, name));
-        }
-    }
-    verify_zero_gaps(npkg_bytes, &mut regions)?;
-
-    if *blake3::hash(symtab_slice).as_bytes() != symtab_blake3 {
-        return Err(EmbedError::new(
-            "E_EMBED_NPKG_SECTION_HASH_MISMATCH",
-            "symtab BLAKE3 mismatch",
-        ));
-    }
-    if *blake3::hash(metadata_slice).as_bytes() != metadata_blake3 {
-        return Err(EmbedError::new(
-            "E_EMBED_NPKG_SECTION_HASH_MISMATCH",
-            "metadata BLAKE3 mismatch",
-        ));
-    }
-    if *blake3::hash(exec_text_slice).as_bytes() != exec_text_blake3 {
-        return Err(EmbedError::new(
-            "E_EMBED_NPKG_SECTION_HASH_MISMATCH",
-            "exec_text BLAKE3 mismatch",
-        ));
-    }
-    if *blake3::hash(payload_slice).as_bytes() != payload_blake3 {
-        return Err(EmbedError::new(
-            "E_EMBED_NPKG_SECTION_HASH_MISMATCH",
-            "payload BLAKE3 mismatch",
-        ));
-    }
-    if artifact_blake3 != payload_blake3 {
-        return Err(EmbedError::new(
-            "E_EMBED_NPKG_ARTIFACT_HASH_MISMATCH",
-            "header artifact_blake3 != payload_blake3",
-        ));
-    }
-    if *blake3::hash(witness_slice).as_bytes() != witness_blake3 {
-        return Err(EmbedError::new(
-            "E_EMBED_NPKG_SECTION_HASH_MISMATCH",
-            "witness BLAKE3 mismatch",
-        ));
-    }
-    if *blake3::hash(approval_slice).as_bytes() != approval_blake3 {
-        return Err(EmbedError::new(
-            "E_EMBED_NPKG_SECTION_HASH_MISMATCH",
-            "approval BLAKE3 mismatch",
-        ));
-    }
-
-    let is_fat = (flags & NPKG_FLAG_FAT_MULTI_ISA) != 0;
-    let flat_syms = decode_flat_symtab(symtab_slice, symtab_count, exec_text_len, is_fat)?;
+    let metadata_slice = core_view.metadata_slice();
+    let exec_text_slice = core_view.exec_text_slice();
+    let payload_slice = core_view.payload_slice();
+    let approval_slice = core_view.approval_slice();
+    let flat_syms: Vec<FlatSym> = core_view
+        .symbols()
+        .iter()
+        .map(|s| FlatSym {
+            name: s.name().to_string(),
+            offset: s.exec_offset(),
+            size: s.size_bytes(),
+            stack_bound: s.stack_bound_bytes(),
+            isa: s.isa().to_string(),
+        })
+        .collect();
 
     // Strict duplicate-key-rejecting metadata JSON parse!
     let metadata_str = std::str::from_utf8(metadata_slice).map_err(|e| {
@@ -2417,36 +2080,15 @@ pub fn load_verified_npkg(
     }
 
     let reconstructed_header = ParsedHeader {
-        magic,
-        version,
         flags,
         spec_id,
         contract_id,
         abi_id,
         artifact_blake3,
-        symtab_off,
-        symtab_count,
-        symtab_entry_size,
-        metadata_off,
-        metadata_len,
-        payload_off,
-        payload_len,
-        exec_text_off,
-        exec_text_len,
-        witness_off,
-        witness_len,
-        approval_off,
-        approval_len,
-        total_file_len,
-        reserved_zero,
         symtab_blake3,
         metadata_blake3,
-        payload_blake3,
         exec_text_blake3,
         witness_blake3,
-        approval_blake3,
-        padding_zero,
-        header_blake3,
     };
 
     let available_slices = if is_fat {

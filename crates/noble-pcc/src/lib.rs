@@ -73,6 +73,7 @@ mod tcb_boundary_tests {
             "noble-pcc-elf-core",
             "noble-pcc-core",
             "noble-ssa-ast",
+            "noble-verify-core",
             "blake3",
             "serde",
             "serde_json",

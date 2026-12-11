@@ -1,9 +1,8 @@
 #![forbid(unsafe_code)]
 //! Minimal zero-codegen metadata resolver for the 7 canonical built-in proved leaf kernels.
-//!
-//! Carries ONLY content-addressed hash selectors, arity, and static stack bounds needed by the
-//! deterministic `.nssa` parser — ZERO machine bytes, ZERO Lean names, ZERO codegen.
+//! Carries ONLY content-addressed hash selectors, arity, and static stack bounds (ZERO codegen).
 
+use alloc::{format, string::ToString, vec::Vec};
 use crate::ast::{
     AstError, Blake3Hex, BuiltinCalleeKind, CalleeLookup, ResolvedBuiltinCallee, ResolvedSwTarget,
 };

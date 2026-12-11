@@ -4,6 +4,7 @@ members = [
     "crates/noble-ssa",
     "crates/noble-pcc-elf-core",
     "crates/noble-pcc-core",
+    "crates/noble-verify-core",
     "crates/noble-pcc",
     "crates/noble-witness-check",
     "crates/noble-pcc-legacy",
@@ -31,7 +32,7 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 
 [workspace.metadata.octet]
-default_scope = ["-p", "noble-pcc-elf-core", "-p", "noble-pcc-core", "-p", "noble-ssa-ast", "-p", "noble-pcc", "-p", "noble-witness-check"]
+default_scope = ["-p", "noble-pcc-elf-core", "-p", "noble-pcc-core", "-p", "noble-ssa-ast", "-p", "noble-verify-core", "-p", "noble-pcc", "-p", "noble-witness-check"]
 cargo_check_args = ["--lib"]
 
 [profile.dev]

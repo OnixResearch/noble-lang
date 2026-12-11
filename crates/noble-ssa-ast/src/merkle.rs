@@ -4,7 +4,7 @@
 //!
 //! Exhaustive struct destructuring (ZERO `..` wildcards) across all digest and encoding functions.
 
-use std::collections::BTreeMap;
+use alloc::{borrow::ToOwned, collections::BTreeMap, format, string::{String, ToString}, vec::Vec};
 
 use crate::ast::{
     AstError, Blake3Hex, ResolvedBuiltinCallee, ResolvedSwCallee, ResolvedSwImport,

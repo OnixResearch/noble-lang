@@ -6,8 +6,8 @@
 //! (`MAX_SW_NESTING_DEPTH = 64`), `break_if` loop containment (`E_SW_BREAK_OUTSIDE_LOOP`),
 //! writable-extent escape guard (`E_SW_WRITABLE_EXTENT_ESCAPE`), and balanced `O(log N)` `Pair` trees.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
+use alloc::{boxed::Box, collections::{BTreeMap, BTreeSet}, format, string::{String, ToString}, vec::Vec};
+use core::fmt;
 
 use crate::ast::{
     AstError, Blake3Hex, ByteOrder, CalleeLookup, CheckedDefInit, EmptyCalleeResolver, LoadWidth,

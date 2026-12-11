@@ -2,8 +2,8 @@
 //! Minimal canonical `StoreWorld` AST types, validated `Blake3Hex` digest newtype, and
 //! private-witness definite-assignment-checked `StoreWorldSsaProgram`.
 
-use std::fmt;
-
+use alloc::{boxed::Box, format, string::{String, ToString}, vec::Vec};
+use core::fmt;
 use crate::merkle::{decode_hex_bytes, encode_hex_bytes};
 
 pub const MAX_STORE_WORLD_SSA_BYTES: usize = 1024 * 1024;
@@ -32,7 +32,7 @@ impl fmt::Display for AstError {
     }
 }
 
-impl std::error::Error for AstError {}
+impl core::error::Error for AstError {}
 
 /// Strictly validated 64-character lowercase hexadecimal BLAKE3 digest (`[0-9a-f]{64}`).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
