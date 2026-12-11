@@ -1,0 +1,49 @@
+= Wave 24: Zero-POSIX Core, Freestanding C99 `.npkg`, `#![no_std]` Verification Core & Hexagonal Firewall Ports
+:scope: noble
+:milestone: wave24-zero-posix-core
+:status: verified
+
+== 1. Executive Summary
+
+Wave 24 eliminated POSIX lock-in across Noble's verification core, C99 `.npkg` consumer loader, and MCP agent firewall — and locked zero-POSIX non-regression into compile-time CI gates (`scripts/check-zero-posix.sh` + Gate 11 of `scripts/check-tcb-hygiene.sh`) targeting environments where POSIX literally does not exist (`x86_64-unknown-none`, `aarch64-unknown-none`, and `wasm32-unknown-unknown`):
+
+1. **Freestanding C99 `.npkg` Core & Bare-Metal Arena Port (`36b8169e`):** Split `tools/noble-pack/include/noble_npkg.h` into:
+   - `tools/noble-pack/include/noble_npkg_core.h`: strict freestanding C99 (`<stddef.h>`, `<stdint.h>`, `<stdbool.h>` ONLY — zero `<unistd.h>`, `<fcntl.h>`, `<sys/mman.h>`, `<sys/stat.h>`, `<sys/auxv.h>`, `<stdlib.h>`, `<string.h>`, `<errno.h>`), providing pure BLAKE3-256, zero-allocation `.npkg` v1/v2 parsing & 6-section integrity verification, explicit-caps ISA slice selection, symbol offset lookup, and the 4-field `noble_npkg_host_port_t` vtable.
+   - `tools/noble-pack/include/noble_npkg_port_baremetal.h`: strict freestanding C99 caller-supplied W^X arena port for bare-metal / OnixOS hosts (`mark_rx`/`mark_rw` hooks, zero heap allocation).
+   - `tools/noble-pack/include/noble_npkg.h`: refactored to a thin optional POSIX adapter (`open`/`pread`/`mmap`/`mprotect`/`cpuid`/`auxv`) over `noble_npkg_core.h` with 100% backwards compatibility.
+   - Verified with unwrapped Clang 21.1.8 `-ffreestanding -nostdlib -std=c99 -Wall -Wextra -Werror` across **`x86_64-unknown-none`**, **`aarch64-unknown-none`**, AND **`wasm32-unknown-unknown`** (`0` warnings), plus zero-`mmap` hosted verification against real `libnoble_crypto.npkg` (14 symbols) and `libnoble_crypto_fat.npkg` (4 ISA slices, 6 tamper controls, 3 arena negative controls), and clean-room bundle `5/5 PASS` shipping all 3 headers.
+2. **`#![no_std]` + `alloc` Cutover for `noble-ssa-ast` & New `crates/noble-verify-core/` (`ca143528`):**
+   - Converted `crates/noble-ssa-ast/` to `#![no_std]` (`extern crate alloc;`, `blake3` `default-features = false, features = ["pure"]`) with 100% API and 46/46 kernel golden-hash parity.
+   - Extracted `crates/noble-verify-core/` (`#![no_std]`, `#![forbid(unsafe_code)]`, `0 #[allow]`, deps ONLY `blake3` pure + `noble-pcc-elf-core`) containing pure FIPS 202 (Keccak-f[1600], SHA3-384/512, SHAKE256), NIST SP 800-208 1-level LMS (`H5`/`H10`) & 2-level HSS (`L=2`) verification (`src/pqc_lms.rs`), and pure `&[u8]` `.npkg` v1/v2 binary container verification (`src/npkg_core.rs`).
+   - Wired `noble-pcc` and `noble-embed` to `noble-verify-core`, shrinking `crates/noble-pcc/src/` downward ratchet ceiling from `17,654` to **`16,733` prod LOC** (`-921` LOC; `-85.08%` from Wave 1).
+   - All 4 `#![no_std]` core crates (`noble-pcc-elf-core`, `noble-pcc-core`, `noble-ssa-ast`, `noble-verify-core`) compile cleanly offline via `cargo check --offline -Z build-std=core,alloc` on BOTH **`x86_64-unknown-none`** AND **`aarch64-unknown-none`** (`0` warnings, ZERO `libc`/`nix`/`rustix`/`errno`/`signal-hook`/`uds` in `cargo tree`).
+3. **Hexagonal Zero-POSIX Ports for `tools/noble-agent-firewall/` (`dc8ff56c`):**
+   - Introduced explicit `posix-host` default feature and `src/ports.rs` (`AuditSinkPort`/`InMemoryAuditSink`, `RpcFrameTransportPort`/`SliceFrameTransport`, `PolicyBundleSourcePort`/`InMemoryPolicySource`, `run_proxy_over_ports`).
+   - Isolated all `std::os::unix`, `AF_UNIX`, `O_NOFOLLOW`, `TcpListener`, and `std::fs` I/O strictly behind `#[cfg(feature = "posix-host")]` (`src/io.rs`, `src/transport.rs`, `src/main.rs`).
+   - Verified `--no-default-features --lib` (`0` warnings, `0` POSIX tokens across all 8 non-`posix-host` modules), `6/6` zero-POSIX port tests (`tests/zero_posix_ports.rs`), and `28/28` full suite tests.
+4. **Compile-Time Non-Regression Enforcement (`scripts/check-zero-posix.sh` & Gate 11 of `scripts/check-tcb-hygiene.sh`):**
+   - Permanently enforces bare-metal Rust `#![no_std]` compilation (`x86_64-unknown-none` + `aarch64-unknown-none`), 3-target freestanding C99 compilation (`x86_64-unknown-none`, `aarch64-unknown-none`, `wasm32-unknown-unknown`), zero-POSIX `cargo tree` dependency ban, static source/header ban, and `noble-agent-firewall --no-default-features` port tests.
+
+== 2. Post-Merge Integrated Verification Receipts
+
+- `./scripts/check-zero-posix.sh`: **`5/5 PASS`** (`ALL_ZERO_POSIX_COMPILE_GATES_PASSED`):
+  - `x86_64-unknown-none` (`noble-pcc-elf-core`, `noble-pcc-core`, `noble-ssa-ast`, `noble-verify-core`): PASS (`0` warnings)
+  - `aarch64-unknown-none` (`noble-pcc-elf-core`, `noble-pcc-core`, `noble-ssa-ast`, `noble-verify-core`): PASS (`0` warnings)
+  - `cargo tree` dependency ban: PASS (`0` occurrences of `libc`, `nix`, `rustix`, `errno`, `signal-hook`, `uds`)
+  - Unwrapped Clang 21.1.8 `-ffreestanding -nostdlib -std=c99 -Wall -Wextra -Werror`: PASS on `x86_64-unknown-none`, `aarch64-unknown-none`, `wasm32-unknown-unknown`
+  - `tools/noble-agent-firewall` `--no-default-features`: `6/6` PASS (`0` warnings)
+- `./scripts/check-tcb-hygiene.sh`: **`11/11 PASS`** (`ALL_TCB_HYGIENE_GATES_PASSED`, `noble-pcc` `prod_loc=16733 <= ceiling=16733`, Gate 11 Zero-POSIX clean, `0` stray `.olean`s).
+- `bun scripts/check-tcb-rule-ledger.mjs`: **PASS** (`30/30` rules, `74` symbols, `102` tests, `34` bedrock files, `tcb_lock_verified: true`).
+- `bun scripts/tcb-footprint-report.mjs`:
+  - **Zero-POSIX `#![no_std]` Userland Core:** **`8,841` prod LOC** (`noble-pcc-elf-core` `2,703` + `noble-ssa-ast` `3,098` + `noble-verify-core` `3,040`).
+  - **Total LIVE Userland Option B / `.npkg` Rust TCB:** **`32,377` prod LOC** (`noble-pcc-elf-core` `2,703` + `noble-ssa-ast` `3,098` + `noble-verify-core` `3,040` + `noble-witness-check` `6,803` + `noble-pcc` `16,733`); with `NobleBaseDefs.lean` (`639` LOC) = **`33,016` LOC (`-76.87%`)**.
+- `cargo-octet check` (all 6 TCB crates) + `cargo-octet check -p noble-embed`: **`Status: clean` (`0` Findings, `0` Warnings, `0` Errors)**; `(cd tools/noble-agent-firewall && cargo-octet check)`: **`0` Errors**.
+- `cargo check --offline --workspace` (`0` warnings across all 11 crates) & full crate + standalone tool suites: `noble-verify-core` (`3/3`), `noble-ssa-ast` (`6/6`), `noble-pcc-elf-core` (`4/4`), `noble-pcc-core` (`20/20`), `noble-pcc --lib` (`118/118`), `noble-witness-check` (`17/17`), `noble-embed` (`7/7`), `noble-pack` (`5/5`), `noble-execd` (`7/7`), `noble-human-signer` (`8/8`), `noble-agent-firewall` (`28/28`) — **ALL PASS**.
+- `./tools/noble-release/test-cleanroom.sh`: **`5/5 PASS`** (`999 ms`, `bwrap+ro-bundle+env-i`, `tarball_bytes=1489902`, `tarball_blake3=0f0e003c13e28cd9ee1778bdc1958e57a883a62bc2f80a999d8364858f22466c`, shipping `noble_npkg_core.h` + `noble_npkg_port_baremetal.h` + `noble_npkg.h`).
+
+== 3. Honest Remaining Host-Adapter Boundaries
+
+- **Linux Proving Sandbox (`crates/noble-pcc/src/release/option_b_sandbox.rs`):** Live local Option B Lean elaboration/replay still relies on Linux `bwrap` + `prlimit` + cBPF `seccomp` to confine untrusted Lean elaborator runs; consumers verifying `.npkg` containers and LMS/BLAKE3 receipts never invoke this sandbox.
+- **Host Daemons (`tools/noble-execd/`, `tools/noble-agent-firewall` `posix-host` bin):** Optional Linux host adapters remain explicitly isolated in leaf binaries (`binfmt_misc`, `AF_UNIX`, `O_NOFOLLOW`) outside the `#![no_std]` / zero-POSIX core crates and headers.
+
+Upstream Friction: none

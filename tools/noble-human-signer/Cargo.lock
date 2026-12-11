@@ -97,6 +97,7 @@ dependencies = [
  "noble-pcc-core",
  "noble-pcc-elf-core",
  "noble-ssa-ast",
+ "noble-verify-core",
  "serde",
  "serde_json",
 ]
@@ -117,6 +118,14 @@ name = "noble-ssa-ast"
 version = "0.1.0"
 dependencies = [
  "blake3",
+]
+
+[[package]]
+name = "noble-verify-core"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "noble-pcc-elf-core",
 ]
 
 [[package]]

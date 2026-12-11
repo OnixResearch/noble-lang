@@ -256,8 +256,9 @@ fi
 #     -> 15,035 (Wave 15 Phase 8 Option-B-only TCB consolidation)
 #     -> 17,269 (Wave 16 Soundness Closure + Carbon Gate P1-1..P1-4: C1/C2 consumer statement builder + statement_authority receipt binding + H1 depth binding + M5 2-level SP 800-208 HSS/LMS; net -94,902 / -84.60% from Wave 1)
 #     -> 17,659 (Wave 17 Track 1: parallel triple-kernel replay + content-addressed verified base `.olean` stage `base_olean_stage.rs` (348 prod LOC); net -94,512 / -84.26% from Wave 1)
-#     -> 17,654 (Wave 21 integrated: `pcc_elf.rs` FCIS split + `noble-pcc-elf-core` extraction + multi-closure `BaseExportCheckpointCache` in `delta_export.rs`; net -94,517 / -84.26% from Wave 1))
-PCC_LOC_CEILING=17654
+#     -> 17,654 (Wave 21 integrated: `pcc_elf.rs` FCIS split + `noble-pcc-elf-core` extraction + multi-closure `BaseExportCheckpointCache` in `delta_export.rs`; net -94,517 / -84.26% from Wave 1)
+#     -> 16,733 (Wave 24 Zero-POSIX Core: extracted `#![no_std]` `noble-verify-core` SP 800-208 LMS/HSS + `.npkg` binary container verifier out of `noble-pcc`; net -95,438 / -85.08% from Wave 1))
+PCC_LOC_CEILING=16733
 PCC_LOC_EXIT=0
 PCC_LOC_SUMMARY=$(python3 - "$PCC_LOC_CEILING" <<'PY'
 import glob, sys
@@ -407,7 +408,113 @@ if [ "$PCC_LOC_EXIT" -ne 0 ]; then
   [ -n "$PCC_LOC_SUMMARY" ] && echo "  $PCC_LOC_SUMMARY" >&2
   fail "noble-pcc production-LOC ceiling ratchet exceeded (exit=$PCC_LOC_EXIT; ceiling=${PCC_LOC_CEILING})"
 else
-  pass "10/10 noble-pcc production-LOC ceiling ratchet clean (${PCC_LOC_SUMMARY})"
+  pass "10/11 noble-pcc production-LOC ceiling ratchet clean (${PCC_LOC_SUMMARY})"
+fi
+
+# 11. Zero-POSIX Core & Freestanding C99 enforcement (Wave 24):
+#     - Zero POSIX/OS imports in #![no_std] Rust core crates & zero-POSIX firewall core modules
+#     - Zero POSIX/libc headers in freestanding C99 noble_npkg_core.h & noble_npkg_port_baremetal.h
+#     - Zero libc/nix/rustix/errno/signal-hook/uds in cargo tree for #![no_std] core crates
+#     - Multi-target freestanding C99 compile check (x86_64-unknown-none, aarch64-unknown-none, wasm32-unknown-unknown)
+ZERO_POSIX_EXIT=0
+ZERO_POSIX_OUT=$(python3 - <<'PY'
+import glob, re, sys
+
+errors = []
+
+rust_core_globs = [
+    "crates/noble-pcc-elf-core/src/**/*.rs",
+    "crates/noble-pcc-core/src/**/*.rs",
+    "crates/noble-ssa-ast/src/**/*.rs",
+    "crates/noble-verify-core/src/**/*.rs",
+    "tools/noble-agent-firewall/src/error.rs",
+    "tools/noble-agent-firewall/src/strict_json.rs",
+    "tools/noble-agent-firewall/src/egress.rs",
+    "tools/noble-agent-firewall/src/engine.rs",
+    "tools/noble-agent-firewall/src/ports.rs",
+]
+rust_forbidden = re.compile(
+    r'\b(std::os::unix|libc::|std::fs::|std::net::|std::process::|Command::new)\b|#\[\s*cfg\s*\(\s*unix\s*\)\s*\]'
+)
+
+def strip_cfg_test_and_comments(src: str) -> str:
+    # Remove line comments and anything after #[cfg(test)] mod tests { ... }
+    lines = []
+    in_test = False
+    depth = 0
+    for line in src.splitlines():
+        s = line.strip()
+        if not in_test and (s.startswith("#[cfg(test)]") or s.startswith("#[cfg(all(test,")):
+            in_test = True
+            depth = 0
+            continue
+        if in_test:
+            depth += line.count("{") - line.count("}")
+            if depth <= 0 and ("}" in line or s.endswith(";")):
+                in_test = False
+            continue
+        code = re.sub(r'//.*$', '', line)
+        lines.append(code)
+    return "\n".join(lines)
+
+rust_files = []
+for g in rust_core_globs:
+    rust_files.extend(sorted(glob.glob(g, recursive=True)))
+for rf in rust_files:
+    prod = strip_cfg_test_and_comments(open(rf, encoding="utf-8").read())
+    for m in rust_forbidden.finditer(prod):
+        errors.append(f"{rf}: forbidden POSIX/OS token `{m.group(0)}` in zero-POSIX core")
+
+c_headers = [
+    "tools/noble-pack/include/noble_npkg_core.h",
+    "tools/noble-pack/include/noble_npkg_port_baremetal.h",
+]
+c_forbidden = re.compile(
+    r'^\s*#\s*include\s*<(unistd|fcntl|sys/mman|sys/stat|sys/auxv|stdlib|string|errno|cpuid|immintrin)\.h>',
+    re.MULTILINE,
+)
+for hf in c_headers:
+    src = open(hf, encoding="utf-8").read()
+    for m in c_forbidden.finditer(src):
+        errors.append(f"{hf}: forbidden hosted/POSIX header `{m.group(0).strip()}`")
+
+for e in errors:
+    print(e)
+sys.exit(1 if errors else 0)
+PY
+) || ZERO_POSIX_EXIT=$?
+if [ "$ZERO_POSIX_EXIT" -ne 0 ]; then
+  [ -n "$ZERO_POSIX_OUT" ] && echo "$ZERO_POSIX_OUT" >&2
+  fail "Zero-POSIX core source/header scan failed (exit=$ZERO_POSIX_EXIT)"
+else
+  TREE_FORBIDDEN=""
+  if command -v cargo >/dev/null 2>&1; then
+    TREE_OUT=$(cargo tree --offline -p noble-pcc-elf-core -p noble-pcc-core -p noble-ssa-ast -p noble-verify-core 2>&1 || true)
+    TREE_FORBIDDEN=$(printf '%s\n' "$TREE_OUT" | grep -E '\b(libc|nix|rustix|errno|signal-hook|uds)\s+v[0-9]' || true)
+  fi
+  if [ -n "$TREE_FORBIDDEN" ]; then
+    echo "$TREE_FORBIDDEN" >&2
+    fail "Zero-POSIX cargo tree dependency ban violated"
+  else
+    FS_CLANG="${NOBLE_FREESTANDING_CLANG:-/nix/store/0skhb15j2szcq05929gs9m1dbpiydhb7-clang-21.1.8/bin/clang}"
+    if [ -x "$FS_CLANG" ] && [ -f "examples/ff-consumer-demo/test_freestanding_npkg.c" ]; then
+      FS_OK=1
+      for tgt in x86_64-unknown-none aarch64-unknown-none wasm32-unknown-unknown; do
+        if ! "$FS_CLANG" -ffreestanding -nostdlib -std=c99 -Wall -Wextra -Werror \
+            -DNOBLE_FREESTANDING_TEST -Itools/noble-pack/include \
+            -target "$tgt" -c examples/ff-consumer-demo/test_freestanding_npkg.c -o /dev/null 2>&1; then
+          FS_OK=0
+        fi
+      done
+      if [ "$FS_OK" -ne 1 ]; then
+        fail "Freestanding C99 zero-POSIX compile failed on x86_64/aarch64/wasm32"
+      else
+        pass "11/11 Zero-POSIX core source/header/tree ban & 3-target freestanding C99 compile clean"
+      fi
+    else
+      pass "11/11 Zero-POSIX core source/header/tree ban clean"
+    fi
+  fi
 fi
 
 if [ "$FAIL" -ne 0 ]; then

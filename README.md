@@ -7,7 +7,7 @@ No compiler trust, no dynamic linker, no `dlopen`, and no classical Ed25519/RSA/
 - **Single-file `.npkg` container:** zero `DT_NEEDED`, zero `PT_INTERP`, zero relocations, zero `RUNPATH` stat storms, zero `dlopen` — direct `mmap(PROT_READ|PROT_EXEC)` via [`noble_npkg.h`](examples/ff-consumer-demo/), fat multi-ISA dispatch (`noble-pack` + `noble-embed`), SQLite metadata introspection (`noble-pack sql`), and zero-kernel-patch `binfmt_misc` execution (`tools/noble-execd/`, **`62.9 µs`** warm RPC).
 - **Formally verified `#![no_std]` ELF64 loader-view parser ([`crates/noble-pcc-elf-core/`](crates/noble-pcc-elf-core/)):** **`2,703` prod LOC**, `#![forbid(unsafe_code)]`, `0` external Cargo dependencies, **100.0% Zero-Z3 Lean 4 Vermilion (`650/650` obligations across `extent_math`, `interval_math`, `elf64_loader`)** + pinned Verus verified — catching `PT_DYNAMIC` split-view and `PT_LOAD` physical aliasing bugs at admission time.
 - **Pure Lean 4.35 triple-kernel native-byte proofs (`0 sorry`, `0 bv_decide`):** axioms strictly `⊆ ["propext", "Classical.choice", "Quot.sound"]`, with a reflective `ExecCert` proof engine (**`22.51×` proof-size collapse**, `214` LOC vs `4,817` LOC; **`0.886s`** live sandboxed triple-kernel Option B replay), multi-ISA `x86_64` + `aarch64` **`T1_NATIVE_BYTES`** fat `.npkg` proofs (`Aarch64Blake3ByteProof.lean` `448 B` ARMv8-A NEON BLAKE3 + `NobleReflectiveParseByteProof.lean` `291`-LOC HTTP/1.1 & DNS smuggling/loop gates), outperforming `clang 21.1.8 -O3 -march=native` on AMD Zen 5 (**`noble_blake3_compress` `1.47×` faster**, **`noble_utf8_validate_fast` `32.49×` faster** at `28.88 ns` / `141.8 GB/s`), and rejecting any 1-bit tamper before `PROT_EXEC`.
-- **Minimal, zero-warning userland TCB (`bun scripts/tcb-footprint-report.mjs`):** **`30,259` prod LOC** across 4 Rust crates + `639` LOC `NobleBaseDefs.lean` (**`30,898` LOC**, `-78.03%`, `cargo-octet check`: **`0` Findings, `0` Warnings, `0` Errors** across all 5 TCB crates); optional PVH/OS extension `noble-pcc-core` (Verus **`455/455`**, all 8 default Vermilion core modules **100.0% Zero-Z3 `2,118/2,118`**) disclosed separately.
+- **Minimal, zero-warning, zero-POSIX-core userland TCB (`bun scripts/tcb-footprint-report.mjs`):** **`8,841` prod LOC** of `#![no_std]` zero-POSIX core (`noble-pcc-elf-core` + `noble-ssa-ast` + `noble-verify-core`, compiled offline on `x86_64-unknown-none` & `aarch64-unknown-none`, plus strict freestanding C99 [`noble_npkg_core.h`](tools/noble-pack/include/noble_npkg_core.h) verified on `x86_64`/`aarch64`/`wasm32` via `./scripts/check-zero-posix.sh`); full LIVE Userland Option B Rust TCB = **`32,377` prod LOC** (`noble-pcc` `16,733 <= 16,733`, `cargo-octet check`: **`0` Findings, `0` Warnings, `0` Errors** across all 6 TCB crates) + `639` LOC `NobleBaseDefs.lean` (**`33,016` LOC**, `-76.87%`); optional PVH/OS extension `noble-pcc-core` (Verus **`455/455`**, all 8 default Vermilion core modules **100.0% Zero-Z3 `2,118/2,118`**) disclosed separately.
 
 **[60s / 5m Quickstart](docs/QUICKSTART.md)** · **[1-Page Honest Scope Card](docs/SCOPE_CARD.md)** · **[Key Ceremony & Keyless Pins](docs/KEY_CEREMONY.md)** · **[Zero-Dep C99 Demo](examples/ff-consumer-demo/)** · **[Portable `.npkg` Daemon](tools/noble-execd/README.md)**
 
@@ -67,17 +67,19 @@ Renaming variables, reformatting source, or moving files invalidates zero proofs
 
 ---
 
-## 2. 10-Crate Rust Workspace (`#![forbid(unsafe_code)]`)
+## 2. 11-Crate Rust Workspace (`#![forbid(unsafe_code)]`, Zero-POSIX `#![no_std]` Core)
 
 ```text
 noble-lang/
-├── Cargo.toml                       # 10-crate workspace; workspace.lints.rust.unsafe_code = "forbid"
+├── Cargo.toml                       # 11-crate workspace; workspace.lints.rust.unsafe_code = "forbid"
 ├── crates/
-│   ├── noble-pcc-elf-core/          # TRUSTED (Verus + 100% Zero-Z3 Vermilion #![no_std], 0 deps, 2,703 prod LOC):
+│   ├── noble-pcc-elf-core/          # TRUSTED ZERO-POSIX (Verus + 100% Zero-Z3 Vermilion #![no_std], 0 deps, 2,703 prod LOC):
 │   │                                #   ELF64 loader-view parser, interval/extent math (650/650 Zero-Z3 obligations)
-│   ├── noble-ssa-ast/               # TRUSTED (3,099 prod LOC, single dep: blake3):
+│   ├── noble-ssa-ast/               # TRUSTED ZERO-POSIX (#![no_std]+alloc, 3,098 prod LOC, single dep: blake3 pure):
 │   │                                #   Minimal zero-codegen .nssa AST/parser, alpha-normalized BLAKE3 Merkle, os_roles
-│   ├── noble-pcc/                   # TRUSTED (Option-B-only TCB: 17,654 prod LOC <= ceiling 17,654;
+│   ├── noble-verify-core/           # TRUSTED ZERO-POSIX (#![no_std]+alloc, 3,040 prod LOC, blake3 pure + elf-core):
+│   │                                #   Pure FIPS 202 / SP 800-208 LMS-HSS + .npkg v1/v2 binary container verifier
+│   ├── noble-pcc/                   # TRUSTED (Option-B-only TCB: 16,733 prod LOC <= ceiling 16,733;
 │   │                                #   ZERO dep on noble-ssa/noble-lower/noble-research/noble-pcc-legacy/noble-embed):
 │   │                                #   LoaderImage, ReleaseChecker::certify, certify_option_b / _from_ssa,
 │   │                                #   bwrap+prlimit+cBPF seccomp sandbox, BaseExportCheckpointCache,
@@ -122,13 +124,15 @@ Reproducible via **`bun scripts/tcb-footprint-report.mjs`** (machine-counted Rus
 | TCB Layer | Scope | Prod LOC | Total LOC |
 |---|---|---:|---:|
 | `crates/noble-pcc-elf-core/src/` | Verus + 100% Zero-Z3 Vermilion `#![no_std]` ELF64/interval/extent core (`0` external deps) | **2,703** | 3,019 |
-| `crates/noble-ssa-ast/src/` | Minimal zero-codegen `.nssa` AST/parser/Merkle/roles (`blake3` only) | **3,099** | 3,099 |
+| `crates/noble-ssa-ast/src/` | `#![no_std]` zero-POSIX `.nssa` AST/parser/Merkle/roles (`blake3` pure only) | **3,098** | 3,100 |
+| `crates/noble-verify-core/src/` | `#![no_std]` zero-POSIX SP 800-208 LMS/HSS & `.npkg` v1/v2 binary verifier (`x86_64/aarch64-unknown-none`) | **3,040** | 3,550 |
 | `crates/noble-witness-check/src/` | Standalone Option B / `.npkg` verifier CLI (zero `noble-ssa` & zero PVH-OS dep) | **6,803** | 6,845 |
-| `crates/noble-pcc/src/` | Option-B-only TCB consumer (ratchet ceiling `17,654`, `-84.3%` from `112,171`; `pvh-audit` optional) | **17,654** | 34,627 |
-| **Total LIVE Userland Option B / `.npkg` Rust TCB** | `noble-pcc-elf-core` + `noble-ssa-ast` + `noble-witness-check` + `noble-pcc` (**`-54.91%`** vs pre-cutover) | **30,259** | — |
+| `crates/noble-pcc/src/` | Option-B-only TCB consumer (ratchet ceiling `16,733`, `-85.08%` from `112,171`; `pvh-audit` optional) | **16,733** | 33,583 |
+| **Zero-POSIX `#![no_std]` Userland Core** | `noble-pcc-elf-core` + `noble-ssa-ast` + `noble-verify-core` (`./scripts/check-zero-posix.sh`) | **8,841** | — |
+| **Total LIVE Userland Option B / `.npkg` Rust TCB** | `noble-pcc-elf-core` + `noble-ssa-ast` + `noble-verify-core` + `noble-witness-check` + `noble-pcc` (**`-53.24%`** vs pre-cutover) | **32,377** | — |
 | `NobleBaseDefs.lean` | Pure definition-only Lean 4.35 minimal base semantics (`0` local imports) | **639** | 639 |
 | `verification/gpu-lower/proofs/` | Full pinned Lean 4.35 base closure (7 core modules / 13-file transitive closure) | **48,183** / **73,532** | 48,183 / 73,532 |
-| **Total Option B Receipt Dependency** | LIVE Userland Rust + `NobleBaseDefs.lean` (**`-78.03%`**) / + 7-mod / + transitive Lean | **30,898** / **78,442** / **103,791** | — |
+| **Total Option B Receipt Dependency** | LIVE Userland Rust + `NobleBaseDefs.lean` (**`-76.87%`**) / + 7-mod / + transitive Lean | **33,016** / **80,560** / **105,909** | — |
 | *Optional PVH/OS Extension* | `crates/noble-pcc-core/src/` (`7` files; Verus `455/455`, 5 OS modules 100% Zero-Z3; gated behind `pvh-audit`) | *11,207* | *12,115* |
 | *Outside Option B Admission* | `crates/noble-ssa/src/` (`13` files) & `crates/noble-pcc-legacy/src/` (`29` files) | *28,748* / *66,989* | *36,318* / *123,755* |
 
@@ -171,8 +175,9 @@ nix develop
 # 2. Build all 10-crate workspace release binaries
 cargo build --locked --release --workspace --bins
 
-# 3. Run full Rust workspace tests, 10/10 static TCB hygiene gate (noble-pcc prod_loc <= 17,654), & TCB report
+# 3. Run full Rust workspace tests, 11/11 static TCB hygiene gate (noble-pcc prod_loc <= 16,733), Zero-POSIX gate & TCB report
 ./scripts/noble check
+./scripts/check-zero-posix.sh
 bun scripts/tcb-footprint-report.mjs
 
 # 4. Run pinned Verus gate (455/455) & Zero-Z3 Vermilion core gate (8/8 modules, 2,118/2,118)
@@ -199,7 +204,7 @@ Multi-stage pipelines are orchestrated as typed **Lattice Nickel DAGs** under [`
 - [`tools/noble-execd/README.md`](tools/noble-execd/README.md) — Portable zero-kernel-patch `.npkg` execution daemon (`noble-execd` + `binfmt_misc`)
 - [`tools/noble-agent-firewall/`](tools/noble-agent-firewall/) — Standalone Verified AI Agent MCP Firewall enforcing `.npkg` policy bundles
 - [`docs/architecture-and-roadmap.md`](docs/architecture-and-roadmap.md) — Detailed architecture, integration status matrix, and roadmap
-- [`docs/vault/`](docs/vault/) — Source-first Mneme Vault receipts (`02` 18 Never-Regress TCB invariants, `05` open boundaries, `06`–`28` full milestone & wave verification receipts, including [Wave 23 Receipts](docs/vault/28-wave23-8of8-zero-z3-clean-tcb-aarch64-t1-reflective-parsers-receipts.adoc))
+- [`docs/vault/`](docs/vault/) — Source-first Mneme Vault receipts (`02` 18 Never-Regress TCB invariants, `05` open boundaries, `06`–`29` full milestone & wave verification receipts, including [Wave 24 Zero-POSIX Core Receipts](docs/vault/29-wave24-zero-posix-core-freestanding-npkg-nostd-verify-firewall-ports-receipts.adoc))
 - [`AGENTS.md`](AGENTS.md) — Agent operating rules, TCB invariants, and pinned toolchain reference
 
 > **Canonical Docs Note:** `README.md`, `docs/SCOPE_CARD.md`, `docs/QUICKSTART.md`, `docs/KEY_CEREMONY.md`, `AGENTS.md`, and `docs/vault/` are the canonical documentation for active Noble (`Noble SSA` / `.nssa`). Concatenative Noble v0 (`specs/README.md`, `REVIEW.md`, legacy `proofs/m2..mc2`) is archived at git tag **`v0-final`** (`bf3f4403`).

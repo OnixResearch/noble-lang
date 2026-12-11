@@ -353,6 +353,7 @@ function buildReport() {
   const witnessCheckFiles = walkFiles("crates/noble-witness-check/src", ".rs");
   const pccFiles = walkFiles("crates/noble-pcc/src", ".rs");
   const ssaAstFiles = walkFiles("crates/noble-ssa-ast/src", ".rs");
+  const verifyCoreFiles = walkFiles("crates/noble-verify-core/src", ".rs");
   const ssaAllFiles = walkFiles("crates/noble-ssa/src", ".rs");
   const legacyFiles = walkFiles("crates/noble-pcc-legacy/src", ".rs");
 
@@ -362,6 +363,7 @@ function buildReport() {
   const witnessCheck = summarizeRustFiles(witnessCheckFiles);
   const pcc = summarizeRustFiles(pccFiles);
   const ssaAst = summarizeRustFiles(ssaAstFiles);
+  const verifyCore = summarizeRustFiles(verifyCoreFiles);
   const ssaFull = summarizeRustFiles(ssaAllFiles);
   const legacy = summarizeRustFiles(legacyFiles);
 
@@ -403,10 +405,21 @@ function buildReport() {
   const leanMinimalBase = collectLeanClosure(["NobleBaseDefs"]);
 
   const liveRustTcbProdLoc =
-    pccElfCore.prod_loc + ssaAst.prod_loc + witnessCheck.prod_loc + pcc.prod_loc;
+    pccElfCore.prod_loc +
+    ssaAst.prod_loc +
+    verifyCore.prod_loc +
+    witnessCheck.prod_loc +
+    pcc.prod_loc;
+  const zeroPosixNoStdUserlandProdLoc =
+    pccElfCore.prod_loc + ssaAst.prod_loc + verifyCore.prod_loc;
   const fullRustIncludingPvhOsProdLoc = liveRustTcbProdLoc + pccCore.prod_loc;
   const preCutoverRustWithFullSsa =
-    pccElfCore.prod_loc + pccCore.prod_loc + witnessCheck.prod_loc + pcc.prod_loc + ssaFull.prod_loc;
+    pccElfCore.prod_loc +
+    pccCore.prod_loc +
+    verifyCore.prod_loc +
+    witnessCheck.prod_loc +
+    pcc.prod_loc +
+    ssaFull.prod_loc;
 
   const round2 = (n) => Math.round(n * 100) / 100;
   const safeRatio = (before, after) => (after > 0 ? round2(before / after) : 0);
@@ -437,10 +450,17 @@ function buildReport() {
         },
         noble_ssa_ast: {
           path: "crates/noble-ssa-ast/src",
-          role: "Live minimal zero-codegen StoreWorld AST, deterministic parser, alpha-normalized BLAKE3 Merkle hasher, and portable SwImportId roles (single external dep: blake3; replaces noble-ssa in TCB)",
+          role: "Live #![no_std] zero-POSIX StoreWorld AST, deterministic parser, alpha-normalized BLAKE3 Merkle hasher, and portable SwImportId roles (single external dep: blake3 pure; replaces noble-ssa in TCB)",
           file_count: ssaAst.file_count,
           prod_loc: ssaAst.prod_loc,
           total_loc: ssaAst.total_loc,
+        },
+        noble_verify_core: {
+          path: "crates/noble-verify-core/src",
+          role: "Live #![no_std] zero-POSIX FIPS 202 / SP 800-208 LMS-HSS & .npkg v1/v2 binary container verifier (blake3 pure + noble-pcc-elf-core only; verified on x86_64-unknown-none & aarch64-unknown-none)",
+          file_count: verifyCore.file_count,
+          prod_loc: verifyCore.prod_loc,
+          total_loc: verifyCore.total_loc,
         },
         noble_witness_check: {
           path: "crates/noble-witness-check/src",
@@ -490,6 +510,7 @@ function buildReport() {
       },
       totals: {
         option_b_live_rust_tcb_prod_loc: liveRustTcbProdLoc,
+        option_b_zero_posix_nostd_userland_prod_loc: zeroPosixNoStdUserlandProdLoc,
         option_b_full_including_pvh_os_rust_tcb_prod_loc: fullRustIncludingPvhOsProdLoc,
         option_b_pvh_os_extension_prod_loc: pccCore.prod_loc,
         option_b_lean_minimal_base_defs_loc: leanMinimalBase.total_loc,
@@ -608,13 +629,15 @@ function formatMarkdown(report) {
     "| Component | Path | Files | Prod LOC | Total LOC | Trust Role |",
     "|---|---|---:|---:|---:|---|",
     `| \`noble-pcc-elf-core\` | \`${rc.noble_pcc_elf_core.path}\` | ${rc.noble_pcc_elf_core.file_count} | ${rc.noble_pcc_elf_core.prod_loc.toLocaleString("en-US")} | ${rc.noble_pcc_elf_core.total_loc.toLocaleString("en-US")} | Verus + 100% Zero-Z3 Vermilion \`#![no_std]\` ELF/interval/extent core (0 external deps) |`,
-    `| \`noble-ssa-ast\` | \`${rc.noble_ssa_ast.path}\` | ${rc.noble_ssa_ast.file_count} | ${rc.noble_ssa_ast.prod_loc.toLocaleString("en-US")} | ${rc.noble_ssa_ast.total_loc.toLocaleString("en-US")} | LIVE minimal zero-codegen AST/parser/Merkle/roles (\`blake3\` only; replaces \`noble-ssa\`) |`,
+    `| \`noble-ssa-ast\` | \`${rc.noble_ssa_ast.path}\` | ${rc.noble_ssa_ast.file_count} | ${rc.noble_ssa_ast.prod_loc.toLocaleString("en-US")} | ${rc.noble_ssa_ast.total_loc.toLocaleString("en-US")} | LIVE \`#![no_std]\` zero-POSIX AST/parser/Merkle/roles (\`blake3\` pure; replaces \`noble-ssa\`) |`,
+    `| \`noble-verify-core\` | \`${rc.noble_verify_core.path}\` | ${rc.noble_verify_core.file_count} | ${rc.noble_verify_core.prod_loc.toLocaleString("en-US")} | ${rc.noble_verify_core.total_loc.toLocaleString("en-US")} | LIVE \`#![no_std]\` zero-POSIX SP 800-208 LMS/HSS + \`.npkg\` v1/v2 binary verifier (\`x86_64/aarch64-unknown-none\`) |`,
     `| \`noble-witness-check\` | \`${rc.noble_witness_check.path}\` | ${rc.noble_witness_check.file_count} | ${rc.noble_witness_check.prod_loc.toLocaleString("en-US")} | ${rc.noble_witness_check.total_loc.toLocaleString("en-US")} | Standalone Option B / \`.npkg\` witness verifier (zero \`noble-ssa\` & zero PVH-OS dep) |`,
     `| \`noble-pcc\` | \`${rc.noble_pcc.path}\` | ${rc.noble_pcc.file_count} | ${rc.noble_pcc.prod_loc.toLocaleString("en-US")} | ${rc.noble_pcc.total_loc.toLocaleString("en-US")} | Option-B-only TCB consumer (hygiene ratchet crate; PVH audit optional behind \`pvh-audit\`) |`,
     `| Lean minimal base (\`NobleBaseDefs.lean\`) | \`${lc.minimal_base_defs.modules[0].path}\` | ${lc.minimal_base_defs.file_count} | ${lc.minimal_base_defs.total_loc.toLocaleString("en-US")} | ${lc.minimal_base_defs.total_loc.toLocaleString("en-US")} | Pure definition-only Lean 4.35 base semantics (0 local imports) |`,
     `| Lean base (7 core modules) | \`${lc.path}\` | ${lc.core_7_modules.file_count} | ${lc.core_7_modules.total_loc.toLocaleString("en-US")} | ${lc.core_7_modules.total_loc.toLocaleString("en-US")} | Full \`NobleMemSem\`..\`X86_64RegAllocSuperoptSem\` |`,
     `| Lean base (full transitive closure) | \`${lc.path}\` | ${lc.full_transitive_import_closure.file_count} | ${lc.full_transitive_import_closure.total_loc.toLocaleString("en-US")} | ${lc.full_transitive_import_closure.total_loc.toLocaleString("en-US")} | Full transitive Lean 4.35 base import closure |`,
-    `| **Total LIVE Userland Option B / \`.npkg\` Rust TCB** | — | — | **${tot.option_b_live_rust_tcb_prod_loc.toLocaleString("en-US")}** | — | \`noble-pcc-elf-core\` + \`noble-ssa-ast\` + \`noble-witness-check\` + \`noble-pcc\` (**-${tier.live_cutover_reduction.live_rust_reduction_vs_full_ssa_loc.toLocaleString("en-US")} LOC / -${tier.live_cutover_reduction.live_rust_reduction_vs_full_ssa_pct}%** vs pre-cutover full \`noble-ssa\` + full \`noble-pcc-core\`) |`,
+    `| **Zero-POSIX \`#![no_std]\` Userland Core** | — | — | **${tot.option_b_zero_posix_nostd_userland_prod_loc.toLocaleString("en-US")}** | — | \`noble-pcc-elf-core\` + \`noble-ssa-ast\` + \`noble-verify-core\` (compiles offline on \`x86_64-unknown-none\` & \`aarch64-unknown-none\`) |`,
+    `| **Total LIVE Userland Option B / \`.npkg\` Rust TCB** | — | — | **${tot.option_b_live_rust_tcb_prod_loc.toLocaleString("en-US")}** | — | \`noble-pcc-elf-core\` + \`noble-ssa-ast\` + \`noble-verify-core\` + \`noble-witness-check\` + \`noble-pcc\` (**-${tier.live_cutover_reduction.live_rust_reduction_vs_full_ssa_loc.toLocaleString("en-US")} LOC / -${tier.live_cutover_reduction.live_rust_reduction_vs_full_ssa_pct}%** vs pre-cutover full \`noble-ssa\` + full \`noble-pcc-core\`) |`,
     `| **Total Rust TCB + Optional PVH/OS Extension** | — | — | **${tot.option_b_full_including_pvh_os_rust_tcb_prod_loc.toLocaleString("en-US")}** | — | Userland Option B Rust TCB + optional \`noble-pcc-core\` PVH/OS extension (\`+${tot.option_b_pvh_os_extension_prod_loc.toLocaleString("en-US")}\` LOC) |`,
     `| **Total Option B Receipt Dependency (LIVE Rust + \`NobleBaseDefs.lean\`)** | — | — | **${tot.option_b_total_live_rust_and_minimal_lean_loc.toLocaleString("en-US")}** | — | **-${tier.live_cutover_reduction.total_reduction_vs_pre_cutover_full_pct}%** vs pre-cutover full Rust + transitive Lean |`,
     `| **Total Option B Receipt Dependency (LIVE Rust + 7-mod Lean)** | — | — | **${tot.option_b_total_live_rust_and_core7_lean_loc.toLocaleString("en-US")}** | — | Live Userland Rust TCB + 7 core Lean semantics modules |`,
