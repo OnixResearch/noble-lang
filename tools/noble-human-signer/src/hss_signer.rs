@@ -253,7 +253,7 @@ fn check_ancestors_for_git(path: &Path) -> Result<(), SignerError> {
     Ok(())
 }
 
-fn ensure_private_key_dir(key_dir: &Path) -> Result<(), SignerError> {
+pub(crate) fn ensure_private_key_dir(key_dir: &Path) -> Result<(), SignerError> {
     if let Ok(meta) = fs::symlink_metadata(key_dir) {
         if meta.file_type().is_symlink() {
             return Err(SignerError::new(
@@ -300,7 +300,7 @@ fn ensure_private_key_dir(key_dir: &Path) -> Result<(), SignerError> {
     Ok(())
 }
 
-fn acquire_key_dir_lock(key_dir: &Path) -> Result<File, SignerError> {
+pub(crate) fn acquire_key_dir_lock(key_dir: &Path) -> Result<File, SignerError> {
     let lock_path = key_dir.join(LOCK_FILE);
     if let Ok(meta) = fs::symlink_metadata(&lock_path) {
         if meta.file_type().is_symlink() {
@@ -333,7 +333,7 @@ fn acquire_key_dir_lock(key_dir: &Path) -> Result<File, SignerError> {
 }
 
 /// Crash-safe atomic write with `O_NOFOLLOW` + `create_new` + `0o600` + `fsync` + atomic rename + dir `fsync`.
-fn atomic_write_file(dest: &Path, bytes: &[u8], file_mode: u32) -> Result<(), SignerError> {
+pub(crate) fn atomic_write_file(dest: &Path, bytes: &[u8], file_mode: u32) -> Result<(), SignerError> {
     let parent = dest.parent().ok_or_else(|| {
         SignerError::new(
             E_SIGNER_IO,
@@ -435,7 +435,7 @@ fn atomic_write_file(dest: &Path, bytes: &[u8], file_mode: u32) -> Result<(), Si
     Ok(())
 }
 
-fn read_secret_file(path: &Path) -> Result<String, SignerError> {
+pub(crate) fn read_secret_file(path: &Path) -> Result<String, SignerError> {
     let meta = fs::symlink_metadata(path).map_err(|e| {
         SignerError::new(
             E_SIGNER_IO,
@@ -479,7 +479,7 @@ fn read_secret_file(path: &Path) -> Result<String, SignerError> {
     Ok(contents)
 }
 
-fn csprng_bytes(out: &mut [u8]) -> Result<(), SignerError> {
+pub(crate) fn csprng_bytes(out: &mut [u8]) -> Result<(), SignerError> {
     let mut urandom = File::open("/dev/urandom").map_err(|e| {
         SignerError::new(E_SIGNER_IO, format!("failed opening /dev/urandom: {e}"))
     })?;
@@ -601,9 +601,28 @@ fn lms_internal_hash(tree_i: &[u8; 16], r: u32, left: &[u8; 32], right: &[u8; 32
     shake256_32(&buf)
 }
 
+fn compute_lms_leaf(
+    height: LmsTreeHeight,
+    tree_i: &[u8; 16],
+    seed: &[u8; 32],
+    q: u32,
+) -> [u8; 32] {
+    let q_be = q.to_be_bytes();
+    let mut zs = [[0u8; 32]; LMOTS_P];
+    for (i, i_u16) in (0..LMOTS_P).zip(0u16..) {
+        let mut tmp = derive_ots_secret(seed, tree_i, q, i_u16);
+        for j in 0..255u8 {
+            tmp = lmots_chain_step(tree_i, &q_be, i_u16, j, &tmp);
+        }
+        zs[i] = tmp;
+    }
+    let kc = lmots_derive_kc(tree_i, &q_be, &zs);
+    lms_leaf_hash(tree_i, height, q, &kc)
+}
+
 /// Build 1-indexed Merkle nodes `nodes[1..2*max_leaves]` (`nodes[0]` unused) for a full
 /// SP 800-208 `LMS_SHAKE_M32_H5` or `H10` tree.
-fn build_full_lms_tree(
+pub(crate) fn build_full_lms_tree(
     height: LmsTreeHeight,
     tree_i: &[u8; 16],
     seed: &[u8; 32],
@@ -614,21 +633,36 @@ fn build_full_lms_tree(
     let total_slots = max_leaves_usize.saturating_mul(2);
     let mut nodes = vec![[0u8; 32]; total_slots];
 
-    for q in 0..max_leaves {
-        let q_be = q.to_be_bytes();
-        let mut zs = [[0u8; 32]; LMOTS_P];
-        for (i, i_u16) in (0..LMOTS_P).zip(0u16..) {
-            let mut tmp = derive_ots_secret(seed, tree_i, q, i_u16);
-            for j in 0..255u8 {
-                tmp = lmots_chain_step(tree_i, &q_be, i_u16, j, &tmp);
-            }
-            zs[i] = tmp;
+    let leaf_slice = &mut nodes[max_leaves_usize..total_slots];
+    let workers = if max_leaves_usize >= 128 {
+        std::thread::available_parallelism()
+            .map(|n| n.get().clamp(1, 16))
+            .unwrap_or(1)
+    } else {
+        1
+    };
+
+    if workers <= 1 {
+        for (q_usize, slot) in leaf_slice.iter_mut().enumerate() {
+            let q = u32::try_from(q_usize)
+                .map_err(|e| SignerError::new(E_SIGNER_STATE_CORRUPT, format!("leaf idx overflow: {e}")))?;
+            *slot = compute_lms_leaf(height, tree_i, seed, q);
         }
-        let kc = lmots_derive_kc(tree_i, &q_be, &zs);
-        let q_usize = usize::try_from(q)
-            .map_err(|e| SignerError::new(E_SIGNER_STATE_CORRUPT, format!("leaf idx overflow: {e}")))?;
-        let leaf_idx = max_leaves_usize.saturating_add(q_usize);
-        nodes[leaf_idx] = lms_leaf_hash(tree_i, height, q, &kc);
+    } else {
+        let chunk_len = max_leaves_usize.div_ceil(workers).max(1);
+        std::thread::scope(|scope| {
+            for (chunk_idx, chunk) in leaf_slice.chunks_mut(chunk_len).enumerate() {
+                let base_q = chunk_idx.saturating_mul(chunk_len);
+                scope.spawn(move || {
+                    for (offset, slot) in chunk.iter_mut().enumerate() {
+                        let q_usize = base_q.saturating_add(offset);
+                        if let Ok(q) = u32::try_from(q_usize) {
+                            *slot = compute_lms_leaf(height, tree_i, seed, q);
+                        }
+                    }
+                });
+            }
+        });
     }
 
     for r in (1..max_leaves_usize).rev() {
@@ -649,7 +683,7 @@ fn build_full_lms_tree(
     Ok((pk, nodes))
 }
 
-fn sign_lms_leaf(
+pub(crate) fn sign_lms_leaf(
     height: LmsTreeHeight,
     tree_i: &[u8; 16],
     seed: &[u8; 32],
@@ -743,11 +777,11 @@ fn derive_child_tree_material(
     (child_i, child_seed, child_sign_c)
 }
 
-fn encode_nodes_hex(nodes: &[[u8; 32]]) -> Vec<String> {
+pub(crate) fn encode_nodes_hex(nodes: &[[u8; 32]]) -> Vec<String> {
     nodes.iter().skip(1).map(|n| encode_hex(n)).collect()
 }
 
-fn decode_nodes_hex(
+pub(crate) fn decode_nodes_hex(
     height: LmsTreeHeight,
     nodes_hex: &[String],
     expected_root: &[u8; 32],
@@ -786,7 +820,7 @@ fn decode_nodes_hex(
     Ok(nodes)
 }
 
-fn decode_fixed_hex_32(label: &str, hex: &str) -> Result<[u8; 32], SignerError> {
+pub(crate) fn decode_fixed_hex_32(label: &str, hex: &str) -> Result<[u8; 32], SignerError> {
     let raw = decode_hex(hex.trim()).map_err(|e| {
         SignerError::new(E_SIGNER_DOSSIER_INVALID, format!("invalid {label} hex: {}", e.message))
     })?;
@@ -801,7 +835,7 @@ fn decode_fixed_hex_32(label: &str, hex: &str) -> Result<[u8; 32], SignerError> 
     Ok(out)
 }
 
-fn decode_fixed_hex_16(label: &str, hex: &str) -> Result<[u8; 16], SignerError> {
+pub(crate) fn decode_fixed_hex_16(label: &str, hex: &str) -> Result<[u8; 16], SignerError> {
     let raw = decode_hex(hex.trim()).map_err(|e| {
         SignerError::new(E_SIGNER_STATE_CORRUPT, format!("invalid {label} hex: {}", e.message))
     })?;

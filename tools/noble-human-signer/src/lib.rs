@@ -8,5 +8,6 @@
 //! - Emits detached 2-level HSS approvals verified directly by
 //!   `noble_pcc::pqc_lms::verify_hss_signature`.
 
+pub mod ceremony;
 pub mod cli;
 pub mod hss_signer;

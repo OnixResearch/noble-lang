@@ -6,12 +6,21 @@ use std::process::ExitCode;
 
 use noble_pcc::pqc_lms::LmsTreeHeight;
 
+use crate::ceremony::cli::{
+    parse_ceremony_delegate, parse_ceremony_init, parse_ceremony_sign_artifact,
+    parse_ceremony_verify,
+};
+use crate::ceremony::{
+    ceremony_delegate, ceremony_init, ceremony_sign_artifact, ceremony_verify,
+    CeremonyDelegateRequest, CeremonyInitRequest, CeremonySignArtifactRequest,
+    CeremonyVerifyRequest,
+};
 use crate::hss_signer::{
     init_hss_key, sign_dossier, verify_dossier_approval, GitRepoKeyGuard, SignerError,
     E_SIGNER_CLI_ARGS,
 };
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub enum Command {
     Init {
         key_dir: PathBuf,
@@ -33,6 +42,10 @@ pub enum Command {
         dossier: PathBuf,
         approval: PathBuf,
     },
+    CeremonyInit(CeremonyInitRequest),
+    CeremonyDelegate(CeremonyDelegateRequest),
+    CeremonySignArtifact(CeremonySignArtifactRequest),
+    CeremonyVerify(CeremonyVerifyRequest),
 }
 
 fn take_next_value(args: &[String], idx: &mut usize, flag: &str) -> Result<String, SignerError> {
@@ -69,7 +82,7 @@ pub fn parse_args(args: &[String]) -> Result<Command, SignerError> {
     let subcmd = args.first().map(String::as_str).ok_or_else(|| {
         SignerError::new(
             E_SIGNER_CLI_ARGS,
-            "usage: noble-human-signer <init|sign-dossier|verify-approval> [flags]",
+            "usage: noble-human-signer <init|sign-dossier|verify-approval|ceremony-init|ceremony-delegate|ceremony-sign-artifact|ceremony-verify> [flags]",
         )
     })?;
     let rest = &args[1..];
@@ -77,9 +90,13 @@ pub fn parse_args(args: &[String]) -> Result<Command, SignerError> {
         "init" => parse_init(rest),
         "sign-dossier" => parse_sign_dossier(rest),
         "verify-approval" => parse_verify_approval(rest),
+        "ceremony-init" => parse_ceremony_init(rest).map(Command::CeremonyInit),
+        "ceremony-delegate" => parse_ceremony_delegate(rest).map(Command::CeremonyDelegate),
+        "ceremony-sign-artifact" => parse_ceremony_sign_artifact(rest).map(Command::CeremonySignArtifact),
+        "ceremony-verify" => parse_ceremony_verify(rest).map(Command::CeremonyVerify),
         other => Err(SignerError::new(
             E_SIGNER_CLI_ARGS,
-            format!("unknown subcommand `{other}`; expected `init`, `sign-dossier`, or `verify-approval`"),
+            format!("unknown subcommand `{other}`; expected `init`, `sign-dossier`, `verify-approval`, `ceremony-init`, `ceremony-delegate`, `ceremony-sign-artifact`, or `ceremony-verify`"),
         )),
     }
 }
@@ -276,6 +293,26 @@ pub fn execute(cmd: Command) -> Result<serde_json::Value, SignerError> {
         } => {
             let report = verify_dossier_approval(&pubkey, &dossier, &approval)?;
             serde_json::to_value(&report)
+                .map_err(|e| SignerError::new(E_SIGNER_CLI_ARGS, format!("encode output: {e}")))
+        }
+        Command::CeremonyInit(req) => {
+            let report = ceremony_init(&req)?;
+            serde_json::to_value(&report)
+                .map_err(|e| SignerError::new(E_SIGNER_CLI_ARGS, format!("encode output: {e}")))
+        }
+        Command::CeremonyDelegate(req) => {
+            let cert = ceremony_delegate(&req)?;
+            serde_json::to_value(&cert)
+                .map_err(|e| SignerError::new(E_SIGNER_CLI_ARGS, format!("encode output: {e}")))
+        }
+        Command::CeremonySignArtifact(req) => {
+            let sig = ceremony_sign_artifact(&req)?;
+            serde_json::to_value(&sig)
+                .map_err(|e| SignerError::new(E_SIGNER_CLI_ARGS, format!("encode output: {e}")))
+        }
+        Command::CeremonyVerify(req) => {
+            let verified = ceremony_verify(&req)?;
+            serde_json::to_value(&verified)
                 .map_err(|e| SignerError::new(E_SIGNER_CLI_ARGS, format!("encode output: {e}")))
         }
     }
