@@ -518,7 +518,7 @@
     },
     {
       "path": "crates/noble-pcc/src/release/delta_export.rs",
-      "max_prod_loc": 229,
+      "max_prod_loc": 330,
       "tier": "option_b_bedrock"
     },
     {

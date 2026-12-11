@@ -62,6 +62,7 @@ if grep -rnE '^[[:space:]]*#\[allow\(' \
   tools/noble-compiler-lab-bench/src/ \
   tools/noble-human-signer/src/ \
   tools/noble-pack/src/ \
+  tools/noble-agent-firewall/src/ \
   crates/noble-pcc-elf-core/src/ \
   crates/noble-pcc-core/src/ \
   crates/noble-ssa-ast/src/ \
@@ -195,6 +196,10 @@ required_files = [
     "verification/gpu-lower/proofs/NobleSmpCryptoPipelineE2E.lean",
     "verification/gpu-lower/proofs/X86_64RegAllocSuperoptSem.lean",
     "verification/gpu-lower/proofs/NobleBaseDefs.lean",
+    "verification/gpu-lower/proofs/NobleReflectiveExecCertSem.lean",
+    "verification/gpu-lower/proofs/NobleReflectiveCertDemo.lean",
+    "verification/gpu-lower/proofs/NobleFipsAcvpCodecSem.lean",
+    "verification/gpu-lower/proofs/NobleParseFastByteProof.lean",
 ]
 hits = []
 for lf in required_files:
@@ -249,8 +254,8 @@ fi
 #     -> 15,035 (Wave 15 Phase 8 Option-B-only TCB consolidation)
 #     -> 17,269 (Wave 16 Soundness Closure + Carbon Gate P1-1..P1-4: C1/C2 consumer statement builder + statement_authority receipt binding + H1 depth binding + M5 2-level SP 800-208 HSS/LMS; net -94,902 / -84.60% from Wave 1)
 #     -> 17,659 (Wave 17 Track 1: parallel triple-kernel replay + content-addressed verified base `.olean` stage `base_olean_stage.rs` (348 prod LOC); net -94,512 / -84.26% from Wave 1)
-#     -> 17,553 (Wave 21 Track 1: `pcc_elf.rs` FCIS modular split (`pcc_elf/{mod,elf_view,toolchain,tests}.rs`) + `noble-pcc-elf-core` extraction; net -94,618 / -84.35% from Wave 1))
-PCC_LOC_CEILING=17553
+#     -> 17,654 (Wave 21 integrated: `pcc_elf.rs` FCIS split + `noble-pcc-elf-core` extraction + multi-closure `BaseExportCheckpointCache` in `delta_export.rs`; net -94,517 / -84.26% from Wave 1))
+PCC_LOC_CEILING=17654
 PCC_LOC_EXIT=0
 PCC_LOC_SUMMARY=$(python3 - "$PCC_LOC_CEILING" <<'PY'
 import glob, sys

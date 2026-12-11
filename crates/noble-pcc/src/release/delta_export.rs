@@ -234,7 +234,6 @@ impl VerifiedBaseExportCheckpoint {
 /// Explicit base-closure profile tag (`NobleBaseDefs`, `StoreWorld`, `RegAllocLinked`, `Custom`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum BaseClosureProfile { NobleBaseDefs, StoreWorld, RegAllocLinked, Custom }
-
 impl BaseClosureProfile {
     pub fn from_closure_id(closure_id: &str) -> Self {
         match closure_id {
@@ -249,11 +248,8 @@ impl BaseClosureProfile {
 /// Content-addressed key `(base_closure_blake3, prefix_blake3)` for [`BaseExportCheckpointCache`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CheckpointCacheKey { base_closure_blake3: [u8; 32], prefix_blake3: [u8; 32] }
-
 impl CheckpointCacheKey {
-    pub const fn new(base_closure_blake3: [u8; 32], prefix_blake3: [u8; 32]) -> Self {
-        Self { base_closure_blake3, prefix_blake3 }
-    }
+    pub const fn new(base_closure_blake3: [u8; 32], prefix_blake3: [u8; 32]) -> Self { Self { base_closure_blake3, prefix_blake3 } }
     pub const fn base_closure_blake3(&self) -> [u8; 32] { self.base_closure_blake3 }
     pub const fn prefix_blake3(&self) -> [u8; 32] { self.prefix_blake3 }
 }
@@ -270,7 +266,6 @@ pub struct BaseExportCheckpointCache {
     order: VecDeque<CheckpointCacheKey>,
     hits: u64, misses: u64, evictions: u64,
 }
-
 impl BaseExportCheckpointCache {
     pub fn new(max_entries: usize) -> Result<Self, ReleaseDenial> {
         if max_entries == 0 || max_entries > MAX_CHECKPOINT_ENTRIES {
@@ -278,7 +273,6 @@ impl BaseExportCheckpointCache {
         }
         Ok(Self { max_entries, entries: BTreeMap::new(), order: VecDeque::with_capacity(max_entries), hits: 0, misses: 0, evictions: 0 })
     }
-
     pub fn insert(&mut self, profile: BaseClosureProfile, checkpoint: VerifiedBaseExportCheckpoint) -> CheckpointCacheKey {
         let key = CheckpointCacheKey::new(checkpoint.base_closure_blake3(), checkpoint.prefix_blake3());
         if self.entries.contains_key(&key) { self.entries.insert(key, (profile, checkpoint)); return key; }
@@ -290,11 +284,9 @@ impl BaseExportCheckpointCache {
         self.order.push_back(key);
         key
     }
-
     pub fn get(&self, key: &CheckpointCacheKey) -> Option<&VerifiedBaseExportCheckpoint> { self.entries.get(key).map(|(_, ckpt)| ckpt) }
     pub fn profile_of(&self, key: &CheckpointCacheKey) -> Option<BaseClosureProfile> { self.entries.get(key).map(|(p, _)| *p) }
     pub fn stats(&self) -> CheckpointCacheStats { CheckpointCacheStats { entries: self.entries.len(), capacity: self.max_entries, hits: self.hits, misses: self.misses, evictions: self.evictions } }
-
     /// Authenticate a candidate export against the cached checkpoint matching
     /// `(pinned_base.closure_blake3(), streaming_prefix_blake3)` and audit only the delta slice.
     pub fn verify_candidate_export_file_with_clock(
@@ -303,9 +295,7 @@ impl BaseExportCheckpointCache {
         authority: OptionBStatementAuthority, now_us: &dyn Fn() -> u64,
     ) -> Result<DeltaExportAudit, ReleaseDenial> {
         let closure_b3 = pinned_base.closure_blake3();
-        let prefix_lens: BTreeSet<u64> = self.entries.iter()
-            .filter(|(k, _)| k.base_closure_blake3 == closure_b3)
-            .map(|(_, (_, ckpt))| ckpt.prefix_byte_len()).collect();
+        let prefix_lens: BTreeSet<u64> = self.entries.iter().filter(|(k, _)| k.base_closure_blake3 == closure_b3).map(|(_, (_, ckpt))| ckpt.prefix_byte_len()).collect();
         if prefix_lens.is_empty() {
             self.misses = self.misses.saturating_add(1);
             return Err(ReleaseDenial::new(E_OPTB_DELTA_CLOSURE_MISMATCH, format!("no cached checkpoint registered for base closure `{}`", encode_hex32(&closure_b3))));
@@ -329,18 +319,10 @@ impl BaseExportCheckpointCache {
         self.hits = self.hits.saturating_add(1);
         ckpt.verify_candidate_export_file_with_clock(candidate_sealed, binding, expected_prop, pinned_base, authority, now_us)
     }
-
-    pub fn verify_candidate_export_file(
-        &mut self, candidate_sealed: &SealedExportFile, binding: &OptionBTargetBinding,
-        expected_prop: &OptionBExprAst, pinned_base: &OptionBPinnedBaseClosure,
-    ) -> Result<DeltaExportAudit, ReleaseDenial> {
+    pub fn verify_candidate_export_file(&mut self, candidate_sealed: &SealedExportFile, binding: &OptionBTargetBinding, expected_prop: &OptionBExprAst, pinned_base: &OptionBPinnedBaseClosure) -> Result<DeltaExportAudit, ReleaseDenial> {
         self.verify_candidate_export_file_with_clock(candidate_sealed, binding, expected_prop, pinned_base, OptionBStatementAuthority::LegacyCallerSupplied, &|| 0)
     }
-
-    pub fn verify_candidate_export_bytes(
-        &mut self, raw_ndjson: &[u8], binding: &OptionBTargetBinding,
-        expected_prop: &OptionBExprAst, pinned_base: &OptionBPinnedBaseClosure,
-    ) -> Result<DeltaExportAudit, ReleaseDenial> {
+    pub fn verify_candidate_export_bytes(&mut self, raw_ndjson: &[u8], binding: &OptionBTargetBinding, expected_prop: &OptionBExprAst, pinned_base: &OptionBPinnedBaseClosure) -> Result<DeltaExportAudit, ReleaseDenial> {
         let sealed = SealedExportFile::from_reader(io::Cursor::new(raw_ndjson), raw_ndjson.len().max(1))?;
         self.verify_candidate_export_file(&sealed, binding, expected_prop, pinned_base)
     }

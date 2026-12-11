@@ -1932,10 +1932,15 @@ export function runScan(opts = {}) {
   const { policy, source: policySource } = loadPolicy(root, opts.nickelBin);
   const maxCandidates = opts.max ?? policy.max_candidates ?? 12;
 
-  const verusDir = path.join(root, policy.verus_core.src_dir);
+  const verusDirs = [
+    path.join(root, policy.verus_core.src_dir),
+    ...(Array.isArray(policy.verus_core.extra_src_dirs)
+      ? policy.verus_core.extra_src_dirs.map((d) => path.join(root, d))
+      : [path.join(root, "crates/noble-pcc-elf-core/src")]),
+  ];
   const leanDir = path.join(root, policy.lean_option_b.proof_dir);
 
-  const verusFiles = listFilesWithExt(verusDir, ".rs");
+  const verusFiles = [...new Set(verusDirs.flatMap((d) => listFilesWithExt(d, ".rs")))].sort();
   const leanFiles = listFilesWithExt(leanDir, ".lean");
 
   const verusReports = verusFiles.map((abs) => {

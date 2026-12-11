@@ -877,7 +877,7 @@ pub fn delegate_cap_handle(
     };
     let new_gen = dst_old.gen.saturating_add(1);
     let new_handle = CapHandle {
-        slot: dst_slot as u16,
+        slot: if dst_slot <= u16::MAX as usize { dst_slot as u16 } else { return Err(CapArenaError::InvalidCapSlot); },
         gen: new_gen,
         rights: child_rights,
     };
