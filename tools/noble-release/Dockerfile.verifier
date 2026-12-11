@@ -1,0 +1,56 @@
+# Dockerfile.verifier — Clean-Room 5-Minute Noble Verifier & AI Agent OCI Image
+#
+# Provides the full pinned Noble verification & agent workspace on any x86_64-linux
+# host (Docker / Podman / nerdctl) with zero host state:
+#   - Pinned Lean 4.35.0 + triple independent proof kernels:
+#       nanoda_bin (strict 8 MiB stack), con-ron (--verified), leanchecker-paranoid (--fresh)
+#   - Rust workspace binaries: noble-witness-check, noble-pcc, noble-pack, noble-synth-check
+#   - Bun runtime + bundled AI agent skills (`./scripts/noble skill list`) + MCP server (`./scripts/noble mcp`)
+#
+# Build:
+#   docker build -f tools/noble-release/Dockerfile.verifier -t noble-verifier:v0.1-alpha .
+#
+# Run default live triple-kernel replay check:
+#   docker run --rm noble-verifier:v0.1-alpha
+#
+# Run 2.43s NobleBaseDefs fast delta Option B check:
+#   docker run --rm noble-verifier:v0.1-alpha \
+#     nix develop --command cargo test --offline -p noble-pcc --test option_b_fast_delta_bench -- --nocapture
+#
+# Run AI agent skills & MCP server over stdio:
+#   docker run --rm noble-verifier:v0.1-alpha ./scripts/noble skill list
+#   docker run --rm -i noble-verifier:v0.1-alpha ./scripts/noble mcp
+
+FROM nixos/nix:2.24.11
+
+LABEL org.opencontainers.image.title="Noble PCC Verifier & Agent" \
+      org.opencontainers.image.description="Clean-room triple-kernel Lean 4.35 PCC verifier (nanoda_bin 8 MiB + con-ron + leanchecker-paranoid) and Noble MCP/skills workspace" \
+      org.opencontainers.image.source="https://github.com/OnixResearch/noble-lang"
+
+RUN mkdir -p /etc/nix && \
+    printf '%s\n' \
+      'experimental-features = nix-command flakes' \
+      'sandbox = false' \
+      'filter-syscalls = false' \
+      >> /etc/nix/nix.conf
+
+WORKDIR /workspace/noble
+COPY . /workspace/noble
+
+# Pre-realize the pinned Lean 4.35 + Rust + Bun devShell and build trusted release CLIs
+RUN nix build --no-link .#lean && \
+    nix develop --command bash -euo pipefail -c ' \
+      cargo build --locked --release -p noble-witness-check -p noble-pcc -p noble-lower --bins && \
+      cargo build --locked --release --manifest-path tools/noble-pack/Cargo.toml --target-dir target/noble-pack && \
+      ./scripts/check-tcb-hygiene.sh && \
+      ./scripts/noble skill list \
+    '
+
+# Default verifier command: live --require-replayed triple-kernel replay of 13-symbol libnoble_crypto.npkg
+CMD ["nix", "develop", "--command", "bash", "-euo", "pipefail", "-c", "\
+  echo '=== [1/3] Bundled AI Agent Skills ===' && \
+  ./scripts/noble skill list && \
+  echo '=== [2/3] Live --require-replayed Triple-Kernel .npkg Replay ===' && \
+  bun tools/noble-crypto-so/verify-and-smoke.mjs --live-replay && \
+  echo '=== [3/3] MCP Server Entrypoint Ready: ./scripts/noble mcp ===' \
+"]

@@ -1,0 +1,171 @@
+# Noble Quickstart (`x86_64-linux`)
+
+Try Noble's proof-carrying `libnoble_crypto.npkg` (**13 symbols**, `12,540 B` `.text`, **`0 B` unverified executable code**, `264 B` max static stack) in **60 seconds as a consumer** (zero Nix, zero Rust, zero Lean) or **5 minutes as a verifier / AI agent** (live triple-kernel Lean 4.35 proof replay).
+
+> **CPU Note (`T1_NATIVE_BYTES`):** `libnoble_crypto.npkg` executes verbatim Lean-4.35-proved x86-64 machine code targeting `x86_64+avx2+bmi1+avx512f+avx512vl` (AVX-512VL ChaCha20 AEAD + AVX2 ML-KEM-1024 and ML-DSA-87 pipelines).
+
+---
+
+## Path 1 — 60-Second Consumer (Zero Nix, Zero Lean, Zero Rust)
+
+**Requirements:** `x86_64-linux`, stock `tar`/`gzip`, and any C99 compiler (`cc`, `gcc`, or `clang`).
+
+### 1. Download (or build) & unpack the consumer tarball
+
+Download `noble-v0.1-alpha-x86_64-linux-consumer.tar.gz` + `SHA256SUMS` from the release page (or build it locally inside `nix develop` with `./tools/noble-release/build-consumer-bundle.sh`), verify its SHA-256, and unpack:
+
+```sh
+sha256sum -c SHA256SUMS
+tar -xzf noble-v0.1-alpha-x86_64-linux-consumer.tar.gz
+cd noble-v0.1-alpha-x86_64-linux-consumer
+```
+
+Bundle layout (`~950 KiB` compressed):
+
+```text
+noble-v0.1-alpha-x86_64-linux-consumer/
+├── bin/noble-witness-check              # Standalone zero-compiler-dep PCC verifier
+├── lib/libnoble_crypto.npkg             # 13 verified kernels (12,540 B .text, 0 B unverified RX)
+├── include/
+│   ├── noble_npkg.h                     # Zero-copy BLAKE3-verified mmap loader (zero dlopen / -ldl)
+│   └── noble_crypto.h                   # C99 ABI & Lean-proved static stack bounds
+├── pins/
+│   ├── spec-pins.json                   # Keyless zero-trust spec_id pins (all 13 symbols + abi_id)
+│   └── dev-ci-lms-pubkey.json           # Dev/CI SP 800-208 LMS_SHAKE_M32_H5 test pubkey
+├── examples/ff-consumer-demo/
+│   ├── demo.c                           # ~140-line C99 demo (AEAD + ML-KEM-1024 + ML-DSA-87)
+│   ├── Makefile
+│   └── README.md
+└── verify-and-run.sh                    # 60-second turnkey verify + compile + run + tamper test
+```
+
+### 2. Run the 60-second turnkey verification & live demo
+
+```sh
+./verify-and-run.sh
+```
+
+This single script executes four end-to-end checks (~1 second on modern x86-64):
+
+1. **Verifies `lib/libnoble_crypto.npkg`** via `bin/noble-witness-check verify-npkg` (`13/13` symbols, `12,540 B` `.text`, `0` unverified RX bytes, W^X clean).
+2. **Compiles `examples/ff-consumer-demo/demo.c`** with stock `cc -std=c99 -O2 -Wall -Wextra -Werror` (**zero `-ldl`**, zero Nix/Rust/Lean).
+3. **Executes verified machine code via zero-copy `mmap(PROT_READ | PROT_EXEC)`**:
+   - **RFC 8439 §2.8.2 "Sunscreen" AEAD ChaCha20-Poly1305** seal, open, and 1-bit ciphertext tamper rejection (`-33`) + 114-byte plaintext zero-wipe.
+   - **NIST FIPS 203 ML-KEM-1024 Core Pipeline** (`noble_mlkem1024_core_pipeline`): AVX2 NTT + polynomial arithmetic + constant-time Fujisaki-Okamoto accept (`K'`) & implicit reject (`K_bar`).
+   - **NIST FIPS 204 ML-DSA-87 Verification Pipeline** (`noble_mldsa87_verify_pipeline`): AVX2 NTT + polynomial subtraction + Alg. 8 constant-time gate accept (`0`) & norm-bound reject (`-55`).
+4. **Live 1-bit tamper check:** flips 1 bit at `exec_text_off` in a temporary copy and proves **both** `bin/noble-witness-check` (`E_NPKG_SECTION_HASH_MISMATCH`) and `noble_npkg_open()` (`E_NPKG_EXEC_TEXT_HASH_MISMATCH`) reject it fail-closed **before** any `PROT_EXEC` mapping is created.
+
+### 3. Two Consumer Trust Modes (LMS Pubkey vs Keyless Pinned `spec_id`)
+
+You can verify `lib/libnoble_crypto.npkg` directly with `bin/noble-witness-check`:
+
+- **Keyless zero-trust (`pins/spec-pins.json`, recommended for consumers who do not want to trust any signing key):**
+
+  ```sh
+  ./bin/noble-witness-check verify-npkg \
+    --npkg lib/libnoble_crypto.npkg \
+    --pinned-spec-manifest pins/spec-pins.json
+  ```
+
+  Enforces full `.npkg` BLAKE3 integrity, ELF64 `PF_X`/`.dynsym` equivalence, `0` unverified RX bytes, and exact 1-to-1 `spec_id` / `abi_id` equality for all 13 exported symbols (`"auth_mode": "pinned_spec_id_zero_key"`).
+
+- **SP 800-208 `LMS_SHAKE_M32_H5` pubkey (`pins/dev-ci-lms-pubkey.json`):**
+
+  ```sh
+  ./bin/noble-witness-check verify-npkg \
+    --npkg lib/libnoble_crypto.npkg \
+    --pubkey-json pins/dev-ci-lms-pubkey.json
+  ```
+
+  > **Honest Key Disclosure:** `pins/dev-ci-lms-pubkey.json` is a deterministic dev/CI alpha signing key, not a hardware HSM root. Use `--pinned-spec-manifest pins/spec-pins.json` for keyless verification or sign with your own HSM root for production distribution.
+
+### 4. Inspect & build the C99 demo directly
+
+Open [`examples/ff-consumer-demo/demo.c`](../examples/ff-consumer-demo/demo.c) to see how `noble_npkg_open()` + `noble_npkg_lookup()` + `noble_npkg_close()` work without `dlopen`, or build via `make`:
+
+```sh
+make -C examples/ff-consumer-demo run
+```
+
+---
+
+## Path 2 — 5-Minute Verifier & Agent (`nix develop` or OCI Container)
+
+Do not trust pre-computed receipts — replay Noble's formal proofs live across **three independent proof kernels** (`nanoda_bin` under strict `8 MiB` stack, `con-ron --verified`, and `leanchecker-paranoid --fresh --from-export`).
+
+### Option A: Native `nix develop`
+
+```sh
+git clone https://github.com/OnixResearch/noble-lang.git
+cd noble-lang
+nix develop
+```
+
+Build the trusted verifier and packager CLIs:
+
+```sh
+cargo build --locked --release -p noble-witness-check -p noble-pcc -p noble-lower --bins
+cargo build --locked --release --manifest-path tools/noble-pack/Cargo.toml --target-dir target/noble-pack
+```
+
+#### 1. Live `--require-replayed` Triple-Kernel Replay of `libnoble_crypto.npkg`
+
+Replays all 13 symbols through `nanoda_bin` (strict `8 MiB` stack), `con-ron`, and `leanchecker-paranoid --fresh`, runs live zero-copy `mmap` KATs, `PROT_NONE` + poisoned-stack ABI fuzzing, and Iroh QUIC hot-swap tamper checks:
+
+```sh
+bun tools/noble-crypto-so/verify-and-smoke.mjs --live-replay
+```
+
+#### 2. `2.43s` `NobleBaseDefs` Fast Delta Option B Check
+
+Runs the full hardened `bwrap` + `prlimit` + `cBPF seccomp` Option B sandbox + all 3 independent kernels on `NobleBaseDefs`-anchored `NobleOptionBDeltaDemo` (plus negative tamper controls):
+
+```sh
+cargo test --offline -p noble-pcc --test option_b_fast_delta_bench -- --nocapture
+```
+
+#### 3. Static TCB Hygiene & Clean-Room Bundle Self-Test
+
+```sh
+./scripts/check-tcb-hygiene.sh
+./tools/noble-release/test-cleanroom.sh
+```
+
+#### 4. AI Agent Skills & MCP Server Entrypoint
+
+List or install Noble's 4 bundled AI agent skills (`noble-spec-authoring`, `noble-nssa-synth`, `noble-proof-scaling`, `noble-boundary-audit`) and launch the untrusted JSON-RPC 2.0 stdio MCP server:
+
+```sh
+./scripts/noble skill list
+./scripts/noble skill show noble-nssa-synth
+./scripts/noble mcp
+```
+
+### Option B: Clean-Room OCI / Docker Verifier Container
+
+Build and run the self-contained verifier image ([`tools/noble-release/Dockerfile.verifier`](../tools/noble-release/Dockerfile.verifier)) on any `x86_64-linux` host with Docker or Podman:
+
+```sh
+docker build -f tools/noble-release/Dockerfile.verifier -t noble-verifier:v0.1-alpha .
+
+# Default: list agent skills + live --require-replayed triple-kernel .npkg replay
+docker run --rm noble-verifier:v0.1-alpha
+
+# Run the 2.43s NobleBaseDefs fast delta Option B check inside the container
+docker run --rm noble-verifier:v0.1-alpha \
+  nix develop --command cargo test --offline -p noble-pcc --test option_b_fast_delta_bench -- --nocapture
+
+# Launch the Noble MCP server over stdio from the container
+docker run --rm -i noble-verifier:v0.1-alpha ./scripts/noble mcp
+```
+
+---
+
+## Reproducible Consumer Bundle Builder
+
+Maintainers and friends can rebuild the exact byte-for-byte consumer tarball (`dist/noble-v0.1-alpha-x86_64-linux-consumer.tar.gz` + `SHA256SUMS`) inside `nix develop`:
+
+```sh
+./tools/noble-release/build-consumer-bundle.sh
+./tools/noble-release/test-cleanroom.sh
+```
