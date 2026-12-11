@@ -1,28 +1,27 @@
 {
-  description = "Noble SSA workspace: 3-crate PCC systems compiler (noble-ssa, noble-pcc, noble-lower) and pinned Lean 4.35 / Bun toolchain";
+  description = "Noble: Proof-Carrying Code substrate, reloc-free .npkg toolchain, and verified ELF/Option B checker";
 
   inputs = {
-    # Retain locked inputs from flake.lock so offline `nix develop` uses the cached nixpkgs + rust-overlay closure.
-    octet.url = "git+ssh://git@github.com/OnixResearch/octet?rev=9d134f00e902586c08bc71e8dc910d305c8dd875";
-    aeneas.url = "github:AeneasVerif/aeneas/1238879f9ea550512096e9bf8bd6fe7407b3eaef";
-    aeneas-lean = {
-      url = "github:AeneasVerif/aeneas/1238879f9ea550512096e9bf8bd6fe7407b3eaef";
-      flake = false;
+    # Direct public GitHub inputs pinned to the exact revisions in `flake.lock` so any
+    # external Linux user can evaluate and build with zero SSH keys while preserving
+    # bit-for-bit offline `/nix/store` cache parity and deterministic `autoPatchelfHook`
+    # output digests on the Lean 4.35.0 verifier closure.
+    nixpkgs.url = "github:NixOS/nixpkgs/9cf7092bdd603554bd8b63c216e8943cf9b12512";
+    rust-overlay = {
+      url = "github:oxalica/rust-overlay/a1d497a9415999853809ba22a7959b1c36dc6554";
+      inputs.nixpkgs.follows = "nixpkgs";
     };
-    cairn.url = "git+ssh://git@github.com/OnixResearch/cairn?rev=15f00875562025e7ea7e0d1f4af24d1a2e2ac06f";
-    nixpkgs.follows = "octet/nixpkgs";
-    rust-overlay.follows = "aeneas/charon/rust-overlay";
   };
 
   outputs =
-    inputs@{
+    {
       self,
       nixpkgs,
       rust-overlay,
-      ...
     }:
     let
       system = "x86_64-linux";
+      nixpkgsRev = "9cf7092bdd603554bd8b63c216e8943cf9b12512";
       pkgs = import nixpkgs {
         inherit system;
         overlays = [ (import rust-overlay) ];
@@ -33,83 +32,29 @@
         inherit pkgs;
         selection = selectionPolicy;
       };
-      # M4/Wave 19/Wave 20 Verifier Provenance Ledger:
+      # M4/Wave 19/Wave 20/Wave 22 Verifier Provenance Ledger:
       # Exact BLAKE3-256 (primary default) + SHA-256 (Nix compatibility) hashes enforced fail-closed
-      # at runtime by `crates/noble-pcc/src/pcc_elf.rs` (`PINNED_LEAN_435_*_BLAKE3` / `*_SHA256`).
+      # at runtime by `crates/noble-pcc/src/pcc_elf/toolchain.rs` (`PINNED_LEAN_435_*_BLAKE3` / `*_SHA256`).
       #
-      # Content-Addressed BLAKE3-Primary Portability Model (Wave 19 + Wave 20):
+      # Content-Addressed BLAKE3-Primary Portability Model:
       # - Tool binaries (`lean`, `libleanshared.so`, `libInit_shared.so`, `leanexport`, `nanoda_bin`,
       #   `con-ron`, `leanchecker-paranoid`) are resolved portably in precedence order:
       #     explicit CLI/API path -> `$NOBLE_TOOLCHAIN_DIR/bin/<tool>` -> sibling `bin/<tool>` -> `PATH` -> Nix fallback.
-      # - Every resolved binary and sibling `.so` MUST match its exact compiled-in BLAKE3-256 digest below;
-      #   any non-`/nix/store/` toolchain root is additionally enforced symlink-free, regular-file-only,
-      #   and non-group/world-writable (`mode & 0o022 == 0`). Thus any `x86_64-linux` host (Nix store
-      #   with any store hash or unpacked release tarball) achieves the identical strict triple-kernel
-      #   `trust_model` with zero host-local store-path hardcoding.
+      # - Every resolved binary and sibling `.so` MUST match its exact compiled-in BLAKE3-256 digest
+      #   recorded in `nix/verifiers.nix`; any non-`/nix/store/` toolchain root is additionally enforced
+      #   symlink-free, regular-file-only, and non-group/world-writable (`mode & 0o022 == 0`).
+      # - Because `nix/lean-release.nix` applies `pkgs.autoPatchelfHook` from the pinned `nixpkgs`
+      #   revision above, any `x86_64-linux` host building `.#lean` reproduces the exact store path and
+      #   byte-for-byte patched binary hashes (unpatched upstream tarball hashes are also recorded in
+      #   `verifierProvenance` for transparent ELF/Nix auditability).
       # - `brittonr/vermilion` is pinned to exact git commit `ce38109a2fa49adefa76c0305236d36d68dc96bf`
       #   and enforced fail-closed by `scripts/verify-vermilion-core.sh` (unless `--allow-unpinned-vermilion`).
-      verifierProvenance = {
-        schema = "noble-verifier-provenance/v1";
-        lean_release = {
-          version = "4.35.0";
-          toolchain = "leanprover/lean4:v4.35.0";
-          upstream_rev = "eb6cafb7290e8bd5f2937522d8d804f58f02bafc";
-          nix_store_prefix = "/nix/store/kwvw84h9r7w0q40d3cm5xgfz0rpv7yzc-noble-lean-release-4.35.0/";
-          binaries = {
-            lean = {
-              rel_path = "bin/lean";
-              blake3 = "5207829387ba5b34576b0f558535ba239d4c5df5dedf78362f563e4da15961cf";
-              sha256 = "f494cd9b0cbe5b85fe87ab98e31b4b1d2b3857db19db4acbfd5eb0c0af39380c";
-              role = "Lean 4.35.0 elaborator & primary kernel";
-            };
-            libleanshared = {
-              rel_path = "lib/lean/libleanshared.so";
-              blake3 = "2f28e96803da9aeab54aa07c680e713ffef2d035dff45a42a109487279913fcc";
-              sha256 = "efef27df56f2197139afe12f1a2b63913a05f1aba81ce88824c44100431ed8c4";
-              role = "Pinned Lean 4.35.0 runtime shared library";
-            };
-            libInit_shared = {
-              rel_path = "lib/lean/libInit_shared.so";
-              blake3 = "f8a0209f2bdd738f170e855cef837e4a78d39e427b82bdd885f53c48573df01e";
-              sha256 = "7831b707e868cee76c353d26649fbd8981b2f4d7e0329af55bbf4fa9e0c69350";
-              role = "Pinned Lean 4.35.0 Init shared library";
-            };
-            leanexport = {
-              rel_path = "bin/leanexport";
-              blake3 = "c5ba6c7e39749e762a15da058986e721774aa0606202a4ef889cad0c12650b70";
-              sha256 = "beb75c89dab5e6e40e781a006fe4340dcca81d5896e61f305e858fea491fc57f";
-              role = "Lean 4 NDJSON proof-term exporter";
-            };
-            nanoda_bin = {
-              rel_path = "bin/nanoda_bin";
-              blake3 = "9b860d9e30bd76204c63772c5a779a6e35a9562b079da3561a960dcad4269983";
-              sha256 = "42c552c48618da739861c1b807240df6b83587ab38b015b69dff0d850ed95770";
-              role = "Independent Rust Lean 4 kernel (strict 8 MiB stack, hard axiom error)";
-              provenance_note = "BLAKE3-primary (SHA-256 Nix-compat) pinned binary in noble-lean-release-4.35.0 closure; from-source flake input tracked";
-            };
-            con_ron = {
-              rel_path = "bin/con-ron";
-              blake3 = "0a43f56c7a3ab6094e8ae02ccaa5fb140946572a625bd1c304a69124b3f7ccd8";
-              sha256 = "6a546cccd55ca70f1b1337baaa1424fab6a98542491b09ab816fcb7b6882db73";
-              role = "Independent Rust Lean 4 kernel (--verified --jobs=1)";
-              provenance_note = "BLAKE3-primary (SHA-256 Nix-compat) pinned binary in noble-lean-release-4.35.0 closure; from-source flake input tracked";
-            };
-            leanchecker_paranoid = {
-              rel_path = "bin/leanchecker-paranoid";
-              blake3 = "92540a60e67f5aae979eb8b3dff18d79fd4d6dd5b7d199aaf5853d70c0469c7c";
-              sha256 = "ff6f621b28bd12e7cf7c3836d80d7f8e5dc9a9661b188a6837ea53044297f8ea";
-              role = "Paranoid fresh-export Lean 4 checker (--fresh --from-export --verbose)";
-              provenance_note = "BLAKE3-primary (SHA-256 Nix-compat) pinned binary in noble-lean-release-4.35.0 closure; from-source flake input tracked";
-            };
-          };
-        };
-        vermilion = {
-          repo = "brittonr/vermilion";
-          expected_rev = "ce38109a2fa49adefa76c0305236d36d68dc96bf";
-          enforced_by = "scripts/verify-vermilion-core.sh";
-          dev_override_flag = "--allow-unpinned-vermilion";
-        };
+      verifiers = import ./nix/verifiers.nix {
+        inherit pkgs lean nixpkgsRev;
+        selection = selectionPolicy;
       };
+      inherit (verifiers) verifierProvenance verifierProvenanceCheck;
+
       # Wave 17: Content-addressed prebuilt Lean 4.35 base `.olean` closure for Option B staging
       # (`crates/noble-pcc/src/release/base_olean_stage.rs`, `NOBLE_PCC_BASE_OLEANS_DIR`).
       # Inputs are strictly the pinned Lean 4.35 toolchain + exact base `.lean` source files so
@@ -268,11 +213,26 @@ EOF
           mainProgram = "noble-execd";
         };
       };
+      noble-agent-firewall = rustPlatform.buildRustPackage {
+        pname = "noble-agent-firewall";
+        version = "0.1.0";
+        src = self;
+        cargoRoot = "tools/noble-agent-firewall";
+        buildAndTestSubdir = "tools/noble-agent-firewall";
+        cargoLock.lockFile = ./tools/noble-agent-firewall/Cargo.lock;
+        meta = {
+          description = "Fail-closed JSON-RPC 2.0 MCP security proxy authenticated by proof-carrying .npkg policy bundles";
+          mainProgram = "noble-agent-firewall";
+        };
+      };
       noble-pack = rustPlatform.buildRustPackage {
         pname = "noble-pack";
         version = "0.1.0";
-        src = ./tools/noble-pack;
+        src = self;
+        cargoRoot = "tools/noble-pack";
+        buildAndTestSubdir = "tools/noble-pack";
         cargoLock.lockFile = ./tools/noble-pack/Cargo.lock;
+        nativeCheckInputs = [ pkgs.bun ];
         meta = {
           description = "Single-file page-aligned proof-carrying .npkg container packer, inspector, SQL projector, and verifier";
           mainProgram = "noble-pack";
@@ -294,13 +254,25 @@ EOF
     {
       inherit verifierProvenance;
       packages.${system} = {
-        inherit rust lean nobleBaseOleans noble-execd noble-pack noble-witness-check;
+        inherit
+          rust
+          lean
+          nobleBaseOleans
+          noble-execd
+          noble-agent-firewall
+          noble-pack
+          noble-witness-check
+          ;
         bun = pkgs.bun;
         b3sum = pkgs.b3sum;
         node = pkgs.nodejs_24;
         wasm-tools = pkgs.wasm-tools;
         binaryen = pkgs.binaryen;
         elan = pkgs.elan;
+      };
+
+      checks.${system} = {
+        verifier-provenance = verifierProvenanceCheck;
       };
 
       devShells.${system}.default = pkgs.mkShell {
@@ -314,6 +286,7 @@ EOF
           pkgs.coreutils
           pkgs.gcc
           pkgs.binutils
+          pkgs.python3
         ];
         shellHook = ''
           unset DYLINT_RUSTFLAGS RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER
