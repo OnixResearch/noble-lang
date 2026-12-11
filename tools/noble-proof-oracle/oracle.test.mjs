@@ -292,6 +292,17 @@ describe("DreamCoder Pattern Distiller (`distill`)", () => {
     expect(ids).toContain("ct-leakage-trace-induction");
     expect(ids).toContain("chunked-byte-cursor-boilerplate");
   });
+
+  test("mines SIMD XMM lane-rotate & per-PC decode combinators from NobleBlake3FastByteProof.lean", () => {
+    const b3Path = path.join(REPO_ROOT, "verification/gpu-lower/proofs/NobleBlake3FastByteProof.lean");
+    const res = runDistill({ lean: b3Path, root: REPO_ROOT });
+    expect(res.schema).toBe("noble-proof-oracle-distill/v1");
+    expect(res.theorem_count).toBeGreaterThan(180);
+    const ids = res.candidate_combinators.map((c) => c.pattern_id);
+    expect(ids).toContain("per-pc-decode-lemmas");
+    expect(ids).toContain("simd-xmm-lane-rotate-algebra");
+    expect(ids).toContain("frame-preservation-chains");
+  });
 });
 
 describe("Terrane-Style Bounded Proof-Review Loop (`review-loop`)", () => {

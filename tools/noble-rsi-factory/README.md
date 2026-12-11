@@ -48,4 +48,17 @@ bun tools/noble-rsi-factory/run-factory-e2e.mjs --record-ledger
 | Negative Control 2 (`neg_stronger_precond_64b`, `64 B` alignment) | `Stage 1 -> Stage 2 -> Stage 3[skipped] -> Merge -> Deny` | **`REJECTED`** (`promoted: false`) | `killed_at_stage: 2`, `E_SUBSUMPTION_STRONGER_PRECONDITION` |
 | Negative Control 3 (slower `wave15_poly1305_mac` vs `wave16_poly1305_fast`) | `Stage 1 -> Stage 2 -> Stage 3 -> Merge -> Deny` | **`REJECTED`** (`promoted: false`) | `killed_at_stage: 3`, `E_RSI_NO_SPEEDUP` (`319.80 ns -> 2,961.52 ns`) |
 
+## Autonomous Multi-Round RSI Campaign (`workflows/noble-rsi-campaign.ncl`, Wave 18)
+
+Orchestrates a bounded, deterministic 3-round self-hosted BLAKE3 (`noble_blake3_compress`) RSI campaign in typed Lattice Nickel (`34` nodes, `6` native `Condition` gates, `3` native `Merge` collectors), connecting `tools/noble-rsi-factory/autonomous-campaign.mjs` with `tools/noble-proof-oracle/noble-proof-oracle.mjs` (`diagnose` + `distill` + `scan`), `M1` subsumption, `noble-pack` (`pack` + `sql-export`), and trusted zero-unsafe `noble-witness-check verify-npkg`:
+
+- **Round 1 (`blake3_compress_v1`, 473 B pure `x86_64+avx2`, 8 B stack):** establishes the verified self-hosted BLAKE3 baseline (`0` mismatches vs `clang 21.1.8 -O3 -march=native`, `0` unverified RX bytes, SQLite catalog exported, ledger seq #1).
+- **Round 2 (`blake3_compress_v2`, 427 B `x86_64+avx2+avx512f+avx512vl`, 8 B stack):** EVEX `vprord` + row-1-fixed diagonalization + off-critical-path message schedule; passes `M1` subsumption, `verify-npkg`, and beats BOTH `v1` and `clang 21.1.8 -O3 -march=native` on pinned CPU 2 AMD Zen 5 (`-46 B` smaller code, atomic slot swap, BLAKE3-chained ledger seq #2, SQLite catalog updated).
+- **Round 3 (`blake3_neg_1bit_rot`, 1-bit tamper `vprord $16 -> $17`):** killed by Stage 1 Zen 5 `PROT_NONE` fast-kill in `< 1 ms` (`E_RSI_FAST_KILL_MISMATCH`), routed via native Lattice `Condition` to live Lean 4.35 `noble-proof-oracle diagnose` (Stages 2–4 skipped, active slot and ledger untouched).
+
+```bash
+# Validate campaign Nickel DAG and run all 3 rounds LIVE via `lattice run --allow-local-effects`
+bun tools/noble-rsi-factory/run-campaign-e2e.mjs
+```
+
 Upstream Friction: none

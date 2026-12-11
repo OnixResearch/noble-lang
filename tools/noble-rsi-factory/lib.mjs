@@ -161,11 +161,119 @@ export const POLY1305_KERNEL_PROFILES = Object.freeze({
   },
 });
 
+/**
+ * Self-hosted BLAKE3 7-round compression profiles backed directly by
+ * `verification/gpu-lower/proofs/NobleBlake3FastByteProof.lean` (Wave 18 Track 3).
+ */
+export const BLAKE3_KERNEL_PROFILES = Object.freeze({
+  blake3_compress_v1: {
+    id: "blake3_compress_v1",
+    kernelFamily: "blake3",
+    label: "Round 1 noble_blake3_compress v1 (473 B pure AVX2 shift-or-shift, 8 B stack)",
+    symbol: "noble_blake3_compress",
+    nssaPath: "kernels/crypto/blake3_compress.nssa",
+    leanPath: "verification/gpu-lower/proofs/NobleBlake3FastByteProof.lean",
+    defName: "blake3CompressV1Chunks",
+    progName: "blake3CompressV1Prog",
+    planName: null,
+    isaRequired: "x86_64+avx2",
+    dossierRel: null,
+    preconditions: {
+      min_buffer_bytes: { ctx: 128, io: 128 },
+      max_input_bytes: 64,
+      required_alignment_bytes: 1,
+      required_isa: ["x86_64", "avx2"],
+      disjoint_buffers: true,
+      custom_predicates: ["op_in_1_2_else_neg44"],
+    },
+    capabilities: ["crypto.blake3.compress"],
+    allowed_clobbers: ["rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11", "rflags"],
+    mutation: null,
+  },
+  blake3_compress_v2: {
+    id: "blake3_compress_v2",
+    kernelFamily: "blake3",
+    label: "Round 2 noble_blake3_compress v2 (427 B AVX2+AVX-512VL EVEX vprord + row-1-fixed, 8 B stack)",
+    symbol: "noble_blake3_compress",
+    nssaPath: "kernels/crypto/blake3_compress.nssa",
+    leanPath: "verification/gpu-lower/proofs/NobleBlake3FastByteProof.lean",
+    defName: "blake3CompressFastChunks",
+    progName: "blake3CompressFastProg",
+    planName: null,
+    isaRequired: "x86_64+avx2+avx512f+avx512vl",
+    dossierRel: null,
+    preconditions: {
+      min_buffer_bytes: { ctx: 128, io: 128 },
+      max_input_bytes: 64,
+      required_alignment_bytes: 1,
+      required_isa: ["x86_64", "avx2"],
+      disjoint_buffers: true,
+      custom_predicates: ["op_in_1_2_else_neg44"],
+    },
+    capabilities: ["crypto.blake3.compress"],
+    allowed_clobbers: ["rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11", "rflags"],
+    mutation: null,
+  },
+  blake3_neg_1bit_rot: {
+    id: "blake3_neg_1bit_rot",
+    kernelFamily: "blake3",
+    label: "Round 3 Negative Control: 1-bit flip in blake3CompressFastChunks[0x08b] (vprord $16 -> $17)",
+    symbol: "noble_blake3_compress",
+    nssaPath: "kernels/crypto/blake3_compress.nssa",
+    leanPath: "verification/gpu-lower/proofs/NobleBlake3FastByteProof.lean",
+    defName: "blake3CompressFastChunks",
+    progName: "blake3CompressFastProg",
+    planName: null,
+    isaRequired: "x86_64+avx2+avx512f+avx512vl",
+    dossierRel: null,
+    preconditions: {
+      min_buffer_bytes: { ctx: 128, io: 128 },
+      max_input_bytes: 64,
+      required_alignment_bytes: 1,
+      required_isa: ["x86_64", "avx2"],
+      disjoint_buffers: true,
+      custom_predicates: ["op_in_1_2_else_neg44"],
+    },
+    capabilities: ["crypto.blake3.compress"],
+    allowed_clobbers: ["rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11", "rflags"],
+    mutation: { kind: "flip_bit", offset: 0x8b, xor_mask: 0x01 },
+  },
+  blake3_neg_stronger_precond: {
+    id: "blake3_neg_stronger_precond",
+    kernelFamily: "blake3",
+    label: "Negative Control: BLAKE3 candidate strengthening required_alignment_bytes 1 -> 64",
+    symbol: "noble_blake3_compress",
+    nssaPath: "kernels/crypto/blake3_compress.nssa",
+    leanPath: "verification/gpu-lower/proofs/NobleBlake3FastByteProof.lean",
+    defName: "blake3CompressFastChunks",
+    progName: "blake3CompressFastProg",
+    planName: null,
+    isaRequired: "x86_64+avx2+avx512f+avx512vl",
+    dossierRel: null,
+    preconditions: {
+      min_buffer_bytes: { ctx: 128, io: 128 },
+      max_input_bytes: 64,
+      required_alignment_bytes: 64,
+      required_isa: ["x86_64", "avx2"],
+      disjoint_buffers: true,
+      custom_predicates: ["op_in_1_2_else_neg44"],
+    },
+    capabilities: ["crypto.blake3.compress"],
+    allowed_clobbers: ["rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11", "rflags"],
+    mutation: null,
+  },
+});
+
+export const ALL_KERNEL_PROFILES = Object.freeze({
+  ...POLY1305_KERNEL_PROFILES,
+  ...BLAKE3_KERNEL_PROFILES,
+});
+
 export function getProfile(profileId) {
-  const p = POLY1305_KERNEL_PROFILES[profileId];
+  const p = ALL_KERNEL_PROFILES[profileId];
   if (!p) {
     throw new Error(
-      `Unknown RSI profile '${profileId}'; expected one of: ${Object.keys(POLY1305_KERNEL_PROFILES).join(", ")}`,
+      `Unknown RSI profile '${profileId}'; expected one of: ${Object.keys(ALL_KERNEL_PROFILES).join(", ")}`,
     );
   }
   return p;
@@ -203,15 +311,27 @@ export function ensureZen5ScreenBin(outRoot) {
   const binDir = path.join(outRoot, "bin");
   fs.mkdirSync(binDir, { recursive: true });
   const binPath = path.join(binDir, "zen5_rsi_screen");
+  const refObjPath = path.join(binDir, "clang_blake3_ref.o");
   const srcPath = path.join(FACTORY_DIR, "zen5_rsi_screen.c");
+  const refSrcPath = path.join(FACTORY_DIR, "clang_blake3_ref.c");
   const needBuild =
     !fs.existsSync(binPath) ||
-    fs.statSync(srcPath).mtimeMs > fs.statSync(binPath).mtimeMs;
+    !fs.existsSync(refObjPath) ||
+    fs.statSync(srcPath).mtimeMs > fs.statSync(binPath).mtimeMs ||
+    fs.statSync(refSrcPath).mtimeMs > fs.statSync(binPath).mtimeMs;
   if (needBuild) {
     const clang = findClangBin();
+    const refRes = spawnSync(
+      clang,
+      ["-std=c99", "-O3", "-march=native", "-Wall", "-Wextra", "-Werror", "-c", refSrcPath, "-o", refObjPath],
+      { encoding: "utf8", env: { ...process.env, NIX_ENFORCE_NO_NATIVE: "0" } },
+    );
+    if (refRes.status !== 0) {
+      throw new Error(`Failed compiling clang_blake3_ref.c:\n${refRes.stdout}\n${refRes.stderr}`);
+    }
     const res = spawnSync(
       clang,
-      ["-std=c99", "-O2", "-Wall", "-Wextra", "-Werror", srcPath, "-o", binPath],
+      ["-std=c99", "-O2", "-Wall", "-Wextra", "-Werror", srcPath, refObjPath, "-o", binPath],
       { encoding: "utf8" },
     );
     if (res.status !== 0) {

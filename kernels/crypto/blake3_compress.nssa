@@ -1,0 +1,468 @@
+// BLAKE3 7-Round Cryptographic Compression Function (Official BLAKE3 Spec §2.1 & §2.2).
+//
+// Self-hosted content-addressing hash compression waist in Noble SSA (`.nssa`).
+// Certified down to exact x86-64+AVX2 (`noble_blake3_v1_avx2`, 473 B) and
+// x86-64+AVX2+AVX-512VL (`noble_blake3_compress`, 427 B, 8 B static stack) machine
+// bytes in `verification/gpu-lower/proofs/NobleBlake3FastByteProof.lean`.
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   fn noble_blake3_compress(buf.u8 %ctx, buf.u8 %io, %op: i64, %len: i64) -> i64
+//   %ctx : writable 128 B
+//     [0..32)    8 x u32 LE chaining value cv[0..7]
+//     [32..40)   u64 LE block counter (t0 at [32..36), t1 at [36..40))
+//     [40..44)   u32 LE block_len (0..64)
+//     [44..48)   u32 LE domain separation flags
+//     [48..128)  reserved (untouched by fast SIMD kernels)
+//   %io  : writable 128 B
+//     [0..64)    16 x u32 LE input block words m[0..15] (read-only)
+//     [64..128)  16 x u32 LE output words out[0..15] (op 1: 64 B; op 2: 32 B cv at [64..96))
+//   %op  : 1 = COMPRESS_FULL (writes 64 B out[0..15] to %io[64..128), returns 64)
+//          2 = COMPRESS_CV   (writes 32 B out[0..7]  to %io[64..96),  returns 32)
+//          any other %op returns -44 with zero memory mutation.
+@pre writable_const 0 128
+@pre writable_const 1 128
+fn noble_blake3_compress(buf.u8 %ctx, buf.u8 %io, %op: i64, %len: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c4 = const 4
+  %c7 = const 7
+  %c8 = const 8
+  %c12 = const 12
+  %c16 = const 16
+  %c20 = const 20
+  %c24 = const 24
+  %c25 = const 25
+  %c28 = const 28
+  %c32 = const 32
+  %c36 = const 36
+  %c40 = const 40
+  %c44 = const 44
+  %c48 = const 48
+  %c52 = const 52
+  %c56 = const 56
+  %c60 = const 60
+  %c64 = const 64
+  %c68 = const 68
+  %c72 = const 72
+  %c76 = const 76
+  %c80 = const 80
+  %c84 = const 84
+  %c88 = const 88
+  %c92 = const 92
+  %c96 = const 96
+  %c100 = const 100
+  %c104 = const 104
+  %c108 = const 108
+  %c112 = const 112
+  %c116 = const 116
+  %c120 = const 120
+  %c124 = const 124
+  %m32 = const 0xffffffff
+
+  // Official BLAKE3 IV[0..3] (SHA-256 initial hash constants).
+  %iv0 = const 0x6a09e667
+  %iv1 = const 0xbb67ae85
+  %iv2 = const 0x3c6ef372
+  %iv3 = const 0xa54ff53a
+
+  let mut %rc = -44
+  let mut %run = 0
+  %is_op1 = i64.eq %op, %c1
+  %is_op2 = i64.eq %op, %c2
+  %op_ok = i64.or %is_op1, %is_op2
+
+  if %op_ok {
+    %run = copy %c1
+  } else {
+  }
+
+  if %run {
+    // Load chaining value cv[0..7] and metadata (t0, t1, block_len, flags).
+    %cv0 = buf.load.u32 %ctx, %c0
+    %cv1 = buf.load.u32 %ctx, %c4
+    %cv2 = buf.load.u32 %ctx, %c8
+    %cv3 = buf.load.u32 %ctx, %c12
+    %cv4 = buf.load.u32 %ctx, %c16
+    %cv5 = buf.load.u32 %ctx, %c20
+    %cv6 = buf.load.u32 %ctx, %c24
+    %cv7 = buf.load.u32 %ctx, %c28
+    %t0 = buf.load.u32 %ctx, %c32
+    %t1 = buf.load.u32 %ctx, %c36
+    %blen = buf.load.u32 %ctx, %c40
+    %flags = buf.load.u32 %ctx, %c44
+
+    // Initialize 16-word working state v[0..15].
+    let mut %v0 = %cv0
+    let mut %v1 = %cv1
+    let mut %v2 = %cv2
+    let mut %v3 = %cv3
+    let mut %v4 = %cv4
+    let mut %v5 = %cv5
+    let mut %v6 = %cv6
+    let mut %v7 = %cv7
+    let mut %v8 = %iv0
+    let mut %v9 = %iv1
+    let mut %v10 = %iv2
+    let mut %v11 = %iv3
+    let mut %v12 = %t0
+    let mut %v13 = %t1
+    let mut %v14 = %blen
+    let mut %v15 = %flags
+
+    // Load 16 message words m[0..15] from %io[0..64).
+    let mut %m0 = buf.load.u32 %io, %c0
+    let mut %m1 = buf.load.u32 %io, %c4
+    let mut %m2 = buf.load.u32 %io, %c8
+    let mut %m3 = buf.load.u32 %io, %c12
+    let mut %m4 = buf.load.u32 %io, %c16
+    let mut %m5 = buf.load.u32 %io, %c20
+    let mut %m6 = buf.load.u32 %io, %c24
+    let mut %m7 = buf.load.u32 %io, %c28
+    let mut %m8 = buf.load.u32 %io, %c32
+    let mut %m9 = buf.load.u32 %io, %c36
+    let mut %m10 = buf.load.u32 %io, %c40
+    let mut %m11 = buf.load.u32 %io, %c44
+    let mut %m12 = buf.load.u32 %io, %c48
+    let mut %m13 = buf.load.u32 %io, %c52
+    let mut %m14 = buf.load.u32 %io, %c56
+    let mut %m15 = buf.load.u32 %io, %c60
+
+    // 7 rounds of BLAKE3 compression (4 column G + 4 diagonal G + MSG_PERMUTATION).
+    for %r in 0..%c7 {
+      // Column 0: G(0, 4, 8, 12, m0, m1)
+      %a0_0 = i64.add %v0, %v4
+      %a0_1 = i64.add %a0_0, %m0
+      %v0 = i64.and %a0_1, %m32
+      %d0_0 = i64.xor %v12, %v0
+      %d0_r = i64.shr %d0_0, %c16
+      %d0_l = i64.shl %d0_0, %c16
+      %d0_o = i64.or %d0_r, %d0_l
+      %v12 = i64.and %d0_o, %m32
+      %c0_0 = i64.add %v8, %v12
+      %v8 = i64.and %c0_0, %m32
+      %b0_0 = i64.xor %v4, %v8
+      %b0_r = i64.shr %b0_0, %c12
+      %b0_l = i64.shl %b0_0, %c20
+      %b0_o = i64.or %b0_r, %b0_l
+      %v4 = i64.and %b0_o, %m32
+      %a0_2 = i64.add %v0, %v4
+      %a0_3 = i64.add %a0_2, %m1
+      %v0 = i64.and %a0_3, %m32
+      %d0_1 = i64.xor %v12, %v0
+      %d0_r2 = i64.shr %d0_1, %c8
+      %d0_l2 = i64.shl %d0_1, %c24
+      %d0_o2 = i64.or %d0_r2, %d0_l2
+      %v12 = i64.and %d0_o2, %m32
+      %c0_1 = i64.add %v8, %v12
+      %v8 = i64.and %c0_1, %m32
+      %b0_1 = i64.xor %v4, %v8
+      %b0_r2 = i64.shr %b0_1, %c7
+      %b0_l2 = i64.shl %b0_1, %c25
+      %b0_o2 = i64.or %b0_r2, %b0_l2
+      %v4 = i64.and %b0_o2, %m32
+
+      // Column 1: G(1, 5, 9, 13, m2, m3)
+      %a1_0 = i64.add %v1, %v5
+      %a1_1 = i64.add %a1_0, %m2
+      %v1 = i64.and %a1_1, %m32
+      %d1_0 = i64.xor %v13, %v1
+      %d1_r = i64.shr %d1_0, %c16
+      %d1_l = i64.shl %d1_0, %c16
+      %d1_o = i64.or %d1_r, %d1_l
+      %v13 = i64.and %d1_o, %m32
+      %c1_0 = i64.add %v9, %v13
+      %v9 = i64.and %c1_0, %m32
+      %b1_0 = i64.xor %v5, %v9
+      %b1_r = i64.shr %b1_0, %c12
+      %b1_l = i64.shl %b1_0, %c20
+      %b1_o = i64.or %b1_r, %b1_l
+      %v5 = i64.and %b1_o, %m32
+      %a1_2 = i64.add %v1, %v5
+      %a1_3 = i64.add %a1_2, %m3
+      %v1 = i64.and %a1_3, %m32
+      %d1_1 = i64.xor %v13, %v1
+      %d1_r2 = i64.shr %d1_1, %c8
+      %d1_l2 = i64.shl %d1_1, %c24
+      %d1_o2 = i64.or %d1_r2, %d1_l2
+      %v13 = i64.and %d1_o2, %m32
+      %c1_1 = i64.add %v9, %v13
+      %v9 = i64.and %c1_1, %m32
+      %b1_1 = i64.xor %v5, %v9
+      %b1_r2 = i64.shr %b1_1, %c7
+      %b1_l2 = i64.shl %b1_1, %c25
+      %b1_o2 = i64.or %b1_r2, %b1_l2
+      %v5 = i64.and %b1_o2, %m32
+
+      // Column 2: G(2, 6, 10, 14, m4, m5)
+      %a2_0 = i64.add %v2, %v6
+      %a2_1 = i64.add %a2_0, %m4
+      %v2 = i64.and %a2_1, %m32
+      %d2_0 = i64.xor %v14, %v2
+      %d2_r = i64.shr %d2_0, %c16
+      %d2_l = i64.shl %d2_0, %c16
+      %d2_o = i64.or %d2_r, %d2_l
+      %v14 = i64.and %d2_o, %m32
+      %c2_0 = i64.add %v10, %v14
+      %v10 = i64.and %c2_0, %m32
+      %b2_0 = i64.xor %v6, %v10
+      %b2_r = i64.shr %b2_0, %c12
+      %b2_l = i64.shl %b2_0, %c20
+      %b2_o = i64.or %b2_r, %b2_l
+      %v6 = i64.and %b2_o, %m32
+      %a2_2 = i64.add %v2, %v6
+      %a2_3 = i64.add %a2_2, %m5
+      %v2 = i64.and %a2_3, %m32
+      %d2_1 = i64.xor %v14, %v2
+      %d2_r2 = i64.shr %d2_1, %c8
+      %d2_l2 = i64.shl %d2_1, %c24
+      %d2_o2 = i64.or %d2_r2, %d2_l2
+      %v14 = i64.and %d2_o2, %m32
+      %c2_1 = i64.add %v10, %v14
+      %v10 = i64.and %c2_1, %m32
+      %b2_1 = i64.xor %v6, %v10
+      %b2_r2 = i64.shr %b2_1, %c7
+      %b2_l2 = i64.shl %b2_1, %c25
+      %b2_o2 = i64.or %b2_r2, %b2_l2
+      %v6 = i64.and %b2_o2, %m32
+
+      // Column 3: G(3, 7, 11, 15, m6, m7)
+      %a3_0 = i64.add %v3, %v7
+      %a3_1 = i64.add %a3_0, %m6
+      %v3 = i64.and %a3_1, %m32
+      %d3_0 = i64.xor %v15, %v3
+      %d3_r = i64.shr %d3_0, %c16
+      %d3_l = i64.shl %d3_0, %c16
+      %d3_o = i64.or %d3_r, %d3_l
+      %v15 = i64.and %d3_o, %m32
+      %c3_0 = i64.add %v11, %v15
+      %v11 = i64.and %c3_0, %m32
+      %b3_0 = i64.xor %v7, %v11
+      %b3_r = i64.shr %b3_0, %c12
+      %b3_l = i64.shl %b3_0, %c20
+      %b3_o = i64.or %b3_r, %b3_l
+      %v7 = i64.and %b3_o, %m32
+      %a3_2 = i64.add %v3, %v7
+      %a3_3 = i64.add %a3_2, %m7
+      %v3 = i64.and %a3_3, %m32
+      %d3_1 = i64.xor %v15, %v3
+      %d3_r2 = i64.shr %d3_1, %c8
+      %d3_l2 = i64.shl %d3_1, %c24
+      %d3_o2 = i64.or %d3_r2, %d3_l2
+      %v15 = i64.and %d3_o2, %m32
+      %c3_1 = i64.add %v11, %v15
+      %v11 = i64.and %c3_1, %m32
+      %b3_1 = i64.xor %v7, %v11
+      %b3_r2 = i64.shr %b3_1, %c7
+      %b3_l2 = i64.shl %b3_1, %c25
+      %b3_o2 = i64.or %b3_r2, %b3_l2
+      %v7 = i64.and %b3_o2, %m32
+
+      // Diagonal 0: G(0, 5, 10, 15, m8, m9)
+      %a4_0 = i64.add %v0, %v5
+      %a4_1 = i64.add %a4_0, %m8
+      %v0 = i64.and %a4_1, %m32
+      %d4_0 = i64.xor %v15, %v0
+      %d4_r = i64.shr %d4_0, %c16
+      %d4_l = i64.shl %d4_0, %c16
+      %d4_o = i64.or %d4_r, %d4_l
+      %v15 = i64.and %d4_o, %m32
+      %c4_0 = i64.add %v10, %v15
+      %v10 = i64.and %c4_0, %m32
+      %b4_0 = i64.xor %v5, %v10
+      %b4_r = i64.shr %b4_0, %c12
+      %b4_l = i64.shl %b4_0, %c20
+      %b4_o = i64.or %b4_r, %b4_l
+      %v5 = i64.and %b4_o, %m32
+      %a4_2 = i64.add %v0, %v5
+      %a4_3 = i64.add %a4_2, %m9
+      %v0 = i64.and %a4_3, %m32
+      %d4_1 = i64.xor %v15, %v0
+      %d4_r2 = i64.shr %d4_1, %c8
+      %d4_l2 = i64.shl %d4_1, %c24
+      %d4_o2 = i64.or %d4_r2, %d4_l2
+      %v15 = i64.and %d4_o2, %m32
+      %c4_1 = i64.add %v10, %v15
+      %v10 = i64.and %c4_1, %m32
+      %b4_1 = i64.xor %v5, %v10
+      %b4_r2 = i64.shr %b4_1, %c7
+      %b4_l2 = i64.shl %b4_1, %c25
+      %b4_o2 = i64.or %b4_r2, %b4_l2
+      %v5 = i64.and %b4_o2, %m32
+
+      // Diagonal 1: G(1, 6, 11, 12, m10, m11)
+      %a5_0 = i64.add %v1, %v6
+      %a5_1 = i64.add %a5_0, %m10
+      %v1 = i64.and %a5_1, %m32
+      %d5_0 = i64.xor %v12, %v1
+      %d5_r = i64.shr %d5_0, %c16
+      %d5_l = i64.shl %d5_0, %c16
+      %d5_o = i64.or %d5_r, %d5_l
+      %v12 = i64.and %d5_o, %m32
+      %c5_0 = i64.add %v11, %v12
+      %v11 = i64.and %c5_0, %m32
+      %b5_0 = i64.xor %v6, %v11
+      %b5_r = i64.shr %b5_0, %c12
+      %b5_l = i64.shl %b5_0, %c20
+      %b5_o = i64.or %b5_r, %b5_l
+      %v6 = i64.and %b5_o, %m32
+      %a5_2 = i64.add %v1, %v6
+      %a5_3 = i64.add %a5_2, %m11
+      %v1 = i64.and %a5_3, %m32
+      %d5_1 = i64.xor %v12, %v1
+      %d5_r2 = i64.shr %d5_1, %c8
+      %d5_l2 = i64.shl %d5_1, %c24
+      %d5_o2 = i64.or %d5_r2, %d5_l2
+      %v12 = i64.and %d5_o2, %m32
+      %c5_1 = i64.add %v11, %v12
+      %v11 = i64.and %c5_1, %m32
+      %b5_1 = i64.xor %v6, %v11
+      %b5_r2 = i64.shr %b5_1, %c7
+      %b5_l2 = i64.shl %b5_1, %c25
+      %b5_o2 = i64.or %b5_r2, %b5_l2
+      %v6 = i64.and %b5_o2, %m32
+
+      // Diagonal 2: G(2, 7, 8, 13, m12, m13)
+      %a6_0 = i64.add %v2, %v7
+      %a6_1 = i64.add %a6_0, %m12
+      %v2 = i64.and %a6_1, %m32
+      %d6_0 = i64.xor %v13, %v2
+      %d6_r = i64.shr %d6_0, %c16
+      %d6_l = i64.shl %d6_0, %c16
+      %d6_o = i64.or %d6_r, %d6_l
+      %v13 = i64.and %d6_o, %m32
+      %c6_0 = i64.add %v8, %v13
+      %v8 = i64.and %c6_0, %m32
+      %b6_0 = i64.xor %v7, %v8
+      %b6_r = i64.shr %b6_0, %c12
+      %b6_l = i64.shl %b6_0, %c20
+      %b6_o = i64.or %b6_r, %b6_l
+      %v7 = i64.and %b6_o, %m32
+      %a6_2 = i64.add %v2, %v7
+      %a6_3 = i64.add %a6_2, %m13
+      %v2 = i64.and %a6_3, %m32
+      %d6_1 = i64.xor %v13, %v2
+      %d6_r2 = i64.shr %d6_1, %c8
+      %d6_l2 = i64.shl %d6_1, %c24
+      %d6_o2 = i64.or %d6_r2, %d6_l2
+      %v13 = i64.and %d6_o2, %m32
+      %c6_1 = i64.add %v8, %v13
+      %v8 = i64.and %c6_1, %m32
+      %b6_1 = i64.xor %v7, %v8
+      %b6_r2 = i64.shr %b6_1, %c7
+      %b6_l2 = i64.shl %b6_1, %c25
+      %b6_o2 = i64.or %b6_r2, %b6_l2
+      %v7 = i64.and %b6_o2, %m32
+
+      // Diagonal 3: G(3, 4, 9, 14, m14, m15)
+      %a7_0 = i64.add %v3, %v4
+      %a7_1 = i64.add %a7_0, %m14
+      %v3 = i64.and %a7_1, %m32
+      %d7_0 = i64.xor %v14, %v3
+      %d7_r = i64.shr %d7_0, %c16
+      %d7_l = i64.shl %d7_0, %c16
+      %d7_o = i64.or %d7_r, %d7_l
+      %v14 = i64.and %d7_o, %m32
+      %c7_0 = i64.add %v9, %v14
+      %v9 = i64.and %c7_0, %m32
+      %b7_0 = i64.xor %v4, %v9
+      %b7_r = i64.shr %b7_0, %c12
+      %b7_l = i64.shl %b7_0, %c20
+      %b7_o = i64.or %b7_r, %b7_l
+      %v4 = i64.and %b7_o, %m32
+      %a7_2 = i64.add %v3, %v4
+      %a7_3 = i64.add %a7_2, %m15
+      %v3 = i64.and %a7_3, %m32
+      %d7_1 = i64.xor %v14, %v3
+      %d7_r2 = i64.shr %d7_1, %c8
+      %d7_l2 = i64.shl %d7_1, %c24
+      %d7_o2 = i64.or %d7_r2, %d7_l2
+      %v14 = i64.and %d7_o2, %m32
+      %c7_1 = i64.add %v9, %v14
+      %v9 = i64.and %c7_1, %m32
+      %b7_1 = i64.xor %v4, %v9
+      %b7_r2 = i64.shr %b7_1, %c7
+      %b7_l2 = i64.shl %b7_1, %c25
+      %b7_o2 = i64.or %b7_r2, %b7_l2
+      %v4 = i64.and %b7_o2, %m32
+
+      // Permute message words: [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8]
+      %pm0 = copy %m2
+      %pm1 = copy %m6
+      %pm2 = copy %m3
+      %pm3 = copy %m10
+      %pm4 = copy %m7
+      %pm5 = copy %m0
+      %pm6 = copy %m4
+      %pm7 = copy %m13
+      %pm8 = copy %m1
+      %pm9 = copy %m11
+      %pm10 = copy %m12
+      %pm11 = copy %m5
+      %pm12 = copy %m9
+      %pm13 = copy %m14
+      %pm14 = copy %m15
+      %pm15 = copy %m8
+      %m0 = copy %pm0
+      %m1 = copy %pm1
+      %m2 = copy %pm2
+      %m3 = copy %pm3
+      %m4 = copy %pm4
+      %m5 = copy %pm5
+      %m6 = copy %pm6
+      %m7 = copy %pm7
+      %m8 = copy %pm8
+      %m9 = copy %pm9
+      %m10 = copy %pm10
+      %m11 = copy %pm11
+      %m12 = copy %pm12
+      %m13 = copy %pm13
+      %m14 = copy %pm14
+      %m15 = copy %pm15
+    }
+
+    // Finalize: out[0..7] = v[0..7] ^ v[8..15], out[8..15] = v[8..15] ^ cv[0..7]
+    %o0 = i64.xor %v0, %v8
+    %o1 = i64.xor %v1, %v9
+    %o2 = i64.xor %v2, %v10
+    %o3 = i64.xor %v3, %v11
+    %o4 = i64.xor %v4, %v12
+    %o5 = i64.xor %v5, %v13
+    %o6 = i64.xor %v6, %v14
+    %o7 = i64.xor %v7, %v15
+
+    buf.store.u32 %io, %c64, %o0
+    buf.store.u32 %io, %c68, %o1
+    buf.store.u32 %io, %c72, %o2
+    buf.store.u32 %io, %c76, %o3
+    buf.store.u32 %io, %c80, %o4
+    buf.store.u32 %io, %c84, %o5
+    buf.store.u32 %io, %c88, %o6
+    buf.store.u32 %io, %c92, %o7
+
+    if %is_op1 {
+      %o8 = i64.xor %v8, %cv0
+      %o9 = i64.xor %v9, %cv1
+      %o10 = i64.xor %v10, %cv2
+      %o11 = i64.xor %v11, %cv3
+      %o12 = i64.xor %v12, %cv4
+      %o13 = i64.xor %v13, %cv5
+      %o14 = i64.xor %v14, %cv6
+      %o15 = i64.xor %v15, %cv7
+      buf.store.u32 %io, %c96, %o8
+      buf.store.u32 %io, %c100, %o9
+      buf.store.u32 %io, %c104, %o10
+      buf.store.u32 %io, %c108, %o11
+      buf.store.u32 %io, %c112, %o12
+      buf.store.u32 %io, %c116, %o13
+      buf.store.u32 %io, %c120, %o14
+      buf.store.u32 %io, %c124, %o15
+      %rc = copy %c64
+    } else {
+      %rc = copy %c32
+    }
+  } else {
+  }
+
+  ret %rc
+}

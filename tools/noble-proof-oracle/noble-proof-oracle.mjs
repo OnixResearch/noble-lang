@@ -1237,10 +1237,17 @@ export function suggestCombinatorsForDiagnostic(diag, catalog) {
 const DISTILL_PATTERNS = [
   {
     pattern_id: "per-pc-decode-lemmas",
-    regex: /^(?:private\s+)?theorem\s+dec_0x[0-9a-fA-F]+/gm,
+    regex: /^(?:private\s+)?theorem\s+dec_(?:[a-z0-9]+_)?0x[0-9a-fA-F]+/gm,
     existing_combinator: "NobleOptionBTactics.noble_chunkCursor_step_sound",
     est_loc_per_hit: 1,
-    suggestion: "Replace repeated per-offset `dec_0x...` decode lemmas with chunked cursor steps via `noble_chunkCursor_step_sound`.",
+    suggestion: "Replace repeated per-offset `dec_*0x...` decode lemmas with chunked cursor steps via `noble_chunkCursor_step_sound`.",
+  },
+  {
+    pattern_id: "simd-xmm-lane-rotate-algebra",
+    regex: /\b(xmmOfDwords|xmmRotr32|xmmRotl32|xmmShufD|xmmShufPs|BitVec\.rotateRight|BitVec\.rotateLeft)\b/g,
+    existing_combinator: "NobleOptionBTactics.noble_bv64_rotr_rotl_inv",
+    est_loc_per_hit: 2,
+    suggestion: "Reuse shared XMM lane-wise rotate/shuffle normalization combinators (`xmmRotr32_ofDwords`, `ushr_or_shl_eq_rotateRight`, `noble_bv64_rotr_rotl_inv`) across ChaCha20/BLAKE3 SIMD byte proofs.",
   },
   {
     pattern_id: "bv64-toNat-eq-boilerplate",
