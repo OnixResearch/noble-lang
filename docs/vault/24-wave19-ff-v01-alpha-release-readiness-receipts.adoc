@@ -1,0 +1,30 @@
+= Wave 19 Receipts: Friends & Family v0.1-alpha Release Readiness (Portable SHA-256 Toolchain, Keyless Pinned-Spec Mode, Clean-Room Bundle, Scope Card)
+:scope: noble
+:revdate: 2026-12-10
+:status: verified
+
+== 1. Executive Summary
+
+Wave 19 closed Blockers 1, 3, and 4 for Friends & Family `v0.1-alpha` onboarding across 3 parallel tracks with zero conflicts and zero soundness weakening:
+
+1. **Track 1 — Portable Content-Addressed SHA-256 Toolchain & Keyless `--pinned-spec-id` Mode (`8ee79fb5`):**
+   - Replaced single-host Nix store prefix hardcoding in `crates/noble-pcc/src/{pcc_elf.rs,release/custody.rs}` with FCIS SHA-256 content-addressed tool resolution (`explicit -> $NOBLE_TOOLCHAIN_DIR/bin -> sibling of lean -> PATH -> fallback`) enforcing exact compiled-in SHA-256 digests on all 7 verifier binaries/shared libraries plus strict `O_NOFOLLOW` regular-file, foreign-UID, and non-writable directory (`mode & 0o022 == 0`) checks on relocated roots.
+   - Added `crates/noble-pcc/tests/portable_toolchain_relocation.rs` verifying strict `PinnedRelease` on a relocated private `0o755` toolchain directory outside the Nix store alongside 1-bit tamper (`lean`, `nanoda_bin`, `libleanshared.so`), `0o777`/`0o775` writable-dir, and symlink fail-closed rejections.
+   - Added keyless zero-trust verification to `noble-witness-check verify-npkg` (`--pinned-spec-id <sym>=<blake3>` and strict-JSON `--pinned-spec-manifest <path>` with schema `"noble-pinned-spec-manifest/v1"`, emitting `"auth_mode": "pinned_spec_id_zero_key"` and enforcing 1-to-1 symbol/spec/ABI parity fail-closed without requiring a human LMS key ceremony).
+   - Removed host-specific Bun/tool store literals from `scripts/noble` and exported `NOBLE_TOOLCHAIN_DIR` in `flake.nix` `devShells.x86_64-linux.default`.
+2. **Track 2 — Clean-Room 60-Second Consumer Bundle, OCI Verifier Recipe & 2-Path Quickstart (`671a5651`):**
+   - Added zero-dependency C99 consumer demo `examples/ff-consumer-demo/{demo.c,Makefile,README.md}` executing RFC 8439 §2.8.2 AEAD `seal`/`open` + tamper zero-wipe, ML-KEM-1024 core pipeline, and ML-DSA-87 verify pipeline directly from `libnoble_crypto.npkg` via `noble_npkg_open()` zero-copy `mmap` (`0 dlopen`, `0 -ldl`).
+   - Added reproducible bundle builder `tools/noble-release/{build-consumer-bundle.sh,prepare-bundle-artifacts.mjs,verify-and-run.sh,Dockerfile.verifier,test-cleanroom.sh}` and `docs/QUICKSTART.md`.
+   - **Live Integrated Clean-Room Proof (`test-cleanroom.sh`, `bwrap+ro-bundle+env-i`, repo invisible inside sandbox):** PASS in **`686 ms`** (`1,007,869 B` reproducible tarball, zero host-local paths): LMS pubkey check PASS, native keyless `--pinned-spec-manifest` (`auth_mode=pinned_spec_id_zero_key`, `13/13` symbols) PASS, stock `gcc` compile & zero-copy `mmap` execution PASS, and 1-bit tamper rejected fail-closed by LMS check (`E_NPKG_SECTION_HASH_MISMATCH`), keyless `--pinned-spec-manifest` (`E_NPKG_SECTION_HASH_MISMATCH`), and `noble_npkg_open()` (`E_NPKG_EXEC_TEXT_HASH_MISMATCH` before `PROT_EXEC`).
+3. **Track 3 — One-Page Honest `v0.1-alpha` Scope Card & Friends & Family `README.md` (`6b8bb69c`):**
+   - Created `docs/SCOPE_CARD.md` (70 lines: supported platforms, zero-trust triple-kernel guarantees, zero-trust math vs optional LMS spec-rotation key story, explicit `v0.1-alpha` limits and PQC scope boundaries, and 3 adversarial break tests).
+   - Refreshed `README.md` top fold into a 60-second Consumer / 5-minute Verifier front door synced to exact Wave 18/19 live TCB metrics (`39,983` live Option B Rust prod LOC, `17,647` `noble-pcc` prod LOC, `2.43s` `NobleBaseDefs` live triple-kernel replay, `13`-symbol `12,540 B` `libnoble_crypto.npkg`, `54.89 ns` self-hosted `noble_blake3_compress`).
+
+== 2. Integrated Gate Summary
+
+* `./scripts/check-tcb-hygiene.sh`: **10/10 PASS** (`prod_loc=17647 <= 17659`, `0` stray `.olean`s, `0 #[allow]`).
+* `bun scripts/check-tcb-rule-ledger.mjs`: **PASS** (`30` rules, `74` symbols, `102` tests, `31` bedrock files, `tcb_lock_verified: true`).
+* `cargo-octet check`: **`Errors: 0`** across all 4 TCB crates (`noble-pcc-core`, `noble-ssa-ast`, `noble-pcc`, `noble-witness-check`).
+* `portable_toolchain_relocation`: **1/1 PASS**; `noble-witness-check`: **17/17 PASS**; `tools/noble-execd`: **7/7 PASS**; `tools/noble-release/test-cleanroom.sh`: **5/5 PASS (`686 ms`, `bwrap+ro-bundle+env-i`)**.
+
+Upstream Friction: none
