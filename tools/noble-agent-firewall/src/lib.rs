@@ -10,9 +10,12 @@ pub mod audit;
 pub mod egress;
 pub mod engine;
 pub mod error;
+#[cfg(feature = "posix-host")]
 pub mod io;
 pub mod policy;
+pub mod ports;
 pub mod strict_json;
+#[cfg(feature = "posix-host")]
 pub mod transport;
 
 pub use audit::{
@@ -25,8 +28,14 @@ pub use engine::{
     ValidatedMcpRequest, VerifiedFirewallDecision,
 };
 pub use error::FirewallError;
+#[cfg(feature = "posix-host")]
+pub use policy::authenticate_policy_bundle_from_paths;
 pub use policy::{
-    authenticate_policy_bundle_bytes, authenticate_policy_bundle_from_paths,
-    parse_firewall_policy_json, FirewallPolicy, PolicyAuthMode, VerifiedPolicyBundle,
-    POLICY_SCHEMA,
+    authenticate_policy_bundle_bytes, parse_firewall_policy_json, FirewallPolicy, PolicyAuthMode,
+    VerifiedPolicyBundle, POLICY_SCHEMA,
+};
+pub use ports::{
+    admit_policy_bundle_from_port, run_proxy_over_ports, AuditSinkPort, InMemoryAuditSink,
+    InMemoryPolicySource, PolicyBundleSourcePort, RpcFrameTransportPort, SliceFrameTransport,
+    MAX_QUEUED_FRAMES,
 };
