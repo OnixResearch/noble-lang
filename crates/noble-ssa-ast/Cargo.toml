@@ -13,4 +13,4 @@ name = "noble_ssa_ast"
 path = "src/lib.rs"
 
 [dependencies]
-blake3.workspace = true
+blake3 = { version = "1.5", default-features = false, features = ["pure"] }

@@ -1,0 +1,17 @@
+[package]
+name = "noble-verify-core"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Pure #![no_std] + alloc zero-POSIX cryptographic verification core: NIST FIPS 202 Keccak/SHA3/SHAKE256, NIST SP 800-208 1/2-level HSS/LMS signature verification, and .npkg v1/v2 container verifier."
+
+[lints]
+workspace = true
+
+[lib]
+name = "noble_verify_core"
+path = "src/lib.rs"
+
+[dependencies]
+blake3 = { version = "1.5", default-features = false, features = ["pure"] }
+noble-pcc-elf-core = { path = "../noble-pcc-elf-core" }

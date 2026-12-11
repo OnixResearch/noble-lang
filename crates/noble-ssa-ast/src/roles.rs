@@ -9,8 +9,8 @@
 //!   [`PortableSwContract`] + [`OwnedEffectSet`].
 //! - Zero `serde` / `serde_json` / codegen dependencies (single external dependency: `blake3`).
 
-use std::collections::BTreeSet;
-use std::fmt;
+use alloc::{collections::BTreeSet, format, string::{String, ToString}, vec::Vec};
+use core::fmt;
 
 use crate::ast::{Blake3Hex, StoreWorldEntryPre, StoreWorldSsaProgram, WritableTableExtent};
 use crate::merkle::{
@@ -48,7 +48,7 @@ impl fmt::Display for OsTypeError {
     }
 }
 
-impl std::error::Error for OsTypeError {}
+impl core::error::Error for OsTypeError {}
 
 fn push_len_u32(val: usize, label: &str, out: &mut Vec<u8>) -> Result<(), OsTypeError> {
     let narrow = u32::try_from(val).map_err(|_| {

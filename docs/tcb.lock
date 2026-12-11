@@ -47,10 +47,27 @@
       "root_files": [
         "crates/noble-ssa-ast/src/lib.rs"
       ],
-      "no_std": false,
+      "no_std": true,
       "forbid_unsafe_code": true,
       "verus_verified": false,
       "direct_workspace_deps": [],
+      "direct_external_deps": [
+        "blake3"
+      ]
+    },
+    {
+      "name": "noble-verify-core",
+      "version": "0.1.0",
+      "manifest_path": "crates/noble-verify-core/Cargo.toml",
+      "root_files": [
+        "crates/noble-verify-core/src/lib.rs"
+      ],
+      "no_std": true,
+      "forbid_unsafe_code": true,
+      "verus_verified": false,
+      "direct_workspace_deps": [
+        "noble-pcc-elf-core"
+      ],
       "direct_external_deps": [
         "blake3"
       ]
@@ -69,7 +86,8 @@
       "direct_workspace_deps": [
         "noble-pcc-elf-core",
         "noble-pcc-core",
-        "noble-ssa-ast"
+        "noble-ssa-ast",
+        "noble-verify-core"
       ],
       "optional_workspace_deps": [
         "noble-pcc-core"

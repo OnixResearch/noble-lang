@@ -1,15 +1,17 @@
+#![no_std]
 #![forbid(unsafe_code)]
-//! Minimal zero-codegen Noble SSA (`StoreWorld`) AST, deterministic parser, alpha-normalized
-//! BLAKE3 Merkle hasher, and portable `SwImportId` roles (`noble-ssa-ast`).
+//! Minimal `#![no_std]` + `alloc` zero-codegen Noble SSA (`StoreWorld`) AST, deterministic parser,
+//! alpha-normalized BLAKE3 Merkle hasher, and portable `SwImportId` roles (`noble-ssa-ast`).
 //!
 //! Extracted strictly for the Option B PCC TCB (`noble-pcc` / `noble-witness-check`):
-//! - `#![forbid(unsafe_code)]`
-//! - ZERO `#[allow(...)]`, ZERO raw `bool` parameters, ZERO `..` wildcards in hashing
-//! - ZERO LLVM lowering, ZERO x86_64/WASM codegen, ZERO `Command::new` / `std::process`
-//! - Single external dependency: `blake3` (ZERO `serde`, ZERO `serde_json`)
-//! - Bit-for-bit identical `ssa_blake3` (`noble-pcc-store-world-ssa/v1`), portable program digest
-//!   (`noble-sw-portable-prog/v2`), `noble-merkle-ssa/v1`, and `SwImportId` (`noble-sw-import/v2`)
-//!   digests as `noble-ssa`.
+//! - `#![no_std]` + `#![forbid(unsafe_code)]`, ZERO `#[allow(...)]`, ZERO raw `bool` params
+//! - ZERO LLVM lowering, ZERO x86_64/WASM codegen, ZERO `Command::new` / POSIX / `libc`
+//! - Single external dependency: pure-Rust `blake3` (ZERO `serde`, ZERO `serde_json`)
+//! - Bit-for-bit identical `ssa_blake3`, portable program digest, Merkle v2, and `SwImportId`.
+
+extern crate alloc;
+#[cfg(test)]
+extern crate std;
 
 pub mod ast;
 pub mod builtins;

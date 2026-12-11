@@ -3,8 +3,8 @@
 //!
 //! Zero `serde` / `serde_json` / codegen dependencies (single external dependency: `blake3`).
 
-use std::fmt;
-
+use alloc::{format, string::String, vec::Vec};
+use core::fmt;
 use crate::merkle::{blake3_domain, encode_hex_bytes};
 
 pub const PCC_TEXT_DOMAIN: &str = "noble-pcc-text/v1";
@@ -52,7 +52,7 @@ impl fmt::Display for PccElfError {
     }
 }
 
-impl std::error::Error for PccElfError {}
+impl core::error::Error for PccElfError {}
 
 pub fn bytes_to_hex(bytes: &[u8]) -> String {
     encode_hex_bytes(bytes)

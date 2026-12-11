@@ -24,6 +24,7 @@ pvh-audit = ["dep:noble-pcc-core"]
 noble-pcc-elf-core = { path = "../noble-pcc-elf-core" }
 noble-pcc-core = { path = "../noble-pcc-core", optional = true }
 noble-ssa-ast = { path = "../noble-ssa-ast" }
+noble-verify-core = { path = "../noble-verify-core" }
 blake3.workspace = true
 serde.workspace = true
 serde_json.workspace = true
