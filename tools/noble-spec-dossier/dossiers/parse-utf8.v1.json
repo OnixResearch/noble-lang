@@ -1,0 +1,729 @@
+{
+  "schema": "noble-frozen-spec-dossier-artifact/v2",
+  "spec_canonical_json": "{\"behavioral_spec_binding\":{\"canonical_behavioral_spec_blake3\":\"9ea8939bffedb83671e6a24e748257f80d149ac5d6321d509532a237ea269f37\",\"lean_defs\":[\"inByteSpan\",\"utf8StepAt\",\"utf8ValidateAbiSpec\",\"utf8ValidateFuel\",\"utf8ValidateList\",\"utf8ValidateMem\"],\"lean_module\":\"verification/gpu-lower/proofs/NobleParseFastByteProof.lean\"},\"canonical_behavioral_spec_source\":\"@[inline] def inByteSpan (b lo span : Nat) : Bool := lo ≤ b && b < lo + span\\ndef utf8StepAt (rd : Nat → Nat) (len off : Nat) : Option Nat := let b0 := rd off if b0 < 0x80 then some (off + 1) else if b0 < 0xC2 then none else if b0 < 0xE0 then if off + 2 ≤ len then let b1 := rd (off + 1) if inByteSpan b1 0x80 0x40 then some (off + 2) else none else none else if b0 < 0xF0 then if off + 3 ≤ len then let b1 := rd (off + 1) let b2 := rd (off + 2) if !inByteSpan b2 0x80 0x40 then none else if b0 == 0xE0 then if inByteSpan b1 0xA0 0x20 then some (off + 3) else none else if b0 == 0xED then if inByteSpan b1 0x80 0x20 then some (off + 3) else none else if inByteSpan b1 0x80 0x40 then some (off + 3) else none else none else if b0 ≤ 0xF4 then if off + 4 ≤ len then let b1 := rd (off + 1) let b2 := rd (off + 2) let b3 := rd (off + 3) if !inByteSpan b2 0x80 0x40 then none else if !inByteSpan b3 0x80 0x40 then none else if b0 == 0xF0 then if inByteSpan b1 0x90 0x30 then some (off + 4) else none else if b0 == 0xF4 then if inByteSpan b1 0x80 0x10 then some (off + 4) else none else if inByteSpan b1 0x80 0x40 then some (off + 4) else none else none else none\\ndef utf8ValidateAbiSpec (m : Mem) (ioPtr op len : BitVec 64) : BitVec 64 := if op != 1#64 then (-44 : BitVec 64) else if BitVec.ult 65536#64 len then (-1 : BitVec 64) else if utf8ValidateMem m ioPtr len.toNat then 0#64 else (-2 : BitVec 64)\\ndef utf8ValidateFuel (rd : Nat → Nat) (len : Nat) : Nat → Nat → Bool | 0, off => off ≥ len | fuel + 1, off => if off ≥ len then true else match utf8StepAt rd len off with | some nextOff => utf8ValidateFuel rd len fuel nextOff | none => false\\ndef utf8ValidateList (bs : List Nat) : Bool := let rd := fun i => bs.getD i 0 utf8ValidateFuel rd bs.length bs.length 0\\ndef utf8ValidateMem (m : Mem) (ioPtr : BitVec 64) (len : Nat) : Bool := let rd := fun i => (m (ioPtr + BitVec.ofNat 64 i)).toNat utf8ValidateFuel rd len len 0\",\"pure_spec_ast\":{\"entry_symbol\":\"noble_utf8_validate_fast\",\"invariants\":[\"reject_overlong_2b_3b_4b\",\"reject_utf16_surrogates_d800_dfff\",\"reject_codepoints_above_10ffff\",\"reject_truncated_multibyte_sequences\",\"reject_unexpected_continuation_bytes\",\"avx2_64b_32b_ascii_fast_path_soundness\"],\"max_input_bytes\":65536,\"return_codes\":{\"bad_len\":-1,\"invalid_utf8\":-2,\"ok\":0,\"unknown_op\":-44},\"standard\":\"RFC-3629\"},\"spec_sem_id\":\"noble-rfc3629-utf8-validate-sem/v1\"}",
+  "contract_canonical_json": "{\"capabilities\":[\"parse.rfc3629.utf8_validate\"],\"oom_success_region\":{\"max_entry_bytes\":65536,\"min_free_arena_bytes\":65664,\"min_guaranteed_capacity\":1},\"ownership\":{\"disjoint_buffers\":[[\"ctx\",\"io\"]],\"frame_preserved_outside\":[],\"memory_effect\":\"readonly_ram_zero_mutation\"},\"sparse_grades\":{\"mmio_direct\":\"forbidden\",\"termination\":\"total_bounded_step\"},\"spec_id\":\"8ec6744fa7be65cf5d275f55cecc60a58fc1e17c12cb04849ac1c1571b13fce6\",\"types\":{\"entry_symbol\":\"noble_utf8_validate_fast\",\"params\":[{\"access\":\"writable_ram\",\"index\":0,\"kind\":\"buf.u8\",\"min_bytes\":128,\"name\":\"ctx\"},{\"access\":\"readonly_ram\",\"index\":1,\"kind\":\"buf.u8\",\"min_bytes\":65536,\"name\":\"io\"},{\"index\":2,\"kind\":\"i64\",\"name\":\"op\"},{\"index\":3,\"kind\":\"i64\",\"name\":\"len\"}],\"ret\":\"i64\"}}",
+  "abi_canonical_json": "{\"allowed_clobbers\":[\"r10\",\"r11\",\"r8\",\"r9\",\"rax\",\"rcx\",\"rdi\",\"rdx\",\"rflags\",\"rsi\"],\"calling_conv\":\"sysv64\",\"contract_id\":\"639fc3f8153fb0f0bf8c807c70b604eb7f419a14c7c858775f168668bdc162b1\",\"max_stack_bytes\":8,\"target\":\"x86_64-linux-sysv\"}",
+  "dossier": {
+    "assumption_ledger": [],
+    "behavioral_spec_binding": {
+      "canonical_behavioral_spec_blake3": "9ea8939bffedb83671e6a24e748257f80d149ac5d6321d509532a237ea269f37",
+      "lean_defs": [
+        "inByteSpan",
+        "utf8StepAt",
+        "utf8ValidateAbiSpec",
+        "utf8ValidateFuel",
+        "utf8ValidateList",
+        "utf8ValidateMem"
+      ],
+      "lean_module": "verification/gpu-lower/proofs/NobleParseFastByteProof.lean"
+    },
+    "capability_manifest": [
+      "parse.rfc3629.utf8_validate"
+    ],
+    "decision_table": [
+      {
+        "case": "op != 1",
+        "mutation": "none",
+        "rc": -44
+      },
+      {
+        "case": "len > 65536 (unsigned)",
+        "mutation": "none",
+        "rc": -1
+      },
+      {
+        "case": "valid RFC 3629 UTF-8",
+        "mutation": "none (read-only)",
+        "rc": 0
+      },
+      {
+        "case": "overlong / surrogate / >U+10FFFF / truncated / bare cont",
+        "mutation": "none",
+        "rc": -2
+      }
+    ],
+    "dual_spec_agreement": {
+      "agreed": true,
+      "agreement_blake3": "5af1b6351519e7d50f9127d14cad3e71324b783e95e731bf05004cff6b170be4",
+      "cases_checked": 142,
+      "exhaustive_cases": 142,
+      "outcome_counts": {
+        "ok": 142
+      },
+      "random_cases": 0
+    },
+    "frozen": true,
+    "identity": {
+      "abi_ids": [
+        {
+          "abi_id": "02b795e6a4f876e1d7b1c0a4eae34afd4f69b5bc9973820a2825f2c4e20ef798",
+          "calling_conv": "sysv64",
+          "fabric": "ooo_cpu",
+          "max_stack_bytes": 8,
+          "target": "x86_64-linux-sysv"
+        }
+      ],
+      "contract_id": "639fc3f8153fb0f0bf8c807c70b604eb7f419a14c7c858775f168668bdc162b1",
+      "spec_binding_kind": "behavioral_lean_v2",
+      "spec_domain": "noble-spec/v2",
+      "spec_id": "8ec6744fa7be65cf5d275f55cecc60a58fc1e17c12cb04849ac1c1571b13fce6",
+      "spec_sem_id": "noble-rfc3629-utf8-validate-sem/v1"
+    },
+    "mutation_kill_summary": {
+      "corpus_mutation_kill_rate": 1,
+      "independent_human_review_required": true,
+      "kill_rate": 1,
+      "killed_count": 8,
+      "mutation_evidence_scope": "test_corpus_discriminating_power_only_not_human_intent",
+      "results": [
+        {
+          "description": "Accept op != 1",
+          "id": "M1_allow_bad_op",
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": null,
+            "mutant_outcome": null,
+            "test_name": "bad_op_0",
+            "violated_clause": "exact_rfc3629_utf8_equality"
+          }
+        },
+        {
+          "description": "Accept 2-byte overlong C0/C1",
+          "id": "M2_allow_overlong_2b",
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": null,
+            "mutant_outcome": null,
+            "test_name": "reject_overlong_2b_c0",
+            "violated_clause": "exact_rfc3629_utf8_equality"
+          }
+        },
+        {
+          "description": "Accept 3-byte overlong E0 80..9F",
+          "id": "M3_allow_overlong_3b",
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": null,
+            "mutant_outcome": null,
+            "test_name": "reject_overlong_3b_e0",
+            "violated_clause": "exact_rfc3629_utf8_equality"
+          }
+        },
+        {
+          "description": "Accept 4-byte overlong F0 80..8F",
+          "id": "M4_allow_overlong_4b",
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": null,
+            "mutant_outcome": null,
+            "test_name": "reject_overlong_4b_f0",
+            "violated_clause": "exact_rfc3629_utf8_equality"
+          }
+        },
+        {
+          "description": "Accept UTF-16 surrogates ED A0..BF",
+          "id": "M5_allow_utf16_surrogate",
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": null,
+            "mutant_outcome": null,
+            "test_name": "reject_surrogate_d800",
+            "violated_clause": "exact_rfc3629_utf8_equality"
+          }
+        },
+        {
+          "description": "Accept codepoints > U+10FFFF",
+          "id": "M6_allow_above_10ffff",
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": null,
+            "mutant_outcome": null,
+            "test_name": "reject_above_10ffff_f4",
+            "violated_clause": "exact_rfc3629_utf8_equality"
+          }
+        },
+        {
+          "description": "Accept truncated trailing multibyte sequence",
+          "id": "M7_allow_truncated_seq",
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": null,
+            "mutant_outcome": null,
+            "test_name": "reject_truncated_2b",
+            "violated_clause": "exact_rfc3629_utf8_equality"
+          }
+        },
+        {
+          "description": "Accept unexpected continuation byte 80..BF",
+          "id": "M8_allow_unexpected_cont",
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": null,
+            "mutant_outcome": null,
+            "test_name": "reject_bare_cont",
+            "violated_clause": "exact_rfc3629_utf8_equality"
+          }
+        }
+      ],
+      "total_mutants": 8
+    },
+    "oom_success_region": {
+      "max_entry_bytes": 65536,
+      "min_free_arena_bytes": 65664,
+      "min_guaranteed_capacity": 1
+    },
+    "oracle_vectors": [
+      {
+        "expected": {
+          "ok": true,
+          "rc": 0
+        },
+        "input": {
+          "bytes": [],
+          "op": 1
+        },
+        "name": "empty",
+        "vector_blake3": "ce4f6e4ca3c8a763ed8dceb1e74816e97e233407f1b0d912d51116f9c2945aa5"
+      },
+      {
+        "expected": {
+          "ok": false,
+          "rc": -44
+        },
+        "input": {
+          "bytes": [
+            65
+          ],
+          "op": 0
+        },
+        "name": "bad_op_0",
+        "vector_blake3": "a340f2d5a65c9f7914999d835d3e0205c88ab26af52dc462d84c0d5b353d722d"
+      },
+      {
+        "expected": {
+          "ok": true,
+          "rc": 0
+        },
+        "input": {
+          "bytes": [
+            65,
+            66,
+            67,
+            68,
+            69,
+            70,
+            71,
+            72,
+            73,
+            74,
+            75,
+            76,
+            77,
+            78,
+            79,
+            80,
+            81,
+            82,
+            83,
+            84,
+            85,
+            86,
+            87,
+            88,
+            89,
+            90,
+            65,
+            66,
+            67,
+            68,
+            69,
+            70,
+            71,
+            72,
+            73,
+            74,
+            75,
+            76,
+            77,
+            78,
+            79,
+            80,
+            81,
+            82,
+            83,
+            84,
+            85,
+            86,
+            87,
+            88,
+            89,
+            90,
+            65,
+            66,
+            67,
+            68,
+            69,
+            70,
+            71,
+            72,
+            73,
+            74,
+            75,
+            76,
+            77,
+            78,
+            79,
+            80,
+            81,
+            82
+          ],
+          "op": 1
+        },
+        "name": "ascii_70b",
+        "vector_blake3": "737e021ee99a3f3a9f32bd50baed1fa873d8abeb439b537e8a9d57fb7048f71a"
+      },
+      {
+        "expected": {
+          "ok": true,
+          "rc": 0
+        },
+        "input": {
+          "bytes": [
+            194,
+            128
+          ],
+          "op": 1
+        },
+        "name": "valid_2b_min",
+        "vector_blake3": "b41bd02b46c5fee0b27bdae69e6f5429c487a13e768902f2da5ea935ce7c4498"
+      },
+      {
+        "expected": {
+          "ok": true,
+          "rc": 0
+        },
+        "input": {
+          "bytes": [
+            223,
+            191
+          ],
+          "op": 1
+        },
+        "name": "valid_2b_max",
+        "vector_blake3": "de746a6c2f6c1f4151b4e65eb3047c5840b926962870bdd7b5f49bcef504e1e1"
+      },
+      {
+        "expected": {
+          "ok": true,
+          "rc": 0
+        },
+        "input": {
+          "bytes": [
+            224,
+            160,
+            128
+          ],
+          "op": 1
+        },
+        "name": "valid_3b_min",
+        "vector_blake3": "1f57c42ae8833dd679e775cedcee2e356f15fd76ec17d931ed67f521e7accb01"
+      },
+      {
+        "expected": {
+          "ok": true,
+          "rc": 0
+        },
+        "input": {
+          "bytes": [
+            237,
+            159,
+            191
+          ],
+          "op": 1
+        },
+        "name": "valid_3b_before_surrogate",
+        "vector_blake3": "45095c46e2b6a73a8ed271892b717148c77428e84ce59e796bb6dc7e126134d3"
+      },
+      {
+        "expected": {
+          "ok": true,
+          "rc": 0
+        },
+        "input": {
+          "bytes": [
+            238,
+            128,
+            128
+          ],
+          "op": 1
+        },
+        "name": "valid_3b_after_surrogate",
+        "vector_blake3": "5ec8be8c985b4be8bdf6655dc8a5bd823e990058fa00d6b1713e3461143bde1b"
+      },
+      {
+        "expected": {
+          "ok": true,
+          "rc": 0
+        },
+        "input": {
+          "bytes": [
+            240,
+            144,
+            128,
+            128
+          ],
+          "op": 1
+        },
+        "name": "valid_4b_min",
+        "vector_blake3": "c1d0895ff1c7fb1c2fe7975c277850fa97504b43cb9d38480ebc9fb8c288cee7"
+      },
+      {
+        "expected": {
+          "ok": true,
+          "rc": 0
+        },
+        "input": {
+          "bytes": [
+            244,
+            143,
+            191,
+            191
+          ],
+          "op": 1
+        },
+        "name": "valid_4b_max",
+        "vector_blake3": "16b5d4617196e2006ecdb994af2bf71c84ade41833db5121fbe9649699068233"
+      },
+      {
+        "expected": {
+          "ok": false,
+          "rc": -2
+        },
+        "input": {
+          "bytes": [
+            192,
+            128
+          ],
+          "op": 1
+        },
+        "name": "reject_overlong_2b_c0",
+        "vector_blake3": "3aed5ef38f72908d0eeafd2585cb96869aaa257237b2da50b7a267bee4efa78c"
+      },
+      {
+        "expected": {
+          "ok": false,
+          "rc": -2
+        },
+        "input": {
+          "bytes": [
+            193,
+            191
+          ],
+          "op": 1
+        },
+        "name": "reject_overlong_2b_c1",
+        "vector_blake3": "b19db327e007a4e9b21eb87d85d54a46a899c661efdb3862268f43e8ea791f0d"
+      },
+      {
+        "expected": {
+          "ok": false,
+          "rc": -2
+        },
+        "input": {
+          "bytes": [
+            224,
+            159,
+            191
+          ],
+          "op": 1
+        },
+        "name": "reject_overlong_3b_e0",
+        "vector_blake3": "b5ac1fc678fff79a90c138b910974fe817af06e28777516293dbaf946d6750a9"
+      },
+      {
+        "expected": {
+          "ok": false,
+          "rc": -2
+        },
+        "input": {
+          "bytes": [
+            240,
+            143,
+            191,
+            191
+          ],
+          "op": 1
+        },
+        "name": "reject_overlong_4b_f0",
+        "vector_blake3": "10e068d2f227511e39950f4a90c9a8ecdc6b3f0e8a4a8cabdac7eb4f82ed29aa"
+      },
+      {
+        "expected": {
+          "ok": false,
+          "rc": -2
+        },
+        "input": {
+          "bytes": [
+            237,
+            160,
+            128
+          ],
+          "op": 1
+        },
+        "name": "reject_surrogate_d800",
+        "vector_blake3": "434e8c3ba2c07a0658bc81bb814b34e911eefab16f094c322a6fe0de429dddd1"
+      },
+      {
+        "expected": {
+          "ok": false,
+          "rc": -2
+        },
+        "input": {
+          "bytes": [
+            237,
+            191,
+            191
+          ],
+          "op": 1
+        },
+        "name": "reject_surrogate_dfff",
+        "vector_blake3": "50c9703b615350ee2b3715b87d51978a63102b3c57c58443e329c87f18748c86"
+      },
+      {
+        "expected": {
+          "ok": false,
+          "rc": -2
+        },
+        "input": {
+          "bytes": [
+            244,
+            144,
+            128,
+            128
+          ],
+          "op": 1
+        },
+        "name": "reject_above_10ffff_f4",
+        "vector_blake3": "05b0dfe1a2530ec5ab3fc98119f2c40b9b57b08b504b051f0aba78e37c638760"
+      },
+      {
+        "expected": {
+          "ok": false,
+          "rc": -2
+        },
+        "input": {
+          "bytes": [
+            245,
+            128,
+            128,
+            128
+          ],
+          "op": 1
+        },
+        "name": "reject_lead_f5",
+        "vector_blake3": "8f37406fe1c21311b84551c4639805752a88fd0060f0221743afc91d1e956b50"
+      },
+      {
+        "expected": {
+          "ok": false,
+          "rc": -2
+        },
+        "input": {
+          "bytes": [
+            194
+          ],
+          "op": 1
+        },
+        "name": "reject_truncated_2b",
+        "vector_blake3": "ae7f502a2f4bd6c370987a10c4063c08f376c060faa5160c4d65d399d4793927"
+      },
+      {
+        "expected": {
+          "ok": false,
+          "rc": -2
+        },
+        "input": {
+          "bytes": [
+            226,
+            130
+          ],
+          "op": 1
+        },
+        "name": "reject_truncated_3b",
+        "vector_blake3": "64cddf92fa015ab3cb2b92cb380f77f589356066b244b923c25665f7b186da96"
+      },
+      {
+        "expected": {
+          "ok": false,
+          "rc": -2
+        },
+        "input": {
+          "bytes": [
+            240,
+            159,
+            152
+          ],
+          "op": 1
+        },
+        "name": "reject_truncated_4b",
+        "vector_blake3": "47b8d0ac24660fcf787241f2557f56e1cee020c0df39d91862c722020ef1cd9f"
+      },
+      {
+        "expected": {
+          "ok": false,
+          "rc": -2
+        },
+        "input": {
+          "bytes": [
+            128
+          ],
+          "op": 1
+        },
+        "name": "reject_bare_cont",
+        "vector_blake3": "2e27392ef3a2869a0ec954e2c456cc077fc162c9a248eb9e69047f87810d4203"
+      }
+    ],
+    "pod_store_invariant": "readonly_ram_zero_writes_8B_static_stack",
+    "preconditions": {
+      "custom_predicates": [
+        "op_eq_1_else_neg44",
+        "len_le_65536_else_neg1"
+      ],
+      "disjoint_buffers": true,
+      "max_input_bytes": 65536,
+      "min_buffer_bytes": {
+        "ctx": 128,
+        "io": 65536
+      },
+      "required_alignment_bytes": 1,
+      "required_isa": [
+        "x86_64"
+      ]
+    },
+    "requirement_blake3": "7375d6753dda0ab3c7eaffd86081d68ddf558a8eeacd59cbb0b182716e3d9931",
+    "requirement_id": "NOBLE-PARSE-UTF8-RFC3629-V1",
+    "requirement_text": "Content-addressed behavioral specification bound to canonical Lean 4 RFC 3629 definitions in NobleParseFastByteProof.lean. Rejects overlong encodings, UTF-16 surrogates (U+D800..U+DFFF), codepoints > U+10FFFF, truncated sequences, and unexpected continuation bytes with zero memory mutation.",
+    "reviewer_signoff": {
+      "note": "Bound to canonical Lean 4 definitions in NobleParseFastByteProof.lean.",
+      "self_generated_not_cryptographic_signature": true,
+      "spec_impl_separation_enforced": true,
+      "status": "front_gate_checked_pending_independent_human_approval"
+    },
+    "satisfiability_witnesses": [
+      {
+        "name": "empty",
+        "ok": true,
+        "rc": 0
+      },
+      {
+        "name": "bad_op_0",
+        "ok": false,
+        "rc": -44
+      },
+      {
+        "name": "ascii_70b",
+        "ok": true,
+        "rc": 0
+      },
+      {
+        "name": "valid_2b_min",
+        "ok": true,
+        "rc": 0
+      },
+      {
+        "name": "valid_2b_max",
+        "ok": true,
+        "rc": 0
+      },
+      {
+        "name": "valid_3b_min",
+        "ok": true,
+        "rc": 0
+      },
+      {
+        "name": "valid_3b_before_surrogate",
+        "ok": true,
+        "rc": 0
+      },
+      {
+        "name": "valid_3b_after_surrogate",
+        "ok": true,
+        "rc": 0
+      },
+      {
+        "name": "valid_4b_min",
+        "ok": true,
+        "rc": 0
+      },
+      {
+        "name": "valid_4b_max",
+        "ok": true,
+        "rc": 0
+      },
+      {
+        "name": "reject_overlong_2b_c0",
+        "ok": false,
+        "rc": -2
+      },
+      {
+        "name": "reject_overlong_2b_c1",
+        "ok": false,
+        "rc": -2
+      },
+      {
+        "name": "reject_overlong_3b_e0",
+        "ok": false,
+        "rc": -2
+      },
+      {
+        "name": "reject_overlong_4b_f0",
+        "ok": false,
+        "rc": -2
+      },
+      {
+        "name": "reject_surrogate_d800",
+        "ok": false,
+        "rc": -2
+      },
+      {
+        "name": "reject_surrogate_dfff",
+        "ok": false,
+        "rc": -2
+      },
+      {
+        "name": "reject_above_10ffff_f4",
+        "ok": false,
+        "rc": -2
+      },
+      {
+        "name": "reject_lead_f5",
+        "ok": false,
+        "rc": -2
+      },
+      {
+        "name": "reject_truncated_2b",
+        "ok": false,
+        "rc": -2
+      },
+      {
+        "name": "reject_truncated_3b",
+        "ok": false,
+        "rc": -2
+      },
+      {
+        "name": "reject_truncated_4b",
+        "ok": false,
+        "rc": -2
+      },
+      {
+        "name": "reject_bare_cont",
+        "ok": false,
+        "rc": -2
+      }
+    ],
+    "schema": "noble-spec-dossier/v2",
+    "spec_binding_kind": "behavioral_lean_v2",
+    "title": "RFC 3629 Strict UTF-8 Validator (AVX2 Fast-Path + Scalar) Behavioral Spec v1",
+    "dossier_blake3": "49f2cd3e2bf99b61f2e05f48b25e5598dc3c7617c38d78c81a7152d108245dc8"
+  }
+}

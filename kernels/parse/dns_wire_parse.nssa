@@ -1,0 +1,250 @@
+// RFC 1035 Strict DNS Wire-Format Header & Label Decoder (`noble_dns_wire_parse`)
+// Hostile-Input Zero-CVE Parser Kernel in Pure Noble SSA (`.nssa`).
+//
+// Enforces termination & anti-corruption invariants proved in `NobleParseFastByteProof.lean`:
+//   - Rejects truncated DNS headers (< 12 B) or oversized packets (> 512 B) (-1)
+//   - Rejects truncated labels, questions (QTYPE/QCLASS), RR headers, or RDATA (-2)
+//   - Rejects compression-pointer loops & forward pointers (`ptr >= cur_off`) (-3)
+//   - Rejects invalid label tag / length > 63 (`0x40..0xBF`) (-4)
+//   - Rejects total expanded wire domain name length > 255 (-5)
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   rdi = %ctx : u8* (128 B writable; audit output written to [0..32):
+//                     [0..8)   i64 decision_code
+//                     [8..16)  u64 qdcount
+//                     [16..24) u64 total_rrs (ancount + nscount + arcount)
+//                     [24..32) u64 end_offset)
+//   rsi = %io  : u8* (512 B raw DNS UDP wire packet; strictly read-only)
+//   rdx = %op  : i64 (1 = PARSE_DNS; other ops return -44 with zero mutation)
+//   rcx = %len : i64 (12..=512, else returns -1 with zero mutation)
+//   rax        : i64 (0 = valid RFC 1035 DNS packet, negative error code on rejection)
+@pre writable_const 0 128
+@pre writable_const 1 512
+fn noble_dns_wire_parse(buf.u8 %ctx, buf.u8 %io, %op: i64, %len: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c4 = const 4
+  %c5 = const 5
+  %c6 = const 6
+  %c7 = const 7
+  %c8 = const 8
+  %c9 = const 9
+  %c10 = const 10
+  %c11 = const 11
+  %c12 = const 12
+  %c16 = const 16
+  %c24 = const 24
+  %c63 = const 63
+  %c64 = const 64
+  %c192 = const 192
+  %c255 = const 255
+  %c511 = const 511
+  %c512 = const 512
+
+  let mut %rc = -44
+  %is_op1 = i64.eq %op, %c1
+  if %is_op1 {
+    %ge12 = i64.ule %c12, %len
+    %le512 = i64.ule %len, %c512
+    %len_ok = i64.and %ge12, %le512
+    if %len_ok {
+      // Parse big-endian header counts: qdcount[4..6), ancount[6..8), nscount[8..10), arcount[10..12)
+      %qd_hi = buf.load.u8 %io, %c4
+      %qd_lo = buf.load.u8 %io, %c5
+      %qd_s = i64.shl %qd_hi, %c8
+      %qdcount = i64.or %qd_s, %qd_lo
+
+      %an_hi = buf.load.u8 %io, %c6
+      %an_lo = buf.load.u8 %io, %c7
+      %an_s = i64.shl %an_hi, %c8
+      %ancount = i64.or %an_s, %an_lo
+
+      %ns_hi = buf.load.u8 %io, %c8
+      %ns_lo = buf.load.u8 %io, %c9
+      %ns_s = i64.shl %ns_hi, %c8
+      %nscount = i64.or %ns_s, %ns_lo
+
+      %ar_hi = buf.load.u8 %io, %c10
+      %ar_lo = buf.load.u8 %io, %c11
+      %ar_s = i64.shl %ar_hi, %c8
+      %arcount = i64.or %ar_s, %ar_lo
+
+      %rr1 = i64.add %ancount, %nscount
+      %total_rrs = i64.add %rr1, %arcount
+      %total_recs = i64.add %qdcount, %total_rrs
+
+      let mut %err = 0
+      let mut %off = 12
+
+      // Cap total records at 128 (cannot exceed 512 / 4 bytes anyway)
+      %c128 = const 128
+      %recs_le = i64.ule %total_recs, %c128
+      if %recs_le {
+        // Parse Questions (0..qdcount) then RRs (qdcount..total_recs)
+        for %rec_idx in 0..%total_recs {
+          %no_err = i64.eq %err, %c0
+          if %no_err {
+            // Decode domain name starting at %off with strict backward-pointer termination
+            let mut %cur = %off
+            let mut %name_len = 0
+            let mut %jumped = 0
+            let mut %wire_end = %off
+            let mut %name_done = 0
+
+            for %step in 0..%c64 {
+              %s_ok = i64.eq %err, %c0
+              %s_nd = i64.eq %name_done, %c0
+              %s_go = i64.and %s_ok, %s_nd
+              if %s_go {
+                %in_b = i64.ult %cur, %len
+                if %in_b {
+                  %ci = i64.and %cur, %c511
+                  %tag = buf.load.u8 %io, %ci
+                  %is_zero = i64.eq %tag, %c0
+                  if %is_zero {
+                    // Root label terminator (1 byte)
+                    %nl1 = i64.add %name_len, %c1
+                    %name_len = copy %nl1
+                    %nl_gt = i64.ult %c255, %name_len
+                    if %nl_gt {
+                      %err = const -5
+                    } else {
+                      %not_jmp = i64.eq %jumped, %c0
+                      if %not_jmp {
+                        %we = i64.add %cur, %c1
+                        %wire_end = copy %we
+                      } else {
+                      }
+                      %name_done = copy %c1
+                    }
+                  } else {
+                    %hi2 = i64.and %tag, %c192
+                    %is_ptr = i64.eq %hi2, %c192
+                    if %is_ptr {
+                      // Compression pointer: needs cur + 1 < len
+                      %cur1 = i64.add %cur, %c1
+                      %p_in = i64.ult %cur1, %len
+                      if %p_in {
+                        %ci1 = i64.and %cur1, %c511
+                        %lo = buf.load.u8 %io, %ci1
+                        %hi6 = i64.and %tag, %c63
+                        %ptr_hi = i64.shl %hi6, %c8
+                        %ptr = i64.or %ptr_hi, %lo
+
+                        // Strict backward pointer check: ptr < cur AND ptr >= 12 (rejects loops, forward ptrs, header ptrs)
+                        %ptr_lt_cur = i64.ult %ptr, %cur
+                        %ptr_ge_12 = i64.ule %c12, %ptr
+                        %ptr_ok = i64.and %ptr_lt_cur, %ptr_ge_12
+                        if %ptr_ok {
+                          %not_jmp2 = i64.eq %jumped, %c0
+                          if %not_jmp2 {
+                            %we2 = i64.add %cur, %c2
+                            %wire_end = copy %we2
+                            %jumped = copy %c1
+                          } else {
+                          }
+                          %cur = copy %ptr
+                        } else {
+                          %err = const -3
+                        }
+                      } else {
+                        %err = const -2
+                      }
+                    } else {
+                      %is_lbl = i64.eq %hi2, %c0
+                      if %is_lbl {
+                        // Standard label: 1..=63 bytes
+                        %adv = i64.add %tag, %c1
+                        %next_cur = i64.add %cur, %adv
+                        %lbl_in = i64.ule %next_cur, %len
+                        if %lbl_in {
+                          %nl2 = i64.add %name_len, %adv
+                          %name_len = copy %nl2
+                          %nl2_gt = i64.ult %c255, %name_len
+                          if %nl2_gt {
+                            %err = const -5
+                          } else {
+                            %cur = copy %next_cur
+                          }
+                        } else {
+                          %err = const -2
+                        }
+                      } else {
+                        // Reserved/invalid label tag bits (0x40..0xBF => label len > 63)
+                        %err = const -4
+                      }
+                    }
+                  }
+                } else {
+                  %err = const -2
+                }
+              } else {
+              }
+            }
+
+            // If still no error and name didn't terminate within 64 steps -> loop/overflow
+            %no_err2 = i64.eq %err, %c0
+            if %no_err2 {
+              %nd_ok = i64.eq %name_done, %c1
+              if %nd_ok {
+                %off = copy %wire_end
+                %is_q = i64.ult %rec_idx, %qdcount
+                if %is_q {
+                  // Question fixed tail: QTYPE (2 B) + QCLASS (2 B) = 4 B
+                  %q_end = i64.add %off, %c4
+                  %q_in = i64.ule %q_end, %len
+                  if %q_in {
+                    %off = copy %q_end
+                  } else {
+                    %err = const -2
+                  }
+                } else {
+                  // RR fixed header: TYPE(2) + CLASS(2) + TTL(4) + RDLENGTH(2) = 10 B
+                  %rr_hdr_end = i64.add %off, %c10
+                  %rr_in = i64.ule %rr_hdr_end, %len
+                  if %rr_in {
+                    %rd_hi_off = i64.add %off, %c8
+                    %rd_lo_off = i64.add %off, %c9
+                    %rd_hi_i = i64.and %rd_hi_off, %c511
+                    %rd_lo_i = i64.and %rd_lo_off, %c511
+                    %rd_hi = buf.load.u8 %io, %rd_hi_i
+                    %rd_lo = buf.load.u8 %io, %rd_lo_i
+                    %rd_s = i64.shl %rd_hi, %c8
+                    %rdlen = i64.or %rd_s, %rd_lo
+                    %rr_end = i64.add %rr_hdr_end, %rdlen
+                    %rd_in = i64.ule %rr_end, %len
+                    if %rd_in {
+                      %off = copy %rr_end
+                    } else {
+                      %err = const -2
+                    }
+                  } else {
+                    %err = const -2
+                  }
+                }
+              } else {
+                %err = const -3
+              }
+            } else {
+            }
+          } else {
+          }
+        }
+      } else {
+        %err = const -2
+      }
+
+      %rc = copy %err
+      buf.store.u64 %ctx, %c0, %rc
+      buf.store.u64 %ctx, %c8, %qdcount
+      buf.store.u64 %ctx, %c16, %total_rrs
+      buf.store.u64 %ctx, %c24, %off
+    } else {
+      %rc = const -1
+    }
+  } else {
+  }
+
+  ret %rc
+}

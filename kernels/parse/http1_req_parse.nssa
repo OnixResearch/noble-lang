@@ -1,0 +1,580 @@
+// RFC 9112 Strict HTTP/1.1 Request-Line & Header Parser (`noble_http1_req_parse`)
+// Hostile-Input Zero-CVE Parser Kernel in Pure Noble SSA (`.nssa`).
+//
+// Enforces anti-smuggling invariants proved in `NobleParseFastByteProof.lean`:
+//   - Strict CRLF framing: rejects bare LF (\n) and bare CR (\r) (-2)
+//   - Rejects NUL (0x00) and illegal control bytes (-3)
+//   - Rejects obs-fold header continuations (leading SP / HTAB on header lines) (-4)
+//   - Enforces request-line syntax (`METHOD SP target SP HTTP/1.1 CRLF`) & target <= 1024 B (-5)
+//   - Rejects duplicate `Content-Length` headers (-6)
+//   - Rejects `Content-Length` + `Transfer-Encoding` smuggling combination (-7)
+//   - Rejects incomplete / unterminated header block (missing CRLF CRLF) (-8)
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   rdi = %ctx : u8* (128 B writable; audit output written to [0..32):
+//                     [0..8)   i64 decision_code
+//                     [8..16)  u64 content_length_count
+//                     [16..24) u64 transfer_encoding_count
+//                     [24..32) u64 body_offset)
+//   rsi = %io  : u8* (4096 B raw HTTP/1.1 request wire bytes; strictly read-only)
+//   rdx = %op  : i64 (1 = PARSE_REQ; other ops return -44 with zero mutation)
+//   rcx = %len : i64 (1..=4096, else returns -1 with zero mutation)
+//   rax        : i64 (0 = valid HTTP/1.1 request, negative error code on rejection)
+@pre writable_const 0 128
+@pre writable_const 1 4096
+fn noble_http1_req_parse(buf.u8 %ctx, buf.u8 %io, %op: i64, %len: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c3 = const 3
+  %c4 = const 4
+  %c5 = const 5
+  %c6 = const 6
+  %c7 = const 7
+  %c8 = const 8
+  %c9 = const 9
+  %c10 = const 10
+  %c11 = const 11
+  %c12 = const 12
+  %c13 = const 13
+  %c14 = const 14
+  %c15 = const 15
+  %c16 = const 16
+  %c17 = const 17
+  %c24 = const 24
+  %c32 = const 32
+  %c45 = const 45
+  %c46 = const 46
+  %c47 = const 47
+  %c49 = const 49
+  %c58 = const 58
+  %c65 = const 65
+  %c72 = const 72
+  %c80 = const 80
+  %c84 = const 84
+  %c90 = const 90
+  %c97 = const 97
+  %c99 = const 99
+  %c100 = const 100
+  %c101 = const 101
+  %c102 = const 102
+  %c103 = const 103
+  %c104 = const 104
+  %c105 = const 105
+  %c108 = const 108
+  %c110 = const 110
+  %c111 = const 111
+  %c114 = const 114
+  %c115 = const 115
+  %c116 = const 116
+  %c127 = const 127
+  %c1024 = const 1024
+  %c4095 = const 4095
+  %c4096 = const 4096
+
+  let mut %rc = -44
+  %is_op1 = i64.eq %op, %c1
+  if %is_op1 {
+    %ge1 = i64.ule %c1, %len
+    %le4096 = i64.ule %len, %c4096
+    %len_ok = i64.and %ge1, %le4096
+    if %len_ok {
+      // Single-pass bounded line/header state machine:
+      //   line_idx == 0 : request line
+      //   line_idx >= 1 : header lines until empty line (body_offset)
+      let mut %err = 0
+      let mut %done = 0
+      let mut %line_idx = 0
+      let mut %line_start = 0
+      let mut %cl_count = 0
+      let mut %te_count = 0
+      let mut %body_off = 0
+      let mut %expect_lf = 0
+
+      // Request-line tracking
+      let mut %req_sp_count = 0
+      let mut %sp1_off = 0
+      let mut %sp2_off = 0
+
+      // Header-name tracking (for current line_idx >= 1)
+      let mut %seen_colon = 0
+      let mut %colon_off = 0
+
+      for %i in 0..%len {
+        %active = i64.eq %err, %c0
+        %not_done = i64.eq %done, %c0
+        %keep = i64.and %active, %not_done
+        if %keep {
+          %idx = i64.and %i, %c4095
+          %b = buf.load.u8 %io, %idx
+
+          // Reject NUL (0x00) and DEL (0x7F) and control bytes < 0x20 except HTAB(9), LF(10), CR(13)
+          %lt_sp = i64.ult %b, %c32
+          %is_tab = i64.eq %b, %c9
+          %is_lf = i64.eq %b, %c10
+          %is_cr = i64.eq %b, %c13
+          %is_del = i64.eq %b, %c127
+          %w1 = i64.or %is_tab, %is_lf
+          %w2 = i64.or %w1, %is_cr
+          %not_ws = i64.eq %w2, %c0
+          %bad_ctrl = i64.and %lt_sp, %not_ws
+          %is_forbid = i64.or %bad_ctrl, %is_del
+
+          if %is_forbid {
+            %err = const -3
+          } else {
+            %need_lf = i64.eq %expect_lf, %c1
+            if %need_lf {
+              // Previous byte was CR: MUST be LF now
+              if %is_lf {
+                %expect_lf = copy %c0
+                %line_len = i64.sub %i, %line_start
+                // line_len includes CRLF (so empty line has line_len == 1, i.e., CR at line_start, LF at line_start+1)
+                %cr_off = i64.sub %i, %c1
+                %content_len = i64.sub %cr_off, %line_start
+
+                %is_req_line = i64.eq %line_idx, %c0
+                if %is_req_line {
+                  // Validate request line: exactly 2 SPs, method >= 1, 1 <= target <= 1024, version == "HTTP/1.1" (8 bytes)
+                  %sp_ok = i64.eq %req_sp_count, %c2
+                  if %sp_ok {
+                    %method_len = i64.sub %sp1_off, %line_start
+                    %t_start = i64.add %sp1_off, %c1
+                    %target_len = i64.sub %sp2_off, %t_start
+                    %v_start = i64.add %sp2_off, %c1
+                    %ver_len = i64.sub %cr_off, %v_start
+
+                    %m_ok = i64.ule %c1, %method_len
+                    %t_ge1 = i64.ule %c1, %target_len
+                    %t_le1024 = i64.ule %target_len, %c1024
+                    %v_len_ok = i64.eq %ver_len, %c8
+                    %c_a = i64.and %m_ok, %t_ge1
+                    %c_b = i64.and %c_a, %t_le1024
+                    %c_c = i64.and %c_b, %v_len_ok
+
+                    if %c_c {
+                      // Check exact "HTTP/1.1"
+                      %v0i = i64.and %v_start, %c4095
+                      %v1r = i64.add %v_start, %c1
+                      %v1i = i64.and %v1r, %c4095
+                      %v2r = i64.add %v_start, %c2
+                      %v2i = i64.and %v2r, %c4095
+                      %v3r = i64.add %v_start, %c3
+                      %v3i = i64.and %v3r, %c4095
+                      %v4r = i64.add %v_start, %c4
+                      %v4i = i64.and %v4r, %c4095
+                      %v5r = i64.add %v_start, %c5
+                      %v5i = i64.and %v5r, %c4095
+                      %v6r = i64.add %v_start, %c6
+                      %v6i = i64.and %v6r, %c4095
+                      %v7r = i64.add %v_start, %c7
+                      %v7i = i64.and %v7r, %c4095
+
+                      %vb0 = buf.load.u8 %io, %v0i
+                      %vb1 = buf.load.u8 %io, %v1i
+                      %vb2 = buf.load.u8 %io, %v2i
+                      %vb3 = buf.load.u8 %io, %v3i
+                      %vb4 = buf.load.u8 %io, %v4i
+                      %vb5 = buf.load.u8 %io, %v5i
+                      %vb6 = buf.load.u8 %io, %v6i
+                      %vb7 = buf.load.u8 %io, %v7i
+
+                      %e0 = i64.eq %vb0, %c72
+                      %e1 = i64.eq %vb1, %c84
+                      %e2 = i64.eq %vb2, %c84
+                      %e3 = i64.eq %vb3, %c80
+                      %e4 = i64.eq %vb4, %c47
+                      %e5 = i64.eq %vb5, %c49
+                      %e6 = i64.eq %vb6, %c46
+                      %e7 = i64.eq %vb7, %c49
+
+                      %k0 = i64.and %e0, %e1
+                      %k1 = i64.and %k0, %e2
+                      %k2 = i64.and %k1, %e3
+                      %k3 = i64.and %k2, %e4
+                      %k4 = i64.and %k3, %e5
+                      %k5 = i64.and %k4, %e6
+                      %ver_ok = i64.and %k5, %e7
+
+                      if %ver_ok {
+                      } else {
+                        %err = const -5
+                      }
+                    } else {
+                      %err = const -5
+                    }
+                  } else {
+                    %err = const -5
+                  }
+                } else {
+                  // Header line (line_idx >= 1)
+                  %is_empty = i64.eq %content_len, %c0
+                  if %is_empty {
+                    // End of header block!
+                    %done = copy %c1
+                    %bo = i64.add %i, %c1
+                    %body_off = copy %bo
+                  } else {
+                    // Non-empty header line: must have seen ':' at offset > line_start
+                    %has_col = i64.eq %seen_colon, %c1
+                    if %has_col {
+                      %name_len = i64.sub %colon_off, %line_start
+                      %n_ge1 = i64.ule %c1, %name_len
+                      if %n_ge1 {
+                        // Reject whitespace immediately before ':' (RFC 9112 §5.1)
+                        %pre_col_raw = i64.sub %colon_off, %c1
+                        %pre_col_idx = i64.and %pre_col_raw, %c4095
+                        %pre_col_b = buf.load.u8 %io, %pre_col_idx
+                        %pre_sp = i64.eq %pre_col_b, %c32
+                        %pre_tb = i64.eq %pre_col_b, %c9
+                        %bad_pre = i64.or %pre_sp, %pre_tb
+                        if %bad_pre {
+                          %err = const -4
+                        } else {
+                          // Case-insensitive check for "content-length" (len == 14)
+                          %is_len14 = i64.eq %name_len, %c14
+                          if %is_len14 {
+                            // Compare ASCII lowercased bytes against "content-length"
+                            // c(99) o(111) n(110) t(116) e(101) n(110) t(116) -(45) l(108) e(101) n(110) g(103) t(116) h(104)
+                            let mut %cl_eq = 1
+                            for %k in 0..%c14 {
+                              %kr = i64.add %line_start, %k
+                              %ki = i64.and %kr, %c4095
+                              %kb = buf.load.u8 %io, %ki
+                              // Lowercase A..Z (65..90) -> +32
+                              %ge_A = i64.ule %c65, %kb
+                              %le_Z = i64.ule %kb, %c90
+                              %is_up = i64.and %ge_A, %le_Z
+                              let mut %lb = %kb
+                              if %is_up {
+                                %lb_up = i64.add %kb, %c32
+                                %lb = copy %lb_up
+                              } else {
+                              }
+                              let mut %exp = 0
+                              %k0_eq = i64.eq %k, %c0
+                              if %k0_eq {
+                                %exp = copy %c99
+                              } else {
+                              }
+                              %k1_eq = i64.eq %k, %c1
+                              if %k1_eq {
+                                %exp = copy %c111
+                              } else {
+                              }
+                              %k2_eq = i64.eq %k, %c2
+                              if %k2_eq {
+                                %exp = copy %c110
+                              } else {
+                              }
+                              %k3_eq = i64.eq %k, %c3
+                              if %k3_eq {
+                                %exp = copy %c116
+                              } else {
+                              }
+                              %k4_eq = i64.eq %k, %c4
+                              if %k4_eq {
+                                %exp = copy %c101
+                              } else {
+                              }
+                              %k5_eq = i64.eq %k, %c5
+                              if %k5_eq {
+                                %exp = copy %c110
+                              } else {
+                              }
+                              %k6_eq = i64.eq %k, %c6
+                              if %k6_eq {
+                                %exp = copy %c116
+                              } else {
+                              }
+                              %k7_eq = i64.eq %k, %c7
+                              if %k7_eq {
+                                %exp = copy %c45
+                              } else {
+                              }
+                              %k8_eq = i64.eq %k, %c8
+                              if %k8_eq {
+                                %exp = copy %c108
+                              } else {
+                              }
+                              %k9_eq = i64.eq %k, %c9
+                              if %k9_eq {
+                                %exp = copy %c101
+                              } else {
+                              }
+                              %k10_eq = i64.eq %k, %c10
+                              if %k10_eq {
+                                %exp = copy %c110
+                              } else {
+                              }
+                              %k11_eq = i64.eq %k, %c11
+                              if %k11_eq {
+                                %exp = copy %c103
+                              } else {
+                              }
+                              %k12_eq = i64.eq %k, %c12
+                              if %k12_eq {
+                                %exp = copy %c116
+                              } else {
+                              }
+                              %k13_eq = i64.eq %k, %c13
+                              if %k13_eq {
+                                %exp = copy %c104
+                              } else {
+                              }
+                              %ch_ok = i64.eq %lb, %exp
+                              if %ch_ok {
+                              } else {
+                                %cl_eq = copy %c0
+                              }
+                            }
+                            %hit_cl = i64.eq %cl_eq, %c1
+                            if %hit_cl {
+                              %cl_n = i64.add %cl_count, %c1
+                              %cl_count = copy %cl_n
+                            } else {
+                            }
+                          } else {
+                          }
+
+                          // Case-insensitive check for "transfer-encoding" (len == 17)
+                          %is_len17 = i64.eq %name_len, %c17
+                          if %is_len17 {
+                            // t(116) r(114) a(97) n(110) s(115) f(102) e(101) r(114) -(45)
+                            // e(101) n(110) c(99) o(111) d(100) i(105) n(110) g(103)
+                            let mut %te_eq = 1
+                            for %k in 0..%c17 {
+                              %kr = i64.add %line_start, %k
+                              %ki = i64.and %kr, %c4095
+                              %kb = buf.load.u8 %io, %ki
+                              %ge_A = i64.ule %c65, %kb
+                              %le_Z = i64.ule %kb, %c90
+                              %is_up = i64.and %ge_A, %le_Z
+                              let mut %lb = %kb
+                              if %is_up {
+                                %lb_up = i64.add %kb, %c32
+                                %lb = copy %lb_up
+                              } else {
+                              }
+                              let mut %exp = 0
+                              %t0 = i64.eq %k, %c0
+                              if %t0 {
+                                %exp = copy %c116
+                              } else {
+                              }
+                              %t1 = i64.eq %k, %c1
+                              if %t1 {
+                                %exp = copy %c114
+                              } else {
+                              }
+                              %t2 = i64.eq %k, %c2
+                              if %t2 {
+                                %exp = copy %c97
+                              } else {
+                              }
+                              %t3 = i64.eq %k, %c3
+                              if %t3 {
+                                %exp = copy %c110
+                              } else {
+                              }
+                              %t4 = i64.eq %k, %c4
+                              if %t4 {
+                                %exp = copy %c115
+                              } else {
+                              }
+                              %t5 = i64.eq %k, %c5
+                              if %t5 {
+                                %exp = copy %c102
+                              } else {
+                              }
+                              %t6 = i64.eq %k, %c6
+                              if %t6 {
+                                %exp = copy %c101
+                              } else {
+                              }
+                              %t7 = i64.eq %k, %c7
+                              if %t7 {
+                                %exp = copy %c114
+                              } else {
+                              }
+                              %t8 = i64.eq %k, %c8
+                              if %t8 {
+                                %exp = copy %c45
+                              } else {
+                              }
+                              %t9 = i64.eq %k, %c9
+                              if %t9 {
+                                %exp = copy %c101
+                              } else {
+                              }
+                              %t10 = i64.eq %k, %c10
+                              if %t10 {
+                                %exp = copy %c110
+                              } else {
+                              }
+                              %t11 = i64.eq %k, %c11
+                              if %t11 {
+                                %exp = copy %c99
+                              } else {
+                              }
+                              %t12 = i64.eq %k, %c12
+                              if %t12 {
+                                %exp = copy %c111
+                              } else {
+                              }
+                              %t13 = i64.eq %k, %c13
+                              if %t13 {
+                                %exp = copy %c100
+                              } else {
+                              }
+                              %t14 = i64.eq %k, %c14
+                              if %t14 {
+                                %exp = copy %c105
+                              } else {
+                              }
+                              %t15 = i64.eq %k, %c15
+                              if %t15 {
+                                %exp = copy %c110
+                              } else {
+                              }
+                              %t16 = i64.eq %k, %c16
+                              if %t16 {
+                                %exp = copy %c103
+                              } else {
+                              }
+                              %ch_ok = i64.eq %lb, %exp
+                              if %ch_ok {
+                              } else {
+                                %te_eq = copy %c0
+                              }
+                            }
+                            %hit_te = i64.eq %te_eq, %c1
+                            if %hit_te {
+                              %te_n = i64.add %te_count, %c1
+                              %te_count = copy %te_n
+                            } else {
+                            }
+                          } else {
+                          }
+                        }
+                      } else {
+                        %err = const -5
+                      }
+                    } else {
+                      %err = const -5
+                    }
+                  }
+                }
+
+                // Advance to next line
+                %next_li = i64.add %line_idx, %c1
+                %line_idx = copy %next_li
+                %next_ls = i64.add %i, %c1
+                %line_start = copy %next_ls
+                %seen_colon = copy %c0
+                %colon_off = copy %c0
+              } else {
+                // Bare CR (CR not followed by LF)
+                %err = const -2
+              }
+            } else {
+              // Normal byte (not expecting LF)
+              if %is_cr {
+                %expect_lf = copy %c1
+              } else {
+                if %is_lf {
+                  // Bare LF (LF without preceding CR)
+                  %err = const -2
+                } else {
+                  %is_rl = i64.eq %line_idx, %c0
+                  if %is_rl {
+                    // Request line: track SP (0x20)
+                    %is_sp = i64.eq %b, %c32
+                    if %is_sp {
+                      %sp_n = i64.add %req_sp_count, %c1
+                      %req_sp_count = copy %sp_n
+                      %is_sp1 = i64.eq %req_sp_count, %c1
+                      if %is_sp1 {
+                        %sp1_off = copy %i
+                      } else {
+                        %is_sp2 = i64.eq %req_sp_count, %c2
+                        if %is_sp2 {
+                          %sp2_off = copy %i
+                        } else {
+                        }
+                      }
+                    } else {
+                    }
+                  } else {
+                    // Header line: reject obs-fold if first byte of line is SP or HTAB
+                    %at_start = i64.eq %i, %line_start
+                    if %at_start {
+                      %is_sp = i64.eq %b, %c32
+                      %is_obs = i64.or %is_sp, %is_tab
+                      if %is_obs {
+                        %err = const -4
+                      } else {
+                      }
+                    } else {
+                    }
+                    // Record first ':'
+                    %no_col = i64.eq %seen_colon, %c0
+                    %is_col = i64.eq %b, %c58
+                    %rec_col = i64.and %no_col, %is_col
+                    if %rec_col {
+                      %seen_colon = copy %c1
+                      %colon_off = copy %i
+                    } else {
+                    }
+                  }
+                }
+              }
+            }
+          }
+        } else {
+        }
+      }
+
+      // Finalize smuggling & completeness checks
+      %no_err = i64.eq %err, %c0
+      if %no_err {
+        %is_done = i64.eq %done, %c1
+        if %is_done {
+          %dup_cl = i64.ult %c1, %cl_count
+          if %dup_cl {
+            %rc = const -6
+          } else {
+            %has_cl = i64.ule %c1, %cl_count
+            %has_te = i64.ule %c1, %te_count
+            %smuggle = i64.and %has_cl, %has_te
+            if %smuggle {
+              %rc = const -7
+            } else {
+              %rc = copy %c0
+            }
+          }
+        } else {
+          // Unterminated or trailing bare CR
+          %trailing_cr = i64.eq %expect_lf, %c1
+          if %trailing_cr {
+            %rc = const -2
+          } else {
+            %rc = const -8
+          }
+        }
+      } else {
+        %rc = copy %err
+      }
+
+      buf.store.u64 %ctx, %c0, %rc
+      buf.store.u64 %ctx, %c8, %cl_count
+      buf.store.u64 %ctx, %c16, %te_count
+      buf.store.u64 %ctx, %c24, %body_off
+    } else {
+      %rc = const -1
+    }
+  } else {
+  }
+
+  ret %rc
+}

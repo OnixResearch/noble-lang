@@ -42,6 +42,12 @@ export const REPO_ROOT = path.resolve(__dirname, "..", "..");
 export const FACTORY_DIR = __dirname;
 export const RFC8439_V2_DOSSIER_REL =
   "tools/noble-spec-dossier/dossiers/rfc8439-chacha20-poly1305.v2.json";
+export const PARSE_UTF8_DOSSIER_REL =
+  "tools/noble-spec-dossier/dossiers/parse-utf8.v1.json";
+export const PARSE_HTTP1_DOSSIER_REL =
+  "tools/noble-spec-dossier/dossiers/parse-http1.v1.json";
+export const PARSE_DNS_DOSSIER_REL =
+  "tools/noble-spec-dossier/dossiers/parse-dns.v1.json";
 
 export {
   blake3Domain,
@@ -264,9 +270,138 @@ export const BLAKE3_KERNEL_PROFILES = Object.freeze({
   },
 });
 
+/**
+ * Hostile-Input Zero-CVE Parser profiles backed directly by
+ * `verification/gpu-lower/proofs/NobleParseFastByteProof.lean` and `kernels/parse/*.nssa`
+ * (Wave 21+ Track 5).
+ */
+export const PARSE_KERNEL_PROFILES = Object.freeze({
+  utf8_validate_v1: {
+    id: "utf8_validate_v1",
+    kernelFamily: "utf8",
+    label: "Round 1 noble_utf8_validate_v1 (422 B pure x86_64 scalar RFC 3629, 8 B stack)",
+    symbol: "noble_utf8_validate_fast",
+    nssaPath: "kernels/parse/utf8_validate_simd.nssa",
+    leanPath: "verification/gpu-lower/proofs/NobleParseFastByteProof.lean",
+    defName: "utf8ValidateV1Chunks",
+    progName: "utf8ValidateV1StackBound",
+    planName: null,
+    isaRequired: "x86_64",
+    dossierRel: PARSE_UTF8_DOSSIER_REL,
+    preconditions: {
+      min_buffer_bytes: { ctx: 128, io: 65536 },
+      max_input_bytes: 65536,
+      required_alignment_bytes: 1,
+      required_isa: ["x86_64"],
+      disjoint_buffers: true,
+      custom_predicates: ["op_eq_1_else_neg44", "len_le_65536_else_neg1"],
+    },
+    capabilities: ["parse.rfc3629.utf8_validate"],
+    allowed_clobbers: ["rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11", "rflags"],
+    mutation: null,
+  },
+  utf8_validate_fast: {
+    id: "utf8_validate_fast",
+    kernelFamily: "utf8",
+    label: "Round 2 noble_utf8_validate_fast (506 B x86_64+avx2 64B+32B ASCII fast-path, 8 B stack)",
+    symbol: "noble_utf8_validate_fast",
+    nssaPath: "kernels/parse/utf8_validate_simd.nssa",
+    leanPath: "verification/gpu-lower/proofs/NobleParseFastByteProof.lean",
+    defName: "utf8ValidateFastChunks",
+    progName: "utf8ValidateFastStackBound",
+    planName: null,
+    isaRequired: "x86_64+avx2",
+    dossierRel: PARSE_UTF8_DOSSIER_REL,
+    preconditions: {
+      min_buffer_bytes: { ctx: 128, io: 65536 },
+      max_input_bytes: 65536,
+      required_alignment_bytes: 1,
+      required_isa: ["x86_64"],
+      disjoint_buffers: true,
+      custom_predicates: ["op_eq_1_else_neg44", "len_le_65536_else_neg1"],
+    },
+    capabilities: ["parse.rfc3629.utf8_validate"],
+    allowed_clobbers: ["rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11", "rflags"],
+    mutation: null,
+  },
+  utf8_neg_1bit_tamper: {
+    id: "utf8_neg_1bit_tamper",
+    kernelFamily: "utf8",
+    label: "Negative Control: 1-bit flip in utf8ValidateFastChunks[0x037] (vpmovmskb opcode tamper)",
+    symbol: "noble_utf8_validate_fast",
+    nssaPath: "kernels/parse/utf8_validate_simd.nssa",
+    leanPath: "verification/gpu-lower/proofs/NobleParseFastByteProof.lean",
+    defName: "utf8ValidateFastChunks",
+    progName: "utf8ValidateFastStackBound",
+    planName: null,
+    isaRequired: "x86_64+avx2",
+    dossierRel: PARSE_UTF8_DOSSIER_REL,
+    preconditions: {
+      min_buffer_bytes: { ctx: 128, io: 65536 },
+      max_input_bytes: 65536,
+      required_alignment_bytes: 1,
+      required_isa: ["x86_64"],
+      disjoint_buffers: true,
+      custom_predicates: ["op_eq_1_else_neg44", "len_le_65536_else_neg1"],
+    },
+    capabilities: ["parse.rfc3629.utf8_validate"],
+    allowed_clobbers: ["rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11", "rflags"],
+    mutation: { kind: "flip_bit", offset: 0x037, xor_mask: 0x01 },
+  },
+  http1_req_parse_v1: {
+    id: "http1_req_parse_v1",
+    kernelFamily: "http1",
+    label: "RFC 9112 Strict HTTP/1.1 Anti-Smuggling Parser (kernels/parse/http1_req_parse.nssa)",
+    symbol: "noble_http1_req_parse",
+    nssaPath: "kernels/parse/http1_req_parse.nssa",
+    leanPath: "verification/gpu-lower/proofs/NobleParseFastByteProof.lean",
+    defName: null,
+    progName: null,
+    planName: null,
+    isaRequired: "x86_64",
+    dossierRel: PARSE_HTTP1_DOSSIER_REL,
+    preconditions: {
+      min_buffer_bytes: { ctx: 128, io: 4096 },
+      max_input_bytes: 4096,
+      required_alignment_bytes: 1,
+      required_isa: ["x86_64"],
+      disjoint_buffers: true,
+      custom_predicates: ["op_eq_1_else_neg44", "len_in_1_4096_else_neg1"],
+    },
+    capabilities: ["parse.rfc9112.http1_req"],
+    allowed_clobbers: ["rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11", "rflags"],
+    mutation: null,
+  },
+  dns_wire_parse_v1: {
+    id: "dns_wire_parse_v1",
+    kernelFamily: "dns",
+    label: "RFC 1035 Strict DNS Wire & Compression-Loop-Free Parser (kernels/parse/dns_wire_parse.nssa)",
+    symbol: "noble_dns_wire_parse",
+    nssaPath: "kernels/parse/dns_wire_parse.nssa",
+    leanPath: "verification/gpu-lower/proofs/NobleParseFastByteProof.lean",
+    defName: null,
+    progName: null,
+    planName: null,
+    isaRequired: "x86_64",
+    dossierRel: PARSE_DNS_DOSSIER_REL,
+    preconditions: {
+      min_buffer_bytes: { ctx: 128, io: 512 },
+      max_input_bytes: 512,
+      required_alignment_bytes: 1,
+      required_isa: ["x86_64"],
+      disjoint_buffers: true,
+      custom_predicates: ["op_eq_1_else_neg44", "len_in_12_512_else_neg1"],
+    },
+    capabilities: ["parse.rfc1035.dns_wire"],
+    allowed_clobbers: ["rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11", "rflags"],
+    mutation: null,
+  },
+});
+
 export const ALL_KERNEL_PROFILES = Object.freeze({
   ...POLY1305_KERNEL_PROFILES,
   ...BLAKE3_KERNEL_PROFILES,
+  ...PARSE_KERNEL_PROFILES,
 });
 
 export function getProfile(profileId) {
@@ -279,10 +414,48 @@ export function getProfile(profileId) {
   return p;
 }
 
+function extractLeanByteChunks(leanAbs, defName) {
+  const src = fs.readFileSync(leanAbs, "utf8");
+  const natMarker = `def ${defName} : List (List Nat) :=`;
+  const idx = src.indexOf(natMarker);
+  if (idx !== -1) {
+    // Strip line/block comments and parse the nested bracketed list of byte literals
+    const tail = src.slice(idx + natMarker.length);
+    const open = tail.indexOf("[");
+    if (open === -1) throw new Error(`Missing '[' after '${natMarker}' in ${leanAbs}`);
+    let depth = 0;
+    let end = -1;
+    for (let i = open; i < tail.length; i++) {
+      const ch = tail[i];
+      if (ch === "[") depth++;
+      else if (ch === "]") {
+        depth--;
+        if (depth === 0) {
+          end = i + 1;
+          break;
+        }
+      }
+    }
+    if (end === -1) throw new Error(`Unclosed '[' after '${natMarker}' in ${leanAbs}`);
+    const body = tail.slice(open, end).replace(/--[^\n]*/g, "");
+    const nums = body.match(/0x[0-9a-fA-F]+|\b\d+\b/g) || [];
+    const bytes = nums.map((tok) => {
+      const v = tok.startsWith("0x") || tok.startsWith("0X") ? parseInt(tok, 16) : parseInt(tok, 10);
+      if (!Number.isInteger(v) || v < 0 || v > 255) {
+        throw new Error(`Invalid byte literal '${tok}' in ${defName} (${leanAbs})`);
+      }
+      return v;
+    });
+    if (bytes.length === 0) throw new Error(`Empty byte list in ${defName} (${leanAbs})`);
+    return bytes;
+  }
+  return extractLeanChunks(leanAbs, defName);
+}
+
 export function materializeProfile(profileId) {
   const profile = getProfile(profileId);
   const leanAbs = path.join(REPO_ROOT, profile.leanPath);
-  const rawBytes = extractLeanChunks(leanAbs, profile.defName);
+  const rawBytes = extractLeanByteChunks(leanAbs, profile.defName);
   const bytes = Buffer.from(rawBytes);
   if (profile.mutation?.kind === "flip_bit") {
     const { offset, xor_mask } = profile.mutation;
@@ -291,11 +464,12 @@ export function materializeProfile(profileId) {
     }
     bytes[offset] ^= xor_mask;
   }
-  const stackBoundBytes = extractLeanStaticStackBound(
-    leanAbs,
-    profile.progName,
-    profile.planName ?? null,
-  );
+  const src = fs.readFileSync(leanAbs, "utf8");
+  const directStackRe = new RegExp(`def\\s+${profile.progName}\\s*:\\s*Nat\\s*:=\\s*(\\d+)`);
+  const directStackMatch = src.match(directStackRe);
+  const stackBoundBytes = directStackMatch
+    ? parseInt(directStackMatch[1], 10)
+    : extractLeanStaticStackBound(leanAbs, profile.progName, profile.planName ?? null);
   const nssaBytes = fs.readFileSync(path.join(REPO_ROOT, profile.nssaPath));
   return {
     ...profile,
@@ -339,6 +513,64 @@ export function ensureZen5ScreenBin(outRoot) {
     }
   }
   return binPath;
+}
+
+export function ensureZen5ParseScreenBin(outRoot) {
+  const binDir = path.join(outRoot, "bin");
+  fs.mkdirSync(binDir, { recursive: true });
+  const binPath = path.join(binDir, "zen5_parse_screen");
+  const refObjPath = path.join(binDir, "clang_utf8_ref.o");
+  const srcPath = path.join(FACTORY_DIR, "zen5_parse_screen.c");
+  const refSrcPath = path.join(FACTORY_DIR, "clang_utf8_ref.c");
+  const needBuild =
+    !fs.existsSync(binPath) ||
+    !fs.existsSync(refObjPath) ||
+    fs.statSync(srcPath).mtimeMs > fs.statSync(binPath).mtimeMs ||
+    fs.statSync(refSrcPath).mtimeMs > fs.statSync(binPath).mtimeMs;
+  if (needBuild) {
+    const clang = findClangBin();
+    const tmpObj = `${refObjPath}.tmp.${process.pid}`;
+    const tmpBin = `${binPath}.tmp.${process.pid}`;
+    const refRes = spawnSync(
+      clang,
+      ["-std=c99", "-O3", "-march=native", "-Wall", "-Wextra", "-Werror", "-c", refSrcPath, "-o", tmpObj],
+      { encoding: "utf8", env: { ...process.env, NIX_ENFORCE_NO_NATIVE: "0" } },
+    );
+    if (refRes.status !== 0) {
+      throw new Error(`Failed compiling clang_utf8_ref.c:\n${refRes.stdout}\n${refRes.stderr}`);
+    }
+    fs.renameSync(tmpObj, refObjPath);
+    const res = spawnSync(
+      clang,
+      ["-std=c99", "-O2", "-Wall", "-Wextra", "-Werror", srcPath, refObjPath, "-o", tmpBin],
+      { encoding: "utf8" },
+    );
+    if (res.status !== 0) {
+      throw new Error(`Failed compiling zen5_parse_screen.c:\n${res.stdout}\n${res.stderr}`);
+    }
+    fs.renameSync(tmpBin, binPath);
+  }
+  return binPath;
+}
+
+export function findNobleLowerBin() {
+  if (process.env.NOBLE_LOWER_BIN && fs.existsSync(process.env.NOBLE_LOWER_BIN)) {
+    return process.env.NOBLE_LOWER_BIN;
+  }
+  const home = process.env.HOME || "";
+  const candidates = [
+    process.env.CARGO_TARGET_DIR && path.join(process.env.CARGO_TARGET_DIR, "release", "noble-lower"),
+    process.env.CARGO_TARGET_DIR && path.join(process.env.CARGO_TARGET_DIR, "debug", "noble-lower"),
+    path.join(REPO_ROOT, "target", "release", "noble-lower"),
+    path.join(REPO_ROOT, "target", "debug", "noble-lower"),
+    home && path.join(home, ".cargo-target", "release", "noble-lower"),
+    home && path.join(home, ".cargo-target", "debug", "noble-lower"),
+  ].filter((c) => Boolean(c) && fs.existsSync(c));
+  if (candidates.length > 0) {
+    candidates.sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs);
+    return candidates[0];
+  }
+  throw new Error("noble-lower binary not found");
 }
 
 export function findSqlite3Bin() {
