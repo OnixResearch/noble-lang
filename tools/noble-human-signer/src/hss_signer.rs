@@ -2,13 +2,14 @@
 //! Core stateful 2-level NIST SP 800-208 HSS/LMS keygen, crash-safe leaf advancement,
 //! child-tree rollover, and detached spec dossier approval signing/verification.
 
-use std::fmt;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+pub use crate::SignerError;
 
 use noble_pcc::pqc_lms::{
     canonical_approval_signing_message, decode_hex, encode_hex, shake256_32, verify_hss_signature,
@@ -54,30 +55,6 @@ const O_NOFOLLOW: i32 = 0x10000;
 const O_NOFOLLOW: i32 = 0x0100;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-/// Structured fail-closed error for `noble-human-signer`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SignerError {
-    pub code: &'static str,
-    pub message: String,
-}
-
-impl SignerError {
-    pub fn new(code: &'static str, message: impl Into<String>) -> Self {
-        Self {
-            code,
-            message: message.into(),
-        }
-    }
-}
-
-impl fmt::Display for SignerError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}: {}", self.code, self.message)
-    }
-}
-
-impl std::error::Error for SignerError {}
 
 /// Explicit domain policy controlling git-repository key-storage refusal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

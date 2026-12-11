@@ -14,6 +14,17 @@ description = "Portable zero-kernel-patch .npkg execution admission daemon (nobl
 [lints.rust]
 unsafe_code = "forbid"
 
+[features]
+default = ["posix-host"]
+posix-host = [
+    "dep:noble-witness-check",
+    "dep:noble-pcc",
+    "dep:noble-pcc-core",
+    "blake3/std",
+    "serde/std",
+    "serde_json/std",
+]
+
 [lib]
 name = "noble_execd"
 path = "src/lib.rs"
@@ -21,18 +32,26 @@ path = "src/lib.rs"
 [[bin]]
 name = "noble-execd"
 path = "src/bin/noble-execd.rs"
+required-features = ["posix-host"]
 
 [[bin]]
 name = "noble-exec"
 path = "src/bin/noble-exec.rs"
+required-features = ["posix-host"]
+
+[[test]]
+name = "execd_e2e"
+path = "tests/execd_e2e.rs"
+required-features = ["posix-host"]
 
 [dependencies]
-noble-witness-check = { path = "../../crates/noble-witness-check" }
-noble-pcc = { path = "../../crates/noble-pcc" }
-noble-pcc-core = { path = "../../crates/noble-pcc-core" }
-blake3 = "1.5"
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+noble-verify-core = { path = "../../crates/noble-verify-core" }
+noble-witness-check = { path = "../../crates/noble-witness-check", optional = true }
+noble-pcc = { path = "../../crates/noble-pcc", optional = true }
+noble-pcc-core = { path = "../../crates/noble-pcc-core", optional = true }
+blake3 = { version = "1.5", default-features = false, features = ["pure"] }
+serde = { version = "1.0", default-features = false, features = ["derive", "alloc"] }
+serde_json = { version = "1.0", default-features = false, features = ["alloc"] }
 
 [profile.dev]
 panic = "unwind"

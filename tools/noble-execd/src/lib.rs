@@ -1,5 +1,12 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(not(feature = "posix-host"), no_std)]
 //! Portable `.npkg` Execution Admission Daemon (`noble-execd`) and `binfmt_misc` Handler (`noble-exec`).
+//!
+//! FCIS Hexagonal Architecture:
+//! - Pure `#![no_std] + alloc` core (`error`, `ports`, `rpc::protocol`) compiles offline for
+//!   bare-metal targets (`x86_64-unknown-none`, `aarch64-unknown-none`) with ZERO POSIX/std deps.
+//! - POSIX host imperative shell (`admit`, `cache`, `daemon`, `io`, `rpc::client`, `bin/*`) is
+//!   gated behind `#[cfg(feature = "posix-host")]` (enabled by default for Linux/NixOS/OnixOS).
 //!
 //! Architecture (zero kernel patch):
 //! - Stock Linux `binfmt_misc` (`:npkg:M::NPKG\x01\x00\x00\x00::.../bin/noble-exec:OC`)
@@ -13,13 +20,23 @@
 //! - Library / zero-copy `mmap` callers issue `LibraryAdmit` to obtain verified `exec_text`
 //!   bounds, BLAKE3 digests, `header_blake3`, `payload_cache_path`, and `symtab_json`.
 
+extern crate alloc;
+#[cfg(all(test, not(feature = "posix-host")))]
+extern crate std;
+
+#[cfg(feature = "posix-host")]
 pub mod admit;
+#[cfg(feature = "posix-host")]
 pub mod cache;
+#[cfg(feature = "posix-host")]
 pub mod daemon;
 pub mod error;
+#[cfg(feature = "posix-host")]
 pub mod io;
+pub mod ports;
 pub mod rpc;
 
+#[cfg(feature = "posix-host")]
 pub use rpc::client;
 pub use rpc::protocol;
 

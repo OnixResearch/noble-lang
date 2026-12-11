@@ -1,5 +1,9 @@
 #![forbid(unsafe_code)]
-//! Fail-closed structured error codes for `noble-execd` and `noble-exec`.
+//! Fail-closed structured error codes for `noble-execd` and `noble-exec` (`#![no_std] + alloc`).
+
+use alloc::string::String;
+#[cfg(feature = "posix-host")]
+use alloc::string::ToString;
 
 pub const E_USAGE: &str = "E_EXECD_USAGE";
 pub const E_UNAVAILABLE: &str = "E_EXECD_UNAVAILABLE";
@@ -32,9 +36,17 @@ impl Failure {
         }
     }
 
+    #[cfg(feature = "posix-host")]
     pub fn from_witness(err: &noble_witness_check::WitnessCheckError) -> Self {
         Self {
             code: err.code.to_string(),
+            message: err.message.clone(),
+        }
+    }
+
+    pub fn from_core_npkg(err: &noble_verify_core::NpkgCoreError) -> Self {
+        Self {
+            code: String::from(err.code),
             message: err.message.clone(),
         }
     }
@@ -48,10 +60,10 @@ impl Failure {
     }
 }
 
-impl std::fmt::Display for Failure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Failure {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "{}: {}", self.code, self.message)
     }
 }
 
-impl std::error::Error for Failure {}
+impl core::error::Error for Failure {}
