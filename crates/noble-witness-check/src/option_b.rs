@@ -229,7 +229,7 @@ pub fn verify_option_b_export_with_binding(
     let replay_verdict = match live_replay {
         Some(cfg) => {
             let LiveReplayConfig { ref lean_bin, timeout_ms } = *cfg;
-            let strict_trust = LeanTrustOptions { expected_lean_sha256: None, expected_libleanshared_sha256: None, allow_unpinned_lean: false, allow_unpinned_semantics: false, expected_source_closure: None, expected_olean_blake3: BTreeMap::new(), require_pinned_oleans: false, allow_unpinned_base_cache: false };
+            let strict_trust = LeanTrustOptions { expected_lean_blake3: None, expected_libleanshared_blake3: None, expected_lean_sha256: None, expected_libleanshared_sha256: None, allow_unpinned_lean: false, allow_unpinned_semantics: false, expected_source_closure: None, expected_olean_blake3: BTreeMap::new(), require_pinned_oleans: false, allow_unpinned_base_cache: false };
             let toolchain = PinnedToolchain::verify(lean_bin, &strict_trust).map_err(WitnessCheckError::from_denial)?;
             let verdict = replay_option_b_export_triple_kernel(&verified_export, &toolchain, timeout_ms).map_err(WitnessCheckError::from_denial)?;
             if verdict.trust_model() != RELEASE_TRUST_MODEL || verdict.nanoda_stack_size_bytes() != RELEASE_NANODA_STACK_BYTES || !verdict.leanchecker_paranoid_passed() {

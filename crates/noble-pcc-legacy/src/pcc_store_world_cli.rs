@@ -6995,21 +6995,28 @@ fn sw_p2_5_fn(buf.u8 %state, %delta: i64) -> i64 {
 
         let toolchain = VerifiedLeanToolchain {
             lean_bin: PathBuf::from("/nix/store/fake/bin/lean"),
+            lean_binary_blake3: noble_pcc::pcc_elf::PINNED_LEAN_435_BINARY_BLAKE3.to_string(),
             lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256.to_string(),
             libleanshared_path: None,
+            libleanshared_blake3: noble_pcc::pcc_elf::PINNED_LIBLEANSHARED_435_BLAKE3.to_string(),
             libleanshared_sha256: PINNED_LIBLEANSHARED_435_SHA256.to_string(),
             libinit_shared_path: None,
+            libinit_shared_blake3: "0".repeat(64),
             libinit_shared_sha256: "0".repeat(64),
             nix_store_anchored: true,
         };
         let ind_tools = VerifiedIndependentKernelTools {
             leanexport_bin: PathBuf::from("/nix/store/fake/bin/leanexport"),
+            leanexport_blake3: noble_pcc::pcc_elf::PINNED_LEANEXPORT_435_BLAKE3.to_string(),
             leanexport_sha256: PINNED_LEANEXPORT_435_SHA256.to_string(),
             nanoda_bin: PathBuf::from("/nix/store/fake/bin/nanoda_bin"),
+            nanoda_blake3: noble_pcc::pcc_elf::PINNED_NANODA_435_BLAKE3.to_string(),
             nanoda_sha256: PINNED_NANODA_435_SHA256.to_string(),
             con_ron_bin: PathBuf::from("/nix/store/fake/bin/con-ron"),
+            con_ron_blake3: noble_pcc::pcc_elf::PINNED_CON_RON_435_BLAKE3.to_string(),
             con_ron_sha256: PINNED_CON_RON_435_SHA256.to_string(),
             leanchecker_paranoid_bin: PathBuf::from("/nix/store/fake/bin/leanchecker-paranoid"),
+            leanchecker_paranoid_blake3: noble_pcc::pcc_elf::PINNED_LEANCHECKER_PARANOID_435_BLAKE3.to_string(),
             leanchecker_paranoid_sha256: PINNED_LEANCHECKER_PARANOID_435_SHA256.to_string(),
         };
         let trust = LeanTrustOptions::default();

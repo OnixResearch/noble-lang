@@ -71,6 +71,8 @@ pub fn parse_lean_trust_options(args: &[String]) -> Result<LeanTrustOptions, Pcc
         None => std::collections::BTreeMap::new(),
     };
     Ok(LeanTrustOptions {
+        expected_lean_blake3: cli_arg_val_checked(args, "--expected-lean-blake3")?,
+        expected_libleanshared_blake3: cli_arg_val_checked(args, "--expected-libleanshared-blake3")?,
         expected_lean_sha256: cli_arg_val_checked(args, "--expected-lean-sha256")?,
         expected_libleanshared_sha256: cli_arg_val_checked(args, "--expected-libleanshared-sha256")?,
         allow_unpinned_lean: cli_has_flag(args, "--allow-unpinned-lean"),
@@ -964,5 +966,42 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn parse_lean_trust_options_blake3_overrides_downgrade_release_custody() {
+        use crate::pcc_elf::{PINNED_LEAN_435_BINARY_BLAKE3, PINNED_LIBLEANSHARED_435_BLAKE3};
+        use crate::release::custody::PinnedToolchain;
+
+        let default_opts = parse_lean_trust_options(&[]).expect("empty args");
+        assert_eq!(default_opts.expected_lean_blake3, None);
+        assert_eq!(default_opts.expected_libleanshared_blake3, None);
+        assert_eq!(PinnedToolchain::unpinned_reason(&default_opts), None);
+
+        let lean_b3 = parse_lean_trust_options(&to_args(&[
+            "--expected-lean-blake3",
+            PINNED_LEAN_435_BINARY_BLAKE3,
+        ]))
+        .expect("parse --expected-lean-blake3");
+        assert_eq!(
+            lean_b3.expected_lean_blake3.as_deref(),
+            Some(PINNED_LEAN_435_BINARY_BLAKE3)
+        );
+        let lean_reason = PinnedToolchain::unpinned_reason(&lean_b3)
+            .expect("custom --expected-lean-blake3 MUST downgrade release custody (Invariant #5)");
+        assert!(lean_reason.contains("--expected-lean-blake3"));
+
+        let lib_b3 = parse_lean_trust_options(&to_args(&[
+            "--expected-libleanshared-blake3",
+            PINNED_LIBLEANSHARED_435_BLAKE3,
+        ]))
+        .expect("parse --expected-libleanshared-blake3");
+        assert_eq!(
+            lib_b3.expected_libleanshared_blake3.as_deref(),
+            Some(PINNED_LIBLEANSHARED_435_BLAKE3)
+        );
+        let lib_reason = PinnedToolchain::unpinned_reason(&lib_b3)
+            .expect("custom --expected-libleanshared-blake3 MUST downgrade release custody (Invariant #5)");
+        assert!(lib_reason.contains("--expected-libleanshared-blake3"));
     }
 }

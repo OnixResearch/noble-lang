@@ -141,6 +141,8 @@ impl VerifiedPinnedReplayKernels {
     pub(crate) fn ensure_full_toolchain(&mut self) -> Result<&PinnedToolchain, WitnessCheckError> {
         if self.toolchain.is_none() {
             let strict_trust = LeanTrustOptions {
+                expected_lean_blake3: None,
+                expected_libleanshared_blake3: None,
                 expected_lean_sha256: None,
                 expected_libleanshared_sha256: None,
                 allow_unpinned_lean: false,

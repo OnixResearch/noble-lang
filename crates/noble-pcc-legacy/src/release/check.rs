@@ -96,6 +96,8 @@ pub fn is_release_pinned_trust(
     lean_binary_sha256: &str,
 ) -> bool {
     let LeanTrustOptions {
+        ref expected_lean_blake3,
+        ref expected_libleanshared_blake3,
         ref expected_lean_sha256,
         ref expected_libleanshared_sha256,
         allow_unpinned_lean,
@@ -112,6 +114,8 @@ pub fn is_release_pinned_trust(
         || allow_unpinned_lean
         || allow_unpinned_semantics
         || allow_unpinned_base_cache
+        || expected_lean_blake3.is_some()
+        || expected_libleanshared_blake3.is_some()
         || expected_lean_sha256.is_some()
         || expected_libleanshared_sha256.is_some()
     {

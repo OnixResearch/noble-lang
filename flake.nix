@@ -33,15 +33,15 @@
         inherit pkgs;
         selection = selectionPolicy;
       };
-      # M4/Wave 19 Verifier Provenance Ledger:
-      # Exact SHA-256 hashes enforced fail-closed at runtime by `crates/noble-pcc/src/pcc_elf.rs`
-      # (`PINNED_LEAN_435_*`).
+      # M4/Wave 19/Wave 20 Verifier Provenance Ledger:
+      # Exact BLAKE3-256 (primary default) + SHA-256 (Nix compatibility) hashes enforced fail-closed
+      # at runtime by `crates/noble-pcc/src/pcc_elf.rs` (`PINNED_LEAN_435_*_BLAKE3` / `*_SHA256`).
       #
-      # Content-Addressed SHA-256 Portability Model (Wave 19):
+      # Content-Addressed BLAKE3-Primary Portability Model (Wave 19 + Wave 20):
       # - Tool binaries (`lean`, `libleanshared.so`, `libInit_shared.so`, `leanexport`, `nanoda_bin`,
       #   `con-ron`, `leanchecker-paranoid`) are resolved portably in precedence order:
       #     explicit CLI/API path -> `$NOBLE_TOOLCHAIN_DIR/bin/<tool>` -> sibling `bin/<tool>` -> `PATH` -> Nix fallback.
-      # - Every resolved binary and sibling `.so` MUST match its exact compiled-in SHA-256 digest below;
+      # - Every resolved binary and sibling `.so` MUST match its exact compiled-in BLAKE3-256 digest below;
       #   any non-`/nix/store/` toolchain root is additionally enforced symlink-free, regular-file-only,
       #   and non-group/world-writable (`mode & 0o022 == 0`). Thus any `x86_64-linux` host (Nix store
       #   with any store hash or unpacked release tarball) achieves the identical strict triple-kernel
@@ -58,41 +58,48 @@
           binaries = {
             lean = {
               rel_path = "bin/lean";
+              blake3 = "5207829387ba5b34576b0f558535ba239d4c5df5dedf78362f563e4da15961cf";
               sha256 = "f494cd9b0cbe5b85fe87ab98e31b4b1d2b3857db19db4acbfd5eb0c0af39380c";
               role = "Lean 4.35.0 elaborator & primary kernel";
             };
             libleanshared = {
               rel_path = "lib/lean/libleanshared.so";
+              blake3 = "2f28e96803da9aeab54aa07c680e713ffef2d035dff45a42a109487279913fcc";
               sha256 = "efef27df56f2197139afe12f1a2b63913a05f1aba81ce88824c44100431ed8c4";
               role = "Pinned Lean 4.35.0 runtime shared library";
             };
             libInit_shared = {
               rel_path = "lib/lean/libInit_shared.so";
+              blake3 = "f8a0209f2bdd738f170e855cef837e4a78d39e427b82bdd885f53c48573df01e";
               sha256 = "7831b707e868cee76c353d26649fbd8981b2f4d7e0329af55bbf4fa9e0c69350";
               role = "Pinned Lean 4.35.0 Init shared library";
             };
             leanexport = {
               rel_path = "bin/leanexport";
+              blake3 = "c5ba6c7e39749e762a15da058986e721774aa0606202a4ef889cad0c12650b70";
               sha256 = "beb75c89dab5e6e40e781a006fe4340dcca81d5896e61f305e858fea491fc57f";
               role = "Lean 4 NDJSON proof-term exporter";
             };
             nanoda_bin = {
               rel_path = "bin/nanoda_bin";
+              blake3 = "9b860d9e30bd76204c63772c5a779a6e35a9562b079da3561a960dcad4269983";
               sha256 = "42c552c48618da739861c1b807240df6b83587ab38b015b69dff0d850ed95770";
               role = "Independent Rust Lean 4 kernel (strict 8 MiB stack, hard axiom error)";
-              provenance_note = "SHA-256-pinned binary in noble-lean-release-4.35.0 closure; from-source flake input tracked";
+              provenance_note = "BLAKE3-primary (SHA-256 Nix-compat) pinned binary in noble-lean-release-4.35.0 closure; from-source flake input tracked";
             };
             con_ron = {
               rel_path = "bin/con-ron";
+              blake3 = "0a43f56c7a3ab6094e8ae02ccaa5fb140946572a625bd1c304a69124b3f7ccd8";
               sha256 = "6a546cccd55ca70f1b1337baaa1424fab6a98542491b09ab816fcb7b6882db73";
               role = "Independent Rust Lean 4 kernel (--verified --jobs=1)";
-              provenance_note = "SHA-256-pinned binary in noble-lean-release-4.35.0 closure; from-source flake input tracked";
+              provenance_note = "BLAKE3-primary (SHA-256 Nix-compat) pinned binary in noble-lean-release-4.35.0 closure; from-source flake input tracked";
             };
             leanchecker_paranoid = {
               rel_path = "bin/leanchecker-paranoid";
+              blake3 = "92540a60e67f5aae979eb8b3dff18d79fd4d6dd5b7d199aaf5853d70c0469c7c";
               sha256 = "ff6f621b28bd12e7cf7c3836d80d7f8e5dc9a9661b188a6837ea53044297f8ea";
               role = "Paranoid fresh-export Lean 4 checker (--fresh --from-export --verbose)";
-              provenance_note = "SHA-256-pinned binary in noble-lean-release-4.35.0 closure; from-source flake input tracked";
+              provenance_note = "BLAKE3-primary (SHA-256 Nix-compat) pinned binary in noble-lean-release-4.35.0 closure; from-source flake input tracked";
             };
           };
         };
@@ -141,14 +148,14 @@
           runHook preBuild
           LEAN_BIN="${lean}/bin/lean"
           LIB_SO="${lean}/lib/lean/libleanshared.so"
-          LEAN_SHA="$(sha256sum "$LEAN_BIN" | cut -d' ' -f1)"
-          LIB_SHA="$(sha256sum "$LIB_SO" | cut -d' ' -f1)"
-          if [ "$LEAN_SHA" != "${verifierProvenance.lean_release.binaries.lean.sha256}" ]; then
-            echo "lean binary SHA-256 mismatch: $LEAN_SHA" >&2
+          LEAN_B3="$(b3sum --no-names "$LEAN_BIN")"
+          LIB_B3="$(b3sum --no-names "$LIB_SO")"
+          if [ "$LEAN_B3" != "${verifierProvenance.lean_release.binaries.lean.blake3}" ]; then
+            echo "lean binary BLAKE3 mismatch: $LEAN_B3" >&2
             exit 1
           fi
-          if [ "$LIB_SHA" != "${verifierProvenance.lean_release.binaries.libleanshared.sha256}" ]; then
-            echo "libleanshared SHA-256 mismatch: $LIB_SHA" >&2
+          if [ "$LIB_B3" != "${verifierProvenance.lean_release.binaries.libleanshared.blake3}" ]; then
+            echo "libleanshared BLAKE3 mismatch: $LIB_B3" >&2
             exit 1
           fi
 
