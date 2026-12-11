@@ -11,20 +11,20 @@
 //! and ZERO `Default`. A [`crate::engine::FirewallEngine`] cannot be constructed without it.
 
 use std::collections::BTreeSet;
-use std::io::{Read as _, Write as _};
+#[cfg(feature = "posix-host")]
 use std::path::{Path, PathBuf};
 
 use noble_pcc::pqc_lms::LmsPublicKey;
+#[cfg(feature = "posix-host")]
+use noble_witness_check::npkg::NPKG_MAX_FILE_BYTES;
 use noble_witness_check::npkg::{
     verify_npkg_bytes_with_policy, NpkgAuthPolicy, NpkgReplayPolicy, NpkgVerifyPolicyRequest,
-    PinnedSpecPolicy, NPKG_MAX_FILE_BYTES,
+    PinnedSpecPolicy,
 };
 use serde::{Deserialize, Serialize};
 
-use crate::error::{
-    FirewallError, E_EXECD_DENIED, E_EXECD_PROTOCOL, E_IO, E_NPKG_ADMISSION_FAILED,
-    E_POLICY_INVALID, E_POLICY_UNVERIFIED,
-};
+use crate::error::{FirewallError, E_NPKG_ADMISSION_FAILED, E_POLICY_INVALID, E_POLICY_UNVERIFIED};
+#[cfg(feature = "posix-host")]
 use crate::io::read_regular_file_bounded;
 use crate::strict_json::parse_strict_json_object_bounded;
 
@@ -37,9 +37,6 @@ pub const MAX_INGRESS_RULES: usize = 256;
 pub const MAX_CONFIGURED_PAYLOAD_BYTES: usize = 1024 * 1024;
 pub const MAX_CONFIGURED_JSON_DEPTH: usize = 32;
 const POLICY_DIGEST_DOMAIN: &[u8] = b"noble-agent-firewall-policy-digest/v1\0";
-const EXECD_MAX_REQ_BYTES: u32 = 64 * 1024;
-const EXECD_MAX_RESP_BYTES: u32 = 4 * 1024 * 1024;
-const EXECD_TIMEOUT_SECS: u64 = 30;
 
 /// Untrusted JSON configuration deserialized ONLY after strict duplicate-key & depth validation.
 #[derive(Clone, Debug, Deserialize)]
@@ -306,6 +303,7 @@ pub enum PolicyAuthMode {
         pinned_specs: PinnedSpecPolicy,
     },
     /// Delegates `.npkg` verification over Unix domain socket to `noble-execd` (`LibraryAdmit`).
+    #[cfg(feature = "posix-host")]
     ExecdLibraryAdmit {
         socket_path: PathBuf,
         expected_npkg_blake3_hex: Option<String>,
@@ -361,8 +359,9 @@ impl VerifiedPolicyBundle {
     }
 }
 
-/// Authenticate a gatekeeper `.npkg` policy bundle from disk (single bounded `O_NOFOLLOW` read)
+/// Authenticate a gatekeeper `.npkg` policy bundle from disk (single bounded no-follow read)
 /// together with its strict JSON firewall policy, failing closed before any request is accepted.
+#[cfg(feature = "posix-host")]
 pub fn authenticate_policy_bundle_from_paths(
     npkg_path: &Path,
     policy_path: &Path,
@@ -374,12 +373,36 @@ pub fn authenticate_policy_bundle_from_paths(
         PolicyAuthMode::ExecdLibraryAdmit {
             socket_path,
             expected_npkg_blake3_hex,
-        } => authenticate_via_execd(
-            socket_path,
-            npkg_path,
-            expected_npkg_blake3_hex.as_deref(),
-            policy,
-        ),
+        } => {
+            let admitted = crate::transport::request_execd_library_admit(
+                socket_path,
+                npkg_path,
+                expected_npkg_blake3_hex.as_deref(),
+            )?;
+            if let Some(req_sym) = policy.expected_npkg_symbol() {
+                if !admitted.verified_symbols.iter().any(|s| s == req_sym) {
+                    return Err(FirewallError::new(
+                        E_POLICY_UNVERIFIED,
+                        format!(
+                            "noble-execd admitted .npkg missing required symbol `{req_sym}`"
+                        ),
+                    ));
+                }
+            }
+            let policy_blake3 = policy.canonical_blake3_hex();
+            Ok(VerifiedPolicyBundle {
+                auth_mode: "noble_execd_library_admit".to_string(),
+                npkg_blake3: admitted.npkg_blake3,
+                header_blake3: admitted.header_blake3,
+                spec_id: admitted.spec_id,
+                contract_id: admitted.contract_id,
+                abi_id: admitted.abi_id,
+                artifact_blake3: admitted.artifact_blake3,
+                verified_symbols: admitted.verified_symbols,
+                policy_blake3,
+                policy,
+            })
+        }
         PolicyAuthMode::LmsPubkey(_)
         | PolicyAuthMode::PinnedSpecZeroKey(_)
         | PolicyAuthMode::LmsPubkeyAndPinnedSpec { .. } => {
@@ -407,6 +430,7 @@ pub fn authenticate_policy_bundle_bytes(
             pubkey,
             pinned_specs,
         },
+        #[cfg(feature = "posix-host")]
         PolicyAuthMode::ExecdLibraryAdmit { .. } => {
             return Err(FirewallError::new(
                 E_POLICY_UNVERIFIED,
@@ -472,207 +496,4 @@ pub fn authenticate_policy_bundle_bytes(
         policy_blake3,
         policy,
     })
-}
-
-#[derive(Serialize)]
-#[serde(tag = "action", rename_all = "snake_case")]
-enum ExecdRequest {
-    LibraryAdmit { npkg_path: String },
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ExecdSymbolEntry {
-    name: String,
-    #[serde(rename = "offset")]
-    _offset: u32,
-    #[serde(rename = "size")]
-    _size: u32,
-    #[serde(rename = "stack_bound")]
-    _stack_bound: u32,
-    #[serde(rename = "isa")]
-    _isa: String,
-    #[serde(rename = "vaddr")]
-    _vaddr: u64,
-    #[serde(rename = "slice_blake3")]
-    _slice_blake3: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ExecdAdmitPayload {
-    schema: String,
-    #[serde(rename = "verified")]
-    is_verified: bool,
-    #[serde(rename = "admitted")]
-    is_admitted: bool,
-    #[serde(rename = "live_replayed")]
-    _is_live_replayed: bool,
-    #[serde(rename = "independent_kernel_verified")]
-    _is_independent_kernel_verified: bool,
-    #[serde(rename = "cache_hit")]
-    _is_cache_hit: bool,
-    #[serde(rename = "fsverity_enabled")]
-    _is_fsverity_enabled: bool,
-    npkg_blake3: String,
-    header_blake3: String,
-    spec_id: String,
-    contract_id: String,
-    abi_id: String,
-    artifact_blake3: String,
-    #[serde(rename = "exec_text_off")]
-    _exec_text_off: u64,
-    #[serde(rename = "exec_text_len")]
-    _exec_text_len: u64,
-    #[serde(rename = "exec_text_blake3")]
-    _exec_text_blake3: String,
-    payload_cache_path: String,
-    #[serde(rename = "executable_entry_vaddr")]
-    _executable_entry_vaddr: Option<u64>,
-    #[serde(rename = "symtab_json")]
-    _symtab_json: String,
-    symbols: Vec<ExecdSymbolEntry>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ExecdDeniedPayload {
-    #[serde(rename = "schema")]
-    _schema: String,
-    error_code: String,
-    message: String,
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-enum ExecdResponse {
-    Admitted(ExecdAdmitPayload),
-    Denied(ExecdDeniedPayload),
-}
-
-fn authenticate_via_execd(
-    socket_path: &Path,
-    npkg_path: &Path,
-    expected_npkg_blake3_hex: Option<&str>,
-    policy: FirewallPolicy,
-) -> Result<VerifiedPolicyBundle, FirewallError> {
-    let path_str = npkg_path.to_str().ok_or_else(|| {
-        FirewallError::new(E_POLICY_UNVERIFIED, "npkg_path must be valid UTF-8 for noble-execd")
-    })?;
-    let mut stream = std::os::unix::net::UnixStream::connect(socket_path).map_err(|e| {
-        FirewallError::new(
-            E_EXECD_DENIED,
-            format!("cannot connect to noble-execd socket `{}`: {e}", socket_path.display()),
-        )
-    })?;
-    let timeout = std::time::Duration::from_secs(EXECD_TIMEOUT_SECS);
-    stream
-        .set_read_timeout(Some(timeout))
-        .map_err(|e| FirewallError::new(E_IO, format!("failed setting socket read timeout: {e}")))?;
-    stream
-        .set_write_timeout(Some(timeout))
-        .map_err(|e| FirewallError::new(E_IO, format!("failed setting socket write timeout: {e}")))?;
-
-    let req = ExecdRequest::LibraryAdmit {
-        npkg_path: path_str.to_string(),
-    };
-    let req_bytes = serde_json::to_vec(&req)
-        .map_err(|e| FirewallError::new(E_EXECD_PROTOCOL, format!("RPC encode failed: {e}")))?;
-    let req_len = u32::try_from(req_bytes.len())
-        .map_err(|_| FirewallError::new(E_EXECD_PROTOCOL, "RPC request length exceeds u32"))?;
-    if req_len == 0 || req_len > EXECD_MAX_REQ_BYTES {
-        return Err(FirewallError::new(
-            E_EXECD_PROTOCOL,
-            format!("RPC request length {req_len} out of bounds"),
-        ));
-    }
-    stream
-        .write_all(&req_len.to_be_bytes())
-        .map_err(|e| FirewallError::new(E_IO, format!("failed writing RPC length: {e}")))?;
-    stream
-        .write_all(&req_bytes)
-        .map_err(|e| FirewallError::new(E_IO, format!("failed writing RPC body: {e}")))?;
-    stream
-        .flush()
-        .map_err(|e| FirewallError::new(E_IO, format!("failed flushing RPC request: {e}")))?;
-
-    let mut len_buf = [0u8; 4];
-    stream
-        .read_exact(&mut len_buf)
-        .map_err(|e| FirewallError::new(E_EXECD_PROTOCOL, format!("failed reading RPC reply len: {e}")))?;
-    let resp_len_u32 = u32::from_be_bytes(len_buf);
-    if resp_len_u32 == 0 || resp_len_u32 > EXECD_MAX_RESP_BYTES {
-        return Err(FirewallError::new(
-            E_EXECD_PROTOCOL,
-            format!("RPC response length {resp_len_u32} out of bounds"),
-        ));
-    }
-    let resp_len = usize::try_from(resp_len_u32)
-        .map_err(|_| FirewallError::new(E_EXECD_PROTOCOL, "RPC response length exceeds usize"))?;
-    let mut resp_buf = vec![0u8; resp_len];
-    stream
-        .read_exact(&mut resp_buf)
-        .map_err(|e| FirewallError::new(E_EXECD_PROTOCOL, format!("failed reading RPC reply body: {e}")))?;
-
-    let strict_resp = parse_strict_json_object_bounded(&resp_buf, resp_len, 16)
-        .map_err(|e| FirewallError::new(E_EXECD_PROTOCOL, format!("invalid noble-execd RPC JSON: {}", e.message())))?;
-    let resp: ExecdResponse = serde_json::from_value(strict_resp)
-        .map_err(|e| FirewallError::new(E_EXECD_PROTOCOL, format!("invalid noble-execd RPC JSON: {e}")))?;
-
-    match resp {
-        ExecdResponse::Denied(d) => Err(FirewallError::new(
-            E_EXECD_DENIED,
-            format!("noble-execd denied .npkg ({}): {}", d.error_code, d.message),
-        )),
-        ExecdResponse::Admitted(payload) => {
-            if !payload.is_admitted
-                || !payload.is_verified
-                || payload.payload_cache_path.is_empty()
-                || payload.schema != "noble-execd-rpc/v1"
-            {
-                return Err(FirewallError::new(
-                    E_EXECD_DENIED,
-                    "noble-execd returned incomplete or unverified LibraryAdmit verdict",
-                ));
-            }
-            if let Some(expected_hex) = expected_npkg_blake3_hex {
-                if payload.npkg_blake3 != expected_hex {
-                    return Err(FirewallError::new(
-                        E_EXECD_DENIED,
-                        format!(
-                            "noble-execd npkg_blake3 `{}` != pinned `{expected_hex}`",
-                            payload.npkg_blake3
-                        ),
-                    ));
-                }
-            }
-            let mut verified_symbols = Vec::with_capacity(payload.symbols.len());
-            for s in payload.symbols {
-                verified_symbols.push(s.name);
-            }
-            if let Some(req_sym) = policy.expected_npkg_symbol() {
-                if !verified_symbols.iter().any(|s| s == req_sym) {
-                    return Err(FirewallError::new(
-                        E_POLICY_UNVERIFIED,
-                        format!(
-                            "noble-execd admitted .npkg missing required symbol `{req_sym}`"
-                        ),
-                    ));
-                }
-            }
-            let policy_blake3 = policy.canonical_blake3_hex();
-            Ok(VerifiedPolicyBundle {
-                auth_mode: "noble_execd_library_admit".to_string(),
-                npkg_blake3: payload.npkg_blake3,
-                header_blake3: payload.header_blake3,
-                spec_id: payload.spec_id,
-                contract_id: payload.contract_id,
-                abi_id: payload.abi_id,
-                artifact_blake3: payload.artifact_blake3,
-                verified_symbols,
-                policy_blake3,
-                policy,
-            })
-        }
-    }
 }

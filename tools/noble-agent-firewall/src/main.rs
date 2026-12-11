@@ -29,7 +29,9 @@ fn main() {
             "error_code": err.code(),
             "message": err.message(),
         });
-        let _ = writeln!(std::io::stderr(), "{out}");
+        if writeln!(std::io::stderr(), "{out}").is_err() {
+            std::process::exit(1);
+        }
         std::process::exit(1);
     }
 }

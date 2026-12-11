@@ -7,10 +7,18 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
+use serde::{Deserialize, Serialize};
+
 use crate::engine::{FirewallEngine, ValidatedMcpRequest};
 use crate::error::{
-    FirewallError, E_IO, E_NON_LOOPBACK_BIND, E_PAYLOAD_TOO_LARGE, E_SYMLINK_REJECTED, E_TRANSPORT,
+    FirewallError, E_EXECD_DENIED, E_EXECD_PROTOCOL, E_IO, E_NON_LOOPBACK_BIND,
+    E_PAYLOAD_TOO_LARGE, E_POLICY_UNVERIFIED, E_SYMLINK_REJECTED, E_TRANSPORT,
 };
+use crate::strict_json::parse_strict_json_object_bounded;
+
+const EXECD_MAX_REQ_BYTES: u32 = 64 * 1024;
+const EXECD_MAX_RESP_BYTES: u32 = 4 * 1024 * 1024;
+const EXECD_TIMEOUT_SECS: u64 = 30;
 
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const MAX_HTTP_HEADERS: usize = 64;
@@ -655,4 +663,214 @@ fn write_http_response(
         .flush()
         .map_err(|e| FirewallError::new(E_IO, format!("HTTP flush failed: {e}")))?;
     Ok(())
+}
+
+/// Verified `.npkg` metadata fields returned by a `noble-execd` Unix-socket `LibraryAdmit` RPC.
+pub(crate) struct ExecdAdmittedFields {
+    pub(crate) npkg_blake3: String,
+    pub(crate) header_blake3: String,
+    pub(crate) spec_id: String,
+    pub(crate) contract_id: String,
+    pub(crate) abi_id: String,
+    pub(crate) artifact_blake3: String,
+    pub(crate) verified_symbols: Vec<String>,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+enum ExecdRequest {
+    LibraryAdmit { npkg_path: String },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExecdSymbolEntry {
+    name: String,
+    #[serde(rename = "offset")]
+    _offset: u32,
+    #[serde(rename = "size")]
+    _size: u32,
+    #[serde(rename = "stack_bound")]
+    _stack_bound: u32,
+    #[serde(rename = "isa")]
+    _isa: String,
+    #[serde(rename = "vaddr")]
+    _vaddr: u64,
+    #[serde(rename = "slice_blake3")]
+    _slice_blake3: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExecdAdmitPayload {
+    schema: String,
+    #[serde(rename = "verified")]
+    is_verified: bool,
+    #[serde(rename = "admitted")]
+    is_admitted: bool,
+    #[serde(rename = "live_replayed")]
+    _is_live_replayed: bool,
+    #[serde(rename = "independent_kernel_verified")]
+    _is_independent_kernel_verified: bool,
+    #[serde(rename = "cache_hit")]
+    _is_cache_hit: bool,
+    #[serde(rename = "fsverity_enabled")]
+    _is_fsverity_enabled: bool,
+    npkg_blake3: String,
+    header_blake3: String,
+    spec_id: String,
+    contract_id: String,
+    abi_id: String,
+    artifact_blake3: String,
+    #[serde(rename = "exec_text_off")]
+    _exec_text_off: u64,
+    #[serde(rename = "exec_text_len")]
+    _exec_text_len: u64,
+    #[serde(rename = "exec_text_blake3")]
+    _exec_text_blake3: String,
+    payload_cache_path: String,
+    #[serde(rename = "executable_entry_vaddr")]
+    _executable_entry_vaddr: Option<u64>,
+    #[serde(rename = "symtab_json")]
+    _symtab_json: String,
+    symbols: Vec<ExecdSymbolEntry>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExecdDeniedPayload {
+    #[serde(rename = "schema")]
+    _schema: String,
+    error_code: String,
+    message: String,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum ExecdResponse {
+    Admitted(ExecdAdmitPayload),
+    Denied(ExecdDeniedPayload),
+}
+
+pub(crate) fn request_execd_library_admit(
+    socket_path: &Path,
+    npkg_path: &Path,
+    expected_npkg_blake3_hex: Option<&str>,
+) -> Result<ExecdAdmittedFields, FirewallError> {
+    let path_str = npkg_path.to_str().ok_or_else(|| {
+        FirewallError::new(
+            E_POLICY_UNVERIFIED,
+            "npkg_path must be valid UTF-8 for noble-execd",
+        )
+    })?;
+    let mut stream = UnixStream::connect(socket_path).map_err(|e| {
+        FirewallError::new(
+            E_EXECD_DENIED,
+            format!(
+                "cannot connect to noble-execd socket `{}`: {e}",
+                socket_path.display()
+            ),
+        )
+    })?;
+    let timeout = std::time::Duration::from_secs(EXECD_TIMEOUT_SECS);
+    stream
+        .set_read_timeout(Some(timeout))
+        .map_err(|e| FirewallError::new(E_IO, format!("failed setting socket read timeout: {e}")))?;
+    stream
+        .set_write_timeout(Some(timeout))
+        .map_err(|e| FirewallError::new(E_IO, format!("failed setting socket write timeout: {e}")))?;
+
+    let req = ExecdRequest::LibraryAdmit {
+        npkg_path: path_str.to_string(),
+    };
+    let req_bytes = serde_json::to_vec(&req)
+        .map_err(|e| FirewallError::new(E_EXECD_PROTOCOL, format!("RPC encode failed: {e}")))?;
+    let req_len = u32::try_from(req_bytes.len())
+        .map_err(|_| FirewallError::new(E_EXECD_PROTOCOL, "RPC request length exceeds u32"))?;
+    if req_len == 0 || req_len > EXECD_MAX_REQ_BYTES {
+        return Err(FirewallError::new(
+            E_EXECD_PROTOCOL,
+            format!("RPC request length {req_len} out of bounds"),
+        ));
+    }
+    stream
+        .write_all(&req_len.to_be_bytes())
+        .map_err(|e| FirewallError::new(E_IO, format!("failed writing RPC length: {e}")))?;
+    stream
+        .write_all(&req_bytes)
+        .map_err(|e| FirewallError::new(E_IO, format!("failed writing RPC body: {e}")))?;
+    stream
+        .flush()
+        .map_err(|e| FirewallError::new(E_IO, format!("failed flushing RPC request: {e}")))?;
+
+    let mut len_buf = [0u8; 4];
+    stream.read_exact(&mut len_buf).map_err(|e| {
+        FirewallError::new(E_EXECD_PROTOCOL, format!("failed reading RPC reply len: {e}"))
+    })?;
+    let resp_len_u32 = u32::from_be_bytes(len_buf);
+    if resp_len_u32 == 0 || resp_len_u32 > EXECD_MAX_RESP_BYTES {
+        return Err(FirewallError::new(
+            E_EXECD_PROTOCOL,
+            format!("RPC response length {resp_len_u32} out of bounds"),
+        ));
+    }
+    let resp_len = usize::try_from(resp_len_u32)
+        .map_err(|_| FirewallError::new(E_EXECD_PROTOCOL, "RPC response length exceeds usize"))?;
+    let mut resp_buf = vec![0u8; resp_len];
+    stream.read_exact(&mut resp_buf).map_err(|e| {
+        FirewallError::new(E_EXECD_PROTOCOL, format!("failed reading RPC reply body: {e}"))
+    })?;
+
+    let strict_resp = parse_strict_json_object_bounded(&resp_buf, resp_len, 16).map_err(|e| {
+        FirewallError::new(
+            E_EXECD_PROTOCOL,
+            format!("invalid noble-execd RPC JSON: {}", e.message()),
+        )
+    })?;
+    let resp: ExecdResponse = serde_json::from_value(strict_resp).map_err(|e| {
+        FirewallError::new(E_EXECD_PROTOCOL, format!("invalid noble-execd RPC JSON: {e}"))
+    })?;
+
+    match resp {
+        ExecdResponse::Denied(d) => Err(FirewallError::new(
+            E_EXECD_DENIED,
+            format!("noble-execd denied .npkg ({}): {}", d.error_code, d.message),
+        )),
+        ExecdResponse::Admitted(payload) => {
+            if !payload.is_admitted
+                || !payload.is_verified
+                || payload.payload_cache_path.is_empty()
+                || payload.schema != "noble-execd-rpc/v1"
+            {
+                return Err(FirewallError::new(
+                    E_EXECD_DENIED,
+                    "noble-execd returned incomplete or unverified LibraryAdmit verdict",
+                ));
+            }
+            if let Some(expected_hex) = expected_npkg_blake3_hex {
+                if payload.npkg_blake3 != expected_hex {
+                    return Err(FirewallError::new(
+                        E_EXECD_DENIED,
+                        format!(
+                            "noble-execd npkg_blake3 `{}` != pinned `{expected_hex}`",
+                            payload.npkg_blake3
+                        ),
+                    ));
+                }
+            }
+            let mut verified_symbols = Vec::with_capacity(payload.symbols.len());
+            for s in payload.symbols {
+                verified_symbols.push(s.name);
+            }
+            Ok(ExecdAdmittedFields {
+                npkg_blake3: payload.npkg_blake3,
+                header_blake3: payload.header_blake3,
+                spec_id: payload.spec_id,
+                contract_id: payload.contract_id,
+                abi_id: payload.abi_id,
+                artifact_blake3: payload.artifact_blake3,
+                verified_symbols,
+            })
+        }
+    }
 }

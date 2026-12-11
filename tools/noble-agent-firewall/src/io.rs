@@ -2,10 +2,14 @@
 //! Single-read safe Unix file I/O enforcing `O_NOFOLLOW | O_NONBLOCK`, regular-file-only
 //! checks, and strict byte-length caps with zero `unsafe`.
 
-use std::io::Read as _;
+use std::io::{Read as _, Write as _};
 use std::os::unix::fs::OpenOptionsExt as _;
 
-use crate::error::{FirewallError, E_FILE_TOO_LARGE, E_IO, E_NOT_REGULAR_FILE, E_SYMLINK_REJECTED, E_USAGE};
+use crate::audit::AuditChainEntry;
+use crate::error::{
+    FirewallError, E_AUDIT_CHAIN_TAMPERED, E_FILE_TOO_LARGE, E_IO, E_NOT_REGULAR_FILE,
+    E_SYMLINK_REJECTED, E_USAGE,
+};
 
 #[cfg(target_os = "linux")]
 const O_NOFOLLOW_FLAG: i32 = 0o400_000;
@@ -84,4 +88,73 @@ fn open_regular_nofollow(path: &std::path::Path, label: &str) -> Result<std::fs:
         }
         FirewallError::new(E_IO, format!("cannot open {label} `{}`: {e}", path.display()))
     })
+}
+
+/// Append a single serialized [`AuditChainEntry`] line to a regular file with `0o600` mode,
+/// `O_NOFOLLOW` symlink rejection, and genesis-fork refusal (`seq == 0` on non-empty file).
+pub fn append_audit_entry_to_file(
+    path: &std::path::Path,
+    seq: u64,
+    entry: &AuditChainEntry,
+) -> Result<(), FirewallError> {
+    let line = serde_json::to_string(entry)
+        .map_err(|e| FirewallError::new(E_IO, format!("failed serializing audit entry: {e}")))?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        opts.mode(0o600);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        opts.custom_flags(O_NOFOLLOW_FLAG);
+    }
+    let mut file = opts.open(path).map_err(|e| {
+        #[cfg(target_os = "linux")]
+        if e.raw_os_error() == Some(ELOOP_ERRNO) {
+            return FirewallError::new(
+                E_SYMLINK_REJECTED,
+                format!("refusing symlink audit sink `{}`", path.display()),
+            );
+        }
+        FirewallError::new(
+            E_IO,
+            format!("failed opening audit sink `{}`: {e}", path.display()),
+        )
+    })?;
+    let meta = file.metadata().map_err(|e| {
+        FirewallError::new(
+            E_IO,
+            format!("fstat failed for audit sink `{}`: {e}", path.display()),
+        )
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(FirewallError::new(
+            E_NOT_REGULAR_FILE,
+            format!("audit sink `{}` is not a regular file", path.display()),
+        ));
+    }
+    if seq == 0 && meta.len() > 0 {
+        return Err(FirewallError::new(
+            E_AUDIT_CHAIN_TAMPERED,
+            format!(
+                "refusing to fork new genesis (seq=0) onto non-empty audit sink `{}` ({} B)",
+                path.display(),
+                meta.len()
+            ),
+        ));
+    }
+    writeln!(file, "{line}").map_err(|e| {
+        FirewallError::new(
+            E_IO,
+            format!("failed writing audit sink `{}`: {e}", path.display()),
+        )
+    })?;
+    file.flush().map_err(|e| {
+        FirewallError::new(
+            E_IO,
+            format!("failed flushing audit sink `{}`: {e}", path.display()),
+        )
+    })?;
+    Ok(())
 }

@@ -14,6 +14,10 @@ description = "Fail-closed JSON-RPC 2.0 MCP security proxy authenticated by proo
 [lints.rust]
 unsafe_code = "forbid"
 
+[features]
+default = ["posix-host"]
+posix-host = []
+
 [lib]
 name = "noble_agent_firewall"
 path = "src/lib.rs"
@@ -21,6 +25,21 @@ path = "src/lib.rs"
 [[bin]]
 name = "noble-agent-firewall"
 path = "src/main.rs"
+required-features = ["posix-host"]
+
+[[test]]
+name = "firewall_e2e"
+path = "tests/firewall_e2e.rs"
+required-features = ["posix-host"]
+
+[[test]]
+name = "redteam_audit"
+path = "tests/redteam_audit.rs"
+required-features = ["posix-host"]
+
+[[test]]
+name = "zero_posix_ports"
+path = "tests/zero_posix_ports.rs"
 
 [dependencies]
 noble-witness-check = { path = "../../crates/noble-witness-check" }

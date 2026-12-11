@@ -151,8 +151,18 @@ pub struct FirewallEngine {
 }
 
 impl FirewallEngine {
-    /// Construct a new firewall engine. Requires a [`VerifiedPolicyBundle`] (cannot be built
-    /// without verified `.npkg` gatekeeper admission).
+    /// Construct a pure zero-POSIX firewall engine backed by an in-memory bounded audit chain.
+    /// Requires a [`VerifiedPolicyBundle`] (cannot be built without verified `.npkg` admission).
+    pub fn new_in_memory(bundle: VerifiedPolicyBundle, max_audit_entries: usize) -> Self {
+        Self {
+            bundle,
+            audit: AuditLogChain::new_in_memory(max_audit_entries),
+        }
+    }
+
+    /// Construct a new firewall engine with an optional POSIX filesystem audit sink.
+    /// Requires a [`VerifiedPolicyBundle`] (cannot be built without verified `.npkg` admission).
+    #[cfg(feature = "posix-host")]
     pub fn new(
         bundle: VerifiedPolicyBundle,
         audit_sink_path: Option<std::path::PathBuf>,
