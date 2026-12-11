@@ -2968,11 +2968,11 @@ impl OptionBExportDag {
                         "levelParams" => { single_lps = Some(ic.parse_u64_vec(2)?); Ok(()) }
                         _ => ic.skip_value(2),
                     })?;
+                    if is_unsafe { return Err(inv(format!("unsafe `ind` declaration forbidden at line {line_no}"))); }
                     if is_block {
                         *top_level_decl_count = (*top_level_decl_count).saturating_add(1);
                         for ty_name in block_types { inductive_siblings.insert(ty_name, block_members.clone()); }
                     } else {
-                        if is_unsafe { return Err(inv(format!("unsafe `ind` declaration forbidden at line {line_no}"))); }
                         let (nm, decl) = finish_compact_decl(DeclKind::Ind, names, level_params_pool, ParsedDeclFields { name_id: single_name, type_expr: single_ty, value_expr: None, lp_ids: single_lps }, DeclValuePolicy::NoValue, line_no)?;
                         if all_decls.insert(nm, decl).is_some() { return Err(inv(format!("duplicate declaration `{}` in Option B export NDJSON", names.display_lossy(nm)))); }
                         *top_level_decl_count = (*top_level_decl_count).saturating_add(1);
@@ -8241,5 +8241,25 @@ theorem optb_target_prop : Nat.add (Nat.succ Nat.zero) (Nat.succ Nat.zero) = Nat
             .expect_err("BehavioralSpecAstDigest def referencing unbound non-base helper MUST fail closed");
         assert_eq!(err.code, E_OPTB_UNBOUND_NONBASE_CONST, "err={err}");
         assert!(err.message.contains("myHelper"), "err={err}");
+    }
+
+    #[test]
+    fn f2_3_block_inductive_is_unsafe_rejected_fail_closed() {
+        let unsafe_block_ndjson = concat!(
+            "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
+            "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"EvilInd\"}}\n",
+            "{\"ie\":0,\"sort\":0}\n",
+            "{\"inductive\":{\"isUnsafe\":true,\"types\":[{\"name\":1,\"type\":0,\"levelParams\":[]}],\"ctors\":[],\"recs\":[]}}\n",
+        );
+        let err = OptionBExportDag::parse_reader(std::io::Cursor::new(unsafe_block_ndjson.as_bytes()))
+            .err()
+            .expect("block inductive with isUnsafe: true MUST fail closed");
+        assert_eq!(err.code, "E_OPTB_EXPORT_INVALID", "err={err}");
+        assert!(err.message.contains("unsafe `ind`"), "err={err}");
+
+        let safe_block_ndjson = unsafe_block_ndjson.replace("\"isUnsafe\":true", "\"isUnsafe\":false");
+        let ok = OptionBExportDag::parse_reader(std::io::Cursor::new(safe_block_ndjson.as_bytes()))
+            .expect("block inductive with isUnsafe: false must parse cleanly");
+        assert_eq!(ok.decl_count(), 1);
     }
 }

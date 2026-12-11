@@ -476,7 +476,10 @@ def stepExecInstr (ins : ExecInstr) (byteLen : Nat) (st : MachineState) :
     some ({ st with pc := nextPc, xmms := st.xmms.set dst (XmmVal.pxor (st.xmms.get dst) (st.xmms.get src)) }, fPc)
   | .jzRegRel8 condReg rel8 =>
     let taken := st.gprs.get condReg == 0#64
-    let target := if taken then nextPc + rel8.toNat else nextPc
+    let target :=
+      if taken then
+        if rel8.toNat < 128 then nextPc + rel8.toNat else nextPc - (256 - rel8.toNat)
+      else nextPc
     some ({ st with pc := target }, [.fetchPc st.pc, .branch st.pc taken])
   | .ret =>
     some ({ st with pc := nextPc, halted := true }, fPc)
@@ -1586,5 +1589,24 @@ def rspMemBoundCert : ExecCert :=
     memBounds := [{ baseReg := .rsp, byteLen := 64, isWritable := true }] }
 
 theorem neg_control_rsp_membound_rejected : checkExecCert rspMemBoundCert = false := rfl
+
+/-- Wave 23 (`F1-3`) regression proof: exact signed x86-64 `rel8` PC arithmetic in `stepExecInstr`
+`.jzRegRel8` — `rel8 = 0xfb` (`-5`) at `pc = 10` (`nextPc = 15`) branches backward to `pc = 10`,
+and `rel8 = 0x05` (`+5`) branches forward to `pc = 20`. -/
+theorem stepExecInstr_jzRegRel8_signed_target :
+    let zeroXmm : XmmVal := { w0 := 0#32, w1 := 0#32, w2 := 0#32, w3 := 0#32 }
+    let st : MachineState :=
+      { pc := 10
+        gprs := { rax := 0#64, rcx := 0#64, rdx := 0#64, rbx := 0#64,
+                  rsp := 0#64, rbp := 0#64, rsi := 0#64, rdi := 0#64,
+                  r8  := 0#64, r9  := 0#64, r10 := 0#64, r11 := 0#64,
+                  r12 := 0#64, r13 := 0#64, r14 := 0#64, r15 := 0#64 }
+        xmms := { x0 := zeroXmm, x1 := zeroXmm, x2 := zeroXmm, x3 := zeroXmm,
+                  x4 := zeroXmm, x5 := zeroXmm, x6 := zeroXmm, x7 := zeroXmm }
+        mem := fun _ => 0, readable := [], writable := [],
+        stackUsed := 8, maxStack := 8, halted := false }
+    ((stepExecInstr (.jzRegRel8 .rax 0xfb) 5 st).map (fun p => p.1.pc) = some 10) ∧
+    ((stepExecInstr (.jzRegRel8 .rax 0x05) 5 st).map (fun p => p.1.pc) = some 20) :=
+  ⟨rfl, rfl⟩
 
 end NobleReflectiveExecCertSem
