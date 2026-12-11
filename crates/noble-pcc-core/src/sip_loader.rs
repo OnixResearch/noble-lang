@@ -244,15 +244,28 @@ pub proof fn lemma_admitted_arenas_extend_valid_table(
     assert(spec_sip_world_len(c.world_arena_pages) % 4096 == 0);
     assert(spec_valid_arena(rx));
     assert(spec_valid_arena(rw));
-    let ext = existing.push(rx).push(rw);
+    let ext1 = existing.push(rx);
+    let ext = ext1.push(rw);
     let n: int = existing.len() as int;
+    assert(ext1.len() == n + 1);
     assert(ext.len() == n + 2);
+    assert(ext1[n] == rx);
+    assert(ext[n] == ext1[n]);
     assert(ext[n] == rx);
     assert(ext[n + 1] == rw);
-    assert forall|i: int| 0 <= i < n implies #[trigger] ext[i] == existing[i] by {};
+    assert forall|i: int| 0 <= i < n implies #[trigger] ext[i] == existing[i] by {
+        assert(ext1[i] == existing[i]);
+        assert(ext[i] == ext1[i]);
+    };
     assert forall|i: int| #![trigger ext[i]] 0 <= i < ext.len() implies spec_valid_arena(ext[i]) by {
         if i < n {
             assert(ext[i] == existing[i]);
+            assert(spec_valid_arena(existing[i]));
+        } else if i == n {
+            assert(ext[i] == rx);
+        } else {
+            assert(i == n + 1);
+            assert(ext[i] == rw);
         }
     };
     assert forall|i: int, j: int| #![trigger ext[i], ext[j]]
@@ -260,8 +273,23 @@ pub proof fn lemma_admitted_arenas_extend_valid_table(
         if j < n {
             assert(ext[i] == existing[i]);
             assert(ext[j] == existing[j]);
+            assert(spec_arenas_disjoint(existing[i], existing[j]));
         } else if i < n {
             assert(ext[i] == existing[i]);
+            if j == n {
+                assert(ext[j] == rx);
+                assert(spec_arenas_disjoint(rx, existing[i]));
+            } else {
+                assert(j == n + 1);
+                assert(ext[j] == rw);
+                assert(spec_arenas_disjoint(rw, existing[i]));
+            }
+        } else {
+            assert(i == n);
+            assert(j == n + 1);
+            assert(ext[i] == rx);
+            assert(ext[j] == rw);
+            assert(spec_arenas_disjoint(rx, rw));
         }
     };
 }
@@ -475,6 +503,11 @@ pub fn validate_sip_admission(
     };
 
     let world_len: u64 = match (contract.world_arena_pages as u64).checked_mul(PAGE_SIZE_4K) { Some(v) => v, None => return Err(SipLoaderError::WorldArenaUnalignedOrNull) };
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert((contract.world_arena_pages as int) * (PAGE_SIZE_4K as int) <= u64::MAX as int);
+        assert(world_len as int == spec_sip_world_len(contract.world_arena_pages));
+    }
     let world_rem = world_rw_base % PAGE_SIZE_4K;
     if world_rw_base == 0 || world_rem != 0 {
         return Err(SipLoaderError::WorldArenaUnalignedOrNull);
@@ -483,6 +516,11 @@ pub fn validate_sip_admission(
         Some(v) => v,
         None => return Err(SipLoaderError::WorldArenaUnalignedOrNull),
     };
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(rw_end as int == (world_rw_base as int) + (world_len as int));
+        assert(rw_end as int == (world_rw_base as int) + spec_sip_world_len(contract.world_arena_pages));
+    }
 
     let rx = ArenaDescriptor {
         base: code_rx_base,
@@ -525,32 +563,67 @@ pub fn validate_sip_admission(
     ))]
     while i < n {
         let e = existing[i];
-        let (e_end_fits, e_end) = match e.base.checked_add(e.len) {
-            Some(v) => (true, v),
-            None => (false, 0u64),
-        };
-        let rx_disjoint = rx_end <= e.base || (e_end_fits && e_end <= code_rx_base);
-        let rw_disjoint = rw_end <= e.base || (e_end_fits && e_end <= world_rw_base);
+        let rx_disjoint: bool;
+        let rw_disjoint: bool;
+        match e.base.checked_add(e.len) {
+            Some(e_end) => {
+                rx_disjoint = rx_end <= e.base || e_end <= code_rx_base;
+                rw_disjoint = rw_end <= e.base || e_end <= world_rw_base;
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    assert(e_end as int == (e.base as int) + (e.len as int));
+                    assert(rx_disjoint <==> spec_arenas_disjoint(rx, e));
+                    assert(rw_disjoint <==> spec_arenas_disjoint(rw, e));
+                }
+            }
+            None => {
+                rx_disjoint = rx_end <= e.base;
+                rw_disjoint = rw_end <= e.base;
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    assert((e.base as int) + (e.len as int) > u64::MAX as int);
+                    assert(rx_disjoint <==> spec_arenas_disjoint(rx, e));
+                    assert(rw_disjoint <==> spec_arenas_disjoint(rw, e));
+                }
+            }
+        }
         if !(rx_disjoint && rw_disjoint) {
             #[cfg(verus_keep_ghost)]
             proof! {
                 assert(existing[i as int] == e);
                 assert(!(spec_arenas_disjoint(rx, existing[i as int])
                     && spec_arenas_disjoint(rw, existing[i as int])));
+                if spec_sip_admission_ok(*contract, code_rx_base, world_rw_base, existing@) {
+                    assert(spec_arenas_disjoint(rx, existing[i as int])
+                        && spec_arenas_disjoint(rw, existing[i as int]));
+                }
             }
             return Err(SipLoaderError::ArenaConflict);
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(spec_arenas_disjoint(rx, existing[i as int])
+                && spec_arenas_disjoint(rw, existing[i as int]));
         }
         i = i.saturating_add(1);
     }
 
     #[cfg(verus_keep_ghost)]
     proof! {
+        lemma_sip_arena_flags_exact();
         assert(spec_sip_admission_ok(*contract, code_rx_base, world_rw_base, existing@));
         if spec_valid_disjoint_arena_table(existing@) {
             lemma_admitted_arenas_extend_valid_table(*contract, code_rx_base, world_rw_base, existing@);
         }
+        assert(rx.flags == SIP_CODE_FLAGS);
+        assert(rw.flags == SIP_WORLD_FLAGS);
+        assert((rx.base as int) + (rx.len as int) <= u64::MAX as int);
         assert(spec_valid_arena(rx));
+        let pages_int: int = contract.world_arena_pages as int;
+        assert(spec_sip_world_len(contract.world_arena_pages) == pages_int * 4096);
+        assert((pages_int * 4096) % 4096 == 0);
         assert(spec_sip_world_len(contract.world_arena_pages) % 4096 == 0);
+        assert((rw.len as int) == spec_sip_world_len(contract.world_arena_pages));
         assert(spec_valid_arena(rw));
     }
 

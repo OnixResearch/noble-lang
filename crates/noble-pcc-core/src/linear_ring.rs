@@ -89,6 +89,20 @@ pub open spec fn spec_valid_ring_state(state: LinearRingState) -> bool {
         && (spec_wrapping_sub_u32(state.prod_idx, state.cons_idx) as usize) <= state.cap
 }
 
+/// Structural owner match indicator (avoids `Decidable` prop evidence in Lean).
+pub open spec fn spec_owner_match(a: SlotOwner, b: SlotOwner) -> nat {
+    match a {
+        SlotOwner::Producer => match b {
+            SlotOwner::Producer => 1nat,
+            SlotOwner::Consumer => 0nat,
+        },
+        SlotOwner::Consumer => match b {
+            SlotOwner::Producer => 0nat,
+            SlotOwner::Consumer => 1nat,
+        },
+    }
+}
+
 /// Exact count of descriptor slots in `slots` currently owned by `who`.
 pub open spec fn spec_count_owner(slots: Seq<RingDescriptor>, who: SlotOwner) -> nat
     decreases slots.len(),
@@ -97,7 +111,7 @@ pub open spec fn spec_count_owner(slots: Seq<RingDescriptor>, who: SlotOwner) ->
         0nat
     } else {
         spec_count_owner(slots.drop_last(), who)
-            + if slots.last().owner == who { 1nat } else { 0nat }
+            + spec_owner_match(slots.last().owner, who)
     }
 }
 
@@ -126,6 +140,7 @@ pub proof fn lemma_mask_in_bounds(idx: u32, cap: usize, mask: usize)
         spec_is_pow2_cap(cap),
         mask == (cap - 1) as usize,
     ensures
+        0 <= (((idx as usize) & mask) as int),
         ((idx as usize) & mask) < cap,
 {
     let x: usize = idx as usize;
@@ -178,17 +193,19 @@ proof fn lemma_count_owner_update_one(
         forall|k: int| 0 <= k < before.len() && k != idx ==> after[k] == before[k],
     ensures
         spec_count_owner(after, who)
-            + (if before[idx].owner == who { 1nat } else { 0nat })
+            + spec_owner_match(before[idx].owner, who)
             == spec_count_owner(before, who)
-                + (if after[idx].owner == who { 1nat } else { 0nat }),
+                + spec_owner_match(after[idx].owner, who),
     decreases before.len(),
 {
     let n = before.len();
     let b_init = before.drop_last();
     let a_init = after.drop_last();
     if idx == n - 1 {
+        assert(forall|k: int| 0 <= k < b_init.len() ==> a_init[k] == b_init[k]);
         assert(a_init =~= b_init);
     } else {
+        assert(after[n - 1] == before[n - 1]);
         assert(after.last() == before.last());
         assert(forall|k: int| 0 <= k < b_init.len() && k != idx ==> a_init[k] == b_init[k]);
         lemma_count_owner_update_one(b_init, a_init, idx, who);

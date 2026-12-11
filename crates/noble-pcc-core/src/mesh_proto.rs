@@ -187,6 +187,17 @@ pub open spec fn spec_decode_mesh_header(b: Seq<u8>) -> Result<MeshHeader, MeshP
     }
 }
 
+/// Option-discriminant equivalence helper for Lean Zero-Z3 discharge.
+proof fn lemma_option_mesh_op_cases(x: Option<MeshOp>)
+    ensures
+        (x is None) <==> !(x is Some),
+{
+    match x {
+        None => {},
+        Some(_) => {},
+    }
+}
+
 /// Op byte codec round-trip: `from_u8(to_u8(op)) == Some(op)`, and every
 /// accepted byte re-encodes to itself.
 pub proof fn lemma_mesh_op_roundtrip(op: MeshOp, b: u8)
@@ -194,6 +205,25 @@ pub proof fn lemma_mesh_op_roundtrip(op: MeshOp, b: u8)
         spec_mesh_op_from_u8(spec_mesh_op_to_u8(op)) == Some(op),
         spec_mesh_op_from_u8(b) is Some ==> spec_mesh_op_to_u8(spec_mesh_op_from_u8(b)->Some_0) == b,
 {
+    if b == 1u8 {
+        assert(spec_mesh_op_from_u8(b) == Some(MeshOp::Ping));
+    } else if b == 2u8 {
+        assert(spec_mesh_op_from_u8(b) == Some(MeshOp::KvGet));
+    } else if b == 3u8 {
+        assert(spec_mesh_op_from_u8(b) == Some(MeshOp::KvSet));
+    } else if b == 4u8 {
+        assert(spec_mesh_op_from_u8(b) == Some(MeshOp::FsRead));
+    } else if b == 5u8 {
+        assert(spec_mesh_op_from_u8(b) == Some(MeshOp::FsWrite));
+    } else if b == 6u8 {
+        assert(spec_mesh_op_from_u8(b) == Some(MeshOp::SipLoad));
+    } else if b == 7u8 {
+        assert(spec_mesh_op_from_u8(b) == Some(MeshOp::SipMigrate));
+    } else if b == 8u8 {
+        assert(spec_mesh_op_from_u8(b) == Some(MeshOp::CapDelegate));
+    } else {
+        assert(spec_mesh_op_from_u8(b) == None::<MeshOp>);
+    }
 }
 
 /// Little-endian `u16` split/rejoin identity.
@@ -235,11 +265,28 @@ pub proof fn lemma_mesh_header_roundtrip(hdr: MeshHeader, b: Seq<u8>)
             == Ok::<MeshHeader, MeshProtoError>(hdr),
 {
     lemma_mesh_op_roundtrip(hdr.op, b[6]);
+    assert(spec_mesh_op_from_u8(b[6]) == Some(hdr.op));
+    lemma_option_mesh_op_cases(spec_mesh_op_from_u8(b[6]));
+    assert(!(spec_mesh_op_from_u8(b[6]) is None));
+    assert(spec_mesh_op_from_u8(b[6])->Some_0 == hdr.op);
+    assert(MeshHeader {
+        op: hdr.op,
+        src_node: hdr.src_node,
+        dst_node: hdr.dst_node,
+        hop_count: hdr.hop_count,
+        cap_rights: hdr.cap_rights,
+        seq: hdr.seq,
+        payload_len: hdr.payload_len,
+    } == hdr);
     let p = b.subrange(0, MESH_HEADER_BYTES as int);
     assert forall|k: int| 0 <= k < 24 implies #[trigger] p[k] == b[k] by {};
     assert(spec_u32_le_bits(p, 0) == spec_u32_le_bits(b, 0));
     assert(spec_u16_le_bits(p, 4) == spec_u16_le_bits(b, 4));
     assert(p[6] == b[6]);
+    assert(spec_mesh_op_from_u8(p[6]) == Some(hdr.op));
+    lemma_option_mesh_op_cases(spec_mesh_op_from_u8(p[6]));
+    assert(!(spec_mesh_op_from_u8(p[6]) is None));
+    assert(spec_mesh_op_from_u8(p[6])->Some_0 == hdr.op);
     assert(p[7] == b[7]);
     assert(spec_u16_le_bits(p, 8) == spec_u16_le_bits(b, 8));
     assert(spec_u16_le_bits(p, 10) == spec_u16_le_bits(b, 10));
@@ -257,7 +304,30 @@ pub proof fn lemma_mesh_decode_canonical(b: Seq<u8>)
         spec_valid_mesh_header(spec_decode_mesh_header(b)->Ok_0),
         spec_mesh_header_layout(spec_decode_mesh_header(b)->Ok_0, b),
 {
-    lemma_mesh_op_roundtrip(MeshOp::Ping, b[6]);
+    assert(b.len() >= MESH_HEADER_BYTES);
+    assert(spec_u32_le_bits(b, 0) == MESH_MAGIC);
+    assert(spec_u16_le_bits(b, 4) == MESH_VERSION);
+    let op_opt = spec_mesh_op_from_u8(b[6]);
+    lemma_option_mesh_op_cases(op_opt);
+    assert(!(op_opt is None));
+    assert(op_opt is Some);
+    let op = op_opt->Some_0;
+    assert(b[7] <= MESH_MAX_HOPS);
+    assert(spec_valid_rights(spec_u32_le_bits(b, 12)));
+    assert(spec_u32_le_bits(b, 20) <= MESH_MAX_PAYLOAD_BYTES);
+    lemma_mesh_op_roundtrip(op, b[6]);
+    assert(spec_mesh_op_to_u8(op) == b[6]);
+    let hdr = MeshHeader {
+        op,
+        src_node: spec_u16_le_bits(b, 8),
+        dst_node: spec_u16_le_bits(b, 10),
+        hop_count: b[7],
+        cap_rights: spec_u32_le_bits(b, 12),
+        seq: spec_u32_le_bits(b, 16),
+        payload_len: spec_u32_le_bits(b, 20),
+    };
+    assert(spec_decode_mesh_header(b) == Ok::<MeshHeader, MeshProtoError>(hdr));
+    assert(spec_decode_mesh_header(b)->Ok_0 == hdr);
 }
 
 /// Delegation attenuation theorem: `parent & requested` is a subset of both
@@ -404,6 +474,10 @@ fn write_u32_le(out: &mut [u8], off: usize, v: u32) {
     out[off.saturating_add(3)] = if b3 <= u8::MAX as u32 { b3 as u8 } else { 0 };
     #[cfg(verus_keep_ghost)]
     proof! {
+        assert(out@[off as int] == ((v & 0xffu32) as u8));
+        assert(out@[(off as int) + 1] == ((v >> 8u32) as u8));
+        assert(out@[(off as int) + 2] == ((v >> 16u32) as u8));
+        assert(out@[(off as int) + 3] == ((v >> 24u32) as u8));
         lemma_u32_le_split_roundtrip(v);
     }
 }
@@ -480,6 +554,7 @@ pub fn encode_mesh_header(hdr: &MeshHeader, out: &mut [u8]) -> Result<usize, Mes
 
     #[cfg(verus_keep_ghost)]
     proof! {
+        assert(spec_mesh_header_layout(*hdr, out@));
         lemma_mesh_header_roundtrip(*hdr, out@);
     }
 
@@ -521,8 +596,23 @@ pub fn decode_mesh_header(buf: &[u8]) -> Result<MeshHeader, MeshProtoError> {
         return Err(MeshProtoError::BadVersion);
     }
     let op = match mesh_op_from_u8(buf[6]) {
-        Some(op) => op,
-        None => return Err(MeshProtoError::UnknownOp),
+        Some(op) => {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                lemma_option_mesh_op_cases(spec_mesh_op_from_u8(buf@[6]));
+                assert(!(spec_mesh_op_from_u8(buf@[6]) is None));
+                assert(spec_mesh_op_from_u8(buf@[6]) == Some(op));
+            }
+            op
+        }
+        None => {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                lemma_option_mesh_op_cases(spec_mesh_op_from_u8(buf@[6]));
+                assert(spec_mesh_op_from_u8(buf@[6]) is None);
+            }
+            return Err(MeshProtoError::UnknownOp);
+        }
     };
     let hop_count = buf[7];
     if hop_count > MESH_MAX_HOPS {
@@ -554,11 +644,7 @@ pub fn decode_mesh_header(buf: &[u8]) -> Result<MeshHeader, MeshProtoError> {
     if payload_len > MESH_MAX_PAYLOAD_BYTES {
         return Err(MeshProtoError::PayloadTooLarge);
     }
-    #[cfg(verus_keep_ghost)]
-    proof! {
-        lemma_mesh_decode_canonical(buf@);
-    }
-    Ok(MeshHeader {
+    let hdr = MeshHeader {
         op,
         src_node,
         dst_node,
@@ -566,7 +652,22 @@ pub fn decode_mesh_header(buf: &[u8]) -> Result<MeshHeader, MeshProtoError> {
         cap_rights,
         seq,
         payload_len,
-    })
+    };
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(buf@.len() >= MESH_HEADER_BYTES);
+        assert(spec_u32_le_bits(buf@, 0) == MESH_MAGIC);
+        assert(spec_u16_le_bits(buf@, 4) == MESH_VERSION);
+        assert(!(spec_mesh_op_from_u8(buf@[6]) is None));
+        assert(spec_mesh_op_from_u8(buf@[6])->Some_0 == op);
+        assert(buf@[7] <= MESH_MAX_HOPS);
+        assert(spec_valid_rights(spec_u32_le_bits(buf@, 12)));
+        assert(spec_u32_le_bits(buf@, 20) <= MESH_MAX_PAYLOAD_BYTES);
+        assert(spec_decode_mesh_header(buf@) == Ok::<MeshHeader, MeshProtoError>(hdr));
+        assert(spec_decode_mesh_header(buf@) is Ok);
+        lemma_mesh_decode_canonical(buf@);
+    }
+    Ok(hdr)
 }
 
 /// Delegates a capability one hop across the mesh: validates

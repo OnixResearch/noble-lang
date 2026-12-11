@@ -139,6 +139,39 @@ pub open spec fn spec_valid_cafs_extents(
                 ==> spec_extent_blocks_disjoint(entries[i], entries[j]))
 }
 
+/// Instantiates single-extent validity from `spec_valid_cafs_extents` at index `idx`.
+proof fn lemma_valid_cafs_extents_at_one(
+    entries: Seq<CaFsFileExtent>,
+    sb: CaFsSuperblock,
+    idx: int,
+)
+    requires
+        spec_valid_cafs_extents(entries, sb),
+        0 <= idx < entries.len(),
+    ensures
+        spec_valid_cafs_extent(entries[idx], sb),
+{
+}
+
+/// Instantiates pairwise disjointness from `spec_valid_cafs_extents` at `(p, q)`.
+proof fn lemma_valid_cafs_extents_at_pair(
+    entries: Seq<CaFsFileExtent>,
+    sb: CaFsSuperblock,
+    p: int,
+    q: int,
+)
+    requires
+        spec_valid_cafs_extents(entries, sb),
+        0 <= p < q < entries.len(),
+        entries[p].active,
+        entries[q].active,
+        entries[p].block_count > 0u64,
+        entries[q].block_count > 0u64,
+    ensures
+        spec_extent_blocks_disjoint(entries[p], entries[q]),
+{
+}
+
 /// Crash-safety disjointness theorem:
 ///
 /// For EVERY committed extent `e` in `entries` satisfying
@@ -149,6 +182,26 @@ pub open spec fn spec_valid_cafs_extents(
 /// new_next_free)` BEFORE atomically committing the updated superblock in
 /// Block 0 can NEVER overwrite or corrupt any committed file; and once Block 0
 /// is atomically committed, `entries.push(new_extent)` remains fully valid and
+proof fn lemma_extent_monotone_sb(
+    e: CaFsFileExtent,
+    sb1: CaFsSuperblock,
+    sb2: CaFsSuperblock,
+)
+    requires
+        spec_valid_cafs_extent(e, sb1),
+        sb2.data_start_block == sb1.data_start_block,
+        sb1.next_free_block <= sb2.next_free_block,
+    ensures
+        spec_valid_cafs_extent(e, sb2),
+{
+    if e.active {
+        if e.block_count > 0u64 {
+            assert((e.start_block as int) + (e.block_count as int) <= (sb1.next_free_block as int));
+            assert((e.start_block as int) + (e.block_count as int) <= (sb2.next_free_block as int));
+        }
+    }
+}
+
 /// pairwise disjoint under the updated superblock.
 pub proof fn lemma_append_disjoint_from_committed(
     entries: Seq<CaFsFileExtent>,
@@ -192,6 +245,8 @@ pub proof fn lemma_append_disjoint_from_committed(
         ..sb
     };
     let extended = entries.push(new_extent);
+    assert(new_sb.data_start_block == sb.data_start_block);
+    assert(sb.next_free_block <= new_sb.next_free_block);
 
     assert forall|i: int| #![trigger entries[i]]
         0 <= i < entries.len()
@@ -206,8 +261,12 @@ pub proof fn lemma_append_disjoint_from_committed(
         if i < entries.len() {
             assert(extended[i] == entries[i]);
             assert(spec_valid_cafs_extent(entries[i], sb));
+            lemma_extent_monotone_sb(entries[i], sb, new_sb);
+            assert(spec_valid_cafs_extent(extended[i], new_sb));
         } else {
+            assert(i == entries.len());
             assert(extended[i] == new_extent);
+            assert(spec_valid_cafs_extent(new_extent, new_sb));
         }
     };
 
@@ -323,6 +382,49 @@ pub fn validate_superblock(sb: &CaFsSuperblock, disk_blocks: u64) -> Result<(), 
     Ok(())
 }
 
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            res.is_ok() <==> spec_valid_cafs_extent(e, *sb),
+            match res {
+                Ok(()) => spec_valid_cafs_extent(e, *sb),
+                Err(CaFsError::FileTooLarge)
+                | Err(CaFsError::FileLengthExceedsBlocks)
+                | Err(CaFsError::FileExtentOutOfRange) => !spec_valid_cafs_extent(e, *sb),
+                Err(_) => false,
+            },
+    )
+)]
+fn validate_single_cafs_extent(
+    e: CaFsFileExtent,
+    sb: &CaFsSuperblock,
+) -> Result<(), CaFsError> {
+    if !e.active {
+        return Ok(());
+    }
+    let max_bytes = match e.block_count.checked_mul(CAFS_BLOCK_SIZE) {
+        Some(v) => v,
+        None => return Err(CaFsError::FileTooLarge),
+    };
+    if e.byte_len > max_bytes {
+        return Err(CaFsError::FileLengthExceedsBlocks);
+    }
+    if e.block_count > 0 {
+        if e.start_block < sb.data_start_block {
+            return Err(CaFsError::FileExtentOutOfRange);
+        }
+        let end_block = match e.start_block.checked_add(e.block_count) {
+            Some(v) => v,
+            None => return Err(CaFsError::FileExtentOutOfRange),
+        };
+        if end_block > sb.next_free_block {
+            return Err(CaFsError::FileExtentOutOfRange);
+        }
+    }
+    Ok(())
+}
+
 /// Validates every active file extent in `entries` against `sb`:
 /// - `byte_len <= block_count * 4096` (checked non-overflow),
 /// - if `block_count > 0`, `start_block >= sb.data_start_block` and
@@ -362,25 +464,17 @@ pub fn validate_cafs_extents(
     ))]
     while i < n {
         let e = entries[i];
-        if e.active {
-            let max_bytes = match e.block_count.checked_mul(CAFS_BLOCK_SIZE) {
-                Some(v) => v,
-                None => return Err(CaFsError::FileTooLarge),
-            };
-            if e.byte_len > max_bytes {
-                return Err(CaFsError::FileLengthExceedsBlocks);
-            }
-            if e.block_count > 0 {
-                if e.start_block < sb.data_start_block {
-                    return Err(CaFsError::FileExtentOutOfRange);
+        match validate_single_cafs_extent(e, sb) {
+            Ok(()) => {}
+            Err(err) => {
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    if spec_valid_cafs_extents(entries@, *sb) {
+                        lemma_valid_cafs_extents_at_one(entries@, *sb, i as int);
+                    }
+                    assert(!spec_valid_cafs_extents(entries@, *sb));
                 }
-                let end_block = match e.start_block.checked_add(e.block_count) {
-                    Some(v) => v,
-                    None => return Err(CaFsError::FileExtentOutOfRange),
-                };
-                if end_block > sb.next_free_block {
-                    return Err(CaFsError::FileExtentOutOfRange);
-                }
+                return Err(err);
             }
         }
         i = i.saturating_add(1);
@@ -406,12 +500,17 @@ pub fn validate_cafs_extents(
     while left < n {
         let a = entries[left];
         if a.active && a.block_count > 0 {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(spec_valid_cafs_extent(entries@[left as int], *sb));
+            }
             let a_end = a.start_block.saturating_add(a.block_count);
             let mut right: usize = left.saturating_add(1);
 
             #[cfg_attr(verus_keep_ghost, verus_spec(
                 invariant
                     n == entries.len(),
+                    0 <= left as int,
                     left < n,
                     left < right,
                     right <= n,
@@ -439,8 +538,28 @@ pub fn validate_cafs_extents(
             while right < n {
                 let b = entries[right];
                 if b.active && b.block_count > 0 {
+                    #[cfg(verus_keep_ghost)]
+                    proof! {
+                        assert(spec_valid_cafs_extent(entries@[right as int], *sb));
+                    }
                     let b_end = b.start_block.saturating_add(b.block_count);
                     if !(a_end <= b.start_block || b_end <= a.start_block) {
+                        #[cfg(verus_keep_ghost)]
+                        proof! {
+                            assert(!spec_extent_blocks_disjoint(
+                                entries@[left as int],
+                                entries@[right as int],
+                            ));
+                            if spec_valid_cafs_extents(entries@, *sb) {
+                                lemma_valid_cafs_extents_at_pair(
+                                    entries@,
+                                    *sb,
+                                    left as int,
+                                    right as int,
+                                );
+                            }
+                            assert(!spec_valid_cafs_extents(entries@, *sb));
+                        }
                         return Err(CaFsError::FileExtentsOverlap);
                     }
                 }
