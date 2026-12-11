@@ -7,8 +7,8 @@ A standalone `#![forbid(unsafe_code)]`, `0 #[allow]`, zero-classical-crypto **fa
 1. **Fail-Closed `.npkg` Policy Bundle Admission Before First Request:**
    `FirewallEngine` cannot be constructed without a sealed `VerifiedPolicyBundle` (private fields, ZERO `Deserialize`, ZERO `Default`). Supports:
    - **Post-Quantum SP 800-208 `LMS_SHAKE_M32_H5`** (`--lms-pubkey-hex` / `--lms-pubkey-json`) — ZERO Ed25519/RSA/ECDSA.
-   - **Keyless Zero-Trust BLAKE3** (`--pinned-spec-manifest`, `noble-pinned-spec-manifest/v1`).
-   - **Defense-in-Depth** (both LMS pubkey + pinned `spec_id` manifest).
+   - **Keyless Zero-Trust BLAKE3** (`--pinned-spec-manifest`, `noble-pinned-spec-manifest/v2` exact-code pins).
+   - **Defense-in-Depth** (both LMS pubkey + pinned code manifest).
    - **`noble-execd` Unix-Socket `LibraryAdmit` RPC** (`--execd-socket`).
    Any 1-bit tamper in the `.npkg` container, ELF64 `PF_X`, witness, or LMS approval fails closed at startup before a single MCP request is accepted.
 2. **RFC 8259 Strict JSON Defense:**

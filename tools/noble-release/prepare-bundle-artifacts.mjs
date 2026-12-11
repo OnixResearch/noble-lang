@@ -15,8 +15,8 @@
  *
  * Also writes:
  *   - `<stage-dir>/pins/dev-ci-lms-pubkey.json` (honestly labeled dev/CI test key)
- *   - `<stage-dir>/pins/spec-pins.json`         (`noble-pinned-spec-manifest/v1` for crypto)
- *   - `<stage-dir>/pins/parse-spec-pins.json`   (`noble-pinned-spec-manifest/v1` for parsers)
+ *   - `<stage-dir>/pins/spec-pins.json`         (`noble-pinned-spec-manifest/v2` for crypto)
+ *   - `<stage-dir>/pins/parse-spec-pins.json`   (`noble-pinned-spec-manifest/v2` for parsers)
  *
  * Also provides a portable zero-dependency BLAKE3 file digest mode for `BLAKE3SUMS`:
  *   bun tools/noble-release/prepare-bundle-artifacts.mjs --blake3-file <PATH>
@@ -284,15 +284,27 @@ int64_t noble_blake3_compress(uint8_t *ctx, uint8_t *io, int64_t op, int64_t len
 }
 `;
 
+// Keyless pins must name exact code: per symbol, its spec_id, the BLAKE3 of its exact PF_X bytes,
+// and its offset inside exec_text (composed kernels reach each other via `call rel32`).
 function buildSpecPinsManifest(manifest, symBundle) {
+  const layout = new Map(manifest.symbols.map((s) => [s.name, s]));
   const sortedSymbols = {};
   for (const entry of [...symBundle.symbols].sort((a, b) =>
     a.symbol_name < b.symbol_name ? -1 : a.symbol_name > b.symbol_name ? 1 : 0,
   )) {
-    sortedSymbols[entry.symbol_name] = entry.spec_id;
+    const sym = layout.get(entry.symbol_name);
+    assert.ok(sym, `symbol ${entry.symbol_name} missing from ${manifest.library_name} layout`);
+    assert.equal(sym.artifact_blake3, entry.artifact_blake3, `artifact_blake3 drift for ${entry.symbol_name}`);
+    const execOffset = sym.vaddr - manifest.text_vaddr;
+    assert.ok(Number.isInteger(execOffset) && execOffset >= 0, `bad exec_offset for ${entry.symbol_name}`);
+    sortedSymbols[entry.symbol_name] = {
+      spec_id: entry.spec_id,
+      artifact_blake3: entry.artifact_blake3,
+      exec_offset: execOffset,
+    };
   }
   return {
-    schema: "noble-pinned-spec-manifest/v1",
+    schema: "noble-pinned-spec-manifest/v2",
     abi_id: manifest.abi_id,
     contract_id: manifest.contract_id,
     symbols: sortedSymbols,

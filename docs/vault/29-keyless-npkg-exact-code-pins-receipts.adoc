@@ -1,0 +1,33 @@
+= Keyless `.npkg` Admission Now Pins Exact Code (`noble-pinned-spec-manifest/v2`)
+:scope: noble
+:milestone: keyless-npkg-exact-code-pins
+:status: verified
+
+== 1. Finding (External Audit, 2026-12-11)
+
+`noble-witness-check verify-npkg --pinned-spec-manifest` without `--require-replayed` admitted forged packages. The v1 manifest pinned only one public `spec_id` per symbol, and every other value the keyless path compared is an unkeyed BLAKE3 digest the package author can recompute (receipts revalidate only to `FormatValidatedUnreplayed`; the bundle's `signature_kind` / `lms_signature_hex` are ignored in keyless mode). A package exporting `noble_aead_chacha20_poly1305_open` as `xor eax,eax; ret` was reported `"admitted": true, "verified": true` with no key and no Lean. This was the README's 60-second consumer command and the keyless step of `tools/noble-release/verify-and-run.sh`.
+
+== 2. Fix
+
+* New pin format `noble-pinned-spec-manifest/v2` (`crates/noble-witness-check/src/npkg/pinned.rs`): per exported symbol `spec_id` + `artifact_blake3` (BLAKE3 of the symbol's exact `PF_X` slice) + `exec_offset`, `deny_unknown_fields` at both levels.
+* `verify_pinned_artifacts` binds every exported symbol to its pin (identical symbol set, exact slice BLAKE3, exact offset) in both keyless and LMS+pinned modes, before any receipt is read (`E_NPKG_PINNED_ARTIFACT_MISMATCH`).
+* Offsets are pinned because the hash-linked composed kernels reach each other through `call rel32`: up to 63 bytes of `0xCC`/`0x90` padding between symbols keeps every symbol's bytes identical but lands those calls mid-function.
+* v1 manifests fail closed with `E_NPKG_PINNED_SPEC_V1_REJECTED`; the spec-only `--pinned-spec-id` flag is removed (`E_USAGE`).
+* Release tooling (`tools/noble-release/prepare-bundle-artifacts.mjs`) emits v2 `pins/spec-pins.json` and `pins/parse-spec-pins.json` from the built layout and cross-checks each `artifact_blake3` against the receipt bundle.
+* Rule ledger: new `WITNESS-05`; `npkg.rs` bedrock ceiling ratcheted `2,232 -> 2,022`; `npkg/pinned.rs` capped at `286`. Net `+76` prod LOC in `noble-witness-check` (`6,803 -> 6,879`; live Rust TCB `30,259 -> 30,335`).
+
+== 3. Receipts
+
+* `crates/noble-witness-check/tests/keyless_artifact_pins.rs`: `5/5` PASS with the fix and `0/5` on the pre-fix tree (forged code under copied `spec_id`s rejected, identical bytes at shifted offsets rejected, v1 and `--pinned-spec-id` refused, strict v2 parsing, matching package admitted).
+* `tools/noble-agent-firewall` (`16/16` E2E + `6/6` red-team) and `tools/noble-execd` (`7/7`) PASS on v2 pins.
+* Clean consumer bundle rebuilt with v2 pins; `verify-and-run.sh` `6/6` gates PASS (LMS + keyless for crypto and parse, C loader, fat dispatch, 1-bit tamper rejection).
+* `bun scripts/check-tcb-rule-ledger.mjs` PASS (`31` rules, `35` bedrock files); `./scripts/check-tcb-hygiene.sh` `10/10` PASS.
+* Not run here: the Lean-dependent `verify_npkg_positive_static_and_live_triple_kernel_replay_plus_all_tamper_controls` (its keyless section now uses v2 pins; needs the pinned Lean runner).
+
+== 4. Honest Boundaries Still Open
+
+* Keyless pins authenticate bytes only as well as the channel that delivers the pins. Pins shipped inside the same tarball as the package guard against corruption, not against whoever controls the download.
+* Live replay (`--require-replayed`) still checks the theorem the package supplies (`LegacyCallerSupplied` statement authority), so a pinned `spec_id` is not yet tied to a consumer-generated statement.
+* `noble-embed` `KeylessPinnedSpec` pins per-symbol code digests but not offsets, so the padding-shift attack in §2 still applies there.
+
+Upstream Friction: none
