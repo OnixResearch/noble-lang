@@ -183,7 +183,7 @@ private def mkWitnessState (a b : BitVec 64) : MachineState :=
 
 private theorem mkWitnessState_valid (a b : BitVec 64) :
     ValidEntryState arxQuarterRoundCert (mkWitnessState a b) :=
-  ⟨rfl, rfl, (show 8 ≤ 64 by decide), fun _ hb => nomatch hb⟩
+  ⟨rfl, rfl, (show 8 ≤ 8 by decide), fun _ hb => nomatch hb⟩
 
 /-- Constructive `NobleNonVacuous` witness: entry precondition is satisfiable. -/
 theorem arx_quarter_round_non_vacuous :

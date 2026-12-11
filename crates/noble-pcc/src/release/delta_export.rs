@@ -60,19 +60,11 @@ pub struct VerifiedBaseExportCheckpoint {
 /// [`VerifiedBaseExportCheckpoint::verify_candidate_export_file_with_authority`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeltaExportAudit {
-    verified: VerifiedOptionBExport,
-    base_decl_count: usize,
-    delta_decl_count: usize,
-    base_top_level_decl_count: usize,
-    delta_top_level_decl_count: usize,
-    prefix_byte_len: u64,
-    delta_byte_len: u64,
-    prefix_blake3: [u8; 32],
-    delta_blake3: [u8; 32],
-    prefix_auth_us: u64,
-    delta_audit_us: u64,
+    verified: VerifiedOptionBExport, base_decl_count: usize, delta_decl_count: usize,
+    base_top_level_decl_count: usize, delta_top_level_decl_count: usize,
+    prefix_byte_len: u64, delta_byte_len: u64, prefix_blake3: [u8; 32], delta_blake3: [u8; 32],
+    prefix_auth_us: u64, delta_audit_us: u64,
 }
-
 impl DeltaExportAudit {
     pub fn verified(&self) -> &VerifiedOptionBExport { &self.verified }
     pub fn into_verified(self) -> VerifiedOptionBExport { self.verified }
@@ -89,19 +81,25 @@ impl DeltaExportAudit {
 }
 
 fn stream_hash_exact_prefix<R: Read>(reader: &mut R, prefix_len: u64) -> Result<[u8; 32], ReleaseDenial> {
-    let mut hasher = blake3::Hasher::new();
-    let mut remaining = prefix_len;
-    let mut buf = [0u8; 64 * 1024];
+    let (mut hasher, mut remaining, mut buf) = (blake3::Hasher::new(), prefix_len, [0u8; 64 * 1024]);
     while remaining > 0 {
         let want = (buf.len() as u64).min(remaining) as usize;
         let n = reader.read(&mut buf[..want]).map_err(|e| ReleaseDenial::new(E_OPTB_DELTA_PREFIX_MISMATCH, format!("failed reading candidate export prefix: {e}")))?;
-        if n == 0 {
-            return Err(ReleaseDenial::new(E_OPTB_DELTA_PREFIX_MISMATCH, format!("candidate export ended prematurely ({remaining} prefix bytes short)")));
-        }
+        if n == 0 { return Err(ReleaseDenial::new(E_OPTB_DELTA_PREFIX_MISMATCH, format!("candidate export ended prematurely ({remaining} prefix bytes short)"))); }
         hasher.update(&buf[..n]);
         remaining = remaining.saturating_sub(n as u64);
     }
     Ok(*hasher.finalize().as_bytes())
+}
+
+fn ensure_trailing_newline(base_sealed: &SealedExportFile) -> Result<(), ReleaseDenial> {
+    let len = base_sealed.byte_len();
+    if len == 0 { return Err(ReleaseDenial::new(E_OPTB_DELTA_PREFIX_MISMATCH, "base export checkpoint cannot be empty")); }
+    let (mut f, mut b) = (base_sealed.open_verified()?, [0u8; 1]);
+    std::io::Seek::seek(&mut f, io::SeekFrom::Start(len - 1)).map_err(|e| ReleaseDenial::new(E_OPTB_DELTA_PREFIX_MISMATCH, format!("failed seeking base export tail: {e}")))?;
+    f.read_exact(&mut b).map_err(|e| ReleaseDenial::new(E_OPTB_DELTA_PREFIX_MISMATCH, format!("failed reading base export tail: {e}")))?;
+    if b[0] != b'\n' { return Err(ReleaseDenial::new(E_OPTB_DELTA_PREFIX_MISMATCH, "base export checkpoint MUST end with trailing newline")); }
+    Ok(())
 }
 
 impl VerifiedBaseExportCheckpoint {
@@ -137,6 +135,7 @@ impl VerifiedBaseExportCheckpoint {
         base_sealed: &SealedExportFile, pinned_base: &OptionBPinnedBaseClosure,
         toolchain: &PinnedToolchain, timeout_ms: u64, con_ron_jobs: ConRonJobs,
     ) -> Result<Self, ReleaseDenial> {
+        ensure_trailing_newline(base_sealed)?;
         let (dag, line_count) = OptionBExportDag::parse_sealed_with_lines(base_sealed)?;
         let preverified = preverify_base_dag(&dag, pinned_base)?;
         let (base_decl_count, base_top_level_decl_count) = (dag.decl_count(), dag.top_level_decl_count);
@@ -154,6 +153,7 @@ impl VerifiedBaseExportCheckpoint {
     }
 
     fn seal_from_parsed(base_sealed: &SealedExportFile, dag: OptionBExportDag, line_count: usize, pinned_base: &OptionBPinnedBaseClosure) -> Result<Self, ReleaseDenial> {
+        ensure_trailing_newline(base_sealed)?;
         let preverified = preverify_base_dag(&dag, pinned_base)?;
         let (base_decl_count, base_top_level_decl_count) = (dag.decl_count(), dag.top_level_decl_count);
         let frozen_dag = dag.into_frozen_base(line_count)?;
@@ -516,6 +516,16 @@ mod tests {
             .verify_candidate_export_file(&cand_sealed, &binding, &expected_prop, &other_base)
             .expect_err("mismatched base closure MUST fail closed");
         assert_eq!(err.code, E_OPTB_DELTA_CLOSURE_MISMATCH);
+
+        // 6. Wave 22 Red-Team P1-4: base export lacking trailing '\n' MUST fail closed at seal time!
+        let mut base_no_nl = base_bytes.clone();
+        assert_eq!(base_no_nl.pop(), Some(b'\n'));
+        let no_nl_sealed = SealedExportFile::from_reader(Cursor::new(&base_no_nl), base_no_nl.len()).expect("seal no_nl");
+        let (no_nl_dag, no_nl_lines) = OptionBExportDag::parse_sealed_with_lines(&no_nl_sealed).expect("parse no_nl");
+        let no_nl_err = VerifiedBaseExportCheckpoint::seal_from_parsed(&no_nl_sealed, no_nl_dag, no_nl_lines, &pinned)
+            .err()
+            .expect("base without trailing newline MUST be rejected");
+        assert_eq!(no_nl_err.code, E_OPTB_DELTA_PREFIX_MISMATCH);
     }
 
     #[test]

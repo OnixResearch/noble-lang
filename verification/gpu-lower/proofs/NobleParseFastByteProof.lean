@@ -485,11 +485,11 @@ inductive ParseInsn where
 /-- Exact byte-level x86-64 + AVX2 instruction decoder returning `(insn, nextPc, restBytes)`. -/
 def decodeOneInsn (pc : Nat) : List Nat → Option (ParseInsn × Nat × List Nat)
   | 0x48 :: 0x83 :: 0xfa :: ib :: rest =>
-      some (.cmpRegImm64 .rdx (BitVec.ofNat 64 ib), pc + 4, rest)
+      some (.cmpRegImm64 .rdx (BitVec.signExtend 64 (BitVec.ofNat 8 ib)), pc + 4, rest)
   | 0x48 :: 0x81 :: 0xf9 :: b0 :: b1 :: b2 :: b3 :: rest =>
-      some (.cmpRegImm64 .rcx (BitVec.ofNat 64 (leU32 b0 b1 b2 b3)), pc + 7, rest)
+      some (.cmpRegImm64 .rcx (BitVec.signExtend 64 (BitVec.ofNat 32 (leU32 b0 b1 b2 b3))), pc + 7, rest)
   | 0x49 :: 0x83 :: 0xf9 :: ib :: rest =>
-      some (.cmpRegImm64 .r9 (BitVec.ofNat 64 ib), pc + 4, rest)
+      some (.cmpRegImm64 .r9 (BitVec.signExtend 64 (BitVec.ofNat 8 ib)), pc + 4, rest)
   | 0x49 :: 0x39 :: 0xc8 :: rest =>
       some (.cmpRegReg64 .r8 .rcx, pc + 3, rest)
   | 0x49 :: 0x39 :: 0xc9 :: rest =>
@@ -497,9 +497,9 @@ def decodeOneInsn (pc : Nat) : List Nat → Option (ParseInsn × Nat × List Nat
   | 0x3d :: b0 :: b1 :: b2 :: b3 :: rest =>
       some (.cmpRegImm32 .rax (BitVec.ofNat 32 (leU32 b0 b1 b2 b3)), pc + 5, rest)
   | 0x41 :: 0x83 :: 0xfa :: ib :: rest =>
-      some (.cmpRegImm32 .r10 (BitVec.ofNat 32 ib), pc + 4, rest)
+      some (.cmpRegImm32 .r10 (BitVec.signExtend 32 (BitVec.ofNat 8 ib)), pc + 4, rest)
   | 0x41 :: 0x83 :: 0xfb :: ib :: rest =>
-      some (.cmpRegImm32 .r11 (BitVec.ofNat 32 ib), pc + 4, rest)
+      some (.cmpRegImm32 .r11 (BitVec.signExtend 32 (BitVec.ofNat 8 ib)), pc + 4, rest)
   | 0x85 :: 0xc0 :: rest =>
       some (.testEaxEax, pc + 2, rest)
   | 0x45 :: 0x31 :: 0xc0 :: rest =>
@@ -520,15 +520,15 @@ def decodeOneInsn (pc : Nat) : List Nat → Option (ParseInsn × Nat × List Nat
   | 0x41 :: 0x81 :: 0xeb :: b0 :: b1 :: b2 :: b3 :: rest =>
       some (.subRegImm32 .r11 (BitVec.ofNat 32 (leU32 b0 b1 b2 b3)), pc + 7, rest)
   | 0x49 :: 0x83 :: 0xc0 :: ib :: rest =>
-      some (.addRegImm64 .r8 (BitVec.ofNat 64 ib), pc + 4, rest)
+      some (.addRegImm64 .r8 (BitVec.signExtend 64 (BitVec.ofNat 8 ib)), pc + 4, rest)
   | 0x4d :: 0x8d :: 0x48 :: ib :: rest =>
-      some (.leaR9FromR8 (BitVec.ofNat 64 ib), pc + 4, rest)
+      some (.leaR9FromR8 (BitVec.signExtend 64 (BitVec.ofNat 8 ib)), pc + 4, rest)
   | 0x42 :: 0x0f :: 0xb6 :: 0x04 :: 0x06 :: rest =>
       some (.movzxByteRsiR8 .rax 0#64, pc + 5, rest)
   | 0x46 :: 0x0f :: 0xb6 :: 0x54 :: 0x06 :: ib :: rest =>
-      some (.movzxByteRsiR8 .r10 (BitVec.ofNat 64 ib), pc + 6, rest)
+      some (.movzxByteRsiR8 .r10 (BitVec.signExtend 64 (BitVec.ofNat 8 ib)), pc + 6, rest)
   | 0x46 :: 0x0f :: 0xb6 :: 0x5c :: 0x06 :: ib :: rest =>
-      some (.movzxByteRsiR8 .r11 (BitVec.ofNat 64 ib), pc + 6, rest)
+      some (.movzxByteRsiR8 .r11 (BitVec.signExtend 64 (BitVec.ofNat 8 ib)), pc + 6, rest)
   | 0xc4 :: 0xa1 :: 0x7e :: 0x6f :: 0x04 :: 0x06 :: rest =>
       some (.vmovdquYmm0RsiR8, pc + 6, rest)
   | 0xc4 :: 0xa1 :: 0x7e :: 0x6f :: 0x4c :: 0x06 :: 0x20 :: rest =>

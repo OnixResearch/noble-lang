@@ -389,6 +389,22 @@ theorem decodeInstrPrefix_drop :
 @[simp] def trunc64To32 (v : BitVec 64) : BitVec 32 :=
   BitVec.truncate 32 v
 
+/-- Exact x86-64 ModRM `mod=01` sign-extension of `disp8` (`-128..+127`) to 64 bits. -/
+@[inline] def disp8ToSext64 (d : UInt8) : BitVec 64 :=
+  BitVec.signExtend 64 (BitVec.ofNat 8 d.toNat)
+
+private theorem disp8ToSext64_of_lt128 (d : UInt8) (h : d.toNat < 128) :
+    disp8ToSext64 d = BitVec.ofNat 64 d.toNat := by
+  unfold disp8ToSext64
+  apply BitVec.eq_of_toNat_eq
+  rw [BitVec.toNat_signExtend, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
+  have hmsb : (BitVec.ofNat 8 d.toNat).msb = false := by
+    rw [BitVec.msb_eq_decide, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
+    exact decide_eq_false (by omega)
+  rw [hmsb, BitVec.toNat_setWidth, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega),
+      Nat.mod_eq_of_lt (by omega)]
+  simp
+
 /-- Exact single-instruction concrete execution producing updated state and instruction-derived
 `NobleBaseDefs.CtTrace` (zero self-reported traces). Returns `none` on OOB memory access. -/
 def stepExecInstr (ins : ExecInstr) (byteLen : Nat) (st : MachineState) :
@@ -435,7 +451,7 @@ def stepExecInstr (ins : ExecInstr) (byteLen : Nat) (st : MachineState) :
             [.fetchPc st.pc, .memLoad addr 8])
     else none
   | .loadU64Disp8 dst base disp8 =>
-    let addr := st.gprs.get base + BitVec.ofNat 64 disp8.toNat
+    let addr := st.gprs.get base + disp8ToSext64 disp8
     if inAnyRangeSpanB addr 8 st.readable then
       some ({ st with pc := nextPc, gprs := st.gprs.set dst (readU64 st.mem addr) },
             [.fetchPc st.pc, .memLoad addr 8])
@@ -447,7 +463,7 @@ def stepExecInstr (ins : ExecInstr) (byteLen : Nat) (st : MachineState) :
             [.fetchPc st.pc, .memStore addr 8])
     else none
   | .storeU64Disp8 base src disp8 =>
-    let addr := st.gprs.get base + BitVec.ofNat 64 disp8.toNat
+    let addr := st.gprs.get base + disp8ToSext64 disp8
     if inAnyRangeSpanB addr 8 st.writable then
       some ({ st with pc := nextPc, mem := writeU64 st.mem addr (st.gprs.get src) },
             [.fetchPc st.pc, .memStore addr 8])
@@ -763,7 +779,7 @@ def symStepCheck (pubRegs : List Gpr) (bounds : List MemBoundSpec) (forbidBranch
               [.fetchPc pc, .memLoad base 0 8], false)
       else none
     | .loadU64Disp8 dst base disp8 =>
-      if !sst.hasStored && (sst.gprs.get base == .initGpr base) &&
+      if !sst.hasStored && (sst.gprs.get base == .initGpr base) && (disp8.toNat < 128) &&
          pubRegs.contains base && memAccessAuthorizedB bounds base disp8.toNat false then
         some ({ sst with gprs := sst.gprs.set dst (.memLoad64 base disp8.toNat) },
               [.fetchPc pc, .memLoad base disp8.toNat 8], false)
@@ -774,7 +790,7 @@ def symStepCheck (pubRegs : List Gpr) (bounds : List MemBoundSpec) (forbidBranch
         some ({ sst with hasStored := true }, [.fetchPc pc, .memStore base 0 8], false)
       else none
     | .storeU64Disp8 base _src disp8 =>
-      if (sst.gprs.get base == .initGpr base) &&
+      if (sst.gprs.get base == .initGpr base) && (disp8.toNat < 128) &&
          pubRegs.contains base && memAccessAuthorizedB bounds base disp8.toNat true then
         some ({ sst with hasStored := true }, [.fetchPc pc, .memStore base disp8.toNat 8], false)
       else none
@@ -848,7 +864,9 @@ def checkOutXmms (xmms : SymXmmFile) : List (XmmReg × SymXmmExpr) → Bool
 
 /-- Top-level pure-Lean reflective certificate checker (`rfl`-decidable). -/
 def checkExecCert (cert : ExecCert) : Bool :=
+  (8 ≤ cert.staticStackBytes) &&
   (cert.staticStackBytes ≤ cert.maxStackLimit) &&
+  (cert.memBounds.all (fun b => b.baseReg != .rsp)) &&
   cert.ctTraceCert.forbidBranch &&
   match checkStepsLoop cert.ctTraceCert.publicRegs cert.memBounds cert.ctTraceCert.forbidBranch
           0 cert.codeBytes cert.steps cert.ctTraceCert.events
@@ -873,13 +891,13 @@ def SymAgrees (st0 st : MachineState) (sst : SymState) : Prop :=
   st.maxStack = st0.maxStack
 
 /-- Entry validity precondition for concrete execution of `cert`:
-- Execution begins at `pc = 0`, unhalted, with initial stack usage `≤ cert.maxStackLimit`.
+- Execution begins at `pc = 0`, unhalted, with initial stack usage `≤ cert.staticStackBytes`.
 - Every authorized buffer in `cert.memBounds` lies in `st0.readable` (and `st0.writable` if writable)
   for every valid 8-byte offset `disp + 8 ≤ byteLen`. -/
 def ValidEntryState (cert : ExecCert) (st0 : MachineState) : Prop :=
   st0.pc = 0 ∧
   st0.halted = false ∧
-  st0.maxStack ≤ cert.maxStackLimit ∧
+  st0.maxStack ≤ cert.staticStackBytes ∧
   (∀ b ∈ cert.memBounds, ∀ disp : Nat, disp + 8 ≤ b.byteLen →
     let addr := if disp == 0 then st0.gprs.get b.baseReg else st0.gprs.get b.baseReg + BitVec.ofNat 64 disp
     inAnyRangeSpanB addr 8 st0.readable = true ∧
@@ -1100,11 +1118,13 @@ private theorem symStepCheck_sound (pubRegs : List Gpr) (bounds : List MemBoundS
       split at hstep
       · rename_i hcond
         cases hstep
-        simp only [Bool.and_eq_true, Bool.not_eq_true', beq_iff_eq] at hcond
-        rcases hcond with ⟨⟨⟨hns, hbaseInit⟩, hpubMem⟩, hauth⟩
+        simp only [Bool.and_eq_true, Bool.not_eq_true', beq_iff_eq, decide_eq_true_eq] at hcond
+        rcases hcond with ⟨⟨⟨⟨hns, hbaseInit⟩, hdispLt⟩, hpubMem⟩, hauth⟩
         have hbaseVal : st.gprs.get base = st0.gprs.get base := by
           rw [hag.1 base, hbaseInit]; rfl
         have hmemEq : st.mem = st0.mem := hag.2.2.1 hns
+        have hsext : disp8ToSext64 disp8 = BitVec.ofNat 64 disp8.toNat :=
+          disp8ToSext64_of_lt128 disp8 hdispLt
         have haddrEq :
             (if (disp8.toNat == 0) = true then st0.gprs.get base else st0.gprs.get base + BitVec.ofNat 64 disp8.toNat) =
             st0.gprs.get base + BitVec.ofNat 64 disp8.toNat := by
@@ -1118,7 +1138,7 @@ private theorem symStepCheck_sound (pubRegs : List Gpr) (bounds : List MemBoundS
           ?_, rfl, hnh, ?_, hcsPres dst _ hcsFalse, ?_⟩
         · unfold stepExecInstr
           dsimp only
-          rw [hreadOk]
+          rw [hsext, hreadOk]
           simp only [↓reduceIte, evalSymTrace, List.map_cons, List.map_nil, evalSymCtEvent,
             hbaseVal, haddrEq]
         · exact symAgrees_set_gpr hag dst _ (by
@@ -1169,10 +1189,12 @@ private theorem symStepCheck_sound (pubRegs : List Gpr) (bounds : List MemBoundS
       split at hstep
       · rename_i hcond
         cases hstep
-        simp only [Bool.and_eq_true, beq_iff_eq] at hcond
-        rcases hcond with ⟨⟨hbaseInit, hpubMem⟩, hauth⟩
+        simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hcond
+        rcases hcond with ⟨⟨⟨hbaseInit, hdispLt⟩, hpubMem⟩, hauth⟩
         have hbaseVal : st.gprs.get base = st0.gprs.get base := by
           rw [hag.1 base, hbaseInit]; rfl
+        have hsext : disp8ToSext64 disp8 = BitVec.ofNat 64 disp8.toNat :=
+          disp8ToSext64_of_lt128 disp8 hdispLt
         have haddrEq :
             (if (disp8.toNat == 0) = true then st0.gprs.get base else st0.gprs.get base + BitVec.ofNat 64 disp8.toNat) =
             st0.gprs.get base + BitVec.ofNat 64 disp8.toNat := by
@@ -1186,7 +1208,7 @@ private theorem symStepCheck_sound (pubRegs : List Gpr) (bounds : List MemBoundS
           ?_, rfl, hnh, ?_, fun _ _ => rfl, ?_⟩
         · unfold stepExecInstr
           dsimp only
-          rw [hwriteOk]
+          rw [hsext, hwriteOk]
           simp only [↓reduceIte, evalSymTrace, List.map_cons, List.map_nil, evalSymCtEvent,
             hbaseVal, haddrEq]
         · rcases hag with ⟨hg, hx, _, hr, hw, hs⟩
@@ -1434,7 +1456,7 @@ theorem checkExecCert_sound (cert : ExecCert) (hcheck : checkExecCert cert = tru
       (fun x => (execMachineBytes cert.codeBytes cert.steps.length x.val).map Prod.snd) := by
   unfold checkExecCert at hcheck
   simp only [Bool.and_eq_true, decide_eq_true_eq] at hcheck
-  rcases hcheck with ⟨⟨_, _⟩, hmatch⟩
+  rcases hcheck with ⟨⟨⟨⟨_, hStackLe⟩, _⟩, _⟩, hmatch⟩
   cases hloop : checkStepsLoop cert.ctTraceCert.publicRegs cert.memBounds cert.ctTraceCert.forbidBranch
       0 cert.codeBytes cert.steps cert.ctTraceCert.events
       { gprs := SymGprFile.init, xmms := SymXmmFile.init, hasStored := false } with
@@ -1469,7 +1491,7 @@ theorem checkExecCert_sound (cert : ExecCert) (hcheck : checkExecCert cert = tru
       · rw [hagF.1 .rax, hRaxEq]
       · exact checkOutRegs_sound st0 stF sstF hagF cert.expectedOutRegs hOutRegs
       · exact checkOutXmms_sound st0 stF sstF hagF cert.expectedOutXmms hOutXmms
-      · rw [hagF.2.2.2.2.2]; exact hv.2.2.1
+      · rw [hagF.2.2.2.2.2]; exact Nat.le_trans hv.2.2.1 hStackLe
     · intro x y hpub
       rcases hExecAll x.val x.property with ⟨stFx, hExecX, _, _, _, hPubEvs⟩
       rcases hExecAll y.val y.property with ⟨stFy, hExecY, _, _, _, _⟩
@@ -1542,5 +1564,27 @@ def calleeSavedClobberCert : ExecCert :=
 
 theorem neg_control_callee_saved_clobber :
     checkExecCert calleeSavedClobberCert = false := rfl
+
+/-- Negative Control 5 (Wave 22 Red-Team P0-1 — signed ModRM `disp8 >= 0x80` OOB):
+`48 8b 47 80` is `mov rax, [rdi - 128]` on x86-64 hardware and MUST fail closed. -/
+def negDisp8OobCert : ExecCert :=
+  { codeBytes := [0x48, 0x8b, 0x47, 0x80, 0xc3]
+    steps := mkStepsFromPc 0 [(.loadU64Disp8 .rax .rdi 0x80, 4), (.ret, 1)]
+    ctTraceCert := { publicRegs := [.rdi], events := [.fetchPc 0, .memLoad .rdi 128 8, .fetchPc 4] }
+    memBounds := [{ baseReg := .rdi, byteLen := 256, isWritable := false }]
+    staticStackBytes := 8
+    maxStackLimit := 64
+    expectedRetExpr := .memLoad64 .rdi 128
+    expectedOutRegs := [] }
+
+theorem neg_control_negative_disp8_oob : checkExecCert negDisp8OobCert = false := rfl
+
+/-- Negative Control 6 (Wave 22 Red-Team P0-2 — `.rsp` writable memBound / return-address protection):
+Listing `.rsp` in `memBounds` MUST fail closed so `[rsp + disp]` cannot overwrite the caller return address. -/
+def rspMemBoundCert : ExecCert :=
+  { baselineValidCert with
+    memBounds := [{ baseReg := .rsp, byteLen := 64, isWritable := true }] }
+
+theorem neg_control_rsp_membound_rejected : checkExecCert rspMemBoundCert = false := rfl
 
 end NobleReflectiveExecCertSem
