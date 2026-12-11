@@ -1,0 +1,50 @@
+= Wave 25: Full Workspace FCIS (`#![no_std]`) Hexagonal Architecture Cutover
+:scope: noble
+:milestone: wave25-fcis-nostd-hexagonal
+:status: verified
+
+== 1. Executive Summary
+
+Wave 25 completed the Functional Core, Imperative Shell (FCIS) `#![no_std] + alloc` Hexagonal architecture cutover across all **9** core Rust verification, embedding, packaging, execution-daemon, ceremony-signing, and firewall crates/tools — making every deterministic Rust functional core compile offline on **BOTH bare-metal targets `x86_64-unknown-none` AND `aarch64-unknown-none`** with zero `libc`/`nix`/`rustix`/`errno`/POSIX dependencies, behind explicit Hexagonal Port traits ready for 1-for-1 `.nssa` kernel replacement:
+
+1. **Shared `#![no_std]` Hexagonal Port Contract & `#![no_std]` `noble-embed` (`79cbcea8`):**
+   - Added `crates/noble-verify-core/src/ports.rs` (`HashKernelPort`/`RustHashKernel`, `LmsVerifierPort`/`RustLmsVerifier`, `NpkgVerifierPort`/`RustNpkgVerifier`, `ArtifactByteSourcePort`, `MonotonicClockPort`) — strict `#![no_std]`, zero `serde`, zero POSIX, enabling direct future swap-in of verified `.nssa` BLAKE3/Keccak/LMS/container kernels.
+   - Converted `crates/noble-embed/` to `#![cfg_attr(not(feature = "std"), no_std)]` (`extern crate alloc;`, `default = ["std"]`, optional `noble-pcc`), adding port-based `#![no_std]` admission (`verify_npkg_bytes_with_port`, `verify_npkg_bytes_nostd`, `load_npkg_bytes_from_source`) compiling cleanly on `x86_64-unknown-none` & `aarch64-unknown-none`.
+2. **FCIS `#![no_std]` `tools/noble-pack/` (`e35aef97`):**
+   - Converted `elf.rs`, `format.rs`, `isa.rs`, and new `ports.rs` (`ByteSourcePort`, `ContainerSinkPort`, `ExternalReceiptVerifierPort` + in-memory impls) to `#![cfg_attr(not(feature = "std"), no_std)]` + `extern crate alloc;`, isolating `sql.rs`, `verify.rs`, and CLI `main.rs` behind `feature = "std"`.
+3. **FCIS `#![no_std]` `tools/noble-execd/` & `tools/noble-human-signer/` (`7abdd772`):**
+   - `tools/noble-execd/`: converted `error.rs`, `rpc/protocol.rs`, and new `ports.rs` (`ExecdAdmissionPort`, `ExecdCachePort`, `ExecdRpcTransportPort`, `MonotonicClockPort`, `BoundedMemoryCache`, `InMemoryRpcTransport`, `ExecdCore` state machine) to `#![no_std] + alloc`, isolating `io.rs`, `cache.rs`, `admit.rs`, `daemon/`, `rpc/client.rs`, and bins behind `feature = "posix-host"`.
+   - `tools/noble-human-signer/`: converted `SignerError`, `ceremony/mod.rs` (`verify_ceremony_chain_core`, canonical messages, classical-sig refusal), and new `ports.rs` (`KeyStateStorePort`/`InMemoryKeyStateStore` anti-reuse guard, `LeafJournalPort`/`InMemoryLeafJournal`, `EntropySourcePort`, `ClockPort`) to `#![no_std] + alloc`, isolating disk ceremony ops and CLI behind `feature = "posix-host"`.
+4. **FCIS `#![no_std]` `tools/noble-agent-firewall/` (`11c92e60`):**
+   - Upgraded the entire MCP firewall deterministic engine (`error`, `strict_json`, `egress`, `engine`, `audit`, `policy` directly over `noble-verify-core`, `ports`) to `#![cfg_attr(not(feature = "posix-host"), no_std)]` + `extern crate alloc;`, compiling cleanly on `x86_64-unknown-none` & `aarch64-unknown-none` with zero `noble-witness-check`/`std` dependency.
+
+== 2. Complete `#![no_std]` FCIS Matrix (All 9 Core Crates/Tools)
+
+| Component | `#![no_std]` Targets Verified Offline | Hexagonal Ports | Imperative Shell Boundary |
+|---|---|---|---|
+| `crates/noble-pcc-elf-core` | `x86_64-unknown-none`, `aarch64-unknown-none` | Pure slice math (0 deps) | None (100% pure + 100% Zero-Z3 Vermilion) |
+| `crates/noble-pcc-core` | `x86_64-unknown-none`, `aarch64-unknown-none` | Pure arena/ring/CAFS/SIP/mesh | None (5/5 non-PVH OS modules 100% Zero-Z3) |
+| `crates/noble-ssa-ast` | `x86_64-unknown-none`, `aarch64-unknown-none` | `CalleeLookup` (`blake3` pure) | None (100% pure) |
+| `crates/noble-verify-core` | `x86_64-unknown-none`, `aarch64-unknown-none` | `HashKernelPort`, `LmsVerifierPort`, `NpkgVerifierPort`, `ArtifactByteSourcePort`, `MonotonicClockPort` | None (100% pure) |
+| `crates/noble-embed` | `x86_64-unknown-none`, `aarch64-unknown-none` | Uses `noble-verify-core::ports` | `feature = "std"` (`noble-pcc` receipt/ELF replay) |
+| `tools/noble-pack` | `x86_64-unknown-none`, `aarch64-unknown-none` | `ByteSourcePort`, `ContainerSinkPort`, `ExternalReceiptVerifierPort` | `feature = "std"` (`sql.rs`, `verify.rs`, `main.rs`) |
+| `tools/noble-execd` | `x86_64-unknown-none`, `aarch64-unknown-none` | `ExecdAdmissionPort`, `ExecdCachePort`, `ExecdRpcTransportPort`, `MonotonicClockPort` | `feature = "posix-host"` (`io`, `cache`, `daemon`, `bin/*`) |
+| `tools/noble-human-signer` | `x86_64-unknown-none`, `aarch64-unknown-none` | `KeyStateStorePort`, `LeafJournalPort`, `EntropySourcePort`, `ClockPort` | `feature = "posix-host"` (`ceremony/{cli,ops,store}`, `hss_signer`, `cli`) |
+| `tools/noble-agent-firewall` | `x86_64-unknown-none`, `aarch64-unknown-none` | `AuditSinkPort`, `RpcFrameTransportPort`, `PolicyBundleSourcePort` | `feature = "posix-host"` (`io`, `transport`, `main`) |
+
+== 3. Post-Merge Integrated Verification Gates (All Live PASS on `main`)
+
+- `./scripts/check-zero-posix.sh`: **`7/7 PASS`** (`ALL_ZERO_POSIX_COMPILE_GATES_PASSED` — all 9 crates/tools on `x86_64-unknown-none` & `aarch64-unknown-none`, zero `libc`/`nix`/`rustix`/`errno` in `cargo tree`, 3-target freestanding C99 Clang, and all `--no-default-features` unit/port tests).
+- `./scripts/check-tcb-hygiene.sh`: **`11/11 PASS`** (`ALL_TCB_HYGIENE_GATES_PASSED`, `noble-pcc` `prod_loc=16733 <= 16733`, Gate 11 scans all 9 core crates/tools + freestanding C99 headers).
+- `bun scripts/check-tcb-rule-ledger.mjs`: **PASS** (`30/30` rules, `74` symbols, `102` tests, `34` bedrock files, `tcb_lock_verified: true`).
+- `cargo-octet check` (all 6 TCB crates) + `cargo-octet check -p noble-embed`: **`Status: clean` (`0` Findings, `0` Warnings, `0` Errors)**; `(cd tools/noble-agent-firewall && cargo-octet check)`: **`0` Errors**.
+- Full workspace (`cargo check --offline --workspace`, `0` warnings) + all crate & standalone tool test suites (`noble-verify-core` `6/6`, `noble-embed` `8/8` + `1/1` `no_std`, `noble-pack` `4/4` `no_std` + `5/5` E2E, `noble-execd` `4/4` `no_std` + `7/7` E2E, `noble-human-signer` `4/4` `no_std` + `8/8` E2E, `noble-agent-firewall` `6/6` `no_std` + `28/28` full) + `./tools/noble-release/test-cleanroom.sh` (`5/5 PASS`).
+
+== 4. Path to Incremental `.nssa` Replacement
+
+Each `#![no_std]` functional core now accepts pure byte slices and explicit port traits with zero ambient OS state, enabling incremental drop-in replacement by Lean-verified `.nssa` `.npkg` kernels in priority order:
+1. Swap `RustHashKernel` (`HashKernelPort`) -> verified `noble_blake3_compress` & `noble_keccak_f1600` `.npkg` kernels.
+2. Swap `strict_json` / `egress` / `npkg_core` parser validators -> verified `.nssa` byte-parser kernels (following `NobleParseFastByteProof.lean` & `NobleReflectiveParseByteProof.lean`).
+3. Swap `RustLmsVerifier` (`LmsVerifierPort`) and `ExecdCore` / `AuditLogChain` state transitions -> verified `.nssa` kernels.
+
+Upstream Friction: none
