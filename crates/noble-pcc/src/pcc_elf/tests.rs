@@ -13,7 +13,6 @@ mod suite {
 
     use super::super::elf_view::*;
     use super::super::toolchain::*;
-    use super::super::*;
 
     const STB_LOCAL: u8 = 0;
     const STT_OBJECT: u8 = 1;

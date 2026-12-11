@@ -10,14 +10,14 @@
 
 | Audit Surface | Primary Files | Pre-Fix Grade | Post-Fix Grade | P0 | P1 | P2 | Status |
 |---|---|---|---|---:|---:|---:|---|
-| **Target 1A — Reflective ExecCert Lean Semantics** | `verification/gpu-lower/proofs/NobleReflectiveExecCertSem.lean` | **C** | **A-** *(P0s closed in `8d70b834`)* | 2 *(0 open)* | 1 *(gated)* | 0 | **ALL P0 CLOSED (`8d70b834`)**; `F1-3` gated off |
-| **Target 1B — FIPS ACVP & Fast Parser Proofs** | `verification/gpu-lower/proofs/NobleFipsAcvpCodecSem.lean`, `NobleParseFastByteProof.lean` | **A- / B+** | **A** *(P1 closed in `8d70b834`)* | 0 | 1 *(0 open)* | 1 | **ALL P1 CLOSED (`8d70b834`)**; `F1-5` scope note |
-| **Target 2 — Option B Delta Export & Checkpoint Cache** | `crates/noble-pcc/src/release/delta_export.rs`, `option_b_sandbox.rs` | **B+** | **A** *(P1 closed in `8d70b834`)* | 0 | 1 *(0 open)* | 2 | **ALL P1 CLOSED (`8d70b834`)** (`delta_export` unit test) |
+| **Target 1A — Reflective ExecCert Lean Semantics** | `verification/gpu-lower/proofs/NobleReflectiveExecCertSem.lean` | **C** | **A** *(P0s closed in `8d70b834`; `F1-3` closed in Wave 23)* | 2 *(0 open)* | 1 *(0 open)* | 0 | **ALL CLOSED** (`nanoda_bin` 8 MiB + `con-ron` + `leanchecker-paranoid`) |
+| **Target 1B — FIPS ACVP & Fast Parser Proofs** | `verification/gpu-lower/proofs/NobleFipsAcvpCodecSem.lean`, `NobleParseFastByteProof.lean` | **A- / B+** | **A** *(P1 closed in `8d70b834`)* | 0 | 1 *(0 open)* | 1 *(scope note)* | **ALL P1 CLOSED (`8d70b834`)**; `F1-5` honest boundary disclosure |
+| **Target 2 — Option B Delta Export & Checkpoint Cache** | `crates/noble-pcc/src/release/delta_export.rs`, `option_b_sandbox.rs` | **B+** | **A** *(P1 closed in `8d70b834`; `F2-2` & `F2-3` closed in Wave 23)* | 0 | 1 *(0 open)* | 2 *(0 open)* | **ALL CLOSED** (`delta_export` + `option_b_sandbox` unit tests) |
 | **Target 3 — Fat `.npkg` Embedder & Packer** | `crates/noble-embed/src/npkg.rs`, `tools/noble-pack/src/{isa,format,elf,verify}.rs` | **C** | **A** | 2 *(0 open)* | 2 *(0 open)* | 0 | **ALL CLOSED (`216eda92`)** (`wave22_redteam_audit.rs`) |
-| **Target 4 — MCP Agent Firewall (`noble-agent-firewall`)** | `tools/noble-agent-firewall/src/{audit,egress,engine,policy,strict_json,transport}.rs` | **C** | **A** | 1 *(0 open)* | 3 *(0 open)* | 1 | **ALL CLOSED (`216eda92`)** (`redteam_audit.rs`) |
+| **Target 4 — MCP Agent Firewall (`noble-agent-firewall`)** | `tools/noble-agent-firewall/src/{audit,egress,engine,policy,strict_json,transport}.rs` | **C** | **A** | 1 *(0 open)* | 3 *(0 open)* | 1 *(0 open)* | **ALL CLOSED (`216eda92`)** (`redteam_audit.rs`) |
 | **Target 5 — `noble-pcc-elf-core` & `pcc_elf` FCIS Split** | `crates/noble-pcc-elf-core/src/lib.rs`, `crates/noble-pcc/src/pcc_elf/` | **A** | **A** | 0 | 0 | 0 | **CLEAN** (`wave22_pcc_elf_delta_redteam.rs`) |
 
-**Totals:** **`5/5` P0 findings CLOSED (`0` open)**, **`7/8` P1 findings CLOSED** (sole remaining `F1-3` is unreachable/gated-off `.jzRegRel8`), `4` P2 observations (`1` CLOSED, `3` defense-in-depth / scope notes).
+**Totals:** **`5/5` P0 findings CLOSED (`0` open)**, **`8/8` P1 findings CLOSED (`0` open)**, **`3/3` actionable P2 security/defense-in-depth findings CLOSED (`0` open)** (`F1-5` retained strictly as an honest tier-boundary disclosure note).
 
 ---
 
@@ -33,9 +33,9 @@
 - **Location:** `verification/gpu-lower/proofs/NobleReflectiveExecCertSem.lean` (`checkExecCert`, `ValidEntryState`, `checkExecCert_sound`, `neg_control_rsp_membound_rejected`)
 - **Resolution (`8d70b834`):** Required `8 <= cert.staticStackBytes <= cert.maxStackLimit` and `cert.memBounds.all (fun b => b.baseReg != .rsp)` in `checkExecCert`, bound `st0.maxStack <= cert.staticStackBytes` in `ValidEntryState` (linking `staticStackBytes` via `Nat.le_trans` in `checkExecCert_sound`), added `neg_control_rsp_membound_rejected`, and re-verified triple-kernel.
 
-#### `F1-3` `[P1]` `[GATED OFF]` Unsigned `rel8` Target Arithmetic in `jzRegRel8`
-- **Location:** `verification/gpu-lower/proofs/NobleReflectiveExecCertSem.lean`
-- **Root Cause:** `jzRegRel8` computes `nextPc + rel8.toNat` unsigned instead of signed 8-bit relative offset (`-128..+127`). Unreachable through `checkExecCert` because `symStepCheck` unconditionally rejects `.jzRegRel8`.
+#### `F1-3` `[P1]` `[CLOSED in Wave 23]` Unsigned `rel8` Target Arithmetic in `jzRegRel8`
+- **Location:** `verification/gpu-lower/proofs/NobleReflectiveExecCertSem.lean` (`stepExecInstr`, `stepExecInstr_jzRegRel8_signed_target`)
+- **Resolution (Wave 23):** Replaced unsigned `nextPc + rel8.toNat` in `stepExecInstr` `.jzRegRel8` with exact signed x86-64 `rel8` PC arithmetic (`if rel8.toNat < 128 then nextPc + rel8.toNat else nextPc - (256 - rel8.toNat)`), added `rfl`-proved regression theorem `stepExecInstr_jzRegRel8_signed_target` covering both backward (`0xfb` -> `-5`) and forward (`0x05` -> `+5`) branches, and re-verified both `NobleReflectiveExecCertSem.lean` (`nanoda_bin` 8 MiB `3,440` decls + `con-ron --verified --jobs=1` `3,052` decls + `leanchecker-paranoid --fresh`) and `NobleReflectiveCertDemo.lean` (`nanoda_bin` 8 MiB `3,441` decls + `con-ron` `3,053` decls + `leanchecker-paranoid --fresh`; axioms `⊆ [propext, Classical.choice, Quot.sound]`).
 
 #### `F1-4` `[P1]` `[CLOSED in 8d70b834]` Unsigned `imm8`/`disp8`/`imm32` Extensions in `NobleParseFastByteProof.lean`
 - **Location:** `verification/gpu-lower/proofs/NobleParseFastByteProof.lean:487-531`
@@ -53,13 +53,13 @@
 - **Location:** `crates/noble-pcc/src/release/delta_export.rs` (`ensure_trailing_newline`, `build_and_verify_base`, `seal_from_parsed`)
 - **Resolution (`8d70b834`):** Enforced O(1) `Seek` trailing-`b'\n'` verification (`E_OPTB_DELTA_PREFIX_MISMATCH`) inside both `build_and_verify_base` and `seal_from_parsed` plus negative regression unit test in `delta_export::tests::delta_checkpoint_parity_and_tamper_negative_controls`.
 
-#### `F2-2` `[P2]` `[OPEN — Out-of-Fence]` Ascending `prefix_lens` Scan Order & Duplicate Prefix Hash in `BaseExportCheckpointCache`
-- **Location:** `crates/noble-pcc/src/release/delta_export.rs:298-320`
-- **Observation:** `BaseExportCheckpointCache::verify_candidate_export_file_with_clock` iterates `BTreeSet<u64>` `prefix_lens` in ascending order (so a shorter cached prefix shadows a longer cached prefix for the same closure), and hashes the matching prefix a second time inside `VerifiedBaseExportCheckpoint::verify_candidate_export_file_with_clock`. Not a soundness bug, but iterating `.rev()` and avoiding double-hashing improves hit selectivity and latency.
+#### `F2-2` `[P2]` `[CLOSED in Wave 23]` Ascending `prefix_lens` Scan Order & Duplicate Prefix Hash in `BaseExportCheckpointCache`
+- **Location:** `crates/noble-pcc/src/release/delta_export.rs` (`VerifiedBaseExportCheckpoint::verify_after_prefix`, `BaseExportCheckpointCache::verify_candidate_export_file_with_clock`)
+- **Resolution (Wave 23):** Switched prefix lookup to descending `prefix_lens.into_iter().rev()` (longest matching prefix first, binding exact `prefix_byte_len` + `prefix_blake3` + `base_closure_blake3`) and eliminated the duplicate prefix hash by passing the already-authenticated file reader directly into shared `verify_after_prefix`, with regression test `delta_export::tests::f2_2_cache_prefers_longest_matching_prefix_without_double_hash` (strictly preserving `delta_export.rs` `330 <= 330` prod LOC and `noble-pcc` `17,654 <= 17,654` prod LOC).
 
-#### `F2-3` `[P2]` `[OPEN — Out-of-Fence]` `isUnsafe` Not Checked on Block `inductive` Records During Export Parse
-- **Location:** `crates/noble-pcc/src/release/option_b_sandbox.rs:2965-2979`
-- **Observation:** While `def` checks `safety == "safe"`, block `inductive` parsing does not inspect `isUnsafe` during NDJSON ingestion. Mitigated downstream by mandatory triple-kernel replay (`nanoda_bin` + `con-ron` + `leanchecker-paranoid`), which rejects unsafe inductives; rejecting `isUnsafe: true` in `ExportDag` provides cleaner fail-fast defense-in-depth.
+#### `F2-3` `[P2]` `[CLOSED in Wave 23]` `isUnsafe` Not Checked on Block `inductive` Records During Export Parse
+- **Location:** `crates/noble-pcc/src/release/option_b_sandbox.rs` (`OptionBExportDag::parse_ndjson_lines_into`)
+- **Resolution (Wave 23):** Hoisted the `if is_unsafe` fail-closed check above `if is_block` so block `inductive` NDJSON records with `"isUnsafe": true` are rejected immediately with `E_OPTB_EXPORT_INVALID` (while individual member records inside `types`/`ctors`/`recs` continue checking `isUnsafe` in `parse_decl_record_streaming`), backed by unit regression test `option_b_sandbox::tests::f2_3_block_inductive_is_unsafe_rejected_fail_closed` (`0` net prod LOC increase).
 
 **Verified Clean in Target 2:** Cache capacity bounds (`1..=64`), FIFO eviction, `(base_closure_blake3, prefix_blake3)` domain isolation, private-constructor zero-`Deserialize` witnesses (`SealedExportFile`, `VerifiedBaseExportCheckpoint`, `DeltaExportAudit`), and mandatory non-bypass of triple-kernel replay are all intact.
 
@@ -151,9 +151,9 @@
 |---|---|---|
 | **1–7, 11–13, 15, 18** | **PASS** | Consumer-owned statements/receipts, `src_snapshot` pinning, `SealedExportFile` private constructors, `BaseExportCheckpointCache` fail-closed closure/prefix isolation, `0` classical sigs in `.npkg` & firewall policy. |
 | **8–10** | **PASS (after F3-3/F3-4)** | `noble-pcc-elf-core` & `pcc_elf` clean; AArch64 `PT_DYNAMIC` mapped-byte equality (Invariant 9) and `PF_X` `p_memsz == p_filesz` (Invariant 10) closed in `noble-embed` and `noble-pack`. |
-| **14** | **OPEN (F1-1, F1-3, F1-4)** | Unsigned `disp8`/`imm8`/`rel8`/`imm32` extensions in `NobleReflectiveExecCertSem.lean` & `NobleParseFastByteProof.lean` (out-of-fence; alerted `@coordinator`). |
-| **16** | **PASS (after F3-1/F3-2)** | Zero `..` wildcards in audited TCB digest/binding functions; `KeylessPinnedSpec` now makes unpinned sibling slices unrepresentable in `VerifiedNpkgBinding`; `SealedExportFile` unforgeable outside `noble-pcc`. |
-| **17** | **OPEN (F1-2)** | `NobleReflectiveExecCertSem.lean` leaves `maxStack` unlinked from `staticStackBytes` and allows `[rsp + disp]` writes via `memBounds` (out-of-fence; alerted `@coordinator`). |
+| **14** | **PASS (after `8d70b834` + Wave 23)** | Exact signed `disp8`/`imm8`/`rel8`/`imm32` extensions closed across `NobleReflectiveExecCertSem.lean` (`F1-1`, `F1-3`) & `NobleParseFastByteProof.lean` (`F1-4`) and triple-kernel verified. |
+| **16** | **PASS (after F3-1/F3-2 + Wave 23)** | Zero `..` wildcards in audited TCB digest/binding functions; `KeylessPinnedSpec` makes unpinned sibling slices unrepresentable; `DeclValuePolicy` & `ReplayRequirement` closed enums eliminate the final 2 `cargo-octet` `raw_bool_parameter` warnings (`Status: clean — 0 Findings, 0 Warnings, 0 Errors` across all 5 TCB crates). |
+| **17** | **PASS (after `8d70b834`)** | `NobleReflectiveExecCertSem.lean` (`F1-2`) enforces `8 <= staticStackBytes <= maxStackLimit`, forbids `.rsp` in `memBounds`, and binds `st0.maxStack <= staticStackBytes` in `ValidEntryState`. |
 
 ---
 
@@ -168,7 +168,13 @@ All mandatory verification gates executed cleanly offline on the committed state
 - `cargo check --offline --no-default-features -p noble-pcc --lib --bins`: **PASS**
 - `cargo-octet check -p noble-embed`: **Status: clean — 0 Findings, 0 Warnings, 0 Errors**
 - `(cd tools/noble-agent-firewall && cargo-octet check)`: **0 Errors** (and `0` `ignored_result` warnings)
-- `./scripts/check-tcb-hygiene.sh`: **10/10 PASS (`ALL_TCB_HYGIENE_GATES_PASSED`)**
+- `./scripts/check-tcb-hygiene.sh`: **10/10 PASS (`ALL_TCB_HYGIENE_GATES_PASSED`, `noble-pcc` `prod_loc=17654 <= 17654`)**
+- `bun scripts/check-tcb-rule-ledger.mjs`: **PASS (`30/30` rules, `74` symbols, `102` tests, `34` bedrock files, `tcb_lock_verified: true`)**
+- `cargo-octet check` (all 5 TCB crates): **Status: clean — 0 Findings, 0 Warnings, 0 Errors**
+- `cargo check --offline --workspace && cargo test --offline -p noble-pcc --lib -p noble-witness-check` + `cargo test --offline -p noble-witness-check`: **`0` warnings; `118/118` `noble-pcc` lib PASS, `2/2` `noble-witness-check` lib PASS, `15/15` `witness_check_cli` PASS**
+- Triple-kernel Lean 4.35 verification (`F1-3` closure):
+  - `NobleReflectiveExecCertSem`: `nanoda_bin` 8 MiB (`3,440` decls, `0` errors) + `con-ron --verified --jobs=1` (`3,052` decls) + `leanchecker-paranoid --fresh` PASS; axioms `⊆ [propext, Classical.choice, Quot.sound]`
+  - `NobleReflectiveCertDemo`: `nanoda_bin` 8 MiB (`3,441` decls, `0` errors) + `con-ron --verified --jobs=1` (`3,053` decls) + `leanchecker-paranoid --fresh` PASS; axioms `⊆ [propext, Classical.choice, Quot.sound]`
 - Host-path scan on `docs/audit-wave22-redteam-report.md`: **0 matches**
 
 Upstream Friction: none

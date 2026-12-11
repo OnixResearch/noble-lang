@@ -44,7 +44,8 @@ use noble_witness_check::{
     verify_option_b_export_with_binding, verify_package_so_bytes,
     verify_package_so_with_live_replay, verify_package_so_with_receipts, verify_receipt_json,
     BoundaryPackageSigningInputs, NpkgReplayPolicy, NpkgVerifyRequest, OptionBStandaloneRequest,
-    PackageSoLiveReplayConfig, ReceiptCheckOptions, SymbolReceiptBundleSigningInputs,
+    PackageSoLiveReplayConfig, ReceiptCheckOptions, ReplayRequirement,
+    SymbolReceiptBundleSigningInputs,
     SymbolReceiptDigestInput, UntrustedBoundaryPackageLmsEnvelope,
     BOUNDARY_PACKAGE_LMS_ENVELOPE_SCHEMA, BOUNDARY_PACKAGE_SCHEMA, FLAG_ELF_DYN,
     FLAG_HAS_APPROVAL, FLAG_HAS_EXEC_TEXT, FLAG_HAS_WITNESS, LIVE_OPTION_B_DUAL_KERNEL_MODE,
@@ -1896,8 +1897,14 @@ fn multisymbol_so_symbol_receipts_positive_and_fail_closed_controls() {
     let bundle_json = serde_json::to_string_pretty(&bundle).expect("bundle json");
 
     // 1. Positive control (library + CLI): offline --symbol-receipts stays honestly admitted=false, verified=false, live_replayed=false
-    let w = verify_package_so_with_receipts(&so_bytes, &env_json, &pubkey, None, Some(&bundle_json), false)
+    let w = verify_package_so_with_receipts(&so_bytes, &env_json, &pubkey, None, Some(&bundle_json), ReplayRequirement::AllowOfflineStructural)
         .expect("valid multi-symbol receipts");
+    assert_eq!(
+        verify_package_so_with_receipts(&so_bytes, &env_json, &pubkey, None, Some(&bundle_json), ReplayRequirement::RequireLiveReplayed)
+            .expect_err("RequireLiveReplayed without export config must fail closed")
+            .code,
+        "E_WITNESS_LIVE_REPLAY_REQUIRED"
+    );
     assert_eq!(w.status(), SYMBOL_RECEIPTS_ADMITTED_STATUS);
     assert_eq!(w.status(), "offline_symbol_receipts_format_validated");
     assert!(!w.admitted());
@@ -1963,7 +1970,7 @@ fn multisymbol_so_symbol_receipts_positive_and_fail_closed_controls() {
     // 4a. Missing symbol receipt (only 2 of 3 symbols) -> E_WITNESS_SYMBOL_RECEIPT_MISSING
     let missing_bundle = build_signed_symbol_receipt_bundle(&signer, 3, &env, &so_bytes, vec![e_a.clone(), e_b.clone()]);
     assert_eq!(
-        verify_package_so_with_receipts(&so_bytes, &env_json, &pubkey, None, Some(&missing_bundle.to_string()), false)
+        verify_package_so_with_receipts(&so_bytes, &env_json, &pubkey, None, Some(&missing_bundle.to_string()), ReplayRequirement::AllowOfflineStructural)
             .expect_err("missing symbol receipt")
             .code,
         "E_WITNESS_SYMBOL_RECEIPT_MISSING"
@@ -1973,14 +1980,14 @@ fn multisymbol_so_symbol_receipts_positive_and_fail_closed_controls() {
     let extra_e = make_symbol_receipt_entry("fn_phantom", &[0xC3], &env.abi_id, None);
     let extra_bundle = build_signed_symbol_receipt_bundle(&signer, 4, &env, &so_bytes, vec![e_a.clone(), e_b.clone(), e_c.clone(), extra_e]);
     assert_eq!(
-        verify_package_so_with_receipts(&so_bytes, &env_json, &pubkey, None, Some(&extra_bundle.to_string()), false)
+        verify_package_so_with_receipts(&so_bytes, &env_json, &pubkey, None, Some(&extra_bundle.to_string()), ReplayRequirement::AllowOfflineStructural)
             .expect_err("extra symbol receipt")
             .code,
         "E_WITNESS_SYMBOL_RECEIPT_EXTRA"
     );
     let dup_bundle = build_signed_symbol_receipt_bundle(&signer, 5, &env, &so_bytes, vec![e_a.clone(), e_a.clone(), e_b.clone(), e_c.clone()]);
     assert_eq!(
-        verify_package_so_with_receipts(&so_bytes, &env_json, &pubkey, None, Some(&dup_bundle.to_string()), false)
+        verify_package_so_with_receipts(&so_bytes, &env_json, &pubkey, None, Some(&dup_bundle.to_string()), ReplayRequirement::AllowOfflineStructural)
             .expect_err("duplicate symbol receipt")
             .code,
         "E_WITNESS_SYMBOL_RECEIPT_DUPLICATE"
@@ -1990,7 +1997,7 @@ fn multisymbol_so_symbol_receipts_positive_and_fail_closed_controls() {
     let mut tampered_so = so_bytes.clone();
     tampered_so[0x1000 + code_a.len()] ^= 0x01; // flip 1 bit inside fn_beta
     assert_eq!(
-        verify_package_so_with_receipts(&tampered_so, &env_json, &pubkey, None, Some(&bundle_json), false)
+        verify_package_so_with_receipts(&tampered_so, &env_json, &pubkey, None, Some(&bundle_json), ReplayRequirement::AllowOfflineStructural)
             .expect_err("1-bit PF_X tamper")
             .code,
         "E_WITNESS_SO_DIGEST_MISMATCH"
@@ -2011,7 +2018,7 @@ fn multisymbol_so_symbol_receipts_positive_and_fail_closed_controls() {
             &pubkey,
             None,
             Some(&bundle_resigned_old_rcpt.to_string()),
-            false,
+            ReplayRequirement::AllowOfflineStructural,
         )
         .expect_err("re-signed tampered symbol slice vs old ReleaseReceipt")
         .code,
@@ -2026,7 +2033,7 @@ fn multisymbol_so_symbol_receipts_positive_and_fail_closed_controls() {
     e_bad_stack["release_receipt_blake3"] = serde_json::json!(bad_stack_digest);
     let bad_stack_bundle = build_signed_symbol_receipt_bundle(&signer, 8, &env, &so_bytes, vec![e_a.clone(), e_bad_stack, e_c.clone()]);
     assert_eq!(
-        verify_package_so_with_receipts(&so_bytes, &env_json, &pubkey, None, Some(&bad_stack_bundle.to_string()), false)
+        verify_package_so_with_receipts(&so_bytes, &env_json, &pubkey, None, Some(&bad_stack_bundle.to_string()), ReplayRequirement::AllowOfflineStructural)
             .expect_err("nanoda stack != 8 MiB")
             .code,
         "E_RELEASE_RECEIPT_STACK_LIMIT"
@@ -2037,7 +2044,7 @@ fn multisymbol_so_symbol_receipts_positive_and_fail_closed_controls() {
     e_unver["independent_kernel_verified"] = serde_json::json!(false);
     let unver_bundle = build_signed_symbol_receipt_bundle(&signer, 9, &env, &so_bytes, vec![e_a.clone(), e_unver, e_c.clone()]);
     assert_eq!(
-        verify_package_so_with_receipts(&so_bytes, &env_json, &pubkey, None, Some(&unver_bundle.to_string()), false)
+        verify_package_so_with_receipts(&so_bytes, &env_json, &pubkey, None, Some(&unver_bundle.to_string()), ReplayRequirement::AllowOfflineStructural)
             .expect_err("independent_kernel_verified == false")
             .code,
         "E_WITNESS_SYMBOL_RECEIPT_UNVERIFIED"
@@ -2051,7 +2058,7 @@ fn multisymbol_so_symbol_receipts_positive_and_fail_closed_controls() {
     e_bad_trust["release_receipt_blake3"] = serde_json::json!(bad_trust_digest);
     let bad_trust_bundle = build_signed_symbol_receipt_bundle(&signer, 10, &env, &so_bytes, vec![e_a.clone(), e_bad_trust, e_c.clone()]);
     assert_eq!(
-        verify_package_so_with_receipts(&so_bytes, &env_json, &pubkey, None, Some(&bad_trust_bundle.to_string()), false)
+        verify_package_so_with_receipts(&so_bytes, &env_json, &pubkey, None, Some(&bad_trust_bundle.to_string()), ReplayRequirement::AllowOfflineStructural)
             .expect_err("wrong trust_model")
             .code,
         "E_RELEASE_RECEIPT_TRUST_MODEL"
@@ -2065,7 +2072,7 @@ fn multisymbol_so_symbol_receipts_positive_and_fail_closed_controls() {
     e_sorry["release_receipt_blake3"] = serde_json::json!(sorry_digest);
     let sorry_bundle = build_signed_symbol_receipt_bundle(&signer, 11, &env, &so_bytes, vec![e_a.clone(), e_sorry, e_c.clone()]);
     assert_eq!(
-        verify_package_so_with_receipts(&so_bytes, &env_json, &pubkey, None, Some(&sorry_bundle.to_string()), false)
+        verify_package_so_with_receipts(&so_bytes, &env_json, &pubkey, None, Some(&sorry_bundle.to_string()), ReplayRequirement::AllowOfflineStructural)
             .expect_err("sorryAx")
             .code,
         "E_RELEASE_RECEIPT_FORBIDDEN_AXIOM"
@@ -2074,7 +2081,7 @@ fn multisymbol_so_symbol_receipts_positive_and_fail_closed_controls() {
     // 6e. Wrong LMS signer on receipt bundle -> E_LMS_ROOT_MISMATCH
     let wrong_sig_bundle = build_signed_symbol_receipt_bundle(&wrong_signer, 12, &env, &so_bytes, vec![e_a.clone(), e_b.clone(), e_c.clone()]);
     assert_eq!(
-        verify_package_so_with_receipts(&so_bytes, &env_json, &pubkey, None, Some(&wrong_sig_bundle.to_string()), false)
+        verify_package_so_with_receipts(&so_bytes, &env_json, &pubkey, None, Some(&wrong_sig_bundle.to_string()), ReplayRequirement::AllowOfflineStructural)
             .expect_err("wrong LMS signer on bundle")
             .code,
         "E_LMS_ROOT_MISMATCH"
@@ -2094,7 +2101,7 @@ fn multisymbol_so_symbol_receipts_positive_and_fail_closed_controls() {
             &pubkey,
             None,
             Some(&ifunc_bundle.to_string()),
-            false,
+            ReplayRequirement::AllowOfflineStructural,
         )
         .expect_err("IFUNC with symbol receipts")
         .code,
@@ -2115,7 +2122,7 @@ fn multisymbol_so_symbol_receipts_positive_and_fail_closed_controls() {
             &pubkey,
             None,
             Some(&gap_bundle.to_string()),
-            false,
+            ReplayRequirement::AllowOfflineStructural,
         )
         .expect_err("unverified RX gap with symbol receipts")
         .code,
@@ -2127,7 +2134,7 @@ fn multisymbol_so_symbol_receipts_positive_and_fail_closed_controls() {
     e_bad_abi["abi_id"] = serde_json::json!(encode_hex(blake3::hash(b"wrong-per-symbol-abi").as_bytes()));
     let bad_abi_bundle = build_signed_symbol_receipt_bundle(&signer, 17, &env, &so_bytes, vec![e_a.clone(), e_bad_abi, e_c.clone()]);
     assert_eq!(
-        verify_package_so_with_receipts(&so_bytes, &env_json, &pubkey, None, Some(&bad_abi_bundle.to_string()), false)
+        verify_package_so_with_receipts(&so_bytes, &env_json, &pubkey, None, Some(&bad_abi_bundle.to_string()), ReplayRequirement::AllowOfflineStructural)
             .expect_err("entry.abi_id != env.abi_id must fail closed")
             .code,
         "E_WITNESS_SYMBOL_RECEIPT_MISMATCH"
@@ -2137,7 +2144,7 @@ fn multisymbol_so_symbol_receipts_positive_and_fail_closed_controls() {
     let mut stripped_bundle = bundle.clone();
     stripped_bundle["symbols"][0]["lms_receipt_signature_hex"] = serde_json::Value::Null;
     assert_eq!(
-        verify_package_so_with_receipts(&so_bytes, &env_json, &pubkey, None, Some(&stripped_bundle.to_string()), false)
+        verify_package_so_with_receipts(&so_bytes, &env_json, &pubkey, None, Some(&stripped_bundle.to_string()), ReplayRequirement::AllowOfflineStructural)
             .expect_err("stripping lms_receipt_signature_hex must break bundle_blake3")
             .code,
         "E_WITNESS_SYMBOL_RECEIPT_TAMPERED"

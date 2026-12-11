@@ -166,6 +166,30 @@ impl VerifiedBaseExportCheckpoint {
     /// Authenticate the candidate export's base prefix in streaming BLAKE3, parse ONLY the delta
     /// slice onto a zero-copy fork of the base DAG, and run the complete consumer AST/C1/H1 audit
     /// using an explicitly injected monotonic microsecond clock (FCIS: zero ambient clock reads).
+    fn verify_after_prefix<R: Read>(
+        &self, candidate_sealed: &SealedExportFile, delta_reader: R, prefix_auth_us: u64,
+        binding: &OptionBTargetBinding, expected_prop: &OptionBExprAst,
+        pinned_base: &OptionBPinnedBaseClosure, authority: OptionBStatementAuthority, now_us: &dyn Fn() -> u64,
+    ) -> Result<DeltaExportAudit, ReleaseDenial> {
+        let (t_delta, mut dag, mut hashing_reader) = (now_us(), OptionBExportDag::fork_from_frozen(&self.frozen_dag), HashingReader::new(delta_reader));
+        let (_, _) = dag.parse_ndjson_lines_into(&mut hashing_reader, self.frozen_dag.line_count)?;
+        let (delta_blake3, delta_byte_len) = hashing_reader.finish();
+        let expected_delta_len = candidate_sealed.byte_len().saturating_sub(self.prefix_byte_len);
+        if delta_byte_len != expected_delta_len {
+            return Err(ReleaseDenial::new(E_OPTB_DELTA_PREFIX_MISMATCH, format!("candidate delta byte count {delta_byte_len} != expected {expected_delta_len}")));
+        }
+        let verified = audit_parsed_dag_with_authority(&dag, candidate_sealed, binding, expected_prop, pinned_base, authority, Some(&self.preverified))?;
+        let (delta_audit_us, delta_decl_count, delta_top_level_decl_count) = (
+            now_us().saturating_sub(t_delta), verified.dag_decl_count().saturating_sub(self.base_decl_count),
+            verified.dag_top_level_decl_count().saturating_sub(self.base_top_level_decl_count),
+        );
+        Ok(DeltaExportAudit {
+            verified, base_decl_count: self.base_decl_count, delta_decl_count,
+            base_top_level_decl_count: self.base_top_level_decl_count, delta_top_level_decl_count,
+            prefix_byte_len: self.prefix_byte_len, delta_byte_len, prefix_blake3: self.prefix_blake3,
+            delta_blake3, prefix_auth_us, delta_audit_us,
+        })
+    }
     pub fn verify_candidate_export_file_with_clock(
         &self, candidate_sealed: &SealedExportFile, binding: &OptionBTargetBinding,
         expected_prop: &OptionBExprAst, pinned_base: &OptionBPinnedBaseClosure,
@@ -179,33 +203,12 @@ impl VerifiedBaseExportCheckpoint {
         if total_len < self.prefix_byte_len {
             return Err(ReleaseDenial::new(E_OPTB_DELTA_PREFIX_MISMATCH, format!("candidate export ({total_len} B) is shorter than checkpoint base prefix ({} B)", self.prefix_byte_len)));
         }
-        let t_prefix = now_us();
-        let mut file = candidate_sealed.open_verified()?;
+        let (t_prefix, mut file) = (now_us(), candidate_sealed.open_verified()?);
         let actual_prefix = stream_hash_exact_prefix(&mut file, self.prefix_byte_len)?;
         if actual_prefix != self.prefix_blake3 {
             return Err(ReleaseDenial::new(E_OPTB_DELTA_PREFIX_MISMATCH, format!("candidate export base prefix BLAKE3 `{}` disagrees with checkpoint `{}`", encode_hex32(&actual_prefix), encode_hex32(&self.prefix_blake3))));
         }
-        let prefix_auth_us = now_us().saturating_sub(t_prefix);
-
-        let t_delta = now_us();
-        let mut dag = OptionBExportDag::fork_from_frozen(&self.frozen_dag);
-        let mut hashing_reader = HashingReader::new(file);
-        let (_, _) = dag.parse_ndjson_lines_into(&mut hashing_reader, self.frozen_dag.line_count)?;
-        let (delta_blake3, delta_byte_len) = hashing_reader.finish();
-        let expected_delta_len = total_len.saturating_sub(self.prefix_byte_len);
-        if delta_byte_len != expected_delta_len {
-            return Err(ReleaseDenial::new(E_OPTB_DELTA_PREFIX_MISMATCH, format!("candidate delta byte count {delta_byte_len} != expected {expected_delta_len}")));
-        }
-        let verified = audit_parsed_dag_with_authority(&dag, candidate_sealed, binding, expected_prop, pinned_base, authority, Some(&self.preverified))?;
-        let delta_audit_us = now_us().saturating_sub(t_delta);
-        let delta_decl_count = verified.dag_decl_count().saturating_sub(self.base_decl_count);
-        let delta_top_level_decl_count = verified.dag_top_level_decl_count().saturating_sub(self.base_top_level_decl_count);
-        Ok(DeltaExportAudit {
-            verified, base_decl_count: self.base_decl_count, delta_decl_count,
-            base_top_level_decl_count: self.base_top_level_decl_count, delta_top_level_decl_count,
-            prefix_byte_len: self.prefix_byte_len, delta_byte_len, prefix_blake3: self.prefix_blake3,
-            delta_blake3, prefix_auth_us, delta_audit_us,
-        })
+        self.verify_after_prefix(candidate_sealed, file, now_us().saturating_sub(t_prefix), binding, expected_prop, pinned_base, authority, now_us)
     }
 
     pub fn verify_candidate_export_file_with_authority(
@@ -300,24 +303,21 @@ impl BaseExportCheckpointCache {
             self.misses = self.misses.saturating_add(1);
             return Err(ReleaseDenial::new(E_OPTB_DELTA_CLOSURE_MISMATCH, format!("no cached checkpoint registered for base closure `{}`", encode_hex32(&closure_b3))));
         }
-        let total_len = candidate_sealed.byte_len();
-        let mut matched_key: Option<CheckpointCacheKey> = None;
-        for prefix_len in prefix_lens {
+        let (total_len, t_prefix, mut matched) = (candidate_sealed.byte_len(), now_us(), None);
+        for prefix_len in prefix_lens.into_iter().rev() {
             if total_len < prefix_len { continue; }
             let mut file = candidate_sealed.open_verified()?;
             let key = CheckpointCacheKey::new(closure_b3, stream_hash_exact_prefix(&mut file, prefix_len)?);
-            if self.entries.contains_key(&key) { matched_key = Some(key); break; }
+            if self.entries.get(&key).is_some_and(|(_, c)| c.prefix_byte_len() == prefix_len && c.prefix_blake3() == key.prefix_blake3() && c.base_closure_blake3() == closure_b3) { matched = Some((key, file)); break; }
         }
-        let Some(hit_key) = matched_key else {
+        let prefix_auth_us = now_us().saturating_sub(t_prefix);
+        let Some((hit_key, file)) = matched else {
             self.misses = self.misses.saturating_add(1);
             return Err(ReleaseDenial::new(E_OPTB_DELTA_PREFIX_MISMATCH, format!("candidate export prefix matched zero cached checkpoints for closure `{}`", encode_hex32(&closure_b3))));
         };
-        let Some((_, ckpt)) = self.entries.get(&hit_key) else {
-            self.misses = self.misses.saturating_add(1);
-            return Err(ReleaseDenial::new(E_OPTB_DELTA_PREFIX_MISMATCH, "matched checkpoint absent from cache"));
-        };
+        let Some((_, ckpt)) = self.entries.get(&hit_key) else { self.misses = self.misses.saturating_add(1); return Err(ReleaseDenial::new(E_OPTB_DELTA_PREFIX_MISMATCH, "matched checkpoint absent from cache")); };
         self.hits = self.hits.saturating_add(1);
-        ckpt.verify_candidate_export_file_with_clock(candidate_sealed, binding, expected_prop, pinned_base, authority, now_us)
+        ckpt.verify_after_prefix(candidate_sealed, file, prefix_auth_us, binding, expected_prop, pinned_base, authority, now_us)
     }
     pub fn verify_candidate_export_file(&mut self, candidate_sealed: &SealedExportFile, binding: &OptionBTargetBinding, expected_prop: &OptionBExprAst, pinned_base: &OptionBPinnedBaseClosure) -> Result<DeltaExportAudit, ReleaseDenial> {
         self.verify_candidate_export_file_with_clock(candidate_sealed, binding, expected_prop, pinned_base, OptionBStatementAuthority::LegacyCallerSupplied, &|| 0)
@@ -600,5 +600,50 @@ mod tests {
         assert!(cache.get(&key_c).is_some());
         assert_eq!(cache.stats().entries, 2);
         assert_eq!(cache.stats().evictions, 1);
+    }
+
+    #[test]
+    fn f2_2_cache_prefers_longest_matching_prefix_without_double_hash() {
+        let (short_base, delta_bytes, binding, expected_prop) = synthetic_base_and_delta();
+        let mut long_base = short_base.clone();
+        long_base.extend_from_slice(concat!(
+            "{\"in\":15,\"str\":{\"pre\":0,\"str\":\"ExtraBaseHelper\"}}\n",
+            "{\"def\":{\"name\":15,\"type\":0,\"value\":0,\"levelParams\":[],\"safety\":\"safe\"}}\n",
+        ).as_bytes());
+
+        let short_sealed = SealedExportFile::from_reader(Cursor::new(&short_base), short_base.len()).expect("seal short");
+        let long_sealed = SealedExportFile::from_reader(Cursor::new(&long_base), long_base.len()).expect("seal long");
+        let mut allowed = BTreeMap::new();
+        for name in ["List", "UInt8", "UInt8.ofNat", "True"] {
+            allowed.insert(name.to_string(), compute_pinned_base_decl_digest(&short_base, name).expect("digest"));
+        }
+        let pinned = OptionBPinnedBaseClosure::for_test_custom(BTreeMap::new(), allowed, vec!["ProtectedBase".to_string()]);
+        let (short_dag, short_lines) = OptionBExportDag::parse_sealed_with_lines(&short_sealed).expect("parse short");
+        let (long_dag, long_lines) = OptionBExportDag::parse_sealed_with_lines(&long_sealed).expect("parse long");
+        let short_ckpt = VerifiedBaseExportCheckpoint::seal_from_parsed(&short_sealed, short_dag, short_lines, &pinned).expect("seal short ckpt");
+        let long_ckpt = VerifiedBaseExportCheckpoint::seal_from_parsed(&long_sealed, long_dag, long_lines, &pinned).expect("seal long ckpt");
+
+        let mut cache = BaseExportCheckpointCache::new(4).expect("cache cap 4");
+        cache.insert(BaseClosureProfile::NobleBaseDefs, short_ckpt);
+        cache.insert(BaseClosureProfile::NobleBaseDefs, long_ckpt);
+
+        let mut cand_long = long_base.clone();
+        cand_long.extend_from_slice(&delta_bytes);
+        let cand_long_sealed = SealedExportFile::from_reader(Cursor::new(&cand_long), cand_long.len()).expect("seal cand long");
+        let full_long = verify_option_b_export_file(&cand_long_sealed, &binding, &expected_prop, &pinned).expect("full long");
+        let audit_long = cache.verify_candidate_export_file(&cand_long_sealed, &binding, &expected_prop, &pinned).expect("cache hit long");
+        assert_eq!(audit_long.verified(), &full_long);
+        assert_eq!(audit_long.prefix_byte_len(), long_base.len() as u64, "cache MUST prefer longest matching prefix");
+        assert_eq!(audit_long.base_decl_count(), 9);
+        assert_eq!(audit_long.delta_decl_count(), 7);
+
+        let mut cand_short = short_base.clone();
+        cand_short.extend_from_slice(&delta_bytes);
+        let cand_short_sealed = SealedExportFile::from_reader(Cursor::new(&cand_short), cand_short.len()).expect("seal cand short");
+        let full_short = verify_option_b_export_file(&cand_short_sealed, &binding, &expected_prop, &pinned).expect("full short");
+        let audit_short = cache.verify_candidate_export_file(&cand_short_sealed, &binding, &expected_prop, &pinned).expect("cache hit short");
+        assert_eq!(audit_short.verified(), &full_short);
+        assert_eq!(audit_short.prefix_byte_len(), short_base.len() as u64);
+        assert_eq!(audit_short.base_decl_count(), 8);
     }
 }

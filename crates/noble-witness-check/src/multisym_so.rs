@@ -597,21 +597,33 @@ pub fn verify_package_so_with_live_replay(
     Ok(build_package_verdict(schema_str, &inputs, audited, leaf_q, pubkey_b3, summary))
 }
 
+/// Explicit policy selecting whether [`verify_package_so_with_receipts`] requires live replay
+/// or permits offline structural receipt validation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplayRequirement {
+    RequireLiveReplayed,
+    AllowOfflineStructural,
+}
+
 /// Backward-compatible entrypoint: offline `--symbol-receipts` verification, failing closed
-/// with `E_WITNESS_LIVE_REPLAY_REQUIRED` when `require_replayed` is set without export config.
+/// with `E_WITNESS_LIVE_REPLAY_REQUIRED` when [`ReplayRequirement::RequireLiveReplayed`] is
+/// selected without export config.
 pub fn verify_package_so_with_receipts(
     so_bytes: &[u8],
     manifest_json: &str,
     pubkey: &LmsPublicKey,
     symbol_override: Option<&str>,
     symbol_receipts_json: Option<&str>,
-    require_replayed: bool,
+    replay_requirement: ReplayRequirement,
 ) -> Result<VerifiedPackageSoWitness, WitnessCheckError> {
-    if require_replayed {
-        return Err(werr(
-            "E_WITNESS_LIVE_REPLAY_REQUIRED",
-            "verify-package-so --require-replayed requires per-symbol Option B exports via verify_package_so_with_live_replay or --symbol-exports-dir",
-        ));
+    match replay_requirement {
+        ReplayRequirement::RequireLiveReplayed => {
+            return Err(werr(
+                "E_WITNESS_LIVE_REPLAY_REQUIRED",
+                "verify-package-so --require-replayed requires per-symbol Option B exports via verify_package_so_with_live_replay or --symbol-exports-dir",
+            ));
+        }
+        ReplayRequirement::AllowOfflineStructural => {}
     }
     verify_package_so_with_live_replay(
         so_bytes,
