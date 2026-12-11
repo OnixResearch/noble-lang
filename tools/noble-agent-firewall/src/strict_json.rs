@@ -11,15 +11,32 @@ use std::fmt;
 
 use crate::error::{
     FirewallError, E_DUPLICATE_JSON_KEY, E_JSON_DEPTH_EXCEEDED, E_JSON_SYNTAX, E_NON_OBJECT_ROOT,
-    E_PAYLOAD_TOO_LARGE,
+    E_PAYLOAD_TOO_LARGE, E_PROMPT_INJECTION,
 };
 
 /// Maximum JSON container elements permitted in a single array/object to bound allocation.
 pub const MAX_JSON_CONTAINER_ITEMS: usize = 4096;
 
+fn has_disallowed_key_chars(key: &str) -> bool {
+    key.chars().any(|c| {
+        c == '\0'
+            || (c as u32) < 0x20
+            || c == '\x7f'
+            || matches!(
+                c,
+                '\u{200B}'..='\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2060}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{FEFF}'
+            )
+    })
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum StrictFailure {
     DuplicateKey(String),
+    ControlCharKey(String),
     DepthExceeded(usize),
     ContainerTooLarge(usize),
 }
@@ -119,6 +136,12 @@ impl<'de> serde::de::Visitor<'de> for BoundedStrictSeed<'_> {
                 *self.failure = Some(StrictFailure::ContainerTooLarge(MAX_JSON_CONTAINER_ITEMS));
                 return Err(serde::de::Error::custom("JSON object exceeds max key cap"));
             }
+            if has_disallowed_key_chars(&key) {
+                *self.failure = Some(StrictFailure::ControlCharKey(key.clone()));
+                return Err(serde::de::Error::custom(
+                    "JSON object key contains forbidden control/invisible character",
+                ));
+            }
             if obj.contains_key(&key) {
                 *self.failure = Some(StrictFailure::DuplicateKey(key.clone()));
                 return Err(serde::de::Error::custom(format!(
@@ -167,6 +190,10 @@ pub fn parse_strict_json_object_bounded(
             StrictFailure::DuplicateKey(k) => Err(FirewallError::new(
                 E_DUPLICATE_JSON_KEY,
                 format!("RFC 8259 strict JSON rejected duplicate object key `{k}`"),
+            )),
+            StrictFailure::ControlCharKey(_) => Err(FirewallError::new(
+                E_PROMPT_INJECTION,
+                "strict JSON rejected forbidden NUL/control/invisible character in object key",
             )),
             StrictFailure::DepthExceeded(d) => Err(FirewallError::new(
                 E_JSON_DEPTH_EXCEEDED,

@@ -310,38 +310,26 @@ impl FirewallEngine {
                     &err,
                 );
             }
-            if let Some(args) = params_obj.get("arguments") {
-                if let Err(err) = scan_ingress_arguments(
-                    args,
-                    self.bundle.policy().blocked_ingress_patterns(),
-                    max_depth,
-                ) {
-                    return self.record_ingress_deny(
-                        req_id,
-                        &method,
-                        &tool_name,
-                        &payload_blake3,
-                        -32003,
-                        &err,
-                    );
-                }
-            }
             tool_name_opt = Some(tool_name);
-        } else if let Some(params_val) = obj.get("params") {
-            if let Err(err) = scan_ingress_arguments(
-                params_val,
-                self.bundle.policy().blocked_ingress_patterns(),
-                max_depth,
-            ) {
-                return self.record_ingress_deny(
-                    req_id,
-                    &method,
-                    "",
-                    &payload_blake3,
-                    -32003,
-                    &err,
-                );
-            }
+        }
+
+        // Scan the ENTIRE parsed JSON-RPC object (not only `params.arguments`) so sibling fields
+        // such as `params._meta`, extra top-level fields, or object keys cannot smuggle null bytes
+        // or blocked ingress patterns past the allowlist.
+        if let Err(err) = scan_ingress_arguments(
+            &parsed,
+            self.bundle.policy().blocked_ingress_patterns(),
+            max_depth,
+        ) {
+            let tool_label = tool_name_opt.as_deref().unwrap_or("");
+            return self.record_ingress_deny(
+                req_id,
+                &method,
+                tool_label,
+                &payload_blake3,
+                -32003,
+                &err,
+            );
         }
 
         let tool_label = tool_name_opt.as_deref().unwrap_or("");

@@ -5,10 +5,24 @@
 //! domain-separated BLAKE3 over EVERY field (zero `..` struct wildcards!).
 
 use std::io::Write as _;
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt as _;
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::{FirewallError, E_AUDIT_CAPACITY, E_AUDIT_CHAIN_TAMPERED, E_IO};
+use crate::error::{
+    FirewallError, E_AUDIT_CAPACITY, E_AUDIT_CHAIN_TAMPERED, E_IO, E_NOT_REGULAR_FILE,
+    E_SYMLINK_REJECTED,
+};
+use crate::strict_json::parse_strict_json_object_bounded;
+
+#[cfg(target_os = "linux")]
+const O_NOFOLLOW_FLAG: i32 = 0o400_000;
+
+#[cfg(target_os = "linux")]
+const ELOOP_ERRNO: i32 = 40;
+
+const MAX_AUDIT_LINE_BYTES: usize = 64 * 1024;
 
 pub const AUDIT_CHAIN_SCHEMA: &str = "noble-agent-firewall-audit/v1";
 const AUDIT_HASH_DOMAIN: &[u8] = b"noble-agent-firewall-audit-entry/v1\0";
@@ -343,16 +357,51 @@ impl AuditLogChain {
             let line = serde_json::to_string(&entry).map_err(|e| {
                 FirewallError::new(E_IO, format!("failed serializing audit entry: {e}"))
             })?;
-            let mut file = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-                .map_err(|e| {
-                    FirewallError::new(
-                        E_IO,
-                        format!("failed opening audit sink `{}`: {e}", path.display()),
-                    )
-                })?;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.create(true).append(true);
+            #[cfg(unix)]
+            {
+                opts.mode(0o600);
+            }
+            #[cfg(target_os = "linux")]
+            {
+                opts.custom_flags(O_NOFOLLOW_FLAG);
+            }
+            let mut file = opts.open(path).map_err(|e| {
+                #[cfg(target_os = "linux")]
+                if e.raw_os_error() == Some(ELOOP_ERRNO) {
+                    return FirewallError::new(
+                        E_SYMLINK_REJECTED,
+                        format!("refusing symlink audit sink `{}`", path.display()),
+                    );
+                }
+                FirewallError::new(
+                    E_IO,
+                    format!("failed opening audit sink `{}`: {e}", path.display()),
+                )
+            })?;
+            let meta = file.metadata().map_err(|e| {
+                FirewallError::new(
+                    E_IO,
+                    format!("fstat failed for audit sink `{}`: {e}", path.display()),
+                )
+            })?;
+            if !meta.file_type().is_file() {
+                return Err(FirewallError::new(
+                    E_NOT_REGULAR_FILE,
+                    format!("audit sink `{}` is not a regular file", path.display()),
+                ));
+            }
+            if seq == 0 && meta.len() > 0 {
+                return Err(FirewallError::new(
+                    E_AUDIT_CHAIN_TAMPERED,
+                    format!(
+                        "refusing to fork new genesis (seq=0) onto non-empty audit sink `{}` ({} B)",
+                        path.display(),
+                        meta.len()
+                    ),
+                ));
+            }
             writeln!(file, "{line}").map_err(|e| {
                 FirewallError::new(
                     E_IO,
@@ -392,7 +441,20 @@ pub fn parse_and_verify_audit_ndjson(
                 format!("audit NDJSON exceeds max {MAX_IN_MEMORY_AUDIT_ENTRIES} entries"),
             ));
         }
-        let entry: AuditChainEntry = serde_json::from_str(trimmed).map_err(|e| {
+        let strict_val =
+            parse_strict_json_object_bounded(trimmed.as_bytes(), MAX_AUDIT_LINE_BYTES, 8)
+                .map_err(|e| {
+                    FirewallError::new(
+                        E_AUDIT_CHAIN_TAMPERED,
+                        format!(
+                            "audit line {} failed strict JSON parse ({}): {}",
+                            line_no.saturating_add(1),
+                            e.code(),
+                            e.message()
+                        ),
+                    )
+                })?;
+        let entry: AuditChainEntry = serde_json::from_value(strict_val).map_err(|e| {
             FirewallError::new(
                 E_AUDIT_CHAIN_TAMPERED,
                 format!("audit line {} invalid JSON: {e}", line_no.saturating_add(1)),

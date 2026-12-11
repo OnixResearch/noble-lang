@@ -1652,8 +1652,20 @@ fn verify_fat_slices(
             });
         }
 
-        // Cross-verify raw artifact in payload equals slice_exec_bytes bit-for-bit!
-        let (reextracted_exec, _, _) = validate_slice_artifact(*isa_profile, slice_pay_bytes)?;
+        // Cross-verify raw artifact in payload equals slice_exec_bytes bit-for-bit and matches header ELF kind!
+        let expected_elf_kind = if (header.flags & FLAG_ELF_EXEC) != 0 {
+            ElfKind::Exec
+        } else {
+            ElfKind::Dyn
+        };
+        let (reextracted_exec, maybe_kind, _) = validate_slice_artifact(*isa_profile, slice_pay_bytes)?;
+        if let Some(actual_kind) = maybe_kind {
+            if actual_kind != expected_elf_kind {
+                return Err(NpkgError::InconsistentFlags(
+                    "fat slice ELF e_type disagrees with header FLAG_ELF_EXEC/FLAG_ELF_DYN",
+                ));
+            }
+        }
         if reextracted_exec.as_slice() != slice_exec_bytes {
             return Err(NpkgError::SliceHashMismatch {
                 isa: *isa_profile,
@@ -1683,7 +1695,11 @@ fn verify_fat_slices(
             .checked_add(*size_bytes)
             .ok_or(NpkgError::SectionOutOfBounds { name: "fat_exec_slice" })?;
         let mut slice_syms: Vec<NpkgSymbolEntry> = Vec::with_capacity(slice_meta_syms.len());
+        let mut seen_slice_meta_names: BTreeSet<&str> = BTreeSet::new();
         for ms in slice_meta_syms {
+            if !seen_slice_meta_names.insert(ms.name.as_str()) {
+                return Err(NpkgError::DuplicateSymbol(format!("{}@{isa_profile}", ms.name)));
+            }
             if ms.isa_required != isa_profile.as_str() {
                 return Err(NpkgError::SliceArchMismatch {
                     isa: *isa_profile,
@@ -1759,6 +1775,9 @@ fn verify_fat_slices(
             matched_sym_count
         )));
     }
+    if verified_slices.first().is_none_or(|s| s.abi_id != header.abi_id) {
+        return Err(NpkgError::MetadataIdMismatch("abi_id"));
+    }
 
     // Verify pairwise non-overlap and zero-only inter-slice padding inside exec_text and payload.
     verify_non_overlapping_zero_gaps(exec_text, &mut exec_regions)?;
@@ -1823,6 +1842,70 @@ fn checked_slice<'a>(
     bytes
         .get(start..end)
         .ok_or(NpkgError::SectionOutOfBounds { name })
+}
+
+struct StrictJsonSeed<'a> {
+    dup_key: &'a mut Option<String>,
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for StrictJsonSeed<'_> {
+    type Value = serde_json::Value;
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for StrictJsonSeed<'_> {
+    type Value = serde_json::Value;
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("strict JSON value without duplicate object keys")
+    }
+    fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> { Ok(serde_json::Value::Bool(v)) }
+    fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> { Ok(serde_json::Value::Number(v.into())) }
+    fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> { Ok(serde_json::Value::Number(v.into())) }
+    fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+        serde_json::Number::from_f64(v).map(serde_json::Value::Number).ok_or_else(|| E::custom("non-finite float"))
+    }
+    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> { Ok(serde_json::Value::String(v.to_owned())) }
+    fn visit_string<E>(self, v: String) -> Result<Self::Value, E> { Ok(serde_json::Value::String(v)) }
+    fn visit_none<E>(self) -> Result<Self::Value, E> { Ok(serde_json::Value::Null) }
+    fn visit_unit<E>(self) -> Result<Self::Value, E> { Ok(serde_json::Value::Null) }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut items = Vec::new();
+        while let Some(el) = seq.next_element_seed(StrictJsonSeed { dup_key: self.dup_key })? {
+            items.push(el);
+        }
+        Ok(serde_json::Value::Array(items))
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut obj = serde_json::Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if obj.contains_key(&key) {
+                *self.dup_key = Some(key.clone());
+                return Err(serde::de::Error::custom(format!("duplicate JSON key `{key}`")));
+            }
+            let val = map.next_value_seed(StrictJsonSeed { dup_key: self.dup_key })?;
+            obj.insert(key, val);
+        }
+        Ok(serde_json::Value::Object(obj))
+    }
+}
+
+fn parse_strict_metadata_json(metadata_slice: &[u8]) -> Result<NpkgMetadata, NpkgError> {
+    let raw = std::str::from_utf8(metadata_slice)
+        .map_err(|e| NpkgError::InvalidMetadataJson(format!("metadata not valid UTF-8: {e}")))?;
+    let mut dup_key = None;
+    let mut de = serde_json::Deserializer::from_str(raw);
+    let parsed = serde::de::DeserializeSeed::deserialize(StrictJsonSeed { dup_key: &mut dup_key }, &mut de);
+    if let Some(k) = dup_key {
+        return Err(NpkgError::InvalidMetadataJson(format!("duplicate JSON object key `{k}`")));
+    }
+    let val = parsed.map_err(|e| NpkgError::InvalidMetadataJson(e.to_string()))?;
+    de.end().map_err(|e| NpkgError::InvalidMetadataJson(format!("trailing JSON tokens: {e}")))?;
+    if !val.is_object() {
+        return Err(NpkgError::InvalidMetadataJson("metadata root must be a JSON object".into()));
+    }
+    serde_json::from_value(val).map_err(|e| NpkgError::InvalidMetadataJson(e.to_string()))
 }
 
 /// Strict fail-closed parser & BLAKE3 integrity verifier for `.npkg` containers.
@@ -2011,8 +2094,7 @@ pub fn parse_and_verify_npkg_integrity(bytes: &[u8]) -> Result<VerifiedNpkg, Npk
         is_fat_multi_isa,
     )?;
 
-    let metadata: NpkgMetadata = serde_json::from_slice(metadata_slice)
-        .map_err(|e| NpkgError::InvalidMetadataJson(e.to_string()))?;
+    let metadata = parse_strict_metadata_json(metadata_slice)?;
     if decode_hex_32("metadata.spec_id", &metadata.spec_id)? != header.spec_id {
         return Err(NpkgError::MetadataIdMismatch("spec_id"));
     }
@@ -2031,30 +2113,80 @@ pub fn parse_and_verify_npkg_integrity(bytes: &[u8]) -> Result<VerifiedNpkg, Npk
                 "single-ISA v1 .npkg must not declare metadata.isa_slices without FLAG_FAT_MULTI_ISA",
             ));
         }
-        match IsaProfile::parse_v1_compatible(&metadata.isa_required) {
-            Some(profile) => {
-                let stack_bound_bytes = metadata
-                    .max_stack_bound_bytes
-                    .unwrap_or_else(|| symbols.iter().map(|s| s.stack_bound).max().unwrap_or(0));
-                vec![VerifiedIsaSlice {
-                    isa_profile: profile,
-                    target_arch: profile.target_arch(),
-                    spec_id: header.spec_id,
-                    contract_id: header.contract_id,
-                    abi_id: header.abi_id,
-                    artifact_blake3: header.artifact_blake3,
-                    exec_blake3: header.exec_text_blake3,
-                    exec_offset: 0,
-                    size_bytes: header.exec_text_len,
-                    payload_offset: 0,
-                    payload_size_bytes: header.payload_len,
-                    stack_bound_bytes,
-                    verification_tier: metadata.verification_tier.clone(),
-                    symbols: symbols.clone(),
-                }]
-            }
-            None => Vec::new(),
+        let profile = IsaProfile::parse_v1_compatible(&metadata.isa_required)
+            .ok_or_else(|| NpkgError::UnknownIsaProfile(metadata.isa_required.clone()))?;
+        let extracted = extract_elf64_exec(payload_slice)?;
+        let expected_kind = if has_exec_flag { ElfKind::Exec } else { ElfKind::Dyn };
+        if extracted.kind != expected_kind {
+            return Err(NpkgError::InconsistentFlags(
+                "single-ISA ELF e_type disagrees with header FLAG_ELF_EXEC/FLAG_ELF_DYN",
+            ));
         }
+        if let Some(exp_mach) = profile.target_arch().expected_elf_machine() {
+            if extracted.e_machine != exp_mach {
+                return Err(NpkgError::SliceArchMismatch {
+                    isa: profile,
+                    detail: format!(
+                        "ELF e_machine {} != expected {exp_mach} for {}",
+                        extracted.e_machine,
+                        profile.target_arch()
+                    ),
+                });
+            }
+        }
+        if flag_has_exec && extracted.exec_text.as_slice() != exec_text_slice {
+            return Err(NpkgError::SectionHashMismatch("payload_vs_exec"));
+        }
+        if metadata.symbols.len() != symbols.len() {
+            return Err(NpkgError::BadSymbolEntry {
+                index: 0,
+                reason: "metadata.symbols count disagrees with binary symtab".into(),
+            });
+        }
+        let mut sym_by_name: BTreeMap<&str, &NpkgSymbolEntry> = BTreeMap::new();
+        for s in &symbols {
+            sym_by_name.insert(s.name.as_str(), s);
+        }
+        let mut seen_meta_names: BTreeSet<&str> = BTreeSet::new();
+        for (idx, ms) in metadata.symbols.iter().enumerate() {
+            if !seen_meta_names.insert(ms.name.as_str()) {
+                return Err(NpkgError::DuplicateSymbol(ms.name.clone()));
+            }
+            let Some(flat) = sym_by_name.get(ms.name.as_str()) else {
+                return Err(NpkgError::BadSymbolEntry {
+                    index: idx,
+                    reason: format!("metadata symbol `{}` missing from binary symtab", ms.name),
+                });
+            };
+            if flat.size != ms.size_bytes
+                || flat.stack_bound != ms.stack_bound_bytes
+                || ms.exec_offset.is_some_and(|off| off != flat.offset)
+            {
+                return Err(NpkgError::BadSymbolEntry {
+                    index: idx,
+                    reason: format!("metadata symbol `{}` disagrees with binary symtab", ms.name),
+                });
+            }
+        }
+        let stack_bound_bytes = metadata
+            .max_stack_bound_bytes
+            .unwrap_or_else(|| symbols.iter().map(|s| s.stack_bound).max().unwrap_or(0));
+        vec![VerifiedIsaSlice {
+            isa_profile: profile,
+            target_arch: profile.target_arch(),
+            spec_id: header.spec_id,
+            contract_id: header.contract_id,
+            abi_id: header.abi_id,
+            artifact_blake3: header.artifact_blake3,
+            exec_blake3: header.exec_text_blake3,
+            exec_offset: 0,
+            size_bytes: header.exec_text_len,
+            payload_offset: 0,
+            payload_size_bytes: header.payload_len,
+            stack_bound_bytes,
+            verification_tier: metadata.verification_tier.clone(),
+            symbols: symbols.clone(),
+        }]
     };
 
     Ok(VerifiedNpkg {

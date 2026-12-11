@@ -45,11 +45,33 @@ struct TempFileGuard {
 
 impl TempFileGuard {
     fn create(prefix: &str, bytes: &[u8]) -> Result<Self, String> {
-        let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        use std::io::Write as _;
+        #[cfg(unix)]
+        use std::os::unix::fs::OpenOptionsExt as _;
+
         let pid = std::process::id();
-        let path = std::env::temp_dir().join(format!("noble-pack-{prefix}-{pid}-{seq}.tmp"));
-        fs::write(&path, bytes).map_err(|e| format!("failed to write temp file: {e}"))?;
-        Ok(Self { path })
+        for _ in 0..32u32 {
+            let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!("noble-pack-{prefix}-{pid}-{seq}.tmp"));
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                opts.mode(0o600);
+            }
+            match opts.open(&path) {
+                Ok(mut f) => {
+                    f.write_all(bytes)
+                        .map_err(|e| format!("failed to write temp file: {e}"))?;
+                    f.flush()
+                        .map_err(|e| format!("failed to flush temp file: {e}"))?;
+                    return Ok(Self { path });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("failed to create exclusive temp file: {e}")),
+            }
+        }
+        Err("failed to allocate exclusive temp file after retries".to_string())
     }
 
     fn path(&self) -> &Path {

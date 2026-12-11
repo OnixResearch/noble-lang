@@ -75,17 +75,34 @@ const ELF_ET_EXEC: u16 = 2;
 const ELF_ET_DYN: u16 = 3;
 const ELF_PT_LOAD: u32 = 1;
 const ELF_PT_DYNAMIC: u32 = 2;
+const ELF_PT_INTERP: u32 = 3;
 const ELF_PF_X: u32 = 0x1;
 const ELF_PF_W: u32 = 0x2;
 const ELF_DT_NULL: i64 = 0;
 const ELF_DT_NEEDED: i64 = 1;
+const ELF_DT_PLTRELSZ: i64 = 2;
+const ELF_DT_PLTGOT: i64 = 3;
 const ELF_DT_RELA: i64 = 7;
 const ELF_DT_INIT: i64 = 12;
 const ELF_DT_FINI: i64 = 13;
 const ELF_DT_REL: i64 = 17;
+const ELF_DT_PLTREL: i64 = 20;
 const ELF_DT_TEXTREL: i64 = 22;
+const ELF_DT_JMPREL: i64 = 23;
+const ELF_DT_BIND_NOW: i64 = 24;
 const ELF_DT_INIT_ARRAY: i64 = 25;
 const ELF_DT_FINI_ARRAY: i64 = 26;
+const ELF_DT_FLAGS: i64 = 30;
+const ELF_DT_PREINIT_ARRAY: i64 = 32;
+const ELF_DT_PREINIT_ARRAYSZ: i64 = 33;
+const ELF_DT_RELRSZ: i64 = 35;
+const ELF_DT_RELR: i64 = 36;
+const ELF_DT_RELRENT: i64 = 37;
+const ELF_DT_DEPAUDIT: i64 = 0x6fff_fefb;
+const ELF_DT_AUDIT: i64 = 0x6fff_fefc;
+const ELF_DT_FLAGS_1: i64 = 0x6fff_fffb;
+const ELF_DT_AUXILIARY: i64 = 0x7fff_fffd;
+const ELF_DT_FILTER: i64 = 0x7fff_ffff;
 const MAX_ELF_PHDRS: usize = 128;
 const MAX_EXEC_GAP_PADDING_BYTES: usize = 63;
 const MAX_DYNSYM_TEXT_BYTES: usize = 262_144;
@@ -1241,10 +1258,12 @@ fn is_valid_alignment_padding(arch: TargetArch, gap: &[u8]) -> bool {
     }
 }
 
-/// Audits a native ELF64 artifact against its expected `TargetArch`, `exec_slice`, and
-/// declared symbol spans, strictly enforcing W^X and `unverified_text_bytes == 0`.
+/// Audits a native ELF64 artifact against its expected `TargetArch`, expected `e_type`,
+/// `exec_slice`, and declared symbol spans, strictly enforcing W^X, `PT_INTERP` refusal,
+/// `PT_DYNAMIC` mapped-byte equality (Invariant 9), and `unverified_text_bytes == 0`.
 fn audit_native_elf64_slice_zero_unverified(
     arch: TargetArch,
+    expected_e_type: u16,
     elf_bytes: &[u8],
     exec_slice: &[u8],
     slice_exec_base: u64,
@@ -1267,6 +1286,12 @@ fn audit_native_elf64_slice_zero_unverified(
         return Err(EmbedError::new(
             "E_EMBED_ELF_TYPE",
             format!("unsupported ELF e_type={e_type}"),
+        ));
+    }
+    if e_type != expected_e_type {
+        return Err(EmbedError::new(
+            "E_EMBED_ELF_TYPE",
+            format!("ELF e_type={e_type} disagrees with .npkg header flag expected e_type={expected_e_type}"),
         ));
     }
     let expected_machine = arch.expected_elf_machine().ok_or_else(|| {
@@ -1293,7 +1318,8 @@ fn audit_native_elf64_slice_zero_unverified(
 
     let mut exec_seg: Option<(u64, usize, usize)> = None;
     let mut exec_count: usize = 0;
-    let mut has_dynamic = false;
+    let mut load_segs: Vec<(u64, usize, usize)> = Vec::with_capacity(e_phnum);
+    let mut dynamic_seg: Option<(u64, u64, u64, u64)> = None;
 
     for i in 0..e_phnum {
         let ph = e_phoff
@@ -1306,13 +1332,37 @@ fn audit_native_elf64_slice_zero_unverified(
         let p_filesz = read_u64_le(elf_bytes, ph.saturating_add(32))?;
         let p_memsz = read_u64_le(elf_bytes, ph.saturating_add(40))?;
 
-        if p_type == ELF_PT_LOAD {
+        if p_type == ELF_PT_INTERP {
+            return Err(EmbedError::new(
+                "E_EMBED_ELF_INTERP_FORBIDDEN",
+                "ELF64 PT_INTERP is forbidden in verified .npkg slices",
+            ));
+        } else if p_type == ELF_PT_LOAD {
             if (p_flags & ELF_PF_W) != 0 && (p_flags & ELF_PF_X) != 0 {
                 return Err(EmbedError::new(
                     "E_EMBED_WX_VIOLATION",
                     "ELF64 PT_LOAD violates W^X (PF_W | PF_X set)",
                 ));
             }
+            if p_memsz < p_filesz {
+                return Err(EmbedError::new(
+                    "E_EMBED_ELF_PHDR",
+                    "ELF64 PT_LOAD has p_memsz < p_filesz",
+                ));
+            }
+            let off = usize::try_from(p_offset).map_err(|_| {
+                EmbedError::new("E_EMBED_NPKG_UNVERIFIED_EXEC_BYTES", "p_offset overflow")
+            })?;
+            let sz = usize::try_from(p_filesz).map_err(|_| {
+                EmbedError::new("E_EMBED_NPKG_UNVERIFIED_EXEC_BYTES", "p_filesz overflow")
+            })?;
+            let _ = off
+                .checked_add(sz)
+                .filter(|&e| e <= elf_bytes.len())
+                .ok_or_else(|| {
+                    EmbedError::new("E_EMBED_ELF_PHDR", "PT_LOAD file range out of bounds")
+                })?;
+            load_segs.push((p_vaddr, off, sz));
             if (p_flags & ELF_PF_X) != 0 {
                 exec_count = exec_count.saturating_add(1);
                 if p_memsz != p_filesz {
@@ -1321,48 +1371,130 @@ fn audit_native_elf64_slice_zero_unverified(
                         "PF_X PT_LOAD has non-file-backed bytes (p_memsz != p_filesz)",
                     ));
                 }
-                let off = usize::try_from(p_offset).map_err(|_| {
-                    EmbedError::new("E_EMBED_NPKG_UNVERIFIED_EXEC_BYTES", "p_offset overflow")
-                })?;
-                let sz = usize::try_from(p_filesz).map_err(|_| {
-                    EmbedError::new("E_EMBED_NPKG_UNVERIFIED_EXEC_BYTES", "p_filesz overflow")
-                })?;
                 exec_seg = Some((p_vaddr, off, sz));
             }
         } else if p_type == ELF_PT_DYNAMIC {
-            has_dynamic = true;
-            let dyn_off = usize::try_from(p_offset)
-                .map_err(|_| EmbedError::new("E_EMBED_ELF_DYNAMIC", "PT_DYNAMIC off overflow"))?;
-            let dyn_sz = usize::try_from(p_filesz)
-                .map_err(|_| EmbedError::new("E_EMBED_ELF_DYNAMIC", "PT_DYNAMIC sz overflow"))?;
-            let dyn_end = dyn_off
-                .checked_add(dyn_sz)
-                .filter(|&e| e <= elf_bytes.len())
-                .ok_or_else(|| EmbedError::new("E_EMBED_ELF_DYNAMIC", "PT_DYNAMIC OOB"))?;
-            let mut pos = dyn_off;
-            while pos.saturating_add(16) <= dyn_end {
-                let d_tag = read_i64_le(elf_bytes, pos)?;
-                pos = pos.saturating_add(16);
-                if d_tag == ELF_DT_NULL {
-                    break;
-                }
-                match d_tag {
-                    ELF_DT_NEEDED
-                    | ELF_DT_INIT
-                    | ELF_DT_INIT_ARRAY
-                    | ELF_DT_FINI
-                    | ELF_DT_FINI_ARRAY
-                    | ELF_DT_TEXTREL
-                    | ELF_DT_RELA
-                    | ELF_DT_REL => {
-                        return Err(EmbedError::new(
-                            "E_EMBED_DYNAMIC_FORBIDDEN_TAG",
-                            "forbidden PT_DYNAMIC tag in .npkg ELF payload",
-                        ));
-                    }
-                    _ => {}
-                }
+            if e_type == ELF_ET_EXEC {
+                return Err(EmbedError::new(
+                    "E_EMBED_ELF_DYNAMIC",
+                    "PT_DYNAMIC is forbidden inside static ET_EXEC .npkg slices",
+                ));
             }
+            if dynamic_seg.is_some() {
+                return Err(EmbedError::new(
+                    "E_EMBED_ELF_DYNAMIC",
+                    "multiple PT_DYNAMIC segments are forbidden",
+                ));
+            }
+            dynamic_seg = Some((p_vaddr, p_offset, p_filesz, p_memsz));
+        }
+    }
+
+    let has_dynamic = dynamic_seg.is_some();
+    if let Some((dyn_vaddr, dyn_p_offset, dyn_p_filesz, dyn_p_memsz)) = dynamic_seg {
+        if dyn_p_memsz != dyn_p_filesz || dyn_p_filesz == 0 {
+            return Err(EmbedError::new(
+                "E_EMBED_ELF_DYNAMIC",
+                "PT_DYNAMIC must be non-empty with p_memsz == p_filesz",
+            ));
+        }
+        let dyn_off = usize::try_from(dyn_p_offset)
+            .map_err(|_| EmbedError::new("E_EMBED_ELF_DYNAMIC", "PT_DYNAMIC off overflow"))?;
+        let dyn_sz = usize::try_from(dyn_p_filesz)
+            .map_err(|_| EmbedError::new("E_EMBED_ELF_DYNAMIC", "PT_DYNAMIC sz overflow"))?;
+        let dyn_end = dyn_off
+            .checked_add(dyn_sz)
+            .filter(|&e| e <= elf_bytes.len())
+            .ok_or_else(|| EmbedError::new("E_EMBED_ELF_DYNAMIC", "PT_DYNAMIC OOB"))?;
+        let dyn_file_slice = &elf_bytes[dyn_off..dyn_end];
+
+        // Invariant 9: enforce exact mapped-byte equality between PT_DYNAMIC file bytes and its
+        // containing PT_LOAD slice at p_vaddr across ALL architectures (x86_64 AND aarch64)!
+        let dyn_va_end = dyn_vaddr
+            .checked_add(dyn_p_filesz)
+            .ok_or_else(|| EmbedError::new("E_EMBED_ELF_DYNAMIC", "PT_DYNAMIC vaddr overflow"))?;
+        let mut mapped_ok = false;
+        for &(seg_va, seg_off, seg_sz) in &load_segs {
+            let seg_va_end = seg_va.checked_add(seg_sz as u64).ok_or_else(|| {
+                EmbedError::new("E_EMBED_ELF_PHDR", "PT_LOAD vaddr end overflow")
+            })?;
+            if dyn_vaddr >= seg_va && dyn_va_end <= seg_va_end {
+                let rel = usize::try_from(dyn_vaddr.saturating_sub(seg_va)).map_err(|_| {
+                    EmbedError::new("E_EMBED_ELF_DYNAMIC", "PT_DYNAMIC relative offset overflow")
+                })?;
+                let map_start = seg_off.checked_add(rel).ok_or_else(|| {
+                    EmbedError::new("E_EMBED_ELF_DYNAMIC", "PT_DYNAMIC mapped offset overflow")
+                })?;
+                let map_end = map_start
+                    .checked_add(dyn_sz)
+                    .filter(|&e| e <= elf_bytes.len())
+                    .ok_or_else(|| {
+                        EmbedError::new("E_EMBED_ELF_DYNAMIC", "PT_DYNAMIC mapped slice OOB")
+                    })?;
+                if &elf_bytes[map_start..map_end] != dyn_file_slice {
+                    return Err(EmbedError::new(
+                        "E_EMBED_ELF_DYNAMIC",
+                        "PT_DYNAMIC file bytes disagree with PT_LOAD mapped slice at p_vaddr",
+                    ));
+                }
+                mapped_ok = true;
+                break;
+            }
+        }
+        if !mapped_ok {
+            return Err(EmbedError::new(
+                "E_EMBED_ELF_DYNAMIC",
+                "PT_DYNAMIC vaddr range is not covered by any PT_LOAD segment",
+            ));
+        }
+
+        let mut pos = dyn_off;
+        let mut saw_dt_null = false;
+        while pos.saturating_add(16) <= dyn_end {
+            let d_tag = read_i64_le(elf_bytes, pos)?;
+            pos = pos.saturating_add(16);
+            if d_tag == ELF_DT_NULL {
+                saw_dt_null = true;
+                break;
+            }
+            match d_tag {
+                ELF_DT_NEEDED
+                | ELF_DT_INIT
+                | ELF_DT_INIT_ARRAY
+                | ELF_DT_FINI
+                | ELF_DT_FINI_ARRAY
+                | ELF_DT_PREINIT_ARRAY
+                | ELF_DT_PREINIT_ARRAYSZ
+                | ELF_DT_TEXTREL
+                | ELF_DT_RELA
+                | ELF_DT_REL
+                | ELF_DT_RELR
+                | ELF_DT_RELRSZ
+                | ELF_DT_RELRENT
+                | ELF_DT_PLTGOT
+                | ELF_DT_JMPREL
+                | ELF_DT_PLTRELSZ
+                | ELF_DT_PLTREL
+                | ELF_DT_BIND_NOW
+                | ELF_DT_FLAGS
+                | ELF_DT_FLAGS_1
+                | ELF_DT_AUDIT
+                | ELF_DT_DEPAUDIT
+                | ELF_DT_FILTER
+                | ELF_DT_AUXILIARY => {
+                    return Err(EmbedError::new(
+                        "E_EMBED_DYNAMIC_FORBIDDEN_TAG",
+                        format!("forbidden PT_DYNAMIC tag 0x{d_tag:x} in .npkg ELF payload"),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        if !saw_dt_null {
+            return Err(EmbedError::new(
+                "E_EMBED_ELF_DYNAMIC",
+                "PT_DYNAMIC missing DT_NULL terminator",
+            ));
         }
     }
 
@@ -1680,6 +1812,12 @@ fn verify_fat_slices_embed(
             ));
         }
 
+        if *payload_size_bytes == 0 {
+            return Err(EmbedError::new(
+                "E_EMBED_NPKG_SECTION_OOB",
+                format!("fat slice `{isa_profile}` payload_size_bytes must be > 0"),
+            ));
+        }
         let slice_pay_bytes =
             checked_slice(payload, *payload_offset, *payload_size_bytes, "fat_payload_slice")?;
         if *blake3::hash(slice_pay_bytes).as_bytes() != expected_art_arr {
@@ -1693,6 +1831,7 @@ fn verify_fat_slices_embed(
             .checked_add(*size_bytes)
             .ok_or_else(|| EmbedError::new("E_EMBED_NPKG_SECTION_OOB", "slice exec end overflow"))?;
         let mut slice_flat_syms: Vec<FlatSym> = Vec::with_capacity(slice_meta_syms.len());
+        let mut seen_slice_sym_names: BTreeSet<&str> = BTreeSet::new();
         for ms in slice_meta_syms {
             let WireMetadataSymbol {
                 name,
@@ -1707,6 +1846,12 @@ fn verify_fat_slices_embed(
                 lean_def,
             } = ms;
             let _ = (vaddr, artifact_blake3, nssa_source, lean_proof, lean_def);
+            if !seen_slice_sym_names.insert(name.as_str()) {
+                return Err(EmbedError::new(
+                    "E_EMBED_NPKG_DUPLICATE_SYMBOL",
+                    format!("duplicate metadata symbol `{name}@{isa_profile}` in fat slice"),
+                ));
+            }
             if isa_required != isa_profile.as_str() {
                 return Err(EmbedError::new(
                     "E_EMBED_NPKG_SLICE_ARCH_MISMATCH",
@@ -1740,10 +1885,16 @@ fn verify_fat_slices_embed(
         }
 
         // Enforce architecture-specific artifact parity & zero unverified executable bytes.
+        let expected_e_type = if (header.flags & NPKG_FLAG_ELF_EXEC) != 0 {
+            ELF_ET_EXEC
+        } else {
+            ELF_ET_DYN
+        };
         match *target_arch {
             TargetArch::X86_64 | TargetArch::Aarch64 => {
                 audit_native_elf64_slice_zero_unverified(
                     *target_arch,
+                    expected_e_type,
                     slice_pay_bytes,
                     slice_exec_bytes,
                     *exec_offset,
@@ -1805,6 +1956,16 @@ fn verify_fat_slices_embed(
                 "flat symtab has {} symbols, but fat isa_slices cover only {matched_syms}",
                 symbols.len()
             ),
+        ));
+    }
+
+    // Bind header.abi_id to the primary fat slice's abi_id so header/metadata cannot carry an
+    // unverified arbitrary abi_id detached from all slices.
+    let header_abi_hex = encode_hex(&header.abi_id);
+    if out_slices.first().is_none_or(|s| s.abi_id != header_abi_hex) {
+        return Err(EmbedError::new(
+            "E_EMBED_NPKG_ABI_MISMATCH",
+            "fat .npkg header.abi_id disagrees with primary slice abi_id",
         ));
     }
 
@@ -2329,7 +2490,14 @@ pub fn load_verified_npkg(
             }
             flat_by_name.insert(s.name.as_str(), s);
         }
+        let mut seen_meta_syms: BTreeSet<&str> = BTreeSet::new();
         for ms in &metadata.symbols {
+            if !seen_meta_syms.insert(ms.name.as_str()) {
+                return Err(EmbedError::new(
+                    "E_EMBED_NPKG_DUPLICATE_SYMBOL",
+                    format!("duplicate metadata symbol `{}` in v1 .npkg", ms.name),
+                ));
+            }
             let Some(flat) = flat_by_name.get(ms.name.as_str()) else {
                 return Err(EmbedError::new(
                     "E_EMBED_NPKG_SYMBOL_FORGED",
@@ -2346,8 +2514,10 @@ pub fn load_verified_npkg(
                 ));
             }
         }
+        let expected_e_type = if has_elf_exec { ELF_ET_EXEC } else { ELF_ET_DYN };
         audit_native_elf64_slice_zero_unverified(
             profile.target_arch(),
+            expected_e_type,
             payload_slice,
             exec_text_slice,
             0,
@@ -2410,7 +2580,14 @@ pub fn load_verified_npkg(
                     ),
                 ));
             }
+            let mut seen_pinned_syms: BTreeSet<&str> = BTreeSet::new();
             for sym in &selected_slice.symbols {
+                if !seen_pinned_syms.insert(sym.name.as_str()) {
+                    return Err(EmbedError::new(
+                        "E_EMBED_NPKG_DUPLICATE_SYMBOL",
+                        format!("duplicate exported symbol `{}` during KeylessPinnedSpec check", sym.name),
+                    ));
+                }
                 let Some(expected_hash) = expected_symbols.get(&sym.name) else {
                     return Err(EmbedError::new(
                         "E_EMBED_NPKG_UNPINNED_SYMBOL",
@@ -2430,6 +2607,12 @@ pub fn load_verified_npkg(
                     ));
                 }
             }
+            if seen_pinned_syms.len() != expected_symbols.len() {
+                return Err(EmbedError::new(
+                    "E_EMBED_NPKG_SYMBOL_SET_MISMATCH",
+                    "selected slice did not cover all distinct symbols pinned in KeylessPinnedSpec",
+                ));
+            }
             ("keyless_pinned_spec", None, None)
         }
         EmbedAuthPolicy::PinnedLmsPublicKey(pinned_pubkey) => {
@@ -2447,6 +2630,15 @@ pub fn load_verified_npkg(
     let npkg_blake3 = blake3::hash(npkg_bytes).to_hex().to_string();
     let selected_abi_id = selected_slice.abi_id.clone();
 
+    // Under KeylessPinnedSpec, ONLY the selected host slice's symbol bytes were authenticated;
+    // never expose unpinned non-selected slices via `available_slices()` / `select_host_slice()`.
+    let (final_slices, final_selected_idx) = match auth {
+        EmbedAuthPolicy::KeylessPinnedSpec { .. } => {
+            (vec![available_slices[selected_slice_index].clone()], 0usize)
+        }
+        EmbedAuthPolicy::PinnedLmsPublicKey(_) => (available_slices, selected_slice_index),
+    };
+
     Ok(VerifiedNpkgBinding {
         is_fat_multi_isa: is_fat,
         auth_mode,
@@ -2461,8 +2653,8 @@ pub fn load_verified_npkg(
         exec_text_off,
         exec_text_len,
         unverified_text_bytes: 0,
-        selected_slice_index,
-        available_slices,
+        selected_slice_index: final_selected_idx,
+        available_slices: final_slices,
         lms_authenticated_pubkey_hex,
         lms_leaf_index_q,
     })

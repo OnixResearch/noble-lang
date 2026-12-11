@@ -48,6 +48,7 @@ pub enum ElfError {
     ExpectedSingleExecLoadSegment(usize),
     ExecSegmentOutOfBounds,
     ExecSegmentEmpty,
+    ExecSegmentMemszMismatch,
 }
 
 impl fmt::Display for ElfError {
@@ -76,6 +77,9 @@ impl fmt::Display for ElfError {
             }
             Self::ExecSegmentEmpty => {
                 write!(f, "E_ELF_EXEC_EMPTY: PF_X PT_LOAD segment has zero file bytes")
+            }
+            Self::ExecSegmentMemszMismatch => {
+                write!(f, "E_ELF_EXEC_MEMSZ_MISMATCH: PF_X PT_LOAD has p_memsz != p_filesz")
             }
         }
     }
@@ -160,6 +164,10 @@ pub fn extract_elf64_exec(bytes: &[u8]) -> Result<ExtractedElfExec, ElfError> {
             let p_offset = read_u64_le(bytes, base + 8).ok_or(ElfError::BadProgramHeaderTable)?;
             let p_vaddr = read_u64_le(bytes, base + 16).ok_or(ElfError::BadProgramHeaderTable)?;
             let p_filesz = read_u64_le(bytes, base + 32).ok_or(ElfError::BadProgramHeaderTable)?;
+            let p_memsz = read_u64_le(bytes, base + 40).ok_or(ElfError::BadProgramHeaderTable)?;
+            if p_memsz != p_filesz {
+                return Err(ElfError::ExecSegmentMemszMismatch);
+            }
             let off_usize =
                 usize::try_from(p_offset).map_err(|_| ElfError::ExecSegmentOutOfBounds)?;
             let sz_usize =
