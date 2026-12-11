@@ -3,11 +3,17 @@
 //! Cache key = `BLAKE3("noble-optb-base-olean-stage/v1\0" || lean_sha256 || "\0"
 //! || libleanshared_sha256 || "\0" || base_closure_blake3)`. Fails closed on any symlink,
 //! extra/missing file, toolchain/closure mismatch, manifest tamper, or 1-bit `.olean` flip.
+//!
+//! Speedup A (Wave 18): parallel single-read BLAKE3 verification (v2 manifest, backward-compatible
+//! with v1 SHA-256 manifests) + zero-copy `0o400` hardlinking into a private `0o500` ephemeral
+//! staging directory on the same filesystem (with safe `0o400` private-copy fallback across
+//! filesystems or for non-`0o400` cache files).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Read as _;
 #[cfg(unix)]
-use std::os::unix::fs::DirBuilderExt as _;
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -27,10 +33,13 @@ use super::runner::{run_pinned_cmd_bounded, MAX_RELEASE_DIAG_OUTPUT_BYTES};
 pub const BASE_OLEAN_STAGE_KEY_DOMAIN: &str = "noble-optb-base-olean-stage/v1";
 pub const BASE_OLEAN_MANIFEST_DIGEST_DOMAIN: &str = "noble-optb-base-olean-manifest/v1";
 pub const BASE_OLEAN_MANIFEST_SCHEMA: &str = "noble-optb-base-olean-stage-manifest/v1";
+pub const BASE_OLEAN_MANIFEST_SCHEMA_V2: &str = "noble-optb-base-olean-stage-manifest/v2";
 pub const BASE_OLEAN_MANIFEST_FILE: &str = "base-oleans-manifest.json";
 pub const ENV_NOBLE_PCC_BASE_OLEANS_DIR: &str = "NOBLE_PCC_BASE_OLEANS_DIR";
 pub const PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD_RFC8439: &str =
     "41deae6da9cb0a74c56112d08eaa16942fe6a903ac6d2270ad9d904fc3bcdef6";
+pub const PINNED_RELEASE_SOURCE_CLOSURE_NOBLE_BASE_DEFS: &str =
+    "778434c4bb56558fb3bdb7d8e6be140f3143f198fbf289477b71f9cfe184b952";
 
 const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
 const MAX_SINGLE_OLEAN_BYTES: u64 = 256 * 1024 * 1024;
@@ -48,21 +57,32 @@ const ALL_BASE_WAVES: [&[&str]; 8] = [
     &["X86_64MemEqSem", "X86_64RespIndexSem"],
     &["X86_64CallLinkSem"], &["X86_64StoreWorldSem"], &["NobleRfc8439Sem"],
 ];
+const NOBLE_BASE_DEFS_MODULES: [&str; 1] = ["NobleBaseDefs"];
+const NOBLE_BASE_DEFS_WAVES: [&[&str]; 1] = [&["NobleBaseDefs"]];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BaseOleanClosure { StoreWorld, StoreWorldRfc8439 }
+pub enum BaseOleanClosure { StoreWorld, StoreWorldRfc8439, NobleBaseDefs }
 
 impl BaseOleanClosure {
     pub const fn modules(self) -> &'static [&'static str] {
-        match self { Self::StoreWorld => ALL_BASE_MODULES.split_at(10).0, Self::StoreWorldRfc8439 => &ALL_BASE_MODULES }
+        match self {
+            Self::StoreWorld => ALL_BASE_MODULES.split_at(10).0,
+            Self::StoreWorldRfc8439 => &ALL_BASE_MODULES,
+            Self::NobleBaseDefs => &NOBLE_BASE_DEFS_MODULES,
+        }
     }
     pub const fn compile_waves(self) -> &'static [&'static [&'static str]] {
-        match self { Self::StoreWorld => ALL_BASE_WAVES.split_at(7).0, Self::StoreWorldRfc8439 => &ALL_BASE_WAVES }
+        match self {
+            Self::StoreWorld => ALL_BASE_WAVES.split_at(7).0,
+            Self::StoreWorldRfc8439 => &ALL_BASE_WAVES,
+            Self::NobleBaseDefs => &NOBLE_BASE_DEFS_WAVES,
+        }
     }
     pub const fn pinned_source_closure_blake3(self) -> &'static str {
         match self {
             Self::StoreWorld => PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD,
             Self::StoreWorldRfc8439 => PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD_RFC8439,
+            Self::NobleBaseDefs => PINNED_RELEASE_SOURCE_CLOSURE_NOBLE_BASE_DEFS,
         }
     }
 }
@@ -79,6 +99,12 @@ pub enum BaseOleanCachePolicy {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BaseOleanStageSource { CacheHit, ColdBuilt }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BaseOleanStageMode { ZeroCopyHardlinked, PrivateCopyFallback }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ManifestUpgradePolicy { ReadOnly, UpgradeV1InPlace }
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawBaseOleanManifest {
@@ -88,6 +114,8 @@ struct RawBaseOleanManifest {
     libleanshared_sha256: String,
     base_closure_blake3: String,
     olean_sha256: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    olean_blake3: Option<BTreeMap<String, String>>,
     manifest_blake3: String,
 }
 
@@ -98,6 +126,7 @@ pub struct VerifiedBaseOleanStage {
     closure: BaseOleanClosure,
     cache_key: String,
     source: BaseOleanStageSource,
+    stage_mode: BaseOleanStageMode,
     olean_sha256: BTreeMap<String, String>,
 }
 
@@ -108,15 +137,143 @@ fn write_sealed_file(path: &Path, bytes: &[u8]) -> Result<(), ReleaseDenial> {
     set_mode_optb(path, 0o400)
 }
 
+fn blake3_hex(bytes: &[u8]) -> String { blake3::hash(bytes).to_hex().to_string() }
+
+fn stream_blake3_bounded(path: &Path, max_bytes: u64) -> Result<String, ReleaseDenial> {
+    let mut f = fs::File::open(path).map_err(|e| deny("E_OPTB_BASE_STAGE_IO", format!("open `{}`: {e}", path.display())))?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = f.read(&mut buf).map_err(|e| deny("E_OPTB_BASE_STAGE_IO", format!("read `{}`: {e}", path.display())))?;
+        if n == 0 { break; }
+        total = total.saturating_add(n as u64);
+        if total > max_bytes { return Err(deny("E_OPTB_BASE_STAGE_IO", format!("oversized file `{}`", path.display()))); }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
+#[cfg(unix)]
+fn is_readonly_0400_regular(meta: &fs::Metadata) -> bool {
+    !meta.file_type().is_symlink() && meta.file_type().is_file() && (meta.mode() & 0o777) == 0o400
+}
+
+#[cfg(not(unix))]
+fn is_readonly_0400_regular(_meta: &fs::Metadata) -> bool { false }
+
+fn verify_and_stage_one_file(
+    src_path: &Path,
+    dst_path: &Path,
+    expected_sha256: &str,
+    expected_blake3: Option<&str>,
+) -> Result<(BaseOleanStageMode, String), ReleaseDenial> {
+    let src_meta = fs::symlink_metadata(src_path)
+        .map_err(|e| deny("E_OPTB_BASE_STAGE_IO", format!("lstat `{}`: {e}", src_path.display())))?;
+    if src_meta.file_type().is_symlink() {
+        return Err(deny("E_OPTB_BASE_STAGE_SYMLINK_FORBIDDEN", format!("symlink forbidden at `{}`", src_path.display())));
+    }
+    if !src_meta.file_type().is_file() || src_meta.len() > MAX_SINGLE_OLEAN_BYTES {
+        return Err(deny("E_OPTB_BASE_STAGE_IO", format!("invalid or oversized file `{}`", src_path.display())));
+    }
+    // Zero-copy fast path: hardlink immutable `0o400` file into private staging dir first, then
+    // verify the staged inode in a single streaming read (zero full-file RAM copy, zero disk copy).
+    if is_readonly_0400_regular(&src_meta) && fs::hard_link(src_path, dst_path).is_ok() {
+        let dst_meta = fs::symlink_metadata(dst_path)
+            .map_err(|e| deny("E_OPTB_BASE_STAGE_IO", format!("lstat staged `{}`: {e}", dst_path.display())))?;
+        if !is_readonly_0400_regular(&dst_meta) || dst_meta.len() > MAX_SINGLE_OLEAN_BYTES {
+            return Err(deny("E_OPTB_BASE_STAGE_IO", format!("staged `{}` failed post-link audit", dst_path.display())));
+        }
+        if let Some(exp_b3) = expected_blake3 {
+            let actual_b3 = stream_blake3_bounded(dst_path, MAX_SINGLE_OLEAN_BYTES)?;
+            if actual_b3 != exp_b3 {
+                return Err(deny("E_OPTB_BASE_STAGE_OLEAN_TAMPERED", format!("cached `{}` BLAKE3 `{actual_b3}` != `{exp_b3}`", dst_path.display())));
+            }
+            return Ok((BaseOleanStageMode::ZeroCopyHardlinked, actual_b3));
+        }
+        let bytes = read_regular_bounded(dst_path, MAX_SINGLE_OLEAN_BYTES, "E_OPTB_BASE_STAGE_IO")?;
+        let actual_sha = sha256_hex(&bytes);
+        if actual_sha != expected_sha256 {
+            return Err(deny("E_OPTB_BASE_STAGE_OLEAN_TAMPERED", format!("cached `{}` SHA-256 `{actual_sha}` != `{expected_sha256}`", dst_path.display())));
+        }
+        return Ok((BaseOleanStageMode::ZeroCopyHardlinked, blake3_hex(&bytes)));
+    }
+    // Safe fallback (cross-FS EXDEV or non-0o400 source): single-read verify then write sealed 0o400 copy.
+    let bytes = read_regular_bounded(src_path, MAX_SINGLE_OLEAN_BYTES, "E_OPTB_BASE_STAGE_IO")?;
+    let actual_b3 = blake3_hex(&bytes);
+    if let Some(exp_b3) = expected_blake3 {
+        if actual_b3 != exp_b3 {
+            return Err(deny("E_OPTB_BASE_STAGE_OLEAN_TAMPERED", format!("cached `{}` BLAKE3 `{actual_b3}` != `{exp_b3}`", src_path.display())));
+        }
+    } else {
+        let actual_sha = sha256_hex(&bytes);
+        if actual_sha != expected_sha256 {
+            return Err(deny("E_OPTB_BASE_STAGE_OLEAN_TAMPERED", format!("cached `{}` SHA-256 `{actual_sha}` != `{expected_sha256}`", src_path.display())));
+        }
+    }
+    write_sealed_file(dst_path, &bytes)?;
+    Ok((BaseOleanStageMode::PrivateCopyFallback, actual_b3))
+}
+
+fn create_stage_dir_near(cache_dir: &Path) -> Result<EphemeralPrivateDir, ReleaseDenial> {
+    if let Some(parent) = cache_dir.parent() {
+        if let Ok(same_fs) = EphemeralPrivateDir::create_in(parent, "base-stage") {
+            return Ok(same_fs);
+        }
+    }
+    EphemeralPrivateDir::create("base-stage")
+}
+
+fn try_upgrade_v1_manifest_in_place(
+    cache_dir: &Path,
+    cache_key: &str,
+    toolchain: &PinnedToolchain,
+    closure: BaseOleanClosure,
+    olean_sha256: &BTreeMap<String, String>,
+    olean_blake3: &BTreeMap<String, String>,
+) {
+    let manifest = RawBaseOleanManifest {
+        schema: BASE_OLEAN_MANIFEST_SCHEMA_V2.to_string(),
+        cache_key: cache_key.to_string(),
+        lean_binary_sha256: toolchain.lean_binary_sha256().to_string(),
+        libleanshared_sha256: toolchain.libleanshared_sha256().to_string(),
+        base_closure_blake3: closure.pinned_source_closure_blake3().to_string(),
+        manifest_blake3: compute_manifest_blake3_v2(
+            BASE_OLEAN_MANIFEST_SCHEMA_V2, cache_key, toolchain.lean_binary_sha256(),
+            toolchain.libleanshared_sha256(), closure.pinned_source_closure_blake3(),
+            olean_sha256, olean_blake3,
+        ),
+        olean_sha256: olean_sha256.clone(),
+        olean_blake3: Some(olean_blake3.clone()),
+    };
+    let Ok(json) = serde_json::to_vec_pretty(&manifest) else { return; };
+    if set_mode_optb(cache_dir, 0o700).is_err() { return; }
+    let tmp = cache_dir.join(format!(".manifest-v2-{}-{}.tmp", std::process::id(), PUBLISH_SEQ.fetch_add(1, Ordering::Relaxed)));
+    if write_sealed_file(&tmp, &json).is_ok() {
+        if fs::rename(&tmp, cache_dir.join(BASE_OLEAN_MANIFEST_FILE)).is_err() && fs::remove_file(&tmp).is_err() {}
+    } else if fs::remove_file(&tmp).is_err() {}
+    if set_mode_optb(cache_dir, 0o500).is_err() {}
+}
+
 impl VerifiedBaseOleanStage {
     pub fn path(&self) -> &Path { self.staged_dir.path() }
     pub const fn closure(&self) -> BaseOleanClosure { self.closure }
     pub fn cache_key(&self) -> &str { &self.cache_key }
     pub const fn source(&self) -> BaseOleanStageSource { self.source }
+    pub const fn stage_mode(&self) -> BaseOleanStageMode { self.stage_mode }
     pub fn olean_sha256(&self) -> &BTreeMap<String, String> { &self.olean_sha256 }
 
     /// Strict fail-closed loader for a single content-addressed cache directory.
     pub fn load_verified_from_dir(cache_dir: &Path, toolchain: &PinnedToolchain, closure: BaseOleanClosure) -> Result<Self, ReleaseDenial> {
+        Self::load_verified_from_dir_inner(cache_dir, toolchain, closure, ManifestUpgradePolicy::ReadOnly)
+    }
+
+    fn load_verified_from_dir_inner(
+        cache_dir: &Path,
+        toolchain: &PinnedToolchain,
+        closure: BaseOleanClosure,
+        upgrade: ManifestUpgradePolicy,
+    ) -> Result<Self, ReleaseDenial> {
         let dir_meta = fs::symlink_metadata(cache_dir).map_err(|e| deny("E_OPTB_BASE_STAGE_MISSING", format!("cache dir `{}` unavailable: {e}", cache_dir.display())))?;
         if dir_meta.file_type().is_symlink() { return Err(deny("E_OPTB_BASE_STAGE_SYMLINK_FORBIDDEN", format!("cache dir `{}` is a symlink", cache_dir.display()))); }
         if !dir_meta.is_dir() { return Err(deny("E_OPTB_BASE_STAGE_MISSING", format!("cache path `{}` is not a dir", cache_dir.display()))); }
@@ -142,27 +299,62 @@ impl VerifiedBaseOleanStage {
         let manifest_bytes = read_regular_bounded(&cache_dir.join(BASE_OLEAN_MANIFEST_FILE), MAX_MANIFEST_BYTES, "E_OPTB_BASE_STAGE_MANIFEST_INVALID")?;
         let RawBaseOleanManifest {
             schema, cache_key, lean_binary_sha256, libleanshared_sha256,
-            base_closure_blake3, olean_sha256, manifest_blake3,
+            base_closure_blake3, olean_sha256, olean_blake3, manifest_blake3,
         } = serde_json::from_slice::<RawBaseOleanManifest>(&manifest_bytes)
             .map_err(|e| deny("E_OPTB_BASE_STAGE_MANIFEST_INVALID", format!("invalid manifest JSON: {e}")))?;
-        if schema != BASE_OLEAN_MANIFEST_SCHEMA || olean_sha256.len() != closure.modules().len() { return Err(deny("E_OPTB_BASE_STAGE_MANIFEST_INVALID", "invalid manifest schema or module count")); }
+        let is_v2 = match (schema.as_str(), &olean_blake3) {
+            (BASE_OLEAN_MANIFEST_SCHEMA_V2, Some(b3)) if b3.len() == closure.modules().len() => true,
+            (BASE_OLEAN_MANIFEST_SCHEMA, None) => false,
+            _ => return Err(deny("E_OPTB_BASE_STAGE_MANIFEST_INVALID", "invalid manifest schema or digest map")),
+        };
+        if olean_sha256.len() != closure.modules().len() { return Err(deny("E_OPTB_BASE_STAGE_MANIFEST_INVALID", "invalid manifest module count")); }
         if lean_binary_sha256 != toolchain.lean_binary_sha256() || libleanshared_sha256 != toolchain.libleanshared_sha256() { return Err(deny("E_OPTB_BASE_STAGE_TOOLCHAIN_MISMATCH", "manifest toolchain SHA-256 mismatch")); }
         if base_closure_blake3 != closure.pinned_source_closure_blake3() { return Err(deny("E_OPTB_BASE_STAGE_CLOSURE_MISMATCH", "manifest source closure BLAKE3 mismatch")); }
         if cache_key != expected_key { return Err(deny("E_OPTB_BASE_STAGE_KEY_MISMATCH", format!("manifest cache_key `{cache_key}` != `{expected_key}`"))); }
-        let recomputed = compute_manifest_blake3(&schema, &cache_key, &lean_binary_sha256, &libleanshared_sha256, &base_closure_blake3, &olean_sha256);
+        let recomputed = if let Some(ref b3_map) = olean_blake3 {
+            compute_manifest_blake3_v2(&schema, &cache_key, &lean_binary_sha256, &libleanshared_sha256, &base_closure_blake3, &olean_sha256, b3_map)
+        } else {
+            compute_manifest_blake3(&schema, &cache_key, &lean_binary_sha256, &libleanshared_sha256, &base_closure_blake3, &olean_sha256)
+        };
         if manifest_blake3 != recomputed { return Err(deny("E_OPTB_BASE_STAGE_MANIFEST_MISMATCH", format!("manifest_blake3 `{manifest_blake3}` != `{recomputed}`"))); }
-        let mut verified_vec = Vec::with_capacity(closure.modules().len());
-        for &module in closure.modules() {
-            let fname = format!("{module}.olean");
-            let Some(expected_sha) = olean_sha256.get(&fname) else { return Err(deny("E_OPTB_BASE_STAGE_MANIFEST_INVALID", format!("manifest missing digest for `{fname}`"))); };
-            let bytes = read_regular_bounded(&cache_dir.join(&fname), MAX_SINGLE_OLEAN_BYTES, "E_OPTB_BASE_STAGE_IO")?;
-            let actual_sha = sha256_hex(&bytes);
-            if actual_sha != *expected_sha { return Err(deny("E_OPTB_BASE_STAGE_OLEAN_TAMPERED", format!("cached `{fname}` SHA-256 `{actual_sha}` != `{expected_sha}`"))); }
-            verified_vec.push((fname, bytes));
+
+        let staged_dir = create_stage_dir_near(cache_dir)?;
+        let staged_root = staged_dir.path();
+        let results: Vec<Result<(String, BaseOleanStageMode, String), ReleaseDenial>> = thread::scope(|scope| {
+            let handles: Vec<_> = closure.modules().iter().map(|&module| {
+                let fname = format!("{module}.olean");
+                let sha_ref = &olean_sha256;
+                let b3_ref = &olean_blake3;
+                scope.spawn(move || -> Result<(String, BaseOleanStageMode, String), ReleaseDenial> {
+                    let Some(expected_sha) = sha_ref.get(&fname) else {
+                        return Err(deny("E_OPTB_BASE_STAGE_MANIFEST_INVALID", format!("manifest missing SHA-256 for `{fname}`")));
+                    };
+                    let expected_b3 = match b3_ref {
+                        Some(map) => Some(map.get(&fname).ok_or_else(|| deny("E_OPTB_BASE_STAGE_MANIFEST_INVALID", format!("manifest missing BLAKE3 for `{fname}`")))?.as_str()),
+                        None => None,
+                    };
+                    let (mode, computed_b3) = verify_and_stage_one_file(
+                        &cache_dir.join(&fname), &staged_root.join(&fname), expected_sha, expected_b3,
+                    )?;
+                    Ok((fname, mode, computed_b3))
+                })
+            }).collect();
+            handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(deny("E_OPTB_BASE_STAGE_IO", "base stage verify thread panicked")))).collect()
+        });
+        let mut all_hardlinked = true;
+        let mut computed_b3_vec = Vec::with_capacity(closure.modules().len());
+        for res in results {
+            let (fname, mode, b3) = res?;
+            if mode != BaseOleanStageMode::ZeroCopyHardlinked { all_hardlinked = false; }
+            computed_b3_vec.push((fname, b3));
         }
-        let verified_oleans: BTreeMap<String, Vec<u8>> = verified_vec.into_iter().collect();
-        let staged_dir = materialize_private_ro_stage(&verified_oleans)?;
-        Ok(Self { staged_dir, closure, cache_key: expected_key, source: BaseOleanStageSource::CacheHit, olean_sha256 })
+        set_mode_optb(staged_dir.path(), 0o500)?;
+        if !is_v2 && upgrade == ManifestUpgradePolicy::UpgradeV1InPlace {
+            let computed_b3_map: BTreeMap<String, String> = computed_b3_vec.into_iter().collect();
+            try_upgrade_v1_manifest_in_place(cache_dir, &expected_key, toolchain, closure, &olean_sha256, &computed_b3_map);
+        }
+        let stage_mode = if all_hardlinked { BaseOleanStageMode::ZeroCopyHardlinked } else { BaseOleanStageMode::PrivateCopyFallback };
+        Ok(Self { staged_dir, closure, cache_key: expected_key, source: BaseOleanStageSource::CacheHit, stage_mode, olean_sha256 })
     }
 
     /// Load a verified base `.olean` stage from cache/prebuilt Nix dir, or cold-build once from
@@ -176,40 +368,49 @@ impl VerifiedBaseOleanStage {
         let publish_root: PathBuf = match policy {
             BaseOleanCachePolicy::ReadOnlyPrebuilt(root) => {
                 let target = resolve_prebuilt_key_dir(&root, &cache_key).unwrap_or(root);
-                return Self::load_verified_from_dir(&target, toolchain, closure);
+                return Self::load_verified_from_dir_inner(&target, toolchain, closure, ManifestUpgradePolicy::ReadOnly);
             }
             BaseOleanCachePolicy::CustomCacheRoot(root) => {
                 let key_dir = root.join(&cache_key);
-                if fs::symlink_metadata(&key_dir).is_ok() { return Self::load_verified_from_dir(&key_dir, toolchain, closure); }
+                if fs::symlink_metadata(&key_dir).is_ok() {
+                    return Self::load_verified_from_dir_inner(&key_dir, toolchain, closure, ManifestUpgradePolicy::UpgradeV1InPlace);
+                }
                 root
             }
             BaseOleanCachePolicy::PrebuiltOrCacheRoot { prebuilt_root, cache_root } => {
                 if let Some(root) = prebuilt_root {
                     if let Some(target) = resolve_prebuilt_key_dir(&root, &cache_key) {
-                        return Self::load_verified_from_dir(&target, toolchain, closure);
+                        return Self::load_verified_from_dir_inner(&target, toolchain, closure, ManifestUpgradePolicy::ReadOnly);
                     }
                 }
                 let key_dir = cache_root.join(&cache_key);
-                if fs::symlink_metadata(&key_dir).is_ok() { return Self::load_verified_from_dir(&key_dir, toolchain, closure); }
+                if fs::symlink_metadata(&key_dir).is_ok() {
+                    return Self::load_verified_from_dir_inner(&key_dir, toolchain, closure, ManifestUpgradePolicy::UpgradeV1InPlace);
+                }
                 cache_root
             }
         };
-        let (verified_oleans, olean_sha256) = cold_build_from_verified_snapshot(toolchain, proof_dir, closure)?;
+        let (verified_oleans, olean_sha256, olean_blake3) = cold_build_from_verified_snapshot(toolchain, proof_dir, closure)?;
         let manifest = RawBaseOleanManifest {
-            schema: BASE_OLEAN_MANIFEST_SCHEMA.to_string(),
+            schema: BASE_OLEAN_MANIFEST_SCHEMA_V2.to_string(),
             cache_key: cache_key.clone(),
             lean_binary_sha256: toolchain.lean_binary_sha256().to_string(),
             libleanshared_sha256: toolchain.libleanshared_sha256().to_string(),
             base_closure_blake3: closure.pinned_source_closure_blake3().to_string(),
-            manifest_blake3: compute_manifest_blake3(
-                BASE_OLEAN_MANIFEST_SCHEMA, &cache_key, toolchain.lean_binary_sha256(),
-                toolchain.libleanshared_sha256(), closure.pinned_source_closure_blake3(), &olean_sha256,
+            manifest_blake3: compute_manifest_blake3_v2(
+                BASE_OLEAN_MANIFEST_SCHEMA_V2, &cache_key, toolchain.lean_binary_sha256(),
+                toolchain.libleanshared_sha256(), closure.pinned_source_closure_blake3(),
+                &olean_sha256, &olean_blake3,
             ),
             olean_sha256: olean_sha256.clone(),
+            olean_blake3: Some(olean_blake3),
         };
         publish_cache_atomically(&publish_root, &cache_key, &verified_oleans, &manifest)?;
         let staged_dir = materialize_private_ro_stage(&verified_oleans)?;
-        Ok(Self { staged_dir, closure, cache_key, source: BaseOleanStageSource::ColdBuilt, olean_sha256 })
+        Ok(Self {
+            staged_dir, closure, cache_key, source: BaseOleanStageSource::ColdBuilt,
+            stage_mode: BaseOleanStageMode::PrivateCopyFallback, olean_sha256,
+        })
     }
 }
 
@@ -232,6 +433,24 @@ fn compute_manifest_blake3(
     }
     for (fname, sha) in olean_sha256 {
         h.update(fname.as_bytes()); h.update(&[0u8]); h.update(sha.as_bytes()); h.update(&[0u8]);
+    }
+    h.finalize().to_hex().to_string()
+}
+
+fn compute_manifest_blake3_v2(
+    schema: &str, cache_key: &str, lean_sha: &str, liblean_sha: &str,
+    closure_b3: &str, olean_sha256: &BTreeMap<String, String>, olean_blake3: &BTreeMap<String, String>,
+) -> String {
+    let mut h = blake3::Hasher::new();
+    for f in [BASE_OLEAN_MANIFEST_DIGEST_DOMAIN, schema, cache_key, lean_sha, liblean_sha, closure_b3] {
+        h.update(f.as_bytes()); h.update(&[0u8]);
+    }
+    for (fname, sha) in olean_sha256 {
+        h.update(fname.as_bytes()); h.update(&[0u8]); h.update(sha.as_bytes()); h.update(&[0u8]);
+    }
+    h.update(b"blake3\0");
+    for (fname, b3) in olean_blake3 {
+        h.update(fname.as_bytes()); h.update(&[0u8]); h.update(b3.as_bytes()); h.update(&[0u8]);
     }
     h.finalize().to_hex().to_string()
 }
@@ -288,9 +507,11 @@ fn publish_cache_atomically(
     Ok(())
 }
 
+type ColdBuildOutputs = (BTreeMap<String, Vec<u8>>, BTreeMap<String, String>, BTreeMap<String, String>);
+
 fn cold_build_from_verified_snapshot(
     toolchain: &PinnedToolchain, proof_dir: &Path, closure: BaseOleanClosure,
-) -> Result<(BTreeMap<String, Vec<u8>>, BTreeMap<String, String>), ReleaseDenial> {
+) -> Result<ColdBuildOutputs, ReleaseDenial> {
     let canonical_proof_dir = fs::canonicalize(proof_dir)
         .map_err(|e| deny("E_OPTB_BASE_STAGE_SOURCE_MISSING", format!("canonicalize `{}`: {e}", proof_dir.display())))?;
     let mut src_vec = Vec::with_capacity(closure.modules().len());
@@ -337,13 +558,15 @@ fn cold_build_from_verified_snapshot(
     }
     let mut olean_vec = Vec::with_capacity(closure.modules().len());
     let mut sha_vec = Vec::with_capacity(closure.modules().len());
+    let mut b3_vec = Vec::with_capacity(closure.modules().len());
     for &module in closure.modules() {
         let fname = format!("{module}.olean");
         let bytes = read_regular_bounded(&build_out.join(&fname), MAX_SINGLE_OLEAN_BYTES, "E_OPTB_BASE_STAGE_COMPILE_FAILED")?;
         sha_vec.push((fname.clone(), sha256_hex(&bytes)));
+        b3_vec.push((fname.clone(), blake3_hex(&bytes)));
         olean_vec.push((fname, bytes));
     }
-    Ok((olean_vec.into_iter().collect(), sha_vec.into_iter().collect()))
+    Ok((olean_vec.into_iter().collect(), sha_vec.into_iter().collect(), b3_vec.into_iter().collect()))
 }
 
 #[cfg(test)]
@@ -386,9 +609,56 @@ mod tests {
                 &olean_sha256,
             ),
             olean_sha256,
+            olean_blake3: None,
         };
         let json = serde_json::to_vec_pretty(&manifest).expect("encode manifest");
         fs::write(dir.join(BASE_OLEAN_MANIFEST_FILE), json).expect("write manifest");
+        (cache_key, olean_bytes)
+    }
+
+    fn write_synthetic_v2_sealed_cache_dir(
+        dir: &Path,
+        toolchain: &PinnedToolchain,
+        closure: BaseOleanClosure,
+    ) -> (String, BTreeMap<String, Vec<u8>>) {
+        fs::create_dir_all(dir).expect("create synthetic v2 cache dir");
+        let cache_key = compute_base_olean_stage_cache_key(
+            toolchain.lean_binary_sha256(),
+            toolchain.libleanshared_sha256(),
+            closure.pinned_source_closure_blake3(),
+        );
+        let mut olean_bytes = BTreeMap::new();
+        let mut olean_sha256 = BTreeMap::new();
+        let mut olean_blake3 = BTreeMap::new();
+        for (idx, &m) in closure.modules().iter().enumerate() {
+            let fname = format!("{m}.olean");
+            let payload = format!("synthetic-v2-olean-{idx}-{m}").into_bytes();
+            write_sealed_file(&dir.join(&fname), &payload).expect("write sealed v2 olean");
+            olean_sha256.insert(fname.clone(), sha256_hex(&payload));
+            olean_blake3.insert(fname.clone(), blake3_hex(&payload));
+            olean_bytes.insert(fname, payload);
+        }
+        let manifest = RawBaseOleanManifest {
+            schema: BASE_OLEAN_MANIFEST_SCHEMA_V2.to_string(),
+            cache_key: cache_key.clone(),
+            lean_binary_sha256: toolchain.lean_binary_sha256().to_string(),
+            libleanshared_sha256: toolchain.libleanshared_sha256().to_string(),
+            base_closure_blake3: closure.pinned_source_closure_blake3().to_string(),
+            manifest_blake3: compute_manifest_blake3_v2(
+                BASE_OLEAN_MANIFEST_SCHEMA_V2,
+                &cache_key,
+                toolchain.lean_binary_sha256(),
+                toolchain.libleanshared_sha256(),
+                closure.pinned_source_closure_blake3(),
+                &olean_sha256,
+                &olean_blake3,
+            ),
+            olean_sha256,
+            olean_blake3: Some(olean_blake3),
+        };
+        let json = serde_json::to_vec_pretty(&manifest).expect("encode v2 manifest");
+        write_sealed_file(&dir.join(BASE_OLEAN_MANIFEST_FILE), &json).expect("write sealed v2 manifest");
+        set_mode_optb(dir, 0o500).expect("chmod v2 cache dir 0o500");
         (cache_key, olean_bytes)
     }
 
@@ -405,6 +675,11 @@ mod tests {
             tc.libleanshared_sha256(),
             BaseOleanClosure::StoreWorldRfc8439.pinned_source_closure_blake3(),
         );
+        let k_bd = compute_base_olean_stage_cache_key(
+            tc.lean_binary_sha256(),
+            tc.libleanshared_sha256(),
+            BaseOleanClosure::NobleBaseDefs.pinned_source_closure_blake3(),
+        );
         let k_bad_lean = compute_base_olean_stage_cache_key(
             "0000000000000000000000000000000000000000000000000000000000000000",
             tc.libleanshared_sha256(),
@@ -412,6 +687,7 @@ mod tests {
         );
         assert_eq!(k_sw.len(), 64);
         assert_ne!(k_sw, k_rfc);
+        assert_ne!(k_sw, k_bd);
         assert_ne!(k_sw, k_bad_lean);
     }
 
@@ -431,6 +707,7 @@ mod tests {
         .expect("valid cache dir MUST load");
         assert_eq!(stage.cache_key(), expected_key);
         assert_eq!(stage.source(), BaseOleanStageSource::CacheHit);
+        assert_eq!(stage.stage_mode(), BaseOleanStageMode::PrivateCopyFallback);
         assert_eq!(stage.closure(), BaseOleanClosure::StoreWorld);
         assert_eq!(stage.olean_sha256().len(), BaseOleanClosure::StoreWorld.modules().len());
 
@@ -452,6 +729,52 @@ mod tests {
         }
         drop(stage);
         assert!(!staged_path.exists(), "Drop must wipe private staged dir");
+    }
+
+    #[test]
+    fn positive_v2_sealed_cache_hit_zero_copy_hardlinks_and_rejects_1bit_tamper() {
+        let tc = PinnedToolchain::pinned_for_test();
+        let root = EphemeralPrivateDir::create("stage-v2").expect("temp root");
+        let cache_dir = root.path().join("v2hit");
+        let (expected_key, expected_bytes) =
+            write_synthetic_v2_sealed_cache_dir(&cache_dir, &tc, BaseOleanClosure::NobleBaseDefs);
+
+        let stage = VerifiedBaseOleanStage::load_verified_from_dir(
+            &cache_dir,
+            &tc,
+            BaseOleanClosure::NobleBaseDefs,
+        )
+        .expect("sealed v2 cache dir MUST load via zero-copy hardlink");
+        assert_eq!(stage.cache_key(), expected_key);
+        assert_eq!(stage.source(), BaseOleanStageSource::CacheHit);
+        assert_eq!(stage.stage_mode(), BaseOleanStageMode::ZeroCopyHardlinked);
+        let src_ino = fs::symlink_metadata(cache_dir.join("NobleBaseDefs.olean")).expect("src stat").ino();
+        let dst_ino = fs::symlink_metadata(stage.path().join("NobleBaseDefs.olean")).expect("dst stat").ino();
+        assert_eq!(src_ino, dst_ino, "zero-copy hardlink must share immutable 0o400 inode");
+        assert_eq!(
+            fs::read(stage.path().join("NobleBaseDefs.olean")).expect("read staged"),
+            expected_bytes["NobleBaseDefs.olean"]
+        );
+        let staged_path = stage.path().to_path_buf();
+        drop(stage);
+        assert!(!staged_path.exists(), "Drop must wipe hardlinked staging dir");
+        assert!(cache_dir.join("NobleBaseDefs.olean").exists(), "Drop must never disturb cache dir");
+
+        // 1-bit tamper on v2 BLAKE3-verified .olean MUST fail closed!
+        set_mode_optb(&cache_dir, 0o700).expect("unlock for tamper test");
+        let olean_path = cache_dir.join("NobleBaseDefs.olean");
+        set_mode_optb(&olean_path, 0o600).expect("unlock olean");
+        let mut bytes = fs::read(&olean_path).expect("read v2 olean");
+        bytes[0] ^= 0x01;
+        write_sealed_file(&olean_path, &bytes).expect("rewrite tampered v2 olean");
+        set_mode_optb(&cache_dir, 0o500).expect("reseal dir");
+        let err = VerifiedBaseOleanStage::load_verified_from_dir(
+            &cache_dir,
+            &tc,
+            BaseOleanClosure::NobleBaseDefs,
+        )
+        .expect_err("1-bit tampered v2 .olean MUST fail closed");
+        assert_eq!(err.code, "E_OPTB_BASE_STAGE_OLEAN_TAMPERED");
     }
 
     #[test]

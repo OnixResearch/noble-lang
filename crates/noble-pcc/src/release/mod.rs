@@ -24,6 +24,7 @@ pub mod base_olean_stage;
 pub mod boundary_ledger;
 pub mod check;
 pub mod custody;
+pub mod delta_export;
 pub mod option_b_sandbox;
 pub mod option_b_stmt_builder;
 pub mod receipt;
@@ -32,9 +33,15 @@ pub mod spec_manifest;
 
 pub use base_olean_stage::{
     compute_base_olean_stage_cache_key, BaseOleanCachePolicy, BaseOleanClosure,
-    BaseOleanStageSource, VerifiedBaseOleanStage, BASE_OLEAN_MANIFEST_DIGEST_DOMAIN,
-    BASE_OLEAN_MANIFEST_FILE, BASE_OLEAN_MANIFEST_SCHEMA, BASE_OLEAN_STAGE_KEY_DOMAIN,
-    ENV_NOBLE_PCC_BASE_OLEANS_DIR, PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD_RFC8439,
+    BaseOleanStageMode, BaseOleanStageSource, VerifiedBaseOleanStage,
+    BASE_OLEAN_MANIFEST_DIGEST_DOMAIN, BASE_OLEAN_MANIFEST_FILE, BASE_OLEAN_MANIFEST_SCHEMA,
+    BASE_OLEAN_MANIFEST_SCHEMA_V2, BASE_OLEAN_STAGE_KEY_DOMAIN, ENV_NOBLE_PCC_BASE_OLEANS_DIR,
+    PINNED_RELEASE_SOURCE_CLOSURE_NOBLE_BASE_DEFS,
+    PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD_RFC8439,
+};
+pub use delta_export::{
+    DeltaExportAudit, VerifiedBaseExportCheckpoint, E_OPTB_DELTA_CHECKPOINT_UNVERIFIED,
+    E_OPTB_DELTA_CLOSURE_MISMATCH, E_OPTB_DELTA_PREFIX_MISMATCH,
 };
 
 pub use boundary_ledger::{
@@ -56,8 +63,9 @@ pub use custody::{
     RELEASE_NANODA_STACK_BYTES, RELEASE_PERMITTED_AXIOMS, RELEASE_TRUST_MODEL,
 };
 pub use option_b_sandbox::{
-    preflight_check_option_b_lean_source, OptionBSandboxError, OptionBStatementAuthority,
-    PreflightReport, E_OPTB_EXPECTED_DEF_VALUE_MISMATCH, E_OPTB_PREFLIGHT_FORBIDDEN_SYNTAX,
+    preflight_check_option_b_lean_source, replay_option_b_export_triple_kernel_with_jobs,
+    ConRonJobs, OptionBSandboxError, OptionBStatementAuthority, PreflightReport,
+    E_OPTB_EXPECTED_DEF_VALUE_MISMATCH, E_OPTB_PREFLIGHT_FORBIDDEN_SYNTAX,
     E_OPTB_SPEC_BINDING_DISCONNECTED, E_OPTB_SPEC_VERIFICATION_REQUIRED,
     E_OPTB_TARGET_THEOREM_AST_MISMATCH, E_OPTB_UNBOUND_NONBASE_CONST,
     OPTB_PREFLIGHT_DIGEST_DOMAIN,
