@@ -885,14 +885,16 @@ export function scanLeanFile(displayPath, text, policy = DEFAULT_POLICY) {
 // SECTION 4: Functional Core — Combinator Catalog & Lean Diagnostic Oracle
 // ============================================================================
 
-/** Dynamically index all combinators and tactics from `NobleOptionBTactics.lean`. */
-export function indexCombinatorCatalog(tacticsSource) {
+/** Dynamically index all combinators and tactics from a Lean combinator module
+ * (defaults to `NobleOptionBTactics`, also supports `NobleReflectiveExecCertSem` and `NobleReflectiveRingSem`). */
+export function indexCombinatorCatalog(tacticsSource, moduleNamespace = "NobleOptionBTactics") {
   const lines = tacticsSource.split(/\r?\n/);
   const catalog = [];
 
   for (let i = 0; i < lines.length; i++) {
     const trimmed = lines[i].trimStart();
-    const thmMatch = trimmed.match(/^(theorem|def|elab|macro)\s+(?:"([^"]+)"|([A-Za-z0-9_']+))/);
+    if (trimmed.startsWith("private ")) continue;
+    const thmMatch = trimmed.match(/^(theorem|def|elab|macro)\s+(?:"([^"]+)"|([A-Za-z0-9_'.]+))/);
     if (!thmMatch) continue;
     const kind = thmMatch[1];
     const name = thmMatch[2] || thmMatch[3];
@@ -915,11 +917,15 @@ export function indexCombinatorCatalog(tacticsSource) {
     const catMatch = doc.match(/@combinator\[([A-Za-z0-9_.-]+)\]/);
     const category = catMatch
       ? catMatch[1]
-      : kind === "elab" || kind === "macro"
-        ? "tactic.core"
-        : name.includes("NonVacuous") || name.includes("nonvacuous")
-          ? "vacuity"
-          : "helper";
+      : moduleNamespace === "NobleReflectiveExecCertSem"
+        ? "reflective.exec_cert"
+        : moduleNamespace === "NobleReflectiveRingSem"
+          ? "reflective.ring"
+          : kind === "elab" || kind === "macro"
+            ? "tactic.core"
+            : name.includes("NonVacuous") || name.includes("nonvacuous")
+              ? "vacuity"
+              : "helper";
 
     // Collect signature lines up to `:=` or `=>`
     const sigLines = [];
@@ -934,8 +940,9 @@ export function indexCombinatorCatalog(tacticsSource) {
       .trim();
 
     catalog.push({
-      name: `NobleOptionBTactics.${name}`,
+      name: `${moduleNamespace}.${name}`,
       short_name: name,
+      module: moduleNamespace,
       kind,
       category,
       line: i + 1,
@@ -1165,12 +1172,305 @@ const COMBINATOR_MATCH_RULES = [
     weight: 94,
   },
   {
+    test: (txt) => /ExecCert|checkExecCert|execMachineBytes|decodeInstrPrefix|CertStep|SymExpr64|CtTraceCert|ValidEntryState/i.test(txt),
+    names: ["checkExecCert_sound", "checkExecCert", "decodeInstrPrefix_drop", "mkStepsFromPc", "unrollLoopSteps"],
+    reason: "Reflective x86-64/SSE2 symbolic execution & constant-time certificate checker (`NobleReflectiveExecCertSem`)",
+    weight: 98,
+  },
+  {
+    test: (txt) => /ModPoly|checkModPolyEq|canonMod|modSub|nttEval|ntt_intt|ctEqBytes|zeroWipeOnErr/i.test(txt),
+    names: ["checkModPolyEq_sound", "canonMod_add", "canonMod_mul", "ntt_intt_butterfly_roundtrip", "ctEqBytes_iff_eq"],
+    reason: "Reflective modular polynomial ring / NTT / CT byte-equality combinator (`NobleReflectiveRingSem`)",
+    weight: 96,
+  },
+  {
     test: (txt) => /NobleNonVacuous|∃/.test(txt),
     names: ["noble_nonvacuous_of_witness"],
     reason: "Constructive non-vacuity witness",
     weight: 80,
   },
 ];
+
+// ============================================================================
+// SECTION 4B: Proof Oracle v2 — Structured Diagnosis & Corpus Lemma Miner
+// ============================================================================
+
+const REFLECTIVE_COMBINATOR_MODULES = [
+  "NobleOptionBTactics",
+  "NobleReflectiveExecCertSem",
+  "NobleReflectiveRingSem",
+];
+
+/** Extract hex/decimal instruction offsets / PCs referenced in a diagnostic or source line. */
+export function extractInstructionOffsets(text) {
+  const found = new Map();
+  const addOffset = (offset, raw, source) => {
+    if (!Number.isFinite(offset) || offset < 0 || offset > 0x100000) return;
+    if (!found.has(offset)) {
+      found.set(offset, { offset, hex: `0x${offset.toString(16)}`, raw, source });
+    }
+  };
+  for (const m of text.matchAll(/\bdec_(?:[a-z0-9]+_)?0x([0-9a-fA-F]+)\b/g)) {
+    addOffset(parseInt(m[1], 16), m[0], "decode_lemma");
+  }
+  for (const m of text.matchAll(/\b(?:pc|offset|rip)\s*(?::=|=|:)\s*(0x[0-9a-fA-F]+|\d+)\b/gi)) {
+    const val = m[1].startsWith("0x") || m[1].startsWith("0X") ? parseInt(m[1], 16) : Number(m[1]);
+    addOffset(val, m[0], "pc_field");
+  }
+  for (const m of text.matchAll(/\bfetchPc\s+(0x[0-9a-fA-F]+|\d+)\b/g)) {
+    const val = m[1].startsWith("0x") ? parseInt(m[1], 16) : Number(m[1]);
+    addOffset(val, m[0], "ct_trace_pc");
+  }
+  for (const m of text.matchAll(/\b(?:step|insn|instr)\s*#(\d+)\b/gi)) {
+    addOffset(Number(m[1]), m[0], "step_index");
+  }
+  return [...found.values()].sort((a, b) => a.offset - b.offset);
+}
+
+/** Extract structured counterexample / witness details from a Lean 4.35 failure message. */
+export function extractCounterexampleWitness(fullMessage, goal, expectedType, actualType) {
+  const text = `${fullMessage || ""}\n${goal || ""}`;
+  const low = text.toLowerCase();
+  // 0. Lean 4.35 `Not a definitional equality: the left-hand side <LHS> is not definitionally equal to the right-hand side <RHS>`
+  const lhsRhs = text.match(/the left-hand side\s+([\s\S]+?)\s+is not definitionally equal to the right-hand side\s+([^\n]+)/i);
+  if (lhsRhs) {
+    const lhs = lhsRhs[1].replace(/\s+/g, " ").trim();
+    const rhs = lhsRhs[2].replace(/\s+/g, " ").trim();
+    const chk = lhs.match(/\b(check[A-Za-z0-9_']+)\s+([A-Za-z0-9_.']+)/);
+    if (chk && (rhs === "true" || rhs === "false")) {
+      const obs = rhs === "true" ? "false" : "true";
+      return {
+        kind: "reflective_checker_rejected",
+        checker: chk[1],
+        certificate: chk[2],
+        expected: rhs,
+        observed: obs,
+        summary: `Reflective checker \`${chk[1]} ${chk[2]}\` evaluated to \`${obs}\` instead of \`${rhs}\`.`,
+      };
+    }
+    return {
+      kind: "defeq_mismatch",
+      expected: rhs,
+      observed: lhs,
+      summary: `Definitional equality failed: LHS \`${lhs}\` != RHS \`${rhs}\`.`,
+    };
+  }
+  // 1. Reflective boolean certificate failure: `checkExecCert ... = true` reduced to `false = true`
+  const boolEqFail = text.match(/\b(check[A-Za-z0-9_']+)\s+([A-Za-z0-9_.']+)\s*=\s*(true|false)\b/);
+  if (boolEqFail && (low.includes("rfl") || low.includes("type mismatch") || low.includes("is not definitionally equal") || low.includes("expected to have type"))) {
+    return {
+      kind: "reflective_checker_rejected",
+      checker: boolEqFail[1],
+      certificate: boolEqFail[2],
+      expected: boolEqFail[3],
+      observed: boolEqFail[3] === "true" ? "false" : "true",
+      summary: `Reflective checker \`${boolEqFail[1]} ${boolEqFail[2]}\` evaluated to \`${boolEqFail[3] === "true" ? "false" : "true"}\` instead of \`${boolEqFail[3]}\`.`,
+    };
+  }
+  // 2. Concrete definitional-equality mismatch (`rfl` / `decide` / `type mismatch`)
+  const defeqMatch = text.match(/has type\s+([\s\S]+?)\s+but is expected to have type\s+([^\n]+)/i);
+  if (defeqMatch || (expectedType && actualType)) {
+    const actual = (actualType || defeqMatch?.[1] || "").replace(/\s+/g, " ").trim();
+    const expected = (expectedType || defeqMatch?.[2] || "").replace(/\s+/g, " ").trim();
+    const concreteMismatch = /\b(?:false|true|none|some|0x[0-9a-fA-F]+|\d+)\b/.test(expected);
+    return {
+      kind: concreteMismatch ? "concrete_equality_mismatch" : "type_mismatch_witness",
+      expected,
+      observed: actual,
+      summary: `Expected \`${expected}\` but got \`${actual}\`.`,
+    };
+  }
+  // 3. Explicit `decide` counterexample failure (`tactic 'decide' proved that the proposition ... is false`)
+  const decideFalse = text.match(/proved that the proposition\s+([\s\S]+?)\s+is false/i);
+  if (decideFalse) {
+    const prop = decideFalse[1].replace(/\s+/g, " ").trim();
+    return {
+      kind: "decide_refuted_proposition",
+      expected: prop,
+      observed: "false",
+      summary: `Kernel \`decide\` refuted \`${prop}\` (evaluated to false).`,
+    };
+  }
+  return null;
+}
+
+function tokenizeMathIdentifiers(text) {
+  if (!text) return [];
+  const raw = text.match(/[A-Za-z_][A-Za-z0-9_'.]*/g) || [];
+  const stop = new Set([
+    "Prop", "Type", "Nat", "Bool", "List", "Option", "Prod", "And", "Or", "Not", "Eq",
+    "true", "false", "fun", "let", "by", "in", "of", "the", "to", "is", "has", "type",
+    "error", "expected", "but", "got", "with", "for", "and", "or", "if", "then", "else",
+  ]);
+  return [...new Set(raw.filter((t) => t.length >= 3 && !stop.has(t)))];
+}
+
+/** Pure functional core: mine reusable public theorems/defs across an array of `{ module, path, text }`. */
+export function mineCorpusLemmasFromFiles(fileEntries) {
+  const lemmas = [];
+  const byModule = {};
+
+  for (const entry of fileEntries) {
+    const mod = entry.module || path.basename(entry.path, ".lean");
+    const clean = stripLeanComments(entry.text);
+    const cleanLines = clean.split(/\r?\n/);
+    const rawLines = entry.text.split(/\r?\n/);
+    const isReflectiveLib = REFLECTIVE_COMBINATOR_MODULES.includes(mod);
+    let modCount = 0;
+
+    for (let i = 0; i < cleanLines.length; i++) {
+      const trimmed = cleanLines[i].trimStart();
+      if (trimmed.startsWith("private ")) continue;
+      const m = trimmed.match(/^(theorem|lemma|def)\s+([A-Za-z0-9_'.]+)/);
+      if (!m) continue;
+      const kind = m[1];
+      const shortName = m[2];
+      // Skip noise helper defs in non-combinator modules unless theorem/lemma or reflective checker
+      if (kind === "def" && !isReflectiveLib && !/^check|^eval|^mk|^unroll/i.test(shortName)) {
+        continue;
+      }
+      const sigLines = [];
+      for (let k = i; k < Math.min(cleanLines.length, i + 8); k++) {
+        sigLines.push(cleanLines[k].trim());
+        if (cleanLines[k].includes(":=") || cleanLines[k].includes("where")) break;
+      }
+      const signature = sigLines
+        .join(" ")
+        .replace(/:=[\s\S]*$/, "")
+        .replace(/\s+/g, " ")
+        .trim();
+      if (signature.length < 8) continue;
+
+      let doc = "";
+      let j = i - 1;
+      while (j >= 0 && rawLines[j].trim() === "") j--;
+      if (j >= 0 && rawLines[j].includes("-/")) {
+        const docLines = [];
+        while (j >= 0) {
+          docLines.unshift(rawLines[j]);
+          if (rawLines[j].includes("/--")) break;
+          j--;
+        }
+        doc = docLines.join(" ").replace(/\/--|-?\//g, "").replace(/\s+/g, " ").trim();
+      }
+
+      const tokens = tokenizeMathIdentifiers(`${shortName} ${signature} ${doc}`);
+      lemmas.push({
+        name: `${mod}.${shortName}`,
+        short_name: shortName,
+        module: mod,
+        path: entry.path,
+        kind,
+        line: i + 1,
+        reflective_combinator: isReflectiveLib,
+        signature,
+        doc,
+        tokens,
+      });
+      modCount++;
+    }
+    byModule[mod] = modCount;
+  }
+
+  return {
+    schema: "noble-proof-oracle-corpus-index/v1",
+    files_indexed: fileEntries.length,
+    total_lemmas: lemmas.length,
+    reflective_combinator_count: lemmas.filter((l) => l.reflective_combinator).length,
+    by_module: byModule,
+    lemmas,
+  };
+}
+
+/** Rank reusable corpus lemmas matching a goal/diagnostic text. */
+export function suggestCorpusLemmasForGoal(diagText, corpusIndex, maxResults = 6) {
+  const queryTokens = new Set(tokenizeMathIdentifiers(diagText));
+  if (queryTokens.size === 0 || !corpusIndex?.lemmas?.length) return [];
+
+  const scored = [];
+  for (const lemma of corpusIndex.lemmas) {
+    let overlap = 0;
+    for (const tok of lemma.tokens) {
+      if (queryTokens.has(tok)) overlap++;
+    }
+    if (overlap === 0) continue;
+    const score = overlap * 20 + (lemma.reflective_combinator ? 35 : 0) + (lemma.kind === "theorem" ? 10 : 0);
+    scored.push({
+      name: lemma.name,
+      short_name: lemma.short_name,
+      module: lemma.module,
+      kind: lemma.kind,
+      line: lemma.line,
+      reflective_combinator: lemma.reflective_combinator,
+      score,
+      signature: lemma.signature,
+    });
+  }
+
+  return scored
+    .sort((a, b) => b.score - a.score || a.name.localeCompare(b.name))
+    .slice(0, maxResults);
+}
+
+/**
+ * Pure Proof Oracle v2 structured diagnosis extractor.
+ * Combines Lean 4.35 goal-state parsing, line/col & source snippet extraction,
+ * instruction-offset extraction, counterexample witness synthesis, reflective
+ * combinator matching (`NobleReflectiveExecCertSem`, `NobleReflectiveRingSem`,
+ * `NobleOptionBTactics`), and corpus-mined lemma suggestions.
+ */
+export function extractStructuredDiagnosis(rawOutput, leanSource = "", catalog = [], corpusIndex = null) {
+  const rawLines = rawOutput.split(/\r?\n/);
+  const srcLines = leanSource ? leanSource.split(/\r?\n/) : [];
+  const parsed = parseLeanDiagnostics(rawOutput);
+
+  // Re-collect raw message blocks keyed by `line:col` for expected/actual & counterexample parsing
+  const headerRe = /^(.+?):(\d+):(\d+):\s*(error|warning|info)(?:\([^)]+\))?:\s*(.*)$/;
+  const rawBlocks = [];
+  let cur = null;
+  for (const line of rawLines) {
+    const m = line.match(headerRe);
+    if (m) {
+      if (cur) rawBlocks.push(cur);
+      cur = { line: Number(m[2]), col: Number(m[3]), severity: m[4], text: [m[5].trim()] };
+    } else if (cur) {
+      cur.text.push(line);
+    }
+  }
+  if (cur) rawBlocks.push(cur);
+  const filteredBlocks = rawBlocks.filter((b) => b.severity === "error" || b.severity === "warning");
+
+  return parsed.map((d, idx) => {
+    const fullText = filteredBlocks[idx] ? filteredBlocks[idx].text.join("\n") : d.message;
+    const sourceLine = d.line >= 1 && d.line <= srcLines.length ? srcLines[d.line - 1].trim() : null;
+    const actualMatch = fullText.match(/has type\s*\n?\s*([^\n]+)/);
+    const expectedMatch = fullText.match(/is expected to have type\s*\n?\s*([^\n]+)/);
+    const actualType = actualMatch ? actualMatch[1].trim() : null;
+    const expectedType = expectedMatch ? expectedMatch[1].trim() : null;
+
+    const searchContext = [d.message, fullText, d.goal || "", ...(d.hypotheses || []), sourceLine || ""].join("\n");
+    const instructionOffsets = extractInstructionOffsets(searchContext);
+    const counterexampleWitness = extractCounterexampleWitness(fullText, d.goal, expectedType, actualType);
+    const suggestedCombinators = suggestCombinatorsForDiagnostic(
+      { ...d, message: `${d.message}\n${sourceLine || ""}\n${expectedType || ""}` },
+      catalog,
+    );
+    const suggestedCorpusLemmas = corpusIndex
+      ? suggestCorpusLemmasForGoal(searchContext, corpusIndex, 5)
+      : [];
+
+    return {
+      ...d,
+      source_line: sourceLine,
+      expected_type: expectedType,
+      actual_type: actualType,
+      instruction_offsets: instructionOffsets,
+      counterexample_witness: counterexampleWitness,
+      suggested_combinators: suggestedCombinators,
+      suggested_corpus_lemmas: suggestedCorpusLemmas,
+    };
+  });
+}
 
 /** Match a parsed Lean diagnostic against the indexed `NobleOptionBTactics` combinator catalog. */
 export function suggestCombinatorsForDiagnostic(diag, catalog) {
@@ -1728,6 +2028,34 @@ function formatScanMarkdown(topCandidates, verusReports, leanReports) {
   return lines.join("\n");
 }
 
+/** Imperative wrapper: scan `verification/gpu-lower/proofs/*.lean` and build the corpus lemma index. */
+export function mineCorpusLemmas(proofDir) {
+  const dir = path.resolve(proofDir);
+  const files = listFilesWithExt(dir, ".lean");
+  const entries = files.map((abs) => ({
+    module: path.basename(abs, ".lean"),
+    path: path.basename(abs),
+    text: fs.readFileSync(abs, "utf8"),
+  }));
+  return mineCorpusLemmasFromFiles(entries);
+}
+
+/** Load and combine all reflective & tactic combinator catalogs from `proofDir`. */
+export function loadCombinedCombinatorCatalog(proofDir, primaryCombinatorsPath = null) {
+  const catalog = [];
+  const primary = primaryCombinatorsPath || path.join(proofDir, "NobleOptionBTactics.lean");
+  if (fs.existsSync(primary)) {
+    catalog.push(...indexCombinatorCatalog(fs.readFileSync(primary, "utf8"), "NobleOptionBTactics"));
+  }
+  for (const mod of ["NobleReflectiveExecCertSem", "NobleReflectiveRingSem"]) {
+    const p = path.join(proofDir, `${mod}.lean`);
+    if (fs.existsSync(p)) {
+      catalog.push(...indexCombinatorCatalog(fs.readFileSync(p, "utf8"), mod));
+    }
+  }
+  return catalog;
+}
+
 export function runDiagnose(opts = {}) {
   const leanFile = opts.lean ? path.resolve(opts.lean) : null;
   if (!leanFile || !fs.existsSync(leanFile)) {
@@ -1736,13 +2064,12 @@ export function runDiagnose(opts = {}) {
   const leanBin = opts.leanBin || PINNED_LEAN_BIN;
   const timeoutMs = Number(opts.timeoutMs ?? 15000);
   const root = path.resolve(opts.root || process.cwd());
-  const combinatorsPath = path.resolve(
-    opts.combinators || path.join(root, "verification/gpu-lower/proofs/NobleOptionBTactics.lean"),
-  );
+  const proofDir = path.resolve(opts.proofDir || path.join(root, "verification/gpu-lower/proofs"));
+  const combinatorsPath = opts.combinators ? path.resolve(opts.combinators) : null;
 
-  const catalog = fs.existsSync(combinatorsPath)
-    ? indexCombinatorCatalog(fs.readFileSync(combinatorsPath, "utf8"))
-    : [];
+  const catalog = loadCombinedCombinatorCatalog(proofDir, combinatorsPath);
+  const corpusIndex = fs.existsSync(proofDir) ? mineCorpusLemmas(proofDir) : null;
+  const leanSource = fs.readFileSync(leanFile, "utf8");
 
   const env = { ...process.env };
   const leanDir = path.dirname(leanBin);
@@ -1762,11 +2089,7 @@ export function runDiagnose(opts = {}) {
   const timedOut = proc.error?.code === "ETIMEDOUT" || proc.signal === "SIGTERM";
   const combinedOut = `${proc.stdout || ""}\n${proc.stderr || ""}`.trim();
 
-  const parsed = parseLeanDiagnostics(combinedOut);
-  const diagnostics = parsed.map((d) => ({
-    ...d,
-    suggested_combinators: suggestCombinatorsForDiagnostic(d, catalog),
-  }));
+  const diagnostics = extractStructuredDiagnosis(combinedOut, leanSource, catalog, corpusIndex);
 
   if (timedOut) {
     const td = {
@@ -1778,6 +2101,12 @@ export function runDiagnose(opts = {}) {
       message: `Lean timed out after ${timeoutMs}ms`,
       goal: null,
       hypotheses: [],
+      source_line: null,
+      expected_type: null,
+      actual_type: null,
+      instruction_offsets: [],
+      counterexample_witness: null,
+      suggested_corpus_lemmas: [],
     };
     diagnostics.push({
       ...td,
@@ -1786,13 +2115,14 @@ export function runDiagnose(opts = {}) {
   }
 
   return {
-    schema: "noble-proof-oracle-diagnose/v1",
+    schema: "noble-proof-oracle-diagnose/v2",
     ok: !timedOut && proc.status === 0,
     elapsed_ms: elapsedMs,
     lean_file: leanFile,
     exit_code: proc.status,
     timed_out: timedOut,
     combinator_catalog_size: catalog.length,
+    corpus_lemmas_indexed: corpusIndex ? corpusIndex.total_lemmas : 0,
     diagnostics,
   };
 }
@@ -1885,6 +2215,8 @@ function parseCliArgs(argv) {
     else if (arg === "--timeout-ms") opts.timeoutMs = Number(rest[++i]);
     else if (arg === "--lean-bin") opts.leanBin = rest[++i];
     else if (arg === "--lean-path") opts.leanPath = rest[++i];
+    else if (arg === "--proof-dir") opts.proofDir = rest[++i];
+    else if (arg === "--query") opts.query = rest[++i];
     else if (arg === "--combinators") opts.combinators = rest[++i];
     else if (arg === "--mode") opts.mode = rest[++i];
     else if (arg === "--max-iterations") opts.maxIterations = Number(rest[++i]);
@@ -1903,8 +2235,9 @@ function usage() {
     "",
     "Subcommands:",
     "  scan        [--root DIR] [--max N] [--format json|md] [--write-report PATH] [--write-packets DIR]",
-    "  diagnose    --lean FILE [--timeout-ms 15000] [--lean-bin PATH] [--lean-path DIR] [--combinators FILE]",
+    "  diagnose    --lean FILE [--timeout-ms 15000] [--proof-dir DIR] [--lean-bin PATH] [--lean-path DIR] [--combinators FILE]",
     "  distill     --lean FILE [--combinators FILE]",
+    "  mine        [--root DIR] [--proof-dir DIR] [--query TEXT]",
     "  review-loop --mode dry-run|assisted|apply [--root DIR] [--max-iterations 1] [--push] [--receipt-dir DIR]",
   ].join("\n");
 }
@@ -1935,6 +2268,21 @@ if (import.meta.main) {
     } else if (subcmd === "distill") {
       const result = runDistill(opts);
       console.log(JSON.stringify(result, null, 2));
+      process.exit(0);
+    } else if (subcmd === "mine") {
+      const root = path.resolve(opts.root || process.cwd());
+      const proofDir = path.resolve(opts.proofDir || path.join(root, "verification/gpu-lower/proofs"));
+      const index = mineCorpusLemmas(proofDir);
+      const out = {
+        schema: index.schema,
+        files_indexed: index.files_indexed,
+        total_lemmas: index.total_lemmas,
+        reflective_combinator_count: index.reflective_combinator_count,
+        ...(opts.query
+          ? { query: opts.query, matches: suggestCorpusLemmasForGoal(opts.query, index, 10) }
+          : { by_module: index.by_module }),
+      };
+      console.log(JSON.stringify(out, null, 2));
       process.exit(0);
     } else if (subcmd === "review-loop") {
       const result = runReviewLoop(opts);

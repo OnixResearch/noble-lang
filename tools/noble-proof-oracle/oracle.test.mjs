@@ -10,7 +10,14 @@ import {
   scanVerusFile,
   scanLeanFile,
   indexCombinatorCatalog,
+  loadCombinedCombinatorCatalog,
   parseLeanDiagnostics,
+  extractInstructionOffsets,
+  extractCounterexampleWitness,
+  extractStructuredDiagnosis,
+  mineCorpusLemmas,
+  mineCorpusLemmasFromFiles,
+  suggestCorpusLemmasForGoal,
   suggestCombinatorsForDiagnostic,
   distillLeanSource,
   renderCritiquePacket,
@@ -472,5 +479,96 @@ describe("Terrane-Style Bounded Proof-Review Loop (`review-loop`)", () => {
       expect(parsed.stop_reason).toBe("push-disabled");
       expect(fs.existsSync(path.join(dir, "proof-review-loop.json"))).toBe(true);
     });
+  });
+});
+
+describe("Proof Oracle v2: Structured Diagnosis & Corpus Lemma Miner", () => {
+  test("extractInstructionOffsets parses hex decode lemmas, PC assignments, CT trace fetchPc, and step indices", () => {
+    const sample = "theorem dec_arx_0x1a failed at pc = 0x34 with fetchPc 60 and step #12";
+    const offsets = extractInstructionOffsets(sample);
+    expect(offsets.map((o) => o.offset)).toEqual([12, 26, 52, 60]);
+    expect(offsets.map((o) => o.hex)).toEqual(["0xc", "0x1a", "0x34", "0x3c"]);
+  });
+
+  test("extractCounterexampleWitness extracts reflective checker rejection & decide refutations", () => {
+    const reflMsg =
+      "type mismatch\n  rfl\nhas type\n  checkExecCert badCert = checkExecCert badCert\nbut is expected to have type\n  checkExecCert badCert = true";
+    const w1 = extractCounterexampleWitness(reflMsg, "checkExecCert badCert = true", "checkExecCert badCert = true", "checkExecCert badCert = checkExecCert badCert");
+    expect(w1).not.toBeNull();
+    expect(w1.kind).toBe("reflective_checker_rejected");
+    expect(w1.checker).toBe("checkExecCert");
+    expect(w1.certificate).toBe("badCert");
+    expect(w1.expected).toBe("true");
+    expect(w1.observed).toBe("false");
+
+    const decideMsg = "tactic 'decide' proved that the proposition\n  8 + 64 ≤ 32\nis false";
+    const w2 = extractCounterexampleWitness(decideMsg, null, null, null);
+    expect(w2).not.toBeNull();
+    expect(w2.kind).toBe("decide_refuted_proposition");
+    expect(w2.observed).toBe("false");
+  });
+
+  test("mineCorpusLemmas indexes verification/gpu-lower/proofs/*.lean including reflective combinators", () => {
+    const proofDir = path.join(REPO_ROOT, "verification/gpu-lower/proofs");
+    const index = mineCorpusLemmas(proofDir);
+    expect(index.schema).toBe("noble-proof-oracle-corpus-index/v1");
+    expect(index.files_indexed).toBeGreaterThanOrEqual(70);
+    expect(index.total_lemmas).toBeGreaterThanOrEqual(500);
+    expect(index.reflective_combinator_count).toBeGreaterThanOrEqual(50);
+
+    const names = new Set(index.lemmas.map((l) => l.name));
+    expect(names.has("NobleReflectiveExecCertSem.checkExecCert_sound")).toBe(true);
+    expect(names.has("NobleReflectiveRingSem.checkModPolyEq_sound")).toBe(true);
+    expect(names.has("NobleOptionBTactics.noble_bv64_rotl_rotr_inv")).toBe(true);
+
+    const execMatches = suggestCorpusLemmasForGoal("checkExecCert ExecCert ValidEntryState CtSecretIndependent", index, 5);
+    expect(execMatches.length).toBeGreaterThan(0);
+    expect(execMatches.map((m) => m.name)).toContain("NobleReflectiveExecCertSem.checkExecCert_sound");
+
+    const ringMatches = suggestCorpusLemmasForGoal("checkModPolyEq ModPoly canonMod", index, 5);
+    expect(ringMatches.map((m) => m.name)).toContain("NobleReflectiveRingSem.checkModPolyEq_sound");
+  });
+
+  test("extractStructuredDiagnosis extracts goal, offsets, counterexample witness & reflective combinators on live Lean 4.35", () => {
+    withTempDir((dir) => {
+      const f = path.join(dir, "FailExecCert.lean");
+      fs.writeFileSync(
+        f,
+        `
+def checkExecCert (n : Nat) : Bool := n == 1
+def badCert : Nat := 0
+
+-- failing at pc = 0x1a (fetchPc 26)
+theorem dec_demo_0x1a : checkExecCert badCert = true := rfl
+`,
+        "utf8",
+      );
+      const diag = runDiagnose({ lean: f, root: REPO_ROOT, timeoutMs: 15000 });
+      expect(diag.schema).toBe("noble-proof-oracle-diagnose/v2");
+      expect(diag.ok).toBe(false);
+      expect(diag.corpus_lemmas_indexed).toBeGreaterThanOrEqual(500);
+      expect(diag.diagnostics.length).toBeGreaterThan(0);
+      const first = diag.diagnostics[0];
+      expect(first.line).toBe(6);
+      expect(first.source_line).toContain("dec_demo_0x1a");
+      expect(first.instruction_offsets.map((o) => o.offset)).toContain(0x1a);
+      expect(first.counterexample_witness).not.toBeNull();
+      expect(first.counterexample_witness.kind).toBe("reflective_checker_rejected");
+      expect(first.counterexample_witness.checker).toBe("checkExecCert");
+      expect(first.suggested_combinators.map((c) => c.name)).toContain("NobleReflectiveExecCertSem.checkExecCert_sound");
+      expect(first.suggested_corpus_lemmas.map((l) => l.name)).toContain("NobleReflectiveExecCertSem.checkExecCert_sound");
+    });
+  });
+
+  test("CLI `mine --query checkExecCert` returns structured corpus index matches", () => {
+    const cli = path.join(REPO_ROOT, "tools/noble-proof-oracle/noble-proof-oracle.mjs");
+    const res = spawnSync(process.execPath, [cli, "mine", "--root", REPO_ROOT, "--query", "checkExecCert ExecCert"], {
+      cwd: REPO_ROOT,
+      encoding: "utf8",
+    });
+    expect(res.status).toBe(0);
+    const parsed = JSON.parse(res.stdout);
+    expect(parsed.schema).toBe("noble-proof-oracle-corpus-index/v1");
+    expect(parsed.matches.map((m) => m.name)).toContain("NobleReflectiveExecCertSem.checkExecCert_sound");
   });
 });

@@ -9,6 +9,7 @@
 //!
 //! NEVER bypasses triple-kernel replay for candidate release receipts.
 
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{self, Read};
 
 use super::custody::{
@@ -24,6 +25,9 @@ use super::option_b_sandbox::{
 pub const E_OPTB_DELTA_PREFIX_MISMATCH: &str = "E_OPTB_DELTA_PREFIX_MISMATCH";
 pub const E_OPTB_DELTA_CLOSURE_MISMATCH: &str = "E_OPTB_DELTA_CLOSURE_MISMATCH";
 pub const E_OPTB_DELTA_CHECKPOINT_UNVERIFIED: &str = "E_OPTB_DELTA_CHECKPOINT_UNVERIFIED";
+pub const E_OPTB_DELTA_CACHE_POLICY: &str = "E_OPTB_DELTA_CACHE_POLICY";
+pub const DEFAULT_MAX_CHECKPOINT_ENTRIES: usize = 16;
+pub const MAX_CHECKPOINT_ENTRIES: usize = 64;
 
 struct HashingReader<R> { inner: R, hasher: blake3::Hasher, bytes_read: u64 }
 
@@ -227,6 +231,121 @@ impl VerifiedBaseExportCheckpoint {
     }
 }
 
+/// Explicit base-closure profile tag (`NobleBaseDefs`, `StoreWorld`, `RegAllocLinked`, `Custom`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum BaseClosureProfile { NobleBaseDefs, StoreWorld, RegAllocLinked, Custom }
+
+impl BaseClosureProfile {
+    pub fn from_closure_id(closure_id: &str) -> Self {
+        match closure_id {
+            "compiled-in-noble-base-defs/v1" => Self::NobleBaseDefs,
+            "compiled-in-store-world/v2" => Self::StoreWorld,
+            "compiled-in-regalloc-linked/v1" | "compiled-in-regalloc-linked/v2" => Self::RegAllocLinked,
+            _ => Self::Custom,
+        }
+    }
+}
+
+/// Content-addressed key `(base_closure_blake3, prefix_blake3)` for [`BaseExportCheckpointCache`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CheckpointCacheKey { base_closure_blake3: [u8; 32], prefix_blake3: [u8; 32] }
+
+impl CheckpointCacheKey {
+    pub const fn new(base_closure_blake3: [u8; 32], prefix_blake3: [u8; 32]) -> Self {
+        Self { base_closure_blake3, prefix_blake3 }
+    }
+    pub const fn base_closure_blake3(&self) -> [u8; 32] { self.base_closure_blake3 }
+    pub const fn prefix_blake3(&self) -> [u8; 32] { self.prefix_blake3 }
+}
+
+/// Deterministic hit/miss/eviction telemetry snapshot for [`BaseExportCheckpointCache`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CheckpointCacheStats { pub entries: usize, pub capacity: usize, pub hits: u64, pub misses: u64, pub evictions: u64 }
+
+/// Bounded multi-closure registry of Merkle-sealed [`VerifiedBaseExportCheckpoint`] instances keyed
+/// strictly by `(base_closure_blake3, prefix_blake3)`. Never bypasses triple-kernel candidate replay.
+pub struct BaseExportCheckpointCache {
+    max_entries: usize,
+    entries: BTreeMap<CheckpointCacheKey, (BaseClosureProfile, VerifiedBaseExportCheckpoint)>,
+    order: VecDeque<CheckpointCacheKey>,
+    hits: u64, misses: u64, evictions: u64,
+}
+
+impl BaseExportCheckpointCache {
+    pub fn new(max_entries: usize) -> Result<Self, ReleaseDenial> {
+        if max_entries == 0 || max_entries > MAX_CHECKPOINT_ENTRIES {
+            return Err(ReleaseDenial::new(E_OPTB_DELTA_CACHE_POLICY, format!("checkpoint cache capacity {max_entries} outside 1..={MAX_CHECKPOINT_ENTRIES}")));
+        }
+        Ok(Self { max_entries, entries: BTreeMap::new(), order: VecDeque::with_capacity(max_entries), hits: 0, misses: 0, evictions: 0 })
+    }
+
+    pub fn insert(&mut self, profile: BaseClosureProfile, checkpoint: VerifiedBaseExportCheckpoint) -> CheckpointCacheKey {
+        let key = CheckpointCacheKey::new(checkpoint.base_closure_blake3(), checkpoint.prefix_blake3());
+        if self.entries.contains_key(&key) { self.entries.insert(key, (profile, checkpoint)); return key; }
+        while self.entries.len() >= self.max_entries {
+            let Some(oldest) = self.order.pop_front() else { break; };
+            if self.entries.remove(&oldest).is_some() { self.evictions = self.evictions.saturating_add(1); }
+        }
+        self.entries.insert(key, (profile, checkpoint));
+        self.order.push_back(key);
+        key
+    }
+
+    pub fn get(&self, key: &CheckpointCacheKey) -> Option<&VerifiedBaseExportCheckpoint> { self.entries.get(key).map(|(_, ckpt)| ckpt) }
+    pub fn profile_of(&self, key: &CheckpointCacheKey) -> Option<BaseClosureProfile> { self.entries.get(key).map(|(p, _)| *p) }
+    pub fn stats(&self) -> CheckpointCacheStats { CheckpointCacheStats { entries: self.entries.len(), capacity: self.max_entries, hits: self.hits, misses: self.misses, evictions: self.evictions } }
+
+    /// Authenticate a candidate export against the cached checkpoint matching
+    /// `(pinned_base.closure_blake3(), streaming_prefix_blake3)` and audit only the delta slice.
+    pub fn verify_candidate_export_file_with_clock(
+        &mut self, candidate_sealed: &SealedExportFile, binding: &OptionBTargetBinding,
+        expected_prop: &OptionBExprAst, pinned_base: &OptionBPinnedBaseClosure,
+        authority: OptionBStatementAuthority, now_us: &dyn Fn() -> u64,
+    ) -> Result<DeltaExportAudit, ReleaseDenial> {
+        let closure_b3 = pinned_base.closure_blake3();
+        let prefix_lens: BTreeSet<u64> = self.entries.iter()
+            .filter(|(k, _)| k.base_closure_blake3 == closure_b3)
+            .map(|(_, (_, ckpt))| ckpt.prefix_byte_len()).collect();
+        if prefix_lens.is_empty() {
+            self.misses = self.misses.saturating_add(1);
+            return Err(ReleaseDenial::new(E_OPTB_DELTA_CLOSURE_MISMATCH, format!("no cached checkpoint registered for base closure `{}`", encode_hex32(&closure_b3))));
+        }
+        let total_len = candidate_sealed.byte_len();
+        let mut matched_key: Option<CheckpointCacheKey> = None;
+        for prefix_len in prefix_lens {
+            if total_len < prefix_len { continue; }
+            let mut file = candidate_sealed.open_verified()?;
+            let key = CheckpointCacheKey::new(closure_b3, stream_hash_exact_prefix(&mut file, prefix_len)?);
+            if self.entries.contains_key(&key) { matched_key = Some(key); break; }
+        }
+        let Some(hit_key) = matched_key else {
+            self.misses = self.misses.saturating_add(1);
+            return Err(ReleaseDenial::new(E_OPTB_DELTA_PREFIX_MISMATCH, format!("candidate export prefix matched zero cached checkpoints for closure `{}`", encode_hex32(&closure_b3))));
+        };
+        let Some((_, ckpt)) = self.entries.get(&hit_key) else {
+            self.misses = self.misses.saturating_add(1);
+            return Err(ReleaseDenial::new(E_OPTB_DELTA_PREFIX_MISMATCH, "matched checkpoint absent from cache"));
+        };
+        self.hits = self.hits.saturating_add(1);
+        ckpt.verify_candidate_export_file_with_clock(candidate_sealed, binding, expected_prop, pinned_base, authority, now_us)
+    }
+
+    pub fn verify_candidate_export_file(
+        &mut self, candidate_sealed: &SealedExportFile, binding: &OptionBTargetBinding,
+        expected_prop: &OptionBExprAst, pinned_base: &OptionBPinnedBaseClosure,
+    ) -> Result<DeltaExportAudit, ReleaseDenial> {
+        self.verify_candidate_export_file_with_clock(candidate_sealed, binding, expected_prop, pinned_base, OptionBStatementAuthority::LegacyCallerSupplied, &|| 0)
+    }
+
+    pub fn verify_candidate_export_bytes(
+        &mut self, raw_ndjson: &[u8], binding: &OptionBTargetBinding,
+        expected_prop: &OptionBExprAst, pinned_base: &OptionBPinnedBaseClosure,
+    ) -> Result<DeltaExportAudit, ReleaseDenial> {
+        let sealed = SealedExportFile::from_reader(io::Cursor::new(raw_ndjson), raw_ndjson.len().max(1))?;
+        self.verify_candidate_export_file(&sealed, binding, expected_prop, pinned_base)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -415,5 +534,79 @@ mod tests {
             .verify_candidate_export_file(&cand_sealed, &binding, &expected_prop, &other_base)
             .expect_err("mismatched base closure MUST fail closed");
         assert_eq!(err.code, E_OPTB_DELTA_CLOSURE_MISMATCH);
+    }
+
+    #[test]
+    fn multi_closure_checkpoint_cache_reuse_eviction_and_tamper_controls() {
+        assert_eq!(BaseExportCheckpointCache::new(0).err().expect("cap=0").code, E_OPTB_DELTA_CACHE_POLICY);
+        assert_eq!(BaseExportCheckpointCache::new(MAX_CHECKPOINT_ENTRIES + 1).err().expect("cap>max").code, E_OPTB_DELTA_CACHE_POLICY);
+        assert_eq!(BaseClosureProfile::from_closure_id("compiled-in-noble-base-defs/v1"), BaseClosureProfile::NobleBaseDefs);
+        assert_eq!(BaseClosureProfile::from_closure_id("compiled-in-store-world/v2"), BaseClosureProfile::StoreWorld);
+        assert_eq!(BaseClosureProfile::from_closure_id("compiled-in-regalloc-linked/v1"), BaseClosureProfile::RegAllocLinked);
+
+        let (base_bytes, delta_bytes, binding, expected_prop) = synthetic_base_and_delta();
+        let base_sealed = SealedExportFile::from_reader(Cursor::new(&base_bytes), base_bytes.len().max(1)).expect("seal base");
+        let mut allowed = BTreeMap::new();
+        for name in ["List", "UInt8", "UInt8.ofNat", "True"] {
+            allowed.insert(name.to_string(), compute_pinned_base_decl_digest(&base_bytes, name).expect("digest"));
+        }
+        let pinned_a = OptionBPinnedBaseClosure::for_test_custom(BTreeMap::new(), allowed.clone(), vec!["ProtectedBaseA".to_string()]);
+        let pinned_b = OptionBPinnedBaseClosure::for_test_custom(BTreeMap::new(), allowed, vec!["ProtectedBaseB".to_string()]);
+
+        let (dag_a, lines_a) = OptionBExportDag::parse_sealed_with_lines(&base_sealed).expect("parse a");
+        let ckpt_a = VerifiedBaseExportCheckpoint::seal_from_parsed(&base_sealed, dag_a, lines_a, &pinned_a).expect("seal a");
+        let (dag_b, lines_b) = OptionBExportDag::parse_sealed_with_lines(&base_sealed).expect("parse b");
+        let ckpt_b = VerifiedBaseExportCheckpoint::seal_from_parsed(&base_sealed, dag_b, lines_b, &pinned_b).expect("seal b");
+
+        let mut cache = BaseExportCheckpointCache::new(2).expect("cache cap 2");
+        let key_a = cache.insert(BaseClosureProfile::NobleBaseDefs, ckpt_a);
+        let key_b = cache.insert(BaseClosureProfile::RegAllocLinked, ckpt_b);
+        assert_ne!(key_a, key_b);
+        assert_eq!(cache.profile_of(&key_a), Some(BaseClosureProfile::NobleBaseDefs));
+        assert_eq!(cache.profile_of(&key_b), Some(BaseClosureProfile::RegAllocLinked));
+        assert!(cache.get(&key_a).is_some());
+
+        let mut cand_bytes = base_bytes.clone();
+        cand_bytes.extend_from_slice(&delta_bytes);
+        let cand_sealed = SealedExportFile::from_reader(Cursor::new(&cand_bytes), cand_bytes.len()).expect("seal cand");
+        let full_a = verify_option_b_export_file(&cand_sealed, &binding, &expected_prop, &pinned_a).expect("full a");
+        let audit_a1 = cache.verify_candidate_export_file(&cand_sealed, &binding, &expected_prop, &pinned_a).expect("hit a1");
+        let audit_a2 = cache.verify_candidate_export_file(&cand_sealed, &binding, &expected_prop, &pinned_a).expect("hit a2");
+        let audit_b1 = cache.verify_candidate_export_file(&cand_sealed, &binding, &expected_prop, &pinned_b).expect("hit b1");
+        assert_eq!(audit_a1.verified(), &full_a);
+        assert_eq!(audit_a2.verified(), &full_a);
+        assert_eq!(audit_b1.base_decl_count(), 8);
+        assert_eq!(cache.stats().hits, 3);
+        assert_eq!(cache.stats().misses, 0);
+
+        // Fail-closed on 1-bit prefix tamper -> E_OPTB_DELTA_PREFIX_MISMATCH
+        let mut bad_prefix = cand_bytes.clone();
+        bad_prefix[16] ^= 0x01;
+        let bad_sealed = SealedExportFile::from_reader(Cursor::new(&bad_prefix), bad_prefix.len()).expect("seal bad");
+        let err = cache.verify_candidate_export_file(&bad_sealed, &binding, &expected_prop, &pinned_a).expect_err("tampered prefix");
+        assert_eq!(err.code, E_OPTB_DELTA_PREFIX_MISMATCH);
+
+        // Fail-closed on unregistered closure -> E_OPTB_DELTA_CLOSURE_MISMATCH
+        let sw_base = OptionBPinnedBaseClosure::compiled_in_store_world();
+        let err = cache.verify_candidate_export_file(&cand_sealed, &binding, &expected_prop, &sw_base).expect_err("unregistered closure");
+        assert_eq!(err.code, E_OPTB_DELTA_CLOSURE_MISMATCH);
+        assert_eq!(cache.stats().misses, 2);
+
+        // Bounded eviction when inserting a 3rd distinct closure into capacity-2 cache
+        let pinned_c = OptionBPinnedBaseClosure::for_test_custom(BTreeMap::new(), BTreeMap::new(), vec!["ProtectedBaseC".to_string()]);
+        let mut allowed_c = BTreeMap::new();
+        for name in ["List", "UInt8", "UInt8.ofNat", "True"] {
+            allowed_c.insert(name.to_string(), compute_pinned_base_decl_digest(&base_bytes, name).expect("digest"));
+        }
+        let _ = pinned_c;
+        let pinned_c = OptionBPinnedBaseClosure::for_test_custom(BTreeMap::new(), allowed_c, vec!["ProtectedBaseC".to_string()]);
+        let (dag_c, lines_c) = OptionBExportDag::parse_sealed_with_lines(&base_sealed).expect("parse c");
+        let ckpt_c = VerifiedBaseExportCheckpoint::seal_from_parsed(&base_sealed, dag_c, lines_c, &pinned_c).expect("seal c");
+        let key_c = cache.insert(BaseClosureProfile::StoreWorld, ckpt_c);
+        assert!(cache.get(&key_a).is_none(), "oldest key_a must be evicted");
+        assert!(cache.get(&key_b).is_some());
+        assert!(cache.get(&key_c).is_some());
+        assert_eq!(cache.stats().entries, 2);
+        assert_eq!(cache.stats().evictions, 1);
     }
 }

@@ -16,9 +16,10 @@ Zero-dependency Bun CLI implementing an FCIS (Functional Core, Imperative Shell)
 2. **Typed Nickel Proof-Review Policy** (`proof-review/contracts.ncl` & `proof-review/policy.ncl`):
    - Explicit modes (`dry-run`, `assisted`, `apply`), fail-closed stop conditions (`dirty-tree`, `trust-boundary-only`, `push-disabled`, `no-weakened-spec`, `no-native-axioms`, `unsupported-apply-pattern`, `validation-failed`, `missing-evidence`, `max-iterations-exceeded`), and sub-lemma classification contract (`simpler | equivalent | stronger | unknown`).
 
-3. **Structured Oracle & Proof-Review CLI** (`tools/noble-proof-oracle/noble-proof-oracle.mjs`):
+3. **Structured Oracle v2 & Proof-Review CLI** (`tools/noble-proof-oracle/noble-proof-oracle.mjs`):
    - `scan`: Verus `check-ensures` + vacuous `ensures true` detection across `crates/noble-pcc-core/src/*.rs` AND Option B Lean scanner across `verification/gpu-lower/proofs/*.lean` (proof-LOC/machine-byte ratios, forbidden tokens, ranked candidates + focused critique packets).
-   - `diagnose --lean <FILE> [--timeout-ms 15000]`: Runs pinned Lean 4.35, extracts structured `{ ok, elapsed_ms, diagnostics: [{ file, line, col, kind, goal, hypotheses, suggested_combinators }] }` matched against the live `NobleOptionBTactics.lean` catalog.
+   - `diagnose --lean <FILE> [--timeout-ms 15000] [--proof-dir DIR]`: Runs pinned Lean 4.35 and runs `extractStructuredDiagnosis` to return `{ schema: "noble-proof-oracle-diagnose/v2", ok, elapsed_ms, corpus_lemmas_indexed, diagnostics: [{ file, line, col, kind, source_line, goal, hypotheses, expected_type, actual_type, instruction_offsets, counterexample_witness, suggested_combinators, suggested_corpus_lemmas }] }` matched against `NobleOptionBTactics`, `NobleReflectiveExecCertSem`, `NobleReflectiveRingSem`, and the full proof corpus.
+   - `mine [--root DIR] [--proof-dir DIR] [--query TEXT]`: Runs `mineCorpusLemmas` across `verification/gpu-lower/proofs/*.lean` to index reusable theorem signatures and rank reflective combinators (`NobleReflectiveExecCertSem`, `NobleReflectiveRingSem`, `NobleOptionBTactics`).
    - `distill --lean <FILE>`: Mines recurring proof patterns, exact `proof_loc`, `theorem_count`, `avg_lines_per_theorem`, and candidate combinator extraction suggestions.
    - `review-loop --mode dry-run`: Bounded Terrane-style loop driver enforcing all stop conditions and emitting a deterministic SHA-256-digested JSON receipt.
 
@@ -31,8 +32,11 @@ bun test tools/noble-proof-oracle/oracle.test.mjs
 # Scan Verus + Lean Option B corpus
 bun tools/noble-proof-oracle/noble-proof-oracle.mjs scan --max 10
 
-# Diagnose a Lean proof file with combinator suggestions
+# Diagnose a Lean proof file with structured goal/offset/counterexample & reflective combinator suggestions
 bun tools/noble-proof-oracle/noble-proof-oracle.mjs diagnose --lean path/to/Proof.lean --timeout-ms 15000
+
+# Mine reusable corpus lemmas & reflective combinators
+bun tools/noble-proof-oracle/noble-proof-oracle.mjs mine --query "checkExecCert ExecCert"
 
 # Mine recurring proof patterns & LOC metrics
 bun tools/noble-proof-oracle/noble-proof-oracle.mjs distill --lean verification/gpu-lower/proofs/NoblePoly1305FastByteProof.lean
