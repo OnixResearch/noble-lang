@@ -1,0 +1,30 @@
+= Wave 20 Receipts: BLAKE3 & Post-Quantum by Default (BLAKE3 Tool Pinning, 14-Symbol Verified BLAKE3+PQC `.npkg`, `BLAKE3SUMS`, SP 800-208 PQ `noble-ship`)
+:scope: noble
+:revdate: 2026-12-10
+:status: verified
+
+== 1. Executive Summary
+
+Wave 20 standardized Noble end-to-end on **BLAKE3 + Post-Quantum (`SP 800-208 LMS/HSS-SHAKE256`, `ML-KEM-1024`, `ML-DSA-87`) by default** across 3 disjoint parallel tracks with zero conflicts and zero classical signature defaults remaining:
+
+1. **Track 1 — BLAKE3-Primary Verifier Tool Pinning (`e871b2d1`):**
+   - Compiled exact BLAKE3-256 digests (`PINNED_*_435_BLAKE3`) for all 7 pinned Lean 4.35 verifier binaries/shared libraries into `crates/noble-pcc/src/pcc_elf.rs` and `flake.nix` (`verifierProvenance.lean_release.binaries.*.blake3`), authenticated via single-pass streaming `blake3::Hasher::update_reader` (`hash_file_blake3_hex`, `#![forbid(unsafe_code)]`).
+   - Enforced BLAKE3 pinning by default across `pcc_elf.rs`, `release/custody.rs`, and `cli.rs` (`--expected-lean-blake3` / `--expected-libleanshared-blake3`, preserving Invariant #5 release-custody downgrade and backward-compatible fields).
+   - Accelerated `portable_toolchain_relocation` from **`55.23s -> 1.63s` (`33.9x` faster)** by eliminating redundant SHA-256 hashing of 231 MiB `libleanshared.so` on default runs, while shrinking `crates/noble-pcc/src/` by **`-50` prod LOC** (`17,647 -> 17,597`).
+2. **Track 2 — 14-Symbol Default `libnoble_crypto.npkg` with Verified `noble_blake3_compress` + `BLAKE3SUMS` (`87a7d13e`):**
+   - Appended pure Lean 4.35 triple-kernel-proved `noble_blake3_compress` (`427 B`, `8 B` static stack, AVX2 + AVX-512VL) into default `libnoble_crypto.npkg` (`14` symbols, **`12,967 B` `.text`**, `0 B` unverified RX, `264 B` max stack, `abi_id=8e26c0fa2d7863d015138ee5251d52c7831920521d0c4f5d5489a00bc7b16681`), keeping the fixed linked prefix `0..9608 B` unchanged.
+   - Upgraded `examples/ff-consumer-demo/demo.c` to execute all 4 verified pipelines via zero-copy `mmap` (`0 dlopen`, `0 -ldl`): Official BLAKE3 7-round compression, RFC 8439 §2.8.2 AEAD + zero-wipe, NIST FIPS 203 ML-KEM-1024 core pipeline, and NIST FIPS 204 ML-DSA-87 verify pipeline.
+   - Switched `tools/noble-release/` consumer bundles to **`BLAKE3SUMS`** by default (`b3sum` with portable JS BLAKE3 fallback).
+   - Live gates: `verify-and-smoke.mjs` **6/6 PASS** (`14/14` live-replayed, `12,249` Zen 5 `PROT_NONE` calls, Iroh QUIC hot-swap); `noble-pack` **4/4 PASS**; `test-cleanroom.sh` **5/5 PASS (`bwrap+ro-bundle+env-i`, `BLAKE3SUMS`, 14/14 keyless `--pinned-spec-manifest` + PQ SP 800-208 LMS, 4-pipeline `demo.c`, 3/3 tamper kills)**.
+3. **Track 3 — Post-Quantum SP 800-208 `LMS_SHAKE_M32_H5` in `tools/noble-ship/` & Docs Sync (`1e7797b6`):**
+   - Replaced the last classical Ed25519 default in `tools/noble-ship/noble-ship.mjs` with NIST SP 800-208 `LMS_SHAKE_M32_H5` (`LMOTS_SHAKE_N32_W8`) + BLAKE3 payload hashing (`signature_algorithm: 'lms_shake_m32_h5'`), cross-verified bit-for-bit against live Rust `noble-pcc verify-lms-envelope --kind raw`, and explicitly rejecting classical algorithms (`ed25519`, `rsa`, `ecdsa`, `secp256k1`) fail-closed (`E_SHIP_CLASSICAL_SIG_FORBIDDEN`).
+   - Synced `README.md`, `docs/QUICKSTART.md`, and `docs/SCOPE_CARD.md` to BLAKE3 + Post-Quantum by default (zero host-local paths).
+
+== 2. Integrated Gate Summary
+
+* `./scripts/check-tcb-hygiene.sh`: **10/10 PASS** (`prod_loc=17597 <= 17659`, `0` stray `.olean`s, `0 #[allow]`).
+* `bun scripts/check-tcb-rule-ledger.mjs`: **PASS** (`30` rules, `74` symbols, `102` tests, `31` bedrock files, `tcb_lock_verified: true`).
+* `cargo-octet check`: **`Errors: 0`** across all 4 TCB crates.
+* Tests: `noble-pcc --lib` `115/115`, `portable_toolchain_relocation` `1/1` (`1.63s`), `noble-witness-check` `17/17`, `noble-pack` `4/4`, `noble-execd` `7/7`, `tools/noble-ship/pq-sign.test.mjs` `7/7` (`92` assertions), `tools/noble-release/test-cleanroom.sh` `5/5` (`1,381 ms`, `bwrap+ro-bundle+env-i`).
+
+Upstream Friction: none
