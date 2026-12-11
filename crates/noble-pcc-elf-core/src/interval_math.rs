@@ -447,12 +447,7 @@ pub fn range_end_checked(base: u64, len: u64) -> Option<u64> {
             }
         }
 ))]
-pub fn ranges_disjoint_checked(
-    a_base: u64,
-    a_len: u64,
-    b_base: u64,
-    b_len: u64,
-) -> Result<bool, IntervalCoreError> {
+pub fn ranges_disjoint_checked(a_base: u64, a_len: u64, b_base: u64, b_len: u64) -> Result<bool, IntervalCoreError> {
     let a_end = match range_end_checked(a_base, a_len) {
         Some(end) => end,
         None => return Err(IntervalCoreError::RangeOverflow),
@@ -572,6 +567,9 @@ pub fn validate_canonical_intervals(ranges: &[HalfOpenInterval]) -> Result<u64, 
                 };
             };
             lemma_canonical_sum_bounded(next_prefix);
+            assert(next_prefix.len() == (idx + 1) as int);
+            assert(spec_sum_interval_lens(next_prefix) == (total as int) + (len as int));
+            assert((total as int) + (len as int) <= u64::MAX as int);
         }
 
         if len > u64::MAX.saturating_sub(total) {

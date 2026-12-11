@@ -364,6 +364,36 @@ pub fn checked_nonnegative_i64(idx: i64) -> Result<u64, ExtentCoreError> {
     }
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+    ensures
+        res as int == (a as int) + (b as int) + (c as int),
+))]
+fn sum3_u64_to_u128(a: u64, b: u64, c: u64) -> u128 {
+    (a as u128).saturating_add(b as u128).saturating_add(c as u128)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+    requires
+        spec_valid_stride(stride_bytes),
+        end_elems as int <= (u64::MAX as int) + (u64::MAX as int) + 1,
+    ensures
+        match res {
+            Some(v) => v as int == (end_elems as int) * (stride_bytes as int)
+                && (end_elems as int) * (stride_bytes as int) <= u64::MAX as int,
+            None => (end_elems as int) * (stride_bytes as int) > u64::MAX as int,
+        },
+))]
+fn checked_mul_stride_to_u64(end_elems: u128, stride_bytes: u64) -> Option<u64> {
+    #[cfg(verus_keep_ghost)]
+    proof! { lemma_u128_stride_mul_no_overflow(end_elems, stride_bytes); }
+    let bytes_u128: u128 = if stride_bytes == 1 {
+        end_elems
+    } else {
+        match end_elems.checked_mul(8u128) { Some(v) => v, None => return None }
+    };
+    if bytes_u128 <= u64::MAX as u128 { Some(bytes_u128 as u64) } else { None }
+}
+
 /// Checked element-to-byte extent for a constant-indexed access at
 /// `elem_idx + base_offset_elems` with element stride `stride_bytes in {1, 8}`.
 ///
@@ -376,45 +406,24 @@ pub fn checked_nonnegative_i64(idx: i64) -> Result<u64, ExtentCoreError> {
             match res {
                 Ok(end) => {
                     spec_valid_stride(stride_bytes)
-                        && end as int
-                            == spec_const_access_end_bytes(
-                                elem_idx,
-                                base_offset_elems,
-                                stride_bytes,
-                            )
+                        && end as int == spec_const_access_end_bytes(elem_idx, base_offset_elems, stride_bytes)
                         && end <= cap_bytes
                 },
                 Err(ExtentCoreError::InvalidStride) => !spec_valid_stride(stride_bytes),
                 Err(ExtentCoreError::ExtentOverflow) => {
                     spec_valid_stride(stride_bytes)
-                        && spec_const_access_end_bytes(
-                            elem_idx,
-                            base_offset_elems,
-                            stride_bytes,
-                        ) > u64::MAX as int
+                        && spec_const_access_end_bytes(elem_idx, base_offset_elems, stride_bytes) > u64::MAX as int
                 },
                 Err(ExtentCoreError::ExceedsCap) => {
                     spec_valid_stride(stride_bytes)
-                        && spec_const_access_end_bytes(
-                            elem_idx,
-                            base_offset_elems,
-                            stride_bytes,
-                        ) <= u64::MAX as int
-                        && spec_const_access_end_bytes(
-                            elem_idx,
-                            base_offset_elems,
-                            stride_bytes,
-                        ) > cap_bytes as int
+                        && spec_const_access_end_bytes(elem_idx, base_offset_elems, stride_bytes) <= u64::MAX as int
+                        && spec_const_access_end_bytes(elem_idx, base_offset_elems, stride_bytes) > cap_bytes as int
                 },
                 Err(_) => false,
             },
             res.is_ok() <==> (
                 spec_valid_stride(stride_bytes)
-                    && spec_const_access_end_bytes(
-                        elem_idx,
-                        base_offset_elems,
-                        stride_bytes,
-                    ) <= cap_bytes as int
+                    && spec_const_access_end_bytes(elem_idx, base_offset_elems, stride_bytes) <= cap_bytes as int
             ),
     )
 )]
@@ -427,13 +436,11 @@ pub fn checked_const_access_end_bytes(
     if stride_bytes != 1 && stride_bytes != 8 {
         return Err(ExtentCoreError::InvalidStride);
     }
-    let end_elems: u128 = (elem_idx as u128).saturating_add(base_offset_elems as u128).saturating_add(1u128);
-    #[cfg(verus_keep_ghost)]
-    proof! {
-        lemma_u128_stride_mul_no_overflow(end_elems, stride_bytes);
-    }
-    let end_bytes_u128: u128 = match end_elems.checked_mul(stride_bytes as u128) { Some(v) => v, None => return Err(ExtentCoreError::ExtentOverflow) };
-    let end_bytes: u64 = if end_bytes_u128 <= u64::MAX as u128 { end_bytes_u128 as u64 } else { return Err(ExtentCoreError::ExtentOverflow); };
+    let end_elems: u128 = sum3_u64_to_u128(elem_idx, base_offset_elems, 1);
+    let end_bytes: u64 = match checked_mul_stride_to_u64(end_elems, stride_bytes) {
+        Some(v) => v,
+        None => return Err(ExtentCoreError::ExtentOverflow),
+    };
     if end_bytes > cap_bytes {
         return Err(ExtentCoreError::ExceedsCap);
     }
@@ -454,47 +461,26 @@ pub fn checked_const_access_end_bytes(
             match res {
                 Ok(end) => {
                     spec_valid_stride(stride_bytes)
-                        && end as int
-                            == spec_loop_extent_bytes(
-                                trip_count,
-                                const_offset_elems,
-                                stride_bytes,
-                            )
+                        && end as int == spec_loop_extent_bytes(trip_count, const_offset_elems, stride_bytes)
                         && end <= cap_bytes
                 },
                 Err(ExtentCoreError::InvalidStride) => !spec_valid_stride(stride_bytes),
                 Err(ExtentCoreError::ExtentOverflow) => {
                     spec_valid_stride(stride_bytes)
                         && trip_count > 0u64
-                        && spec_loop_extent_bytes(
-                            trip_count,
-                            const_offset_elems,
-                            stride_bytes,
-                        ) > u64::MAX as int
+                        && spec_loop_extent_bytes(trip_count, const_offset_elems, stride_bytes) > u64::MAX as int
                 },
                 Err(ExtentCoreError::ExceedsCap) => {
                     spec_valid_stride(stride_bytes)
                         && trip_count > 0u64
-                        && spec_loop_extent_bytes(
-                            trip_count,
-                            const_offset_elems,
-                            stride_bytes,
-                        ) <= u64::MAX as int
-                        && spec_loop_extent_bytes(
-                            trip_count,
-                            const_offset_elems,
-                            stride_bytes,
-                        ) > cap_bytes as int
+                        && spec_loop_extent_bytes(trip_count, const_offset_elems, stride_bytes) <= u64::MAX as int
+                        && spec_loop_extent_bytes(trip_count, const_offset_elems, stride_bytes) > cap_bytes as int
                 },
                 Err(_) => false,
             },
             res.is_ok() <==> (
                 spec_valid_stride(stride_bytes)
-                    && spec_loop_extent_bytes(
-                        trip_count,
-                        const_offset_elems,
-                        stride_bytes,
-                    ) <= cap_bytes as int
+                    && spec_loop_extent_bytes(trip_count, const_offset_elems, stride_bytes) <= cap_bytes as int
             ),
             (spec_valid_stride(stride_bytes) && trip_count == 0u64) ==> res == Ok(0u64),
     )
@@ -511,13 +497,11 @@ pub fn checked_loop_iter_extent_bytes(
     if trip_count == 0 {
         return Ok(0);
     }
-    let end_elems: u128 = (trip_count as u128).saturating_add(const_offset_elems as u128);
-    #[cfg(verus_keep_ghost)]
-    proof! {
-        lemma_u128_stride_mul_no_overflow(end_elems, stride_bytes);
-    }
-    let end_bytes_u128: u128 = match end_elems.checked_mul(stride_bytes as u128) { Some(v) => v, None => return Err(ExtentCoreError::ExtentOverflow) };
-    let end_bytes: u64 = if end_bytes_u128 <= u64::MAX as u128 { end_bytes_u128 as u64 } else { return Err(ExtentCoreError::ExtentOverflow); };
+    let end_elems: u128 = sum3_u64_to_u128(trip_count, const_offset_elems, 0);
+    let end_bytes: u64 = match checked_mul_stride_to_u64(end_elems, stride_bytes) {
+        Some(v) => v,
+        None => return Err(ExtentCoreError::ExtentOverflow),
+    };
     if end_bytes > cap_bytes {
         return Err(ExtentCoreError::ExceedsCap);
     }
@@ -779,33 +763,38 @@ pub fn half_open_ranges_disjoint(a_lo: u64, a_hi: u64, b_lo: u64, b_hi: u64) -> 
 pub fn check_three_region_call_geometry(
     geom: ThreeRegionCallGeometry,
 ) -> Result<(), ExtentCoreError> {
-    match check_ptr_nonnull_aligned_nowrap(geom.rdi, geom.rdx_len, geom.rdi_align) {
-        Err(e) => Err(e),
-        Ok(in_end) => match check_ptr_nonnull_aligned_nowrap(geom.rsi, geom.out_bytes, geom.rsi_align) {
-            Err(e) => Err(e),
-            Ok(out_end) => match checked_stack_arena_range(geom.rsp, geom.stack_bytes) {
-                Err(e) => Err(e),
-                Ok((stack_lo, stack_len)) => {
-                    let stack_end = stack_lo.saturating_add(stack_len);
-
-                    if !half_open_ranges_disjoint(geom.rdi, in_end, geom.rsi, out_end) {
-                        return Err(ExtentCoreError::RegionOverlap);
-                    }
-                    if !half_open_ranges_disjoint(geom.rdi, in_end, stack_lo, stack_end) {
-                        return Err(ExtentCoreError::RegionOverlap);
-                    }
-                    if !half_open_ranges_disjoint(geom.rsi, out_end, stack_lo, stack_end) {
-                        return Err(ExtentCoreError::RegionOverlap);
-                    }
-
-                    #[cfg(verus_keep_ghost)]
-                    proof! {
-                        lemma_three_region_valid_implies_pointwise_safety(geom);
-                    }
-
-                    Ok(())
-                }
-            },
-        },
+    let in_end = match check_ptr_nonnull_aligned_nowrap(geom.rdi, geom.rdx_len, geom.rdi_align) {
+        Ok(v) => v,
+        Err(e) => return Err(e),
+    };
+    let out_end = match check_ptr_nonnull_aligned_nowrap(geom.rsi, geom.out_bytes, geom.rsi_align) {
+        Ok(v) => v,
+        Err(e) => return Err(e),
+    };
+    let (stack_lo, stack_len) = match checked_stack_arena_range(geom.rsp, geom.stack_bytes) {
+        Ok(v) => v,
+        Err(e) => return Err(e),
+    };
+    let stack_end = stack_lo.saturating_add(stack_len);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(in_end as int == (geom.rdi as int) + (geom.rdx_len as int));
+        assert(out_end as int == (geom.rsi as int) + (geom.out_bytes as int));
+        assert(stack_lo as int == (geom.rsp as int) - (geom.stack_bytes as int));
+        assert(stack_end as int == (geom.rsp as int) + 8);
     }
+    if !half_open_ranges_disjoint(geom.rdi, in_end, geom.rsi, out_end) {
+        return Err(ExtentCoreError::RegionOverlap);
+    }
+    if !half_open_ranges_disjoint(geom.rdi, in_end, stack_lo, stack_end) {
+        return Err(ExtentCoreError::RegionOverlap);
+    }
+    if !half_open_ranges_disjoint(geom.rsi, out_end, stack_lo, stack_end) {
+        return Err(ExtentCoreError::RegionOverlap);
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        lemma_three_region_valid_implies_pointwise_safety(geom);
+    }
+    Ok(())
 }

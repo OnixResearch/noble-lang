@@ -441,6 +441,22 @@ pub fn read_u64_le(bytes: &[u8], off: usize) -> Option<u64> {
     )
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+    ensures
+        match res {
+            Some(end) => (e_phoff as int) + (e_phnum as int) * (ELF64_PHENTSIZE as int) == end as int
+                && (end as int) <= u64::MAX as int,
+            None => (e_phoff as int) + (e_phnum as int) * (ELF64_PHENTSIZE as int) > u64::MAX as int,
+        },
+))]
+fn checked_phdr_table_end(e_phoff: u64, e_phnum: u16) -> Option<u64> {
+    let table_bytes: u64 = match (e_phnum as u64).checked_mul(ELF64_PHENTSIZE as u64) {
+        Some(v) => v,
+        None => return None,
+    };
+    e_phoff.checked_add(table_bytes)
+}
+
 /// Parses and validates an ELF64 little-endian x86_64 header and verifies
 /// that the program header table lies completely within `bytes`.
 #[cfg_attr(verus_keep_ghost, verus_spec(res =>
@@ -496,75 +512,38 @@ pub fn parse_elf64_header(bytes: &[u8]) -> Result<Elf64HeaderInfo, ElfCoreError>
         return Err(ElfCoreError::BadVersion);
     }
 
-    let e_type = match read_u16_le(bytes, 16) {
-        Some(v) => v,
-        None => return Err(ElfCoreError::TruncatedHeader),
-    };
-    let e_machine = match read_u16_le(bytes, 18) {
-        Some(v) => v,
-        None => return Err(ElfCoreError::TruncatedHeader),
-    };
+    let e_type = match read_u16_le(bytes, 16) { Some(v) => v, None => return Err(ElfCoreError::TruncatedHeader) };
+    let e_machine = match read_u16_le(bytes, 18) { Some(v) => v, None => return Err(ElfCoreError::TruncatedHeader) };
     if e_machine != EM_X86_64 {
         return Err(ElfCoreError::BadMachine);
     }
-    let e_version = match read_u32_le(bytes, 20) {
-        Some(v) => v,
-        None => return Err(ElfCoreError::TruncatedHeader),
-    };
+    let e_version = match read_u32_le(bytes, 20) { Some(v) => v, None => return Err(ElfCoreError::TruncatedHeader) };
     if e_version != EV_CURRENT as u32 {
         return Err(ElfCoreError::BadVersion);
     }
-    let e_entry = match read_u64_le(bytes, 24) {
-        Some(v) => v,
-        None => return Err(ElfCoreError::TruncatedHeader),
-    };
-    let e_phoff = match read_u64_le(bytes, 32) {
-        Some(v) => v,
-        None => return Err(ElfCoreError::TruncatedHeader),
-    };
-    let e_shoff = match read_u64_le(bytes, 40) {
-        Some(v) => v,
-        None => return Err(ElfCoreError::TruncatedHeader),
-    };
-    let e_ehsize = match read_u16_le(bytes, 52) {
-        Some(v) => v,
-        None => return Err(ElfCoreError::TruncatedHeader),
-    };
+    let e_entry = match read_u64_le(bytes, 24) { Some(v) => v, None => return Err(ElfCoreError::TruncatedHeader) };
+    let e_phoff = match read_u64_le(bytes, 32) { Some(v) => v, None => return Err(ElfCoreError::TruncatedHeader) };
+    let e_shoff = match read_u64_le(bytes, 40) { Some(v) => v, None => return Err(ElfCoreError::TruncatedHeader) };
+    let e_ehsize = match read_u16_le(bytes, 52) { Some(v) => v, None => return Err(ElfCoreError::TruncatedHeader) };
     if e_ehsize as usize != ELF64_EHDR_SIZE {
         return Err(ElfCoreError::BadEhsize);
     }
-    let e_phentsize = match read_u16_le(bytes, 54) {
-        Some(v) => v,
-        None => return Err(ElfCoreError::TruncatedHeader),
-    };
+    let e_phentsize = match read_u16_le(bytes, 54) { Some(v) => v, None => return Err(ElfCoreError::TruncatedHeader) };
     if e_phentsize != ELF64_PHENTSIZE {
         return Err(ElfCoreError::BadPhentsize);
     }
-    let e_phnum = match read_u16_le(bytes, 56) {
-        Some(v) => v,
-        None => return Err(ElfCoreError::TruncatedHeader),
-    };
+    let e_phnum = match read_u16_le(bytes, 56) { Some(v) => v, None => return Err(ElfCoreError::TruncatedHeader) };
     if e_phnum == PN_XNUM {
         return Err(ElfCoreError::ExtendedPhnum);
     }
-    let e_shentsize = match read_u16_le(bytes, 58) {
-        Some(v) => v,
-        None => return Err(ElfCoreError::TruncatedHeader),
-    };
-    let e_shnum = match read_u16_le(bytes, 60) {
-        Some(v) => v,
-        None => return Err(ElfCoreError::TruncatedHeader),
-    };
-    let e_shstrndx = match read_u16_le(bytes, 62) {
-        Some(v) => v,
-        None => return Err(ElfCoreError::TruncatedHeader),
-    };
+    let e_shentsize = match read_u16_le(bytes, 58) { Some(v) => v, None => return Err(ElfCoreError::TruncatedHeader) };
+    let e_shnum = match read_u16_le(bytes, 60) { Some(v) => v, None => return Err(ElfCoreError::TruncatedHeader) };
+    let e_shstrndx = match read_u16_le(bytes, 62) { Some(v) => v, None => return Err(ElfCoreError::TruncatedHeader) };
 
     if e_phnum > 0 && e_phoff == 0 {
         return Err(ElfCoreError::PhdrTableOutOfBounds);
     }
-    let phdr_table_bytes: u64 = match (e_phnum as u64).checked_mul(ELF64_PHENTSIZE as u64) { Some(v) => v, None => return Err(ElfCoreError::PhdrTableOutOfBounds) };
-    let phdr_table_end = match e_phoff.checked_add(phdr_table_bytes) {
+    let phdr_table_end = match checked_phdr_table_end(e_phoff, e_phnum) {
         Some(end) => end,
         None => return Err(ElfCoreError::PhdrTableOutOfBounds),
     };
