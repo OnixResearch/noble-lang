@@ -1,4 +1,5 @@
-use std::fmt;
+use alloc::vec::Vec;
+use core::fmt;
 
 pub const ELF_MAGIC: [u8; 4] = [0x7F, b'E', b'L', b'F'];
 const ELFCLASS64: u8 = 2;
@@ -85,7 +86,7 @@ impl fmt::Display for ElfError {
     }
 }
 
-impl std::error::Error for ElfError {}
+impl core::error::Error for ElfError {}
 
 fn read_u16_le(bytes: &[u8], off: usize) -> Option<u16> {
     let slice = bytes.get(off..off.checked_add(2)?)?;
@@ -247,7 +248,7 @@ pub fn find_elf64_symtab_symbol(bytes: &[u8], target: &str) -> Option<(u64, u64)
             let st_size = read_u64_le(sym_slice, base + 16)?;
             let tail = str_slice.get(st_name..)?;
             let nul = tail.iter().position(|&b| b == 0)?;
-            if std::str::from_utf8(&tail[..nul]).ok() == Some(target) {
+            if core::str::from_utf8(&tail[..nul]).ok() == Some(target) {
                 return Some((st_value, st_size));
             }
         }

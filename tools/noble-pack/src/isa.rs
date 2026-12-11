@@ -1,4 +1,4 @@
-use std::fmt;
+use core::fmt;
 
 use serde::{Deserialize, Serialize};
 
@@ -275,9 +275,12 @@ impl HostIsaCaps {
         }
     }
 
-    /// Safe runtime host capability detection (`#![forbid(unsafe_code)]`).
+    /// Safe host capability detection (`#![forbid(unsafe_code)]`).
+    ///
+    /// With `feature = "std"`, probes CPU features dynamically at runtime.
+    /// In `#![no_std]` builds, reports the conservative compile-time target ISA capabilities.
     pub fn detect_current_host() -> Self {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(feature = "std", target_arch = "x86_64"))]
         {
             let avx2 = std::is_x86_feature_detected!("avx2")
                 && std::is_x86_feature_detected!("bmi1");
@@ -291,7 +294,20 @@ impl HostIsaCaps {
                 aarch64_neon: false,
             }
         }
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(not(feature = "std"), target_arch = "x86_64"))]
+        {
+            let avx2 = cfg!(target_feature = "avx2") && cfg!(target_feature = "bmi1");
+            let avx512vl = avx2
+                && cfg!(target_feature = "avx512f")
+                && cfg!(target_feature = "avx512vl");
+            Self {
+                arch: TargetArch::X86_64,
+                x86_64_avx2: avx2,
+                x86_64_avx512vl: avx512vl,
+                aarch64_neon: false,
+            }
+        }
+        #[cfg(all(feature = "std", target_arch = "aarch64"))]
         {
             let neon = std::arch::is_aarch64_feature_detected!("neon");
             Self {
@@ -299,6 +315,15 @@ impl HostIsaCaps {
                 x86_64_avx2: false,
                 x86_64_avx512vl: false,
                 aarch64_neon: neon,
+            }
+        }
+        #[cfg(all(not(feature = "std"), target_arch = "aarch64"))]
+        {
+            Self {
+                arch: TargetArch::Aarch64,
+                x86_64_avx2: false,
+                x86_64_avx512vl: false,
+                aarch64_neon: cfg!(target_feature = "neon"),
             }
         }
         #[cfg(target_arch = "wasm32")]

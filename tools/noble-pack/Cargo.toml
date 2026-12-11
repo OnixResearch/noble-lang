@@ -14,6 +14,10 @@ description = "Out-of-TCB single-file page-aligned proof-carrying .npkg containe
 [lints.rust]
 unsafe_code = "forbid"
 
+[features]
+default = ["std"]
+std = ["blake3/std", "serde/std", "serde_json/std"]
+
 [lib]
 name = "noble_pack"
 path = "src/lib.rs"
@@ -21,11 +25,17 @@ path = "src/lib.rs"
 [[bin]]
 name = "noble-pack"
 path = "src/main.rs"
+required-features = ["std"]
+
+[[test]]
+name = "npkg_integration"
+path = "tests/npkg_integration.rs"
+required-features = ["std"]
 
 [dependencies]
-blake3 = "1.8.9"
-serde = { version = "1.0.230", features = ["derive"] }
-serde_json = "1.0.157"
+blake3 = { version = "1.5", default-features = false, features = ["pure"] }
+serde = { version = "1.0", default-features = false, features = ["derive", "alloc"] }
+serde_json = { version = "1.0", default-features = false, features = ["alloc"] }
 
 [profile.dev]
 panic = "unwind"

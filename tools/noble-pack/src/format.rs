@@ -1,5 +1,10 @@
-use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
+use alloc::borrow::ToOwned;
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+use core::fmt;
 
 use serde::{Deserialize, Serialize};
 
@@ -456,7 +461,7 @@ impl fmt::Display for NpkgError {
     }
 }
 
-impl std::error::Error for NpkgError {}
+impl core::error::Error for NpkgError {}
 
 impl From<ElfError> for NpkgError {
     fn from(value: ElfError) -> Self {
@@ -704,7 +709,7 @@ fn decode_nul_padded_str(slice: &[u8], field: &str) -> Result<String, String> {
     if slice[first_nul..].iter().any(|&b| b != 0) {
         return Err(format!("{field} has non-zero bytes after NUL terminator"));
     }
-    std::str::from_utf8(&slice[0..first_nul])
+    core::str::from_utf8(&slice[0..first_nul])
         .map(ToOwned::to_owned)
         .map_err(|e| format!("{field} invalid UTF-8: {e}"))
 }
@@ -1892,7 +1897,7 @@ impl<'de> serde::de::Visitor<'de> for StrictJsonSeed<'_> {
 }
 
 fn parse_strict_metadata_json(metadata_slice: &[u8]) -> Result<NpkgMetadata, NpkgError> {
-    let raw = std::str::from_utf8(metadata_slice)
+    let raw = core::str::from_utf8(metadata_slice)
         .map_err(|e| NpkgError::InvalidMetadataJson(format!("metadata not valid UTF-8: {e}")))?;
     let mut dup_key = None;
     let mut de = serde_json::Deserializer::from_str(raw);
