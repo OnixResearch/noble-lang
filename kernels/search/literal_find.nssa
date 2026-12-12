@@ -7,13 +7,17 @@
 // per-byte zero masks (no carries between bytes), then confirms candidates byte by byte.
 //
 // ABI (System V AMD64, StoreWorld 4-arg):
-//   rdi = %ctx : u8* (128 B): [0..8) needle length L (1..=64, u64 LE), [8..8+L) needle
-//   rsi = %io  : u8* (haystack; only [0, len) is read)
+//   rdi = %ctx : u8* (only [0, 72) is read, nothing is written): [0..8) needle length L
+//                (1..=64, u64 LE), [8..8+L) needle
+//   rsi = %io  : u8* (haystack; only [0, len) is read, nothing is written)
 //   rdx = %op  : i64 (1 = FIND; any other op returns -44)
 //   rcx = %len : i64 (haystack length, 0 <= len <= 65536 unsigned, else returns -1)
 //   rax        : i64 (offset of the first match, -2 if none, -1 bad len or needle, -44 bad op)
-@pre writable_const 0 128
-@pre writable_const 1 65536
+//
+// Entry precondition: what a caller must provide, and all that a proof may assume. Both buffers
+// are read-only, and the haystack is only as long as the caller says it is.
+@pre readable_const 0 72
+@pre readable_slice 1 3 65536
 fn noble_literal_find(buf.u8 %ctx, buf.u8 %io, %op: i64, %len: i64) -> i64 {
   %c0 = const 0
   %c1 = const 1
