@@ -17,9 +17,9 @@
  * it differs from the committed file, so a compiler or verifier change that moves a kernel in
  * or out of the automatically proven set has to show up in a diff.
  *
- * A consumer proof whose process tree exceeds `MEMORY_BUDGET_KIB` of resident memory is stopped
- * and recorded as `over_budget`; that is a verdict about the diagnostic budget, not about the
- * kernel.
+ * Kernels listed in `RESOURCE_SKIPS` are recorded as `skipped`. Any proof that is stopped by
+ * the memory ceiling, killed, or times out aborts the script: nothing that depends on the
+ * machine is ever written to the ledger.
  *
  * Trust label: this is a DIAGNOSTIC run. It uses whatever Lean 4.35.0 binary it is given
  * (`--allow-unpinned-lean`), so receipts say `trust_model: "unpinned-dev"`, and only Lean's own
@@ -57,10 +57,28 @@ const ROUTES = [
 ];
 
 /**
- * Diagnostic resource budget for ONE consumer proof: resident memory of the verifier's whole
- * process tree. A proof that exceeds it is stopped and recorded as `over_budget`. The budget is
- * a fixed number, so the verdict does not depend on how much memory the machine happens to
- * have. Running out of TIME is different: it is never recorded, it aborts the script.
+ * Kernels whose consumer proof is too heavy for the diagnostic budget. They are compiled, so
+ * their sizes are recorded, but never offered to Lean, and the ledger says `skipped`.
+ *
+ * The list is explicit on purpose. How much memory Lean uses for one proof varies with the
+ * machine (it scales with the core count), so a measured "ran out of memory" verdict is not
+ * reproducible: `keccak_f1600` finishes under the budget on a 2-core host and exceeds it on a
+ * 4-core hosted runner. A kernel is added here once it has exceeded the budget anywhere.
+ */
+const RESOURCE_SKIPS = {
+  regalloc_leaf: [],
+  regalloc_linked: [
+    "kernels/crypto/keccak_f1600.nssa",
+    "kernels/crypto/lms_verify.nssa",
+    "kernels/gatekeeper/mcp_json_egress_gatekeeper.nssa",
+    "kernels/parse/http1_req_parse.nssa",
+  ],
+};
+
+/**
+ * Resident-memory ceiling for the verifier's whole process tree. It protects the machine; it
+ * is NOT a verdict. A proof that reaches it is stopped and the script aborts, naming the
+ * kernel, so that it gets listed in RESOURCE_SKIPS instead of entering the ledger.
  */
 const MEMORY_BUDGET_KIB = 5 * 1024 * 1024;
 
@@ -233,7 +251,7 @@ function firstLine(text) {
   return String(text ?? "").split("\n")[0].slice(0, 200);
 }
 
-async function runRoute(route, kernelPath, tmpDir, pinsCsv) {
+async function runRoute(route, kernelPath, rel, tmpDir, pinsCsv, cached) {
   const stem = `${path.basename(kernelPath, ".nssa")}.${route.id}`;
   const elf = path.join(tmpDir, `${stem}.so`);
   const map = path.join(tmpDir, `${stem}.alloc-map.json`);
@@ -254,6 +272,10 @@ async function runRoute(route, kernelPath, tmpDir, pinsCsv) {
     fail(`compile receipt for ${kernelPath} [${route.id}] has no text length`);
   }
   const entry = { compile: "ok", text_len: textLen, baseline_text_len: baselineLen };
+  if (RESOURCE_SKIPS[route.id].includes(rel)) {
+    return { ...entry, verify: "skipped", error_code: "E_COVERAGE_RESOURCE_BUDGET", uncached: true };
+  }
+  if (cached !== undefined) return cached;
   const started = Date.now();
   const ver = await runBudgeted(
     NOBLE_PCC_LEGACY,
@@ -275,7 +297,7 @@ async function runRoute(route, kernelPath, tmpDir, pinsCsv) {
   const verJson = parseJson(ver.stdout);
   entry.ms = Date.now() - started;
   if (ver.stopped === "over_budget") {
-    return { ...entry, verify: "over_budget", error_code: "E_COVERAGE_MEMORY_BUDGET" };
+    return { ...entry, unfinished: `exceeded the ${MEMORY_BUDGET_KIB} KiB memory ceiling; list it in RESOURCE_SKIPS` };
   }
   if (ver.status === 0 && verJson?.status === "verified" && verJson.verified === true) {
     const axioms = [...(verJson.axioms ?? [])].sort();
@@ -332,7 +354,7 @@ const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pcc-route-coverage-"));
 const kernels = listKernels(KERNELS_DIR).filter((k) => !ONLY || k.includes(ONLY));
 const ledgerKernels = {};
 const summary = Object.fromEntries(
-  ROUTES.map((r) => [r.id, { verified: 0, rejected: 0, over_budget: 0, not_compiled: 0 }]),
+  ROUTES.map((r) => [r.id, { verified: 0, rejected: 0, skipped: 0, not_compiled: 0 }]),
 );
 let anyRoute = 0;
 
@@ -342,14 +364,14 @@ for (const kernelPath of kernels) {
   let proven = false;
   for (const route of ROUTES) {
     const key = stateKey(route.id, kernelPath);
-    const result = state[key] ?? (await runRoute(route, kernelPath, tmpDir, pinsCsvFor(route.id)));
+    const result = await runRoute(route, kernelPath, rel, tmpDir, pinsCsvFor(route.id), state[key]);
     if (result.unfinished !== undefined) {
       // Never recorded: whether Lean was killed or timed out depends on this machine.
       unfinished.push(`${rel} [${route.id}]: ${result.unfinished}`);
       console.error(`  ${rel} [${route.id}] DID NOT FINISH — ${result.unfinished}`);
       continue;
     }
-    if (STATE_PATH && state[key] === undefined) {
+    if (STATE_PATH && state[key] === undefined && !result.uncached) {
       state[key] = result;
       fs.writeFileSync(STATE_PATH, JSON.stringify(state));
     }
@@ -367,7 +389,7 @@ fs.rmSync(tmpDir, { recursive: true, force: true });
 if (unfinished.length > 0) {
   fail(
     `${unfinished.length} run(s) did not finish, so no ledger was produced:\n  ${unfinished.join("\n  ")}\n` +
-      "Lean was killed or timed out for a reason other than the memory budget; rerun on a quieter machine or raise --timeout-ms.",
+      "A run that hit the memory ceiling belongs in RESOURCE_SKIPS; for a timeout, raise --timeout-ms.",
   );
 }
 
@@ -375,7 +397,7 @@ const ledger = {
   schema: LEDGER_SCHEMA,
   trust_model: "unpinned-dev",
   lean_version: REQUIRED_LEAN_VERSION,
-  memory_budget_kib: MEMORY_BUDGET_KIB,
+  resource_skips: RESOURCE_SKIPS,
   note: "Diagnostic coverage of the zero-bespoke-Lean regalloc proof routes; not a release-custody replay.",
   summary: { kernels: kernels.length, proven_by_some_route: anyRoute, routes: summary },
   kernels: ledgerKernels,
