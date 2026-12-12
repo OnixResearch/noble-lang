@@ -22,15 +22,14 @@ import {
   currentGitCommit,
   findNoblePackBin,
   findWitnessCheckBin,
-  loadWitnessSelfDisclosure,
   makeDeterministicFactorySigner,
   materializeProfile,
   packLibNobleCryptoNpkg,
   parseCliArgs,
   preconditionImplies,
   REPO_ROOT,
-  signBoundaryPackageEnvelope,
-  signSymbolReceiptBundle,
+  AUTHENTICATED_BYTES_TIER,
+  buildBoundaryPackageEnvelopeV2,
   verifyDossier,
 } from "./lib.mjs";
 
@@ -168,7 +167,9 @@ const manifest = {
   schema: "noble-crypto-so-manifest/v1",
   library_name: "libnoble_poly1305_candidate.so",
   git_commit: currentGitCommit(),
-  verification_tier: "T1_NATIVE_BYTES",
+  verification_tier: AUTHENTICATED_BYTES_TIER,
+  evidence_scope: "authenticated_bytes_no_consumer_certification",
+  semantic_admission: false,
   isa_required: cand.isaRequired,
   kernel_count: symbolLayout.length,
   spec_id: frozenSpecId,
@@ -219,24 +220,19 @@ fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + "\n");
 
 const witnessBin = findWitnessCheckBin();
 const packBin = findNoblePackBin();
-const disclosure = loadWitnessSelfDisclosure(witnessBin);
 const signer = makeDeterministicFactorySigner();
 const pubkeyHex = signer.publicKeyHex();
 
-const envelope = signBoundaryPackageEnvelope(signer, 0, manifest, cand.id);
+const envelope = buildBoundaryPackageEnvelopeV2(signer, 0, manifest);
 const approvalPath = path.join(workDir, "candidate-approval.json");
 fs.writeFileSync(approvalPath, JSON.stringify(envelope, null, 2) + "\n");
-
-const symBundle = signSymbolReceiptBundle(signer, 1, envelope, manifest, disclosure);
-const witnessPath = path.join(workDir, "candidate-witness.json");
-fs.writeFileSync(witnessPath, JSON.stringify(symBundle, null, 2) + "\n");
 
 const npkgOutPath = path.join(workDir, "candidate.npkg");
 const packed = packLibNobleCryptoNpkg({
   soPath,
   manifestPath,
   outPath: npkgOutPath,
-  witnessPath,
+  witnessPath: null,
   approvalPath,
   noblePackBin: packBin,
 });
@@ -272,16 +268,18 @@ if (verifyRun.status !== 0) {
 const witnessVerdict = JSON.parse(verifyRun.stdout);
 const witnessOk =
   witnessVerdict.schema === "noble-witness-check-npkg/v1" &&
+  witnessVerdict.status === "authenticated_unreplayed" &&
+  witnessVerdict.authenticated === true &&
+  witnessVerdict.admitted === false &&
+  witnessVerdict.verified === false &&
   witnessVerdict.npkg_blake3 === packed.npkgBlake3 &&
   witnessVerdict.so_blake3 === soBlake3 &&
   witnessVerdict.exec_text_blake3 === textBlake3 &&
   witnessVerdict.unverified_text_bytes === 0 &&
   witnessVerdict.wx_clean === true &&
   witnessVerdict.exported_symbol_count === 1 &&
-  witnessVerdict.verified_symbol_count === 1 &&
-  witnessVerdict.symbol_receipts?.verified_symbol_count === 1 &&
-  witnessVerdict.symbol_receipts?.all_exported_symbols_bound === true &&
-  witnessVerdict.symbol_receipts?.nanoda_stack_size_bytes === 8388608;
+  witnessVerdict.verified_symbol_count === 0 &&
+  (witnessVerdict.symbol_receipts ?? null) === null;
 
 writeAndReport({
   schema: "noble-rsi-stage2-verify-subsume/v1",
@@ -325,8 +323,8 @@ writeAndReport({
     unverified_text_bytes: witnessVerdict.unverified_text_bytes,
     wx_clean: witnessVerdict.wx_clean,
     exported_symbol_count: witnessVerdict.exported_symbol_count,
+    authenticated_symbol_count: witnessVerdict.authenticated_symbol_count,
     verified_symbol_count: witnessVerdict.verified_symbol_count,
-    all_exported_symbols_bound: witnessVerdict.symbol_receipts?.all_exported_symbols_bound,
-    nanoda_stack_size_bytes: witnessVerdict.symbol_receipts?.nanoda_stack_size_bytes,
+    semantic_admission: false,
   },
 });

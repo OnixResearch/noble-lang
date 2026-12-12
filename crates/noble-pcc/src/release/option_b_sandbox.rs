@@ -1503,7 +1503,7 @@ pub enum OptionBExpectedDefValue {
     /// (referenced by the target theorem) or behavioral spec `thm` type AST (referencing a bound
     /// artifact/program constant from the target theorem) to its frozen `expected_ast_blake3`.
     ///
-    /// Required to earn `VerificationDepth::SpecVerified` (otherwise `CompilationVerified`).
+    /// A declaration pin is not a behavioral relation and never elevates generic exports.
     BehavioralSpecAstDigest {
         expected_ast_blake3: [u8; 32],
     },
@@ -1636,6 +1636,8 @@ const PINNED_OPTB_STORE_WORLD_ALLOWED_DECLS: &[(&str, &str)] = &[
     ("X86_64StoreWorldSem.swStaticStackBound", "2587b714fc88a95d4379767986e6c85987bbd1ea5a12e474809f72ef32eb89cc"),
     ("X86_64StoreWorldSem.checkSWEntryPreSat", "d4f7078bb58ade784fc7f6faced4a194fbeb08940fd2f4041215e480e9bb6cea"),
     ("X86_64StoreWorldSem.checkSWEntryPreSat_sound", "6c3d16e49dd8b1ecb3d32dbf9e1dc93d37c1b227f96045286e7a2c1e09b878fc"),
+    // A stack-bound witness imports the full theorem directly, without the weaker wrapper.
+    ("X86_64StoreWorldSem.checkSWEntryPreSat_sound_full", "10b1332106f4ff999d32646ed31e8f1c3672e4fc2a817db529f42263d9f6d1cc"),
     ("X86_64StoreWorldSem.SWProgSafe", "eb596aa09e5b07360ee00f3448cd18dd2335333c42c671fe3eb68003d1344ed5"),
     ("X86_64StoreWorldSem.SWStmtSafe", "52b1f28316eb2db60dfcb31639f511b3aabcd8e9f45f90740cafbb302bda961d"),
     ("X86_64StoreWorldSem.SWStmtSafe.eq_11", "fcf2564699dbe8870881d6c0840c14ad5bf8c296980a6fcf39c36905de31894e"),
@@ -1784,6 +1786,14 @@ const PINNED_OPTB_NOBLE_BASE_DEFS_REQUIRED_DECLS: &[(&str, &str)] = &[
 
 const PINNED_OPTB_NOBLE_BASE_DEFS_ALLOWED_DECLS: &[(&str, &str)] = &[
     ("NobleBaseDefs.evalStoreWorldStmt.eq_13", "ded978538288b02e0c45861038dc82206b462c109861c31a29cf120ded78bfea"),
+    // Optional to unrelated exports, required by the exact execution/trace roots.
+    // Transitive declaration digests cover both proposition bodies and their dependencies.
+    ("NobleReflectiveParseByteProof.parseGate1ExecObligation", "ee3b8cc6784613c3206a7e49d993cf9480bbe3caab5a371ffde179f3f2c69eaa"),
+    ("NobleReflectiveParseByteProof.parseGate2ExecObligation", "0931035a826c28a1c4838183118d619b703659a7f93aeb881dd70af4bd6cc6ec"),
+    ("NobleReflectiveParseByteProof.parseGatesCtObligation", "8bca9e12e42912abe8ee04c2fa2a39ee78782e5d19d696689bc50edcf0f08d08"),
+    ("Aarch64Blake3ByteProof.aarch64Blake3Op1Obligation", "44c1b5cf44f0f8fd50fdaaf6250446a9fb857c0053b598cc543a01a79f6fe0dd"),
+    ("Aarch64Blake3ByteProof.aarch64Blake3Op2Obligation", "fb13892df6892cd9726c5d540fbb63f2627d16c9381c44b492736f308290d6a3"),
+    ("Aarch64Blake3ByteProof.aarch64Blake3CtObligation", "003d79cd6766ae84ac5aa8eafc97932a964e108e4d110fdbf51a2ab679a67f95"),
 ];
 
 impl OptionBPinnedBaseClosure {
@@ -3810,28 +3820,23 @@ pub(super) fn preverify_base_dag(
     })
 }
 
-/// Streaming bounded-memory (`< 256 MiB`) consumer-owned external verifier over a pre-sealed
-/// `0o400` [`SealedExportFile`] with explicit [`OptionBStatementAuthority`].
-pub fn verify_option_b_export_file_with_authority(
-    sealed: &SealedExportFile,
-    binding: &OptionBTargetBinding,
-    expected_prop: &OptionBExprAst,
-    pinned_base: &OptionBPinnedBaseClosure,
-    authority: OptionBStatementAuthority,
-) -> Result<VerifiedOptionBExport, ReleaseDenial> {
-    let dag = OptionBExportDag::parse_sealed(sealed)?;
-    audit_parsed_dag_with_authority(&dag, sealed, binding, expected_prop, pinned_base, authority, None)
+/// A label is not evidence of provenance. Only the sealed builder can supply a consumer statement.
+pub(super) enum Statement<'a> {
+    External(&'a OptionBTargetBinding, &'a OptionBExprAst),
+    Consumer(&'a super::option_b_stmt_builder::ConsumerBuiltObligation),
 }
 
-pub(super) fn audit_parsed_dag_with_authority(
+pub(super) fn audit_parsed_dag(
     dag: &OptionBExportDag,
     sealed: &SealedExportFile,
-    binding: &OptionBTargetBinding,
-    expected_prop: &OptionBExprAst,
+    statement: Statement<'_>,
     pinned_base: &OptionBPinnedBaseClosure,
-    authority: OptionBStatementAuthority,
     preverified: Option<&PreverifiedBaseAudit>,
 ) -> Result<VerifiedOptionBExport, ReleaseDenial> {
+    let (binding, expected_prop, authority, verification_depth) = match statement {
+        Statement::External(b, p) => (b, p, OptionBStatementAuthority::LegacyCallerSupplied, VerificationDepth::StatementChecked),
+        Statement::Consumer(b) => (b.binding(), b.expected_theorem_ast(), b.authority(), b.depth()),
+    };
     let OptionBTargetBinding {
         spec_id, contract_id, abi_id, candidate_ssa_blake3, artifact_blake3,
         ref theorem_name, ref expected_defs,
@@ -4006,14 +4011,9 @@ pub(super) fn audit_parsed_dag_with_authority(
                     return Err(bind_err(format!("consumer-bound def `{name}` has non-empty universe levelParams")));
                 }
                 let val_id = def.value_expr.ok_or_else(|| bind_err(format!("consumer-bound def `{name}` has no value expression")))?;
-                if let Err(err) = dag.verify_exact_ast(val_id, ast, 0) {
-                    return Err(match authority {
-                        OptionBStatementAuthority::ConsumerGenerated => {
-                            ReleaseDenial::new(E_OPTB_EXPECTED_DEF_VALUE_MISMATCH, format!("consumer-bound def `{name}` value AST mismatch: {}", err.message))
-                        }
-                        OptionBStatementAuthority::LegacyCallerSupplied => err,
-                    });
-                }
+                dag.verify_exact_ast(val_id, ast, 0).map_err(|err| ReleaseDenial::new(
+                    E_OPTB_EXPECTED_DEF_VALUE_MISMATCH, format!("bound def `{name}` value AST mismatch: {}", err.message),
+                ))?;
                 check_prelude_deps(def.type_expr, name)?;
                 check_prelude_deps(val_id, name)?;
                 value_bound_consts.insert(key);
@@ -4061,6 +4061,13 @@ pub(super) fn audit_parsed_dag_with_authority(
                 if let Some(def) = dag.get_def(key) {
                     if def.lp_len != 0 { return Err(bind_err(format!("behavioral spec def `{name}` has non-empty universe levelParams"))); }
                     let val_id = def.value_expr.ok_or_else(|| bind_err(format!("behavioral spec def `{name}` has no value expression")))?;
+                    if authority == OptionBStatementAuthority::ConsumerGenerated {
+                        for id in [def.type_expr, val_id] {
+                            if !dag.collect_nonbase_const_refs(id, &authorized_base)?.is_empty() {
+                                return Err(bind_err(format!("frozen specification `{name}` must depend only on pinned semantics")));
+                            }
+                        }
+                    }
                     check_prelude_deps(def.type_expr, name)?;
                     check_prelude_deps(val_id, name)?;
                     let actual_b3 = dag.expr_merkle_digest(val_id)?;
@@ -4072,6 +4079,9 @@ pub(super) fn audit_parsed_dag_with_authority(
                     exact_def_val_ids.push((format!("{name}:type"), def.type_expr));
                     spec_def_keys.push((name.clone(), key));
                 } else if let Some(cthm) = dag.get_thm(key) {
+                    if authority == OptionBStatementAuthority::ConsumerGenerated {
+                        return Err(bind_err(format!("frozen specification `{name}` must be a definition")));
+                    }
                     if cthm.lp_len != 0 { return Err(ReleaseDenial::new("E_OPTB_POLYMORPHIC_THEOREM", format!("behavioral spec theorem `{name}` has non-empty universe levelParams"))); }
                     check_prelude_deps(cthm.type_expr, name)?;
                     let actual_b3 = dag.expr_merkle_digest(cthm.type_expr)?;
@@ -4102,15 +4112,11 @@ pub(super) fn audit_parsed_dag_with_authority(
         }
     }
 
-    // Soundness Audit H1 closure: grant `SpecVerified` ONLY when a verified behavioral spec def
-    // is referenced by the target theorem OR a verified behavioral spec theorem is connected to
-    // value-bound target constants with zero unbound non-base constants of its own.
-    let mut has_connected_behavioral_spec = false;
+    // Connectivity is a rejection check, never a reason to promote a proposition.
     for (spec_name, spec_key) in &spec_def_keys {
         if !target_nonbase_refs.contains(spec_key) {
             return Err(ReleaseDenial::new(E_OPTB_SPEC_BINDING_DISCONNECTED, format!("behavioral spec def `{spec_name}` is not referenced by target theorem `{theorem_name}`")));
         }
-        has_connected_behavioral_spec = true;
     }
     for (spec_name, spec_ty_id) in &spec_thm_exprs {
         let spec_refs = dag.collect_nonbase_const_refs(*spec_ty_id, &authorized_base)?;
@@ -4122,9 +4128,7 @@ pub(super) fn audit_parsed_dag_with_authority(
         if !spec_refs.iter().any(|dep| target_nonbase_refs.contains(dep)) {
             return Err(ReleaseDenial::new(E_OPTB_SPEC_BINDING_DISCONNECTED, format!("behavioral spec theorem `{spec_name}` does not share any value-bound constant with target theorem `{theorem_name}`")));
         }
-        has_connected_behavioral_spec = true;
     }
-    let verification_depth = if has_connected_behavioral_spec { VerificationDepth::SpecVerified } else { VerificationDepth::CompilationVerified };
     Ok(VerifiedOptionBExport {
         sealed: sealed.clone(), base_closure_blake3: pinned_base.closure_blake3(), target_theorem_ast_blake3,
         dag_decl_count: dag.all_decls.len(), dag_top_level_decl_count: dag.top_level_decl_count, format_version,
@@ -4141,7 +4145,8 @@ pub(super) fn audit_parsed_dag_with_authority(
 pub fn verify_option_b_export_file(
     sealed: &SealedExportFile, binding: &OptionBTargetBinding, expected_prop: &OptionBExprAst, pinned_base: &OptionBPinnedBaseClosure,
 ) -> Result<VerifiedOptionBExport, ReleaseDenial> {
-    verify_option_b_export_file_with_authority(sealed, binding, expected_prop, pinned_base, OptionBStatementAuthority::LegacyCallerSupplied)
+    let dag = OptionBExportDag::parse_sealed(sealed)?;
+    audit_parsed_dag(&dag, sealed, Statement::External(binding, expected_prop), pinned_base, None)
 }
 
 /// Stream any `Read` source directly into a `0o400` [`SealedExportFile`] (enforcing `max_export_bytes`
@@ -4153,13 +4158,12 @@ pub fn verify_option_b_export_reader<R: std::io::Read>(
     verify_option_b_export_file(&sealed, binding, expected_prop, pinned_base)
 }
 
-/// Clean, consumer-owned external verifier for Option B raw NDJSON exports with explicit
-/// [`OptionBStatementAuthority`].
-pub fn verify_option_b_export_with_authority(
-    raw_ndjson: &[u8], binding: &OptionBTargetBinding, expected_prop: &OptionBExprAst, pinned_base: &OptionBPinnedBaseClosure, authority: OptionBStatementAuthority,
+pub(super) fn verify_statement(
+    raw_ndjson: &[u8], statement: Statement<'_>, pinned_base: &OptionBPinnedBaseClosure,
 ) -> Result<VerifiedOptionBExport, ReleaseDenial> {
     let sealed = SealedExportFile::from_reader(std::io::Cursor::new(raw_ndjson), raw_ndjson.len().max(1))?;
-    verify_option_b_export_file_with_authority(&sealed, binding, expected_prop, pinned_base, authority)
+    let dag = OptionBExportDag::parse_sealed(&sealed)?;
+    audit_parsed_dag(&dag, &sealed, statement, pinned_base, None)
 }
 
 /// Clean, consumer-owned external verifier for Option B raw NDJSON exports.
@@ -6598,7 +6602,8 @@ theorem optb_target_prop : Nat.add (Nat.succ Nat.zero) (Nat.succ Nat.zero) = Nat
         });
         let err4 = verify_option_b_export(&raw, &with_def_ast, &expected, &base)
             .expect_err("mismatched ExactDefValueAst must fail closed");
-        assert_eq!(err4.code, "E_OPTB_PROPOSITION_MISMATCH");
+        assert_eq!(err4.code, E_OPTB_EXPECTED_DEF_VALUE_MISMATCH);
+        assert!(err4.message.contains("`noble_optb_spec_id` value AST mismatch"));
     }
 
     #[test]
@@ -8080,32 +8085,30 @@ theorem optb_target_prop : Nat.add (Nat.succ Nat.zero) (Nat.succ Nat.zero) = Nat
             name: "demoProg".to_string(),
             expected: OptionBExpectedDefValue::ExactDefValueAst(OptionBExprAst::NatVal("42".to_string())),
         });
-        let err_redefined = verify_option_b_export_with_authority(
+        let err_redefined = verify_option_b_export(
             &raw,
             &real_prog_binding,
             &expected_prop,
             &base,
-            OptionBStatementAuthority::ConsumerGenerated,
         )
         .expect_err("redefined backdoored prog MUST fail closed");
         assert_eq!(err_redefined.code, E_OPTB_EXPECTED_DEF_VALUE_MISMATCH, "err={err_redefined}");
 
-        // 4. Positive control: every non-base const bound to its genuine value passes with
-        //    honest `VerificationDepth::CompilationVerified` (no behavioral spec bound).
+        // Binding every constant does not establish translation.
         let mut genuine_binding = binding;
         genuine_binding.expected_defs.push(OptionBExpectedDef {
             name: "demoProg".to_string(),
             expected: OptionBExpectedDefValue::ExactDefValueAst(OptionBExprAst::NatVal("999".to_string())),
         });
-        let verified = verify_option_b_export_with_authority(
+        let verified = verify_option_b_export(
             &raw,
             &genuine_binding,
             &expected_prop,
             &base,
-            OptionBStatementAuthority::ConsumerGenerated,
         )
         .expect("fully value-bound export must pass");
-        assert_eq!(verified.verification_depth(), VerificationDepth::CompilationVerified);
+        assert_eq!(verified.verification_depth(), VerificationDepth::StatementChecked);
+        assert_eq!(verified.statement_authority(), OptionBStatementAuthority::LegacyCallerSupplied);
     }
 
     #[test]
@@ -8138,10 +8141,10 @@ theorem optb_target_prop : Nat.add (Nat.succ Nat.zero) (Nat.succ Nat.zero) = Nat
             vec![list_u8_ast, c_ast(art_def), c_ast(art_def)],
         );
 
-        // 1. Without BehavioralSpecAstDigest -> strictly `CompilationVerified`.
+        // A single reflexive proposition is not a translation theorem.
         let v_comp = verify_option_b_export(&raw, &binding, &expected_prop, &base)
-            .expect("compilation-only export passes");
-        assert_eq!(v_comp.verification_depth(), VerificationDepth::CompilationVerified);
+            .expect("exact statement passes");
+        assert_eq!(v_comp.verification_depth(), VerificationDepth::StatementChecked);
         let thm_ast_b3 = v_comp.target_theorem_ast_blake3();
 
         // 2. Wrong behavioral spec digest -> fails closed with `E_OPTB_EXPECTED_DEF_VALUE_MISMATCH`.
@@ -8173,7 +8176,7 @@ theorem optb_target_prop : Nat.add (Nat.succ Nat.zero) (Nat.succ Nat.zero) = Nat
             .expect_err("disconnected spec def must fail closed");
         assert_eq!(err_disconn.code, E_OPTB_SPEC_BINDING_DISCONNECTED);
 
-        // 4. Connected behavioral spec theorem with matching digest -> earns `SpecVerified`!
+        // Two theorems sharing the same byte-list equality still do not prove execution.
         let mut spec_binding = binding;
         spec_binding.expected_defs.push(OptionBExpectedDef {
             name: "behavioral_spec_thm".to_string(),
@@ -8182,8 +8185,8 @@ theorem optb_target_prop : Nat.add (Nat.succ Nat.zero) (Nat.succ Nat.zero) = Nat
             },
         });
         let v_spec = verify_option_b_export(&raw, &spec_binding, &expected_prop, &base)
-            .expect("connected behavioral spec theorem must earn SpecVerified");
-        assert_eq!(v_spec.verification_depth(), VerificationDepth::SpecVerified);
+            .expect("the pinned companion is present");
+        assert_eq!(v_spec.verification_depth(), VerificationDepth::StatementChecked);
     }
 
     #[test]

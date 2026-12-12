@@ -16,9 +16,9 @@ use super::custody::{
     PinnedToolchain, ReleaseDenial, RELEASE_NANODA_STACK_BYTES, RELEASE_TRUST_MODEL,
 };
 use super::option_b_sandbox::{
-    audit_parsed_dag_with_authority, encode_hex32, preverify_base_dag,
+    audit_parsed_dag, encode_hex32, preverify_base_dag,
     replay_sealed_export_triple_kernel_raw, ConRonJobs, FrozenBaseExportDag, OptionBExportDag,
-    OptionBExprAst, OptionBPinnedBaseClosure, OptionBReplayVerdict, OptionBStatementAuthority,
+    OptionBExprAst, OptionBPinnedBaseClosure, OptionBReplayVerdict, Statement,
     OptionBTargetBinding, PreverifiedBaseAudit, SealedExportFile, VerifiedOptionBExport,
 };
 
@@ -57,7 +57,7 @@ pub struct VerifiedBaseExportCheckpoint {
 }
 
 /// Private-constructor, zero-`Deserialize` delta audit witness + structured telemetry returned by
-/// [`VerifiedBaseExportCheckpoint::verify_candidate_export_file_with_authority`].
+/// [`VerifiedBaseExportCheckpoint::verify_candidate_export_file`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeltaExportAudit {
     verified: VerifiedOptionBExport, base_decl_count: usize, delta_decl_count: usize,
@@ -169,7 +169,7 @@ impl VerifiedBaseExportCheckpoint {
     fn verify_after_prefix<R: Read>(
         &self, candidate_sealed: &SealedExportFile, delta_reader: R, prefix_auth_us: u64,
         binding: &OptionBTargetBinding, expected_prop: &OptionBExprAst,
-        pinned_base: &OptionBPinnedBaseClosure, authority: OptionBStatementAuthority, now_us: &dyn Fn() -> u64,
+        pinned_base: &OptionBPinnedBaseClosure, now_us: &dyn Fn() -> u64,
     ) -> Result<DeltaExportAudit, ReleaseDenial> {
         let (t_delta, mut dag, mut hashing_reader) = (now_us(), OptionBExportDag::fork_from_frozen(&self.frozen_dag), HashingReader::new(delta_reader));
         let (_, _) = dag.parse_ndjson_lines_into(&mut hashing_reader, self.frozen_dag.line_count)?;
@@ -178,7 +178,7 @@ impl VerifiedBaseExportCheckpoint {
         if delta_byte_len != expected_delta_len {
             return Err(ReleaseDenial::new(E_OPTB_DELTA_PREFIX_MISMATCH, format!("candidate delta byte count {delta_byte_len} != expected {expected_delta_len}")));
         }
-        let verified = audit_parsed_dag_with_authority(&dag, candidate_sealed, binding, expected_prop, pinned_base, authority, Some(&self.preverified))?;
+        let verified = audit_parsed_dag(&dag, candidate_sealed, Statement::External(binding, expected_prop), pinned_base, Some(&self.preverified))?;
         let (delta_audit_us, delta_decl_count, delta_top_level_decl_count) = (
             now_us().saturating_sub(t_delta), verified.dag_decl_count().saturating_sub(self.base_decl_count),
             verified.dag_top_level_decl_count().saturating_sub(self.base_top_level_decl_count),
@@ -193,7 +193,7 @@ impl VerifiedBaseExportCheckpoint {
     pub fn verify_candidate_export_file_with_clock(
         &self, candidate_sealed: &SealedExportFile, binding: &OptionBTargetBinding,
         expected_prop: &OptionBExprAst, pinned_base: &OptionBPinnedBaseClosure,
-        authority: OptionBStatementAuthority, now_us: &dyn Fn() -> u64,
+        now_us: &dyn Fn() -> u64,
     ) -> Result<DeltaExportAudit, ReleaseDenial> {
         let actual_closure = pinned_base.closure_blake3();
         if actual_closure != self.base_closure_blake3 {
@@ -208,21 +208,14 @@ impl VerifiedBaseExportCheckpoint {
         if actual_prefix != self.prefix_blake3 {
             return Err(ReleaseDenial::new(E_OPTB_DELTA_PREFIX_MISMATCH, format!("candidate export base prefix BLAKE3 `{}` disagrees with checkpoint `{}`", encode_hex32(&actual_prefix), encode_hex32(&self.prefix_blake3))));
         }
-        self.verify_after_prefix(candidate_sealed, file, now_us().saturating_sub(t_prefix), binding, expected_prop, pinned_base, authority, now_us)
-    }
-
-    pub fn verify_candidate_export_file_with_authority(
-        &self, candidate_sealed: &SealedExportFile, binding: &OptionBTargetBinding,
-        expected_prop: &OptionBExprAst, pinned_base: &OptionBPinnedBaseClosure, authority: OptionBStatementAuthority,
-    ) -> Result<DeltaExportAudit, ReleaseDenial> {
-        self.verify_candidate_export_file_with_clock(candidate_sealed, binding, expected_prop, pinned_base, authority, &|| 0)
+        self.verify_after_prefix(candidate_sealed, file, now_us().saturating_sub(t_prefix), binding, expected_prop, pinned_base, now_us)
     }
 
     pub fn verify_candidate_export_file(
         &self, candidate_sealed: &SealedExportFile, binding: &OptionBTargetBinding,
         expected_prop: &OptionBExprAst, pinned_base: &OptionBPinnedBaseClosure,
     ) -> Result<DeltaExportAudit, ReleaseDenial> {
-        self.verify_candidate_export_file_with_authority(candidate_sealed, binding, expected_prop, pinned_base, OptionBStatementAuthority::LegacyCallerSupplied)
+        self.verify_candidate_export_file_with_clock(candidate_sealed, binding, expected_prop, pinned_base, &|| 0)
     }
 
     pub fn verify_candidate_export_bytes(
@@ -295,7 +288,7 @@ impl BaseExportCheckpointCache {
     pub fn verify_candidate_export_file_with_clock(
         &mut self, candidate_sealed: &SealedExportFile, binding: &OptionBTargetBinding,
         expected_prop: &OptionBExprAst, pinned_base: &OptionBPinnedBaseClosure,
-        authority: OptionBStatementAuthority, now_us: &dyn Fn() -> u64,
+        now_us: &dyn Fn() -> u64,
     ) -> Result<DeltaExportAudit, ReleaseDenial> {
         let closure_b3 = pinned_base.closure_blake3();
         let prefix_lens: BTreeSet<u64> = self.entries.iter().filter(|(k, _)| k.base_closure_blake3 == closure_b3).map(|(_, (_, ckpt))| ckpt.prefix_byte_len()).collect();
@@ -317,10 +310,10 @@ impl BaseExportCheckpointCache {
         };
         let Some((_, ckpt)) = self.entries.get(&hit_key) else { self.misses = self.misses.saturating_add(1); return Err(ReleaseDenial::new(E_OPTB_DELTA_PREFIX_MISMATCH, "matched checkpoint absent from cache")); };
         self.hits = self.hits.saturating_add(1);
-        ckpt.verify_after_prefix(candidate_sealed, file, prefix_auth_us, binding, expected_prop, pinned_base, authority, now_us)
+        ckpt.verify_after_prefix(candidate_sealed, file, prefix_auth_us, binding, expected_prop, pinned_base, now_us)
     }
     pub fn verify_candidate_export_file(&mut self, candidate_sealed: &SealedExportFile, binding: &OptionBTargetBinding, expected_prop: &OptionBExprAst, pinned_base: &OptionBPinnedBaseClosure) -> Result<DeltaExportAudit, ReleaseDenial> {
-        self.verify_candidate_export_file_with_clock(candidate_sealed, binding, expected_prop, pinned_base, OptionBStatementAuthority::LegacyCallerSupplied, &|| 0)
+        self.verify_candidate_export_file_with_clock(candidate_sealed, binding, expected_prop, pinned_base, &|| 0)
     }
     pub fn verify_candidate_export_bytes(&mut self, raw_ndjson: &[u8], binding: &OptionBTargetBinding, expected_prop: &OptionBExprAst, pinned_base: &OptionBPinnedBaseClosure) -> Result<DeltaExportAudit, ReleaseDenial> {
         let sealed = SealedExportFile::from_reader(io::Cursor::new(raw_ndjson), raw_ndjson.len().max(1))?;

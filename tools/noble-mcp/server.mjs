@@ -159,7 +159,7 @@ export const MCP_TOOLS = Object.freeze([
   {
     name: 'noble_vermilion_status',
     description:
-      'Run ./scripts/verify-vermilion-core.sh (zero-Z3 Vermilion -> Lean 4 #vrml_audit probe) and return the structured JSON probe report.',
+      'Run ./scripts/verify-vermilion-core.sh (Vermilion -> Lean 4 #vrml_audit probe with solver provenance) and return the structured JSON probe report.',
     inputSchema: {
       type: 'object',
       properties: {

@@ -607,8 +607,10 @@ fn e2e_library_admit_rpc_and_non_exec_library_rejected_for_exec() {
     let lib_path = dir.write("libnoble_test.npkg", &lib_built.bytes);
 
     let admitted = client::request_library_admit(&sock, &lib_path).expect("LibraryAdmit must succeed");
-    assert!(admitted.is_verified);
-    assert!(admitted.is_admitted);
+    assert!(admitted.is_authenticated);
+    assert!(admitted.is_execution_authorized);
+    assert!(!admitted.is_live_replayed);
+    assert!(!admitted.is_independent_kernel_verified);
     assert!(!admitted.is_cache_hit);
     assert_eq!(admitted.exec_text_off, lib_built.exec_text_off);
     assert_eq!(admitted.exec_text_len, lib_built.exec_text_len);

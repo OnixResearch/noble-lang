@@ -9,15 +9,16 @@
  *   - Checks required ISA capabilities BEFORE calling any AVX-512VL / AVX2 / BMI1
  *     symbol so non-AVX-512 hosts (e.g. Intel Alder/Raptor Lake) NEVER crash with
  *     raw SIGILL — instead printing a clear diagnostic and dispatching cleanly to
- *     the highest supported verified slice in `libnoble_crypto_fat.npkg`.
+ *     the highest supported authenticated slice in `libnoble_crypto_fat.npkg`.
  *
- * Exercises THREE shipped proof-carrying bundles:
- *   1. `libnoble_crypto.npkg` (14 symbols, 12,967 B .text, 0 B unverified RX):
+ * Exercises THREE shipped authenticated-byte bundles. Every shipping slice is labelled
+ * AUTHENTICATED_BYTES: exact bytes are authenticated, but no consumer-certified proof is claimed.
+ *   1. `libnoble_crypto.npkg` (14 symbols, 12,967 B .text, 0 B uncovered RX):
  *        - Official BLAKE3 7-round SIMD compression (empty-input KAT + CV + -44)
  *        - RFC 8439 §2.8.2 ChaCha20-Poly1305 AEAD Seal + Open + 1-bit tamper zero-wipe
  *        - NIST FIPS 203 ML-KEM-1024 AVX2 NTT + poly + CT Fujisaki-Okamoto pipeline
  *        - NIST FIPS 204 ML-DSA-87 AVX2 NTT + poly + Alg. 8 verification gate pipeline
- *   2. `libnoble_parse.npkg` (3 symbols, 0 B unverified RX):
+ *   2. `libnoble_parse.npkg` (3 symbols, 0 B uncovered RX):
  *        - RFC 3629 AVX2 UTF-8 validator (`noble_utf8_validate_fast`, 506 B):
  *          valid ASCII/multi-byte/64B+ fast-path + overlong & UTF-16 surrogate rejection
  *        - RFC 9112 HTTP/1.1 anti-smuggling parser (`noble_http1_req_parse`):
@@ -493,7 +494,7 @@ static int run_fat_bundle(const char *path, uint32_t host_caps) {
         return 0;
     }
 
-    /* Verify exact triple-kernel-proved AArch64 T1_NATIVE_BYTES slice BLAKE3 (448 B) */
+    /* Verify exact AArch64 AUTHENTICATED_BYTES slice BLAKE3 (448 B) */
     uint8_t arm_exp_b3[32];
     uint8_t arm_got_b3[32];
     if (!hex2bin("9f06a7b64cfe4824c1dd3a922216294a4a10c0ced9548c6daf69e78460a5ae9a", arm_exp_b3, 32)) {
@@ -502,7 +503,7 @@ static int run_fat_bundle(const char *path, uint32_t host_caps) {
     }
     noble_npkg_blake3((const uint8_t *)p_arm, (size_t)sym_arm->size, arm_got_b3);
     if (memcmp(arm_got_b3, arm_exp_b3, 32) != 0) {
-        fprintf(stderr, "[FAIL] aarch64-neon T1_NATIVE_BYTES slice BLAKE3 mismatch in %s\n", path);
+        fprintf(stderr, "[FAIL] aarch64-neon AUTHENTICATED_BYTES slice BLAKE3 mismatch in %s\n", path);
         noble_npkg_close(&pkg);
         return 0;
     }
@@ -556,7 +557,7 @@ static int run_fat_bundle(const char *path, uint32_t host_caps) {
         }
     }
 
-    printf("[PASS] Multi-ISA Fat Dispatch: x86_64-avx512vl (%u B T1) + x86_64-avx2 (%u B T1) + aarch64-neon (%u B T1_NATIVE_BYTES, BLAKE3 pinned) + wasm32 (%u B \\0asm) + fail-closed\n",
+    printf("[PASS] Multi-ISA Fat Dispatch: x86_64-avx512vl (%u B AUTHENTICATED_BYTES) + x86_64-avx2 (%u B AUTHENTICATED_BYTES) + aarch64-neon (%u B AUTHENTICATED_BYTES, BLAKE3 pinned) + wasm32 (%u B AUTHENTICATED_BYTES \\0asm) + fail-closed\n",
            (unsigned)sym_512->size, (unsigned)sym_avx2->size,
            (unsigned)sym_arm->size, (unsigned)sym_wasm->size);
     noble_npkg_close(&pkg);

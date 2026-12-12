@@ -43,4 +43,4 @@ pub use rpc::protocol;
 pub const DEFAULT_SOCKET_PATH: &str = "/run/noble-execd/execd.sock";
 pub const DEFAULT_CACHE_DIR: &str = "/var/cache/noble-exec";
 pub const SOCKET_ENV_VAR: &str = "NOBLE_EXECD_SOCKET";
-pub const DAEMON_SCHEMA: &str = "noble-execd-rpc/v1";
+pub const DAEMON_SCHEMA: &str = "noble-execd-rpc/v2";

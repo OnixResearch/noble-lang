@@ -14,17 +14,13 @@ use std::path::PathBuf;
 
 use noble_pcc::pcc_elf::{LeanTrustOptions, DEFAULT_LEAN_BIN};
 use noble_pcc::pqc_lms::{encode_hex, LmsPublicKey};
-use noble_pcc::release::custody::{
-    PinnedToolchain, RELEASE_NANODA_STACK_BYTES, RELEASE_TRUST_MODEL,
-};
+use noble_pcc::release::custody::{PinnedToolchain, RELEASE_NANODA_STACK_BYTES, RELEASE_TRUST_MODEL};
 use noble_pcc::release::option_b_sandbox::{
-    replay_option_b_export_triple_kernel, verify_option_b_export_with_authority,
+    replay_option_b_export_triple_kernel, verify_option_b_export,
     OptionBExpectedDef, OptionBExpectedDefValue, OptionBExprAst, OptionBPinnedBaseClosure,
-    OptionBStatementAuthority, OptionBTargetBinding, E_OPTB_SPEC_VERIFICATION_REQUIRED,
+    OptionBTargetBinding, E_OPTB_SPEC_VERIFICATION_REQUIRED,
 };
-use noble_pcc::release::option_b_stmt_builder::{
-    store_world_entry_pre_to_optb_ast, store_world_prog_to_optb_ast,
-};
+use noble_pcc::release::option_b_stmt_builder::{store_world_entry_pre_to_optb_ast, store_world_prog_to_optb_ast};
 use noble_pcc::release::receipt::VerificationDepth;
 use noble_pcc::release::spec_manifest::{verify_spec_profile_manifest_json, BoundObligationSexp};
 use noble_pcc::strict_json::parse_strict_json_object;
@@ -35,6 +31,9 @@ use crate::{
     decode_strict_hex_32, werr, WitnessCheckError, EXPORT_DAG_UNREPLAYED_MODE,
     OFFLINE_FORMAT_VALIDATED_STATUS, TRIPLE_KERNEL_LIVE_REPLAYED_MODE,
 };
+
+mod certification;
+pub use certification::{certify_npkg_store_world, certify_store_world_export, CertifiedStoreWorldSymbols, StoreWorldSymbolRequest};
 
 const MAX_AST_MATERIALIZE_DEPTH: usize = 512;
 
@@ -168,7 +167,7 @@ fn expr_references_const(expr: &OptionBExprAst, target_const: &str) -> bool {
     collect_ast_const_names(expr).contains(target_const)
 }
 
-/// Authoritative Option B NDJSON export verifier against LMS manifest + `compiled_in_store_world()`.
+/// Replay a signed statement. Only `certify_store_world_export` can issue a consumer receipt.
 pub fn verify_option_b_export_with_binding(
     raw_ndjson: &[u8],
     manifest_json: &str,
@@ -215,12 +214,12 @@ pub fn verify_option_b_export_with_binding(
             "OptionBTargetBinding must include a referenced ByteListMatchingBlake3 expected_def matching artifact_blake3",
         ));
     }
-    let verified_export = verify_option_b_export_with_authority(
+    // Even a signed theorem supplied by the caller is not a consumer-generated obligation.
+    let verified_export = verify_option_b_export(
         raw_ndjson,
         binding,
         expected_prop,
         &pinned_base,
-        OptionBStatementAuthority::ConsumerGenerated,
     )
     .map_err(WitnessCheckError::from_denial)?;
     if manifest.target_theorem_ast_blake3() != &verified_export.target_theorem_ast_blake3() || manifest.semantics_closure_blake3() != &verified_export.base_closure_blake3() {
@@ -241,7 +240,7 @@ pub fn verify_option_b_export_with_binding(
     };
 
     let (status, admitted, verified, verification_mode, live_replayed, independent_kernel_verified, trust_model, nan_stack, nan_decls, con_decls, par_ok) = match replay_verdict {
-        Some(v) => ("verified", true, true, TRIPLE_KERNEL_LIVE_REPLAYED_MODE, true, true, Some(v.trust_model()), Some(v.nanoda_stack_size_bytes()), Some(v.nanoda_declarations_checked()), Some(v.con_ron_declarations_checked()), Some(v.leanchecker_paranoid_passed())),
+        Some(v) => ("statement_replayed", false, false, TRIPLE_KERNEL_LIVE_REPLAYED_MODE, true, true, Some(v.trust_model()), Some(v.nanoda_stack_size_bytes()), Some(v.nanoda_declarations_checked()), Some(v.con_ron_declarations_checked()), Some(v.leanchecker_paranoid_passed())),
         None => (OFFLINE_FORMAT_VALIDATED_STATUS, false, false, EXPORT_DAG_UNREPLAYED_MODE, false, false, None, None, None, None, None),
     };
 
@@ -643,10 +642,10 @@ pub fn verify_option_b_export_standalone(
         &expected_prop,
         live_replay,
     )?;
-    if require_spec_verified && witness.verification_depth() != VerificationDepth::SpecVerified {
+    if require_spec_verified {
         return Err(werr(
             E_OPTB_SPEC_VERIFICATION_REQUIRED,
-            "export is only compilation_verified; --require-spec-verified requires a consumer-bound behavioral spec (--spec-def + --spec-ast-blake3)",
+            "a signed statement or companion pin is not an execution proof; require a live consumer-built refinement",
         ));
     }
     Ok(witness)

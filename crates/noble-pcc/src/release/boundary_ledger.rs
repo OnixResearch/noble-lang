@@ -16,7 +16,9 @@ use super::spec_manifest::VerifiedSpecProfileManifest;
 pub const BOUNDARY_LEDGER_SCHEMA: &str = "noble-boundary-ledger/v1";
 pub const BOUNDARY_LEDGER_DIGEST_DOMAIN: &str = "noble-boundary-ledger/v1";
 pub const OFFLINE_BOUNDARY_AUDIT_SCHEMA: &str = "noble-boundary-audit-offline/v1";
-pub const VERMILION_CORE_PROBE_SCHEMA: &str = "noble-vermilion-core-probe/v2";
+pub const VERMILION_CORE_PROBE_SCHEMA: &str = "noble-vermilion-core-probe/v3";
+pub const VERMILION_SOLVER_PROVENANCE_STATUSES: [&str; 3] =
+    ["measured_no_smt_discharge", "measured_smt_discharge", "unknown"];
 
 pub const E_BOUNDARY_LEDGER_INVALID_JSON: &str = "E_BOUNDARY_LEDGER_INVALID_JSON";
 pub const E_BOUNDARY_LEDGER_DUPLICATE_JSON_KEY: &str = "E_BOUNDARY_LEDGER_DUPLICATE_JSON_KEY";
@@ -113,88 +115,23 @@ pub fn compiled_in_permitted_axiom_entries() -> Vec<PinnedAxiomEntry> {
 pub struct VermilionCoreBoundarySummary {
     pub status: String,
     pub all_target_modules_fully_verified: bool,
-    pub z3_used_for_lean_verified_obligations: bool,
-    pub zero_z3_modules: Vec<String>,
+    pub z3_used_for_lean_verified_obligations: Option<bool>,
+    pub solver_provenance_status: String,
+    pub zero_smt_discharge_modules: Vec<String>,
     pub total_obligations: u64,
     pub passed_obligations: u64,
     pub audited_verified_functions: u64,
     pub audited_verified_obligations: u64,
 }
 
-impl VermilionCoreBoundarySummary {
-    pub fn none_reported() -> Self {
-        Self {
-            status: "not_reported".to_string(),
-            all_target_modules_fully_verified: false,
-            z3_used_for_lean_verified_obligations: false,
-            zero_z3_modules: Vec::new(),
-            total_obligations: 0,
-            passed_obligations: 0,
-            audited_verified_functions: 0,
-            audited_verified_obligations: 0,
-        }
-    }
-
-    pub fn from_vermilion_probe_json(raw_json: &str) -> Result<Self, ReleaseDenial> {
-        let c = E_BOUNDARY_LEDGER_VERMILION_REPORT_INVALID;
-        let val = parse_strict_obj(raw_json, c, c, "vermilion report")?;
-        let obj = val.as_object().ok_or_else(|| bl_err(c, "vermilion report root must be an object"))?;
-        let schema = obj.get("schema").and_then(|v| v.as_str()).ok_or_else(|| bl_err(c, "missing string `schema`"))?;
-        if schema != VERMILION_CORE_PROBE_SCHEMA {
-            return Err(bl_err(c, format!("unexpected vermilion schema `{schema}` (required `{VERMILION_CORE_PROBE_SCHEMA}`)")));
-        }
-        let status = obj.get("status").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| bl_err(c, "missing non-empty `status`"))?.to_string();
-        let all_target_modules_fully_verified = obj.get("all_target_modules_fully_verified").and_then(|v| v.as_bool())
-            .ok_or_else(|| bl_err(c, "missing bool `all_target_modules_fully_verified`"))?;
-        let z3_used_for_lean_verified_obligations = obj.get("z3_used_for_lean_verified_obligations").and_then(|v| v.as_bool())
-            .ok_or_else(|| bl_err(c, "missing bool `z3_used_for_lean_verified_obligations`"))?;
-        let summary = obj.get("target_summary").and_then(|v| v.as_object())
-            .ok_or_else(|| bl_err(c, "missing object `target_summary`"))?;
-        let req_u64 = |k: &str| summary.get(k).and_then(|v| v.as_u64()).ok_or_else(|| bl_err(c, format!("missing u64 `{k}`")));
-        if let Some(failed_val) = summary.get("failed_obligations") {
-            let failed_total = failed_val.as_u64().ok_or_else(|| bl_err(c, "invalid u64 `failed_obligations`"))?;
-            if all_target_modules_fully_verified && failed_total != 0 {
-                return Err(bl_err(c, "all_target_modules_fully_verified cannot be true when target_summary.failed_obligations > 0"));
-            }
-        }
-        let modules = obj.get("modules").and_then(|v| v.as_array()).ok_or_else(|| bl_err(c, "missing array `modules`"))?;
-        let mut zero_z3_set: BTreeSet<String> = BTreeSet::new();
-        for m in modules {
-            let mo = m.as_object().ok_or_else(|| bl_err(c, "module entry must be object"))?;
-            let mname = mo.get("module").and_then(|v| v.as_str()).ok_or_else(|| bl_err(c, "module entry missing `module`"))?;
-            let audit_ok = mo.get("audit_passed").and_then(|v| v.as_bool()).unwrap_or(false);
-            let failed = mo.get("failed_obligations").and_then(|v| v.as_u64()).unwrap_or(1);
-            let total = mo.get("total_obligations").and_then(|v| v.as_u64()).unwrap_or(0);
-            let audited = mo.get("audited_verified_obligations_count").and_then(|v| v.as_u64()).unwrap_or(0);
-            if all_target_modules_fully_verified && failed != 0 {
-                return Err(bl_err(c, format!("module `{mname}` has failed_obligations={failed} while all_target_modules_fully_verified is true")));
-            }
-            if !z3_used_for_lean_verified_obligations && audit_ok && failed == 0 && total > 0 && audited == total {
-                zero_z3_set.insert(mname.to_string());
-            }
-        }
-        let out = Self {
-            status,
-            all_target_modules_fully_verified,
-            z3_used_for_lean_verified_obligations,
-            zero_z3_modules: zero_z3_set.into_iter().collect(),
-            total_obligations: req_u64("total_obligations")?,
-            passed_obligations: req_u64("passed_obligations")?,
-            audited_verified_functions: req_u64("audited_verified_functions_count")?,
-            audited_verified_obligations: req_u64("audited_verified_obligations_count")?,
-        };
-        validate_vermilion_summary(&out)?;
-        Ok(out)
-    }
-}
+mod probe;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ResidualTcbDisclosure {
     pub unverified_text_bytes: u64,
     pub isa_required: Vec<String>,
-    pub vermilion_core_zero_z3_modules: Vec<String>,
+    pub vermilion_core_zero_smt_discharge_modules: Vec<String>,
     pub residual_assumptions: Vec<String>,
 }
 
@@ -214,31 +151,23 @@ fn validate_vermilion_summary(v: &VermilionCoreBoundarySummary) -> Result<(), Re
         ref status,
         all_target_modules_fully_verified,
         z3_used_for_lean_verified_obligations,
-        ref zero_z3_modules,
+        ref solver_provenance_status,
+        ref zero_smt_discharge_modules,
         total_obligations,
         passed_obligations,
-        audited_verified_functions: _,
+        audited_verified_functions,
         audited_verified_obligations,
     } = *v;
-    if status.trim().is_empty() {
-        return Err(bl_err(E_BOUNDARY_LEDGER_INVALID_INPUT, "vermilion_core.status must be non-empty"));
-    }
-    if passed_obligations > total_obligations || audited_verified_obligations > passed_obligations {
-        return Err(bl_err(E_BOUNDARY_LEDGER_INVALID_INPUT, "vermilion_core obligation counts out of range"));
-    }
-    if z3_used_for_lean_verified_obligations && (all_target_modules_fully_verified || !zero_z3_modules.is_empty()) {
-        return Err(bl_err(E_BOUNDARY_LEDGER_INVALID_INPUT, "vermilion_core cannot claim zero-Z3 verification when z3_used is true"));
-    }
-    if all_target_modules_fully_verified
-        && (total_obligations == 0
-            || passed_obligations != total_obligations
-            || audited_verified_obligations != total_obligations
-            || zero_z3_modules.is_empty())
-    {
-        return Err(bl_err(
-            E_BOUNDARY_LEDGER_INVALID_INPUT,
-            "vermilion_core cannot claim all_target_modules_fully_verified without >0 obligations, 100% passed & audited obligations, and non-empty zero_z3_modules",
-        ));
+    if status.trim().is_empty() { return Err(bl_err(E_BOUNDARY_LEDGER_INVALID_INPUT, "vermilion_core.status must be non-empty")); }
+    if !VERMILION_SOLVER_PROVENANCE_STATUSES.contains(&solver_provenance_status.as_str()) { return Err(bl_err(E_BOUNDARY_LEDGER_INVALID_INPUT, format!("unrecognized vermilion_core solver provenance status `{solver_provenance_status}`"))); }
+    if z3_used_for_lean_verified_obligations == Some(false) { return Err(bl_err(E_BOUNDARY_LEDGER_INVALID_INPUT, "vermilion_core cannot record an unmeasured z3_used=false")); }
+    if passed_obligations > total_obligations || audited_verified_obligations > passed_obligations { return Err(bl_err(E_BOUNDARY_LEDGER_INVALID_INPUT, "vermilion_core obligation counts out of range")); }
+    if z3_used_for_lean_verified_obligations == Some(true) && solver_provenance_status != "measured_smt_discharge" { return Err(bl_err(E_BOUNDARY_LEDGER_INVALID_INPUT, "vermilion_core measured smt discharge must record provenance status measured_smt_discharge")); }
+    if solver_provenance_status == "measured_smt_discharge" && z3_used_for_lean_verified_obligations != Some(true) { return Err(bl_err(E_BOUNDARY_LEDGER_INVALID_INPUT, "vermilion_core measured_smt_discharge requires z3_used=true")); }
+    if solver_provenance_status == "measured_no_smt_discharge" && (z3_used_for_lean_verified_obligations.is_some() || zero_smt_discharge_modules.is_empty()) { return Err(bl_err(E_BOUNDARY_LEDGER_INVALID_INPUT, "vermilion_core measured_no_smt_discharge requires z3_used=null and non-empty measured modules")); }
+    if solver_provenance_status == "unknown" && z3_used_for_lean_verified_obligations.is_some() { return Err(bl_err(E_BOUNDARY_LEDGER_INVALID_INPUT, "vermilion_core unknown solver provenance requires z3_used=null")); }
+    if all_target_modules_fully_verified && (audited_verified_functions == 0 || audited_verified_functions > total_obligations || passed_obligations != total_obligations || audited_verified_obligations != total_obligations) {
+        return Err(bl_err(E_BOUNDARY_LEDGER_INVALID_INPUT, "vermilion_core cannot claim all_target_modules_fully_verified without >0 obligations and 100% passed & audited obligations"));
     }
     Ok(())
 }
@@ -269,12 +198,12 @@ pub fn compute_boundary_ledger_blake3(input: &BoundaryLedgerDigestInput<'_>) -> 
     } = *proven;
     let VermilionCoreBoundarySummary {
         ref status, all_target_modules_fully_verified, z3_used_for_lean_verified_obligations,
-        ref zero_z3_modules, total_obligations, passed_obligations,
+        ref solver_provenance_status, ref zero_smt_discharge_modules, total_obligations, passed_obligations,
         audited_verified_functions, audited_verified_obligations,
     } = *vermilion_core;
     let ResidualTcbDisclosure {
         unverified_text_bytes, ref isa_required,
-        ref vermilion_core_zero_z3_modules, ref residual_assumptions,
+        ref vermilion_core_zero_smt_discharge_modules, ref residual_assumptions,
     } = *residual_tcb;
 
     let mut h = blake3::Hasher::new();
@@ -299,13 +228,19 @@ pub fn compute_boundary_ledger_blake3(input: &BoundaryLedgerDigestInput<'_>) -> 
     }
     hash_str_slice(&mut h, declared_axioms);
     hash_str(&mut h, status);
-    h.update(&[u8::from(all_target_modules_fully_verified), u8::from(z3_used_for_lean_verified_obligations)]);
-    hash_str_slice(&mut h, zero_z3_modules);
+    h.update(&[u8::from(all_target_modules_fully_verified)]);
+    match z3_used_for_lean_verified_obligations {
+        Some(true) => { h.update(&[1u8]); }
+        None => { h.update(&[0u8]); }
+        Some(false) => { h.update(&[2u8]); }
+    }
+    hash_str(&mut h, solver_provenance_status);
+    hash_str_slice(&mut h, zero_smt_discharge_modules);
     for n in [total_obligations, passed_obligations, audited_verified_functions, audited_verified_obligations, unverified_text_bytes] {
         h.update(&n.to_le_bytes());
     }
     hash_str_slice(&mut h, isa_required);
-    hash_str_slice(&mut h, vermilion_core_zero_z3_modules);
+    hash_str_slice(&mut h, vermilion_core_zero_smt_discharge_modules);
     hash_str_slice(&mut h, residual_assumptions);
     h.finalize().to_hex().to_string()
 }
@@ -380,10 +315,10 @@ impl BoundaryAuditLedger {
             None => None,
         };
         validate_vermilion_summary(&vermilion_core)?;
-        if residual_tcb.vermilion_core_zero_z3_modules.is_empty() && !vermilion_core.zero_z3_modules.is_empty() {
-            residual_tcb.vermilion_core_zero_z3_modules = vermilion_core.zero_z3_modules.clone();
-        } else if residual_tcb.vermilion_core_zero_z3_modules != vermilion_core.zero_z3_modules {
-            return Err(bl_err(E_BOUNDARY_LEDGER_INVALID_INPUT, "residual_tcb.vermilion_core_zero_z3_modules disagrees with vermilion_core"));
+        if residual_tcb.vermilion_core_zero_smt_discharge_modules.is_empty() && !vermilion_core.zero_smt_discharge_modules.is_empty() {
+            residual_tcb.vermilion_core_zero_smt_discharge_modules = vermilion_core.zero_smt_discharge_modules.clone();
+        } else if residual_tcb.vermilion_core_zero_smt_discharge_modules != vermilion_core.zero_smt_discharge_modules {
+            return Err(bl_err(E_BOUNDARY_LEDGER_INVALID_INPUT, "residual_tcb.vermilion_core_zero_smt_discharge_modules disagrees with vermilion_core"));
         }
         let _ = validate_lower_hex_32(receipt.artifact_blake3(), "artifact_blake3")?;
         let _ = validate_lower_hex_32(receipt.claim_id(), "claim_id")?;
@@ -510,8 +445,8 @@ pub fn verify_boundary_ledger_json(raw_json: &str) -> Result<VerifiedBoundaryLed
         }
     }
     validate_vermilion_summary(&vermilion_core)?;
-    if residual_tcb.vermilion_core_zero_z3_modules != vermilion_core.zero_z3_modules {
-        return Err(bl_err(E_BOUNDARY_LEDGER_INVALID_INPUT, "residual_tcb.vermilion_core_zero_z3_modules disagrees with vermilion_core"));
+    if residual_tcb.vermilion_core_zero_smt_discharge_modules != vermilion_core.zero_smt_discharge_modules {
+        return Err(bl_err(E_BOUNDARY_LEDGER_INVALID_INPUT, "residual_tcb.vermilion_core_zero_smt_discharge_modules disagrees with vermilion_core"));
     }
     let recomputed = compute_boundary_ledger_blake3(&BoundaryLedgerDigestInput {
         schema: &schema, identity: &identity, verification_tier, proven: &proven,
@@ -732,10 +667,11 @@ mod tests {
             .expect("verified manifest");
 
         let vermilion = VermilionCoreBoundarySummary {
-            status: "fully_verified_lean4_zero_z3".to_string(),
+            status: "fully_verified_lean4_kernel_checked".to_string(),
             all_target_modules_fully_verified: true,
-            z3_used_for_lean_verified_obligations: false,
-            zero_z3_modules: vec![
+            z3_used_for_lean_verified_obligations: None,
+            solver_provenance_status: "measured_no_smt_discharge".to_string(),
+            zero_smt_discharge_modules: vec![
                 "elf64_loader".to_string(),
                 "extent_math".to_string(),
                 "interval_math".to_string(),
@@ -748,7 +684,7 @@ mod tests {
         let residual = ResidualTcbDisclosure {
             unverified_text_bytes: 0,
             isa_required: vec!["x86_64".to_string(), "AVX2".to_string()],
-            vermilion_core_zero_z3_modules: Vec::new(),
+            vermilion_core_zero_smt_discharge_modules: Vec::new(),
             residual_assumptions: vec!["x86-64 hardware silicon execution".to_string()],
         };
         let ctx = BoundaryObligationContext {
@@ -781,7 +717,7 @@ mod tests {
         assert_eq!(ledger1.schema(), BOUNDARY_LEDGER_SCHEMA);
         assert_eq!(ledger1.permitted_axioms().len(), 3);
         assert_eq!(
-            ledger1.residual_tcb().vermilion_core_zero_z3_modules,
+            ledger1.residual_tcb().vermilion_core_zero_smt_discharge_modules,
             vec!["elf64_loader", "extent_math", "interval_math"]
         );
 
@@ -814,7 +750,7 @@ mod tests {
             ResidualTcbDisclosure {
                 unverified_text_bytes: 0,
                 isa_required: vec![],
-                vermilion_core_zero_z3_modules: vec![],
+                vermilion_core_zero_smt_discharge_modules: vec![],
                 residual_assumptions: vec![],
             },
         )
@@ -842,7 +778,7 @@ mod tests {
             ResidualTcbDisclosure {
                 unverified_text_bytes: 0,
                 isa_required: vec![],
-                vermilion_core_zero_z3_modules: vec![],
+                vermilion_core_zero_smt_discharge_modules: vec![],
                 residual_assumptions: vec![],
             },
         )
@@ -853,30 +789,33 @@ mod tests {
         // or audited_verified_obligations < total_obligations.
         for bad_vc in [
             VermilionCoreBoundarySummary {
-                status: "fully_verified_lean4_zero_z3".to_string(),
+                status: "fully_verified_lean4_kernel_checked".to_string(),
                 all_target_modules_fully_verified: true,
-                z3_used_for_lean_verified_obligations: false,
-                zero_z3_modules: vec!["extent_math".to_string()],
+                z3_used_for_lean_verified_obligations: None,
+                solver_provenance_status: "measured_no_smt_discharge".to_string(),
+                zero_smt_discharge_modules: vec!["extent_math".to_string()],
                 total_obligations: 0,
                 passed_obligations: 0,
                 audited_verified_functions: 0,
                 audited_verified_obligations: 0,
             },
             VermilionCoreBoundarySummary {
-                status: "fully_verified_lean4_zero_z3".to_string(),
+                status: "fully_verified_lean4_kernel_checked".to_string(),
                 all_target_modules_fully_verified: true,
-                z3_used_for_lean_verified_obligations: false,
-                zero_z3_modules: vec!["extent_math".to_string()],
+                z3_used_for_lean_verified_obligations: None,
+                solver_provenance_status: "measured_no_smt_discharge".to_string(),
+                zero_smt_discharge_modules: vec!["extent_math".to_string()],
                 total_obligations: 100,
                 passed_obligations: 100,
                 audited_verified_functions: 10,
                 audited_verified_obligations: 99,
             },
             VermilionCoreBoundarySummary {
-                status: "fully_verified_lean4_zero_z3".to_string(),
+                status: "fully_verified_lean4_kernel_checked".to_string(),
                 all_target_modules_fully_verified: true,
-                z3_used_for_lean_verified_obligations: false,
-                zero_z3_modules: vec!["extent_math".to_string()],
+                z3_used_for_lean_verified_obligations: None,
+                solver_provenance_status: "measured_no_smt_discharge".to_string(),
+                zero_smt_discharge_modules: vec!["extent_math".to_string()],
                 total_obligations: 100,
                 passed_obligations: 99,
                 audited_verified_functions: 10,
@@ -891,7 +830,7 @@ mod tests {
                 ResidualTcbDisclosure {
                     unverified_text_bytes: 0,
                     isa_required: vec![],
-                    vermilion_core_zero_z3_modules: vec!["extent_math".to_string()],
+                    vermilion_core_zero_smt_discharge_modules: vec!["extent_math".to_string()],
                     residual_assumptions: vec![],
                 },
             )

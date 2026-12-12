@@ -411,11 +411,14 @@ fn release() -> Package {
 }
 
 #[test]
-fn package_matching_the_consumer_pins_is_admitted() {
+fn package_matching_the_consumer_pins_is_authenticated_not_admitted() {
     let rel = release();
     let (code, v) = verify_cli(&rel.bytes, &[], Some(&v2_pins(&rel)));
     assert_eq!(code, Some(0), "{v}");
-    assert_eq!(v["admitted"], true);
+    assert_eq!(v["authenticated"], true);
+    assert_eq!(v["admitted"], false);
+    assert_eq!(v["verified"], false);
+    assert_eq!(v["verified_symbol_count"], 0);
     assert_eq!(v["auth_mode"], "pinned_spec_id_zero_key");
     assert_eq!(v["pinned_spec_ids"][OPEN], pinned_spec(OPEN));
 }

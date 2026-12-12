@@ -63,11 +63,11 @@ if echo "$CONTENT" | grep -q "MODE:UNREPLAYED"; then
   exit 0
 fi
 if echo "$CONTENT" | grep -q "MODE:TAMPERED_HASH"; then
-  printf '{"status":"verified","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"artifact_blake3":"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"}\n'
+  printf '{"status":"verified","verification_depth":"spec_verified","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"artifact_blake3":"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"}\n'
   exit 0
 fi
 if echo "$CONTENT" | grep -q "MODE:VERIFIED"; then
-  printf '{"status":"verified","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"artifact_blake3":"%s","verification_mode":"triple_kernel_live_replayed","export_blake3":"2222222222222222222222222222222222222222222222222222222222222222"}\n' "$ART_HASH"
+  printf '{"status":"verified","verification_depth":"spec_verified","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"artifact_blake3":"%s","verification_mode":"triple_kernel_live_replayed","export_blake3":"2222222222222222222222222222222222222222222222222222222222222222"}\n' "$ART_HASH"
   exit 0
 fi
 echo '{"status":"rejected","admitted":false,"verified":false,"live_replayed":false,"independent_kernel_verified":false,"artifact_blake3":""}'

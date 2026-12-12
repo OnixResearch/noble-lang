@@ -510,10 +510,10 @@ mod tests {
                 .to_string();
             let wire = AdmitWirePayload {
                 schema: String::from(crate::DAEMON_SCHEMA),
-                is_verified: true,
-                is_admitted: true,
+                is_authenticated: true,
+                is_execution_authorized: true,
                 is_live_replayed: false,
-                is_independent_kernel_verified: true,
+                is_independent_kernel_verified: false,
                 is_cache_hit: false,
                 is_fsverity_enabled: false,
                 npkg_blake3: npkg_hex,

@@ -1,10 +1,10 @@
 #!/usr/bin/env bun
 /**
- * build-so.mjs — Deterministic builder for proof-carrying libnoble_crypto.npkg (default)
+ * build-so.mjs — Deterministic builder for authenticated-byte libnoble_crypto.npkg (default)
  * alongside libnoble_crypto.so + noble-crypto-manifest.json for C/FFI compatibility.
  *
- * Extracts verbatim verified x86-64 machine-code bytes and exact Lean-proved
- * `swStaticStackBound` bounds from Noble's Lean 4.35 proofs in
+ * Extracts verbatim x86-64 machine-code bytes and static stack bounds
+ * from Noble's Lean 4.35 modules in
  * `verification/gpu-lower/proofs/`, emits a minimal, freestanding,
  * zero-DT_NEEDED, zero-PT_INTERP, zero-W+X, PT_DYNAMIC-mapped-byte-equal ELF64
  * shared library (`libnoble_crypto.so`) plus `noble-crypto-manifest.json`, and
@@ -13,8 +13,8 @@
  *
  * All 14 exported kernels (10 primitives + 4 whole-protocol hash-linked compositions)
  * are packed contiguously inside the single PF_R|PF_X PT_LOAD segment with ZERO
- * inter-symbol padding and ZERO trailing padding: every single executable byte is
- * verbatim Lean-proved (0 unverified RX bytes). Indices 0..9 form the fixed
+ * inter-symbol padding and ZERO trailing padding. Matching Lean byte literals
+ * establishes layout coverage, not refinement. Indices 0..9 form the fixed
  * hash-linked prefix (0..9608 B) whose exact relative `call rel32` displacements
  * are proved in `NobleWholeProtocolCryptoByteProof.lean`; indices 10..13 are 100%
  * PIC leaf kernels (`9608..12967` B).
@@ -690,8 +690,7 @@ export function buildElf64SharedObject(kernels, options = {}) {
   const SHENT_SIZE = 64;
   const SHNUM = 3; // [0] SHT_NULL, [1] .text (SHT_PROGBITS), [2] .shstrtab (SHT_STRTAB)
 
-  // Pack all verified kernel machine bytes contiguously:
-  // 0 inter-symbol padding bytes, 0 trailing padding bytes -> 0 unverified RX bytes.
+  // Pack kernel bytes contiguously, without inter-symbol or trailing padding.
   const symbolLayout = [];
   let textCursor = 0;
   for (let i = 0; i < kernels.length; i++) {
@@ -832,7 +831,7 @@ export function buildElf64SharedObject(kernels, options = {}) {
 
   // PT_LOAD[0]: PF_R (0x4)
   writePhdr(0, 1, 0x4, 0, 0, roSize, roSize, PAGE_SIZE);
-  // PT_LOAD[1]: PF_R | PF_X (0x5) — W^X clean, 0 unverified exec bytes
+  // PT_LOAD[1]: PF_R | PF_X (0x5) — W^X clean, no padding
   writePhdr(1, 1, 0x5, PAGE_SIZE, PAGE_SIZE, textBytes.length, textBytes.length, PAGE_SIZE);
   // PT_DYNAMIC: PF_R (0x4) — exact mapped-byte equality with PT_LOAD[0]
   writePhdr(2, 2, 0x4, dynamicOff, dynamicOff, dynamicSize, dynamicSize, 8);
@@ -855,7 +854,7 @@ export function buildElf64SharedObject(kernels, options = {}) {
   }
   elf.set(shstrtab, shstrtabOff);
 
-  // Copy verified executable bytes
+  // Copy the exact executable bytes.
   elf.set(textBytes, PAGE_SIZE);
 
   return { elf, textBytes, symbolLayout };
@@ -1056,7 +1055,7 @@ export function verifySoMatchesLeanProofs(elf, manifest) {
   const rxEnd = rxSeg.pVaddr + rxSeg.pFilesz;
   if (coveredEnd !== rxEnd) {
     throw new Error(
-      `Unverified RX bytes detected: coveredEnd=0x${coveredEnd.toString(16)} != rxEnd=0x${rxEnd.toString(16)}`,
+      `Uncovered RX bytes detected: coveredEnd=0x${coveredEnd.toString(16)} != rxEnd=0x${rxEnd.toString(16)}`,
     );
   }
   // Enforce exact Lean-proved relative offsets across the 10-symbol fixed hash-linked prefix
@@ -1073,9 +1072,9 @@ export function verifySoMatchesLeanProofs(elf, manifest) {
     }
   }
   return {
-    verified_symbols: sortedSyms.length,
-    verified_rx_bytes: rxSeg.pFilesz,
-    unverified_rx_bytes: 0,
+    matched_symbols: sortedSyms.length,
+    matched_rx_bytes: rxSeg.pFilesz,
+    uncovered_rx_bytes: 0,
     inter_symbol_padding_bytes: 0,
     trailing_padding_bytes: 0,
   };
@@ -1213,6 +1212,7 @@ export function buildLibNobleCrypto(outDir, options = {}) {
     "x86_64-storeworld-4arg",
     "wx_clean:true",
     "zero_dt_needed:true",
+    // Historical contract hash input: every RX byte belongs to a symbol.
     "zero_unverified_rx_bytes:true",
   ]);
   const abiId = blake3Domain("noble-abi/v1", [
@@ -1231,7 +1231,10 @@ export function buildLibNobleCrypto(outDir, options = {}) {
     schema: "noble-crypto-so-manifest/v1",
     library_name: soFilename,
     git_commit: currentGitCommit(),
-    verification_tier: "T1_NATIVE_BYTES",
+    // Shipping payloads authenticate exact bytes; they do not carry consumer-certified proofs.
+    verification_tier: "AUTHENTICATED_BYTES",
+    evidence_scope: "authenticated_bytes_no_consumer_certification",
+    semantic_admission: false,
     isa_required: aggregateIsaRequired,
     kernel_count: symbolLayout.length,
     spec_id: specId,
@@ -1242,7 +1245,7 @@ export function buildLibNobleCrypto(outDir, options = {}) {
     text_vaddr: 0x1000,
     text_len_bytes: textBytes.length,
     text_blake3: textBlake3,
-    unverified_rx_bytes: 0,
+    uncovered_rx_bytes: 0,
     inter_symbol_padding_bytes: 0,
     trailing_padding_bytes: 0,
     max_stack_bound_bytes: maxStackBytes,
@@ -1272,6 +1275,8 @@ export function buildLibNobleCrypto(outDir, options = {}) {
       lean_plan: s.planName ?? null,
       isa_required: s.isaRequired || "x86_64",
       stack_bound_bytes: s.stackBoundBytes,
+      verification_tier: "AUTHENTICATED_BYTES",
+      evidence_scope: "authenticated_bytes_no_consumer_certification",
     })),
   };
 
@@ -1357,7 +1362,8 @@ if (import.meta.main) {
     so_blake3: manifest.so_blake3,
     so_size_bytes: manifest.so_size_bytes,
     text_len_bytes: manifest.text_len_bytes,
-    unverified_rx_bytes: manifest.unverified_rx_bytes,
+    uncovered_rx_bytes: manifest.uncovered_rx_bytes,
+    semantic_admission: manifest.semantic_admission,
     inter_symbol_padding_bytes: manifest.inter_symbol_padding_bytes,
     trailing_padding_bytes: manifest.trailing_padding_bytes,
     max_stack_bound_bytes: manifest.max_stack_bound_bytes,

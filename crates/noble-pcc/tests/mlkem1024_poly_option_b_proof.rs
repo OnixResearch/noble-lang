@@ -1901,10 +1901,11 @@ fn live_mlkem1024_poly_certify_option_b_facade_boundary_ledger_and_negative_cont
     // 4. Wave-6 Unified BoundaryAuditLedger::from_authenticated + JSON verification round-trip
     //    (positive pass + 1-byte tamper negative control).
     let vermilion_core = VermilionCoreBoundarySummary {
-        status: "fully_verified_lean4_zero_z3".to_string(),
+        status: "fully_verified_lean4_kernel_checked".to_string(),
         all_target_modules_fully_verified: true,
-        z3_used_for_lean_verified_obligations: false,
-        zero_z3_modules: vec![
+        z3_used_for_lean_verified_obligations: None,
+        solver_provenance_status: "measured_no_smt_discharge".to_string(),
+        zero_smt_discharge_modules: vec![
             "elf64_loader".to_string(),
             "extent_math".to_string(),
             "interval_math".to_string(),
@@ -1917,7 +1918,7 @@ fn live_mlkem1024_poly_certify_option_b_facade_boundary_ledger_and_negative_cont
     let residual_tcb = ResidualTcbDisclosure {
         unverified_text_bytes: 0,
         isa_required: vec!["x86_64".to_string()],
-        vermilion_core_zero_z3_modules: vermilion_core.zero_z3_modules.clone(),
+        vermilion_core_zero_smt_discharge_modules: vermilion_core.zero_smt_discharge_modules.clone(),
         residual_assumptions: vec![
             "AMD Zen 5 silicon ISA semantics".to_string(),
             "OoO step-count bound (no cycle-WCET claimed)".to_string(),

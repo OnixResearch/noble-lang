@@ -28,7 +28,7 @@ use noble_pcc::release::option_b_sandbox::{
     elaborate_and_export_in_sandbox_sealed, replay_option_b_export_triple_kernel,
     replay_option_b_export_triple_kernel_with_jobs, verify_option_b_export,
     verify_option_b_export_file, ConRonJobs, OptionBExpectedDef, OptionBExpectedDefValue,
-    OptionBExprAst, OptionBPinnedBaseClosure, OptionBSandboxPolicy, OptionBStatementAuthority,
+    OptionBExprAst, OptionBPinnedBaseClosure, OptionBSandboxPolicy,
     OptionBTargetBinding, OPTB_BINDING_DEF_ABI_ID, OPTB_BINDING_DEF_ARTIFACT,
     OPTB_BINDING_DEF_CANDIDATE_SSA, OPTB_BINDING_DEF_CONTRACT_ID, OPTB_BINDING_DEF_SPEC_ID,
 };
@@ -598,7 +598,6 @@ fn live_wave18_fast_delta_option_b_bench_and_negative_controls() {
             &binding,
             &expected_ast,
             &pinned_nbd,
-            OptionBStatementAuthority::LegacyCallerSupplied,
             &clock_us,
         )
         .expect("checkpoint delta audit MUST pass");

@@ -1881,7 +1881,7 @@ fn run_live_cnsa2_option_b_certification(
         ResidualTcbDisclosure {
             unverified_text_bytes: 0,
             isa_required: vec!["x86_64".to_string()],
-            vermilion_core_zero_z3_modules: Vec::new(),
+            vermilion_core_zero_smt_discharge_modules: Vec::new(),
             residual_assumptions: vec![
                 "AMD Zen 5 silicon ISA semantics".to_string(),
                 "OoO step-count bound (no cycle-WCET claimed)".to_string(),

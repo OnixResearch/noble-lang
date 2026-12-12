@@ -116,13 +116,10 @@ impl IsaProfile {
     }
 
     pub const fn default_verification_tier(self) -> &'static str {
-        match self {
-            Self::X86_64Avx512Vl
-            | Self::X86_64Avx2
-            | Self::X86_64Baseline
-            | Self::Aarch64Neon => "T1_NATIVE_BYTES",
-            Self::Wasm32 => "T2_PORTABLE_BYTECODE",
-        }
+        // No ISA profile earns a proof tier by being packed. Without a receipt the honest
+        // declaration is non-certificate authenticated bytes; callers may declare a stronger
+        // tier explicitly, but the debug/verification surfaces label it as a declaration.
+        crate::format::AUTHENTICATED_BYTES_TIER
     }
 
     /// Strict canonical profile parser for fat multi-ISA bundles.
@@ -282,8 +279,8 @@ impl HostIsaCaps {
     pub fn detect_current_host() -> Self {
         #[cfg(all(feature = "std", target_arch = "x86_64"))]
         {
-            let avx2 = std::is_x86_feature_detected!("avx2")
-                && std::is_x86_feature_detected!("bmi1");
+            let avx2 =
+                std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("bmi1");
             let avx512vl = avx2
                 && std::is_x86_feature_detected!("avx512f")
                 && std::is_x86_feature_detected!("avx512vl");
@@ -297,9 +294,8 @@ impl HostIsaCaps {
         #[cfg(all(not(feature = "std"), target_arch = "x86_64"))]
         {
             let avx2 = cfg!(target_feature = "avx2") && cfg!(target_feature = "bmi1");
-            let avx512vl = avx2
-                && cfg!(target_feature = "avx512f")
-                && cfg!(target_feature = "avx512vl");
+            let avx512vl =
+                avx2 && cfg!(target_feature = "avx512f") && cfg!(target_feature = "avx512vl");
             Self {
                 arch: TargetArch::X86_64,
                 x86_64_avx2: avx2,
@@ -344,13 +340,9 @@ impl HostIsaCaps {
     pub const fn supports(self, profile: IsaProfile) -> bool {
         match profile {
             IsaProfile::X86_64Avx512Vl => {
-                matches!(self.arch, TargetArch::X86_64)
-                    && self.x86_64_avx2
-                    && self.x86_64_avx512vl
+                matches!(self.arch, TargetArch::X86_64) && self.x86_64_avx2 && self.x86_64_avx512vl
             }
-            IsaProfile::X86_64Avx2 => {
-                matches!(self.arch, TargetArch::X86_64) && self.x86_64_avx2
-            }
+            IsaProfile::X86_64Avx2 => matches!(self.arch, TargetArch::X86_64) && self.x86_64_avx2,
             IsaProfile::X86_64Baseline => matches!(self.arch, TargetArch::X86_64),
             IsaProfile::Aarch64Neon => {
                 matches!(self.arch, TargetArch::Aarch64) && self.aarch64_neon

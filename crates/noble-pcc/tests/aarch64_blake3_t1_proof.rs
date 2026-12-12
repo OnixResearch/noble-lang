@@ -10,10 +10,15 @@
 //!    inside `bwrap` + `prlimit` + cBPF `seccomp` via `elaborate_and_export_in_sandbox_sealed`.
 //! 3. Runs `verify_option_b_export_file` enforcing:
 //!    - Pinned `NobleBaseDefs` closure (`OptionBPinnedBaseClosure::compiled_in_noble_base_defs()`)
-//!    - Exact chunked byte-list evaluation (`ByteListMatchingBlake3`) matching the 448 B digest
-//!    - Exact structural AST binding on `Aarch64Blake3ByteProof.aarch64_blake3_option_b_cert`
+//!    - Exact chunked + flat byte-list evaluation (`ByteListMatchingBlake3`) matching the 448 B digest
+//!    - Exact structural AST binding on the strengthened
+//!      `Aarch64Blake3ByteProof.aarch64_blake3_option_b_cert`, whose conjuncts are the exact
+//!      execution/instruction-derived-trace obligations, the instruction-derived CT obligation,
+//!      and the 448 B / 0 B stack facts (frozen by transitive Merkle pins of the obligation defs)
 //!    - All 5 four-layer identity defs (`spec_id`, `contract_id`, `abi_id`, `candidate_ssa`, `artifact`)
-//!    - Fail-closed negative control: 1-bit flipped `artifact_blake3` MUST reject (`E_OPTB_BINDING_MISMATCH`)
+//!    - `StatementChecked` depth and `LegacyCallerSupplied` authority, never consumer authority
+//!    - Fail-closed controls: 1-bit `artifact_blake3`, weak-target AST, missing-CT AST and
+//!      falsified static-stack pin
 //! 4. Replays ALL exported AArch64 theorems (machine-byte refinement, op=2 CV refinement,
 //!    official empty/64B/multichunk KATs, instruction-derived CT security, invalid-op `-44`
 //!    rejection, both 1-bit instruction-word tamper controls, 0 B stack bound, and Option B cert)
@@ -36,9 +41,9 @@ use noble_pcc::pqc_lms::{
 use noble_pcc::release::option_b_sandbox::{
     elaborate_and_export_in_sandbox_sealed, replay_option_b_export_triple_kernel_with_jobs,
     verify_option_b_export_file, ConRonJobs, OptionBExpectedDef, OptionBExpectedDefValue,
-    OptionBExprAst, OptionBPinnedBaseClosure, OptionBSandboxPolicy, OptionBTargetBinding,
-    OPTB_BINDING_DEF_ABI_ID, OPTB_BINDING_DEF_ARTIFACT, OPTB_BINDING_DEF_CANDIDATE_SSA,
-    OPTB_BINDING_DEF_CONTRACT_ID, OPTB_BINDING_DEF_SPEC_ID,
+    OptionBExprAst, OptionBPinnedBaseClosure, OptionBSandboxPolicy, OptionBStatementAuthority,
+    OptionBTargetBinding, OPTB_BINDING_DEF_ABI_ID, OPTB_BINDING_DEF_ARTIFACT,
+    OPTB_BINDING_DEF_CANDIDATE_SSA, OPTB_BINDING_DEF_CONTRACT_ID, OPTB_BINDING_DEF_SPEC_ID,
 };
 use noble_pcc::release::spec_manifest::{
     compute_spec_profile_manifest_blake3, verify_spec_profile_manifest, HardeningPolicy,
@@ -46,8 +51,8 @@ use noble_pcc::release::spec_manifest::{
 };
 use noble_pcc::release::{
     BaseOleanCachePolicy, BaseOleanClosure, PinnedToolchain, ReleaseChecker, ReleasePolicy,
-    UntrustedReceipt, VerifiedBaseOleanStage, RELEASE_NANODA_STACK_BYTES, RELEASE_RECEIPT_SCHEMA,
-    RELEASE_TRUST_MODEL,
+    UntrustedReceipt, VerificationDepth, VerifiedBaseOleanStage, RELEASE_NANODA_STACK_BYTES,
+    RELEASE_RECEIPT_SCHEMA, RELEASE_TRUST_MODEL,
 };
 
 /// Exact 448-byte (112 x 32-bit LE) ARMv8-A AArch64+NEON `noble_blake3_compress` machine code
@@ -88,6 +93,14 @@ const EXPECTED_AARCH64_BLAKE3_HEX: &str =
 
 const AARCH64_CERT_THM: &str = "Aarch64Blake3ByteProof.aarch64_blake3_option_b_cert";
 const AARCH64_CHUNKS_DEF: &str = "Aarch64Blake3ByteProof.aarch64Blake3Chunks";
+const AARCH64_BYTES_DEF: &str = "Aarch64Blake3ByteProof.aarch64Blake3Bytes";
+const AARCH64_STATIC_STACK_DEF: &str = "Aarch64Blake3ByteProof.aarch64Blake3StaticStackBytes";
+const AARCH64_OP1_EXEC_DEF: &str = "Aarch64Blake3ByteProof.aarch64Blake3Op1Obligation";
+const AARCH64_OP2_EXEC_DEF: &str = "Aarch64Blake3ByteProof.aarch64Blake3Op2Obligation";
+const AARCH64_CT_DEF: &str = "Aarch64Blake3ByteProof.aarch64Blake3CtObligation";
+const AARCH64_OP1_EXEC_THM: &str = "Aarch64Blake3ByteProof.aarch64_blake3_op1_obligation";
+const AARCH64_OP2_EXEC_THM: &str = "Aarch64Blake3ByteProof.aarch64_blake3_op2_obligation";
+const AARCH64_CT_THM: &str = "Aarch64Blake3ByteProof.aarch64_blake3_ct_obligation";
 
 const LMS_D_PBLC: [u8; 2] = [0x80, 0x80];
 const LMS_D_MESG: [u8; 2] = [0x81, 0x81];
@@ -337,7 +350,10 @@ fn ast_list(elem_ty: &OptionBExprAst, elems: Vec<OptionBExprAst>) -> OptionBExpr
     acc
 }
 
-fn expected_aarch64_cert_ast() -> OptionBExprAst {
+/// The superseded weak target: a length fact plus equality of a three-event *prescribed* trace
+/// function on equal pairs. It never runs the machine. Kept only as a fail-closed negative
+/// control: the strengthened target MUST NOT accept it.
+fn old_weak_aarch64_cert_ast() -> OptionBExprAst {
     let bv64 = bv64_ty();
     let prod_bv = OptionBExprAst::app_chain(c("Prod"), vec![bv64.clone(), bv64.clone()]);
     let flat_bytes = OptionBExprAst::app_chain(
@@ -420,6 +436,72 @@ fn expected_aarch64_cert_ast() -> OptionBExprAst {
     OptionBExprAst::app_chain(c("And"), vec![len_eq, ct_thm])
 }
 
+/// Consumer-owned exact Lean 4.35 AST of the strengthened target
+/// `Aarch64Blake3ByteProof.aarch64_blake3_option_b_cert`:
+/// `aarch64Blake3Op1Obligation ∧ aarch64Blake3Op2Obligation ∧ aarch64Blake3CtObligation ∧
+///  aarch64Blake3Bytes.length = 448 ∧ aarch64Blake3StaticStackBytes = 0`
+/// (right-associative `And`).
+///
+/// The obligation facts are named propositions whose content — exact `execAarch64Trace`
+/// execution of the 448-byte artifact, equality with the instruction-derived
+/// `aarch64Blake3ExpectedTraceOp1/Op2` traces, the `blake3CompressSpecBytes` result, AAPCS64
+/// callee-saved preservation, frame/stack bounds, and instruction-derived trace independence —
+/// is bound by their frozen transitive Merkle pins in `compiled_in_noble_base_defs()`. A theorem
+/// that only states a length and a prescribed three-event trace no longer has this type.
+fn expected_aarch64_cert_ast() -> OptionBExprAst {
+    let and = |lhs: OptionBExprAst, rhs: OptionBExprAst| {
+        OptionBExprAst::app_chain(c("And"), vec![lhs, rhs])
+    };
+    let len_eq = OptionBExprAst::app_chain(
+        c("Eq"),
+        vec![
+            c("Nat"),
+            OptionBExprAst::app_chain(
+                c("List.length"),
+                vec![c("UInt8"), c(AARCH64_BYTES_DEF)],
+            ),
+            nat_lit(448),
+        ],
+    );
+    let stack_eq = OptionBExprAst::app_chain(
+        c("Eq"),
+        vec![c("Nat"), c(AARCH64_STATIC_STACK_DEF), nat_lit(0)],
+    );
+    and(
+        c(AARCH64_OP1_EXEC_DEF),
+        and(
+            c(AARCH64_OP2_EXEC_DEF),
+            and(c(AARCH64_CT_DEF), and(len_eq, stack_eq)),
+        ),
+    )
+}
+
+/// Negative-control AST: every strengthened obligation except the constant-time fact.
+fn no_ct_aarch64_cert_ast() -> OptionBExprAst {
+    let and = |lhs: OptionBExprAst, rhs: OptionBExprAst| {
+        OptionBExprAst::app_chain(c("And"), vec![lhs, rhs])
+    };
+    let len_eq = OptionBExprAst::app_chain(
+        c("Eq"),
+        vec![
+            c("Nat"),
+            OptionBExprAst::app_chain(
+                c("List.length"),
+                vec![c("UInt8"), c(AARCH64_BYTES_DEF)],
+            ),
+            nat_lit(448),
+        ],
+    );
+    let stack_eq = OptionBExprAst::app_chain(
+        c("Eq"),
+        vec![c("Nat"), c(AARCH64_STATIC_STACK_DEF), nat_lit(0)],
+    );
+    and(
+        c(AARCH64_OP1_EXEC_DEF),
+        and(c(AARCH64_OP2_EXEC_DEF), and(len_eq, stack_eq)),
+    )
+}
+
 fn render_binding_defs(binding: &OptionBTargetBinding) -> String {
     format!(
         concat!(
@@ -487,20 +569,34 @@ fn live_aarch64_blake3_t1_native_bytes_triple_kernel_option_b_proof() {
         candidate_ssa_blake3: *blake3::hash(proof_src_base.as_bytes()).as_bytes(),
         artifact_blake3,
         theorem_name: AARCH64_CERT_THM.to_string(),
-        expected_defs: vec![OptionBExpectedDef {
-            name: AARCH64_CHUNKS_DEF.to_string(),
-            expected: OptionBExpectedDefValue::ByteListMatchingBlake3 {
-                is_chunked_list: true,
-                expected_blake3: artifact_blake3,
-                expected_len: AARCH64_BLAKE3_BYTES.len(),
+        expected_defs: vec![
+            OptionBExpectedDef {
+                name: AARCH64_CHUNKS_DEF.to_string(),
+                expected: OptionBExpectedDefValue::ByteListMatchingBlake3 {
+                    is_chunked_list: true,
+                    expected_blake3: artifact_blake3,
+                    expected_len: AARCH64_BLAKE3_BYTES.len(),
+                },
             },
-        }],
+            OptionBExpectedDef {
+                name: AARCH64_BYTES_DEF.to_string(),
+                expected: OptionBExpectedDefValue::ByteListMatchingBlake3 {
+                    is_chunked_list: false,
+                    expected_blake3: artifact_blake3,
+                    expected_len: AARCH64_BLAKE3_BYTES.len(),
+                },
+            },
+            OptionBExpectedDef {
+                name: AARCH64_STATIC_STACK_DEF.to_string(),
+                expected: OptionBExpectedDefValue::ExactDefValueAst(nat_lit(0)),
+            },
+        ],
     };
     let expected_ast = expected_aarch64_cert_ast();
     let full_src = format!("{proof_src_base}{}", render_binding_defs(&binding));
 
     // Export pinned NobleBaseDefs roots + ALL AArch64 T1_NATIVE_BYTES theorems so ALL 3 independent kernels replay every single one!
-    let export_roots: [&str; 36] = [
+    let export_roots: [&str; 44] = [
         "NobleBaseDefs.evalStoreWorldProg",
         "NobleBaseDefs.SWEntryPreSat",
         "NobleBaseDefs.CtSecretIndependent",
@@ -532,6 +628,14 @@ fn live_aarch64_blake3_t1_native_bytes_triple_kernel_option_b_proof() {
         "Aarch64Blake3ByteProof.aarch64_blake3_all_112_words_decode",
         "Aarch64Blake3ByteProof.aarch64_blake3_decoded_inst_count",
         AARCH64_CHUNKS_DEF,
+        AARCH64_BYTES_DEF,
+        AARCH64_STATIC_STACK_DEF,
+        AARCH64_OP1_EXEC_DEF,
+        AARCH64_OP2_EXEC_DEF,
+        AARCH64_CT_DEF,
+        AARCH64_OP1_EXEC_THM,
+        AARCH64_OP2_EXEC_THM,
+        AARCH64_CT_THM,
         OPTB_BINDING_DEF_SPEC_ID,
         OPTB_BINDING_DEF_CONTRACT_ID,
         OPTB_BINDING_DEF_ABI_ID,
@@ -561,6 +665,17 @@ fn live_aarch64_blake3_t1_native_bytes_triple_kernel_option_b_proof() {
     )
     .expect("Option B ExportDag audit + 448 B AArch64 BLAKE3 binding MUST pass");
     assert_eq!(verified.binding().artifact_blake3, artifact_blake3);
+    // Generic export checking is a statement/replay diagnostic, never consumer authority.
+    assert_eq!(
+        verified.verification_depth(),
+        VerificationDepth::StatementChecked,
+        "generic Option B export checking MUST stay diagnostics-only (statement_checked)"
+    );
+    assert_eq!(
+        verified.statement_authority(),
+        OptionBStatementAuthority::LegacyCallerSupplied,
+        "generic Option B export checking MUST NOT claim a consumer-generated statement"
+    );
 
     // Negative control: 1-bit flipped expected artifact_blake3 MUST fail closed!
     let mut bad_blake3 = artifact_blake3;
@@ -580,6 +695,46 @@ fn live_aarch64_blake3_t1_native_bytes_triple_kernel_option_b_proof() {
     )
     .expect_err("1-bit tampered artifact_blake3 MUST fail closed");
     assert_eq!(bad_err.code, "E_OPTB_BINDING_MISMATCH");
+
+    // The superseded weak target (length + prescribed three-event trace) MUST NOT discharge the
+    // strengthened claim.
+    let weak_err = verify_option_b_export_file(
+        sandbox_export.sealed_export(),
+        &binding,
+        &old_weak_aarch64_cert_ast(),
+        &pinned_nbd,
+    )
+    .expect_err("length + prescribed-trace weak target AST MUST be rejected");
+    assert_eq!(
+        weak_err.code, "E_OPTB_PROPOSITION_MISMATCH",
+        "weak target MUST fail as a structural proposition mismatch: {weak_err}"
+    );
+
+    // Omitting the instruction-derived constant-time obligation MUST fail.
+    let no_ct_err = verify_option_b_export_file(
+        sandbox_export.sealed_export(),
+        &binding,
+        &no_ct_aarch64_cert_ast(),
+        &pinned_nbd,
+    )
+    .expect_err("target AST without the constant-time obligation MUST be rejected");
+    assert_eq!(no_ct_err.code, "E_OPTB_PROPOSITION_MISMATCH", "err={no_ct_err}");
+
+    // A falsified zero-byte static-stack pin MUST fail.
+    let mut bad_stack_binding = binding.clone();
+    bad_stack_binding.expected_defs[2].expected =
+        OptionBExpectedDefValue::ExactDefValueAst(nat_lit(1));
+    let stack_err = verify_option_b_export_file(
+        sandbox_export.sealed_export(),
+        &bad_stack_binding,
+        &expected_ast,
+        &pinned_nbd,
+    )
+    .expect_err("wrong static-stack pin MUST fail closed");
+    assert_eq!(
+        stack_err.code, "E_OPTB_EXPECTED_DEF_VALUE_MISMATCH",
+        "stack pin tamper MUST fail as a pinned-def value mismatch: {stack_err}"
+    );
 
     // 4. Live triple-kernel independent replay: nanoda_bin (8 MiB) + con-ron --jobs=1 + leanchecker-paranoid!
     let t_replay = Instant::now();
@@ -612,6 +767,16 @@ fn live_aarch64_blake3_t1_native_bytes_triple_kernel_option_b_proof() {
     assert_eq!(receipt.trust_model(), RELEASE_TRUST_MODEL);
     assert_eq!(receipt.nanoda_stack_size_bytes(), RELEASE_NANODA_STACK_BYTES);
     assert_eq!(receipt.artifact_blake3(), EXPECTED_AARCH64_BLAKE3_HEX);
+    assert_eq!(
+        receipt.verification_depth(),
+        VerificationDepth::StatementChecked,
+        "the generic export route MUST NOT mint a compilation/spec-depth receipt"
+    );
+    assert_eq!(
+        receipt.statement_authority(),
+        Some(OptionBStatementAuthority::LegacyCallerSupplied),
+        "the generic export route MUST NOT carry consumer statement authority"
+    );
 
     let rjson = serde_json::to_string(&receipt).expect("serialize ReleaseReceipt");
     let untrusted_r: UntrustedReceipt = serde_json::from_str(&rjson).expect("deserialize receipt");
@@ -626,11 +791,12 @@ fn live_aarch64_blake3_t1_native_bytes_triple_kernel_option_b_proof() {
 
     println!(
         "[W23-AARCH64-T1 PASS] bytes={} artifact_blake3={} elab_ms={elab_ms} replay_ms={replay_ms} \
-         dag_decls={} con_ron_decls={} receipt_blake3={}",
+         dag_decls={} con_ron_decls={} receipt_blake3={} depth={} neg_controls=weak/no-ct/stack-digest",
         AARCH64_BLAKE3_BYTES.len(),
         EXPECTED_AARCH64_BLAKE3_HEX,
         verified.dag_decl_count(),
         receipt.con_ron_declarations_checked(),
         receipt.receipt_blake3(),
+        receipt.verification_depth().as_str(),
     );
 }

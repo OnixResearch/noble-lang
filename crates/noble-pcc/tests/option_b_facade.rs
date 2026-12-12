@@ -1405,9 +1405,12 @@ fn live_option_b_facade_certifies_and_revalidates_receipt() {
         prog_def_name: "NobleRfc8439LoopByteProof.chacha20BlockProg",
         entry_pre_def_name: "NobleRfc8439LoopByteProof.chacha20BlockEntryPre",
         prog_binding_mode: OptionBProgBindingMode::DirectExactDef,
-        nonvacuous_theorem_name: None,
+        nonvacuous_theorem_name: OPTB_BINDING_THM_NONVACUOUS,
         behavioral_spec: None,
     };
+    assert_eq!(noble_pcc::release::option_b_stmt_builder::build_store_world_nonvacuous_companion_ast(
+        consumer_spec.entry_pre_def_name, CHACHA20_MAX_STACK_BYTES,
+    ), expected_chacha20_nonvacuous_ast());
     let receipt_consumer = certify_option_b_from_ssa(
         toolchain.clone(),
         180_000,
@@ -1426,6 +1429,7 @@ fn live_option_b_facade_certifies_and_revalidates_receipt() {
     )
     .expect("live sandboxed certify_option_b_from_ssa MUST pass on ChaCha20");
     assert_eq!(receipt_consumer.schema(), RELEASE_RECEIPT_SCHEMA);
+    assert_eq!(receipt_consumer.verification_depth(), noble_pcc::release::VerificationDepth::CompilationVerified);
     assert_eq!(receipt_consumer.subject_kind(), "option_b_verified_export");
     assert_eq!(receipt_consumer.trust_model(), RELEASE_TRUST_MODEL);
     assert_eq!(
@@ -1469,6 +1473,7 @@ fn live_option_b_facade_certifies_and_revalidates_receipt() {
         },
     )
     .expect("live legacy certify_option_b_export MUST mint LegacyCallerSupplied receipt");
+    assert_eq!(receipt.verification_depth(), noble_pcc::release::VerificationDepth::StatementChecked);
     assert_eq!(
         receipt.statement_authority(),
         Some(OptionBStatementAuthority::LegacyCallerSupplied)

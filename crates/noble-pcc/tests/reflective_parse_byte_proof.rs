@@ -5,12 +5,18 @@
 //!
 //! Verifies LIVE on pinned Lean 4.35 + `bwrap` + `prlimit` + cBPF seccomp + ALL THREE independent
 //! kernels (`nanoda_bin` strict 8 MiB stack, `con-ron --verified`, `leanchecker-paranoid --fresh`):
-//! 1. `NobleReflectiveParseByteProof.lean` (< 300 LOC, zero hand-written decode/step lemmas)
+//! 1. `NobleReflectiveParseByteProof.lean` (zero hand-written decode/step lemmas)
 //!    certifying BOTH real branch-free System V AMD64 machine-byte security gates:
 //!    - `http1SmugglingGateCodeBytes` (89 B, 28 instrs — RFC 9112 anti-smuggling gate)
 //!    - `dnsPtrLoopGateCodeBytes`     (85 B, 26 instrs — RFC 1035 compression-loop gate)
-//!    bound cryptographically via `ByteListMatchingBlake3` -> SP 800-208 LMS-bound `ReleaseReceipt`.
-//! 2. Fail-closed 1-bit opcode tamper controls on BOTH kernels + artifact digest tamper control.
+//!    The signed target is the strengthened `parse_gates_option_b_target`: exact
+//!    `execMachineBytes` execution, spec return value, AAPCS64/stack facts and equality with the
+//!    instruction-derived `http1GateCtTrace`/`dnsGateCtTrace`, plus the instruction-derived
+//!    constant-time obligation. Its statement content is frozen by transitive Merkle pins of the
+//!    obligation defs in `compiled_in_noble_base_defs()`; the export route is explicitly
+//!    `StatementChecked`, never consumer authority.
+//! 2. Fail-closed controls: 1-bit opcode tampers, artifact-digest and trace-pin tampering, the
+//!    superseded prescribed-trace target, and a target missing the constant-time conjunct.
 //! 3. Live AMD Zen 5 `PROT_NONE` + `0xA5A5A5A5DEADBEEF` poisoned-stack parity harness
 //!    (`tools/noble-rsi-factory/verify_reflective_parsers.c`, 6,000 live calls, 0 mismatches).
 
@@ -38,8 +44,9 @@ use noble_pcc::release::spec_manifest::{
 };
 use noble_pcc::release::{
     certify_option_b, BaseOleanCachePolicy, BaseOleanClosure, OptionBCertifyRequest,
-    PinnedToolchain, ReleaseChecker, ReleasePolicy, UntrustedReceipt, VerifiedBaseOleanStage,
-    RELEASE_NANODA_STACK_BYTES, RELEASE_RECEIPT_SCHEMA, RELEASE_TRUST_MODEL,
+    OptionBStatementAuthority, PinnedToolchain, ReleaseChecker, ReleasePolicy, UntrustedReceipt,
+    VerificationDepth, VerifiedBaseOleanStage, RELEASE_NANODA_STACK_BYTES, RELEASE_RECEIPT_SCHEMA,
+    RELEASE_TRUST_MODEL,
 };
 
 const HTTP1_GATE_BYTES: [u8; 89] = [
@@ -84,6 +91,12 @@ const HTTP1_CODE_DEF: &str = "NobleReflectiveParseByteProof.http1SmugglingGateCo
 const DNS_CODE_DEF: &str = "NobleReflectiveParseByteProof.dnsPtrLoopGateCodeBytes";
 const HTTP1_TRACE_DEF: &str = "NobleReflectiveParseByteProof.http1GateCtTrace";
 const DNS_TRACE_DEF: &str = "NobleReflectiveParseByteProof.dnsGateCtTrace";
+const PARSE_GATE1_EXEC_DEF: &str = "NobleReflectiveParseByteProof.parseGate1ExecObligation";
+const PARSE_GATE2_EXEC_DEF: &str = "NobleReflectiveParseByteProof.parseGate2ExecObligation";
+const PARSE_GATES_CT_DEF: &str = "NobleReflectiveParseByteProof.parseGatesCtObligation";
+const PARSE_GATE1_EXEC_THM: &str = "NobleReflectiveParseByteProof.parse_gate1_exec_obligation";
+const PARSE_GATE2_EXEC_THM: &str = "NobleReflectiveParseByteProof.parse_gate2_exec_obligation";
+const PARSE_GATES_CT_THM: &str = "NobleReflectiveParseByteProof.parse_gates_ct_obligation";
 
 const PINNED_CLANG_WRAPPER: &str =
     "/nix/store/2msw5nclhpsm80z65dqmjiv8kkras989-clang-wrapper-21.1.8/bin/clang";
@@ -358,6 +371,12 @@ const HTTP1_TAIL_PCS: [u64; 23] = [
     19, 22, 26, 29, 32, 35, 38, 41, 44, 47, 50, 54, 57, 60, 63, 66, 69, 72, 75, 78, 81, 85, 88,
 ];
 
+/// One-bit-shifted last `fetchPc` (84 instead of the real `ret` fetch at 88) used only as a
+/// fail-closed negative control on the consumer-pinned instruction trace AST.
+const HTTP1_TAIL_PCS_TAMPERED: [u64; 23] = [
+    19, 22, 26, 29, 32, 35, 38, 41, 44, 47, 50, 54, 57, 60, 63, 66, 69, 72, 75, 78, 81, 85, 84,
+];
+
 const DNS_TAIL_PCS: [u64; 21] = [
     19, 22, 25, 28, 31, 34, 37, 40, 43, 47, 51, 55, 59, 62, 65, 68, 71, 74, 78, 81, 84,
 ];
@@ -389,7 +408,10 @@ fn expected_gate_trace_fn_ast(tail_pcs: &[u64]) -> OptionBExprAst {
     }
 }
 
-fn expected_parse_gates_theorem_ast() -> OptionBExprAst {
+/// The superseded weak target: it only asserted independence of two prescribed trace lists and
+/// two length facts, and never ran the machine. Kept solely as a fail-closed negative control:
+/// the strengthened signed target MUST NOT accept it.
+fn old_weak_parse_gates_ast() -> OptionBExprAst {
     let bv64 = bv64_ty();
     let mem_ty = c("NobleBaseDefs.Mem");
     let prod_bv_mem = OptionBExprAst::app_chain(c("Prod"), vec![bv64.clone(), mem_ty.clone()]);
@@ -453,6 +475,73 @@ fn expected_parse_gates_theorem_ast() -> OptionBExprAst {
                 ],
             ),
         ],
+    )
+}
+
+/// Consumer-owned exact Lean 4.35 AST of the strengthened target
+/// `NobleReflectiveParseByteProof.parse_gates_option_b_target`:
+/// `parseGate1ExecObligation ∧ parseGate2ExecObligation ∧ parseGatesCtObligation ∧
+///  http1SmugglingGateCodeBytes.length = 89 ∧ dnsPtrLoopGateCodeBytes.length = 85`
+/// (right-associative `And`).
+///
+/// The three obligation facts are named propositions whose *content* (exact
+/// `execMachineBytes` execution, `http1GateCtTrace`/`dnsGateCtTrace` trace equality, spec return
+/// value, AAPCS64 preservation, `maxStack ≤ 64`, instruction-derived trace independence) is
+/// bound by their frozen transitive Merkle pins in `compiled_in_noble_base_defs()`. A theorem
+/// that omits either execution fact, or replaces the instruction-derived trace with a prescribed
+/// list, no longer has this type.
+fn expected_parse_gates_theorem_ast() -> OptionBExprAst {
+    let len_eq = |code_def: &str, len: usize| {
+        OptionBExprAst::app_chain(
+            c("Eq"),
+            vec![
+                c("Nat"),
+                OptionBExprAst::app_chain(c("List.length"), vec![c("UInt8"), c(code_def)]),
+                nat_lit(len as u64),
+            ],
+        )
+    };
+    let and = |lhs: OptionBExprAst, rhs: OptionBExprAst| {
+        OptionBExprAst::app_chain(c("And"), vec![lhs, rhs])
+    };
+    let lens = and(
+        len_eq(HTTP1_CODE_DEF, HTTP1_GATE_BYTES.len()),
+        len_eq(DNS_CODE_DEF, DNS_GATE_BYTES.len()),
+    );
+    and(
+        c(PARSE_GATE1_EXEC_DEF),
+        and(
+            c(PARSE_GATE2_EXEC_DEF),
+            and(c(PARSE_GATES_CT_DEF), lens),
+        ),
+    )
+}
+
+/// Negative-control AST: the execution facts and lengths but the constant-time obligation
+/// omitted. The signed target must reject it.
+fn no_ct_parse_gates_ast() -> OptionBExprAst {
+    let len_eq = |code_def: &str, len: usize| {
+        OptionBExprAst::app_chain(
+            c("Eq"),
+            vec![
+                c("Nat"),
+                OptionBExprAst::app_chain(c("List.length"), vec![c("UInt8"), c(code_def)]),
+                nat_lit(len as u64),
+            ],
+        )
+    };
+    let and = |lhs: OptionBExprAst, rhs: OptionBExprAst| {
+        OptionBExprAst::app_chain(c("And"), vec![lhs, rhs])
+    };
+    and(
+        c(PARSE_GATE1_EXEC_DEF),
+        and(
+            c(PARSE_GATE2_EXEC_DEF),
+            and(
+                len_eq(HTTP1_CODE_DEF, HTTP1_GATE_BYTES.len()),
+                len_eq(DNS_CODE_DEF, DNS_GATE_BYTES.len()),
+            ),
+        ),
     )
 }
 
@@ -546,12 +635,16 @@ fn live_wave23_reflective_parse_byte_proof_option_b_and_zen5_parity() {
     let proof_src_base = fs::read_to_string(proof_dir.join("NobleReflectiveParseByteProof.lean"))
         .expect("read NobleReflectiveParseByteProof.lean");
     let proof_loc = proof_src_base.lines().count();
-    assert!(
-        proof_loc < 300,
-        "NobleReflectiveParseByteProof.lean MUST be < 300 LOC, got {proof_loc}"
-    );
+    // The earlier "< 300 LOC" shape claim belonged to the weak target; the strengthened target
+    // adds the execution/trace obligation roots, so only forbidden-token absence is asserted here.
+    for forbidden in ["sorry", "admit", "native_decide", "\naxiom "] {
+        assert!(
+            !proof_src_base.contains(forbidden),
+            "NobleReflectiveParseByteProof.lean MUST NOT contain `{forbidden}`"
+        );
+    }
     println!(
-        "[W23-REFL-PARSE LOC] NobleReflectiveParseByteProof.lean={proof_loc} LOC (< 300), \
+        "[W23-REFL-PARSE LOC] NobleReflectiveParseByteProof.lean={proof_loc} LOC, \
          http1_bytes={}, dns_bytes={}",
         HTTP1_GATE_BYTES.len(),
         DNS_GATE_BYTES.len()
@@ -615,6 +708,12 @@ fn live_wave23_reflective_parse_byte_proof_option_b_and_zen5_parity() {
         DNS_CODE_DEF,
         HTTP1_TRACE_DEF,
         DNS_TRACE_DEF,
+        PARSE_GATE1_EXEC_DEF,
+        PARSE_GATE2_EXEC_DEF,
+        PARSE_GATES_CT_DEF,
+        PARSE_GATE1_EXEC_THM,
+        PARSE_GATE2_EXEC_THM,
+        PARSE_GATES_CT_THM,
         OPTB_BINDING_DEF_SPEC_ID,
         OPTB_BINDING_DEF_CONTRACT_ID,
         OPTB_BINDING_DEF_ABI_ID,
@@ -642,6 +741,19 @@ fn live_wave23_reflective_parse_byte_proof_option_b_and_zen5_parity() {
     )
     .expect("Option B AST + byte-binding audit MUST pass for BOTH HTTP/1.1 & DNS kernels");
 
+    // The signed export is a statement/replay diagnostic, never consumer authority: the exact
+    // strengthened proposition was checked, but no translation/spec depth is claimed.
+    assert_eq!(
+        verified_export.verification_depth(),
+        VerificationDepth::StatementChecked,
+        "generic Option B export checking MUST stay diagnostics-only (statement_checked)"
+    );
+    assert_eq!(
+        verified_export.statement_authority(),
+        OptionBStatementAuthority::LegacyCallerSupplied,
+        "generic Option B export checking MUST NOT claim a consumer-generated statement"
+    );
+
     let t_replay = Instant::now();
     let verdict = replay_option_b_export_triple_kernel(&verified_export, &toolchain, 60_000)
         .expect("live triple-kernel replay MUST pass");
@@ -664,6 +776,16 @@ fn live_wave23_reflective_parse_byte_proof_option_b_and_zen5_parity() {
     assert_eq!(receipt_fast.schema(), RELEASE_RECEIPT_SCHEMA);
     assert_eq!(receipt_fast.trust_model(), RELEASE_TRUST_MODEL);
     assert_eq!(receipt_fast.nanoda_stack_size_bytes(), RELEASE_NANODA_STACK_BYTES);
+    assert_eq!(
+        receipt_fast.verification_depth(),
+        VerificationDepth::StatementChecked,
+        "the generic export route MUST NOT mint a compilation/spec-depth receipt"
+    );
+    assert_eq!(
+        receipt_fast.statement_authority(),
+        Some(OptionBStatementAuthority::LegacyCallerSupplied),
+        "the generic export route MUST NOT carry consumer statement authority"
+    );
 
     let receipt_public = certify_option_b(
         toolchain.clone(),
@@ -803,9 +925,52 @@ fn live_wave23_reflective_parse_byte_proof_option_b_and_zen5_parity() {
     )
     .expect_err("wrong HTTP/1.1 machine-byte BLAKE3 MUST fail Option B audit");
     assert!(!err_b3.code.is_empty());
+
+    // The superseded weak target MUST no longer discharge the strengthened claim.
+    let err_weak = verify_option_b_export_file(
+        cand_export.sealed_export(),
+        &binding,
+        &old_weak_parse_gates_ast(),
+        &pinned_nbd,
+    )
+    .expect_err("prescribed-trace/length weak target AST MUST be rejected");
+    assert_eq!(
+        err_weak.code, "E_OPTB_PROPOSITION_MISMATCH",
+        "weak target MUST fail as a structural proposition mismatch: {err_weak}"
+    );
+
+    // Omitting the instruction-derived constant-time obligation MUST fail.
+    let err_no_ct = verify_option_b_export_file(
+        cand_export.sealed_export(),
+        &binding,
+        &no_ct_parse_gates_ast(),
+        &pinned_nbd,
+    )
+    .expect_err("target AST without the constant-time obligation MUST be rejected");
+    assert_eq!(err_no_ct.code, "E_OPTB_PROPOSITION_MISMATCH", "err={err_no_ct}");
+
+    // A single falsified `fetchPc` in the consumer-pinned instruction trace MUST fail.
+    let mut bad_trace_binding = binding.clone();
+    bad_trace_binding.expected_defs[2].expected =
+        OptionBExpectedDefValue::ExactDefValueAst(expected_gate_trace_fn_ast(
+            &HTTP1_TAIL_PCS_TAMPERED,
+        ));
+    let err_trace = verify_option_b_export_file(
+        cand_export.sealed_export(),
+        &bad_trace_binding,
+        &expected_ast,
+        &pinned_nbd,
+    )
+    .expect_err("falsified instruction-trace AST MUST fail Option B audit");
+    assert_eq!(
+        err_trace.code, "E_OPTB_EXPECTED_DEF_VALUE_MISMATCH",
+        "trace tamper MUST fail as a pinned-def value mismatch: {err_trace}"
+    );
+
     println!(
-        "[W23-REFL-PARSE NEG-CONTROLS PASS] http1_tamper={} dns_tamper={} digest_tamper={}",
-        err_http1.code, err_dns.code, err_b3.code
+        "[W23-REFL-PARSE NEG-CONTROLS PASS] http1_tamper={} dns_tamper={} digest_tamper={} \
+         weak_target={} no_ct={} trace_tamper={}",
+        err_http1.code, err_dns.code, err_b3.code, err_weak.code, err_no_ct.code, err_trace.code
     );
 
     // 4. Live AMD Zen 5 PROT_NONE + 0xA5A5A5A5DEADBEEF poisoned-stack silicon parity check!

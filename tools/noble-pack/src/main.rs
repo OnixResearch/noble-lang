@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use noble_pack::format::{
     hex_encode, pack_fat_npkg, pack_npkg, parse_and_verify_npkg_integrity, FatPackInputs,
     FatSliceInput, NpkgMetadata, NpkgMetadataSymbol, PackInputs, VerifiedIsaSlice,
-    NPKG_HEADER_SIZE, NPKG_PAGE_SIZE,
+    VerifiedNpkgSpanCoverage, CONTAINER_INTEGRITY_ONLY_EVIDENCE, NPKG_HEADER_SIZE, NPKG_PAGE_SIZE,
 };
 use noble_pack::isa::{HostIsaCaps, IsaProfile};
 use noble_pack::sql::{generate_sqlite_projection, maybe_query_with_sqlite3};
@@ -32,9 +32,13 @@ struct InspectSymbol {
     size_bytes: u32,
     stack_bound_bytes: u32,
     isa_required: String,
-    artifact_blake3: Option<String>,
-    nssa_source: Option<String>,
-    lean_proof: Option<String>,
+    /// BLAKE3 recomputed from the actual executable bytes.
+    text_blake3: String,
+    /// Producer declarations. Untrusted metadata, never proof evidence.
+    declared_artifact_blake3: Option<String>,
+    declared_nssa_source: Option<String>,
+    declared_lean_proof: Option<String>,
+    declared_lean_def: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -44,7 +48,10 @@ struct InspectOutput {
     flags: u32,
     elf_kind: String,
     package_name: String,
-    verification_tier: String,
+    /// Always `CONTAINER_INTEGRITY_ONLY`: `inspect` does not authenticate a key or pin.
+    evidence_depth: &'static str,
+    /// Self-declared metadata string. Never evidence.
+    declared_verification_tier: String,
     isa_required: String,
     spec_id: String,
     contract_id: String,
@@ -73,6 +80,8 @@ struct PackOutput {
     witness_len: u64,
     approval_len: u64,
     symbol_count: usize,
+    distribution_evidence: &'static str,
+    declared_verification_tier: String,
     spec_id: String,
     contract_id: String,
     abi_id: String,
@@ -114,6 +123,10 @@ struct FatPackConfig {
     package_name: String,
     #[serde(default)]
     git_commit: Option<String>,
+    #[serde(default)]
+    evidence_scope: Option<String>,
+    #[serde(default)]
+    semantic_admission: Option<bool>,
     spec_id: String,
     contract_id: String,
     slices: Vec<FatPackSliceConfig>,
@@ -133,7 +146,8 @@ struct InspectIsaSliceSummary {
     payload_offset: u64,
     payload_size_bytes: u64,
     stack_bound_bytes: u32,
-    verification_tier: String,
+    declared_verification_tier: String,
+    span_coverage: Option<VerifiedNpkgSpanCoverage>,
     symbol_count: usize,
     symbols: Vec<InspectSymbol>,
 }
@@ -142,6 +156,7 @@ struct InspectIsaSliceSummary {
 struct InspectIsaOutput {
     package_name: String,
     is_fat_multi_isa: bool,
+    evidence_depth: &'static str,
     spec_id: String,
     contract_id: String,
     header_blake3: String,
@@ -165,12 +180,17 @@ struct FatPackOutput {
     slice_count: usize,
     isa_profiles: Vec<String>,
     symbol_count: usize,
+    distribution_evidence: &'static str,
+    declared_verification_tier: String,
     spec_id: String,
     contract_id: String,
     header_blake3: String,
 }
 
-fn summarize_verified_slice(slice: &VerifiedIsaSlice) -> InspectIsaSliceSummary {
+fn summarize_verified_slice(
+    slice: &VerifiedIsaSlice,
+    metadata: &NpkgMetadata,
+) -> InspectIsaSliceSummary {
     InspectIsaSliceSummary {
         isa_profile: slice.isa_profile().as_str().to_string(),
         target_arch: slice.target_arch().as_str().to_string(),
@@ -184,20 +204,29 @@ fn summarize_verified_slice(slice: &VerifiedIsaSlice) -> InspectIsaSliceSummary 
         payload_offset: slice.payload_offset(),
         payload_size_bytes: slice.payload_size_bytes(),
         stack_bound_bytes: slice.stack_bound_bytes(),
-        verification_tier: slice.verification_tier().to_string(),
+        declared_verification_tier: slice.declared_verification_tier().to_string(),
+        span_coverage: slice.span_coverage().cloned(),
         symbol_count: slice.symbols().len(),
         symbols: slice
             .symbols()
             .iter()
-            .map(|s| InspectSymbol {
-                name: s.name.clone(),
-                exec_offset: s.offset,
-                size_bytes: s.size,
-                stack_bound_bytes: s.stack_bound,
-                isa_required: s.isa.clone(),
-                artifact_blake3: None,
-                nssa_source: None,
-                lean_proof: None,
+            .map(|s| {
+                let declared = metadata
+                    .symbols
+                    .iter()
+                    .find(|ms| ms.name == s.name && ms.isa_required == s.isa);
+                InspectSymbol {
+                    name: s.name.clone(),
+                    exec_offset: s.offset,
+                    size_bytes: s.size,
+                    stack_bound_bytes: s.stack_bound,
+                    isa_required: s.isa.clone(),
+                    text_blake3: s.text_blake3.clone(),
+                    declared_artifact_blake3: declared.and_then(|ms| ms.artifact_blake3.clone()),
+                    declared_nssa_source: declared.and_then(|ms| ms.nssa_source.clone()),
+                    declared_lean_proof: declared.and_then(|ms| ms.lean_proof.clone()),
+                    declared_lean_def: declared.and_then(|ms| ms.lean_def.clone()),
+                }
             })
             .collect(),
     }
@@ -212,7 +241,7 @@ fn print_usage() {
          \x20 inspect <PKG.npkg>\n\
          \x20 inspect-isa <PKG.npkg> [--host-isa <ISA_PROFILE> | --detect-host]\n\
          \x20 sql-export <PKG.npkg> --out-sql <OUT.sql> [--query <SQL>] [--db <OUT.sqlite>]\n\
-         \x20 verify <PKG.npkg> [--witness-bin <BIN>] [--manifest <JSON>] [--lms-pubkey-hex <HEX>] [--symbol-receipts <JSON>] [--require-replayed]"
+         \x20 verify <PKG.npkg> [--witness-bin <BIN>] [--manifest <JSON>] [--lms-pubkey-hex <HEX>] [--symbol-receipts <JSON>] [--require-replayed] [--auth-only]"
     );
 }
 
@@ -255,7 +284,8 @@ fn cmd_pack(args: &[String]) -> Result<(), String> {
     let meta_p = meta_path.ok_or("pack requires --metadata <META.json>")?;
     let out_p = out_path.ok_or("pack requires --output/--out <OUT.npkg>")?;
 
-    let elf_bytes = fs::read(&elf_p).map_err(|e| format!("failed reading {}: {e}", elf_p.display()))?;
+    let elf_bytes =
+        fs::read(&elf_p).map_err(|e| format!("failed reading {}: {e}", elf_p.display()))?;
     let meta_bytes =
         fs::read(&meta_p).map_err(|e| format!("failed reading {}: {e}", meta_p.display()))?;
     let metadata: NpkgMetadata = serde_json::from_slice(&meta_bytes)
@@ -296,6 +326,8 @@ fn cmd_pack(args: &[String]) -> Result<(), String> {
         witness_len: h.witness_len,
         approval_len: h.approval_len,
         symbol_count: verified.symbols().len(),
+        distribution_evidence: verified.evidence_depth(),
+        declared_verification_tier: verified.declared_verification_tier().to_string(),
         spec_id: hex_encode(&h.spec_id),
         contract_id: hex_encode(&h.contract_id),
         abi_id: hex_encode(&h.abi_id),
@@ -312,8 +344,7 @@ fn cmd_inspect(args: &[String]) -> Result<(), String> {
     if args.len() != 1 {
         return Err("inspect requires exactly 1 positional argument <PKG.npkg>".to_string());
     }
-    let bytes =
-        fs::read(&args[0]).map_err(|e| format!("failed reading {}: {e}", args[0]))?;
+    let bytes = fs::read(&args[0]).map_err(|e| format!("failed reading {}: {e}", args[0]))?;
     let verified = parse_and_verify_npkg_integrity(&bytes).map_err(|e| e.to_string())?;
     let h = verified.header();
     let m = verified.metadata();
@@ -375,16 +406,21 @@ fn cmd_inspect(args: &[String]) -> Result<(), String> {
         .symbols()
         .iter()
         .map(|s| {
-            let meta = m.symbols.iter().find(|ms| ms.name == s.name);
+            let meta = m
+                .symbols
+                .iter()
+                .find(|ms| ms.name == s.name && ms.isa_required == s.isa);
             InspectSymbol {
                 name: s.name.clone(),
                 exec_offset: s.offset,
                 size_bytes: s.size,
                 stack_bound_bytes: s.stack_bound,
                 isa_required: s.isa.clone(),
-                artifact_blake3: meta.and_then(|ms| ms.artifact_blake3.clone()),
-                nssa_source: meta.and_then(|ms| ms.nssa_source.clone()),
-                lean_proof: meta.and_then(|ms| ms.lean_proof.clone()),
+                text_blake3: s.text_blake3.clone(),
+                declared_artifact_blake3: meta.and_then(|ms| ms.artifact_blake3.clone()),
+                declared_nssa_source: meta.and_then(|ms| ms.nssa_source.clone()),
+                declared_lean_proof: meta.and_then(|ms| ms.lean_proof.clone()),
+                declared_lean_def: meta.and_then(|ms| ms.lean_def.clone()),
             }
         })
         .collect();
@@ -395,7 +431,8 @@ fn cmd_inspect(args: &[String]) -> Result<(), String> {
         flags: h.flags,
         elf_kind: verified.elf_kind().as_str().to_string(),
         package_name: m.package_name.clone(),
-        verification_tier: m.verification_tier.clone(),
+        evidence_depth: verified.evidence_depth(),
+        declared_verification_tier: m.verification_tier.clone(),
         isa_required: m.isa_required.clone(),
         spec_id: hex_encode(&h.spec_id),
         contract_id: hex_encode(&h.contract_id),
@@ -419,8 +456,9 @@ fn cmd_sql_export(args: &[String]) -> Result<(), String> {
     let mut pkg_path: Option<PathBuf> = None;
     let mut out_sql: Option<PathBuf> = None;
     let mut db_path: Option<PathBuf> = None;
-    let mut query = "SELECT symbol, size_bytes, stack_bound, isa FROM symbols ORDER BY exec_offset;"
-        .to_string();
+    let mut query =
+        "SELECT symbol, size_bytes, stack_bound, isa FROM symbols ORDER BY exec_offset;"
+            .to_string();
 
     let mut i = 0;
     while i < args.len() {
@@ -439,8 +477,7 @@ fn cmd_sql_export(args: &[String]) -> Result<(), String> {
     let pkg_p = pkg_path.ok_or("sql-export requires <PKG.npkg>")?;
     let out_p = out_sql.ok_or("sql-export requires --out-sql <OUT.sql>")?;
 
-    let bytes =
-        fs::read(&pkg_p).map_err(|e| format!("failed reading {}: {e}", pkg_p.display()))?;
+    let bytes = fs::read(&pkg_p).map_err(|e| format!("failed reading {}: {e}", pkg_p.display()))?;
     let verified = parse_and_verify_npkg_integrity(&bytes).map_err(|e| e.to_string())?;
     let sql_text = generate_sqlite_projection(&verified).map_err(|e| e.to_string())?;
     fs::write(&out_p, sql_text.as_bytes())
@@ -469,6 +506,7 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
         lms_pubkey_hex: None,
         symbol_receipts_path: None,
         require_replayed: false,
+        auth_only: false,
     };
 
     let mut i = 0;
@@ -488,6 +526,7 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
                     Some(PathBuf::from(next_arg(args, &mut i, "--symbol-receipts")?))
             }
             "--require-replayed" => opts.require_replayed = true,
+            "--auth-only" => opts.auth_only = true,
             other if !other.starts_with("--") && pkg_path.is_none() => {
                 pkg_path = Some(PathBuf::from(other));
             }
@@ -497,8 +536,7 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
     }
 
     let pkg_p = pkg_path.ok_or("verify requires <PKG.npkg>")?;
-    let bytes =
-        fs::read(&pkg_p).map_err(|e| format!("failed reading {}: {e}", pkg_p.display()))?;
+    let bytes = fs::read(&pkg_p).map_err(|e| format!("failed reading {}: {e}", pkg_p.display()))?;
     let report = verify_npkg_bytes(&bytes, &opts)?;
     let json = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
     println!("{json}");
@@ -577,6 +615,8 @@ fn cmd_fat_pack(args: &[String]) -> Result<(), String> {
     let (pkg_bytes, verified) = pack_fat_npkg(FatPackInputs {
         package_name: cfg.package_name,
         git_commit: cfg.git_commit,
+        evidence_scope: cfg.evidence_scope,
+        semantic_admission: cfg.semantic_admission,
         spec_id: cfg.spec_id,
         contract_id: cfg.contract_id,
         slices: slice_inputs,
@@ -607,6 +647,8 @@ fn cmd_fat_pack(args: &[String]) -> Result<(), String> {
             .map(|s| s.isa_profile().as_str().to_string())
             .collect(),
         symbol_count: verified.symbols().len(),
+        distribution_evidence: verified.evidence_depth(),
+        declared_verification_tier: verified.declared_verification_tier().to_string(),
         spec_id: hex_encode(&h.spec_id),
         contract_id: hex_encode(&h.contract_id),
         header_blake3: hex_encode(&h.header_blake3),
@@ -638,8 +680,7 @@ fn cmd_inspect_isa(args: &[String]) -> Result<(), String> {
         return Err("inspect-isa: pass either --host-isa or --detect-host, not both".to_string());
     }
     let pkg_p = pkg_path.ok_or("inspect-isa requires <PKG.npkg>")?;
-    let bytes =
-        fs::read(&pkg_p).map_err(|e| format!("failed reading {}: {e}", pkg_p.display()))?;
+    let bytes = fs::read(&pkg_p).map_err(|e| format!("failed reading {}: {e}", pkg_p.display()))?;
     let verified = parse_and_verify_npkg_integrity(&bytes).map_err(|e| e.to_string())?;
 
     let requested_caps = if let Some(raw_profile) = host_isa {
@@ -666,6 +707,7 @@ fn cmd_inspect_isa(args: &[String]) -> Result<(), String> {
     let out = InspectIsaOutput {
         package_name: verified.metadata().package_name.clone(),
         is_fat_multi_isa: verified.is_fat_multi_isa(),
+        evidence_depth: CONTAINER_INTEGRITY_ONLY_EVIDENCE,
         spec_id: hex_encode(&h.spec_id),
         contract_id: hex_encode(&h.contract_id),
         header_blake3: hex_encode(&h.header_blake3),
@@ -675,11 +717,11 @@ fn cmd_inspect_isa(args: &[String]) -> Result<(), String> {
             .map(|s| s.isa_profile().as_str().to_string())
             .collect(),
         selected_isa_profile: selected.map(|s| s.isa_profile().as_str().to_string()),
-        selected_slice: selected.map(summarize_verified_slice),
+        selected_slice: selected.map(|s| summarize_verified_slice(s, verified.metadata())),
         slices: verified
             .isa_slices()
             .iter()
-            .map(summarize_verified_slice)
+            .map(|s| summarize_verified_slice(s, verified.metadata()))
             .collect(),
     };
     let json = serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?;

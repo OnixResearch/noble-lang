@@ -49,12 +49,17 @@ use noble_witness_check::{
     SymbolReceiptDigestInput, UntrustedBoundaryPackageLmsEnvelope,
     BOUNDARY_PACKAGE_LMS_ENVELOPE_SCHEMA, BOUNDARY_PACKAGE_SCHEMA, FLAG_ELF_DYN,
     FLAG_HAS_APPROVAL, FLAG_HAS_EXEC_TEXT, FLAG_HAS_WITNESS, LIVE_OPTION_B_DUAL_KERNEL_MODE,
-    LIVE_REPLAYED_VERIFIED_STATUS, NPKG_HEADER_HASH_COVERED, NPKG_HEADER_SIZE,
+    STATEMENT_CHECKED_UNADMITTED_STATUS, NPKG_HEADER_HASH_COVERED, NPKG_HEADER_SIZE,
     NPKG_LIVE_REPLAYED_STATUS, NPKG_MAGIC, NPKG_PAGE_SIZE, NPKG_STATIC_UNREPLAYED_STATUS,
     NPKG_SYMTAB_ENTRY_SIZE, NPKG_VERSION, NPKG_WITNESS_SCHEMA, OFFLINE_FORMAT_VALIDATED_STATUS,
     OFFLINE_STRUCTURAL_MODE, OFFLINE_SYMBOL_RECEIPTS_MODE, SELF_DISCLOSURE_SCHEMA,
-    SYMBOL_RECEIPTS_ADMITTED_STATUS, SYMBOL_RECEIPT_BUNDLE_SCHEMA, TRIPLE_KERNEL_ADMITTED_STATUS,
+    SYMBOL_RECEIPTS_AUTHENTICATED_STATUS, SYMBOL_RECEIPT_BUNDLE_SCHEMA, TRIPLE_KERNEL_ADMITTED_STATUS,
     UNVERIFIED_BUILD_ARTIFACT_STATUS,
+};
+use noble_witness_check::package_so::{
+    canonical_boundary_package_signing_message_v2, AUTHENTICATED_UNREPLAYED_STATUS,
+    BoundaryPackageSigningInputsV2, UntrustedBoundaryPackageLmsEnvelopeV2,
+    BOUNDARY_PACKAGE_LMS_ENVELOPE_V2_SCHEMA,
 };
 
 const LMS_D_PBLC: [u8; 2] = [0x80, 0x80];
@@ -238,6 +243,13 @@ fn sign_spec_manifest(
         max_unverified_rx_bytes: 0,
         hardening_policy: HardeningPolicy::strict_all(),
     };
+    sign_profile(signer, q, id_in)
+}
+
+fn sign_profile(signer: &TestLmsSigner, q: u32, id_in: SpecProfileIdentityInput) -> UntrustedSpecProfileManifest {
+    let spec_id = id_in.spec_id;
+    let contract_id = id_in.contract_id;
+    let abi_id = id_in.abi_id;
     let mb3 = compute_spec_profile_manifest_blake3(&id_in);
     let msg = canonical_spec_manifest_signing_message(&mb3, &spec_id, &contract_id, &abi_id);
     let sig = signer.sign(q, [u8::try_from(q).expect("small q"); 32], &msg);
@@ -246,10 +258,10 @@ fn sign_spec_manifest(
         spec_id: encode_hex(&spec_id),
         contract_id: encode_hex(&contract_id),
         abi_id: encode_hex(&abi_id),
-        semantics_closure_blake3: encode_hex(&semantics_closure),
-        target_theorem_ast_blake3: encode_hex(&target_ast),
+        semantics_closure_blake3: encode_hex(&id_in.semantics_closure_blake3),
+        target_theorem_ast_blake3: encode_hex(&id_in.target_theorem_ast_blake3),
         allowed_sw_imports: Vec::new(),
-        max_stack_bytes: 1024,
+        max_stack_bytes: id_in.max_stack_bytes,
         max_unverified_rx_bytes: 0,
         hardening_policy: HardeningPolicy::strict_all(),
         manifest_blake3: encode_hex(&mb3),
@@ -507,6 +519,46 @@ fn sign_boundary_lms_envelope(
     }
 }
 
+fn sign_boundary_lms_envelope_v2(
+    signer: &TestLmsSigner,
+    q: u32,
+    so_bytes: &[u8],
+    code_bytes: &[u8],
+    static_stack_bound_bytes: u64,
+) -> UntrustedBoundaryPackageLmsEnvelopeV2 {
+    let inputs = BoundaryPackageSigningInputsV2 {
+        spec_id: *blake3::hash(b"pkg-v2-spec").as_bytes(),
+        contract_id: *blake3::hash(b"pkg-v2-contract").as_bytes(),
+        abi_id: *blake3::hash(b"pkg-v2-abi").as_bytes(),
+        dossier_blake3: None,
+        so_blake3: *blake3::hash(so_bytes).as_bytes(),
+        impl_cert_blake3: None,
+        merkle_v2_blake3: None,
+        static_stack_bound_bytes,
+        receipt_blake3: None,
+        symbol_text_blake3: *blake3::hash(code_bytes).as_bytes(),
+        claim_id: None,
+    };
+    let msg = canonical_boundary_package_signing_message_v2(&inputs);
+    let sig = signer.sign(q, [0x43u8; 32], &msg);
+    UntrustedBoundaryPackageLmsEnvelopeV2 {
+        schema: BOUNDARY_PACKAGE_LMS_ENVELOPE_V2_SCHEMA.to_string(),
+        signature_kind: LMS_DOSSIER_APPROVAL_SIGNATURE_KIND.to_string(),
+        spec_id: encode_hex(&inputs.spec_id),
+        contract_id: encode_hex(&inputs.contract_id),
+        abi_id: encode_hex(&inputs.abi_id),
+        dossier_blake3: None,
+        so_blake3: encode_hex(&inputs.so_blake3),
+        impl_cert_blake3: None,
+        merkle_v2_blake3: None,
+        static_stack_bound_bytes: inputs.static_stack_bound_bytes,
+        receipt_blake3: None,
+        symbol_text_blake3: encode_hex(&inputs.symbol_text_blake3),
+        claim_id: None,
+        lms_signature_hex: sig.to_hex(),
+    }
+}
+
 #[test]
 fn self_disclosure_reports_exact_tcb_pins_and_cli_roundtrip() {
     let disc = self_disclosure();
@@ -639,6 +691,8 @@ fn verify_receipt_positive_and_corrupted_negative_controls() {
     assert_eq!(j["status"], OFFLINE_FORMAT_VALIDATED_STATUS);
     assert_eq!(j["admitted"], false);
     assert!(j.get("verified").is_none(), "offline receipt witness must not emit verified=true");
+    assert!(j.get("verification_depth").is_none());
+    assert_eq!(j["claimed_verification_depth"], "statement_checked");
     assert_eq!(j["all_expected_pins_supplied"], true);
     assert_eq!(j["verification_mode"], OFFLINE_STRUCTURAL_MODE);
     assert_eq!(j["live_replayed"], false);
@@ -839,6 +893,14 @@ fn verify_package_so_positive_and_tamper_negative_controls() {
 
     // 1. Positive detached LMS boundary envelope (without & with --symbol)
     let w_no_sym = verify_package_so_bytes(&so_bytes, &lms_env_json, &pubkey, None).expect("valid so + detached envelope");
+    assert!(w_no_sym.authenticated());
+    assert!(!w_no_sym.admitted());
+    assert!(!w_no_sym.verified());
+    assert_eq!(w_no_sym.status(), AUTHENTICATED_UNREPLAYED_STATUS);
+    assert_eq!(w_no_sym.exported_symbol_count(), 1);
+    assert_eq!(w_no_sym.authenticated_symbol_count(), 1);
+    assert_eq!(w_no_sym.replayed_symbol_count(), 0);
+    assert_eq!(w_no_sym.verified_symbol_count(), 0);
     assert_eq!(w_no_sym.unverified_text_bytes(), 0);
     assert_eq!(w_no_sym.verified_text_bytes(), code.len());
     assert_eq!(w_no_sym.artifact_blake3(), sym_hex);
@@ -913,7 +975,8 @@ fn verify_package_so_positive_and_tamper_negative_controls() {
     ]);
     assert_eq!(out.status.code(), Some(0));
     let j = parse_stdout_json(&out);
-    assert_eq!(j["status"], OFFLINE_FORMAT_VALIDATED_STATUS);
+    assert_eq!(j["status"], AUTHENTICATED_UNREPLAYED_STATUS);
+    assert_eq!(j["authenticated"], true);
     assert_eq!(j["admitted"], false);
     assert_eq!(j["verified"], false);
     assert_eq!(j["verification_mode"], OFFLINE_STRUCTURAL_MODE);
@@ -921,6 +984,10 @@ fn verify_package_so_positive_and_tamper_negative_controls() {
     assert_eq!(j["static_only_no_dlopen"], true);
     assert_eq!(j["unverified_text_bytes"], 0);
     assert_eq!(j["independent_kernel_verified"], false);
+    assert_eq!(j["exported_symbol_count"], 1);
+    assert_eq!(j["authenticated_symbol_count"], 1);
+    assert_eq!(j["replayed_symbol_count"], 0);
+    assert_eq!(j["verified_symbol_count"], 0);
 
     // 3. Tamper 1 byte in `.so` `.text` -> E_WITNESS_SO_DIGEST_MISMATCH
     let mut tampered_so = so_bytes.clone();
@@ -980,6 +1047,49 @@ fn verify_package_so_positive_and_tamper_negative_controls() {
             .expect_err("legacy pcc_admission.receipt_schema")
             .code,
         "E_RELEASE_RECEIPT_SCHEMA"
+    );
+}
+
+#[test]
+fn lms_envelope_v2_optional_fields_authenticate_without_invented_receipts() {
+    let signer = TestLmsSigner::from_seed([0x46u8; 16], *blake3::hash(b"pkg-v2-kp").as_bytes());
+    let pubkey = signer.public_key();
+    let code: &[u8] = &[0x48, 0x31, 0xC0, 0xC3];
+    let so_bytes = build_synthetic_so("v2_kernel", code, &[0xCC, 0xCC], false, false);
+
+    let envelope = sign_boundary_lms_envelope_v2(&signer, 3, &so_bytes, code, 512);
+    let envelope_json = serde_json::to_string_pretty(&envelope).expect("v2 envelope json");
+    let w = verify_package_so_bytes(&so_bytes, &envelope_json, &pubkey, None)
+        .expect("v2 envelope with absent Layer-3 fields MUST authenticate bytes");
+    assert!(w.authenticated());
+    assert!(!w.admitted());
+    assert!(!w.verified());
+    assert_eq!(w.status(), AUTHENTICATED_UNREPLAYED_STATUS);
+    assert_eq!(w.unverified_text_bytes(), 0);
+    assert_eq!(w.verified_symbol_count(), 0);
+    assert_eq!(w.artifact_blake3(), encode_hex(blake3::hash(code).as_bytes()));
+
+    // Absent optional field is distinct from a present zero digest: flipping null -> 32 zero bytes
+    // without re-signing MUST fail signature verification.
+    let mut zero_claim = envelope.clone();
+    zero_claim.claim_id = Some("00".repeat(32));
+    assert!(
+        verify_package_so_bytes(&so_bytes, &serde_json::to_string(&zero_claim).expect("json"), &pubkey, None).is_err(),
+        "inventing an absent claim_id must break the v2 signature"
+    );
+
+    // Unknown fields and an unbound .so digest fail closed.
+    let mut unknown = serde_json::to_value(&envelope).expect("value");
+    unknown["receipt_count"] = serde_json::json!(1);
+    assert_eq!(
+        verify_package_so_bytes(&so_bytes, &unknown.to_string(), &pubkey, None).expect_err("unknown field").code,
+        "E_WITNESS_PACKAGE_PARSE"
+    );
+    let mut wrong_so = so_bytes.clone();
+    wrong_so[0x1000] ^= 0x01;
+    assert_eq!(
+        verify_package_so_bytes(&wrong_so, &envelope_json, &pubkey, None).expect_err("wrong so digest").code,
+        "E_WITNESS_SO_DIGEST_MISMATCH"
     );
 }
 
@@ -1791,6 +1901,16 @@ fn build_signed_symbol_receipt_bundle(
     so_bytes: &[u8],
     entries: Vec<serde_json::Value>,
 ) -> serde_json::Value {
+    sign_symbol_entries(signer, leaf_q, (&env.spec_id, &env.contract_id, &env.abi_id), so_bytes, entries)
+}
+
+fn sign_symbol_entries(
+    signer: &TestLmsSigner,
+    leaf_q: u32,
+    (spec, contract, abi): (&str, &str, &str),
+    so_bytes: &[u8],
+    entries: Vec<serde_json::Value>,
+) -> serde_json::Value {
     let so_hex = encode_hex(blake3::hash(so_bytes).as_bytes());
     let digest_inputs: Vec<SymbolReceiptDigestInput<'_>> = entries
         .iter()
@@ -1808,16 +1928,16 @@ fn build_signed_symbol_receipt_bundle(
         .collect();
     let bundle_b3_hex = compute_symbol_receipt_bundle_blake3(
         SYMBOL_RECEIPT_BUNDLE_SCHEMA,
-        &env.spec_id,
-        &env.contract_id,
-        &env.abi_id,
+        spec,
+        contract,
+        abi,
         &so_hex,
         &digest_inputs,
     );
     let sign_inputs = SymbolReceiptBundleSigningInputs {
-        spec_id: hex_to_arr32(&env.spec_id),
-        contract_id: hex_to_arr32(&env.contract_id),
-        abi_id: hex_to_arr32(&env.abi_id),
+        spec_id: hex_to_arr32(spec),
+        contract_id: hex_to_arr32(contract),
+        abi_id: hex_to_arr32(abi),
         so_blake3: *blake3::hash(so_bytes).as_bytes(),
         bundle_blake3: hex_to_arr32(&bundle_b3_hex),
         symbol_count: entries.len() as u64,
@@ -1829,9 +1949,9 @@ fn build_signed_symbol_receipt_bundle(
     );
     serde_json::json!({
         "schema": SYMBOL_RECEIPT_BUNDLE_SCHEMA,
-        "spec_id": env.spec_id,
-        "contract_id": env.contract_id,
-        "abi_id": env.abi_id,
+        "spec_id": spec,
+        "contract_id": contract,
+        "abi_id": abi,
         "so_blake3": so_hex,
         "bundle_blake3": bundle_b3_hex,
         "signature_kind": LMS_DOSSIER_APPROVAL_SIGNATURE_KIND,
@@ -1905,15 +2025,19 @@ fn multisymbol_so_symbol_receipts_positive_and_fail_closed_controls() {
             .code,
         "E_WITNESS_LIVE_REPLAY_REQUIRED"
     );
-    assert_eq!(w.status(), SYMBOL_RECEIPTS_ADMITTED_STATUS);
-    assert_eq!(w.status(), "offline_symbol_receipts_format_validated");
+    assert_eq!(w.status(), SYMBOL_RECEIPTS_AUTHENTICATED_STATUS);
+    assert_eq!(w.status(), "authenticated_unreplayed");
+    assert!(w.authenticated());
     assert!(!w.admitted());
     assert!(!w.verified());
     assert!(!w.live_replayed());
+    assert_eq!(w.verified_symbol_count(), 0);
     assert_eq!(w.unverified_text_bytes(), 0);
     let summary = w.symbol_receipts().expect("symbol_receipts summary present");
     assert_eq!(summary.exported_symbol_count(), 3);
-    assert_eq!(summary.verified_symbol_count(), 3);
+    assert_eq!(summary.receipt_bound_symbol_count(), 3);
+    assert_eq!(summary.replayed_symbol_count(), 0);
+    assert!(!summary.replay_is_diagnostic_only());
     assert!(summary.all_exported_symbols_bound());
     assert!(summary.symbols()[0].per_symbol_lms_authenticated());
 
@@ -1930,14 +2054,18 @@ fn multisymbol_so_symbol_receipts_positive_and_fail_closed_controls() {
     ]);
     assert_eq!(cli_ok.status.code(), Some(0), "CLI failed: {}", String::from_utf8_lossy(&cli_ok.stdout));
     let j = parse_stdout_json(&cli_ok);
-    assert_eq!(j["status"], "offline_symbol_receipts_format_validated");
+    assert_eq!(j["status"], "authenticated_unreplayed");
+    assert_eq!(j["authenticated"], true);
     assert_eq!(j["admitted"], false);
     assert_eq!(j["verified"], false);
     assert_eq!(j["verification_mode"], OFFLINE_SYMBOL_RECEIPTS_MODE);
     assert_eq!(j["live_replayed"], false);
     assert_eq!(j["independent_kernel_verified"], false);
     assert_eq!(j["unverified_text_bytes"], 0);
-    assert_eq!(j["symbol_receipts"]["verified_symbol_count"], 3);
+    assert_eq!(j["symbol_receipts"]["receipt_bound_symbol_count"], 3);
+    assert_eq!(j["symbol_receipts"]["replayed_symbol_count"], 0);
+    assert_eq!(j["symbol_receipts"]["replay_is_diagnostic_only"], false);
+    assert_eq!(j["verified_symbol_count"], 0);
     assert_eq!(j["symbol_receipts"]["all_exported_symbols_bound"], true);
     assert_eq!(j["symbol_receipts"]["nanoda_stack_size_bytes"], 8_388_608);
 
@@ -1950,7 +2078,8 @@ fn multisymbol_so_symbol_receipts_positive_and_fail_closed_controls() {
     ]);
     assert_eq!(cli_detached.status.code(), Some(0));
     let jd = parse_stdout_json(&cli_detached);
-    assert_eq!(jd["status"], OFFLINE_FORMAT_VALIDATED_STATUS);
+    assert_eq!(jd["status"], AUTHENTICATED_UNREPLAYED_STATUS);
+    assert_eq!(jd["authenticated"], true);
     assert_eq!(jd["admitted"], false);
     assert_eq!(jd["verified"], false);
     assert!(jd.get("symbol_receipts").is_none());
@@ -2446,16 +2575,22 @@ fn live_option_b_replay_multisymbol_so_positive_and_all_tamper_controls() {
         Some(&live_cfg),
     )
     .expect("live option-b replay positive control MUST pass");
-    assert_eq!(w.status(), LIVE_REPLAYED_VERIFIED_STATUS);
-    assert!(w.admitted());
-    assert!(w.verified());
+    assert_eq!(w.status(), STATEMENT_CHECKED_UNADMITTED_STATUS);
+    assert_eq!(w.status(), "statement_checked_unadmitted");
+    assert!(w.authenticated());
+    assert!(!w.admitted(), "generic export replay must never admit a proof");
+    assert!(!w.verified(), "generic export replay must never mark verified");
     assert!(w.live_replayed());
     assert!(w.independent_kernel_verified());
+    assert_eq!(w.replayed_symbol_count(), 2);
+    assert_eq!(w.verified_symbol_count(), 0);
     assert_eq!(w.verification_mode(), LIVE_OPTION_B_DUAL_KERNEL_MODE);
     assert_eq!(w.unverified_text_bytes(), 0);
     let sr = w.symbol_receipts().expect("symbol_receipts present");
     assert!(sr.live_replayed());
-    assert_eq!(sr.verified_symbol_count(), 2);
+    assert!(sr.replay_is_diagnostic_only());
+    assert_eq!(sr.receipt_bound_symbol_count(), 2);
+    assert_eq!(sr.replayed_symbol_count(), 2);
     let pins = sr.pinned_kernel_sha256s().expect("pinned kernel sha256s present");
     assert_eq!(pins.lean_binary_sha256(), PINNED_LEAN_435_BINARY_SHA256);
     assert_eq!(pins.nanoda_sha256(), PINNED_NANODA_435_SHA256);
@@ -2484,11 +2619,16 @@ fn live_option_b_replay_multisymbol_so_positive_and_all_tamper_controls() {
         String::from_utf8_lossy(&cli_live.stderr)
     );
     let j = parse_stdout_json(&cli_live);
-    assert_eq!(j["status"], "verified_live_replayed");
-    assert_eq!(j["admitted"], true);
-    assert_eq!(j["verified"], true);
+    assert_eq!(j["status"], "statement_checked_unadmitted");
+    assert_eq!(j["authenticated"], true);
+    assert_eq!(j["admitted"], false);
+    assert_eq!(j["verified"], false);
     assert_eq!(j["live_replayed"], true);
     assert_eq!(j["independent_kernel_verified"], true);
+    assert_eq!(j["replayed_symbol_count"], 2);
+    assert_eq!(j["verified_symbol_count"], 0);
+    assert_eq!(j["symbol_receipts"]["replay_is_diagnostic_only"], true);
+    assert_eq!(j["symbol_receipts"]["replayed_symbol_count"], 2);
     assert_eq!(j["verification_mode"], "live_option_b_dual_kernel_replayed");
     assert_eq!(j["unverified_text_bytes"], 0);
     assert_eq!(j["wx_clean"], true);
@@ -2535,6 +2675,9 @@ fn live_option_b_replay_multisymbol_so_positive_and_all_tamper_controls() {
     )
     .expect("sidecar binding live replay must pass");
     assert!(w_side.live_replayed());
+    assert!(w_side.authenticated());
+    assert!(!w_side.admitted());
+    assert!(!w_side.verified());
 
     // 3. Offline honesty: without --require-replayed, same bundle returns live_replayed=false!
     let cli_offline = run_cli(&[
@@ -2546,7 +2689,8 @@ fn live_option_b_replay_multisymbol_so_positive_and_all_tamper_controls() {
     ]);
     assert_eq!(cli_offline.status.code(), Some(0));
     let jo = parse_stdout_json(&cli_offline);
-    assert_eq!(jo["status"], "offline_symbol_receipts_format_validated");
+    assert_eq!(jo["status"], "authenticated_unreplayed");
+    assert_eq!(jo["authenticated"], true);
     assert_eq!(jo["admitted"], false);
     assert_eq!(jo["verified"], false);
     assert_eq!(jo["live_replayed"], false);
@@ -3078,7 +3222,7 @@ fn c1_redefined_prog_backdoor_rejected_fail_closed() {
     let genuine_nd_path = dir.write("genuine.ndjson", &genuine_ndjson);
     let genuine_mf_path = dir.write("genuine.manifest.json", manifest_genuine_str.as_bytes());
 
-    // 4a. Genuine export WITH `--ssa` (no behavioral spec) -> PASSES with `"compilation_verified"`!
+    // Matching SSA data in a self-equality does not establish translation.
     let cli_comp = run_cli(&[
         "verify-option-b-export",
         "--ndjson", genuine_nd_path.to_str().expect("utf8"),
@@ -3098,7 +3242,20 @@ fn c1_redefined_prog_backdoor_rejected_fail_closed() {
         String::from_utf8_lossy(&cli_comp.stdout)
     );
     let comp_json = parse_stdout_json(&cli_comp);
-    assert_eq!(comp_json["verification_depth"], "compilation_verified");
+    assert_eq!(comp_json["verification_depth"], "statement_checked");
+    assert_eq!(comp_json["admitted"], false);
+    let rejected = run_cli(&[
+        "verify-option-b-export", "--live-replay",
+        "--ndjson", genuine_nd_path.to_str().expect("utf8"),
+        "--manifest", genuine_mf_path.to_str().expect("utf8"),
+        "--lms-pubkey-hex", &pk_hex, "--target-theorem", "demo_sw_thm",
+        "--artifact-def", "demoBytes", "--artifact-len", "4", "--artifact-blake3", &artifact_hex,
+        "--candidate-ssa-blake3", &genuine_ssa_hex, "--ssa", ssa_path.to_str().expect("utf8"),
+        "--prog-def", "demoProg", "--entry-pre-def", "demoEntryPre",
+        "--nonvacuous-theorem", "demo_behavioral_spec_thm",
+    ]);
+    assert_eq!(rejected.status.code(), Some(1));
+    assert_eq!(parse_stdout_json(&rejected)["error_code"], "E_OPTB_TARGET_THEOREM_AST_MISMATCH");
 
     // 4b. H1 Negative Control: claiming `--require-spec-verified` without `--spec-def` FAILS CLOSED!
     let cli_req_spec_fail = run_cli(&[
@@ -3143,9 +3300,8 @@ fn c1_redefined_prog_backdoor_rejected_fail_closed() {
         E_OPTB_EXPECTED_DEF_VALUE_MISMATCH
     );
 
-    // 4d. H1 Positive Control: genuine `--ssa` + connected `--spec-def` + matching `--spec-ast-blake3`
-    //     + `--require-spec-verified` -> PASSES with `"spec_verified"`!
-    let cli_spec_ok = run_cli(&[
+    // Even with a matching companion digest, byte self-equality is not refinement.
+    let cli_spec_denied = run_cli(&[
         "verify-option-b-export",
         "--ndjson", genuine_nd_path.to_str().expect("utf8"),
         "--manifest", genuine_mf_path.to_str().expect("utf8"),
@@ -3160,17 +3316,10 @@ fn c1_redefined_prog_backdoor_rejected_fail_closed() {
         "--spec-ast-blake3", &spec_thm_ast_hex,
         "--require-spec-verified",
     ]);
-    assert_eq!(
-        cli_spec_ok.status.code(),
-        Some(0),
-        "genuine spec-bound export must pass: {}",
-        String::from_utf8_lossy(&cli_spec_ok.stdout)
-    );
-    let spec_json = parse_stdout_json(&cli_spec_ok);
-    assert_eq!(spec_json["verification_depth"], "spec_verified");
+    assert_eq!(cli_spec_denied.status.code(), Some(1));
+    assert_eq!(parse_stdout_json(&cli_spec_denied)["error_code"], E_OPTB_SPEC_VERIFICATION_REQUIRED);
 
-    // 4e. Also verify via library API directly (`WitnessVerificationDepth::SpecVerified` &
-    //     disconnected spec def -> `E_OPTB_SPEC_BINDING_DISCONNECTED`).
+    // Data-binding diagnostics remain available without promotion.
     let lib_spec_ok = verify_option_b_export_standalone(&OptionBStandaloneRequest {
         raw_ndjson: &genuine_ndjson,
         manifest_json: &manifest_genuine_str,
@@ -3189,11 +3338,12 @@ fn c1_redefined_prog_backdoor_rejected_fail_closed() {
         entry_pre_def_name: None,
         spec_def_name: Some("demo_behavioral_spec_thm"),
         spec_ast_blake3: Some(&spec_thm_ast_hex),
-        require_spec_verified: true,
+        require_spec_verified: false,
         live_replay: None,
     })
-    .expect("library spec-verified must pass");
-    assert_eq!(lib_spec_ok.verification_depth(), WitnessVerificationDepth::SpecVerified);
+    .expect("statement pins match");
+    assert_eq!(lib_spec_ok.verification_depth(), WitnessVerificationDepth::StatementChecked);
+    assert!(!lib_spec_ok.admitted());
 
     let err_disconn = verify_option_b_export_standalone(&OptionBStandaloneRequest {
         raw_ndjson: &genuine_ndjson,
@@ -3474,6 +3624,111 @@ fn build_test_npkg(
     (out, layout)
 }
 
+/// Positive control: same `.npkg`, signed bytes, exact machine theorem and issued receipt.
+/// Recheck the export against independently parsed source instead of trusting the bundle.
+#[test]
+#[ignore = "requires the pinned Lean 4.35 StoreWorld base and three kernels"]
+fn live_certified_symbol_round_trip_requires_receipt_export_and_entry_witness() {
+    use noble_pcc::pcc_elf::LeanTrustOptions;
+    use noble_pcc::release::{BaseOleanCachePolicy, BaseOleanClosure, PinnedToolchain, VerificationDepth, VerifiedBaseOleanStage};
+    use noble_ssa_ast::{parse_store_world_ssa_with_resolver, BuiltinCalleeResolver};
+    use noble_witness_check::option_b::{certify_npkg_store_world, certify_store_world_export, LiveReplayConfig, StoreWorldSymbolRequest};
+    use std::collections::BTreeMap;
+
+    const THM: &str = "NobleRfc8439LoopByteProof.sw_store_world_pcc_sound";
+    const ENTRY: &str = "NobleRfc8439LoopByteProof.chacha20Block_entry_pre_nonvacuous";
+    const BYTES: &str = "NobleRfc8439LoopByteProof.chacha20BlockChunks";
+    const NAME: &str = "chacha20_block";
+    const STACK: u32 = 1032;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let proofs = root.join("verification/gpu-lower/proofs");
+    let ssa = fs::read_to_string(root.join("kernels/crypto/chacha20_block.nssa")).expect("ssa");
+    let parsed = parse_store_world_ssa_with_resolver(&ssa, &BuiltinCalleeResolver::with_builtin_proved_kernels()).expect("parse");
+    let dir = TempDir::new("consumer-chacha");
+    let chain = PinnedToolchain::verify(Path::new(DEFAULT_LEAN_BIN), &LeanTrustOptions::default()).expect("pins");
+    let staged = VerifiedBaseOleanStage::load_or_build(
+        &chain, &proofs, BaseOleanClosure::StoreWorldRfc8439,
+        BaseOleanCachePolicy::PrebuiltOrCacheRoot {
+            prebuilt_root: None, cache_root: dir.path.join("cache"),
+        },
+    ).expect("pinned semantics");
+    let mut src = fs::read_to_string(proofs.join("NobleRfc8439LoopByteProof.lean")).expect("source");
+    let chunks = src.split_once("def chacha20BlockChunks").expect("chunks").1.split_once("])").expect("end").0;
+    let code: Vec<u8> = chunks.split("0x").skip(1).map(|v| u8::from_str_radix(&v[..2], 16).expect("byte")).collect();
+    assert_eq!(code.len(), 4226);
+    let artifact = encode_hex(blake3::hash(&code).as_bytes());
+    let signer = TestLmsSigner::from_seed([0xc5; 16], *blake3::hash(b"live-package-fixture").as_bytes());
+    let pk = signer.public_key();
+    let (so, text) = build_multisymbol_so(&[(NAME, &code, 0x12, None)], &[]);
+    let env = sign_boundary_lms_envelope_v2(&signer, 0, &so, &text, u64::from(STACK));
+    let approval = serde_json::to_vec(&env).expect("approval");
+    let bindings = [
+        ("noble_optb_spec_id", env.spec_id.as_str()),
+        ("noble_optb_contract_id", env.contract_id.as_str()),
+        ("noble_optb_abi_id", env.abi_id.as_str()),
+        ("noble_optb_candidate_ssa_blake3", parsed.ssa_blake3()),
+        ("noble_optb_artifact_blake3", artifact.as_str()),
+    ];
+    let mut roots = vec![THM, ENTRY, BYTES];
+    for (name, value) in bindings {
+        src.push_str(&format!("\ndef {name} : String := \"{value}\"\n"));
+        roots.push(name);
+    }
+    let export = export_real_lean_store_world_optb_ndjson(staged.path(), &dir.path, "NobleRfc8439LoopByteProof", &src, &roots);
+    let ast = compute_optb_theorem_ast_blake3_from_ndjson(&export, THM).expect("translation AST");
+    let profile = sign_profile(&signer, 1, SpecProfileIdentityInput {
+        spec_id: hex_to_arr32(&env.spec_id), contract_id: hex_to_arr32(&env.contract_id), abi_id: hex_to_arr32(&env.abi_id),
+        semantics_closure_blake3: OptionBPinnedBaseClosure::compiled_in_store_world().closure_blake3(),
+        target_theorem_ast_blake3: ast, allowed_sw_imports: Vec::new(), max_stack_bytes: u64::from(STACK),
+        max_unverified_rx_bytes: 0, hardening_policy: HardeningPolicy::strict_all(),
+    });
+    let manifest = serde_json::to_string(&profile).expect("profile");
+    let cfg = LiveReplayConfig::pinned_default(180_000);
+    let request = OptionBStandaloneRequest {
+        raw_ndjson: &export, manifest_json: &manifest, pubkey: &pk, resolved_sw_imports: &[],
+        target_theorem: THM, artifact_def_name: BYTES, artifact_len: code.len(), artifact_chunked: true,
+        expected_candidate_ssa_blake3: parsed.ssa_blake3(), expected_artifact_blake3: &artifact,
+        expected_prop_merkle_blake3: Some(&profile.target_theorem_ast_blake3), obligation_sexp: None,
+        ssa_source: Some(&ssa), prog_def_name: Some("NobleRfc8439LoopByteProof.chacha20BlockProg"),
+        entry_pre_def_name: Some("NobleRfc8439LoopByteProof.chacha20BlockEntryPre"),
+        spec_def_name: None, spec_ast_blake3: None, require_spec_verified: false, live_replay: Some(&cfg),
+    };
+    let issued = certify_store_world_export(&request, ENTRY).expect("consumer certification");
+    assert_eq!(issued.verification_depth(), VerificationDepth::CompilationVerified);
+    assert_eq!(issued.export_blake3(), encode_hex(blake3::hash(&export).as_bytes()));
+    let entry = serde_json::json!({
+        "symbol_name": NAME, "spec_id": env.spec_id, "abi_id": env.abi_id, "artifact_blake3": artifact,
+        "stmt_blake3": profile.target_theorem_ast_blake3, "claim_id": issued.claim_id(),
+        "independent_kernel_verified": issued.con_ron_declarations_checked() > 0,
+        "release_receipt_blake3": issued.receipt_blake3(), "release_receipt": issued,
+    });
+    let bundle = sign_symbol_entries(&signer, 2, (&env.spec_id, &env.contract_id, &env.abi_id), &so, vec![entry]);
+    let witness = serde_json::to_vec(&bundle).expect("bundle");
+    let authenticate = |receipt: Option<&[u8]>| {
+        let sym = TestNpkgSymSpec { name: NAME, offset: 0, size: 4226, stack_bound: STACK, isa: "x86_64" };
+        let (pkg, _) = build_test_npkg(&env.spec_id, &env.contract_id, &env.abi_id, 0x1000, &text, &so, &[sym], receipt, Some(&approval));
+        verify_npkg_bytes(&NpkgVerifyRequest {
+            npkg_bytes: &pkg, pubkey: &pk, manifest_override_json: None,
+            symbol_receipts_override_json: None, replay_policy: NpkgReplayPolicy::StaticUnreplayed,
+        }).expect("signed bytes")
+    };
+    let mut inputs = BTreeMap::from([(NAME.to_owned(), StoreWorldSymbolRequest { request, nonvacuous_theorem: ENTRY })]);
+    let pkg = authenticate(Some(&witness));
+    assert!(!pkg.admitted());
+    let checked = certify_npkg_store_world(&pkg, &inputs).expect("recertify from source and exact bytes");
+    assert_eq!(checked.npkg_blake3(), pkg.npkg_blake3());
+    assert_eq!(checked.receipts()[NAME].receipt_blake3(), issued.receipt_blake3());
+    let bare = authenticate(None);
+    assert!(bare.authenticated() && !bare.admitted());
+    assert_eq!(certify_npkg_store_world(&bare, &inputs).expect_err("missing receipt").code, "E_NPKG_PROOF_COVERAGE");
+    inputs.get_mut(NAME).expect("input").nonvacuous_theorem = THM;
+    assert!(certify_npkg_store_world(&pkg, &inputs).is_err(), "translation is not an entry witness");
+    let input = inputs.get_mut(NAME).expect("input");
+    input.nonvacuous_theorem = ENTRY;
+    input.request.raw_ndjson = &[];
+    assert!(certify_npkg_store_world(&pkg, &inputs).is_err(), "no proof without export");
+}
+
 #[test]
 fn verify_npkg_positive_static_and_live_triple_kernel_replay_plus_all_tamper_controls() {
     let signer = TestLmsSigner::from_seed([0xd4u8; 16], *blake3::hash(b"npkg-tcb-kp").as_bytes());
@@ -3667,8 +3922,12 @@ fn verify_npkg_positive_static_and_live_triple_kernel_replay_plus_all_tamper_con
     .expect("self-contained static .npkg MUST admit");
     assert_eq!(w_static.schema(), NPKG_WITNESS_SCHEMA);
     assert_eq!(w_static.status(), NPKG_STATIC_UNREPLAYED_STATUS);
-    assert!(w_static.admitted());
-    assert!(w_static.verified());
+    assert_eq!(w_static.status(), "authenticated_unreplayed");
+    assert!(w_static.authenticated());
+    assert!(!w_static.admitted(), "static authentication must not admit a proof");
+    assert_eq!(noble_witness_check::option_b::certify_npkg_store_world(&w_static, &Default::default())
+        .expect_err("a complete signed bundle is not a consumer program").code, "E_NPKG_PROOF_COVERAGE");
+    assert!(!w_static.verified(), "static authentication must not mark verified");
     assert!(!w_static.live_replayed());
     assert!(!w_static.independent_kernel_verified());
     assert_eq!(w_static.unverified_text_bytes(), 0);
@@ -3678,7 +3937,9 @@ fn verify_npkg_positive_static_and_live_triple_kernel_replay_plus_all_tamper_con
     assert_eq!(w_static.exec_text_off(), layout.exec_text_off as u64);
     assert_eq!(w_static.exec_text_len(), text_bytes.len() as u64);
     assert_eq!(w_static.exported_symbol_count(), 2);
-    assert_eq!(w_static.verified_symbol_count(), 2);
+    assert_eq!(w_static.authenticated_symbol_count(), 2);
+    assert_eq!(w_static.replayed_symbol_count(), 0);
+    assert_eq!(w_static.verified_symbol_count(), 0);
     assert_eq!(w_static.symbols().len(), 2);
     assert_eq!(w_static.symbols()[0].name(), "sym_alpha");
     assert_eq!(w_static.symbols()[1].name(), "sym_beta");
@@ -3696,9 +3957,10 @@ fn verify_npkg_positive_static_and_live_triple_kernel_replay_plus_all_tamper_con
     );
     let js = parse_stdout_json(&cli_static);
     assert_eq!(js["schema"], "noble-witness-check-npkg/v1");
-    assert_eq!(js["status"], "verified_static_unreplayed");
-    assert_eq!(js["admitted"], true);
-    assert_eq!(js["verified"], true);
+    assert_eq!(js["status"], "authenticated_unreplayed");
+    assert_eq!(js["authenticated"], true);
+    assert_eq!(js["admitted"], false);
+    assert_eq!(js["verified"], false);
     assert_eq!(js["live_replayed"], false);
     assert_eq!(js["independent_kernel_verified"], false);
     assert_eq!(js["unverified_text_bytes"], 0);
@@ -3708,7 +3970,9 @@ fn verify_npkg_positive_static_and_live_triple_kernel_replay_plus_all_tamper_con
     assert_eq!(js["contract_id"], env.contract_id);
     assert_eq!(js["abi_id"], env.abi_id);
     assert_eq!(js["exported_symbol_count"], 2);
-    assert_eq!(js["verified_symbol_count"], 2);
+    assert_eq!(js["authenticated_symbol_count"], 2);
+    assert_eq!(js["replayed_symbol_count"], 0);
+    assert_eq!(js["verified_symbol_count"], 0);
     assert!(js["symbol_receipts"].is_object());
 
     let cli_hex = run_cli(&[
@@ -3735,15 +3999,21 @@ fn verify_npkg_positive_static_and_live_triple_kernel_replay_plus_all_tamper_con
     let jl = parse_stdout_json(&cli_live_default_dir);
     assert_eq!(jl["schema"], "noble-witness-check-npkg/v1");
     assert_eq!(jl["status"], NPKG_LIVE_REPLAYED_STATUS);
-    assert_eq!(jl["admitted"], true);
-    assert_eq!(jl["verified"], true);
+    assert_eq!(jl["status"], "statement_checked_unadmitted");
+    assert_eq!(jl["authenticated"], true);
+    assert_eq!(jl["admitted"], false);
+    assert_eq!(jl["verified"], false);
     assert_eq!(jl["live_replayed"], true);
     assert_eq!(jl["independent_kernel_verified"], true);
     assert_eq!(jl["unverified_text_bytes"], 0);
     assert_eq!(jl["wx_clean"], true);
     assert_eq!(jl["exported_symbol_count"], 2);
-    assert_eq!(jl["verified_symbol_count"], 2);
+    assert_eq!(jl["authenticated_symbol_count"], 2);
+    assert_eq!(jl["replayed_symbol_count"], 2);
+    assert_eq!(jl["verified_symbol_count"], 0);
     assert_eq!(jl["symbol_receipts"]["live_replayed"], true);
+    assert_eq!(jl["symbol_receipts"]["replay_is_diagnostic_only"], true);
+    assert_eq!(jl["symbol_receipts"]["replayed_symbol_count"], 2);
     assert_eq!(jl["symbol_receipts"]["nanoda_stack_size_bytes"], 8_388_608);
     assert_eq!(jl["symbol_receipts"]["pinned_kernel_sha256s"]["nanoda_sha256"], PINNED_NANODA_435_SHA256);
     assert_eq!(jl["symbol_receipts"]["pinned_kernel_sha256s"]["con_ron_sha256"], PINNED_CON_RON_435_SHA256);
@@ -3762,8 +4032,13 @@ fn verify_npkg_positive_static_and_live_triple_kernel_replay_plus_all_tamper_con
     })
     .expect("library live replay MUST pass");
     assert_eq!(w_live.status(), NPKG_LIVE_REPLAYED_STATUS);
+    assert!(w_live.authenticated());
+    assert!(!w_live.admitted());
+    assert!(!w_live.verified());
     assert!(w_live.live_replayed());
     assert!(w_live.independent_kernel_verified());
+    assert_eq!(w_live.replayed_symbol_count(), 2);
+    assert_eq!(w_live.verified_symbol_count(), 0);
 
     // 3. NEGATIVE CONTROLS: 1-bit tamper in EVERY section + header + zero-padding gap!
     let check_npkg_err = |mutated: &[u8], expected_code: &str, label: &str| {
@@ -3953,7 +4228,28 @@ fn verify_npkg_positive_static_and_live_triple_kernel_replay_plus_all_tamper_con
         replay_policy: NpkgReplayPolicy::StaticUnreplayed,
     })
     .expect("detached --manifest + --symbol-receipts on bare .npkg MUST pass");
-    assert_eq!(w_detached.verified_symbol_count(), 2);
+    assert!(w_detached.authenticated());
+    assert!(!w_detached.admitted());
+    assert!(!w_detached.verified());
+    assert_eq!(w_detached.authenticated_symbol_count(), 2);
+    assert_eq!(w_detached.verified_symbol_count(), 0);
+
+    // Detached override WITHOUT receipts authenticates bytes but claims no symbol proofs.
+    let w_detached_no_rcpts = verify_npkg_bytes(&NpkgVerifyRequest {
+        npkg_bytes: &bare_npkg,
+        pubkey: &pubkey,
+        manifest_override_json: Some(&env_json),
+        symbol_receipts_override_json: None,
+        replay_policy: NpkgReplayPolicy::StaticUnreplayed,
+    })
+    .expect("detached --manifest alone on bare .npkg MUST authenticate");
+    assert!(w_detached_no_rcpts.authenticated());
+    assert!(!w_detached_no_rcpts.admitted());
+    assert_eq!(noble_witness_check::option_b::certify_npkg_store_world(&w_detached_no_rcpts, &Default::default())
+        .expect_err("detached envelope cannot supply proof receipts").code, "E_NPKG_PROOF_COVERAGE");
+    assert!(!w_detached_no_rcpts.verified());
+    assert!(w_detached_no_rcpts.symbol_receipts().is_none());
+    assert_eq!(w_detached_no_rcpts.verified_symbol_count(), 0);
 
     // Disagreeing --manifest against embedded approval fails closed!
     let other_env = sign_boundary_lms_envelope(&signer, 2, &so_bytes, &text_bytes, rcpt_root, claim_root, cert_root);
@@ -4022,12 +4318,15 @@ fn verify_npkg_positive_static_and_live_triple_kernel_replay_plus_all_tamper_con
     );
     let jks = parse_stdout_json(&cli_keyless_static);
     assert_eq!(jks["auth_mode"], "pinned_spec_id_zero_key");
-    assert_eq!(jks["status"], "verified_static_unreplayed");
-    assert_eq!(jks["admitted"], true);
-    assert_eq!(jks["verified"], true);
+    assert_eq!(jks["status"], "authenticated_unreplayed");
+    assert_eq!(jks["authenticated"], true);
+    assert_eq!(jks["admitted"], false);
+    assert_eq!(jks["verified"], false);
     assert_eq!(jks["live_replayed"], false);
     assert_eq!(jks["exported_symbol_count"], 2);
-    assert_eq!(jks["verified_symbol_count"], 2);
+    assert_eq!(jks["authenticated_symbol_count"], 2);
+    assert_eq!(jks["replayed_symbol_count"], 0);
+    assert_eq!(jks["verified_symbol_count"], 0);
     assert_eq!(jks["pinned_spec_ids"]["sym_alpha"], spec_alpha);
     assert_eq!(jks["pinned_spec_ids"]["sym_beta"], spec_beta);
 
@@ -4046,10 +4345,14 @@ fn verify_npkg_positive_static_and_live_triple_kernel_replay_plus_all_tamper_con
     );
     let jkl = parse_stdout_json(&cli_keyless_live);
     assert_eq!(jkl["auth_mode"], "pinned_spec_id_zero_key");
-    assert_eq!(jkl["status"], "verified_live_replayed");
+    assert_eq!(jkl["status"], "statement_checked_unadmitted");
+    assert_eq!(jkl["authenticated"], true);
+    assert_eq!(jkl["admitted"], false);
+    assert_eq!(jkl["verified"], false);
     assert_eq!(jkl["live_replayed"], true);
     assert_eq!(jkl["independent_kernel_verified"], true);
-    assert_eq!(jkl["verified_symbol_count"], 2);
+    assert_eq!(jkl["replayed_symbol_count"], 2);
+    assert_eq!(jkl["verified_symbol_count"], 0);
 
     // 11c. Positive keyless v2 manifest on an `.npkg` with NO `approval` section; the removed
     //      spec-only `--pinned-spec-id` flag fails closed with E_USAGE.
@@ -4077,7 +4380,85 @@ fn verify_npkg_positive_static_and_live_triple_kernel_replay_plus_all_tamper_con
     );
     let jza = parse_stdout_json(&cli_zero_approval);
     assert_eq!(jza["auth_mode"], "pinned_spec_id_zero_key");
-    assert_eq!(jza["verified_symbol_count"], 2);
+    assert_eq!(jza["status"], "authenticated_unreplayed");
+    assert_eq!(jza["authenticated"], true);
+    assert_eq!(jza["admitted"], false);
+    assert_eq!(jza["verified"], false);
+    assert_eq!(jza["verified_symbol_count"], 0);
+    assert_eq!(jza["pinned_spec_ids"]["sym_alpha"], spec_alpha);
+
+    // 11c-2. Keyless static WITHOUT any witness: authenticate exact pinned bytes and emit no
+    //        invented spec map. A missing witness is not a spec-coverage claim.
+    let mut bytes_only = spec_manifest_json.clone();
+    bytes_only["witness"] = serde_json::json!("none");
+    bytes_only["symbol_receipts_blake3"] = serde_json::Value::Null;
+    for entry in bytes_only["symbols"].as_object_mut().expect("symbol pins").values_mut() {
+        entry["spec_id"] = serde_json::Value::Null;
+    }
+    let bytes_path = dir.write("bytes-only.json", bytes_only.to_string().as_bytes());
+    let stripped = run_cli(&[
+        "verify-npkg", "--npkg", no_wit_path.to_str().expect("utf8"),
+        "--pinned-spec-manifest", spec_manifest_path.to_str().expect("utf8"),
+    ]);
+    assert_eq!(parse_stdout_json(&stripped)["error_code"], "E_NPKG_PINNED_SPEC_MISSING");
+    let cli_keyless_no_witness = run_cli(&[
+        "verify-npkg",
+        "--npkg", no_wit_path.to_str().expect("utf8"),
+        "--pinned-spec-manifest", bytes_path.to_str().expect("utf8"),
+    ]);
+    assert!(
+        cli_keyless_no_witness.status.success(),
+        "keyless static without witness failed: {}",
+        String::from_utf8_lossy(&cli_keyless_no_witness.stdout)
+    );
+    let jknw = parse_stdout_json(&cli_keyless_no_witness);
+    assert_eq!(jknw["status"], "authenticated_unreplayed");
+    assert_eq!(jknw["authenticated"], true);
+    assert_eq!(jknw["admitted"], false);
+    assert_eq!(jknw["verified"], false);
+    assert_eq!(jknw["live_replayed"], false);
+    assert_eq!(jknw["authenticated_symbol_count"], 2);
+    assert_eq!(jknw["verified_symbol_count"], 0);
+    assert!(jknw["pinned_spec_ids"].is_null(), "pins alone must not be reported as a verified spec map");
+    assert!(jknw["symbol_receipts"].is_null());
+
+    // 11c-3. A supplied witness that is semantically invalid MUST fail closed, not be ignored.
+    let mut e_alpha_bad = make_entry(
+        "sym_alpha", code_alpha, &spec_alpha, &stmt_alpha, &ssa_alpha,
+        &ndjson_alpha, "sym_alpha.ndjson", "alpha_bytes_sound", "alphaBytes", false,
+    );
+    e_alpha_bad["independent_kernel_verified"] = serde_json::json!(false);
+    let e_beta_ok = make_entry(
+        "sym_beta", code_beta, &spec_beta, &stmt_beta, &ssa_beta,
+        &ndjson_beta, "sym_beta.ndjson", "beta_bytes_sound", "betaChunks", true,
+    );
+    let bad_witness_bundle = build_signed_symbol_receipt_bundle(
+        &signer, 9, &env, &so_bytes, vec![e_alpha_bad, e_beta_ok],
+    );
+    let bad_witness_json = serde_json::to_string(&bad_witness_bundle).expect("bad witness json");
+    let (bad_witness_npkg, _) = build_test_npkg(
+        &env.spec_id,
+        &env.contract_id,
+        &env.abi_id,
+        0x1000,
+        &text_bytes,
+        &so_bytes,
+        &syms,
+        Some(bad_witness_json.as_bytes()),
+        Some(env_json.as_bytes()),
+    );
+    let bad_witness_path = dir.write("invalid_witness.npkg", &bad_witness_npkg);
+    let cli_bad_witness = run_cli(&[
+        "verify-npkg",
+        "--npkg", bad_witness_path.to_str().expect("utf8"),
+        "--pinned-spec-manifest", spec_manifest_path.to_str().expect("utf8"),
+    ]);
+    assert_eq!(cli_bad_witness.status.code(), Some(1));
+    assert_eq!(
+        parse_stdout_json(&cli_bad_witness)["error_code"],
+        "E_WITNESS_SYMBOL_RECEIPT_UNVERIFIED"
+    );
+
     let cli_spec_only_flag = run_cli(&[
         "verify-npkg",
         "--npkg", zero_approval_path.to_str().expect("utf8"),

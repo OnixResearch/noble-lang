@@ -2,7 +2,7 @@
 //! TRUSTED minimal Proof-Carrying Code consumer (`noble-pcc`).
 //!
 //! Strict one-way dependency boundary: `noble-pcc` depends ONLY on `noble-pcc-elf-core`
-//! (Verus + 100% Zero-Z3 Vermilion-verified `#![no_std]` zero-dependency ELF64/interval/extent
+//! (Verus + Vermilion-audited `#![no_std]` zero-dependency ELF64/interval/extent
 //! core), optional `noble-pcc-core` (behind feature `pvh-audit` for static-PVH page-table audit),
 //! `noble-ssa-ast` (minimal zero-codegen AST/parser/Merkle/roles crate), `blake3`, `serde`, and
 //! `serde_json` — **never** on untrusted `noble-lower` or full `noble-ssa`!

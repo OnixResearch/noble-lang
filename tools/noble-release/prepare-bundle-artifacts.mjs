@@ -3,11 +3,13 @@
  * prepare-bundle-artifacts.mjs — Deterministic stage helper for the Noble
  * consumer release bundle.
  *
- * Builds and self-verifies THREE proof-carrying `.npkg` containers:
- *   1. `lib/libnoble_crypto.npkg` (14 symbols, 12,967 B .text, 0 B unverified RX,
+ * Builds and self-verifies THREE authenticated-byte `.npkg` containers. Shipping slices and
+ * symbols declare `AUTHENTICATED_BYTES`; the static verdict is `authenticated_unreplayed`
+ * (`admitted=false`, `verified=false`). No receipt is authored here.
+ *   1. `lib/libnoble_crypto.npkg` (14 symbols, 12,967 B .text, 0 B uncovered RX,
  *      264 B max stack, SP 800-208 LMS signed + keyless `pins/spec-pins.json`)
  *   2. `lib/libnoble_parse.npkg`  (3 symbols: `noble_utf8_validate_fast` AVX2 506 B +
- *      `noble_http1_req_parse` + `noble_dns_wire_parse`, 0 B unverified RX,
+ *      `noble_http1_req_parse` + `noble_dns_wire_parse`, 0 B uncovered RX,
  *      SP 800-208 LMS signed + keyless `pins/parse-spec-pins.json`)
  *   3. `lib/libnoble_crypto_fat.npkg` (4-ISA multi-ISA fat `.npkg` packed via
  *      `noble-pack fat-pack` under ONE canonical `spec_id`:
@@ -24,7 +26,13 @@
  *
  * Usage:
  *   bun tools/noble-release/prepare-bundle-artifacts.mjs \
- *     --stage-dir <DIR> --witness-bin <PATH> --pack-bin <PATH> [--lower-bin <PATH>]
+ *     --stage-dir <DIR> --witness-bin <PATH> --pack-bin <PATH> [--lower-bin <PATH>] \
+ *     [--evidence-dir <DIR> --independent-pubkey-json <PATH>]
+ *
+ * `--evidence-dir` must contain a complete externally produced StoreWorld evidence set
+ * (`approval.json`, `symbol-receipts.json`, `spec-manifest.json`, `exports/`, `storeworld/`).
+ * Every receipt is rederived through the trusted witness CLI before packing; partial or
+ * mismatched evidence fails closed. Without it, packages carry no witness at all.
  */
 
 import assert from "node:assert/strict";
@@ -46,13 +54,17 @@ import {
   stripLeanComments,
 } from "../noble-crypto-so/build-so.mjs";
 import {
-  loadWitnessSelfDisclosure,
   npkgSigningInputsFromHeader,
-  signBoundaryPackageEnvelope,
   signNpkgEnvelope,
-  signSymbolReceiptBundle,
   TestLmsSigner,
 } from "../noble-crypto-so/iroh-bundle-hotswap.mjs";
+import {
+  assertAuthenticatedUnreplayedVerdict,
+  buildBoundaryPackageEnvelopeV2,
+  buildSpecPinsManifest,
+  loadTransportEvidence,
+  AUTHENTICATED_BYTES_TIER,
+} from "../noble-crypto-so/evidence-transport.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..", "..");
@@ -63,6 +75,8 @@ let witnessBin = null;
 let packBin = null;
 let lowerBin = null;
 let blake3File = null;
+let evidenceDir = null;
+let independentPubkeyJson = null;
 
 for (let i = 0; i < args.length; i++) {
   if (args[i] === "--stage-dir" && args[i + 1]) stageDir = args[++i];
@@ -70,6 +84,8 @@ for (let i = 0; i < args.length; i++) {
   else if (args[i] === "--pack-bin" && args[i + 1]) packBin = args[++i];
   else if (args[i] === "--lower-bin" && args[i + 1]) lowerBin = args[++i];
   else if (args[i] === "--blake3-file" && args[i + 1]) blake3File = args[++i];
+  else if (args[i] === "--evidence-dir" && args[i + 1]) evidenceDir = args[++i];
+  else if (args[i] === "--independent-pubkey-json" && args[i + 1]) independentPubkeyJson = args[++i];
   else {
     console.error(`Unknown argument: ${args[i]}`);
     process.exit(2);
@@ -84,8 +100,13 @@ if (blake3File) {
 
 if (!stageDir || !witnessBin || !packBin) {
   console.error(
-    "Usage: bun tools/noble-release/prepare-bundle-artifacts.mjs --stage-dir <DIR> --witness-bin <PATH> --pack-bin <PATH> [--lower-bin <PATH>] | --blake3-file <PATH>",
+    "Usage: bun tools/noble-release/prepare-bundle-artifacts.mjs --stage-dir <DIR> --witness-bin <PATH> --pack-bin <PATH> [--lower-bin <PATH>] [--evidence-dir <DIR> --independent-pubkey-json <PATH>] | --blake3-file <PATH>",
   );
+  process.exit(2);
+}
+
+if (Boolean(evidenceDir) !== Boolean(independentPubkeyJson)) {
+  console.error("--evidence-dir and --independent-pubkey-json must be supplied together");
   process.exit(2);
 }
 
@@ -232,7 +253,7 @@ function extractElf64SingleExecSegment(elfBytes, expectedMachine) {
 /**
  * Freestanding zero-libc-header BLAKE3 7-round compression source with exact
  * 4-arg StoreWorld ABI parity (`noble_blake3_compress(ctx, io, op, len)`).
- * Used ONLY for out-of-TCB `T2_PORTABLE_BYTECODE` cross-compiled `aarch64-neon`
+ * Used ONLY for out-of-TCB cross-compiled `aarch64-neon`
  * and `wasm32` slices in `libnoble_crypto_fat.npkg` (never claims Lean T1 proof
  * for non-x86_64 targets).
  */
@@ -287,34 +308,15 @@ int64_t noble_blake3_compress(uint8_t *ctx, uint8_t *io, int64_t op, int64_t len
 }
 `;
 
-// Keyless pins must name exact code: per symbol, its spec_id, the BLAKE3 of its exact PF_X bytes,
-// and its offset inside exec_text (composed kernels reach each other via `call rel32`).
-function buildSpecPinsManifest(manifest, symBundle) {
-  const layout = new Map(manifest.symbols.map((s) => [s.name, s]));
-  const sortedSymbols = {};
-  for (const entry of [...symBundle.symbols].sort((a, b) =>
-    a.symbol_name < b.symbol_name ? -1 : a.symbol_name > b.symbol_name ? 1 : 0,
-  )) {
-    const sym = layout.get(entry.symbol_name);
-    assert.ok(sym, `symbol ${entry.symbol_name} missing from ${manifest.library_name} layout`);
-    assert.equal(sym.artifact_blake3, entry.artifact_blake3, `artifact_blake3 drift for ${entry.symbol_name}`);
-    const execOffset = sym.vaddr - manifest.text_vaddr;
-    assert.ok(Number.isInteger(execOffset) && execOffset >= 0, `bad exec_offset for ${entry.symbol_name}`);
-    sortedSymbols[entry.symbol_name] = {
-      spec_id: entry.spec_id,
-      artifact_blake3: entry.artifact_blake3,
-      exec_offset: execOffset,
-    };
-  }
-  return {
-    schema: "noble-pinned-spec-manifest/v2",
-    abi_id: manifest.abi_id,
-    contract_id: manifest.contract_id,
-    symbols: sortedSymbols,
-  };
-}
-
-function selfVerifyNpkgDualMode(witnessExe, npkgPath, pubkeyPath, specPinsPath, expectedManifest, expectedBlake3) {
+function selfVerifyNpkgDualMode({
+  witnessExe,
+  npkgPath,
+  pubkeyPath,
+  specPinsPath,
+  expectedManifest,
+  expectedBlake3,
+  witness,
+}) {
   const verifyRun = spawnSync(
     witnessExe,
     ["verify-npkg", "--npkg", npkgPath, "--pubkey-json", pubkeyPath],
@@ -326,14 +328,17 @@ function selfVerifyNpkgDualMode(witnessExe, npkgPath, pubkeyPath, specPinsPath, 
     `noble-witness-check verify-npkg (LMS) failed for ${path.basename(npkgPath)}:\n${verifyRun.stdout}\n${verifyRun.stderr}`,
   );
   const verdict = JSON.parse(verifyRun.stdout);
-  assert.equal(verdict.admitted, true);
-  assert.equal(verdict.verified, true);
-  assert.equal(verdict.unverified_text_bytes, 0);
+  assertAuthenticatedUnreplayedVerdict(verdict, {
+    expectedAbiId: expectedManifest.abi_id,
+    npkgBlake3: expectedBlake3,
+    exportedSymbolCount: expectedManifest.kernel_count,
+  });
   assert.equal(verdict.wx_clean, true);
-  assert.equal(verdict.exported_symbol_count, expectedManifest.kernel_count);
-  assert.equal(verdict.verified_symbol_count, expectedManifest.kernel_count);
-  assert.equal(verdict.abi_id, expectedManifest.abi_id);
-  assert.equal(verdict.npkg_blake3, expectedBlake3);
+  if (witness === "symbol_receipts") {
+    assert.equal(verdict.symbol_receipts?.receipt_bound_symbol_count, expectedManifest.kernel_count);
+  } else {
+    assert.equal(verdict.symbol_receipts ?? null, null);
+  }
 
   const keylessRun = spawnSync(
     witnessExe,
@@ -347,13 +352,16 @@ function selfVerifyNpkgDualMode(witnessExe, npkgPath, pubkeyPath, specPinsPath, 
   );
   const keylessVerdict = JSON.parse(keylessRun.stdout);
   assert.equal(keylessVerdict.auth_mode, "pinned_spec_id_zero_key");
-  assert.equal(keylessVerdict.admitted, true);
-  assert.equal(keylessVerdict.verified, true);
-  assert.equal(keylessVerdict.unverified_text_bytes, 0);
-  assert.equal(keylessVerdict.exported_symbol_count, expectedManifest.kernel_count);
-  assert.equal(keylessVerdict.verified_symbol_count, expectedManifest.kernel_count);
-  assert.equal(keylessVerdict.abi_id, expectedManifest.abi_id);
-  assert.equal(keylessVerdict.npkg_blake3, expectedBlake3);
+  assertAuthenticatedUnreplayedVerdict(keylessVerdict, {
+    expectedAbiId: expectedManifest.abi_id,
+    npkgBlake3: expectedBlake3,
+    exportedSymbolCount: expectedManifest.kernel_count,
+  });
+  if (witness === "symbol_receipts") {
+    assert.equal(Object.keys(keylessVerdict.pinned_spec_ids ?? {}).length, expectedManifest.kernel_count);
+  } else {
+    assert.equal(keylessVerdict.pinned_spec_ids ?? null, null, "no-witness pins must not claim a spec map");
+  }
   return { verdict, keylessVerdict };
 }
 
@@ -375,7 +383,6 @@ try {
   }
 
   const gitCommit = currentGitCommit();
-  const disclosure = loadWitnessSelfDisclosure(witnessBin);
 
   // Deterministic dev/CI SP 800-208 LMS_SHAKE_M32_H5 signer (explicitly labeled non-HSM).
   // Leaves 0..1 -> libnoble_crypto.npkg, leaves 2..3 -> libnoble_parse.npkg,
@@ -399,47 +406,90 @@ try {
   fs.writeFileSync(pubkeyPath, JSON.stringify(pubkeyObj, null, 2) + "\n");
 
   // =========================================================================
-  // 1. Build 14-symbol libnoble_crypto.npkg (12,967 B .text, 0 B unverified RX)
+  // 1. Build 14-symbol libnoble_crypto.npkg (12,967 B .text, 0 B uncovered RX)
   // =========================================================================
   const { soPath, manifestPath, manifest } = buildLibNobleCrypto(scratchDir, {
     emitNpkg: false,
   });
   assert.equal(manifest.kernel_count, 14, `expected 14 kernels, got ${manifest.kernel_count}`);
   assert.equal(manifest.text_len_bytes, 12967, `expected 12,967 B .text, got ${manifest.text_len_bytes}`);
-  assert.equal(manifest.unverified_rx_bytes, 0, "unverified_rx_bytes MUST be 0");
+  assert.equal(manifest.uncovered_rx_bytes, 0, "every RX byte must belong to a symbol");
   assert.equal(manifest.inter_symbol_padding_bytes, 0, "inter_symbol_padding_bytes MUST be 0");
   assert.equal(manifest.trailing_padding_bytes, 0, "trailing_padding_bytes MUST be 0");
   assert.equal(manifest.max_stack_bound_bytes, 264, `expected 264 B max stack, got ${manifest.max_stack_bound_bytes}`);
 
-  const cryptoEnv = signBoundaryPackageEnvelope(signer, 0, manifest, "release-consumer-v0.1-alpha");
-  const cryptoEnvPath = path.join(scratchDir, "crypto-lms-envelope.json");
-  fs.writeFileSync(cryptoEnvPath, JSON.stringify(cryptoEnv, null, 2) + "\n");
+  // Shipping slices carry AUTHENTICATED_BYTES only. Historical T1/T2 labels are descriptive
+  // claims about individual proof artefacts, not consumer certification of the shipped bytes.
+  manifest.verification_tier = AUTHENTICATED_BYTES_TIER;
+  manifest.evidence_scope = "authenticated_bytes_no_consumer_certification";
+  manifest.semantic_admission = false;
+  for (const sym of manifest.symbols) {
+    sym.verification_tier = AUTHENTICATED_BYTES_TIER;
+    sym.evidence_scope = "authenticated_bytes_no_consumer_certification";
+  }
+  fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + "\n");
 
-  const cryptoSymBundle = signSymbolReceiptBundle(signer, 1, cryptoEnv, manifest, disclosure);
-  const cryptoSymBundlePath = path.join(scratchDir, "crypto-symbol-receipts.json");
-  fs.writeFileSync(cryptoSymBundlePath, JSON.stringify(cryptoSymBundle, null, 2) + "\n");
+  // Genuine StoreWorld evidence is transported only when a complete external evidence set is
+  // supplied; each receipt is rederived through the trusted witness CLI. Otherwise this package
+  // ships authenticated bytes with NO witness and claims no proof.
+  let cryptoEvidence = null;
+  if (evidenceDir) {
+    cryptoEvidence = loadTransportEvidence({
+      evidenceDir,
+      manifest,
+      witnessBin,
+      independentPubkeyPath: independentPubkeyJson,
+      spawnSync,
+    });
+    assert.equal(cryptoEvidence.approval.spec_id, manifest.spec_id, "evidence spec_id != manifest");
+    assert.equal(cryptoEvidence.approval.contract_id, manifest.contract_id, "evidence contract_id != manifest");
+    assert.equal(cryptoEvidence.approval.abi_id, manifest.abi_id, "evidence abi_id != manifest");
+    assert.equal(cryptoEvidence.approval.so_blake3, manifest.so_blake3, "evidence so_blake3 != manifest");
+  }
+
+  let cryptoApprovalPath;
+  let cryptoSymBundlePath = null;
+  let cryptoPubkeyPath = pubkeyPath;
+  if (cryptoEvidence) {
+    cryptoApprovalPath = path.join(evidenceDir, "approval.json");
+    cryptoSymBundlePath = path.join(evidenceDir, "symbol-receipts.json");
+    cryptoPubkeyPath = independentPubkeyJson;
+  } else {
+    const cryptoEnv = buildBoundaryPackageEnvelopeV2(signer, 0, manifest);
+    cryptoApprovalPath = path.join(scratchDir, "crypto-lms-envelope.json");
+    fs.writeFileSync(cryptoApprovalPath, JSON.stringify(cryptoEnv, null, 2) + "\n");
+  }
 
   const npkgOutPath = path.join(libDir, "libnoble_crypto.npkg");
   const packedCrypto = packLibNobleCryptoNpkg({
     soPath,
     manifestPath,
     witnessPath: cryptoSymBundlePath,
-    approvalPath: cryptoEnvPath,
+    approvalPath: cryptoApprovalPath,
     outPath: npkgOutPath,
     noblePackBin: packBin,
   });
 
   const specPinsPath = path.join(pinsDir, "spec-pins.json");
-  fs.writeFileSync(specPinsPath, JSON.stringify(buildSpecPinsManifest(manifest, cryptoSymBundle), null, 2) + "\n");
-
-  const { verdict: cryptoVerdict } = selfVerifyNpkgDualMode(
-    witnessBin,
-    npkgOutPath,
-    pubkeyPath,
+  const cryptoWitness = cryptoEvidence ? "symbol_receipts" : "none";
+  fs.writeFileSync(
     specPinsPath,
-    manifest,
-    packedCrypto.npkgBlake3,
+    JSON.stringify(
+      buildSpecPinsManifest({ manifest, bundle: cryptoEvidence?.bundle ?? null, witness: cryptoWitness }),
+      null,
+      2,
+    ) + "\n",
   );
+
+  const { verdict: cryptoVerdict } = selfVerifyNpkgDualMode({
+    witnessExe: witnessBin,
+    npkgPath: npkgOutPath,
+    pubkeyPath: cryptoPubkeyPath,
+    specPinsPath,
+    expectedManifest: manifest,
+    expectedBlake3: packedCrypto.npkgBlake3,
+    witness: cryptoWitness,
+  });
 
   // =========================================================================
   // 2. Build 3-symbol libnoble_parse.npkg (UTF-8 AVX2 506 B + HTTP/1.1 + DNS)
@@ -474,6 +524,8 @@ try {
       planName: null,
       isaRequired: "x86_64+avx2",
       stackBoundBytes: utf8StackBound,
+      verification_tier: AUTHENTICATED_BYTES_TIER,
+      evidence_scope: "authenticated_bytes_no_consumer_certification",
       bytes: utf8Bytes,
       artifact_blake3: blake3Hex(utf8Bytes),
       nssa_blake3: blake3Hex(fs.readFileSync(path.join(REPO_ROOT, "kernels/parse/utf8_validate_simd.nssa"))),
@@ -487,6 +539,8 @@ try {
       planName: null,
       isaRequired: "x86_64",
       stackBoundBytes: http1Compiled.meta.static_stack_bound_bytes,
+      verification_tier: AUTHENTICATED_BYTES_TIER,
+      evidence_scope: "spec_only_no_compiled_byte_refinement",
       bytes: http1Compiled.bytes,
       artifact_blake3: blake3Hex(http1Compiled.bytes),
       nssa_blake3: blake3Hex(fs.readFileSync(path.join(REPO_ROOT, "kernels/parse/http1_req_parse.nssa"))),
@@ -500,6 +554,8 @@ try {
       planName: null,
       isaRequired: "x86_64",
       stackBoundBytes: dnsCompiled.meta.static_stack_bound_bytes,
+      verification_tier: AUTHENTICATED_BYTES_TIER,
+      evidence_scope: "spec_only_no_compiled_byte_refinement",
       bytes: dnsCompiled.bytes,
       artifact_blake3: blake3Hex(dnsCompiled.bytes),
       nssa_blake3: blake3Hex(fs.readFileSync(path.join(REPO_ROOT, "kernels/parse/dns_wire_parse.nssa"))),
@@ -521,6 +577,7 @@ try {
     "x86_64-storeworld-4arg",
     "wx_clean:true",
     "zero_dt_needed:true",
+    // Historical contract hash input, not a proof verdict.
     "zero_unverified_rx_bytes:true",
   ]);
   const parseAbiId = blake3Domain("noble-abi/v1", [
@@ -535,7 +592,9 @@ try {
     schema: "noble-crypto-so-manifest/v1",
     library_name: "libnoble_parse.so",
     git_commit: gitCommit,
-    verification_tier: "T1_NATIVE_BYTES",
+    verification_tier: AUTHENTICATED_BYTES_TIER,
+    evidence_scope: "authenticated_bytes_only",
+    semantic_admission: false,
     isa_required: "x86_64+avx2",
     kernel_count: parseLayout.length,
     spec_id: parseSpecId,
@@ -546,7 +605,7 @@ try {
     text_vaddr: 0x1000,
     text_len_bytes: parseTextBytes.length,
     text_blake3: parseTextBlake3,
-    unverified_rx_bytes: 0,
+    uncovered_rx_bytes: 0,
     inter_symbol_padding_bytes: 0,
     trailing_padding_bytes: 0,
     max_stack_bound_bytes: parseMaxStack,
@@ -576,6 +635,8 @@ try {
       lean_plan: s.planName ?? null,
       isa_required: s.isaRequired,
       stack_bound_bytes: s.stackBoundBytes,
+      verification_tier: s.verification_tier,
+      evidence_scope: s.evidence_scope,
     })),
   };
 
@@ -584,19 +645,15 @@ try {
   fs.writeFileSync(parseSoPath, parseElf);
   fs.writeFileSync(parseManifestPath, JSON.stringify(parseManifest, null, 2) + "\n");
 
-  const parseEnv = signBoundaryPackageEnvelope(signer, 2, parseManifest, "release-consumer-parse-v0.1-alpha");
+  const parseEnv = buildBoundaryPackageEnvelopeV2(signer, 2, parseManifest);
   const parseEnvPath = path.join(scratchDir, "parse-lms-envelope.json");
   fs.writeFileSync(parseEnvPath, JSON.stringify(parseEnv, null, 2) + "\n");
-
-  const parseSymBundle = signSymbolReceiptBundle(signer, 3, parseEnv, parseManifest, disclosure);
-  const parseSymBundlePath = path.join(scratchDir, "parse-symbol-receipts.json");
-  fs.writeFileSync(parseSymBundlePath, JSON.stringify(parseSymBundle, null, 2) + "\n");
 
   const parseNpkgOutPath = path.join(libDir, "libnoble_parse.npkg");
   const packedParse = packLibNobleCryptoNpkg({
     soPath: parseSoPath,
     manifestPath: parseManifestPath,
-    witnessPath: parseSymBundlePath,
+    witnessPath: null,
     approvalPath: parseEnvPath,
     outPath: parseNpkgOutPath,
     noblePackBin: packBin,
@@ -605,17 +662,18 @@ try {
   const parseSpecPinsPath = path.join(pinsDir, "parse-spec-pins.json");
   fs.writeFileSync(
     parseSpecPinsPath,
-    JSON.stringify(buildSpecPinsManifest(parseManifest, parseSymBundle), null, 2) + "\n",
+    JSON.stringify(buildSpecPinsManifest({ manifest: parseManifest, witness: "none" }), null, 2) + "\n",
   );
 
-  const { verdict: parseVerdict } = selfVerifyNpkgDualMode(
-    witnessBin,
-    parseNpkgOutPath,
+  const { verdict: parseVerdict } = selfVerifyNpkgDualMode({
+    witnessExe: witnessBin,
+    npkgPath: parseNpkgOutPath,
     pubkeyPath,
-    parseSpecPinsPath,
-    parseManifest,
-    packedParse.npkgBlake3,
-  );
+    specPinsPath: parseSpecPinsPath,
+    expectedManifest: parseManifest,
+    expectedBlake3: packedParse.npkgBlake3,
+    witness: "none",
+  });
 
   // =========================================================================
   // 3. Build 4-ISA Multi-ISA Fat libnoble_crypto_fat.npkg via `noble-pack fat-pack`
@@ -681,7 +739,8 @@ try {
     `max_stack_bytes:${avx2MaxStack}`,
   ]);
 
-  // 3b. Real triple-kernel-proved AArch64 (`EM_AARCH64 = 183`, T1_NATIVE_BYTES) & WebAssembly 1.0 (`wasm32`) slices
+  // 3b. Real AArch64 (`EM_AARCH64 = 183`) & WebAssembly 1.0 (`wasm32`) slices. Their historical
+  // proof labels are descriptive; shipping metadata below is AUTHENTICATED_BYTES.
   const arm64LeanRel = "verification/gpu-lower/proofs/Aarch64Blake3ByteProof.lean";
   const arm64LeanAbs = path.join(REPO_ROOT, arm64LeanRel);
   const arm64TextBytes = extractLeanChunks(arm64LeanAbs, "aarch64Blake3Chunks");
@@ -817,7 +876,7 @@ try {
         abi_id: manifest.abi_id,
         artifact_path: path.basename(soPath),
         stack_bound_bytes: manifest.max_stack_bound_bytes,
-        verification_tier: "T1_NATIVE_BYTES",
+        verification_tier: AUTHENTICATED_BYTES_TIER,
         symbols: manifest.symbols.map((s) => ({
           name: s.name,
           exec_offset: s.vaddr - manifest.text_vaddr,
@@ -835,7 +894,7 @@ try {
         abi_id: avx2AbiId,
         artifact_path: path.basename(avx2SoPath),
         stack_bound_bytes: avx2MaxStack,
-        verification_tier: "T1_NATIVE_BYTES",
+        verification_tier: AUTHENTICATED_BYTES_TIER,
         symbols: avx2Layout.map((s) => ({
           name: s.symbol,
           exec_offset: s.textOffset,
@@ -853,7 +912,7 @@ try {
         abi_id: arm64AbiId,
         artifact_path: path.basename(arm64SoPath),
         stack_bound_bytes: 0,
-        verification_tier: "T1_NATIVE_BYTES",
+        verification_tier: AUTHENTICATED_BYTES_TIER,
         symbols: [
           {
             name: "noble_blake3_compress",
@@ -873,7 +932,7 @@ try {
         abi_id: wasmAbiId,
         artifact_path: path.basename(wasmOutPath),
         stack_bound_bytes: 0,
-        verification_tier: "T2_PORTABLE_BYTECODE",
+        verification_tier: AUTHENTICATED_BYTES_TIER,
         symbols: [
           {
             name: "noble_blake3_compress",
@@ -939,8 +998,26 @@ try {
     assert.equal(parsed.selected_isa_profile, profile);
     assert.equal(parsed.spec_id, manifest.spec_id);
     assert.equal(parsed.slices.length, 4);
+    assert.equal(parsed.evidence_depth, "CONTAINER_INTEGRITY_ONLY");
+    const selected = parsed.selected_slice;
+    const expected = fatCfg.slices.find((s) => s.isa_profile === profile);
+    assert.equal(selected.isa_profile, profile);
+    assert.equal(selected.abi_id, expected.abi_id);
+    assert.equal(selected.declared_verification_tier, AUTHENTICATED_BYTES_TIER);
+    assert.equal(selected.symbols.length, expected.symbols.length);
+    for (const sym of expected.symbols) {
+      const actual = selected.symbols.find((s) => s.name === sym.name);
+      assert.equal(actual.exec_offset, sym.exec_offset);
+      assert.equal(actual.size_bytes, sym.size_bytes);
+      assert.equal(actual.text_blake3, sym.artifact_blake3);
+    }
+    if (profile !== "wasm32") {
+      const coverage = selected.span_coverage;
+      assert.equal(coverage.unverified_bytes, 0);
+      assert.equal(coverage.exec_text_bytes, selected.size_bytes);
+      assert.equal(coverage.symbol_bytes + coverage.padding_bytes, coverage.exec_text_bytes);
+    }
     if (profile === "aarch64-neon") {
-      assert.equal(parsed.selected_slice.verification_tier, "T1_NATIVE_BYTES");
       assert.equal(parsed.selected_slice.size_bytes, EXPECTED_AARCH64_BLAKE3_LEN);
       assert.equal(parsed.selected_slice.stack_bound_bytes, 0);
       assert.equal(parsed.selected_slice.exec_blake3, EXPECTED_AARCH64_BLAKE3_HASH);
@@ -955,14 +1032,18 @@ try {
   console.log(
     JSON.stringify(
       {
+        evidence_tier: cryptoEvidence ? "STATEMENT_CHECKED" : AUTHENTICATED_BYTES_TIER,
+        semantic_admission: false,
         crypto_npkg: {
           file: "lib/libnoble_crypto.npkg",
           size_bytes: packedCrypto.npkgBytes.length,
           blake3: packedCrypto.npkgBlake3,
           text_len_bytes: manifest.text_len_bytes,
-          unverified_rx_bytes: manifest.unverified_rx_bytes,
+          uncovered_rx_bytes: manifest.uncovered_rx_bytes,
           max_stack_bound_bytes: manifest.max_stack_bound_bytes,
           exported_symbol_count: cryptoVerdict.exported_symbol_count,
+          witness: cryptoWitness,
+          verification_tier: manifest.verification_tier,
           abi_id: manifest.abi_id,
           contract_id: manifest.contract_id,
           spec_pins: "pins/spec-pins.json",
@@ -972,14 +1053,18 @@ try {
           size_bytes: packedParse.npkgBytes.length,
           blake3: packedParse.npkgBlake3,
           text_len_bytes: parseManifest.text_len_bytes,
-          unverified_rx_bytes: parseManifest.unverified_rx_bytes,
+          uncovered_rx_bytes: parseManifest.uncovered_rx_bytes,
           max_stack_bound_bytes: parseManifest.max_stack_bound_bytes,
           exported_symbol_count: parseVerdict.exported_symbol_count,
+          verification_tier: parseManifest.verification_tier,
+          evidence_scope: parseManifest.evidence_scope,
           symbols: parseManifest.symbols.map((s) => ({
             name: s.name,
             size_bytes: s.size_bytes,
             stack_bound_bytes: s.stack_bound_bytes,
             isa_required: s.isa_required,
+            verification_tier: s.verification_tier,
+            evidence_scope: s.evidence_scope,
           })),
           abi_id: parseManifest.abi_id,
           contract_id: parseManifest.contract_id,
@@ -995,6 +1080,9 @@ try {
           isa_profiles: fatPackInfo.isa_profiles,
           symbol_count: fatPackInfo.symbol_count,
           host_detected_isa: hostInspJson.selected_isa_profile,
+          verification_tier_by_slice: Object.fromEntries(
+            fatCfg.slices.map((s) => [s.isa_profile, s.verification_tier]),
+          ),
           lms_approval_schema: fatEnv.schema,
           lms_leaf_index_q: fatEnv.lms_leaf_index_q,
         },

@@ -45,7 +45,6 @@ use noble_verify_core::npkg_core::{
     canonical_npkg_lms_signing_message as core_canonical_npkg_lms_signing_message,
     NpkgFatLayoutMode, NpkgLmsSigningInputs as CoreNpkgLmsSigningInputs,
 };
-use noble_verify_core::pqc_lms::ct_root_eq;
 pub use noble_verify_core::npkg_core::{
     NpkgAuthVerdict, NpkgContainerFormat, NpkgContainerView, NpkgCoreAuth, NpkgCoreError,
     NpkgCoreErrorKind, NpkgCoreIsaProfile, NpkgElfKind, NpkgFatSliceRecord, NpkgFlatSymbolEntry,
@@ -55,17 +54,19 @@ pub use noble_verify_core::ports::{
     ArtifactByteSourcePort, HashKernelPort, LmsVerifierPort, MonotonicClockPort, NpkgVerifierPort,
     RustHashKernel, RustLmsVerifier, RustNpkgVerifier,
 };
+use noble_verify_core::pqc_lms::ct_root_eq;
 use serde::{Deserialize, Serialize};
 
-use crate::EmbedError;
 #[cfg(feature = "std")]
 use crate::loader_view::{has_dynsym_section, verify_dynamic_exports, ExpectedExport};
+use crate::EmbedError;
 #[cfg(feature = "std")]
 use crate::{
-    canonical_boundary_package_signing_message, decode_hex_32, load_admitted_boundary_package_pinned,
-    parse_strict_json_object, read_i64_le, read_u16_le, read_u32_le, read_u64_le,
-    BoundaryPackageSigningInputs, ContractPin, UntrustedBoundaryPackageLmsEnvelope,
-    BOUNDARY_PACKAGE_LMS_ENVELOPE_SCHEMA, BOUNDARY_PACKAGE_SCHEMA,
+    canonical_boundary_package_signing_message, decode_hex_32,
+    load_admitted_boundary_package_pinned, parse_strict_json_object, read_i64_le, read_u16_le,
+    read_u32_le, read_u64_le, BoundaryPackageSigningInputs, ContractPin,
+    UntrustedBoundaryPackageLmsEnvelope, BOUNDARY_PACKAGE_LMS_ENVELOPE_SCHEMA,
+    BOUNDARY_PACKAGE_SCHEMA,
 };
 
 pub const NPKG_MAGIC: [u8; 8] = *b"NPKG\x01\x00\x00\x00";
@@ -108,6 +109,10 @@ pub const NPKG_PINNED_SPEC_MANIFEST_SCHEMA_V1: &str = "noble-pinned-spec-manifes
 pub const NPKG_LMS_SIGNING_DOMAIN: &str = "noble-lms-npkg/v1";
 pub const NPKG_LMS_ENVELOPE_SCHEMA: &str = "noble-lms-npkg-envelope/v1";
 pub const LMS_H10_NPKG_SIGNATURE_KIND: &str = "lms_shake_m32_h10_cnsa2";
+
+/// Explicit non-certificate distribution tier: the producer publishes bytes whose identities a
+/// consumer pins, but attaches no theorem, replay receipt or semantic-admission claim.
+pub const NPKG_AUTHENTICATED_BYTES_TIER: &str = "AUTHENTICATED_BYTES";
 
 pub const ELF_MACHINE_X86_64: u16 = 62;
 pub const ELF_MACHINE_AARCH64: u16 = 183;
@@ -429,8 +434,8 @@ impl HostIsaCaps {
     pub fn detect_current_host() -> Self {
         #[cfg(all(feature = "std", target_arch = "x86_64"))]
         {
-            let avx2 = std::is_x86_feature_detected!("avx2")
-                && std::is_x86_feature_detected!("bmi1");
+            let avx2 =
+                std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("bmi1");
             let avx512vl = avx2
                 && std::is_x86_feature_detected!("avx512f")
                 && std::is_x86_feature_detected!("avx512vl");
@@ -444,8 +449,8 @@ impl HostIsaCaps {
         #[cfg(all(not(feature = "std"), target_arch = "x86_64"))]
         {
             let avx2 = cfg!(all(target_feature = "avx2", target_feature = "bmi1"));
-            let avx512vl = avx2
-                && cfg!(all(target_feature = "avx512f", target_feature = "avx512vl"));
+            let avx512vl =
+                avx2 && cfg!(all(target_feature = "avx512f", target_feature = "avx512vl"));
             Self {
                 arch: TargetArch::X86_64,
                 x86_64_avx2: avx2,
@@ -491,13 +496,9 @@ impl HostIsaCaps {
     pub const fn supports(self, profile: IsaProfile) -> bool {
         match profile {
             IsaProfile::X86_64Avx512Vl => {
-                matches!(self.arch, TargetArch::X86_64)
-                    && self.x86_64_avx2
-                    && self.x86_64_avx512vl
+                matches!(self.arch, TargetArch::X86_64) && self.x86_64_avx2 && self.x86_64_avx512vl
             }
-            IsaProfile::X86_64Avx2 => {
-                matches!(self.arch, TargetArch::X86_64) && self.x86_64_avx2
-            }
+            IsaProfile::X86_64Avx2 => matches!(self.arch, TargetArch::X86_64) && self.x86_64_avx2,
             IsaProfile::X86_64Baseline => matches!(self.arch, TargetArch::X86_64),
             IsaProfile::Aarch64Neon => {
                 matches!(self.arch, TargetArch::Aarch64) && self.aarch64_neon
@@ -524,6 +525,63 @@ pub struct PinnedSymbolCode {
     pub exec_offset: u32,
 }
 
+/// The evidence a successfully loaded [`VerifiedNpkgBinding`] carries. There is exactly one
+/// variant: `noble-embed` checks container integrity, a caller pin or an SP 800-208 signature,
+/// per-symbol bytes/offsets and complete native symbol-span coverage. It does not replay a
+/// kernel, admit a statement, or prove a compilation/refinement relation, so no stronger depth
+/// is representable here. A `verification_tier` string inside package metadata is a
+/// self-declaration: it is exposed only through `declared_verification_tier()` and never
+/// becomes evidence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum NpkgEvidenceDepth {
+    #[serde(rename = "AUTHENTICATED_BYTES")]
+    AuthenticatedBytes,
+}
+
+impl NpkgEvidenceDepth {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AuthenticatedBytes => NPKG_AUTHENTICATED_BYTES_TIER,
+        }
+    }
+}
+
+/// Recomputed byte coverage of one native `.npkg` slice's `exec_text`.
+///
+/// `symbol_bytes` counts bytes attributed to verified symbol spans; `padding_bytes` counts
+/// bounded architecture-specific alignment padding between/after those spans. `unverified_bytes`
+/// counts executable bytes that belong to neither, and is always `0` in a successfully verified
+/// package. Coverage is a fact about byte attribution only: it is NOT proof verification.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct VerifiedNpkgSpanCoverage {
+    exec_text_bytes: u64,
+    symbol_bytes: u64,
+    padding_bytes: u64,
+    unverified_bytes: u64,
+}
+
+impl VerifiedNpkgSpanCoverage {
+    pub const fn exec_text_bytes(&self) -> u64 {
+        self.exec_text_bytes
+    }
+
+    pub const fn symbol_bytes(&self) -> u64 {
+        self.symbol_bytes
+    }
+
+    pub const fn padding_bytes(&self) -> u64 {
+        self.padding_bytes
+    }
+
+    pub const fn unverified_bytes(&self) -> u64 {
+        self.unverified_bytes
+    }
+
+    pub const fn complete(&self) -> bool {
+        self.unverified_bytes == 0
+    }
+}
+
 /// Closed authentication policy for native `.npkg` admission in `noble-embed`.
 ///
 /// Unauthenticated loading is statically unrepresentable.
@@ -541,6 +599,15 @@ pub enum EmbedAuthPolicy {
         expected_spec_id: [u8; 32],
         expected_symbols: BTreeMap<String, PinnedSymbolCode>,
     },
+    /// Identical keyless byte authentication, carrying a v2 pin file that declares symbol
+    /// receipts (`witness: "symbol_receipts"`) and their bundle BLAKE3. `noble-embed` does not
+    /// parse receipts: the declaration is recorded on the binding and changes nothing about the
+    /// evidence depth, which stays [`NpkgEvidenceDepth::AuthenticatedBytes`].
+    KeylessPinnedSpecWithReceipts {
+        expected_spec_id: [u8; 32],
+        expected_symbols: BTreeMap<String, PinnedSymbolCode>,
+        declared_symbol_receipts_blake3: [u8; 32],
+    },
     /// Post-quantum NIST SP 800-208 LMS (`LMS_SHAKE_M32_H5` or `LMS_SHAKE_M32_H10` +
     /// `LMOTS_SHAKE_N32_W8`) verification against a caller-pinned public key.
     /// Zero classical Ed25519/RSA/ECDSA.
@@ -550,6 +617,32 @@ pub enum EmbedAuthPolicy {
     /// (signs the ELF payload, the identities, the executable text and the static stack bound;
     /// single-ISA only); or a full `boundary-package/v1` document (single-ISA only).
     PinnedLmsPublicKey(LmsPublicKey),
+}
+
+#[cfg(feature = "std")]
+fn keyless_policy_parts(
+    auth: &EmbedAuthPolicy,
+) -> Option<(
+    &[u8; 32],
+    &BTreeMap<String, PinnedSymbolCode>,
+    Option<[u8; 32]>,
+)> {
+    match auth {
+        EmbedAuthPolicy::KeylessPinnedSpec {
+            expected_spec_id,
+            expected_symbols,
+        } => Some((expected_spec_id, expected_symbols, None)),
+        EmbedAuthPolicy::KeylessPinnedSpecWithReceipts {
+            expected_spec_id,
+            expected_symbols,
+            declared_symbol_receipts_blake3,
+        } => Some((
+            expected_spec_id,
+            expected_symbols,
+            Some(*declared_symbol_receipts_blake3),
+        )),
+        EmbedAuthPolicy::PinnedLmsPublicKey(_) => None,
+    }
 }
 
 /// Closed enum of permitted SP 800-208 LMS signature kinds for `.npkg` envelopes.
@@ -677,6 +770,10 @@ struct UntrustedPinnedSpecManifest {
     abi_id: Option<String>,
     #[serde(default = "default_none")]
     contract_id: Option<String>,
+    #[serde(default = "default_none")]
+    witness: Option<String>,
+    #[serde(default = "default_none")]
+    symbol_receipts_blake3: Option<String>,
     symbols: BTreeMap<String, UntrustedPinnedSymbol>,
 }
 
@@ -684,7 +781,7 @@ struct UntrustedPinnedSpecManifest {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct UntrustedPinnedSymbol {
-    spec_id: String,
+    spec_id: Option<String>,
     artifact_blake3: String,
     exec_offset: u32,
 }
@@ -714,6 +811,24 @@ pub fn parse_pinned_spec_manifest_for_embed(
             ),
         ));
     }
+    // v2 requires the key to be present; its value may be a hex digest or an explicit null.
+    // An absent key is ambiguous and stays refused.
+    if let Some(symbols_val) = val.get("symbols").and_then(serde_json::Value::as_object) {
+        for (name, symbol) in symbols_val {
+            let declares_spec_id = symbol
+                .as_object()
+                .is_some_and(|obj| obj.contains_key("spec_id"));
+            if !declares_spec_id {
+                return Err(EmbedError::new(
+                    "E_EMBED_PINNED_SPEC_INVALID",
+                    format!(
+                        "pinned symbol `{name}` must declare `spec_id` (a hex digest or an \
+                         explicit null)"
+                    ),
+                ));
+            }
+        }
+    }
     let parsed: UntrustedPinnedSpecManifest = serde_json::from_value(val).map_err(|e| {
         EmbedError::new(
             "E_EMBED_PINNED_SPEC_INVALID",
@@ -724,6 +839,8 @@ pub fn parse_pinned_spec_manifest_for_embed(
         schema,
         abi_id,
         contract_id,
+        witness,
+        symbol_receipts_blake3,
         symbols,
     } = parsed;
 
@@ -735,12 +852,43 @@ pub fn parse_pinned_spec_manifest_for_embed(
             ),
         ));
     }
-    if let Some(ref abi_hex) = abi_id {
+    if let Some(abi_hex) = &abi_id {
         let _ = decode_hex_32(abi_hex, "pinned_spec_manifest.abi_id")?;
     }
-    if let Some(ref contract_hex) = contract_id {
+    if let Some(contract_hex) = &contract_id {
         let _ = decode_hex_32(contract_hex, "pinned_spec_manifest.contract_id")?;
     }
+    let declared_receipts = match witness.as_deref().unwrap_or("none") {
+        "none" => {
+            if symbol_receipts_blake3.is_some() {
+                return Err(EmbedError::new(
+                    "E_EMBED_PINNED_SPEC_INVALID",
+                    "`witness: \"none\"` must carry `symbol_receipts_blake3: null`",
+                ));
+            }
+            None
+        }
+        "symbol_receipts" => {
+            let raw = symbol_receipts_blake3.as_deref().ok_or_else(|| {
+                EmbedError::new(
+                    "E_EMBED_PINNED_SPEC_INVALID",
+                    "`witness: \"symbol_receipts\"` requires a `symbol_receipts_blake3` bundle digest",
+                )
+            })?;
+            Some(decode_hex_32(
+                raw,
+                "pinned_spec_manifest.symbol_receipts_blake3",
+            )?)
+        }
+        other => {
+            return Err(EmbedError::new(
+                "E_EMBED_PINNED_SPEC_INVALID",
+                format!(
+                    "unsupported pinned-spec `witness` mode `{other}` (expected `none` or `symbol_receipts`)"
+                ),
+            ));
+        }
+    };
     if symbols.is_empty() {
         return Err(EmbedError::new(
             "E_EMBED_PINNED_SPEC_EMPTY",
@@ -774,9 +922,13 @@ pub fn parse_pinned_spec_manifest_for_embed(
             artifact_blake3,
             exec_offset,
         } = entry;
-        let _ = decode_hex_32(&spec_id, "pinned_spec_manifest.symbols.spec_id")?;
-        let text_blake3 =
-            decode_hex_32(&artifact_blake3, "pinned_spec_manifest.symbols.artifact_blake3")?;
+        if let Some(spec_hex) = &spec_id {
+            let _ = decode_hex_32(spec_hex, "pinned_spec_manifest.symbols.spec_id")?;
+        }
+        let text_blake3 = decode_hex_32(
+            &artifact_blake3,
+            "pinned_spec_manifest.symbols.artifact_blake3",
+        )?;
         expected_symbols.insert(
             name,
             PinnedSymbolCode {
@@ -786,10 +938,19 @@ pub fn parse_pinned_spec_manifest_for_embed(
         );
     }
 
-    Ok(EmbedAuthPolicy::KeylessPinnedSpec {
-        expected_spec_id,
-        expected_symbols,
-    })
+    match declared_receipts {
+        Some(declared_symbol_receipts_blake3) => {
+            Ok(EmbedAuthPolicy::KeylessPinnedSpecWithReceipts {
+                expected_spec_id,
+                expected_symbols,
+                declared_symbol_receipts_blake3,
+            })
+        }
+        None => Ok(EmbedAuthPolicy::KeylessPinnedSpec {
+            expected_spec_id,
+            expected_symbols,
+        }),
+    }
 }
 
 /// Sealed verified symbol binding inside a [`VerifiedNpkgIsaSlice`].
@@ -802,6 +963,9 @@ pub struct VerifiedNpkgSymbolBinding {
     stack_bound_bytes: u32,
     isa: String,
     text_blake3: String,
+    declared_verification_tier: Option<String>,
+    declared_evidence_scope: Option<String>,
+    declared_semantic_admission: Option<bool>,
 }
 
 impl VerifiedNpkgSymbolBinding {
@@ -828,6 +992,22 @@ impl VerifiedNpkgSymbolBinding {
     pub fn text_blake3(&self) -> &str {
         &self.text_blake3
     }
+
+    /// Producer-declared per-symbol tier. Untrusted metadata; never evidence.
+    pub fn declared_verification_tier(&self) -> Option<&str> {
+        self.declared_verification_tier.as_deref()
+    }
+
+    /// Producer-declared per-symbol evidence scope. Untrusted metadata.
+    pub fn declared_evidence_scope(&self) -> Option<&str> {
+        self.declared_evidence_scope.as_deref()
+    }
+
+    /// Producer-declared admission flag. `Some(true)` is refused at load time, so a verified
+    /// binding can only observe `None`/`Some(false)`.
+    pub const fn declared_semantic_admission(&self) -> Option<bool> {
+        self.declared_semantic_admission
+    }
 }
 
 /// Sealed verified ISA slice inside a [`VerifiedNpkgBinding`].
@@ -844,7 +1024,12 @@ pub struct VerifiedNpkgIsaSlice {
     exec_offset: u64,
     size_bytes: u64,
     stack_bound_bytes: u32,
-    verification_tier: String,
+    /// Producer-declared tier copied from package metadata. Self-declared, never evidence;
+    /// absent metadata stays absent instead of defaulting to a proof tier.
+    declared_verification_tier: Option<String>,
+    /// Recomputed byte coverage of this slice's native `exec_text`; `None` for wasm32 slices,
+    /// which carry no native executable text to cover.
+    span_coverage: Option<VerifiedNpkgSpanCoverage>,
     symbols: Vec<VerifiedNpkgSymbolBinding>,
 }
 
@@ -889,8 +1074,21 @@ impl VerifiedNpkgIsaSlice {
         self.stack_bound_bytes
     }
 
-    pub fn verification_tier(&self) -> &str {
-        &self.verification_tier
+    /// The slice's producer-declared tier string, if the package declared one. This is untrusted
+    /// metadata: it does not raise [`Self::evidence_depth`].
+    pub fn declared_verification_tier(&self) -> Option<&str> {
+        self.declared_verification_tier.as_deref()
+    }
+
+    /// Bytes this slice's verified symbol spans actually cover, distinct from proof claims.
+    pub fn span_coverage(&self) -> Option<&VerifiedNpkgSpanCoverage> {
+        self.span_coverage.as_ref()
+    }
+
+    /// Always [`NpkgEvidenceDepth::AuthenticatedBytes`]: this crate never replays a kernel or
+    /// admits a statement.
+    pub const fn evidence_depth(&self) -> NpkgEvidenceDepth {
+        NpkgEvidenceDepth::AuthenticatedBytes
     }
 
     pub fn symbols(&self) -> &[VerifiedNpkgSymbolBinding] {
@@ -913,6 +1111,10 @@ impl VerifiedNpkgIsaSlice {
 pub struct VerifiedNpkgBinding {
     is_fat_multi_isa: bool,
     auth_mode: &'static str,
+    evidence_depth: NpkgEvidenceDepth,
+    declared_evidence_scope: Option<String>,
+    declared_semantic_admission: Option<bool>,
+    declared_symbol_receipts_blake3: Option<String>,
     package_name: String,
     spec_id: String,
     contract_id: String,
@@ -937,6 +1139,66 @@ impl VerifiedNpkgBinding {
 
     pub const fn auth_mode(&self) -> &'static str {
         self.auth_mode
+    }
+
+    /// Always `AUTHENTICATED_BYTES`: container bytes, the selected symbols' bytes/offsets and
+    /// complete native span coverage were checked against a consumer pin or an SP 800-208 key.
+    /// No proof, replay or semantic-admission verdict is represented by this type.
+    pub const fn evidence_depth(&self) -> NpkgEvidenceDepth {
+        self.evidence_depth
+    }
+
+    /// Producer-declared container evidence scope. Untrusted metadata.
+    pub fn declared_evidence_scope(&self) -> Option<&str> {
+        self.declared_evidence_scope.as_deref()
+    }
+
+    /// Producer-declared container admission flag. `Some(true)` is refused at load time, so a
+    /// verified binding can only observe `None`/`Some(false)`.
+    pub const fn declared_semantic_admission(&self) -> Option<bool> {
+        self.declared_semantic_admission
+    }
+
+    /// The v2 pin file's declared symbol-receipt bundle BLAKE3, when the consumer declared
+    /// `witness: "symbol_receipts"`. A declaration only: `noble-embed` does not parse receipts,
+    /// replay kernels or raise the evidence depth.
+    pub fn declared_symbol_receipts_blake3(&self) -> Option<&str> {
+        self.declared_symbol_receipts_blake3.as_deref()
+    }
+
+    /// This crate never performs proof admission; authentication is not admission.
+    pub const fn admitted(&self) -> bool {
+        false
+    }
+
+    /// This crate never verifies a proposition.
+    pub const fn verified(&self) -> bool {
+        false
+    }
+
+    /// This crate never replays a kernel.
+    pub const fn live_replayed(&self) -> bool {
+        false
+    }
+
+    /// This crate never executes the independent kernels.
+    pub const fn independent_kernel_verified(&self) -> bool {
+        false
+    }
+
+    /// The selected slice's producer-declared tier, if any. Untrusted metadata.
+    pub fn declared_verification_tier(&self) -> Option<&str> {
+        self.selected_slice().declared_verification_tier()
+    }
+
+    /// The selected slice's recomputed symbol-span coverage.
+    pub fn span_coverage(&self) -> Option<&VerifiedNpkgSpanCoverage> {
+        self.selected_slice().span_coverage()
+    }
+
+    /// Number of exported symbols whose exact bytes and offsets were authenticated.
+    pub fn authenticated_symbol_count(&self) -> usize {
+        self.selected_slice().symbols().len()
     }
 
     pub fn package_name(&self) -> &str {
@@ -1090,6 +1352,12 @@ struct WireMetadataSymbol {
     lean_proof: Option<String>,
     #[serde(default = "default_none")]
     lean_def: Option<String>,
+    #[serde(default = "default_none")]
+    verification_tier: Option<String>,
+    #[serde(default = "default_none")]
+    evidence_scope: Option<String>,
+    #[serde(default = "default_none")]
+    semantic_admission: Option<bool>,
 }
 
 #[cfg(feature = "std")]
@@ -1108,7 +1376,8 @@ struct WireIsaSlice {
     payload_offset: u64,
     payload_size_bytes: u64,
     stack_bound_bytes: u32,
-    verification_tier: String,
+    #[serde(default = "default_none")]
+    verification_tier: Option<String>,
     symbols: Vec<WireMetadataSymbol>,
 }
 
@@ -1121,8 +1390,12 @@ struct WireMetadata {
     package_name: String,
     #[serde(default = "default_none")]
     git_commit: Option<String>,
-    #[serde(default = "default_tier")]
-    verification_tier: String,
+    #[serde(default = "default_none")]
+    verification_tier: Option<String>,
+    #[serde(default = "default_none")]
+    evidence_scope: Option<String>,
+    #[serde(default = "default_none")]
+    semantic_admission: Option<bool>,
     #[serde(default = "default_isa_str")]
     isa_required: String,
     spec_id: String,
@@ -1136,11 +1409,6 @@ struct WireMetadata {
     symbols: Vec<WireMetadataSymbol>,
     #[serde(default = "default_empty_vec")]
     isa_slices: Vec<WireIsaSlice>,
-}
-
-#[cfg(feature = "std")]
-fn default_tier() -> String {
-    "T1_NATIVE_BYTES".to_string()
 }
 
 #[cfg(feature = "std")]
@@ -1178,6 +1446,20 @@ fn map_core_npkg_error(err: NpkgCoreError) -> EmbedError {
         NpkgCoreErrorKind::LmsSignatureInvalid => "E_EMBED_LMS_SIGNATURE_INVALID",
     };
     EmbedError::new(code, err.message)
+}
+
+#[cfg(feature = "std")]
+fn reject_self_declared_admission(context: &str, value: Option<bool>) -> Result<(), EmbedError> {
+    if value == Some(true) {
+        return Err(EmbedError::new(
+            "E_EMBED_SELF_DECLARED_ADMISSION",
+            format!(
+                "{context}=true is unsubstantiated: noble-embed authenticates bytes and span \
+                 coverage but performs no semantic admission"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Pure `#![no_std]` + `alloc`, zero-POSIX `.npkg` container admission via an explicit
@@ -1252,10 +1534,16 @@ fn checked_slice<'a>(
         return Ok(&[]);
     }
     let start = usize::try_from(off).map_err(|_| {
-        EmbedError::new("E_EMBED_NPKG_SECTION_OOB", format!("{name} offset overflow"))
+        EmbedError::new(
+            "E_EMBED_NPKG_SECTION_OOB",
+            format!("{name} offset overflow"),
+        )
     })?;
     let sz = usize::try_from(len).map_err(|_| {
-        EmbedError::new("E_EMBED_NPKG_SECTION_OOB", format!("{name} length overflow"))
+        EmbedError::new(
+            "E_EMBED_NPKG_SECTION_OOB",
+            format!("{name} length overflow"),
+        )
     })?;
     let end = start.checked_add(sz).ok_or_else(|| {
         EmbedError::new("E_EMBED_NPKG_SECTION_OOB", format!("{name} span overflow"))
@@ -1266,7 +1554,10 @@ fn checked_slice<'a>(
 }
 
 #[cfg(feature = "std")]
-fn verify_zero_gaps(buf: &[u8], regions: &mut [(usize, usize, &'static str)]) -> Result<(), EmbedError> {
+fn verify_zero_gaps(
+    buf: &[u8],
+    regions: &mut [(usize, usize, &'static str)],
+) -> Result<(), EmbedError> {
     regions.sort_by_key(|&(start, end, _)| (start, end));
     let mut cursor: usize = 0;
     let mut prev_name: &'static str = "start";
@@ -1333,7 +1624,7 @@ fn audit_native_elf64_slice_zero_unverified(
     exec_slice: &[u8],
     slice_exec_base: u64,
     slice_syms: &[FlatSym],
-) -> Result<(), EmbedError> {
+) -> Result<(VerifiedNpkgSpanCoverage, u64), EmbedError> {
     if elf_bytes.len() < 64 || elf_bytes[0..4] != ELF_MAGIC_BYTES {
         return Err(EmbedError::new(
             "E_EMBED_ELF_MAGIC",
@@ -1359,9 +1650,9 @@ fn audit_native_elf64_slice_zero_unverified(
             format!("ELF e_type={e_type} disagrees with .npkg header flag expected e_type={expected_e_type}"),
         ));
     }
-    let expected_machine = arch.expected_elf_machine().ok_or_else(|| {
-        EmbedError::new("E_EMBED_ELF_ARCH", "non-ELF arch passed to ELF auditor")
-    })?;
+    let expected_machine = arch
+        .expected_elf_machine()
+        .ok_or_else(|| EmbedError::new("E_EMBED_ELF_ARCH", "non-ELF arch passed to ELF auditor"))?;
     let e_machine = read_u16_le(elf_bytes, 18)?;
     if e_machine != expected_machine {
         return Err(EmbedError::new(
@@ -1480,9 +1771,9 @@ fn audit_native_elf64_slice_zero_unverified(
             .ok_or_else(|| EmbedError::new("E_EMBED_ELF_DYNAMIC", "PT_DYNAMIC vaddr overflow"))?;
         let mut mapped_ok = false;
         for &(seg_va, seg_off, seg_sz) in &load_segs {
-            let seg_va_end = seg_va.checked_add(seg_sz as u64).ok_or_else(|| {
-                EmbedError::new("E_EMBED_ELF_PHDR", "PT_LOAD vaddr end overflow")
-            })?;
+            let seg_va_end = seg_va
+                .checked_add(seg_sz as u64)
+                .ok_or_else(|| EmbedError::new("E_EMBED_ELF_PHDR", "PT_LOAD vaddr end overflow"))?;
             if dyn_vaddr >= seg_va && dyn_va_end <= seg_va_end {
                 let rel = usize::try_from(dyn_vaddr.saturating_sub(seg_va)).map_err(|_| {
                     EmbedError::new("E_EMBED_ELF_DYNAMIC", "PT_DYNAMIC relative offset overflow")
@@ -1592,16 +1883,24 @@ fn audit_native_elf64_slice_zero_unverified(
     if e_type == ELF_ET_DYN && has_dynamic {
         match arch {
             TargetArch::X86_64 => {
-                let _ = LoaderImage::<DynamicCarrier>::from_bytes(elf_bytes.to_vec(), 0).map_err(|e| {
-                    EmbedError::new(
-                        "E_EMBED_LOADER_IMAGE",
-                        format!("LoaderImage<DynamicCarrier> rejected .npkg ELF: {e}"),
-                    )
-                })?;
+                let _ = LoaderImage::<DynamicCarrier>::from_bytes(elf_bytes.to_vec(), 0).map_err(
+                    |e| {
+                        EmbedError::new(
+                            "E_EMBED_LOADER_IMAGE",
+                            format!("LoaderImage<DynamicCarrier> rejected .npkg ELF: {e}"),
+                        )
+                    },
+                )?;
                 if has_dynsym_section(elf_bytes)? {
-                    verify_symbols_via_dynsym_section(elf_bytes, text_vaddr, slice_exec_base, slice_syms)?;
+                    verify_symbols_via_dynsym_section(
+                        elf_bytes,
+                        text_vaddr,
+                        slice_exec_base,
+                        slice_syms,
+                    )?;
                 } else {
-                    let expected = expected_dynamic_exports(text_vaddr, slice_exec_base, slice_syms)?;
+                    let expected =
+                        expected_dynamic_exports(text_vaddr, slice_exec_base, slice_syms)?;
                     verify_dynamic_exports(elf_bytes, &expected, MAX_DYNSYM_TEXT_BYTES)?;
                 }
             }
@@ -1610,7 +1909,10 @@ fn audit_native_elf64_slice_zero_unverified(
                 verify_dynamic_exports(elf_bytes, &expected, MAX_DYNSYM_TEXT_BYTES)?;
             }
             TargetArch::Wasm32 => {
-                return Err(EmbedError::new("E_EMBED_ELF_ARCH", "wasm32 slices carry no ELF payload"));
+                return Err(EmbedError::new(
+                    "E_EMBED_ELF_ARCH",
+                    "wasm32 slices carry no ELF payload",
+                ));
             }
         }
     }
@@ -1618,7 +1920,8 @@ fn audit_native_elf64_slice_zero_unverified(
     // Enforce unverified_text_bytes == 0 across the entire slice exec_text:
     // union of non-overlapping symbol spans must cover exec_slice with ONLY bounded
     // alignment padding in any gap or tail.
-    check_exec_coverage(arch, exec_slice, slice_exec_base, slice_syms)
+    let coverage = check_exec_coverage(arch, exec_slice, slice_exec_base, slice_syms)?;
+    Ok((coverage, text_vaddr))
 }
 
 /// Where each slice symbol must sit in the ELF's loaded image: `text_vaddr` plus its offset
@@ -1632,9 +1935,11 @@ fn expected_dynamic_exports(
     slice_syms
         .iter()
         .map(|sym| {
-            let rel_off = u64::from(sym.offset).checked_sub(slice_exec_base).ok_or_else(|| {
-                EmbedError::new("E_EMBED_NPKG_SYMBOL_FORGED", "symbol offset < slice base")
-            })?;
+            let rel_off = u64::from(sym.offset)
+                .checked_sub(slice_exec_base)
+                .ok_or_else(|| {
+                    EmbedError::new("E_EMBED_NPKG_SYMBOL_FORGED", "symbol offset < slice base")
+                })?;
             let vaddr = text_vaddr.checked_add(rel_off).ok_or_else(|| {
                 EmbedError::new("E_EMBED_NPKG_SYMBOL_FORGED", "symbol vaddr overflow")
             })?;
@@ -1668,9 +1973,11 @@ fn verify_symbols_via_dynsym_section(
                 format!("ELF .dynsym lookup failed for `{}`: {e}", sym.name),
             )
         })?;
-        let rel_off = u64::from(sym.offset).checked_sub(slice_exec_base).ok_or_else(|| {
-            EmbedError::new("E_EMBED_NPKG_SYMBOL_FORGED", "symbol offset < slice base")
-        })?;
+        let rel_off = u64::from(sym.offset)
+            .checked_sub(slice_exec_base)
+            .ok_or_else(|| {
+                EmbedError::new("E_EMBED_NPKG_SYMBOL_FORGED", "symbol offset < slice base")
+            })?;
         let expected_va = text_vaddr.checked_add(rel_off).ok_or_else(|| {
             EmbedError::new("E_EMBED_NPKG_SYMBOL_FORGED", "symbol vaddr overflow")
         })?;
@@ -1680,7 +1987,10 @@ fn verify_symbols_via_dynsym_section(
         if extracted.vaddr != expected_va || extracted.bytes.len() != sym_size_usize {
             return Err(EmbedError::new(
                 "E_EMBED_NPKG_SYMBOL_FORGED",
-                format!("symbol `{}` offset/size disagrees with ELF .dynsym", sym.name),
+                format!(
+                    "symbol `{}` offset/size disagrees with ELF .dynsym",
+                    sym.name
+                ),
             ));
         }
     }
@@ -1690,12 +2000,74 @@ fn verify_symbols_via_dynsym_section(
 /// `unverified_text_bytes == 0`: the slice's symbol spans must cover its whole `exec_text`,
 /// apart from bounded alignment padding in gaps and at the tail.
 #[cfg(feature = "std")]
+fn validate_declared_symbol_metadata(
+    exec_text: &[u8],
+    slice_exec_base: u64,
+    text_vaddr: u64,
+    declared: &WireMetadataSymbol,
+    actual: &FlatSym,
+) -> Result<(), EmbedError> {
+    if let Some(declared_artifact) = &declared.artifact_blake3 {
+        let expected = decode_hex_32(declared_artifact, "symbol.artifact_blake3")?;
+        let start = usize::try_from(actual.offset)
+            .map_err(|_| EmbedError::new("E_EMBED_NPKG_SYMBOL_FORGED", "offset overflow"))?;
+        let len = usize::try_from(actual.size)
+            .map_err(|_| EmbedError::new("E_EMBED_NPKG_SYMBOL_FORGED", "size overflow"))?;
+        let end = start
+            .checked_add(len)
+            .ok_or_else(|| EmbedError::new("E_EMBED_NPKG_SYMBOL_FORGED", "span overflow"))?;
+        let body = exec_text.get(start..end).ok_or_else(|| {
+            EmbedError::new(
+                "E_EMBED_NPKG_SYMBOL_FORGED",
+                format!(
+                    "symbol `{}` declared metadata span is out of bounds",
+                    actual.name
+                ),
+            )
+        })?;
+        if *blake3::hash(body).as_bytes() != expected {
+            return Err(EmbedError::new(
+                "E_EMBED_NPKG_SYMBOL_FORGED",
+                format!(
+                    "symbol `{}` metadata artifact_blake3 disagrees with its actual executable bytes",
+                    actual.name
+                ),
+            ));
+        }
+    }
+    if let Some(declared_vaddr) = declared.vaddr {
+        let rel = u64::from(actual.offset)
+            .checked_sub(slice_exec_base)
+            .ok_or_else(|| {
+                EmbedError::new(
+                    "E_EMBED_NPKG_SYMBOL_FORGED",
+                    "symbol offset < slice exec base",
+                )
+            })?;
+        let expected_vaddr = text_vaddr.checked_add(rel).ok_or_else(|| {
+            EmbedError::new("E_EMBED_NPKG_SYMBOL_FORGED", "symbol vaddr overflow")
+        })?;
+        if declared_vaddr != expected_vaddr {
+            return Err(EmbedError::new(
+                "E_EMBED_NPKG_SYMBOL_FORGED",
+                format!(
+                    "symbol `{}` metadata vaddr {declared_vaddr:#x} disagrees with its actual \
+                     loaded address {expected_vaddr:#x}",
+                    actual.name
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "std")]
 fn check_exec_coverage(
     arch: TargetArch,
     exec_slice: &[u8],
     slice_exec_base: u64,
     slice_syms: &[FlatSym],
-) -> Result<(), EmbedError> {
+) -> Result<VerifiedNpkgSpanCoverage, EmbedError> {
     if slice_syms.is_empty() {
         return Err(EmbedError::new(
             "E_EMBED_NPKG_UNVERIFIED_EXEC_BYTES",
@@ -1704,9 +2076,14 @@ fn check_exec_coverage(
     }
     let mut spans: Vec<(usize, usize)> = Vec::with_capacity(slice_syms.len());
     for sym in slice_syms {
-        let rel_u64 = u64::from(sym.offset).checked_sub(slice_exec_base).ok_or_else(|| {
-            EmbedError::new("E_EMBED_NPKG_SYMBOL_FORGED", "symbol offset < slice exec base")
-        })?;
+        let rel_u64 = u64::from(sym.offset)
+            .checked_sub(slice_exec_base)
+            .ok_or_else(|| {
+                EmbedError::new(
+                    "E_EMBED_NPKG_SYMBOL_FORGED",
+                    "symbol offset < slice exec base",
+                )
+            })?;
         let rel = usize::try_from(rel_u64)
             .map_err(|_| EmbedError::new("E_EMBED_NPKG_SYMBOL_FORGED", "symbol offset overflow"))?;
         let len = usize::try_from(sym.size)
@@ -1724,6 +2101,7 @@ fn check_exec_coverage(
     }
     spans.sort_by_key(|&(s, e)| (s, e));
     let mut cursor: usize = 0;
+    let mut symbol_bytes: u64 = 0;
     for &(start, sp_end) in &spans {
         if start < cursor {
             return Err(EmbedError::new(
@@ -1739,6 +2117,8 @@ fn check_exec_coverage(
                 ),
             ));
         }
+        symbol_bytes = symbol_bytes
+            .saturating_add(u64::try_from(sp_end.saturating_sub(start)).unwrap_or(u64::MAX));
         cursor = sp_end;
     }
     if !is_valid_alignment_padding(arch, &exec_slice[cursor..]) {
@@ -1750,13 +2130,21 @@ fn check_exec_coverage(
             ),
         ));
     }
-    Ok(())
+    let exec_text_bytes = u64::try_from(exec_slice.len()).unwrap_or(u64::MAX);
+    let padding_bytes = exec_text_bytes.saturating_sub(symbol_bytes);
+    Ok(VerifiedNpkgSpanCoverage {
+        exec_text_bytes,
+        symbol_bytes,
+        padding_bytes,
+        unverified_bytes: 0,
+    })
 }
 
 #[cfg(feature = "std")]
 fn build_verified_symbol_bindings(
     exec_text: &[u8],
     syms: &[FlatSym],
+    declared_symbols: &[WireMetadataSymbol],
 ) -> Result<Vec<VerifiedNpkgSymbolBinding>, EmbedError> {
     let mut out = Vec::with_capacity(syms.len());
     for s in syms {
@@ -1771,6 +2159,7 @@ fn build_verified_symbol_bindings(
             EmbedError::new("E_EMBED_NPKG_SYMBOL_FORGED", "symbol span out of bounds")
         })?;
         let text_blake3 = blake3::hash(body).to_hex().to_string();
+        let declared = declared_symbols.iter().find(|d| d.name == s.name);
         out.push(VerifiedNpkgSymbolBinding {
             name: s.name.clone(),
             exec_offset: s.offset,
@@ -1778,6 +2167,9 @@ fn build_verified_symbol_bindings(
             stack_bound_bytes: s.stack_bound,
             isa: s.isa.clone(),
             text_blake3,
+            declared_verification_tier: declared.and_then(|d| d.verification_tier.clone()),
+            declared_evidence_scope: declared.and_then(|d| d.evidence_scope.clone()),
+            declared_semantic_admission: declared.and_then(|d| d.semantic_admission),
         });
     }
     Ok(out)
@@ -1849,7 +2241,10 @@ fn verify_fat_slices_embed(
     pay_regions.push((0, dir_end, "fat_dir"));
 
     let max_syms = usize::try_from(NPKG_MAX_SYMBOLS).map_err(|_| {
-        EmbedError::new("E_EMBED_NPKG_BAD_SYMTAB", "NPKG_MAX_SYMBOLS overflows usize")
+        EmbedError::new(
+            "E_EMBED_NPKG_BAD_SYMTAB",
+            "NPKG_MAX_SYMBOLS overflows usize",
+        )
     })?;
     let mut symtab_map: BTreeMap<(String, String), &FlatSym> = BTreeMap::new();
     for s in symbols {
@@ -1905,7 +2300,9 @@ fn verify_fat_slices_embed(
         if slice_contract_arr != header.contract_id {
             return Err(EmbedError::new(
                 "E_EMBED_NPKG_CONTRACT_MISMATCH",
-                format!("slice `{isa_profile}` contract_id disagrees with canonical bundle contract_id"),
+                format!(
+                    "slice `{isa_profile}` contract_id disagrees with canonical bundle contract_id"
+                ),
             ));
         }
         let slice_abi_arr = decode_hex_32(slice_abi_hex, "slice.abi_id")?;
@@ -1937,7 +2334,9 @@ fn verify_fat_slices_embed(
         if *size_bytes == 0 || *exec_offset % NPKG_PAGE_SIZE != 0 {
             return Err(EmbedError::new(
                 "E_EMBED_NPKG_UNALIGNED",
-                format!("fat slice `{isa_profile}` exec_offset 0x{exec_offset:x} unaligned or empty"),
+                format!(
+                    "fat slice `{isa_profile}` exec_offset 0x{exec_offset:x} unaligned or empty"
+                ),
             ));
         }
         let slice_exec_bytes =
@@ -1955,8 +2354,12 @@ fn verify_fat_slices_embed(
                 format!("fat slice `{isa_profile}` payload_size_bytes must be > 0"),
             ));
         }
-        let slice_pay_bytes =
-            checked_slice(payload, *payload_offset, *payload_size_bytes, "fat_payload_slice")?;
+        let slice_pay_bytes = checked_slice(
+            payload,
+            *payload_offset,
+            *payload_size_bytes,
+            "fat_payload_slice",
+        )?;
         if *blake3::hash(slice_pay_bytes).as_bytes() != expected_art_arr {
             return Err(EmbedError::new(
                 "E_EMBED_NPKG_SLICE_HASH_MISMATCH",
@@ -1964,12 +2367,16 @@ fn verify_fat_slices_embed(
             ));
         }
 
-        let slice_exec_end = exec_offset
-            .checked_add(*size_bytes)
-            .ok_or_else(|| EmbedError::new("E_EMBED_NPKG_SECTION_OOB", "slice exec end overflow"))?;
+        let slice_exec_end = exec_offset.checked_add(*size_bytes).ok_or_else(|| {
+            EmbedError::new("E_EMBED_NPKG_SECTION_OOB", "slice exec end overflow")
+        })?;
         let mut slice_flat_syms: Vec<FlatSym> = Vec::with_capacity(slice_meta_syms.len());
         let mut seen_slice_sym_names: BTreeSet<&str> = BTreeSet::new();
         for ms in slice_meta_syms {
+            reject_self_declared_admission(
+                &format!("symbols.{}.semantic_admission", ms.name),
+                ms.semantic_admission,
+            )?;
             let WireMetadataSymbol {
                 name,
                 vaddr,
@@ -1981,8 +2388,20 @@ fn verify_fat_slices_embed(
                 nssa_source,
                 lean_proof,
                 lean_def,
+                verification_tier,
+                evidence_scope,
+                semantic_admission,
             } = ms;
-            let _ = (vaddr, artifact_blake3, nssa_source, lean_proof, lean_def);
+            let _ = (
+                vaddr,
+                artifact_blake3,
+                nssa_source,
+                lean_proof,
+                lean_def,
+                verification_tier,
+                evidence_scope,
+                semantic_admission,
+            );
             if !seen_slice_sym_names.insert(name.as_str()) {
                 return Err(EmbedError::new(
                     "E_EMBED_NPKG_DUPLICATE_SYMBOL",
@@ -1995,7 +2414,8 @@ fn verify_fat_slices_embed(
                     format!("symbol `{name}` isa `{isa_required}` != slice `{isa_profile}`"),
                 ));
             }
-            let Some(flat) = symtab_map.get(&(name.clone(), isa_profile.as_str().to_string())) else {
+            let Some(flat) = symtab_map.get(&(name.clone(), isa_profile.as_str().to_string()))
+            else {
                 return Err(EmbedError::new(
                     "E_EMBED_NPKG_SYMBOL_FORGED",
                     format!("symbol `{name}@{isa_profile}` missing from flat symtab"),
@@ -2027,9 +2447,9 @@ fn verify_fat_slices_embed(
         } else {
             ELF_ET_DYN
         };
-        match *target_arch {
+        let span_coverage = match *target_arch {
             TargetArch::X86_64 | TargetArch::Aarch64 => {
-                audit_native_elf64_slice_zero_unverified(
+                let (coverage, text_vaddr) = audit_native_elf64_slice_zero_unverified(
                     *target_arch,
                     expected_e_type,
                     slice_pay_bytes,
@@ -2037,6 +2457,16 @@ fn verify_fat_slices_embed(
                     *exec_offset,
                     &slice_flat_syms,
                 )?;
+                for (declared, actual) in slice_meta_syms.iter().zip(slice_flat_syms.iter()) {
+                    validate_declared_symbol_metadata(
+                        exec_text,
+                        *exec_offset,
+                        text_vaddr,
+                        declared,
+                        actual,
+                    )?;
+                }
+                Some(coverage)
             }
             TargetArch::Wasm32 => {
                 if slice_pay_bytes.len() < WASM_BINARY_MAGIC.len()
@@ -2048,8 +2478,9 @@ fn verify_fat_slices_embed(
                         "wasm32 slice invalid magic or payload/exec mismatch",
                     ));
                 }
+                None
             }
-        }
+        };
 
         let ex_start = usize::try_from(*exec_offset)
             .map_err(|_| EmbedError::new("E_EMBED_NPKG_SECTION_OOB", "exec_offset overflow"))?;
@@ -2069,7 +2500,8 @@ fn verify_fat_slices_embed(
             .ok_or_else(|| EmbedError::new("E_EMBED_NPKG_SECTION_OOB", "payload end overflow"))?;
         pay_regions.push((p_start, p_end, isa_profile.as_str()));
 
-        let verified_syms = build_verified_symbol_bindings(exec_text, &slice_flat_syms)?;
+        let verified_syms =
+            build_verified_symbol_bindings(exec_text, &slice_flat_syms, slice_meta_syms)?;
         out_slices.push(VerifiedNpkgIsaSlice {
             isa_profile: *isa_profile,
             target_arch: *target_arch,
@@ -2081,7 +2513,8 @@ fn verify_fat_slices_embed(
             exec_offset: *exec_offset,
             size_bytes: *size_bytes,
             stack_bound_bytes: *stack_bound_bytes,
-            verification_tier: verification_tier.clone(),
+            declared_verification_tier: verification_tier.clone(),
+            span_coverage: span_coverage,
             symbols: verified_syms,
         });
     }
@@ -2099,7 +2532,10 @@ fn verify_fat_slices_embed(
     // Bind header.abi_id to the primary fat slice's abi_id so header/metadata cannot carry an
     // unverified arbitrary abi_id detached from all slices.
     let header_abi_hex = encode_hex(&header.abi_id);
-    if out_slices.first().is_none_or(|s| s.abi_id != header_abi_hex) {
+    if out_slices
+        .first()
+        .is_none_or(|s| s.abi_id != header_abi_hex)
+    {
         return Err(EmbedError::new(
             "E_EMBED_NPKG_ABI_MISMATCH",
             "fat .npkg header.abi_id disagrees with primary slice abi_id",
@@ -2228,12 +2664,13 @@ fn verify_npkg_lms_approval(
                 format!("malformed SP 800-208 LMS signature: {e}"),
             )
         })?;
-        let verified_lms = verify_lms_signature(pinned_pubkey, &sig, &signing_msg).map_err(|e| {
-            EmbedError::new(
-                "E_EMBED_LMS_SIGNATURE_INVALID",
-                format!("SP 800-208 LMS signature verification failed: {e}"),
-            )
-        })?;
+        let verified_lms =
+            verify_lms_signature(pinned_pubkey, &sig, &signing_msg).map_err(|e| {
+                EmbedError::new(
+                    "E_EMBED_LMS_SIGNATURE_INVALID",
+                    format!("SP 800-208 LMS signature verification failed: {e}"),
+                )
+            })?;
         let canonical_pk = pinned_pubkey.to_hex();
         if lms_pubkey_hex != canonical_pk {
             return Err(EmbedError::new(
@@ -2247,7 +2684,11 @@ fn verify_npkg_lms_approval(
                 "LMS envelope leaf_index_q disagrees with verified LMS signature leaf",
             ));
         }
-        Ok((sig_kind.auth_mode_label(), canonical_pk, verified_lms.leaf_index_q()))
+        Ok((
+            sig_kind.auth_mode_label(),
+            canonical_pk,
+            verified_lms.leaf_index_q(),
+        ))
     } else if schema_str == BOUNDARY_PACKAGE_SCHEMA && !is_fat {
         let contract_hex = encode_hex(&header.contract_id);
         let abi_hex = encode_hex(&header.abi_id);
@@ -2308,12 +2749,13 @@ fn verify_boundary_envelope_approval(
     envelope_json: serde_json::Value,
     pinned_pubkey: &LmsPublicKey,
 ) -> Result<(&'static str, String, u32), EmbedError> {
-    let envelope: UntrustedBoundaryPackageLmsEnvelope = serde_json::from_value(envelope_json).map_err(|e| {
-        EmbedError::new(
-            "E_EMBED_LMS_INVALID_ENVELOPE",
-            format!("invalid `{BOUNDARY_PACKAGE_LMS_ENVELOPE_SCHEMA}` envelope: {e}"),
-        )
-    })?;
+    let envelope: UntrustedBoundaryPackageLmsEnvelope = serde_json::from_value(envelope_json)
+        .map_err(|e| {
+            EmbedError::new(
+                "E_EMBED_LMS_INVALID_ENVELOPE",
+                format!("invalid `{BOUNDARY_PACKAGE_LMS_ENVELOPE_SCHEMA}` envelope: {e}"),
+            )
+        })?;
     let UntrustedBoundaryPackageLmsEnvelope {
         schema,
         signature_kind,
@@ -2331,7 +2773,10 @@ fn verify_boundary_envelope_approval(
         lms_signature_hex,
     } = envelope;
     if schema != BOUNDARY_PACKAGE_LMS_ENVELOPE_SCHEMA {
-        return Err(EmbedError::new("E_EMBED_LMS_INVALID_ENVELOPE", "unexpected LMS envelope schema"));
+        return Err(EmbedError::new(
+            "E_EMBED_LMS_INVALID_ENVELOPE",
+            "unexpected LMS envelope schema",
+        ));
     }
     if signature_kind != LMS_DOSSIER_APPROVAL_SIGNATURE_KIND
         || pinned_pubkey.tree_height() != LmsTreeHeight::H5
@@ -2364,7 +2809,10 @@ fn verify_boundary_envelope_approval(
         && inputs.abi_id == header.abi_id
         && inputs.so_blake3 == header.artifact_blake3;
     let stack_bound_matches = inputs.static_stack_bound_bytes == u64::from(slice.stack_bound_bytes)
-        && slice.symbols.iter().all(|sym| sym.stack_bound_bytes <= slice.stack_bound_bytes);
+        && slice
+            .symbols
+            .iter()
+            .all(|sym| sym.stack_bound_bytes <= slice.stack_bound_bytes);
     if !identities_match
         || !stack_bound_matches
         || !signed_text_matches(exec_text, slice, &inputs.symbol_text_blake3)?
@@ -2382,14 +2830,17 @@ fn verify_boundary_envelope_approval(
         )
     })?;
     let signing_msg = canonical_boundary_package_signing_message(&inputs);
-    let verified_lms = verify_lms_signature(pinned_pubkey, &sig, &signing_msg)
-        .map_err(|e| {
-            EmbedError::new(
-                "E_EMBED_LMS_SIGNATURE_INVALID",
-                format!("SP 800-208 LMS boundary-package signature verification failed: {e}"),
-            )
-        })?;
-    Ok(("pinned_lms_h5", pinned_pubkey.to_hex(), verified_lms.leaf_index_q()))
+    let verified_lms = verify_lms_signature(pinned_pubkey, &sig, &signing_msg).map_err(|e| {
+        EmbedError::new(
+            "E_EMBED_LMS_SIGNATURE_INVALID",
+            format!("SP 800-208 LMS boundary-package signature verification failed: {e}"),
+        )
+    })?;
+    Ok((
+        "pinned_lms_h5",
+        pinned_pubkey.to_hex(),
+        verified_lms.leaf_index_q(),
+    ))
 }
 
 /// `symbol_text_blake3` names the executable text up to the end of the last symbol, or, when
@@ -2408,11 +2859,15 @@ fn signed_text_matches(
             .ok_or_else(|| EmbedError::new("E_EMBED_NPKG_SYMBOL_FORGED", "symbol span overflow"))?;
         text_end = text_end.max(end);
     }
-    let text_end = usize::try_from(text_end)
-        .map_err(|_| EmbedError::new("E_EMBED_NPKG_SYMBOL_FORGED", "symbol span overflows usize"))?;
-    let symbols_text = exec_text
-        .get(..text_end)
-        .ok_or_else(|| EmbedError::new("E_EMBED_NPKG_SYMBOL_FORGED", "symbol span exceeds exec_text"))?;
+    let text_end = usize::try_from(text_end).map_err(|_| {
+        EmbedError::new("E_EMBED_NPKG_SYMBOL_FORGED", "symbol span overflows usize")
+    })?;
+    let symbols_text = exec_text.get(..text_end).ok_or_else(|| {
+        EmbedError::new(
+            "E_EMBED_NPKG_SYMBOL_FORGED",
+            "symbol span exceeds exec_text",
+        )
+    })?;
     Ok(blake3::hash(symbols_text).as_bytes() == signed
         || (text_end < exec_text.len() && blake3::hash(exec_text).as_bytes() == signed))
 }
@@ -2484,16 +2939,27 @@ pub fn load_verified_npkg(
         package_name: _,
         ref git_commit,
         verification_tier: _,
+        ref evidence_scope,
+        semantic_admission,
         isa_required: _,
         spec_id: ref meta_spec_id,
         contract_id: ref meta_contract_id,
         abi_id: ref meta_abi_id,
         text_vaddr,
         max_stack_bound_bytes: _,
-        symbols: _,
+        ref symbols,
         isa_slices: _,
     } = metadata;
     let _ = (git_commit, text_vaddr);
+    reject_self_declared_admission("metadata.semantic_admission", semantic_admission)?;
+    for sym in symbols {
+        reject_self_declared_admission(
+            &format!("symbols.{}.semantic_admission", sym.name),
+            sym.semantic_admission,
+        )?;
+        // Declared tier strings are untrusted; unknown values stay declarations and never
+        // influence the evidence depth. No closed-enum rejection is needed for admission.
+    }
 
     if decode_hex_32(meta_spec_id, "metadata.spec_id")? != spec_id {
         return Err(EmbedError::new(
@@ -2544,7 +3010,10 @@ pub fn load_verified_npkg(
         let profile = IsaProfile::parse_v1_compatible(&metadata.isa_required).ok_or_else(|| {
             EmbedError::new(
                 "E_EMBED_NPKG_UNKNOWN_ISA",
-                format!("unsupported single-ISA v1 isa_required `{}`", metadata.isa_required),
+                format!(
+                    "unsupported single-ISA v1 isa_required `{}`",
+                    metadata.isa_required
+                ),
             )
         })?;
         // Cross-verify metadata.symbols vs flat symtab 1-to-1.
@@ -2555,7 +3024,10 @@ pub fn load_verified_npkg(
             ));
         }
         let max_syms = usize::try_from(NPKG_MAX_SYMBOLS).map_err(|_| {
-            EmbedError::new("E_EMBED_NPKG_BAD_SYMTAB", "NPKG_MAX_SYMBOLS overflows usize")
+            EmbedError::new(
+                "E_EMBED_NPKG_BAD_SYMTAB",
+                "NPKG_MAX_SYMBOLS overflows usize",
+            )
         })?;
         let mut flat_by_name: BTreeMap<&str, &FlatSym> = BTreeMap::new();
         for s in &flat_syms {
@@ -2569,6 +3041,10 @@ pub fn load_verified_npkg(
         }
         let mut seen_meta_syms: BTreeSet<&str> = BTreeSet::new();
         for ms in &metadata.symbols {
+            reject_self_declared_admission(
+                &format!("symbols.{}.semantic_admission", ms.name),
+                ms.semantic_admission,
+            )?;
             if !seen_meta_syms.insert(ms.name.as_str()) {
                 return Err(EmbedError::new(
                     "E_EMBED_NPKG_DUPLICATE_SYMBOL",
@@ -2591,8 +3067,12 @@ pub fn load_verified_npkg(
                 ));
             }
         }
-        let expected_e_type = if has_elf_exec { ELF_ET_EXEC } else { ELF_ET_DYN };
-        audit_native_elf64_slice_zero_unverified(
+        let expected_e_type = if has_elf_exec {
+            ELF_ET_EXEC
+        } else {
+            ELF_ET_DYN
+        };
+        let (coverage, text_vaddr) = audit_native_elf64_slice_zero_unverified(
             profile.target_arch(),
             expected_e_type,
             payload_slice,
@@ -2600,7 +3080,17 @@ pub fn load_verified_npkg(
             0,
             &flat_syms,
         )?;
-        let verified_syms = build_verified_symbol_bindings(exec_text_slice, &flat_syms)?;
+        for ms in &metadata.symbols {
+            let Some(flat) = flat_by_name.get(ms.name.as_str()) else {
+                return Err(EmbedError::new(
+                    "E_EMBED_NPKG_SYMBOL_FORGED",
+                    format!("metadata symbol `{}` missing from binary symtab", ms.name),
+                ));
+            };
+            validate_declared_symbol_metadata(exec_text_slice, 0, text_vaddr, ms, flat)?;
+        }
+        let verified_syms =
+            build_verified_symbol_bindings(exec_text_slice, &flat_syms, &metadata.symbols)?;
         let max_stack = metadata
             .max_stack_bound_bytes
             .unwrap_or_else(|| flat_syms.iter().map(|s| s.stack_bound).max().unwrap_or(0));
@@ -2615,7 +3105,8 @@ pub fn load_verified_npkg(
             exec_offset: 0,
             size_bytes: exec_text_len,
             stack_bound_bytes: max_stack,
-            verification_tier: metadata.verification_tier.clone(),
+            declared_verification_tier: metadata.verification_tier.clone(),
+            span_coverage: Some(coverage),
             symbols: verified_syms,
         }]
     };
@@ -2625,103 +3116,121 @@ pub fn load_verified_npkg(
     let selected_slice = &available_slices[selected_slice_index];
 
     // Enforce closed-enum authentication policy (ZERO unauthenticated path!).
-    let (auth_mode, lms_authenticated_pubkey_hex, lms_leaf_index_q) = match auth {
-        EmbedAuthPolicy::KeylessPinnedSpec {
-            expected_spec_id,
-            expected_symbols,
-        } => {
-            if spec_id != *expected_spec_id {
+    let (
+        auth_mode,
+        lms_authenticated_pubkey_hex,
+        lms_leaf_index_q,
+        declared_symbol_receipts_blake3,
+    ) = if let Some((expected_spec_id, expected_symbols, declared_receipts)) =
+        keyless_policy_parts(auth)
+    {
+        if spec_id != *expected_spec_id {
+            return Err(EmbedError::new(
+                "E_EMBED_NPKG_SPEC_ID_MISMATCH",
+                format!(
+                    "container spec_id `{}` != pinned `{}`",
+                    encode_hex(&spec_id),
+                    encode_hex(expected_spec_id)
+                ),
+            ));
+        }
+        if expected_symbols.is_empty() {
+            return Err(EmbedError::new(
+                "E_EMBED_PINNED_SPEC_EMPTY",
+                "KeylessPinnedSpec requires at least 1 pinned symbol",
+            ));
+        }
+        if selected_slice.symbols.len() != expected_symbols.len() {
+            return Err(EmbedError::new(
+                "E_EMBED_NPKG_SYMBOL_SET_MISMATCH",
+                format!(
+                    "selected slice `{}` exports {} symbols, but pinned policy expects {}",
+                    selected_slice.isa_profile,
+                    selected_slice.symbols.len(),
+                    expected_symbols.len()
+                ),
+            ));
+        }
+        let mut seen_pinned_syms: BTreeSet<&str> = BTreeSet::new();
+        for sym in &selected_slice.symbols {
+            if !seen_pinned_syms.insert(sym.name.as_str()) {
                 return Err(EmbedError::new(
-                    "E_EMBED_NPKG_SPEC_ID_MISMATCH",
+                    "E_EMBED_NPKG_DUPLICATE_SYMBOL",
                     format!(
-                        "container spec_id `{}` != pinned `{}`",
-                        encode_hex(&spec_id),
-                        encode_hex(expected_spec_id)
+                        "duplicate exported symbol `{}` during KeylessPinnedSpec check",
+                        sym.name
                     ),
                 ));
             }
-            if expected_symbols.is_empty() {
+            let Some(pin) = expected_symbols.get(&sym.name) else {
                 return Err(EmbedError::new(
-                    "E_EMBED_PINNED_SPEC_EMPTY",
-                    "KeylessPinnedSpec requires at least 1 pinned symbol",
-                ));
-            }
-            if selected_slice.symbols.len() != expected_symbols.len() {
-                return Err(EmbedError::new(
-                    "E_EMBED_NPKG_SYMBOL_SET_MISMATCH",
+                    "E_EMBED_NPKG_UNPINNED_SYMBOL",
                     format!(
-                        "selected slice `{}` exports {} symbols, but pinned policy expects {}",
-                        selected_slice.isa_profile,
-                        selected_slice.symbols.len(),
-                        expected_symbols.len()
+                        "exported symbol `{}` is not pinned in KeylessPinnedSpec",
+                        sym.name
+                    ),
+                ));
+            };
+            let PinnedSymbolCode {
+                text_blake3: expected_hash,
+                exec_offset: expected_offset,
+            } = pin;
+            let actual_hash = decode_hex_32(&sym.text_blake3, "sym.text_blake3")?;
+            if actual_hash != *expected_hash {
+                return Err(EmbedError::new(
+                    "E_EMBED_NPKG_SYMBOL_DIGEST_MISMATCH",
+                    format!(
+                        "symbol `{}` executable BLAKE3 `{}` != pinned `{}`",
+                        sym.name,
+                        sym.text_blake3,
+                        encode_hex(expected_hash)
                     ),
                 ));
             }
-            let mut seen_pinned_syms: BTreeSet<&str> = BTreeSet::new();
-            for sym in &selected_slice.symbols {
-                if !seen_pinned_syms.insert(sym.name.as_str()) {
-                    return Err(EmbedError::new(
-                        "E_EMBED_NPKG_DUPLICATE_SYMBOL",
-                        format!("duplicate exported symbol `{}` during KeylessPinnedSpec check", sym.name),
-                    ));
-                }
-                let Some(pin) = expected_symbols.get(&sym.name) else {
-                    return Err(EmbedError::new(
-                        "E_EMBED_NPKG_UNPINNED_SYMBOL",
-                        format!("exported symbol `{}` is not pinned in KeylessPinnedSpec", sym.name),
-                    ));
-                };
-                let PinnedSymbolCode {
-                    text_blake3: ref expected_hash,
-                    exec_offset: expected_offset,
-                } = *pin;
-                let actual_hash = decode_hex_32(&sym.text_blake3, "sym.text_blake3")?;
-                if actual_hash != *expected_hash {
-                    return Err(EmbedError::new(
-                        "E_EMBED_NPKG_SYMBOL_DIGEST_MISMATCH",
-                        format!(
-                            "symbol `{}` executable BLAKE3 `{}` != pinned `{}`",
-                            sym.name,
-                            sym.text_blake3,
-                            encode_hex(expected_hash)
-                        ),
-                    ));
-                }
-                // Same bytes elsewhere in the slice would retarget relative calls between symbols.
-                let slice_offset = u64::from(sym.exec_offset)
-                    .checked_sub(selected_slice.exec_offset)
-                    .and_then(|rel| u32::try_from(rel).ok());
-                if slice_offset != Some(expected_offset) {
-                    return Err(EmbedError::new(
-                        "E_EMBED_NPKG_SYMBOL_OFFSET_MISMATCH",
-                        format!(
-                            "symbol `{}` sits at exec_text offset {} (slice starts at {}), \
+            // Same bytes elsewhere in the slice would retarget relative calls between symbols.
+            let slice_offset = u64::from(sym.exec_offset)
+                .checked_sub(selected_slice.exec_offset)
+                .and_then(|rel| u32::try_from(rel).ok());
+            if slice_offset != Some(*expected_offset) {
+                return Err(EmbedError::new(
+                    "E_EMBED_NPKG_SYMBOL_OFFSET_MISMATCH",
+                    format!(
+                        "symbol `{}` sits at exec_text offset {} (slice starts at {}), \
                              but is pinned at slice offset {expected_offset}",
-                            sym.name, sym.exec_offset, selected_slice.exec_offset
-                        ),
-                    ));
-                }
-            }
-            if seen_pinned_syms.len() != expected_symbols.len() {
-                return Err(EmbedError::new(
-                    "E_EMBED_NPKG_SYMBOL_SET_MISMATCH",
-                    "selected slice did not cover all distinct symbols pinned in KeylessPinnedSpec",
+                        sym.name, sym.exec_offset, selected_slice.exec_offset
+                    ),
                 ));
             }
-            ("keyless_pinned_spec", None, None)
         }
-        EmbedAuthPolicy::PinnedLmsPublicKey(pinned_pubkey) => {
-            let (mode, pk_hex, leaf_q) = verify_npkg_lms_approval(
-                &reconstructed_header,
-                is_fat,
-                payload_slice,
-                exec_text_slice,
-                &available_slices,
-                approval_slice,
-                pinned_pubkey,
-            )?;
-            (mode, Some(pk_hex), Some(leaf_q))
+        if seen_pinned_syms.len() != expected_symbols.len() {
+            return Err(EmbedError::new(
+                "E_EMBED_NPKG_SYMBOL_SET_MISMATCH",
+                "selected slice did not cover all distinct symbols pinned in KeylessPinnedSpec",
+            ));
         }
+        (
+            "keyless_pinned_spec",
+            None,
+            None,
+            declared_receipts.map(|bundle| encode_hex(&bundle)),
+        )
+    } else {
+        let EmbedAuthPolicy::PinnedLmsPublicKey(pinned_pubkey) = auth else {
+            return Err(EmbedError::new(
+                "E_EMBED_AUTH_POLICY",
+                "embed auth policy is neither keyless nor LMS-pinned",
+            ));
+        };
+        let (mode, pk_hex, leaf_q) = verify_npkg_lms_approval(
+            &reconstructed_header,
+            is_fat,
+            payload_slice,
+            exec_text_slice,
+            &available_slices,
+            approval_slice,
+            pinned_pubkey,
+        )?;
+        (mode, Some(pk_hex), Some(leaf_q), None)
     };
 
     let npkg_blake3 = blake3::hash(npkg_bytes).to_hex().to_string();
@@ -2729,16 +3238,24 @@ pub fn load_verified_npkg(
 
     // Under KeylessPinnedSpec, ONLY the selected host slice's symbol bytes were authenticated;
     // never expose unpinned non-selected slices via `available_slices()` / `select_host_slice()`.
-    let (final_slices, final_selected_idx) = match auth {
-        EmbedAuthPolicy::KeylessPinnedSpec { .. } => {
-            (vec![available_slices[selected_slice_index].clone()], 0usize)
-        }
-        EmbedAuthPolicy::PinnedLmsPublicKey(_) => (available_slices, selected_slice_index),
+    let (final_slices, final_selected_idx) = if keyless_policy_parts(auth).is_some() {
+        (vec![available_slices[selected_slice_index].clone()], 0usize)
+    } else {
+        (available_slices, selected_slice_index)
     };
+    let unverified_text_bytes = final_slices
+        .iter()
+        .filter_map(|slice| slice.span_coverage.as_ref())
+        .map(|coverage| coverage.unverified_bytes)
+        .fold(0u64, u64::saturating_add);
 
     Ok(VerifiedNpkgBinding {
         is_fat_multi_isa: is_fat,
         auth_mode,
+        evidence_depth: NpkgEvidenceDepth::AuthenticatedBytes,
+        declared_evidence_scope: evidence_scope.clone(),
+        declared_semantic_admission: semantic_admission,
+        declared_symbol_receipts_blake3,
         package_name: metadata.package_name,
         spec_id: encode_hex(&spec_id),
         contract_id: encode_hex(&contract_id),
@@ -2749,7 +3266,7 @@ pub fn load_verified_npkg(
         artifact_blake3: encode_hex(&artifact_blake3),
         exec_text_off,
         exec_text_len,
-        unverified_text_bytes: 0,
+        unverified_text_bytes,
         selected_slice_index: final_selected_idx,
         available_slices: final_slices,
         lms_authenticated_pubkey_hex,
@@ -2896,8 +3413,8 @@ mod nostd_port_tests {
         assert_eq!(view.symbols()[0].name(), "noble_nostd_entry");
 
         // 2. Convenience verify_npkg_bytes_nostd wrapper agrees
-        let view_default = verify_npkg_bytes_nostd(&loaded, &auth)
-            .expect("verify_npkg_bytes_nostd must succeed");
+        let view_default =
+            verify_npkg_bytes_nostd(&loaded, &auth).expect("verify_npkg_bytes_nostd must succeed");
         assert_eq!(view_default.spec_id(), &spec_id);
 
         // 3. Negative control: store serving bytes whose BLAKE3 != requested id fails closed
@@ -2949,7 +3466,13 @@ mod tests {
     }
 
     impl GenericLmsSigner {
-        fn chain_step(tree_i: &[u8; 16], q_be: &[u8; 4], i: u16, j: u8, cur: &[u8; 32]) -> [u8; 32] {
+        fn chain_step(
+            tree_i: &[u8; 16],
+            q_be: &[u8; 4],
+            i: u16,
+            j: u8,
+            cur: &[u8; 32],
+        ) -> [u8; 32] {
             let mut buf = [0u8; 55];
             buf[0..16].copy_from_slice(tree_i);
             buf[16..20].copy_from_slice(q_be);
@@ -2989,7 +3512,8 @@ mod tests {
                 if q < active_leaves {
                     let q_u32 = u32::try_from(q).expect("q");
                     let q_be = q_u32.to_be_bytes();
-                    let mut kc_in = Vec::with_capacity(22usize.saturating_add(34usize.saturating_mul(32)));
+                    let mut kc_in =
+                        Vec::with_capacity(22usize.saturating_add(34usize.saturating_mul(32)));
                     kc_in.extend_from_slice(&tree_i);
                     kc_in.extend_from_slice(&q_be);
                     kc_in.extend_from_slice(&[0x80, 0x80]);
@@ -3003,7 +3527,8 @@ mod tests {
                     let kc = shake256_32(&kc_in);
                     let mut leaf_in = [0u8; 54];
                     leaf_in[0..16].copy_from_slice(&tree_i);
-                    leaf_in[16..20].copy_from_slice(&u32::try_from(leaf_idx).expect("idx").to_be_bytes());
+                    leaf_in[16..20]
+                        .copy_from_slice(&u32::try_from(leaf_idx).expect("idx").to_be_bytes());
                     leaf_in[20..22].copy_from_slice(&[0x82, 0x82]);
                     leaf_in[22..54].copy_from_slice(&kc);
                     nodes[leaf_idx] = shake256_32(&leaf_in);
@@ -3133,7 +3658,13 @@ mod tests {
         }
     }
 
-    fn encode_sym_entry(name: &str, offset: u32, size: u32, stack_bound: u32, isa: &str) -> [u8; 128] {
+    fn encode_sym_entry(
+        name: &str,
+        offset: u32,
+        size: u32,
+        stack_bound: u32,
+        isa: &str,
+    ) -> [u8; 128] {
         let mut e = [0u8; 128];
         e[0..name.len()].copy_from_slice(name.as_bytes());
         e[64..68].copy_from_slice(&offset.to_le_bytes());
@@ -3186,7 +3717,12 @@ mod tests {
         };
 
         let mut hdr = [0u8; NPKG_HEADER_SIZE];
-        let full_flags = flags | if app_len > 0 { NPKG_FLAG_HAS_APPROVAL } else { 0 };
+        let full_flags = flags
+            | if app_len > 0 {
+                NPKG_FLAG_HAS_APPROVAL
+            } else {
+                0
+            };
         let sym_b3 = *blake3::hash(symtab).as_bytes();
         let meta_b3 = *blake3::hash(metadata_bytes).as_bytes();
         let pay_b3 = *blake3::hash(payload).as_bytes();
@@ -3300,10 +3836,38 @@ mod tests {
         let elf_arm64 = build_minimal_elf(ELF_MACHINE_AARCH64, &code_arm64);
 
         let slices_spec: [(IsaProfile, [u8; 32], &[u8], &[u8], u32, u32); 5] = [
-            (IsaProfile::X86_64Avx512Vl, [0x11u8; 32], &elf_avx512, &code_avx512, 6, 32),
-            (IsaProfile::X86_64Avx2, [0x22u8; 32], &elf_avx2, &code_avx2, 6, 48),
-            (IsaProfile::X86_64Baseline, [0x33u8; 32], &elf_base, &code_base, 6, 64),
-            (IsaProfile::Aarch64Neon, [0x44u8; 32], &elf_arm64, &code_arm64, 8, 32),
+            (
+                IsaProfile::X86_64Avx512Vl,
+                [0x11u8; 32],
+                &elf_avx512,
+                &code_avx512,
+                6,
+                32,
+            ),
+            (
+                IsaProfile::X86_64Avx2,
+                [0x22u8; 32],
+                &elf_avx2,
+                &code_avx2,
+                6,
+                48,
+            ),
+            (
+                IsaProfile::X86_64Baseline,
+                [0x33u8; 32],
+                &elf_base,
+                &code_base,
+                6,
+                64,
+            ),
+            (
+                IsaProfile::Aarch64Neon,
+                [0x44u8; 32],
+                &elf_arm64,
+                &code_arm64,
+                8,
+                32,
+            ),
             (
                 IsaProfile::Wasm32,
                 [0x55u8; 32],
@@ -3505,17 +4069,23 @@ mod tests {
             }
         })
         .to_string();
-        let keyless_policy =
-            parse_pinned_spec_manifest_for_embed(&pinned_manifest, spec_id).expect("parse manifest");
+        let keyless_policy = parse_pinned_spec_manifest_for_embed(&pinned_manifest, spec_id)
+            .expect("parse manifest");
         let bound_v1_keyless =
             load_verified_npkg(&pkg_v1, &keyless_policy, HostIsaCaps::x86_64_avx2())
                 .expect("v1 keyless load succeeds");
         assert!(!bound_v1_keyless.is_fat_multi_isa());
         assert_eq!(bound_v1_keyless.auth_mode(), "keyless_pinned_spec");
         assert_eq!(bound_v1_keyless.unverified_text_bytes(), 0);
-        assert_eq!(bound_v1_keyless.selected_slice().isa_profile(), IsaProfile::X86_64Avx2);
         assert_eq!(
-            bound_v1_keyless.lookup_symbol("noble_zero").expect("sym").text_blake3(),
+            bound_v1_keyless.selected_slice().isa_profile(),
+            IsaProfile::X86_64Avx2
+        );
+        assert_eq!(
+            bound_v1_keyless
+                .lookup_symbol("noble_zero")
+                .expect("sym")
+                .text_blake3(),
             encode_hex(&fn_body_b3)
         );
 
@@ -3597,7 +4167,10 @@ mod tests {
             HostIsaCaps::x86_64_avx512vl(),
         )
         .expect("fat keyless avx512 succeeds");
-        assert_eq!(bound_fat_keyless_512.selected_slice().isa_profile(), IsaProfile::X86_64Avx512Vl);
+        assert_eq!(
+            bound_fat_keyless_512.selected_slice().isa_profile(),
+            IsaProfile::X86_64Avx512Vl
+        );
 
         let mut syms_base = BTreeMap::new();
         // Pins are slice-relative: the baseline slice starts past the avx512/avx2 slices, yet its
@@ -3618,9 +4191,15 @@ mod tests {
             HostIsaCaps::x86_64_baseline(),
         )
         .expect("fat keyless baseline succeeds");
-        assert_eq!(bound_fat_keyless_base.selected_slice().isa_profile(), IsaProfile::X86_64Baseline);
+        assert_eq!(
+            bound_fat_keyless_base.selected_slice().isa_profile(),
+            IsaProfile::X86_64Baseline
+        );
         let base_slice_start = bound_fat_keyless_base.selected_slice().exec_offset();
-        assert!(base_slice_start > 0, "baseline slice must not start at exec_text offset 0");
+        assert!(
+            base_slice_start > 0,
+            "baseline slice must not start at exec_text offset 0"
+        );
         assert_eq!(
             u64::from(
                 bound_fat_keyless_base
@@ -3716,12 +4295,9 @@ mod tests {
         assert_eq!(err_pk.code, "E_EMBED_LMS_SIGNATURE_INVALID");
 
         // N5. Missing required host ISA MUST fail closed (v1 AVX2 on baseline host, and fat on aarch64_no_neon)
-        let err_isa_v1 = load_verified_npkg(
-            &pkg_v1,
-            &keyless_policy,
-            HostIsaCaps::x86_64_baseline(),
-        )
-        .expect_err("AVX2 v1 package on baseline host must fail closed");
+        let err_isa_v1 =
+            load_verified_npkg(&pkg_v1, &keyless_policy, HostIsaCaps::x86_64_baseline())
+                .expect_err("AVX2 v1 package on baseline host must fail closed");
         assert_eq!(err_isa_v1.code, "E_NPKG_NO_COMPATIBLE_ISA");
 
         let err_isa_fat = load_verified_npkg(
@@ -3733,9 +4309,11 @@ mod tests {
         assert_eq!(err_isa_fat.code, "E_NPKG_NO_COMPATIBLE_ISA");
 
         // N6. Duplicate JSON keys in metadata MUST fail closed (E_EMBED_DUPLICATE_JSON_KEY)
-        let dup_meta_str = String::from_utf8(meta_v1.clone())
-            .expect("utf8")
-            .replacen("\"schema\":", "\"schema\":\"ignored\",\"schema\":", 1);
+        let dup_meta_str = String::from_utf8(meta_v1.clone()).expect("utf8").replacen(
+            "\"schema\":",
+            "\"schema\":\"ignored\",\"schema\":",
+            1,
+        );
         let dup_pkg = assemble_npkg(
             flags_v1,
             spec_id,
@@ -3748,12 +4326,9 @@ mod tests {
             &elf_v1,
             None,
         );
-        let err_dup_meta = load_verified_npkg(
-            &dup_pkg,
-            &keyless_policy,
-            HostIsaCaps::x86_64_avx2(),
-        )
-        .expect_err("duplicate JSON keys in metadata must fail closed");
+        let err_dup_meta =
+            load_verified_npkg(&dup_pkg, &keyless_policy, HostIsaCaps::x86_64_avx2())
+                .expect_err("duplicate JSON keys in metadata must fail closed");
         assert_eq!(err_dup_meta.code, "E_EMBED_DUPLICATE_JSON_KEY");
 
         // Duplicate JSON keys in pinned-spec-manifest MUST also fail closed
@@ -3776,12 +4351,9 @@ mod tests {
             &elf_v1,
             None,
         );
-        let err_forged = load_verified_npkg(
-            &forged_pkg,
-            &keyless_policy,
-            HostIsaCaps::x86_64_avx2(),
-        )
-        .expect_err("forged symbol offset must fail closed");
+        let err_forged =
+            load_verified_npkg(&forged_pkg, &keyless_policy, HostIsaCaps::x86_64_avx2())
+                .expect_err("forged symbol offset must fail closed");
         assert_eq!(err_forged.code, "E_EMBED_NPKG_SYMBOL_FORGED");
 
         // N8. Extra unverified executable byte appended in fat slice (even if signed!) MUST fail closed

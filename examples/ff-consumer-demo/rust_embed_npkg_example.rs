@@ -5,6 +5,10 @@
 //! AND post-quantum SP 800-208 LMS (`LMS_SHAKE_M32_H5` / `H10`, `EmbedAuthPolicy::PinnedLmsPublicKey`)
 //! with deterministic host-ISA slice dispatch (`HostIsaCaps::detect_current_host()`).
 //!
+//! Admission here means `AUTHENTICATED_BYTES`: the exact payload and selected symbol spans are
+//! authenticated. It is not a proof claim; the binding reports `admitted() == false` and
+//! `verified() == false`, and no consumer-owned StoreWorld obligation is discharged.
+//!
 //! Usage (from a workspace consumer binary depending on `noble-embed` and `noble-pcc`):
 //!   - Keyless mode (zero keys, zero ceremony), from the bundle's
 //!     `noble-pinned-spec-manifest/v2` pins (the file `noble-witness-check` also reads):

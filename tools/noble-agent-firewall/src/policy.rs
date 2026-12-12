@@ -618,14 +618,16 @@ fn authenticate_policy_bundle_witness_bytes(
     })
     .map_err(|e| FirewallError::from_witness(&e))?;
 
-    if !witness.admitted()
-        || !witness.verified()
+    // This path asks for static authentication, never proof admission.
+    if !witness.authenticated()
+        || witness.exported_symbol_count() == 0
+        || witness.authenticated_symbol_count() != witness.exported_symbol_count()
         || !witness.wx_clean()
         || witness.unverified_text_bytes() != 0
     {
         return Err(FirewallError::new(
             E_NPKG_ADMISSION_FAILED,
-            "gatekeeper .npkg failed admission invariants (admitted/verified/W^X/0-unverified-RX)",
+            "gatekeeper .npkg failed authentication, symbol coverage or W^X",
         ));
     }
 

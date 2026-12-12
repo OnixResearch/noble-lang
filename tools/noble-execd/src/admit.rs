@@ -213,6 +213,7 @@ pub fn verify_npkg_bytes<'a>(
     pubkey: &noble_pcc::pqc_lms::LmsPublicKey,
     replay_policy: noble_witness_check::NpkgReplayPolicy<'_>,
 ) -> Result<(VerifiedAdmission, &'a [u8]), crate::error::Failure> {
+    let require_proof = matches!(replay_policy, noble_witness_check::NpkgReplayPolicy::RequireLiveReplay(_));
     let witness = noble_witness_check::verify_npkg_bytes(&noble_witness_check::NpkgVerifyRequest {
         npkg_bytes,
         pubkey,
@@ -222,14 +223,20 @@ pub fn verify_npkg_bytes<'a>(
     })
     .map_err(|e| crate::error::Failure::from_witness(&e))?;
 
-    if !witness.admitted()
-        || !witness.verified()
+    // Default daemon policy authorizes signed code, not a theorem. Never substitute
+    // successful replay of a package-selected statement for strict proof admission.
+    if !witness.authenticated()
+        || witness.exported_symbol_count() == 0
+        || witness.authenticated_symbol_count() != witness.exported_symbol_count()
+        || (require_proof && (!witness.admitted() || !witness.verified()
+            || !witness.live_replayed() || !witness.independent_kernel_verified()
+            || witness.verified_symbol_count() != witness.exported_symbol_count()))
         || witness.unverified_text_bytes() != 0
         || !witness.wx_clean()
     {
         return Err(crate::error::Failure::new(
             "E_NPKG_ADMISSION_INVARIANT",
-            "witness checker returned non-admitted or non-W^X verdict",
+            "package did not meet daemon authentication, coverage, W^X or proof policy",
         ));
     }
 

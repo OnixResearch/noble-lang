@@ -1,6 +1,6 @@
 # Native Lattice Typed Nickel Workflow DAG for Noble AI-Native Anneal+Noble Certification Pipeline:
 # Zero-Human-`.nssa` Boundary Gate Orchestration across Spec-Breaker, MCP/Skills Confinement,
-# TCB Hygiene, Witness-Checker + Anneal Pre-Flight Boundary, and Vermilion Zero-Z3 Core Verification.
+# TCB Hygiene, Witness-Checker + Anneal Pre-Flight Boundary, and Vermilion Kernel-Checked Core Verification with Measured No-SMT-Discharge Provenance.
 #
 # Topology:
 #   spec_break (Node 0) -----------------------+
@@ -23,7 +23,7 @@
 #   - It NEVER fabricates `ReleaseReceipt` / `ReleaseEvidence` or `independent_kernel_verified: true`.
 #   - Cryptographic PCC admission authority remains solely in trusted `noble-pcc` (Lean 4.35 +
 #     `nanoda_bin` 8 MiB stack + `con-ron --verified --jobs=1` + `leanchecker-paranoid --fresh`)
-#     and pinned Verus (`400/400`) + Vermilion `#vrml_audit` (`680/680` zero-Z3 core).
+#     and pinned Verus (`400/400`) + Vermilion `#vrml_audit` (`680/680` kernel-checked core, measured no-SMT-discharge provenance).
 #
 # Usage:
 #   nickel typecheck workflows/anneal-certify-pipeline.ncl
@@ -193,15 +193,20 @@ let vermilion_zero_z3_core_cmd =
   ++ "const fs = require(\"node:fs\"); "
   ++ "const r = JSON.parse(fs.readFileSync(process.argv[1], \"utf8\")); "
   ++ "const s = r.target_summary || {}; "
-  ++ "const ok = r.schema === \"noble-vermilion-core-probe/v2\" "
+  ++ "const p = r.lean_verified_obligation_solver_provenance || {}; "
+  ++ "const ok = r.schema === \"noble-vermilion-core-probe/v3\" "
   ++ "  && r.all_target_modules_fully_verified === true "
-  ++ "  && r.status === \"fully_verified_lean4_zero_z3\" "
-  ++ "  && r.z3_used_for_lean_verified_obligations === false "
+  ++ "  && r.status === \"fully_verified_lean4_kernel_checked\" "
+  ++ "  && r.module_roster && r.module_roster.complete === true "
+  ++ "  && r.module_roster.expected && r.module_roster.expected.length >= 8 "
+  ++ "  && p.status === \"measured_no_smt_discharge\" "
+  ++ "  && p.smt_rung_winner_obligations === 0 "
+  ++ "  && r.z3_used_for_lean_verified_obligations === null "
   ++ "  && s.failed_obligations === 0 "
   ++ "  && s.total_obligations >= 680 "
   ++ "  && s.audited_verified_obligations_count === s.total_obligations "
   ++ "  && s.audited_verified_functions_count >= 57; "
-  ++ "if (!ok) { console.error(\"FAIL: Vermilion zero-Z3 core gate did not reach 680/680 all_target_modules_fully_verified\"); process.exit(1); } "
+  ++ "if (!ok) { console.error(\"FAIL: Vermilion core gate did not reach 680/680 with complete roster and measured no-SMT-discharge provenance\"); process.exit(1); } "
   ++ "' \"$OUT_ROOT/vermilion-core.json\"; "
   ++ "echo \"vermilion_zero_z3_core_gate:pass\""
 in
@@ -220,6 +225,7 @@ let evaluate_boundary_verdict_cmd =
   ++ "const preflightTest = fs.readFileSync(path.join(root, \"anneal-preflight-test.log\"), \"utf8\"); "
   ++ "const vermilion = JSON.parse(fs.readFileSync(path.join(root, \"vermilion-core.json\"), \"utf8\")); "
   ++ "const vs = vermilion.target_summary || {}; "
+  ++ "const vp = vermilion.lean_verified_obligation_solver_provenance || {}; "
   ++ "const gates = { "
   ++ "  spec_break: spec.passed === true, "
   ++ "  mcp_and_skills_gate: mcp.passed === true && mcp.assertions_passed >= 101 && mcp.skills_verified === 4, "
@@ -227,9 +233,13 @@ let evaluate_boundary_verdict_cmd =
   ++ "  preflight_and_witness_gate: !/noble-lower|noble-research|noble-pcc-legacy|noble-embed/.test(witnessTree) "
   ++ "    && /test result: ok\\. [1-9][0-9]* passed; 0 failed; 0 ignored;/.test(witnessTest) "
   ++ "    && /test result: ok\\. [1-9][0-9]* passed; 0 failed; 0 ignored;/.test(preflightTest), "
-  ++ "  vermilion_zero_z3_core_gate: vermilion.all_target_modules_fully_verified === true "
-  ++ "    && vermilion.status === \"fully_verified_lean4_zero_z3\" "
-  ++ "    && vermilion.z3_used_for_lean_verified_obligations === false "
+  ++ "  vermilion_kernel_checked_gate: vermilion.all_target_modules_fully_verified === true "
+  ++ "    && vermilion.status === \"fully_verified_lean4_kernel_checked\" "
+  ++ "    && vermilion.module_roster && vermilion.module_roster.complete === true "
+  ++ "    && vermilion.module_roster.expected && vermilion.module_roster.expected.length >= 8 "
+  ++ "    && vp.status === \"measured_no_smt_discharge\" "
+  ++ "    && vp.smt_rung_winner_obligations === 0 "
+  ++ "    && vermilion.z3_used_for_lean_verified_obligations === null "
   ++ "    && vs.failed_obligations === 0 "
   ++ "    && vs.total_obligations >= 680 "
   ++ "    && vs.audited_verified_obligations_count === vs.total_obligations, "
@@ -245,6 +255,8 @@ let evaluate_boundary_verdict_cmd =
   ++ "  vermilion_total_obligations: vs.total_obligations, "
   ++ "  vermilion_audited_functions: vs.audited_verified_functions_count, "
   ++ "  z3_used_for_lean_verified_obligations: vermilion.z3_used_for_lean_verified_obligations, "
+  ++ "  solver_provenance_status: vp.status, "
+  ++ "  smt_rung_winner_obligations: vp.smt_rung_winner_obligations, "
   ++ "}; "
   ++ "fs.writeFileSync(path.join(root, \"anneal-boundary-verdict.json\"), JSON.stringify(verdict, null, 2)); "
   ++ "console.log(allPassed ? \"anneal-boundary:all-passed\" : \"anneal-boundary:denied\"); "
@@ -268,7 +280,7 @@ in
 {
   meta = {
     name = "noble-anneal-certify-pipeline",
-    description = "Noble AI-Native Anneal+Noble Certification Pipeline DAG: parallel fail-closed gates (1) adversarial spec-breaker self-test, (2) 101-assertion MCP & 4-skill confinement gate, (3) 10/10 TCB hygiene & prod_loc ratchet, (4) standalone zero-compiler-dep noble-witness-check + Anneal <1ms Option B pre-flight & BoundaryAuditLedger gate, and (5) 100% zero-Z3 Vermilion noble-pcc-core gate (680/680 obligations, 57/57 functions) -> native Merge -> deterministic verdict evaluator -> native Condition fail-closed gate.",
+    description = "Noble AI-Native Anneal+Noble Certification Pipeline DAG: parallel fail-closed gates (1) adversarial spec-breaker self-test, (2) 101-assertion MCP & 4-skill confinement gate, (3) 10/10 TCB hygiene & prod_loc ratchet, (4) standalone zero-compiler-dep noble-witness-check + Anneal <1ms Option B pre-flight & BoundaryAuditLedger gate, and (5) 100% kernel-checked Vermilion noble-pcc-core gate (680/680 obligations, 57/57 functions) with measured no-SMT-discharge provenance -> native Merge -> deterministic verdict evaluator -> native Condition fail-closed gate.",
     created = "2026-12-09T16:45:00Z",
     modified = "2026-12-09T16:45:00Z",
   },

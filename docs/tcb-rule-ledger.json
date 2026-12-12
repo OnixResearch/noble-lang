@@ -12,7 +12,7 @@
         { "path": "crates/noble-pcc/src/release/receipt.rs", "symbol": "ReleaseReceipt" }
       ],
       "positive_tests": [
-        { "path": "crates/noble-pcc-legacy/src/release/check.rs", "test_name": "live_triple_kernel_certify_all_five_families" }
+        { "path": "crates/noble-pcc-legacy/src/release/check.rs", "test_name": "live_triple_kernel_certify_four_families_and_refuse_leaf_regalloc" }
       ],
       "negative_exploit_tests": [
         { "path": "crates/noble-pcc-legacy/src/release/check.rs", "test_name": "kill_a_valid_proof_of_wrong_theorem_denied_fail_closed" },
@@ -483,7 +483,7 @@
         { "path": "crates/noble-witness-check/src/npkg/pinned.rs", "symbol": "parse_pinned_spec_manifest_json" }
       ],
       "positive_tests": [
-        { "path": "crates/noble-witness-check/tests/keyless_artifact_pins.rs", "test_name": "package_matching_the_consumer_pins_is_admitted" }
+        { "path": "crates/noble-witness-check/tests/keyless_artifact_pins.rs", "test_name": "package_matching_the_consumer_pins_is_authenticated_not_admitted" }
       ],
       "negative_exploit_tests": [
         { "path": "crates/noble-witness-check/tests/keyless_artifact_pins.rs", "test_name": "forged_code_under_copied_spec_ids_is_rejected" },
@@ -516,7 +516,7 @@
       "severity": "P2_HYGIENE",
       "enforced_in": [
         { "path": "crates/noble-pcc/src/release/boundary_ledger.rs", "symbol": "VermilionCoreBoundarySummary" },
-        { "path": "crates/noble-pcc/src/release/boundary_ledger.rs", "symbol": "from_vermilion_probe_json" },
+        { "path": "crates/noble-pcc/src/release/boundary_ledger/probe.rs", "symbol": "from_vermilion_probe_json" },
         { "path": "crates/noble-pcc/src/release/boundary_ledger.rs", "symbol": "validate_vermilion_summary" }
       ],
       "positive_tests": [
@@ -555,7 +555,12 @@
     },
     {
       "path": "crates/noble-pcc/src/release/boundary_ledger.rs",
-      "max_prod_loc": 609,
+      "max_prod_loc": 545,
+      "tier": "option_b_bedrock"
+    },
+    {
+      "path": "crates/noble-pcc/src/release/boundary_ledger/probe.rs",
+      "max_prod_loc": 99,
       "tier": "option_b_bedrock"
     },
     {
@@ -590,7 +595,12 @@
     },
     {
       "path": "crates/noble-witness-check/src/npkg.rs",
-      "max_prod_loc": 2022,
+      "max_prod_loc": 1827,
+      "tier": "witness_check_bedrock"
+    },
+    {
+      "path": "crates/noble-witness-check/src/npkg/cli.rs",
+      "max_prod_loc": 237,
       "tier": "witness_check_bedrock"
     },
     {
@@ -600,12 +610,22 @@
     },
     {
       "path": "crates/noble-witness-check/src/option_b.rs",
-      "max_prod_loc": 654,
+      "max_prod_loc": 652,
+      "tier": "witness_check_bedrock"
+    },
+    {
+      "path": "crates/noble-witness-check/src/option_b/certification.rs",
+      "max_prod_loc": 151,
       "tier": "witness_check_bedrock"
     },
     {
       "path": "crates/noble-witness-check/src/package_so.rs",
-      "max_prod_loc": 691,
+      "max_prod_loc": 670,
+      "tier": "witness_check_bedrock"
+    },
+    {
+      "path": "crates/noble-witness-check/src/package_so/envelope.rs",
+      "max_prod_loc": 224,
       "tier": "witness_check_bedrock"
     },
     {

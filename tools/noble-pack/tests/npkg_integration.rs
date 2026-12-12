@@ -75,6 +75,8 @@ fn sample_metadata() -> NpkgMetadata {
         package_name: "synthetic_demo.so".to_string(),
         git_commit: Some("deadbeef".to_string()),
         verification_tier: "T1_NATIVE_BYTES".to_string(),
+        evidence_scope: Some("authenticated_bytes".to_string()),
+        semantic_admission: Some(false),
         isa_required: "x86_64+avx2".to_string(),
         spec_id: "aa".repeat(32),
         contract_id: "bb".repeat(32),
@@ -89,10 +91,13 @@ fn sample_metadata() -> NpkgMetadata {
                 size_bytes: 16,
                 stack_bound_bytes: 16,
                 isa_required: "x86_64".to_string(),
-                artifact_blake3: Some("11".repeat(32)),
+                artifact_blake3: None,
                 nssa_source: Some("kernels/demo_a.nssa".to_string()),
                 lean_proof: Some("verification/DemoProof.lean".to_string()),
                 lean_def: Some("demoAChunks".to_string()),
+                verification_tier: None,
+                evidence_scope: None,
+                semantic_admission: Some(false),
             },
             NpkgMetadataSymbol {
                 name: "demo_fn_b".to_string(),
@@ -101,10 +106,13 @@ fn sample_metadata() -> NpkgMetadata {
                 size_bytes: 32,
                 stack_bound_bytes: 64,
                 isa_required: "x86_64+avx2".to_string(),
-                artifact_blake3: Some("22".repeat(32)),
+                artifact_blake3: None,
                 nssa_source: Some("kernels/demo_b.nssa".to_string()),
                 lean_proof: Some("verification/DemoProof.lean".to_string()),
                 lean_def: Some("demoBChunks".to_string()),
+                verification_tier: None,
+                evidence_scope: None,
+                semantic_admission: Some(false),
             },
         ],
         isa_slices: Vec::new(),
@@ -143,7 +151,10 @@ fn test_npkg_roundtrip_alignment_and_tamper_controls() {
     // 1. Bad magic
     let mut bad_magic = pkg.clone();
     bad_magic[0] ^= 0x01;
-    assert_eq!(parse_and_verify_npkg_integrity(&bad_magic), Err(NpkgError::BadMagic));
+    assert_eq!(
+        parse_and_verify_npkg_integrity(&bad_magic),
+        Err(NpkgError::BadMagic)
+    );
 
     // 2. 1-bit header tamper
     let mut bad_hdr = pkg.clone();
@@ -298,14 +309,20 @@ fn test_sql_projection_and_honest_verify() {
             lms_pubkey_hex: None,
             symbol_receipts_path: None,
             require_replayed: false,
+            auth_only: false,
         },
     )
     .expect("verify container-only");
     assert_eq!(report.status, "container_integrity_verified_only");
     assert!(report.container_integrity_verified);
-    assert!(!report.witness_checked);
-    assert!(!report.live_replayed);
-    assert!(!report.independent_kernel_verified);
+    assert!(!report.authentication.witness_checked);
+    assert!(!report.authentication.authenticated);
+    assert!(!report.replay.live_replayed);
+    assert!(!report.replay.independent_kernel_verified);
+    assert!(!report.certified_claim.admitted);
+    assert!(!report.certified_claim.verified);
+    assert!(report.span_coverage.complete);
+    assert_eq!(report.unverified_text_bytes, 0);
 }
 
 fn find_in_path(bin: &str) -> Option<PathBuf> {
@@ -322,7 +339,12 @@ fn find_in_path(bin: &str) -> Option<PathBuf> {
 fn compiler_supports_dlfcn(cc: &Path, probe_dir: &Path) -> bool {
     let probe_c = probe_dir.join("probe_dlfcn.c");
     let probe_out = probe_dir.join("probe_dlfcn.bin");
-    if fs::write(&probe_c, "#include <dlfcn.h>\nint main(void) { return 0; }\n").is_err() {
+    if fs::write(
+        &probe_c,
+        "#include <dlfcn.h>\nint main(void) { return 0; }\n",
+    )
+    .is_err()
+    {
         return false;
     }
     let ok = Command::new(cc)
@@ -422,6 +444,11 @@ fn test_live_noble_exec_bench_parity_and_tamper_controls() {
             "-fPIC",
             "-nostdlib",
             "-static",
+            // Even an aligned(1) function can get a 16-byte section alignment
+            // from its inner loop. Don't let ld insert multi-byte NOPs between
+            // the symbols: the package allows only single-byte NOP/INT3 fill.
+            "-falign-functions=1",
+            "-falign-loops=1",
             "-fno-stack-protector",
             "-Wl,--build-id=none",
             "-Wl,-z,noexecstack",
@@ -440,21 +467,11 @@ fn test_live_noble_exec_bench_parity_and_tamper_controls() {
     );
 
     let tiny_bytes = fs::read(&tiny_elf_path).expect("read tiny_compute.elf");
-    let (sym_va, sym_sz) =
-        find_elf64_symtab_symbol(&tiny_bytes, "noble_tiny_compute").expect("find noble_tiny_compute");
-    let tiny_meta = NpkgMetadata {
-        schema: "npkg-metadata/v1".to_string(),
-        package_name: "tiny_compute.elf".to_string(),
-        git_commit: None,
-        verification_tier: "T1_NATIVE_BYTES".to_string(),
-        isa_required: "x86_64".to_string(),
-        spec_id: "11".repeat(32),
-        contract_id: "22".repeat(32),
-        abi_id: "33".repeat(32),
-        text_vaddr: None,
-        max_stack_bound_bytes: Some(16),
-        symbols: vec![NpkgMetadataSymbol {
-            name: "noble_tiny_compute".to_string(),
+    // Both entry points contribute executable instructions, in linker-dependent order.
+    let symbol = |name: &str| {
+        let (sym_va, sym_sz) = find_elf64_symtab_symbol(&tiny_bytes, name).expect("ELF function");
+        NpkgMetadataSymbol {
+            name: name.to_string(),
             vaddr: Some(sym_va),
             exec_offset: None,
             size_bytes: u32::try_from(sym_sz).expect("sym_sz u32"),
@@ -464,7 +481,27 @@ fn test_live_noble_exec_bench_parity_and_tamper_controls() {
             nssa_source: None,
             lean_proof: None,
             lean_def: None,
-        }],
+            verification_tier: None,
+            evidence_scope: None,
+            semantic_admission: None,
+        }
+    };
+    let mut symbols = vec![symbol("noble_tiny_compute"), symbol("_start")];
+    symbols.sort_by_key(|s| s.vaddr);
+    let tiny_meta = NpkgMetadata {
+        schema: "npkg-metadata/v1".to_string(),
+        package_name: "tiny_compute.elf".to_string(),
+        git_commit: None,
+        verification_tier: "AUTHENTICATED_BYTES".to_string(),
+        evidence_scope: None,
+        semantic_admission: None,
+        isa_required: "x86_64".to_string(),
+        spec_id: "11".repeat(32),
+        contract_id: "22".repeat(32),
+        abi_id: "33".repeat(32),
+        text_vaddr: None,
+        max_stack_bound_bytes: Some(16),
+        symbols,
         isa_slices: Vec::new(),
     };
     let (tiny_npkg_bytes, _) = pack_npkg(PackInputs {
@@ -523,9 +560,18 @@ fn test_live_noble_exec_bench_parity_and_tamper_controls() {
 
     let report: serde_json::Value =
         serde_json::from_slice(&bench_run.stdout).expect("parse bench JSON");
-    assert_eq!(report["equivalence_verified"]["chacha20_rfc8439_bit_exact"], true);
-    assert_eq!(report["equivalence_verified"]["keccak_sha3_512_fips202_bit_exact"], true);
-    assert_eq!(report["equivalence_verified"]["tiny_compute_3way_exact"], true);
+    assert_eq!(
+        report["equivalence_verified"]["chacha20_rfc8439_bit_exact"],
+        true
+    );
+    assert_eq!(
+        report["equivalence_verified"]["keccak_sha3_512_fips202_bit_exact"],
+        true
+    );
+    assert_eq!(
+        report["equivalence_verified"]["tiny_compute_3way_exact"],
+        true
+    );
     assert_eq!(report["tamper_controls"]["all_rejected_fail_closed"], true);
     assert_eq!(report["tamper_controls"]["tamper_mmap_prot_exec_calls"], 0);
     assert_eq!(report["tamper_controls"]["tamper_execveat_calls"], 0);
@@ -567,10 +613,16 @@ fn test_noble_npkg_h_c99_smoke_and_cli_input_output_flags() {
     // Pack via CLI using --input / --output / --witness / --approval
     let witness_path = tmp.join("witness.json");
     let approval_path = tmp.join("approval.json");
-    fs::write(&witness_path, br#"{"schema":"noble-symbol-receipt-bundle/v1","demo":true}"#)
-        .expect("write witness");
-    fs::write(&approval_path, br#"{"schema":"noble-lms-boundary-package-envelope/v1","demo":true}"#)
-        .expect("write approval");
+    fs::write(
+        &witness_path,
+        br#"{"schema":"noble-symbol-receipt-bundle/v1","demo":true}"#,
+    )
+    .expect("write witness");
+    fs::write(
+        &approval_path,
+        br#"{"schema":"noble-lms-boundary-package-envelope/v1","demo":true}"#,
+    )
+    .expect("write approval");
     let packed_path = tmp.join("libnoble_crypto_full.npkg");
 
     let pack_out = Command::new(env!("CARGO_BIN_EXE_noble-pack"))
@@ -657,7 +709,12 @@ fn build_synthetic_wasm32_module(payload_tail: &[u8]) -> Vec<u8> {
     out
 }
 
-fn fat_symbol_meta(name: &str, size_bytes: u32, stack_bound_bytes: u32, isa: IsaProfile) -> NpkgMetadataSymbol {
+fn fat_symbol_meta(
+    name: &str,
+    size_bytes: u32,
+    stack_bound_bytes: u32,
+    isa: IsaProfile,
+) -> NpkgMetadataSymbol {
     NpkgMetadataSymbol {
         name: name.to_string(),
         vaddr: None,
@@ -669,6 +726,9 @@ fn fat_symbol_meta(name: &str, size_bytes: u32, stack_bound_bytes: u32, isa: Isa
         nssa_source: None,
         lean_proof: None,
         lean_def: None,
+        verification_tier: None,
+        evidence_scope: None,
+        semantic_admission: None,
     }
 }
 
@@ -692,6 +752,8 @@ fn test_fat_multi_isa_pack_dispatch_and_negative_controls() {
     let (fat_bytes, verified) = pack_fat_npkg(FatPackInputs {
         package_name: "fat_demo.npkg".to_string(),
         git_commit: Some("cafebabe".to_string()),
+        evidence_scope: Some("authenticated_bytes".to_string()),
+        semantic_admission: Some(false),
         spec_id: spec_id.clone(),
         contract_id: contract_id.clone(),
         slices: vec![
@@ -703,7 +765,12 @@ fn test_fat_multi_isa_pack_dispatch_and_negative_controls() {
                 artifact_bytes: &elf_avx512,
                 stack_bound_bytes: 32,
                 verification_tier: None,
-                symbols: vec![fat_symbol_meta("noble_demo_tag", 6, 16, IsaProfile::X86_64Avx512Vl)],
+                symbols: vec![fat_symbol_meta(
+                    "noble_demo_tag",
+                    6,
+                    16,
+                    IsaProfile::X86_64Avx512Vl,
+                )],
             },
             FatSliceInput {
                 isa_profile: IsaProfile::X86_64Avx2,
@@ -713,7 +780,12 @@ fn test_fat_multi_isa_pack_dispatch_and_negative_controls() {
                 artifact_bytes: &elf_avx2,
                 stack_bound_bytes: 48,
                 verification_tier: None,
-                symbols: vec![fat_symbol_meta("noble_demo_tag", 6, 24, IsaProfile::X86_64Avx2)],
+                symbols: vec![fat_symbol_meta(
+                    "noble_demo_tag",
+                    6,
+                    24,
+                    IsaProfile::X86_64Avx2,
+                )],
             },
             FatSliceInput {
                 isa_profile: IsaProfile::X86_64Baseline,
@@ -723,7 +795,12 @@ fn test_fat_multi_isa_pack_dispatch_and_negative_controls() {
                 artifact_bytes: &elf_base,
                 stack_bound_bytes: 64,
                 verification_tier: None,
-                symbols: vec![fat_symbol_meta("noble_demo_tag", 6, 32, IsaProfile::X86_64Baseline)],
+                symbols: vec![fat_symbol_meta(
+                    "noble_demo_tag",
+                    6,
+                    32,
+                    IsaProfile::X86_64Baseline,
+                )],
             },
             FatSliceInput {
                 isa_profile: IsaProfile::Aarch64Neon,
@@ -733,7 +810,12 @@ fn test_fat_multi_isa_pack_dispatch_and_negative_controls() {
                 artifact_bytes: &elf_arm64,
                 stack_bound_bytes: 32,
                 verification_tier: None,
-                symbols: vec![fat_symbol_meta("noble_demo_tag", 8, 16, IsaProfile::Aarch64Neon)],
+                symbols: vec![fat_symbol_meta(
+                    "noble_demo_tag",
+                    8,
+                    16,
+                    IsaProfile::Aarch64Neon,
+                )],
             },
             FatSliceInput {
                 isa_profile: IsaProfile::Wasm32,
@@ -836,7 +918,8 @@ fn test_fat_multi_isa_pack_dispatch_and_negative_controls() {
     // Even if attacker recomputes outer section + header hashes after tampering a slice's exec byte,
     // per-slice BLAKE3 verification MUST catch it!
     let mut deep_tamper = fat_bytes.clone();
-    let s1_off = usize::try_from(h.exec_text_off + verified.isa_slices()[1].exec_offset()).expect("off");
+    let s1_off =
+        usize::try_from(h.exec_text_off + verified.isa_slices()[1].exec_offset()).expect("off");
     deep_tamper[s1_off] ^= 0x80;
     let ex_start = usize::try_from(h.exec_text_off).expect("ex_start");
     let ex_end = ex_start + usize::try_from(h.exec_text_len).expect("ex_len");
@@ -855,6 +938,8 @@ fn test_fat_multi_isa_pack_dispatch_and_negative_controls() {
     let dup_err = pack_fat_npkg(FatPackInputs {
         package_name: "dup.npkg".to_string(),
         git_commit: None,
+        evidence_scope: None,
+        semantic_admission: None,
         spec_id: spec_id.clone(),
         contract_id: contract_id.clone(),
         slices: vec![
@@ -883,12 +968,17 @@ fn test_fat_multi_isa_pack_dispatch_and_negative_controls() {
         approval_bytes: None,
     })
     .expect_err("duplicate ISA profile must fail closed");
-    assert_eq!(dup_err, NpkgError::DuplicateIsaProfile(IsaProfile::X86_64Avx2));
+    assert_eq!(
+        dup_err,
+        NpkgError::DuplicateIsaProfile(IsaProfile::X86_64Avx2)
+    );
 
     // Negative: mismatched spec_id across ISA slices rejected
     let spec_err = pack_fat_npkg(FatPackInputs {
         package_name: "bad_spec.npkg".to_string(),
         git_commit: None,
+        evidence_scope: None,
+        semantic_admission: None,
         spec_id: spec_id.clone(),
         contract_id: contract_id.clone(),
         slices: vec![
@@ -928,6 +1018,8 @@ fn test_fat_multi_isa_pack_dispatch_and_negative_controls() {
     let arch_err = pack_fat_npkg(FatPackInputs {
         package_name: "bad_arch.npkg".to_string(),
         git_commit: None,
+        evidence_scope: None,
+        semantic_admission: None,
         spec_id: spec_id.clone(),
         contract_id: contract_id.clone(),
         slices: vec![FatSliceInput {
@@ -993,7 +1085,11 @@ fn test_fat_multi_isa_pack_dispatch_and_negative_controls() {
             }
         ]
     });
-    fs::write(&cfg_path, serde_json::to_vec_pretty(&cfg_json).expect("json")).expect("write cfg");
+    fs::write(
+        &cfg_path,
+        serde_json::to_vec_pretty(&cfg_json).expect("json"),
+    )
+    .expect("write cfg");
     let out_fat = tmp.join("cli_fat_demo.npkg");
 
     let fp_out = Command::new(env!("CARGO_BIN_EXE_noble-pack"))
@@ -1024,7 +1120,8 @@ fn test_fat_multi_isa_pack_dispatch_and_negative_controls() {
         "inspect-isa failed: {}",
         String::from_utf8_lossy(&insp_ok.stderr)
     );
-    let insp_val: serde_json::Value = serde_json::from_slice(&insp_ok.stdout).expect("inspect json");
+    let insp_val: serde_json::Value =
+        serde_json::from_slice(&insp_ok.stdout).expect("inspect json");
     assert_eq!(insp_val["selected_isa_profile"], "x86_64-avx2");
 
     // inspect-isa with incompatible --host-isa aarch64-neon MUST fail closed!
@@ -1080,8 +1177,182 @@ fn test_fat_multi_isa_pack_dispatch_and_negative_controls() {
     let disp_val: serde_json::Value =
         serde_json::from_slice(&run_dispatch.stdout).expect("dispatch json");
     assert_eq!(disp_val["passed"], true);
-    assert_eq!(disp_val["slices_verified"], 5);
+    assert_eq!(disp_val["slices_authenticated"], 5);
     assert_eq!(disp_val["fail_closed_verified"], true);
 
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn authenticated_bytes_declarations_and_verdict_downgrades() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = unique_temp_dir("auth-declarations");
+    let code = vec![0xC3u8; 16];
+    let elf = build_synthetic_elf64_so(&code);
+    let spec = "aa".repeat(32);
+    let contract = "bb".repeat(32);
+    let abi = "cc".repeat(32);
+
+    // Absent tier defaults to the explicit non-certificate class, never T1.
+    let meta_json = format!(
+        r#"{{"schema":"npkg-metadata/v1","package_name":"default_tier.npkg","isa_required":"x86_64",
+            "spec_id":"{spec}","contract_id":"{contract}","abi_id":"{abi}",
+            "symbols":[{{"name":"entry","exec_offset":0,"size_bytes":16,"stack_bound_bytes":16,"isa_required":"x86_64"}}]}}"#
+    );
+    let metadata: NpkgMetadata = serde_json::from_str(&meta_json).expect("metadata json");
+    assert_eq!(
+        metadata.verification_tier,
+        noble_pack::format::AUTHENTICATED_BYTES_TIER
+    );
+    let (pkg, verified) = pack_npkg(PackInputs {
+        elf_bytes: &elf,
+        metadata,
+        witness_bytes: None,
+        approval_bytes: None,
+    })
+    .expect("default tier pack");
+    assert_eq!(
+        verified.declared_verification_tier(),
+        noble_pack::format::AUTHENTICATED_BYTES_TIER
+    );
+    assert_eq!(
+        verified.evidence_depth(),
+        noble_pack::format::CONTAINER_INTEGRITY_ONLY_EVIDENCE
+    );
+    assert_eq!(
+        verified.isa_slices()[0]
+            .span_coverage()
+            .expect("native coverage")
+            .symbol_bytes(),
+        16
+    );
+
+    // Unknown tiers and self-declared semantic admission are refused at pack time.
+    let unknown_tier: NpkgMetadata = serde_json::from_str(&meta_json.replace(
+        "\"package_name\"",
+        "\"verification_tier\":\"T9_NOT_A_TIER\",\"package_name\"",
+    ))
+    .expect("metadata json");
+    let err = pack_npkg(PackInputs {
+        elf_bytes: &elf,
+        metadata: unknown_tier,
+        witness_bytes: None,
+        approval_bytes: None,
+    })
+    .expect_err("unknown tier must be refused");
+    assert!(matches!(err, NpkgError::UnsupportedVerificationTier(_)));
+
+    let admitted: NpkgMetadata = serde_json::from_str(&meta_json.replace(
+        "\"package_name\"",
+        "\"semantic_admission\":true,\"package_name\"",
+    ))
+    .expect("metadata json");
+    let err = pack_npkg(PackInputs {
+        elf_bytes: &elf,
+        metadata: admitted,
+        witness_bytes: None,
+        approval_bytes: None,
+    })
+    .expect_err("semantic_admission=true must be refused");
+    assert!(err.to_string().contains("E_NPKG_SELF_DECLARED_ADMISSION"));
+
+    // A declared per-symbol digest or vaddr that disagrees with the bytes is refused.
+    let symbol_meta = |extra: &str| -> NpkgMetadata {
+        serde_json::from_str(&format!(
+            r#"{{"schema":"npkg-metadata/v1","package_name":"bad_symbol.npkg","isa_required":"x86_64",
+                "spec_id":"{spec}","contract_id":"{contract}","abi_id":"{abi}",
+                "symbols":[{{"name":"entry","exec_offset":0,"size_bytes":16,"stack_bound_bytes":16,"isa_required":"x86_64"{extra}}}]}}"#
+        ))
+        .expect("metadata json")
+    };
+    let wrong_digest = symbol_meta(&format!(r#","artifact_blake3":"{}""#, "ee".repeat(32)));
+    let err = pack_npkg(PackInputs {
+        elf_bytes: &elf,
+        metadata: wrong_digest,
+        witness_bytes: None,
+        approval_bytes: None,
+    })
+    .expect_err("wrong declared digest must be refused");
+    assert!(err.to_string().contains("artifact_blake3"));
+
+    let wrong_vaddr = symbol_meta(r#","vaddr":2"#);
+    let err = pack_npkg(PackInputs {
+        elf_bytes: &elf,
+        metadata: wrong_vaddr,
+        witness_bytes: None,
+        approval_bytes: None,
+    })
+    .expect_err("wrong declared vaddr must be refused");
+    assert!(err.to_string().contains("vaddr"));
+
+    // Exercise the CLI boundary with a well-formed response, then corrupt one
+    // binding at a time. Successful process exit never upgrades a verdict.
+    let witness = |name: &str, verdict: &str| -> PathBuf {
+        let path = tmp.join(name);
+        fs::write(&path, format!("#!/bin/sh\nprintf '%s\\n' '{verdict}'\n"))
+            .expect("write witness");
+        let mut perms = fs::metadata(&path).expect("stat witness").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&path, perms).expect("chmod witness");
+        path
+    };
+    let manifest = tmp.join("manifest.json");
+    fs::write(&manifest, br#"{}"#).expect("write manifest");
+    let pubkey = "00".repeat(32);
+    let verify = |response: &serde_json::Value, auth_only: bool, require_replayed: bool| {
+        verify_npkg_bytes(
+            &pkg,
+            &VerifyOptions {
+                witness_bin: Some(witness("checker.sh", &response.to_string())),
+                manifest_path: Some(manifest.clone()),
+                lms_pubkey_hex: Some(pubkey.clone()),
+                symbol_receipts_path: None,
+                require_replayed,
+                auth_only,
+            },
+        )
+    };
+    let mut response = serde_json::json!({
+        "schema": "noble-witness-check-npkg/v1", "status": "authenticated_unreplayed",
+        "auth_mode": "lms_pubkey", "authenticated": true, "admitted": false, "verified": false,
+        "npkg_blake3": blake3::hash(&pkg).to_hex().as_str(),
+        "header_blake3": noble_pack::format::hex_encode(&verified.header().header_blake3),
+        "exec_text_blake3": noble_pack::format::hex_encode(&verified.header().exec_text_blake3),
+        "artifact_blake3": noble_pack::format::hex_encode(&verified.header().artifact_blake3),
+        "exported_symbol_count": 1, "authenticated_symbol_count": 1,
+        "live_replayed": false, "independent_kernel_verified": false,
+        "replayed_symbol_count": 0, "verified_symbol_count": 0,
+        "unverified_text_bytes": 0, "wx_clean": true,
+    });
+    let report = verify(&response, true, false).expect("authenticated only");
+    assert!(report.authentication.authenticated && report.span_coverage.complete);
+    assert!(!report.certified_claim.admitted && !report.certified_claim.complete_symbol_coverage);
+    assert!(!report.replay.live_replayed);
+    assert!(verify(&response, false, true).is_err());
+    for (field, bad) in [
+        ("status", serde_json::json!("verified_static_unreplayed")),
+        ("npkg_blake3", serde_json::json!("dd".repeat(32))),
+        ("admitted", serde_json::json!(true)),
+        ("authenticated", serde_json::json!(false)),
+        ("authenticated_symbol_count", serde_json::json!(0)),
+        ("verified_symbol_count", serde_json::json!(1)),
+    ] {
+        let mut altered = response.clone();
+        altered[field] = bad;
+        let err = verify(&altered, false, false).expect_err(field);
+        assert!(err.starts_with("E_NPKG_WITNESS_MISMATCH"));
+    }
+    response["status"] = "statement_checked_unadmitted".into();
+    response["live_replayed"] = true.into();
+    response["independent_kernel_verified"] = true.into();
+    response["replayed_symbol_count"] = 1.into();
+    let report = verify(&response, false, true).expect("replay is diagnostic");
+    assert!(report.replay.live_replayed && report.replay.independent_kernel_verified);
+    assert!(!report.certified_claim.admitted && !report.certified_claim.verified);
+    assert_eq!(report.certified_claim.verified_symbol_count, 0);
+    assert!(verify(&response, true, false).is_err());
+    response["replayed_symbol_count"] = 0.into();
+    assert!(verify(&response, false, true).is_err());
     let _ = fs::remove_dir_all(&tmp);
 }

@@ -261,8 +261,8 @@ fn build_admit_wire(
 ) -> crate::rpc::protocol::AdmitWirePayload {
     crate::rpc::protocol::AdmitWirePayload {
         schema: crate::DAEMON_SCHEMA.to_string(),
-        is_verified: true,
-        is_admitted: true,
+        is_authenticated: true,
+        is_execution_authorized: true,
         is_live_replayed: admission.is_live_replayed(),
         is_independent_kernel_verified: admission.is_independent_kernel_verified(),
         is_cache_hit,

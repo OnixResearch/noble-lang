@@ -137,10 +137,11 @@ fn make_canonical_ledger_json() -> (String, String) {
     let permitted_axioms = compiled_in_permitted_axiom_entries();
     let declared_axioms = vec!["propext".to_string(), "Quot.sound".to_string()];
     let vermilion_core = VermilionCoreBoundarySummary {
-        status: "fully_verified_lean4_zero_z3".to_string(),
+        status: "fully_verified_lean4_kernel_checked".to_string(),
         all_target_modules_fully_verified: true,
-        z3_used_for_lean_verified_obligations: false,
-        zero_z3_modules: vec![
+        z3_used_for_lean_verified_obligations: None,
+        solver_provenance_status: "measured_no_smt_discharge".to_string(),
+        zero_smt_discharge_modules: vec![
             "elf64_loader".to_string(),
             "extent_math".to_string(),
             "interval_math".to_string(),
@@ -153,7 +154,7 @@ fn make_canonical_ledger_json() -> (String, String) {
     let residual_tcb = ResidualTcbDisclosure {
         unverified_text_bytes: 0,
         isa_required: vec!["x86_64".to_string(), "AVX2".to_string()],
-        vermilion_core_zero_z3_modules: vermilion_core.zero_z3_modules.clone(),
+        vermilion_core_zero_smt_discharge_modules: vermilion_core.zero_smt_discharge_modules.clone(),
         residual_assumptions: vec![
             "AMD Zen 5 silicon ISA semantics".to_string(),
             "OoO step-count bound (no cycle-WCET claimed)".to_string(),
@@ -467,6 +468,76 @@ fn boundary_ledger_determinism_tamper_rejection_and_strict_json_checks() {
     );
 }
 
+fn valid_vermilion_report() -> serde_json::Value {
+    serde_json::json!({
+        "schema": VERMILION_CORE_PROBE_SCHEMA,
+        "status": "fully_verified_lean4_kernel_checked",
+        "all_target_modules_fully_verified": true,
+        "audit_passed": true,
+        "whole_crate_lowering": {"frontend_exit_code":0,"lowering_exit_code":0,"lowered_functions":57,"refused_functions":0},
+        "vermilion_toolchain": {"toolchain_ready":true},
+        "z3_used_for_lean_verified_obligations": serde_json::Value::Null,
+        "lean_verified_obligation_solver_provenance": {
+            "status": "measured_no_smt_discharge",
+            "smt_rung_winner_obligations": 0
+        },
+        "module_roster": { "complete": true, "expected": ["elf64_loader", "extent_math", "interval_math"], "reported": ["elf64_loader", "extent_math", "interval_math"] },
+        "target_summary": {
+            "target_modules": 3,
+            "modules_coverage_ok": 3,
+            "total_obligations": 680,
+            "failed_obligations": 0,
+            "passed_obligations": 680,
+            "audited_verified_functions_count": 57,
+            "audited_verified_obligations_count": 680
+        },
+        "modules": [
+            {
+                "module": "extent_math",
+                "coverage_ok": true,
+                "rung_hints_state": "readable",
+                "smt_rung_winner_obligations": 0,
+                "total_obligations": 135,
+                "lowering_exit_code": 0, "gen_exit_code": 0, "check_exit_code": 0, "audit_exit_code": 0,
+                "check_complete": true, "refused_functions": 0, "refusals": [],
+                "audited_verified_functions_count": 10, "lowered_functions": 10, "functions_with_obligations": 10,
+                "rung_winner_counts": {"omega":135}, "passed_obligations": 135,
+                "failed_obligations": 0,
+                "audited_verified_obligations_count": 135,
+                "audit_passed": true
+            },
+            {
+                "module": "interval_math",
+                "coverage_ok": true,
+                "rung_hints_state": "readable",
+                "smt_rung_winner_obligations": 0,
+                "total_obligations": 307,
+                "lowering_exit_code": 0, "gen_exit_code": 0, "check_exit_code": 0, "audit_exit_code": 0,
+                "check_complete": true, "refused_functions": 0, "refusals": [],
+                "audited_verified_functions_count": 20, "lowered_functions": 20, "functions_with_obligations": 20,
+                "rung_winner_counts": {"omega":307}, "passed_obligations": 307,
+                "failed_obligations": 0,
+                "audited_verified_obligations_count": 307,
+                "audit_passed": true
+            },
+            {
+                "module": "elf64_loader",
+                "coverage_ok": true,
+                "rung_hints_state": "readable",
+                "smt_rung_winner_obligations": 0,
+                "total_obligations": 238,
+                "lowering_exit_code": 0, "gen_exit_code": 0, "check_exit_code": 0, "audit_exit_code": 0,
+                "check_complete": true, "refused_functions": 0, "refusals": [],
+                "audited_verified_functions_count": 27, "lowered_functions": 27, "functions_with_obligations": 27,
+                "rung_winner_counts": {"omega":238}, "passed_obligations": 238,
+                "failed_obligations": 0,
+                "audited_verified_obligations_count": 238,
+                "audit_passed": true
+            }
+        ]
+    })
+}
+
 #[test]
 fn boundary_audit_cli_and_offline_receipt_revalidation_fail_closed_and_stay_honest() {
     let artifact = *blake3::hash(b"cli-ba-artifact").as_bytes();
@@ -502,46 +573,11 @@ fn boundary_audit_cli_and_offline_receipt_revalidation_fail_closed_and_stay_hone
     assert_eq!(err_tamper.code, "E_RELEASE_RECEIPT_TAMPERED");
 
     // 3. Vermilion probe JSON ingestion + contradictory probe rejection
-    let vermilion_probe = serde_json::json!({
-        "schema": VERMILION_CORE_PROBE_SCHEMA,
-        "status": "fully_verified_lean4_zero_z3",
-        "all_target_modules_fully_verified": true,
-        "audit_passed": true,
-        "z3_used_for_lean_verified_obligations": false,
-        "target_summary": {
-            "total_obligations": 680,
-            "passed_obligations": 680,
-            "audited_verified_functions_count": 57,
-            "audited_verified_obligations_count": 680
-        },
-        "modules": [
-            {
-                "module": "extent_math",
-                "total_obligations": 135,
-                "failed_obligations": 0,
-                "audited_verified_obligations_count": 135,
-                "audit_passed": true
-            },
-            {
-                "module": "interval_math",
-                "total_obligations": 307,
-                "failed_obligations": 0,
-                "audited_verified_obligations_count": 307,
-                "audit_passed": true
-            },
-            {
-                "module": "elf64_loader",
-                "total_obligations": 238,
-                "failed_obligations": 0,
-                "audited_verified_obligations_count": 238,
-                "audit_passed": true
-            }
-        ]
-    });
+    let vermilion_probe = valid_vermilion_report();
     let vc = VermilionCoreBoundarySummary::from_vermilion_probe_json(&vermilion_probe.to_string())
         .expect("valid vermilion probe JSON must parse");
     assert_eq!(
-        vc.zero_z3_modules,
+        vc.zero_smt_discharge_modules,
         vec!["elf64_loader", "extent_math", "interval_math"]
     );
     assert_eq!(
@@ -550,6 +586,84 @@ fn boundary_audit_cli_and_offline_receipt_revalidation_fail_closed_and_stay_hone
             .code,
         E_BOUNDARY_LEDGER_VERMILION_REPORT_INVALID
     );
+
+    // 3b. v3 provenance controls: an unmeasured false, missing rung evidence,
+    // a top-level winner count disagreeing with per-module evidence, and the
+    // superseded v2 schema are all rejected. A measured smt discharge parses
+    // as Some(true) and is excluded from zero-smt-discharge modules.
+    let mut false_z3 = vermilion_probe.clone();
+    false_z3["z3_used_for_lean_verified_obligations"] = serde_json::json!(false);
+    assert_eq!(
+        VermilionCoreBoundarySummary::from_vermilion_probe_json(&false_z3.to_string())
+            .expect_err("unmeasured z3_used=false MUST fail closed")
+            .code,
+        E_BOUNDARY_LEDGER_VERMILION_REPORT_INVALID
+    );
+    let mut missing_hints = vermilion_probe.clone();
+    missing_hints["modules"][0]["rung_hints_state"] = serde_json::json!("absent");
+    assert_eq!(
+        VermilionCoreBoundarySummary::from_vermilion_probe_json(&missing_hints.to_string())
+            .expect_err("measured_no_smt_discharge without per-module rung evidence MUST fail closed")
+            .code,
+        E_BOUNDARY_LEDGER_VERMILION_REPORT_INVALID
+    );
+    let mut winner_mismatch = vermilion_probe.clone();
+    winner_mismatch["lean_verified_obligation_solver_provenance"]["smt_rung_winner_obligations"] =
+        serde_json::json!(1);
+    assert_eq!(
+        VermilionCoreBoundarySummary::from_vermilion_probe_json(&winner_mismatch.to_string())
+            .expect_err("provenance winner count MUST agree with per-module evidence")
+            .code,
+        E_BOUNDARY_LEDGER_VERMILION_REPORT_INVALID
+    );
+    let mut roster_mismatch = vermilion_probe.clone();
+    roster_mismatch["module_roster"]["reported"] = serde_json::json!(["elf64_loader"]);
+    assert_eq!(
+        VermilionCoreBoundarySummary::from_vermilion_probe_json(&roster_mismatch.to_string())
+            .expect_err("roster membership disagreement MUST fail closed")
+            .code,
+        E_BOUNDARY_LEDGER_VERMILION_REPORT_INVALID
+    );
+    let mut v2_schema = vermilion_probe.clone();
+    v2_schema["schema"] = serde_json::json!("noble-vermilion-core-probe/v2");
+    assert_eq!(
+        VermilionCoreBoundarySummary::from_vermilion_probe_json(&v2_schema.to_string())
+            .expect_err("v2 probe schema MUST be rejected")
+            .code,
+        E_BOUNDARY_LEDGER_VERMILION_REPORT_INVALID
+    );
+    for (field, value) in [
+        ("check_exit_code", serde_json::json!(1)),
+        ("lowered_functions", serde_json::json!(11)),
+        ("functions_with_obligations", serde_json::json!(9)),
+        ("rung_winner_counts", serde_json::json!({"omega": 134})),
+        ("module", serde_json::json!("interval_math")),
+        ("audit_passed", serde_json::json!(false)),
+    ] {
+        let mut forged = vermilion_probe.clone();
+        forged["modules"][0][field] = value;
+        assert!(VermilionCoreBoundarySummary::from_vermilion_probe_json(&forged.to_string()).is_err(), "{field}");
+    }
+    let mut smt_probe = vermilion_probe.clone();
+    smt_probe["modules"][0]["rung_winner_counts"] = serde_json::json!({"omega":134,"smt":1});
+    smt_probe["z3_used_for_lean_verified_obligations"] = serde_json::json!(true);
+    smt_probe["lean_verified_obligation_solver_provenance"] = serde_json::json!({
+        "status": "measured_smt_discharge",
+        "smt_rung_winner_obligations": 1
+    });
+    smt_probe["modules"][0]["smt_rung_winner_obligations"] = serde_json::json!(1);
+    let smt_vc = VermilionCoreBoundarySummary::from_vermilion_probe_json(&smt_probe.to_string())
+        .expect("measured smt discharge must parse");
+    assert_eq!(smt_vc.z3_used_for_lean_verified_obligations, Some(true));
+    smt_probe["z3_used_for_lean_verified_obligations"] = serde_json::Value::Null;
+    smt_probe["lean_verified_obligation_solver_provenance"]["status"] = "unknown".into();
+    assert_eq!(
+        VermilionCoreBoundarySummary::from_vermilion_probe_json(&smt_probe.to_string())
+            .expect_err("a measured winner cannot be downgraded to unknown").code,
+        E_BOUNDARY_LEDGER_VERMILION_REPORT_INVALID
+    );
+    assert_eq!(smt_vc.zero_smt_discharge_modules.len(), 2);
+
 
     // 4. CLI `noble-pcc boundary-audit` strict flag allowlist + end-to-end execution
     let to_args = |xs: &[&str]| xs.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
@@ -633,89 +747,37 @@ fn pinned_axiom_entries_match_exact_three_permitted_axioms() {
 
 #[test]
 fn vermilion_summary_rejects_vacuous_or_partial_all_target_modules_fully_verified() {
-    // 1. Probe JSON with all_target_modules_fully_verified=true and total_obligations=0 -> rejected
-    let zero_obls_probe = serde_json::json!({
-        "schema": VERMILION_CORE_PROBE_SCHEMA,
-        "status": "fully_verified_lean4_zero_z3",
-        "all_target_modules_fully_verified": true,
-        "z3_used_for_lean_verified_obligations": false,
-        "target_summary": {
-            "total_obligations": 0,
-            "passed_obligations": 0,
-            "failed_obligations": 0,
-            "audited_verified_functions_count": 0,
-            "audited_verified_obligations_count": 0
-        },
-        "modules": []
-    });
-    assert_eq!(
-        VermilionCoreBoundarySummary::from_vermilion_probe_json(&zero_obls_probe.to_string())
-            .expect_err("zero-obligation fully_verified claim MUST fail closed")
-            .code,
-        E_BOUNDARY_LEDGER_INVALID_INPUT
-    );
+    // Mutate an accepted report so a missing field cannot mask the intended refusal.
+    let valid = valid_vermilion_report();
+    let parse = |probe: &serde_json::Value| {
+        VermilionCoreBoundarySummary::from_vermilion_probe_json(&probe.to_string())
+    };
+    assert!(parse(&valid).expect("positive control").all_target_modules_fully_verified);
+    let mut empty = valid.clone();
+    empty["lean_verified_obligation_solver_provenance"]["status"] = "unknown".into();
+    empty["modules"] = serde_json::json!([]);
+    empty["module_roster"] = serde_json::json!({"complete":true,"expected":[],"reported":[]});
+    for n in empty["target_summary"].as_object_mut().unwrap().values_mut() {
+        *n = 0.into();
+    }
+    let err = parse(&empty).expect_err("vacuous fully verified claim");
+    assert_eq!(err.code, E_BOUNDARY_LEDGER_INVALID_INPUT);
+    assert!(err.message.contains(">0 obligations"));
 
-    // 2. Probe JSON with all_target_modules_fully_verified=true and audited < total -> rejected
-    let partial_audited_probe = serde_json::json!({
-        "schema": VERMILION_CORE_PROBE_SCHEMA,
-        "status": "fully_verified_lean4_zero_z3",
-        "all_target_modules_fully_verified": true,
-        "z3_used_for_lean_verified_obligations": false,
-        "target_summary": {
-            "total_obligations": 680,
-            "passed_obligations": 680,
-            "failed_obligations": 0,
-            "audited_verified_functions_count": 56,
-            "audited_verified_obligations_count": 679
-        },
-        "modules": [
-            {
-                "module": "extent_math",
-                "total_obligations": 135,
-                "failed_obligations": 0,
-                "audited_verified_obligations_count": 135,
-                "audit_passed": true
-            }
-        ]
-    });
-    assert_eq!(
-        VermilionCoreBoundarySummary::from_vermilion_probe_json(&partial_audited_probe.to_string())
-            .expect_err("partial audited fully_verified claim MUST fail closed")
-            .code,
-        E_BOUNDARY_LEDGER_INVALID_INPUT
-    );
+    let mut partial = valid.clone();
+    partial["modules"][0]["audited_verified_obligations_count"] = 134.into();
+    partial["target_summary"]["audited_verified_obligations_count"] = 679.into();
+    let err = parse(&partial).expect_err("one unaudited obligation");
+    assert_eq!(err.code, E_BOUNDARY_LEDGER_VERMILION_REPORT_INVALID);
+    assert!(err.message.contains("phase evidence"));
 
-    // 3. Probe JSON with all_target_modules_fully_verified=true and failed_obligations > 0 -> rejected
-    let failed_obls_probe = serde_json::json!({
-        "schema": VERMILION_CORE_PROBE_SCHEMA,
-        "status": "fully_verified_lean4_zero_z3",
-        "all_target_modules_fully_verified": true,
-        "z3_used_for_lean_verified_obligations": false,
-        "target_summary": {
-            "total_obligations": 680,
-            "passed_obligations": 679,
-            "failed_obligations": 1,
-            "audited_verified_functions_count": 56,
-            "audited_verified_obligations_count": 679
-        },
-        "modules": [
-            {
-                "module": "extent_math",
-                "total_obligations": 135,
-                "failed_obligations": 1,
-                "audited_verified_obligations_count": 134,
-                "audit_passed": false
-            }
-        ]
-    });
-    assert_eq!(
-        VermilionCoreBoundarySummary::from_vermilion_probe_json(&failed_obls_probe.to_string())
-            .expect_err("nonzero failed_obligations fully_verified claim MUST fail closed")
-            .code,
-        E_BOUNDARY_LEDGER_VERMILION_REPORT_INVALID
-    );
+    let mut failed = valid;
+    failed["target_summary"]["failed_obligations"] = 1.into();
+    let err = parse(&failed).expect_err("nonzero failed obligation count");
+    assert_eq!(err.code, E_BOUNDARY_LEDGER_VERMILION_REPORT_INVALID);
+    assert!(err.message.contains("failed_obligations"));
 
-    // 4. Serialized ledger JSON with recomputed digest but vacuous fully_verified=true -> rejected
+    // Ledger ingestion must enforce non-vacuity independently of the probe.
     let (ledger_json, _) = make_canonical_ledger_json();
     let mut val: serde_json::Value = serde_json::from_str(&ledger_json).expect("parse ledger");
     val["vermilion_core"]["total_obligations"] = serde_json::json!(0);

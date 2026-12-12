@@ -437,7 +437,7 @@ fn sha3_keccak_fast_pinned_toolchain_and_boundary_ledger_verify() {
             "sysv64".to_string(),
             "vzeroupper_upper128_clear".to_string(),
         ],
-        vermilion_core_zero_z3_modules: Vec::new(),
+        vermilion_core_zero_smt_discharge_modules: Vec::new(),
         residual_assumptions: vec![
             "x86_64+avx2+bmi1 CPU silicon ISA implementation (AMD Zen 5)".to_string(),
             "Linux OS / ELF dynamic loader mapping libnoble_crypto.so RX pages".to_string(),

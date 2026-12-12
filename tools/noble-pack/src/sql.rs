@@ -6,7 +6,9 @@ use std::process::{Command, Stdio};
 
 use serde::Serialize;
 
-use crate::format::{hex_encode, NpkgError, VerifiedNpkg, NPKG_PAGE_SIZE};
+use crate::format::{
+    hex_encode, NpkgError, VerifiedNpkg, CONTAINER_INTEGRITY_ONLY_EVIDENCE, NPKG_PAGE_SIZE,
+};
 
 fn sql_quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
@@ -45,7 +47,8 @@ pub fn generate_sqlite_projection(pkg: &VerifiedNpkg) -> Result<String, NpkgErro
         "CREATE TABLE IF NOT EXISTS packages (\n\
          \x20 package_name TEXT NOT NULL,\n\
          \x20 elf_kind TEXT NOT NULL,\n\
-         \x20 verification_tier TEXT NOT NULL,\n\
+         \x20 declared_verification_tier TEXT NOT NULL,\n\
+         \x20 distribution_evidence TEXT NOT NULL,\n\
          \x20 isa_required TEXT NOT NULL,\n\
          \x20 spec_id TEXT NOT NULL,\n\
          \x20 contract_id TEXT NOT NULL,\n\
@@ -79,23 +82,29 @@ pub fn generate_sqlite_projection(pkg: &VerifiedNpkg) -> Result<String, NpkgErro
          \x20 size_bytes INTEGER NOT NULL,\n\
          \x20 stack_bound INTEGER NOT NULL,\n\
          \x20 isa TEXT NOT NULL,\n\
-         \x20 artifact_blake3 TEXT,\n\
-         \x20 nssa_source TEXT,\n\
-         \x20 lean_proof TEXT,\n\
-         \x20 lean_def TEXT\n\
+         \x20 text_blake3 TEXT NOT NULL,\n\
+         \x20 declared_artifact_blake3 TEXT,\n\
+         \x20 declared_nssa_source TEXT,\n\
+         \x20 declared_lean_proof TEXT,\n\
+         \x20 declared_lean_def TEXT\n\
          );\n\n",
     );
 
-    let max_stack = m
-        .max_stack_bound_bytes
-        .unwrap_or_else(|| pkg.symbols().iter().map(|s| s.stack_bound).max().unwrap_or(0));
+    let max_stack = m.max_stack_bound_bytes.unwrap_or_else(|| {
+        pkg.symbols()
+            .iter()
+            .map(|s| s.stack_bound)
+            .max()
+            .unwrap_or(0)
+    });
 
     writeln!(
         sql,
-        "INSERT INTO packages VALUES ({}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {});",
+        "INSERT INTO packages VALUES ({}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {});",
         sql_quote(&m.package_name),
         sql_quote(pkg.elf_kind().as_str()),
         sql_quote(&m.verification_tier),
+        sql_quote(CONTAINER_INTEGRITY_ONLY_EVIDENCE),
         sql_quote(&m.isa_required),
         sql_quote(&hex_encode(&h.spec_id)),
         sql_quote(&hex_encode(&h.contract_id)),
@@ -116,11 +125,26 @@ pub fn generate_sqlite_projection(pkg: &VerifiedNpkg) -> Result<String, NpkgErro
     let section_rows: [(&str, u64, u64, [u8; 32]); 7] = [
         ("header", 0, 512, h.header_blake3),
         ("symtab", h.symtab_off, symtab_len, h.symtab_blake3),
-        ("metadata", h.metadata_off, h.metadata_len, h.metadata_blake3),
-        ("exec_text", h.exec_text_off, h.exec_text_len, h.exec_text_blake3),
+        (
+            "metadata",
+            h.metadata_off,
+            h.metadata_len,
+            h.metadata_blake3,
+        ),
+        (
+            "exec_text",
+            h.exec_text_off,
+            h.exec_text_len,
+            h.exec_text_blake3,
+        ),
         ("payload", h.payload_off, h.payload_len, h.payload_blake3),
         ("witness", h.witness_off, h.witness_len, h.witness_blake3),
-        ("approval", h.approval_off, h.approval_len, h.approval_blake3),
+        (
+            "approval",
+            h.approval_off,
+            h.approval_len,
+            h.approval_blake3,
+        ),
     ];
 
     for (name, off, sz, hash) in section_rows {
@@ -149,12 +173,13 @@ pub fn generate_sqlite_projection(pkg: &VerifiedNpkg) -> Result<String, NpkgErro
         let def = meta_sym.and_then(|ms| ms.lean_def.as_deref());
         writeln!(
             sql,
-            "INSERT INTO symbols VALUES ({}, {}, {}, {}, {}, {}, {}, {}, {});",
+            "INSERT INTO symbols VALUES ({}, {}, {}, {}, {}, {}, {}, {}, {}, {});",
             sql_quote(&sym.name),
             sym.offset,
             sym.size,
             sym.stack_bound,
             sql_quote(&sym.isa),
+            sql_quote(&sym.text_blake3),
             sql_opt_quote(art),
             sql_opt_quote(nssa),
             sql_opt_quote(proof),
@@ -247,7 +272,10 @@ pub fn maybe_query_with_sqlite3(
         .map_err(|e| format!("failed waiting for sqlite3: {e}"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("sqlite3 failed (status={}): {stderr}", output.status));
+        return Err(format!(
+            "sqlite3 failed (status={}): {stderr}",
+            output.status
+        ));
     }
 
     Ok(SqliteRunResult {

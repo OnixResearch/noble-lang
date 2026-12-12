@@ -5,8 +5,8 @@
 #   <out-dir>/noble-<version>-x86_64-linux-consumer.tar.gz + BLAKE3SUMS
 #
 # Contents:
-#   - lib/libnoble_crypto.npkg       (14 symbols, 12,967 B .text, 0 B unverified RX)
-#   - lib/libnoble_parse.npkg        (3 symbols: UTF-8 AVX2 506 B + HTTP/1.1 + DNS, 0 B unverified RX)
+#   - lib/libnoble_crypto.npkg       (14 symbols, 12,967 B .text, 0 B uncovered RX)
+#   - lib/libnoble_parse.npkg        (3 symbols: UTF-8 AVX2 506 B + HTTP/1.1 + DNS, 0 B uncovered RX)
 #   - lib/libnoble_crypto_fat.npkg   (4-ISA multi-ISA fat .npkg: x86_64-avx512vl, x86_64-avx2, aarch64-neon, wasm32)
 #   - bin/noble-witness-check        (standalone zero-compiler-dep PCC verifier)
 #   - bin/noble-pack                 (standalone multi-ISA .npkg inspector & SQLite exporter)

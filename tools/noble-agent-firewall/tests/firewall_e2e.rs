@@ -1121,11 +1121,11 @@ fn test_16_noble_execd_library_admit_rpc_integration() {
             let resp = if i == 0 {
                 serde_json::json!({
                     "kind": "admitted",
-                    "schema": "noble-execd-rpc/v1",
-                    "verified": true,
-                    "admitted": true,
-                    "live_replayed": true,
-                    "independent_kernel_verified": true,
+                    "schema": "noble-execd-rpc/v2",
+                    "authenticated": true,
+                    "execution_authorized": true,
+                    "live_replayed": false,
+                    "independent_kernel_verified": false,
                     "cache_hit": true,
                     "fsverity_enabled": false,
                     "npkg_blake3": expected_b3,
@@ -1153,7 +1153,7 @@ fn test_16_noble_execd_library_admit_rpc_integration() {
             } else {
                 serde_json::json!({
                     "kind": "denied",
-                    "schema": "noble-execd-rpc/v1",
+                    "schema": "noble-execd-rpc/v2",
                     "error_code": "E_NPKG_HEADER_TAMPERED",
                     "message": "1-bit tamper detected by noble-execd"
                 })

@@ -39,16 +39,18 @@ pub const RELEASE_RECEIPT_DIGEST_DOMAIN: &str = "noble-pcc-release-receipt-diges
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VerificationDepth {
+    /// An exact proposition was checked. Its meaning is not certified by the consumer.
+    StatementChecked,
     /// Consumer-bound proof establishes only `bytes == evalStoreWorldProg(nssa)` (translation validation).
     CompilationVerified,
-    /// Consumer-bound proof ALSO replays and value-binds a behavioral specification theorem/def
-    /// against a frozen behavioral digest.
+    /// Translation plus the consumer-built universal result/memory equality to a frozen spec.
     SpecVerified,
 }
 
 impl VerificationDepth {
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::StatementChecked => "statement_checked",
             Self::CompilationVerified => "compilation_verified",
             Self::SpecVerified => "spec_verified",
         }
@@ -56,12 +58,13 @@ impl VerificationDepth {
 
     pub fn parse_strict(raw: &str) -> Result<Self, ReleaseDenial> {
         match raw {
+            "statement_checked" => Ok(Self::StatementChecked),
             "compilation_verified" => Ok(Self::CompilationVerified),
             "spec_verified" => Ok(Self::SpecVerified),
             other => Err(ReleaseDenial::new(
                 "E_RELEASE_RECEIPT_VERIFICATION_DEPTH",
                 format!(
-                    "invalid verification_depth `{other}` (expected `compilation_verified` or `spec_verified`)"
+                    "invalid verification_depth `{other}` (expected `statement_checked`, `compilation_verified` or `spec_verified`)"
                 ),
             )),
         }
@@ -603,14 +606,8 @@ impl UntrustedReceipt {
             ref receipt_blake3,
         } = *self;
 
-        let parsed_depth_opt = match verification_depth {
-            Some(raw) => Some(VerificationDepth::parse_strict(raw)?),
-            None => None,
-        };
-        let parsed_authority_opt = match statement_authority {
-            Some(raw) => Some(OptionBStatementAuthority::parse_strict(raw)?),
-            None => None,
-        };
+        let parsed_depth_opt = verification_depth.as_deref().map(VerificationDepth::parse_strict).transpose()?;
+        let parsed_authority_opt = statement_authority.as_deref().map(OptionBStatementAuthority::parse_strict).transpose()?;
 
         let ReleasePolicy {
             ref expected_trust_model,
@@ -754,7 +751,7 @@ impl UntrustedReceipt {
         Ok(FormatValidatedUnreplayed {
             subject_kind: subject_kind.clone(),
             trust_model: trust_model.clone(),
-            verification_depth: parsed_depth_opt.unwrap_or(VerificationDepth::CompilationVerified),
+            verification_depth: parsed_depth_opt.unwrap_or(VerificationDepth::StatementChecked),
             statement_authority: parsed_authority_opt,
             artifact_blake3: parsed_artifact,
             claim_id: parsed_claim,
@@ -939,7 +936,7 @@ impl ReleaseReceipt {
         let depth = verification_depth
             .as_deref()
             .and_then(|s| VerificationDepth::parse_strict(s).ok())
-            .unwrap_or(VerificationDepth::CompilationVerified);
+            .unwrap_or(VerificationDepth::StatementChecked);
         let auth = statement_authority
             .as_deref()
             .and_then(|s| OptionBStatementAuthority::parse_strict(s).ok());

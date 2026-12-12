@@ -25,11 +25,12 @@ import {
 import {
   findClangBin,
   findWitnessCheckBin,
-  loadWitnessSelfDisclosure,
-  signBoundaryPackageEnvelope,
-  signSymbolReceiptBundle,
   TestLmsSigner,
 } from "../noble-crypto-so/iroh-bundle-hotswap.mjs";
+import {
+  AUTHENTICATED_BYTES_TIER,
+  buildBoundaryPackageEnvelopeV2,
+} from "../noble-crypto-so/evidence-transport.mjs";
 import {
   blake3Domain,
   checkSubsumption,
@@ -63,11 +64,10 @@ export {
   findClangBin,
   findNoblePackBin,
   findWitnessCheckBin,
-  loadWitnessSelfDisclosure,
   packLibNobleCryptoNpkg,
   preconditionImplies,
-  signBoundaryPackageEnvelope,
-  signSymbolReceiptBundle,
+  AUTHENTICATED_BYTES_TIER,
+  buildBoundaryPackageEnvelopeV2,
   TestLmsSigner,
   verifyDossier,
 };

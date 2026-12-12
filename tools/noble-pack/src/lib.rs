@@ -88,6 +88,8 @@ mod nostd_tests {
             package_name: "nostd_kernel.so".to_string(),
             git_commit: Some("cafebabe".to_string()),
             verification_tier: "T1_NATIVE_BYTES".to_string(),
+            evidence_scope: Some("authenticated_bytes".to_string()),
+            semantic_admission: Some(false),
             isa_required: "x86_64+avx2".to_string(),
             spec_id: "aa".repeat(32),
             contract_id: "bb".repeat(32),
@@ -101,10 +103,13 @@ mod nostd_tests {
                 size_bytes: 16,
                 stack_bound_bytes: 32,
                 isa_required: "x86_64+avx2".to_string(),
-                artifact_blake3: Some("11".repeat(32)),
+                artifact_blake3: Some(hex_encode(blake3::hash(&[0xC3u8; 16]).as_bytes())),
                 nssa_source: None,
                 lean_proof: None,
                 lean_def: None,
+                verification_tier: None,
+                evidence_scope: None,
+                semantic_admission: Some(false),
             }],
             isa_slices: Vec::new(),
         }
@@ -116,8 +121,8 @@ mod nostd_tests {
 
     impl ExternalReceiptVerifierPort for HashBindingReceiptVerifier {
         fn verify_receipt_bytes(&self, receipt_json: &[u8], payload: &[u8]) -> Result<(), String> {
-            let receipt_str = core::str::from_utf8(receipt_json)
-                .map_err(|_| "E_RECEIPT_UTF8".to_string())?;
+            let receipt_str =
+                core::str::from_utf8(receipt_json).map_err(|_| "E_RECEIPT_UTF8".to_string())?;
             let actual_hex = hex_encode(blake3::hash(payload).as_bytes());
             if actual_hex != self.expected_payload_hex {
                 return Err("E_RECEIPT_PAYLOAD_MISMATCH".to_string());
@@ -131,7 +136,7 @@ mod nostd_tests {
 
     #[test]
     fn nostd_v1_pack_verify_ports_and_one_bit_tamper_rejection() {
-        let code = [0xC3u8; 32]; // ret sled
+        let code = [0xC3u8; 16]; // ret sled
         let elf = build_synthetic_elf64(ELF_MACHINE_X86_64, &code);
         let payload_hex = hex_encode(blake3::hash(&elf).as_bytes());
         let witness = format!(r#"{{"artifact_blake3":"{payload_hex}"}}"#).into_bytes();
@@ -149,7 +154,9 @@ mod nostd_tests {
 
         let elf_bytes = source.read_artifact("kernel.so").expect("read elf");
         let witness_bytes = source.read_artifact("witness.json").expect("read witness");
-        let approval_bytes = source.read_artifact("approval.json").expect("read approval");
+        let approval_bytes = source
+            .read_artifact("approval.json")
+            .expect("read approval");
 
         let (pkg_bytes, verified) = pack_npkg(PackInputs {
             elf_bytes: &elf_bytes,
@@ -214,10 +221,13 @@ mod nostd_tests {
 
     #[test]
     fn nostd_fat_v2_pack_isa_dispatch_and_tamper_rejection() {
-        let x86_avx512 = build_synthetic_elf64(ELF_MACHINE_X86_64, &[0x90u8; 32]);
-        let x86_avx2 = build_synthetic_elf64(ELF_MACHINE_X86_64, &[0xC3u8; 32]);
-        let x86_base = build_synthetic_elf64(ELF_MACHINE_X86_64, &[0xCCu8; 32]);
-        let arm_neon = build_synthetic_elf64(ELF_MACHINE_AARCH64, &[0xD6, 0x5F, 0x03, 0xC0].repeat(8).as_slice());
+        let x86_avx512 = build_synthetic_elf64(ELF_MACHINE_X86_64, &[0x90u8; 16]);
+        let x86_avx2 = build_synthetic_elf64(ELF_MACHINE_X86_64, &[0xC3u8; 16]);
+        let x86_base = build_synthetic_elf64(ELF_MACHINE_X86_64, &[0xCCu8; 16]);
+        let arm_neon = build_synthetic_elf64(
+            ELF_MACHINE_AARCH64,
+            &[0xD6, 0x5F, 0x03, 0xC0].repeat(4).as_slice(),
+        );
         let wasm_mod = build_synthetic_wasm(&[0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]);
 
         let spec_id = "12".repeat(32);
@@ -233,11 +243,16 @@ mod nostd_tests {
             nssa_source: None,
             lean_proof: None,
             lean_def: None,
+            verification_tier: None,
+            evidence_scope: None,
+            semantic_admission: None,
         };
 
         let (fat_bytes, verified) = pack_fat_npkg(FatPackInputs {
             package_name: "fat_multi_isa_nostd".to_string(),
             git_commit: Some("01234567".to_string()),
+            evidence_scope: None,
+            semantic_admission: None,
             spec_id: spec_id.clone(),
             contract_id: contract_id.clone(),
             slices: vec![
@@ -358,7 +373,7 @@ mod nostd_tests {
 
     #[test]
     fn nostd_strict_duplicate_json_key_rejected_even_with_valid_hashes() {
-        let elf = build_synthetic_elf64(ELF_MACHINE_X86_64, &[0xC3u8; 32]);
+        let elf = build_synthetic_elf64(ELF_MACHINE_X86_64, &[0xC3u8; 16]);
         let (mut pkg_bytes, verified) = pack_npkg(PackInputs {
             elf_bytes: &elf,
             metadata: sample_v1_metadata(),
@@ -369,8 +384,8 @@ mod nostd_tests {
 
         let meta_off = usize::try_from(verified.header().metadata_off).expect("meta_off");
         let meta_len = usize::try_from(verified.header().metadata_len).expect("meta_len");
-        let orig_meta = core::str::from_utf8(&pkg_bytes[meta_off..meta_off + meta_len])
-            .expect("utf8 metadata");
+        let orig_meta =
+            core::str::from_utf8(&pkg_bytes[meta_off..meta_off + meta_len]).expect("utf8 metadata");
 
         // Craft a valid-syntax JSON with a duplicate `package_name` key of the exact
         // same or shorter length (we simply splice a duplicate key in front of `}`).

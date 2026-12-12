@@ -201,6 +201,16 @@ required_files = [
     "verification/gpu-lower/proofs/NobleFipsAcvpCodecSem.lean",
     "verification/gpu-lower/proofs/NobleParseFastByteProof.lean",
     "verification/gpu-lower/proofs/NobleReflectiveParseByteProof.lean",
+    "verification/gpu-lower/proofs/NobleFullParserRefinement.lean",
+    "verification/gpu-lower/proofs/NobleProtocolSuccess.lean",
+    "verification/gpu-lower/proofs/NobleFullParserExecution.lean",
+    "verification/gpu-lower/proofs/NobleProtocolExecution.lean",
+    "verification/gpu-lower/proofs/NobleProtocolVectors.lean",
+    "verification/gpu-lower/proofs/NobleCtCfgEdge.lean",
+    "verification/gpu-lower/proofs/NobleCtNonCall.lean",
+    "verification/gpu-lower/proofs/NobleCtCallReturn.lean",
+    "verification/gpu-lower/proofs/NobleCtComposition.lean",
+    "verification/gpu-lower/proofs/NobleWholeProtocolCryptoByteProof.lean",
     "verification/gpu-lower/proofs/Aarch64Blake3ByteProof.lean",
 ]
 hits = []

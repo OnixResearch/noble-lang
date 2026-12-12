@@ -57,11 +57,11 @@ if echo "$CONTENT" | grep -q "MODE:UNREPLAYED"; then
   exit 0
 fi
 if echo "$CONTENT" | grep -q "MODE:TAMPERED_HASH"; then
-  printf '{"status":"verified","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"artifact_blake3":"0000000000000000000000000000000000000000000000000000000000000000"}\n'
+  printf '{"status":"verified","verification_depth":"spec_verified","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"artifact_blake3":"0000000000000000000000000000000000000000000000000000000000000000"}\n'
   exit 0
 fi
 if echo "$CONTENT" | grep -q "MODE:VERIFIED"; then
-  printf '{"status":"verified","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"artifact_blake3":"%s","verification_mode":"triple_kernel_live_replayed","export_blake3":"1111111111111111111111111111111111111111111111111111111111111111"}\n' "$ART_HASH"
+  printf '{"status":"verified","verification_depth":"spec_verified","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"artifact_blake3":"%s","verification_mode":"triple_kernel_live_replayed","export_blake3":"1111111111111111111111111111111111111111111111111111111111111111"}\n' "$ART_HASH"
   exit 0
 fi
 echo '{"status":"rejected","admitted":false,"verified":false,"live_replayed":false,"independent_kernel_verified":false,"artifact_blake3":""}'
@@ -231,7 +231,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 if grep -q "GOOD_NPKG" "$NPKG"; then
-  printf '{{"schema":"noble-witness-check-npkg/v1","status":"verified_live_replayed","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"unverified_text_bytes":0,"wx_clean":true,"npkg_blake3":"{good_b3}","header_blake3":"{hdr}","spec_id":"{spec}","contract_id":"{contract}","abi_id":"{abi}","artifact_blake3":"{art}","so_blake3":"{so}","exec_text_blake3":"{txt}","exec_text_off":4096,"exec_text_len":13864,"exported_symbol_count":9,"verified_symbol_count":9,"symbols":[{{"name":"k","stack_bound_bytes":64}}],"symbol_receipts":{{"exported_symbol_count":9,"verified_symbol_count":9,"all_exported_symbols_bound":true,"live_replayed":true}}}}\n'
+  printf '{{"schema":"noble-witness-check-npkg/v1","status":"verified_live_replayed","verification_depth":"spec_verified","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"unverified_text_bytes":0,"wx_clean":true,"npkg_blake3":"{good_b3}","header_blake3":"{hdr}","spec_id":"{spec}","contract_id":"{contract}","abi_id":"{abi}","artifact_blake3":"{art}","so_blake3":"{so}","exec_text_blake3":"{txt}","exec_text_off":4096,"exec_text_len":13864,"exported_symbol_count":9,"verified_symbol_count":9,"symbols":[{{"name":"k","stack_bound_bytes":64}}],"symbol_receipts":{{"exported_symbol_count":9,"verified_symbol_count":9,"all_exported_symbols_bound":true,"live_replayed":true}}}}\n'
   exit 0
 fi
 printf '{{"schema":"noble-witness-check-npkg/v1","status":"verified_static_unreplayed","admitted":true,"verified":true,"live_replayed":false,"independent_kernel_verified":false,"unverified_text_bytes":0,"wx_clean":true,"npkg_blake3":"{bad_b3}","header_blake3":"{hdr}","spec_id":"{spec}","contract_id":"{contract}","abi_id":"{abi}","artifact_blake3":"{art}","so_blake3":"{so}","exec_text_blake3":"{txt}","exec_text_off":4096,"exec_text_len":13864,"exported_symbol_count":9,"verified_symbol_count":9,"symbols":[],"symbol_receipts":null}}\n'

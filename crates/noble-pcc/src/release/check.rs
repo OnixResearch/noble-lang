@@ -22,7 +22,7 @@ use super::custody::{
 };
 use super::option_b_sandbox::{
     elaborate_and_export_in_sandbox, replay_option_b_export_triple_kernel,
-    verify_option_b_export_with_authority, OptionBExprAst, OptionBPinnedBaseClosure,
+    verify_statement, Statement, OptionBExprAst, OptionBPinnedBaseClosure,
     OptionBReplayVerdict, OptionBSandboxPolicy, OptionBStatementAuthority, OptionBTargetBinding,
     VerifiedOptionBExport,
 };
@@ -802,11 +802,9 @@ impl ReleaseChecker {
         )?;
         self.certify_option_b_export_with_verified_manifest(
             exported.raw_ndjson(),
-            binding,
-            expected_theorem_ast,
+            Statement::External(binding, expected_theorem_ast),
             pinned_base,
             &manifest,
-            OptionBStatementAuthority::LegacyCallerSupplied,
         )
     }
 
@@ -848,11 +846,9 @@ impl ReleaseChecker {
         )?;
         self.certify_option_b_export_with_verified_manifest(
             exported.raw_ndjson(),
-            built.binding(),
-            built.expected_theorem_ast(),
+            Statement::Consumer(&built),
             pinned_base,
             &manifest,
-            built.authority(),
         )
     }
 
@@ -881,11 +877,9 @@ impl ReleaseChecker {
 
         self.certify_option_b_export_with_verified_manifest(
             raw_ndjson,
-            binding,
-            expected_theorem_ast,
+            Statement::External(binding, expected_theorem_ast),
             pinned_base,
             &manifest,
-            OptionBStatementAuthority::LegacyCallerSupplied,
         )
     }
 
@@ -916,11 +910,9 @@ impl ReleaseChecker {
 
         self.certify_option_b_export_with_verified_manifest(
             raw_ndjson,
-            built.binding(),
-            built.expected_theorem_ast(),
+            Statement::Consumer(&built),
             pinned_base,
             &manifest,
-            built.authority(),
         )
     }
 
@@ -967,19 +959,16 @@ impl ReleaseChecker {
     fn certify_option_b_export_with_verified_manifest(
         &self,
         raw_ndjson: &[u8],
-        binding: &OptionBTargetBinding,
-        expected_theorem_ast: &OptionBExprAst,
+        statement: Statement<'_>,
         pinned_base: &OptionBPinnedBaseClosure,
         manifest: &VerifiedSpecProfileManifest,
-        authority: OptionBStatementAuthority,
     ) -> Result<ReleaseReceipt, ReleaseDenial> {
-        let verified_export = verify_option_b_export_with_authority(
-            raw_ndjson,
-            binding,
-            expected_theorem_ast,
-            pinned_base,
-            authority,
-        )?;
+        if let Statement::Consumer(built) = &statement {
+            if built.max_stack_bytes != manifest.max_stack_bytes() {
+                return Err(ReleaseDenial::new("E_RELEASE_OPTB_MANIFEST_MISMATCH", "stack bound does not match signed profile"));
+            }
+        }
+        let verified_export = verify_statement(raw_ndjson, statement, pinned_base)?;
         if manifest.target_theorem_ast_blake3() != &verified_export.target_theorem_ast_blake3()
             || manifest.semantics_closure_blake3() != &verified_export.base_closure_blake3()
         {
@@ -1116,7 +1105,8 @@ fn mint_option_b_release_evidence(
         exported_bytes: verified_export.export_byte_len() as usize,
         axioms: verified_export.axioms().to_vec(),
         verified_theorems: vec![verified_export.binding().theorem_name.clone()],
-        certified_max_stack_bytes: Some(manifest.max_stack_bytes()),
+        certified_max_stack_bytes: (verified_export.statement_authority() == OptionBStatementAuthority::ConsumerGenerated)
+            .then(|| manifest.max_stack_bytes()),
         trust_model: RELEASE_TRUST_MODEL,
         verification_depth: verified_export.verification_depth(),
         statement_authority: Some(verified_export.statement_authority()),
@@ -1351,7 +1341,7 @@ mod tests {
                     entry_pre_def_name: "demoEntryPre",
                     max_stack_bytes: 128,
                     prog_binding_mode: OptionBProgBindingMode::DirectExactDef,
-                    nonvacuous_theorem_name: None,
+                    nonvacuous_theorem_name: "demo_entry_nonvacuous",
                     behavioral_spec: None,
                 },
                 pinned_base: &pinned_base,

@@ -10,7 +10,7 @@
 # Build (zero private SSH keys required — uses public Nix inputs only):
 #   docker build -f tools/noble-release/Dockerfile.verifier -t noble-verifier:v0.1-alpha .
 #
-# Run default live triple-kernel replay check:
+# Run default authenticated-byte verification (no invented receipts, no proof verdict):
 #   docker run --rm noble-verifier:v0.1-alpha
 #
 # Build & verify the clean-room consumer tarball (crypto + parse + 4-ISA fat .npkg):
@@ -50,11 +50,12 @@ RUN nix build --no-link .#lean && \
       ./scripts/noble skill list \
     '
 
-# Default verifier command: live --require-replayed triple-kernel replay of 14-symbol libnoble_crypto.npkg
+# Default verifier command: authenticated-byte verification of the 14-symbol libnoble_crypto.npkg.
+# Static verdict is authenticated_unreplayed (admitted/verified=false); no witness is authored.
 CMD ["nix", "develop", "--command", "bash", "-euo", "pipefail", "-c", "\
   echo '=== [1/3] Bundled AI Agent Skills ===' && \
   ./scripts/noble skill list && \
-  echo '=== [2/3] Live --require-replayed Triple-Kernel .npkg Replay ===' && \
-  bun tools/noble-crypto-so/verify-and-smoke.mjs --live-replay && \
+  echo '=== [2/3] Authenticated-Byte .npkg Verification + Negative Controls ===' && \
+  bun tools/noble-crypto-so/verify-and-smoke.mjs && \
   echo '=== [3/3] MCP Server Entrypoint Ready: ./scripts/noble mcp ===' \
 "]

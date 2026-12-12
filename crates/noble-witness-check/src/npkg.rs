@@ -9,14 +9,7 @@
 //! proof admission directly into `verify_package_so_base` + `verify_package_so_with_live_replay`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::io::Read as _;
-use std::path::{Path, PathBuf};
-
-use noble_pcc::cli::{cli_arg_val_checked, cli_has_flag, parse_opt_u64_checked};
 use noble_pcc::loader_image::{DynamicCarrier, LoaderImage};
-use noble_pcc::pcc_elf::{resolve_default_lean_bin, resolve_portable_tool_path, ToolchainSearchEnv};
-use noble_pcc::pcc_store_world::DEFAULT_STORE_WORLD_INDEPENDENT_KERNEL_TIMEOUT_MS;
 use noble_pcc::pqc_lms::{encode_hex, LmsPublicKey};
 use noble_pcc::release::{ReleasePolicy, RELEASE_PERMITTED_AXIOMS};
 use noble_pcc_elf_core::elf64_loader::{
@@ -25,6 +18,8 @@ use noble_pcc_elf_core::elf64_loader::{
 };
 use serde::Serialize;
 
+mod cli;
+pub use cli::{run_verify_npkg_cli, run_verify_npkg_cli_with_env};
 mod pinned;
 use pinned::{verify_pinned_artifacts, verify_pinned_spec_coverage};
 pub use pinned::{
@@ -34,14 +29,14 @@ pub use pinned::{
 
 use crate::live_replay_so::{
     replay_symbol_option_b_export, verify_pinned_replay_kernels, PackageSoLiveReplayConfig,
-    SymbolReplayTarget, VerifiedReplayKernelPins,
+    SymbolReplayTarget, VerifiedReplayKernelPins, STATEMENT_CHECKED_UNADMITTED_STATUS,
 };
 use crate::multisym_so::{
     compute_symbol_receipt_bundle_blake3, verify_package_so_with_live_replay,
     SymbolReceiptDigestInput, UntrustedSymbolReceiptBundle, UntrustedSymbolReceiptEntry,
     VerifiedSymbolReceiptsSummary, SYMBOL_RECEIPT_BUNDLE_SCHEMA,
 };
-use crate::package_so::{verify_package_so_base, BOUNDARY_PACKAGE_SCHEMA};
+use crate::package_so::{verify_package_so_base, AUTHENTICATED_UNREPLAYED_STATUS};
 use crate::{decode_strict_hex_32, parse_lms_pubkey_hex, parse_strict_json, werr, WitnessCheckError};
 
 pub const NPKG_MAGIC: [u8; 8] = *b"NPKG\x01\x00\x00\x00";
@@ -66,8 +61,12 @@ pub const KNOWN_FLAGS_MASK: u32 =
     FLAG_HAS_EXEC_TEXT | FLAG_HAS_WITNESS | FLAG_HAS_APPROVAL | FLAG_ELF_EXEC | FLAG_ELF_DYN;
 
 pub const NPKG_WITNESS_SCHEMA: &str = "noble-witness-check-npkg/v1";
-pub const NPKG_STATIC_UNREPLAYED_STATUS: &str = "verified_static_unreplayed";
-pub const NPKG_LIVE_REPLAYED_STATUS: &str = "verified_live_replayed";
+/// Static verification authenticated exact bytes, consumer pins and complete executable-span
+/// coverage. No proof obligation was discharged, so `admitted`/`verified` stay false.
+pub const NPKG_STATIC_UNREPLAYED_STATUS: &str = AUTHENTICATED_UNREPLAYED_STATUS;
+/// Live replay checked the submitted statement through the pinned kernels. Diagnostics only:
+/// generic export replay never carries consumer proof authority.
+pub const NPKG_LIVE_REPLAYED_STATUS: &str = STATEMENT_CHECKED_UNADMITTED_STATUS;
 pub const NPKG_AUTH_MODE_LMS_PUBKEY: &str = "lms_pubkey";
 pub const NPKG_AUTH_MODE_PINNED_SPEC_ZERO_KEY: &str = "pinned_spec_id_zero_key";
 pub const NPKG_AUTH_MODE_LMS_AND_PINNED_SPEC: &str = "lms_pubkey+pinned_spec_id";
@@ -164,6 +163,7 @@ pub struct VerifiedNpkgWitness {
     schema: &'static str,
     status: &'static str,
     auth_mode: &'static str,
+    authenticated: bool,
     admitted: bool,
     verified: bool,
     live_replayed: bool,
@@ -181,10 +181,12 @@ pub struct VerifiedNpkgWitness {
     exec_text_off: u64,
     exec_text_len: u64,
     exported_symbol_count: usize,
+    authenticated_symbol_count: usize,
+    replayed_symbol_count: usize,
     verified_symbol_count: usize,
     symbols: Vec<VerifiedNpkgSymbol>,
     symbol_receipts: Option<VerifiedSymbolReceiptsSummary>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// `null` when no validated witness supplied independently authenticated `spec_id` bindings.
     pinned_spec_ids: Option<BTreeMap<String, String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     replayed_kernel_pins: Option<VerifiedReplayKernelPins>,
@@ -194,8 +196,13 @@ impl VerifiedNpkgWitness {
     pub const fn schema(&self) -> &'static str { self.schema }
     pub const fn status(&self) -> &'static str { self.status }
     pub const fn auth_mode(&self) -> &'static str { self.auth_mode }
+    /// Exact bytes and executables span were authenticated (LMS signature or consumer pins).
+    pub const fn authenticated(&self) -> bool { self.authenticated }
+    /// A consumer-owned proof obligation was discharged. Container inspection never sets this.
     pub const fn admitted(&self) -> bool { self.admitted }
+    /// A certified proof claim was verified. Container inspection never sets this.
     pub const fn verified(&self) -> bool { self.verified }
+    /// The submitted exports were replayed through the pinned kernels (statement check).
     pub const fn live_replayed(&self) -> bool { self.live_replayed }
     pub const fn independent_kernel_verified(&self) -> bool { self.independent_kernel_verified }
     pub const fn unverified_text_bytes(&self) -> u64 { self.unverified_text_bytes }
@@ -211,6 +218,9 @@ impl VerifiedNpkgWitness {
     pub const fn exec_text_off(&self) -> u64 { self.exec_text_off }
     pub const fn exec_text_len(&self) -> u64 { self.exec_text_len }
     pub const fn exported_symbol_count(&self) -> usize { self.exported_symbol_count }
+    pub const fn authenticated_symbol_count(&self) -> usize { self.authenticated_symbol_count }
+    pub const fn replayed_symbol_count(&self) -> usize { self.replayed_symbol_count }
+    /// Symbol-level proof admissions. Always `0`: this checker has no consumer obligation.
     pub const fn verified_symbol_count(&self) -> usize { self.verified_symbol_count }
     pub fn symbols(&self) -> &[VerifiedNpkgSymbol] { &self.symbols }
     pub fn symbol_receipts(&self) -> Option<&VerifiedSymbolReceiptsSummary> {
@@ -1385,9 +1395,8 @@ fn verify_keyless_symbol_receipts(
         let spec_b3 = decode_strict_hex_32(&s.spec_id, "symbol.spec_id")?;
         symbol_specs_pre.insert(s.symbol_name.clone(), spec_b3);
     }
+    pinned.check_bundle(&recomputed_b3)?;
     let verified_pinned_map = verify_pinned_spec_coverage(
-        &container.abi_id,
-        &container.contract_id,
         exported_symbols,
         &symbol_specs_pre,
         pinned,
@@ -1576,33 +1585,42 @@ pub fn verify_npkg_bytes_with_policy(
             )?;
             // Keyless mode has no signer: the consumer's exact code pins are what authenticate.
             verify_pinned_artifacts(&verified_symbols, pinned)?;
-            let witness_json = symbol_receipts_json.ok_or_else(|| {
-                werr(
-                    "E_NPKG_PINNED_SPEC_MISSING",
-                    "keyless --pinned-spec-manifest verification requires embedded `witness` section or --symbol-receipts",
-                )
-            })?;
-            let (verified_pinned_map, kernel_pins) = verify_keyless_symbol_receipts(
-                witness_json,
-                &container,
-                actual_so_b3,
-                &exported_symbols,
-                pinned,
-                replay_policy,
-            )?;
-            let (status, live_replayed, independent_kernel_verified) = match replay_policy {
-                NpkgReplayPolicy::StaticUnreplayed => (NPKG_STATIC_UNREPLAYED_STATUS, false, false),
-                NpkgReplayPolicy::RequireLiveReplay(_) => (NPKG_LIVE_REPLAYED_STATUS, true, true),
+            pinned.check_policy(&container.abi_id, &container.contract_id, symbol_receipts_json.is_some())?;
+            let (verified_pinned_map, kernel_pins) = match symbol_receipts_json {
+                Some(witness_json) => {
+                    let (pinned_map, kernels) = verify_keyless_symbol_receipts(
+                        witness_json,
+                        &container,
+                        actual_so_b3,
+                        &exported_symbols,
+                        pinned,
+                        replay_policy,
+                    )?;
+                    (Some(pinned_map), kernels)
+                }
+                None => {
+                    if matches!(replay_policy, NpkgReplayPolicy::RequireLiveReplay(_)) {
+                        return Err(werr(
+                            "E_WITNESS_LIVE_REPLAY_REQUIRED",
+                            "keyless live replay requires an embedded witness section or --symbol-receipts",
+                        ));
+                    }
+                    (None, None)
+                }
             };
+            let live_replayed = kernel_pins.is_some();
+            let status = if live_replayed { NPKG_LIVE_REPLAYED_STATUS } else { NPKG_STATIC_UNREPLAYED_STATUS };
             let exported_symbol_count = verified_symbols.len();
             Ok(VerifiedNpkgWitness {
                 schema: NPKG_WITNESS_SCHEMA,
                 status,
                 auth_mode: NPKG_AUTH_MODE_PINNED_SPEC_ZERO_KEY,
-                admitted: true,
-                verified: true,
+                authenticated: true,
+                // Consumer pins authenticate code; they do not discharge a proof obligation.
+                admitted: false,
+                verified: false,
                 live_replayed,
-                independent_kernel_verified,
+                independent_kernel_verified: live_replayed,
                 unverified_text_bytes: 0,
                 wx_clean: true,
                 npkg_blake3,
@@ -1616,10 +1634,12 @@ pub fn verify_npkg_bytes_with_policy(
                 exec_text_off: container.exec_text_off,
                 exec_text_len: container.exec_text_len,
                 exported_symbol_count,
-                verified_symbol_count: exported_symbol_count,
+                authenticated_symbol_count: exported_symbol_count,
+                replayed_symbol_count: if live_replayed { exported_symbol_count } else { 0 },
+                verified_symbol_count: 0,
                 symbols: verified_symbols,
                 symbol_receipts: None,
-                pinned_spec_ids: Some(verified_pinned_map),
+                pinned_spec_ids: verified_pinned_map,
                 replayed_kernel_pins: kernel_pins,
             })
         }
@@ -1645,7 +1665,7 @@ pub fn verify_npkg_bytes_with_policy(
             })?;
 
             // Audit ELF64 payload + LMS approval + exported .dynsym table before any live replay subprocesses.
-            let (manifest_schema, inputs, audited, _leaf_q, _pubkey_b3) =
+            let (_manifest_schema, inputs, audited, _leaf_q, _pubkey_b3) =
                 verify_package_so_base(container.payload, manifest_json, pubkey, None)?;
 
             if container.spec_id != inputs.spec_id
@@ -1672,6 +1692,7 @@ pub fn verify_npkg_bytes_with_policy(
             )?;
             if let Some(pinned) = opt_pinned {
                 verify_pinned_artifacts(&verified_symbols, pinned)?;
+                pinned.check_policy(&container.abi_id, &container.contract_id, symbol_receipts_json.is_some())?;
             }
 
             let live_cfg = match replay_policy {
@@ -1687,6 +1708,18 @@ pub fn verify_npkg_bytes_with_policy(
                 live_cfg,
             )?;
 
+            if !pkg_witness.authenticated() {
+                return Err(werr(
+                    "E_NPKG_ADMISSION_INVARIANT",
+                    "package verifier did not authenticate the payload",
+                ));
+            }
+            if pkg_witness.admitted() || pkg_witness.verified() {
+                return Err(werr(
+                    "E_WITNESS_VERDICT_ESCALATION",
+                    "package verifier cannot discharge a consumer-owned proof obligation",
+                ));
+            }
             if pkg_witness.unverified_text_bytes() != 0 {
                 return Err(werr(
                     "E_WITNESS_UNVERIFIED_EXEC_BYTES",
@@ -1694,22 +1727,21 @@ pub fn verify_npkg_bytes_with_policy(
                 ));
             }
 
-            let (status, live_replayed, independent_kernel_verified) = match replay_policy {
-                NpkgReplayPolicy::StaticUnreplayed => (NPKG_STATIC_UNREPLAYED_STATUS, false, false),
-                NpkgReplayPolicy::RequireLiveReplay(_) => {
-                    if !pkg_witness.live_replayed() || !pkg_witness.independent_kernel_verified() {
-                        return Err(werr(
-                            "E_WITNESS_LIVE_REPLAY_REQUIRED",
-                            "live triple-kernel replay did not complete for all exported symbols",
-                        ));
-                    }
-                    (NPKG_LIVE_REPLAYED_STATUS, true, true)
-                }
-            };
+            let live_replayed = pkg_witness.live_replayed();
+            if matches!(replay_policy, NpkgReplayPolicy::RequireLiveReplay(_))
+                && (!live_replayed || !pkg_witness.independent_kernel_verified())
+            {
+                return Err(werr(
+                    "E_WITNESS_LIVE_REPLAY_REQUIRED",
+                    "live triple-kernel replay did not complete for all exported symbols",
+                ));
+            }
+            let status = if live_replayed { NPKG_LIVE_REPLAYED_STATUS } else { NPKG_STATIC_UNREPLAYED_STATUS };
 
             let exported_symbol_count = verified_symbols.len();
             let symbol_receipts = pkg_witness.symbol_receipts().cloned();
             let verified_pinned_map = match opt_pinned {
+                Some(_) if symbol_receipts_json.is_none() => None,
                 Some(pinned) => {
                     let sr = symbol_receipts.as_ref().ok_or_else(|| {
                         werr(
@@ -1737,12 +1769,11 @@ pub fn verify_npkg_bytes_with_policy(
                         }
                         sym_specs.insert(e.symbol_name, decode_strict_hex_32(&e.spec_id, "symbol.spec_id")?);
                     }
-                    if sr.verified_symbol_count() != audited.exported_symbols.len() {
+                    if sr.receipt_bound_symbol_count() != audited.exported_symbols.len() {
                         return Err(werr("E_NPKG_PINNED_SPEC_MISSING", "not all exported symbols have verified receipts"));
                     }
+                    pinned.check_bundle(sr.bundle_blake3())?;
                     Some(verify_pinned_spec_coverage(
-                        &container.abi_id,
-                        &container.contract_id,
                         &audited.exported_symbols,
                         &sym_specs,
                         pinned,
@@ -1751,11 +1782,9 @@ pub fn verify_npkg_bytes_with_policy(
                 None => None,
             };
 
-            let verified_symbol_count = match symbol_receipts.as_ref() {
-                Some(sr) => sr.verified_symbol_count(),
-                None if manifest_schema == BOUNDARY_PACKAGE_SCHEMA => 1,
-                None => 0,
-            };
+            let replayed_symbol_count = pkg_witness.replayed_symbol_count();
+            let replayed_kernel_pins =
+                symbol_receipts.as_ref().and_then(|s| s.pinned_kernel_sha256s().cloned());
             let auth_mode = if opt_pinned.is_some() {
                 NPKG_AUTH_MODE_LMS_AND_PINNED_SPEC
             } else {
@@ -1766,10 +1795,12 @@ pub fn verify_npkg_bytes_with_policy(
                 schema: NPKG_WITNESS_SCHEMA,
                 status,
                 auth_mode,
-                admitted: true,
-                verified: true,
+                authenticated: true,
+                // An LMS signature authenticates assertions; it does not discharge a proof.
+                admitted: false,
+                verified: false,
                 live_replayed,
-                independent_kernel_verified,
+                independent_kernel_verified: live_replayed,
                 unverified_text_bytes: 0,
                 wx_clean: true,
                 npkg_blake3,
@@ -1783,240 +1814,14 @@ pub fn verify_npkg_bytes_with_policy(
                 exec_text_off: container.exec_text_off,
                 exec_text_len: container.exec_text_len,
                 exported_symbol_count,
-                verified_symbol_count,
+                authenticated_symbol_count: exported_symbol_count,
+                replayed_symbol_count,
+                verified_symbol_count: 0,
                 symbols: verified_symbols,
                 symbol_receipts,
                 pinned_spec_ids: verified_pinned_map,
-                replayed_kernel_pins: None,
+                replayed_kernel_pins,
             })
         }
     }
-}
-
-fn read_bounded_bytes(
-    path: &str,
-    max_bytes: u64,
-    label: &str,
-    too_large_code: &'static str,
-) -> Result<Vec<u8>, WitnessCheckError> {
-    let file = fs::File::open(path)
-        .map_err(|e| werr("E_IO", format!("failed opening {label} `{path}`: {e}")))?;
-    let cap = max_bytes.saturating_add(1);
-    let mut buf = Vec::new();
-    file.take(cap)
-        .read_to_end(&mut buf)
-        .map_err(|e| werr("E_IO", format!("failed reading {label} `{path}`: {e}")))?;
-    let actual_u64 = u64::try_from(buf.len()).map_err(|_| {
-        werr(
-            too_large_code,
-            format!("{label} `{path}` byte length exceeds u64"),
-        )
-    })?;
-    if actual_u64 > max_bytes {
-        return Err(werr(
-            too_large_code,
-            format!("{label} `{path}` exceeds {max_bytes}-byte cap"),
-        ));
-    }
-    Ok(buf)
-}
-
-fn read_bounded_utf8(
-    path: &str,
-    max_bytes: u64,
-    label: &str,
-    too_large_code: &'static str,
-) -> Result<String, WitnessCheckError> {
-    let raw = read_bounded_bytes(path, max_bytes, label, too_large_code)?;
-    String::from_utf8(raw)
-        .map_err(|e| werr("E_IO", format!("{label} `{path}` is not valid UTF-8: {e}")))
-}
-
-/// CLI argument parser + dispatcher for `noble-witness-check verify-npkg`.
-pub fn run_verify_npkg_cli(rest: &[String]) -> Result<VerifiedNpkgWitness, WitnessCheckError> {
-    let empty_env = ToolchainSearchEnv {
-        toolchain_dir: None,
-        path_dirs: Vec::new(),
-    };
-    run_verify_npkg_cli_with_env(rest, &empty_env)
-}
-
-/// FCIS CLI dispatcher accepting shell-captured `NOBLE_TOOLCHAIN_DIR` and `PATH` entries.
-pub fn run_verify_npkg_cli_with_env(
-    rest: &[String],
-    tc_env: &ToolchainSearchEnv,
-) -> Result<VerifiedNpkgWitness, WitnessCheckError> {
-    let value_flags = [
-        "--npkg",
-        "--pubkey-json",
-        "--pubkey-hex",
-        "--pinned-spec-manifest",
-        "--manifest",
-        "--symbol-receipts",
-        "--symbol-exports-dir",
-        "--lean-bin",
-        "--nanoda-bin",
-        "--con-ron-bin",
-        "--leanchecker-paranoid-bin",
-        "--timeout-ms",
-    ];
-    let bool_flags = ["--require-replayed"];
-    let mut seen_bool = BTreeSet::new();
-    let mut idx = 0usize;
-    while idx < rest.len() {
-        let tok = rest[idx].as_str();
-        if tok == "--pinned-spec-id" {
-            return Err(werr(
-                "E_USAGE",
-                "verify-npkg: --pinned-spec-id was removed because a spec_id alone does not authenticate code; \
-                 pass --pinned-spec-manifest with a noble-pinned-spec-manifest/v2 file (spec_id + artifact_blake3 + exec_offset)",
-            ));
-        }
-        if value_flags.contains(&tok) {
-            if idx.saturating_add(1) >= rest.len() {
-                return Err(werr("E_USAGE", format!("verify-npkg: flag `{tok}` requires a value")));
-            }
-            idx = idx.saturating_add(2);
-        } else if bool_flags.contains(&tok) {
-            if !seen_bool.insert(tok) {
-                return Err(werr("E_USAGE", format!("verify-npkg: duplicate flag `{tok}`")));
-            }
-            idx = idx.saturating_add(1);
-        } else {
-            return Err(werr("E_USAGE", format!("verify-npkg: unknown argument `{tok}`")));
-        }
-    }
-
-    let opt = |flag: &str| cli_arg_val_checked(rest, flag).map_err(|e| werr("E_USAGE", e.message));
-    let req = |flag: &str| {
-        opt(flag)?.ok_or_else(|| werr("E_USAGE", format!("verify-npkg requires {flag} <VALUE>")))
-    };
-
-    let npkg_path = req("--npkg")?;
-    let pubkey_json_path = opt("--pubkey-json")?;
-    let pubkey_hex_arg = opt("--pubkey-hex")?;
-    let pubkey_opt = match (pubkey_json_path, pubkey_hex_arg) {
-        (Some(_), Some(_)) => {
-            return Err(werr(
-                "E_USAGE",
-                "verify-npkg accepts exactly one of --pubkey-json or --pubkey-hex, not both",
-            ));
-        }
-        (Some(p), None) => {
-            let raw = read_bounded_utf8(&p, MAX_PUBKEY_JSON_BYTES, "pubkey-json", "E_WITNESS_INVALID_PUBKEY_JSON")?;
-            Some(parse_lms_pubkey_json(&raw)?)
-        }
-        (None, Some(hex)) => Some(parse_lms_pubkey_hex(&hex)?),
-        (None, None) => None,
-    };
-
-    let pinned_policy_opt = match opt("--pinned-spec-manifest")? {
-        Some(ref p) => {
-            let raw = read_bounded_utf8(
-                p,
-                MAX_PINNED_SPEC_MANIFEST_BYTES,
-                "pinned-spec-manifest",
-                "E_NPKG_PINNED_SPEC_INVALID",
-            )?;
-            Some(parse_pinned_spec_manifest_json(&raw)?)
-        }
-        None => None,
-    };
-
-    let auth = match (pubkey_opt.as_ref(), pinned_policy_opt.as_ref()) {
-        (None, None) => {
-            return Err(werr(
-                "E_USAGE",
-                "verify-npkg requires either --pubkey-json/--pubkey-hex or --pinned-spec-manifest",
-            ));
-        }
-        (Some(pk), None) => NpkgAuthPolicy::LmsPubkey(pk),
-        (None, Some(pinned)) => NpkgAuthPolicy::PinnedSpecZeroKey(pinned),
-        (Some(pk), Some(pinned)) => NpkgAuthPolicy::LmsPubkeyAndPinnedSpec {
-            pubkey: pk,
-            pinned_specs: pinned,
-        },
-    };
-
-    let manifest_path = opt("--manifest")?;
-    let sym_rcpts_path = opt("--symbol-receipts")?;
-    let exports_dir_arg = opt("--symbol-exports-dir")?;
-    let require_replayed = cli_has_flag(rest, "--require-replayed");
-    let lean_bin = opt("--lean-bin")?
-        .map(PathBuf::from)
-        .unwrap_or_else(|| resolve_default_lean_bin(tc_env));
-    let nanoda_explicit = opt("--nanoda-bin")?.map(PathBuf::from);
-    let con_ron_explicit = opt("--con-ron-bin")?.map(PathBuf::from);
-    let paranoid_explicit = opt("--leanchecker-paranoid-bin")?.map(PathBuf::from);
-    let timeout_ms = parse_opt_u64_checked(rest, "--timeout-ms")
-        .map_err(|e| werr("E_USAGE", e.message))?
-        .unwrap_or(DEFAULT_STORE_WORLD_INDEPENDENT_KERNEL_TIMEOUT_MS);
-
-    let npkg_bytes = read_bounded_bytes(&npkg_path, NPKG_MAX_FILE_BYTES, "npkg", "E_NPKG_TOO_LARGE")?;
-    let manifest_override = match manifest_path {
-        Some(ref p) => Some(read_bounded_utf8(p, NPKG_MAX_METADATA_BYTES, "manifest", "E_IO")?),
-        None => None,
-    };
-    let (sym_rcpts_override, rcpts_parent) = match sym_rcpts_path {
-        Some(ref p) => {
-            let text = read_bounded_utf8(p, NPKG_MAX_METADATA_BYTES, "symbol-receipts", "E_IO")?;
-            let parent = Path::new(p)
-                .parent()
-                .filter(|d| !d.as_os_str().is_empty())
-                .map(Path::to_path_buf);
-            (Some(text), parent)
-        }
-        None => (None, None),
-    };
-    let npkg_parent = Path::new(&npkg_path)
-        .parent()
-        .filter(|d| !d.as_os_str().is_empty())
-        .map(Path::to_path_buf);
-
-    let replay_cfg = if require_replayed {
-        let nanoda_bin = Some(resolve_portable_tool_path(
-            "nanoda_bin",
-            nanoda_explicit.as_deref(),
-            Some(&lean_bin),
-            tc_env,
-        ));
-        let con_ron_bin = Some(resolve_portable_tool_path(
-            "con-ron",
-            con_ron_explicit.as_deref(),
-            Some(&lean_bin),
-            tc_env,
-        ));
-        let leanchecker_paranoid_bin = Some(resolve_portable_tool_path(
-            "leanchecker-paranoid",
-            paranoid_explicit.as_deref(),
-            Some(&lean_bin),
-            tc_env,
-        ));
-        Some(PackageSoLiveReplayConfig {
-            symbol_exports_dir: exports_dir_arg
-                .map(PathBuf::from)
-                .or(rcpts_parent)
-                .or(npkg_parent),
-            lean_bin,
-            nanoda_bin,
-            con_ron_bin,
-            leanchecker_paranoid_bin,
-            timeout_ms,
-        })
-    } else {
-        None
-    };
-
-    let replay_policy = match replay_cfg.as_ref() {
-        Some(cfg) => NpkgReplayPolicy::RequireLiveReplay(cfg),
-        None => NpkgReplayPolicy::StaticUnreplayed,
-    };
-
-    verify_npkg_bytes_with_policy(&NpkgVerifyPolicyRequest {
-        npkg_bytes: &npkg_bytes,
-        auth,
-        manifest_override_json: manifest_override.as_deref(),
-        symbol_receipts_override_json: sym_rcpts_override.as_deref(),
-        replay_policy,
-    })
 }

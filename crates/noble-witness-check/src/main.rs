@@ -37,7 +37,8 @@ fn print_usage() {
            verify-receipt         Offline structural check of ReleaseReceipt (never fabricates live replay)\n\
            verify-package-so      Static zero-unsafe ELF64 + LMS verification of noble-package .so\n\
            verify-npkg            Static/live zero-unsafe verification of single-file .npkg container\n\
-           verify-option-b-export Verify Option B NDJSON ExportDag (+ optional --live-replay)\n\
+           verify-option-b-export Check a statement; --nonvacuous-theorem NAME with --live-replay,\n\
+                                  --ssa, --prog-def and --entry-pre-def certifies StoreWorld and emits a receipt\n\
            self-disclosure        Emit exact TCB self-disclosure JSON",
         env!("CARGO_PKG_VERSION")
     );
@@ -128,17 +129,6 @@ fn run_verify_receipt(rest: &[String]) -> Result<(), WitnessCheckError> {
     Ok(())
 }
 
-fn run_verify_package_so(rest: &[String]) -> Result<(), WitnessCheckError> {
-    emit_ok(&run_verify_package_so_cli(rest)?);
-    Ok(())
-}
-
-fn run_verify_npkg(rest: &[String]) -> Result<(), WitnessCheckError> {
-    let tc_env = capture_toolchain_env();
-    emit_ok(&run_verify_npkg_cli_with_env(rest, &tc_env)?);
-    Ok(())
-}
-
 fn run_verify_option_b_export(rest: &[String]) -> Result<(), WitnessCheckError> {
     check_flag_allowlist(
         rest, "verify-option-b-export",
@@ -146,7 +136,7 @@ fn run_verify_option_b_export(rest: &[String]) -> Result<(), WitnessCheckError> 
             "--ndjson", "--manifest", "--lms-pubkey-hex", "--target-theorem", "--artifact-def",
             "--artifact-len", "--candidate-ssa-blake3", "--artifact-blake3",
             "--expected-prop-merkle", "--obligation-sexp", "--ssa", "--prog-def",
-            "--entry-pre-def", "--spec-def", "--spec-ast-blake3", "--lean-bin", "--timeout-ms",
+            "--entry-pre-def", "--spec-def", "--spec-ast-blake3", "--lean-bin", "--timeout-ms", "--nonvacuous-theorem",
         ],
         &["--live-replay", "--artifact-chunked", "--require-spec-verified"],
     )?;
@@ -185,7 +175,7 @@ fn run_verify_option_b_export(rest: &[String]) -> Result<(), WitnessCheckError> 
         .map_err(|e| WitnessCheckError::new("E_USAGE", e.message))?
         .unwrap_or(DEFAULT_STORE_WORLD_INDEPENDENT_KERNEL_TIMEOUT_MS);
     let replay_cfg = cli_has_flag(rest, "--live-replay").then(|| LiveReplayConfig { lean_bin, timeout_ms });
-    let witness = verify_option_b_export_standalone(&OptionBStandaloneRequest {
+    let request = OptionBStandaloneRequest {
         raw_ndjson: &raw_ndjson,
         manifest_json: &raw_manifest,
         pubkey: &pubkey,
@@ -205,8 +195,12 @@ fn run_verify_option_b_export(rest: &[String]) -> Result<(), WitnessCheckError> 
         spec_ast_blake3: spec_ast_b3.as_deref(),
         require_spec_verified,
         live_replay: replay_cfg.as_ref(),
-    })?;
-    emit_ok(&witness);
+    };
+    if let Some(name) = opt_arg(rest, "--nonvacuous-theorem")? {
+        emit_ok(&noble_witness_check::option_b::certify_store_world_export(&request, &name)?);
+    } else {
+        emit_ok(&verify_option_b_export_standalone(&request)?);
+    }
     Ok(())
 }
 
@@ -228,8 +222,8 @@ fn main() {
     match sub {
         "verify-lms-manifest" => handle_result(run_verify_lms_manifest(rest)),
         "verify-receipt" => handle_result(run_verify_receipt(rest)),
-        "verify-package-so" => handle_result(run_verify_package_so(rest)),
-        "verify-npkg" => handle_result(run_verify_npkg(rest)),
+        "verify-package-so" => handle_result(run_verify_package_so_cli(rest).map(|v| emit_ok(&v))),
+        "verify-npkg" => handle_result(run_verify_npkg_cli_with_env(rest, &capture_toolchain_env()).map(|v| emit_ok(&v))),
         "verify-option-b-export" => handle_result(run_verify_option_b_export(rest)),
         "self-disclosure" => {
             if !rest.is_empty() {

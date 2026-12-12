@@ -6,7 +6,7 @@
 //! an `.npkg` is unkeyed and can be recomputed by whoever builds it. A pin that authenticates code
 //! must therefore name the exact executable bytes. v2 pins, per exported symbol:
 //!
-//! - `spec_id`: the behavioral spec the symbol claims (still checked against its receipt),
+//! - `spec_id`: the spec claimed by its receipt, or null only for `witness: "none"`,
 //! - `artifact_blake3`: BLAKE3 of the symbol's exact `PF_X` slice,
 //! - `exec_offset`: the symbol's byte offset inside `exec_text`.
 //!
@@ -28,7 +28,7 @@ pub const NPKG_PINNED_SPEC_MANIFEST_SCHEMA_V1: &str = "noble-pinned-spec-manifes
 /// One consumer-pinned exported symbol: behavioral `spec_id`, exact code bytes, and placement.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PinnedSymbol {
-    spec_id: [u8; 32],
+    spec_id: Option<[u8; 32]>,
     artifact_blake3: [u8; 32],
     exec_offset: u32,
 }
@@ -36,22 +36,50 @@ struct PinnedSymbol {
 /// Consumer-pinned keyless policy. Private fields: built only by [`parse_pinned_spec_manifest_json`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PinnedSpecPolicy {
+    witness: WitnessPin,
     expected_abi_id: Option<[u8; 32]>,
     expected_contract_id: Option<[u8; 32]>,
     symbols: BTreeMap<String, PinnedSymbol>,
 }
 
-fn default_none_option<T>() -> Option<T> {
-    None
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WitnessPin {
+    BytesOnly,
+    Receipts(Option<[u8; 32]>),
+}
+
+impl PinnedSpecPolicy {
+    pub(super) fn check_policy(
+        &self, abi: &[u8; 32], contract: &[u8; 32], has_witness: bool,
+    ) -> Result<(), WitnessCheckError> {
+        if self.expected_abi_id.is_some_and(|v| &v != abi)
+            || self.expected_contract_id.is_some_and(|v| &v != contract)
+        {
+            return Err(werr("E_NPKG_PINNED_SPEC_MISMATCH", "ABI or contract differs from pins"));
+        }
+        if matches!(self.witness, WitnessPin::Receipts(_)) != has_witness {
+            return Err(werr("E_NPKG_PINNED_SPEC_MISSING", "witness presence differs from consumer policy"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_bundle(&self, digest: &str) -> Result<(), WitnessCheckError> {
+        if let WitnessPin::Receipts(Some(expected)) = self.witness {
+            if digest != encode_hex(&expected) {
+                return Err(werr("E_NPKG_PINNED_SPEC_MISMATCH", "receipt bundle differs from consumer pin"));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct UntrustedPinnedSpecManifest {
     schema: String,
-    #[serde(default = "default_none_option")]
+    witness: Option<String>,
+    symbol_receipts_blake3: Option<String>,
     abi_id: Option<String>,
-    #[serde(default = "default_none_option")]
     contract_id: Option<String>,
     symbols: BTreeMap<String, UntrustedPinnedSymbol>,
 }
@@ -59,7 +87,7 @@ struct UntrustedPinnedSpecManifest {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct UntrustedPinnedSymbol {
-    spec_id: String,
+    spec_id: Option<String>,
     artifact_blake3: String,
     exec_offset: u32,
 }
@@ -91,6 +119,8 @@ pub fn parse_pinned_spec_manifest_json(raw_json: &str) -> Result<PinnedSpecPolic
     })?;
     let UntrustedPinnedSpecManifest {
         schema,
+        witness,
+        symbol_receipts_blake3,
         abi_id,
         contract_id,
         symbols,
@@ -115,13 +145,16 @@ pub fn parse_pinned_spec_manifest_json(raw_json: &str) -> Result<PinnedSpecPolic
             format!("pinned spec manifest declares {} symbols (> {NPKG_MAX_SYMBOLS})", symbols.len()),
         ));
     }
-    let expected_abi_id = match abi_id {
-        Some(ref hex) => Some(decode_strict_hex_32(hex.trim(), "pinned_spec_manifest.abi_id")?),
-        None => None,
-    };
-    let expected_contract_id = match contract_id {
-        Some(ref hex) => Some(decode_strict_hex_32(hex.trim(), "pinned_spec_manifest.contract_id")?),
-        None => None,
+    let expected_abi_id = abi_id.map(|v| decode_strict_hex_32(&v, "pinned_spec_manifest.abi_id")).transpose()?;
+    let expected_contract_id = contract_id.map(|v| decode_strict_hex_32(&v, "pinned_spec_manifest.contract_id")).transpose()?;
+    let witness = match (witness.as_deref(), symbol_receipts_blake3.as_deref()) {
+        // Original v2 pins require a receipt for every spec; absence never opts out.
+        (None, None) => WitnessPin::Receipts(None),
+        (Some("none"), None) => WitnessPin::BytesOnly,
+        (Some("symbol_receipts"), Some(hex)) => WitnessPin::Receipts(Some(
+            decode_strict_hex_32(hex, "pinned_spec_manifest.symbol_receipts_blake3")?,
+        )),
+        _ => return Err(werr("E_NPKG_PINNED_SPEC_INVALID", "invalid witness policy or missing receipt pin")),
     };
     let mut pinned_symbols = BTreeMap::new();
     for (sym, entry) in symbols {
@@ -131,15 +164,14 @@ pub fn parse_pinned_spec_manifest_json(raw_json: &str) -> Result<PinnedSpecPolic
                 format!("invalid symbol name `{sym}` in pinned spec manifest"),
             ));
         }
-        let UntrustedPinnedSymbol {
-            spec_id,
-            artifact_blake3,
-            exec_offset,
-        } = entry;
+        let UntrustedPinnedSymbol { spec_id, artifact_blake3, exec_offset } = entry;
+        if spec_id.is_some() != matches!(witness, WitnessPin::Receipts(_)) {
+            return Err(werr("E_NPKG_PINNED_SPEC_INVALID", "spec_id presence disagrees with witness policy"));
+        }
         let pin = PinnedSymbol {
-            spec_id: decode_strict_hex_32(spec_id.trim(), "pinned_spec_manifest.symbols.spec_id")?,
+            spec_id: spec_id.map(|s| decode_strict_hex_32(&s, "pinned_spec_manifest.symbols.spec_id")).transpose()?,
             artifact_blake3: decode_strict_hex_32(
-                artifact_blake3.trim(),
+                &artifact_blake3,
                 "pinned_spec_manifest.symbols.artifact_blake3",
             )?,
             exec_offset,
@@ -147,6 +179,7 @@ pub fn parse_pinned_spec_manifest_json(raw_json: &str) -> Result<PinnedSpecPolic
         pinned_symbols.insert(sym, pin);
     }
     Ok(PinnedSpecPolicy {
+        witness,
         expected_abi_id,
         expected_contract_id,
         symbols: pinned_symbols,
@@ -160,6 +193,7 @@ pub(super) fn verify_pinned_artifacts(
     pinned: &PinnedSpecPolicy,
 ) -> Result<(), WitnessCheckError> {
     let PinnedSpecPolicy {
+        witness: _,
         expected_abi_id: _,
         expected_contract_id: _,
         ref symbols,
@@ -205,44 +239,11 @@ pub(super) fn verify_pinned_artifacts(
 /// Check the pinned `abi_id` / `contract_id` and that every exported symbol's receipt claims the
 /// consumer-pinned `spec_id`. Returns the verified `symbol -> spec_id` map for the witness verdict.
 pub(super) fn verify_pinned_spec_coverage(
-    container_abi_id: &[u8; 32],
-    container_contract_id: &[u8; 32],
     exported_symbols: &BTreeMap<String, ([u8; 32], usize, u64)>,
     symbol_specs: &BTreeMap<String, [u8; 32]>,
     pinned: &PinnedSpecPolicy,
 ) -> Result<BTreeMap<String, String>, WitnessCheckError> {
-    let PinnedSpecPolicy {
-        expected_abi_id,
-        expected_contract_id,
-        ref symbols,
-    } = *pinned;
-    if symbols.is_empty() {
-        return Err(werr("E_NPKG_PINNED_SPEC_MISSING", "pinned spec map must be non-empty"));
-    }
-    if let Some(exp_abi) = expected_abi_id {
-        if *container_abi_id != exp_abi {
-            return Err(werr(
-                "E_NPKG_PINNED_SPEC_MISMATCH",
-                format!(
-                    ".npkg abi_id `{}` != consumer-pinned `{}`",
-                    encode_hex(container_abi_id),
-                    encode_hex(&exp_abi),
-                ),
-            ));
-        }
-    }
-    if let Some(exp_contract) = expected_contract_id {
-        if *container_contract_id != exp_contract {
-            return Err(werr(
-                "E_NPKG_PINNED_SPEC_MISMATCH",
-                format!(
-                    ".npkg contract_id `{}` != consumer-pinned `{}`",
-                    encode_hex(container_contract_id),
-                    encode_hex(&exp_contract),
-                ),
-            ));
-        }
-    }
+    let symbols = &pinned.symbols;
     let max_syms = usize::try_from(NPKG_MAX_SYMBOLS)
         .map_err(|_| werr("E_NPKG_PINNED_SPEC_INVALID", "symbol cap overflow"))?;
     let mut verified_map = BTreeMap::new();
@@ -262,14 +263,10 @@ pub(super) fn verify_pinned_spec_coverage(
                 format!("exported .npkg symbol `{sym}` has no verified witness spec_id"),
             ));
         };
-        if *actual_spec != pin.spec_id {
+        if Some(*actual_spec) != pin.spec_id {
             return Err(werr(
                 "E_NPKG_PINNED_SPEC_MISMATCH",
-                format!(
-                    "symbol `{sym}` spec_id `{}` != consumer-pinned `{}`",
-                    encode_hex(actual_spec),
-                    encode_hex(&pin.spec_id),
-                ),
+                format!("symbol `{sym}` spec_id differs from consumer pin"),
             ));
         }
         verified_map.insert(sym.clone(), encode_hex(actual_spec));

@@ -510,7 +510,7 @@ ABI_HEX="$(extract_field abi_id)"
 MODE="$(cat -- "$SO_PATH" | cut -d: -f2)"
 case "$MODE" in
   OK)
-    printf '{"status":"verified_live_replayed","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"unverified_text_bytes":0,"wx_clean":true,"spec_id":"%s","contract_id":"%s","abi_id":"%s","so_blake3":"%s","verification_mode":"live_option_b_dual_kernel_replayed","symbol_receipts":{"exported_symbol_count":3,"verified_symbol_count":3,"all_exported_symbols_bound":true,"live_replayed":true,"bundle_blake3":"%s"}}\n' "$SPEC_HEX" "$CONTRACT_HEX" "$ABI_HEX" "$SO_HEX" "$SO_HEX"
+    printf '{"status":"verified_live_replayed","verification_depth":"spec_verified","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"unverified_text_bytes":0,"wx_clean":true,"spec_id":"%s","contract_id":"%s","abi_id":"%s","so_blake3":"%s","verification_mode":"live_option_b_dual_kernel_replayed","symbol_receipts":{"exported_symbol_count":3,"verified_symbol_count":3,"all_exported_symbols_bound":true,"live_replayed":true,"bundle_blake3":"%s"}}\n' "$SPEC_HEX" "$CONTRACT_HEX" "$ABI_HEX" "$SO_HEX" "$SO_HEX"
     exit 0
     ;;
   OFFLINE)
@@ -518,19 +518,19 @@ case "$MODE" in
     exit 0
     ;;
   NOT_REPLAYED)
-    printf '{"status":"verified_live_replayed","admitted":true,"verified":true,"live_replayed":false,"independent_kernel_verified":true,"unverified_text_bytes":0,"wx_clean":true,"spec_id":"%s","contract_id":"%s","abi_id":"%s","so_blake3":"%s","symbol_receipts":{"exported_symbol_count":3,"verified_symbol_count":3,"all_exported_symbols_bound":true,"live_replayed":false}}\n' "$SPEC_HEX" "$CONTRACT_HEX" "$ABI_HEX" "$SO_HEX"
+    printf '{"status":"verified_live_replayed","verification_depth":"spec_verified","admitted":true,"verified":true,"live_replayed":false,"independent_kernel_verified":true,"unverified_text_bytes":0,"wx_clean":true,"spec_id":"%s","contract_id":"%s","abi_id":"%s","so_blake3":"%s","symbol_receipts":{"exported_symbol_count":3,"verified_symbol_count":3,"all_exported_symbols_bound":true,"live_replayed":false}}\n' "$SPEC_HEX" "$CONTRACT_HEX" "$ABI_HEX" "$SO_HEX"
     exit 0
     ;;
   UNVERIFIED_TEXT)
-    printf '{"status":"verified_live_replayed","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"unverified_text_bytes":64,"wx_clean":true,"spec_id":"%s","contract_id":"%s","abi_id":"%s","so_blake3":"%s","symbol_receipts":{"exported_symbol_count":3,"verified_symbol_count":3,"all_exported_symbols_bound":true,"live_replayed":true}}\n' "$SPEC_HEX" "$CONTRACT_HEX" "$ABI_HEX" "$SO_HEX"
+    printf '{"status":"verified_live_replayed","verification_depth":"spec_verified","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"unverified_text_bytes":64,"wx_clean":true,"spec_id":"%s","contract_id":"%s","abi_id":"%s","so_blake3":"%s","symbol_receipts":{"exported_symbol_count":3,"verified_symbol_count":3,"all_exported_symbols_bound":true,"live_replayed":true}}\n' "$SPEC_HEX" "$CONTRACT_HEX" "$ABI_HEX" "$SO_HEX"
     exit 0
     ;;
   MISMATCH_HASH)
-    printf '{"status":"verified_live_replayed","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"unverified_text_bytes":0,"wx_clean":true,"spec_id":"%s","contract_id":"%s","abi_id":"%s","so_blake3":"0000000000000000000000000000000000000000000000000000000000000000","symbol_receipts":{"exported_symbol_count":3,"verified_symbol_count":3,"all_exported_symbols_bound":true,"live_replayed":true}}\n' "$SPEC_HEX" "$CONTRACT_HEX" "$ABI_HEX"
+    printf '{"status":"verified_live_replayed","verification_depth":"spec_verified","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"unverified_text_bytes":0,"wx_clean":true,"spec_id":"%s","contract_id":"%s","abi_id":"%s","so_blake3":"0000000000000000000000000000000000000000000000000000000000000000","symbol_receipts":{"exported_symbol_count":3,"verified_symbol_count":3,"all_exported_symbols_bound":true,"live_replayed":true}}\n' "$SPEC_HEX" "$CONTRACT_HEX" "$ABI_HEX"
     exit 0
     ;;
   DUP_KEY)
-    printf '{"status":"rejected","status":"verified_live_replayed","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"unverified_text_bytes":0,"wx_clean":true,"spec_id":"%s","contract_id":"%s","abi_id":"%s","so_blake3":"%s","symbol_receipts":{"exported_symbol_count":3,"verified_symbol_count":3,"all_exported_symbols_bound":true,"live_replayed":true}}\n' "$SPEC_HEX" "$CONTRACT_HEX" "$ABI_HEX" "$SO_HEX"
+    printf '{"status":"rejected","status":"verified_live_replayed","verification_depth":"spec_verified","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"unverified_text_bytes":0,"wx_clean":true,"spec_id":"%s","contract_id":"%s","abi_id":"%s","so_blake3":"%s","symbol_receipts":{"exported_symbol_count":3,"verified_symbol_count":3,"all_exported_symbols_bound":true,"live_replayed":true}}\n' "$SPEC_HEX" "$CONTRACT_HEX" "$ABI_HEX" "$SO_HEX"
     exit 0
     ;;
   *)

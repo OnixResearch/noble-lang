@@ -72,10 +72,13 @@ echo "[1/6] Verifying lib/libnoble_crypto.npkg (14 symbols) via bin/noble-witnes
 CRYPTO_VERDICT="$WORK_DIR/crypto_verdict.json"
 "$WITNESS_BIN" verify-npkg --npkg "$CRYPTO_NPKG" --pubkey-json "$PUBKEY_JSON" > "$CRYPTO_VERDICT"
 
-if ! grep -q '"admitted":[[:space:]]*true' "$CRYPTO_VERDICT" || \
+if ! grep -q '"status":[[:space:]]*"authenticated_unreplayed"' "$CRYPTO_VERDICT" || \
+   ! grep -q '"authenticated":[[:space:]]*true' "$CRYPTO_VERDICT" || \
+   ! grep -q '"admitted":[[:space:]]*false' "$CRYPTO_VERDICT" || \
+   ! grep -q '"verified":[[:space:]]*false' "$CRYPTO_VERDICT" || \
    ! grep -q '"unverified_text_bytes":[[:space:]]*0' "$CRYPTO_VERDICT" || \
    ! grep -q '"exported_symbol_count":[[:space:]]*14' "$CRYPTO_VERDICT" || \
-   ! grep -q '"verified_symbol_count":[[:space:]]*14' "$CRYPTO_VERDICT"; then
+   ! grep -q '"verified_symbol_count":[[:space:]]*0' "$CRYPTO_VERDICT"; then
   echo "[FAIL] Unexpected libnoble_crypto.npkg LMS verdict:" >&2
   cat "$CRYPTO_VERDICT" >&2
   exit 1
@@ -86,17 +89,19 @@ CRYPTO_ABI_ID="$(grep -m1 '"abi_id"' "$CRYPTO_VERDICT" | sed -E 's/.*"abi_id":[[
 CRYPTO_EXEC_OFF="$(grep -m1 '"exec_text_off"' "$CRYPTO_VERDICT" | sed -E 's/[^0-9]*([0-9]+).*/\1/')"
 CRYPTO_EXEC_LEN="$(grep -m1 '"exec_text_len"' "$CRYPTO_VERDICT" | sed -E 's/[^0-9]*([0-9]+).*/\1/')"
 
-echo "[PASS] libnoble_crypto.npkg LMS check: admitted=true, symbols=14/14, .text=${CRYPTO_EXEC_LEN} B, unverified_text_bytes=0"
+echo "[PASS] libnoble_crypto.npkg LMS authentication: status=authenticated_unreplayed, admitted=false, bytes 14/14 authenticated, .text=${CRYPTO_EXEC_LEN} B, unverified_text_bytes=0"
 echo "       npkg_blake3=${CRYPTO_B3}"
 echo "       abi_id=${CRYPTO_ABI_ID}"
 
 CRYPTO_KEYLESS="$WORK_DIR/crypto_keyless.json"
 "$WITNESS_BIN" verify-npkg --npkg "$CRYPTO_NPKG" --pinned-spec-manifest "$SPEC_PINS" > "$CRYPTO_KEYLESS"
 if ! grep -q '"auth_mode":[[:space:]]*"pinned_spec_id_zero_key"' "$CRYPTO_KEYLESS" || \
-   ! grep -q '"admitted":[[:space:]]*true' "$CRYPTO_KEYLESS" || \
+   ! grep -q '"status":[[:space:]]*"authenticated_unreplayed"' "$CRYPTO_KEYLESS" || \
+   ! grep -q '"admitted":[[:space:]]*false' "$CRYPTO_KEYLESS" || \
    ! grep -q '"unverified_text_bytes":[[:space:]]*0' "$CRYPTO_KEYLESS" || \
    ! grep -q '"exported_symbol_count":[[:space:]]*14' "$CRYPTO_KEYLESS" || \
-   ! grep -q '"verified_symbol_count":[[:space:]]*14' "$CRYPTO_KEYLESS"; then
+   ! grep -q '"verified_symbol_count":[[:space:]]*0' "$CRYPTO_KEYLESS" || \
+   ! grep -q '"pinned_spec_ids":[[:space:]]*null' "$CRYPTO_KEYLESS"; then
   echo "[FAIL] Unexpected libnoble_crypto.npkg keyless verdict:" >&2
   cat "$CRYPTO_KEYLESS" >&2
   exit 1
@@ -111,10 +116,12 @@ echo "[2/6] Verifying lib/libnoble_parse.npkg (3 zero-CVE parsers) via bin/noble
 PARSE_VERDICT="$WORK_DIR/parse_verdict.json"
 "$WITNESS_BIN" verify-npkg --npkg "$PARSE_NPKG" --pubkey-json "$PUBKEY_JSON" > "$PARSE_VERDICT"
 
-if ! grep -q '"admitted":[[:space:]]*true' "$PARSE_VERDICT" || \
+if ! grep -q '"status":[[:space:]]*"authenticated_unreplayed"' "$PARSE_VERDICT" || \
+   ! grep -q '"authenticated":[[:space:]]*true' "$PARSE_VERDICT" || \
+   ! grep -q '"admitted":[[:space:]]*false' "$PARSE_VERDICT" || \
    ! grep -q '"unverified_text_bytes":[[:space:]]*0' "$PARSE_VERDICT" || \
    ! grep -q '"exported_symbol_count":[[:space:]]*3' "$PARSE_VERDICT" || \
-   ! grep -q '"verified_symbol_count":[[:space:]]*3' "$PARSE_VERDICT"; then
+   ! grep -q '"verified_symbol_count":[[:space:]]*0' "$PARSE_VERDICT"; then
   echo "[FAIL] Unexpected libnoble_parse.npkg LMS verdict:" >&2
   cat "$PARSE_VERDICT" >&2
   exit 1
@@ -124,16 +131,18 @@ PARSE_B3="$(grep -m1 '"npkg_blake3"' "$PARSE_VERDICT" | sed -E 's/.*"npkg_blake3
 PARSE_EXEC_OFF="$(grep -m1 '"exec_text_off"' "$PARSE_VERDICT" | sed -E 's/[^0-9]*([0-9]+).*/\1/')"
 PARSE_EXEC_LEN="$(grep -m1 '"exec_text_len"' "$PARSE_VERDICT" | sed -E 's/[^0-9]*([0-9]+).*/\1/')"
 
-echo "[PASS] libnoble_parse.npkg LMS check: admitted=true, symbols=3/3, .text=${PARSE_EXEC_LEN} B, unverified_text_bytes=0"
+echo "[PASS] libnoble_parse.npkg LMS authentication: status=authenticated_unreplayed, admitted=false, bytes 3/3 authenticated, .text=${PARSE_EXEC_LEN} B, unverified_text_bytes=0"
 echo "       npkg_blake3=${PARSE_B3}"
 
 PARSE_KEYLESS="$WORK_DIR/parse_keyless.json"
 "$WITNESS_BIN" verify-npkg --npkg "$PARSE_NPKG" --pinned-spec-manifest "$PARSE_SPEC_PINS" > "$PARSE_KEYLESS"
 if ! grep -q '"auth_mode":[[:space:]]*"pinned_spec_id_zero_key"' "$PARSE_KEYLESS" || \
-   ! grep -q '"admitted":[[:space:]]*true' "$PARSE_KEYLESS" || \
+   ! grep -q '"status":[[:space:]]*"authenticated_unreplayed"' "$PARSE_KEYLESS" || \
+   ! grep -q '"admitted":[[:space:]]*false' "$PARSE_KEYLESS" || \
    ! grep -q '"unverified_text_bytes":[[:space:]]*0' "$PARSE_KEYLESS" || \
    ! grep -q '"exported_symbol_count":[[:space:]]*3' "$PARSE_KEYLESS" || \
-   ! grep -q '"verified_symbol_count":[[:space:]]*3' "$PARSE_KEYLESS"; then
+   ! grep -q '"verified_symbol_count":[[:space:]]*0' "$PARSE_KEYLESS" || \
+   ! grep -q '"pinned_spec_ids":[[:space:]]*null' "$PARSE_KEYLESS"; then
   echo "[FAIL] Unexpected libnoble_parse.npkg keyless verdict:" >&2
   cat "$PARSE_KEYLESS" >&2
   exit 1
@@ -165,16 +174,16 @@ for isa_prof in x86_64-avx512vl x86_64-avx2 aarch64-neon wasm32; do
     exit 1
   fi
   if [ "$isa_prof" = "aarch64-neon" ]; then
-    if ! grep -q "\"verification_tier\":[[:space:]]*\"T1_NATIVE_BYTES\"" "$ISA_OUT" || \
+    if ! grep -q "\"declared_verification_tier\":[[:space:]]*\"AUTHENTICATED_BYTES\"" "$ISA_OUT" || \
        ! grep -q "\"exec_blake3\":[[:space:]]*\"${EXPECTED_AARCH64_BLAKE3}\"" "$ISA_OUT" || \
        ! grep -q "\"size_bytes\":[[:space:]]*448" "$ISA_OUT"; then
-      echo "[FAIL] aarch64-neon slice in libnoble_crypto_fat.npkg failed T1_NATIVE_BYTES / 448 B / BLAKE3 pin check" >&2
+      echo "[FAIL] aarch64-neon slice in libnoble_crypto_fat.npkg failed AUTHENTICATED_BYTES / 448 B / BLAKE3 pin check" >&2
       cat "$ISA_OUT" >&2
       exit 1
     fi
   fi
 done
-echo "[PASS] libnoble_crypto_fat.npkg verified: 4 ISA slices (x86_64-avx512vl T1, x86_64-avx2 T1, aarch64-neon 448 B T1_NATIVE_BYTES, wasm32 T2)"
+echo "[PASS] libnoble_crypto_fat.npkg integrity: 4 ISA slices (declared AUTHENTICATED_BYTES; aarch64-neon 448 B BLAKE3 pinned; no proof verdict)"
 echo "       host_selected_isa=${HOST_SELECTED_ISA}, shared spec_id=${FAT_SPEC_ID}"
 echo "       aarch64-neon exec_blake3=${EXPECTED_AARCH64_BLAKE3}"
 

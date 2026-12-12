@@ -435,7 +435,7 @@ int main(int argc, char **argv) {
     }
 
     printf("{\"passed\":true,\"zero_posix_core\":true,\"zero_mmap\":true,"
-           "\"crypto_symbols\":%u,\"fat_slices_verified\":4,\"tamper_controls_rejected\":6,"
+           "\"crypto_symbols\":%u,\"fat_slices_authenticated\":4,\"tamper_controls_rejected\":6,"
            "\"arena_negative_controls\":3}\n",
            crypto_view.sym_count);
     return 0;

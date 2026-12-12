@@ -1,5 +1,5 @@
 # Native Lattice Typed Nickel Workflow DAG for Verified AI Agent MCP Firewall
-# & Zero-Z3 Vermilion `noble-pcc-core` Assurance Gate (Wave 21+ Track 6):
+# & Kernel-Checked Vermilion `noble-pcc-core` Assurance Gate (measured no-SMT-discharge provenance) (Wave 21+ Track 6):
 #
 # Topology:
 #   verus_core_check (Node 0) ----------------------+
@@ -17,8 +17,8 @@
 #                                                emit_firewall_verdict (Node 7)   fail_closed_denied (Node 8)
 #
 # Soundness Invariant:
-#   - Orchestrates independent Verus (`verify-verus.sh`), Zero-Z3 Vermilion Lean 4 + `#vrml_audit`
-#     (`verify-vermilion-core.sh`), `noble-pcc-core` unit tests, and `noble-agent-firewall`
+#   - Orchestrates independent Verus (`verify-verus.sh`), Kernel-checked Vermilion Lean 4 + `#vrml_audit`
+#     (`verify-vermilion-core.sh`) with measured no-SMT-discharge provenance, `noble-pcc-core` unit tests, and `noble-agent-firewall`
 #     16-test adversarial exploit suite + `cargo-octet` static check.
 #   - NEVER fabricates `ReleaseReceipt` / `VerifiedPolicyBundle` or bypasses `noble-witness-check`.
 #   - Zero host-local absolute paths; all inputs/outputs are repo-relative or env-configured.
@@ -153,6 +153,16 @@ let vermilion_zero_z3_check_cmd =
   ++ "else "
   ++ "  ./scripts/verify-vermilion-core.sh $VRML_ARGS > \"$OUT_ROOT/vermilion-core.json\"; "
   ++ "fi; "
+  ++ "\"$BUN\" -e 'const fs=require(\"node:fs\"); const r=JSON.parse(fs.readFileSync(process.argv[1],\"utf8\")); "
+  ++ "const p=r.lean_verified_obligation_solver_provenance||{}; const s=r.target_summary||{}; "
+  ++ "const ok=r.schema===\"noble-vermilion-core-probe/v3\" && r.all_target_modules_fully_verified===true "
+  ++ "&& r.status===\"fully_verified_lean4_kernel_checked\" && r.module_roster && r.module_roster.complete===true "
+  ++ "&& r.module_roster.expected && r.module_roster.expected.length===8 "
+  ++ "&& p.status===\"measured_no_smt_discharge\" && p.smt_rung_winner_obligations===0 "
+  ++ "&& r.z3_used_for_lean_verified_obligations===null && s.refused_functions===0 "
+  ++ "&& s.total_obligations>0 && s.audited_verified_obligations_count===s.total_obligations; "
+  ++ "if(!ok){console.error(\"FAIL: Vermilion probe is not complete kernel-checked coverage with measured no-SMT-discharge provenance\");process.exit(1);}' "
+  ++ "\"$OUT_ROOT/vermilion-core.json\"; "
   ++ "echo \"vermilion_zero_z3_check:pass\""
 in
 
@@ -182,6 +192,7 @@ let evaluate_firewall_verdict_cmd =
   ++ "const root = process.env.OUT_ROOT; "
   ++ "const verusLog = fs.readFileSync(path.join(root, \"verus-core.log\"), \"utf8\"); "
   ++ "const vrml = JSON.parse(fs.readFileSync(path.join(root, \"vermilion-core.json\"), \"utf8\")); "
+  ++ "const vp = vrml.lean_verified_obligation_solver_provenance || {}; "
   ++ "const fwLog = fs.readFileSync(path.join(root, \"firewall-e2e.log\"), \"utf8\"); "
   ++ "const coreLog = fs.readFileSync(path.join(root, \"pcc-core-tests.log\"), \"utf8\"); "
   ++ "const verusMatch = verusLog.match(/verified=(\\d+)\\s+errors=0/); "
@@ -190,19 +201,21 @@ let evaluate_firewall_verdict_cmd =
   ++ "const fwPassed = fwMatch.reduce((acc, m) => acc + Number(m.match(/(\\d+) passed/)[1]), 0); "
   ++ "const gates = { "
   ++ "  verus_core_400: verusVerified >= 400 && verusLog.includes(\"PASS [PINNED-CLOSURE]\"), "
-  ++ "  vermilion_zero_z3: vrml.audit_passed === true && vrml.z3_used_for_lean_verified_obligations === false && vrml.target_summary.refused_functions === 0 && vrml.target_summary.audited_verified_obligations_count > 0, "
+  ++ "  vermilion_kernel_checked_measured_no_smt: vrml.schema === \"noble-vermilion-core-probe/v3\" && vrml.all_target_modules_fully_verified === true && vrml.status === \"fully_verified_lean4_kernel_checked\" && vrml.module_roster && vrml.module_roster.complete === true && vrml.module_roster.expected && vrml.module_roster.expected.length === 8 && vp.status === \"measured_no_smt_discharge\" && vp.smt_rung_winner_obligations === 0 && vrml.z3_used_for_lean_verified_obligations === null && vrml.target_summary.refused_functions === 0 && vrml.target_summary.audited_verified_obligations_count === vrml.target_summary.total_obligations, "
   ++ "  firewall_e2e_16: fwPassed >= 16 && !fwLog.includes(\"FAILED\"), "
   ++ "  pcc_core_unit_tests: coreLog.includes(\"test result: ok.\") && !coreLog.includes(\"FAILED\"), "
   ++ "}; "
   ++ "const allPassed = Object.values(gates).every(Boolean); "
   ++ "const verdict = { "
-  ++ "  schema: \"noble-agent-firewall-e2e-verdict/v1\", "
+  ++ "  schema: \"noble-agent-firewall-e2e-verdict/v2\", "
   ++ "  trust_role: \"lattice-dag-orchestration-verdict\", "
   ++ "  verus_verified_items: verusVerified, "
   ++ "  vermilion_status: vrml.status, "
   ++ "  vermilion_audited_functions: vrml.target_summary.audited_verified_functions_count, "
   ++ "  vermilion_audited_obligations: vrml.target_summary.audited_verified_obligations_count, "
   ++ "  vermilion_total_obligations: vrml.target_summary.total_obligations, "
+  ++ "  vermilion_solver_provenance_status: vp.status, "
+  ++ "  vermilion_smt_rung_winner_obligations: vp.smt_rung_winner_obligations, "
   ++ "  firewall_adversarial_tests_passed: fwPassed, "
   ++ "  all_gates_passed: allPassed, "
   ++ "  gates, "
@@ -229,7 +242,7 @@ in
 {
   meta = {
     name = "noble-agent-firewall-e2e",
-    description = "Wave 21+ Track 6 Typed Lattice DAG: parallel Verus 400+/0-error core check, Zero-Z3 Vermilion Lean 4 + #vrml_audit check across 8 noble-pcc-core modules, noble-pcc-core unit tests, and noble-agent-firewall 16-test adversarial exploit + cargo-octet gate -> native Merge -> deterministic verdict evaluator -> native Condition fail-closed gate.",
+    description = "Wave 21+ Track 6 Typed Lattice DAG: parallel Verus 400+/0-error core check, kernel-checked Vermilion Lean 4 + #vrml_audit check across 8 noble-pcc-core modules with measured no-SMT-discharge provenance, noble-pcc-core unit tests, and noble-agent-firewall 16-test adversarial exploit + cargo-octet gate -> native Merge -> deterministic verdict evaluator -> native Condition fail-closed gate.",
     created = "2026-12-11T03:15:00Z",
     modified = "2026-12-11T03:15:00Z",
   },

@@ -27,8 +27,10 @@
        - `aarch64_blake3_invalid_op_fails_closed` (invalid `op` returns `-44` with zero mutation),
        - `aarch64_blake3_tamper_ret_1bit_rejected` (1-bit flip on `ret` word rejected `none`),
        - `aarch64_blake3_tamper_rev32_1bit_rejected` (1-bit flip on `rev32` word rejected `none`).
-    7. `aarch64_blake3_option_b_cert` (Option B minimal-closure target theorem bound to
-       `aarch64Blake3Chunks` and `NobleBaseDefs.CtSecretIndependent`).
+    7. `aarch64_blake3_option_b_cert` (Option B minimal-closure target theorem whose signed
+       statement is the exact machine-byte execution and instruction-derived trace obligations
+       `aarch64Blake3Op1Obligation`/`aarch64Blake3Op2Obligation`, the instruction-derived
+       `aarch64Blake3CtObligation`, and the exact 448 B length with the 0 B static stack bound).
 
   Verification Discipline:
   - Imports ONLY `NobleBaseDefs`.
@@ -2854,18 +2856,81 @@ theorem aarch64_blake3_tamper_rev32_1bit_rejected :
     decodeAllAarch64Words (flipByteAt aarch64Blake3Bytes 0x075 0x04) = none := ⟨rfl, rfl⟩
 
 /-! ============================================================================
-    SECTION 8: Minimal-Closure Option B Binding Theorem
+    SECTION 8: Minimal-Closure Option B Binding Theorem (Exact Execution Roots)
     ============================================================================ -/
 
-/-- Minimal-closure Option B certification theorem anchored strictly on `NobleBaseDefs`
-and `aarch64Blake3Chunks`, proving the exact 448-byte AArch64+NEON artifact length and
-constant-time public trace independence with zero unbound non-base constants. -/
+set_option linter.unusedVariables false in
+/-- Exact `op = 1` machine-byte execution obligation: every AAPCS64-legal entry state over the
+448-byte artifact runs the machine to `aarch64Blake3ExpectedTraceOp1` (the concrete,
+instruction-derived trace), returns 64, writes exactly the 64-byte BLAKE3 compression block
+from the frozen `blake3CompressSpecBytes` specification, preserves the `io[64..128)` frame and
+the `sp0 - 4096 .. sp0` stack window, and preserves every AAPCS64 callee-saved register. -/
+def aarch64Blake3Op1Obligation : Prop :=
+  ∀ (ctx io sp0 : BitVec 64) (pre : A64Blake3AbiPre ctx io sp0)
+    (regs0 : A64Regs) (vecs0 : A64Vecs) (flags0 : A64Flags) (heapMem0 stackMem0 : Mem)
+    (hx0 : regs0 0 = ctx) (hx1 : regs0 1 = io) (hx2 : regs0 2 = 1#64),
+    ∃ stFin : Aarch64State,
+      execAarch64Trace [(ctx, 48#64), (io, 64#64)] [(io + 64#64, 64#64)] aarch64Blake3Bytes 538
+        { regs := regs0, vecs := vecs0, sp := sp0, flags := flags0,
+          mem := mkA64InitMem heapMem0 stackMem0 sp0, pc := 0 } =
+        some (stFin, aarch64Blake3ExpectedTraceOp1 ctx io) ∧
+      stFin.regs 0 = 64#64 ∧
+      readMemBytes stFin.mem (io + 64#64) 64 =
+        blake3CompressSpecBytes (readCvFromMem (mkA64InitMem heapMem0 stackMem0 sp0) ctx)
+          (readBlockFromMem (mkA64InitMem heapMem0 stackMem0 sp0) io)
+          (readU64 (mkA64InitMem heapMem0 stackMem0 sp0) (ctx + 32#64))
+          (readU32 (mkA64InitMem heapMem0 stackMem0 sp0) (ctx + 40#64))
+          (readU32 (mkA64InitMem heapMem0 stackMem0 sp0) (ctx + 44#64)) ∧
+      memFramePreserved (mkA64InitMem heapMem0 stackMem0 sp0) stFin.mem [(io + 64#64, 64#64)] ∧
+      (∀ a : BitVec 64, inRangeB a (sp0 - 4096#64, 4096#64) = true → stFin.mem a = stackMem0 a) ∧
+      aapcs64CalleeSavedPreserved regs0 vecs0 sp0 stFin.regs stFin.vecs stFin.sp
+
+set_option linter.unusedVariables false in
+/-- Exact `op = 2` machine-byte execution obligation: the 32-byte chaining-value epilogue over the
+same artifact, with its own instruction-derived trace and `io[96..128)` frame. -/
+def aarch64Blake3Op2Obligation : Prop :=
+  ∀ (ctx io sp0 : BitVec 64) (pre : A64Blake3AbiPre ctx io sp0)
+    (regs0 : A64Regs) (vecs0 : A64Vecs) (flags0 : A64Flags) (heapMem0 stackMem0 : Mem)
+    (hx0 : regs0 0 = ctx) (hx1 : regs0 1 = io) (hx2 : regs0 2 = 2#64),
+    ∃ stFin : Aarch64State,
+      execAarch64Trace [(ctx, 48#64), (io, 64#64)] [(io + 64#64, 32#64)] aarch64Blake3Bytes 536
+        { regs := regs0, vecs := vecs0, sp := sp0, flags := flags0,
+          mem := mkA64InitMem heapMem0 stackMem0 sp0, pc := 0 } =
+        some (stFin, aarch64Blake3ExpectedTraceOp2 ctx io) ∧
+      stFin.regs 0 = 32#64 ∧
+      readMemBytes stFin.mem (io + 64#64) 32 =
+        blake3CompressSpecCvBytes (readCvFromMem (mkA64InitMem heapMem0 stackMem0 sp0) ctx)
+          (readBlockFromMem (mkA64InitMem heapMem0 stackMem0 sp0) io)
+          (readU64 (mkA64InitMem heapMem0 stackMem0 sp0) (ctx + 32#64))
+          (readU32 (mkA64InitMem heapMem0 stackMem0 sp0) (ctx + 40#64))
+          (readU32 (mkA64InitMem heapMem0 stackMem0 sp0) (ctx + 44#64)) ∧
+      memFramePreserved (mkA64InitMem heapMem0 stackMem0 sp0) stFin.mem [(io + 64#64, 32#64)] ∧
+      (∀ a : BitVec 64, inRangeB a (sp0 - 4096#64, 4096#64) = true → stFin.mem a = stackMem0 a) ∧
+      aapcs64CalleeSavedPreserved regs0 vecs0 sp0 stFin.regs stFin.vecs stFin.sp
+
+/-- Instruction-derived constant-time obligation over the real executions of the artifact
+(`a64Blake3TraceOf` returns the trace the machine emits, never a prescribed list). -/
+def aarch64Blake3CtObligation : Prop :=
+  CtSecretIndependent a64CtPublicEq a64Blake3TraceOf
+
+theorem aarch64_blake3_op1_obligation : aarch64Blake3Op1Obligation :=
+  aarch64_blake3_exec_refines_spec
+
+theorem aarch64_blake3_op2_obligation : aarch64Blake3Op2Obligation :=
+  aarch64_blake3_op2_refines_spec
+
+theorem aarch64_blake3_ct_obligation : aarch64Blake3CtObligation :=
+  aarch64_blake3_ct_secret_independent
+
+/-- Minimal-closure Option B certification theorem anchored strictly on `NobleBaseDefs`.
+The signed statement is the exact machine-byte execution and instruction-derived trace
+obligations (both entry points), the instruction-derived constant-time obligation, and the
+exact 448-byte artifact length with its zero-byte static stack bound. A length fact or an
+equality of prescribed traces alone cannot discharge it. -/
 theorem aarch64_blake3_option_b_cert :
-    aarch64Blake3Chunks.flatten.length = 448 ∧
-    CtSecretIndependent (fun (x y : BitVec 64 × BitVec 64) => x = y)
-      (fun p => some [.fetchPc 0, .memLoad p.1 16, .memStore (p.2 + 64#64) 16]) := by
-  refine ⟨rfl, ?_⟩
-  intro x y h
-  simp [h]
+    aarch64Blake3Op1Obligation ∧ aarch64Blake3Op2Obligation ∧ aarch64Blake3CtObligation ∧
+    aarch64Blake3Bytes.length = 448 ∧ aarch64Blake3StaticStackBytes = 0 :=
+  ⟨aarch64_blake3_op1_obligation, aarch64_blake3_op2_obligation,
+   aarch64_blake3_ct_obligation, aarch64_blake3_bytes_length, aarch64_blake3_static_stack_bound⟩
 
 end Aarch64Blake3ByteProof

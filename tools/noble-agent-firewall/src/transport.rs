@@ -704,10 +704,10 @@ struct ExecdSymbolEntry {
 #[serde(deny_unknown_fields)]
 struct ExecdAdmitPayload {
     schema: String,
-    #[serde(rename = "verified")]
-    is_verified: bool,
-    #[serde(rename = "admitted")]
-    is_admitted: bool,
+    #[serde(rename = "authenticated")]
+    is_authenticated: bool,
+    #[serde(rename = "execution_authorized")]
+    is_execution_authorized: bool,
     #[serde(rename = "live_replayed")]
     _is_live_replayed: bool,
     #[serde(rename = "independent_kernel_verified")]
@@ -837,10 +837,10 @@ pub(crate) fn request_execd_library_admit(
             format!("noble-execd denied .npkg ({}): {}", d.error_code, d.message),
         )),
         ExecdResponse::Admitted(payload) => {
-            if !payload.is_admitted
-                || !payload.is_verified
+            if !payload.is_execution_authorized
+                || !payload.is_authenticated
                 || payload.payload_cache_path.is_empty()
-                || payload.schema != "noble-execd-rpc/v1"
+                || payload.schema != "noble-execd-rpc/v2"
             {
                 return Err(FirewallError::new(
                     E_EXECD_DENIED,

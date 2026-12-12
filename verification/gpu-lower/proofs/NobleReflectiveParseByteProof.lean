@@ -1,7 +1,10 @@
 /-
   NobleReflectiveParseByteProof.lean — Wave 23 Track 4 (`w23-refl-parse-bytes`, closing F1-5)
   Pure Lean 4.35 Reflective Machine-Byte Proofs for RFC 9112 HTTP/1.1 Anti-Smuggling &
-  RFC 1035 DNS Compression-Loop Security Gates (< 300 LOC, zero per-instruction decode/step lemmas).
+  RFC 1035 DNS Compression-Loop Security Gates (zero per-instruction decode/step lemmas).
+  The Option B target is the exact `execMachineBytes` execution, spec result and
+  instruction-derived `http1GateCtTrace`/`dnsGateCtTrace` equality for both gates — not a
+  prescribed-trace or length fact.
   Imports ONLY `NobleBaseDefs` and `NobleReflectiveExecCertSem`; axioms ⊆ `[propext, Classical.choice, Quot.sound]`.
 -/
 import NobleBaseDefs
@@ -257,35 +260,65 @@ theorem parse_gates_non_vacuous :
   ⟨⟨mkGateWitnessState 0x1000#64 (fun _ => 0), mkHttp1Witness_valid 0x1000#64 (fun _ => 0)⟩,
    ⟨mkGateWitnessState 0x1000#64 (fun _ => 0), mkDnsWitness_valid 0x1000#64 (fun _ => 0)⟩⟩
 
+/-- Exact RFC 9112 anti-smuggling gate execution obligation: every `ValidEntryState` of the
+89-byte `http1_smuggling_gate` runs all 28 instructions of the real machine, halts with
+`rax = http1SmugglingGateSpec` of the five read words, preserves every callee-saved register,
+keeps `maxStack ≤ 64`, and emits exactly `http1GateCtTrace` of the input pointer — the concrete
+instruction-derived trace, not a prescribed list. -/
+def parseGate1ExecObligation : Prop :=
+  ∀ st0 : MachineState, ValidEntryState http1SmugglingGateCert st0 →
+    ∃ stF tr,
+      execMachineBytes http1SmugglingGateCodeBytes 28 st0 = some (stF, tr) ∧
+      stF.halted = true ∧
+      stF.gprs.get .rax = http1SmugglingGateSpec
+        (readU64 st0.mem st0.gprs.rdi) (readU64 st0.mem (st0.gprs.rdi + 8#64))
+        (readU64 st0.mem (st0.gprs.rdi + 16#64)) (readU64 st0.mem (st0.gprs.rdi + 24#64))
+        (readU64 st0.mem (st0.gprs.rdi + 32#64)) ∧
+      (∀ r : Gpr, r.isCalleeSaved = true → stF.gprs.get r = st0.gprs.get r) ∧
+      stF.maxStack ≤ 64 ∧ tr = http1GateCtTrace st0.gprs.rdi
+
+/-- Exact RFC 1035 DNS compression-pointer gate execution obligation: the same conclusion for the
+85-byte `dns_ptr_loop_gate` (26 instructions) and its own instruction-derived trace. -/
+def parseGate2ExecObligation : Prop :=
+  ∀ st0 : MachineState, ValidEntryState dnsPtrLoopGateCert st0 →
+    ∃ stF tr,
+      execMachineBytes dnsPtrLoopGateCodeBytes 26 st0 = some (stF, tr) ∧
+      stF.halted = true ∧
+      stF.gprs.get .rax = dnsPtrLoopGateSpec
+        (readU64 st0.mem st0.gprs.rdi) (readU64 st0.mem (st0.gprs.rdi + 8#64))
+        (readU64 st0.mem (st0.gprs.rdi + 16#64)) (readU64 st0.mem (st0.gprs.rdi + 24#64))
+        (readU64 st0.mem (st0.gprs.rdi + 32#64)) ∧
+      (∀ r : Gpr, r.isCalleeSaved = true → stF.gprs.get r = st0.gprs.get r) ∧
+      stF.maxStack ≤ 64 ∧ tr = dnsGateCtTrace st0.gprs.rdi
+
+/-- Instruction-derived constant-time obligation over the real gate executions: equal public
+`rdi` pointers force identical `execMachineBytes` traces. -/
+def parseGatesCtObligation : Prop :=
+  CtSecretIndependent
+    (fun (x y : { st : MachineState // ValidEntryState http1SmugglingGateCert st }) =>
+      publicGprsEq [.rdi] x.val y.val)
+    (fun x => (execMachineBytes http1SmugglingGateCodeBytes 28 x.val).map Prod.snd) ∧
+  CtSecretIndependent
+    (fun (x y : { st : MachineState // ValidEntryState dnsPtrLoopGateCert st }) =>
+      publicGprsEq [.rdi] x.val y.val)
+    (fun x => (execMachineBytes dnsPtrLoopGateCodeBytes 26 x.val).map Prod.snd)
+
+theorem parse_gate1_exec_obligation : parseGate1ExecObligation :=
+  http1_smuggling_gate_reflective_verified.1
+
+theorem parse_gate2_exec_obligation : parseGate2ExecObligation :=
+  dns_ptr_loop_gate_reflective_verified.1
+
+theorem parse_gates_ct_obligation : parseGatesCtObligation :=
+  ⟨http1_smuggling_gate_reflective_verified.2, dns_ptr_loop_gate_reflective_verified.2⟩
+
+/-- Option B target: both exact gate executions and their instruction-derived traces, the
+instruction-derived constant-time obligation, and the exact 89/85-byte artifact lengths.
+A prescribed-trace equality or a length fact alone cannot discharge it. -/
 theorem parse_gates_option_b_target :
-    CtSecretIndependent (fun (x y : BitVec 64 × Mem) => x.1 = y.1)
-      (fun x => some (http1GateCtTrace x.1)) ∧
-    CtSecretIndependent (fun (x y : BitVec 64 × Mem) => x.1 = y.1)
-      (fun x => some (dnsGateCtTrace x.1)) ∧
+    parseGate1ExecObligation ∧ parseGate2ExecObligation ∧ parseGatesCtObligation ∧
     http1SmugglingGateCodeBytes.length = 89 ∧
-    dnsPtrLoopGateCodeBytes.length = 85 := by
-  refine ⟨?_, ?_, rfl, rfl⟩
-  · intro x y hxy
-    have h1 := http1_smuggling_gate_reflective_verified.1 (mkGateWitnessState x.1 x.2) (mkHttp1Witness_valid x.1 x.2)
-    have h2 := http1_smuggling_gate_reflective_verified.1 (mkGateWitnessState y.1 y.2) (mkHttp1Witness_valid y.1 y.2)
-    have hct := http1_smuggling_gate_reflective_verified.2
-      ⟨mkGateWitnessState x.1 x.2, mkHttp1Witness_valid x.1 x.2⟩
-      ⟨mkGateWitnessState y.1 y.2, mkHttp1Witness_valid y.1 y.2⟩
-      (fun r hr => by cases hr with | head => exact hxy | tail _ h => cases h)
-    rcases h1 with ⟨_, tr1, hExec1, _, _, _, _, hTr1⟩
-    rcases h2 with ⟨_, tr2, hExec2, _, _, _, _, hTr2⟩
-    have htr : some tr1 = some tr2 := by simpa [hExec1, hExec2] using hct
-    exact Eq.trans (congrArg some hTr1.symm) (Eq.trans htr (congrArg some hTr2))
-  · intro x y hxy
-    have h1 := dns_ptr_loop_gate_reflective_verified.1 (mkGateWitnessState x.1 x.2) (mkDnsWitness_valid x.1 x.2)
-    have h2 := dns_ptr_loop_gate_reflective_verified.1 (mkGateWitnessState y.1 y.2) (mkDnsWitness_valid y.1 y.2)
-    have hct := dns_ptr_loop_gate_reflective_verified.2
-      ⟨mkGateWitnessState x.1 x.2, mkDnsWitness_valid x.1 x.2⟩
-      ⟨mkGateWitnessState y.1 y.2, mkDnsWitness_valid y.1 y.2⟩
-      (fun r hr => by cases hr with | head => exact hxy | tail _ h => cases h)
-    rcases h1 with ⟨_, tr1, hExec1, _, _, _, _, hTr1⟩
-    rcases h2 with ⟨_, tr2, hExec2, _, _, _, _, hTr2⟩
-    have htr : some tr1 = some tr2 := by simpa [hExec1, hExec2] using hct
-    exact Eq.trans (congrArg some hTr1.symm) (Eq.trans htr (congrArg some hTr2))
+    dnsPtrLoopGateCodeBytes.length = 85 :=
+  ⟨parse_gate1_exec_obligation, parse_gate2_exec_obligation, parse_gates_ct_obligation, rfl, rfl⟩
 
 end NobleReflectiveParseByteProof

@@ -1,12 +1,12 @@
 # Noble Quickstart (`x86_64-linux`)
 
-Try Noble's **BLAKE3 + Post-Quantum by Default** reloc-free `.npkg` libraries (`libnoble_crypto.npkg`: 14 symbols, `12,967 B` `.text`, `0 B` unverified RX, `264 B` max stack; plus `libnoble_parse.npkg` with `32.49×`-faster-than-Clang AVX2 UTF-8) in **60 seconds as a consumer** (zero Nix, zero Rust, zero Lean) or **5 minutes as a verifier / operator** (live triple-kernel Lean 4.35 proof replay and air-gapped SP 800-208 `H10×H10` key ceremony).
+Try Noble's reloc-free `.npkg` libraries as a **consumer** (no Nix, Rust or Lean required) or as a **verifier** with the pinned Lean 4.35 toolchain. The crypto bundle has 14 symbols covering all `12,967 B` of `.text`. Authenticating that text does not certify the behavior of those symbols.
 
 > **BLAKE3 + Post-Quantum by Default:**
 > - **Default Hash Everywhere (BLAKE3-256):** 4-layer identity (`spec_id -> contract_id -> abi_id -> impl_cert`), `.npkg` container integrity, `BLAKE3SUMS`, portable verifier tool pinning, self-hosted `noble_blake3_compress` (`427 B`, `54.89 ns/call`, `1.47×` faster than Clang), and full streaming BLAKE3 tree + XOF (`8,299` Zen 5 `PROT_NONE` calls).
 > - **Default Signatures & PQC (Zero Classical Defaults):** NIST SP 800-208 `LMS/HSS-SHAKE256` (`H5`/`H10`, air-gapped `H10×H10` ceremony in [`docs/KEY_CEREMONY.md`](KEY_CEREMONY.md); keyless BLAKE3 `--pinned-spec-manifest` for zero-key verification), plus NIST FIPS 203 **ML-KEM-1024** and NIST FIPS 204 **ML-DSA-87** (including ACVP codecs).
 >
-> **CPU Note (`T1_NATIVE_BYTES`):** `libnoble_crypto.npkg` executes verbatim Lean-4.35-proved x86-64 machine code targeting `x86_64+avx2+bmi1+avx512f+avx512vl`. Fat multi-ISA `.npkg` containers (`tools/noble-pack/`) support C99 CPUID/HWCAP slice selection via `noble_npkg_detect_host_isa_caps()`.
+> **CPU requirements:** `libnoble_crypto.npkg` targets `x86_64+avx2+bmi1+avx512f+avx512vl`. Fat multi-ISA `.npkg` containers (`tools/noble-pack/`) support C99 CPUID/HWCAP slice selection via `noble_npkg_detect_host_isa_caps()`. Proofs apply only to the exact bytes and claims checked, not automatically to every symbol or slice.
 
 ---
 
@@ -29,7 +29,7 @@ Bundle layout (`~950 KiB` compressed):
 ```text
 noble-v0.1-alpha-x86_64-linux-consumer/
 ├── bin/noble-witness-check              # Standalone zero-compiler-dep PCC verifier (6,784 prod LOC)
-├── lib/libnoble_crypto.npkg             # 14 verified kernels (12,967 B .text, 0 B unverified RX)
+├── lib/libnoble_crypto.npkg             # 14 symbols (12,967 B .text, 0 B uncovered RX)
 ├── include/
 │   ├── noble_npkg.h                     # Zero-copy BLAKE3-verified mmap loader + CPUID fat dispatch (zero dlopen)
 │   └── noble_crypto.h                   # C99 ABI & Lean-proved static stack bounds
@@ -51,9 +51,9 @@ noble-v0.1-alpha-x86_64-linux-consumer/
 
 This single script executes four end-to-end checks (~1 second on modern x86-64):
 
-1. **Verifies `lib/libnoble_crypto.npkg`** via `bin/noble-witness-check verify-npkg` (`14/14` symbols, `12,967 B` `.text`, `0` unverified RX bytes, W^X clean, zero `DT_NEEDED`, zero relocations).
+1. **Authenticates `lib/libnoble_crypto.npkg`** via `bin/noble-witness-check verify-npkg` (`14/14` symbols, `12,967 B` `.text`, `0` uncovered RX bytes, W^X clean, zero `DT_NEEDED`, zero relocations). Byte coverage is not proof coverage.
 2. **Compiles `examples/ff-consumer-demo/demo.c`** with stock `cc -std=c99 -O2 -Wall -Wextra -Werror` (**zero `-ldl`**, zero Nix/Rust/Lean).
-3. **Executes verified machine code via zero-copy `mmap(PROT_READ | PROT_EXEC)`**:
+3. **Executes the authenticated code via zero-copy `mmap(PROT_READ | PROT_EXEC)`**:
    - **Self-Hosted `noble_blake3_compress`:** `427 B` `.text`, `8 B` static stack, `54.89 ns/call` (`1.47×` faster than `clang 21.1.8 -O3 -march=native`), bit-for-bit BLAKE3-256 parity.
    - **RFC 8439 §2.8.2 "Sunscreen" AEAD ChaCha20-Poly1305** seal, open, and 1-bit ciphertext tamper rejection (`-33`) + 114-byte plaintext zero-wipe.
    - **NIST FIPS 203 ML-KEM-1024 Core Pipeline** (`noble_mlkem1024_core_pipeline`): AVX2 NTT + polynomial arithmetic + constant-time Fujisaki-Okamoto accept (`K'`) & implicit reject (`K_bar`).
@@ -92,9 +92,9 @@ make -C examples/ff-consumer-demo run
 
 ---
 
-## Path 2 — 5-Minute Verifier & Operator (`nix develop` or OCI Container)
+## Path 2 — Verifier & Operator (`nix develop` or OCI Container)
 
-Do not trust pre-computed receipts — replay Noble's formal proofs live across **three independent proof kernels** (`nanoda_bin` under strict `8 MiB` stack, `con-ron --verified`, and `leanchecker-paranoid --fresh --from-export`) and audit the **`30,274`-LOC** userland Rust TCB (`30,913` LOC including `NobleBaseDefs.lean`, `-77.84%`).
+Do not trust pre-computed receipts. Replay the requested statements with `nanoda_bin` under a strict `8 MiB` stack, `con-ron --verified`, and `leanchecker-paranoid --fresh --from-export`. The footprint report below measures the current userland Rust TCB.
 
 ### Option A: Native `nix develop`
 
@@ -120,15 +120,16 @@ Runs the full hardened `bwrap` + `prlimit` + `cBPF seccomp` Option B sandbox + a
 cargo test --offline -p noble-pcc --test option_b_reflective_cert_bench -- --nocapture
 ```
 
-#### 2. Live `--require-replayed` Triple-Kernel Replay of `libnoble_crypto.npkg`
+#### 2. Authenticate `libnoble_crypto.npkg` and run hardware checks
 
-Replays all 14 symbols through `nanoda_bin` (strict `8 MiB` stack), `con-ron`, and `leanchecker-paranoid --fresh`, runs live zero-copy `mmap` KATs, `PROT_NONE` + poisoned-stack ABI fuzzing, and Iroh QUIC hot-swap tamper checks:
+The default smoke test authenticates bytes and rejects a request for replay without receipts. Its hardware and ABI tests do not establish behavioral refinement. To check real translation evidence with the pinned toolchain, run the second command.
 
 ```sh
-bun tools/noble-crypto-so/verify-and-smoke.mjs --live-replay
+bun tools/noble-crypto-so/verify-and-smoke.mjs
+cargo test --offline -p noble-witness-check --test witness_check_cli -- --ignored --exact live_certified_symbol_round_trip_requires_receipt_export_and_entry_witness
 ```
 
-#### 3. Static TCB Hygiene (`10/10`), Verus (`409/409`), Footprint Report & Clean-Room Self-Test
+#### 3. Static TCB Hygiene, Verus, Footprint Report & Clean-Room Self-Test
 
 ```sh
 ./scripts/check-tcb-hygiene.sh
@@ -155,7 +156,7 @@ Build and run the self-contained verifier image ([`tools/noble-release/Dockerfil
 ```sh
 docker build -f tools/noble-release/Dockerfile.verifier -t noble-verifier:v0.1-alpha .
 
-# Default: list agent skills + live --require-replayed triple-kernel .npkg replay
+# Default: list agent skills, authenticate package bytes and run negative controls
 docker run --rm noble-verifier:v0.1-alpha
 
 # Run the live hardened reflective ExecCert triple-kernel Option B replay inside the container

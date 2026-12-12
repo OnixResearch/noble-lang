@@ -1,6 +1,5 @@
-# Native Lattice Typed Nickel Workflow DAG for Production `libnoble_crypto.so`
-# Release Verification (Wave 13: 9 Lean-Proved Kernels, 0 Unverified RX Bytes,
-# Multi-Symbol `--symbol-receipts` `ReleaseReceipt` Admission):
+# Crypto distribution checks: authentication, ELF coverage, hardware and transport.
+# Does not authorize proof admission.
 #
 # Topology:
 #   build_so (Node 0)
@@ -29,7 +28,7 @@
 #
 # Soundness Invariant:
 #   - This DAG orchestrates the 4-stage `libnoble_crypto.so` release pipeline and
-#     emits an orchestration verdict (`noble-crypto-so-release-verdict/v1`).
+#     emits an orchestration verdict (`noble-crypto-so-authentication/v2`).
 #   - It NEVER fabricates `ReleaseReceipt` / `ReleaseEvidence` or `status: "verified"`.
 #   - Static ELF64 + LMS verification authority remains solely in trusted
 #     `noble-witness-check verify-package-so` across the OS process boundary.
@@ -160,7 +159,7 @@ in
 let verify_package_so_cmd =
   prologue
   ++ "\"$BUN\" tools/noble-crypto-so/verify-and-smoke.mjs "
-  ++ "--stage verify-package-so --live-replay --so-dir \"$OUT_ROOT/dist\" "
+  ++ "--stage verify-package-so --so-dir \"$OUT_ROOT/dist\" "
   ++ "--out-json \"$OUT_ROOT/verify-package-so.json\" > /dev/null; "
   ++ "echo \"verify_package_so:pass\""
 in
@@ -192,29 +191,38 @@ let evaluate_release_verdict_cmd =
   ++ "const fuzz = JSON.parse(fs.readFileSync(path.join(root, \"zen5-fuzz.json\"), \"utf8\")); "
   ++ "const iroh = JSON.parse(fs.readFileSync(path.join(root, \"iroh-hotswap.json\"), \"utf8\")); "
   ++ "const gates = { "
-  ++ "  build_so: built.kernel_count === 9 && built.unverified_rx_bytes === 0 && built.trailing_padding_bytes === 0, "
-  ++ "  verify_package_so: pkg.passed === true && pkg.positive_verdict.admitted === false && pkg.positive_verdict.unverified_text_bytes === 0 && pkg.positive_verdict.wx_clean === true && pkg.multisymbol_admitted_verdict.status === \"offline_symbol_receipts_format_validated\" && pkg.multisymbol_admitted_verdict.admitted === false && pkg.multisymbol_admitted_verdict.verified === false && pkg.multisymbol_admitted_verdict.live_replayed === false && pkg.multisymbol_admitted_verdict.symbol_receipts.verified_symbol_count === 9 && pkg.multisymbol_admitted_verdict.symbol_receipts.all_exported_symbols_bound === true && pkg.live_replayed_verdict.status === \"verified_live_replayed\" && pkg.live_replayed_verdict.admitted === true && pkg.live_replayed_verdict.verified === true && pkg.live_replayed_verdict.live_replayed === true && pkg.live_replayed_verdict.independent_kernel_verified === true && pkg.live_replayed_verdict.verification_mode === \"live_option_b_dual_kernel_replayed\" && pkg.live_replayed_verdict.unverified_text_bytes === 0 && pkg.live_replayed_verdict.symbol_receipts.verified_symbol_count === 9 && pkg.live_replayed_verdict.symbol_receipts.all_exported_symbols_bound === true && pkg.live_replayed_verdict.symbol_receipts.nanoda_stack_size_bytes === 8388608 && pkg.negative_controls.require_replayed_rejected === true && pkg.negative_controls.missing_symbol_receipt_rejected === true && pkg.negative_controls.one_bit_pf_x_tamper_rejected === true && pkg.negative_controls.resigned_symbol_slice_tamper_rejected === true && pkg.negative_controls.bad_nanoda_stack_rejected === true && pkg.negative_controls.unverified_receipt_flag_rejected === true && pkg.negative_controls.wrong_trust_model_rejected === true && pkg.negative_controls.dynsym_ifunc_resigned_witness_check_rejected === true && pkg.negative_controls.export_path_traversal_rejected === true && pkg.negative_controls.ndjson_one_bit_tamper_rejected === true && pkg.negative_controls.unpinned_kernel_binary_rejected === true, "
+  ++ "  build_so: built.kernel_count === 14 && built.uncovered_rx_bytes === 0 && built.trailing_padding_bytes === 0 && built.semantic_admission === false, "
+  ++ "  verify_package_so: pkg.passed === true && pkg.evidence_tier === \"AUTHENTICATED_BYTES\" && pkg.semantic_admission === false "
+  ++ "    && pkg.positive_verdict.status === \"authenticated_unreplayed\" && pkg.positive_verdict.authenticated === true "
+  ++ "    && pkg.positive_verdict.admitted === false && pkg.positive_verdict.verified === false && pkg.positive_verdict.live_replayed === false "
+  ++ "    && pkg.positive_verdict.independent_kernel_verified === false && pkg.positive_verdict.verified_symbol_count === 0 "
+  ++ "    && pkg.positive_verdict.exported_symbol_count === built.kernel_count && pkg.positive_verdict.authenticated_symbol_count === built.kernel_count "
+  ++ "    && pkg.positive_verdict.so_blake3 === built.so_blake3 && pkg.positive_verdict.wx_clean === true && pkg.positive_verdict.unverified_text_bytes === 0 "
+  ++ "    && pkg.negative_controls.require_replayed_rejected === true && pkg.negative_controls.one_bit_pf_x_tamper_rejected === true "
+  ++ "    && pkg.negative_controls.dynsym_ifunc_resigned_witness_check_rejected === true, "
   ++ "  zen5_prot_none_fuzz: fuzz.passed === true && fuzz.total_live_calls >= 9500 && fuzz.mismatches === 0 && fuzz.sigsegv === 0 && fuzz.callee_saved_clobbers === 0 && fuzz.canary_violations === 0 && fuzz.per_kernel_calls.noble_sha3_sponge_absorb_pad > 0, "
-  ++ "  iroh_bundle_hotswap: iroh.passed === true && iroh.tamper_rejected_before_swap === true && iroh.atomic_hotswap_verified === true && iroh.live_iroh_quic.quic_candidates_seen === 1, "
+  ++ "  iroh_bundle_hotswap: iroh.semantic_admission === false && iroh.tamper_rejected_before_swap === true && iroh.authenticated_hotswap_verified === true "
+  ++ "    && iroh.iroh_quic_invalid_witness_rejected.candidates_seen === 1 && iroh.iroh_quic_invalid_witness_rejected.rejected === 1 "
+  ++ "    && iroh.iroh_quic_invalid_witness_rejected.installed_or_swapped === 0, "
   ++ "}; "
   ++ "const allPassed = Object.values(gates).every(Boolean); "
   ++ "const verdict = { "
-  ++ "  schema: \"noble-crypto-so-release-verdict/v1\", "
+  ++ "  schema: \"noble-crypto-so-authentication/v2\", "
   ++ "  trust_role: \"lattice-dag-orchestration-verdict\", "
   ++ "  git_commit: built.git_commit, "
   ++ "  abi_id: built.abi_id, "
   ++ "  so_blake3: built.so_blake3, "
   ++ "  kernel_count: built.kernel_count, "
   ++ "  text_len_bytes: built.text_len_bytes, "
-  ++ "  unverified_rx_bytes: built.unverified_rx_bytes, "
+  ++ "  uncovered_rx_bytes: built.uncovered_rx_bytes, "
   ++ "  max_stack_bound_bytes: built.max_stack_bound_bytes, "
-  ++ "  multisymbol_receipts_admitted: pkg.live_replayed_verdict.admitted, "
-  ++ "  multisymbol_receipts_verified_count: pkg.live_replayed_verdict.symbol_receipts.verified_symbol_count, "
-  ++ "  live_replayed: pkg.live_replayed_verdict.live_replayed, "
-  ++ "  independent_kernel_verified: pkg.live_replayed_verdict.independent_kernel_verified, "
-  ++ "  live_replayed_symbol_count: pkg.live_replayed_verdict.symbol_receipts.verified_symbol_count, "
+  ++ "  semantic_admission: pkg.semantic_admission, evidence_tier: pkg.evidence_tier, "
+  ++ "  authenticated_symbol_count: pkg.positive_verdict.authenticated_symbol_count, "
+  ++ "  verified_symbol_count: pkg.positive_verdict.verified_symbol_count, "
+  ++ "  live_replayed: pkg.positive_verdict.live_replayed, "
+  ++ "  independent_kernel_verified: pkg.positive_verdict.independent_kernel_verified, "
   ++ "  zen5_total_live_calls: fuzz.total_live_calls, "
-  ++ "  all_gates_passed: allPassed, "
+  ++ "  distribution_checks_passed: allPassed, "
   ++ "  gates, "
   ++ "}; "
   ++ "fs.writeFileSync(path.join(root, \"release-gate-verdict.json\"), JSON.stringify(verdict, null, 2) + \"\\n\"); "
@@ -226,7 +234,7 @@ let emit_release_verdict_cmd =
   prologue
   ++ "test -f \"$OUT_ROOT/release-gate-verdict.json\"; "
   ++ "cat \"$OUT_ROOT/release-gate-verdict.json\"; "
-  ++ "echo \"noble-crypto-so-release:PASS\""
+  ++ "echo \"noble-crypto-so-release:AUTHENTICATED_BYTES\""
 in
 
 let fail_closed_release_denied_cmd =
@@ -239,7 +247,7 @@ in
 {
   meta = {
     name = "noble-crypto-so-release",
-    description = "Production 9-kernel libnoble_crypto.so Release DAG (Wave 14): (1) build_so (0 unverified RX bytes, exact Lean stack bounds including noble_sha3_sponge_absorb_pad) -> (2) verify_package_so (noble-witness-check detached + offline 9-symbol --symbol-receipts + LIVE 9-symbol Option B --require-replayed via pinned nanoda_bin 8 MiB + con-ron --verified --jobs=1 + leanchecker-paranoid --fresh emitting verified_live_replayed/live_replayed=true/independent_kernel_verified=true + all tamper controls) -> parallel (3) zen5_prot_none_fuzz (>= 9,500 live Zen 5 PROT_NONE + 0xA5A5A5A5DEADBEEF poisoned-stack calls across 9 kernels) & (4) iroh_bundle_hotswap (live Iroh QUIC publish/pull + atomic hot-swap) -> native Merge -> deterministic verdict evaluator -> native Condition fail-closed gate.",
+    description = "Distribution checks for authenticated libnoble_crypto.so, not a proof release verdict.",
     created = "2026-12-10T02:35:00Z",
     modified = "2026-12-10T05:55:00Z",
   },

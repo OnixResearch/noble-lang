@@ -105,7 +105,8 @@ fn extract_admitted(
 ) -> Result<crate::rpc::protocol::AdmitWirePayload, crate::error::Failure> {
     match resp {
         crate::rpc::protocol::Response::Admitted(payload) => {
-            if !payload.is_verified || !payload.is_admitted || payload.payload_cache_path.is_empty()
+            if payload.schema != crate::DAEMON_SCHEMA || !payload.is_authenticated
+                || !payload.is_execution_authorized || payload.payload_cache_path.is_empty()
             {
                 return Err(crate::error::Failure::new(
                     crate::error::E_PROTOCOL,

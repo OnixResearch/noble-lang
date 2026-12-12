@@ -5,8 +5,9 @@
 //! zero duplicates) to an LMS-authenticated, pinned Lean 4.35 triple-kernel v2 `ReleaseReceipt`
 //! matching that symbol's exact loader-view `PF_X` machine-byte slice BLAKE3.
 //!
-//! Strictly offline/static-only: NEVER calls `dlopen`, NEVER fabricates `live_replayed: true`
-//! or `independent_kernel_verified: true`, and fails closed if `--require-replayed` is set.
+//! NEVER calls `dlopen`. Static verification authenticates signatures and binds receipts without
+//! admitting a proof; live replay is reported separately as diagnostics and never upgrades the
+//! package verdict to a consumer-owned proof admission.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -26,15 +27,15 @@ use crate::live_replay_so::{
     VerifiedReplayKernelPins,
 };
 use crate::package_so::{
-    build_package_verdict, verify_package_so_base, BoundaryPackageSigningInputs,
-    VerifiedPackageSoWitness,
+    build_package_verdict, verify_package_so_base, VerifiedPackageIdentity,
+    VerifiedPackageSoWitness, AUTHENTICATED_UNREPLAYED_STATUS,
 };
 use crate::{decode_strict_hex_32, parse_strict_json, werr, WitnessCheckError};
 
 pub const SYMBOL_RECEIPT_BUNDLE_SCHEMA: &str = "noble-symbol-receipt-bundle/v1";
 pub const SYMBOL_RECEIPT_BUNDLE_DIGEST_DOMAIN: &str = "noble-symbol-receipt-bundle-digest/v1";
 pub const SYMBOL_RECEIPT_BUNDLE_LMS_SIGNING_DOMAIN: &str = "noble-lms-symbol-receipt-bundle/v1";
-pub const SYMBOL_RECEIPTS_ADMITTED_STATUS: &str = "offline_symbol_receipts_format_validated";
+pub const SYMBOL_RECEIPTS_AUTHENTICATED_STATUS: &str = AUTHENTICATED_UNREPLAYED_STATUS;
 pub const OFFLINE_SYMBOL_RECEIPTS_MODE: &str = "offline_lms_symbol_receipts_verified";
 
 /// All 6 fields cryptographically bound by `"noble-lms-symbol-receipt-bundle/v1"`.
@@ -206,6 +207,10 @@ pub struct VerifiedSymbolReceiptEntry {
 
 impl VerifiedSymbolReceiptEntry {
     pub fn symbol_name(&self) -> &str { &self.symbol_name }
+    pub fn spec_id(&self) -> &str { &self.spec_id }
+    pub fn abi_id(&self) -> &str { &self.abi_id }
+    pub fn stmt_blake3(&self) -> &str { &self.stmt_blake3 }
+    pub fn claim_id(&self) -> &str { &self.claim_id }
     pub fn artifact_blake3(&self) -> &str { &self.artifact_blake3 }
     pub fn receipt_blake3(&self) -> &str { &self.receipt_blake3 }
     pub const fn size_bytes(&self) -> usize { self.size_bytes }
@@ -221,9 +226,11 @@ pub struct VerifiedSymbolReceiptsSummary {
     bundle_schema: String,
     bundle_blake3: String,
     exported_symbol_count: usize,
-    verified_symbol_count: usize,
+    receipt_bound_symbol_count: usize,
+    replayed_symbol_count: usize,
     all_exported_symbols_bound: bool,
     live_replayed: bool,
+    replay_is_diagnostic_only: bool,
     trust_model: &'static str,
     nanoda_stack_size_bytes: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -236,16 +243,21 @@ pub struct VerifiedSymbolReceiptsSummary {
 impl VerifiedSymbolReceiptsSummary {
     pub fn bundle_blake3(&self) -> &str { &self.bundle_blake3 }
     pub const fn exported_symbol_count(&self) -> usize { self.exported_symbol_count }
-    pub const fn verified_symbol_count(&self) -> usize { self.verified_symbol_count }
+    /// Symbols with a structurally validated, byte-bound receipt. This is not a proof verdict.
+    pub const fn receipt_bound_symbol_count(&self) -> usize { self.receipt_bound_symbol_count }
+    /// Symbols whose statement export passed the pinned live replay. Diagnostics only.
+    pub const fn replayed_symbol_count(&self) -> usize { self.replayed_symbol_count }
     pub const fn all_exported_symbols_bound(&self) -> bool { self.all_exported_symbols_bound }
     pub const fn live_replayed(&self) -> bool { self.live_replayed }
+    /// True whenever live replay ran: the replay is a statement check, not proof admission.
+    pub const fn replay_is_diagnostic_only(&self) -> bool { self.replay_is_diagnostic_only }
     pub fn pinned_kernel_sha256s(&self) -> Option<&VerifiedReplayKernelPins> { self.pinned_kernel_sha256s.as_ref() }
     pub fn symbols(&self) -> &[VerifiedSymbolReceiptEntry] { &self.symbols }
 }
 
 fn verify_symbol_receipt_bundle(
     raw_json: &str,
-    envelope_inputs: &BoundaryPackageSigningInputs,
+    envelope_inputs: &VerifiedPackageIdentity,
     exported_symbols: &BTreeMap<String, ([u8; 32], usize, u64)>,
     pubkey: &LmsPublicKey,
     mut live_replay: Option<(&PackageSoLiveReplayConfig, &mut VerifiedPinnedReplayKernels)>,
@@ -293,18 +305,13 @@ fn verify_symbol_receipt_bundle(
     let b_so = decode_strict_hex_32(&so_blake3, "so_blake3")?;
     let b_digest = decode_strict_hex_32(&bundle_blake3, "bundle_blake3")?;
 
-    let BoundaryPackageSigningInputs {
+    let VerifiedPackageIdentity {
         spec_id: env_spec,
         contract_id: env_contract,
         abi_id: env_abi,
-        dossier_blake3: _,
         so_blake3: env_so,
-        impl_cert_blake3: _,
-        merkle_v2_blake3: _,
         static_stack_bound_bytes: _,
-        receipt_blake3: _,
         symbol_text_blake3: _,
-        claim_id: _,
     } = *envelope_inputs;
 
     if b_spec != env_spec || b_contract != env_contract || b_abi != env_abi || b_so != env_so {
@@ -541,15 +548,18 @@ fn verify_symbol_receipt_bundle(
     let all_live_replayed = live_replay.is_some()
         && !verified_entries.is_empty()
         && verified_entries.iter().all(|e| e.live_replayed);
-    let pinned_kernel_sha256s = live_replay.map(|(_, k)| k.pins());
+    let replayed_symbol_count = verified_entries.iter().filter(|e| e.live_replayed).count();
+    let pinned_kernel_sha256s = live_replay.as_ref().map(|(_, k)| k.pins());
 
     Ok(VerifiedSymbolReceiptsSummary {
         bundle_schema: schema,
         bundle_blake3,
         exported_symbol_count: exported_symbols.len(),
-        verified_symbol_count: verified_entries.len(),
+        receipt_bound_symbol_count: verified_entries.len(),
+        replayed_symbol_count,
         all_exported_symbols_bound: true,
         live_replayed: all_live_replayed,
+        replay_is_diagnostic_only: live_replay.is_some(),
         trust_model: RELEASE_TRUST_MODEL,
         nanoda_stack_size_bytes: RELEASE_NANODA_STACK_BYTES,
         pinned_kernel_sha256s,
@@ -594,7 +604,20 @@ pub fn verify_package_so_with_live_replay(
         )?),
         None => None,
     };
-    Ok(build_package_verdict(schema_str, &inputs, audited, leaf_q, pubkey_b3, summary))
+    if live_replay.is_some() && !summary.as_ref().is_some_and(VerifiedSymbolReceiptsSummary::live_replayed) {
+        return Err(werr(
+            "E_WITNESS_LIVE_REPLAY_REQUIRED",
+            "live replay requested but not every exported symbol was replayed",
+        ));
+    }
+    let verdict = build_package_verdict(schema_str, &inputs, audited, leaf_q, pubkey_b3, summary);
+    if verdict.admitted() || verdict.verified() {
+        return Err(werr(
+            "E_WITNESS_VERDICT_ESCALATION",
+            "package verification cannot admit a consumer-owned proof obligation",
+        ));
+    }
+    Ok(verdict)
 }
 
 /// Explicit policy selecting whether [`verify_package_so_with_receipts`] requires live replay

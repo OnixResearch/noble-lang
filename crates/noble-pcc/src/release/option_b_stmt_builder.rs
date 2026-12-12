@@ -14,8 +14,9 @@ use super::check::decode_hex_32;
 use super::custody::ReleaseDenial;
 use super::option_b_sandbox::{
     OptionBExpectedDef, OptionBExpectedDefValue, OptionBExprAst, OptionBStatementAuthority,
-    OptionBTargetBinding,
+    OptionBTargetBinding, encode_hex32,
 };
+use super::receipt::VerificationDepth;
 
 /// Closed enum specifying whether the exported artifact byte list is a flat `List UInt8` or
 /// chunked `List (List UInt8)` flattened via `List.flatten UInt8`.
@@ -45,12 +46,17 @@ pub enum OptionBProgBindingMode {
     CompanionProgEq { theorem_name: String },
 }
 
-/// Consumer-pinned behavioral specification binding required to earn `VerificationDepth::SpecVerified`
-/// (Soundness Audit H1).
+/// Frozen pure definition over four registers and memory. The signed target refers to
+/// its content-addressed name, so substituting a different value requires a new signature.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BehavioralSpecPin {
-    pub def_or_thm_name: String,
     pub expected_ast_blake3: [u8; 32],
+}
+
+impl BehavioralSpecPin {
+    pub fn definition_name(&self) -> String {
+        format!("NobleSpec.h{}", encode_hex32(&self.expected_ast_blake3))
+    }
 }
 
 /// Closed enum of supported consumer-owned Option B theorem shapes (`X86_64StoreWorldSem` and
@@ -80,7 +86,7 @@ pub struct ConsumerStoreWorldSpec<'a> {
     pub entry_pre_def_name: &'a str,
     pub max_stack_bytes: u64,
     pub prog_binding_mode: OptionBProgBindingMode,
-    pub nonvacuous_theorem_name: Option<&'a str>,
+    pub nonvacuous_theorem_name: &'a str,
     pub behavioral_spec: Option<&'a BehavioralSpecPin>,
 }
 
@@ -89,7 +95,8 @@ pub struct ConsumerStoreWorldSpec<'a> {
 pub struct ConsumerBuiltObligation {
     binding: OptionBTargetBinding,
     expected_theorem_ast: OptionBExprAst,
-    authority: OptionBStatementAuthority,
+    depth: VerificationDepth,
+    pub(super) max_stack_bytes: u64,
 }
 
 impl ConsumerBuiltObligation {
@@ -102,8 +109,9 @@ impl ConsumerBuiltObligation {
     }
 
     pub const fn authority(&self) -> OptionBStatementAuthority {
-        self.authority
+        OptionBStatementAuthority::ConsumerGenerated
     }
+    pub(super) const fn depth(&self) -> VerificationDepth { self.depth }
 }
 
 fn c(name: &str) -> OptionBExprAst {
@@ -685,41 +693,7 @@ pub fn build_store_world_prog_eq_companion_ast(
 ) -> Result<OptionBExprAst, ReleaseDenial> {
     let parsed_prog_ast = store_world_prog_to_optb_ast(parsed)?;
     let nil_link = app(c("List.nil"), vec![c("X86_64CallLinkSem.LinkEntry")]);
-    let spec_ty = prod_ty(bv64_ty(), c("NobleMemSem.Mem"));
-    let eval_lhs = app(
-        c("X86_64StoreWorldSem.evalStoreWorldProg"),
-        vec![
-            c(prog_def_name),
-            nil_link.clone(),
-            OptionBExprAst::BVar(4),
-            OptionBExprAst::BVar(3),
-            OptionBExprAst::BVar(2),
-            OptionBExprAst::BVar(1),
-            OptionBExprAst::BVar(0),
-        ],
-    );
-    let eval_rhs = app(
-        c("X86_64StoreWorldSem.evalStoreWorldProg"),
-        vec![
-            parsed_prog_ast.clone(),
-            nil_link.clone(),
-            OptionBExprAst::BVar(4),
-            OptionBExprAst::BVar(3),
-            OptionBExprAst::BVar(2),
-            OptionBExprAst::BVar(1),
-            OptionBExprAst::BVar(0),
-        ],
-    );
-    let eval_eq = forall_e(
-        bv64_ty(),
-        forall_e(
-            bv64_ty(),
-            forall_e(
-                bv64_ty(),
-                forall_e(bv64_ty(), forall_e(c("NobleMemSem.Mem"), eq_ast(spec_ty, eval_lhs, eval_rhs))),
-            ),
-        ),
-    );
+    let eval_eq = universal_result_eq(prog_def_name, evaluator(parsed_prog_ast.clone()));
     let step_lhs = app(
         c("X86_64StoreWorldSem.swStepBound"),
         vec![c(prog_def_name), nil_link.clone(), OptionBExprAst::BVar(0)],
@@ -732,25 +706,29 @@ pub fn build_store_world_prog_eq_companion_ast(
     Ok(app(c("And"), vec![eval_eq, step_eq]))
 }
 
-/// Consumer-owned builder for the `NobleOptionBTactics.NobleNonVacuous` entry precondition witness AST.
+fn evaluator(prog: OptionBExprAst) -> OptionBExprAst {
+    let links = app(c("List.nil"), vec![c("X86_64CallLinkSem.LinkEntry")]);
+    app(c("X86_64StoreWorldSem.evalStoreWorldProg"), vec![prog, links])
+}
+
+/// Both functions receive exactly the same inputs; equality includes the final memory.
+fn universal_result_eq(prog: &str, rhs: OptionBExprAst) -> OptionBExprAst {
+    let apply = |f| app(f, (0..5).rev().map(OptionBExprAst::BVar).collect());
+    let ty = prod_ty(bv64_ty(), c("NobleMemSem.Mem"));
+    let eq = eq_ast(ty, apply(evaluator(c(prog))), apply(rhs));
+    (0..4).fold(forall_e(c("NobleMemSem.Mem"), eq), |body, _| forall_e(bv64_ty(), body))
+}
+
+/// Construct an existential at exactly the minimum allowed stack size. No user predicate wrapper.
 pub fn build_store_world_nonvacuous_companion_ast(
     entry_pre_def_name: &str,
     max_stack_bytes: u64,
 ) -> OptionBExprAst {
-    let init_field = |field: &str, expr: OptionBExprAst| {
-        app(c(&format!("X86_64MemSem.MemAbiInitState.{field}")), vec![expr])
+    let init_field = |field: &str| {
+        app(c(&format!("X86_64MemSem.MemAbiInitState.{field}")), vec![OptionBExprAst::BVar(1)])
     };
     let list_mr = app(c("List"), vec![c("NobleMemSem.MemRange")]);
-    let inner_prod = prod_ty(list_mr.clone(), c("Nat"));
-    let outer_prod = prod_ty(c("X86_64MemSem.MemAbiInitState"), inner_prod.clone());
-    let p_fst = || {
-        app(c("Prod.fst"), vec![c("X86_64MemSem.MemAbiInitState"), inner_prod.clone(), OptionBExprAst::BVar(0)])
-    };
-    let p_snd = || {
-        app(c("Prod.snd"), vec![c("X86_64MemSem.MemAbiInitState"), inner_prod.clone(), OptionBExprAst::BVar(0)])
-    };
-    let p_snd_fst = || app(c("Prod.fst"), vec![list_mr.clone(), c("Nat"), p_snd()]);
-    let p_snd_snd = || app(c("Prod.snd"), vec![list_mr.clone(), c("Nat"), p_snd()]);
+    let exists = |ty: OptionBExprAst, body| app(c("Exists"), vec![ty.clone(), lam(ty, body)]);
 
     let nv_body = and_chain(vec![
         eq_ast(
@@ -762,23 +740,22 @@ pub fn build_store_world_nonvacuous_companion_ast(
                     c("Nat"),
                     c("Nat"),
                     app(c("instHMod"), vec![c("Nat"), c("Nat.instMod")]),
-                    app(c("BitVec.toNat"), vec![nat_lit("64"), init_field("rsp0", p_fst())]),
+                    app(c("BitVec.toNat"), vec![nat_lit("64"), init_field("rsp0")]),
                     nat_lit("16"),
                 ],
             ),
             nat_lit("8"),
         ),
-        le_nat(nat_u64(max_stack_bytes), p_snd_snd()),
         app(
             c("X86_64CallLinkSem.StackMemDisjoint"),
-            vec![init_field("rsp0", p_fst()), p_snd_snd(), init_field("readable", p_fst()), p_snd_fst()],
+            vec![init_field("rsp0"), nat_u64(max_stack_bytes), init_field("readable"), OptionBExprAst::BVar(0)],
         ),
         app(
             c("X86_64StoreWorldSem.SWEntryPreSat"),
-            vec![c(entry_pre_def_name), p_fst(), p_snd_fst()],
+            vec![c(entry_pre_def_name), OptionBExprAst::BVar(1), OptionBExprAst::BVar(0)],
         ),
     ]);
-    app(c("NobleOptionBTactics.NobleNonVacuous"), vec![outer_prod.clone(), lam(outer_prod, nv_body)])
+    exists(c("X86_64MemSem.MemAbiInitState"), exists(list_mr, nv_body))
 }
 
 /// Derive BOTH `OptionBTargetBinding` (with all consumer-derived `expected_defs`) AND the exact
@@ -810,6 +787,7 @@ pub fn build_consumer_store_world_obligation(
         ("artifact_def_name", artifact_def_name),
         ("prog_def_name", prog_def_name),
         ("entry_pre_def_name", entry_pre_def_name),
+        ("nonvacuous_theorem_name", nonvacuous_theorem_name),
     ] {
         if val.trim().is_empty() {
             return Err(ReleaseDenial::new(
@@ -860,36 +838,13 @@ pub fn build_consumer_store_world_obligation(
             });
         }
     }
-    if let Some(nv_thm) = nonvacuous_theorem_name {
-        if nv_thm.trim().is_empty() {
-            return Err(ReleaseDenial::new(
-                "E_OPTB_INVALID_IDENTIFIER",
-                "nonvacuous_theorem_name must be non-empty when supplied",
-            ));
-        }
-        expected_defs.push(OptionBExpectedDef {
-            name: nv_thm.to_string(),
-            expected: OptionBExpectedDefValue::CompanionTheoremAst(
-                build_store_world_nonvacuous_companion_ast(entry_pre_def_name, max_stack_bytes),
-            ),
-        });
-    }
-    if let Some(BehavioralSpecPin { def_or_thm_name, expected_ast_blake3 }) = behavioral_spec {
-        if def_or_thm_name.trim().is_empty() {
-            return Err(ReleaseDenial::new(
-                "E_OPTB_INVALID_IDENTIFIER",
-                "behavioral_spec.def_or_thm_name must be non-empty",
-            ));
-        }
-        expected_defs.push(OptionBExpectedDef {
-            name: def_or_thm_name.clone(),
-            expected: OptionBExpectedDefValue::BehavioralSpecAstDigest {
-                expected_ast_blake3: *expected_ast_blake3,
-            },
-        });
-    }
-
-    let expected_theorem_ast = build_store_world_pcc_sound_stmt_ast(
+    expected_defs.push(OptionBExpectedDef {
+        name: nonvacuous_theorem_name.to_string(),
+        expected: OptionBExpectedDefValue::CompanionTheoremAst(
+            build_store_world_nonvacuous_companion_ast(entry_pre_def_name, max_stack_bytes),
+        ),
+    });
+    let translation = build_store_world_pcc_sound_stmt_ast(
         prog_def_name,
         entry_pre_def_name,
         artifact_def_name,
@@ -897,6 +852,18 @@ pub fn build_consumer_store_world_obligation(
         max_stack_bytes,
     );
 
+    let (expected_theorem_ast, depth) = match behavioral_spec {
+        None => (translation, VerificationDepth::CompilationVerified),
+        Some(pin) => {
+            let expected_ast_blake3 = pin.expected_ast_blake3;
+            let name = pin.definition_name();
+            let bridge = universal_result_eq(prog_def_name, c(&name));
+            expected_defs.push(OptionBExpectedDef {
+                name, expected: OptionBExpectedDefValue::BehavioralSpecAstDigest { expected_ast_blake3 },
+            });
+            (app(c("And"), vec![translation, bridge]), VerificationDepth::SpecVerified)
+        }
+    };
     Ok(ConsumerBuiltObligation {
         binding: OptionBTargetBinding {
             spec_id,
@@ -908,7 +875,8 @@ pub fn build_consumer_store_world_obligation(
             expected_defs,
         },
         expected_theorem_ast,
-        authority: OptionBStatementAuthority::ConsumerGenerated,
+        depth,
+        max_stack_bytes,
     })
 }
 
@@ -933,7 +901,7 @@ fn add_const_demo(buf.u8 %dst, %a: i64, %b: i64, %c: i64) -> i64 {
             &BuiltinCalleeResolver::with_builtin_proved_kernels(),
         )
         .expect("parse sample StoreWorld SSA");
-        let built = build_consumer_store_world_obligation(&ConsumerStoreWorldSpec {
+        let mut spec = ConsumerStoreWorldSpec {
             parsed_ssa: &parsed,
             spec_id: [0x11u8; 32],
             contract_id: [0x22u8; 32],
@@ -947,10 +915,21 @@ fn add_const_demo(buf.u8 %dst, %a: i64, %b: i64, %c: i64) -> i64 {
             entry_pre_def_name: "Demo.entryPre",
             max_stack_bytes: 128,
             prog_binding_mode: OptionBProgBindingMode::DirectExactDef,
-            nonvacuous_theorem_name: Some("Demo.nonvacuous"),
+            nonvacuous_theorem_name: "Demo.nonvacuous",
             behavioral_spec: None,
-        })
-        .expect("build consumer StoreWorld obligation");
+        };
+        let built = build_consumer_store_world_obligation(&spec).expect("translation");
+        assert_eq!(built.depth(), VerificationDepth::CompilationVerified);
+        let pin = BehavioralSpecPin { expected_ast_blake3: [0xa5; 32] };
+        spec.behavioral_spec = Some(&pin);
+        let strong = build_consumer_store_world_obligation(&spec).expect("refinement");
+        assert_eq!(strong.depth(), VerificationDepth::SpecVerified);
+        assert_eq!(strong.expected_theorem_ast(), &app(c("And"), vec![
+            built.expected_theorem_ast().clone(),
+            universal_result_eq("Demo.prog", c(&format!("NobleSpec.h{}", "a5".repeat(32)))),
+        ]));
+        spec.nonvacuous_theorem_name = "";
+        assert_eq!(build_consumer_store_world_obligation(&spec).unwrap_err().code, "E_OPTB_INVALID_IDENTIFIER");
 
         assert_eq!(built.authority(), OptionBStatementAuthority::ConsumerGenerated);
         assert_eq!(built.binding().expected_defs.len(), 4);

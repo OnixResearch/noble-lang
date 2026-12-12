@@ -13,9 +13,9 @@ use std::collections::BTreeMap;
 
 use noble_embed::npkg::{
     load_verified_npkg, parse_pinned_spec_manifest_for_embed, EmbedAuthPolicy, HostIsaCaps,
-    PinnedSymbolCode, ELF_MACHINE_X86_64, NPKG_FLAG_ELF_DYN, NPKG_FLAG_HAS_EXEC_TEXT,
-    NPKG_HEADER_HASH_COVERED, NPKG_HEADER_SIZE, NPKG_MAGIC, NPKG_PINNED_SPEC_MANIFEST_SCHEMA,
-    NPKG_PINNED_SPEC_MANIFEST_SCHEMA_V1, NPKG_VERSION,
+    PinnedSymbolCode, ELF_MACHINE_X86_64, NPKG_AUTHENTICATED_BYTES_TIER, NPKG_FLAG_ELF_DYN,
+    NPKG_FLAG_HAS_EXEC_TEXT, NPKG_HEADER_HASH_COVERED, NPKG_HEADER_SIZE, NPKG_MAGIC,
+    NPKG_PINNED_SPEC_MANIFEST_SCHEMA, NPKG_PINNED_SPEC_MANIFEST_SCHEMA_V1, NPKG_VERSION,
 };
 use noble_pcc::pqc_lms::encode_hex;
 
@@ -218,9 +218,15 @@ fn release_layout_matching_v2_pins_is_admitted() {
     .expect("release layout matches the consumer's pins");
     assert_eq!(binding.auth_mode(), "keyless_pinned_spec");
     assert_eq!(binding.unverified_text_bytes(), 0);
-    assert_eq!(binding.lookup_symbol("entry").expect("entry").exec_offset(), 0);
     assert_eq!(
-        binding.lookup_symbol("helper").expect("helper").exec_offset(),
+        binding.lookup_symbol("entry").expect("entry").exec_offset(),
+        0
+    );
+    assert_eq!(
+        binding
+            .lookup_symbol("helper")
+            .expect("helper")
+            .exec_offset(),
         RELEASE_HELPER_OFFSET
     );
 
@@ -282,14 +288,20 @@ fn identical_symbol_bytes_at_shifted_offsets_are_rejected() {
         )
         .expect("shifted package is well formed and keeps every symbol's bytes");
         assert_eq!(
-            as_built.lookup_symbol("helper").expect("helper").text_blake3(),
+            as_built
+                .lookup_symbol("helper")
+                .expect("helper")
+                .text_blake3(),
             encode_hex(blake3::hash(&HELPER).as_bytes())
         );
 
         // The consumer's release pins name the offsets too, so the re-laid-out package is refused.
         let err = load_verified_npkg(&package, &release_policy(), HostIsaCaps::x86_64_baseline())
             .expect_err("moved symbol must fail closed");
-        assert_eq!(err.code, "E_EMBED_NPKG_SYMBOL_OFFSET_MISMATCH", "helper at {shifted_offset}");
+        assert_eq!(
+            err.code, "E_EMBED_NPKG_SYMBOL_OFFSET_MISMATCH",
+            "helper at {shifted_offset}"
+        );
     }
 }
 
@@ -302,7 +314,10 @@ fn v1_pin_files_are_refused() {
             "helper": encode_hex(blake3::hash(&HELPER).as_bytes())
         }
     });
-    assert_eq!(parse_error_code("v1", &v1), "E_EMBED_PINNED_SPEC_V1_REJECTED");
+    assert_eq!(
+        parse_error_code("v1", &v1),
+        "E_EMBED_PINNED_SPEC_V1_REJECTED"
+    );
 }
 
 #[test]
@@ -314,22 +329,35 @@ fn v2_pin_file_parsing_fails_closed() {
         .as_object_mut()
         .expect("helper entry")
         .remove("exec_offset");
-    assert_eq!(parse_error_code("missing exec_offset", &no_offset), "E_EMBED_PINNED_SPEC_INVALID");
+    assert_eq!(
+        parse_error_code("missing exec_offset", &no_offset),
+        "E_EMBED_PINNED_SPEC_INVALID"
+    );
 
     let mut no_spec_id = release.clone();
     no_spec_id["symbols"]["entry"]
         .as_object_mut()
         .expect("entry entry")
         .remove("spec_id");
-    assert_eq!(parse_error_code("missing spec_id", &no_spec_id), "E_EMBED_PINNED_SPEC_INVALID");
+    assert_eq!(
+        parse_error_code("missing spec_id", &no_spec_id),
+        "E_EMBED_PINNED_SPEC_INVALID"
+    );
 
     let mut unknown_field = release.clone();
     unknown_field["symbols"]["entry"]["size_bytes"] = serde_json::json!(6);
-    assert_eq!(parse_error_code("unknown symbol field", &unknown_field), "E_EMBED_PINNED_SPEC_INVALID");
+    assert_eq!(
+        parse_error_code("unknown symbol field", &unknown_field),
+        "E_EMBED_PINNED_SPEC_INVALID"
+    );
 
     let mut bare_digest = release.clone();
-    bare_digest["symbols"]["entry"] = serde_json::json!(encode_hex(blake3::hash(&ENTRY).as_bytes()));
-    assert_eq!(parse_error_code("v1-style bare digest", &bare_digest), "E_EMBED_PINNED_SPEC_INVALID");
+    bare_digest["symbols"]["entry"] =
+        serde_json::json!(encode_hex(blake3::hash(&ENTRY).as_bytes()));
+    assert_eq!(
+        parse_error_code("v1-style bare digest", &bare_digest),
+        "E_EMBED_PINNED_SPEC_INVALID"
+    );
 
     let bad_offsets = [
         serde_json::json!(-1),
@@ -341,29 +369,118 @@ fn v2_pin_file_parsing_fails_closed() {
         let mut bad = release.clone();
         bad["symbols"]["helper"]["exec_offset"] = bad_offset.clone();
         let case = format!("exec_offset {bad_offset}");
-        assert_eq!(parse_error_code(&case, &bad), "E_EMBED_PINNED_SPEC_INVALID", "{case}");
+        assert_eq!(
+            parse_error_code(&case, &bad),
+            "E_EMBED_PINNED_SPEC_INVALID",
+            "{case}"
+        );
     }
 
     let mut not_hex = release.clone();
     not_hex["symbols"]["entry"]["artifact_blake3"] = serde_json::json!("zz".repeat(32));
-    assert_eq!(parse_error_code("non-hex artifact_blake3", &not_hex), "E_EMBED_INVALID_DIGEST");
+    assert_eq!(
+        parse_error_code("non-hex artifact_blake3", &not_hex),
+        "E_EMBED_INVALID_DIGEST"
+    );
 
     let mut short_spec = release.clone();
     short_spec["symbols"]["entry"]["spec_id"] = serde_json::json!("11");
-    assert_eq!(parse_error_code("short spec_id", &short_spec), "E_EMBED_INVALID_DIGEST");
+    assert_eq!(
+        parse_error_code("short spec_id", &short_spec),
+        "E_EMBED_INVALID_DIGEST"
+    );
 
     let mut v3 = release.clone();
     v3["schema"] = serde_json::json!("noble-pinned-spec-manifest/v3");
-    assert_eq!(parse_error_code("v3 schema", &v3), "E_EMBED_PINNED_SPEC_INVALID");
+    assert_eq!(
+        parse_error_code("v3 schema", &v3),
+        "E_EMBED_PINNED_SPEC_INVALID"
+    );
 
     let mut empty = release.clone();
     empty["symbols"] = serde_json::json!({});
-    assert_eq!(parse_error_code("empty symbols", &empty), "E_EMBED_PINNED_SPEC_EMPTY");
+    assert_eq!(
+        parse_error_code("empty symbols", &empty),
+        "E_EMBED_PINNED_SPEC_EMPTY"
+    );
 
-    let duplicate_key = release
-        .to_string()
-        .replacen("\"exec_offset\":0", "\"exec_offset\":0,\"exec_offset\":0", 1);
-    assert_ne!(duplicate_key, release.to_string(), "fixture must contain the duplicated key");
-    let err = parse_pinned_spec_manifest_for_embed(&duplicate_key, SPEC_ID).expect_err("duplicate key");
+    let duplicate_key = release.to_string().replacen(
+        "\"exec_offset\":0",
+        "\"exec_offset\":0,\"exec_offset\":0",
+        1,
+    );
+    assert_ne!(
+        duplicate_key,
+        release.to_string(),
+        "fixture must contain the duplicated key"
+    );
+    let err =
+        parse_pinned_spec_manifest_for_embed(&duplicate_key, SPEC_ID).expect_err("duplicate key");
     assert_eq!(err.code, "E_EMBED_DUPLICATE_JSON_KEY");
+}
+
+#[test]
+fn v2_receipts_declaration_and_null_spec_ids_never_elevate() {
+    let mut pins = release_pin_file();
+    let bundle = "ab".repeat(32);
+    pins["witness"] = serde_json::json!("symbol_receipts");
+    pins["symbol_receipts_blake3"] = serde_json::json!(bundle);
+    pins["symbols"]["helper"]["spec_id"] = serde_json::json!(null);
+
+    let policy = parse_pinned_spec_manifest_for_embed(&pins.to_string(), SPEC_ID)
+        .expect("receipts declaration and null spec_id parse");
+    let EmbedAuthPolicy::KeylessPinnedSpecWithReceipts {
+        declared_symbol_receipts_blake3,
+        ..
+    } = &policy
+    else {
+        panic!("witness=symbol_receipts must parse as KeylessPinnedSpecWithReceipts");
+    };
+    assert_eq!(encode_hex(declared_symbol_receipts_blake3), bundle);
+
+    let binding = load_verified_npkg(
+        &package_with_helper_at(RELEASE_HELPER_OFFSET),
+        &policy,
+        HostIsaCaps::x86_64_baseline(),
+    )
+    .expect("the same byte pins load with a receipts declaration");
+    assert_eq!(
+        binding.declared_symbol_receipts_blake3(),
+        Some(bundle.as_str())
+    );
+    assert_eq!(
+        binding.evidence_depth().as_str(),
+        NPKG_AUTHENTICATED_BYTES_TIER
+    );
+    assert!(!binding.admitted());
+    assert!(!binding.verified());
+    assert!(!binding.live_replayed());
+    assert!(!binding.independent_kernel_verified());
+}
+
+#[test]
+fn v2_witness_modes_fail_closed() {
+    let release = release_pin_file();
+
+    let mut missing_bundle = release.clone();
+    missing_bundle["witness"] = serde_json::json!("symbol_receipts");
+    assert_eq!(
+        parse_error_code("symbol_receipts without bundle digest", &missing_bundle),
+        "E_EMBED_PINNED_SPEC_INVALID"
+    );
+
+    let mut none_with_bundle = release.clone();
+    none_with_bundle["witness"] = serde_json::json!("none");
+    none_with_bundle["symbol_receipts_blake3"] = serde_json::json!("ab".repeat(32));
+    assert_eq!(
+        parse_error_code("witness none with bundle digest", &none_with_bundle),
+        "E_EMBED_PINNED_SPEC_INVALID"
+    );
+
+    let mut unknown = release;
+    unknown["witness"] = serde_json::json!("trust_me");
+    assert_eq!(
+        parse_error_code("unknown witness mode", &unknown),
+        "E_EMBED_PINNED_SPEC_INVALID"
+    );
 }

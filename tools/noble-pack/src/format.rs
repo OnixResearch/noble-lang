@@ -28,6 +28,21 @@ pub const NPKG_FAT_METADATA_SCHEMA: &str = "npkg-fat-metadata/v1";
 pub const NFAT_PAYLOAD_MAGIC: [u8; 8] = *b"NFAT\x01\x00\x00\x00";
 pub const NFAT_PAYLOAD_HEADER_SIZE: usize = 16;
 pub const NFAT_SLICE_RECORD_SIZE: usize = 64;
+/// Explicit non-certificate distribution: the package carries bytes and identities, not a
+/// theorem. This is the only evidence class the packer itself can honestly name.
+pub const AUTHENTICATED_BYTES_TIER: &str = "AUTHENTICATED_BYTES";
+/// Evidence a [`VerifiedNpkg`] actually carries: complete container integrity. The packer does
+/// not authenticate against a key or a pin, so it cannot claim `AUTHENTICATED_BYTES` itself.
+pub const CONTAINER_INTEGRITY_ONLY_EVIDENCE: &str = "CONTAINER_INTEGRITY_ONLY";
+/// Verification-tier strings a producer may declare in metadata. They are declarations only;
+/// the loader and verifier never promote them to evidence.
+pub const DECLARABLE_VERIFICATION_TIERS: [&str; 5] = [
+    AUTHENTICATED_BYTES_TIER,
+    "T1_NATIVE_BYTES",
+    "T1_RTL_HARDWARE",
+    "T2_PORTABLE_BYTECODE",
+    "T3_ACCEL_IR",
+];
 
 pub const FLAG_HAS_EXEC_TEXT: u32 = 1 << 0;
 pub const FLAG_HAS_WITNESS: u32 = 1 << 1;
@@ -83,6 +98,8 @@ pub struct NpkgSymbolEntry {
     pub size: u32,
     pub stack_bound: u32,
     pub isa: String,
+    /// BLAKE3 recomputed from the actual `exec_text` bytes at `[offset..offset+size)`.
+    pub text_blake3: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,6 +120,16 @@ pub struct NpkgMetadataSymbol {
     pub lean_proof: Option<String>,
     #[serde(default)]
     pub lean_def: Option<String>,
+    /// Optional per-symbol tier declaration. Untrusted; never raises the evidence class.
+    #[serde(default)]
+    pub verification_tier: Option<String>,
+    /// Optional producer-declared evidence scope string (untrusted).
+    #[serde(default)]
+    pub evidence_scope: Option<String>,
+    /// Only `None`/`Some(false)` is accepted: this format carries no consumer proof, so a
+    /// self-declared semantic admission cannot be substantiated.
+    #[serde(default)]
+    pub semantic_admission: Option<bool>,
 }
 
 /// Per-ISA verified slice descriptor inside a multi-ISA fat `.npkg` metadata block.
@@ -141,8 +168,42 @@ pub struct VerifiedIsaSlice {
     payload_offset: u64,
     payload_size_bytes: u64,
     stack_bound_bytes: u32,
-    verification_tier: String,
+    declared_verification_tier: String,
+    span_coverage: Option<VerifiedNpkgSpanCoverage>,
     symbols: Vec<NpkgSymbolEntry>,
+}
+
+/// Recomputed native symbol-span byte coverage for one verified ISA slice.
+/// `unverified_bytes` is always `0` in a successfully verified package; `padding_bytes` is
+/// bounded alignment padding and is deliberately reported apart from symbol bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct VerifiedNpkgSpanCoverage {
+    exec_text_bytes: u64,
+    symbol_bytes: u64,
+    padding_bytes: u64,
+    unverified_bytes: u64,
+}
+
+impl VerifiedNpkgSpanCoverage {
+    pub const fn exec_text_bytes(&self) -> u64 {
+        self.exec_text_bytes
+    }
+
+    pub const fn symbol_bytes(&self) -> u64 {
+        self.symbol_bytes
+    }
+
+    pub const fn padding_bytes(&self) -> u64 {
+        self.padding_bytes
+    }
+
+    pub const fn unverified_bytes(&self) -> u64 {
+        self.unverified_bytes
+    }
+
+    pub const fn complete(&self) -> bool {
+        self.unverified_bytes == 0
+    }
 }
 
 impl VerifiedIsaSlice {
@@ -194,8 +255,14 @@ impl VerifiedIsaSlice {
         self.stack_bound_bytes
     }
 
-    pub fn verification_tier(&self) -> &str {
-        &self.verification_tier
+    /// Producer-declared tier. Untrusted metadata; never raises the evidence class.
+    pub fn declared_verification_tier(&self) -> &str {
+        &self.declared_verification_tier
+    }
+
+    /// Recomputed symbol-span coverage for a native slice; `None` for wasm32.
+    pub fn span_coverage(&self) -> Option<&VerifiedNpkgSpanCoverage> {
+        self.span_coverage.as_ref()
     }
 
     pub fn symbols(&self) -> &[NpkgSymbolEntry] {
@@ -212,6 +279,12 @@ pub struct NpkgMetadata {
     pub git_commit: Option<String>,
     #[serde(default = "default_verification_tier")]
     pub verification_tier: String,
+    /// Optional producer-declared evidence scope string (untrusted).
+    #[serde(default)]
+    pub evidence_scope: Option<String>,
+    /// Only `None`/`Some(false)` is accepted.
+    #[serde(default)]
+    pub semantic_admission: Option<bool>,
     #[serde(default = "default_isa")]
     pub isa_required: String,
     pub spec_id: String,
@@ -228,7 +301,7 @@ pub struct NpkgMetadata {
 }
 
 fn default_verification_tier() -> String {
-    "T1_NATIVE_BYTES".to_string()
+    AUTHENTICATED_BYTES_TIER.to_string()
 }
 
 fn default_isa() -> String {
@@ -251,6 +324,17 @@ pub struct VerifiedNpkg {
 }
 
 impl VerifiedNpkg {
+    /// Evidence this parsed container actually carries. The packer's parser checks structural
+    /// and BLAKE3 integrity only; it does not authenticate a key or a consumer pin.
+    pub const fn evidence_depth(&self) -> &'static str {
+        CONTAINER_INTEGRITY_ONLY_EVIDENCE
+    }
+
+    /// Producer-declared metadata tier. Untrusted; never evidence.
+    pub fn declared_verification_tier(&self) -> &str {
+        &self.metadata.verification_tier
+    }
+
     pub fn header(&self) -> &NpkgHeader {
         &self.header
     }
@@ -278,7 +362,9 @@ impl VerifiedNpkg {
             if host_caps.supports(slice.isa_profile) {
                 let replace = match best {
                     None => true,
-                    Some(cur) => slice.isa_profile.priority_rank() > cur.isa_profile.priority_rank(),
+                    Some(cur) => {
+                        slice.isa_profile.priority_rank() > cur.isa_profile.priority_rank()
+                    }
                 };
                 if replace {
                     best = Some(slice);
@@ -330,37 +416,73 @@ impl VerifiedNpkg {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NpkgError {
-    TooShort { len: usize },
-    FileTooLarge { len: usize },
+    TooShort {
+        len: usize,
+    },
+    FileTooLarge {
+        len: usize,
+    },
     BadMagic,
     UnsupportedVersion(u32),
     UnknownFlags(u32),
     InconsistentFlags(&'static str),
     NonZeroReserved,
-    LengthMismatch { expected: u64, actual: usize },
+    LengthMismatch {
+        expected: u64,
+        actual: usize,
+    },
     HeaderHashMismatch,
     BadSymtabEntrySize(u32),
     TooManySymbols(u32),
-    UnalignedSection { name: &'static str, offset: u64 },
-    SectionOutOfBounds { name: &'static str },
-    OverlappingRegions { first: &'static str, second: &'static str },
-    NonZeroPaddingByte { offset: usize, value: u8 },
+    UnalignedSection {
+        name: &'static str,
+        offset: u64,
+    },
+    SectionOutOfBounds {
+        name: &'static str,
+    },
+    OverlappingRegions {
+        first: &'static str,
+        second: &'static str,
+    },
+    NonZeroPaddingByte {
+        offset: usize,
+        value: u8,
+    },
     SectionHashMismatch(&'static str),
     ArtifactHashMismatch,
-    BadSymbolEntry { index: usize, reason: String },
+    BadSymbolEntry {
+        index: usize,
+        reason: String,
+    },
     DuplicateSymbol(String),
     InvalidMetadataJson(String),
     MetadataIdMismatch(&'static str),
-    InvalidHexHash { field: &'static str, detail: String },
+    InvalidHexHash {
+        field: &'static str,
+        detail: String,
+    },
     ElfParse(ElfError),
     PackValidation(String),
     DuplicateIsaProfile(IsaProfile),
-    SliceSpecIdMismatch { isa: IsaProfile },
-    SliceContractIdMismatch { isa: IsaProfile },
-    SliceArchMismatch { isa: IsaProfile, detail: String },
-    SliceHashMismatch { isa: IsaProfile, section: &'static str },
+    SliceSpecIdMismatch {
+        isa: IsaProfile,
+    },
+    SliceContractIdMismatch {
+        isa: IsaProfile,
+    },
+    SliceArchMismatch {
+        isa: IsaProfile,
+        detail: String,
+    },
+    SliceHashMismatch {
+        isa: IsaProfile,
+        section: &'static str,
+    },
     InvalidFatPayload(String),
     UnknownIsaProfile(String),
+    UnsupportedVerificationTier(String),
+    UnverifiedExecBytes(String),
     NoCompatibleIsa {
         host_arch: TargetArch,
         available: Vec<String>,
@@ -448,6 +570,13 @@ impl fmt::Display for NpkgError {
             Self::InvalidFatPayload(msg) => write!(f, "E_NPKG_INVALID_FAT_PAYLOAD: {msg}"),
             Self::UnknownIsaProfile(raw) => {
                 write!(f, "E_NPKG_UNKNOWN_ISA_PROFILE: unsupported ISA profile `{raw}`")
+            }
+            Self::UnsupportedVerificationTier(raw) => write!(
+                f,
+                "E_NPKG_UNSUPPORTED_VERIFICATION_TIER: `{raw}` is not a declarable tier (expected one of {DECLARABLE_VERIFICATION_TIERS:?})"
+            ),
+            Self::UnverifiedExecBytes(detail) => {
+                write!(f, "E_NPKG_UNVERIFIED_EXEC_BYTES: {detail}")
             }
             Self::NoCompatibleIsa {
                 host_arch,
@@ -782,9 +911,199 @@ fn decode_symtab(
             size,
             stack_bound,
             isa,
+            text_blake3: String::new(),
         });
     }
     Ok(out)
+}
+
+fn validate_declarable_verification_tier(raw: &str) -> Result<(), NpkgError> {
+    if DECLARABLE_VERIFICATION_TIERS.contains(&raw) {
+        Ok(())
+    } else {
+        Err(NpkgError::UnsupportedVerificationTier(raw.to_string()))
+    }
+}
+
+fn reject_self_declared_admission(field: &str, value: Option<bool>) -> Result<(), NpkgError> {
+    if value == Some(true) {
+        return Err(NpkgError::PackValidation(format!(
+            "E_NPKG_SELF_DECLARED_ADMISSION: {field}=true is unsubstantiated; this format carries \
+             authenticated bytes, not a consumer proof"
+        )));
+    }
+    Ok(())
+}
+
+const MAX_EXEC_GAP_PADDING_BYTES: usize = 63;
+const X86_64_INT3: u8 = 0xCC;
+const X86_64_NOP: u8 = 0x90;
+const ARM64_NOP_BYTES: [u8; 4] = [0x1f, 0x20, 0x03, 0xd5];
+
+fn is_valid_alignment_padding(arch: TargetArch, gap: &[u8]) -> bool {
+    if gap.is_empty() {
+        return true;
+    }
+    if gap.len() > MAX_EXEC_GAP_PADDING_BYTES {
+        return false;
+    }
+    match arch {
+        TargetArch::X86_64 => gap.iter().all(|&b| b == X86_64_INT3 || b == X86_64_NOP),
+        TargetArch::Aarch64 => {
+            gap.len() % 4 == 0 && gap.chunks_exact(4).all(|c| c == ARM64_NOP_BYTES)
+        }
+        TargetArch::Wasm32 => true,
+    }
+}
+
+fn symbol_text_blake3(exec_text: &[u8], sym: &NpkgSymbolEntry) -> Result<String, NpkgError> {
+    let start = usize::try_from(sym.offset).map_err(|_| NpkgError::BadSymbolEntry {
+        index: 0,
+        reason: "offset overflow".into(),
+    })?;
+    let len = usize::try_from(sym.size).map_err(|_| NpkgError::BadSymbolEntry {
+        index: 0,
+        reason: "size overflow".into(),
+    })?;
+    let end = start
+        .checked_add(len)
+        .ok_or_else(|| NpkgError::BadSymbolEntry {
+            index: 0,
+            reason: "span overflow".into(),
+        })?;
+    let body = exec_text
+        .get(start..end)
+        .ok_or_else(|| NpkgError::BadSymbolEntry {
+            index: 0,
+            reason: format!("symbol `{}` span is outside exec_text", sym.name),
+        })?;
+    Ok(hex_encode(blake3::hash(body).as_bytes()))
+}
+
+/// Recomputes the byte coverage of `exec_slice` by `syms` whose `offset` values are absolute
+/// positions in the container's `exec_text` (`slice_exec_base` is where this slice starts).
+///
+/// Every non-symbol byte must be bounded architecture-specific alignment padding, so a package
+/// can never carry executable bytes that no symbol span accounts for.
+fn compute_native_span_coverage(
+    arch: TargetArch,
+    exec_slice: &[u8],
+    slice_exec_base: u64,
+    syms: &[NpkgSymbolEntry],
+) -> Result<VerifiedNpkgSpanCoverage, NpkgError> {
+    if syms.is_empty() {
+        return Err(NpkgError::UnverifiedExecBytes(
+            "native slice contains executable bytes with zero symbols".into(),
+        ));
+    }
+    let mut spans: Vec<(usize, usize)> = Vec::with_capacity(syms.len());
+    for sym in syms {
+        let rel_u64 = u64::from(sym.offset)
+            .checked_sub(slice_exec_base)
+            .ok_or_else(|| NpkgError::BadSymbolEntry {
+                index: 0,
+                reason: format!("symbol `{}` offset < slice exec base", sym.name),
+            })?;
+        let rel = usize::try_from(rel_u64).map_err(|_| NpkgError::BadSymbolEntry {
+            index: 0,
+            reason: "symbol offset overflow".into(),
+        })?;
+        let len = usize::try_from(sym.size).map_err(|_| NpkgError::BadSymbolEntry {
+            index: 0,
+            reason: "symbol size overflow".into(),
+        })?;
+        let end = rel
+            .checked_add(len)
+            .filter(|&e| e <= exec_slice.len())
+            .ok_or_else(|| NpkgError::BadSymbolEntry {
+                index: 0,
+                reason: format!("symbol `{}` span exceeds slice exec_text", sym.name),
+            })?;
+        spans.push((rel, end));
+    }
+    spans.sort_by_key(|&(s, e)| (s, e));
+    let mut cursor: usize = 0;
+    let mut symbol_bytes: u64 = 0;
+    for &(start, end) in &spans {
+        if start < cursor {
+            return Err(NpkgError::BadSymbolEntry {
+                index: 0,
+                reason: "overlapping symbol spans inside exec_text".into(),
+            });
+        }
+        if !is_valid_alignment_padding(arch, &exec_slice[cursor..start]) {
+            return Err(NpkgError::UnverifiedExecBytes(format!(
+                "unverified executable bytes in gap [{cursor}..{start}) (must be <= \
+                 {MAX_EXEC_GAP_PADDING_BYTES} B alignment padding)"
+            )));
+        }
+        symbol_bytes = symbol_bytes
+            .saturating_add(u64::try_from(end.saturating_sub(start)).unwrap_or(u64::MAX));
+        cursor = end;
+    }
+    if !is_valid_alignment_padding(arch, &exec_slice[cursor..]) {
+        return Err(NpkgError::UnverifiedExecBytes(format!(
+            "unverified trailing executable bytes [{cursor}..{}) (must be <= \
+             {MAX_EXEC_GAP_PADDING_BYTES} B alignment padding)",
+            exec_slice.len()
+        )));
+    }
+    let exec_text_bytes = u64::try_from(exec_slice.len()).unwrap_or(u64::MAX);
+    Ok(VerifiedNpkgSpanCoverage {
+        exec_text_bytes,
+        symbol_bytes,
+        padding_bytes: exec_text_bytes.saturating_sub(symbol_bytes),
+        unverified_bytes: 0,
+    })
+}
+
+fn validate_declared_symbol_metadata(
+    exec_text: &[u8],
+    slice_exec_base: u64,
+    text_vaddr: u64,
+    declared: &NpkgMetadataSymbol,
+    actual: &NpkgSymbolEntry,
+) -> Result<(), NpkgError> {
+    if let Some(declared_artifact) = &declared.artifact_blake3 {
+        let expected = decode_hex_32("symbol.artifact_blake3", declared_artifact)?;
+        let actual_digest = symbol_text_blake3(exec_text, actual)?;
+        let actual_bytes = decode_hex_32("symbol.text_blake3", &actual_digest)?;
+        if actual_bytes != expected {
+            return Err(NpkgError::BadSymbolEntry {
+                index: 0,
+                reason: format!(
+                    "symbol `{}` metadata artifact_blake3 disagrees with its actual executable bytes",
+                    actual.name
+                ),
+            });
+        }
+    }
+    if let Some(declared_vaddr) = declared.vaddr {
+        let rel = u64::from(actual.offset)
+            .checked_sub(slice_exec_base)
+            .ok_or_else(|| NpkgError::BadSymbolEntry {
+                index: 0,
+                reason: format!("symbol `{}` offset < slice exec base", actual.name),
+            })?;
+        let expected_vaddr =
+            text_vaddr
+                .checked_add(rel)
+                .ok_or_else(|| NpkgError::BadSymbolEntry {
+                    index: 0,
+                    reason: "symbol vaddr overflow".into(),
+                })?;
+        if declared_vaddr != expected_vaddr {
+            return Err(NpkgError::BadSymbolEntry {
+                index: 0,
+                reason: format!(
+                    "symbol `{}` metadata vaddr {declared_vaddr:#x} disagrees with its actual \
+                     loaded address {expected_vaddr:#x}",
+                    actual.name
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 pub struct PackInputs<'a> {
@@ -805,6 +1124,8 @@ pub fn pack_npkg(inputs: PackInputs<'_>) -> Result<(Vec<u8>, VerifiedNpkg), Npkg
     } = inputs;
 
     let extracted = extract_elf64_exec(elf_bytes)?;
+    validate_declarable_verification_tier(&metadata.verification_tier)?;
+    reject_self_declared_admission("metadata.semantic_admission", metadata.semantic_admission)?;
     let spec_id = decode_hex_32("spec_id", &metadata.spec_id)?;
     let contract_id = decode_hex_32("contract_id", &metadata.contract_id)?;
     let abi_id = decode_hex_32("abi_id", &metadata.abi_id)?;
@@ -826,11 +1147,32 @@ pub fn pack_npkg(inputs: PackInputs<'_>) -> Result<(Vec<u8>, VerifiedNpkg), Npkg
     let mut max_stack: u32 = 0;
 
     for sym in &mut metadata.symbols {
+        if let Some(tier) = &sym.verification_tier {
+            validate_declarable_verification_tier(tier)?;
+        }
+        reject_self_declared_admission(
+            &format!("symbols.{}.semantic_admission", sym.name),
+            sym.semantic_admission,
+        )?;
         if !seen_names.insert(sym.name.clone()) {
             return Err(NpkgError::DuplicateSymbol(sym.name.clone()));
         }
         let rel_offset: u32 = match (sym.exec_offset, sym.vaddr) {
-            (Some(off), _) => off,
+            (Some(off), Some(va)) => {
+                let expected = extracted
+                    .text_vaddr
+                    .checked_add(u64::from(off))
+                    .ok_or_else(|| NpkgError::PackValidation("symbol vaddr overflow".into()))?;
+                if va != expected {
+                    return Err(NpkgError::PackValidation(format!(
+                        "symbol `{}` vaddr 0x{va:x} disagrees with exec_offset {off} \
+                         (expected 0x{expected:x})",
+                        sym.name
+                    )));
+                }
+                off
+            }
+            (Some(off), None) => off,
             (None, Some(va)) => {
                 let delta = va.checked_sub(extracted.text_vaddr).ok_or_else(|| {
                     NpkgError::PackValidation(format!(
@@ -865,20 +1207,57 @@ pub fn pack_npkg(inputs: PackInputs<'_>) -> Result<(Vec<u8>, VerifiedNpkg), Npkg
         if sym.stack_bound_bytes > max_stack {
             max_stack = sym.stack_bound_bytes;
         }
+        if let Some(declared_artifact) = &sym.artifact_blake3 {
+            let expected = decode_hex_32("symbol.artifact_blake3", declared_artifact)?;
+            let start = usize::try_from(rel_offset)
+                .map_err(|_| NpkgError::PackValidation("symbol offset overflow".into()))?;
+            let len = usize::try_from(sym.size_bytes)
+                .map_err(|_| NpkgError::PackValidation("symbol size overflow".into()))?;
+            let end = start
+                .checked_add(len)
+                .ok_or_else(|| NpkgError::PackValidation("symbol span overflow".into()))?;
+            let body = extracted.exec_text.get(start..end).ok_or_else(|| {
+                NpkgError::PackValidation(format!(
+                    "symbol `{}` span is outside exec_text",
+                    sym.name
+                ))
+            })?;
+            if *blake3::hash(body).as_bytes() != expected {
+                return Err(NpkgError::PackValidation(format!(
+                    "symbol `{}` artifact_blake3 disagrees with its actual executable bytes",
+                    sym.name
+                )));
+            }
+        }
+        let body_start = usize::try_from(rel_offset)
+            .map_err(|_| NpkgError::PackValidation("symbol offset overflow".into()))?;
+        let body_end = body_start
+            .checked_add(
+                usize::try_from(sym.size_bytes)
+                    .map_err(|_| NpkgError::PackValidation("symbol size overflow".into()))?,
+            )
+            .ok_or_else(|| NpkgError::PackValidation("symbol span overflow".into()))?;
+        let text_blake3 =
+            hex_encode(blake3::hash(&extracted.exec_text[body_start..body_end]).as_bytes());
         sym_entries.push(NpkgSymbolEntry {
             name: sym.name.clone(),
             offset: rel_offset,
             size: sym.size_bytes,
             stack_bound: sym.stack_bound_bytes,
             isa: sym.isa_required.clone(),
+            text_blake3,
         });
     }
     if metadata.max_stack_bound_bytes.is_none() {
         metadata.max_stack_bound_bytes = Some(max_stack);
     }
+    let profile = IsaProfile::parse_v1_compatible(&metadata.isa_required)
+        .ok_or_else(|| NpkgError::UnknownIsaProfile(metadata.isa_required.clone()))?;
+    let _coverage =
+        compute_native_span_coverage(profile.target_arch(), &extracted.exec_text, 0, &sym_entries)?;
 
-    let symtab_count = u32::try_from(sym_entries.len())
-        .map_err(|_| NpkgError::TooManySymbols(u32::MAX))?;
+    let symtab_count =
+        u32::try_from(sym_entries.len()).map_err(|_| NpkgError::TooManySymbols(u32::MAX))?;
     if symtab_count > NPKG_MAX_SYMBOLS {
         return Err(NpkgError::TooManySymbols(symtab_count));
     }
@@ -888,10 +1267,12 @@ pub fn pack_npkg(inputs: PackInputs<'_>) -> Result<(Vec<u8>, VerifiedNpkg), Npkg
         symtab_bytes.extend_from_slice(&encode_symtab_entry(entry)?);
     }
 
-    let metadata_bytes = serde_json::to_vec(&metadata)
-        .map_err(|e| NpkgError::InvalidMetadataJson(e.to_string()))?;
+    let metadata_bytes =
+        serde_json::to_vec(&metadata).map_err(|e| NpkgError::InvalidMetadataJson(e.to_string()))?;
     if u64::try_from(metadata_bytes.len()).unwrap_or(u64::MAX) > NPKG_MAX_METADATA_BYTES {
-        return Err(NpkgError::PackValidation("metadata exceeds max limit".into()));
+        return Err(NpkgError::PackValidation(
+            "metadata exceeds max limit".into(),
+        ));
     }
 
     let witness_slice = witness_bytes.unwrap_or(&[]);
@@ -1051,6 +1432,8 @@ pub struct FatSliceInput<'a> {
 pub struct FatPackInputs<'a> {
     pub package_name: String,
     pub git_commit: Option<String>,
+    pub evidence_scope: Option<String>,
+    pub semantic_admission: Option<bool>,
     pub spec_id: String,
     pub contract_id: String,
     pub slices: Vec<FatSliceInput<'a>>,
@@ -1110,12 +1493,16 @@ pub fn pack_fat_npkg(inputs: FatPackInputs<'_>) -> Result<(Vec<u8>, VerifiedNpkg
     let FatPackInputs {
         package_name,
         git_commit,
+        evidence_scope,
+        semantic_admission,
         spec_id: bundle_spec_id_hex,
         contract_id: bundle_contract_id_hex,
         slices,
         witness_bytes,
         approval_bytes,
     } = inputs;
+
+    reject_self_declared_admission("metadata.semantic_admission", semantic_admission)?;
 
     if slices.is_empty() {
         return Err(NpkgError::PackValidation(
@@ -1153,7 +1540,9 @@ pub fn pack_fat_npkg(inputs: FatPackInputs<'_>) -> Result<(Vec<u8>, VerifiedNpkg
             slices
                 .len()
                 .checked_mul(NFAT_SLICE_RECORD_SIZE)
-                .ok_or_else(|| NpkgError::PackValidation("fat payload directory overflow".into()))?,
+                .ok_or_else(|| {
+                    NpkgError::PackValidation("fat payload directory overflow".into())
+                })?,
         )
         .ok_or_else(|| NpkgError::PackValidation("fat payload header overflow".into()))?;
     let mut fat_payload = vec![0u8; dir_bytes_len];
@@ -1174,6 +1563,10 @@ pub fn pack_fat_npkg(inputs: FatPackInputs<'_>) -> Result<(Vec<u8>, VerifiedNpkg
             verification_tier,
             symbols: mut slice_meta_syms,
         } = slice_in;
+
+        let declared_tier = verification_tier
+            .unwrap_or_else(|| isa_profile.default_verification_tier().to_string());
+        validate_declarable_verification_tier(&declared_tier)?;
 
         if !seen_profiles.insert(isa_profile) {
             return Err(NpkgError::DuplicateIsaProfile(isa_profile));
@@ -1230,27 +1623,57 @@ pub fn pack_fat_npkg(inputs: FatPackInputs<'_>) -> Result<(Vec<u8>, VerifiedNpkg
         let rec_off = NFAT_PAYLOAD_HEADER_SIZE
             .checked_add(slice_idx.saturating_mul(NFAT_SLICE_RECORD_SIZE))
             .ok_or_else(|| NpkgError::PackValidation("fat record offset overflow".into()))?;
-        fat_payload[rec_off..rec_off + 4]
-            .copy_from_slice(&isa_profile.wire_id().to_le_bytes());
+        fat_payload[rec_off..rec_off + 4].copy_from_slice(&isa_profile.wire_id().to_le_bytes());
         // rec_off + 4..8 reserved zero
-        fat_payload[rec_off + 8..rec_off + 16]
-            .copy_from_slice(&slice_payload_offset.to_le_bytes());
-        fat_payload[rec_off + 16..rec_off + 24]
-            .copy_from_slice(&slice_payload_len.to_le_bytes());
+        fat_payload[rec_off + 8..rec_off + 16].copy_from_slice(&slice_payload_offset.to_le_bytes());
+        fat_payload[rec_off + 16..rec_off + 24].copy_from_slice(&slice_payload_len.to_le_bytes());
         // rec_off + 24..32 reserved zero
         fat_payload[rec_off + 32..rec_off + 64].copy_from_slice(&slice_artifact_blake3);
 
+        let mut slice_entries: Vec<NpkgSymbolEntry> = Vec::with_capacity(slice_meta_syms.len());
         let mut seen_slice_syms: BTreeSet<String> = BTreeSet::new();
         for sym in &mut slice_meta_syms {
+            if let Some(tier) = &sym.verification_tier {
+                validate_declarable_verification_tier(tier)?;
+            }
+            reject_self_declared_admission(
+                &format!("symbols.{}.semantic_admission", sym.name),
+                sym.semantic_admission,
+            )?;
             if !seen_slice_syms.insert(sym.name.clone()) {
                 return Err(NpkgError::DuplicateSymbol(format!(
                     "{}@{}",
                     sym.name, isa_profile
                 )));
             }
-            let rel_offset: u32 = match (sym.exec_offset, sym.vaddr, maybe_text_vaddr) {
-                (Some(off), _, _) => off,
-                (None, Some(va), Some(base_va)) => {
+            let rel_offset: u32 = match (sym.exec_offset, sym.vaddr) {
+                (Some(off), Some(va)) => {
+                    let base_va = maybe_text_vaddr.ok_or_else(|| {
+                        NpkgError::PackValidation(format!(
+                            "symbol `{}` in slice `{isa_profile}` declares vaddr but the slice has no ELF address space",
+                            sym.name
+                        ))
+                    })?;
+                    let expected = base_va
+                        .checked_add(u64::from(off))
+                        .ok_or_else(|| NpkgError::PackValidation("symbol vaddr overflow".into()))?;
+                    if va != expected {
+                        return Err(NpkgError::PackValidation(format!(
+                            "symbol `{}` vaddr 0x{va:x} disagrees with exec_offset {off} \
+                             (expected 0x{expected:x})",
+                            sym.name
+                        )));
+                    }
+                    off
+                }
+                (Some(off), None) => off,
+                (None, Some(va)) => {
+                    let base_va = maybe_text_vaddr.ok_or_else(|| {
+                        NpkgError::PackValidation(format!(
+                            "symbol `{}` in slice `{isa_profile}` must specify exec_offset (wasm32 has no vaddr)",
+                            sym.name
+                        ))
+                    })?;
                     let delta = va.checked_sub(base_va).ok_or_else(|| {
                         NpkgError::PackValidation(format!(
                             "symbol `{}` vaddr 0x{va:x} < slice text_vaddr 0x{base_va:x}",
@@ -1264,7 +1687,7 @@ pub fn pack_fat_npkg(inputs: FatPackInputs<'_>) -> Result<(Vec<u8>, VerifiedNpkg
                         ))
                     })?
                 }
-                _ => {
+                (None, None) => {
                     return Err(NpkgError::PackValidation(format!(
                         "symbol `{}` in slice `{isa_profile}` must specify exec_offset (or vaddr for ELF)",
                         sym.name
@@ -1295,18 +1718,65 @@ pub fn pack_fat_npkg(inputs: FatPackInputs<'_>) -> Result<(Vec<u8>, VerifiedNpkg
             sym.exec_offset = Some(abs_exec_off);
             sym.isa_required = isa_profile.as_str().to_string();
 
-            sym_entries.push(NpkgSymbolEntry {
+            if let Some(declared_artifact) = &sym.artifact_blake3 {
+                let expected = decode_hex_32("symbol.artifact_blake3", declared_artifact)?;
+                let start = usize::try_from(rel_offset)
+                    .map_err(|_| NpkgError::PackValidation("symbol offset overflow".into()))?;
+                let len = usize::try_from(sym.size_bytes)
+                    .map_err(|_| NpkgError::PackValidation("symbol size overflow".into()))?;
+                let end = start
+                    .checked_add(len)
+                    .ok_or_else(|| NpkgError::PackValidation("symbol span overflow".into()))?;
+                let body = slice_exec_bytes.get(start..end).ok_or_else(|| {
+                    NpkgError::PackValidation(format!(
+                        "symbol `{}` span is outside slice `{isa_profile}`",
+                        sym.name
+                    ))
+                })?;
+                if *blake3::hash(body).as_bytes() != expected {
+                    return Err(NpkgError::PackValidation(format!(
+                        "symbol `{}` artifact_blake3 disagrees with its actual executable bytes",
+                        sym.name
+                    )));
+                }
+            }
+            let start = usize::try_from(rel_offset)
+                .map_err(|_| NpkgError::PackValidation("symbol offset overflow".into()))?;
+            let end = start
+                .checked_add(
+                    usize::try_from(sym.size_bytes)
+                        .map_err(|_| NpkgError::PackValidation("symbol size overflow".into()))?,
+                )
+                .ok_or_else(|| NpkgError::PackValidation("symbol span overflow".into()))?;
+            let text_blake3 = hex_encode(
+                blake3::hash(slice_exec_bytes.get(start..end).ok_or_else(|| {
+                    NpkgError::PackValidation("symbol span outside slice".into())
+                })?)
+                .as_bytes(),
+            );
+            let entry = NpkgSymbolEntry {
                 name: sym.name.clone(),
                 offset: abs_exec_off,
                 size: sym.size_bytes,
                 stack_bound: sym.stack_bound_bytes,
                 isa: isa_profile.as_str().to_string(),
-            });
+                text_blake3,
+            };
+            slice_entries.push(entry.clone());
+            sym_entries.push(entry);
             flat_meta_symbols.push(sym.clone());
         }
 
         if stack_bound_bytes > max_stack {
             max_stack = stack_bound_bytes;
+        }
+        if isa_profile.target_arch() != TargetArch::Wasm32 {
+            compute_native_span_coverage(
+                isa_profile.target_arch(),
+                &slice_exec_bytes,
+                slice_exec_offset,
+                &slice_entries,
+            )?;
         }
 
         meta_slices.push(NpkgIsaSlice {
@@ -1322,8 +1792,7 @@ pub fn pack_fat_npkg(inputs: FatPackInputs<'_>) -> Result<(Vec<u8>, VerifiedNpkg
             payload_offset: slice_payload_offset,
             payload_size_bytes: slice_payload_len,
             stack_bound_bytes,
-            verification_tier: verification_tier
-                .unwrap_or_else(|| isa_profile.default_verification_tier().to_string()),
+            verification_tier: declared_tier,
             symbols: slice_meta_syms,
         });
     }
@@ -1334,13 +1803,14 @@ pub fn pack_fat_npkg(inputs: FatPackInputs<'_>) -> Result<(Vec<u8>, VerifiedNpkg
         .map(|p| p.as_str().to_string())
         .unwrap_or_else(|| "x86_64-baseline".to_string());
 
-    let symtab_count = u32::try_from(sym_entries.len())
-        .map_err(|_| NpkgError::TooManySymbols(u32::MAX))?;
+    let symtab_count =
+        u32::try_from(sym_entries.len()).map_err(|_| NpkgError::TooManySymbols(u32::MAX))?;
     if symtab_count > NPKG_MAX_SYMBOLS {
         return Err(NpkgError::TooManySymbols(symtab_count));
     }
 
-    let mut symtab_bytes = Vec::with_capacity(sym_entries.len().saturating_mul(NPKG_SYMTAB_ENTRY_SIZE));
+    let mut symtab_bytes =
+        Vec::with_capacity(sym_entries.len().saturating_mul(NPKG_SYMTAB_ENTRY_SIZE));
     for entry in &sym_entries {
         symtab_bytes.extend_from_slice(&encode_symtab_entry(entry)?);
     }
@@ -1349,7 +1819,11 @@ pub fn pack_fat_npkg(inputs: FatPackInputs<'_>) -> Result<(Vec<u8>, VerifiedNpkg
         schema: NPKG_FAT_METADATA_SCHEMA.to_string(),
         package_name,
         git_commit,
-        verification_tier: meta_slices[0].verification_tier.clone(),
+        // A fat container is not itself a certificate: per-slice/per-symbol declarations are
+        // authoritative, and the aggregate default is explicitly non-certificate.
+        verification_tier: AUTHENTICATED_BYTES_TIER.to_string(),
+        evidence_scope,
+        semantic_admission,
         isa_required: primary_isa_str,
         spec_id: canonical_spec_hex,
         contract_id: canonical_contract_hex,
@@ -1360,10 +1834,12 @@ pub fn pack_fat_npkg(inputs: FatPackInputs<'_>) -> Result<(Vec<u8>, VerifiedNpkg
         isa_slices: meta_slices,
     };
 
-    let metadata_bytes = serde_json::to_vec(&metadata)
-        .map_err(|e| NpkgError::InvalidMetadataJson(e.to_string()))?;
+    let metadata_bytes =
+        serde_json::to_vec(&metadata).map_err(|e| NpkgError::InvalidMetadataJson(e.to_string()))?;
     if u64::try_from(metadata_bytes.len()).unwrap_or(u64::MAX) > NPKG_MAX_METADATA_BYTES {
-        return Err(NpkgError::PackValidation("metadata exceeds max limit".into()));
+        return Err(NpkgError::PackValidation(
+            "metadata exceeds max limit".into(),
+        ));
     }
 
     let witness_slice = witness_bytes.unwrap_or(&[]);
@@ -1635,7 +2111,8 @@ fn verify_fat_slices(
                 offset: *exec_offset,
             });
         }
-        let slice_exec_bytes = checked_slice(exec_text, *exec_offset, *size_bytes, "fat_exec_slice")?;
+        let slice_exec_bytes =
+            checked_slice(exec_text, *exec_offset, *size_bytes, "fat_exec_slice")?;
         if *blake3::hash(slice_exec_bytes).as_bytes() != expected_exec_b3 {
             return Err(NpkgError::SliceHashMismatch {
                 isa: *isa_profile,
@@ -1648,8 +2125,12 @@ fn verify_fat_slices(
                 name: "fat_payload_slice",
             });
         }
-        let slice_pay_bytes =
-            checked_slice(payload, *payload_offset, *payload_size_bytes, "fat_payload_slice")?;
+        let slice_pay_bytes = checked_slice(
+            payload,
+            *payload_offset,
+            *payload_size_bytes,
+            "fat_payload_slice",
+        )?;
         if *blake3::hash(slice_pay_bytes).as_bytes() != expected_artifact_b3 {
             return Err(NpkgError::SliceHashMismatch {
                 isa: *isa_profile,
@@ -1663,7 +2144,8 @@ fn verify_fat_slices(
         } else {
             ElfKind::Dyn
         };
-        let (reextracted_exec, maybe_kind, _) = validate_slice_artifact(*isa_profile, slice_pay_bytes)?;
+        let (reextracted_exec, maybe_kind, maybe_text_vaddr) =
+            validate_slice_artifact(*isa_profile, slice_pay_bytes)?;
         if let Some(actual_kind) = maybe_kind {
             if actual_kind != expected_elf_kind {
                 return Err(NpkgError::InconsistentFlags(
@@ -1678,32 +2160,49 @@ fn verify_fat_slices(
             });
         }
 
-        let ex_start = usize::try_from(*exec_offset)
-            .map_err(|_| NpkgError::SectionOutOfBounds { name: "fat_exec_slice" })?;
-        let ex_len = usize::try_from(*size_bytes)
-            .map_err(|_| NpkgError::SectionOutOfBounds { name: "fat_exec_slice" })?;
+        let ex_start =
+            usize::try_from(*exec_offset).map_err(|_| NpkgError::SectionOutOfBounds {
+                name: "fat_exec_slice",
+            })?;
+        let ex_len = usize::try_from(*size_bytes).map_err(|_| NpkgError::SectionOutOfBounds {
+            name: "fat_exec_slice",
+        })?;
         let ex_end = ex_start
             .checked_add(ex_len)
-            .ok_or(NpkgError::SectionOutOfBounds { name: "fat_exec_slice" })?;
+            .ok_or(NpkgError::SectionOutOfBounds {
+                name: "fat_exec_slice",
+            })?;
         exec_regions.push((ex_start, ex_end, isa_profile.as_str()));
 
-        let pay_start = usize::try_from(*payload_offset)
-            .map_err(|_| NpkgError::SectionOutOfBounds { name: "fat_payload_slice" })?;
-        let pay_len = usize::try_from(*payload_size_bytes)
-            .map_err(|_| NpkgError::SectionOutOfBounds { name: "fat_payload_slice" })?;
+        let pay_start =
+            usize::try_from(*payload_offset).map_err(|_| NpkgError::SectionOutOfBounds {
+                name: "fat_payload_slice",
+            })?;
+        let pay_len =
+            usize::try_from(*payload_size_bytes).map_err(|_| NpkgError::SectionOutOfBounds {
+                name: "fat_payload_slice",
+            })?;
         let pay_end = pay_start
             .checked_add(pay_len)
-            .ok_or(NpkgError::SectionOutOfBounds { name: "fat_payload_slice" })?;
+            .ok_or(NpkgError::SectionOutOfBounds {
+                name: "fat_payload_slice",
+            })?;
         pay_regions.push((pay_start, pay_end, isa_profile.as_str()));
 
-        let slice_exec_end = exec_offset
-            .checked_add(*size_bytes)
-            .ok_or(NpkgError::SectionOutOfBounds { name: "fat_exec_slice" })?;
+        let slice_exec_end =
+            exec_offset
+                .checked_add(*size_bytes)
+                .ok_or(NpkgError::SectionOutOfBounds {
+                    name: "fat_exec_slice",
+                })?;
         let mut slice_syms: Vec<NpkgSymbolEntry> = Vec::with_capacity(slice_meta_syms.len());
         let mut seen_slice_meta_names: BTreeSet<&str> = BTreeSet::new();
         for ms in slice_meta_syms {
             if !seen_slice_meta_names.insert(ms.name.as_str()) {
-                return Err(NpkgError::DuplicateSymbol(format!("{}@{isa_profile}", ms.name)));
+                return Err(NpkgError::DuplicateSymbol(format!(
+                    "{}@{isa_profile}",
+                    ms.name
+                )));
             }
             if ms.isa_required != isa_profile.as_str() {
                 return Err(NpkgError::SliceArchMismatch {
@@ -1754,6 +2253,55 @@ fn verify_fat_slices(
             matched_sym_count = matched_sym_count.saturating_add(1);
             slice_syms.push((*flat_sym).clone());
         }
+        for (declared, actual) in slice_meta_syms.iter().zip(slice_syms.iter()) {
+            reject_self_declared_admission(
+                &format!("symbols.{}.semantic_admission", declared.name),
+                declared.semantic_admission,
+            )?;
+            match maybe_text_vaddr {
+                Some(text_vaddr) => validate_declared_symbol_metadata(
+                    exec_text,
+                    *exec_offset,
+                    text_vaddr,
+                    declared,
+                    actual,
+                )?,
+                None => {
+                    if declared.vaddr.is_some() {
+                        return Err(NpkgError::BadSymbolEntry {
+                            index: idx,
+                            reason: format!(
+                                "symbol `{}@{isa_profile}` declares vaddr in a slice with no ELF address space",
+                                declared.name
+                            ),
+                        });
+                    }
+                    if let Some(declared_artifact) = &declared.artifact_blake3 {
+                        let expected = decode_hex_32("symbol.artifact_blake3", declared_artifact)?;
+                        let actual_bytes =
+                            decode_hex_32("symbol.text_blake3", &actual.text_blake3)?;
+                        if actual_bytes != expected {
+                            return Err(NpkgError::BadSymbolEntry {
+                                index: idx,
+                                reason: format!(
+                                    "symbol `{}@{isa_profile}` artifact_blake3 disagrees with its actual bytes",
+                                    declared.name
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        let span_coverage = match *target_arch {
+            TargetArch::Wasm32 => None,
+            arch => Some(compute_native_span_coverage(
+                arch,
+                slice_exec_bytes,
+                *exec_offset,
+                &slice_syms,
+            )?),
+        };
 
         verified_slices.push(VerifiedIsaSlice {
             isa_profile: *isa_profile,
@@ -1768,7 +2316,8 @@ fn verify_fat_slices(
             payload_offset: *payload_offset,
             payload_size_bytes: *payload_size_bytes,
             stack_bound_bytes: *stack_bound_bytes,
-            verification_tier: verification_tier.clone(),
+            declared_verification_tier: verification_tier.clone(),
+            span_coverage,
             symbols: slice_syms,
         });
     }
@@ -1780,7 +2329,10 @@ fn verify_fat_slices(
             matched_sym_count
         )));
     }
-    if verified_slices.first().is_none_or(|s| s.abi_id != header.abi_id) {
+    if verified_slices
+        .first()
+        .is_none_or(|s| s.abi_id != header.abi_id)
+    {
         return Err(NpkgError::MetadataIdMismatch("abi_id"));
     }
 
@@ -1855,7 +2407,10 @@ struct StrictJsonSeed<'a> {
 
 impl<'de> serde::de::DeserializeSeed<'de> for StrictJsonSeed<'_> {
     type Value = serde_json::Value;
-    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
         deserializer.deserialize_any(self)
     }
 }
@@ -1865,19 +2420,37 @@ impl<'de> serde::de::Visitor<'de> for StrictJsonSeed<'_> {
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("strict JSON value without duplicate object keys")
     }
-    fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> { Ok(serde_json::Value::Bool(v)) }
-    fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> { Ok(serde_json::Value::Number(v.into())) }
-    fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> { Ok(serde_json::Value::Number(v.into())) }
-    fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
-        serde_json::Number::from_f64(v).map(serde_json::Value::Number).ok_or_else(|| E::custom("non-finite float"))
+    fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::Bool(v))
     }
-    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> { Ok(serde_json::Value::String(v.to_owned())) }
-    fn visit_string<E>(self, v: String) -> Result<Self::Value, E> { Ok(serde_json::Value::String(v)) }
-    fn visit_none<E>(self) -> Result<Self::Value, E> { Ok(serde_json::Value::Null) }
-    fn visit_unit<E>(self) -> Result<Self::Value, E> { Ok(serde_json::Value::Null) }
+    fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::Number(v.into()))
+    }
+    fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::Number(v.into()))
+    }
+    fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+        serde_json::Number::from_f64(v)
+            .map(serde_json::Value::Number)
+            .ok_or_else(|| E::custom("non-finite float"))
+    }
+    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::String(v.to_owned()))
+    }
+    fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::String(v))
+    }
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::Null)
+    }
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::Null)
+    }
     fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
         let mut items = Vec::new();
-        while let Some(el) = seq.next_element_seed(StrictJsonSeed { dup_key: self.dup_key })? {
+        while let Some(el) = seq.next_element_seed(StrictJsonSeed {
+            dup_key: self.dup_key,
+        })? {
             items.push(el);
         }
         Ok(serde_json::Value::Array(items))
@@ -1887,9 +2460,13 @@ impl<'de> serde::de::Visitor<'de> for StrictJsonSeed<'_> {
         while let Some(key) = map.next_key::<String>()? {
             if obj.contains_key(&key) {
                 *self.dup_key = Some(key.clone());
-                return Err(serde::de::Error::custom(format!("duplicate JSON key `{key}`")));
+                return Err(serde::de::Error::custom(format!(
+                    "duplicate JSON key `{key}`"
+                )));
             }
-            let val = map.next_value_seed(StrictJsonSeed { dup_key: self.dup_key })?;
+            let val = map.next_value_seed(StrictJsonSeed {
+                dup_key: self.dup_key,
+            })?;
             obj.insert(key, val);
         }
         Ok(serde_json::Value::Object(obj))
@@ -1901,14 +2478,24 @@ fn parse_strict_metadata_json(metadata_slice: &[u8]) -> Result<NpkgMetadata, Npk
         .map_err(|e| NpkgError::InvalidMetadataJson(format!("metadata not valid UTF-8: {e}")))?;
     let mut dup_key = None;
     let mut de = serde_json::Deserializer::from_str(raw);
-    let parsed = serde::de::DeserializeSeed::deserialize(StrictJsonSeed { dup_key: &mut dup_key }, &mut de);
+    let parsed = serde::de::DeserializeSeed::deserialize(
+        StrictJsonSeed {
+            dup_key: &mut dup_key,
+        },
+        &mut de,
+    );
     if let Some(k) = dup_key {
-        return Err(NpkgError::InvalidMetadataJson(format!("duplicate JSON object key `{k}`")));
+        return Err(NpkgError::InvalidMetadataJson(format!(
+            "duplicate JSON object key `{k}`"
+        )));
     }
     let val = parsed.map_err(|e| NpkgError::InvalidMetadataJson(e.to_string()))?;
-    de.end().map_err(|e| NpkgError::InvalidMetadataJson(format!("trailing JSON tokens: {e}")))?;
+    de.end()
+        .map_err(|e| NpkgError::InvalidMetadataJson(format!("trailing JSON tokens: {e}")))?;
     if !val.is_object() {
-        return Err(NpkgError::InvalidMetadataJson("metadata root must be a JSON object".into()));
+        return Err(NpkgError::InvalidMetadataJson(
+            "metadata root must be a JSON object".into(),
+        ));
     }
     serde_json::from_value(val).map_err(|e| NpkgError::InvalidMetadataJson(e.to_string()))
 }
@@ -2009,12 +2596,18 @@ pub fn parse_and_verify_npkg_integrity(bytes: &[u8]) -> Result<VerifiedNpkg, Npk
         .ok_or(NpkgError::SectionOutOfBounds { name: "symtab" })?;
 
     let symtab_slice = checked_slice(bytes, header.symtab_off, symtab_len, "symtab")?;
-    let metadata_slice = checked_slice(bytes, header.metadata_off, header.metadata_len, "metadata")?;
-    let exec_text_slice =
-        checked_slice(bytes, header.exec_text_off, header.exec_text_len, "exec_text")?;
+    let metadata_slice =
+        checked_slice(bytes, header.metadata_off, header.metadata_len, "metadata")?;
+    let exec_text_slice = checked_slice(
+        bytes,
+        header.exec_text_off,
+        header.exec_text_len,
+        "exec_text",
+    )?;
     let payload_slice = checked_slice(bytes, header.payload_off, header.payload_len, "payload")?;
     let witness_slice = checked_slice(bytes, header.witness_off, header.witness_len, "witness")?;
-    let approval_slice = checked_slice(bytes, header.approval_off, header.approval_len, "approval")?;
+    let approval_slice =
+        checked_slice(bytes, header.approval_off, header.approval_len, "approval")?;
 
     // Check pairwise non-overlap of all active regions and zero-only gap bytes.
     let mut regions: Vec<(usize, usize, &'static str)> = vec![(0, NPKG_HEADER_SIZE, "header")];
@@ -2092,14 +2685,24 @@ pub fn parse_and_verify_npkg_integrity(bytes: &[u8]) -> Result<VerifiedNpkg, Npk
     }
 
     let is_fat_multi_isa = (header.flags & FLAG_FAT_MULTI_ISA) != 0;
-    let symbols = decode_symtab(
+    let mut symbols = decode_symtab(
         symtab_slice,
         header.symtab_count,
         header.exec_text_len,
         is_fat_multi_isa,
     )?;
+    for sym in &mut symbols {
+        sym.text_blake3 = symbol_text_blake3(exec_text_slice, sym)?;
+    }
 
     let metadata = parse_strict_metadata_json(metadata_slice)?;
+    reject_self_declared_admission("metadata.semantic_admission", metadata.semantic_admission)?;
+    for sym in &metadata.symbols {
+        reject_self_declared_admission(
+            &format!("symbols.{}.semantic_admission", sym.name),
+            sym.semantic_admission,
+        )?;
+    }
     if decode_hex_32("metadata.spec_id", &metadata.spec_id)? != header.spec_id {
         return Err(NpkgError::MetadataIdMismatch("spec_id"));
     }
@@ -2121,7 +2724,11 @@ pub fn parse_and_verify_npkg_integrity(bytes: &[u8]) -> Result<VerifiedNpkg, Npk
         let profile = IsaProfile::parse_v1_compatible(&metadata.isa_required)
             .ok_or_else(|| NpkgError::UnknownIsaProfile(metadata.isa_required.clone()))?;
         let extracted = extract_elf64_exec(payload_slice)?;
-        let expected_kind = if has_exec_flag { ElfKind::Exec } else { ElfKind::Dyn };
+        let expected_kind = if has_exec_flag {
+            ElfKind::Exec
+        } else {
+            ElfKind::Dyn
+        };
         if extracted.kind != expected_kind {
             return Err(NpkgError::InconsistentFlags(
                 "single-ISA ELF e_type disagrees with header FLAG_ELF_EXEC/FLAG_ELF_DYN",
@@ -2172,10 +2779,29 @@ pub fn parse_and_verify_npkg_integrity(bytes: &[u8]) -> Result<VerifiedNpkg, Npk
                     reason: format!("metadata symbol `{}` disagrees with binary symtab", ms.name),
                 });
             }
+            if ms.exec_offset.is_none() && ms.vaddr.is_none() {
+                return Err(NpkgError::BadSymbolEntry {
+                    index: idx,
+                    reason: format!(
+                        "metadata symbol `{}` must locate itself with exec_offset or vaddr",
+                        ms.name
+                    ),
+                });
+            }
+            validate_declared_symbol_metadata(exec_text_slice, 0, extracted.text_vaddr, ms, flat)?;
         }
         let stack_bound_bytes = metadata
             .max_stack_bound_bytes
             .unwrap_or_else(|| symbols.iter().map(|s| s.stack_bound).max().unwrap_or(0));
+        let span_coverage = match profile.target_arch() {
+            TargetArch::Wasm32 => None,
+            arch => Some(compute_native_span_coverage(
+                arch,
+                exec_text_slice,
+                0,
+                &symbols,
+            )?),
+        };
         vec![VerifiedIsaSlice {
             isa_profile: profile,
             target_arch: profile.target_arch(),
@@ -2189,7 +2815,8 @@ pub fn parse_and_verify_npkg_integrity(bytes: &[u8]) -> Result<VerifiedNpkg, Npk
             payload_offset: 0,
             payload_size_bytes: header.payload_len,
             stack_bound_bytes,
-            verification_tier: metadata.verification_tier.clone(),
+            declared_verification_tier: metadata.verification_tier.clone(),
+            span_coverage,
             symbols: symbols.clone(),
         }]
     };

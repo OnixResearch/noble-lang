@@ -47,7 +47,9 @@ use crate::multisym_so::verify_package_so_with_live_replay;
 use crate::package_so::VerifiedPackageSoWitness;
 use crate::{decode_strict_hex_32, parse_lms_pubkey_hex, werr, WitnessCheckError};
 
-pub const LIVE_REPLAYED_VERIFIED_STATUS: &str = "verified_live_replayed";
+/// A generic export statement was replayed through the pinned kernels. This is a diagnostic
+/// statement check, never consumer proof authority: no consumer-built obligation was discharged.
+pub const STATEMENT_CHECKED_UNADMITTED_STATUS: &str = "statement_checked_unadmitted";
 pub const LIVE_OPTION_B_DUAL_KERNEL_MODE: &str = "live_option_b_dual_kernel_replayed";
 
 const MAX_SYMBOL_EXPORT_BYTES: u64 = 128 * 1024 * 1024;
@@ -176,6 +178,8 @@ pub(crate) struct SymbolLiveReplayVerdict {
     pub(crate) nanoda_declarations_checked: usize,
     pub(crate) con_ron_declarations_checked: usize,
     pub(crate) leanchecker_paranoid_passed: bool,
+    /// Always true: arbitrary export replay cannot carry consumer proof authority.
+    pub(crate) statement_checked_only: bool,
 }
 
 /// Consumer-pinned symbol identity & `.so` `PF_X` slice inputs for per-symbol live replay.
@@ -1684,6 +1688,7 @@ pub(crate) fn replay_symbol_option_b_export(
             nanoda_declarations_checked: verdict.nanoda_declarations_checked(),
             con_ron_declarations_checked: verdict.con_ron_declarations_checked(),
             leanchecker_paranoid_passed: verdict.leanchecker_paranoid_passed(),
+            statement_checked_only: true,
         });
     }
 
@@ -1741,6 +1746,7 @@ pub(crate) fn replay_symbol_option_b_export(
         nanoda_declarations_checked: nan_checked,
         con_ron_declarations_checked: con_checked,
         leanchecker_paranoid_passed: true,
+        statement_checked_only: true,
     })
 }
 

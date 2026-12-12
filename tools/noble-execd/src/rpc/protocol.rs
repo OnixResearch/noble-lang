@@ -42,10 +42,11 @@ pub struct SymbolWireEntry {
 #[serde(deny_unknown_fields)]
 pub struct AdmitWirePayload {
     pub schema: String,
-    #[serde(rename = "verified")]
-    pub is_verified: bool,
-    #[serde(rename = "admitted")]
-    pub is_admitted: bool,
+    #[serde(rename = "authenticated")]
+    pub is_authenticated: bool,
+    /// Local execution policy, not the PCC verifier's proof verdict.
+    #[serde(rename = "execution_authorized")]
+    pub is_execution_authorized: bool,
     #[serde(rename = "live_replayed")]
     pub is_live_replayed: bool,
     #[serde(rename = "independent_kernel_verified")]
@@ -283,8 +284,8 @@ mod tests {
 
         let resp = Response::Admitted(AdmitWirePayload {
             schema: String::from(crate::DAEMON_SCHEMA),
-            is_verified: true,
-            is_admitted: true,
+            is_authenticated: true,
+            is_execution_authorized: true,
             is_live_replayed: false,
             is_independent_kernel_verified: true,
             is_cache_hit: true,

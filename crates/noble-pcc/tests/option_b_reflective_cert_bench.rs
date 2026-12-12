@@ -30,7 +30,7 @@ use noble_pcc::release::option_b_sandbox::{
     elaborate_and_export_in_sandbox_sealed, replay_option_b_export_triple_kernel,
     verify_option_b_export, verify_option_b_export_file, ConRonJobs, OptionBExpectedDef,
     OptionBExpectedDefValue, OptionBExprAst, OptionBPinnedBaseClosure, OptionBSandboxPolicy,
-    OptionBStatementAuthority, OptionBTargetBinding, OPTB_BINDING_DEF_ABI_ID,
+    OptionBTargetBinding, OPTB_BINDING_DEF_ABI_ID,
     OPTB_BINDING_DEF_ARTIFACT, OPTB_BINDING_DEF_CANDIDATE_SSA, OPTB_BINDING_DEF_CONTRACT_ID,
     OPTB_BINDING_DEF_SPEC_ID,
 };
@@ -567,7 +567,6 @@ fn live_wave21_reflective_cert_option_b_bench_and_cache_reuse() {
                 &binding,
                 &expected_ast,
                 &pinned_nbd,
-                OptionBStatementAuthority::LegacyCallerSupplied,
                 &clock_us,
             )
             .expect("cached delta audit MUST pass");

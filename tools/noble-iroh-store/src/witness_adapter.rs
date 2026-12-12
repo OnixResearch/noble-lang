@@ -123,6 +123,7 @@ pub struct NpkgWitnessConfig {
 struct NpkgStdoutWire {
     schema: String,
     status: String,
+    verification_depth: Option<String>,
     admitted: bool,
     verified: bool,
     live_replayed: bool,
@@ -151,6 +152,7 @@ struct NpkgStdoutWire {
 #[derive(Debug, Deserialize)]
 struct WitnessCheckStdoutWire {
     status: String,
+    verification_depth: Option<String>,
     admitted: bool,
     verified: bool,
     live_replayed: bool,
@@ -176,6 +178,7 @@ struct PackageSoSymbolReceiptsWire {
 #[derive(Debug, Deserialize)]
 struct PackageSoStdoutWire {
     status: String,
+    verification_depth: Option<String>,
     admitted: bool,
     verified: bool,
     live_replayed: bool,
@@ -427,6 +430,7 @@ pub fn parse_witness_check_output(
 
     let WitnessCheckStdoutWire {
         status,
+        verification_depth,
         admitted,
         verified,
         live_replayed,
@@ -444,7 +448,8 @@ pub fn parse_witness_check_output(
         };
     }
 
-    if status != "verified" || !admitted || !verified || !live_replayed || !independent_kernel_verified
+    if status != "verified" || verification_depth.as_deref() != Some("spec_verified")
+        || !admitted || !verified || !live_replayed || !independent_kernel_verified
     {
         return AdmissionVerdict::Rejected {
             code: "E_WITNESS_NOT_ADMITTED".to_string(),
@@ -527,6 +532,7 @@ pub fn parse_package_so_witness_output(
 
     let PackageSoStdoutWire {
         status,
+        verification_depth,
         admitted,
         verified,
         live_replayed,
@@ -552,6 +558,7 @@ pub fn parse_package_so_witness_output(
     }
 
     if status != "verified_live_replayed"
+        || verification_depth.as_deref() != Some("spec_verified")
         || !admitted
         || !verified
         || !live_replayed
@@ -781,6 +788,7 @@ pub fn parse_npkg_witness_output(
     let NpkgStdoutWire {
         schema,
         status,
+        verification_depth,
         admitted,
         verified,
         live_replayed,
@@ -824,6 +832,7 @@ pub fn parse_npkg_witness_output(
     }
 
     if status != "verified_live_replayed"
+        || verification_depth.as_deref() != Some("spec_verified")
         || !admitted
         || !verified
         || !live_replayed
@@ -989,19 +998,16 @@ pub fn parse_npkg_witness_output(
         };
     }
 
-    if let Some(sr_obj) = symbol_receipts.as_ref().and_then(serde_json::Value::as_object) {
-        if sr_obj.get("live_replayed").and_then(serde_json::Value::as_bool) == Some(false)
-            || sr_obj
-                .get("all_exported_symbols_bound")
-                .and_then(serde_json::Value::as_bool)
-                == Some(false)
-        {
-            return AdmissionVerdict::Rejected {
-                code: "E_WITNESS_SYMBOL_RECEIPTS_INCOMPLETE".to_string(),
-                reason: "verify-npkg symbol_receipts object reported incomplete or unreplayed receipts"
-                    .to_string(),
-            };
-        }
+    let complete = symbol_receipts.as_ref().is_some_and(|sr| {
+        sr["live_replayed"] == true && sr["all_exported_symbols_bound"] == true
+            && sr["exported_symbol_count"] == exported_symbol_count
+            && sr["verified_symbol_count"] == exported_symbol_count
+    });
+    if !complete {
+        return AdmissionVerdict::Rejected {
+            code: "E_WITNESS_SYMBOL_RECEIPTS_INCOMPLETE".to_string(),
+            reason: "verify-npkg requires a matching complete replayed symbol summary".to_string(),
+        };
     }
 
     let verified_stack = static_stack_bound_bytes.or_else(|| max_stack_from_npkg_symbols(&symbols));
@@ -1018,7 +1024,10 @@ pub fn parse_npkg_witness_output(
             }
             proved
         }
-        None => bundle.claimed_stack_bytes(),
+        None => return AdmissionVerdict::Rejected {
+            code: "E_WITNESS_STACK_MISSING".to_string(),
+            reason: "missing checker stack bound".to_string(),
+        },
     };
 
     let summary = format!(
@@ -1417,6 +1426,7 @@ mod tests {
         let bundle = sample_bundle();
         let ok_json = serde_json::json!({
             "status": "verified",
+            "verification_depth": "spec_verified",
             "admitted": true,
             "verified": true,
             "live_replayed": true,
@@ -1454,6 +1464,7 @@ mod tests {
         let bundle = sample_bundle();
         let ok_json = serde_json::json!({
             "status": "verified",
+            "verification_depth": "spec_verified",
             "admitted": true,
             "verified": true,
             "live_replayed": true,
@@ -1468,6 +1479,7 @@ mod tests {
 
         let wrong_art = serde_json::json!({
             "status": "verified",
+            "verification_depth": "spec_verified",
             "admitted": true,
             "verified": true,
             "live_replayed": true,
@@ -1515,6 +1527,7 @@ mod tests {
         let bundle = sample_bundle();
         let ok_json = serde_json::json!({
             "status": "verified_live_replayed",
+            "verification_depth": "spec_verified",
             "admitted": true,
             "verified": true,
             "live_replayed": true,
@@ -1579,6 +1592,7 @@ mod tests {
 
         let not_replayed = serde_json::json!({
             "status": "verified_live_replayed",
+            "verification_depth": "spec_verified",
             "admitted": true,
             "verified": true,
             "live_replayed": false,
@@ -1603,6 +1617,7 @@ mod tests {
 
         let unverified_text = serde_json::json!({
             "status": "verified_live_replayed",
+            "verification_depth": "spec_verified",
             "admitted": true,
             "verified": true,
             "live_replayed": true,
@@ -1627,6 +1642,7 @@ mod tests {
 
         let wx_bad = serde_json::json!({
             "status": "verified_live_replayed",
+            "verification_depth": "spec_verified",
             "admitted": true,
             "verified": true,
             "live_replayed": true,
@@ -1651,6 +1667,7 @@ mod tests {
 
         let wrong_hash = serde_json::json!({
             "status": "verified_live_replayed",
+            "verification_depth": "spec_verified",
             "admitted": true,
             "verified": true,
             "live_replayed": true,
@@ -1675,6 +1692,7 @@ mod tests {
 
         let partial_syms = serde_json::json!({
             "status": "verified_live_replayed",
+            "verification_depth": "spec_verified",
             "admitted": true,
             "verified": true,
             "live_replayed": true,
@@ -1729,6 +1747,7 @@ mod tests {
         // 1. Omitted abi_id or omitted symbol_receipts.live_replayed MUST fail JSON parse (zero Option bypass!)
         let missing_abi = serde_json::json!({
             "status": "verified_live_replayed",
+            "verification_depth": "spec_verified",
             "admitted": true,
             "verified": true,
             "live_replayed": true,
@@ -1752,6 +1771,7 @@ mod tests {
 
         let missing_sr_replayed = serde_json::json!({
             "status": "verified_live_replayed",
+            "verification_depth": "spec_verified",
             "admitted": true,
             "verified": true,
             "live_replayed": true,
@@ -1776,6 +1796,7 @@ mod tests {
         // 2. Mismatched spec_id / contract_id / abi_id MUST fail closed!
         let wrong_spec = serde_json::json!({
             "status": "verified_live_replayed",
+            "verification_depth": "spec_verified",
             "admitted": true,
             "verified": true,
             "live_replayed": true,
@@ -1801,6 +1822,7 @@ mod tests {
         // 3. Install verified new_so (verified manifest stack = 128 B).
         let new_ok_json = serde_json::json!({
             "status": "verified_live_replayed",
+            "verification_depth": "spec_verified",
             "admitted": true,
             "verified": true,
             "live_replayed": true,
@@ -1850,6 +1872,7 @@ mod tests {
         .unwrap();
         let old_ok_json = serde_json::json!({
             "status": "verified_live_replayed",
+            "verification_depth": "spec_verified",
             "admitted": true,
             "verified": true,
             "live_replayed": true,
@@ -1963,6 +1986,7 @@ mod tests {
         serde_json::json!({
             "schema": NPKG_WITNESS_SCHEMA,
             "status": "verified_live_replayed",
+            "verification_depth": "spec_verified",
             "admitted": true,
             "verified": true,
             "live_replayed": true,
@@ -2006,6 +2030,26 @@ mod tests {
                 assert_eq!(receipt.proven_stack_bytes(), 32);
             }
             other => panic!("expected verified npkg verdict, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn no_spec_proof_or_missing_summary_never_installs() {
+        let bundle = sample_bundle();
+        let good = make_valid_npkg_verdict_json(&bundle);
+        for depth in [None, Some("statement_checked"), Some("compilation_verified"), Some("unknown")] {
+            let mut v = good.clone();
+            v["verification_depth"] = serde_json::json!(depth);
+            let raw = serde_json::to_vec(&v).unwrap();
+            assert!(matches!(parse_npkg_witness_output(Some(0), &raw, &bundle),
+                AdmissionVerdict::Rejected { ref code, .. } if code == "E_WITNESS_NOT_ADMITTED"));
+        }
+        for summary in [serde_json::Value::Null, serde_json::json!({"live_replayed": true})] {
+            let mut v = good.clone();
+            v["symbol_receipts"] = summary;
+            let raw = serde_json::to_vec(&v).unwrap();
+            assert!(matches!(parse_npkg_witness_output(Some(0), &raw, &bundle),
+                AdmissionVerdict::Rejected { ref code, .. } if code == "E_WITNESS_SYMBOL_RECEIPTS_INCOMPLETE"));
         }
     }
 
@@ -2176,7 +2220,7 @@ while [ $# -gt 0 ]; do
 done
 if [ -z "$NPKG" ] || [ -z "$PK" ] || [ "$REQ" -ne 1 ]; then exit 2; fi
 if grep -q "VALID_LIVE_REPLAY" "$NPKG"; then
-  printf '{{"schema":"noble-witness-check-npkg/v1","status":"verified_live_replayed","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"unverified_text_bytes":0,"wx_clean":true,"npkg_blake3":"{valid_b3}","header_blake3":"{hdr}","spec_id":"{spec}","contract_id":"{contract}","abi_id":"{abi}","artifact_blake3":"{art}","so_blake3":"{so}","exec_text_blake3":"{txt}","exec_text_off":4096,"exec_text_len":13864,"exported_symbol_count":9,"verified_symbol_count":9,"symbols":[{{"name":"noble_chacha20_block","stack_bound_bytes":72}}],"symbol_receipts":{{"exported_symbol_count":9,"verified_symbol_count":9,"all_exported_symbols_bound":true,"live_replayed":true}}}}\n'
+  printf '{{"schema":"noble-witness-check-npkg/v1","status":"verified_live_replayed","verification_depth":"spec_verified","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"unverified_text_bytes":0,"wx_clean":true,"npkg_blake3":"{valid_b3}","header_blake3":"{hdr}","spec_id":"{spec}","contract_id":"{contract}","abi_id":"{abi}","artifact_blake3":"{art}","so_blake3":"{so}","exec_text_blake3":"{txt}","exec_text_off":4096,"exec_text_len":13864,"exported_symbol_count":9,"verified_symbol_count":9,"symbols":[{{"name":"noble_chacha20_block","stack_bound_bytes":72}}],"symbol_receipts":{{"exported_symbol_count":9,"verified_symbol_count":9,"all_exported_symbols_bound":true,"live_replayed":true}}}}\n'
   exit 0
 fi
 if grep -q "STATIC_UNREPLAYED" "$NPKG"; then
@@ -2213,10 +2257,8 @@ exit 1
             staging_dir: dir.join("staging"),
         });
 
-        assert!(matches!(
-            verifier.verify_bundle(&valid_bundle),
-            AdmissionVerdict::Verified(_)
-        ));
+        let live = verifier.verify_bundle(&valid_bundle);
+        assert!(matches!(live, AdmissionVerdict::Verified(_)), "{live:?}");
         assert!(matches!(
             verifier.verify_bundle(&unreplayed_bundle),
             AdmissionVerdict::Rejected { ref code, .. } if code == "E_UNREPLAYED_STATUS"

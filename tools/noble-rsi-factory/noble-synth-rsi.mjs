@@ -39,7 +39,6 @@ import {
   findSqlite3Bin,
   findWitnessCheckBin,
   getProfile,
-  loadWitnessSelfDisclosure,
   makeDeterministicFactorySigner,
   materializeProfile,
   packLibNobleCryptoNpkg,
@@ -49,8 +48,8 @@ import {
   parseCliArgs,
   preconditionImplies,
   REPO_ROOT,
-  signBoundaryPackageEnvelope,
-  signSymbolReceiptBundle,
+  AUTHENTICATED_BYTES_TIER,
+  buildBoundaryPackageEnvelopeV2,
   toRepoRelativeOrBasename,
   verifyDossier,
 } from "./lib.mjs";
@@ -165,11 +164,10 @@ function packageAndVerifySingleKernelNpkg({
   specId,
   contractId,
   abiId,
-  tier = "T1_NATIVE_BYTES",
+  tier = AUTHENTICATED_BYTES_TIER,
 }) {
   const packBin = findNoblePackBin();
   const witnessBin = findWitnessCheckBin();
-  const disclosure = loadWitnessSelfDisclosure(witnessBin);
   const signer = makeDeterministicFactorySigner();
   const pubkeyHex = signer.publicKeyHex();
 
@@ -245,20 +243,16 @@ function packageAndVerifySingleKernelNpkg({
   fs.writeFileSync(soPath, elf);
   fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + "\n");
 
-  const envelope = signBoundaryPackageEnvelope(signer, 0, manifest, profile.id);
+  const envelope = buildBoundaryPackageEnvelopeV2(signer, 0, manifest);
   const approvalPath = path.join(outDir, `${pkgBaseName}-approval.json`);
   fs.writeFileSync(approvalPath, JSON.stringify(envelope, null, 2) + "\n");
-
-  const symBundle = signSymbolReceiptBundle(signer, 1, envelope, manifest, disclosure);
-  const witnessPath = path.join(outDir, `${pkgBaseName}-witness.json`);
-  fs.writeFileSync(witnessPath, JSON.stringify(symBundle, null, 2) + "\n");
 
   const npkgPath = path.join(outDir, `${pkgBaseName}.npkg`);
   const packed = packLibNobleCryptoNpkg({
     soPath,
     manifestPath,
     outPath: npkgPath,
-    witnessPath,
+    witnessPath: null,
     approvalPath,
     noblePackBin: packBin,
   });
@@ -274,15 +268,18 @@ function packageAndVerifySingleKernelNpkg({
   const verifyJson = JSON.parse(verRes.stdout);
   const witnessOk =
     verifyJson.schema === "noble-witness-check-npkg/v1" &&
+    verifyJson.status === "authenticated_unreplayed" &&
+    verifyJson.authenticated === true &&
+    verifyJson.admitted === false &&
+    verifyJson.verified === false &&
     verifyJson.npkg_blake3 === packed.npkgBlake3 &&
     verifyJson.so_blake3 === soBlake3 &&
     verifyJson.exec_text_blake3 === textBlake3 &&
     verifyJson.unverified_text_bytes === 0 &&
     verifyJson.wx_clean === true &&
     verifyJson.exported_symbol_count === 1 &&
-    verifyJson.verified_symbol_count === 1 &&
-    verifyJson.symbol_receipts?.all_exported_symbols_bound === true &&
-    verifyJson.symbol_receipts?.nanoda_stack_size_bytes === 8388608;
+    verifyJson.verified_symbol_count === 0 &&
+    (verifyJson.symbol_receipts ?? null) === null;
 
   let sqlExportOk = false;
   const sqlite3 = findSqlite3Bin();
@@ -317,7 +314,10 @@ function packageAndVerifySingleKernelNpkg({
     unverified_text_bytes: verifyJson.unverified_text_bytes,
     verified_text_bytes: textBytes.length,
     wx_clean: verifyJson.wx_clean,
-    nanoda_stack_size_bytes: verifyJson.symbol_receipts?.nanoda_stack_size_bytes,
+    authenticated: verifyJson.authenticated,
+    admitted: verifyJson.admitted,
+    verified: verifyJson.verified,
+    semantic_admission: false,
     witness_check_ok: witnessOk,
     witness_check: verifyJson,
     sqlite_catalog_ok: sqlExportOk,
