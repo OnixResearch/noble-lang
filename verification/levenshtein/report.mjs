@@ -60,7 +60,7 @@ for (const shape of ['6x7','16x20','32x32','63x64','64x64','65x80','128x128','25
 assert.equal(rows.length, 0);
 const inputs = ['workflows/noble-levenshtein.ncl', 'kernels/search/levenshtein.h',
   'tools/pqc-silicon-harness/zen5_guard.c', 'tools/noble-spec-dossier/dossiers/levenshtein.v1.json',
-  ...['reference.c','bench.c','plan.h','report.mjs'].map(p => 'verification/levenshtein/' + p)];
+  ...['reference.c','bench.c','plan.h','corpus.h','corpus.lean','report.mjs'].map(p => 'verification/levenshtein/' + p)];
 const report = {schema: 'noble-levenshtein-measurement/v1',
   scope: 'Finite guarded differential tests and warm timings, not certification. References are C translations.',
   cpu: cpus()[0].model, pinned_logical_cpu: Number(cpu), samples_per_arm: 31,

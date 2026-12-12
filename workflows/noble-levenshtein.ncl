@@ -41,7 +41,8 @@ let arms = ["scalar_ra", "scalar_so", "myers_ra", "myers_so", "driver"] in
     node 6 "collect" 2 1 (std.array.map_with_index (fun i name => port (24+i) name "any") arms) [port 29 "merged" "any"],
     shell 7 "guard_and_measure" 3 1 30, shell 8 "summarize" 4 1 34,
     node 9 "gate" 5 1 [port 38 "in" "string"] [port 39 "pass" "string", port 40 "fail" "string"],
-    shell 10 "results" 6 0 41, shell 11 "deny" 6 2 45,
+    shell 10 "chart" 6 0 41, shell 11 "deny" 6 2 45,
+    shell 12 "results" 7 0 49,
   ],
   edges = [
     { source = 1, target = 4 }, { source = 1, target = 8 }, { source = 1, target = 12 },
@@ -49,7 +50,7 @@ let arms = ["scalar_ra", "scalar_so", "myers_ra", "myers_so", "driver"] in
     { source = 5, target = 24 }, { source = 9, target = 25 }, { source = 13, target = 26 },
     { source = 17, target = 27 }, { source = 21, target = 28 },
     { source = 29, target = 30 }, { source = 31, target = 34 }, { source = 35, target = 38 },
-    { source = 39, target = 41 }, { source = 40, target = 45 },
+    { source = 39, target = 41 }, { source = 40, target = 45 }, { source = 42, target = 49 },
   ],
   configs = [
     run 0 "umask 077; mkdir -- \"$o\"; bun tools/noble-spec-dossier/freeze-levenshtein-dossier.mjs --check-only",
@@ -64,6 +65,8 @@ let arms = ["scalar_ra", "scalar_so", "myers_ra", "myers_so", "driver"] in
     (config 9 "condition" "") & { condition_branches = [
       { label = "pass", predicate = "contains:complete" }, { label = "fail", predicate = "contains:denied" },
     ] },
-    run 10 "cat \"$o/report.json\"", run 11 "echo 'incomplete Levenshtein evidence' >&2; exit 1",
+    run 10 "bun verification/levenshtein/balls.mjs \"$o/report.json\" > \"$o/balls.html\"; echo rendered",
+    run 11 "echo 'incomplete Levenshtein evidence' >&2; exit 1",
+    run 12 "cat \"$o/report.json\"",
   ],
 } | Workflow)

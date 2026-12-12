@@ -2,6 +2,7 @@
 #include "../../tools/pqc-silicon-harness/zen5_guard.c"
 #include "../../kernels/search/levenshtein.h"
 #include "plan.h"
+#include "corpus.h"
 #include <assert.h>
 #include <inttypes.h>
 #include <sched.h>
@@ -108,6 +109,7 @@ static void parity(void) {
 }
 
 static void api_checks(void) {
+    _Static_assert(COUNT(model_words) == 20 && COUNT(model_distances) == 190, "model corpus");
     const uint8_t bytes[] = "kittensitting\0\xff";
     const noble_word words[] = {{6,7},{0,6},{0,0},{0,6},{13,2}};
     const int64_t expected[] = {3,7,3,7,6,0,6,6,2,6};
@@ -130,6 +132,10 @@ static void api_checks(void) {
         assert(noble_distances(f, bytes, 15, words, SIZE_MAX, &out) == -2 && !out);
         assert(noble_distances(f, bytes, 15, words, COUNT(words), &out) == (int64_t)COUNT(expected));
         assert(!memcmp(out, expected, sizeof(expected)));
+        free(out);
+        assert(noble_distances(f, model_bytes, sizeof(model_bytes), model_words, COUNT(model_words), &out)
+               == (int64_t)COUNT(model_distances));
+        assert(!memcmp(out, model_distances, sizeof(model_distances)));
         free(out);
     }
 }
