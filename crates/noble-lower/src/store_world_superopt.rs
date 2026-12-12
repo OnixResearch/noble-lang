@@ -2190,8 +2190,13 @@ impl LiveStats {
                 let p = self.pos;
                 self.pos += 1;
                 touch_use(self, *cond, p);
-                self.scan(then_body, depth, ctx, loop_ord);
-                self.scan(else_body, depth, ctx, loop_ord);
+                if let Some(&value) = ctx.consts.get(cond) {
+                    let taken = if value != 0 { then_body } else { else_body };
+                    self.scan(taken, depth, ctx, loop_ord);
+                } else {
+                    self.scan(then_body, depth, ctx, loop_ord);
+                    self.scan(else_body, depth, ctx, loop_ord);
+                }
             }
             StoreWorldStmt::ForLoop {
                 count_slot,
@@ -2339,12 +2344,19 @@ fn collect_simd_loops(
             collect_simd_loops(b, consts, reads, loop_ord, out);
         }
         StoreWorldStmt::IfNz {
+            cond,
             then_body,
             else_body,
-            ..
         } => {
-            collect_simd_loops(then_body, consts, reads, loop_ord, out);
-            collect_simd_loops(else_body, consts, reads, loop_ord, out);
+            // Use the emitter's traversal order. A discarded SIMD loop must not
+            // lend its ordinal to a later scalar loop (which may break early).
+            if let Some(&value) = consts.get(cond) {
+                let taken = if value != 0 { then_body } else { else_body };
+                collect_simd_loops(taken, consts, reads, loop_ord, out);
+            } else {
+                collect_simd_loops(then_body, consts, reads, loop_ord, out);
+                collect_simd_loops(else_body, consts, reads, loop_ord, out);
+            }
         }
         StoreWorldStmt::ForLoop {
             count_slot,
@@ -3251,6 +3263,7 @@ struct SuperoptEmitter<'a> {
     stats: SuperoptPassStats,
     simd_sites: Vec<SuperoptSimdSite>,
     loop_ord: usize,
+    loop_exit: Option<usize>,
 }
 
 impl<'a> SuperoptEmitter<'a> {
@@ -3261,6 +3274,7 @@ impl<'a> SuperoptEmitter<'a> {
             stats: SuperoptPassStats::default(),
             simd_sites: Vec::new(),
             loop_ord: 0,
+            loop_exit: None,
         }
     }
 
@@ -3780,7 +3794,11 @@ impl<'a> SuperoptEmitter<'a> {
             cmp_jcc_op2_swapped(ScalarBinOp::Ult, swapped, false),
             exit_lbl,
         ); // exit if !(iter < count)
-        self.emit_stmt(body)?;
+        // A break skips the increment, and exits only the innermost loop.
+        let outer = self.loop_exit.replace(exit_lbl);
+        let result = self.emit_stmt(body);
+        self.loop_exit = outer;
+        result?;
         match iter_loc {
             SlotLoc::Reg(ir) => emit_inc_r(&mut self.code.cur, ir),
             SlotLoc::Stack(off) => {
@@ -4652,12 +4670,24 @@ impl<'a> SuperoptEmitter<'a> {
                 }
             }
 
-            StoreWorldStmt::BreakIf { cond_slot } => Err(CallError::new(
-                "E_SUPEROPT_UNSUPPORTED_BREAK_IF",
-                format!(
-                    "superopt backend does not support break_if (cond_slot={cond_slot}); use store_world_regalloc or store_world_emit"
-                ),
-            )),
+            StoreWorldStmt::BreakIf { cond_slot } => {
+                let exit = self.loop_exit.ok_or_else(|| {
+                    CallError::new(
+                        "E_SW_BREAK_OUTSIDE_LOOP",
+                        "break_if emitted outside any enclosing `for` loop",
+                    )
+                })?;
+                if let SlotLoc::Const(value) = self.loc(*cond_slot)? {
+                    if value != 0 {
+                        self.code.emit_jmp(exit);
+                    }
+                } else {
+                    let reg = self.materialize_in_reg(*cond_slot, Gpr::Rax)?;
+                    emit_test_rr(&mut self.code.cur, reg);
+                    self.code.emit_jcc(0x85, exit); // JNZ
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -5656,6 +5686,86 @@ mod tests {
             0xc3,
         ];
         assert_eq!(out_add.as_slice(), &expected_add);
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn superopt_nested_break_if_guarded() {
+        let src = r#"
+@pre writable_const 0 32
+@pre readable_const 1 32
+fn nested_break(buf.u8 %dst, buf.u8 %src, %stop: i64, %last: i64) -> i64 {
+  %zero = const 0
+  %yes = const 2
+  %n = const 32
+  let mut %total = const 0
+  if %zero {
+    for %k in 0..%n {
+      %a = buf.load.u8 %src, %k
+      %b = buf.load.u8 %src, %k
+      %x = i64.xor %a, %b
+      buf.store.u8 %dst, %k, %x
+    }
+  } else {
+  }
+  for %i in 0..%n {
+    for %j in 0..%n {
+      break_if %zero
+      %hit = i64.eq %j, %stop
+      break_if %hit
+      %total = i64.add %total, 1
+    }
+    %total = i64.add %total, 100
+    %end = i64.eq %i, %last
+    if %end {
+      break_if %yes
+    } else {
+    }
+  }
+  ret %total
+}
+"#;
+        let artifact = compile_store_world_ssa_superopt(src, None).expect("compile nested break");
+        assert!(artifact.witness.simd_sites.is_empty());
+        let bad = "fn bad(%c: i64) -> i64 {\n  break_if %c\n  ret %c\n}\n";
+        let error = compile_store_world_ssa_superopt(bad, None).expect_err("out-of-loop break");
+        assert_eq!(error.code, "E_SW_BREAK_OUTSIDE_LOOP");
+
+        let dir = std::env::temp_dir().join(format!("noble-break-{}", std::process::id()));
+        std::fs::create_dir(&dir).expect("create test directory");
+        std::fs::write(dir.join("nested.so"), artifact.elf_bytes).expect("write ELF");
+        let harness = r#"
+#include "zen5_guard.c"
+int main(void) {
+    void *runner = runner_open("./nested.so", "nested_break", 32, 32);
+    if (!runner) return 1;
+    for (int stop = 0; stop < 80; ++stop) {
+        for (int last = 0; last < 80; ++last) {
+            int clobber;
+            int64_t got = runner_exec(runner, NULL, NULL, NULL, NULL, stop, last, &clobber);
+            int want = (100 + (stop < 32 ? stop : 32)) * (last < 32 ? last + 1 : 32);
+            if (got != want || clobber) return 2;
+        }
+    }
+    runner_close(runner);
+    return 0;
+}
+"#;
+        std::fs::write(dir.join("check.c"), harness).expect("write harness");
+        let build = Command::new(find_clang_binary())
+            .current_dir(&dir)
+            .arg("-I")
+            .arg(repo_root().join("tools/pqc-silicon-harness"))
+            .args(["-O2", "check.c", "-ldl", "-o", "check"])
+            .status()
+            .expect("build harness");
+        assert!(build.success());
+        let run = Command::new(dir.join("check"))
+            .current_dir(&dir)
+            .status()
+            .expect("run harness");
+        std::fs::remove_dir_all(dir).expect("clean test directory");
+        assert!(run.success(), "nested break parity: {run}");
     }
 
     #[test]
