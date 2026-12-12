@@ -8,7 +8,7 @@
 
 Use `37-proof-claims-and-release-evidence.adoc` for the post-audit verdicts. A signature authenticates bytes. Replaying a supplied proposition checks that proposition. Neither grants StoreWorld certification. The consumer must reconstruct the translation obligation, verify an entry witness at the signed stack bound and, for behavioral credit, check result and memory equality with its pinned specification.
 
-The next proof obligations are universal refinement of the two complete parsers, generalization of the four linked crypto examples, and discharge of the child and private-stack contracts for the trace theorem. For byte Levenshtein, the algorithms have minimum-cost proofs; the native kernels still need translation and memory-safety proofs. The legacy leaf regalloc route cannot fill these gaps.
+The next proof obligations are universal refinement of the two complete parsers, generalization of the four linked crypto examples, and discharge of the child and private-stack contracts for the trace theorem. For byte Levenshtein, the algorithms have minimum-cost proofs. The separate Blocks benchmark has a per-call execution checker. To replace its acceptance premise, prove that valid calls initialize the lookup tables and scratch, supply the required operands at every row and reduction site, and reach the epilogue within a derived step bound. The chart kernels still need native refinement. The legacy leaf regalloc route cannot fill these gaps.
 
 Upstream Friction: OnixResearch/kiln: scoped fresh window queries disagreed across the catalog and proxy -> `fa73e8f5` (tested locally, not deployed).
 

@@ -216,7 +216,19 @@ The [scalar and Myers models](verification/gpu-lower/proofs/NobleByteLevenshtein
 
 The [Blocks benchmark entry](verification/levenshtein/blocks.nssa) is separate from the chart and release kernels. Compile it with `noble-lower compile-store-world-superopt --ssa verification/levenshtein/blocks.nssa --out-elf blocks.so --out-bin blocks.bin`. Its `noble_levenshtein_two` symbol uses `noble_lev_pair` with a fresh context per pair: two 64-bit byte offsets followed by `8 * (shorter_length + 1)` bytes of scratch.
 
-Replay with `bash scripts/verify-pqc-ci.sh --mode byte-levenshtein` using the pinned Lean 4.35 tools. All four models must agree on the [fixture](verification/levenshtein/corpus.lean) compiled into the [native benchmark](verification/levenshtein/bench.c). The fixture and guarded tests check compiled kernels on finite inputs. The proofs do not cover specialized native paths, lookup-table memory, the packed final reduction, NSSA-to-x86 translation or host allocation.
+Replay the algorithms with `bash scripts/verify-pqc-ci.sh --mode byte-levenshtein` using the pinned Lean 4.35 tools. All four models must agree on the [fixture](verification/levenshtein/corpus.lean) compiled into the [native benchmark](verification/levenshtein/bench.c).
+
+For Blocks, [`checked_run`](verification/gpu-lower/proofs/NobleBlocksExecution.lean) proves that **each accepted call** runs to `RET` in the scalar x86-64 model, restores the SysV callee-saved registers and returns the minimum edit cost in `RAX`. The checker follows the decoded instructions and checks memory accesses and row operands, not the answer. It can refuse a call, including on insufficient fuel. This is not a proof that every valid call passes, a compiler correctness theorem, a host allocation proof or a release certificate.
+
+`--mode blocks-native` replays the embedded image. To also rebuild the benchmark and match all 3,660 bytes against the timed ELF's executable segment, run the [binding workflow](workflows/noble-blocks-native.ncl) with Bash, Python 3 and the pinned tools available:
+
+```sh
+lattice import workflows/noble-blocks-native.ncl
+lattice authority inspect noble-blocks-native
+lattice run noble-blocks-native --allow-local-effects --env PATH="$PATH" \
+  --env NOBLE_REPO_ROOT="$PWD" --env NOBLE_LOWER_BIN="$PWD/target/release/noble-lower" \
+  --env NOBLE_BLOCKS_OUT="$(mktemp -d)/blocks"
+```
 
 ---
 

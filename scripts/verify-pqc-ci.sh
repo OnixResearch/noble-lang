@@ -28,6 +28,9 @@
 #       Same checks for parser, BLAKE3, linked execution, leakage and byte distance.
 #   --mode byte-levenshtein [--lean-bin-dir <DIR>]
 #       Only the byte edit, 64-bit word and algorithm proofs, plus native test vectors.
+#   --mode blocks-native [--lean-bin-dir <DIR>]
+#       Scalar Blocks execution proofs and interpreter. Bind the actual binary
+#       with workflows/noble-blocks-native.ncl, not this node alone.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -37,7 +40,7 @@ LEAN_BIN_DIR="${NOBLE_LEAN_BIN_DIR:-/nix/store/kwvw84h9r7w0q40d3cm5xgfz0rpv7yzc-
 
 usage() {
   cat >&2 <<'EOF'
-Usage: scripts/verify-pqc-ci.sh --mode <hosted|lean-triple-kernel|proof-boundaries|byte-levenshtein> [--noble-lower <PATH>] [--lean-bin-dir <DIR>]
+Usage: scripts/verify-pqc-ci.sh --mode <hosted|lean-triple-kernel|proof-boundaries|byte-levenshtein|blocks-native> [--noble-lower <PATH>] [--lean-bin-dir <DIR>]
 EOF
   exit 2
 }
@@ -225,6 +228,9 @@ run_lean_triple_kernel() {
   local distance=(NobleByteEdit NobleMyersWord NobleByteLevenshtein NoblePackedLevenshtein NobleBlocksLevenshtein)
   if [ "$MODE" = byte-levenshtein ]; then
     pqc_mods=("${distance[@]}")
+  elif [ "$MODE" = blocks-native ]; then
+    pqc_mods=(X86_64ScalarSuperoptSem NobleBlocksBytes NobleBlocksMachine
+      NobleBlocksRow NobleBlocksSum NobleBlocksEffects NobleBlocksExecution)
   elif [ "$MODE" = proof-boundaries ]; then
     # NobleTransformInputs contains only definitions, imported by both runs.
     pqc_mods=(
@@ -333,6 +339,18 @@ if not thms:
 # Require these endpoints in the independent kernel export, not just the Lean
 # import. A checked prefix, decoder or gate cannot substitute for a full run.
 required = {
+    'X86_64ScalarSuperoptSem.lean': ('X86_64ScalarSuperoptSem',
+        ('scaled_sib_rejected', 'negative_rel8')),
+    'NobleBlocksBytes.lean': ('NobleByteLev.Blocks.Native', ('decoded_image',)),
+    'NobleBlocksMachine.lean': ('NobleByteLev.Blocks.Native',
+        ('compact_preserves', 'advance_eq', 'seek_sound', 'reaches_return')),
+    'NobleBlocksRow.lean': ('NobleByteLev.Blocks.Native', ('first_ok', 'lower_lane_congr')),
+    'NobleBlocksSum.lean': ('NobleByteLev.Blocks.Native', ('swar_ok',)),
+    'NobleBlocksEffects.lean': ('NobleByteLev.Blocks.Native',
+        ('site_effect', 'native_update', 'native_edge', 'reduce_effect', 'finish_effect')),
+    'NobleBlocksExecution.lean': ('NobleByteLev.Blocks.Native',
+        ('rows_sound', 'execute_sound', 'check_sound', 'checked_run', 'empty_accepted', 'tiny_accepted',
+         'compact_accepted', 'truncated_refused', 'carry_sensitive')),
     'NobleFullParserExecution.lean': ('NobleFullParserExecution',
         ('http_accept', 'http_reject', 'dns_accept', 'dns_reject', 'check_sound')),
     'NobleProtocolVectors.lean': ('NobleProtocolExecution', ('seal_sample', 'open_sample')),
@@ -411,6 +429,45 @@ example (x y : List UInt8) : Align x y (Packed.distance x y) ∧
     ∀ c, Align x y c → Packed.distance x y ≤ c := Packed.optimal x y
 example (xs : List (List UInt8)) : pairs (shorterFirst Packed.distance) xs = pairs D xs := Packed.all_pairs xs
 example (j : Fin 64) : Packed.Encodes 0 (j.val+1) (Packed.lane Packed.initial j.val) := Packed.seed_lanes j
+LEAN
+      elif [ "$mod" = NobleBlocksBytes ]; then
+        echo 'example : X86_64ScalarSuperoptSem.checkLayout NobleByteLev.Blocks.Native.image = some (3660, 978) := NobleByteLev.Blocks.Native.decoded_image'
+      elif [ "$mod" = NobleBlocksSum ]; then
+        cat <<'LEAN'
+open NobleByteLev NobleByteLev.Blocks NobleByteLev.Blocks.Native
+example (z u : Word) : (swar z u).toNat = sumWord ⟨z,u⟩ 64 := swar_ok z u
+LEAN
+      elif [ "$mod" = NobleBlocksEffects ]; then
+        cat <<'LEAN'
+open NobleByteLev NobleByteLev.Blocks NobleByteLev.Blocks.Native
+example (a : Call) (s : Cpu) (site : Site) (c : Packed.Cell)
+    (h : ((operands s site).edge, (operands s site).carry) = bits c) :
+    result (tick a site.pc s) site = emit (scan (operands s site).prev (operands s site).mask c.hi) c.lo :=
+  native_update a s site c h
+example (a : Call) (s : Cpu) (site : Site) (c : Packed.Cell)
+    (h : ((operands s site).edge, (operands s site).carry) = bits c)
+    (e : Word × Word) (out : outgoing (tick a site.pc s) site = some e) :
+    e = bits (Packed.lane (scan (operands s site).prev (operands s site).mask c.hi).r 63) :=
+  native_edge a s site c h e out
+example (a : Call) (s : Cpu) : (tick a 0xd2e s).r .rsi = s.r .rsi + swar (s.r .r10) (s.r .r11) :=
+  reduce_effect a s
+LEAN
+      elif [ "$mod" = NobleBlocksExecution ]; then
+        cat <<'LEAN'
+open NobleByteLev NobleByteLev.Blocks.Native
+example (a : Call) (f : Nat) (t : Cpu) (h : check a f = some t) :
+    a.valid = true ∧ Reaches a (entry a) t ∧ restored a t = true ∧
+    (t.r .rax).toNat = D a.x a.y ∧ Optimal a.x a.y (t.r .rax).toNat := check_sound h
+example (a : Call) (f : Nat) (t : Cpu) (h : check a f = some t) :
+    (∃ k, ∀ n, runMachine a (k+n) (entry a) = some t) ∧
+    restored a t = true ∧ (t.r .rax).toNat = D a.x a.y ∧ Optimal a.x a.y (t.r .rax).toNat :=
+  checked_run h
+example : (check (exampleCall [] [255]) 16).isSome = true := empty_accepted
+example : (check (exampleCall [0] [255]) 16).isSome = true := tiny_accepted
+example : (check (exampleCall [255,0,255,1] [255,1,255,0,1]) 64).isSome = true := compact_accepted
+example : (check (exampleCall [0] [255]) 1).isSome = false := truncated_refused
+example : carryProbe b6ef = some 1 ∧
+    carryProbe {b6ef with bytes := b6ef.bytes.set 23 0xe8} = some 0 := carry_sensitive
 LEAN
       elif [ "$mod" = NobleBlocksLevenshtein ]; then
         cat <<'LEAN'
@@ -535,6 +592,14 @@ EOF
       exit 1
     fi
     echo "  [leanchecker-paranoid --fresh OK] ${mod} verified"
+    if [ "$mod" = NobleBlocksExecution ]; then
+      local image_path="$WORK_DIR/model.bin"
+      if [ -n "${NOBLE_BLOCKS_OUT:-}" ]; then
+        image_path="${NOBLE_BLOCKS_OUT}.lean/model.bin"
+      fi
+      LEAN_PATH="$olean_dir" "$lean_bin" -s 65536 --run \
+        "$ROOT/verification/levenshtein/check-blocks.lean" "$image_path"
+    fi
     if [ "$mod" = NobleBlocksLevenshtein ]; then
       local bench="$ROOT/verification/levenshtein"
       LEAN_PATH="$olean_dir" "$lean_bin" --run "$bench/corpus.lean" > "$WORK_DIR/corpus.h"
@@ -558,7 +623,7 @@ case "$MODE" in
   hosted)
     run_hosted
     ;;
-  lean-triple-kernel|proof-boundaries|byte-levenshtein)
+  lean-triple-kernel|proof-boundaries|byte-levenshtein|blocks-native)
     run_lean_triple_kernel
     ;;
   *)
