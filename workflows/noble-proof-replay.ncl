@@ -71,7 +71,7 @@ in
     run 4 (check "bash scripts/verify-verus.sh"
       "'PASS [PINNED-CLOSURE]'" "verus-ok"),
     run 5 (check "bash scripts/verify-pqc-ci.sh --mode proof-boundaries"
-      "'PASS: PQC-CI proof-boundaries mode' 'NobleByteLevenshtein verified' 'NobleFullParserExecution verified' 'NobleProtocolExecution verified' 'NobleProtocolVectors verified' 'NobleProtocolComplete verified' 'NobleCtComposition verified'" "lean-ok"),
+      "'PASS: PQC-CI proof-boundaries mode' 'NobleByteLevenshtein verified' 'NoblePackedLevenshtein verified' 'NobleBlocksLevenshtein verified' 'NobleFullParserExecution verified' 'NobleProtocolExecution verified' 'NobleProtocolVectors verified' 'NobleProtocolComplete verified' 'NobleCtComposition verified'" "lean-ok"),
     (config 6 "merge" "") & { merge_policy = "collect", merge_required_inputs = ["receipt", "facade", "roots", "parser", "verus", "lean"] },
     run 7 "result=$(cat); for tag in receipt-ok facade-ok roots-ok parser-ok verus-ok lean-ok; do case \"$result\" in *\"$tag\"*) ;; *) echo missing; exit 0;; esac; done; echo complete",
     (config 8 "condition" "") & { condition_branches = [

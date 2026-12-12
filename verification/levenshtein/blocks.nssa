@@ -1,0 +1,567 @@
+// Two complete Wagner-Fischer rows, packed as binary base-four digits.
+// A digit H[j] = 1 + D[i,j] - D[i,j-1] is in {0,1,2}. Its low and
+// high bits occupy corresponding positions of two scalar words.
+// D[i,0] = i and the prefix sums of H-1 recover every cell exactly.
+//
+// The one-word path pipelines two rows. The two-word path keeps both
+// blocks in registers. Longer rows peel the boundaries and schedule
+// the interior in pairs, sharing address arithmetic and loop control.
+// The extra code trades instruction footprint for fewer loop branches,
+// fewer row exchanges and no scratch-row traffic through 128 columns.
+@pre readable_const 0 16
+fn noble_levenshtein_two(buf.u8 %ctx, buf.u8 %io, %m: i64, %n: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c3 = const 3
+  %c4 = const 4
+  %c5 = const 5
+  %c6 = const 6
+  %c7 = const 7
+  %c8 = const 8
+  %c15 = const 15
+  %c16 = const 16
+  %c24 = const 24
+  %c30 = const 30
+  %c56 = const 56
+  %c63 = const 63
+  %c64 = const 64
+  %c128 = const 128
+  %c240 = const 240
+  %all = const -1
+  %max = const 1073741823
+  %alt = const 6148914691236517205
+  %pairsMask = const 3689348814741910323
+  %nibbles = const 1085102592571150095
+  %bytes = const 72340172838076673
+  %bounded = i64.ule %n, %max
+  %ordered = i64.ule %m, %n
+  %ok = i64.and %bounded, %ordered
+  let mut %rc = -1
+  if %ok {
+    %empty = i64.eq %m, %c0
+    if %empty {
+      %rc = copy %n
+    } else {
+      %xo = buf.load.u64 %ctx, %c0
+      %yo = buf.load.u64 %ctx, %c8
+      %x = i64.add %io, %xo
+      %y = i64.add %io, %yo
+      %scratch = i64.add %ctx, %c16
+      %m1 = i64.sub %m, %c1
+      %whole = i64.shr %m1, %c6
+      %blocks = i64.add %whole, %c1
+      let mut %result = copy %scratch
+      // Write P for the previous distance row and C for the new row.
+      // Define A[j] = C[j]-P[j-1] and R[j] = H[j]-A[j].
+      // Then C[j] = P[j]+1-R[j], with R[0] = 0.
+      // The three unit-cost candidates give, for match bit M,
+      // A = [H != 0] AND NOT (M OR [R[j-1] = 2]).
+      // The new digit is R[j-1]+A[j], which never exceeds two.
+      //
+      // Let Z and U be the low and high binary digits of H.
+      // E = Z OR U. Add U + (U AND M) + incoming.
+      // Its carry into each bit is B = [R[j-1] = 2]: U=0 kills,
+      // U=1 with match generates, U=1 without match propagates.
+      // With G = U AND M and K = sum XOR U, K = B XOR G.
+      // Thus V = K OR M = B OR M, and B = K XOR G.
+      // Q = E AND V gives A = E XOR Q.
+      // The low bit of R is Z XOR A = U XOR Q, and its high bit
+      // is U AND V. Only their top bits cross a word boundary.
+      // S is the low bit of R shifted one column with its edge bit.
+      // Adding A to the shifted R gives low S XOR A, high
+      // B OR (S AND A). This computes every cell, not just the end.
+      //
+      // The initial row has H=2 everywhere, hence Z=0 and U=-1.
+      // All word operations propagate information only to the right.
+      // High unused lanes of the last word cannot affect real digits.
+      %tiny = i64.ule %m, %c3
+      if %tiny {
+        // All three byte addresses are valid. For m=1 or m=2 the
+        // extra comparisons occupy only discarded high positions.
+        %middle = i64.shr %m, %c1
+        %tx0 = buf.load.u8 %x, %c0
+        %tx1 = buf.load.u8 %x, %middle
+        %tx2 = buf.load.u8 %x, %m1
+        let mut %tinyZ = 0
+        let mut %tinyU = -1
+        let mut %tinyNextZ = 0
+        let mut %tinyNextU = 0
+        for %ti in 0..%n {
+          %ty = buf.load.u8 %y, %ti
+          %te0 = i64.eq %tx0, %ty
+          %te1 = i64.eq %tx1, %ty
+          %te2 = i64.eq %tx2, %ty
+          %tb1 = i64.shl %te1, %c1
+          %tb2 = i64.shl %te2, %c2
+          %tm01 = i64.or %te0, %tb1
+          %tm = i64.or %tm01, %tb2
+          %tg = i64.and %tinyU, %tm
+          %tsum = i64.add %tinyU, %tg
+          %te = i64.or %tinyZ, %tinyU
+          %tk = i64.xor %tsum, %tinyU
+          %tv = i64.or %tk, %tm
+          %tq = i64.and %te, %tv
+          %tr = i64.xor %tinyU, %tq
+          %ta = i64.xor %te, %tq
+          %ts = i64.shl %tr, %c1
+          %tcarry = i64.xor %tk, %tg
+          %tcorner = i64.and %ts, %ta
+          %tinyNextZ = i64.xor %ts, %ta
+          %tinyNextU = i64.or %tcarry, %tcorner
+          %tinyZ = copy %tinyNextZ
+          %tinyU = copy %tinyNextU
+        }
+        buf.store.u64 %scratch, %c0, %tinyZ
+        buf.store.u64 %scratch, %c8, %tinyU
+      } else {
+        // Two families of sixteen nibble profiles. Their intersection
+        // gives the byte match word, including for zero-valued bytes.
+        // Use full-word pitch whenever 32 words per block fit.
+        // At m=31..64 this costs 256 bytes, at 65..128 it costs 512.
+        // At m>=129, profiles and both rows cost 288*blocks bytes.
+        // For blocks>=3 this is <= 8*(64*(blocks-1)+2).
+        %wordPitch = i64.shl %blocks, %c3
+        let mut %width = copy %wordPitch
+        %compact = i64.ule %m, %c30
+        if %compact {
+          %rounded = i64.add %m, %c7
+          %width = i64.shr %rounded, %c3
+        } else {
+        }
+        %halfSize = i64.shl %width, %c4
+        %tableSize = i64.shl %width, %c5
+        %highTable = i64.add %scratch, %halfSize
+        %zeroWords = i64.shl %width, %c2
+        for %zi in 0..%zeroWords {
+          %zoff = i64.shl %zi, %c3
+          buf.store.u64 %scratch, %zoff, %c0
+        }
+        if %compact {
+          // The only overlapping loads are here. The extra zero word
+          // initializes the final extent. For 4..30 columns the bound
+          // is 32*ceil(m/8)+8 <= 8*(m+1).
+          buf.store.u64 %scratch, %tableSize, %c0
+          for %xi in 0..%m {
+            %xb = buf.load.u8 %x, %xi
+            %xl = i64.and %xb, %c15
+            %xh = i64.shr %xb, %c4
+            %xlo = i64.mul %xl, %width
+            %xho = i64.mul %xh, %width
+            %bytepos = i64.shr %xi, %c3
+            %bitpos = i64.and %xi, %c7
+            %xbit = i64.shl %c1, %bitpos
+            %xli = i64.add %xlo, %bytepos
+            %xhi = i64.add %xho, %bytepos
+            %oldL = buf.load.u8 %scratch, %xli
+            %oldH = buf.load.u8 %highTable, %xhi
+            %newL = i64.or %oldL, %xbit
+            %newH = i64.or %oldH, %xbit
+            buf.store.u8 %scratch, %xli, %newL
+            buf.store.u8 %highTable, %xhi, %newH
+          }
+        } else {
+          // Full-word updates avoid partial-store forwarding into the
+          // subsequent word lookups. Every destination was zeroed.
+          for %wi in 0..%m {
+            %wx = buf.load.u8 %x, %wi
+            %wl = i64.and %wx, %c15
+            %wh = i64.shr %wx, %c4
+            %wlo = i64.mul %wl, %width
+            %who = i64.mul %wh, %width
+            %windex = i64.shr %wi, %c6
+            %woff = i64.shl %windex, %c3
+            %wlane = i64.and %wi, %c63
+            %wbit = i64.shl %c1, %wlane
+            %wli = i64.add %wlo, %woff
+            %whi = i64.add %who, %woff
+            %woldL = buf.load.u64 %scratch, %wli
+            %woldH = buf.load.u64 %highTable, %whi
+            %wnewL = i64.or %woldL, %wbit
+            %wnewH = i64.or %woldH, %wbit
+            buf.store.u64 %scratch, %wli, %wnewL
+            buf.store.u64 %highTable, %whi, %wnewH
+          }
+        }
+        %short = i64.ule %m, %c64
+        if %short {
+          let mut %aZ = 0
+          let mut %aU = -1
+          let mut %bZ = 0
+          let mut %bU = 0
+          %odd = i64.and %n, %c1
+          %rowPairs = i64.shr %n, %c1
+          if %odd {
+            // Specialize the same scan for row one. The carry becomes
+            // one just after the first match. Before it H is two except
+            // at column one, and at the first match H decreases by one.
+            // If both exceptions coincide the resulting digit is zero.
+            %fy = buf.load.u8 %y, %c0
+            %fl = i64.and %fy, %c15
+            %fh = i64.shr %fy, %c4
+            %flo = i64.mul %fl, %width
+            %fho = i64.mul %fh, %width
+            %fml = buf.load.u64 %scratch, %flo
+            %fmh = buf.load.u64 %highTable, %fho
+            %fm = i64.and %fml, %fmh
+            %fneg = i64.sub %c0, %fm
+            %ffirst = i64.and %fm, %fneg
+            %fexceptions = i64.or %ffirst, %c1
+            %bZ = i64.xor %ffirst, %c1
+            %bU = i64.xor %fexceptions, %all
+            %aZ = copy %bZ
+            %aU = copy %bU
+          } else {
+          }
+          %pairY = i64.add %y, %odd
+          for %ri in 0..%rowPairs {
+            %ra = i64.shl %ri, %c1
+            %rb = i64.add %ra, %c1
+            %ya = buf.load.u8 %pairY, %ra
+            %yb = buf.load.u8 %pairY, %rb
+            %yal = i64.and %ya, %c15
+            %yah = i64.shr %ya, %c4
+            %aoffL = i64.mul %yal, %width
+            %aoffH = i64.mul %yah, %width
+            %aml = buf.load.u64 %scratch, %aoffL
+            %amh = buf.load.u64 %highTable, %aoffH
+            %am = i64.and %aml, %amh
+            %ag = i64.and %aU, %am
+            %asum = i64.add %aU, %ag
+            %ae = i64.or %aZ, %aU
+            %ak = i64.xor %asum, %aU
+            %av = i64.or %ak, %am
+            %ybl = i64.and %yb, %c15
+            %ybh = i64.shr %yb, %c4
+            %boffL = i64.mul %ybl, %width
+            %boffH = i64.mul %ybh, %width
+            %aq = i64.and %ae, %av
+            %ar = i64.xor %aU, %aq
+            %aa = i64.xor %ae, %aq
+            %as = i64.shl %ar, %c1
+            %acarry = i64.xor %ak, %ag
+            %acorner = i64.and %as, %aa
+            %bZ = i64.xor %as, %aa
+            %bU = i64.or %acarry, %acorner
+            %bml = buf.load.u64 %scratch, %boffL
+            %bmh = buf.load.u64 %highTable, %boffH
+            %bm = i64.and %bml, %bmh
+            %bg = i64.and %bU, %bm
+            %bsum = i64.add %bU, %bg
+            %be = i64.or %bZ, %bU
+            %bk = i64.xor %bsum, %bU
+            %bv = i64.or %bk, %bm
+            %bq = i64.and %be, %bv
+            %br = i64.xor %bU, %bq
+            %ba = i64.xor %be, %bq
+            %bs = i64.shl %br, %c1
+            %bcarry = i64.xor %bk, %bg
+            %bcorner = i64.and %bs, %ba
+            %aZ = i64.xor %bs, %ba
+            %aU = i64.or %bcarry, %bcorner
+          }
+          buf.store.u64 %scratch, %c0, %aZ
+          buf.store.u64 %scratch, %c8, %aU
+        } else {
+          %double = i64.ule %m, %c128
+          if %double {
+            // Exactly sixteen bytes per bucket. The upper nibble is
+            // already scaled by sixteen, so neither lookup multiplies.
+            // Keep the four previous words and form four new words
+            // without an inner loop, row pointers or scratch exchanges.
+            let mut %westZ = 0
+            let mut %westU = -1
+            let mut %eastZ = 0
+            let mut %eastU = -1
+            for %di in 0..%n {
+              %dy = buf.load.u8 %y, %di
+              %dyl = i64.and %dy, %c15
+              %dlo = i64.shl %dyl, %c4
+              %dho = i64.and %dy, %c240
+              %dlbase = i64.add %scratch, %dlo
+              %dhbase = i64.add %highTable, %dho
+              %dwml = buf.load.u64 %dlbase, %c0
+              %dwmh = buf.load.u64 %dhbase, %c0
+              %dwm = i64.and %dwml, %dwmh
+              %dwg = i64.and %westU, %dwm
+              %dwsum = i64.add %westU, %dwg
+              %dwe = i64.or %westZ, %westU
+              %dwk = i64.xor %dwsum, %westU
+              %dwv = i64.or %dwk, %dwm
+              %dwhigh = i64.and %westU, %dwv
+              %dwout = i64.shr %dwhigh, %c63
+              %dwq = i64.and %dwe, %dwv
+              %dwr = i64.xor %westU, %dwq
+              %dwa = i64.xor %dwe, %dwq
+              %dwedge = i64.shr %dwr, %c63
+              %dws = i64.shl %dwr, %c1
+              %dwcarry = i64.xor %dwk, %dwg
+              %dwcorner = i64.and %dws, %dwa
+              %dwNextZ = i64.xor %dws, %dwa
+              %dwNextU = i64.or %dwcarry, %dwcorner
+              // No outgoing edge or carry is needed in the final word.
+              %deml = buf.load.u64 %dlbase, %c8
+              %demh = buf.load.u64 %dhbase, %c8
+              %dem = i64.and %deml, %demh
+              %deg = i64.and %eastU, %dem
+              %departial = i64.add %eastU, %deg
+              %dee = i64.or %eastZ, %eastU
+              %desum = i64.add %departial, %dwout
+              %dek = i64.xor %desum, %eastU
+              %dev = i64.or %dek, %dem
+              %deq = i64.and %dee, %dev
+              %der = i64.xor %eastU, %deq
+              %dea = i64.xor %dee, %deq
+              %deshift = i64.shl %der, %c1
+              %des = i64.or %deshift, %dwedge
+              %decarry = i64.xor %dek, %deg
+              %decorner = i64.and %des, %dea
+              %deNextZ = i64.xor %des, %dea
+              %deNextU = i64.or %decarry, %decorner
+              %westZ = copy %dwNextZ
+              %westU = copy %dwNextU
+              %eastZ = copy %deNextZ
+              %eastU = copy %deNextU
+            }
+            // The profiles are now dead. Reuse their first 32 bytes.
+            buf.store.u64 %scratch, %c0, %westZ
+            buf.store.u64 %scratch, %c8, %westU
+            buf.store.u64 %scratch, %c16, %eastZ
+            buf.store.u64 %scratch, %c24, %eastU
+          } else {
+            %first = i64.add %scratch, %tableSize
+            %stride = i64.shl %blocks, %c4
+            %second = i64.add %first, %stride
+            for %seedIndex in 0..%blocks {
+              %seedpos = i64.shl %seedIndex, %c4
+              %seedhi = i64.add %seedpos, %c8
+              buf.store.u64 %first, %seedpos, %c0
+              buf.store.u64 %first, %seedhi, %all
+            }
+            // Blocks zero and whole are separate straight-line scans.
+            // Interior pairs cover 1,2 then 3,4 and so on. An odd
+            // interior count leaves exactly the penultimate block.
+            // All fixed offsets and trip counts are computed only once.
+            %interior = i64.sub %blocks, %c2
+            %pairCount = i64.shr %interior, %c1
+            %singleInterior = i64.and %interior, %c1
+            %lastMO = i64.shl %whole, %c3
+            %lastPos = i64.shl %whole, %c4
+            %lastHi = i64.add %lastPos, %c8
+            %penMO = i64.sub %lastMO, %c8
+            %penPos = i64.sub %lastPos, %c16
+            %penHi = i64.sub %lastPos, %c8
+            let mut %prev = copy %first
+            let mut %curr = copy %second
+            let mut %incoming = 0
+            let mut %edge = 0
+            for %i0 in 0..%n {
+              %rowByte = buf.load.u8 %y, %i0
+              %rowLow = i64.and %rowByte, %c15
+              %rowHigh = i64.shr %rowByte, %c4
+              %rowOffL = i64.mul %rowLow, %width
+              %rowOffH = i64.mul %rowHigh, %width
+              %lookupL = i64.add %scratch, %rowOffL
+              %lookupH = i64.add %highTable, %rowOffH
+              // First block: R[0]=0, so both cross-word inputs vanish.
+              %hml = buf.load.u64 %lookupL, %c0
+              %hmh = buf.load.u64 %lookupH, %c0
+              %hu = buf.load.u64 %prev, %c8
+              %hz = buf.load.u64 %prev, %c0
+              %hm = i64.and %hml, %hmh
+              %hg = i64.and %hu, %hm
+              %hsum = i64.add %hu, %hg
+              %he = i64.or %hz, %hu
+              %hk = i64.xor %hsum, %hu
+              %hv = i64.or %hk, %hm
+              %hhigh = i64.and %hu, %hv
+              %incoming = i64.shr %hhigh, %c63
+              %hq = i64.and %he, %hv
+              %hr = i64.xor %hu, %hq
+              %ha = i64.xor %he, %hq
+              %edge = i64.shr %hr, %c63
+              %hs = i64.shl %hr, %c1
+              %hcarry = i64.xor %hk, %hg
+              %hcorner = i64.and %hs, %ha
+              %hnextZ = i64.xor %hs, %ha
+              %hnextU = i64.or %hcarry, %hcorner
+              buf.store.u64 %curr, %c0, %hnextZ
+              buf.store.u64 %curr, %c8, %hnextU
+              for %pj in 0..%pairCount {
+                // Each iteration advances sixteen profile bytes and
+                // thirty-two row bytes. The two blocks have independent
+                // loads and independent carry-free partial sums.
+                %pairMO = i64.shl %pj, %c4
+                %leftMO = i64.add %pairMO, %c8
+                %leftPos = i64.shl %leftMO, %c1
+                %leftHi = i64.add %leftPos, %c8
+                %lml = buf.load.u64 %lookupL, %leftMO
+                %lmh = buf.load.u64 %lookupH, %leftMO
+                %lu = buf.load.u64 %prev, %leftHi
+                %lz = buf.load.u64 %prev, %leftPos
+                %lm = i64.and %lml, %lmh
+                %lg = i64.and %lu, %lm
+                %lpartial = i64.add %lu, %lg
+                %le = i64.or %lz, %lu
+                %lsum = i64.add %lpartial, %incoming
+                %lk = i64.xor %lsum, %lu
+                %lv = i64.or %lk, %lm
+                // Recover carry directly from the represented digit
+                // even if either part of the word addition overflowed.
+                %lhigh = i64.and %lu, %lv
+                %lout = i64.shr %lhigh, %c63
+                %lq = i64.and %le, %lv
+                %lr = i64.xor %lu, %lq
+                %la = i64.xor %le, %lq
+                %loutEdge = i64.shr %lr, %c63
+                %lshift = i64.shl %lr, %c1
+                %ls = i64.or %lshift, %edge
+                %lcarry = i64.xor %lk, %lg
+                %lcorner = i64.and %ls, %la
+                %lnextZ = i64.xor %ls, %la
+                %lnextU = i64.or %lcarry, %lcorner
+                buf.store.u64 %curr, %leftPos, %lnextZ
+                buf.store.u64 %curr, %leftHi, %lnextU
+                %rightMO = i64.add %pairMO, %c16
+                %rightPos = i64.add %leftPos, %c16
+                %rightHi = i64.add %leftHi, %c16
+                %rml = buf.load.u64 %lookupL, %rightMO
+                %rmh = buf.load.u64 %lookupH, %rightMO
+                %ru = buf.load.u64 %prev, %rightHi
+                %rz = buf.load.u64 %prev, %rightPos
+                %rm = i64.and %rml, %rmh
+                %rg = i64.and %ru, %rm
+                %rpartial = i64.add %ru, %rg
+                %re = i64.or %rz, %ru
+                %rsum = i64.add %rpartial, %lout
+                %rk = i64.xor %rsum, %ru
+                %rv = i64.or %rk, %rm
+                %rhigh = i64.and %ru, %rv
+                %incoming = i64.shr %rhigh, %c63
+                %rq = i64.and %re, %rv
+                %rr = i64.xor %ru, %rq
+                %raDigit = i64.xor %re, %rq
+                %edge = i64.shr %rr, %c63
+                %rshift = i64.shl %rr, %c1
+                %rs = i64.or %rshift, %loutEdge
+                %rcarry = i64.xor %rk, %rg
+                %rcorner = i64.and %rs, %raDigit
+                %rnextZ = i64.xor %rs, %raDigit
+                %rnextU = i64.or %rcarry, %rcorner
+                buf.store.u64 %curr, %rightPos, %rnextZ
+                buf.store.u64 %curr, %rightHi, %rnextU
+              }
+              if %singleInterior {
+                // Exactly one whole word remains before the tail.
+                %pml = buf.load.u64 %lookupL, %penMO
+                %pmh = buf.load.u64 %lookupH, %penMO
+                %pu = buf.load.u64 %prev, %penHi
+                %pz = buf.load.u64 %prev, %penPos
+                %pm = i64.and %pml, %pmh
+                %pg = i64.and %pu, %pm
+                %ppartial = i64.add %pu, %pg
+                %pe = i64.or %pz, %pu
+                %psum = i64.add %ppartial, %incoming
+                %pk = i64.xor %psum, %pu
+                %pv = i64.or %pk, %pm
+                %phigh = i64.and %pu, %pv
+                %incoming = i64.shr %phigh, %c63
+                %pq = i64.and %pe, %pv
+                %pr = i64.xor %pu, %pq
+                %pa = i64.xor %pe, %pq
+                %pshift = i64.shl %pr, %c1
+                %ps = i64.or %pshift, %edge
+                %edge = i64.shr %pr, %c63
+                %pcarry = i64.xor %pk, %pg
+                %pcorner = i64.and %ps, %pa
+                %pnextZ = i64.xor %ps, %pa
+                %pnextU = i64.or %pcarry, %pcorner
+                buf.store.u64 %curr, %penPos, %pnextZ
+                buf.store.u64 %curr, %penHi, %pnextU
+              } else {
+              }
+              // Last block: no cross-word outputs. Its profiles occupy
+              // complete initialized words even for a one-column tail.
+              %tml = buf.load.u64 %lookupL, %lastMO
+              %tmh = buf.load.u64 %lookupH, %lastMO
+              %tailU = buf.load.u64 %prev, %lastHi
+              %tailZ = buf.load.u64 %prev, %lastPos
+              %tailM = i64.and %tml, %tmh
+              %tailG = i64.and %tailU, %tailM
+              %tailPartial = i64.add %tailU, %tailG
+              %tailE = i64.or %tailZ, %tailU
+              %tailSum = i64.add %tailPartial, %incoming
+              %tailK = i64.xor %tailSum, %tailU
+              %tailV = i64.or %tailK, %tailM
+              %tailQ = i64.and %tailE, %tailV
+              %tailR = i64.xor %tailU, %tailQ
+              %tailA = i64.xor %tailE, %tailQ
+              %tailShift = i64.shl %tailR, %c1
+              %tailS = i64.or %tailShift, %edge
+              %tailCarry = i64.xor %tailK, %tailG
+              %tailCorner = i64.and %tailS, %tailA
+              %tailNextZ = i64.xor %tailS, %tailA
+              %tailNextU = i64.or %tailCarry, %tailCorner
+              buf.store.u64 %curr, %lastPos, %tailNextZ
+              buf.store.u64 %curr, %lastHi, %tailNextU
+              %old = copy %prev
+              %prev = copy %curr
+              %curr = copy %old
+            }
+            %result = copy %prev
+          }
+        }
+      }
+      // Recover D[n,m] = n-m + sum(H) once. Count the two binary
+      // planes in parallel and combine them in four-bit groups.
+      // Four digits sum to at most eight, eight digits to sixteen,
+      // and the total per word is at most 128. No packed sum carries
+      // into another group. The last mask always shifts by 0..63.
+      %lastLane = i64.and %m1, %c63
+      %drop = i64.sub %c63, %lastLane
+      %lastMask = i64.shr %all, %drop
+      %scoreBase = i64.sub %n, %m
+      let mut %score = copy %scoreBase
+      let mut %keep = copy %all
+      for %reduceIndex in 0..%blocks {
+        %isLast = i64.eq %reduceIndex, %whole
+        if %isLast {
+          %keep = copy %lastMask
+        } else {
+        }
+        %reducePos = i64.shl %reduceIndex, %c4
+        %reduceHi = i64.add %reducePos, %c8
+        %rawZ = buf.load.u64 %result, %reducePos
+        %rawU = buf.load.u64 %result, %reduceHi
+        %digitZ = i64.and %rawZ, %keep
+        %digitU = i64.and %rawU, %keep
+        %zShift = i64.shr %digitZ, %c1
+        %uShift = i64.shr %digitU, %c1
+        %zOdd = i64.and %zShift, %alt
+        %uOdd = i64.and %uShift, %alt
+        %zPairs = i64.sub %digitZ, %zOdd
+        %uPairs = i64.sub %digitU, %uOdd
+        %zUpper = i64.shr %zPairs, %c2
+        %uUpper = i64.shr %uPairs, %c2
+        %zLo = i64.and %zPairs, %pairsMask
+        %zHi = i64.and %zUpper, %pairsMask
+        %uLo = i64.and %uPairs, %pairsMask
+        %uHi = i64.and %uUpper, %pairsMask
+        %zQuads = i64.add %zLo, %zHi
+        %uQuads = i64.add %uLo, %uHi
+        %twiceU = i64.shl %uQuads, %c1
+        %quadValues = i64.add %zQuads, %twiceU
+        %upperQuads = i64.shr %quadValues, %c4
+        %lowQuads = i64.and %quadValues, %nibbles
+        %highQuads = i64.and %upperQuads, %nibbles
+        %byteValues = i64.add %lowQuads, %highQuads
+        %horizontal = i64.mul %byteValues, %bytes
+        %digitSum = i64.shr %horizontal, %c56
+        %score = i64.add %score, %digitSum
+      }
+      %rc = copy %score
+    }
+  } else {
+  }
+  ret %rc
+}

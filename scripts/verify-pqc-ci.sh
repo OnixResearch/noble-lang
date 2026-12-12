@@ -222,7 +222,7 @@ run_lean_triple_kernel() {
   mkdir -p "$olean_dir"
 
   local pqc_mods=(NoblePqcLmsSem NobleMlKem1024Sem NobleMlDsa87Sem)
-  local distance=(NobleByteEdit NobleMyersWord NobleByteLevenshtein)
+  local distance=(NobleByteEdit NobleMyersWord NobleByteLevenshtein NoblePackedLevenshtein NobleBlocksLevenshtein)
   if [ "$MODE" = byte-levenshtein ]; then
     pqc_mods=("${distance[@]}")
   elif [ "$MODE" = proof-boundaries ]; then
@@ -341,6 +341,10 @@ required = {
         ('checkCtCfg_sound', 'placed_protocol_checked', 'differing_child_trace_refuses_composition')),
     'NobleByteLevenshtein.lean': ('NobleByteLev',
         ('myers_optimal', 'scalar_optimal', 'all_pairs', 'pair_count', 'bounded_cell', 'scratch_budget')),
+    'NoblePackedLevenshtein.lean': ('NobleByteLev.Packed',
+        ('seed_lanes', 'carry_bit', 'word_cell', 'distance_eq', 'optimal', 'all_pairs')),
+    'NobleBlocksLevenshtein.lean': ('NobleByteLev.Blocks',
+        ('carry_bit', 'word_cell', 'distance_eq', 'optimal', 'all_pairs')),
 }
 module = lean_path.rsplit('/', 1)[-1]
 if module in required:
@@ -398,6 +402,23 @@ example (x y : List UInt8) : Align x y (scalar x y) ∧ ∀ c, Align x y c → s
 example (xs : List (List UInt8)) : pairs (shorterFirst myers) xs = pairs D xs ∧
     pairs (shorterFirst scalar) xs = pairs D xs := all_pairs xs
 example (xs : List (List UInt8)) : (pairs D xs).length = xs.length * (xs.length - 1) / 2 := pair_count D xs
+LEAN
+      elif [ "$mod" = NoblePackedLevenshtein ]; then
+        cat <<'LEAN'
+open NobleByteLev
+example (x y : List UInt8) : Packed.distance x y = D x y := Packed.distance_eq x y
+example (x y : List UInt8) : Align x y (Packed.distance x y) ∧
+    ∀ c, Align x y c → Packed.distance x y ≤ c := Packed.optimal x y
+example (xs : List (List UInt8)) : pairs (shorterFirst Packed.distance) xs = pairs D xs := Packed.all_pairs xs
+example (j : Fin 64) : Packed.Encodes 0 (j.val+1) (Packed.lane Packed.initial j.val) := Packed.seed_lanes j
+LEAN
+      elif [ "$mod" = NobleBlocksLevenshtein ]; then
+        cat <<'LEAN'
+open NobleByteLev
+example (x y : List UInt8) : Blocks.distance x y = D x y := Blocks.distance_eq x y
+example (x y : List UInt8) : Align x y (Blocks.distance x y) ∧
+    ∀ c, Align x y c → Blocks.distance x y ≤ c := Blocks.optimal x y
+example (xs : List (List UInt8)) : pairs Blocks.distance xs = pairs D xs := Blocks.all_pairs xs
 LEAN
       fi
       for thm in "${fq_thms[@]}"; do
@@ -514,11 +535,11 @@ EOF
       exit 1
     fi
     echo "  [leanchecker-paranoid --fresh OK] ${mod} verified"
-    if [ "$mod" = NobleByteLevenshtein ]; then
+    if [ "$mod" = NobleBlocksLevenshtein ]; then
       local bench="$ROOT/verification/levenshtein"
       LEAN_PATH="$olean_dir" "$lean_bin" --run "$bench/corpus.lean" > "$WORK_DIR/corpus.h"
       cmp "$WORK_DIR/corpus.h" "$bench/corpus.h"
-      echo '  [distance] native fixture agrees with both Lean models'
+      echo '  [distance] native fixture agrees with scalar, Myers, Pipeline and Blocks Lean models'
     fi
   done
 
