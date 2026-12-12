@@ -16,9 +16,14 @@
 //! Like everything in `noble-lower`, the output is untrusted. Every instruction in the
 //! template uses an encoding that `X86_64Avx2Sem.decodeAvx2Program` decodes, so the refinement
 //! theorem (the template returns what `noble_literal_find` returns, for every input, reading
-//! only `ctx[0..72)` and `io[0..len)`) can be stated over the existing semantics. That proof has
-//! not been written. Until it is, the template rests on the guarded silicon differential tests
-//! in this module.
+//! only `ctx[0..72)` and `io[0..len)`) can be stated over the existing semantics.
+//!
+//! `verification/gpu-lower/proofs/NobleLiteralFindAvx2ByteProof.lean` holds the first rung of
+//! that proof: the exact bytes decode into 107 modelled instructions, and on concrete inputs
+//! reaching every block of the template the Lean model runs them to the value of an
+//! independent specification (`literalFindSpec`) while refusing any access outside
+//! `ctx[0..72)` and `io[0..len)`. The theorem over ALL inputs has not been written. Until it
+//! is, the template rests on the guarded silicon differential tests in this module.
 
 use std::fs;
 use std::path::PathBuf;
@@ -476,6 +481,29 @@ mod tests {
         LITERAL_FIND_SPEC_NSSA.replace(from, to)
     }
 
+    /// The Lean module states its theorems about `literalFindAvx2Bytes`. They are theorems about
+    /// the emitted template only while that list is these exact bytes.
+    #[test]
+    fn lean_proof_module_is_about_these_exact_bytes() {
+        const LEAN_MODULE: &str = include_str!(
+            "../../../verification/gpu-lower/proofs/NobleLiteralFindAvx2ByteProof.lean"
+        );
+        let def_at = LEAN_MODULE
+            .find("def literalFindAvx2Bytes : List UInt8 := [")
+            .expect("Lean module defines literalFindAvx2Bytes");
+        let open = def_at + LEAN_MODULE[def_at..].find('[').expect("list opens");
+        let close = open + LEAN_MODULE[open..].find(']').expect("list closes");
+        let lean_bytes: Vec<u8> = LEAN_MODULE[open + 1..close]
+            .split(',')
+            .map(|tok| tok.trim().parse::<u8>().expect("decimal byte literal"))
+            .collect();
+        assert_eq!(lean_bytes.as_slice(), &LITERAL_FIND_AVX2_TEXT[..]);
+        assert!(
+            LEAN_MODULE.contains(LITERAL_FIND_AVX2_TEXT_BLAKE3),
+            "Lean module names the pinned BLAKE3"
+        );
+    }
+
     #[test]
     fn template_is_pinned_and_packaged_byte_for_byte() {
         assert_eq!(
@@ -539,9 +567,10 @@ mod tests {
 
     /// Live x86-64 differential checks: the template, the scalar regalloc build of the same
     /// specification, and the Rust StoreWorld reference evaluator must agree on every case, with
-    /// the haystack flush against `PROT_NONE` guard pages, `ctx` ending at a guard page, the
-    /// stack below `rsp` poisoned, and callee-saved registers, `rsp`, `ctx` and the haystack
-    /// checked after every call.
+    /// the haystack flush against `PROT_NONE` guard pages, the 72-byte `ctx` ending at a guard
+    /// page, both buffers mapped read-only for the duration of the call (the entry precondition
+    /// grants no write access), the stack below `rsp` poisoned, and callee-saved registers,
+    /// `rsp`, `ctx` and the haystack checked after every call.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     mod silicon {
         use super::*;
@@ -667,7 +696,7 @@ int main(int argc, char **argv) {
     uint8_t *cpage = mmap(NULL, 2 * pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (region == MAP_FAILED || cpage == MAP_FAILED) { perror("mmap"); return 3; }
     if (mprotect(region, pg, PROT_NONE) || mprotect(region + pg + usable, pg, PROT_NONE) || mprotect(cpage + pg, pg, PROT_NONE)) { perror("mprotect"); return 3; }
-    uint8_t *lo = region + pg, *hi = region + pg + usable, *ctx = cpage + pg - 128;
+    uint8_t *lo = region + pg, *hi = region + pg + usable, *ctx = cpage + pg - 72;
     size_t clen; uint8_t *cases = slurp(argv[3], &clen);
     FILE *out = fopen(argv[4], "wb");
     if (!out) { perror(argv[4]); return 3; }
@@ -684,10 +713,13 @@ int main(int argc, char **argv) {
         uint8_t *hay = flush_end ? hi - hay_len : lo;
         int64_t r[2]; uint64_t clobber[2];
         for (int k = 0; k < 2; k++) {
-            memcpy(ctx, ctx_copy, 128);
+            memcpy(ctx, ctx_copy, 72);
             memcpy(hay, hay_copy, hay_len);
+            /* The entry precondition grants read access only: any store faults. */
+            if (mprotect(lo, usable, PROT_READ) || mprotect(cpage, pg, PROT_READ)) { perror("mprotect ro"); return 3; }
             r[k] = (int64_t)call_abi_checked(kern[k], (uint64_t)ctx, (uint64_t)hay, (uint64_t)op, (uint64_t)len, &clobber[k]);
-            if (memcmp(ctx, ctx_copy, 128) != 0 || memcmp(hay, hay_copy, hay_len) != 0) clobber[k] |= 128;
+            if (mprotect(lo, usable, PROT_READ | PROT_WRITE) || mprotect(cpage, pg, PROT_READ | PROT_WRITE)) { perror("mprotect rw"); return 3; }
+            if (memcmp(ctx, ctx_copy, 72) != 0 || memcmp(hay, hay_copy, hay_len) != 0) clobber[k] |= 128;
         }
         fwrite(r, 8, 2, out); fwrite(clobber, 8, 2, out);
     }
