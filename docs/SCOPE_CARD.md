@@ -36,7 +36,7 @@ Every admitted native symbol is proved in **pure Lean 4.35** (`0 sorryAx`, `0` n
 
 - **Implementation correctness (`impl_bytes ⊑ spec_id`) is 100% zero-trust math.** Consumers never trust human authors, untrusted compilers (`noble-lower`), AI agents, or CI builders — `noble-pcc` owns theorem statement generation and verifies exact loader-view bytes directly.
 - **Post-Quantum SP 800-208 `LMS/HSS-SHAKE256` signatures authenticate `spec_id` rotation and release envelopes only (zero classical Ed25519/RSA/ECDSA in default paths).** Operators run the offline `H10×H10` root ceremony (`tools/noble-human-signer/` + [`docs/KEY_CEREMONY.md`](KEY_CEREMONY.md)); `tools/noble-ship/` rejects classical signatures fail-closed (`E_SHIP_CLASSICAL_SIG_FORBIDDEN`).
-- **100% Keyless, Zero-Ceremony BLAKE3 Verification:** Consumers pinning BLAKE3 `spec_id` hashes directly require zero signing keys (`"auth_mode": "pinned_spec_id_zero_key"`):
+- **Keyless, Zero-Ceremony BLAKE3 Verification:** Consumers who pin each exported symbol's exact code (`noble-pinned-spec-manifest/v2`: `spec_id` + `artifact_blake3` + `exec_offset`) need zero signing keys (`"auth_mode": "pinned_spec_id_zero_key"`). The pins are what authenticate the bytes, so get them from a channel you trust rather than the same download as the package. Spec-only v1 pins are rejected (`E_NPKG_PINNED_SPEC_V1_REJECTED`): a `spec_id` is public and does not authenticate code.
   ```sh
   noble-witness-check verify-npkg --npkg lib/libnoble_crypto.npkg --pinned-spec-manifest pins/spec-pins.json
   ```

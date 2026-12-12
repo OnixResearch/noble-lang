@@ -228,6 +228,76 @@ export function signBoundaryPackageEnvelope(signer, leafQ, manifest, label = "v1
   };
 }
 
+/**
+ * Canonical `"noble-lms-npkg/v1"` signing message, byte for byte as `noble-embed`'s
+ * `canonical_npkg_lms_signing_message`: the domain, then a 0 byte before each of the eight
+ * 32-byte container digests and before the fat flag.
+ */
+export function canonicalNpkgSigningMessage(inputs) {
+  const chunks = [new TextEncoder().encode("noble-lms-npkg/v1")];
+  for (const hex of [
+    inputs.spec_id,
+    inputs.contract_id,
+    inputs.abi_id,
+    inputs.artifact_blake3,
+    inputs.exec_text_blake3,
+    inputs.metadata_blake3,
+    inputs.symtab_blake3,
+    inputs.witness_blake3,
+  ]) {
+    const bytes = Buffer.from(hex, "hex");
+    if (bytes.length !== 32) throw new Error(`npkg signing input is not 32 bytes: ${hex}`);
+    chunks.push(Uint8Array.from([0]), bytes);
+  }
+  chunks.push(Uint8Array.from([0, inputs.is_fat_multi_isa ? 1 : 0]));
+  return concatBytes(chunks);
+}
+
+/**
+ * Read the digests a `noble-lms-npkg-envelope/v1` signs straight from an `.npkg` header
+ * (spec/contract/abi ids, artifact, symtab, metadata, exec_text and witness BLAKE3s, fat flag).
+ */
+export function npkgSigningInputsFromHeader(npkgBytes) {
+  const hex = (off) => Buffer.from(npkgBytes.subarray(off, off + 32)).toString("hex");
+  const flags = new DataView(npkgBytes.buffer, npkgBytes.byteOffset, npkgBytes.byteLength).getUint32(12, true);
+  return {
+    spec_id: hex(16),
+    contract_id: hex(48),
+    abi_id: hex(80),
+    artifact_blake3: hex(112),
+    exec_text_blake3: hex(352),
+    metadata_blake3: hex(288),
+    symtab_blake3: hex(256),
+    witness_blake3: hex(384),
+    is_fat_multi_isa: (flags & (1 << 5)) !== 0,
+  };
+}
+
+/**
+ * Sign a whole `.npkg` container (every section digest) as a `noble-lms-npkg-envelope/v1`
+ * approval, the form `noble-embed` requires for fat multi-ISA packages.
+ */
+export function signNpkgEnvelope(signer, leafQ, inputs) {
+  const msg = canonicalNpkgSigningMessage(inputs);
+  const nonce = Uint8Array.from({ length: 32 }, (_, i) => (0x42 + leafQ + i) & 0xff);
+  return {
+    schema: "noble-lms-npkg-envelope/v1",
+    signature_kind: "lms_shake_m32_h5_cnsa2",
+    spec_id: inputs.spec_id,
+    contract_id: inputs.contract_id,
+    abi_id: inputs.abi_id,
+    artifact_blake3: inputs.artifact_blake3,
+    exec_text_blake3: inputs.exec_text_blake3,
+    metadata_blake3: inputs.metadata_blake3,
+    symtab_blake3: inputs.symtab_blake3,
+    witness_blake3: inputs.witness_blake3,
+    is_fat_multi_isa: inputs.is_fat_multi_isa,
+    lms_pubkey_hex: signer.publicKeyHex(),
+    lms_leaf_index_q: leafQ,
+    lms_signature_hex: signer.signHex(leafQ, nonce, msg),
+  };
+}
+
 function u64le(v) {
   const b = new Uint8Array(8);
   new DataView(b.buffer).setBigUint64(0, BigInt(v), true);

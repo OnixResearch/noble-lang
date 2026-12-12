@@ -34,7 +34,7 @@ noble-v0.1-alpha-x86_64-linux-consumer/
 │   ├── noble_npkg.h                     # Zero-copy BLAKE3-verified mmap loader + CPUID fat dispatch (zero dlopen)
 │   └── noble_crypto.h                   # C99 ABI & Lean-proved static stack bounds
 ├── pins/
-│   ├── spec-pins.json                   # Keyless zero-trust BLAKE3 spec_id pins (all 14 symbols + abi_id)
+│   ├── spec-pins.json                   # Keyless v2 pins: spec_id + code BLAKE3 + exec_offset (14 symbols) + abi_id
 │   └── dev-ci-lms-pubkey.json           # Dev/CI post-quantum SP 800-208 LMS_SHAKE_M32_H5 test pubkey
 ├── examples/ff-consumer-demo/
 │   ├── demo.c                           # C99 demo (BLAKE3 + AEAD + ML-KEM-1024 + ML-DSA-87)
@@ -60,7 +60,7 @@ This single script executes four end-to-end checks (~1 second on modern x86-64):
    - **NIST FIPS 204 ML-DSA-87 Verification Pipeline** (`noble_mldsa87_verify_pipeline`): AVX2 NTT + polynomial subtraction + Alg. 8 constant-time gate accept (`0`) & norm-bound reject (`-55`).
 4. **Live 1-bit tamper check:** flips 1 bit at `exec_text_off` in a temporary copy and proves **both** `bin/noble-witness-check` (`E_NPKG_SECTION_HASH_MISMATCH`) and `noble_npkg_open()` (`E_NPKG_EXEC_TEXT_HASH_MISMATCH`) reject it fail-closed **before** any `PROT_EXEC` mapping is created.
 
-### 3. Two Consumer Trust Modes (Keyless BLAKE3 `spec_id` vs Post-Quantum SP 800-208 LMS/HSS)
+### 3. Two Consumer Trust Modes (Keyless Exact-Code Pins vs Post-Quantum SP 800-208 LMS/HSS)
 
 - **Keyless zero-trust (`pins/spec-pins.json`, zero signing keys required):**
 
@@ -70,7 +70,7 @@ This single script executes four end-to-end checks (~1 second on modern x86-64):
     --pinned-spec-manifest pins/spec-pins.json
   ```
 
-  Enforces full `.npkg` BLAKE3 integrity, ELF64 `PF_X`/`.dynsym` equivalence, `0` unverified RX bytes, and exact 1-to-1 BLAKE3 `spec_id` / `abi_id` equality for all 14 exported symbols (`"auth_mode": "pinned_spec_id_zero_key"`).
+  Enforces full `.npkg` BLAKE3 integrity, ELF64 `PF_X`/`.dynsym` equivalence, `0` unverified RX bytes, and exact per-symbol code BLAKE3, `exec_offset` and `spec_id` (plus `abi_id`) for all 14 exported symbols (`"auth_mode": "pinned_spec_id_zero_key"`). The pins authenticate the code, so take them from a channel you trust: pins shipped inside the same tarball guard against corruption, not against whoever controls the download.
 
 - **Post-Quantum SP 800-208 LMS/HSS pubkey (`pins/dev-ci-lms-pubkey.json` in alpha tarball; air-gapped `H10×H10` root in production):**
 

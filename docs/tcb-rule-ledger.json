@@ -1,7 +1,7 @@
 {
   "schema": "noble-tcb-rule-ledger/v1",
   "repo": "OnixResearch/noble-lang",
-  "description": "Machine-audited TCB Rule Ledger & Per-Component Bedrock LOC Firewalls mapping all 18 Never-Regress TCB Invariants (INV-01..INV-18), Option B / LMS / Pre-Flight / Boundary Ledger rules (OPTB-01..OPTB-06), standalone noble-witness-check rules (WITNESS-01..WITNESS-04), and Vermilion Zero-Z3 rules (VRML-01..VRML-02) to verified repository symbols, positive tests, and negative exploit tests.",
+  "description": "Machine-audited TCB Rule Ledger & Per-Component Bedrock LOC Firewalls mapping all 18 Never-Regress TCB Invariants (INV-01..INV-18), Option B / LMS / Pre-Flight / Boundary Ledger rules (OPTB-01..OPTB-06), standalone noble-witness-check rules (WITNESS-01..WITNESS-05), and Vermilion Zero-Z3 rules (VRML-01..VRML-02) to verified repository symbols, positive tests, and negative exploit tests.",
   "rules": [
     {
       "rule_id": "INV-01",
@@ -475,6 +475,23 @@
       ]
     },
     {
+      "rule_id": "WITNESS-05",
+      "title": "Keyless .npkg Admission Pins Exact Per-Symbol Code Bytes & exec_offset (noble-pinned-spec-manifest/v2; spec-only v1 rejected)",
+      "severity": "P0_SOUNDNESS",
+      "enforced_in": [
+        { "path": "crates/noble-witness-check/src/npkg/pinned.rs", "symbol": "verify_pinned_artifacts" },
+        { "path": "crates/noble-witness-check/src/npkg/pinned.rs", "symbol": "parse_pinned_spec_manifest_json" }
+      ],
+      "positive_tests": [
+        { "path": "crates/noble-witness-check/tests/keyless_artifact_pins.rs", "test_name": "package_matching_the_consumer_pins_is_admitted" }
+      ],
+      "negative_exploit_tests": [
+        { "path": "crates/noble-witness-check/tests/keyless_artifact_pins.rs", "test_name": "forged_code_under_copied_spec_ids_is_rejected" },
+        { "path": "crates/noble-witness-check/tests/keyless_artifact_pins.rs", "test_name": "identical_symbol_bytes_at_shifted_offsets_are_rejected" },
+        { "path": "crates/noble-witness-check/tests/keyless_artifact_pins.rs", "test_name": "spec_only_pins_are_refused" }
+      ]
+    },
+    {
       "rule_id": "VRML-01",
       "title": "Verus & Vermilion Zero-Z3 #![no_std] TCB Core (elf64_loader, interval_math, extent_math, pvh_pt_audit)",
       "severity": "P0_SOUNDNESS",
@@ -573,7 +590,12 @@
     },
     {
       "path": "crates/noble-witness-check/src/npkg.rs",
-      "max_prod_loc": 2232,
+      "max_prod_loc": 2022,
+      "tier": "witness_check_bedrock"
+    },
+    {
+      "path": "crates/noble-witness-check/src/npkg/pinned.rs",
+      "max_prod_loc": 286,
       "tier": "witness_check_bedrock"
     },
     {

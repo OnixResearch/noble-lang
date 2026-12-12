@@ -5781,6 +5781,11 @@ def swTransferBinOp (pre : StoreWorldEntryPre) (st : SWAbsState)
           .range (c.toNat * (2 ^ sh)) (c.toNat * (2 ^ sh))
         else .top
       | _, _ => .top
+    | .shr =>
+      -- Logical shift right by a constant: `x >>> (sh % 64)` is `x / 2 ^ (sh % 64)`.
+      match cR, hiL with
+      | some sh, some h => .range (getSWLowerBound st lhs / 2 ^ (sh % 64)) (h / 2 ^ (sh % 64))
+      | _, _ => .top
     | .mul =>
       match cL, cR with
       | _, some c =>
@@ -5807,7 +5812,12 @@ def swTransferBinOp (pre : StoreWorldEntryPre) (st : SWAbsState)
         | some t => if c ≤ 2 ^ t.strideShift then .tblEntryPlus tblIdx c else .top
         | none => .top
       | .entryArg bArg, _, _, some c =>
-        if c < 2 ^ 62 then .ptrPlusConst bArg c else .top
+        -- An argument with a known upper bound is a number (a length), not a buffer base.
+        match hiL with
+        | some h =>
+          if h + c < 2 ^ 62 then .range (getSWLowerBound st lhs + c) (h + c)
+          else if c < 2 ^ 62 then .ptrPlusConst bArg c else .top
+        | none => if c < 2 ^ 62 then .ptrPlusConst bArg c else .top
       | _, _, _, some c =>
         match hiL with
         | some h => if h + c < 2 ^ 62 then .range (getSWLowerBound st lhs + c) (h + c) else .top
@@ -5837,7 +5847,11 @@ def swTransferBinOp (pre : StoreWorldEntryPre) (st : SWAbsState)
         (match cL with | some c => [.constLe (c + 1) rhs] | none => [])
       | .ule =>
         (match cR with | some c => [.slotLeConst lhs c] | none => []) ++
-        (match cL with | some c => [.constLe c rhs] | none => [])
+        (match cL with | some c => [.constLe c rhs] | none => []) ++
+        [.sumConstLeSlot lhs 0 rhs]
+      | .band =>
+        -- `a &&& b ≠ 0` implies `a ≠ 0` and `b ≠ 0`: both flags' guard facts hold.
+        (getSWGuardTrue st lhs ++ getSWGuardTrue st rhs).filter (fun f => !swFactMentions dst f)
       | .eq =>
         (match cR with | some c => [.constLe c lhs, .slotLeConst lhs c] | none => []) ++
         (match cL with | some c => [.constLe c rhs, .slotLeConst rhs c] | none => [])
@@ -5865,6 +5879,18 @@ def swTransferBinOp (pre : StoreWorldEntryPre) (st : SWAbsState)
   { st2 with
     guardTrue := setSWGuardMap st2.guardTrue dst gTrue,
     guardFalse := setSWGuardMap st2.guardFalse dst gFalse }
+
+/-- One round of consequences of slot-to-slot facts: from `s + c ≤ k` and `k ≤ h` conclude
+`s ≤ h - c`. Applied on entry to the taken branch of an `ifNz`, where the guard's facts become
+available together (e.g. `len ≤ max` and `max ≤ 4096` give `len ≤ 4096`). -/
+def saturateSWFacts (st : SWAbsState) : SWAbsState :=
+  addSWFacts st (st.facts.filterMap fun f =>
+    match f with
+    | .sumConstLeSlot s c k =>
+      match getSWUpperBound st k with
+      | some h => some (.slotLeConst s (h - c))
+      | none => none
+    | _ => none)
 
 /-- Drop all slot facts/values modified by a loop body so loop invariants are sound. -/
 def dropModifiedSWSlots (st : SWAbsState) (stmt : StoreWorldStmt) (numSlots : Nat) : SWAbsState :=
@@ -5949,7 +5975,7 @@ def checkSWStmtSafe (numSlots : Nat) (linkTable : List LinkEntry)
     else none
   | .ifNz cond t e =>
     if cond < numSlots then
-      let stT0 := addSWFacts st (getSWGuardTrue st cond)
+      let stT0 := saturateSWFacts (addSWFacts st (getSWGuardTrue st cond))
       let stE0 := addSWFacts st (getSWGuardFalse st cond)
       match checkSWStmtSafe numSlots linkTable pre t stT0 swPreMap,
             checkSWStmtSafe numSlots linkTable pre e stE0 swPreMap with
@@ -6331,6 +6357,30 @@ private theorem sw_addSWFacts_sound {pre : StoreWorldEntryPre} {a0 a1 a2 a3 : Bi
         · exact hns f (List.mem_cons_self ..)
         · exact hacc f hf'
   exact hmerge fs st.facts hfs hsat.2.1
+
+private theorem sw_saturateSWFacts_sound {pre : StoreWorldEntryPre} {a0 a1 a2 a3 : BitVec 64}
+    {readable writable : List MemRange} {env : SlotEnv} {st : SWAbsState}
+    (hsat : SWAbsStateSat pre a0 a1 a2 a3 readable writable env st) :
+    SWAbsStateSat pre a0 a1 a2 a3 readable writable env (saturateSWFacts st) := by
+  unfold saturateSWFacts
+  apply sw_addSWFacts_sound hsat
+  intro f hf
+  rw [List.mem_filterMap] at hf
+  rcases hf with ⟨g, hg, hgf⟩
+  cases g with
+  | sumConstLeSlot s c k =>
+    dsimp only at hgf
+    cases hub : getSWUpperBound st k with
+    | none => rw [hub] at hgf; cases hgf
+    | some h =>
+      rw [hub] at hgf
+      injection hgf with hfe
+      subst hfe
+      have hk := sw_getUpperBound_sound hsat hub
+      have hs := hsat.2.1 _ hg
+      simp only [SWAbsFactSat] at hs ⊢
+      omega
+  | _ => cases hgf
 
 private theorem sw_checkRConstCover_sound {pre : StoreWorldEntryPre} {a0 a1 a2 a3 : BitVec 64}
     {readable writable : List MemRange} {env : SlotEnv} {st : SWAbsState}
@@ -7115,6 +7165,10 @@ private theorem sw_transferBinOp_sound {pre : StoreWorldEntryPre} {a0 a1 a2 a3 :
              .range (c.toNat * (2 ^ sh)) (c.toNat * (2 ^ sh))
            else .top
          | _, _ => .top
+       | .shr =>
+         match getSWConstNat st rhs, getSWUpperBound st lhs with
+         | some sh, some h => .range (getSWLowerBound st lhs / 2 ^ (sh % 64)) (h / 2 ^ (sh % 64))
+         | _, _ => .top
        | .mul =>
          match getSWConstNat st lhs, getSWConstNat st rhs with
          | _, some c =>
@@ -7141,7 +7195,11 @@ private theorem sw_transferBinOp_sound {pre : StoreWorldEntryPre} {a0 a1 a2 a3 :
            | some t => if c ≤ 2 ^ t.strideShift then .tblEntryPlus tblIdx c else .top
            | none => .top
          | .entryArg bArg, _, _, some c =>
-           if c < 2 ^ 62 then .ptrPlusConst bArg c else .top
+           match getSWUpperBound st lhs with
+           | some h =>
+             if h + c < 2 ^ 62 then .range (getSWLowerBound st lhs + c) (h + c)
+             else if c < 2 ^ 62 then .ptrPlusConst bArg c else .top
+           | none => if c < 2 ^ 62 then .ptrPlusConst bArg c else .top
          | _, _, _, some c =>
            match getSWUpperBound st lhs with
            | some h => if h + c < 2 ^ 62 then .range (getSWLowerBound st lhs + c) (h + c) else .top
@@ -7235,6 +7293,23 @@ private theorem sw_transferBinOp_sound {pre : StoreWorldEntryPre} {a0 a1 a2 a3 :
             simp only [SWAbsValSat]; omega
           · trivial
       | _ => exact trivial
+    | shr =>
+      simp only [evalScalarBinOp]
+      cases hcR : getSWConstNat st rhs with
+      | none => trivial
+      | some sh =>
+        cases hub : getSWUpperBound st lhs with
+        | none => trivial
+        | some h =>
+          dsimp only
+          have hlb := sw_getLowerBound_sound hsat lhs
+          have hub_s := sw_getUpperBound_sound hsat hub
+          have hrm := sw_getConstNat_sound hsat hcR
+          have hval : (env lhs >>> ((env rhs).toNat % 64)).toNat = (env lhs).toNat / 2 ^ (sh % 64) := by
+            rw [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow, hrm]
+          simp only [SWAbsValSat]
+          rw [hval]
+          exact ⟨Nat.div_le_div_right hlb, Nat.div_le_div_right hub_s⟩
     | mul =>
       simp only [evalScalarBinOp]
       have hmul_rc : ∀ c, getSWConstNat st rhs = some c →
@@ -7370,16 +7445,34 @@ private theorem sw_transferBinOp_sound {pre : StoreWorldEntryPre} {a0 a1 a2 a3 :
             exact ⟨t, idxT, ht, hle, hcle, by rw [heqL, hr_bv]⟩
           · trivial
       have hadd_arg_c : ∀ bArg c, getSWAbsSlot st lhs = .entryArg bArg → getSWConstNat st rhs = some c →
-          SWAbsValSat pre a0 a1 a2 a3 (env lhs + env rhs) (if c < 2 ^ 62 then .ptrPlusConst bArg c else .top) := by
+          SWAbsValSat pre a0 a1 a2 a3 (env lhs + env rhs)
+            (match getSWUpperBound st lhs with
+             | some h =>
+               if h + c < 2 ^ 62 then .range (getSWLowerBound st lhs + c) (h + c)
+               else if c < 2 ^ 62 then .ptrPlusConst bArg c else .top
+             | none => if c < 2 ^ 62 then .ptrPlusConst bArg c else .top) := by
         intro bArg c hvL hcR
-        split
-        · rename_i hclt
-          have hL := hsat.1 lhs; rw [hvL] at hL; simp only [SWAbsValSat] at hL
-          have hrm := sw_getConstNat_sound hsat hcR
-          have hr_bv : env rhs = BitVec.ofNat 64 c :=
-            BitVec.eq_of_toNat_eq (by rw [hrm, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)])
-          exact ⟨by rw [hL, hr_bv], hclt⟩
-        · trivial
+        have hptr : SWAbsValSat pre a0 a1 a2 a3 (env lhs + env rhs)
+            (if c < 2 ^ 62 then .ptrPlusConst bArg c else .top) := by
+          split
+          · rename_i hclt
+            have hL := hsat.1 lhs; rw [hvL] at hL; simp only [SWAbsValSat] at hL
+            have hrm := sw_getConstNat_sound hsat hcR
+            have hr_bv : env rhs = BitVec.ofNat 64 c :=
+              BitVec.eq_of_toNat_eq (by rw [hrm, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)])
+            exact ⟨by rw [hL, hr_bv], hclt⟩
+          · trivial
+        have hrange := hadd_rc c hcR
+        cases hub : getSWUpperBound st lhs with
+        | none => exact hptr
+        | some h =>
+          rw [hub] at hrange
+          dsimp only at hrange ⊢
+          split
+          · rename_i hlt
+            rw [if_pos hlt] at hrange
+            exact hrange
+          · exact hptr
       cases hvL : getSWAbsSlot st lhs <;> cases hvR : getSWAbsSlot st rhs <;>
         cases hcL : getSWConstNat st lhs <;> cases hcR : getSWConstNat st rhs <;> dsimp only
       all_goals first
@@ -7467,7 +7560,7 @@ private theorem sw_transferBinOp_sound {pre : StoreWorldEntryPre} {a0 a1 a2 a3 :
           · exact hle
           · simp [hle] at hnz
         simp only [List.mem_append] at hf
-        rcases hf with hf1 | hf2
+        rcases hf with (hf1 | hf2) | hf3
         · cases hcR : getSWConstNat st rhs with
           | none => rw [hcR] at hf1; cases hf1
           | some c =>
@@ -7480,6 +7573,8 @@ private theorem sw_transferBinOp_sound {pre : StoreWorldEntryPre} {a0 a1 a2 a3 :
             rw [hcL] at hf2; simp only [List.mem_singleton] at hf2; subst hf2
             have hlm := sw_getConstNat_sound hsat hcL
             simp only [SWAbsFactSat, updateSlot, beq_false_of_ne (Ne.symm hneR), Bool.false_eq_true, ↓reduceIte]; omega
+        · simp only [List.mem_singleton] at hf3; subst hf3
+          simp only [SWAbsFactSat, updateSlot, beq_false_of_ne (Ne.symm hneL), beq_false_of_ne (Ne.symm hneR), Bool.false_eq_true, ↓reduceIte]; omega
       | eq =>
         have heq_bv : env lhs = env rhs := by
           simp only [evalScalarBinOp] at hnz
@@ -7504,6 +7599,35 @@ private theorem sw_transferBinOp_sound {pre : StoreWorldEntryPre} {a0 a1 a2 a3 :
             rcases hf2 with hfe | hfe
             · subst hfe; simp only [SWAbsFactSat, updateSlot, beq_false_of_ne (Ne.symm hneR), Bool.false_eq_true, ↓reduceIte, ← heq_bv, hlm]; exact Nat.le_refl _
             · subst hfe; simp only [SWAbsFactSat, updateSlot, beq_false_of_ne (Ne.symm hneR), Bool.false_eq_true, ↓reduceIte, ← heq_bv, hlm]; exact Nat.le_refl _
+      | band =>
+        have hbothL : (env lhs != 0#64) = true := by
+          simp only [evalScalarBinOp] at hnz
+          apply bne_iff_ne.mpr; intro h0; rw [h0] at hnz; simp at hnz
+        have hbothR : (env rhs != 0#64) = true := by
+          simp only [evalScalarBinOp] at hnz
+          apply bne_iff_ne.mpr; intro h0; rw [h0] at hnz; simp at hnz
+        rw [List.mem_filter] at hf
+        rcases hf with ⟨hfmem, hfnm⟩
+        have hnm : swFactMentions dst f = false := by simpa using hfnm
+        have hold : SWAbsFactSat readable writable env f := by
+          rcases List.mem_append.mp hfmem with hfl | hfr
+          · unfold getSWGuardTrue at hfl
+            cases hg : st.guardTrue.find? (fun p => p.1 == lhs) with
+            | none => rw [hg] at hfl; cases hfl
+            | some p =>
+              rw [hg] at hfl
+              rcases sw_find?_mem hg with ⟨hpm, hpeq⟩
+              have hp1 : p.1 = lhs := eq_of_beq hpeq
+              exact hsat.2.2.1 p hpm (by rw [hp1]; exact hbothL) f hfl
+          · unfold getSWGuardTrue at hfr
+            cases hg : st.guardTrue.find? (fun p => p.1 == rhs) with
+            | none => rw [hg] at hfr; cases hfr
+            | some p =>
+              rw [hg] at hfr
+              rcases sw_find?_mem hg with ⟨hpm, hpeq⟩
+              have hp1 : p.1 = rhs := eq_of_beq hpeq
+              exact hsat.2.2.1 p hpm (by rw [hp1]; exact hbothR) f hfr
+        exact sw_fact_unchanged_update hnm hold
       | _ => cases hf
   · -- guardFalse
     intro hz f hf
@@ -7999,7 +8123,7 @@ private theorem sw_checkSWStmtSafe_preserves_ge {numSlots : Nat} {linkTable : Li
     intro st st' env w s hchk hge
     unfold checkSWStmtSafe at hchk; split at hchk
     · dsimp only at hchk
-      cases ht : checkSWStmtSafe numSlots linkTable pre t (addSWFacts st (getSWGuardTrue st cond)) swPreMap with
+      cases ht : checkSWStmtSafe numSlots linkTable pre t (saturateSWFacts (addSWFacts st (getSWGuardTrue st cond))) swPreMap with
       | none => rw [ht] at hchk; cases hchk
       | some stT =>
         cases he : checkSWStmtSafe numSlots linkTable pre e (addSWFacts st (getSWGuardFalse st cond)) swPreMap with
@@ -8219,7 +8343,7 @@ private theorem sw_checkSWStmtSafe_sound {numSlots : Nat} {linkTable : List Link
     intro st st' env w hchk hsat
     unfold checkSWStmtSafe at hchk; split at hchk
     · dsimp only at hchk
-      cases ht : checkSWStmtSafe numSlots linkTable pre t (addSWFacts st (getSWGuardTrue st cond)) swPreMap with
+      cases ht : checkSWStmtSafe numSlots linkTable pre t (saturateSWFacts (addSWFacts st (getSWGuardTrue st cond))) swPreMap with
       | none => rw [ht] at hchk; cases hchk
       | some stT =>
         cases he : checkSWStmtSafe numSlots linkTable pre e (addSWFacts st (getSWGuardFalse st cond)) swPreMap with
@@ -8236,7 +8360,7 @@ private theorem sw_checkSWStmtSafe_sound {numSlots : Nat} {linkTable : List Link
                 rcases sw_find?_mem hg with ⟨hpm, hpeq⟩
                 have hp1 : p.1 = cond := eq_of_beq hpeq
                 exact hsat.2.2.1 p hpm (by rw [hp1]; exact hnz) f hf
-            rcases iht ht (sw_addSWFacts_sound hsat _ hgt) with ⟨hsafeT, hsatT⟩
+            rcases iht ht (sw_saturateSWFacts_sound (sw_addSWFacts_sound hsat _ hgt)) with ⟨hsafeT, hsatT⟩
             simp only [SWStmtSafe, evalStoreWorldStmt, hnz, ↓reduceIte]
             exact ⟨hsafeT, sw_joinAbsState_left hsatT hchk⟩
           · have hnzF : (env cond != 0#64) = false := Bool.eq_false_iff.mpr hnz

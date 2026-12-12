@@ -370,10 +370,10 @@ fn build_keyless_engine(max_payload_bytes: usize, audit_path: Option<std::path::
     out[480..512].copy_from_slice(hdr_h.as_bytes());
 
     let pinned_json = serde_json::json!({
-        "schema": "noble-pinned-spec-manifest/v1",
+        "schema": "noble-pinned-spec-manifest/v2",
         "abi_id": abi_hex,
         "contract_id": contract_hex,
-        "symbols": { sym_name: spec_hex }
+        "symbols": { sym_name: { "spec_id": spec_hex, "artifact_blake3": sym_text_hex, "exec_offset": 0 } }
     })
     .to_string();
     let pinned = parse_pinned_spec_manifest_json(&pinned_json).expect("pinned");

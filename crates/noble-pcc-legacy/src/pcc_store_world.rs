@@ -29,7 +29,7 @@ pub const PCC_SW_CONTRACT_DIGEST_DOMAIN: &str = "noble-sw-callee-contract/v1";
 pub const SW_OLEAN_BINDING_SCHEMA: &str = "noble-pcc-sw-olean-binding/v1";
 pub const PCC_SW_OLEAN_BINDING_DOMAIN: &str = "noble-sw-olean-binding/v1";
 pub const PINNED_STORE_WORLD_SEMANTICS_BLAKE3: &str =
-    "b2e82cb077003352b9ebfe61490c4143036245925d4f3ffcb183dda1f3ade21f";
+    "7d4e6e4466bd8966890bb418b91b68c75f655f058b105be1ed4f6b86836e136c";
 const PCC_SW_MODULE_ID_DOMAIN: &str = "noble-sw-module/v1";
 const PCC_SW_CONTRACT_CORE_DOMAIN: &str = "noble-sw-contract-core/v1";
 const STORE_WORLD_LEAN_CHUNK_BYTES: usize = 32;

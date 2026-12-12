@@ -2,7 +2,8 @@
 //! Untrusted Noble SSA code generators and compilers (`noble-lower`).
 //!
 //! Includes:
-//! - Direct x86_64 / AVX2 / AVX-512BW PCC kernel emitters (`avx2_emit`, `emit_kernels`)
+//! - Direct x86_64 / AVX2 / AVX-512BW PCC kernel emitters (`avx2_emit`, `emit_kernels`,
+//!   `literal_find_avx2`)
 //! - Bare-metal x86_64 PVH unikernel builder (`unikernel`, `unikernel_net`, `unikernel_resp`)
 //! - Noble OS Ring-0 microkernel (`unikernel_os`, `unikernel_blk`) with the OS-3 live PCC service
 //!   loader and OS-4 UDP 4242 multi-node mesh (`unikernel_mesh`)
@@ -18,6 +19,7 @@ pub mod build_ffi;
 pub mod certify_pipeline;
 pub mod crossover_search;
 pub mod emit_kernels;
+pub mod literal_find_avx2;
 pub mod lower_llvm_gpu;
 pub mod lower_noble_native;
 pub mod nssa_call_emit;

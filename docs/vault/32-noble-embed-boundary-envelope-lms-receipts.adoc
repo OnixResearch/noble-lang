@@ -1,0 +1,44 @@
+= `noble-embed` Verifies the Release's LMS Approvals (`noble-lms-boundary-package-envelope/v1`)
+:scope: noble
+:milestone: noble-embed-boundary-envelope-lms
+:status: verified
+
+== 1. Finding (Audit F12, Vault 31 §4)
+
+`EmbedAuthPolicy::PinnedLmsPublicKey` accepted only a `noble-lms-npkg-envelope/v1` or a full `boundary-package/v1` document in a `.npkg` approval section. The release packer embeds a bare `noble-lms-boundary-package-envelope/v1`, which `noble-witness-check verify-npkg` verifies, so `noble-embed` refused every signed package the project ships (`E_EMBED_LMS_INVALID_ENVELOPE`). The `boundary-package/v1` route would have failed on release payloads too: its `.so` loader in `lib.rs` still required a `.dynsym` section header.
+
+== 2. Fix
+
+* `verify_npkg_lms_approval` accepts the bare envelope for single-ISA packages, with `noble-witness-check`'s bindings:
+** `signature_kind` must be the H5 dossier-approval kind, and the pinned key must be H5;
+** the LMS signature is verified over the canonical 11-field `noble-lms-boundary-package/v1` message;
+** the signed `spec_id`, `contract_id` and `abi_id` must equal the header's;
+** the signed `so_blake3` must equal the payload digest;
+** the signed `symbol_text_blake3` must name the executable text, up to the last symbol or, when padding follows it, the whole text (`noble-witness-check`'s rule).
+* One binding goes further than `noble-witness-check`, because `noble-embed` hands stack bounds to callers: the signed `static_stack_bound_bytes` must equal the slice's stack bound, and no symbol may declare more.
+* The API docs state what the envelope does not sign: the container's symbol table (the loader ties it to the signed payload's dynamic exports), metadata other than the stack bound, and per-symbol stack bounds. The attested proof digests (`dossier_blake3`, `impl_cert_blake3`, `merkle_v2_blake3`, `receipt_blake3`, `claim_id`) are signed but cannot be checked without the receipts.
+* Fat packages still need `noble-lms-npkg-envelope/v1`.
+* The `lib.rs` boundary-package loader resolves the certified function through `PT_DYNAMIC` when the `.so` has no `.dynsym` section header, and requires it to be the only exported function. With a `.dynsym` section, noble-pcc's strict extractor still runs. `loader_view.rs` now returns the validated exports to both loaders.
+
+== 3. Receipts
+
+* `crates/noble-embed/tests/boundary_envelope_lms.rs` `4/4` PASS; all four fail on the pre-fix tree. They cover:
+** a release-style envelope admitted under the pinned key;
+** a foreign key, a field altered after signing, an unknown field and an H10 key, all refused;
+** correctly signed envelopes about another `spec_id`, payload, executable text or stack bound, refused;
+** metadata understating the signed stack bound, refused;
+** code rewritten after signing with every unkeyed container digest recomputed, refused.
+* New unit test in `lib.rs`: a boundary package whose `.so` has no section headers loads through `PT_DYNAMIC`, and one whose `.so` exports a different name is refused.
+* `cargo test --locked -p noble-embed`: `24` passed, `0` failed, `0` ignored.
+* Mutation checks: dropping the payload, text or stack-bound binding, or forcing the strict extractor in the boundary loader, each fails a test.
+* Real release bundle with its dev CI key: `libnoble_crypto.npkg` (AVX-512 host, leaf `0`, `14` symbols) and `libnoble_parse.npkg` (AVX2 host, leaf `2`, `3` symbols) load under `PinnedLmsPublicKey` with `0` unverified bytes. A copy of the crypto package with its first function rewritten and every container digest recomputed is refused with `E_EMBED_LMS_BINDING_MISMATCH`. Keyless loading is unchanged.
+* `cargo clippy -p noble-embed --all-targets`: no findings in the new code. `./scripts/check-tcb-hygiene.sh` `10/10` PASS; rule ledger PASS; workspace `cargo check --all-targets` clean.
+
+== 4. Honest Boundaries Still Open
+
+* The release's fat package carries no approval, so it can only be loaded keyless (`E_EMBED_LMS_MISSING_APPROVAL`). Signing it needs a release-pipeline change.
+* Under the bare envelope, per-symbol stack bounds and other metadata are not signed. Size stacks from the slice's bound, which is.
+* The bundled key is a deterministic dev/CI key shipped beside the packages, so loading the bundle under it shows the format works, not who signed it.
+* No CI job loads the release bundle through `noble-embed`.
+
+Upstream Friction: none

@@ -614,11 +614,11 @@ fn build_gatekeeper_npkg(
     out[480..512].copy_from_slice(header_hash.as_bytes());
 
     let pinned_spec_manifest_json = serde_json::json!({
-        "schema": "noble-pinned-spec-manifest/v1",
+        "schema": "noble-pinned-spec-manifest/v2",
         "abi_id": abi_hex,
         "contract_id": contract_hex,
         "symbols": {
-            sym_name: spec_hex,
+            sym_name: { "spec_id": spec_hex, "artifact_blake3": sym_text_hex, "exec_offset": 0 },
         }
     })
     .to_string();

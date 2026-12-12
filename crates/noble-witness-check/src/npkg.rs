@@ -23,7 +23,14 @@ use noble_pcc_elf_core::elf64_loader::{
     parse_elf64_header, read_u16_le, read_u32_le, read_u64_le, PtLoadEntry, ELF64_PHENTSIZE,
     ET_DYN, PF_R, PF_W, PF_X,
 };
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
+
+mod pinned;
+use pinned::{verify_pinned_artifacts, verify_pinned_spec_coverage};
+pub use pinned::{
+    parse_pinned_spec_manifest_json, PinnedSpecPolicy, NPKG_PINNED_SPEC_MANIFEST_SCHEMA,
+    NPKG_PINNED_SPEC_MANIFEST_SCHEMA_V1,
+};
 
 use crate::live_replay_so::{
     replay_symbol_option_b_export, verify_pinned_replay_kernels, PackageSoLiveReplayConfig,
@@ -64,7 +71,6 @@ pub const NPKG_LIVE_REPLAYED_STATUS: &str = "verified_live_replayed";
 pub const NPKG_AUTH_MODE_LMS_PUBKEY: &str = "lms_pubkey";
 pub const NPKG_AUTH_MODE_PINNED_SPEC_ZERO_KEY: &str = "pinned_spec_id_zero_key";
 pub const NPKG_AUTH_MODE_LMS_AND_PINNED_SPEC: &str = "lms_pubkey+pinned_spec_id";
-pub const NPKG_PINNED_SPEC_MANIFEST_SCHEMA: &str = "noble-pinned-spec-manifest/v1";
 
 const MAX_PUBKEY_JSON_BYTES: u64 = 64 * 1024;
 const MAX_PINNED_SPEC_MANIFEST_BYTES: u64 = 1024 * 1024;
@@ -97,15 +103,6 @@ pub enum NpkgReplayPolicy<'a> {
     RequireLiveReplay(&'a PackageSoLiveReplayConfig),
 }
 
-/// Consumer-pinned per-symbol `spec_id` map (+ optional `abi_id` / `contract_id`) for
-/// keyless zero-trust verification (`--pinned-spec-id` / `--pinned-spec-manifest`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PinnedSpecPolicy {
-    pub expected_abi_id: Option<[u8; 32]>,
-    pub expected_contract_id: Option<[u8; 32]>,
-    pub symbol_spec_ids: BTreeMap<String, [u8; 32]>,
-}
-
 /// Closed authentication policy for `.npkg` verification (never permits unauthenticated mode).
 #[derive(Clone, Debug)]
 pub enum NpkgAuthPolicy<'a> {
@@ -127,7 +124,7 @@ pub struct NpkgVerifyRequest<'a> {
     pub replay_policy: NpkgReplayPolicy<'a>,
 }
 
-/// Request inputs for [`verify_npkg_bytes_with_policy`] (LMS pubkey and/or keyless pinned `spec_id` mode).
+/// Request inputs for [`verify_npkg_bytes_with_policy`] (LMS pubkey and/or keyless pinned-artifact mode).
 #[derive(Clone, Debug)]
 pub struct NpkgVerifyPolicyRequest<'a> {
     pub npkg_bytes: &'a [u8],
@@ -973,118 +970,6 @@ pub fn parse_lms_pubkey_json(raw_json: &str) -> Result<LmsPublicKey, WitnessChec
     parse_lms_pubkey_hex(hex)
 }
 
-fn default_none_option<T>() -> Option<T> {
-    None
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct UntrustedPinnedSpecManifest {
-    schema: String,
-    #[serde(default = "default_none_option")]
-    abi_id: Option<String>,
-    #[serde(default = "default_none_option")]
-    contract_id: Option<String>,
-    symbols: BTreeMap<String, String>,
-}
-
-/// Parse a repeatable `--pinned-spec-id <symbol>=<64-hex-blake3>` CLI argument.
-pub fn parse_pinned_spec_id_arg(raw: &str) -> Result<(String, [u8; 32]), WitnessCheckError> {
-    let Some((sym, hex)) = raw.split_once('=') else {
-        return Err(werr(
-            "E_USAGE",
-            format!("invalid --pinned-spec-id `{raw}` (expected `<symbol>=<64-hex-blake3>`)"),
-        ));
-    };
-    let sym_trimmed = sym.trim();
-    if sym_trimmed.is_empty()
-        || sym_trimmed.len() > NPKG_SYM_NAME_MAX
-        || sym_trimmed.bytes().any(|b| b.is_ascii_whitespace() || b == 0)
-    {
-        return Err(werr(
-            "E_USAGE",
-            format!("invalid symbol name `{sym_trimmed}` in --pinned-spec-id"),
-        ));
-    }
-    let spec_b3 = decode_strict_hex_32(hex.trim(), "pinned_spec_id")?;
-    Ok((sym_trimmed.to_string(), spec_b3))
-}
-
-/// Parse a strict-JSON `--pinned-spec-manifest` (`noble-pinned-spec-manifest/v1`).
-pub fn parse_pinned_spec_manifest_json(
-    raw_json: &str,
-) -> Result<PinnedSpecPolicy, WitnessCheckError> {
-    let parsed_val = parse_strict_json(
-        raw_json,
-        "E_WITNESS_DUPLICATE_JSON_KEY",
-        "E_NPKG_PINNED_SPEC_INVALID",
-        "pinned spec manifest",
-    )?;
-    let manifest: UntrustedPinnedSpecManifest = serde_json::from_value(parsed_val).map_err(|e| {
-        werr("E_NPKG_PINNED_SPEC_INVALID", format!("pinned spec manifest decoding failed: {e}"))
-    })?;
-    let UntrustedPinnedSpecManifest {
-        schema,
-        abi_id,
-        contract_id,
-        symbols,
-    } = manifest;
-    if schema != NPKG_PINNED_SPEC_MANIFEST_SCHEMA {
-        return Err(werr(
-            "E_NPKG_PINNED_SPEC_INVALID",
-            format!(
-                "unexpected pinned spec manifest schema `{schema}` (expected `{NPKG_PINNED_SPEC_MANIFEST_SCHEMA}`)"
-            ),
-        ));
-    }
-    if symbols.is_empty() {
-        return Err(werr(
-            "E_NPKG_PINNED_SPEC_MISSING",
-            "pinned spec manifest `symbols` map must be non-empty",
-        ));
-    }
-    let max_syms = usize::try_from(NPKG_MAX_SYMBOLS)
-        .map_err(|_| werr("E_NPKG_PINNED_SPEC_INVALID", "symbol cap overflow"))?;
-    if symbols.len() > max_syms {
-        return Err(werr(
-            "E_NPKG_PINNED_SPEC_INVALID",
-            format!("pinned spec manifest declares {} symbols (> {NPKG_MAX_SYMBOLS})", symbols.len()),
-        ));
-    }
-    let expected_abi_id = match abi_id {
-        Some(ref hex) => Some(decode_strict_hex_32(hex.trim(), "pinned_spec_manifest.abi_id")?),
-        None => None,
-    };
-    let expected_contract_id = match contract_id {
-        Some(ref hex) => {
-            Some(decode_strict_hex_32(hex.trim(), "pinned_spec_manifest.contract_id")?)
-        }
-        None => None,
-    };
-    let mut symbol_spec_ids = BTreeMap::new();
-    for (sym, hex) in symbols {
-        if symbol_spec_ids.len() >= max_syms {
-            return Err(werr(
-                "E_NPKG_PINNED_SPEC_INVALID",
-                format!("pinned spec manifest exceeds {NPKG_MAX_SYMBOLS} symbols"),
-            ));
-        }
-        if sym.trim().is_empty() || sym != sym.trim() || sym.len() > NPKG_SYM_NAME_MAX {
-            return Err(werr(
-                "E_NPKG_PINNED_SPEC_INVALID",
-                format!("invalid symbol name `{sym}` in pinned spec manifest"),
-            ));
-        }
-        let spec_b3 = decode_strict_hex_32(hex.trim(), "pinned_spec_manifest.symbols")?;
-        symbol_spec_ids.insert(sym, spec_b3);
-    }
-    Ok(PinnedSpecPolicy {
-        expected_abi_id,
-        expected_contract_id,
-        symbol_spec_ids,
-    })
-}
-
 fn map_npkg_vaddr_in_pt_loads<'a>(
     so_bytes: &'a [u8],
     pt_loads: &[PtLoadEntry],
@@ -1378,87 +1263,6 @@ fn audit_npkg_elf_dynsym_zero_unverified(
     Ok(exported_symbols)
 }
 
-fn verify_pinned_spec_coverage(
-    container_abi_id: &[u8; 32],
-    container_contract_id: &[u8; 32],
-    exported_symbols: &BTreeMap<String, ([u8; 32], usize, u64)>,
-    symbol_specs: &BTreeMap<String, [u8; 32]>,
-    pinned: &PinnedSpecPolicy,
-) -> Result<BTreeMap<String, String>, WitnessCheckError> {
-    let PinnedSpecPolicy {
-        expected_abi_id,
-        expected_contract_id,
-        ref symbol_spec_ids,
-    } = *pinned;
-    if symbol_spec_ids.is_empty() {
-        return Err(werr("E_NPKG_PINNED_SPEC_MISSING", "pinned spec_id map must be non-empty"));
-    }
-    if let Some(exp_abi) = expected_abi_id {
-        if *container_abi_id != exp_abi {
-            return Err(werr(
-                "E_NPKG_PINNED_SPEC_MISMATCH",
-                format!(
-                    ".npkg abi_id `{}` != consumer-pinned `{}`",
-                    encode_hex(container_abi_id),
-                    encode_hex(&exp_abi),
-                ),
-            ));
-        }
-    }
-    if let Some(exp_contract) = expected_contract_id {
-        if *container_contract_id != exp_contract {
-            return Err(werr(
-                "E_NPKG_PINNED_SPEC_MISMATCH",
-                format!(
-                    ".npkg contract_id `{}` != consumer-pinned `{}`",
-                    encode_hex(container_contract_id),
-                    encode_hex(&exp_contract),
-                ),
-            ));
-        }
-    }
-    let max_syms = usize::try_from(NPKG_MAX_SYMBOLS)
-        .map_err(|_| werr("E_NPKG_PINNED_SPEC_INVALID", "symbol cap overflow"))?;
-    let mut verified_map = BTreeMap::new();
-    for sym in exported_symbols.keys() {
-        if verified_map.len() >= max_syms {
-            return Err(werr("E_NPKG_TOO_MANY_SYMBOLS", format!("exported symbol count exceeds {NPKG_MAX_SYMBOLS}")));
-        }
-        let Some(expected_spec) = symbol_spec_ids.get(sym) else {
-            return Err(werr(
-                "E_NPKG_PINNED_SPEC_MISSING",
-                format!("exported .npkg symbol `{sym}` is missing from consumer's pinned spec_id map"),
-            ));
-        };
-        let Some(actual_spec) = symbol_specs.get(sym) else {
-            return Err(werr(
-                "E_NPKG_PINNED_SPEC_MISSING",
-                format!("exported .npkg symbol `{sym}` has no verified witness spec_id"),
-            ));
-        };
-        if actual_spec != expected_spec {
-            return Err(werr(
-                "E_NPKG_PINNED_SPEC_MISMATCH",
-                format!(
-                    "symbol `{sym}` spec_id `{}` != consumer-pinned `{}`",
-                    encode_hex(actual_spec),
-                    encode_hex(expected_spec),
-                ),
-            ));
-        }
-        verified_map.insert(sym.clone(), encode_hex(actual_spec));
-    }
-    for pinned_sym in symbol_spec_ids.keys() {
-        if !exported_symbols.contains_key(pinned_sym) {
-            return Err(werr(
-                "E_NPKG_PINNED_SPEC_MISSING",
-                format!("consumer-pinned symbol `{pinned_sym}` is not exported by .npkg"),
-            ));
-        }
-    }
-    Ok(verified_map)
-}
-
 /// Keyless zero-trust verification of the embedded `noble-symbol-receipt-bundle/v1` witness section
 /// against the ELF64 `PF_X` slices, consumer-pinned `spec_id` map, pinned Lean 4.35 `ReleasePolicy`,
 /// and (when `--require-replayed` is set) live triple-kernel Option B replay.
@@ -1722,7 +1526,7 @@ pub fn verify_npkg_bytes(
 }
 
 /// Fail-closed trusted verification of a single-file `.npkg` container supporting both
-/// SP 800-208 LMS pubkey authentication and keyless zero-trust `--pinned-spec-id` mode.
+/// SP 800-208 LMS pubkey authentication and keyless consumer-pinned artifact mode (`--pinned-spec-manifest` v2).
 pub fn verify_npkg_bytes_with_policy(
     request: &NpkgVerifyPolicyRequest<'_>,
 ) -> Result<VerifiedNpkgWitness, WitnessCheckError> {
@@ -1770,10 +1574,12 @@ pub fn verify_npkg_bytes_with_policy(
                 text_vaddr,
                 &exported_symbols,
             )?;
+            // Keyless mode has no signer: the consumer's exact code pins are what authenticate.
+            verify_pinned_artifacts(&verified_symbols, pinned)?;
             let witness_json = symbol_receipts_json.ok_or_else(|| {
                 werr(
                     "E_NPKG_PINNED_SPEC_MISSING",
-                    "keyless --pinned-spec-id verification requires embedded `witness` section or --symbol-receipts",
+                    "keyless --pinned-spec-manifest verification requires embedded `witness` section or --symbol-receipts",
                 )
             })?;
             let (verified_pinned_map, kernel_pins) = verify_keyless_symbol_receipts(
@@ -1864,6 +1670,9 @@ pub fn verify_npkg_bytes_with_policy(
                 text_vaddr,
                 &audited.exported_symbols,
             )?;
+            if let Some(pinned) = opt_pinned {
+                verify_pinned_artifacts(&verified_symbols, pinned)?;
+            }
 
             let live_cfg = match replay_policy {
                 NpkgReplayPolicy::StaticUnreplayed => None,
@@ -1905,7 +1714,7 @@ pub fn verify_npkg_bytes_with_policy(
                     let sr = symbol_receipts.as_ref().ok_or_else(|| {
                         werr(
                             "E_NPKG_PINNED_SPEC_MISSING",
-                            "--pinned-spec-id requires embedded `witness` section or --symbol-receipts",
+                            "--pinned-spec-manifest requires embedded `witness` section or --symbol-receipts",
                         )
                     })?;
                     let raw_wit = symbol_receipts_json.ok_or_else(|| {
@@ -2041,7 +1850,6 @@ pub fn run_verify_npkg_cli_with_env(
         "--npkg",
         "--pubkey-json",
         "--pubkey-hex",
-        "--pinned-spec-id",
         "--pinned-spec-manifest",
         "--manifest",
         "--symbol-receipts",
@@ -2054,16 +1862,19 @@ pub fn run_verify_npkg_cli_with_env(
     ];
     let bool_flags = ["--require-replayed"];
     let mut seen_bool = BTreeSet::new();
-    let mut pinned_spec_id_args: Vec<String> = Vec::with_capacity(rest.len());
     let mut idx = 0usize;
     while idx < rest.len() {
         let tok = rest[idx].as_str();
+        if tok == "--pinned-spec-id" {
+            return Err(werr(
+                "E_USAGE",
+                "verify-npkg: --pinned-spec-id was removed because a spec_id alone does not authenticate code; \
+                 pass --pinned-spec-manifest with a noble-pinned-spec-manifest/v2 file (spec_id + artifact_blake3 + exec_offset)",
+            ));
+        }
         if value_flags.contains(&tok) {
             if idx.saturating_add(1) >= rest.len() {
                 return Err(werr("E_USAGE", format!("verify-npkg: flag `{tok}` requires a value")));
-            }
-            if tok == "--pinned-spec-id" {
-                pinned_spec_id_args.push(rest[idx.saturating_add(1)].clone());
             }
             idx = idx.saturating_add(2);
         } else if bool_flags.contains(&tok) {
@@ -2099,45 +1910,24 @@ pub fn run_verify_npkg_cli_with_env(
         (None, None) => None,
     };
 
-    let pinned_manifest_path = opt("--pinned-spec-manifest")?;
-    let pinned_policy_opt = if pinned_manifest_path.is_some() || !pinned_spec_id_args.is_empty() {
-        let mut policy = match pinned_manifest_path {
-            Some(ref p) => {
-                let raw = read_bounded_utf8(
-                    p,
-                    MAX_PINNED_SPEC_MANIFEST_BYTES,
-                    "pinned-spec-manifest",
-                    "E_NPKG_PINNED_SPEC_INVALID",
-                )?;
-                parse_pinned_spec_manifest_json(&raw)?
-            }
-            None => PinnedSpecPolicy {
-                expected_abi_id: None,
-                expected_contract_id: None,
-                symbol_spec_ids: BTreeMap::new(),
-            },
-        };
-        for raw_arg in &pinned_spec_id_args {
-            let (sym, spec_b3) = parse_pinned_spec_id_arg(raw_arg)?;
-            if let Some(prev) = policy.symbol_spec_ids.insert(sym.clone(), spec_b3) {
-                if prev != spec_b3 {
-                    return Err(werr(
-                        "E_NPKG_PINNED_SPEC_MISMATCH",
-                        format!("conflicting --pinned-spec-id values provided for symbol `{sym}`"),
-                    ));
-                }
-            }
+    let pinned_policy_opt = match opt("--pinned-spec-manifest")? {
+        Some(ref p) => {
+            let raw = read_bounded_utf8(
+                p,
+                MAX_PINNED_SPEC_MANIFEST_BYTES,
+                "pinned-spec-manifest",
+                "E_NPKG_PINNED_SPEC_INVALID",
+            )?;
+            Some(parse_pinned_spec_manifest_json(&raw)?)
         }
-        Some(policy)
-    } else {
-        None
+        None => None,
     };
 
     let auth = match (pubkey_opt.as_ref(), pinned_policy_opt.as_ref()) {
         (None, None) => {
             return Err(werr(
                 "E_USAGE",
-                "verify-npkg requires either --pubkey-json/--pubkey-hex or --pinned-spec-id/--pinned-spec-manifest",
+                "verify-npkg requires either --pubkey-json/--pubkey-hex or --pinned-spec-manifest",
             ));
         }
         (Some(pk), None) => NpkgAuthPolicy::LmsPubkey(pk),

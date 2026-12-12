@@ -1,0 +1,37 @@
+= `noble-embed` Keyless Pins Now Fix Symbol Offsets (Shared `noble-pinned-spec-manifest/v2`)
+:scope: noble
+:milestone: noble-embed-keyless-offset-pins
+:status: verified
+
+== 1. Finding (External Audit Follow-Up, 2026-12-11)
+
+`noble-embed`'s `EmbedAuthPolicy::KeylessPinnedSpec` pinned each exported symbol's BLAKE3 but not where the symbol sits. The loader accepts up to 63 bytes of `0xCC`/`0x90` padding between symbols, so a package that keeps every symbol's bytes but moves one of them was admitted. On the pre-fix tree, a two-symbol package (`entry`: `call rel32` to offset 8, `ret`; `helper`: `mov eax, 42; ret`) re-laid-out with `helper` at offset 7 was admitted keyless; `entry`'s call then lands on byte 1 of `helper` and runs `sub al, [rax]; add [rax], al; ret`. This is the padding-shift case from vault 29 §2, left open there for `noble-embed`.
+
+A second, smaller defect: `noble-embed` and `noble-witness-check` both used the schema name `noble-pinned-spec-manifest/v1`, but the symbol values meant code digests in one and `spec_id`s in the other.
+
+== 2. Fix
+
+* New `PinnedSymbolCode { text_blake3, exec_offset }`; `KeylessPinnedSpec.expected_symbols` is now `BTreeMap<String, PinnedSymbolCode>`. The keyless check compares each symbol's offset after its digest and fails closed with `E_EMBED_NPKG_SYMBOL_OFFSET_MISMATCH`.
+* Offsets count from the start of the selected ISA slice's `exec_text` (equal to the absolute offset in a single-ISA package), so one pin file fits a single-ISA package and the same code inside a fat package's slice. Symbol spans were already checked slice-relative.
+* `parse_pinned_spec_manifest_for_embed` now reads the same `noble-pinned-spec-manifest/v2` file as `noble-witness-check verify-npkg --pinned-spec-manifest` (per symbol `spec_id`, `artifact_blake3`, `exec_offset`; `deny_unknown_fields` at both levels). v1 files fail closed with `E_EMBED_PINNED_SPEC_V1_REJECTED`.
+* `noble-embed` does not parse witness receipts, so it checks the per-symbol `spec_id` and the optional `abi_id` / `contract_id` for form only; the API docs point to `noble-witness-check` for those.
+* `examples/ff-consumer-demo/rust_embed_npkg_example.rs` takes `PinnedSymbolCode` pins and gains `admit_npkg_keyless_from_pin_file`.
+* `noble-embed` sits outside the verifier TCB and the rule ledger, so no ledger rule or LOC ceiling changes.
+
+== 3. Receipts
+
+* `crates/noble-embed/tests/keyless_offset_pins.rs` `4/4` PASS: release layout admitted from a parsed v2 pin file; identical symbol bytes at shifted offsets (call into `helper`'s second byte, and call into padding) rejected; v1 pin files refused; strict v2 parsing (missing or out-of-range `exec_offset`, unknown fields, bare digests, bad hex, wrong schema, empty map, duplicate keys).
+* `cargo test --locked -p noble-embed`: `11` passed, `0` failed, `0` ignored (`2` unit + `4` new + `5` wave-22 red-team).
+* In-module fat fixture: the baseline slice starts past offset `0` and loads with its symbol pinned at slice offset `0`; pinning the absolute offset instead is refused.
+* Mutation check: with the offset comparison disabled, both the shifted-layout test and the fat absolute-offset control fail.
+* The updated Rust example compiles against the fixed crate with `-D warnings`.
+* Against the real release bundle built for vault 29, the bundle's v2 `pins/spec-pins.json` matches all `14` symbols of `libnoble_crypto.npkg` and of the fat package's `x86_64-avx512vl` slice, in bytes and in slice-relative offsets (computed from package metadata).
+* `cargo clippy -p noble-embed --all-targets`: no new findings (the pre-existing ones are unchanged). `./scripts/check-tcb-hygiene.sh` `10/10` PASS; rule ledger PASS.
+
+== 4. Honest Boundaries Still Open
+
+* `noble-embed` cannot load any package in the release bundle (`libnoble_crypto.npkg`, `libnoble_parse.npkg`, `libnoble_crypto_fat.npkg`), under LMS or keyless policies, before and after this fix. Their ELF payloads carry `PT_DYNAMIC` but no `SHT_DYNSYM` section, and the loader's `.dynsym` cross-check stops with `E_PCC_DYNSYM_MISSING` before authentication. Only synthetic fixtures exercise the Rust embedding path; the release gates exercise the C loader and `noble-witness-check`.
+* Keyless pins still authenticate code only as well as the channel that delivers the pin file (vault 29 §4).
+* `noble-embed` does not tie a symbol to its `spec_id`, `abi_id` or `contract_id`.
+
+Upstream Friction: none

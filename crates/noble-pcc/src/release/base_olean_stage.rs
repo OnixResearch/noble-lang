@@ -37,7 +37,7 @@ pub const BASE_OLEAN_MANIFEST_SCHEMA_V2: &str = "noble-optb-base-olean-stage-man
 pub const BASE_OLEAN_MANIFEST_FILE: &str = "base-oleans-manifest.json";
 pub const ENV_NOBLE_PCC_BASE_OLEANS_DIR: &str = "NOBLE_PCC_BASE_OLEANS_DIR";
 pub const PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD_RFC8439: &str =
-    "41deae6da9cb0a74c56112d08eaa16942fe6a903ac6d2270ad9d904fc3bcdef6";
+    "243d3e59b9ca49bd3f3f66a2756e7da082422b8334ef7deccbe8cfa968a77491";
 pub const PINNED_RELEASE_SOURCE_CLOSURE_NOBLE_BASE_DEFS: &str =
     "778434c4bb56558fb3bdb7d8e6be140f3143f198fbf289477b71f9cfe184b952";
 

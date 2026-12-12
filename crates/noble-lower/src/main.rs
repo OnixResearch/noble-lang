@@ -14,6 +14,7 @@ use noble_lower::avx2_emit::{
     EmitAvx512PccArgs, EmitRespIndexPccArgs,
 };
 use noble_lower::build_ffi::{run_build_ffi, BuildFfiArgs};
+use noble_lower::literal_find_avx2::{run_emit_literal_find_avx2, EmitLiteralFindAvx2Args};
 use noble_lower::certify_pipeline::{
     run_build_native, run_certify_kernel, run_unified_certify, BuildNativeArgs,
 };
@@ -2255,6 +2256,47 @@ fn main() {
             out_elf_path,
         };
         match run_emit_avx2_pcc(&eargs) {
+            Ok(receipt) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&receipt).unwrap_or_default()
+                );
+            }
+            Err(err) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "status": "rejected",
+                        "compiled": false,
+                        "error_code": err.code,
+                        "error": err.message,
+                    }))
+                    .unwrap_or_default()
+                );
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("emit-literal-find-avx2") {
+        let rest = &args[2..];
+        let flag = |name: &str| {
+            cli_arg_val(rest, name).filter(|p| !p.trim().is_empty() && !p.starts_with("--"))
+        };
+        let Some(ssa_path) = flag("--ssa").map(PathBuf::from) else {
+            println!(
+                "{}",
+                serde_json::json!({"status":"error","compiled":false,"error_code":"E_USAGE","error":"emit-literal-find-avx2 requires --ssa <FILE.nssa> [--fn-name <SYM>] [--out-elf <OUT.so>] [--out-bin <RAW.bin>]"})
+            );
+            std::process::exit(2);
+        };
+        let eargs = EmitLiteralFindAvx2Args {
+            ssa_path,
+            fn_name: flag("--fn-name"),
+            out_elf: flag("--out-elf").map(PathBuf::from),
+            out_bin: flag("--out-bin").map(PathBuf::from),
+        };
+        match run_emit_literal_find_avx2(&eargs) {
             Ok(receipt) => {
                 println!(
                     "{}",

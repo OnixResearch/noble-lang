@@ -436,8 +436,8 @@ if (ledger !== null) {
   if (ledger.schema !== "noble-tcb-rule-ledger/v1") {
     fail(`${LEDGER_REL}: expected schema "noble-tcb-rule-ledger/v1", got ${JSON.stringify(ledger.schema)}`);
   }
-  if (!Array.isArray(ledger.rules) || ledger.rules.length !== 30) {
-    fail(`${LEDGER_REL}: expected exactly 30 rules, got ${Array.isArray(ledger.rules) ? ledger.rules.length : typeof ledger.rules}`);
+  if (!Array.isArray(ledger.rules) || ledger.rules.length !== 31) {
+    fail(`${LEDGER_REL}: expected exactly 31 rules, got ${Array.isArray(ledger.rules) ? ledger.rules.length : typeof ledger.rules}`);
   } else {
     const seenRuleIds = new Set();
     for (const rule of ledger.rules) {

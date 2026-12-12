@@ -1,0 +1,45 @@
+= `noble-lower` Emits an AVX2 Literal-Search Template for `kernels/search/literal_find.nssa`
+:scope: noble
+:milestone: noble-lower-avx2-literal-find
+:status: silicon-tested; Lean refinement proof not written
+
+== 1. Why
+
+A grep benchmark (ripgrep's own walker, searcher and printers with a Noble kernel as the matcher, against ripgrep 16 and bgrep 0.1.7) used `kernels/search/literal_find.nssa`. `compile-store-world-regalloc` builds it as scalar SWAR code that tests 8 positions per step. On a single 49 MB file, where search dominates, that build was 2.3–3.1× slower than ripgrep. On many small files the search loop was a small share of the time, and the tools were separated by system calls, not by search speed.
+
+== 2. What Was Added
+
+* `kernels/search/literal_find.nssa` (`noble_literal_find`) is the specification. It returns the first offset of a 1..=64-byte needle from `ctx` in `io[0..len)` under the StoreWorld 4-arg ABI: `-2` if there is none, `-1` for a bad length or needle, `-44` for a bad op.
+* `crates/noble-lower/src/literal_find_avx2.rs` adds a fixed 412-byte AVX2 implementation of that function, which tests 32 positions per step. It broadcasts the needle's first and last bytes, masks the positions where both match (`vpcmpeqb`, `vpand`, `vpmovmskb`), and confirms candidates lowest first. The lowest candidate's index is `popcnt(!m & (m - 1))`, because the AVX2 semantics model `popcnt` and not `tzcnt`. Fewer than 32 trailing positions are compared one at a time. The template uses caller-saved registers only, no stack and no RIP-relative data.
+* `noble-lower emit-literal-find-avx2 --ssa <FILE.nssa> [--fn-name] [--out-elf] [--out-bin]` emits it. The candidate must parse to the same StoreWorld program as the specification: every serialized field is compared except the function name and the source hash. Renaming and reformatting are accepted; any change in meaning is refused with `E_LITERAL_FIND_NOT_SPEC`.
+* The new hosted CI job `literal-find-avx2` runs the module's six tests. It fails if the runner lacks AVX2 or POPCNT, so the silicon parity cannot be skipped silently.
+
+== 3. Receipts
+
+* `cargo test -p noble-lower --lib literal_find_avx2`: `6` passed, `0` failed, `0` ignored.
+** Template bytes pinned (BLAKE3 `9b4f325f…`); the packaged `.so` exports them byte for byte under loader-view extraction.
+** The specification renamed, and reformatted without comments, is recognized. Five one-token changes are refused: the not-found code, the longest needle, the length bound, the first-byte filter and the bad-op code.
+** Guarded silicon parity: `6,000` calls per kernel. On every case the template, the scalar regalloc build of the specification, and the Rust StoreWorld reference evaluator agree (`4,012` cases found a match, `743` were refused for bad arguments). A `PROT_NONE` guard page sits right after the haystack on even cases and right before it on odd ones, and `ctx` ends at a guard page. The stack below `rsp` is poisoned, and callee-saved registers, `rsp`, `ctx` and the haystack are checked after each call: `0` clobbers.
+** Negative controls: a template returning `-3` for not-found fails exactly on the not-found cases; a template whose vector loop runs one step too far dies with `SIGSEGV` at the guard page.
+* Separate differential fuzz: `400,000` cases against the scalar build, guard pages on both sides, invalid arguments included, `0` mismatches.
+* Throughput on a 62 KB source file held in cache: `31.4` GB/s for a needle that never matches and `18.5` GB/s for `fn` with one call per match. The scalar build runs at about `2` GB/s and glibc `memmem` at `1.3`–`4.3` GB/s.
+* In the grep benchmark (gleam compiler repo, 5,615 files; 2 vCPU; medians), output matches ripgrep 16 byte for byte on every workload. The 49 MB file `-c fn` goes from `40.0` to `15.0` ms (ripgrep `15.9`, bgrep `10.4`), and a needle that never matches from `33.1` to `8.3` ms (ripgrep `8.7`, bgrep `6.8`). Directory workloads are unchanged within noise.
+* Clippy: no findings in the new code. `./scripts/check-tcb-hygiene.sh` `10/10` PASS; rule ledger PASS.
+
+== 4. Proof Obligation (NixOS host)
+
+The theorem to prove has the shape of `k1_avx2_unbounded_refines`. For every initial state in which `ctx[0..128)` and `io[0..len)` are readable, the template terminates within linear fuel and reads only `ctx[0..72)` and `io[0..len)`. It also preserves callee-saved registers, `rsp` and memory, and returns what `evalStoreWorldProg` returns for `noble_literal_find`. Every one of its 107 instructions uses an encoding that `X86_64Avx2Sem.decodeAvx2Program` already decodes:
+
+* `movabs`, `mov r32, imm32`, `mov r/m64, r64`, `movzbl` with base, base+disp8 and base+index+disp8 forms;
+* `add`, `sub`, `cmp`, `test` (64-bit), and `and`/`not` (32-bit);
+* `inc`/`dec`, `popcnt r32`, `jcc` and `jmp` (rel8 and rel32), `ret`;
+* `vmovd`, `vpbroadcastb` (register source), `vmovdqu` (VEX2 and VEX3 with an index register), `vpcmpeqb`, `vpand`, `vpmovmskb` and `vzeroupper`.
+
+== 5. Honest Boundaries Still Open
+
+* No Lean proof; the output is untrusted `noble-lower` output backed by silicon tests only.
+* Recognition accepts one specification. Other literal-search programs, and needles longer than 64 bytes, get no template.
+* The benchmark tool (ngrep) lives outside this repository, because it maps the kernel executable with `unsafe` code.
+* bgrep stays ahead on the directory workloads, by 2–3×, through fewer system calls. That gap is in walking, reading and printing, not in search. Part of it is ripgrep's own `grep-printer`, which resolves every path it prints for `-l` and `-c` with `realpath`, even with hyperlinks off. That is an external crate, outside this repository's upstream set.
+
+Upstream Friction: none

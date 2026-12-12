@@ -11,10 +11,25 @@ Choose **Mode A (Keyless BLAKE3 Pinning)** if you want zero key management, or *
 
 ## Mode A — Keyless BLAKE3 Verification (`spec-pins.json` / `noble.lock`)
 
-If your deployment pins expected `spec_id` and `abi_id` BLAKE3-256 digests directly (for example in `pins/spec-pins.json` or a repository `noble.lock`), no root key, delegate key, or ceremony is needed:
+If your deployment pins every exported symbol's exact code in a `noble-pinned-spec-manifest/v2` file (for example `pins/spec-pins.json` or a repository `noble.lock`), no root key, delegate key, or ceremony is needed:
+
+```json
+{
+  "schema": "noble-pinned-spec-manifest/v2",
+  "abi_id": "<64-hex BLAKE3 abi_id>",
+  "contract_id": "<64-hex BLAKE3 contract_id>",
+  "symbols": {
+    "noble_blake3_compress": {
+      "spec_id": "<64-hex BLAKE3 spec_id>",
+      "artifact_blake3": "<64-hex BLAKE3 of the symbol's exact PF_X bytes>",
+      "exec_offset": 0
+    }
+  }
+}
+```
 
 ```sh
-# Verify a single-ISA or fat multi-ISA .npkg container strictly against pinned BLAKE3 spec_id hashes
+# Verify an .npkg container strictly against pinned per-symbol code hashes and offsets
 noble-witness-check verify-npkg \
   --npkg lib/libnoble_crypto.npkg \
   --pinned-spec-manifest pins/spec-pins.json
@@ -23,15 +38,10 @@ noble-witness-check verify-npkg \
 What this enforces fail-closed (`"auth_mode": "pinned_spec_id_zero_key"`):
 1. Full `.npkg` container header, section, and executable `.text` BLAKE3-256 integrity.
 2. Exact loader-view ELF64 `PF_X` / `.dynsym` equivalence (`0 B` unverified RX, W^X clean, zero `DT_NEEDED`, zero relocations).
-3. Exact 1-to-1 BLAKE3 equality of every exported symbol's `spec_id` and `abi_id` against `pins/spec-pins.json` (or `noble.lock`).
+3. Exact equality of every exported symbol's code BLAKE3 (`artifact_blake3`) and `exec_offset` with the pins (`E_NPKG_PINNED_ARTIFACT_MISMATCH`), with the same symbol set on both sides.
+4. Exact equality of every symbol's `spec_id` and the `abi_id` / `contract_id` with the pins.
 
-To pin a single symbol without a manifest file:
-
-```sh
-noble-witness-check verify-npkg \
-  --npkg lib/libnoble_crypto.npkg \
-  --pinned-spec-id <64-hex-char-blake3-spec-id>
-```
+The pins are the only trusted input in this mode, so they must reach consumers through a channel an attacker cannot edit (for example a reviewed `noble.lock` in the consumer's repository), never the same download as the package. Offsets are pinned because composed kernels call each other through relative `call rel32` displacements. Spec-only `noble-pinned-spec-manifest/v1` files and the former `--pinned-spec-id` flag are rejected: a `spec_id` is public, so it cannot authenticate code bytes.
 
 ---
 
