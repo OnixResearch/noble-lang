@@ -1,0 +1,61 @@
+= Reflective Safety Checker: Four New Rules, a Rejection Diagnostic, and What the Other Rejections Need
+:scope: noble
+:milestone: safety-checker-rules-1
+:status: Lean 4.35 kernel only (`trust_model: "unpinned-dev"`); pinned semantics changed, triple-kernel replay and base-olean re-staging NOT run
+
+== 1. Why
+
+The route coverage ledger (note 35) showed 10 kernels whose bytes validate on the linked regalloc route while `checkStoreWorldSafeWithCallees` does not reduce to `true`. Nothing said where the checker gives up. This note records a diagnostic that does, what it found in each kernel, and the four rules added for the two kernels whose cause was small.
+
+== 2. Diagnosis (first statement the checker cannot justify)
+
+[cols="2,3"]
+|===
+| Kernel | First rejected statement
+
+| `chacha20_block` | loop count `(len + 63) >> 6`: `len + 63` was typed as a pointer offset (`ptrPlusConst`) because `len` is an entry argument, and `shr` had no rule
+| `mcp_egress_filter` | loop count `req_len`: its bound is `req_len <= max_len` and `max_len <= 4096`, two guards joined by `and`
+| `poly1305_mac`, `chacha20_poly1305_aead` | loop count computed under a flag variable (`run = 1` only where `len <= 1024` held); the bound does not survive the join
+| `keccak_f1600`, `mldsa87_acvp_codec` | loop count is a difference of two runtime values (`len - off`)
+| `mlkem1024_ntt` | loop count `1 << k` with `k` a range, then a loop-carried `len >>= 1`
+| `ml_dsa87_ntt_fast`, `mlkem1024_ntt_fast` | store index is a loop-carried counter (`idx += c`)
+| `ml_dsa87_ntt` | store at `ctx + 1024 + (x & 1023)`, 4 bytes: in bounds only because `x` is a multiple of 4
+| `csr_bfs_checkfree` | load index read from data; safe only by the graph invariant proved in `NobleCheckFreeCsrBfsE2E`
+|===
+
+An earlier guess that scaled indexes (`i << 2`) were the cause was wrong: `swTransferBinOp` already gives a range to `shl` and `mul` by a constant.
+
+== 3. What Changed
+
+`verification/gpu-lower/proofs/X86_64StoreWorldSem.lean` (pinned semantics), four rules with their soundness cases:
+
+* *`shr` by a constant.* `x >>> (sh % 64)` of a slot with upper bound `h` is in `[lo / 2^(sh % 64), h / 2^(sh % 64)]` (`sw_transferBinOp_sound`, new `shr` case).
+* *A bounded entry argument plus a constant is a number.* `entryArg + c` now yields a range when the argument has a known upper bound; with no bound it is `ptrPlusConst` as before.
+* *`ule` records the slot-to-slot fact.* The true branch of `lhs <= rhs` gains `sumConstLeSlot lhs 0 rhs`.
+* *`and` of two flags.* When `a &&& b != 0` both `a` and `b` are nonzero, so the result's true-guard is the union of both operands' true-guards (minus facts that mention the destination).
+* `saturateSWFacts` (new, `sw_saturateSWFacts_sound`): on entry to the then-branch of an `ifNz`, `s + c <= k` and `k <= h` give `s <= h - c`, one round.
+
+`checkStoreWorldSafe_sound`, `checkStoreWorldSafeWithCallees_sound` and `validateStoreWorldLinked_sound` still depend only on `propext`, `Classical.choice`, `Quot.sound`.
+
+Also:
+
+* `X86_64StoreWorldSafeDiag.lean` (new; executable, no theorems, imported by nothing): `explainStoreWorldSafe` prints the checker's verdict and the first statement it rejects, with the abstract value, bounds and facts of the slots involved.
+* `scripts/pcc-safety-diagnose.mjs`: compiles a kernel, has the verifier write its consumer module, and evaluates the diagnostic on that module's own program. `verify-store-world-regalloc-pcc --out-lean` now writes the module before Lean runs, so a rejected proof's module exists.
+* Source-closure pins recomputed from the changed file: `PINNED_STORE_WORLD_SEMANTICS_BLAKE3`, `PINNED_REGALLOC_LINKED_SEMANTICS_BLAKE3`, `PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD`, `PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD_RFC8439`, and the legacy release closures that contain the file (connected NVMe, GPU connected, regalloc linked, superopt, composed NVMe auth and its parametric variant).
+
+== 4. Receipts
+
+* `chacha20_block` and `mcp_egress_filter` verify end to end on the linked route (consumer proofs 22.8 s and 17.1 s).
+* Ledger: `regalloc_linked` 45 verified, 18 rejected, 4 skipped, 7 not compiled (was 43 / 20 / 4 / 7). The other 72 kernels' entries are byte-identical: no kernel lost its proof.
+* All 43 proof modules that import `X86_64StoreWorldSem` were recompiled against the changed file with Lean 4.35.0: 43 of 43 compile with zero errors, including `NobleComposedNvmeAuthE2E` (whose `checkSWStmtSafe_congr_meta` unfolds the checker case by case) and every crypto byte proof. `noble-pcc` tests: 117 passed, with the one failure that needs `bwrap` and fails on `main` too. `scripts/verify-release-claims.mjs --check-only`, `check-tcb-hygiene.sh` and `check-tcb-rule-ledger.mjs` pass.
+* `cargo test -p noble-pcc-legacy --lib`: every source-closure pin test passes against the changed file. Four tests still fail on a host without the pinned Nix Lean store path (`E_PCC_LEAN_UNAVAILABLE`); they fail the same way without this change.
+* The 41 per-definition Merkle pins in `option_b_sandbox.rs` name none of the definitions changed here (`swTransferBinOp`, `checkSWStmtSafe`, new `saturateSWFacts`).
+
+== 5. Honest Boundaries Still Open
+
+* *Pinned semantics changed; release custody is not re-established.* Every receipt bound to the old closure digests is superseded. Still to run on the pinned host: the triple-kernel replay (`nanoda_bin` 8 MiB, `con-ron`, `leanchecker-paranoid`) of the changed module and its 43 dependents, `certify-sw-base` to re-stage base `.olean` manifests, and regeneration of committed receipts that quote the old digests.
+* *Two of ten.* The remaining eight rejections each need a different capability: flag variables that survive joins, subtraction with relational no-wrap facts, loop-carried counters (induction variables), alignment-aware ranges. `csr_bfs_checkfree` is safe by a data invariant no interval domain can see.
+* *The diagnostic's walk mirrors `checkSWStmtSafe` by hand.* Its verdict is the real checker's; its location is only as current as the mirror.
+* Kiln was unreachable; no claim was held.
+
+Upstream Friction: none
