@@ -48,6 +48,34 @@ pub const DEFAULT_REGALLOC_LEAN_TIMEOUT_MS: u64 = 180_000;
 pub const MAX_REGALLOC_SUBPROCESS_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_REGALLOC_LEANEXPORT_OUTPUT_BYTES: usize = 256 * 1024 * 1024;
 
+/// Which register-allocation validator an untrusted alloc map was emitted for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegallocAllocMapKind {
+    /// `noble-regalloc-map/v1`: optimized leaf lowering, validated by `X86_64RegAllocSem`.
+    Leaf,
+    /// `noble-regalloc-linked-map/v1`: canonical linked lowering, validated by
+    /// `X86_64RegAllocLinkedSem`.
+    Linked,
+}
+
+/// Read ONLY the `schema` tag of an untrusted alloc map (strict object, duplicate keys refused).
+/// The tag selects which parser and validator run next; it is never itself trusted: the
+/// selected path re-parses the whole map with `deny_unknown_fields` and re-checks the schema.
+pub fn classify_regalloc_alloc_map_schema(raw_json: &str) -> Result<RegallocAllocMapKind, PccElfError> {
+    let val = noble_ssa::nssa_call_ir::parse_strict_json_object(raw_json).map_err(|e| {
+        PccElfError::new("E_PCC_REGALLOC_ALLOC_MAP_INVALID", format!("alloc-map JSON failed strict object/duplicate-key parsing: {e}"))
+    })?;
+    match val.get("schema").and_then(|v| v.as_str()) {
+        Some(REGALLOC_ALLOC_MAP_SCHEMA) => Ok(RegallocAllocMapKind::Leaf),
+        Some(REGALLOC_LINKED_ALLOC_MAP_SCHEMA) => Ok(RegallocAllocMapKind::Linked),
+        Some(other) => Err(PccElfError::new(
+            "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
+            format!("alloc-map schema `{other}` is neither `{REGALLOC_ALLOC_MAP_SCHEMA}` nor `{REGALLOC_LINKED_ALLOC_MAP_SCHEMA}`"),
+        )),
+        None => Err(PccElfError::new("E_PCC_REGALLOC_ALLOC_MAP_INVALID", "alloc-map JSON has no string `schema` field")),
+    }
+}
+
 pub fn parse_regalloc_alloc_map_data_only(raw_json: &str) -> Result<RegallocAllocMapInput, PccElfError> {
     let val = noble_ssa::nssa_call_ir::parse_strict_json_object(raw_json).map_err(|e| {
         PccElfError::new("E_PCC_REGALLOC_ALLOC_MAP_INVALID", format!("alloc-map JSON failed strict object/duplicate-key parsing: {e}"))
@@ -616,6 +644,57 @@ struct RegallocDiagLeanOutcome {
     independent_kernel_recheck: Option<RegallocIndependentKernelReport>,
 }
 
+/// Heads of the closed `<lhs> = true := rfl` obligations that Lean reported as failing: the first
+/// token of the expression printed under each "the left-hand side" diagnostic line.
+fn failed_rfl_obligation_heads(combined: &str) -> Vec<&str> {
+    let mut heads = Vec::new();
+    let mut lines = combined.lines();
+    while let Some(line) = lines.next() {
+        if line.trim_end().ends_with("the left-hand side") {
+            if let Some(head) = lines.next().and_then(|expr| expr.split_whitespace().next()) {
+                heads.push(head);
+            }
+        }
+    }
+    heads
+}
+
+/// Map a rejected consumer module to an error code that names the obligation that failed.
+///
+/// Lean keeps going after an error and still prints `#print axioms` for every theorem, so the
+/// NAME `ra_linked_validates_closed` appears in the output of every linked run, passing or not.
+/// For linked runs the failing obligations are therefore read from Lean's own diagnostics:
+/// byte validation (`validateRALinked ... = true`) failing is `E_PCC_REGALLOC_BYTES_MISMATCH`;
+/// byte validation holding while the reflective source safety check
+/// (`checkStoreWorldSafe[WithCallees] ... = true`) fails is `E_PCC_STORE_WORLD_SAFETY_FAILED`.
+/// Any other shape falls back to the substring rules, unchanged.
+pub fn classify_regalloc_lean_failure(is_linked: bool, combined: &str) -> &'static str {
+    if is_linked {
+        let failed = failed_rfl_obligation_heads(combined);
+        if failed.iter().any(|h| h.starts_with("validateRALinked")) {
+            return "E_PCC_REGALLOC_BYTES_MISMATCH";
+        }
+        if failed.iter().any(|h| h.starts_with("checkStoreWorldSafe")) {
+            return "E_PCC_STORE_WORLD_SAFETY_FAILED";
+        }
+    }
+    if is_linked
+        && combined.contains("checkStoreWorldSafe")
+        && !combined.contains("validateRALinked")
+        && !combined.contains("ra_linked_validates")
+    {
+        "E_PCC_STORE_WORLD_SAFETY_FAILED"
+    } else if (is_linked && (combined.contains("ra_linked_validates") || combined.contains("validateRALinked")))
+        || (!is_linked && combined.contains("regalloc_elf_validates"))
+        || combined.contains("Type mismatch")
+        || combined.contains("is definitionally equal to")
+    {
+        "E_PCC_REGALLOC_BYTES_MISMATCH"
+    } else {
+        "E_PCC_REGALLOC_LEAN_FAILED"
+    }
+}
+
 fn run_regalloc_diagnostic_lean_and_audit(
     run: RegallocDiagLeanRun<'_>,
 ) -> Result<RegallocDiagLeanOutcome, PccElfError> {
@@ -640,22 +719,7 @@ fn run_regalloc_diagnostic_lean_and_audit(
     let lean_out = run_cmd_timeout(lean_cmd, run.timeout_ms, run.lean_label)?;
     if !lean_out.success || lean_out.exit_code != Some(0) {
         let combined = format!("{}\n{}", lean_out.stdout, lean_out.stderr);
-        let code = if run.is_linked
-            && combined.contains("checkStoreWorldSafe")
-            && !combined.contains("validateRALinked")
-            && !combined.contains("ra_linked_validates")
-        {
-            "E_PCC_STORE_WORLD_SAFETY_FAILED"
-        } else if (run.is_linked
-            && (combined.contains("ra_linked_validates") || combined.contains("validateRALinked")))
-            || (!run.is_linked && combined.contains("regalloc_elf_validates"))
-            || combined.contains("Type mismatch")
-            || combined.contains("is definitionally equal to")
-        {
-            "E_PCC_REGALLOC_BYTES_MISMATCH"
-        } else {
-            "E_PCC_REGALLOC_LEAN_FAILED"
-        };
+        let code = classify_regalloc_lean_failure(run.is_linked, &combined);
         return Err(PccElfError::new(
             code,
             format!(
@@ -856,10 +920,18 @@ pub fn run_verify_store_world_regalloc_pcc_with_role_policy(
     let elf_text_blake3 = hash_pcc_text_bytes(&elf_text_bytes);
     let raw_text_blake3 = blake3::hash(&elf_text_bytes).to_hex().to_string();
 
-    // 5. Classify strictly by `parsed.body().call_count()`:
-    //    - `== 0`: Leaf path (`noble-regalloc-map/v1`, `X86_64RegAllocSem`, untouched!)
-    //    - `>  0`: Linked path (`noble-regalloc-linked-map/v1`, `X86_64RegAllocLinkedSem`)
-    if parsed.body().call_count() > 0 {
+    // 5. Classify by `parsed.body().call_count()` and the alloc map's schema tag:
+    //    - calls `>  0`: Linked path (`noble-regalloc-linked-map/v1`, `X86_64RegAllocLinkedSem`).
+    //    - calls `== 0`, linked map: Linked path with an EMPTY callee table. The linked validator
+    //      and `validateRALinked_sound` are stated for any `StoreWorldProg`; a call-free program
+    //      is the zero-callee instance. This is the route for call-free kernels whose optimized
+    //      leaf lowering falls outside `X86_64RegAllocSem` (fused conditions, frames > 120 B):
+    //      `noble-lower compile-store-world-regalloc --canonical-linked-pcc` emits it.
+    //    - calls `== 0`, leaf map: Leaf path (`noble-regalloc-map/v1`, `X86_64RegAllocSem`, untouched!)
+    let call_free = parsed.body().call_count() == 0;
+    let linked_map_for_call_free =
+        call_free && classify_regalloc_alloc_map_schema(&alloc_map_raw)? == RegallocAllocMapKind::Linked;
+    if !call_free || linked_map_for_call_free {
         let (semantics_blake3, linked_sem_snapshot) =
             read_and_hash_regalloc_linked_semantics(&canonical_proof_dir)?;
         let semantics_pinned = semantics_blake3 == PINNED_REGALLOC_LINKED_SEMANTICS_BLAKE3;
@@ -1100,7 +1172,8 @@ pub fn run_verify_store_world_regalloc_pcc_with_role_policy(
         ));
     }
 
-    // 5-LEAF (`call_count() == 0`): 100% untouched leaf `X86_64RegAllocSem` verification path.
+    // 5-LEAF (`call_count() == 0` with a leaf alloc map): 100% untouched leaf `X86_64RegAllocSem`
+    // verification path.
     let alloc_map = parse_regalloc_alloc_map_data_only(&alloc_map_raw)?;
     let (plan, prog) = validate_and_build_consumer_plan_and_prog(&parsed, &alloc_map)?;
 
@@ -1294,6 +1367,60 @@ mod tests {
             actual, PINNED_REGALLOC_SEMANTICS_BLAKE3,
             "update PINNED_REGALLOC_SEMANTICS_BLAKE3 to `{actual}`"
         );
+    }
+
+    #[test]
+    fn linked_lean_failure_is_classified_by_the_obligation_that_failed() {
+        // Lean prints `#print axioms` for every theorem even after an error, so the passing
+        // byte-validation theorem's name is present when only the safety check failed.
+        let axioms_tail = "'M.ra_linked_validates_closed' depends on axioms: [propext, Classical.choice, Quot.sound]\n\
+                           'M.ra_check_safe_closed' depends on axioms: [propext, sorryAx, Quot.sound]\n";
+        let safety_only = format!(
+            "M.lean:497:0: error: Not a definitional equality: the left-hand side\n  \
+             checkStoreWorldSafeWithCallees raProg (List.map RALinkedCallee.toLinkEntry raCalleesClosed) raEntryPre raSWPreMap\n\
+             is not definitionally equal to the right-hand side\n  true\n\
+             M.lean:498:121: error: Type mismatch\n  rfl\n{axioms_tail}"
+        );
+        assert_eq!(classify_regalloc_lean_failure(true, &safety_only), "E_PCC_STORE_WORLD_SAFETY_FAILED");
+
+        let bytes_and_safety = format!(
+            "M.lean:400:0: error: Not a definitional equality: the left-hand side\n  \
+             validateRALinked raProg raPlan raCalleesClosed raImageChunks\n\
+             is not definitionally equal to the right-hand side\n  true\n{safety_only}"
+        );
+        assert_eq!(classify_regalloc_lean_failure(true, &bytes_and_safety), "E_PCC_REGALLOC_BYTES_MISMATCH");
+
+        // Shapes without a failed-obligation diagnostic keep the substring rules.
+        assert_eq!(
+            classify_regalloc_lean_failure(true, "error: Type mismatch\n  rfl\nra_linked_validates"),
+            "E_PCC_REGALLOC_BYTES_MISMATCH"
+        );
+        assert_eq!(classify_regalloc_lean_failure(true, "error: deep recursion was detected"), "E_PCC_REGALLOC_LEAN_FAILED");
+        assert_eq!(
+            classify_regalloc_lean_failure(false, "error: Type mismatch\n  rfl\nregalloc_elf_validates"),
+            "E_PCC_REGALLOC_BYTES_MISMATCH"
+        );
+        // The leaf path never reports the linked safety code.
+        assert_eq!(classify_regalloc_lean_failure(false, &safety_only), "E_PCC_REGALLOC_BYTES_MISMATCH");
+    }
+
+    #[test]
+    fn alloc_map_schema_tag_selects_validator_and_fails_closed() {
+        let leaf = format!(r#"{{"schema": "{REGALLOC_ALLOC_MAP_SCHEMA}", "anything": 1}}"#);
+        let linked = format!(r#"{{"schema": "{REGALLOC_LINKED_ALLOC_MAP_SCHEMA}"}}"#);
+        assert_eq!(classify_regalloc_alloc_map_schema(&leaf).expect("leaf tag"), RegallocAllocMapKind::Leaf);
+        assert_eq!(classify_regalloc_alloc_map_schema(&linked).expect("linked tag"), RegallocAllocMapKind::Linked);
+        for bad in [
+            r#"{"schema": "noble-regalloc-map/v2"}"#,
+            r#"{"schema": 7}"#,
+            r#"{"fn_name": "f"}"#,
+            r#"["noble-regalloc-linked-map/v1"]"#,
+            r#"{"schema": "noble-regalloc-map/v1", "schema": "noble-regalloc-linked-map/v1"}"#,
+            "not json",
+        ] {
+            let err = classify_regalloc_alloc_map_schema(bad).expect_err("malformed or unknown schema tag MUST be refused");
+            assert_eq!(err.code, "E_PCC_REGALLOC_ALLOC_MAP_INVALID", "input: {bad}");
+        }
     }
 
     #[test]
