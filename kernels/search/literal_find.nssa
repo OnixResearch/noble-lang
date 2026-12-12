@@ -1,0 +1,149 @@
+// Literal substring search (`noble_literal_find`) in pure Noble SSA (`.nssa`).
+//
+// The specification for `noble-lower emit-literal-find-avx2`, whose AVX2 template
+// (`crates/noble-lower/src/literal_find_avx2.rs`) must compute this exact function.
+// `compile-store-world-regalloc` compiles this source to scalar SWAR code: for 8 positions
+// per step it tests the needle's first byte at p and its last byte at p + L - 1 with exact
+// per-byte zero masks (no carries between bytes), then confirms candidates byte by byte.
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   rdi = %ctx : u8* (128 B): [0..8) needle length L (1..=64, u64 LE), [8..8+L) needle
+//   rsi = %io  : u8* (haystack; only [0, len) is read)
+//   rdx = %op  : i64 (1 = FIND; any other op returns -44)
+//   rcx = %len : i64 (haystack length, 0 <= len <= 65536 unsigned, else returns -1)
+//   rax        : i64 (offset of the first match, -2 if none, -1 bad len or needle, -44 bad op)
+@pre writable_const 0 128
+@pre writable_const 1 65536
+fn noble_literal_find(buf.u8 %ctx, buf.u8 %io, %op: i64, %len: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c3 = const 3
+  %c7 = const 7
+  %c8 = const 8
+  %c64 = const 64
+  %c65536 = const 65536
+  %ones = const 72340172838076673
+  %lo7 = const 9187201950435737471
+  %all = const -1
+
+  let mut %rc = -44
+  %is_find = i64.eq %op, %c1
+  if %is_find {
+    %nlen = buf.load.u64 %ctx, %c0
+    %len_ok = i64.ule %len, %c65536
+    %nlen_pos = i64.uge %nlen, %c1
+    %nlen_small = i64.ule %nlen, %c64
+    %ok_a = i64.and %len_ok, %nlen_pos
+    %ok = i64.and %ok_a, %nlen_small
+    if %ok {
+      %first = buf.load.u8 %ctx, %c8
+      %last_at = i64.add %nlen, %c7
+      %last = buf.load.u8 %ctx, %last_at
+      %bf = i64.mul %first, %ones
+      %bl = i64.mul %last, %ones
+      %span = i64.sub %nlen, %c1
+      // Middle bytes to confirm (L - 2, or 0 when L = 1).
+      %c2 = const 2
+      %ge2 = i64.uge %nlen, %c2
+      %lm2 = i64.sub %nlen, %c2
+      %inner = i64.mul %lm2, %ge2
+      %words = i64.shr %len, %c3
+      let mut %found = -2
+      let mut %p = 0
+
+      // Vector-width step: 8 candidate positions per iteration.
+      for %it in 0..%words {
+        %p_end = i64.add %p, %nlen
+        %p_end7 = i64.add %p_end, %c7
+        %past = i64.ugt %p_end7, %len
+        %hit = i64.ge %found, %c0
+        %stop = i64.or %past, %hit
+        break_if %stop
+
+        %w1 = buf.load.u64 %io, %p
+        %p2 = i64.add %p, %span
+        %w2 = buf.load.u64 %io, %p2
+        %x1 = i64.xor %w1, %bf
+        %x2 = i64.xor %w2, %bl
+        %a1 = i64.and %x1, %lo7
+        %s1 = i64.add %a1, %lo7
+        %o1 = i64.or %s1, %x1
+        %q1 = i64.or %o1, %lo7
+        %z1 = i64.xor %q1, %all
+        %a2 = i64.and %x2, %lo7
+        %s2 = i64.add %a2, %lo7
+        %o2 = i64.or %s2, %x2
+        %q2 = i64.or %o2, %lo7
+        %z2 = i64.xor %q2, %all
+        %z = i64.and %z1, %z2
+        %any = i64.ne %z, %c0
+        if %any {
+          for %k in 0..%c8 {
+            %got = i64.ge %found, %c0
+            break_if %got
+            %k8 = i64.shl %k, %c3
+            %bitpos = i64.add %k8, %c7
+            %zb = i64.shr %z, %bitpos
+            %cand = i64.and %zb, %c1
+            %is_cand = i64.eq %cand, %c1
+            if %is_cand {
+              %pos = i64.add %p, %k
+              let mut %same = 1
+              for %j0 in 0..%inner {
+                %diff = i64.eq %same, %c0
+                break_if %diff
+                %j = i64.add %j0, %c1
+                %hj = i64.add %pos, %j
+                %hb = buf.load.u8 %io, %hj
+                %nj = i64.add %j, %c8
+                %nb = buf.load.u8 %ctx, %nj
+                %eqb = i64.eq %hb, %nb
+                %same = copy %eqb
+              }
+              %matched = i64.eq %same, %c1
+              if %matched {
+                %found = copy %pos
+              } else {
+              }
+            } else {
+            }
+          }
+        } else {
+        }
+        %p = i64.add %p, %c8
+      }
+
+      // Scalar tail: the last positions the 8-wide step could not cover.
+      for %t in 0..%c64 {
+        %t_end = i64.add %p, %nlen
+        %t_past = i64.ugt %t_end, %len
+        %t_hit = i64.ge %found, %c0
+        %t_stop = i64.or %t_past, %t_hit
+        break_if %t_stop
+        let mut %t_same = 1
+        for %tj in 0..%nlen {
+          %t_diff = i64.eq %t_same, %c0
+          break_if %t_diff
+          %thj = i64.add %p, %tj
+          %thb = buf.load.u8 %io, %thj
+          %tnj = i64.add %tj, %c8
+          %tnb = buf.load.u8 %ctx, %tnj
+          %t_eq = i64.eq %thb, %tnb
+          %t_same = copy %t_eq
+        }
+        %t_matched = i64.eq %t_same, %c1
+        if %t_matched {
+          %found = copy %p
+        } else {
+          %p = i64.add %p, %c1
+        }
+      }
+      %rc = copy %found
+    } else {
+      %rc = const -1
+    }
+  } else {
+  }
+
+  ret %rc
+}

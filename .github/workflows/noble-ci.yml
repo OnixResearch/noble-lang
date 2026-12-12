@@ -26,6 +26,10 @@
 #      every bundled `.npkg` through `noble-embed` (example `verify_release_bundle`): keyless
 #      with the shipped pins, LMS with the dev/CI key for both single-ISA packages and every
 #      native slice of the fat package, and rewritten copies refused.
+#   5. `literal-find-avx2` (ubuntu-24.04):
+#      Runs the `noble-lower` AVX2 literal-find template tests: spec recognition, byte pinning,
+#      and 6,000-call `PROT_NONE`-guarded silicon parity against the scalar regalloc build and the
+#      StoreWorld reference evaluator, with wrong-answer and read-past-len negative controls.
 
 name: Noble CI (Rust Workspace, Release Profile, Bun Verification & Verus Gate)
 
@@ -456,6 +460,51 @@ jobs:
         run: |
           cargo run --locked --release -p noble-embed --example verify_release_bundle -- \
             "$RUNNER_TEMP/bundle/noble-v0.1-alpha-x86_64-linux-consumer"
+
+  literal-find-avx2:
+    name: noble-lower AVX2 literal-find template (spec recognition + 6,000-call guarded silicon parity)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Check out source revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install stable
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - name: Cache Cargo registry & build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-noble-lfavx2-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-noble-lfavx2-cargo-
+
+      - name: Run the literal-find AVX2 tests (exact 6 passed; 0 failed; 0 ignored; silicon parity must run)
+        run: |
+          out="$(cargo test --locked -p noble-lower --lib literal_find_avx2 -- --nocapture 2>&1 | tee /dev/stderr)"
+          if printf '%s\n' "$out" | grep -q 'SKIP: host CPU lacks'; then
+            echo "ERROR: runner lacks AVX2/POPCNT, so the guarded silicon parity did not run" >&2
+            exit 1
+          fi
+          if ! printf '%s\n' "$out" | grep -qE 'test result: ok\. 6 passed; 0 failed; 0 ignored;'; then
+            echo "ERROR: literal_find_avx2 tests did not report exactly 6 passed, 0 failed, 0 ignored" >&2
+            exit 1
+          fi
+          if ! printf '%s\n' "$out" | grep -qE '6000 guarded calls per kernel: 0 mismatches, 0 clobbers'; then
+            echo "ERROR: guarded silicon parity receipt missing" >&2
+            exit 1
+          fi
 
   verus-pinned-proof-gate:
     name: Mandatory Pinned Verus Proof Gate (noble-pcc-core + audit_r5_boot_image)
