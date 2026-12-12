@@ -14,7 +14,7 @@
   "note": "Diagnostic coverage of the zero-bespoke-Lean regalloc proof routes; not a release-custody replay.",
   "summary": {
     "kernels": 74,
-    "proven_by_some_route": 43,
+    "proven_by_some_route": 45,
     "routes": {
       "regalloc_leaf": {
         "verified": 0,
@@ -23,8 +23,8 @@
         "not_compiled": 14
       },
       "regalloc_linked": {
-        "verified": 43,
-        "rejected": 20,
+        "verified": 45,
+        "rejected": 18,
         "skipped": 4,
         "not_compiled": 7
       }
@@ -74,8 +74,7 @@
         "compile": "ok",
         "text_len": 2494,
         "baseline_text_len": 4226,
-        "verify": "rejected",
-        "error_code": "E_PCC_STORE_WORLD_SAFETY_FAILED"
+        "verify": "verified"
       }
     },
     "kernels/crypto/chacha20_poly1305_aead.nssa": {
@@ -355,8 +354,7 @@
         "compile": "ok",
         "text_len": 2400,
         "baseline_text_len": 4119,
-        "verify": "rejected",
-        "error_code": "E_PCC_STORE_WORLD_SAFETY_FAILED"
+        "verify": "verified"
       }
     },
     "kernels/gatekeeper/mcp_json_egress_gatekeeper.nssa": {
