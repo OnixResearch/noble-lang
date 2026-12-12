@@ -21,7 +21,8 @@
 #      the pinned immutable `/nix/store/` Verus + Rust 1.95.0 closure with ZERO `SKIP` fallback
 #      and ZERO `--allow-unpinned-verus` override.
 #   4. `release-bundle-embed` (ubuntu-24.04):
-#      Builds the consumer release bundle, runs its six `verify-and-run.sh` gates, then loads
+#      Installs clang + lld (for the fat package's wasm32 slice), builds the consumer release
+#      bundle, runs its six `verify-and-run.sh` gates, then loads
 #      every bundled `.npkg` through `noble-embed` (example `verify_release_bundle`): keyless
 #      with the shipped pins, LMS with the dev/CI key for both single-ISA packages and every
 #      native slice of the fat package, and rewritten copies refused.
@@ -424,6 +425,13 @@ jobs:
           key: ${{ runner.os }}-noble-bundle-cargo-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-noble-bundle-cargo-
+
+      - name: Install clang & lld (the fat package's wasm32 slice is built with clang + ld.lld)
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q clang lld
+          clang --version | head -n 1
+          ld.lld --version
 
       - name: Build release noble-lower, noble-witness-check & noble-pack
         run: |
