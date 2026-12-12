@@ -96,7 +96,7 @@ noble-lang/
 │   └── noble-embed/                 # CONSUMER BOUNDARY: native single/fat .npkg Rust embedding (0 Octet findings)
 ├── examples/
 │   └── ff-consumer-demo/            # Zero-dep C99 demo (noble_npkg.h mmap + CPUID/HWCAP fat dispatch) + Rust embed demo
-├── kernels/                         # Pure .nssa kernels: os/, crypto/ (BLAKE3 + AEAD + FIPS 203/204), parse/, gatekeeper/
+├── kernels/                         # Pure .nssa kernels: os/, crypto/ (BLAKE3 + AEAD + FIPS 203/204), parse/, gatekeeper/, search/
 ├── verification/gpu-lower/proofs/   # Pure Lean 4.35 semantics & proofs (zero committed .olean files)
 ├── skills/                          # 4 bundled AI agent skills (`./scripts/noble skill {list,show,install}`)
 ├── tools/
@@ -194,6 +194,21 @@ bun scripts/tcb-footprint-report.mjs
 ```
 
 Multi-stage pipelines are orchestrated as typed **Lattice Nickel DAGs** under [`workflows/`](workflows/) (`noble-rsi-campaign.ncl`, `noble-synth-rsi-fleet.ncl`, `noble-agent-firewall-e2e.ncl`, `anneal-certify-pipeline.ncl`, `generic-synth-spec-breaker.ncl`, `step3-build-admit-kvm.ncl`, `phase2-gatekeeper-package.ncl`).
+
+### Byte Levenshtein (development benchmark, Linux x86-64)
+
+Use `noble_distance` or `noble_distances` from [`levenshtein.h`](kernels/search/levenshtein.h) with the [bit-parallel kernel](kernels/search/levenshtein.nssa) or [rolling-row scalar kernel](kernels/search/levenshtein_scalar.nssa). The host accepts byte spans into a shared buffer, normalizes the shorter span first, and emits all `i < j` pairs in index order. Limit: 1,073,741,823 bytes per span. These kernels are not release-certified.
+
+```sh
+# After building noble-lower. Run from the repository root with Bun and Clang on PATH.
+lattice import workflows/noble-levenshtein.ncl
+lattice authority inspect noble-levenshtein
+lattice run noble-levenshtein --allow-local-effects --env PATH="$PATH" \
+  --env NOBLE_REPO_ROOT="$PWD" --env NOBLE_LOWER_BIN="$PWD/target/release/noble-lower" \
+  --env NOBLE_LEV_OUT="$PWD/target/levenshtein-$$"
+```
+
+`NOBLE_LEV_OUT` must not already exist. It receives four native libraries, compiler reports, raw samples and `report.json`. The [benchmark](verification/levenshtein/bench.c) checks against independent byte DP before timing. The paste baselines are C translations, not binaries from the original language toolchain.
 
 ---
 
