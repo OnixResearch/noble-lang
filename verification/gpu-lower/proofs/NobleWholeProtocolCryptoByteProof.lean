@@ -1,36 +1,51 @@
 /-
   NobleWholeProtocolCryptoByteProof.lean
   ======================================
-  Wave 18 Track 4 — Whole-Protocol Composed AEAD & Post-Quantum Crypto Machine-Code Proof,
-  Non-Empty `List LinkedCallee` Composition, and Instruction-Derived `NobleCtLeakageByteSem`
-  Constant-Time Leakage Proofs (ZERO `sorry`, ZERO `admit`, ZERO `native_decide`, ZERO `bv_decide`).
+  Wave 18 Track 4 — Composed AEAD / PQC byte pins, linked call-target and stack-bound checks,
+  radix-2^26 Poly1305 arithmetic, streaming-model refinement under oracle hypotheses, and
+  instruction-derived constant-time CFG validation with an inductive soundness theorem.
 
-  Certifies 4 real hash-linked x86-64 whole-protocol symbols packed contiguously into
-  `libnoble_crypto.npkg` immediately after the 6 verified callees (fixed linked prefix `0..9608` B):
-    1. `noble_aead_chacha20_poly1305_seal` (`aeadSealComposedChunks`, 1,673 B, 422 insns, 264 B stack)
-       - Arbitrary-length RFC 8439 §2.8 AEAD Seal (`aad_len < 2^61 ∧ pt_len < 2^61`, ZERO 1024 B cap!)
-       - Real `call rel32` to `noble_chacha20_block` (@ 167) for block-0 OTK & multi-block XOR stream
-       - Zero-copy 3-phase radix-2^26 Poly1305 MAC + branchless CT finalization
-       - UNCONDITIONALLY constant-time across ALL secret keys/plaintexts (`aeadSeal_ct_constant_time`)
-    2. `noble_aead_chacha20_poly1305_open` (`aeadOpenComposedChunks`, 1,829 B, 459 insns, 264 B stack)
-       - Arbitrary-length RFC 8439 §2.8 AEAD Open (verify-then-decrypt + full-length zero-wipe on tamper)
-       - Real `call rel32` to `noble_chacha20_block` (@ 167) AND `noble_rfc8439_ct_verify` (@ 0)
-       - Constant-time within each public accept/reject verdict class (`aeadOpen_ct_constant_time_within_verdict`)
-    3. `noble_mlkem1024_core_pipeline` (`mlkemCorePipelineChunks`, 292 B, 79 insns, 176 B stack)
-       - NIST FIPS 203 ML-KEM-1024 core pipeline: 4x `call rel32 noble_mlkem1024_ntt` (@ 701) +
-         branchless modular poly add `mod 3329` + CT 256-coeff compare + `call rel32 noble_mlkem1024_fo_select_verify` (@ 4568)
-       - UNCONDITIONALLY constant-time even with secret `ct_eq` and secret polynomials (`mlkemCorePipeline_ct_constant_time`)
-    4. `noble_mldsa87_verify_pipeline` (`mldsaVerifyPipelineChunks`, 244 B, 69 insns, 176 B stack)
-       - NIST FIPS 204 ML-DSA-87 Alg. 8 verification pipeline: 4x `call rel32 noble_mldsa87_ntt` (@ 2547) +
-         branchless modular poly sub `mod 8380417` + `call rel32 noble_mldsa87_verify_gate` (@ 4967)
-       - UNCONDITIONALLY constant-time (`mldsaVerifyPipeline_ct_constant_time`)
+  ## What this module establishes
 
-  Verification Discipline:
-    - Imports `X86_64RegAllocLinkedSem`, `NobleCtLeakageByteSem`, `NobleStreamingLoopSem`,
-      `NobleMlKem1024Sem`, `NobleMlDsa87Sem` strictly read-only.
-    - Pure Lean 4.35, `#print axioms ⊆ ["propext", "Classical.choice", "Quot.sound"]`.
-    - Triple-kernel verified: `nanoda_bin` (strict 8 MiB stack), `con-ron --verified --jobs=1`,
-      and `leanchecker-paranoid --fresh --from-export`.
+  1. Byte pins: `aeadSealComposedBytes`, `aeadOpenComposedBytes`, `mlkemCorePipelineBytes`,
+     `mldsaVerifyPipelineBytes` are the exact `build-so.mjs` chunks for the four composed
+     symbols, with encoder round-trip (`*_encode_eq_chunks`), full decode
+     (`*_decodes_all_N_insts`) and exact static stack bounds.
+  2. Linked call-target binding: `checkCallerCallsAux_sound` plus the four
+     `*_linked_calls_verified` theorems relate every `call rel32` displacement to a placed
+     callee's target offset, byte length and stack bound.
+  3. Poly1305 radix-2^26 arithmetic: `radix26PolyMulReduce_sound` and
+     `radix26PolyFinalize_sound` are exact modular identities over `2^130 - 5`.
+  4. Streaming-model refinement: `wholeProtocolAead_unbounded_refines_rfc8439` relates the
+     chunked model to the RFC 8439 AEAD functions *under explicit `ChaChaBlockOracle` and
+     `Poly1305StepOracle` hypotheses*. It is a model-level statement: it does not claim
+     successful execution of the packaged machine code, and the oracle hypotheses must be
+     discharged by separate callee-execution proofs.
+  5. Constant time (`CtLeakEvent`, `StepRALinkedCtLogged`, `ctStepInst`, `checkCtCfg`): the
+     leakage trace is instruction-derived and the abstract transfer has been made sound for
+     the modelled semantics: `aluRR`/`aluRI8`/`aluRI32` only *preserve* flag publicness,
+     `setcc` requires both the flags and the preserved high half of `rax`, any `rbp` write
+     fails closed while a private-frame-slot claim is live, and `call rel32` fails closed
+     unless the caller declares `allowCalls := true`. The four composed programs validate
+     against regenerated, kernel-checked invariants, and the fail-closed call controls are
+     proved below. Section 7 supplies the frame-privacy domain (`CtSpillPrivate`,
+     `CtCallSpillPrivate`), the spill-slot disjointness geometry
+     (`spill_slot_rangesDisjoint`) and the per-instruction register lemma
+     (`ctRegs_update_eq`) used by the soundness development.
+
+  ## Non-claims
+
+  - `X86_64RegAllocLinkedSem.stepRANonCall` does not update flags for `aluRR`/`aluRI8`/
+    `aluRI32`. The abstract transfer therefore only *preserves* flag publicness through
+    arithmetic; it does not attribute hardware flag writes to arithmetic. Programs whose
+    loop branches depend on a stale flags model cannot be validated in this abstraction.
+  - `CtTaintAgree` is a relational property (equal public values across two runs), not a
+    claim about Zen 5 timing. `aeadOpen` discloses the 1-bit public verdict branch at PC
+    1538; `aeadOpen_strict_without_verdict_rejected` proves the strict configuration
+    refuses that program.
+  - `checkCtCfg_sound` in `NobleCtComposition` composes these
+    facts for two terminating executions under the explicit child ABI, trace,
+    disclosure and frame hypotheses. The CFG checks alone are not a timing claim.
 -/
 
 import X86_64RegAllocLinkedSem
@@ -41,14 +56,14 @@ import NobleMlDsa87Sem
 
 namespace NobleWholeProtocolCryptoByteProof
 
-open NobleMemSem (Mem MemRange memFramePreserved inAnyRangeSpanB readU64 writeU64)
+open NobleMemSem (Mem MemRange inRange memFramePreserved inAnyRangeSpanB readU64 writeU64)
 open X86_64MemSem (MemAbiInitState MemAbiPostState)
 open X86_64CallLinkSem (CalleeContract LinkEntry LinkedCallee CalleeSound
   StackMemDisjoint linkTableWellFormed hasBytesAt)
 open X86_64StoreWorldSem (StoreWorldProg swStaticStackBound)
 open X86_64RegAllocSem (Gpr RegFile X86Flags CondCode AluOp ShiftOp X86Inst
   updateReg updateReg_eq updateReg_ne readMem64Le writeMem64Le
-  readMem64Le_writeMem64Le_eq readMem64Le_writeMem64Le_disjoint
+  readMem64Le_writeMem64Le_eq readMem64Le_writeMem64Le_disjoint rangesDisjoint
   evalAluOp evalShiftOp evalCond flagsOfSub flagsOfTest applyRel32)
 open X86_64RegAllocLinkedSem (LinkedX86Inst wfLinkedInst encodeLinkedInst
   decodeLinkedPrefix decodeLinkedAt decodeLinkedPrefix_encodeLinkedInst
@@ -159,9 +174,10 @@ theorem aeadOpenComposedBytes_length : aeadOpenComposedBytes.length = 1829 := rf
 theorem mlkemCorePipelineBytes_length : mlkemCorePipelineBytes.length = 292 := rfl
 theorem mldsaVerifyPipelineBytes_length : mldsaVerifyPipelineBytes.length = 244 := rfl
 
-/-- Exact static stack bounds (bytes) for `build-so.mjs` extraction:
-- AEAD seal / open: `8` B entry retaddr + `48` B 6 callee-saved GPRs + `136` B frame = `192` B caller + `72` B `noble_chacha20_block` = `264` B.
-- ML-KEM / ML-DSA pipelines: `8` B entry retaddr + `48` B 6 callee-saved GPRs + `40` B frame = `96` B caller + `80` B `fo_select` / `verify_gate` = `176` B. -/
+/-- Static stack bounds below entry RSP, as in `raStaticStackBound`. The 8 B
+slot is pushed by the caller's CALL, not part of the incoming return slot.
+- AEAD: 48 B saves + 136 B frame + 8 B CALL + 72 B ChaCha20 = 264 B.
+- PQC: 48 B saves + 40 B frame + 8 B CALL + 80 B select/gate = 176 B. -/
 def aeadSealComposedStaticStackBound : Nat := 264
 def aeadOpenComposedStaticStackBound : Nat := 264
 def mlkemCorePipelineStaticStackBound : Nat := 176
@@ -1298,6 +1314,13 @@ theorem encodeLinkedProg_decodes_all (insts : List LinkedX86Inst)
   have h := decodeLinkedProgAt_aux [] insts [] hwf
   simpa using h
 
+theorem decode_placed_caller {image : List UInt8} {base : Nat} {prog : List LinkedX86Inst}
+    (placed : hasBytesAt image base (encodeLinkedProg prog))
+    (wf : prog.all wfLinkedInstB = true) : decodeLinkedProgAt (image.drop base) 0 prog := by
+  unfold hasBytesAt at placed
+  rw [placed]
+  exact decodeLinkedProgAt_aux [] prog _ wf
+
 theorem aeadSeal_decodes_all_422_insts :
     decodeLinkedProgAt aeadSealComposedBytes 0 aeadSealComposedInsts := by
   rw [← aeadSeal_encode_eq_chunks]
@@ -1967,7 +1990,127 @@ structure CtTaint where
   flags  : Bool
   deriving DecidableEq, Repr
 
-def gprBit (r : Gpr) : UInt16 := (1 : UInt16) <<< r.enc.toUInt16
+/-! ### Bit-mask primitives
+
+`gprBit` and `spillBitL` are literal single-bit masks (definitionally the same bit as
+`1 <<< enc`). The literal form keeps kernel `decide` checks cheap and makes the
+single-bit disjointness lemmas below independent of solver tactics. -/
+
+def spillBitL : Nat → UInt16
+  | 0 => 0x0001 | 1 => 0x0002 | 2 => 0x0004 | 3 => 0x0008
+  | 4 => 0x0010 | 5 => 0x0020 | 6 => 0x0040 | 7 => 0x0080
+  | 8 => 0x0100 | 9 => 0x0200 | 10 => 0x0400 | 11 => 0x0800
+  | 12 => 0x1000 | 13 => 0x2000 | 14 => 0x4000 | 15 => 0x8000
+  | _ => 0
+
+/-- GPR public bit (`rax = bit 0`, ..., `r15 = bit 15`), as a literal single-bit mask. -/
+def gprBit (r : Gpr) : UInt16 := spillBitL r.enc.toNat
+
+theorem gprEnc_toNat_lt (r : Gpr) : r.enc.toNat < 16 := by cases r <;> decide
+
+theorem gprEnc_toNat_inj {r r' : Gpr} (h : r.enc.toNat = r'.enc.toNat) : r = r' := by
+  cases r <;> cases r' <;> simp_all [Gpr.enc]
+
+theorem toNat_spillBitL (i : Nat) (hi : i < 16) : (spillBitL i).toNat = 2 ^ i := by
+  unfold spillBitL
+  split <;> simp_all <;> omega
+
+theorem nat_two_pow_and_ne {i j : Nat} (h : i ≠ j) : (2 ^ i : Nat) &&& (2 ^ j) = 0 := by
+  apply Nat.eq_of_testBit_eq
+  intro k
+  rw [Nat.testBit_and, Nat.zero_testBit, Nat.testBit_two_pow, Nat.testBit_two_pow]
+  by_cases hik : i = k
+  · subst hik
+    have hji : ¬ j = i := fun h' => h h'.symm
+    simp [hji]
+  · simp [hik]
+
+theorem spillBitL_ne (i j : Nat) (hi : i < 16) (hj : j < 16) (h : i ≠ j) :
+    spillBitL i &&& spillBitL j = 0 := by
+  apply (UInt16.toNat_inj).1
+  rw [UInt16.toNat_and, toNat_spillBitL i hi, toNat_spillBitL j hj]
+  simp [nat_two_pow_and_ne h]
+
+theorem spillBitL_ne_zero (i : Nat) (hi : i < 16) : spillBitL i ≠ 0 := by
+  intro hz
+  have h := congrArg UInt16.toNat hz
+  rw [toNat_spillBitL i hi] at h
+  simp only [UInt16.toNat_zero] at h
+  exact Nat.ne_of_gt (Nat.two_pow_pos i) h
+
+theorem gprBit_ne (r r' : Gpr) (h : r ≠ r') : gprBit r &&& gprBit r' = 0 := by
+  unfold gprBit
+  exact spillBitL_ne _ _ (gprEnc_toNat_lt r) (gprEnc_toNat_lt r')
+    (fun he => h (gprEnc_toNat_inj he))
+
+theorem gprBit_ne_zero (r : Gpr) : gprBit r ≠ 0 := by
+  unfold gprBit
+  exact spillBitL_ne_zero r.enc.toNat (gprEnc_toNat_lt r)
+
+theorem uint16_eq_of_bv {a b : UInt16} (h : a.toBitVec = b.toBitVec) : a = b :=
+  UInt16.toBitVec_inj.mp h
+
+theorem bv_or_and_self (a b : BitVec w) : (a ||| b) &&& b = b := by
+  apply BitVec.eq_of_getElem_eq_iff.mpr
+  intro i hi
+  simp only [BitVec.getElem_or hi, BitVec.getElem_and hi]
+  cases a[i] <;> cases b[i] <;> rfl
+
+theorem bv_and_not_of_disjoint {a b c : BitVec w} (h : b &&& c = 0) :
+    (a &&& ~~~b) &&& c = a &&& c := by
+  apply BitVec.eq_of_getElem_eq_iff.mpr
+  intro i hi
+  have hb := congrArg (fun x : BitVec w => x[i]) h
+  simp only [BitVec.getElem_and hi] at hb
+  simp only [BitVec.getElem_and hi, BitVec.getElem_not hi]
+  cases hc : c[i]
+  · simp
+  · simp [hc] at hb ⊢
+    cases a[i] <;> simp [hb]
+
+theorem bv_or_ne_zero {a b : BitVec w} (h : b ≠ 0) : a ||| b ≠ 0 := by
+  intro hz
+  apply h
+  apply BitVec.eq_of_getElem_eq_iff.mpr
+  intro i hi
+  have hb := congrArg (fun x : BitVec w => x[i]) hz
+  simp only [BitVec.getElem_or hi] at hb ⊢
+  revert hb
+  cases a[i] <;> cases b[i] <;> simp
+
+theorem uint16_or_and_self (a b : UInt16) : (a ||| b) &&& b = b := by
+  apply uint16_eq_of_bv
+  simp only [UInt16.toBitVec_and, UInt16.toBitVec_or]
+  exact bv_or_and_self _ _
+
+theorem uint16_and_not_of_disjoint {a b c : UInt16} (h : b &&& c = 0) :
+    (a &&& ~~~b) &&& c = a &&& c := by
+  apply uint16_eq_of_bv
+  have h' : b.toBitVec &&& c.toBitVec = 0#16 := by
+    have h2 := congrArg UInt16.toBitVec h
+    simp only [UInt16.toBitVec_and] at h2
+    rw [h2]; rfl
+  simp only [UInt16.toBitVec_and, UInt16.toBitVec_not]
+  exact bv_and_not_of_disjoint h'
+
+theorem uint16_or_and_of_disjoint {a b c : UInt16} (h : b &&& c = 0) :
+    (a ||| b) &&& c = a &&& c := by
+  apply uint16_eq_of_bv
+  have h' : b.toBitVec &&& c.toBitVec = 0#16 := by
+    have h2 := congrArg UInt16.toBitVec h
+    simp only [UInt16.toBitVec_and] at h2
+    rw [h2]; rfl
+  simp only [UInt16.toBitVec_and, UInt16.toBitVec_or]
+  rw [BitVec.and_or_distrib_right, h', BitVec.or_zero]
+
+theorem uint16_or_ne_zero {a b : UInt16} (h : b ≠ 0) : a ||| b ≠ 0 := by
+  have hb : b.toBitVec ≠ 0 := by
+    intro hb0
+    exact h (UInt16.toBitVec_inj.mp hb0)
+  intro hz
+  have hz' : (a ||| b).toBitVec = 0#16 := by rw [hz]; rfl
+  simp only [UInt16.toBitVec_or] at hz'
+  exact bv_or_ne_zero hb hz'
 
 def CtTaint.regPub (t : CtTaint) (r : Gpr) : Bool :=
   (t.regs &&& gprBit r) != 0
@@ -1977,15 +2120,68 @@ def CtTaint.setReg (t : CtTaint) (r : Gpr) (p : Bool) : CtTaint :=
   let regs' := if p then t.regs ||| b else t.regs &&& (~~~b)
   { t with regs := regs' }
 
+theorem CtTaint.setReg_regPub_self (t : CtTaint) (r : Gpr) (p : Bool) :
+    (t.setReg r p).regPub r = p := by
+  unfold CtTaint.setReg CtTaint.regPub
+  cases p with
+  | true =>
+    simp only [↓reduceIte, uint16_or_and_self]
+    exact decide_eq_true (bne_iff_ne.mpr (gprBit_ne_zero r))
+  | false =>
+    simp only [Bool.false_eq_true, ↓reduceIte]
+    rw [UInt16.and_assoc, UInt16.not_and_self, UInt16.and_zero]
+    rfl
+
+theorem CtTaint.setReg_regPub_other (t : CtTaint) {r r' : Gpr} (p : Bool) (h : r' ≠ r) :
+    (t.setReg r p).regPub r' = t.regPub r' := by
+  unfold CtTaint.setReg CtTaint.regPub
+  cases p with
+  | true =>
+    simp only [↓reduceIte]
+    rw [uint16_or_and_of_disjoint (a := t.regs) (gprBit_ne r r' (Ne.symm h))]
+  | false =>
+    simp only [Bool.false_eq_true, ↓reduceIte]
+    rw [uint16_and_not_of_disjoint (a := t.regs) (gprBit_ne r r' (Ne.symm h))]
+
 def CtTaint.spillPub (t : CtTaint) (idx : Nat) : Bool :=
-  if idx < 16 then (t.spills &&& ((1 : UInt16) <<< idx.toUInt16)) != 0 else false
+  if idx < 16 then (t.spills &&& spillBitL idx) != 0 else false
 
 def CtTaint.setSpill (t : CtTaint) (idx : Nat) (p : Bool) : CtTaint :=
   if idx < 16 then
-    let b : UInt16 := (1 : UInt16) <<< idx.toUInt16
+    let b : UInt16 := spillBitL idx
     let sp' := if p then t.spills ||| b else t.spills &&& (~~~b)
     { t with spills := sp' }
   else t
+
+theorem CtTaint.setSpill_spillPub_self (t : CtTaint) (idx : Nat) (p : Bool) (hi : idx < 16) :
+    (t.setSpill idx p).spillPub idx = p := by
+  unfold CtTaint.setSpill CtTaint.spillPub
+  simp only [hi, ↓reduceIte]
+  cases p with
+  | true =>
+    simp only [↓reduceIte, uint16_or_and_self]
+    exact decide_eq_true (bne_iff_ne.mpr (spillBitL_ne_zero idx hi))
+  | false =>
+    simp only [Bool.false_eq_true, ↓reduceIte]
+    rw [UInt16.and_assoc, UInt16.not_and_self, UInt16.and_zero]
+    rfl
+
+theorem CtTaint.setSpill_spillPub_other (t : CtTaint) {i j : Nat} (p : Bool)
+    (hi : i < 16) (h : i ≠ j) :
+    (t.setSpill j p).spillPub i = t.spillPub i := by
+  unfold CtTaint.setSpill CtTaint.spillPub
+  by_cases hj : j < 16
+  · simp only [hi, hj, ↓reduceIte]
+    cases p with
+    | true =>
+      simp only [↓reduceIte]
+      rw [uint16_or_and_of_disjoint (a := t.spills) (b := spillBitL j) (c := spillBitL i)
+        (spillBitL_ne j i hj hi (Ne.symm h))]
+    | false =>
+      simp only [Bool.false_eq_true, ↓reduceIte]
+      rw [uint16_and_not_of_disjoint (a := t.spills) (b := spillBitL j) (c := spillBitL i)
+        (spillBitL_ne j i hj hi (Ne.symm h))]
+  · simp [hi, hj]
 
 /-- Partial order `t1 ≤ t2` (every reg/spill/flag marked public in `t2` is ALSO public in `t1`). -/
 def CtTaint.le (a b : CtTaint) : Bool :=
@@ -1996,16 +2192,55 @@ def CtTaint.le (a b : CtTaint) : Bool :=
 /-- Bitmask of System V callee-saved GPRs + stack pointer (`rbx, rsp, rbp, r12..r15`). -/
 def calleeSavedMask : UInt16 := 0xf038
 
+/-- Register written by a `LinkedX86Inst`, if any. Used to keep the private-frame spill
+invariant honest when an instruction can rebase the frame pointer. -/
+def ctWriteDst : LinkedX86Inst → Option Gpr
+  | .base (.movRR dst _) => some dst
+  | .base (.movImm64 dst _) => some dst
+  | .base (.movImm32Z dst _) => some dst
+  | .base (.movImm32S dst _) => some dst
+  | .base (.xorSelf32 dst) => some dst
+  | .base (.aluRR _ dst _) => some dst
+  | .base (.aluRI8 _ dst _) => some dst
+  | .base (.aluRI32 _ dst _) => some dst
+  | .base (.imulRR dst _) => some dst
+  | .base (.shiftCl _ dst) => some dst
+  | .base (.shiftImm8 _ dst _) => some dst
+  | .base (.incReg dst) => some dst
+  | .base (.setccAl _) => some .rax
+  | .base (.movzxAl dst) => some dst
+  | .loadMemSub _ dst _ _ => some dst
+  | .base (.loadMemIdx dst _ _) => some dst
+  | .base (.loadSpill dst _) => some dst
+  | .loadSpillNeg128 dst => some dst
+  | .loadSpill32 dst _ => some dst
+  | .base (.popReg r) => some r
+  | .bswap16Reg r => some r
+  | .bswap32Reg r => some r
+  | .bswap64Reg r => some r
+  | _ => none
+
+/-- Fail-closed frame guard: an instruction that can write `rbp` is refused while any
+private-frame-slot claim is live (the slot addresses would move). -/
+def ctWritesRbp (inst : LinkedX86Inst) : Bool :=
+  ctWriteDst inst == some .rbp
+
 /-- Conservative abstract CT taint transfer function over `LinkedX86Inst`:
 - Every heap memory load ALWAYS taints its destination register as secret (`false`).
 - Every heap memory load/store REQUIRES both `base` and `idx` to be public.
 - Every stack/spill op REQUIRES `rsp` / `rbp` to be public.
 - Every `push`/`pop` REQUIRES `spills = 0` (zero aliasing with tracked spill slots).
-- Every conditional branch `jcc` REQUIRES `flags = true` (unless `allowVerdict = true`). -/
-def ctStepInst (inst : LinkedX86Inst) (t : CtTaint) (allowVerdict : Bool) : Option CtTaint :=
+- Every conditional branch `jcc` REQUIRES `flags = true` (unless `allowVerdict = true`).
+- Every `call rel32` REQUIRES `allowCalls = true` **and** `rsp` public; it is a documented
+  trust boundary, not a checked callee property (see `CtSite.Contracts` in `NobleCtComposition`).
+- `aluRR`/`aluRI8`/`aluRI32` only PRESERVE flag publicness: the step model does not update
+  flags for arithmetic, so the transfer must not claim that it does.
+- Any `rbp` write fails closed while a spill claim is live (`ctWritesRbp`). -/
+def ctStepInstCore (inst : LinkedX86Inst) (t : CtTaint) (allowVerdict allowCalls : Bool) :
+    Option CtTaint :=
   match inst with
   | .callRel32 _ =>
-    if t.regPub .rsp then
+    if allowCalls && t.regPub .rsp then
       some { regs := t.regs &&& calleeSavedMask, spills := t.spills, flags := false }
     else none
   | .loadMemSub _ dst base idx =>
@@ -2029,11 +2264,11 @@ def ctStepInst (inst : LinkedX86Inst) (t : CtTaint) (allowVerdict : Bool) : Opti
     | .xorSelf32 dst => some { (t.setReg dst true) with flags := true }
     | .aluRR _ dst src =>
       let p := t.regPub dst && t.regPub src
-      some { (t.setReg dst p) with flags := p }
+      some { (t.setReg dst p) with flags := t.flags }
     | .aluRI8 _ dst _ | .aluRI32 _ dst _ =>
       let p := t.regPub dst
       let sp := if dst == .rsp then 0 else t.spills
-      some { regs := (t.setReg dst p).regs, spills := sp, flags := p }
+      some { regs := (t.setReg dst p).regs, spills := sp, flags := t.flags }
     | .imulRR dst src =>
       let p := t.regPub dst && t.regPub src
       some { (t.setReg dst p) with flags := false }
@@ -2049,7 +2284,8 @@ def ctStepInst (inst : LinkedX86Inst) (t : CtTaint) (allowVerdict : Bool) : Opti
     | .incReg _ =>
       some { t with flags := false }
     | .setccAl _ =>
-      some (t.setReg .rax t.flags)
+      -- `setcc` preserves the high 56 bits of `rax`: publicness needs both flags and `rax`.
+      some (t.setReg .rax (t.flags && t.regPub .rax))
     | .movzxAl dst =>
       some (t.setReg dst (t.regPub .rax))
     | .loadSpill dst disp8 =>
@@ -2069,56 +2305,70 @@ def ctStepInst (inst : LinkedX86Inst) (t : CtTaint) (allowVerdict : Bool) : Opti
     | .jmpRel32 _ =>
       some t
 
+/-- Guarded transfer used by the checker: any `rbp` write while a private-frame-slot claim is
+live fails closed, then the core transfer runs. -/
+def ctStepInst (inst : LinkedX86Inst) (t : CtTaint) (allowVerdict allowCalls : Bool) :
+    Option CtTaint :=
+  if ctWritesRbp inst && t.spills != 0 then none
+  else ctStepInstCore inst t allowVerdict allowCalls
+
 def lookupCtInv : List (Nat × CtTaint) → Nat → Option CtTaint
   | [], _ => none
   | (p, t) :: rest, pc => if p == pc then some t else lookupCtInv rest pc
 
-/-- Single-pass CFG taint-invariant verifier over `prog` and `inv` (checking every instruction's
-leakage safety AND every successor edge `post.le inv[succPc]`). -/
-def checkCtCfgAux (fullInv : List (Nat × CtTaint)) (verdictPcs : List Nat) :
-    Nat → List LinkedX86Inst → List (Nat × CtTaint) → Bool
+/-- Successor-edge check for one instruction: every control-flow successor must have an
+abstract invariant in `fullInv`, and the outgoing taint must be below it. -/
+def ctSuccOk (fullInv : List (Nat × CtTaint)) (i : LinkedX86Inst) (nextPc : Nat)
+    (post : CtTaint) : Bool :=
+  match i with
+  | .base .ret => true
+  | .base (.jmpRel32 rel32) =>
+    match applyRel32 nextPc rel32 with
+    | none => false
+    | some tgt =>
+      match lookupCtInv fullInv tgt with
+      | none => false
+      | some tTgt => post.le tTgt
+  | .base (.jccRel32 _ rel32) =>
+    let okFall :=
+      match lookupCtInv fullInv nextPc with
+      | none => false
+      | some tNext => post.le tNext
+    let okJump :=
+      match applyRel32 nextPc rel32 with
+      | none => false
+      | some tgt =>
+        match lookupCtInv fullInv tgt with
+        | none => false
+        | some tTgt => post.le tTgt
+    okFall && okJump
+  | _ =>
+    match lookupCtInv fullInv nextPc with
+    | none => false
+    | some tNext => post.le tNext
+
+/-- Single-pass CFG taint-invariant verifier over `prog` and `inv` (checking every
+instruction's leakage safety, the frame guard, and every successor edge `post.le inv[succ]`). -/
+def checkCtCfgAux (fullInv : List (Nat × CtTaint)) (verdictPcs : List Nat)
+    (allowCalls : Bool) : Nat → List LinkedX86Inst → List (Nat × CtTaint) → Bool
   | _, [], [] => true
   | pc, i :: restI, (invPc, t) :: restInv =>
     let nextPc := pc + (encodeLinkedInst i).length
     if invPc != pc then false
     else
-      match ctStepInst i t (verdictPcs.contains pc) with
+      match ctStepInst i t (verdictPcs.contains pc) allowCalls with
       | none => false
       | some post =>
-        let succOk :=
-          match i with
-          | .base .ret => true
-          | .base (.jmpRel32 rel32) =>
-            match applyRel32 nextPc rel32 with
-            | none => false
-            | some tgt =>
-              match lookupCtInv fullInv tgt with
-              | none => false
-              | some tTgt => post.le tTgt
-          | .base (.jccRel32 _ rel32) =>
-            let okFall :=
-              match lookupCtInv fullInv nextPc with
-              | none => false
-              | some tNext => post.le tNext
-            let okJump :=
-              match applyRel32 nextPc rel32 with
-              | none => false
-              | some tgt =>
-                match lookupCtInv fullInv tgt with
-                | none => false
-                | some tTgt => post.le tTgt
-            okFall && okJump
-          | _ =>
-            match lookupCtInv fullInv nextPc with
-            | none => false
-            | some tNext => post.le tNext
-        succOk && checkCtCfgAux fullInv verdictPcs nextPc restI restInv
+        ctSuccOk fullInv i nextPc post &&
+          checkCtCfgAux fullInv verdictPcs allowCalls nextPc restI restInv
   | _, _, _ => false
 
+/-- Whole-program CT check: entry taint below the invariant at PC 0, then the single-pass
+successor walk. Calls fail closed unless `allowCalls = true`. -/
 def checkCtCfg (prog : List LinkedX86Inst) (inv : List (Nat × CtTaint))
-    (entryTaint : CtTaint) (verdictPcs : List Nat) : Bool :=
+    (entryTaint : CtTaint) (verdictPcs : List Nat) (allowCalls : Bool) : Bool :=
   match inv with
-  | (0, t0) :: _ => entryTaint.le t0 && checkCtCfgAux inv verdictPcs 0 prog inv
+  | (0, t0) :: _ => entryTaint.le t0 && checkCtCfgAux inv verdictPcs allowCalls 0 prog inv
   | _ => false
 
 def aeadSealCtInv : List (Nat × CtTaint) := [
@@ -2133,20 +2383,20 @@ def aeadSealCtInv : List (Nat × CtTaint) := [
   (128, ⟨0x00b4, 0x000f, false⟩), (132, ⟨0x00b4, 0x000f, false⟩), (137, ⟨0x00b4, 0x000f, false⟩), (141, ⟨0x00b4, 0x000f, false⟩),
   (146, ⟨0x00b4, 0x000f, false⟩), (150, ⟨0x00b4, 0x000f, false⟩), (155, ⟨0x00b4, 0x000f, false⟩), (159, ⟨0x00b4, 0x000f, false⟩),
   (164, ⟨0x00b4, 0x000f, false⟩), (168, ⟨0x00b4, 0x000f, false⟩), (173, ⟨0x00b4, 0x000f, false⟩), (177, ⟨0x00b4, 0x000f, false⟩),
-  (181, ⟨0x10b4, 0x000f, false⟩), (185, ⟨0x10b4, 0x000f, false⟩), (188, ⟨0x10b4, 0x000f, true⟩), (192, ⟨0x30b4, 0x000f, true⟩),
+  (181, ⟨0x10b4, 0x000f, false⟩), (185, ⟨0x10b4, 0x000f, false⟩), (188, ⟨0x10b4, 0x000f, false⟩), (192, ⟨0x30b4, 0x000f, false⟩),
   (198, ⟨0x7030, 0x000f, false⟩), (201, ⟨0x7030, 0x000f, true⟩), (207, ⟨0x7030, 0x000f, true⟩), (211, ⟨0x70b0, 0x000f, true⟩),
   (216, ⟨0x70b4, 0x000f, true⟩), (220, ⟨0x70b4, 0x000f, true⟩), (223, ⟨0x70f4, 0x000f, true⟩), (230, ⟨0x70f4, 0x000f, true⟩),
   (235, ⟨0x70f4, 0x000f, true⟩), (237, ⟨0x70f6, 0x000f, true⟩), (242, ⟨0x7030, 0x000f, false⟩), (246, ⟨0x7070, 0x000f, false⟩),
-  (253, ⟨0x7070, 0x000f, true⟩), (257, ⟨0x7070, 0x000f, true⟩), (263, ⟨0x7070, 0x000f, true⟩), (265, ⟨0x7072, 0x000f, true⟩),
+  (253, ⟨0x7070, 0x000f, false⟩), (257, ⟨0x7070, 0x000f, true⟩), (263, ⟨0x7070, 0x000f, true⟩), (265, ⟨0x7072, 0x000f, true⟩),
   (269, ⟨0x7072, 0x000f, true⟩), (275, ⟨0x7072, 0x000f, true⟩), (279, ⟨0x7072, 0x000f, true⟩), (283, ⟨0x7072, 0x000f, true⟩),
-  (286, ⟨0x7072, 0x000f, false⟩), (290, ⟨0x7072, 0x000f, false⟩), (294, ⟨0x7072, 0x000f, true⟩), (299, ⟨0x7072, 0x000f, true⟩),
+  (286, ⟨0x7072, 0x000f, true⟩), (290, ⟨0x7072, 0x000f, true⟩), (294, ⟨0x7072, 0x000f, true⟩), (299, ⟨0x7072, 0x000f, true⟩),
   (303, ⟨0x7072, 0x000f, true⟩), (307, ⟨0x7072, 0x000f, true⟩), (310, ⟨0x7072, 0x000f, false⟩), (315, ⟨0x7070, 0x000f, true⟩),
   (317, ⟨0x7072, 0x000f, false⟩), (320, ⟨0x7072, 0x000f, true⟩), (326, ⟨0x7072, 0x000f, true⟩), (331, ⟨0x7072, 0x000f, true⟩),
-  (336, ⟨0x7072, 0x000f, true⟩), (339, ⟨0x7072, 0x000f, false⟩), (343, ⟨0x7072, 0x000f, false⟩), (346, ⟨0x7072, 0x000f, false⟩),
+  (336, ⟨0x7072, 0x000f, true⟩), (339, ⟨0x7072, 0x000f, true⟩), (343, ⟨0x7072, 0x000f, true⟩), (346, ⟨0x7072, 0x000f, false⟩),
   (351, ⟨0x7030, 0x000f, true⟩), (355, ⟨0x70b0, 0x000f, true⟩), (360, ⟨0x70b2, 0x000f, true⟩), (364, ⟨0x70b2, 0x000f, true⟩),
-  (369, ⟨0x70b2, 0x000f, true⟩), (373, ⟨0x70b2, 0x000f, true⟩), (383, ⟨0x71b2, 0x000f, true⟩), (386, ⟨0x71b2, 0x000f, false⟩),
-  (396, ⟨0x71b2, 0x000f, false⟩), (399, ⟨0x71b2, 0x000f, false⟩), (402, ⟨0x70b2, 0x000f, false⟩), (409, ⟨0x70b2, 0x000f, false⟩),
-  (413, ⟨0x70b2, 0x000f, false⟩), (416, ⟨0x70b2, 0x000f, false⟩), (420, ⟨0x70b2, 0x000f, false⟩), (427, ⟨0x70b2, 0x000f, false⟩),
+  (369, ⟨0x70b2, 0x000f, true⟩), (373, ⟨0x70b2, 0x000f, true⟩), (383, ⟨0x71b2, 0x000f, true⟩), (386, ⟨0x71b2, 0x000f, true⟩),
+  (396, ⟨0x71b2, 0x000f, true⟩), (399, ⟨0x71b2, 0x000f, true⟩), (402, ⟨0x70b2, 0x000f, true⟩), (409, ⟨0x70b2, 0x000f, true⟩),
+  (413, ⟨0x70b2, 0x000f, true⟩), (416, ⟨0x70b2, 0x000f, true⟩), (420, ⟨0x70b2, 0x000f, false⟩), (427, ⟨0x70b2, 0x000f, false⟩),
   (431, ⟨0x70b2, 0x000f, false⟩), (434, ⟨0x60b2, 0x000f, false⟩), (438, ⟨0x60b2, 0x000f, false⟩), (441, ⟨0x60b2, 0x000f, false⟩),
   (445, ⟨0x60b2, 0x000f, false⟩), (448, ⟨0x60b2, 0x000f, false⟩), (452, ⟨0x60b2, 0x000f, false⟩), (455, ⟨0x60b2, 0x000f, false⟩),
   (462, ⟨0x60b2, 0x000f, false⟩), (466, ⟨0x60b2, 0x000f, false⟩), (469, ⟨0x40b2, 0x000f, false⟩), (473, ⟨0x40b2, 0x000f, false⟩),
@@ -2167,8 +2417,8 @@ def aeadSealCtInv : List (Nat × CtTaint) := [
   (705, ⟨0x0239, 0xc00f, true⟩), (709, ⟨0x0239, 0xc00f, true⟩), (712, ⟨0x0239, 0xc00f, false⟩), (716, ⟨0x0239, 0xc00f, false⟩),
   (720, ⟨0x0239, 0xc00f, true⟩), (726, ⟨0x0239, 0xc00f, true⟩), (730, ⟨0x0239, 0xc00f, true⟩), (734, ⟨0x023d, 0xc00f, true⟩),
   (737, ⟨0x023d, 0xc00f, true⟩), (741, ⟨0x023d, 0xc00f, true⟩), (745, ⟨0x023d, 0xc00f, true⟩), (750, ⟨0x0239, 0xc00f, true⟩),
-  (754, ⟨0x0239, 0xc00f, true⟩), (758, ⟨0x0238, 0xc00f, true⟩), (761, ⟨0x0238, 0xc00f, true⟩), (768, ⟨0x0238, 0xc00f, false⟩),
-  (772, ⟨0x0238, 0xc00f, false⟩), (775, ⟨0x0238, 0xc00f, false⟩), (778, ⟨0x0238, 0xc00f, false⟩), (782, ⟨0x0238, 0xc00f, false⟩),
+  (754, ⟨0x0239, 0xc00f, true⟩), (758, ⟨0x0238, 0xc00f, true⟩), (761, ⟨0x0238, 0xc00f, true⟩), (768, ⟨0x0238, 0xc00f, true⟩),
+  (772, ⟨0x0238, 0xc00f, true⟩), (775, ⟨0x0238, 0xc00f, true⟩), (778, ⟨0x0238, 0xc00f, true⟩), (782, ⟨0x0238, 0xc00f, false⟩),
   (789, ⟨0x0238, 0xc00f, false⟩), (793, ⟨0x0038, 0xc00f, false⟩), (796, ⟨0x0038, 0xc00f, false⟩), (800, ⟨0x0038, 0xc00f, false⟩),
   (803, ⟨0x0038, 0xc00f, false⟩), (807, ⟨0x0038, 0xc00f, false⟩), (810, ⟨0x0038, 0xc00f, false⟩), (817, ⟨0x0038, 0xc00f, false⟩),
   (821, ⟨0x0038, 0xc00f, false⟩), (824, ⟨0x0038, 0xc00f, false⟩), (827, ⟨0x0038, 0xc00f, false⟩), (831, ⟨0x0038, 0xc00f, false⟩),
@@ -2225,8 +2475,8 @@ def aeadSealCtInv : List (Nat × CtTaint) := [
   (1604, ⟨0x007c, 0xc00f, false⟩), (1607, ⟨0x007c, 0xc00f, false⟩), (1610, ⟨0x007c, 0xc00f, false⟩), (1613, ⟨0x007c, 0xc00f, false⟩),
   (1616, ⟨0x007c, 0xc00f, false⟩), (1619, ⟨0x007c, 0xc00f, false⟩), (1622, ⟨0x007c, 0xc00f, false⟩), (1625, ⟨0x007c, 0xc00f, false⟩),
   (1630, ⟨0x007c, 0xc00f, false⟩), (1634, ⟨0x007c, 0xc00f, false⟩), (1639, ⟨0x007c, 0xc00f, false⟩), (1643, ⟨0x007c, 0xc00f, false⟩),
-  (1647, ⟨0x007d, 0xc00f, false⟩), (1654, ⟨0x007d, 0x0000, true⟩), (1655, ⟨0x005d, 0x0000, true⟩), (1657, ⟨0x005d, 0x0000, true⟩),
-  (1659, ⟨0x005d, 0x0000, true⟩), (1661, ⟨0x005d, 0x0000, true⟩), (1663, ⟨0x005d, 0x0000, true⟩), (1664, ⟨0x0055, 0x0000, true⟩),
+  (1647, ⟨0x007d, 0xc00f, false⟩), (1654, ⟨0x007d, 0x0000, false⟩), (1655, ⟨0x005d, 0x0000, false⟩), (1657, ⟨0x005d, 0x0000, false⟩),
+  (1659, ⟨0x005d, 0x0000, false⟩), (1661, ⟨0x005d, 0x0000, false⟩), (1663, ⟨0x005d, 0x0000, false⟩), (1664, ⟨0x0055, 0x0000, false⟩),
   (1665, ⟨0x00f7, 0x0000, true⟩), (1672, ⟨0x00f7, 0x0000, true⟩)
 ]
 
@@ -2266,8 +2516,8 @@ def aeadOpenCtInv : List (Nat × CtTaint) := [
   (535, ⟨0x0239, 0xc00f, true⟩), (538, ⟨0x0239, 0xc00f, false⟩), (542, ⟨0x0239, 0xc00f, false⟩), (546, ⟨0x0239, 0xc00f, true⟩),
   (552, ⟨0x0239, 0xc00f, true⟩), (556, ⟨0x0239, 0xc00f, true⟩), (560, ⟨0x023d, 0xc00f, true⟩), (563, ⟨0x023d, 0xc00f, true⟩),
   (567, ⟨0x023d, 0xc00f, true⟩), (571, ⟨0x023d, 0xc00f, true⟩), (576, ⟨0x0239, 0xc00f, true⟩), (580, ⟨0x0239, 0xc00f, true⟩),
-  (584, ⟨0x0238, 0xc00f, true⟩), (587, ⟨0x0238, 0xc00f, true⟩), (594, ⟨0x0238, 0xc00f, false⟩), (598, ⟨0x0238, 0xc00f, false⟩),
-  (601, ⟨0x0238, 0xc00f, false⟩), (604, ⟨0x0238, 0xc00f, false⟩), (608, ⟨0x0238, 0xc00f, false⟩), (615, ⟨0x0238, 0xc00f, false⟩),
+  (584, ⟨0x0238, 0xc00f, true⟩), (587, ⟨0x0238, 0xc00f, true⟩), (594, ⟨0x0238, 0xc00f, true⟩), (598, ⟨0x0238, 0xc00f, true⟩),
+  (601, ⟨0x0238, 0xc00f, true⟩), (604, ⟨0x0238, 0xc00f, true⟩), (608, ⟨0x0238, 0xc00f, false⟩), (615, ⟨0x0238, 0xc00f, false⟩),
   (619, ⟨0x0038, 0xc00f, false⟩), (622, ⟨0x0038, 0xc00f, false⟩), (626, ⟨0x0038, 0xc00f, false⟩), (629, ⟨0x0038, 0xc00f, false⟩),
   (633, ⟨0x0038, 0xc00f, false⟩), (636, ⟨0x0038, 0xc00f, false⟩), (643, ⟨0x0038, 0xc00f, false⟩), (647, ⟨0x0038, 0xc00f, false⟩),
   (650, ⟨0x0038, 0xc00f, false⟩), (653, ⟨0x0038, 0xc00f, false⟩), (657, ⟨0x0038, 0xc00f, false⟩), (664, ⟨0x0038, 0xc00f, false⟩),
@@ -2326,20 +2576,20 @@ def aeadOpenCtInv : List (Nat × CtTaint) := [
   (1460, ⟨0x007c, 0xc00f, false⟩), (1465, ⟨0x007c, 0xc00f, false⟩), (1469, ⟨0x007c, 0xc00f, false⟩), (1473, ⟨0x00fc, 0xc00f, false⟩),
   (1478, ⟨0x00fc, 0xc00f, false⟩), (1482, ⟨0x00fc, 0xc00f, false⟩), (1487, ⟨0x00fc, 0xc00f, false⟩), (1491, ⟨0x00fc, 0xc00f, false⟩),
   (1496, ⟨0x00fc, 0xc00f, false⟩), (1500, ⟨0x00fc, 0xc00f, false⟩), (1505, ⟨0x00fc, 0xc00f, false⟩), (1509, ⟨0x00fc, 0xc00f, false⟩),
-  (1512, ⟨0x00fc, 0xc00f, false⟩), (1519, ⟨0x00fc, 0xc00f, true⟩), (1526, ⟨0x00fc, 0xc00f, true⟩), (1528, ⟨0x00fc, 0xc00f, true⟩),
+  (1512, ⟨0x00fc, 0xc00f, false⟩), (1519, ⟨0x00fc, 0xc00f, false⟩), (1526, ⟨0x00fc, 0xc00f, false⟩), (1528, ⟨0x00fc, 0xc00f, true⟩),
   (1530, ⟨0x00fe, 0xc00f, true⟩), (1535, ⟨0x0038, 0xc00f, false⟩), (1538, ⟨0x0038, 0xc00f, false⟩), (1544, ⟨0x0038, 0xc00f, false⟩),
-  (1548, ⟨0x1038, 0xc00f, false⟩), (1552, ⟨0x103c, 0xc00f, false⟩), (1555, ⟨0x103c, 0xc00f, true⟩), (1559, ⟨0x303c, 0xc00f, true⟩),
+  (1548, ⟨0x1038, 0xc00f, false⟩), (1552, ⟨0x103c, 0xc00f, false⟩), (1555, ⟨0x103c, 0xc00f, false⟩), (1559, ⟨0x303c, 0xc00f, false⟩),
   (1565, ⟨0x7038, 0xc00f, false⟩), (1568, ⟨0x7038, 0xc00f, true⟩), (1574, ⟨0x7038, 0xc00f, true⟩), (1578, ⟨0x70b8, 0xc00f, true⟩),
   (1583, ⟨0x70bc, 0xc00f, true⟩), (1587, ⟨0x70bc, 0xc00f, true⟩), (1590, ⟨0x70fc, 0xc00f, true⟩), (1597, ⟨0x70fc, 0xc00f, true⟩),
   (1602, ⟨0x70fc, 0xc00f, true⟩), (1604, ⟨0x70fe, 0xc00f, true⟩), (1609, ⟨0x7038, 0xc00f, false⟩), (1613, ⟨0x7078, 0xc00f, false⟩),
-  (1620, ⟨0x7078, 0xc00f, true⟩), (1624, ⟨0x7078, 0xc00f, true⟩), (1630, ⟨0x7078, 0xc00f, true⟩), (1632, ⟨0x707a, 0xc00f, true⟩),
+  (1620, ⟨0x7078, 0xc00f, false⟩), (1624, ⟨0x7078, 0xc00f, true⟩), (1630, ⟨0x7078, 0xc00f, true⟩), (1632, ⟨0x707a, 0xc00f, true⟩),
   (1636, ⟨0x707a, 0xc00f, true⟩), (1642, ⟨0x707a, 0xc00f, true⟩), (1646, ⟨0x707a, 0xc00f, true⟩), (1650, ⟨0x707a, 0xc00f, true⟩),
-  (1653, ⟨0x707a, 0xc00f, false⟩), (1657, ⟨0x707a, 0xc00f, false⟩), (1661, ⟨0x707a, 0xc00f, true⟩), (1666, ⟨0x707a, 0xc00f, true⟩),
+  (1653, ⟨0x707a, 0xc00f, true⟩), (1657, ⟨0x707a, 0xc00f, true⟩), (1661, ⟨0x707a, 0xc00f, true⟩), (1666, ⟨0x707a, 0xc00f, true⟩),
   (1670, ⟨0x707a, 0xc00f, true⟩), (1674, ⟨0x707a, 0xc00f, true⟩), (1677, ⟨0x707a, 0xc00f, false⟩), (1682, ⟨0x7078, 0xc00f, true⟩),
   (1684, ⟨0x707a, 0xc00f, false⟩), (1687, ⟨0x707a, 0xc00f, true⟩), (1693, ⟨0x707a, 0xc00f, true⟩), (1698, ⟨0x707a, 0xc00f, true⟩),
-  (1703, ⟨0x707a, 0xc00f, true⟩), (1706, ⟨0x707a, 0xc00f, false⟩), (1710, ⟨0x707a, 0xc00f, false⟩), (1713, ⟨0x707a, 0xc00f, false⟩),
+  (1703, ⟨0x707a, 0xc00f, true⟩), (1706, ⟨0x707a, 0xc00f, true⟩), (1710, ⟨0x707a, 0xc00f, true⟩), (1713, ⟨0x707a, 0xc00f, false⟩),
   (1718, ⟨0x7038, 0xc00f, true⟩), (1722, ⟨0x7039, 0xc00f, true⟩), (1727, ⟨0x0038, 0xc00f, false⟩), (1731, ⟨0x0038, 0xc00f, false⟩),
-  (1735, ⟨0x003c, 0xc00f, false⟩), (1738, ⟨0x003c, 0xc00f, true⟩), (1742, ⟨0x203c, 0xc00f, true⟩), (1744, ⟨0x203e, 0xc00f, true⟩),
+  (1735, ⟨0x003c, 0xc00f, false⟩), (1738, ⟨0x003c, 0xc00f, false⟩), (1742, ⟨0x203c, 0xc00f, false⟩), (1744, ⟨0x203e, 0xc00f, true⟩),
   (1746, ⟨0x203f, 0xc00f, true⟩), (1749, ⟨0x203f, 0xc00f, true⟩), (1753, ⟨0x203f, 0xc00f, true⟩), (1756, ⟨0x203f, 0xc00f, true⟩),
   (1762, ⟨0x203f, 0xc00f, true⟩), (1766, ⟨0x203f, 0xc00f, true⟩), (1770, ⟨0x203f, 0xc00f, true⟩), (1775, ⟨0x203f, 0xc00f, false⟩),
   (1778, ⟨0x203f, 0xc00f, true⟩), (1784, ⟨0x203f, 0xc00f, true⟩), (1788, ⟨0x203f, 0xc00f, true⟩), (1791, ⟨0x203f, 0xc00f, false⟩),
@@ -2354,42 +2604,42 @@ def mlkemCorePipelineCtInv : List (Nat × CtTaint) := [
   (20, ⟨0x00f4, 0x0000, true⟩), (23, ⟨0x00f4, 0x0000, true⟩), (27, ⟨0x00f4, 0x0000, true⟩), (30, ⟨0x10f4, 0x0000, true⟩),
   (33, ⟨0x30f4, 0x0000, true⟩), (36, ⟨0x30f4, 0x0000, true⟩), (39, ⟨0x30f4, 0x0000, true⟩), (42, ⟨0x30f4, 0x0000, true⟩),
   (47, ⟨0x30f4, 0x0000, true⟩), (49, ⟨0x30f6, 0x0000, true⟩), (54, ⟨0x3030, 0x0000, false⟩), (57, ⟨0x30b0, 0x0000, false⟩),
-  (60, ⟨0x30f0, 0x0000, false⟩), (67, ⟨0x30f0, 0x0000, true⟩), (72, ⟨0x30f4, 0x0000, true⟩), (74, ⟨0x30f6, 0x0000, true⟩),
+  (60, ⟨0x30f0, 0x0000, false⟩), (67, ⟨0x30f0, 0x0000, false⟩), (72, ⟨0x30f4, 0x0000, false⟩), (74, ⟨0x30f6, 0x0000, true⟩),
   (79, ⟨0x3030, 0x0000, false⟩), (82, ⟨0x30b0, 0x0000, false⟩), (85, ⟨0x30f0, 0x0000, false⟩), (90, ⟨0x30f4, 0x0000, false⟩),
   (92, ⟨0x30f6, 0x0000, true⟩), (97, ⟨0x3030, 0x0000, false⟩), (100, ⟨0x30b0, 0x0000, false⟩), (103, ⟨0x30f0, 0x0000, false⟩),
-  (110, ⟨0x30f0, 0x0000, true⟩), (115, ⟨0x30f4, 0x0000, true⟩), (117, ⟨0x30f6, 0x0000, true⟩), (122, ⟨0x3030, 0x0000, false⟩),
-  (125, ⟨0x3038, 0x0000, false⟩), (132, ⟨0x3038, 0x0000, true⟩), (135, ⟨0xb038, 0x0000, true⟩), (142, ⟨0xb038, 0x0000, true⟩),
-  (145, ⟨0xb138, 0x0000, true⟩), (152, ⟨0xb138, 0x0000, true⟩), (155, ⟨0xb338, 0x0000, true⟩), (157, ⟨0xb13a, 0x0000, true⟩),
+  (110, ⟨0x30f0, 0x0000, false⟩), (115, ⟨0x30f4, 0x0000, false⟩), (117, ⟨0x30f6, 0x0000, true⟩), (122, ⟨0x3030, 0x0000, false⟩),
+  (125, ⟨0x3038, 0x0000, false⟩), (132, ⟨0x3038, 0x0000, false⟩), (135, ⟨0xb038, 0x0000, false⟩), (142, ⟨0xb038, 0x0000, false⟩),
+  (145, ⟨0xb138, 0x0000, false⟩), (152, ⟨0xb138, 0x0000, false⟩), (155, ⟨0xb338, 0x0000, true⟩), (157, ⟨0xb13a, 0x0000, true⟩),
   (164, ⟨0xb13a, 0x0000, true⟩), (170, ⟨0xb13a, 0x0000, true⟩), (175, ⟨0xb13a, 0x0000, true⟩), (180, ⟨0xb13a, 0x0000, true⟩),
-  (183, ⟨0xb13a, 0x0000, false⟩), (190, ⟨0xb13a, 0x0000, false⟩), (193, ⟨0xb13a, 0x0000, false⟩), (196, ⟨0xb13a, 0x0000, false⟩),
-  (198, ⟨0xb13e, 0x0000, true⟩), (201, ⟨0xb13a, 0x0000, false⟩), (208, ⟨0xb13a, 0x0000, false⟩), (211, ⟨0xb13a, 0x0000, false⟩),
-  (216, ⟨0xb13a, 0x0000, false⟩), (221, ⟨0xb13a, 0x0000, false⟩), (224, ⟨0xb13a, 0x0000, false⟩), (227, ⟨0xb13a, 0x0000, false⟩),
-  (231, ⟨0xb13a, 0x0000, true⟩), (236, ⟨0xb13a, 0x0000, true⟩), (239, ⟨0xb13a, 0x0000, false⟩), (242, ⟨0xb1ba, 0x0000, false⟩),
+  (183, ⟨0xb13a, 0x0000, true⟩), (190, ⟨0xb13a, 0x0000, false⟩), (193, ⟨0xb13a, 0x0000, false⟩), (196, ⟨0xb13a, 0x0000, false⟩),
+  (198, ⟨0xb13e, 0x0000, true⟩), (201, ⟨0xb13a, 0x0000, true⟩), (208, ⟨0xb13a, 0x0000, true⟩), (211, ⟨0xb13a, 0x0000, true⟩),
+  (216, ⟨0xb13a, 0x0000, true⟩), (221, ⟨0xb13a, 0x0000, true⟩), (224, ⟨0xb13a, 0x0000, true⟩), (227, ⟨0xb13a, 0x0000, true⟩),
+  (231, ⟨0xb13a, 0x0000, true⟩), (236, ⟨0xb13a, 0x0000, true⟩), (239, ⟨0xb13a, 0x0000, true⟩), (242, ⟨0xb1ba, 0x0000, true⟩),
   (249, ⟨0xb1ba, 0x0000, true⟩), (252, ⟨0xb1fa, 0x0000, true⟩), (259, ⟨0xb1fa, 0x0000, true⟩), (262, ⟨0xb1fa, 0x0000, true⟩),
-  (264, ⟨0xb1fa, 0x0000, true⟩), (269, ⟨0xb038, 0x0000, false⟩), (273, ⟨0xb038, 0x0000, true⟩), (274, ⟨0xb018, 0x0000, true⟩),
-  (276, ⟨0x3018, 0x0000, true⟩), (278, ⟨0x3018, 0x0000, true⟩), (280, ⟨0x1018, 0x0000, true⟩), (282, ⟨0x0018, 0x0000, true⟩),
-  (283, ⟨0x0010, 0x0000, true⟩), (284, ⟨0x00f4, 0x0000, true⟩), (291, ⟨0x00f5, 0x0000, true⟩)
+  (264, ⟨0xb1fa, 0x0000, true⟩), (269, ⟨0xb038, 0x0000, false⟩), (273, ⟨0xb038, 0x0000, false⟩), (274, ⟨0xb018, 0x0000, false⟩),
+  (276, ⟨0x3018, 0x0000, false⟩), (278, ⟨0x3018, 0x0000, false⟩), (280, ⟨0x1018, 0x0000, false⟩), (282, ⟨0x0018, 0x0000, false⟩),
+  (283, ⟨0x0010, 0x0000, false⟩), (284, ⟨0x00f4, 0x0000, true⟩), (291, ⟨0x00f5, 0x0000, true⟩)
 ]
 
 def mldsaVerifyPipelineCtInv : List (Nat × CtTaint) := [
   (0, ⟨0x00f0, 0x0000, false⟩), (1, ⟨0x00f0, 0x0000, false⟩), (3, ⟨0x00f0, 0x0000, false⟩), (5, ⟨0x00f0, 0x0000, false⟩),
   (7, ⟨0x00f0, 0x0000, false⟩), (9, ⟨0x00f0, 0x0000, false⟩), (10, ⟨0x00f0, 0x0000, false⟩), (13, ⟨0x00f0, 0x0000, false⟩),
-  (17, ⟨0x00f0, 0x0000, true⟩), (20, ⟨0x10f0, 0x0000, true⟩), (23, ⟨0x30f0, 0x0000, true⟩), (26, ⟨0x30f0, 0x0000, true⟩),
-  (29, ⟨0x30f0, 0x0000, true⟩), (32, ⟨0x30f0, 0x0000, true⟩), (35, ⟨0x30f0, 0x0000, true⟩), (40, ⟨0x30f4, 0x0000, true⟩),
+  (17, ⟨0x00f0, 0x0000, false⟩), (20, ⟨0x10f0, 0x0000, false⟩), (23, ⟨0x30f0, 0x0000, false⟩), (26, ⟨0x30f0, 0x0000, false⟩),
+  (29, ⟨0x30f0, 0x0000, false⟩), (32, ⟨0x30f0, 0x0000, false⟩), (35, ⟨0x30f0, 0x0000, false⟩), (40, ⟨0x30f4, 0x0000, false⟩),
   (42, ⟨0x30f6, 0x0000, true⟩), (47, ⟨0x3030, 0x0000, false⟩), (50, ⟨0x30b0, 0x0000, false⟩), (53, ⟨0x30f0, 0x0000, false⟩),
-  (60, ⟨0x30f0, 0x0000, true⟩), (65, ⟨0x30f4, 0x0000, true⟩), (67, ⟨0x30f6, 0x0000, true⟩), (72, ⟨0x3030, 0x0000, false⟩),
+  (60, ⟨0x30f0, 0x0000, false⟩), (65, ⟨0x30f4, 0x0000, false⟩), (67, ⟨0x30f6, 0x0000, true⟩), (72, ⟨0x3030, 0x0000, false⟩),
   (75, ⟨0x30b0, 0x0000, false⟩), (78, ⟨0x30f0, 0x0000, false⟩), (83, ⟨0x30f4, 0x0000, false⟩), (85, ⟨0x30f6, 0x0000, true⟩),
-  (90, ⟨0x3030, 0x0000, false⟩), (93, ⟨0x30b0, 0x0000, false⟩), (96, ⟨0x30f0, 0x0000, false⟩), (103, ⟨0x30f0, 0x0000, true⟩),
-  (108, ⟨0x30f4, 0x0000, true⟩), (110, ⟨0x30f6, 0x0000, true⟩), (115, ⟨0x3030, 0x0000, false⟩), (118, ⟨0x3038, 0x0000, false⟩),
-  (125, ⟨0x3038, 0x0000, true⟩), (128, ⟨0x3138, 0x0000, true⟩), (135, ⟨0x3138, 0x0000, true⟩), (137, ⟨0x313a, 0x0000, true⟩),
+  (90, ⟨0x3030, 0x0000, false⟩), (93, ⟨0x30b0, 0x0000, false⟩), (96, ⟨0x30f0, 0x0000, false⟩), (103, ⟨0x30f0, 0x0000, false⟩),
+  (108, ⟨0x30f4, 0x0000, false⟩), (110, ⟨0x30f6, 0x0000, true⟩), (115, ⟨0x3030, 0x0000, false⟩), (118, ⟨0x3038, 0x0000, false⟩),
+  (125, ⟨0x3038, 0x0000, false⟩), (128, ⟨0x3138, 0x0000, false⟩), (135, ⟨0x3138, 0x0000, false⟩), (137, ⟨0x313a, 0x0000, true⟩),
   (144, ⟨0x313a, 0x0000, true⟩), (150, ⟨0x313a, 0x0000, true⟩), (154, ⟨0x313a, 0x0000, true⟩), (158, ⟨0x313a, 0x0000, true⟩),
   (161, ⟨0x313a, 0x0000, false⟩), (164, ⟨0x313a, 0x0000, false⟩), (167, ⟨0x313a, 0x0000, false⟩), (169, ⟨0x313e, 0x0000, true⟩),
-  (172, ⟨0x313a, 0x0000, false⟩), (179, ⟨0x313a, 0x0000, false⟩), (182, ⟨0x313a, 0x0000, false⟩), (185, ⟨0x313a, 0x0000, false⟩),
-  (189, ⟨0x313a, 0x0000, false⟩), (193, ⟨0x313a, 0x0000, true⟩), (198, ⟨0x313a, 0x0000, true⟩), (201, ⟨0x31ba, 0x0000, true⟩),
+  (172, ⟨0x313a, 0x0000, true⟩), (179, ⟨0x313a, 0x0000, true⟩), (182, ⟨0x313a, 0x0000, true⟩), (185, ⟨0x313a, 0x0000, true⟩),
+  (189, ⟨0x313a, 0x0000, true⟩), (193, ⟨0x313a, 0x0000, true⟩), (198, ⟨0x313a, 0x0000, true⟩), (201, ⟨0x31ba, 0x0000, true⟩),
   (208, ⟨0x31ba, 0x0000, true⟩), (211, ⟨0x31fa, 0x0000, true⟩), (218, ⟨0x31fa, 0x0000, true⟩), (221, ⟨0x31fa, 0x0000, true⟩),
-  (224, ⟨0x31f8, 0x0000, true⟩), (229, ⟨0x3038, 0x0000, false⟩), (233, ⟨0x3038, 0x0000, true⟩), (234, ⟨0x3018, 0x0000, true⟩),
-  (236, ⟨0x3018, 0x0000, true⟩), (238, ⟨0x3018, 0x0000, true⟩), (240, ⟨0x1018, 0x0000, true⟩), (242, ⟨0x0018, 0x0000, true⟩),
-  (243, ⟨0x0010, 0x0000, true⟩)
+  (224, ⟨0x31f8, 0x0000, true⟩), (229, ⟨0x3038, 0x0000, false⟩), (233, ⟨0x3038, 0x0000, false⟩), (234, ⟨0x3018, 0x0000, false⟩),
+  (236, ⟨0x3018, 0x0000, false⟩), (238, ⟨0x3018, 0x0000, false⟩), (240, ⟨0x1018, 0x0000, false⟩), (242, ⟨0x0018, 0x0000, false⟩),
+  (243, ⟨0x0010, 0x0000, false⟩)
 ]
 
 
@@ -2401,26 +2651,45 @@ def pubAeadMask : UInt16 := 0x00f6
 def pubKemMask  : UInt16 := 0x00f4
 def pubDsaMask  : UInt16 := 0x00f0
 
-/-- **Verified Bitmask CFG Constant-Time Proofs on ALL 4 Whole-Protocol Composed Symbols (by `rfl`):** -/
+/-- **Verified Bitmask CFG Constant-Time Checks on ALL 4 Whole-Protocol Composed Symbols
+(by `rfl`)**: acceptance is *conditional* on the declared call trust (`true` here) and, for
+`aeadOpen`, on the disclosed public-verdict PC `1538`. The link from these static
+checks to observed traces is `checkCtCfg_sound` in `NobleCtComposition`. -/
 theorem aeadSeal_ct_cfg_validates :
-    checkCtCfg aeadSealComposedInsts aeadSealCtInv ⟨pubAeadMask, 0, false⟩ [] = true := rfl
+    checkCtCfg aeadSealComposedInsts aeadSealCtInv ⟨pubAeadMask, 0, false⟩ [] true = true := rfl
 
 theorem aeadOpen_ct_cfg_validates_with_verdict :
-    checkCtCfg aeadOpenComposedInsts aeadOpenCtInv ⟨pubAeadMask, 0, false⟩ [1538] = true := rfl
+    checkCtCfg aeadOpenComposedInsts aeadOpenCtInv ⟨pubAeadMask, 0, false⟩ [1538] true = true := rfl
+
+/-- **Fail-closed default**: with `allowCalls = false`, the AEAD seal program is refused at its
+first `call rel32`; the same holds for the other three composed programs below. -/
+theorem aeadSeal_ct_cfg_calls_fail_closed :
+    checkCtCfg aeadSealComposedInsts aeadSealCtInv ⟨pubAeadMask, 0, false⟩ [] false = false := rfl
 
 /-- Honest disclosure: `aeadOpen` branches at PC 1538 on the 1-bit public accept/reject verdict
 returned by `noble_rfc8439_ct_verify` (`0` vs `-33`) to select decrypt vs full-length zero-wipe;
 therefore strict `verdictPcs = []` rejects `aeadOpen` fail-closed! -/
 theorem aeadOpen_strict_without_verdict_rejected :
-    checkCtCfg aeadOpenComposedInsts aeadOpenCtInv ⟨pubAeadMask, 0, false⟩ [] = false := rfl
+    checkCtCfg aeadOpenComposedInsts aeadOpenCtInv ⟨pubAeadMask, 0, false⟩ [] true = false := rfl
+
+theorem aeadOpen_ct_cfg_calls_fail_closed :
+    checkCtCfg aeadOpenComposedInsts aeadOpenCtInv ⟨pubAeadMask, 0, false⟩ [1538] false = false := rfl
 
 theorem mlkemCorePipeline_ct_cfg_validates :
-    checkCtCfg mlkemCorePipelineInsts mlkemCorePipelineCtInv ⟨pubKemMask, 0, false⟩ [] = true := rfl
+    checkCtCfg mlkemCorePipelineInsts mlkemCorePipelineCtInv ⟨pubKemMask, 0, false⟩ [] true = true := rfl
+
+theorem mlkemCorePipeline_ct_cfg_calls_fail_closed :
+    checkCtCfg mlkemCorePipelineInsts mlkemCorePipelineCtInv ⟨pubKemMask, 0, false⟩ [] false = false := rfl
 
 theorem mldsaVerifyPipeline_ct_cfg_validates :
-    checkCtCfg mldsaVerifyPipelineInsts mldsaVerifyPipelineCtInv ⟨pubDsaMask, 0, false⟩ [] = true := rfl
+    checkCtCfg mldsaVerifyPipelineInsts mldsaVerifyPipelineCtInv ⟨pubDsaMask, 0, false⟩ [] true = true := rfl
 
-/-! ### Universal Inductive Soundness of `checkCtCfg` (`checkCtCfg_sound`) -/
+theorem mldsaVerifyPipeline_ct_cfg_calls_fail_closed :
+    checkCtCfg mldsaVerifyPipelineInsts mldsaVerifyPipelineCtInv ⟨pubDsaMask, 0, false⟩ [] false = false := rfl
+
+/-! ### Relational agreement relation and the one-instruction leakage lemma
+
+The two-run soundness theorem `checkCtCfg_sound` in `NobleCtComposition` uses `CtTaintAgree`, monotonicity, and `ctStepInst_leak_eq`, which are its prerequisites. -/
 
 /-- Concrete agreement of two linked machine states `s1, s2` on all registers, tracked private
 stack spill slots `[rbpPub - 8*(i+1)]`, and flags marked public in `t : CtTaint`. -/
@@ -2455,8 +2724,8 @@ private theorem ctTaint_le_spillPub (a b : CtTaint) (hle : a.le b = true) (i : N
   · simp only [hi, ↓reduceIte, bne_iff_ne, ne_eq] at hb ⊢
     intro ha0
     apply hb
-    have h1 : (a.spills &&& b.spills) &&& ((1 : UInt16) <<< i.toUInt16) =
-        b.spills &&& ((1 : UInt16) <<< i.toUInt16) := by rw [hsp]
+    have h1 : (a.spills &&& b.spills) &&& spillBitL i =
+        b.spills &&& spillBitL i := by rw [hsp]
     rw [UInt16.and_assoc, UInt16.and_comm b.spills _, ← UInt16.and_assoc, ha0,
         UInt16.zero_and] at h1
     rw [UInt16.and_comm, ← h1]
@@ -2478,119 +2747,137 @@ theorem ctTaintAgree_mono {a b : CtTaint} {s1 s2 : RALinkedState}
    fun i hi hs => hag.2.1 i hi (ctTaint_le_spillPub a b hle i hs),
    fun hf => hag.2.2 (ctTaint_le_flags a b hle hf)⟩
 
-/-- **Single-Instruction Leakage-Equivalence Theorem (`ctStepInst_leak_eq`)**:
-Whenever `ctStepInst inst t allowVerdict = some post` and two states `s1, s2` at the same PC
-agree on `t` (and agree on the branch outcome if `inst` is an allowed public-verdict branch),
-the instruction-derived `NobleCtLeakageByteSem.instLeakEvents inst s1` and `instLeakEvents inst s2`
-are **IDENTICAL**! -/
-theorem ctStepInst_leak_eq (inst : LinkedX86Inst) (t post : CtTaint) (allowVerdict : Bool)
-    (s1 s2 : RALinkedState)
+/-- **Core (unguarded) single-instruction leakage equivalence**: identical to
+`ctStepInst_leak_eq` but without the `rbp` guard wrapper. -/
+theorem ctStepInstCore_leak_eq (inst : LinkedX86Inst) (t post : CtTaint)
+    (allowVerdict allowCalls : Bool) (s1 s2 : RALinkedState)
     (hpc : s1.pc = s2.pc)
-    (hstep : ctStepInst inst t allowVerdict = some post)
+    (hstep : ctStepInstCore inst t allowVerdict allowCalls = some post)
     (hag : CtTaintAgree t s1 s2)
     (hverdict : ∀ cc rel, inst = .base (.jccRel32 cc rel) → allowVerdict = true →
       evalCond cc s1.flags = evalCond cc s2.flags) :
     instLeakEvents inst s1 = instLeakEvents inst s2 := by
-  cases inst with
-  | callRel32 _ =>
-    dsimp only [ctStepInst] at hstep
-    split at hstep
-    · rename_i hrsp
-      simp only [instLeakEvents, hpc, hag.1 .rsp hrsp]
-    · cases hstep
-  | loadMemSub w dst base idx =>
-    dsimp only [ctStepInst] at hstep
-    split at hstep
-    · rename_i hbi
-      simp only [Bool.and_eq_true] at hbi
-      simp only [instLeakEvents, hpc, hag.1 base hbi.1, hag.1 idx hbi.2]
-    · cases hstep
-  | storeMemSub w base idx src =>
-    dsimp only [ctStepInst] at hstep
-    split at hstep
-    · rename_i hbi
-      simp only [Bool.and_eq_true] at hbi
-      simp only [instLeakEvents, hpc, hag.1 base hbi.1, hag.1 idx hbi.2]
-    · cases hstep
-  | bswap16Reg _ | bswap32Reg _ | bswap64Reg _ =>
-    simp only [instLeakEvents, hpc]
-  | loadSpillNeg128 _ =>
-    dsimp only [ctStepInst] at hstep
-    split at hstep
-    · rename_i hrbp; simp only [instLeakEvents, hpc, hag.1 .rbp hrbp]
-    · cases hstep
-  | storeSpillNeg128 _ =>
-    dsimp only [ctStepInst] at hstep
-    split at hstep
-    · rename_i hrbp; simp only [instLeakEvents, hpc, hag.1 .rbp hrbp]
-    · cases hstep
-  | loadSpill32 _ _ | storeSpill32 _ _ =>
-    simp [ctStepInst] at hstep
-  | base b =>
-    cases b with
-    | ret =>
-      dsimp only [ctStepInst] at hstep
-      split at hstep
-      · rename_i hrsp; simp only [instLeakEvents, hpc, hag.1 .rsp hrsp]
-      · cases hstep
-    | pushReg _ =>
-      dsimp only [ctStepInst] at hstep
+    cases inst with
+    | callRel32 _ =>
+      dsimp only [ctStepInstCore] at hstep
       split at hstep
       · rename_i hcond
         simp only [Bool.and_eq_true] at hcond
-        simp only [instLeakEvents, hpc, hag.1 .rsp hcond.1]
+        simp only [instLeakEvents, hpc, hag.1 .rsp hcond.2]
       · cases hstep
-    | popReg _ =>
-      dsimp only [ctStepInst] at hstep
-      split at hstep
-      · rename_i hcond
-        simp only [Bool.and_eq_true] at hcond
-        simp only [instLeakEvents, hpc, hag.1 .rsp hcond.1]
-      · cases hstep
-    | loadSpill _ _ =>
-      dsimp only [ctStepInst] at hstep
-      split at hstep
-      · rename_i hcond
-        simp only [Bool.and_eq_true] at hcond
-        simp only [instLeakEvents, hpc, hag.1 .rbp hcond.1.1.1]
-      · cases hstep
-    | storeSpill _ _ =>
-      dsimp only [ctStepInst] at hstep
-      split at hstep
-      · rename_i hcond
-        simp only [Bool.and_eq_true] at hcond
-        simp only [instLeakEvents, hpc, hag.1 .rbp hcond.1.1.1]
-      · cases hstep
-    | loadMemIdx _ base idx =>
-      dsimp only [ctStepInst] at hstep
+    | loadMemSub w dst base idx =>
+      dsimp only [ctStepInstCore] at hstep
       split at hstep
       · rename_i hbi
         simp only [Bool.and_eq_true] at hbi
         simp only [instLeakEvents, hpc, hag.1 base hbi.1, hag.1 idx hbi.2]
       · cases hstep
-    | storeMemIdx base idx _ =>
-      dsimp only [ctStepInst] at hstep
+    | storeMemSub w base idx src =>
+      dsimp only [ctStepInstCore] at hstep
       split at hstep
       · rename_i hbi
         simp only [Bool.and_eq_true] at hbi
         simp only [instLeakEvents, hpc, hag.1 base hbi.1, hag.1 idx hbi.2]
       · cases hstep
-    | jccRel32 cc rel =>
-      dsimp only [ctStepInst] at hstep
-      split at hstep
-      · rename_i hcond
-        simp only [Bool.or_eq_true] at hcond
-        cases hcond with
-        | inl hfl => simp only [instLeakEvents, hpc, hag.2.2 hfl]
-        | inr hv => simp only [instLeakEvents, hpc, hverdict cc rel rfl hv]
-      · cases hstep
-    | jmpRel32 _ => simp only [instLeakEvents, hpc]
-    | movRR _ _ | movImm64 _ _ | movImm32Z _ _ | movImm32S _ _ | xorSelf32 _
-    | aluRR _ _ _ | aluRI8 _ _ _ | aluRI32 _ _ _ | imulRR _ _
-    | shiftCl _ _ | shiftImm8 _ _ _ | cmpRR _ _ | cmpRI8 _ _ | cmpRI32 _ _
-    | testSelf _ | incReg _ | setccAl _ | movzxAl _ =>
+    | bswap16Reg _ | bswap32Reg _ | bswap64Reg _ =>
       simp only [instLeakEvents, hpc]
+    | loadSpillNeg128 _ =>
+      dsimp only [ctStepInstCore] at hstep
+      split at hstep
+      · rename_i hrbp; simp only [instLeakEvents, hpc, hag.1 .rbp hrbp]
+      · cases hstep
+    | storeSpillNeg128 _ =>
+      dsimp only [ctStepInstCore] at hstep
+      split at hstep
+      · rename_i hrbp; simp only [instLeakEvents, hpc, hag.1 .rbp hrbp]
+      · cases hstep
+    | loadSpill32 _ _ | storeSpill32 _ _ =>
+      simp [ctStepInstCore] at hstep
+    | base b =>
+      cases b with
+      | ret =>
+        dsimp only [ctStepInstCore] at hstep
+        split at hstep
+        · rename_i hrsp; simp only [instLeakEvents, hpc, hag.1 .rsp hrsp]
+        · cases hstep
+      | pushReg _ =>
+        dsimp only [ctStepInstCore] at hstep
+        split at hstep
+        · rename_i hcond
+          simp only [Bool.and_eq_true] at hcond
+          simp only [instLeakEvents, hpc, hag.1 .rsp hcond.1]
+        · cases hstep
+      | popReg _ =>
+        dsimp only [ctStepInstCore] at hstep
+        split at hstep
+        · rename_i hcond
+          simp only [Bool.and_eq_true] at hcond
+          simp only [instLeakEvents, hpc, hag.1 .rsp hcond.1]
+        · cases hstep
+      | loadSpill _ _ =>
+        dsimp only [ctStepInstCore] at hstep
+        split at hstep
+        · rename_i hcond
+          simp only [Bool.and_eq_true] at hcond
+          simp only [instLeakEvents, hpc, hag.1 .rbp hcond.1.1.1]
+        · cases hstep
+      | storeSpill _ _ =>
+        dsimp only [ctStepInstCore] at hstep
+        split at hstep
+        · rename_i hcond
+          simp only [Bool.and_eq_true] at hcond
+          simp only [instLeakEvents, hpc, hag.1 .rbp hcond.1.1.1]
+        · cases hstep
+      | loadMemIdx _ base idx =>
+        dsimp only [ctStepInstCore] at hstep
+        split at hstep
+        · rename_i hbi
+          simp only [Bool.and_eq_true] at hbi
+          simp only [instLeakEvents, hpc, hag.1 base hbi.1, hag.1 idx hbi.2]
+        · cases hstep
+      | storeMemIdx base idx _ =>
+        dsimp only [ctStepInstCore] at hstep
+        split at hstep
+        · rename_i hbi
+          simp only [Bool.and_eq_true] at hbi
+          simp only [instLeakEvents, hpc, hag.1 base hbi.1, hag.1 idx hbi.2]
+        · cases hstep
+      | jccRel32 cc rel =>
+        dsimp only [ctStepInstCore] at hstep
+        split at hstep
+        · rename_i hcond
+          simp only [Bool.or_eq_true] at hcond
+          cases hcond with
+          | inl hfl => simp only [instLeakEvents, hpc, hag.2.2 hfl]
+          | inr hv => simp only [instLeakEvents, hpc, hverdict cc rel rfl hv]
+        · cases hstep
+      | jmpRel32 _ => simp only [instLeakEvents, hpc]
+      | movRR _ _ | movImm64 _ _ | movImm32Z _ _ | movImm32S _ _ | xorSelf32 _
+      | aluRR _ _ _ | aluRI8 _ _ _ | aluRI32 _ _ _ | imulRR _ _
+      | shiftCl _ _ | shiftImm8 _ _ _ | cmpRR _ _ | cmpRI8 _ _ | cmpRI32 _ _
+      | testSelf _ | incReg _ | setccAl _ | movzxAl _ =>
+        simp only [instLeakEvents, hpc]
 
+
+/-- **Single-Instruction Leakage-Equivalence Theorem (`ctStepInst_leak_eq`)**:
+If the guarded transfer accepts `inst` and two states at the same PC agree on `t` (plus the
+branch outcome for an allowed public-verdict branch), the instruction-derived leakage events
+are identical. -/
+theorem ctStepInst_leak_eq (inst : LinkedX86Inst) (t post : CtTaint)
+    (allowVerdict allowCalls : Bool) (s1 s2 : RALinkedState)
+    (hpc : s1.pc = s2.pc)
+    (hstep : ctStepInst inst t allowVerdict allowCalls = some post)
+    (hag : CtTaintAgree t s1 s2)
+    (hverdict : ∀ cc rel, inst = .base (.jccRel32 cc rel) → allowVerdict = true →
+      evalCond cc s1.flags = evalCond cc s2.flags) :
+    instLeakEvents inst s1 = instLeakEvents inst s2 := by
+  cases hg : (ctWritesRbp inst && t.spills != 0) with
+  | true =>
+    simp only [ctStepInst, hg, if_true] at hstep
+    simp at hstep
+  | false =>
+    simp only [ctStepInst, hg, Bool.false_eq_true, if_false] at hstep
+    exact ctStepInstCore_leak_eq inst t post allowVerdict allowCalls s1 s2 hpc hstep hag hverdict
 /-! ============================================================================
     SECTION 5: Whole-Protocol Composed Refinement Summary, Fail-Closed Negative
                Controls & Constructive Non-Vacuity
@@ -2610,8 +2897,8 @@ theorem wholeProtocolAead_unbounded_refines_rfc8439
     (haadEq : aad.length = aadLen.toNat) (hptEq : pt.length = ptLen.toNat) :
     streamAeadSeal blockFn stepFn key nonce aad pt = aeadSeal key nonce aad pt ∧
     streamAeadOpen blockFn stepFn key nonce aad pt tag = aeadOpen key nonce aad pt tag ∧
-    checkCtCfg aeadSealComposedInsts aeadSealCtInv ⟨pubAeadMask, 0, false⟩ [] = true ∧
-    checkCtCfg aeadOpenComposedInsts aeadOpenCtInv ⟨pubAeadMask, 0, false⟩ [1538] = true :=
+    checkCtCfg aeadSealComposedInsts aeadSealCtInv ⟨pubAeadMask, 0, false⟩ [] true = true ∧
+    checkCtCfg aeadOpenComposedInsts aeadOpenCtInv ⟨pubAeadMask, 0, false⟩ [1538] true = true :=
   ⟨streamAeadSeal_refines_rfc8439 blockFn stepFn hcc hpoly key nonce aad pt aadLen ptLen haadBound hptBound haadEq hptEq,
    streamAeadOpen_refines_rfc8439 blockFn stepFn hcc hpoly key nonce aad pt tag aadLen ptLen haadBound hptBound haadEq hptEq,
    aeadSeal_ct_cfg_validates,
@@ -2667,7 +2954,7 @@ def secretBranchInv : List (Nat × CtTaint) := [
 ]
 
 theorem neg_composed_secret_branch_ct_rejected :
-    checkCtCfg secretBranchProg secretBranchInv ⟨pubKemMask, 0, false⟩ [] = false := rfl
+    checkCtCfg secretBranchProg secretBranchInv ⟨pubKemMask, 0, false⟩ [] false = false := rfl
 
 /-- **Constructive Non-Vacuity Witness (`whole_protocol_crypto_nonvacuous`)**:
 Exhibits concrete valid non-overlapping initial states, arbitrary poisoned stack memory
@@ -2703,6 +2990,84 @@ theorem whole_protocol_crypto_nonvacuous :
         poisonStack havoc (by decide) (by decide) with ⟨post, hex, hh, hrax, _⟩
     exact ⟨post, hex, hh, hrax⟩
 
+/-! ============================================================================
+    SECTION 7: Compositional Constant-Time Soundness Infrastructure
+    (frame-privacy domain, spill-slot geometry, and the per-instruction register
+    lemma used by the `checkCtCfg` soundness development)
+    ============================================================================ -/
+
+/-- Two distinct tracked spill slots are byte-disjoint (offsets `8..120`, `8`-aligned). -/
+theorem spill_slot_rangesDisjoint {rbp : BitVec 64} {i j : Nat} (hi : i < 16) (hj : j < 16)
+    (h : i ≠ j) :
+    rangesDisjoint (rbp - BitVec.ofNat 64 (8 * (i + 1))) 8
+      (rbp - BitVec.ofNat 64 (8 * (j + 1))) 8 := by
+  intro ka kb hka hkb heq
+  -- Cancel `rbp` and reduce to a Nat congruence between small offsets.
+  have h2 : BitVec.ofNat 64 ka + BitVec.ofNat 64 (8 * (j + 1)) =
+            BitVec.ofNat 64 kb + BitVec.ofNat 64 (8 * (i + 1)) := by
+    have h' := congrArg
+      (fun z => z + BitVec.ofNat 64 (8 * (i + 1)) + BitVec.ofNat 64 (8 * (j + 1))) heq
+    have hl : ((rbp - BitVec.ofNat 64 (8 * (i + 1))) + BitVec.ofNat 64 ka) +
+        BitVec.ofNat 64 (8 * (i + 1)) + BitVec.ofNat 64 (8 * (j + 1)) =
+        rbp + BitVec.ofNat 64 ka + BitVec.ofNat 64 (8 * (j + 1)) := by
+      rw [BitVec.add_assoc (rbp - BitVec.ofNat 64 (8 * (i + 1))) (BitVec.ofNat 64 ka)
+            (BitVec.ofNat 64 (8 * (i + 1))),
+          BitVec.add_comm (BitVec.ofNat 64 ka) (BitVec.ofNat 64 (8 * (i + 1))),
+          ← BitVec.add_assoc, BitVec.sub_add_cancel]
+    have hr : ((rbp - BitVec.ofNat 64 (8 * (j + 1))) + BitVec.ofNat 64 kb) +
+        BitVec.ofNat 64 (8 * (i + 1)) + BitVec.ofNat 64 (8 * (j + 1)) =
+        rbp + BitVec.ofNat 64 kb + BitVec.ofNat 64 (8 * (i + 1)) := by
+      rw [BitVec.add_assoc ((rbp - BitVec.ofNat 64 (8 * (j + 1))) + BitVec.ofNat 64 kb)
+            (BitVec.ofNat 64 (8 * (i + 1))) (BitVec.ofNat 64 (8 * (j + 1))),
+          BitVec.add_comm (BitVec.ofNat 64 (8 * (i + 1))) (BitVec.ofNat 64 (8 * (j + 1))),
+          ← BitVec.add_assoc,
+          BitVec.add_assoc (rbp - BitVec.ofNat 64 (8 * (j + 1))) (BitVec.ofNat 64 kb)
+            (BitVec.ofNat 64 (8 * (j + 1))),
+          BitVec.add_comm (BitVec.ofNat 64 kb) (BitVec.ofNat 64 (8 * (j + 1))),
+          ← BitVec.add_assoc, BitVec.sub_add_cancel]
+    rw [hl, hr] at h'
+    rw [BitVec.add_assoc, BitVec.add_assoc] at h'
+    exact Iff.mp (BitVec.add_right_inj (z := rbp)
+      (x := BitVec.ofNat 64 ka + BitVec.ofNat 64 (8 * (j + 1)))
+      (y := BitVec.ofNat 64 kb + BitVec.ofNat 64 (8 * (i + 1)))) h'
+  have h3 : ka + 8 * (j + 1) = kb + 8 * (i + 1) := by
+    have h4 := congrArg BitVec.toNat h2
+    simp only [BitVec.toNat_add, BitVec.toNat_ofNat] at h4
+    have hb1 : ka + 8 * (j + 1) < 2 ^ 64 := by omega
+    have hb2 : kb + 8 * (i + 1) < 2 ^ 64 := by omega
+    omega
+  omega
+
+/-- Byte-level frame privacy: every byte of every public tracked spill slot is outside all
+authorized `writable` ranges, for this state's frame base. -/
+def CtSpillPrivate (t : CtTaint) (s : RALinkedState) (writable : List MemRange) : Prop :=
+  ∀ i : Nat, i < 16 → t.spillPub i = true → ∀ j : Nat, j < 8 →
+    ∀ r ∈ writable, ¬ inRange ((s.regs .rbp - BitVec.ofNat 64 (8 * (i + 1))) +
+      BitVec.ofNat 64 j) r
+
+/-- Stronger per-call frame privacy: public spill-slot bytes are outside `writable`, outside the
+havoc'd child stack window, and outside the eight pushed return-address bytes. -/
+def CtCallSpillPrivate (t : CtTaint) (lc : RALinkedCallee) (s : RALinkedState)
+    (writable : List MemRange) : Prop :=
+  ∀ i : Nat, i < 16 → t.spillPub i = true → ∀ j : Nat, j < 8 →
+    let a := (s.regs .rbp - BitVec.ofNat 64 (8 * (i + 1))) + BitVec.ofNat 64 j
+    (∀ r ∈ writable, ¬ inRange a r) ∧
+    inStackRegionB (s.regs .rsp - 8#64) lc.contract.calleeStackBytes a = false ∧
+    (∀ k : Nat, k < 8 → a ≠ (s.regs .rsp - 8#64) + BitVec.ofNat 64 k)
+
+/-- Register-projection helper: a single-`dst` update preserves agreement for the post taint. -/
+theorem ctRegs_update_eq
+    {t post : CtTaint} {st1 st2 : RALinkedState} {dst : Gpr} {v1 v2 : BitVec 64}
+    (hag : CtTaintAgree t st1 st2)
+    (hv : post.regPub dst = true → v1 = v2)
+    (hmono : ∀ r, r ≠ dst → post.regPub r = true → t.regPub r = true) :
+    ∀ r, post.regPub r = true → updateReg st1.regs dst v1 r = updateReg st2.regs dst v2 r := by
+  intro r hr
+  by_cases h : r = dst
+  · subst h; rw [updateReg_eq, updateReg_eq]; exact hv hr
+  · rw [updateReg_ne _ _ h, updateReg_ne _ _ h]; exact hag.1 r (hmono r h hr)
+
+
 end NobleWholeProtocolCryptoByteProof
 
 /-! ============================================================================
@@ -2717,6 +3082,7 @@ end NobleWholeProtocolCryptoByteProof
 #print axioms NobleWholeProtocolCryptoByteProof.aeadOpen_encode_eq_chunks
 #print axioms NobleWholeProtocolCryptoByteProof.mlkemCorePipeline_encode_eq_chunks
 #print axioms NobleWholeProtocolCryptoByteProof.mldsaVerifyPipeline_encode_eq_chunks
+#print axioms NobleWholeProtocolCryptoByteProof.decode_placed_caller
 #print axioms NobleWholeProtocolCryptoByteProof.aeadSeal_decodes_all_422_insts
 #print axioms NobleWholeProtocolCryptoByteProof.aeadOpen_decodes_all_459_insts
 #print axioms NobleWholeProtocolCryptoByteProof.mlkemCorePipeline_decodes_all_79_insts
@@ -2745,5 +3111,12 @@ end NobleWholeProtocolCryptoByteProof
 #print axioms NobleWholeProtocolCryptoByteProof.neg_aeadSeal_tamper_call_rel32_fails
 #print axioms NobleWholeProtocolCryptoByteProof.neg_mlkemPipeline_tamper_call_rel32_fails
 #print axioms NobleWholeProtocolCryptoByteProof.neg_mldsaPipeline_tamper_call_rel32_fails
+#print axioms NobleWholeProtocolCryptoByteProof.aeadSeal_ct_cfg_calls_fail_closed
+#print axioms NobleWholeProtocolCryptoByteProof.aeadOpen_ct_cfg_calls_fail_closed
+#print axioms NobleWholeProtocolCryptoByteProof.mlkemCorePipeline_ct_cfg_calls_fail_closed
+#print axioms NobleWholeProtocolCryptoByteProof.mldsaVerifyPipeline_ct_cfg_calls_fail_closed
+#print axioms NobleWholeProtocolCryptoByteProof.ctStepInstCore_leak_eq
+#print axioms NobleWholeProtocolCryptoByteProof.spill_slot_rangesDisjoint
+#print axioms NobleWholeProtocolCryptoByteProof.ctRegs_update_eq
 #print axioms NobleWholeProtocolCryptoByteProof.neg_composed_secret_branch_ct_rejected
 #print axioms NobleWholeProtocolCryptoByteProof.whole_protocol_crypto_nonvacuous
