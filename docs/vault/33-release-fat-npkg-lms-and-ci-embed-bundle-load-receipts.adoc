@@ -1,0 +1,48 @@
+= Release Signs the Fat `.npkg`; CI Loads the Whole Bundle Through `noble-embed`
+:scope: noble
+:milestone: release-fat-npkg-lms-ci-embed-bundle-load
+:status: verified
+
+== 1. Gaps (Vault 32 §4, follow-up to audit F11 and F12)
+
+* The release packer signed `libnoble_crypto.npkg` and `libnoble_parse.npkg` but packed `libnoble_crypto_fat.npkg` with no approval. `noble-embed` could load the fat package only keyless, and only its AVX-512 slice, because the bundle's pins describe that slice alone. Under `PinnedLmsPublicKey` every slice was refused with `E_EMBED_LMS_MISSING_APPROVAL`.
+* No CI job built the release bundle and loaded it through `noble-embed`. That is how F11 and F12, shipped packages the Rust loader could not load, went unnoticed.
+
+== 2. Fix
+
+* `tools/noble-release/prepare-bundle-artifacts.mjs` packs the fat package once to read its section digests. It signs them as a `noble-lms-npkg-envelope/v1` from leaf `4` of the dev/CI key, then packs again with `--approval`. Leaves `0`..`3` stay with the crypto and parse packages, so no leaf is reused. The packer asserts that the second pack leaves every signed digest unchanged and sets the approval flag. The bundle manifest records the approval schema and leaf.
+* `tools/noble-crypto-so/iroh-bundle-hotswap.mjs` gains three functions:
+** `canonicalNpkgSigningMessage`, a byte-for-byte port of `canonical_npkg_lms_signing_message`;
+** `npkgSigningInputsFromHeader`;
+** `signNpkgEnvelope`.
+* The new example `crates/noble-embed/examples/verify_release_bundle.rs` loads an unpacked bundle through `noble-embed` and exits non-zero on any unexpected result. It runs `19` checks:
+** keyless, with the shipped pins: crypto (AVX-512 host), parse (AVX2 host), and the fat package's AVX-512 slice;
+** LMS, with `pins/dev-ci-lms-pubkey.json`: crypto (leaf `0`), parse (leaf `2`), and the fat package's x86_64-avx512vl, x86_64-avx2, aarch64-neon and wasm32 slices (leaf `4`);
+** rewritten copies of crypto and of the fat package's AVX-512 slice. One function starts with `xor eax, eax; ret` in both the executable text and the ELF. Every digest is recomputed: the symbol and slice entries in the metadata, the fat payload directory, the header's section digests, the approval's digest fields and the header hash. LMS refuses them with `E_EMBED_LMS_SIGNATURE_INVALID`, and the keyless pins refuse them with `E_EMBED_NPKG_SYMBOL_DIGEST_MISMATCH`. The loader runs its structural checks before authentication, so these codes mean each copy passed every other check first;
+** the same copies with the approval left as it was signed, refused with `E_EMBED_LMS_BINDING_MISMATCH`;
+** each package under a key with one bit of its Merkle root flipped, refused with `E_EMBED_LMS_SIGNATURE_INVALID`.
+* The new hosted CI job `release-bundle-embed` (ubuntu-24.04) runs independently of the other jobs. It builds release `noble-lower`, `noble-witness-check` and `noble-pack`, then builds the bundle and runs its six `verify-and-run.sh` gates. Last, it runs the example.
+
+== 3. Receipts
+
+* Rebuilt bundle: `verify-and-run.sh` passes `6/6` gates. The C loader `noble_npkg_open()` opens the signed fat package, and a 1-bit tamper of it is refused by both `noble-pack inspect-isa` and `noble_npkg_open()`.
+* `verify_release_bundle` on the rebuilt bundle: `19/19` PASS. The CI steps, rehearsed with release binaries: gates `6/6`, example `19/19`.
+* On a bundle built from `main` (`df193df`): `8` of `19` FAIL, all of them LMS checks on the fat package (`E_EMBED_LMS_MISSING_APPROVAL`). The `11` keyless, single-ISA and other-key checks pass.
+* Mutation checks, each killed:
+** The JS signing message drifts from the Rust loader's (the fat flag byte): `4` fat LMS checks fail with `E_EMBED_LMS_SIGNATURE_INVALID`.
+** The packer stops attaching the fat approval: the bundle build stops at the packer's own assertion.
+** The keyless pins stop comparing code digests: both rewritten copies are admitted under the pins.
+** The loader stops comparing the npkg envelope's fields with the header: the envelope-as-signed copy is refused for its signature, not its binding.
+** The loader stops comparing them and checks the signature over the envelope's own fields: the envelope-as-signed fat copy is admitted.
+* `cargo test --locked -p noble-embed`: `24` passed, `0` failed, `0` ignored.
+* `cargo clippy --no-deps -p noble-embed --example verify_release_bundle`: no findings in the example. `noble-embed` already has four, all predating this work: `manual_is_multiple_of` at `npkg.rs:1329`, and three in its unit tests.
+* `./scripts/check-tcb-hygiene.sh` `10/10` PASS; rule ledger PASS.
+
+== 4. Honest Boundaries Still Open
+
+* The bundled key is a deterministic dev/CI test key whose seed is in this repository. The fat package's signature shows that the release pipeline and the loader agree, not who built the package. Production signing needs a hardware-held key.
+* `noble-embed` is the only verifier that checks the fat package's signature. `noble-witness-check verify-npkg` refuses fat packages outright (`E_NPKG_UNKNOWN_FLAGS`, flag `0x20`), as it did before. `noble_npkg_open()` checks section hashes, which anyone can recompute, and not signatures.
+* The bundle ships keyless pins only for the fat package's AVX-512 slice, so its other slices load only under LMS. Per-slice pin files would close this.
+* The CI job proves the packages load; it does not run them. `verify-and-run.sh` runs the kernels the runner's CPU supports and skips the AVX-512 symbols on hosts without it.
+
+Upstream Friction: none
