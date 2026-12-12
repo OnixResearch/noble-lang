@@ -27,9 +27,18 @@
 #      with the shipped pins, LMS with the dev/CI key for both single-ISA packages and every
 #      native slice of the fat package, and rewritten copies refused.
 #   5. `literal-find-avx2` (ubuntu-24.04):
-#      Runs the `noble-lower` AVX2 literal-find template tests: spec recognition, byte pinning,
+#      Runs the `noble-lower` AVX2 literal-find template tests: spec recognition, byte pinning
+#      (including equality with the byte list the Lean proof module is about),
 #      and 6,000-call `PROT_NONE`-guarded silicon parity against the scalar regalloc build and the
 #      StoreWorld reference evaluator, with wrong-answer and read-past-len negative controls.
+#   6. `pcc-route-coverage` (ubuntu-24.04):
+#      Installs the official Lean 4.35.0 release (SHA-256 pinned tarball), rebuilds the regalloc
+#      base `.olean` closure outside the repository, then runs
+#      `bun scripts/pcc-route-coverage.mjs --check`: every `kernels/**/*.nssa` is compiled by
+#      `noble-lower` and offered to both zero-bespoke-Lean regalloc proof routes, and the
+#      outcome must equal the committed `verification/pcc-route-coverage.json`. Also compiles
+#      `NobleLiteralFindAvx2ByteProof.lean` and audits its axioms. DIAGNOSTIC ONLY
+#      (`trust_model: "unpinned-dev"`, Lean kernel alone): never a release-custody replay.
 
 name: Noble CI (Rust Workspace, Release Profile, Bun Verification & Verus Gate)
 
@@ -490,19 +499,98 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-noble-lfavx2-cargo-
 
-      - name: Run the literal-find AVX2 tests (exact 6 passed; 0 failed; 0 ignored; silicon parity must run)
+      - name: Run the literal-find AVX2 tests (exact 7 passed; 0 failed; 0 ignored; silicon parity must run)
         run: |
           out="$(cargo test --locked -p noble-lower --lib literal_find_avx2 -- --nocapture 2>&1 | tee /dev/stderr)"
           if printf '%s\n' "$out" | grep -q 'SKIP: host CPU lacks'; then
             echo "ERROR: runner lacks AVX2/POPCNT, so the guarded silicon parity did not run" >&2
             exit 1
           fi
-          if ! printf '%s\n' "$out" | grep -qE 'test result: ok\. 6 passed; 0 failed; 0 ignored;'; then
-            echo "ERROR: literal_find_avx2 tests did not report exactly 6 passed, 0 failed, 0 ignored" >&2
+          if ! printf '%s\n' "$out" | grep -qE 'test result: ok\. 7 passed; 0 failed; 0 ignored;'; then
+            echo "ERROR: literal_find_avx2 tests did not report exactly 7 passed, 0 failed, 0 ignored" >&2
             exit 1
           fi
           if ! printf '%s\n' "$out" | grep -qE '6000 guarded calls per kernel: 0 mismatches, 0 clobbers'; then
             echo "ERROR: guarded silicon parity receipt missing" >&2
+            exit 1
+          fi
+
+  pcc-route-coverage:
+    name: Automatic-proof route coverage ledger (every kernel x regalloc leaf + linked routes, Lean 4.35 diagnostic)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      LEAN_TARBALL_URL: https://github.com/leanprover/lean4/releases/download/v4.35.0/lean-4.35.0-linux.tar.zst
+      LEAN_TARBALL_SHA256: 7289597a44543246c9227b8cae501767e095ce17f6d448b95fc4a8dc97268f6d
+    steps:
+      - name: Check out source revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install stable
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - name: Set up pinned Bun 1.3.10
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.3.10
+
+      - name: Cache Cargo registry & build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-noble-routecov-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-noble-routecov-cargo-
+
+      - name: Install the official Lean 4.35.0 release (SHA-256 pinned tarball; diagnostic toolchain, not release custody)
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/lean"
+          curl -sSfL "$LEAN_TARBALL_URL" -o "$RUNNER_TEMP/lean.tar.zst"
+          echo "$LEAN_TARBALL_SHA256  $RUNNER_TEMP/lean.tar.zst" | sha256sum -c -
+          tar --zstd -xf "$RUNNER_TEMP/lean.tar.zst" -C "$RUNNER_TEMP/lean" --strip-components=1
+          rm -f "$RUNNER_TEMP/lean.tar.zst"
+          "$RUNNER_TEMP/lean/bin/lean" --version
+
+      - name: Build release noble-lower and noble-pcc-legacy from the exact commit
+        run: cargo build --locked --release -p noble-lower -p noble-pcc-legacy --bins
+
+      - name: Recompute the route coverage ledger and require it to equal the committed one
+        run: |
+          set -euo pipefail
+          # The base .olean closure is rebuilt from the checked-out sources on every run (no
+          # cross-run cache), into a directory outside the repository.
+          bun scripts/pcc-route-coverage.mjs \
+            --lean-bin "$RUNNER_TEMP/lean/bin/lean" \
+            --olean-dir "$RUNNER_TEMP/noble-routecov-oleans" \
+            --check
+
+      - name: Compile NobleLiteralFindAvx2ByteProof and audit every theorem's axioms
+        run: |
+          set -euo pipefail
+          bash scripts/lean-diagnostic-module-check.sh \
+            --lean-bin "$RUNNER_TEMP/lean/bin/lean" \
+            --olean-dir "$RUNNER_TEMP/noble-routecov-oleans" \
+            --module NobleLiteralFindAvx2ByteProof \
+            --expect-theorems 17
+
+      - name: Enforce zero stray .olean files in the repository
+        run: |
+          set -euo pipefail
+          stray="$(find . -name '*.olean' -not -path './target/*' | head -5)"
+          if [ -n "$stray" ]; then
+            echo "ERROR: stray .olean files in the repository:" >&2
+            echo "$stray" >&2
             exit 1
           fi
 

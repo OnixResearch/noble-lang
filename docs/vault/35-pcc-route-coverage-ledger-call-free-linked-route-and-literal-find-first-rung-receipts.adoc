@@ -1,0 +1,59 @@
+= Automatic-Proof Route Coverage Ledger, Call-Free Linked Route, and the Literal-Find Proof's First Rung
+:scope: noble
+:milestone: pcc-route-coverage
+:status: diagnostic (Lean 4.35 kernel only, `trust_model: "unpinned-dev"`); triple-kernel replay not run
+
+== 1. Why
+
+Running the zero-bespoke-Lean proof routes on `kernels/search/literal_find.nssa` showed three things nobody had measured: the optimized register-allocating back end emits code its own validator refuses, `break_if` has no reflective route, and nothing in CI offers the kernels in `kernels/` to the reflective verifiers at all. This note records the first measurement, the one routing change that followed from it, and the first Lean results for the AVX2 literal-find template.
+
+== 2. What Changed
+
+* *Call-free kernels may take the linked regalloc route* (`crates/noble-pcc-legacy/src/pcc_regalloc_cli.rs`). `verify-store-world-regalloc-pcc` used to choose its validator from `call_count()` alone, so a call-free program could only use the leaf validator `X86_64RegAllocSem`, which refuses fused compare-and-branch slots, frames over 120 bytes and dead ABI argument slots. It now also reads the alloc map's `schema` tag (`classify_regalloc_alloc_map_schema`: strict object, duplicate keys refused, unknown tags refused). A call-free program with a `noble-regalloc-linked-map/v1` map takes the linked path with an empty callee table; `validateRALinked_sound` is stated for any `StoreWorldProg`, so this is its zero-callee instance. No Lean file changed. The leaf path is untouched for leaf maps.
+* *Failures name the obligation that failed* (`classify_regalloc_lean_failure`). Lean prints `#print axioms` for every theorem even after an error, so the name `ra_linked_validates_closed` is in the output of every linked run, and the old substring rule reported a failed source safety check as `E_PCC_REGALLOC_BYTES_MISMATCH`. Linked failures are now classified from Lean's own "the left-hand side" diagnostics: `validateRALinked` failing is a byte mismatch; byte validation holding while `checkStoreWorldSafe[WithCallees]` fails is `E_PCC_STORE_WORLD_SAFETY_FAILED`. Other shapes keep the substring rules. The release runner's separate classifier was not changed.
+* *Coverage ledger* (`scripts/pcc-route-coverage.mjs`, `verification/pcc-route-coverage.json`). Every `kernels/**/*.nssa` is compiled with `compile-store-world-regalloc` (leaf) and with `--canonical-linked-pcc` (linked) and offered to the verifier. The ledger records, per kernel and route, the code size, the unoptimized `compile-store-world` size, and either `verified` or the exact rejection code. `--check` recomputes it and fails on any difference. A consumer proof whose process tree exceeds 5 GiB of resident memory is stopped and recorded as `over_budget`; a run that is killed or times out for any other reason aborts the script and is never recorded.
+* *CI job `pcc-route-coverage`* (hosted `ubuntu-24.04`): installs the official Lean 4.35.0 release from a SHA-256-pinned tarball, rebuilds the 12-module base closure outside the repository on every run, runs the ledger with `--check`, compiles `NobleLiteralFindAvx2ByteProof` and audits every theorem's axioms (`scripts/lean-diagnostic-module-check.sh`), and requires zero stray `.olean` files.
+* *Literal-find entry precondition.* `@pre writable_const 0 128` / `@pre writable_const 1 65536` said the caller provides two writable buffers, the haystack always 64 KiB. The kernel writes nothing and reads only `ctx[0, 72)` and `io[0, len)`. It is now `@pre readable_const 0 72` / `@pre readable_slice 1 3 65536`. Compiled bytes are identical (`raw_text_blake3` `d74fd8fc96d18ad9d088522642cb976f5fd082f68aa3ed8b040ba106140e3d64`); `ssa_blake3` changes to `8cf09df41352f98eef5f63f43f728b81786d40733caa8efea68997ed2745701d`. The guarded silicon harness now ends the 72-byte `ctx` at its guard page and maps both buffers read-only for the duration of each call. This supersedes the `ctx[0..128)` wording in note 34 §4.
+* *`NobleLiteralFindAvx2ByteProof.lean`* (new, imports `X86_64Avx2Sem` read-only): see §4.
+
+== 3. Receipts: Coverage (74 kernels)
+
+[cols="2,1,1,1,1"]
+|===
+| Route | Verified | Rejected | Over budget | Not compiled
+
+| `regalloc_leaf` (optimized, `X86_64RegAllocSem`) | 0 | 60 | 0 | 14
+| `regalloc_linked` (`--canonical-linked-pcc`, `X86_64RegAllocLinkedSem`) | 43 | 21 | 3 | 7
+|===
+
+* By directory, linked route: `os` 31/34, `crypto` 7/19, `nssa2` 2/5, `parse` 2/3, `data` 1/1, `gatekeeper` 0/2, `graph` 0/1, `nssa1` 0/8, `search` 0/1.
+* Size of the 43 verified kernels: 88,711 B linked, against 162,118 B for the unoptimized `compile-store-world` builds of the same kernels and 54,921 B for the optimized leaf builds that no route accepts.
+* Linked rejections: `E_PCC_STORE_WORLD_SAFETY_FAILED` 11 (bytes validate; the reflective source safety check does not reduce to `true`), `E_PCC_REGALLOC_UNSUPPORTED_CALLEE` 5, `E_PCC_REGALLOC_UNSUPPORTED_OP` 3 (`break_if`), `E_PCC_REGALLOC_ALLOC_MAP_INVALID` 2.
+* Over budget (5 GiB): `lms_verify`, `mcp_json_egress_gatekeeper`, `http1_req_parse`.
+* Not compiled: 7 kernels need a callee link table or store the script does not supply.
+* Leaf rejections: `E_PCC_REGALLOC_ALLOC_MAP_INVALID` 53 (frames over 120 bytes, dead ABI argument slots), `E_PCC_REGALLOC_UNSUPPORTED_OP` 7 (fused conditions, `break_if`).
+* First kernels through the new routing: `os_nvme_queue` (rejected before; verified, consumer proof 8.4 s) and `resp_cmd_router` (rejected before; verified, 20 s). Axioms `propext`, `Classical.choice`, `Quot.sound`.
+* Verifier time for the whole ledger on a 2-core host with a warm base closure: 1,045 s (about 17 minutes). Cold base closure build: about 10 minutes. `--check` against the committed ledger passes; with one verdict edited it fails and names the kernel.
+
+== 4. Receipts: Literal-Find Template in Lean
+
+`NobleLiteralFindAvx2ByteProof.lean`, 17 theorems, each by kernel evaluation (`decide +kernel`), axioms ⊆ `propext`, `Classical.choice`, `Quot.sound`; module compile about 100 s.
+
+* `literalFindAvx2_decodes`: the exact 412 bytes (BLAKE3 `9b4f325f81efc1088b9c385e41b51e9e9bdf28584bf36d511d89e9fed41f8886`) decode into 107 instructions of `X86_64Avx2Sem.decodeAvx2Program`.
+* `literalFindSpec`: the function to compute, stated independently of the `.nssa` source and of the machine code.
+* 13 witness theorems: bad `op`, `len > 65536`, needle length 0, 65 and with a nonzero high byte, haystack shorter than the needle, tail hit, tail miss, vector-loop hit, false candidate then hit in one 32-byte step, vector loop then tail hit, no match after the vector loop, and the 64-byte needle. In each, `execX86Avx2Abi` runs the bytes to a clean `ret` with `rax = literalFindSpec`, under `readable = [ctx[0, 72), io[0, len)]` and `writable = []`.
+* 2 fail-closed controls: one readable haystack byte fewer and the model refuses the run; byte `0x190` changed from `0xfe` to `0xfd` and the code returns `-3` where the specification says `-2`.
+* `noble-lower` test `lean_proof_module_is_about_these_exact_bytes` parses the Lean byte list and requires equality with `LITERAL_FIND_AVX2_TEXT`.
+* `cargo test -p noble-lower --lib literal_find_avx2`: 7 passed; 6,000 guarded calls per kernel with read-only buffers, 0 mismatches, 0 clobbers.
+
+== 5. Honest Boundaries Still Open
+
+* *Nothing here is release custody.* The Lean binary is the upstream 4.35.0 release, not the pinned Nix build; only Lean's own kernel checked these proofs. `nanoda_bin` (8 MiB stack), `con-ron` and `leanchecker-paranoid` were not run. The witness theorems reduce several hundred model steps each in the kernel and have not been tried against the 8 MiB stack limit.
+* *The universally quantified refinement theorem for the template is not proved.* The witnesses are evaluations of the model on 13 inputs.
+* *`break_if` still has no reflective route.* `NobleBoundedBreakSem.validateRABreakLinked_sound` validates bytes for break programs, but takes memory safety as a hypothesis; there is no reflective safety checker for `SWBreakStmt`, and the verifier does not emit that shape. `literal_find`, `blake3_streaming_tree` and `mlkem1024_acvp_codec` are refused.
+* *The reflective safety checker's abstract domain is the largest remaining gap on the linked route* (11 kernels, mostly crypto). `chacha20_block` indexes with `i << 2`; whether that is the cause in every failing kernel has not been established.
+* *The optimized leaf lowering is unproven for every kernel in `kernels/`.* The linked lowering is 62% larger than it on the 43 verified kernels.
+* *The ledger covers the regalloc routes only.* The baseline `verify-store-world-pcc` route and kernels that need callee stores are not exercised.
+* *Kiln was unreachable; no claim was held.* The ledger script is a single helper, not a Lattice DAG; Lattice was not available where it was written.
+
+Upstream Friction: none
