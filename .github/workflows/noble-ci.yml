@@ -37,7 +37,8 @@
 #      `bun scripts/pcc-route-coverage.mjs --check`: every `kernels/**/*.nssa` is compiled by
 #      `noble-lower` and offered to both zero-bespoke-Lean regalloc proof routes, and the
 #      outcome must equal the committed `verification/pcc-route-coverage.json`. Also compiles
-#      `NobleLiteralFindAvx2ByteProof.lean` and audits its axioms. DIAGNOSTIC ONLY
+#      `NobleLiteralFindAvx2ByteProof.lean` and audits its axioms, and runs
+#      `scripts/pcc-safety-diagnose.mjs` on one verified and one rejected kernel. DIAGNOSTIC ONLY
 #      (`trust_model: "unpinned-dev"`, Lean kernel alone): never a release-custody replay.
 
 name: Noble CI (Rust Workspace, Release Profile, Bun Verification & Verus Gate)
@@ -583,6 +584,17 @@ jobs:
             --olean-dir "$RUNNER_TEMP/noble-routecov-oleans" \
             --module NobleLiteralFindAvx2ByteProof \
             --expect-theorems 17
+
+      - name: Safety-checker diagnostic names the rejected statement (poly1305_mac) and passes a verified kernel (chacha20_block)
+        run: |
+          set -euo pipefail
+          out="$(bun scripts/pcc-safety-diagnose.mjs \
+            --lean-bin "$RUNNER_TEMP/lean/bin/lean" \
+            --olean-dir "$RUNNER_TEMP/noble-routecov-oleans" \
+            kernels/crypto/chacha20_block.nssa kernels/crypto/poly1305_mac.nssa 2>&1 || true)"
+          printf '%s\n' "$out"
+          printf '%s\n' "$out" | grep -q 'verified: nothing to diagnose'
+          printf '%s\n' "$out" | grep -q 'REJECTED: .*for-loop: the count has NO UPPER BOUND'
 
       - name: Enforce zero stray .olean files in the repository
         run: |

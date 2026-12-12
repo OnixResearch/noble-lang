@@ -1116,6 +1116,9 @@ pub fn run_verify_store_world_regalloc_pcc_with_role_policy(
             olean_paths_vec.push(&staged_callees_dir);
         }
 
+        // Written BEFORE Lean runs: a rejected proof's module is exactly what needs inspecting
+        // (`scripts/pcc-safety-diagnose.sh`). The file is output only; nothing reads it back.
+        write_out_lean_if_requested(out_lean.as_deref(), &rendered.lean_source)?;
         let diag_out = run_regalloc_diagnostic_lean_and_audit(RegallocDiagLeanRun {
             resolved_lean_bin: &resolved_lean_bin,
             lean_binary_sha256: &lean_binary_sha256,
@@ -1133,7 +1136,6 @@ pub fn run_verify_store_world_regalloc_pcc_with_role_policy(
             timeout_ms,
             trust,
         })?;
-        write_out_lean_if_requested(out_lean.as_deref(), &rendered.lean_source)?;
 
         return Ok((
             VerifyStoreWorldRegallocPccReceipt {
@@ -1290,6 +1292,8 @@ pub fn run_verify_store_world_regalloc_pcc_with_role_policy(
         format!("{mod_name}.regalloc_elf_validates"),
         format!("{mod_name}.regalloc_elf_sound"),
     ];
+    // Written BEFORE Lean runs, so that a rejected proof's module can be inspected.
+    write_out_lean_if_requested(out_lean.as_deref(), &lean_src)?;
     let diag_out = run_regalloc_diagnostic_lean_and_audit(RegallocDiagLeanRun {
         resolved_lean_bin: &resolved_lean_bin,
         lean_binary_sha256: &lean_binary_sha256,
@@ -1307,7 +1311,6 @@ pub fn run_verify_store_world_regalloc_pcc_with_role_policy(
         timeout_ms,
         trust,
     })?;
-    write_out_lean_if_requested(out_lean.as_deref(), &lean_src)?;
 
     Ok((
         VerifyStoreWorldRegallocPccReceipt {
