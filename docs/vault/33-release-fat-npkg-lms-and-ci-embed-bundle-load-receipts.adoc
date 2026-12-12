@@ -21,7 +21,7 @@
 ** rewritten copies of crypto and of the fat package's AVX-512 slice. One function starts with `xor eax, eax; ret` in both the executable text and the ELF. Every digest is recomputed: the symbol and slice entries in the metadata, the fat payload directory, the header's section digests, the approval's digest fields and the header hash. LMS refuses them with `E_EMBED_LMS_SIGNATURE_INVALID`, and the keyless pins refuse them with `E_EMBED_NPKG_SYMBOL_DIGEST_MISMATCH`. The loader runs its structural checks before authentication, so these codes mean each copy passed every other check first;
 ** the same copies with the approval left as it was signed, refused with `E_EMBED_LMS_BINDING_MISMATCH`;
 ** each package under a key with one bit of its Merkle root flipped, refused with `E_EMBED_LMS_SIGNATURE_INVALID`.
-* The new hosted CI job `release-bundle-embed` (ubuntu-24.04) runs independently of the other jobs. It builds release `noble-lower`, `noble-witness-check` and `noble-pack`, then builds the bundle and runs its six `verify-and-run.sh` gates. Last, it runs the example.
+* The new hosted CI job `release-bundle-embed` (ubuntu-24.04) runs independently of the other jobs. It installs `clang` and `lld`, which the bundle's wasm32 slice needs, and builds release `noble-lower`, `noble-witness-check` and `noble-pack`. Then it builds the bundle and runs its six `verify-and-run.sh` gates. Last, it runs the example.
 
 == 3. Receipts
 
@@ -37,6 +37,7 @@
 * `cargo test --locked -p noble-embed`: `24` passed, `0` failed, `0` ignored.
 * `cargo clippy --no-deps -p noble-embed --example verify_release_bundle`: no findings in the example. `noble-embed` already has four, all predating this work: `manual_is_multiple_of` at `npkg.rs:1329`, and three in its unit tests.
 * `./scripts/check-tcb-hygiene.sh` `10/10` PASS; rule ledger PASS.
+* The job's first CI run stopped at the bundle build: the hosted image has no `ld.lld`. It now installs `clang` and `lld` first.
 
 == 4. Honest Boundaries Still Open
 
