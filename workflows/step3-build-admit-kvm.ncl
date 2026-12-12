@@ -98,7 +98,7 @@ let prologue =
   "set -eu; "
   ++ "REPO=\"${NOBLE_REPO_ROOT:-$PWD}\"; cd \"$REPO\"; "
   ++ "OUT_ROOT=\"${NOBLE_STEP3_OUT_DIR:-artifacts/step3}\"; "
-  ++ "PCC=\"${NOBLE_PCC_BIN:-target/release/noble-pcc}\"; "
+  ++ "PCC=\"${NOBLE_PCC_LEGACY_BIN:-target/release/noble-pcc-legacy}\"; "
   ++ "LOWER=\"${NOBLE_LOWER_BIN:-target/release/noble-lower}\"; "
   ++ "SYNTH=\"${NOBLE_SYNTH_CHECK_BIN:-target/release/noble-synth-check}\"; "
 in

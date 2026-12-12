@@ -150,12 +150,12 @@ jobs:
             echo "ERROR: TCB violation — noble-witness-check depends on noble-lower, noble-research, noble-pcc-legacy, or noble-embed!" >&2
             exit 1
           fi
-          out_wc="$(cargo test --locked -p noble-witness-check 2>&1 | tee /dev/stderr)"
-          if ! printf '%s\n' "$out_wc" | grep -qE 'test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored;'; then
-            echo "ERROR: noble-witness-check tests did not execute with >=1 passed, 0 failed, 0 ignored" >&2
-            exit 1
-          fi
-          echo "PASS: noble-witness-check passed all tests with zero compiler/legacy/embed dependencies"
+          out_wc="$(cargo test --locked -p noble-witness-check -- --format pretty 2>&1 | tee /dev/stderr)"
+          grep -Fq 'verify_npkg_positive_static_and_live_triple_kernel_replay_plus_all_tamper_controls ... ok' <<<"$out_wc"
+          echo "PASS: standalone package controls; live certified export runs on the pinned proof host"
+
+      - name: Check coverage and provenance refusals
+        run: bash scripts/test-gate-coverage-controls.sh
 
       - name: Enforce Wave 3-7 Anneal pre-flight, Option B facade, Kernel Arena & CNSA 2.0 machine-byte proof integration gates
         run: |
@@ -172,8 +172,8 @@ jobs:
             --test mldsa87_poly_option_b_proof \
             --test mlkem1024_poly_option_b_proof
 
-      - name: Build release noble-pcc, noble-witness-check, noble-lower, and noble-synth-check binaries for release-profile & Step 3 gates
-        run: cargo build --locked --release -p noble-pcc -p noble-witness-check -p noble-lower --bins
+      - name: Build release verifiers, compiler and synth checker for release-profile & Step 3 gates
+        run: cargo build --locked --release -p noble-pcc -p noble-pcc-legacy -p noble-witness-check -p noble-lower --bins
 
       - name: Enforce Step 3 noble-synth-check zero-embedded-source blindness, 10,000-case differential parity & generic --dossier gate
         run: |
@@ -202,15 +202,17 @@ jobs:
       - name: Run required End-to-End Release Profile & Claim Registry Gate (verify-release-profile + check-claim-registry)
         env:
           NOBLE_PCC_BIN: ${{ github.workspace }}/target/release/noble-pcc
+          NOBLE_PCC_LEGACY_BIN: ${{ github.workspace }}/target/release/noble-pcc-legacy
           NOBLE_LOWER_BIN: ${{ github.workspace }}/target/release/noble-lower
         run: bun scripts/verify-release-claims.mjs --check-only
 
-      - name: Upload release noble-pcc and noble-lower binary artifacts
+      - name: Upload both release verifiers and noble-lower
         uses: actions/upload-artifact@v4
         with:
           name: noble-pcc-release
           path: |
             target/release/noble-pcc
+            target/release/noble-pcc-legacy
             target/release/noble-lower
           if-no-files-found: error
           retention-days: 1
@@ -232,12 +234,12 @@ jobs:
           name: noble-pcc-release
           path: target/release
 
-      - name: Verify downloaded noble-pcc and noble-lower binaries are executable
+      - name: Verify downloaded verifiers and noble-lower are executable
         run: |
-          chmod +x target/release/noble-pcc target/release/noble-lower
-          test -x target/release/noble-pcc
-          test -x target/release/noble-lower
-          ls -la target/release/noble-pcc target/release/noble-lower
+          for exe in target/release/noble-pcc target/release/noble-pcc-legacy target/release/noble-lower; do
+            chmod +x "$exe"
+            test -x "$exe"
+          done
 
       - name: Set up pinned Bun 1.3.10
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
@@ -297,9 +299,9 @@ jobs:
           fi
           echo "PASS: all 4 bundled skills listed cleanly with zero host-local paths"
 
-      - name: Run D2 Linkset Solver verification suite (live JS<->Rust noble-pcc interop)
+      - name: Run D2 Linkset Solver verification suite (live JS<->Rust noble-pcc-legacy interop)
         env:
-          NOBLE_PCC_BIN: ${{ github.workspace }}/target/release/noble-pcc
+          NOBLE_PCC_LEGACY_BIN: ${{ github.workspace }}/target/release/noble-pcc-legacy
         run: bun tools/noble-linkset/verify-linkset-solve.mjs
 
       - name: Run Pure-Noble Browser WASM Unikernel MVP suite
@@ -370,6 +372,7 @@ jobs:
       - name: Verify downloaded artifacts pass End-to-End Release Profile & Claim Registry Gate
         env:
           NOBLE_PCC_BIN: ${{ github.workspace }}/target/release/noble-pcc
+          NOBLE_PCC_LEGACY_BIN: ${{ github.workspace }}/target/release/noble-pcc-legacy
           NOBLE_LOWER_BIN: ${{ github.workspace }}/target/release/noble-lower
         run: bun scripts/verify-release-claims.mjs --check-only
 
@@ -569,6 +572,8 @@ jobs:
       - name: Recompute the route coverage ledger and require it to equal the committed one
         run: |
           set -euo pipefail
+          bun test scripts/pcc-route-binding.test.mjs tools/noble-release/prepare-bundle-artifacts.test.mjs
+          bun scripts/check-full-parser-refinement.mjs --check --strict-release-claim --noble-lower target/release/noble-lower
           # The base .olean closure is rebuilt from the checked-out sources on every run (no
           # cross-run cache), into a directory outside the repository.
           bun scripts/pcc-route-coverage.mjs \
@@ -634,8 +639,8 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Build release noble-pcc and noble-lower binaries from exact commit
-        run: cargo build --locked --release --bin noble-pcc --bin noble-lower
+      - name: Build release noble-pcc, noble-pcc-legacy and noble-lower binaries from exact commit
+        run: cargo build --locked --release --bin noble-pcc --bin noble-pcc-legacy --bin noble-lower
 
       - name: Enforce R5 NVMe v2 & Step 2 Composed Auth NVMe Dual-Spec Dossier freeze & 100% mutation kill-rate gates
         run: |
@@ -645,6 +650,7 @@ jobs:
       - name: Execute mandatory live triple-kernel connected NVMe + Step 2 composed admission + post-admission QEMU KVM ObservedRun (zero silent skip)
         env:
           NOBLE_PCC_BIN: ${{ github.workspace }}/target/release/noble-pcc
+          NOBLE_PCC_LEGACY_BIN: ${{ github.workspace }}/target/release/noble-pcc-legacy
           NOBLE_LOWER_BIN: ${{ github.workspace }}/target/release/noble-lower
         run: |
           set -euo pipefail
@@ -675,7 +681,7 @@ jobs:
           bash scripts/test-r5-composed-nvme-kvm.sh \
             --elf "$ADMITTED_ELF" \
             --admitted-receipt "$ADMISSION_JSON" \
-            --noble-pcc-bin "$NOBLE_PCC_BIN" \
+            --noble-pcc-bin "$NOBLE_PCC_LEGACY_BIN" \
             --replay-admission \
             --verify-tamper-control \
             --out-json "$KVM_JSON"
@@ -712,7 +718,7 @@ jobs:
             assert.equal(kvm.qemu_trace_sq1_doorbell_count, 1);
             assert.equal(kvm.qemu_trace_cq1_doorbell_count, 1);
             console.log("PASS: commit-bound post-admission ObservedRun QEMU KVM verified on immutable admitted ELF", adm.image_blake3, "commit", headCommit);
-          ' "$ADMISSION_JSON" "$KVM_JSON" "$ADMITTED_ELF" "$NOBLE_PCC_BIN"
+          ' "$ADMISSION_JSON" "$KVM_JSON" "$ADMITTED_ELF" "$NOBLE_PCC_LEGACY_BIN"
 
       - name: Upload retained Step 2 admission receipt and post-admission KVM ObservedRun artifacts
         uses: actions/upload-artifact@v4
@@ -725,31 +731,33 @@ jobs:
 
       - name: Execute EVERY mandatory pinned Nix Lean 4.35 triple-kernel ignored test by exact name (zero silent skips)
         env:
+          NOBLE_PCC_LEGACY_BIN: ${{ github.workspace }}/target/release/noble-pcc-legacy
           NOBLE_PCC_BIN: ${{ github.workspace }}/target/release/noble-pcc
           NOBLE_LOWER_BIN: ${{ github.workspace }}/target/release/noble-lower
         run: |
           set -euo pipefail
           run_exact_ignored() {
-            local test_name="$1"
+            local test_name="$1" crate="${2:-noble-pcc}"
             echo "=== [SELF-HOSTED NIX TRIPLE-KERNEL] $test_name ==="
             local out
-            out="$(cargo test --locked --release -p noble-pcc --lib -- --ignored --exact --nocapture "$test_name" 2>&1 | tee /dev/stderr)"
+            out="$(cargo test --locked --release -p "$crate" --lib -- --ignored --exact --nocapture "$test_name" 2>&1 | tee /dev/stderr)"
             if ! printf '%s\n' "$out" | grep -qE 'test result: ok\. 1 passed; 0 failed; 0 ignored;'; then
               echo "ERROR: Expected exact 'test result: ok. 1 passed; 0 failed; 0 ignored;' for $test_name" >&2
               exit 1
             fi
           }
-          run_exact_ignored release::check::tests::kill_a_valid_proof_of_wrong_theorem_denied_fail_closed
-          run_exact_ignored release::check::tests::kill_b_sealed_custody_rejects_tampered_source_tampered_cache_cli_override_and_dirty_stage
-          run_exact_ignored release::check::tests::kill_c_and_d_live_certify_nanoda_paranoid_denial_and_revalidation_distinction
-          run_exact_ignored release::check::tests::kill_e_bogus_eq_tautology_theorems_rejected_by_export_dag
-          run_exact_ignored release::check::tests::live_triple_kernel_certify_all_five_families
-          run_exact_ignored pcc_store_world_regalloc::tests::regalloc_linked_wide_spill_boundary_e2e_triple_kernel_and_negative_controls
-          run_exact_ignored pcc_store_world_regalloc::tests::regalloc_linked_os_step_root_composed_e2e_triple_kernel
-          run_exact_ignored pcc_store_world_regalloc::tests::regalloc_linked_sw_import_id_e2e_triple_kernel_and_cli_v2_revalidation
-          run_exact_ignored pcc_report::tests::s1_live_producer_to_pcc_report_and_linkset_v2_leaf_roundtrip
-          run_exact_ignored pcc_report::tests::s2_live_r5_composed_authorized_nvme_triple_kernel_admission_and_revalidation
-          run_exact_ignored pcc_report::tests::s3_live_r5_authorized_nvme_submit_candidate_a_and_alt_and_negative_controls
+          run_exact_ignored pcc_regalloc_cli::tests::leaf_release_custody_is_refused_before_certification noble-pcc-legacy
+          run_exact_ignored release::check::tests::kill_a_valid_proof_of_wrong_theorem_denied_fail_closed noble-pcc-legacy
+          run_exact_ignored release::check::tests::kill_b_sealed_custody_rejects_tampered_source_tampered_cache_cli_override_and_dirty_stage noble-pcc-legacy
+          run_exact_ignored release::check::tests::kill_c_and_d_live_certify_nanoda_paranoid_denial_and_revalidation_distinction noble-pcc-legacy
+          run_exact_ignored release::check::tests::kill_e_bogus_eq_tautology_theorems_rejected_by_export_dag noble-pcc-legacy
+          run_exact_ignored release::check::tests::live_triple_kernel_certify_four_families_and_refuse_leaf_regalloc noble-pcc-legacy
+          run_exact_ignored pcc_regalloc_cli::tests::regalloc_linked_wide_spill_boundary_e2e_triple_kernel_and_negative_controls noble-pcc-legacy
+          run_exact_ignored pcc_regalloc_cli::tests::regalloc_linked_os_step_root_composed_e2e_triple_kernel noble-pcc-legacy
+          run_exact_ignored pcc_regalloc_cli::tests::regalloc_linked_sw_import_id_e2e_triple_kernel_and_cli_v2_revalidation noble-pcc-legacy
+          run_exact_ignored pcc_report::tests::s1_live_producer_to_pcc_report_and_linkset_v2_leaf_roundtrip noble-pcc-legacy
+          run_exact_ignored r5_release_profile::tests::s2_live_r5_composed_authorized_nvme_triple_kernel_admission_and_revalidation noble-pcc-legacy
+          # Candidate A/B admission and crossed negative controls use the dedicated CLI step below.
           run_exact_ignored release::option_b_sandbox::tests::kill_optb_escape_read_etc_hostname
           run_exact_ignored release::option_b_sandbox::tests::kill_optb_escape_read_host_workspace_file
           run_exact_ignored release::option_b_sandbox::tests::kill_optb_escape_write_outside_scratch
@@ -760,9 +768,9 @@ jobs:
           run_exact_ignored release::option_b_sandbox::tests::kill_optb_dos_oversized_export_quota
           run_exact_ignored release::option_b_sandbox::tests::positive_control_optb_live_sandbox_verify_and_triple_kernel_replay
 
-      - name: Execute Step 3 Day-30 North Star live admission, crossed A/B negative controls & 14/14 post-admission QEMU KVM acceptance on BOTH Candidate A and Blind Cross-Family AI Impl B using the SAME noble-pcc binary
+      - name: Execute Step 3 Day-30 North Star live admission, crossed A/B negative controls & 14/14 post-admission QEMU KVM acceptance on BOTH Candidate A and Blind Cross-Family AI Impl B using the SAME noble-pcc-legacy binary
         env:
-          NOBLE_PCC_BIN: ${{ github.workspace }}/target/release/noble-pcc
+          NOBLE_PCC_BIN: ${{ github.workspace }}/target/release/noble-pcc-legacy
           NOBLE_LOWER_BIN: ${{ github.workspace }}/target/release/noble-lower
         run: |
           set -euo pipefail
@@ -839,8 +847,24 @@ jobs:
       - name: Compile and triple-kernel verify all 3 CNSA 2.0 PQC Lean modules (NoblePqcLmsSem, NobleMlKem1024Sem, NobleMlDsa87Sem)
         run: bash scripts/verify-pqc-ci.sh --mode lean-triple-kernel
 
+      - name: Verify a real StoreWorld package and refuse missing proof inputs
+        run: |
+          set -euo pipefail
+          name=live_certified_symbol_round_trip_requires_receipt_export_and_entry_witness
+          cargo test --locked -p noble-witness-check --test witness_check_cli -- --format pretty --ignored --exact "$name" | tee /dev/stderr | grep -F "$name ... ok"
+
       - name: Enforce static TCB hygiene & zero-.olean gate after replay
         run: ./scripts/check-tcb-hygiene.sh
+
+  proof-boundary-replay:
+    name: Replay parser, BLAKE3, linked crypto and leakage proof roots
+    runs-on: [self-hosted, linux, x64, nix]
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - run: bash scripts/verify-pqc-ci.sh --mode proof-boundaries
 
   lattice-workflow-dag-gate:
     name: Typed Nickel Lattice DAG Gates (anneal-certify-pipeline + generic-synth-spec-breaker + step3-build-admit-kvm)
@@ -852,8 +876,16 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Build release noble-pcc, noble-lower, and noble-synth-check binaries for Lattice DAG
-        run: cargo build --locked --release -p noble-pcc -p noble-lower --bins
+      - name: Build release profile verifier, noble-lower, and noble-synth-check binaries for Lattice DAG
+        run: cargo build --locked --release -p noble-pcc-legacy -p noble-lower --bins
+
+      - name: Check proof replay and distance workflow definitions
+        run: |
+          set -euo pipefail
+          for dag in workflows/noble-proof-replay.ncl workflows/noble-levenshtein.ncl; do
+            nickel typecheck "$dag"
+            nickel export "$dag" > /dev/null
+          done
 
       - name: Typecheck, export, import, and inspect authority of Anneal+Noble Certification Pipeline Lattice DAG (workflows/anneal-certify-pipeline.ncl)
         run: |
@@ -891,7 +923,7 @@ jobs:
             --allow-local-effects \
             --env "NOBLE_REPO_ROOT=$PWD" \
             --env "NOBLE_STEP3_OUT_DIR=$LDIR/out" \
-            --env "NOBLE_PCC_BIN=$PWD/target/release/noble-pcc" \
+            --env "NOBLE_PCC_LEGACY_BIN=$PWD/target/release/noble-pcc-legacy" \
             --env "NOBLE_LOWER_BIN=$PWD/target/release/noble-lower" \
             --env "NOBLE_SYNTH_CHECK_BIN=$PWD/target/release/noble-synth-check" \
             --output json

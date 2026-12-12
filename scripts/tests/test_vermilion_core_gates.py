@@ -22,6 +22,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
+from pathlib import Path
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 REPORT_MODULE = os.path.join(REPO_ROOT, "scripts", "lib", "vermilion_core_report.py")
@@ -229,17 +230,18 @@ class VerifyVermilionCoreControls(unittest.TestCase):
             "check_exit": "0",
             "audit_exit": "0",
         }
-        os.makedirs(meta["mod_dir"] + "/gen", exist_ok=True)
-        open(os.path.join(meta["mod_dir"], "extent_math.ir.sexp"), "w").write("(function (id 0))\n")
-        open(os.path.join(meta["mod_dir"], "gen", "extent_math.json"), "w").write(
+        mod_dir = Path(meta["mod_dir"])
+        (mod_dir / "gen").mkdir(parents=True, exist_ok=True)
+        (mod_dir / "extent_math.ir.sexp").write_text("(function (id 0))\n")
+        (mod_dir / "gen" / "extent_math.json").write_text(
             json.dumps({"obligations": [{"namespace": "fn_a", "name": "o1"}], "refused": []})
         )
-        open(os.path.join(meta["mod_dir"], "check.json"), "w").write(
+        (mod_dir / "check.json").write_text(
             json.dumps({"$message_type": "vrml_check_complete"}) + "\n"
         )
-        open(os.path.join(results, "extent_math.meta.json"), "w").write(json.dumps(meta))
+        Path(results, "extent_math.meta.json").write_text(json.dumps(meta))
         whole_ir = os.path.join(fixture.root, "whole.ir.sexp")
-        open(whole_ir, "w").write("(function (id 0))\n")
+        Path(whole_ir).write_text("(function (id 0))\n")
         report = vermilion_core_report.build_report(
             fixture.root,
             results,

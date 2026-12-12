@@ -23,6 +23,11 @@
 #              `unpermitted_axiom_hard_error: true`, `unsafe_permit_all_axioms: false`)
 #            - `con-ron --verified --jobs=1`
 #            - `leanchecker-paranoid --fresh --verbose <Mod>`
+#
+#   --mode proof-boundaries [--lean-bin-dir <DIR>]
+#       Same checks for parser, BLAKE3, linked execution, leakage and byte distance.
+#   --mode byte-levenshtein [--lean-bin-dir <DIR>]
+#       Only the byte edit, 64-bit word and algorithm proofs, plus native test vectors.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -32,7 +37,7 @@ LEAN_BIN_DIR="${NOBLE_LEAN_BIN_DIR:-/nix/store/kwvw84h9r7w0q40d3cm5xgfz0rpv7yzc-
 
 usage() {
   cat >&2 <<'EOF'
-Usage: scripts/verify-pqc-ci.sh --mode <hosted|lean-triple-kernel> [--noble-lower <PATH>] [--lean-bin-dir <DIR>]
+Usage: scripts/verify-pqc-ci.sh --mode <hosted|lean-triple-kernel|proof-boundaries|byte-levenshtein> [--noble-lower <PATH>] [--lean-bin-dir <DIR>]
 EOF
   exit 2
 }
@@ -65,7 +70,7 @@ while [ $# -gt 0 ]; do
 done
 
 if [ -z "$MODE" ]; then
-  echo "ERROR: --mode <hosted|lean-triple-kernel> is required" >&2
+  echo "ERROR: --mode is required" >&2
   usage
 fi
 
@@ -217,9 +222,24 @@ run_lean_triple_kernel() {
   mkdir -p "$olean_dir"
 
   local pqc_mods=(NoblePqcLmsSem NobleMlKem1024Sem NobleMlDsa87Sem)
+  local distance=(NobleByteEdit NobleMyersWord NobleByteLevenshtein)
+  if [ "$MODE" = byte-levenshtein ]; then
+    pqc_mods=("${distance[@]}")
+  elif [ "$MODE" = proof-boundaries ]; then
+    # NobleTransformInputs contains only definitions, imported by both runs.
+    pqc_mods=(
+      "${distance[@]}"
+      NobleReflectiveParseByteProof Aarch64Blake3ByteProof
+      NobleFullParserRefinement NobleFullParserExecution
+      NobleWholeProtocolCryptoByteProof NobleProtocolSuccess NobleProtocolExecution NobleProtocolVectors
+      NobleCtCfgEdge NobleCtNonCall NobleCtCallReturn NobleCtComposition
+      NobleNttCheckpoints NobleProtocolPath NobleTransformCall
+      NobleKemTransformRuns NobleDsaTransformRuns NobleProtocolCoefficients NobleProtocolComplete
+    )
+  fi
 
-  # Compute exact topological import closure dynamically from the 3 PQC modules.
-  mapfile -t compile_order < <(python3 - "$proofs_dir" "${pqc_mods[@]}" <<'PY'
+  # Propagate discovery failures instead of losing them to process substitution.
+  python3 - "$proofs_dir" "${pqc_mods[@]}" > "$WORK_DIR/modules" <<'PY'
 import os, re, sys
 
 proofs_dir = sys.argv[1]
@@ -260,20 +280,19 @@ for r in roots:
 for mod in order:
     print(mod)
 PY
-)
-
+  mapfile -t compile_order < "$WORK_DIR/modules"
   echo "=== [PQC-CI lean-triple-kernel] Compiling ${#compile_order[@]} Lean modules into out-of-tree temp dir ==="
   for mod in "${compile_order[@]}"; do
     echo "  [lean] compiling ${mod}.lean"
     PATH="$LEAN_BIN_DIR:$PATH" LEAN_PATH="$olean_dir" \
-      "$lean_bin" -R "$proofs_dir" -o "$olean_dir/${mod}.olean" "$proofs_dir/${mod}.lean"
+      "$lean_bin" -j 4 -s 65536 -R "$proofs_dir" -o "$olean_dir/${mod}.olean" "$proofs_dir/${mod}.lean"
   done
 
   for mod in "${pqc_mods[@]}"; do
     echo "=== [PQC-CI lean-triple-kernel] Auditing & triple-kernel verifying ${mod} ==="
 
     # 1. Extract all exported (non-private) theorem declarations in the module.
-    mapfile -t fq_thms < <(python3 - "$proofs_dir/${mod}.lean" <<'PY'
+    python3 - "$proofs_dir/${mod}.lean" > "$WORK_DIR/roots" <<'PY'
 import re, sys
 
 lean_path = sys.argv[1]
@@ -311,10 +330,30 @@ for raw_line in cleaned.splitlines():
 if not thms:
     raise SystemExit(f"ERROR: found 0 exported theorems in {lean_path}")
 
+# Require these endpoints in the independent kernel export, not just the Lean
+# import. A checked prefix, decoder or gate cannot substitute for a full run.
+required = {
+    'NobleFullParserExecution.lean': ('NobleFullParserExecution',
+        ('http_accept', 'http_reject', 'dns_accept', 'dns_reject', 'check_sound')),
+    'NobleProtocolVectors.lean': ('NobleProtocolExecution', ('seal_sample', 'open_sample')),
+    'NobleProtocolComplete.lean': ('NobleProtocolExecution.Checkpoints', ('kem_sample', 'dsa_sample')),
+    'NobleCtComposition.lean': ('NobleWholeProtocolCryptoByteProof',
+        ('checkCtCfg_sound', 'placed_protocol_checked', 'differing_child_trace_refuses_composition')),
+    'NobleByteLevenshtein.lean': ('NobleByteLev',
+        ('myers_optimal', 'scalar_optimal', 'all_pairs', 'pair_count', 'bounded_cell', 'scratch_budget')),
+}
+module = lean_path.rsplit('/', 1)[-1]
+if module in required:
+    namespace, names = required[module]
+    for name in names:
+        root = f'{namespace}.{name}'
+        if root not in thms:
+            raise SystemExit(f"ERROR: missing required theorem in {module}: {root}")
+
 for t in thms:
     print(t)
 PY
-)
+    mapfile -t fq_thms < "$WORK_DIR/roots"
     echo "  [theorems] ${mod}: ${#fq_thms[@]} exported theorems"
 
     # 2. Verify `#print axioms` on EVERY exported theorem is strictly ⊆ {propext, Classical.choice, Quot.sound}.
@@ -322,12 +361,51 @@ PY
     local ax_out="$WORK_DIR/CheckAxioms_${mod}.out"
     {
       echo "import ${mod}"
+      # Typecheck the conclusions, not just the presence of the names.
+      if [ "$mod" = NobleProtocolComplete ]; then
+        echo 'open NobleProtocolExecution NobleProtocolExecution.Checkpoints'
+        echo 'example : Complete kemZero 4669 := kem_sample'
+        echo 'example : Complete dsaZero 3896 := dsa_sample'
+      elif [ "$mod" = NobleProtocolVectors ]; then
+        echo 'open NobleProtocolExecution'
+        echo 'example : Complete (aeadVector false false) 1123 := seal_sample'
+        echo 'example : Complete (aeadVector true false) 1141 := open_sample'
+      elif [ "$mod" = NobleFullParserExecution ]; then
+        cat <<'LEAN'
+open NobleFullParserExecution NobleFullParserRefinement
+example : ExampleRun .http http1NoHeaderBytes := http_accept
+example : ExampleRun .http http1BadVersionBytes := http_reject
+example : ExampleRun .dns dnsHeaderOnlyPkt := dns_accept
+example : ExampleRun .dns NobleParseFastByteProof.dnsSelfLoopPkt := dns_reject
+LEAN
+      elif [ "$mod" = NobleCtComposition ]; then
+        cat <<'LEAN'
+open NobleWholeProtocolCryptoByteProof
+example {c : CtSite} {bit h g a b x y tr ur n m}
+    (checked : c.Checked) (contracts : c.Contracts)
+    (sa : c.Safe bit h a) (sb : c.Safe bit g b)
+    (aa : a.pc = c.base) (bb : b.pc = c.base)
+    (la : a.halted = false) (lb : b.halted = false) (ag : CtTaintAgree c.entry a b)
+    (ra : c.Run h n a x tr) (rb : c.Run g m b y ur)
+    (hx : x.halted = true) (hy : y.halted = true) : n = m ∧ tr = ur :=
+  checkCtCfg_sound checked contracts sa sb aa bb la lb ag ra rb hx hy
+LEAN
+      elif [ "$mod" = NobleByteLevenshtein ]; then
+        cat <<'LEAN'
+open NobleByteLev
+example (x y : List UInt8) : Align x y (myers x y) ∧ ∀ c, Align x y c → myers x y ≤ c := myers_optimal x y
+example (x y : List UInt8) : Align x y (scalar x y) ∧ ∀ c, Align x y c → scalar x y ≤ c := scalar_optimal x y
+example (xs : List (List UInt8)) : pairs (shorterFirst myers) xs = pairs D xs ∧
+    pairs (shorterFirst scalar) xs = pairs D xs := all_pairs xs
+example (xs : List (List UInt8)) : (pairs D xs).length = xs.length * (xs.length - 1) / 2 := pair_count D xs
+LEAN
+      fi
       for thm in "${fq_thms[@]}"; do
         echo "#print axioms ${thm}"
       done
     } > "$ax_lean"
     PATH="$LEAN_BIN_DIR:$PATH" LEAN_PATH="$olean_dir" \
-      "$lean_bin" -R "$WORK_DIR" "$ax_lean" > "$ax_out" 2>&1
+      "$lean_bin" -R "$WORK_DIR" "$ax_lean" > "$ax_out" 2>&1 || { cat "$ax_out" >&2; exit 1; }
 
     python3 - "$ax_out" "${fq_thms[@]}" <<'PY'
 import re, sys
@@ -339,22 +417,23 @@ allowed = {"propext", "Classical.choice", "Quot.sound"}
 with open(out_path, encoding="utf-8") as f:
     text = f.read()
 
+# Lean 4.35 wraps long axiom lists. Consume each entire record, including
+# continuations, rather than treating a line break as the end of the list.
+record = re.compile(r"'([^\n]+)' (?:does not depend on any axioms|depends on axioms:\s*\[([^\]]+)\])")
 seen = set()
-for line in text.splitlines():
-    s = line.strip()
-    m_none = re.match(r"^'([^']+)' does not depend on any axioms$", s)
-    if m_none:
-        seen.add(m_none.group(1))
-        continue
-    m_dep = re.match(r"^'([^']+)' depends on axioms:\s*\[([^\]]*)\]$", s)
-    if m_dep:
-        thm = m_dep.group(1)
-        axs = [a.strip() for a in m_dep.group(2).split(',') if a.strip()]
-        bad = [a for a in axs if a not in allowed]
+pos = 0
+for match in record.finditer(text):
+    thm, names = match.groups()
+    if text[pos:match.start()].strip() or thm in seen or thm not in expected:
+        raise SystemExit(f"ERROR: unexpected or duplicate axiom record: {text[pos:match.end()]}")
+    pos = match.end()
+    seen.add(thm)
+    if names is not None:
+        bad = set(a.strip() for a in names.split(',')) - allowed
         if bad:
-            raise SystemExit(f"ERROR: theorem `{thm}` uses forbidden axiom(s): {bad}")
-        seen.add(thm)
-        continue
+            raise SystemExit(f"ERROR: theorem `{thm}` uses forbidden axiom(s): {sorted(bad)}")
+if text[pos:].strip():
+    raise SystemExit(f"ERROR: unexpected axiom output: {text[pos:]}")
 
 missing = sorted(expected - seen)
 if missing:
@@ -392,7 +471,7 @@ EOF
     (
       ulimit -s 8192
       "$nanoda_bin" "$nanoda_cfg"
-    ) > "$nanoda_out" 2>&1
+    ) > "$nanoda_out" 2>&1 || { cat "$nanoda_out" >&2; exit 1; }
     if ! grep -qE 'Checked [1-9][0-9]* declarations with no errors' "$nanoda_out"; then
       echo "ERROR: nanoda_bin (8 MiB stack) did not report positive declaration check for ${mod}:" >&2
       cat "$nanoda_out" >&2
@@ -403,7 +482,7 @@ EOF
     # 5. Kernel 2: `con-ron --verified --jobs=1`.
     local con_ron_out="$WORK_DIR/${mod}.con_ron.out"
     local con_ron_err="$WORK_DIR/${mod}.con_ron.err"
-    "$con_ron_bin" --verified --jobs=1 "$export_file" > "$con_ron_out" 2> "$con_ron_err"
+    "$con_ron_bin" --verified --jobs=1 "$export_file" > "$con_ron_out" 2> "$con_ron_err" || { cat "$con_ron_err" >&2; exit 1; }
     if [ -s "$con_ron_err" ]; then
       # con-ron prints an informational stderr line when Nat.mul/Nat.add grounding declarations
       # are hoisted ahead of pinned Nat operations; reject ANY other stderr output fail-closed.
@@ -428,13 +507,19 @@ EOF
     # 6. Kernel 3: `leanchecker-paranoid --fresh --verbose <Mod>`.
     local paranoid_out="$WORK_DIR/${mod}.paranoid.out"
     PATH="$LEAN_BIN_DIR:$PATH" LEAN_PATH="$olean_dir" \
-      "$paranoid_bin" --fresh --verbose "$mod" > "$paranoid_out" 2>&1
+      "$paranoid_bin" --fresh --verbose "$mod" > "$paranoid_out" 2>&1 || { cat "$paranoid_out" >&2; exit 1; }
     if ! grep -qF "replaying ${mod} with --fresh" "$paranoid_out"; then
       echo "ERROR: leanchecker-paranoid missing expected replay sentinel for ${mod}:" >&2
       cat "$paranoid_out" >&2
       exit 1
     fi
     echo "  [leanchecker-paranoid --fresh OK] ${mod} verified"
+    if [ "$mod" = NobleByteLevenshtein ]; then
+      local bench="$ROOT/verification/levenshtein"
+      LEAN_PATH="$olean_dir" "$lean_bin" --run "$bench/corpus.lean" > "$WORK_DIR/corpus.h"
+      cmp "$WORK_DIR/corpus.h" "$bench/corpus.h"
+      echo '  [distance] native fixture agrees with both Lean models'
+    fi
   done
 
   # Ensure ZERO `.olean` files touched the repo.
@@ -445,18 +530,18 @@ EOF
     exit 1
   fi
 
-  echo "PASS: PQC-CI lean-triple-kernel mode (3/3 modules verified by Lean 4.35 + nanoda_bin 8 MiB + con-ron --verified + leanchecker-paranoid --fresh; 0 stray .olean)"
+  echo "PASS: PQC-CI $MODE mode (${#pqc_mods[@]}/${#pqc_mods[@]} modules verified by Lean 4.35 + nanoda_bin 8 MiB + con-ron --verified + leanchecker-paranoid --fresh; 0 stray .olean)"
 }
 
 case "$MODE" in
   hosted)
     run_hosted
     ;;
-  lean-triple-kernel)
+  lean-triple-kernel|proof-boundaries|byte-levenshtein)
     run_lean_triple_kernel
     ;;
   *)
-    echo "ERROR: invalid --mode '$MODE' (expected 'hosted' or 'lean-triple-kernel')" >&2
+    echo "ERROR: invalid --mode '$MODE'" >&2
     usage
     ;;
 esac
