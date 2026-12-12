@@ -11,7 +11,8 @@
  *      SP 800-208 LMS signed + keyless `pins/parse-spec-pins.json`)
  *   3. `lib/libnoble_crypto_fat.npkg` (4-ISA multi-ISA fat `.npkg` packed via
  *      `noble-pack fat-pack` under ONE canonical `spec_id`:
- *      `x86_64-avx512vl` + `x86_64-avx2` + `aarch64-neon` + `wasm32`)
+ *      `x86_64-avx512vl` + `x86_64-avx2` + `aarch64-neon` + `wasm32`,
+ *      SP 800-208 LMS signed as a `noble-lms-npkg-envelope/v1` over every section digest)
  *
  * Also writes:
  *   - `<stage-dir>/pins/dev-ci-lms-pubkey.json` (honestly labeled dev/CI test key)
@@ -46,7 +47,9 @@ import {
 } from "../noble-crypto-so/build-so.mjs";
 import {
   loadWitnessSelfDisclosure,
+  npkgSigningInputsFromHeader,
   signBoundaryPackageEnvelope,
+  signNpkgEnvelope,
   signSymbolReceiptBundle,
   TestLmsSigner,
 } from "../noble-crypto-so/iroh-bundle-hotswap.mjs";
@@ -365,7 +368,8 @@ try {
   const disclosure = loadWitnessSelfDisclosure(witnessBin);
 
   // Deterministic dev/CI SP 800-208 LMS_SHAKE_M32_H5 signer (explicitly labeled non-HSM).
-  // Leaves 0..1 -> libnoble_crypto.npkg, leaves 2..3 -> libnoble_parse.npkg (ZERO leaf reuse).
+  // Leaves 0..1 -> libnoble_crypto.npkg, leaves 2..3 -> libnoble_parse.npkg,
+  // leaf 4 -> libnoble_crypto_fat.npkg (ZERO leaf reuse).
   const signer = new TestLmsSigner(
     Uint8Array.from({ length: 16 }, (_, i) => (i * 11 + 3) & 0xff),
     Uint8Array.from({ length: 32 }, (_, i) => (i * 17 + 5) & 0xff),
@@ -877,23 +881,40 @@ try {
   fs.writeFileSync(fatCfgPath, JSON.stringify(fatCfg, null, 2) + "\n");
 
   const fatNpkgOutPath = path.join(libDir, "libnoble_crypto_fat.npkg");
-  const fatPackRun = spawnSync(
-    packBin,
-    ["fat-pack", "--config", fatCfgPath, "--output", fatNpkgOutPath],
-    { encoding: "utf8" },
-  );
-  assert.equal(
-    fatPackRun.status,
-    0,
-    `noble-pack fat-pack failed:\n${fatPackRun.stdout}\n${fatPackRun.stderr}`,
-  );
-  const fatPackInfo = JSON.parse(fatPackRun.stdout);
+  const runFatPack = (extraArgs) => {
+    const run = spawnSync(
+      packBin,
+      ["fat-pack", "--config", fatCfgPath, ...extraArgs, "--output", fatNpkgOutPath],
+      { encoding: "utf8" },
+    );
+    assert.equal(run.status, 0, `noble-pack fat-pack failed:\n${run.stdout}\n${run.stderr}`);
+    return JSON.parse(run.stdout);
+  };
+
+  // Sign the whole fat container (leaf 4). A `noble-lms-npkg-envelope/v1` signs every section
+  // digest, so pack once without an approval to learn them, then pack again with the envelope:
+  // the approval section is all the second pack adds, and every signed digest must come out equal.
+  runFatPack([]);
+  const fatSigningInputs = npkgSigningInputsFromHeader(new Uint8Array(fs.readFileSync(fatNpkgOutPath)));
+  assert.equal(fatSigningInputs.is_fat_multi_isa, true);
+  const fatEnv = signNpkgEnvelope(signer, 4, fatSigningInputs);
+  const fatEnvPath = path.join(scratchDir, "fat-lms-envelope.json");
+  fs.writeFileSync(fatEnvPath, JSON.stringify(fatEnv, null, 2) + "\n");
+
+  const fatPackInfo = runFatPack(["--approval", fatEnvPath]);
   assert.equal(fatPackInfo.is_fat_multi_isa, true);
   assert.equal(fatPackInfo.slice_count, 4);
   assert.equal(fatPackInfo.spec_id, manifest.spec_id);
   const fatNpkgBytes = new Uint8Array(fs.readFileSync(fatNpkgOutPath));
   const fatNpkgBlake3 = blake3Hex(fatNpkgBytes);
   assert.equal(fatPackInfo.npkg_blake3, fatNpkgBlake3);
+  assert.deepEqual(
+    npkgSigningInputsFromHeader(fatNpkgBytes),
+    fatSigningInputs,
+    "fat .npkg section digests changed when its LMS approval was attached",
+  );
+  const fatFlags = new DataView(fatNpkgBytes.buffer, fatNpkgBytes.byteOffset).getUint32(12, true);
+  assert.ok((fatFlags & (1 << 2)) !== 0, "fat .npkg is missing its LMS approval section");
 
   // Self-verify `noble-pack inspect-isa` across all 4 ISA profiles + host detection
   for (const profile of ["x86_64-avx512vl", "x86_64-avx2", "aarch64-neon", "wasm32"]) {
@@ -964,6 +985,8 @@ try {
           isa_profiles: fatPackInfo.isa_profiles,
           symbol_count: fatPackInfo.symbol_count,
           host_detected_isa: hostInspJson.selected_isa_profile,
+          lms_approval_schema: fatEnv.schema,
+          lms_leaf_index_q: fatEnv.lms_leaf_index_q,
         },
         dev_ci_pubkey: "pins/dev-ci-lms-pubkey.json",
       },
