@@ -11,7 +11,8 @@ use noble_ssa::nssa_call_ir::{Blake3Hex, BuiltinCalleeKind, CalleeRegistry, Load
 use noble_ssa::nssa_store_world_ir::{
     compute_portable_store_world_prog_blake3, resolve_and_validate_builtin_callee, MemRegionClass,
     ResolvedStoreWorldCallee, ResolvedSwImport, StoreWidth, StoreWorldCalleeOrigin,
-    StoreWorldCalleeRecord, StoreWorldCalleeStore, StoreWorldSsaProgram, StoreWorldStmt,
+    StoreWorldCalleeRecord, StoreWorldCalleeStore, StoreWorldEntryPre, StoreWorldSsaProgram,
+    StoreWorldStmt,
     UnifiedStoreWorldCallee,
 };
 use noble_ssa::os_roles::{
@@ -217,6 +218,24 @@ pub const PINNED_REGALLOC_LINKED_SEMANTICS_BLAKE3: &str =
     "218d4f48bd7c9ccb0bf69356905e6060bedc8c0f2a1a4eeed2976ac9a6f47014";
 pub const REGALLOC_LEAN_CHUNK_BYTES: usize = 32;
 pub const DEFAULT_REGALLOC_INDEPENDENT_KERNEL_TIMEOUT_MS: u64 = 300_000;
+/// Exact diagnostic for a leaf (`X86_64RegAllocSem`) program that accesses a memory region class
+/// the leaf semantics does not model. Only `Ram` is modelled; MMIO volatile accesses require a
+/// volatile-aware machine model and are refused at the leaf boundary.
+pub const E_PCC_REGALLOC_VOLATILE_UNSUPPORTED: &str = "E_PCC_REGALLOC_VOLATILE_UNSUPPORTED";
+/// Exact diagnostic for a release request on the leaf register-allocation route.
+///
+/// `X86_64RegAllocSem.regalloc_elf_sound` executes the exact ELF bytes and compares the final
+/// machine state with `evalRegAllocSource` of the *lowered* `RegAllocProg`. That proves
+/// byte-level translation validation of the lowered program under heap/stack disjointness, but it
+/// does NOT prove source equivalence to the consumer-parsed `.nssa` `StoreWorldProg`
+/// (`evalStoreWorldProg`), access safety (`checkStoreWorldSafe[WithCallees]`), or that the entry
+/// precondition is inhabited (`checkSWEntryPreSat`). A leaf release receipt would therefore
+/// credit those stronger claims without proof, so release custody refuses it until the leaf path
+/// carries those obligations. The source-refining `X86_64RegAllocLinkedSem` route proves all three
+/// and remains the release-capable route.
+pub const E_PCC_REGALLOC_LEAF_RELEASE_UNSUPPORTED: &str = "E_PCC_REGALLOC_LEAF_RELEASE_UNSUPPORTED";
+/// Exact diagnostic for an entry precondition that is not constructively inhabited.
+pub const E_PCC_REGALLOC_ENTRY_PRE_UNINHABITED: &str = "E_PCC_REGALLOC_ENTRY_PRE_UNINHABITED";
 pub const ALLOCATABLE_REG_NAMES: &[&str] =
     &["r8", "r9", "r10", "r11", "rbx", "r12", "r13", "r14", "r15"];
 const CALLEE_SAVED_ALLOC_REGS: &[&str] = &["rbx", "r12", "r13", "r14", "r15"];
@@ -225,6 +244,92 @@ fn ra_err(code: &'static str, msg: impl Into<String>) -> PccElfError { PccElfErr
 fn invalid_alloc(msg: impl Into<String>) -> PccElfError { ra_err("E_PCC_REGALLOC_ALLOC_MAP_INVALID", msg) }
 macro_rules! bail_ra { ($code:expr, $($arg:tt)+) => { return Err(ra_err($code, format!($($arg)+))) }; }
 macro_rules! ensure_ra { ($cond:expr, $code:expr, $($arg:tt)+) => { if !($cond) { bail_ra!($code, $($arg)+); } }; }
+
+/// Refuse a memory access whose `MemRegionClass` the leaf `X86_64RegAllocSem` machine does not
+/// model. The leaf evaluator treats every load/store as an ordinary `Ram` access; accepting an
+/// `MmioVolatile` operation there would silently erase its volatile semantics.
+pub fn ensure_leaf_ram_region(rc: MemRegionClass) -> Result<(), PccElfError> {
+    match rc {
+        MemRegionClass::Ram => Ok(()),
+        MemRegionClass::MmioVolatile => Err(ra_err(
+            E_PCC_REGALLOC_VOLATILE_UNSUPPORTED,
+            "leaf `X86_64RegAllocSem` models only `MemRegionClass::Ram` loads/stores; volatile MMIO operations have no leaf model and are refused until one is proved",
+        )),
+    }
+}
+
+/// Message for [`E_PCC_REGALLOC_LEAF_RELEASE_UNSUPPORTED`].
+pub fn leaf_release_unsupported_message() -> &'static str {
+    "leaf `X86_64RegAllocSem` proves only byte-level translation validation of the LOWERED program (`regalloc_elf_validates` plus `regalloc_elf_sound` comparing against `evalRegAllocSource regallocProg` under heap/stack disjointness). It does not prove (1) source equivalence to the consumer-parsed `.nssa` `StoreWorldProg` (`evalStoreWorldProg`), (2) access safety (`checkStoreWorldSafe`/`checkStoreWorldSafeWithCallees`), or (3) that the entry precondition is inhabited (`checkSWEntryPreSat`). Release receipts are therefore refused on the leaf route; use the source-refining `X86_64RegAllocLinkedSem` route, which proves all three, or rerun without release custody for a translation-validation diagnostic."
+}
+
+/// Whether a leaf run requests exactly the release-custody shape whose receipt the leaf theorems
+/// cannot support. Diagnostics (single-kernel, unpinned semantics, or dev custody) remain allowed.
+pub fn leaf_release_is_refused(
+    pinned_release_custody: bool,
+    independent_kernel: bool,
+    semantics_pinned: bool,
+) -> bool {
+    pinned_release_custody && independent_kernel && semantics_pinned
+}
+
+/// Consumer-side constructive non-vacuity check mirroring Lean's `checkSWEntryPreSat`.
+///
+/// Returns `true` only when every `readableConst`/`writableConst`/`readableSlices`/
+/// `writableTables`/`argBounds` clause is mutually consistent and realizable without 64-bit
+/// wraparound, so a source-refinement theorem with `SWEntryPreSat pre init writable` is not
+/// vacuous. This is a necessary Rust-side precheck; the release-capable linked route additionally
+/// compiles the Lean `checkSWEntryPreSat_sound_full` witness (`ra_entry_pre_nonvacuous`).
+pub fn check_store_world_entry_pre_sat(pre: &StoreWorldEntryPre) -> bool {
+    let two_pow_62: u64 = 1u64 << 62;
+    let ptr_hi: u64 = two_pow_62.saturating_sub(1);
+    let is_ptr_arg = |i: usize| {
+        pre.readable_const.iter().any(|&(a, _)| a == i)
+            || pre.writable_const.iter().any(|&(a, _)| a == i)
+            || pre.readable_slices.iter().any(|&(p, _, _)| p == i)
+            || pre.writable_tables.iter().any(|t| t.ptr_arg == i)
+    };
+    let arg_lo = |i: usize| {
+        pre.arg_bounds
+            .iter()
+            .filter(|&&(a, _, _)| a == i)
+            .map(|&(_, lo, _)| lo)
+            .max()
+            .unwrap_or(0)
+    };
+    let arg_hi = |i: usize| {
+        let mut hi = if is_ptr_arg(i) { ptr_hi } else { u64::MAX };
+        for &(a, _, h) in &pre.arg_bounds {
+            if a == i {
+                hi = hi.min(h);
+            }
+        }
+        for &(_, len_arg, max_len) in &pre.readable_slices {
+            if len_arg == i {
+                hi = hi.min(max_len);
+            }
+        }
+        for t in &pre.writable_tables {
+            if t.cap_arg == i {
+                hi = hi.min(t.max_cap);
+            }
+        }
+        hi
+    };
+    pre.readable_const.iter().all(|&(_, n)| n < two_pow_62)
+        && pre.writable_const.iter().all(|&(_, n)| n < two_pow_62)
+        && pre.readable_slices.iter().all(|&(_, _, max_len)| max_len < two_pow_62)
+        && pre.writable_tables.iter().all(|t| {
+            t.elem_stride.is_power_of_two()
+                && t.elem_stride.trailing_zeros() < 30
+                && (u128::from(t.max_cap) + 1) * u128::from(t.elem_stride) < (1u128 << 62)
+        })
+        && pre
+            .arg_bounds
+            .iter()
+            .all(|&(a, lo, hi)| lo <= hi && (a < 4 || lo == 0))
+        && (0..4).all(|i| arg_lo(i) <= arg_hi(i))
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -694,6 +799,11 @@ pub fn validate_and_build_linked_regalloc_plan(
     ensure_ra!(reg_pool == &expected_pool, "E_PCC_REGALLOC_ALLOC_MAP_INVALID", "linked alloc-map reg_pool disagrees with expected");
     ensure_ra!(frame_bytes <= MAX_CANONICAL_LINKED_FRAME_BYTES && frame_bytes % 8 == 0, "E_PCC_REGALLOC_ALLOC_MAP_INVALID", "linked alloc-map frame_bytes ({frame_bytes}) invalid");
     check_linked_ram_only_effects(prog.body())?;
+    ensure_ra!(
+        check_store_world_entry_pre_sat(prog.entry_pre()),
+        E_PCC_REGALLOC_ENTRY_PRE_UNINHABITED,
+        "linked `.nssa` entry precondition is not constructively inhabited (`checkSWEntryPreSat` = false); `ra_entry_pre_nonvacuous` cannot be discharged"
+    );
     let (saved_callee_regs, saved_set) = validate_callee_saved_pushed(callee_saved_pushed)?;
     let expected_caller_stack_bytes = saved_callee_regs.len().saturating_mul(8).saturating_add(if frame_bytes > 0 { frame_bytes.saturating_add(8) } else { 0 });
     let has_call_site = sw_stmt_has_call(prog.body());
@@ -926,15 +1036,20 @@ fn lower_stmt_for_validator(stmt: &StoreWorldStmt, resolutions: &[SlotResolution
                 _ => bail_ra!("E_PCC_REGALLOC_UNSUPPORTED_OP", "binop {op:?} on slots ({lhs}, {rhs}) has unsupported const/dead operand combination"),
             },
         },
-        StoreWorldStmt::Load { rc: _, width, dst, base, idx } => {
+        StoreWorldStmt::Load { rc, width, dst, base, idx } => {
+            ensure_leaf_ram_region(*rc)?;
             ensure_ra!(*width == LoadWidth::U64, "E_PCC_REGALLOC_UNSUPPORTED_OP", "X86_64RegAllocSem supports 64-bit loads only (found {width:?})");
             Ok(LeanRegAllocStmt::Load64 { dst: require_mat(*dst, "load dst")?, base: require_mat(*base, "load base")?, idx: require_mat(*idx, "load idx")? })
         }
-        StoreWorldStmt::Store { rc: _, width, base, idx, val } => {
+        StoreWorldStmt::Store { rc, width, base, idx, val } => {
+            ensure_leaf_ram_region(*rc)?;
             ensure_ra!(*width == StoreWidth::U64, "E_PCC_REGALLOC_UNSUPPORTED_OP", "X86_64RegAllocSem supports 64-bit stores only (found {width:?})");
             Ok(LeanRegAllocStmt::Store64 { base: require_mat(*base, "store base")?, idx: require_mat(*idx, "store idx")?, val: require_mat(*val, "store val")? })
         }
-        StoreWorldStmt::LoadBE { rc: _, width: _, dst: _, base: _, idx: _ } | StoreWorldStmt::StoreBE { rc: _, width: _, base: _, idx: _, val: _ } => bail_ra!("E_PCC_REGALLOC_UNSUPPORTED_OP", "X86_64RegAllocSem does not yet model big-endian byte-swapped loads/stores"),
+        StoreWorldStmt::LoadBE { rc, width: _, dst: _, base: _, idx: _ } | StoreWorldStmt::StoreBE { rc, width: _, base: _, idx: _, val: _ } => {
+            ensure_leaf_ram_region(*rc)?;
+            bail_ra!("E_PCC_REGALLOC_UNSUPPORTED_OP", "X86_64RegAllocSem does not yet model big-endian byte-swapped loads/stores")
+        }
         StoreWorldStmt::Call { callee_idx: _, callee_hash: _, dst: _, args: _ } | StoreWorldStmt::CallSW { callee_idx: _, callee_hash: _, dst: _, args: _ } => bail_ra!("E_PCC_REGALLOC_NON_LEAF", "leaf X86_64RegAllocSem lowering does not accept call/call_sw (linked callers must use X86_64RegAllocLinkedSem)"),
         StoreWorldStmt::IfNz { cond, then_body, else_body } => Ok(LeanRegAllocStmt::IfNz { cond: require_mat(*cond, "ifNz cond")?, then_body: Box::new(lower_stmt_for_validator(then_body, resolutions)?), else_body: Box::new(lower_stmt_for_validator(else_body, resolutions)?) }),
         StoreWorldStmt::ForLoop { count_slot, iter_slot, body } => Ok(LeanRegAllocStmt::ForLoop { count_slot: require_mat(*count_slot, "forLoop count")?, iter_slot: require_mat(*iter_slot, "forLoop iter")?, body: Box::new(lower_stmt_for_validator(body, resolutions)?) }),
@@ -979,6 +1094,11 @@ pub fn validate_and_build_consumer_plan_and_prog(prog: &StoreWorldSsaProgram, al
     let expected_pool: Vec<String> = ALLOCATABLE_REG_NAMES.iter().map(|s| (*s).to_string()).collect();
     ensure_ra!(reg_pool == &expected_pool, "E_PCC_REGALLOC_ALLOC_MAP_INVALID", "alloc-map reg_pool disagrees with expected");
     ensure_ra!(frame_bytes <= 120 && frame_bytes % 8 == 0, "E_PCC_REGALLOC_ALLOC_MAP_INVALID", "alloc-map frame_bytes ({frame_bytes}) must be a multiple of 8 and <= 120");
+    ensure_ra!(
+        check_store_world_entry_pre_sat(prog.entry_pre()),
+        E_PCC_REGALLOC_ENTRY_PRE_UNINHABITED,
+        "leaf `.nssa` entry precondition is not constructively inhabited (`checkSWEntryPreSat` = false): contradictory bounds/extents would make any entry hypothesis vacuous"
+    );
 
     let (saved_callee_regs, saved_set) = validate_callee_saved_pushed(callee_saved_pushed)?;
     let expected_stack_bound = callee_saved_pushed.len().saturating_mul(8).saturating_add(if frame_bytes > 0 { frame_bytes.saturating_add(8) } else { 0 });
@@ -1795,5 +1915,191 @@ mod tests {
         )
         .expect_err("caller with call site and caller_stack_bytes % 16 != 8 MUST fail closed");
         assert_eq!(err.code, "E_PCC_REGALLOC_STACK_ALIGNMENT");
+    }
+
+    fn leaf_mem_probe_alloc_map(prog: &StoreWorldSsaProgram) -> RegallocAllocMapInput {
+        let slots = [
+            RegallocAllocSlotLoc::Reg { reg: "r8".to_string() },
+            RegallocAllocSlotLoc::Reg { reg: "r9".to_string() },
+            RegallocAllocSlotLoc::Reg { reg: "r10".to_string() },
+            RegallocAllocSlotLoc::Reg { reg: "r11".to_string() },
+            RegallocAllocSlotLoc::Reg { reg: "rbx".to_string() },
+            RegallocAllocSlotLoc::Reg { reg: "r12".to_string() },
+        ];
+        assert_eq!(prog.num_slots(), slots.len(), "probe slot layout drift");
+        RegallocAllocMapInput {
+            schema: REGALLOC_ALLOC_MAP_SCHEMA.to_string(),
+            fn_name: prog.fn_name().to_string(),
+            ssa_blake3: prog.ssa_blake3().to_string(),
+            num_slots: prog.num_slots(),
+            ret_slot: prog.ret_slot(),
+            slot_locations: slots
+                .into_iter()
+                .enumerate()
+                .map(|(slot, location)| RegallocAllocSlotEntry { slot, location })
+                .collect(),
+            callee_saved_pushed: vec!["rbx".to_string(), "r12".to_string()],
+            frame_bytes: 0,
+            static_stack_bound_bytes: 16,
+            reg_pool: ALLOCATABLE_REG_NAMES.iter().map(|s| (*s).to_string()).collect(),
+            regs_allocated: 6,
+            spilled_slots: 0,
+            spill_frame_slots: 0,
+            const_folded_slots: 0,
+            fused_cond_slots: 0,
+            dead_slots: 0,
+        }
+    }
+
+    #[test]
+    fn leaf_accepts_ram_memory_and_refuses_volatile_with_exact_diagnostic() {
+        let ram_src = "@pre writable_const 0 8\n\
+            fn leaf_mem_probe(%buf: i64, %i: i64, %v: i64, %x: i64) -> i64 {\n\
+              let mut %a = buf.load.u64 %buf, %i\n\
+              buf.store.u64 %buf, %i, %v\n\
+              %r = i64.add %a, %v\n\
+              ret %r\n\
+            }\n";
+        let volatile_src = ram_src
+            .replace("buf.load.u64", "buf.load.volatile.u64")
+            .replace("buf.store.u64", "buf.store.volatile.u64");
+        let reg = CalleeRegistry::with_builtin_proved_kernels();
+
+        let ram_prog = parse_store_world_ssa_with_sw_store(ram_src, &reg, None)
+            .expect("parse RAM leaf probe");
+        let (ram_plan, _) =
+            validate_and_build_consumer_plan_and_prog(&ram_prog, &leaf_mem_probe_alloc_map(&ram_prog))
+                .expect("RAM leaf route must remain supported as translation validation");
+        assert_eq!(ram_plan.frame_bytes(), 0);
+
+        let volatile_prog = parse_store_world_ssa_with_sw_store(&volatile_src, &reg, None)
+            .expect("parse volatile leaf probe");
+        let err = validate_and_build_consumer_plan_and_prog(
+            &volatile_prog,
+            &leaf_mem_probe_alloc_map(&volatile_prog),
+        )
+        .expect_err("volatile leaf memory must be refused, not silently lowered as RAM");
+        assert_eq!(err.code, E_PCC_REGALLOC_VOLATILE_UNSUPPORTED);
+        assert!(err.message.contains("volatile"), "unexpected diagnostic: {err}");
+
+        assert!(ensure_leaf_ram_region(MemRegionClass::Ram).is_ok());
+        assert_eq!(
+            ensure_leaf_ram_region(MemRegionClass::MmioVolatile)
+                .expect_err("volatile region class has no leaf model")
+                .code,
+            E_PCC_REGALLOC_VOLATILE_UNSUPPORTED
+        );
+    }
+
+    #[test]
+    fn entry_pre_inhabitation_check_matches_lean_constructive_rules() {
+        let default_pre = StoreWorldEntryPre::default();
+        assert!(check_store_world_entry_pre_sat(&default_pre));
+
+        let contradictory_bounds = StoreWorldEntryPre {
+            arg_bounds: vec![(0, 10, 20), (0, 0, 5)],
+            ..default_pre.clone()
+        };
+        assert!(
+            !check_store_world_entry_pre_sat(&contradictory_bounds),
+            "overlapping arg_bounds that admit no value must fail non-vacuity"
+        );
+
+        let contradictory_slice_bound = StoreWorldEntryPre {
+            readable_slices: vec![(0, 1, 16)],
+            arg_bounds: vec![(1, 32, 40)],
+            ..default_pre.clone()
+        };
+        assert!(
+            !check_store_world_entry_pre_sat(&contradictory_slice_bound),
+            "len_arg bound above the slice maximum must fail non-vacuity"
+        );
+
+        let oversize_table = StoreWorldEntryPre {
+            writable_tables: vec![noble_ssa::nssa_store_world_ir::WritableTableExtent {
+                ptr_arg: 0,
+                cap_arg: 1,
+                elem_stride: 1 << 30,
+                max_cap: 0,
+            }],
+            ..default_pre
+        };
+        assert!(
+            !check_store_world_entry_pre_sat(&oversize_table),
+            "strideShift >= 30 must fail non-vacuity"
+        );
+    }
+
+    #[test]
+    fn leaf_validation_refuses_uninhabited_entry_precondition() {
+        let src = "@pre arg_bounds 0 10 20\n\
+            @pre arg_bounds 0 0 5\n\
+            fn leaf_nonvacuous_probe(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {\n\
+              ret %a\n\
+            }\n";
+        let reg = CalleeRegistry::with_builtin_proved_kernels();
+        let prog = parse_store_world_ssa_with_sw_store(src, &reg, None)
+            .expect("parser accepts contradictory top-level bounds; validation must refuse");
+        let map = RegallocAllocMapInput {
+            schema: REGALLOC_ALLOC_MAP_SCHEMA.to_string(),
+            fn_name: prog.fn_name().to_string(),
+            ssa_blake3: prog.ssa_blake3().to_string(),
+            num_slots: prog.num_slots(),
+            ret_slot: prog.ret_slot(),
+            slot_locations: (0..prog.num_slots())
+                .map(|slot| RegallocAllocSlotEntry {
+                    slot,
+                    location: RegallocAllocSlotLoc::Reg {
+                        reg: ALLOCATABLE_REG_NAMES[slot].to_string(),
+                    },
+                })
+                .collect(),
+            callee_saved_pushed: Vec::new(),
+            frame_bytes: 0,
+            static_stack_bound_bytes: 0,
+            reg_pool: ALLOCATABLE_REG_NAMES.iter().map(|s| (*s).to_string()).collect(),
+            regs_allocated: prog.num_slots(),
+            spilled_slots: 0,
+            spill_frame_slots: 0,
+            const_folded_slots: 0,
+            fused_cond_slots: 0,
+            dead_slots: 0,
+        };
+        let err = validate_and_build_consumer_plan_and_prog(&prog, &map)
+            .expect_err("uninhabited entry precondition must refuse the leaf route");
+        assert_eq!(err.code, E_PCC_REGALLOC_ENTRY_PRE_UNINHABITED);
+    }
+
+    #[test]
+    fn leaf_release_diagnostic_names_the_unproved_obligations() {
+        assert_eq!(E_PCC_REGALLOC_LEAF_RELEASE_UNSUPPORTED, "E_PCC_REGALLOC_LEAF_RELEASE_UNSUPPORTED");
+        let msg = leaf_release_unsupported_message();
+        for needle in [
+            "evalRegAllocSource",
+            "evalStoreWorldProg",
+            "source equivalence",
+            "access safety",
+            "inhabited",
+            "X86_64RegAllocLinkedSem",
+        ] {
+            assert!(msg.contains(needle), "leaf release diagnostic must name `{needle}`: {msg}");
+        }
+    }
+
+    #[test]
+    fn leaf_release_refusal_policy_only_targets_pinned_release_custody() {
+        assert!(leaf_release_is_refused(true, true, true));
+        assert!(
+            !leaf_release_is_refused(false, true, true),
+            "dev/unpinned custody must remain a diagnostic, not a hard refusal"
+        );
+        assert!(
+            !leaf_release_is_refused(true, false, true),
+            "a single-kernel run is a diagnostic, not a release request"
+        );
+        assert!(
+            !leaf_release_is_refused(true, true, false),
+            "unpinned semantics can never be release custody"
+        );
     }
 }

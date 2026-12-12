@@ -9,9 +9,12 @@
 #   5. Independent axiom & zero-sorry twin audit (`vrml_sync` + `vrml_check --twin-check`,
 #      running `#vrml_audit` enforcing strictly ["propext", "Classical.choice", "Quot.sound"])
 #
-# Emits 100% honest structured JSON reporting exact lowered/refused functions, exact
-# Lean-verified & `#vrml_audit`-audited function/obligation counts, and exact remaining
-# unverified functions (if any). ZERO Z3 in the Lean verification path, ZERO fake passes.
+# Emits honest structured JSON (schema `noble-vermilion-core-probe/v3`) requiring exact
+# module membership, successful phases and non-empty audited coverage for every requested
+# module before `all_target_modules_fully_verified` can be true. Solver provenance is
+# measured from `vrml_check`'s per-obligation winning-rung sidecar: an `smt` discharge is
+# reported as `z3_used=true`; otherwise it is explicitly `null` (unknown), NEVER inferred
+# `false`. ZERO fake passes.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -324,7 +327,7 @@ PY
                         cd "${MOD_DIR}"
                         "${VERMILION_INSTALLED_HOME}/bin/vrml_sync" \
                             "gen/${mod}.json" --failures "${MOD_CHK_JSON}" \
-                            >"${MOD_SYNC_LOG}" 2>&1 || true
+                            >"${MOD_SYNC_LOG}" 2>&1 &&
                         "${VERMILION_INSTALLED_HOME}/bin/vrml_check" \
                             "gen/${mod}.json" --twin-check "${ONLY_ARGS[@]}" \
                             >"${MOD_AUDIT_LOG}" 2>&1
@@ -348,290 +351,20 @@ EOF
     fi
 fi
 
-"${PYTHON_BIN}" - \
-    "${REPO_ROOT}" \
-    "${DISCOVERED_LAYOUT}" \
-    "${TOOLCHAIN_READY}" \
-    "${FRONTEND_EXIT}" \
-    "${WHOLE_LOWERING_EXIT}" \
-    "${WHOLE_IR_PATH}" \
-    "${FRONTEND_LOG}" \
-    "${WHOLE_LOWERING_LOG}" \
-    "${RESULTS_DIR}" \
-    "${MODULES_CSV}" \
-    "${RUNG_BUDGET}" \
-    "${SATURATE_BUDGET}" \
-    "${SMT_BUDGET}" \
-    "${SMT_TIMEOUT}" \
-    "${EXPECTED_VERMILION_REV}" \
-    "${OBSERVED_VERMILION_REV}" \
-    "${VERMILION_REV_VERIFIED}" \
-    "${ALLOW_UNPINNED_VERMILION}" <<'PY'
-import json
-import os
-import re
-import sys
-from collections import defaultdict
-
-(
-    repo_root,
-    layout,
-    toolchain_ready_s,
-    frontend_exit_s,
-    whole_lowering_exit_s,
-    whole_ir_path,
-    frontend_log,
-    whole_lowering_log,
-    results_dir,
-    modules_csv,
-    rung_budget_s,
-    saturate_budget_s,
-    smt_budget_s,
-    smt_timeout_s,
-    expected_vermilion_rev,
-    observed_vermilion_rev,
-    vermilion_rev_verified_s,
-    allow_unpinned_vermilion_s,
-) = sys.argv[1:19]
-
-toolchain_ready = toolchain_ready_s == "1"
-target_modules = [m for m in modules_csv.split(",") if m]
-
-def opt_int(s):
-    return int(s) if s != "" else None
-
-whole_lowered = 0
-whole_refused = 0
-if os.path.isfile(whole_ir_path):
-    ir_src = open(whole_ir_path, encoding="utf-8", errors="replace").read()
-    whole_lowered = len(re.findall(r'\(function \(id ', ir_src))
-    whole_refused = len(re.findall(r'\(refused \(id ', ir_src))
-
-modules_report = []
-tot_lowered = 0
-tot_refused = 0
-tot_obls = 0
-tot_passed_obls = 0
-tot_failed_obls = 0
-tot_audited_fns = 0
-tot_audited_obls = 0
-tot_fns_with_obls = 0
-all_audits_passed = True
-
-for mod in target_modules:
-    elf_rel = f"crates/noble-pcc-elf-core/src/{mod}.rs"
-    core_rel = f"crates/noble-pcc-core/src/{mod}.rs"
-    rel = elf_rel if os.path.isfile(os.path.join(repo_root, elf_rel)) else core_rel
-    src = open(os.path.join(repo_root, rel), encoding="utf-8").read()
-    spec_fns = re.findall(r'\b(?:pub\s+)?(?:open\s+|closed\s+)?spec\s+fn\s+([A-Za-z0-9_]+)', src)
-    proof_fns = re.findall(r'\b(?:pub\s+)?proof\s+fn\s+([A-Za-z0-9_]+)', src)
-    exec_fns = re.findall(r'(?m)^(?:pub\s+)?fn\s+([A-Za-z0-9_]+)', src)
-
-    meta_path = os.path.join(results_dir, f"{mod}.meta.json")
-    entry = {
-        "module": mod,
-        "module_path": rel,
-        "source_counts": {
-            "spec_fns": len(spec_fns),
-            "proof_fns": len(proof_fns),
-            "exec_fns": len(exec_fns),
-        },
-        "lowering_exit_code": None,
-        "gen_exit_code": None,
-        "check_exit_code": None,
-        "audit_exit_code": None,
-        "lowered_functions": 0,
-        "refused_functions": 0,
-        "total_obligations": 0,
-        "passed_obligations": 0,
-        "failed_obligations": 0,
-        "audited_verified_functions_count": 0,
-        "audited_verified_obligations_count": 0,
-        "audit_passed": False,
-        "verified_functions": [],
-        "unverified_functions": [],
-        "refusals": [],
-    }
-
-    if os.path.isfile(meta_path):
-        meta = json.load(open(meta_path, encoding="utf-8"))
-        mod_dir = meta["mod_dir"]
-        entry["lowering_exit_code"] = opt_int(meta["lowering_exit"])
-        entry["gen_exit_code"] = opt_int(meta["gen_exit"])
-        entry["check_exit_code"] = opt_int(meta["check_exit"])
-        entry["audit_exit_code"] = opt_int(meta["audit_exit"])
-
-        mod_ir = os.path.join(mod_dir, f"{mod}.ir.sexp")
-        if os.path.isfile(mod_ir):
-            ir_text = open(mod_ir, encoding="utf-8", errors="replace").read()
-            entry["lowered_functions"] = len(re.findall(r'\(function \(id ', ir_text))
-            entry["refused_functions"] = len(re.findall(r'\(refused \(id ', ir_text))
-
-        manifest_path = os.path.join(mod_dir, "gen", f"{mod}.json")
-        chk_path = os.path.join(mod_dir, "check.json")
-        if os.path.isfile(manifest_path) and os.path.isfile(chk_path):
-            manifest = json.load(open(manifest_path, encoding="utf-8"))
-            obls = manifest.get("obligations", [])
-            refused = manifest.get("refused", [])
-            entry["refusals"] = [
-                {"function": r.get("function"), "reason": r.get("reason")}
-                for r in refused
-            ]
-
-            failed_obls = set()
-            failed_ns_reasons = defaultdict(list)
-            check_complete = False
-            for line in open(chk_path, encoding="utf-8", errors="replace"):
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    d = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if d.get("$message_type") == "vrml_check_complete":
-                    check_complete = True
-                    continue
-                v = d.get("vermilion", {})
-                if d.get("level") == "error" and v.get("obligation"):
-                    failed_obls.add(v["obligation"])
-                    ns = v.get("namespace", "")
-                    msg = d.get("message", "obligation failed")
-                    if msg not in failed_ns_reasons[ns]:
-                        failed_ns_reasons[ns].append(msg)
-
-            by_fn = defaultdict(lambda: [0, 0])
-            for o in obls:
-                ns = o["namespace"]
-                by_fn[ns][0] += 1
-                if (not check_complete) or (o["name"] in failed_obls):
-                    by_fn[ns][1] += 1
-
-            entry["total_obligations"] = len(obls)
-            if check_complete:
-                entry["failed_obligations"] = len(failed_obls)
-                entry["passed_obligations"] = len(obls) - len(failed_obls)
-            else:
-                entry["failed_obligations"] = len(obls)
-                entry["passed_obligations"] = 0
-
-            verified_fns = []
-            unverified_fns = []
-            verified_obls_sum = 0
-            for fn in sorted(by_fn):
-                t, f = by_fn[fn]
-                if f == 0:
-                    verified_fns.append({"function": fn, "obligations": t})
-                    verified_obls_sum += t
-                else:
-                    unverified_fns.append({
-                        "function": fn,
-                        "passed_obligations": t - f,
-                        "total_obligations": t,
-                        "failed_obligations": f,
-                        "reasons": failed_ns_reasons.get(fn, ["check incomplete"]),
-                    })
-
-            audit_ok = (len(verified_fns) > 0 and entry["audit_exit_code"] == 0)
-            if len(verified_fns) > 0 and entry["audit_exit_code"] != 0:
-                all_audits_passed = False
-
-            entry["audit_passed"] = audit_ok
-            if audit_ok:
-                entry["audited_verified_functions_count"] = len(verified_fns)
-                entry["audited_verified_obligations_count"] = verified_obls_sum
-                entry["verified_functions"] = verified_fns
-            else:
-                entry["audited_verified_functions_count"] = 0
-                entry["audited_verified_obligations_count"] = 0
-                entry["verified_functions"] = []
-                for vf in verified_fns:
-                    unverified_fns.append({
-                        "function": vf["function"],
-                        "passed_obligations": vf["obligations"],
-                        "total_obligations": vf["obligations"],
-                        "failed_obligations": 0,
-                        "reasons": ["#vrml_audit (--twin-check) failed"],
-                    })
-            entry["unverified_functions"] = sorted(unverified_fns, key=lambda x: x["function"])
-            tot_fns_with_obls += len(by_fn)
-
-    tot_lowered += entry["lowered_functions"]
-    tot_refused += entry["refused_functions"]
-    tot_obls += entry["total_obligations"]
-    tot_passed_obls += entry["passed_obligations"]
-    tot_failed_obls += entry["failed_obligations"]
-    tot_audited_fns += entry["audited_verified_functions_count"]
-    tot_audited_obls += entry["audited_verified_obligations_count"]
-    modules_report.append(entry)
-
-all_target_verified = (
-    toolchain_ready
-    and opt_int(frontend_exit_s) == 0
-    and tot_refused == 0
-    and tot_obls > 0
-    and tot_failed_obls == 0
-    and tot_audited_obls == tot_obls
-    and all_audits_passed
-)
-
-if not toolchain_ready:
-    status = "blocked_toolchain_unbuilt"
-elif opt_int(frontend_exit_s) != 0:
-    status = "frontend_failed"
-elif all_target_verified:
-    status = "fully_verified_lean4_zero_z3"
-elif tot_audited_fns > 0 and all_audits_passed:
-    status = "partial_verified_lean4_zero_z3"
-else:
-    status = "check_or_audit_failed"
-
-report = {
-    "schema": "noble-vermilion-core-probe/v2",
-    "status": status,
-    "all_target_modules_fully_verified": all_target_verified,
-    "audit_passed": (tot_audited_fns > 0 and all_audits_passed),
-    "permitted_axioms": ["propext", "Classical.choice", "Quot.sound"],
-    "z3_used_for_lean_verified_obligations": False,
-    "vermilion_toolchain": {
-        "discovered_layout": layout,
-        "toolchain_ready": toolchain_ready,
-        "expected_vermilion_rev": expected_vermilion_rev,
-        "observed_vermilion_rev": observed_vermilion_rev if observed_vermilion_rev else None,
-        "revision_verified": (vermilion_rev_verified_s == "1"),
-        "allow_unpinned_vermilion": (allow_unpinned_vermilion_s == "1"),
-        "budgets": {
-            "rung_budget": int(rung_budget_s),
-            "saturate_budget": int(saturate_budget_s),
-            "smt_budget": int(smt_budget_s),
-            "smt_timeout_secs": int(smt_timeout_s),
-        },
-    },
-    "whole_crate_lowering": {
-        "frontend_exit_code": opt_int(frontend_exit_s),
-        "lowering_exit_code": opt_int(whole_lowering_exit_s),
-        "lowered_functions": whole_lowered,
-        "refused_functions": whole_refused,
-    },
-    "target_summary": {
-        "target_modules": len(modules_report),
-        "lowered_functions": tot_lowered,
-        "refused_functions": tot_refused,
-        "functions_with_obligations": tot_fns_with_obls,
-        "total_obligations": tot_obls,
-        "passed_obligations": tot_passed_obls,
-        "failed_obligations": tot_failed_obls,
-        "audited_verified_functions_count": tot_audited_fns,
-        "audited_verified_obligations_count": tot_audited_obls,
-    },
-    "modules": modules_report,
-}
-
-if not toolchain_ready:
-    report["vermilion_toolchain"]["note"] = (
-        "Build `nix build .#vermilion` in brittonr/vermilion or pass --vermilion-root <dir> "
-        "to run live VIR -> S-expr -> Lean 4 + #vrml_audit discharge."
-    )
-
-print(json.dumps(report, indent=2))
-PY
+"${PYTHON_BIN}" "${SCRIPT_DIR}/lib/vermilion_core_report.py" \
+    --repo-root "${REPO_ROOT}" \
+    --results-dir "${RESULTS_DIR}" \
+    --modules "${MODULES_CSV}" \
+    --toolchain-ready "${TOOLCHAIN_READY}" \
+    --layout "${DISCOVERED_LAYOUT}" \
+    --frontend-exit "${FRONTEND_EXIT}" \
+    --whole-lowering-exit "${WHOLE_LOWERING_EXIT}" \
+    --whole-ir "${WHOLE_IR_PATH}" \
+    --expected-vermilion-rev "${EXPECTED_VERMILION_REV}" \
+    --observed-vermilion-rev "${OBSERVED_VERMILION_REV}" \
+    --revision-verified "${VERMILION_REV_VERIFIED}" \
+    --allow-unpinned-vermilion "${ALLOW_UNPINNED_VERMILION}" \
+    --rung-budget "${RUNG_BUDGET}" \
+    --saturate-budget "${SATURATE_BUDGET}" \
+    --smt-budget "${SMT_BUDGET}" \
+    --smt-timeout "${SMT_TIMEOUT}"

@@ -144,11 +144,6 @@ pub(super) enum ExpectedExprSpec {
         tail_args: Vec<ExpectedExprSpec>,
         required_consts: Vec<String>,
     },
-    /// Application whose head is `BVar(fn_bvar)` (e.g. `initRegs r`), verifying exact args.
-    BVarApp {
-        fn_bvar: u64,
-        args: Vec<ExpectedExprSpec>,
-    },
     /// Application `def_name args...` whose monomorphic `def` in `ExportDag` is ALSO verified
     /// to peel `expected_lams` leading lambdas to `expected_body` (e.g., auditing the exact
     /// ordered `List.cons`/`List.nil` body of `raChildLinkedCallees_<tag>` and `raCallees`).
@@ -1666,20 +1661,6 @@ impl ExportDag {
                     self.verify_expr_spec(thm_name, &format!("{context}.{head_const}.arg[{}]", start.saturating_add(offset)), actual_arg, exp_arg)?;
                 }
                 self.require_consts_in(TY, id, required_consts, &format!("theorem `{thm_name}` {context}: operand"))
-            }
-            ExpectedExprSpec::BVarApp { fn_bvar, args: exp_args } => {
-                let (head, actual_args) = self.unfold_app(id);
-                let head_stripped = self.strip_mdata(head);
-                if !matches!(self.exprs.get(&head_stripped), Some(ExportExpr::BVar(b)) if *b == *fn_bvar) {
-                    return Err(err(format!("expected BVar({fn_bvar}) application head, got `{}`", self.describe_expr_brief(id))));
-                }
-                if actual_args.len() != exp_args.len() {
-                    return Err(err(format!("BVar({fn_bvar}) application arity {} disagrees with expected {}", actual_args.len(), exp_args.len())));
-                }
-                for (i, (&actual_arg, exp_arg)) in actual_args.iter().zip(exp_args.iter()).enumerate() {
-                    self.verify_expr_spec(thm_name, &format!("{context}.bvar({fn_bvar}).arg[{i}]"), actual_arg, exp_arg)?;
-                }
-                Ok(())
             }
             ExpectedExprSpec::DefApp { def_name, args: exp_args, expected_lams, expected_body } => {
                 let (head, actual_args) = self.unfold_app(id);
@@ -3544,11 +3525,6 @@ mod tests {
                         tail_args.iter().map(|a| emit_spec_expr(b, a)).collect();
                     b.apps(head, &arg_ids)
                 }
-                ExpectedExprSpec::BVarApp { fn_bvar, args } => {
-                    let head = b.bvar(*fn_bvar);
-                    let arg_ids: Vec<u64> = args.iter().map(|a| emit_spec_expr(b, a)).collect();
-                    b.apps(head, &arg_ids)
-                }
                 ExpectedExprSpec::DefApp {
                     def_name,
                     args,
@@ -4018,14 +3994,6 @@ mod tests {
                         .collect();
                     b.apps(head, &arg_ids)
                 }
-                ExpectedExprSpec::BVarApp { fn_bvar, args } => {
-                    let head = b.bvar(*fn_bvar);
-                    let arg_ids: Vec<u64> = args
-                        .iter()
-                        .map(|a| emit_spec_expr_with_defs(b, emitted_defs, a))
-                        .collect();
-                    b.apps(head, &arg_ids)
-                }
                 ExpectedExprSpec::DefApp {
                     def_name,
                     args,
@@ -4131,9 +4099,6 @@ mod tests {
                     replace_first_const(ty, from, to) || replace_first_const(body, from, to)
                 }
                 ExpectedExprSpec::Lam { body } => replace_first_const(body, from, to),
-                ExpectedExprSpec::BVarApp { fn_bvar: _, args } => {
-                    args.iter_mut().any(|a| replace_first_const(a, from, to))
-                }
                 ExpectedExprSpec::DefApp {
                     def_name: _,
                     args,
@@ -4174,9 +4139,6 @@ mod tests {
                     replace_first_nat_lit(ty, from, to) || replace_first_nat_lit(body, from, to)
                 }
                 ExpectedExprSpec::Lam { body } => replace_first_nat_lit(body, from, to),
-                ExpectedExprSpec::BVarApp { fn_bvar: _, args } => {
-                    args.iter_mut().any(|a| replace_first_nat_lit(a, from, to))
-                }
                 ExpectedExprSpec::DefApp {
                     def_name: _,
                     args,

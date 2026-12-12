@@ -6,7 +6,7 @@
 //!   `ReleaseChecker::certify(&self, input: BoundObligation<'_>) -> Result<ReleaseEvidence, ReleaseDenial>`
 //! - NO detached `(&Subject, &Module)` pairing! `BoundObligation<'_>` has strictly PRIVATE fields
 //!   and family-specific `pub(crate)` constructors (`for_leaf`, `for_linked`,
-//!   `for_store_world_builtin`, `for_store_world_ssa`, `for_store_world_regalloc`) that take ONE
+//!   `for_store_world_builtin`, `for_store_world_ssa`, `for_store_world_regalloc_linked`) that take ONE
 //!   consumer-parsed program + extracted artifact bytes + resolved callees or allocation map and
 //!   internally derive:
 //!   1. the exact consumer-owned Lean module source,
@@ -14,6 +14,10 @@
 //!      (checked directly inside the `leanexport` NDJSON consumed by `nanoda_bin`),
 //!   3. the exact exported artifact byte-list definitions checked byte-for-byte in `leanexport`,
 //!   4. the exact `Subject` identity (`artifact_blake3`, `claim_id`, `canonical_ssa_blake3`).
+//! - The leaf `for_store_world_regalloc` constructor is RETIRED: it always returns
+//!   `E_PCC_REGALLOC_LEAF_RELEASE_UNSUPPORTED` because `X86_64RegAllocSem` only proves
+//!   lowered-program execution equality, not source equivalence, access safety or entry
+//!   non-vacuity.
 //! - FORBIDDEN: NO constructor taking raw Lean text, caller-authored statement digest, caller
 //!   success flags (`lean_exit_ok: true`), or an independently rendered module!
 //! - `DualKernelObservation` is strictly private inside `release::runner`; `evaluate_release_gate`
@@ -55,10 +59,10 @@ use crate::pcc_store_world::{
     PCC_STORE_WORLD_STMT_DOMAIN,
 };
 use crate::pcc_store_world_regalloc::{
-    render_regalloc_linked_pcc_lean_module, render_regalloc_pcc_lean_module,
-    validate_and_build_consumer_plan_and_prog, RegallocAllocMapInput, RenderedDirectCalleeMeta,
-    RenderedTransitiveChildMeta, ValidatedLinkedRegallocPlan,
-    DEFAULT_REGALLOC_INDEPENDENT_KERNEL_TIMEOUT_MS, PCC_REGALLOC_STMT_DOMAIN,
+    leaf_release_unsupported_message, render_regalloc_linked_pcc_lean_module,
+    RegallocAllocMapInput, RenderedDirectCalleeMeta, RenderedTransitiveChildMeta,
+    ValidatedLinkedRegallocPlan, DEFAULT_REGALLOC_INDEPENDENT_KERNEL_TIMEOUT_MS,
+    E_PCC_REGALLOC_LEAF_RELEASE_UNSUPPORTED,
 };
 
 use super::custody::{
@@ -2099,211 +2103,24 @@ impl<'a> BoundObligation<'a> {
         })
     }
 
-    /// Family 4 (`StoreWorldRegalloc`): bind ONE consumer-parsed leaf `StoreWorldSsaProgram` +
-    /// validated `RegallocAllocMapInput` + extracted ELF `.text` bytes.
+    /// Family 4 (`StoreWorldRegalloc`): RETIRED.
+    ///
+    /// The leaf `X86_64RegAllocSem` obligation proves execution of the exact bytes equals
+    /// `evalRegAllocSource` of the LOWERED `RegAllocProg` under heap/stack disjointness. It does
+    /// not prove source equivalence to `evalStoreWorldProg`, access safety, or entry-precondition
+    /// inhabitation, so binding it as release evidence is refused. Consumers must use the
+    /// source-refining `StoreWorldRegallocLinked` obligation or run the leaf path as a diagnostic.
     pub(crate) fn for_store_world_regalloc(
-        parsed: &'a StoreWorldSsaProgram,
-        alloc_map: &'a RegallocAllocMapInput,
-        alloc_map_raw: &'a [u8],
-        elf_text_bytes: &'a [u8],
-        proof_dir: &'a Path,
+        _parsed: &'a StoreWorldSsaProgram,
+        _alloc_map: &'a RegallocAllocMapInput,
+        _alloc_map_raw: &'a [u8],
+        _elf_text_bytes: &'a [u8],
+        _proof_dir: &'a Path,
     ) -> Result<Self, ReleaseDenial> {
-        let (plan, prog) = validate_and_build_consumer_plan_and_prog(parsed, alloc_map)
-            .map_err(|e| ReleaseDenial::new("E_PCC_REGALLOC_ALLOC_MAP_INVALID", e.to_string()))?;
-
-        let alloc_map_b3 = *blake3::hash(alloc_map_raw).as_bytes();
-        let alloc_map_hex = blake3::Hash::from_bytes(alloc_map_b3).to_hex().to_string();
-        let elf_b3 = *blake3::hash(elf_text_bytes).as_bytes();
-        let raw_text_hex = blake3::Hash::from_bytes(elf_b3).to_hex().to_string();
-
-        let mod_id_hash = blake3_domain(
-            "noble-pcc-regalloc-mod/v1",
-            format!(
-                "{}:{}:{}:{}",
-                parsed.fn_name(),
-                parsed.ssa_blake3(),
-                raw_text_hex,
-                alloc_map_hex
-            )
-            .as_bytes(),
-        );
-        let mod_name = format!("NoblePccRegAlloc_{}", &mod_id_hash[..16]);
-        let lean_source = render_regalloc_pcc_lean_module(
-            &mod_name,
-            parsed.fn_name(),
-            &plan,
-            &prog,
-            elf_text_bytes,
-        );
-        let stmt_blake3_hex = blake3_domain(PCC_REGALLOC_STMT_DOMAIN, lean_source.as_bytes());
-        let ssa_b3 = decode_hex_32(parsed.ssa_blake3(), "ssa_blake3")?;
-        let stmt_b3 = decode_hex_32(&stmt_blake3_hex, "stmt_blake3")?;
-
-        let subject = Subject::StoreWorldRegalloc {
-            fn_name: parsed.fn_name().to_string(),
-            ssa_blake3: ssa_b3,
-            alloc_map_blake3: alloc_map_b3,
-            elf_text_blake3: elf_b3,
-            stmt_blake3: stmt_b3,
-        };
-
-        let plan_const = format!("{mod_name}.regallocPlan");
-        let prog_const = format!("{mod_name}.regallocProg");
-        let bytes_const = format!("{mod_name}.regallocElfBytes");
-        let thm_val = format!("{mod_name}.regalloc_elf_validates");
-        let thm_snd = format!("{mod_name}.regalloc_elf_sound");
-
-        let expected_theorems = vec![
-            ExpectedTheoremSpec::ExactBoolAppEqTrue {
-                name: thm_val.clone(),
-                validator_const: "X86_64RegAllocSem.validateRegAllocProg".to_string(),
-                arg_consts: vec![plan_const.clone(), prog_const.clone(), bytes_const.clone()],
-            },
-            ExpectedTheoremSpec::StructuredProp {
-                name: thm_snd.clone(),
-                expected_leading_foralls: vec![
-                    binder_head("X86_64RegAllocSem.RegFile"),
-                    binder_head("X86_64RegAllocSem.X86Flags"),
-                    binder_head("BitVec"),
-                    binder_head("BitVec"),
-                    binder_head("BitVec"),
-                    binder_head("BitVec"),
-                    binder_head("X86_64RegAllocSem.Mem"),
-                    ExpectedBinderSpec::AppHead {
-                        head_const: "X86_64RegAllocSem.stmtHeapDisjoint".to_string(),
-                        required_consts: vec![
-                            "X86_64RegAllocSem.stmtHeapDisjoint".to_string(),
-                            "X86_64RegAllocSem.planTotalStack".to_string(),
-                            plan_const.clone(),
-                            prog_const.clone(),
-                        ],
-                    },
-                ],
-                expected_lets: Vec::new(),
-                expected_inner_foralls: 0,
-                expected_exists_count: 2,
-                expected_body_head: None,
-                expected_conjuncts: vec![
-                    // execX86 regallocElfBytes fuel (initMachineState initRegs initFlags a0 a1 a2 a3 mem0) = some stFinal
-                    ExpectedConjunctSpec::EqOperands {
-                        lhs: ExpectedExprSpec::App {
-                            head_const: "X86_64RegAllocSem.execX86".to_string(),
-                            exact_arity: Some(3),
-                            tail_args: vec![
-                                ExpectedExprSpec::Const(bytes_const.clone()),
-                                ExpectedExprSpec::BVar(1),
-                                expr_app("X86_64RegAllocSem.initMachineState", 7, vec![
-                                        ExpectedExprSpec::BVar(9),
-                                        ExpectedExprSpec::BVar(8),
-                                        ExpectedExprSpec::BVar(7),
-                                        ExpectedExprSpec::BVar(6),
-                                        ExpectedExprSpec::BVar(5),
-                                        ExpectedExprSpec::BVar(4),
-                                        ExpectedExprSpec::BVar(3),
-                                    ]),
-                            ],
-                            required_consts: Vec::new(),
-                        },
-                        rhs: expr_app("Option.some", 2, vec![ExpectedExprSpec::BVar(0)]),
-                    },
-                    // stFinal.halted = true
-                    ExpectedConjunctSpec::EqOperands {
-                        lhs: expr_app("X86_64RegAllocSem.RegAllocState.halted", 1, vec![ExpectedExprSpec::BVar(0)]),
-                        rhs: ExpectedExprSpec::Const("Bool.true".to_string()),
-                    },
-                    // stFinal.regs .rax = (evalRegAllocSource regallocProg a0 a1 a2 a3 mem0).1
-                    ExpectedConjunctSpec::EqOperands {
-                        lhs: expr_app("X86_64RegAllocSem.RegAllocState.regs", 2, vec![
-                                ExpectedExprSpec::BVar(0),
-                                ExpectedExprSpec::Const("X86_64RegAllocSem.Gpr.rax".to_string()),
-                            ]),
-                        rhs: ExpectedExprSpec::App {
-                            head_const: "Prod.fst".to_string(),
-                            exact_arity: Some(3),
-                            tail_args: vec![expr_app("X86_64RegAllocSem.evalRegAllocSource", 6, vec![
-                                    ExpectedExprSpec::Const(prog_const.clone()),
-                                    ExpectedExprSpec::BVar(7),
-                                    ExpectedExprSpec::BVar(6),
-                                    ExpectedExprSpec::BVar(5),
-                                    ExpectedExprSpec::BVar(4),
-                                    ExpectedExprSpec::BVar(3),
-                                ])],
-                            required_consts: Vec::new(),
-                        },
-                    },
-                    // ∀ a, ¬ inStackFrame ... → stFinal.mem a = (evalRegAllocSource ...).2 a
-                    ExpectedConjunctSpec::ForallEqOperands {
-                        binder_count: 2,
-                        required_consts: vec![
-                            "X86_64RegAllocSem.inStackFrame".to_string(),
-                            "X86_64RegAllocSem.planTotalStack".to_string(),
-                            "X86_64RegAllocSem.evalRegAllocSource".to_string(),
-                            plan_const.clone(),
-                            prog_const.clone(),
-                        ],
-                        lhs: expr_app("X86_64RegAllocSem.RegAllocState.mem", 2, vec![ExpectedExprSpec::BVar(2), ExpectedExprSpec::BVar(1)]),
-                        rhs: ExpectedExprSpec::App {
-                            head_const: "Prod.snd".to_string(),
-                            exact_arity: Some(4),
-                            tail_args: vec![
-                                expr_app("X86_64RegAllocSem.evalRegAllocSource", 6, vec![
-                                        ExpectedExprSpec::Const(prog_const.clone()),
-                                        ExpectedExprSpec::BVar(9),
-                                        ExpectedExprSpec::BVar(8),
-                                        ExpectedExprSpec::BVar(7),
-                                        ExpectedExprSpec::BVar(6),
-                                        ExpectedExprSpec::BVar(5),
-                                    ]),
-                                ExpectedExprSpec::BVar(1),
-                            ],
-                            required_consts: Vec::new(),
-                        },
-                    },
-                    // ∀ r, r.isSysVPreserved = true → stFinal.regs r = initRegs r
-                    ExpectedConjunctSpec::ForallEqOperands {
-                        binder_count: 2,
-                        required_consts: vec!["X86_64RegAllocSem.Gpr.isSysVPreserved".to_string()],
-                        lhs: expr_app("X86_64RegAllocSem.RegAllocState.regs", 2, vec![ExpectedExprSpec::BVar(2), ExpectedExprSpec::BVar(1)]),
-                        rhs: ExpectedExprSpec::BVarApp {
-                            fn_bvar: 11,
-                            args: vec![ExpectedExprSpec::BVar(1)],
-                        },
-                    },
-                ],
-                required_consts_anywhere: vec![
-                    "X86_64RegAllocSem.execX86".to_string(),
-                    "X86_64RegAllocSem.evalRegAllocSource".to_string(),
-                    bytes_const.clone(),
-                    plan_const,
-                    prog_const,
-                ],
-            },
-        ];
-        let expected_byte_defs = vec![ExpectedByteDefSpec {
-            def_name: bytes_const,
-            is_chunked_list: false,
-            expected_bytes: elf_text_bytes.to_vec(),
-        }];
-        let print_axioms_targets = vec![thm_val, thm_snd];
-
-        Ok(Self {
-            approved_closure: ApprovedSourceClosure::StoreWorldRegalloc,
-            proof_dir,
-            subject,
-            mod_name,
-            lean_source,
-            stmt_blake3: stmt_blake3_hex,
-            expected_theorems,
-            expected_byte_defs,
-            print_axioms_targets,
-            extra_staged_callees: Vec::new(),
-            // Leaf regalloc verifies symbolic `planTotalStack regallocPlan` rather than a numeric
-            // Nat literal in ExportDag, so `certified_max_stack_bytes` stays honestly `None`.
-            certified_max_stack_bytes: None,
-            failure_family: LeanFailureFamily::StoreWorldRegalloc,
-            paranoid_min_timeout_ms: DEFAULT_REGALLOC_INDEPENDENT_KERNEL_TIMEOUT_MS,
-            option_b: None,
-        })
+        Err(ReleaseDenial::new(
+            E_PCC_REGALLOC_LEAF_RELEASE_UNSUPPORTED,
+            leaf_release_unsupported_message(),
+        ))
     }
 
     /// Family 4B (`StoreWorldRegallocLinked`): bind ONE consumer-parsed linked
@@ -4972,8 +4789,12 @@ impl ReleaseChecker {
         self.certify(obligation)
     }
 
-    /// Public fail-closed entry point to certify a register-allocated leaf StoreWorld binary
-    /// under the pinned Lean 4.35 triple-kernel toolchain, returning `(evidence, rendered_lean)`.
+    /// RETIRED fail-closed entry point for a register-allocated leaf StoreWorld binary.
+    ///
+    /// The leaf theorem only proves lowered-program execution equality, not source equivalence,
+    /// access safety or entry-precondition inhabitation, so this always returns
+    /// [`E_PCC_REGALLOC_LEAF_RELEASE_UNSUPPORTED`]. Use
+    /// [`Self::certify_store_world_regalloc_linked`] for a source-refining release.
     pub fn certify_store_world_regalloc(
         &self,
         parsed: &StoreWorldSsaProgram,
@@ -6778,30 +6599,33 @@ theorem bogus_stack_lhs_zero
         out
     }
 
-    /// Live end-to-end triple-kernel `ReleaseChecker::certify` test across ALL FIVE families:
+    /// Live end-to-end triple-kernel `ReleaseChecker::certify` test across FOUR release families
+    /// plus the retired leaf-regalloc refusal:
     /// 1. `Leaf` (`fnv1a_hash_u8`)
     /// 2. `Linked` (`linked_fnv1a_test` calling `fnv1a_hash_u8`)
     /// 3. `StoreWorld` (`sw_add_test`)
     /// 4. `StoreWorldConnectedNvme` (`os_nvme_queue.nssa` + exact 3,433 B `osNvmeQueueChunks`)
-    /// 5. `StoreWorldRegalloc` (`regalloc_mask_test` 25 B register-allocated leaf)
+    /// 5. RETIRED: `StoreWorldRegalloc` (`regalloc_mask_test` 25 B register-allocated leaf) MUST
+    ///    refuse to bind: it lacks source equivalence, access safety and entry non-vacuity.
     ///
     /// Confirms on EVERY family: `con_ron_declarations_checked > 0`,
     /// `nanoda_declarations_checked > 0`, `trust_model == RELEASE_TRUST_MODEL`,
     /// `schema == RELEASE_RECEIPT_SCHEMA`, and successful v2 `UntrustedReceipt::revalidate_against`.
     #[test]
     #[ignore = "requires pinned Nix Lean 4.35 triple-kernel toolchain (run explicitly in self-hosted CI)"]
-    fn live_triple_kernel_certify_all_five_families() {
+    fn live_triple_kernel_certify_four_families_and_refuse_leaf_regalloc() {
         use noble_ssa::nssa_call_ir::{parse_nssa_call_fn, CalleeRegistry};
         use noble_ssa::nssa_store_world_ir::parse_store_world_ssa;
 
         use noble_pcc::pcc_elf::PINNED_CON_RON_435_SHA256;
         use crate::pcc_store_world_regalloc::{
-            RegallocAllocMapInput, RegallocAllocSlotEntry, RegallocAllocSlotLoc,
+            leaf_release_unsupported_message, RegallocAllocMapInput, RegallocAllocSlotEntry,
+            RegallocAllocSlotLoc, E_PCC_REGALLOC_LEAF_RELEASE_UNSUPPORTED,
             REGALLOC_ALLOC_MAP_SCHEMA,
         };
         use crate::release::receipt::RELEASE_RECEIPT_SCHEMA;
 
-        let root = make_test_tmp("live_5_families");
+        let root = make_test_tmp("live_4_families_leaf_refused");
         let proof_dir = repo_proof_dir();
         let tc = PinnedToolchain::verify(
             PinnedToolchain::verify(Path::new(noble_pcc::pcc_elf::DEFAULT_LEAN_BIN), &noble_pcc::pcc_elf::LeanTrustOptions::default()).expect("pinned Lean 4.35 toolchain").lean_bin(),
@@ -6810,15 +6634,13 @@ theorem bogus_stack_lhs_zero
         .expect("pinned Lean 4.35.0 triple-kernel toolchain must verify on host");
         let policy = ReleasePolicy::pinned_435();
 
-        // Populate a private warm cache dir with cold-compiled `.olean` closures ONCE so all 5
+        // Populate a private warm cache dir with cold-compiled `.olean` closures ONCE so the four
         // families run via compiled-in `ReleaseBasePin` without redundant base recompiles!
-        // `StoreWorldConnectedNvme` (11 modules) and `StoreWorldRegalloc` (1 module) compile in
-        // parallel, then `X86_64ContractSwapSem` compiles once atop the shared 9-module prefix;
-        // every resulting `.olean` is cryptographically verified by `ReleaseBasePin` inside
-        // `ReleaseChecker::certify`.
+        // `X86_64ContractSwapSem` compiles once atop the shared prefix; every resulting `.olean`
+        // is cryptographically verified by `ReleaseBasePin` inside `ReleaseChecker::certify`.
         let warm_cache = root.join("warm_cache");
         fs::create_dir_all(&warm_cache).expect("mkdir warm_cache");
-        let (sw_nvme_built, regalloc_built) = std::thread::scope(|s| {
+        let sw_nvme_built = std::thread::scope(|s| {
             let h_sw = s.spawn(|| {
                 let snap = SourceSnapshot::materialize_approved_closure(
                     &root.join("snap_sw_nvme"),
@@ -6836,27 +6658,7 @@ theorem bogus_stack_lhs_zero
                 )
                 .expect("cold compile StoreWorldConnectedNvme closure")
             });
-            let h_ra = s.spawn(|| {
-                let snap = SourceSnapshot::materialize_approved_closure(
-                    &root.join("snap_regalloc"),
-                    ApprovedSourceClosure::StoreWorldRegalloc,
-                    &proof_dir,
-                )
-                .expect("materialize StoreWorldRegalloc closure");
-                AdmittedBaseClosure::compile_from_snapshot(
-                    &tc,
-                    &snap,
-                    &root.join("work_regalloc"),
-                    &root.join("staged_regalloc"),
-                    ApprovedSourceClosure::StoreWorldRegalloc.ordered_modules(),
-                    360_000,
-                )
-                .expect("cold compile StoreWorldRegalloc closure")
-            });
-            (
-                h_sw.join().expect("join sw_nvme base compile"),
-                h_ra.join().expect("join regalloc base compile"),
-            )
+            h_sw.join().expect("join sw_nvme base compile")
         });
         for m in ApprovedSourceClosure::StoreWorldConnectedNvme.ordered_modules() {
             fs::copy(
@@ -6864,13 +6666,6 @@ theorem bogus_stack_lhs_zero
                 warm_cache.join(format!("{m}.olean")),
             )
             .expect("copy sw_nvme olean into warm_cache");
-        }
-        for m in ApprovedSourceClosure::StoreWorldRegalloc.ordered_modules() {
-            fs::copy(
-                regalloc_built.staged_base_dir().join(format!("{m}.olean")),
-                warm_cache.join(format!("{m}.olean")),
-            )
-            .expect("copy regalloc olean into warm_cache");
         }
         {
             let linked_snap = SourceSnapshot::materialize_approved_closure(
@@ -7162,17 +6957,19 @@ theorem bogus_stack_lhs_zero
             0x5b, // pop rbx
             0xc3, // ret
         ];
-        let regalloc_ob = BoundObligation::for_store_world_regalloc(
+        let err = BoundObligation::for_store_world_regalloc(
             &regalloc_parsed,
             &alloc_map,
             &alloc_map_raw,
             &regalloc_bytes,
             &proof_dir,
         )
-        .expect("bind store_world_regalloc");
+        .expect_err("leaf StoreWorldRegalloc release binding MUST be refused");
+        assert_eq!(err.code, E_PCC_REGALLOC_LEAF_RELEASE_UNSUPPORTED);
+        assert_eq!(err.message, leaf_release_unsupported_message());
 
-        // ---- Run all 5 live triple-kernel certifications concurrently ----
-        let (leaf_ev, linked_ev, sw_ev, nvme_ev, regalloc_ev) = std::thread::scope(|s| {
+        // ---- Run all 4 live triple-kernel certifications concurrently ----
+        let (leaf_ev, linked_ev, sw_ev, nvme_ev) = std::thread::scope(|s| {
             let h_leaf = s.spawn(|| {
                 checker
                     .certify(leaf_ob)
@@ -7193,17 +6990,11 @@ theorem bogus_stack_lhs_zero
                     .certify(nvme_ob)
                     .expect("live StoreWorldConnectedNvme triple-kernel certify must pass")
             });
-            let h_ra = s.spawn(|| {
-                checker
-                    .certify(regalloc_ob)
-                    .expect("live StoreWorldRegalloc triple-kernel certify must pass")
-            });
             (
                 h_leaf.join().expect("join Leaf"),
                 h_linked.join().expect("join Linked"),
                 h_sw.join().expect("join StoreWorld"),
                 h_nvme.join().expect("join StoreWorldConnectedNvme"),
-                h_ra.join().expect("join StoreWorldRegalloc"),
             )
         });
 
@@ -7215,9 +7006,58 @@ theorem bogus_stack_lhs_zero
             nvme_ev.connected_composition_theorem(),
             Some(CONNECTED_NVME_E2E_THEOREM)
         );
-        assert_triple_evidence("StoreWorldRegalloc", &regalloc_ev);
 
         cleanup_dir(&root);
+    }
+
+    #[test]
+    fn leaf_regalloc_release_obligation_is_refused_with_exact_diagnostic() {
+        use noble_ssa::nssa_call_ir::CalleeRegistry;
+        use noble_ssa::nssa_store_world_ir::parse_store_world_ssa;
+
+        use crate::pcc_store_world_regalloc::{
+            leaf_release_unsupported_message, RegallocAllocMapInput,
+            E_PCC_REGALLOC_LEAF_RELEASE_UNSUPPORTED, REGALLOC_ALLOC_MAP_SCHEMA,
+        };
+
+        let parsed = parse_store_world_ssa(
+            "fn leaf_release_refusal(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {\n\
+               ret %a\n\
+             }\n",
+            &CalleeRegistry::with_builtin_proved_kernels(),
+        )
+        .expect("parse leaf release-refusal probe");
+        let alloc_map = RegallocAllocMapInput {
+            schema: REGALLOC_ALLOC_MAP_SCHEMA.to_string(),
+            fn_name: parsed.fn_name().to_string(),
+            ssa_blake3: parsed.ssa_blake3().to_string(),
+            num_slots: parsed.num_slots(),
+            ret_slot: parsed.ret_slot(),
+            slot_locations: Vec::new(),
+            callee_saved_pushed: Vec::new(),
+            frame_bytes: 0,
+            static_stack_bound_bytes: 0,
+            reg_pool: Vec::new(),
+            regs_allocated: 0,
+            spilled_slots: 0,
+            spill_frame_slots: 0,
+            const_folded_slots: 0,
+            fused_cond_slots: 0,
+            dead_slots: 0,
+        };
+        match BoundObligation::for_store_world_regalloc(
+            &parsed,
+            &alloc_map,
+            b"{}",
+            &[0xC3],
+            &repo_proof_dir(),
+        ) {
+            Ok(_) => panic!("leaf StoreWorldRegalloc release binding MUST be refused"),
+            Err(err) => {
+                assert_eq!(err.code, E_PCC_REGALLOC_LEAF_RELEASE_UNSUPPORTED);
+                assert_eq!(err.message, leaf_release_unsupported_message());
+            }
+        }
     }
 
     #[test]

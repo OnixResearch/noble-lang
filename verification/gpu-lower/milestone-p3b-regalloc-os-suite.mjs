@@ -10,8 +10,8 @@
  *       + 1 explicit nonzero-spill-frame `frame_bytes > 0` 10-live-slot kernel):
  *      - `noble-lower compile-store-world` vs `compile-store-world-regalloc`
  *        code-size reduction & stack bounds
- *      - `noble-pcc verify-store-world-regalloc-pcc --independent-kernel`
- *        (cold build for kernel 0 to pin `X86_64RegAllocSem.olean` BLAKE3,
+ *      - `noble-pcc-legacy verify-store-world-regalloc-pcc --independent-kernel`
+ *        (cold build for kernel 0 to pin `X86_64RegAllocLinkedSem.olean` BLAKE3,
  *         authenticated warm cache `--olean-dir` + `--expected-olean-blake3`
  *         for kernels 1..5)
  *      - Unified `crates/noble-pcc/src/release/` custody (`release_receipt_blake3`,
@@ -22,7 +22,7 @@
  *        identical `release_receipt_blake3`, `elf_text_blake3`, `raw_text_blake3`,
  *        `ssa_blake3`, `stmt_blake3`, `semantics_blake3`.
  *   3. Fail-Closed Cold-Build Pin Mismatch (Astra H1 Fix):
- *      - Wrong `--expected-olean-blake3 X86_64RegAllocSem=0000...` on a cold build
+ *      - Wrong `--expected-olean-blake3 X86_64RegAllocLinkedSem=0000...` on a cold build
  *        must fail closed with `E_RELEASE_BASE_TAMPERED`.
  *   4. 5 Real Production `kernels/os/*.nssa` Regalloc Compilation + Size Reduction
  *      (`os_nvme_queue`, `os_wasi_cap_bridge`, `os_napi_dma_ring`, `os_xous_ipc`,
@@ -302,8 +302,17 @@ function assertValidPccReceipt(pccJson, lowerJson, label, expectSpillFrame = fal
     /^[0-9a-f]{64}$/,
     `${label}: release_receipt_blake3 must be 64-hex`,
   );
-  assert.equal(pccJson.elf_text_len, lowerJson.regalloc_text_len, `${label}: elf_text_len`);
-  assert.equal(pccJson.raw_text_blake3, lowerJson.raw_text_blake3, `${label}: raw_text_blake3`);
+  assert.equal(pccJson.verification_scope, 'component_elf_so_regalloc_linked');
+  assert.equal(pccJson.semantic_depth, 'source_refinement');
+  assert.equal(pccJson.source_equivalence_verified, true);
+  assert.equal(pccJson.entry_pre_inhabited_verified, true);
+  assert.equal(pccJson.access_safety_verified, true);
+  assert.equal(pccJson.release_eligible, true);
+  assert.equal(pccJson.ssa_blake3, lowerJson.ssa_blake3);
+  assert.equal(pccJson.elf_symbol, lowerJson.fn_name);
+  assert.equal(pccJson.static_stack_bound_bytes, lowerJson.static_stack_bound_bytes);
+  assert.equal(pccJson.elf_text_len, lowerJson.linked_text_len, `${label}: elf_text_len`);
+  assert.equal(pccJson.raw_text_blake3, lowerJson.raw_linked_text_blake3, `${label}: raw_text_blake3`);
   assertPureAxioms(pccJson.axioms, label);
 
   const ik = pccJson.independent_kernel_recheck;
@@ -545,7 +554,7 @@ int main(int argc, char **argv) {
 function main() {
   const tStart = performance.now();
   const nobleLowerBin = resolveBin('noble-lower');
-  const noblePccBin = resolveBin('noble-pcc');
+  const noblePccBin = resolveBin('noble-pcc-legacy');
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'noble-p3b-regalloc-os-suite-'));
 
   try {
@@ -603,6 +612,7 @@ function main() {
       // 1b. Regalloc StoreWorld compilation
       const regRes = runCmd(nobleLowerBin, [
         'compile-store-world-regalloc',
+        '--canonical-linked-pcc',
         '--ssa',
         ssaPath,
         '--out-elf',
@@ -618,7 +628,7 @@ function main() {
         `compile-store-world-regalloc failed for ${k.name}:\n${regRes.stdout}\n${regRes.stderr}`,
       );
       const regJson = parseJsonStrict(regRes.stdout, `compile-store-world-regalloc (${k.name})`);
-      const regallocBytes = regJson.regalloc_text_len;
+      const regallocBytes = regJson.linked_text_len;
       const compressionRatio = Number((canonicalBytes / regallocBytes).toFixed(3));
 
       // 1c. Dual-Kernel Regalloc PCC (`--independent-kernel`)
@@ -642,10 +652,10 @@ function main() {
         '--independent-kernel',
       ];
       if (!isCold) {
-        assert.ok(pinnedRegallocOleanBlake3, 'expected pinned X86_64RegAllocSem.olean BLAKE3');
+        assert.ok(pinnedRegallocOleanBlake3, 'expected pinned X86_64RegAllocLinkedSem.olean BLAKE3');
         pccArgs.push(
           '--expected-olean-blake3',
-          `X86_64RegAllocSem=${pinnedRegallocOleanBlake3}`,
+          `X86_64RegAllocLinkedSem=${pinnedRegallocOleanBlake3}`,
         );
       }
 
@@ -659,8 +669,8 @@ function main() {
       assertValidPccReceipt(pccJson, regJson, k.name, Boolean(k.expectSpillFrame));
 
       if (isCold) {
-        const oleanPath = path.join(warmOleanDir, 'X86_64RegAllocSem.olean');
-        assert.ok(fs.existsSync(oleanPath), 'cold build must populate X86_64RegAllocSem.olean');
+        const oleanPath = path.join(warmOleanDir, 'X86_64RegAllocLinkedSem.olean');
+        assert.ok(fs.existsSync(oleanPath), 'cold build must populate X86_64RegAllocLinkedSem.olean');
         pinnedRegallocOleanBlake3 = blake3File(oleanPath);
       }
 
@@ -811,7 +821,7 @@ function main() {
       '--olean-dir',
       tamperOleanDir,
       '--expected-olean-blake3',
-      `X86_64RegAllocSem=${wrongPin}`,
+      `X86_64RegAllocLinkedSem=${wrongPin}`,
       '--independent-kernel',
     ]);
     assert.notEqual(mismatchRes.status, 0, 'cold-build pin mismatch MUST fail closed');

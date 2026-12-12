@@ -29,10 +29,6 @@
  * Usage:
  *   bun scripts/pcc-route-coverage.mjs --lean-bin <lean> --olean-dir <cache> [--check]
  *       [--only <substring>] [--noble-lower <bin>] [--noble-pcc-legacy <bin>] [--timeout-ms <n>]
- *       [--state <file>]
- *
- * `--state <file>` (local iteration only) keeps finished verdicts between invocations, keyed by
- * the kernel source, both binaries and the base `.olean` pins, so an interrupted run resumes.
  */
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -41,6 +37,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { blake3Hex } from "../tools/noble-spec-dossier/blake3.mjs";
+import { requireRouteBinding } from "./pcc-route-binding.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PROOFS_DIR = path.join(REPO_ROOT, "verification", "gpu-lower", "proofs");
@@ -100,7 +97,7 @@ const NOBLE_LOWER = argVal("--noble-lower") ?? path.join(REPO_ROOT, "target", "r
 const NOBLE_PCC_LEGACY =
   argVal("--noble-pcc-legacy") ?? path.join(REPO_ROOT, "target", "release", "noble-pcc-legacy");
 const TIMEOUT_MS = Number(argVal("--timeout-ms") ?? "900000");
-const STATE_PATH = argVal("--state");
+if (process.argv.includes("--state")) fail("--state removed: a saved verdict is not a fresh route check");
 
 if (!LEAN_BIN || !OLEAN_DIR) fail("--lean-bin <lean> and --olean-dir <cache dir> are required");
 for (const bin of [LEAN_BIN, NOBLE_LOWER, NOBLE_PCC_LEGACY]) {
@@ -251,8 +248,8 @@ function firstLine(text) {
   return String(text ?? "").split("\n")[0].slice(0, 200);
 }
 
-async function runRoute(route, kernelPath, rel, tmpDir, pinsCsv, cached) {
-  const stem = `${path.basename(kernelPath, ".nssa")}.${route.id}`;
+async function runRoute(route, kernelPath, rel, tmpDir, pinsCsv) {
+  const stem = `${blake3Hex(Buffer.from(rel))}.${route.id}`;
   const elf = path.join(tmpDir, `${stem}.so`);
   const map = path.join(tmpDir, `${stem}.alloc-map.json`);
   const comp = run(
@@ -266,16 +263,19 @@ async function runRoute(route, kernelPath, rel, tmpDir, pinsCsv, cached) {
   }
   // Leaf receipts report `regalloc_text_len`, linked receipts `linked_text_len`; the unoptimized
   // `compile-store-world` size is reported by both, under different names.
-  const textLen = compJson.regalloc_text_len ?? compJson.linked_text_len;
-  const baselineLen = compJson.baseline_text_len ?? compJson.baseline_linked_text_len;
-  if (!Number.isInteger(textLen) || !Number.isInteger(baselineLen)) {
+  const linked = route.id === "regalloc_linked";
+  const textLen = linked ? compJson.linked_text_len : compJson.regalloc_text_len;
+  const baselineLen = linked ? compJson.baseline_linked_text_len : compJson.baseline_text_len;
+  if (![textLen, baselineLen].every((n) => Number.isSafeInteger(n) && n > 0)) {
     fail(`compile receipt for ${kernelPath} [${route.id}] has no text length`);
   }
+  const elfDigest = blake3Hex(fs.readFileSync(elf));
+  const mapDigest = blake3Hex(fs.readFileSync(map));
+  if (elfDigest !== compJson.elf_blake3) fail(`compiled ELF mismatch for ${rel} [${route.id}]`);
   const entry = { compile: "ok", text_len: textLen, baseline_text_len: baselineLen };
   if (RESOURCE_SKIPS[route.id].includes(rel)) {
-    return { ...entry, verify: "skipped", error_code: "E_COVERAGE_RESOURCE_BUDGET", uncached: true };
+    return { ...entry, verify: "skipped", error_code: "E_COVERAGE_RESOURCE_BUDGET" };
   }
-  if (cached !== undefined) return cached;
   const started = Date.now();
   const ver = await runBudgeted(
     NOBLE_PCC_LEGACY,
@@ -300,7 +300,11 @@ async function runRoute(route, kernelPath, rel, tmpDir, pinsCsv, cached) {
     return { ...entry, unfinished: `exceeded the ${MEMORY_BUDGET_KIB} KiB memory ceiling; list it in RESOURCE_SKIPS` };
   }
   if (ver.status === 0 && verJson?.status === "verified" && verJson.verified === true) {
-    const axioms = [...(verJson.axioms ?? [])].sort();
+    requireRouteBinding(route.id, compJson, verJson, mapDigest);
+    if (elfDigest !== blake3Hex(fs.readFileSync(elf)) || mapDigest !== blake3Hex(fs.readFileSync(map))) {
+      fail(`inputs changed during ${route.id} verification for ${rel}`);
+    }
+    const axioms = verJson.axioms;
     if (axioms.some((a) => !PERMITTED_AXIOMS.includes(a))) {
       return { ...entry, verify: "rejected", error_code: "E_COVERAGE_UNPERMITTED_AXIOM", detail: axioms.join(",") };
     }
@@ -342,16 +346,11 @@ const pins = Object.fromEntries(
 );
 const pinsCsvFor = (routeId) => closures[routeId].map((m) => `${m}=${pins[m]}`).join(",");
 
-// Local resume state: a verdict is reused only for identical inputs.
-const toolsKey = blake3Hex(
-  Buffer.concat([fs.readFileSync(NOBLE_LOWER), fs.readFileSync(NOBLE_PCC_LEGACY), Buffer.from(JSON.stringify(pins))]),
-);
-const state = STATE_PATH && fs.existsSync(STATE_PATH) ? (parseJson(fs.readFileSync(STATE_PATH, "utf8")) ?? {}) : {};
-const stateKey = (routeId, kernelPath) => `${toolsKey}:${routeId}:${blake3Hex(fs.readFileSync(kernelPath))}`;
 const unfinished = [];
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pcc-route-coverage-"));
 const kernels = listKernels(KERNELS_DIR).filter((k) => !ONLY || k.includes(ONLY));
+if (!kernels.length) fail("no kernels selected");
 const ledgerKernels = {};
 const summary = Object.fromEntries(
   ROUTES.map((r) => [r.id, { verified: 0, rejected: 0, skipped: 0, not_compiled: 0 }]),
@@ -363,17 +362,12 @@ for (const kernelPath of kernels) {
   const routes = {};
   let proven = false;
   for (const route of ROUTES) {
-    const key = stateKey(route.id, kernelPath);
-    const result = await runRoute(route, kernelPath, rel, tmpDir, pinsCsvFor(route.id), state[key]);
+    const result = await runRoute(route, kernelPath, rel, tmpDir, pinsCsvFor(route.id));
     if (result.unfinished !== undefined) {
       // Never recorded: whether Lean was killed or timed out depends on this machine.
       unfinished.push(`${rel} [${route.id}]: ${result.unfinished}`);
       console.error(`  ${rel} [${route.id}] DID NOT FINISH — ${result.unfinished}`);
       continue;
-    }
-    if (STATE_PATH && state[key] === undefined && !result.uncached) {
-      state[key] = result;
-      fs.writeFileSync(STATE_PATH, JSON.stringify(state));
     }
     routes[route.id] = ledgerEntry(result);
     const bucket = result.compile !== "ok" ? "not_compiled" : result.verify;

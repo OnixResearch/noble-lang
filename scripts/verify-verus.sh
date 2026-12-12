@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+# Pinned Verus gate plus independent reviewed-property pins. The aggregate proof can
+# stay green after a postcondition is weakened, so `scripts/verus-reviewed-properties.json`
+# pins every named obligation's reviewed signature/attributes/requires/ensures/decreases/
+# invariant/recommends surface. Any drift fails closed until deliberately re-reviewed.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -50,7 +54,7 @@ if [[ ! -f "${CORE_LIB_RS}" ]]; then
     exit 1
 fi
 
-for req_tool in jq sha256sum readlink env; do
+for req_tool in jq sha256sum readlink env python3; do
     if ! command -v "${req_tool}" >/dev/null 2>&1; then
         echo "ERROR: required tool '${req_tool}' not found in PATH" >&2
         exit 1
@@ -134,7 +138,6 @@ done
 OUT_DIR="$(mktemp -d "${TMPDIR:-/tmp}/noble-verus-out.XXXXXX")"
 trap 'rm -rf "${OUT_DIR}"' EXIT
 JSON_OUT="${OUT_DIR}/verus.json"
-
 set +e
 if [[ "${ALLOW_UNPINNED}" -eq 0 ]]; then
     # Scrubbed environment: strips ambient PATH, LD_PRELOAD, LD_LIBRARY_PATH, RUSTFLAGS, VERUS_*.
@@ -272,8 +275,41 @@ for fn_name in "${REQUIRED_FUNCS[@]}"; do
     fi
 done
 
+REVIEWED_JSON="${OUT_DIR}/reviewed-properties.json"
+
+# Independent reviewed-property pins: the aggregate proof below can pass after
+# a postcondition is weakened, so the exact reviewed contract surface is pinned
+# separately and any drift is a review event, not an automatic pass.
+REVIEWED_PINS="${REPO_ROOT}/scripts/verus-reviewed-properties.json"
+if [[ ! -f "${REVIEWED_PINS}" ]]; then
+    echo "ERROR [E_VERUS_REVIEWED_PROPERTY_PINS_MISSING]: missing ${REVIEWED_PINS}" >&2
+    exit 1
+fi
+REQUIRE_ARGS=()
+for fn_name in "${REQUIRED_FUNCS[@]}"; do
+    REQUIRE_ARGS+=(--require "${fn_name}")
+done
+set +e
+python3 "${SCRIPT_DIR}/verus-reviewed-properties.py" check \
+    --repo-root "${REPO_ROOT}" \
+    --pins "${REVIEWED_PINS}" \
+    "${REQUIRE_ARGS[@]}" > "${REVIEWED_JSON}"
+REVIEWED_EXIT=$?
+set -e
+if [[ ${REVIEWED_EXIT} -ne 0 ]]; then
+    cat "${REVIEWED_JSON}" >&2
+    case "${REVIEWED_EXIT}" in
+        10) echo "ERROR [E_VERUS_REVIEWED_ROSTER_INCOMPLETE]: add reviewed-property pins for every required production obligation" >&2 ;;
+        11) echo "ERROR [E_VERUS_REVIEWED_ROSTER_UNEXPECTED]: remove stale reviewed-property pins or restore the reviewed roster" >&2 ;;
+        12) echo "ERROR [E_VERUS_REVIEWED_PROPERTY_DRIFT]: reviewed Verus contract surface changed; re-review the clauses and deliberately update ${REVIEWED_PINS}" >&2 ;;
+        13) echo "ERROR [E_VERUS_REVIEWED_PROPERTY_UNEXTRACTABLE]: cannot extract a reviewed contract for a required obligation" >&2 ;;
+        *) echo "ERROR [E_VERUS_REVIEWED_PROPERTY_CHECK_FAILED]: reviewed-property checker exited ${REVIEWED_EXIT}" >&2 ;;
+    esac
+    exit 1
+fi
+
 if [[ "${ALLOW_UNPINNED}" -eq 1 ]]; then
-    echo "PASS [UNPINNED-DIAGNOSTIC]: Verus verified ${VERIFIED_COUNT} items (0 errors) and all ${#REQUIRED_FUNCS[@]} named obligations (UNPINNED — NOT RELEASE ELIGIBLE)."
+    echo "PASS [UNPINNED-DIAGNOSTIC]: Verus verified ${VERIFIED_COUNT} items (0 errors), all ${#REQUIRED_FUNCS[@]} named obligations, and ${#REQUIRED_FUNCS[@]} reviewed-property pins (UNPINNED — NOT RELEASE ELIGIBLE)."
 else
-    echo "PASS [PINNED-CLOSURE]: Verus verified ${VERIFIED_COUNT} items (0 errors), ${#PINNED_CLOSURE_SHA256[@]} pinned closure artifacts, and all ${#REQUIRED_FUNCS[@]} named production obligations."
+    echo "PASS [PINNED-CLOSURE]: Verus verified ${VERIFIED_COUNT} items (0 errors), ${#PINNED_CLOSURE_SHA256[@]} pinned closure artifacts, all ${#REQUIRED_FUNCS[@]} named production obligations, and ${#REQUIRED_FUNCS[@]} independent reviewed-property pins."
 fi

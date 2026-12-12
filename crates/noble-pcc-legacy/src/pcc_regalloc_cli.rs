@@ -41,6 +41,13 @@ pub use crate::pcc_store_world_regalloc::*;
 
 pub const REGALLOC_VERIFICATION_SCOPE_LEAF: &str = "component_elf_so_regalloc_leaf";
 pub const REGALLOC_VERIFICATION_SCOPE_LINKED: &str = "component_elf_so_regalloc_linked";
+/// Leaf receipts cover execution of the exact ELF bytes against the semantics of the *lowered*
+/// `RegAllocProg`; they do not relate that program to the consumer-parsed `.nssa` source.
+pub const REGALLOC_SEMANTIC_DEPTH_LOWERED_EXECUTION: &str = "lowered_program_execution";
+/// Linked receipts cover source refinement (`LinkedPost` against `evalStoreWorldProg`), access
+/// safety (`checkStoreWorldSafeWithCallees`) and an inhabited entry precondition
+/// (`ra_entry_pre_nonvacuous`).
+pub const REGALLOC_SEMANTIC_DEPTH_SOURCE_REFINEMENT: &str = "source_refinement";
 pub const PCC_REGALLOC_SEMANTICS_DOMAIN: &str = "noble-pcc-regalloc-semantics/v1";
 pub const PCC_REGALLOC_LINKED_SEMANTICS_DOMAIN: &str = "noble-pcc-regalloc-linked-semantics/v1";
 pub const REGALLOC_NANODA_STACK_BYTES: u64 = 8_388_608;
@@ -195,6 +202,21 @@ pub struct VerifyStoreWorldRegallocPccReceipt {
     pub status: String,
     pub verified: bool,
     pub verification_scope: String,
+    /// `lowered_program_execution` or `source_refinement`. Leaf execution equality is NOT a
+    /// source-equivalence or access-safety claim.
+    pub semantic_depth: String,
+    /// The checked theorem relates machine execution to the consumer-parsed `.nssa` program.
+    pub source_equivalence_verified: bool,
+    /// The checked obligations include `checkStoreWorldSafe[WithCallees]` access safety.
+    pub access_safety_verified: bool,
+    /// The consumer-side Rust port of `checkSWEntryPreSat` accepted the entry precondition.
+    pub entry_pre_inhabited: bool,
+    /// Lean `ra_entry_pre_nonvacuous` (`checkSWEntryPreSat_sound_full`) established a concrete
+    /// entry witness. Only the source-refining linked route emits this theorem.
+    pub entry_pre_inhabited_verified: bool,
+    /// This receipt was minted through pinned release custody with the full source-refinement,
+    /// safety and non-vacuity obligations. Diagnostic and leaf receipts are always `false`.
+    pub release_eligible: bool,
     pub trust_model: String,
     pub fn_name: String,
     pub elf_symbol: String,
@@ -309,8 +331,11 @@ fn parse_and_audit_theorem_axioms(
 /// Diagnostic-only staging helper for non-release/single-kernel regalloc runs.
 ///
 /// Release-eligible runs NEVER call this function — they execute exclusively through
-/// `ReleaseChecker::certify(BoundObligation::for_store_world_regalloc(...))` with compiled-in
-/// `ApprovedSourceClosure` and `ReleaseBasePin` / `AdmittedBaseClosure::compile_from_snapshot`.
+/// `ReleaseChecker::certify(BoundObligation::for_store_world_regalloc_linked(...))` with
+/// compiled-in `ApprovedSourceClosure` and `ReleaseBasePin` /
+/// `AdmittedBaseClosure::compile_from_snapshot`. The leaf
+/// `BoundObligation::for_store_world_regalloc` is retired and always refuses release because the
+/// leaf theorem lacks source equivalence, access safety and entry-precondition inhabitation.
 ///
 /// Even on diagnostic runs, this helper:
 /// - **NEVER** reuses an unauthenticated `.olean` on file-existence alone (`E_RELEASE_BASE_UNAUTHENTICATED`
@@ -1022,6 +1047,12 @@ pub fn run_verify_store_world_regalloc_pcc_with_role_policy(
                     status: "verified".to_string(),
                     verified: true,
                     verification_scope: REGALLOC_VERIFICATION_SCOPE_LINKED.to_string(),
+                    semantic_depth: REGALLOC_SEMANTIC_DEPTH_SOURCE_REFINEMENT.to_string(),
+                    source_equivalence_verified: true,
+                    access_safety_verified: true,
+                    entry_pre_inhabited: true,
+                    entry_pre_inhabited_verified: true,
+                    release_eligible: true,
                     trust_model: release_receipt.trust_model().to_string(),
                     fn_name: parsed.fn_name().to_string(),
                     elf_symbol: sym_name,
@@ -1143,6 +1174,12 @@ pub fn run_verify_store_world_regalloc_pcc_with_role_policy(
                 status: "verified".to_string(),
                 verified: true,
                 verification_scope: REGALLOC_VERIFICATION_SCOPE_LINKED.to_string(),
+                semantic_depth: REGALLOC_SEMANTIC_DEPTH_SOURCE_REFINEMENT.to_string(),
+                source_equivalence_verified: true,
+                access_safety_verified: true,
+                entry_pre_inhabited: true,
+                entry_pre_inhabited_verified: true,
+                release_eligible: false,
                 trust_model: diag_out.trust_model,
                 fn_name: parsed.fn_name().to_string(),
                 elf_symbol: sym_name,
@@ -1190,71 +1227,23 @@ pub fn run_verify_store_world_regalloc_pcc_with_role_policy(
         ));
     }
 
-    // 5A. RELEASE-ELIGIBLE LEAF PATH: single-input `ReleaseChecker::certify(BoundObligation)`!
-    if let CustodyMode::PinnedRelease(pinned_tc) = &custody_mode {
-        if independent_kernel && semantics_pinned {
-            if !trust.expected_olean_blake3.is_empty() {
-                let compiled_pin = ReleaseBasePin::for_approved_closure(
-                    ApprovedSourceClosure::StoreWorldRegalloc,
-                )
-                .ok_or_else(|| {
-                    PccElfError::new(
-                        "E_RELEASE_BASE_UNAUTHENTICATED",
-                        "missing compiled-in ReleaseBasePin for StoreWorldRegalloc",
-                    )
-                })?;
-                compiled_pin.reject_conflicting_cli_pins(&trust.expected_olean_blake3)?;
-            }
-
-            let checker =
-                ReleaseChecker::new(pinned_tc.clone(), timeout_ms, olean_dir.clone());
-            let (evidence, rendered_lean) = checker.certify_store_world_regalloc(
-                &parsed,
-                &alloc_map,
-                alloc_map_raw.as_bytes(),
-                &elf_text_bytes,
-                &canonical_proof_dir,
-            )?;
-            let release_receipt = ReleaseReceipt::from_evidence(&evidence);
-
-            write_out_lean_if_requested(out_lean.as_deref(), &rendered_lean)?;
-
-            let ind_report = RegallocIndependentKernelReport::from_release_evidence(&evidence);
-
-            let receipt = VerifyStoreWorldRegallocPccReceipt {
-                schema: PCC_REGALLOC_RECEIPT_SCHEMA.to_string(),
-                status: "verified".to_string(),
-                verified: true,
-                verification_scope: REGALLOC_VERIFICATION_SCOPE_LEAF.to_string(),
-                trust_model: release_receipt.trust_model().to_string(),
-                fn_name: parsed.fn_name().to_string(),
-                elf_symbol: sym_name,
-                ssa_blake3: parsed.ssa_blake3().to_string(),
-                alloc_map_blake3,
-                caller_text_len: elf_text_bytes.len(),
-                whole_linked_text_len: elf_text_bytes.len(),
-                elf_text_len: elf_text_bytes.len(),
-                elf_text_blake3,
-                raw_text_blake3,
-                stmt_blake3: evidence.stmt_blake3().to_string(),
-                semantics_blake3,
-                lean_module: evidence.lean_module().to_string(),
-                compact_num_slots: prog.num_slots(),
-                compact_ret_slot: prog.ret_slot(),
-                frame_bytes: plan.frame_bytes(),
-                static_stack_bound_bytes: alloc_map.static_stack_bound_bytes,
-                callee_count: 0,
-                callee_saved_pushed: alloc_map.callee_saved_pushed,
-                callee_store_blake3,
-                lean_binary_sha256: evidence.lean_binary_sha256().to_string(),
-                lean_ms: evidence.lean_ms(),
-                axioms: evidence.axioms().to_vec(),
-                independent_kernel_recheck: Some(ind_report),
-                release_receipt_blake3: Some(release_receipt.receipt_blake3().to_string()),
-                release_receipt: Some(release_receipt.clone()),
-            };
-            return Ok((receipt, Some(release_receipt)));
-        }
+    // 5A. LEAF RELEASE IS REFUSED: `X86_64RegAllocSem.regalloc_elf_sound` proves execution of the
+    //     exact ELF bytes equals `evalRegAllocSource` of the LOWERED `RegAllocProg` under
+    //     heap/stack disjointness. It does NOT prove source equivalence to `evalStoreWorldProg`,
+    //     access safety (`checkStoreWorldSafe[WithCallees]`), or an inhabited entry precondition
+    //     (`checkSWEntryPreSat`). Minting a release receipt from it would credit all three without
+    //     proof, so release custody stops here with an exact diagnostic. The source-refining
+    //     `X86_64RegAllocLinkedSem` route remains release-capable; the same leaf bytes can still
+    //     be translation-validated as a diagnostic below.
+    if leaf_release_is_refused(
+        matches!(custody_mode, CustodyMode::PinnedRelease(_)),
+        independent_kernel,
+        semantics_pinned,
+    ) {
+        return Err(PccElfError::new(
+            E_PCC_REGALLOC_LEAF_RELEASE_UNSUPPORTED,
+            leaf_release_unsupported_message(),
+        ));
     }
 
     // 5B. NON-RELEASE / DIAGNOSTIC LEAF PATH (`lean4.35-only` or `unpinned-dev`):
@@ -1318,6 +1307,12 @@ pub fn run_verify_store_world_regalloc_pcc_with_role_policy(
             status: "verified".to_string(),
             verified: true,
             verification_scope: REGALLOC_VERIFICATION_SCOPE_LEAF.to_string(),
+            semantic_depth: REGALLOC_SEMANTIC_DEPTH_LOWERED_EXECUTION.to_string(),
+            source_equivalence_verified: false,
+            access_safety_verified: false,
+            entry_pre_inhabited: true,
+            entry_pre_inhabited_verified: false,
+            release_eligible: false,
             trust_model: diag_out.trust_model,
             fn_name: parsed.fn_name().to_string(),
             elf_symbol: sym_name,
@@ -2122,7 +2117,7 @@ fn cap_attenuate_test(%rights: i64, %mask: i64, %a2: i64, %a3: i64) -> i64 {
         static PCC_BIN: OnceLock<PathBuf> = OnceLock::new();
         PCC_BIN
             .get_or_init(|| {
-                if let Ok(env_bin) = std::env::var("NOBLE_PCC_BIN") {
+                if let Ok(env_bin) = std::env::var("NOBLE_PCC_LEGACY_BIN") {
                     let p = PathBuf::from(env_bin);
                     if p.is_file() {
                         return p;
@@ -2132,7 +2127,7 @@ fn cap_attenuate_test(%rights: i64, %mask: i64, %a2: i64, %a3: i64) -> i64 {
                 // `target/.cargo-lock` AND always compiles the current workspace source!
                 let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
                 let separate_target = std::env::temp_dir().join(format!(
-                    "noble-pcc-test-self-bin-target-{}",
+                    "noble-pcc-legacy-test-self-bin-target-{}",
                     std::process::id()
                 ));
                 let cargo_bin = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
@@ -2142,20 +2137,20 @@ fn cap_attenuate_test(%rights: i64, %mask: i64, %a2: i64, %a3: i64) -> i64 {
                         "build",
                         "--locked",
                         "--package",
-                        "noble-pcc",
+                        "noble-pcc-legacy",
                         "--bin",
-                        "noble-pcc",
+                        "noble-pcc-legacy",
                         "--target-dir",
                     ])
                     .arg(&separate_target)
                     .status()
-                    .expect("spawn cargo build --bin noble-pcc");
+                    .expect("spawn cargo build --bin noble-pcc-legacy");
                 assert!(
                     status.success(),
-                    "failed building noble-pcc CLI binary for serialized JSON revalidation test"
+                    "failed building noble-pcc-legacy CLI binary for serialized JSON revalidation test"
                 );
-                let built = separate_target.join("debug").join("noble-pcc");
-                assert!(built.is_file(), "missing built noble-pcc at {}", built.display());
+                let built = separate_target.join("debug").join("noble-pcc-legacy");
+                assert!(built.is_file(), "missing built noble-pcc-legacy at {}", built.display());
                 built
             })
             .clone()
@@ -2168,6 +2163,12 @@ fn cap_attenuate_test(%rights: i64, %mask: i64, %a2: i64, %a3: i64) -> i64 {
             status: "verified".to_string(),
             verified: true,
             verification_scope: REGALLOC_VERIFICATION_SCOPE_LINKED.to_string(),
+            semantic_depth: REGALLOC_SEMANTIC_DEPTH_SOURCE_REFINEMENT.to_string(),
+            source_equivalence_verified: true,
+            access_safety_verified: true,
+            entry_pre_inhabited: true,
+            entry_pre_inhabited_verified: true,
+            release_eligible: false,
             trust_model: "lean4.35-only".to_string(),
             fn_name: "demo".to_string(),
             elf_symbol: "demo".to_string(),
@@ -2202,6 +2203,116 @@ fn cap_attenuate_test(%rights: i64, %mask: i64, %a2: i64, %a3: i64) -> i64 {
             "non-release VerifyStoreWorldRegallocPccReceipt MUST omit release_receipt"
         );
         assert!(val.get("release_receipt_blake3").is_none());
+    }
+
+    #[test]
+    fn regalloc_leaf_and_linked_semantic_depth_labels_are_not_interchangeable() {
+        assert_ne!(
+            REGALLOC_SEMANTIC_DEPTH_LOWERED_EXECUTION,
+            REGALLOC_SEMANTIC_DEPTH_SOURCE_REFINEMENT
+        );
+        let json = serde_json::json!({
+            "scope": REGALLOC_VERIFICATION_SCOPE_LEAF,
+            "depth": REGALLOC_SEMANTIC_DEPTH_LOWERED_EXECUTION,
+            "source_equivalence_verified": false,
+            "access_safety_verified": false,
+            "release_eligible": false,
+            "diagnostic": E_PCC_REGALLOC_LEAF_RELEASE_UNSUPPORTED,
+        });
+        assert_eq!(json["source_equivalence_verified"], serde_json::json!(false));
+        assert_eq!(json["access_safety_verified"], serde_json::json!(false));
+        assert_eq!(json["release_eligible"], serde_json::json!(false));
+        assert!(leaf_release_unsupported_message().contains("evalStoreWorldProg"));
+        assert!(leaf_release_unsupported_message().contains("checkSWEntryPreSat"));
+    }
+
+    /// Release custody on the leaf route MUST fail closed with the exact diagnostic instead of
+    /// minting a receipt that implies source equivalence, access safety and entry non-vacuity.
+    /// This stops before any Lean execution; only pinned toolchain/filesystem inputs are needed.
+    #[test]
+    #[ignore = "requires the pinned Nix Lean 4.35 release toolchain for release-custody classification"]
+    fn leaf_release_custody_is_refused_before_certification() {
+        use noble_pcc::pcc_elf::DEFAULT_LEAN_BIN;
+        use noble_ssa::nssa_store_world_ir::parse_store_world_ssa;
+
+        let proof_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../verification/gpu-lower/proofs");
+        let sandbox = LeanSandbox::create("regalloc").expect("sandbox");
+        let ssa_src = "fn regalloc_release_probe(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {\n\
+                       %out = i64.add %a, %b\n\
+                       ret %out\n\
+                     }\n";
+        let parsed = parse_store_world_ssa(
+            ssa_src,
+            &CalleeRegistry::with_builtin_proved_kernels(),
+        )
+        .expect("parse leaf release probe");
+        let map = RegallocAllocMapInput {
+            schema: REGALLOC_ALLOC_MAP_SCHEMA.to_string(),
+            fn_name: parsed.fn_name().to_string(),
+            ssa_blake3: parsed.ssa_blake3().to_string(),
+            num_slots: parsed.num_slots(),
+            ret_slot: parsed.ret_slot(),
+            slot_locations: ["r8", "r9", "r10", "r11", "rbx"]
+                .into_iter()
+                .enumerate()
+                .map(|(slot, reg)| RegallocAllocSlotEntry {
+                    slot,
+                    location: RegallocAllocSlotLoc::Reg { reg: reg.to_string() },
+                })
+                .collect(),
+            callee_saved_pushed: vec!["rbx".to_string()],
+            frame_bytes: 0,
+            static_stack_bound_bytes: 8,
+            reg_pool: ["r8", "r9", "r10", "r11", "rbx", "r12", "r13", "r14", "r15"]
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            regs_allocated: parsed.num_slots(),
+            spilled_slots: 0,
+            spill_frame_slots: 0,
+            const_folded_slots: 0,
+            fused_cond_slots: 0,
+            dead_slots: 0,
+        };
+        let ssa_path = sandbox.root.join("leaf_release_probe.nssa");
+        let elf_path = sandbox.root.join("leaf_release_probe.so");
+        let map_path = sandbox.root.join("leaf_release_probe.map.json");
+        fs::write(&ssa_path, ssa_src).expect("write ssa");
+        fs::write(
+            &elf_path,
+            build_test_dynamic_symbol_elf("regalloc_release_probe", &[0x48, 0x31, 0xC0, 0xC3]),
+        )
+        .expect("write elf");
+        fs::write(
+            &map_path,
+            serde_json::to_vec_pretty(&map).expect("serialize alloc map"),
+        )
+        .expect("write alloc map");
+
+        let err = run_verify_store_world_regalloc_pcc_with_release_receipt(
+            &VerifyStoreWorldRegallocPccArgs {
+                ssa_path,
+                elf_path,
+                alloc_map_path: map_path,
+                out_lean: None,
+                elf_symbol: None,
+                callee_store: None,
+                expected_callee_store_blake3: None,
+                require_pinned_store: false,
+                proof_dir,
+                lean_bin: PathBuf::from(DEFAULT_LEAN_BIN),
+                olean_dir: None,
+                independent_kernel: true,
+                timeout_ms: 60_000,
+                trust: LeanTrustOptions::default(),
+            },
+        )
+        .expect_err("leaf release custody MUST be refused");
+        assert_eq!(err.code, E_PCC_REGALLOC_LEAF_RELEASE_UNSUPPORTED, "err={err:?}");
+        assert!(err.message.contains("source equivalence"));
+        assert!(err.message.contains("access safety"));
+        assert!(err.message.contains("inhabited"));
     }
 
     #[test]

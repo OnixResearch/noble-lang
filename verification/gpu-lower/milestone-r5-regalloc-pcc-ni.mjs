@@ -1,13 +1,13 @@
 #!/usr/bin/env bun
 /**
- * Round 5 Track 1: Production Regalloc PCC (`noble-pcc verify-store-world-regalloc-pcc`)
+ * Round 5 Track 1: Production Regalloc PCC (`noble-pcc-legacy verify-store-world-regalloc-pcc`)
  * + Abstract Capability-Graph Projection Non-Interference (`NobleOsNonInterferenceSem.lean`).
  *
  * Stages:
  *   1. Compile 3 real Pure Noble OS leaf `.nssa` kernels with
  *      `noble-lower compile-store-world-regalloc --ssa <FILE> --out-elf <SO> --out-alloc-map <JSON>`
  *      and certify EVERY ONE end-to-end with
- *      `noble-pcc verify-store-world-regalloc-pcc --ssa <FILE> --elf <SO> --alloc-map <JSON> --out-lean <LEAN> --independent-kernel`
+ *      `noble-pcc-legacy verify-store-world-regalloc-pcc --ssa <FILE> --elf <SO> --alloc-map <JSON> --out-lean <LEAN> --independent-kernel`
  *      (Lean 4.35 + `nanoda_bin` strict 8 MiB stack + `leanchecker-paranoid --fresh`).
  *   2. Fail-closed negative controls:
  *      - 1-bit ELF `.text` tamper -> `E_PCC_REGALLOC_BYTES_MISMATCH`
@@ -67,7 +67,7 @@ const NI_THEOREMS = [
 ];
 
 // 3 real Pure Noble OS leaf `.nssa` kernels compiled by `noble-lower compile-store-world-regalloc`
-// and certified end-to-end by `noble-pcc verify-store-world-regalloc-pcc --independent-kernel`.
+// and certified end-to-end by `noble-pcc-legacy verify-store-world-regalloc-pcc --independent-kernel`.
 const REGALLOC_KERNELS = [
   {
     name: 'regalloc_cap_attenuate',
@@ -218,7 +218,7 @@ function parseNanodaDecls(stdout, stderr) {
 function main() {
   const tStart = performance.now();
   const nobleLowerBin = resolveBin('noble-lower');
-  const noblePccBin = resolveBin('noble-pcc');
+  const noblePccBin = resolveBin('noble-pcc-legacy');
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'noble-r5-regalloc-pcc-ni-'));
 
   try {
@@ -244,6 +244,7 @@ function main() {
       // 1a. Compile with untrusted `noble-lower compile-store-world-regalloc`
       const lowerRes = runCmd(nobleLowerBin, [
         'compile-store-world-regalloc',
+        '--canonical-linked-pcc',
         '--ssa',
         ssaPath,
         '--out-elf',
@@ -262,7 +263,7 @@ function main() {
       assert.equal(lowerJson.status, 'ok');
       assert.equal(lowerJson.trust_role, 'untrusted_compiler_zero_lean_emission');
 
-      // 1b. Certify end-to-end with trusted `noble-pcc verify-store-world-regalloc-pcc --independent-kernel`
+      // 1b. Certify end-to-end with trusted `noble-pcc-legacy verify-store-world-regalloc-pcc --independent-kernel`
       const pccRes = runCmd(noblePccBin, [
         'verify-store-world-regalloc-pcc',
         '--ssa',
@@ -282,7 +283,7 @@ function main() {
       assert.equal(
         pccRes.status,
         0,
-        `noble-pcc verify-store-world-regalloc-pcc failed for ${k.name}:\n${pccRes.stdout}\n${pccRes.stderr}`,
+        `noble-pcc-legacy verify-store-world-regalloc-pcc failed for ${k.name}:\n${pccRes.stdout}\n${pccRes.stderr}`,
       );
       const pccJson = parseJsonStrict(pccRes.stdout, `noble-pcc (${k.name})`);
       assert.equal(pccJson.schema, 'noble-pcc-store-world-regalloc-verify/v1');
@@ -290,8 +291,17 @@ function main() {
       assert.equal(pccJson.verified, true);
       assert.equal(pccJson.trust_model, 'lean4.35+nanoda-8MB+leanchecker-paranoid');
       assert.equal(pccJson.fn_name, k.name);
-      assert.equal(pccJson.elf_text_len, lowerJson.regalloc_text_len);
-      assert.equal(pccJson.raw_text_blake3, lowerJson.raw_text_blake3);
+      assert.equal(pccJson.verification_scope, 'component_elf_so_regalloc_linked');
+      assert.equal(pccJson.semantic_depth, 'source_refinement');
+      assert.equal(pccJson.source_equivalence_verified, true);
+      assert.equal(pccJson.entry_pre_inhabited_verified, true);
+      assert.equal(pccJson.access_safety_verified, true);
+      assert.equal(pccJson.release_eligible, true);
+      assert.equal(pccJson.ssa_blake3, lowerJson.ssa_blake3);
+      assert.equal(pccJson.elf_symbol, lowerJson.fn_name);
+      assert.equal(pccJson.static_stack_bound_bytes, lowerJson.static_stack_bound_bytes);
+      assert.equal(pccJson.elf_text_len, lowerJson.linked_text_len);
+      assert.equal(pccJson.raw_text_blake3, lowerJson.raw_linked_text_blake3);
       if (k.expectSpillFrame) {
         assert.ok(pccJson.frame_bytes > 0, `${k.name} must have nonzero spill frame_bytes > 0`);
         assert.equal(
@@ -301,6 +311,7 @@ function main() {
         );
       }
       assert.ok(fs.existsSync(outLeanPath), `missing --out-lean file for ${k.name}`);
+      assert.match(pccJson.release_receipt_blake3, /^[a-f0-9]{64}$/);
       for (const ax of pccJson.axioms) {
         assert.ok(PERMITTED_AXIOMS.has(ax), `forbidden axiom ${ax} in ${k.name}`);
       }
@@ -315,13 +326,14 @@ function main() {
         name: k.name,
         description: k.description,
         regalloc_text_bytes: pccJson.elf_text_len,
-        baseline_text_bytes: lowerJson.baseline_text_len,
-        size_reduction_pct: Number(lowerJson.size_reduction_pct.toFixed(2)),
+        baseline_text_bytes: lowerJson.baseline_linked_text_len,
+        size_reduction_pct: Number(lowerJson.linked_size_reduction_pct.toFixed(2)),
         frame_bytes: pccJson.frame_bytes,
         static_stack_bound_bytes: pccJson.static_stack_bound_bytes,
         callee_saved_pushed: pccJson.callee_saved_pushed,
         ssa_blake3: pccJson.ssa_blake3,
         raw_text_blake3: pccJson.raw_text_blake3,
+        release_receipt_blake3: pccJson.release_receipt_blake3,
         stmt_blake3: pccJson.stmt_blake3,
         semantics_blake3: pccJson.semantics_blake3,
         trust_model: pccJson.trust_model,
@@ -455,8 +467,8 @@ function main() {
     assert.equal(neg4Json.verified, false);
     assert.equal(neg4Json.error_code, 'E_PCC_REGALLOC_ALLOC_MAP_INVALID');
 
-    // Neg 5: Rogue/stale unauthenticated X86_64RegAllocSem.olean in --olean-dir
-    fs.writeFileSync(path.join(sharedOleanDir, 'X86_64RegAllocSem.olean'), 'ROGUE_OLEAN');
+    // Neg 5: Rogue/stale unauthenticated X86_64RegAllocLinkedSem.olean in --olean-dir
+    fs.writeFileSync(path.join(sharedOleanDir, 'X86_64RegAllocLinkedSem.olean'), 'ROGUE_OLEAN');
     const neg5Res = runCmd(noblePccBin, [
       'verify-store-world-regalloc-pcc',
       '--ssa',
@@ -616,7 +628,7 @@ function main() {
         'Round 5 Track 1: Production Regalloc PCC + Abstract Capability-Graph Projection Non-Interference',
       total_wall_ms: Number((performance.now() - tStart).toFixed(3)),
       production_regalloc_pcc: {
-        subcommand: 'noble-pcc verify-store-world-regalloc-pcc --independent-kernel',
+        subcommand: 'noble-pcc-legacy verify-store-world-regalloc-pcc --independent-kernel',
         kernels_certified: certifiedKernels.length,
         kernels: certifiedKernels,
         fail_closed_negative_controls: negativeControls,
