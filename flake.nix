@@ -184,10 +184,10 @@ EOF
             chmod 0444 "$dst/base-oleans-manifest.json"
           }
 
-          emit_closure "618f40225a03c4e66f4edb3c7ecb5a8f6ab1ca7d316aec6671965ffeeb4419e7" \
+          emit_closure "927364884b4f871cd5c7c67fe4c883d91ba0c2615bd9c7471c875b197cabae81" \
             NobleMemSem X86_64MemSem X86_64LoopInv X86_64Avx2Sem X86_64Fnv1aSem \
             X86_64MemEqSem X86_64CksumSem X86_64RespIndexSem X86_64CallLinkSem X86_64StoreWorldSem
-          emit_closure "41deae6da9cb0a74c56112d08eaa16942fe6a903ac6d2270ad9d904fc3bcdef6" \
+          emit_closure "243d3e59b9ca49bd3f3f66a2756e7da082422b8334ef7deccbe8cfa968a77491" \
             NobleMemSem X86_64MemSem X86_64LoopInv X86_64Avx2Sem X86_64Fnv1aSem \
             X86_64MemEqSem X86_64CksumSem X86_64RespIndexSem X86_64CallLinkSem X86_64StoreWorldSem NobleRfc8439Sem
           runHook postInstall
