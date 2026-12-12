@@ -4,7 +4,44 @@
 :tags: noble, audit, pcc, Option B, release, StoreWorld, Vermilion
 :updated: 2026-12-12
 
-== Decision
+== Current decision (through `79e75604`)
+
+Require the consumer's proof result for the exact symbol and slice. Do not infer it from a package signature, a producer's receipt fields or a successful kernel replay of an arbitrary statement.
+
+=== Proof authority (`289fb605`)
+
+The packer carries evidence supplied to it or omits it. Static authentication (`authenticated_unreplayed`) and generic live replay (`statement_checked_unadmitted`) both leave `verified` and `admitted` false. A complete export of `bytes = bytes` can pass a statement check without certifying execution.
+
+`noble_witness_check::option_b::certify_npkg_store_world` requires a matching consumer request and receipt for each symbol. `certify_option_b_from_ssa` derives the required translation from the parsed program and artifact, with a separate witness for the same entry predicate at the signed stack bound. `spec_verified` additionally requires the program's result and final memory to agree with the independently pinned spec on the same inputs.
+
+The live `live_certified_symbol_round_trip_requires_receipt_export_and_entry_witness` test certified `chacha20_block` at `compilation_verified` (4,226 bytes, 1,032-byte stack bound), then reproduced the receipt digest from the signed package. The same test refused a missing receipt, a translation theorem substituted for the entry witness, and an empty export. This was not a ChaCha20 behavioral certificate.
+
+=== Execution and leakage (`5868f404`, `49121450`, `93c07309`)
+
+* *Full parsers:* `NobleFullParserExecution.check_sound` turns a successful interpreter check into a bounded execution, return ABI, result and four output words. Each full parser has a kernel-checked accept and reject example. The separate native check matched 3,769 HTTP vectors against 3,682 bytes and 3,771 DNS vectors against 1,180 bytes. `Universal` is a proposition, not a proved theorem. The 89-byte and 85-byte decoded-field gates cannot discharge it.
+* *BLAKE3:* the AArch64 target requires execution and instruction-derived traces for both operations of the 448-byte routine. The signed-target regression passed. This is not coverage of a different implementation or slice.
+* *Linked protocols:* `NobleProtocolExecution.seal_sample` and `open_sample` in `NobleProtocolVectors.lean` compare a 20-byte message and 12 bytes of associated data with the RFC model. `NobleProtocolComplete.lean` checks the ML-KEM core and ML-DSA verification pipelines on zero polynomials, including four transform calls each. `Complete` requires placed bytes, a halted linked execution, return and callee-saved state, stack bound, call count, return value and output checks. These are four specific runs, not all-message refinement, key generation or signing.
+* *Leakage:* `NobleCtComposition.lean` proves `checkCtCfg_sound`: for two terminating runs, step counts and logged traces agree under public entry agreement, decoded checked code, private spills, unique callees, ABI and child trace contracts. Both runs must agree on the permitted disclosure bit for open. A differing child trace prevents composition. The theorem does not prove termination, establish the child contracts from the CFG, or measure hardware timing.
+
+=== Coverage and verification limits
+
+* `verification/pcc-route-coverage.json` is a development ledger, not a release receipt. Of 76 kernels the linked route verifies 45, rejects 20, skips 4 and does not compile 7. The leaf route verifies none. It refuses volatile accesses and cannot issue release evidence for a lowered-program theorem. The RAM/volatile pair and the explicit release refusal both passed. No credit transfers between lowerings, symbols or native slices.
+* The pinned Verus run verified 455 items with zero errors and checked 64 independent reviewed-property pins. The 15 coverage controls include a failed Vermilion lowering beside a good module and a changed Verus contract. A missing module, phase failure or uncovered function invalidates full coverage. An SMT winner is positive evidence; no recorded winner is not proof of no solver search. These controls are not a new full Vermilion proof run.
+* Local Lattice checks included the signed roots, the live Option B facade, the signed package test, the release claim registry in `--check-only` mode and the TCB hygiene gates. The TCB rule ledger checked 31 rules, 76 symbols and 106 tests. The Rust line counter is not a solver audit.
+* `NobleProtocolComplete` passed the two exported theorem type checks and axiom audit, strict 8 MiB nanoda (5,628 declarations), verified con-ron (4,992 declarations) and a fresh paranoid replay (1,824 seconds). The focused verification used staged imports. Re-exporting the two terminal theorems with the newer leakage module first on the import path gave the same bytes.
+* The first combined replay rejected an unpinned base declaration. The corrected package test passed separately. Kernel checks ran in separate Lattice jobs, not as one passing run of the entire CI workflow. `scripts/verify-pqc-ci.sh --mode proof-boundaries` rebuilds the import closure outside the checkout and checks the required endpoints, axioms and kernel verdicts. Do not substitute a development cache for that rebuild in release CI.
+
+=== Byte Levenshtein (`8c163c22` through `b7e13f7b`)
+
+`NobleByteEdit`, `NobleMyersWord` and `NobleByteLevenshtein` passed Lean 4.35, the axiom audit, `nanoda_bin` at 8 MiB, `con-ron --verified` and `leanchecker-paranoid --fresh` (29, 3 and 9 exported theorems respectively). Both models attain the minimum unit-cost alignment for arbitrary finite byte lists, including multiword carry propagation. Shorter-first evaluation preserves index order and multiplicity for all pairs. The native fixture regenerated from Lean contains 190 pairs of 20 inputs.
+
+`workflows/noble-levenshtein.ncl` compared four Noble binaries and two C translations of the paste on a Ryzen AI Max+ 395. Each arm passed 6,000 guarded cases. For the 64-word batch including allocation, the median of 31 warm samples was 54.711 ns/pair for superoptimized Myers versus 60.063 for regalloc Myers, 81.412 for C scalar and 114.351 for C AVX-512. Regalloc Myers was faster at 128 by 128. The chart keeps these measurements separate from the transcribed reference timings. Raw samples BLAKE3: `fab26dd1539a8e695b4716e7b1f520068839947e2a5b3e2be21bdc7b4da1c34e`.
+
+Neither native Levenshtein kernel has a successful automatic route. The proofs do not cover host allocation, the NSSA implementation's memory accesses or the generated instructions. Replay the model and fixture with `scripts/verify-pqc-ci.sh --mode byte-levenshtein`.
+
+== Historical audit baseline (before the fixes)
+
+The findings, line numbers and exit tests below describe the original merged source, not the current verifier.
 
 Do not treat the alpha bundle's `verified`, `admitted`, `spec_verified` or `T1_NATIVE_BYTES` fields alone as proof that the loaded implementation meets a behavioral spec.
 This is a source audit of upstream `7d724cb6` integrated with `a96632fd`, not a fresh kernel run, a certification of a binary, or evidence of a Lean inconsistency.
@@ -58,4 +95,4 @@ The live example in `tools/noble-crypto-so/iroh-bundle-hotswap.mjs:577-624` emit
 
 `scripts/verify-verus.sh:178-191,257-268` enforces zero errors, at least 370 verified items and named functions without failed proof notes. It checks the contracts present, not that every previously reviewed postcondition remains. Pin the reviewed properties independently and require review on weakening, even if the function names and aggregate still pass. Historical counts such as 455 are not the gate threshold.
 
-Upstream Friction: none
+Upstream Friction: OnixResearch/kiln: scoped fresh window queries disagreed across the catalog and proxy -> `fa73e8f5` (four targeted tests passed; local branch `fix/window-list-fresh`, not deployed).

@@ -19,7 +19,7 @@ Hosted consumers authenticate code with v2 BLAKE3 symbol and offset pins or a pi
 
 ### 60-Second Consumer (`x86_64-linux` — Zero Nix, Zero Lean, Zero Rust)
 
-Verify and execute the **14-symbol `libnoble_crypto.npkg`** (`12,967 B` `.text`, `0 B` unverified RX, `264 B` max stack, zero-copy BLAKE3-verified `mmap`, zero `dlopen`) — containing self-hosted `noble_blake3_compress`, RFC 8439 ChaCha20-Poly1305 AEAD, NIST FIPS 203 ML-KEM-1024, and NIST FIPS 204 ML-DSA-87 — using any stock C99 compiler:
+Verify and execute the **14-symbol `libnoble_crypto.npkg`** (`12,967 B` `.text`, `0 B` uncovered RX, `264 B` max stack, zero-copy BLAKE3-verified `mmap`, zero `dlopen`) — containing self-hosted `noble_blake3_compress`, RFC 8439 ChaCha20-Poly1305 AEAD, NIST FIPS 203 ML-KEM-1024, and NIST FIPS 204 ML-DSA-87 — using any stock C99 compiler:
 
 ```sh
 # Unpack the consumer bundle (or rebuild locally via ./tools/noble-release/build-consumer-bundle.sh)
@@ -63,7 +63,9 @@ Every specification, portable contract, target ABI, and verified artifact is ide
 3. **`abi_id`** = `BLAKE3("noble-abi/v1", canon{contract_id, target, calling_conv, max_stack_bytes, allowed_clobbers})` — concrete calling convention, stack bound, and clobber contract.
 4. **`impl_cert`** = `{ abi_id, artifact_blake3, core_sem_id, target_sem_id, checker_id, verification_tier, residual_assumptions, isa_required }` — exact verified machine-code binding.
 
-For StoreWorld, `noble-pcc`'s `certify_option_b_from_ssa` constructs the expected statement from parsed `.nssa` and artifact inputs. That is stronger than replaying a caller-selected theorem. The alpha bundle builder currently generates receipt fields in JavaScript; those records are not evidence that this certification ran.
+For StoreWorld, `certify_option_b_from_ssa` constructs the expected statement from parsed `.nssa` and exact artifact bytes. It requires a witness that the same entry predicate is satisfiable under the signed stack bound. `compilation_verified` establishes translation; `spec_verified` additionally requires result equality with the pinned specification. Generic theorem replay is only `statement_checked`.
+
+The bundle builder transports evidence, not proof authority. `authenticated_unreplayed` means the code was authenticated; `statement_checked_unadmitted` means the submitted exports also replayed. Neither authorizes a proof slot. To certify the individual contracts of every symbol, supply independently trusted profiles, programs and exports to `noble_witness_check::option_b::certify_npkg_store_world`. A missing receipt, an unmatched symbol or a digest mismatch stops certification.
 
 ---
 
@@ -79,12 +81,12 @@ noble-lang/
 │   │                                #   Minimal zero-codegen .nssa AST/parser, alpha-normalized BLAKE3 Merkle, os_roles
 │   ├── noble-verify-core/           # TRUSTED ZERO-POSIX (#![no_std]+alloc, 3,197 prod LOC, blake3 pure + elf-core):
 │   │                                #   Pure FIPS 202 / SP 800-208 LMS-HSS + .npkg v1/v2 binary container verifier
-│   ├── noble-pcc/                   # TRUSTED (Option-B-only TCB: 16,733 prod LOC <= ceiling 16,733;
+│   ├── noble-pcc/                   # TRUSTED (Option-B-only TCB: 16,719 prod LOC <= ceiling 16,733;
 │   │                                #   ZERO dep on noble-ssa/noble-lower/noble-research/noble-pcc-legacy/noble-embed):
 │   │                                #   LoaderImage, ReleaseChecker::certify, certify_option_b / _from_ssa,
 │   │                                #   bwrap+prlimit+cBPF seccomp sandbox, BaseExportCheckpointCache,
 │   │                                #   parallel triple-kernel runner, SP 800-208 LMS/HSS (pvh-audit optional feature)
-│   ├── noble-witness-check/         # TRUSTED (standalone verifier CLI, 6,879 prod LOC; zero noble-ssa / PVH dep):
+│   ├── noble-witness-check/         # TRUSTED (standalone verifier CLI, 7,311 prod LOC; zero noble-ssa / PVH dep):
 │   │                                #   verify-npkg (SP 800-208 LMS or keyless --pinned-spec-manifest v2 exact-code pins),
 │   │                                #   verify-lms-manifest, verify-receipt, verify-package-so, verify-option-b-export
 │   ├── noble-pcc-core/              # OPTIONAL PVH/OS EXTENSION (#![no_std], 11,207 prod LOC):
@@ -119,19 +121,19 @@ noble-lang/
 
 ### 2.1 Honest Total Option B Receipt-Dependency TCB Accounting
 
-Reproducible via **`bun scripts/tcb-footprint-report.mjs`** (machine-counted Rust production LOC excluding `#[cfg(test)]` + pinned Lean 4.35 base semantics LOC):
+Reproduce with **`bun scripts/tcb-footprint-report.mjs`**. The v2 report counts Rust production LOC excluding `#[cfg(test)]` and pinned Lean 4.35 base semantics LOC. It drops the `vermilion_100pct_subset_*` fields: a file list measures neither proof coverage nor solver use.
 
 | TCB Layer | Scope | Prod LOC | Total LOC |
 |---|---|---:|---:|
-| `crates/noble-pcc-elf-core/src/` | Verus + 100% Zero-Z3 Vermilion `#![no_std]` ELF64/interval/extent core (`0` external deps) | **2,703** | 3,019 |
+| `crates/noble-pcc-elf-core/src/` | `#![no_std]` ELF64/interval/extent core (`0` external deps) | **2,703** | 3,019 |
 | `crates/noble-ssa-ast/src/` | `#![no_std]` zero-POSIX `.nssa` AST/parser/Merkle/roles (`blake3` pure only) | **3,098** | 3,100 |
 | `crates/noble-verify-core/src/` | `#![no_std]` zero-POSIX SP 800-208 LMS/HSS & `.npkg` v1/v2 binary verifier (`x86_64/aarch64-unknown-none`) | **3,197** | 3,806 |
-| `crates/noble-witness-check/src/` | Standalone Option B / `.npkg` verifier CLI (zero `noble-ssa` & zero PVH-OS dep) | **6,879** | 6,921 |
-| `crates/noble-pcc/src/` | Option-B-only TCB consumer (ratchet ceiling `16,733`, `-85.08%` from `112,171`; `pvh-audit` optional) | **16,733** | 33,583 |
+| `crates/noble-witness-check/src/` | Standalone Option B / `.npkg` verifier CLI (zero `noble-ssa` & zero PVH-OS dep) | **7,311** | 7,353 |
+| `crates/noble-pcc/src/` | Option-B-only TCB consumer (ratchet ceiling `16,733`; `pvh-audit` optional) | **16,719** | 33,583 |
 | **Zero-POSIX `#![no_std]` Userland Core** | `noble-pcc-elf-core` + `noble-ssa-ast` + `noble-verify-core` (`./scripts/check-zero-posix.sh`) | **8,998** | — |
-| **Total LIVE Userland Option B / `.npkg` Rust TCB** | `noble-pcc-elf-core` + `noble-ssa-ast` + `noble-verify-core` + `noble-witness-check` + `noble-pcc` | **32,610** | — |
+| **Total LIVE Userland Option B / `.npkg` Rust TCB** | `noble-pcc-elf-core` + `noble-ssa-ast` + `noble-verify-core` + `noble-witness-check` + `noble-pcc` | **33,028** | — |
 | `NobleBaseDefs.lean` | Pure definition-only Lean 4.35 minimal base semantics (`0` local imports) | **639** | 639 |
-| **Option B receipt dependency** | Userland Rust + minimal `NobleBaseDefs.lean` / seven-module base / transitive Lean closure | **33,249** / **80,917** / **106,266** | — |
+| **Option B receipt dependency** | Userland Rust + minimal `NobleBaseDefs.lean` / seven-module base / transitive Lean closure | **33,667** / **81,335** / **106,684** | — |
 | *Optional PVH/OS Extension* | `crates/noble-pcc-core/src/` (`7` files; gated behind `pvh-audit`) | *11,207* | *12,115* |
 
 The minimal base is not the cost of a StoreWorld proof. Use `bun scripts/tcb-footprint-report.mjs --markdown` for the seven-module base, its transitive Lean closure, the corresponding Rust-plus-Lean totals and the excluded `noble-ssa` and `noble-pcc-legacy` crates.
@@ -148,8 +150,8 @@ Each record describes its own run, not the current release. For the difference b
 |---|---|---|---|
 | **Userland TCB Split, Zero-Warning Audit & Reflective `ExecCert`** | Userland Rust TCB **`30,335` prod LOC** (`noble-pcc-elf-core` `2,703`, `noble-pcc` `17,654`) + `NobleBaseDefs.lean` (`639` LOC) = **`30,974` LOC (`-77.99%`)**; `NobleReflectiveExecCertSem.lean` + `NobleReflectiveCertDemo.lean` (`214` LOC) | **`22.51×` proof-size collapse** (`214` vs `4,817` LOC), **`0.886s`** live hardened `bwrap`+`prlimit`+`seccomp` triple-kernel Option B replay; `cargo-octet check` **`Status: clean` (`0` Findings, `0` Warnings, `0` Errors)** across all 5 TCB crates; **`0` open P0/P1/P2** Wave 22 red-team audit items | [Vault 28](docs/vault/28-wave23-8of8-zero-z3-clean-tcb-aarch64-t1-reflective-parsers-receipts.adoc), [Audit](docs/audit-wave22-redteam-report.md) |
 | **UTF-8 and standalone gates** | `noble_utf8_validate_fast` (`506 B` AVX2), `http1SmugglingGateCodeBytes` (`89 B`), `dnsPtrLoopGateCodeBytes` (`85 B`) | Execution theorems for these byte lists. Zen 5 UTF-8 benchmark: `28.88 ns` for 4 KiB ASCII. No transfer of the gate results to full parser symbols. | [Vault 28](docs/vault/28-wave23-8of8-zero-z3-clean-tcb-aarch64-t1-reflective-parsers-receipts.adoc), [Vault 26](docs/vault/26-wave21-100x-swarm-tcb-split-reflective-fat-npkg-acvp-rsi-firewall-receipts.adoc) |
-| **Crypto `.npkg`, Self-Hosted BLAKE3 & FIPS 203/204 ACVP** | 14-symbol `libnoble_crypto.npkg` (`12,967 B` `.text`, `0 B` unverified RX, `264 B` max stack) + `mlkem1024_acvp_codec`, `mldsa87_acvp_codec`, `blake3_streaming_tree` (`0..64 KiB` + `256 B` XOF) | `NobleBlake3FastByteProof.lean` (**`54.89 ns/call`**, **`1.47×` faster** & `5.47×` smaller than Clang), `NobleStreamingLoopSem.lean` (`∀ len < 2^62`), `NobleWholeProtocolCryptoByteProof.lean`, `NobleFipsAcvpCodecSem.lean` (triple-kernel PASS); **`8,299`** ACVP/streaming Zen 5 `PROT_NONE` calls (`32,119` across 14 kernels, `0` mismatches) | [Vault 26](docs/vault/26-wave21-100x-swarm-tcb-split-reflective-fat-npkg-acvp-rsi-firewall-receipts.adoc), [Vault 23](docs/vault/23-wave18-tcb-cutover-delta-blake3-protocol-execd-receipts.adoc) |
-| **Multi-ISA bundle** | `libnoble_crypto_fat.npkg` (`x86_64-avx512vl`, `x86_64-avx2`, `aarch64-neon`, `wasm32`) | AArch64 BLAKE3 execution and trace theorems, QEMU known-answer tests, and a separate, weaker Option B target. | [Vault 28](docs/vault/28-wave23-8of8-zero-z3-clean-tcb-aarch64-t1-reflective-parsers-receipts.adoc), [Vault 27](docs/vault/27-wave22-v1-closure-public-flake-fat-bundles-ceremony-vermilion-audit-receipts.adoc) |
+| **Crypto `.npkg`, Self-Hosted BLAKE3 & FIPS 203/204 ACVP** | 14-symbol `libnoble_crypto.npkg` (`12,967 B` `.text`, `0 B` uncovered RX, `264 B` max stack) + `mlkem1024_acvp_codec`, `mldsa87_acvp_codec`, `blake3_streaming_tree` (`0..64 KiB` + `256 B` XOF) | `NobleBlake3FastByteProof.lean` (**`54.89 ns/call`**, **`1.47×` faster** & `5.47×` smaller than Clang), `NobleStreamingLoopSem.lean` (`∀ len < 2^62`), `NobleWholeProtocolCryptoByteProof.lean`, `NobleFipsAcvpCodecSem.lean` (triple-kernel PASS); **`8,299`** ACVP/streaming Zen 5 `PROT_NONE` calls (`32,119` across 14 kernels, `0` mismatches) | [Vault 26](docs/vault/26-wave21-100x-swarm-tcb-split-reflective-fat-npkg-acvp-rsi-firewall-receipts.adoc), [Vault 23](docs/vault/23-wave18-tcb-cutover-delta-blake3-protocol-execd-receipts.adoc) |
+| **Multi-ISA bundle** | `libnoble_crypto_fat.npkg` (`x86_64-avx512vl`, `x86_64-avx2`, `aarch64-neon`, `wasm32`) | The AArch64 BLAKE3 target requires both execution modes and instruction-derived traces. QEMU known-answer tests are separate observations; evidence never transfers between slices. | [Vault 37](docs/vault/37-proof-claims-and-release-evidence.adoc) |
 | **Rust verification** | Eight default Vermilion modules; Verus also covers `pvh_pt_audit` | Reported `2,118/2,118` Vermilion obligations and `455/455` Verus items. The aggregate alone does not establish module completeness or solver provenance. | [Vault 28](docs/vault/28-wave23-8of8-zero-z3-clean-tcb-aarch64-t1-reflective-parsers-receipts.adoc), [Vault 27](docs/vault/27-wave22-v1-closure-public-flake-fat-bundles-ceremony-vermilion-audit-receipts.adoc) |
 | **Verified AI Agent MCP Firewall & Air-Gapped HSS Ceremony** | [`tools/noble-agent-firewall/`](tools/noble-agent-firewall/) (`0` unsafe, `0 #[allow]`, `0` Octet errors) + [`tools/noble-human-signer/`](tools/noble-human-signer/) (`ceremony-init`/`delegate`/`sign-artifact`/`verify`) | **`16/16`** adversarial MCP firewall E2E (`.npkg` SP 800-208 LMS/keyless policy bundles, strict duplicate-key JSON rejection, zero-ReDoS egress filter, BLAKE3 audit log); `H10×H10` / `H10×H5` ceremony with monotonic `state.json` + hash-chained `leaf_journal.ndjson` anti-reuse guard | [Vault 26](docs/vault/26-wave21-100x-swarm-tcb-split-reflective-fat-npkg-acvp-rsi-firewall-receipts.adoc), [`docs/KEY_CEREMONY.md`](docs/KEY_CEREMONY.md) |
 | **PVH Unikernel NVMe Composition & Browser WASM (`T2`)** | Composed PVH NVMe-auth images (`6,623 B` unverified RX, `-88.58%`; blind cross-family AI replacement) + `tools/noble-wasm-unikernel/` | Verus 4-level PT audit + triple-kernel Lean 4.35 + `6,000`-call `PROT_NONE` parity + `14/14` live QEMU KVM `ObservedRun` checks; direct `.nssa -> .wasm` browser VM | [Vault 06](docs/vault/06-step2-composed-auth-nvme-receipts.adoc), [Vault 07](docs/vault/07-step3-blind-ai-nvme-replacement-receipts.adoc), [Vault 05](docs/vault/05-nssa2b-direction-and-open-boundaries.adoc) |
@@ -162,8 +164,8 @@ See **[`docs/SCOPE_CARD.md`](docs/SCOPE_CARD.md)**. Treat a package's `T1_NATIVE
 
 1. **Signing Keys (`v0.1-alpha` Tarball vs. Air-Gapped `H10×H10` Ceremony):** The pre-built `v0.1-alpha` consumer tarball ships CI dev LMS keys (`pins/dev-ci-lms-pubkey.json`) for testing. Operators ready for production key custody should run the air-gapped SP 800-208 `H10×H10` root ceremony in [`docs/KEY_CEREMONY.md`](docs/KEY_CEREMONY.md), or use 100% keyless BLAKE3 pinning (`--pinned-spec-manifest pins/spec-pins.json`).
 2. **Target coverage:** The bundle builder packages 14 crypto and three parser symbols for `x86_64-linux` and BLAKE3 compression for `aarch64-neon`. That inventory is not a count of machine-code refinement proofs.
-3. **Theorem scope:** Neither `compilation_verified` nor `spec_verified` alone establishes a particular postcondition. Inspect the expected statement, entry conditions and exact bytes. For the composed AEAD and PQC routines, Boolean control-flow checks do not establish whole-execution constant-time behavior.
-4. **Rust verification:** The default Vermilion probe covers three ELF and five OS modules by request. Its summary counts emitted obligations. The separate Verus gate checks current contracts, including the static-PVH page-table audit.
+3. **Theorem scope:** Inspect the expected postcondition, entry conditions and exact bytes. [Full-parser examples](verification/gpu-lower/proofs/NobleFullParserExecution.lean) are not universal parser proofs. The [constant-time composition theorem](verification/gpu-lower/proofs/NobleCtComposition.lean) covers terminating runs and requires private frames, ABI and child leakage contracts; a passing caller CFG does not discharge them.
+4. **Rust verification:** Vermilion requires audited obligations for every requested module and distinguishes unknown solver provenance from measured use. Verus checks the reviewed contracts as well as verifier success.
 5. **Residual Assumptions Outside the Lean TCB:** Physical CPU silicon, microarchitectural cache/power/speculative timing (x86-64 resource bounds are modeled instructions/steps and static stack bytes, never fake cycle-WCET), Linux OS/kernel (`bwrap`, `seccomp`, `mmap`), external BLAKE3-pinned verifier binaries (`lean 4.35`, `leanexport`, `nanoda_bin`, `con-ron`, `leanchecker-paranoid`), and browser JS/WASM JITs (`T2`). Live AMD Zen 5 `PROT_NONE` and QEMU KVM runs are strictly classified as `ObservedRun`.
 
 ---
@@ -182,7 +184,7 @@ cargo build --locked --release --workspace --bins
 ./scripts/check-zero-posix.sh
 bun scripts/tcb-footprint-report.mjs
 
-# 4. Run pinned Verus gate (455/455) & Zero-Z3 Vermilion core gate (8/8 modules, 2,118/2,118)
+# 4. Check reviewed Verus contracts and measure per-module Vermilion coverage and solver provenance
 ./scripts/noble verus
 ./scripts/verify-vermilion-core.sh
 
@@ -208,7 +210,9 @@ lattice run noble-levenshtein --allow-local-effects --env PATH="$PATH" \
   --env NOBLE_LEV_OUT="$PWD/target/levenshtein-$$"
 ```
 
-`NOBLE_LEV_OUT` must not already exist. It receives four native libraries, compiler reports, raw samples and `report.json`. The [benchmark](verification/levenshtein/bench.c) checks against independent byte DP before timing. The paste baselines are C translations, not binaries from the original language toolchain.
+`NOBLE_LEV_OUT` must not already exist. Open `balls.html` in that directory for the animated comparison. The default is the 64-word batch (2,016 pairs, including allocation). The selector switches between ten local workloads and a separate transcription of [@t64_bv's timings](https://x.com/t64_bv/status/2131716689989702130). Local speeds are proportional to the reciprocal of median nanoseconds per pair. The C rows translate the paste; they are not binaries from the original language toolchain. The directory also contains four native libraries, compiler reports, raw samples and `report.json`.
+
+The [Lean proofs](verification/gpu-lower/proofs/NobleByteLevenshtein.lean) establish minimum edit cost for **all finite byte strings** for both algorithm models, including cross-word carries, shorter-first normalization, and ordered all-pairs output. Replay with `bash scripts/verify-pqc-ci.sh --mode byte-levenshtein` using the pinned Lean 4.35 tools. It also checks the [fixture](verification/levenshtein/corpus.lean) compiled into the [native benchmark](verification/levenshtein/bench.c). The fixture and guarded differential tests check the compiled kernels on finite inputs; the proofs do not cover the NSSA-to-x86 translation or host allocation.
 
 ---
 
