@@ -1,0 +1,1084 @@
+{
+  "schema": "noble-pcc-route-coverage/v1",
+  "trust_model": "unpinned-dev",
+  "lean_version": "4.35.0",
+  "memory_budget_kib": 5242880,
+  "note": "Diagnostic coverage of the zero-bespoke-Lean regalloc proof routes; not a release-custody replay.",
+  "summary": {
+    "kernels": 74,
+    "proven_by_some_route": 43,
+    "routes": {
+      "regalloc_leaf": {
+        "verified": 0,
+        "rejected": 60,
+        "over_budget": 0,
+        "not_compiled": 14
+      },
+      "regalloc_linked": {
+        "verified": 43,
+        "rejected": 21,
+        "over_budget": 3,
+        "not_compiled": 7
+      }
+    }
+  },
+  "kernels": {
+    "kernels/crypto/blake3_compress.nssa": {
+      "regalloc_leaf": {
+        "compile": "ok",
+        "text_len": 5842,
+        "baseline_text_len": 9967,
+        "verify": "rejected",
+        "error_code": "E_PCC_REGALLOC_ALLOC_MAP_INVALID"
+      },
+      "regalloc_linked": {
+        "compile": "ok",
+        "text_len": 7054,
+        "baseline_text_len": 9967,
+        "verify": "verified"
+      }
+    },
+    "kernels/crypto/blake3_streaming_tree.nssa": {
+      "regalloc_leaf": {
+        "compile": "ok",
+        "text_len": 13687,
+        "baseline_text_len": 23152,
+        "verify": "rejected",
+        "error_code": "E_PCC_REGALLOC_ALLOC_MAP_INVALID"
+      },
+      "regalloc_linked": {
+        "compile": "ok",
+        "text_len": 16677,
+        "baseline_text_len": 23152,
+        "verify": "rejected",
+        "error_code": "E_PCC_REGALLOC_UNSUPPORTED_OP"
+      }
+    },
+    "kernels/crypto/chacha20_block.nssa": {
+      "regalloc_leaf": {
+        "compile": "ok",
+        "text_len": 1515,
+        "baseline_text_len": 4226,
+        "verify": "rejected",
+        "error_code": "E_PCC_REGALLOC_ALLOC_MAP_INVALID"
+      },
+      "regalloc_linked": {
+        "compile": "ok",
+        "text_len": 2494,
+        "baseline_text_len": 4226,
+        "verify": "rejected",
+        "error_code": "E_PCC_STORE_WORLD_SAFETY_FAILED"
+      }
+    },
+    "kernels/crypto/chacha20_poly1305_aead.nssa": {
+      "regalloc_leaf": {
+        "compile": "ok",
+        "text_len": 5463,
+        "baseline_text_len": 10996,
+        "verify": "rejected",
+        "error_code": "E_PCC_REGALLOC_ALLOC_MAP_INVALID"
+      },
+      "regalloc_linked": {
+        "compile": "ok",
+        "text_len": 7471,
+        "baseline_text_len": 10996,
+        "verify": "rejected",
+        "error_code": "E_PCC_STORE_WORLD_SAFETY_FAILED"
+      }
+    },
+    "kernels/crypto/keccak_f1600.nssa": {
+      "regalloc_leaf": {
+        "compile": "ok",
+        "text_len": 9042,
+        "baseline_text_len": 14509,
+        "verify": "rejected",
+        "error_code": "E_PCC_REGALLOC_ALLOC_MAP_INVALID"
+      },
+      "regalloc_linked": {
+        "compile": "ok",
+        "text_len": 10848,
+        "baseline_text_len": 14509,
+        "verify": "rejected",
+        "error_code": "E_PCC_STORE_WORLD_SAFETY_FAILED"
+      }
+    },
+    "kernels/crypto/lms_ct_root_eq.nssa": {
+      "regalloc_leaf": {
+        "compile": "ok",
+        "text_len": 143,
+        "baseline_text_len": 700,
+        "verify": "rejected",
+        "error_code": "E_PCC_REGALLOC_ALLOC_MAP_INVALID"
+      },
+      "regalloc_linked": {
+        "compile": "ok",
+        "text_len": 288,
+        "baseline_text_len": 700,
+        "verify": "verified"
+      }
+    },
+    "kernels/crypto/lms_verify.nssa": {
+      "regalloc_leaf": {
+        "compile": "ok",
+        "text_len": 16656,
+        "baseline_text_len": 25971,
+        "verify": "rejected",
+        "error_code": "E_PCC_REGALLOC_ALLOC_MAP_INVALID"
+      },
+      "regalloc_linked": {
+        "compile": "ok",
+        "text_len": 19453,
+        "baseline_text_len": 25971,
+        "verify": "over_budget",
+        "error_code": "E_COVERAGE_MEMORY_BUDGET"
+      }
+    },
+    "kernels/crypto/ml_dsa87_ntt.nssa": {
+      "regalloc_leaf": {
+        "compile": "ok",
+        "text_len": 2214,
+        "baseline_text_len": 6390,
+        "verify": "rejected",
+        "error_code": "E_PCC_REGALLOC_ALLOC_MAP_INVALID"
+      },
+      "regalloc_linked": {
+        "compile": "ok",
+        "text_len": 4395,
+        "baseline_text_len": 6390,
+        "verify": "rejected",
+        "error_code": "E_PCC_STORE_WORLD_SAFETY_FAILED"
+      }
+    },
+    "kernels/crypto/ml_dsa87_ntt_fast.nssa": {
+      "regalloc_leaf": {
+        "compile": "ok",
+        "text_len": 1974,
+        "baseline_text_len": 6670,
+        "verify": "rejected",
+        "error_code": "E_PCC_REGALLOC_ALLOC_MAP_INVALID"
+      },
+      "regalloc_linked": {
+        "compile": "ok",
+        "text_len": 3303,
+        "baseline_text_len": 6670,
+        "verify": "rejected",
+        "error_code": "E_PCC_STORE_WORLD_SAFETY_FAILED"
+      }
+    },
+    "kernels/crypto/ml_dsa87_poly.nssa": {
+      "regalloc_leaf": {
+        "compile": "ok",
+        "text_len": 1591,
+        "baseline_text_len": 5185,
+        "verify": "rejected",
+        "error_code": "E_PCC_REGALLOC_ALLOC_MAP_INVALID"
+      },
+      "regalloc_linked": {
+        "compile": "ok",
+        "text_len": 3353,
+        "baseline_text_len": 5185,
+        "verify": "verified"
+      }
+    },
+    "kernels/crypto/ml_dsa87_verify_gate.nssa": {
+      "regalloc_leaf": {
+        "compile": "ok",
+        "text_len": 299,
+        "baseline_text_len": 1536,
+        "verify": "rejected",
+        "error_code": "E_PCC_REGALLOC_ALLOC_MAP_INVALID"
+      },
+      "regalloc_linked": {
+        "compile": "ok",
+        "text_len": 603,
+        "baseline_text_len": 1536,
+        "verify": "verified"
+      }
+    },
+    "kernels/crypto/mldsa87_acvp_codec.nssa": {
+      "regalloc_leaf": {
+        "compile": "ok",
+        "text_len": 2883,
+        "baseline_text_len": 8907,
+        "verify": "rejected",
+        "error_code": "E_PCC_REGALLOC_ALLOC_MAP_INVALID"
+      },
+      "regalloc_linked": {
+        "compile": "ok",
+        "text_len": 6034,
+        "baseline_text_len": 8907,
+        "verify": "rejected",
+        "error_code": "E_PCC_STORE_WORLD_SAFETY_FAILED"
+      }
+    },
+    "kernels/crypto/mlkem1024_acvp_codec.nssa": {
+      "regalloc_leaf": {
+        "compile": "ok",
+        "text_len": 1943,
+        "baseline_text_len": 5812,
+        "verify": "rejected",
+        "error_code": "E_PCC_REGALLOC_ALLOC_MAP_INVALID"
+      },
+      "regalloc_linked": {
+        "compile": "ok",
+        "text_len": 3752,
+        "baseline_text_len": 5812,
+        "verify": "rejected",
+        "error_code": "E_PCC_REGALLOC_UNSUPPORTED_OP"
+      }
+    },
+    "kernels/crypto/mlkem1024_ct_select.nssa": {
+      "regalloc_leaf": {
+        "compile": "ok",
+        "text_len": 194,
+        "baseline_text_len": 922,
+        "verify": "rejected",
+        "error_code": "E_PCC_REGALLOC_ALLOC_MAP_INVALID"
+      },
+      "regalloc_linked": {
+        "compile": "ok",
+        "text_len": 399,
+        "baseline_text_len": 922,
+        "verify": "verified"
+      }
+    },
+    "kernels/crypto/mlkem1024_ntt.nssa": {
+      "regalloc_leaf": {
+        "compile": "ok",
+        "text_len": 2575,
+        "baseline_text_len": 7171,
+        "verify": "rejected",
+        "error_code": "E_PCC_REGALLOC_ALLOC_MAP_INVALID"
+      },
+      "regalloc_linked": {
+        "compile": "ok",
+        "text_len": 5024,
+        "baseline_text_len": 7171,
+        "verify": "rejected",
+        "error_code": "E_PCC_STORE_WORLD_SAFETY_FAILED"
+      }
+    },
+    "kernels/crypto/mlkem1024_ntt_fast.nssa": {
+      "regalloc_leaf": {
+        "compile": "ok",
+        "text_len": 1972,
+        "baseline_text_len": 6537,
+        "verify": "rejected",
+        "error_code": "E_PCC_REGALLOC_ALLOC_MAP_INVALID"
+      },
+      "regalloc_linked": {
+        "compile": "ok",
+        "text_len": 3182,
+        "baseline_text_len": 6537,
+        "verify": "rejected",
+        "error_code": "E_PCC_STORE_WORLD_SAFETY_FAILED"
+      }
+    },
+    "kernels/crypto/mlkem1024_poly.nssa": {
+      "regalloc_leaf": {
+        "compile": "ok",
+        "text_len": 1404,
+        "baseline_text_len": 4644,
+        "verify": "rejected",
+        "error_code": "E_PCC_REGALLOC_ALLOC_MAP_INVALID"
+      },
+      "regalloc_linked": {
+        "compile": "ok",
+        "text_len": 2851,
+        "baseline_text_len": 4644,
+        "verify": "verified"
+      }
+    },
+    "kernels/crypto/poly1305_mac.nssa": {
+      "regalloc_leaf": {
+        "compile": "ok",
+        "text_len": 2169,
+        "baseline_text_len": 6257,
+        "verify": "rejected",
+        "error_code": "E_PCC_REGALLOC_ALLOC_MAP_INVALID"
+      },
+      "regalloc_linked": {
+        "compile": "ok",
+        "text_len": 3198,
+        "baseline_text_len": 6257,
+        "verify": "rejected",
+        "error_code": "E_PCC_STORE_WORLD_SAFETY_FAILED"
+      }
+    },
+    "kernels/crypto/rfc8439_ct_verify.nssa": {
+      "regalloc_leaf": {
+        "compile": "ok",
+        "text_len": 79,
+        "baseline_text_len": 436,
+        "verify": "rejected",
+        "error_code": "E_PCC_REGALLOC_ALLOC_MAP_INVALID"
+      },
+      "regalloc_linked": {
+        "compile": "ok",
+        "text_len": 167,
+        "baseline_text_len": 436,
+        "verify": "verified"
+      }
+    },
+    "kernels/data/packed_relptr_arena.nssa": {
+      "regalloc_leaf": {
+        "compile": "ok",
+        "text_len": 2571,
+        "baseline_text_len": 8264,
+        "verify": "rejected",
+        "error_code": "E_PCC_REGALLOC_UNSUPPORTED_OP"
+      },
+      "regalloc_linked": {
+        "compile": "ok",
+        "text_len": 5054,
+        "baseline_text_len": 8264,
+        "verify": "verified"
+      }
+    },
+    "kernels/gatekeeper/mcp_egress_filter.nssa": {
+      "regalloc_leaf": {
+        "compile": "ok",
+        "text_len": 1277,
+        "baseline_text_len": 4119,
+        "verify": "rejected",
+        "error_code": "E_PCC_REGALLOC_ALLOC_MAP_INVALID"
+      },
+      "regalloc_linked": {
+        "compile": "ok",
+        "text_len": 2400,
+        "baseline_text_len": 4119,
+        "verify": "rejected",
+        "error_code": "E_PCC_STORE_WORLD_SAFETY_FAILED"
+      }
+    },
+    "kernels/gatekeeper/mcp_json_egress_gatekeeper.nssa": {
+      "regalloc_leaf": {
+        "compile": "ok",
+        "text_len": 9080,
+        "baseline_text_len": 21052,
+        "verify": "rejected",
+        "error_code": "E_PCC_REGALLOC_ALLOC_MAP_INVALID"
+      },
+      "regalloc_linked": {
+        "compile": "ok",
+        "text_len": 11642,
+        "baseline_text_len": 21052,
+        "verify": "over_budget",
+        "error_code": "E_COVERAGE_MEMORY_BUDGET"
+      }
+    },
+    "kernels/graph/csr_bfs_checkfree.nssa": {
+      "regalloc_leaf": {
+        "compile": "ok",
+        "text_len": 1552,
+        "baseline_text_len": 4464,
+        "verify": "rejected",
+        "error_code": "E_PCC_REGALLOC_UNSUPPORTED_OP"
+      },
+      "regalloc_linked": {
+        "compile": "ok",
+        "text_len": 2790,
+        "baseline_text_len": 4464,
+        "verify": "rejected",
+        "error_code": "E_PCC_STORE_WORLD_SAFETY_FAILED"
+      }
+    },
+    "kernels/nssa1/depth2_mid.nssa": {
+      "regalloc_leaf": {
+        "compile": "E_REGALLOC_NON_LEAF"
+      },
+      "regalloc_linked": {
+        "compile": "ok",
+        "text_len": 319,
+        "baseline_text_len": 719,
+        "verify": "rejected",
+        "error_code": "E_PCC_REGALLOC_ALLOC_MAP_INVALID"
+      }
+    },
+    "kernels/nssa1/depth3_top.nssa": {
+      "regalloc_leaf": {
+        "compile": "E_CALL_UNKNOWN_HASH"
+      },
+      "regalloc_linked": {
+        "compile": "E_CALL_UNKNOWN_HASH"
+      }
+    },
+    "kernels/nssa1/kv_lookup_caller.nssa": {
+      "regalloc_leaf": {
+        "compile": "E_SW_PARSE"
+      },
+      "regalloc_linked": {
+        "compile": "E_SW_PARSE"
+      }
+    },
+    "kernels/nssa1/net_hdr_validate_2kb.nssa": {
+      "regalloc_leaf": {
+        "compile": "E_REGALLOC_NON_LEAF"
+      },
+      "regalloc_linked": {
+        "compile": "ok",
+        "text_len": 2935,
+        "baseline_text_len": 5943,
+        "verify": "rejected",
+        "error_code": "E_PCC_REGALLOC_UNSUPPORTED_CALLEE"
+      }
+    },
+    "kernels/nssa1/scale_2kb.nssa": {
+      "regalloc_leaf": {
+        "compile": "E_REGALLOC_NON_LEAF"
+      },
+      "regalloc_linked": {
+        "compile": "ok",
+        "text_len": 1271,
+        "baseline_text_len": 2375,
+        "verify": "rejected",
+        "error_code": "E_PCC_REGALLOC_UNSUPPORTED_CALLEE"
+      }
+    },
+    "kernels/nssa1/scale_4kb.nssa": {
+      "regalloc_leaf": {
+        "compile": "E_REGALLOC_NON_LEAF"
+      },
+      "regalloc_linked": {
+        "compile": "ok",
+        "text_len": 2471,
+        "baseline_text_len": 4567,
+        "verify": "rejected",
+        "error_code": "E_PCC_REGALLOC_UNSUPPORTED_CALLEE"
+      }
+    },
+    "kernels/nssa1/scale_512b.nssa": {
+      "regalloc_leaf": {
+        "compile": "E_REGALLOC_NON_LEAF"
+      },
+      "regalloc_linked": {
+        "compile": "ok",
+        "text_len": 487,
+        "baseline_text_len": 775,
+        "verify": "rejected",
+        "error_code": "E_PCC_REGALLOC_UNSUPPORTED_CALLEE"
+      }
+    },
+    "kernels/nssa1/unsafe_oob_caller.nssa": {
+      "regalloc_leaf": {
+        "compile": "E_REGALLOC_NON_LEAF"
+      },
+      "regalloc_linked": {
+        "compile": "ok",
+        "text_len": 111,
+        "baseline_text_len": 239,
+        "verify": "rejected",
+        "error_code": "E_PCC_REGALLOC_ALLOC_MAP_INVALID"
+      }
+    },
+    "kernels/nssa2/counter_ring_tx.nssa": {
+      "regalloc_leaf": {
+        "compile": "E_REGALLOC_NON_LEAF"
+      },
+      "regalloc_linked": {
+        "compile": "ok",
+        "text_len": 1654,
+        "baseline_text_len": 3046,
+        "verify": "rejected",
+        "error_code": "E_PCC_REGALLOC_UNSUPPORTED_CALLEE"
+      }
+    },
+    "kernels/nssa2/kv_batch_apply.nssa": {
+      "regalloc_leaf": {
+        "compile": "E_SW_CALLEE_UNKNOWN_HASH"
+      },
+      "regalloc_linked": {
+        "compile": "E_SW_CALLEE_UNKNOWN_HASH"
+      }
+    },
+    "kernels/nssa2/kv_batch_outer.nssa": {
+      "regalloc_leaf": {
+        "compile": "E_SW_CALLEE_UNKNOWN_HASH"
+      },
+      "regalloc_linked": {
+        "compile": "E_SW_CALLEE_UNKNOWN_HASH"
+      }
+    },
+    "kernels/nssa2/kv_slot_commit.nssa": {
+      "regalloc_leaf": {
+        "compile": "ok",
+        "text_len": 123,
+        "baseline_text_len": 490,
+        "verify": "rejected",
+        "error_code": "E_PCC_REGALLOC_ALLOC_MAP_INVALID"
+      },
+      "regalloc_linked": {
+        "compile": "ok",
+        "text_len": 196,
+        "baseline_text_len": 490,
+        "verify": "verified"
+      }
+    },
+    "kernels/nssa2/resp_cmd_router.nssa": {
+      "regalloc_leaf": {
+        "compile": "ok",
+        "text_len": 1269,
+        "baseline_text_len": 3984,
+        "verify": "rejected",
+        "error_code": "E_PCC_REGALLOC_ALLOC_MAP_INVALID"
+      },
+      "regalloc_linked": {
+        "compile": "ok",
+        "text_len": 1860,
+        "baseline_text_len": 3984,
+        "verify": "verified"
+      }
+    },
+    "kernels/os/os_aead_chacha.nssa": {
+      "regalloc_leaf": {
+        "compile": "ok",
+        "text_len": 1536,
+        "baseline_text_len": 4027,
+        "verify": "rejected",
+        "error_code": "E_PCC_REGALLOC_ALLOC_MAP_INVALID"
+      },
+      "regalloc_linked": {
+        "compile": "ok",
+        "text_len": 2379,
+        "baseline_text_len": 4027,
+        "verify": "verified"
+      }
+    },
+    "kernels/os/os_bao_stream.nssa": {
+      "regalloc_leaf": {
+        "compile": "ok",
+        "text_len": 1322,
+        "baseline_text_len": 3975,
+        "verify": "rejected",
+        "error_code": "E_PCC_REGALLOC_ALLOC_MAP_INVALID"
+      },
+      "regalloc_linked": {
+        "compile": "ok",
+        "text_len": 2257,
+        "baseline_text_len": 3975,
+        "verify": "verified"
+      }
+    },
+    "kernels/os/os_blake3_auth.nssa": {
+      "regalloc_leaf": {
+        "compile": "ok",
+        "text_len": 1470,
+        "baseline_text_len": 4060,
+        "verify": "rejected",
+        "error_code": "E_PCC_REGALLOC_ALLOC_MAP_INVALID"
+      },
+      "regalloc_linked": {
+        "compile": "ok",
+        "text_len": 2250,
+        "baseline_text_len": 4060,
+        "verify": "verified"
+      }
+    },
+    "kernels/os/os_cafs_engine.nssa": {
+      "regalloc_leaf": {
+        "compile": "ok",
+        "text_len": 1511,
+        "baseline_text_len": 4070,
+        "verify": "rejected",
+        "error_code": "E_PCC_REGALLOC_ALLOC_MAP_INVALID"
+      },
+      "regalloc_linked": {
+        "compile": "ok",
+        "text_len": 2214,
+        "baseline_text_len": 4070,
+        "verify": "verified"
+      }
+    },
+    "kernels/os/os_cap_arena.nssa": {
+      "regalloc_leaf": {
+        "compile": "ok",
+        "text_len": 796,
+        "baseline_text_len": 2727,
+        "verify": "rejected",
+        "error_code": "E_PCC_REGALLOC_ALLOC_MAP_INVALID"
+      },
+      "regalloc_linked": {
+        "compile": "ok",
+        "text_len": 1318,
+        "baseline_text_len": 2727,
+        "verify": "verified"
+      }
+    },
+    "kernels/os/os_cont_suspend.nssa": {
+      "regalloc_leaf": {
+        "compile": "ok",
+        "text_len": 1251,
+        "baseline_text_len": 4011,
+        "verify": "rejected",
+        "error_code": "E_PCC_REGALLOC_ALLOC_MAP_INVALID"
+      },
+      "regalloc_linked": {
+        "compile": "ok",
+        "text_len": 2105,
+        "baseline_text_len": 4011,
+        "verify": "verified"
+      }
+    },
+    "kernels/os/os_curve25519_id.nssa": {
+      "regalloc_leaf": {
+        "compile": "ok",
+        "text_len": 1540,
+        "baseline_text_len": 4096,
+        "verify": "rejected",
+        "error_code": "E_PCC_REGALLOC_ALLOC_MAP_INVALID"
+      },
+      "regalloc_linked": {
+        "compile": "ok",
+        "text_len": 2617,
+        "baseline_text_len": 4096,
+        "verify": "verified"
+      }
+    },
+    "kernels/os/os_gossip_peer.nssa": {
+      "regalloc_leaf": {
+        "compile": "ok",
+        "text_len": 1510,
+        "baseline_text_len": 4096,
+        "verify": "rejected",
+        "error_code": "E_PCC_REGALLOC_ALLOC_MAP_INVALID"
+      },
+      "regalloc_linked": {
+        "compile": "ok",
+        "text_len": 2363,
+        "baseline_text_len": 4096,
+        "verify": "verified"
+      }
+    },
+    "kernels/os/os_gpu_compositor.nssa": {
+      "regalloc_leaf": {
+        "compile": "ok",
+        "text_len": 1672,
+        "baseline_text_len": 4070,
+        "verify": "rejected",
+        "error_code": "E_PCC_REGALLOC_ALLOC_MAP_INVALID"
+      },
+      "regalloc_linked": {
+        "compile": "ok",
+        "text_len": 2423,
+        "baseline_text_len": 4070,
+        "verify": "verified"
+      }
+    },
+    "kernels/os/os_gpu_compositor_auth.nssa": {
+      "regalloc_leaf": {
+        "compile": "ok",
+        "text_len": 1536,
+        "baseline_text_len": 4072,
+        "verify": "rejected",
+        "error_code": "E_PCC_REGALLOC_ALLOC_MAP_INVALID"
+      },
+      "regalloc_linked": {
+        "compile": "ok",
+        "text_len": 2220,
+        "baseline_text_len": 4072,
+        "verify": "verified"
+      }
+    },
+    "kernels/os/os_http1_router.nssa": {
+      "regalloc_leaf": {
+        "compile": "ok",
+        "text_len": 1067,
+        "baseline_text_len": 4081,
+        "verify": "rejected",
+        "error_code": "E_PCC_REGALLOC_ALLOC_MAP_INVALID"
+      },
+      "regalloc_linked": {
+        "compile": "ok",
+        "text_len": 1971,
+        "baseline_text_len": 4081,
+        "verify": "verified"
+      }
+    },
+    "kernels/os/os_kv_engine.nssa": {
+      "regalloc_leaf": {
+        "compile": "ok",
+        "text_len": 1210,
+        "baseline_text_len": 3913,
+        "verify": "rejected",
+        "error_code": "E_PCC_REGALLOC_ALLOC_MAP_INVALID"
+      },
+      "regalloc_linked": {
+        "compile": "ok",
+        "text_len": 1925,
+        "baseline_text_len": 3913,
+        "verify": "verified"
+      }
+    },
+    "kernels/os/os_linear_ring.nssa": {
+      "regalloc_leaf": {
+        "compile": "ok",
+        "text_len": 917,
+        "baseline_text_len": 3116,
+        "verify": "rejected",
+        "error_code": "E_PCC_REGALLOC_ALLOC_MAP_INVALID"
+      },
+      "regalloc_linked": {
+        "compile": "ok",
+        "text_len": 1510,
+        "baseline_text_len": 3116,
+        "verify": "verified"
+      }
+    },
+    "kernels/os/os_merkle_cafs.nssa": {
+      "regalloc_leaf": {
+        "compile": "ok",
+        "text_len": 1215,
+        "baseline_text_len": 4094,
+        "verify": "rejected",
+        "error_code": "E_PCC_REGALLOC_ALLOC_MAP_INVALID"
+      },
+      "regalloc_linked": {
+        "compile": "ok",
+        "text_len": 2398,
+        "baseline_text_len": 4094,
+        "verify": "verified"
+      }
+    },
+    "kernels/os/os_mesh_proto.nssa": {
+      "regalloc_leaf": {
+        "compile": "ok",
+        "text_len": 1181,
+        "baseline_text_len": 3767,
+        "verify": "rejected",
+        "error_code": "E_PCC_REGALLOC_UNSUPPORTED_OP"
+      },
+      "regalloc_linked": {
+        "compile": "ok",
+        "text_len": 1951,
+        "baseline_text_len": 3767,
+        "verify": "verified"
+      }
+    },
+    "kernels/os/os_napi_dma_ring.nssa": {
+      "regalloc_leaf": {
+        "compile": "ok",
+        "text_len": 1193,
+        "baseline_text_len": 4078,
+        "verify": "rejected",
+        "error_code": "E_PCC_REGALLOC_ALLOC_MAP_INVALID"
+      },
+      "regalloc_linked": {
+        "compile": "ok",
+        "text_len": 2337,
+        "baseline_text_len": 4078,
+        "verify": "verified"
+      }
+    },
+    "kernels/os/os_net_frame.nssa": {
+      "regalloc_leaf": {
+        "compile": "ok",
+        "text_len": 1086,
+        "baseline_text_len": 3797,
+        "verify": "rejected",
+        "error_code": "E_PCC_REGALLOC_UNSUPPORTED_OP"
+      },
+      "regalloc_linked": {
+        "compile": "ok",
+        "text_len": 1846,
+        "baseline_text_len": 3797,
+        "verify": "verified"
+      }
+    },
+    "kernels/os/os_nvme_boot_init.nssa": {
+      "regalloc_leaf": {
+        "compile": "ok",
+        "text_len": 94,
+        "baseline_text_len": 569,
+        "verify": "rejected",
+        "error_code": "E_PCC_REGALLOC_ALLOC_MAP_INVALID"
+      },
+      "regalloc_linked": {
+        "compile": "ok",
+        "text_len": 175,
+        "baseline_text_len": 569,
+        "verify": "verified"
+      }
+    },
+    "kernels/os/os_nvme_queue.nssa": {
+      "regalloc_leaf": {
+        "compile": "ok",
+        "text_len": 980,
+        "baseline_text_len": 3433,
+        "verify": "rejected",
+        "error_code": "E_PCC_REGALLOC_ALLOC_MAP_INVALID"
+      },
+      "regalloc_linked": {
+        "compile": "ok",
+        "text_len": 1606,
+        "baseline_text_len": 3433,
+        "verify": "verified"
+      }
+    },
+    "kernels/os/os_nvme_queue_v2.nssa": {
+      "regalloc_leaf": {
+        "compile": "ok",
+        "text_len": 981,
+        "baseline_text_len": 3523,
+        "verify": "rejected",
+        "error_code": "E_PCC_REGALLOC_ALLOC_MAP_INVALID"
+      },
+      "regalloc_linked": {
+        "compile": "ok",
+        "text_len": 1609,
+        "baseline_text_len": 3523,
+        "verify": "verified"
+      }
+    },
+    "kernels/os/os_nvme_queue_v2_ai_b.nssa": {
+      "regalloc_leaf": {
+        "compile": "ok",
+        "text_len": 1355,
+        "baseline_text_len": 3944,
+        "verify": "rejected",
+        "error_code": "E_PCC_REGALLOC_ALLOC_MAP_INVALID"
+      },
+      "regalloc_linked": {
+        "compile": "ok",
+        "text_len": 1846,
+        "baseline_text_len": 3944,
+        "verify": "verified"
+      }
+    },
+    "kernels/os/os_pddb_aead.nssa": {
+      "regalloc_leaf": {
+        "compile": "ok",
+        "text_len": 1355,
+        "baseline_text_len": 4096,
+        "verify": "rejected",
+        "error_code": "E_PCC_REGALLOC_ALLOC_MAP_INVALID"
+      },
+      "regalloc_linked": {
+        "compile": "ok",
+        "text_len": 2227,
+        "baseline_text_len": 4096,
+        "verify": "verified"
+      }
+    },
+    "kernels/os/os_pddb_basis.nssa": {
+      "regalloc_leaf": {
+        "compile": "ok",
+        "text_len": 1767,
+        "baseline_text_len": 4088,
+        "verify": "rejected",
+        "error_code": "E_PCC_REGALLOC_ALLOC_MAP_INVALID"
+      },
+      "regalloc_linked": {
+        "compile": "ok",
+        "text_len": 2498,
+        "baseline_text_len": 4088,
+        "verify": "verified"
+      }
+    },
+    "kernels/os/os_pure_kernel.nssa": {
+      "regalloc_leaf": {
+        "compile": "E_SW_CALLEE_UNKNOWN_HASH"
+      },
+      "regalloc_linked": {
+        "compile": "E_SW_CALLEE_UNKNOWN_HASH"
+      }
+    },
+    "kernels/os/os_quic_tls13.nssa": {
+      "regalloc_leaf": {
+        "compile": "ok",
+        "text_len": 1053,
+        "baseline_text_len": 3593,
+        "verify": "rejected",
+        "error_code": "E_PCC_REGALLOC_ALLOC_MAP_INVALID"
+      },
+      "regalloc_linked": {
+        "compile": "ok",
+        "text_len": 1833,
+        "baseline_text_len": 3593,
+        "verify": "verified"
+      }
+    },
+    "kernels/os/os_sandbox_policy.nssa": {
+      "regalloc_leaf": {
+        "compile": "ok",
+        "text_len": 1056,
+        "baseline_text_len": 3943,
+        "verify": "rejected",
+        "error_code": "E_PCC_REGALLOC_ALLOC_MAP_INVALID"
+      },
+      "regalloc_linked": {
+        "compile": "ok",
+        "text_len": 1949,
+        "baseline_text_len": 3943,
+        "verify": "verified"
+      }
+    },
+    "kernels/os/os_shell_parse.nssa": {
+      "regalloc_leaf": {
+        "compile": "ok",
+        "text_len": 1109,
+        "baseline_text_len": 4069,
+        "verify": "rejected",
+        "error_code": "E_PCC_REGALLOC_UNSUPPORTED_OP"
+      },
+      "regalloc_linked": {
+        "compile": "ok",
+        "text_len": 1978,
+        "baseline_text_len": 4069,
+        "verify": "verified"
+      }
+    },
+    "kernels/os/os_sip_exec.nssa": {
+      "regalloc_leaf": {
+        "compile": "ok",
+        "text_len": 1567,
+        "baseline_text_len": 4035,
+        "verify": "rejected",
+        "error_code": "E_PCC_REGALLOC_ALLOC_MAP_INVALID"
+      },
+      "regalloc_linked": {
+        "compile": "ok",
+        "text_len": 2248,
+        "baseline_text_len": 4035,
+        "verify": "verified"
+      }
+    },
+    "kernels/os/os_smp_sched.nssa": {
+      "regalloc_leaf": {
+        "compile": "ok",
+        "text_len": 2509,
+        "baseline_text_len": 6651,
+        "verify": "rejected",
+        "error_code": "E_PCC_REGALLOC_ALLOC_MAP_INVALID"
+      },
+      "regalloc_linked": {
+        "compile": "ok",
+        "text_len": 3561,
+        "baseline_text_len": 6651,
+        "verify": "verified"
+      }
+    },
+    "kernels/os/os_step_root_composed.nssa": {
+      "regalloc_leaf": {
+        "compile": "E_SW_CALLEE_UNKNOWN_HASH"
+      },
+      "regalloc_linked": {
+        "compile": "E_SW_CALLEE_UNKNOWN_HASH"
+      }
+    },
+    "kernels/os/os_step_root_nvme_auth_v2.nssa": {
+      "regalloc_leaf": {
+        "compile": "E_SW_CALLEE_UNKNOWN_HASH"
+      },
+      "regalloc_linked": {
+        "compile": "E_SW_CALLEE_UNKNOWN_HASH"
+      }
+    },
+    "kernels/os/os_virtio_blk_ring.nssa": {
+      "regalloc_leaf": {
+        "compile": "ok",
+        "text_len": 949,
+        "baseline_text_len": 3428,
+        "verify": "rejected",
+        "error_code": "E_PCC_REGALLOC_ALLOC_MAP_INVALID"
+      },
+      "regalloc_linked": {
+        "compile": "ok",
+        "text_len": 1601,
+        "baseline_text_len": 3428,
+        "verify": "verified"
+      }
+    },
+    "kernels/os/os_wasi_cap_bridge.nssa": {
+      "regalloc_leaf": {
+        "compile": "ok",
+        "text_len": 1149,
+        "baseline_text_len": 3980,
+        "verify": "rejected",
+        "error_code": "E_PCC_REGALLOC_ALLOC_MAP_INVALID"
+      },
+      "regalloc_linked": {
+        "compile": "ok",
+        "text_len": 2135,
+        "baseline_text_len": 3980,
+        "verify": "verified"
+      }
+    },
+    "kernels/os/os_xous_ipc.nssa": {
+      "regalloc_leaf": {
+        "compile": "ok",
+        "text_len": 1499,
+        "baseline_text_len": 4084,
+        "verify": "rejected",
+        "error_code": "E_PCC_REGALLOC_ALLOC_MAP_INVALID"
+      },
+      "regalloc_linked": {
+        "compile": "ok",
+        "text_len": 2289,
+        "baseline_text_len": 4084,
+        "verify": "verified"
+      }
+    },
+    "kernels/parse/dns_wire_parse.nssa": {
+      "regalloc_leaf": {
+        "compile": "ok",
+        "text_len": 1180,
+        "baseline_text_len": 3885,
+        "verify": "rejected",
+        "error_code": "E_PCC_REGALLOC_UNSUPPORTED_OP"
+      },
+      "regalloc_linked": {
+        "compile": "ok",
+        "text_len": 1992,
+        "baseline_text_len": 3885,
+        "verify": "verified"
+      }
+    },
+    "kernels/parse/http1_req_parse.nssa": {
+      "regalloc_leaf": {
+        "compile": "ok",
+        "text_len": 3682,
+        "baseline_text_len": 9061,
+        "verify": "rejected",
+        "error_code": "E_PCC_REGALLOC_ALLOC_MAP_INVALID"
+      },
+      "regalloc_linked": {
+        "compile": "ok",
+        "text_len": 5587,
+        "baseline_text_len": 9061,
+        "verify": "over_budget",
+        "error_code": "E_COVERAGE_MEMORY_BUDGET"
+      }
+    },
+    "kernels/parse/utf8_validate_simd.nssa": {
+      "regalloc_leaf": {
+        "compile": "ok",
+        "text_len": 790,
+        "baseline_text_len": 2619,
+        "verify": "rejected",
+        "error_code": "E_PCC_REGALLOC_ALLOC_MAP_INVALID"
+      },
+      "regalloc_linked": {
+        "compile": "ok",
+        "text_len": 1255,
+        "baseline_text_len": 2619,
+        "verify": "verified"
+      }
+    },
+    "kernels/search/literal_find.nssa": {
+      "regalloc_leaf": {
+        "compile": "ok",
+        "text_len": 1026,
+        "baseline_text_len": 2908,
+        "verify": "rejected",
+        "error_code": "E_PCC_REGALLOC_UNSUPPORTED_OP"
+      },
+      "regalloc_linked": {
+        "compile": "ok",
+        "text_len": 1766,
+        "baseline_text_len": 2908,
+        "verify": "rejected",
+        "error_code": "E_PCC_REGALLOC_UNSUPPORTED_OP"
+      }
+    }
+  }
+}
