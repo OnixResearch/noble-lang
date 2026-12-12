@@ -19,6 +19,22 @@ serde_json = { version = "1.0", default-features = false, features = ["alloc"] }
 noble-pcc = { path = "../noble-pcc", optional = true }
 noble-verify-core = { path = "../noble-verify-core" }
 
+[[example]]
+name = "verify_release_bundle"
+required-features = ["std"]
+
+[[test]]
+name = "boundary_envelope_lms"
+required-features = ["std"]
+
+[[test]]
+name = "keyless_offset_pins"
+required-features = ["std"]
+
+[[test]]
+name = "loader_view_dynsym"
+required-features = ["std"]
+
 [[test]]
 name = "wave22_redteam_audit"
 required-features = ["std"]

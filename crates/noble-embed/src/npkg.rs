@@ -6,7 +6,11 @@
 //! (`x86_64-avx512vl`, `x86_64-avx2`, `x86_64-baseline`, `aarch64-neon`, `wasm32`)
 //! sharing ONE canonical `spec_id` and `contract_id`.
 //!
-//! Security & TCB Invariants:
+//! With `std`, the hosted loader checks the ELF view and authenticates the selected
+//! symbols. Without `std`, [`verify_npkg_bytes_nostd`] authenticates a container via
+//! [`NpkgCoreAuth`]; it does not resolve dynamic exports or parse v2 symbol pins.
+//!
+//! Hosted loader invariants:
 //! - `#![forbid(unsafe_code)]`, ZERO `#[allow(...)]`, ZERO `..` struct wildcards in digest,
 //!   binding, serialization-check, or admission functions.
 //! - Closed enums (`TargetArch`, `IsaProfile`, `EmbedAuthPolicy`, `NpkgLmsSignatureKind`).
@@ -55,9 +59,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::EmbedError;
 #[cfg(feature = "std")]
+use crate::loader_view::{has_dynsym_section, verify_dynamic_exports, ExpectedExport};
+#[cfg(feature = "std")]
 use crate::{
-    decode_hex_32, load_admitted_boundary_package_pinned, parse_strict_json_object, read_i64_le,
-    read_u16_le, read_u32_le, read_u64_le, ContractPin, BOUNDARY_PACKAGE_SCHEMA,
+    canonical_boundary_package_signing_message, decode_hex_32, load_admitted_boundary_package_pinned,
+    parse_strict_json_object, read_i64_le, read_u16_le, read_u32_le, read_u64_le,
+    BoundaryPackageSigningInputs, ContractPin, UntrustedBoundaryPackageLmsEnvelope,
+    BOUNDARY_PACKAGE_LMS_ENVELOPE_SCHEMA, BOUNDARY_PACKAGE_SCHEMA,
 };
 
 pub const NPKG_MAGIC: [u8; 8] = *b"NPKG\x01\x00\x00\x00";
@@ -507,6 +515,7 @@ impl HostIsaCaps {
 /// package and the same code inside a fat package's slice. Offsets are pinned because composed
 /// kernels reach each other through relative `call rel32` displacements: identical symbol bytes
 /// moved by inserted alignment padding would land those calls mid-function.
+#[cfg(feature = "std")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PinnedSymbolCode {
     /// BLAKE3 of the symbol's exact executable bytes (`artifact_blake3` in the v2 manifest).
@@ -671,8 +680,22 @@ struct UntrustedPinnedSpecManifest {
     symbols: BTreeMap<String, UntrustedPinnedSymbol>,
 }
 
-/// Parses a strict-JSON `noble-pinned-spec-manifest/v1` document (rejecting duplicate keys
-/// and unknown fields) into [`EmbedAuthPolicy::KeylessPinnedSpec`].
+#[cfg(feature = "std")]
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UntrustedPinnedSymbol {
+    spec_id: String,
+    artifact_blake3: String,
+    exec_offset: u32,
+}
+
+/// Parses a strict-JSON `noble-pinned-spec-manifest/v2` document (rejecting duplicate keys,
+/// unknown fields, and v1 pins without offsets) into [`EmbedAuthPolicy::KeylessPinnedSpec`].
+///
+/// Each symbol's `artifact_blake3` and `exec_offset` become its [`PinnedSymbolCode`], which the
+/// loader enforces. `noble-embed` does not parse witness receipts, so the per-symbol `spec_id`
+/// and the optional `abi_id` / `contract_id` are only checked for form here; check them against
+/// the package's receipts with `noble-witness-check verify-npkg --pinned-spec-manifest`.
 #[cfg(feature = "std")]
 pub fn parse_pinned_spec_manifest_for_embed(
     manifest_json: &str,
@@ -1600,6 +1623,7 @@ fn audit_native_elf64_slice_zero_unverified(
 
 /// Where each slice symbol must sit in the ELF's loaded image: `text_vaddr` plus its offset
 /// inside the slice's `exec_text`.
+#[cfg(feature = "std")]
 fn expected_dynamic_exports(
     text_vaddr: u64,
     slice_exec_base: u64,
@@ -1625,6 +1649,7 @@ fn expected_dynamic_exports(
 
 /// noble-pcc's strict extractor: requires a `.dynsym` section and cross-checks it against the
 /// loader view, then each slice symbol must sit where its `.dynsym` entry says.
+#[cfg(feature = "std")]
 fn verify_symbols_via_dynsym_section(
     elf_bytes: &[u8],
     text_vaddr: u64,
@@ -1664,6 +1689,7 @@ fn verify_symbols_via_dynsym_section(
 
 /// `unverified_text_bytes == 0`: the slice's symbol spans must cover its whole `exec_text`,
 /// apart from bounded alignment padding in gaps and at the tail.
+#[cfg(feature = "std")]
 fn check_exec_coverage(
     arch: TargetArch,
     exec_slice: &[u8],
@@ -2274,6 +2300,7 @@ fn verify_npkg_lms_approval(
 /// or metadata: the loader has already tied the symbol table to the signed payload's dynamic
 /// exports, and this check ties the slice's stack bound to the signed one. Per-symbol stack bounds
 /// are not individually signed.
+#[cfg(feature = "std")]
 fn verify_boundary_envelope_approval(
     header: &ParsedHeader,
     exec_text: &[u8],
@@ -2367,6 +2394,7 @@ fn verify_boundary_envelope_approval(
 
 /// `symbol_text_blake3` names the executable text up to the end of the last symbol, or, when
 /// alignment padding follows it, the whole text (the rule `noble-witness-check` applies).
+#[cfg(feature = "std")]
 fn signed_text_matches(
     exec_text: &[u8],
     slice: &VerifiedNpkgIsaSlice,

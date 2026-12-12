@@ -39,10 +39,13 @@ use alloc::{
 use alloc::{string::String, vec::Vec};
 use core::fmt;
 
+#[cfg(feature = "std")]
 mod loader_view;
 pub mod npkg;
 pub use npkg::*;
 
+#[cfg(feature = "std")]
+use loader_view::{has_dynsym_section, sole_export_text};
 #[cfg(feature = "std")]
 use noble_pcc::loader_image::{DynamicCarrier, LoaderImage};
 #[cfg(feature = "std")]

@@ -1,0 +1,61 @@
+= What a Noble release proves: statement, replay and package audit
+:scope: noble
+:repo: OnixResearch/noble-lang
+:tags: noble, audit, pcc, Option B, release, StoreWorld, Vermilion
+:updated: 2026-12-12
+
+== Decision
+
+Do not treat the alpha bundle's `verified`, `admitted`, `spec_verified` or `T1_NATIVE_BYTES` fields alone as proof that the loaded implementation meets a behavioral spec.
+This is a source audit of upstream `7d724cb6` integrated with `a96632fd`, not a fresh kernel run, a certification of a binary, or evidence of a Lean inconsistency.
+Paths are relative to the repository; Lean module names below are under `verification/gpu-lower/proofs/`.
+
+The distinction matters even with correct cryptography and three correct kernels:
+
+* *Authenticated:* the bytes match independently obtained pins or an approved signing key. Hosted v2 pins constrain code and offsets; the portable Rust keyless path pins `spec_id` and the whole executable-text digest, with an optional artifact digest (`crates/noble-verify-core/src/npkg_core.rs:1473-1498`). Neither operation checks a theorem.
+* *Replayed:* the kernels accepted the selected export. `crates/noble-pcc/src/release/check.rs:1000-1067` checks export identity, binding, stack limit, declaration counts, axioms and signed target/base hashes. Preserve these checks.
+* *Refined:* the checked conclusion relates execution of the exact loaded bytes to the independently specified result for all permitted inputs. The precondition must be satisfiable. Translation correctness, behavioral correctness, resource bounds and trace equality are distinct conclusions.
+
+== P0: stop promotion without evidence
+
+=== 1. Make the packer carry a receipt, not write one
+
+`tools/noble-release/prepare-bundle-artifacts.mjs` calls `signSymbolReceiptBundle` for both crypto and parse. `tools/noble-crypto-so/iroh-bundle-hotswap.mjs:402-435` hashes labels built from names and digests for the closure, export and statement. It fixes the con-ron declaration count at 64, supplies an axiom list and writes `independent_kernel_verified: true`. `signBoundaryPackageEnvelope` also constructs purported certificate and receipt identifiers from labels. These are not measurements of proof runs.
+
+`crates/noble-pcc/src/release/receipt.rs:577-752` checks the serialized record against policy and digest inputs. `crates/noble-witness-check/src/multisym_so.rs:452-494` separates that check from optional live replay. A valid signature over the record authenticates the assertion, not its derivation. Requiring another producer-set field such as `statement_authority` would not fix this.
+
+*Exit test:* package a known consumer-certified symbol with its real export and receipt, and independently recompute its statement and export bindings. Withhold either input while keeping a legitimate byte signature. The result may authenticate bytes, but must not issue a proof verdict. The packer must not invent a substitute. Apply this rule per exported symbol and per native slice.
+
+=== 2. Prevent a wrapper from strengthening its input verdict
+
+`crates/noble-witness-check/src/package_so.rs:560-565` sets both `admitted` and `verified` false for static results, including a detached envelope without symbol receipts. `npkg.rs:1677-1704,1754-1788` instead returns both true on the LMS-only static path, even when `verified_symbol_count` is zero. It does retain `verified_static_unreplayed`, `live_replayed: false` and `independent_kernel_verified: false`. The static keyless path also sets affirmative flags, but requires symbol receipts. This is a verdict mismatch, not a signature failure. `multisym_so.rs:573-581` already refuses absent receipts for live replay.
+
+*Exit test:* compare package and container verdicts for a signed detached envelope with no receipts, static receipts, and fully replayed receipts. Only the last may report replay. Require complete symbol coverage and the intended proposition for proof admission. Return authentication, span coverage, replay and certified claim separately; unknown or absent tier must never default to a proof.
+
+=== 3. Require the intended proposition, not just a reference to the code
+
+The live example in `tools/noble-crypto-so/iroh-bundle-hotswap.mjs:577-624` emits `theorem ... : chunks = chunks := rfl`. `crates/noble-witness-check/src/live_replay_so.rs:1600-1660,1690-1735` checks the artifact reference, bundle-selected theorem digest, export and exact bytes. The standalone branch replays that export. Self-equality is true for every program. This is a different path from the static alpha receipts above.
+
+`crates/noble-witness-check/src/option_b.rs:217-229,503-510` materializes the target type from the submitted export and labels it `ConsumerGenerated`. It also checks a signed target digest, and `--ssa` adds independent value bindings. Neither is the same as constructing the required proposition. The public `_with_authority` APIs accept a label; the source of the expected statement should be enforced by construction instead.
+
+`crates/noble-pcc/src/release/option_b_sandbox.rs:4105-4127` upgrades depth for a referenced digest-pinned definition or a pinned theorem sharing a value-bound non-base constant with the target. The positive control `h1_behavioral_spec_binding_and_verification_depth_controls` gives both theorem types the same artifact self-equality and expects `SpecVerified`. This is a synthetic DAG acceptance test, not a live kernel result. A shared constant does not imply either theorem proves a behavioral relation.
+
+*Exit test:* retain byte identity as a separate diagnostic. Neither self-equality, a length fact nor a companion sharing only a byte list may earn refinement. Make the release API take a private consumer-built obligation, not a caller-selected authority. For StoreWorld start with `certify_option_b_from_ssa` and `option_b_stmt_builder.rs:849-911`; require a non-vacuity companion or equivalent proof for the same entry predicate and stack bound. Require a second exact theorem relating that program's result to the frozen spec before upgrading depth. A legitimate translation without the bridge must remain translation-only.
+
+== P1: close the gap between theorems and shipped code
+
+* *Full parsers vs. gates.* `tools/noble-release/prepare-bundle-artifacts.mjs` compiles HTTP and DNS from `.nssa`, names `http1ReqParseSpec` and `dnsWireParseSpec` and assigns `T1_NATIVE_BYTES`. Those definitions in `NobleParseFastByteProof.lean:2576,2785` specify parsing; contrast `utf8_fast_exec_refines_spec` at 2321. `NobleReflectiveParseByteProof.lean:113,208` proves execution and traces for 89-byte and 85-byte functions consuming five already-decoded words. Require the full parser's exact compiled bytes, ABI and successful and failing parse results in its own theorem. A gate certificate must not discharge the full parser obligation.
+* *Strong proofs, weak selected roots.* `Aarch64Blake3ByteProof.lean:2477,2831` contains execution and actual trace theorems. The target at 2863 binds length 448 and equality of a three-event function on equal pairs; it does not run the machine. `crates/noble-pcc/tests/aarch64_blake3_t1_proof.rs` exports stronger declarations too, but signs the weaker target. Likewise `parse_gates_option_b_target` at `NobleReflectiveParseByteProof.lean:260` concludes independence of prescribed traces and lengths. Bind the execution and instruction-derived trace statements as required roots. Omitting either while retaining the old target must fail the corresponding claim.
+* *AEAD and PQC composition.* `NobleWholeProtocolCryptoByteProof.lean:2605-2618` relates two streaming models under block and step oracle hypotheses and checks two Boolean predicates. Concrete executions at 1512 and 1578 cover a bad ML-KEM operation and oversized AEAD input. Call layout, arithmetic lemmas and error paths do not prove successful in-range execution of seal, open, ML-KEM or ML-DSA. Require linked execution with the actual callee image, return value, memory postcondition and resource bounds for each supported operation. Include a successful entry witness, not only rejection witnesses.
+* *Constant time.* The same module proves `checkCtCfg` evaluations (2405-2421) and a one-instruction leakage lemma (2486). The heading at 2423 is not a `checkCtCfg_sound` theorem. Calls append `calleeCtTrace` (1927). Prove preservation of public agreement and equality of complete logged executions, including callees, with the permitted verdict disclosure explicit for open. A differing callee trace under equal public inputs must prevent the claim.
+* *Legacy leaf regalloc, outside Option B.* `crates/noble-pcc-legacy/src/pcc_store_world_regalloc.rs:446-464,929-936,969-1028` checks RAM-only effects on the linked path but discards `rc` in the leaf lowering. Its `regalloc_elf_sound` (1117) compares with `evalRegAllocSource` of the lowered program under heap/stack disjointness. That is not source equivalence or an access-safety theorem. Refuse volatile operations at the leaf boundary until modeled; test RAM and volatile variants of the same operation. Require source equivalence, safety and an inhabited entry predicate before crediting the stronger claim.
+
+== P1: make coverage failures visible
+
+`verification/pcc-route-coverage.json` is explicitly `unpinned-dev`, not release evidence. Of 74 kernels, 45 verify on the linked route and zero on the leaf route. Linked records 18 rejections, four resource skips and seven not compiled. DNS verifies linked but not leaf; HTTP is skipped linked and rejected leaf. A success for another lowering does not certify the shipped bytes. `NobleLiteralFindAvx2ByteProof.lean` also distinguishes concrete witnesses from an all-input theorem. Track both counts separately.
+
+`scripts/verify-vermilion-core.sh:456-468,535-596` records module exit codes, but the overall predicate uses aggregate obligations and audits. A requested module emitting neither obligations nor refusals need not invalidate another module's success. The report sets `z3_used_for_lean_verified_obligations` to literal false. This does not establish actual solver use in either direction. Require exact module membership, successful phases and nonempty audited coverage for each expected module, and measured provenance or an explicit unknown. Test one failed lowering beside one successful module; the combined result must not be full verification.
+
+`scripts/verify-verus.sh:178-191,257-268` enforces zero errors, at least 370 verified items and named functions without failed proof notes. It checks the contracts present, not that every previously reviewed postcondition remains. Pin the reviewed properties independently and require review on weakening, even if the function names and aggregate still pass. Historical counts such as 455 are not the gate threshold.
+
+Upstream Friction: none
