@@ -1,0 +1,185 @@
+{
+  "schema": "noble-frozen-spec-dossier-artifact/v2",
+  "spec_canonical_json": "{\"pure_spec_ast\":{\"alphabet\":\"u8\",\"delete\":1,\"distance\":\"minimum total cost of edits transforming x into y\",\"distances\":\"lexicographic index order i < j, including duplicates\",\"equal\":0,\"insert\":1,\"replace\":1},\"spec_sem_id\":\"byte-levenshtein/v1\"}",
+  "contract_canonical_json": "{\"capabilities\":[],\"oom_success_region\":null,\"ownership\":{\"inputs\":\"immutable\",\"scratch\":\"exclusive, no initial contents required\"},\"sparse_grades\":{},\"spec_id\":\"e85e86da602d3f08dd8d6f272f29c0875efc4bb71e0e7f64ac83902cdfc0031b\",\"types\":{\"result\":\"distance or list of distances\",\"words\":\"list of byte strings\"}}",
+  "abi_canonical_json": "{\"allowed_clobbers\":[],\"calling_conv\":\"StoreWorld SysV AMD64 fn NAME(buf.u8 %ctx, buf.u8 %io, %m: i64, %n: i64) -> i64. Host normalizes shorter first, lengths 0<=m<=n<=1073741823, else return -1 before any memory access (unsigned). If m=0 return n without loads/stores. %io is immutable packed bytes. %ctx offsets 0 and 8 contain caller-supplied little-endian u64 byte offsets x and y into %io, each respective range valid and nonwrapping, no alignment required. Never modify offsets or inputs. %ctx+16 is exclusive readable/writable arbitrary dirty scratch, budget 2048 + 40*m bytes. Caller guarantees disjoint regions, no precomputed data. Compute exact unit byte Levenshtein distance. No truncation, arbitrary NUL and high bytes. Caller adapter allocates output for all i<j in input order and reuses scratch.\",\"contract_id\":\"9739dc7b0aac279fb1cdae7749565e50db24e794da50bdeba2a8270f3f0588d8\",\"max_stack_bytes\":4096,\"target\":\"x86_64-linux\"}",
+  "dossier": {
+    "assumption_ledger": [],
+    "capability_manifest": [],
+    "decision_table": [],
+    "dual_spec_agreement": {
+      "agreed": true,
+      "agreement_blake3": "a99c4f7bd7a03b6f34d7789d95c25fc4ad465a79b662cc7f506e18e7af332454",
+      "cases_checked": 1285,
+      "exhaustive_cases": 1029,
+      "outcome_counts": {
+        "ok": 1285
+      },
+      "random_cases": 256
+    },
+    "frozen": true,
+    "identity": {
+      "abi_ids": [
+        {
+          "abi_id": "d912ea15834a0bae5dc3389eb68fc7ca0009991dd6a1b24baa723c657cb07e54",
+          "calling_conv": "StoreWorld SysV AMD64 fn NAME(buf.u8 %ctx, buf.u8 %io, %m: i64, %n: i64) -> i64. Host normalizes shorter first, lengths 0<=m<=n<=1073741823, else return -1 before any memory access (unsigned). If m=0 return n without loads/stores. %io is immutable packed bytes. %ctx offsets 0 and 8 contain caller-supplied little-endian u64 byte offsets x and y into %io, each respective range valid and nonwrapping, no alignment required. Never modify offsets or inputs. %ctx+16 is exclusive readable/writable arbitrary dirty scratch, budget 2048 + 40*m bytes. Caller guarantees disjoint regions, no precomputed data. Compute exact unit byte Levenshtein distance. No truncation, arbitrary NUL and high bytes. Caller adapter allocates output for all i<j in input order and reuses scratch.",
+          "fabric": "ooo_cpu",
+          "max_stack_bytes": 4096,
+          "target": "x86_64-linux"
+        }
+      ],
+      "contract_id": "9739dc7b0aac279fb1cdae7749565e50db24e794da50bdeba2a8270f3f0588d8",
+      "spec_id": "e85e86da602d3f08dd8d6f272f29c0875efc4bb71e0e7f64ac83902cdfc0031b",
+      "spec_sem_id": "byte-levenshtein/v1"
+    },
+    "mutation_kill_summary": {
+      "kill_rate": 1,
+      "killed_count": 5,
+      "results": [
+        {
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": null,
+            "mutant_outcome": null,
+            "test_name": "ordered-3",
+            "violated_clause": "ordered byte distances"
+          }
+        },
+        {
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": null,
+            "mutant_outcome": null,
+            "test_name": "ordered-2",
+            "violated_clause": "ordered byte distances"
+          }
+        },
+        {
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": null,
+            "mutant_outcome": null,
+            "test_name": "ordered-2",
+            "violated_clause": "ordered byte distances"
+          }
+        },
+        {
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": null,
+            "mutant_outcome": null,
+            "test_name": "ordered-2",
+            "violated_clause": "ordered byte distances"
+          }
+        },
+        {
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": null,
+            "mutant_outcome": null,
+            "test_name": "ordered-2",
+            "violated_clause": "ordered byte distances"
+          }
+        }
+      ],
+      "total_mutants": 5
+    },
+    "oom_success_region": null,
+    "oracle_vectors": [
+      {
+        "expected": [],
+        "input": [],
+        "name": "ordered-0",
+        "vector_blake3": "4d4141f10e8fa7db58b4e929bc588a321c65c22373884a567d73b7438a412147"
+      },
+      {
+        "expected": [],
+        "input": [
+          []
+        ],
+        "name": "ordered-1",
+        "vector_blake3": "18c9de6be0bf618a96c0009e788edebf18cdfca0af3433ac3a4e37f435a9ecc1"
+      },
+      {
+        "expected": [
+          1,
+          2,
+          1,
+          1,
+          0,
+          1
+        ],
+        "input": [
+          [],
+          [
+            0
+          ],
+          [
+            255,
+            0
+          ],
+          [
+            0
+          ]
+        ],
+        "name": "ordered-2",
+        "vector_blake3": "f1be46184b4ecd1ebd317a2cf3d2b95c287a3c7acae076402746209c2ffd2fb1"
+      },
+      {
+        "expected": [
+          2,
+          1,
+          2
+        ],
+        "input": [
+          [
+            1,
+            2
+          ],
+          [
+            2,
+            1
+          ],
+          [
+            1,
+            2,
+            3
+          ]
+        ],
+        "name": "ordered-3",
+        "vector_blake3": "9877a01d5cd20869aff0dfc2ce5273d20f60617c0f9afd0a0d537ef9b9472481"
+      },
+      {
+        "expected": [
+          1
+        ],
+        "input": [
+          [
+            255
+          ],
+          [
+            0
+          ]
+        ],
+        "name": "ordered-4",
+        "vector_blake3": "156af2f9126fbffd1f479e5a1e867436528266ef9ee874bb44d247fcaa8cc1e2"
+      }
+    ],
+    "pod_store_invariant": null,
+    "requirement_blake3": "ef152d689da5bec28d0e09af6bdb57e4e98bf9d56b2b3d1c5fc82af5dae6cb9b",
+    "requirement_id": "BYTE-LEVENSHTEIN",
+    "requirement_text": "Compute exact byte distance and every i < j in input order (https://pastebin.com/8mRh8GDp).",
+    "reviewer_signoff": {
+      "self_generated_not_cryptographic_signature": true,
+      "status": "development_only"
+    },
+    "satisfiability_witnesses": [],
+    "schema": "noble-spec-dossier/v1",
+    "title": "Unit byte edit distance",
+    "dossier_blake3": "224945cfc5fbd5e9c2be36bb0ffcf03e17f0bfa72cb7c1e1f60b4740219b54f7"
+  },
+  "development_seal": {
+    "public_key": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA5OxkyjhK2oTJRaqdn1ctve7HeScs1RZQzCPxJnZA0aA=\n-----END PUBLIC KEY-----\n",
+    "signature": "irh+VUTwiSklxE+VZT5vlcgPp2mUPWukvvuMCBTM8h33a1E0299fYbUOKGdwTk0VGX8g7hAzZ+cm050izl2QCw=="
+  }
+}
