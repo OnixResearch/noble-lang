@@ -343,12 +343,6 @@ function manifestHasNormalDep(relPath, depName) {
 function buildReport() {
   const pccElfCoreFiles = walkFiles("crates/noble-pcc-elf-core/src", ".rs");
   const pccCoreFiles = walkFiles("crates/noble-pcc-core/src", ".rs");
-  const pccElfCoreProdTcbFiles = [
-    "crates/noble-pcc-elf-core/src/lib.rs",
-    "crates/noble-pcc-elf-core/src/extent_math.rs",
-    "crates/noble-pcc-elf-core/src/interval_math.rs",
-    "crates/noble-pcc-elf-core/src/elf64_loader.rs",
-  ].filter((f) => fs.existsSync(path.join(REPO_ROOT, f)));
 
   const witnessCheckFiles = walkFiles("crates/noble-witness-check/src", ".rs");
   const pccFiles = walkFiles("crates/noble-pcc/src", ".rs");
@@ -359,7 +353,6 @@ function buildReport() {
 
   const pccElfCore = summarizeRustFiles(pccElfCoreFiles);
   const pccCore = summarizeRustFiles(pccCoreFiles);
-  const pccElfCoreVermilionCore = summarizeRustFiles(pccElfCoreProdTcbFiles);
   const witnessCheck = summarizeRustFiles(witnessCheckFiles);
   const pcc = summarizeRustFiles(pccFiles);
   const ssaAst = summarizeRustFiles(ssaAstFiles);
@@ -434,19 +427,17 @@ function buildReport() {
   const preCutoverTotalFull = preCutoverRustWithFullSsa + leanTransitiveClosure.total_loc;
 
   return {
-    schema: "noble-tcb-footprint-report/v1",
+    schema: "noble-tcb-footprint-report/v2",
     accounting_policy:
-      "Honest total Option B receipt-dependency TCB accounting (H3, Wave 21 TCB split): counts noble-pcc-elf-core (100% Zero-Z3 Vermilion + Verus ELF/interval/extent core), noble-ssa-ast (minimal zero-codegen AST/parser/Merkle/roles), noble-witness-check (zero noble-ssa & zero PVH-OS dep), noble-pcc (Option-B-only consumer; PVH audit optional behind `pvh-audit`), and pinned Lean 4.35 base semantics closure. Optional PVH/OS noble-pcc-core, full noble-ssa, and noble-pcc-legacy are disclosed separately outside the userland Option B / .npkg admission path.",
+      "Counts production Rust in noble-pcc-elf-core, noble-ssa-ast, noble-verify-core, noble-witness-check and noble-pcc, plus the stated Lean base. Optional PVH/OS code, full noble-ssa and noble-pcc-legacy are separate. Source line counts measure neither proof coverage nor solver use.",
     option_b_receipt_dependencies: {
       rust_crates: {
         noble_pcc_elf_core: {
           path: "crates/noble-pcc-elf-core/src",
-          role: "Verus + 100% Zero-Z3 Vermilion-verified #![no_std] userland ELF64/interval/extent TCB core (0 external deps)",
+          role: "#![no_std] userland ELF64/interval/extent TCB core (0 external deps)",
           file_count: pccElfCore.file_count,
           prod_loc: pccElfCore.prod_loc,
           total_loc: pccElfCore.total_loc,
-          vermilion_100pct_subset_prod_loc: pccElfCoreVermilionCore.prod_loc,
-          vermilion_100pct_subset_files: pccElfCoreProdTcbFiles,
         },
         noble_ssa_ast: {
           path: "crates/noble-ssa-ast/src",
@@ -628,7 +619,7 @@ function formatMarkdown(report) {
     "",
     "| Component | Path | Files | Prod LOC | Total LOC | Trust Role |",
     "|---|---|---:|---:|---:|---|",
-    `| \`noble-pcc-elf-core\` | \`${rc.noble_pcc_elf_core.path}\` | ${rc.noble_pcc_elf_core.file_count} | ${rc.noble_pcc_elf_core.prod_loc.toLocaleString("en-US")} | ${rc.noble_pcc_elf_core.total_loc.toLocaleString("en-US")} | Verus + 100% Zero-Z3 Vermilion \`#![no_std]\` ELF/interval/extent core (0 external deps) |`,
+    `| \`noble-pcc-elf-core\` | \`${rc.noble_pcc_elf_core.path}\` | ${rc.noble_pcc_elf_core.file_count} | ${rc.noble_pcc_elf_core.prod_loc.toLocaleString("en-US")} | ${rc.noble_pcc_elf_core.total_loc.toLocaleString("en-US")} | ${rc.noble_pcc_elf_core.role} |`,
     `| \`noble-ssa-ast\` | \`${rc.noble_ssa_ast.path}\` | ${rc.noble_ssa_ast.file_count} | ${rc.noble_ssa_ast.prod_loc.toLocaleString("en-US")} | ${rc.noble_ssa_ast.total_loc.toLocaleString("en-US")} | LIVE \`#![no_std]\` zero-POSIX AST/parser/Merkle/roles (\`blake3\` pure; replaces \`noble-ssa\`) |`,
     `| \`noble-verify-core\` | \`${rc.noble_verify_core.path}\` | ${rc.noble_verify_core.file_count} | ${rc.noble_verify_core.prod_loc.toLocaleString("en-US")} | ${rc.noble_verify_core.total_loc.toLocaleString("en-US")} | LIVE \`#![no_std]\` zero-POSIX SP 800-208 LMS/HSS + \`.npkg\` v1/v2 binary verifier (\`x86_64/aarch64-unknown-none\`) |`,
     `| \`noble-witness-check\` | \`${rc.noble_witness_check.path}\` | ${rc.noble_witness_check.file_count} | ${rc.noble_witness_check.prod_loc.toLocaleString("en-US")} | ${rc.noble_witness_check.total_loc.toLocaleString("en-US")} | Standalone Option B / \`.npkg\` witness verifier (zero \`noble-ssa\` & zero PVH-OS dep) |`,

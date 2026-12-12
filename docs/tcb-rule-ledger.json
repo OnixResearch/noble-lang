@@ -1,7 +1,7 @@
 {
   "schema": "noble-tcb-rule-ledger/v1",
   "repo": "OnixResearch/noble-lang",
-  "description": "Machine-audited TCB Rule Ledger & Per-Component Bedrock LOC Firewalls mapping all 18 Never-Regress TCB Invariants (INV-01..INV-18), Option B / LMS / Pre-Flight / Boundary Ledger rules (OPTB-01..OPTB-06), standalone noble-witness-check rules (WITNESS-01..WITNESS-05), and Vermilion Zero-Z3 rules (VRML-01..VRML-02) to verified repository symbols, positive tests, and negative exploit tests.",
+  "description": "Machine-audited TCB Rule Ledger & Per-Component Bedrock LOC Firewalls mapping all 18 Never-Regress TCB Invariants (INV-01..INV-18), Option B / LMS / Pre-Flight / Boundary Ledger rules (OPTB-01..OPTB-06), standalone noble-witness-check rules (WITNESS-01..WITNESS-05), and verification coverage rules (VRML-01..VRML-02) to repository symbols, positive tests, and negative exploit tests.",
   "rules": [
     {
       "rule_id": "INV-01",
@@ -493,7 +493,7 @@
     },
     {
       "rule_id": "VRML-01",
-      "title": "Verus & Vermilion Zero-Z3 #![no_std] TCB Core (elf64_loader, interval_math, extent_math, pvh_pt_audit)",
+      "title": "Verus #![no_std] TCB Core (elf64_loader, interval_math, extent_math, pvh_pt_audit)",
       "severity": "P0_SOUNDNESS",
       "enforced_in": [
         { "path": "crates/noble-pcc-elf-core/src/elf64_loader.rs", "symbol": "parse_elf64_header" },
@@ -512,7 +512,7 @@
     },
     {
       "rule_id": "VRML-02",
-      "title": "Honest Vermilion Zero-Z3 Probe Ingestion & Contradiction Fail-Closed Guard in BoundaryAuditLedger",
+      "title": "Vermilion module coverage, solver provenance and contradiction checks in BoundaryAuditLedger",
       "severity": "P2_HYGIENE",
       "enforced_in": [
         { "path": "crates/noble-pcc/src/release/boundary_ledger.rs", "symbol": "VermilionCoreBoundarySummary" },
