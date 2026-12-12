@@ -13,18 +13,18 @@
   },
   "note": "Diagnostic coverage of the zero-bespoke-Lean regalloc proof routes; not a release-custody replay.",
   "summary": {
-    "kernels": 74,
+    "kernels": 76,
     "proven_by_some_route": 45,
     "routes": {
       "regalloc_leaf": {
         "verified": 0,
-        "rejected": 60,
+        "rejected": 62,
         "skipped": 0,
         "not_compiled": 14
       },
       "regalloc_linked": {
         "verified": 45,
-        "rejected": 18,
+        "rejected": 20,
         "skipped": 4,
         "not_compiled": 7
       }
@@ -1068,6 +1068,38 @@
         "text_len": 1255,
         "baseline_text_len": 2619,
         "verify": "verified"
+      }
+    },
+    "kernels/search/levenshtein.nssa": {
+      "regalloc_leaf": {
+        "compile": "ok",
+        "text_len": 2195,
+        "baseline_text_len": 7154,
+        "verify": "rejected",
+        "error_code": "E_PCC_REGALLOC_ALLOC_MAP_INVALID"
+      },
+      "regalloc_linked": {
+        "compile": "ok",
+        "text_len": 4838,
+        "baseline_text_len": 7154,
+        "verify": "rejected",
+        "error_code": "E_PCC_REGALLOC_UNSUPPORTED_OP"
+      }
+    },
+    "kernels/search/levenshtein_scalar.nssa": {
+      "regalloc_leaf": {
+        "compile": "ok",
+        "text_len": 427,
+        "baseline_text_len": 1351,
+        "verify": "rejected",
+        "error_code": "E_PCC_REGALLOC_UNSUPPORTED_OP"
+      },
+      "regalloc_linked": {
+        "compile": "ok",
+        "text_len": 688,
+        "baseline_text_len": 1351,
+        "verify": "rejected",
+        "error_code": "E_PCC_STORE_WORLD_SAFETY_FAILED"
       }
     },
     "kernels/search/literal_find.nssa": {

@@ -1,0 +1,331 @@
+// Exact unit-cost byte Levenshtein distance, byte-levenshtein/v1.
+// Myers, JACM 1999: update 64 pattern positions per word of scalar x86-64.
+// See levenshtein.h for the caller ABI. After the length guard, %ctx[0..16)
+// supplies two u64 byte offsets into immutable %io (shorter word first).
+// In addition to this fixed @pre the caller guarantees valid input spans
+// and 2048 + 40*m exclusive scratch bytes at %ctx+16. No initial contents.
+//
+// For 2..64 bytes, align the final position to bit 63 for constant shifts.
+// Otherwise W = ceil(m/64): position p lives in bit p%64 of word p/64.
+// The byte-major equality table occupies 2048*W bytes. For W >= 2,
+// 16*W more bytes hold interleaved (Pv,Mv) pairs. 2064*W <= 2048 + 40*m
+// since m >= 64*(W-1)+1. Empty and one-byte patterns need no table.
+//
+// For each text byte carry (Eq & Pv) + Pv from low to high words, detecting
+// unsigned overflow of either addition. Shift Ph and Mh with separate carries,
+// injecting 1 and 0 at the first position. Only the last pattern bit counts
+// toward the score (+1 for Ph, -1 for Mh); higher bits cannot feed back.
+@pre readable_const 0 16
+fn noble_levenshtein(buf.u8 %ctx, buf.u8 %io, %m: i64, %n: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c3 = const 3
+  %c4 = const 4
+  %c6 = const 6
+  %c8 = const 8
+  %c11 = const 11
+  %c16 = const 16
+  %c24 = const 24
+  %c63 = const 63
+  %c48 = const 48
+  %c64 = const 64
+  %climit = const 1073741823
+  %ones = const -1
+
+  // Unsigned admission: n <= 1073741823 and m <= n imply 0 <= m <= n.
+  %n_ok = i64.ule %n, %climit
+  %m_ok = i64.ule %m, %n
+  %ok = i64.and %n_ok, %m_ok
+
+  let mut %rc = copy %ones
+  if %ok {
+    %mz = i64.eq %m, %c0
+    if %mz {
+      // Empty shorter word: distance is the longer length, with no memory access at all.
+      %rc = copy %n
+    } else {
+      %x_off = buf.load.u64 %ctx, %c0
+      %y_off = buf.load.u64 %ctx, %c8
+      %x_base = i64.add %io, %x_off
+      %y_base = i64.add %io, %y_off
+      %scr = i64.add %ctx, %c16
+
+      // m == 1: distance is n if x[0] never occurs in y, else n-1. Stop at the first hit.
+      %m_is1 = i64.eq %m, %c1
+      if %m_is1 {
+        %x0 = buf.load.u8 %x_base, %c0
+        let mut %hit0 = copy %c0
+        for %i0 in 0..%n {
+          %y0 = buf.load.u8 %y_base, %i0
+          %eq0 = i64.eq %y0, %x0
+          %hit0 = copy %eq0
+          break_if %eq0
+        }
+        %rc = i64.sub %n, %hit0
+      } else {
+        // W = ceil(m/64); tpos = (m-1) & 63 is the top pattern bit in the top block.
+        %m63 = i64.add %m, %c63
+        %w = i64.shr %m63, %c6
+        %m1 = i64.sub %m, %c1
+        %tpos = i64.and %m1, %c63
+
+        // Avoid a full table sweep for short pairs. Initialize the slots read by
+        // both mask construction and probing before using any dirty scratch.
+        %few = i64.ult %n, %c48
+        if %few {
+          for %qx in 0..%m {
+            %chx = buf.load.u8 %x_base, %qx
+            %slotx = i64.shl %chx, %c3
+            buf.store.u64 %scr, %slotx, %c0
+          }
+          for %p in 0..%n {
+            %ch = buf.load.u8 %y_base, %p
+            %slot = i64.shl %ch, %c3
+            buf.store.u64 %scr, %slot, %c0
+          }
+        } else {
+          // Zero eight u64 slots per iteration (one cache line of data).
+          %c32 = const 32
+          %c40 = const 40
+          %c56 = const 56
+          %lines_w = i64.mul %w, %c32
+          for %line in 0..%lines_w {
+            %skip = i64.shl %line, %c6
+            %ptr = i64.add %scr, %skip
+            buf.store.u64 %ptr, %c0, %c0
+            buf.store.u64 %ptr, %c8, %c0
+            buf.store.u64 %ptr, %c16, %c0
+            buf.store.u64 %ptr, %c24, %c0
+            buf.store.u64 %ptr, %c32, %c0
+            buf.store.u64 %ptr, %c40, %c0
+            buf.store.u64 %ptr, %c48, %c0
+            buf.store.u64 %ptr, %c56, %c0
+          }
+        }
+
+        let mut %score = copy %m
+        %w_is1 = i64.eq %w, %c1
+        if %w_is1 {
+          // Single-word path: 2 <= m <= 64
+          // Align x's last letter to bit 63, so the score deltas use constant shifts.
+          %pad = i64.sub %c64, %m
+          %start = i64.shl %c1, %pad
+          for %j in 0..%m {
+            %letter = buf.load.u8 %x_base, %j
+            %dst = i64.shl %letter, %c3
+            %orig = buf.load.u64 %scr, %dst
+            %bit = i64.shl %start, %j
+            %mask = i64.or %orig, %bit
+            buf.store.u64 %scr, %dst, %mask
+          }
+          let mut %vp = -1
+          let mut %vn = 0
+          for %i in 0..%n {
+            %letter_y = buf.load.u8 %y_base, %i
+            %idx = i64.shl %letter_y, %c3
+            %eq = buf.load.u64 %scr, %idx
+            %xv = i64.or %eq, %vn
+            %t = i64.and %eq, %vp
+            %u = i64.add %vp, %t
+            %v = i64.xor %u, %vp
+            %d0 = i64.or %v, %eq
+            %hneg = i64.and %vp, %d0
+            %other = i64.or %vp, %d0
+            %rev = i64.xor %other, %ones
+            %hpos = i64.or %vn, %rev
+            %inc = i64.shr %hpos, %c63
+            %dec = i64.shr %hneg, %c63
+            %up = i64.add %score, %inc
+            %score = i64.sub %up, %dec
+            %shift = i64.shl %hpos, %c1
+            %ph = i64.or %shift, %start
+            %mh = i64.shl %hneg, %c1
+            %vn = i64.and %ph, %xv
+            %combine = i64.or %ph, %xv
+            %flip = i64.xor %combine, %ones
+            %vp = i64.or %mh, %flip
+          }
+        } else {
+          // Multiword path: m > 64, W >= 2
+          for %p2 in 0..%m {
+            %b2 = buf.load.u8 %x_base, %p2
+            %blk2 = i64.shr %p2, %c6
+            %pm2 = i64.and %p2, %c63
+            %bt2 = i64.shl %c1, %pm2
+            %bw2 = i64.mul %b2, %w
+            %iw2 = i64.add %bw2, %blk2
+            %io2 = i64.shl %iw2, %c3
+            %old2 = buf.load.u64 %scr, %io2
+            %new2 = i64.or %old2, %bt2
+            buf.store.u64 %scr, %io2, %new2
+          }
+
+          // State pairs live immediately after the table: (Pv[0], Mv[0], Pv[1], Mv[1], ...).
+          %tbytes = i64.shl %w, %c11
+          %stbase = i64.add %scr, %tbytes
+          let mut %so2 = copy %c0
+          for %b2i in 0..%w {
+            buf.store.u64 %stbase, %so2, %ones
+            %so2b = i64.add %so2, %c8
+            buf.store.u64 %stbase, %so2b, %c0
+            %so2 = i64.add %so2, %c16
+          }
+
+          %w_is2 = i64.eq %w, %c2
+          if %w_is2 {
+            // W == 2: 65 <= m <= 128, fully peeled
+            for %i3 in 0..%n {
+              %y3 = buf.load.u8 %y_base, %i3
+              %ro3 = i64.shl %y3, %c4
+              %ro3b = i64.add %ro3, %c8
+              %eq3a = buf.load.u64 %scr, %ro3
+              %eq3b = buf.load.u64 %scr, %ro3b
+              %pv3a = buf.load.u64 %stbase, %c0
+              %mv3a = buf.load.u64 %stbase, %c8
+              %pv3b = buf.load.u64 %stbase, %c16
+              %mv3b = buf.load.u64 %stbase, %c24
+
+              // Low block: carry_in = 0, Ph shift injects 1, Mh shift injects 0.
+              %xv3a = i64.or %eq3a, %mv3a
+              %a3a = i64.and %eq3a, %pv3a
+              %u3a = i64.add %a3a, %pv3a
+              %ac3 = i64.ult %u3a, %a3a
+              %xh3a0 = i64.xor %u3a, %pv3a
+              %xh3a = i64.or %xh3a0, %eq3a
+              %t3a = i64.or %xh3a, %pv3a
+              %nt3a = i64.xor %t3a, %ones
+              %ph3a = i64.or %mv3a, %nt3a
+              %mh3a = i64.and %pv3a, %xh3a
+              %sp3a0 = i64.shl %ph3a, %c1
+              %sp3a = i64.or %sp3a0, %c1
+              %sm3a = i64.shl %mh3a, %c1
+              %pc3 = i64.shr %ph3a, %c63
+              %mc3 = i64.shr %mh3a, %c63
+              %ts3a = i64.or %xv3a, %sp3a
+              %nts3a = i64.xor %ts3a, %ones
+              %pn3a = i64.or %sm3a, %nts3a
+              %mn3a = i64.and %sp3a, %xv3a
+              buf.store.u64 %stbase, %c0, %pn3a
+              buf.store.u64 %stbase, %c8, %mn3a
+
+              // Top block: carry_in = ac3; score probes tpos; carry_out is discarded.
+              %xv3b = i64.or %eq3b, %mv3b
+              %a3b = i64.and %eq3b, %pv3b
+              %u3b = i64.add %a3b, %pv3b
+              %v3b = i64.add %u3b, %ac3
+              %xh3b0 = i64.xor %v3b, %pv3b
+              %xh3b = i64.or %xh3b0, %eq3b
+              %t3b = i64.or %xh3b, %pv3b
+              %nt3b = i64.xor %t3b, %ones
+              %ph3b = i64.or %mv3b, %nt3b
+              %mh3b = i64.and %pv3b, %xh3b
+              %pb3b = i64.shr %ph3b, %tpos
+              %pb3b1 = i64.and %pb3b, %c1
+              %mb3b = i64.shr %mh3b, %tpos
+              %mb3b1 = i64.and %mb3b, %c1
+              %score = i64.add %score, %pb3b1
+              %score = i64.sub %score, %mb3b1
+              %sp3b0 = i64.shl %ph3b, %c1
+              %sp3b = i64.or %sp3b0, %pc3
+              %sm3b0 = i64.shl %mh3b, %c1
+              %sm3b = i64.or %sm3b0, %mc3
+              %ts3b = i64.or %xv3b, %sp3b
+              %nts3b = i64.xor %ts3b, %ones
+              %pn3b = i64.or %sm3b, %nts3b
+              %mn3b = i64.and %sp3b, %xv3b
+              buf.store.u64 %stbase, %c16, %pn3b
+              buf.store.u64 %stbase, %c24, %mn3b
+            }
+          } else {
+            // W >= 3: generic block sweep, top block peeled
+            %wm1 = i64.sub %w, %c1
+            %rstride = i64.shl %w, %c3
+            let mut %carry = copy %c0
+            let mut %phc = copy %c0
+            let mut %mhc = copy %c0
+            for %i4 in 0..%n {
+              %y4 = buf.load.u8 %y_base, %i4
+              %ro4 = i64.mul %y4, %rstride
+              let mut %eo4 = copy %ro4
+              let mut %so4 = copy %c0
+              %carry = copy %c0
+              %phc = copy %c1
+              %mhc = copy %c0
+
+              // Blocks 0 .. W-2: carry and both horizontal shift carries propagate forward.
+              for %b4 in 0..%wm1 {
+                %eq4 = buf.load.u64 %scr, %eo4
+                %pv4 = buf.load.u64 %stbase, %so4
+                %so4b = i64.add %so4, %c8
+                %mv4 = buf.load.u64 %stbase, %so4b
+                %xv4 = i64.or %eq4, %mv4
+                %a4 = i64.and %eq4, %pv4
+                %u4 = i64.add %a4, %pv4
+                %cy4a = i64.ult %u4, %a4
+                %v4 = i64.add %u4, %carry
+                %cy4b = i64.ult %v4, %u4
+                %carry = i64.or %cy4a, %cy4b
+                %xh4a = i64.xor %v4, %pv4
+                %xh4 = i64.or %xh4a, %eq4
+                %t4 = i64.or %xh4, %pv4
+                %nt4 = i64.xor %t4, %ones
+                %ph4 = i64.or %mv4, %nt4
+                %mh4 = i64.and %pv4, %xh4
+                %sp4a = i64.shl %ph4, %c1
+                %sp4 = i64.or %sp4a, %phc
+                %sm4a = i64.shl %mh4, %c1
+                %sm4 = i64.or %sm4a, %mhc
+                %phc = i64.shr %ph4, %c63
+                %mhc = i64.shr %mh4, %c63
+                %ts4 = i64.or %xv4, %sp4
+                %nts4 = i64.xor %ts4, %ones
+                %pn4 = i64.or %sm4, %nts4
+                %mn4 = i64.and %sp4, %xv4
+                buf.store.u64 %stbase, %so4, %pn4
+                buf.store.u64 %stbase, %so4b, %mn4
+                %eo4 = i64.add %eo4, %c8
+                %so4 = i64.add %so4, %c16
+              }
+
+              // Top block: consumes the propagated carries, probes the score, stores final state.
+              %eq5 = buf.load.u64 %scr, %eo4
+              %pv5 = buf.load.u64 %stbase, %so4
+              %so5 = i64.add %so4, %c8
+              %mv5 = buf.load.u64 %stbase, %so5
+              %xv5 = i64.or %eq5, %mv5
+              %a5 = i64.and %eq5, %pv5
+              %u5 = i64.add %a5, %pv5
+              %v5 = i64.add %u5, %carry
+              %xh5a = i64.xor %v5, %pv5
+              %xh5 = i64.or %xh5a, %eq5
+              %t5 = i64.or %xh5, %pv5
+              %nt5 = i64.xor %t5, %ones
+              %ph5 = i64.or %mv5, %nt5
+              %mh5 = i64.and %pv5, %xh5
+              %pb5 = i64.shr %ph5, %tpos
+              %pb5b = i64.and %pb5, %c1
+              %mb5 = i64.shr %mh5, %tpos
+              %mb5b = i64.and %mb5, %c1
+              %score = i64.add %score, %pb5b
+              %score = i64.sub %score, %mb5b
+              %sp5a = i64.shl %ph5, %c1
+              %sp5 = i64.or %sp5a, %phc
+              %sm5a = i64.shl %mh5, %c1
+              %sm5 = i64.or %sm5a, %mhc
+              %ts5 = i64.or %xv5, %sp5
+              %nts5 = i64.xor %ts5, %ones
+              %pn5 = i64.or %sm5, %nts5
+              %mn5 = i64.and %sp5, %xv5
+              buf.store.u64 %stbase, %so4, %pn5
+              buf.store.u64 %stbase, %so5, %mn5
+            }
+          }
+        }
+        %rc = copy %score
+      }
+    }
+  } else {
+  }
+  ret %rc
+}

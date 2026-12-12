@@ -1,0 +1,80 @@
+// One-row Wagner–Fischer; see levenshtein.h for the byte ABI and scratch contract.
+// Each cell D(x[:j], y[:i]) <= n < 2^30 fits u32. The live diagonal and left
+// neighbor cross the inner-loop back edge. Seeding the row makes the initial
+// contents irrelevant. Only the fixed offset header is expressible by @pre;
+// the caller must also supply valid input spans and disjoint writable scratch.
+@pre readable_const 0 16
+fn noble_levenshtein_scalar(buf.u8 %ctx, buf.u8 %io, %m: i64, %n: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c8 = const 8
+  %c16 = const 16
+  %c_max = const 1073741823
+
+  // Unsigned admission: n <= 1073741823 and m <= n imply 0 <= m <= n in one pair of compares.
+  %n_ok = i64.ule %n, %c_max
+  %m_ok = i64.ule %m, %n
+  %ok = i64.and %n_ok, %m_ok
+
+  let mut %rc = -1
+  if %ok {
+    %m_zero = i64.eq %m, %c0
+    if %m_zero {
+      // Empty shorter word: distance is the longer length, with no memory access at all.
+      %rc = copy %n
+    } else {
+      %x_off = buf.load.u64 %ctx, %c0
+      %y_off = buf.load.u64 %ctx, %c8
+      %x_base = i64.add %io, %x_off
+      %y_base = i64.add %io, %y_off
+      %dp = i64.add %ctx, %c16
+
+      // Store columns 1..m. The first column is implicit (i).
+      for %seed in 0..%m {
+        %seed_off = i64.shl %seed, %c2
+        %init = i64.add %seed, %c1
+        buf.store.u32 %dp, %seed_off, %init
+      }
+
+      let mut %diag = 0
+      let mut %left = 0
+
+      // Row i: extend the longer prefix by one byte, then sweep the shorter word left to right.
+      for %i0 in 0..%n {
+        %i = i64.add %i0, %c1
+        %yb = buf.load.u8 %y_base, %i0
+        %diag = copy %i0
+        %left = copy %i
+        for %j0 in 0..%m {
+          %j_off = i64.shl %j0, %c2
+          %old = buf.load.u32 %dp, %j_off
+          %xb = buf.load.u8 %x_base, %j0
+          %eq = i64.eq %xb, %yb
+          %cost = i64.xor %eq, %c1
+          %del = i64.add %old, %c1
+          %ins = i64.add %left, %c1
+          %rep = i64.add %diag, %cost
+          let mut %best = copy %del
+          %ins_lt = i64.ult %ins, %best
+          if %ins_lt {
+            %best = copy %ins
+          } else {
+          }
+          %rep_lt = i64.ult %rep, %best
+          if %rep_lt {
+            %best = copy %rep
+          } else {
+          }
+          %diag = copy %old
+          %left = copy %best
+          buf.store.u32 %dp, %j_off, %best
+        }
+      }
+      %rc = copy %left
+    }
+  } else {
+  }
+
+  ret %rc
+}
