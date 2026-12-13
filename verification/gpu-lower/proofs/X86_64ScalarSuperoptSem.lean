@@ -4,8 +4,10 @@ import X86_64RegAllocSem
 Scalar superopt fragments. Use the regalloc register, ALU, condition-code and
 immediate decoders. Decode memory operands here: the index must be unscaled,
 mod=00 base=5 is not a GPR, and a disp8 is signed (including -128). No RIP
-addressing, calls, SIMD or implicit instruction padding. A fragment may end
-at any instruction boundary but control transfer must be its last instruction.
+addressing, calls, SIMD or implicit instruction padding. The three-operand
+`imul r64, r64, imm8` is decoded here only in its register form with REX.W.
+A fragment may end at any instruction boundary but control transfer must be
+its last instruction.
 -/
 set_option autoImplicit false
 namespace X86_64ScalarSuperoptSem
@@ -25,6 +27,7 @@ inductive Inst where
   | store (byteOp : Bool) (a : Address) (src : Gpr)
   | lea (dst : Gpr) (a : Address)
   | cmpSlot (offset : Nat) (imm : W)
+  | imul (dst src : Gpr) (imm : W)
   deriving Repr
 
 private def addr (rex m : UInt8) (tail : List UInt8) : Option (Address × Nat) := do
@@ -56,12 +59,25 @@ private def extended (rex : UInt8) (n : Nat) (bs : List UInt8) : Option (Inst ×
     | 0xe0 => some (.reg (.shiftImm8 .shl dst 1), n+2)
     | 0xe8 => some (.reg (.shiftImm8 .shr dst 1), n+2)
     | _ => none
+  | 0x6b :: m :: k :: _ =>
+    guard (wide && rex &&& 2 == 0 && m >>> 6 == 3)
+    let dst ← Gpr.ofExtLow3 (rex &&& 4 != 0) (m >>> 3)
+    let src ← Gpr.ofExtLow3 (rex &&& 1 != 0) m
+    some (.imul dst src (k.toBitVec.signExtend 64), n+3)
   | op :: 0xbd :: a :: b :: c :: d :: rest =>
     if rex == 0x48 && (op == 0x81 || op == 0x83) then
       let offset := (-((leBytesToU32 a b c d).signExtend 64)).toNat
       match op, rest with
       | 0x83, k :: _ => some (.cmpSlot offset (k.toBitVec.signExtend 64), n+7)
       | 0x81, e :: f :: g :: h :: _ => some (.cmpSlot offset ((leBytesToU32 e f g h).signExtend 64), n+10)
+      | _, _ => none
+    else none
+  | op :: 0x7d :: e :: rest =>
+    if rex == 0x48 && (op == 0x81 || op == 0x83) then
+      let offset := (-(e.toBitVec.signExtend 64)).toNat
+      match op, rest with
+      | 0x83, k :: _ => some (.cmpSlot offset (k.toBitVec.signExtend 64), n+4)
+      | 0x81, a :: b :: c :: d :: _ => some (.cmpSlot offset ((leBytesToU32 a b c d).signExtend 64), n+7)
       | _, _ => none
     else none
   | _ => none
@@ -158,5 +174,21 @@ theorem scaled_sib_rejected : decode [0x4e, 0x8b, 0x0c, 0x5a] = none := by rfl
 theorem negative_rel8 : (do
     let (.reg (.jmpRel32 d), len) ← decode [0xeb, 0xe5] | none
     applyRel32 (0x286 + len) d) = some 0x26d := by rfl
+
+-- The immediate is sign-extended; the memory and 32-bit forms stay unsupported.
+theorem imul_imm8 : (do
+    let (.imul dst src k, len) ← decode [0x48, 0x6b, 0xf8, 0xe0] | none
+    pure (dst, src, k, len)) = some (.rdi, .rax, 0xffffffffffffffe0#64, 4) := by rfl
+
+theorem imul_memory_rejected : (decode [0x48, 0x6b, 0x38, 0x20]).isNone = true := by rfl
+
+theorem imul_narrow_rejected : (decode [0x6b, 0xf8, 0x20]).isNone = true := by rfl
+
+-- Small frames compare stack slots through a signed 8-bit displacement.
+theorem cmp_slot_disp8 : (do
+    let (.cmpSlot d k, len) ← decode [0x48, 0x81, 0x7d, 0xa0, 0xff, 0xff, 0xff, 0x3f] | none
+    let (.cmpSlot d' k', len') ← decode [0x48, 0x83, 0x7d, 0xf0, 0xff] | none
+    pure (d, k, len, d', k', len')) =
+      some (0x60, 0x3fffffff#64, 8, 0x10, 0xffffffffffffffff#64, 5) := by rfl
 
 end X86_64ScalarSuperoptSem

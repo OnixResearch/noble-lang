@@ -148,6 +148,7 @@ private def regOp (a : Call) (s : Cpu) : X86Inst → Cpu
 def step (a : Call) (s : Cpu) : Inst → Cpu
   | .reg i => regOp a s i
   | .lea r p => put s r (effective s p)
+  | .imul r q k => arith s r (s.r q * k)
   | .cmpSlot d imm => {readSlot a s d with flags := some (flagsOfSub (s.slot d) imm)}
   | .load byteOp r p =>
     if p.base == .rbp && p.index.isNone && !byteOp then

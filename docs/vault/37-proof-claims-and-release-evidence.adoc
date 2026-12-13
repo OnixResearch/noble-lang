@@ -2,7 +2,7 @@
 :scope: noble
 :repo: OnixResearch/noble-lang
 :tags: noble, audit, pcc, Option B, release, StoreWorld, Vermilion
-:updated: 2026-12-12
+:updated: 2026-12-13
 
 == Current decision (through `79e75604`)
 
@@ -33,7 +33,7 @@ The live `live_certified_symbol_round_trip_requires_receipt_export_and_entry_wit
 
 === Byte Levenshtein
 
-`NobleByteEdit`, `NobleMyersWord`, `NobleByteLevenshtein`, `NoblePackedLevenshtein` and `NobleBlocksLevenshtein` passed Lean 4.35, the axiom audit, `nanoda_bin` at 8 MiB, `con-ron --verified` and `leanchecker-paranoid --fresh` (29, 3, 9, 6 and 5 exported theorems respectively). The scalar, Myers, Pipeline and Blocks models attain the minimum unit-cost alignment for arbitrary finite byte lists. Shorter-first evaluation preserves index order and multiplicity for all pairs. All four models agreed on the 190 pairs of the 20-input native fixture.
+`NobleByteEdit`, `NobleMyersWord`, `NobleByteLevenshtein`, `NoblePackedLevenshtein` and `NobleBlocksLevenshtein` passed Lean 4.35, the axiom audit, `nanoda_bin` at 8 MiB, `con-ron --verified` and `leanchecker-paranoid --fresh` (29, 3, 13, 6 and 5 exported theorems respectively; the native Myers proof uses four row lemmas that were previously private). The scalar, Myers, Pipeline and Blocks models attain the minimum unit-cost alignment for arbitrary finite byte lists. Shorter-first evaluation preserves index order and multiplicity for all pairs. All four models agreed on the 190 pairs of the 20-input native fixture.
 
 `NobleByteLev.Packed.distance_eq` proves the corrected Pipeline recurrence equal to Wagner–Fischer. Each column stores the distance minus the row index modulo four. Adjacent distances differ by at most one, so their residues determine the signed step exactly. `word_cell` proves a lane of the 64-bit operations, and `carry_bit` connects consecutive words. Bit zero represents column one: reinstating the original column-zero constants failed `seed_lanes`. Dropping the cross-word carry broke the row induction. The packed module passed nanoda (2,933 declarations) and con-ron (2,638 declarations). This proof models byte equality and exact final summation, not the native profile tables or reduction schedule.
 
@@ -59,9 +59,27 @@ The compiler-bound replay passed all 20 modules (93 exported theorems) with Lean
 
 Separate interpreter run during proof development: the checker accepted all 2,556 shorter-first pairs of the 72 upstream words (fuel 16,384 per gap). All distances matched the frozen native output in index order, checksum 554324, ordered file SHA-256 `285411eee0ae08eacf7dc39b09022ae685f28d09089b2c2b2df953b18efd61d7`. These are observations, not 2,556 Lean proof terms or another timing sample.
 
+=== Superoptimized Myers chart kernel
+
+`NobleByteLev.Myers.Native.valid_run` in `NobleMyersComplete.lean` proves the same kind of statement for the superoptimized build of `kernels/search/levenshtein.nssa`: 1,917 bytes, 561 instructions, 87 fragments. Its only hypothesis is `valid layout a = true`. For every fuel at or above `fragmentBound a`, the plain machine returns the same state, `restored` holds (return address, `RSP + 8` and the six callee-saved registers) and `RAX` is the edit distance, which is optimal. No checker is involved.
+
+The machine is `NobleNativeMachine`: the `NobleBlocksMachine` rules with the image, the locals below `rbp` and the scratch size taken from a layout. `NobleNativeBlocksBridge` proves that the Blocks layout reproduces `NobleBlocksMachine` (`valid_eq`, `step_eq`, `runMachine_eq`), so both proofs use one set of rules. The Myers layout reserves 112 bytes of locals (a 160-byte frame) and `2048 + 40 * m` scratch bytes, the size `levenshtein.h` allocates. The decoder gained `imul` with an 8-bit immediate and 8-bit `cmpSlot` displacements. After that change the Blocks binding workflow passed again: 20 modules, 97 exported theorems (four new decoder theorems), 48 interpreter runs, 7 refusals and the exact executable segment.
+
+`verification/superopt/Generate.lean` is untrusted. From the image it writes `NobleMyersBytes.lean` (357 lines) and `NobleMyersSteps.lean` (3,318 lines, 1,171 theorems): each fragment's instructions, its step equation as a fold over the semantics, and projections of the result's registers, stack slots, scratch and `ok` flag. `--mode myers-native` regenerates both files from the decoded image and compares bytes. Lean checks every generated equation, so a generator bug can stop the build but cannot change the theorem.
+
+The hand-written proof has 4,911 lines in eight modules: cut-point contracts (`NobleMyersFrame`, 431), entry and exit paths for empty, one-byte and longer patterns (`NobleMyersEdges`, 581), the sparse table clear (`NobleMyersClear`, 650), one pattern word (`NobleMyersSingle`, 629), table and plane setup for two or more words (`NobleMyersTable`, 639), two words (`NobleMyersDouble`, 773), three or more words (`NobleMyersLong`, 1,124) and the composition (`NobleMyersComplete`, 84). The machine and memory laws add 638 reusable lines. For comparison, the Blocks proof used 13,238 hand-written lines for 3,660 bytes, excluding its 435-line image module: 3.6 lines per image byte against 2.6 for Myers (2.9 with the shared laws). The kernels differ and Blocks also proves a checker, so this is one data point, not a controlled measurement.
+
+Each text byte costs five fragments with one word, twelve with two and `8W + 1` with `W ≥ 3` words; the carries between words travel through stack slots. `fragmentBound` sums closed-form region bounds: terms linear in `m`, `n` and `W`, plus `(10W + 10) * n`. It is not an instruction count or a timing guarantee.
+
+`workflows/noble-myers-native.ncl` rebuilds the kernel and requires its only executable `PT_LOAD` to equal the 1,917-byte Lean image (SHA-256 `66eadb6fad09ae4a37014955e360bd6bc0fa0aab03405ba1d02c84dfb3304010`). It also pins the source (`10673dc33274998aae22de591b41a198353bd71b378d480bee8f2de23e19e321`) and the whole ELF (`adb321738040820f39c5c9b7893dac5fabe9f981bc17eba1477fb63a05e86b40`), and refuses a one-bit change to each of the four inputs. The interpreter compares 52 plain runs at exactly `fragmentBound` with the scalar model, for patterns of 0 to 257 bytes, and checks eight refusals. One is a mutant that reads the shift bit instead of the add carry at 0x5bc. It still decodes and reads an initialized slot, but returns a wrong distance for at least one of five calls with 129 to 257 pattern bytes.
+
+The compiler-bound replay passed all 14 modules (1,285 exported theorems, 1,171 of them generated) with Lean 4.35, the axiom allowlist, nanoda at 8 MiB, con-ron verified and fresh paranoid replay, followed by the interpreter controls, the regeneration check and the binding. The build emitted no warnings. `NobleMyersComplete` passed nanoda with 6,058 declarations and con-ron with 5,604; `NobleMyersSteps` passed with 3,691 and 3,321.
+
+The result covers this image in the scalar x86-64 model. It does not cover the compiler, the regalloc Myers build, the host allocator or the CPU, and is not a `noble-pcc` admission receipt.
+
 `workflows/noble-levenshtein.ncl` compared four Noble binaries and two C translations of the paste on a Ryzen AI Max+ 395. Each arm passed 6,000 guarded cases. For the 64-word batch including allocation, the median of 31 warm samples was 54.711 ns/pair for superoptimized Myers versus 60.063 for regalloc Myers, 81.412 for C scalar and 114.351 for C AVX-512. Regalloc Myers was faster at 128 by 128. The chart keeps these measurements separate from the transcribed reference timings. Raw samples BLAKE3: `fab26dd1539a8e695b4716e7b1f520068839947e2a5b3e2be21bdc7b4da1c34e`.
 
-Neither native Levenshtein kernel in the chart has a successful automatic route. The Blocks result does not transfer to either chart kernel. Replay the models and fixture with `scripts/verify-pqc-ci.sh --mode byte-levenshtein`.
+Neither native Levenshtein kernel in the chart has a successful automatic route. Only the superoptimized Myers build has a native proof (above); neither proof transfers to the regalloc build or the scalar kernel. Replay the models and fixture with `scripts/verify-pqc-ci.sh --mode byte-levenshtein`.
 
 == Historical audit baseline (before the fixes)
 

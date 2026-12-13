@@ -2,13 +2,15 @@
 :scope: noble
 :repo: OnixResearch/noble-lang
 :tags: noble, nssa-2b, open-boundaries, roadmap, tcb, store-world, virtio, kill-criteria
-:updated: 2026-12-12
+:updated: 2026-12-13
 
-== Current release boundary (2026-12-12)
+== Current release boundary (2026-12-13)
 
 Use `37-proof-claims-and-release-evidence.adoc` for the post-audit verdicts. A signature authenticates bytes. Replaying a supplied proposition checks that proposition. Neither grants StoreWorld certification. The consumer must reconstruct the translation obligation, verify an entry witness at the signed stack bound and, for behavioral credit, check result and memory equality with its pinned specification.
 
-The next proof obligations are universal refinement of the two complete parsers, generalization of the four linked crypto examples, and discharge of the child and private-stack contracts for the trace theorem. For byte Levenshtein, the algorithms have minimum-cost proofs. `valid_run` proves bounded execution and the minimum edit cost for every call to the exact Blocks benchmark image that meets its ABI preconditions, without assuming checker acceptance. It covers that one image; other compiler outputs need their own proofs. The chart kernels still need native refinement. The legacy leaf regalloc route cannot fill these gaps.
+The next proof obligations are universal refinement of the two complete parsers, generalization of the four linked crypto examples, and discharge of the child and private-stack contracts for the trace theorem. For byte Levenshtein, the algorithms have minimum-cost proofs. `valid_run` proves bounded execution and the minimum edit cost for every call meeting the ABI preconditions to two exact images: the Blocks benchmark and the superoptimized build of the chart Myers kernel. Each covers its one image; other compiler outputs need their own proofs. The regalloc Myers build and the scalar chart kernel still need native refinement. The legacy leaf regalloc route cannot fill these gaps.
+
+The Myers proof tests whether generated code can carry the mechanical layer. An untrusted generator emits the decoded fragments, per-fragment step equations and register and slot projections from the image; the replay regenerates them and requires identical bytes. The hand-written part is the cut-point invariants and the per-region arguments. Each fragment still needs hand-written bookkeeping: its `ok` obligation, the frame carry and the address arithmetic of its loads and stores. Generating that bookkeeping is the next step, then a second kernel without extending the generator by hand.
 
 Upstream Friction: OnixResearch/kiln: scoped fresh window queries disagreed across the catalog and proxy -> `fa73e8f5` (tested locally, not deployed).
 

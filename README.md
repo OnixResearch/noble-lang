@@ -230,6 +230,20 @@ lattice run noble-blocks-native --allow-local-effects --env PATH="$PATH" \
   --env NOBLE_BLOCKS_OUT="$(mktemp -d)/blocks"
 ```
 
+The superoptimized build of the [chart Myers kernel](kernels/search/levenshtein.nssa) has the same kind of result for its exact 1,917-byte image. [`valid_run`](verification/gpu-lower/proofs/NobleMyersComplete.lean) covers every call meeting the [ABI preconditions](verification/gpu-lower/proofs/NobleNativeMachine.lean), including `2048 + 40 * m` scratch bytes after the two offsets: the plain machine returns within `fragmentBound`, restores the callee-saved registers and returns the minimum edit cost in `RAX`. The regalloc Myers build and the scalar kernel have no native proof.
+
+An untrusted [generator](verification/superopt/Generate.lean) writes the mechanical layer from the image bytes: the decoded fragments, one step equation per fragment and per-register and per-slot projections (3,675 lines). `--mode myers-native` regenerates both modules from the image and requires byte-identical output. Lean checks every generated equation, so a generator bug can stop the build but cannot weaken the theorem. The hand-written proof is 4,911 lines over 87 fragments: entry and exit paths, table setup, and one, two, and three or more pattern words. The reusable machine and memory laws add 638 lines. Excluding its image module, the Blocks proof used 13,238 hand-written lines for 3,660 bytes: 3.6 lines per image byte, against 2.6 here (2.9 with the shared laws). The kernels and proof structures differ, so this is one data point, not a controlled comparison.
+
+As for Blocks, `--mode myers-native` checks the embedded image. The [binding workflow](workflows/noble-myers-native.ncl) also rebuilds the kernel and matches all 1,917 bytes against the ELF's executable segment:
+
+```sh
+lattice import workflows/noble-myers-native.ncl
+lattice authority inspect noble-myers-native
+lattice run noble-myers-native --allow-local-effects --env PATH="$PATH" \
+  --env NOBLE_REPO_ROOT="$PWD" --env NOBLE_LOWER_BIN="$PWD/target/release/noble-lower" \
+  --env NOBLE_MYERS_OUT="$(mktemp -d)/myers"
+```
+
 ---
 
 ## 6. Documentation Map

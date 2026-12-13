@@ -157,7 +157,7 @@ def update (r : Block) (c : Edge) (b : UInt8) : Block × Edge :=
     else incoming h c r.pad r.x.length
   ({r with v := next}, out)
 
-private theorem block_step (pre y : Bytes) (b : UInt8) (r : Block) (c : Edge)
+theorem rows_block (pre y : Bytes) (b : UInt8) (r : Block) (c : Edge)
     (rep : Represents pre y r) (inD : Delta (D pre y) (D pre (y ++ [b])) c) :
     Represents pre (y ++ [b]) (update r c b).1 ∧
     Delta (D (pre ++ r.x) y) (D (pre ++ r.x) (y ++ [b])) (update r c b).2 := by
@@ -217,14 +217,14 @@ def advance (b : UInt8) : List Block → Edge → List Block × Edge
     let rest := advance b rs next.2
     (next.1 :: rest.1, rest.2)
 
-private theorem advance_ok {pre x y rs} (b : UInt8) (c : Edge) (rows : Rows y pre rs x)
+theorem rows_advance {pre x y rs} (b : UInt8) (c : Edge) (rows : Rows y pre rs x)
     (h : Delta (D pre y) (D pre (y ++ [b])) c) :
     Rows (y ++ [b]) pre (advance b rs c).1 x ∧
     Delta (D x y) (D x (y ++ [b])) (advance b rs c).2 := by
   induction rows generalizing c with
   | nil => exact ⟨.nil _, h⟩
   | cons rep _ ih =>
-    obtain ⟨rep', carry⟩ := block_step _ _ b _ c rep h
+    obtain ⟨rep', carry⟩ := rows_block _ _ b _ c rep h
     obtain ⟨rest, last⟩ := ih _ carry
     exact ⟨.cons rep' rest, last⟩
 
@@ -266,7 +266,7 @@ def start (x : Bytes) : List Block :=
   if 0 < x.length ∧ x.length ≤ 64 then [seed x (64-x.length)]
   else splitWords ((x.length+63)/64) x
 
-private theorem start_ok (x : Bytes) : Rows [] [] (start x) x := by
+theorem rows_start (x : Bytes) : Rows [] [] (start x) x := by
   unfold start
   split
   · rename_i h
@@ -285,13 +285,13 @@ private theorem score_ok {x y rs} (ys : Bytes) (rows : Rows y [] rs x) :
   induction ys generalizing y rs with
   | nil => simp [scoreRows]
   | cons b ys ih =>
-    obtain ⟨next, delta⟩ := advance_ok b first rows (by simp [nil_D, Delta, first])
+    obtain ⟨next, delta⟩ := rows_advance b first rows (by simp [nil_D, Delta, first])
     rw [scoreRows, delta.1, Nat.add_sub_cancel, ih next, List.append_assoc, List.singleton_append]
 
 -- The one-byte branch stops on the first hit rather than building a table.
 def one (a : UInt8) (ys : Bytes) : Nat := ys.length - (ys.any (· == a)).toNat
 
-private theorem one_ok (a b : UInt8) (ys : Bytes) : one a (b :: ys) = D [a] (b :: ys) := by
+theorem one_eq (a b : UInt8) (ys : Bytes) : one a (b :: ys) = D [a] (b :: ys) := by
   suffices h : ∀ zs : Bytes, one a (b :: zs.reverse) = D [a] (b :: zs.reverse) by
     simpa using h ys.reverse
   intro zs
@@ -324,11 +324,11 @@ def myers (x y : Bytes) : Nat :=
 
 theorem myers_eq (x y : Bytes) : myers x y = D x y := by
   have general : scoreRows y (start x) x.length = D x y := by
-    simpa [D_nil] using score_ok y (start_ok x)
+    simpa [D_nil] using score_ok y (rows_start x)
   unfold myers
   split
   · exact (nil_D _).symm
-  · exact one_ok _ _ _
+  · exact one_eq _ _ _
   · exact general
 
 theorem myers_optimal (x y : Bytes) : Optimal x y (myers x y) := myers_eq x y ▸ D_optimal x y
