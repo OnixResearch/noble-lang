@@ -1,11 +1,12 @@
 #![forbid(unsafe_code)]
 //! Data-only value-location reports for the leaf `StoreWorld` lowerings.
 //!
-//! A report states, for the exact text image a lowering produced, where each SSA
-//! slot is stored and which slots are live at each emitted scalar loop head. It is
-//! untrusted compiler output with ZERO Lean code and ZERO verification claims:
-//! `verification/superopt/Generate.lean` turns it into invariant skeletons, which
-//! proofs over the decoded image must still establish.
+//! A report states, for the exact text image a lowering produced, the parsed
+//! source program, where each SSA slot is stored and which slots are live at each
+//! emitted scalar loop head and exit. It is untrusted compiler output with ZERO
+//! Lean code and ZERO verification claims: `verification/superopt/Generate.lean`
+//! turns it into the Lean source term and invariant skeletons, and proofs or the
+//! native validator over the decoded image must still establish every fact.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -15,7 +16,7 @@ use noble_ssa::nssa_call_ir::CallError;
 use noble_ssa::nssa_store_world_ir::{StoreWorldSsaProgram, StoreWorldStmt};
 
 /// Data-only schema identifier for value-location reports.
-pub const LOCATIONS_SCHEMA: &str = "noble-store-world-locations/v1";
+pub const LOCATIONS_SCHEMA: &str = "noble-store-world-locations/v2";
 
 /// Where one SSA slot is stored for the whole function.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,7 +63,7 @@ pub struct LoopHeadReport {
 }
 
 /// Untrusted value-location report for one lowered leaf function.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocationReport {
     pub schema: String,
     pub trust_role: String,
@@ -78,11 +79,38 @@ pub struct LocationReport {
     pub frame_pointer: bool,
     pub frame_bytes: usize,
     pub arity: usize,
+    pub num_slots: usize,
     pub ret_slot: usize,
     /// Byte offset where the epilogue loads `ret_slot` into `rax`.
     pub epilogue_offset: usize,
     pub slots: Vec<SlotLocationEntry>,
     pub loops: Vec<LoopHeadReport>,
+    /// The parsed source body the image was lowered from.
+    pub body: StoreWorldStmt,
+}
+
+impl Default for LocationReport {
+    fn default() -> Self {
+        Self {
+            schema: String::new(),
+            trust_role: String::new(),
+            lowering: String::new(),
+            fn_name: String::new(),
+            ssa_blake3: String::new(),
+            raw_text_blake3: String::new(),
+            text_bytes: 0,
+            saved_callee_regs: Vec::new(),
+            frame_pointer: false,
+            frame_bytes: 0,
+            arity: 0,
+            num_slots: 0,
+            ret_slot: 0,
+            epilogue_offset: 0,
+            slots: Vec::new(),
+            loops: Vec::new(),
+            body: StoreWorldStmt::Nop,
+        }
+    }
 }
 
 /// A scalar loop as a lowering emitted it.
@@ -495,6 +523,7 @@ pub(crate) fn location_report(
         frame_pointer: image.frame_bytes > 0,
         frame_bytes: image.frame_bytes,
         arity: prog.arity(),
+        num_slots: prog.num_slots(),
         ret_slot: prog.ret_slot(),
         epilogue_offset: image.epilogue_offset,
         slots: slots
@@ -503,6 +532,7 @@ pub(crate) fn location_report(
             .map(|(slot, location)| SlotLocationEntry { slot, location })
             .collect(),
         loops: reported,
+        body: prog.body().clone(),
     })
 }
 

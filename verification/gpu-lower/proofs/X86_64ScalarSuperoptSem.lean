@@ -23,7 +23,7 @@ structure Address where
   base : Gpr
   index : Option Gpr
   disp : W
-  deriving Repr
+  deriving Repr, DecidableEq
 
 /-- Narrow memory widths. -/
 inductive Width where
@@ -48,7 +48,7 @@ inductive Inst where
   | storeN (w : Width) (a : Address) (src : Gpr)
   /-- `movl` between registers: zero-extended. -/
   | mov32 (dst src : Gpr)
-  deriving Repr
+  deriving Repr, DecidableEq
 
 private def addr (rex m : UInt8) (tail : List UInt8) : Option (Address × Nat) := do
   let mode := m >>> 6

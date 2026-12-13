@@ -36,10 +36,11 @@
 #       and byte-identical regeneration of the generated modules. Bind the actual
 #       binary with workflows/noble-myers-native.ncl, not this node alone.
 #   --mode regmyers-native [--lean-bin-dir <DIR>]
-#       Regalloc Myers execution proofs over generated symbolic run summaries
-#       and the lowering's location skeleton, interpreter probes, and
-#       byte-identical regeneration of the generated modules. Bind the actual
-#       binary and location report with workflows/noble-regmyers-native.ncl.
+#       Regalloc Myers execution proof by translation validation against the
+#       lowering's source program, the source program's distance proof,
+#       interpreter probes, and byte-identical regeneration of the generated
+#       modules. Bind the actual binary and location report with
+#       workflows/noble-regmyers-native.ncl.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -250,9 +251,10 @@ run_lean_triple_kernel() {
       NobleMyersComplete)
   elif [ "$MODE" = regmyers-native ]; then
     pqc_mods=(X86_64ScalarSuperoptSem NobleNativeMachine NobleNativeMemory NobleNativeSym
-      NobleMyersModel NobleRegMyersBytes NobleRegMyersSteps NobleRegMyersRuns NobleRegMyersSkeleton
-      NobleRegMyersFrame NobleRegMyersEdges NobleRegMyersClear NobleRegMyersSingle
-      NobleRegMyersTable NobleRegMyersDouble NobleRegMyersLong NobleRegMyersComplete)
+      NobleNativeRefineSound NobleNativeRefineMem NobleNativeRefinePath NobleNativeRefineWalk
+      NobleMyersModel NobleRegMyersBytes NobleRegMyersSrcBase NobleRegMyersSrcEdges NobleRegMyersSrcClear
+      NobleRegMyersSrcSingle NobleRegMyersSrcTable NobleRegMyersSrcDouble NobleRegMyersSrcLong
+      NobleRegMyersSrcComplete NobleRegMyersComplete)
   elif [ "$MODE" = proof-boundaries ]; then
     # NobleTransformInputs contains only definitions, imported by both runs.
     pqc_mods=(
@@ -413,19 +415,22 @@ required = {
     'NobleMyersLong.lean': ('NobleByteLev.Myers.Native', ('long_run',)),
     'NobleMyersComplete.lean': ('NobleByteLev.Myers.Native', ('valid_run',)),
     'NobleRegMyersBytes.lean': ('NobleByteLev.Myers.Reg', ('decoded_image',)),
-    'NobleRegMyersSteps.lean': ('NobleByteLev.Myers.Reg', ('at000', 'tick000', 'tick87d')),
-    'NobleRegMyersRuns.lean': ('NobleByteLev.Myers.Reg',
-        ('sym_dbStep', 'run_dbStep', 'sym_inner', 'run_inner', 'sym_last', 'run_last')),
-    'NobleRegMyersSkeleton.lean': ('NobleByteLev.Myers.Reg', ('Has.run', 'Saved.carry')),
-    'NobleRegMyersFrame.lean': ('NobleByteLev.Myers.Reg', ('Frame.run', 'carry_in', 'done_run')),
-    'NobleRegMyersEdges.lean': ('NobleByteLev.Myers.Reg',
-        ('entry_zero', 'entry_one', 'entry_setup', 'exit_run')),
-    'NobleRegMyersClear.lean': ('NobleByteLev.Myers.Reg', ('clear_run',)),
-    'NobleRegMyersSingle.lean': ('NobleByteLev.Myers.Reg', ('single_run',)),
-    'NobleRegMyersTable.lean': ('NobleByteLev.Myers.Reg', ('multi_setup',)),
-    'NobleRegMyersDouble.lean': ('NobleByteLev.Myers.Reg', ('double_run',)),
-    'NobleRegMyersLong.lean': ('NobleByteLev.Myers.Reg', ('long_run',)),
-    'NobleRegMyersComplete.lean': ('NobleByteLev.Myers.Reg', ('valid_run',)),
+    'NobleNativeRefineSound.lean': ('NobleByteLev.Native.Refine', ('evalG_agree',)),
+    'NobleNativeRefineMem.lean': ('NobleByteLev.Native.Refine',
+        ('CallMem.frame', 'loadAt_src', 'storeAt_src', 'MemRel.store')),
+    'NobleNativeRefinePath.lean': ('NobleByteLev.Native.Refine',
+        ('discover_spec', 'runTo_spec', 'pro_facts', 'epi_ops')),
+    'NobleNativeRefineWalk.lean': ('NobleByteLev.Native.Refine',
+        ('evalG_ok', 'walk_loop_sound', 'validate_sound', 'validate_run')),
+    'NobleRegMyersSrcBase.lean': ('NobleByteLev.Myers.Reg', ('loop_inv', 'loop_brk', 'ld_step', 'st_step')),
+    'NobleRegMyersSrcEdges.lean': ('NobleByteLev.Myers.Reg', ('branch2_run',)),
+    'NobleRegMyersSrcClear.lean': ('NobleByteLev.Myers.Reg', ('branch4_run', 'branch5_run')),
+    'NobleRegMyersSrcSingle.lean': ('NobleByteLev.Myers.Reg', ('branch6_run',)),
+    'NobleRegMyersSrcTable.lean': ('NobleByteLev.Myers.Reg', ('table_run',)),
+    'NobleRegMyersSrcDouble.lean': ('NobleByteLev.Myers.Reg', ('dbl_step', 'branch8_run')),
+    'NobleRegMyersSrcLong.lean': ('NobleByteLev.Myers.Reg', ('inn_step', 'lng_step', 'branch9_run')),
+    'NobleRegMyersSrcComplete.lean': ('NobleByteLev.Myers.Reg', ('branch3_spec', 'source_spec')),
+    'NobleRegMyersComplete.lean': ('NobleByteLev.Myers.Reg', ('validated', 'callMem_ok', 'valid_run')),
     'NobleFullParserExecution.lean': ('NobleFullParserExecution',
         ('http_accept', 'http_reject', 'dns_accept', 'dns_reject', 'check_sound')),
     'NobleProtocolVectors.lean': ('NobleProtocolExecution', ('seal_sample', 'open_sample')),
@@ -553,17 +558,13 @@ LEAN
         cat <<'LEAN'
 open X86_64RegAllocSem NobleByteLev NobleByteLev.Native NobleByteLev.Myers NobleByteLev.Myers.Reg
 example : layout = ⟨image, 128, fun m => 2048 + 40 * m⟩ := rfl
-example (a : Call) : words a = (a.m + 63) / 64 := rfl
-example (a : Call) : fragmentBound a =
-    (3 * a.n + 8) + 4 + (4 * (a.m + a.n) + 320 * words a + 16) + (4 * a.m + 6 * a.n + 16) +
-      (4 * a.m + 5 * words a + 16) + (14 * a.n + 8) + ((10 * words a + 10) * a.n + 8) + 2 := rfl
 example (a : Call) (t : Cpu) : restored a t =
-    (t.ok && t.pc == 2195 && t.returned == some (readMem64Le a.stackMem0 a.sp) &&
+    (t.ok && t.returned == some (readMem64Le a.stackMem0 a.sp) &&
       t.r .rsp == a.sp + 8 && t.r .rbx == a.regs .rbx && t.r .rbp == a.regs .rbp &&
       t.r .r12 == a.regs .r12 && t.r .r13 == a.regs .r13 && t.r .r14 == a.regs .r14 &&
       t.r .r15 == a.regs .r15) := rfl
 example (a : Call) (hv : valid layout a = true) :
-    ∃ t, (∀ f, fragmentBound a ≤ f → runMachine layout a f (entry layout a) = some t) ∧
+    ∃ N t, (∀ f, N ≤ f → runMachine layout a f (entry layout a) = some t) ∧
       restored a t = true ∧ (t.r .rax).toNat = D a.x a.y ∧ Optimal a.x a.y (t.r .rax).toNat :=
   valid_run hv
 LEAN
@@ -773,20 +774,17 @@ EOF
       fi
       LEAN_PATH="$olean_dir" "$lean_bin" -s 65536 --run \
         "$ROOT/verification/levenshtein/check-regmyers.lean" "$regmyers_image"
-      # The generator, the symbolic run plans and the lowering's location report
-      # are untrusted; the committed modules must be their exact output for the
-      # image the proofs decode. The binding workflow checks the report against
-      # a fresh lowering.
+      # The generator and the lowering's location report are untrusted; the
+      # committed modules must be their exact output for the image the proofs
+      # decode. The binding workflow checks the report against a fresh lowering.
       local reggenerated="$WORK_DIR/reggenerated"
       mkdir "$reggenerated"
       LEAN_PATH="$olean_dir" "$lean_bin" --run "$ROOT/verification/superopt/Generate.lean" \
         "$regmyers_image" NobleRegMyers NobleByteLev.Myers.Reg 128 '2048 + 40 * m' 16 "$reggenerated" \
-        "$ROOT/verification/levenshtein/regmyers.plans" "$ROOT/verification/levenshtein/regmyers.locations.json"
+        "$ROOT/verification/levenshtein/regmyers.locations.json"
       cmp "$reggenerated/NobleRegMyersBytes.lean" "$proofs_dir/NobleRegMyersBytes.lean"
-      cmp "$reggenerated/NobleRegMyersSteps.lean" "$proofs_dir/NobleRegMyersSteps.lean"
-      cmp "$reggenerated/NobleRegMyersRuns.lean" "$proofs_dir/NobleRegMyersRuns.lean"
-      cmp "$reggenerated/NobleRegMyersSkeleton.lean" "$proofs_dir/NobleRegMyersSkeleton.lean"
-      echo '  [generator] NobleRegMyersBytes, Steps, Runs and Skeleton regenerate byte-identically'
+      cmp "$reggenerated/NobleRegMyersSource.lean" "$proofs_dir/NobleRegMyersSource.lean"
+      echo '  [generator] NobleRegMyersBytes and NobleRegMyersSource regenerate byte-identically'
     fi
     if [ "$mod" = NobleBlocksLevenshtein ]; then
       local bench="$ROOT/verification/levenshtein"

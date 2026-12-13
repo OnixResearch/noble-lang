@@ -722,8 +722,7 @@ fn main() {
                     let _ = std::fs::create_dir_all(parent);
                 }
             }
-            let locations_json =
-                serde_json::to_string_pretty(&artifact.locations).unwrap_or_default();
+            let locations_json = serde_json::to_string(&artifact.locations).unwrap_or_default();
             if let Err(e) = std::fs::write(p, &locations_json) {
                 println!(
                     "{}",
@@ -1154,8 +1153,7 @@ fn main() {
                     let _ = std::fs::create_dir_all(parent);
                 }
             }
-            let locations_json =
-                serde_json::to_string_pretty(&artifact.locations).unwrap_or_default();
+            let locations_json = serde_json::to_string(&artifact.locations).unwrap_or_default();
             if let Err(e) = std::fs::write(p, &locations_json) {
                 println!(
                     "{}",

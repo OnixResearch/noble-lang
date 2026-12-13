@@ -74,7 +74,7 @@ theorem writeBytes_size (i : Nat) (v : W) : ∀ (n : Nat) (buf : Buf),
     intro buf
     rw [writeBytes, ih, Array.size_setIfInBounds]
 
-private theorem writeBytes_get_of_lt (i : Nat) (v : W) : ∀ (n : Nat) (buf : Buf) (j : Nat),
+theorem writeBytes_get_of_lt (i : Nat) (v : W) : ∀ (n : Nat) (buf : Buf) (j : Nat),
     j < i → (writeBytes i v n buf)[j]? = buf[j]? := by
   intro n
   induction n with
@@ -86,7 +86,7 @@ private theorem writeBytes_get_of_lt (i : Nat) (v : W) : ∀ (n : Nat) (buf : Bu
     have hne : ¬ (i + n = j) := by omega
     simp [hne]
 
-private theorem writeBytes_get_of_le (i : Nat) (v : W) : ∀ (n : Nat) (buf : Buf) (j : Nat),
+theorem writeBytes_get_of_le (i : Nat) (v : W) : ∀ (n : Nat) (buf : Buf) (j : Nat),
     i + n ≤ j → (writeBytes i v n buf)[j]? = buf[j]? := by
   intro n
   induction n with
@@ -98,7 +98,7 @@ private theorem writeBytes_get_of_le (i : Nat) (v : W) : ∀ (n : Nat) (buf : Bu
     have hne : ¬ (i + n = j) := by omega
     simp [hne]
 
-private theorem writeBytes_get_written (i : Nat) (v : W) : ∀ (n : Nat) (buf : Buf) (k : Nat),
+theorem writeBytes_get_written (i : Nat) (v : W) : ∀ (n : Nat) (buf : Buf) (k : Nat),
     k < n → i + n ≤ buf.size →
     (writeBytes i v n buf)[i+k]? = some (some ((v >>> (8*k)).toNat.toUInt8)) := by
   intro n
@@ -224,7 +224,7 @@ theorem readYo {L : Layout} {a : Call} (hv : valid L a = true) (s : Cpu) :
   simp only [loadHeap, h8]
   simp [w]
 
-private theorem x_get {a : Call} {i : Nat} {b : UInt8} (hx : a.x[i]? = some b) :
+theorem x_get {a : Call} {i : Nat} {b : UInt8} (hx : a.x[i]? = some b) :
     i < a.m ∧ a.input[a.xo + i]? = some b := by
   unfold Call.x at hx
   rw [List.getElem?_take] at hx
@@ -234,7 +234,7 @@ private theorem x_get {a : Call} {i : Nat} {b : UInt8} (hx : a.x[i]? = some b) :
     exact ⟨hi, hx⟩
   · cases hx
 
-private theorem y_get {a : Call} {i : Nat} {b : UInt8} (hy : a.y[i]? = some b) :
+theorem y_get {a : Call} {i : Nat} {b : UInt8} (hy : a.y[i]? = some b) :
     i < a.n ∧ a.input[a.yo + i]? = some b := by
   unfold Call.y at hy
   rw [List.getElem?_take] at hy

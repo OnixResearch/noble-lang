@@ -37,7 +37,7 @@ def bind(source, raw, elf, model, locations, committed):
             loads.append((flags, va, size, memsz, elf[off:off + size]))
     if loads != [(5, 4096, len(model), len(model), model)]:
         raise ValueError("executable PT_LOAD")
-    # NobleRegMyersSkeleton is generated from the committed report; the
+    # NobleRegMyersSource is generated from the committed report; the
     # lowering must still emit exactly that report for this source.
     if locations != committed:
         raise ValueError("locations")

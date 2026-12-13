@@ -21,7 +21,7 @@ let node = fun n name col row inputs outputs => {
 let shell = fun n name col row p => node n name col row [port p "stdin" "string"]
   [port (p+1) "stdout" "string", port (p+2) "stderr" "string", port (p+3) "exit" "exitcode"] in
 let config = fun n ty cmd => {
-  node_id = n, kind = ty, command = cmd, cwd = [], env = [], timeout_secs = 3600, pipe_stdin = true,
+  node_id = n, kind = ty, command = cmd, cwd = [], env = [], timeout_secs | default = 3600, pipe_stdin = true,
 } in
 let run = fun n cmd => config n "shell" ("set -eu; cd \"${NOBLE_REPO_ROOT:-$PWD}\"; " ++ cmd) in
 ({
@@ -48,18 +48,19 @@ let run = fun n cmd => config n "shell" ("set -eu; cd \"${NOBLE_REPO_ROOT:-$PWD}
         --out-locations "$out/regmyers.locations.json" >"$out/lower.json"
       echo binary-ready
     "%,
-    run 1 m%"
+    # Nineteen triple-kernel module checks with fresh paranoid replay take over an hour.
+    (run 1 m%"
       umask 077
       out="${NOBLE_REGMYERS_OUT:?}.lean"
       mkdir "$out"
       if ! bash scripts/verify-pqc-ci.sh --mode regmyers-native >"$out/replay.log" 2>&1; then
         cat "$out/replay.log" >&2; exit 1
       fi
-      grep -Fq 'PASS: PQC-CI regmyers-native mode (17/17 modules' "$out/replay.log"
+      grep -Fq 'PASS: PQC-CI regmyers-native mode (19/19 modules' "$out/replay.log"
       grep -Fxq 'RegMyers interpreter: 52 plain runs, 8 refusals' "$out/replay.log"
-      grep -Fxq '  [generator] NobleRegMyersBytes, Steps, Runs and Skeleton regenerate byte-identically' "$out/replay.log"
+      grep -Fxq '  [generator] NobleRegMyersBytes and NobleRegMyersSource regenerate byte-identically' "$out/replay.log"
       echo proof-ready
-    "%,
+    "%) & { timeout_secs = 10800 },
     (config 2 "merge" "") & { merge_policy = "collect", merge_required_inputs = ["binary", "lean"] },
     run 3 m%"
       merged=$(cat)

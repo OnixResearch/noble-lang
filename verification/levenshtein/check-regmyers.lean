@@ -2,7 +2,7 @@ import NobleRegMyersComplete
 
 -- Executable boundary probes, not additional proof roots.
 open X86_64ScalarSuperoptSem X86_64RegAllocSem NobleByteLev NobleByteLev.Native
-  NobleByteLev.Myers.Reg
+  NobleByteLev.Myers NobleByteLev.Myers.Reg
 
 private def stripe (n k : Nat) : Bytes :=
   (List.range n).map fun i => ((i+k)*137).toUInt8
@@ -15,9 +15,16 @@ private def exampleCall (x y : Bytes) : Call :=
     | _ => BitVec.ofNat 64 (0xa50 + r.enc.toNat)
   ⟨regs, fun _ => 165, (255 :: (x ++ [0] ++ y)).toArray, 1, x.length+2, x.length, y.length⟩
 
+/-- Probe fuel: the fragment bound the region-by-region proof established for
+this image before translation validation replaced it. `valid_run` states only
+that some fuel suffices. -/
+private def fuel (a : Call) : Nat :=
+  (3 * a.n + 8) + 4 + (4 * (a.m + a.n) + 320 * words a + 16) + (4 * a.m + 6 * a.n + 16) +
+    (4 * a.m + 5 * words a + 16) + (14 * a.n + 8) + ((10 * words a + 10) * a.n + 8) + 2
+
 /-- The returned distance, if the run returns with the frame restored. -/
 private def result (L : Layout) (a : Call) : Option Nat := do
-  let t ← runMachine L a (fragmentBound a) (entry L a)
+  let t ← runMachine L a (fuel a) (entry L a)
   if restored a t then some (t.r .rax).toNat else none
 
 private def compare (a : Call) : IO Unit := do
