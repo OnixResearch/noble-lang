@@ -27,6 +27,7 @@ pub mod package_so;
 pub mod propagate_hash;
 pub mod pure_noble_os;
 pub mod store_world_emit;
+pub mod store_world_locations;
 pub mod store_world_regalloc;
 pub mod store_world_superopt;
 pub mod unikernel;

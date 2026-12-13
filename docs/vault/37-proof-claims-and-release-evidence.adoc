@@ -2,7 +2,7 @@
 :scope: noble
 :repo: OnixResearch/noble-lang
 :tags: noble, audit, pcc, Option B, release, StoreWorld, Vermilion
-:updated: 2026-12-13
+:updated: 2026-12-15
 
 == Current decision (through `79e75604`)
 
@@ -67,7 +67,7 @@ The machine is `NobleNativeMachine`: the `NobleBlocksMachine` rules with the ima
 
 `verification/superopt/Generate.lean` is untrusted. From the image it writes `NobleMyersBytes.lean` (357 lines) and `NobleMyersSteps.lean` (3,318 lines, 1,171 theorems): each fragment's instructions, its step equation as a fold over the semantics, and projections of the result's registers, stack slots, scratch and `ok` flag. `--mode myers-native` regenerates both files from the decoded image and compares bytes. Lean checks every generated equation, so a generator bug can stop the build but cannot change the theorem.
 
-The hand-written proof has 4,911 lines in eight modules: cut-point contracts (`NobleMyersFrame`, 431), entry and exit paths for empty, one-byte and longer patterns (`NobleMyersEdges`, 581), the sparse table clear (`NobleMyersClear`, 650), one pattern word (`NobleMyersSingle`, 629), table and plane setup for two or more words (`NobleMyersTable`, 639), two words (`NobleMyersDouble`, 773), three or more words (`NobleMyersLong`, 1,124) and the composition (`NobleMyersComplete`, 84). The machine and memory laws add 638 reusable lines. For comparison, the Blocks proof used 13,238 hand-written lines for 3,660 bytes, excluding its 435-line image module: 3.6 lines per image byte against 2.6 for Myers (2.9 with the shared laws). The kernels differ and Blocks also proves a checker, so this is one data point, not a controlled measurement.
+The hand-written proof has 4,937 lines in nine modules: Myers word, mask, table and plane lemmas shared with the regalloc proof (`NobleMyersModel`, 765), cut-point contracts (`NobleMyersFrame`, 192), entry and exit paths for empty, one-byte and longer patterns (`NobleMyersEdges`, 581), the sparse table clear (`NobleMyersClear`, 603), one pattern word (`NobleMyersSingle`, 551), table and plane setup for two or more words (`NobleMyersTable`, 481), two words (`NobleMyersDouble`, 678), three or more words (`NobleMyersLong`, 1,002) and the composition (`NobleMyersComplete`, 84). The machine and memory laws add 734 reusable lines (638 before the width-generic accesses). For comparison, the Blocks proof used 13,238 hand-written lines for 3,660 bytes, excluding its 435-line image module: 3.6 lines per image byte against 2.6 for Myers (3.0 with the shared laws). The kernels differ and Blocks also proves a checker, so this is one data point, not a controlled measurement.
 
 Each text byte costs five fragments with one word, twelve with two and `8W + 1` with `W ≥ 3` words; the carries between words travel through stack slots. `fragmentBound` sums closed-form region bounds: terms linear in `m`, `n` and `W`, plus `(10W + 10) * n`. It is not an instruction count or a timing guarantee.
 
@@ -75,11 +75,35 @@ Each text byte costs five fragments with one word, twelve with two and `8W + 1` 
 
 The compiler-bound replay passed all 14 modules (1,285 exported theorems, 1,171 of them generated) with Lean 4.35, the axiom allowlist, nanoda at 8 MiB, con-ron verified and fresh paranoid replay, followed by the interpreter controls, the regeneration check and the binding. The build emitted no warnings. `NobleMyersComplete` passed nanoda with 6,058 declarations and con-ron with 5,604; `NobleMyersSteps` passed with 3,691 and 3,321.
 
-The result covers this image in the scalar x86-64 model. It does not cover the compiler, the regalloc Myers build, the host allocator or the CPU, and is not a `noble-pcc` admission receipt.
+After the shared lemmas moved to `NobleMyersModel` and the machine gained width-generic accesses, the replay passed again with 16 modules (the executor and the model added; 1,382 exported theorems, 1,172 generated), the same interpreter controls, byte-identical regeneration and the binding, with no warnings. `NobleMyersComplete` passed nanoda with 6,071 declarations and con-ron with 5,611; `NobleMyersSteps` with 3,709 and 3,333.
+
+The result covers this image in the scalar x86-64 model. It does not cover the compiler, other builds, the host allocator or the CPU, and is not a `noble-pcc` admission receipt.
+
+=== Regalloc Myers chart kernel
+
+`NobleByteLev.Myers.Reg.valid_run` in `NobleRegMyersComplete.lean` states the same theorem for the `compile-store-world-regalloc` build of the same source: 2,195 bytes, 613 instructions, 89 fragments, a 176-byte frame (128 bytes of locals) and the same `fragmentBound` formula. Only the image and the proof differ.
+
+The proof has no per-fragment lemmas. `NobleNativeSym.lean` (1,121 lines) is a symbolic executor over `NobleNativeMachine`: register and stack values are expressions over the start state, caller-supplied load results and literals; heap loads and stores must use listed addresses and widths; branch conditions become obligations. `run_sound` is proved once: if the executor finishes a run, the plain machine takes the same path and ends in a related state. The generator runs the executor along the 36 paths of `verification/levenshtein/regmyers.plans` (start pc, fragment count, branch decisions), discovers the slots, loads and stores each needs, and writes `NobleRegMyersRuns.lean` (2,169 lines). Each run is checked by `decide +kernel` and restated as a theorem over the start state with explicit registers, flags, stack keys and scratch writes.
+
+Both lowerings now write a value-location report (`--out-locations`, schema `noble-store-world-locations/v1`): every SSA slot's register, `rbp` offset or folded constant, and the slots live at each emitted loop head, loop exit and the epilogue, from a backward liveness pass that follows the emitter (a branch on a folded constant contributes only its taken side). From the regalloc report the generator writes `NobleRegMyersSkeleton.lean` (717 lines): the prologue frame `Saved` with `Saved.carry`, `Has` and its run lemma, and one location structure per loop head and exit plus `Ret`. The hand-written `Frame` extends `Saved`. The report agreed exactly with the hand-written contracts; four `example`s check `Cleared`, `Multi`, `Done` and `Exiting` against the skeleton's loop exits and epilogue, and two check the one-word loop invariants against loop heads 4 and 5. The report is untrusted: a wrong location makes those structures unprovable, not the theorem wrong.
+
+The hand-written proof is 2,066 lines: 0.94 per image byte, against 2.18 for the superoptimized build (4,172 lines; 2.58 with the 765 shared lines of Myers word lemmas in `NobleMyersModel.lean`, which both proofs use). The generated modules (bytes, steps, runs, skeleton) total 6,746 lines.
+
+`--mode regmyers-native` regenerates all four generated modules from the decoded image, the plans and the committed report, and compares bytes. The interpreter compares 52 plain runs at exactly `fragmentBound` with the scalar model and checks eight refusals, including a mutant that reads the wrong carry bit at fragment 0x68c. `workflows/noble-regmyers-native.ncl` rebuilds the kernel, requires its only executable `PT_LOAD` to equal the Lean image (SHA-256 `8403213f46a271e46b0d94f573e459aa29e7dc0b67e9df011524f3f9028e461c`), pins the source and the whole ELF (`62ee863fb3b4fcb731883bb1a1abcfff36539921a725d17f98bdd6d76b61643e`), requires the fresh location report to equal the committed one, and refuses a one-bit change to each of the five inputs.
+
+The compiler-bound replay passed all 17 modules (1,490 exported theorems: 1,289 generated, 176 in the shared decoder, machine, memory, executor and Myers modules, 25 in the hand-written proof) with Lean 4.35, the axiom allowlist, nanoda at 8 MiB, con-ron verified and fresh paranoid replay, then the interpreter controls, the regeneration check and the binding. The log has no warnings. `NobleRegMyersComplete` passed nanoda with 5,787 declarations and con-ron with 5,286; `NobleRegMyersRuns` with 4,020 and 3,581.
+
+The scalar superopt decoder now reads 32- and 16-bit loads and stores, 32-bit register moves, `r12`-based operands (SIB index 100 without REX.X) and byte stores of `al` to `bl` without REX; the machine reads and writes them at their width (`loadAt`, `storeAt`; the one- and eight-byte cases equal `loadHeap` and `storeHeap`). The Blocks and superoptimized Myers images decode unchanged. Of the 64 kernels the superopt backend lowers, 41 decode completely (22 before); in the rest the first unsupported instruction is `imul` with a 32-bit immediate (9), `rol` (8), 32-bit ALU (2), AVX2 (2) or `bswap` (2). The machine still fixes the Myers prologue and the Levenshtein call regions, so decoding does not make those kernels provable.
+
+After the decoder and machine change the Blocks binding workflow passed again: 20 modules, 106 exported theorems (nine new decoder theorems), 48 interpreter runs, 7 refusals and the exact executable segment. `--mode byte-levenshtein` passed its five modules.
+
+The result covers this image in the scalar x86-64 model, under the same exclusions as the superoptimized build.
+
+Upstream Friction: none
 
 `workflows/noble-levenshtein.ncl` compared four Noble binaries and two C translations of the paste on a Ryzen AI Max+ 395. Each arm passed 6,000 guarded cases. For the 64-word batch including allocation, the median of 31 warm samples was 54.711 ns/pair for superoptimized Myers versus 60.063 for regalloc Myers, 81.412 for C scalar and 114.351 for C AVX-512. Regalloc Myers was faster at 128 by 128. The chart keeps these measurements separate from the transcribed reference timings. Raw samples BLAKE3: `fab26dd1539a8e695b4716e7b1f520068839947e2a5b3e2be21bdc7b4da1c34e`.
 
-Neither native Levenshtein kernel in the chart has a successful automatic route. Only the superoptimized Myers build has a native proof (above); neither proof transfers to the regalloc build or the scalar kernel. Replay the models and fixture with `scripts/verify-pqc-ci.sh --mode byte-levenshtein`.
+Neither native Levenshtein kernel in the chart has a successful automatic route. The superoptimized and regalloc Myers builds have native proofs (above), each for its own image; neither transfers to the scalar kernel. Replay the models and fixture with `scripts/verify-pqc-ci.sh --mode byte-levenshtein`.
 
 == Historical audit baseline (before the fixes)
 

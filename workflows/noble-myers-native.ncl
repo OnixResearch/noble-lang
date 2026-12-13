@@ -54,7 +54,7 @@ let run = fun n cmd => config n "shell" ("set -eu; cd \"${NOBLE_REPO_ROOT:-$PWD}
       if ! bash scripts/verify-pqc-ci.sh --mode myers-native >"$out/replay.log" 2>&1; then
         cat "$out/replay.log" >&2; exit 1
       fi
-      grep -Fq 'PASS: PQC-CI myers-native mode (14/14 modules' "$out/replay.log"
+      grep -Fq 'PASS: PQC-CI myers-native mode (16/16 modules' "$out/replay.log"
       grep -Fxq 'Myers interpreter: 52 plain runs, 8 refusals' "$out/replay.log"
       grep -Fxq '  [generator] NobleMyersBytes.lean and NobleMyersSteps.lean regenerate byte-identically' "$out/replay.log"
       echo proof-ready

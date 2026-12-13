@@ -21,17 +21,6 @@ private theorem ws_lt {a : Call} (hv : valid layout a = true) : words a < 2^25 :
   obtain ⟨-, -, hmn, hb⟩ := valid_extent hv
   unfold words; omega
 
-private theorem three_m {a : Call} (hw : 3 ≤ words a) : 129 ≤ a.m := by
-  unfold words at hw; omega
-
-private theorem budget (a : Call) : stbase a + 16 * words a ≤ 2048 + 40 * a.m := by
-  have hw : words a = (a.m + 63) / 64 := rfl
-  unfold stbase; omega
-
-private theorem or_bits (x y : Bool) :
-    evalAluOp .bor (w x.toNat) (w y.toNat) = w (x || y).toNat := by
-  cases x <;> cases y <;> rfl
-
 private theorem carry_native (t P : W) (cin : Bool) :
     evalAluOp .bor (w ((t + P).ult t).toNat)
         (w ((evalAluOp .add (t + P) (w cin.toNat)).ult (t + P)).toNat) =
@@ -40,13 +29,6 @@ private theorem carry_native (t P : W) (cin : Bool) :
   rw [or_bits]
   simp only [carryOut, inject_w]
 
-private theorem mul_byte {b W : Nat} (hb : b < 256) (hW : W < 2^25) :
-    w b * w (8 * W) = w (8 * (b * W + 0)) := by
-  have hbW : b * W ≤ 255 * W := Nat.mul_le_mul_right _ (by omega)
-  apply BitVec.eq_of_toNat_eq
-  rw [BitVec.toNat_mul, toNat_w (by omega), toNat_w (by omega), toNat_w (by omega),
-    Nat.mul_left_comm, Nat.mod_eq_of_lt (by omega), Nat.add_zero]
-
 private theorem sub_one {n : Nat} (h1 : 1 ≤ n) (hn : n < 2^64) :
     evalAluOp .sub (w n) ((0x1#8).signExtend 64) = w (n - 1) := by
   rw [show ((0x1#8).signExtend 64 : W) = w 1 by decide]
@@ -54,84 +36,6 @@ private theorem sub_one {n : Nat} (h1 : 1 ≤ n) (hn : n < 2^64) :
   show (w n - w 1).toNat = _
   rw [BitVec.toNat_sub, toNat_w hn, toNat_w (by decide), toNat_w (by omega)]
   omega
-
-private theorem addr_cat (x : W) (o k : Nat) : x + w o + w k = x + w (o + k) := by
-  rw [BitVec.add_assoc, w_add]
-
-private theorem addr_m (x : W) (o k : Nat) : x + w o + (w k + 0x8#64) = x + w (o + k + 8) := by
-  rw [show (0x8#64 : W) = w 8 from rfl, w_add, BitVec.add_assoc, w_add, Nat.add_assoc]
-
-/-! ### Words processed so far -/
-
-private theorem advance_snoc (b : UInt8) : ∀ (l : List Block) (r : Block) (c : Edge),
-    NobleByteLev.advance b (l ++ [r]) c =
-      ((NobleByteLev.advance b l c).1 ++ [(update r (NobleByteLev.advance b l c).2 b).1],
-        (update r (NobleByteLev.advance b l c).2 b).2)
-  | [], r, c => rfl
-  | q :: l, r, c => by
-    simp only [List.cons_append, NobleByteLev.advance, advance_snoc b l r]
-
-private theorem advance_length (b : UInt8) : ∀ (l : List Block) (c : Edge),
-    (NobleByteLev.advance b l c).1.length = l.length
-  | [], _ => rfl
-  | q :: l, c => by simp only [NobleByteLev.advance, List.length_cons, advance_length b l]
-
-private theorem mid_get {done post : List Block} {x y : Block} {i : Nat} (hi : i ≠ done.length) :
-    (done ++ x :: post)[i]? = (done ++ y :: post)[i]? := by
-  rcases Nat.lt_or_ge i done.length with lt | ge
-  · rw [List.getElem?_append_left lt, List.getElem?_append_left lt]
-  · rw [List.getElem?_append_right ge, List.getElem?_append_right ge]
-    obtain ⟨d, hd⟩ : ∃ d, i - done.length = d + 1 := ⟨i - done.length - 1, by omega⟩
-    rw [hd, List.getElem?_cons_succ, List.getElem?_cons_succ]
-
-private theorem mid_at {done post : List Block} {x : Block} :
-    (done ++ x :: post)[done.length]? = some x := by
-  rw [List.getElem?_append_right (Nat.le_refl _), Nat.sub_self, List.getElem?_cons_zero]
-
-/-- Storing the next planes of word \`done.length\`. -/
-private theorem planes_step {a : Call} {buf : Buf} {done post : List Block} {r r' : Block}
-    (h : Planes a buf (done ++ r :: post)) (hx : r'.x = r.x) (hp : r'.pad = r.pad)
-    (sz : stbase a + 16 * done.length + 16 ≤ buf.size) :
-    Planes a (writeBytes (stbase a + 16 * done.length + 8) r'.v.m 8
-      (writeBytes (stbase a + 16 * done.length) r'.v.p 8 buf)) ((done ++ [r']) ++ post) := by
-  obtain ⟨len, el⟩ := h
-  have s1 := writeBytes_size (stbase a + 16 * done.length) r'.v.p 8 buf
-  rw [List.append_assoc, List.singleton_append]
-  refine ⟨by rw [← len]; simp, ?_⟩
-  intro i q hq
-  by_cases hi : i = done.length
-  · subst hi
-    rw [mid_at] at hq
-    cases hq
-    obtain ⟨x, pad, -, -⟩ := el done.length r mid_at
-    refine ⟨hx.trans x, hp.trans pad, ?_, ?_⟩
-    · rw [preserve (stbase a + 16 * done.length + 8) r'.v.m 8 _ (stbase a + 16 * done.length) 8
-        (.inr (by omega))]
-      exact roundtrip8 _ _ _ (by omega)
-    · exact roundtrip8 _ _ _ (by rw [s1]; omega)
-  · rw [mid_get (y := r) hi] at hq
-    obtain ⟨x, pad, P, M⟩ := el i q hq
-    refine ⟨x, pad, ?_, ?_⟩
-    · rw [preserve (stbase a + 16 * done.length + 8) r'.v.m 8 _ (stbase a + 16 * i) 8 (by omega),
-        preserve (stbase a + 16 * done.length) r'.v.p 8 buf (stbase a + 16 * i) 8 (by omega)]
-      exact P
-    · rw [preserve (stbase a + 16 * done.length + 8) r'.v.m 8 _ (stbase a + 16 * i + 8) 8
-        (by omega), preserve (stbase a + 16 * done.length) r'.v.p 8 buf (stbase a + 16 * i + 8) 8
-        (by omega)]
-      exact M
-
-/-- The model side of one text byte. -/
-private theorem model_end {a : Call} {j : Nat} {b : UInt8} {rs : List Block}
-    (rows : Rows (a.y.take j) [] rs a.x) (hb : a.y[j]? = some b) :
-    Rows (a.y.take (j+1)) [] (NobleByteLev.advance b rs first).1 a.x ∧
-    w (D a.x (a.y.take j)) + w (NobleByteLev.advance b rs first).2.p.toNat -
-      w (NobleByteLev.advance b rs first).2.m.toNat = w (D a.x (a.y.take (j+1))) := by
-  have take : a.y.take (j+1) = a.y.take j ++ [b] := by rw [List.take_add_one, hb]; rfl
-  have first_ok : Delta (D [] (a.y.take j)) (D [] (a.y.take j ++ [b])) first := by
-    simp [nil_D, Delta, first]
-  obtain ⟨next, delta⟩ := rows_advance b first rows first_ok
-  rw [take]
-  exact ⟨next, score_step delta⟩
 
 /-! ### The kept part of the state -/
 
@@ -632,32 +536,6 @@ private theorem in3 {a : Call} {s : Cpu} {k i : Nat} {Pn Mn : W} (hv : valid lay
   · rw [compact_scratch]
     show (s669 a U).scratch = _
     rw [s669_scratch, scr2]
-
-/-- The table row and plane offsets at word \`k\` of text byte \`b\`. -/
-private theorem offsets {a : Call} {b : UInt8} {k : Nat} (kl : k + 1 ≤ words a) :
-    8 * (b.toNat * words a + k) + 8 ≤ 2048 + 40 * a.m ∧
-      stbase a + 16 * k + 16 ≤ 2048 + 40 * a.m := by
-  have bud := budget a
-  have hbW : b.toNat * words a ≤ 255 * words a :=
-    Nat.mul_le_mul_right _ (by have := b.toNat_lt; omega)
-  have sb : stbase a = 2048 * words a := rfl
-  omega
-
-/-- Table words of letters other than the planes: below \`stbase\`. -/
-private theorem below_planes {a : Call} {c : UInt8} {q : Nat} (hq : q < words a) :
-    8 * (c.toNat * words a + q) + 8 ≤ stbase a := by
-  have hcW : c.toNat * words a ≤ 255 * words a :=
-    Nat.mul_le_mul_right _ (by have := c.toNat_lt; omega)
-  have sb : stbase a = 2048 * words a := rfl
-  omega
-
-private theorem masks_keep {a : Call} {buf : Buf} {o : Nat} {P M : W} (h : Masks a buf)
-    (ho : stbase a ≤ o) : Masks a (writeBytes (o + 8) M 8 (writeBytes o P 8 buf)) := by
-  intro c cm q hq
-  have below := below_planes (c := c) hq
-  rw [preserve (o + 8) M 8 _ (8 * (c.toNat * words a + q)) 8 (.inr (by omega)),
-    preserve o P 8 buf (8 * (c.toNat * words a + q)) 8 (.inr (by omega))]
-  exact h c cm q hq
 
 set_option maxHeartbeats 1000000 in
 /-- One word below the top: eight fragments from 0x57b back to 0x57b. -/

@@ -16,14 +16,6 @@ private theorem n_lt {a : Call} (hv : valid layout a = true) : a.n < 2^30 := by
   obtain ⟨-, -, -, hb⟩ := valid_extent hv
   omega
 
-private theorem two_m {a : Call} (hw : words a = 2) : 65 ≤ a.m ∧ a.m ≤ 128 := by
-  unfold words at hw; omega
-
-private theorem shl4 (b : UInt8) : evalShiftOp .shl (byteW b) 4 = w (16 * b.toNat) := by
-  rw [byteW_w, shl_w (by decide) (by have := b.toNat_lt; omega)]
-  congr 1
-  omega
-
 /-! ### The Myers word in the operand order of the compiled fragments -/
 
 private theorem xh0 (P eq : W) :
@@ -42,93 +34,6 @@ private theorem shift_zero (x : W) : evalShiftOp .shl x 1 = shiftIn x false 0 :=
   unfold shiftIn
   rw [show inject false <<< 0 = 0#64 from rfl, BitVec.or_zero] <;> rfl
 
-
-/-- The equality mask of word \`k\` for text byte \`b\`, as the table holds it. -/
-private abbrev eqw (a : Call) (k : Nat) (b : UInt8) : W := mask ⟨block a k, 0, ⟨0, 0⟩⟩ b
-
-/-! ### Four plane stores -/
-
-private theorem put4 {buf : Buf} {o : Nat} {P0 M0 P1 M1 : W} (sz : o + 32 ≤ buf.size) :
-    loadBytes (writeBytes (o+24) M1 8 (writeBytes (o+16) P1 8 (writeBytes (o+8) M0 8
-        (writeBytes o P0 8 buf)))) o 8 = some P0 ∧
-    loadBytes (writeBytes (o+24) M1 8 (writeBytes (o+16) P1 8 (writeBytes (o+8) M0 8
-        (writeBytes o P0 8 buf)))) (o+8) 8 = some M0 ∧
-    loadBytes (writeBytes (o+24) M1 8 (writeBytes (o+16) P1 8 (writeBytes (o+8) M0 8
-        (writeBytes o P0 8 buf)))) (o+16) 8 = some P1 ∧
-    loadBytes (writeBytes (o+24) M1 8 (writeBytes (o+16) P1 8 (writeBytes (o+8) M0 8
-        (writeBytes o P0 8 buf)))) (o+24) 8 = some M1 := by
-  have s1 := writeBytes_size o P0 8 buf
-  have s2 := writeBytes_size (o+8) M0 8 (writeBytes o P0 8 buf)
-  have s3 := writeBytes_size (o+16) P1 8 (writeBytes (o+8) M0 8 (writeBytes o P0 8 buf))
-  refine ⟨?_, ?_, ?_, ?_⟩
-  · rw [preserve (o+24) M1 8 _ o 8 (.inr (by omega)), preserve (o+16) P1 8 _ o 8 (.inr (by omega)),
-      preserve (o+8) M0 8 _ o 8 (.inr (by omega))]
-    exact roundtrip8 o P0 buf (by omega)
-  · rw [preserve (o+24) M1 8 _ (o+8) 8 (.inr (by omega)),
-      preserve (o+16) P1 8 _ (o+8) 8 (.inr (by omega))]
-    exact roundtrip8 (o+8) M0 (writeBytes o P0 8 buf) (by omega)
-  · rw [preserve (o+24) M1 8 _ (o+16) 8 (.inr (by omega))]
-    exact roundtrip8 (o+16) P1 (writeBytes (o+8) M0 8 (writeBytes o P0 8 buf)) (by omega)
-  · exact roundtrip8 (o+24) M1
-      (writeBytes (o+16) P1 8 (writeBytes (o+8) M0 8 (writeBytes o P0 8 buf))) (by omega)
-
-private theorem below4 {buf : Buf} {o i : Nat} {P0 M0 P1 M1 : W} (hi : i + 8 ≤ o) :
-    loadBytes (writeBytes (o+24) M1 8 (writeBytes (o+16) P1 8 (writeBytes (o+8) M0 8
-        (writeBytes o P0 8 buf)))) i 8 = loadBytes buf i 8 := by
-  rw [preserve (o+24) M1 8 _ i 8 (.inr (by omega)), preserve (o+16) P1 8 _ i 8 (.inr (by omega)),
-    preserve (o+8) M0 8 _ i 8 (.inr (by omega)), preserve o P0 8 _ i 8 (.inr (by omega))]
-
-/-! ### The model side of one text byte -/
-
-private theorem model2 {a : Call} {j : Nat} {r0 r1 : Block} {b : UInt8}
-    (hx : a.x.length = a.m) (lo : 65 ≤ a.m) (hi : a.m ≤ 128)
-    (rows : Rows (a.y.take j) [] [r0, r1] a.x) (hb : a.y[j]? = some b)
-    (x0 : r0.x = block a 0) (pad0 : r0.pad = 0) (x1 : r1.x = block a 1) (pad1 : r1.pad = 0) :
-    Rows (a.y.take (j+1)) []
-      [⟨r0.x, 0, vertical r0.v (horizontal r0.v (eqw a 0 b) false) (eqw a 0 b) first 0⟩,
-       ⟨r1.x, 0, vertical r1.v
-          (horizontal r1.v (eqw a 1 b) ((horizontal r0.v (eqw a 0 b) false).m.getLsbD 63))
-          (eqw a 1 b) (bits (horizontal r0.v (eqw a 0 b) false) 63) 0⟩] a.x ∧
-    w (D a.x (a.y.take j)) +
-        w ((horizontal r1.v (eqw a 1 b) ((horizontal r0.v (eqw a 0 b) false).m.getLsbD 63)).p.getLsbD
-          ((a.m - 1) % 64)).toNat -
-        w ((horizontal r1.v (eqw a 1 b) ((horizontal r0.v (eqw a 0 b) false).m.getLsbD 63)).m.getLsbD
-          ((a.m - 1) % 64)).toNat =
-      w (D a.x (a.y.take (j+1))) := by
-  have take : a.y.take (j+1) = a.y.take j ++ [b] := by rw [List.take_add_one, hb]; rfl
-  have first_ok : Delta (D [] (a.y.take j)) (D [] (a.y.take j ++ [b])) first := by
-    simp [nil_D, Delta, first]
-  obtain ⟨next, delta⟩ := rows_advance b first rows first_ok
-  have m0 : mask r0 b = eqw a 0 b := mask_congr x0 pad0 b
-  have m1 : mask r1 b = eqw a 1 b := mask_congr x1 pad1 b
-  have l0 : r0.x.length = 64 := by
-    rw [x0]; unfold block; rw [List.length_take, List.length_drop, hx]; omega
-  have l1 : r1.x.length = a.m - 64 := by
-    rw [x1]; unfold block; rw [List.length_take, List.length_drop, hx]; omega
-  have c0 : (update r0 first b).2 = bits (horizontal r0.v (eqw a 0 b) false) 63 := by
-    rw [update_full r0 first b l0, m0] <;> rfl
-  have u0 : (update r0 first b).1 =
-      ⟨r0.x, 0, vertical r0.v (horizontal r0.v (eqw a 0 b) false) (eqw a 0 b) first 0⟩ := by
-    rw [update_fst, m0, pad0] <;> rfl
-  have u1 : (update r1 (bits (horizontal r0.v (eqw a 0 b) false) 63) b).1 =
-      ⟨r1.x, 0, vertical r1.v
-          (horizontal r1.v (eqw a 1 b) ((horizontal r0.v (eqw a 0 b) false).m.getLsbD 63))
-          (eqw a 1 b) (bits (horizontal r0.v (eqw a 0 b) false) 63) 0⟩ := by
-    rw [update_fst, m1, pad1] <;> rfl
-  have o1 : (update r1 (bits (horizontal r0.v (eqw a 0 b) false) 63) b).2 =
-      bits (horizontal r1.v (eqw a 1 b) ((horizontal r0.v (eqw a 0 b) false).m.getLsbD 63))
-        ((a.m - 1) % 64) := by
-    by_cases full : a.m = 128
-    · rw [update_full _ _ b (by omega), m1, show (a.m - 1) % 64 = 63 by omega] <;> rfl
-    · rw [update_part _ _ b (a.m - 65) (by omega) (by omega) pad1, m1,
-        show (a.m - 1) % 64 = a.m - 65 by omega] <;> rfl
-  have adv : NobleByteLev.advance b [r0, r1] first =
-      ([(update r0 first b).1, (update r1 (update r0 first b).2 b).1],
-        (update r1 (update r0 first b).2 b).2) := rfl
-  rw [adv, c0, u0, u1] at next
-  rw [adv, c0, o1] at delta
-  rw [take]
-  exact ⟨next, score_step delta⟩
 
 /-! ### The kept part of the state -/
 

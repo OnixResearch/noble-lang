@@ -311,4 +311,52 @@ theorem storeScratch {L : Layout} {a : Call} (hv : valid L a = true) (s : Cpu)
   simp only [storeHeap, hj]
   rw [ite_eq_left (by simp [hstart, hend]), hsub]
 
+/-! ### Accesses of any width -/
+
+/-- Scratch writes of any width; `storeScratch` is the one- and eight-byte case. -/
+theorem storeScratchN {L : Layout} {a : Call} (hv : valid L a = true) (s : Cpu)
+    (sz : s.scratch.size = L.space a.m) (i : Nat) (v : W) (n : Nat) (hn : 1 ≤ n)
+    (h : i + n ≤ L.space a.m) :
+    storeAt a s (a.base + w i) v n = {s with scratch := writeBytes i v n s.scratch} := by
+  have hi : i < L.space a.m := by omega
+  have hj := base_addr hv hi
+  have hstart : a.ctx.toNat + 16 ≤ a.ctx.toNat + 16 + i := by omega
+  have hend : a.ctx.toNat + 16 + i + n ≤ a.ctx.toNat + 16 + s.scratch.size := by
+    rw [sz]; omega
+  have hsub : a.ctx.toNat + 16 + i - (a.ctx.toNat + 16) = i := by omega
+  simp only [storeAt, hj]
+  rw [ite_eq_left (by simp [hstart, hend]), hsub]
+
+/-- Scratch reads of any width. -/
+theorem readScratchN {L : Layout} {a : Call} (hv : valid L a = true) (s : Cpu) {i : Nat}
+    (hi : i < L.space a.m) (n : Nat) : loadAt a s (a.base + w i) n = loadBytes s.scratch i n := by
+  have hc := valid_ctx hv
+  have hj := base_addr hv hi
+  have hne : a.ctx.toNat + 16 + i ≠ a.ctx.toNat := by omega
+  have hne8 : a.ctx.toNat + 16 + i ≠ a.ctx.toNat + 8 := by omega
+  have hge : a.ctx.toNat + 16 ≤ a.ctx.toNat + 16 + i := by omega
+  have hsub : a.ctx.toNat + 16 + i - (a.ctx.toNat + 16) = i := by omega
+  have hap : a.ctx.toNat + (16 + L.space a.m) ≤ a.io.toNat ∨
+      a.io.toNat + a.input.size ≤ a.ctx.toNat := by
+    have h := valid_apart hv
+    simp only [apart, Bool.or_eq_true, decide_eq_true_eq] at h
+    omega
+  have hnotin : ¬ (a.io.toNat ≤ a.ctx.toNat + 16 + i ∧
+      a.ctx.toNat + 16 + i < a.io.toNat + a.input.size) := by
+    omega
+  simp only [loadAt, hj, hne, hne8, hge, hsub, beq_iff_eq, Bool.and_eq_true, decide_eq_true_eq,
+    and_false, ite_false, ite_true]
+  rw [ite_eq_right (by omega)]
+
+/-- Input reads of up to four bytes. -/
+theorem readInputN {L : Layout} {a : Call} (hv : valid L a = true) (s : Cpu) {i n : Nat}
+    (hi : i < a.input.size) (hn : n ≤ 4) : loadAt a s (a.io + w i) n = loadInput a i n := by
+  have hio := valid_io hv
+  have hj : (a.io + w i).toNat = a.io.toNat + i := by
+    simp only [BitVec.toNat_add, w, BitVec.toNat_ofNat]
+    rw [Nat.mod_eq_of_lt (show i < 2^64 by omega), Nat.mod_eq_of_lt (by omega)]
+  have h8 : (n == 8) = false := by simp; omega
+  simp only [loadAt, hj, h8, Bool.false_and, Bool.false_eq_true, ite_false]
+  rw [ite_eq_left (by simp; omega), show a.io.toNat + i - a.io.toNat = i by omega]
+
 end NobleByteLev.Native

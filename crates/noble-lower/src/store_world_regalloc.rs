@@ -43,6 +43,9 @@ use noble_ssa::pcc_ssa::hash_pcc_text_bytes;
 
 use crate::nssa_call_emit::{package_linked_pic_elf64_so, ExportedTextSymbol};
 use crate::store_world_emit::CompiledStoreWorldArtifact;
+use crate::store_world_locations::{
+    live_before, location_report, no_fold, EmittedLoop, ImageFacts, LocationReport, SlotLocation,
+};
 
 /// Maximum canonical linked register-allocation frame size (matching `X86_64RegAllocLinkedSem.lean`).
 pub const MAX_CANONICAL_LINKED_FRAME_BYTES: usize = 32_768;
@@ -217,6 +220,7 @@ pub struct RegallocCliOutputs {
     pub elf_path: Option<String>,
     pub bin_path: Option<String>,
     pub alloc_map_path: Option<String>,
+    pub locations_path: Option<String>,
 }
 
 /// Clean JSON CLI output for `noble-lower compile-store-world-regalloc`.
@@ -269,6 +273,9 @@ pub struct RegallocStoreWorldArtifact {
     pub elf_blake3: String,
     pub stmt_count: usize,
     pub alloc_map: RegallocAllocationMap,
+    /// Value-location report for the image (written by `--out-locations`).
+    #[serde(skip)]
+    pub locations: LocationReport,
     #[serde(skip)]
     pub text_bytes: Vec<u8>,
     #[serde(skip)]
@@ -1189,6 +1196,28 @@ struct AllocationPlan {
     dead_slots: usize,
 }
 
+impl SlotLoc {
+    /// The constant this slot was folded to, if any.
+    fn const_value(self) -> Option<u64> {
+        match self {
+            SlotLoc::Const(value) => Some(value),
+            SlotLoc::FusedCond | SlotLoc::Reg(_) | SlotLoc::Stack(_) | SlotLoc::Dead => None,
+        }
+    }
+
+    fn report_location(self) -> SlotLocation {
+        match self {
+            SlotLoc::Reg(r) => SlotLocation::Reg {
+                reg: r.name().to_string(),
+            },
+            SlotLoc::Stack(off) => SlotLocation::Stack { rbp_offset: off },
+            SlotLoc::Const(value) => SlotLocation::Const { value },
+            SlotLoc::FusedCond => SlotLocation::Folded,
+            SlotLoc::Dead => SlotLocation::Dead,
+        }
+    }
+}
+
 fn align_up_16(v: usize) -> usize {
     (v + 15) & !15
 }
@@ -1680,142 +1709,6 @@ struct CallLivenessReport {
     per_call_live_across: BTreeMap<usize, BTreeSet<usize>>,
 }
 
-fn live_before_stmt_only(
-    stmt: &StoreWorldStmt,
-    live_after: &BTreeSet<usize>,
-    loop_exit_live: Option<&BTreeSet<usize>>,
-) -> BTreeSet<usize> {
-    match stmt {
-        StoreWorldStmt::Nop => live_after.clone(),
-        StoreWorldStmt::SetConst { dst, imm: _ } => {
-            let mut out = live_after.clone();
-            out.remove(dst);
-            out
-        }
-        StoreWorldStmt::Copy { dst, src } => {
-            let mut out = live_after.clone();
-            out.remove(dst);
-            out.insert(*src);
-            out
-        }
-        StoreWorldStmt::BinOp {
-            op: _,
-            dst,
-            lhs,
-            rhs,
-        } => {
-            let mut out = live_after.clone();
-            out.remove(dst);
-            out.insert(*lhs);
-            out.insert(*rhs);
-            out
-        }
-        StoreWorldStmt::Load {
-            rc: _,
-            width: _,
-            dst,
-            base,
-            idx,
-        }
-        | StoreWorldStmt::LoadBE {
-            rc: _,
-            width: _,
-            dst,
-            base,
-            idx,
-        } => {
-            let mut out = live_after.clone();
-            out.remove(dst);
-            out.insert(*base);
-            out.insert(*idx);
-            out
-        }
-        StoreWorldStmt::Store {
-            rc: _,
-            width: _,
-            base,
-            idx,
-            val,
-        }
-        | StoreWorldStmt::StoreBE {
-            rc: _,
-            width: _,
-            base,
-            idx,
-            val,
-        } => {
-            let mut out = live_after.clone();
-            out.insert(*base);
-            out.insert(*idx);
-            out.insert(*val);
-            out
-        }
-        StoreWorldStmt::Call {
-            dst,
-            callee_idx: _,
-            callee_hash: _,
-            args,
-        }
-        | StoreWorldStmt::CallSW {
-            dst,
-            callee_idx: _,
-            callee_hash: _,
-            args,
-        } => {
-            let mut out = live_after.clone();
-            out.remove(dst);
-            for &a in args {
-                out.insert(a);
-            }
-            out
-        }
-        StoreWorldStmt::IfNz {
-            cond,
-            then_body,
-            else_body,
-        } => {
-            let mut out = live_before_stmt_only(then_body, live_after, loop_exit_live);
-            out.extend(live_before_stmt_only(else_body, live_after, loop_exit_live));
-            out.insert(*cond);
-            out
-        }
-        StoreWorldStmt::ForLoop {
-            count_slot,
-            iter_slot,
-            body,
-        } => {
-            let mut loop_head = live_after.clone();
-            loop_head.insert(*count_slot);
-            loop_head.insert(*iter_slot);
-            loop {
-                let body_in = live_before_stmt_only(body, &loop_head, Some(live_after));
-                let mut next = loop_head.clone();
-                next.extend(body_in);
-                if next == loop_head {
-                    break;
-                }
-                loop_head = next;
-            }
-            // Before loop entry, `iter_slot` is initialized to 0 while `count_slot` is read.
-            loop_head.remove(iter_slot);
-            loop_head.insert(*count_slot);
-            loop_head
-        }
-        StoreWorldStmt::BreakIf { cond_slot } => {
-            let mut out = live_after.clone();
-            if let Some(exit_live) = loop_exit_live {
-                out.extend(exit_live.iter().copied());
-            }
-            out.insert(*cond_slot);
-            out
-        }
-        StoreWorldStmt::Pair(a, b) => {
-            let mid = live_before_stmt_only(b, live_after, loop_exit_live);
-            live_before_stmt_only(a, &mid, loop_exit_live)
-        }
-    }
-}
-
 fn collect_call_liveness(
     stmt: &StoreWorldStmt,
     base_ord: usize,
@@ -1879,7 +1772,7 @@ fn collect_call_liveness(
             loop_head.insert(*count_slot);
             loop_head.insert(*iter_slot);
             loop {
-                let body_in = live_before_stmt_only(body, &loop_head, Some(live_after));
+                let body_in = live_before(body, &loop_head, Some(live_after), &no_fold);
                 let mut next = loop_head.clone();
                 next.extend(body_in);
                 if next == loop_head {
@@ -1916,7 +1809,7 @@ fn collect_call_liveness(
             );
             collect_call_liveness(a, base_ord, &mid, loop_exit_live, per_call, loop_call_preserved)
         }
-        other => live_before_stmt_only(other, live_after, loop_exit_live),
+        other => live_before(other, live_after, loop_exit_live, &no_fold),
     }
 }
 
@@ -2879,6 +2772,10 @@ struct RegallocEmitter<'a> {
     out: Vec<u8>,
     linked: Option<LinkedEmitState<'a>>,
     loop_break_patches: Vec<Vec<usize>>,
+    /// Ordinal of the next `ForLoop` `emit_stmt` emits.
+    next_loop: usize,
+    /// Loops `emit_stmt` emitted, for the location report.
+    loops: Vec<EmittedLoop>,
 }
 
 impl<'a> RegallocEmitter<'a> {
@@ -2888,6 +2785,8 @@ impl<'a> RegallocEmitter<'a> {
             out: Vec::with_capacity(512),
             linked: None,
             loop_break_patches: Vec::new(),
+            next_loop: 0,
+            loops: Vec::new(),
         }
     }
 
@@ -2906,6 +2805,8 @@ impl<'a> RegallocEmitter<'a> {
                 pending_calls: Vec::new(),
             }),
             loop_break_patches: Vec::new(),
+            next_loop: 0,
+            loops: Vec::new(),
         }
     }
 
@@ -3593,6 +3494,8 @@ impl<'a> RegallocEmitter<'a> {
                     }
                 }
 
+                let ordinal = self.next_loop;
+                self.next_loop = self.next_loop.saturating_add(1);
                 let loop_head = self.out.len();
                 self.emit_cmp_slots(*iter_slot, *count_slot)?;
 
@@ -3624,6 +3527,13 @@ impl<'a> RegallocEmitter<'a> {
                 for disp_off in break_patches {
                     patch_rel32(&mut self.out, disp_off, exit_pc)?;
                 }
+                self.loops.push(EmittedLoop {
+                    ordinal,
+                    head_offset: loop_head,
+                    exit_offset: exit_pc,
+                    iter_slot: *iter_slot,
+                    count_slot: *count_slot,
+                });
                 Ok(())
             }
 
@@ -4099,6 +4009,8 @@ pub fn compile_store_world_regalloc(
 
     // Body.
     emitter.emit_stmt(prog.body())?;
+    let epilogue_offset = emitter.out.len();
+    let loops = std::mem::take(&mut emitter.loops);
 
     // Epilogue: materialize return value into `rax`, release frame, restore callee-saved regs, `ret`
     // (matches `X86_64RegAllocSem.validateEpilogue`).
@@ -4159,6 +4071,20 @@ pub fn compile_store_world_regalloc(
         fused_cond_slots: plan.fused_cond_slots,
         dead_slots: plan.dead_slots,
     };
+    let locations = location_report(
+        prog,
+        ImageFacts {
+            lowering: "regalloc",
+            raw_text_blake3: raw_text_blake3.clone(),
+            text_bytes: text_bytes.len(),
+            saved_callee_regs: saved_callee_regs.clone(),
+            frame_bytes: plan.frame_bytes,
+            epilogue_offset,
+        },
+        plan.slot_locs.iter().map(|&loc| loc.report_location()).collect(),
+        &loops,
+        &|slot| plan.slot_locs.get(slot).and_then(|&loc| loc.const_value()),
+    )?;
 
     Ok(RegallocStoreWorldArtifact {
         program: format!("ssa:{}", prog.fn_name()),
@@ -4180,6 +4106,7 @@ pub fn compile_store_world_regalloc(
         elf_blake3,
         stmt_count: prog.body().stmt_count(),
         alloc_map,
+        locations,
         text_bytes,
         elf_bytes,
     })
@@ -4197,6 +4124,7 @@ pub fn compile_store_world_ssa_regalloc(
         if custom != art.fn_name {
             art.fn_name = custom.to_string();
             art.alloc_map.fn_name = custom.to_string();
+            art.locations.fn_name = custom.to_string();
             art.elf_bytes = package_linked_pic_elf64_so(custom, &art.text_bytes, &[])?;
             art.elf_blake3 = blake3::hash(&art.elf_bytes).to_hex().to_string();
         }
@@ -7420,6 +7348,7 @@ mod tests {
                     elf_path: None,
                     bin_path: None,
                     alloc_map_path: None,
+                    locations_path: None,
                 },
             );
             assert_eq!(cli_out.status, "ok");

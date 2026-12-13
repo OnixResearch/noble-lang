@@ -611,7 +611,7 @@ fn main() {
                 serde_json::json!({
                     "status": "error",
                     "code": "E_USAGE",
-                    "error": "compile-store-world-superopt requires --ssa <FILE.nssa> [--out-elf <OUT.so>] [--out-bin <RAW.bin>] [--out-witness <WITNESS.json>] [--out-json <RECEIPT.json>] [--fn-name <SYM>]"
+                    "error": "compile-store-world-superopt requires --ssa <FILE.nssa> [--out-elf <OUT.so>] [--out-bin <RAW.bin>] [--out-witness <WITNESS.json>] [--out-locations <LOCATIONS.json>] [--out-json <RECEIPT.json>] [--fn-name <SYM>]"
                 })
             );
             std::process::exit(2);
@@ -619,6 +619,7 @@ fn main() {
         let out_elf = cli_arg_val(rest, "--out-elf").map(PathBuf::from);
         let out_bin = cli_arg_val(rest, "--out-bin").map(PathBuf::from);
         let out_witness = cli_arg_val(rest, "--out-witness").map(PathBuf::from);
+        let out_locations = cli_arg_val(rest, "--out-locations").map(PathBuf::from);
         let out_json = cli_arg_val(rest, "--out-json").map(PathBuf::from);
         let fn_name_override = cli_arg_val(rest, "--fn-name");
 
@@ -715,6 +716,26 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        if let Some(ref p) = out_locations {
+            if let Some(parent) = p.parent() {
+                if !parent.as_os_str().is_empty() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+            }
+            let locations_json =
+                serde_json::to_string_pretty(&artifact.locations).unwrap_or_default();
+            if let Err(e) = std::fs::write(p, &locations_json) {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "status": "error",
+                        "code": "E_SUPEROPT_IO",
+                        "error": format!("failed writing {}: {e}", p.display())
+                    })
+                );
+                std::process::exit(1);
+            }
+        }
 
         let cli_out = build_superopt_cli_output(
             &artifact,
@@ -724,6 +745,7 @@ fn main() {
                 elf_path: out_elf.as_ref().map(|p| p.display().to_string()),
                 bin_path: out_bin.as_ref().map(|p| p.display().to_string()),
                 witness_path: out_witness.as_ref().map(|p| p.display().to_string()),
+                locations_path: out_locations.as_ref().map(|p| p.display().to_string()),
             },
         );
         let out_str = serde_json::to_string_pretty(&cli_out).unwrap_or_default();
@@ -760,7 +782,7 @@ fn main() {
                 serde_json::json!({
                     "status": "error",
                     "code": "E_USAGE",
-                    "error": "compile-store-world-regalloc requires --ssa <FILE.nssa> [--canonical-linked-pcc] [--callee-link-table <TABLE.json>] [--callee-store <STORE.json>] [--out-elf <OUT.so>] [--out-bin <RAW.bin>] [--out-alloc-map <MAP.json>] [--out-json <RECEIPT.json>] [--fn-name <SYM>]"
+                    "error": "compile-store-world-regalloc requires --ssa <FILE.nssa> [--canonical-linked-pcc] [--callee-link-table <TABLE.json>] [--callee-store <STORE.json>] [--out-elf <OUT.so>] [--out-bin <RAW.bin>] [--out-alloc-map <MAP.json>] [--out-locations <LOCATIONS.json>] [--out-json <RECEIPT.json>] [--fn-name <SYM>]"
                 })
             );
             std::process::exit(2);
@@ -786,6 +808,7 @@ fn main() {
         let out_elf = cli_arg_val(rest, "--out-elf").map(PathBuf::from);
         let out_bin = cli_arg_val(rest, "--out-bin").map(PathBuf::from);
         let out_alloc_map = cli_arg_val(rest, "--out-alloc-map").map(PathBuf::from);
+        let out_locations = cli_arg_val(rest, "--out-locations").map(PathBuf::from);
         let out_json = cli_arg_val(rest, "--out-json").map(PathBuf::from);
         let fn_name_override = cli_arg_val(rest, "--fn-name");
 
@@ -805,6 +828,17 @@ fn main() {
         };
 
         if canonical_linked_pcc || callee_link_table_path.is_some() || callee_store_path.is_some() {
+            if out_locations.is_some() {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "status": "error",
+                        "code": "E_USAGE",
+                        "error": "compile-store-world-regalloc --out-locations supports leaf builds only (no --canonical-linked-pcc, --callee-link-table or --callee-store)"
+                    })
+                );
+                std::process::exit(2);
+            }
             let emit_mode = if canonical_linked_pcc {
                 RegallocEmitMode::CanonicalLinkedPcc
             } else {
@@ -1010,6 +1044,7 @@ fn main() {
                     elf_path: out_elf.as_ref().map(|p| p.display().to_string()),
                     bin_path: out_bin.as_ref().map(|p| p.display().to_string()),
                     alloc_map_path: out_alloc_map.as_ref().map(|p| p.display().to_string()),
+                    locations_path: None,
                 },
             );
             let out_str = serde_json::to_string_pretty(&cli_out).unwrap_or_default();
@@ -1113,6 +1148,26 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        if let Some(ref p) = out_locations {
+            if let Some(parent) = p.parent() {
+                if !parent.as_os_str().is_empty() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+            }
+            let locations_json =
+                serde_json::to_string_pretty(&artifact.locations).unwrap_or_default();
+            if let Err(e) = std::fs::write(p, &locations_json) {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "status": "error",
+                        "code": "E_REGALLOC_IO",
+                        "error": format!("failed writing {}: {e}", p.display())
+                    })
+                );
+                std::process::exit(1);
+            }
+        }
 
         let cli_out = build_regalloc_cli_output(
             &artifact,
@@ -1122,6 +1177,7 @@ fn main() {
                 elf_path: out_elf.as_ref().map(|p| p.display().to_string()),
                 bin_path: out_bin.as_ref().map(|p| p.display().to_string()),
                 alloc_map_path: out_alloc_map.as_ref().map(|p| p.display().to_string()),
+                locations_path: out_locations.as_ref().map(|p| p.display().to_string()),
             },
         );
         let out_str = serde_json::to_string_pretty(&cli_out).unwrap_or_default();

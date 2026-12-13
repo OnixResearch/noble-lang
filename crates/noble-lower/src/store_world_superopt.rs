@@ -25,6 +25,9 @@ use noble_ssa::nssa_store_world_ir::{
 use noble_ssa::pcc_ssa::hash_pcc_text_bytes;
 
 use crate::nssa_call_emit::package_linked_pic_elf64_so;
+use crate::store_world_locations::{
+    location_report, EmittedLoop, ImageFacts, LocationReport, SlotLocation,
+};
 use crate::store_world_regalloc::compile_store_world_regalloc;
 
 /// Data-only schema identifier for untrusted superoptimizer witnesses.
@@ -185,6 +188,7 @@ pub struct SuperoptCliOutputs {
     pub elf_path: Option<String>,
     pub bin_path: Option<String>,
     pub witness_path: Option<String>,
+    pub locations_path: Option<String>,
 }
 
 /// Strictly data-only CLI JSON summary emitted by `noble-lower compile-store-world-superopt`.
@@ -281,6 +285,9 @@ pub struct SuperoptStoreWorldArtifact {
     pub raw_text_blake3: String,
     pub elf_blake3: String,
     pub witness: SuperoptWitness,
+    /// Value-location report for the image (written by `--out-locations`).
+    #[serde(skip)]
+    pub locations: LocationReport,
     #[serde(skip)]
     pub text_bytes: Vec<u8>,
     #[serde(skip)]
@@ -325,6 +332,44 @@ enum SlotLoc {
     Reg(Gpr),
     Stack(u32),
     Dead,
+}
+
+impl SlotLoc {
+    /// The constant this slot was folded to, if any.
+    fn const_value(self) -> Option<u64> {
+        match self {
+            SlotLoc::Const(value) => Some(value),
+            SlotLoc::FusedCond
+            | SlotLoc::FusedTemp
+            | SlotLoc::FoldedAddr { .. }
+            | SlotLoc::Reg(_)
+            | SlotLoc::Stack(_)
+            | SlotLoc::Dead => None,
+        }
+    }
+
+    fn report_location(self) -> SlotLocation {
+        match self {
+            SlotLoc::Reg(r) => SlotLocation::Reg {
+                reg: r.name().to_string(),
+            },
+            SlotLoc::Stack(off) => SlotLocation::Stack { rbp_offset: off },
+            SlotLoc::Const(value) => SlotLocation::Const { value },
+            SlotLoc::FusedCond | SlotLoc::FusedTemp | SlotLoc::FoldedAddr { .. } => {
+                SlotLocation::Folded
+            }
+            SlotLoc::Dead => SlotLocation::Dead,
+        }
+    }
+}
+
+/// A scalar loop's labels, resolved to offsets after assembly.
+struct LoopLabels {
+    ordinal: usize,
+    head: usize,
+    exit: usize,
+    iter_slot: usize,
+    count_slot: usize,
 }
 
 /// Peephole-fused multi-statement pattern recognized in a flattened `StoreWorldStmt` sequence.
@@ -3141,11 +3186,12 @@ impl SuperoptCodeStream {
     }
 
     /// Assemble with exact iterative `rel8`/`rel32` branch relaxation!
+    /// The text bytes and the offset of every label.
     fn assemble(
         mut self,
         simd_sites: &mut [SuperoptSimdSite],
         stats: &mut SuperoptPassStats,
-    ) -> Result<Vec<u8>, CallError> {
+    ) -> Result<(Vec<u8>, Vec<usize>), CallError> {
         self.flush();
         let n_items = self.items.len();
         // Start optimistically with short 2-byte branches and widen any out-of-range branch monotonically
@@ -3249,7 +3295,7 @@ impl SuperoptCodeStream {
                 }
             }
         }
-        Ok(out)
+        Ok((out, label_offsets))
     }
 }
 
@@ -3264,6 +3310,8 @@ struct SuperoptEmitter<'a> {
     simd_sites: Vec<SuperoptSimdSite>,
     loop_ord: usize,
     loop_exit: Option<usize>,
+    /// Scalar loops emitted for `ForLoop` statements, for the location report.
+    loops: Vec<LoopLabels>,
 }
 
 impl<'a> SuperoptEmitter<'a> {
@@ -3275,6 +3323,7 @@ impl<'a> SuperoptEmitter<'a> {
             simd_sites: Vec::new(),
             loop_ord: 0,
             loop_exit: None,
+            loops: Vec::new(),
         }
     }
 
@@ -3765,13 +3814,14 @@ impl<'a> SuperoptEmitter<'a> {
         self.code.emit_jcc(0x82, fallback_lbl); // jb fallback_lbl
     }
 
-    /// Emit a scalar `ForLoop` (used for non-SIMD loops and runtime alias fallbacks).
+    /// Emit a scalar `ForLoop` (used for non-SIMD loops and runtime alias fallbacks);
+    /// returns its head and exit labels.
     fn emit_scalar_for_loop(
         &mut self,
         count_slot: usize,
         iter_slot: usize,
         body: &StoreWorldStmt,
-    ) -> Result<(), CallError> {
+    ) -> Result<(usize, usize), CallError> {
         let iter_loc = self.loc(iter_slot)?;
         match iter_loc {
             SlotLoc::Reg(ir) => emit_mov_imm(&mut self.code.cur, ir, 0, &mut self.stats),
@@ -3810,7 +3860,7 @@ impl<'a> SuperoptEmitter<'a> {
         }
         self.code.emit_jmp(head_lbl);
         self.code.bind_label(exit_lbl);
-        Ok(())
+        Ok((head_lbl, exit_lbl))
     }
 
     fn emit_simd_for_loop(
@@ -4666,7 +4716,15 @@ impl<'a> SuperoptEmitter<'a> {
                 if let Some(simd_plan) = self.plan.simd_loops.get(&ord).copied() {
                     self.emit_simd_for_loop(simd_plan, *count_slot, *iter_slot, body)
                 } else {
-                    self.emit_scalar_for_loop(*count_slot, *iter_slot, body)
+                    let (head, exit) = self.emit_scalar_for_loop(*count_slot, *iter_slot, body)?;
+                    self.loops.push(LoopLabels {
+                        ordinal: ord,
+                        head,
+                        exit,
+                        iter_slot: *iter_slot,
+                        count_slot: *count_slot,
+                    });
+                    Ok(())
                 }
             }
 
@@ -4759,6 +4817,8 @@ pub fn compile_store_world_superopt(
     }
 
     emitter.emit_stmt(prog.body())?;
+    let epilogue_lbl = emitter.code.new_label();
+    emitter.code.bind_label(epilogue_lbl);
 
     // Epilogue
     emitter.load_slot_into(prog.ret_slot(), Gpr::Rax)?;
@@ -4773,7 +4833,24 @@ pub fn compile_store_world_superopt(
 
     let mut simd_sites = emitter.simd_sites;
     let mut stats = emitter.stats;
-    let text_bytes = emitter.code.assemble(&mut simd_sites, &mut stats)?;
+    let loop_labels = emitter.loops;
+    let (text_bytes, label_offsets) = emitter.code.assemble(&mut simd_sites, &mut stats)?;
+    let offset_of = |label: usize| {
+        label_offsets.get(label).copied().ok_or_else(|| {
+            CallError::new("E_SUPEROPT_LABEL", format!("label {label} was never bound"))
+        })
+    };
+    let epilogue_offset = offset_of(epilogue_lbl)?;
+    let mut loops = Vec::with_capacity(loop_labels.len());
+    for l in &loop_labels {
+        loops.push(EmittedLoop {
+            ordinal: l.ordinal,
+            head_offset: offset_of(l.head)?,
+            exit_offset: offset_of(l.exit)?,
+            iter_slot: l.iter_slot,
+            count_slot: l.count_slot,
+        });
+    }
     let elf_bytes = package_linked_pic_elf64_so(prog.fn_name(), &text_bytes, &[])?;
     let text_blake3 = hash_pcc_text_bytes(&text_bytes);
     let raw_text_blake3 = blake3::hash(&text_bytes).to_hex().to_string();
@@ -4821,6 +4898,20 @@ pub fn compile_store_world_superopt(
         stats,
         simd_sites,
     };
+    let locations = location_report(
+        prog,
+        ImageFacts {
+            lowering: "superopt",
+            raw_text_blake3: raw_text_blake3.clone(),
+            text_bytes: superopt_len,
+            saved_callee_regs: saved_callee_regs.clone(),
+            frame_bytes: plan.frame_bytes,
+            epilogue_offset,
+        },
+        plan.slot_locs.iter().map(|&loc| loc.report_location()).collect(),
+        &loops,
+        &|slot| plan.slot_locs.get(slot).and_then(|&loc| loc.const_value()),
+    )?;
 
     Ok(SuperoptStoreWorldArtifact {
         fn_name: prog.fn_name().to_string(),
@@ -4836,6 +4927,7 @@ pub fn compile_store_world_superopt(
         raw_text_blake3,
         elf_blake3,
         witness,
+        locations,
         text_bytes,
         elf_bytes,
     })
@@ -4853,6 +4945,7 @@ pub fn compile_store_world_ssa_superopt(
         if custom != art.fn_name {
             art.fn_name = custom.to_string();
             art.witness.fn_name = custom.to_string();
+            art.locations.fn_name = custom.to_string();
             art.elf_bytes = package_linked_pic_elf64_so(custom, &art.text_bytes, &[])?;
             art.elf_blake3 = blake3::hash(&art.elf_bytes).to_hex().to_string();
         }

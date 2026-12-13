@@ -40,22 +40,10 @@ private theorem top_val {m : Nat} (hm : m < 2^30) (h1 : 1 ≤ m) :
   rw [show (2^64 - 1 + m) % 2^64 = m - 1 by omega]
   rw [Nat.mod_eq_of_lt (show (m - 1) % 64 < 2^64 by omega)]
 
-private theorem byte_off (b : UInt8) : evalShiftOp .shl (byteW b) 3 = w (8 * b.toNat) := by
-  rw [byteW_w, shl_w (by decide) (by have := b.toNat_lt; omega)]
-  congr 1
-  omega
-
-private theorem line_off {l : Nat} (hl : l < 2^30) : evalShiftOp .shl (w l) 6 = w (64 * l) := by
-  rw [shl_w (by decide) (by omega)]
-  congr 1
-  omega
-
 private theorem mul32 {W : Nat} (hW : W < 2^30) : w W * 0x20#64 = w (32 * W) := by
   apply BitVec.eq_of_toNat_eq
   simp [w, BitVec.toNat_mul]
   rw [Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega), Nat.mul_comm]
-
-private theorem disj {i j : Nat} (h : i ≠ j) : 8*i + 8 ≤ 8*j ∨ 8*j + 8 ≤ 8*i := by omega
 
 /-! ### The kept part of the state -/
 
@@ -154,18 +142,6 @@ private structure Py (a : Call) (j : Nat) (s : Cpu) : Prop extends Base a s wher
   le : j ≤ a.n
   r11 : s.r .r11 = w j
   zero : ∀ b, (b ∈ a.x ∨ b ∈ a.y.take j) → loadBytes s.scratch (8 * b.toNat) 8 = some 0
-
-private theorem fits_byte (b : UInt8) (m : Nat) : 8 * b.toNat + 8 ≤ 2048 + 40 * m := by
-  have := b.toNat_lt; omega
-
-/-- Zeroing the word of `c` keeps every other zero word. -/
-private theorem zero_word (buf : Buf) (c : UInt8) (sz : 8 * c.toNat + 8 ≤ buf.size)
-    (b : UInt8) (old : b ≠ c → loadBytes buf (8 * b.toNat) 8 = some 0) :
-    loadBytes (writeBytes (8 * c.toNat) 0 8 buf) (8 * b.toNat) 8 = some 0 := by
-  by_cases e : b = c
-  · subst e; exact roundtrip8 _ _ _ sz
-  · rw [preserve _ _ _ _ _ _ (disj (fun h => e (UInt8.toNat_inj.mp (by omega))))]
-    exact old e
 
 private theorem px_start {a : Call} {s : Cpu} (h : Base a s) (pc : s.pc = 247) :
     Path layout a 1 s (s0f7 a s) ∧ Px a 0 (s0f7 a s) := by
@@ -440,29 +416,6 @@ private theorem full143 {a : Call} {s : Cpu} (hv : valid layout a = true) (h : B
     (s143_keep a s .r15 (by decide) (by decide) (by decide)) (s143_stack a s)
     (by rw [s143_scratch]), s143_pc a s, Nat.zero_le _, by rw [s143_r11], ?_, by simp⟩⟩
   rw [s143_rdi, h.ws.val, mul32 (by have := ws_lt hv; omega)]
-
-private theorem zero_after (buf : Buf) (o q : Nat) (ho : o % 8 = 0) (sz : o + 8 ≤ buf.size)
-    (old : 8 * q ≠ o → loadBytes buf (8 * q) 8 = some 0) :
-    loadBytes (writeBytes o 0 8 buf) (8 * q) 8 = some 0 := by
-  by_cases e : 8 * q = o
-  · subst e; exact roundtrip8 _ _ _ sz
-  · rw [preserve _ _ _ _ _ _ (by omega)]
-    exact old e
-
-private theorem line_zero (buf : Buf) (l : Nat) (sz : 64 * l + 64 ≤ buf.size)
-    (old : ∀ q, q < 8 * l → loadBytes buf (8 * q) 8 = some 0) (q : Nat) (hq : q < 8 * (l + 1)) :
-    loadBytes (writeBytes (64*l+56) 0 8 (writeBytes (64*l+48) 0 8 (writeBytes (64*l+40) 0 8
-      (writeBytes (64*l+32) 0 8 (writeBytes (64*l+24) 0 8 (writeBytes (64*l+16) 0 8
-      (writeBytes (64*l+8) 0 8 (writeBytes (64*l) 0 8 buf)))))))) (8 * q) 8 = some 0 := by
-  apply zero_after _ _ _ (by omega) (by simp only [writeBytes_size]; omega); intro _
-  apply zero_after _ _ _ (by omega) (by simp only [writeBytes_size]; omega); intro _
-  apply zero_after _ _ _ (by omega) (by simp only [writeBytes_size]; omega); intro _
-  apply zero_after _ _ _ (by omega) (by simp only [writeBytes_size]; omega); intro _
-  apply zero_after _ _ _ (by omega) (by simp only [writeBytes_size]; omega); intro _
-  apply zero_after _ _ _ (by omega) (by simp only [writeBytes_size]; omega); intro _
-  apply zero_after _ _ _ (by omega) (by simp only [writeBytes_size]; omega); intro _
-  apply zero_after _ _ _ (by omega) (by omega); intro _
-  exact old q (by omega)
 
 /-- One of the seven stores of zero at \`r8 + D\` (0x163 .. 0x187). -/
 private theorem zst {a : Call} {s : Cpu} {PC NX off : Nat} {D : W} (f : Call → Cpu → Cpu)

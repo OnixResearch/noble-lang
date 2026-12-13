@@ -122,6 +122,49 @@ def storeHeap (a : Call) (s : Cpu) (addr v : W) (byteOp : Bool) : Cpu :=
     {s with scratch := writeBytes (j-start) v n s.scratch}
   else {s with ok := false}
 
+/-- `n` little-endian input bytes from offset `i`. -/
+def loadInput (a : Call) (i : Nat) : Nat → Option W
+  | 0 => some 0
+  | k+1 => do
+    let b ← a.input[i+k]?
+    let prev ← loadInput a i k
+    return prev ||| (b.toBitVec.setWidth 64 <<< (8*k))
+
+/-- An `n`-byte little-endian read from the call's regions: the two header
+qwords, input reads of at most four bytes, scratch reads of any width.
+`loadHeap` is the one- and eight-byte case (`loadAt_byte`, `loadAt_qword`). -/
+def loadAt (a : Call) (s : Cpu) (addr : W) (n : Nat) : Option W :=
+  let j := addr.toNat
+  let ctx := a.ctx.toNat
+  if n == 8 && j == ctx then some (BitVec.ofNat 64 a.xo)
+  else if n == 8 && j == ctx+8 then some (BitVec.ofNat 64 a.yo)
+  else if n ≤ 4 && a.io.toNat ≤ j && j < a.io.toNat + a.input.size then
+    loadInput a (j-a.io.toNat) n
+  else if ctx+16 ≤ j then loadBytes s.scratch (j-(ctx+16)) n
+  else none
+
+/-- An `n`-byte little-endian write; only scratch is writable. `storeHeap` is
+the one- and eight-byte case (`storeAt_legacy`). -/
+def storeAt (a : Call) (s : Cpu) (addr v : W) (n : Nat) : Cpu :=
+  let start := a.ctx.toNat + 16
+  let j := addr.toNat
+  if start ≤ j && j+n ≤ start + s.scratch.size then
+    {s with scratch := writeBytes (j-start) v n s.scratch}
+  else {s with ok := false}
+
+theorem loadAt_qword (a : Call) (s : Cpu) (addr : W) : loadAt a s addr 8 = loadHeap a s addr false := by
+  simp [loadAt, loadHeap]
+
+theorem loadAt_byte (a : Call) (s : Cpu) (addr : W) : loadAt a s addr 1 = loadHeap a s addr true := by
+  simp only [loadAt, loadHeap]
+  by_cases hr : a.io.toNat ≤ addr.toNat ∧ addr.toNat < a.io.toNat + a.input.size
+  · simp only [hr, loadInput]
+    cases a.input[addr.toNat - a.io.toNat]? <;> simp
+  · simp [hr]
+
+theorem storeAt_legacy (a : Call) (s : Cpu) (addr v : W) (b : Bool) :
+    storeAt a s addr v (if b then 1 else 8) = storeHeap a s addr v b := rfl
+
 def branch (s : Cpu) (d : BitVec 32) : Cpu :=
   match applyRel32 s.pc d with
   | some pc => {s with pc}
@@ -184,6 +227,11 @@ def step (L : Layout) (a : Call) (s : Cpu) : Inst → Cpu
       let d := (-p.disp).toNat
       save (requireB s (inFrame L a s d)) (48+d) (s.r r)
     else storeHeap a s (effective s p) (s.r r) byteOp
+  | .loadZ wd r p =>
+    let v := loadAt a s (effective s p) wd.bytes
+    put (requireB s v.isSome) r (v.getD 0)
+  | .storeN wd p r => storeAt a s (effective s p) (s.r r) wd.bytes
+  | .mov32 r q => put s r (((s.r q).setWidth 32).setWidth 64)
 
 /-- Compact the finite register and stack maps across backedges. No branch
 may read an unaligned or out-of-frame entry. -/

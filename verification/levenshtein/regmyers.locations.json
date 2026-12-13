@@ -1,0 +1,1747 @@
+{
+  "schema": "noble-store-world-locations/v1",
+  "trust_role": "untrusted_compiler_zero_lean_emission",
+  "lowering": "regalloc",
+  "fn_name": "noble_levenshtein",
+  "ssa_blake3": "4913504a2af01f535fe722fe12f345b64356da7bf07f6b281e26bb6da21c4edb",
+  "raw_text_blake3": "1da486741898a38b3f38c9661f62144df47f75afd67c4a95fcd599363953630d",
+  "text_bytes": 2195,
+  "saved_callee_regs": [
+    "rbx",
+    "r12",
+    "r13",
+    "r14",
+    "r15"
+  ],
+  "frame_pointer": true,
+  "frame_bytes": 128,
+  "arity": 4,
+  "ret_slot": 22,
+  "epilogue_offset": 2173,
+  "slots": [
+    {
+      "slot": 0,
+      "kind": "reg",
+      "reg": "r8"
+    },
+    {
+      "slot": 1,
+      "kind": "reg",
+      "reg": "r9"
+    },
+    {
+      "slot": 2,
+      "kind": "reg",
+      "reg": "r11"
+    },
+    {
+      "slot": 3,
+      "kind": "stack",
+      "rbp_offset": 88
+    },
+    {
+      "slot": 4,
+      "kind": "const",
+      "value": 0
+    },
+    {
+      "slot": 5,
+      "kind": "const",
+      "value": 1
+    },
+    {
+      "slot": 6,
+      "kind": "const",
+      "value": 2
+    },
+    {
+      "slot": 7,
+      "kind": "const",
+      "value": 3
+    },
+    {
+      "slot": 8,
+      "kind": "const",
+      "value": 4
+    },
+    {
+      "slot": 9,
+      "kind": "const",
+      "value": 6
+    },
+    {
+      "slot": 10,
+      "kind": "const",
+      "value": 8
+    },
+    {
+      "slot": 11,
+      "kind": "const",
+      "value": 11
+    },
+    {
+      "slot": 12,
+      "kind": "const",
+      "value": 16
+    },
+    {
+      "slot": 13,
+      "kind": "const",
+      "value": 24
+    },
+    {
+      "slot": 14,
+      "kind": "const",
+      "value": 63
+    },
+    {
+      "slot": 15,
+      "kind": "const",
+      "value": 48
+    },
+    {
+      "slot": 16,
+      "kind": "const",
+      "value": 64
+    },
+    {
+      "slot": 17,
+      "kind": "const",
+      "value": 1073741823
+    },
+    {
+      "slot": 18,
+      "kind": "const",
+      "value": 18446744073709551615
+    },
+    {
+      "slot": 19,
+      "kind": "reg",
+      "reg": "r10"
+    },
+    {
+      "slot": 20,
+      "kind": "reg",
+      "reg": "rbx"
+    },
+    {
+      "slot": 21,
+      "kind": "reg",
+      "reg": "r12"
+    },
+    {
+      "slot": 22,
+      "kind": "stack",
+      "rbp_offset": 128
+    },
+    {
+      "slot": 23,
+      "kind": "folded"
+    },
+    {
+      "slot": 24,
+      "kind": "reg",
+      "reg": "r10"
+    },
+    {
+      "slot": 25,
+      "kind": "reg",
+      "reg": "r12"
+    },
+    {
+      "slot": 26,
+      "kind": "reg",
+      "reg": "rbx"
+    },
+    {
+      "slot": 27,
+      "kind": "stack",
+      "rbp_offset": 96
+    },
+    {
+      "slot": 28,
+      "kind": "stack",
+      "rbp_offset": 24
+    },
+    {
+      "slot": 29,
+      "kind": "folded"
+    },
+    {
+      "slot": 30,
+      "kind": "reg",
+      "reg": "r13"
+    },
+    {
+      "slot": 31,
+      "kind": "reg",
+      "reg": "r12"
+    },
+    {
+      "slot": 32,
+      "kind": "reg",
+      "reg": "r8"
+    },
+    {
+      "slot": 33,
+      "kind": "reg",
+      "reg": "r10"
+    },
+    {
+      "slot": 34,
+      "kind": "reg",
+      "reg": "r9"
+    },
+    {
+      "slot": 35,
+      "kind": "reg",
+      "reg": "r8"
+    },
+    {
+      "slot": 36,
+      "kind": "stack",
+      "rbp_offset": 32
+    },
+    {
+      "slot": 37,
+      "kind": "reg",
+      "reg": "r8"
+    },
+    {
+      "slot": 38,
+      "kind": "stack",
+      "rbp_offset": 112
+    },
+    {
+      "slot": 39,
+      "kind": "folded"
+    },
+    {
+      "slot": 40,
+      "kind": "reg",
+      "reg": "r8"
+    },
+    {
+      "slot": 41,
+      "kind": "reg",
+      "reg": "r9"
+    },
+    {
+      "slot": 42,
+      "kind": "reg",
+      "reg": "r10"
+    },
+    {
+      "slot": 43,
+      "kind": "reg",
+      "reg": "r8"
+    },
+    {
+      "slot": 44,
+      "kind": "reg",
+      "reg": "r9"
+    },
+    {
+      "slot": 45,
+      "kind": "reg",
+      "reg": "r10"
+    },
+    {
+      "slot": 46,
+      "kind": "reg",
+      "reg": "r12"
+    },
+    {
+      "slot": 47,
+      "kind": "reg",
+      "reg": "r13"
+    },
+    {
+      "slot": 48,
+      "kind": "reg",
+      "reg": "r14"
+    },
+    {
+      "slot": 49,
+      "kind": "reg",
+      "reg": "r15"
+    },
+    {
+      "slot": 50,
+      "kind": "reg",
+      "reg": "r9"
+    },
+    {
+      "slot": 51,
+      "kind": "reg",
+      "reg": "r10"
+    },
+    {
+      "slot": 52,
+      "kind": "reg",
+      "reg": "r8"
+    },
+    {
+      "slot": 53,
+      "kind": "stack",
+      "rbp_offset": 72
+    },
+    {
+      "slot": 54,
+      "kind": "folded"
+    },
+    {
+      "slot": 55,
+      "kind": "reg",
+      "reg": "r8"
+    },
+    {
+      "slot": 56,
+      "kind": "reg",
+      "reg": "r15"
+    },
+    {
+      "slot": 57,
+      "kind": "reg",
+      "reg": "r8"
+    },
+    {
+      "slot": 58,
+      "kind": "reg",
+      "reg": "r10"
+    },
+    {
+      "slot": 59,
+      "kind": "reg",
+      "reg": "r9"
+    },
+    {
+      "slot": 60,
+      "kind": "reg",
+      "reg": "r10"
+    },
+    {
+      "slot": 61,
+      "kind": "reg",
+      "reg": "r12"
+    },
+    {
+      "slot": 62,
+      "kind": "reg",
+      "reg": "r13"
+    },
+    {
+      "slot": 63,
+      "kind": "reg",
+      "reg": "r8"
+    },
+    {
+      "slot": 64,
+      "kind": "reg",
+      "reg": "r12"
+    },
+    {
+      "slot": 65,
+      "kind": "reg",
+      "reg": "r9"
+    },
+    {
+      "slot": 66,
+      "kind": "reg",
+      "reg": "r10"
+    },
+    {
+      "slot": 67,
+      "kind": "reg",
+      "reg": "r13"
+    },
+    {
+      "slot": 68,
+      "kind": "reg",
+      "reg": "r10"
+    },
+    {
+      "slot": 69,
+      "kind": "reg",
+      "reg": "r13"
+    },
+    {
+      "slot": 70,
+      "kind": "reg",
+      "reg": "r14"
+    },
+    {
+      "slot": 71,
+      "kind": "stack",
+      "rbp_offset": 8
+    },
+    {
+      "slot": 72,
+      "kind": "stack",
+      "rbp_offset": 16
+    },
+    {
+      "slot": 73,
+      "kind": "reg",
+      "reg": "r14"
+    },
+    {
+      "slot": 74,
+      "kind": "reg",
+      "reg": "r10"
+    },
+    {
+      "slot": 75,
+      "kind": "stack",
+      "rbp_offset": 8
+    },
+    {
+      "slot": 76,
+      "kind": "stack",
+      "rbp_offset": 16
+    },
+    {
+      "slot": 77,
+      "kind": "reg",
+      "reg": "r14"
+    },
+    {
+      "slot": 78,
+      "kind": "stack",
+      "rbp_offset": 8
+    },
+    {
+      "slot": 79,
+      "kind": "stack",
+      "rbp_offset": 16
+    },
+    {
+      "slot": 80,
+      "kind": "stack",
+      "rbp_offset": 40
+    },
+    {
+      "slot": 81,
+      "kind": "stack",
+      "rbp_offset": 8
+    },
+    {
+      "slot": 82,
+      "kind": "reg",
+      "reg": "r14"
+    },
+    {
+      "slot": 83,
+      "kind": "stack",
+      "rbp_offset": 8
+    },
+    {
+      "slot": 84,
+      "kind": "reg",
+      "reg": "r10"
+    },
+    {
+      "slot": 85,
+      "kind": "reg",
+      "reg": "r13"
+    },
+    {
+      "slot": 86,
+      "kind": "reg",
+      "reg": "r8"
+    },
+    {
+      "slot": 87,
+      "kind": "reg",
+      "reg": "r9"
+    },
+    {
+      "slot": 88,
+      "kind": "reg",
+      "reg": "r10"
+    },
+    {
+      "slot": 89,
+      "kind": "reg",
+      "reg": "r12"
+    },
+    {
+      "slot": 90,
+      "kind": "reg",
+      "reg": "r13"
+    },
+    {
+      "slot": 91,
+      "kind": "reg",
+      "reg": "r12"
+    },
+    {
+      "slot": 92,
+      "kind": "reg",
+      "reg": "r14"
+    },
+    {
+      "slot": 93,
+      "kind": "reg",
+      "reg": "r9"
+    },
+    {
+      "slot": 94,
+      "kind": "reg",
+      "reg": "r10"
+    },
+    {
+      "slot": 95,
+      "kind": "reg",
+      "reg": "r12"
+    },
+    {
+      "slot": 96,
+      "kind": "reg",
+      "reg": "r8"
+    },
+    {
+      "slot": 97,
+      "kind": "reg",
+      "reg": "r9"
+    },
+    {
+      "slot": 98,
+      "kind": "reg",
+      "reg": "r8"
+    },
+    {
+      "slot": 99,
+      "kind": "reg",
+      "reg": "r10"
+    },
+    {
+      "slot": 100,
+      "kind": "reg",
+      "reg": "r11"
+    },
+    {
+      "slot": 101,
+      "kind": "folded"
+    },
+    {
+      "slot": 102,
+      "kind": "reg",
+      "reg": "r11"
+    },
+    {
+      "slot": 103,
+      "kind": "reg",
+      "reg": "r10"
+    },
+    {
+      "slot": 104,
+      "kind": "reg",
+      "reg": "r8"
+    },
+    {
+      "slot": 105,
+      "kind": "reg",
+      "reg": "r10"
+    },
+    {
+      "slot": 106,
+      "kind": "reg",
+      "reg": "rbx"
+    },
+    {
+      "slot": 107,
+      "kind": "reg",
+      "reg": "r12"
+    },
+    {
+      "slot": 108,
+      "kind": "reg",
+      "reg": "r8"
+    },
+    {
+      "slot": 109,
+      "kind": "reg",
+      "reg": "r13"
+    },
+    {
+      "slot": 110,
+      "kind": "reg",
+      "reg": "r10"
+    },
+    {
+      "slot": 111,
+      "kind": "reg",
+      "reg": "r14"
+    },
+    {
+      "slot": 112,
+      "kind": "reg",
+      "reg": "r15"
+    },
+    {
+      "slot": 113,
+      "kind": "stack",
+      "rbp_offset": 8
+    },
+    {
+      "slot": 114,
+      "kind": "stack",
+      "rbp_offset": 16
+    },
+    {
+      "slot": 115,
+      "kind": "stack",
+      "rbp_offset": 40
+    },
+    {
+      "slot": 116,
+      "kind": "stack",
+      "rbp_offset": 48
+    },
+    {
+      "slot": 117,
+      "kind": "stack",
+      "rbp_offset": 8
+    },
+    {
+      "slot": 118,
+      "kind": "reg",
+      "reg": "rbx"
+    },
+    {
+      "slot": 119,
+      "kind": "stack",
+      "rbp_offset": 16
+    },
+    {
+      "slot": 120,
+      "kind": "reg",
+      "reg": "rbx"
+    },
+    {
+      "slot": 121,
+      "kind": "reg",
+      "reg": "r13"
+    },
+    {
+      "slot": 122,
+      "kind": "stack",
+      "rbp_offset": 8
+    },
+    {
+      "slot": 123,
+      "kind": "reg",
+      "reg": "r8"
+    },
+    {
+      "slot": 124,
+      "kind": "stack",
+      "rbp_offset": 8
+    },
+    {
+      "slot": 125,
+      "kind": "stack",
+      "rbp_offset": 16
+    },
+    {
+      "slot": 126,
+      "kind": "stack",
+      "rbp_offset": 48
+    },
+    {
+      "slot": 127,
+      "kind": "reg",
+      "reg": "rbx"
+    },
+    {
+      "slot": 128,
+      "kind": "reg",
+      "reg": "r13"
+    },
+    {
+      "slot": 129,
+      "kind": "reg",
+      "reg": "rbx"
+    },
+    {
+      "slot": 130,
+      "kind": "reg",
+      "reg": "r13"
+    },
+    {
+      "slot": 131,
+      "kind": "reg",
+      "reg": "r8"
+    },
+    {
+      "slot": 132,
+      "kind": "reg",
+      "reg": "rbx"
+    },
+    {
+      "slot": 133,
+      "kind": "reg",
+      "reg": "r13"
+    },
+    {
+      "slot": 134,
+      "kind": "reg",
+      "reg": "rbx"
+    },
+    {
+      "slot": 135,
+      "kind": "reg",
+      "reg": "r13"
+    },
+    {
+      "slot": 136,
+      "kind": "reg",
+      "reg": "rbx"
+    },
+    {
+      "slot": 137,
+      "kind": "reg",
+      "reg": "r12"
+    },
+    {
+      "slot": 138,
+      "kind": "reg",
+      "reg": "r13"
+    },
+    {
+      "slot": 139,
+      "kind": "reg",
+      "reg": "r12"
+    },
+    {
+      "slot": 140,
+      "kind": "reg",
+      "reg": "r13"
+    },
+    {
+      "slot": 141,
+      "kind": "reg",
+      "reg": "r10"
+    },
+    {
+      "slot": 142,
+      "kind": "reg",
+      "reg": "rbx"
+    },
+    {
+      "slot": 143,
+      "kind": "reg",
+      "reg": "r10"
+    },
+    {
+      "slot": 144,
+      "kind": "reg",
+      "reg": "r14"
+    },
+    {
+      "slot": 145,
+      "kind": "reg",
+      "reg": "rbx"
+    },
+    {
+      "slot": 146,
+      "kind": "reg",
+      "reg": "r10"
+    },
+    {
+      "slot": 147,
+      "kind": "reg",
+      "reg": "rbx"
+    },
+    {
+      "slot": 148,
+      "kind": "reg",
+      "reg": "r12"
+    },
+    {
+      "slot": 149,
+      "kind": "reg",
+      "reg": "rbx"
+    },
+    {
+      "slot": 150,
+      "kind": "reg",
+      "reg": "r13"
+    },
+    {
+      "slot": 151,
+      "kind": "reg",
+      "reg": "rbx"
+    },
+    {
+      "slot": 152,
+      "kind": "reg",
+      "reg": "r12"
+    },
+    {
+      "slot": 153,
+      "kind": "stack",
+      "rbp_offset": 80
+    },
+    {
+      "slot": 154,
+      "kind": "stack",
+      "rbp_offset": 120
+    },
+    {
+      "slot": 155,
+      "kind": "stack",
+      "rbp_offset": 32
+    },
+    {
+      "slot": 156,
+      "kind": "stack",
+      "rbp_offset": 40
+    },
+    {
+      "slot": 157,
+      "kind": "stack",
+      "rbp_offset": 48
+    },
+    {
+      "slot": 158,
+      "kind": "stack",
+      "rbp_offset": 104
+    },
+    {
+      "slot": 159,
+      "kind": "reg",
+      "reg": "r8"
+    },
+    {
+      "slot": 160,
+      "kind": "reg",
+      "reg": "r11"
+    },
+    {
+      "slot": 161,
+      "kind": "reg",
+      "reg": "r13"
+    },
+    {
+      "slot": 162,
+      "kind": "reg",
+      "reg": "r10"
+    },
+    {
+      "slot": 163,
+      "kind": "reg",
+      "reg": "r11"
+    },
+    {
+      "slot": 164,
+      "kind": "reg",
+      "reg": "rbx"
+    },
+    {
+      "slot": 165,
+      "kind": "reg",
+      "reg": "r8"
+    },
+    {
+      "slot": 166,
+      "kind": "reg",
+      "reg": "r14"
+    },
+    {
+      "slot": 167,
+      "kind": "reg",
+      "reg": "r15"
+    },
+    {
+      "slot": 168,
+      "kind": "stack",
+      "rbp_offset": 8
+    },
+    {
+      "slot": 169,
+      "kind": "stack",
+      "rbp_offset": 16
+    },
+    {
+      "slot": 170,
+      "kind": "reg",
+      "reg": "r12"
+    },
+    {
+      "slot": 171,
+      "kind": "stack",
+      "rbp_offset": 56
+    },
+    {
+      "slot": 172,
+      "kind": "stack",
+      "rbp_offset": 16
+    },
+    {
+      "slot": 173,
+      "kind": "stack",
+      "rbp_offset": 64
+    },
+    {
+      "slot": 174,
+      "kind": "stack",
+      "rbp_offset": 56
+    },
+    {
+      "slot": 175,
+      "kind": "reg",
+      "reg": "r12"
+    },
+    {
+      "slot": 176,
+      "kind": "reg",
+      "reg": "rbx"
+    },
+    {
+      "slot": 177,
+      "kind": "stack",
+      "rbp_offset": 16
+    },
+    {
+      "slot": 178,
+      "kind": "reg",
+      "reg": "rbx"
+    },
+    {
+      "slot": 179,
+      "kind": "reg",
+      "reg": "r15"
+    },
+    {
+      "slot": 180,
+      "kind": "reg",
+      "reg": "r12"
+    },
+    {
+      "slot": 181,
+      "kind": "reg",
+      "reg": "r8"
+    },
+    {
+      "slot": 182,
+      "kind": "reg",
+      "reg": "r12"
+    },
+    {
+      "slot": 183,
+      "kind": "stack",
+      "rbp_offset": 16
+    },
+    {
+      "slot": 184,
+      "kind": "reg",
+      "reg": "rbx"
+    },
+    {
+      "slot": 185,
+      "kind": "reg",
+      "reg": "r12"
+    },
+    {
+      "slot": 186,
+      "kind": "reg",
+      "reg": "rbx"
+    },
+    {
+      "slot": 187,
+      "kind": "reg",
+      "reg": "r12"
+    },
+    {
+      "slot": 188,
+      "kind": "reg",
+      "reg": "r11"
+    },
+    {
+      "slot": 189,
+      "kind": "reg",
+      "reg": "r8"
+    },
+    {
+      "slot": 190,
+      "kind": "reg",
+      "reg": "rbx"
+    },
+    {
+      "slot": 191,
+      "kind": "reg",
+      "reg": "r12"
+    },
+    {
+      "slot": 192,
+      "kind": "reg",
+      "reg": "r14"
+    },
+    {
+      "slot": 193,
+      "kind": "reg",
+      "reg": "r15"
+    },
+    {
+      "slot": 194,
+      "kind": "stack",
+      "rbp_offset": 8
+    },
+    {
+      "slot": 195,
+      "kind": "reg",
+      "reg": "r15"
+    },
+    {
+      "slot": 196,
+      "kind": "stack",
+      "rbp_offset": 8
+    },
+    {
+      "slot": 197,
+      "kind": "reg",
+      "reg": "r15"
+    },
+    {
+      "slot": 198,
+      "kind": "reg",
+      "reg": "r11"
+    },
+    {
+      "slot": 199,
+      "kind": "stack",
+      "rbp_offset": 8
+    },
+    {
+      "slot": 200,
+      "kind": "reg",
+      "reg": "r11"
+    },
+    {
+      "slot": 201,
+      "kind": "reg",
+      "reg": "r12"
+    },
+    {
+      "slot": 202,
+      "kind": "reg",
+      "reg": "r8"
+    },
+    {
+      "slot": 203,
+      "kind": "reg",
+      "reg": "r15"
+    },
+    {
+      "slot": 204,
+      "kind": "reg",
+      "reg": "r8"
+    },
+    {
+      "slot": 205,
+      "kind": "stack",
+      "rbp_offset": 8
+    },
+    {
+      "slot": 206,
+      "kind": "reg",
+      "reg": "r15"
+    },
+    {
+      "slot": 207,
+      "kind": "reg",
+      "reg": "r8"
+    },
+    {
+      "slot": 208,
+      "kind": "reg",
+      "reg": "r11"
+    },
+    {
+      "slot": 209,
+      "kind": "reg",
+      "reg": "r12"
+    },
+    {
+      "slot": 210,
+      "kind": "reg",
+      "reg": "r11"
+    },
+    {
+      "slot": 211,
+      "kind": "reg",
+      "reg": "r15"
+    },
+    {
+      "slot": 212,
+      "kind": "reg",
+      "reg": "r11"
+    },
+    {
+      "slot": 213,
+      "kind": "reg",
+      "reg": "r12"
+    }
+  ],
+  "loops": [
+    {
+      "ordinal": 0,
+      "head_offset": 164,
+      "exit_offset": 216,
+      "iter_slot": 32,
+      "count_slot": 3,
+      "live_slots": [
+        3,
+        27,
+        30,
+        31,
+        32
+      ],
+      "exit_live_slots": [
+        3,
+        31
+      ],
+      "written_slots": [
+        31,
+        32,
+        33,
+        34
+      ]
+    },
+    {
+      "ordinal": 1,
+      "head_offset": 282,
+      "exit_offset": 321,
+      "iter_slot": 40,
+      "count_slot": 2,
+      "live_slots": [
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        16,
+        18,
+        26,
+        27,
+        28,
+        36,
+        38,
+        40
+      ],
+      "exit_live_slots": [
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        16,
+        18,
+        26,
+        27,
+        28,
+        36,
+        38
+      ],
+      "written_slots": [
+        40,
+        41,
+        42
+      ]
+    },
+    {
+      "ordinal": 2,
+      "head_offset": 324,
+      "exit_offset": 371,
+      "iter_slot": 43,
+      "count_slot": 3,
+      "live_slots": [
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        16,
+        18,
+        26,
+        27,
+        28,
+        36,
+        38,
+        43
+      ],
+      "exit_live_slots": [
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        16,
+        18,
+        26,
+        27,
+        28,
+        36,
+        38
+      ],
+      "written_slots": [
+        43,
+        44,
+        45
+      ]
+    },
+    {
+      "ordinal": 3,
+      "head_offset": 405,
+      "exit_offset": 483,
+      "iter_slot": 50,
+      "count_slot": 49,
+      "live_slots": [
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        18,
+        26,
+        27,
+        28,
+        36,
+        38,
+        46,
+        47,
+        48,
+        49,
+        50
+      ],
+      "exit_live_slots": [
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        16,
+        18,
+        26,
+        27,
+        28,
+        36,
+        38
+      ],
+      "written_slots": [
+        50,
+        51,
+        52
+      ]
+    },
+    {
+      "ordinal": 4,
+      "head_offset": 522,
+      "exit_offset": 582,
+      "iter_slot": 57,
+      "count_slot": 2,
+      "live_slots": [
+        2,
+        3,
+        5,
+        7,
+        14,
+        18,
+        26,
+        27,
+        28,
+        53,
+        56,
+        57
+      ],
+      "exit_live_slots": [
+        3,
+        5,
+        7,
+        14,
+        18,
+        27,
+        28,
+        53,
+        56
+      ],
+      "written_slots": [
+        57,
+        58,
+        59,
+        60,
+        61,
+        62
+      ]
+    },
+    {
+      "ordinal": 5,
+      "head_offset": 595,
+      "exit_offset": 826,
+      "iter_slot": 65,
+      "count_slot": 3,
+      "live_slots": [
+        3,
+        5,
+        7,
+        14,
+        18,
+        27,
+        28,
+        53,
+        56,
+        63,
+        64,
+        65
+      ],
+      "exit_live_slots": [
+        53
+      ],
+      "written_slots": [
+        53,
+        63,
+        64,
+        65,
+        66,
+        67,
+        68,
+        69,
+        70,
+        71,
+        72,
+        73,
+        74,
+        75,
+        76,
+        77,
+        78,
+        79,
+        80,
+        81,
+        82,
+        83,
+        84,
+        85
+      ]
+    },
+    {
+      "ordinal": 6,
+      "head_offset": 834,
+      "exit_offset": 928,
+      "iter_slot": 86,
+      "count_slot": 2,
+      "live_slots": [
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        18,
+        26,
+        27,
+        28,
+        36,
+        38,
+        53,
+        86
+      ],
+      "exit_live_slots": [
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        10,
+        11,
+        12,
+        13,
+        14,
+        18,
+        27,
+        28,
+        36,
+        38,
+        53
+      ],
+      "written_slots": [
+        86,
+        87,
+        88,
+        89,
+        90,
+        91,
+        92,
+        93,
+        94,
+        95
+      ]
+    },
+    {
+      "ordinal": 7,
+      "head_offset": 949,
+      "exit_offset": 998,
+      "iter_slot": 99,
+      "count_slot": 36,
+      "live_slots": [
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        10,
+        12,
+        13,
+        14,
+        18,
+        27,
+        28,
+        36,
+        38,
+        53,
+        97,
+        98,
+        99
+      ],
+      "exit_live_slots": [
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        10,
+        12,
+        13,
+        14,
+        18,
+        27,
+        28,
+        36,
+        38,
+        53,
+        97
+      ],
+      "written_slots": [
+        98,
+        99,
+        100
+      ]
+    },
+    {
+      "ordinal": 8,
+      "head_offset": 1012,
+      "exit_offset": 1479,
+      "iter_slot": 102,
+      "count_slot": 3,
+      "live_slots": [
+        3,
+        4,
+        5,
+        8,
+        10,
+        12,
+        13,
+        14,
+        18,
+        27,
+        28,
+        38,
+        53,
+        97,
+        102
+      ],
+      "exit_live_slots": [
+        53
+      ],
+      "written_slots": [
+        53,
+        102,
+        103,
+        104,
+        105,
+        106,
+        107,
+        108,
+        109,
+        110,
+        111,
+        112,
+        113,
+        114,
+        115,
+        116,
+        117,
+        118,
+        119,
+        120,
+        121,
+        122,
+        123,
+        124,
+        125,
+        126,
+        127,
+        128,
+        129,
+        130,
+        131,
+        132,
+        133,
+        134,
+        135,
+        136,
+        137,
+        138,
+        139,
+        140,
+        141,
+        142,
+        143,
+        144,
+        145,
+        146,
+        147,
+        148,
+        149,
+        150,
+        151,
+        152
+      ]
+    },
+    {
+      "ordinal": 9,
+      "head_offset": 1532,
+      "exit_offset": 2165,
+      "iter_slot": 158,
+      "count_slot": 3,
+      "live_slots": [
+        3,
+        4,
+        5,
+        10,
+        12,
+        14,
+        18,
+        27,
+        28,
+        38,
+        53,
+        97,
+        153,
+        154,
+        158
+      ],
+      "exit_live_slots": [
+        53
+      ],
+      "written_slots": [
+        53,
+        155,
+        156,
+        157,
+        158,
+        159,
+        160,
+        161,
+        162,
+        163,
+        164,
+        165,
+        166,
+        167,
+        168,
+        169,
+        170,
+        171,
+        172,
+        173,
+        174,
+        175,
+        176,
+        177,
+        178,
+        179,
+        180,
+        181,
+        182,
+        183,
+        184,
+        185,
+        186,
+        187,
+        188,
+        189,
+        190,
+        191,
+        192,
+        193,
+        194,
+        195,
+        196,
+        197,
+        198,
+        199,
+        200,
+        201,
+        202,
+        203,
+        204,
+        205,
+        206,
+        207,
+        208,
+        209,
+        210,
+        211,
+        212,
+        213
+      ]
+    },
+    {
+      "ordinal": 10,
+      "head_offset": 1603,
+      "exit_offset": 1902,
+      "iter_slot": 163,
+      "count_slot": 153,
+      "live_slots": [
+        3,
+        4,
+        5,
+        10,
+        12,
+        14,
+        18,
+        27,
+        28,
+        38,
+        53,
+        97,
+        153,
+        154,
+        155,
+        156,
+        157,
+        158,
+        161,
+        162,
+        163
+      ],
+      "exit_live_slots": [
+        3,
+        4,
+        5,
+        10,
+        12,
+        14,
+        18,
+        27,
+        28,
+        38,
+        53,
+        97,
+        153,
+        154,
+        155,
+        156,
+        157,
+        158,
+        161,
+        162
+      ],
+      "written_slots": [
+        155,
+        156,
+        157,
+        161,
+        162,
+        163,
+        164,
+        165,
+        166,
+        167,
+        168,
+        169,
+        170,
+        171,
+        172,
+        173,
+        174,
+        175,
+        176,
+        177,
+        178,
+        179,
+        180,
+        181,
+        182,
+        183,
+        184,
+        185,
+        186,
+        187
+      ]
+    }
+  ]
+}

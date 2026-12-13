@@ -23,13 +23,6 @@ private theorem ones8 : (0xff#8).signExtend 64 = BitVec.allOnes 64 := by decide
 
 private theorem ones32 : (0xffffffff#32).signExtend 64 = BitVec.allOnes 64 := by decide
 
-private theorem xor_lit (x : W) : x ^^^ 18446744073709551615#64 = ~~~x := by
-  rw [show (18446744073709551615#64 : W) = BitVec.allOnes 64 by decide]
-  apply BitVec.eq_of_getLsbD_eq
-  intro i hi
-  rw [BitVec.getLsbD_xor, BitVec.getLsbD_allOnes, BitVec.getLsbD_not]
-  simp [hi]
-
 private theorem xor_ones (x : W) : evalAluOp .bxor x ((0xff#8).signExtend 64) = ~~~x := by
   rw [ones8]; exact xor_lit x
 
@@ -62,12 +55,6 @@ private theorem disj {i j : Nat} (h : i ≠ j) : 8*i + 8 ≤ 8*j ∨ 8*j + 8 ≤
 
 /-! ### The model word -/
 
-/-- The single block with the given planes. -/
-private def blk (a : Call) (P M : W) : Block := ⟨a.x, 64 - a.m, ⟨P, M⟩⟩
-
-private theorem mask_blk (a : Call) (P M : W) (b : UInt8) :
-    mask (blk a P M) b = mask ⟨a.x, 64 - a.m, ⟨0, 0⟩⟩ b := rfl
-
 /-- What 0x215 .. 0x24c compute: the horizontal planes. -/
 private theorem horiz (P M eq : W) :
     evalAluOp .bor M (evalAluOp .bxor (evalAluOp .bor P (evalAluOp .bor (evalAluOp .bxor
@@ -93,23 +80,6 @@ private theorem vert (P M eq : W) (h : Plane) (pad : Nat) :
   · rfl
   · rw [show (BitVec.allOnes 64 : W) = 18446744073709551615#64 by decide, xor_lit]
     simp [BitVec.or_comm]
-
-/-- The outgoing edge of the single block is bit 63 of the horizontal planes. -/
-private theorem out63 (a : Call) (P M : W) (b : UInt8) (hm : 2 ≤ a.m) (hx : a.x.length = a.m)
-    (h64 : a.m ≤ 64) :
-    (update (blk a P M) first b).2 =
-      ⟨(horizontal ⟨P, M⟩ (mask (blk a P M) b) false).p.getLsbD 63,
-        (horizontal ⟨P, M⟩ (mask (blk a P M) b) false).m.getLsbD 63⟩ := by
-  have hl : (blk a P M).x.length = a.m := hx
-  have hp : (blk a P M).pad = 64 - a.m := rfl
-  unfold update
-  dsimp only
-  rw [hl]
-  split
-  · rw [show (blk a P M).v = ⟨P, M⟩ from rfl, show first.m = false from rfl, carryOut_eq_mh]
-  · obtain ⟨k, hk⟩ : ∃ k, a.m = k + 1 := ⟨a.m - 1, by omega⟩
-    rw [hk, incoming, hp, show 64 - a.m + k = 63 by omega]
-    rfl
 
 /-! ### The kept part of the state -/
 
@@ -150,11 +120,6 @@ private theorem One.m64 {a : Call} {s : Cpu} (h : One a s) : a.m ≤ 64 := by
   have := h.one; unfold words at this; omega
 
 /-! ### 0x192 and 0x1a5 -/
-
-/-- The table of the first `i` pattern bytes, for every letter that is read. -/
-private def Tab (a : Call) (i : Nat) (buf : Buf) : Prop :=
-  ∀ b, (48 ≤ a.n ∨ b ∈ a.x ∨ b ∈ a.y) →
-    loadBytes buf (8 * b.toNat) 8 = some (mask ⟨a.x.take i, 64 - a.m, ⟨0, 0⟩⟩ b)
 
 /-- At 0x1c3 after `i` pattern bytes. -/
 private structure Pop (a : Call) (i : Nat) (s : Cpu) : Prop extends One a s where
@@ -260,24 +225,6 @@ private theorem pop1cc {a : Call} {s : Cpu} {c : UInt8} {i : Nat} {old : W}
     s1cc_stack a s, ?_⟩
   rw [rdi, s1cc_scratch]
 
-/-- The new mask word of the letter just populated. -/
-private theorem tab_step {a : Call} {i : Nat} {c : UInt8} {buf : Buf} (hx : a.x.length = a.m)
-    (lt : i < a.m) (hc : a.x[i]? = some c) (tab : Tab a i buf) (sz : 2048 ≤ buf.size) :
-    Tab a (i+1) (writeBytes (8 * c.toNat)
-      (mask ⟨a.x.take i, 64 - a.m, ⟨0, 0⟩⟩ c ||| 1#64 <<< (64 - a.m) <<< i) 8 buf) := by
-  have take : a.x.take (i+1) = a.x.take i ++ [c] := by
-    rw [List.take_add_one, hc]; rfl
-  have len : (a.x.take i).length = i := by simp; omega
-  intro b which
-  by_cases e : b = c
-  · subst e
-    rw [roundtrip8 _ _ _ (by have := fits_byte b 0; omega), take, mask_snoc, len,
-      BitVec.shiftLeft_add]
-    simp
-  · rw [preserve _ _ _ _ _ _ (disj (fun hh => e (UInt8.toNat_inj.mp (by omega)))), tab b which,
-      take, mask_snoc]
-    simp [show (c == b) = false by simp; exact fun hh => e hh.symm]
-
 /-- One pattern byte ORs its bit into its letter's word. -/
 private theorem pop_step {a : Call} {i : Nat} {s : Cpu} (hv : valid layout a = true) (h : Pop a i s)
     (lt : i < a.m) : ∃ t, Path layout a 3 s t ∧ Pop a (i+1) t := by
@@ -325,7 +272,7 @@ private theorem pop_step {a : Call} {i : Nat} {s : Cpu} (hv : valid layout a = t
     exact h.score
   · show Tab a (i+1) (s1ef a s2).scratch
     rw [s1ef_scratch, scr₂, scr, r12]
-    exact tab_step hx lt hc h.tab (by rw [h.size]; omega)
+    exact tab_step1 hx lt hc h.tab (by rw [h.size]; omega)
 
 private theorem pop_run {a : Call} (hv : valid layout a = true) :
     ∀ (r i : Nat) (s : Cpu), a.m - i = r → Pop a i s →
@@ -395,31 +342,6 @@ private theorem pop_end {a : Call} {s : Cpu} (hv : valid layout a = true) (h : P
     show loadBytes (j1c3 a s).scratch _ 8 = _
     rw [j1c3_eq, s1c3_scratch, ← List.take_of_length_le (show a.x.length ≤ a.m by omega)]
     exact h.tab b (.inr (.inr mem))
-
-/-- The model side of one text byte. -/
-private theorem model_row {a : Call} {j : Nat} {P M : W} {b : UInt8} (hm : 2 ≤ a.m)
-    (hx : a.x.length = a.m) (h64 : a.m ≤ 64) (rows : Rows (a.y.take j) [] [blk a P M] a.x)
-    (hb : a.y[j]? = some b) :
-    Rows (a.y.take (j+1)) [] [blk a
-      (vertical ⟨P, M⟩ (horizontal ⟨P, M⟩ (mask ⟨a.x, 64 - a.m, ⟨0, 0⟩⟩ b) false)
-        (mask ⟨a.x, 64 - a.m, ⟨0, 0⟩⟩ b) first (64 - a.m)).p
-      (vertical ⟨P, M⟩ (horizontal ⟨P, M⟩ (mask ⟨a.x, 64 - a.m, ⟨0, 0⟩⟩ b) false)
-        (mask ⟨a.x, 64 - a.m, ⟨0, 0⟩⟩ b) first (64 - a.m)).m] a.x ∧
-      w (D a.x (a.y.take j)) +
-        w ((horizontal ⟨P, M⟩ (mask ⟨a.x, 64 - a.m, ⟨0, 0⟩⟩ b) false).p.getLsbD 63).toNat -
-        w ((horizontal ⟨P, M⟩ (mask ⟨a.x, 64 - a.m, ⟨0, 0⟩⟩ b) false).m.getLsbD 63).toNat =
-      w (D a.x (a.y.take (j+1))) := by
-  have take : a.y.take (j+1) = a.y.take j ++ [b] := by rw [List.take_add_one, hb]; rfl
-  have first_ok : Delta (D [] (a.y.take j)) (D [] (a.y.take j ++ [b])) first := by
-    simp [nil_D, Delta, first]
-  obtain ⟨next, delta⟩ := rows_advance b first rows first_ok
-  rw [take]
-  constructor
-  · exact next
-  · have out := out63 a P M b hm hx h64
-    simp only [NobleByteLev.advance] at delta
-    rw [out] at delta
-    exact score_step delta
 
 set_option maxHeartbeats 1000000 in
 /-- One text byte: the full single-word Myers step and the score update. -/

@@ -61,6 +61,25 @@ private theorem store_eq (a : BCall) (s : BCpu) (addr v : W) (byteOp : Bool) :
   rw [ite_cpu, writeBytes_eq]
   rfl
 
+private theorem loadInput_eq (a : BCall) (i : Nat) :
+    ∀ n, loadInput (callOf a) i n = NobleByteLev.Blocks.Native.loadInput a i n
+  | 0 => rfl
+  | n+1 => by rw [loadInput, NobleByteLev.Blocks.Native.loadInput, loadInput_eq a i n]; rfl
+
+private theorem loadAt_eq (a : BCall) (s : BCpu) (addr : W) (n : Nat) :
+    loadAt (callOf a) (cpuOf s) addr n = NobleByteLev.Blocks.Native.loadAt a s addr n := by
+  unfold loadAt NobleByteLev.Blocks.Native.loadAt
+  simp only [loadBytes_eq, loadInput_eq]
+  rfl
+
+private theorem storeAt_eq (a : BCall) (s : BCpu) (addr v : W) (n : Nat) :
+    storeAt (callOf a) (cpuOf s) addr v n =
+      cpuOf (NobleByteLev.Blocks.Native.storeAt a s addr v n) := by
+  unfold storeAt NobleByteLev.Blocks.Native.storeAt
+  dsimp only
+  rw [ite_cpu, writeBytes_eq]
+  rfl
+
 -- Blocks' `regOp` and `branch` are private; `show` states their bodies, which
 -- the kernel unfolds by definition.
 private theorem jmp_eq (a : BCall) (s : BCpu) (d : BitVec 32) :
@@ -111,6 +130,14 @@ theorem step_eq (a : BCall) (s : BCpu) (i : Inst) :
     split
     · rfl
     · exact store_eq a s _ _ byteOp
+  | loadZ wd r p =>
+    simp only [step, NobleByteLev.Blocks.Native.step]
+    rw [loadAt_eq]
+    rfl
+  | storeN wd p r =>
+    simp only [step, NobleByteLev.Blocks.Native.step]
+    exact storeAt_eq a s _ _ _
+  | mov32 => rfl
 
 theorem compact_eq (s : BCpu) :
     compact blocksLayout (cpuOf s) = cpuOf (NobleByteLev.Blocks.Native.compact s) := rfl

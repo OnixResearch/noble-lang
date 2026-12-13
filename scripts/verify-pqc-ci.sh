@@ -35,6 +35,11 @@
 #       Myers execution proofs over generated step equations, interpreter probes,
 #       and byte-identical regeneration of the generated modules. Bind the actual
 #       binary with workflows/noble-myers-native.ncl, not this node alone.
+#   --mode regmyers-native [--lean-bin-dir <DIR>]
+#       Regalloc Myers execution proofs over generated symbolic run summaries
+#       and the lowering's location skeleton, interpreter probes, and
+#       byte-identical regeneration of the generated modules. Bind the actual
+#       binary and location report with workflows/noble-regmyers-native.ncl.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -44,7 +49,7 @@ LEAN_BIN_DIR="${NOBLE_LEAN_BIN_DIR:-/nix/store/kwvw84h9r7w0q40d3cm5xgfz0rpv7yzc-
 
 usage() {
   cat >&2 <<'EOF'
-Usage: scripts/verify-pqc-ci.sh --mode <hosted|lean-triple-kernel|proof-boundaries|byte-levenshtein|blocks-native|myers-native> [--noble-lower <PATH>] [--lean-bin-dir <DIR>]
+Usage: scripts/verify-pqc-ci.sh --mode <hosted|lean-triple-kernel|proof-boundaries|byte-levenshtein|blocks-native|myers-native|regmyers-native> [--noble-lower <PATH>] [--lean-bin-dir <DIR>]
 EOF
   exit 2
 }
@@ -240,8 +245,14 @@ run_lean_triple_kernel() {
       NobleBlocksSeed NobleBlocksInterior NobleBlocksLong NobleBlocksFinish NobleBlocksComplete)
   elif [ "$MODE" = myers-native ]; then
     pqc_mods=(X86_64ScalarSuperoptSem NobleNativeMachine NobleNativeBlocksBridge NobleNativeMemory
-      NobleMyersBytes NobleMyersSteps NobleMyersFrame NobleMyersEdges NobleMyersClear
-      NobleMyersSingle NobleMyersTable NobleMyersDouble NobleMyersLong NobleMyersComplete)
+      NobleNativeSym NobleMyersModel NobleMyersBytes NobleMyersSteps NobleMyersFrame NobleMyersEdges
+      NobleMyersClear NobleMyersSingle NobleMyersTable NobleMyersDouble NobleMyersLong
+      NobleMyersComplete)
+  elif [ "$MODE" = regmyers-native ]; then
+    pqc_mods=(X86_64ScalarSuperoptSem NobleNativeMachine NobleNativeMemory NobleNativeSym
+      NobleMyersModel NobleRegMyersBytes NobleRegMyersSteps NobleRegMyersRuns NobleRegMyersSkeleton
+      NobleRegMyersFrame NobleRegMyersEdges NobleRegMyersClear NobleRegMyersSingle
+      NobleRegMyersTable NobleRegMyersDouble NobleRegMyersLong NobleRegMyersComplete)
   elif [ "$MODE" = proof-boundaries ]; then
     # NobleTransformInputs contains only definitions, imported by both runs.
     pqc_mods=(
@@ -384,10 +395,15 @@ required = {
         ('valid_eq', 'entry_eq', 'step_eq', 'compact_eq', 'atPC_eq', 'tick_eq', 'runMachine_eq')),
     'NobleNativeMemory.lean': ('NobleByteLev.Native',
         ('roundtrip8', 'preserve', 'readX', 'readY', 'readScratch', 'storeScratch')),
+    'NobleNativeSym.lean': ('NobleByteLev.Native.Sym',
+        ('symStep_sound', 'symFrag_sound', 'symRun_sound', 'run_sound')),
+    'NobleMyersModel.lean': ('NobleByteLev.Myers',
+        ('mask_snoc', 'score_step', 'tab_step', 'tab_step1', 'model_row', 'model2', 'planes_step',
+         'model_end')),
     'NobleMyersBytes.lean': ('NobleByteLev.Myers.Native', ('decoded_image',)),
     'NobleMyersSteps.lean': ('NobleByteLev.Myers.Native', ('at000', 'tick000', 'tick58c', 'tick76a')),
     'NobleMyersFrame.lean': ('NobleByteLev.Myers.Native',
-        ('Frame.carry', 'Frame.compact', 'step1', 'mask_snoc', 'score_step', 'done_run')),
+        ('Frame.carry', 'Frame.compact', 'step1', 'done_run')),
     'NobleMyersEdges.lean': ('NobleByteLev.Myers.Native',
         ('entry_zero', 'entry_one', 'entry_setup', 'exit_run')),
     'NobleMyersClear.lean': ('NobleByteLev.Myers.Native', ('clear_run',)),
@@ -396,6 +412,20 @@ required = {
     'NobleMyersDouble.lean': ('NobleByteLev.Myers.Native', ('double_run',)),
     'NobleMyersLong.lean': ('NobleByteLev.Myers.Native', ('long_run',)),
     'NobleMyersComplete.lean': ('NobleByteLev.Myers.Native', ('valid_run',)),
+    'NobleRegMyersBytes.lean': ('NobleByteLev.Myers.Reg', ('decoded_image',)),
+    'NobleRegMyersSteps.lean': ('NobleByteLev.Myers.Reg', ('at000', 'tick000', 'tick87d')),
+    'NobleRegMyersRuns.lean': ('NobleByteLev.Myers.Reg',
+        ('sym_dbStep', 'run_dbStep', 'sym_inner', 'run_inner', 'sym_last', 'run_last')),
+    'NobleRegMyersSkeleton.lean': ('NobleByteLev.Myers.Reg', ('Has.run', 'Saved.carry')),
+    'NobleRegMyersFrame.lean': ('NobleByteLev.Myers.Reg', ('Frame.run', 'carry_in', 'done_run')),
+    'NobleRegMyersEdges.lean': ('NobleByteLev.Myers.Reg',
+        ('entry_zero', 'entry_one', 'entry_setup', 'exit_run')),
+    'NobleRegMyersClear.lean': ('NobleByteLev.Myers.Reg', ('clear_run',)),
+    'NobleRegMyersSingle.lean': ('NobleByteLev.Myers.Reg', ('single_run',)),
+    'NobleRegMyersTable.lean': ('NobleByteLev.Myers.Reg', ('multi_setup',)),
+    'NobleRegMyersDouble.lean': ('NobleByteLev.Myers.Reg', ('double_run',)),
+    'NobleRegMyersLong.lean': ('NobleByteLev.Myers.Reg', ('long_run',)),
+    'NobleRegMyersComplete.lean': ('NobleByteLev.Myers.Reg', ('valid_run',)),
     'NobleFullParserExecution.lean': ('NobleFullParserExecution',
         ('http_accept', 'http_reject', 'dns_accept', 'dns_reject', 'check_sound')),
     'NobleProtocolVectors.lean': ('NobleProtocolExecution', ('seal_sample', 'open_sample')),
@@ -479,6 +509,19 @@ LEAN
         echo 'example : X86_64ScalarSuperoptSem.checkLayout NobleByteLev.Blocks.Native.image = some (3660, 978) := NobleByteLev.Blocks.Native.decoded_image'
       elif [ "$mod" = NobleMyersBytes ]; then
         echo 'example : X86_64ScalarSuperoptSem.checkLayout NobleByteLev.Myers.Native.image = some (1917, 561) := NobleByteLev.Myers.Native.decoded_image'
+      elif [ "$mod" = NobleRegMyersBytes ]; then
+        echo 'example : X86_64ScalarSuperoptSem.checkLayout NobleByteLev.Myers.Reg.image = some (2195, 613) := NobleByteLev.Myers.Reg.decoded_image'
+      elif [ "$mod" = NobleNativeSym ]; then
+        cat <<'LEAN'
+open NobleByteLev.Native NobleByteLev.Native.Sym
+example {L : Layout} {a : Call} {c : Ctx} {codes : List Code} {known : List Nat}
+    {loads stores : List (E × Nat)} {n : Nat} {dec : List Bool} {S : St}
+    (env : Env L a c known loads stores) (hprog : program L = codes)
+    (hok : c.s.ok = true) (hlive : c.s.returned = none)
+    (hrun : symRun L codes known loads stores n (start c.s.pc dec) = .ok S)
+    (hO : ∀ o ∈ S.obls, o.Holds c) : ∃ t, Path L a n c.s t ∧ Rel L a c S t :=
+  run_sound env hprog hok hlive hrun hO
+LEAN
       elif [ "$mod" = NobleNativeBlocksBridge ]; then
         cat <<'LEAN'
 open NobleByteLev.Native
@@ -490,7 +533,7 @@ example (a : NobleByteLev.Blocks.Native.Call) (f : Nat) (s : NobleByteLev.Blocks
 LEAN
       elif [ "$mod" = NobleMyersComplete ]; then
         cat <<'LEAN'
-open X86_64RegAllocSem NobleByteLev NobleByteLev.Native NobleByteLev.Myers.Native
+open X86_64RegAllocSem NobleByteLev NobleByteLev.Native NobleByteLev.Myers NobleByteLev.Myers.Native
 example : layout = ⟨image, 112, fun m => 2048 + 40 * m⟩ := rfl
 example (a : Call) : words a = (a.m + 63) / 64 := rfl
 example (a : Call) : fragmentBound a =
@@ -498,6 +541,24 @@ example (a : Call) : fragmentBound a =
       (4 * a.m + 5 * words a + 16) + (14 * a.n + 8) + ((10 * words a + 10) * a.n + 8) + 2 := rfl
 example (a : Call) (t : Cpu) : restored a t =
     (t.ok && t.pc == 1917 && t.returned == some (readMem64Le a.stackMem0 a.sp) &&
+      t.r .rsp == a.sp + 8 && t.r .rbx == a.regs .rbx && t.r .rbp == a.regs .rbp &&
+      t.r .r12 == a.regs .r12 && t.r .r13 == a.regs .r13 && t.r .r14 == a.regs .r14 &&
+      t.r .r15 == a.regs .r15) := rfl
+example (a : Call) (hv : valid layout a = true) :
+    ∃ t, (∀ f, fragmentBound a ≤ f → runMachine layout a f (entry layout a) = some t) ∧
+      restored a t = true ∧ (t.r .rax).toNat = D a.x a.y ∧ Optimal a.x a.y (t.r .rax).toNat :=
+  valid_run hv
+LEAN
+      elif [ "$mod" = NobleRegMyersComplete ]; then
+        cat <<'LEAN'
+open X86_64RegAllocSem NobleByteLev NobleByteLev.Native NobleByteLev.Myers NobleByteLev.Myers.Reg
+example : layout = ⟨image, 128, fun m => 2048 + 40 * m⟩ := rfl
+example (a : Call) : words a = (a.m + 63) / 64 := rfl
+example (a : Call) : fragmentBound a =
+    (3 * a.n + 8) + 4 + (4 * (a.m + a.n) + 320 * words a + 16) + (4 * a.m + 6 * a.n + 16) +
+      (4 * a.m + 5 * words a + 16) + (14 * a.n + 8) + ((10 * words a + 10) * a.n + 8) + 2 := rfl
+example (a : Call) (t : Cpu) : restored a t =
+    (t.ok && t.pc == 2195 && t.returned == some (readMem64Le a.stackMem0 a.sp) &&
       t.r .rsp == a.sp + 8 && t.r .rbx == a.regs .rbx && t.r .rbp == a.regs .rbp &&
       t.r .r12 == a.regs .r12 && t.r .r13 == a.regs .r13 && t.r .r14 == a.regs .r14 &&
       t.r .r15 == a.regs .r15) := rfl
@@ -705,6 +766,28 @@ EOF
       cmp "$generated/NobleMyersSteps.lean" "$proofs_dir/NobleMyersSteps.lean"
       echo '  [generator] NobleMyersBytes.lean and NobleMyersSteps.lean regenerate byte-identically'
     fi
+    if [ "$mod" = NobleRegMyersComplete ]; then
+      local regmyers_image="$WORK_DIR/regmodel.bin"
+      if [ -n "${NOBLE_REGMYERS_OUT:-}" ]; then
+        regmyers_image="${NOBLE_REGMYERS_OUT}.lean/model.bin"
+      fi
+      LEAN_PATH="$olean_dir" "$lean_bin" -s 65536 --run \
+        "$ROOT/verification/levenshtein/check-regmyers.lean" "$regmyers_image"
+      # The generator, the symbolic run plans and the lowering's location report
+      # are untrusted; the committed modules must be their exact output for the
+      # image the proofs decode. The binding workflow checks the report against
+      # a fresh lowering.
+      local reggenerated="$WORK_DIR/reggenerated"
+      mkdir "$reggenerated"
+      LEAN_PATH="$olean_dir" "$lean_bin" --run "$ROOT/verification/superopt/Generate.lean" \
+        "$regmyers_image" NobleRegMyers NobleByteLev.Myers.Reg 128 '2048 + 40 * m' 16 "$reggenerated" \
+        "$ROOT/verification/levenshtein/regmyers.plans" "$ROOT/verification/levenshtein/regmyers.locations.json"
+      cmp "$reggenerated/NobleRegMyersBytes.lean" "$proofs_dir/NobleRegMyersBytes.lean"
+      cmp "$reggenerated/NobleRegMyersSteps.lean" "$proofs_dir/NobleRegMyersSteps.lean"
+      cmp "$reggenerated/NobleRegMyersRuns.lean" "$proofs_dir/NobleRegMyersRuns.lean"
+      cmp "$reggenerated/NobleRegMyersSkeleton.lean" "$proofs_dir/NobleRegMyersSkeleton.lean"
+      echo '  [generator] NobleRegMyersBytes, Steps, Runs and Skeleton regenerate byte-identically'
+    fi
     if [ "$mod" = NobleBlocksLevenshtein ]; then
       local bench="$ROOT/verification/levenshtein"
       LEAN_PATH="$olean_dir" "$lean_bin" --run "$bench/corpus.lean" > "$WORK_DIR/corpus.h"
@@ -728,7 +811,7 @@ case "$MODE" in
   hosted)
     run_hosted
     ;;
-  lean-triple-kernel|proof-boundaries|byte-levenshtein|blocks-native|myers-native)
+  lean-triple-kernel|proof-boundaries|byte-levenshtein|blocks-native|myers-native|regmyers-native)
     run_lean_triple_kernel
     ;;
   *)

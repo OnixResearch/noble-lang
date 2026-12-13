@@ -18,13 +18,6 @@ private theorem m_lt {a : Call} (hv : valid layout a = true) : a.m < 2^30 := by
 private theorem ws_lt {a : Call} (hv : valid layout a = true) : words a < 2^25 := by
   have := m_lt hv; unfold words; omega
 
-private theorem shr_w {n : Nat} (k : Nat) (hk : k < 64) (hn : n < 2^64) :
-    evalShiftOp .shr (w n) k = w (n / 2^k) := by
-  apply BitVec.eq_of_toNat_eq
-  simp only [evalShiftOp, BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow, toNat_w hn,
-    Nat.mod_eq_of_lt hk]
-  rw [toNat_w (Nat.lt_of_le_of_lt (Nat.div_le_self _ _) hn)]
-
 private theorem and63 {n : Nat} (hn : n < 2^64) :
     evalAluOp .band (w n) ((0x3f#8).signExtend 64) = w (n % 64) := by
   apply BitVec.eq_of_toNat_eq
@@ -36,69 +29,6 @@ private theorem one_shl {j : Nat} (hj : j < 64) :
     evalShiftOp .shl ((0x1#32).setWidth 64) (w j).toNat = 1#64 <<< j := by
   rw [toNat_w (by omega)]
   simp [evalShiftOp, Nat.mod_eq_of_lt hj]
-
-private theorem mul_w {c W : Nat} (hc : c < 2^8) (hW : W < 2^25) : w c * w W = w (c * W) := by
-  have : c * W ≤ 255 * W := Nat.mul_le_mul_right W (by omega)
-  apply BitVec.eq_of_toNat_eq
-  rw [BitVec.toNat_mul, toNat_w (by omega), toNat_w (by omega), toNat_w (by omega)]
-  exact Nat.mod_eq_of_lt (by omega)
-
-private theorem index_inj {b c k k0 W : Nat} (hk : k < W) (hk0 : k0 < W)
-    (h : b * W + k = c * W + k0) : b = c ∧ k = k0 := by
-  have h1 : (b * W + k) / W = b := by
-    rw [Nat.add_comm, Nat.add_mul_div_right _ _ (by omega), Nat.div_eq_of_lt hk, Nat.zero_add]
-  have h2 : (c * W + k0) / W = c := by
-    rw [Nat.add_comm, Nat.add_mul_div_right _ _ (by omega), Nat.div_eq_of_lt hk0, Nat.zero_add]
-  have e : b = c := by rw [← h1, ← h2, h]
-  subst e
-  exact ⟨rfl, by omega⟩
-
-private theorem row_lt {b k W : Nat} (hb : b < 256) (hk : k < W) : b * W + k < 256 * W := by
-  have := Nat.mul_le_mul_right W (show b + 1 ≤ 256 by omega)
-  rw [Nat.add_mul, Nat.one_mul] at this
-  omega
-
-private theorem addr_cat (x : W) (o k : Nat) : x + w o + w k = x + w (o + k) := by
-  rw [BitVec.add_assoc, w_add]
-
-/-! ### Pattern words of a prefix -/
-
-/-- Word `k` of the pattern prefix `x.take i`. -/
-private def part (a : Call) (i k : Nat) : Bytes := ((a.x.take i).drop (64 * k)).take 64
-
-private theorem part_step {a : Call} {i k : Nat} {c : UInt8} (hi : i < a.x.length)
-    (hc : a.x[i]? = some c) :
-    part a (i+1) k = part a i k ++ (if k = i / 64 then [c] else []) := by
-  have take : a.x.take (i+1) = a.x.take i ++ [c] := by rw [List.take_add_one, hc]; rfl
-  have len : (a.x.take i).length = i := by simp; omega
-  unfold part
-  rw [take, List.drop_append, List.take_append, len, List.length_drop, len]
-  congr 1
-  by_cases e : k = i / 64
-  · have h1 : 64 * k ≤ i := by subst e; omega
-    have h2 : i - 64 * k < 64 := by subst e; omega
-    rw [show (if k = i / 64 then [c] else ([] : Bytes)) = [c] by simp [e], show 64 * k - i = 0 by omega, List.drop_zero,
-      show 64 - (i - 64 * k) = (63 - (i - 64 * k)) + 1 by omega]
-    simp
-  · rw [show (if k = i / 64 then [c] else ([] : Bytes)) = [] by simp [e]]
-    by_cases lo : 64 * k ≤ i
-    · have : 64 ≤ i - 64 * k := by
-        rcases Nat.lt_or_ge k (i / 64) with lt | ge
-        · omega
-        · exact absurd (by omega : k = i / 64) e
-      rw [show 64 - (i - 64 * k) = 0 by omega, List.take_zero]
-    · rw [List.drop_eq_nil_of_le (by simp; omega), List.take_nil]
-
-private theorem part_len {a : Call} {i : Nat} (hi : i ≤ a.x.length) :
-    (part a i (i / 64)).length = i % 64 := by
-  unfold part
-  simp only [List.length_take, List.length_drop]
-  omega
-
-private theorem part_full {a : Call} (hx : a.x.length = a.m) (k : Nat) :
-    part a a.m k = block a k := by
-  unfold part block
-  rw [List.take_of_length_le (l := a.x) (by omega)]
 
 /-! ### The kept part of the state -/
 
@@ -136,11 +66,6 @@ private theorem Tb.compact {a : Call} {s : Cpu} (h : Tb a s) : Tb a (compact lay
 
 private theorem Tb.with_pc {a : Call} {s : Cpu} (h : Tb a s) (pc : Nat) : Tb a {s with pc} :=
   h.carry h.ok rfl rfl rfl rfl rfl rfl
-
-/-- The table rows of the prefix `x.take i`, every letter. -/
-private def TabM (a : Call) (i : Nat) (buf : Buf) : Prop :=
-  ∀ (b : UInt8) (k : Nat), k < words a →
-    loadBytes buf (8 * (b.toNat * words a + k)) 8 = some (mask ⟨part a i k, 0, ⟨0, 0⟩⟩ b)
 
 /-- At 0x2c4 after `i` pattern bytes. -/
 private structure PopM (a : Call) (i : Nat) (s : Cpu) : Prop extends Tb a s where
@@ -206,39 +131,6 @@ private theorem tb2c4 {a : Call} {s : Cpu} (h : Tb a s) : Tb a (j2c4 a s) :=
   h.carry (ok2c4 h) (by rw [j2c4_eq, s2c4_returned]) (by rw [j2c4_eq, s2c4_keep a s .rsp (by decide)])
     (by rw [j2c4_eq, s2c4_keep a s .rbp (by decide)]) (by rw [j2c4_eq, s2c4_keep a s .r15 (by decide)])
     (by rw [j2c4_eq, s2c4_stack]) (by rw [j2c4_eq, s2c4_scratch])
-
-private theorem app_yes {l : Bytes} {c : UInt8} {p : Prop} [Decidable p] (h : p) :
-    l ++ (if p then [c] else []) = l ++ [c] := by simp [h]
-
-private theorem app_no {l : Bytes} {c : UInt8} {p : Prop} [Decidable p] (h : ¬p) :
-    l ++ (if p then [c] else []) = l := by simp [h]
-
-private theorem tab_step {a : Call} {i : Nat} {c : UInt8} {buf : Buf} (hx : a.x.length = a.m)
-    (lt : i < a.m) (hc : a.x[i]? = some c) (tab : TabM a i buf)
-    (sz : 2048 * words a ≤ buf.size) :
-    TabM a (i+1) (writeBytes (8 * (c.toNat * words a + i / 64))
-      (mask ⟨part a i (i / 64), 0, ⟨0, 0⟩⟩ c ||| 1#64 <<< (i % 64)) 8 buf) := by
-  have hk0 : i / 64 < words a := by unfold words; omega
-  intro b k hk
-  have fits : ∀ d : UInt8, ∀ q, q < words a → 8 * (d.toNat * words a + q) + 8 ≤ buf.size := by
-    intro d q hq
-    have := row_lt d.toNat_lt hq
-    omega
-  by_cases e : b = c ∧ k = i / 64
-  · obtain ⟨rfl, rfl⟩ := e
-    rw [roundtrip8 _ _ _ (fits b _ hk0), part_step (by omega) hc, app_yes rfl, mask_snoc,
-      part_len (by omega)]
-    simp
-  · rw [preserve _ _ _ _ _ _ (by
-      have ne : b.toNat * words a + k ≠ c.toNat * words a + i / 64 := fun h' => by
-        obtain ⟨h1, h2⟩ := index_inj hk hk0 h'
-        exact e ⟨UInt8.toNat_inj.mp h1, h2⟩
-      omega), tab b k hk, part_step (by omega) hc]
-    by_cases ek : k = i / 64
-    · have nb : b ≠ c := fun hb => e ⟨hb, ek⟩
-      rw [app_yes ek, mask_snoc]
-      simp [show (c == b) = false by simp; exact fun h' => nb h'.symm]
-    · rw [app_no ek]
 
 set_option maxHeartbeats 1000000 in
 /-- One pattern byte: 0x2c4 .. 0x30f. -/
@@ -373,18 +265,6 @@ private structure Pl (a : Call) (k : Nat) (s : Cpu) : Prop extends Tb a s where
   tab : TabM a a.m s.scratch
   init : ∀ q, q < k → loadBytes s.scratch (stbase a + 16 * q) 8 = some (BitVec.allOnes 64) ∧
     loadBytes s.scratch (stbase a + 16 * q + 8) 8 = some 0
-
-private theorem budget (a : Call) :
-    stbase a + 16 * words a ≤ 2048 + 40 * a.m := by
-  have := (scratch_budget a.m).2
-  unfold stbase words at *
-  omega
-
-private theorem table_below {a : Call} {b : UInt8} {k : Nat} (hk : k < words a) :
-    8 * (b.toNat * words a + k) + 8 ≤ stbase a := by
-  have := row_lt b.toNat_lt hk
-  unfold stbase
-  omega
 
 private theorem pop_end {a : Call} {s : Cpu} (hv : valid layout a = true) (h : PopM a a.m s) :
     ∃ t, Path layout a 2 s t ∧ Pl a 0 t := by
@@ -553,44 +433,6 @@ private theorem pl_run {a : Call} (hv : valid layout a = true) :
     obtain ⟨t, p, h'⟩ := pl_step hv h (by omega)
     obtain ⟨u, q, rest⟩ := pl_run hv r (k+1) t (by omega) h'
     exact ⟨u, (p.cat q).mono (by omega), rest⟩
-
-/-- The model's initial blocks for two or more words. -/
-private theorem split_get : ∀ (n : Nat) (xs : Bytes) (k : Nat), k < n → 64 * k < xs.length →
-    (splitWords n xs)[k]? = some (seed ((xs.drop (64 * k)).take 64) 0)
-  | 0, _, _, hk, _ => absurd hk (Nat.not_lt_zero _)
-  | n+1, xs, k, hk, hl => by
-    have ne : xs.isEmpty = false := by
-      cases xs with
-      | nil => simp at hl
-      | cons _ _ => rfl
-    rw [splitWords, ne]
-    cases k with
-    | zero => simp
-    | succ k =>
-      simp only [Bool.false_eq_true, ite_false, List.getElem?_cons_succ]
-      rw [split_get n (xs.drop 64) k (by omega) (by simp; omega), List.drop_drop]
-      congr 4
-      omega
-
-private theorem split_len : ∀ (n : Nat) (xs : Bytes), xs.length ≤ 64 * n →
-    (splitWords n xs).length = (xs.length + 63) / 64
-  | 0, xs, h => by
-    have : xs.length = 0 := by omega
-    simp [splitWords, this]
-  | n+1, xs, h => by
-    rw [splitWords]
-    cases e : xs.isEmpty
-    · simp only [Bool.false_eq_true, ite_false, List.length_cons]
-      rw [split_len n (xs.drop 64) (by simp; omega)]
-      have : 0 < xs.length := by
-        cases xs with
-        | nil => simp at e
-        | cons _ _ => simp
-      simp only [List.length_drop]
-      omega
-    · simp only [ite_true, List.length_nil]
-      rw [List.isEmpty_iff] at e
-      simp [e]
 
 theorem multi_setup {a : Call} {s : Cpu} (hv : valid layout a = true) (h : Cleared a s)
     (hw : 2 ≤ words a) : ∃ t, Path layout a (4 * a.m + 5 * words a + 16) s t ∧ Multi a t := by

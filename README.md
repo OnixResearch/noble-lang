@@ -230,9 +230,9 @@ lattice run noble-blocks-native --allow-local-effects --env PATH="$PATH" \
   --env NOBLE_BLOCKS_OUT="$(mktemp -d)/blocks"
 ```
 
-The superoptimized build of the [chart Myers kernel](kernels/search/levenshtein.nssa) has the same kind of result for its exact 1,917-byte image. [`valid_run`](verification/gpu-lower/proofs/NobleMyersComplete.lean) covers every call meeting the [ABI preconditions](verification/gpu-lower/proofs/NobleNativeMachine.lean), including `2048 + 40 * m` scratch bytes after the two offsets: the plain machine returns within `fragmentBound`, restores the callee-saved registers and returns the minimum edit cost in `RAX`. The regalloc Myers build and the scalar kernel have no native proof.
+The superoptimized build of the [chart Myers kernel](kernels/search/levenshtein.nssa) has the same kind of result for its exact 1,917-byte image. [`valid_run`](verification/gpu-lower/proofs/NobleMyersComplete.lean) covers every call meeting the [ABI preconditions](verification/gpu-lower/proofs/NobleNativeMachine.lean), including `2048 + 40 * m` scratch bytes after the two offsets: the plain machine returns within `fragmentBound`, restores the callee-saved registers and returns the minimum edit cost in `RAX`. The regalloc build has the same theorem (below); the scalar kernel has no native proof.
 
-An untrusted [generator](verification/superopt/Generate.lean) writes the mechanical layer from the image bytes: the decoded fragments, one step equation per fragment and per-register and per-slot projections (3,675 lines). `--mode myers-native` regenerates both modules from the image and requires byte-identical output. Lean checks every generated equation, so a generator bug can stop the build but cannot weaken the theorem. The hand-written proof is 4,911 lines over 87 fragments: entry and exit paths, table setup, and one, two, and three or more pattern words. The reusable machine and memory laws add 638 lines. Excluding its image module, the Blocks proof used 13,238 hand-written lines for 3,660 bytes: 3.6 lines per image byte, against 2.6 here (2.9 with the shared laws). The kernels and proof structures differ, so this is one data point, not a controlled comparison.
+An untrusted [generator](verification/superopt/Generate.lean) writes the mechanical layer from the image bytes: the decoded fragments, one step equation per fragment and per-register and per-slot projections (3,675 lines). `--mode myers-native` regenerates both modules from the image and requires byte-identical output. Lean checks every generated equation, so a generator bug can stop the build but cannot weaken the theorem. The hand-written proof is 4,172 lines over 87 fragments (entry and exit paths, table setup, and one, two, and three or more pattern words), plus 765 lines of [Myers word lemmas](verification/gpu-lower/proofs/NobleMyersModel.lean) shared with the regalloc proof. The reusable machine and memory laws add 734 lines. Excluding its image module, the Blocks proof used 13,238 hand-written lines for 3,660 bytes: 3.6 lines per image byte, against 2.6 here (3.0 with the shared laws). The kernels and proof structures differ, so this is one data point, not a controlled comparison.
 
 As for Blocks, `--mode myers-native` checks the embedded image. The [binding workflow](workflows/noble-myers-native.ncl) also rebuilds the kernel and matches all 1,917 bytes against the ELF's executable segment:
 
@@ -243,6 +243,18 @@ lattice run noble-myers-native --allow-local-effects --env PATH="$PATH" \
   --env NOBLE_REPO_ROOT="$PWD" --env NOBLE_LOWER_BIN="$PWD/target/release/noble-lower" \
   --env NOBLE_MYERS_OUT="$(mktemp -d)/myers"
 ```
+
+The regalloc build of the same kernel (2,195 bytes, 613 instructions) has the same [`valid_run`](verification/gpu-lower/proofs/NobleRegMyersComplete.lean). Its proof replaces per-fragment bookkeeping with a [symbolic executor](verification/gpu-lower/proofs/NobleNativeSym.lean) over `NobleNativeMachine`, proved sound once (`run_sound`). The generator runs it along the 36 paths listed in [`regmyers.plans`](verification/levenshtein/regmyers.plans) and states each result as a theorem over the start state, which Lean checks by kernel evaluation. `compile-store-world-regalloc --out-locations` (and `compile-store-world-superopt --out-locations`) report where each SSA slot is stored and which slots are live at every loop head, loop exit and the epilogue; from that report the generator writes `NobleRegMyersSkeleton`, the frame and location structures the hand-written contracts build on. The hand-written proof is 2,066 lines, 0.9 per image byte, plus the shared Myers lemmas. `--mode regmyers-native` regenerates all four generated modules byte-identically. The [binding workflow](workflows/noble-regmyers-native.ncl) also matches the rebuilt executable segment and requires the fresh location report to equal the committed one:
+
+```sh
+lattice import workflows/noble-regmyers-native.ncl
+lattice authority inspect noble-regmyers-native
+lattice run noble-regmyers-native --allow-local-effects --env PATH="$PATH" \
+  --env NOBLE_REPO_ROOT="$PWD" --env NOBLE_LOWER_BIN="$PWD/target/release/noble-lower" \
+  --env NOBLE_REGMYERS_OUT="$(mktemp -d)/regmyers"
+```
+
+The superopt decoder also reads 32-bit and 16-bit loads and stores, 32-bit register moves, `r12`-based operands and byte stores of `al`, `cl`, `dl` or `bl` without REX; the machine model reads and writes them at their width. Of the 64 kernels the superopt backend lowers, 41 decode completely (22 before). In the rest, the first unsupported instruction is `imul` with a 32-bit immediate (9), `rol` (8), 32-bit ALU (2), AVX2 (2) or `bswap` (2). Decoding is necessary for a native proof, not sufficient: the machine still assumes the Myers prologue (`rbx`, `r12`–`r15` and `rbp` pushed) and the Levenshtein call regions.
 
 ---
 
