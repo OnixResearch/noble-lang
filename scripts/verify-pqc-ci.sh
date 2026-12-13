@@ -258,7 +258,7 @@ run_lean_triple_kernel() {
       NobleRegMyersSrcBase NobleRegMyersSrcEdges NobleRegMyersSrcClear NobleRegMyersSrcSingle
       NobleRegMyersSrcTable NobleRegMyersSrcDouble NobleRegMyersSrcLong NobleRegMyersSrcComplete
       NobleRegMyersComplete NobleSupMyersBytes NobleSupMyersComplete NobleLitFindBytes
-      NobleLitFindComplete)
+      NobleLitFindSrc NobleLitFindComplete)
   elif [ "$MODE" = proof-boundaries ]; then
     # NobleTransformInputs contains only definitions, imported by both runs.
     pqc_mods=(
@@ -429,7 +429,8 @@ required = {
     'NobleNativeRefineWalk.lean': ('NobleNative.Refine',
         ('evalG_ok', 'walk_loop_sound', 'validate_sound', 'validate_run')),
     'NobleNativeSrc.lean': ('NobleNative.Refine',
-        ('el_pair', 'iter_inv', 'iter_brk', 'el_then', 'loop_inv', 'loop_brk', 'el_loop_inv')),
+        ('el_pair', 'iter_inv', 'iter_brk', 'el_then', 'loop_inv', 'loop_brk', 'el_loop_inv',
+         'el_loop_out', 'step_of_body')),
     'NobleByteLevRegions.lean': ('NobleByteLev.Native', ('LevMem.frame', 'toCall_valid', 'memOf_lev')),
     'NobleRegMyersSrcBase.lean': ('NobleByteLev.Myers.Reg', ('view_load', 'view_store', 'ld_step', 'st_step')),
     'NobleRegMyersSrcEdges.lean': ('NobleByteLev.Myers.Reg', ('branch2_run',)),
@@ -443,7 +444,9 @@ required = {
     'NobleSupMyersBytes.lean': ('NobleByteLev.Myers.Sup', ('decoded_image',)),
     'NobleSupMyersComplete.lean': ('NobleByteLev.Myers.Sup', ('validated', 'same_source', 'valid_run')),
     'NobleLitFindBytes.lean': ('NobleSearch.LiteralFind', ('decoded_image',)),
-    'NobleLitFindComplete.lean': ('NobleSearch.LiteralFind', ('validated', 'refines')),
+    'NobleLitFindSrc.lean': ('NobleSearch.LiteralFind',
+        ('fits_ctx', 'fits_hay', 'loop0_run', 'loop3_run', 'safe')),
+    'NobleLitFindComplete.lean': ('NobleSearch.LiteralFind', ('validated', 'refines', 'find_run')),
     'NobleFullParserExecution.lean': ('NobleFullParserExecution',
         ('http_accept', 'http_reject', 'dns_accept', 'dns_reject', 'check_sound')),
     'NobleProtocolVectors.lean': ('NobleProtocolExecution', ('seal_sample', 'open_sample')),
@@ -602,6 +605,17 @@ example {a : Call} (hv : valid layout a = true)
       Returned a (NobleBoundedBreakSem.evalSWBreakProg source [] (a.regs .rdi) (a.regs .rsi)
         (a.regs .rdx) (a.regs .rcx) (memOf a)).1 u :=
   refines hv hok
+example (regs : RegFile) (stk : Mem) (ctx hay : Array UInt8) :
+    call regs stk ctx hay = ⟨regs, stk, [⟨regs .rdi, ctx.size, false⟩, ⟨regs .rsi, hay.size, false⟩],
+      ctx.map some ++ hay.map some⟩ := rfl
+example {regs : RegFile} {stk : Mem} {ctx hay : Array UInt8}
+    (hv : valid layout (call regs stk ctx hay) = true) (hctx : ctx.size = 72)
+    (hrcx : (regs .rcx).toNat = hay.size) :
+    ∃ N u, (∀ f, N ≤ f →
+        runMachine layout (call regs stk ctx hay) f (entry (call regs stk ctx hay)) = some u) ∧
+      Returned (call regs stk ctx hay) (NobleBoundedBreakSem.evalSWBreakProg source [] (regs .rdi)
+        (regs .rsi) (regs .rdx) (regs .rcx) (memOf (call regs stk ctx hay))).1 u :=
+  find_run hv hctx hrcx
 LEAN
       elif [ "$mod" = NobleSupMyersComplete ]; then
         cat <<'LEAN'

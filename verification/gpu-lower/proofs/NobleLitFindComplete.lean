@@ -1,5 +1,5 @@
 import NobleNativeRefineWalk
-import NobleLitFindSource
+import NobleLitFindSrc
 
 /-!
 The regalloc build of `kernels/search/literal_find.nssa` refines its source
@@ -12,7 +12,9 @@ program are this kernel's.
 
 `refines` holds for every call whose regions the region machine accepts:
 when the source run keeps its accesses inside those regions, the native run
-returns the source's result and restores the frame.
+returns the source's result and restores the frame. `NobleLitFindSrc` proves
+the source run does so for every `call` with a 72-byte context and the
+haystack length in `rcx`, so `find_run` needs no assumption about the source.
 -/
 set_option autoImplicit false
 namespace NobleSearch.LiteralFind
@@ -33,5 +35,16 @@ theorem refines {a : Call} (hv : valid layout a = true)
       Returned a (NobleBoundedBreakSem.evalSWBreakProg source [] (a.regs .rdi) (a.regs .rsi)
         (a.regs .rdx) (a.regs .rcx) (memOf a)).1 u :=
   validate_run validated rfl hv (memOf_callMem hv) hok
+
+/-- Every literal_find call with a 72-byte context and the haystack length in `rcx`, in regions
+the machine accepts, returns the source program's result with the frame restored. -/
+theorem find_run {regs : RegFile} {stk : Mem} {ctx hay : Array UInt8}
+    (hv : valid layout (call regs stk ctx hay) = true) (hctx : ctx.size = 72)
+    (hrcx : (regs .rcx).toNat = hay.size) :
+    ∃ N u, (∀ f, N ≤ f →
+        runMachine layout (call regs stk ctx hay) f (entry (call regs stk ctx hay)) = some u) ∧
+      Returned (call regs stk ctx hay) (NobleBoundedBreakSem.evalSWBreakProg source [] (regs .rdi)
+        (regs .rsi) (regs .rdx) (regs .rcx) (memOf (call regs stk ctx hay))).1 u :=
+  refines hv (safe hv hctx hrcx)
 
 end NobleSearch.LiteralFind

@@ -3,9 +3,10 @@ import NobleNativeRefineWalk
 /-!
 Kernel-independent tools for source-level proofs about `evalG`: statement
 lists run one statement at a time (`run_src`), `pair` flattening, loop
-rules over an iteration invariant, and slots a body never writes. A kernel's
-source proof adds only its own invariants and the facts its call contract
-gives about memory.
+rules over an iteration invariant (with or without breaks), slots a body
+never writes, and the 0/1 flags comparisons produce. A kernel's source proof
+adds only its own invariants and the facts its call contract gives about
+memory.
 -/
 set_option autoImplicit false
 namespace NobleNative.Refine
@@ -289,5 +290,70 @@ theorem el_loop_inv {A : NobleNative.Call} {cnt it : Nat} {body : SWBreakStmt} {
     P (evalListG A (.forLoop cnt it body :: rest) env mw g) := by
   rw [el_loop]
   exact hP _ _ _ (loop_inv Inv hN hstep h0)
+
+/-- A loop in a statement list, by what holds when it ends or breaks. -/
+theorem el_loop_out {A : NobleNative.Call} {cnt it : Nat} {body : SWBreakStmt} {rest : List SWBreakStmt}
+    {env : SEnv} {mw : World} {g : Gh} (Out : SEnv → World → Gh → Prop)
+    (hl : Out (loopRes A cnt it body env mw g).1 (loopRes A cnt it body env mw g).2.1
+      (loopRes A cnt it body env mw g).2.2)
+    (P : SEnv × World × LoopCtrl × Gh → Prop)
+    (hP : ∀ e m g0, Out e m g0 → P (evalListG A rest e m g0)) :
+    P (evalListG A (.forLoop cnt it body :: rest) env mw g) := by
+  rw [el_loop]
+  exact hP _ _ _ hl
+
+/-! ### Bodies that may break -/
+
+/-- `Q` holds of a statement's resulting slots and ghost, whether it breaks or not. -/
+def Ends (Q : SEnv → Gh → Prop) (r : SEnv × World × LoopCtrl × Gh) : Prop := Q r.1 r.2.2.2
+
+/-- Both arms of a branch the statement list took. -/
+theorem ends_ite (P : SEnv × World × LoopCtrl × Gh → Prop) {c : Bool}
+    {x y : SEnv × World × LoopCtrl × Gh} (hx : c = true → P x) (hy : c = false → P y) :
+    P (if c = true then x else y) := by
+  cases c
+  · exact hy rfl
+  · exact hx rfl
+
+/-- A loop step from what its body keeps: the step breaks, or continues with the counter advanced. -/
+theorem step_of_body {ev : SEnv → World → Gh → SEnv × World × LoopCtrl × Gh} {it : Nat} {i : W}
+    {env : SEnv} {mw : World} {g : Gh} (Q : SEnv → Gh → Prop)
+    (hQ : ∀ e g0 v, Q e g0 → Q (X86_64CallLinkSem.updateSlot e it v) g0)
+    (h : Ends Q (ev env mw g)) :
+    ((stepG ev it i env mw g).2.2.1 = .cont ∧
+        Q (stepG ev it i env mw g).1 (stepG ev it i env mw g).2.2.2 ∧
+        (stepG ev it i env mw g).1 it = i + 1#64) ∨
+      ((stepG ev it i env mw g).2.2.1 = .brk ∧
+        Q (stepG ev it i env mw g).1 (stepG ev it i env mw g).2.2.2) := by
+  rcases hb : ev env mw g with ⟨e1, w1, c1, g1⟩
+  rw [Ends, hb] at h
+  cases c1
+  · left
+    simp only [stepG, hb]
+    exact ⟨trivial, hQ _ _ _ h, by simp only [upd_apply, beq_self_eq_true, ↓reduceIte]⟩
+  · right
+    simp only [stepG, hb]
+    exact ⟨trivial, h⟩
+
+/-! ### Comparison flags -/
+
+theorem one_ne : ((1#64 : W) != 0#64) = true := rfl
+theorem zero_ne : ((0#64 : W) != 0#64) = false := rfl
+
+theorem flag_ne (c : Bool) : (((if c = true then 1#64 else 0#64) : W) != 0#64) = c := by
+  cases c <;> rfl
+
+theorem flag_or (a b : Bool) :
+    ((if a = true then 1#64 else 0#64) ||| (if b = true then 1#64 else 0#64) : W) =
+      if (a || b) = true then 1#64 else 0#64 := by
+  cases a <;> cases b <;> rfl
+
+theorem flag_and (a b : Bool) :
+    ((if a = true then 1#64 else 0#64) &&& (if b = true then 1#64 else 0#64) : W) =
+      if (a && b) = true then 1#64 else 0#64 := by
+  cases a <;> cases b <;> rfl
+
+theorem ult_w {a b : Nat} (ha : a < 2^64) (hb : b < 2^64) : BitVec.ult (w a) (w b) = decide (a < b) := by
+  simp only [BitVec.ult, w_toNat _ ha, w_toNat _ hb]
 
 end NobleNative.Refine

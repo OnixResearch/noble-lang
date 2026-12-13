@@ -62,7 +62,7 @@ let run = fun n cmd => config n "shell" ("set -eu; cd \"${NOBLE_REPO_ROOT:-$PWD}
       if ! bash scripts/verify-pqc-ci.sh --mode regmyers-native >"$out/replay.log" 2>&1; then
         cat "$out/replay.log" >&2; exit 1
       fi
-      grep -Fq 'PASS: PQC-CI regmyers-native mode (26/26 modules' "$out/replay.log"
+      grep -Fq 'PASS: PQC-CI regmyers-native mode (27/27 modules' "$out/replay.log"
       grep -Fxq 'RegMyers interpreter: 52 plain runs, 8 refusals' "$out/replay.log"
       grep -Fxq '  [generator] NobleRegMyersBytes and NobleRegMyersSource regenerate byte-identically' "$out/replay.log"
       grep -Fxq '  [generator] NobleSupMyersBytes and NobleSupMyersSource regenerate byte-identically' "$out/replay.log"
