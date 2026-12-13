@@ -25,7 +25,7 @@ let config = fun n ty cmd => {
 } in
 let run = fun n cmd => config n "shell" ("set -eu; cd \"${NOBLE_REPO_ROOT:-$PWD}\"; " ++ cmd) in
 ({
-  meta = { name = "noble-regmyers-native", description = "Bind the regalloc Myers execution proof to the measured ELF and location report. No release receipt.",
+  meta = { name = "noble-regmyers-native", description = "Bind the regalloc and superoptimized Myers and regalloc literal_find translation-validation proofs to the measured ELFs and location reports. No release receipt.",
     created = "2026-12-15T00:00:00Z", modified = "2026-12-15T00:00:00Z" },
   nodes = [
     shell 0 "lower" 0 0 0, shell 1 "proof" 0 1 4,
@@ -46,9 +46,15 @@ let run = fun n cmd => config n "shell" ("set -eu; cd \"${NOBLE_REPO_ROOT:-$PWD}
       "${NOBLE_LOWER_BIN:?}" compile-store-world-regalloc --ssa kernels/search/levenshtein.nssa \
         --out-elf "$out/regmyers.so" --out-bin "$out/regmyers.bin" \
         --out-locations "$out/regmyers.locations.json" >"$out/lower.json"
+      "${NOBLE_LOWER_BIN:?}" compile-store-world-regalloc --ssa kernels/search/literal_find.nssa \
+        --out-elf "$out/litfind.so" --out-bin "$out/litfind.bin" \
+        --out-locations "$out/litfind.locations.json" >"$out/litfind.lower.json"
+      "${NOBLE_LOWER_BIN:?}" compile-store-world-superopt --ssa kernels/search/levenshtein.nssa \
+        --out-elf "$out/supmyers.so" --out-bin "$out/supmyers.bin" \
+        --out-locations "$out/supmyers.locations.json" >"$out/supmyers.lower.json"
       echo binary-ready
     "%,
-    # Nineteen triple-kernel module checks with fresh paranoid replay take over an hour.
+    # Twenty-six triple-kernel module checks with fresh paranoid replay take over an hour.
     (run 1 m%"
       umask 077
       out="${NOBLE_REGMYERS_OUT:?}.lean"
@@ -56,9 +62,11 @@ let run = fun n cmd => config n "shell" ("set -eu; cd \"${NOBLE_REPO_ROOT:-$PWD}
       if ! bash scripts/verify-pqc-ci.sh --mode regmyers-native >"$out/replay.log" 2>&1; then
         cat "$out/replay.log" >&2; exit 1
       fi
-      grep -Fq 'PASS: PQC-CI regmyers-native mode (19/19 modules' "$out/replay.log"
+      grep -Fq 'PASS: PQC-CI regmyers-native mode (26/26 modules' "$out/replay.log"
       grep -Fxq 'RegMyers interpreter: 52 plain runs, 8 refusals' "$out/replay.log"
       grep -Fxq '  [generator] NobleRegMyersBytes and NobleRegMyersSource regenerate byte-identically' "$out/replay.log"
+      grep -Fxq '  [generator] NobleSupMyersBytes and NobleSupMyersSource regenerate byte-identically' "$out/replay.log"
+      grep -Fxq '  [generator] NobleLitFindBytes and NobleLitFindSource regenerate byte-identically' "$out/replay.log"
       echo proof-ready
     "%) & { timeout_secs = 10800 },
     (config 2 "merge" "") & { merge_policy = "collect", merge_required_inputs = ["binary", "lean"] },
@@ -73,7 +81,7 @@ let run = fun n cmd => config n "shell" ("set -eu; cd \"${NOBLE_REPO_ROOT:-$PWD}
       { label = "pass", predicate = "contains:exact executable PT_LOAD" },
       { label = "fail", predicate = "contains:missing" },
     ] },
-    run 5 "echo 'Regalloc Myers execution replay passed'",
+    run 5 "echo 'Myers and literal_find translation validation replay passed'",
     run 6 "echo 'missing evidence' >&2; exit 1",
   ],
 } | Workflow)

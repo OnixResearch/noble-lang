@@ -36,11 +36,13 @@
 #       and byte-identical regeneration of the generated modules. Bind the actual
 #       binary with workflows/noble-myers-native.ncl, not this node alone.
 #   --mode regmyers-native [--lean-bin-dir <DIR>]
-#       Regalloc Myers execution proof by translation validation against the
-#       lowering's source program, the source program's distance proof,
-#       interpreter probes, and byte-identical regeneration of the generated
-#       modules. Bind the actual binary and location report with
-#       workflows/noble-regmyers-native.ncl.
+#       Translation validation on the contract-parametric region machine: the
+#       regalloc Myers execution proof against the lowering's source program,
+#       the source program's distance proof, interpreter probes, the
+#       superoptimized Myers build against the same source proof, the regalloc
+#       literal_find refinement under the same validator, and byte-identical
+#       regeneration of the generated modules. Bind the actual binaries and
+#       location reports with workflows/noble-regmyers-native.ncl.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -246,15 +248,17 @@ run_lean_triple_kernel() {
       NobleBlocksSeed NobleBlocksInterior NobleBlocksLong NobleBlocksFinish NobleBlocksComplete)
   elif [ "$MODE" = myers-native ]; then
     pqc_mods=(X86_64ScalarSuperoptSem NobleNativeMachine NobleNativeBlocksBridge NobleNativeMemory
-      NobleNativeSym NobleMyersModel NobleMyersBytes NobleMyersSteps NobleMyersFrame NobleMyersEdges
+      NobleMyersModel NobleMyersBytes NobleMyersSteps NobleMyersFrame NobleMyersEdges
       NobleMyersClear NobleMyersSingle NobleMyersTable NobleMyersDouble NobleMyersLong
       NobleMyersComplete)
   elif [ "$MODE" = regmyers-native ]; then
-    pqc_mods=(X86_64ScalarSuperoptSem NobleNativeMachine NobleNativeMemory NobleNativeSym
-      NobleNativeRefineSound NobleNativeRefineMem NobleNativeRefinePath NobleNativeRefineWalk
-      NobleMyersModel NobleRegMyersBytes NobleRegMyersSrcBase NobleRegMyersSrcEdges NobleRegMyersSrcClear
-      NobleRegMyersSrcSingle NobleRegMyersSrcTable NobleRegMyersSrcDouble NobleRegMyersSrcLong
-      NobleRegMyersSrcComplete NobleRegMyersComplete)
+    pqc_mods=(X86_64ScalarSuperoptSem NobleNativeMachine NobleNativeMemory NobleRegionMachine
+      NobleNativeSym NobleNativeRefineSound NobleNativeRefineMem NobleNativeRefinePath
+      NobleNativeRefineWalk NobleNativeSrc NobleByteLevRegions NobleMyersModel NobleRegMyersBytes
+      NobleRegMyersSrcBase NobleRegMyersSrcEdges NobleRegMyersSrcClear NobleRegMyersSrcSingle
+      NobleRegMyersSrcTable NobleRegMyersSrcDouble NobleRegMyersSrcLong NobleRegMyersSrcComplete
+      NobleRegMyersComplete NobleSupMyersBytes NobleSupMyersComplete NobleLitFindBytes
+      NobleLitFindComplete)
   elif [ "$MODE" = proof-boundaries ]; then
     # NobleTransformInputs contains only definitions, imported by both runs.
     pqc_mods=(
@@ -397,7 +401,9 @@ required = {
         ('valid_eq', 'entry_eq', 'step_eq', 'compact_eq', 'atPC_eq', 'tick_eq', 'runMachine_eq')),
     'NobleNativeMemory.lean': ('NobleByteLev.Native',
         ('roundtrip8', 'preserve', 'readX', 'readY', 'readScratch', 'storeScratch')),
-    'NobleNativeSym.lean': ('NobleByteLev.Native.Sym',
+    'NobleRegionMachine.lean': ('NobleNative',
+        ('compact_preserves', 'path_run', 'run_done', 'locate_sub', 'locate_inj', 'locate_fit')),
+    'NobleNativeSym.lean': ('NobleNative.Sym',
         ('symStep_sound', 'symFrag_sound', 'symRun_sound', 'run_sound')),
     'NobleMyersModel.lean': ('NobleByteLev.Myers',
         ('mask_snoc', 'score_step', 'tab_step', 'tab_step1', 'model_row', 'model2', 'planes_step',
@@ -415,14 +421,17 @@ required = {
     'NobleMyersLong.lean': ('NobleByteLev.Myers.Native', ('long_run',)),
     'NobleMyersComplete.lean': ('NobleByteLev.Myers.Native', ('valid_run',)),
     'NobleRegMyersBytes.lean': ('NobleByteLev.Myers.Reg', ('decoded_image',)),
-    'NobleNativeRefineSound.lean': ('NobleByteLev.Native.Refine', ('evalG_agree',)),
-    'NobleNativeRefineMem.lean': ('NobleByteLev.Native.Refine',
-        ('CallMem.frame', 'loadAt_src', 'storeAt_src', 'MemRel.store')),
-    'NobleNativeRefinePath.lean': ('NobleByteLev.Native.Refine',
-        ('discover_spec', 'runTo_spec', 'pro_facts', 'epi_ops')),
-    'NobleNativeRefineWalk.lean': ('NobleByteLev.Native.Refine',
+    'NobleNativeRefineSound.lean': ('NobleNative.Refine', ('evalG_agree',)),
+    'NobleNativeRefineMem.lean': ('NobleNative.Refine',
+        ('memOf_callMem', 'loadAt_src', 'storeAt_src', 'MemRel.store')),
+    'NobleNativeRefinePath.lean': ('NobleNative.Refine',
+        ('discover_spec', 'runTo_spec', 'pushes_spec', 'pops_spec', 'pro_facts', 'epi_ops')),
+    'NobleNativeRefineWalk.lean': ('NobleNative.Refine',
         ('evalG_ok', 'walk_loop_sound', 'validate_sound', 'validate_run')),
-    'NobleRegMyersSrcBase.lean': ('NobleByteLev.Myers.Reg', ('loop_inv', 'loop_brk', 'ld_step', 'st_step')),
+    'NobleNativeSrc.lean': ('NobleNative.Refine',
+        ('el_pair', 'iter_inv', 'iter_brk', 'el_then', 'loop_inv', 'loop_brk', 'el_loop_inv')),
+    'NobleByteLevRegions.lean': ('NobleByteLev.Native', ('LevMem.frame', 'toCall_valid', 'memOf_lev')),
+    'NobleRegMyersSrcBase.lean': ('NobleByteLev.Myers.Reg', ('view_load', 'view_store', 'ld_step', 'st_step')),
     'NobleRegMyersSrcEdges.lean': ('NobleByteLev.Myers.Reg', ('branch2_run',)),
     'NobleRegMyersSrcClear.lean': ('NobleByteLev.Myers.Reg', ('branch4_run', 'branch5_run')),
     'NobleRegMyersSrcSingle.lean': ('NobleByteLev.Myers.Reg', ('branch6_run',)),
@@ -430,7 +439,11 @@ required = {
     'NobleRegMyersSrcDouble.lean': ('NobleByteLev.Myers.Reg', ('dbl_step', 'branch8_run')),
     'NobleRegMyersSrcLong.lean': ('NobleByteLev.Myers.Reg', ('inn_step', 'lng_step', 'branch9_run')),
     'NobleRegMyersSrcComplete.lean': ('NobleByteLev.Myers.Reg', ('branch3_spec', 'source_spec')),
-    'NobleRegMyersComplete.lean': ('NobleByteLev.Myers.Reg', ('validated', 'callMem_ok', 'valid_run')),
+    'NobleRegMyersComplete.lean': ('NobleByteLev.Myers.Reg', ('validated', 'distance_run', 'valid_run')),
+    'NobleSupMyersBytes.lean': ('NobleByteLev.Myers.Sup', ('decoded_image',)),
+    'NobleSupMyersComplete.lean': ('NobleByteLev.Myers.Sup', ('validated', 'same_source', 'valid_run')),
+    'NobleLitFindBytes.lean': ('NobleSearch.LiteralFind', ('decoded_image',)),
+    'NobleLitFindComplete.lean': ('NobleSearch.LiteralFind', ('validated', 'refines')),
     'NobleFullParserExecution.lean': ('NobleFullParserExecution',
         ('http_accept', 'http_reject', 'dns_accept', 'dns_reject', 'check_sound')),
     'NobleProtocolVectors.lean': ('NobleProtocolExecution', ('seal_sample', 'open_sample')),
@@ -516,9 +529,13 @@ LEAN
         echo 'example : X86_64ScalarSuperoptSem.checkLayout NobleByteLev.Myers.Native.image = some (1917, 561) := NobleByteLev.Myers.Native.decoded_image'
       elif [ "$mod" = NobleRegMyersBytes ]; then
         echo 'example : X86_64ScalarSuperoptSem.checkLayout NobleByteLev.Myers.Reg.image = some (2195, 613) := NobleByteLev.Myers.Reg.decoded_image'
+      elif [ "$mod" = NobleLitFindBytes ]; then
+        echo 'example : X86_64ScalarSuperoptSem.checkLayout NobleSearch.LiteralFind.image = some (1026, 263) := NobleSearch.LiteralFind.decoded_image'
+      elif [ "$mod" = NobleSupMyersBytes ]; then
+        echo 'example : X86_64ScalarSuperoptSem.checkLayout NobleByteLev.Myers.Sup.image = some (1917, 561) := NobleByteLev.Myers.Sup.decoded_image'
       elif [ "$mod" = NobleNativeSym ]; then
         cat <<'LEAN'
-open NobleByteLev.Native NobleByteLev.Native.Sym
+open NobleNative NobleNative.Sym
 example {L : Layout} {a : Call} {c : Ctx} {codes : List Code} {known : List Nat}
     {loads stores : List (E × Nat)} {n : Nat} {dec : List Bool} {S : St}
     (env : Env L a c known loads stores) (hprog : program L = codes)
@@ -557,15 +574,44 @@ LEAN
       elif [ "$mod" = NobleRegMyersComplete ]; then
         cat <<'LEAN'
 open X86_64RegAllocSem NobleByteLev NobleByteLev.Native NobleByteLev.Myers NobleByteLev.Myers.Reg
-example : layout = ⟨image, 128, fun m => 2048 + 40 * m⟩ := rfl
-example (a : Call) (t : Cpu) : restored a t =
+example : layout = ⟨image, [.rbx, .r12, .r13, .r14, .r15], 128⟩ := rfl
+example : contract = ⟨[], 0, fun m => 2048 + 40 * m⟩ := rfl
+example : frameContract = ⟨[], 128, fun m => 2048 + 40 * m⟩ := rfl
+example (a : Call) : (toCall (contract.space a.m) a).regions =
+    [⟨a.ctx, 16, false⟩, ⟨a.base, 2048 + 40 * a.m, true⟩, ⟨a.io, a.input.size, false⟩] := rfl
+example (a : Call) (t : NobleNative.Cpu) : restored a t =
     (t.ok && t.returned == some (readMem64Le a.stackMem0 a.sp) &&
       t.r .rsp == a.sp + 8 && t.r .rbx == a.regs .rbx && t.r .rbp == a.regs .rbp &&
       t.r .r12 == a.regs .r12 && t.r .r13 == a.regs .r13 && t.r .r14 == a.regs .r14 &&
       t.r .r15 == a.regs .r15) := rfl
-example (a : Call) (hv : valid layout a = true) :
-    ∃ N t, (∀ f, N ≤ f → runMachine layout a f (entry layout a) = some t) ∧
+example (a : Call) (hv : valid frameContract a = true) :
+    ∃ N t, (∀ f, N ≤ f → NobleNative.runMachine layout (toCall (contract.space a.m) a) f
+        (NobleNative.entry (toCall (contract.space a.m) a)) = some t) ∧
       restored a t = true ∧ (t.r .rax).toNat = D a.x a.y ∧ Optimal a.x a.y (t.r .rax).toNat :=
+  valid_run hv
+LEAN
+      elif [ "$mod" = NobleLitFindComplete ]; then
+        cat <<'LEAN'
+open X86_64RegAllocSem NobleNative NobleNative.Refine NobleSearch.LiteralFind
+example : layout = ⟨image, [.rbx, .r12, .r13, .r14, .r15], 96⟩ := rfl
+example {a : Call} (hv : valid layout a = true)
+    (hok : (evalG a source.body
+      (X86_64CallLinkSem.initSlotEnv (a.regs .rdi) (a.regs .rsi) (a.regs .rdx) (a.regs .rcx))
+      ⟨memOf a⟩ ⟨fun _ => false, true⟩).2.2.2.ok = true) :
+    ∃ N u, (∀ f, N ≤ f → runMachine layout a f (entry a) = some u) ∧
+      Returned a (NobleBoundedBreakSem.evalSWBreakProg source [] (a.regs .rdi) (a.regs .rsi)
+        (a.regs .rdx) (a.regs .rcx) (memOf a)).1 u :=
+  refines hv hok
+LEAN
+      elif [ "$mod" = NobleSupMyersComplete ]; then
+        cat <<'LEAN'
+open X86_64RegAllocSem NobleByteLev NobleByteLev.Native NobleByteLev.Myers NobleByteLev.Myers.Sup
+example : layout = ⟨image, [.rbx, .r12, .r13, .r14, .r15], 112⟩ := rfl
+example : frameContract = ⟨[], 112, fun m => 2048 + 40 * m⟩ := rfl
+example (a : Call) (hv : valid frameContract a = true) :
+    ∃ N t, (∀ f, N ≤ f → NobleNative.runMachine layout (toCall (Reg.contract.space a.m) a) f
+        (NobleNative.entry (toCall (Reg.contract.space a.m) a)) = some t) ∧
+      Reg.restored a t = true ∧ (t.r .rax).toNat = D a.x a.y ∧ Optimal a.x a.y (t.r .rax).toNat :=
   valid_run hv
 LEAN
       elif [ "$mod" = NobleBlocksSum ]; then
@@ -780,11 +826,47 @@ EOF
       local reggenerated="$WORK_DIR/reggenerated"
       mkdir "$reggenerated"
       LEAN_PATH="$olean_dir" "$lean_bin" --run "$ROOT/verification/superopt/Generate.lean" \
-        "$regmyers_image" NobleRegMyers NobleByteLev.Myers.Reg 128 '2048 + 40 * m' 16 "$reggenerated" \
+        "$regmyers_image" NobleRegMyers NobleByteLev.Myers.Reg 16 "$reggenerated" \
         "$ROOT/verification/levenshtein/regmyers.locations.json"
       cmp "$reggenerated/NobleRegMyersBytes.lean" "$proofs_dir/NobleRegMyersBytes.lean"
       cmp "$reggenerated/NobleRegMyersSource.lean" "$proofs_dir/NobleRegMyersSource.lean"
       echo '  [generator] NobleRegMyersBytes and NobleRegMyersSource regenerate byte-identically'
+    fi
+    if [ "$mod" = NobleLitFindComplete ]; then
+      # The committed image is the regalloc lowering of kernels/search/literal_find.nssa; the
+      # binding workflow checks it and the report against a fresh lowering.
+      local litfind_image="$WORK_DIR/litfind.bin"
+      if [ -n "${NOBLE_REGMYERS_OUT:-}" ]; then
+        litfind_image="${NOBLE_REGMYERS_OUT}.lean/litfind.bin"
+      fi
+      LEAN_PATH="$olean_dir" "$lean_bin" --run "$ROOT/verification/superopt/write-image.lean" \
+        litfind "$litfind_image"
+      local litgenerated="$WORK_DIR/litgenerated"
+      mkdir "$litgenerated"
+      LEAN_PATH="$olean_dir" "$lean_bin" --run "$ROOT/verification/superopt/Generate.lean" \
+        "$litfind_image" NobleLitFind NobleSearch.LiteralFind 16 "$litgenerated" \
+        "$ROOT/verification/search/literal_find.locations.json"
+      cmp "$litgenerated/NobleLitFindBytes.lean" "$proofs_dir/NobleLitFindBytes.lean"
+      cmp "$litgenerated/NobleLitFindSource.lean" "$proofs_dir/NobleLitFindSource.lean"
+      echo '  [generator] NobleLitFindBytes and NobleLitFindSource regenerate byte-identically'
+    fi
+    if [ "$mod" = NobleSupMyersComplete ]; then
+      # The superoptimized Myers image and its location report; the binding workflow checks
+      # both against a fresh superopt lowering.
+      local supmyers_image="$WORK_DIR/supmyers.bin"
+      if [ -n "${NOBLE_REGMYERS_OUT:-}" ]; then
+        supmyers_image="${NOBLE_REGMYERS_OUT}.lean/supmyers.bin"
+      fi
+      LEAN_PATH="$olean_dir" "$lean_bin" --run "$ROOT/verification/superopt/write-image.lean" \
+        supmyers "$supmyers_image"
+      local supgenerated="$WORK_DIR/supgenerated"
+      mkdir "$supgenerated"
+      LEAN_PATH="$olean_dir" "$lean_bin" --run "$ROOT/verification/superopt/Generate.lean" \
+        "$supmyers_image" NobleSupMyers NobleByteLev.Myers.Sup 16 "$supgenerated" \
+        "$ROOT/verification/levenshtein/supmyers.locations.json"
+      cmp "$supgenerated/NobleSupMyersBytes.lean" "$proofs_dir/NobleSupMyersBytes.lean"
+      cmp "$supgenerated/NobleSupMyersSource.lean" "$proofs_dir/NobleSupMyersSource.lean"
+      echo '  [generator] NobleSupMyersBytes and NobleSupMyersSource regenerate byte-identically'
     fi
     if [ "$mod" = NobleBlocksLevenshtein ]; then
       local bench="$ROOT/verification/levenshtein"

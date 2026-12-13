@@ -1,5 +1,4 @@
 import NobleNativeSym
-import NobleNativeMemory
 import NobleBoundedBreakSem
 
 /-!
@@ -14,12 +13,14 @@ reported locations with equal values (up to `norm`). Branches are matched by
 comparing each native jump condition with the source condition it decides.
 
 The lowering's location report supplies slot locations, loop heads and exits
-with their live slots, and the epilogue offset. It is untrusted: a wrong hint
-makes `validate` return `false`.
+with their live slots, the epilogue offset, the saved registers and the frame
+size. It is untrusted: a wrong hint makes `validate` return `false`. The
+prologue and epilogue are checked against the layout by effect, in either
+immediate width.
 -/
 set_option autoImplicit false
-namespace NobleByteLev.Native.Refine
-open X86_64ScalarSuperoptSem X86_64RegAllocSem NobleByteLev.Native NobleByteLev.Native.Sym
+namespace NobleNative.Refine
+open X86_64ScalarSuperoptSem X86_64RegAllocSem NobleNative NobleNative.Sym
 open NobleBoundedBreakSem (SWBreakStmt SWBreakProg swBreakSlotNotWritten)
 open X86_64CallLinkSem (ScalarBinOp LoadWidth)
 open X86_64StoreWorldSem (StoreWidth MemRegionClass)
@@ -55,9 +56,9 @@ def Hints.loc (H : Hints) (k : Nat) : SLoc := H.locs.getD k .none
 def Hints.loop (H : Hints) (pc : Nat) : Option LoopInfo := H.loops.find? (·.head == pc)
 
 /-- The value of a located slot at the start of a path. -/
-def SLoc.start : SLoc → Option E
+def SLoc.start (L : Layout) : SLoc → Option E
   | .reg r => some (.reg r)
-  | .stack d => some (.slot (48+d))
+  | .stack d => some (.slot (L.top+d))
   | .const v => some (.lit v)
   | .none | .dead => Option.none
 
@@ -81,10 +82,11 @@ def srcOp : ScalarBinOp → E → E → E
 
 /-! ### Normal form
 
-Commutative operands are ordered by a serialization key, additions of zero
-and literal shift counts are folded, a comparison read through `low8`
-ignores the bits `setcc` keeps, and `>`/`≥` become `<`/`≤` with swapped
-operands. -/
+Sums are flattened, their summands ordered by a serialization key and their
+literals folded into one trailing literal; the operands of other commutative
+operations are ordered by the same key. Literal shift counts are folded, a
+comparison read through `low8` ignores the bits `setcc` keeps, and `>`/`≥`
+become `<`/`≤` with swapped operands. -/
 
 def gprKey (r : Gpr) : Nat := r.enc.toNat
 
@@ -125,12 +127,29 @@ def commAlu : AluOp → Bool
 /-- Order the operands of a commutative operation. -/
 def ordered (x y : E) : E × E := if keyLt (ekey y) (ekey x) then (y, x) else (x, y)
 
+/-- The summands of a sum and its literal part. -/
+def summands : E → List E × W
+  | .alu .add x y => ((summands x).1 ++ (summands y).1, (summands x).2 + (summands y).2)
+  | .lit v => ([], v)
+  | e => ([e], 0)
+
+def insertKey (e : E) : List E → List E
+  | [] => [e]
+  | f :: fs => if keyLt (ekey f) (ekey e) then f :: insertKey e fs else e :: f :: fs
+
+def sortKeys (l : List E) : List E := l.foldr insertKey []
+
+/-- Summands added left to right, then the literal unless it is zero. -/
+def sumOf : List E → W → E
+  | [], c => .lit c
+  | t :: ts, c =>
+    let s := ts.foldl (fun acc u => .alu .add acc u) t
+    if c == 0 then s else .alu .add s (.lit c)
+
 def mkAlu (op : AluOp) (x y : E) : E :=
-  match op, y with
-  | .add, .lit v => if v == 0 then x else
-      let (p, q) := ordered x y
-      .alu op p q
-  | _, _ =>
+  match op with
+  | .add => sumOf (sortKeys ((summands x).1 ++ (summands y).1)) ((summands x).2 + (summands y).2)
+  | _ =>
     if commAlu op then
       let (p, q) := ordered x y
       .alu op p q
@@ -233,10 +252,10 @@ def PS.branch (ps : PS) (b : Bool) (nz : Bool) (e : E) : PS :=
   {ps with dec := ps.dec ++ [b], facts := ps.facts ++ [(e, nz)]}
 
 /-- The path starting at a sync point where `live` sit in their locations. -/
-def fresh (H : Hints) (pc : Nat) (live : List Nat) : PS :=
-  let env := live.filterMap fun k => (H.loc k).start.map fun e => (k, e)
+def fresh (L : Layout) (H : Hints) (pc : Nat) (live : List Nat) : PS :=
+  let env := live.filterMap fun k => ((H.loc k).start L).map fun e => (k, e)
   let known := live.filterMap fun k => match H.loc k with
-    | .stack d => some (48+d)
+    | .stack d => some (L.top+d)
     | _ => none
   ⟨pc, false, known, [], [], env, [], [], [], []⟩
 
@@ -259,11 +278,25 @@ def PS.store (ps : PS) (a : E) (n : Nat) (v : E) : PS :=
 
 /-! ### Native runs -/
 
-/-- The canonical prologue for `locals` bytes of locals. -/
-def proOps (locals : Nat) : List Inst :=
-  [.reg (.pushReg .rbx), .reg (.pushReg .r12), .reg (.pushReg .r13), .reg (.pushReg .r14),
-   .reg (.pushReg .r15), .reg (.pushReg .rbp), .reg (.movRR .rbp .rsp),
-   .reg (.aluRI32 .sub .rsp (BitVec.ofNat 32 locals))]
+/-- `rsp ← rsp op n` with an 8- or 32-bit immediate. -/
+def rspImm (op : AluOp) (n : Nat) : X86Inst → Bool
+  | .aluRI8 op' r v => op' == op && r == .rsp && decide (n < 128) && v == BitVec.ofNat 8 n
+  | .aluRI32 op' r v => op' == op && r == .rsp && decide (n < 2^31) && v == BitVec.ofNat 32 n
+  | _ => false
+
+def pushOps (rs : List Gpr) : List Inst := rs.map fun r => .reg (.pushReg r)
+
+/-- Instructions in the prologue: the pushes, then `push rbp; mov rbp, rsp;
+sub rsp, locals` when there are locals. -/
+def proLen (L : Layout) : Nat := L.saved.length + if L.locals = 0 then 0 else 3
+
+/-- The prologue of the layout at the start of `ops`. -/
+def proOK (L : Layout) (ops : List Inst) : Bool :=
+  ops.take L.saved.length == pushOps L.saved &&
+  (L.locals == 0 ||
+    match ops.drop L.saved.length with
+    | .reg (.pushReg .rbp) :: .reg (.movRR .rbp .rsp) :: .reg i :: _ => rspImm .sub L.locals i
+    | _ => false)
 
 /-- The first step of a path: one fragment, or after the prologue the rest of
 fragment 0. -/
@@ -271,7 +304,7 @@ def first (L : Layout) (codes : List Code) (ps : PS) (S : St) : R :=
   if ps.entry then
     match codes.find? (fun b => b.pc == 0) with
     | none => .fail (.code 0)
-    | some b => symOps L ps.known ps.seedL ps.seedS 0 {S with pc := b.nextPC} (b.ops.drop 8)
+    | some b => symOps L ps.known ps.seedL ps.seedS 0 {S with pc := b.nextPC} (b.ops.drop (proLen L))
   else symFrag L codes ps.known ps.seedL ps.seedS S
 
 /-- Run fragments until `pc` with every decision used. -/
@@ -337,19 +370,26 @@ def probe (L : Layout) (codes : List Code) (ps : PS) : Option (PS × Nat × Cond
 def slotOK (L : Layout) (H : Hints) (ps : PS) (S : St) (k : Nat) : Bool :=
   match H.loc k, ps.val k with
   | .reg r, some e => r != .rsp && r != .rbp && norm (S.regs.get r) == norm e
-  | .stack d, some e => frameOK L d && match slotVal ps.known S (48+d) with
+  | .stack d, some e => frameOK L d && match slotVal ps.known S (L.top+d) with
     | some e' => norm e' == norm e
     | none => false
   | .const v, some e => norm e == .lit v
   | _, _ => false
 
+/-- The SysV callee-saved registers other than `rbp`. -/
+def calleeSaved : List Gpr := [.rbx, .r12, .r13, .r14, .r15]
+
+/-- Callee-saved registers the prologue does not save; a path must leave them
+as it found them. -/
+def unsaved (L : Layout) : List Gpr := calleeSaved.filter fun r => !L.saved.contains r
+
 /-- A native heap write matches a source store: width, value, and the
-address of the seed it used. -/
+address and width of the seed it used. -/
 def wrOK (seeds : List (E × Nat)) : (Nat × E × Nat) × (E × Nat × E) → Bool
   | ((i, v, n), (a, n', v')) =>
     n == n' && norm v == norm v' &&
     match seeds[i]? with
-    | some (a', _) => norm a' == norm a
+    | some (a', m) => norm a' == norm a && m == n
     | none => false
 
 def writesOK (ps : PS) (S : St) : Bool :=
@@ -362,7 +402,8 @@ def syncTo (L : Layout) (codes : List Code) (H : Hints) (ps : PS) (pc : Nat) (li
   | some (q, (_, S)) =>
     S.obls.length == q.facts.length &&
     (S.obls.zip q.facts).all (fun p => oblOK p.1 p.2) &&
-    S.stack.all (fun p => 48 < p.1) &&
+    S.stack.all (fun p => L.top < p.1) &&
+    (unsaved L).all (fun r => S.regs.get r == .reg r) &&
     live.all (slotOK L H q S) && writesOK q S
   | none => false
 
@@ -473,7 +514,7 @@ def walk (L : Layout) (codes : List Code) (H : Hints) (ret : Nat) :
         | some li =>
           syncTo L codes H ps1 li.head li.live &&
           loop L codes H ret fuel li cnt it body &&
-          walk L codes H ret fuel lc rest after (fresh H li.exit li.exitLive)
+          walk L codes H ret fuel lc rest after (fresh L H li.exit li.exitLive)
         | none => false
       | none => false
     | _ => false
@@ -483,7 +524,7 @@ def loop (L : Layout) (codes : List Code) (H : Hints) (ret : Nat) :
     Nat → LoopInfo → Nat → Nat → SWBreakStmt → Bool
   | 0, _, _, _, _ => false
   | fuel+1, li, cnt, it, body =>
-    let ps0 := fresh H li.head li.live
+    let ps0 := fresh L H li.head li.live
     cnt != it && swBreakSlotNotWritten cnt body && swBreakSlotNotWritten it body &&
     match ps0.val it, ps0.val cnt, probe L codes ps0 with
     | some ei, some ec, some (ps', hpc, cc, f) =>
@@ -500,28 +541,35 @@ end
 
 /-! ### Prologue, epilogue and the whole image -/
 
-/-- The epilogue: the return slot into `rax`, then the frame. -/
-def epiOps (locals : Nat) (ret : SLoc) : Option (List Inst) :=
-  let tail : List Inst := [.reg (.aluRI32 .add .rsp (BitVec.ofNat 32 locals)), .reg (.popReg .rbp),
-    .reg (.popReg .r15), .reg (.popReg .r14), .reg (.popReg .r13), .reg (.popReg .r12),
-    .reg (.popReg .rbx), .reg .ret]
-  match ret with
-  | .stack d => some (.load false .rax ⟨.rbp, none, -(BitVec.ofNat 64 d)⟩ :: tail)
-  | .reg r => some (.reg (.movRR .rax r) :: tail)
-  | _ => none
+def popOps (rs : List Gpr) : List Inst := rs.reverse.map fun r => .reg (.popReg r)
+
+/-- After the return value: release the frame, pop in reverse, return. -/
+def tailOK (L : Layout) (ops : List Inst) : Bool :=
+  if L.locals = 0 then ops == popOps L.saved ++ [.reg .ret]
+  else match ops with
+    | .reg i :: .reg (.popReg .rbp) :: rest => rspImm .add L.locals i && rest == popOps L.saved ++ [.reg .ret]
+    | _ => false
+
+/-- The epilogue: the return slot into `rax`, then the tail. -/
+def epiOK (L : Layout) (ret : SLoc) (ops : List Inst) : Bool :=
+  match ret, ops with
+  | .stack d, .load false .rax p :: rest =>
+    p == ⟨.rbp, none, -(BitVec.ofNat 64 d)⟩ && tailOK L rest
+  | .reg r, .reg (.movRR .rax q) :: rest => r == q && tailOK L rest
+  | _, _ => false
 
 def entryPS : PS :=
   let env := [(0, .reg .rdi), (1, .reg .rsi), (2, .reg .rdx), (3, .reg .rcx)]
   ⟨0, true, [], [], [], env, [], [], [], []⟩
 
 def validate (L : Layout) (codes : List Code) (H : Hints) (src : SWBreakProg) (fuel : Nat) : Bool :=
-  decide (L.locals < 2^31) &&
+  L.saved.all calleeSaved.contains &&
   (match codes.find? (fun b => b.pc == 0) with
-   | some b => b.ops.take 8 == proOps L.locals
+   | some b => proOK L b.ops
    | none => false) &&
-  (match codes.find? (fun b => b.pc == H.epi), epiOps L.locals (H.loc src.retSlot) with
-   | some b, some ops => b.ops == ops
-   | _, _ => false) &&
+  (match codes.find? (fun b => b.pc == H.epi) with
+   | some b => epiOK L (H.loc src.retSlot) b.ops
+   | none => false) &&
   walk L codes H src.retSlot fuel none [src.body] .done entryPS
 
-end NobleByteLev.Native.Refine
+end NobleNative.Refine

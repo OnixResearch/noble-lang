@@ -4,8 +4,8 @@ import NobleNativeRefine
 Soundness of `NobleNativeRefine.validate`, proved once for every image.
 -/
 set_option autoImplicit false
-namespace NobleByteLev.Native.Refine
-open X86_64ScalarSuperoptSem X86_64RegAllocSem NobleByteLev.Native NobleByteLev.Native.Sym
+namespace NobleNative.Refine
+open X86_64ScalarSuperoptSem X86_64RegAllocSem NobleNative NobleNative.Sym
 open X86_64CallLinkSem (ScalarBinOp evalScalarBinOp)
 
 /-! ### Comparisons -/
@@ -158,16 +158,70 @@ theorem ordered_alu (c : Ctx) {op : AluOp} (hc : commAlu op = true) (x y : E) :
   · exact BitVec.or_comm _ _
   · exact BitVec.xor_comm _ _
 
+/-- The value of a list of summands. -/
+def sumE (c : Ctx) : List E → W
+  | [] => 0
+  | e :: es => e.eval c + sumE c es
+
+theorem sumE_append (c : Ctx) : ∀ (a b : List E), sumE c (a ++ b) = sumE c a + sumE c b
+  | [], b => by simp [sumE]
+  | e :: es, b => by
+    simp only [List.cons_append, sumE, sumE_append c es b]
+    ac_rfl
+
+theorem summands_eval (c : Ctx) : ∀ e : E, sumE c (summands e).1 + (summands e).2 = e.eval c
+  | .alu op x y => by
+    cases op
+    · simp only [summands, sumE_append, E.eval, evalAluOp, ← summands_eval c x, ← summands_eval c y]
+      ac_rfl
+    all_goals simp [summands, sumE]
+  | .lit v => by simp [summands, sumE, E.eval]
+  | .reg _ | .slot _ | .val _ | .mul _ _ | .shift _ _ _ | .shiftv _ _ _ | .setsub _ _ _ _
+  | .settest _ _ _ | .low8 _ | .zext32 _ => by simp [summands, sumE]
+
+theorem sumE_insert (c : Ctx) (e : E) : ∀ l : List E, sumE c (insertKey e l) = e.eval c + sumE c l
+  | [] => rfl
+  | f :: fs => by
+    simp only [insertKey]
+    split
+    · simp only [sumE, sumE_insert c e fs]
+      ac_rfl
+    · rfl
+
+theorem sumE_sort (c : Ctx) : ∀ l : List E, sumE c (sortKeys l) = sumE c l
+  | [] => rfl
+  | e :: es => by
+    have ih := sumE_sort c es
+    simp only [sortKeys, List.foldr_cons] at ih ⊢
+    rw [sumE_insert, ih]
+    rfl
+
+theorem foldl_add_eval (c : Ctx) : ∀ (ts : List E) (t : E),
+    (ts.foldl (fun acc u => E.alu .add acc u) t).eval c = t.eval c + sumE c ts
+  | [], t => by simp [sumE]
+  | u :: us, t => by
+    simp only [List.foldl_cons]
+    rw [foldl_add_eval c us]
+    simp only [E.eval, evalAluOp, sumE]
+    ac_rfl
+
+theorem sumOf_eval (c : Ctx) : ∀ (l : List E) (k : W), (sumOf l k).eval c = sumE c l + k
+  | [], k => by simp [sumOf, sumE, E.eval]
+  | t :: ts, k => by
+    simp only [sumOf]
+    split
+    · rename_i h0
+      rw [beq_iff_eq] at h0; subst h0
+      rw [foldl_add_eval]; simp [sumE]
+    · simp only [E.eval, evalAluOp, foldl_add_eval, sumE]
+
 theorem mkAlu_eval (c : Ctx) (op : AluOp) (x y : E) :
     (mkAlu op x y).eval c = evalAluOp op (x.eval c) (y.eval c) := by
   unfold mkAlu
   split
-  · rename_i v
-    split
-    · rename_i h0
-      rw [beq_iff_eq] at h0; subst h0
-      simp [E.eval, evalAluOp]
-    · exact ordered_alu c rfl x (.lit v)
+  · rw [sumOf_eval, sumE_sort, sumE_append, ← summands_eval c x, ← summands_eval c y]
+    simp only [evalAluOp]
+    ac_rfl
   · split
     · rename_i hc; exact ordered_alu c hc x y
     · rfl
@@ -320,11 +374,11 @@ theorem oblOK_sound {o : Obl} {e : E} {nz : Bool} (h : oblOK o (e, nz) = true) (
 
 /-! ### Source semantics with access checks
 
-`evalG` is `evalSWBreakStmt []` (no callees) that also tracks the scratch
-bytes written so far and whether every heap access fit a native region: a
-header qword, an input read of at most four bytes, or initialized scratch;
-stores only into scratch. `evalG_agree` shows the slot and memory results are
-those of `evalSWBreakStmt`. -/
+`evalG` is `evalSWBreakStmt []` (no callees) that also tracks the heap bytes
+written so far (by heap offset) and whether every heap access fit the call's
+regions: a load of bytes the caller initialized or the run wrote, inside one
+region; a store inside one writable region. `evalG_agree` shows the slot and
+memory results are those of `evalSWBreakStmt`. -/
 
 open NobleBoundedBreakSem (SWBreakStmt LoopCtrl evalSWBreakStmt evalSWBreakForIterCore)
 open X86_64CallLinkSem (readLoadWidth LoadWidth)
@@ -334,24 +388,28 @@ structure Gh where
   init : Nat → Bool
   ok : Bool
 
-def loadFits (a : Call) (space : Nat) (init : Nat → Bool) (addr : W) (n : Nat) : Bool :=
-  let j := addr.toNat
-  let base := a.ctx.toNat + 16
-  (n == 8 && (j == a.ctx.toNat || j == a.ctx.toNat + 8)) ||
-  (n ≤ 4 && a.io.toNat ≤ j && j + n ≤ a.io.toNat + a.input.size) ||
-  (base ≤ j && j + n ≤ base + space && (List.range n).all fun k => init (j - base + k))
+/-- The heap offset of the `n` bytes at `addr` (0 when no region holds them). -/
+def heapOff (a : Call) (addr : W) (n : Nat) : Nat :=
+  match locate a.regions 0 addr.toNat n with
+  | some (o, _) => o
+  | none => 0
 
-def storeFits (a : Call) (space : Nat) (addr : W) (n : Nat) : Bool :=
-  let j := addr.toNat
-  a.ctx.toNat + 16 ≤ j && j + n ≤ a.ctx.toNat + 16 + space
+def loadFits (a : Call) (init : Nat → Bool) (addr : W) (n : Nat) : Bool :=
+  match locate a.regions 0 addr.toNat n with
+  | some (o, _) => (List.range n).all fun k => init (o + k) || (a.heap0[o + k]?.join).isSome
+  | none => false
 
-def Gh.load (a : Call) (space : Nat) (g : Gh) (rc : MemRegionClass) (addr : W) (n : Nat) : Gh :=
-  {g with ok := g.ok && rc == .ram && loadFits a space g.init addr n}
+def storeFits (a : Call) (addr : W) (n : Nat) : Bool :=
+  match locate a.regions 0 addr.toNat n with
+  | some (_, wr) => wr
+  | none => false
 
-def Gh.store (a : Call) (space : Nat) (g : Gh) (rc : MemRegionClass) (addr : W) (n : Nat) : Gh :=
-  { init := fun i => g.init i ||
-      (addr.toNat - (a.ctx.toNat + 16) ≤ i && i < addr.toNat - (a.ctx.toNat + 16) + n)
-    ok := g.ok && rc == .ram && storeFits a space addr n }
+def Gh.load (a : Call) (g : Gh) (rc : MemRegionClass) (addr : W) (n : Nat) : Gh :=
+  {g with ok := g.ok && rc == .ram && loadFits a g.init addr n}
+
+def Gh.store (a : Call) (g : Gh) (rc : MemRegionClass) (addr : W) (n : Nat) : Gh :=
+  { init := fun i => g.init i || (heapOff a addr n ≤ i && i < heapOff a addr n + n)
+    ok := g.ok && rc == .ram && storeFits a addr n }
 
 def Gh.fail (g : Gh) : Gh := {g with ok := false}
 
@@ -372,7 +430,7 @@ def stepG (ev : X86_64CallLinkSem.SlotEnv → World → Gh → X86_64CallLinkSem
   | .brk => (e1, w1, LoopCtrl.brk, g1)
   | .cont => (X86_64CallLinkSem.updateSlot e1 it (i + 1#64), w1, LoopCtrl.cont, g1)
 
-def evalG (a : Call) (space : Nat) :
+def evalG (a : Call) :
     SWBreakStmt → X86_64CallLinkSem.SlotEnv → World → Gh → X86_64CallLinkSem.SlotEnv × World × LoopCtrl × Gh
   | .nop, env, w, g => (env, w, .cont, g)
   | .setConst dst imm, env, w, g => (X86_64CallLinkSem.updateSlot env dst imm, w, .cont, g)
@@ -381,36 +439,36 @@ def evalG (a : Call) (space : Nat) :
     (X86_64CallLinkSem.updateSlot env dst (evalScalarBinOp op (env lhs) (env rhs)), w, .cont, g)
   | .load rc lw dst base idx, env, w, g =>
     (X86_64CallLinkSem.updateSlot env dst (readLoadWidth w.mem (env base + env idx) lw), w, .cont,
-      g.load a space rc (env base + env idx) lw.byteWidth)
+      g.load a rc (env base + env idx) lw.byteWidth)
   | .loadBE _ lw dst base idx, env, w, g =>
     (X86_64CallLinkSem.updateSlot env dst (X86_64StoreWorldSem.readLoadWidthBE w.mem (env base + env idx) lw), w, .cont,
       g.fail)
   | .store rc sw base idx val, env, w, g =>
     (env, { mem := writeStoreWidth w.mem (env base + env idx) sw (env val) }, .cont,
-      g.store a space rc (env base + env idx) sw.byteWidth)
+      g.store a rc (env base + env idx) sw.byteWidth)
   | .storeBE _ sw base idx val, env, w, g =>
     (env, { mem := X86_64StoreWorldSem.writeStoreWidthBE w.mem (env base + env idx) sw (env val) },
       .cont, g.fail)
   | .call _ _ _ _, env, w, g | .callSW _ _ _ _, env, w, g => (env, w, .cont, g.fail)
   | .ifNz cond t e, env, w, g =>
-    if env cond != 0#64 then evalG a space t env w g else evalG a space e env w g
+    if env cond != 0#64 then evalG a t env w g else evalG a e env w g
   | .forLoop countSlot iterSlot body, env, w, g =>
-    let res := iterG (stepG (evalG a space body) iterSlot) 0 (env countSlot).toNat
+    let res := iterG (stepG (evalG a body) iterSlot) 0 (env countSlot).toNat
       (X86_64CallLinkSem.updateSlot env iterSlot 0#64) w g
     (res.1, res.2.1, .cont, res.2.2)
   | .breakIf condSlot, env, w, g =>
     if env condSlot != 0#64 then (env, w, .brk, g) else (env, w, .cont, g)
   | .pair s1 s2, env, w, g =>
-    let (env1, w1, ctrl1, g1) := evalG a space s1 env w g
+    let (env1, w1, ctrl1, g1) := evalG a s1 env w g
     match ctrl1 with
     | .brk => (env1, w1, .brk, g1)
-    | .cont => evalG a space s2 env1 w1 g1
+    | .cont => evalG a s2 env1 w1 g1
 
 /-- The slot, memory and control results of `evalG` are those of the source semantics. -/
-theorem evalG_agree (a : Call) (space : Nat) :
+theorem evalG_agree (a : Call) :
     ∀ (s : SWBreakStmt) (env : X86_64CallLinkSem.SlotEnv) (w : World) (g : Gh),
       evalSWBreakStmt [] s env w =
-        ((evalG a space s env w g).1, (evalG a space s env w g).2.1, (evalG a space s env w g).2.2.1)
+        ((evalG a s env w g).1, (evalG a s env w g).2.1, (evalG a s env w g).2.2.1)
   | .nop, _, _, _ => rfl
   | .setConst _ _, _, _, _ => rfl
   | .copy _ _, _, _, _ => rfl
@@ -424,8 +482,8 @@ theorem evalG_agree (a : Call) (space : Nat) :
   | .ifNz c t e, env, w, g => by
     simp only [evalSWBreakStmt, evalG]
     split
-    · exact evalG_agree a space t env w g
-    · exact evalG_agree a space e env w g
+    · exact evalG_agree a t env w g
+    · exact evalG_agree a e env w g
   | .forLoop cnt it body, env, w, g => by
     have hit : ∀ (base k : Nat) (e : X86_64CallLinkSem.SlotEnv) (w0 : World) (g0 : Gh),
         evalSWBreakForIterCore (fun i e w0 =>
@@ -433,16 +491,16 @@ theorem evalG_agree (a : Call) (space : Nat) :
             match r.2.2 with
             | .brk => (r.1, r.2.1, LoopCtrl.brk)
             | .cont => (X86_64CallLinkSem.updateSlot r.1 it (i + 1#64), r.2.1, LoopCtrl.cont)) base k e w0 =
-          ((iterG (stepG (evalG a space body) it) base k e w0 g0).1,
-           (iterG (stepG (evalG a space body) it) base k e w0 g0).2.1) := by
+          ((iterG (stepG (evalG a body) it) base k e w0 g0).1,
+           (iterG (stepG (evalG a body) it) base k e w0 g0).2.1) := by
       intro base k
       induction k generalizing base with
       | zero => intro _ _ _; rfl
       | succ k ih =>
         intro e w0 g0
         simp only [evalSWBreakForIterCore, iterG, stepG]
-        rw [evalG_agree a space body e w0 g0]
-        cases (evalG a space body e w0 g0).2.2.1
+        rw [evalG_agree a body e w0 g0]
+        cases (evalG a body e w0 g0).2.2.1
         · exact ih (base + 1) _ _ _
         · rfl
     simp only [evalSWBreakStmt, evalG]
@@ -452,10 +510,10 @@ theorem evalG_agree (a : Call) (space : Nat) :
     simp only [evalSWBreakStmt, evalG]; split <;> rfl
   | .pair s1 s2, env, w, g => by
     simp only [evalSWBreakStmt, evalG]
-    rw [evalG_agree a space s1 env w g]
-    cases (evalG a space s1 env w g).2.2.1
-    · exact evalG_agree a space s2 _ _ _
+    rw [evalG_agree a s1 env w g]
+    cases (evalG a s1 env w g).2.2.1
+    · exact evalG_agree a s2 _ _ _
     · rfl
 
 
-end NobleByteLev.Native.Refine
+end NobleNative.Refine

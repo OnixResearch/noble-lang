@@ -10,7 +10,7 @@ order of the lengths, `m = 0` returns `n`, `m = 1` scans the text
 -/
 set_option autoImplicit false
 namespace NobleByteLev.Myers.Reg
-open X86_64ScalarSuperoptSem X86_64RegAllocSem NobleByteLev.Native NobleByteLev.Native.Refine
+open X86_64ScalarSuperoptSem X86_64RegAllocSem NobleByteLev.Native NobleNative.Refine
 open NobleByteLev.Myers NobleByteLev
 open NobleBoundedBreakSem (SWBreakStmt LoopCtrl)
 open X86_64CallLinkSem (readLoadWidth LoadWidth evalScalarBinOp)
@@ -19,18 +19,6 @@ open X86_64StoreWorldSem (World writeStoreWidth StoreWidth MemRegionClass)
 /-- The distance in the return slot, every access in bounds. -/
 def Spec (a : Call) (r : SEnv × World × LoopCtrl × Gh) : Prop :=
   r.1 22 = w (D a.x a.y) ∧ r.2.2.2.ok = true
-
-theorem el_then {a : Call} {sp : Nat} {s : SWBreakStmt} {rest : List SWBreakStmt} {env : SEnv} {mw : World}
-    {g : Gh} (Out : SEnv → World → Gh → Prop) (P : SEnv × World × LoopCtrl × Gh → Prop)
-    (hs : (evalG a sp s env mw g).2.2.1 = .cont ∧
-      Out (evalG a sp s env mw g).1 (evalG a sp s env mw g).2.1 (evalG a sp s env mw g).2.2.2)
-    (hP : ∀ e' w' g', Out e' w' g' → P (evalListG a sp rest e' w' g')) :
-    P (evalListG a sp (s :: rest) env mw g) := by
-  have e : evalListG a sp (s :: rest) env mw g = evalListG a sp rest (evalG a sp s env mw g).1
-      (evalG a sp s env mw g).2.1 (evalG a sp s env mw g).2.2.2 := by
-    simp only [evalListG, hs.1]
-  rw [e]
-  exact hP _ _ _ hs.2
 
 theorem w_beq {x y : Nat} (hx : x < 2^64) (hy : y < 2^64) : (w x == w y) = decide (x = y) := by
   rw [Bool.eq_iff_iff, beq_iff_eq, decide_eq_true_iff, ← BitVec.toNat_inj, toNat_w hx, toNat_w hy]
@@ -51,23 +39,23 @@ theorem SCleared.upd {a : Call} {env : SEnv} {mw : World} {g : Gh} (h : SCleared
 def Scored (a : Call) (env : SEnv) (_ : World) (g : Gh) : Prop := env 53 = w (D a.x a.y) ∧ g.ok = true
 
 theorem ret_spec {a : Call} {env : SEnv} {mw : World} {g : Gh} (h : Scored a env mw g) :
-    Spec a (evalListG a (layout.space a.m) [.copy 22 53] env mw g) := by
+    Spec a (evalListG (toCall (contract.space a.m) a) [.copy 22 53] env mw g) := by
   run_src
   unfold Spec
   simp only [upd_apply, beq_self_eq_true, ↓reduceIte]
   exact h
 
-theorem branch2_spec {a : Call} (hv : valid layout a = true) (hm1 : a.m = 1) {env : SEnv} {mw : World} {g : Gh}
-    (hfix : Fixed a ptrs env) (hmem : CallMem a mw.mem) (hok : g.ok = true) :
-    Spec a (evalListG a (layout.space a.m) [branch2] env mw g) := by
+theorem branch2_spec {a : Call} (hv : valid contract a = true) (hm1 : a.m = 1) {env : SEnv} {mw : World} {g : Gh}
+    (hfix : Fixed a ptrs env) (hmem : LevMem a mw.mem) (hok : g.ok = true) :
+    Spec a (evalListG (toCall (contract.space a.m) a) [branch2] env mw g) := by
   rw [evalListG_single]
   obtain ⟨-, h22, hk⟩ := branch2_run hv hm1 hfix hmem hok
   exact ⟨h22, hk⟩
 
 /-- After the table is cleared: one word, two words or more, then the return slot. -/
-theorem words_spec {a : Call} (hv : valid layout a = true) {env : SEnv} {mw : World} {g : Gh}
+theorem words_spec {a : Call} (hv : valid contract a = true) {env : SEnv} {mw : World} {g : Gh}
     (h : SCleared a env mw g) :
-    Spec a (evalListG a (layout.space a.m)
+    Spec a (evalListG (toCall (contract.space a.m) a)
       [.copy 53 2, .binOp .eq 54 36 5, .ifNz 54 branch6 branch7, .copy 22 53] env mw g) := by
   obtain ⟨hx, -, -, -⟩ := valid_extent hv
   have hW := words_small hv
@@ -112,9 +100,9 @@ theorem words_spec {a : Call} (hv : valid layout a = true) {env : SEnv} {mw : Wo
     exact el_then (Scored a) (Spec a) r7 fun _ _ _ hs => ret_spec hs
 
 /-- Two or more pattern bytes: clear the table, then one word, two words or more. -/
-theorem branch3_spec {a : Call} (hv : valid layout a = true) (hm : 2 ≤ a.m) {env : SEnv} {mw : World} {g : Gh}
-    (hfix : Fixed a ptrs env) (hmem : CallMem a mw.mem) (hok : g.ok = true) :
-    Spec a (evalListG a (layout.space a.m) [branch3] env mw g) := by
+theorem branch3_spec {a : Call} (hv : valid contract a = true) (hm : 2 ≤ a.m) {env : SEnv} {mw : World} {g : Gh}
+    (hfix : Fixed a ptrs env) (hmem : LevMem a mw.mem) (hok : g.ok = true) :
+    Spec a (evalListG (toCall (contract.space a.m) a) [branch3] env mw g) := by
   obtain ⟨hx, hy, hmn, hnb⟩ := valid_extent hv
   have hW := words_small hv
   have h2 : env 2 = w a.m := hfix.get (k := 2) (by decide)
@@ -152,8 +140,8 @@ theorem branch3_spec {a : Call} (hv : valid layout a = true) (hm : 2 ≤ a.m) {e
     simp only [e39, Bool.false_eq_true, ↓reduceIte, show ((0#64 : W) != 0#64) = false from rfl]
     exact el_then (SCleared a) (Spec a) (branch5_run hv (base _)) fun _ _ _ hc => words_spec hv hc
 
-theorem source_spec {a : Call} (hv : valid layout a = true) {mem0 : SMem} (hm : CallMem a mem0) :
-    Spec a (evalG a (layout.space a.m) source.body
+theorem source_spec {a : Call} (hv : valid contract a = true) {mem0 : SMem} (hm : LevMem a mem0) :
+    Spec a (evalG (toCall (contract.space a.m) a) source.body
       (X86_64CallLinkSem.initSlotEnv (a.regs .rdi) (a.regs .rsi) (a.regs .rdx) (a.regs .rcx))
       ⟨mem0⟩ ⟨fun _ => false, true⟩) := by
   obtain ⟨hx, hy, hmn, hnb⟩ := valid_extent hv
@@ -205,9 +193,9 @@ theorem source_spec {a : Call} (hv : valid layout a = true) {mem0 : SMem} (hm : 
   simp only [e0, Bool.false_eq_true, ↓reduceIte, zero_ne]
   unfold branch1
   run_src
-  obtain ⟨hd0, ok0⟩ := ld_hdr0 (L := layout) hm ⟨fun _ => false, true⟩
-  obtain ⟨hd8, ok8⟩ := ld_hdr8 (L := layout) hv hm
-    ((⟨fun _ => false, true⟩ : Gh).load a (layout.space a.m) .ram (a.ctx + 0#64) (LoadWidth.byteWidth .u64))
+  obtain ⟨hd0, ok0⟩ := ld_hdr0 (L := contract) hv hm ⟨fun _ => false, true⟩
+  obtain ⟨hd8, ok8⟩ := ld_hdr8 (L := contract) hv hm
+    ((⟨fun _ => false, true⟩ : Gh).load (toCall (contract.space a.m) a) .ram (a.ctx + 0#64) (LoadWidth.byteWidth .u64))
   simp only [upd_apply, Nat.reduceBEq, beq_self_eq_true, ↓reduceIte, Bool.false_eq_true, i0, i1, i2,
     evalScalarBinOp, hd0, hd8]
   have fix : ∀ c : W, Fixed a ptrs
@@ -229,7 +217,7 @@ theorem source_spec {a : Call} (hv : valid layout a = true) {mem0 : SMem} (hm : 
     rcases hk with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
       rfl | rfl | rfl | rfl | rfl | rfl <;>
       simp only [upd_apply, Nat.reduceBEq, ↓reduceIte, Bool.false_eq_true, i0, i1, i2, i3, fixed] <;> rfl
-  have ok : (Gh.load a (layout.space a.m) (Gh.load a (layout.space a.m) ⟨fun _ => false, true⟩ .ram
+  have ok : (Gh.load (toCall (contract.space a.m) a) (Gh.load (toCall (contract.space a.m) a) ⟨fun _ => false, true⟩ .ram
       (a.ctx + 0#64) (LoadWidth.byteWidth .u64)) .ram (a.ctx + 8#64) (LoadWidth.byteWidth .u64)).ok = true := by
     rw [ok8, ok0]
   rcases Nat.lt_or_ge a.m 2 with m1' | m2

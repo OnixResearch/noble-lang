@@ -8,7 +8,7 @@ stores the four planes.
 -/
 set_option autoImplicit false
 namespace NobleByteLev.Myers.Reg
-open X86_64ScalarSuperoptSem X86_64RegAllocSem NobleByteLev.Native NobleByteLev.Native.Refine
+open X86_64ScalarSuperoptSem X86_64RegAllocSem NobleByteLev.Native NobleNative.Refine
 open NobleByteLev.Myers NobleByteLev
 open NobleBoundedBreakSem (SWBreakStmt LoopCtrl)
 open X86_64CallLinkSem (readLoadWidth LoadWidth evalScalarBinOp)
@@ -82,15 +82,15 @@ structure Dbl (a : Call) (j : Nat) (env : SEnv) (mw : World) (g : Gh) : Prop ext
   score : env 53 = w (D a.x (a.y.take j))
   st : env 97 = a.base + w (stbase a)
   ctr : env 102 = BitVec.ofNat 64 j
-  masks : Masks a (view a (layout.space a.m) mw.mem g.init)
+  masks : Masks a (view a (contract.space a.m) mw.mem g.init)
   rows : ∃ r0 r1, Rows (a.y.take j) [] [r0, r1] a.x ∧
-    Planes a (view a (layout.space a.m) mw.mem g.init) [r0, r1]
+    Planes a (view a (contract.space a.m) mw.mem g.init) [r0, r1]
 
 set_option maxHeartbeats 4000000 in
 /-- The body of loop 8 on the planes `r0`, `r1` and text byte `b`. -/
-theorem dbl_body {a : Call} (hv : valid layout a = true) {j : Nat} {env : SEnv} {mw : World} {g : Gh}
+theorem dbl_body {a : Call} (hv : valid contract a = true) {j : Nat} {env : SEnv} {mw : World} {g : Gh}
     (h : Dbl a j env mw g) {b : UInt8} (hb : a.y[j]? = some b) {r0 r1 : Block}
-    (pl : Planes a (view a (layout.space a.m) mw.mem g.init) [r0, r1]) :
+    (pl : Planes a (view a (contract.space a.m) mw.mem g.init) [r0, r1]) :
     let eq0 := eqw a 0 b
     let eq1 := eqw a 1 b
     let h0 := horizontal r0.v eq0 false
@@ -98,24 +98,24 @@ theorem dbl_body {a : Call} (hv : valid layout a = true) {j : Nat} {env : SEnv} 
     let h1 := horizontal r1.v eq1 (h0.m.getLsbD 63)
     let v1 := vertical r1.v h1 eq1 (bits h0 63) 0
     let sb := a.base + w (stbase a)
-    let g1 := g.load a (layout.space a.m) .ram (a.io + w (a.yo + j)) (LoadWidth.byteWidth .u8)
-    let g2 := g1.load a (layout.space a.m) .ram (a.base + w (16 * b.toNat)) (LoadWidth.byteWidth .u64)
-    let g3 := g2.load a (layout.space a.m) .ram (a.base + w (16 * b.toNat + 8)) (LoadWidth.byteWidth .u64)
-    let g4 := g3.load a (layout.space a.m) .ram sb (LoadWidth.byteWidth .u64)
-    let g5 := g4.load a (layout.space a.m) .ram (a.base + w (stbase a + 8)) (LoadWidth.byteWidth .u64)
-    let g6 := g5.load a (layout.space a.m) .ram (a.base + w (stbase a + 16)) (LoadWidth.byteWidth .u64)
-    let g7 := g6.load a (layout.space a.m) .ram (a.base + w (stbase a + 24)) (LoadWidth.byteWidth .u64)
-    let g8 := g7.store a (layout.space a.m) .ram sb (StoreWidth.byteWidth .u64)
-    let g9 := g8.store a (layout.space a.m) .ram (a.base + w (stbase a + 8)) (StoreWidth.byteWidth .u64)
-    let g10 := g9.store a (layout.space a.m) .ram (a.base + w (stbase a + 16)) (StoreWidth.byteWidth .u64)
-    let g11 := g10.store a (layout.space a.m) .ram (a.base + w (stbase a + 24)) (StoreWidth.byteWidth .u64)
+    let g1 := g.load (toCall (contract.space a.m) a) .ram (a.io + w (a.yo + j)) (LoadWidth.byteWidth .u8)
+    let g2 := g1.load (toCall (contract.space a.m) a) .ram (a.base + w (16 * b.toNat)) (LoadWidth.byteWidth .u64)
+    let g3 := g2.load (toCall (contract.space a.m) a) .ram (a.base + w (16 * b.toNat + 8)) (LoadWidth.byteWidth .u64)
+    let g4 := g3.load (toCall (contract.space a.m) a) .ram sb (LoadWidth.byteWidth .u64)
+    let g5 := g4.load (toCall (contract.space a.m) a) .ram (a.base + w (stbase a + 8)) (LoadWidth.byteWidth .u64)
+    let g6 := g5.load (toCall (contract.space a.m) a) .ram (a.base + w (stbase a + 16)) (LoadWidth.byteWidth .u64)
+    let g7 := g6.load (toCall (contract.space a.m) a) .ram (a.base + w (stbase a + 24)) (LoadWidth.byteWidth .u64)
+    let g8 := g7.store (toCall (contract.space a.m) a) .ram sb (StoreWidth.byteWidth .u64)
+    let g9 := g8.store (toCall (contract.space a.m) a) .ram (a.base + w (stbase a + 8)) (StoreWidth.byteWidth .u64)
+    let g10 := g9.store (toCall (contract.space a.m) a) .ram (a.base + w (stbase a + 16)) (StoreWidth.byteWidth .u64)
+    let g11 := g10.store (toCall (contract.space a.m) a) .ram (a.base + w (stbase a + 24)) (StoreWidth.byteWidth .u64)
     let m1 := writeStoreWidth mw.mem sb .u64 v0.p
     let m2 := writeStoreWidth m1 (a.base + w (stbase a + 8)) .u64 v0.m
     let m3 := writeStoreWidth m2 (a.base + w (stbase a + 16)) .u64 v1.p
     let m4 := writeStoreWidth m3 (a.base + w (stbase a + 24)) .u64 v1.m
-    evalG a (layout.space a.m) loop8 env mw g = ((evalG a (layout.space a.m) loop8 env mw g).1,
+    evalG (toCall (contract.space a.m) a) loop8 env mw g = ((evalG (toCall (contract.space a.m) a) loop8 env mw g).1,
         {mem := m4}, .cont, g11) ∧
-      (evalG a (layout.space a.m) loop8 env mw g).1 53 =
+      (evalG (toCall (contract.space a.m) a) loop8 env mw g).1 53 =
         w (D a.x (a.y.take j)) + w (h1.p.getLsbD ((a.m - 1) % 64)).toNat -
           w (h1.m.getLsbD ((a.m - 1) % 64)).toNat := by
   intro eq0 eq1 h0 v0 h1 v1 sb g1 g2 g3 g4 g5 g6 g7 g8 g9 g10 g11 m1 m2 m3 m4
@@ -124,27 +124,27 @@ theorem dbl_body {a : Call} (hv : valid layout a = true) {j : Nat} {env : SEnv} 
   have mem : b ∈ a.y := List.mem_of_getElem? hb
   have b256 := b.toNat_lt
   obtain ⟨ha, hin, hgb⟩ := yptr_byte hv hb
-  obtain ⟨hld, _⟩ := ld_byte (L := layout) hv h.mem g hin
+  obtain ⟨hld, _⟩ := ld_byte (L := contract) hv h.mem g hin
   have hget : a.input[a.yo + j] = b := by
     rw [Array.getElem?_eq_getElem hin] at hgb
     exact Option.some.inj hgb
   obtain ⟨x0, pad0, P0, M0⟩ := pl.2 0 r0 rfl
   obtain ⟨x1, pad1, P1, M1⟩ := pl.2 1 r1 rfl
-  have e0 : loadBytes (view a (layout.space a.m) mw.mem g.init) (16 * b.toNat) 8 = some eq0 := by
+  have e0 : loadBytes (view a (contract.space a.m) mw.mem g.init) (16 * b.toNat) 8 = some eq0 := by
     have e := h.masks b mem 0 (by rw [h.w2]; omega)
     rw [h.w2, show 8 * (b.toNat * 2 + 0) = 16 * b.toNat by omega] at e
     exact e
-  have e1 : loadBytes (view a (layout.space a.m) mw.mem g.init) (16 * b.toNat + 8) 8 = some eq1 := by
+  have e1 : loadBytes (view a (contract.space a.m) mw.mem g.init) (16 * b.toNat + 8) 8 = some eq1 := by
     have e := h.masks b mem 1 (by rw [h.w2]; omega)
     rw [h.w2, show 8 * (b.toNat * 2 + 1) = 16 * b.toNat + 8 by omega] at e
     exact e
-  have M1' : loadBytes (view a (layout.space a.m) mw.mem g.init) (stbase a + 24) 8 = some r1.v.m := by
+  have M1' : loadBytes (view a (contract.space a.m) mw.mem g.init) (stbase a + 24) 8 = some r1.v.m := by
     rw [show stbase a + 24 = stbase a + 16 * 1 + 8 by omega]; exact M1
-  have P1' : loadBytes (view a (layout.space a.m) mw.mem g.init) (stbase a + 16) 8 = some r1.v.p := by
+  have P1' : loadBytes (view a (contract.space a.m) mw.mem g.init) (stbase a + 16) 8 = some r1.v.p := by
     rw [show stbase a + 16 = stbase a + 16 * 1 by omega]; exact P1
-  have P0' : loadBytes (view a (layout.space a.m) mw.mem g.init) (stbase a) 8 = some r0.v.p := by
+  have P0' : loadBytes (view a (contract.space a.m) mw.mem g.init) (stbase a) 8 = some r0.v.p := by
     simpa using P0
-  have M0' : loadBytes (view a (layout.space a.m) mw.mem g.init) (stbase a + 8) 8 = some r0.v.m := by
+  have M0' : loadBytes (view a (contract.space a.m) mw.mem g.init) (stbase a + 8) 8 = some r0.v.m := by
     simpa using M0
   obtain ⟨le0, _⟩ := ld_step (g := g1) hv e0
   obtain ⟨le1, _⟩ := ld_step (g := g2) hv e1
@@ -185,14 +185,14 @@ theorem dbl_body {a : Call} (hv : valid layout a = true) {j : Nat} {env : SEnv} 
   · rfl
   · rw [h.score]
 
-theorem dbl_step {a : Call} (hv : valid layout a = true) {j : Nat} {env : SEnv} {mw : World} {g : Gh}
+theorem dbl_step {a : Call} (hv : valid contract a = true) {j : Nat} {env : SEnv} {mw : World} {g : Gh}
     (hj : j < a.n) (h : Dbl a j env mw g) :
-    let r := stepG (evalG a (layout.space a.m) loop8) 102 (BitVec.ofNat 64 j) env mw g
+    let r := stepG (evalG (toCall (contract.space a.m) a) loop8) 102 (BitVec.ofNat 64 j) env mw g
     r.2.2.1 = .cont ∧ Dbl a (j+1) r.1 r.2.1 r.2.2.2 := by
   obtain ⟨hx, hy, -, -⟩ := valid_extent hv
   obtain ⟨lo, hi⟩ := two_m h.w2
   have sb4 : stbase a = 4096 := by unfold stbase; rw [h.w2]
-  have hsp : layout.space a.m = 2048 + 40 * a.m := rfl
+  have hsp : contract.space a.m = 2048 + 40 * a.m := rfl
   obtain ⟨b, hb⟩ : ∃ b, a.y[j]? = some b := ⟨_, List.getElem?_eq_getElem (by omega)⟩
   have mem : b ∈ a.y := List.mem_of_getElem? hb
   have b256 := b.toNat_lt
@@ -203,30 +203,30 @@ theorem dbl_step {a : Call} (hv : valid layout a = true) {j : Nat} {env : SEnv} 
   have model := model2 hx lo hi rows hb x0 pad0 x1 pad1
   -- the ghost: seven loads, then four stores
   obtain ⟨ha, hin, hgb⟩ := yptr_byte hv hb
-  obtain ⟨_, ok1⟩ := ld_byte (L := layout) hv h.mem g hin
-  have e0 : loadBytes (view a (layout.space a.m) mw.mem g.init) (16 * b.toNat) 8 = some (eqw a 0 b) := by
+  obtain ⟨_, ok1⟩ := ld_byte (L := contract) hv h.mem g hin
+  have e0 : loadBytes (view a (contract.space a.m) mw.mem g.init) (16 * b.toNat) 8 = some (eqw a 0 b) := by
     have e := h.masks b mem 0 (by rw [h.w2]; omega)
     rw [h.w2, show 8 * (b.toNat * 2 + 0) = 16 * b.toNat by omega] at e
     exact e
-  have e1 : loadBytes (view a (layout.space a.m) mw.mem g.init) (16 * b.toNat + 8) 8 = some (eqw a 1 b) := by
+  have e1 : loadBytes (view a (contract.space a.m) mw.mem g.init) (16 * b.toNat + 8) 8 = some (eqw a 1 b) := by
     have e := h.masks b mem 1 (by rw [h.w2]; omega)
     rw [h.w2, show 8 * (b.toNat * 2 + 1) = 16 * b.toNat + 8 by omega] at e
     exact e
-  have P0' : loadBytes (view a (layout.space a.m) mw.mem g.init) (stbase a) 8 = some r0.v.p := by
+  have P0' : loadBytes (view a (contract.space a.m) mw.mem g.init) (stbase a) 8 = some r0.v.p := by
     simpa using P0
-  have M1' : loadBytes (view a (layout.space a.m) mw.mem g.init) (stbase a + 24) 8 = some r1.v.m := by
+  have M1' : loadBytes (view a (contract.space a.m) mw.mem g.init) (stbase a + 24) 8 = some r1.v.m := by
     rw [show stbase a + 24 = stbase a + 16 * 1 + 8 by omega]; exact M1
-  have P1' : loadBytes (view a (layout.space a.m) mw.mem g.init) (stbase a + 16) 8 = some r1.v.p := by
+  have P1' : loadBytes (view a (contract.space a.m) mw.mem g.init) (stbase a + 16) 8 = some r1.v.p := by
     rw [show stbase a + 16 = stbase a + 16 * 1 by omega]; exact P1
-  have M0' : loadBytes (view a (layout.space a.m) mw.mem g.init) (stbase a + 8) 8 = some r0.v.m := by
+  have M0' : loadBytes (view a (contract.space a.m) mw.mem g.init) (stbase a + 8) 8 = some r0.v.m := by
     simpa using M0
-  let g1 := g.load a (layout.space a.m) .ram (a.io + w (a.yo + j)) (LoadWidth.byteWidth .u8)
-  let g2 := g1.load a (layout.space a.m) .ram (a.base + w (16 * b.toNat)) (LoadWidth.byteWidth .u64)
-  let g3 := g2.load a (layout.space a.m) .ram (a.base + w (16 * b.toNat + 8)) (LoadWidth.byteWidth .u64)
-  let g4 := g3.load a (layout.space a.m) .ram (a.base + w (stbase a)) (LoadWidth.byteWidth .u64)
-  let g5 := g4.load a (layout.space a.m) .ram (a.base + w (stbase a + 8)) (LoadWidth.byteWidth .u64)
-  let g6 := g5.load a (layout.space a.m) .ram (a.base + w (stbase a + 16)) (LoadWidth.byteWidth .u64)
-  let g7 := g6.load a (layout.space a.m) .ram (a.base + w (stbase a + 24)) (LoadWidth.byteWidth .u64)
+  let g1 := g.load (toCall (contract.space a.m) a) .ram (a.io + w (a.yo + j)) (LoadWidth.byteWidth .u8)
+  let g2 := g1.load (toCall (contract.space a.m) a) .ram (a.base + w (16 * b.toNat)) (LoadWidth.byteWidth .u64)
+  let g3 := g2.load (toCall (contract.space a.m) a) .ram (a.base + w (16 * b.toNat + 8)) (LoadWidth.byteWidth .u64)
+  let g4 := g3.load (toCall (contract.space a.m) a) .ram (a.base + w (stbase a)) (LoadWidth.byteWidth .u64)
+  let g5 := g4.load (toCall (contract.space a.m) a) .ram (a.base + w (stbase a + 8)) (LoadWidth.byteWidth .u64)
+  let g6 := g5.load (toCall (contract.space a.m) a) .ram (a.base + w (stbase a + 16)) (LoadWidth.byteWidth .u64)
+  let g7 := g6.load (toCall (contract.space a.m) a) .ram (a.base + w (stbase a + 24)) (LoadWidth.byteWidth .u64)
   obtain ⟨_, ok2⟩ := ld_step (g := g1) hv e0
   obtain ⟨_, ok3⟩ := ld_step (g := g2) hv e1
   obtain ⟨_, ok4⟩ := ld_step (g := g3) hv P0'
@@ -237,9 +237,9 @@ theorem dbl_step {a : Call} (hv : valid layout a = true) {j : Nat} {env : SEnv} 
   let v0 := vertical r0.v h0 (eqw a 0 b) first 0
   let h1 := horizontal r1.v (eqw a 1 b) (h0.m.getLsbD 63)
   let v1 := vertical r1.v h1 (eqw a 1 b) (bits h0 63) 0
-  let g8 := g7.store a (layout.space a.m) .ram (a.base + w (stbase a)) (StoreWidth.byteWidth .u64)
-  let g9 := g8.store a (layout.space a.m) .ram (a.base + w (stbase a + 8)) (StoreWidth.byteWidth .u64)
-  let g10 := g9.store a (layout.space a.m) .ram (a.base + w (stbase a + 16)) (StoreWidth.byteWidth .u64)
+  let g8 := g7.store (toCall (contract.space a.m) a) .ram (a.base + w (stbase a)) (StoreWidth.byteWidth .u64)
+  let g9 := g8.store (toCall (contract.space a.m) a) .ram (a.base + w (stbase a + 8)) (StoreWidth.byteWidth .u64)
+  let g10 := g9.store (toCall (contract.space a.m) a) .ram (a.base + w (stbase a + 16)) (StoreWidth.byteWidth .u64)
   let m1 := writeStoreWidth mw.mem (a.base + w (stbase a)) .u64 v0.p
   let m2 := writeStoreWidth m1 (a.base + w (stbase a + 8)) .u64 v0.m
   let m3 := writeStoreWidth m2 (a.base + w (stbase a + 16)) .u64 v1.p
@@ -247,19 +247,19 @@ theorem dbl_step {a : Call} (hv : valid layout a = true) {j : Nat} {env : SEnv} 
   obtain ⟨vw2, so2, c2⟩ := st_step (g := g8) hv (off := stbase a + 8) (by omega) v0.m c1
   obtain ⟨vw3, so3, c3⟩ := st_step (g := g9) hv (off := stbase a + 16) (by omega) v1.p c2
   obtain ⟨vw4, so4, c4⟩ := st_step (g := g10) hv (off := stbase a + 24) (by omega) v1.m c3
-  have kfix := keeps_upd (a := a) (sp := layout.space a.m) (body := loop8) (kept ++ [97]) (by decide) (it := 102)
+  have kfix := keeps_upd (A := toCall (contract.space a.m) a) (body := loop8) (kept ++ [97]) (by decide) (it := 102)
     (by decide) (BitVec.ofNat 64 j + 1#64) env mw g
   intro r
   rw [show r = _ from stepG_cont_eq (by rw [heq])]
   rw [heq]
   dsimp only
-  have hview : view a (layout.space a.m) (writeStoreWidth m3 (a.base + w (stbase a + 24)) .u64 v1.m)
-      (g10.store a (layout.space a.m) .ram (a.base + w (stbase a + 24)) (StoreWidth.byteWidth .u64)).init =
+  have hview : view a (contract.space a.m) (writeStoreWidth m3 (a.base + w (stbase a + 24)) .u64 v1.m)
+      (g10.store (toCall (contract.space a.m) a) .ram (a.base + w (stbase a + 24)) (StoreWidth.byteWidth .u64)).init =
       writeBytes (stbase a + 24) v1.m 8 (writeBytes (stbase a + 16) v1.p 8 (writeBytes (stbase a + 8) v0.m 8
-        (writeBytes (stbase a) v0.p 8 (view a (layout.space a.m) mw.mem g.init)))) := by
+        (writeBytes (stbase a) v0.p 8 (view a (contract.space a.m) mw.mem g.init)))) := by
     rw [vw4, vw3, vw2, vw1]
     rfl
-  have sz : stbase a + 32 ≤ (view a (layout.space a.m) mw.mem g.init).size := by
+  have sz : stbase a + 32 ≤ (view a (contract.space a.m) mw.mem g.init).size := by
     rw [view_size, sb4]; omega
   obtain ⟨q0, q1, q2, q3⟩ := put4 (o := stbase a) (P0 := v0.p) (M0 := v0.m) (P1 := v1.p) (M1 := v1.m) sz
   refine ⟨rfl, ⟨⟨fun k hk => (kfix k (List.mem_append_left _ (List.mem_append_left _ hk))).trans (h.fix k hk),
@@ -290,11 +290,11 @@ theorem dbl_step {a : Call} (hv : valid layout a = true) {j : Nat} {env : SEnv} 
     · simp at hk
 
 /-- Two pattern words: the score after every text byte. -/
-theorem branch8_run {a : Call} (hv : valid layout a = true) {env : SEnv} {mw : World} {g : Gh}
+theorem branch8_run {a : Call} (hv : valid contract a = true) {env : SEnv} {mw : World} {g : Gh}
     (h : SMulti a env mw g) (hw : words a = 2) :
-    (evalG a (layout.space a.m) branch8 env mw g).2.2.1 = .cont ∧
-      (evalG a (layout.space a.m) branch8 env mw g).1 53 = w (D a.x a.y) ∧
-      (evalG a (layout.space a.m) branch8 env mw g).2.2.2.ok = true := by
+    (evalG (toCall (contract.space a.m) a) branch8 env mw g).2.2.1 = .cont ∧
+      (evalG (toCall (contract.space a.m) a) branch8 env mw g).1 53 = w (D a.x a.y) ∧
+      (evalG (toCall (contract.space a.m) a) branch8 env mw g).2.2.2.ok = true := by
   obtain ⟨hx, hy, -, -⟩ := valid_extent hv
   have hn := n_small hv
   have len : (start a.x).length = 2 := by rw [h.planes.1, hw]
@@ -313,7 +313,7 @@ theorem branch8_run {a : Call} (hv : valid layout a = true) {env : SEnv} {mw : W
   rw [el_loop, el_nil]
   dsimp only
   have hN : (env 3).toNat = a.n := by rw [h.fix.get (k := 3) (by decide)]; exact toNat_w (by omega)
-  have hd := loop_inv (a := a) (sp := layout.space a.m) (cnt := 3) (it := 102) (body := loop8) (env := env)
+  have hd := loop_inv (A := toCall (contract.space a.m) a) (cnt := 3) (it := 102) (body := loop8) (env := env)
     (mw := mw) (g := g) (Dbl a) hN (fun k e m g0 hk hp => dbl_step hv hk hp)
     ⟨h.toBase.upd (k := 102) rfl _, hw,
       by simp only [upd_apply, Nat.reduceBEq, Bool.false_eq_true, ↓reduceIte, h.score]
@@ -321,7 +321,7 @@ theorem branch8_run {a : Call} (hv : valid layout a = true) {env : SEnv} {mw : W
       by simp only [upd_apply, Nat.reduceBEq, Bool.false_eq_true, ↓reduceIte]; exact h.st,
       by simp only [upd_apply, beq_self_eq_true, ↓reduceIte],
       h.masks, r0, r1, st, pl⟩
-  generalize loopRes a (layout.space a.m) 3 102 loop8 env mw g = r at hd ⊢
+  generalize loopRes (toCall (contract.space a.m) a) 3 102 loop8 env mw g = r at hd ⊢
   obtain ⟨e1, w1, g1⟩ := r
   dsimp only at hd ⊢
   refine ⟨(by first | trivial | rfl), ?_, hd.ok⟩

@@ -5,8 +5,8 @@ Paths of `NobleNativeRefine.validate`: the relation at sync points, the
 invariant along a path, and soundness of the native run that ends a path.
 -/
 set_option autoImplicit false
-namespace NobleByteLev.Native.Refine
-open X86_64ScalarSuperoptSem X86_64RegAllocSem NobleByteLev.Native NobleByteLev.Native.Sym
+namespace NobleNative.Refine
+open X86_64ScalarSuperoptSem X86_64RegAllocSem NobleNative NobleNative.Sym
 open X86_64CallLinkSem (readLoadWidth LoadWidth)
 open X86_64StoreWorldSem (writeStoreWidth StoreWidth)
 
@@ -14,25 +14,24 @@ abbrev SEnv := X86_64CallLinkSem.SlotEnv
 
 /-! ### The relation at sync points -/
 
-/-- The frame the prologue sets up, kept until the epilogue. -/
+/-- The frame the prologue sets up, kept until the epilogue: each saved
+register in its push slot, `rbp` framing the locals (untouched without
+locals), and the callee-saved registers the prologue does not save unchanged. -/
 structure Saved (L : Layout) (a : Call) (s : Cpu) : Prop where
   ok : s.ok = true
   live : s.returned = none
   sp : s.r .rsp = a.sp - w L.frame
-  bp : s.r .rbp = a.sp - 48
-  bx : s.stack 8 = some (a.regs .rbx)
-  r12 : s.stack 16 = some (a.regs .r12)
-  r13 : s.stack 24 = some (a.regs .r13)
-  r14 : s.stack 32 = some (a.regs .r14)
-  r15 : s.stack 40 = some (a.regs .r15)
-  rbp : s.stack 48 = some (a.regs .rbp)
-  size : s.scratch.size = L.space a.m
+  bp : s.r .rbp = if L.locals = 0 then a.regs .rbp else a.sp - w L.top
+  pushed : ∀ i (h : i < L.saved.length), s.stack (8*(i+1)) = some (a.regs L.saved[i])
+  rbp : L.locals ≠ 0 → s.stack L.top = some (a.regs .rbp)
+  keep : ∀ r ∈ unsaved L, s.r r = a.regs r
+  size : s.heap.size = total a.regions
 
 /-- Slot `k` holds `v` at its reported location. -/
 def Holds (L : Layout) (H : Hints) (s : Cpu) (k : Nat) (v : W) : Prop :=
   match H.loc k with
   | .reg r => s.r r = v
-  | .stack d => frameOK L d = true ∧ s.stack (48+d) = some v
+  | .stack d => frameOK L d = true ∧ s.stack (L.top+d) = some v
   | .const c => v = c
   | .none => False
   | .dead => False
@@ -43,7 +42,7 @@ structure Sim (L : Layout) (H : Hints) (a : Call) (live : List Nat) (env : SEnv)
     (init : Nat → Bool) (s : Cpu) : Prop where
   saved : Saved L a s
   slots : ∀ k ∈ live, Holds L H s k (env k)
-  mem : MemRel a init mem s.scratch
+  mem : MemRel a init mem s.heap
 
 /-! ### Value indices -/
 
@@ -138,13 +137,13 @@ def applySt (c : Ctx) : List (E × Nat × E) → SMem → SMem
 def initSt (a : Call) (c : Ctx) : List (E × Nat × E) → (Nat → Bool) → (Nat → Bool)
   | [], i => i
   | (ad, n, _) :: rest, i => initSt a c rest fun j => i j ||
-      ((ad.eval c).toNat - (a.ctx.toNat + 16) ≤ j && j < (ad.eval c).toNat - (a.ctx.toNat + 16) + n)
+      (heapOff a (ad.eval c) n ≤ j && j < heapOff a (ad.eval c) n + n)
 
 /-- The path's stores applied to native scratch. -/
 def applyNat (a : Call) (c : Ctx) : List (E × Nat × E) → Buf → Buf
   | [], b => b
   | (ad, n, v) :: rest, b =>
-    applyNat a c rest (writeBytes ((ad.eval c).toNat - (a.ctx.toNat + 16)) (v.eval c) n b)
+    applyNat a c rest (writeBytes (heapOff a (ad.eval c) n) (v.eval c) n b)
 
 theorem applySt_snoc (c : Ctx) (q : E × Nat × E) : ∀ (l : List (E × Nat × E)) (m : SMem),
     applySt c (l ++ [q]) m =
@@ -154,7 +153,7 @@ theorem applySt_snoc (c : Ctx) (q : E × Nat × E) : ∀ (l : List (E × Nat × 
 
 theorem initSt_snoc (a : Call) (c : Ctx) (q : E × Nat × E) : ∀ (l : List (E × Nat × E)) (i : Nat → Bool),
     initSt a c (l ++ [q]) i = fun j => initSt a c l i j ||
-      ((q.1.eval c).toNat - (a.ctx.toNat + 16) ≤ j && j < (q.1.eval c).toNat - (a.ctx.toNat + 16) + q.2.1)
+      (heapOff a (q.1.eval c) q.2.1 ≤ j && j < heapOff a (q.1.eval c) q.2.1 + q.2.1)
   | [], _ => rfl
   | _ :: rest, _ => initSt_snoc a c q rest _
 
@@ -180,8 +179,8 @@ theorem initSt_ext (a : Call) (c : Ctx) (xs : List W) (n : Nat) (hn : n ≤ c.va
 /-- Source stores and their native writes keep the memory relation. -/
 theorem applySt_rel {L : Layout} {a : Call} (hv : valid L a = true) (c : Ctx) :
     ∀ (l : List (E × Nat × E)) (init : Nat → Bool) (mem : SMem) (scr : Buf),
-      scr.size = L.space a.m → MemRel a init mem scr →
-      (∀ q ∈ l, storeFits a (L.space a.m) (q.1.eval c) q.2.1 = true ∧ (q.2.1 = 1 ∨ q.2.1 = 8)) →
+      scr.size = total a.regions → MemRel a init mem scr →
+      (∀ q ∈ l, storeFits a (q.1.eval c) q.2.1 = true ∧ (q.2.1 = 1 ∨ q.2.1 = 8)) →
       MemRel a (initSt a c l init) (applySt c l mem) (applyNat a c l scr)
   | [], _, _, _, _, hm, _ => hm
   | (ad, n, v) :: rest, init, mem, scr, hsz, hm, hq => by
@@ -325,7 +324,7 @@ theorem runTo_spec {L : Layout} {codes : List Code} {ps : PS} {target : Nat} :
 theorem runTo_entry {L : Layout} {codes : List Code} {ps : PS} {target fuel : Nat} {S S' : St} {m : Nat}
     (he : ps.entry = true) (h : runTo L codes ps target fuel 0 S = .ok (m, S')) :
     ∃ b S1 k, codes.find? (fun b => b.pc == 0) = some b ∧
-      symOps L ps.known ps.seedL ps.seedS 0 {S with pc := b.nextPC} (b.ops.drop 8) = .ok S1 ∧
+      symOps L ps.known ps.seedL ps.seedS 0 {S with pc := b.nextPC} (b.ops.drop (proLen L)) = .ok S1 ∧
       symRun L codes ps.known ps.seedL ps.seedS k S1 = .ok S' ∧ m = 1 + k ∧ S'.pc = target ∧
       S'.dec = [] := by
   cases fuel with
@@ -359,19 +358,26 @@ theorem probe_spec {L : Layout} {codes : List Code} {ps ps' : PS} {here : Nat} {
 
 /-! ### Prologue and epilogue -/
 
-/-- One push of the prologue. -/
-theorem push_eq (L : Layout) (a : Call) (s : Cpu) (r : Gpr) (k : Nat) (hk : k < 6)
-    (hsp : s.r .rsp = a.sp - w (8*k)) (hle : 48 ≤ a.sp.toNat) :
-    step L a s (.reg (.pushReg r)) =
-      {s with r := updateReg s.r .rsp (a.sp - w (8*(k+1))),
-              stack := fun i => if i == 8*(k+1) then some (s.r r) else s.stack i} := by
-  have e1 : s.r .rsp - 8 = a.sp - w (8*(k+1)) := by
-    rw [hsp]; simp only [w]; bv_omega
-  have e2 : a.sp.toNat - (a.sp - w (8*(k+1))).toNat = 8*(k+1) := by
-    simp only [w]; bv_omega
-  have hc : (8 ≤ 8*(k+1) && 8*(k+1) ≤ 48 && 8*(k+1) % 8 == 0) = true := by
-    simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq]; omega
-  simp only [step, regOp, put, save, requireB, e1, e2, hc, Bool.and_true]
+theorem updateReg_same (rf : RegFile) (r : Gpr) (x y : W) :
+    updateReg (updateReg rf r x) r y = updateReg rf r y := by
+  funext q; simp only [updateReg]; split <;> rfl
+
+theorem calleeSaved_ne {r : Gpr} (h : calleeSaved.contains r = true) :
+    r ≠ .rsp ∧ r ≠ .rbp ∧ r ≠ .rax := by
+  cases r <;> simp [calleeSaved] at h ⊢
+
+theorem mem_unsaved {L : Layout} {r : Gpr} (h : r ∈ unsaved L) : r ≠ .rsp ∧ r ≠ .rbp ∧ r ≠ .rax := by
+  have hm := (List.mem_filter.mp h).1
+  revert hm; cases r <;> simp [calleeSaved]
+
+theorem imm8_locals {n : Nat} (h : n < 128) : (BitVec.ofNat 8 n).signExtend 64 = w n := by
+  rw [BitVec.signExtend_eq_setWidth_of_msb_false]
+  · apply BitVec.eq_of_toNat_eq
+    simp only [BitVec.toNat_setWidth, BitVec.toNat_ofNat, w]
+    omega
+  · rw [BitVec.msb_eq_false_iff_two_mul_lt]
+    simp only [BitVec.toNat_ofNat]
+    omega
 
 theorem signExtend_locals {n : Nat} (h : n < 2^31) : (BitVec.ofNat 32 n).signExtend 64 = w n := by
   rw [BitVec.signExtend_eq_setWidth_of_msb_false]
@@ -382,47 +388,221 @@ theorem signExtend_locals {n : Nat} (h : n < 2^31) : (BitVec.ofNat 32 n).signExt
     simp only [BitVec.toNat_ofNat]
     omega
 
+/-- A frame adjustment `rspImm` accepts adds or subtracts `n`. -/
+theorem rspImm_step {op : AluOp} {n : Nat} {i : X86Inst} (h : rspImm op n i = true) (L : Layout)
+    (a : Call) (s : Cpu) : step L a s (.reg i) = arith s .rsp (evalAluOp op (s.r .rsp) (w n)) := by
+  cases i <;> simp only [rspImm, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq,
+    Bool.false_eq_true] at h
+  · obtain ⟨⟨⟨rfl, rfl⟩, hn⟩, rfl⟩ := h
+    simp only [step, regOp, imm8_locals hn]
+  · obtain ⟨⟨⟨rfl, rfl⟩, hn⟩, rfl⟩ := h
+    simp only [step, regOp, signExtend_locals hn]
+
+/-- One push, `8*k` bytes below the entry stack pointer. -/
+theorem push_eq (L : Layout) (a : Call) (s : Cpu) (r : Gpr) (k : Nat) (hk : k < L.pushes)
+    (hsp : s.r .rsp = a.sp - w (8*k)) (hle : L.top ≤ a.sp.toNat) :
+    step L a s (.reg (.pushReg r)) =
+      {s with r := updateReg s.r .rsp (a.sp - w (8*(k+1))),
+              stack := fun i => if i == 8*(k+1) then some (s.r r) else s.stack i} := by
+  have htop : 8*(k+1) ≤ L.top := by unfold Layout.top; omega
+  have hsp' : 8*(k+1) ≤ a.sp.toNat := by omega
+  have e1 : s.r .rsp - 8 = a.sp - w (8*(k+1)) := by
+    rw [hsp]; simp only [w]; bv_omega
+  have e2 : a.sp.toNat - (a.sp - w (8*(k+1))).toNat = 8*(k+1) := by
+    simp only [w]; bv_omega
+  have hc : (8 ≤ 8*(k+1) && 8*(k+1) ≤ L.top && 8*(k+1) % 8 == 0) = true := by
+    simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq]; omega
+  simp only [step, regOp, put, save, requireB, e1, e2, hc, Bool.and_true]
+
+/-- The pushes of `rs`, starting `8*k` bytes below the entry stack pointer. -/
+theorem pushes_spec (L : Layout) (a : Call) (hle : L.top ≤ a.sp.toNat) :
+    ∀ (rs : List Gpr) (k : Nat) (s : Cpu), (∀ r ∈ rs, r ≠ .rsp) → k + rs.length ≤ L.pushes →
+      s.r .rsp = a.sp - w (8*k) →
+      ((pushOps rs).foldl (step L a) s).r = updateReg s.r .rsp (a.sp - w (8*(k+rs.length))) ∧
+      (∀ i (h : i < rs.length),
+        ((pushOps rs).foldl (step L a) s).stack (8*(k+i+1)) = some (s.r rs[i])) ∧
+      (∀ d, (d ≤ 8*k ∨ 8*(k+rs.length) < d) → ((pushOps rs).foldl (step L a) s).stack d = s.stack d) ∧
+      ((pushOps rs).foldl (step L a) s).pc = s.pc ∧ ((pushOps rs).foldl (step L a) s).ok = s.ok ∧
+      ((pushOps rs).foldl (step L a) s).heap = s.heap ∧
+      ((pushOps rs).foldl (step L a) s).returned = s.returned
+  | [], k, s, _, _, hsp => by
+    refine ⟨?_, fun i h => absurd h (Nat.not_lt_zero _), fun _ _ => rfl, rfl, rfl, rfl, rfl⟩
+    funext q
+    simp only [pushOps, List.map_nil, List.foldl_nil, List.length_nil, Nat.add_zero, updateReg]
+    split
+    · rename_i hq; rw [beq_iff_eq] at hq; subst hq; exact hsp
+    · rfl
+  | r :: rs, k, s, hr, hk, hsp => by
+    simp only [List.length_cons] at hk
+    have hpush := push_eq L a s r k (by omega) hsp hle
+    have ih := pushes_spec L a hle rs (k+1)
+      {s with r := updateReg s.r .rsp (a.sp - w (8*(k+1))),
+              stack := fun i => if i == 8*(k+1) then some (s.r r) else s.stack i}
+      (fun q hq => hr q (List.mem_cons_of_mem _ hq)) (by omega) (by simp)
+    have hfold : (pushOps (r :: rs)).foldl (step L a) s =
+        (pushOps rs).foldl (step L a)
+          {s with r := updateReg s.r .rsp (a.sp - w (8*(k+1))),
+                  stack := fun i => if i == 8*(k+1) then some (s.r r) else s.stack i} := by
+      simp only [pushOps, List.map_cons, List.foldl_cons]; rw [hpush]
+    rw [hfold]
+    obtain ⟨hr1, hst, hoth, hpc, hok, hheap, hret⟩ := ih
+    refine ⟨?_, ?_, ?_, hpc, hok, hheap, hret⟩
+    · rw [hr1, updateReg_same, show k + 1 + rs.length = k + (r :: rs).length by simp; omega]
+    · intro i h
+      cases i with
+      | zero =>
+        rw [hoth (8*(k+0+1)) (Or.inl (by omega))]
+        simp
+      | succ j =>
+        have hj : j < rs.length := by simp only [List.length_cons] at h; omega
+        rw [show 8*(k+(j+1)+1) = 8*(k+1+j+1) by omega, hst j hj, List.getElem_cons_succ]
+        exact congrArg some (updateReg_ne _ _ (hr _ (List.mem_cons_of_mem _ (List.getElem_mem hj))))
+    · intro d hd
+      simp only [List.length_cons] at hd
+      rw [hoth d (by omega)]
+      have hne : (d == 8*(k+1)) = false := by simp only [beq_eq_false_iff_ne]; omega
+      simp only [hne, Bool.false_eq_true, ↓reduceIte]
+
 /-- The state after the prologue instructions of fragment `b`. -/
 def proState (L : Layout) (a : Call) (b : Code) : Cpu :=
-  (proOps L.locals).foldl (step L a) {entry L a with pc := b.nextPC}
+  (b.ops.take (proLen L)).foldl (step L a) {entry a with pc := b.nextPC}
 
-theorem pro_facts (L : Layout) (a : Call) (b : Code) (hle : L.frame ≤ a.sp.toNat) (hl : L.locals < 2^31) :
+theorem pro_facts (L : Layout) (a : Call) (b : Code) (hv : valid L a = true)
+    (hsv : L.saved.all calleeSaved.contains = true) (hpro : proOK L b.ops = true) :
     let s := proState L a b
     s.pc = b.nextPC ∧ Saved L a s ∧ (∀ r, r ≠ .rsp → r ≠ .rbp → s.r r = a.regs r) ∧
-      s.scratch = (entry L a).scratch := by
+      s.heap = a.heap0 := by
   intro s
-  have h48 : 48 ≤ a.sp.toNat := by unfold Layout.frame at hle; omega
-  simp only [s, proState, proOps, List.foldl]
-  rw [push_eq L a _ .rbx 0 (by decide) ?h0 h48, push_eq L a _ .r12 1 (by decide) ?h1 h48,
-    push_eq L a _ .r13 2 (by decide) ?h2 h48, push_eq L a _ .r14 3 (by decide) ?h3 h48,
-    push_eq L a _ .r15 4 (by decide) ?h4 h48, push_eq L a _ .rbp 5 (by decide) ?h5 h48]
-  case h0 => simp [entry, Call.sp, w]
-  case h1 => simp
-  case h2 => simp
-  case h3 => simp
-  case h4 => simp
-  case h5 => simp
-  have hsub : a.sp - w 48 - w L.locals = a.sp - w L.frame := by
-    unfold Layout.frame; simp only [w]; bv_omega
-  refine ⟨rfl, ⟨rfl, rfl, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩, ?_, rfl⟩
-  all_goals simp [step, regOp, arith, put, evalAluOp, updateReg, signExtend_locals hl, hsub, entry, w]
-  intro r h1 h2
-  simp [h1, h2]
+  have hle := valid_frame hv
+  have htop : L.top ≤ a.sp.toNat := by unfold Layout.frame at hle; omega
+  have hne : ∀ r ∈ L.saved, r ≠ .rsp ∧ r ≠ .rbp ∧ r ≠ .rax := fun r hr =>
+    calleeSaved_ne (List.all_eq_true.mp hsv r hr)
+  simp only [proOK, Bool.and_eq_true, beq_iff_eq, Bool.or_eq_true] at hpro
+  obtain ⟨htake, hframe⟩ := hpro
+  have e0 : ({entry a with pc := b.nextPC} : Cpu).r .rsp = a.sp - w (8*0) := by
+    simp [entry, Call.sp, w]
+  have hpl : 0 + L.saved.length ≤ L.pushes := by unfold Layout.pushes; omega
+  obtain ⟨pr, pst, poth, ppc, pok, pheap, pret⟩ :=
+    pushes_spec L a htop L.saved 0 {entry a with pc := b.nextPC} (fun r hr => (hne r hr).1) hpl e0
+  have hkeep : ∀ r ∈ unsaved L, r ≠ .rsp ∧ r ≠ .rbp := fun r hr =>
+    ⟨(mem_unsaved hr).1, (mem_unsaved hr).2.1⟩
+  by_cases hl : L.locals = 0
+  · have hs : s = (pushOps L.saved).foldl (step L a) {entry a with pc := b.nextPC} := by
+      simp only [s, proState, proLen, hl, ↓reduceIte, Nat.add_zero, htake]
+    have hfr : L.frame = 8 * L.saved.length := by
+      simp [Layout.frame, Layout.top, Layout.pushes, hl]
+    rw [hs]
+    refine ⟨ppc, ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩, ?_, ?_⟩
+    · rw [pok]; rfl
+    · rw [pret]; rfl
+    · rw [pr, hfr]; simp
+    · rw [pr]; simp [hl, updateReg, entry]
+    · intro i h
+      rw [show 8*(i+1) = 8*(0+i+1) by omega, pst i h]
+      simp [entry]
+    · intro h; exact absurd hl h
+    · intro r hr; rw [pr, updateReg_ne _ _ (hkeep r hr).1]; rfl
+    · rw [pheap]; exact valid_heap hv
+    · intro r h1 _; rw [pr, updateReg_ne _ _ h1]; rfl
+    · rw [pheap]; rfl
+  · have hlen : proLen L = L.saved.length + 3 := by simp [proLen, hl]
+    simp only [hl, false_or] at hframe
+    split at hframe
+    · rename_i i rest hdrop
+      have htake3 : b.ops.take (proLen L) =
+          pushOps L.saved ++ [.reg (.pushReg .rbp), .reg (.movRR .rbp .rsp), .reg i] := by
+        rw [hlen, List.take_add, htake, hdrop]; rfl
+      have hpu : L.pushes = L.saved.length + 1 := by simp [Layout.pushes, hl]
+      have htopv : L.top = 8 * (L.saved.length + 1) := by simp [Layout.top, hpu]
+      have hs : s = step L a (step L a (step L a ((pushOps L.saved).foldl (step L a)
+          {entry a with pc := b.nextPC}) (.reg (.pushReg .rbp))) (.reg (.movRR .rbp .rsp))) (.reg i) := by
+        simp only [s, proState, htake3, List.foldl_append, List.foldl_cons, List.foldl_nil]
+      generalize ht1 : (pushOps L.saved).foldl (step L a) {entry a with pc := b.nextPC} = t1 at hs pr pst poth ppc pok pheap pret
+      rw [push_eq L a t1 .rbp L.saved.length (by omega) (by rw [pr]; simp) htop, rspImm_step hframe] at hs
+      rw [hs]
+      have hfr : a.sp - w (8 * (L.saved.length + 1)) - w L.locals = a.sp - w L.frame := by
+        have := valid_frame hv
+        unfold Layout.frame at this ⊢
+        rw [htopv] at this ⊢
+        simp only [w]; bv_omega
+      refine ⟨by simp [step, regOp, put, arith, ppc], ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩, ?_, ?_⟩
+      · simp [step, regOp, put, arith, pok, entry]
+      · simp [step, regOp, put, arith, pret, entry]
+      · simp [step, regOp, put, arith, updateReg, evalAluOp, hfr]
+      · simp [step, regOp, put, arith, updateReg, hl, htopv]
+      · intro j h
+        have hlt : (8*(j+1) == 8*(L.saved.length+1)) = false := by
+          simp only [beq_eq_false_iff_ne]; omega
+        have hp := pst j h
+        rw [show 8*(0+j+1) = 8*(j+1) by omega] at hp
+        simp only [step, regOp, put, arith, hlt, Bool.false_eq_true, ↓reduceIte, hp]
+        simp [entry]
+      · intro _
+        simp [step, regOp, put, arith, htopv, pr, updateReg, entry]
+      · intro r hr
+        simp [step, regOp, put, arith, updateReg, (hkeep r hr).1, (hkeep r hr).2, pr, entry]
+      · simp [step, regOp, put, arith, pheap]; exact valid_heap hv
+      · intro r h1 h2
+        simp [step, regOp, put, arith, updateReg, h1, h2, pr, entry]
+      · simp [step, regOp, put, arith, pheap, entry]
+    · cases hframe
 
-
-/-- One pop of the epilogue. -/
-theorem pop_eq (L : Layout) (a : Call) (s : Cpu) (r : Gpr) (k : Nat) (v : W) (hk : 1 ≤ k ∧ k ≤ 6)
-    (hsp : s.r .rsp = a.sp - w (8*k)) (hle : 48 ≤ a.sp.toNat) (hv : s.stack (8*k) = some v) :
+/-- One pop, `8*k` bytes below the entry stack pointer. -/
+theorem pop_eq (L : Layout) (a : Call) (s : Cpu) (r : Gpr) (k : Nat) (v : W) (hk : 1 ≤ k ∧ k ≤ L.pushes)
+    (hsp : s.r .rsp = a.sp - w (8*k)) (hle : L.top ≤ a.sp.toNat) (hv : s.stack (8*k) = some v) :
     step L a s (.reg (.popReg r)) =
       {s with r := updateReg (updateReg s.r .rsp (a.sp - w (8*(k-1)))) r v} := by
+  have htop : 8*k ≤ L.top := by unfold Layout.top; omega
+  have hsp' : 8*k ≤ a.sp.toNat := by omega
   have e1 : s.r .rsp + 8 = a.sp - w (8*(k-1)) := by
     rw [hsp]; simp only [w]; bv_omega
   have e2 : a.sp.toNat - (s.r .rsp).toNat = 8*k := by
     rw [hsp]; simp only [w]; bv_omega
-  have hc : (8 ≤ 8*k && 8*k ≤ 48 && 8*k % 8 == 0) = true := by
+  have hc : (8 ≤ 8*k && 8*k ≤ L.top && 8*k % 8 == 0) = true := by
     simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq]; omega
   simp only [step, regOp, put, requireB, e1, e2, hv, hc, Option.getD_some, Option.isSome_some,
     Bool.and_true]
+
+theorem popOps_cons (r : Gpr) (rs : List Gpr) :
+    popOps (r :: rs) = popOps rs ++ [.reg (.popReg r)] := by
+  simp [popOps]
+
+/-- The pops of `rs` in reverse, ending `8*k` bytes below the entry stack pointer. -/
+theorem pops_spec (L : Layout) (a : Call) (hle : L.top ≤ a.sp.toNat) :
+    ∀ (rs : List Gpr) (k : Nat) (s : Cpu), (∀ r ∈ rs, r ≠ .rsp) → k + rs.length ≤ L.pushes →
+      s.r .rsp = a.sp - w (8*(k+rs.length)) →
+      (∀ i (h : i < rs.length), s.stack (8*(k+i+1)) = some (a.regs rs[i])) →
+      ((popOps rs).foldl (step L a) s).r .rsp = a.sp - w (8*k) ∧
+      (∀ r, r ≠ .rsp → ((popOps rs).foldl (step L a) s).r r = if r ∈ rs then a.regs r else s.r r) ∧
+      ((popOps rs).foldl (step L a) s).stack = s.stack ∧ ((popOps rs).foldl (step L a) s).ok = s.ok ∧
+      ((popOps rs).foldl (step L a) s).returned = s.returned
+  | [], k, s, _, _, hsp, _ => by
+    simp only [popOps, List.reverse_nil, List.map_nil, List.foldl_nil, List.length_nil, Nat.add_zero] at hsp ⊢
+    refine ⟨hsp, fun r _ => by simp, ?_, ?_, ?_⟩ <;> first | rfl | trivial
+  | r :: rs, k, s, hr, hk, hsp, hst => by
+    simp only [List.length_cons] at hk hsp
+    obtain ⟨r1, rr, rst, rok, rret⟩ := pops_spec L a hle rs (k+1) s
+      (fun q hq => hr q (List.mem_cons_of_mem _ hq)) (by omega)
+      (by rw [hsp]; congr 2; omega)
+      (fun i h => by
+        have := hst (i+1) (by simp only [List.length_cons]; omega)
+        rw [show 8*(k+(i+1)+1) = 8*(k+1+i+1) by omega, List.getElem_cons_succ] at this
+        exact this)
+    rw [popOps_cons, List.foldl_append, List.foldl_cons, List.foldl_nil]
+    generalize ht : (popOps rs).foldl (step L a) s = t at r1 rr rst rok rret
+    have h0 : t.stack (8*(k+1)) = some (a.regs r) := by
+      rw [rst]; have := hst 0 (by simp); simpa using this
+    rw [pop_eq L a t r (k+1) (a.regs r) ⟨by omega, by omega⟩ r1 hle h0]
+    refine ⟨?_, ?_, rst, rok, rret⟩
+    · simp only [Nat.add_sub_cancel]
+      by_cases hrr : Gpr.rsp = r
+      · exact absurd hrr.symm (hr r (List.mem_cons_self ..))
+      · simp [updateReg, hrr]
+    · intro q hq
+      by_cases hqr : q = r
+      · subst hqr; simp
+      · simp only [updateReg, beq_iff_eq, hqr, ↓reduceIte, hq, List.mem_cons, false_or]
+        exact rr q hq
 
 /-- After the epilogue: returned with the frame restored and `v` in `rax`. -/
 structure Returned (a : Call) (v : W) (u : Cpu) : Prop where
@@ -437,47 +617,140 @@ structure Returned (a : Call) (v : W) (u : Cpu) : Prop where
   r14 : u.r .r14 = a.regs .r14
   r15 : u.r .r15 = a.regs .r15
 
-theorem epi_ops (L : Layout) (a : Call) (H : Hints) (ret : Nat) (ops : List Inst) (v : W) (t : Cpu) (p : Nat)
-    (hops : epiOps L.locals (H.loc ret) = some ops) (hl : L.locals < 2^31) (hle : L.frame ≤ a.sp.toNat)
-    (hs : Saved L a t) (hh : Holds L H t ret v) :
+/-- The pops and `ret` from the saved registers' slots, with `rbp` restored. -/
+theorem pops_ret (L : Layout) (a : Call) (t : Cpu) (v : W) (hle : L.top ≤ a.sp.toNat)
+    (hsv : L.saved.all calleeSaved.contains = true) (hok : t.ok = true)
+    (hsp : t.r .rsp = a.sp - w (8*L.saved.length)) (hbp : t.r .rbp = a.regs .rbp)
+    (hpushed : ∀ i (h : i < L.saved.length), t.stack (8*(i+1)) = some (a.regs L.saved[i]))
+    (hkeep : ∀ r ∈ unsaved L, t.r r = a.regs r) (hrax : t.r .rax = v) :
+    Returned a v ((popOps L.saved ++ [Inst.reg .ret]).foldl (step L a) t) := by
+  have hne : ∀ r ∈ L.saved, r ≠ .rsp ∧ r ≠ .rbp ∧ r ≠ .rax := fun r hr =>
+    calleeSaved_ne (List.all_eq_true.mp hsv r hr)
+  obtain ⟨r1, rr, _, rok, _⟩ := pops_spec L a hle L.saved 0 t (fun r hr => (hne r hr).1)
+    (by unfold Layout.pushes; omega) (by rw [hsp]; simp)
+    (fun i h => by rw [show 8*(0+i+1) = 8*(i+1) by omega]; exact hpushed i h)
+  rw [List.foldl_append, List.foldl_cons, List.foldl_nil]
+  generalize ht : (popOps L.saved).foldl (step L a) t = u at r1 rr rok
+  have hsp0 : u.r .rsp = a.sp := by rw [r1]; simp
+  have hreg : ∀ r ∈ calleeSaved, u.r r = a.regs r := by
+    intro r hr
+    have hrne : r ≠ .rsp := by
+      simp only [calleeSaved, List.mem_cons, List.not_mem_nil, or_false] at hr
+      rcases hr with h | h | h | h | h <;> (subst h; simp)
+    rw [rr r hrne]
+    split
+    · rfl
+    · rename_i hns
+      exact hkeep r (by simp [unsaved, hr, hns])
+  have hfin : ∀ q, q ≠ .rsp → (step L a u (.reg .ret)).r q = u.r q := by
+    intro q hq; simp [step, regOp, put, updateReg, hq]
+  constructor
+  · simp [step, regOp, put, rok, hok, hsp0, Call.sp]
+  · simp [step, regOp, put, hsp0, Call.sp]
+  · rw [hfin .rax (by simp), rr .rax (by simp)]
+    simp only [show Gpr.rax ∉ L.saved from fun h => (hne _ h).2.2 rfl, ↓reduceIte, hrax]
+  · simp [step, regOp, put, hsp0, Call.sp]
+  · rw [hfin .rbx (by simp)]; exact hreg .rbx (by simp [calleeSaved])
+  · rw [hfin .rbp (by simp), rr .rbp (by simp)]
+    simp only [show Gpr.rbp ∉ L.saved from fun h => (hne _ h).2.1 rfl, ↓reduceIte, hbp]
+  · rw [hfin .r12 (by simp)]; exact hreg .r12 (by simp [calleeSaved])
+  · rw [hfin .r13 (by simp)]; exact hreg .r13 (by simp [calleeSaved])
+  · rw [hfin .r14 (by simp)]; exact hreg .r14 (by simp [calleeSaved])
+  · rw [hfin .r15 (by simp)]; exact hreg .r15 (by simp [calleeSaved])
+
+/-- The epilogue after the return value is in `rax`. -/
+theorem tail_ops (L : Layout) (a : Call) (ops : List Inst) (t : Cpu) (v : W) (hv : valid L a = true)
+    (hsv : L.saved.all calleeSaved.contains = true) (htail : tailOK L ops = true)
+    (hs : Saved L a t) (hrax : t.r .rax = v) : Returned a v (ops.foldl (step L a) t) := by
+  have hle := valid_frame hv
+  have htop : L.top ≤ a.sp.toNat := by unfold Layout.frame at hle; omega
+  unfold tailOK at htail
+  by_cases hl : L.locals = 0
+  · simp only [hl, ↓reduceIte, beq_iff_eq] at htail
+    subst htail
+    have hfr : L.frame = 8 * L.saved.length := by
+      simp [Layout.frame, Layout.top, Layout.pushes, hl]
+    refine pops_ret L a t v htop hsv hs.ok (by rw [hs.sp, hfr]) (by rw [hs.bp]; simp [hl])
+      hs.pushed hs.keep hrax
+  · simp only [hl, ↓reduceIte] at htail
+    split at htail
+    · rename_i i rest
+      simp only [Bool.and_eq_true, beq_iff_eq] at htail
+      obtain ⟨hi, rfl⟩ := htail
+      have hpu : L.pushes = L.saved.length + 1 := by simp [Layout.pushes, hl]
+      have htopv : L.top = 8 * (L.saved.length + 1) := by simp [Layout.top, hpu]
+      simp only [List.foldl_cons]
+      rw [rspImm_step hi]
+      have e1 : (arith t .rsp (evalAluOp .add (t.r .rsp) (w L.locals))).r .rsp =
+          a.sp - w (8 * (L.saved.length + 1)) := by
+        simp only [arith, put, updateReg_eq, evalAluOp, hs.sp]
+        unfold Layout.frame at hle ⊢
+        rw [htopv] at hle ⊢
+        simp only [w]; bv_omega
+      rw [pop_eq L a _ .rbp (L.saved.length + 1) (a.regs .rbp) ⟨by omega, by omega⟩ e1 htop
+        (by simp only [arith, put]; rw [← htopv]; exact hs.rbp hl)]
+      apply pops_ret L a _ v htop hsv
+      · simp [arith, put, hs.ok]
+      · simp [updateReg]
+      · simp [updateReg]
+      · intro j h; simp only [arith, put]; exact hs.pushed j h
+      · intro r hr
+        have h1 := mem_unsaved hr
+        simp [updateReg, arith, put, h1.1, h1.2.1, hs.keep r hr]
+      · simp [updateReg, arith, put, hrax]
+    · cases htail
+
+theorem Saved.put_rax {L : Layout} {a : Call} {t : Cpu} (hs : Saved L a t) (v : W) :
+    Saved L a (put t .rax v) where
+  ok := hs.ok
+  live := hs.live
+  sp := by simp [put, updateReg, hs.sp]
+  bp := by simp [put, updateReg, hs.bp]
+  pushed := hs.pushed
+  rbp := hs.rbp
+  keep r hr := by simp [put, updateReg, (mem_unsaved hr).2.2, hs.keep r hr]
+  size := hs.size
+
+theorem epi_ops (L : Layout) (a : Call) (H : Hints) (ret : Nat) (ops : List Inst) (v : W) (t : Cpu)
+    (p : Nat) (hv : valid L a = true) (hsv : L.saved.all calleeSaved.contains = true)
+    (hops : epiOK L (H.loc ret) ops = true) (hs : Saved L a t) (hh : Holds L H t ret v) :
     Returned a v (ops.foldl (step L a) {t with pc := p}) := by
-  have h48 : 48 ≤ a.sp.toNat := by unfold Layout.frame at hle; omega
-  have hsx := signExtend_locals hl
-  have hfr : a.sp - w L.frame + w L.locals = a.sp - w (8*6) := by
-    unfold Layout.frame; simp only [w]; bv_omega
+  have hs' : Saved L a {t with pc := p} :=
+    ⟨hs.ok, hs.live, hs.sp, hs.bp, hs.pushed, hs.rbp, hs.keep, hs.size⟩
   unfold Holds at hh
-  unfold epiOps at hops
+  unfold epiOK at hops
   split at hops
-  · rename_i d heq
+  · rename_i d q rest heq
     rw [heq] at hh
-    cases hops
+    simp only [Bool.and_eq_true, beq_iff_eq] at hops
+    obtain ⟨rfl, htail⟩ := hops
     obtain ⟨hf, hsd⟩ := hh
     simp only [frameOK, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hf
-    have hd' : d % 18446744073709551616 = d := Nat.mod_eq_of_lt (by omega)
-    simp only [List.foldl]
-    rw [pop_eq L a _ .rbp 6 (a.regs .rbp) (by decide) ?a6 h48 ?b6,
-      pop_eq L a _ .r15 5 (a.regs .r15) (by decide) ?a5 h48 ?b5,
-      pop_eq L a _ .r14 4 (a.regs .r14) (by decide) ?a4 h48 ?b4,
-      pop_eq L a _ .r13 3 (a.regs .r13) (by decide) ?a3 h48 ?b3,
-      pop_eq L a _ .r12 2 (a.regs .r12) (by decide) ?a2 h48 ?b2,
-      pop_eq L a _ .rbx 1 (a.regs .rbx) (by decide) ?a1 h48 ?b1]
-    · constructor <;> simp [step, regOp, arith, put, readSlot, requireB, inFrame, Cpu.slot, evalAluOp,
-        hsx, hd', hf, hsd, hs.ok, hs.sp, hs.bp, updateReg, w, hfr]
-    all_goals simp [step, regOp, arith, put, readSlot, requireB, inFrame, Cpu.slot, evalAluOp, hsx,
-      hd', hf, hsd, hs.ok, hs.sp, hs.bp, hs.rbp, hs.r15, hs.r14, hs.r13, hs.r12, hs.bx, updateReg, w, hfr]
-  · rename_i r heq
+    have hl : L.locals ≠ 0 := by omega
+    have hd' : (-(-(BitVec.ofNat 64 d))).toNat = d := by
+      have hfr := valid_frame hv
+      have hsp := a.sp.isLt
+      unfold Layout.frame at hfr
+      rw [BitVec.neg_neg]; simp only [BitVec.toNat_ofNat]; omega
+    have hin : inFrame L a {t with pc := p} d = true := by
+      simp [inFrame, hs.sp, hs.bp, hl, hf.1.1, hf.1.2, hf.2]
+    simp only [List.foldl_cons]
+    have hstep : step L a {t with pc := p} (.load false .rax ⟨.rbp, none, -(BitVec.ofNat 64 d)⟩) =
+        put {t with pc := p} .rax v := by
+      simp only [step, beq_self_eq_true, Option.isNone_none, Bool.not_false, Bool.and_self,
+        ↓reduceIte, hd', readSlot, hin, Cpu.slot, hsd, Option.isSome_some, Option.getD_some]
+      simp [requireB, hs.ok]
+    rw [hstep]
+    exact tail_ops L a rest _ v hv hsv htail (hs'.put_rax v) (by simp [put])
+  · rename_i r q rest heq
     rw [heq] at hh
-    cases hops
-    simp only [List.foldl]
-    rw [pop_eq L a _ .rbp 6 (a.regs .rbp) (by decide) ?c6 h48 ?e6,
-      pop_eq L a _ .r15 5 (a.regs .r15) (by decide) ?c5 h48 ?e5,
-      pop_eq L a _ .r14 4 (a.regs .r14) (by decide) ?c4 h48 ?e4,
-      pop_eq L a _ .r13 3 (a.regs .r13) (by decide) ?c3 h48 ?e3,
-      pop_eq L a _ .r12 2 (a.regs .r12) (by decide) ?c2 h48 ?e2,
-      pop_eq L a _ .rbx 1 (a.regs .rbx) (by decide) ?c1 h48 ?e1]
-    · constructor <;> simp [step, regOp, arith, put, evalAluOp, hsx, hh, hs.ok, hs.sp, updateReg, w, hfr]
-    all_goals simp [step, regOp, arith, put, evalAluOp, hsx, hh, hs.ok, hs.sp, hs.rbp, hs.r15,
-      hs.r14, hs.r13, hs.r12, hs.bx, updateReg, w, hfr]
+    simp only [Bool.and_eq_true, beq_iff_eq] at hops
+    obtain ⟨rfl, htail⟩ := hops
+    simp only [List.foldl_cons]
+    have hstep : step L a {t with pc := p} (.reg (.movRR .rax r)) = put {t with pc := p} .rax v := by
+      simp only [step, regOp]; rw [← hh]
+    rw [hstep]
+    exact tail_ops L a rest _ v hv hsv htail (hs'.put_rax v) (by simp [put])
   · cases hops
 
 /-! ### The invariant along a path -/
@@ -488,7 +761,7 @@ theorem epi_ops (L : Layout) (a : Call) (H : Hints) (ret : Nat) (ops : List Inst
 structure Cons (L : Layout) (H : Hints) (a : Call) (ps : PS) (c : Ctx) (mem0 : SMem)
     (init0 : Nat → Bool) (env : SEnv) (mem : SMem) (init : Nat → Bool) : Prop where
   saved : Saved L a c.s
-  rel0 : MemRel a init0 mem0 c.s.scratch
+  rel0 : MemRel a init0 mem0 c.s.heap
   known : ∀ k ∈ ps.known, (c.s.stack k).isSome = true
   vlen : c.vals.length = ps.loads.length
   vals : ∀ k e, lookup k ps.env = some e → e.eval c = env k ∧ ebnd ps.loads.length e
@@ -498,20 +771,20 @@ structure Cons (L : Layout) (H : Hints) (a : Call) (ps : PS) (c : Ctx) (mem0 : S
   stores : mem = applySt c ps.stores mem0
   ghost : init = initSt a c ps.stores init0
   stB : ∀ q ∈ ps.stores, ebnd ps.loads.length q.1 ∧ ebnd ps.loads.length q.2.2 ∧
-    storeFits a (L.space a.m) (q.1.eval c) q.2.1 = true ∧ (q.2.1 = 1 ∨ q.2.1 = 8)
+    storeFits a (q.1.eval c) q.2.1 = true ∧ (q.2.1 = 1 ∨ q.2.1 = 8)
   facts : ∀ p ∈ ps.facts, nzB (p.1.eval c) = p.2 ∧ ebnd ps.loads.length p.1
 
 /-- Where a path starts: inside fragment 0 after the prologue, or at its sync point. -/
 def Begin (L : Layout) (codes : List Code) (a : Call) (ps : PS) (c : Ctx) : Prop :=
   if ps.entry then ∃ b, codes.find? (fun b => b.pc == 0) = some b ∧
-    b.ops.take 8 = proOps L.locals ∧ c.s = proState L a b
+    proOK L b.ops = true ∧ c.s = proState L a b
   else c.s.pc = ps.pc0
 
 /-- The machine state the native path starts from. -/
-def pstart (L : Layout) (a : Call) (ps : PS) (c : Ctx) : Cpu := if ps.entry then entry L a else c.s
+def pstart (a : Call) (ps : PS) (c : Ctx) : Cpu := if ps.entry then entry a else c.s
 
 def offsOf (a : Call) (c : Ctx) (seeds : List (E × Nat)) : List Nat :=
-  seeds.map fun p => (p.1.eval c).toNat - (a.ctx.toNat + 16)
+  seeds.map fun p => heapOff a (p.1.eval c) p.2
 
 /-- The executor's context for a path: its store offsets. -/
 def runCtx (a : Call) (ps : PS) (c : Ctx) : Ctx := {c with offs := offsOf a c ps.seedS}
@@ -532,10 +805,9 @@ theorem Cons.reseed {L : Layout} {H : Hints} {a : Call} {ps q : PS} {c : Ctx} {m
 
 /-- The executor's environment for a path. -/
 theorem Cons.env {L : Layout} {H : Hints} {a : Call} {ps : PS} {c : Ctx} {mem0 mem : SMem}
-    {init0 init : Nat → Bool} {env : SEnv} (hv : valid L a = true)
-    (hc : Cons L H a ps c mem0 init0 env mem init) :
+    {init0 init : Nat → Bool} {env : SEnv} (hc : Cons L H a ps c mem0 init0 env mem init) :
     Env L a (runCtx a ps c) ps.known ps.seedL ps.seedS where
-  bp := hc.saved.bp
+  bp hl := by show c.s.r .rbp = _; rw [hc.saved.bp]; simp [hl]
   sp := hc.saved.sp
   known := hc.known
   load i e n h := by
@@ -554,13 +826,12 @@ theorem Cons.env {L : Layout} {H : Hints} {a : Call} {ps : PS} {c : Ctx} {mem0 m
     obtain ⟨_, _, hfit, hwid⟩ := hc.stB _ (List.getElem_mem hi)
     have he : e.eval (runCtx a ps c) = ps.stores[i].1.eval c := by
       rw [runCtx, eval_offs, norm_eq_eval hn]
-    have hoff : (runCtx a ps c).offs.getD i 0 = (ps.stores[i].1.eval c).toNat - (a.ctx.toNat + 16) := by
+    have hoff : (runCtx a ps c).offs.getD i 0 = heapOff a (ps.stores[i].1.eval c) ps.stores[i].2.1 := by
       simp only [runCtx, offsOf, List.getD_eq_getElem?_getD, List.getElem?_map, h, Option.map_some,
         Option.getD_some]
-      rw [norm_eq_eval hn]
-    have hsz' : t.scratch.size = L.space a.m := by rw [hsz]; exact hc.saved.size
+      rw [norm_eq_eval hn, show n = ps.stores[i].2.1 from hw]
     rw [he, hoff, show n = ps.stores[i].2.1 from hw]
-    exact storeAt_src hv hsz' (by omega) hfit v
+    exact storeAt_src hfit v
 
 /-- Native writes that `writesOK` matched to the source stores write the
 same bytes. -/
@@ -576,12 +847,12 @@ theorem applyWrites_nat (a : Call) (c : Ctx) (seeds : List (E × Nat)) :
     simp only [wrOK, Bool.and_eq_true, beq_iff_eq] at h0
     obtain ⟨⟨hn, hv⟩, hs⟩ := h0
     split at hs
-    · rename_i a' _ hseed
-      simp only [beq_iff_eq] at hs
-      have hoff : (offsOf a c seeds).getD i 0 = (ad.eval c).toNat - (a.ctx.toNat + 16) := by
+    · rename_i a' m hseed
+      simp only [Bool.and_eq_true, beq_iff_eq] at hs
+      have hoff : (offsOf a c seeds).getD i 0 = heapOff a (ad.eval c) n := by
         simp only [offsOf, List.getD_eq_getElem?_getD, List.getElem?_map, hseed, Option.map_some,
           Option.getD_some]
-        rw [norm_eq_eval hs]
+        rw [norm_eq_eval hs.1, hs.2]
       simp only [applyWrites, applyNat]
       rw [hoff, eval_offs c (offsOf a c seeds) v, norm_eq_eval (c := c) hv, hn]
       exact applyWrites_nat a c seeds ws sts _ (by simpa using hl)
@@ -590,22 +861,24 @@ theorem applyWrites_nat (a : Call) (c : Ctx) (seeds : List (E × Nat)) :
 
 /-- A run that writes no stack word at or below the saved registers keeps the frame. -/
 theorem Saved.run {L : Layout} {a : Call} {c : Ctx} {S : St} {t : Cpu} (hs : Saved L a c.s)
-    (rel : Rel L a c S t) (hstk : ∀ p ∈ S.stack, 48 < p.1) : Saved L a t := by
-  have keep : ∀ k, k % 8 = 0 → k ≤ 48 → t.stack k = c.s.stack k := fun k h8 hk =>
+    (rel : Rel L a c S t) (hstk : ∀ p ∈ S.stack, L.top < p.1)
+    (hkeep : ∀ r ∈ unsaved L, S.regs.get r = .reg r) : Saved L a t := by
+  have keep : ∀ k, k % 8 = 0 → k ≤ L.top → t.stack k = c.s.stack k := fun k h8 hk =>
     rel.keep k h8 (by unfold Layout.frame; omega) (lookup_none fun hm => by
       obtain ⟨p, hp, rfl⟩ := List.mem_map.mp hm
       have := hstk p hp
       omega)
-  refine ⟨rel.ok, rel.live, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  refine ⟨rel.ok, rel.live, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · rw [rel.regs, show S.regs.get .rsp = S.regs.rsp from rfl, rel.sp]; exact hs.sp
   · rw [rel.regs, show S.regs.get .rbp = S.regs.rbp from rfl, rel.bp]; exact hs.bp
-  · rw [keep 8 rfl (by decide)]; exact hs.bx
-  · rw [keep 16 rfl (by decide)]; exact hs.r12
-  · rw [keep 24 rfl (by decide)]; exact hs.r13
-  · rw [keep 32 rfl (by decide)]; exact hs.r14
-  · rw [keep 40 rfl (by decide)]; exact hs.r15
-  · rw [keep 48 rfl (by decide)]; exact hs.rbp
-  · rw [rel.scratch, applyWrites_size]; exact hs.size
+  · intro i h
+    have : 8*(i+1) ≤ L.top := by unfold Layout.top Layout.pushes; omega
+    rw [keep _ (by omega) this]; exact hs.pushed i h
+  · intro hl
+    rw [keep _ L.top_mod (Nat.le_refl _)]; exact hs.rbp hl
+  · intro r hr
+    rw [rel.regs, hkeep r hr]; exact hs.keep r hr
+  · rw [rel.heap, applyWrites_size]; exact hs.size
 
 /-- A slot `slotOK` accepts is in its location after the run. -/
 theorem slotOK_holds {L : Layout} {H : Hints} {a : Call} {ps : PS} {S : St} {c : Ctx} {t : Cpu}
@@ -639,11 +912,12 @@ theorem slotOK_holds {L : Layout} {H : Hints} {a : Call} {ps : PS} {S : St} {c :
         · rename_i hcon
           cases hsv
           simp only [frameOK, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hf
+          have h8 := L.top_mod
           rw [rel.keep _ (by omega) (by unfold Layout.frame; omega) hl]
           have hsome := hknown _ (List.contains_iff_mem.mp hcon)
           obtain ⟨x, hx⟩ := Option.isSome_iff_exists.mp hsome
           rw [hx, ← hvals k e hval, ← norm_eq_eval hs]
-          show some x = some ((c.s.stack (48+d)).getD 0)
+          show some x = some ((c.s.stack (L.top+d)).getD 0)
           rw [hx]; rfl
         · cases hsv
     · cases hs
@@ -671,37 +945,60 @@ theorem obls_hold {c : Ctx} : ∀ (os : List Obl) (fs : List (E × Bool)), os.le
 theorem entry_step {L : Layout} {a : Call} {c : Ctx} {codes : List Code} {known : List Nat}
     {loads stores : List (E × Nat)} {b : Code} {p : Nat} {dec : List Bool} {S1 : St}
     (env : Env L a c known loads stores) (hprog : program L = codes)
-    (hb : codes.find? (fun b => b.pc == 0) = some b) (hpro : b.ops.take 8 = proOps L.locals)
+    (hb : codes.find? (fun b => b.pc == 0) = some b)
     (hs : c.s = proState L a b) (hpc : c.s.pc = b.nextPC) (hok : c.s.ok = true)
     (hlive : c.s.returned = none)
-    (h1 : symOps L known loads stores 0 {start p dec with pc := b.nextPC} (b.ops.drop 8) = .ok S1)
+    (h1 : symOps L known loads stores 0 {start p dec with pc := b.nextPC} (b.ops.drop (proLen L)) = .ok S1)
     (hO : ∀ o ∈ S1.obls, o.Holds c) :
-    ∃ t, Path L a 1 (entry L a) t ∧ Rel L a c S1 t := by
+    ∃ t, Path L a 1 (entry a) t ∧ Rel L a c S1 t := by
   have rel0 : Rel L a c {start p dec with pc := b.nextPC} c.s := by
     have := start_rel (L := L) (a := a) (c := c) (dec := dec) hok hlive
     rw [hpc] at this
     exact this
-  have re := symOps_sound env (b.ops.drop 8) _ S1 c.s rel0 h1 hO
-  have hev : evalCode L a b (entry L a) = (b.ops.drop 8).foldl (step L a) c.s := by
-    conv => lhs; rw [evalCode, ← List.take_append_drop 8 b.ops]
-    rw [List.foldl_append, hpro, hs]
+  have re := symOps_sound env (b.ops.drop (proLen L)) _ S1 c.s rel0 h1 hO
+  have hev : evalCode L a b (entry a) = (b.ops.drop (proLen L)).foldl (step L a) c.s := by
+    conv => lhs; rw [evalCode, ← List.take_append_drop (proLen L) b.ops]
+    rw [List.foldl_append, hs]
     rfl
   have hat : atPC L 0 = some b := by rw [atPC, hprog]; exact hb
-  have htick : tick L a 0 (entry L a) = shrink L (evalCode L a b (entry L a)) 0 := by
+  have htick : tick L a 0 (entry a) = shrink L (evalCode L a b (entry a)) 0 := by
     rw [tick, hat]
-  have rel1 : Rel L a c S1 (tick L a 0 (entry L a)) := by
+  have rel1 : Rel L a c S1 (tick L a 0 (entry a)) := by
     rw [htick, shrink, hev]
     split
     · exact re.compact
     · exact re
   refine ⟨_, Path.step ?_, rel1⟩
-  show (if (entry L a).ok && (entry L a).returned.isNone && (tick L a (entry L a).pc (entry L a)).ok then
-    some (tick L a (entry L a).pc (entry L a)) else none) = _
-  rw [show (entry L a).pc = 0 from rfl, rel1.ok]
+  show (if (entry a).ok && (entry a).returned.isNone && (tick L a (entry a).pc (entry a)).ok then
+    some (tick L a (entry a).pc (entry a)) else none) = _
+  rw [show (entry a).pc = 0 from rfl, rel1.ok]
   rfl
 
-theorem pro_pc (L : Layout) (a : Call) (b : Code) : (proState L a b).pc = b.nextPC := by
-  simp [proState, proOps, step, regOp, put, save, requireB, arith]
+theorem pushOps_pc (L : Layout) (a : Call) : ∀ (rs : List Gpr) (s : Cpu),
+    ((pushOps rs).foldl (step L a) s).pc = s.pc
+  | [], _ => rfl
+  | r :: rs, s => by
+    simp only [pushOps, List.map_cons, List.foldl_cons]
+    exact (pushOps_pc L a rs _).trans (by simp [step, regOp, save, requireB, put])
+
+theorem pro_pc (L : Layout) (a : Call) (b : Code) (hpro : proOK L b.ops = true) :
+    (proState L a b).pc = b.nextPC := by
+  simp only [proOK, Bool.and_eq_true, beq_iff_eq, Bool.or_eq_true] at hpro
+  obtain ⟨htake, hframe⟩ := hpro
+  by_cases hl : L.locals = 0
+  · simp only [proState, proLen, hl, ↓reduceIte, Nat.add_zero, htake]
+    exact pushOps_pc L a L.saved _
+  · simp only [hl, false_or] at hframe
+    split at hframe
+    · rename_i i rest hdrop
+      have htake3 : b.ops.take (proLen L) =
+          pushOps L.saved ++ [.reg (.pushReg .rbp), .reg (.movRR .rbp .rsp), .reg i] := by
+        rw [show proLen L = L.saved.length + 3 by simp [proLen, hl], List.take_add, htake, hdrop]; rfl
+      simp only [proState, htake3, List.foldl_append, List.foldl_cons, List.foldl_nil]
+      rw [rspImm_step hframe]
+      simp only [arith, put, step, regOp, save, requireB]
+      exact pushOps_pc L a L.saved _
+    · cases hframe
 
 /-- A path that `syncTo` accepts reaches `pc` with `live` in their locations. -/
 theorem syncTo_sound {L : Layout} {codes : List Code} {H : Hints} {a : Call}
@@ -709,21 +1006,21 @@ theorem syncTo_sound {L : Layout} {codes : List Code} {H : Hints} {a : Call}
     {ps : PS} {pc : Nat} {live : List Nat} (h : syncTo L codes H ps pc live = true)
     {c : Ctx} {mem0 mem : SMem} {init0 init : Nat → Bool} {env : SEnv}
     (hc : Cons L H a ps c mem0 init0 env mem init) (hb : Begin L codes a ps c) :
-    ∃ n t, Path L a n (pstart L a ps c) t ∧ t.pc = pc ∧ Sim L H a live env mem init t := by
+    ∃ n t, Path L a n (pstart a ps c) t ∧ t.pc = pc ∧ Sim L H a live env mem init t := by
   unfold syncTo at h
   split at h
   · rename_i q m S hdisc
     simp only [writesOK, Bool.and_eq_true, beq_iff_eq, List.all_eq_true, decide_eq_true_eq] at h
-    obtain ⟨⟨⟨⟨hlen, hobl⟩, hstk⟩, hlive⟩, hwlen, hw⟩ := h
+    obtain ⟨⟨⟨⟨⟨hlen, hobl⟩, hstk⟩, hkeep⟩, hlive⟩, hwlen, hw⟩ := h
     obtain ⟨hrun, hsq, eq⟩ := discover_spec _ ps q (m, S) hdisc hc.seeds
     have hcq := hc.reseed hsq eq
     have he : q.entry = ps.entry := by rw [eq]
     have hp0 : q.pc0 = ps.pc0 := by rw [eq]
-    have envq := hcq.env hv
+    have envq := hcq.env
     have hO : ∀ o ∈ S.obls, o.Holds (runCtx a q c) :=
       obls_hold S.obls q.facts hlen hobl fun f hf => by
         rw [runCtx, eval_offs]; exact (hcq.facts f hf).1
-    obtain ⟨n, t, hp, rel, hpc⟩ : ∃ n t, Path L a n (pstart L a ps c) t ∧ Rel L a (runCtx a q c) S t ∧
+    obtain ⟨n, t, hp, rel, hpc⟩ : ∃ n t, Path L a n (pstart a ps c) t ∧ Rel L a (runCtx a q c) S t ∧
         S.pc = pc := by
       unfold Begin at hb
       unfold pstart
@@ -747,19 +1044,19 @@ theorem syncTo_sound {L : Layout} {codes : List Code} {H : Hints} {a : Call}
         cases hb'
         have hO1 : ∀ o ∈ S1.obls, o.Holds (runCtx a q c) := fun o ho =>
           hO o (symRun_obls k S1 S hk o ho)
-        obtain ⟨t1, hp1, rel1⟩ := entry_step envq hprog hb0 hpro hs (by rw [show (runCtx a q c).s = c.s
-          from rfl, hs, pro_pc]) hcq.saved.ok hcq.saved.live h1 hO1
+        obtain ⟨t1, hp1, rel1⟩ := entry_step envq hprog hb0 hs (by rw [show (runCtx a q c).s = c.s
+          from rfl, hs, pro_pc L a b hpro]) hcq.saved.ok hcq.saved.live h1 hO1
         obtain ⟨t, hp, rel⟩ := symRun_sound envq hprog k S1 S t1 rel1 hk hO
         exact ⟨1 + k, t, hp1.cat hp, rel, hpc⟩
     refine ⟨n, t, hp, rel.pc.trans hpc, ?_, ?_, ?_⟩
-    · exact Saved.run (c := runCtx a q c) hcq.saved rel fun p hp => hstk p hp
+    · exact Saved.run (c := runCtx a q c) hcq.saved rel (fun p hp => hstk p hp) hkeep
     · intro k hk
       exact slotOK_holds (hlive k hk) rel (fun k e he => by rw [runCtx, eval_offs]; exact (hcq.vals k e he).1)
         hcq.known
-    · rw [rel.scratch, show (runCtx a q c) = {c with offs := offsOf a c q.seedS} from rfl,
+    · rw [rel.heap, show (runCtx a q c) = {c with offs := offsOf a c q.seedS} from rfl,
         applyWrites_nat a c q.seedS S.writes q.stores _ hwlen hw, hcq.ghost, hcq.stores]
-      exact applySt_rel hv c q.stores init0 mem0 c.s.scratch hcq.saved.size hcq.rel0
+      exact applySt_rel hv c q.stores init0 mem0 c.s.heap hcq.saved.size hcq.rel0
         fun x hx => ⟨(hcq.stB x hx).2.2.1, (hcq.stB x hx).2.2.2⟩
   · cases h
 
-end NobleByteLev.Native.Refine
+end NobleNative.Refine

@@ -1,7 +1,7 @@
-import NobleNativeMemory
+import NobleRegionMachine
 
 /-!
-Symbolic execution of `NobleNativeMachine` fragments, proved sound once.
+Symbolic execution of `NobleRegionMachine` fragments, proved sound once.
 
 A run starts from a concrete state `c.s`. Every register value is a word over
 that state: its registers and known stack words, caller-supplied heap load
@@ -10,11 +10,11 @@ listed for the run, and the caller states what that access does. Each conditiona
 branch follows a listed decision and records its condition as an obligation.
 `run_sound` turns an accepted run into a machine path whose final state
 agrees with the symbolic result. Nothing here depends on a particular kernel
-image or calling convention.
+image, region layout or calling convention.
 -/
 set_option autoImplicit false
-namespace NobleByteLev.Native.Sym
-open X86_64ScalarSuperoptSem X86_64RegAllocSem NobleByteLev.Native
+namespace NobleNative.Sym
+open X86_64ScalarSuperoptSem X86_64RegAllocSem NobleNative
 
 /-! ### Symbolic words -/
 
@@ -236,16 +236,16 @@ def symStep (L : Layout) (known : List Nat) (loads stores : List (E × Nat)) (he
   | .imul r q k => S.arith here r (.mul (S.regs.get q) (.lit k))
   | .cmpSlot d imm =>
     if frameOK L d then
-      match slotVal known S (48+d) with
+      match slotVal known S (L.top+d) with
       | some v => .ok {S with flags := some (.sub v (.lit imm))}
-      | none => .fail (.slot here (48+d))
+      | none => .fail (.slot here (L.top+d))
     else .fail (.frame here)
   | .load b r p =>
     if p.base == .rbp && p.index.isNone && !b then
       if frameOK L (-p.disp).toNat then
-        match slotVal known S (48+(-p.disp).toNat) with
+        match slotVal known S (L.top+(-p.disp).toNat) with
         | some v => S.put here r v
-        | none => .fail (.slot here (48+(-p.disp).toNat))
+        | none => .fail (.slot here (L.top+(-p.disp).toNat))
       else .fail (.frame here)
     else if S.writes.isEmpty then
       match indexOf (addr S.regs p, if b then 1 else 8) loads with
@@ -255,7 +255,7 @@ def symStep (L : Layout) (known : List Nat) (loads stores : List (E × Nat)) (he
   | .store b p r =>
     if p.base == .rbp && p.index.isNone && !b then
       if frameOK L (-p.disp).toNat then
-        .ok {S with stack := assign (48+(-p.disp).toNat) (S.regs.get r) S.stack}
+        .ok {S with stack := assign (L.top+(-p.disp).toNat) (S.regs.get r) S.stack}
       else .fail (.frame here)
     else
       match indexOf (addr S.regs p, if b then 1 else 8) stores with
@@ -308,17 +308,17 @@ def applyWrites (c : Ctx) : List (Nat × E × Nat) → Buf → Buf
 /-! ### Soundness -/
 
 /-- What the caller proves about the start state of a run. Loads read the
-start scratch (the executor refuses a heap load after a heap store); each
-listed store address writes scratch at the matching offset. -/
+start heap (the executor refuses a heap load after a heap store); each
+listed store address writes the heap at the matching offset. -/
 structure Env (L : Layout) (a : Call) (c : Ctx) (known : List Nat) (loads stores : List (E × Nat)) :
     Prop where
-  bp : c.s.r .rbp = a.sp - 48
+  bp : L.locals ≠ 0 → c.s.r .rbp = a.sp - w L.top
   sp : c.s.r .rsp = a.sp - w L.frame
   known : ∀ k ∈ known, (c.s.stack k).isSome = true
   load : ∀ i e n, loads[i]? = some (e, n) → loadAt a c.s (e.eval c) n = some (c.vals.getD i 0)
   store : ∀ i e n, stores[i]? = some (e, n) → ∀ (t : Cpu) (v : W),
-    t.scratch.size = c.s.scratch.size →
-    storeAt a t (e.eval c) v n = {t with scratch := writeBytes (c.offs.getD i 0) v n t.scratch}
+    t.heap.size = c.s.heap.size →
+    storeAt a t (e.eval c) v n = {t with heap := writeBytes (c.offs.getD i 0) v n t.heap}
 
 /-- A machine state agreeing with a symbolic state over the start state. -/
 structure Rel (L : Layout) (a : Call) (c : Ctx) (S : St) (t : Cpu) : Prop where
@@ -332,7 +332,7 @@ structure Rel (L : Layout) (a : Call) (c : Ctx) (S : St) (t : Cpu) : Prop where
   slots : ∀ k v, lookup k S.stack = some v → t.stack k = some (v.eval c)
   aligned : ∀ k v, lookup k S.stack = some v → k % 8 = 0 ∧ k ≤ L.frame
   keep : ∀ k, k % 8 = 0 → k ≤ L.frame → lookup k S.stack = none → t.stack k = c.s.stack k
-  scratch : t.scratch = applyWrites c S.writes c.s.scratch
+  heap : t.heap = applyWrites c S.writes c.s.heap
 
 theorem indexOf_get {x : E × Nat} : ∀ {l : List (E × Nat)} {i : Nat},
     indexOf x l = some i → l[i]? = some x
@@ -402,16 +402,10 @@ theorem applyWrites_snoc (c : Ctx) (wr : Nat × E × Nat) : ∀ (ws : List (Nat 
   | [], _ => rfl
   | (_, _, _) :: ws, _ => applyWrites_snoc c wr ws _
 
-theorem loadAt_congr {a : Call} {s t : Cpu} (h : s.scratch = t.scratch) :
+theorem loadAt_congr {a : Call} {s t : Cpu} (h : s.heap = t.heap) :
     loadAt a s = loadAt a t := by
   funext adr n
   simp only [loadAt, h]
-
-theorem loadHeap_loadAt (a : Call) (s : Cpu) (adr : W) (b : Bool) :
-    loadHeap a s adr b = loadAt a s adr (if b then 1 else 8) := by
-  cases b
-  · exact (loadAt_qword a s adr).symm
-  · exact (loadAt_byte a s adr).symm
 
 theorem requireB_true (s : Cpu) : requireB s true = s := by
   cases s; simp [requireB]
@@ -444,7 +438,7 @@ theorem Rel.set {L : Layout} {a : Call} {c : Ctx} {S : St} {t : Cpu} (rel : Rel 
   slots := rel.slots
   aligned := rel.aligned
   keep := rel.keep
-  scratch := rel.scratch
+  heap := rel.heap
 
 theorem Rel.arith {L : Layout} {a : Call} {c : Ctx} {S : St} {t : Cpu} (rel : Rel L a c S t)
     {r : Gpr} (hr : (r == .rsp || r == .rbp) = false) (e : E) :
@@ -452,7 +446,7 @@ theorem Rel.arith {L : Layout} {a : Call} {c : Ctx} {S : St} {t : Cpu} (rel : Re
   let h := rel.set hr e
   { pc := h.pc, ok := h.ok, live := h.live, regs := h.regs, sp := h.sp, bp := h.bp,
     flags := fun _ hf => (by cases hf), slots := h.slots, aligned := h.aligned, keep := h.keep,
-    scratch := h.scratch }
+    heap := h.heap }
 
 theorem Rel.setFlags {L : Layout} {a : Call} {c : Ctx} {S : St} {t : Cpu} (rel : Rel L a c S t)
     (f : F) : Rel L a c {S with flags := some f} {t with flags := some (f.eval c)} where
@@ -466,22 +460,22 @@ theorem Rel.setFlags {L : Layout} {a : Call} {c : Ctx} {S : St} {t : Cpu} (rel :
   slots := rel.slots
   aligned := rel.aligned
   keep := rel.keep
-  scratch := rel.scratch
+  heap := rel.heap
 
 theorem Rel.inFrame {L : Layout} {a : Call} {c : Ctx} {S : St} {t : Cpu} {known : List Nat} {loads stores : List (E × Nat)}
     (env : Env L a c known loads stores) (rel : Rel L a c S t) {d : Nat} (h : frameOK L d = true) :
     inFrame L a t d = true := by
-  have hbp : t.r .rbp = a.sp - 48 := by
-    rw [rel.regs, show S.regs.get .rbp = S.regs.rbp from rfl, rel.bp]; exact env.bp
+  simp only [frameOK, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at h
+  have hbp : t.r .rbp = a.sp - w L.top := by
+    rw [rel.regs, show S.regs.get .rbp = S.regs.rbp from rfl, rel.bp]; exact env.bp (by omega)
   have hsp : t.r .rsp = a.sp - w L.frame := by
     rw [rel.regs, show S.regs.get .rsp = S.regs.rsp from rfl, rel.sp]; exact env.sp
-  simp only [frameOK, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at h
-  simp [NobleByteLev.Native.inFrame, hbp, hsp, h.1.1, h.1.2, h.2]
+  simp [NobleNative.inFrame, hbp, hsp, h.1.1, h.1.2, h.2]
 
 theorem Rel.slotRead {L : Layout} {a : Call} {c : Ctx} {S : St} {t : Cpu} {known : List Nat}
     {loads stores : List (E × Nat)} (env : Env L a c known loads stores) (rel : Rel L a c S t)
-    {d : Nat} {v : E} (hf : frameOK L d = true) (h : slotVal known S (48+d) = some v) :
-    t.stack (48+d) = some (v.eval c) := by
+    {d : Nat} {v : E} (hf : frameOK L d = true) (h : slotVal known S (L.top+d) = some v) :
+    t.stack (L.top+d) = some (v.eval c) := by
   unfold slotVal at h
   split at h
   · rename_i v' hv'
@@ -493,9 +487,10 @@ theorem Rel.slotRead {L : Layout} {a : Call} {c : Ctx} {S : St} {t : Cpu} {known
       cases h
       have hs := env.known _ (by simpa using hc)
       simp only [frameOK, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hf
-      rw [rel.keep (48+d) (by omega) (by simp only [Layout.frame]; omega) hnone]
-      show c.s.stack (48+d) = some ((c.s.stack (48+d)).getD 0)
-      cases hc' : c.s.stack (48+d) with
+      have h8 := L.top_mod
+      rw [rel.keep (L.top+d) (by omega) (by simp only [Layout.frame]; omega) hnone]
+      show c.s.stack (L.top+d) = some ((c.s.stack (L.top+d)).getD 0)
+      cases hc' : c.s.stack (L.top+d) with
       | none => rw [hc'] at hs; cases hs
       | some x => rfl
     · cases h
@@ -541,7 +536,7 @@ theorem Rel.withPC {L : Layout} {a : Call} {c : Ctx} {S : St} {t : Cpu} (rel : R
   slots := rel.slots
   aligned := rel.aligned
   keep := rel.keep
-  scratch := rel.scratch
+  heap := rel.heap
 
 theorem Rel.bookkeep {L : Layout} {a : Call} {c : Ctx} {S : St} {t : Cpu} (rel : Rel L a c S t)
     (o : List Obl) (d : List Bool) : Rel L a c {S with obls := o, dec := d} t where
@@ -555,12 +550,12 @@ theorem Rel.bookkeep {L : Layout} {a : Call} {c : Ctx} {S : St} {t : Cpu} (rel :
   slots := rel.slots
   aligned := rel.aligned
   keep := rel.keep
-  scratch := rel.scratch
+  heap := rel.heap
 
 /-- Obligations only grow, and with all of them the step is faithful. -/
 theorem symReg_sound {L : Layout} {a : Call} {c : Ctx} {S S' : St} {t : Cpu} {here : Nat}
     (rel : Rel L a c S t) (i : X86Inst) (h : symReg S here i = .ok S') :
-    (∀ o ∈ S.obls, o ∈ S'.obls) ∧ ((∀ o ∈ S'.obls, o.Holds c) → Rel L a c S' (regOp a t i)) := by
+    (∀ o ∈ S.obls, o ∈ S'.obls) ∧ ((∀ o ∈ S'.obls, o.Holds c) → Rel L a c S' (regOp L a t i)) := by
   cases i with
   | movRR r q =>
     obtain ⟨hr, rfl⟩ := put_ok h
@@ -706,7 +701,7 @@ theorem symReg_sound {L : Layout} {a : Call} {c : Ctx} {S S' : St} {t : Cpu} {he
 
 theorem Rel.save {L : Layout} {a : Call} {c : Ctx} {S : St} {t : Cpu} (rel : Rel L a c S t)
     {d : Nat} (hf : frameOK L d = true) (r : Gpr) :
-    Rel L a c {S with stack := assign (48+d) (S.regs.get r) S.stack} (save t (48+d) (t.r r)) where
+    Rel L a c {S with stack := assign (L.top+d) (S.regs.get r) S.stack} (save t (L.top+d) (t.r r)) where
   pc := rel.pc
   ok := rel.ok
   live := rel.live
@@ -716,7 +711,7 @@ theorem Rel.save {L : Layout} {a : Call} {c : Ctx} {S : St} {t : Cpu} (rel : Rel
   flags := rel.flags
   slots k v hk := by
     simp only [lookup_assign] at hk
-    show (if k == 48+d then some (t.r r) else t.stack k) = some (v.eval c)
+    show (if k == L.top+d then some (t.r r) else t.stack k) = some (v.eval c)
     split at hk
     · rename_i he
       cases hk
@@ -724,7 +719,7 @@ theorem Rel.save {L : Layout} {a : Call} {c : Ctx} {S : St} {t : Cpu} (rel : Rel
       rw [← he]
       simp only [beq_self_eq_true, ↓reduceIte, rel.regs]
     · rename_i he
-      have hne : (k == 48+d) = false := by
+      have hne : (k == L.top+d) = false := by
         simp only [Bool.not_eq_true, beq_eq_false_iff_ne] at he ⊢; omega
       rw [hne]
       exact rel.slots k v hk
@@ -735,25 +730,26 @@ theorem Rel.save {L : Layout} {a : Call} {c : Ctx} {S : St} {t : Cpu} (rel : Rel
       rw [beq_iff_eq] at he
       subst he
       simp only [frameOK, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hf
+      have h8 := L.top_mod
       refine ⟨by omega, ?_⟩
       simp only [Layout.frame]; omega
     · exact rel.aligned k v hk
   keep k ha hb hk := by
     simp only [lookup_assign] at hk
-    show (if k == 48+d then some (t.r r) else t.stack k) = c.s.stack k
+    show (if k == L.top+d then some (t.r r) else t.stack k) = c.s.stack k
     split at hk
     · cases hk
     · rename_i he
-      have hne : (k == 48+d) = false := by
+      have hne : (k == L.top+d) = false := by
         simp only [Bool.not_eq_true, beq_eq_false_iff_ne] at he ⊢; omega
       rw [hne]
       exact rel.keep k ha hb hk
-  scratch := rel.scratch
+  heap := rel.heap
 
 theorem Rel.write {L : Layout} {a : Call} {c : Ctx} {S : St} {t : Cpu} (rel : Rel L a c S t)
     (i : Nat) (r : Gpr) (n : Nat) :
     Rel L a c {S with writes := S.writes ++ [(i, S.regs.get r, n)]}
-      {t with scratch := writeBytes (c.offs.getD i 0) (t.r r) n t.scratch} where
+      {t with heap := writeBytes (c.offs.getD i 0) (t.r r) n t.heap} where
   pc := rel.pc
   ok := rel.ok
   live := rel.live
@@ -764,9 +760,9 @@ theorem Rel.write {L : Layout} {a : Call} {c : Ctx} {S : St} {t : Cpu} (rel : Re
   slots := rel.slots
   aligned := rel.aligned
   keep := rel.keep
-  scratch := by
-    show writeBytes _ (t.r r) _ t.scratch = _
-    rw [applyWrites_snoc, rel.scratch, rel.regs r]
+  heap := by
+    show writeBytes _ (t.r r) _ t.heap = _
+    rw [applyWrites_snoc, rel.heap, rel.regs r]
 
 theorem Rel.compact {L : Layout} {a : Call} {c : Ctx} {S : St} {t : Cpu} (rel : Rel L a c S t) :
     Rel L a c S (compact L t) where
@@ -785,7 +781,7 @@ theorem Rel.compact {L : Layout} {a : Call} {c : Ctx} {S : St} {t : Cpu} (rel : 
   keep k ha hb hk := by
     rw [(compact_preserves L t k ha hb).2]
     exact rel.keep k ha hb hk
-  scratch := (compact_scratch L t).trans rel.scratch
+  heap := (compact_heap L t).trans rel.heap
 
 theorem symStep_sound {L : Layout} {a : Call} {c : Ctx} {known : List Nat} {loads stores : List (E × Nat)}
     {S S' : St} {t : Cpu} {here : Nat} (env : Env L a c known loads stores) (rel : Rel L a c S t)
@@ -813,7 +809,7 @@ theorem symStep_sound {L : Layout} {a : Call} {c : Ctx} {known : List Nat} {load
         refine ⟨fun _ ho => ho, fun _ => ?_⟩
         have hk := rel.slotRead env hf hv
         have hin := rel.inFrame env hf
-        show Rel L a c _ {readSlot L a t d with flags := some (flagsOfSub (t.slot d) imm)}
+        show Rel L a c _ {readSlot L a t d with flags := some (flagsOfSub (t.slot L d) imm)}
         have hrd : readSlot L a t d = t := by
           rw [readSlot, hin, hk, Option.isSome_some, Bool.and_self, requireB_true]
         rw [hrd, Cpu.slot, hk, Option.getD_some]
@@ -849,9 +845,9 @@ theorem symStep_sound {L : Layout} {a : Call} {c : Ctx} {known : List Nat} {load
           obtain ⟨hr, rfl⟩ := put_ok h
           refine ⟨fun _ ho => ho, fun _ => ?_⟩
           have hl := env.load j _ _ (indexOf_get hj)
-          have hscr : t.scratch = c.s.scratch := by
-            rw [rel.scratch, List.isEmpty_iff.mp hw]; rfl
-          rw [addr_eval rel.regs p, loadHeap_loadAt, loadAt_congr hscr, hl, Option.isSome_some,
+          have hscr : t.heap = c.s.heap := by
+            rw [rel.heap, List.isEmpty_iff.mp hw]; rfl
+          rw [addr_eval rel.regs p, loadAt_congr hscr, hl, Option.isSome_some,
             requireB_true, Option.getD_some]
           exact rel.set hr (.val j)
         · cases h
@@ -875,8 +871,8 @@ theorem symStep_sound {L : Layout} {a : Call} {c : Ctx} {known : List Nat} {load
       · rename_i j hj
         cases h
         refine ⟨fun _ ho => ho, fun _ => ?_⟩
-        have hsz : t.scratch.size = c.s.scratch.size := by rw [rel.scratch, applyWrites_size]
-        rw [addr_eval rel.regs p, ← storeAt_legacy, env.store j _ _ (indexOf_get hj) t (t.r r) hsz]
+        have hsz : t.heap.size = c.s.heap.size := by rw [rel.heap, applyWrites_size]
+        rw [addr_eval rel.regs p, env.store j _ _ (indexOf_get hj) t (t.r r) hsz]
         exact rel.write j r _
       · cases h
   | loadZ wd r p =>
@@ -888,8 +884,8 @@ theorem symStep_sound {L : Layout} {a : Call} {c : Ctx} {known : List Nat} {load
         obtain ⟨hr, rfl⟩ := put_ok h
         refine ⟨fun _ ho => ho, fun _ => ?_⟩
         have hl := env.load j _ _ (indexOf_get hj)
-        have hscr : t.scratch = c.s.scratch := by
-          rw [rel.scratch, List.isEmpty_iff.mp hw]; rfl
+        have hscr : t.heap = c.s.heap := by
+          rw [rel.heap, List.isEmpty_iff.mp hw]; rfl
         show Rel L a c _ (put (requireB t (loadAt a t (effective t p) wd.bytes).isSome) r
           ((loadAt a t (effective t p) wd.bytes).getD 0))
         rw [addr_eval rel.regs p, loadAt_congr hscr, hl, Option.isSome_some, requireB_true,
@@ -903,7 +899,7 @@ theorem symStep_sound {L : Layout} {a : Call} {c : Ctx} {known : List Nat} {load
     · rename_i j hj
       cases h
       refine ⟨fun _ ho => ho, fun _ => ?_⟩
-      have hsz : t.scratch.size = c.s.scratch.size := by rw [rel.scratch, applyWrites_size]
+      have hsz : t.heap.size = c.s.heap.size := by rw [rel.heap, applyWrites_size]
       show Rel L a c _ (storeAt a t (effective t p) (t.r r) wd.bytes)
       rw [addr_eval rel.regs p, env.store j _ _ (indexOf_get hj) t (t.r r) hsz]
       exact rel.write j r _
@@ -1104,7 +1100,7 @@ theorem start_rel {L : Layout} {a : Call} {c : Ctx} {dec : List Bool}
   slots _ _ h := by cases h
   aligned _ _ h := by cases h
   keep _ _ _ _ := rfl
-  scratch := rfl
+  heap := rfl
 
 /-- An accepted run is a machine path from the start state that ends related
 to the symbolic result, given the caller's facts and the recorded branch
@@ -1118,4 +1114,4 @@ theorem run_sound {L : Layout} {a : Call} {c : Ctx} {codes : List Code} {known :
     ∃ t, Path L a n c.s t ∧ Rel L a c S t :=
   symRun_sound env hprog n _ S c.s (start_rel hok hlive) hrun hO
 
-end NobleByteLev.Native.Sym
+end NobleNative.Sym

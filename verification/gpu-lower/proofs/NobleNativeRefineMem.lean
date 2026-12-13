@@ -1,30 +1,44 @@
 import NobleNativeRefineSound
 
 /-!
-Source memory against native scratch for `NobleNativeRefine.validate`: a heap
-access the source makes inside a native region reads or writes the same
-bytes natively.
+Source memory against the native heap for `NobleNativeRefine.validate`: a
+heap access the source makes inside the call's regions reads or writes the
+same bytes natively.
 -/
 set_option autoImplicit false
-namespace NobleByteLev.Native.Refine
-open X86_64ScalarSuperoptSem X86_64RegAllocSem NobleByteLev.Native
+namespace NobleNative.Refine
+open X86_64ScalarSuperoptSem X86_64RegAllocSem NobleNative
 open NobleMemSem (readU64 readU8Bv writeU64 writeU8Bv writeU8)
 open X86_64CallLinkSem (readLoadWidth LoadWidth)
 open X86_64StoreWorldSem (writeStoreWidth StoreWidth)
 
 abbrev SMem := NobleMemSem.Mem
 
-/-- The source memory holds the call's header and input. -/
+/-- The source memory holds the caller's initialized bytes at their addresses. -/
 def CallMem (a : Call) (mem : SMem) : Prop :=
-  readU64 mem a.ctx = w a.xo ∧ readU64 mem (a.ctx + 8) = w a.yo ∧
-  ∀ i (h : i < a.input.size), mem (a.io + w i) = a.input[i]
+  ∀ j o wr b, locate a.regions 0 j 1 = some (o, wr) → a.heap0[o]? = some (some b) → mem (w j) = b
 
-/-- Native scratch holds the source bytes it has written, and exactly the
-bytes `init` marks are written. -/
-structure MemRel (a : Call) (init : Nat → Bool) (mem : SMem) (scr : Buf) : Prop where
-  call : CallMem a mem
-  bytes : ∀ i b, scr[i]? = some (some b) → mem (a.base + w i) = b
-  init : ∀ i, i < scr.size → (scr[i]?.join.isSome = init i)
+/-- The native heap holds, for each held byte, the source byte at its
+address; it holds exactly the bytes the caller initialized or `init` marks
+written. -/
+structure MemRel (a : Call) (init : Nat → Bool) (mem : SMem) (heap : Buf) : Prop where
+  bytes : ∀ j o wr b, locate a.regions 0 j 1 = some (o, wr) → heap[o]? = some (some b) → mem (w j) = b
+  init : ∀ i, i < heap.size → (heap[i]?.join.isSome = (init i || (a.heap0[i]?.join).isSome))
+
+theorem CallMem.rel {a : Call} {mem : SMem} (h : CallMem a mem) : MemRel a (fun _ => false) mem a.heap0 :=
+  ⟨h, fun _ _ => by simp⟩
+
+/-- The source memory a call presents: each initialized region byte at its
+address, zero elsewhere. -/
+def memOf (a : Call) : SMem := fun p =>
+  match locate a.regions 0 p.toNat 1 with
+  | some (o, _) => (a.heap0[o]?.join).getD 0
+  | none => 0
+
+theorem memOf_callMem {L : Layout} {a : Call} (hv : valid L a = true) : CallMem a (memOf a) := by
+  intro j o wr b hj hb
+  have hj1 := locate_fit a.regions 0 j 1 o wr (valid_fit hv) hj
+  simp only [memOf, w_toNat j (by omega), hj, hb, Option.join_some, Option.getD_some]
 
 /-! ### Address arithmetic -/
 
@@ -105,39 +119,6 @@ theorem store_other {sw' : StoreWidth} {n : Nat} (hn : sw sw' = some n) (mem : S
   | u16 => cases hn
   | u32 => cases hn
 
-/-! ### Header and input survive scratch stores -/
-
-/-- Memory agreeing outside scratch keeps the header and input. -/
-theorem CallMem.frame {L : Layout} {a : Call} (hv : valid L a = true) {mem mem' : SMem}
-    (hm : CallMem a mem)
-    (hout : ∀ q : W, (q.toNat < a.ctx.toNat + 16 ∨ a.ctx.toNat + 16 + L.space a.m ≤ q.toNat) →
-      mem' q = mem q) : CallMem a mem' := by
-  have hc := valid_ctx hv
-  have hio := valid_io hv
-  have hap : a.ctx.toNat + (16 + L.space a.m) ≤ a.io.toNat ∨
-      a.io.toNat + a.input.size ≤ a.ctx.toNat := by
-    have h := valid_apart hv
-    simp only [apart, Bool.or_eq_true, decide_eq_true_eq] at h
-    omega
-  have hdr : ∀ (p : W) (k : Nat), p.toNat + 8 ≤ a.ctx.toNat + 16 → k < 8 → mem' (p + w k) = mem (p + w k) := by
-    intro p k hp hk
-    apply hout; left; rw [toNat_add_w (by omega)]; omega
-  have hr : ∀ p : W, p.toNat + 8 ≤ a.ctx.toNat + 16 → readU64 mem' p = readU64 mem p := by
-    intro p hp
-    have e := fun k (hk : k < 8) => hdr p k hp hk
-    have e0 := e 0 (by decide); have e1 := e 1 (by decide); have e2 := e 2 (by decide)
-    have e3 := e 3 (by decide); have e4 := e 4 (by decide); have e5 := e 5 (by decide)
-    have e6 := e 6 (by decide); have e7 := e 7 (by decide)
-    simp only [w, BitVec.add_zero] at e0 e1 e2 e3 e4 e5 e6 e7
-    simp only [readU64, e0, e1, e2, e3, e4, e5, e6, e7]
-  have h8 : (a.ctx + 8).toNat = a.ctx.toNat + 8 := toNat_add_w (k := 8) (by omega)
-  refine ⟨?_, ?_, ?_⟩
-  · rw [hr a.ctx (by omega)]; exact hm.1
-  · rw [hr (a.ctx + 8) (by omega)]; exact hm.2.1
-  · intro i hi
-    rw [hout (a.io + w i) (by rw [toNat_add_w (by omega)]; omega)]
-    exact hm.2.2 i hi
-
 /-! ### Loads -/
 
 theorem loadBytes_one {buf : Buf} {i : Nat} {b : UInt8} (h : buf[i]? = some (some b)) :
@@ -163,144 +144,109 @@ theorem readU64_bytes (mem : SMem) (p : W) :
       ((mem (p + w 6)).toBitVec.setWidth 64 <<< 48) ||| ((mem (p + w 7)).toBitVec.setWidth 64 <<< 56) := by
   simp [readU64, w, BitVec.shiftLeft_eq', BitVec.zeroExtend]
 
-/-- A source load inside a native region reads the same value natively. -/
+/-- A source load of held bytes inside one region reads the same value natively. -/
 theorem loadAt_src {L : Layout} {a : Call} (hv : valid L a = true) {s : Cpu} {init : Nat → Bool}
-    {mem : SMem} (hsz : s.scratch.size = L.space a.m) (hm : MemRel a init mem s.scratch)
+    {mem : SMem} (hsz : s.heap.size = total a.regions) (hm : MemRel a init mem s.heap)
     {addr : W} {lw' : LoadWidth} {n : Nat} (hn : lw lw' = some n)
-    (hf : loadFits a (L.space a.m) init addr n = true) :
+    (hf : loadFits a init addr n = true) :
     loadAt a s addr n = some (readLoadWidth mem addr lw') := by
-  have hc := valid_ctx hv
-  have hio := valid_io hv
-  have hap : a.ctx.toNat + (16 + L.space a.m) ≤ a.io.toNat ∨
-      a.io.toNat + a.input.size ≤ a.ctx.toNat := by
-    have h := valid_apart hv
-    simp only [apart, Bool.or_eq_true, decide_eq_true_eq] at h
-    omega
-  have hn1 : n = 1 ∨ n = 8 := by cases lw' <;> simp [lw] at hn <;> omega
-  simp only [loadFits, Bool.or_eq_true, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq,
-    List.all_eq_true, List.mem_range] at hf
-  rcases hf with (⟨hn8, hj | hj⟩ | ⟨⟨hn4, hlo⟩, hhi⟩) | ⟨⟨hlo, hhi⟩, hall⟩
-  · -- the first header word
-    subst hn8
-    have ha : addr = a.ctx := BitVec.eq_of_toNat_eq hj
-    subst ha
-    cases lw' <;> simp [lw] at hn
-    simp only [loadAt, beq_self_eq_true, Bool.and_self, ite_true, readLoadWidth, hm.call.1, w]
-  · -- the second header word
-    subst hn8
-    have ha : addr = a.ctx + w 8 := eq_add_w hj (by omega)
-    cases lw' <;> simp [lw] at hn
-    have hne : (a.ctx.toNat + 8 = a.ctx.toNat) = False := by simp
-    simp only [loadAt, hj, readLoadWidth, beq_iff_eq, Bool.and_eq_true, true_and, hne, ↓reduceIte]
-    rw [ha]; exact congrArg some hm.call.2.1.symm
-  · -- an input byte
-    have h1 : n = 1 := by omega
-    subst h1
-    cases lw' <;> simp [lw] at hn
-    have ha : addr = a.io + w (addr.toNat - a.io.toNat) := eq_add_w (by omega) (by omega)
-    have hi : addr.toNat - a.io.toNat < a.input.size := by omega
-    rw [ha, readInputN hv s hi (by decide)]
-    have hb := hm.call.2.2 _ hi
-    simp only [loadInput, Nat.add_zero, Array.getElem?_eq_getElem hi, readLoadWidth, readU8Bv, hb]
-    simp [BitVec.zeroExtend]
-  · -- initialized scratch
-    have hoff : addr.toNat - (a.ctx.toNat + 16) + n ≤ L.space a.m := by omega
-    have hn0 : 1 ≤ n := by omega
-    have ha : addr = a.base + w (addr.toNat - (a.ctx.toNat + 16)) := by
-      apply BitVec.eq_of_toNat_eq
-      rw [base_addr hv (by omega)]; omega
-    have hbyte : ∀ k, k < n → s.scratch[addr.toNat - (a.ctx.toNat + 16) + k]? =
-        some (some (mem (a.base + w (addr.toNat - (a.ctx.toNat + 16) + k)))) := by
+  unfold loadFits at hf
+  split at hf
+  · rename_i o wr hloc
+    rw [loadAt_eq hloc]
+    simp only [List.all_eq_true, List.mem_range] at hf
+    have hr := locate_range a.regions 0 addr.toNat n o wr hloc
+    have hbyte : ∀ k, k < n → s.heap[o+k]? = some (some (mem (addr + w k))) := by
       intro k hk
-      have hin := hm.init (addr.toNat - (a.ctx.toNat + 16) + k) (by omega)
-      rw [hall k hk] at hin
-      cases hget : s.scratch[addr.toNat - (a.ctx.toNat + 16) + k]? with
+      have hin := hm.init (o+k) (by omega)
+      rw [hf k hk] at hin
+      have hsub := locate_sub a.regions 0 addr.toNat n o wr k (valid_disjoint hv) hloc hk
+      cases hget : s.heap[o+k]? with
       | none => rw [hget] at hin; cases hin
-      | some o =>
-        cases o with
+      | some x =>
+        cases x with
         | none => rw [hget] at hin; cases hin
-        | some b => rw [hm.bytes _ b hget]
-    rw [ha, readScratchN hv s (by omega)]
-    rw [← ha]
+        | some b => rw [← w_add, hm.bytes _ _ _ b hsub hget]
+    have hn1 : n = 1 ∨ n = 8 := by cases lw' <;> simp [lw] at hn <;> omega
     rcases hn1 with rfl | rfl
     · cases lw' <;> simp [lw] at hn
       have h0 := hbyte 0 (by decide)
-      rw [Nat.add_zero, ← ha] at h0
+      rw [Nat.add_zero] at h0
       rw [loadBytes_one h0]
-      simp [readLoadWidth, BitVec.zeroExtend]
+      simp [readLoadWidth, BitVec.zeroExtend, w]
     · cases lw' <;> simp [lw] at hn
-      rw [loadBytes_eight (f := fun k => mem (addr + w k)) (fun k hk => by
-        rw [hbyte k hk, ← add_w_add, ← ha])]
+      rw [loadBytes_eight (f := fun k => mem (addr + w k)) hbyte]
       rw [readLoadWidth, readU64_bytes]
+  · cases hf
 
 /-! ### Stores -/
 
-theorem storeAt_src {L : Layout} {a : Call} (hv : valid L a = true) {s : Cpu}
-    (hsz : s.scratch.size = L.space a.m) {addr : W} {n : Nat} (hn : 1 ≤ n)
-    (hf : storeFits a (L.space a.m) addr n = true) (v : W) :
-    storeAt a s addr v n = {s with scratch := writeBytes (addr.toNat - (a.ctx.toNat + 16)) v n s.scratch} := by
-  have hc := valid_ctx hv
-  simp only [storeFits, Bool.and_eq_true, decide_eq_true_eq] at hf
-  have ha : addr = a.base + w (addr.toNat - (a.ctx.toNat + 16)) := by
-    apply BitVec.eq_of_toNat_eq
-    rw [base_addr hv (by omega)]; omega
-  conv => lhs; rw [ha]
-  exact storeScratchN hv s hsz _ v n hn (by omega)
+theorem storeFits_locate {a : Call} {addr : W} {n : Nat} (hf : storeFits a addr n = true) :
+    locate a.regions 0 addr.toNat n = some (heapOff a addr n, true) := by
+  unfold storeFits at hf
+  unfold heapOff
+  split at hf
+  · rename_i o wr hloc
+    subst hf
+    rw [hloc]
+  · cases hf
 
-/-- A source store inside scratch and the native write of the same bytes keep
-the relation; the written bytes become initialized. -/
+theorem storeAt_src {a : Call} {s : Cpu} {addr : W} {n : Nat} (hf : storeFits a addr n = true)
+    (v : W) : storeAt a s addr v n = {s with heap := writeBytes (heapOff a addr n) v n s.heap} :=
+  storeAt_eq (storeFits_locate hf) v
+
+/-- A source store inside a writable region and the native write of the same
+bytes keep the relation; the written bytes become held. -/
 theorem MemRel.store {L : Layout} {a : Call} (hv : valid L a = true) {init : Nat → Bool}
-    {mem : SMem} {scr : Buf} (hsz : scr.size = L.space a.m) (hm : MemRel a init mem scr)
+    {mem : SMem} {scr : Buf} (hsz : scr.size = total a.regions) (hm : MemRel a init mem scr)
     {addr : W} {sw' : StoreWidth} {n : Nat} (hn : sw sw' = some n)
-    (hf : storeFits a (L.space a.m) addr n = true) (v : W) :
-    MemRel a (fun i => init i ||
-        (addr.toNat - (a.ctx.toNat + 16) ≤ i && i < addr.toNat - (a.ctx.toNat + 16) + n))
-      (writeStoreWidth mem addr sw' v) (writeBytes (addr.toNat - (a.ctx.toNat + 16)) v n scr) := by
-  have hc := valid_ctx hv
-  have hn1 : 1 ≤ n := by cases sw' <;> simp [sw] at hn <;> omega
-  simp only [storeFits, Bool.and_eq_true, decide_eq_true_eq] at hf
-  obtain ⟨hlo, hhi⟩ := hf
-  have hout : ∀ q : W, (q.toNat < a.ctx.toNat + 16 ∨ a.ctx.toNat + 16 + L.space a.m ≤ q.toNat) →
-      writeStoreWidth mem addr sw' v q = mem q := fun q hq =>
-    store_other hn mem addr v q (ne_add_w (by omega) (by omega))
-  refine ⟨CallMem.frame hv hm.call hout, ?_, ?_⟩
-  · intro i b hb
-    by_cases hin : addr.toNat - (a.ctx.toNat + 16) ≤ i ∧ i < addr.toNat - (a.ctx.toNat + 16) + n
-    · have hk : i - (addr.toNat - (a.ctx.toNat + 16)) < n := by omega
-      have hi : i = addr.toNat - (a.ctx.toNat + 16) + (i - (addr.toNat - (a.ctx.toNat + 16))) := by
-        omega
-      rw [hi, writeBytes_get_written _ v n scr _ hk (by omega)] at hb
+    (hf : storeFits a addr n = true) (v : W) :
+    MemRel a (fun i => init i || (heapOff a addr n ≤ i && i < heapOff a addr n + n))
+      (writeStoreWidth mem addr sw' v) (writeBytes (heapOff a addr n) v n scr) := by
+  have hloc := storeFits_locate hf
+  generalize heapOff a addr n = o at hloc ⊢
+  have hr := locate_range a.regions 0 addr.toNat n o true hloc
+  have hfit := locate_fit a.regions 0 addr.toNat n o true (valid_fit hv) hloc
+  refine ⟨?_, ?_⟩
+  · intro j o' wr' b hj hb
+    by_cases hin : o ≤ o' ∧ o' < o + n
+    · have hk : o' - o < n := by omega
+      have hsub := locate_sub a.regions 0 addr.toNat n o true (o' - o) (valid_disjoint hv) hloc hk
+      rw [show o + (o' - o) = o' by omega] at hsub
+      have hjj := locate_inj a.regions 0 j _ o' wr' true hj hsub
+      rw [show o' = o + (o' - o) by omega, writeBytes_get_written _ v n scr _ hk (by omega)] at hb
       cases hb
-      have ha : a.base + w i = addr + w (i - (addr.toNat - (a.ctx.toNat + 16))) := by
-        apply BitVec.eq_of_toNat_eq
-        rw [base_addr hv (by omega), toNat_add_w (by omega)]; omega
-      rw [ha, store_at hn mem addr v _ hk]
-    · have hold : (writeBytes (addr.toNat - (a.ctx.toNat + 16)) v n scr)[i]? = scr[i]? := by
-        rcases Nat.lt_or_ge i (addr.toNat - (a.ctx.toNat + 16)) with h | h
-        · exact writeBytes_get_of_lt _ v n scr i h
-        · exact writeBytes_get_of_le _ v n scr i (by omega)
+      rw [hjj, w_add, store_at hn mem addr v _ hk]
+    · have hold : (writeBytes o v n scr)[o']? = scr[o']? := by
+        rcases Nat.lt_or_ge o' o with h | h
+        · exact writeBytes_get_of_lt _ v n scr o' h
+        · exact writeBytes_get_of_le _ v n scr o' (by omega)
       rw [hold] at hb
-      have hi : i < scr.size := by
-        rcases Nat.lt_or_ge i scr.size with h | h
-        · exact h
-        · rw [Array.getElem?_eq_none h] at hb; cases hb
-      rw [store_other hn mem addr v _ (ne_add_w (by omega) (by rw [base_addr hv (by omega)]; omega))]
-      exact hm.bytes i b hb
+      rw [store_other hn mem addr v _ ?_]
+      · exact hm.bytes j o' wr' b hj hb
+      intro k hk he
+      have hj1 := locate_fit a.regions 0 j 1 o' wr' (valid_fit hv) hj
+      have := congrArg BitVec.toNat he
+      rw [w_toNat j (by omega), toNat_add_w (by omega)] at this
+      subst this
+      have hsub := locate_sub a.regions 0 addr.toNat n o true k (valid_disjoint hv) hloc hk
+      rw [hj] at hsub
+      simp only [Option.some.injEq, Prod.mk.injEq] at hsub
+      omega
   · intro i hi
     rw [writeBytes_size] at hi
-    by_cases hin : addr.toNat - (a.ctx.toNat + 16) ≤ i ∧ i < addr.toNat - (a.ctx.toNat + 16) + n
-    · have hk : i - (addr.toNat - (a.ctx.toNat + 16)) < n := by omega
-      have he : i = addr.toNat - (a.ctx.toNat + 16) + (i - (addr.toNat - (a.ctx.toNat + 16))) := by
-        omega
+    by_cases hin : o ≤ i ∧ i < o + n
+    · have hk : i - o < n := by omega
+      have he : i = o + (i - o) := by omega
       rw [he, writeBytes_get_written _ v n scr _ hk (by omega), ← he]
       simp [hin.1, hin.2]
-    · have hold : (writeBytes (addr.toNat - (a.ctx.toNat + 16)) v n scr)[i]? = scr[i]? := by
-        rcases Nat.lt_or_ge i (addr.toNat - (a.ctx.toNat + 16)) with h | h
+    · have hold : (writeBytes o v n scr)[i]? = scr[i]? := by
+        rcases Nat.lt_or_ge i o with h | h
         · exact writeBytes_get_of_lt _ v n scr i h
         · exact writeBytes_get_of_le _ v n scr i (by omega)
       rw [hold, hm.init i hi]
-      have : (addr.toNat - (a.ctx.toNat + 16) ≤ i && i < addr.toNat - (a.ctx.toNat + 16) + n) = false := by
+      have : (o ≤ i && i < o + n) = false := by
         simp only [Bool.and_eq_false_iff, decide_eq_false_iff_not]; omega
       rw [this, Bool.or_false]
 
-end NobleByteLev.Native.Refine
+end NobleNative.Refine

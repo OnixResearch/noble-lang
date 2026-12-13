@@ -10,8 +10,8 @@ path invariant `Cons`, each sync point yields a native path to the next
 location relation `Sim`, and a loop runs its body path once per iteration.
 -/
 set_option autoImplicit false
-namespace NobleByteLev.Native.Refine
-open X86_64ScalarSuperoptSem X86_64RegAllocSem NobleByteLev.Native NobleByteLev.Native.Sym
+namespace NobleNative.Refine
+open X86_64ScalarSuperoptSem X86_64RegAllocSem NobleNative NobleNative.Sym
 open NobleBoundedBreakSem (SWBreakStmt SWBreakProg LoopCtrl evalSWBreakStmt evalSWBreakProg
   swBreakSlotNotWritten evalSWBreakStmt_preserves_unwritten)
 open X86_64CallLinkSem (readLoadWidth LoadWidth ScalarBinOp)
@@ -20,46 +20,46 @@ open X86_64StoreWorldSem (World writeStoreWidth StoreWidth)
 /-! ### Statement lists -/
 
 /-- A statement list run in order until a break. -/
-def evalListG (a : Call) (space : Nat) :
+def evalListG (a : Call) :
     List SWBreakStmt → SEnv → World → Gh → SEnv × World × LoopCtrl × Gh
   | [], env, w, g => (env, w, .cont, g)
   | s :: rest, env, w, g =>
-    match (evalG a space s env w g).2.2.1 with
-    | .brk => evalG a space s env w g
-    | .cont => evalListG a space rest (evalG a space s env w g).1 (evalG a space s env w g).2.1
-        (evalG a space s env w g).2.2.2
+    match (evalG a s env w g).2.2.1 with
+    | .brk => evalG a s env w g
+    | .cont => evalListG a rest (evalG a s env w g).1 (evalG a s env w g).2.1
+        (evalG a s env w g).2.2.2
 
-theorem evalListG_cons_cont {a : Call} {space : Nat} {s : SWBreakStmt} {rest : List SWBreakStmt}
+theorem evalListG_cons_cont {a : Call} {s : SWBreakStmt} {rest : List SWBreakStmt}
     {env : SEnv} {w : World} {g : Gh} {env1 : SEnv} {w1 : World} {g1 : Gh}
-    (h : evalG a space s env w g = (env1, w1, .cont, g1)) :
-    evalListG a space (s :: rest) env w g = evalListG a space rest env1 w1 g1 := by
+    (h : evalG a s env w g = (env1, w1, .cont, g1)) :
+    evalListG a (s :: rest) env w g = evalListG a rest env1 w1 g1 := by
   simp only [evalListG, h]
 
-theorem evalListG_cons_brk {a : Call} {space : Nat} {s : SWBreakStmt} {rest : List SWBreakStmt}
+theorem evalListG_cons_brk {a : Call} {s : SWBreakStmt} {rest : List SWBreakStmt}
     {env : SEnv} {w : World} {g : Gh} {env1 : SEnv} {w1 : World} {g1 : Gh}
-    (h : evalG a space s env w g = (env1, w1, .brk, g1)) :
-    evalListG a space (s :: rest) env w g = (env1, w1, .brk, g1) := by
+    (h : evalG a s env w g = (env1, w1, .brk, g1)) :
+    evalListG a (s :: rest) env w g = (env1, w1, .brk, g1) := by
   simp only [evalListG, h]
 
-theorem evalListG_pair (a : Call) (space : Nat) (x y : SWBreakStmt) (rest : List SWBreakStmt)
+theorem evalListG_pair (a : Call) (x y : SWBreakStmt) (rest : List SWBreakStmt)
     (env : SEnv) (w : World) (g : Gh) :
-    evalListG a space (.pair x y :: rest) env w g = evalListG a space (x :: y :: rest) env w g := by
-  rcases hx : evalG a space x env w g with ⟨e1, w1, c1, g1⟩
+    evalListG a (.pair x y :: rest) env w g = evalListG a (x :: y :: rest) env w g := by
+  rcases hx : evalG a x env w g with ⟨e1, w1, c1, g1⟩
   cases c1 with
   | brk =>
-    have hp : evalG a space (.pair x y) env w g = (e1, w1, .brk, g1) := by simp only [evalG, hx]
+    have hp : evalG a (.pair x y) env w g = (e1, w1, .brk, g1) := by simp only [evalG, hx]
     rw [evalListG_cons_brk hp, evalListG_cons_brk hx]
   | cont =>
-    have hp : evalG a space (.pair x y) env w g = evalG a space y e1 w1 g1 := by simp only [evalG, hx]
+    have hp : evalG a (.pair x y) env w g = evalG a y e1 w1 g1 := by simp only [evalG, hx]
     rw [evalListG_cons_cont hx]
-    rcases hy : evalG a space y e1 w1 g1 with ⟨e2, w2, c2, g2⟩
+    rcases hy : evalG a y e1 w1 g1 with ⟨e2, w2, c2, g2⟩
     cases c2 with
     | brk => rw [evalListG_cons_brk (hp.trans hy), evalListG_cons_brk hy]
     | cont => rw [evalListG_cons_cont (hp.trans hy), evalListG_cons_cont hy]
 
-theorem evalListG_single (a : Call) (space : Nat) (s : SWBreakStmt) (env : SEnv) (w : World) (g : Gh) :
-    evalListG a space [s] env w g = evalG a space s env w g := by
-  rcases h : evalG a space s env w g with ⟨e1, w1, c1, g1⟩
+theorem evalListG_single (a : Call) (s : SWBreakStmt) (env : SEnv) (w : World) (g : Gh) :
+    evalListG a [s] env w g = evalG a s env w g := by
+  rcases h : evalG a s env w g with ⟨e1, w1, c1, g1⟩
   cases c1 with
   | brk => exact evalListG_cons_brk h
   | cont => rw [evalListG_cons_cont h]; rfl
@@ -81,9 +81,9 @@ theorem iterG_ok (step : BitVec 64 → SEnv → World → Gh → SEnv × World �
       | cont => exact iterG_ok step hs (base+1) k e1 w1 g1 h
     exact hs _ env w g (by rw [hr]; exact h1)
 
-theorem evalG_ok (a : Call) (space : Nat) :
+theorem evalG_ok (a : Call) :
     ∀ (s : SWBreakStmt) (env : SEnv) (w : World) (g : Gh),
-      (evalG a space s env w g).2.2.2.ok = true → g.ok = true
+      (evalG a s env w g).2.2.2.ok = true → g.ok = true
   | .nop, _, _, _, h => h
   | .setConst _ _, _, _, _, h => h
   | .copy _ _, _, _, _, h => h
@@ -99,53 +99,53 @@ theorem evalG_ok (a : Call) (space : Nat) :
   | .ifNz c t e, env, w, g, h => by
     simp only [evalG] at h
     split at h
-    · exact evalG_ok a space t env w g h
-    · exact evalG_ok a space e env w g h
+    · exact evalG_ok a t env w g h
+    · exact evalG_ok a e env w g h
   | .forLoop cnt it body, env, w, g, h => by
     simp only [evalG] at h
     refine iterG_ok _ ?_ 0 _ _ w g h
     intro i e w0 g0 h0
     simp only [stepG] at h0
-    rcases hb : evalG a space body e w0 g0 with ⟨e1, w1, c1, g1⟩
+    rcases hb : evalG a body e w0 g0 with ⟨e1, w1, c1, g1⟩
     rw [hb] at h0
-    apply evalG_ok a space body e w0 g0
+    apply evalG_ok a body e w0 g0
     rw [hb]
     cases c1 <;> exact h0
   | .breakIf _, env, w, g, h => by
     simp only [evalG] at h
     split at h <;> exact h
   | .pair x y, env, w, g, h => by
-    rcases hx : evalG a space x env w g with ⟨e1, w1, c1, g1⟩
-    apply evalG_ok a space x env w g
+    rcases hx : evalG a x env w g with ⟨e1, w1, c1, g1⟩
+    apply evalG_ok a x env w g
     rw [hx]
     cases c1 with
     | brk =>
-      have : evalG a space (.pair x y) env w g = (e1, w1, .brk, g1) := by simp only [evalG, hx]
+      have : evalG a (.pair x y) env w g = (e1, w1, .brk, g1) := by simp only [evalG, hx]
       rw [this] at h; exact h
     | cont =>
-      have : evalG a space (.pair x y) env w g = evalG a space y e1 w1 g1 := by simp only [evalG, hx]
+      have : evalG a (.pair x y) env w g = evalG a y e1 w1 g1 := by simp only [evalG, hx]
       rw [this] at h
-      exact evalG_ok a space y e1 w1 g1 h
+      exact evalG_ok a y e1 w1 g1 h
 
-theorem evalListG_ok (a : Call) (space : Nat) :
+theorem evalListG_ok (a : Call) :
     ∀ (ss : List SWBreakStmt) (env : SEnv) (w : World) (g : Gh),
-      (evalListG a space ss env w g).2.2.2.ok = true → g.ok = true
+      (evalListG a ss env w g).2.2.2.ok = true → g.ok = true
   | [], _, _, _, h => h
   | s :: rest, env, w, g, h => by
-    rcases hs : evalG a space s env w g with ⟨e1, w1, c1, g1⟩
-    apply evalG_ok a space s env w g
+    rcases hs : evalG a s env w g with ⟨e1, w1, c1, g1⟩
+    apply evalG_ok a s env w g
     rw [hs]
     cases c1 with
     | brk => rw [evalListG_cons_brk hs] at h; exact h
-    | cont => rw [evalListG_cons_cont hs] at h; exact evalListG_ok a space rest e1 w1 g1 h
+    | cont => rw [evalListG_cons_cont hs] at h; exact evalListG_ok a rest e1 w1 g1 h
 
 /-! ### Statements without code -/
 
-theorem quiet_eval (a : Call) (space : Nat) (H : Hints) :
+theorem quiet_eval (a : Call) (H : Hints) :
     ∀ (s : SWBreakStmt) (env : SEnv) (w : World) (g : Gh), quiet H s = true →
-      (evalG a space s env w g).2.1 = w ∧ (evalG a space s env w g).2.2.1 = .cont ∧
-      (evalG a space s env w g).2.2.2 = g ∧
-      ∀ k, k ∉ written s → (evalG a space s env w g).1 k = env k
+      (evalG a s env w g).2.1 = w ∧ (evalG a s env w g).2.2.1 = .cont ∧
+      (evalG a s env w g).2.2.2 = g ∧
+      ∀ k, k ∉ written s → (evalG a s env w g).1 k = env k
   | .nop, _, _, _, _ => ⟨rfl, rfl, rfl, fun _ _ => rfl⟩
   | .setConst d _, env, w, g, _ => ⟨rfl, rfl, rfl, fun k hk => by
       simp only [written, List.mem_singleton] at hk
@@ -159,15 +159,15 @@ theorem quiet_eval (a : Call) (space : Nat) (H : Hints) :
   | .pair x y, env, w, g, h => by
     have h : (quiet H x && quiet H y) = true := h
     simp only [Bool.and_eq_true] at h
-    obtain ⟨wx, cx, gx, kx⟩ := quiet_eval a space H x env w g h.1
-    rcases hx : evalG a space x env w g with ⟨e1, w1, c1, g1⟩
+    obtain ⟨wx, cx, gx, kx⟩ := quiet_eval a H x env w g h.1
+    rcases hx : evalG a x env w g with ⟨e1, w1, c1, g1⟩
     rw [hx] at wx cx gx kx
     simp only at wx cx gx kx
     subst wx cx gx
-    have hp : evalG a space (.pair x y) env w1 g1 = evalG a space y e1 w1 g1 := by
+    have hp : evalG a (.pair x y) env w1 g1 = evalG a y e1 w1 g1 := by
       simp only [evalG, hx]
     rw [hp]
-    obtain ⟨wy, cy, gy, ky⟩ := quiet_eval a space H y e1 w1 g1 h.2
+    obtain ⟨wy, cy, gy, ky⟩ := quiet_eval a H y e1 w1 g1 h.2
     refine ⟨wy, cy, gy, fun k hk => ?_⟩
     simp only [written, List.mem_append, not_or] at hk
     rw [ky k hk.2, kx k hk.1]
@@ -354,15 +354,14 @@ theorem Cons.loadNew {L : Layout} {H : Hints} {a : Call} {ps : PS} {c : Ctx} {me
     simp only [List.length_append, List.length_singleton]
     exact ebnd_mono (by omega) p.1 h2
 
-/-- A source store inside scratch. -/
+/-- A source store inside a writable region. -/
 theorem Cons.store {L : Layout} {H : Hints} {a : Call} {ps : PS} {c : Ctx} {mem0 mem : SMem}
     {init0 init : Nat → Bool} {env : SEnv} (hc : Cons L H a ps c mem0 init0 env mem init)
     {ad : E} {n : Nat} {ev : E} (hba : ebnd ps.loads.length ad) (hbv : ebnd ps.loads.length ev)
-    (hfit : storeFits a (L.space a.m) (ad.eval c) n = true) (hn : n = 1 ∨ n = 8) :
+    (hfit : storeFits a (ad.eval c) n = true) (hn : n = 1 ∨ n = 8) :
     Cons L H a (ps.store ad n ev) c mem0 init0 env
       (writeStoreWidth mem (ad.eval c) (widthOfStore n) (ev.eval c))
-      (fun j => init j || ((ad.eval c).toNat - (a.ctx.toNat + 16) ≤ j &&
-        j < (ad.eval c).toNat - (a.ctx.toNat + 16) + n)) := by
+      (fun j => init j || (heapOff a (ad.eval c) n ≤ j && j < heapOff a (ad.eval c) n + n)) := by
   obtain ⟨sv, r0, kn, vl, vs, ld, sd, st, gh, sb, fc⟩ := hc
   refine ⟨sv, r0, kn, vl, vs, ld, ?_, ?_, ?_, ?_, fc⟩
   · obtain ⟨l1, l2, l3, l4⟩ := sd
@@ -395,13 +394,13 @@ theorem Cons.store {L : Layout} {H : Hints} {a : Call} {ps : PS} {c : Ctx} {mem0
     · exact ⟨hba, hbv, hfit, hn⟩
 
 /-- The path that starts at a sync point. -/
-theorem lookup_fresh {H : Hints} {k : Nat} {e : E} : ∀ {live : List Nat},
-    lookup k (live.filterMap fun j => (H.loc j).start.map fun e => (j, e)) = some e →
-      k ∈ live ∧ (H.loc k).start = some e
+theorem lookup_fresh {L : Layout} {H : Hints} {k : Nat} {e : E} : ∀ {live : List Nat},
+    lookup k (live.filterMap fun j => ((H.loc j).start L).map fun e => (j, e)) = some e →
+      k ∈ live ∧ (H.loc k).start L = some e
   | [], h => by cases h
   | j :: rest, h => by
     simp only [List.filterMap_cons] at h
-    cases hs : (H.loc j).start with
+    cases hs : ((H.loc j).start L) with
     | none =>
       rw [hs] at h
       simp only [Option.map_none] at h
@@ -422,7 +421,7 @@ theorem lookup_fresh {H : Hints} {k : Nat} {e : E} : ∀ {live : List Nat},
 
 theorem fresh_cons {L : Layout} {H : Hints} {a : Call} {pc : Nat} {live : List Nat} {env : SEnv}
     {mem : SMem} {init : Nat → Bool} {s : Cpu} (hsim : Sim L H a live env mem init s) :
-    Cons L H a (fresh H pc live) ⟨s, [], []⟩ mem init env mem init := by
+    Cons L H a (fresh L H pc live) ⟨s, [], []⟩ mem init env mem init := by
   refine ⟨hsim.saved, hsim.mem, ?_, rfl, ?_, ?_, ⟨rfl, ?_, rfl, ?_⟩, rfl, rfl, ?_, ?_⟩
   · intro k hk
     simp only [fresh, List.mem_filterMap] at hk
@@ -434,7 +433,7 @@ theorem fresh_cons {L : Layout} {H : Hints} {a : Call} {pc : Nat} {live : List N
       cases hjk
       rw [hloc] at hh
       obtain ⟨_, hs⟩ := hh
-      show (s.stack (48+d)).isSome = true
+      show (s.stack (L.top+d)).isSome = true
       rw [hs]; rfl
     · cases hjk
   · intro k e hk
@@ -451,7 +450,7 @@ theorem fresh_cons {L : Layout} {H : Hints} {a : Call} {pc : Nat} {live : List N
       cases hst
       rw [hloc] at hh
       refine ⟨?_, trivial⟩
-      show (s.stack (48+d)).getD 0 = env k
+      show (s.stack (L.top+d)).getD 0 = env k
       rw [hh.2]; rfl
     · rename_i v hloc
       cases hst
@@ -473,14 +472,14 @@ theorem Begin.congr {L : Layout} {codes : List Code} {a : Call} {ps q : PS} {c :
   rw [he, hp]
   exact h
 
-theorem pstart_congr {L : Layout} {a : Call} {ps q : PS} {c : Ctx} (he : q.entry = ps.entry) :
-    pstart L a q c = pstart L a ps c := by
+theorem pstart_congr {a : Call} {ps q : PS} {c : Ctx} (he : q.entry = ps.entry) :
+    pstart a q c = pstart a ps c := by
   unfold pstart
   rw [he]
 
-theorem evalListG_congr {a : Call} {space : Nat} {s s' : SWBreakStmt} (rest : List SWBreakStmt)
-    {env : SEnv} {w : World} {g : Gh} (h : evalG a space s env w g = evalG a space s' env w g) :
-    evalListG a space (s :: rest) env w g = evalListG a space (s' :: rest) env w g := by
+theorem evalListG_congr {a : Call} {s s' : SWBreakStmt} (rest : List SWBreakStmt)
+    {env : SEnv} {w : World} {g : Gh} (h : evalG a s env w g = evalG a s' env w g) :
+    evalListG a (s :: rest) env w g = evalListG a (s' :: rest) env w g := by
   simp only [evalListG, h]
 
 theorem lw_width {lw' : LoadWidth} {n : Nat} (h : lw lw' = some n) : lw'.byteWidth = n := by
@@ -499,10 +498,10 @@ theorem srcAddr_eval {ps : PS} {b i : Nat} {ad : E} (h : srcAddr ps b i = some a
     exact ⟨eb, ei, hb, hi, rfl⟩
   · cases h
 
-theorem body_keeps {a : Call} {space : Nat} {slot : Nat} {body : SWBreakStmt}
+theorem body_keeps {a : Call} {slot : Nat} {body : SWBreakStmt}
     (h : swBreakSlotNotWritten slot body = true) (env : SEnv) (w : World) (g : Gh) :
-    (evalG a space body env w g).1 slot = env slot := by
-  have := evalG_agree a space body env w g
+    (evalG a body env w g).1 slot = env slot := by
+  have := evalG_agree a body env w g
   have hk := evalSWBreakStmt_preserves_unwritten [] slot body env w h
   rw [this] at hk
   exact hk
@@ -535,9 +534,9 @@ def WalkOK (fuel : Nat) : Prop :=
     walk L codes H ret fuel lc ss after ps = true →
     ∀ (c : Ctx) (mem0 : SMem) (init0 : Nat → Bool) (env : SEnv) (w : World) (g : Gh),
       Cons L H a ps c mem0 init0 env w.mem g.init → Begin L codes a ps c →
-      (evalListG a (L.space a.m) ss env w g).2.2.2.ok = true →
-      ∃ n t, Path L a n (pstart L a ps c) t ∧
-        Lands L H a ret lc after (evalListG a (L.space a.m) ss env w g) t
+      (evalListG a ss env w g).2.2.2.ok = true →
+      ∃ n t, Path L a n (pstart a ps c) t ∧
+        Lands L H a ret lc after (evalListG a ss env w g) t
 
 /-- Soundness of `loop` at one fuel, from the head after `k` iterations. -/
 def LoopOK (fuel : Nat) : Prop :=
@@ -546,22 +545,22 @@ def LoopOK (fuel : Nat) : Prop :=
     ∀ (m k : Nat) (env : SEnv) (w : World) (g : Gh) (s : Cpu),
       m = (env cnt).toNat - k → k ≤ (env cnt).toNat → env it = BitVec.ofNat 64 k →
       s.pc = li.head → Sim L H a li.live env w.mem g.init s →
-      (iterG (stepG (evalG a (L.space a.m) body) it) k m env w g).2.2.ok = true →
+      (iterG (stepG (evalG a body) it) k m env w g).2.2.ok = true →
       ∃ n t, Path L a n s t ∧ t.pc = li.exit ∧
-        Sim L H a li.exitLive (iterG (stepG (evalG a (L.space a.m) body) it) k m env w g).1
-          (iterG (stepG (evalG a (L.space a.m) body) it) k m env w g).2.1.mem
-          (iterG (stepG (evalG a (L.space a.m) body) it) k m env w g).2.2.init t
+        Sim L H a li.exitLive (iterG (stepG (evalG a body) it) k m env w g).1
+          (iterG (stepG (evalG a body) it) k m env w g).2.1.mem
+          (iterG (stepG (evalG a body) it) k m env w g).2.2.init t
 
 end
 
-theorem stepG_ok (a : Call) (space : Nat) (body : SWBreakStmt) (it : Nat) :
+theorem stepG_ok (a : Call) (body : SWBreakStmt) (it : Nat) :
     ∀ (i : BitVec 64) (e : SEnv) (w0 : World) (g0 : Gh),
-      (stepG (evalG a space body) it i e w0 g0).2.2.2.ok = true → g0.ok = true := by
+      (stepG (evalG a body) it i e w0 g0).2.2.2.ok = true → g0.ok = true := by
   intro i e w0 g0 h0
   simp only [stepG] at h0
-  rcases hb0 : evalG a space body e w0 g0 with ⟨e2, w2, c2, g2⟩
+  rcases hb0 : evalG a body e w0 g0 with ⟨e2, w2, c2, g2⟩
   rw [hb0] at h0
-  apply evalG_ok a space body e w0 g0
+  apply evalG_ok a body e w0 g0
   rw [hb0]
   cases c2 <;> exact h0
 
@@ -603,7 +602,7 @@ theorem loop_step {L : Layout} {codes : List Code} {H : Hints} {a : Call} {ret :
           exact hpc
         obtain ⟨n, t, hp, htpc, hs⟩ := syncTo_sound hprog hv hexit hc2 hbeg
         refine ⟨n, t, ?_, htpc, hs⟩
-        have : pstart L a (ps'.branch (!b) false (srcOp .ult ei ec)) ⟨s, [], []⟩ = s := by
+        have : pstart a (ps'.branch (!b) false (srcOp .ult ei ec)) ⟨s, [], []⟩ = s := by
           unfold pstart
           have he : ps'.entry = false := by rw [eq1]; rfl
           simp only [PS.branch, he, Bool.false_eq_true, ite_false]
@@ -632,33 +631,33 @@ theorem loop_step {L : Layout} {codes : List Code} {H : Hints} {a : Call} {ret :
           have hp : ps'.pc0 = li.head := by rw [eq1]; rfl
           simp only [PS.branch, he, Bool.false_eq_true, ite_false, hp]
           exact hpc
-        have hps : pstart L a (ps'.branch b true (srcOp .ult ei ec)) ⟨s, [], []⟩ = s := by
+        have hps : pstart a (ps'.branch b true (srcOp .ult ei ec)) ⟨s, [], []⟩ = s := by
           unfold pstart
           simp only [PS.branch, he, Bool.false_eq_true, ite_false]
         -- the body from the head
-        rcases hev : evalG a (L.space a.m) body env w g with ⟨e1, w1, c1, g1⟩
-        have hokb : (evalListG a (L.space a.m) [body] env w g).2.2.2.ok = true := by
+        rcases hev : evalG a body env w g with ⟨e1, w1, c1, g1⟩
+        have hokb : (evalListG a [body] env w g).2.2.2.ok = true := by
           rw [evalListG_single, hev]
           show g1.ok = true
           cases c1 with
           | brk =>
-            have hstep : stepG (evalG a (L.space a.m) body) it (BitVec.ofNat 64 k) env w g =
+            have hstep : stepG (evalG a body) it (BitVec.ofNat 64 k) env w g =
                 (e1, w1, .brk, g1) := by simp only [stepG, hev]
             simp only [iterG, hstep] at hok
             exact hok
           | cont =>
-            have hstep : stepG (evalG a (L.space a.m) body) it (BitVec.ofNat 64 k) env w g =
+            have hstep : stepG (evalG a body) it (BitVec.ofNat 64 k) env w g =
                 (X86_64CallLinkSem.updateSlot e1 it (BitVec.ofNat 64 k + 1#64), w1, .cont, g1) := by
               simp only [stepG, hev]
             simp only [iterG, hstep] at hok
-            exact iterG_ok _ (stepG_ok a (L.space a.m) body it) _ _ _ _ _ hok
+            exact iterG_ok _ (stepG_ok a body it) _ _ _ _ _ hok
         obtain ⟨n1, t1, hp1, hl1⟩ := ihw (some ⟨li, it⟩) [body] .back _ hbody ⟨s, [], []⟩ w.mem g.init env w g
           hc2 hbeg hokb
         rw [hps] at hp1
         rw [evalListG_single, hev] at hl1
         cases c1 with
         | brk =>
-          have hstep : stepG (evalG a (L.space a.m) body) it (BitVec.ofNat 64 k) env w g =
+          have hstep : stepG (evalG a body) it (BitVec.ofNat 64 k) env w g =
               (e1, w1, .brk, g1) := by simp only [stepG, hev]
           simp only [Lands] at hl1
           obtain ⟨htpc, hs⟩ := hl1
@@ -666,13 +665,13 @@ theorem loop_step {L : Layout} {codes : List Code} {H : Hints} {a : Call} {ret :
           simp only [iterG, hstep]
           exact hs
         | cont =>
-          have hstep : stepG (evalG a (L.space a.m) body) it (BitVec.ofNat 64 k) env w g =
+          have hstep : stepG (evalG a body) it (BitVec.ofNat 64 k) env w g =
               (X86_64CallLinkSem.updateSlot e1 it (BitVec.ofNat 64 k + 1#64), w1, .cont, g1) := by
             simp only [stepG, hev]
           simp only [Lands] at hl1
           obtain ⟨htpc, hs⟩ := hl1
           have he1 : e1 it = BitVec.ofNat 64 k := by
-            have := body_keeps (a := a) (space := L.space a.m) hni env w g
+            have := body_keeps (a := a) hni env w g
             rw [hev] at this
             exact this.trans hit
           rw [he1] at hs
@@ -680,7 +679,7 @@ theorem loop_step {L : Layout} {codes : List Code} {H : Hints} {a : Call} {ret :
             simp only [X86_64CallLinkSem.updateSlot]
             rw [show (cnt == it) = false from by simpa using hci]
             simp only [Bool.false_eq_true, ↓reduceIte]
-            have := body_keeps (a := a) (space := L.space a.m) hnc env w g
+            have := body_keeps (a := a) hnc env w g
             rw [hev] at this
             exact this
           have hit' : (X86_64CallLinkSem.updateSlot e1 it (BitVec.ofNat 64 k + 1#64)) it =
@@ -689,7 +688,7 @@ theorem loop_step {L : Layout} {codes : List Code} {H : Hints} {a : Call} {ret :
             apply BitVec.eq_of_toNat_eq
             simp only [BitVec.toNat_add, BitVec.toNat_ofNat]
             omega
-          have hok2 : (iterG (stepG (evalG a (L.space a.m) body) it) (k+1) m
+          have hok2 : (iterG (stepG (evalG a body) it) (k+1) m
               (X86_64CallLinkSem.updateSlot e1 it (BitVec.ofNat 64 k + 1#64)) w1 g1).2.2.ok = true := by
             simp only [iterG, hstep] at hok
             exact hok
@@ -731,12 +730,12 @@ theorem walk_step {L : Layout} {codes : List Code} {H : Hints} {a : Call} {ret :
       exact ihw lc (x :: y :: rest) after ps h c mem0 init0 env w g hc hb hok
     | nop =>
       simp only [walk] at h
-      rw [evalListG_cons_cont (show evalG a (L.space a.m) .nop env w g = (env, w, .cont, g) from rfl)]
+      rw [evalListG_cons_cont (show evalG a .nop env w g = (env, w, .cont, g) from rfl)]
         at hok ⊢
       exact ihw lc rest after ps h c mem0 init0 env w g hc hb hok
     | setConst d v =>
       simp only [walk] at h
-      rw [evalListG_cons_cont (show evalG a (L.space a.m) (.setConst d v) env w g =
+      rw [evalListG_cons_cont (show evalG a (.setConst d v) env w g =
         (X86_64CallLinkSem.updateSlot env d v, w, .cont, g) from rfl)] at hok ⊢
       exact ihw lc rest after _ h c mem0 init0 _ w g (hc.set d rfl trivial) hb hok
     | copy d x =>
@@ -744,7 +743,7 @@ theorem walk_step {L : Layout} {codes : List Code} {H : Hints} {a : Call} {ret :
       split at h
       · rename_i e he
         have hve := hc.vals x e he
-        rw [evalListG_cons_cont (show evalG a (L.space a.m) (.copy d x) env w g =
+        rw [evalListG_cons_cont (show evalG a (.copy d x) env w g =
           (X86_64CallLinkSem.updateSlot env d (env x), w, .cont, g) from rfl)] at hok ⊢
         exact ihw lc rest after _ h c mem0 init0 _ w g (hc.set d hve.1 hve.2) hb hok
       · cases h
@@ -754,7 +753,7 @@ theorem walk_step {L : Layout} {codes : List Code} {H : Hints} {a : Call} {ret :
       · rename_i ex ey hx hy
         have hvx := hc.vals x ex hx
         have hvy := hc.vals y ey hy
-        rw [evalListG_cons_cont (show evalG a (L.space a.m) (.binOp op d x y) env w g =
+        rw [evalListG_cons_cont (show evalG a (.binOp op d x y) env w g =
           (X86_64CallLinkSem.updateSlot env d (X86_64CallLinkSem.evalScalarBinOp op (env x) (env y)), w,
             .cont, g) from rfl)] at hok ⊢
         exact ihw lc rest after _ h c mem0 init0 _ w g
@@ -776,11 +775,11 @@ theorem walk_step {L : Layout} {codes : List Code} {H : Hints} {a : Call} {ret :
               show evalAluOp .add (eb.eval c) (ei.eval c) = _
               rw [hvb.1, hvi.1]; rfl
             have hab : ebnd ps.loads.length (.alu .add eb ei) := ⟨hvb.2, hvi.2⟩
-            have hstep : evalG a (L.space a.m) (.load .ram lwid d b i) env w g =
+            have hstep : evalG a (.load .ram lwid d b i) env w g =
                 (X86_64CallLinkSem.updateSlot env d (readLoadWidth w.mem (env b + env i) lwid), w, .cont,
-                  g.load a (L.space a.m) .ram (env b + env i) lwid.byteWidth) := rfl
+                  g.load a .ram (env b + env i) lwid.byteWidth) := rfl
             rw [evalListG_cons_cont hstep] at hok ⊢
-            have hok1 := evalListG_ok a (L.space a.m) rest _ _ _ hok
+            have hok1 := evalListG_ok a rest _ _ _ hok
             simp only [Gh.load, Bool.and_eq_true] at hok1
             obtain ⟨_, hfit⟩ := hok1
             rw [lw_width hlw] at hfit
@@ -823,11 +822,11 @@ theorem walk_step {L : Layout} {codes : List Code} {H : Hints} {a : Call} {ret :
             rw [hvb.1, hvi.1]; rfl
           obtain ⟨hbw, hwos, hn⟩ := sw_width hsw
           subst hbw
-          have hstep : evalG a (L.space a.m) (.store .ram swid b i v) env w g =
+          have hstep : evalG a (.store .ram swid b i v) env w g =
               (env, {mem := writeStoreWidth w.mem (env b + env i) swid (env v)}, .cont,
-                g.store a (L.space a.m) .ram (env b + env i) swid.byteWidth) := rfl
+                g.store a .ram (env b + env i) swid.byteWidth) := rfl
           rw [evalListG_cons_cont hstep] at hok ⊢
-          have hok1 := evalListG_ok a (L.space a.m) rest _ _ _ hok
+          have hok1 := evalListG_ok a rest _ _ _ hok
           simp only [Gh.store, Bool.and_eq_true] at hok1
           obtain ⟨_, hfit⟩ := hok1
           have hcs := hc.store (ad := E.alu .add eb ei) (ev := ev) ⟨hvb.2, hvi.2⟩ hvv.2
@@ -843,8 +842,8 @@ theorem walk_step {L : Layout} {codes : List Code} {H : Hints} {a : Call} {ret :
       split at h
       · rename_i hq
         simp only [Bool.and_eq_true] at hq
-        have hsel : evalG a (L.space a.m) (.ifNz cnd t e) env w g =
-            evalG a (L.space a.m) (if env cnd != 0#64 then t else e) env w g := by
+        have hsel : evalG a (.ifNz cnd t e) env w g =
+            evalG a (if env cnd != 0#64 then t else e) env w g := by
           simp only [evalG]
           split <;> rfl
         have hq' : quiet H (if env cnd != 0#64 then t else e) = true := by
@@ -856,8 +855,8 @@ theorem walk_step {L : Layout} {codes : List Code} {H : Hints} {a : Call} {ret :
           split at hk
           · exact List.mem_append_left _ hk
           · exact List.mem_append_right _ hk
-        obtain ⟨hw', hc', hg', hk⟩ := quiet_eval a (L.space a.m) H _ env w g hq'
-        rcases hres : evalG a (L.space a.m) (if env cnd != 0#64 then t else e) env w g with
+        obtain ⟨hw', hc', hg', hk⟩ := quiet_eval a H _ env w g hq'
+        rcases hres : evalG a (if env cnd != 0#64 then t else e) env w g with
           ⟨e1, w1, c1, g1⟩
         rw [hres] at hw' hc' hg' hk
         simp only at hw' hc' hg'
@@ -872,10 +871,10 @@ theorem walk_step {L : Layout} {codes : List Code} {H : Hints} {a : Call} {ret :
           · rename_i v hnv
             have hcv : env cnd = v := by
               rw [← hve.1, ← norm_eval c ec, hnv]; rfl
-            have hsel : evalG a (L.space a.m) (.ifNz cnd t e) env w g =
-                evalG a (L.space a.m) (if v != 0 then t else e) env w g := by
+            have hsel : evalG a (.ifNz cnd t e) env w g =
+                evalG a (if v != 0 then t else e) env w g := by
               simp only [evalG, hcv]
-              show _ = evalG a (L.space a.m) (if (v != 0#64) = true then t else e) env w g
+              show _ = evalG a (if (v != 0#64) = true then t else e) env w g
               by_cases hv0 : (v != 0#64) = true
               · simp only [hv0, ↓reduceIte]
               · simp only [hv0, Bool.false_eq_true, ↓reduceIte]
@@ -895,8 +894,8 @@ theorem walk_step {L : Layout} {codes : List Code} {H : Hints} {a : Call} {ret :
                   have : ps'.loads = ps.loads := by rw [eq1]
                   rw [this]; exact hve.2
                 by_cases hz : (env cnd != 0#64) = true
-                · have hsel : evalG a (L.space a.m) (.ifNz cnd t e) env w g =
-                      evalG a (L.space a.m) t env w g := by
+                · have hsel : evalG a (.ifNz cnd t e) env w g =
+                      evalG a t env w g := by
                     simp only [evalG, hz, ↓reduceIte]
                   rw [evalListG_congr rest hsel] at hok ⊢
                   have hf : nzB (ec.eval c) = true := by rw [hve.1]; exact hz
@@ -904,8 +903,8 @@ theorem walk_step {L : Layout} {codes : List Code} {H : Hints} {a : Call} {ret :
                     (hc1.branch b true hf hbnd) (Begin.congr hb hent hp0) hok
                   rw [pstart_congr (q := ps'.branch b true ec) hent] at hp
                   exact ⟨n, t', hp, hl⟩
-                · have hsel : evalG a (L.space a.m) (.ifNz cnd t e) env w g =
-                      evalG a (L.space a.m) e env w g := by
+                · have hsel : evalG a (.ifNz cnd t e) env w g =
+                      evalG a e env w g := by
                     simp only [evalG, hz, Bool.false_eq_true, ↓reduceIte]
                   rw [evalListG_congr rest hsel] at hok ⊢
                   have hf : nzB (ec.eval c) = false := by
@@ -934,7 +933,7 @@ theorem walk_step {L : Layout} {codes : List Code} {H : Hints} {a : Call} {ret :
             have : ps'.loads = ps.loads := by rw [eq1]
             rw [this]; exact hve.2
           by_cases hz : (env cnd != 0#64) = true
-          · have hstep : evalG a (L.space a.m) (.breakIf cnd) env w g = (env, w, .brk, g) := by
+          · have hstep : evalG a (.breakIf cnd) env w g = (env, w, .brk, g) := by
               simp only [evalG, hz, ↓reduceIte]
             rw [evalListG_cons_brk hstep]
             have hf : nzB (ec.eval c) = true := by rw [hve.1]; exact hz
@@ -942,7 +941,7 @@ theorem walk_step {L : Layout} {codes : List Code} {H : Hints} {a : Call} {ret :
               (Begin.congr hb hent hp0)
             rw [pstart_congr (q := ps'.branch b true ec) hent] at hp
             exact ⟨n, t, hp, by simp only [Lands]; exact ⟨hpc, hs⟩⟩
-          · have hstep : evalG a (L.space a.m) (.breakIf cnd) env w g = (env, w, .cont, g) := by
+          · have hstep : evalG a (.breakIf cnd) env w g = (env, w, .cont, g) := by
               simp only [evalG, hz, Bool.false_eq_true, ↓reduceIte]
             rw [evalListG_cons_cont hstep] at hok ⊢
             have hf : nzB (ec.eval c) = false := by rw [hve.1]; simpa [nzB] using hz
@@ -961,15 +960,15 @@ theorem walk_step {L : Layout} {codes : List Code} {H : Hints} {a : Call} {ret :
           simp only [Bool.and_eq_true] at h
           obtain ⟨⟨hsy, hlo⟩, hwr⟩ := h
           have hci := loop_cnt_ne hlo
-          have hstep : evalG a (L.space a.m) (.forLoop cnt it body) env w g =
-              ((iterG (stepG (evalG a (L.space a.m) body) it) 0 (env cnt).toNat
+          have hstep : evalG a (.forLoop cnt it body) env w g =
+              ((iterG (stepG (evalG a body) it) 0 (env cnt).toNat
                   (X86_64CallLinkSem.updateSlot env it 0#64) w g).1,
-               (iterG (stepG (evalG a (L.space a.m) body) it) 0 (env cnt).toNat
+               (iterG (stepG (evalG a body) it) 0 (env cnt).toNat
                   (X86_64CallLinkSem.updateSlot env it 0#64) w g).2.1, .cont,
-               (iterG (stepG (evalG a (L.space a.m) body) it) 0 (env cnt).toNat
+               (iterG (stepG (evalG a body) it) 0 (env cnt).toNat
                   (X86_64CallLinkSem.updateSlot env it 0#64) w g).2.2) := rfl
           rw [evalListG_cons_cont hstep] at hok ⊢
-          have hokl := evalListG_ok a (L.space a.m) rest _ _ _ hok
+          have hokl := evalListG_ok a rest _ _ _ hok
           have hc1 := hc.set it (e := .lit 0) (v := 0#64) rfl trivial
           obtain ⟨n1, t1, hp1, hpc1, hs1⟩ := syncTo_sound hprog hv hsy hc1 hb
           have henv : (X86_64CallLinkSem.updateSlot env it 0#64) cnt = env cnt := by
@@ -982,7 +981,7 @@ theorem walk_step {L : Layout} {codes : List Code} {H : Hints} {a : Call} {ret :
             ((X86_64CallLinkSem.updateSlot env it 0#64 cnt).toNat - 0) 0 _ w g t1 rfl (Nat.zero_le _)
             hit0 hpc1 hs1 (by rw [henv, Nat.sub_zero]; exact hokl)
           rw [henv, Nat.sub_zero] at hs2
-          have hbeg : Begin L codes a (fresh H li.exit li.exitLive) ⟨t2, [], []⟩ := by
+          have hbeg : Begin L codes a (fresh L H li.exit li.exitLive) ⟨t2, [], []⟩ := by
             unfold Begin
             simp only [fresh, Bool.false_eq_true, ite_false]
             exact hpc2
@@ -1004,39 +1003,27 @@ theorem walk_loop_sound {L : Layout} {codes : List Code} {H : Hints} {a : Call} 
 
 /-- An image `validate` accepts: from `entry`, a native path returns the
 value of the source return slot, restoring the frame. Assumes a source
-memory holding the call's header and input, and a source run whose heap
-accesses fit the native regions. -/
+memory holding the caller's initialized bytes, and a source run whose heap
+accesses fit the call's regions. -/
 theorem validate_sound {L : Layout} {codes : List Code} {H : Hints} {src : SWBreakProg} {fuel : Nat}
     (hval : validate L codes H src fuel = true) (hprog : program L = codes)
     {a : Call} (hv : valid L a = true) {mem0 : SMem} (hm : CallMem a mem0)
-    (hok : (evalG a (L.space a.m) src.body
+    (hok : (evalG a src.body
       (X86_64CallLinkSem.initSlotEnv (a.regs .rdi) (a.regs .rsi) (a.regs .rdx) (a.regs .rcx))
       ⟨mem0⟩ ⟨fun _ => false, true⟩).2.2.2.ok = true) :
-    ∃ n u, Path L a n (entry L a) u ∧
+    ∃ n u, Path L a n (entry a) u ∧
       Returned a (evalSWBreakProg src [] (a.regs .rdi) (a.regs .rsi) (a.regs .rdx) (a.regs .rcx) mem0).1 u := by
   unfold validate at hval
-  simp only [Bool.and_eq_true, decide_eq_true_eq] at hval
-  obtain ⟨⟨⟨hl, hpro⟩, hepi⟩, hwalk⟩ := hval
+  simp only [Bool.and_eq_true] at hval
+  obtain ⟨⟨⟨hsv, hpro⟩, hepi⟩, hwalk⟩ := hval
   split at hpro
   · rename_i b0 hb0
-    simp only [beq_iff_eq] at hpro
     split at hepi
-    · rename_i be ops hbe hops
-      simp only [beq_iff_eq] at hepi
-      have hfr : L.frame ≤ a.sp.toNat := by
-        simp only [valid, Bool.and_eq_true, decide_eq_true_eq] at hv
-        omega
-      obtain ⟨hpc0, hsv0, hregs0, hscr0⟩ := pro_facts L a b0 hfr hl
+    · rename_i be hbe
+      obtain ⟨_, hsv0, hregs0, hscr0⟩ := pro_facts L a b0 hv hsv hpro
       let env0 := X86_64CallLinkSem.initSlotEnv (a.regs .rdi) (a.regs .rsi) (a.regs .rdx) (a.regs .rcx)
-      have hrel0 : MemRel a (fun _ => false) mem0 (proState L a b0).scratch := by
-        rw [hscr0]
-        refine ⟨hm, ?_, ?_⟩
-        · intro i b hb
-          simp only [entry, Array.getElem?_replicate] at hb
-          split at hb <;> cases hb
-        · intro i hi
-          simp only [entry, Array.size_replicate] at hi
-          simp [entry, hi]
+      have hrel0 : MemRel a (fun _ => false) mem0 (proState L a b0).heap := by
+        rw [hscr0]; exact hm.rel
       have hcons : Cons L H a entryPS ⟨proState L a b0, [], []⟩ mem0 (fun _ => false) env0 mem0
           (fun _ => false) := by
         refine ⟨hsv0, hrel0, (fun k hk => by cases hk), rfl, ?_, (fun i q hq => by cases hq),
@@ -1061,15 +1048,13 @@ theorem validate_sound {L : Layout} {codes : List Code} {H : Hints} {src : SWBre
         unfold Begin
         simp only [entryPS, ite_true]
         exact ⟨b0, hb0, hpro, rfl⟩
-      have hokl : (evalListG a (L.space a.m) [src.body] env0 ⟨mem0⟩ ⟨fun _ => false, true⟩).2.2.2.ok =
-          true := by
+      have hokl : (evalListG a [src.body] env0 ⟨mem0⟩ ⟨fun _ => false, true⟩).2.2.2.ok = true := by
         rw [evalListG_single]; exact hok
       obtain ⟨n, t, hp, hl3⟩ := (walk_loop_sound (ret := src.retSlot) hprog hv fuel).1 none [src.body]
         .done entryPS hwalk ⟨proState L a b0, [], []⟩ mem0 (fun _ => false) env0 ⟨mem0⟩
         ⟨fun _ => false, true⟩ hcons hbeg hokl
       rw [evalListG_single] at hl3
-      rcases hres : evalG a (L.space a.m) src.body env0 ⟨mem0⟩ ⟨fun _ => false, true⟩ with
-        ⟨e1, w1, c1, g1⟩
+      rcases hres : evalG a src.body env0 ⟨mem0⟩ ⟨fun _ => false, true⟩ with ⟨e1, w1, c1, g1⟩
       rw [hres] at hl3
       cases c1 with
       | brk => simp [Lands] at hl3
@@ -1078,22 +1063,21 @@ theorem validate_sound {L : Layout} {codes : List Code} {H : Hints} {src : SWBre
         obtain ⟨htpc, hsim⟩ := hl3
         have hret : (evalSWBreakProg src [] (a.regs .rdi) (a.regs .rsi) (a.regs .rdx) (a.regs .rcx)
             mem0).1 = e1 src.retSlot := by
-          have := evalG_agree a (L.space a.m) src.body env0 ⟨mem0⟩ ⟨fun _ => false, true⟩
+          have := evalG_agree a src.body env0 ⟨mem0⟩ ⟨fun _ => false, true⟩
           rw [hres] at this
           simp only [evalSWBreakProg]
           rw [this]
         rw [hret]
         have hh := hsim.slots src.retSlot (List.mem_singleton_self _)
-        have hdone := epi_ops L a H src.retSlot ops (e1 src.retSlot) t be.nextPC hops hl hfr hsim.saved hh
+        have hdone := epi_ops L a H src.retSlot be.ops (e1 src.retSlot) t be.nextPC hv hsv hepi
+          hsim.saved hh
         have hat : atPC L t.pc = some be := by rw [atPC, hprog, htpc]; exact hbe
         have htick : tick L a t.pc t = shrink L (evalCode L a be t) t.pc := by rw [tick, hat]
-        have hev : evalCode L a be t = ops.foldl (step L a) {t with pc := be.nextPC} := by
-          rw [evalCode, hepi]
         have hu : Returned a (e1 src.retSlot) (tick L a t.pc t) := by
-          rw [htick, shrink, hev]
+          rw [htick, shrink, evalCode]
           split
           · obtain ⟨o1, o2, o3, o4, o5, o6, o7, o8, o9, o10⟩ := hdone
-            have hr := (compact_preserves L (ops.foldl (step L a) {t with pc := be.nextPC}) 0 rfl
+            have hr := (compact_preserves L (be.ops.foldl (step L a) {t with pc := be.nextPC}) 0 rfl
               (Nat.zero_le _)).1
             refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
             · rw [compact_ok]; exact o1
@@ -1112,12 +1096,12 @@ theorem validate_sound {L : Layout} {codes : List Code} {H : Hints} {src : SWBre
 theorem validate_run {L : Layout} {codes : List Code} {H : Hints} {src : SWBreakProg} {fuel : Nat}
     (hval : validate L codes H src fuel = true) (hprog : program L = codes)
     {a : Call} (hv : valid L a = true) {mem0 : SMem} (hm : CallMem a mem0)
-    (hok : (evalG a (L.space a.m) src.body
+    (hok : (evalG a src.body
       (X86_64CallLinkSem.initSlotEnv (a.regs .rdi) (a.regs .rsi) (a.regs .rdx) (a.regs .rcx))
       ⟨mem0⟩ ⟨fun _ => false, true⟩).2.2.2.ok = true) :
-    ∃ N u, (∀ f, N ≤ f → runMachine L a f (entry L a) = some u) ∧
+    ∃ N u, (∀ f, N ≤ f → runMachine L a f (entry a) = some u) ∧
       Returned a (evalSWBreakProg src [] (a.regs .rdi) (a.regs .rsi) (a.regs .rdx) (a.regs .rcx) mem0).1 u := by
   obtain ⟨n, u, hp, hu⟩ := validate_sound hval hprog hv hm hok
   refine ⟨n, u, fun f hf => path_run hp (run_done (by rw [hu.ret]; rfl) 0) (by omega), hu⟩
 
-end NobleByteLev.Native.Refine
+end NobleNative.Refine
