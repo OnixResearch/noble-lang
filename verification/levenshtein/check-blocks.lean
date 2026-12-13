@@ -1,4 +1,4 @@
-import NobleBlocksExecution
+import NobleBlocksComplete
 
 -- Executable boundary probes, not additional proof roots.
 open X86_64ScalarSuperoptSem NobleByteLev NobleByteLev.Blocks.Native
@@ -7,8 +7,10 @@ private def stripe (n k : Nat) : Bytes :=
   (List.range n).map fun i => ((i+k)*137).toUInt8
 
 private def compare (a : Call) : IO Unit := do
-  let some t := check a 4096 | throw (IO.userError s!"rejected {a.m}×{a.n}")
-  unless (t.r .rax).toNat == scalar a.x a.y do
+  let fuel := fragmentBound a
+  let some t := check a fuel | throw (IO.userError s!"rejected {a.m}×{a.n}")
+  let some u := runMachine a fuel (entry a) | throw (IO.userError s!"no return {a.m}×{a.n}")
+  unless restored a u && u.r .rax == t.r .rax && (u.r .rax).toNat == scalar a.x a.y do
     throw (IO.userError s!"distance mismatch {a.m}×{a.n}")
 
 private def mustFail (accepted : Bool) (label : String) : IO Unit := do
@@ -30,7 +32,9 @@ def main (args : List String) : IO Unit := do
   mustFail (step a s (.load false .rax ⟨.rdi, none, 16⟩)).ok "uninitialized scratch"
   mustFail (step a s (.store false ⟨.rdi, none, 25⟩ .rax)).ok "one-byte overrun"
   mustFail (step a s (.store true ⟨.rdi, none, 15⟩ .rax)).ok "offset overwrite"
+  let empty := exampleCall [] [255]
+  mustFail (runMachine empty (fragmentBound empty - 1) (entry empty)).isSome "truncated return"
   unless (step a s (.store false ⟨.rdi, none, 24⟩ .rax)).ok do
     throw (IO.userError "rejected last qword")
   IO.FS.writeBinFile path ⟨(image.flatMap Fragment.bytes).toArray⟩
-  IO.println s!"Blocks interpreter: {sizes.length*2} calls, 6 refusals"
+  IO.println s!"Blocks interpreter: {sizes.length*2} checked and plain runs, 7 refusals"

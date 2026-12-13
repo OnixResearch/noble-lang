@@ -54,8 +54,8 @@ let run = fun n cmd => config n "shell" ("set -eu; cd \"${NOBLE_REPO_ROOT:-$PWD}
       if ! bash scripts/verify-pqc-ci.sh --mode blocks-native >"$out/replay.log" 2>&1; then
         cat "$out/replay.log" >&2; exit 1
       fi
-      grep -Fq 'PASS: PQC-CI blocks-native mode (7/7 modules' "$out/replay.log"
-      grep -Fq 'Blocks interpreter: 48 calls, 6 refusals' "$out/replay.log"
+      grep -Fq 'PASS: PQC-CI blocks-native mode (20/20 modules' "$out/replay.log"
+      grep -Fxq 'Blocks interpreter: 48 checked and plain runs, 7 refusals' "$out/replay.log"
       echo proof-ready
     "%,
     (config 2 "merge" "") & { merge_policy = "collect", merge_required_inputs = ["binary", "lean"] },
@@ -70,7 +70,7 @@ let run = fun n cmd => config n "shell" ("set -eu; cd \"${NOBLE_REPO_ROOT:-$PWD}
       { label = "pass", predicate = "contains:exact executable PT_LOAD" },
       { label = "fail", predicate = "contains:missing" },
     ] },
-    run 5 "echo 'Blocks checked-execution replay passed'",
+    run 5 "echo 'Blocks bounded-execution replay passed'",
     run 6 "echo 'missing evidence' >&2; exit 1",
   ],
 } | Workflow)

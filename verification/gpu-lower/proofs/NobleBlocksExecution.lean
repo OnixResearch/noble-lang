@@ -58,19 +58,19 @@ theorem trim_iff {v w : Planes} {n : Nat} (bound : n ≤ 64) :
 -- Only data movement is validated at run time: the operands must be the
 -- previous native outputs, the right comparison bits and the predecessor's
 -- two edge bits. No computation of scan, emit, sumWord, D or distance.
-private def same (n : Nat) (v w : Planes) : Bool :=
+def same (n : Nat) (v w : Planes) : Bool :=
   let x := trim n v
   let y := trim n w
   x.lo == y.lo && x.hi == y.hi
 
-private def fits (i : Inputs) (r : Chunk) (b : UInt8) (edge : W × W) : Bool :=
+def fits (i : Inputs) (r : Chunk) (b : UInt8) (edge : W × W) : Bool :=
   let n := r.x.length
   n ≤ 64 && same n i.prev r.v && (i.mask &&& keep n) == (eqMask r.x b &&& keep n) &&
     (i.edge, i.carry) == edge
 
-private def event (pc : Nat) : Bool := (siteAt pc).isSome || pc == 0xd2e || pc == 0xe2c
+def event (pc : Nat) : Bool := (siteAt pc).isSome || pc == 0xd2e || pc == 0xe2c
 
-private def visit (a : Call) (fuel : Nat) (s : Cpu) (r : Chunk) (b : UInt8)
+def visit (a : Call) (fuel : Nat) (s : Cpu) (r : Chunk) (b : UInt8)
     (edge : W × W) : Option (Cpu × Site) := do
   let u ← seek a event fuel s
   let site ← siteAt u.pc

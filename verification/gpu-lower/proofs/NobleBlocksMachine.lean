@@ -26,7 +26,7 @@ def Call.io (a : Call) := a.regs .rsi
 def Call.sp (a : Call) := a.regs .rsp
 def Call.space (a : Call) := 8 * (a.m + 1)
 
-private def apart (a n b m : Nat) : Bool := a+n ≤ b || b+m ≤ a
+def apart (a n b m : Nat) : Bool := a+n ≤ b || b+m ≤ a
 
 def Call.valid (a : Call) : Bool :=
   let ctx := a.ctx.toNat
@@ -59,7 +59,7 @@ private def arith (s : Cpu) (r : Gpr) (v : W) : Cpu := {put s r v with flags := 
 private def save (s : Cpu) (k : Nat) (v : W) : Cpu :=
   {s with stack := fun i => if i == k then some v else s.stack i}
 
-private def inFrame (a : Call) (s : Cpu) (d : Nat) : Bool :=
+def inFrame (a : Call) (s : Cpu) (d : Nat) : Bool :=
   s.r .rbp == a.sp - 48 && s.r .rsp == a.sp - 272 && 8 ≤ d && d ≤ 224 && d % 8 == 0
 
 private def readSlot (a : Call) (s : Cpu) (d : Nat) : Cpu :=
@@ -71,18 +71,18 @@ private def effective (s : Cpu) (p : Address) : W :=
     | some i => s.r p.base + s.r i
   if p.disp == 0 then base else base + p.disp
 
-private def loadBytes (buf : Array (Option UInt8)) (i : Nat) : Nat → Option W
+def loadBytes (buf : Array (Option UInt8)) (i : Nat) : Nat → Option W
   | 0 => some 0
   | k+1 => do
     let b ← buf[i+k]?.join
     let prev ← loadBytes buf i k
     return prev ||| (b.toBitVec.setWidth 64 <<< (8*k))
 
-private def writeBytes (i : Nat) (v : W) : Nat → Array (Option UInt8) → Array (Option UInt8)
+def writeBytes (i : Nat) (v : W) : Nat → Array (Option UInt8) → Array (Option UInt8)
   | 0, buf => buf
   | k+1, buf => writeBytes i v k (buf.setIfInBounds (i+k) (some (v >>> (8*k)).toNat.toUInt8))
 
-private def loadHeap (a : Call) (s : Cpu) (addr : W) (byteOp : Bool) : Option W :=
+def loadHeap (a : Call) (s : Cpu) (addr : W) (byteOp : Bool) : Option W :=
   let j := addr.toNat
   let ctx := a.ctx.toNat
   if !byteOp && j == ctx then some (BitVec.ofNat 64 a.xo)
@@ -92,7 +92,7 @@ private def loadHeap (a : Call) (s : Cpu) (addr : W) (byteOp : Bool) : Option W 
   else if ctx+16 ≤ j then loadBytes s.scratch (j-(ctx+16)) (if byteOp then 1 else 8)
   else none
 
-private def storeHeap (a : Call) (s : Cpu) (addr v : W) (byteOp : Bool) : Cpu :=
+def storeHeap (a : Call) (s : Cpu) (addr v : W) (byteOp : Bool) : Cpu :=
   let start := a.ctx.toNat + 16
   let j := addr.toNat
   let n := if byteOp then 1 else 8
@@ -164,7 +164,7 @@ def step (a : Call) (s : Cpu) : Inst → Cpu
 
 -- Compact the finite register and stack maps across backedges. No branch
 -- may read an unaligned or out-of-frame entry.
-private def compact (s : Cpu) : Cpu :=
+def compact (s : Cpu) : Cpu :=
   let slots := ((List.range 35).map fun i => s.stack (8*i)).toArray
   let rs := [Gpr.rax, .rcx, .rdx, .rbx, .rsp, .rbp, .rsi, .rdi,
              .r8, .r9, .r10, .r11, .r12, .r13, .r14, .r15]

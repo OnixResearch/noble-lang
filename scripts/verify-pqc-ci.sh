@@ -230,7 +230,10 @@ run_lean_triple_kernel() {
     pqc_mods=("${distance[@]}")
   elif [ "$MODE" = blocks-native ]; then
     pqc_mods=(X86_64ScalarSuperoptSem NobleBlocksBytes NobleBlocksMachine
-      NobleBlocksRow NobleBlocksSum NobleBlocksEffects NobleBlocksExecution)
+      NobleBlocksRow NobleBlocksSum NobleBlocksEffects NobleBlocksExecution
+      NobleBlocksCuts NobleBlocksMemory NobleBlocksProfiles NobleBlocksEntry
+      NobleBlocksBuild NobleBlocksTiny NobleBlocksShort NobleBlocksDouble
+      NobleBlocksSeed NobleBlocksInterior NobleBlocksLong NobleBlocksFinish NobleBlocksComplete)
   elif [ "$MODE" = proof-boundaries ]; then
     # NobleTransformInputs contains only definitions, imported by both runs.
     pqc_mods=(
@@ -351,6 +354,22 @@ required = {
     'NobleBlocksExecution.lean': ('NobleByteLev.Blocks.Native',
         ('rows_sound', 'execute_sound', 'check_sound', 'checked_run', 'empty_accepted', 'tiny_accepted',
          'compact_accepted', 'truncated_refused', 'carry_sensitive')),
+    'NobleBlocksCuts.lean': ('NobleByteLev.Blocks.Native',
+        ('Has.val', 'geom', 'column_len', 'lookup_write', 'stored_write', 'span_write',
+         'finish_one', 'double_finish', 'profile_init', 'markBodyCompact', 'markBodyFull')),
+    'NobleBlocksMemory.lean': ('NobleByteLev.Blocks.Native', ('memoryRules',)),
+    'NobleBlocksProfiles.lean': ('NobleByteLev.Blocks.Native', ('profileRules',)),
+    'NobleBlocksEntry.lean': ('NobleByteLev.Blocks.Native', ('enter', 'exitLaw', 'empty_complete')),
+    'NobleBlocksBuild.lean': ('NobleByteLev.Blocks.Native', ('buildTables',)),
+    'NobleBlocksTiny.lean': ('NobleByteLev.Blocks.Native', ('tinyRows',)),
+    'NobleBlocksShort.lean': ('NobleByteLev.Blocks.Native', ('shortRows',)),
+    'NobleBlocksDouble.lean': ('NobleByteLev.Blocks.Native', ('doubleRows',)),
+    'NobleBlocksSeed.lean': ('NobleByteLev.Blocks.Native', ('seedRows',)),
+    'NobleBlocksInterior.lean': ('NobleByteLev.Blocks.Native', ('longLine',)),
+    'NobleBlocksLong.lean': ('NobleByteLev.Blocks.Native', ('longRows',)),
+    'NobleBlocksFinish.lean': ('NobleByteLev.Blocks.Native', ('totalComplete',)),
+    'NobleBlocksComplete.lean': ('NobleByteLev.Blocks.Native',
+        ('batch_complete', 'trail_bound', 'check_complete', 'valid_run')),
     'NobleFullParserExecution.lean': ('NobleFullParserExecution',
         ('http_accept', 'http_reject', 'dns_accept', 'dns_reject', 'check_sound')),
     'NobleProtocolVectors.lean': ('NobleProtocolExecution', ('seal_sample', 'open_sample')),
@@ -468,6 +487,20 @@ example : (check (exampleCall [255,0,255,1] [255,1,255,0,1]) 64).isSome = true :
 example : (check (exampleCall [0] [255]) 1).isSome = false := truncated_refused
 example : carryProbe b6ef = some 1 ∧
     carryProbe {b6ef with bytes := b6ef.bytes.set 23 0xe8} = some 0 := carry_sensitive
+LEAN
+      elif [ "$mod" = NobleBlocksComplete ]; then
+        cat <<'LEAN'
+open NobleByteLev NobleByteLev.Blocks.Native
+example (a : Call) : fragmentBound a =
+    (if a.m = 0 then 4 else
+      let b := (a.m - 1) / 64 + 1
+      3 + 128 * (a.m+1) + 2 + 128 * (a.n+1) * (b+1) + 16 * (b+1)) := rfl
+example (a : Call) (hv : a.valid = true) (f : Nat) (hf : fragmentBound a ≤ f) :
+    ∃ t, check a f = some t ∧ runMachine a f (entry a) = some t := check_complete hv hf
+example (a : Call) (hv : a.valid = true) :
+    ∃ t, (∀ f, fragmentBound a ≤ f → runMachine a f (entry a) = some t) ∧
+      restored a t = true ∧ (t.r .rax).toNat = D a.x a.y ∧ Optimal a.x a.y (t.r .rax).toNat :=
+  valid_run hv
 LEAN
       elif [ "$mod" = NobleBlocksLevenshtein ]; then
         cat <<'LEAN'
@@ -592,7 +625,7 @@ EOF
       exit 1
     fi
     echo "  [leanchecker-paranoid --fresh OK] ${mod} verified"
-    if [ "$mod" = NobleBlocksExecution ]; then
+    if [ "$mod" = NobleBlocksComplete ]; then
       local image_path="$WORK_DIR/model.bin"
       if [ -n "${NOBLE_BLOCKS_OUT:-}" ]; then
         image_path="${NOBLE_BLOCKS_OUT}.lean/model.bin"
