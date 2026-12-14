@@ -250,6 +250,502 @@ EOF
           mainProgram = "noble-witness-check";
         };
       };
+
+      rust-tcb-lap-and-gates = rustPlatform.buildRustPackage {
+        pname = "noble-rust-tcb-lap-and-gates";
+        version = "0.1.0";
+        src = self;
+        cargoLock.lockFile = ./Cargo.lock;
+        cargoBuildFlags = [
+          "-p"
+          "noble-lower"
+          "-p"
+          "noble-pcc"
+          "-p"
+          "noble-witness-check"
+          "-p"
+          "noble-ci-gates"
+        ];
+        nativeCheckInputs = [
+          lean
+          pkgs.python3
+          pkgs.b3sum
+          pkgs.git
+        ];
+        NOBLE_TOOLCHAIN_DIR = "${lean}";
+        NOBLE_LEAN_BIN = "${lean}/bin/lean";
+        NOBLE_REQUIRE_LEAN_DIFF = "1";
+        NOBLE_PCC_BASE_OLEANS_DIR = "${nobleBaseOleans}";
+        checkPhase = ''
+          runHook preCheck
+
+          export HOME="$TMPDIR/home"
+          mkdir -p "$HOME"
+
+          # Initialize a clean local git index over the tracked `.mjs` files inside the pure Nix sandbox
+          # so `noble-ci-gates mjs-ratchet` (and its parity test) inspects the exact tracked `.mjs` set.
+          git init -q
+          find . -maxdepth 8 -not -path './target*' -not -path './.git*' -name '*.mjs' -exec git add -f -- {} +
+
+          # Pre-stage the 10-module pinned StoreWorld base `.olean`s into writable `$TMPDIR` caches so
+          # `x86_typed_differential` and `witness_check_cli` reuse the verified base closure.
+          BASE_CACHE_DIR="$(find "${nobleBaseOleans}" -mindepth 1 -maxdepth 1 -type d | LC_ALL=C sort | head -n 1)"
+          if [ -n "$BASE_CACHE_DIR" ]; then
+            export NOBLE_LEAN_OLEAN_DIR="$TMPDIR/x86-diff-oleans"
+            SW_WITNESS_CACHE="$TMPDIR/noble-witness-sw-base-cache-927364884b4f871c"
+            mkdir -p "$NOBLE_LEAN_OLEAN_DIR" "$SW_WITNESS_CACHE"
+            for mod in NobleMemSem X86_64MemSem X86_64LoopInv X86_64Avx2Sem X86_64Fnv1aSem \
+                       X86_64MemEqSem X86_64CksumSem X86_64RespIndexSem X86_64CallLinkSem X86_64StoreWorldSem; do
+              cp "$BASE_CACHE_DIR/$mod.olean" "$NOBLE_LEAN_OLEAN_DIR/$mod.olean"
+              cp "$BASE_CACHE_DIR/$mod.olean" "$SW_WITNESS_CACHE/$mod.olean"
+            done
+            chmod 0644 "$NOBLE_LEAN_OLEAN_DIR"/*.olean "$SW_WITNESS_CACHE"/*.olean
+          fi
+
+          # Expose compiled release binaries under `target/release` as well as the triple target dir.
+          TARGET_TRIPLE="${pkgs.stdenv.hostPlatform.rust.rustcTargetSpec}"
+          RELEASE_DIR="target/$TARGET_TRIPLE/release"
+          mkdir -p target/release
+          for bin in noble-lower noble-pcc noble-witness-check noble-ci-gates; do
+            if [ -x "$RELEASE_DIR/$bin" ] && [ ! -e "target/release/$bin" ]; then
+              ln -s "$PWD/$RELEASE_DIR/$bin" "target/release/$bin"
+            fi
+          done
+
+          echo "=== [1/6] cargo test: TCB cores, witness-check, ci-gates ==="
+          cargo test --offline --frozen --release --target "$TARGET_TRIPLE" \
+            -p noble-pcc-elf-core \
+            -p noble-pcc-core \
+            -p noble-ssa-ast \
+            -p noble-verify-core \
+            -p noble-store-core \
+            -p noble-embed \
+            -p noble-witness-check \
+            -p noble-ci-gates
+
+          echo "=== [2/6] cargo test: Adapted LAP + live Lean 4.35 X86_64EncodingDiff ==="
+          cargo test --offline --frozen --release --target "$TARGET_TRIPLE" \
+            -p noble-lower --test x86_typed_differential
+
+          GATES_BIN="$PWD/$RELEASE_DIR/noble-ci-gates"
+          LOWER_BIN="$PWD/$RELEASE_DIR/noble-lower"
+
+          echo "=== [3/6] noble-ci-gates check-tcb-rule-ledger ==="
+          "$GATES_BIN" check-tcb-rule-ledger
+
+          echo "=== [4/6] noble-ci-gates lean-core-uniqueness ==="
+          "$GATES_BIN" lean-core-uniqueness
+
+          echo "=== [5/6] noble-ci-gates tcb-footprint-report ==="
+          "$GATES_BIN" tcb-footprint-report --json > "$TMPDIR/tcb-footprint.json"
+          head -c 400 "$TMPDIR/tcb-footprint.json"
+          echo
+
+          echo "=== [6/6] noble-ci-gates baseline-manifest --check ==="
+          "$GATES_BIN" baseline-manifest --check --noble-lower "$LOWER_BIN"
+
+          runHook postCheck
+        '';
+        meta = {
+          description = "Offline Rust TCB core tests, Adapted LAP + live Lean 4.35 encoding differential, and noble-ci-gates proof check";
+        };
+      };
+
+      tcb-hygiene-and-zero-posix = pkgs.stdenvNoCC.mkDerivation {
+        pname = "noble-tcb-hygiene-and-zero-posix";
+        version = "0.1.0";
+        src = self;
+        nativeBuildInputs = [
+          pkgs.python3
+          pkgs.git
+          pkgs.llvmPackages_21.clang-unwrapped
+          pkgs.coreutils
+          pkgs.gnugrep
+          pkgs.findutils
+        ];
+        dontConfigure = true;
+        dontFixup = true;
+        buildPhase = ''
+          runHook preBuild
+
+          export HOME="$TMPDIR/home"
+          mkdir -p "$HOME"
+          WORK="$TMPDIR/repo"
+          cp -a "$src" "$WORK"
+          chmod -R u+w "$WORK"
+          patchShebangs "$WORK/scripts"
+          cd "$WORK"
+
+          # Create a clean git index over the flake source tree so `git ls-files '*.mjs'`
+          # executes identically inside Nix's pure sandbox.
+          git init -q
+          git add -A
+
+          export NOBLE_FREESTANDING_CLANG="${pkgs.llvmPackages_21.clang-unwrapped}/bin/clang"
+
+          echo "=== [1/2] ./scripts/check-tcb-hygiene.sh ==="
+          bash ./scripts/check-tcb-hygiene.sh | tee "$TMPDIR/tcb-hygiene.log"
+
+          echo "=== [2/2] Multi-target freestanding C99 zero-POSIX compile check ==="
+          for tgt in x86_64-unknown-none aarch64-unknown-none wasm32-unknown-unknown; do
+            "$NOBLE_FREESTANDING_CLANG" \
+              -ffreestanding -nostdlib -std=c99 -Wall -Wextra -Werror \
+              -DNOBLE_FREESTANDING_TEST -Itools/noble-pack/include \
+              -target "$tgt" -c examples/ff-consumer-demo/test_freestanding_npkg.c \
+              -o "$TMPDIR/test_freestanding_npkg.$tgt.o"
+            echo "[FREESTANDING C99 PASS] $tgt" | tee -a "$TMPDIR/tcb-hygiene.log"
+          done
+
+          runHook postBuild
+        '';
+        installPhase = ''
+          runHook preInstall
+          mkdir -p "$out"
+          cp "$TMPDIR/tcb-hygiene.log" "$out/tcb-hygiene-and-zero-posix.log"
+          runHook postInstall
+        '';
+        meta = {
+          description = "Static TCB hygiene gates (12/12) and 3-target freestanding C99 zero-POSIX compile check";
+        };
+      };
+
+      lean-triple-kernel-master = pkgs.stdenvNoCC.mkDerivation {
+        pname = "noble-lean-triple-kernel-master";
+        version = selectionPolicy.lean.version;
+        src = ./verification/gpu-lower/proofs;
+        nativeBuildInputs = [
+          lean
+          pkgs.python3
+          pkgs.coreutils
+          pkgs.gnugrep
+        ];
+        dontConfigure = true;
+        dontFixup = true;
+        buildPhase = ''
+          runHook preBuild
+
+          export PATH="${lean}/bin:$PATH"
+          PROOFS_DIR="$TMPDIR/proofs"
+          OLEANS_DIR="$TMPDIR/oleans"
+          WORK_DIR="$TMPDIR/work"
+          mkdir -p "$PROOFS_DIR" "$OLEANS_DIR" "$WORK_DIR"
+          cp "$src"/*.lean "$PROOFS_DIR/"
+          chmod 0644 "$PROOFS_DIR"/*.lean
+
+          echo "=== [1/5] Cold-building NobleSystemMasterE2E full transitive closure in parallel ==="
+          python3 - "$PROOFS_DIR" "$OLEANS_DIR" "${lean}/bin/lean" <<'PY'
+import concurrent.futures
+import os
+import re
+import subprocess
+import sys
+import time
+
+proofs_dir, oleans_dir, lean_bin = sys.argv[1:4]
+root_mod = "NobleSystemMasterE2E"
+imports_re = re.compile(r'^\s*import\s+([A-Za-z0-9_.\']+)', re.MULTILINE)
+
+deps_map: dict[str, set[str]] = {}
+
+def visit(mod: str) -> None:
+    if mod in deps_map:
+        return
+    path = os.path.join(proofs_dir, f"{mod}.lean")
+    if not os.path.isfile(path):
+        raise SystemExit(f"ERROR: missing local Lean module {path}")
+    src = open(path, encoding="utf-8").read()
+    local_deps = set()
+    for m in imports_re.finditer(src):
+        d = m.group(1)
+        if os.path.isfile(os.path.join(proofs_dir, f"{d}.lean")):
+            local_deps.add(d)
+    deps_map[mod] = local_deps
+    for d in sorted(local_deps):
+        visit(d)
+
+visit(root_mod)
+
+# Compute reverse deps and critical-path height (for scheduling longest chains first).
+rdeps: dict[str, list[str]] = {m: [] for m in deps_map}
+for m, ds in deps_map.items():
+    for d in ds:
+        rdeps[d].append(m)
+
+height: dict[str, int] = {}
+def calc_height(m: str, stack: set[str]) -> int:
+    if m in height:
+        return height[m]
+    if m in stack:
+        raise SystemExit(f"ERROR: cyclic Lean import involving {m}")
+    stack.add(m)
+    h = 1 + max((calc_height(p, stack) for p in rdeps[m]), default=0)
+    stack.remove(m)
+    height[m] = h
+    return h
+
+for m in deps_map:
+    calc_height(m, set())
+
+remaining_deps = {m: set(ds) for m, ds in deps_map.items()}
+ready = sorted([m for m, ds in remaining_deps.items() if not ds], key=lambda x: (-height[x], x))
+
+env_cores = int(os.environ.get("NIX_BUILD_CORES", "0") or "0")
+cpu_cores = os.cpu_count() or 4
+max_workers = max(1, min(env_cores if env_cores > 0 else cpu_cores, 12))
+print(f"Building {len(deps_map)} Lean modules cold with max_workers={max_workers}...", flush=True)
+
+t0 = time.monotonic()
+completed = 0
+total = len(deps_map)
+
+def build_mod(mod: str) -> tuple[str, float]:
+    mt0 = time.monotonic()
+    out_olean = os.path.join(oleans_dir, f"{mod}.olean")
+    src_lean = os.path.join(proofs_dir, f"{mod}.lean")
+    env = os.environ.copy()
+    env["LEAN_PATH"] = oleans_dir
+    proc = subprocess.run(
+        [lean_bin, "-R", proofs_dir, "-o", out_olean, src_lean],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        sys.stderr.write(f"ERROR compiling {mod}.lean (rc={proc.returncode}):\n{proc.stdout}\n{proc.stderr}\n")
+        raise RuntimeError(f"Lean compile failed for {mod}")
+    return mod, time.monotonic() - mt0
+
+with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+    in_flight: dict[concurrent.futures.Future, str] = {}
+    while ready or in_flight:
+        while ready and len(in_flight) < max_workers:
+            m = ready.pop(0)
+            in_flight[pool.submit(build_mod, m)] = m
+        done, _ = concurrent.futures.wait(in_flight, return_when=concurrent.futures.FIRST_COMPLETED)
+        for fut in done:
+            in_flight.pop(fut)
+            mod, dt = fut.result()
+            completed += 1
+            print(f"  [{completed:2d}/{total}] {mod}.olean ({dt:.1f}s)", flush=True)
+            newly_ready = []
+            for parent in rdeps[mod]:
+                remaining_deps[parent].remove(mod)
+                if not remaining_deps[parent]:
+                    newly_ready.append(parent)
+            if newly_ready:
+                ready.extend(newly_ready)
+                ready.sort(key=lambda x: (-height[x], x))
+
+if completed != total:
+    raise SystemExit(f"ERROR: built {completed}/{total} modules (dependency graph incomplete)")
+print(f"Cold-built all {total} modules cleanly in {time.monotonic() - t0:.1f}s", flush=True)
+PY
+
+          MASTER_THEOREMS=(
+            "NobleSystemMasterE2E.proof_chain_vertical_4stage_sound_and_bound"
+            "NobleSystemMasterE2E.layer1_spec_to_admitted_bytes_sound"
+            "NobleSystemMasterE2E.layer2_linked_inclusive_ct_sound"
+            "NobleSystemMasterE2E.layer3_proof_chain_algebra_sound"
+            "NobleSystemMasterE2E.layer4_zero_trust_auto_opt_sound"
+            "NobleSystemMasterE2E.layer5_hw_isolation_dma_hardening_sound"
+            "NobleSystemMasterE2E.noble_system_master_e2e_sound"
+            "NobleSystemMasterE2E.noble_system_master_e2e_nonvacuous"
+          )
+
+          echo "=== [2/5] Exhaustive #print axioms + Lean.collectAxioms audit ==="
+          AX_LEAN="$WORK_DIR/AuditMasterAxioms.lean"
+          {
+            echo "import Lean"
+            echo "import NobleSystemMasterE2E"
+            for thm in "''${MASTER_THEOREMS[@]}"; do
+              echo "#print axioms $thm"
+            done
+            cat <<'LEAN'
+open Lean in
+#eval show MetaM Unit from do
+  let env ← getEnv
+  let some idx := env.getModuleIdx? `NobleSystemMasterE2E
+    | throwError "ERROR: NobleSystemMasterE2E module missing from environment"
+  let allowed : List Name := [`propext, `Classical.choice, `Quot.sound]
+  let names := env.header.moduleData[idx.toNat]!.constNames
+  let mut checked : Nat := 0
+  for n in names do
+    if let some info := env.find? n then
+      match info with
+      | .thmInfo _ | .defnInfo _ =>
+        let axioms ← collectAxioms n
+        for ax in axioms do
+          if !allowed.contains ax then
+            throwError "FORBIDDEN AXIOM {ax} in declaration {n}"
+        checked := checked + 1
+      | _ => pure ()
+  if checked < 8 then
+    throwError "ERROR: unexpectedly low checked declaration count: {checked}"
+  IO.println s!"COLLECT_AXIOMS_EXHAUSTIVE_OK declarations={checked}"
+LEAN
+          } > "$AX_LEAN"
+
+          AX_OUT="$WORK_DIR/axioms.out"
+          LEAN_PATH="$OLEANS_DIR" "${lean}/bin/lean" -R "$WORK_DIR" "$AX_LEAN" > "$AX_OUT" 2>&1 || {
+            cat "$AX_OUT" >&2
+            exit 1
+          }
+          cat "$AX_OUT"
+
+          python3 - "$AX_OUT" "''${MASTER_THEOREMS[@]}" <<'PY'
+import re, sys
+
+out_path = sys.argv[1]
+expected = set(sys.argv[2:])
+allowed = {"propext", "Classical.choice", "Quot.sound"}
+
+text = open(out_path, encoding="utf-8").read()
+exhaustive_match = re.search(r'^COLLECT_AXIOMS_EXHAUSTIVE_OK declarations=([1-9][0-9]*)$', text, re.MULTILINE)
+if not exhaustive_match:
+    raise SystemExit(f"ERROR: missing COLLECT_AXIOMS_EXHAUSTIVE_OK sentinel:\n{text}")
+
+cleaned = re.sub(r'^COLLECT_AXIOMS_EXHAUSTIVE_OK declarations=[0-9]+\n?', "", text, flags=re.MULTILINE)
+record = re.compile(r"'([^\n]+)' (?:does not depend on any axioms|depends on axioms:\s*\[([^\]]+)\])")
+seen = set()
+pos = 0
+for match in record.finditer(cleaned):
+    thm, names = match.groups()
+    if cleaned[pos:match.start()].strip() or thm in seen or thm not in expected:
+        raise SystemExit(f"ERROR: unexpected or duplicate axiom record: {cleaned[pos:match.end()]}")
+    pos = match.end()
+    seen.add(thm)
+    if names is not None:
+        bad = set(a.strip() for a in names.split(",")) - allowed
+        if bad:
+            raise SystemExit(f"ERROR: theorem `{thm}` uses forbidden axiom(s): {sorted(bad)}")
+if cleaned[pos:].strip():
+    raise SystemExit(f"ERROR: unexpected trailing axiom output: {cleaned[pos:]}")
+missing = sorted(expected - seen)
+if missing:
+    raise SystemExit(f"ERROR: missing #print axioms output for: {missing}")
+print(f"[AXIOMS PASS] {len(expected)} master theorems + {exhaustive_match.group(1)} exhaustive declarations strictly ⊆ {sorted(allowed)}")
+PY
+
+          echo "=== [3/5] Exporting NobleSystemMasterE2E via leanexport ==="
+          EXPORT_FILE="$WORK_DIR/NobleSystemMasterE2E.export.ndjson"
+          LEAN_PATH="$OLEANS_DIR" "${lean}/bin/leanexport" NobleSystemMasterE2E -- "''${MASTER_THEOREMS[@]}" > "$EXPORT_FILE"
+          if [ ! -s "$EXPORT_FILE" ]; then
+            echo "ERROR: leanexport produced empty output for NobleSystemMasterE2E" >&2
+            exit 1
+          fi
+          EXPORT_BYTES="$(wc -c < "$EXPORT_FILE" | tr -d '[:space:]')"
+          echo "Exported NobleSystemMasterE2E.export.ndjson ($EXPORT_BYTES bytes)"
+
+          echo "=== [4/5] Running all 3 independent kernels in parallel ==="
+          NANODA_CFG="$WORK_DIR/nanoda.json"
+          NANODA_OUT="$WORK_DIR/nanoda.out"
+          CONRON_OUT="$WORK_DIR/con_ron.out"
+          CONRON_ERR="$WORK_DIR/con_ron.err"
+          PARANOID_OUT="$WORK_DIR/paranoid.out"
+
+          cat > "$NANODA_CFG" <<EOF
+{
+  "export_file_path": "$EXPORT_FILE",
+  "use_stdin": false,
+  "num_threads": 1,
+  "stack_size_bytes": 8388608,
+  "permitted_axioms": ["propext", "Classical.choice", "Quot.sound"],
+  "unpermitted_axiom_hard_error": true,
+  "unsafe_permit_all_axioms": false,
+  "nat_extension": true,
+  "string_extension": true,
+  "print_success_message": true,
+  "pp_to_stdout": true
+}
+EOF
+
+          (
+            ulimit -s 8192
+            "${lean}/bin/nanoda_bin" "$NANODA_CFG"
+          ) > "$NANODA_OUT" 2>&1 &
+          PID_NANODA=$!
+
+          "${lean}/bin/con-ron" --verified --jobs=1 "$EXPORT_FILE" > "$CONRON_OUT" 2> "$CONRON_ERR" &
+          PID_CONRON=$!
+
+          LEAN_PATH="$OLEANS_DIR" "${lean}/bin/leanchecker-paranoid" --fresh --verbose NobleSystemMasterE2E > "$PARANOID_OUT" 2>&1 &
+          PID_PARANOID=$!
+
+          FAIL_K=0
+          if ! wait "$PID_NANODA"; then
+            echo "ERROR: nanoda_bin failed:" >&2
+            cat "$NANODA_OUT" >&2
+            FAIL_K=1
+          fi
+          if ! wait "$PID_CONRON"; then
+            echo "ERROR: con-ron --verified failed:" >&2
+            cat "$CONRON_ERR" >&2
+            cat "$CONRON_OUT" >&2
+            FAIL_K=1
+          fi
+          if ! wait "$PID_PARANOID"; then
+            echo "ERROR: leanchecker-paranoid --fresh failed:" >&2
+            cat "$PARANOID_OUT" >&2
+            FAIL_K=1
+          fi
+          if [ "$FAIL_K" -ne 0 ]; then
+            exit 1
+          fi
+
+          echo "=== [5/5] Validating triple-kernel verdicts fail-closed ==="
+          if ! grep -qE 'Checked [1-9][0-9]* declarations with no errors' "$NANODA_OUT"; then
+            echo "ERROR: nanoda_bin (8 MiB stack) missing success sentinel:" >&2
+            cat "$NANODA_OUT" >&2
+            exit 1
+          fi
+          NANODA_LINE="$(grep -E 'Checked [1-9][0-9]* declarations with no errors' "$NANODA_OUT" | tail -n 1)"
+          echo "[nanoda_bin 8 MiB PASS] $NANODA_LINE"
+
+          if [ -s "$CONRON_ERR" ]; then
+            BAD_ERR="$(grep -vE '^con-ron: [1-9][0-9]* declarations? hoisted ahead of the pinned Nat operations they ground: ' "$CONRON_ERR" || true)"
+            if [ -n "$BAD_ERR" ]; then
+              echo "ERROR: con-ron --verified emitted unexpected stderr:" >&2
+              cat "$CONRON_ERR" >&2
+              exit 1
+            fi
+          fi
+          CONRON_LINES="$(wc -l < "$CONRON_OUT" | tr -d '[:space:]')"
+          CONRON_LINE="$(cat "$CONRON_OUT")"
+          if [ "$CONRON_LINES" -ne 1 ] || ! printf '%s\n' "$CONRON_LINE" | grep -qE '^con-ron: accepted [1-9][0-9]* declarations \(--verified\)$'; then
+            echo "ERROR: unexpected con-ron --verified verdict: $CONRON_LINE" >&2
+            exit 1
+          fi
+          echo "[con-ron --verified PASS] $CONRON_LINE"
+
+          if ! grep -qF "replaying NobleSystemMasterE2E with --fresh" "$PARANOID_OUT"; then
+            echo "ERROR: leanchecker-paranoid missing expected replay sentinel:" >&2
+            cat "$PARANOID_OUT" >&2
+            exit 1
+          fi
+          echo "[leanchecker-paranoid --fresh PASS] NobleSystemMasterE2E verified"
+
+          {
+            echo "TRIPLE_KERNEL_MASTER_PASS"
+            echo "module=NobleSystemMasterE2E"
+            echo "export_bytes=$EXPORT_BYTES"
+            echo "nanoda_8mib=$NANODA_LINE"
+            echo "con_ron=$CONRON_LINE"
+            echo "leanchecker_paranoid=replaying NobleSystemMasterE2E with --fresh"
+            cat "$AX_OUT"
+          } > "$WORK_DIR/receipt.log"
+
+          runHook postBuild
+        '';
+        installPhase = ''
+          runHook preInstall
+          mkdir -p "$out"
+          cp "$TMPDIR/work/receipt.log" "$out/lean-triple-kernel-master.log"
+          runHook postInstall
+        '';
+        meta = {
+          description = "Cold Lean 4.35 build of NobleSystemMasterE2E closure + exhaustive axiom audit + triple independent kernel verification (nanoda_bin 8 MiB, con-ron --verified, leanchecker-paranoid --fresh)";
+        };
+      };
     in
     {
       inherit verifierProvenance;
@@ -273,6 +769,12 @@ EOF
 
       checks.${system} = {
         verifier-provenance = verifierProvenanceCheck;
+        noble-base-oleans = nobleBaseOleans;
+        inherit
+          rust-tcb-lap-and-gates
+          tcb-hygiene-and-zero-posix
+          lean-triple-kernel-master
+          ;
       };
 
       devShells.${system}.default = pkgs.mkShell {
