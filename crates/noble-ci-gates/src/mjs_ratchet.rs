@@ -9,8 +9,8 @@ use std::process::Command;
 
 use crate::cli_arg_val;
 
-/// Default downward `.mjs` file ceiling frozen at Step 1 baseline (`dce2838`).
-pub const DEFAULT_MJS_CEILING: usize = 662;
+/// Default downward `.mjs` file ceiling (ratcheted down after JS Phase 1 deletion).
+pub const DEFAULT_MJS_CEILING: usize = 122;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MjsRatchetReport {
