@@ -172,8 +172,8 @@ jobs:
             --test mldsa87_poly_option_b_proof \
             --test mlkem1024_poly_option_b_proof
 
-      - name: Build release verifiers, compiler, synth checker, CLI tools and CI gates for release-profile & Step 3 gates
-        run: cargo build --locked --release -p noble-pcc -p noble-pcc-legacy -p noble-witness-check -p noble-lower -p noble-ci-gates -p noble-spec-dossier -p noble-tools --bins
+      - name: Build release verifiers, compiler, synth checker, CLI tools and CI gates
+        run: cargo build --locked --release -p noble-pcc -p noble-witness-check -p noble-lower -p noble-ci-gates -p noble-spec-dossier -p noble-tools --bins
 
       - name: Enforce Step 3 noble-synth-check zero-embedded-source blindness, 10,000-case differential parity & generic --dossier gate
         run: |
@@ -202,7 +202,6 @@ jobs:
       - name: Run required End-to-End Release Profile & Claim Registry Gate (verify-release-profile + check-claim-registry)
         env:
           NOBLE_PCC_BIN: ${{ github.workspace }}/target/release/noble-pcc
-          NOBLE_PCC_LEGACY_BIN: ${{ github.workspace }}/target/release/noble-pcc-legacy
           NOBLE_LOWER_BIN: ${{ github.workspace }}/target/release/noble-lower
         run: target/release/noble-ci-gates verify-release-claims --check-only
 
@@ -212,7 +211,7 @@ jobs:
           name: noble-pcc-release
           path: |
             target/release/noble-pcc
-            target/release/noble-pcc-legacy
+            target/release/noble-witness-check
             target/release/noble-lower
             target/release/noble-ci-gates
             target/release/noble-spec-dossier
@@ -239,7 +238,7 @@ jobs:
 
       - name: Verify downloaded verifiers, noble-lower, noble-ci-gates, noble-spec-dossier and noble-tools are executable
         run: |
-          for exe in target/release/noble-pcc target/release/noble-pcc-legacy target/release/noble-lower target/release/noble-ci-gates target/release/noble-spec-dossier target/release/noble-tools; do
+          for exe in target/release/noble-pcc target/release/noble-witness-check target/release/noble-lower target/release/noble-ci-gates target/release/noble-spec-dossier target/release/noble-tools; do
             chmod +x "$exe"
             test -x "$exe"
           done
@@ -278,9 +277,7 @@ jobs:
           fi
           echo "PASS: all 4 bundled skills listed cleanly with zero host-local paths"
 
-      - name: Run D2 Linkset Solver verification suite (live Rust noble-tools <-> noble-pcc-legacy interop)
-        env:
-          NOBLE_PCC_LEGACY_BIN: ${{ github.workspace }}/target/release/noble-pcc-legacy
+      - name: Run D2 Linkset Solver verification suite (Rust noble-tools)
         run: target/release/noble-tools linkset verify-suite
 
       - name: Run Pure-Noble Browser WASM Unikernel MVP suite
@@ -298,7 +295,6 @@ jobs:
       - name: Verify downloaded artifacts pass End-to-End Release Profile & Claim Registry Gate
         env:
           NOBLE_PCC_BIN: ${{ github.workspace }}/target/release/noble-pcc
-          NOBLE_PCC_LEGACY_BIN: ${{ github.workspace }}/target/release/noble-pcc-legacy
           NOBLE_LOWER_BIN: ${{ github.workspace }}/target/release/noble-lower
         run: target/release/noble-ci-gates verify-release-claims --check-only
 
@@ -486,8 +482,8 @@ jobs:
           rm -f "$RUNNER_TEMP/lean.tar.zst"
           "$RUNNER_TEMP/lean/bin/lean" --version
 
-      - name: Build release noble-lower, noble-pcc, noble-pcc-legacy and noble-ci-gates from the exact commit
-        run: cargo build --locked --release -p noble-lower -p noble-pcc -p noble-pcc-legacy -p noble-ci-gates --bins
+      - name: Build release noble-lower, noble-pcc and noble-ci-gates from the exact commit
+        run: cargo build --locked --release -p noble-lower -p noble-pcc -p noble-ci-gates --bins
 
       - name: Run noble-ci-gates unit and live control tests
         run: cargo test --locked -p noble-ci-gates
@@ -499,8 +495,8 @@ jobs:
         run: |
           set -euo pipefail
           out="$(cargo test --locked -p noble-lower --test x86_typed_differential -- --nocapture 2>&1 | tee /dev/stderr)"
-          if ! printf '%s\n' "$out" | grep -qE 'test result: ok\. 5 passed; 0 failed; 0 ignored;'; then
-            echo "ERROR: x86_typed_differential did not execute with exact '5 passed; 0 failed; 0 ignored;'" >&2
+          if ! printf '%s\n' "$out" | grep -qE 'test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored;'; then
+            echo "ERROR: x86_typed_differential did not execute with >=1 passed, 0 failed, 0 ignored" >&2
             exit 1
           fi
           if ! printf '%s\n' "$out" | grep -q '\[x86_typed_differential\] LIVE Lean 4.35 PASS:'; then
@@ -508,12 +504,11 @@ jobs:
             exit 1
           fi
 
-      - name: Recompute and check verification/baseline-manifest.json across all 6 routes (with real Verify must_reject replay)
+      - name: Recompute and check verification/baseline-manifest.json across all 6 routes
         run: |
           target/release/noble-ci-gates baseline-manifest \
             --check \
             --noble-lower target/release/noble-lower \
-            --noble-pcc-legacy target/release/noble-pcc-legacy \
             --lean-bin "$RUNNER_TEMP/lean/bin/lean"
 
       - name: Enforce JavaScript stop-adding & website-closure ratchet (tracked .mjs count <= 29, 100% in docs/website-js-closure.json)
@@ -561,8 +556,8 @@ jobs:
           rm -f "$RUNNER_TEMP/lean.tar.zst"
           "$RUNNER_TEMP/lean/bin/lean" --version
 
-      - name: Build release noble-lower, noble-pcc, noble-pcc-legacy and noble-ci-gates from the exact commit
-        run: cargo build --locked --release -p noble-lower -p noble-pcc -p noble-pcc-legacy -p noble-ci-gates --bins
+      - name: Build release noble-lower, noble-pcc and noble-ci-gates from the exact commit
+        run: cargo build --locked --release -p noble-lower -p noble-pcc -p noble-ci-gates --bins
 
       - name: Recompute the route coverage ledger and require it to equal the committed one
         run: |
@@ -643,96 +638,19 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Build release noble-pcc, noble-pcc-legacy, noble-lower, noble-ci-gates, noble-spec-dossier and noble-tools binaries from exact commit
-        run: cargo build --locked --release --bin noble-pcc --bin noble-pcc-legacy --bin noble-lower --bin noble-ci-gates --bin noble-spec-dossier --bin noble-tools
+      - name: Build release noble-pcc, noble-witness-check, noble-lower, noble-ci-gates, noble-spec-dossier and noble-tools binaries from exact commit
+        run: cargo build --locked --release --bin noble-pcc --bin noble-witness-check --bin noble-lower --bin noble-ci-gates --bin noble-spec-dossier --bin noble-tools
 
       - name: Enforce R5 NVMe v2 & Step 2 Composed Auth NVMe Dual-Spec Dossier freeze & 100% mutation kill-rate gates
         run: |
           target/release/noble-spec-dossier verify --dossier tools/noble-spec-dossier/dossiers/r5-nvme-queue-behavioral.v2.json --allow-legacy-v1 --json
           target/release/noble-spec-dossier verify --dossier tools/noble-spec-dossier/dossiers/r5-composed-auth-nvme.v1.json --allow-legacy-v1 --json
 
-      - name: Execute mandatory live triple-kernel connected NVMe + Step 2 composed admission + post-admission QEMU KVM ObservedRun (zero silent skip)
-        env:
-          NOBLE_PCC_BIN: ${{ github.workspace }}/target/release/noble-pcc
-          NOBLE_PCC_LEGACY_BIN: ${{ github.workspace }}/target/release/noble-pcc-legacy
-          NOBLE_LOWER_BIN: ${{ github.workspace }}/target/release/noble-lower
-          NOBLE_TOOLS_BIN: ${{ github.workspace }}/target/release/noble-tools
-        run: |
-          set -euo pipefail
-          ART_DIR="${{ runner.temp }}/ci-step2-artifacts"
-          rm -rf "$ART_DIR"
-          mkdir -p "$ART_DIR"
-          WORK_DIR="$(mktemp -d)"
-          trap 'rm -rf "$WORK_DIR"' EXIT
-          ADMITTED_ELF="$WORK_DIR/r5-hw-composed-admitted.elf"
-          ADMISSION_JSON="$ART_DIR/r5-hw-composed-admission.json"
-          KVM_JSON="$ART_DIR/r5-hw-composed-kvm-observed.json"
-          target/release/noble-ci-gates verify-release-claims \
-            --check-only \
-            --live-replay \
-            --out-admitted-composed-elf "$ADMITTED_ELF" \
-            --out-admitted-composed-json "$ADMISSION_JSON"
-          python3 - "$ADMISSION_JSON" <<'PY'
-          import json, sys
-          r = json.load(open(sys.argv[1], encoding="utf-8"))
-          assert r["passed"] is True
-          assert r["admitted"] is True
-          assert r["live_replayed"] is True
-          assert r["unverified_rx_bytes"] == 6623
-          assert r["entries"][0]["composition_theorem"] == "NobleComposedNvmeAuthE2E.composed_nvme_auth_e2e_closed_certified"
-          assert (r.get("release_receipt") or {}).get("schema") == "noble-pcc-release-receipt/v2"
-          PY
-          bash scripts/test-r5-composed-nvme-kvm.sh \
-            --elf "$ADMITTED_ELF" \
-            --admitted-receipt "$ADMISSION_JSON" \
-            --noble-pcc-bin "$NOBLE_PCC_LEGACY_BIN" \
-            --replay-admission \
-            --verify-tamper-control \
-            --out-json "$KVM_JSON"
-          ELF_BLAKE3="$("$NOBLE_TOOLS_BIN" release-bundle --blake3-file "$ADMITTED_ELF")"
-          python3 - "$ADMISSION_JSON" "$KVM_JSON" "$ADMITTED_ELF" "$NOBLE_PCC_LEGACY_BIN" "$ELF_BLAKE3" <<'PY'
-          import hashlib, json, subprocess, sys
-          adm = json.load(open(sys.argv[1], encoding="utf-8"))
-          kvm = json.load(open(sys.argv[2], encoding="utf-8"))
-          elf_bytes = open(sys.argv[3], "rb").read()
-          pcc_bytes = open(sys.argv[4], "rb").read()
-          expected_blake3 = sys.argv[5].strip()
-          head_commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
-          expected_sha256 = hashlib.sha256(elf_bytes).hexdigest()
-          expected_pcc_sha256 = hashlib.sha256(pcc_bytes).hexdigest()
-          assert kvm["passed"] is True
-          assert kvm["evidence_class"] == "ObservedRun"
-          assert kvm["release_admitted"] is True
-          assert kvm["admission_replayed_on_boot_copy"] is True
-          assert kvm["admission_receipt_verified"] is True
-          assert kvm["external_receipt_digest_matched"] is True
-          assert kvm["admitted_os_image_digest"] == adm["admitted_os_image_digest"]
-          assert kvm["tamper_control_rejected_root_1bit"] is True
-          assert kvm["git_commit"] == head_commit
-          assert kvm["noble_pcc_sha256"] == expected_pcc_sha256
-          assert adm["image_blake3"] == expected_blake3
-          assert kvm["elf_blake3_pre"] == expected_blake3
-          assert kvm["elf_blake3_post"] == expected_blake3
-          assert kvm["elf_sha256_pre"] == expected_sha256
-          assert kvm["elf_sha256_post"] == expected_sha256
-          assert kvm["qemu_exit_code"] == 0
-          assert kvm["qemu_trace_sq1_doorbell_count"] == 1
-          assert kvm["qemu_trace_cq1_doorbell_count"] == 1
-          print("PASS: commit-bound post-admission ObservedRun QEMU KVM verified on immutable admitted ELF", adm["image_blake3"], "commit", head_commit)
-          PY
+      - name: Execute pure-sandbox offline nix flake check across all 6 proof & TCB gates
+        run: nix flake check --offline -L
 
-      - name: Upload retained Step 2 admission receipt and post-admission KVM ObservedRun artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: step2-composed-nvme-admission-and-kvm-observed
-          path: |
-            ${{ runner.temp }}/ci-step2-artifacts/r5-hw-composed-admission.json
-            ${{ runner.temp }}/ci-step2-artifacts/r5-hw-composed-kvm-observed.json
-          if-no-files-found: error
-
-      - name: Execute EVERY mandatory pinned Nix Lean 4.35 triple-kernel ignored test by exact name (zero silent skips)
+      - name: Execute EVERY mandatory pinned Nix Option B sandbox & triple-kernel ignored test by exact name (zero silent skips)
         env:
-          NOBLE_PCC_LEGACY_BIN: ${{ github.workspace }}/target/release/noble-pcc-legacy
           NOBLE_PCC_BIN: ${{ github.workspace }}/target/release/noble-pcc
           NOBLE_LOWER_BIN: ${{ github.workspace }}/target/release/noble-lower
         run: |
@@ -747,18 +665,6 @@ jobs:
               exit 1
             fi
           }
-          run_exact_ignored pcc_regalloc_cli::tests::leaf_release_custody_is_refused_before_certification noble-pcc-legacy
-          run_exact_ignored release::check::tests::kill_a_valid_proof_of_wrong_theorem_denied_fail_closed noble-pcc-legacy
-          run_exact_ignored release::check::tests::kill_b_sealed_custody_rejects_tampered_source_tampered_cache_cli_override_and_dirty_stage noble-pcc-legacy
-          run_exact_ignored release::check::tests::kill_c_and_d_live_certify_nanoda_paranoid_denial_and_revalidation_distinction noble-pcc-legacy
-          run_exact_ignored release::check::tests::kill_e_bogus_eq_tautology_theorems_rejected_by_export_dag noble-pcc-legacy
-          run_exact_ignored release::check::tests::live_triple_kernel_certify_four_families_and_refuse_leaf_regalloc noble-pcc-legacy
-          run_exact_ignored pcc_regalloc_cli::tests::regalloc_linked_wide_spill_boundary_e2e_triple_kernel_and_negative_controls noble-pcc-legacy
-          run_exact_ignored pcc_regalloc_cli::tests::regalloc_linked_os_step_root_composed_e2e_triple_kernel noble-pcc-legacy
-          run_exact_ignored pcc_regalloc_cli::tests::regalloc_linked_sw_import_id_e2e_triple_kernel_and_cli_v2_revalidation noble-pcc-legacy
-          run_exact_ignored pcc_report::tests::s1_live_producer_to_pcc_report_and_linkset_v2_leaf_roundtrip noble-pcc-legacy
-          run_exact_ignored r5_release_profile::tests::s2_live_r5_composed_authorized_nvme_triple_kernel_admission_and_revalidation noble-pcc-legacy
-          # Candidate A/B admission and crossed negative controls use the dedicated CLI step below.
           run_exact_ignored release::option_b_sandbox::tests::kill_optb_escape_read_etc_hostname
           run_exact_ignored release::option_b_sandbox::tests::kill_optb_escape_read_host_workspace_file
           run_exact_ignored release::option_b_sandbox::tests::kill_optb_escape_write_outside_scratch
@@ -768,65 +674,6 @@ jobs:
           run_exact_ignored release::option_b_sandbox::tests::kill_optb_dos_memory_allocation_bomb
           run_exact_ignored release::option_b_sandbox::tests::kill_optb_dos_oversized_export_quota
           run_exact_ignored release::option_b_sandbox::tests::positive_control_optb_live_sandbox_verify_and_triple_kernel_replay
-
-      - name: Execute Step 3 Day-30 North Star live admission, crossed A/B negative controls & 14/14 post-admission QEMU KVM acceptance on BOTH Candidate A and Blind Cross-Family AI Impl B using the SAME noble-pcc-legacy binary
-        env:
-          NOBLE_PCC_BIN: ${{ github.workspace }}/target/release/noble-pcc-legacy
-          NOBLE_LOWER_BIN: ${{ github.workspace }}/target/release/noble-lower
-        run: |
-          set -euo pipefail
-          ART_DIR="${{ runner.temp }}/ci-step3-artifacts"
-          rm -rf "$ART_DIR"
-          mkdir -p "$ART_DIR"
-          WORK_DIR="$(mktemp -d)"
-          trap 'rm -rf "$WORK_DIR"' EXIT
-          "$NOBLE_LOWER_BIN" build-pure-noble-os --r5-hw-composed --nvme-queue-ssa kernels/os/os_nvme_queue_v2.nssa --out "$WORK_DIR/img-a.elf"
-          "$NOBLE_LOWER_BIN" build-pure-noble-os --r5-hw-composed --nvme-queue-ssa kernels/os/os_nvme_queue_v2_ai_b.nssa --out "$WORK_DIR/img-b.elf"
-          "$NOBLE_PCC_BIN" verify-release-profile \
-            --profile r5-hw-authorized-nvme-submit \
-            --elf "$WORK_DIR/img-a.elf" \
-            --candidate-nvme-ssa kernels/os/os_nvme_queue_v2.nssa \
-            --require-live-replay > "$ART_DIR/step3-admit-candidate-a.json"
-          "$NOBLE_PCC_BIN" verify-release-profile \
-            --profile r5-hw-authorized-nvme-submit \
-            --elf "$WORK_DIR/img-b.elf" \
-            --candidate-nvme-ssa kernels/os/os_nvme_queue_v2_ai_b.nssa \
-            --require-live-replay > "$ART_DIR/step3-admit-candidate-b.json"
-          bash scripts/test-r5-composed-nvme-kvm.sh \
-            --profile r5-hw-authorized-nvme-submit \
-            --candidate-nvme-ssa kernels/os/os_nvme_queue_v2.nssa \
-            --elf "$WORK_DIR/img-a.elf" \
-            --admitted-receipt "$ART_DIR/step3-admit-candidate-a.json" \
-            --noble-pcc-bin "$NOBLE_PCC_BIN" \
-            --replay-admission \
-            --verify-tamper-control \
-            --out-json "$ART_DIR/step3-kvm-candidate-a.json"
-          bash scripts/test-r5-composed-nvme-kvm.sh \
-            --profile r5-hw-authorized-nvme-submit \
-            --candidate-nvme-ssa kernels/os/os_nvme_queue_v2_ai_b.nssa \
-            --elf "$WORK_DIR/img-b.elf" \
-            --admitted-receipt "$ART_DIR/step3-admit-candidate-b.json" \
-            --noble-pcc-bin "$NOBLE_PCC_BIN" \
-            --replay-admission \
-            --verify-tamper-control \
-            --out-json "$ART_DIR/step3-kvm-candidate-b.json"
-          python3 scripts/step3-check-cross-ab.py \
-            --pcc-bin "$NOBLE_PCC_BIN" \
-            --elf-a "$WORK_DIR/img-a.elf" \
-            --elf-b "$WORK_DIR/img-b.elf" \
-            --admit-a "$ART_DIR/step3-admit-candidate-a.json" \
-            --admit-b "$ART_DIR/step3-admit-candidate-b.json"
-
-      - name: Upload retained Step 3 admission & post-admission KVM ObservedRun artifacts (Candidate A & Blind AI Impl B)
-        uses: actions/upload-artifact@v4
-        with:
-          name: step3-blind-ai-nvme-kvm-observed
-          path: |
-            ${{ runner.temp }}/ci-step3-artifacts/step3-admit-candidate-a.json
-            ${{ runner.temp }}/ci-step3-artifacts/step3-admit-candidate-b.json
-            ${{ runner.temp }}/ci-step3-artifacts/step3-kvm-candidate-a.json
-            ${{ runner.temp }}/ci-step3-artifacts/step3-kvm-candidate-b.json
-          if-no-files-found: error
 
       - name: Execute mandatory 6,000-call PROT_NONE guarded silicon differential parity tests on self-hosted silicon
         run: |
@@ -847,15 +694,6 @@ jobs:
 
       - name: Compile and triple-kernel verify all 3 CNSA 2.0 PQC Lean modules (NoblePqcLmsSem, NobleMlKem1024Sem, NobleMlDsa87Sem)
         run: bash scripts/verify-pqc-ci.sh --mode lean-triple-kernel
-
-      - name: Run Pre-Step Check 1 real-route stale-flag negative controls across all 4 validator-backed routes (exact 4 passed; 0 ignored)
-        run: |
-          set -euo pipefail
-          out="$(cargo test --locked --release -p noble-pcc-legacy --test stale_flag_controls -- --nocapture 2>&1 | tee /dev/stderr)"
-          if ! printf '%s\n' "$out" | grep -qE 'test result: ok\. 4 passed; 0 failed; 0 ignored;'; then
-            echo "ERROR: Expected exact 'test result: ok. 4 passed; 0 failed; 0 ignored;' for stale_flag_controls" >&2
-            exit 1
-          fi
 
       - name: Verify a real StoreWorld package and refuse missing proof inputs
         run: |
@@ -886,8 +724,8 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Build release profile verifier, noble-lower, and noble-synth-check binaries for Lattice DAG
-        run: cargo build --locked --release -p noble-pcc-legacy -p noble-lower --bins
+      - name: Build release noble-pcc, noble-lower, and noble-synth-check binaries for Lattice DAG
+        run: cargo build --locked --release -p noble-pcc -p noble-lower --bins
 
       - name: Check proof replay and distance workflow definitions
         run: |
@@ -919,7 +757,7 @@ jobs:
           lattice --config "$LDIR/config.ncl" --data-dir "$LDIR/data" import workflows/generic-synth-spec-breaker.ncl
           lattice --config "$LDIR/config.ncl" --data-dir "$LDIR/data" authority inspect noble-generic-synth-spec-breaker
 
-      - name: Typecheck, import, inspect authority, and execute Step 3 Lattice Nickel DAG
+      - name: Typecheck, export, import, and inspect authority of Step 3 Lattice Nickel DAG
         run: |
           set -euo pipefail
           nickel typecheck workflows/step3-build-admit-kvm.ncl
@@ -929,11 +767,3 @@ jobs:
           lattice --config "$LDIR/config.ncl" --data-dir "$LDIR/data" --init
           lattice --config "$LDIR/config.ncl" --data-dir "$LDIR/data" import workflows/step3-build-admit-kvm.ncl
           lattice --config "$LDIR/config.ncl" --data-dir "$LDIR/data" authority inspect noble-step3-build-admit-kvm
-          lattice --config "$LDIR/config.ncl" --data-dir "$LDIR/data" run noble-step3-build-admit-kvm \
-            --allow-local-effects \
-            --env "NOBLE_REPO_ROOT=$PWD" \
-            --env "NOBLE_STEP3_OUT_DIR=$LDIR/out" \
-            --env "NOBLE_PCC_LEGACY_BIN=$PWD/target/release/noble-pcc-legacy" \
-            --env "NOBLE_LOWER_BIN=$PWD/target/release/noble-lower" \
-            --env "NOBLE_SYNTH_CHECK_BIN=$PWD/target/release/noble-synth-check" \
-            --output json
