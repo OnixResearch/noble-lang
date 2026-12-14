@@ -409,370 +409,49 @@ EOF
         };
       };
 
-      lean-triple-kernel-master = pkgs.stdenvNoCC.mkDerivation {
-        pname = "noble-lean-triple-kernel-master";
-        version = selectionPolicy.lean.version;
-        src = ./verification/gpu-lower/proofs;
-        nativeBuildInputs = [
-          lean
-          pkgs.python3
-          pkgs.coreutils
-          pkgs.gnugrep
-        ];
-        dontConfigure = true;
-        dontFixup = true;
-        buildPhase = ''
-          runHook preBuild
+      mkLeanTripleKernelCheck =
+        {
+          pname,
+          description,
+          receiptName,
+          passBanner,
+          modules,
+        }:
+        let
+          lib = pkgs.lib;
+          rootMods = map (m: m.name) modules;
+          rootModsShell = lib.concatMapStringsSep " " lib.escapeShellArg rootMods;
+          verifyModuleCalls = lib.concatMapStringsSep "\n" (
+            m:
+            "          verify_module ${lib.escapeShellArg m.name} ${toString m.minDecls} "
+            + lib.concatMapStringsSep " " lib.escapeShellArg m.theorems
+          ) modules;
+        in
+        pkgs.stdenvNoCC.mkDerivation {
+          inherit pname;
+          version = selectionPolicy.lean.version;
+          src = ./verification/gpu-lower/proofs;
+          nativeBuildInputs = [
+            lean
+            pkgs.python3
+            pkgs.coreutils
+            pkgs.gnugrep
+          ];
+          dontConfigure = true;
+          dontFixup = true;
+          buildPhase = ''
+            runHook preBuild
 
-          export PATH="${lean}/bin:$PATH"
-          PROOFS_DIR="$TMPDIR/proofs"
-          OLEANS_DIR="$TMPDIR/oleans"
-          WORK_DIR="$TMPDIR/work"
-          mkdir -p "$PROOFS_DIR" "$OLEANS_DIR" "$WORK_DIR"
-          cp "$src"/*.lean "$PROOFS_DIR/"
-          chmod 0644 "$PROOFS_DIR"/*.lean
+            export PATH="${lean}/bin:$PATH"
+            PROOFS_DIR="$TMPDIR/proofs"
+            OLEANS_DIR="$TMPDIR/oleans"
+            WORK_DIR="$TMPDIR/work"
+            mkdir -p "$PROOFS_DIR" "$OLEANS_DIR" "$WORK_DIR"
+            cp "$src"/*.lean "$PROOFS_DIR/"
+            chmod 0644 "$PROOFS_DIR"/*.lean
 
-          echo "=== [1/5] Cold-building NobleSystemMasterE2E full transitive closure in parallel ==="
-          python3 - "$PROOFS_DIR" "$OLEANS_DIR" "${lean}/bin/lean" <<'PY'
-import concurrent.futures
-import os
-import re
-import subprocess
-import sys
-import time
-
-proofs_dir, oleans_dir, lean_bin = sys.argv[1:4]
-root_mod = "NobleSystemMasterE2E"
-imports_re = re.compile(r'^\s*import\s+([A-Za-z0-9_.\']+)', re.MULTILINE)
-
-deps_map: dict[str, set[str]] = {}
-
-def visit(mod: str) -> None:
-    if mod in deps_map:
-        return
-    path = os.path.join(proofs_dir, f"{mod}.lean")
-    if not os.path.isfile(path):
-        raise SystemExit(f"ERROR: missing local Lean module {path}")
-    src = open(path, encoding="utf-8").read()
-    local_deps = set()
-    for m in imports_re.finditer(src):
-        d = m.group(1)
-        if os.path.isfile(os.path.join(proofs_dir, f"{d}.lean")):
-            local_deps.add(d)
-    deps_map[mod] = local_deps
-    for d in sorted(local_deps):
-        visit(d)
-
-visit(root_mod)
-
-# Compute reverse deps and critical-path height (for scheduling longest chains first).
-rdeps: dict[str, list[str]] = {m: [] for m in deps_map}
-for m, ds in deps_map.items():
-    for d in ds:
-        rdeps[d].append(m)
-
-height: dict[str, int] = {}
-def calc_height(m: str, stack: set[str]) -> int:
-    if m in height:
-        return height[m]
-    if m in stack:
-        raise SystemExit(f"ERROR: cyclic Lean import involving {m}")
-    stack.add(m)
-    h = 1 + max((calc_height(p, stack) for p in rdeps[m]), default=0)
-    stack.remove(m)
-    height[m] = h
-    return h
-
-for m in deps_map:
-    calc_height(m, set())
-
-remaining_deps = {m: set(ds) for m, ds in deps_map.items()}
-ready = sorted([m for m, ds in remaining_deps.items() if not ds], key=lambda x: (-height[x], x))
-
-env_cores = int(os.environ.get("NIX_BUILD_CORES", "0") or "0")
-cpu_cores = os.cpu_count() or 4
-max_workers = max(1, min(env_cores if env_cores > 0 else cpu_cores, 12))
-print(f"Building {len(deps_map)} Lean modules cold with max_workers={max_workers}...", flush=True)
-
-t0 = time.monotonic()
-completed = 0
-total = len(deps_map)
-
-def build_mod(mod: str) -> tuple[str, float]:
-    mt0 = time.monotonic()
-    out_olean = os.path.join(oleans_dir, f"{mod}.olean")
-    src_lean = os.path.join(proofs_dir, f"{mod}.lean")
-    env = os.environ.copy()
-    env["LEAN_PATH"] = oleans_dir
-    proc = subprocess.run(
-        [lean_bin, "-R", proofs_dir, "-o", out_olean, src_lean],
-        env=env,
-        capture_output=True,
-        text=True,
-    )
-    if proc.returncode != 0:
-        sys.stderr.write(f"ERROR compiling {mod}.lean (rc={proc.returncode}):\n{proc.stdout}\n{proc.stderr}\n")
-        raise RuntimeError(f"Lean compile failed for {mod}")
-    return mod, time.monotonic() - mt0
-
-with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
-    in_flight: dict[concurrent.futures.Future, str] = {}
-    while ready or in_flight:
-        while ready and len(in_flight) < max_workers:
-            m = ready.pop(0)
-            in_flight[pool.submit(build_mod, m)] = m
-        done, _ = concurrent.futures.wait(in_flight, return_when=concurrent.futures.FIRST_COMPLETED)
-        for fut in done:
-            in_flight.pop(fut)
-            mod, dt = fut.result()
-            completed += 1
-            print(f"  [{completed:2d}/{total}] {mod}.olean ({dt:.1f}s)", flush=True)
-            newly_ready = []
-            for parent in rdeps[mod]:
-                remaining_deps[parent].remove(mod)
-                if not remaining_deps[parent]:
-                    newly_ready.append(parent)
-            if newly_ready:
-                ready.extend(newly_ready)
-                ready.sort(key=lambda x: (-height[x], x))
-
-if completed != total:
-    raise SystemExit(f"ERROR: built {completed}/{total} modules (dependency graph incomplete)")
-print(f"Cold-built all {total} modules cleanly in {time.monotonic() - t0:.1f}s", flush=True)
-PY
-
-          MASTER_THEOREMS=(
-            "NobleSystemMasterE2E.proof_chain_vertical_4stage_sound_and_bound"
-            "NobleSystemMasterE2E.layer1_spec_to_admitted_bytes_sound"
-            "NobleSystemMasterE2E.layer2_linked_inclusive_ct_sound"
-            "NobleSystemMasterE2E.layer3_proof_chain_algebra_sound"
-            "NobleSystemMasterE2E.layer4_zero_trust_auto_opt_sound"
-            "NobleSystemMasterE2E.layer5_hw_isolation_dma_hardening_sound"
-            "NobleSystemMasterE2E.noble_system_master_e2e_sound"
-            "NobleSystemMasterE2E.noble_system_master_e2e_nonvacuous"
-          )
-
-          echo "=== [2/5] Exhaustive #print axioms + Lean.collectAxioms audit ==="
-          AX_LEAN="$WORK_DIR/AuditMasterAxioms.lean"
-          {
-            echo "import Lean"
-            echo "import NobleSystemMasterE2E"
-            for thm in "''${MASTER_THEOREMS[@]}"; do
-              echo "#print axioms $thm"
-            done
-            cat <<'LEAN'
-open Lean in
-#eval show MetaM Unit from do
-  let env ← getEnv
-  let some idx := env.getModuleIdx? `NobleSystemMasterE2E
-    | throwError "ERROR: NobleSystemMasterE2E module missing from environment"
-  let allowed : List Name := [`propext, `Classical.choice, `Quot.sound]
-  let names := env.header.moduleData[idx.toNat]!.constNames
-  let mut checked : Nat := 0
-  for n in names do
-    if let some info := env.find? n then
-      match info with
-      | .thmInfo _ | .defnInfo _ =>
-        let axioms ← collectAxioms n
-        for ax in axioms do
-          if !allowed.contains ax then
-            throwError "FORBIDDEN AXIOM {ax} in declaration {n}"
-        checked := checked + 1
-      | _ => pure ()
-  if checked < 8 then
-    throwError "ERROR: unexpectedly low checked declaration count: {checked}"
-  IO.println s!"COLLECT_AXIOMS_EXHAUSTIVE_OK declarations={checked}"
-LEAN
-          } > "$AX_LEAN"
-
-          AX_OUT="$WORK_DIR/axioms.out"
-          LEAN_PATH="$OLEANS_DIR" "${lean}/bin/lean" -R "$WORK_DIR" "$AX_LEAN" > "$AX_OUT" 2>&1 || {
-            cat "$AX_OUT" >&2
-            exit 1
-          }
-          cat "$AX_OUT"
-
-          python3 - "$AX_OUT" "''${MASTER_THEOREMS[@]}" <<'PY'
-import re, sys
-
-out_path = sys.argv[1]
-expected = set(sys.argv[2:])
-allowed = {"propext", "Classical.choice", "Quot.sound"}
-
-text = open(out_path, encoding="utf-8").read()
-exhaustive_match = re.search(r'^COLLECT_AXIOMS_EXHAUSTIVE_OK declarations=([1-9][0-9]*)$', text, re.MULTILINE)
-if not exhaustive_match:
-    raise SystemExit(f"ERROR: missing COLLECT_AXIOMS_EXHAUSTIVE_OK sentinel:\n{text}")
-
-cleaned = re.sub(r'^COLLECT_AXIOMS_EXHAUSTIVE_OK declarations=[0-9]+\n?', "", text, flags=re.MULTILINE)
-record = re.compile(r"'([^\n]+)' (?:does not depend on any axioms|depends on axioms:\s*\[([^\]]+)\])")
-seen = set()
-pos = 0
-for match in record.finditer(cleaned):
-    thm, names = match.groups()
-    if cleaned[pos:match.start()].strip() or thm in seen or thm not in expected:
-        raise SystemExit(f"ERROR: unexpected or duplicate axiom record: {cleaned[pos:match.end()]}")
-    pos = match.end()
-    seen.add(thm)
-    if names is not None:
-        bad = set(a.strip() for a in names.split(",")) - allowed
-        if bad:
-            raise SystemExit(f"ERROR: theorem `{thm}` uses forbidden axiom(s): {sorted(bad)}")
-if cleaned[pos:].strip():
-    raise SystemExit(f"ERROR: unexpected trailing axiom output: {cleaned[pos:]}")
-missing = sorted(expected - seen)
-if missing:
-    raise SystemExit(f"ERROR: missing #print axioms output for: {missing}")
-print(f"[AXIOMS PASS] {len(expected)} master theorems + {exhaustive_match.group(1)} exhaustive declarations strictly ⊆ {sorted(allowed)}")
-PY
-
-          echo "=== [3/5] Exporting NobleSystemMasterE2E via leanexport ==="
-          EXPORT_FILE="$WORK_DIR/NobleSystemMasterE2E.export.ndjson"
-          LEAN_PATH="$OLEANS_DIR" "${lean}/bin/leanexport" NobleSystemMasterE2E -- "''${MASTER_THEOREMS[@]}" > "$EXPORT_FILE"
-          if [ ! -s "$EXPORT_FILE" ]; then
-            echo "ERROR: leanexport produced empty output for NobleSystemMasterE2E" >&2
-            exit 1
-          fi
-          EXPORT_BYTES="$(wc -c < "$EXPORT_FILE" | tr -d '[:space:]')"
-          echo "Exported NobleSystemMasterE2E.export.ndjson ($EXPORT_BYTES bytes)"
-
-          echo "=== [4/5] Running all 3 independent kernels in parallel ==="
-          NANODA_CFG="$WORK_DIR/nanoda.json"
-          NANODA_OUT="$WORK_DIR/nanoda.out"
-          CONRON_OUT="$WORK_DIR/con_ron.out"
-          CONRON_ERR="$WORK_DIR/con_ron.err"
-          PARANOID_OUT="$WORK_DIR/paranoid.out"
-
-          cat > "$NANODA_CFG" <<EOF
-{
-  "export_file_path": "$EXPORT_FILE",
-  "use_stdin": false,
-  "num_threads": 1,
-  "stack_size_bytes": 8388608,
-  "permitted_axioms": ["propext", "Classical.choice", "Quot.sound"],
-  "unpermitted_axiom_hard_error": true,
-  "unsafe_permit_all_axioms": false,
-  "nat_extension": true,
-  "string_extension": true,
-  "print_success_message": true,
-  "pp_to_stdout": true
-}
-EOF
-
-          (
-            ulimit -s 8192
-            "${lean}/bin/nanoda_bin" "$NANODA_CFG"
-          ) > "$NANODA_OUT" 2>&1 &
-          PID_NANODA=$!
-
-          "${lean}/bin/con-ron" --verified --jobs=1 "$EXPORT_FILE" > "$CONRON_OUT" 2> "$CONRON_ERR" &
-          PID_CONRON=$!
-
-          LEAN_PATH="$OLEANS_DIR" "${lean}/bin/leanchecker-paranoid" --fresh --verbose NobleSystemMasterE2E > "$PARANOID_OUT" 2>&1 &
-          PID_PARANOID=$!
-
-          FAIL_K=0
-          if ! wait "$PID_NANODA"; then
-            echo "ERROR: nanoda_bin failed:" >&2
-            cat "$NANODA_OUT" >&2
-            FAIL_K=1
-          fi
-          if ! wait "$PID_CONRON"; then
-            echo "ERROR: con-ron --verified failed:" >&2
-            cat "$CONRON_ERR" >&2
-            cat "$CONRON_OUT" >&2
-            FAIL_K=1
-          fi
-          if ! wait "$PID_PARANOID"; then
-            echo "ERROR: leanchecker-paranoid --fresh failed:" >&2
-            cat "$PARANOID_OUT" >&2
-            FAIL_K=1
-          fi
-          if [ "$FAIL_K" -ne 0 ]; then
-            exit 1
-          fi
-
-          echo "=== [5/5] Validating triple-kernel verdicts fail-closed ==="
-          if ! grep -qE 'Checked [1-9][0-9]* declarations with no errors' "$NANODA_OUT"; then
-            echo "ERROR: nanoda_bin (8 MiB stack) missing success sentinel:" >&2
-            cat "$NANODA_OUT" >&2
-            exit 1
-          fi
-          NANODA_LINE="$(grep -E 'Checked [1-9][0-9]* declarations with no errors' "$NANODA_OUT" | tail -n 1)"
-          echo "[nanoda_bin 8 MiB PASS] $NANODA_LINE"
-
-          if [ -s "$CONRON_ERR" ]; then
-            BAD_ERR="$(grep -vE '^con-ron: [1-9][0-9]* declarations? hoisted ahead of the pinned Nat operations they ground: ' "$CONRON_ERR" || true)"
-            if [ -n "$BAD_ERR" ]; then
-              echo "ERROR: con-ron --verified emitted unexpected stderr:" >&2
-              cat "$CONRON_ERR" >&2
-              exit 1
-            fi
-          fi
-          CONRON_LINES="$(wc -l < "$CONRON_OUT" | tr -d '[:space:]')"
-          CONRON_LINE="$(cat "$CONRON_OUT")"
-          if [ "$CONRON_LINES" -ne 1 ] || ! printf '%s\n' "$CONRON_LINE" | grep -qE '^con-ron: accepted [1-9][0-9]* declarations \(--verified\)$'; then
-            echo "ERROR: unexpected con-ron --verified verdict: $CONRON_LINE" >&2
-            exit 1
-          fi
-          echo "[con-ron --verified PASS] $CONRON_LINE"
-
-          if ! grep -qF "replaying NobleSystemMasterE2E with --fresh" "$PARANOID_OUT"; then
-            echo "ERROR: leanchecker-paranoid missing expected replay sentinel:" >&2
-            cat "$PARANOID_OUT" >&2
-            exit 1
-          fi
-          echo "[leanchecker-paranoid --fresh PASS] NobleSystemMasterE2E verified"
-
-          {
-            echo "TRIPLE_KERNEL_MASTER_PASS"
-            echo "module=NobleSystemMasterE2E"
-            echo "export_bytes=$EXPORT_BYTES"
-            echo "nanoda_8mib=$NANODA_LINE"
-            echo "con_ron=$CONRON_LINE"
-            echo "leanchecker_paranoid=replaying NobleSystemMasterE2E with --fresh"
-            cat "$AX_OUT"
-          } > "$WORK_DIR/receipt.log"
-
-          runHook postBuild
-        '';
-        installPhase = ''
-          runHook preInstall
-          mkdir -p "$out"
-          cp "$TMPDIR/work/receipt.log" "$out/lean-triple-kernel-master.log"
-          runHook postInstall
-        '';
-        meta = {
-          description = "Cold Lean 4.35 build of NobleSystemMasterE2E closure + exhaustive axiom audit + triple independent kernel verification (nanoda_bin 8 MiB, con-ron --verified, leanchecker-paranoid --fresh)";
-        };
-      };
-
-      lean-triple-kernel-universal = pkgs.stdenvNoCC.mkDerivation {
-        pname = "noble-lean-triple-kernel-universal";
-        version = selectionPolicy.lean.version;
-        src = ./verification/gpu-lower/proofs;
-        nativeBuildInputs = [
-          lean
-          pkgs.python3
-          pkgs.coreutils
-          pkgs.gnugrep
-        ];
-        dontConfigure = true;
-        dontFixup = true;
-        buildPhase = ''
-          runHook preBuild
-
-          export PATH="${lean}/bin:$PATH"
-          PROOFS_DIR="$TMPDIR/proofs"
-          OLEANS_DIR="$TMPDIR/oleans"
-          WORK_DIR="$TMPDIR/work"
-          mkdir -p "$PROOFS_DIR" "$OLEANS_DIR" "$WORK_DIR"
-          cp "$src"/*.lean "$PROOFS_DIR/"
-          chmod 0644 "$PROOFS_DIR"/*.lean
-
-          echo "=== [1/4] Cold-building Universal Parsers + LitFind + AEAD transitive closures in parallel ==="
-          python3 - "$PROOFS_DIR" "$OLEANS_DIR" "${lean}/bin/lean" \
-            NobleFullParserUniversal NobleLitFindFirstMatch NobleAeadUniversalE2E <<'PY'
+            echo "=== [1/4] Cold-building Lean transitive closure(s) in parallel: ${lib.concatStringsSep ", " rootMods} ==="
+            python3 - "$PROOFS_DIR" "$OLEANS_DIR" "${lean}/bin/lean" ${rootModsShell} <<'PY'
 import concurrent.futures
 import os
 import re
@@ -805,6 +484,7 @@ def visit(mod: str) -> None:
 for root_mod in root_mods:
     visit(root_mod)
 
+# Compute reverse deps and critical-path height (for scheduling longest chains first).
 rdeps: dict[str, list[str]] = {m: [] for m in deps_map}
 for m, ds in deps_map.items():
     for d in ds:
@@ -880,22 +560,23 @@ if completed != total:
 print(f"Cold-built all {total} modules cleanly in {time.monotonic() - t0:.1f}s", flush=True)
 PY
 
-          verify_universal_module() {
-            local mod="$1"
-            shift
-            local thms=("$@")
-            local mdir="$WORK_DIR/$mod"
-            mkdir -p "$mdir"
+            verify_module() {
+              local mod="$1"
+              local min_decls="$2"
+              shift 2
+              local thms=("$@")
+              local mdir="$WORK_DIR/$mod"
+              mkdir -p "$mdir"
 
-            echo "=== [2/4] Exhaustive Lean.collectAxioms + #print axioms audit: $mod ==="
-            local ax_lean="$mdir/AuditAxioms.lean"
-            {
-              echo "import Lean"
-              echo "import $mod"
-              for thm in "''${thms[@]}"; do
-                echo "#print axioms $thm"
-              done
-              cat <<LEAN
+              echo "=== [2/4] Exhaustive Lean.collectAxioms + #print axioms audit: $mod ==="
+              local ax_lean="$mdir/AuditAxioms.lean"
+              {
+                echo "import Lean"
+                echo "import $mod"
+                for thm in "''${thms[@]}"; do
+                  echo "#print axioms $thm"
+                done
+                cat <<LEAN
 open Lean in
 #eval show MetaM Unit from do
   let env ← getEnv
@@ -914,20 +595,20 @@ open Lean in
             throwError "FORBIDDEN AXIOM {ax} in declaration {n}"
         checked := checked + 1
       | _ => pure ()
-  if checked < 10 then
+  if checked < $min_decls then
     throwError "ERROR: unexpectedly low checked declaration count for $mod: {checked}"
   IO.println s!"COLLECT_AXIOMS_EXHAUSTIVE_OK module=$mod declarations={checked}"
 LEAN
-            } > "$ax_lean"
+              } > "$ax_lean"
 
-            local ax_out="$mdir/axioms.out"
-            LEAN_PATH="$OLEANS_DIR" "${lean}/bin/lean" -R "$mdir" "$ax_lean" > "$ax_out" 2>&1 || {
-              cat "$ax_out" >&2
-              exit 1
-            }
-            cat "$ax_out"
+              local ax_out="$mdir/axioms.out"
+              LEAN_PATH="$OLEANS_DIR" "${lean}/bin/lean" -R "$mdir" "$ax_lean" > "$ax_out" 2>&1 || {
+                cat "$ax_out" >&2
+                exit 1
+              }
+              cat "$ax_out"
 
-            python3 - "$ax_out" "$mod" "''${thms[@]}" <<'PY'
+              python3 - "$ax_out" "$mod" "''${thms[@]}" <<'PY'
 import re, sys
 
 out_path = sys.argv[1]
@@ -963,25 +644,25 @@ if missing:
 print(f"[AXIOMS PASS] {mod_name}: {len(expected)} flagship theorems + {exhaustive_match.group(1)} exhaustive declarations strictly ⊆ {sorted(allowed)}")
 PY
 
-            echo "=== [3/4] Exporting $mod via leanexport ==="
-            local export_file="$mdir/$mod.export.ndjson"
-            LEAN_PATH="$OLEANS_DIR" "${lean}/bin/leanexport" "$mod" -- "''${thms[@]}" > "$export_file"
-            if [ ! -s "$export_file" ]; then
-              echo "ERROR: leanexport produced empty output for $mod" >&2
-              exit 1
-            fi
-            local export_bytes
-            export_bytes="$(wc -c < "$export_file" | tr -d '[:space:]')"
-            echo "Exported $mod.export.ndjson ($export_bytes bytes)"
+              echo "=== [3/4] Exporting $mod via leanexport ==="
+              local export_file="$mdir/$mod.export.ndjson"
+              LEAN_PATH="$OLEANS_DIR" "${lean}/bin/leanexport" "$mod" -- "''${thms[@]}" > "$export_file"
+              if [ ! -s "$export_file" ]; then
+                echo "ERROR: leanexport produced empty output for $mod" >&2
+                exit 1
+              fi
+              local export_bytes
+              export_bytes="$(wc -c < "$export_file" | tr -d '[:space:]')"
+              echo "Exported $mod.export.ndjson ($export_bytes bytes)"
 
-            echo "=== [4/4] Triple independent kernels (nanoda 8 MiB + con-ron + leanchecker-paranoid): $mod ==="
-            local nanoda_cfg="$mdir/nanoda.json"
-            local nanoda_out="$mdir/nanoda.out"
-            local conron_out="$mdir/con_ron.out"
-            local conron_err="$mdir/con_ron.err"
-            local paranoid_out="$mdir/paranoid.out"
+              echo "=== [4/4] Triple independent kernels (nanoda 8 MiB + con-ron + leanchecker-paranoid): $mod ==="
+              local nanoda_cfg="$mdir/nanoda.json"
+              local nanoda_out="$mdir/nanoda.out"
+              local conron_out="$mdir/con_ron.out"
+              local conron_err="$mdir/con_ron.err"
+              local paranoid_out="$mdir/paranoid.out"
 
-            cat > "$nanoda_cfg" <<EOF
+              cat > "$nanoda_cfg" <<EOF
 {
   "export_file_path": "$export_file",
   "use_stdin": false,
@@ -997,125 +678,172 @@ PY
 }
 EOF
 
-            (
-              ulimit -s 8192
-              "${lean}/bin/nanoda_bin" "$nanoda_cfg"
-            ) > "$nanoda_out" 2>&1 &
-            local pid_nanoda=$!
+              (
+                ulimit -s 8192
+                "${lean}/bin/nanoda_bin" "$nanoda_cfg"
+              ) > "$nanoda_out" 2>&1 &
+              local pid_nanoda=$!
 
-            "${lean}/bin/con-ron" --verified --jobs=1 "$export_file" > "$conron_out" 2> "$conron_err" &
-            local pid_conron=$!
+              "${lean}/bin/con-ron" --verified --jobs=1 "$export_file" > "$conron_out" 2> "$conron_err" &
+              local pid_conron=$!
 
-            LEAN_PATH="$OLEANS_DIR" "${lean}/bin/leanchecker-paranoid" --fresh --verbose "$mod" > "$paranoid_out" 2>&1 &
-            local pid_paranoid=$!
+              LEAN_PATH="$OLEANS_DIR" "${lean}/bin/leanchecker-paranoid" --fresh --verbose "$mod" > "$paranoid_out" 2>&1 &
+              local pid_paranoid=$!
 
-            local fail_k=0
-            if ! wait "$pid_nanoda"; then
-              echo "ERROR: nanoda_bin failed for $mod:" >&2
-              cat "$nanoda_out" >&2
-              fail_k=1
-            fi
-            if ! wait "$pid_conron"; then
-              echo "ERROR: con-ron --verified failed for $mod:" >&2
-              cat "$conron_err" >&2
-              cat "$conron_out" >&2
-              fail_k=1
-            fi
-            if ! wait "$pid_paranoid"; then
-              echo "ERROR: leanchecker-paranoid --fresh failed for $mod:" >&2
-              cat "$paranoid_out" >&2
-              fail_k=1
-            fi
-            if [ "$fail_k" -ne 0 ]; then
-              exit 1
-            fi
-
-            if ! grep -qE 'Checked [1-9][0-9]* declarations with no errors' "$nanoda_out"; then
-              echo "ERROR: nanoda_bin (8 MiB stack) missing success sentinel for $mod:" >&2
-              cat "$nanoda_out" >&2
-              exit 1
-            fi
-            local nanoda_line
-            nanoda_line="$(grep -E 'Checked [1-9][0-9]* declarations with no errors' "$nanoda_out" | tail -n 1)"
-            echo "[$mod nanoda_bin 8 MiB PASS] $nanoda_line"
-
-            if [ -s "$conron_err" ]; then
-              local bad_err
-              bad_err="$(grep -vE '^con-ron: [1-9][0-9]* declarations? hoisted ahead of the pinned Nat operations they ground: ' "$conron_err" || true)"
-              if [ -n "$bad_err" ]; then
-                echo "ERROR: con-ron --verified emitted unexpected stderr for $mod:" >&2
+              local fail_k=0
+              if ! wait "$pid_nanoda"; then
+                echo "ERROR: nanoda_bin failed for $mod:" >&2
+                cat "$nanoda_out" >&2
+                fail_k=1
+              fi
+              if ! wait "$pid_conron"; then
+                echo "ERROR: con-ron --verified failed for $mod:" >&2
                 cat "$conron_err" >&2
+                cat "$conron_out" >&2
+                fail_k=1
+              fi
+              if ! wait "$pid_paranoid"; then
+                echo "ERROR: leanchecker-paranoid --fresh failed for $mod:" >&2
+                cat "$paranoid_out" >&2
+                fail_k=1
+              fi
+              if [ "$fail_k" -ne 0 ]; then
                 exit 1
               fi
-            fi
-            local conron_lines conron_line
-            conron_lines="$(wc -l < "$conron_out" | tr -d '[:space:]')"
-            conron_line="$(cat "$conron_out")"
-            if [ "$conron_lines" -ne 1 ] || ! printf '%s\n' "$conron_line" | grep -qE '^con-ron: accepted [1-9][0-9]* declarations \(--verified\)$'; then
-              echo "ERROR: unexpected con-ron --verified verdict for $mod: $conron_line" >&2
-              exit 1
-            fi
-            echo "[$mod con-ron --verified PASS] $conron_line"
 
-            if ! grep -qF "replaying $mod with --fresh" "$paranoid_out"; then
-              echo "ERROR: leanchecker-paranoid missing expected replay sentinel for $mod:" >&2
-              cat "$paranoid_out" >&2
-              exit 1
-            fi
-            echo "[$mod leanchecker-paranoid --fresh PASS] $mod verified"
+              if ! grep -qE 'Checked [1-9][0-9]* declarations with no errors' "$nanoda_out"; then
+                echo "ERROR: nanoda_bin (8 MiB stack) missing success sentinel for $mod:" >&2
+                cat "$nanoda_out" >&2
+                exit 1
+              fi
+              local nanoda_line
+              nanoda_line="$(grep -E 'Checked [1-9][0-9]* declarations with no errors' "$nanoda_out" | tail -n 1)"
+              echo "[$mod nanoda_bin 8 MiB PASS] $nanoda_line"
 
-            {
-              echo "MODULE_PASS=$mod"
-              echo "  export_bytes=$export_bytes"
-              echo "  nanoda_8mib=$nanoda_line"
-              echo "  con_ron=$conron_line"
-              echo "  leanchecker_paranoid=replaying $mod with --fresh"
-            } >> "$WORK_DIR/universal-receipt.log"
-          }
+              if [ -s "$conron_err" ]; then
+                local bad_err
+                bad_err="$(grep -vE '^con-ron: [1-9][0-9]* declarations? hoisted ahead of the pinned Nat operations they ground: ' "$conron_err" || true)"
+                if [ -n "$bad_err" ]; then
+                  echo "ERROR: con-ron --verified emitted unexpected stderr for $mod:" >&2
+                  cat "$conron_err" >&2
+                  exit 1
+                fi
+              fi
+              local conron_lines conron_line
+              conron_lines="$(wc -l < "$conron_out" | tr -d '[:space:]')"
+              conron_line="$(cat "$conron_out")"
+              if [ "$conron_lines" -ne 1 ] || ! printf '%s\n' "$conron_line" | grep -qE '^con-ron: accepted [1-9][0-9]* declarations \(--verified\)$'; then
+                echo "ERROR: unexpected con-ron --verified verdict for $mod: $conron_line" >&2
+                exit 1
+              fi
+              echo "[$mod con-ron --verified PASS] $conron_line"
 
-          echo "TRIPLE_KERNEL_UNIVERSAL_PASS" > "$WORK_DIR/universal-receipt.log"
+              if ! grep -qF "replaying $mod with --fresh" "$paranoid_out"; then
+                echo "ERROR: leanchecker-paranoid missing expected replay sentinel for $mod:" >&2
+                cat "$paranoid_out" >&2
+                exit 1
+              fi
+              echo "[$mod leanchecker-paranoid --fresh PASS] $mod verified"
 
-          verify_universal_module NobleFullParserUniversal \
-            NobleFullParserUniversal.dns_universal \
-            NobleFullParserUniversal.http_universal \
-            NobleFullParserUniversal.all_parsers_universal \
-            NobleFullParserUniversal.http_native_reject_cl_te_smuggling \
-            NobleFullParserUniversal.dns_native_reject_first_name_self_or_forward_ptr \
-            NobleFullParserUniversal.http_universal_witness_valid_get \
-            NobleFullParserUniversal.dns_universal_witness_valid_query
+              {
+                echo "MODULE_PASS=$mod"
+                echo "  export_bytes=$export_bytes"
+                echo "  nanoda_8mib=$nanoda_line"
+                echo "  con_ron=$conron_line"
+                echo "  leanchecker_paranoid=replaying $mod with --fresh"
+                cat "$ax_out"
+              } >> "$WORK_DIR/receipt.log"
+            }
 
-          verify_universal_module NobleLitFindFirstMatch \
-            NobleSearch.LiteralFind.FirstMatch.lit_find_image_len \
-            NobleSearch.LiteralFind.FirstMatch.lit_find_first_match_native_run \
-            NobleSearch.LiteralFind.FirstMatch.lit_find_first_match_native_search_run \
-            NobleSearch.LiteralFind.FirstMatch.witness_swar_loop_found \
-            NobleSearch.LiteralFind.FirstMatch.witness_scalar_tail_found \
-            NobleSearch.LiteralFind.FirstMatch.witness_not_found \
-            NobleSearch.LiteralFind.FirstMatch.witness_refusal_oversized_needle
+            printf '%s\n' ${lib.escapeShellArg passBanner} > "$WORK_DIR/receipt.log"
 
-          verify_universal_module NobleAeadUniversalE2E \
-            NobleAeadUniversalE2E.aead_seal_open_universal_roundtrip \
-            NobleAeadUniversalE2E.aead_open_tamper_zero_wipe_universal \
-            NobleAeadUniversalE2E.aead_universal_ct_noninterference \
-            NobleAeadUniversalE2E.univAead_seal_driver_ct_noninterference \
-            NobleAeadUniversalE2E.univAead_open_driver_ct_noninterference \
-            NobleAeadUniversalE2E.univAead_driver_ct_nonvacuous \
-            NobleAeadUniversalE2E.aead_universal_linked_execution_sound \
-            NobleAeadUniversalE2E.aead_universal_nonvacuous \
-            NobleAeadUniversalE2E.neg_aead_1bit_ct_tamper_zero_wipe \
-            NobleAeadUniversalE2E.neg_early_exit_tag_cmp_violates_ct
+${verifyModuleCalls}
 
-          runHook postBuild
-        '';
-        installPhase = ''
-          runHook preInstall
-          mkdir -p "$out"
-          cp "$TMPDIR/work/universal-receipt.log" "$out/lean-triple-kernel-universal.log"
-          runHook postInstall
-        '';
-        meta = {
-          description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of NobleFullParserUniversal, NobleLitFindFirstMatch, and NobleAeadUniversalE2E";
+            runHook postBuild
+          '';
+          installPhase = ''
+            runHook preInstall
+            mkdir -p "$out"
+            cp "$TMPDIR/work/receipt.log" "$out/${receiptName}"
+            runHook postInstall
+          '';
+          meta = {
+            inherit description;
+          };
         };
+
+      lean-triple-kernel-master = mkLeanTripleKernelCheck {
+        pname = "noble-lean-triple-kernel-master";
+        description = "Cold Lean 4.35 build of NobleSystemMasterE2E closure + exhaustive axiom audit + triple independent kernel verification (nanoda_bin 8 MiB, con-ron --verified, leanchecker-paranoid --fresh)";
+        receiptName = "lean-triple-kernel-master.log";
+        passBanner = "TRIPLE_KERNEL_MASTER_PASS";
+        modules = [
+          {
+            name = "NobleSystemMasterE2E";
+            minDecls = 8;
+            theorems = [
+              "NobleSystemMasterE2E.proof_chain_vertical_4stage_sound_and_bound"
+              "NobleSystemMasterE2E.layer1_spec_to_admitted_bytes_sound"
+              "NobleSystemMasterE2E.layer2_linked_inclusive_ct_sound"
+              "NobleSystemMasterE2E.layer3_proof_chain_algebra_sound"
+              "NobleSystemMasterE2E.layer4_zero_trust_auto_opt_sound"
+              "NobleSystemMasterE2E.layer5_hw_isolation_dma_hardening_sound"
+              "NobleSystemMasterE2E.noble_system_master_e2e_sound"
+              "NobleSystemMasterE2E.noble_system_master_e2e_nonvacuous"
+            ];
+          }
+        ];
+      };
+
+      lean-triple-kernel-universal = mkLeanTripleKernelCheck {
+        pname = "noble-lean-triple-kernel-universal";
+        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of NobleFullParserUniversal, NobleLitFindFirstMatch, and NobleAeadUniversalE2E";
+        receiptName = "lean-triple-kernel-universal.log";
+        passBanner = "TRIPLE_KERNEL_UNIVERSAL_PASS";
+        modules = [
+          {
+            name = "NobleFullParserUniversal";
+            minDecls = 10;
+            theorems = [
+              "NobleFullParserUniversal.dns_universal"
+              "NobleFullParserUniversal.http_universal"
+              "NobleFullParserUniversal.all_parsers_universal"
+              "NobleFullParserUniversal.http_native_reject_cl_te_smuggling"
+              "NobleFullParserUniversal.dns_native_reject_first_name_self_or_forward_ptr"
+              "NobleFullParserUniversal.http_universal_witness_valid_get"
+              "NobleFullParserUniversal.dns_universal_witness_valid_query"
+            ];
+          }
+          {
+            name = "NobleLitFindFirstMatch";
+            minDecls = 10;
+            theorems = [
+              "NobleSearch.LiteralFind.FirstMatch.lit_find_image_len"
+              "NobleSearch.LiteralFind.FirstMatch.lit_find_first_match_native_run"
+              "NobleSearch.LiteralFind.FirstMatch.lit_find_first_match_native_search_run"
+              "NobleSearch.LiteralFind.FirstMatch.witness_swar_loop_found"
+              "NobleSearch.LiteralFind.FirstMatch.witness_scalar_tail_found"
+              "NobleSearch.LiteralFind.FirstMatch.witness_not_found"
+              "NobleSearch.LiteralFind.FirstMatch.witness_refusal_oversized_needle"
+            ];
+          }
+          {
+            name = "NobleAeadUniversalE2E";
+            minDecls = 10;
+            theorems = [
+              "NobleAeadUniversalE2E.aead_seal_open_universal_roundtrip"
+              "NobleAeadUniversalE2E.aead_open_tamper_zero_wipe_universal"
+              "NobleAeadUniversalE2E.aead_universal_ct_noninterference"
+              "NobleAeadUniversalE2E.univAead_seal_driver_ct_noninterference"
+              "NobleAeadUniversalE2E.univAead_open_driver_ct_noninterference"
+              "NobleAeadUniversalE2E.univAead_driver_ct_nonvacuous"
+              "NobleAeadUniversalE2E.aead_universal_linked_execution_sound"
+              "NobleAeadUniversalE2E.aead_universal_nonvacuous"
+              "NobleAeadUniversalE2E.neg_aead_1bit_ct_tamper_zero_wipe"
+              "NobleAeadUniversalE2E.neg_early_exit_tag_cmp_violates_ct"
+            ];
+          }
+        ];
       };
     in
     {
