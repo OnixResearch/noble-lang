@@ -13,9 +13,63 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+pub mod evidence;
 pub mod npkg_core;
+pub mod pilot_binding;
 pub mod ports;
 pub mod pqc_lms;
+pub mod proof_index;
+pub mod resource_bound;
+pub mod witness_envelope;
+
+pub use evidence::{
+    repackage_evidence, verify_repackage_monotone, AdapterSoundnessMeta, AdmissionCapability,
+    AdmissionPolicyError, AdmissionSlotBinding, AdmittedTargetModel, BridgedSourceModel,
+    CallableCalleeWitness, CallerVisibleMemoryObligations, ConsumerAdmissionPolicy,
+    ConsumerAuthorityToken, EntryPreconditionWitness, EstablishedProperties, EvidenceIdentities,
+    ExecutionModel, LeakagePolicyEvidence, LeakagePolicyKind, ProofScope, ProjectionChoice,
+    PropertyProjection, PropertyStatus, ReleaseProfile, ResearchEvidence, ResourceObserverKind,
+    SpecAgreementEvidence, StackInitialStateAssumption, TheoremRef,
+    ADMISSION_CAPABILITY_DIGEST_DOMAIN, ADMISSION_SLOT_BINDING_DIGEST_DOMAIN,
+    CALLABLE_CALLEE_WITNESS_DIGEST_DOMAIN, EXECUTION_MODEL_DIGEST_DOMAIN,
+    E_ADAPTER_UNCONSTRAINED_RESOURCE_OBSERVER, E_ADAPTER_VACUOUS_ENTRY_PRECONDITION,
+    E_ADAPTER_WIDENED_GUARANTEE, E_ADAPTER_ZEROED_STACK_ASSUMPTION, E_ADMISSION_BOUND_REQUIRED,
+    E_ADMISSION_CHECKER_DIGEST_MISMATCH, E_ADMISSION_INCOMPLETE_FINAL_MEMORY,
+    E_ADMISSION_LEAKAGE_POLICY_MISMATCH, E_ADMISSION_MISSING_ABI_RESTORATION,
+    E_ADMISSION_MISSING_ACCESS_SAFETY, E_ADMISSION_MISSING_LEAKAGE_POLICY,
+    E_ADMISSION_MISSING_RETURN_VALUE, E_ADMISSION_MISSING_SPEC_AGREEMENT,
+    E_ADMISSION_MISSING_TERMINATION, E_ADMISSION_MODEL_ONLY_NOT_ADMITTED,
+    E_ADMISSION_PROFILE_TOO_WEAK_FOR_CALLEE, E_ADMISSION_SPEC_ID_MISMATCH,
+    E_ADMISSION_STATEMENT_NOT_CONSUMER_OWNED, E_EVIDENCE_BOUND_MODEL_MISMATCH,
+    E_EVIDENCE_INVALID_IDENTIFIER, E_EVIDENCE_STACK_BOUND_WRONG_UNIT,
+};
+pub use pilot_binding::{
+    ConsumerParsedNssa, ConsumerPilotStatement, HintFragment, LocationHints, NssaSourceParserPort,
+    PilotBindingError, ValidatedImageBinding, E_IMAGE_EXTRA_EXEC_BYTES,
+    E_IMAGE_FRAGMENT_DISPLACED, E_IMAGE_FRAGMENT_DUPLICATE, E_IMAGE_INVALID_JUMP_TARGET,
+    E_IMAGE_LOADER_BYTES_MISMATCH, E_IMAGE_UNDECODABLE_GAP, E_PILOT_SOURCE_AUTHORITY_MISMATCH,
+    E_PILOT_SOURCE_PARSE_FAILED, PILOT_STATEMENT_DIGEST_DOMAIN,
+    VALIDATED_IMAGE_BINDING_DIGEST_DOMAIN,
+};
+pub use proof_index::{
+    ClaimKind, ProofIndex, ProofIndexEntry, ProofIndexError, ProofIndexKey, ProofIndexSummary,
+    E_PROOF_INDEX_CONFLICTING_ENTRY, E_PROOF_INDEX_INVALID_VARIANT, PROOF_INDEX_DIGEST_DOMAIN,
+    PROOF_INDEX_SCHEMA_V1,
+};
+pub use resource_bound::{
+    compare_bounds, AccountingRule, BoundExpr, BoundOrder, InputDomain, InputParamRange,
+    ProvenBound, ResourceBoundError, ResourceEvidence, ResourceUnit, E_BOUND_ACCOUNTING_UNIT_MISMATCH,
+    E_BOUND_EMPTY_DOMAIN, E_BOUND_JSON_INVALID, E_BOUND_MAX_DEPTH, E_BOUND_MISSING_THEOREM_REF,
+    E_BOUND_OUT_OF_DOMAIN, E_BOUND_OVERFLOW, E_BOUND_PLACEHOLDER_FORBIDDEN, E_BOUND_UNIT_MISMATCH,
+    E_BOUND_UNKNOWN_VAR, MAX_BOUND_EXPR_DEPTH, PROVEN_BOUND_DIGEST_DOMAIN,
+};
+pub use witness_envelope::{
+    AllocationWitness, CalleeDependencyEntry, DependencyWitness, FragmentLayoutEntry,
+    LayoutWitness, RewriteSite, RewriteWitness, SlotLocationKind, SlotWitnessEntry,
+    WitnessEnvelopeError, WitnessEnvelopeV1, E_WITNESS_DUPLICATE_FIELD, E_WITNESS_INVALID_VALUE,
+    E_WITNESS_MISSING_FIELD, E_WITNESS_UNKNOWN_FIELD, E_WITNESS_UNSUPPORTED_VERSION,
+    MAX_STRICT_JSON_DEPTH, WITNESS_ENVELOPE_DIGEST_DOMAIN, WITNESS_ENVELOPE_SCHEMA_V1,
+};
 
 pub use ports::{
     ArtifactByteSourcePort, HashKernelPort, LmsVerifierPort, MonotonicClockPort, NpkgVerifierPort,

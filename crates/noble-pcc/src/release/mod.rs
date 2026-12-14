@@ -83,3 +83,49 @@ pub use receipt::{
     FormatValidatedUnreplayed, ReleasePolicy, ReleaseReceipt, StatementAuthorityPolicy,
     UntrustedReceipt, VerificationDepth, RELEASE_RECEIPT_SCHEMA,
 };
+
+pub use noble_verify_core::{
+    evidence, pilot_binding, proof_index, resource_bound, witness_envelope,
+};
+
+/// Consumer `.nssa` parser adapter backed by minimal trusted `noble-ssa-ast`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NobleSsaAstParser;
+
+impl pilot_binding::NssaSourceParserPort for NobleSsaAstParser {
+    fn parse_and_hash_nssa(
+        &self,
+        source_utf8: &str,
+    ) -> Result<pilot_binding::ConsumerParsedNssa, pilot_binding::PilotBindingError> {
+        let err = |msg: String| {
+            pilot_binding::PilotBindingError::new(pilot_binding::E_PILOT_SOURCE_PARSE_FAILED, msg)
+        };
+        let prog = noble_ssa_ast::parse_store_world_ssa(source_utf8)
+            .map_err(|e| err(format!("noble-ssa-ast parse failed: {e}")))?;
+        let raw = noble_verify_core::decode_hex(prog.ssa_blake3())
+            .map_err(|e| err(format!("invalid ssa_blake3 hex: {e}")))?;
+        let hash: [u8; 32] = raw
+            .try_into()
+            .map_err(|_| err("ssa_blake3 digest must be 32 bytes".to_string()))?;
+        pilot_binding::ConsumerParsedNssa::new(prog.fn_name(), hash, prog.arity(), prog.num_slots())
+    }
+}
+
+/// Builds a consumer-owned `NobleNativeRefine` pilot statement from `.nssa` source,
+/// untrusted compiler [`pilot_binding::LocationHints`], and loader-view executable bytes.
+pub fn build_consumer_pilot_statement(
+    nssa_source: &str,
+    hints: &pilot_binding::LocationHints,
+    loader_rx_bytes: &[u8],
+    claimed_extent_len: u64,
+    spec_id: Option<[u8; 32]>,
+) -> Result<pilot_binding::ConsumerPilotStatement, pilot_binding::PilotBindingError> {
+    pilot_binding::ConsumerPilotStatement::build(
+        &NobleSsaAstParser,
+        nssa_source,
+        hints,
+        loader_rx_bytes,
+        claimed_extent_len,
+        spec_id,
+    )
+}
