@@ -64,6 +64,9 @@ impl BehavioralSpecPin {
 /// `X86_64RegAllocLinkedSem` awaits Step 4/5 strict flag-clearing semantics & pinned base closure.
 pub const E_OPTION_B_REGALLOC_LINKED_STALE_FLAG_QUARANTINED: &str =
     "E_OPTION_B_REGALLOC_LINKED_STALE_FLAG_QUARANTINED";
+pub const E_OPTB_UNSUPPORTED_CALLEE_KIND: &str = "E_OPTB_UNSUPPORTED_CALLEE_KIND";
+pub const E_OPTB_STORE_WORLD_CALLEE_METADATA_REQUIRED: &str =
+    "E_OPTB_STORE_WORLD_CALLEE_METADATA_REQUIRED";
 
 /// Closed enum of supported consumer-owned Option B theorem shapes (`X86_64StoreWorldSem` and
 /// quarantined `X86_64RegAllocLinkedSem`).
@@ -718,19 +721,25 @@ pub fn build_consumer_linked_store_world_obligation(
     build_consumer_store_world_obligation_inner(spec, Some((caller_def_name, linked_graph)))
 }
 
-fn builtin_linked_callee_ast(lc: &ResolvedLinkedCallee, bytes_def: &str) -> Option<OptionBExprAst> {
-    let (contract_fn, exec_fn, peak_fn, sound_thm) = match lc.kind() {
-        BuiltinCalleeKind::Fnv1aHashU8 => ("X86_64CallLinkSem.fnv1aHashU8Contract", "X86_64CallLinkSem.execFnv1aCallee", "X86_64CallLinkSem.execFnv1aPeakStack", "X86_64CallLinkSem.fnv1a_hash_u8_callee_sound"),
-        BuiltinCalleeKind::Rfc1071CksumU8 => ("X86_64CallLinkSem.rfc1071CksumU8Contract", "X86_64CallLinkSem.execCksumCallee", "X86_64CallLinkSem.execCksumPeakStack", "X86_64CallLinkSem.rfc1071_cksum_u8_callee_sound"),
-        BuiltinCalleeKind::BytesEqAvx512 => ("X86_64CallLinkSem.bytesEqAvx512Contract", "X86_64CallLinkSem.execBytesEqCallee", "X86_64CallLinkSem.execBytesEqPeakStack", "X86_64CallLinkSem.bytes_eq_avx512_callee_sound"),
-        BuiltinCalleeKind::RespIndexLfAvx512 => ("X86_64CallLinkSem.respIndexLfAvx512Contract", "X86_64CallLinkSem.execRespIndexCallee", "X86_64CallLinkSem.execRespIndexPeakStack", "X86_64CallLinkSem.resp_index_lf_avx512_callee_sound"),
-        BuiltinCalleeKind::MemEqU8 | BuiltinCalleeKind::RespCtrlScanAvx2 | BuiltinCalleeKind::StoreWorldCallee => return None,
-    };
+fn builtin_linked_callee_ast(
+    lc: &ResolvedLinkedCallee,
+    bytes_def: &str,
+) -> Result<(OptionBExprAst, Option<(String, OptionBExprAst)>), ReleaseDenial> {
     let fn_hash = OptionBExprAst::StrVal(encode_hex32(&lc.placed_bytes_blake3()));
-    Some(app(
-        c("X86_64CallLinkSem.LinkedCallee.mk"),
-        vec![nat_u64(lc.target_offset()), app(c(contract_fn), vec![fn_hash.clone()]), c(bytes_def), c(exec_fn), c(peak_fn), app(c(sound_thm), vec![fn_hash])],
-    ))
+    let (contract_fn, exec_fn, peak_fn, sound_arg, companion) = match lc.kind() {
+        BuiltinCalleeKind::Fnv1aHashU8 => ("X86_64CallLinkSem.fnv1aHashU8Contract", "X86_64CallLinkSem.execFnv1aCallee", "X86_64CallLinkSem.execFnv1aPeakStack", app(c("X86_64CallLinkSem.fnv1a_hash_u8_callee_sound"), vec![fn_hash.clone()]), None),
+        BuiltinCalleeKind::Rfc1071CksumU8 => ("X86_64CallLinkSem.rfc1071CksumU8Contract", "X86_64CallLinkSem.execCksumCallee", "X86_64CallLinkSem.execCksumPeakStack", app(c("X86_64CallLinkSem.rfc1071_cksum_u8_callee_sound"), vec![fn_hash.clone()]), None),
+        BuiltinCalleeKind::BytesEqAvx512 => ("X86_64CallLinkSem.bytesEqAvx512Contract", "X86_64CallLinkSem.execBytesEqCallee", "X86_64CallLinkSem.execBytesEqPeakStack", app(c("X86_64CallLinkSem.bytes_eq_avx512_callee_sound"), vec![fn_hash.clone()]), None),
+        BuiltinCalleeKind::RespIndexLfAvx512 => ("X86_64CallLinkSem.respIndexLfAvx512Contract", "X86_64CallLinkSem.execRespIndexCallee", "X86_64CallLinkSem.execRespIndexPeakStack", app(c("X86_64CallLinkSem.resp_index_lf_avx512_callee_sound"), vec![fn_hash.clone()]), None),
+        BuiltinCalleeKind::RespCtrlScanAvx2 => {
+            let sound_def = format!("{}.sound", lc.lean_linked_callee_ident());
+            let sound_ty = app(c("X86_64CallLinkSem.CalleeSound"), vec![c("X86_64ContractSwapSem.execK1Avx2Callee"), c(bytes_def), app(c("X86_64ContractSwapSem.byteClassScannerContract"), vec![fn_hash.clone()])]);
+            ("X86_64ContractSwapSem.byteClassScannerContract", "X86_64ContractSwapSem.execK1Avx2Callee", "X86_64ContractSwapSem.execK1Avx2PeakStack", c(&sound_def), Some((sound_def, sound_ty)))
+        }
+        BuiltinCalleeKind::MemEqU8 => return Err(ReleaseDenial::new(E_OPTB_UNSUPPORTED_CALLEE_KIND, "scalar MemEqU8 has no pinned Lean CalleeContract in Option B; use BytesEqAvx512")),
+        BuiltinCalleeKind::StoreWorldCallee => return Err(ReleaseDenial::new(E_OPTB_STORE_WORLD_CALLEE_METADATA_REQUIRED, format!("StoreWorldCallee `{}` requires child StoreWorldProg/EntryPre AST metadata for Option B binding", lc.lean_linked_callee_ident()))),
+    };
+    Ok((app(c("X86_64CallLinkSem.LinkedCallee.mk"), vec![nat_u64(lc.target_offset()), app(c(contract_fn), vec![fn_hash]), c(bytes_def), c(exec_fn), c(peak_fn), sound_arg]), companion))
 }
 
 fn build_consumer_store_world_obligation_inner(
@@ -812,12 +821,14 @@ fn build_consumer_store_world_obligation_inner(
                     is_chunked_list: false, expected_blake3: lc.placed_bytes_blake3(), expected_len: lc.placed_bytes().len(),
                 },
             });
-            if let Some(callee_ast) = builtin_linked_callee_ast(lc, &bytes_def) {
-                expected_defs.push(OptionBExpectedDef {
-                    name: lc.lean_linked_callee_ident().to_string(),
-                    expected: OptionBExpectedDefValue::ExactDefValueAst(callee_ast),
-                });
+            let (callee_ast, sound_companion) = builtin_linked_callee_ast(lc, &bytes_def)?;
+            if let Some((sound_name, sound_ty)) = sound_companion {
+                expected_defs.push(OptionBExpectedDef { name: sound_name, expected: OptionBExpectedDefValue::CompanionTheoremAst(sound_ty) });
             }
+            expected_defs.push(OptionBExpectedDef {
+                name: lc.lean_linked_callee_ident().to_string(),
+                expected: OptionBExpectedDefValue::ExactDefValueAst(callee_ast),
+            });
         }
         build_store_world_linked_pcc_sound_stmt_ast(prog_def_name, entry_pre_def_name, caller_def_name, artifact_def_name, artifact_layout, max_stack_bytes, graph)
     } else {

@@ -46,6 +46,10 @@ use noble_pcc::release::spec_manifest::{
     compute_spec_profile_manifest_blake3, HardeningPolicy, SpecProfileIdentityInput,
     UntrustedSpecProfileManifest, SPEC_PROFILE_MANIFEST_SCHEMA,
 };
+use noble_pcc::release::option_b_stmt_builder::{
+    build_store_world_linked_pcc_sound_stmt_ast, E_OPTB_STORE_WORLD_CALLEE_METADATA_REQUIRED,
+    E_OPTB_UNSUPPORTED_CALLEE_KIND,
+};
 use noble_pcc::release::{
     build_consumer_linked_store_world_obligation, build_regalloc_linked_stmt_ast,
     certify_linked_option_b_export_from_ssa, certify_linked_option_b_from_ssa,
@@ -1050,8 +1054,9 @@ fn gate2_nested_two_level_caller_outer_mid_rfc1071_proves_exact_inclusive_accoun
     // Exact transitive stack bound: 72 + (8 + 64) = 144 <= 160
     assert_eq!(outer_graph.composed_stack_bytes(), 144);
 
-    // Consumer-owned linked Option B obligation & AdmissionCapability bundle
-    let outer_ob = build_consumer_linked_store_world_obligation(
+    // Consumer-owned linked Option B obligation must fail closed for StoreWorldCallee
+    // when child StoreWorldProg/EntryPre AST metadata is absent (zero silent `None`!).
+    let outer_err = build_consumer_linked_store_world_obligation(
         &ConsumerStoreWorldSpec {
             parsed_ssa: &parsed_outer,
             spec_id: outer_spec_id,
@@ -1072,20 +1077,22 @@ fn gate2_nested_two_level_caller_outer_mid_rfc1071_proves_exact_inclusive_accoun
         "Nested.outerCallerChunks",
         &outer_graph,
     )
-    .expect("build nested outer linked Option B obligation");
-    assert_eq!(outer_ob.authority(), OptionBStatementAuthority::ConsumerGenerated);
-    assert!(ast_contains_const(
-        outer_ob.expected_theorem_ast(),
-        "Nested.midCksumLinkedCallee"
-    ));
-    assert!(ast_contains_const(
-        outer_ob.expected_theorem_ast(),
-        "X86_64StoreWorldSem.validateStoreWorldLinked"
-    ));
-    assert!(ast_contains_const(
-        outer_ob.expected_theorem_ast(),
-        "X86_64StoreWorldSem.swInclusiveStepBound"
-    ));
+    .expect_err("StoreWorldCallee without child AST metadata must fail closed");
+    assert_eq!(outer_err.code, E_OPTB_STORE_WORLD_CALLEE_METADATA_REQUIRED);
+
+    // Statement AST builder itself still derives exact linked AST for Nested.midCksumLinkedCallee
+    let outer_stmt_ast = build_store_world_linked_pcc_sound_stmt_ast(
+        "Nested.outerProg",
+        "Nested.outerEntryPre",
+        "Nested.outerCallerChunks",
+        "Nested.outerLinkedChunks",
+        ArtifactByteListLayout::ChunkedListOfLists,
+        160,
+        &outer_graph,
+    );
+    assert!(ast_contains_const(&outer_stmt_ast, "Nested.midCksumLinkedCallee"));
+    assert!(ast_contains_const(&outer_stmt_ast, "X86_64StoreWorldSem.validateStoreWorldLinked"));
+    assert!(ast_contains_const(&outer_stmt_ast, "X86_64StoreWorldSem.swInclusiveStepBound"));
 
     let outer_bundle = authorize_linked_caller(
         &policy,
@@ -2624,4 +2631,519 @@ fn gate4_live_sandboxed_certify_linked_option_b_rfc1071_and_tamper_controls() {
     )
     .expect("certify_linked_option_b_export_from_ssa MUST pass on valid linked export");
     assert_eq!(export_receipt.receipt_blake3(), receipt.receipt_blake3());
+}
+
+/// Exact 231-byte canonical PIC `k1_avx2_lut` (`RespCtrlScanAvx2`, `X86_64Avx2Sem.k1Avx2Bytes`).
+const K1_AVX2_TEXT_HEX: &str = "31c04885d20f8ed80000004531c04883fa200f829d000000b90f000000c5f96ec1c4e27d78c048b90000000002000000c4e1f96ec948b90000070200030000c4e1f96ed1c5f16ccac4e37538c901b901000204c5f96ed1c4e36d38d201c5e1efdb4889d14883e1e00f1f840000000000c4a17e6f2407c5d571d404c5dddbe0c4e27500e4c5d5dbe8c4e26d00edc5d5dbe4c5dd74e3c57dd7cc41f7d1f3450fb8c94c01c84983c0204939c872c3c5f8774939d0732e49b900240000102c000490420fb60c074531d280f940410f92c24d89cb49d3eb4521da4c01d049ffc04939d072dd488906c3";
+const K1_AVX2_SSA_HEX: &str = "80616f9b2cd540fd0fddf6177104cc887bad797f0a7a9d3a550f37c47f52ac23";
+
+const RESP_CTRL_SCAN_CALLER_NSSA: &str = "\
+@pre readable_slice 0 2 1024
+@pre writable_const 1 8
+fn resp_ctrl_scan_caller(buf.u8 %in_buf, buf.u8 %out_stats, %n: i64) -> i64 {
+  %cnt = call @k1_avx2_lut#80616f9b2cd540fd0fddf6177104cc887bad797f0a7a9d3a550f37c47f52ac23(%in_buf, %out_stats, %n)
+  ret %cnt
+}
+";
+
+#[test]
+fn gate5_p2_2_resp_ctrl_scan_avx2_live_export_and_mem_eq_u8_fail_closed() {
+    const MAX_STACK: u64 = 64;
+    let checker_digest = [0xA7u8; 32];
+    let adm_policy = ConsumerAdmissionPolicy::strict(checker_digest).expect("strict policy");
+    let model = ExecutionModel::X86_64StoreWorld;
+
+    let parsed = parse_store_world_ssa_with_resolver(
+        RESP_CTRL_SCAN_CALLER_NSSA,
+        &BuiltinCalleeResolver::with_builtin_proved_kernels(),
+    )
+    .expect("parse resp_ctrl_scan_caller .nssa");
+    let caller_ssa = decode_hex_32(parsed.ssa_blake3());
+    let k1_bytes = decode_hex_bytes(K1_AVX2_TEXT_HEX);
+    assert_eq!(k1_bytes.len(), 231);
+    assert_eq!(
+        encode_hex(blake3::hash(&k1_bytes).as_bytes()),
+        "679bf300c16de684fec0af4e39823668b6b264f2422dec880bc37b3552680d50"
+    );
+    let k1_ssa = decode_hex_32(K1_AVX2_SSA_HEX);
+    let k1_spec_id = *blake3::hash(b"noble-spec/v1:k1-avx2").as_bytes();
+    let k1_contract_id = *blake3::hash(b"noble-contract/v1:k1-avx2").as_bytes();
+    let k1_import_id = *blake3::hash(b"noble-sw-import/v1:k1-avx2").as_bytes();
+    let k1_abi_id = *blake3::hash(b"noble-abi/v1:k1-avx2").as_bytes();
+
+    let (probe_caller, _) = emit_real_sw_call_caller_bytes(&parsed, 0);
+    let target_off = (probe_caller.len() + 15) & !15;
+    let (caller_bytes, call_insn_offset) = emit_real_sw_call_caller_bytes(&parsed, target_off);
+    let linked_img = assemble_linked_image(&caller_bytes, target_off, &k1_bytes);
+
+    let k1_bound = ProvenBound::new(
+        ResourceUnit::InclusiveNativeInstructions,
+        len_n_domain(1024),
+        BoundExpr::Linear { coeff: 32, var: "n".to_string(), offset: 64 },
+        model.clone(),
+        AccountingRule::InclusiveNativeInsnCount,
+        "X86_64ContractSwapSem.k1_avx2_resource_sound",
+    )
+    .expect("k1 bound");
+    let k1_witness = mint_callee_witness(
+        &adm_policy,
+        "k1_avx2_lut",
+        model.clone(),
+        &k1_bytes,
+        k1_ssa,
+        k1_spec_id,
+        k1_bound,
+        8,
+        None,
+        ReleaseProfile::CallableCallee,
+    );
+    let k1_resolved = ResolvedLinkedCallee::from_callee_witness(
+        &k1_witness,
+        LinkedCalleeBindingSpec {
+            kind: BuiltinCalleeKind::RespCtrlScanAvx2,
+            arity: 3,
+            lean_contract_ident: BuiltinCalleeKind::RespCtrlScanAvx2
+                .lean_contract_ident()
+                .to_string(),
+            lean_linked_callee_ident: "OptBRespAvx2.k1Avx2Callee".to_string(),
+            entry_precondition: EntryPreconditionBinding {
+                lean_def_name: "OptBRespAvx2.k1EntryPre".to_string(),
+                nonvacuous_theorem: thm("k1_nv", 0xA1),
+                pre_digest_blake3: [0xA1u8; 32],
+            },
+            target_offset: target_off as u64,
+            placed_bytes: k1_bytes.clone(),
+            placed_bytes_blake3: *blake3::hash(&k1_bytes).as_bytes(),
+            contract_id: k1_contract_id,
+            sw_import_id: k1_import_id,
+            ssa_blake3: k1_ssa,
+            memory_effect: LinkedMemoryEffect::WritesOutStatsU64,
+            abi_id: k1_abi_id,
+            exec_fn: ExecFnBinding {
+                fn_name: "X86_64ContractSwapSem.execK1Avx2Callee".to_string(),
+                soundness_theorem: thm("k1_exec", 0xA3),
+            },
+            peak_stack_fn: PeakStackFnBinding::Concrete {
+                fn_name: "X86_64ContractSwapSem.execK1Avx2PeakStack".to_string(),
+                soundness_theorem: thm("k1_peak", 0xA4),
+                static_peak_stack_bytes: 8,
+            },
+            required_isa_mask: ISA_PROFILE_AVX2,
+            leakage_contract: None,
+            nested_layout: None,
+        },
+    )
+    .expect("resolve RespCtrlScanAvx2 callee");
+
+    let mut catalog = BTreeMap::new();
+    catalog.insert(k1_import_id, k1_resolved);
+    let caller_spec_id = *blake3::hash(b"noble-spec/v1:resp-ctrl-caller").as_bytes();
+    let caller_contract_id = *blake3::hash(b"noble-contract/v1:resp-ctrl-caller").as_bytes();
+    let caller_abi_id = *blake3::hash(b"noble-abi/v1:resp-ctrl-caller").as_bytes();
+    let graph = ConsumerLinkedGraph::derive_and_bind(
+        &CallerLinkedSpec {
+            caller_name: "resp_ctrl_scan_caller".to_string(),
+            caller_ssa_blake3: caller_ssa,
+            caller_contract_id,
+            caller_abi_id,
+            caller_spec_id: Some(caller_spec_id),
+            execution_model: model.clone(),
+            checker_digest,
+            caller_frame_bytes: (parsed.frame_bytes() + 8) as u64,
+            max_stack_bytes: MAX_STACK + 8,
+            caller_non_call_insns: BoundExpr::Const(18),
+            input_domain: len_n_domain(1024),
+            bound_theorem_ref: "OptBRespAvx2.resp_ctrl_bound".to_string(),
+            caller_isa_mask: ISA_MASK_BASELINE_X86_64,
+            target_isa_mask: ISA_PROFILE_AVX2,
+            caller_code_len: caller_bytes.len(),
+            linked_image_bytes: linked_img.clone(),
+            call_sites: vec![DeclaredCallSite {
+                call_insn_offset,
+                callee_import_id: k1_import_id,
+                expected_contract_id: k1_contract_id,
+                expected_abi_id: k1_abi_id,
+                expected_target_offset: target_off as u64,
+                caller_arg_labels: None,
+                invocation_count: BoundExpr::Const(1),
+            }],
+            leakage_context: None,
+            statement_authority: adm_policy.mint_verified_authority([0xA8u8; 32]).expect("auth"),
+        },
+        &catalog,
+    )
+    .expect("derive linked graph for RespCtrlScanAvx2");
+
+    let ob_spec = ConsumerStoreWorldSpec {
+        parsed_ssa: &parsed,
+        spec_id: caller_spec_id,
+        contract_id: caller_contract_id,
+        abi_id: caller_abi_id,
+        artifact_blake3: graph.linked_image_blake3(),
+        artifact_len: linked_img.len(),
+        artifact_layout: ArtifactByteListLayout::ChunkedListOfLists,
+        theorem_name: "OptBRespAvx2.resp_ctrl_sound",
+        artifact_def_name: "OptBRespAvx2.linkedChunks",
+        prog_def_name: "OptBRespAvx2.prog",
+        entry_pre_def_name: "OptBRespAvx2.entryPre",
+        max_stack_bytes: MAX_STACK + 8,
+        prog_binding_mode: OptionBProgBindingMode::DirectExactDef,
+        nonvacuous_theorem_name: "OptBRespAvx2.nonvacuous",
+        behavioral_spec: None,
+    };
+    let built = build_consumer_linked_store_world_obligation(
+        &ob_spec,
+        "OptBRespAvx2.callerChunks",
+        &graph,
+    )
+    .expect("RespCtrlScanAvx2 consumer linked Option B obligation MUST succeed");
+    // linked, entry_pre, prog, nonvacuous, caller, callee.bytes, callee.sound, callee
+    assert_eq!(built.binding().expected_defs.len(), 8);
+    assert!(built.binding().expected_defs.iter().any(|d| {
+        d.name == "OptBRespAvx2.k1Avx2Callee.sound"
+            && matches!(d.expected, OptionBExpectedDefValue::CompanionTheoremAst(_))
+    }));
+    assert!(built.binding().expected_defs.iter().any(|d| {
+        d.name == "OptBRespAvx2.k1Avx2Callee"
+            && matches!(d.expected, OptionBExpectedDefValue::ExactDefValueAst(_))
+    }));
+
+    // Verify LIVE Lean 4.35 elaboration + leanexport + verify_option_b_export against
+    // compiled_in_store_world() (proving all 6 pinned X86_64ContractSwapSem hashes match Lean 4.35!)
+    let pinned_base = OptionBPinnedBaseClosure::compiled_in_store_world();
+    assert!(pinned_base
+        .protected_namespace_prefixes()
+        .iter()
+        .any(|p| p == "X86_64ContractSwapSem"));
+
+    let toolchain = PinnedToolchain::verify(
+        Path::new(DEFAULT_LEAN_BIN),
+        &LeanTrustOptions::default(),
+    )
+    .expect("verify pinned Lean 4.35 toolchain");
+    let staged_base = load_store_world_stage(&toolchain);
+    let cswap_dir = std::env::temp_dir().join(format!(
+        "noble-optb-cswap-stage-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&cswap_dir);
+    std::fs::create_dir_all(&cswap_dir).expect("create cswap stage dir");
+    for entry in std::fs::read_dir(staged_base.path()).expect("read staged base") {
+        let entry = entry.expect("dir entry");
+        let name = entry.file_name();
+        if name.to_string_lossy().ends_with(".olean") {
+            let dst = cswap_dir.join(&name);
+            if std::fs::hard_link(entry.path(), &dst).is_err() {
+                std::fs::copy(entry.path(), &dst).expect("copy base olean");
+            }
+        }
+    }
+    let cswap_lean = repo_root().join("verification/gpu-lower/proofs/X86_64ContractSwapSem.lean");
+    let status = std::process::Command::new(toolchain.lean_bin())
+        .current_dir(repo_root().join("verification/gpu-lower/proofs"))
+        .env("LEAN_PATH", &cswap_dir)
+        .arg("-o")
+        .arg(cswap_dir.join("X86_64ContractSwapSem.olean"))
+        .arg(&cswap_lean)
+        .status()
+        .expect("compile X86_64ContractSwapSem.lean");
+    assert!(status.success(), "X86_64ContractSwapSem.lean must compile");
+
+    let k1_hash = encode_hex(&graph.direct_callees()[0].placed_bytes_blake3());
+    let has_world = parsed.entry_pre().has_world_token;
+    let resp_lean_src = format!(
+        "import X86_64StoreWorldSem\n\
+         import X86_64ContractSwapSem\n\
+         open NobleMemSem X86_64MemSem X86_64CallLinkSem X86_64StoreWorldSem X86_64ContractSwapSem\n\n\
+         def {OPTB_BINDING_DEF_SPEC_ID} : String := \"{spec_hex}\"\n\
+         def {OPTB_BINDING_DEF_CONTRACT_ID} : String := \"{contract_hex}\"\n\
+         def {OPTB_BINDING_DEF_ABI_ID} : String := \"{abi_hex}\"\n\
+         def {OPTB_BINDING_DEF_CANDIDATE_SSA} : String := \"{ssa_hex}\"\n\
+         def {OPTB_BINDING_DEF_ARTIFACT} : String := \"{art_hex}\"\n\n\
+         namespace OptBRespAvx2\n\n\
+         set_option maxRecDepth 4096\n\n\
+         def prog : StoreWorldProg := {{\n\
+         \x20\x20numSlots := {num_slots}, frameBytes := {frame_bytes},\n\
+         \x20\x20body := .call 4 0 \"{k1_hash}\" [0, 1, 2],\n\
+         \x20\x20retSlot := {ret_slot}, requiresWorld := {has_world}\n\
+         }}\n\n\
+         def entryPre : StoreWorldEntryPre := {{\n\
+         \x20\x20readableConst := [], writableConst := [(1, 8)],\n\
+         \x20\x20readableSlices := [(0, 2, 1024)],\n\
+         \x20\x20writableTables := [], argBounds := [],\n\
+         \x20\x20hasWorldToken := {has_world}\n\
+         }}\n\n\
+         def k1Avx2Callee.bytes : List UInt8 := {callee_list}\n\n\
+         theorem k1Avx2Callee.sound :\n\
+         \x20\x20CalleeSound execK1Avx2Callee k1Avx2Callee.bytes (byteClassScannerContract \"{k1_hash}\") :=\n\
+         \x20\x20k1_avx2_callee_sound \"{k1_hash}\"\n\n\
+         def k1Avx2Callee : LinkedCallee :=\n\
+         \x20\x20LinkedCallee.mk {target_off} (byteClassScannerContract \"{k1_hash}\")\n\
+         \x20\x20\x20\x20k1Avx2Callee.bytes execK1Avx2Callee execK1Avx2PeakStack k1Avx2Callee.sound\n\n\
+         def callerChunks : List (List UInt8) := {caller_chunks}\n\
+         def linkedChunks : List (List UInt8) := {linked_chunks}\n\n\
+         theorem nonvacuous :\n\
+         \x20\x20∃ (init : MemAbiInitState) (writable : List MemRange),\n\
+         \x20\x20\x20\x20init.rsp0.toNat % 16 = 8 ∧\n\
+         \x20\x20\x20\x20StackMemDisjoint init.rsp0 {max_s} init.readable writable ∧\n\
+         \x20\x20\x20\x20SWEntryPreSat entryPre init writable :=\n\
+         \x20\x20checkSWEntryPreSat_sound_full entryPre {max_s} (by decide) rfl\n\n\
+         theorem resp_ctrl_sound :\n\
+         \x20\x20validateStoreWorldLinked prog [k1Avx2Callee] callerChunks linkedChunks = true ∧\n\
+         \x20\x20CalleeFramePreserving (byteClassScannerContract \"{k1_hash}\") ∧\n\
+         \x20\x20CalleeResourceSound execK1Avx2Callee execK1Avx2PeakStack k1Avx2Callee.bytes (byteClassScannerContract \"{k1_hash}\") :=\n\
+         \x20\x20⟨rfl, byteClassScanner_frame_preserving \"{k1_hash}\", k1_avx2_resource_sound \"{k1_hash}\"⟩\n\n\
+         end OptBRespAvx2\n",
+        spec_hex = encode_hex(&caller_spec_id),
+        contract_hex = encode_hex(&caller_contract_id),
+        abi_hex = encode_hex(&caller_abi_id),
+        ssa_hex = parsed.ssa_blake3(),
+        art_hex = encode_hex(&graph.linked_image_blake3()),
+        num_slots = parsed.num_slots(),
+        frame_bytes = parsed.frame_bytes(),
+        ret_slot = parsed.ret_slot(),
+        max_s = MAX_STACK + 8,
+        callee_list = format_lean_u8_list(&k1_bytes),
+        caller_chunks = format_lean_chunks_64(&caller_bytes),
+        linked_chunks = format_lean_chunks_64(&linked_img),
+    );
+    let resp_roots = [
+        "OptBRespAvx2.resp_ctrl_sound",
+        "OptBRespAvx2.linkedChunks",
+        "OptBRespAvx2.callerChunks",
+        "OptBRespAvx2.prog",
+        "OptBRespAvx2.entryPre",
+        "OptBRespAvx2.k1Avx2Callee",
+        "OptBRespAvx2.k1Avx2Callee.bytes",
+        "OptBRespAvx2.k1Avx2Callee.sound",
+        "OptBRespAvx2.nonvacuous",
+        "X86_64StoreWorldSem.StoreWorldProg",
+        "X86_64StoreWorldSem.StoreWorldStmt",
+        "X86_64StoreWorldSem.StoreWorldEntryPre",
+        "X86_64StoreWorldSem.SWEntryPreSat",
+        "X86_64StoreWorldSem.evalStoreWorldProg",
+        "X86_64StoreWorldSem.swStepBound",
+        "X86_64CallLinkSem.CallLinkState",
+        "X86_64CallLinkSem.LinkedCallee",
+        "X86_64CallLinkSem.initCallLinkState",
+        "X86_64CallLinkSem.CallerSavedHavoc",
+        "X86_64CallLinkSem.StackMemDisjoint",
+        "X86_64MemSem.MemAbiInitState",
+        "NobleMemSem.memFramePreserved",
+        "NobleMemSem.MemRange",
+        "NobleMemSem.Mem",
+        OPTB_BINDING_DEF_SPEC_ID,
+        OPTB_BINDING_DEF_CONTRACT_ID,
+        OPTB_BINDING_DEF_ABI_ID,
+        OPTB_BINDING_DEF_CANDIDATE_SSA,
+        OPTB_BINDING_DEF_ARTIFACT,
+    ];
+    let sandbox_policy = OptionBSandboxPolicy::default_hardened()
+        .expect("default hardened sandbox policy")
+        .with_quotas(180, 8 * 1024 * 1024 * 1024, 180_000, 128 * 1024 * 1024)
+        .expect("quotas");
+    let resp_export = elaborate_and_export_in_sandbox(
+        &sandbox_policy,
+        &toolchain,
+        "OptBStep5RespAvx2Live",
+        &resp_lean_src,
+        &resp_roots,
+        Some(&cswap_dir),
+    )
+    .expect("RespCtrlScanAvx2 linked proof MUST elaborate inside sandbox");
+    let _ = std::fs::remove_dir_all(&cswap_dir);
+    let resp_expected_stmt = OptionBExprAst::app_chain(
+        OptionBExprAst::Const("And".to_string()),
+        vec![
+            OptionBExprAst::app_chain(
+                OptionBExprAst::Const("Eq".to_string()),
+                vec![
+                    OptionBExprAst::Const("Bool".to_string()),
+                    OptionBExprAst::app_chain(
+                        OptionBExprAst::Const("X86_64StoreWorldSem.validateStoreWorldLinked".to_string()),
+                        vec![
+                            OptionBExprAst::Const("OptBRespAvx2.prog".to_string()),
+                            OptionBExprAst::app_chain(
+                                OptionBExprAst::Const("List.cons".to_string()),
+                                vec![
+                                    OptionBExprAst::Const("X86_64CallLinkSem.LinkedCallee".to_string()),
+                                    OptionBExprAst::Const("OptBRespAvx2.k1Avx2Callee".to_string()),
+                                    OptionBExprAst::app(
+                                        OptionBExprAst::Const("List.nil".to_string()),
+                                        OptionBExprAst::Const("X86_64CallLinkSem.LinkedCallee".to_string()),
+                                    ),
+                                ],
+                            ),
+                            OptionBExprAst::Const("OptBRespAvx2.callerChunks".to_string()),
+                            OptionBExprAst::Const("OptBRespAvx2.linkedChunks".to_string()),
+                        ],
+                    ),
+                    OptionBExprAst::Const("Bool.true".to_string()),
+                ],
+            ),
+            OptionBExprAst::app_chain(
+                OptionBExprAst::Const("And".to_string()),
+                vec![
+                    OptionBExprAst::app(
+                        OptionBExprAst::Const("X86_64CallLinkSem.CalleeFramePreserving".to_string()),
+                        OptionBExprAst::app(
+                            OptionBExprAst::Const("X86_64ContractSwapSem.byteClassScannerContract".to_string()),
+                            OptionBExprAst::StrVal(k1_hash.clone()),
+                        ),
+                    ),
+                    OptionBExprAst::app_chain(
+                        OptionBExprAst::Const("X86_64CallLinkSem.CalleeResourceSound".to_string()),
+                        vec![
+                            OptionBExprAst::Const("X86_64ContractSwapSem.execK1Avx2Callee".to_string()),
+                            OptionBExprAst::Const("X86_64ContractSwapSem.execK1Avx2PeakStack".to_string()),
+                            OptionBExprAst::Const("OptBRespAvx2.k1Avx2Callee.bytes".to_string()),
+                            OptionBExprAst::app(
+                                OptionBExprAst::Const("X86_64ContractSwapSem.byteClassScannerContract".to_string()),
+                                OptionBExprAst::StrVal(k1_hash),
+                            ),
+                        ],
+                    ),
+                ],
+            ),
+        ],
+    );
+    let verified = verify_option_b_export(
+        resp_export.raw_ndjson(),
+        built.binding(),
+        &resp_expected_stmt,
+        &pinned_base,
+    )
+    .expect("RespCtrlScanAvx2 linked export MUST pass verify_option_b_export with pinned X86_64ContractSwapSem digests");
+    assert_eq!(verified.axioms(), &["propext", "Classical.choice", "Quot.sound"]);
+
+    // Negative control: MemEqU8 has no pinned Lean CalleeContract -> MUST fail closed with
+    // E_OPTB_UNSUPPORTED_CALLEE_KIND (never silent None!).
+    let mem_eq_bytes = vec![0x31u8, 0xc0, 0xc3];
+    let mem_eq_ssa = *blake3::hash(b"scalar:mem_eq_u8:ssa").as_bytes();
+    let mem_eq_spec_id = *blake3::hash(b"scalar:mem_eq_u8:spec").as_bytes();
+    let mem_eq_contract_id = *blake3::hash(b"scalar:mem_eq_u8:contract").as_bytes();
+    let mem_eq_import_id = *blake3::hash(b"scalar:mem_eq_u8:import").as_bytes();
+    let mem_eq_abi_id = *blake3::hash(b"scalar:mem_eq_u8:abi").as_bytes();
+    let mem_eq_bound = ProvenBound::new(
+        ResourceUnit::InclusiveNativeInstructions,
+        len_n_domain(1024),
+        BoundExpr::Linear { coeff: 8, var: "n".to_string(), offset: 16 },
+        model.clone(),
+        AccountingRule::InclusiveNativeInsnCount,
+        "ScalarMemEq.bound",
+    )
+    .expect("mem_eq bound");
+    let mem_eq_witness = mint_callee_witness(
+        &adm_policy,
+        "mem_eq_u8",
+        model.clone(),
+        &mem_eq_bytes,
+        mem_eq_ssa,
+        mem_eq_spec_id,
+        mem_eq_bound,
+        0,
+        None,
+        ReleaseProfile::CallableCallee,
+    );
+    let mem_eq_off = 64u64;
+    let mem_eq_resolved = ResolvedLinkedCallee::from_callee_witness(
+        &mem_eq_witness,
+        LinkedCalleeBindingSpec {
+            kind: BuiltinCalleeKind::MemEqU8,
+            arity: 3,
+            lean_contract_ident: BuiltinCalleeKind::MemEqU8.lean_contract_ident().to_string(),
+            lean_linked_callee_ident: "OptBMemEq.memEqCallee".to_string(),
+            entry_precondition: EntryPreconditionBinding {
+                lean_def_name: "OptBMemEq.entryPre".to_string(),
+                nonvacuous_theorem: thm("meq_nv", 0xB1),
+                pre_digest_blake3: [0xB1u8; 32],
+            },
+            target_offset: mem_eq_off,
+            placed_bytes: mem_eq_bytes.clone(),
+            placed_bytes_blake3: *blake3::hash(&mem_eq_bytes).as_bytes(),
+            contract_id: mem_eq_contract_id,
+            sw_import_id: mem_eq_import_id,
+            ssa_blake3: mem_eq_ssa,
+            memory_effect: LinkedMemoryEffect::ReadOnly,
+            abi_id: mem_eq_abi_id,
+            exec_fn: ExecFnBinding {
+                fn_name: "X86_64MemEqSem.execMemEqCallee".to_string(),
+                soundness_theorem: thm("meq_exec", 0xB2),
+            },
+            peak_stack_fn: PeakStackFnBinding::Concrete {
+                fn_name: "X86_64MemEqSem.execMemEqPeakStack".to_string(),
+                soundness_theorem: thm("meq_peak", 0xB3),
+                static_peak_stack_bytes: 0,
+            },
+            required_isa_mask: ISA_MASK_BASELINE_X86_64,
+            leakage_contract: None,
+            nested_layout: None,
+        },
+    )
+    .expect("resolve MemEqU8 callee");
+    let meq_caller_code = build_caller_code_with_call(20, mem_eq_off, 48);
+    let meq_linked_img = assemble_linked_image(&meq_caller_code, mem_eq_off as usize, &mem_eq_bytes);
+    let mut meq_cat = BTreeMap::new();
+    meq_cat.insert(mem_eq_import_id, mem_eq_resolved);
+    let parsed_beq = parse_store_world_ssa_with_resolver(
+        BYTES_EQ_CALLER_NSSA,
+        &BuiltinCalleeResolver::with_builtin_proved_kernels(),
+    )
+    .expect("parse caller .nssa");
+    let meq_graph = ConsumerLinkedGraph::derive_and_bind(
+        &CallerLinkedSpec {
+            caller_name: "token_eq_caller".to_string(),
+            caller_ssa_blake3: decode_hex_32(parsed_beq.ssa_blake3()),
+            caller_contract_id: *blake3::hash(b"meq:caller:contract").as_bytes(),
+            caller_abi_id: *blake3::hash(b"meq:caller:abi").as_bytes(),
+            caller_spec_id: Some(*blake3::hash(b"meq:caller:spec").as_bytes()),
+            execution_model: model,
+            checker_digest,
+            caller_frame_bytes: 56,
+            max_stack_bytes: 64,
+            caller_non_call_insns: BoundExpr::Const(16),
+            input_domain: len_n_domain(1024),
+            bound_theorem_ref: "OptBMemEq.bound".to_string(),
+            caller_isa_mask: ISA_MASK_BASELINE_X86_64,
+            target_isa_mask: ISA_PROFILE_BASELINE_X86_64,
+            caller_code_len: meq_caller_code.len(),
+            linked_image_bytes: meq_linked_img.clone(),
+            call_sites: vec![DeclaredCallSite {
+                call_insn_offset: 20,
+                callee_import_id: mem_eq_import_id,
+                expected_contract_id: mem_eq_contract_id,
+                expected_abi_id: mem_eq_abi_id,
+                expected_target_offset: mem_eq_off,
+                caller_arg_labels: None,
+                invocation_count: BoundExpr::Const(1),
+            }],
+            leakage_context: None,
+            statement_authority: adm_policy.mint_verified_authority([0xB4u8; 32]).expect("auth"),
+        },
+        &meq_cat,
+    )
+    .expect("derive MemEqU8 graph");
+    let meq_err = build_consumer_linked_store_world_obligation(
+        &ConsumerStoreWorldSpec {
+            parsed_ssa: &parsed_beq,
+            spec_id: *blake3::hash(b"meq:caller:spec").as_bytes(),
+            contract_id: *blake3::hash(b"meq:caller:contract").as_bytes(),
+            abi_id: *blake3::hash(b"meq:caller:abi").as_bytes(),
+            artifact_blake3: meq_graph.linked_image_blake3(),
+            artifact_len: meq_linked_img.len(),
+            artifact_layout: ArtifactByteListLayout::FlatListUInt8,
+            theorem_name: "OptBMemEq.sound",
+            artifact_def_name: "OptBMemEq.linkedBytes",
+            prog_def_name: "OptBMemEq.prog",
+            entry_pre_def_name: "OptBMemEq.entryPre",
+            max_stack_bytes: 64,
+            prog_binding_mode: OptionBProgBindingMode::DirectExactDef,
+            nonvacuous_theorem_name: "OptBMemEq.nonvacuous",
+            behavioral_spec: None,
+        },
+        "OptBMemEq.callerBytes",
+        &meq_graph,
+    )
+    .expect_err("MemEqU8 MUST fail closed with E_OPTB_UNSUPPORTED_CALLEE_KIND");
+    assert_eq!(meq_err.code, E_OPTB_UNSUPPORTED_CALLEE_KIND);
 }

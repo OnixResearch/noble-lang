@@ -1536,7 +1536,7 @@ pub struct OptionBTargetBinding {
 const OPTB_PROTECTED_NOBLE_NAMESPACES: &[&str] = &[
     "NobleMemSem", "X86_64MemSem", "X86_64LoopInv", "X86_64Avx2Sem", "X86_64Fnv1aSem",
     "X86_64MemEqSem", "X86_64CksumSem", "X86_64RespIndexSem", "X86_64CallLinkSem",
-    "X86_64StoreWorldSem", "X86_64RegAllocSem", "X86_64RegAllocLinkedSem",
+    "X86_64ContractSwapSem", "X86_64StoreWorldSem", "X86_64RegAllocSem", "X86_64RegAllocLinkedSem",
     "X86_64RegAllocSuperoptSem", "X86_64HardeningSem", "NobleRfc8439Sem",
     "NobleAuthorityInterfaceSem", "NobleComposedNvmeAuthE2E", "NobleNvmeQueueReflectiveSem",
     "NobleOptionBTactics",
@@ -1643,6 +1643,12 @@ const PINNED_OPTB_STORE_WORLD_ALLOWED_DECLS: &[(&str, &str)] = &[
     ("X86_64CallLinkSem.bytesEq_frame_preserving", "5e1bcdb720ab7bbfea2048902449e9d8bd6e8f86289f7a3facccb5658ca4df05"),
     ("X86_64CallLinkSem.resp_index_lf_avx512_callee_sound", "1c164dcb9896f874394407259f62670d47e6bfa9a2eced424a68a4ea7b940403"),
     ("X86_64CallLinkSem.resp_index_lf_avx512_resource_sound", "56933b4bc9725735396340fc942d57ce65b5d3050392fa7e89a8c7669be83883"),
+    ("X86_64ContractSwapSem.byteClassScannerContract", "318a511a22eb0e0d0caa6e5941d35cb2278f6701f97279f38d91e3b234c88bbf"),
+    ("X86_64ContractSwapSem.byteClassScanner_frame_preserving", "43e3ebdda21bf7d19affe277cc6797cb9777f917523d6de729a08b1c1664cf00"),
+    ("X86_64ContractSwapSem.execK1Avx2Callee", "7de22f80041159279498982ec2649c378dea5b74522d9a73a0a6108ac40be0c1"),
+    ("X86_64ContractSwapSem.execK1Avx2PeakStack", "e152d682ab378d5bcd32b72786eb297728e33c63dbea95da85bc838e1832e645"),
+    ("X86_64ContractSwapSem.k1_avx2_callee_sound", "2816d7fc2ee929d624fb67223308eda9c7be8d3a6b1cab9d22543fecc3e153e6"),
+    ("X86_64ContractSwapSem.k1_avx2_resource_sound", "06cf70e925fe3473d590e646e0723308b3a62c43d40f7f3e3eeba81e0dd3845b"),
     ("X86_64StoreWorldSem.checkStoreWorldSafe", "22ffa6ae65a2177b45587efd6da841a141e9dd7ce3c080170ae3f8efea452e55"),
     ("X86_64StoreWorldSem.checkStoreWorldSafe_sound", "a026a4d958b101468411246bd38aa3ab1975e2b7bc1e9e16fa5f2c4a593c53c7"),
     ("X86_64StoreWorldSem.checkStoreWorldSafeWithCallees", "bf4095421ffd0cfd864dc1ac282e0ae94528129baceeece55f2f256f822cae61"),
@@ -4068,6 +4074,8 @@ pub(super) fn audit_parsed_dag(
                 if cthm.lp_len != 0 { return Err(ReleaseDenial::new("E_OPTB_POLYMORPHIC_THEOREM", format!("companion theorem `{name}` has non-empty universe levelParams"))); }
                 dag.verify_exact_ast(cthm.type_expr, ast, 0)?;
                 check_prelude_deps(cthm.type_expr, name)?;
+                if let Some(k) = key_opt { value_bound_consts.insert(k); }
+                exact_def_val_ids.push((name.clone(), cthm.type_expr));
                 value_bound_consts.extend(extract_companion_value_bound_consts(ast, dag, &authorized_base));
             }
             OptionBExpectedDefValue::BehavioralSpecAstDigest { expected_ast_blake3 } => {
