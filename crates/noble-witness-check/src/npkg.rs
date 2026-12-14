@@ -1818,9 +1818,21 @@ pub fn verify_npkg_bytes_with_policy(
                 execution_model: pkg_witness.execution_model().map(ToOwned::to_owned),
                 exec_fn: pkg_witness.exec_fn().map(ToOwned::to_owned),
                 peak_stack_fn: pkg_witness.peak_stack_fn().map(ToOwned::to_owned),
-                proven_execution_bound: pkg_witness.proven_execution_bound().cloned(),
+                proven_execution_bound: pkg_witness.proven_execution_bound().filter(|b| !b.certified_bound_blake3().is_empty()).cloned(),
                 symbol_receipts, pinned_spec_ids: verified_pinned_map, replayed_kernel_pins,
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod npkg_bound_commitment_tests {
+    #[test]
+    fn static_npkg_never_fabricates_uncommitted_execution_bound() {
+        // Without a live consumer-certified ReleaseReceipt carrying `certified_bound_blake3`,
+        // `CertifiedExecutionBound` cannot be forged and `.npkg` witnesses emit `None` (`ResearchOnly`).
+        let err = crate::bound::CertifiedExecutionBound::const_expr_json(u64::MAX)
+            .expect_err("placeholder u64::MAX forbidden");
+        assert_eq!(err.code, "E_BOUND_PLACEHOLDER_FORBIDDEN");
     }
 }

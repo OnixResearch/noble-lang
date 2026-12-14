@@ -148,11 +148,10 @@ fn locate_real_noble_witness_check() -> PathBuf {
         let active_bin = active_target_dir
             .join(active_profile)
             .join("noble-witness-check");
-        if active_bin.is_file() {
-            return active_bin;
-        }
 
-        // Build fresh binary directly into the active target dir rather than touching a stale fallback path.
+        // Always invoke `cargo build --offline -p noble-witness-check --bin noble-witness-check`
+        // (instant no-op when fresh; cached via OnceLock per test process) so a stale binary in
+        // `CARGO_TARGET_DIR` can never be silently reused.
         let mut cmd = Command::new("cargo");
         cmd.current_dir(workspace_root())
             .env("RUSTC_WRAPPER", "")

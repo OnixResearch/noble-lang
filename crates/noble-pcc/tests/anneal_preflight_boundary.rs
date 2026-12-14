@@ -96,6 +96,7 @@ fn make_valid_untrusted_receipt(artifact: [u8; 32], claim: [u8; 32]) -> Untruste
         trust_model: policy.expected_trust_model,
         verification_depth: None,
         statement_authority: None,
+        certified_bound_blake3: None,
         artifact_blake3: artifact_hex,
         claim_id: claim_hex,
         source_closure_blake3: source_hex,

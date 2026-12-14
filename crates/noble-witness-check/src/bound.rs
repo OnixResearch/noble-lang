@@ -21,6 +21,10 @@ use crate::{decode_strict_hex_32, parse_strict_json, werr, WitnessCheckError};
 /// Domain separator for binding a certified execution bound to its `ReleaseReceipt`.
 pub const CERTIFIED_BOUND_DIGEST_DOMAIN: &str = "noble-certified-execution-bound/v1";
 
+/// Domain separator for canonical `ProvenBound` commitment stored inside
+/// `ReleaseReceipt.certified_bound_blake3` (hashed into `receipt_blake3`).
+pub const CERTIFIED_BOUND_COMMITMENT_DOMAIN: &str = "noble-certified-bound-commitment/v1";
+
 /// Closed resource accounting unit for [`CertifiedExecutionBound`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CertifiedResourceUnit {
@@ -102,6 +106,7 @@ pub struct CertifiedExecutionBound {
     accounting_rule: &'static str,
     theorem_ref: String,
     theorem_digest: String,
+    certified_bound_blake3: String,
     receipt_blake3: String,
     claim_id: String,
     artifact_blake3: String,
@@ -128,9 +133,43 @@ struct ReceiptIdentityView<'a> {
     nanoda_stack_size_bytes: u64,
     statement_authority: Option<OptionBStatementAuthority>,
     verification_depth: VerificationDepth,
+    certified_bound_blake3: Option<&'a str>,
     receipt_blake3: &'a str,
     claim_id: &'a str,
     artifact_blake3: &'a str,
+}
+
+/// Compute the canonical `ProvenBound` commitment digest committed inside
+/// `ReleaseReceipt.certified_bound_blake3` (and hashed into `receipt_blake3`).
+///
+/// Prevents any holder of a boundless or differently-bound receipt from forging
+/// an arbitrary `expr_json` or bound metadata.
+pub fn derive_certified_bound_blake3(
+    claim_id: &[u8; 32],
+    artifact_blake3: &[u8; 32],
+    unit: CertifiedResourceUnit,
+    accounting_rule: CertifiedAccountingRule,
+    execution_model: CertifiedExecutionModel,
+    expr_json: &str,
+    theorem_ref: &str,
+) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(CERTIFIED_BOUND_COMMITMENT_DOMAIN.as_bytes());
+    h.update(&[0u8]);
+    h.update(claim_id);
+    h.update(artifact_blake3);
+    for field in [
+        unit.as_str(),
+        accounting_rule.as_str(),
+        execution_model.as_str(),
+        expr_json.trim(),
+        theorem_ref.trim(),
+    ] {
+        h.update(&(field.len() as u64).to_le_bytes());
+        h.update(field.as_bytes());
+        h.update(&[0u8]);
+    }
+    *h.finalize().as_bytes()
 }
 
 /// Compute the canonical receipt-bound theorem digest tying a certified execution bound
@@ -178,7 +217,8 @@ impl CertifiedExecutionBound {
     }
 
     /// Mint a [`CertifiedExecutionBound`] strictly from a live consumer-generated [`ReleaseReceipt`],
-    /// binding it directly to `(receipt.receipt_blake3(), receipt.claim_id(), receipt.artifact_blake3())`.
+    /// requiring `receipt.certified_bound_blake3()` to match the canonical `ProvenBound` commitment
+    /// and binding `(receipt.receipt_blake3(), receipt.claim_id(), receipt.artifact_blake3())`.
     pub fn from_certified_receipt(
         receipt: &ReleaseReceipt,
         spec: CertifiedBoundSpec,
@@ -190,6 +230,7 @@ impl CertifiedExecutionBound {
                 nanoda_stack_size_bytes: receipt.nanoda_stack_size_bytes(),
                 statement_authority: receipt.statement_authority(),
                 verification_depth: receipt.verification_depth(),
+                certified_bound_blake3: receipt.certified_bound_blake3(),
                 receipt_blake3: receipt.receipt_blake3(),
                 claim_id: receipt.claim_id(),
                 artifact_blake3: receipt.artifact_blake3(),
@@ -208,6 +249,7 @@ impl CertifiedExecutionBound {
             nanoda_stack_size_bytes,
             statement_authority,
             verification_depth,
+            certified_bound_blake3,
             receipt_blake3,
             claim_id,
             artifact_blake3,
@@ -252,6 +294,13 @@ impl CertifiedExecutionBound {
         let rcpt_b3 = decode_non_zero_hex_32(receipt_blake3, "receipt_blake3")?;
         let claim_b3 = decode_non_zero_hex_32(claim_id, "claim_id")?;
         let art_b3 = decode_non_zero_hex_32(artifact_blake3, "artifact_blake3")?;
+        let Some(committed_bound_hex) = certified_bound_blake3 else {
+            return Err(werr(
+                "E_BOUND_NOT_COMMITTED_IN_RECEIPT",
+                "ReleaseReceipt carries no certified_bound_blake3 commitment; cannot mint CertifiedExecutionBound",
+            ));
+        };
+        let committed_bound_b3 = decode_non_zero_hex_32(committed_bound_hex, "certified_bound_blake3")?;
 
         let CertifiedBoundSpec {
             unit,
@@ -342,6 +391,22 @@ impl CertifiedExecutionBound {
             ));
         }
 
+        let expected_commitment = derive_certified_bound_blake3(
+            &claim_b3,
+            &art_b3,
+            unit,
+            accounting_rule,
+            execution_model,
+            trimmed_expr,
+            trimmed_ref,
+        );
+        if committed_bound_b3 != expected_commitment {
+            return Err(werr(
+                "E_BOUND_COMMITMENT_MISMATCH",
+                "CertifiedBoundSpec disagrees with ReleaseReceipt certified_bound_blake3 commitment",
+            ));
+        }
+
         let expected_theorem_digest = derive_bound_theorem_digest(
             &rcpt_b3,
             &claim_b3,
@@ -366,6 +431,7 @@ impl CertifiedExecutionBound {
             accounting_rule: accounting_rule.as_str(),
             theorem_ref: trimmed_ref.to_string(),
             theorem_digest: encode_hex(&theorem_digest),
+            certified_bound_blake3: encode_hex(&committed_bound_b3),
             receipt_blake3: encode_hex(&rcpt_b3),
             claim_id: encode_hex(&claim_b3),
             artifact_blake3: encode_hex(&art_b3),
@@ -378,6 +444,7 @@ impl CertifiedExecutionBound {
     pub const fn accounting_rule(&self) -> &'static str { self.accounting_rule }
     pub fn theorem_ref(&self) -> &str { &self.theorem_ref }
     pub fn theorem_digest(&self) -> &str { &self.theorem_digest }
+    pub fn certified_bound_blake3(&self) -> &str { &self.certified_bound_blake3 }
     pub fn receipt_blake3(&self) -> &str { &self.receipt_blake3 }
     pub fn claim_id(&self) -> &str { &self.claim_id }
     pub fn artifact_blake3(&self) -> &str { &self.artifact_blake3 }
@@ -462,23 +529,30 @@ mod tests {
         let rcpt_hex = encode_hex(&rcpt_b3);
         let claim_hex = encode_hex(&claim_b3);
         let art_hex = encode_hex(&art_b3);
+        let expr_128 = CertifiedExecutionBound::const_expr_json(128).expect("const");
+        let spec = sample_spec(rcpt_b3, claim_b3, art_b3, expr_128.clone());
+        let committed_b3 = derive_certified_bound_blake3(
+            &claim_b3,
+            &art_b3,
+            spec.unit,
+            spec.accounting_rule,
+            spec.execution_model,
+            &expr_128,
+            &spec.theorem_ref,
+        );
+        let committed_hex = encode_hex(&committed_b3);
         let mk_view = || ReceiptIdentityView {
             schema: RELEASE_RECEIPT_SCHEMA,
             trust_model: RELEASE_TRUST_MODEL,
             nanoda_stack_size_bytes: RELEASE_NANODA_STACK_BYTES,
             statement_authority: Some(OptionBStatementAuthority::ConsumerGenerated),
             verification_depth: VerificationDepth::SpecVerified,
+            certified_bound_blake3: Some(&committed_hex),
             receipt_blake3: &rcpt_hex,
             claim_id: &claim_hex,
             artifact_blake3: &art_hex,
         };
 
-        let spec = sample_spec(
-            rcpt_b3,
-            claim_b3,
-            art_b3,
-            CertifiedExecutionBound::const_expr_json(128).expect("const"),
-        );
         let expected_thm_hex = encode_hex(&spec.theorem_digest);
         let valid = CertifiedExecutionBound::validate_with_receipt_view(mk_view(), spec.clone())
             .expect("valid receipt-bound CertifiedExecutionBound");
@@ -490,9 +564,46 @@ mod tests {
         assert_eq!(json["accounting_rule"], "inclusive_native_insn_count");
         assert_eq!(json["theorem_ref"], "NobleCert.step_bound");
         assert_eq!(json["theorem_digest"], expected_thm_hex);
+        assert_eq!(json["certified_bound_blake3"], committed_hex);
         assert_eq!(json["receipt_blake3"], rcpt_hex);
         assert_eq!(json["claim_id"], claim_hex);
         assert_eq!(json["artifact_blake3"], art_hex);
+
+        // Boundless receipt (certified_bound_blake3: None) MUST be refused even with valid theorem_digest!
+        let mut boundless_view = mk_view();
+        boundless_view.certified_bound_blake3 = None;
+        assert_eq!(
+            CertifiedExecutionBound::validate_with_receipt_view(boundless_view, spec.clone())
+                .expect_err("boundless receipt must fail closed")
+                .code,
+            "E_BOUND_NOT_COMMITTED_IN_RECEIPT"
+        );
+
+        // Forging a different expr_json AND recomputing theorem_digest against a receipt committed
+        // to expr_128 MUST fail closed with E_BOUND_COMMITMENT_MISMATCH (closes gate-master P2 #4)!
+        let forged_spec = sample_spec(
+            rcpt_b3,
+            claim_b3,
+            art_b3,
+            CertifiedExecutionBound::const_expr_json(64).expect("const 64"),
+        );
+        assert_eq!(
+            CertifiedExecutionBound::validate_with_receipt_view(mk_view(), forged_spec)
+                .expect_err("forged expr_json with recomputed theorem_digest must fail")
+                .code,
+            "E_BOUND_COMMITMENT_MISMATCH"
+        );
+
+        // All-zero certified_bound_blake3 rejected fail-closed.
+        let zero_hex = "0".repeat(64);
+        let mut zero_commit_view = mk_view();
+        zero_commit_view.certified_bound_blake3 = Some(&zero_hex);
+        assert_eq!(
+            CertifiedExecutionBound::validate_with_receipt_view(zero_commit_view, spec.clone())
+                .expect_err("all-zero certified_bound_blake3 must fail")
+                .code,
+            "E_BOUND_RECEIPT_METADATA_MISMATCH"
+        );
 
         // Unbound / arbitrary theorem_digest rejected fail-closed.
         let mut bad_thm = spec.clone();
@@ -504,14 +615,14 @@ mod tests {
             "E_BOUND_THEOREM_DIGEST_MISMATCH"
         );
 
-        // Mutating expr_json without matching receipt-bound theorem_digest rejected.
+        // Mutating expr_json without matching commitment rejected.
         let mut tampered_expr = spec.clone();
         tampered_expr.expr_json = r#"{"op":"const","value":"64"}"#.to_string();
         assert_eq!(
             CertifiedExecutionBound::validate_with_receipt_view(mk_view(), tampered_expr)
                 .expect_err("tampered expr_json must fail")
                 .code,
-            "E_BOUND_THEOREM_DIGEST_MISMATCH"
+            "E_BOUND_COMMITMENT_MISMATCH"
         );
 
         // Mismatched expected_receipt_blake3, expected_claim_id, expected_artifact_blake3 rejected.

@@ -178,44 +178,34 @@ pub fn compute_receipt_blake3_with_metadata(
     verification_depth: Option<VerificationDepth>,
     statement_authority: Option<OptionBStatementAuthority>,
 ) -> String {
+    compute_receipt_blake3_with_bound(input, verification_depth, statement_authority, None)
+}
+
+/// Canonical digest over EVERY receipt field including optional `VerificationDepth`,
+/// `OptionBStatementAuthority`, and `certified_bound_blake3` (ZERO `..` wildcards!).
+/// Backwards-compatible when `certified_bound_blake3` is `None`.
+pub fn compute_receipt_blake3_with_bound(
+    input: ReceiptDigestInput<'_>,
+    verification_depth: Option<VerificationDepth>,
+    statement_authority: Option<OptionBStatementAuthority>,
+    certified_bound_blake3: Option<&str>,
+) -> String {
     let ReceiptDigestInput {
-        schema,
-        subject_kind,
-        trust_model,
-        artifact_blake3,
-        claim_id,
-        source_closure_blake3,
-        base_closure_blake3,
-        export_blake3,
-        lean_binary_sha256,
-        libleanshared_sha256,
-        leanexport_sha256,
-        nanoda_sha256,
-        nanoda_stack_size_bytes,
-        con_ron_sha256,
-        con_ron_declarations_checked,
-        leanchecker_paranoid_sha256,
-        axioms,
+        schema, subject_kind, trust_model, artifact_blake3, claim_id,
+        source_closure_blake3, base_closure_blake3, export_blake3,
+        lean_binary_sha256, libleanshared_sha256, leanexport_sha256,
+        nanoda_sha256, nanoda_stack_size_bytes, con_ron_sha256,
+        con_ron_declarations_checked, leanchecker_paranoid_sha256, axioms,
     } = input;
 
     let mut h = blake3::Hasher::new();
     h.update(RELEASE_RECEIPT_DIGEST_DOMAIN.as_bytes());
     h.update(&[0u8]);
     for field in [
-        schema,
-        subject_kind,
-        trust_model,
-        artifact_blake3,
-        claim_id,
-        source_closure_blake3,
-        base_closure_blake3,
-        export_blake3,
-        lean_binary_sha256,
-        libleanshared_sha256,
-        leanexport_sha256,
-        nanoda_sha256,
-        con_ron_sha256,
-        leanchecker_paranoid_sha256,
+        schema, subject_kind, trust_model, artifact_blake3, claim_id,
+        source_closure_blake3, base_closure_blake3, export_blake3,
+        lean_binary_sha256, libleanshared_sha256, leanexport_sha256,
+        nanoda_sha256, con_ron_sha256, leanchecker_paranoid_sha256,
     ] {
         h.update(&(field.len() as u64).to_le_bytes());
         h.update(field.as_bytes());
@@ -229,19 +219,17 @@ pub fn compute_receipt_blake3_with_metadata(
         h.update(ax.as_bytes());
         h.update(&[0u8]);
     }
-    if let Some(depth) = verification_depth {
-        let tag = depth.as_str();
-        h.update(b"verification_depth\0");
-        h.update(&(tag.len() as u64).to_le_bytes());
-        h.update(tag.as_bytes());
-        h.update(&[0u8]);
-    }
-    if let Some(auth) = statement_authority {
-        let tag = auth.as_str();
-        h.update(b"statement_authority\0");
-        h.update(&(tag.len() as u64).to_le_bytes());
-        h.update(tag.as_bytes());
-        h.update(&[0u8]);
+    for (tag_label, opt_val) in [
+        (&b"verification_depth\0"[..], verification_depth.map(VerificationDepth::as_str)),
+        (&b"statement_authority\0"[..], statement_authority.map(OptionBStatementAuthority::as_str)),
+        (&b"certified_bound_blake3\0"[..], certified_bound_blake3),
+    ] {
+        if let Some(val) = opt_val {
+            h.update(tag_label);
+            h.update(&(val.len() as u64).to_le_bytes());
+            h.update(val.as_bytes());
+            h.update(&[0u8]);
+        }
     }
     h.finalize().to_hex().to_string()
 }
@@ -260,6 +248,8 @@ pub struct ReleaseReceipt {
     verification_depth: VerificationDepth,
     #[serde(skip_serializing_if = "Option::is_none")]
     statement_authority: Option<OptionBStatementAuthority>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    certified_bound_blake3: Option<String>,
     artifact_blake3: String,
     claim_id: String,
     source_closure_blake3: String,
@@ -280,6 +270,37 @@ pub struct ReleaseReceipt {
 impl ReleaseReceipt {
     /// Mint a `ReleaseReceipt` SOLELY from live, checker-issued `ReleaseEvidence`.
     pub fn from_evidence(evidence: &ReleaseEvidence) -> Self {
+        Self::build_from_evidence(evidence, None)
+    }
+
+    /// Mint a `ReleaseReceipt` from live consumer-generated `ReleaseEvidence` cryptographically
+    /// committing to a non-zero `certified_bound_blake3` inside `receipt_blake3`.
+    pub fn from_evidence_with_bound(
+        evidence: &ReleaseEvidence,
+        certified_bound_blake3: [u8; 32],
+    ) -> Result<Self, ReleaseDenial> {
+        if certified_bound_blake3 == [0u8; 32] {
+            return Err(ReleaseDenial::new(
+                "E_RELEASE_RECEIPT_ZERO_BOUND_DIGEST",
+                "certified_bound_blake3 must be non-zero",
+            ));
+        }
+        if evidence.statement_authority() != Some(OptionBStatementAuthority::ConsumerGenerated) {
+            return Err(ReleaseDenial::new(
+                "E_RELEASE_RECEIPT_LEGACY_STATEMENT_FORBIDDEN",
+                "bound-committed ReleaseReceipt requires statement_authority=consumer_generated",
+            ));
+        }
+        if evidence.verification_depth() == VerificationDepth::StatementChecked {
+            return Err(ReleaseDenial::new(
+                "E_RELEASE_RECEIPT_VERIFICATION_DEPTH",
+                "bound-committed ReleaseReceipt cannot be minted from diagnostic statement_checked depth",
+            ));
+        }
+        Ok(Self::build_from_evidence(evidence, Some(hex32(&certified_bound_blake3))))
+    }
+
+    fn build_from_evidence(evidence: &ReleaseEvidence, certified_bound_blake3: Option<String>) -> Self {
         let schema = RELEASE_RECEIPT_SCHEMA.to_string();
         let subject_kind = evidence.subject().kind_tag().to_string();
         let trust_model = evidence.trust_model().to_string();
@@ -300,125 +321,51 @@ impl ReleaseReceipt {
         let leanchecker_paranoid_sha256 = evidence.leanchecker_paranoid_sha256().to_string();
         let axioms = evidence.axioms().to_vec();
 
-        let receipt_blake3 = compute_receipt_blake3_with_metadata(
+        let receipt_blake3 = compute_receipt_blake3_with_bound(
             ReceiptDigestInput {
-                schema: &schema,
-                subject_kind: &subject_kind,
-                trust_model: &trust_model,
-                artifact_blake3: &artifact_hex,
-                claim_id: &claim_hex,
-                source_closure_blake3: &source_closure_hex,
-                base_closure_blake3: &base_closure_hex,
-                export_blake3: &export_hex,
-                lean_binary_sha256: &lean_binary_sha256,
-                libleanshared_sha256: &libleanshared_sha256,
-                leanexport_sha256: &leanexport_sha256,
-                nanoda_sha256: &nanoda_sha256,
-                nanoda_stack_size_bytes,
-                con_ron_sha256: &con_ron_sha256,
-                con_ron_declarations_checked,
-                leanchecker_paranoid_sha256: &leanchecker_paranoid_sha256,
-                axioms: &axioms,
+                schema: &schema, subject_kind: &subject_kind, trust_model: &trust_model,
+                artifact_blake3: &artifact_hex, claim_id: &claim_hex,
+                source_closure_blake3: &source_closure_hex, base_closure_blake3: &base_closure_hex,
+                export_blake3: &export_hex, lean_binary_sha256: &lean_binary_sha256,
+                libleanshared_sha256: &libleanshared_sha256, leanexport_sha256: &leanexport_sha256,
+                nanoda_sha256: &nanoda_sha256, nanoda_stack_size_bytes,
+                con_ron_sha256: &con_ron_sha256, con_ron_declarations_checked,
+                leanchecker_paranoid_sha256: &leanchecker_paranoid_sha256, axioms: &axioms,
             },
             Some(verification_depth),
             statement_authority,
+            certified_bound_blake3.as_deref(),
         );
 
         Self {
-            schema,
-            subject_kind,
-            trust_model,
-            verification_depth,
-            statement_authority,
-            artifact_blake3: artifact_hex,
-            claim_id: claim_hex,
-            source_closure_blake3: source_closure_hex,
-            base_closure_blake3: base_closure_hex,
-            export_blake3: export_hex,
-            lean_binary_sha256,
-            libleanshared_sha256,
-            leanexport_sha256,
-            nanoda_sha256,
-            nanoda_stack_size_bytes,
-            con_ron_sha256,
-            con_ron_declarations_checked,
-            leanchecker_paranoid_sha256,
-            axioms,
-            receipt_blake3,
+            schema, subject_kind, trust_model, verification_depth, statement_authority,
+            certified_bound_blake3, artifact_blake3: artifact_hex, claim_id: claim_hex,
+            source_closure_blake3: source_closure_hex, base_closure_blake3: base_closure_hex,
+            export_blake3: export_hex, lean_binary_sha256, libleanshared_sha256,
+            leanexport_sha256, nanoda_sha256, nanoda_stack_size_bytes, con_ron_sha256,
+            con_ron_declarations_checked, leanchecker_paranoid_sha256, axioms, receipt_blake3,
         }
     }
 
-    pub const fn statement_authority(&self) -> Option<OptionBStatementAuthority> {
-        self.statement_authority
-    }
-
-    pub fn schema(&self) -> &str {
-        &self.schema
-    }
-
-    pub fn subject_kind(&self) -> &str {
-        &self.subject_kind
-    }
-
-    pub fn trust_model(&self) -> &str {
-        &self.trust_model
-    }
-
-    pub const fn verification_depth(&self) -> VerificationDepth {
-        self.verification_depth
-    }
-
-    pub fn artifact_blake3(&self) -> &str {
-        &self.artifact_blake3
-    }
-
-    pub fn claim_id(&self) -> &str {
-        &self.claim_id
-    }
-
-    pub fn source_closure_blake3(&self) -> &str {
-        &self.source_closure_blake3
-    }
-
-    pub fn base_closure_blake3(&self) -> &str {
-        &self.base_closure_blake3
-    }
-
-    pub fn export_blake3(&self) -> &str {
-        &self.export_blake3
-    }
-
-    pub fn lean_binary_sha256(&self) -> &str {
-        &self.lean_binary_sha256
-    }
-
-    pub fn nanoda_sha256(&self) -> &str {
-        &self.nanoda_sha256
-    }
-
-    pub fn nanoda_stack_size_bytes(&self) -> u64 {
-        self.nanoda_stack_size_bytes
-    }
-
-    pub fn leanchecker_paranoid_sha256(&self) -> &str {
-        &self.leanchecker_paranoid_sha256
-    }
-
-    pub fn con_ron_sha256(&self) -> &str {
-        &self.con_ron_sha256
-    }
-
-    pub fn con_ron_declarations_checked(&self) -> usize {
-        self.con_ron_declarations_checked
-    }
-
-    pub fn receipt_blake3(&self) -> &str {
-        &self.receipt_blake3
-    }
-
-    pub fn axioms(&self) -> &[String] {
-        &self.axioms
-    }
+    pub const fn statement_authority(&self) -> Option<OptionBStatementAuthority> { self.statement_authority }
+    pub fn certified_bound_blake3(&self) -> Option<&str> { self.certified_bound_blake3.as_deref() }
+    pub fn schema(&self) -> &str { &self.schema }
+    pub fn subject_kind(&self) -> &str { &self.subject_kind }
+    pub fn trust_model(&self) -> &str { &self.trust_model }
+    pub const fn verification_depth(&self) -> VerificationDepth { self.verification_depth }
+    pub fn artifact_blake3(&self) -> &str { &self.artifact_blake3 }
+    pub fn claim_id(&self) -> &str { &self.claim_id }
+    pub fn source_closure_blake3(&self) -> &str { &self.source_closure_blake3 }
+    pub fn base_closure_blake3(&self) -> &str { &self.base_closure_blake3 }
+    pub fn export_blake3(&self) -> &str { &self.export_blake3 }
+    pub fn lean_binary_sha256(&self) -> &str { &self.lean_binary_sha256 }
+    pub fn nanoda_sha256(&self) -> &str { &self.nanoda_sha256 }
+    pub fn nanoda_stack_size_bytes(&self) -> u64 { self.nanoda_stack_size_bytes }
+    pub fn leanchecker_paranoid_sha256(&self) -> &str { &self.leanchecker_paranoid_sha256 }
+    pub fn con_ron_sha256(&self) -> &str { &self.con_ron_sha256 }
+    pub fn con_ron_declarations_checked(&self) -> usize { self.con_ron_declarations_checked }
+    pub fn receipt_blake3(&self) -> &str { &self.receipt_blake3 }
+    pub fn axioms(&self) -> &[String] { &self.axioms }
 }
 
 /// Expected release policy checked by `UntrustedReceipt::revalidate_against`.
@@ -479,6 +426,7 @@ pub struct FormatValidatedUnreplayed {
     trust_model: String,
     verification_depth: VerificationDepth,
     statement_authority: Option<OptionBStatementAuthority>,
+    certified_bound_blake3: Option<String>,
     artifact_blake3: [u8; 32],
     claim_id: [u8; 32],
     source_closure_blake3: String,
@@ -488,58 +436,21 @@ pub struct FormatValidatedUnreplayed {
 }
 
 impl FormatValidatedUnreplayed {
-    pub fn subject_kind(&self) -> &str {
-        &self.subject_kind
-    }
-
-    pub fn trust_model(&self) -> &str {
-        &self.trust_model
-    }
-
-    pub const fn verification_depth(&self) -> VerificationDepth {
-        self.verification_depth
-    }
-
-    pub const fn statement_authority(&self) -> Option<OptionBStatementAuthority> {
-        self.statement_authority
-    }
-
-    pub fn artifact_blake3(&self) -> &[u8; 32] {
-        &self.artifact_blake3
-    }
-
-    pub fn artifact_blake3_hex(&self) -> String {
-        hex32(&self.artifact_blake3)
-    }
-
-    pub fn claim_id(&self) -> &[u8; 32] {
-        &self.claim_id
-    }
-
-    pub fn claim_id_hex(&self) -> String {
-        hex32(&self.claim_id)
-    }
-
-    pub fn source_closure_blake3(&self) -> &str {
-        &self.source_closure_blake3
-    }
-
-    pub fn base_closure_blake3(&self) -> &str {
-        &self.base_closure_blake3
-    }
-
-    pub fn con_ron_declarations_checked(&self) -> usize {
-        self.con_ron_declarations_checked
-    }
-
-    pub fn receipt_blake3(&self) -> &str {
-        &self.receipt_blake3
-    }
-
+    pub fn subject_kind(&self) -> &str { &self.subject_kind }
+    pub fn trust_model(&self) -> &str { &self.trust_model }
+    pub const fn verification_depth(&self) -> VerificationDepth { self.verification_depth }
+    pub const fn statement_authority(&self) -> Option<OptionBStatementAuthority> { self.statement_authority }
+    pub fn certified_bound_blake3(&self) -> Option<&str> { self.certified_bound_blake3.as_deref() }
+    pub fn artifact_blake3(&self) -> &[u8; 32] { &self.artifact_blake3 }
+    pub fn artifact_blake3_hex(&self) -> String { hex32(&self.artifact_blake3) }
+    pub fn claim_id(&self) -> &[u8; 32] { &self.claim_id }
+    pub fn claim_id_hex(&self) -> String { hex32(&self.claim_id) }
+    pub fn source_closure_blake3(&self) -> &str { &self.source_closure_blake3 }
+    pub fn base_closure_blake3(&self) -> &str { &self.base_closure_blake3 }
+    pub fn con_ron_declarations_checked(&self) -> usize { self.con_ron_declarations_checked }
+    pub fn receipt_blake3(&self) -> &str { &self.receipt_blake3 }
     /// Always returns `false` — offline JSON revalidation is never live proof replay.
-    pub const fn is_live_replayed(&self) -> bool {
-        false
-    }
+    pub const fn is_live_replayed(&self) -> bool { false }
 }
 
 /// Untrusted JSON wire representation for reading v2 receipts from disk.
@@ -555,6 +466,7 @@ pub struct UntrustedReceipt {
     pub trust_model: String,
     pub verification_depth: Option<String>,
     pub statement_authority: Option<String>,
+    pub certified_bound_blake3: Option<String>,
     pub artifact_blake3: String,
     pub claim_id: String,
     pub source_closure_blake3: String,
@@ -584,30 +496,26 @@ impl UntrustedReceipt {
         expected_claim_id: [u8; 32],
     ) -> Result<FormatValidatedUnreplayed, ReleaseDenial> {
         let UntrustedReceipt {
-            ref schema,
-            ref subject_kind,
-            ref trust_model,
-            ref verification_depth,
-            ref statement_authority,
-            ref artifact_blake3,
-            ref claim_id,
-            ref source_closure_blake3,
-            ref base_closure_blake3,
-            ref export_blake3,
-            ref lean_binary_sha256,
-            ref libleanshared_sha256,
-            ref leanexport_sha256,
-            ref nanoda_sha256,
-            nanoda_stack_size_bytes,
-            ref con_ron_sha256,
-            con_ron_declarations_checked,
-            ref leanchecker_paranoid_sha256,
-            ref axioms,
-            ref receipt_blake3,
+            ref schema, ref subject_kind, ref trust_model, ref verification_depth,
+            ref statement_authority, ref certified_bound_blake3, ref artifact_blake3,
+            ref claim_id, ref source_closure_blake3, ref base_closure_blake3,
+            ref export_blake3, ref lean_binary_sha256, ref libleanshared_sha256,
+            ref leanexport_sha256, ref nanoda_sha256, nanoda_stack_size_bytes,
+            ref con_ron_sha256, con_ron_declarations_checked, ref leanchecker_paranoid_sha256,
+            ref axioms, ref receipt_blake3,
         } = *self;
 
         let parsed_depth_opt = verification_depth.as_deref().map(VerificationDepth::parse_strict).transpose()?;
         let parsed_authority_opt = statement_authority.as_deref().map(OptionBStatementAuthority::parse_strict).transpose()?;
+        if let Some(bound_hex) = certified_bound_blake3 {
+            let parsed_bound = decode_hex_32(bound_hex, "certified_bound_blake3")?;
+            if parsed_bound == [0u8; 32] {
+                return Err(ReleaseDenial::new("E_RELEASE_RECEIPT_ZERO_BOUND_DIGEST", "certified_bound_blake3 must be non-zero"));
+            }
+            if *bound_hex != hex32(&parsed_bound) {
+                return Err(ReleaseDenial::new("E_RELEASE_INVALID_HEX_DIGEST", "certified_bound_blake3 must be canonical 64 lowercase hex chars"));
+            }
+        }
 
         let ReleasePolicy {
             ref expected_trust_model,
@@ -697,7 +605,7 @@ impl UntrustedReceipt {
         let _ = decode_hex_32(export_blake3, "export_blake3")?;
         let _ = decode_hex_32(receipt_blake3, "receipt_blake3")?;
 
-        let recomputed = compute_receipt_blake3_with_metadata(
+        let recomputed = compute_receipt_blake3_with_bound(
             ReceiptDigestInput {
                 schema,
                 subject_kind,
@@ -719,6 +627,7 @@ impl UntrustedReceipt {
             },
             parsed_depth_opt,
             parsed_authority_opt,
+            certified_bound_blake3.as_deref(),
         );
         if recomputed != *receipt_blake3 {
             return Err(ReleaseDenial::new(
@@ -753,6 +662,7 @@ impl UntrustedReceipt {
             trust_model: trust_model.clone(),
             verification_depth: parsed_depth_opt.unwrap_or(VerificationDepth::StatementChecked),
             statement_authority: parsed_authority_opt,
+            certified_bound_blake3: certified_bound_blake3.clone(),
             artifact_blake3: parsed_artifact,
             claim_id: parsed_claim,
             source_closure_blake3: source_closure_blake3.clone(),
@@ -917,6 +827,7 @@ impl ReleaseReceipt {
             trust_model,
             verification_depth,
             statement_authority,
+            certified_bound_blake3,
             artifact_blake3,
             claim_id,
             source_closure_blake3,
@@ -946,6 +857,7 @@ impl ReleaseReceipt {
             trust_model,
             verification_depth: depth,
             statement_authority: auth,
+            certified_bound_blake3,
             artifact_blake3,
             claim_id,
             source_closure_blake3,
@@ -1005,6 +917,7 @@ mod lms_receipt_tests {
             trust_model: policy.expected_trust_model,
             verification_depth: None,
             statement_authority: None,
+            certified_bound_blake3: None,
             artifact_blake3: artifact_hex,
             claim_id: claim_hex,
             source_closure_blake3: source_hex,
@@ -1179,5 +1092,99 @@ mod lms_receipt_tests {
             .revalidate_against(&policy_consumer, artifact, claim)
             .expect_err("forged statement_authority MUST fail closed");
         assert_eq!(err_forged.code, "E_RELEASE_RECEIPT_TAMPERED");
+    }
+
+    #[test]
+    fn certified_bound_blake3_is_committed_in_receipt_blake3_and_tamper_killed() {
+        let policy = ReleasePolicy::pinned_435_consumer_only();
+        let artifact = *blake3::hash(b"bound-commit-artifact").as_bytes();
+        let claim = *blake3::hash(b"bound-commit-claim").as_bytes();
+        let bound_hex = hex32(blake3::hash(b"bound-commit-canonical").as_bytes());
+
+        let mut r_bound = sample_untrusted_receipt(artifact, claim);
+        r_bound.subject_kind = "option_b_verified_export".to_string();
+        r_bound.verification_depth = Some(VerificationDepth::SpecVerified.as_str().to_string());
+        r_bound.statement_authority = Some(OptionBStatementAuthority::ConsumerGenerated.as_str().to_string());
+        r_bound.certified_bound_blake3 = Some(bound_hex.clone());
+        fn digest_input(r: &UntrustedReceipt) -> ReceiptDigestInput<'_> {
+            ReceiptDigestInput {
+                schema: &r.schema,
+                subject_kind: &r.subject_kind,
+                trust_model: &r.trust_model,
+                artifact_blake3: &r.artifact_blake3,
+                claim_id: &r.claim_id,
+                source_closure_blake3: &r.source_closure_blake3,
+                base_closure_blake3: &r.base_closure_blake3,
+                export_blake3: &r.export_blake3,
+                lean_binary_sha256: &r.lean_binary_sha256,
+                libleanshared_sha256: &r.libleanshared_sha256,
+                leanexport_sha256: &r.leanexport_sha256,
+                nanoda_sha256: &r.nanoda_sha256,
+                nanoda_stack_size_bytes: r.nanoda_stack_size_bytes,
+                con_ron_sha256: &r.con_ron_sha256,
+                con_ron_declarations_checked: r.con_ron_declarations_checked,
+                leanchecker_paranoid_sha256: &r.leanchecker_paranoid_sha256,
+                axioms: &r.axioms,
+            }
+        }
+        let r_without_digest = compute_receipt_blake3_with_metadata(
+            digest_input(&r_bound),
+            Some(VerificationDepth::SpecVerified),
+            Some(OptionBStatementAuthority::ConsumerGenerated),
+        );
+        r_bound.receipt_blake3 = compute_receipt_blake3_with_bound(
+            digest_input(&r_bound),
+            Some(VerificationDepth::SpecVerified),
+            Some(OptionBStatementAuthority::ConsumerGenerated),
+            Some(&bound_hex),
+        );
+        assert_ne!(
+            r_bound.receipt_blake3, r_without_digest,
+            "certified_bound_blake3 MUST alter receipt_blake3"
+        );
+
+        let validated = r_bound
+            .revalidate_against(&policy, artifact, claim)
+            .expect("bound-committed receipt passes revalidation");
+        assert_eq!(validated.certified_bound_blake3(), Some(bound_hex.as_str()));
+
+        // Round-trip through ReleaseReceipt::Serialize -> JSON -> UntrustedReceipt
+        let live_rcpt = ReleaseReceipt::from_untrusted_for_test(r_bound.clone());
+        assert_eq!(live_rcpt.certified_bound_blake3(), Some(bound_hex.as_str()));
+        let json = serde_json::to_string(&live_rcpt).expect("serialize ReleaseReceipt");
+        let decoded: UntrustedReceipt = serde_json::from_str(&json).expect("decode UntrustedReceipt");
+        assert_eq!(
+            decoded
+                .revalidate_against(&policy, artifact, claim)
+                .expect("round-trip valid")
+                .certified_bound_blake3(),
+            Some(bound_hex.as_str())
+        );
+
+        // Tampering bound digest, stripping it, or attaching it to a None receipt fails closed!
+        let mut tampered_bound = r_bound.clone();
+        tampered_bound.certified_bound_blake3 = Some(hex32(blake3::hash(b"forged-bound").as_bytes()));
+        assert_eq!(
+            tampered_bound.revalidate_against(&policy, artifact, claim).unwrap_err().code,
+            "E_RELEASE_RECEIPT_TAMPERED"
+        );
+        let mut stripped_bound = r_bound.clone();
+        stripped_bound.certified_bound_blake3 = None;
+        assert_eq!(
+            stripped_bound.revalidate_against(&policy, artifact, claim).unwrap_err().code,
+            "E_RELEASE_RECEIPT_TAMPERED"
+        );
+        let mut zero_bound = r_bound.clone();
+        zero_bound.certified_bound_blake3 = Some("0".repeat(64));
+        assert_eq!(
+            zero_bound.revalidate_against(&policy, artifact, claim).unwrap_err().code,
+            "E_RELEASE_RECEIPT_ZERO_BOUND_DIGEST"
+        );
+        let mut upper_bound = r_bound;
+        upper_bound.certified_bound_blake3 = Some(bound_hex.to_ascii_uppercase());
+        assert_eq!(
+            upper_bound.revalidate_against(&policy, artifact, claim).unwrap_err().code,
+            "E_RELEASE_INVALID_HEX_DIGEST"
+        );
     }
 }

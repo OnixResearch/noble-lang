@@ -1,6 +1,6 @@
 {
   "schema": "noble-vermilion-full-tcb-receipt/v1",
-  "base_commit": "ca560d77d2b56bdfee19b7583eb7487894c8b198",
+  "base_commit": "ef4b52235af15e834e90d8c4fc530d5dd1392142",
   "vermilion_rev": "e73578c7cc307cfd333f506ac2b0ab063e3bdd3a",
   "pipeline": "5-stage Vermilion (rust_verify VIR -> vermilion_direct -> vrml_gen -> vrml_check -> vrml_sync + vrml_check --twin-check #vrml_audit)",
   "permitted_axioms": [
@@ -9,7 +9,7 @@
     "Quot.sound"
   ],
   "summary": {
-    "userland_elf_core_6mod": {
+    "userland_elf_core_7mod": {
       "status": "fully_verified_lean4_kernel_checked",
       "all_target_modules_fully_verified": true,
       "audit_passed": true,
@@ -17,34 +17,34 @@
       "rung_winner_counts": {
         "bitvec_arith": 4,
         "clip_nlinarith": 1,
-        "datatype_cases": 3,
-        "grind": 325,
+        "datatype_cases": 9,
+        "grind": 362,
         "omega": 29,
         "quant_saturate": 108,
         "scalar_saturate": 1,
         "simp_all": 2,
         "simp_disch_omega": 19,
-        "split_ifs": 1,
+        "split_ifs": 3,
         "split_ifs_hyps": 5,
         "subst_bits": 1
       },
       "target_summary": {
-        "target_modules": 6,
-        "modules_coverage_ok": 6,
+        "target_modules": 7,
+        "modules_coverage_ok": 7,
         "modules_coverage_failed": 0,
-        "lowered_functions": 118,
-        "zero_obligation_consts": 18,
-        "obligation_bearing_functions": 100,
+        "lowered_functions": 135,
+        "zero_obligation_consts": 20,
+        "obligation_bearing_functions": 115,
         "refused_functions": 0,
-        "functions_with_obligations": 100,
-        "total_obligations": 885,
-        "passed_obligations": 885,
+        "functions_with_obligations": 115,
+        "total_obligations": 997,
+        "passed_obligations": 997,
         "failed_obligations": 0,
-        "audited_verified_functions_count": 100,
-        "audited_verified_obligations_count": 885
+        "audited_verified_functions_count": 115,
+        "audited_verified_obligations_count": 997
       }
     },
-    "full_core_11mod": {
+    "full_core_12mod": {
       "status": "fully_verified_lean4_kernel_checked",
       "all_target_modules_fully_verified": true,
       "audit_passed": true,
@@ -53,32 +53,32 @@
         "bitvec_arith": 32,
         "bitvec_bitwise": 13,
         "clip_nlinarith": 1,
-        "datatype_cases": 20,
-        "grind": 690,
+        "datatype_cases": 26,
+        "grind": 727,
         "omega": 54,
         "quant_saturate": 158,
         "scalar_saturate": 1,
         "simp_all": 14,
         "simp_disch_omega": 40,
         "simp_omega": 6,
-        "split_ifs": 10,
+        "split_ifs": 12,
         "split_ifs_hyps": 17,
         "subst_bits": 2
       },
       "target_summary": {
-        "target_modules": 11,
-        "modules_coverage_ok": 11,
+        "target_modules": 12,
+        "modules_coverage_ok": 12,
         "modules_coverage_failed": 0,
-        "lowered_functions": 270,
-        "zero_obligation_consts": 36,
-        "obligation_bearing_functions": 234,
+        "lowered_functions": 287,
+        "zero_obligation_consts": 38,
+        "obligation_bearing_functions": 249,
         "refused_functions": 0,
-        "functions_with_obligations": 234,
-        "total_obligations": 2353,
-        "passed_obligations": 2353,
+        "functions_with_obligations": 249,
+        "total_obligations": 2465,
+        "passed_obligations": 2465,
         "failed_obligations": 0,
-        "audited_verified_functions_count": 234,
-        "audited_verified_obligations_count": 2353
+        "audited_verified_functions_count": 249,
+        "audited_verified_obligations_count": 2465
       }
     }
   },
@@ -88,6 +88,7 @@
     "all_target_modules_fully_verified": true,
     "module_roster": {
       "expected": [
+        "wx_hotswap_core",
         "admission_core",
         "linked_window_core",
         "npkg_header_core",
@@ -96,6 +97,7 @@
         "interval_math"
       ],
       "reported": [
+        "wx_hotswap_core",
         "admission_core",
         "linked_window_core",
         "npkg_header_core",
@@ -128,19 +130,20 @@
       "rung_winner_counts": {
         "bitvec_arith": 4,
         "clip_nlinarith": 1,
-        "datatype_cases": 3,
-        "grind": 325,
+        "datatype_cases": 9,
+        "grind": 362,
         "omega": 29,
         "quant_saturate": 108,
         "scalar_saturate": 1,
         "simp_all": 2,
         "simp_disch_omega": 19,
-        "split_ifs": 1,
+        "split_ifs": 3,
         "split_ifs_hyps": 5,
         "subst_bits": 1
       },
       "modules_measured": [],
       "modules_unmeasured": [
+        "wx_hotswap_core",
         "admission_core",
         "linked_window_core",
         "npkg_header_core",
@@ -167,25 +170,124 @@
     "whole_crate_lowering": {
       "frontend_exit_code": 0,
       "lowering_exit_code": 0,
-      "lowered_functions": 118,
+      "lowered_functions": 135,
       "refused_functions": 0
     },
     "target_summary": {
-      "target_modules": 6,
-      "modules_coverage_ok": 6,
+      "target_modules": 7,
+      "modules_coverage_ok": 7,
       "modules_coverage_failed": 0,
-      "lowered_functions": 118,
-      "zero_obligation_consts": 18,
-      "obligation_bearing_functions": 100,
+      "lowered_functions": 135,
+      "zero_obligation_consts": 20,
+      "obligation_bearing_functions": 115,
       "refused_functions": 0,
-      "functions_with_obligations": 100,
-      "total_obligations": 885,
-      "passed_obligations": 885,
+      "functions_with_obligations": 115,
+      "total_obligations": 997,
+      "passed_obligations": 997,
       "failed_obligations": 0,
-      "audited_verified_functions_count": 100,
-      "audited_verified_obligations_count": 885
+      "audited_verified_functions_count": 115,
+      "audited_verified_obligations_count": 997
     },
     "modules": [
+      {
+        "module": "wx_hotswap_core",
+        "module_path": "crates/noble-pcc-elf-core/src/wx_hotswap_core.rs",
+        "artifacts_present": true,
+        "source_counts": {
+          "spec_fns": 11,
+          "proof_fns": 4,
+          "exec_fns": 8
+        },
+        "lowering_exit_code": 0,
+        "gen_exit_code": 0,
+        "check_exit_code": 0,
+        "audit_exit_code": 0,
+        "lowered_functions": 17,
+        "zero_obligation_consts": 2,
+        "obligation_bearing_functions": 15,
+        "refused_functions": 0,
+        "total_obligations": 112,
+        "passed_obligations": 112,
+        "failed_obligations": 0,
+        "audited_verified_functions_count": 15,
+        "audited_verified_obligations_count": 112,
+        "functions_with_obligations": 15,
+        "audit_passed": true,
+        "check_complete": true,
+        "rung_hints_state": "incomplete",
+        "smt_rung_winner_obligations": 0,
+        "rung_winner_counts": {
+          "datatype_cases": 6,
+          "grind": 37,
+          "split_ifs": 2
+        },
+        "verified_functions": [
+          {
+            "function": "lib.wx_hotswap_core.check_perm_is_rw_nx",
+            "obligations": 2
+          },
+          {
+            "function": "lib.wx_hotswap_core.check_perm_is_rx_clean",
+            "obligations": 2
+          },
+          {
+            "function": "lib.wx_hotswap_core.impl__1.clone",
+            "obligations": 1
+          },
+          {
+            "function": "lib.wx_hotswap_core.impl__15.clone",
+            "obligations": 1
+          },
+          {
+            "function": "lib.wx_hotswap_core.impl__8.clone",
+            "obligations": 1
+          },
+          {
+            "function": "lib.wx_hotswap_core.lemma_wx_disjoint_range_transfer",
+            "obligations": 1
+          },
+          {
+            "function": "lib.wx_hotswap_core.lemma_wx_hotswap_monotone_generation",
+            "obligations": 4
+          },
+          {
+            "function": "lib.wx_hotswap_core.lemma_wx_never_writable_and_executable",
+            "obligations": 2
+          },
+          {
+            "function": "lib.wx_hotswap_core.lemma_wx_revoked_cannot_execute",
+            "obligations": 4
+          },
+          {
+            "function": "lib.wx_hotswap_core.validate_wx_slot_geometry",
+            "obligations": 18
+          },
+          {
+            "function": "lib.wx_hotswap_core.wx_begin_stage",
+            "obligations": 4
+          },
+          {
+            "function": "lib.wx_hotswap_core.wx_can_execute",
+            "obligations": 10
+          },
+          {
+            "function": "lib.wx_hotswap_core.wx_commit_hotswap",
+            "obligations": 50
+          },
+          {
+            "function": "lib.wx_hotswap_core.wx_mark_tlb_flushed",
+            "obligations": 4
+          },
+          {
+            "function": "lib.wx_hotswap_core.wx_seal_rx_after_verify",
+            "obligations": 8
+          }
+        ],
+        "unverified_functions": [],
+        "refusals": [],
+        "coverage_ok": true,
+        "coverage_failures": []
+      },
       {
         "module": "admission_core",
         "module_path": "crates/noble-pcc-elf-core/src/admission_core.rs",
@@ -836,6 +938,7 @@
     "all_target_modules_fully_verified": true,
     "module_roster": {
       "expected": [
+        "wx_hotswap_core",
         "admission_core",
         "linked_window_core",
         "npkg_header_core",
@@ -849,6 +952,7 @@
         "sip_loader"
       ],
       "reported": [
+        "wx_hotswap_core",
         "admission_core",
         "linked_window_core",
         "npkg_header_core",
@@ -887,20 +991,21 @@
         "bitvec_arith": 32,
         "bitvec_bitwise": 13,
         "clip_nlinarith": 1,
-        "datatype_cases": 20,
-        "grind": 690,
+        "datatype_cases": 26,
+        "grind": 727,
         "omega": 54,
         "quant_saturate": 158,
         "scalar_saturate": 1,
         "simp_all": 14,
         "simp_disch_omega": 40,
         "simp_omega": 6,
-        "split_ifs": 10,
+        "split_ifs": 12,
         "split_ifs_hyps": 17,
         "subst_bits": 2
       },
       "modules_measured": [],
       "modules_unmeasured": [
+        "wx_hotswap_core",
         "admission_core",
         "linked_window_core",
         "npkg_header_core",
@@ -932,25 +1037,124 @@
     "whole_crate_lowering": {
       "frontend_exit_code": 0,
       "lowering_exit_code": 0,
-      "lowered_functions": 372,
+      "lowered_functions": 389,
       "refused_functions": 0
     },
     "target_summary": {
-      "target_modules": 11,
-      "modules_coverage_ok": 11,
+      "target_modules": 12,
+      "modules_coverage_ok": 12,
       "modules_coverage_failed": 0,
-      "lowered_functions": 270,
-      "zero_obligation_consts": 36,
-      "obligation_bearing_functions": 234,
+      "lowered_functions": 287,
+      "zero_obligation_consts": 38,
+      "obligation_bearing_functions": 249,
       "refused_functions": 0,
-      "functions_with_obligations": 234,
-      "total_obligations": 2353,
-      "passed_obligations": 2353,
+      "functions_with_obligations": 249,
+      "total_obligations": 2465,
+      "passed_obligations": 2465,
       "failed_obligations": 0,
-      "audited_verified_functions_count": 234,
-      "audited_verified_obligations_count": 2353
+      "audited_verified_functions_count": 249,
+      "audited_verified_obligations_count": 2465
     },
     "modules": [
+      {
+        "module": "wx_hotswap_core",
+        "module_path": "crates/noble-pcc-elf-core/src/wx_hotswap_core.rs",
+        "artifacts_present": true,
+        "source_counts": {
+          "spec_fns": 11,
+          "proof_fns": 4,
+          "exec_fns": 8
+        },
+        "lowering_exit_code": 0,
+        "gen_exit_code": 0,
+        "check_exit_code": 0,
+        "audit_exit_code": 0,
+        "lowered_functions": 17,
+        "zero_obligation_consts": 2,
+        "obligation_bearing_functions": 15,
+        "refused_functions": 0,
+        "total_obligations": 112,
+        "passed_obligations": 112,
+        "failed_obligations": 0,
+        "audited_verified_functions_count": 15,
+        "audited_verified_obligations_count": 112,
+        "functions_with_obligations": 15,
+        "audit_passed": true,
+        "check_complete": true,
+        "rung_hints_state": "incomplete",
+        "smt_rung_winner_obligations": 0,
+        "rung_winner_counts": {
+          "datatype_cases": 6,
+          "grind": 37,
+          "split_ifs": 2
+        },
+        "verified_functions": [
+          {
+            "function": "lib.wx_hotswap_core.check_perm_is_rw_nx",
+            "obligations": 2
+          },
+          {
+            "function": "lib.wx_hotswap_core.check_perm_is_rx_clean",
+            "obligations": 2
+          },
+          {
+            "function": "lib.wx_hotswap_core.impl__1.clone",
+            "obligations": 1
+          },
+          {
+            "function": "lib.wx_hotswap_core.impl__15.clone",
+            "obligations": 1
+          },
+          {
+            "function": "lib.wx_hotswap_core.impl__8.clone",
+            "obligations": 1
+          },
+          {
+            "function": "lib.wx_hotswap_core.lemma_wx_disjoint_range_transfer",
+            "obligations": 1
+          },
+          {
+            "function": "lib.wx_hotswap_core.lemma_wx_hotswap_monotone_generation",
+            "obligations": 4
+          },
+          {
+            "function": "lib.wx_hotswap_core.lemma_wx_never_writable_and_executable",
+            "obligations": 2
+          },
+          {
+            "function": "lib.wx_hotswap_core.lemma_wx_revoked_cannot_execute",
+            "obligations": 4
+          },
+          {
+            "function": "lib.wx_hotswap_core.validate_wx_slot_geometry",
+            "obligations": 18
+          },
+          {
+            "function": "lib.wx_hotswap_core.wx_begin_stage",
+            "obligations": 4
+          },
+          {
+            "function": "lib.wx_hotswap_core.wx_can_execute",
+            "obligations": 10
+          },
+          {
+            "function": "lib.wx_hotswap_core.wx_commit_hotswap",
+            "obligations": 50
+          },
+          {
+            "function": "lib.wx_hotswap_core.wx_mark_tlb_flushed",
+            "obligations": 4
+          },
+          {
+            "function": "lib.wx_hotswap_core.wx_seal_rx_after_verify",
+            "obligations": 8
+          }
+        ],
+        "unverified_functions": [],
+        "refusals": [],
+        "coverage_ok": true,
+        "coverage_failures": []
+      },
       {
         "module": "admission_core",
         "module_path": "crates/noble-pcc-elf-core/src/admission_core.rs",
