@@ -1,0 +1,24 @@
+[package]
+name = "noble-workflow-tools"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Rust CLI suite for Noble workflow pipelines and standalone NSSA tools: Lean byte extraction, Levenshtein reports/charts, RSI factory & proof oracle, loopback-only sandbox/WAN mesh, RTL Verilog lowering, eBPF XDP lowering, firewall specialization, Micromega hint cuts, and post-quantum LMS ship checks."
+
+[lints]
+workspace = true
+
+[lib]
+name = "noble_workflow_tools"
+path = "src/lib.rs"
+
+[[bin]]
+name = "noble-workflow-tools"
+path = "src/main.rs"
+
+[dependencies]
+blake3.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+noble-spec-dossier = { path = "../noble-spec-dossier" }
+noble-verify-core = { path = "../noble-verify-core" }

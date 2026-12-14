@@ -147,15 +147,16 @@ let prologue =
   "set -eu; "
   ++ "REPO=\"${NOBLE_REPO_ROOT:-$PWD}\"; cd \"$REPO\"; "
   ++ "OUT_ROOT=\"${NOBLE_SYNTH_OUT_DIR:-artifacts/noble-synth-rsi-fleet}\"; "
-  ++ "BUN=\"${NOBLE_BUN_BIN:-bun}\"; "
-  ++ "if ! command -v \"$BUN\" >/dev/null 2>&1 && [ -x /nix/store/ffgyf7g2n4gbhi1zgbcphssivfah1c4s-bun-1.3.10/bin/bun ]; then "
-  ++ "  BUN=/nix/store/ffgyf7g2n4gbhi1zgbcphssivfah1c4s-bun-1.3.10/bin/bun; "
+  ++ "NWT=\"${NOBLE_WORKFLOW_TOOLS_BIN:-noble-workflow-tools}\"; "
+  ++ "if ! command -v \"$NWT\" >/dev/null 2>&1; then "
+  ++ "  if [ -x \"$REPO/target/release/noble-workflow-tools\" ]; then NWT=\"$REPO/target/release/noble-workflow-tools\"; "
+  ++ "  elif [ -x \"$REPO/target/debug/noble-workflow-tools\" ]; then NWT=\"$REPO/target/debug/noble-workflow-tools\"; fi; "
   ++ "fi; "
   ++ "mkdir -p \"$OUT_ROOT\"; "
 in
 
 let synth = fun args =>
-  prologue ++ "\"$BUN\" tools/noble-rsi-factory/noble-synth-rsi.mjs " ++ args
+  prologue ++ "\"$NWT\" rsi-factory synth " ++ args
 in
 
 (

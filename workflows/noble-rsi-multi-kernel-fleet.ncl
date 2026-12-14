@@ -134,15 +134,16 @@ let prologue =
   ++ "OUT_ROOT=\"${NOBLE_RSI_FLEET_OUT_DIR:-artifacts/noble-rsi-multi-kernel-fleet}\"; "
   ++ "SLOT_DIR=\"${NOBLE_RSI_FLEET_SLOT_DIR:-$OUT_ROOT/slot}\"; "
   ++ "LEDGER_PATH=\"${NOBLE_RSI_FLEET_LEDGER_PATH:-$OUT_ROOT/ledger.jsonl}\"; "
-  ++ "BUN=\"${NOBLE_BUN_BIN:-bun}\"; "
-  ++ "if ! command -v \"$BUN\" >/dev/null 2>&1 && [ -x /nix/store/ffgyf7g2n4gbhi1zgbcphssivfah1c4s-bun-1.3.10/bin/bun ]; then "
-  ++ "  BUN=/nix/store/ffgyf7g2n4gbhi1zgbcphssivfah1c4s-bun-1.3.10/bin/bun; "
+  ++ "NWT=\"${NOBLE_WORKFLOW_TOOLS_BIN:-noble-workflow-tools}\"; "
+  ++ "if ! command -v \"$NWT\" >/dev/null 2>&1; then "
+  ++ "  if [ -x \"$REPO/target/release/noble-workflow-tools\" ]; then NWT=\"$REPO/target/release/noble-workflow-tools\"; "
+  ++ "  elif [ -x \"$REPO/target/debug/noble-workflow-tools\" ]; then NWT=\"$REPO/target/debug/noble-workflow-tools\"; fi; "
   ++ "fi; "
   ++ "mkdir -p \"$OUT_ROOT\"; "
 in
 
 let fleet = fun args =>
-  prologue ++ "\"$BUN\" tools/noble-rsi-factory/multi-kernel-fleet.mjs " ++ args
+  prologue ++ "\"$NWT\" rsi-factory fleet " ++ args
 in
 
 # Reusable 5-Lock Kernel Track Builder (13 nodes, 48 ports per track):

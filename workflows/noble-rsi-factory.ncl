@@ -164,50 +164,51 @@ let prologue =
   ++ "LEDGER_PATH=\"${NOBLE_RSI_LEDGER_PATH:-$OUT_ROOT/ledger.jsonl}\"; "
   ++ "BASELINE=\"${NOBLE_RSI_BASELINE:-wave15_poly1305_mac}\"; "
   ++ "CANDIDATE=\"${NOBLE_RSI_CANDIDATE:-wave16_poly1305_fast}\"; "
-  ++ "BUN=\"${NOBLE_BUN_BIN:-bun}\"; "
-  ++ "if ! command -v \"$BUN\" >/dev/null 2>&1 && [ -x /nix/store/ffgyf7g2n4gbhi1zgbcphssivfah1c4s-bun-1.3.10/bin/bun ]; then "
-  ++ "  BUN=/nix/store/ffgyf7g2n4gbhi1zgbcphssivfah1c4s-bun-1.3.10/bin/bun; "
+  ++ "NWT=\"${NOBLE_WORKFLOW_TOOLS_BIN:-noble-workflow-tools}\"; "
+  ++ "if ! command -v \"$NWT\" >/dev/null 2>&1; then "
+  ++ "  if [ -x \"$REPO/target/release/noble-workflow-tools\" ]; then NWT=\"$REPO/target/release/noble-workflow-tools\"; "
+  ++ "  elif [ -x \"$REPO/target/debug/noble-workflow-tools\" ]; then NWT=\"$REPO/target/debug/noble-workflow-tools\"; fi; "
   ++ "fi; "
   ++ "mkdir -p \"$OUT_ROOT\"; "
 in
 
 let stage1_fast_kill_cmd =
   prologue
-  ++ "\"$BUN\" tools/noble-rsi-factory/stage1-fast-kill.mjs "
+  ++ "\"$NWT\" rsi-factory stage1-fast-kill "
   ++ "--out-dir \"$OUT_ROOT\" --baseline \"$BASELINE\" --candidate \"$CANDIDATE\""
 in
 
 let stage2_verify_and_subsume_cmd =
   prologue
-  ++ "\"$BUN\" tools/noble-rsi-factory/stage2-verify-subsume.mjs "
+  ++ "\"$NWT\" rsi-factory stage2-verify-subsume "
   ++ "--out-dir \"$OUT_ROOT\" --baseline \"$BASELINE\" --candidate \"$CANDIDATE\""
 in
 
 let stage3_zen5_bench_cmd =
   prologue
-  ++ "\"$BUN\" tools/noble-rsi-factory/stage3-zen5-bench.mjs "
+  ++ "\"$NWT\" rsi-factory stage3-zen5-bench "
   ++ "--out-dir \"$OUT_ROOT\" --baseline \"$BASELINE\" --candidate \"$CANDIDATE\""
 in
 
 let evaluate_rsi_verdict_cmd =
   prologue
-  ++ "\"$BUN\" tools/noble-rsi-factory/evaluate-verdict.mjs --out-dir \"$OUT_ROOT\""
+  ++ "\"$NWT\" rsi-factory evaluate-verdict --out-dir \"$OUT_ROOT\""
 in
 
 let stage4_promote_and_log_cmd =
   prologue
-  ++ "\"$BUN\" tools/noble-rsi-factory/stage4-promote-and-log.mjs "
+  ++ "\"$NWT\" rsi-factory stage4-promote-and-log "
   ++ "--out-dir \"$OUT_ROOT\" --slot-dir \"$SLOT_DIR\" --ledger-path \"$LEDGER_PATH\""
 in
 
 let fail_closed_rsi_denied_cmd =
   prologue
-  ++ "\"$BUN\" tools/noble-rsi-factory/stage-deny.mjs --out-dir \"$OUT_ROOT\""
+  ++ "\"$NWT\" rsi-factory stage-deny --out-dir \"$OUT_ROOT\""
 in
 
 let fail_closed_fast_kill_denied_cmd =
   prologue
-  ++ "\"$BUN\" tools/noble-rsi-factory/stage-deny.mjs --out-dir \"$OUT_ROOT\" --stage 1"
+  ++ "\"$NWT\" rsi-factory stage-deny --out-dir \"$OUT_ROOT\" --stage 1"
 in
 
 (

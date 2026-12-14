@@ -61,11 +61,11 @@ let arms = ["scalar_ra", "scalar_so", "myers_ra", "myers_so", "driver"] in
     (config 6 "merge" "") & { merge_policy = "collect", merge_required_inputs = arms },
     run 7 ("ulimit -c 0; \"$o/bench\" \"$o/scalar_ra.so\" \"$o/scalar_so.so\" \"$o/myers_ra.so\" \"$o/myers_so.so\" "
       ++ "> \"$o/samples.csv\"; echo measured"),
-    run 8 "if bun verification/levenshtein/report.mjs \"$o\"; then echo complete; else echo denied; fi",
+    run 8 "if \"${NOBLE_WORKFLOW_TOOLS_BIN:-target/release/noble-workflow-tools}\" levenshtein-report \"$o\"; then echo complete; else echo denied; fi",
     (config 9 "condition" "") & { condition_branches = [
       { label = "pass", predicate = "contains:complete" }, { label = "fail", predicate = "contains:denied" },
     ] },
-    run 10 "bun verification/levenshtein/balls.mjs \"$o/report.json\" > \"$o/balls.html\"; echo rendered",
+    run 10 "\"${NOBLE_WORKFLOW_TOOLS_BIN:-target/release/noble-workflow-tools}\" levenshtein-balls \"$o/report.json\" > \"$o/balls.html\"; echo rendered",
     run 11 "echo 'incomplete Levenshtein evidence' >&2; exit 1",
     run 12 "cat \"$o/report.json\"",
   ],

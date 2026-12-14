@@ -1,0 +1,17 @@
+#![forbid(unsafe_code)]
+//! Unified Rust CLI & library for Noble's Lattice workflow stages and standalone NSSA tools.
+//!
+//! Strictly `#![forbid(unsafe_code)]`, zero lint suppressions, zero external crates beyond the
+//! workspace baseline (`blake3`, `serde`, `serde_json`, `noble-spec-dossier`, `noble-verify-core`).
+
+pub mod common;
+pub mod ebpf;
+pub mod extract_bytes;
+pub mod hints;
+pub mod levenshtein;
+pub mod proof_oracle;
+pub mod rsi_factory;
+pub mod rtl;
+pub mod sandbox;
+pub mod ship;
+pub mod specialize;
