@@ -81,6 +81,8 @@ if grep -rnE '^[[:space:]]*#\[allow\(' \
   crates/noble-lower/src/bp_o1_dispatch.rs \
   crates/noble-lower/src/store_world_regalloc.rs \
   crates/noble-lower/src/store_world_superopt.rs \
+  crates/noble-lower/src/x86_typed.rs \
+  crates/noble-lower/tests/x86_typed_differential.rs \
   crates/noble-lower/src/bin/noble-multi-isa.rs \
   2>/dev/null; then
   fail "Found forbidden #[allow(...)] attribute in hardened TCB/compiler Rust modules"

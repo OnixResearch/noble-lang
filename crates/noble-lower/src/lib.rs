@@ -36,6 +36,7 @@ pub mod unikernel_mesh;
 pub mod unikernel_net;
 pub mod unikernel_os;
 pub mod unikernel_resp;
+pub mod x86_typed;
 
 pub use noble_pcc::pcc_elf;
 pub use noble_pcc_legacy::{pcc_mem, refinement_store, verify_elf};

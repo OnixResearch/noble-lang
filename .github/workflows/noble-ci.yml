@@ -489,6 +489,22 @@ jobs:
       - name: Run noble-ci-gates unit and live control tests
         run: cargo test --locked -p noble-ci-gates
 
+      - name: Run Lean 4.35 <-> Rust typed x86-64 encoding differential gate (x86_typed_differential)
+        env:
+          NOBLE_REQUIRE_LEAN_DIFF: "1"
+          NOBLE_LEAN_BIN: ${{ runner.temp }}/lean/bin/lean
+        run: |
+          set -euo pipefail
+          out="$(cargo test --locked -p noble-lower --test x86_typed_differential -- --nocapture 2>&1 | tee /dev/stderr)"
+          if ! printf '%s\n' "$out" | grep -qE 'test result: ok\. 5 passed; 0 failed; 0 ignored;'; then
+            echo "ERROR: x86_typed_differential did not execute with exact '5 passed; 0 failed; 0 ignored;'" >&2
+            exit 1
+          fi
+          if ! printf '%s\n' "$out" | grep -q '\[x86_typed_differential\] LIVE Lean 4.35 PASS:'; then
+            echo "ERROR: live Lean 4.35 differential encoding proof receipt missing" >&2
+            exit 1
+          fi
+
       - name: Recompute and check verification/baseline-manifest.json across all 6 routes (with real Verify must_reject replay)
         run: |
           target/release/noble-ci-gates baseline-manifest \
