@@ -16,10 +16,12 @@ use noble_pcc::pqc_lms::{
     LmsSignature, LMS_DOSSIER_APPROVAL_SIGNATURE_KIND,
 };
 use noble_pcc::release::{
-    ReleasePolicy, UntrustedReceipt, RELEASE_NANODA_STACK_BYTES, RELEASE_PERMITTED_AXIOMS,
-    RELEASE_TRUST_MODEL,
+    ReleasePolicy, ReleaseReceipt, UntrustedReceipt, RELEASE_NANODA_STACK_BYTES,
+    RELEASE_PERMITTED_AXIOMS, RELEASE_TRUST_MODEL,
 };
 use serde::{Deserialize, Serialize};
+
+use crate::bound::{CertifiedBoundSpec, CertifiedExecutionBound};
 
 use crate::live_replay_so::{
     replay_symbol_option_b_export, verify_pinned_replay_kernels, PackageSoLiveReplayConfig,
@@ -203,6 +205,10 @@ pub struct VerifiedSymbolReceiptEntry {
     replayed_export_blake3: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     replayed_target_theorem: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    certified_bound_blake3: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    proven_execution_bound: Option<CertifiedExecutionBound>,
 }
 
 impl VerifiedSymbolReceiptEntry {
@@ -218,6 +224,8 @@ impl VerifiedSymbolReceiptEntry {
     pub const fn per_symbol_lms_authenticated(&self) -> bool { self.per_symbol_lms_authenticated }
     pub const fn live_replayed(&self) -> bool { self.live_replayed }
     pub const fn nanoda_declarations_checked(&self) -> Option<usize> { self.nanoda_declarations_checked }
+    pub fn certified_bound_blake3(&self) -> Option<&str> { self.certified_bound_blake3.as_deref() }
+    pub fn proven_execution_bound(&self) -> Option<&CertifiedExecutionBound> { self.proven_execution_bound.as_ref() }
 }
 
 /// Sealed multi-symbol receipt bundle verdict summary (`Serialize` ONLY, ZERO `Deserialize`).
@@ -261,6 +269,7 @@ fn verify_symbol_receipt_bundle(
     exported_symbols: &BTreeMap<String, ([u8; 32], usize, u64)>,
     pubkey: &LmsPublicKey,
     mut live_replay: Option<(&PackageSoLiveReplayConfig, &mut VerifiedPinnedReplayKernels)>,
+    symbol_stack_bounds: Option<&BTreeMap<String, u64>>,
 ) -> Result<VerifiedSymbolReceiptsSummary, WitnessCheckError> {
     let parsed_val = parse_strict_json(
         raw_json,
@@ -514,6 +523,20 @@ fn verify_symbol_receipt_bundle(
                 None => (validated.con_ron_declarations_checked(), false, None, None, None, None),
             };
 
+        let sym_proven_bound = if sym_live_replayed && validated.certified_bound_blake3().is_some() {
+            let stack_bound_opt = symbol_stack_bounds
+                .and_then(|m| m.get(&symbol_name).copied())
+                .or_else(|| (exported_symbols.len() == 1).then_some(envelope_inputs.static_stack_bound_bytes));
+            match (stack_bound_opt, rep_thm.as_deref()) {
+                (Some(sb), Some(thm)) => Some(CertifiedExecutionBound::from_revalidated_store_world_stack(
+                    &validated, sb, thm,
+                )?),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
         verified_entries.push(VerifiedSymbolReceiptEntry {
             symbol_name,
             vaddr: sym_vaddr,
@@ -532,6 +555,8 @@ fn verify_symbol_receipt_bundle(
             leanchecker_paranoid_passed: par_ok,
             replayed_export_blake3: rep_exp_b3,
             replayed_target_theorem: rep_thm,
+            certified_bound_blake3: validated.certified_bound_blake3().map(ToOwned::to_owned),
+            proven_execution_bound: sym_proven_bound,
         });
     }
 
@@ -580,6 +605,52 @@ pub fn verify_package_so_with_live_replay(
     symbol_receipts_json: Option<&str>,
     live_replay: Option<&PackageSoLiveReplayConfig>,
 ) -> Result<VerifiedPackageSoWitness, WitnessCheckError> {
+    verify_package_so_with_live_replay_and_bounds(
+        so_bytes,
+        manifest_json,
+        pubkey,
+        symbol_override,
+        symbol_receipts_json,
+        live_replay,
+        None,
+        None,
+    )
+}
+
+/// Static/live `.so` verification binding a caller-supplied live consumer-generated
+/// [`ReleaseReceipt`] + [`CertifiedBoundSpec`] (fails closed on missing or mismatched
+/// `certified_bound_blake3` commitment — never swallows bound errors).
+pub fn verify_package_so_with_certified_bound(
+    so_bytes: &[u8],
+    manifest_json: &str,
+    pubkey: &LmsPublicKey,
+    symbol_override: Option<&str>,
+    symbol_receipts_json: Option<&str>,
+    live_replay: Option<&PackageSoLiveReplayConfig>,
+    certified: (&ReleaseReceipt, CertifiedBoundSpec),
+) -> Result<VerifiedPackageSoWitness, WitnessCheckError> {
+    verify_package_so_with_live_replay_and_bounds(
+        so_bytes,
+        manifest_json,
+        pubkey,
+        symbol_override,
+        symbol_receipts_json,
+        live_replay,
+        None,
+        Some(certified),
+    )
+}
+
+pub(crate) fn verify_package_so_with_live_replay_and_bounds(
+    so_bytes: &[u8],
+    manifest_json: &str,
+    pubkey: &LmsPublicKey,
+    symbol_override: Option<&str>,
+    symbol_receipts_json: Option<&str>,
+    live_replay: Option<&PackageSoLiveReplayConfig>,
+    symbol_stack_bounds: Option<&BTreeMap<String, u64>>,
+    certified_bound: Option<(&ReleaseReceipt, CertifiedBoundSpec)>,
+) -> Result<VerifiedPackageSoWitness, WitnessCheckError> {
     let mut verified_kernels = match live_replay {
         Some(cfg) => {
             if symbol_receipts_json.is_none() {
@@ -601,6 +672,7 @@ pub fn verify_package_so_with_live_replay(
             &audited.exported_symbols,
             pubkey,
             verified_kernels.as_mut().map(|(c, k)| (*c, k)),
+            symbol_stack_bounds,
         )?),
         None => None,
     };
@@ -610,7 +682,9 @@ pub fn verify_package_so_with_live_replay(
             "live replay requested but not every exported symbol was replayed",
         ));
     }
-    let verdict = build_package_verdict(schema_str, &inputs, audited, leaf_q, pubkey_b3, summary);
+    let verdict = build_package_verdict(
+        schema_str, &inputs, audited, leaf_q, pubkey_b3, summary, certified_bound,
+    )?;
     if verdict.admitted() || verdict.verified() {
         return Err(werr(
             "E_WITNESS_VERDICT_ESCALATION",

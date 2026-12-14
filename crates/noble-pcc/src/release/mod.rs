@@ -81,9 +81,11 @@ pub use option_b_stmt_builder::{
     OptionBTheoremShape, E_OPTION_B_REGALLOC_LINKED_STALE_FLAG_QUARANTINED,
 };
 pub use receipt::{
+    compute_certified_bound_blake3, compute_proven_bound_commitment,
     compute_receipt_blake3_with_depth, compute_receipt_blake3_with_metadata,
     FormatValidatedUnreplayed, ReleasePolicy, ReleaseReceipt, StatementAuthorityPolicy,
-    UntrustedReceipt, VerificationDepth, RELEASE_RECEIPT_SCHEMA,
+    UntrustedReceipt, VerificationDepth, CERTIFIED_BOUND_COMMITMENT_DOMAIN,
+    RELEASE_RECEIPT_SCHEMA,
 };
 
 pub use noble_verify_core::{

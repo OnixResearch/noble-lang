@@ -15,7 +15,7 @@ pub fn certify_store_world_export(
     certify_with_profile(req, nonvacuous_theorem_name).map(|(receipt, _)| receipt)
 }
 
-fn certify_with_profile(
+pub(super) fn certify_with_profile(
     req: &OptionBStandaloneRequest<'_>,
     nonvacuous_theorem_name: &str,
 ) -> Result<(noble_pcc::release::ReleaseReceipt, noble_pcc::release::spec_manifest::VerifiedSpecProfileManifest), WitnessCheckError> {
@@ -96,11 +96,13 @@ pub struct StoreWorldSymbolRequest<'a> {
 pub struct CertifiedStoreWorldSymbols<'a> {
     npkg_blake3: &'a str,
     receipts: BTreeMap<&'a str, noble_pcc::release::ReleaseReceipt>,
+    proven_execution_bounds: BTreeMap<&'a str, crate::CertifiedExecutionBound>,
 }
 
 impl CertifiedStoreWorldSymbols<'_> {
     pub fn npkg_blake3(&self) -> &str { self.npkg_blake3 }
     pub fn receipts(&self) -> &BTreeMap<&str, noble_pcc::release::ReleaseReceipt> { &self.receipts }
+    pub fn proven_execution_bounds(&self) -> &BTreeMap<&str, crate::CertifiedExecutionBound> { &self.proven_execution_bounds }
 }
 
 /// A separate, opt-in all-symbol proof path. A static witness is sufficient *input*:
@@ -118,34 +120,18 @@ pub fn certify_npkg_store_world<'a>(
         return Err(coverage());
     }
     let entries: BTreeMap<_, _> = bundle.symbols().iter().map(|s| (s.symbol_name(), s)).collect();
-    let mut receipts = BTreeMap::new();
+    let (mut receipts, mut proven_execution_bounds) = (BTreeMap::new(), BTreeMap::new());
     for symbol in pkg.symbols() {
-        let name = symbol.name();
-        let entry = entries.get(name).ok_or_else(coverage)?;
-        let input = consumers.get(name).ok_or_else(coverage)?;
+        let (name, entry, input) = (symbol.name(), entries.get(symbol.name()).ok_or_else(coverage)?, consumers.get(symbol.name()).ok_or_else(coverage)?);
         let req = &input.request;
         let mismatch = || werr("E_NPKG_PROOF_MISMATCH", format!("consumer proof for `{name}` disagrees with packaged symbol, profile or receipt"));
-        if symbol.slice_blake3() != req.expected_artifact_blake3
-            || entry.artifact_blake3() != symbol.slice_blake3()
-            || entry.size_bytes() != req.artifact_len
-            || usize::try_from(symbol.size()).ok() != Some(req.artifact_len)
-        {
-            return Err(mismatch());
-        }
+        if symbol.slice_blake3() != req.expected_artifact_blake3 || entry.artifact_blake3() != symbol.slice_blake3() || entry.size_bytes() != req.artifact_len || usize::try_from(symbol.size()).ok() != Some(req.artifact_len) { return Err(mismatch()); }
         let (receipt, profile) = certify_with_profile(req, input.nonvacuous_theorem)?;
-        if entry.receipt_blake3() != receipt.receipt_blake3()
-            || entry.claim_id() != receipt.claim_id()
-            || entry.spec_id() != encode_hex(profile.spec_id())
-            || entry.abi_id() != encode_hex(profile.abi_id())
-            || entry.abi_id() != pkg.abi_id()
-            || pkg.contract_id() != encode_hex(profile.contract_id())
-            || entry.stmt_blake3() != encode_hex(profile.target_theorem_ast_blake3())
-            || u64::from(symbol.stack_bound()) != profile.max_stack_bytes()
-        {
-            return Err(mismatch());
-        }
+        if entry.receipt_blake3() != receipt.receipt_blake3() || entry.claim_id() != receipt.claim_id() || entry.spec_id() != encode_hex(profile.spec_id()) || entry.abi_id() != encode_hex(profile.abi_id()) || entry.abi_id() != pkg.abi_id() || pkg.contract_id() != encode_hex(profile.contract_id()) || entry.stmt_blake3() != encode_hex(profile.target_theorem_ast_blake3()) || u64::from(symbol.stack_bound()) != profile.max_stack_bytes() { return Err(mismatch()); }
+        let bound = crate::CertifiedExecutionBound::from_store_world_stack_receipt(&receipt, profile.max_stack_bytes(), req.target_theorem)?;
         receipts.insert(name, receipt);
+        proven_execution_bounds.insert(name, bound);
     }
     if receipts.len() != count { return Err(coverage()); }
-    Ok(CertifiedStoreWorldSymbols { npkg_blake3: pkg.npkg_blake3(), receipts })
+    Ok(CertifiedStoreWorldSymbols { npkg_blake3: pkg.npkg_blake3(), receipts, proven_execution_bounds })
 }

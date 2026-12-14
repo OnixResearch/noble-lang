@@ -521,24 +521,23 @@ fn audit_so_exec_zero_unverified(
     Ok(AuditedSoExec { verified_text_bytes, trailing_padding_bytes, exec_vaddr, pt_load_count: pt_loads.len(), dt_needed_count: dyn_meta.dt_needed, exported_symbols })
 }
 
-/// Derive receipt-backed execution metadata ONLY from a non-diagnostic symbol summary + bound-committed `ReleaseReceipt`.
-fn derive_certified_bound_metadata(symbol_receipts: Option<&VerifiedSymbolReceiptsSummary>, certified: Option<(&noble_pcc::release::ReleaseReceipt, crate::bound::CertifiedBoundSpec)>) -> (Option<String>, Option<String>, Option<String>, Option<CertifiedExecutionBound>) {
-    let Some(_) = symbol_receipts.filter(|sr| sr.live_replayed() && !sr.replay_is_diagnostic_only() && sr.all_exported_symbols_bound()) else { return (None, None, None, None); };
-    let Some((r, spec)) = certified.filter(|(r, _)| r.certified_bound_blake3().is_some()) else { return (None, None, None, None); };
-    match CertifiedExecutionBound::from_certified_receipt(r, spec) { Ok(b) => (Some(b.execution_model().to_string()), None, None, Some(b)), Err(_) => (None, None, None, None) }
+/// Derive receipt-backed execution metadata ONLY from a bound-committed `ReleaseReceipt`
+/// or live-replayed bound-committed symbol receipts. Fails closed on tamper/mismatch.
+fn derive_certified_bound_metadata(symbol_receipts: Option<&VerifiedSymbolReceiptsSummary>, certified: Option<(&noble_pcc::release::ReleaseReceipt, crate::bound::CertifiedBoundSpec)>) -> Result<(Option<String>, Option<String>, Option<String>, Option<CertifiedExecutionBound>), WitnessCheckError> {
+    crate::bound::derive_package_bound_metadata(symbol_receipts, certified)
 }
 
-pub(crate) fn build_package_verdict(manifest_schema: String, inputs: &VerifiedPackageIdentity, audited: AuditedSoExec, lms_leaf_index_q: u32, lms_pubkey_blake3: String, symbol_receipts: Option<VerifiedSymbolReceiptsSummary>) -> VerifiedPackageSoWitness {
+pub(crate) fn build_package_verdict(manifest_schema: String, inputs: &VerifiedPackageIdentity, audited: AuditedSoExec, lms_leaf_index_q: u32, lms_pubkey_blake3: String, symbol_receipts: Option<VerifiedSymbolReceiptsSummary>, certified_bound: Option<(&noble_pcc::release::ReleaseReceipt, crate::bound::CertifiedBoundSpec)>) -> Result<VerifiedPackageSoWitness, WitnessCheckError> {
     let live_replayed = symbol_receipts.as_ref().is_some_and(VerifiedSymbolReceiptsSummary::live_replayed);
     let replayed_symbol_count = symbol_receipts.as_ref().map_or(0, VerifiedSymbolReceiptsSummary::replayed_symbol_count);
-    let (execution_model, exec_fn, peak_stack_fn, proven_execution_bound) = derive_certified_bound_metadata(symbol_receipts.as_ref(), None);
+    let (execution_model, exec_fn, peak_stack_fn, proven_execution_bound) = derive_certified_bound_metadata(symbol_receipts.as_ref(), certified_bound)?;
     let (status, verification_mode) = match (symbol_receipts.as_ref(), live_replayed) {
         (Some(_), true) => (STATEMENT_CHECKED_UNADMITTED_STATUS, LIVE_OPTION_B_DUAL_KERNEL_MODE),
         (Some(_), false) => (AUTHENTICATED_UNREPLAYED_STATUS, OFFLINE_SYMBOL_RECEIPTS_MODE),
         (None, _) => (AUTHENTICATED_UNREPLAYED_STATUS, OFFLINE_STRUCTURAL_MODE),
     };
     let exported_symbol_count = audited.exported_symbols.len();
-    VerifiedPackageSoWitness {
+    Ok(VerifiedPackageSoWitness {
         status, authenticated: true,
         // Replay checks an export; it is not a consumer-owned proof obligation.
         admitted: false, verified: false,
@@ -553,14 +552,14 @@ pub(crate) fn build_package_verdict(manifest_schema: String, inputs: &VerifiedPa
         exec_pt_load_count: 1, wx_clean: true, dt_needed_count: audited.dt_needed_count,
         lms_leaf_index_q, lms_pubkey_blake3, execution_model, exec_fn, peak_stack_fn,
         proven_execution_bound, symbol_receipts,
-    }
+    })
 }
 
 /// Pure static zero-`unsafe` verification of a `noble-package` `.so` against either a full
 /// `boundary-package/v1` manifest or a detached `noble-lms-boundary-package-envelope/v1`.
 pub fn verify_package_so_bytes(so_bytes: &[u8], manifest_json: &str, pubkey: &LmsPublicKey, symbol_override: Option<&str>) -> Result<VerifiedPackageSoWitness, WitnessCheckError> {
     let (schema_str, inputs, audited, leaf_q, pubkey_b3) = verify_package_so_base(so_bytes, manifest_json, pubkey, symbol_override)?;
-    Ok(build_package_verdict(schema_str, &inputs, audited, leaf_q, pubkey_b3, None))
+    build_package_verdict(schema_str, &inputs, audited, leaf_q, pubkey_b3, None, None)
 }
 
 pub(crate) fn verify_package_so_base(so_bytes: &[u8], manifest_json: &str, pubkey: &LmsPublicKey, symbol_override: Option<&str>) -> Result<(String, VerifiedPackageIdentity, AuditedSoExec, u32, String), WitnessCheckError> {
@@ -671,6 +670,9 @@ mod bound_metadata_tests {
 
     #[test]
     fn derive_certified_bound_metadata_returns_none_without_bound_committed_receipt() {
-        assert_eq!(derive_certified_bound_metadata(None, None), (None, None, None, None));
+        assert_eq!(
+            derive_certified_bound_metadata(None, None).expect("no bound returns Ok(None)"),
+            (None, None, None, None)
+        );
     }
 }

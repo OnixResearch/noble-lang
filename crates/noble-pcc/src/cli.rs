@@ -406,11 +406,11 @@ pub fn try_dispatch_pcc_cli(args: &[String]) -> bool {
             }));
             std::process::exit(2);
         }
-        "certify-sw-base" => cli_exit_json("error", &["certified"], &[], &PccElfError::new("E_USAGE", "legacy `certify-sw-base` CLI lives in `noble-pcc-legacy certify-sw-base`"), false, 2),
-        "verify-leaf-pcc" => cli_exit_json("error", &["verified"], &[], &PccElfError::new("E_USAGE", "legacy `verify-leaf-pcc` CLI lives in `noble-pcc-legacy verify-leaf-pcc` (use `ReleaseChecker::certify_leaf` for library calls)"), false, 2),
+        "certify-sw-base" => cli_exit_json("error", &["certified"], &[], &PccElfError::new("E_USAGE", "legacy Option A `certify-sw-base` CLI was archived on the `legacy` branch"), false, 2),
+        "verify-leaf-pcc" => cli_exit_json("error", &["verified"], &[], &PccElfError::new("E_USAGE", "legacy Option A `verify-leaf-pcc` CLI was archived on the `legacy` branch"), false, 2),
         "verify-static-pvh-entry" => cli_run(parse_verify_static_pvh_entry_args(rest), &["verified"], false, |_| vec![], run_verify_static_pvh_entry),
         "check-claim-registry" => cli_run(parse_check_claim_registry_args(rest), &["passed"], false, |_| vec![], run_check_claim_registry),
-        "verify-release-profile" => cli_exit_json("error", &["passed", "admitted"], &[], &PccElfError::new("E_USAGE", "legacy R5 `verify-release-profile` CLI lives in `noble-pcc-legacy verify-release-profile`"), false, 2),
+        "verify-release-profile" => cli_exit_json("error", &["passed", "admitted"], &[], &PccElfError::new("E_USAGE", "legacy Option A `verify-release-profile` CLI was archived on the `legacy` branch"), false, 2),
         "verify-lms-envelope" => cli_run(parse_verify_lms_envelope_args(rest), &["verified"], true, |a| vec![("kind", a.kind.as_str().into())], run_verify_lms_envelope),
         "boundary-audit" => cli_run(parse_boundary_audit_args(rest), &["admitted", "live_replayed"], true, |_| vec![], run_boundary_audit),
         _ => false,

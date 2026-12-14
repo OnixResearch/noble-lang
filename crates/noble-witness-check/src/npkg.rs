@@ -33,7 +33,7 @@ use crate::live_replay_so::{
     SymbolReplayTarget, VerifiedReplayKernelPins, STATEMENT_CHECKED_UNADMITTED_STATUS,
 };
 use crate::multisym_so::{
-    compute_symbol_receipt_bundle_blake3, verify_package_so_with_live_replay,
+    compute_symbol_receipt_bundle_blake3, verify_package_so_with_live_replay_and_bounds,
     SymbolReceiptDigestInput, UntrustedSymbolReceiptBundle, UntrustedSymbolReceiptEntry,
     VerifiedSymbolReceiptsSummary, SYMBOL_RECEIPT_BUNDLE_SCHEMA,
 };
@@ -1643,10 +1643,10 @@ pub fn verify_npkg_bytes_with_policy(
             })
         }
         NpkgAuthPolicy::LmsPubkey(pubkey)
-        | NpkgAuthPolicy::LmsPubkeyAndPinnedSpec { pubkey, .. } => {
+        | NpkgAuthPolicy::LmsPubkeyAndPinnedSpec { pubkey, pinned_specs: _ } => {
             let opt_pinned = match *auth {
                 NpkgAuthPolicy::LmsPubkey(_) => None,
-                NpkgAuthPolicy::LmsPubkeyAndPinnedSpec { pinned_specs, .. } => Some(pinned_specs),
+                NpkgAuthPolicy::LmsPubkeyAndPinnedSpec { pubkey: _, pinned_specs } => Some(pinned_specs),
                 NpkgAuthPolicy::PinnedSpecZeroKey(_) => None,
             };
             let manifest_json = resolve_embedded_or_override_json(
@@ -1698,14 +1698,8 @@ pub fn verify_npkg_bytes_with_policy(
                 NpkgReplayPolicy::StaticUnreplayed => None,
                 NpkgReplayPolicy::RequireLiveReplay(cfg) => Some(*cfg),
             };
-            let pkg_witness = verify_package_so_with_live_replay(
-                container.payload,
-                manifest_json,
-                pubkey,
-                None,
-                symbol_receipts_json,
-                live_cfg,
-            )?;
+            let stack_bounds: BTreeMap<String, u64> = verified_symbols.iter().map(|s| (s.name().to_string(), u64::from(s.stack_bound()))).collect();
+            let pkg_witness = verify_package_so_with_live_replay_and_bounds(container.payload, manifest_json, pubkey, None, symbol_receipts_json, live_cfg, Some(&stack_bounds), None)?;
 
             if !pkg_witness.authenticated() {
                 return Err(werr(
@@ -1790,6 +1784,7 @@ pub fn verify_npkg_bytes_with_policy(
                 NPKG_AUTH_MODE_LMS_PUBKEY
             };
 
+            let proven_execution_bound = crate::bound::verify_optional_bound(pkg_witness.proven_execution_bound())?;
             Ok(VerifiedNpkgWitness {
                 schema: NPKG_WITNESS_SCHEMA,
                 status,
@@ -1818,7 +1813,7 @@ pub fn verify_npkg_bytes_with_policy(
                 execution_model: pkg_witness.execution_model().map(ToOwned::to_owned),
                 exec_fn: pkg_witness.exec_fn().map(ToOwned::to_owned),
                 peak_stack_fn: pkg_witness.peak_stack_fn().map(ToOwned::to_owned),
-                proven_execution_bound: pkg_witness.proven_execution_bound().filter(|b| !b.certified_bound_blake3().is_empty()).cloned(),
+                proven_execution_bound,
                 symbol_receipts, pinned_spec_ids: verified_pinned_map, replayed_kernel_pins,
             })
         }

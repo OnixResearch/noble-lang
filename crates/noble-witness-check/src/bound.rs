@@ -12,7 +12,9 @@
 use noble_pcc::pqc_lms::encode_hex;
 use noble_pcc::release::custody::{RELEASE_NANODA_STACK_BYTES, RELEASE_TRUST_MODEL};
 use noble_pcc::release::receipt::{
-    OptionBStatementAuthority, ReleaseReceipt, VerificationDepth, RELEASE_RECEIPT_SCHEMA,
+    compute_certified_bound_blake3, FormatValidatedUnreplayed, OptionBStatementAuthority,
+    ReleaseReceipt, VerificationDepth, CERTIFIED_BOUND_COMMITMENT_DOMAIN as PCC_BOUND_COMMIT_DOMAIN,
+    RELEASE_RECEIPT_SCHEMA,
 };
 use serde::Serialize;
 
@@ -23,7 +25,7 @@ pub const CERTIFIED_BOUND_DIGEST_DOMAIN: &str = "noble-certified-execution-bound
 
 /// Domain separator for canonical `ProvenBound` commitment stored inside
 /// `ReleaseReceipt.certified_bound_blake3` (hashed into `receipt_blake3`).
-pub const CERTIFIED_BOUND_COMMITMENT_DOMAIN: &str = "noble-certified-bound-commitment/v1";
+pub const CERTIFIED_BOUND_COMMITMENT_DOMAIN: &str = PCC_BOUND_COMMIT_DOMAIN;
 
 /// Closed resource accounting unit for [`CertifiedExecutionBound`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -153,23 +155,15 @@ pub fn derive_certified_bound_blake3(
     expr_json: &str,
     theorem_ref: &str,
 ) -> [u8; 32] {
-    let mut h = blake3::Hasher::new();
-    h.update(CERTIFIED_BOUND_COMMITMENT_DOMAIN.as_bytes());
-    h.update(&[0u8]);
-    h.update(claim_id);
-    h.update(artifact_blake3);
-    for field in [
+    compute_certified_bound_blake3(
+        claim_id,
+        artifact_blake3,
         unit.as_str(),
         accounting_rule.as_str(),
         execution_model.as_str(),
-        expr_json.trim(),
-        theorem_ref.trim(),
-    ] {
-        h.update(&(field.len() as u64).to_le_bytes());
-        h.update(field.as_bytes());
-        h.update(&[0u8]);
-    }
-    *h.finalize().as_bytes()
+        expr_json,
+        theorem_ref,
+    )
 }
 
 /// Compute the canonical receipt-bound theorem digest tying a certified execution bound
@@ -236,6 +230,105 @@ impl CertifiedExecutionBound {
                 artifact_blake3: receipt.artifact_blake3(),
             },
             spec,
+        )
+    }
+
+    /// Mint a [`CertifiedExecutionBound`] for a live consumer-generated StoreWorld stack bound
+    /// receipt, verifying `receipt.certified_bound_blake3()` against [`derive_certified_bound_blake3`].
+    pub fn from_store_world_stack_receipt(
+        receipt: &ReleaseReceipt,
+        max_stack_bytes: u64,
+        theorem_ref: &str,
+    ) -> Result<Self, WitnessCheckError> {
+        let rcpt_b3 = decode_non_zero_hex_32(receipt.receipt_blake3(), "receipt_blake3")?;
+        let claim_b3 = decode_non_zero_hex_32(receipt.claim_id(), "claim_id")?;
+        let art_b3 = decode_non_zero_hex_32(receipt.artifact_blake3(), "artifact_blake3")?;
+        let expr_json = Self::const_expr_json(max_stack_bytes)?;
+        let theorem_digest = derive_bound_theorem_digest(
+            &rcpt_b3,
+            &claim_b3,
+            &art_b3,
+            CertifiedResourceUnit::StackBytes,
+            CertifiedAccountingRule::StaticPeakStackBytes,
+            CertifiedExecutionModel::X86_64StoreWorld,
+            &expr_json,
+            theorem_ref,
+        );
+        Self::from_certified_receipt(
+            receipt,
+            CertifiedBoundSpec {
+                unit: CertifiedResourceUnit::StackBytes,
+                accounting_rule: CertifiedAccountingRule::StaticPeakStackBytes,
+                execution_model: CertifiedExecutionModel::X86_64StoreWorld,
+                expr_json,
+                theorem_ref: theorem_ref.to_string(),
+                theorem_digest,
+                expected_receipt_blake3: rcpt_b3,
+                expected_claim_id: claim_b3,
+                expected_artifact_blake3: art_b3,
+            },
+        )
+    }
+
+    /// Verify a [`CertifiedExecutionBound`] against a pinned-policy revalidated
+    /// [`FormatValidatedUnreplayed`] receipt whose `certified_bound_blake3` was committed in
+    /// `receipt_blake3` (used during live-replayed `.so`/`.npkg` symbol receipt verification).
+    pub fn from_revalidated_receipt(
+        validated: &FormatValidatedUnreplayed,
+        spec: CertifiedBoundSpec,
+    ) -> Result<Self, WitnessCheckError> {
+        let claim_hex = validated.claim_id_hex();
+        let art_hex = validated.artifact_blake3_hex();
+        Self::validate_with_receipt_view(
+            ReceiptIdentityView {
+                schema: RELEASE_RECEIPT_SCHEMA,
+                trust_model: validated.trust_model(),
+                nanoda_stack_size_bytes: RELEASE_NANODA_STACK_BYTES,
+                statement_authority: validated.statement_authority(),
+                verification_depth: validated.verification_depth(),
+                certified_bound_blake3: validated.certified_bound_blake3(),
+                receipt_blake3: validated.receipt_blake3(),
+                claim_id: &claim_hex,
+                artifact_blake3: &art_hex,
+            },
+            spec,
+        )
+    }
+
+    /// Verify a StoreWorld stack [`CertifiedExecutionBound`] against a pinned-policy revalidated
+    /// [`FormatValidatedUnreplayed`] receipt + live-replayed theorem name + signed stack bound.
+    pub fn from_revalidated_store_world_stack(
+        validated: &FormatValidatedUnreplayed,
+        max_stack_bytes: u64,
+        theorem_ref: &str,
+    ) -> Result<Self, WitnessCheckError> {
+        let rcpt_b3 = decode_non_zero_hex_32(validated.receipt_blake3(), "receipt_blake3")?;
+        let claim_b3 = *validated.claim_id();
+        let art_b3 = *validated.artifact_blake3();
+        let expr_json = Self::const_expr_json(max_stack_bytes)?;
+        let theorem_digest = derive_bound_theorem_digest(
+            &rcpt_b3,
+            &claim_b3,
+            &art_b3,
+            CertifiedResourceUnit::StackBytes,
+            CertifiedAccountingRule::StaticPeakStackBytes,
+            CertifiedExecutionModel::X86_64StoreWorld,
+            &expr_json,
+            theorem_ref,
+        );
+        Self::from_revalidated_receipt(
+            validated,
+            CertifiedBoundSpec {
+                unit: CertifiedResourceUnit::StackBytes,
+                accounting_rule: CertifiedAccountingRule::StaticPeakStackBytes,
+                execution_model: CertifiedExecutionModel::X86_64StoreWorld,
+                expr_json,
+                theorem_ref: theorem_ref.to_string(),
+                theorem_digest,
+                expected_receipt_blake3: rcpt_b3,
+                expected_claim_id: claim_b3,
+                expected_artifact_blake3: art_b3,
+            },
         )
     }
 
@@ -448,6 +541,79 @@ impl CertifiedExecutionBound {
     pub fn receipt_blake3(&self) -> &str { &self.receipt_blake3 }
     pub fn claim_id(&self) -> &str { &self.claim_id }
     pub fn artifact_blake3(&self) -> &str { &self.artifact_blake3 }
+
+    /// Re-verify this bound's `certified_bound_blake3` against [`derive_certified_bound_blake3`].
+    pub fn verify_commitment(&self) -> Result<(), WitnessCheckError> {
+        let unit = match self.unit {
+            "inclusive_native_instructions" => CertifiedResourceUnit::InclusiveNativeInstructions,
+            "region_fragments" => CertifiedResourceUnit::RegionFragments,
+            "source_steps" => CertifiedResourceUnit::SourceSteps,
+            "stack_bytes" => CertifiedResourceUnit::StackBytes,
+            other => return Err(werr("E_BOUND_RECEIPT_METADATA_MISMATCH", format!("unknown unit `{other}`"))),
+        };
+        let rule = match self.accounting_rule {
+            "inclusive_native_insn_count" => CertifiedAccountingRule::InclusiveNativeInsnCount,
+            "region_fragment_executions" => CertifiedAccountingRule::RegionFragmentExecutions,
+            "source_step_fuel" => CertifiedAccountingRule::SourceStepFuel,
+            "static_peak_stack_bytes" => CertifiedAccountingRule::StaticPeakStackBytes,
+            other => return Err(werr("E_BOUND_RECEIPT_METADATA_MISMATCH", format!("unknown accounting_rule `{other}`"))),
+        };
+        let model = match self.execution_model {
+            "x86_64_store_world" => CertifiedExecutionModel::X86_64StoreWorld,
+            "x86_64_regalloc_linked" => CertifiedExecutionModel::X86_64RegAllocLinked,
+            "x86_64_native_admitted" => CertifiedExecutionModel::X86_64NativeAdmitted,
+            other => return Err(werr("E_BOUND_RECEIPT_METADATA_MISMATCH", format!("unknown execution_model `{other}`"))),
+        };
+        let claim_b3 = decode_non_zero_hex_32(&self.claim_id, "bound.claim_id")?;
+        let art_b3 = decode_non_zero_hex_32(&self.artifact_blake3, "bound.artifact_blake3")?;
+        let expected = derive_certified_bound_blake3(
+            &claim_b3, &art_b3, unit, rule, model, &self.expr_json, &self.theorem_ref,
+        );
+        if self.certified_bound_blake3 != encode_hex(&expected) {
+            return Err(werr(
+                "E_BOUND_COMMITMENT_MISMATCH",
+                "CertifiedExecutionBound commitment disagrees with derive_certified_bound_blake3",
+            ));
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn verify_optional_bound(
+    opt: Option<&CertifiedExecutionBound>,
+) -> Result<Option<CertifiedExecutionBound>, WitnessCheckError> {
+    match opt {
+        Some(b) => {
+            b.verify_commitment()?;
+            Ok(Some(b.clone()))
+        }
+        None => Ok(None),
+    }
+}
+
+pub(crate) fn derive_package_bound_metadata(
+    symbol_receipts: Option<&crate::multisym_so::VerifiedSymbolReceiptsSummary>,
+    certified: Option<(&ReleaseReceipt, CertifiedBoundSpec)>,
+) -> Result<(Option<String>, Option<String>, Option<String>, Option<CertifiedExecutionBound>), WitnessCheckError> {
+    if let Some((receipt, spec)) = certified {
+        let bound = CertifiedExecutionBound::from_certified_receipt(receipt, spec)?;
+        return Ok((Some(bound.execution_model().to_string()), None, None, Some(bound)));
+    }
+    let Some(sr) = symbol_receipts.filter(|sr| sr.live_replayed() && sr.all_exported_symbols_bound()) else {
+        return Ok((None, None, None, None));
+    };
+    let mut verified_bound: Option<CertifiedExecutionBound> = None;
+    for sym in sr.symbols() {
+        if let Some(b) = verify_optional_bound(sym.proven_execution_bound())? {
+            if verified_bound.is_none() {
+                verified_bound = Some(b);
+            }
+        }
+    }
+    Ok(match verified_bound {
+        Some(b) => (Some(b.execution_model().to_string()), None, None, Some(b)),
+        None => (None, None, None, None),
+    })
 }
 
 fn decode_non_zero_hex_32(hex: &str, label: &str) -> Result<[u8; 32], WitnessCheckError> {

@@ -3627,7 +3627,7 @@ fn build_test_npkg(
 /// Positive control: same `.npkg`, signed bytes, exact machine theorem and issued receipt.
 /// Recheck the export against independently parsed source instead of trusting the bundle.
 #[test]
-#[ignore = "requires the pinned Lean 4.35 StoreWorld base and three kernels"]
+#[ignore = "elaborates 4,226-byte ChaCha20 Lean proof (~55s); fast non-ignored live round-trip runs in p1_2_bound_committed_option_b_receipt_so_npkg_round_trip_and_tamper_kills"]
 fn live_certified_symbol_round_trip_requires_receipt_export_and_entry_witness() {
     use noble_pcc::pcc_elf::LeanTrustOptions;
     use noble_pcc::release::{BaseOleanCachePolicy, BaseOleanClosure, PinnedToolchain, VerificationDepth, VerifiedBaseOleanStage};
@@ -3635,7 +3635,7 @@ fn live_certified_symbol_round_trip_requires_receipt_export_and_entry_witness() 
     use noble_witness_check::option_b::{certify_npkg_store_world, certify_store_world_export, LiveReplayConfig, StoreWorldSymbolRequest};
     use std::collections::BTreeMap;
 
-    const THM: &str = "NobleRfc8439LoopByteProof.sw_store_world_pcc_sound";
+    const THM: &str = "noble_optb_chacha20_sw_pcc_sound_hardened";
     const ENTRY: &str = "NobleRfc8439LoopByteProof.chacha20Block_entry_pre_nonvacuous";
     const BYTES: &str = "NobleRfc8439LoopByteProof.chacha20BlockChunks";
     const NAME: &str = "chacha20_block";
@@ -3649,7 +3649,10 @@ fn live_certified_symbol_round_trip_requires_receipt_export_and_entry_witness() 
     let staged = VerifiedBaseOleanStage::load_or_build(
         &chain, &proofs, BaseOleanClosure::StoreWorldRfc8439,
         BaseOleanCachePolicy::PrebuiltOrCacheRoot {
-            prebuilt_root: None, cache_root: dir.path.join("cache"),
+            prebuilt_root: std::env::var_os(noble_pcc::release::ENV_NOBLE_PCC_BASE_OLEANS_DIR)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from),
+            cache_root: std::env::temp_dir().join("noble-witness-rfc8439-base-cache"),
         },
     ).expect("pinned semantics");
     let mut src = fs::read_to_string(proofs.join("NobleRfc8439LoopByteProof.lean")).expect("source");
@@ -3674,6 +3677,34 @@ fn live_certified_symbol_round_trip_requires_receipt_export_and_entry_witness() 
         src.push_str(&format!("\ndef {name} : String := \"{value}\"\n"));
         roots.push(name);
     }
+    src.push_str(&format!(
+        "\ntheorem {THM} :\n\
+         \x20\x20X86_64StoreWorldSem.validateStoreWorldLinked NobleRfc8439LoopByteProof.chacha20BlockProg []\n\
+         \x20\x20\x20\x20NobleRfc8439LoopByteProof.chacha20BlockChunks NobleRfc8439LoopByteProof.chacha20BlockChunks = true ∧\n\
+         \x20\x20(∀ (init : X86_64MemSem.MemAbiInitState) (writable : List NobleMemSem.MemRange) (stackLimit : Nat)\n\
+         \x20\x20\x20\x20(stackMem0 : NobleMemSem.Mem)\n\
+         \x20\x20\x20\x20(halign : init.rsp0.toNat % 16 = 8)\n\
+         \x20\x20\x20\x20(hstack : 1032 ≤ stackLimit)\n\
+         \x20\x20\x20\x20(hdisj : X86_64CallLinkSem.StackMemDisjoint init.rsp0 stackLimit init.readable writable)\n\
+         \x20\x20\x20\x20(hpre : X86_64StoreWorldSem.SWEntryPreSat NobleRfc8439LoopByteProof.chacha20BlockEntryPre init writable),\n\
+         \x20\x20\x20\x20let spec := X86_64StoreWorldSem.evalStoreWorldProg NobleRfc8439LoopByteProof.chacha20BlockProg []\n\
+         \x20\x20\x20\x20\x20\x20init.rdi init.rsi init.rdx init.rcx init.mem0\n\
+         \x20\x20\x20\x20∀ (havoc : Nat → X86_64CallLinkSem.CallerSavedHavoc),\n\
+         \x20\x20\x20\x20\x20\x20∃ (steps : Nat) (post : X86_64CallLinkSem.CallLinkState),\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20X86_64StoreWorldSem.ExecStoreWorldLinked NobleRfc8439LoopByteProof.chacha20BlockChunks.flatten []\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20havoc steps (X86_64CallLinkSem.initCallLinkState init writable stackLimit stackMem0) post ∧\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20steps ≤ X86_64StoreWorldSem.swStepBound NobleRfc8439LoopByteProof.chacha20BlockProg [] init ∧\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20post.halted = true ∧\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20post.rax = spec.1 ∧\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20(∀ addr : BitVec 64, post.mem addr = spec.2 addr) ∧\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20NobleMemSem.memFramePreserved init.mem0 post.mem writable ∧\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20post.rbx = init.rbx0 ∧ post.rbp = init.rbp0 ∧\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20post.r12 = init.r12_0 ∧ post.r13 = init.r13_0 ∧\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20post.r14 = init.r14_0 ∧ post.r15 = init.r15_0 ∧\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20post.rsp = init.rsp0 + 8#64 ∧ post.retPc = init.retAddr ∧\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20post.maxStackUsed ≤ 1032) :=\n\
+         \x20\x20⟨NobleRfc8439LoopByteProof.chacha20Block_validate_linked, NobleRfc8439LoopByteProof.sw_store_world_pcc_sound⟩\n"
+    ));
     let export = export_real_lean_store_world_optb_ndjson(staged.path(), &dir.path, "NobleRfc8439LoopByteProof", &src, &roots);
     let ast = compute_optb_theorem_ast_blake3_from_ndjson(&export, THM).expect("translation AST");
     let profile = sign_profile(&signer, 1, SpecProfileIdentityInput {
@@ -3695,6 +3726,7 @@ fn live_certified_symbol_round_trip_requires_receipt_export_and_entry_witness() 
     };
     let issued = certify_store_world_export(&request, ENTRY).expect("consumer certification");
     assert_eq!(issued.verification_depth(), VerificationDepth::CompilationVerified);
+    assert!(issued.certified_bound_blake3().is_some(), "live consumer Option B receipt must commit certified_bound_blake3");
     assert_eq!(issued.export_blake3(), encode_hex(blake3::hash(&export).as_bytes()));
     let entry = serde_json::json!({
         "symbol_name": NAME, "spec_id": env.spec_id, "abi_id": env.abi_id, "artifact_blake3": artifact,
@@ -3718,6 +3750,10 @@ fn live_certified_symbol_round_trip_requires_receipt_export_and_entry_witness() 
     let checked = certify_npkg_store_world(&pkg, &inputs).expect("recertify from source and exact bytes");
     assert_eq!(checked.npkg_blake3(), pkg.npkg_blake3());
     assert_eq!(checked.receipts()[NAME].receipt_blake3(), issued.receipt_blake3());
+    assert_eq!(
+        checked.proven_execution_bounds()[NAME].certified_bound_blake3(),
+        issued.certified_bound_blake3().expect("bound committed")
+    );
     let bare = authenticate(None);
     assert!(bare.authenticated() && !bare.admitted());
     assert_eq!(certify_npkg_store_world(&bare, &inputs).expect_err("missing receipt").code, "E_NPKG_PROOF_COVERAGE");
@@ -4562,4 +4598,705 @@ fn verify_npkg_positive_static_and_live_triple_kernel_replay_plus_all_tamper_con
     );
     assert_eq!(cli_v1.status.code(), Some(1));
     assert_eq!(parse_stdout_json(&cli_v1)["error_code"], "E_NPKG_PINNED_SPEC_V1_REJECTED");
+}
+
+/// P1 #2 end-to-end bound commitment round-trip + fail-closed tamper controls (deterministic, non-ignored):
+/// Real consumer-owned Option B certification (`ReleaseChecker` -> `ReleaseReceipt::from_evidence_with_bound`)
+/// -> `verify_receipt_json`, `certify_option_b_export_witness`, `verify_package_so_with_certified_bound`,
+/// `verify_package_so_with_live_replay`, `verify_npkg_bytes(..., RequireLiveReplay)`, and `certify_npkg_store_world`.
+#[test]
+fn p1_2_bound_committed_option_b_receipt_so_npkg_round_trip_and_tamper_kills() {
+    use noble_pcc::pcc_elf::LeanTrustOptions;
+    use noble_pcc::release::option_b_sandbox::{
+        OPTB_BINDING_DEF_ABI_ID, OPTB_BINDING_DEF_ARTIFACT, OPTB_BINDING_DEF_CANDIDATE_SSA,
+        OPTB_BINDING_DEF_CONTRACT_ID, OPTB_BINDING_DEF_SPEC_ID,
+    };
+    use noble_pcc::release::{
+        certify_option_b_export, BaseOleanCachePolicy, BaseOleanClosure, OptionBExportCertifyRequest,
+        OptionBStatementAuthority, PinnedToolchain, VerificationDepth, VerifiedBaseOleanStage,
+        ENV_NOBLE_PCC_BASE_OLEANS_DIR,
+    };
+    use noble_ssa_ast::{parse_store_world_ssa_with_resolver, BuiltinCalleeResolver};
+    use noble_witness_check::option_b::{
+        certify_npkg_store_world, LiveReplayConfig, StoreWorldSymbolRequest,
+    };
+    use noble_witness_check::{
+        certify_option_b_export_witness, derive_bound_theorem_digest, derive_certified_bound_blake3,
+        verify_package_so_with_certified_bound, CertifiedAccountingRule, CertifiedBoundSpec,
+        CertifiedExecutionBound, CertifiedExecutionModel, CertifiedResourceUnit,
+    };
+    use std::collections::BTreeMap;
+
+    const SSA_SRC: &str = "fn cmp_eq_probe(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {\n  %eq = i64.eq %a, %b\n  ret %eq\n}\n";
+    const FRAME_BYTES: u32 = 48;
+    const STACK_BYTES: u32 = 56;
+    const SYM_NAME: &str = "cmp_eq_probe";
+    const THM_NAME: &str = "probe_sw_pcc_sound";
+    const ENTRY_NAME: &str = "probe_nonvacuous";
+    const BYTES_DEF: &str = "probeChunks";
+
+    let mut code = Vec::new();
+    let push_store = |out: &mut Vec<u8>, modrm: u8, slot: u32| {
+        out.extend_from_slice(&[0x48, 0x89, modrm, 0x24]);
+        out.extend_from_slice(&(8 * slot).to_le_bytes());
+    };
+    let push_load = |out: &mut Vec<u8>, modrm: u8, slot: u32| {
+        out.extend_from_slice(&[0x48, 0x8b, modrm, 0x24]);
+        out.extend_from_slice(&(8 * slot).to_le_bytes());
+    };
+    code.extend_from_slice(&[0x53, 0x48, 0x81, 0xec]);
+    code.extend_from_slice(&FRAME_BYTES.to_le_bytes());
+    push_store(&mut code, 0xbc, 0);
+    push_store(&mut code, 0xb4, 1);
+    push_store(&mut code, 0x94, 2);
+    push_store(&mut code, 0x8c, 3);
+    push_load(&mut code, 0x84, 0);
+    push_load(&mut code, 0x8c, 1);
+    code.extend_from_slice(&[0x48, 0x39, 0xc8, 0x0f, 0x94, 0xc0, 0x48, 0x0f, 0xb6, 0xc0]);
+    push_store(&mut code, 0x84, 4);
+    push_load(&mut code, 0x84, 4);
+    code.extend_from_slice(&[0x48, 0x81, 0xc4]);
+    code.extend_from_slice(&FRAME_BYTES.to_le_bytes());
+    code.extend_from_slice(&[0x5b, 0xc3]);
+
+    let parsed = parse_store_world_ssa_with_resolver(
+        SSA_SRC,
+        &BuiltinCalleeResolver::with_builtin_proved_kernels(),
+    )
+    .expect("parse cmp_eq_probe");
+    let art_b3 = *blake3::hash(&code).as_bytes();
+    let art_hex = encode_hex(&art_b3);
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let proofs = root.join("verification/gpu-lower/proofs");
+    let chain = PinnedToolchain::verify(Path::new(DEFAULT_LEAN_BIN), &LeanTrustOptions::default())
+        .expect("pinned toolchain");
+    let sw_closure = OptionBPinnedBaseClosure::compiled_in_store_world().closure_blake3();
+    let closure_tag = &encode_hex(&sw_closure)[..16];
+    let prebuilt_sw = std::env::var_os(ENV_NOBLE_PCC_BASE_OLEANS_DIR)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let sw_cache_dir = std::env::temp_dir().join(format!("noble-witness-sw-base-cache-{closure_tag}"));
+    let _staged_guard: Option<VerifiedBaseOleanStage>;
+    let base_dir: PathBuf = if sw_cache_dir.join("X86_64StoreWorldSem.olean").is_file() {
+        _staged_guard = None;
+        sw_cache_dir
+    } else {
+        let stage = VerifiedBaseOleanStage::load_or_build(
+            &chain,
+            &proofs,
+            BaseOleanClosure::StoreWorldRfc8439,
+            BaseOleanCachePolicy::PrebuiltOrCacheRoot {
+                prebuilt_root: prebuilt_sw,
+                cache_root: std::env::temp_dir().join("noble-witness-rfc8439-base-cache"),
+            },
+        )
+        .expect("stage StoreWorldRfc8439 base oleans");
+        let p = stage.path().to_path_buf();
+        _staged_guard = Some(stage);
+        p
+    };
+
+    let signer = TestLmsSigner::from_seed([0x91u8; 16], *blake3::hash(b"p1-2-bound-wire-key").as_bytes());
+    let pk = signer.public_key();
+    let (so, text) = build_multisymbol_so(&[(SYM_NAME, &code, 0x12, None)], &[]);
+    let env = sign_boundary_lms_envelope_v2(&signer, 0, &so, &text, u64::from(STACK_BYTES));
+    let env_json = serde_json::to_string_pretty(&env).expect("env json");
+    let approval_bytes = env_json.as_bytes();
+
+    let lean_src = format!(
+        "import X86_64StoreWorldSem\n\
+         open NobleMemSem X86_64MemSem X86_64CallLinkSem X86_64StoreWorldSem\n\n\
+         def {OPTB_BINDING_DEF_SPEC_ID} : String := \"{spec}\"\n\
+         def {OPTB_BINDING_DEF_CONTRACT_ID} : String := \"{contract}\"\n\
+         def {OPTB_BINDING_DEF_ABI_ID} : String := \"{abi}\"\n\
+         def {OPTB_BINDING_DEF_CANDIDATE_SSA} : String := \"{ssa}\"\n\
+         def {OPTB_BINDING_DEF_ARTIFACT} : String := \"{art}\"\n\n\
+         def probeProg : StoreWorldProg := {{\n\
+         \x20\x20numSlots := 5, frameBytes := 48,\n\
+         \x20\x20body := .binOp .eq 4 0 1, retSlot := 4, requiresWorld := true\n\
+         }}\n\
+         def probeEntryPre : StoreWorldEntryPre := {{\n\
+         \x20\x20readableConst := [], writableConst := [], readableSlices := [],\n\
+         \x20\x20writableTables := [], argBounds := [], hasWorldToken := true\n\
+         }}\n\
+         def {BYTES_DEF} : List (List UInt8) := [{bytes}]\n\n\
+         theorem {ENTRY_NAME} :\n\
+         \x20\x20∃ (init : MemAbiInitState) (writable : List MemRange),\n\
+         \x20\x20\x20\x20init.rsp0.toNat % 16 = 8 ∧\n\
+         \x20\x20\x20\x20StackMemDisjoint init.rsp0 {STACK_BYTES} init.readable writable ∧\n\
+         \x20\x20\x20\x20SWEntryPreSat probeEntryPre init writable :=\n\
+         \x20\x20checkSWEntryPreSat_sound_full probeEntryPre {STACK_BYTES} (by decide) rfl\n\n\
+         theorem {THM_NAME} :\n\
+         \x20\x20validateStoreWorldLinked probeProg [] {BYTES_DEF} {BYTES_DEF} = true ∧\n\
+         \x20\x20(∀ (init : MemAbiInitState) (writable : List MemRange) (stackLimit : Nat)\n\
+         \x20\x20\x20\x20(stackMem0 : Mem)\n\
+         \x20\x20\x20\x20(halign : init.rsp0.toNat % 16 = 8)\n\
+         \x20\x20\x20\x20(hstack : {STACK_BYTES} ≤ stackLimit)\n\
+         \x20\x20\x20\x20(hdisj : StackMemDisjoint init.rsp0 stackLimit init.readable writable)\n\
+         \x20\x20\x20\x20(hpre : SWEntryPreSat probeEntryPre init writable),\n\
+         \x20\x20\x20\x20let spec := evalStoreWorldProg probeProg [] init.rdi init.rsi init.rdx init.rcx init.mem0\n\
+         \x20\x20\x20\x20∀ (havoc : Nat → CallerSavedHavoc),\n\
+         \x20\x20\x20\x20\x20\x20∃ (steps : Nat) (post : CallLinkState),\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20ExecStoreWorldLinked {BYTES_DEF}.flatten [] havoc steps\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20(initCallLinkState init writable stackLimit stackMem0) post ∧\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20steps ≤ swStepBound probeProg [] init ∧\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20post.halted = true ∧\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20post.rax = spec.1 ∧\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20(∀ addr : BitVec 64, post.mem addr = spec.2 addr) ∧\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20memFramePreserved init.mem0 post.mem writable ∧\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20post.rbx = init.rbx0 ∧ post.rbp = init.rbp0 ∧\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20post.r12 = init.r12_0 ∧ post.r13 = init.r13_0 ∧\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20post.r14 = init.r14_0 ∧ post.r15 = init.r15_0 ∧\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20post.rsp = init.rsp0 + 8#64 ∧ post.retPc = init.retAddr ∧\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20post.maxStackUsed ≤ {STACK_BYTES}) := by\n\
+         \x20\x20refine ⟨rfl, fun init writable stackLimit stackMem0 halign hstack hdisj _hpre => ?_⟩\n\
+         \x20\x20have hsafe : SWProgSafe probeProg [] init.rdi init.rsi init.rdx init.rcx init.mem0 init.readable writable := ⟨rfl, trivial⟩\n\
+         \x20\x20exact validateStoreWorldLinked_sound probeProg [] {BYTES_DEF} {BYTES_DEF} rfl\n\
+         \x20\x20\x20\x20(fun _ h => by cases h) init writable stackLimit stackMem0 halign hstack hdisj hsafe\n",
+        spec = env.spec_id,
+        contract = env.contract_id,
+        abi = env.abi_id,
+        ssa = parsed.ssa_blake3(),
+        art = art_hex,
+        bytes = format_lean_byte_list(&code),
+    );
+
+    let dir = TempDir::new("p1-2-bound-wire");
+    let roots = [
+        THM_NAME,
+        ENTRY_NAME,
+        BYTES_DEF,
+        "probeProg",
+        "probeEntryPre",
+        OPTB_BINDING_DEF_SPEC_ID,
+        OPTB_BINDING_DEF_CONTRACT_ID,
+        OPTB_BINDING_DEF_ABI_ID,
+        OPTB_BINDING_DEF_CANDIDATE_SSA,
+        OPTB_BINDING_DEF_ARTIFACT,
+    ];
+    let ndjson = export_real_lean_store_world_optb_ndjson(
+        &base_dir,
+        &dir.path,
+        "BoundWireProbe",
+        &lean_src,
+        &roots,
+    );
+    let ast_b3 = compute_optb_theorem_ast_blake3_from_ndjson(&ndjson, THM_NAME).expect("ast b3");
+    let profile = sign_profile(
+        &signer,
+        1,
+        SpecProfileIdentityInput {
+            spec_id: hex_to_arr32(&env.spec_id),
+            contract_id: hex_to_arr32(&env.contract_id),
+            abi_id: hex_to_arr32(&env.abi_id),
+            semantics_closure_blake3: sw_closure,
+            target_theorem_ast_blake3: ast_b3,
+            allowed_sw_imports: Vec::new(),
+            max_stack_bytes: u64::from(STACK_BYTES),
+            max_unverified_rx_bytes: 0,
+            hardening_policy: HardeningPolicy::strict_all(),
+        },
+    );
+    let manifest_json = serde_json::to_string(&profile).expect("profile json");
+    let live_cfg = LiveReplayConfig::pinned_default(180_000);
+    let request = OptionBStandaloneRequest {
+        raw_ndjson: &ndjson,
+        manifest_json: &manifest_json,
+        pubkey: &pk,
+        resolved_sw_imports: &[],
+        target_theorem: THM_NAME,
+        artifact_def_name: BYTES_DEF,
+        artifact_len: code.len(),
+        artifact_chunked: true,
+        expected_candidate_ssa_blake3: parsed.ssa_blake3(),
+        expected_artifact_blake3: &art_hex,
+        expected_prop_merkle_blake3: Some(&profile.target_theorem_ast_blake3),
+        obligation_sexp: None,
+        ssa_source: Some(SSA_SRC),
+        prog_def_name: Some("probeProg"),
+        entry_pre_def_name: Some("probeEntryPre"),
+        spec_def_name: None,
+        spec_ast_blake3: None,
+        require_spec_verified: false,
+        live_replay: Some(&live_cfg),
+    };
+
+    // 1. Live consumer-owned certification commits `certified_bound_blake3` inside `ReleaseReceipt`
+    //    AND populates `proven_execution_bound` on `VerifiedOptionBExportWitness`.
+    let (optb_witness, issued) =
+        certify_option_b_export_witness(&request, ENTRY_NAME).expect("live consumer certification");
+    assert_eq!(issued.verification_depth(), VerificationDepth::CompilationVerified);
+    assert_eq!(issued.statement_authority(), Some(OptionBStatementAuthority::ConsumerGenerated));
+    let claim_b3 = hex_to_arr32(issued.claim_id());
+    let rcpt_b3 = hex_to_arr32(issued.receipt_blake3());
+    let expr_56 = CertifiedExecutionBound::const_expr_json(u64::from(STACK_BYTES)).expect("const 56");
+    let expected_commit = derive_certified_bound_blake3(
+        &claim_b3,
+        &art_b3,
+        CertifiedResourceUnit::StackBytes,
+        CertifiedAccountingRule::StaticPeakStackBytes,
+        CertifiedExecutionModel::X86_64StoreWorld,
+        &expr_56,
+        THM_NAME,
+    );
+    let expected_commit_hex = encode_hex(&expected_commit);
+    assert_eq!(issued.certified_bound_blake3(), Some(expected_commit_hex.as_str()));
+    let optb_bound = optb_witness
+        .proven_execution_bound()
+        .expect("VerifiedOptionBExportWitness must carry proven_execution_bound");
+    assert_eq!(optb_bound.certified_bound_blake3(), expected_commit_hex);
+    assert_eq!(optb_bound.expr_json(), expr_56);
+    assert_eq!(optb_bound.execution_model(), "x86_64_store_world");
+
+    // 2. Offline `verify_receipt_json` surfaces `certified_bound_blake3` and kills tamper/stripping.
+    let issued_json = serde_json::to_string_pretty(&issued).expect("receipt json");
+    let rcpt_witness = verify_receipt_json(
+        &issued_json,
+        &ReceiptCheckOptions {
+            expected_claim_id_hex: Some(issued.claim_id()),
+            expected_artifact_blake3_hex: Some(&art_hex),
+            manifest_json: Some(&manifest_json),
+            lms_pubkey_hex: Some(&pk.to_hex()),
+            resolved_sw_imports: &[],
+        },
+    )
+    .expect("revalidated bound-committed receipt");
+    assert_eq!(rcpt_witness.certified_bound_blake3(), Some(expected_commit_hex.as_str()));
+
+    let flip_last_hex = |s: &str| {
+        let mut b = s.as_bytes().to_vec();
+        if let Some(last) = b.last_mut() {
+            *last = if *last == b'0' { b'1' } else { b'0' };
+        }
+        String::from_utf8(b).expect("hex")
+    };
+    let mut tampered_rcpt_val: serde_json::Value = serde_json::from_str(&issued_json).expect("val");
+    tampered_rcpt_val["certified_bound_blake3"] = serde_json::json!(flip_last_hex(&expected_commit_hex));
+    assert_eq!(
+        verify_receipt_json(
+            &tampered_rcpt_val.to_string(),
+            &ReceiptCheckOptions {
+                expected_claim_id_hex: Some(issued.claim_id()),
+                expected_artifact_blake3_hex: Some(&art_hex),
+                manifest_json: None,
+                lms_pubkey_hex: None,
+                resolved_sw_imports: &[],
+            },
+        )
+        .expect_err("1-bit tampered certified_bound_blake3 must fail")
+        .code,
+        "E_RELEASE_RECEIPT_TAMPERED"
+    );
+
+    let mut stripped_rcpt_val: serde_json::Value = serde_json::from_str(&issued_json).expect("val");
+    stripped_rcpt_val.as_object_mut().expect("obj").remove("certified_bound_blake3");
+    assert_eq!(
+        verify_receipt_json(
+            &stripped_rcpt_val.to_string(),
+            &ReceiptCheckOptions {
+                expected_claim_id_hex: Some(issued.claim_id()),
+                expected_artifact_blake3_hex: Some(&art_hex),
+                manifest_json: None,
+                lms_pubkey_hex: None,
+                resolved_sw_imports: &[],
+            },
+        )
+        .expect_err("stripping certified_bound_blake3 must fail")
+        .code,
+        "E_RELEASE_RECEIPT_TAMPERED"
+    );
+
+    // 3. `verify_package_so_with_certified_bound` populates `proven_execution_bound` and NEVER swallows Err(_)!
+    let good_spec = CertifiedBoundSpec {
+        unit: CertifiedResourceUnit::StackBytes,
+        accounting_rule: CertifiedAccountingRule::StaticPeakStackBytes,
+        execution_model: CertifiedExecutionModel::X86_64StoreWorld,
+        expr_json: expr_56.clone(),
+        theorem_ref: THM_NAME.to_string(),
+        theorem_digest: derive_bound_theorem_digest(
+            &rcpt_b3,
+            &claim_b3,
+            &art_b3,
+            CertifiedResourceUnit::StackBytes,
+            CertifiedAccountingRule::StaticPeakStackBytes,
+            CertifiedExecutionModel::X86_64StoreWorld,
+            &expr_56,
+            THM_NAME,
+        ),
+        expected_receipt_blake3: rcpt_b3,
+        expected_claim_id: claim_b3,
+        expected_artifact_blake3: art_b3,
+    };
+    let so_certified = verify_package_so_with_certified_bound(
+        &so,
+        &env_json,
+        &pk,
+        None,
+        None,
+        None,
+        (&issued, good_spec.clone()),
+    )
+    .expect("bound-committed .so witness");
+    assert_eq!(so_certified.execution_model(), Some("x86_64_store_world"));
+    assert_eq!(
+        so_certified
+            .proven_execution_bound()
+            .expect("so proven_execution_bound")
+            .certified_bound_blake3(),
+        expected_commit_hex
+    );
+
+    // Tampered bound expr_json (56 -> 48) MUST fail closed with E_BOUND_COMMITMENT_MISMATCH (never swallowed!).
+    let expr_48 = CertifiedExecutionBound::const_expr_json(48).expect("const 48");
+    let bad_spec = CertifiedBoundSpec {
+        expr_json: expr_48.clone(),
+        theorem_digest: derive_bound_theorem_digest(
+            &rcpt_b3,
+            &claim_b3,
+            &art_b3,
+            CertifiedResourceUnit::StackBytes,
+            CertifiedAccountingRule::StaticPeakStackBytes,
+            CertifiedExecutionModel::X86_64StoreWorld,
+            &expr_48,
+            THM_NAME,
+        ),
+        ..good_spec.clone()
+    };
+    assert_eq!(
+        verify_package_so_with_certified_bound(&so, &env_json, &pk, None, None, None, (&issued, bad_spec))
+            .expect_err("tampered bound spec must fail closed")
+            .code,
+        "E_BOUND_COMMITMENT_MISMATCH"
+    );
+
+    // Legacy caller-supplied (boundless) receipt MUST fail closed with E_BOUND_NOT_CONSUMER_GENERATED.
+    let legacy_built = noble_pcc::release::build_consumer_store_world_obligation(
+        &noble_pcc::release::ConsumerStoreWorldSpec {
+            parsed_ssa: &parsed,
+            spec_id: hex_to_arr32(&env.spec_id),
+            contract_id: hex_to_arr32(&env.contract_id),
+            abi_id: hex_to_arr32(&env.abi_id),
+            artifact_blake3: art_b3,
+            artifact_len: code.len(),
+            artifact_layout: noble_pcc::release::ArtifactByteListLayout::ChunkedListOfLists,
+            theorem_name: THM_NAME,
+            artifact_def_name: BYTES_DEF,
+            prog_def_name: "probeProg",
+            entry_pre_def_name: "probeEntryPre",
+            max_stack_bytes: u64::from(STACK_BYTES),
+            prog_binding_mode: noble_pcc::release::OptionBProgBindingMode::DirectExactDef,
+            nonvacuous_theorem_name: ENTRY_NAME,
+            behavioral_spec: None,
+        },
+    )
+    .expect("built obligation");
+    let legacy_rcpt = certify_option_b_export(
+        chain,
+        180_000,
+        OptionBExportCertifyRequest {
+            raw_ndjson: &ndjson,
+            binding: legacy_built.binding(),
+            expected_theorem_ast: legacy_built.expected_theorem_ast(),
+            pinned_base: &OptionBPinnedBaseClosure::compiled_in_store_world(),
+            untrusted_manifest: &profile,
+            pinned_lms_pubkey: &pk,
+            admitted_sw_imports: &[],
+        },
+    )
+    .expect("legacy boundless receipt");
+    assert_eq!(legacy_rcpt.certified_bound_blake3(), None);
+    assert_eq!(
+        verify_package_so_with_certified_bound(&so, &env_json, &pk, None, None, None, (&legacy_rcpt, good_spec))
+            .expect_err("legacy boundless receipt must fail closed")
+            .code,
+        "E_BOUND_NOT_CONSUMER_GENERATED"
+    );
+
+    // 4. Static `.npkg` + `certify_npkg_store_world` with the live bound-committed StoreWorld receipt:
+    //    verifies `certified_bound_blake3` in the static witness and populates `proven_execution_bounds` on recertification.
+    let entry_json = serde_json::json!({
+        "symbol_name": SYM_NAME,
+        "spec_id": env.spec_id,
+        "abi_id": env.abi_id,
+        "artifact_blake3": art_hex,
+        "stmt_blake3": profile.target_theorem_ast_blake3,
+        "claim_id": issued.claim_id(),
+        "independent_kernel_verified": true,
+        "release_receipt_blake3": issued.receipt_blake3(),
+        "release_receipt": issued,
+    });
+    let bundle = sign_symbol_entries(
+        &signer,
+        2,
+        (&env.spec_id, &env.contract_id, &env.abi_id),
+        &so,
+        vec![entry_json],
+    );
+    let bundle_json = serde_json::to_string_pretty(&bundle).expect("bundle json");
+    let mk_sym_spec = |stack_bound: u32| TestNpkgSymSpec {
+        name: SYM_NAME,
+        offset: 0,
+        size: u32::try_from(code.len()).expect("len"),
+        stack_bound,
+        isa: "x86_64",
+    };
+    let (npkg_bytes, _) = build_test_npkg(
+        (&env.spec_id, &env.contract_id, &env.abi_id),
+        0x1000,
+        &text,
+        &so,
+        &[mk_sym_spec(STACK_BYTES)],
+        Some(bundle_json.as_bytes()),
+        Some(approval_bytes),
+    );
+    let npkg_static = verify_npkg_bytes(&NpkgVerifyRequest {
+        npkg_bytes: &npkg_bytes,
+        pubkey: &pk,
+        manifest_override_json: None,
+        symbol_receipts_override_json: None,
+        replay_policy: NpkgReplayPolicy::StaticUnreplayed,
+    })
+    .expect("static .npkg");
+    assert!(npkg_static.proven_execution_bound().is_none(), "static unreplayed .npkg stays None");
+    assert_eq!(
+        npkg_static
+            .symbol_receipts()
+            .expect("symbol_receipts")
+            .symbols()[0]
+            .certified_bound_blake3(),
+        Some(expected_commit_hex.as_str())
+    );
+    let inputs = BTreeMap::from([(
+        SYM_NAME.to_string(),
+        StoreWorldSymbolRequest { request, nonvacuous_theorem: ENTRY_NAME },
+    )]);
+    let certified_npkg = certify_npkg_store_world(&npkg_static, &inputs).expect("certify_npkg_store_world");
+    assert_eq!(
+        certified_npkg.proven_execution_bounds()[SYM_NAME].certified_bound_blake3(),
+        expected_commit_hex
+    );
+
+    // 5. Live-replayed `.so` AND `.npkg` (`verify_npkg_bytes(..., RequireLiveReplay)` -> `npkg.rs:1821`)
+    //    with a bound-committed consumer receipt populate `proven_execution_bound` AND fail closed on tamper!
+    let tiny_code: &[u8] = &[0x48, 0x31, 0xC0, 0xC3];
+    let tiny_art_b3 = *blake3::hash(tiny_code).as_bytes();
+    let tiny_art_hex = encode_hex(&tiny_art_b3);
+    let (tiny_so, tiny_text) = build_multisymbol_so(&[("bound_sym", tiny_code, 0x12, None)], &[]);
+    let tiny_env = sign_boundary_lms_envelope_v2(&signer, 3, &tiny_so, &tiny_text, u64::from(STACK_BYTES));
+    let tiny_env_json = serde_json::to_string_pretty(&tiny_env).expect("tiny env json");
+    let tiny_ssa_hex = encode_hex(blake3::hash(b"p1-2:ssa:bound_sym").as_bytes());
+    let tiny_lean = format!(
+        "def noble_optb_spec_id : String := \"{spec}\"\n\
+         def noble_optb_contract_id : String := \"{contract}\"\n\
+         def noble_optb_abi_id : String := \"{abi}\"\n\
+         def noble_optb_candidate_ssa_blake3 : String := \"{ssa}\"\n\
+         def noble_optb_artifact_blake3 : String := \"{art}\"\n\
+         def boundSymBytes : List UInt8 := {bytes}\n\
+         theorem bound_sym_sound : boundSymBytes = boundSymBytes := rfl\n",
+        spec = tiny_env.spec_id,
+        contract = tiny_env.contract_id,
+        abi = tiny_env.abi_id,
+        ssa = tiny_ssa_hex,
+        art = tiny_art_hex,
+        bytes = format_lean_byte_list(tiny_code),
+    );
+    let tiny_work = dir.path.join("tiny_work");
+    let exports_dir = dir.path.join("exports");
+    fs::create_dir_all(&tiny_work).expect("mkdir tiny_work");
+    fs::create_dir_all(&exports_dir).expect("mkdir exports");
+    let tiny_ndjson = export_real_lean_optb_ndjson(
+        &tiny_work,
+        "BoundSymOptB",
+        &tiny_lean,
+        &[
+            "bound_sym_sound",
+            "boundSymBytes",
+            OPTB_BINDING_DEF_SPEC_ID,
+            OPTB_BINDING_DEF_CONTRACT_ID,
+            OPTB_BINDING_DEF_ABI_ID,
+            OPTB_BINDING_DEF_CANDIDATE_SSA,
+            OPTB_BINDING_DEF_ARTIFACT,
+        ],
+    );
+    fs::write(exports_dir.join("bound_sym.ndjson"), &tiny_ndjson).expect("write tiny ndjson");
+    let tiny_stmt_hex = encode_hex(
+        &compute_optb_theorem_ast_blake3_from_ndjson(&tiny_ndjson, "bound_sym_sound").expect("tiny stmt"),
+    );
+    let tiny_exp_hex = encode_hex(blake3::hash(&tiny_ndjson).as_bytes());
+    let tiny_claim_b3 = *blake3::hash(b"p1-2:claim:bound_sym").as_bytes();
+    let tiny_claim_hex = encode_hex(&tiny_claim_b3);
+    let tiny_closure_hex = encode_hex(&sw_closure);
+    let tiny_commit_hex = encode_hex(&derive_certified_bound_blake3(
+        &tiny_claim_b3,
+        &tiny_art_b3,
+        CertifiedResourceUnit::StackBytes,
+        CertifiedAccountingRule::StaticPeakStackBytes,
+        CertifiedExecutionModel::X86_64StoreWorld,
+        &expr_56,
+        "bound_sym_sound",
+    ));
+    let tiny_policy = ReleasePolicy::pinned_435();
+    let tiny_axioms = vec!["propext".to_string()];
+    let tiny_rcpt_digest = noble_pcc::release::receipt::compute_receipt_blake3_with_bound(
+        noble_pcc::release::receipt::ReceiptDigestInput {
+            schema: RELEASE_RECEIPT_SCHEMA,
+            subject_kind: "option_b_verified_export",
+            trust_model: RELEASE_TRUST_MODEL,
+            artifact_blake3: &tiny_art_hex,
+            claim_id: &tiny_claim_hex,
+            source_closure_blake3: &tiny_closure_hex,
+            base_closure_blake3: &tiny_closure_hex,
+            export_blake3: &tiny_exp_hex,
+            lean_binary_sha256: &tiny_policy.expected_lean_binary_sha256,
+            libleanshared_sha256: &tiny_policy.expected_libleanshared_sha256,
+            leanexport_sha256: &tiny_policy.expected_leanexport_sha256,
+            nanoda_sha256: &tiny_policy.expected_nanoda_sha256,
+            nanoda_stack_size_bytes: RELEASE_NANODA_STACK_BYTES,
+            con_ron_sha256: &tiny_policy.expected_con_ron_sha256,
+            con_ron_declarations_checked: 8,
+            leanchecker_paranoid_sha256: &tiny_policy.expected_leanchecker_paranoid_sha256,
+            axioms: &tiny_axioms,
+        },
+        Some(VerificationDepth::CompilationVerified),
+        Some(OptionBStatementAuthority::ConsumerGenerated),
+        Some(&tiny_commit_hex),
+    );
+    let tiny_rcpt_json = serde_json::json!({
+        "schema": RELEASE_RECEIPT_SCHEMA,
+        "subject_kind": "option_b_verified_export",
+        "trust_model": RELEASE_TRUST_MODEL,
+        "verification_depth": "compilation_verified",
+        "statement_authority": "consumer_generated",
+        "certified_bound_blake3": tiny_commit_hex,
+        "artifact_blake3": tiny_art_hex,
+        "claim_id": tiny_claim_hex,
+        "source_closure_blake3": tiny_closure_hex,
+        "base_closure_blake3": tiny_closure_hex,
+        "export_blake3": tiny_exp_hex,
+        "lean_binary_sha256": tiny_policy.expected_lean_binary_sha256,
+        "libleanshared_sha256": tiny_policy.expected_libleanshared_sha256,
+        "leanexport_sha256": tiny_policy.expected_leanexport_sha256,
+        "nanoda_sha256": tiny_policy.expected_nanoda_sha256,
+        "nanoda_stack_size_bytes": RELEASE_NANODA_STACK_BYTES,
+        "con_ron_sha256": tiny_policy.expected_con_ron_sha256,
+        "con_ron_declarations_checked": 8,
+        "leanchecker_paranoid_sha256": tiny_policy.expected_leanchecker_paranoid_sha256,
+        "axioms": tiny_axioms,
+        "receipt_blake3": tiny_rcpt_digest,
+    });
+    let tiny_entry = serde_json::json!({
+        "symbol_name": "bound_sym",
+        "spec_id": tiny_env.spec_id,
+        "abi_id": tiny_env.abi_id,
+        "artifact_blake3": tiny_art_hex,
+        "stmt_blake3": tiny_stmt_hex,
+        "claim_id": tiny_claim_hex,
+        "independent_kernel_verified": true,
+        "release_receipt_blake3": tiny_rcpt_digest,
+        "release_receipt": tiny_rcpt_json,
+        "option_b_export": {
+            "ndjson_path": "bound_sym.ndjson",
+            "target_theorem": "bound_sym_sound",
+            "artifact_def": "boundSymBytes",
+            "artifact_chunked": false,
+            "candidate_ssa_blake3": tiny_ssa_hex,
+        }
+    });
+    let tiny_bundle = sign_symbol_entries(
+        &signer,
+        4,
+        (&tiny_env.spec_id, &tiny_env.contract_id, &tiny_env.abi_id),
+        &tiny_so,
+        vec![tiny_entry.clone()],
+    );
+    let tiny_bundle_json = serde_json::to_string_pretty(&tiny_bundle).expect("tiny bundle json");
+    let so_replay_cfg = PackageSoLiveReplayConfig::pinned_default(Some(exports_dir), 180_000);
+    let mk_tiny_sym = |stack_bound: u32| TestNpkgSymSpec {
+        name: "bound_sym",
+        offset: 0,
+        size: u32::try_from(tiny_code.len()).expect("len"),
+        stack_bound,
+        isa: "x86_64",
+    };
+    let (tiny_npkg, _) = build_test_npkg(
+        (&tiny_env.spec_id, &tiny_env.contract_id, &tiny_env.abi_id),
+        0x1000,
+        &tiny_text,
+        &tiny_so,
+        &[mk_tiny_sym(STACK_BYTES)],
+        Some(tiny_bundle_json.as_bytes()),
+        Some(tiny_env_json.as_bytes()),
+    );
+    let npkg_live = verify_npkg_bytes(&NpkgVerifyRequest {
+        npkg_bytes: &tiny_npkg,
+        pubkey: &pk,
+        manifest_override_json: None,
+        symbol_receipts_override_json: None,
+        replay_policy: NpkgReplayPolicy::RequireLiveReplay(&so_replay_cfg),
+    })
+    .expect("live-replayed bound-committed .npkg");
+    assert_eq!(npkg_live.execution_model(), Some("x86_64_store_world"));
+    let npkg_bound = npkg_live
+        .proven_execution_bound()
+        .expect("live .npkg must populate proven_execution_bound");
+    assert_eq!(npkg_bound.certified_bound_blake3(), tiny_commit_hex);
+    assert_eq!(npkg_bound.expr_json(), expr_56);
+
+    // 6. Negative: `.npkg` with mismatched symtab `stack_bound` (56 -> 64) vs receipt's bound commitment
+    //    MUST fail closed with `E_BOUND_COMMITMENT_MISMATCH`!
+    let (tampered_npkg, _) = build_test_npkg(
+        (&tiny_env.spec_id, &tiny_env.contract_id, &tiny_env.abi_id),
+        0x1000,
+        &tiny_text,
+        &tiny_so,
+        &[mk_tiny_sym(STACK_BYTES + 8)],
+        Some(tiny_bundle_json.as_bytes()),
+        Some(tiny_env_json.as_bytes()),
+    );
+    assert_eq!(
+        verify_npkg_bytes(&NpkgVerifyRequest {
+            npkg_bytes: &tampered_npkg,
+            pubkey: &pk,
+            manifest_override_json: None,
+            symbol_receipts_override_json: None,
+            replay_policy: NpkgReplayPolicy::RequireLiveReplay(&so_replay_cfg),
+        })
+        .expect_err("tampered .npkg stack_bound vs receipt bound commitment must fail closed")
+        .code,
+        "E_BOUND_COMMITMENT_MISMATCH"
+    );
+
+    // 7. Negative: stripping `certified_bound_blake3` inside `.npkg` witness bundle fails closed with `E_RELEASE_RECEIPT_TAMPERED`!
+    let mut stripped_entry = tiny_entry;
+    stripped_entry["release_receipt"].as_object_mut().expect("obj").remove("certified_bound_blake3");
+    let stripped_bundle = sign_symbol_entries(
+        &signer,
+        5,
+        (&tiny_env.spec_id, &tiny_env.contract_id, &tiny_env.abi_id),
+        &tiny_so,
+        vec![stripped_entry],
+    );
+    let stripped_bundle_json = serde_json::to_string_pretty(&stripped_bundle).expect("bundle");
+    let (stripped_npkg, _) = build_test_npkg(
+        (&tiny_env.spec_id, &tiny_env.contract_id, &tiny_env.abi_id),
+        0x1000,
+        &tiny_text,
+        &tiny_so,
+        &[mk_tiny_sym(STACK_BYTES)],
+        Some(stripped_bundle_json.as_bytes()),
+        Some(tiny_env_json.as_bytes()),
+    );
+    assert_eq!(
+        verify_npkg_bytes(&NpkgVerifyRequest {
+            npkg_bytes: &stripped_npkg,
+            pubkey: &pk,
+            manifest_override_json: None,
+            symbol_receipts_override_json: None,
+            replay_policy: NpkgReplayPolicy::RequireLiveReplay(&so_replay_cfg),
+        })
+        .expect_err("stripping certified_bound_blake3 in .npkg witness must fail closed")
+        .code,
+        "E_RELEASE_RECEIPT_TAMPERED"
+    );
 }

@@ -10,9 +10,12 @@
 //! - NONE of `BoundObligation`, `ReleaseEvidence`, `ReleaseChecker` derive `Deserialize` or
 //!   `Default`, and ZERO `..` struct wildcards appear in digest or binding paths.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use noble_ssa_ast::SwImportId;
+use noble_verify_core::evidence::ExecutionModel;
+use noble_verify_core::resource_bound::{AccountingRule, BoundExpr, InputDomain, ProvenBound, ResourceUnit};
 
 use crate::pqc_lms::LmsPublicKey;
 
@@ -871,17 +874,36 @@ impl ReleaseChecker {
 
     /// Public fail-closed Option B receipt minter for callers already holding the three
     /// private-constructor Option B witnesses (`VerifiedOptionBExport`, `OptionBReplayVerdict`,
-    /// `VerifiedSpecProfileManifest`).
+    /// `VerifiedSpecProfileManifest`). Automatically commits the consumer-proved `ProvenBound`
+    /// into `certified_bound_blake3` when `ConsumerGenerated` + non-`StatementChecked`.
     pub fn certify_verified_option_b(
         &self,
         verified_export: &VerifiedOptionBExport,
         replay_verdict: &OptionBReplayVerdict,
         manifest: &VerifiedSpecProfileManifest,
     ) -> Result<ReleaseReceipt, ReleaseDenial> {
+        self.certify_verified_option_b_with_bound(verified_export, replay_verdict, manifest, None)
+    }
+
+    /// Public fail-closed Option B receipt minter with optional explicit [`ProvenBound`]
+    /// commitment (falls back to consumer-proved StoreWorld stack bound when `None`).
+    pub fn certify_verified_option_b_with_bound(
+        &self,
+        verified_export: &VerifiedOptionBExport,
+        replay_verdict: &OptionBReplayVerdict,
+        manifest: &VerifiedSpecProfileManifest,
+        proven_bound: Option<&ProvenBound>,
+    ) -> Result<ReleaseReceipt, ReleaseDenial> {
         self.ensure_no_olean_cache_configured()?;
         let bound = BoundObligation::for_option_b_export(verified_export, replay_verdict, manifest)?;
         let evidence = self.certify(bound)?;
-        Ok(ReleaseReceipt::from_evidence(&evidence))
+        if let Some(explicit_bound) = proven_bound {
+            return ReleaseReceipt::from_evidence_with_proven_bound(&evidence, explicit_bound);
+        }
+        match derive_consumer_stack_bound(&evidence)? {
+            Some(derived) => ReleaseReceipt::from_evidence_with_proven_bound(&evidence, &derived),
+            None => Ok(ReleaseReceipt::from_evidence(&evidence)),
+        }
     }
 
     /// Single-input Option B certification authority: `BoundObligation<'_> -> ReleaseEvidence`.
@@ -937,6 +959,25 @@ impl ReleaseChecker {
         )?;
         self.certify_verified_option_b(&verified_export, &replay_verdict, manifest)
     }
+}
+
+fn derive_consumer_stack_bound(evidence: &ReleaseEvidence) -> Result<Option<ProvenBound>, ReleaseDenial> {
+    if evidence.statement_authority() != Some(OptionBStatementAuthority::ConsumerGenerated)
+        || evidence.verification_depth() == VerificationDepth::StatementChecked
+    {
+        return Ok(None);
+    }
+    let (Some(max_stack), Some(theorem_ref)) = (evidence.certified_max_stack_bytes(), evidence.verified_theorems().first()) else {
+        return Ok(None);
+    };
+    let domain = InputDomain::new("store_world_entry", BTreeMap::new())
+        .map_err(|e| ReleaseDenial::new(e.code, e.message))?;
+    ProvenBound::new(
+        ResourceUnit::StackBytes, domain, BoundExpr::Const(max_stack),
+        ExecutionModel::X86_64StoreWorld, AccountingRule::StaticPeakStackBytes, theorem_ref.as_str(),
+    )
+    .map(Some)
+    .map_err(|e| ReleaseDenial::new(e.code, e.message))
 }
 
 fn validate_option_b_cutover_invariants(

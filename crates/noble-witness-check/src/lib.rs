@@ -28,13 +28,13 @@ use noble_pcc::strict_json::{parse_strict_json_object, StrictJsonError};
 use noble_ssa_ast::SwImportId;
 use serde::{Deserialize, Serialize};
 
-pub use bound::{CertifiedAccountingRule, CertifiedBoundSpec, CertifiedExecutionBound, CertifiedExecutionModel, CertifiedResourceUnit};
+pub use bound::{derive_bound_theorem_digest, derive_certified_bound_blake3, CertifiedAccountingRule, CertifiedBoundSpec, CertifiedExecutionBound, CertifiedExecutionModel, CertifiedResourceUnit};
 
 pub use live_replay_so::{compute_optb_theorem_ast_blake3_from_ndjson, run_verify_package_so_cli, PackageSoLiveReplayConfig, UntrustedSymbolOptionBExport, VerifiedReplayKernelPins, LIVE_OPTION_B_DUAL_KERNEL_MODE, STATEMENT_CHECKED_UNADMITTED_STATUS};
-pub use multisym_so::{canonical_symbol_receipt_bundle_signing_message, compute_symbol_receipt_bundle_blake3, verify_package_so_with_live_replay, verify_package_so_with_receipts, ReplayRequirement, SymbolReceiptBundleSigningInputs, SymbolReceiptDigestInput, UntrustedSymbolReceiptBundle, UntrustedSymbolReceiptEntry, VerifiedSymbolReceiptEntry, VerifiedSymbolReceiptsSummary, OFFLINE_SYMBOL_RECEIPTS_MODE, SYMBOL_RECEIPTS_AUTHENTICATED_STATUS, SYMBOL_RECEIPT_BUNDLE_DIGEST_DOMAIN, SYMBOL_RECEIPT_BUNDLE_LMS_SIGNING_DOMAIN, SYMBOL_RECEIPT_BUNDLE_SCHEMA};
+pub use multisym_so::{canonical_symbol_receipt_bundle_signing_message, compute_symbol_receipt_bundle_blake3, verify_package_so_with_certified_bound, verify_package_so_with_live_replay, verify_package_so_with_receipts, ReplayRequirement, SymbolReceiptBundleSigningInputs, SymbolReceiptDigestInput, UntrustedSymbolReceiptBundle, UntrustedSymbolReceiptEntry, VerifiedSymbolReceiptEntry, VerifiedSymbolReceiptsSummary, OFFLINE_SYMBOL_RECEIPTS_MODE, SYMBOL_RECEIPTS_AUTHENTICATED_STATUS, SYMBOL_RECEIPT_BUNDLE_DIGEST_DOMAIN, SYMBOL_RECEIPT_BUNDLE_LMS_SIGNING_DOMAIN, SYMBOL_RECEIPT_BUNDLE_SCHEMA};
 pub use noble_pcc::release::receipt::VerificationDepth as WitnessVerificationDepth;
 pub use npkg::{parse_lms_pubkey_json, run_verify_npkg_cli, verify_npkg_bytes, NpkgReplayPolicy, NpkgVerifyRequest, VerifiedNpkgSymbol, VerifiedNpkgWitness, FLAG_ELF_DYN, FLAG_ELF_EXEC, FLAG_HAS_APPROVAL, FLAG_HAS_EXEC_TEXT, FLAG_HAS_WITNESS, KNOWN_FLAGS_MASK, NPKG_HEADER_HASH_COVERED, NPKG_HEADER_SIZE, NPKG_LIVE_REPLAYED_STATUS, NPKG_MAGIC, NPKG_PAGE_SIZE, NPKG_STATIC_UNREPLAYED_STATUS, NPKG_SYMTAB_ENTRY_SIZE, NPKG_VERSION, NPKG_WITNESS_SCHEMA};
-pub use option_b::{verify_option_b_export_standalone, verify_option_b_export_with_binding, LiveReplayConfig, OptionBStandaloneRequest, VerifiedOptionBExportWitness};
+pub use option_b::{certify_option_b_export_witness, verify_option_b_export_standalone, verify_option_b_export_with_binding, LiveReplayConfig, OptionBStandaloneRequest, VerifiedOptionBExportWitness};
 pub use package_so::{canonical_boundary_package_signing_message, compute_impl_cert_blake3, verify_package_so_bytes, BoundaryPackageSigningInputs, UntrustedBoundaryPackageLmsEnvelope, VerifiedPackageSoWitness, BOUNDARY_PACKAGE_LMS_ENVELOPE_SCHEMA, BOUNDARY_PACKAGE_LMS_SIGNING_DOMAIN, BOUNDARY_PACKAGE_SCHEMA, TRIPLE_KERNEL_ADMITTED_STATUS, UNVERIFIED_BUILD_ARTIFACT_STATUS};
 
 pub const SELF_DISCLOSURE_SCHEMA: &str = "noble-witness-check-self-disclosure/v1";
@@ -228,6 +228,8 @@ pub struct VerifiedReceiptWitness {
     source_closure_blake3: String,
     base_closure_blake3: String,
     receipt_blake3: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    certified_bound_blake3: Option<String>,
     nanoda_stack_size_bytes: u64,
     con_ron_declarations_checked: usize,
     con_ron_passed_claimed: bool,
@@ -248,6 +250,7 @@ impl VerifiedReceiptWitness {
     pub fn claim_id(&self) -> &str { &self.claim_id }
     pub fn artifact_blake3(&self) -> &str { &self.artifact_blake3 }
     pub fn receipt_blake3(&self) -> &str { &self.receipt_blake3 }
+    pub fn certified_bound_blake3(&self) -> Option<&str> { self.certified_bound_blake3.as_deref() }
     pub const fn lms_envelope_authenticated(&self) -> bool { self.lms_envelope_authenticated }
 }
 
@@ -425,6 +428,7 @@ pub fn verify_receipt_json(
         source_closure_blake3: validated.source_closure_blake3().to_string(),
         base_closure_blake3: validated.base_closure_blake3().to_string(),
         receipt_blake3: validated.receipt_blake3().to_string(),
+        certified_bound_blake3: validated.certified_bound_blake3().map(ToOwned::to_owned),
         nanoda_stack_size_bytes: RELEASE_NANODA_STACK_BYTES,
         con_ron_declarations_checked: validated.con_ron_declarations_checked(),
         con_ron_passed_claimed: true,

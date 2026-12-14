@@ -26,7 +26,9 @@ use serde::Serialize;
 use crate::{CertifiedExecutionBound, decode_strict_hex_32, werr, WitnessCheckError, EXPORT_DAG_UNREPLAYED_MODE, OFFLINE_FORMAT_VALIDATED_STATUS, TRIPLE_KERNEL_LIVE_REPLAYED_MODE};
 
 mod certification;
+mod witness;
 pub use certification::{certify_npkg_store_world, certify_store_world_export, CertifiedStoreWorldSymbols, StoreWorldSymbolRequest};
+pub use witness::certify_option_b_export_witness;
 
 const MAX_AST_MATERIALIZE_DEPTH: usize = 512;
 

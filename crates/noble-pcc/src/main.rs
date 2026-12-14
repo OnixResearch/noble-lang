@@ -10,7 +10,7 @@ fn print_usage() {
            verify-lms-envelope     Verify a CNSA 2.0 NIST SP 800-208 LMS (`LMS_SHAKE_M32_H5`) signed envelope\n\
            boundary-audit          Re-validate a ReleaseReceipt offline and emit an honest Proven/Assumed/Residual-TCB boundary audit report\n\
            check-claim-registry    Evaluate closed ClaimRegistry release-kernel gates & emit deterministic AsciiDoc vault claim table\n\
-           (Legacy pre-Option-B CLI subcommands — including check-linkset, admit-linkset, and verify-release-profile — live in `noble-pcc-legacy`.)"
+           (Legacy pre-Option-B CLI subcommands — including check-linkset, admit-linkset, and verify-release-profile — were archived on the `legacy` branch.)"
     );
 }
 
@@ -33,7 +33,7 @@ fn main() {
         match sub {
             "check-linkset" | "admit-linkset" | "list-contracts" | "verify-linked-pcc"
             | "verify-store-world-pcc" | "verify-store-world-regalloc-pcc" => {
-                exit_json_err("error", "verified", "E_USAGE", &format!("legacy `{sub}` lives in `noble-pcc-legacy {sub}`"), 2);
+                exit_json_err("error", "verified", "E_USAGE", &format!("legacy Option A `{sub}` was archived on the `legacy` branch"), 2);
             }
             _ => {}
         }

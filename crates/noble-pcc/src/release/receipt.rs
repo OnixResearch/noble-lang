@@ -10,6 +10,7 @@
 //! - `FormatValidatedUnreplayed` is explicitly unreplayed offline metadata: it NEVER converts
 //!   into `ReleaseEvidence` or `ReleaseReceipt`!
 
+use noble_verify_core::resource_bound::ProvenBound;
 use serde::{Deserialize, Serialize};
 
 use crate::pcc_elf::{
@@ -31,6 +32,36 @@ pub const RELEASE_RECEIPT_SCHEMA: &str = "noble-pcc-release-receipt/v2";
 
 /// Domain tag for canonical v2 `receipt_blake3` computation over EVERY field.
 pub const RELEASE_RECEIPT_DIGEST_DOMAIN: &str = "noble-pcc-release-receipt-digest/v2";
+
+/// Domain separator for canonical `ProvenBound` commitment stored inside
+/// `ReleaseReceipt.certified_bound_blake3` (hashed into `receipt_blake3`).
+pub const CERTIFIED_BOUND_COMMITMENT_DOMAIN: &str = "noble-certified-bound-commitment/v1";
+
+/// Compute the canonical `ProvenBound` commitment digest committed inside `certified_bound_blake3`.
+pub fn compute_certified_bound_blake3(
+    claim_id: &[u8; 32], artifact_blake3: &[u8; 32], unit: &str, accounting_rule: &str,
+    execution_model: &str, expr_json: &str, theorem_ref: &str,
+) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(CERTIFIED_BOUND_COMMITMENT_DOMAIN.as_bytes());
+    h.update(&[0u8]);
+    h.update(claim_id);
+    h.update(artifact_blake3);
+    for field in [unit, accounting_rule, execution_model, expr_json.trim(), theorem_ref.trim()] {
+        h.update(&(field.len() as u64).to_le_bytes());
+        h.update(field.as_bytes());
+        h.update(&[0u8]);
+    }
+    *h.finalize().as_bytes()
+}
+
+/// Compute the canonical `certified_bound_blake3` commitment for a validated [`ProvenBound`].
+pub fn compute_proven_bound_commitment(claim_id: &[u8; 32], artifact_blake3: &[u8; 32], bound: &ProvenBound) -> [u8; 32] {
+    compute_certified_bound_blake3(
+        claim_id, artifact_blake3, bound.unit().as_str(), bound.accounting_rule().as_str(),
+        bound.execution_model().label(), &bound.expr().to_canonical_json(), bound.theorem_ref(),
+    )
+}
 
 /// Honest verification depth distinguishing `.nssa` translation validation from behavioral spec
 /// verification (closes Soundness Audit H1).
@@ -298,6 +329,21 @@ impl ReleaseReceipt {
             ));
         }
         Ok(Self::build_from_evidence(evidence, Some(hex32(&certified_bound_blake3))))
+    }
+
+    /// Mint a `ReleaseReceipt` cryptographically committing to a validated [`ProvenBound`] whose
+    /// `theorem_ref` was verified inside `evidence`.
+    pub fn from_evidence_with_proven_bound(
+        evidence: &ReleaseEvidence,
+        bound: &ProvenBound,
+    ) -> Result<Self, ReleaseDenial> {
+        if !evidence.verified_theorems().iter().any(|t| t == bound.theorem_ref()) {
+            return Err(ReleaseDenial::new(
+                "E_RELEASE_RECEIPT_BOUND_THEOREM_MISMATCH",
+                format!("ProvenBound theorem_ref `{}` was not verified in ReleaseEvidence", bound.theorem_ref()),
+            ));
+        }
+        Self::from_evidence_with_bound(evidence, compute_proven_bound_commitment(evidence.claim_id(), evidence.artifact_blake3(), bound))
     }
 
     fn build_from_evidence(evidence: &ReleaseEvidence, certified_bound_blake3: Option<String>) -> Self {
