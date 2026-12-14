@@ -76,6 +76,8 @@ if grep -rnE '^[[:space:]]*#\[allow\(' \
   crates/noble-spec-dossier/tests/ \
   crates/noble-tools/src/ \
   crates/noble-tools/tests/ \
+  crates/noble-store-core/src/ \
+  crates/noble-store-core/tests/ \
   crates/noble-workflow-tools/src/ \
   crates/noble-workflow-tools/tests/ \
   crates/noble-lower/src/bp_o1_dispatch.rs \
@@ -92,7 +94,7 @@ fi
 
 # 2. Every Rust crate root must declare #![forbid(unsafe_code)]
 MISSING_FORBID=0
-for f in crates/noble-pcc/src/lib.rs crates/noble-pcc-legacy/src/lib.rs crates/noble-witness-check/src/lib.rs crates/noble-witness-check/src/main.rs crates/noble-ssa-ast/src/lib.rs crates/noble-ssa/src/lib.rs crates/noble-lower/src/lib.rs crates/noble-pcc-elf-core/src/lib.rs crates/noble-pcc-core/src/lib.rs crates/noble-embed/src/lib.rs crates/noble-research/src/lib.rs crates/noble-ci-gates/src/lib.rs crates/noble-ci-gates/src/main.rs crates/noble-spec-dossier/src/lib.rs crates/noble-spec-dossier/src/main.rs crates/noble-tools/src/lib.rs crates/noble-tools/src/main.rs crates/noble-workflow-tools/src/lib.rs crates/noble-workflow-tools/src/main.rs; do
+for f in crates/noble-pcc/src/lib.rs crates/noble-pcc-legacy/src/lib.rs crates/noble-witness-check/src/lib.rs crates/noble-witness-check/src/main.rs crates/noble-ssa-ast/src/lib.rs crates/noble-ssa/src/lib.rs crates/noble-lower/src/lib.rs crates/noble-pcc-elf-core/src/lib.rs crates/noble-pcc-core/src/lib.rs crates/noble-embed/src/lib.rs crates/noble-research/src/lib.rs crates/noble-ci-gates/src/lib.rs crates/noble-ci-gates/src/main.rs crates/noble-spec-dossier/src/lib.rs crates/noble-spec-dossier/src/main.rs crates/noble-tools/src/lib.rs crates/noble-tools/src/main.rs crates/noble-workflow-tools/src/lib.rs crates/noble-workflow-tools/src/main.rs crates/noble-store-core/src/lib.rs; do
   if [ -f "$f" ] && ! grep -q '#!\[forbid(unsafe_code)\]' "$f"; then
     echo "  missing #![forbid(unsafe_code)] in $f" >&2
     MISSING_FORBID=1
