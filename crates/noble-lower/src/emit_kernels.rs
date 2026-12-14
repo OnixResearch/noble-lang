@@ -19,6 +19,10 @@ use noble_ssa::pcc_ssa::{
 };
 
 use crate::avx2_emit::package_pic_text_as_elf64_so;
+use crate::x86_typed::{
+    AluOp, AsmProgram, BranchRelaxPolicy, CondCode, DispKind, Gpr, LapInst, Opmask, RegAllocInst,
+    ShiftOp, SubWidth, SuperoptTypedInst, TypedAsmProgram, Zmm,
+};
 
 // ============================================================================
 // 1. FNV-1a 64-bit Hash (`X86_64Fnv1aSem.lean` — 47 bytes standalone PIC x86_64)
@@ -26,13 +30,6 @@ use crate::avx2_emit::package_pic_text_as_elf64_so;
 
 pub const FNV1A_STD_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 pub const FNV1A_STD_PRIME: u64 = 0x0000_0100_0000_01b3;
-
-const FNV1A_SEG0: [u8; 2] = [0x48, 0xB8];
-const FNV1A_SEG1: [u8; 7] = [0x48, 0x85, 0xF6, 0x7E, 0x1F, 0x49, 0xB8];
-const FNV1A_SEG2: [u8; 22] = [
-    0x31, 0xC9, 0x0F, 0xB6, 0x14, 0x0F, 0x48, 0x31, 0xD0, 0x49, 0x0F, 0xAF, 0xC0, 0x48, 0xFF,
-    0xC1, 0x48, 0x39, 0xF1, 0x72, 0xED, 0xC3,
-];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Fnv1aParams {
@@ -206,14 +203,54 @@ pub fn extract_fnv1a_params_from_ssa(ssa_fn: &PccMemFunction) -> Result<Fnv1aPar
 }
 
 /// Emits the exact 47-byte standalone PIC x86_64 FNV-1a `.text` matching
-/// `X86_64Fnv1aSem.buildFnv1aBytes` byte-for-byte.
+/// `X86_64Fnv1aSem.buildFnv1aBytes` byte-for-byte via LAP typed instructions.
 pub fn emit_fnv1a_text(params: Fnv1aParams) -> Vec<u8> {
-    let mut out = Vec::with_capacity(47);
-    out.extend_from_slice(&FNV1A_SEG0);
-    out.extend_from_slice(&params.offset_basis.to_le_bytes());
-    out.extend_from_slice(&FNV1A_SEG1);
-    out.extend_from_slice(&params.prime.to_le_bytes());
-    out.extend_from_slice(&FNV1A_SEG2);
+    let mut asm = AsmProgram::new();
+    let loop_head = asm.new_label();
+    let done = asm.new_label();
+
+    asm.push(RegAllocInst::MovImm64 {
+        dst: Gpr::Rax,
+        imm: params.offset_basis,
+    });
+    asm.push(RegAllocInst::TestSelf(Gpr::Rsi));
+    asm.jcc(CondCode::Sle, done);
+    asm.push(RegAllocInst::MovImm64 {
+        dst: Gpr::R8,
+        imm: params.prime,
+    });
+    asm.push(RegAllocInst::XorSelf32 { dst: Gpr::Rcx });
+
+    asm.bind_label(loop_head);
+    asm.push(RegAllocInst::LoadMemIdxSubCompact {
+        width: SubWidth::U8,
+        dst: Gpr::Rdx,
+        base: Gpr::Rdi,
+        idx: Gpr::Rcx,
+    });
+    asm.push(RegAllocInst::AluRR {
+        op: AluOp::Bxor,
+        dst: Gpr::Rax,
+        src: Gpr::Rdx,
+    });
+    asm.push(RegAllocInst::ImulRR {
+        dst: Gpr::Rax,
+        src: Gpr::R8,
+    });
+    asm.push(RegAllocInst::IncReg(Gpr::Rcx));
+    asm.push(RegAllocInst::CmpRR {
+        lhs: Gpr::Rcx,
+        rhs: Gpr::Rsi,
+    });
+    asm.jcc(CondCode::Ult, loop_head);
+
+    asm.bind_label(done);
+    asm.push(RegAllocInst::Ret);
+
+    let out = asm
+        .encode_leaf(BranchRelaxPolicy::RelaxShort)
+        .expect("FNV-1a LAP program must encode")
+        .bytes;
     debug_assert_eq!(out.len(), 47);
     out
 }
@@ -264,33 +301,6 @@ pub fn run_emit_fnv1a_pcc(args: &EmitFnv1aPccArgs) -> Result<EmitFnv1aPccReceipt
 // ============================================================================
 // 2. RFC 1071 Internet Checksum (`X86_64CksumSem.lean` — 215 bytes PIC x86_64)
 // ============================================================================
-
-/// Exact 215-byte standalone PIC x86_64 `.text` matching `X86_64CksumSem.rfc1071CksumBytes`
-/// (32B unrolled 4x8B carry-chain main loop + 8B/2B/1B tails + 64->32->16 fold + 16-bit byte-swap
-/// + `init_sum` fold + complement).
-const RFC1071_CKSUM_BYTES: [u8; 215] = [
-    // Segment 0 (0x00..0x30, 49 bytes)
-    0x31, 0xC0, 0x45, 0x31, 0xC0, 0x49, 0x89, 0xF1, 0x49, 0x83, 0xE1, 0xE0, 0x4D, 0x39, 0xC8,
-    0x73, 0x20, 0x4A, 0x03, 0x04, 0x07, 0x4A, 0x13, 0x44, 0x07, 0x08, 0x4A, 0x13, 0x44, 0x07,
-    0x10, 0x4A, 0x13, 0x44, 0x07, 0x18, 0x48, 0x83, 0xD0, 0x00, 0x49, 0x83, 0xC0, 0x20, 0x4D,
-    0x39, 0xC8, 0x72, 0xE0,
-    // Segment 1 (0x31..0x6E, 62 bytes)
-    0x49, 0x89, 0xF1, 0x49, 0x83, 0xE1, 0xF8, 0x4D, 0x39, 0xC8, 0x73, 0x11, 0x4A, 0x03, 0x04,
-    0x07, 0x48, 0x83, 0xD0, 0x00, 0x49, 0x83, 0xC0, 0x08, 0x4D, 0x39, 0xC8, 0x72, 0xEF, 0x49,
-    0x89, 0xF1, 0x49, 0x83, 0xE1, 0xFE, 0x4D, 0x39, 0xC8, 0x73, 0x15, 0x42, 0x0F, 0xB7, 0x0C,
-    0x07, 0x48, 0x01, 0xC8, 0x48, 0x83, 0xD0, 0x00, 0x49, 0x83, 0xC0, 0x02, 0x4D, 0x39, 0xC8,
-    0x72, 0xEB,
-    // Segment 2 (0x6F..0xA3, 53 bytes)
-    0x49, 0x39, 0xF0, 0x73, 0x0C, 0x42, 0x0F, 0xB6, 0x0C, 0x07, 0x48, 0x01, 0xC8, 0x48, 0x83,
-    0xD0, 0x00, 0x48, 0x89, 0xC1, 0x48, 0xC1, 0xE9, 0x20, 0x01, 0xC8, 0x83, 0xD0, 0x00, 0x89,
-    0xC1, 0xC1, 0xE9, 0x10, 0x25, 0xFF, 0xFF, 0x00, 0x00, 0x01, 0xC8, 0x89, 0xC1, 0xC1, 0xE9,
-    0x10, 0x25, 0xFF, 0xFF, 0x00, 0x00, 0x01, 0xC8,
-    // Segment 3 (0xA4..0xD6, 51 bytes)
-    0x89, 0xC1, 0xC1, 0xE9, 0x08, 0xC1, 0xE0, 0x08, 0x09, 0xC8, 0x25, 0xFF, 0xFF, 0x00, 0x00,
-    0x48, 0x01, 0xD0, 0x48, 0x89, 0xC1, 0x48, 0xC1, 0xE9, 0x10, 0x25, 0xFF, 0xFF, 0x00, 0x00,
-    0x48, 0x01, 0xC8, 0x89, 0xC1, 0xC1, 0xE9, 0x10, 0x25, 0xFF, 0xFF, 0x00, 0x00, 0x01, 0xC8,
-    0x35, 0xFF, 0xFF, 0x00, 0x00, 0xC3,
-];
 
 #[derive(Clone, Debug)]
 pub struct CompiledRfc1071Cksum {
@@ -585,9 +595,297 @@ pub fn validate_rfc1071_cksum_ssa(ssa_fn: &PccMemFunction) -> Result<(), PccElfE
 }
 
 /// Emits the exact 215-byte standalone PIC x86_64 RFC 1071 checksum `.text` matching
-/// `X86_64CksumSem.rfc1071CksumBytes` byte-for-byte.
+/// `X86_64CksumSem.rfc1071CksumBytes` byte-for-byte via LAP typed instructions.
 pub fn emit_rfc1071_cksum_text() -> Vec<u8> {
-    RFC1071_CKSUM_BYTES.to_vec()
+    let mut asm = TypedAsmProgram::<LapInst>::new();
+    let loop32 = asm.new_label();
+    let loop8_check = asm.new_label();
+    let loop8 = asm.new_label();
+    let loop2_check = asm.new_label();
+    let loop2 = asm.new_label();
+    let tail1_check = asm.new_label();
+    let fold = asm.new_label();
+
+    // Segment 0: 32B unrolled 4x8B carry-chain loop
+    asm.push(LapInst::base(RegAllocInst::XorSelf32 { dst: Gpr::Rax }));
+    asm.push(LapInst::base(RegAllocInst::XorSelf32 { dst: Gpr::R8 }));
+    asm.push(LapInst::base(RegAllocInst::MovRR {
+        dst: Gpr::R9,
+        src: Gpr::Rsi,
+    }));
+    asm.push(LapInst::base(RegAllocInst::AluRI8 {
+        op: AluOp::Band,
+        dst: Gpr::R9,
+        imm8: -32,
+    }));
+    asm.push(LapInst::base(RegAllocInst::CmpRR {
+        lhs: Gpr::R8,
+        rhs: Gpr::R9,
+    }));
+    asm.jcc(CondCode::Uge, loop8_check);
+
+    asm.bind_label(loop32);
+    asm.push(LapInst::Add64FromMemIdxDisp {
+        dst: Gpr::Rax,
+        base: Gpr::Rdi,
+        idx: Gpr::R8,
+        disp: DispKind::Zero,
+    });
+    asm.push(LapInst::Adc64FromMemIdxDisp {
+        dst: Gpr::Rax,
+        base: Gpr::Rdi,
+        idx: Gpr::R8,
+        disp: DispKind::Disp8(8),
+    });
+    asm.push(LapInst::Adc64FromMemIdxDisp {
+        dst: Gpr::Rax,
+        base: Gpr::Rdi,
+        idx: Gpr::R8,
+        disp: DispKind::Disp8(16),
+    });
+    asm.push(LapInst::Adc64FromMemIdxDisp {
+        dst: Gpr::Rax,
+        base: Gpr::Rdi,
+        idx: Gpr::R8,
+        disp: DispKind::Disp8(24),
+    });
+    asm.push(LapInst::Adc64RI8 {
+        dst: Gpr::Rax,
+        imm8: 0,
+    });
+    asm.push(LapInst::base(RegAllocInst::AluRI8 {
+        op: AluOp::Add,
+        dst: Gpr::R8,
+        imm8: 32,
+    }));
+    asm.push(LapInst::base(RegAllocInst::CmpRR {
+        lhs: Gpr::R8,
+        rhs: Gpr::R9,
+    }));
+    asm.jcc(CondCode::Ult, loop32);
+
+    // Segment 1: 8B tail loop + 2B tail loop
+    asm.bind_label(loop8_check);
+    asm.push(LapInst::base(RegAllocInst::MovRR {
+        dst: Gpr::R9,
+        src: Gpr::Rsi,
+    }));
+    asm.push(LapInst::base(RegAllocInst::AluRI8 {
+        op: AluOp::Band,
+        dst: Gpr::R9,
+        imm8: -8,
+    }));
+    asm.push(LapInst::base(RegAllocInst::CmpRR {
+        lhs: Gpr::R8,
+        rhs: Gpr::R9,
+    }));
+    asm.jcc(CondCode::Uge, loop2_check);
+
+    asm.bind_label(loop8);
+    asm.push(LapInst::Add64FromMemIdxDisp {
+        dst: Gpr::Rax,
+        base: Gpr::Rdi,
+        idx: Gpr::R8,
+        disp: DispKind::Zero,
+    });
+    asm.push(LapInst::Adc64RI8 {
+        dst: Gpr::Rax,
+        imm8: 0,
+    });
+    asm.push(LapInst::base(RegAllocInst::AluRI8 {
+        op: AluOp::Add,
+        dst: Gpr::R8,
+        imm8: 8,
+    }));
+    asm.push(LapInst::base(RegAllocInst::CmpRR {
+        lhs: Gpr::R8,
+        rhs: Gpr::R9,
+    }));
+    asm.jcc(CondCode::Ult, loop8);
+
+    asm.bind_label(loop2_check);
+    asm.push(LapInst::base(RegAllocInst::MovRR {
+        dst: Gpr::R9,
+        src: Gpr::Rsi,
+    }));
+    asm.push(LapInst::base(RegAllocInst::AluRI8 {
+        op: AluOp::Band,
+        dst: Gpr::R9,
+        imm8: -2,
+    }));
+    asm.push(LapInst::base(RegAllocInst::CmpRR {
+        lhs: Gpr::R8,
+        rhs: Gpr::R9,
+    }));
+    asm.jcc(CondCode::Uge, tail1_check);
+
+    asm.bind_label(loop2);
+    asm.push(LapInst::base(RegAllocInst::LoadMemIdxSubCompact {
+        width: SubWidth::U16,
+        dst: Gpr::Rcx,
+        base: Gpr::Rdi,
+        idx: Gpr::R8,
+    }));
+    asm.push(LapInst::base(RegAllocInst::AluRR {
+        op: AluOp::Add,
+        dst: Gpr::Rax,
+        src: Gpr::Rcx,
+    }));
+    asm.push(LapInst::Adc64RI8 {
+        dst: Gpr::Rax,
+        imm8: 0,
+    });
+    asm.push(LapInst::base(RegAllocInst::AluRI8 {
+        op: AluOp::Add,
+        dst: Gpr::R8,
+        imm8: 2,
+    }));
+    asm.push(LapInst::base(RegAllocInst::CmpRR {
+        lhs: Gpr::R8,
+        rhs: Gpr::R9,
+    }));
+    asm.jcc(CondCode::Ult, loop2);
+
+    // Segment 2: 1B tail + 64->32->16 fold
+    asm.bind_label(tail1_check);
+    asm.push(LapInst::base(RegAllocInst::CmpRR {
+        lhs: Gpr::R8,
+        rhs: Gpr::Rsi,
+    }));
+    asm.jcc(CondCode::Uge, fold);
+    asm.push(LapInst::base(RegAllocInst::LoadMemIdxSubCompact {
+        width: SubWidth::U8,
+        dst: Gpr::Rcx,
+        base: Gpr::Rdi,
+        idx: Gpr::R8,
+    }));
+    asm.push(LapInst::base(RegAllocInst::AluRR {
+        op: AluOp::Add,
+        dst: Gpr::Rax,
+        src: Gpr::Rcx,
+    }));
+    asm.push(LapInst::Adc64RI8 {
+        dst: Gpr::Rax,
+        imm8: 0,
+    });
+
+    asm.bind_label(fold);
+    asm.push(LapInst::base(RegAllocInst::MovRR {
+        dst: Gpr::Rcx,
+        src: Gpr::Rax,
+    }));
+    asm.push(LapInst::base(RegAllocInst::ShiftImm8 {
+        op: ShiftOp::Shr,
+        dst: Gpr::Rcx,
+        shamt: 32,
+    }));
+    asm.push(LapInst::Superopt(SuperoptTypedInst::Alu32RR {
+        op: AluOp::Add,
+        dst: Gpr::Rax,
+        src: Gpr::Rcx,
+    }));
+    asm.push(LapInst::Adc32RI8 {
+        dst: Gpr::Rax,
+        imm8: 0,
+    });
+    for _ in 0..2 {
+        asm.push(LapInst::Superopt(SuperoptTypedInst::Mov32ZextRR {
+            dst: Gpr::Rcx,
+            src: Gpr::Rax,
+        }));
+        asm.push(LapInst::Shift32Imm8 {
+            op: ShiftOp::Shr,
+            dst: Gpr::Rcx,
+            shamt: 16,
+        });
+        asm.push(LapInst::Alu32EaxImm32 {
+            op: AluOp::Band,
+            imm32: 0xffff,
+        });
+        asm.push(LapInst::Superopt(SuperoptTypedInst::Alu32RR {
+            op: AluOp::Add,
+            dst: Gpr::Rax,
+            src: Gpr::Rcx,
+        }));
+    }
+
+    // Segment 3: 16-bit byte-swap + init_sum fold + complement
+    asm.push(LapInst::Superopt(SuperoptTypedInst::Mov32ZextRR {
+        dst: Gpr::Rcx,
+        src: Gpr::Rax,
+    }));
+    asm.push(LapInst::Shift32Imm8 {
+        op: ShiftOp::Shr,
+        dst: Gpr::Rcx,
+        shamt: 8,
+    });
+    asm.push(LapInst::Shift32Imm8 {
+        op: ShiftOp::Shl,
+        dst: Gpr::Rax,
+        shamt: 8,
+    });
+    asm.push(LapInst::Superopt(SuperoptTypedInst::Alu32RR {
+        op: AluOp::Bor,
+        dst: Gpr::Rax,
+        src: Gpr::Rcx,
+    }));
+    asm.push(LapInst::Alu32EaxImm32 {
+        op: AluOp::Band,
+        imm32: 0xffff,
+    });
+    asm.push(LapInst::base(RegAllocInst::AluRR {
+        op: AluOp::Add,
+        dst: Gpr::Rax,
+        src: Gpr::Rdx,
+    }));
+    asm.push(LapInst::base(RegAllocInst::MovRR {
+        dst: Gpr::Rcx,
+        src: Gpr::Rax,
+    }));
+    asm.push(LapInst::base(RegAllocInst::ShiftImm8 {
+        op: ShiftOp::Shr,
+        dst: Gpr::Rcx,
+        shamt: 16,
+    }));
+    asm.push(LapInst::Alu32EaxImm32 {
+        op: AluOp::Band,
+        imm32: 0xffff,
+    });
+    asm.push(LapInst::base(RegAllocInst::AluRR {
+        op: AluOp::Add,
+        dst: Gpr::Rax,
+        src: Gpr::Rcx,
+    }));
+    asm.push(LapInst::Superopt(SuperoptTypedInst::Mov32ZextRR {
+        dst: Gpr::Rcx,
+        src: Gpr::Rax,
+    }));
+    asm.push(LapInst::Shift32Imm8 {
+        op: ShiftOp::Shr,
+        dst: Gpr::Rcx,
+        shamt: 16,
+    });
+    asm.push(LapInst::Alu32EaxImm32 {
+        op: AluOp::Band,
+        imm32: 0xffff,
+    });
+    asm.push(LapInst::Superopt(SuperoptTypedInst::Alu32RR {
+        op: AluOp::Add,
+        dst: Gpr::Rax,
+        src: Gpr::Rcx,
+    }));
+    asm.push(LapInst::Alu32EaxImm32 {
+        op: AluOp::Bxor,
+        imm32: 0xffff,
+    });
+    asm.push(LapInst::base(RegAllocInst::Ret));
+
+    let out = asm
+        .encode_leaf(BranchRelaxPolicy::RelaxShort)
+        .expect("RFC 1071 cksum LAP program must encode")
+        .bytes;
+    debug_assert_eq!(out.len(), 215);
+    out
 }
 
 pub fn compile_ssa_to_rfc1071_cksum(
@@ -637,19 +935,6 @@ pub fn run_emit_rfc1071_cksum_pcc(
 // ============================================================================
 // 3. AVX-512BW Byte-Slice Equality (`X86_64MemEqSem.lean` — 134 bytes PIC)
 // ============================================================================
-
-/// Exact 134-byte standalone PIC AVX-512BW `.text` matching `X86_64MemEqSem.bytesEqAvx512Bytes`.
-const BYTES_EQ_AVX512_BYTES: [u8; 134] = [
-    0x48, 0x85, 0xD2, 0x7E, 0x75, 0x45, 0x31, 0xC0, 0x49, 0x89, 0xD2, 0x49, 0x83, 0xE2, 0xC0,
-    0x74, 0x28, 0x62, 0xB1, 0x7F, 0x48, 0x6F, 0x04, 0x07, 0x62, 0xB1, 0x7F, 0x48, 0x6F, 0x0C,
-    0x06, 0x62, 0xF1, 0x7D, 0x48, 0x74, 0xC9, 0xC4, 0x61, 0xFB, 0x93, 0xC9, 0x49, 0x83, 0xF9,
-    0xFF, 0x75, 0x50, 0x49, 0x83, 0xC0, 0x40, 0x4D, 0x39, 0xD0, 0x72, 0xD8, 0x49, 0x89, 0xD2,
-    0x4D, 0x29, 0xC2, 0x74, 0x36, 0x49, 0xC7, 0xC1, 0xFF, 0xFF, 0xFF, 0xFF, 0xB9, 0x40, 0x00,
-    0x00, 0x00, 0x4C, 0x29, 0xD1, 0x49, 0xD3, 0xE9, 0xC4, 0xC1, 0xFB, 0x92, 0xD1, 0x62, 0xB1,
-    0x7F, 0xCA, 0x6F, 0x04, 0x07, 0x62, 0xB1, 0x7F, 0xCA, 0x6F, 0x0C, 0x06, 0x62, 0xF1, 0x7D,
-    0x48, 0x74, 0xC9, 0xC4, 0x61, 0xFB, 0x93, 0xC9, 0x49, 0x83, 0xF9, 0xFF, 0x75, 0x09, 0xC5,
-    0xF8, 0x77, 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3, 0xC5, 0xF8, 0x77, 0x31, 0xC0, 0xC3,
-];
 
 #[derive(Clone, Debug)]
 pub struct CompiledBytesEqAvx512 {
@@ -865,9 +1150,148 @@ pub fn validate_bytes_eq_ssa(ssa_fn: &PccMemFunction) -> Result<(), PccElfError>
 }
 
 /// Emits the exact 134-byte standalone PIC AVX-512BW byte-slice equality `.text` matching
-/// `X86_64MemEqSem.bytesEqAvx512Bytes` byte-for-byte.
+/// `X86_64MemEqSem.bytesEqAvx512Bytes` byte-for-byte via LAP typed instructions.
 pub fn emit_bytes_eq_avx512_text() -> Vec<u8> {
-    BYTES_EQ_AVX512_BYTES.to_vec()
+    let mut asm = TypedAsmProgram::<LapInst>::new();
+    let loop64 = asm.new_label();
+    let tail = asm.new_label();
+    let ret_true_vzeroupper = asm.new_label();
+    let ret_true = asm.new_label();
+    let ret_false = asm.new_label();
+
+    asm.push(LapInst::base(RegAllocInst::TestSelf(Gpr::Rdx)));
+    asm.jcc(CondCode::Sle, ret_true);
+    asm.push(LapInst::base(RegAllocInst::XorSelf32 { dst: Gpr::R8 }));
+    asm.push(LapInst::base(RegAllocInst::MovRR {
+        dst: Gpr::R10,
+        src: Gpr::Rdx,
+    }));
+    asm.push(LapInst::base(RegAllocInst::AluRI8 {
+        op: AluOp::Band,
+        dst: Gpr::R10,
+        imm8: -64,
+    }));
+    asm.jcc(CondCode::Eq, tail);
+
+    asm.bind_label(loop64);
+    asm.push(LapInst::Vmovdqu8ZmmLoadIdx {
+        dst: Zmm::Zmm0,
+        base: Gpr::Rdi,
+        idx: Gpr::R8,
+        mask: None,
+    });
+    asm.push(LapInst::Vmovdqu8ZmmLoadIdx {
+        dst: Zmm::Zmm1,
+        base: Gpr::Rsi,
+        idx: Gpr::R8,
+        mask: None,
+    });
+    asm.push(LapInst::VpcmpeqbZmm {
+        dst: Opmask::K1,
+        src1: Zmm::Zmm0,
+        src2: Zmm::Zmm1,
+        mask: None,
+    });
+    asm.push(LapInst::KmovqToGpr {
+        dst: Gpr::R9,
+        src: Opmask::K1,
+    });
+    asm.push(LapInst::base(RegAllocInst::CmpRI8 {
+        lhs: Gpr::R9,
+        imm8: -1,
+    }));
+    asm.jcc(CondCode::Ne, ret_false);
+    asm.push(LapInst::base(RegAllocInst::AluRI8 {
+        op: AluOp::Add,
+        dst: Gpr::R8,
+        imm8: 64,
+    }));
+    asm.push(LapInst::base(RegAllocInst::CmpRR {
+        lhs: Gpr::R8,
+        rhs: Gpr::R10,
+    }));
+    asm.jcc(CondCode::Ult, loop64);
+
+    asm.bind_label(tail);
+    asm.push(LapInst::base(RegAllocInst::MovRR {
+        dst: Gpr::R10,
+        src: Gpr::Rdx,
+    }));
+    asm.push(LapInst::base(RegAllocInst::AluRR {
+        op: AluOp::Sub,
+        dst: Gpr::R10,
+        src: Gpr::R8,
+    }));
+    asm.jcc(CondCode::Eq, ret_true_vzeroupper);
+    asm.push(LapInst::base(RegAllocInst::MovImm32S {
+        dst: Gpr::R9,
+        imm: -1,
+    }));
+    asm.push(LapInst::base(RegAllocInst::MovImm32Z {
+        dst: Gpr::Rcx,
+        imm: 64,
+    }));
+    asm.push(LapInst::base(RegAllocInst::AluRR {
+        op: AluOp::Sub,
+        dst: Gpr::Rcx,
+        src: Gpr::R10,
+    }));
+    asm.push(LapInst::base(RegAllocInst::ShiftCl {
+        op: ShiftOp::Shr,
+        dst: Gpr::R9,
+    }));
+    asm.push(LapInst::KmovqFromGpr {
+        dst: Opmask::K2,
+        src: Gpr::R9,
+    });
+    asm.push(LapInst::Vmovdqu8ZmmLoadIdx {
+        dst: Zmm::Zmm0,
+        base: Gpr::Rdi,
+        idx: Gpr::R8,
+        mask: Some((Opmask::K2, true)),
+    });
+    asm.push(LapInst::Vmovdqu8ZmmLoadIdx {
+        dst: Zmm::Zmm1,
+        base: Gpr::Rsi,
+        idx: Gpr::R8,
+        mask: Some((Opmask::K2, true)),
+    });
+    asm.push(LapInst::VpcmpeqbZmm {
+        dst: Opmask::K1,
+        src1: Zmm::Zmm0,
+        src2: Zmm::Zmm1,
+        mask: None,
+    });
+    asm.push(LapInst::KmovqToGpr {
+        dst: Gpr::R9,
+        src: Opmask::K1,
+    });
+    asm.push(LapInst::base(RegAllocInst::CmpRI8 {
+        lhs: Gpr::R9,
+        imm8: -1,
+    }));
+    asm.jcc(CondCode::Ne, ret_false);
+
+    asm.bind_label(ret_true_vzeroupper);
+    asm.push(LapInst::Superopt(SuperoptTypedInst::Vzeroupper));
+    asm.bind_label(ret_true);
+    asm.push(LapInst::base(RegAllocInst::MovImm32Z {
+        dst: Gpr::Rax,
+        imm: 1,
+    }));
+    asm.push(LapInst::base(RegAllocInst::Ret));
+
+    asm.bind_label(ret_false);
+    asm.push(LapInst::Superopt(SuperoptTypedInst::Vzeroupper));
+    asm.push(LapInst::base(RegAllocInst::XorSelf32 { dst: Gpr::Rax }));
+    asm.push(LapInst::base(RegAllocInst::Ret));
+
+    let out = asm
+        .encode_leaf(BranchRelaxPolicy::RelaxShort)
+        .expect("bytes_eq AVX-512BW LAP program must encode")
+        .bytes;
+    debug_assert_eq!(out.len(), 134);
+    out
 }
 
 pub fn compile_ssa_to_bytes_eq_avx512(
@@ -953,6 +1377,38 @@ mod tests {
         0x48, 0x39, 0xF1,
         0x72, 0xED,
         0xC3,
+    ];
+
+    /// Exact 215 bytes from `X86_64CksumSem.rfc1071CksumBytes`.
+    const EXPECTED_RFC1071_CKSUM_BYTES: [u8; 215] = [
+        0x31, 0xC0, 0x45, 0x31, 0xC0, 0x49, 0x89, 0xF1, 0x49, 0x83, 0xE1, 0xE0, 0x4D, 0x39, 0xC8,
+        0x73, 0x20, 0x4A, 0x03, 0x04, 0x07, 0x4A, 0x13, 0x44, 0x07, 0x08, 0x4A, 0x13, 0x44, 0x07,
+        0x10, 0x4A, 0x13, 0x44, 0x07, 0x18, 0x48, 0x83, 0xD0, 0x00, 0x49, 0x83, 0xC0, 0x20, 0x4D,
+        0x39, 0xC8, 0x72, 0xE0, 0x49, 0x89, 0xF1, 0x49, 0x83, 0xE1, 0xF8, 0x4D, 0x39, 0xC8, 0x73,
+        0x11, 0x4A, 0x03, 0x04, 0x07, 0x48, 0x83, 0xD0, 0x00, 0x49, 0x83, 0xC0, 0x08, 0x4D, 0x39,
+        0xC8, 0x72, 0xEF, 0x49, 0x89, 0xF1, 0x49, 0x83, 0xE1, 0xFE, 0x4D, 0x39, 0xC8, 0x73, 0x15,
+        0x42, 0x0F, 0xB7, 0x0C, 0x07, 0x48, 0x01, 0xC8, 0x48, 0x83, 0xD0, 0x00, 0x49, 0x83, 0xC0,
+        0x02, 0x4D, 0x39, 0xC8, 0x72, 0xEB, 0x49, 0x39, 0xF0, 0x73, 0x0C, 0x42, 0x0F, 0xB6, 0x0C,
+        0x07, 0x48, 0x01, 0xC8, 0x48, 0x83, 0xD0, 0x00, 0x48, 0x89, 0xC1, 0x48, 0xC1, 0xE9, 0x20,
+        0x01, 0xC8, 0x83, 0xD0, 0x00, 0x89, 0xC1, 0xC1, 0xE9, 0x10, 0x25, 0xFF, 0xFF, 0x00, 0x00,
+        0x01, 0xC8, 0x89, 0xC1, 0xC1, 0xE9, 0x10, 0x25, 0xFF, 0xFF, 0x00, 0x00, 0x01, 0xC8, 0x89,
+        0xC1, 0xC1, 0xE9, 0x08, 0xC1, 0xE0, 0x08, 0x09, 0xC8, 0x25, 0xFF, 0xFF, 0x00, 0x00, 0x48,
+        0x01, 0xD0, 0x48, 0x89, 0xC1, 0x48, 0xC1, 0xE9, 0x10, 0x25, 0xFF, 0xFF, 0x00, 0x00, 0x48,
+        0x01, 0xC8, 0x89, 0xC1, 0xC1, 0xE9, 0x10, 0x25, 0xFF, 0xFF, 0x00, 0x00, 0x01, 0xC8, 0x35,
+        0xFF, 0xFF, 0x00, 0x00, 0xC3,
+    ];
+
+    /// Exact 134 bytes from `X86_64MemEqSem.bytesEqAvx512Bytes`.
+    const EXPECTED_BYTES_EQ_AVX512_BYTES: [u8; 134] = [
+        0x48, 0x85, 0xD2, 0x7E, 0x75, 0x45, 0x31, 0xC0, 0x49, 0x89, 0xD2, 0x49, 0x83, 0xE2, 0xC0,
+        0x74, 0x28, 0x62, 0xB1, 0x7F, 0x48, 0x6F, 0x04, 0x07, 0x62, 0xB1, 0x7F, 0x48, 0x6F, 0x0C,
+        0x06, 0x62, 0xF1, 0x7D, 0x48, 0x74, 0xC9, 0xC4, 0x61, 0xFB, 0x93, 0xC9, 0x49, 0x83, 0xF9,
+        0xFF, 0x75, 0x50, 0x49, 0x83, 0xC0, 0x40, 0x4D, 0x39, 0xD0, 0x72, 0xD8, 0x49, 0x89, 0xD2,
+        0x4D, 0x29, 0xC2, 0x74, 0x36, 0x49, 0xC7, 0xC1, 0xFF, 0xFF, 0xFF, 0xFF, 0xB9, 0x40, 0x00,
+        0x00, 0x00, 0x4C, 0x29, 0xD1, 0x49, 0xD3, 0xE9, 0xC4, 0xC1, 0xFB, 0x92, 0xD1, 0x62, 0xB1,
+        0x7F, 0xCA, 0x6F, 0x04, 0x07, 0x62, 0xB1, 0x7F, 0xCA, 0x6F, 0x0C, 0x06, 0x62, 0xF1, 0x7D,
+        0x48, 0x74, 0xC9, 0xC4, 0x61, 0xFB, 0x93, 0xC9, 0x49, 0x83, 0xF9, 0xFF, 0x75, 0x09, 0xC5,
+        0xF8, 0x77, 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3, 0xC5, 0xF8, 0x77, 0x31, 0xC0, 0xC3,
     ];
 
     #[test]
@@ -1072,10 +1528,10 @@ fn rfc1071_cksum_u8(buf.u8 %data, %n: i64, %init_sum: i64) -> i64 {
             let parsed = parse_pcc_mem_ssa_function(src, "rfc1071_cksum_u8").unwrap();
             let compiled = compile_ssa_to_rfc1071_cksum(&parsed).unwrap();
             assert_eq!(compiled.text_bytes.len(), 215);
-            assert_eq!(compiled.text_bytes.as_slice(), &RFC1071_CKSUM_BYTES);
+            assert_eq!(compiled.text_bytes.as_slice(), &EXPECTED_RFC1071_CKSUM_BYTES);
             let extracted =
                 extract_elf_symbol_text(&compiled.elf_bytes, "rfc1071_cksum_u8").unwrap();
-            assert_eq!(extracted.bytes.as_slice(), &RFC1071_CKSUM_BYTES);
+            assert_eq!(extracted.bytes.as_slice(), &EXPECTED_RFC1071_CKSUM_BYTES);
             assert_eq!(extracted.blake3, compiled.text_blake3);
         }
     }
@@ -1114,9 +1570,9 @@ fn bytes_eq(buf.u8 %a, buf.u8 %b, %n: i64) -> i64 {
             let parsed = parse_pcc_mem_ssa_function(src, fn_name).unwrap();
             let compiled = compile_ssa_to_bytes_eq_avx512(&parsed).unwrap();
             assert_eq!(compiled.text_bytes.len(), 134);
-            assert_eq!(compiled.text_bytes.as_slice(), &BYTES_EQ_AVX512_BYTES);
+            assert_eq!(compiled.text_bytes.as_slice(), &EXPECTED_BYTES_EQ_AVX512_BYTES);
             let extracted = extract_elf_symbol_text(&compiled.elf_bytes, fn_name).unwrap();
-            assert_eq!(extracted.bytes.as_slice(), &BYTES_EQ_AVX512_BYTES);
+            assert_eq!(extracted.bytes.as_slice(), &EXPECTED_BYTES_EQ_AVX512_BYTES);
             assert_eq!(extracted.blake3, compiled.text_blake3);
         }
     }

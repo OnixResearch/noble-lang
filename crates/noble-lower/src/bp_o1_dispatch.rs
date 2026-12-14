@@ -25,6 +25,10 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use crate::x86_typed::{
+    encode_stream, AluOp, BranchRelaxPolicy, CondCode, Gpr, LabelId, LapInst, RegAllocInst,
+    ShiftOp, TypedAsmProgram, X86EncodeError, X86ExtEncodeError,
+};
 use noble_ssa::block_params::{
     BpBinOp, BpInstKind, BpOperand, FlatLoweredFn, FlatTerminator, ValidatedBlockParamFn,
     lower_block_params_to_parallel_copies,
@@ -130,25 +134,24 @@ pub struct X86ExecResult {
     pub instructions_executed: usize,
 }
 
-/// Patch site for a 32-bit PC-relative jump displacement.
-struct BranchPatch {
-    disp_offset: usize,
-    next_ip: usize,
-    target_label: String,
-}
-
 struct X86Emitter {
-    code: Vec<u8>,
+    asm: TypedAsmProgram<LapInst>,
     slots: BTreeMap<String, i32>,
-    patches: Vec<BranchPatch>,
+    block_labels: BTreeMap<String, LabelId>,
 }
 
 impl X86Emitter {
-    fn new(slots: BTreeMap<String, i32>) -> Self {
+    fn new(slots: BTreeMap<String, i32>, flat: &FlatLoweredFn) -> Self {
+        let mut asm = TypedAsmProgram::new();
+        let mut block_labels = BTreeMap::new();
+        for block in &flat.blocks {
+            let label = asm.new_label();
+            block_labels.insert(block.label.clone(), label);
+        }
         Self {
-            code: Vec::with_capacity(256),
+            asm,
             slots,
-            patches: Vec::new(),
+            block_labels,
         }
     }
 
@@ -161,53 +164,47 @@ impl X86Emitter {
         })
     }
 
-    fn emit_u8(&mut self, b: u8) {
-        self.code.push(b);
+    fn block_label(&self, target_label: &str) -> Result<LabelId, BpDispatchError> {
+        self.block_labels.get(target_label).copied().ok_or_else(|| {
+            BpDispatchError::new(
+                E_BP_LOWER_UNKNOWN_BLOCK,
+                format!("unknown branch target block `{target_label}`"),
+            )
+        })
     }
 
-    fn emit_bytes(&mut self, bs: &[u8]) {
-        self.code.extend_from_slice(bs);
+    fn emit_inst(&mut self, inst: LapInst) {
+        self.asm.push(inst);
     }
 
-    fn emit_i32(&mut self, v: i32) {
-        self.code.extend_from_slice(&v.to_le_bytes());
+    fn emit_base(&mut self, inst: RegAllocInst) {
+        self.asm.push(LapInst::base(inst));
     }
 
-    fn emit_i64(&mut self, v: i64) {
-        self.code.extend_from_slice(&v.to_le_bytes());
-    }
-
-    /// `mov r64, [rbp + disp32]` for `rax` (reg=0), `rcx` (reg=1), `rdx` (reg=2).
-    fn emit_load_slot(&mut self, reg: u8, name: &str) -> Result<(), BpDispatchError> {
-        let disp = self.slot_disp(name)?;
-        self.emit_u8(0x48);
-        self.emit_u8(0x8B);
-        self.emit_u8(0x85 | ((reg & 0x07) << 3));
-        self.emit_i32(disp);
+    /// `mov r64, [rbp + disp32]` via LAP typed instruction.
+    fn emit_load_slot(&mut self, reg: Gpr, name: &str) -> Result<(), BpDispatchError> {
+        let disp32 = self.slot_disp(name)?;
+        self.emit_inst(LapInst::LoadRbpDisp32 { dst: reg, disp32 });
         Ok(())
     }
 
-    /// `mov [rbp + disp32], r64` for `rax` (reg=0), `rcx` (reg=1), `rdx` (reg=2),
-    /// `rsi` (reg=6), `rdi` (reg=7), `r8` (reg=8), `r9` (reg=9).
-    fn emit_store_slot(&mut self, name: &str, reg: u8) -> Result<(), BpDispatchError> {
-        let disp = self.slot_disp(name)?;
-        let rex = if reg >= 8 { 0x4C } else { 0x48 };
-        self.emit_u8(rex);
-        self.emit_u8(0x89);
-        self.emit_u8(0x85 | ((reg & 0x07) << 3));
-        self.emit_i32(disp);
+    /// `mov [rbp + disp32], r64` via LAP typed instruction.
+    fn emit_store_slot(&mut self, name: &str, reg: Gpr) -> Result<(), BpDispatchError> {
+        let disp32 = self.slot_disp(name)?;
+        self.emit_inst(LapInst::StoreRbpDisp32 { disp32, src: reg });
         Ok(())
     }
 
-    /// `movabs r64, imm64` for `rax` (reg=0), `rcx` (reg=1), `rdx` (reg=2).
-    fn emit_mov_imm64(&mut self, reg: u8, imm: i64) {
-        self.emit_u8(0x48);
-        self.emit_u8(0xB8 + (reg & 0x07));
-        self.emit_i64(imm);
+    /// `movabs r64, imm64` via LAP typed instruction.
+    fn emit_mov_imm64(&mut self, reg: Gpr, imm: i64) {
+        self.emit_base(RegAllocInst::MovImm64 {
+            dst: reg,
+            imm: imm as u64,
+        });
     }
 
-    /// Load a `BpOperand` into `rax` (0), `rcx` (1), or `rdx` (2).
-    fn emit_load_operand(&mut self, reg: u8, op: &BpOperand) -> Result<(), BpDispatchError> {
+    /// Load a `BpOperand` into `reg`.
+    fn emit_load_operand(&mut self, reg: Gpr, op: &BpOperand) -> Result<(), BpDispatchError> {
         match op {
             BpOperand::Var(name) => self.emit_load_slot(reg, name),
             BpOperand::Imm(imm) => {
@@ -217,40 +214,28 @@ impl X86Emitter {
         }
     }
 
-    /// Emit `jmp rel32` (`0xE9`) with a patch entry.
-    fn emit_jmp(&mut self, target_label: &str) {
-        self.emit_u8(0xE9);
-        let disp_offset = self.code.len();
-        self.emit_i32(0);
-        let next_ip = self.code.len();
-        self.patches.push(BranchPatch {
-            disp_offset,
-            next_ip,
-            target_label: target_label.to_string(),
-        });
+    /// Emit `jmp rel32` targeting `target_label`.
+    fn emit_jmp(&mut self, target_label: &str) -> Result<(), BpDispatchError> {
+        let target = self.block_label(target_label)?;
+        self.asm.jmp(target);
+        Ok(())
     }
 
-    /// Emit `jne rel32` (`0x0F 0x85`) with a patch entry.
-    fn emit_jne(&mut self, target_label: &str) {
-        self.emit_bytes(&[0x0F, 0x85]);
-        let disp_offset = self.code.len();
-        self.emit_i32(0);
-        let next_ip = self.code.len();
-        self.patches.push(BranchPatch {
-            disp_offset,
-            next_ip,
-            target_label: target_label.to_string(),
-        });
+    /// Emit `jne rel32` targeting `target_label`.
+    fn emit_jne(&mut self, target_label: &str) -> Result<(), BpDispatchError> {
+        let target = self.block_label(target_label)?;
+        self.asm.jcc(CondCode::Ne, target);
+        Ok(())
     }
 
     /// Emit `cmp rax, rcx; setcc al; movzx rax, al`.
-    fn emit_cmp_setcc(&mut self, setcc_opcode2: u8) {
-        // cmp rax, rcx
-        self.emit_bytes(&[0x48, 0x39, 0xC8]);
-        // setcc al
-        self.emit_bytes(&[0x0F, setcc_opcode2, 0xC0]);
-        // movzx rax, al
-        self.emit_bytes(&[0x48, 0x0F, 0xB6, 0xC0]);
+    fn emit_cmp_setcc(&mut self, cc: CondCode) {
+        self.emit_base(RegAllocInst::CmpRR {
+            lhs: Gpr::Rax,
+            rhs: Gpr::Rcx,
+        });
+        self.emit_base(RegAllocInst::SetccAl(cc));
+        self.emit_inst(LapInst::MovzxAl64 { dst: Gpr::Rax });
     }
 
     /// Emit total, `#DE`-free signed 64-bit `Div` or `Rem` (`rax = dividend`, `rcx = divisor`):
@@ -258,63 +243,54 @@ impl X86Emitter {
     /// - `rax == i64::MIN && rcx == -1` -> `rax = i64::MIN` (`Div`) or `0` (`Rem`)
     /// - otherwise -> `cqo; idiv rcx` (and `mov rax, rdx` for `Rem`).
     fn emit_div_or_rem(&mut self, is_rem: bool) {
-        let patch_rel32 = |code: &mut [u8], disp_off: usize, target: usize| {
-            let next_ip = disp_off + 4;
-            let rel = (target as isize - next_ip as isize) as i32;
-            code[disp_off..disp_off + 4].copy_from_slice(&rel.to_le_bytes());
-        };
+        let div_zero = self.asm.new_label();
+        let do_idiv = self.asm.new_label();
+        let done = self.asm.new_label();
 
         // Guard 1: test rcx, rcx; je div_zero
-        self.emit_bytes(&[0x48, 0x85, 0xC9]); // test rcx, rcx
-        self.emit_bytes(&[0x0F, 0x84]); // je rel32
-        let je_zero_disp = self.code.len();
-        self.emit_i32(0);
+        self.emit_base(RegAllocInst::TestSelf(Gpr::Rcx));
+        self.asm.jcc(CondCode::Eq, div_zero);
 
         // Guard 2: if rcx == -1 && rax == i64::MIN, avoid x86-64 idiv #DE trap.
-        self.emit_mov_imm64(2, -1); // movabs rdx, -1
-        self.emit_bytes(&[0x48, 0x39, 0xD1]); // cmp rcx, rdx
-        self.emit_bytes(&[0x0F, 0x85]); // jne do_idiv
-        let jne_not_neg1_disp = self.code.len();
-        self.emit_i32(0);
+        self.emit_mov_imm64(Gpr::Rdx, -1);
+        self.emit_base(RegAllocInst::CmpRR {
+            lhs: Gpr::Rcx,
+            rhs: Gpr::Rdx,
+        });
+        self.asm.jcc(CondCode::Ne, do_idiv);
 
-        self.emit_mov_imm64(2, i64::MIN); // movabs rdx, i64::MIN
-        self.emit_bytes(&[0x48, 0x39, 0xD0]); // cmp rax, rdx
-        self.emit_bytes(&[0x0F, 0x85]); // jne do_idiv
-        let jne_not_min_disp = self.code.len();
-        self.emit_i32(0);
+        self.emit_mov_imm64(Gpr::Rdx, i64::MIN);
+        self.emit_base(RegAllocInst::CmpRR {
+            lhs: Gpr::Rax,
+            rhs: Gpr::Rdx,
+        });
+        self.asm.jcc(CondCode::Ne, do_idiv);
 
         // Overflow path: rax == i64::MIN && rcx == -1
         if is_rem {
-            self.emit_mov_imm64(0, 0); // Rem -> 0
+            self.emit_mov_imm64(Gpr::Rax, 0);
         }
         // For Div, rax is already i64::MIN.
-        self.emit_u8(0xE9); // jmp done
-        let jmp_overflow_done_disp = self.code.len();
-        self.emit_i32(0);
+        self.asm.jmp(done);
 
         // div_zero:
-        let div_zero_target = self.code.len();
-        self.emit_mov_imm64(0, 0); // movabs rax, 0
-        self.emit_u8(0xE9); // jmp done
-        let jmp_zero_done_disp = self.code.len();
-        self.emit_i32(0);
+        self.asm.bind_label(div_zero);
+        self.emit_mov_imm64(Gpr::Rax, 0);
+        self.asm.jmp(done);
 
         // do_idiv:
-        let do_idiv_target = self.code.len();
-        self.emit_bytes(&[0x48, 0x99]); // cqo
-        self.emit_bytes(&[0x48, 0xF7, 0xF9]); // idiv rcx
+        self.asm.bind_label(do_idiv);
+        self.emit_inst(LapInst::Cqo);
+        self.emit_inst(LapInst::Idiv64(Gpr::Rcx));
         if is_rem {
-            self.emit_bytes(&[0x48, 0x89, 0xD0]); // mov rax, rdx
+            self.emit_base(RegAllocInst::MovRR {
+                dst: Gpr::Rax,
+                src: Gpr::Rdx,
+            });
         }
 
         // done:
-        let done_target = self.code.len();
-
-        patch_rel32(&mut self.code, je_zero_disp, div_zero_target);
-        patch_rel32(&mut self.code, jne_not_neg1_disp, do_idiv_target);
-        patch_rel32(&mut self.code, jne_not_min_disp, do_idiv_target);
-        patch_rel32(&mut self.code, jmp_overflow_done_disp, done_target);
-        patch_rel32(&mut self.code, jmp_zero_done_disp, done_target);
+        self.asm.bind_label(done);
     }
 }
 
@@ -360,10 +336,10 @@ pub fn lower_bp_fn_to_x86_64(
     lower_flat_fn_to_x86_64(&flat)
 }
 
-/// Emit real x86-64 machine code from a `FlatLoweredFn`.
+/// Emit real x86-64 machine code from a `FlatLoweredFn` via LAP typed instructions.
 pub fn lower_flat_fn_to_x86_64(flat: &FlatLoweredFn) -> Result<CompiledBpX86Fn, BpDispatchError> {
-    // SysV AMD64 ABI register parameter order: rdi(7), rsi(6), rdx(2), rcx(1), r8(8), r9(9).
-    const SYSV_PARAM_REGS: [u8; 6] = [7, 6, 2, 1, 8, 9];
+    // SysV AMD64 ABI register parameter order: rdi, rsi, rdx, rcx, r8, r9.
+    const SYSV_PARAM_REGS: [Gpr; 6] = [Gpr::Rdi, Gpr::Rsi, Gpr::Rdx, Gpr::Rcx, Gpr::R8, Gpr::R9];
     if flat.params.len() > SYSV_PARAM_REGS.len() {
         return Err(BpDispatchError::new(
             E_BP_LOWER_TOO_MANY_PARAMS,
@@ -376,17 +352,23 @@ pub fn lower_flat_fn_to_x86_64(flat: &FlatLoweredFn) -> Result<CompiledBpX86Fn, 
     }
 
     let (slots, frame_bytes) = assign_stack_slots(flat);
-    let mut em = X86Emitter::new(slots);
+    let mut em = X86Emitter::new(slots, flat);
 
     // Function prologue:
     //   push rbp
     //   mov rbp, rsp
     //   sub rsp, frame_bytes
-    em.emit_u8(0x55);
-    em.emit_bytes(&[0x48, 0x89, 0xE5]);
+    em.emit_base(RegAllocInst::PushReg(Gpr::Rbp));
+    em.emit_base(RegAllocInst::MovRR {
+        dst: Gpr::Rbp,
+        src: Gpr::Rsp,
+    });
     if frame_bytes > 0 {
-        em.emit_bytes(&[0x48, 0x81, 0xEC]);
-        em.emit_i32(frame_bytes as i32);
+        em.emit_base(RegAllocInst::AluRI32 {
+            op: AluOp::Sub,
+            dst: Gpr::Rsp,
+            imm32: frame_bytes as i32,
+        });
     }
 
     // Spill incoming SysV ABI parameter registers into their stack slots.
@@ -394,110 +376,154 @@ pub fn lower_flat_fn_to_x86_64(flat: &FlatLoweredFn) -> Result<CompiledBpX86Fn, 
         em.emit_store_slot(&param.name, SYSV_PARAM_REGS[idx])?;
     }
 
-    let mut block_offsets: BTreeMap<String, usize> = BTreeMap::new();
-
     for block in &flat.blocks {
-        block_offsets.insert(block.label.clone(), em.code.len());
+        let blk_label = em.block_label(&block.label)?;
+        em.asm.bind_label(blk_label);
 
         // Lower block body instructions.
         for inst in &block.insts {
             match &inst.kind {
                 BpInstKind::Const { value } => {
-                    em.emit_mov_imm64(0, *value);
-                    em.emit_store_slot(&inst.dst, 0)?;
+                    em.emit_mov_imm64(Gpr::Rax, *value);
+                    em.emit_store_slot(&inst.dst, Gpr::Rax)?;
                 }
                 BpInstKind::Mov { src } => {
-                    em.emit_load_operand(0, src)?;
-                    em.emit_store_slot(&inst.dst, 0)?;
+                    em.emit_load_operand(Gpr::Rax, src)?;
+                    em.emit_store_slot(&inst.dst, Gpr::Rax)?;
                 }
                 BpInstKind::BinOp { op, lhs, rhs } => {
-                    em.emit_load_operand(0, lhs)?; // rax = lhs
-                    em.emit_load_operand(1, rhs)?; // rcx = rhs
+                    em.emit_load_operand(Gpr::Rax, lhs)?;
+                    em.emit_load_operand(Gpr::Rcx, rhs)?;
                     match op {
-                        BpBinOp::Add => em.emit_bytes(&[0x48, 0x01, 0xC8]), // add rax, rcx
-                        BpBinOp::Sub => em.emit_bytes(&[0x48, 0x29, 0xC8]), // sub rax, rcx
-                        BpBinOp::Mul => em.emit_bytes(&[0x48, 0x0F, 0xAF, 0xC1]), // imul rax, rcx
+                        BpBinOp::Add => em.emit_base(RegAllocInst::AluRR {
+                            op: AluOp::Add,
+                            dst: Gpr::Rax,
+                            src: Gpr::Rcx,
+                        }),
+                        BpBinOp::Sub => em.emit_base(RegAllocInst::AluRR {
+                            op: AluOp::Sub,
+                            dst: Gpr::Rax,
+                            src: Gpr::Rcx,
+                        }),
+                        BpBinOp::Mul => em.emit_base(RegAllocInst::ImulRR {
+                            dst: Gpr::Rax,
+                            src: Gpr::Rcx,
+                        }),
                         BpBinOp::Div => em.emit_div_or_rem(false),
                         BpBinOp::Rem => em.emit_div_or_rem(true),
-                        BpBinOp::And => em.emit_bytes(&[0x48, 0x21, 0xC8]), // and rax, rcx
-                        BpBinOp::Or => em.emit_bytes(&[0x48, 0x09, 0xC8]),  // or rax, rcx
-                        BpBinOp::Xor => em.emit_bytes(&[0x48, 0x31, 0xC8]), // xor rax, rcx
-                        BpBinOp::Shl => em.emit_bytes(&[0x48, 0xD3, 0xE0]), // shl rax, cl
-                        BpBinOp::Shr => em.emit_bytes(&[0x48, 0xD3, 0xE8]), // shr rax, cl (logical)
-                        BpBinOp::Eq => em.emit_cmp_setcc(0x94),             // sete
-                        BpBinOp::Ne => em.emit_cmp_setcc(0x95),             // setne
-                        BpBinOp::Lt => em.emit_cmp_setcc(0x9C),             // setl
-                        BpBinOp::Le => em.emit_cmp_setcc(0x9E),             // setle
-                        BpBinOp::Gt => em.emit_cmp_setcc(0x9F),             // setg
-                        BpBinOp::Ge => em.emit_cmp_setcc(0x9D),             // setge
+                        BpBinOp::And => em.emit_base(RegAllocInst::AluRR {
+                            op: AluOp::Band,
+                            dst: Gpr::Rax,
+                            src: Gpr::Rcx,
+                        }),
+                        BpBinOp::Or => em.emit_base(RegAllocInst::AluRR {
+                            op: AluOp::Bor,
+                            dst: Gpr::Rax,
+                            src: Gpr::Rcx,
+                        }),
+                        BpBinOp::Xor => em.emit_base(RegAllocInst::AluRR {
+                            op: AluOp::Bxor,
+                            dst: Gpr::Rax,
+                            src: Gpr::Rcx,
+                        }),
+                        BpBinOp::Shl => em.emit_base(RegAllocInst::ShiftCl {
+                            op: ShiftOp::Shl,
+                            dst: Gpr::Rax,
+                        }),
+                        BpBinOp::Shr => em.emit_base(RegAllocInst::ShiftCl {
+                            op: ShiftOp::Shr,
+                            dst: Gpr::Rax,
+                        }),
+                        BpBinOp::Eq => em.emit_cmp_setcc(CondCode::Eq),
+                        BpBinOp::Ne => em.emit_cmp_setcc(CondCode::Ne),
+                        BpBinOp::Lt => em.emit_cmp_setcc(CondCode::Slt),
+                        BpBinOp::Le => em.emit_cmp_setcc(CondCode::Sle),
+                        BpBinOp::Gt => em.emit_cmp_setcc(CondCode::Sgt),
+                        BpBinOp::Ge => em.emit_cmp_setcc(CondCode::Sge),
                     }
-                    em.emit_store_slot(&inst.dst, 0)?;
+                    em.emit_store_slot(&inst.dst, Gpr::Rax)?;
                 }
                 BpInstKind::Select {
                     cond,
                     then_val,
                     else_val,
                 } => {
-                    em.emit_load_operand(0, cond)?; // rax = cond
-                    em.emit_load_operand(1, then_val)?; // rcx = then_val
-                    em.emit_load_operand(2, else_val)?; // rdx = else_val
-                    em.emit_bytes(&[0x48, 0x85, 0xC0]); // test rax, rax
-                    em.emit_bytes(&[0x48, 0x0F, 0x45, 0xD1]); // cmovne rdx, rcx
-                    em.emit_store_slot(&inst.dst, 2)?;
+                    em.emit_load_operand(Gpr::Rax, cond)?;
+                    em.emit_load_operand(Gpr::Rcx, then_val)?;
+                    em.emit_load_operand(Gpr::Rdx, else_val)?;
+                    em.emit_base(RegAllocInst::TestSelf(Gpr::Rax));
+                    em.emit_inst(LapInst::Cmovcc64 {
+                        cc: CondCode::Ne,
+                        dst: Gpr::Rdx,
+                        src: Gpr::Rcx,
+                    });
+                    em.emit_store_slot(&inst.dst, Gpr::Rdx)?;
                 }
             }
         }
 
         // Lower sequentialized parallel copies (preserves cyclic swaps `%a <-> %b`).
         for copy in &block.edge_copies {
-            em.emit_load_operand(0, &copy.src)?;
-            em.emit_store_slot(&copy.dst, 0)?;
+            em.emit_load_operand(Gpr::Rax, &copy.src)?;
+            em.emit_store_slot(&copy.dst, Gpr::Rax)?;
         }
 
         // Lower terminator.
         match &block.term {
             FlatTerminator::Br { target } => {
-                em.emit_jmp(target);
+                em.emit_jmp(target)?;
             }
             FlatTerminator::Cbr {
                 cond,
                 then_target,
                 else_target,
             } => {
-                em.emit_load_operand(0, cond)?;
-                em.emit_bytes(&[0x48, 0x85, 0xC0]); // test rax, rax
-                em.emit_jne(then_target);
-                em.emit_jmp(else_target);
+                em.emit_load_operand(Gpr::Rax, cond)?;
+                em.emit_base(RegAllocInst::TestSelf(Gpr::Rax));
+                em.emit_jne(then_target)?;
+                em.emit_jmp(else_target)?;
             }
             FlatTerminator::Ret { value } => {
-                em.emit_load_operand(0, value)?;
+                em.emit_load_operand(Gpr::Rax, value)?;
                 // Epilogue: mov rsp, rbp; pop rbp; ret
-                em.emit_bytes(&[0x48, 0x89, 0xEC]);
-                em.emit_u8(0x5D);
-                em.emit_u8(0xC3);
+                em.emit_base(RegAllocInst::MovRR {
+                    dst: Gpr::Rsp,
+                    src: Gpr::Rbp,
+                });
+                em.emit_base(RegAllocInst::PopReg(Gpr::Rbp));
+                em.emit_base(RegAllocInst::Ret);
             }
         }
     }
 
-    // Patch all PC-relative branch displacements.
-    for patch in &em.patches {
-        let target_offset = *block_offsets.get(&patch.target_label).ok_or_else(|| {
+    let encoded = em
+        .asm
+        .encode_leaf(BranchRelaxPolicy::FixedRel32)
+        .map_err(|err| match err {
+            X86ExtEncodeError::Base(X86EncodeError::BranchOutOfRange { disp, .. }) => {
+                BpDispatchError::new(
+                    E_BP_LOWER_REL32_OVERFLOW,
+                    format!("branch displacement {disp} overflows rel32"),
+                )
+            }
+            other => BpDispatchError::new(
+                E_BP_LOWER_REL32_OVERFLOW,
+                format!("LAP x86-64 encoding error: {other}"),
+            ),
+        })?;
+
+    let mut block_offsets: BTreeMap<String, usize> = BTreeMap::new();
+    for (name, label) in &em.block_labels {
+        let off = encoded.label_offset(*label).map_err(|_| {
             BpDispatchError::new(
                 E_BP_LOWER_UNKNOWN_BLOCK,
-                format!("unknown branch target block `{}`", patch.target_label),
+                format!("unknown branch target block `{name}`"),
             )
         })?;
-        let rel = (target_offset as isize) - (patch.next_ip as isize);
-        let rel32 = i32::try_from(rel).map_err(|_| {
-            BpDispatchError::new(
-                E_BP_LOWER_REL32_OVERFLOW,
-                format!("branch displacement {rel} overflows rel32"),
-            )
-        })?;
-        em.code[patch.disp_offset..patch.disp_offset + 4].copy_from_slice(&rel32.to_le_bytes());
+        block_offsets.insert(name.clone(), off);
     }
 
-    let code_blake3_hex = blake3::hash(&em.code).to_hex().to_string();
+    let code_blake3_hex = blake3::hash(&encoded.bytes).to_hex().to_string();
 
     Ok(CompiledBpX86Fn {
         name: flat.name.clone(),
@@ -507,7 +533,7 @@ pub fn lower_flat_fn_to_x86_64(flat: &FlatLoweredFn) -> Result<CompiledBpX86Fn, 
         cycle_temp_count: flat.cycle_temp_count,
         total_copy_count: flat.total_copy_count,
         block_offsets,
-        code: em.code,
+        code: encoded.bytes,
         code_blake3_hex,
     })
 }
@@ -1178,8 +1204,8 @@ pub struct HotSwapReceipt {
     pub new_table_blake3: [u8; 32],
 }
 
-/// Encode an 8-byte direct PC-relative `call rel32` (`0xE8`) stub:
-/// `0xE8 <rel32>; 0xC3 (ret); 0xCC (int3); 0xCC (int3)`.
+/// Encode an 8-byte direct PC-relative `call rel32` (`0xE8`) stub via LAP typed instructions:
+/// `call rel32; ret; int3; int3`.
 fn encode_direct_call_stub(
     stub_offset: u32,
     target_code_offset: u32,
@@ -1192,8 +1218,16 @@ fn encode_direct_call_stub(
             format!("stub target displacement {rel} overflows rel32"),
         )
     })?;
-    let disp = rel32.to_le_bytes();
-    Ok([0xE8, disp[0], disp[1], disp[2], disp[3], 0xC3, 0xCC, 0xCC])
+    let bytes = encode_stream(&[
+        RegAllocInst::CallRel32 { rel32 },
+        RegAllocInst::Ret,
+        RegAllocInst::Int3,
+        RegAllocInst::Int3,
+    ])
+    .map_err(|e| BpDispatchError::new(E_SLOT_REL32_OVERFLOW, format!("LAP stub encode failed: {e}")))?;
+    let mut out = [0u8; SLOT_STUB_SIZE];
+    out.copy_from_slice(&bytes);
+    Ok(out)
 }
 
 /// Private-constructor handle proving that a dispatch slot's emitted `0xE8 rel32` stub

@@ -47,6 +47,10 @@ use crate::unikernel_mesh::{NOBLE_MESH_C, NOBLE_MESH_H};
 use crate::unikernel_net::{UNIKERNEL_NET_C, UNIKERNEL_NET_H};
 use crate::unikernel_os::{NOBLE_OS_C, NOBLE_OS_H, NOBLE_OS_IDT_ASM};
 use crate::unikernel_resp::{UNIKERNEL_RESP_C, UNIKERNEL_RESP_H};
+use crate::x86_typed::{
+    AluOp, BranchRelaxPolicy, CondCode, DispKind, Gpr, LapInst, MemWidth, RegAllocInst, SibScale,
+    SubWidth, SuperoptTypedInst, TypedAsmProgram,
+};
 
 pub const DEFAULT_CLANG_BIN: &str =
     "/nix/store/2msw5nclhpsm80z65dqmjiv8kkras989-clang-wrapper-21.1.8/bin/clang";
@@ -72,125 +76,365 @@ pub const DEFAULT_RESP_CMD_ROUTER_FN: &str = "resp_cmd_router";
 pub const DEFAULT_GUEST_IP: [u8; 4] = [10, 0, 2, 15];
 pub const DEFAULT_GATEWAY_IP: [u8; 4] = [10, 0, 2, 2];
 
-/// Exact standalone PIC x86_64 machine bytes proved in
-/// `verification/gpu-lower/proofs/X86_64VirtioDmaSem.lean` (`virtio_rx_consume_validate_sound`, 119 B).
-pub const CANONICAL_VIRTIO_RX_CONSUME_BYTES: [u8; 119] = [
-    0x0f, 0xb7, 0x47, 0x02,
-    0x44, 0x0f, 0xb7, 0x02,
-    0x44, 0x39, 0xc0,
-    0x74, 0x4f,
-    0x0f, 0xae, 0xe8,
-    0x45, 0x89, 0xc1,
-    0x41, 0x81, 0xe1, 0xff, 0x00, 0x00, 0x00,
-    0x46, 0x8b, 0x54, 0xcf, 0x04,
-    0x46, 0x8b, 0x5c, 0xcf, 0x08,
-    0x41, 0x81, 0xfa, 0x00, 0x01, 0x00, 0x00,
-    0x73, 0x32,
-    0x42, 0x0f, 0xb6, 0x04, 0x16,
-    0x83, 0xf8, 0x01,
-    0x75, 0x30,
-    0x49, 0x39, 0xcb,
-    0x7f, 0x33,
-    0x42, 0xc6, 0x04, 0x16, 0x00,
-    0x41, 0xff, 0xc0,
-    0x41, 0x81, 0xe0, 0xff, 0xff, 0x00, 0x00,
-    0x4c, 0x89, 0x02,
-    0x4c, 0x89, 0x52, 0x08,
-    0x4c, 0x89, 0x5a, 0x10,
-    0xb8, 0x01, 0x00, 0x00, 0x00,
-    0xc3,
-    0x31, 0xc0,
-    0xc3,
-    0x48, 0xc7, 0xc0, 0xff, 0xff, 0xff, 0xff,
-    0xc3,
-    0x48, 0xc7, 0xc0, 0xfe, 0xff, 0xff, 0xff,
-    0xc3,
-    0x48, 0xc7, 0xc0, 0xfd, 0xff, 0xff, 0xff,
-    0xc3,
-];
+/// Emits the exact 119-byte standalone PIC x86_64 machine bytes proved in
+/// `verification/gpu-lower/proofs/X86_64VirtioDmaSem.lean` (`virtio_rx_consume_validate_sound`)
+/// via LAP typed instructions.
+pub fn emit_virtio_rx_consume_text() -> Vec<u8> {
+    let mut asm = TypedAsmProgram::<LapInst>::new();
+    let ret_zero = asm.new_label();
+    let ret_neg1 = asm.new_label();
+    let ret_neg2 = asm.new_label();
+    let ret_neg3 = asm.new_label();
 
-/// Exact standalone PIC x86_64 machine bytes proved in
-/// `verification/gpu-lower/proofs/X86_64VirtioDmaSem.lean` (`virtio_rx_recycle_avail_sound`, 84 B).
-pub const CANONICAL_VIRTIO_RX_RECYCLE_BYTES: [u8; 84] = [
-    0x48, 0x81, 0xf9, 0x00, 0x01, 0x00, 0x00,
-    0x73, 0x3b,
-    0x0f, 0xb6, 0x04, 0x0e,
-    0x85, 0xc0,
-    0x75, 0x3b,
-    0xc6, 0x04, 0x0e, 0x01,
-    0x44, 0x0f, 0xb7, 0x02,
-    0x45, 0x89, 0xc1,
-    0x41, 0x81, 0xe1, 0xff, 0x00, 0x00, 0x00,
-    0x66, 0x42, 0x89, 0x4c, 0x4f, 0x04,
-    0x0f, 0xae, 0xf8,
-    0x41, 0xff, 0xc0,
-    0x41, 0x81, 0xe0, 0xff, 0xff, 0x00, 0x00,
-    0x66, 0x44, 0x89, 0x47, 0x02,
-    0x4c, 0x89, 0x02,
-    0xb8, 0x01, 0x00, 0x00, 0x00,
-    0xc3,
-    0x48, 0xc7, 0xc0, 0xff, 0xff, 0xff, 0xff,
-    0xc3,
-    0x48, 0xc7, 0xc0, 0xfe, 0xff, 0xff, 0xff,
-    0xc3,
-];
+    asm.push(LapInst::base(RegAllocInst::LoadMemDisp {
+        width: MemWidth::U16,
+        dst: Gpr::Rax,
+        base: Gpr::Rdi,
+        disp: DispKind::Disp8(2),
+    }));
+    asm.push(LapInst::base(RegAllocInst::LoadMemDisp {
+        width: MemWidth::U16,
+        dst: Gpr::R8,
+        base: Gpr::Rdx,
+        disp: DispKind::Zero,
+    }));
+    asm.push(LapInst::Cmp32RR {
+        lhs: Gpr::Rax,
+        rhs: Gpr::R8,
+    });
+    asm.jcc(CondCode::Eq, ret_zero);
+    asm.push(LapInst::Lfence);
+    asm.push(LapInst::Superopt(SuperoptTypedInst::Mov32ZextRR {
+        dst: Gpr::R9,
+        src: Gpr::R8,
+    }));
+    asm.push(LapInst::Superopt(SuperoptTypedInst::Alu32RI32 {
+        op: AluOp::Band,
+        dst: Gpr::R9,
+        imm32: 0xff,
+    }));
+    asm.push(LapInst::LoadMemIdxScaledDisp {
+        width: MemWidth::U32,
+        dst: Gpr::R10,
+        base: Gpr::Rdi,
+        idx: Gpr::R9,
+        scale: SibScale::Scale8,
+        disp: DispKind::Disp8(4),
+    });
+    asm.push(LapInst::LoadMemIdxScaledDisp {
+        width: MemWidth::U32,
+        dst: Gpr::R11,
+        base: Gpr::Rdi,
+        idx: Gpr::R9,
+        scale: SibScale::Scale8,
+        disp: DispKind::Disp8(8),
+    });
+    asm.push(LapInst::Cmp32RI32 {
+        lhs: Gpr::R10,
+        imm32: 256,
+    });
+    asm.jcc(CondCode::Uge, ret_neg1);
+    asm.push(LapInst::base(RegAllocInst::LoadMemIdxSubCompact {
+        width: SubWidth::U8,
+        dst: Gpr::Rax,
+        base: Gpr::Rsi,
+        idx: Gpr::R10,
+    }));
+    asm.push(LapInst::Cmp32RI8 {
+        lhs: Gpr::Rax,
+        imm8: 1,
+    });
+    asm.jcc(CondCode::Ne, ret_neg2);
+    asm.push(LapInst::base(RegAllocInst::CmpRR {
+        lhs: Gpr::R11,
+        rhs: Gpr::Rcx,
+    }));
+    asm.jcc(CondCode::Sgt, ret_neg3);
+    asm.push(LapInst::StoreMemIdxImm8 {
+        base: Gpr::Rsi,
+        idx: Gpr::R10,
+        imm8: 0,
+    });
+    asm.push(LapInst::IncReg32(Gpr::R8));
+    asm.push(LapInst::Superopt(SuperoptTypedInst::Alu32RI32 {
+        op: AluOp::Band,
+        dst: Gpr::R8,
+        imm32: 0xffff,
+    }));
+    asm.push(LapInst::base(RegAllocInst::StoreMemDisp {
+        width: MemWidth::U64,
+        base: Gpr::Rdx,
+        disp: DispKind::Zero,
+        src: Gpr::R8,
+    }));
+    asm.push(LapInst::base(RegAllocInst::StoreMemDisp {
+        width: MemWidth::U64,
+        base: Gpr::Rdx,
+        disp: DispKind::Disp8(8),
+        src: Gpr::R10,
+    }));
+    asm.push(LapInst::base(RegAllocInst::StoreMemDisp {
+        width: MemWidth::U64,
+        base: Gpr::Rdx,
+        disp: DispKind::Disp8(16),
+        src: Gpr::R11,
+    }));
+    asm.push(LapInst::base(RegAllocInst::MovImm32Z {
+        dst: Gpr::Rax,
+        imm: 1,
+    }));
+    asm.push(LapInst::base(RegAllocInst::Ret));
 
-/// Exact standalone PIC x86_64 machine bytes proved in
-/// `verification/gpu-lower/proofs/X86_64VirtioTxSem.lean` (`virtio_tx_reclaim_used_sound`, 96 B).
-pub const CANONICAL_VIRTIO_TX_RECLAIM_BYTES: [u8; 96] = [
-    0x0f, 0xb7, 0x47, 0x02,
-    0x44, 0x0f, 0xb7, 0x02,
-    0x44, 0x39, 0xc0,
-    0x74, 0x40,
-    0x0f, 0xae, 0xe8,
-    0x45, 0x89, 0xc1,
-    0x41, 0x81, 0xe1, 0xff, 0x00, 0x00, 0x00,
-    0x46, 0x8b, 0x54, 0xcf, 0x04,
-    0x41, 0x81, 0xfa, 0x00, 0x01, 0x00, 0x00,
-    0x73, 0x28,
-    0x42, 0x0f, 0xb6, 0x04, 0x16,
-    0x83, 0xf8, 0x01,
-    0x75, 0x26,
-    0x42, 0xc6, 0x04, 0x16, 0x00,
-    0x41, 0xff, 0xc0,
-    0x41, 0x81, 0xe0, 0xff, 0xff, 0x00, 0x00,
-    0x4c, 0x89, 0x02,
-    0x4c, 0x89, 0x11,
-    0xb8, 0x01, 0x00, 0x00, 0x00,
-    0xc3,
-    0x31, 0xc0,
-    0xc3,
-    0x48, 0xc7, 0xc0, 0xff, 0xff, 0xff, 0xff,
-    0xc3,
-    0x48, 0xc7, 0xc0, 0xfe, 0xff, 0xff, 0xff,
-    0xc3,
-];
+    asm.bind_label(ret_zero);
+    asm.push(LapInst::base(RegAllocInst::XorSelf32 { dst: Gpr::Rax }));
+    asm.push(LapInst::base(RegAllocInst::Ret));
 
-/// Exact standalone PIC x86_64 machine bytes proved in
-/// `verification/gpu-lower/proofs/X86_64VirtioTxSem.lean` (`virtio_tx_submit_avail_sound`, 84 B).
-pub const CANONICAL_VIRTIO_TX_SUBMIT_BYTES: [u8; 84] = [
-    0x48, 0x81, 0xf9, 0x00, 0x01, 0x00, 0x00,
-    0x73, 0x3b,
-    0x0f, 0xb6, 0x04, 0x0e,
-    0x85, 0xc0,
-    0x75, 0x3b,
-    0xc6, 0x04, 0x0e, 0x01,
-    0x44, 0x0f, 0xb7, 0x02,
-    0x45, 0x89, 0xc1,
-    0x41, 0x81, 0xe1, 0xff, 0x00, 0x00, 0x00,
-    0x66, 0x42, 0x89, 0x4c, 0x4f, 0x04,
-    0x0f, 0xae, 0xf8,
-    0x41, 0xff, 0xc0,
-    0x41, 0x81, 0xe0, 0xff, 0xff, 0x00, 0x00,
-    0x66, 0x44, 0x89, 0x47, 0x02,
-    0x4c, 0x89, 0x02,
-    0xb8, 0x01, 0x00, 0x00, 0x00,
-    0xc3,
-    0x48, 0xc7, 0xc0, 0xff, 0xff, 0xff, 0xff,
-    0xc3,
-    0x48, 0xc7, 0xc0, 0xfe, 0xff, 0xff, 0xff,
-    0xc3,
-];
+    asm.bind_label(ret_neg1);
+    asm.push(LapInst::base(RegAllocInst::MovImm32S {
+        dst: Gpr::Rax,
+        imm: -1,
+    }));
+    asm.push(LapInst::base(RegAllocInst::Ret));
+
+    asm.bind_label(ret_neg2);
+    asm.push(LapInst::base(RegAllocInst::MovImm32S {
+        dst: Gpr::Rax,
+        imm: -2,
+    }));
+    asm.push(LapInst::base(RegAllocInst::Ret));
+
+    asm.bind_label(ret_neg3);
+    asm.push(LapInst::base(RegAllocInst::MovImm32S {
+        dst: Gpr::Rax,
+        imm: -3,
+    }));
+    asm.push(LapInst::base(RegAllocInst::Ret));
+
+    let out = asm
+        .encode_leaf(BranchRelaxPolicy::RelaxShort)
+        .expect("virtio_rx_consume LAP program must encode")
+        .bytes;
+    debug_assert_eq!(out.len(), 119);
+    out
+}
+
+/// Emits the exact 84-byte standalone PIC x86_64 machine bytes proved in
+/// `verification/gpu-lower/proofs/X86_64VirtioDmaSem.lean` (`virtio_rx_recycle_avail_sound`)
+/// via LAP typed instructions.
+pub fn emit_virtio_rx_recycle_text() -> Vec<u8> {
+    let mut asm = TypedAsmProgram::<LapInst>::new();
+    let ret_neg1 = asm.new_label();
+    let ret_neg2 = asm.new_label();
+
+    asm.push(LapInst::base(RegAllocInst::CmpRI32 {
+        lhs: Gpr::Rcx,
+        imm32: 256,
+    }));
+    asm.jcc(CondCode::Uge, ret_neg1);
+    asm.push(LapInst::base(RegAllocInst::LoadMemIdxSubCompact {
+        width: SubWidth::U8,
+        dst: Gpr::Rax,
+        base: Gpr::Rsi,
+        idx: Gpr::Rcx,
+    }));
+    asm.push(LapInst::Test32Self(Gpr::Rax));
+    asm.jcc(CondCode::Ne, ret_neg2);
+    asm.push(LapInst::StoreMemIdxImm8 {
+        base: Gpr::Rsi,
+        idx: Gpr::Rcx,
+        imm8: 1,
+    });
+    asm.push(LapInst::base(RegAllocInst::LoadMemDisp {
+        width: MemWidth::U16,
+        dst: Gpr::R8,
+        base: Gpr::Rdx,
+        disp: DispKind::Zero,
+    }));
+    asm.push(LapInst::Superopt(SuperoptTypedInst::Mov32ZextRR {
+        dst: Gpr::R9,
+        src: Gpr::R8,
+    }));
+    asm.push(LapInst::Superopt(SuperoptTypedInst::Alu32RI32 {
+        op: AluOp::Band,
+        dst: Gpr::R9,
+        imm32: 0xff,
+    }));
+    asm.push(LapInst::StoreMemIdxScaledDisp {
+        width: MemWidth::U16,
+        base: Gpr::Rdi,
+        idx: Gpr::R9,
+        scale: SibScale::Scale2,
+        disp: DispKind::Disp8(4),
+        src: Gpr::Rcx,
+    });
+    asm.push(LapInst::Sfence);
+    asm.push(LapInst::IncReg32(Gpr::R8));
+    asm.push(LapInst::Superopt(SuperoptTypedInst::Alu32RI32 {
+        op: AluOp::Band,
+        dst: Gpr::R8,
+        imm32: 0xffff,
+    }));
+    asm.push(LapInst::base(RegAllocInst::StoreMemDisp {
+        width: MemWidth::U16,
+        base: Gpr::Rdi,
+        disp: DispKind::Disp8(2),
+        src: Gpr::R8,
+    }));
+    asm.push(LapInst::base(RegAllocInst::StoreMemDisp {
+        width: MemWidth::U64,
+        base: Gpr::Rdx,
+        disp: DispKind::Zero,
+        src: Gpr::R8,
+    }));
+    asm.push(LapInst::base(RegAllocInst::MovImm32Z {
+        dst: Gpr::Rax,
+        imm: 1,
+    }));
+    asm.push(LapInst::base(RegAllocInst::Ret));
+
+    asm.bind_label(ret_neg1);
+    asm.push(LapInst::base(RegAllocInst::MovImm32S {
+        dst: Gpr::Rax,
+        imm: -1,
+    }));
+    asm.push(LapInst::base(RegAllocInst::Ret));
+
+    asm.bind_label(ret_neg2);
+    asm.push(LapInst::base(RegAllocInst::MovImm32S {
+        dst: Gpr::Rax,
+        imm: -2,
+    }));
+    asm.push(LapInst::base(RegAllocInst::Ret));
+
+    let out = asm
+        .encode_leaf(BranchRelaxPolicy::RelaxShort)
+        .expect("virtio_rx_recycle LAP program must encode")
+        .bytes;
+    debug_assert_eq!(out.len(), 84);
+    out
+}
+
+/// Emits the exact 96-byte standalone PIC x86_64 machine bytes proved in
+/// `verification/gpu-lower/proofs/X86_64VirtioTxSem.lean` (`virtio_tx_reclaim_used_sound`)
+/// via LAP typed instructions.
+pub fn emit_virtio_tx_reclaim_text() -> Vec<u8> {
+    let mut asm = TypedAsmProgram::<LapInst>::new();
+    let ret_zero = asm.new_label();
+    let ret_neg1 = asm.new_label();
+    let ret_neg2 = asm.new_label();
+
+    asm.push(LapInst::base(RegAllocInst::LoadMemDisp {
+        width: MemWidth::U16,
+        dst: Gpr::Rax,
+        base: Gpr::Rdi,
+        disp: DispKind::Disp8(2),
+    }));
+    asm.push(LapInst::base(RegAllocInst::LoadMemDisp {
+        width: MemWidth::U16,
+        dst: Gpr::R8,
+        base: Gpr::Rdx,
+        disp: DispKind::Zero,
+    }));
+    asm.push(LapInst::Cmp32RR {
+        lhs: Gpr::Rax,
+        rhs: Gpr::R8,
+    });
+    asm.jcc(CondCode::Eq, ret_zero);
+    asm.push(LapInst::Lfence);
+    asm.push(LapInst::Superopt(SuperoptTypedInst::Mov32ZextRR {
+        dst: Gpr::R9,
+        src: Gpr::R8,
+    }));
+    asm.push(LapInst::Superopt(SuperoptTypedInst::Alu32RI32 {
+        op: AluOp::Band,
+        dst: Gpr::R9,
+        imm32: 0xff,
+    }));
+    asm.push(LapInst::LoadMemIdxScaledDisp {
+        width: MemWidth::U32,
+        dst: Gpr::R10,
+        base: Gpr::Rdi,
+        idx: Gpr::R9,
+        scale: SibScale::Scale8,
+        disp: DispKind::Disp8(4),
+    });
+    asm.push(LapInst::Cmp32RI32 {
+        lhs: Gpr::R10,
+        imm32: 256,
+    });
+    asm.jcc(CondCode::Uge, ret_neg1);
+    asm.push(LapInst::base(RegAllocInst::LoadMemIdxSubCompact {
+        width: SubWidth::U8,
+        dst: Gpr::Rax,
+        base: Gpr::Rsi,
+        idx: Gpr::R10,
+    }));
+    asm.push(LapInst::Cmp32RI8 {
+        lhs: Gpr::Rax,
+        imm8: 1,
+    });
+    asm.jcc(CondCode::Ne, ret_neg2);
+    asm.push(LapInst::StoreMemIdxImm8 {
+        base: Gpr::Rsi,
+        idx: Gpr::R10,
+        imm8: 0,
+    });
+    asm.push(LapInst::IncReg32(Gpr::R8));
+    asm.push(LapInst::Superopt(SuperoptTypedInst::Alu32RI32 {
+        op: AluOp::Band,
+        dst: Gpr::R8,
+        imm32: 0xffff,
+    }));
+    asm.push(LapInst::base(RegAllocInst::StoreMemDisp {
+        width: MemWidth::U64,
+        base: Gpr::Rdx,
+        disp: DispKind::Zero,
+        src: Gpr::R8,
+    }));
+    asm.push(LapInst::base(RegAllocInst::StoreMemDisp {
+        width: MemWidth::U64,
+        base: Gpr::Rcx,
+        disp: DispKind::Zero,
+        src: Gpr::R10,
+    }));
+    asm.push(LapInst::base(RegAllocInst::MovImm32Z {
+        dst: Gpr::Rax,
+        imm: 1,
+    }));
+    asm.push(LapInst::base(RegAllocInst::Ret));
+
+    asm.bind_label(ret_zero);
+    asm.push(LapInst::base(RegAllocInst::XorSelf32 { dst: Gpr::Rax }));
+    asm.push(LapInst::base(RegAllocInst::Ret));
+
+    asm.bind_label(ret_neg1);
+    asm.push(LapInst::base(RegAllocInst::MovImm32S {
+        dst: Gpr::Rax,
+        imm: -1,
+    }));
+    asm.push(LapInst::base(RegAllocInst::Ret));
+
+    asm.bind_label(ret_neg2);
+    asm.push(LapInst::base(RegAllocInst::MovImm32S {
+        dst: Gpr::Rax,
+        imm: -2,
+    }));
+    asm.push(LapInst::base(RegAllocInst::Ret));
+
+    let out = asm
+        .encode_leaf(BranchRelaxPolicy::RelaxShort)
+        .expect("virtio_tx_reclaim LAP program must encode")
+        .bytes;
+    debug_assert_eq!(out.len(), 96);
+    out
+}
+
+/// Emits the exact 84-byte standalone PIC x86_64 machine bytes proved in
+/// `verification/gpu-lower/proofs/X86_64VirtioTxSem.lean` (`virtio_tx_submit_avail_sound`)
+/// via LAP typed instructions.
+pub fn emit_virtio_tx_submit_text() -> Vec<u8> {
+    emit_virtio_rx_recycle_text()
+}
 
 pub fn parse_ipv4_octets(raw: &str) -> Result<[u8; 4], PccElfError> {
     let parts: Vec<&str> = raw.trim().split('.').collect();
@@ -5224,12 +5468,14 @@ pub fn run_build_unikernel(
                         format!("failed reading virtio-recycle PCC ELF {}: {e}", vr_p.display()),
                     )
                 })?;
+                let canonical_vc = emit_virtio_rx_consume_text();
+                let canonical_vr = emit_virtio_rx_recycle_text();
                 let vc = load_and_verify_proved_extra_kernel(
                     &vc_elf,
                     &ProvedExtraKernelSpec {
                         fn_name: &args.virtio_consume_fn_name,
                         expected_text_blake3: vc_b3,
-                        canonical_proved_bytes: &CANONICAL_VIRTIO_RX_CONSUME_BYTES,
+                        canonical_proved_bytes: &canonical_vc,
                         canonical_proof_theorem:
                             "X86_64VirtioDmaSem.virtio_rx_consume_validate_sound",
                         requires_avx512bw: false,
@@ -5242,7 +5488,7 @@ pub fn run_build_unikernel(
                     &ProvedExtraKernelSpec {
                         fn_name: &args.virtio_recycle_fn_name,
                         expected_text_blake3: vr_b3,
-                        canonical_proved_bytes: &CANONICAL_VIRTIO_RX_RECYCLE_BYTES,
+                        canonical_proved_bytes: &canonical_vr,
                         canonical_proof_theorem: "X86_64VirtioDmaSem.virtio_rx_recycle_avail_sound",
                         requires_avx512bw: false,
                         max_admissible_len: 256,
@@ -5397,12 +5643,14 @@ pub fn run_build_unikernel(
                 ),
             )
         })?;
+        let canonical_tx_rec = emit_virtio_tx_reclaim_text();
+        let canonical_tx_sub = emit_virtio_tx_submit_text();
         let tx_rec = load_and_verify_proved_extra_kernel(
             &tx_rec_elf,
             &ProvedExtraKernelSpec {
                 fn_name: &args.virtio_tx_reclaim_fn_name,
                 expected_text_blake3: tx_rec_b3,
-                canonical_proved_bytes: &CANONICAL_VIRTIO_TX_RECLAIM_BYTES,
+                canonical_proved_bytes: &canonical_tx_rec,
                 canonical_proof_theorem: "X86_64VirtioTxSem.virtio_tx_reclaim_used_sound",
                 requires_avx512bw: false,
                 max_admissible_len: 256,
@@ -5414,7 +5662,7 @@ pub fn run_build_unikernel(
             &ProvedExtraKernelSpec {
                 fn_name: &args.virtio_tx_submit_fn_name,
                 expected_text_blake3: tx_sub_b3,
-                canonical_proved_bytes: &CANONICAL_VIRTIO_TX_SUBMIT_BYTES,
+                canonical_proved_bytes: &canonical_tx_sub,
                 canonical_proof_theorem: "X86_64VirtioTxSem.virtio_tx_submit_avail_sound",
                 requires_avx512bw: false,
                 max_admissible_len: 256,
@@ -5668,11 +5916,15 @@ pub fn run_build_noble_os(args: &BuildNobleOsArgs) -> Result<BuildUnikernelRecei
         max_admissible_len: (1u64 << 30) - 1,
         label: "RFC1071_CKSUM",
     })?;
+    let canonical_vc = emit_virtio_rx_consume_text();
+    let canonical_vr = emit_virtio_rx_recycle_text();
+    let canonical_tx_rec = emit_virtio_tx_reclaim_text();
+    let canonical_tx_sub = emit_virtio_tx_submit_text();
     let virtio_consume = load_or_default_extra_kernel(&ExtraKernelDefaults {
         path: args.virtio_consume_pcc_path.as_deref(),
         expected_b3: args.virtio_consume_expected_blake3.as_deref(),
         fn_name: DEFAULT_VIRTIO_CONSUME_FN,
-        canonical_bytes: &CANONICAL_VIRTIO_RX_CONSUME_BYTES,
+        canonical_bytes: &canonical_vc,
         theorem: "X86_64VirtioDmaSem.virtio_rx_consume_validate_sound",
         requires_avx512bw: false,
         max_admissible_len: 2048,
@@ -5682,7 +5934,7 @@ pub fn run_build_noble_os(args: &BuildNobleOsArgs) -> Result<BuildUnikernelRecei
         path: args.virtio_recycle_pcc_path.as_deref(),
         expected_b3: args.virtio_recycle_expected_blake3.as_deref(),
         fn_name: DEFAULT_VIRTIO_RECYCLE_FN,
-        canonical_bytes: &CANONICAL_VIRTIO_RX_RECYCLE_BYTES,
+        canonical_bytes: &canonical_vr,
         theorem: "X86_64VirtioDmaSem.virtio_rx_recycle_avail_sound",
         requires_avx512bw: false,
         max_admissible_len: 256,
@@ -5692,7 +5944,7 @@ pub fn run_build_noble_os(args: &BuildNobleOsArgs) -> Result<BuildUnikernelRecei
         path: args.virtio_tx_reclaim_pcc_path.as_deref(),
         expected_b3: args.virtio_tx_reclaim_expected_blake3.as_deref(),
         fn_name: DEFAULT_VIRTIO_TX_RECLAIM_FN,
-        canonical_bytes: &CANONICAL_VIRTIO_TX_RECLAIM_BYTES,
+        canonical_bytes: &canonical_tx_rec,
         theorem: "X86_64VirtioTxSem.virtio_tx_reclaim_used_sound",
         requires_avx512bw: false,
         max_admissible_len: 256,
@@ -5702,7 +5954,7 @@ pub fn run_build_noble_os(args: &BuildNobleOsArgs) -> Result<BuildUnikernelRecei
         path: args.virtio_tx_submit_pcc_path.as_deref(),
         expected_b3: args.virtio_tx_submit_expected_blake3.as_deref(),
         fn_name: DEFAULT_VIRTIO_TX_SUBMIT_FN,
-        canonical_bytes: &CANONICAL_VIRTIO_TX_SUBMIT_BYTES,
+        canonical_bytes: &canonical_tx_sub,
         theorem: "X86_64VirtioTxSem.virtio_tx_submit_avail_sound",
         requires_avx512bw: false,
         max_admissible_len: 256,
@@ -7245,18 +7497,12 @@ mod tests {
         assert_eq!(rec4.cksum_text_blake3.as_deref(), Some(ck_b3.as_str()));
 
         // Also test 6-kernel resp-server build (6 x 512 B slots + 1,024 B INT3 pad in 4 KB RX page)!
-        let vc_so = package_pic_text_as_elf64_so(
-            DEFAULT_VIRTIO_CONSUME_FN,
-            &CANONICAL_VIRTIO_RX_CONSUME_BYTES,
-        )
-        .unwrap();
-        let vc_b3 = blake3_domain(PCC_TEXT_DOMAIN, &CANONICAL_VIRTIO_RX_CONSUME_BYTES);
-        let vr_so = package_pic_text_as_elf64_so(
-            DEFAULT_VIRTIO_RECYCLE_FN,
-            &CANONICAL_VIRTIO_RX_RECYCLE_BYTES,
-        )
-        .unwrap();
-        let vr_b3 = blake3_domain(PCC_TEXT_DOMAIN, &CANONICAL_VIRTIO_RX_RECYCLE_BYTES);
+        let vc_bytes = emit_virtio_rx_consume_text();
+        let vr_bytes = emit_virtio_rx_recycle_text();
+        let vc_so = package_pic_text_as_elf64_so(DEFAULT_VIRTIO_CONSUME_FN, &vc_bytes).unwrap();
+        let vc_b3 = blake3_domain(PCC_TEXT_DOMAIN, &vc_bytes);
+        let vr_so = package_pic_text_as_elf64_so(DEFAULT_VIRTIO_RECYCLE_FN, &vr_bytes).unwrap();
+        let vr_b3 = blake3_domain(PCC_TEXT_DOMAIN, &vr_bytes);
         let vc_path = dir.join("virtio_consume.so");
         let vr_path = dir.join("virtio_recycle.so");
         let out6_path = dir.join("noble-6kernel.elf");
@@ -7420,18 +7666,14 @@ mod tests {
 
         // Also test 9-kernel resp-server build (2-page 8,192 B RX .text.noble_verified:
         // Slots 0..7 = 8 leaf kernels on Page 0 [4,096 B exact] + Slot 8 = resp_cmd_router on Page 1)!
-        let tx_rec_so = package_pic_text_as_elf64_so(
-            DEFAULT_VIRTIO_TX_RECLAIM_FN,
-            &CANONICAL_VIRTIO_TX_RECLAIM_BYTES,
-        )
-        .unwrap();
-        let tx_rec_b3 = blake3_domain(PCC_TEXT_DOMAIN, &CANONICAL_VIRTIO_TX_RECLAIM_BYTES);
-        let tx_sub_so = package_pic_text_as_elf64_so(
-            DEFAULT_VIRTIO_TX_SUBMIT_FN,
-            &CANONICAL_VIRTIO_TX_SUBMIT_BYTES,
-        )
-        .unwrap();
-        let tx_sub_b3 = blake3_domain(PCC_TEXT_DOMAIN, &CANONICAL_VIRTIO_TX_SUBMIT_BYTES);
+        let tx_rec_bytes = emit_virtio_tx_reclaim_text();
+        let tx_sub_bytes = emit_virtio_tx_submit_text();
+        let tx_rec_so =
+            package_pic_text_as_elf64_so(DEFAULT_VIRTIO_TX_RECLAIM_FN, &tx_rec_bytes).unwrap();
+        let tx_rec_b3 = blake3_domain(PCC_TEXT_DOMAIN, &tx_rec_bytes);
+        let tx_sub_so =
+            package_pic_text_as_elf64_so(DEFAULT_VIRTIO_TX_SUBMIT_FN, &tx_sub_bytes).unwrap();
+        let tx_sub_b3 = blake3_domain(PCC_TEXT_DOMAIN, &tx_sub_bytes);
         let tx_rec_path = dir.join("virtio_tx_reclaim.so");
         let tx_sub_path = dir.join("virtio_tx_submit.so");
         let out9_path = dir.join("noble-9kernel.elf");

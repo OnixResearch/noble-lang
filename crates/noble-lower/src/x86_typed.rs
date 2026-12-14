@@ -1,13 +1,21 @@
 #![forbid(unsafe_code)]
-//! Typed x86-64 / AVX2 / AVX-512 Instruction Layer and Single Byte Encoders for All Noble Emitters.
+//! Adapted LAP (Lisp Assembly Program) Bidirectional Single-Specification x86-64 / AVX2 / AVX-512
+//! Encoder & Decoder for ALL Noble Emitters.
 //!
-//! **Strict Structural Invariant (Step 2 Pilot + Step 7A Full Migration):**
+//! **Strict Structural Invariant (Step 2 Pilot + Step 7A + Track 1B Full LAP Unification):**
 //! - [`RegAllocInst`] (47 variants) and ALL companion typed instruction enums
-//!   ([`StoreWorldTypedInst`], [`SuperoptTypedInst`], [`Avx2TypedInst`]) have **NO `Raw(Vec<u8>)`
-//!   constructor**. Emitting arbitrary unvalidated raw bytes across any of the 6 migrated x86-64 /
-//!   AVX2 / AVX-512 emitters (`store_world_regalloc.rs`, `store_world_superopt.rs`,
-//!   `store_world_emit.rs`, `nssa_call_emit.rs`, `avx2_emit.rs`, `literal_find_avx2.rs`) is
-//!   unrepresentable at compile time.
+//!   ([`StoreWorldTypedInst`], [`SuperoptTypedInst`], [`Avx2TypedInst`] / [`LapInst`]) have
+//!   **NO `Raw(Vec<u8>)` constructor** and **ZERO lint-suppression attributes**. Emitting arbitrary
+//!   unvalidated raw bytes across ANY x86-64 / AVX2 / AVX-512 emitter in `noble-lower`
+//!   (`store_world_regalloc.rs`, `store_world_superopt.rs`, `store_world_emit.rs`,
+//!   `nssa_call_emit.rs`, `avx2_emit.rs`, `literal_find_avx2.rs`, `bp_o1_dispatch.rs`,
+//!   `emit_kernels.rs`, `unikernel.rs`) is unrepresentable at compile time.
+//! - Shared single-specification tables (`ALU_OP_SPECS`, `SHIFT_OP_SPECS`, `COND_CODE_SPECS`,
+//!   `RexPrefix`, `SibScale`, `VexSpec`, `Evex512Spec`) drive BOTH encoding (`encode`) AND
+//!   fail-closed decoding (`decode_one_regalloc`, `decode_stream_regalloc`,
+//!   `decode_one_store_world`, `decode_stream_store_world`, `decode_one_superopt`,
+//!   `decode_stream_superopt`, `decode_one_avx2`/`decode_one_lap`,
+//!   `decode_stream_avx2`/`decode_stream_lap`), ensuring `encode(decode(encode(inst))) == encode(inst)`.
 //! - Forms that share architectural semantics but have distinct machine-code encodings keep
 //!   distinct enum variants:
 //!   - [`RegAllocInst::ShiftOne`] (`REX.W D1 /4|/5`, 3 B) vs [`RegAllocInst::ShiftImm8`] (`REX.W C1 /4|/5 imm8`, 4 B)
@@ -149,28 +157,75 @@ pub enum AluOp {
     Bxor,
 }
 
+/// Single-specification bidirectional table for binary ALU ops:
+/// `(op, rr_opcode, ri_subop, eax_imm32_opcode)`.
+const ALU_OP_SPECS: [(AluOp, u8, u8, u8); 5] = [
+    (AluOp::Add, 0x01, 0, 0x05),
+    (AluOp::Bor, 0x09, 1, 0x0d),
+    (AluOp::Band, 0x21, 4, 0x25),
+    (AluOp::Sub, 0x29, 5, 0x2d),
+    (AluOp::Bxor, 0x31, 6, 0x35),
+];
+
 impl AluOp {
     /// All 5 binary ALU operations.
     pub const ALL: [Self; 5] = [Self::Add, Self::Sub, Self::Band, Self::Bor, Self::Bxor];
 
-    const fn rr_opcode(self) -> u8 {
-        match self {
-            Self::Add => 0x01,
-            Self::Bor => 0x09,
-            Self::Band => 0x21,
-            Self::Sub => 0x29,
-            Self::Bxor => 0x31,
+    const fn spec(self) -> (u8, u8, u8) {
+        let mut i = 0;
+        while i < ALU_OP_SPECS.len() {
+            let (op, rr, ri, eax_i32) = ALU_OP_SPECS[i];
+            if op as u8 == self as u8 {
+                return (rr, ri, eax_i32);
+            }
+            i += 1;
         }
+        unreachable!()
+    }
+
+    const fn rr_opcode(self) -> u8 {
+        self.spec().0
     }
 
     const fn ri_subop(self) -> u8 {
-        match self {
-            Self::Add => 0,
-            Self::Bor => 1,
-            Self::Band => 4,
-            Self::Sub => 5,
-            Self::Bxor => 6,
+        self.spec().1
+    }
+
+    const fn eax_imm32_opcode(self) -> u8 {
+        self.spec().2
+    }
+
+    const fn from_rr_opcode(opcode: u8) -> Option<Self> {
+        let mut i = 0;
+        while i < ALU_OP_SPECS.len() {
+            if ALU_OP_SPECS[i].1 == opcode {
+                return Some(ALU_OP_SPECS[i].0);
+            }
+            i += 1;
         }
+        None
+    }
+
+    const fn from_ri_subop(subop: u8) -> Option<Self> {
+        let mut i = 0;
+        while i < ALU_OP_SPECS.len() {
+            if ALU_OP_SPECS[i].2 == subop {
+                return Some(ALU_OP_SPECS[i].0);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    const fn from_eax_imm32_opcode(opcode: u8) -> Option<Self> {
+        let mut i = 0;
+        while i < ALU_OP_SPECS.len() {
+            if ALU_OP_SPECS[i].3 == opcode {
+                return Some(ALU_OP_SPECS[i].0);
+            }
+            i += 1;
+        }
+        None
     }
 }
 
@@ -181,15 +236,38 @@ pub enum ShiftOp {
     Shr,
 }
 
+/// Single-specification bidirectional table for shift ops: `(op, modrm_reg_subop)`.
+const SHIFT_OP_SPECS: [(ShiftOp, u8); 2] = [(ShiftOp::Shl, 4), (ShiftOp::Shr, 5)];
+
 impl ShiftOp {
     /// Both shift operations.
     pub const ALL: [Self; 2] = [Self::Shl, Self::Shr];
 
-    const fn modrm_base(self) -> u8 {
-        match self {
-            Self::Shl => 0xe0,
-            Self::Shr => 0xe8,
+    const fn subop(self) -> u8 {
+        let mut i = 0;
+        while i < SHIFT_OP_SPECS.len() {
+            let (op, sub) = SHIFT_OP_SPECS[i];
+            if op as u8 == self as u8 {
+                return sub;
+            }
+            i += 1;
         }
+        unreachable!()
+    }
+
+    const fn modrm_base(self) -> u8 {
+        0xc0 | (self.subop() << 3)
+    }
+
+    const fn from_subop(subop: u8) -> Option<Self> {
+        let mut i = 0;
+        while i < SHIFT_OP_SPECS.len() {
+            if SHIFT_OP_SPECS[i].1 == subop {
+                return Some(SHIFT_OP_SPECS[i].0);
+            }
+            i += 1;
+        }
+        None
     }
 }
 
@@ -208,6 +286,21 @@ pub enum CondCode {
     Sgt,
 }
 
+/// Single-specification bidirectional table for x86-64 condition codes: `(cc, low_nibble)`.
+/// Drives `Jcc rel8` (`0x70|n`), `Jcc rel32` (`0F 80|n`), `Setcc` (`0F 90|n`), and `Cmovcc` (`0F 40|n`).
+const COND_CODE_SPECS: [(CondCode, u8); 10] = [
+    (CondCode::Ult, 0x2),
+    (CondCode::Uge, 0x3),
+    (CondCode::Eq, 0x4),
+    (CondCode::Ne, 0x5),
+    (CondCode::Ule, 0x6),
+    (CondCode::Ugt, 0x7),
+    (CondCode::Slt, 0xc),
+    (CondCode::Sge, 0xd),
+    (CondCode::Sle, 0xe),
+    (CondCode::Sgt, 0xf),
+];
+
 impl CondCode {
     /// All 10 condition codes.
     pub const ALL: [Self; 10] = [
@@ -223,48 +316,103 @@ impl CondCode {
         Self::Sgt,
     ];
 
-    const fn jcc_op2(self) -> u8 {
-        match self {
-            Self::Ult => 0x82,
-            Self::Uge => 0x83,
-            Self::Eq => 0x84,
-            Self::Ne => 0x85,
-            Self::Ule => 0x86,
-            Self::Ugt => 0x87,
-            Self::Slt => 0x8c,
-            Self::Sge => 0x8d,
-            Self::Sle => 0x8e,
-            Self::Sgt => 0x8f,
+    const fn nibble(self) -> u8 {
+        let mut i = 0;
+        while i < COND_CODE_SPECS.len() {
+            let (cc, nib) = COND_CODE_SPECS[i];
+            if cc as u8 == self as u8 {
+                return nib;
+            }
+            i += 1;
         }
+        unreachable!()
+    }
+
+    const fn from_nibble(nibble: u8) -> Option<Self> {
+        let mut i = 0;
+        while i < COND_CODE_SPECS.len() {
+            if COND_CODE_SPECS[i].1 == nibble {
+                return Some(COND_CODE_SPECS[i].0);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    const fn jcc_op2(self) -> u8 {
+        0x80 | self.nibble()
     }
 
     const fn jcc_rel8_op(self) -> u8 {
-        match self {
-            Self::Ult => 0x72,
-            Self::Uge => 0x73,
-            Self::Eq => 0x74,
-            Self::Ne => 0x75,
-            Self::Ule => 0x76,
-            Self::Ugt => 0x77,
-            Self::Slt => 0x7c,
-            Self::Sge => 0x7d,
-            Self::Sle => 0x7e,
-            Self::Sgt => 0x7f,
-        }
+        0x70 | self.nibble()
     }
 
     const fn setcc_op2(self) -> u8 {
-        match self {
-            Self::Ult => 0x92,
-            Self::Uge => 0x93,
-            Self::Eq => 0x94,
-            Self::Ne => 0x95,
-            Self::Ule => 0x96,
-            Self::Ugt => 0x97,
-            Self::Slt => 0x9c,
-            Self::Sge => 0x9d,
-            Self::Sle => 0x9e,
-            Self::Sgt => 0x9f,
+        0x90 | self.nibble()
+    }
+
+    const fn cmovcc_op2(self) -> u8 {
+        0x40 | self.nibble()
+    }
+
+    const fn from_jcc_rel8_op(op: u8) -> Option<Self> {
+        if (op & 0xf0) == 0x70 {
+            Self::from_nibble(op & 0x0f)
+        } else {
+            None
+        }
+    }
+
+    const fn from_jcc_op2(op2: u8) -> Option<Self> {
+        if (op2 & 0xf0) == 0x80 {
+            Self::from_nibble(op2 & 0x0f)
+        } else {
+            None
+        }
+    }
+
+    const fn from_setcc_op2(op2: u8) -> Option<Self> {
+        if (op2 & 0xf0) == 0x90 {
+            Self::from_nibble(op2 & 0x0f)
+        } else {
+            None
+        }
+    }
+
+    const fn from_cmovcc_op2(op2: u8) -> Option<Self> {
+        if (op2 & 0xf0) == 0x40 {
+            Self::from_nibble(op2 & 0x0f)
+        } else {
+            None
+        }
+    }
+}
+
+/// SIB index scaling factor (`1`, `2`, `4`, or `8` bytes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum SibScale {
+    Scale1 = 0,
+    Scale2 = 1,
+    Scale4 = 2,
+    Scale8 = 3,
+}
+
+impl SibScale {
+    /// All 4 architectural SIB scale factors.
+    pub const ALL: [Self; 4] = [Self::Scale1, Self::Scale2, Self::Scale4, Self::Scale8];
+
+    pub const fn bits(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn from_bits(bits: u8) -> Option<Self> {
+        match bits {
+            0 => Some(Self::Scale1),
+            1 => Some(Self::Scale2),
+            2 => Some(Self::Scale4),
+            3 => Some(Self::Scale8),
+            _ => None,
         }
     }
 }
@@ -763,6 +911,7 @@ pub enum X86ExtEncodeError {
     Base(X86EncodeError),
     InvalidVectorRegisterEncoding { kind: &'static str, enc: u8 },
     InvalidRotateAmount { shamt: u8, width: u8 },
+    InvalidShift32Amount { shamt: u8 },
     InvalidLaneSelectImm { imm8: u8 },
     InvalidZeroingMaskK0,
 }
@@ -787,6 +936,9 @@ impl fmt::Display for X86ExtEncodeError {
                     width.saturating_sub(1)
                 )
             }
+            Self::InvalidShift32Amount { shamt } => {
+                write!(f, "32-bit shift immediate {shamt} out of range 0..=31")
+            }
             Self::InvalidLaneSelectImm { imm8 } => {
                 write!(f, "vinserti128 lane select immediate {imm8} exceeds 0..=1")
             }
@@ -801,6 +953,64 @@ impl fmt::Display for X86ExtEncodeError {
 }
 
 impl std::error::Error for X86ExtEncodeError {}
+
+/// Fail-closed decoding error for the Adapted LAP bidirectional x86-64/AVX2/AVX-512 decoder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LapDecodeError {
+    EmptyInput,
+    UnexpectedEof { offset: usize, needed: &'static str },
+    UnknownOpcode { offset: usize, byte: u8 },
+    InvalidPrefix { offset: usize, reason: &'static str },
+    InvalidModRm { offset: usize, modrm: u8, reason: &'static str },
+    InvalidSib { offset: usize, sib: u8, reason: &'static str },
+    InvalidImmediate { offset: usize, reason: &'static str },
+    NonCanonicalEncoding { offset: usize, reason: &'static str },
+}
+
+impl fmt::Display for LapDecodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyInput => write!(f, "cannot decode LAP instruction from empty byte slice"),
+            Self::UnexpectedEof { offset, needed } => {
+                write!(f, "unexpected EOF at offset {offset} while reading {needed}")
+            }
+            Self::UnknownOpcode { offset, byte } => {
+                write!(f, "unknown or unsupported opcode 0x{byte:02x} at offset {offset}")
+            }
+            Self::InvalidPrefix { offset, reason } => {
+                write!(f, "invalid prefix at offset {offset}: {reason}")
+            }
+            Self::InvalidModRm {
+                offset,
+                modrm,
+                reason,
+            } => {
+                write!(
+                    f,
+                    "invalid ModRM byte 0x{modrm:02x} at offset {offset}: {reason}"
+                )
+            }
+            Self::InvalidSib {
+                offset,
+                sib,
+                reason,
+            } => {
+                write!(
+                    f,
+                    "invalid SIB byte 0x{sib:02x} at offset {offset}: {reason}"
+                )
+            }
+            Self::InvalidImmediate { offset, reason } => {
+                write!(f, "invalid immediate at offset {offset}: {reason}")
+            }
+            Self::NonCanonicalEncoding { offset, reason } => {
+                write!(f, "non-canonical LAP encoding at offset {offset}: {reason}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for LapDecodeError {}
 
 /// Typed x86-64 instruction enum for the register-allocating backend (`store_world_regalloc.rs`).
 ///
@@ -911,11 +1121,39 @@ pub enum RegAllocInst {
     Int3,
 }
 
+/// Bidirectional x86-64 REX prefix (`0x40..=0x4f`) shared by LAP encoder and decoder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RexPrefix {
+    w: bool,
+    r: bool,
+    x: bool,
+    b: bool,
+}
+
+impl RexPrefix {
+    const fn encode(self) -> u8 {
+        0x40 | (if self.w { 8 } else { 0 })
+            | (if self.r { 4 } else { 0 })
+            | (if self.x { 2 } else { 0 })
+            | (if self.b { 1 } else { 0 })
+    }
+
+    const fn decode(byte: u8) -> Option<Self> {
+        if (byte & 0xf0) == 0x40 {
+            Some(Self {
+                w: (byte & 8) != 0,
+                r: (byte & 4) != 0,
+                x: (byte & 2) != 0,
+                b: (byte & 1) != 0,
+            })
+        } else {
+            None
+        }
+    }
+}
+
 const fn rex_byte(w: bool, r: bool, x: bool, b: bool) -> u8 {
-    0x40 | (if w { 8 } else { 0 })
-        | (if r { 4 } else { 0 })
-        | (if x { 2 } else { 0 })
-        | (if b { 1 } else { 0 })
+    RexPrefix { w, r, x, b }.encode()
 }
 
 fn push_opt_rex_low(out: &mut Vec<u8>, r: bool, x: bool, b: bool, force: bool) {
@@ -1532,8 +1770,19 @@ fn validate_sib_disp(base: Gpr, idx: Gpr, disp: DispKind) -> Result<(), X86Encod
 }
 
 fn push_sib_disp_tail(out: &mut Vec<u8>, reg_low3: u8, base: Gpr, idx: Gpr, disp: DispKind) {
+    push_sib_scaled_disp_tail(out, reg_low3, base, idx, SibScale::Scale1, disp);
+}
+
+fn push_sib_scaled_disp_tail(
+    out: &mut Vec<u8>,
+    reg_low3: u8,
+    base: Gpr,
+    idx: Gpr,
+    scale: SibScale,
+    disp: DispKind,
+) {
     let reg_bits = (reg_low3 & 7) << 3;
-    let sib = (idx.low3() << 3) | base.low3();
+    let sib = (scale.bits() << 6) | (idx.low3() << 3) | base.low3();
     match disp {
         DispKind::Zero => {
             out.push(reg_bits | 4);
@@ -2163,7 +2412,81 @@ pub enum Avx2TypedInst {
         src2: Zmm,
         mask: Option<Opmask>,
     },
+
+    // --- Adapted LAP Unified Kernel / BP-Dispatch / VirtIO DMA forms (22 variants) ---
+    /// 64-bit `movzx r64, al` (`REX.W 0F B6 ModRM(11, dst, 0)`).
+    MovzxAl64 { dst: Gpr },
+    /// 64-bit frame-slot load `mov r64, [rbp + disp32]` (`REX.W 8B ModRM(10, dst, rbp) disp32`).
+    LoadRbpDisp32 { dst: Gpr, disp32: i32 },
+    /// 64-bit frame-slot store `mov [rbp + disp32], r64` (`REX.W 89 ModRM(10, src, rbp) disp32`).
+    StoreRbpDisp32 { disp32: i32, src: Gpr },
+    /// 64-bit sign-extend `rax` into `rdx:rax` (`48 99`, `cqo`).
+    Cqo,
+    /// 64-bit signed divide `idiv r64` (`REX.W F7 /7`).
+    Idiv64(Gpr),
+    /// 64-bit conditional move `cmovcc dst, src` (`REX.W 0F 4x ModRM(11, dst, src)`).
+    Cmovcc64 { cc: CondCode, dst: Gpr, src: Gpr },
+    /// 64-bit memory-source add `add dst, [base + idx + disp]` (`REX.W 03 SIB [disp]`).
+    Add64FromMemIdxDisp {
+        dst: Gpr,
+        base: Gpr,
+        idx: Gpr,
+        disp: DispKind,
+    },
+    /// 64-bit memory-source add-with-carry `adc dst, [base + idx + disp]` (`REX.W 13 SIB [disp]`).
+    Adc64FromMemIdxDisp {
+        dst: Gpr,
+        base: Gpr,
+        idx: Gpr,
+        disp: DispKind,
+    },
+    /// 64-bit add-with-carry immediate `adc r64, imm8` (`REX.W 83 /2 imm8`).
+    Adc64RI8 { dst: Gpr, imm8: i8 },
+    /// 32-bit add-with-carry immediate `adc r32, imm8` (`[optREX] 83 /2 imm8`).
+    Adc32RI8 { dst: Gpr, imm8: i8 },
+    /// 32-bit shift immediate `shl/shr r32, imm8` (`[optREX] C1 /4|/5 imm8`, rejects `shamt > 31`).
+    Shift32Imm8 { op: ShiftOp, dst: Gpr, shamt: u8 },
+    /// Compact 5-byte 32-bit `add/or/and/sub/xor eax, imm32` (`05/0D/25/2D/35 id`).
+    Alu32EaxImm32 { op: AluOp, imm32: i32 },
+    /// 32-bit register compare `cmp lhs32, rhs32` (`[optREX] 39 /r`).
+    Cmp32RR { lhs: Gpr, rhs: Gpr },
+    /// 32-bit immediate compare `cmp lhs32, imm8` (`[optREX] 83 /7 ib`).
+    Cmp32RI8 { lhs: Gpr, imm8: i8 },
+    /// 32-bit immediate compare `cmp lhs32, imm32` (`[optREX] 81 /7 id`).
+    Cmp32RI32 { lhs: Gpr, imm32: i32 },
+    /// 32-bit self test `test r32, r32` (`[optREX] 85 /r`).
+    Test32Self(Gpr),
+    /// 32-bit increment `inc r32` (`[optREX] FF /0`).
+    IncReg32(Gpr),
+    /// Load fence `lfence` (`0F AE E8`).
+    Lfence,
+    /// Store fence `sfence` (`0F AE F8`).
+    Sfence,
+    /// Scaled indexed+displacement load `[base + idx*scale + disp]` with compact optional REX.
+    LoadMemIdxScaledDisp {
+        width: MemWidth,
+        dst: Gpr,
+        base: Gpr,
+        idx: Gpr,
+        scale: SibScale,
+        disp: DispKind,
+    },
+    /// Scaled indexed+displacement store `[base + idx*scale + disp]` with compact optional REX.
+    StoreMemIdxScaledDisp {
+        width: MemWidth,
+        base: Gpr,
+        idx: Gpr,
+        scale: SibScale,
+        disp: DispKind,
+        src: Gpr,
+    },
+    /// Byte immediate indexed store `mov byte ptr [base + idx], imm8` (`[optREX] C6 /0 SIB imm8`).
+    StoreMemIdxImm8 { base: Gpr, idx: Gpr, imm8: u8 },
 }
+
+/// Top-level unified Adapted LAP instruction alias covering all x86-64, AVX2, AVX-512BW,
+/// BMI1/BMI2, VirtIO DMA, and block-parameter dispatch forms.
+pub type LapInst = Avx2TypedInst;
 
 impl Avx2TypedInst {
     /// Convenience constructor wrapping any [`RegAllocInst`].
@@ -2628,6 +2951,168 @@ impl Avx2TypedInst {
                 );
                 out.extend_from_slice(&[0x74, 0xc0 | (dst.enc() << 3) | src2.low3()]);
             }
+            Self::MovzxAl64 { dst } => {
+                out.push(rex_byte(true, dst.is_ext(), false, false));
+                out.extend_from_slice(&[0x0f, 0xb6, 0xc0 | (dst.low3() << 3)]);
+            }
+            Self::LoadRbpDisp32 { dst, disp32 } => {
+                out.push(rex_byte(true, dst.is_ext(), false, false));
+                out.push(0x8b);
+                out.push(0x85 | (dst.low3() << 3));
+                out.extend_from_slice(&disp32.to_le_bytes());
+            }
+            Self::StoreRbpDisp32 { disp32, src } => {
+                out.push(rex_byte(true, src.is_ext(), false, false));
+                out.push(0x89);
+                out.push(0x85 | (src.low3() << 3));
+                out.extend_from_slice(&disp32.to_le_bytes());
+            }
+            Self::Cqo => {
+                out.extend_from_slice(&[0x48, 0x99]);
+            }
+            Self::Idiv64(r) => {
+                out.push(rex_byte(true, false, false, r.is_ext()));
+                out.extend_from_slice(&[0xf7, 0xf8 | r.low3()]);
+            }
+            Self::Cmovcc64 { cc, dst, src } => {
+                out.push(rex_byte(true, dst.is_ext(), false, src.is_ext()));
+                out.extend_from_slice(&[0x0f, cc.cmovcc_op2(), 0xc0 | (dst.low3() << 3) | src.low3()]);
+            }
+            Self::Add64FromMemIdxDisp {
+                dst,
+                base,
+                idx,
+                disp,
+            } => {
+                validate_sib_disp(base, idx, disp)?;
+                out.push(rex_byte(true, dst.is_ext(), idx.is_ext(), base.is_ext()));
+                out.push(0x03);
+                push_sib_disp_tail(out, dst.low3(), base, idx, disp);
+            }
+            Self::Adc64FromMemIdxDisp {
+                dst,
+                base,
+                idx,
+                disp,
+            } => {
+                validate_sib_disp(base, idx, disp)?;
+                out.push(rex_byte(true, dst.is_ext(), idx.is_ext(), base.is_ext()));
+                out.push(0x13);
+                push_sib_disp_tail(out, dst.low3(), base, idx, disp);
+            }
+            Self::Adc64RI8 { dst, imm8 } => {
+                out.push(rex_byte(true, false, false, dst.is_ext()));
+                out.extend_from_slice(&[0x83, 0xd0 | dst.low3(), imm8 as u8]);
+            }
+            Self::Adc32RI8 { dst, imm8 } => {
+                push_opt_rex_low(out, false, false, dst.is_ext(), false);
+                out.extend_from_slice(&[0x83, 0xd0 | dst.low3(), imm8 as u8]);
+            }
+            Self::Shift32Imm8 { op, dst, shamt } => {
+                if shamt > 31 {
+                    return Err(X86ExtEncodeError::InvalidShift32Amount { shamt });
+                }
+                push_opt_rex_low(out, false, false, dst.is_ext(), false);
+                out.extend_from_slice(&[0xc1, op.modrm_base() | dst.low3(), shamt]);
+            }
+            Self::Alu32EaxImm32 { op, imm32 } => {
+                out.push(op.eax_imm32_opcode());
+                out.extend_from_slice(&imm32.to_le_bytes());
+            }
+            Self::Cmp32RR { lhs, rhs } => {
+                push_opt_rex_low(out, rhs.is_ext(), false, lhs.is_ext(), false);
+                out.extend_from_slice(&[0x39, 0xc0 | (rhs.low3() << 3) | lhs.low3()]);
+            }
+            Self::Cmp32RI8 { lhs, imm8 } => {
+                push_opt_rex_low(out, false, false, lhs.is_ext(), false);
+                out.extend_from_slice(&[0x83, 0xf8 | lhs.low3(), imm8 as u8]);
+            }
+            Self::Cmp32RI32 { lhs, imm32 } => {
+                push_opt_rex_low(out, false, false, lhs.is_ext(), false);
+                out.extend_from_slice(&[0x81, 0xf8 | lhs.low3()]);
+                out.extend_from_slice(&imm32.to_le_bytes());
+            }
+            Self::Test32Self(r) => {
+                push_opt_rex_low(out, r.is_ext(), false, r.is_ext(), false);
+                out.extend_from_slice(&[0x85, 0xc0 | (r.low3() << 3) | r.low3()]);
+            }
+            Self::IncReg32(r) => {
+                push_opt_rex_low(out, false, false, r.is_ext(), false);
+                out.extend_from_slice(&[0xff, 0xc0 | r.low3()]);
+            }
+            Self::Lfence => {
+                out.extend_from_slice(&[0x0f, 0xae, 0xe8]);
+            }
+            Self::Sfence => {
+                out.extend_from_slice(&[0x0f, 0xae, 0xf8]);
+            }
+            Self::LoadMemIdxScaledDisp {
+                width,
+                dst,
+                base,
+                idx,
+                scale,
+                disp,
+            } => {
+                validate_sib_disp(base, idx, disp)?;
+                match width {
+                    MemWidth::U8 => {
+                        push_opt_rex_low(out, dst.is_ext(), idx.is_ext(), base.is_ext(), false);
+                        out.extend_from_slice(&[0x0f, 0xb6]);
+                    }
+                    MemWidth::U16 => {
+                        push_opt_rex_low(out, dst.is_ext(), idx.is_ext(), base.is_ext(), false);
+                        out.extend_from_slice(&[0x0f, 0xb7]);
+                    }
+                    MemWidth::U32 => {
+                        push_opt_rex_low(out, dst.is_ext(), idx.is_ext(), base.is_ext(), false);
+                        out.push(0x8b);
+                    }
+                    MemWidth::U64 => {
+                        out.push(rex_byte(true, dst.is_ext(), idx.is_ext(), base.is_ext()));
+                        out.push(0x8b);
+                    }
+                }
+                push_sib_scaled_disp_tail(out, dst.low3(), base, idx, scale, disp);
+            }
+            Self::StoreMemIdxScaledDisp {
+                width,
+                base,
+                idx,
+                scale,
+                disp,
+                src,
+            } => {
+                validate_sib_disp(base, idx, disp)?;
+                match width {
+                    MemWidth::U8 => {
+                        let force = src.enc() >= 4;
+                        push_opt_rex_low(out, src.is_ext(), idx.is_ext(), base.is_ext(), force);
+                        out.push(0x88);
+                    }
+                    MemWidth::U16 => {
+                        out.push(0x66);
+                        push_opt_rex_low(out, src.is_ext(), idx.is_ext(), base.is_ext(), false);
+                        out.push(0x89);
+                    }
+                    MemWidth::U32 => {
+                        push_opt_rex_low(out, src.is_ext(), idx.is_ext(), base.is_ext(), false);
+                        out.push(0x89);
+                    }
+                    MemWidth::U64 => {
+                        out.push(rex_byte(true, src.is_ext(), idx.is_ext(), base.is_ext()));
+                        out.push(0x89);
+                    }
+                }
+                push_sib_scaled_disp_tail(out, src.low3(), base, idx, scale, disp);
+            }
+            Self::StoreMemIdxImm8 { base, idx, imm8 } => {
+                validate_sib_idx(idx)?;
+                push_opt_rex_low(out, false, idx.is_ext(), base.is_ext(), false);
+                out.push(0xc6);
+                push_sib_tail_low3(out, 0, base, idx);
+                out.push(imm8);
+            }
         }
         Ok(())
     }
@@ -3082,4 +3567,3007 @@ fn checked_rel_i64(target: usize, next_pc: usize) -> Result<i64, X86EncodeError>
     })?;
     t.checked_sub(n)
         .ok_or(X86EncodeError::LayoutOverflow { context: "rel diff" })
+}
+
+// ============================================================================
+// Adapted LAP Bidirectional Single-Specification Decoder
+// ============================================================================
+//
+// Derived from the exact same typed instruction tables (`ALU_OP_SPECS`,
+// `SHIFT_OP_SPECS`, `COND_CODE_SPECS`, `RexPrefix`, `SibScale`, `VexSpec`,
+// `Evex512Spec`) as `encode`. Rejects every truncated, unknown, non-canonical,
+// or architecturally invalid encoding fail-closed so that for every accepted
+// `(inst, len) = decode_one_*(bytes)`, `inst.encode_to_vec() == Ok(bytes[..len])`.
+
+struct LapCursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> LapCursor<'a> {
+    const fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+
+    const fn pos(&self) -> usize {
+        self.pos
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn read_u8(&mut self, needed: &'static str) -> Result<u8, LapDecodeError> {
+        let Some(&b) = self.bytes.get(self.pos) else {
+            return Err(LapDecodeError::UnexpectedEof {
+                offset: self.pos,
+                needed,
+            });
+        };
+        self.pos += 1;
+        Ok(b)
+    }
+
+    fn read_i8(&mut self, needed: &'static str) -> Result<i8, LapDecodeError> {
+        Ok(self.read_u8(needed)? as i8)
+    }
+
+    fn read_u32_le(&mut self, needed: &'static str) -> Result<u32, LapDecodeError> {
+        let end = self.pos.checked_add(4).ok_or(LapDecodeError::UnexpectedEof {
+            offset: self.pos,
+            needed,
+        })?;
+        let Some(slice) = self.bytes.get(self.pos..end) else {
+            return Err(LapDecodeError::UnexpectedEof {
+                offset: self.pos,
+                needed,
+            });
+        };
+        let arr = [slice[0], slice[1], slice[2], slice[3]];
+        self.pos = end;
+        Ok(u32::from_le_bytes(arr))
+    }
+
+    fn read_i32_le(&mut self, needed: &'static str) -> Result<i32, LapDecodeError> {
+        Ok(i32::from_le_bytes(self.read_u32_le(needed)?.to_le_bytes()))
+    }
+
+    fn read_u64_le(&mut self, needed: &'static str) -> Result<u64, LapDecodeError> {
+        let end = self.pos.checked_add(8).ok_or(LapDecodeError::UnexpectedEof {
+            offset: self.pos,
+            needed,
+        })?;
+        let Some(slice) = self.bytes.get(self.pos..end) else {
+            return Err(LapDecodeError::UnexpectedEof {
+                offset: self.pos,
+                needed,
+            });
+        };
+        let arr = [
+            slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+        ];
+        self.pos = end;
+        Ok(u64::from_le_bytes(arr))
+    }
+
+    fn maybe_read_rex(&mut self) -> Option<RexPrefix> {
+        let b = self.peek()?;
+        let rex = RexPrefix::decode(b)?;
+        self.pos += 1;
+        Some(rex)
+    }
+}
+
+const fn gpr_from_parts(low3: u8, ext: bool) -> Gpr {
+    let enc = (low3 & 7) | (if ext { 8 } else { 0 });
+    Gpr::ALL[enc as usize]
+}
+
+const fn xmm_from_parts(low3: u8, ext: bool) -> Xmm {
+    let enc = (low3 & 7) | (if ext { 8 } else { 0 });
+    Xmm::ALL[enc as usize]
+}
+
+const fn ymm_from_parts(low3: u8, ext: bool) -> Ymm {
+    let enc = (low3 & 7) | (if ext { 8 } else { 0 });
+    Ymm::ALL[enc as usize]
+}
+
+const fn zmm_from_parts(low3: u8, ext: bool) -> Zmm {
+    let enc = (low3 & 7) | (if ext { 8 } else { 0 });
+    Zmm::ALL[enc as usize]
+}
+
+const fn opmask_from_low3(low3: u8) -> Opmask {
+    Opmask::ALL[(low3 & 7) as usize]
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DecodedMem {
+    Disp {
+        base: Gpr,
+        disp: DispKind,
+    },
+    Idx {
+        base: Gpr,
+        idx: Gpr,
+        scale: SibScale,
+        disp: DispKind,
+    },
+}
+
+fn decode_disp_for_mod(cur: &mut LapCursor<'_>, mod_bits: u8) -> Result<DispKind, LapDecodeError> {
+    match mod_bits {
+        0 => Ok(DispKind::Zero),
+        1 => Ok(DispKind::Disp8(cur.read_i8("disp8")?)),
+        2 => Ok(DispKind::Disp32(cur.read_i32_le("disp32")?)),
+        _ => Err(LapDecodeError::InvalidModRm {
+            offset: cur.pos(),
+            modrm: mod_bits << 6,
+            reason: "expected memory ModRM (mod != 11)",
+        }),
+    }
+}
+
+fn decode_mem_operand(
+    cur: &mut LapCursor<'_>,
+    modrm: u8,
+    modrm_off: usize,
+    x_ext: bool,
+    b_ext: bool,
+) -> Result<DecodedMem, LapDecodeError> {
+    let mod_bits = modrm >> 6;
+    let rm_low3 = modrm & 7;
+    if mod_bits == 3 {
+        return Err(LapDecodeError::InvalidModRm {
+            offset: modrm_off,
+            modrm,
+            reason: "expected memory ModRM (mod != 11)",
+        });
+    }
+    if rm_low3 != 4 {
+        if x_ext {
+            return Err(LapDecodeError::NonCanonicalEncoding {
+                offset: modrm_off,
+                reason: "REX.X/VEX.X set without SIB byte",
+            });
+        }
+        if mod_bits == 0 && rm_low3 == 5 {
+            return Err(LapDecodeError::InvalidModRm {
+                offset: modrm_off,
+                modrm,
+                reason: "RIP-relative addressing [rip+disp32] is not in LAP subset",
+            });
+        }
+        let base = gpr_from_parts(rm_low3, b_ext);
+        let disp = decode_disp_for_mod(cur, mod_bits)?;
+        Ok(DecodedMem::Disp { base, disp })
+    } else {
+        let sib_off = cur.pos();
+        let sib = cur.read_u8("SIB")?;
+        let scale_bits = sib >> 6;
+        let idx_low3 = (sib >> 3) & 7;
+        let base_low3 = sib & 7;
+        let scale = SibScale::from_bits(scale_bits).ok_or(LapDecodeError::InvalidSib {
+            offset: sib_off,
+            sib,
+            reason: "invalid SIB scale bits",
+        })?;
+        if mod_bits == 0 && base_low3 == 5 {
+            return Err(LapDecodeError::InvalidSib {
+                offset: sib_off,
+                sib,
+                reason: "disp32-only SIB without base register is not in LAP subset",
+            });
+        }
+        if idx_low3 == 4 && !x_ext {
+            if scale != SibScale::Scale1 || base_low3 != 4 {
+                return Err(LapDecodeError::InvalidSib {
+                    offset: sib_off,
+                    sib,
+                    reason: "SIB index=rsp (4) only valid as 0x24 disp-only encoding for rsp/r12",
+                });
+            }
+            let base = gpr_from_parts(4, b_ext);
+            let disp = decode_disp_for_mod(cur, mod_bits)?;
+            Ok(DecodedMem::Disp { base, disp })
+        } else {
+            let idx = gpr_from_parts(idx_low3, x_ext);
+            let base = gpr_from_parts(base_low3, b_ext);
+            let disp = decode_disp_for_mod(cur, mod_bits)?;
+            Ok(DecodedMem::Idx {
+                base,
+                idx,
+                scale,
+                disp,
+            })
+        }
+    }
+}
+
+const fn is_zero_sib_disp(base: Gpr, disp: DispKind) -> bool {
+    match disp {
+        DispKind::Zero => base.low3() != 5,
+        DispKind::Disp8(0) => base.low3() == 5,
+        DispKind::Disp8(_) | DispKind::Disp32(_) => false,
+    }
+}
+
+fn check_opt_rex_exact(
+    rex: Option<RexPrefix>,
+    r: bool,
+    x: bool,
+    b: bool,
+    force: bool,
+    offset: usize,
+) -> Result<(), LapDecodeError> {
+    let expected = if r || x || b || force {
+        Some(RexPrefix { w: false, r, x, b })
+    } else {
+        None
+    };
+    if rex == expected {
+        Ok(())
+    } else {
+        Err(LapDecodeError::NonCanonicalEncoding {
+            offset,
+            reason: "optional REX prefix does not match canonical encoder rule",
+        })
+    }
+}
+
+fn check_rex_w_exact(
+    rex: Option<RexPrefix>,
+    r: bool,
+    x: bool,
+    b: bool,
+    offset: usize,
+) -> Result<(), LapDecodeError> {
+    if rex == Some(RexPrefix { w: true, r, x, b }) {
+        Ok(())
+    } else {
+        Err(LapDecodeError::NonCanonicalEncoding {
+            offset,
+            reason: "REX.W prefix bits do not match canonical encoder rule",
+        })
+    }
+}
+
+fn decode_vex(cur: &mut LapCursor<'_>) -> Result<VexSpec, LapDecodeError> {
+    let start = cur.pos();
+    let lead = cur.read_u8("VEX lead byte")?;
+    match lead {
+        0xc5 => {
+            let b1 = cur.read_u8("VEX2 payload")?;
+            let r_ext = (b1 & 0x80) == 0;
+            let vvvv = 0x0f - ((b1 >> 3) & 0x0f);
+            let l = (b1 & 0x04) != 0;
+            let pp = b1 & 0x03;
+            Ok(VexSpec {
+                r_ext,
+                x_ext: false,
+                b_ext: false,
+                map: 1,
+                w: false,
+                vvvv,
+                l,
+                pp,
+            })
+        }
+        0xc4 => {
+            let b1 = cur.read_u8("VEX3 byte 1")?;
+            let b2 = cur.read_u8("VEX3 byte 2")?;
+            let r_ext = (b1 & 0x80) == 0;
+            let x_ext = (b1 & 0x40) == 0;
+            let b_ext = (b1 & 0x20) == 0;
+            let map = b1 & 0x1f;
+            let w = (b2 & 0x80) != 0;
+            let vvvv = 0x0f - ((b2 >> 3) & 0x0f);
+            let l = (b2 & 0x04) != 0;
+            let pp = b2 & 0x03;
+            if !x_ext && !b_ext && map == 1 && !w {
+                return Err(LapDecodeError::NonCanonicalEncoding {
+                    offset: start,
+                    reason: "3-byte VEX (0xC4) used where canonical 2-byte VEX (0xC5) applies",
+                });
+            }
+            Ok(VexSpec {
+                r_ext,
+                x_ext,
+                b_ext,
+                map,
+                w,
+                vvvv,
+                l,
+                pp,
+            })
+        }
+        _ => Err(LapDecodeError::InvalidPrefix {
+            offset: start,
+            reason: "expected VEX prefix 0xC4 or 0xC5",
+        }),
+    }
+}
+
+fn decode_evex512(cur: &mut LapCursor<'_>) -> Result<Evex512Spec, LapDecodeError> {
+    let start = cur.pos();
+    let lead = cur.read_u8("EVEX lead byte")?;
+    if lead != 0x62 {
+        return Err(LapDecodeError::InvalidPrefix {
+            offset: start,
+            reason: "expected EVEX lead byte 0x62",
+        });
+    }
+    let p0 = cur.read_u8("EVEX p0")?;
+    let p1 = cur.read_u8("EVEX p1")?;
+    let p2 = cur.read_u8("EVEX p2")?;
+    if (p0 & 0x1c) != 0x10 {
+        return Err(LapDecodeError::InvalidPrefix {
+            offset: start,
+            reason: "EVEX p0 reserved/R' bits outside 512-bit zmm0..15 LAP subset",
+        });
+    }
+    if (p1 & 0x04) != 0x04 {
+        return Err(LapDecodeError::InvalidPrefix {
+            offset: start,
+            reason: "EVEX p1 fixed bit 2 must be 1",
+        });
+    }
+    if (p2 & 0x78) != 0x48 {
+        return Err(LapDecodeError::InvalidPrefix {
+            offset: start,
+            reason: "EVEX p2 must encode L'L=10 (512-bit), b=0, V'=1",
+        });
+    }
+    let r_ext = (p0 & 0x80) == 0;
+    let x_ext = (p0 & 0x40) == 0;
+    let b_ext = (p0 & 0x20) == 0;
+    let map = p0 & 0x03;
+    let w = (p1 & 0x80) != 0;
+    let vvvv = 0x0f - ((p1 >> 3) & 0x0f);
+    let pp = p1 & 0x03;
+    let zeroing = (p2 & 0x80) != 0;
+    let mask_reg = p2 & 0x07;
+    if zeroing && mask_reg == 0 {
+        return Err(LapDecodeError::InvalidPrefix {
+            offset: start,
+            reason: "EVEX zeroing-masking with k0 is architecturally forbidden (#UD)",
+        });
+    }
+    Ok(Evex512Spec {
+        r_ext,
+        x_ext,
+        b_ext,
+        map,
+        w,
+        vvvv,
+        pp,
+        zeroing,
+        mask_reg,
+    })
+}
+
+fn decode_spill_disp_from_modrm(
+    cur: &mut LapCursor<'_>,
+    modrm: u8,
+    modrm_off: usize,
+) -> Result<SpillDisp, LapDecodeError> {
+    let mod_bits = modrm >> 6;
+    let rm = modrm & 7;
+    if rm != 5 {
+        return Err(LapDecodeError::InvalidModRm {
+            offset: modrm_off,
+            modrm,
+            reason: "expected [rbp - off] spill operand (rm=5)",
+        });
+    }
+    match mod_bits {
+        1 => {
+            let d = cur.read_u8("spill disp8")?;
+            let off = 0u8.wrapping_sub(d);
+            if off == 0 || off > 128 {
+                return Err(LapDecodeError::InvalidImmediate {
+                    offset: modrm_off,
+                    reason: "spill disp8 must encode negative offset 1..=128",
+                });
+            }
+            Ok(SpillDisp::Disp8(off))
+        }
+        2 => {
+            let raw = cur.read_u32_le("spill disp32")?;
+            let off = 0u32.wrapping_sub(raw);
+            if off < 129 || !spill_offset_fits_i32_neg(off) {
+                return Err(LapDecodeError::InvalidImmediate {
+                    offset: modrm_off,
+                    reason: "spill disp32 must encode negative offset 129..=i32::MAX",
+                });
+            }
+            Ok(SpillDisp::Disp32(off))
+        }
+        _ => Err(LapDecodeError::InvalidModRm {
+            offset: modrm_off,
+            modrm,
+            reason: "expected mod=01 or mod=10 for spill displacement",
+        }),
+    }
+}
+
+/// Decode one canonical [`RegAllocInst`] from the front of `bytes`, returning `(inst, consumed_len)`.
+pub fn decode_one_regalloc(bytes: &[u8]) -> Result<(RegAllocInst, usize), LapDecodeError> {
+    if bytes.is_empty() {
+        return Err(LapDecodeError::EmptyInput);
+    }
+    let mut cur = LapCursor::new(bytes);
+    let b0 = cur.peek().ok_or(LapDecodeError::EmptyInput)?;
+
+    // 1. Operand-size prefix 0x66: Bswap16Reg or U16 stores
+    if b0 == 0x66 {
+        cur.read_u8("0x66 prefix")?;
+        let rex = cur.maybe_read_rex();
+        let op_off = cur.pos();
+        let op = cur.read_u8("0x66 opcode")?;
+        if let Some(r) = rex {
+            if r.w {
+                return Err(LapDecodeError::InvalidPrefix {
+                    offset: 1,
+                    reason: "REX.W invalid after 0x66 in RegAllocInst",
+                });
+            }
+        }
+        match op {
+            0xc1 => {
+                let modrm_off = cur.pos();
+                let modrm = cur.read_u8("bswap16 modrm")?;
+                let imm = cur.read_u8("bswap16 imm8")?;
+                if (modrm & 0xf8) != 0xc0 || imm != 0x08 {
+                    return Err(LapDecodeError::InvalidModRm {
+                        offset: modrm_off,
+                        modrm,
+                        reason: "expected 66 [41] C1 /0 imm8=8 for Bswap16Reg",
+                    });
+                }
+                let r = gpr_from_parts(modrm & 7, rex.is_some_and(|x| x.b));
+                check_opt_rex_exact(rex, false, false, r.is_ext(), false, 1)?;
+                return Ok((RegAllocInst::Bswap16Reg(r), cur.pos()));
+            }
+            0x89 => {
+                let modrm_off = cur.pos();
+                let modrm = cur.read_u8("u16 store modrm")?;
+                let src = gpr_from_parts((modrm >> 3) & 7, rex.is_some_and(|x| x.r));
+                let mem = decode_mem_operand(
+                    &mut cur,
+                    modrm,
+                    modrm_off,
+                    rex.is_some_and(|x| x.x),
+                    rex.is_some_and(|x| x.b),
+                )?;
+                let inst = match mem {
+                    DecodedMem::Disp { base, disp } => {
+                        if base == Gpr::Rbp {
+                            return Err(LapDecodeError::InvalidModRm {
+                                offset: modrm_off,
+                                modrm,
+                                reason: "StoreMemDisp forbids base=rbp",
+                            });
+                        }
+                        check_opt_rex_exact(rex, src.is_ext(), false, base.is_ext(), false, 1)?;
+                        RegAllocInst::StoreMemDisp {
+                            width: MemWidth::U16,
+                            base,
+                            disp,
+                            src,
+                        }
+                    }
+                    DecodedMem::Idx {
+                        base,
+                        idx,
+                        scale: SibScale::Scale1,
+                        disp,
+                    } if is_zero_sib_disp(base, disp) => {
+                        if rex.is_some() {
+                            RegAllocInst::StoreMemIdxSubForcedRex {
+                                width: SubWidth::U16,
+                                base,
+                                idx,
+                                src,
+                            }
+                        } else {
+                            RegAllocInst::StoreMemIdxSubCompact {
+                                width: SubWidth::U16,
+                                base,
+                                idx,
+                                src,
+                            }
+                        }
+                    }
+                    _ => {
+                        return Err(LapDecodeError::InvalidModRm {
+                            offset: modrm_off,
+                            modrm,
+                            reason: "unsupported 0x66 0x89 memory form in RegAllocInst",
+                        });
+                    }
+                };
+                return Ok((inst, cur.pos()));
+            }
+            _ => {
+                return Err(LapDecodeError::UnknownOpcode {
+                    offset: op_off,
+                    byte: op,
+                });
+            }
+        }
+    }
+
+    // 2. Prefixless single-byte control-flow & trap instructions
+    match b0 {
+        0xc3 => {
+            cur.read_u8("ret")?;
+            return Ok((RegAllocInst::Ret, cur.pos()));
+        }
+        0xcc => {
+            cur.read_u8("int3")?;
+            return Ok((RegAllocInst::Int3, cur.pos()));
+        }
+        0xeb => {
+            cur.read_u8("jmp rel8")?;
+            let rel8 = cur.read_i8("rel8")?;
+            return Ok((RegAllocInst::JmpRel8 { rel8 }, cur.pos()));
+        }
+        0xe9 => {
+            cur.read_u8("jmp rel32")?;
+            let rel32 = cur.read_i32_le("rel32")?;
+            return Ok((RegAllocInst::JmpRel32 { rel32 }, cur.pos()));
+        }
+        0xe8 => {
+            cur.read_u8("call rel32")?;
+            let rel32 = cur.read_i32_le("rel32")?;
+            return Ok((RegAllocInst::CallRel32 { rel32 }, cur.pos()));
+        }
+        _ => {
+            if let Some(cc) = CondCode::from_jcc_rel8_op(b0) {
+                cur.read_u8("jcc rel8")?;
+                let rel8 = cur.read_i8("rel8")?;
+                return Ok((RegAllocInst::JccRel8 { cc, rel8 }, cur.pos()));
+            }
+        }
+    }
+
+    // 3. Optional REX prefix
+    let rex = cur.maybe_read_rex();
+    let w = rex.is_some_and(|r| r.w);
+    let r_ext = rex.is_some_and(|r| r.r);
+    let x_ext = rex.is_some_and(|r| r.x);
+    let b_ext = rex.is_some_and(|r| r.b);
+
+    let op_off = cur.pos();
+    let op = cur.read_u8("opcode")?;
+
+    // Two-byte 0x0F escape
+    if op == 0x0f {
+        let op2_off = cur.pos();
+        let op2 = cur.read_u8("0x0f opcode2")?;
+
+        if let Some(cc) = CondCode::from_jcc_op2(op2) {
+            if rex.is_some() {
+                return Err(LapDecodeError::NonCanonicalEncoding {
+                    offset: 0,
+                    reason: "REX invalid on JccRel32",
+                });
+            }
+            let rel32 = cur.read_i32_le("jcc rel32")?;
+            return Ok((RegAllocInst::JccRel32 { cc, rel32 }, cur.pos()));
+        }
+        if let Some(cc) = CondCode::from_setcc_op2(op2) {
+            if rex.is_some() {
+                return Err(LapDecodeError::NonCanonicalEncoding {
+                    offset: 0,
+                    reason: "REX invalid on RegAllocInst::SetccAl",
+                });
+            }
+            let modrm_off = cur.pos();
+            let modrm = cur.read_u8("setcc modrm")?;
+            if modrm != 0xc0 {
+                return Err(LapDecodeError::InvalidModRm {
+                    offset: modrm_off,
+                    modrm,
+                    reason: "RegAllocInst::SetccAl requires modrm=0xC0 (al)",
+                });
+            }
+            return Ok((RegAllocInst::SetccAl(cc), cur.pos()));
+        }
+        match op2 {
+            0xaf => {
+                let modrm_off = cur.pos();
+                let modrm = cur.read_u8("imul modrm")?;
+                if (modrm >> 6) != 3 {
+                    return Err(LapDecodeError::InvalidModRm {
+                        offset: modrm_off,
+                        modrm,
+                        reason: "ImulRR requires mod=11",
+                    });
+                }
+                let dst = gpr_from_parts((modrm >> 3) & 7, r_ext);
+                let src = gpr_from_parts(modrm & 7, b_ext);
+                check_rex_w_exact(rex, dst.is_ext(), false, src.is_ext(), 0)?;
+                return Ok((RegAllocInst::ImulRR { dst, src }, cur.pos()));
+            }
+            0xb6 | 0xb7 => {
+                if w {
+                    return Err(LapDecodeError::InvalidPrefix {
+                        offset: 0,
+                        reason: "REX.W invalid on RegAllocInst 0F B6/B7",
+                    });
+                }
+                let modrm_off = cur.pos();
+                let modrm = cur.read_u8("movzx modrm")?;
+                let dst = gpr_from_parts((modrm >> 3) & 7, r_ext);
+                if (modrm >> 6) == 3 {
+                    if op2 != 0xb6 || (modrm & 7) != 0 {
+                        return Err(LapDecodeError::InvalidModRm {
+                            offset: modrm_off,
+                            modrm,
+                            reason: "RegAllocInst::MovzxAl requires 0F B6 ModRM(11, dst, 0)",
+                        });
+                    }
+                    check_opt_rex_exact(rex, dst.is_ext(), false, false, false, 0)?;
+                    return Ok((RegAllocInst::MovzxAl { dst }, cur.pos()));
+                }
+                let mem = decode_mem_operand(&mut cur, modrm, modrm_off, x_ext, b_ext)?;
+                let (sub_w, mem_w) = if op2 == 0xb6 {
+                    (SubWidth::U8, MemWidth::U8)
+                } else {
+                    (SubWidth::U16, MemWidth::U16)
+                };
+                let inst = match mem {
+                    DecodedMem::Disp { base, disp } => {
+                        if base == Gpr::Rbp {
+                            return Err(LapDecodeError::InvalidModRm {
+                                offset: modrm_off,
+                                modrm,
+                                reason: "LoadMemDisp forbids base=rbp",
+                            });
+                        }
+                        check_opt_rex_exact(rex, dst.is_ext(), false, base.is_ext(), false, 0)?;
+                        RegAllocInst::LoadMemDisp {
+                            width: mem_w,
+                            dst,
+                            base,
+                            disp,
+                        }
+                    }
+                    DecodedMem::Idx {
+                        base,
+                        idx,
+                        scale: SibScale::Scale1,
+                        disp,
+                    } if is_zero_sib_disp(base, disp) => {
+                        if rex.is_some() {
+                            RegAllocInst::LoadMemIdxSubForcedRex {
+                                width: sub_w,
+                                dst,
+                                base,
+                                idx,
+                            }
+                        } else {
+                            RegAllocInst::LoadMemIdxSubCompact {
+                                width: sub_w,
+                                dst,
+                                base,
+                                idx,
+                            }
+                        }
+                    }
+                    _ => {
+                        return Err(LapDecodeError::InvalidModRm {
+                            offset: modrm_off,
+                            modrm,
+                            reason: "unsupported 0F B6/B7 memory form in RegAllocInst",
+                        });
+                    }
+                };
+                return Ok((inst, cur.pos()));
+            }
+            0xc8..=0xcf => {
+                let r = gpr_from_parts(op2 & 7, b_ext);
+                if w {
+                    check_rex_w_exact(rex, false, false, r.is_ext(), 0)?;
+                    return Ok((RegAllocInst::Bswap64Reg(r), cur.pos()));
+                }
+                check_opt_rex_exact(rex, false, false, r.is_ext(), false, 0)?;
+                return Ok((RegAllocInst::Bswap32Reg(r), cur.pos()));
+            }
+            _ => {
+                return Err(LapDecodeError::UnknownOpcode {
+                    offset: op2_off,
+                    byte: op2,
+                });
+            }
+        }
+    }
+
+    // One-byte opcodes
+    match op {
+        0x50..=0x57 => {
+            let r = gpr_from_parts(op & 7, b_ext);
+            check_opt_rex_exact(rex, false, false, r.is_ext(), false, 0)?;
+            Ok((RegAllocInst::PushReg(r), cur.pos()))
+        }
+        0x58..=0x5f => {
+            let r = gpr_from_parts(op & 7, b_ext);
+            check_opt_rex_exact(rex, false, false, r.is_ext(), false, 0)?;
+            Ok((RegAllocInst::PopReg(r), cur.pos()))
+        }
+        0xb8..=0xbf => {
+            let dst = gpr_from_parts(op & 7, b_ext);
+            if w {
+                check_rex_w_exact(rex, false, false, dst.is_ext(), 0)?;
+                let imm = cur.read_u64_le("imm64")?;
+                Ok((RegAllocInst::MovImm64 { dst, imm }, cur.pos()))
+            } else {
+                check_opt_rex_exact(rex, false, false, dst.is_ext(), false, 0)?;
+                let imm = cur.read_u32_le("imm32")?;
+                Ok((RegAllocInst::MovImm32Z { dst, imm }, cur.pos()))
+            }
+        }
+        0xc7 => {
+            let modrm_off = cur.pos();
+            let modrm = cur.read_u8("mov imm32s modrm")?;
+            if (modrm & 0xf8) != 0xc0 {
+                return Err(LapDecodeError::InvalidModRm {
+                    offset: modrm_off,
+                    modrm,
+                    reason: "MovImm32S requires mod=11, reg=0",
+                });
+            }
+            let dst = gpr_from_parts(modrm & 7, b_ext);
+            check_rex_w_exact(rex, false, false, dst.is_ext(), 0)?;
+            let imm = cur.read_i32_le("imm32s")?;
+            Ok((RegAllocInst::MovImm32S { dst, imm }, cur.pos()))
+        }
+        0x01 | 0x09 | 0x21 | 0x29 | 0x31 => {
+            let modrm_off = cur.pos();
+            let modrm = cur.read_u8("alu rr modrm")?;
+            if (modrm >> 6) != 3 {
+                return Err(LapDecodeError::InvalidModRm {
+                    offset: modrm_off,
+                    modrm,
+                    reason: "AluRR/XorSelf32 requires mod=11",
+                });
+            }
+            let src = gpr_from_parts((modrm >> 3) & 7, r_ext);
+            let dst = gpr_from_parts(modrm & 7, b_ext);
+            if !w {
+                if op == 0x31 && dst == src {
+                    check_opt_rex_exact(rex, dst.is_ext(), false, dst.is_ext(), false, 0)?;
+                    return Ok((RegAllocInst::XorSelf32 { dst }, cur.pos()));
+                }
+                return Err(LapDecodeError::InvalidPrefix {
+                    offset: 0,
+                    reason: "32-bit ALU RR is not in RegAllocInst (except XorSelf32)",
+                });
+            }
+            check_rex_w_exact(rex, src.is_ext(), false, dst.is_ext(), 0)?;
+            let alu_op = AluOp::from_rr_opcode(op).ok_or(LapDecodeError::UnknownOpcode {
+                offset: op_off,
+                byte: op,
+            })?;
+            Ok((RegAllocInst::AluRR { op: alu_op, dst, src }, cur.pos()))
+        }
+        0x83 | 0x81 => {
+            let modrm_off = cur.pos();
+            let modrm = cur.read_u8("alu/cmp imm modrm")?;
+            let mod_bits = modrm >> 6;
+            let subop = (modrm >> 3) & 7;
+            if mod_bits == 3 {
+                let dst = gpr_from_parts(modrm & 7, b_ext);
+                check_rex_w_exact(rex, false, false, dst.is_ext(), 0)?;
+                if subop == 7 {
+                    if op == 0x83 {
+                        let imm8 = cur.read_i8("cmp imm8")?;
+                        Ok((RegAllocInst::CmpRI8 { lhs: dst, imm8 }, cur.pos()))
+                    } else {
+                        let imm32 = cur.read_i32_le("cmp imm32")?;
+                        Ok((RegAllocInst::CmpRI32 { lhs: dst, imm32 }, cur.pos()))
+                    }
+                } else {
+                    let alu_op =
+                        AluOp::from_ri_subop(subop).ok_or(LapDecodeError::InvalidModRm {
+                            offset: modrm_off,
+                            modrm,
+                            reason: "unsupported 0x81/0x83 subop in RegAllocInst",
+                        })?;
+                    if op == 0x83 {
+                        let imm8 = cur.read_i8("alu imm8")?;
+                        Ok((
+                            RegAllocInst::AluRI8 {
+                                op: alu_op,
+                                dst,
+                                imm8,
+                            },
+                            cur.pos(),
+                        ))
+                    } else {
+                        let imm32 = cur.read_i32_le("alu imm32")?;
+                        Ok((
+                            RegAllocInst::AluRI32 {
+                                op: alu_op,
+                                dst,
+                                imm32,
+                            },
+                            cur.pos(),
+                        ))
+                    }
+                }
+            } else {
+                // CmpSpillImm8 / CmpSpillImm32: 48 83/81 /7 [rbp - off], imm
+                if subop != 7 {
+                    return Err(LapDecodeError::InvalidModRm {
+                        offset: modrm_off,
+                        modrm,
+                        reason: "memory 0x81/0x83 only supports /7 (CmpSpillImm) in RegAllocInst",
+                    });
+                }
+                check_rex_w_exact(rex, false, false, false, 0)?;
+                let disp = decode_spill_disp_from_modrm(&mut cur, modrm, modrm_off)?;
+                if op == 0x83 {
+                    let imm8 = cur.read_i8("cmp spill imm8")?;
+                    Ok((RegAllocInst::CmpSpillImm8 { disp, imm8 }, cur.pos()))
+                } else {
+                    let imm32 = cur.read_i32_le("cmp spill imm32")?;
+                    Ok((RegAllocInst::CmpSpillImm32 { disp, imm32 }, cur.pos()))
+                }
+            }
+        }
+        0xd3 | 0xd1 | 0xc1 => {
+            let modrm_off = cur.pos();
+            let modrm = cur.read_u8("shift modrm")?;
+            if (modrm >> 6) != 3 {
+                return Err(LapDecodeError::InvalidModRm {
+                    offset: modrm_off,
+                    modrm,
+                    reason: "shift requires mod=11",
+                });
+            }
+            let shift_op = ShiftOp::from_subop((modrm >> 3) & 7).ok_or(
+                LapDecodeError::InvalidModRm {
+                    offset: modrm_off,
+                    modrm,
+                    reason: "RegAllocInst shift requires /4 (shl) or /5 (shr)",
+                },
+            )?;
+            let dst = gpr_from_parts(modrm & 7, b_ext);
+            check_rex_w_exact(rex, false, false, dst.is_ext(), 0)?;
+            match op {
+                0xd3 => Ok((RegAllocInst::ShiftCl { op: shift_op, dst }, cur.pos())),
+                0xd1 => Ok((RegAllocInst::ShiftOne { op: shift_op, dst }, cur.pos())),
+                _ => {
+                    let shamt_off = cur.pos();
+                    let shamt = cur.read_u8("shift imm8")?;
+                    if shamt > 63 {
+                        return Err(LapDecodeError::InvalidImmediate {
+                            offset: shamt_off,
+                            reason: "shift imm8 > 63",
+                        });
+                    }
+                    Ok((
+                        RegAllocInst::ShiftImm8 {
+                            op: shift_op,
+                            dst,
+                            shamt,
+                        },
+                        cur.pos(),
+                    ))
+                }
+            }
+        }
+        0x39 => {
+            let modrm_off = cur.pos();
+            let modrm = cur.read_u8("cmp rr modrm")?;
+            if (modrm >> 6) != 3 {
+                return Err(LapDecodeError::InvalidModRm {
+                    offset: modrm_off,
+                    modrm,
+                    reason: "CmpRR requires mod=11",
+                });
+            }
+            let rhs = gpr_from_parts((modrm >> 3) & 7, r_ext);
+            let lhs = gpr_from_parts(modrm & 7, b_ext);
+            check_rex_w_exact(rex, rhs.is_ext(), false, lhs.is_ext(), 0)?;
+            Ok((RegAllocInst::CmpRR { lhs, rhs }, cur.pos()))
+        }
+        0x85 => {
+            let modrm_off = cur.pos();
+            let modrm = cur.read_u8("test self modrm")?;
+            if (modrm >> 6) != 3 {
+                return Err(LapDecodeError::InvalidModRm {
+                    offset: modrm_off,
+                    modrm,
+                    reason: "TestSelf requires mod=11",
+                });
+            }
+            let r1 = gpr_from_parts((modrm >> 3) & 7, r_ext);
+            let r2 = gpr_from_parts(modrm & 7, b_ext);
+            if r1 != r2 {
+                return Err(LapDecodeError::InvalidModRm {
+                    offset: modrm_off,
+                    modrm,
+                    reason: "TestSelf requires reg == rm",
+                });
+            }
+            check_rex_w_exact(rex, r1.is_ext(), false, r1.is_ext(), 0)?;
+            Ok((RegAllocInst::TestSelf(r1), cur.pos()))
+        }
+        0xff => {
+            let modrm_off = cur.pos();
+            let modrm = cur.read_u8("inc modrm")?;
+            if (modrm & 0xf8) != 0xc0 {
+                return Err(LapDecodeError::InvalidModRm {
+                    offset: modrm_off,
+                    modrm,
+                    reason: "RegAllocInst::IncReg requires mod=11, reg=0",
+                });
+            }
+            let r = gpr_from_parts(modrm & 7, b_ext);
+            check_rex_w_exact(rex, false, false, r.is_ext(), 0)?;
+            Ok((RegAllocInst::IncReg(r), cur.pos()))
+        }
+        0x88 => {
+            if w {
+                return Err(LapDecodeError::InvalidPrefix {
+                    offset: 0,
+                    reason: "REX.W invalid on u8 store 0x88",
+                });
+            }
+            let modrm_off = cur.pos();
+            let modrm = cur.read_u8("u8 store modrm")?;
+            let reg_low3 = (modrm >> 3) & 7;
+            if rex.is_none() && reg_low3 >= 4 {
+                return Err(LapDecodeError::NonCanonicalEncoding {
+                    offset: modrm_off,
+                    reason: "high-byte register (ah/ch/dh/bh) is not in LAP subset",
+                });
+            }
+            let src = gpr_from_parts(reg_low3, r_ext);
+            let mem = decode_mem_operand(&mut cur, modrm, modrm_off, x_ext, b_ext)?;
+            let inst = match mem {
+                DecodedMem::Disp { base, disp } => {
+                    if base == Gpr::Rbp {
+                        return Err(LapDecodeError::InvalidModRm {
+                            offset: modrm_off,
+                            modrm,
+                            reason: "StoreMemDisp forbids base=rbp",
+                        });
+                    }
+                    check_opt_rex_exact(
+                        rex,
+                        src.is_ext(),
+                        false,
+                        base.is_ext(),
+                        src.enc() >= 4,
+                        0,
+                    )?;
+                    RegAllocInst::StoreMemDisp {
+                        width: MemWidth::U8,
+                        base,
+                        disp,
+                        src,
+                    }
+                }
+                DecodedMem::Idx {
+                    base,
+                    idx,
+                    scale: SibScale::Scale1,
+                    disp,
+                } if is_zero_sib_disp(base, disp) => {
+                    if rex.is_some() {
+                        RegAllocInst::StoreMemIdxSubForcedRex {
+                            width: SubWidth::U8,
+                            base,
+                            idx,
+                            src,
+                        }
+                    } else {
+                        RegAllocInst::StoreMemIdxSubCompact {
+                            width: SubWidth::U8,
+                            base,
+                            idx,
+                            src,
+                        }
+                    }
+                }
+                _ => {
+                    return Err(LapDecodeError::InvalidModRm {
+                        offset: modrm_off,
+                        modrm,
+                        reason: "unsupported 0x88 memory form in RegAllocInst",
+                    });
+                }
+            };
+            Ok((inst, cur.pos()))
+        }
+        0x8b => {
+            let modrm_off = cur.pos();
+            let modrm = cur.read_u8("mov load modrm")?;
+            let dst = gpr_from_parts((modrm >> 3) & 7, r_ext);
+            let mem = decode_mem_operand(&mut cur, modrm, modrm_off, x_ext, b_ext)?;
+            match mem {
+                DecodedMem::Disp {
+                    base: Gpr::Rbp,
+                    disp,
+                } => {
+                    check_rex_w_exact(rex, dst.is_ext(), false, false, 0)?;
+                    match disp {
+                        DispKind::Disp8(d) => {
+                            let off = 0u8.wrapping_sub(d as u8);
+                            if off == 128 {
+                                Ok((RegAllocInst::LoadSpillNeg128 { dst }, cur.pos()))
+                            } else if (1..=127).contains(&off) {
+                                Ok((RegAllocInst::LoadSpill { dst, disp8: off }, cur.pos()))
+                            } else {
+                                Err(LapDecodeError::InvalidImmediate {
+                                    offset: modrm_off,
+                                    reason: "LoadSpill disp8 must be negative 1..=128",
+                                })
+                            }
+                        }
+                        DispKind::Disp32(d) => {
+                            let off = 0u32.wrapping_sub(d as u32);
+                            if off >= 129 && spill_offset_fits_i32_neg(off) {
+                                Ok((RegAllocInst::LoadSpill32 { dst, disp32: off }, cur.pos()))
+                            } else {
+                                Err(LapDecodeError::InvalidImmediate {
+                                    offset: modrm_off,
+                                    reason: "LoadSpill32 disp32 must be negative 129..=i32::MAX",
+                                })
+                            }
+                        }
+                        DispKind::Zero => Err(LapDecodeError::InvalidModRm {
+                            offset: modrm_off,
+                            modrm,
+                            reason: "LoadSpill cannot have zero disp",
+                        }),
+                    }
+                }
+                DecodedMem::Disp { base, disp } => {
+                    if w {
+                        check_rex_w_exact(rex, dst.is_ext(), false, base.is_ext(), 0)?;
+                        Ok((
+                            RegAllocInst::LoadMemDisp {
+                                width: MemWidth::U64,
+                                dst,
+                                base,
+                                disp,
+                            },
+                            cur.pos(),
+                        ))
+                    } else {
+                        check_opt_rex_exact(rex, dst.is_ext(), false, base.is_ext(), false, 0)?;
+                        Ok((
+                            RegAllocInst::LoadMemDisp {
+                                width: MemWidth::U32,
+                                dst,
+                                base,
+                                disp,
+                            },
+                            cur.pos(),
+                        ))
+                    }
+                }
+                DecodedMem::Idx {
+                    base,
+                    idx,
+                    scale: SibScale::Scale1,
+                    disp,
+                } if is_zero_sib_disp(base, disp) => {
+                    if w {
+                        check_rex_w_exact(rex, dst.is_ext(), idx.is_ext(), base.is_ext(), 0)?;
+                        Ok((RegAllocInst::LoadMemIdx { dst, base, idx }, cur.pos()))
+                    } else if rex.is_some() {
+                        Ok((
+                            RegAllocInst::LoadMemIdxSubForcedRex {
+                                width: SubWidth::U32,
+                                dst,
+                                base,
+                                idx,
+                            },
+                            cur.pos(),
+                        ))
+                    } else {
+                        Ok((
+                            RegAllocInst::LoadMemIdxSubCompact {
+                                width: SubWidth::U32,
+                                dst,
+                                base,
+                                idx,
+                            },
+                            cur.pos(),
+                        ))
+                    }
+                }
+                _ => Err(LapDecodeError::InvalidModRm {
+                    offset: modrm_off,
+                    modrm,
+                    reason: "unsupported 0x8B memory form in RegAllocInst",
+                }),
+            }
+        }
+        0x89 => {
+            let modrm_off = cur.pos();
+            let modrm = cur.read_u8("mov store/rr modrm")?;
+            let src = gpr_from_parts((modrm >> 3) & 7, r_ext);
+            if (modrm >> 6) == 3 {
+                let dst = gpr_from_parts(modrm & 7, b_ext);
+                check_rex_w_exact(rex, src.is_ext(), false, dst.is_ext(), 0)?;
+                return Ok((RegAllocInst::MovRR { dst, src }, cur.pos()));
+            }
+            let mem = decode_mem_operand(&mut cur, modrm, modrm_off, x_ext, b_ext)?;
+            match mem {
+                DecodedMem::Disp {
+                    base: Gpr::Rbp,
+                    disp,
+                } => {
+                    check_rex_w_exact(rex, src.is_ext(), false, false, 0)?;
+                    match disp {
+                        DispKind::Disp8(d) => {
+                            let off = 0u8.wrapping_sub(d as u8);
+                            if off == 128 {
+                                Ok((RegAllocInst::StoreSpillNeg128 { src }, cur.pos()))
+                            } else if (1..=127).contains(&off) {
+                                Ok((RegAllocInst::StoreSpill { disp8: off, src }, cur.pos()))
+                            } else {
+                                Err(LapDecodeError::InvalidImmediate {
+                                    offset: modrm_off,
+                                    reason: "StoreSpill disp8 must be negative 1..=128",
+                                })
+                            }
+                        }
+                        DispKind::Disp32(d) => {
+                            let off = 0u32.wrapping_sub(d as u32);
+                            if off >= 129 && spill_offset_fits_i32_neg(off) {
+                                Ok((RegAllocInst::StoreSpill32 { disp32: off, src }, cur.pos()))
+                            } else {
+                                Err(LapDecodeError::InvalidImmediate {
+                                    offset: modrm_off,
+                                    reason: "StoreSpill32 disp32 must be negative 129..=i32::MAX",
+                                })
+                            }
+                        }
+                        DispKind::Zero => Err(LapDecodeError::InvalidModRm {
+                            offset: modrm_off,
+                            modrm,
+                            reason: "StoreSpill cannot have zero disp",
+                        }),
+                    }
+                }
+                DecodedMem::Disp { base, disp } => {
+                    if w {
+                        check_rex_w_exact(rex, src.is_ext(), false, base.is_ext(), 0)?;
+                        Ok((
+                            RegAllocInst::StoreMemDisp {
+                                width: MemWidth::U64,
+                                base,
+                                disp,
+                                src,
+                            },
+                            cur.pos(),
+                        ))
+                    } else {
+                        check_opt_rex_exact(rex, src.is_ext(), false, base.is_ext(), false, 0)?;
+                        Ok((
+                            RegAllocInst::StoreMemDisp {
+                                width: MemWidth::U32,
+                                base,
+                                disp,
+                                src,
+                            },
+                            cur.pos(),
+                        ))
+                    }
+                }
+                DecodedMem::Idx {
+                    base,
+                    idx,
+                    scale: SibScale::Scale1,
+                    disp,
+                } if is_zero_sib_disp(base, disp) => {
+                    if w {
+                        check_rex_w_exact(rex, src.is_ext(), idx.is_ext(), base.is_ext(), 0)?;
+                        Ok((RegAllocInst::StoreMemIdx { base, idx, src }, cur.pos()))
+                    } else if rex.is_some() {
+                        Ok((
+                            RegAllocInst::StoreMemIdxSubForcedRex {
+                                width: SubWidth::U32,
+                                base,
+                                idx,
+                                src,
+                            },
+                            cur.pos(),
+                        ))
+                    } else {
+                        Ok((
+                            RegAllocInst::StoreMemIdxSubCompact {
+                                width: SubWidth::U32,
+                                base,
+                                idx,
+                                src,
+                            },
+                            cur.pos(),
+                        ))
+                    }
+                }
+                _ => Err(LapDecodeError::InvalidModRm {
+                    offset: modrm_off,
+                    modrm,
+                    reason: "unsupported 0x89 memory form in RegAllocInst",
+                }),
+            }
+        }
+        _ => Err(LapDecodeError::UnknownOpcode {
+            offset: op_off,
+            byte: op,
+        }),
+    }
+}
+
+/// Decode a complete machine-code stream into [`RegAllocInst`] instructions fail-closed.
+pub fn decode_stream_regalloc(bytes: &[u8]) -> Result<Vec<RegAllocInst>, LapDecodeError> {
+    decode_stream_with(bytes, decode_one_regalloc)
+}
+
+/// Decode one canonical [`StoreWorldTypedInst`] from the front of `bytes`.
+pub fn decode_one_store_world(
+    bytes: &[u8],
+) -> Result<(StoreWorldTypedInst, usize), LapDecodeError> {
+    if bytes.is_empty() {
+        return Err(LapDecodeError::EmptyInput);
+    }
+    if let Ok((base, len)) = decode_one_regalloc(bytes) {
+        return Ok((StoreWorldTypedInst::Base(base), len));
+    }
+    let mut cur = LapCursor::new(bytes);
+    if cur.peek() == Some(0x86) {
+        cur.read_u8("xchg")?;
+        let modrm_off = cur.pos();
+        let modrm = cur.read_u8("xchg modrm")?;
+        if modrm == 0xe0 {
+            return Ok((StoreWorldTypedInst::XchgAlAh, cur.pos()));
+        }
+        return Err(LapDecodeError::InvalidModRm {
+            offset: modrm_off,
+            modrm,
+            reason: "expected 86 E0 for XchgAlAh",
+        });
+    }
+    let rex = cur.maybe_read_rex();
+    let Some(r) = rex else {
+        return Err(LapDecodeError::UnknownOpcode {
+            offset: 0,
+            byte: bytes[0],
+        });
+    };
+    if !r.w {
+        return Err(LapDecodeError::InvalidPrefix {
+            offset: 0,
+            reason: "StoreWorldTypedInst extension requires REX.W",
+        });
+    }
+    let op_off = cur.pos();
+    let op = cur.read_u8("0x0f")?;
+    if op != 0x0f {
+        return Err(LapDecodeError::UnknownOpcode {
+            offset: op_off,
+            byte: op,
+        });
+    }
+    let op2_off = cur.pos();
+    let op2 = cur.read_u8("0x0f op2")?;
+    if op2 != 0xb6 && op2 != 0xb7 {
+        return Err(LapDecodeError::UnknownOpcode {
+            offset: op2_off,
+            byte: op2,
+        });
+    }
+    let modrm_off = cur.pos();
+    let modrm = cur.read_u8("movzx64 modrm")?;
+    let dst = gpr_from_parts((modrm >> 3) & 7, r.r);
+    if (modrm >> 6) == 3 {
+        if op2 == 0xb6 && (modrm & 7) == 0 && !r.x && !r.b {
+            return Ok((StoreWorldTypedInst::MovzxAl64 { dst }, cur.pos()));
+        }
+        return Err(LapDecodeError::InvalidModRm {
+            offset: modrm_off,
+            modrm,
+            reason: "expected REX.W 0F B6 ModRM(11, dst, 0) for MovzxAl64",
+        });
+    }
+    let mem = decode_mem_operand(&mut cur, modrm, modrm_off, r.x, r.b)?;
+    if let DecodedMem::Idx {
+        base,
+        idx,
+        scale: SibScale::Scale1,
+        disp,
+    } = mem
+    {
+        if is_zero_sib_disp(base, disp) {
+            let width = if op2 == 0xb6 {
+                RexWSubWidth::U8
+            } else {
+                RexWSubWidth::U16
+            };
+            return Ok((
+                StoreWorldTypedInst::LoadMemIdxSubRexW {
+                    width,
+                    dst,
+                    base,
+                    idx,
+                },
+                cur.pos(),
+            ));
+        }
+    }
+    Err(LapDecodeError::InvalidModRm {
+        offset: modrm_off,
+        modrm,
+        reason: "expected zero-disp SIB for LoadMemIdxSubRexW",
+    })
+}
+
+/// Decode a complete machine-code stream into [`StoreWorldTypedInst`] instructions fail-closed.
+pub fn decode_stream_store_world(
+    bytes: &[u8],
+) -> Result<Vec<StoreWorldTypedInst>, LapDecodeError> {
+    decode_stream_with(bytes, decode_one_store_world)
+}
+
+/// Decode one canonical [`SuperoptTypedInst`] from the front of `bytes`.
+pub fn decode_one_superopt(bytes: &[u8]) -> Result<(SuperoptTypedInst, usize), LapDecodeError> {
+    if bytes.is_empty() {
+        return Err(LapDecodeError::EmptyInput);
+    }
+    if let Ok((base, len)) = decode_one_regalloc(bytes) {
+        return Ok((SuperoptTypedInst::Base(base), len));
+    }
+    let mut cur = LapCursor::new(bytes);
+    let b0 = cur.peek().ok_or(LapDecodeError::EmptyInput)?;
+
+    // 1. VEX-encoded AVX2 instructions in SuperoptTypedInst
+    if b0 == 0xc4 || b0 == 0xc5 {
+        let vex = decode_vex(&mut cur)?;
+        let op_off = cur.pos();
+        let op = cur.read_u8("VEX opcode")?;
+        if vex.map == 1 && !vex.w {
+            if !vex.l && vex.pp == 0 && op == 0x77 && vex.vvvv == 0 && !vex.r_ext && !vex.x_ext && !vex.b_ext {
+                return Ok((SuperoptTypedInst::Vzeroupper, cur.pos()));
+            }
+            if vex.l && vex.pp == 0x02 && vex.vvvv == 0 && (op == 0x6f || op == 0x7f) {
+                let modrm_off = cur.pos();
+                let modrm = cur.read_u8("vmovdqu modrm")?;
+                let yreg = ymm_from_parts((modrm >> 3) & 7, vex.r_ext);
+                let mem = decode_mem_operand(&mut cur, modrm, modrm_off, vex.x_ext, vex.b_ext)?;
+                let inst = match (op, mem) {
+                    (0x6f, DecodedMem::Disp { base, disp }) if base != Gpr::Rbp => {
+                        SuperoptTypedInst::VmovdquLoad {
+                            dst: yreg,
+                            base,
+                            disp,
+                        }
+                    }
+                    (
+                        0x6f,
+                        DecodedMem::Idx {
+                            base,
+                            idx,
+                            scale: SibScale::Scale1,
+                            disp,
+                        },
+                    ) if is_zero_sib_disp(base, disp) => SuperoptTypedInst::VmovdquLoadIdx {
+                        dst: yreg,
+                        base,
+                        idx,
+                    },
+                    (0x7f, DecodedMem::Disp { base, disp }) if base != Gpr::Rbp => {
+                        SuperoptTypedInst::VmovdquStore {
+                            base,
+                            disp,
+                            src: yreg,
+                        }
+                    }
+                    (
+                        0x7f,
+                        DecodedMem::Idx {
+                            base,
+                            idx,
+                            scale: SibScale::Scale1,
+                            disp,
+                        },
+                    ) if is_zero_sib_disp(base, disp) => SuperoptTypedInst::VmovdquStoreIdx {
+                        base,
+                        idx,
+                        src: yreg,
+                    },
+                    _ => {
+                        return Err(LapDecodeError::InvalidModRm {
+                            offset: modrm_off,
+                            modrm,
+                            reason: "unsupported vmovdqu memory operand",
+                        });
+                    }
+                };
+                return Ok((inst, cur.pos()));
+            }
+            if vex.l && vex.pp == 0x01 && !vex.x_ext && (op == 0xfe || op == 0xef) {
+                let modrm_off = cur.pos();
+                let modrm = cur.read_u8("ymm alu modrm")?;
+                if (modrm >> 6) != 3 {
+                    return Err(LapDecodeError::InvalidModRm {
+                        offset: modrm_off,
+                        modrm,
+                        reason: "vpaddd/vpxor requires mod=11",
+                    });
+                }
+                let dst = ymm_from_parts((modrm >> 3) & 7, vex.r_ext);
+                let src1 = Ymm::ALL[(vex.vvvv & 0x0f) as usize];
+                let src2 = ymm_from_parts(modrm & 7, vex.b_ext);
+                let inst = if op == 0xfe {
+                    SuperoptTypedInst::Vpaddd { dst, src1, src2 }
+                } else {
+                    SuperoptTypedInst::Vpxor { dst, src1, src2 }
+                };
+                return Ok((inst, cur.pos()));
+            }
+        }
+        return Err(LapDecodeError::UnknownOpcode {
+            offset: op_off,
+            byte: op,
+        });
+    }
+
+    // 2. 0x66 prefix: U16 StoreMemIdxDisp (nonzero disp)
+    if b0 == 0x66 {
+        cur.read_u8("0x66")?;
+        let rex = cur.maybe_read_rex();
+        if rex.is_some_and(|r| r.w) {
+            return Err(LapDecodeError::InvalidPrefix {
+                offset: 1,
+                reason: "REX.W invalid after 0x66",
+            });
+        }
+        let op_off = cur.pos();
+        let op = cur.read_u8("0x66 op")?;
+        if op != 0x89 {
+            return Err(LapDecodeError::UnknownOpcode {
+                offset: op_off,
+                byte: op,
+            });
+        }
+        let modrm_off = cur.pos();
+        let modrm = cur.read_u8("0x66 89 modrm")?;
+        let src = gpr_from_parts((modrm >> 3) & 7, rex.is_some_and(|r| r.r));
+        let mem = decode_mem_operand(
+            &mut cur,
+            modrm,
+            modrm_off,
+            rex.is_some_and(|r| r.x),
+            rex.is_some_and(|r| r.b),
+        )?;
+        if let DecodedMem::Idx {
+            base,
+            idx,
+            scale: SibScale::Scale1,
+            disp,
+        } = mem
+        {
+            check_opt_rex_exact(rex, src.is_ext(), idx.is_ext(), base.is_ext(), false, 1)?;
+            return Ok((
+                SuperoptTypedInst::StoreMemIdxDisp {
+                    width: MemWidth::U16,
+                    base,
+                    idx,
+                    disp,
+                    src,
+                },
+                cur.pos(),
+            ));
+        }
+        return Err(LapDecodeError::InvalidModRm {
+            offset: modrm_off,
+            modrm,
+            reason: "expected scale=1 SIB for SuperoptTypedInst U16 store",
+        });
+    }
+
+    // 3. Optional REX scalar superopt instructions
+    let rex = cur.maybe_read_rex();
+    let w = rex.is_some_and(|r| r.w);
+    let r_ext = rex.is_some_and(|r| r.r);
+    let x_ext = rex.is_some_and(|r| r.x);
+    let b_ext = rex.is_some_and(|r| r.b);
+
+    let op_off = cur.pos();
+    let op = cur.read_u8("opcode")?;
+    match op {
+        0x89 => {
+            let modrm_off = cur.pos();
+            let modrm = cur.read_u8("mov32/store modrm")?;
+            let src = gpr_from_parts((modrm >> 3) & 7, r_ext);
+            if (modrm >> 6) == 3 {
+                if w {
+                    return Err(LapDecodeError::NonCanonicalEncoding {
+                        offset: 0,
+                        reason: "64-bit MovRR belongs to RegAllocInst",
+                    });
+                }
+                let dst = gpr_from_parts(modrm & 7, b_ext);
+                check_opt_rex_exact(rex, src.is_ext(), false, dst.is_ext(), false, 0)?;
+                return Ok((SuperoptTypedInst::Mov32ZextRR { dst, src }, cur.pos()));
+            }
+            let mem = decode_mem_operand(&mut cur, modrm, modrm_off, x_ext, b_ext)?;
+            if let DecodedMem::Idx {
+                base,
+                idx,
+                scale: SibScale::Scale1,
+                disp,
+            } = mem
+            {
+                let width = if w {
+                    check_rex_w_exact(rex, src.is_ext(), idx.is_ext(), base.is_ext(), 0)?;
+                    MemWidth::U64
+                } else {
+                    check_opt_rex_exact(rex, src.is_ext(), idx.is_ext(), base.is_ext(), false, 0)?;
+                    MemWidth::U32
+                };
+                return Ok((
+                    SuperoptTypedInst::StoreMemIdxDisp {
+                        width,
+                        base,
+                        idx,
+                        disp,
+                        src,
+                    },
+                    cur.pos(),
+                ));
+            }
+            Err(LapDecodeError::InvalidModRm {
+                offset: modrm_off,
+                modrm,
+                reason: "unsupported 0x89 form in SuperoptTypedInst",
+            })
+        }
+        0x88 => {
+            if w {
+                return Err(LapDecodeError::InvalidPrefix {
+                    offset: 0,
+                    reason: "REX.W invalid on 0x88",
+                });
+            }
+            let modrm_off = cur.pos();
+            let modrm = cur.read_u8("u8 store modrm")?;
+            let reg_low3 = (modrm >> 3) & 7;
+            if rex.is_none() && reg_low3 >= 4 {
+                return Err(LapDecodeError::NonCanonicalEncoding {
+                    offset: modrm_off,
+                    reason: "high-byte register (ah/ch/dh/bh) invalid",
+                });
+            }
+            let src = gpr_from_parts(reg_low3, r_ext);
+            let mem = decode_mem_operand(&mut cur, modrm, modrm_off, x_ext, b_ext)?;
+            if let DecodedMem::Idx {
+                base,
+                idx,
+                scale: SibScale::Scale1,
+                disp,
+            } = mem
+            {
+                check_opt_rex_exact(
+                    rex,
+                    src.is_ext(),
+                    idx.is_ext(),
+                    base.is_ext(),
+                    src.enc() >= 4,
+                    0,
+                )?;
+                return Ok((
+                    SuperoptTypedInst::StoreMemIdxDisp {
+                        width: MemWidth::U8,
+                        base,
+                        idx,
+                        disp,
+                        src,
+                    },
+                    cur.pos(),
+                ));
+            }
+            Err(LapDecodeError::InvalidModRm {
+                offset: modrm_off,
+                modrm,
+                reason: "unsupported 0x88 form in SuperoptTypedInst",
+            })
+        }
+        0x8b => {
+            let modrm_off = cur.pos();
+            let modrm = cur.read_u8("load idx disp modrm")?;
+            let dst = gpr_from_parts((modrm >> 3) & 7, r_ext);
+            let mem = decode_mem_operand(&mut cur, modrm, modrm_off, x_ext, b_ext)?;
+            if let DecodedMem::Idx {
+                base,
+                idx,
+                scale: SibScale::Scale1,
+                disp,
+            } = mem
+            {
+                let width = if w {
+                    check_rex_w_exact(rex, dst.is_ext(), idx.is_ext(), base.is_ext(), 0)?;
+                    MemWidth::U64
+                } else {
+                    check_opt_rex_exact(rex, dst.is_ext(), idx.is_ext(), base.is_ext(), false, 0)?;
+                    MemWidth::U32
+                };
+                return Ok((
+                    SuperoptTypedInst::LoadMemIdxDisp {
+                        width,
+                        dst,
+                        base,
+                        idx,
+                        disp,
+                    },
+                    cur.pos(),
+                ));
+            }
+            Err(LapDecodeError::InvalidModRm {
+                offset: modrm_off,
+                modrm,
+                reason: "unsupported 0x8B form in SuperoptTypedInst",
+            })
+        }
+        0x0f => {
+            if w {
+                return Err(LapDecodeError::InvalidPrefix {
+                    offset: 0,
+                    reason: "REX.W invalid on SuperoptTypedInst 0F B6/B7",
+                });
+            }
+            let op2_off = cur.pos();
+            let op2 = cur.read_u8("0x0f op2")?;
+            let width = match op2 {
+                0xb6 => MemWidth::U8,
+                0xb7 => MemWidth::U16,
+                _ => {
+                    return Err(LapDecodeError::UnknownOpcode {
+                        offset: op2_off,
+                        byte: op2,
+                    });
+                }
+            };
+            let modrm_off = cur.pos();
+            let modrm = cur.read_u8("movzx idx disp modrm")?;
+            let dst = gpr_from_parts((modrm >> 3) & 7, r_ext);
+            let mem = decode_mem_operand(&mut cur, modrm, modrm_off, x_ext, b_ext)?;
+            if let DecodedMem::Idx {
+                base,
+                idx,
+                scale: SibScale::Scale1,
+                disp,
+            } = mem
+            {
+                check_opt_rex_exact(rex, dst.is_ext(), idx.is_ext(), base.is_ext(), false, 0)?;
+                return Ok((
+                    SuperoptTypedInst::LoadMemIdxDisp {
+                        width,
+                        dst,
+                        base,
+                        idx,
+                        disp,
+                    },
+                    cur.pos(),
+                ));
+            }
+            Err(LapDecodeError::InvalidModRm {
+                offset: modrm_off,
+                modrm,
+                reason: "unsupported 0F B6/B7 form in SuperoptTypedInst",
+            })
+        }
+        0x6b | 0x69 => {
+            let modrm_off = cur.pos();
+            let modrm = cur.read_u8("imul imm modrm")?;
+            if (modrm >> 6) != 3 {
+                return Err(LapDecodeError::InvalidModRm {
+                    offset: modrm_off,
+                    modrm,
+                    reason: "imul rri requires mod=11",
+                });
+            }
+            let dst = gpr_from_parts((modrm >> 3) & 7, r_ext);
+            let src = gpr_from_parts(modrm & 7, b_ext);
+            if w {
+                check_rex_w_exact(rex, dst.is_ext(), false, src.is_ext(), 0)?;
+                if op == 0x6b {
+                    let imm8 = cur.read_i8("imul imm8")?;
+                    Ok((SuperoptTypedInst::ImulRRI8 { dst, src, imm8 }, cur.pos()))
+                } else {
+                    let imm32 = cur.read_i32_le("imul imm32")?;
+                    Ok((SuperoptTypedInst::ImulRRI32 { dst, src, imm32 }, cur.pos()))
+                }
+            } else {
+                check_opt_rex_exact(rex, dst.is_ext(), false, src.is_ext(), false, 0)?;
+                if op == 0x6b {
+                    let imm8 = cur.read_i8("imul32 imm8")?;
+                    Ok((SuperoptTypedInst::Imul32RRI8 { dst, src, imm8 }, cur.pos()))
+                } else {
+                    let imm32 = cur.read_i32_le("imul32 imm32")?;
+                    Ok((SuperoptTypedInst::Imul32RRI32 { dst, src, imm32 }, cur.pos()))
+                }
+            }
+        }
+        0x01 | 0x09 | 0x21 | 0x29 | 0x31 => {
+            if w {
+                return Err(LapDecodeError::NonCanonicalEncoding {
+                    offset: 0,
+                    reason: "64-bit AluRR belongs to RegAllocInst",
+                });
+            }
+            let modrm_off = cur.pos();
+            let modrm = cur.read_u8("alu32 rr modrm")?;
+            if (modrm >> 6) != 3 {
+                return Err(LapDecodeError::InvalidModRm {
+                    offset: modrm_off,
+                    modrm,
+                    reason: "Alu32RR requires mod=11",
+                });
+            }
+            let src = gpr_from_parts((modrm >> 3) & 7, r_ext);
+            let dst = gpr_from_parts(modrm & 7, b_ext);
+            check_opt_rex_exact(rex, src.is_ext(), false, dst.is_ext(), false, 0)?;
+            let alu_op = AluOp::from_rr_opcode(op).ok_or(LapDecodeError::UnknownOpcode {
+                offset: op_off,
+                byte: op,
+            })?;
+            Ok((
+                SuperoptTypedInst::Alu32RR {
+                    op: alu_op,
+                    dst,
+                    src,
+                },
+                cur.pos(),
+            ))
+        }
+        0x83 | 0x81 => {
+            if w {
+                return Err(LapDecodeError::NonCanonicalEncoding {
+                    offset: 0,
+                    reason: "64-bit 0x81/0x83 belongs to RegAllocInst",
+                });
+            }
+            let modrm_off = cur.pos();
+            let modrm = cur.read_u8("alu32 ri modrm")?;
+            if (modrm >> 6) != 3 {
+                return Err(LapDecodeError::InvalidModRm {
+                    offset: modrm_off,
+                    modrm,
+                    reason: "Alu32RI requires mod=11",
+                });
+            }
+            let alu_op =
+                AluOp::from_ri_subop((modrm >> 3) & 7).ok_or(LapDecodeError::InvalidModRm {
+                    offset: modrm_off,
+                    modrm,
+                    reason: "unsupported 32-bit 0x81/0x83 subop in SuperoptTypedInst",
+                })?;
+            let dst = gpr_from_parts(modrm & 7, b_ext);
+            check_opt_rex_exact(rex, false, false, dst.is_ext(), false, 0)?;
+            if op == 0x83 {
+                let imm8 = cur.read_i8("alu32 imm8")?;
+                Ok((
+                    SuperoptTypedInst::Alu32RI8 {
+                        op: alu_op,
+                        dst,
+                        imm8,
+                    },
+                    cur.pos(),
+                ))
+            } else {
+                let imm32 = cur.read_i32_le("alu32 imm32")?;
+                Ok((
+                    SuperoptTypedInst::Alu32RI32 {
+                        op: alu_op,
+                        dst,
+                        imm32,
+                    },
+                    cur.pos(),
+                ))
+            }
+        }
+        0xd1 | 0xc1 | 0xd3 => {
+            let modrm_off = cur.pos();
+            let modrm = cur.read_u8("rot modrm")?;
+            if (modrm >> 6) != 3 {
+                return Err(LapDecodeError::InvalidModRm {
+                    offset: modrm_off,
+                    modrm,
+                    reason: "rotate requires mod=11",
+                });
+            }
+            let subop = (modrm >> 3) & 7;
+            let dst = gpr_from_parts(modrm & 7, b_ext);
+            if w {
+                check_rex_w_exact(rex, false, false, dst.is_ext(), 0)?;
+                match (op, subop) {
+                    (0xd1, 0) => Ok((SuperoptTypedInst::Rol64One(dst), cur.pos())),
+                    (0xd1, 1) => Ok((SuperoptTypedInst::Ror64One(dst), cur.pos())),
+                    (0xd3, 0) => Ok((SuperoptTypedInst::Rol64Cl(dst), cur.pos())),
+                    (0xc1, 0) => {
+                        let shamt_off = cur.pos();
+                        let shamt = cur.read_u8("rol64 imm8")?;
+                        if shamt > 63 {
+                            return Err(LapDecodeError::InvalidImmediate {
+                                offset: shamt_off,
+                                reason: "rol64 imm8 > 63",
+                            });
+                        }
+                        Ok((SuperoptTypedInst::Rol64Imm8 { dst, shamt }, cur.pos()))
+                    }
+                    _ => Err(LapDecodeError::InvalidModRm {
+                        offset: modrm_off,
+                        modrm,
+                        reason: "unsupported 64-bit rotate subop",
+                    }),
+                }
+            } else {
+                check_opt_rex_exact(rex, false, false, dst.is_ext(), false, 0)?;
+                match (op, subop) {
+                    (0xd1, 0) => Ok((SuperoptTypedInst::Rol32One(dst), cur.pos())),
+                    (0xd1, 1) => Ok((SuperoptTypedInst::Ror32One(dst), cur.pos())),
+                    (0xc1, 0) => {
+                        let shamt_off = cur.pos();
+                        let shamt = cur.read_u8("rol32 imm8")?;
+                        if shamt > 31 {
+                            return Err(LapDecodeError::InvalidImmediate {
+                                offset: shamt_off,
+                                reason: "rol32 imm8 > 31",
+                            });
+                        }
+                        Ok((SuperoptTypedInst::Rol32Imm8 { dst, shamt }, cur.pos()))
+                    }
+                    _ => Err(LapDecodeError::InvalidModRm {
+                        offset: modrm_off,
+                        modrm,
+                        reason: "unsupported 32-bit rotate subop in SuperoptTypedInst",
+                    }),
+                }
+            }
+        }
+        0xf7 => {
+            let modrm_off = cur.pos();
+            let modrm = cur.read_u8("neg64 modrm")?;
+            if (modrm & 0xf8) != 0xd8 {
+                return Err(LapDecodeError::InvalidModRm {
+                    offset: modrm_off,
+                    modrm,
+                    reason: "SuperoptTypedInst 0xF7 requires /3 (Neg64)",
+                });
+            }
+            let r = gpr_from_parts(modrm & 7, b_ext);
+            check_rex_w_exact(rex, false, false, r.is_ext(), 0)?;
+            Ok((SuperoptTypedInst::Neg64(r), cur.pos()))
+        }
+        0x8d => {
+            let modrm_off = cur.pos();
+            let modrm = cur.read_u8("lea modrm")?;
+            let dst = gpr_from_parts((modrm >> 3) & 7, r_ext);
+            let mem = decode_mem_operand(&mut cur, modrm, modrm_off, x_ext, b_ext)?;
+            match mem {
+                DecodedMem::Disp { base, disp } => {
+                    if base == Gpr::Rbp {
+                        return Err(LapDecodeError::InvalidModRm {
+                            offset: modrm_off,
+                            modrm,
+                            reason: "LeaDisp forbids base=rbp",
+                        });
+                    }
+                    check_rex_w_exact(rex, dst.is_ext(), false, base.is_ext(), 0)?;
+                    Ok((SuperoptTypedInst::LeaDisp { dst, base, disp }, cur.pos()))
+                }
+                DecodedMem::Idx {
+                    base,
+                    idx,
+                    scale: SibScale::Scale1,
+                    disp,
+                } => {
+                    check_rex_w_exact(rex, dst.is_ext(), idx.is_ext(), base.is_ext(), 0)?;
+                    Ok((
+                        SuperoptTypedInst::LeaIdxDisp {
+                            dst,
+                            base,
+                            idx,
+                            disp,
+                        },
+                        cur.pos(),
+                    ))
+                }
+                _ => Err(LapDecodeError::InvalidModRm {
+                    offset: modrm_off,
+                    modrm,
+                    reason: "LeaIdxDisp requires scale=1",
+                }),
+            }
+        }
+        _ => Err(LapDecodeError::UnknownOpcode {
+            offset: op_off,
+            byte: op,
+        }),
+    }
+}
+
+/// Decode a complete machine-code stream into [`SuperoptTypedInst`] instructions fail-closed.
+pub fn decode_stream_superopt(bytes: &[u8]) -> Result<Vec<SuperoptTypedInst>, LapDecodeError> {
+    decode_stream_with(bytes, decode_one_superopt)
+}
+
+/// Decode one canonical [`Avx2TypedInst`] (a.k.a. [`LapInst`]) from the front of `bytes`.
+pub fn decode_one_avx2(bytes: &[u8]) -> Result<(Avx2TypedInst, usize), LapDecodeError> {
+    if bytes.is_empty() {
+        return Err(LapDecodeError::EmptyInput);
+    }
+    if let Ok((superopt, len)) = decode_one_superopt(bytes) {
+        return Ok((Avx2TypedInst::Superopt(superopt), len));
+    }
+    let mut cur = LapCursor::new(bytes);
+    let b0 = cur.peek().ok_or(LapDecodeError::EmptyInput)?;
+
+    // 1. Single-byte Nop1 and short EAX ALU imm32
+    if b0 == 0x90 {
+        cur.read_u8("nop")?;
+        return Ok((Avx2TypedInst::Nop1, cur.pos()));
+    }
+    if let Some(op) = AluOp::from_eax_imm32_opcode(b0) {
+        cur.read_u8("alu32 eax imm32")?;
+        let imm32 = cur.read_i32_le("eax imm32")?;
+        return Ok((Avx2TypedInst::Alu32EaxImm32 { op, imm32 }, cur.pos()));
+    }
+
+    // 2. 0xF3 prefix: Popcnt32, Popcnt64, Tzcnt64
+    if b0 == 0xf3 {
+        cur.read_u8("0xf3")?;
+        let rex = cur.maybe_read_rex();
+        let w = rex.is_some_and(|r| r.w);
+        let r_ext = rex.is_some_and(|r| r.r);
+        let b_ext = rex.is_some_and(|r| r.b);
+        let op_off = cur.pos();
+        let op = cur.read_u8("0xf3 0x0f")?;
+        if op != 0x0f {
+            return Err(LapDecodeError::UnknownOpcode {
+                offset: op_off,
+                byte: op,
+            });
+        }
+        let op2_off = cur.pos();
+        let op2 = cur.read_u8("0xf3 0x0f op2")?;
+        let modrm_off = cur.pos();
+        let modrm = cur.read_u8("popcnt/tzcnt modrm")?;
+        if (modrm >> 6) != 3 {
+            return Err(LapDecodeError::InvalidModRm {
+                offset: modrm_off,
+                modrm,
+                reason: "popcnt/tzcnt requires mod=11",
+            });
+        }
+        let dst = gpr_from_parts((modrm >> 3) & 7, r_ext);
+        let src = gpr_from_parts(modrm & 7, b_ext);
+        return match (op2, w) {
+            (0xb8, false) => {
+                check_opt_rex_exact(rex, dst.is_ext(), false, src.is_ext(), false, 1)?;
+                Ok((Avx2TypedInst::Popcnt32 { dst, src }, cur.pos()))
+            }
+            (0xb8, true) => {
+                check_rex_w_exact(rex, dst.is_ext(), false, src.is_ext(), 1)?;
+                Ok((Avx2TypedInst::Popcnt64 { dst, src }, cur.pos()))
+            }
+            (0xbc, true) => {
+                check_rex_w_exact(rex, dst.is_ext(), false, src.is_ext(), 1)?;
+                Ok((Avx2TypedInst::Tzcnt64 { dst, src }, cur.pos()))
+            }
+            _ => Err(LapDecodeError::UnknownOpcode {
+                offset: op2_off,
+                byte: op2,
+            }),
+        };
+    }
+
+    // 3. 0xC4 / 0xC5 VEX instructions in Avx2TypedInst
+    if b0 == 0xc4 || b0 == 0xc5 {
+        let vex = decode_vex(&mut cur)?;
+        let op_off = cur.pos();
+        let op = cur.read_u8("VEX opcode")?;
+        let modrm_off = cur.pos();
+        let modrm = cur.read_u8("VEX modrm")?;
+        if (modrm >> 6) != 3 || vex.x_ext {
+            return Err(LapDecodeError::InvalidModRm {
+                offset: modrm_off,
+                modrm,
+                reason: "Avx2TypedInst VEX extensions require mod=11 and x_ext=0",
+            });
+        }
+        let reg_low3 = (modrm >> 3) & 7;
+        let rm_low3 = modrm & 7;
+        let inst = match (vex.map, vex.w, vex.l, vex.pp, op) {
+            (2, true, false, 0x00, 0xf3) if !vex.r_ext && reg_low3 == 1 => {
+                Avx2TypedInst::Blsr64 {
+                    dst: Gpr::ALL[(vex.vvvv & 0x0f) as usize],
+                    src: gpr_from_parts(rm_low3, vex.b_ext),
+                }
+            }
+            (2, true, false, 0x03, 0xf7) => Avx2TypedInst::Shrx64 {
+                dst: gpr_from_parts(reg_low3, vex.r_ext),
+                src: gpr_from_parts(rm_low3, vex.b_ext),
+                count: Gpr::ALL[(vex.vvvv & 0x0f) as usize],
+            },
+            (1, false, false, 0x01, 0x6e) if vex.vvvv == 0 => Avx2TypedInst::VmovdFromGpr32 {
+                dst: xmm_from_parts(reg_low3, vex.r_ext),
+                src: gpr_from_parts(rm_low3, vex.b_ext),
+            },
+            (1, true, false, 0x01, 0x6e) if vex.vvvv == 0 => Avx2TypedInst::VmovqFromGpr64 {
+                dst: xmm_from_parts(reg_low3, vex.r_ext),
+                src: gpr_from_parts(rm_low3, vex.b_ext),
+            },
+            (2, false, true, 0x01, 0x78) if vex.vvvv == 0 => Avx2TypedInst::VpbroadcastbYmm {
+                dst: ymm_from_parts(reg_low3, vex.r_ext),
+                src: xmm_from_parts(rm_low3, vex.b_ext),
+            },
+            (1, false, false, 0x01, 0x6c) => Avx2TypedInst::VpunpcklqdqXmm {
+                dst: xmm_from_parts(reg_low3, vex.r_ext),
+                src1: Xmm::ALL[(vex.vvvv & 0x0f) as usize],
+                src2: xmm_from_parts(rm_low3, vex.b_ext),
+            },
+            (3, false, true, 0x01, 0x38) => {
+                let imm_off = cur.pos();
+                let imm8 = cur.read_u8("vinserti128 imm8")?;
+                if imm8 > 1 {
+                    return Err(LapDecodeError::InvalidImmediate {
+                        offset: imm_off,
+                        reason: "vinserti128 lane select imm8 > 1",
+                    });
+                }
+                Avx2TypedInst::Vinserti128 {
+                    dst: ymm_from_parts(reg_low3, vex.r_ext),
+                    src1: Ymm::ALL[(vex.vvvv & 0x0f) as usize],
+                    src2: xmm_from_parts(rm_low3, vex.b_ext),
+                    imm8,
+                }
+            }
+            (1, false, false, 0x01, 0xef) => Avx2TypedInst::VpxorXmm {
+                dst: xmm_from_parts(reg_low3, vex.r_ext),
+                src1: Xmm::ALL[(vex.vvvv & 0x0f) as usize],
+                src2: xmm_from_parts(rm_low3, vex.b_ext),
+            },
+            (1, false, true, 0x01, 0x71) if !vex.r_ext && reg_low3 == 2 => {
+                let imm8 = cur.read_u8("vpsrlw imm8")?;
+                Avx2TypedInst::VpsrlwYmmImm8 {
+                    dst: Ymm::ALL[(vex.vvvv & 0x0f) as usize],
+                    src: ymm_from_parts(rm_low3, vex.b_ext),
+                    imm8,
+                }
+            }
+            (1, false, true, 0x01, 0xdb) => Avx2TypedInst::VpandYmm {
+                dst: ymm_from_parts(reg_low3, vex.r_ext),
+                src1: Ymm::ALL[(vex.vvvv & 0x0f) as usize],
+                src2: ymm_from_parts(rm_low3, vex.b_ext),
+            },
+            (2, false, true, 0x01, 0x00) => Avx2TypedInst::VpshufbYmm {
+                dst: ymm_from_parts(reg_low3, vex.r_ext),
+                src1: Ymm::ALL[(vex.vvvv & 0x0f) as usize],
+                src2: ymm_from_parts(rm_low3, vex.b_ext),
+            },
+            (1, false, true, 0x01, 0x74) => Avx2TypedInst::VpcmpeqbYmm {
+                dst: ymm_from_parts(reg_low3, vex.r_ext),
+                src1: Ymm::ALL[(vex.vvvv & 0x0f) as usize],
+                src2: ymm_from_parts(rm_low3, vex.b_ext),
+            },
+            (1, false, true, 0x01, 0xd7) if vex.vvvv == 0 => Avx2TypedInst::VpmovmskbYmm {
+                dst: gpr_from_parts(reg_low3, vex.r_ext),
+                src: ymm_from_parts(rm_low3, vex.b_ext),
+            },
+            (1, true, false, 0x03, 0x93) if vex.vvvv == 0 && !vex.b_ext => {
+                Avx2TypedInst::KmovqToGpr {
+                    dst: gpr_from_parts(reg_low3, vex.r_ext),
+                    src: opmask_from_low3(rm_low3),
+                }
+            }
+            (1, true, false, 0x03, 0x92) if vex.vvvv == 0 && !vex.r_ext => {
+                Avx2TypedInst::KmovqFromGpr {
+                    dst: opmask_from_low3(reg_low3),
+                    src: gpr_from_parts(rm_low3, vex.b_ext),
+                }
+            }
+            _ => {
+                return Err(LapDecodeError::UnknownOpcode {
+                    offset: op_off,
+                    byte: op,
+                });
+            }
+        };
+        return Ok((inst, cur.pos()));
+    }
+
+    // 4. 0x62 EVEX-512 instructions
+    if b0 == 0x62 {
+        let evex = decode_evex512(&mut cur)?;
+        let op_off = cur.pos();
+        let op = cur.read_u8("EVEX opcode")?;
+        let modrm_off = cur.pos();
+        let modrm = cur.read_u8("EVEX modrm")?;
+        if (evex.map, evex.w, evex.pp, op) == (1, false, 0x03, 0x6f) && evex.vvvv == 0 {
+            let dst = zmm_from_parts((modrm >> 3) & 7, evex.r_ext);
+            let mem = decode_mem_operand(&mut cur, modrm, modrm_off, evex.x_ext, evex.b_ext)?;
+            if let DecodedMem::Idx {
+                base,
+                idx,
+                scale: SibScale::Scale1,
+                disp,
+            } = mem
+            {
+                if is_zero_sib_disp(base, disp) {
+                    let mask = if evex.mask_reg == 0 {
+                        None
+                    } else {
+                        Some((opmask_from_low3(evex.mask_reg), evex.zeroing))
+                    };
+                    return Ok((
+                        Avx2TypedInst::Vmovdqu8ZmmLoadIdx {
+                            dst,
+                            base,
+                            idx,
+                            mask,
+                        },
+                        cur.pos(),
+                    ));
+                }
+            }
+            return Err(LapDecodeError::InvalidModRm {
+                offset: modrm_off,
+                modrm,
+                reason: "Vmovdqu8ZmmLoadIdx requires zero-disp SIB",
+            });
+        }
+        if (modrm >> 6) != 3 || evex.x_ext || evex.zeroing {
+            return Err(LapDecodeError::InvalidModRm {
+                offset: modrm_off,
+                modrm,
+                reason: "register EVEX instruction requires mod=11, x_ext=0, z=0",
+            });
+        }
+        let reg_low3 = (modrm >> 3) & 7;
+        let rm_low3 = modrm & 7;
+        let inst = match (evex.map, evex.w, evex.pp, op) {
+            (2, false, 0x01, 0x7a) if evex.vvvv == 0 && evex.mask_reg == 0 => {
+                Avx2TypedInst::VpbroadcastbZmmFromGpr {
+                    dst: zmm_from_parts(reg_low3, evex.r_ext),
+                    src: gpr_from_parts(rm_low3, evex.b_ext),
+                }
+            }
+            (3, true, 0x01, 0x43) if evex.mask_reg == 0 => {
+                let imm8 = cur.read_u8("vshufi64x2 imm8")?;
+                Avx2TypedInst::Vshufi64x2Zmm {
+                    dst: zmm_from_parts(reg_low3, evex.r_ext),
+                    src1: Zmm::ALL[(evex.vvvv & 0x0f) as usize],
+                    src2: zmm_from_parts(rm_low3, evex.b_ext),
+                    imm8,
+                }
+            }
+            (1, false, 0x01, 0x71)
+                if !evex.r_ext && reg_low3 == 2 && evex.mask_reg == 0 =>
+            {
+                let imm8 = cur.read_u8("vpsrlw zmm imm8")?;
+                Avx2TypedInst::VpsrlwZmmImm8 {
+                    dst: Zmm::ALL[(evex.vvvv & 0x0f) as usize],
+                    src: zmm_from_parts(rm_low3, evex.b_ext),
+                    imm8,
+                }
+            }
+            (1, true, 0x01, 0xdb) if evex.mask_reg == 0 => Avx2TypedInst::VpandqZmm {
+                dst: zmm_from_parts(reg_low3, evex.r_ext),
+                src1: Zmm::ALL[(evex.vvvv & 0x0f) as usize],
+                src2: zmm_from_parts(rm_low3, evex.b_ext),
+            },
+            (2, false, 0x01, 0x00) if evex.mask_reg == 0 => Avx2TypedInst::VpshufbZmm {
+                dst: zmm_from_parts(reg_low3, evex.r_ext),
+                src1: Zmm::ALL[(evex.vvvv & 0x0f) as usize],
+                src2: zmm_from_parts(rm_low3, evex.b_ext),
+            },
+            (2, false, 0x01, 0x26) if !evex.r_ext => Avx2TypedInst::VptestmbZmm {
+                dst: opmask_from_low3(reg_low3),
+                src1: Zmm::ALL[(evex.vvvv & 0x0f) as usize],
+                src2: zmm_from_parts(rm_low3, evex.b_ext),
+                mask: if evex.mask_reg == 0 {
+                    None
+                } else {
+                    Some(opmask_from_low3(evex.mask_reg))
+                },
+            },
+            (1, false, 0x01, 0x74) if !evex.r_ext => Avx2TypedInst::VpcmpeqbZmm {
+                dst: opmask_from_low3(reg_low3),
+                src1: Zmm::ALL[(evex.vvvv & 0x0f) as usize],
+                src2: zmm_from_parts(rm_low3, evex.b_ext),
+                mask: if evex.mask_reg == 0 {
+                    None
+                } else {
+                    Some(opmask_from_low3(evex.mask_reg))
+                },
+            },
+            _ => {
+                return Err(LapDecodeError::UnknownOpcode {
+                    offset: op_off,
+                    byte: op,
+                });
+            }
+        };
+        return Ok((inst, cur.pos()));
+    }
+
+    // 5. 0x66 prefix: U16 scaled store
+    if b0 == 0x66 {
+        cur.read_u8("0x66")?;
+        let rex = cur.maybe_read_rex();
+        if rex.is_some_and(|r| r.w) {
+            return Err(LapDecodeError::InvalidPrefix {
+                offset: 1,
+                reason: "REX.W invalid after 0x66",
+            });
+        }
+        let op_off = cur.pos();
+        let op = cur.read_u8("0x66 op")?;
+        if op != 0x89 {
+            return Err(LapDecodeError::UnknownOpcode {
+                offset: op_off,
+                byte: op,
+            });
+        }
+        let modrm_off = cur.pos();
+        let modrm = cur.read_u8("0x66 scaled store modrm")?;
+        let src = gpr_from_parts((modrm >> 3) & 7, rex.is_some_and(|r| r.r));
+        let mem = decode_mem_operand(
+            &mut cur,
+            modrm,
+            modrm_off,
+            rex.is_some_and(|r| r.x),
+            rex.is_some_and(|r| r.b),
+        )?;
+        if let DecodedMem::Idx {
+            base,
+            idx,
+            scale,
+            disp,
+        } = mem
+        {
+            check_opt_rex_exact(rex, src.is_ext(), idx.is_ext(), base.is_ext(), false, 1)?;
+            return Ok((
+                Avx2TypedInst::StoreMemIdxScaledDisp {
+                    width: MemWidth::U16,
+                    base,
+                    idx,
+                    scale,
+                    disp,
+                    src,
+                },
+                cur.pos(),
+            ));
+        }
+        return Err(LapDecodeError::InvalidModRm {
+            offset: modrm_off,
+            modrm,
+            reason: "expected scaled SIB for 0x66 0x89 in Avx2TypedInst",
+        });
+    }
+
+    // 6. Optional REX scalar LAP extensions
+    let rex = cur.maybe_read_rex();
+    let w = rex.is_some_and(|r| r.w);
+    let r_ext = rex.is_some_and(|r| r.r);
+    let x_ext = rex.is_some_and(|r| r.x);
+    let b_ext = rex.is_some_and(|r| r.b);
+
+    let op_off = cur.pos();
+    let op = cur.read_u8("opcode")?;
+    match op {
+        0x0f => {
+            let op2_off = cur.pos();
+            let op2 = cur.read_u8("0x0f op2")?;
+            if let Some(cc) = CondCode::from_cmovcc_op2(op2) {
+                let modrm_off = cur.pos();
+                let modrm = cur.read_u8("cmovcc modrm")?;
+                if (modrm >> 6) != 3 {
+                    return Err(LapDecodeError::InvalidModRm {
+                        offset: modrm_off,
+                        modrm,
+                        reason: "Cmovcc64 requires mod=11",
+                    });
+                }
+                let dst = gpr_from_parts((modrm >> 3) & 7, r_ext);
+                let src = gpr_from_parts(modrm & 7, b_ext);
+                check_rex_w_exact(rex, dst.is_ext(), false, src.is_ext(), 0)?;
+                return Ok((Avx2TypedInst::Cmovcc64 { cc, dst, src }, cur.pos()));
+            }
+            if let Some(cc) = CondCode::from_setcc_op2(op2) {
+                if w {
+                    return Err(LapDecodeError::InvalidPrefix {
+                        offset: 0,
+                        reason: "REX.W invalid on SetccReg8",
+                    });
+                }
+                let modrm_off = cur.pos();
+                let modrm = cur.read_u8("setcc8 modrm")?;
+                if (modrm & 0xf8) != 0xc0 {
+                    return Err(LapDecodeError::InvalidModRm {
+                        offset: modrm_off,
+                        modrm,
+                        reason: "SetccReg8 requires mod=11, reg=0",
+                    });
+                }
+                let rm_low3 = modrm & 7;
+                if rex.is_none() && rm_low3 >= 4 {
+                    return Err(LapDecodeError::NonCanonicalEncoding {
+                        offset: modrm_off,
+                        reason: "high-byte register invalid on SetccReg8",
+                    });
+                }
+                let dst = gpr_from_parts(rm_low3, b_ext);
+                check_opt_rex_exact(rex, false, false, dst.is_ext(), dst.enc() >= 4, 0)?;
+                return Ok((Avx2TypedInst::SetccReg8 { cc, dst }, cur.pos()));
+            }
+            match op2 {
+                0x1f => {
+                    if rex.is_some() {
+                        return Err(LapDecodeError::NonCanonicalEncoding {
+                            offset: 0,
+                            reason: "REX invalid on Nop4/Nop8",
+                        });
+                    }
+                    let modrm_off = cur.pos();
+                    let modrm = cur.read_u8("nop modrm")?;
+                    if modrm == 0x40 {
+                        let d = cur.read_u8("nop4 disp8")?;
+                        if d == 0x00 {
+                            return Ok((Avx2TypedInst::Nop4, cur.pos()));
+                        }
+                    } else if modrm == 0x84 {
+                        let sib = cur.read_u8("nop8 sib")?;
+                        let d32 = cur.read_u32_le("nop8 disp32")?;
+                        if sib == 0x00 && d32 == 0 {
+                            return Ok((Avx2TypedInst::Nop8, cur.pos()));
+                        }
+                    }
+                    Err(LapDecodeError::InvalidModRm {
+                        offset: modrm_off,
+                        modrm,
+                        reason: "unsupported multi-byte NOP",
+                    })
+                }
+                0xae => {
+                    if rex.is_some() {
+                        return Err(LapDecodeError::NonCanonicalEncoding {
+                            offset: 0,
+                            reason: "REX invalid on lfence/sfence",
+                        });
+                    }
+                    let modrm_off = cur.pos();
+                    let modrm = cur.read_u8("fence modrm")?;
+                    match modrm {
+                        0xe8 => Ok((Avx2TypedInst::Lfence, cur.pos())),
+                        0xf8 => Ok((Avx2TypedInst::Sfence, cur.pos())),
+                        _ => Err(LapDecodeError::InvalidModRm {
+                            offset: modrm_off,
+                            modrm,
+                            reason: "expected 0xE8 (lfence) or 0xF8 (sfence)",
+                        }),
+                    }
+                }
+                0xb6 | 0xb7 => {
+                    let modrm_off = cur.pos();
+                    let modrm = cur.read_u8("0f b6/b7 modrm")?;
+                    let dst = gpr_from_parts((modrm >> 3) & 7, r_ext);
+                    if w && op2 == 0xb6 && (modrm >> 6) == 3 && (modrm & 7) == 0 {
+                        check_rex_w_exact(rex, dst.is_ext(), false, false, 0)?;
+                        return Ok((Avx2TypedInst::MovzxAl64 { dst }, cur.pos()));
+                    }
+                    if w {
+                        return Err(LapDecodeError::InvalidPrefix {
+                            offset: 0,
+                            reason: "REX.W invalid on scaled movzx load",
+                        });
+                    }
+                    let width = if op2 == 0xb6 {
+                        MemWidth::U8
+                    } else {
+                        MemWidth::U16
+                    };
+                    let mem = decode_mem_operand(&mut cur, modrm, modrm_off, x_ext, b_ext)?;
+                    if let DecodedMem::Idx {
+                        base,
+                        idx,
+                        scale,
+                        disp,
+                    } = mem
+                    {
+                        check_opt_rex_exact(
+                            rex,
+                            dst.is_ext(),
+                            idx.is_ext(),
+                            base.is_ext(),
+                            false,
+                            0,
+                        )?;
+                        return Ok((
+                            Avx2TypedInst::LoadMemIdxScaledDisp {
+                                width,
+                                dst,
+                                base,
+                                idx,
+                                scale,
+                                disp,
+                            },
+                            cur.pos(),
+                        ));
+                    }
+                    Err(LapDecodeError::InvalidModRm {
+                        offset: modrm_off,
+                        modrm,
+                        reason: "unsupported 0F B6/B7 form in Avx2TypedInst",
+                    })
+                }
+                _ => Err(LapDecodeError::UnknownOpcode {
+                    offset: op2_off,
+                    byte: op2,
+                }),
+            }
+        }
+        0x99 => {
+            check_rex_w_exact(rex, false, false, false, 0)?;
+            Ok((Avx2TypedInst::Cqo, cur.pos()))
+        }
+        0x03 | 0x13 => {
+            let modrm_off = cur.pos();
+            let modrm = cur.read_u8("add/adc mem modrm")?;
+            let dst = gpr_from_parts((modrm >> 3) & 7, r_ext);
+            let mem = decode_mem_operand(&mut cur, modrm, modrm_off, x_ext, b_ext)?;
+            if let DecodedMem::Idx {
+                base,
+                idx,
+                scale: SibScale::Scale1,
+                disp,
+            } = mem
+            {
+                check_rex_w_exact(rex, dst.is_ext(), idx.is_ext(), base.is_ext(), 0)?;
+                let inst = if op == 0x03 {
+                    Avx2TypedInst::Add64FromMemIdxDisp {
+                        dst,
+                        base,
+                        idx,
+                        disp,
+                    }
+                } else {
+                    Avx2TypedInst::Adc64FromMemIdxDisp {
+                        dst,
+                        base,
+                        idx,
+                        disp,
+                    }
+                };
+                return Ok((inst, cur.pos()));
+            }
+            Err(LapDecodeError::InvalidModRm {
+                offset: modrm_off,
+                modrm,
+                reason: "Add64/Adc64FromMemIdxDisp requires scale=1 SIB",
+            })
+        }
+        0x39 => {
+            if w {
+                return Err(LapDecodeError::NonCanonicalEncoding {
+                    offset: 0,
+                    reason: "64-bit CmpRR belongs to RegAllocInst",
+                });
+            }
+            let modrm_off = cur.pos();
+            let modrm = cur.read_u8("cmp32 rr modrm")?;
+            if (modrm >> 6) != 3 {
+                return Err(LapDecodeError::InvalidModRm {
+                    offset: modrm_off,
+                    modrm,
+                    reason: "Cmp32RR requires mod=11",
+                });
+            }
+            let rhs = gpr_from_parts((modrm >> 3) & 7, r_ext);
+            let lhs = gpr_from_parts(modrm & 7, b_ext);
+            check_opt_rex_exact(rex, rhs.is_ext(), false, lhs.is_ext(), false, 0)?;
+            Ok((Avx2TypedInst::Cmp32RR { lhs, rhs }, cur.pos()))
+        }
+        0x80 => {
+            if w {
+                return Err(LapDecodeError::InvalidPrefix {
+                    offset: 0,
+                    reason: "REX.W invalid on Cmp8RI8",
+                });
+            }
+            let modrm_off = cur.pos();
+            let modrm = cur.read_u8("cmp8 ri8 modrm")?;
+            if (modrm & 0xf8) != 0xf8 {
+                return Err(LapDecodeError::InvalidModRm {
+                    offset: modrm_off,
+                    modrm,
+                    reason: "Cmp8RI8 requires mod=11, reg=7",
+                });
+            }
+            let rm_low3 = modrm & 7;
+            if rex.is_none() && rm_low3 >= 4 {
+                return Err(LapDecodeError::NonCanonicalEncoding {
+                    offset: modrm_off,
+                    reason: "high-byte register invalid on Cmp8RI8",
+                });
+            }
+            let lhs = gpr_from_parts(rm_low3, b_ext);
+            check_opt_rex_exact(rex, false, false, lhs.is_ext(), lhs.enc() >= 4, 0)?;
+            let imm8 = cur.read_u8("cmp8 imm8")?;
+            Ok((Avx2TypedInst::Cmp8RI8 { lhs, imm8 }, cur.pos()))
+        }
+        0x83 => {
+            let modrm_off = cur.pos();
+            let modrm = cur.read_u8("adc/cmp32 ri8 modrm")?;
+            if (modrm >> 6) != 3 {
+                return Err(LapDecodeError::InvalidModRm {
+                    offset: modrm_off,
+                    modrm,
+                    reason: "0x83 in Avx2TypedInst requires mod=11",
+                });
+            }
+            let subop = (modrm >> 3) & 7;
+            let dst = gpr_from_parts(modrm & 7, b_ext);
+            let imm8 = cur.read_i8("imm8")?;
+            match (w, subop) {
+                (true, 2) => {
+                    check_rex_w_exact(rex, false, false, dst.is_ext(), 0)?;
+                    Ok((Avx2TypedInst::Adc64RI8 { dst, imm8 }, cur.pos()))
+                }
+                (false, 2) => {
+                    check_opt_rex_exact(rex, false, false, dst.is_ext(), false, 0)?;
+                    Ok((Avx2TypedInst::Adc32RI8 { dst, imm8 }, cur.pos()))
+                }
+                (false, 7) => {
+                    check_opt_rex_exact(rex, false, false, dst.is_ext(), false, 0)?;
+                    Ok((Avx2TypedInst::Cmp32RI8 { lhs: dst, imm8 }, cur.pos()))
+                }
+                _ => Err(LapDecodeError::InvalidModRm {
+                    offset: modrm_off,
+                    modrm,
+                    reason: "unsupported 0x83 subop in Avx2TypedInst",
+                }),
+            }
+        }
+        0x81 => {
+            if w {
+                return Err(LapDecodeError::NonCanonicalEncoding {
+                    offset: 0,
+                    reason: "64-bit 0x81 belongs to RegAllocInst",
+                });
+            }
+            let modrm_off = cur.pos();
+            let modrm = cur.read_u8("cmp32 ri32 modrm")?;
+            if (modrm & 0xf8) != 0xf8 {
+                return Err(LapDecodeError::InvalidModRm {
+                    offset: modrm_off,
+                    modrm,
+                    reason: "Cmp32RI32 requires mod=11, reg=7",
+                });
+            }
+            let lhs = gpr_from_parts(modrm & 7, b_ext);
+            check_opt_rex_exact(rex, false, false, lhs.is_ext(), false, 0)?;
+            let imm32 = cur.read_i32_le("cmp32 imm32")?;
+            Ok((Avx2TypedInst::Cmp32RI32 { lhs, imm32 }, cur.pos()))
+        }
+        0x85 => {
+            if w {
+                return Err(LapDecodeError::NonCanonicalEncoding {
+                    offset: 0,
+                    reason: "64-bit TestSelf belongs to RegAllocInst",
+                });
+            }
+            let modrm_off = cur.pos();
+            let modrm = cur.read_u8("test32 modrm")?;
+            if (modrm >> 6) != 3 {
+                return Err(LapDecodeError::InvalidModRm {
+                    offset: modrm_off,
+                    modrm,
+                    reason: "Test32Self requires mod=11",
+                });
+            }
+            let r1 = gpr_from_parts((modrm >> 3) & 7, r_ext);
+            let r2 = gpr_from_parts(modrm & 7, b_ext);
+            if r1 != r2 {
+                return Err(LapDecodeError::InvalidModRm {
+                    offset: modrm_off,
+                    modrm,
+                    reason: "Test32Self requires reg == rm",
+                });
+            }
+            check_opt_rex_exact(rex, r1.is_ext(), false, r1.is_ext(), false, 0)?;
+            Ok((Avx2TypedInst::Test32Self(r1), cur.pos()))
+        }
+        0xc1 => {
+            if w {
+                return Err(LapDecodeError::NonCanonicalEncoding {
+                    offset: 0,
+                    reason: "64-bit 0xC1 belongs to RegAllocInst/SuperoptTypedInst",
+                });
+            }
+            let modrm_off = cur.pos();
+            let modrm = cur.read_u8("shift32 modrm")?;
+            if (modrm >> 6) != 3 {
+                return Err(LapDecodeError::InvalidModRm {
+                    offset: modrm_off,
+                    modrm,
+                    reason: "Shift32Imm8 requires mod=11",
+                });
+            }
+            let shift_op = ShiftOp::from_subop((modrm >> 3) & 7).ok_or(
+                LapDecodeError::InvalidModRm {
+                    offset: modrm_off,
+                    modrm,
+                    reason: "Shift32Imm8 requires /4 (shl) or /5 (shr)",
+                },
+            )?;
+            let dst = gpr_from_parts(modrm & 7, b_ext);
+            check_opt_rex_exact(rex, false, false, dst.is_ext(), false, 0)?;
+            let shamt_off = cur.pos();
+            let shamt = cur.read_u8("shift32 imm8")?;
+            if shamt > 31 {
+                return Err(LapDecodeError::InvalidImmediate {
+                    offset: shamt_off,
+                    reason: "shift32 imm8 > 31",
+                });
+            }
+            Ok((
+                Avx2TypedInst::Shift32Imm8 {
+                    op: shift_op,
+                    dst,
+                    shamt,
+                },
+                cur.pos(),
+            ))
+        }
+        0xf7 => {
+            let modrm_off = cur.pos();
+            let modrm = cur.read_u8("f7 modrm")?;
+            if (modrm >> 6) != 3 {
+                return Err(LapDecodeError::InvalidModRm {
+                    offset: modrm_off,
+                    modrm,
+                    reason: "Not32/Idiv64 requires mod=11",
+                });
+            }
+            let subop = (modrm >> 3) & 7;
+            let r = gpr_from_parts(modrm & 7, b_ext);
+            match (w, subop) {
+                (false, 2) => {
+                    check_opt_rex_exact(rex, false, false, r.is_ext(), false, 0)?;
+                    Ok((Avx2TypedInst::Not32(r), cur.pos()))
+                }
+                (true, 7) => {
+                    check_rex_w_exact(rex, false, false, r.is_ext(), 0)?;
+                    Ok((Avx2TypedInst::Idiv64(r), cur.pos()))
+                }
+                _ => Err(LapDecodeError::InvalidModRm {
+                    offset: modrm_off,
+                    modrm,
+                    reason: "unsupported 0xF7 subop in Avx2TypedInst",
+                }),
+            }
+        }
+        0xff => {
+            let modrm_off = cur.pos();
+            let modrm = cur.read_u8("ff modrm")?;
+            if (modrm >> 6) != 3 {
+                return Err(LapDecodeError::InvalidModRm {
+                    offset: modrm_off,
+                    modrm,
+                    reason: "DecReg/IncReg32 requires mod=11",
+                });
+            }
+            let subop = (modrm >> 3) & 7;
+            let r = gpr_from_parts(modrm & 7, b_ext);
+            match (w, subop) {
+                (true, 1) => {
+                    check_rex_w_exact(rex, false, false, r.is_ext(), 0)?;
+                    Ok((Avx2TypedInst::DecReg(r), cur.pos()))
+                }
+                (false, 0) => {
+                    check_opt_rex_exact(rex, false, false, r.is_ext(), false, 0)?;
+                    Ok((Avx2TypedInst::IncReg32(r), cur.pos()))
+                }
+                _ => Err(LapDecodeError::InvalidModRm {
+                    offset: modrm_off,
+                    modrm,
+                    reason: "unsupported 0xFF subop in Avx2TypedInst",
+                }),
+            }
+        }
+        0xc6 => {
+            if w {
+                return Err(LapDecodeError::InvalidPrefix {
+                    offset: 0,
+                    reason: "REX.W invalid on StoreMemIdxImm8",
+                });
+            }
+            let modrm_off = cur.pos();
+            let modrm = cur.read_u8("c6 modrm")?;
+            if ((modrm >> 3) & 7) != 0 {
+                return Err(LapDecodeError::InvalidModRm {
+                    offset: modrm_off,
+                    modrm,
+                    reason: "StoreMemIdxImm8 requires /0",
+                });
+            }
+            let mem = decode_mem_operand(&mut cur, modrm, modrm_off, x_ext, b_ext)?;
+            if let DecodedMem::Idx {
+                base,
+                idx,
+                scale: SibScale::Scale1,
+                disp,
+            } = mem
+            {
+                if is_zero_sib_disp(base, disp) {
+                    check_opt_rex_exact(rex, false, idx.is_ext(), base.is_ext(), false, 0)?;
+                    let imm8 = cur.read_u8("store imm8")?;
+                    return Ok((Avx2TypedInst::StoreMemIdxImm8 { base, idx, imm8 }, cur.pos()));
+                }
+            }
+            Err(LapDecodeError::InvalidModRm {
+                offset: modrm_off,
+                modrm,
+                reason: "StoreMemIdxImm8 requires zero-disp scale=1 SIB",
+            })
+        }
+        0x88 => {
+            if w {
+                return Err(LapDecodeError::InvalidPrefix {
+                    offset: 0,
+                    reason: "REX.W invalid on u8 scaled store",
+                });
+            }
+            let modrm_off = cur.pos();
+            let modrm = cur.read_u8("u8 scaled store modrm")?;
+            let reg_low3 = (modrm >> 3) & 7;
+            if rex.is_none() && reg_low3 >= 4 {
+                return Err(LapDecodeError::NonCanonicalEncoding {
+                    offset: modrm_off,
+                    reason: "high-byte register invalid on u8 scaled store",
+                });
+            }
+            let src = gpr_from_parts(reg_low3, r_ext);
+            let mem = decode_mem_operand(&mut cur, modrm, modrm_off, x_ext, b_ext)?;
+            if let DecodedMem::Idx {
+                base,
+                idx,
+                scale,
+                disp,
+            } = mem
+            {
+                check_opt_rex_exact(
+                    rex,
+                    src.is_ext(),
+                    idx.is_ext(),
+                    base.is_ext(),
+                    src.enc() >= 4,
+                    0,
+                )?;
+                return Ok((
+                    Avx2TypedInst::StoreMemIdxScaledDisp {
+                        width: MemWidth::U8,
+                        base,
+                        idx,
+                        scale,
+                        disp,
+                        src,
+                    },
+                    cur.pos(),
+                ));
+            }
+            Err(LapDecodeError::InvalidModRm {
+                offset: modrm_off,
+                modrm,
+                reason: "unsupported 0x88 form in Avx2TypedInst",
+            })
+        }
+        0x8b => {
+            let modrm_off = cur.pos();
+            let modrm = cur.read_u8("load rbp/scaled modrm")?;
+            let dst = gpr_from_parts((modrm >> 3) & 7, r_ext);
+            let mem = decode_mem_operand(&mut cur, modrm, modrm_off, x_ext, b_ext)?;
+            match mem {
+                DecodedMem::Disp {
+                    base: Gpr::Rbp,
+                    disp: DispKind::Disp32(disp32),
+                } => {
+                    check_rex_w_exact(rex, dst.is_ext(), false, false, 0)?;
+                    Ok((Avx2TypedInst::LoadRbpDisp32 { dst, disp32 }, cur.pos()))
+                }
+                DecodedMem::Idx {
+                    base,
+                    idx,
+                    scale,
+                    disp,
+                } => {
+                    let width = if w {
+                        check_rex_w_exact(rex, dst.is_ext(), idx.is_ext(), base.is_ext(), 0)?;
+                        MemWidth::U64
+                    } else {
+                        check_opt_rex_exact(
+                            rex,
+                            dst.is_ext(),
+                            idx.is_ext(),
+                            base.is_ext(),
+                            false,
+                            0,
+                        )?;
+                        MemWidth::U32
+                    };
+                    Ok((
+                        Avx2TypedInst::LoadMemIdxScaledDisp {
+                            width,
+                            dst,
+                            base,
+                            idx,
+                            scale,
+                            disp,
+                        },
+                        cur.pos(),
+                    ))
+                }
+                _ => Err(LapDecodeError::InvalidModRm {
+                    offset: modrm_off,
+                    modrm,
+                    reason: "unsupported 0x8B form in Avx2TypedInst",
+                }),
+            }
+        }
+        0x89 => {
+            let modrm_off = cur.pos();
+            let modrm = cur.read_u8("store rbp/scaled modrm")?;
+            let src = gpr_from_parts((modrm >> 3) & 7, r_ext);
+            let mem = decode_mem_operand(&mut cur, modrm, modrm_off, x_ext, b_ext)?;
+            match mem {
+                DecodedMem::Disp {
+                    base: Gpr::Rbp,
+                    disp: DispKind::Disp32(disp32),
+                } => {
+                    check_rex_w_exact(rex, src.is_ext(), false, false, 0)?;
+                    Ok((Avx2TypedInst::StoreRbpDisp32 { disp32, src }, cur.pos()))
+                }
+                DecodedMem::Idx {
+                    base,
+                    idx,
+                    scale,
+                    disp,
+                } => {
+                    if w && scale == SibScale::Scale8 && is_zero_sib_disp(base, disp) {
+                        check_rex_w_exact(rex, src.is_ext(), idx.is_ext(), base.is_ext(), 0)?;
+                        return Ok((Avx2TypedInst::StoreMemIdxScale8 { base, idx, src }, cur.pos()));
+                    }
+                    let width = if w {
+                        check_rex_w_exact(rex, src.is_ext(), idx.is_ext(), base.is_ext(), 0)?;
+                        MemWidth::U64
+                    } else {
+                        check_opt_rex_exact(
+                            rex,
+                            src.is_ext(),
+                            idx.is_ext(),
+                            base.is_ext(),
+                            false,
+                            0,
+                        )?;
+                        MemWidth::U32
+                    };
+                    Ok((
+                        Avx2TypedInst::StoreMemIdxScaledDisp {
+                            width,
+                            base,
+                            idx,
+                            scale,
+                            disp,
+                            src,
+                        },
+                        cur.pos(),
+                    ))
+                }
+                _ => Err(LapDecodeError::InvalidModRm {
+                    offset: modrm_off,
+                    modrm,
+                    reason: "unsupported 0x89 form in Avx2TypedInst",
+                }),
+            }
+        }
+        _ => Err(LapDecodeError::UnknownOpcode {
+            offset: op_off,
+            byte: op,
+        }),
+    }
+}
+
+/// Decode a complete machine-code stream into [`Avx2TypedInst`] instructions fail-closed.
+pub fn decode_stream_avx2(bytes: &[u8]) -> Result<Vec<Avx2TypedInst>, LapDecodeError> {
+    decode_stream_with(bytes, decode_one_avx2)
+}
+
+/// Decode one top-level unified [`LapInst`] from the front of `bytes`.
+pub fn decode_one_lap(bytes: &[u8]) -> Result<(LapInst, usize), LapDecodeError> {
+    decode_one_avx2(bytes)
+}
+
+/// Decode a complete machine-code stream into unified [`LapInst`] instructions fail-closed.
+pub fn decode_stream_lap(bytes: &[u8]) -> Result<Vec<LapInst>, LapDecodeError> {
+    decode_stream_avx2(bytes)
+}
+
+fn decode_stream_with<I>(
+    bytes: &[u8],
+    decode_one: fn(&[u8]) -> Result<(I, usize), LapDecodeError>,
+) -> Result<Vec<I>, LapDecodeError> {
+    let mut out = Vec::new();
+    let mut offset = 0usize;
+    while offset < bytes.len() {
+        let (inst, consumed) = decode_one(&bytes[offset..]).map_err(|err| shift_decode_err(err, offset))?;
+        if consumed == 0 {
+            return Err(LapDecodeError::InvalidPrefix {
+                offset,
+                reason: "decoder consumed 0 bytes",
+            });
+        }
+        out.push(inst);
+        offset += consumed;
+    }
+    Ok(out)
+}
+
+fn shift_decode_err(err: LapDecodeError, base_off: usize) -> LapDecodeError {
+    match err {
+        LapDecodeError::EmptyInput => LapDecodeError::EmptyInput,
+        LapDecodeError::UnexpectedEof { offset, needed } => LapDecodeError::UnexpectedEof {
+            offset: base_off + offset,
+            needed,
+        },
+        LapDecodeError::UnknownOpcode { offset, byte } => LapDecodeError::UnknownOpcode {
+            offset: base_off + offset,
+            byte,
+        },
+        LapDecodeError::InvalidPrefix { offset, reason } => LapDecodeError::InvalidPrefix {
+            offset: base_off + offset,
+            reason,
+        },
+        LapDecodeError::InvalidModRm {
+            offset,
+            modrm,
+            reason,
+        } => LapDecodeError::InvalidModRm {
+            offset: base_off + offset,
+            modrm,
+            reason,
+        },
+        LapDecodeError::InvalidSib {
+            offset,
+            sib,
+            reason,
+        } => LapDecodeError::InvalidSib {
+            offset: base_off + offset,
+            sib,
+            reason,
+        },
+        LapDecodeError::InvalidImmediate { offset, reason } => LapDecodeError::InvalidImmediate {
+            offset: base_off + offset,
+            reason,
+        },
+        LapDecodeError::NonCanonicalEncoding { offset, reason } => {
+            LapDecodeError::NonCanonicalEncoding {
+                offset: base_off + offset,
+                reason,
+            }
+        }
+    }
 }

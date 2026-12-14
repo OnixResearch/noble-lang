@@ -22,10 +22,23 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use noble_lower::bp_o1_dispatch::lower_bp_fn_to_x86_64;
+use noble_lower::emit_kernels::{
+    emit_bytes_eq_avx512_text, emit_fnv1a_text, emit_rfc1071_cksum_text, Fnv1aParams,
+    FNV1A_STD_OFFSET_BASIS, FNV1A_STD_PRIME,
+};
+use noble_ssa::block_params::{parse_block_param_fn, validate_block_param_fn};
+use noble_lower::unikernel::{
+    emit_virtio_rx_consume_text, emit_virtio_rx_recycle_text, emit_virtio_tx_reclaim_text,
+    emit_virtio_tx_submit_text,
+};
 use noble_lower::x86_typed::{
-    assemble_linked_text, encode_stream, encode_typed_stream, pad_int3_to, AluOp, AsmProgram,
-    Avx2TypedInst, BranchRelaxPolicy, CallSiteId, CondCode, DispKind, Gpr, LabelId, MemWidth,
-    Opmask, RegAllocInst, RexWSubWidth, ShiftOp, SpillDisp, StoreWorldTypedInst, SubWidth,
+    assemble_linked_text, decode_one_avx2, decode_one_lap, decode_one_regalloc,
+    decode_one_store_world, decode_one_superopt, decode_stream_avx2, decode_stream_lap,
+    decode_stream_regalloc, decode_stream_store_world, decode_stream_superopt, encode_stream,
+    encode_typed_stream, pad_int3_to, AluOp, AsmProgram, Avx2TypedInst, BranchRelaxPolicy,
+    CallSiteId, CondCode, DispKind, Gpr, LabelId, LapDecodeError, LapInst, MemWidth, Opmask,
+    RegAllocInst, RexWSubWidth, ShiftOp, SibScale, SpillDisp, StoreWorldTypedInst, SubWidth,
     SuperoptTypedInst, TypedAsmProgram, X86EncodeError, X86ExtEncodeError, Xmm, Ymm, Zmm,
 };
 
@@ -2465,4 +2478,847 @@ fn step7a_store_world_superopt_and_avx2_typed_encodings_and_refusals() {
         .expect("encode typed superopt stream");
     assert_eq!(enc.short_branch_count, 1);
     assert_eq!(enc.bytes, vec![0x74, 0x03, 0xc5, 0xf8, 0x77, 0xc3]);
+}
+
+#[test]
+fn lap_bidirectional_roundtrip_all_corpus_and_extended_forms() {
+    let mut total_roundtripped = 0usize;
+
+    // 1. Exhaustive RegAllocInst bidirectional roundtrip across ALL 6,000+ Lean corpus cases!
+    let regalloc_corpus = build_lean_differential_corpus();
+    let mut regalloc_stream_insts = Vec::with_capacity(regalloc_corpus.len() + 64);
+    for (idx, c) in regalloc_corpus.iter().enumerate() {
+        let bytes = c
+            .inst
+            .encode_to_vec()
+            .unwrap_or_else(|e| panic!("encode regalloc #{idx} ({:?}): {e}", c.inst));
+        let (dec, consumed) = decode_one_regalloc(&bytes)
+            .unwrap_or_else(|e| panic!("decode_one_regalloc #{idx} ({:?}, {:02x?}): {e}", c.inst, bytes));
+        assert_eq!(consumed, bytes.len(), "length mismatch on regalloc #{idx}");
+        assert_eq!(dec, c.inst, "structural mismatch on regalloc #{idx}");
+        let reencoded = dec
+            .encode_to_vec()
+            .unwrap_or_else(|e| panic!("re-encode regalloc #{idx}: {e}"));
+        assert_eq!(reencoded, bytes, "byte roundtrip mismatch on regalloc #{idx}");
+        // Also verify decode_one_superopt and decode_one_avx2 wrap Base identically!
+        let (dec_s, len_s) = decode_one_superopt(&bytes).expect("decode_one_superopt base");
+        assert_eq!(len_s, bytes.len());
+        assert_eq!(dec_s, SuperoptTypedInst::Base(c.inst));
+        let (dec_a, len_a) = decode_one_lap(&bytes).expect("decode_one_lap base");
+        assert_eq!(len_a, bytes.len());
+        assert_eq!(dec_a, LapInst::base(c.inst));
+        regalloc_stream_insts.push(c.inst);
+        total_roundtripped += 1;
+    }
+
+    // 1b. Non-Lean-corpus RegAllocInst forms (compact sub-64, CmpSpillImm, short branches, Int3)
+    let extra_regalloc = vec![
+        RegAllocInst::LoadMemIdxSubCompact {
+            width: SubWidth::U8,
+            dst: Gpr::Rax,
+            base: Gpr::Rdi,
+            idx: Gpr::Rcx,
+        },
+        RegAllocInst::LoadMemIdxSubCompact {
+            width: SubWidth::U16,
+            dst: Gpr::Rdx,
+            base: Gpr::Rbp,
+            idx: Gpr::Rsi,
+        },
+        RegAllocInst::LoadMemIdxSubCompact {
+            width: SubWidth::U32,
+            dst: Gpr::Rbx,
+            base: Gpr::Rsp,
+            idx: Gpr::Rdi,
+        },
+        RegAllocInst::LoadMemIdxSubCompact {
+            width: SubWidth::U16,
+            dst: Gpr::R8,
+            base: Gpr::R13,
+            idx: Gpr::R12,
+        },
+        RegAllocInst::StoreMemIdxSubCompact {
+            width: SubWidth::U8,
+            base: Gpr::Rax,
+            idx: Gpr::Rcx,
+            src: Gpr::Rdx,
+        },
+        RegAllocInst::StoreMemIdxSubCompact {
+            width: SubWidth::U8,
+            base: Gpr::Rax,
+            idx: Gpr::Rcx,
+            src: Gpr::Rsi,
+        },
+        RegAllocInst::StoreMemIdxSubCompact {
+            width: SubWidth::U16,
+            base: Gpr::Rdi,
+            idx: Gpr::Rcx,
+            src: Gpr::Rdx,
+        },
+        RegAllocInst::StoreMemIdxSubCompact {
+            width: SubWidth::U32,
+            base: Gpr::Rdi,
+            idx: Gpr::Rcx,
+            src: Gpr::Rdx,
+        },
+        RegAllocInst::CmpSpillImm8 {
+            disp: SpillDisp::Disp8(8),
+            imm8: 127,
+        },
+        RegAllocInst::CmpSpillImm8 {
+            disp: SpillDisp::Disp8(128),
+            imm8: -128,
+        },
+        RegAllocInst::CmpSpillImm32 {
+            disp: SpillDisp::Disp32(136),
+            imm32: i32::MIN,
+        },
+        RegAllocInst::JmpRel8 { rel8: -128 },
+        RegAllocInst::JmpRel8 { rel8: 127 },
+        RegAllocInst::Int3,
+    ];
+    for cc in CondCode::ALL {
+        let inst = RegAllocInst::JccRel8 { cc, rel8: -19 };
+        let bytes = inst.encode_to_vec().expect("encode jcc rel8");
+        let (dec, len) = decode_one_regalloc(&bytes).expect("decode jcc rel8");
+        assert_eq!(len, bytes.len());
+        assert_eq!(dec, inst);
+        regalloc_stream_insts.push(inst);
+        total_roundtripped += 1;
+    }
+    for inst in extra_regalloc {
+        let bytes = inst.encode_to_vec().expect("encode extra regalloc");
+        let (dec, len) = decode_one_regalloc(&bytes)
+            .unwrap_or_else(|e| panic!("decode extra regalloc {:?} ({:02x?}): {e}", inst, bytes));
+        assert_eq!(len, bytes.len());
+        assert_eq!(dec.encode_to_vec().expect("re-encode extra"), bytes);
+        regalloc_stream_insts.push(dec);
+        total_roundtripped += 1;
+    }
+
+    // Stream roundtrip across the ENTIRE concatenated RegAllocInst stream!
+    let full_regalloc_bytes = encode_stream(&regalloc_stream_insts).expect("encode full regalloc stream");
+    let decoded_regalloc_stream =
+        decode_stream_regalloc(&full_regalloc_bytes).expect("decode full regalloc stream");
+    assert_eq!(decoded_regalloc_stream, regalloc_stream_insts);
+
+    // 2. StoreWorldTypedInst bidirectional roundtrip
+    let mut sw_insts = vec![StoreWorldTypedInst::XchgAlAh];
+    for r in Gpr::ALL {
+        sw_insts.push(StoreWorldTypedInst::MovzxAl64 { dst: r });
+    }
+    for width in RexWSubWidth::ALL {
+        for dst in [Gpr::Rax, Gpr::Rdi, Gpr::R8, Gpr::R15] {
+            for base in [Gpr::Rdi, Gpr::Rsp, Gpr::Rbp, Gpr::R12, Gpr::R13] {
+                for idx in [Gpr::Rcx, Gpr::R8, Gpr::R12] {
+                    sw_insts.push(StoreWorldTypedInst::LoadMemIdxSubRexW {
+                        width,
+                        dst,
+                        base,
+                        idx,
+                    });
+                }
+            }
+        }
+    }
+    for inst in &sw_insts {
+        let bytes = inst.encode_to_vec().expect("encode store_world inst");
+        let (dec, consumed) = decode_one_store_world(&bytes).expect("decode_one_store_world");
+        assert_eq!(consumed, bytes.len());
+        assert_eq!(&dec, inst);
+    }
+    let sw_bytes = encode_typed_stream(&sw_insts).expect("encode store_world stream");
+    let sw_dec = decode_stream_store_world(&sw_bytes).expect("decode store_world stream");
+    assert_eq!(sw_dec, sw_insts);
+    total_roundtripped += sw_insts.len();
+
+    // 3. Exhaustive SuperoptTypedInst bidirectional roundtrip across ALL 1,900+ Lean corpus cases + extra forms!
+    let superopt_corpus = build_superopt_lean_differential_corpus();
+    let mut superopt_stream_insts = Vec::with_capacity(superopt_corpus.len() + 256);
+    for (idx, c) in superopt_corpus.iter().enumerate() {
+        let bytes = c
+            .inst
+            .encode_to_vec()
+            .unwrap_or_else(|e| panic!("encode superopt #{idx} ({:?}): {e}", c.inst));
+        let (dec, consumed) = decode_one_superopt(&bytes)
+            .unwrap_or_else(|e| panic!("decode_one_superopt #{idx} ({:?}, {:02x?}): {e}", c.inst, bytes));
+        assert_eq!(consumed, bytes.len());
+        assert_eq!(dec, c.inst, "structural mismatch on superopt #{idx}");
+        assert_eq!(dec.encode_to_vec().expect("re-encode superopt"), bytes);
+        superopt_stream_insts.push(c.inst);
+        total_roundtripped += 1;
+    }
+
+    let mut extra_superopt = Vec::new();
+    for &dst in &[Gpr::Rax, Gpr::Rdi, Gpr::R8, Gpr::R15] {
+        for &src in &[Gpr::Rcx, Gpr::R9, Gpr::R14] {
+            extra_superopt.push(SuperoptTypedInst::Imul32RRI8 { dst, src, imm8: -5 });
+            extra_superopt.push(SuperoptTypedInst::Imul32RRI32 {
+                dst,
+                src,
+                imm32: 0x1234_5678,
+            });
+            for op in AluOp::ALL {
+                extra_superopt.push(SuperoptTypedInst::Alu32RR { op, dst, src });
+            }
+        }
+        for op in AluOp::ALL {
+            extra_superopt.push(SuperoptTypedInst::Alu32RI8 { op, dst, imm8: -16 });
+            extra_superopt.push(SuperoptTypedInst::Alu32RI32 {
+                op,
+                dst,
+                imm32: 0x0f0f_0f0f,
+            });
+        }
+        extra_superopt.push(SuperoptTypedInst::Rol64One(dst));
+        extra_superopt.push(SuperoptTypedInst::Ror64One(dst));
+        extra_superopt.push(SuperoptTypedInst::Rol64Imm8 { dst, shamt: 13 });
+        extra_superopt.push(SuperoptTypedInst::Rol64Cl(dst));
+        extra_superopt.push(SuperoptTypedInst::Rol32One(dst));
+        extra_superopt.push(SuperoptTypedInst::Ror32One(dst));
+        extra_superopt.push(SuperoptTypedInst::Rol32Imm8 { dst, shamt: 16 });
+        extra_superopt.push(SuperoptTypedInst::Neg64(dst));
+    }
+    for width in MemWidth::ALL {
+        for &disp in &[DispKind::Disp8(16), DispKind::Disp32(512)] {
+            for &base in &[Gpr::Rdi, Gpr::Rsp, Gpr::R13] {
+                for &idx in &[Gpr::Rcx, Gpr::R8, Gpr::R12] {
+                    extra_superopt.push(SuperoptTypedInst::LoadMemIdxDisp {
+                        width,
+                        dst: Gpr::R10,
+                        base,
+                        idx,
+                        disp,
+                    });
+                    extra_superopt.push(SuperoptTypedInst::StoreMemIdxDisp {
+                        width,
+                        base,
+                        idx,
+                        disp,
+                        src: Gpr::Rsi,
+                    });
+                }
+            }
+        }
+    }
+    extra_superopt.push(SuperoptTypedInst::LeaIdxDisp {
+        dst: Gpr::Rax,
+        base: Gpr::Rdi,
+        idx: Gpr::Rsi,
+        disp: DispKind::Zero,
+    });
+    extra_superopt.push(SuperoptTypedInst::LeaIdxDisp {
+        dst: Gpr::R8,
+        base: Gpr::R13,
+        idx: Gpr::R12,
+        disp: DispKind::Disp8(0),
+    });
+    for inst in extra_superopt {
+        let bytes = inst.encode_to_vec().expect("encode extra superopt");
+        let (dec, len) = decode_one_superopt(&bytes)
+            .unwrap_or_else(|e| panic!("decode extra superopt {:?} ({:02x?}): {e}", inst, bytes));
+        assert_eq!(len, bytes.len());
+        assert_eq!(dec.encode_to_vec().expect("re-encode extra superopt"), bytes);
+        superopt_stream_insts.push(dec);
+        total_roundtripped += 1;
+    }
+    let full_superopt_bytes =
+        encode_typed_stream(&superopt_stream_insts).expect("encode full superopt stream");
+    let decoded_superopt_stream =
+        decode_stream_superopt(&full_superopt_bytes).expect("decode full superopt stream");
+    assert_eq!(decoded_superopt_stream, superopt_stream_insts);
+
+    // 4. Exhaustive Avx2TypedInst / LapInst bidirectional roundtrip (all 33 AVX2/AVX-512 + all 22 new LAP forms!)
+    let mut lap_insts: Vec<LapInst> = vec![
+        Avx2TypedInst::DecReg(Gpr::Rax),
+        Avx2TypedInst::DecReg(Gpr::R10),
+        Avx2TypedInst::Not32(Gpr::Rcx),
+        Avx2TypedInst::Not32(Gpr::R9),
+        Avx2TypedInst::Popcnt32 {
+            dst: Gpr::Rcx,
+            src: Gpr::Rcx,
+        },
+        Avx2TypedInst::Popcnt32 {
+            dst: Gpr::R11,
+            src: Gpr::R8,
+        },
+        Avx2TypedInst::Popcnt64 {
+            dst: Gpr::Rcx,
+            src: Gpr::Rcx,
+        },
+        Avx2TypedInst::Popcnt64 {
+            dst: Gpr::R14,
+            src: Gpr::R9,
+        },
+        Avx2TypedInst::Tzcnt64 {
+            dst: Gpr::R11,
+            src: Gpr::R8,
+        },
+        Avx2TypedInst::Cmp8RI8 {
+            lhs: Gpr::Rax,
+            imm8: 0x0a,
+        },
+        Avx2TypedInst::Cmp8RI8 {
+            lhs: Gpr::Rsi,
+            imm8: 0x20,
+        },
+        Avx2TypedInst::Cmp8RI8 {
+            lhs: Gpr::R10,
+            imm8: 0x0a,
+        },
+        Avx2TypedInst::SetccReg8 {
+            cc: CondCode::Eq,
+            dst: Gpr::Rcx,
+        },
+        Avx2TypedInst::SetccReg8 {
+            cc: CondCode::Ne,
+            dst: Gpr::Rdi,
+        },
+        Avx2TypedInst::SetccReg8 {
+            cc: CondCode::Slt,
+            dst: Gpr::R15,
+        },
+        Avx2TypedInst::StoreMemIdxScale8 {
+            base: Gpr::Rdx,
+            idx: Gpr::R9,
+            src: Gpr::R11,
+        },
+        Avx2TypedInst::StoreMemIdxScale8 {
+            base: Gpr::R13,
+            idx: Gpr::R12,
+            src: Gpr::Rax,
+        },
+        Avx2TypedInst::Nop1,
+        Avx2TypedInst::Nop4,
+        Avx2TypedInst::Nop8,
+        Avx2TypedInst::Blsr64 {
+            dst: Gpr::R8,
+            src: Gpr::R8,
+        },
+        Avx2TypedInst::Shrx64 {
+            dst: Gpr::Rcx,
+            src: Gpr::Rcx,
+            count: Gpr::R10,
+        },
+        Avx2TypedInst::VmovdFromGpr32 {
+            dst: Xmm::Xmm0,
+            src: Gpr::Rdx,
+        },
+        Avx2TypedInst::VmovdFromGpr32 {
+            dst: Xmm::Xmm12,
+            src: Gpr::R9,
+        },
+        Avx2TypedInst::VmovqFromGpr64 {
+            dst: Xmm::Xmm0,
+            src: Gpr::Rax,
+        },
+        Avx2TypedInst::VmovqFromGpr64 {
+            dst: Xmm::Xmm15,
+            src: Gpr::R14,
+        },
+        Avx2TypedInst::VpbroadcastbYmm {
+            dst: Ymm::Ymm0,
+            src: Xmm::Xmm0,
+        },
+        Avx2TypedInst::VpbroadcastbYmm {
+            dst: Ymm::Ymm11,
+            src: Xmm::Xmm9,
+        },
+        Avx2TypedInst::VpunpcklqdqXmm {
+            dst: Xmm::Xmm0,
+            src1: Xmm::Xmm0,
+            src2: Xmm::Xmm1,
+        },
+        Avx2TypedInst::Vinserti128 {
+            dst: Ymm::Ymm0,
+            src1: Ymm::Ymm0,
+            src2: Xmm::Xmm0,
+            imm8: 0,
+        },
+        Avx2TypedInst::Vinserti128 {
+            dst: Ymm::Ymm10,
+            src1: Ymm::Ymm11,
+            src2: Xmm::Xmm12,
+            imm8: 1,
+        },
+        Avx2TypedInst::VpxorXmm {
+            dst: Xmm::Xmm4,
+            src1: Xmm::Xmm4,
+            src2: Xmm::Xmm4,
+        },
+        Avx2TypedInst::VpsrlwYmmImm8 {
+            dst: Ymm::Ymm3,
+            src: Ymm::Ymm2,
+            imm8: 4,
+        },
+        Avx2TypedInst::VpandYmm {
+            dst: Ymm::Ymm3,
+            src1: Ymm::Ymm3,
+            src2: Ymm::Ymm1,
+        },
+        Avx2TypedInst::VpshufbYmm {
+            dst: Ymm::Ymm3,
+            src1: Ymm::Ymm0,
+            src2: Ymm::Ymm3,
+        },
+        Avx2TypedInst::VpcmpeqbYmm {
+            dst: Ymm::Ymm3,
+            src1: Ymm::Ymm3,
+            src2: Ymm::Ymm4,
+        },
+        Avx2TypedInst::VpmovmskbYmm {
+            dst: Gpr::Rcx,
+            src: Ymm::Ymm3,
+        },
+        Avx2TypedInst::KmovqToGpr {
+            dst: Gpr::R8,
+            src: Opmask::K0,
+        },
+        Avx2TypedInst::KmovqFromGpr {
+            dst: Opmask::K1,
+            src: Gpr::Rcx,
+        },
+        Avx2TypedInst::VpbroadcastbZmmFromGpr {
+            dst: Zmm::Zmm0,
+            src: Gpr::Rax,
+        },
+        Avx2TypedInst::Vshufi64x2Zmm {
+            dst: Zmm::Zmm0,
+            src1: Zmm::Zmm0,
+            src2: Zmm::Zmm0,
+            imm8: 0,
+        },
+        Avx2TypedInst::Vmovdqu8ZmmLoadIdx {
+            dst: Zmm::Zmm2,
+            base: Gpr::Rdi,
+            idx: Gpr::Rdx,
+            mask: None,
+        },
+        Avx2TypedInst::Vmovdqu8ZmmLoadIdx {
+            dst: Zmm::Zmm2,
+            base: Gpr::R13,
+            idx: Gpr::R12,
+            mask: Some((Opmask::K2, true)),
+        },
+        Avx2TypedInst::VpsrlwZmmImm8 {
+            dst: Zmm::Zmm3,
+            src: Zmm::Zmm2,
+            imm8: 4,
+        },
+        Avx2TypedInst::VpandqZmm {
+            dst: Zmm::Zmm3,
+            src1: Zmm::Zmm3,
+            src2: Zmm::Zmm1,
+        },
+        Avx2TypedInst::VpshufbZmm {
+            dst: Zmm::Zmm3,
+            src1: Zmm::Zmm0,
+            src2: Zmm::Zmm3,
+        },
+        Avx2TypedInst::VptestmbZmm {
+            dst: Opmask::K0,
+            src1: Zmm::Zmm2,
+            src2: Zmm::Zmm3,
+            mask: None,
+        },
+        Avx2TypedInst::VptestmbZmm {
+            dst: Opmask::K0,
+            src1: Zmm::Zmm2,
+            src2: Zmm::Zmm3,
+            mask: Some(Opmask::K1),
+        },
+        Avx2TypedInst::VpcmpeqbZmm {
+            dst: Opmask::K0,
+            src1: Zmm::Zmm1,
+            src2: Zmm::Zmm0,
+            mask: Some(Opmask::K1),
+        },
+        Avx2TypedInst::Cqo,
+        Avx2TypedInst::Lfence,
+        Avx2TypedInst::Sfence,
+    ];
+    // All 22 newly added LAP forms across registers, condition codes, scales, widths, disps!
+    for r in [Gpr::Rax, Gpr::Rcx, Gpr::Rsi, Gpr::R8, Gpr::R15] {
+        lap_insts.push(Avx2TypedInst::MovzxAl64 { dst: r });
+        lap_insts.push(Avx2TypedInst::LoadRbpDisp32 { dst: r, disp32: -8 });
+        lap_insts.push(Avx2TypedInst::LoadRbpDisp32 { dst: r, disp32: -256 });
+        lap_insts.push(Avx2TypedInst::LoadRbpDisp32 { dst: r, disp32: 16 });
+        lap_insts.push(Avx2TypedInst::StoreRbpDisp32 { disp32: -16, src: r });
+        lap_insts.push(Avx2TypedInst::StoreRbpDisp32 { disp32: -512, src: r });
+        lap_insts.push(Avx2TypedInst::Idiv64(r));
+        lap_insts.push(Avx2TypedInst::Adc64RI8 { dst: r, imm8: 0 });
+        lap_insts.push(Avx2TypedInst::Adc32RI8 { dst: r, imm8: -1 });
+        lap_insts.push(Avx2TypedInst::Cmp32RI8 { lhs: r, imm8: 1 });
+        lap_insts.push(Avx2TypedInst::Cmp32RI32 {
+            lhs: r,
+            imm32: 256,
+        });
+        lap_insts.push(Avx2TypedInst::Test32Self(r));
+        lap_insts.push(Avx2TypedInst::IncReg32(r));
+        for op in ShiftOp::ALL {
+            lap_insts.push(Avx2TypedInst::Shift32Imm8 {
+                op,
+                dst: r,
+                shamt: 16,
+            });
+        }
+    }
+    for cc in CondCode::ALL {
+        lap_insts.push(Avx2TypedInst::Cmovcc64 {
+            cc,
+            dst: Gpr::Rdx,
+            src: Gpr::Rcx,
+        });
+        lap_insts.push(Avx2TypedInst::Cmovcc64 {
+            cc,
+            dst: Gpr::R12,
+            src: Gpr::R9,
+        });
+    }
+    for op in AluOp::ALL {
+        lap_insts.push(Avx2TypedInst::Alu32EaxImm32 { op, imm32: 0xffff });
+    }
+    for &lhs in &[Gpr::Rax, Gpr::R8, Gpr::R15] {
+        for &rhs in &[Gpr::Rcx, Gpr::R9, Gpr::R14] {
+            lap_insts.push(Avx2TypedInst::Cmp32RR { lhs, rhs });
+        }
+    }
+    for &disp in &[DispKind::Zero, DispKind::Disp8(8), DispKind::Disp32(256)] {
+        lap_insts.push(Avx2TypedInst::Add64FromMemIdxDisp {
+            dst: Gpr::Rax,
+            base: Gpr::Rdi,
+            idx: Gpr::R8,
+            disp,
+        });
+        lap_insts.push(Avx2TypedInst::Adc64FromMemIdxDisp {
+            dst: Gpr::R10,
+            base: Gpr::Rsi,
+            idx: Gpr::R12,
+            disp,
+        });
+    }
+    for width in MemWidth::ALL {
+        for scale in [SibScale::Scale2, SibScale::Scale4, SibScale::Scale8] {
+            for &disp in &[DispKind::Zero, DispKind::Disp8(4), DispKind::Disp32(64)] {
+                lap_insts.push(Avx2TypedInst::LoadMemIdxScaledDisp {
+                    width,
+                    dst: Gpr::R10,
+                    base: Gpr::Rdi,
+                    idx: Gpr::R9,
+                    scale,
+                    disp,
+                });
+                lap_insts.push(Avx2TypedInst::StoreMemIdxScaledDisp {
+                    width,
+                    base: Gpr::Rdi,
+                    idx: Gpr::R9,
+                    scale,
+                    disp,
+                    src: Gpr::Rsi,
+                });
+            }
+        }
+    }
+    for &(base, idx) in &[(Gpr::Rsi, Gpr::Rcx), (Gpr::Rsi, Gpr::R10), (Gpr::R13, Gpr::R12)] {
+        lap_insts.push(Avx2TypedInst::StoreMemIdxImm8 { base, idx, imm8: 0 });
+        lap_insts.push(Avx2TypedInst::StoreMemIdxImm8 { base, idx, imm8: 1 });
+    }
+
+    let mut lap_canonical_stream = Vec::with_capacity(lap_insts.len());
+    for (idx, inst) in lap_insts.iter().enumerate() {
+        let bytes = inst
+            .encode_to_vec()
+            .unwrap_or_else(|e| panic!("encode lap #{idx} ({inst:?}): {e}"));
+        let (dec, consumed) = decode_one_avx2(&bytes)
+            .unwrap_or_else(|e| panic!("decode_one_avx2 #{idx} ({inst:?}, {:02x?}): {e}", bytes));
+        assert_eq!(consumed, bytes.len());
+        let reencoded = dec
+            .encode_to_vec()
+            .unwrap_or_else(|e| panic!("re-encode lap #{idx}: {e}"));
+        assert_eq!(reencoded, bytes, "LAP byte roundtrip mismatch on #{idx} ({inst:?})");
+        lap_canonical_stream.push(dec);
+        total_roundtripped += 1;
+    }
+    let full_lap_bytes =
+        encode_typed_stream(&lap_canonical_stream).expect("encode full LAP stream");
+    let decoded_lap_stream = decode_stream_avx2(&full_lap_bytes).expect("decode full LAP stream");
+    assert_eq!(decoded_lap_stream, lap_canonical_stream);
+
+    // 5. Verify ALL migrated real emitted kernel streams (emit_kernels + unikernel VirtIO)
+    //    are 100% byte-identical AND roundtrip through decode_stream_lap -> encode_typed_stream!
+    let expected_virtio_rx_consume: [u8; 119] = [
+        0x0f, 0xb7, 0x47, 0x02, 0x44, 0x0f, 0xb7, 0x02, 0x44, 0x39, 0xc0, 0x74, 0x4f, 0x0f, 0xae,
+        0xe8, 0x45, 0x89, 0xc1, 0x41, 0x81, 0xe1, 0xff, 0x00, 0x00, 0x00, 0x46, 0x8b, 0x54, 0xcf,
+        0x04, 0x46, 0x8b, 0x5c, 0xcf, 0x08, 0x41, 0x81, 0xfa, 0x00, 0x01, 0x00, 0x00, 0x73, 0x32,
+        0x42, 0x0f, 0xb6, 0x04, 0x16, 0x83, 0xf8, 0x01, 0x75, 0x30, 0x49, 0x39, 0xcb, 0x7f, 0x33,
+        0x42, 0xc6, 0x04, 0x16, 0x00, 0x41, 0xff, 0xc0, 0x41, 0x81, 0xe0, 0xff, 0xff, 0x00, 0x00,
+        0x4c, 0x89, 0x02, 0x4c, 0x89, 0x52, 0x08, 0x4c, 0x89, 0x5a, 0x10, 0xb8, 0x01, 0x00, 0x00,
+        0x00, 0xc3, 0x31, 0xc0, 0xc3, 0x48, 0xc7, 0xc0, 0xff, 0xff, 0xff, 0xff, 0xc3, 0x48, 0xc7,
+        0xc0, 0xfe, 0xff, 0xff, 0xff, 0xc3, 0x48, 0xc7, 0xc0, 0xfd, 0xff, 0xff, 0xff, 0xc3,
+    ];
+    let expected_virtio_rx_recycle: [u8; 84] = [
+        0x48, 0x81, 0xf9, 0x00, 0x01, 0x00, 0x00, 0x73, 0x3b, 0x0f, 0xb6, 0x04, 0x0e, 0x85, 0xc0,
+        0x75, 0x3b, 0xc6, 0x04, 0x0e, 0x01, 0x44, 0x0f, 0xb7, 0x02, 0x45, 0x89, 0xc1, 0x41, 0x81,
+        0xe1, 0xff, 0x00, 0x00, 0x00, 0x66, 0x42, 0x89, 0x4c, 0x4f, 0x04, 0x0f, 0xae, 0xf8, 0x41,
+        0xff, 0xc0, 0x41, 0x81, 0xe0, 0xff, 0xff, 0x00, 0x00, 0x66, 0x44, 0x89, 0x47, 0x02, 0x4c,
+        0x89, 0x02, 0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3, 0x48, 0xc7, 0xc0, 0xff, 0xff, 0xff, 0xff,
+        0xc3, 0x48, 0xc7, 0xc0, 0xfe, 0xff, 0xff, 0xff, 0xc3,
+    ];
+    let expected_virtio_tx_reclaim: [u8; 96] = [
+        0x0f, 0xb7, 0x47, 0x02, 0x44, 0x0f, 0xb7, 0x02, 0x44, 0x39, 0xc0, 0x74, 0x40, 0x0f, 0xae,
+        0xe8, 0x45, 0x89, 0xc1, 0x41, 0x81, 0xe1, 0xff, 0x00, 0x00, 0x00, 0x46, 0x8b, 0x54, 0xcf,
+        0x04, 0x41, 0x81, 0xfa, 0x00, 0x01, 0x00, 0x00, 0x73, 0x28, 0x42, 0x0f, 0xb6, 0x04, 0x16,
+        0x83, 0xf8, 0x01, 0x75, 0x26, 0x42, 0xc6, 0x04, 0x16, 0x00, 0x41, 0xff, 0xc0, 0x41, 0x81,
+        0xe0, 0xff, 0xff, 0x00, 0x00, 0x4c, 0x89, 0x02, 0x4c, 0x89, 0x11, 0xb8, 0x01, 0x00, 0x00,
+        0x00, 0xc3, 0x31, 0xc0, 0xc3, 0x48, 0xc7, 0xc0, 0xff, 0xff, 0xff, 0xff, 0xc3, 0x48, 0xc7,
+        0xc0, 0xfe, 0xff, 0xff, 0xff, 0xc3,
+    ];
+
+    assert_eq!(emit_virtio_rx_consume_text(), expected_virtio_rx_consume);
+    assert_eq!(emit_virtio_rx_recycle_text(), expected_virtio_rx_recycle);
+    assert_eq!(emit_virtio_tx_reclaim_text(), expected_virtio_tx_reclaim);
+    assert_eq!(emit_virtio_tx_submit_text(), expected_virtio_rx_recycle);
+
+    let kernel_streams: &[(&str, Vec<u8>)] = &[
+        (
+            "fnv1a",
+            emit_fnv1a_text(Fnv1aParams {
+                offset_basis: FNV1A_STD_OFFSET_BASIS,
+                prime: FNV1A_STD_PRIME,
+            }),
+        ),
+        ("rfc1071_cksum", emit_rfc1071_cksum_text()),
+        ("bytes_eq_avx512", emit_bytes_eq_avx512_text()),
+        ("virtio_rx_consume", emit_virtio_rx_consume_text()),
+        ("virtio_rx_recycle", emit_virtio_rx_recycle_text()),
+        ("virtio_tx_reclaim", emit_virtio_tx_reclaim_text()),
+        ("virtio_tx_submit", emit_virtio_tx_submit_text()),
+    ];
+    for (name, bytes) in kernel_streams {
+        let decoded = decode_stream_lap(bytes)
+            .unwrap_or_else(|e| panic!("decode_stream_lap failed on kernel `{name}`: {e}"));
+        let reencoded = encode_typed_stream(&decoded)
+            .unwrap_or_else(|e| panic!("encode_typed_stream failed on kernel `{name}`: {e}"));
+        assert_eq!(
+            &reencoded, bytes,
+            "LAP stream roundtrip mismatch on kernel `{name}`"
+        );
+        total_roundtripped += decoded.len();
+    }
+
+    // 5b. Also roundtrip a real compiled bp_o1_dispatch function (arith, div, rem, cmp, select, cyclic swap)!
+    let bp_src = r#"
+        fn lap_bp_roundtrip(%a: i64, %b: i64, %n: i64) -> i64 {
+        entry:
+            %q = div %a, %b
+            %r = rem %a, %b
+            %gt = gt %q, %r
+            %sel = select %gt, %q, %r
+            br loop(%sel, %b, %n)
+        loop(%x: i64, %y: i64, %k: i64):
+            %done = le %k, 0
+            cbr %done, exit(%x), step(%x, %y, %k)
+        step(%sx: i64, %sy: i64, %sk: i64):
+            %nk = sub %sk, 1
+            br loop(%sy, %sx, %nk)
+        exit(%res: i64):
+            ret %res
+        }
+    "#;
+    let bp_parsed = parse_block_param_fn(bp_src).expect("parse bp fn");
+    let bp_val = validate_block_param_fn(&bp_parsed).expect("validate bp fn");
+    let bp_compiled = lower_bp_fn_to_x86_64(&bp_val).expect("lower bp fn");
+    let bp_decoded = decode_stream_lap(&bp_compiled.code).expect("decode_stream_lap bp_compiled");
+    let bp_reencoded = encode_typed_stream(&bp_decoded).expect("re-encode bp_compiled");
+    assert_eq!(bp_reencoded, bp_compiled.code);
+    total_roundtripped += bp_decoded.len();
+
+    // 6. Fail-closed LAP decoder refusals
+    assert_eq!(decode_one_regalloc(&[]), Err(LapDecodeError::EmptyInput));
+    assert_eq!(decode_one_superopt(&[]), Err(LapDecodeError::EmptyInput));
+    assert_eq!(decode_one_lap(&[]), Err(LapDecodeError::EmptyInput));
+    assert!(matches!(
+        decode_one_regalloc(&[0x48, 0xb8, 0x01, 0x02]),
+        Err(LapDecodeError::UnexpectedEof { .. })
+    ));
+    assert!(matches!(
+        decode_one_lap(&[0xf4]),
+        Err(LapDecodeError::UnknownOpcode { byte: 0xf4, .. })
+    ));
+    // Non-canonical 3-byte VEX where 2-byte VEX applies (vzeroupper encoded with C4 E1 78 77)
+    assert!(matches!(
+        decode_one_superopt(&[0xc4, 0xe1, 0x78, 0x77]),
+        Err(LapDecodeError::NonCanonicalEncoding { .. })
+    ));
+    // High-byte register dh without REX on 0x88 store
+    assert!(matches!(
+        decode_one_regalloc(&[0x88, 0x34, 0x08]),
+        Err(LapDecodeError::NonCanonicalEncoding { .. })
+    ));
+    // EVEX zeroing with k0 (#UD)
+    assert!(matches!(
+        decode_one_lap(&[0x62, 0xf1, 0x7f, 0xc8, 0x6f, 0x14, 0x17]),
+        Err(LapDecodeError::InvalidPrefix { .. })
+    ));
+    // Shift32Imm8 out-of-range shamt > 31 refusal on both encode and decode
+    assert_eq!(
+        Avx2TypedInst::Shift32Imm8 {
+            op: ShiftOp::Shr,
+            dst: Gpr::Rax,
+            shamt: 32,
+        }
+        .encode_to_vec(),
+        Err(X86ExtEncodeError::InvalidShift32Amount { shamt: 32 })
+    );
+    assert!(matches!(
+        decode_one_lap(&[0xc1, 0xe8, 32]),
+        Err(LapDecodeError::InvalidImmediate { .. })
+    ));
+
+    assert!(
+        total_roundtripped >= 8383,
+        "LAP bidirectional roundtrip must cover >= 8383 instructions, got {total_roundtripped}"
+    );
+    eprintln!(
+        "[x86_typed_differential] Adapted LAP Bidirectional PASS: {total_roundtripped}/{total_roundtripped} exact encode->decode->encode roundtrips (including 7 migrated kernel streams)"
+    );
+}
+
+#[test]
+fn lap_zero_raw_x86_emitter_sites() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+
+    // 1. x86_typed.rs must NEVER define a Raw(...) constructor and must have 0 #[allow(...)].
+    let typed_src =
+        std::fs::read_to_string(manifest_dir.join("src/x86_typed.rs")).expect("read x86_typed.rs");
+    let typed_code: String = typed_src
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !typed_code.contains("Raw(") && !typed_code.contains("Raw {"),
+        "x86_typed.rs must NEVER define a Raw(...) constructor"
+    );
+
+    // 2. Zero #[allow(...)] attributes across x86_typed.rs and ALL migrated emitters.
+    for rel in [
+        "src/x86_typed.rs",
+        "src/store_world_regalloc.rs",
+        "src/store_world_superopt.rs",
+        "src/store_world_emit.rs",
+        "src/nssa_call_emit.rs",
+        "src/avx2_emit.rs",
+        "src/literal_find_avx2.rs",
+        "src/bp_o1_dispatch.rs",
+        "src/emit_kernels.rs",
+        "src/unikernel.rs",
+        "src/package_so.rs",
+    ] {
+        let src = std::fs::read_to_string(manifest_dir.join(rel))
+            .unwrap_or_else(|e| panic!("read {rel}: {e}"));
+        assert!(
+            !src.contains("#[allow("),
+            "{rel} must contain ZERO `#[allow(...)]` attributes"
+        );
+    }
+
+    // 3. bp_o1_dispatch.rs: zero raw x86 emit_bytes / emit_u8 / manual patch_rel32 / raw stub bytes
+    let bp_src = std::fs::read_to_string(manifest_dir.join("src/bp_o1_dispatch.rs"))
+        .expect("read bp_o1_dispatch.rs");
+    let bp_prod = &bp_src[..bp_src.find("#[cfg(test)]").unwrap_or(bp_src.len())];
+    for forbidden in [
+        "fn emit_bytes(",
+        "fn emit_u8(",
+        "emit_bytes(&[",
+        "patch_rel32",
+        "struct BranchPatch",
+        "Ok([0xE8,",
+    ] {
+        assert!(
+            !bp_prod.contains(forbidden),
+            "bp_o1_dispatch.rs production code must contain ZERO `{forbidden}`"
+        );
+    }
+
+    // 4. emit_kernels.rs: zero static machine-code byte template arrays in production code
+    let ek_src = std::fs::read_to_string(manifest_dir.join("src/emit_kernels.rs"))
+        .expect("read emit_kernels.rs");
+    let ek_prod = &ek_src[..ek_src.find("#[cfg(test)]").unwrap_or(ek_src.len())];
+    for forbidden in [
+        "const FNV1A_SEG",
+        "const RFC1071_CKSUM_BYTES",
+        "const BYTES_EQ_AVX512_BYTES",
+        "extend_from_slice(&[",
+    ] {
+        assert!(
+            !ek_prod.contains(forbidden),
+            "emit_kernels.rs production code must contain ZERO `{forbidden}`"
+        );
+    }
+
+    // 5. unikernel.rs: zero static VirtIO x86 machine-code byte arrays in production code
+    let uni_src = std::fs::read_to_string(manifest_dir.join("src/unikernel.rs"))
+        .expect("read unikernel.rs");
+    let uni_prod = &uni_src[..uni_src.find("#[cfg(test)]").unwrap_or(uni_src.len())];
+    for forbidden in [
+        "CANONICAL_VIRTIO_RX_CONSUME_BYTES",
+        "CANONICAL_VIRTIO_RX_RECYCLE_BYTES",
+        "CANONICAL_VIRTIO_TX_RECLAIM_BYTES",
+        "CANONICAL_VIRTIO_TX_SUBMIT_BYTES",
+    ] {
+        assert!(
+            !uni_prod.contains(forbidden),
+            "unikernel.rs production code must contain ZERO static raw array `{forbidden}`"
+        );
+    }
+
+    // 6. package_so.rs: zero raw x86 emit_bytes / extend_from_slice(&[0x..]) in production code
+    let pkg_src = std::fs::read_to_string(manifest_dir.join("src/package_so.rs"))
+        .expect("read package_so.rs");
+    let pkg_prod = &pkg_src[..pkg_src.find("#[cfg(test)]").unwrap_or(pkg_src.len())];
+    for forbidden in ["emit_bytes(", "extend_from_slice(&[0x"] {
+        assert!(
+            !pkg_prod.contains(forbidden),
+            "package_so.rs production code must contain ZERO `{forbidden}`"
+        );
+    }
+
+    // 7. Re-assert the 6 Step-7A emitters remain raw-free
+    for (rel, forbiddens) in [
+        (
+            "src/store_world_regalloc.rs",
+            &["patch_rel32", "linked_text_bytes.extend_from_slice"][..],
+        ),
+        (
+            "src/store_world_superopt.rs",
+            &["fn emit_rex(", "fn emit_vex256(", "struct SuperoptCodeStream", "patch_rel32"][..],
+        ),
+        (
+            "src/store_world_emit.rs",
+            &["fn patch_rel32(", "linked_text_bytes.extend_from_slice("][..],
+        ),
+        (
+            "src/nssa_call_emit.rs",
+            &["fn patch_rel32(", "linked_text_bytes.extend_from_slice("][..],
+        ),
+        (
+            "src/avx2_emit.rs",
+            &["AVX2_TEMPLATE_BASE", "AVX512_SEG0", "RESP_INDEX_AVX512_TEMPLATE_BASE"][..],
+        ),
+        (
+            "src/literal_find_avx2.rs",
+            &["LITERAL_FIND_AVX2_TEXT: [u8;"][..],
+        ),
+    ] {
+        let src = std::fs::read_to_string(manifest_dir.join(rel))
+            .unwrap_or_else(|e| panic!("read {rel}: {e}"));
+        let prod = &src[..src.find("#[cfg(test)]").unwrap_or(src.len())];
+        for forbidden in forbiddens {
+            assert!(
+                !prod.contains(forbidden),
+                "{rel} production code must contain ZERO `{forbidden}`"
+            );
+        }
+    }
 }
