@@ -3,13 +3,25 @@ name = "noble-store-core"
 version = "0.1.0"
 edition = "2021"
 publish = false
-description = "Offline-first zero-trust code/proof store core (zero iroh, zero tokio, zero network dependencies)"
+description = "Zero-POSIX #![no_std] + alloc offline-first zero-trust code/proof store core (zero iroh, zero tokio, zero network dependencies)"
+
+[features]
+default = ["std"]
+std = ["blake3/std", "serde/std", "serde_json/std"]
 
 [lints.rust]
 unsafe_code = "forbid"
 
 [dependencies]
-blake3 = "1.5"
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+blake3 = { version = "1.5", default-features = false, features = ["pure"] }
+serde = { version = "1.0", default-features = false, features = ["derive", "alloc"] }
+serde_json = { version = "1.0", default-features = false, features = ["alloc"] }
 noble-verify-core = { path = "../noble-verify-core" }
+
+[[test]]
+name = "step6_store_controls"
+required-features = ["std"]
+
+[[test]]
+name = "zero_trust_auto_opt"
+required-features = ["std"]

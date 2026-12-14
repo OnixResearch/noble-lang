@@ -11,24 +11,25 @@
 //! - Pinned-slot garbage collection (`gc_unreferenced_blobs`)
 //! - Text-hash candidate discovery followed by exact semantic matching (`LocalOfflineStore`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::core::{
-    reject_duplicate_json_keys, AbiId, AuthorId, Blake3Hex32, BlobStorePort, BundleHash,
-    ContractEntry, ContractId, CoreError, DocIndexEntry, DocIndexPort, DocKey, ImplBundle,
-    ImplCandidateRef, ProofContextId, SemanticMatchQuery, SpecId, SwImportIdHex, TextHash,
-    VerifiedImplSlot, MAX_BUNDLE_BYTES, MAX_CONTRACT_ENTRY_BYTES,
+    reject_duplicate_json_keys, validate_and_bind_linked_layout, AbiId, AuthorId, Blake3Hex32,
+    BlobStorePort, BundleHash, ContractEntry, ContractId, CoreError, DocIndexEntry, DocIndexPort,
+    DocKey, ImplBundle, ImplCandidateRef, LinkedLayoutSpec, ProofContextId, SemanticMatchQuery,
+    SpecId, SwImportIdHex, TextHash, VerifiedImplSlot, MAX_BUNDLE_BYTES, MAX_CONTRACT_ENTRY_BYTES,
 };
 use crate::fs_slot::{
     atomic_write_via_nofollow_temp, is_pid_alive, next_atomic_write_seq, parse_tmp_pid,
-    read_regular_file_nofollow, reject_symlink_in_path, resolve_out_dir_path,
-    verify_existing_dir_no_symlinks, write_new_nofollow_temp_mode, AtomicFsSlotTable,
-    ReadRegularFileError,
+    persist_verified_slot_to_dir, read_regular_file_nofollow, reject_symlink_in_path,
+    resolve_out_dir_path, verify_existing_dir_no_symlinks, write_new_nofollow_temp_mode,
+    AtomicFsSlotTable, ReadRegularFileError,
 };
+use crate::storage_port::{ContractStoreEntry, SlotStoragePort, StoreError};
 
 /// Hard capacity cap on persisted blobs in `DiskBlobStore`.
 pub const MAX_DISK_BLOBS: usize = 4096;
@@ -40,6 +41,8 @@ pub const MAX_DOC_RECORD_BYTES: usize = 8 * 1024;
 pub const MAX_DISK_CONTRACTS: usize = 4096;
 /// Hard cap on persisted `impl/` candidate discovery records scanned.
 pub const MAX_DISK_IMPL_CANDIDATES: usize = 4096;
+/// Hard cap on active slots tracked by `LocalOfflineStore` via `SlotStoragePort`.
+pub const MAX_DISK_SLOTS: usize = 4096;
 
 const DISK_DOC_KEY_DOMAIN: &[u8] = b"noble-disk-doc/v1\0";
 const IMPL_CANDIDATE_KEY_DOMAIN: &[u8] = b"noble-impl-candidate/v1\0";
@@ -725,6 +728,7 @@ pub struct LocalOfflineStore {
     layout: DataDirLayout,
     blobs: DiskBlobStore,
     docs: DiskDocIndex,
+    active_slots: BTreeMap<AbiId, VerifiedImplSlot>,
 }
 
 impl LocalOfflineStore {
@@ -736,6 +740,7 @@ impl LocalOfflineStore {
             layout,
             blobs,
             docs,
+            active_slots: BTreeMap::new(),
         })
     }
 
@@ -1032,6 +1037,130 @@ impl LocalOfflineStore {
     }
 }
 
+impl SlotStoragePort for LocalOfflineStore {
+    fn put_contract(&mut self, entry: &ContractStoreEntry) -> Result<(), StoreError> {
+        if let Some(existing) = self.get_contract(entry.contract_id())? {
+            if &existing == entry {
+                return Ok(());
+            }
+            return Err(StoreError::ContractAlreadyFrozenConflict {
+                contract_id: entry.contract_id().clone(),
+                existing_blake3: existing.entry_blake3().clone(),
+                incoming_blake3: entry.entry_blake3().clone(),
+            });
+        }
+        let author = AuthorId::parse("local-storage-port")?;
+        let _blob_hash = self.write_contract(author, entry)?;
+        Ok(())
+    }
+
+    fn get_contract(
+        &self,
+        contract_id: &ContractId,
+    ) -> Result<Option<ContractStoreEntry>, StoreError> {
+        let mut found: Option<ContractStoreEntry> = None;
+        for entry in self.list_contracts()? {
+            if entry.contract_id() == contract_id {
+                if let Some(prev) = &found {
+                    if prev != &entry {
+                        return Err(StoreError::ContractAlreadyFrozenConflict {
+                            contract_id: contract_id.clone(),
+                            existing_blake3: prev.entry_blake3().clone(),
+                            incoming_blake3: entry.entry_blake3().clone(),
+                        });
+                    }
+                } else {
+                    found = Some(entry);
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    fn put_blob_verified(
+        &mut self,
+        expected_digest: &Blake3Hex32,
+        bytes: &[u8],
+    ) -> Result<(), StoreError> {
+        if bytes.len() > MAX_BUNDLE_BYTES {
+            return Err(StoreError::BlobTooLarge {
+                actual: bytes.len(),
+                max: MAX_BUNDLE_BYTES,
+            });
+        }
+        let actual = Blake3Hex32::of_bytes(bytes);
+        if &actual != expected_digest {
+            return Err(StoreError::BlobDigestMismatch {
+                expected: expected_digest.clone(),
+                actual,
+            });
+        }
+        let stored = self.blobs.put_blob(bytes)?;
+        if stored.as_digest() != expected_digest {
+            return Err(StoreError::BlobDigestMismatch {
+                expected: expected_digest.clone(),
+                actual: stored.as_digest().clone(),
+            });
+        }
+        Ok(())
+    }
+
+    fn get_blob(&self, digest: &Blake3Hex32) -> Result<Option<Vec<u8>>, StoreError> {
+        let hash = BundleHash::from_digest(digest.clone());
+        if !self.blobs.contains_blob(&hash)? {
+            return Ok(None);
+        }
+        let bytes = self.blobs.get_blob(&hash, MAX_BUNDLE_BYTES)?;
+        let actual = Blake3Hex32::of_bytes(&bytes);
+        if &actual != digest {
+            return Err(StoreError::BlobDigestMismatch {
+                expected: digest.clone(),
+                actual,
+            });
+        }
+        Ok(Some(bytes))
+    }
+
+    fn read_active_slot(&self, abi_id: &AbiId) -> Result<Option<VerifiedImplSlot>, StoreError> {
+        Ok(self.active_slots.get(abi_id).cloned())
+    }
+
+    fn commit_slot_atomic(&mut self, slot: VerifiedImplSlot) -> Result<(), StoreError> {
+        let actual = Blake3Hex32::of_bytes(slot.artifact_bytes());
+        if &actual != slot.artifact_blake3() {
+            return Err(StoreError::BlobDigestMismatch {
+                expected: slot.artifact_blake3().clone(),
+                actual,
+            });
+        }
+        let abi_id = slot.abi_id().clone();
+        if !self.active_slots.contains_key(&abi_id) && self.active_slots.len() >= MAX_DISK_SLOTS {
+            return Err(StoreError::CapacityExceeded {
+                kind: "slots",
+                max: MAX_DISK_SLOTS,
+            });
+        }
+
+        let persistence_layout = LinkedLayoutSpec {
+            image_capacity_bytes: u64::MAX,
+            required_alignment: 1,
+            reserved_peer_intervals: Vec::new(),
+            optional_fragments: None,
+        };
+        let receipt = validate_and_bind_linked_layout(&slot, &persistence_layout)?;
+        let is_active_artifact = self
+            .active_slots
+            .get(&abi_id)
+            .is_some_and(|cur| cur.artifact_blake3() == slot.artifact_blake3());
+
+        persist_verified_slot_to_dir(self.layout.slots_dir(), &slot, &receipt, is_active_artifact)
+            .map_err(StoreError::Storage)?;
+
+        self.active_slots.insert(abi_id, slot);
+        Ok(())
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Pinned-Slot Garbage Collection (`gc_unreferenced_blobs`)
 // ---------------------------------------------------------------------------
@@ -1230,4 +1359,269 @@ pub fn gc_unreferenced_blobs(
         stale_tmps_deleted,
         reclaimed_bytes,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use noble_verify_core::evidence::{
+        AdapterSoundnessMeta, CallerVisibleMemoryObligations, ConsumerAdmissionPolicy,
+        EntryPreconditionWitness, EstablishedProperties, EvidenceIdentities, ExecutionModel,
+        LeakagePolicyEvidence, LeakagePolicyKind, ProofScope, PropertyStatus, ReleaseProfile,
+        ResearchEvidence, ResourceObserverKind, SpecAgreementEvidence, StackInitialStateAssumption,
+        TheoremRef,
+    };
+    use noble_verify_core::resource_bound::{
+        AccountingRule, BoundExpr, InputDomain, ProvenBound, ResourceEvidence, ResourceUnit,
+    };
+
+    use crate::core::{
+        AdmissionReceipt, CalleeBindingParams, CalleeBindingRecord, CertifiedCheckerMetadata,
+        ContractEntryParams, ImplBundleParams, IsaTarget, PeakStackBinding, SelectionBasis,
+        SlotSelectionPolicy, SwapOutcome,
+    };
+    use crate::storage_port::ZeroTrustSlotController;
+
+    static DISK_PORT_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    fn temp_store_dir(label: &str) -> PathBuf {
+        let seq = DISK_PORT_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "noble-store-port-disk-{label}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn mint_disk_receipt(
+        bundle: &ImplBundle,
+        steps: u64,
+        stack_bytes: u64,
+    ) -> AdmissionReceipt {
+        let checker = *blake3::hash(b"disk-slot-port-checker/v1").as_bytes();
+        let policy = ConsumerAdmissionPolicy::strict(checker).expect("strict policy");
+        let const_dom = InputDomain::new("const", BTreeMap::new()).expect("domain");
+        let step_bound = ProvenBound::new(
+            ResourceUnit::InclusiveNativeInstructions,
+            const_dom.clone(),
+            BoundExpr::Const(steps),
+            ExecutionModel::X86_64StoreWorld,
+            AccountingRule::InclusiveNativeInsnCount,
+            "DiskPort.step",
+        )
+        .expect("step bound");
+        let stack_bound = ProvenBound::new(
+            ResourceUnit::StackBytes,
+            const_dom,
+            BoundExpr::Const(stack_bytes),
+            ExecutionModel::X86_64StoreWorld,
+            AccountingRule::StaticPeakStackBytes,
+            "DiskPort.stack",
+        )
+        .expect("stack bound");
+        let thm = |n: &str| {
+            TheoremRef::new("DiskPort", n, *blake3::hash(n.as_bytes()).as_bytes()).expect("thm")
+        };
+        let spec_bytes = *bundle.spec_id().as_digest().as_bytes();
+        let art_bytes = *bundle.artifact_blake3().as_bytes();
+        let stmt = *blake3::hash(&[spec_bytes.as_slice(), art_bytes.as_slice()].concat()).as_bytes();
+        let auth = policy.mint_verified_authority(stmt).expect("authority");
+        let ev = ResearchEvidence::new(
+            EvidenceIdentities {
+                kernel_name: "disk_port_kernel".to_string(),
+                artifact_blake3: art_bytes,
+                source_ssa_blake3: *blake3::hash(b"disk_port_ssa").as_bytes(),
+                spec_id: Some(spec_bytes),
+                checker_digest: checker,
+                statement_authority: auth,
+            },
+            ExecutionModel::X86_64StoreWorld,
+            ProofScope::UnboundedSymbolic,
+            AdapterSoundnessMeta {
+                stack_mem_initial: StackInitialStateAssumption::ArbitraryStackMem0,
+                entry_precondition: EntryPreconditionWitness::Inhabited(thm("entry")),
+                resource_observer: ResourceObserverKind::ConcreteComputable,
+            },
+            EstablishedProperties {
+                return_value: PropertyStatus::Established(thm("ret")),
+                final_memory: CallerVisibleMemoryObligations {
+                    output_bytes_match_source: PropertyStatus::Established(thm("out")),
+                    preservation_outside_write_footprint: PropertyStatus::Established(thm("frame")),
+                    private_frame_extent: PropertyStatus::Established(thm("priv")),
+                    stack_safety: PropertyStatus::Established(thm("stack")),
+                    return_slot_integrity: PropertyStatus::Established(thm("retslot")),
+                    region_frame_disjointness: PropertyStatus::Established(thm("disj")),
+                    stack_bound: PropertyStatus::Established(stack_bound.clone()),
+                },
+                spec_agreement: PropertyStatus::Established(SpecAgreementEvidence {
+                    spec_id: spec_bytes,
+                    behavioral_spec_ref: thm("spec"),
+                }),
+                termination: PropertyStatus::Established(thm("term")),
+                execution_bound: ResourceEvidence::proven(step_bound),
+                access_safety: PropertyStatus::Established(thm("access")),
+                abi_restoration: PropertyStatus::Established(thm("abi")),
+                leakage: Some(LeakagePolicyEvidence {
+                    policy: LeakagePolicyKind::ConstantTimeFullMicroarchFence,
+                    theorem_ref: thm("ct"),
+                }),
+            },
+        )
+        .expect("evidence");
+        let cap = policy
+            .authorize(&ev, ReleaseProfile::SecretHandlingExecution)
+            .expect("authorize");
+        let callee_binding = CalleeBindingRecord::new(CalleeBindingParams {
+            entry_precondition: "SWEntryPreSat diskPort".to_string(),
+            target_offset: 0,
+            callee_bytes_blake3: bundle.artifact_blake3().clone(),
+            contract_id: bundle.contract_id().clone(),
+            exec_fn: "ExecStoreWorldLinked".to_string(),
+            peak_stack_fn: PeakStackBinding::new("peakStackSWLinkedCalleeInclusiveFn", stack_bytes)
+                .expect("peak stack"),
+            transitive_deps: Vec::new(),
+        })
+        .expect("callee binding");
+        AdmissionReceipt::from_capability(
+            &cap,
+            CertifiedCheckerMetadata {
+                spec_id: bundle.spec_id().clone(),
+                contract_id: bundle.contract_id().clone(),
+                abi_id: bundle.abi_id().clone(),
+                bundle_blake3: bundle.bundle_blake3().clone(),
+                required_isa: bundle.isa_required(),
+                proven_stack_bound: stack_bound,
+                callee_binding,
+                checker_summary: "disk-port-certified".to_string(),
+            },
+        )
+        .expect("receipt")
+    }
+
+    #[test]
+    fn local_offline_store_implements_slot_storage_port_with_controller() {
+        let root = temp_store_dir("controller-e2e");
+        let store = LocalOfflineStore::open(root.clone()).expect("open local store");
+
+        let spec_id = SpecId::from_digest(Blake3Hex32::of_bytes(b"disk-port-spec"));
+        let contract_id = ContractId::from_digest(Blake3Hex32::of_bytes(b"disk-port-contract"));
+        let abi_id = AbiId::from_digest(Blake3Hex32::of_bytes(b"disk-port-abi"));
+        let contract = ContractEntry::build(ContractEntryParams {
+            spec_id: spec_id.clone(),
+            contract_id: contract_id.clone(),
+            abi_id: abi_id.clone(),
+            sw_import_id: SwImportIdHex::from_digest(Blake3Hex32::of_bytes(b"disk-port-sw")),
+            proof_context_id: ProofContextId::from_digest(Blake3Hex32::of_bytes(b"disk-port-ctx")),
+            isa_required: IsaTarget::X86_64Baseline,
+            max_stack_bytes: 256,
+            required_leakage_policy: Some(LeakagePolicyKind::ConstantTimeFullMicroarchFence),
+        })
+        .expect("contract");
+
+        let mut policy = SlotSelectionPolicy::with_stack_limit(256);
+        policy.required_contract_id = Some(contract_id.clone());
+        policy.required_abi_id = Some(abi_id.clone());
+        policy.required_leakage_policy = Some(LeakagePolicyKind::ConstantTimeFullMicroarchFence);
+
+        let mut controller = ZeroTrustSlotController::with_default_layout(store, policy);
+        controller.freeze_contract(&contract).expect("freeze contract on disk");
+        assert_eq!(
+            controller.get_contract(&contract_id).expect("read frozen contract"),
+            Some(contract)
+        );
+
+        // Tampered blob rejected fail-closed before touching disk.
+        let blob_bytes = b"verified-disk-blob".to_vec();
+        let blob_digest = Blake3Hex32::of_bytes(&blob_bytes);
+        let err = controller
+            .store_blob_verified(&blob_digest, b"tampered-disk-blob")
+            .expect_err("tampered blob must fail closed");
+        assert!(matches!(
+            err,
+            StoreError::BlobDigestMismatch {
+                expected: _,
+                actual: _,
+            }
+        ));
+        assert_eq!(controller.load_blob(&blob_digest).expect("not stored"), None);
+
+        // Admit impl_v1 (100 steps) then hot-swap to impl_v2 (40 steps).
+        let v1_bundle = ImplBundle::build(ImplBundleParams {
+            spec_id: spec_id.clone(),
+            contract_id: contract_id.clone(),
+            abi_id: abi_id.clone(),
+            isa_required: IsaTarget::X86_64Baseline,
+            claimed_step_bound: 100,
+            claimed_stack_bytes: 128,
+            artifact_bytes: vec![0x90u8; 20],
+            witness_payload: "v1".to_string(),
+        })
+        .expect("v1 bundle");
+        let v1_rcpt = mint_disk_receipt(&v1_bundle, 100, 128);
+        let out_v1 = controller
+            .admit_verified_bundle(v1_bundle, v1_rcpt, None)
+            .expect("install v1");
+        assert!(matches!(
+            out_v1,
+            SwapOutcome::InstalledInitial {
+                abi_id: _,
+                artifact_blake3: _,
+                artifact_len: 20,
+                proven_step_bound_at_min: 100,
+                proven_stack_bytes: 128,
+                installed_receipt: _,
+            }
+        ));
+
+        let v2_bytes = vec![0xc3u8; 12];
+        let v2_bundle = ImplBundle::build(ImplBundleParams {
+            spec_id,
+            contract_id,
+            abi_id: abi_id.clone(),
+            isa_required: IsaTarget::X86_64Avx2,
+            claimed_step_bound: 40,
+            claimed_stack_bytes: 96,
+            artifact_bytes: v2_bytes.clone(),
+            witness_payload: "v2".to_string(),
+        })
+        .expect("v2 bundle");
+        let v2_art = v2_bundle.artifact_blake3().clone();
+        let v2_rcpt = mint_disk_receipt(&v2_bundle, 40, 96);
+        let out_v2 = controller
+            .admit_verified_bundle(v2_bundle, v2_rcpt, None)
+            .expect("hot-swap v2");
+        assert!(matches!(
+            out_v2,
+            SwapOutcome::HotSwapped {
+                abi_id: _,
+                previous_artifact: _,
+                previous_artifact_len: 20,
+                new_artifact: _,
+                new_artifact_len: 12,
+                basis: SelectionBasis::ProvenStepBoundStrictlyTighter,
+                installed_receipt: _,
+            }
+        ));
+
+        // Verify disk blob & crash-recovery slot integrity via AtomicFsSlotTable!
+        assert_eq!(
+            controller.load_blob(&v2_art).expect("load v2 blob"),
+            Some(v2_bytes)
+        );
+        let slots_dir = controller.storage().layout().slots_dir().to_path_buf();
+        let recovery = AtomicFsSlotTable::new(slots_dir)
+            .expect("open slot table")
+            .recover_slot_dir()
+            .expect("recover slot dir");
+        assert_eq!(recovery.torn_slot_files.len(), 0);
+        assert_eq!(recovery.valid_committed_slots.len(), 1);
+        assert_eq!(recovery.valid_committed_slots[0].abi_id, abi_id);
+        assert_eq!(recovery.valid_committed_slots[0].artifact_blake3, v2_art);
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

@@ -17,8 +17,13 @@
 //!      `HeuristicBenchmark` for incomparable/crossing ties)
 //!   3. Binding (linked layout validation + fresh artifact-bound `InstalledSlotReceipt`).
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
+use alloc::boxed::Box;
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+use core::fmt;
 
 use noble_verify_core::evidence::{
     AdmissionCapability, AdmissionSlotBinding, AdmittedTargetModel, EstablishedProperties,
@@ -566,7 +571,7 @@ impl fmt::Display for CoreError {
     }
 }
 
-impl std::error::Error for CoreError {}
+impl core::error::Error for CoreError {}
 
 // ---------------------------------------------------------------------------
 // Strict duplicate-key JSON pre-validator (Invariant #13: Whole-Input Parser Exhaustion)
@@ -575,7 +580,7 @@ impl std::error::Error for CoreError {}
 /// Rejects any JSON document containing duplicate object keys at any nesting level,
 /// trailing garbage, or nesting deeper than `MAX_JSON_DEPTH`.
 pub fn reject_duplicate_json_keys(input: &[u8]) -> Result<(), CoreError> {
-    let text = std::str::from_utf8(input)
+    let text = core::str::from_utf8(input)
         .map_err(|e| CoreError::MalformedJson(format!("invalid UTF-8: {e}")))?;
     let bytes = text.as_bytes();
     let mut pos = 0usize;
@@ -2342,9 +2347,15 @@ pub fn select_preferred_slot(
             }
             Ok(try_heuristic_tiebreak(policy, current, candidate))
         }
-        Ok(BoundOrder::IncomparableCrossing { .. }) | Err(_) => {
-            Ok(try_heuristic_tiebreak(policy, current, candidate))
-        }
+        Ok(BoundOrder::IncomparableCrossing {
+            lhs_smaller_at: _,
+            rhs_smaller_at: _,
+            lhs_at_first: _,
+            rhs_at_first: _,
+            lhs_at_second: _,
+            rhs_at_second: _,
+        })
+        | Err(_) => Ok(try_heuristic_tiebreak(policy, current, candidate)),
     }
 }
 

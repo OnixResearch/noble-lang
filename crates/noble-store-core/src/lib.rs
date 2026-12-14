@@ -1,7 +1,11 @@
+#![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
-//! Offline-First Zero-Trust Code/Proof Store Core (`noble-store-core`).
+//! Zero-POSIX Offline-First Zero-Trust Code/Proof Store Core (`noble-store-core`).
 //!
-//! Zero `iroh`, zero `tokio`, zero networking dependencies.
+//! Compiles cleanly in `#![no_std]` + `alloc` for bare-metal targets (`x86_64-unknown-none`,
+//! `aarch64-unknown-none`) with ZERO `libc`, ZERO `nix`, ZERO `rustix`, ZERO `iroh`, ZERO
+//! `tokio`, and ZERO networking dependencies. Enable the optional `std` feature (enabled by
+//! default) for host-filesystem persistence (`fs_slot` and `local_disk`).
 //!
 //! Structural guarantees:
 //! - Slot admission (`VerifiedImplSlot::admit`) requires a sealed `AdmissionReceipt`
@@ -10,12 +14,18 @@
 //! - Preserves all 6 hostile-store consumer-owned callee bindings (`entry_precondition`,
 //!   `target_offset`, `callee_bytes_blake3`, `contract_id`, `exec_fn`, `peak_stack_fn` > 0)
 //!   plus transitive dependency compatibility checks.
-//! - Live `contract/` and `impl/` directory entries with text-hash candidate discovery
-//!   followed by exact semantic matching (`sw_import_id`, `contract_id`, `abi_id`, `proof_context_id`).
+//! - Hexagonal `SlotStoragePort` strictly over typed keys (`ContractId`, `AbiId`, `Blake3Hex32`)
+//!   with pure `#![no_std]` `InMemorySlotStorage` and `ZeroTrustSlotController<S>`.
 //! - 3-step selection (Eligibility -> Preference via `compare_bounds` / explicit zero-proof
 //!   `HeuristicBenchmark` -> Layout Binding + fresh artifact-bound receipt) enforced identically
-//!   in both `InMemorySlotTable` and `AtomicFsSlotTable`.
+//!   across `InMemorySlotTable`, `ZeroTrustSlotController`, and `AtomicFsSlotTable`.
+
+extern crate alloc;
 
 pub mod core;
+pub mod storage_port;
+
+#[cfg(feature = "std")]
 pub mod fs_slot;
+#[cfg(feature = "std")]
 pub mod local_disk;

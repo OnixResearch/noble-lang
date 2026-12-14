@@ -710,118 +710,133 @@ impl AtomicFsSlotTable {
         installed_receipt: &InstalledSlotReceipt,
     ) -> Result<(), String> {
         let seq = ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
-        self.persist_slot_atomically_with_seq(slot, installed_receipt, seq)
-    }
-
-    fn persist_slot_atomically_with_seq(
-        &self,
-        slot: &VerifiedImplSlot,
-        installed_receipt: &InstalledSlotReceipt,
-        seq: u64,
-    ) -> Result<(), String> {
-        verify_existing_dir_no_symlinks(&self.out_dir).map_err(|e| e.to_string())?;
-        let pid = std::process::id();
-        let abi_hex = slot.abi_id().to_hex();
-        let art_hex = slot.artifact_blake3().to_hex();
-        let artifact_filename = format!("{abi_hex}.{art_hex}.artifact.bin");
-        let artifact_dest = self.out_dir.join(&artifact_filename);
-
-        let artifact_existed_before = match fs::symlink_metadata(&artifact_dest) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err(format!(
-                        "content-addressed artifact destination `{}` is a symlink (rejected fail-closed)",
-                        artifact_dest.display()
-                    ));
-                }
-                true
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-            Err(e) => {
-                return Err(format!(
-                    "stat artifact destination `{}`: {e}",
-                    artifact_dest.display()
-                ));
-            }
-        };
         let is_active_artifact = self
             .inner
             .current_slot(slot.abi_id())
             .is_some_and(|cur| cur.artifact_blake3() == slot.artifact_blake3());
-
-        // Step 1: Persist immutable content-addressed artifact first via create_new + O_NOFOLLOW.
-        let artifact_tmp = self
-            .out_dir
-            .join(format!(".{abi_hex}.{art_hex}.artifact.bin.tmp.{pid}.{seq}"));
-        atomic_write_via_nofollow_temp(&artifact_tmp, &artifact_dest, slot.artifact_bytes())?;
-
-        // Step 2: Re-verify out_dir and atomically commit `<abi_id>.slot.json` as sole commit point.
-        let commit_res = (|| -> Result<(), String> {
-            verify_existing_dir_no_symlinks(&self.out_dir).map_err(|e| e.to_string())?;
-            let receipt_json = serde_json::json!({
-                "schema": SLOT_RECEIPT_SCHEMA_V2,
-                "status": "admitted_live_replayed",
-                "spec_id": slot.spec_id().to_hex(),
-                "contract_id": slot.contract_id().to_hex(),
-                "abi_id": abi_hex,
-                "artifact_blake3": art_hex,
-                "artifact_filename": artifact_filename,
-                "bundle_blake3": slot.bundle_blake3().to_hex(),
-                "isa_required": slot.isa_required(),
-                "execution_model": slot.execution_model().label(),
-                "checker_digest": slot.checker_digest().to_hex(),
-                "capability_blake3": installed_receipt.capability_blake3().to_hex(),
-                "step_bound": slot.proven_step_bound_at_min(),
-                "step_bound_unit": slot.proven_step_bound().unit().as_str(),
-                "step_bound_expr_json": slot.proven_step_bound().expr().to_canonical_json(),
-                "stack_bytes": slot.proven_stack_bytes(),
-                "artifact_len": slot.artifact_bytes().len(),
-                "target_offset": installed_receipt.target_offset(),
-                "exec_fn": slot.callee_binding().exec_fn(),
-                "peak_stack_fn": slot.callee_binding().peak_stack_fn().fn_name(),
-                "layout_binding_blake3": installed_receipt.layout_binding_blake3().to_hex(),
-                "slot_receipt_blake3": installed_receipt.slot_receipt_blake3().to_hex(),
-                "checker_summary": slot.checker_summary(),
-            });
-            let receipt_bytes = serde_json::to_vec_pretty(&receipt_json)
-                .map_err(|e| format!("serialize slot receipt: {e}"))?;
-
-            let receipt_dest = self.receipt_path(slot.abi_id());
-            match fs::symlink_metadata(&receipt_dest) {
-                Ok(meta) if meta.file_type().is_symlink() => {
-                    return Err(format!(
-                        "slot receipt destination `{}` is a symlink (rejected fail-closed)",
-                        receipt_dest.display()
-                    ));
-                }
-                Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => {
-                    return Err(format!(
-                        "stat slot receipt destination `{}`: {e}",
-                        receipt_dest.display()
-                    ));
-                }
-            }
-            let receipt_tmp = self
-                .out_dir
-                .join(format!(".{abi_hex}.slot.json.tmp.{pid}.{seq}"));
-            atomic_write_via_nofollow_temp(&receipt_tmp, &receipt_dest, &receipt_bytes)
-        })();
-
-        if let Err(err) = commit_res {
-            if !is_active_artifact && !artifact_existed_before {
-                if let Err(cleanup_err) = fs::remove_file(&artifact_dest) {
-                    return Err(format!(
-                        "{err} (artifact rollback also failed: {cleanup_err})"
-                    ));
-                }
-            }
-            return Err(err);
-        }
-
-        Ok(())
+        persist_verified_slot_to_dir_with_seq(
+            &self.out_dir,
+            slot,
+            installed_receipt,
+            is_active_artifact,
+            seq,
+        )
     }
+}
+
+/// Atomically persist `<out_dir>/<abi_id>.<artifact_blake3>.artifact.bin` and commit
+/// `<out_dir>/<abi_id>.slot.json` via `create_new(true)` + `O_NOFOLLOW` temp files.
+pub(crate) fn persist_verified_slot_to_dir(
+    out_dir: &Path,
+    slot: &VerifiedImplSlot,
+    installed_receipt: &InstalledSlotReceipt,
+    is_active_artifact: bool,
+) -> Result<(), String> {
+    let seq = ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    persist_verified_slot_to_dir_with_seq(out_dir, slot, installed_receipt, is_active_artifact, seq)
+}
+
+fn persist_verified_slot_to_dir_with_seq(
+    out_dir: &Path,
+    slot: &VerifiedImplSlot,
+    installed_receipt: &InstalledSlotReceipt,
+    is_active_artifact: bool,
+    seq: u64,
+) -> Result<(), String> {
+    verify_existing_dir_no_symlinks(out_dir).map_err(|e| e.to_string())?;
+    let pid = std::process::id();
+    let abi_hex = slot.abi_id().to_hex();
+    let art_hex = slot.artifact_blake3().to_hex();
+    let artifact_filename = format!("{abi_hex}.{art_hex}.artifact.bin");
+    let artifact_dest = out_dir.join(&artifact_filename);
+
+    let artifact_existed_before = match fs::symlink_metadata(&artifact_dest) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "content-addressed artifact destination `{}` is a symlink (rejected fail-closed)",
+                    artifact_dest.display()
+                ));
+            }
+            true
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
+            return Err(format!(
+                "stat artifact destination `{}`: {e}",
+                artifact_dest.display()
+            ));
+        }
+    };
+
+    // Step 1: Persist immutable content-addressed artifact first via create_new + O_NOFOLLOW.
+    let artifact_tmp = out_dir.join(format!(".{abi_hex}.{art_hex}.artifact.bin.tmp.{pid}.{seq}"));
+    atomic_write_via_nofollow_temp(&artifact_tmp, &artifact_dest, slot.artifact_bytes())?;
+
+    // Step 2: Re-verify out_dir and atomically commit `<abi_id>.slot.json` as sole commit point.
+    let commit_res = (|| -> Result<(), String> {
+        verify_existing_dir_no_symlinks(out_dir).map_err(|e| e.to_string())?;
+        let receipt_json = serde_json::json!({
+            "schema": SLOT_RECEIPT_SCHEMA_V2,
+            "status": "admitted_live_replayed",
+            "spec_id": slot.spec_id().to_hex(),
+            "contract_id": slot.contract_id().to_hex(),
+            "abi_id": abi_hex,
+            "artifact_blake3": art_hex,
+            "artifact_filename": artifact_filename,
+            "bundle_blake3": slot.bundle_blake3().to_hex(),
+            "isa_required": slot.isa_required(),
+            "execution_model": slot.execution_model().label(),
+            "checker_digest": slot.checker_digest().to_hex(),
+            "capability_blake3": installed_receipt.capability_blake3().to_hex(),
+            "step_bound": slot.proven_step_bound_at_min(),
+            "step_bound_unit": slot.proven_step_bound().unit().as_str(),
+            "step_bound_expr_json": slot.proven_step_bound().expr().to_canonical_json(),
+            "stack_bytes": slot.proven_stack_bytes(),
+            "artifact_len": slot.artifact_bytes().len(),
+            "target_offset": installed_receipt.target_offset(),
+            "exec_fn": slot.callee_binding().exec_fn(),
+            "peak_stack_fn": slot.callee_binding().peak_stack_fn().fn_name(),
+            "layout_binding_blake3": installed_receipt.layout_binding_blake3().to_hex(),
+            "slot_receipt_blake3": installed_receipt.slot_receipt_blake3().to_hex(),
+            "checker_summary": slot.checker_summary(),
+        });
+        let receipt_bytes = serde_json::to_vec_pretty(&receipt_json)
+            .map_err(|e| format!("serialize slot receipt: {e}"))?;
+
+        let receipt_dest = out_dir.join(format!("{abi_hex}.slot.json"));
+        match fs::symlink_metadata(&receipt_dest) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!(
+                    "slot receipt destination `{}` is a symlink (rejected fail-closed)",
+                    receipt_dest.display()
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!(
+                    "stat slot receipt destination `{}`: {e}",
+                    receipt_dest.display()
+                ));
+            }
+        }
+        let receipt_tmp = out_dir.join(format!(".{abi_hex}.slot.json.tmp.{pid}.{seq}"));
+        atomic_write_via_nofollow_temp(&receipt_tmp, &receipt_dest, &receipt_bytes)
+    })();
+
+    if let Err(err) = commit_res {
+        if !is_active_artifact && !artifact_existed_before {
+            if let Err(cleanup_err) = fs::remove_file(&artifact_dest) {
+                return Err(format!(
+                    "{err} (artifact rollback also failed: {cleanup_err})"
+                ));
+            }
+        }
+        return Err(err);
+    }
+
+    Ok(())
 }
 
 impl SlotTablePort for AtomicFsSlotTable {
