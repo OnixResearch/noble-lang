@@ -41,6 +41,11 @@ use core::fmt;
 
 #[cfg(feature = "std")]
 mod loader_view;
+pub mod baremetal_hotswap;
+pub use baremetal_hotswap::{
+    BareMetalAdmissionLoader, BareMetalHotSwapReceipt, BareMetalHotswapError,
+    BareMetalHotswapErrorKind, BareMetalWxDispatcher, ManagedWxSlot, VerifiedBareMetalCodeImage,
+};
 pub mod npkg;
 pub use npkg::*;
 

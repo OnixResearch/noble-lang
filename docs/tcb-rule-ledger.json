@@ -658,7 +658,7 @@
     },
     {
       "path": "crates/noble-pcc-elf-core/src/lib.rs",
-      "max_prod_loc": 11,
+      "max_prod_loc": 12,
       "tier": "verus_elf_core_bedrock"
     },
     {
@@ -692,8 +692,13 @@
       "tier": "verus_elf_core_bedrock"
     },
     {
+      "path": "crates/noble-pcc-elf-core/src/wx_hotswap_core.rs",
+      "max_prod_loc": 725,
+      "tier": "verus_elf_core_bedrock"
+    },
+    {
       "path": "crates/noble-pcc-core/src/lib.rs",
-      "max_prod_loc": 33,
+      "max_prod_loc": 37,
       "tier": "verus_core_bedrock"
     },
     {

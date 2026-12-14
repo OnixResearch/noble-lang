@@ -8,6 +8,7 @@ pub mod extent_math;
 pub mod interval_math;
 pub mod linked_window_core;
 pub mod npkg_header_core;
+pub mod wx_hotswap_core;
 
 #[cfg(test)]
 #[cfg(not(verus_keep_ghost))]
@@ -322,6 +323,101 @@ mod tests {
         assert_eq!(
             check_three_region_call_geometry(overlap_geom),
             Err(ExtentCoreError::RegionOverlap)
+        );
+    }
+
+    #[test]
+    fn wx_hotswap_core_state_machine_disjointness_and_fail_closed_controls() {
+        use crate::wx_hotswap_core::{
+            wx_begin_stage, wx_can_execute, wx_commit_hotswap, wx_mark_tlb_flushed,
+            wx_seal_rx_after_verify, PagePermState, WxHotswapError, WxPageSlot, WX_MAX_PAGES,
+            WX_PAGE_SIZE_4K,
+        };
+
+        // Geometry edge cases
+        assert_eq!(wx_begin_stage(0, 1, 16, 1), Err(WxHotswapError::NullBaseVaddr));
+        assert_eq!(
+            wx_begin_stage(0x1001, 1, 16, 1),
+            Err(WxHotswapError::UnalignedBaseVaddr)
+        );
+        assert_eq!(wx_begin_stage(0x1000, 0, 16, 1), Err(WxHotswapError::ZeroPages));
+        assert_eq!(wx_begin_stage(0x1000, 1, 0, 1), Err(WxHotswapError::EmptyCode));
+        assert_eq!(
+            wx_begin_stage(0x1000, WX_MAX_PAGES + 1, 16, 1),
+            Err(WxHotswapError::RangeSizeOverflow)
+        );
+        assert_eq!(
+            wx_begin_stage(u64::MAX - (WX_PAGE_SIZE_4K - 1), 2, 16, 1),
+            Err(WxHotswapError::RangeEndOverflow)
+        );
+        assert_eq!(
+            wx_begin_stage(0x1000, 1, WX_PAGE_SIZE_4K + 1, 1),
+            Err(WxHotswapError::CodeExceedsPages)
+        );
+
+        // Happy path: gen 1 -> gen 2 on adjacent disjoint pages
+        let s1 = wx_begin_stage(0x10_0000, 2, 5000, 1).expect("stage gen 1");
+        assert_eq!(s1.perm, PagePermState::RwNx);
+        assert_eq!(wx_can_execute(s1), Err(WxHotswapError::InvalidPermissionState));
+        assert_eq!(
+            wx_seal_rx_after_verify(s1, false, true),
+            Err(WxHotswapError::AdmissionNotVerified)
+        );
+        assert_eq!(
+            wx_seal_rx_after_verify(s1, true, false),
+            Err(WxHotswapError::BytesHashMismatch)
+        );
+        let s1_rx = wx_seal_rx_after_verify(s1, true, true).expect("seal gen 1");
+        assert_eq!(wx_can_execute(s1_rx), Err(WxHotswapError::TlbNotFlushed));
+        let s1_ready = wx_mark_tlb_flushed(s1_rx).expect("flush gen 1");
+        assert_eq!(wx_can_execute(s1_ready), Ok(()));
+
+        // Overlapping staged slot rejected
+        let s2_overlap = wx_mark_tlb_flushed(
+            wx_seal_rx_after_verify(
+                wx_begin_stage(0x10_1000, 1, 64, 2).expect("stage overlap"),
+                true,
+                true,
+            )
+            .expect("seal overlap"),
+        )
+        .expect("flush overlap");
+        assert_eq!(
+            wx_commit_hotswap(s1_ready, s2_overlap),
+            Err(WxHotswapError::SlotsNotDisjoint)
+        );
+
+        // Adjacent disjoint slot [0x10_2000, 0x10_3000) succeeds
+        let s2_ready = wx_mark_tlb_flushed(
+            wx_seal_rx_after_verify(
+                wx_begin_stage(0x10_2000, 1, 64, 2).expect("stage gen 2"),
+                true,
+                true,
+            )
+            .expect("seal gen 2"),
+        )
+        .expect("flush gen 2");
+        let (new_active, revoked_old) =
+            wx_commit_hotswap(s1_ready, s2_ready).expect("commit gen 1 -> 2");
+        assert_eq!(new_active, s2_ready);
+        assert_eq!(wx_can_execute(new_active), Ok(()));
+        assert_eq!(revoked_old.perm, PagePermState::Revoked);
+        assert_eq!(wx_can_execute(revoked_old), Err(WxHotswapError::SlotRevoked));
+
+        // Generation overflow rejected
+        let gen_max = WxPageSlot {
+            base_vaddr: 0x20_0000,
+            num_pages: 1,
+            code_len: 32,
+            generation: u64::MAX,
+            perm: PagePermState::RxClean,
+            admission_verified: true,
+            bytes_hash_matched: true,
+            tlb_flushed: true,
+        };
+        assert_eq!(
+            wx_commit_hotswap(gen_max, s2_ready),
+            Err(WxHotswapError::GenerationOverflow)
         );
     }
 }

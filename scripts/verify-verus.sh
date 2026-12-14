@@ -274,6 +274,14 @@ REQUIRED_FUNCS=(
     "lib::npkg_header_core::validate_npkg_file_sections_disjoint"
     "lib::npkg_header_core::lemma_npkg_header_geometry_contained"
     "lib::npkg_header_core::lemma_npkg_v2_slice_entry_contained"
+    "lib::wx_hotswap_core::wx_begin_stage"
+    "lib::wx_hotswap_core::wx_seal_rx_after_verify"
+    "lib::wx_hotswap_core::wx_mark_tlb_flushed"
+    "lib::wx_hotswap_core::wx_commit_hotswap"
+    "lib::wx_hotswap_core::wx_can_execute"
+    "lib::wx_hotswap_core::lemma_wx_hotswap_monotone_generation"
+    "lib::wx_hotswap_core::lemma_wx_never_writable_and_executable"
+    "lib::wx_hotswap_core::lemma_wx_revoked_cannot_execute"
 )
 
 for fn_name in "${REQUIRED_FUNCS[@]}"; do

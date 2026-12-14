@@ -7,6 +7,7 @@ pub mod cap_arena;
 #[cfg(not(verus_keep_ghost))]
 pub use noble_pcc_elf_core::{
     admission_core, elf64_loader, extent_math, interval_math, linked_window_core, npkg_header_core,
+    wx_hotswap_core,
 };
 #[cfg(verus_keep_ghost)]
 #[path = "../../noble-pcc-elf-core/src/admission_core.rs"]
@@ -30,6 +31,9 @@ pub mod mesh_proto;
 pub mod npkg_header_core;
 pub mod pvh_pt_audit;
 pub mod sip_loader;
+#[cfg(verus_keep_ghost)]
+#[path = "../../noble-pcc-elf-core/src/wx_hotswap_core.rs"]
+pub mod wx_hotswap_core;
 
 #[cfg(test)]
 #[cfg(not(verus_keep_ghost))]
