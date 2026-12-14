@@ -87,7 +87,7 @@ def bpShrLogical (a s : BitVec 64) : BitVec 64 :=
 -- ============================================================================
 
 /-- Decoded x86-64 instructions emitted by `crates/noble-lower/src/bp_o1_dispatch.rs`. -/
-inductive X86Inst where
+inductive BvX86Inst where
   | testRcxRcx
   | jeRel32 (disp : Nat)
   | jneRel32 (disp : Nat)
@@ -121,7 +121,7 @@ def decodeU64LE (b0 b1 b2 b3 b4 b5 b6 b7 : UInt8) : BitVec 64 :=
   BitVec.ofNat 64 (lo + hi * 4294967296)
 
 /-- Decode one x86-64 instruction from a byte list, returning `(inst, byteLen, rest)`. -/
-def decodeOne : List UInt8 → Option (X86Inst × Nat × List UInt8)
+def decodeOne : List UInt8 → Option (BvX86Inst × Nat × List UInt8)
   | 0x48 :: 0x85 :: 0xC9 :: rest => some (.testRcxRcx, 3, rest)
   | 0x0F :: 0x84 :: b0 :: b1 :: b2 :: b3 :: rest =>
       some (.jeRel32 (decodeU32LE b0 b1 b2 b3), 6, rest)
@@ -151,7 +151,7 @@ def decodeOne : List UInt8 → Option (X86Inst × Nat × List UInt8)
 
 /-- Decode a full byte sequence into `(offset, inst, nextOffset)` entries. -/
 def decodeStream (fuel : Nat) (off : Nat) (bytes : List UInt8) :
-    Option (List (Nat × X86Inst × Nat)) :=
+    Option (List (Nat × BvX86Inst × Nat)) :=
   match bytes with
   | [] => some []
   | _ =>
@@ -166,8 +166,8 @@ def decodeStream (fuel : Nat) (off : Nat) (bytes : List UInt8) :
         | some tail => some ((off, inst, off + len) :: tail)
 
 /-- Lookup the decoded instruction at byte offset `ip`. -/
-def lookupInst (prog : List (Nat × X86Inst × Nat)) (ip : Nat) :
-    Option (X86Inst × Nat) :=
+def lookupInst (prog : List (Nat × BvX86Inst × Nat)) (ip : Nat) :
+    Option (BvX86Inst × Nat) :=
   match prog with
   | [] => none
   | (off, inst, nextOff) :: rest =>
@@ -188,7 +188,7 @@ structure X86State where
   deriving DecidableEq, Repr
 
 /-- Single-instruction x86-64 transition (honestly modeling `#DE` fault on `idiv`). -/
-def stepInst (inst : X86Inst) (nextIp : Nat) (st : X86State) : X86State :=
+def stepInst (inst : BvX86Inst) (nextIp : Nat) (st : X86State) : X86State :=
   match inst with
   | .testRcxRcx =>
       { st with zf := (st.rcx == 0#64), ip := nextIp }
@@ -238,7 +238,7 @@ def stepInst (inst : X86Inst) (nextIp : Nat) (st : X86State) : X86State :=
       { st with rax := st.rax ^^^ st.rcx, ip := nextIp }
 
 /-- Execute a decoded instruction table until `ip == endIp` or fault/fuel exhaustion. -/
-def runProg (fuel : Nat) (prog : List (Nat × X86Inst × Nat)) (endIp : Nat)
+def runProg (fuel : Nat) (prog : List (Nat × BvX86Inst × Nat)) (endIp : Nat)
     (st : X86State) : Option X86State :=
   if st.fault then
     none
@@ -382,7 +382,7 @@ theorem bp_shr_masked_count_logical :
   · decide
 
 /-- Decoded instruction table for `sdivEmittedBytes`. -/
-private def sdivProg : List (Nat × X86Inst × Nat) :=
+private def sdivProg : List (Nat × BvX86Inst × Nat) :=
   [ (0,  .testRcxRcx, 3),
     (3,  .jeRel32 43, 9),
     (9,  .movabsRdx NEG_ONE, 19),
@@ -425,7 +425,7 @@ theorem decoded_sdiv_bytes_refine_bpSdiv :
       simp [bpSdiv, hb0, hbm1, runProg, sdivProg, lookupInst, stepInst]
 
 /-- Decoded instruction table for `sremEmittedBytes`. -/
-private def sremProg : List (Nat × X86Inst × Nat) :=
+private def sremProg : List (Nat × BvX86Inst × Nat) :=
   [ (0,  .testRcxRcx, 3),
     (3,  .jeRel32 53, 9),
     (9,  .movabsRdx NEG_ONE, 19),

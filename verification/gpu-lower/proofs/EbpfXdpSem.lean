@@ -48,14 +48,14 @@ def numRegs : Nat := 11
 
 /-! ## 2. 64-bit eBPF (`bpfel`) Instruction Set & Exact 8-Byte Codec -/
 
-inductive LoadWidth where
+inductive BpfLoadWidth where
   | u8  -- BPF_B  (1 byte)
   | u16 -- BPF_H  (2 bytes)
   | u32 -- BPF_W  (4 bytes)
   | u64 -- BPF_DW (8 bytes)
 deriving DecidableEq, Repr
 
-def LoadWidth.bytes : LoadWidth → Nat
+def BpfLoadWidth.bytes : BpfLoadWidth → Nat
   | .u8  => 1
   | .u16 => 2
   | .u32 => 4
@@ -72,7 +72,7 @@ def SwapWidth.bits : SwapWidth → Nat
   | .be32 => 32
   | .be64 => 64
 
-inductive AluOp where
+inductive BpfAluOp where
   | mov
   | add
   | sub
@@ -95,10 +95,10 @@ deriving DecidableEq, Repr
 
 /-- Standard 64-bit eBPF (`bpfel`) instruction subset for XDP packet filters. -/
 inductive EbpfInstr where
-  | ldxMem (w : LoadWidth) (dst src : Nat) (off : Int)
-  | stxMem (w : LoadWidth) (dst src : Nat) (off : Int)
-  | alu64Imm (op : AluOp) (dst : Nat) (imm : Int)
-  | alu64Reg (op : AluOp) (dst src : Nat)
+  | ldxMem (w : BpfLoadWidth) (dst src : Nat) (off : Int)
+  | stxMem (w : BpfLoadWidth) (dst src : Nat) (off : Int)
+  | alu64Imm (op : BpfAluOp) (dst : Nat) (imm : Int)
+  | alu64Reg (op : BpfAluOp) (dst src : Nat)
   | beSwap (w : SwapWidth) (dst : Nat)
   | jmpImm (cmp : JmpCmp) (dst : Nat) (off : Int) (imm : Int)
   | jmpReg (cmp : JmpCmp) (dst src : Nat) (off : Int)
@@ -552,7 +552,7 @@ def pktByte (pkt : List UInt8) (idx : Nat) : UInt64 :=
   (pkt.getD idx 0).toUInt64
 
 /-- Little-endian wire load from packet buffer (after explicit bounds check). -/
-def loadLePkt (w : LoadWidth) (pkt : List UInt8) (off : Nat) : UInt64 :=
+def loadLePkt (w : BpfLoadWidth) (pkt : List UInt8) (off : Nat) : UInt64 :=
   match w with
   | .u8 => pktByte pkt off
   | .u16 =>
@@ -573,7 +573,7 @@ def loadLePkt (w : LoadWidth) (pkt : List UInt8) (off : Nat) : UInt64 :=
     (pktByte pkt (off + 7) <<< 56)
 
 /-- Big-endian wire load from packet buffer (canonical network byte order). -/
-def loadBePkt (w : LoadWidth) (pkt : List UInt8) (off : Nat) : UInt64 :=
+def loadBePkt (w : BpfLoadWidth) (pkt : List UInt8) (off : Nat) : UInt64 :=
   match w with
   | .u8 => pktByte pkt off
   | .u16 =>
@@ -1006,7 +1006,7 @@ def sext32ToU64 (imm : Int) : UInt64 :=
   if imm ≥ 0 then UInt64.ofNat imm.toNat
   else UInt64.ofNat (18446744073709551616 - (-imm).toNat)
 
-def evalAlu64 (op : AluOp) (lhs rhs : UInt64) : UInt64 :=
+def evalAlu64 (op : BpfAluOp) (lhs rhs : UInt64) : UInt64 :=
   match op with
   | .mov => rhs
   | .add => lhs + rhs
@@ -1163,7 +1163,7 @@ def execEbpfBytes (bytes : List UInt8) (ctx : XdpCtx) (fuel : Nat) : ExecOutcome
 
 /-- Pure packet-inspection expressions (packed big-endian loads + bitmask/shift). -/
 inductive XdpExpr where
-  | loadBe (w : LoadWidth) (off : Nat)
+  | loadBe (w : BpfLoadWidth) (off : Nat)
   | andImm (e : XdpExpr) (mask : Nat)
   | rshImm (e : XdpExpr) (shift : Nat)
 deriving DecidableEq, Repr

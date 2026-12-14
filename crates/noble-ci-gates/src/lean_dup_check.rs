@@ -26,8 +26,11 @@ pub const DEFAULT_PROOF_DIR_REL: &str = "verification/gpu-lower/proofs";
 /// Each entry `(type_name, authoritative_file)` MUST be declared in `authoritative_file` and in
 /// NO other `.lean` file under `verification/gpu-lower/proofs/`.
 pub const CORE_TYPE_OWNERS: &[(&str, &str)] = &[
-    // Core architectural flag & machine state types
+    // Core architectural flag, register, instruction & machine state types
+    ("Reg", "X86_64MemSem.lean"),
+    ("Flags", "X86_64MemSem.lean"),
     ("X86Flags", "X86_64RegAllocSem.lean"),
+    ("X86Inst", "X86_64RegAllocSem.lean"),
     ("RALinkedState", "X86_64RegAllocLinkedSem.lean"),
     ("RALinkedCallee", "X86_64RegAllocLinkedSem.lean"),
     ("LinkedX86Inst", "X86_64RegAllocLinkedSem.lean"),
@@ -56,19 +59,16 @@ pub const CORE_TYPE_OWNERS: &[(&str, &str)] = &[
 /// Removing a file from the actual tree is allowed; adding any new file fails closed with
 /// `E_LEAN_DUPLICATE_CORE_TYPE`.
 pub const LEGACY_FROZEN_CORE_TYPES: &[(&str, &[&str])] = &[
-    ("Reg", &["X86_64MemSem.lean", "X86_64PccTcbSem.lean", "X86_64Sem.lean"]),
     ("Gpr", &["NobleReflectiveExecCertSem.lean", "X86_64RegAllocSem.lean"]),
     ("Layout", &["NobleNativeMachine.lean", "NobleRegionMachine.lean"]),
     ("Cpu", &["NobleBlocksMachine.lean", "NobleNativeMachine.lean", "NobleRegionMachine.lean"]),
     ("Call", &["NobleBlocksMachine.lean", "NobleNativeMachine.lean", "NobleRegionMachine.lean"]),
     ("CalleeContract", &["NobleBaseDefs.lean", "X86_64CallLinkSem.lean"]),
-    ("X86Inst", &["NobleBlockParamBvSem.lean", "X86_64RegAllocSem.lean"]),
     ("MemRange", &["NobleBaseDefs.lean", "NobleMemSem.lean"]),
-    ("AluOp", &["EbpfXdpSem.lean", "X86_64MemSem.lean", "X86_64RegAllocSem.lean", "X86_64Sem.lean"]),
-    ("CondCode", &["X86_64MemSem.lean", "X86_64PccTcbSem.lean", "X86_64RegAllocSem.lean", "X86_64Sem.lean"]),
-    ("ShiftOp", &["X86_64MemSem.lean", "X86_64RegAllocSem.lean", "X86_64Sem.lean"]),
-    ("Flags", &["X86_64MemSem.lean", "X86_64PccTcbSem.lean", "X86_64Sem.lean"]),
-    ("LoadWidth", &["EbpfXdpSem.lean", "NobleBaseDefs.lean", "X86_64CallLinkSem.lean"]),
+    ("AluOp", &["X86_64MemSem.lean", "X86_64RegAllocSem.lean"]),
+    ("CondCode", &["X86_64MemSem.lean", "X86_64RegAllocSem.lean"]),
+    ("ShiftOp", &["X86_64MemSem.lean", "X86_64RegAllocSem.lean"]),
+    ("LoadWidth", &["NobleBaseDefs.lean", "X86_64CallLinkSem.lean"]),
     ("StoreWidth", &["NobleBaseDefs.lean", "X86_64StoreWorldSem.lean"]),
     ("World", &["NobleBaseDefs.lean", "X86_64StoreWorldSem.lean"]),
     ("MemAbiInitState", &["NobleBaseDefs.lean", "X86_64MemSem.lean"]),
@@ -638,16 +638,16 @@ structure RealType where
         let res = (|| -> Result<(), String> {
             populate_minimal_valid_proof_dir(&tmp)?;
             fs::write(
-                tmp.join("NewModelWithDupReg.lean"),
-                "inductive Reg where\n  | rax\n",
+                tmp.join("NewModelWithDupAluOp.lean"),
+                "inductive AluOp where\n  | add\n",
             )
-            .map_err(|e| format!("write rogue reg: {e}"))?;
+            .map_err(|e| format!("write rogue aluop: {e}"))?;
             let report = check_lean_core_uniqueness(&tmp)?;
             assert!(
                 report.violations.iter().any(|v| {
-                    v.code == "E_LEAN_DUPLICATE_CORE_TYPE" && v.type_name == "Reg"
+                    v.code == "E_LEAN_DUPLICATE_CORE_TYPE" && v.type_name == "AluOp"
                 }),
-                "expected E_LEAN_DUPLICATE_CORE_TYPE for legacy frozen Reg, got {:?}",
+                "expected E_LEAN_DUPLICATE_CORE_TYPE for legacy frozen AluOp, got {:?}",
                 report.violations
             );
             Ok(())

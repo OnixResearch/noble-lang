@@ -100,18 +100,18 @@ def writeU64 (mem : Mem) (addr : BitVec 64) (v : BitVec 64) : Mem :=
   if s == 0 then x else (x >>> s) ||| (x <<< (32 - s))
 
 /-- 64-bit x86_64 GPRs. -/
-inductive Reg where
+inductive TcbReg where
   | rax | rcx | rdx | rbx | rsp | rbp | rsi | rdi
   | r8  | r9  | r10 | r11 | r12 | r13 | r14 | r15
   deriving DecidableEq, Repr
 
 /-- System V AMD64 ABI callee-saved general-purpose registers. -/
-@[simp] def isCalleeSaved : Reg → Bool
+@[simp] def isCalleeSaved : TcbReg → Bool
   | .rbx | .rbp | .r12 | .r13 | .r14 | .r15 => true
   | _ => false
 
 /-- Flags needed by all conditional jumps (`jb`, `jae`, `ja`, `je`, `jne`). -/
-structure Flags where
+structure TcbFlags where
   zf : Bool
   cf : Bool
   deriving DecidableEq, Repr
@@ -131,23 +131,23 @@ def canWriteRange (auth : MemAuth) (base : BitVec 64) : Nat → Bool
 
 /-- Concrete x86_64 machine state. -/
 structure X86State where
-  regs    : Reg → BitVec 64
-  flags   : Flags
+  regs    : TcbReg → BitVec 64
+  flags   : TcbFlags
   mem     : Mem
   pc      : Nat
   halted  : Bool
   faulted : Bool
 
-@[simp] def setReg (regs : Reg → BitVec 64) (r : Reg) (v : BitVec 64) : Reg → BitVec 64 :=
+@[simp] def setReg (regs : TcbReg → BitVec 64) (r : TcbReg) (v : BitVec 64) : TcbReg → BitVec 64 :=
   fun r' => if r' = r then v else regs r'
 
-@[simp] def setReg32 (regs : Reg → BitVec 64) (r : Reg) (v : BitVec 32) : Reg → BitVec 64 :=
+@[simp] def setReg32 (regs : TcbReg → BitVec 64) (r : TcbReg) (v : BitVec 32) : TcbReg → BitVec 64 :=
   setReg regs r (BitVec.zeroExtend 64 v)
 
 @[simp] def lo32 (v : BitVec 64) : BitVec 32 := BitVec.truncate 32 v
 
 /-- Condition codes for x86_64 `jcc`. -/
-inductive CondCode where
+inductive TcbCondCode where
   | b   -- CF = 1 (< unsigned)
   | ae  -- CF = 0 (>= unsigned)
   | e   -- ZF = 1 (==)
@@ -155,7 +155,7 @@ inductive CondCode where
   | a   -- CF = 0 && ZF = 0 (> unsigned)
   deriving DecidableEq, Repr
 
-@[simp] def evalCond (cc : CondCode) (fl : Flags) : Bool :=
+@[simp] def evalCond (cc : TcbCondCode) (fl : TcbFlags) : Bool :=
   match cc with
   | .b  => fl.cf
   | .ae => !fl.cf
@@ -165,37 +165,37 @@ inductive CondCode where
 
 /-- Decoded x86_64 instruction subset covering both TCB kernels and all negative-control tampers. -/
 inductive X86Instr where
-  | cmp64RI8     (r : Reg) (imm8 : BitVec 8)
-  | cmp64RR      (dst src : Reg)
-  | cmp32RI32    (r : Reg) (imm32 : BitVec 32)
-  | cmp32RI8     (r : Reg) (imm8 : BitVec 8)
-  | cmp64RegMem  (reg base : Reg) (disp : Nat)
-  | cmp64MemReg  (base reg : Reg) (disp : Nat)
-  | test64RR     (a b : Reg)
-  | test32RI32   (r : Reg) (imm32 : BitVec 32)
-  | movzblMem    (dst base : Reg) (disp : Nat)
-  | movzwlMem    (dst base : Reg) (disp : Nat)
-  | mov32Mem     (dst base : Reg) (disp : Nat)
-  | mov64Mem     (dst base : Reg) (disp : Nat)
-  | mov64Store   (base src : Reg) (disp : Nat)
-  | mov64RR      (dst src : Reg)
-  | mov32RR      (dst src : Reg)
-  | mov64Imm32   (dst : Reg) (imm32 : BitVec 32)
-  | xor32RR      (dst src : Reg)
-  | and32RI8     (dst : Reg) (imm8 : BitVec 8)
-  | sub64RR      (dst src : Reg)
-  | add64RR      (dst src : Reg)
-  | add64RI8     (dst : Reg) (imm8 : BitVec 8)
-  | imul64RRI8   (dst src : Reg) (imm8 : BitVec 8)
-  | inc64R       (dst : Reg)
-  | dec64R       (dst : Reg)
-  | shr64RI8     (dst : Reg) (imm8 : BitVec 8)
-  | mov32SibLoad  (dst base idx : Reg)
-  | mov32SibStore (base idx src : Reg)
-  | add32SibLoad  (dst base idx : Reg)
-  | add32RR       (dst src : Reg)
-  | ror32RI8      (dst : Reg) (imm8 : BitVec 8)
-  | jcc           (cc : CondCode) (target : Nat)
+  | cmp64RI8     (r : TcbReg) (imm8 : BitVec 8)
+  | cmp64RR      (dst src : TcbReg)
+  | cmp32RI32    (r : TcbReg) (imm32 : BitVec 32)
+  | cmp32RI8     (r : TcbReg) (imm8 : BitVec 8)
+  | cmp64RegMem  (reg base : TcbReg) (disp : Nat)
+  | cmp64MemReg  (base reg : TcbReg) (disp : Nat)
+  | test64RR     (a b : TcbReg)
+  | test32RI32   (r : TcbReg) (imm32 : BitVec 32)
+  | movzblMem    (dst base : TcbReg) (disp : Nat)
+  | movzwlMem    (dst base : TcbReg) (disp : Nat)
+  | mov32Mem     (dst base : TcbReg) (disp : Nat)
+  | mov64Mem     (dst base : TcbReg) (disp : Nat)
+  | mov64Store   (base src : TcbReg) (disp : Nat)
+  | mov64RR      (dst src : TcbReg)
+  | mov32RR      (dst src : TcbReg)
+  | mov64Imm32   (dst : TcbReg) (imm32 : BitVec 32)
+  | xor32RR      (dst src : TcbReg)
+  | and32RI8     (dst : TcbReg) (imm8 : BitVec 8)
+  | sub64RR      (dst src : TcbReg)
+  | add64RR      (dst src : TcbReg)
+  | add64RI8     (dst : TcbReg) (imm8 : BitVec 8)
+  | imul64RRI8   (dst src : TcbReg) (imm8 : BitVec 8)
+  | inc64R       (dst : TcbReg)
+  | dec64R       (dst : TcbReg)
+  | shr64RI8     (dst : TcbReg) (imm8 : BitVec 8)
+  | mov32SibLoad  (dst base idx : TcbReg)
+  | mov32SibStore (base idx src : TcbReg)
+  | add32SibLoad  (dst base idx : TcbReg)
+  | add32RR       (dst src : TcbReg)
+  | ror32RI8      (dst : TcbReg) (imm8 : BitVec 8)
+  | jcc           (cc : TcbCondCode) (target : Nat)
   | jmp           (target : Nat)
   | ret
   deriving DecidableEq, Repr
@@ -227,7 +227,7 @@ def rel32Target (nextPc : Nat) (imm : BitVec 32) : Option Nat :=
     let back := 0x100000000 - v
     if back ≤ nextPc then some (nextPc - back) else none
 
-def decodeCondByte : UInt8 → Option CondCode
+def decodeCondByte : UInt8 → Option TcbCondCode
   | 0x72 => some .b
   | 0x73 => some .ae
   | 0x74 => some .e
@@ -235,7 +235,7 @@ def decodeCondByte : UInt8 → Option CondCode
   | 0x77 => some .a
   | _    => none
 
-def decodeCond0FByte : UInt8 → Option CondCode
+def decodeCond0FByte : UInt8 → Option TcbCondCode
   | 0x82 => some .b
   | 0x83 => some .ae
   | 0x84 => some .e
@@ -573,10 +573,10 @@ def decodeX86At (code : List UInt8) (pc : Nat) : Option (X86Instr × Nat) :=
 
 /-! ## 3. Small-Step Operational Semantics & Reachability Algebra -/
 
-def cmpFlags64 (a b : BitVec 64) : Flags :=
+def cmpFlags64 (a b : BitVec 64) : TcbFlags :=
   { zf := a == b, cf := BitVec.ult a b }
 
-def cmpFlags32 (a b : BitVec 32) : Flags :=
+def cmpFlags32 (a b : BitVec 32) : TcbFlags :=
   { zf := a == b, cf := BitVec.ult a b }
 
 def execInstr (auth : MemAuth) (ins : X86Instr) (nextPc : Nat) (st : X86State) : X86State :=
@@ -704,12 +704,12 @@ def runX86 (code : List UInt8) (auth : MemAuth) : Nat → X86State → X86State
   | 0, st => st
   | n + 1, st => runX86 code auth n (stepX86 code auth st)
 
-def initAbiState (initRegs : Reg → BitVec 64) (initMem : Mem) : X86State :=
+def initAbiState (initRegs : TcbReg → BitVec 64) (initMem : Mem) : X86State :=
   { regs := initRegs, flags := { zf := false, cf := false }, mem := initMem,
     pc := 0, halted := false, faulted := false }
 
 def execAbi (code : List UInt8) (auth : MemAuth) (fuel : Nat)
-    (initRegs : Reg → BitVec 64) (initMem : Mem) : X86State :=
+    (initRegs : TcbReg → BitVec 64) (initMem : Mem) : X86State :=
   runX86 code auth fuel (initAbiState initRegs initMem)
 
 theorem runX86_add (code : List UInt8) (auth : MemAuth) (a b : Nat) (st : X86State) :
@@ -1312,7 +1312,7 @@ private theorem u16_zext32_eq_iff (x : BitVec 16) (k : BitVec 16) :
   · simp only [beq_iff_eq] at h; subst h; simp
 
 /-- ABI preservation predicate: callee-saved GPRs + `rsp` unchanged. -/
-def AbiPreserved (initRegs postRegs : Reg → BitVec 64) : Prop :=
+def AbiPreserved (initRegs postRegs : TcbReg → BitVec 64) : Prop :=
   (∀ r, isCalleeSaved r = true → postRegs r = initRegs r) ∧
   postRegs .rsp = initRegs .rsp
 
@@ -1367,7 +1367,7 @@ private theorem elf_err_exit_6 {auth st} (hh : st.halted = false) (hf : st.fault
     (Reaches.step (stepX86_at (by simp [execInstr, hh]) (by simp [execInstr, hf]) dElf_162))
 
 /-- Loop-entry / loop-invariant state bundle for `elf64LoaderAuditBytes` at `pc = 0x096`. -/
-structure ElfLoopState (initRegs : Reg → BitVec 64) (initMem : Mem)
+structure ElfLoopState (initRegs : TcbReg → BitVec 64) (initMem : Mem)
     (elfLen outPtr curPtr : BitVec 64) (rem execCount : Nat)
     (execOff execFsz : BitVec 64) (st : X86State) : Prop where
   halted_eq  : st.halted = false
@@ -1384,7 +1384,7 @@ structure ElfLoopState (initRegs : Reg → BitVec 64) (initMem : Mem)
   r11_eq     : st.regs .r11 = execFsz
 
 /-- Loop-exit state bundle at `pc = 0x123`. -/
-structure ElfExitState (initRegs : Reg → BitVec 64) (initMem : Mem)
+structure ElfExitState (initRegs : TcbReg → BitVec 64) (initMem : Mem)
     (outPtr : BitVec 64) (execCount : Nat) (execOff execFsz : BitVec 64) (st : X86State) : Prop where
   halted_eq  : st.halted = false
   faulted_eq : st.faulted = false
@@ -1397,7 +1397,7 @@ structure ElfExitState (initRegs : Reg → BitVec 64) (initMem : Mem)
   r11_eq     : st.regs .r11 = execFsz
 
 /-- Halted rejection state bundle: exact error code, zero memory writes, ABI preserved. -/
-structure ElfHaltedReject (initRegs : Reg → BitVec 64) (initMem : Mem)
+structure ElfHaltedReject (initRegs : TcbReg → BitVec 64) (initMem : Mem)
     (errCode : BitVec 64) (st : X86State) : Prop where
   halted_eq  : st.halted = true
   faulted_eq : st.faulted = false
@@ -2689,7 +2689,7 @@ For ANY memory, ANY ELF buffer `[elfPtr, elfPtr + elfLen)`, ANY 16-byte output b
   ALL memory outside `[outPtr, outPtr + 16)` completely unchanged,
 - On REJECT (`-1..-6`): leaves ALL memory 100% unchanged (`post.mem = initMem`)! -/
 theorem elf64_audit_sound
-    (auth : MemAuth) (initRegs : Reg → BitVec 64) (initMem : Mem)
+    (auth : MemAuth) (initRegs : TcbReg → BitVec 64) (initMem : Mem)
     (elfPtr elfLen outPtr : BitVec 64)
     (hrdi : initRegs .rdi = elfPtr) (hrsi : initRegs .rsi = elfLen) (hrdx : initRegs .rdx = outPtr)
     (helf : MemReadableRange auth elfPtr elfLen.toNat)
@@ -2967,7 +2967,7 @@ For ANY ELF64 image with a valid header containing ANY `PT_LOAD` program header 
 1. `elf64LoaderAuditBytes` **NEVER returns `0`** and **NEVER modifies memory** (`post.mem = initMem`).
 2. Whenever all earlier phdrs `j < idx` pass, `elf64LoaderAuditBytes` returns **exact `-2`** (`ERR_WX_SEGMENT`). -/
 theorem elf64_audit_rejects_wx_always
-    (auth : MemAuth) (initRegs : Reg → BitVec 64) (initMem : Mem)
+    (auth : MemAuth) (initRegs : TcbReg → BitVec 64) (initMem : Mem)
     (elfPtr elfLen outPtr : BitVec 64) (idx : Nat)
     (hrdi : initRegs .rdi = elfPtr) (hrsi : initRegs .rsi = elfLen) (hrdx : initRegs .rdx = outPtr)
     (helf : MemReadableRange auth elfPtr elfLen.toNat)
@@ -3011,7 +3011,7 @@ with `(p_flags &&& 1) ≠ 0`) at index `idx < e_phnum`:
 1. `elf64LoaderAuditBytes` **NEVER returns `0`** and **NEVER modifies memory**.
 2. Whenever all earlier phdrs `j < idx` pass, `elf64LoaderAuditBytes` returns **exact `-3`** (`ERR_EXEC_STACK`). -/
 theorem elf64_audit_rejects_exec_stack_always
-    (auth : MemAuth) (initRegs : Reg → BitVec 64) (initMem : Mem)
+    (auth : MemAuth) (initRegs : TcbReg → BitVec 64) (initMem : Mem)
     (elfPtr elfLen outPtr : BitVec 64) (idx : Nat)
     (hrdi : initRegs .rdi = elfPtr) (hrsi : initRegs .rsi = elfLen) (hrdx : initRegs .rdx = outPtr)
     (helf : MemReadableRange auth elfPtr elfLen.toNat)
@@ -3059,7 +3059,7 @@ that is truncated OR overflows 64-bit file bounds in unbounded mathematical `ℕ
 2. Whenever all earlier phdrs `j < idx` pass and phdr `idx` is not W+X, `elf64LoaderAuditBytes`
    returns **exact `-5`** (`ERR_TRUNCATED_LOAD`)! -/
 theorem elf64_audit_rejects_truncated_pt_load
-    (auth : MemAuth) (initRegs : Reg → BitVec 64) (initMem : Mem)
+    (auth : MemAuth) (initRegs : TcbReg → BitVec 64) (initMem : Mem)
     (elfPtr elfLen outPtr : BitVec 64) (idx : Nat)
     (hrdi : initRegs .rdi = elfPtr) (hrsi : initRegs .rsi = elfLen) (hrdx : initRegs .rdx = outPtr)
     (helf : MemReadableRange auth elfPtr elfLen.toNat)
@@ -3692,7 +3692,7 @@ packed message pair `mxy = mx | (my << 32)`:
   (exact BLAKE3 `G` quarter-round with rotations `16, 12, 8, 7` mod `2^32`),
 - If ANY index `a, b, c, d >= 16`: returns `rax = -1` and leaves memory 100% untouched! -/
 theorem blake3_g_round_sound
-    (auth : MemAuth) (initRegs : Reg → BitVec 64) (initMem : Mem)
+    (auth : MemAuth) (initRegs : TcbReg → BitVec 64) (initMem : Mem)
     (statePtr a b c d mxy : BitVec 64)
     (hrdi : initRegs .rdi = statePtr) (hrsi : initRegs .rsi = a) (hrdx : initRegs .rdx = b)
     (hrcx : initRegs .rcx = c) (hr8 : initRegs .r8 = d) (hr9 : initRegs .r9 = mxy)
@@ -3815,7 +3815,7 @@ Whenever `a, b, c, d < 16` are pairwise distinct (as in every BLAKE3 column & di
 the post-state words `(state[a], state[b], state[c], state[d])` equal the pure functional 4-word
 `blake3GSpec`, AND every other word `state[k]` (`k ∉ {a,b,c,d}`) + all outside memory are untouched! -/
 theorem blake3_g_round_distinct_spec
-    (auth : MemAuth) (initRegs : Reg → BitVec 64) (initMem : Mem)
+    (auth : MemAuth) (initRegs : TcbReg → BitVec 64) (initMem : Mem)
     (statePtr a b c d mxy : BitVec 64)
     (hrdi : initRegs .rdi = statePtr) (hrsi : initRegs .rsi = a) (hrdx : initRegs .rdx = b)
     (hrcx : initRegs .rcx = c) (hr8 : initRegs .r8 = d) (hr9 : initRegs .r9 = mxy)
@@ -4030,13 +4030,13 @@ private def sampleExecStackElfBytes : List UInt8 :=
    0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
    0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0x10, 0,0,0,0,0,0,0]
 
-private def elfTestRegs (elfLen : BitVec 64) : Reg → BitVec 64
+private def elfTestRegs (elfLen : BitVec 64) : TcbReg → BitVec 64
   | .rdi => 0x1000#64
   | .rsi => elfLen
   | .rdx => 0x2000#64
   | _    => 0#64
 
-private def flattenRegs (r : Reg → BitVec 64) : Reg → BitVec 64 :=
+private def flattenRegs (r : TcbReg → BitVec 64) : TcbReg → BitVec 64 :=
   let v_rax := r .rax; let v_rcx := r .rcx; let v_rdx := r .rdx; let v_rbx := r .rbx
   let v_rsp := r .rsp; let v_rbp := r .rbp; let v_rsi := r .rsi; let v_rdi := r .rdi
   let v_r8  := r .r8;  let v_r9  := r .r9;  let v_r10 := r .r10; let v_r11 := r .r11
@@ -4047,7 +4047,7 @@ private def flattenRegs (r : Reg → BitVec 64) : Reg → BitVec 64 :=
     | .r8  => v_r8  | .r9  => v_r9  | .r10 => v_r10 | .r11 => v_r11
     | .r12 => v_r12 | .r13 => v_r13 | .r14 => v_r14 | .r15 => v_r15
 
-private theorem flattenRegs_eq (r : Reg → BitVec 64) : flattenRegs r = r := by
+private theorem flattenRegs_eq (r : TcbReg → BitVec 64) : flattenRegs r = r := by
   funext x; cases x <;> rfl
 
 private def flattenState (st : X86State) : X86State :=
@@ -4122,7 +4122,7 @@ private theorem run_stack_85_halts :
 Flipping the W+X branch opcode (`je` → `jne` at `0xde`) causes the tampered binary to return `0`
 (ACCEPT!) on a concrete W+X ELF64 image where `elf64AuditSpec` requires `-2` (`ERR_WX_SEGMENT`)! -/
 theorem elf64_audit_tampered_wx_opcode_refuted :
-    ¬ (∀ (mem : Mem) (elfPtr elfLen outPtr : BitVec 64) (regs : Reg → BitVec 64),
+    ¬ (∀ (mem : Mem) (elfPtr elfLen outPtr : BitVec 64) (regs : TcbReg → BitVec 64),
         regs .rdi = elfPtr → regs .rsi = elfLen → regs .rdx = outPtr →
         (execAbi elfTamperedWxBytes allAuth ELF64_AUDIT_FUEL regs mem).regs .rax =
           (elf64AuditSpec mem elfPtr elfLen).retCode) := by
@@ -4149,7 +4149,7 @@ theorem elf64_audit_tampered_wx_opcode_refuted :
 Flipping `testl $1` → `testl $2` at `0xc7` causes the tampered binary to return `0` (ACCEPT!)
 on a concrete executable `PT_GNU_STACK` (`PF_R | PF_X = 5`) where `elf64AuditSpec` requires `-3`! -/
 theorem elf64_audit_tampered_exec_stack_refuted :
-    ¬ (∀ (mem : Mem) (elfPtr elfLen outPtr : BitVec 64) (regs : Reg → BitVec 64),
+    ¬ (∀ (mem : Mem) (elfPtr elfLen outPtr : BitVec 64) (regs : TcbReg → BitVec 64),
         regs .rdi = elfPtr → regs .rsi = elfLen → regs .rdx = outPtr →
         (execAbi elfTamperedExecStackBytes allAuth ELF64_AUDIT_FUEL regs mem).regs .rax =
           (elf64AuditSpec mem elfPtr elfLen).retCode) := by
@@ -4172,7 +4172,7 @@ theorem elf64_audit_tampered_exec_stack_refuted :
   rw [hbad, hexp] at hspec
   exact absurd hspec (by decide)
 
-private def b3TestRegs (a b c d mxy : BitVec 64) : Reg → BitVec 64
+private def b3TestRegs (a b c d mxy : BitVec 64) : TcbReg → BitVec 64
   | .rdi => 0x1000#64
   | .rsi => a
   | .rdx => b
@@ -4205,7 +4205,7 @@ private theorem run_b3_oob_10 :
 Tampering rotation constant `16` → `15` at byte `0x32` produces a strictly wrong `state[12]`
 on BLAKE3 IV input, mathematically refuting soundness against `blake3GSpec`! -/
 theorem blake3_g_round_tampered_rot15_refuted :
-    ¬ (∀ (mem : Mem) (statePtr a b c d mxy : BitVec 64) (regs : Reg → BitVec 64),
+    ¬ (∀ (mem : Mem) (statePtr a b c d mxy : BitVec 64) (regs : TcbReg → BitVec 64),
         regs .rdi = statePtr → regs .rsi = a → regs .rdx = b →
         regs .rcx = c → regs .r8 = d → regs .r9 = mxy →
         a.toNat < 16 → b.toNat < 16 → c.toNat < 16 → d.toNat < 16 →
@@ -4230,7 +4230,7 @@ theorem blake3_g_round_tampered_rot15_refuted :
 Tampering `cmpq $16, %rsi` → `cmpq $32, %rsi` at byte `0x03` causes OOB index `a = 16` to FAULT
 on a 64-byte-authorized state buffer (`PROT_NONE` guard!) instead of safely returning `-1`! -/
 theorem blake3_g_round_tampered_oob_guard_refuted :
-    ¬ (∀ (mem : Mem) (statePtr a b c d mxy : BitVec 64) (regs : Reg → BitVec 64),
+    ¬ (∀ (mem : Mem) (statePtr a b c d mxy : BitVec 64) (regs : TcbReg → BitVec 64),
         regs .rdi = statePtr → regs .rsi = a → regs .rdx = b →
         regs .rcx = c → regs .r8 = d → regs .r9 = mxy →
         (execAbi blake3TamperedOobGuardBytes (auth64At statePtr) BLAKE3_G_FUEL regs mem).faulted = false) := by
