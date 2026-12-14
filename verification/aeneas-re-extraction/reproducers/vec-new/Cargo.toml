@@ -1,7 +1,0 @@
-[package]
-name = "vec-new-function-item-1238879f"
-version = "0.1.0"
-edition = "2021"
-publish = false
-
-[workspace]

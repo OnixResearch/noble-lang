@@ -1,1 +1,0 @@
-def once [ let x x m.addone ]
