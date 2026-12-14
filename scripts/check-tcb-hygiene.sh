@@ -236,6 +236,9 @@ required_files = [
     "verification/gpu-lower/proofs/NobleNssaVcGen.lean",
     "verification/gpu-lower/proofs/NobleModelMigrations.lean",
     "verification/gpu-lower/proofs/NobleE2ESpecToBytes.lean",
+    "verification/gpu-lower/proofs/NobleProofChainAlgebra.lean",
+    "verification/gpu-lower/proofs/NobleZeroTrustAutoOpt.lean",
+    "verification/gpu-lower/proofs/NobleSystemMasterE2E.lean",
 ]
 hits = []
 for lf in required_files:

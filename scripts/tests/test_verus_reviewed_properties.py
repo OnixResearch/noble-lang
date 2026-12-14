@@ -5,7 +5,7 @@ The aggregate Verus gate (`verify-verus.sh`) can stay green when a reviewed
 postcondition is weakened: the function still verifies, the count still
 passes.  These tests pin the independent reviewed-property checker and also
 run the real script end to end against a fixture crate plus a fake Verus that
-reports `success=true, verified=455, errors=0`, proving the aggregate cannot
+reports `success=true, verified=515, errors=0`, proving the aggregate cannot
 mask contract drift, a missing pin, or a stale roster.
 """
 
@@ -42,7 +42,7 @@ print(json.dumps({
     "verification-results": {
         "is-verifying-entire-crate": True,
         "success": True,
-        "verified": 455,
+        "verified": 515,
         "errors": 0,
         "encountered-error": False,
         "encountered-vir-error": False,
