@@ -1,0 +1,1233 @@
+#![forbid(unsafe_code)]
+//! Offline Local Persistent Store (`noble-store-core::local_disk`).
+//!
+//! Zero `iroh`, zero `tokio`, zero networking dependencies.
+//! Provides crash-safe `O_NOFOLLOW` + `create_new(true)` local persistence for:
+//! - `<root>/blobs/` (`DiskBlobStore`)
+//! - `<root>/contract/` (live `ContractEntry` records + `DocKey::Contract` index records)
+//! - `<root>/impl/` (live `ImplCandidateRef` discovery records + `DocKey::Impl` index records)
+//! - `<root>/docs/` (general `DocKey::Spec` index records)
+//! - `<root>/slots/` (`AtomicFsSlotTable`)
+//! - Pinned-slot garbage collection (`gc_unreferenced_blobs`)
+//! - Text-hash candidate discovery followed by exact semantic matching (`LocalOfflineStore`).
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::core::{
+    reject_duplicate_json_keys, AbiId, AuthorId, Blake3Hex32, BlobStorePort, BundleHash,
+    ContractEntry, ContractId, CoreError, DocIndexEntry, DocIndexPort, DocKey, ImplBundle,
+    ImplCandidateRef, ProofContextId, SemanticMatchQuery, SpecId, SwImportIdHex, TextHash,
+    VerifiedImplSlot, MAX_BUNDLE_BYTES, MAX_CONTRACT_ENTRY_BYTES,
+};
+use crate::fs_slot::{
+    atomic_write_via_nofollow_temp, is_pid_alive, next_atomic_write_seq, parse_tmp_pid,
+    read_regular_file_nofollow, reject_symlink_in_path, resolve_out_dir_path,
+    verify_existing_dir_no_symlinks, write_new_nofollow_temp_mode, AtomicFsSlotTable,
+    ReadRegularFileError,
+};
+
+/// Hard capacity cap on persisted blobs in `DiskBlobStore`.
+pub const MAX_DISK_BLOBS: usize = 4096;
+/// Hard capacity cap on persisted doc index entries in `DiskDocIndex`.
+pub const MAX_DISK_DOC_ENTRIES: usize = 4096;
+/// Hard cap on a single `.doc.json` record file size (8 KiB).
+pub const MAX_DOC_RECORD_BYTES: usize = 8 * 1024;
+/// Hard cap on persisted `contract/` entries scanned.
+pub const MAX_DISK_CONTRACTS: usize = 4096;
+/// Hard cap on persisted `impl/` candidate discovery records scanned.
+pub const MAX_DISK_IMPL_CANDIDATES: usize = 4096;
+
+const DISK_DOC_KEY_DOMAIN: &[u8] = b"noble-disk-doc/v1\0";
+const IMPL_CANDIDATE_KEY_DOMAIN: &[u8] = b"noble-impl-candidate/v1\0";
+const GC_LOCK_FILENAME: &str = ".gc.lock";
+const MAX_GC_LOCK_BYTES: usize = 64;
+const DISK_DOC_SCHEMA: &str = "noble-disk-doc-record/v1";
+const IMPL_CANDIDATE_SCHEMA: &str = "noble-impl-candidate-record/v1";
+
+pub fn map_read_err(path: &Path, err: ReadRegularFileError) -> CoreError {
+    match err {
+        ReadRegularFileError::SymlinkAttack(msg) => CoreError::Transport(msg),
+        ReadRegularFileError::Other => {
+            CoreError::Transport(format!("failed reading regular file `{}`", path.display()))
+        }
+    }
+}
+
+pub fn reject_symlink_dest(path: &Path) -> Result<(), CoreError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(CoreError::Transport(format!(
+            "destination `{}` is a symlink (rejected fail-closed)",
+            path.display()
+        ))),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(CoreError::Transport(format!(
+            "stat destination `{}`: {e}",
+            path.display()
+        ))),
+    }
+}
+
+pub fn ensure_hardened_dir(dir: &Path) -> Result<PathBuf, CoreError> {
+    let resolved = resolve_out_dir_path(dir)?;
+    reject_symlink_in_path(&resolved, true)?;
+    fs::create_dir_all(&resolved)
+        .map_err(|e| CoreError::Transport(format!("create dir `{}`: {e}", resolved.display())))?;
+    verify_existing_dir_no_symlinks(&resolved)?;
+    Ok(resolved)
+}
+
+/// Atomically write `bytes` to `path` via `create_new(true)` + `O_NOFOLLOW` temp file
+/// after verifying parent directory traversal & symlink invariants fail-closed.
+pub fn write_file_atomic_nofollow(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
+    let resolved = resolve_out_dir_path(path)?;
+    reject_symlink_in_path(&resolved, true)?;
+    let parent = resolved.parent().ok_or_else(|| {
+        CoreError::Transport(format!(
+            "target path `{}` has no parent directory",
+            resolved.display()
+        ))
+    })?;
+    let verified_parent = ensure_hardened_dir(parent)?;
+    let file_name = resolved
+        .file_name()
+        .ok_or_else(|| {
+            CoreError::Transport(format!("target path `{}` has no file name", resolved.display()))
+        })?
+        .to_string_lossy()
+        .into_owned();
+    let dest = verified_parent.join(&file_name);
+    reject_symlink_dest(&dest)?;
+    let seq = next_atomic_write_seq();
+    let tmp_path = verified_parent.join(format!(
+        ".{file_name}.tmp.{}.{seq}",
+        std::process::id()
+    ));
+    atomic_write_via_nofollow_temp(&tmp_path, &dest, bytes).map_err(CoreError::Transport)
+}
+
+/// Validated, symlink-free on-disk directory layout for an offline local store (and shared by
+/// network daemons).
+///
+/// Layout:
+/// - `<root>/blobs/`
+/// - `<root>/contract/` (live `ContractEntry` files & `DocKey::Contract` index records)
+/// - `<root>/impl/` (live `ImplCandidateRef` records & `DocKey::Impl` index records)
+/// - `<root>/docs/` (general `DocKey::Spec` index records)
+/// - `<root>/slots/` (atomic slot commits)
+/// - `<root>/peers.json` (optional network peer book path; unused offline)
+/// - `<root>/node.key` (optional network identity key path; unused offline)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DataDirLayout {
+    root_dir: PathBuf,
+    blobs_dir: PathBuf,
+    contract_dir: PathBuf,
+    impl_dir: PathBuf,
+    docs_dir: PathBuf,
+    slots_dir: PathBuf,
+    peers_path: PathBuf,
+    node_key_path: PathBuf,
+}
+
+impl DataDirLayout {
+    pub fn open(root: PathBuf) -> Result<Self, CoreError> {
+        let root_dir = ensure_hardened_dir(&root)?;
+        let blobs_dir = ensure_hardened_dir(&root_dir.join("blobs"))?;
+        let contract_dir = ensure_hardened_dir(&root_dir.join("contract"))?;
+        let impl_dir = ensure_hardened_dir(&root_dir.join("impl"))?;
+        let docs_dir = ensure_hardened_dir(&root_dir.join("docs"))?;
+        let slots_dir = ensure_hardened_dir(&root_dir.join("slots"))?;
+        let peers_path = root_dir.join("peers.json");
+        let node_key_path = root_dir.join("node.key");
+        reject_symlink_dest(&peers_path)?;
+        reject_symlink_dest(&node_key_path)?;
+        Ok(Self {
+            root_dir,
+            blobs_dir,
+            contract_dir,
+            impl_dir,
+            docs_dir,
+            slots_dir,
+            peers_path,
+            node_key_path,
+        })
+    }
+
+    pub fn root_dir(&self) -> &Path {
+        &self.root_dir
+    }
+
+    pub fn blobs_dir(&self) -> &Path {
+        &self.blobs_dir
+    }
+
+    pub fn contract_dir(&self) -> &Path {
+        &self.contract_dir
+    }
+
+    pub fn impl_dir(&self) -> &Path {
+        &self.impl_dir
+    }
+
+    pub fn docs_dir(&self) -> &Path {
+        &self.docs_dir
+    }
+
+    pub fn slots_dir(&self) -> &Path {
+        &self.slots_dir
+    }
+
+    pub fn peers_path(&self) -> &Path {
+        &self.peers_path
+    }
+
+    pub fn node_key_path(&self) -> &Path {
+        &self.node_key_path
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DiskBlobStore (implements BlobStorePort)
+// ---------------------------------------------------------------------------
+
+/// Crash-safe, content-addressed on-disk blob store under `<data_dir>/blobs/`.
+#[derive(Debug, Clone)]
+pub struct DiskBlobStore {
+    blobs_dir: PathBuf,
+}
+
+impl DiskBlobStore {
+    pub fn open(blobs_dir: PathBuf) -> Result<Self, CoreError> {
+        let resolved = ensure_hardened_dir(&blobs_dir)?;
+        Ok(Self {
+            blobs_dir: resolved,
+        })
+    }
+
+    pub fn blobs_dir(&self) -> &Path {
+        &self.blobs_dir
+    }
+
+    pub fn blob_path(&self, hash: &BundleHash) -> PathBuf {
+        self.blobs_dir.join(format!("{}.blob", hash.to_hex()))
+    }
+
+    pub fn contains_blob(&self, hash: &BundleHash) -> Result<bool, CoreError> {
+        verify_existing_dir_no_symlinks(&self.blobs_dir)?;
+        let path = self.blob_path(hash);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(CoreError::Transport(format!(
+                        "blob `{}` is a symlink (rejected fail-closed)",
+                        path.display()
+                    )));
+                }
+                Ok(meta.is_file())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(CoreError::Transport(format!(
+                "stat blob `{}`: {e}",
+                path.display()
+            ))),
+        }
+    }
+
+    /// Return all persisted blob hashes sorted canonically (bounded by `MAX_DISK_BLOBS`).
+    pub fn list_blob_hashes(&self) -> Result<Vec<BundleHash>, CoreError> {
+        verify_existing_dir_no_symlinks(&self.blobs_dir)?;
+        let mut hashes = Vec::new();
+        let read_dir = fs::read_dir(&self.blobs_dir).map_err(|e| {
+            CoreError::Transport(format!("read_dir `{}`: {e}", self.blobs_dir.display()))
+        })?;
+        for entry_res in read_dir {
+            let entry = entry_res.map_err(|e| {
+                CoreError::Transport(format!(
+                    "read_dir entry in `{}`: {e}",
+                    self.blobs_dir.display()
+                ))
+            })?;
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path)
+                .map_err(|e| CoreError::Transport(format!("lstat `{}`: {e}", path.display())))?;
+            if meta.file_type().is_symlink() {
+                return Err(CoreError::Transport(format!(
+                    "symlink `{}` found in blobs dir (rejected fail-closed)",
+                    path.display()
+                )));
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                continue;
+            }
+            if let Some(hex_str) = name.strip_suffix(".blob") {
+                if hashes.len() >= MAX_DISK_BLOBS {
+                    return Err(CoreError::Transport(format!(
+                        "disk blob store exceeds MAX_DISK_BLOBS ({MAX_DISK_BLOBS})"
+                    )));
+                }
+                let hash = BundleHash::parse_hex(hex_str)?;
+                hashes.push(hash);
+            }
+        }
+        hashes.sort();
+        Ok(hashes)
+    }
+
+    fn count_blobs(&self) -> Result<usize, CoreError> {
+        let mut count = 0usize;
+        let read_dir = fs::read_dir(&self.blobs_dir).map_err(|e| {
+            CoreError::Transport(format!("read_dir `{}`: {e}", self.blobs_dir.display()))
+        })?;
+        for entry_res in read_dir {
+            let entry = entry_res.map_err(|e| {
+                CoreError::Transport(format!(
+                    "read_dir entry in `{}`: {e}",
+                    self.blobs_dir.display()
+                ))
+            })?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.starts_with('.') && name.ends_with(".blob") {
+                count = count.saturating_add(1);
+            }
+        }
+        Ok(count)
+    }
+}
+
+impl BlobStorePort for DiskBlobStore {
+    fn put_blob(&self, bytes: &[u8]) -> Result<BundleHash, CoreError> {
+        if bytes.len() > MAX_BUNDLE_BYTES {
+            return Err(CoreError::BundleTooLarge {
+                actual: bytes.len(),
+                max: MAX_BUNDLE_BYTES,
+            });
+        }
+        verify_existing_dir_no_symlinks(&self.blobs_dir)?;
+        let hash = BundleHash::of_bytes(bytes);
+        let dest = self.blob_path(&hash);
+        reject_symlink_dest(&dest)?;
+
+        match fs::symlink_metadata(&dest) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(CoreError::Transport(format!(
+                        "blob destination `{}` must be a non-symlink regular file",
+                        dest.display()
+                    )));
+                }
+                let existing = read_regular_file_nofollow(&dest, MAX_BUNDLE_BYTES)
+                    .map_err(|e| map_read_err(&dest, e))?;
+                if BundleHash::of_bytes(&existing) == hash {
+                    return Ok(hash);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let existing_count = self.count_blobs()?;
+                if existing_count >= MAX_DISK_BLOBS {
+                    return Err(CoreError::Transport(format!(
+                        "disk blob store at capacity MAX_DISK_BLOBS ({MAX_DISK_BLOBS})"
+                    )));
+                }
+            }
+            Err(e) => {
+                return Err(CoreError::Transport(format!(
+                    "stat blob destination `{}`: {e}",
+                    dest.display()
+                )));
+            }
+        }
+
+        let seq = next_atomic_write_seq();
+        let tmp_path = self.blobs_dir.join(format!(
+            ".{}.blob.tmp.{}.{seq}",
+            hash.to_hex(),
+            std::process::id()
+        ));
+        atomic_write_via_nofollow_temp(&tmp_path, &dest, bytes).map_err(CoreError::Transport)?;
+        Ok(hash)
+    }
+
+    fn get_blob(&self, hash: &BundleHash, max_bytes: usize) -> Result<Vec<u8>, CoreError> {
+        verify_existing_dir_no_symlinks(&self.blobs_dir)?;
+        let capped = max_bytes.min(MAX_BUNDLE_BYTES);
+        let path = self.blob_path(hash);
+        let bytes = read_regular_file_nofollow(&path, capped).map_err(|e| map_read_err(&path, e))?;
+        let actual = BundleHash::of_bytes(&bytes);
+        if &actual != hash {
+            return Err(CoreError::BundleHashMismatch {
+                expected: hash.to_hex(),
+                actual: actual.to_hex(),
+            });
+        }
+        Ok(bytes)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DiskDocIndex (implements DocIndexPort with live `contract/` and `impl/` dirs)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DiskDocRecordWire {
+    schema: String,
+    key: String,
+    author: String,
+    blob_hash_hex: String,
+    claimed_len: u64,
+}
+
+fn compute_doc_record_id(entry: &DocIndexEntry) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(DISK_DOC_KEY_DOMAIN);
+    let key_s = entry.key.to_key_string();
+    h.update(&(key_s.len() as u64).to_le_bytes());
+    h.update(key_s.as_bytes());
+    h.update(&[0u8]);
+    let author_s = entry.author.as_str();
+    h.update(&(author_s.len() as u64).to_le_bytes());
+    h.update(author_s.as_bytes());
+    h.update(&[0u8]);
+    h.update(entry.blob_hash.as_digest().as_bytes());
+    h.finalize().to_hex().to_string()
+}
+
+/// Crash-safe persistent doc index partitioning `contract/` and `impl/` entries alongside `docs/`.
+#[derive(Debug, Clone)]
+pub struct DiskDocIndex {
+    docs_dir: PathBuf,
+    contract_dir: PathBuf,
+    impl_dir: PathBuf,
+}
+
+impl DiskDocIndex {
+    /// Open using a single root `docs_dir` (creating `contract/` and `impl/` siblings if opened
+    /// via `open_from_layout`, or subdirectories under `docs_dir` when opened standalone).
+    pub fn open(docs_dir: PathBuf) -> Result<Self, CoreError> {
+        let resolved = ensure_hardened_dir(&docs_dir)?;
+        let contract_dir = ensure_hardened_dir(&resolved.join("contract"))?;
+        let impl_dir = ensure_hardened_dir(&resolved.join("impl"))?;
+        Ok(Self {
+            docs_dir: resolved,
+            contract_dir,
+            impl_dir,
+        })
+    }
+
+    /// Open directly against a [`DataDirLayout`] so `contract/` and `impl/` live at
+    /// `<root>/contract/` and `<root>/impl/`.
+    pub fn open_from_layout(layout: &DataDirLayout) -> Result<Self, CoreError> {
+        let docs_dir = ensure_hardened_dir(layout.docs_dir())?;
+        let contract_dir = ensure_hardened_dir(layout.contract_dir())?;
+        let impl_dir = ensure_hardened_dir(layout.impl_dir())?;
+        Ok(Self {
+            docs_dir,
+            contract_dir,
+            impl_dir,
+        })
+    }
+
+    pub fn docs_dir(&self) -> &Path {
+        &self.docs_dir
+    }
+
+    pub fn contract_dir(&self) -> &Path {
+        &self.contract_dir
+    }
+
+    pub fn impl_dir(&self) -> &Path {
+        &self.impl_dir
+    }
+
+    fn target_dir_for_key(&self, key: &DocKey) -> &Path {
+        match key {
+            DocKey::Contract {
+                spec_id: _,
+                contract_id: _,
+            } => &self.contract_dir,
+            DocKey::Impl {
+                abi_id: _,
+                artifact_blake3: _,
+            } => &self.impl_dir,
+            DocKey::Spec { spec_id: _ } => &self.docs_dir,
+        }
+    }
+
+    fn read_doc_files_in_dir(
+        dir: &Path,
+        out: &mut Vec<DocIndexEntry>,
+    ) -> Result<(), CoreError> {
+        verify_existing_dir_no_symlinks(dir)?;
+        let mut files: Vec<(String, PathBuf)> = Vec::new();
+        let read_dir = fs::read_dir(dir)
+            .map_err(|e| CoreError::Transport(format!("read_dir `{}`: {e}", dir.display())))?;
+        for entry_res in read_dir {
+            let entry = entry_res.map_err(|e| {
+                CoreError::Transport(format!("read_dir entry in `{}`: {e}", dir.display()))
+            })?;
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path)
+                .map_err(|e| CoreError::Transport(format!("lstat `{}`: {e}", path.display())))?;
+            if meta.file_type().is_symlink() {
+                return Err(CoreError::Transport(format!(
+                    "symlink `{}` found in docs dir (rejected fail-closed)",
+                    path.display()
+                )));
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.starts_with('.') && name.ends_with(".doc.json") && meta.is_file() {
+                if out.len().saturating_add(files.len()) >= MAX_DISK_DOC_ENTRIES {
+                    return Err(CoreError::Transport(format!(
+                        "disk doc index exceeds MAX_DISK_DOC_ENTRIES ({MAX_DISK_DOC_ENTRIES})"
+                    )));
+                }
+                files.push((name, path));
+            }
+        }
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+
+        for (_, path) in files {
+            let raw = read_regular_file_nofollow(&path, MAX_DOC_RECORD_BYTES)
+                .map_err(|e| map_read_err(&path, e))?;
+            reject_duplicate_json_keys(&raw)?;
+            let wire: DiskDocRecordWire = serde_json::from_slice(&raw)
+                .map_err(|e| CoreError::MalformedJson(format!("disk doc record: {e}")))?;
+            let DiskDocRecordWire {
+                schema,
+                key,
+                author,
+                blob_hash_hex,
+                claimed_len,
+            } = wire;
+            if schema != DISK_DOC_SCHEMA {
+                return Err(CoreError::MalformedJson(format!(
+                    "unexpected disk doc record schema `{schema}`"
+                )));
+            }
+            if out.len() < MAX_DISK_DOC_ENTRIES {
+                out.push(DocIndexEntry {
+                    key: DocKey::parse(&key)?,
+                    author: AuthorId::parse(&author)?,
+                    blob_hash: BundleHash::parse_hex(&blob_hash_hex)?,
+                    claimed_len,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Return all persisted `DocIndexEntry` records across `contract/`, `impl/`, and `docs/`.
+    pub fn list_all_entries(&self) -> Result<Vec<DocIndexEntry>, CoreError> {
+        let mut out = Vec::new();
+        Self::read_doc_files_in_dir(&self.contract_dir, &mut out)?;
+        Self::read_doc_files_in_dir(&self.impl_dir, &mut out)?;
+        Self::read_doc_files_in_dir(&self.docs_dir, &mut out)?;
+        Ok(out)
+    }
+
+    fn count_docs_in_dir(dir: &Path) -> Result<usize, CoreError> {
+        let mut count = 0usize;
+        let read_dir = fs::read_dir(dir)
+            .map_err(|e| CoreError::Transport(format!("read_dir `{}`: {e}", dir.display())))?;
+        for entry_res in read_dir {
+            let entry = entry_res.map_err(|e| {
+                CoreError::Transport(format!("read_dir entry in `{}`: {e}", dir.display()))
+            })?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.starts_with('.') && name.ends_with(".doc.json") {
+                count = count.saturating_add(1);
+            }
+        }
+        Ok(count)
+    }
+
+    fn count_total_docs(&self) -> Result<usize, CoreError> {
+        let c1 = Self::count_docs_in_dir(&self.contract_dir)?;
+        let c2 = Self::count_docs_in_dir(&self.impl_dir)?;
+        let c3 = Self::count_docs_in_dir(&self.docs_dir)?;
+        Ok(c1.saturating_add(c2).saturating_add(c3))
+    }
+}
+
+impl DocIndexPort for DiskDocIndex {
+    fn publish_entry(&self, entry: DocIndexEntry) -> Result<(), CoreError> {
+        let target_dir = self.target_dir_for_key(&entry.key);
+        verify_existing_dir_no_symlinks(target_dir)?;
+        let record_id = compute_doc_record_id(&entry);
+        let dest = target_dir.join(format!("{record_id}.doc.json"));
+        reject_symlink_dest(&dest)?;
+
+        match fs::symlink_metadata(&dest) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(CoreError::Transport(format!(
+                        "doc destination `{}` must be a non-symlink regular file",
+                        dest.display()
+                    )));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let existing = self.count_total_docs()?;
+                if existing >= MAX_DISK_DOC_ENTRIES {
+                    return Err(CoreError::Transport(format!(
+                        "disk doc index at capacity MAX_DISK_DOC_ENTRIES ({MAX_DISK_DOC_ENTRIES})"
+                    )));
+                }
+            }
+            Err(e) => {
+                return Err(CoreError::Transport(format!(
+                    "stat doc destination `{}`: {e}",
+                    dest.display()
+                )));
+            }
+        }
+
+        let wire = DiskDocRecordWire {
+            schema: DISK_DOC_SCHEMA.to_string(),
+            key: entry.key.to_key_string(),
+            author: entry.author.as_str().to_string(),
+            blob_hash_hex: entry.blob_hash.to_hex(),
+            claimed_len: entry.claimed_len,
+        };
+        let bytes = serde_json::to_vec(&wire)
+            .map_err(|e| CoreError::MalformedJson(format!("serialize disk doc record: {e}")))?;
+        if bytes.len() > MAX_DOC_RECORD_BYTES {
+            return Err(CoreError::Transport(format!(
+                "doc record size {} exceeds MAX_DOC_RECORD_BYTES ({MAX_DOC_RECORD_BYTES})",
+                bytes.len()
+            )));
+        }
+
+        let seq = next_atomic_write_seq();
+        let tmp_path = target_dir.join(format!(
+            ".{record_id}.doc.json.tmp.{}.{seq}",
+            std::process::id()
+        ));
+        atomic_write_via_nofollow_temp(&tmp_path, &dest, &bytes).map_err(CoreError::Transport)?;
+        Ok(())
+    }
+
+    fn list_impls_for_abi(
+        &self,
+        abi_id: &AbiId,
+        max_entries: usize,
+    ) -> Result<Vec<DocIndexEntry>, CoreError> {
+        let mut impls = Vec::new();
+        Self::read_doc_files_in_dir(&self.impl_dir, &mut impls)?;
+        // Also scan legacy flat `docs_dir` for backward compatibility if any records sit there.
+        Self::read_doc_files_in_dir(&self.docs_dir, &mut impls)?;
+        let cap = max_entries.min(MAX_DISK_DOC_ENTRIES);
+        let mut matched = Vec::new();
+        for entry in impls {
+            if matched.len() >= cap {
+                break;
+            }
+            match &entry.key {
+                DocKey::Impl {
+                    abi_id: a,
+                    artifact_blake3: _,
+                } if a == abi_id => matched.push(entry),
+                DocKey::Impl {
+                    abi_id: _,
+                    artifact_blake3: _,
+                }
+                | DocKey::Spec { spec_id: _ }
+                | DocKey::Contract {
+                    spec_id: _,
+                    contract_id: _,
+                } => {}
+            }
+        }
+        Ok(matched)
+    }
+
+    fn list_contracts_for_spec(
+        &self,
+        spec_id: &SpecId,
+        max_entries: usize,
+    ) -> Result<Vec<DocIndexEntry>, CoreError> {
+        let mut contracts = Vec::new();
+        Self::read_doc_files_in_dir(&self.contract_dir, &mut contracts)?;
+        let cap = max_entries.min(MAX_DISK_DOC_ENTRIES);
+        let mut matched = Vec::new();
+        for entry in contracts {
+            if matched.len() >= cap {
+                break;
+            }
+            match &entry.key {
+                DocKey::Contract {
+                    spec_id: s,
+                    contract_id: _,
+                } if s == spec_id => matched.push(entry),
+                DocKey::Contract {
+                    spec_id: _,
+                    contract_id: _,
+                }
+                | DocKey::Spec { spec_id: _ }
+                | DocKey::Impl {
+                    abi_id: _,
+                    artifact_blake3: _,
+                } => {}
+            }
+        }
+        Ok(matched)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live Offline Store: `contract/` + `impl/` Candidate Discovery + Exact Semantic Match
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImplCandidateRecordWire {
+    schema: String,
+    text_hash: String,
+    sw_import_id: String,
+    spec_id: String,
+    contract_id: String,
+    abi_id: String,
+    proof_context_id: String,
+    bundle_hash: String,
+}
+
+fn compute_impl_candidate_id(cand: &ImplCandidateRef) -> String {
+    let ImplCandidateRef {
+        text_hash,
+        sw_import_id,
+        spec_id,
+        contract_id,
+        abi_id,
+        proof_context_id,
+        bundle_hash,
+    } = cand;
+    let mut h = blake3::Hasher::new();
+    h.update(IMPL_CANDIDATE_KEY_DOMAIN);
+    h.update(text_hash.as_digest().as_bytes());
+    h.update(sw_import_id.as_digest().as_bytes());
+    h.update(spec_id.as_digest().as_bytes());
+    h.update(contract_id.as_digest().as_bytes());
+    h.update(abi_id.as_digest().as_bytes());
+    h.update(proof_context_id.as_digest().as_bytes());
+    h.update(bundle_hash.as_digest().as_bytes());
+    h.finalize().to_hex().to_string()
+}
+
+/// Complete 100% offline local store combining `DataDirLayout`, `DiskBlobStore`, `DiskDocIndex`,
+/// live `contract/` entries, and `impl/` text-hash discovery + exact semantic matching.
+#[derive(Debug, Clone)]
+pub struct LocalOfflineStore {
+    layout: DataDirLayout,
+    blobs: DiskBlobStore,
+    docs: DiskDocIndex,
+}
+
+impl LocalOfflineStore {
+    pub fn open(root: PathBuf) -> Result<Self, CoreError> {
+        let layout = DataDirLayout::open(root)?;
+        let blobs = DiskBlobStore::open(layout.blobs_dir().to_path_buf())?;
+        let docs = DiskDocIndex::open_from_layout(&layout)?;
+        Ok(Self {
+            layout,
+            blobs,
+            docs,
+        })
+    }
+
+    pub fn layout(&self) -> &DataDirLayout {
+        &self.layout
+    }
+
+    pub fn blobs(&self) -> &DiskBlobStore {
+        &self.blobs
+    }
+
+    pub fn docs(&self) -> &DiskDocIndex {
+        &self.docs
+    }
+
+    /// Write a live `ContractEntry` into `<root>/contract/` AND index it via `DocIndexPort`.
+    pub fn write_contract(
+        &self,
+        author: AuthorId,
+        entry: &ContractEntry,
+    ) -> Result<BundleHash, CoreError> {
+        verify_existing_dir_no_symlinks(self.layout.contract_dir())?;
+        let wire = entry.to_wire_bytes()?;
+        let blob_hash = self.blobs.put_blob(&wire)?;
+        let contract_filename = format!(
+            "{}.{}.contract.json",
+            entry.spec_id().to_hex(),
+            entry.contract_id().to_hex()
+        );
+        let dest = self.layout.contract_dir().join(&contract_filename);
+        reject_symlink_dest(&dest)?;
+        let seq = next_atomic_write_seq();
+        let tmp = self.layout.contract_dir().join(format!(
+            ".{contract_filename}.tmp.{}.{seq}",
+            std::process::id()
+        ));
+        atomic_write_via_nofollow_temp(&tmp, &dest, &wire).map_err(CoreError::Transport)?;
+        self.docs.publish_entry(DocIndexEntry {
+            key: entry.doc_key(),
+            author,
+            blob_hash: blob_hash.clone(),
+            claimed_len: wire.len() as u64,
+        })?;
+        Ok(blob_hash)
+    }
+
+    /// Read a live `ContractEntry` from `<root>/contract/` and verify its canonical BLAKE3 digest.
+    pub fn read_contract(
+        &self,
+        spec_id: &SpecId,
+        contract_id: &ContractId,
+    ) -> Result<Option<ContractEntry>, CoreError> {
+        verify_existing_dir_no_symlinks(self.layout.contract_dir())?;
+        let contract_filename = format!(
+            "{}.{}.contract.json",
+            spec_id.to_hex(),
+            contract_id.to_hex()
+        );
+        let path = self.layout.contract_dir().join(&contract_filename);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(CoreError::Transport(format!(
+                        "contract file `{}` must be a regular non-symlink file",
+                        path.display()
+                    )));
+                }
+                let raw = read_regular_file_nofollow(&path, MAX_CONTRACT_ENTRY_BYTES)
+                    .map_err(|e| map_read_err(&path, e))?;
+                let parsed = ContractEntry::from_wire_bytes(&raw)?;
+                if parsed.spec_id() != spec_id || parsed.contract_id() != contract_id {
+                    return Err(CoreError::MalformedJson(
+                        "contract file spec_id/contract_id disagrees with filename".to_string(),
+                    ));
+                }
+                Ok(Some(parsed))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(CoreError::Transport(format!(
+                "stat contract file `{}`: {e}",
+                path.display()
+            ))),
+        }
+    }
+
+    /// List all persisted live `ContractEntry` records in `<root>/contract/`.
+    pub fn list_contracts(&self) -> Result<Vec<ContractEntry>, CoreError> {
+        verify_existing_dir_no_symlinks(self.layout.contract_dir())?;
+        let mut files: Vec<(String, PathBuf)> = Vec::new();
+        let read_dir = fs::read_dir(self.layout.contract_dir()).map_err(|e| {
+            CoreError::Transport(format!(
+                "read_dir `{}`: {e}",
+                self.layout.contract_dir().display()
+            ))
+        })?;
+        for entry_res in read_dir {
+            let entry = entry_res.map_err(|e| {
+                CoreError::Transport(format!(
+                    "read_dir entry in `{}`: {e}",
+                    self.layout.contract_dir().display()
+                ))
+            })?;
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path)
+                .map_err(|e| CoreError::Transport(format!("lstat `{}`: {e}", path.display())))?;
+            if meta.file_type().is_symlink() {
+                return Err(CoreError::Transport(format!(
+                    "symlink `{}` found in contract dir (rejected fail-closed)",
+                    path.display()
+                )));
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.starts_with('.') && name.ends_with(".contract.json") && meta.is_file() {
+                if files.len() >= MAX_DISK_CONTRACTS {
+                    return Err(CoreError::Transport(format!(
+                        "contract dir exceeds MAX_DISK_CONTRACTS ({MAX_DISK_CONTRACTS})"
+                    )));
+                }
+                files.push((name, path));
+            }
+        }
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut out = Vec::with_capacity(files.len());
+        for (_, path) in files {
+            let raw = read_regular_file_nofollow(&path, MAX_CONTRACT_ENTRY_BYTES)
+                .map_err(|e| map_read_err(&path, e))?;
+            out.push(ContractEntry::from_wire_bytes(&raw)?);
+        }
+        Ok(out)
+    }
+
+    /// Publish an `ImplBundle` under `<root>/impl/` keyed by BOTH its raw text hash (for
+    /// candidate discovery) AND its exact semantic identity `(sw_import_id, contract_id, abi_id,
+    /// proof_context_id)` so identical bytes carrying multiple contracts or proof contexts
+    /// coexist cleanly without colliding!
+    pub fn write_impl_candidate(
+        &self,
+        author: AuthorId,
+        bundle: &ImplBundle,
+        sw_import_id: SwImportIdHex,
+        proof_context_id: ProofContextId,
+    ) -> Result<ImplCandidateRef, CoreError> {
+        verify_existing_dir_no_symlinks(self.layout.impl_dir())?;
+        let wire = bundle.to_wire_bytes()?;
+        let blob_hash = self.blobs.put_blob(&wire)?;
+        let candidate = ImplCandidateRef {
+            text_hash: bundle.text_hash(),
+            sw_import_id,
+            spec_id: bundle.spec_id().clone(),
+            contract_id: bundle.contract_id().clone(),
+            abi_id: bundle.abi_id().clone(),
+            proof_context_id,
+            bundle_hash: blob_hash.clone(),
+        };
+        let record_id = compute_impl_candidate_id(&candidate);
+        let filename = format!("{record_id}.candidate.json");
+        let dest = self.layout.impl_dir().join(&filename);
+        reject_symlink_dest(&dest)?;
+
+        let cand_wire = ImplCandidateRecordWire {
+            schema: IMPL_CANDIDATE_SCHEMA.to_string(),
+            text_hash: candidate.text_hash.to_hex(),
+            sw_import_id: candidate.sw_import_id.to_hex(),
+            spec_id: candidate.spec_id.to_hex(),
+            contract_id: candidate.contract_id.to_hex(),
+            abi_id: candidate.abi_id.to_hex(),
+            proof_context_id: candidate.proof_context_id.to_hex(),
+            bundle_hash: candidate.bundle_hash.to_hex(),
+        };
+        let bytes = serde_json::to_vec(&cand_wire)
+            .map_err(|e| CoreError::MalformedJson(format!("serialize candidate record: {e}")))?;
+        let seq = next_atomic_write_seq();
+        let tmp = self
+            .layout
+            .impl_dir()
+            .join(format!(".{filename}.tmp.{}.{seq}", std::process::id()));
+        atomic_write_via_nofollow_temp(&tmp, &dest, &bytes).map_err(CoreError::Transport)?;
+
+        self.docs.publish_entry(DocIndexEntry {
+            key: bundle.doc_key(),
+            author,
+            blob_hash,
+            claimed_len: wire.len() as u64,
+        })?;
+        Ok(candidate)
+    }
+
+    /// Step A (Candidate Discovery ONLY): return all stored candidates sharing raw `text_hash`.
+    /// NEVER treats text-hash equality as contract/proof equality!
+    pub fn discover_candidates_by_text_hash(
+        &self,
+        text_hash: &TextHash,
+    ) -> Result<Vec<ImplCandidateRef>, CoreError> {
+        verify_existing_dir_no_symlinks(self.layout.impl_dir())?;
+        let mut files: Vec<(String, PathBuf)> = Vec::new();
+        let read_dir = fs::read_dir(self.layout.impl_dir()).map_err(|e| {
+            CoreError::Transport(format!(
+                "read_dir `{}`: {e}",
+                self.layout.impl_dir().display()
+            ))
+        })?;
+        for entry_res in read_dir {
+            let entry = entry_res.map_err(|e| {
+                CoreError::Transport(format!(
+                    "read_dir entry in `{}`: {e}",
+                    self.layout.impl_dir().display()
+                ))
+            })?;
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path)
+                .map_err(|e| CoreError::Transport(format!("lstat `{}`: {e}", path.display())))?;
+            if meta.file_type().is_symlink() {
+                return Err(CoreError::Transport(format!(
+                    "symlink `{}` found in impl dir (rejected fail-closed)",
+                    path.display()
+                )));
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.starts_with('.') && name.ends_with(".candidate.json") && meta.is_file() {
+                if files.len() >= MAX_DISK_IMPL_CANDIDATES {
+                    return Err(CoreError::Transport(format!(
+                        "impl dir exceeds MAX_DISK_IMPL_CANDIDATES ({MAX_DISK_IMPL_CANDIDATES})"
+                    )));
+                }
+                files.push((name, path));
+            }
+        }
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut matched = Vec::new();
+        for (_, path) in files {
+            let raw = read_regular_file_nofollow(&path, MAX_DOC_RECORD_BYTES)
+                .map_err(|e| map_read_err(&path, e))?;
+            reject_duplicate_json_keys(&raw)?;
+            let wire: ImplCandidateRecordWire = serde_json::from_slice(&raw)
+                .map_err(|e| CoreError::MalformedJson(format!("candidate record: {e}")))?;
+            let ImplCandidateRecordWire {
+                schema,
+                text_hash: w_text,
+                sw_import_id,
+                spec_id,
+                contract_id,
+                abi_id,
+                proof_context_id,
+                bundle_hash,
+            } = wire;
+            if schema != IMPL_CANDIDATE_SCHEMA {
+                return Err(CoreError::MalformedJson(format!(
+                    "unexpected candidate schema `{schema}`"
+                )));
+            }
+            let parsed_text = TextHash::parse_hex(&w_text)?;
+            if &parsed_text == text_hash {
+                matched.push(ImplCandidateRef {
+                    text_hash: parsed_text,
+                    sw_import_id: SwImportIdHex::parse_hex(&sw_import_id)?,
+                    spec_id: SpecId::parse_hex(&spec_id)?,
+                    contract_id: ContractId::parse_hex(&contract_id)?,
+                    abi_id: AbiId::parse_hex(&abi_id)?,
+                    proof_context_id: ProofContextId::parse_hex(&proof_context_id)?,
+                    bundle_hash: BundleHash::parse_hex(&bundle_hash)?,
+                });
+            }
+        }
+        Ok(matched)
+    }
+
+    /// Step B (Exact Semantic Matching after Text-Hash Discovery):
+    /// Discovers candidates by raw `text_hash`, then requires an EXACT semantic match on
+    /// `(sw_import_id, contract_id, abi_id, proof_context_id)` and loads the matching `ImplBundle`.
+    pub fn resolve_semantic_candidate(
+        &self,
+        text_hash: &TextHash,
+        query: &SemanticMatchQuery,
+    ) -> Result<Option<(ImplCandidateRef, ImplBundle)>, CoreError> {
+        let candidates = self.discover_candidates_by_text_hash(text_hash)?;
+        for cand in candidates {
+            if query.matches(&cand) {
+                let raw = self.blobs.get_blob(&cand.bundle_hash, MAX_BUNDLE_BYTES)?;
+                let bundle = ImplBundle::from_wire_bytes(&raw)?;
+                if &bundle.text_hash() != text_hash
+                    || bundle.contract_id() != &query.contract_id
+                    || bundle.abi_id() != &query.abi_id
+                {
+                    return Err(CoreError::MalformedJson(
+                        "resolved bundle disagrees with semantic candidate identity".to_string(),
+                    ));
+                }
+                return Ok(Some((cand, bundle)));
+            }
+        }
+        Ok(None)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pinned-Slot Garbage Collection (`gc_unreferenced_blobs`)
+// ---------------------------------------------------------------------------
+
+/// Deterministic receipt emitted by [`gc_unreferenced_blobs`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct GcReport {
+    pub retained_blobs: usize,
+    pub deleted_blobs: usize,
+    pub stale_tmps_deleted: usize,
+    pub reclaimed_bytes: u64,
+}
+
+struct GcLockGuard {
+    lock_path: PathBuf,
+}
+
+impl Drop for GcLockGuard {
+    fn drop(&mut self) {
+        match fs::remove_file(&self.lock_path) {
+            Ok(()) | Err(_) => {}
+        }
+    }
+}
+
+fn acquire_gc_lock(root_dir: &Path) -> Result<GcLockGuard, CoreError> {
+    verify_existing_dir_no_symlinks(root_dir)?;
+    let lock_path = root_dir.join(GC_LOCK_FILENAME);
+    reject_symlink_dest(&lock_path)?;
+    let payload = format!("{}\n", std::process::id());
+    if write_new_nofollow_temp_mode(&lock_path, payload.as_bytes(), Some(0o600)).is_ok() {
+        return Ok(GcLockGuard { lock_path });
+    }
+
+    let existing = read_regular_file_nofollow(&lock_path, MAX_GC_LOCK_BYTES)
+        .map_err(|e| map_read_err(&lock_path, e))?;
+    let text = std::str::from_utf8(&existing)
+        .map_err(|e| {
+            CoreError::Transport(format!("corrupt gc lockfile `{}`: {e}", lock_path.display()))
+        })?
+        .trim();
+    if let Ok(holder_pid) = text.parse::<u32>() {
+        if is_pid_alive(holder_pid) {
+            return Err(CoreError::Transport(format!(
+                "gc lock `{}` is already held by live process pid {holder_pid}",
+                lock_path.display()
+            )));
+        }
+        fs::remove_file(&lock_path).map_err(|e| {
+            CoreError::Transport(format!(
+                "remove stale gc lock `{}`: {e}",
+                lock_path.display()
+            ))
+        })?;
+        write_new_nofollow_temp_mode(&lock_path, payload.as_bytes(), Some(0o600))
+            .map_err(CoreError::Transport)?;
+        return Ok(GcLockGuard { lock_path });
+    }
+
+    Err(CoreError::Transport(format!(
+        "gc lock `{}` exists with invalid holder metadata (refusing concurrent GC)",
+        lock_path.display()
+    )))
+}
+
+fn sweep_stale_tmps_in_dir(dir: &Path) -> Result<(usize, u64), CoreError> {
+    verify_existing_dir_no_symlinks(dir)?;
+    let mut deleted = 0usize;
+    let mut reclaimed = 0u64;
+    let read_dir = fs::read_dir(dir)
+        .map_err(|e| CoreError::Transport(format!("read_dir `{}`: {e}", dir.display())))?;
+    for entry_res in read_dir {
+        let entry = entry_res.map_err(|e| {
+            CoreError::Transport(format!("read_dir entry in `{}`: {e}", dir.display()))
+        })?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|e| CoreError::Transport(format!("lstat `{}`: {e}", path.display())))?;
+        if meta.file_type().is_symlink() {
+            return Err(CoreError::Transport(format!(
+                "symlink `{}` found during GC sweep (rejected fail-closed)",
+                path.display()
+            )));
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') && name.contains(".tmp.") && meta.is_file() {
+            if let Some(pid) = parse_tmp_pid(&name) {
+                if is_pid_alive(pid) {
+                    continue;
+                }
+            }
+            let file_len = meta.len();
+            fs::remove_file(&path).map_err(|e| {
+                CoreError::Transport(format!("remove stale tmp `{}`: {e}", path.display()))
+            })?;
+            deleted = deleted.saturating_add(1);
+            reclaimed = reclaimed.saturating_add(file_len);
+        }
+    }
+    Ok((deleted, reclaimed))
+}
+
+/// Garbage-collect unreferenced/orphan blobs and stale `.tmp.*` files safely.
+pub fn gc_unreferenced_blobs(
+    layout: &DataDirLayout,
+    blob_store: &DiskBlobStore,
+    doc_index: &DiskDocIndex,
+    slot_table: &AtomicFsSlotTable,
+    active_slots: &[VerifiedImplSlot],
+) -> Result<GcReport, CoreError> {
+    verify_existing_dir_no_symlinks(layout.root_dir())?;
+    verify_existing_dir_no_symlinks(blob_store.blobs_dir())?;
+    verify_existing_dir_no_symlinks(doc_index.docs_dir())?;
+    verify_existing_dir_no_symlinks(doc_index.contract_dir())?;
+    verify_existing_dir_no_symlinks(doc_index.impl_dir())?;
+
+    let _gc_lock = acquire_gc_lock(layout.root_dir())?;
+
+    let mut pinned_blob_hashes: BTreeSet<BundleHash> = BTreeSet::new();
+    let mut pinned_bundle_digests: BTreeSet<BundleHash> = BTreeSet::new();
+    let mut pinned_slot_keys: BTreeSet<(AbiId, Blake3Hex32)> = BTreeSet::new();
+
+    for entry in doc_index.list_all_entries()? {
+        pinned_blob_hashes.insert(entry.blob_hash);
+    }
+
+    for slot in active_slots {
+        pinned_bundle_digests.insert(slot.bundle_blake3().clone());
+        pinned_slot_keys.insert((slot.abi_id().clone(), slot.artifact_blake3().clone()));
+    }
+
+    let recovery = slot_table.recover_slot_dir()?;
+    let mut stale_tmps_deleted = recovery.orphan_tmps_removed;
+    for committed in recovery.valid_committed_slots {
+        pinned_bundle_digests.insert(committed.bundle_blake3);
+        pinned_slot_keys.insert((committed.abi_id, committed.artifact_blake3));
+    }
+
+    let mut reclaimed_bytes = 0u64;
+    for dir in [
+        layout.root_dir(),
+        blob_store.blobs_dir(),
+        doc_index.docs_dir(),
+        doc_index.contract_dir(),
+        doc_index.impl_dir(),
+    ] {
+        let (tmps, bytes) = sweep_stale_tmps_in_dir(dir)?;
+        stale_tmps_deleted = stale_tmps_deleted.saturating_add(tmps);
+        reclaimed_bytes = reclaimed_bytes.saturating_add(bytes);
+    }
+
+    let mut retained_blobs = 0usize;
+    let mut deleted_blobs = 0usize;
+    let blob_hashes = blob_store.list_blob_hashes()?;
+
+    for hash in blob_hashes {
+        let path = blob_store.blob_path(&hash);
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|e| CoreError::Transport(format!("lstat blob `{}`: {e}", path.display())))?;
+        if meta.file_type().is_symlink() {
+            return Err(CoreError::Transport(format!(
+                "symlink blob `{}` found during GC (rejected fail-closed)",
+                path.display()
+            )));
+        }
+
+        let mut is_pinned = pinned_blob_hashes.contains(&hash);
+        if !is_pinned && (!pinned_bundle_digests.is_empty() || !pinned_slot_keys.is_empty()) {
+            if let Ok(raw) = read_regular_file_nofollow(&path, MAX_BUNDLE_BYTES) {
+                if let Ok(bundle) = ImplBundle::from_wire_bytes(&raw) {
+                    if pinned_bundle_digests.contains(bundle.bundle_blake3())
+                        || pinned_slot_keys
+                            .contains(&(bundle.abi_id().clone(), bundle.artifact_blake3().clone()))
+                    {
+                        is_pinned = true;
+                    }
+                }
+            }
+        }
+
+        if is_pinned {
+            retained_blobs = retained_blobs.saturating_add(1);
+        } else {
+            let file_len = meta.len();
+            fs::remove_file(&path).map_err(|e| {
+                CoreError::Transport(format!("delete orphan blob `{}`: {e}", path.display()))
+            })?;
+            deleted_blobs = deleted_blobs.saturating_add(1);
+            reclaimed_bytes = reclaimed_bytes.saturating_add(file_len);
+        }
+    }
+
+    Ok(GcReport {
+        retained_blobs,
+        deleted_blobs,
+        stale_tmps_deleted,
+        reclaimed_bytes,
+    })
+}

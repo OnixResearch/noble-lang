@@ -494,8 +494,8 @@ pub fn parse_elf64_loader_view(bytes: &[u8]) -> Result<LoaderViewElf, PccElfErro
 use crate::pcc_store_world::{render_store_world_pcc_lean_module, CodeBodySubrange, StoreWorldExtractionMode, StoreWorldProgram, VerifiedStoreWorldCalleeInfo, PCC_STORE_WORLD_RECEIPT_SCHEMA, PCC_STORE_WORLD_STMT_DOMAIN, PINNED_STORE_WORLD_SEMANTICS_BLAKE3};
 use crate::pcc_store_world_cli::{collect_verified_store_world_builtin_call_sites, collect_verified_store_world_ssa_call_sites, validate_builtin_store_world_entry, VerifyStoreWorldPccReceipt};
 pub use crate::pcc_store_world_cli::{PinnedBuiltinStoreWorldEntry, PinnedBuiltinStoreWorldManifestFile, PCC_BUILTIN_SW_MANIFEST_SCHEMA};
-use crate::refinement_store::ProofScope;
-use crate::refinement_store::DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN;
+use crate::proof_scope::ProofScope;
+use crate::proof_scope::DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN;
 use crate::release::check::{decode_hex_32, Subject};
 use crate::release::custody::{
     ApprovedSourceClosure, LEGACY_DUAL_KERNEL_TRUST_MODEL, RELEASE_TRUST_MODEL,
@@ -8932,8 +8932,8 @@ mod tests {
             verified: true,
             schema: PCC_MEM_PROOF_SCHEMA_V3.to_string(),
             proof_mode: crate::pcc_mem::ProofMode::RespIndexAvx512,
-            proof_scope: crate::refinement_store::ProofScope::Unbounded {
-                max_admissible_len: crate::refinement_store::DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN,
+            proof_scope: crate::proof_scope::ProofScope::Unbounded {
+                max_admissible_len: crate::proof_scope::DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN,
             },
             max_admissible_len_str: None,
             error_code: None,
@@ -9628,7 +9628,7 @@ mod tests {
         let unbounded_legacy_fuel = mk_receipt(
             ProofMode::RespIndexAvx512,
             ProofScope::Unbounded {
-                max_admissible_len: crate::refinement_store::DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN,
+                max_admissible_len: crate::proof_scope::DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN,
             },
             2048,
             PINNED_RESP_INDEX_AVX512_SEMANTICS_BLAKE3,
@@ -9654,7 +9654,7 @@ mod tests {
         assert_eq!(
             rec_unbounded.proof_scope,
             Some(ProofScope::Unbounded {
-                max_admissible_len: crate::refinement_store::DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN,
+                max_admissible_len: crate::proof_scope::DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN,
             })
         );
 
@@ -9662,7 +9662,7 @@ mod tests {
         let bounded_mode_unbounded_scope = mk_receipt(
             ProofMode::Bounded,
             ProofScope::Unbounded {
-                max_admissible_len: crate::refinement_store::DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN,
+                max_admissible_len: crate::proof_scope::DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN,
             },
             2048,
             PINNED_BOUNDED_MEM_SEMANTICS_BLAKE3,
@@ -9789,7 +9789,7 @@ mod tests {
         let cross_mode = mk_receipt(
             ProofMode::Unbounded,
             ProofScope::Unbounded {
-                max_admissible_len: crate::refinement_store::DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN,
+                max_admissible_len: crate::proof_scope::DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN,
             },
             0,
             PINNED_BOUNDED_MEM_SEMANTICS_BLAKE3,

@@ -28,8 +28,7 @@ use noble_iroh_store::core::{
 use noble_iroh_store::fs_slot::{run_watch_sync_bounded, AtomicFsSlotTable};
 use noble_iroh_store::iroh_transport::{IrohPeerNode, IrohRemoteClient};
 use noble_iroh_store::witness_adapter::{
-    NpkgPubkeySource, NpkgWitnessConfig, SubprocessNpkgVerifier, NPKG_PINNED_STEP_BOUND,
-    NPKG_WITNESS_SCHEMA,
+    NpkgPubkeySource, NpkgWitnessConfig, SubprocessNpkgVerifier, NPKG_WITNESS_SCHEMA,
 };
 
 static CHAOS_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -59,11 +58,12 @@ fn register_chaos_case(
         .expect("open chaos catalog");
     writeln!(
         file,
-        "{tag}|{mode}|{}|{}|{}|{}|{proven_stack}",
+        "{tag}|{mode}|{}|{}|{}|{}|{proven_stack}|{}",
         bundle.artifact_blake3().to_hex(),
         bundle.spec_id().to_hex(),
         bundle.contract_id().to_hex(),
         bundle.abi_id().to_hex(),
+        bundle.claimed_step_bound(),
     )
     .expect("append chaos catalog");
 }
@@ -97,18 +97,18 @@ if [ -z "$ROW" ]; then
   echo '{{"status":"rejected","admitted":false,"verified":false}}'
   exit 1
 fi
-IFS='|' read -r _TAG MODE B3 SPEC CONTRACT ABI STACK <<< "$ROW"
+IFS='|' read -r _TAG MODE B3 SPEC CONTRACT ABI STACK STEP <<< "$ROW"
 case "$MODE" in
   UNREPLAYED)
     printf '{{"schema":"{schema}","status":"verified_static_unreplayed","admitted":true,"verified":true,"live_replayed":false,"independent_kernel_verified":false,"unverified_text_bytes":0,"wx_clean":true,"npkg_blake3":"%s","header_blake3":"{hdr}","spec_id":"%s","contract_id":"%s","abi_id":"%s","artifact_blake3":"{art}","so_blake3":"{so}","exec_text_blake3":"{txt}","exec_text_off":4096,"exec_text_len":4096,"exported_symbol_count":2,"verified_symbol_count":2,"symbols":[],"symbol_receipts":null}}\n' "$B3" "$SPEC" "$CONTRACT" "$ABI"
     exit 0
     ;;
   TAMPERED_HASH)
-    printf '{{"schema":"{schema}","status":"verified_live_replayed","verification_depth":"spec_verified","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"unverified_text_bytes":0,"wx_clean":true,"npkg_blake3":"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff","header_blake3":"{hdr}","spec_id":"%s","contract_id":"%s","abi_id":"%s","artifact_blake3":"{art}","so_blake3":"{so}","exec_text_blake3":"{txt}","exec_text_off":4096,"exec_text_len":4096,"exported_symbol_count":2,"verified_symbol_count":2,"symbols":[{{"name":"k","stack_bound_bytes":%s}}],"symbol_receipts":{{"exported_symbol_count":2,"verified_symbol_count":2,"all_exported_symbols_bound":true,"live_replayed":true}}}}\n' "$SPEC" "$CONTRACT" "$ABI" "$STACK"
+    printf '{{"schema":"{schema}","status":"verified_live_replayed","verification_depth":"spec_verified","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"unverified_text_bytes":0,"wx_clean":true,"npkg_blake3":"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff","header_blake3":"{hdr}","spec_id":"%s","contract_id":"%s","abi_id":"%s","artifact_blake3":"{art}","so_blake3":"{so}","exec_text_blake3":"{txt}","exec_text_off":4096,"exec_text_len":4096,"proven_step_bound":%s,"exported_symbol_count":2,"verified_symbol_count":2,"symbols":[{{"name":"k","stack_bound_bytes":%s}}],"symbol_receipts":{{"exported_symbol_count":2,"verified_symbol_count":2,"all_exported_symbols_bound":true,"live_replayed":true}}}}\n' "$SPEC" "$CONTRACT" "$ABI" "$STEP" "$STACK"
     exit 0
     ;;
   VERIFIED)
-    printf '{{"schema":"{schema}","status":"verified_live_replayed","verification_depth":"spec_verified","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"unverified_text_bytes":0,"wx_clean":true,"npkg_blake3":"%s","header_blake3":"{hdr}","spec_id":"%s","contract_id":"%s","abi_id":"%s","artifact_blake3":"{art}","so_blake3":"{so}","exec_text_blake3":"{txt}","exec_text_off":4096,"exec_text_len":4096,"exported_symbol_count":2,"verified_symbol_count":2,"symbols":[{{"name":"k","stack_bound_bytes":%s}}],"symbol_receipts":{{"exported_symbol_count":2,"verified_symbol_count":2,"all_exported_symbols_bound":true,"live_replayed":true}}}}\n' "$B3" "$SPEC" "$CONTRACT" "$ABI" "$STACK"
+    printf '{{"schema":"{schema}","status":"verified_live_replayed","verification_depth":"spec_verified","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"unverified_text_bytes":0,"wx_clean":true,"npkg_blake3":"%s","header_blake3":"{hdr}","spec_id":"%s","contract_id":"%s","abi_id":"%s","artifact_blake3":"{art}","so_blake3":"{so}","exec_text_blake3":"{txt}","exec_text_off":4096,"exec_text_len":4096,"proven_step_bound":%s,"exported_symbol_count":2,"verified_symbol_count":2,"symbols":[{{"name":"k","stack_bound_bytes":%s}}],"symbol_receipts":{{"exported_symbol_count":2,"verified_symbol_count":2,"all_exported_symbols_bound":true,"live_replayed":true}}}}\n' "$B3" "$SPEC" "$CONTRACT" "$ABI" "$STEP" "$STACK"
     exit 0
     ;;
   *)
@@ -225,7 +225,7 @@ async fn chaos_1_byzantine_peer_flood_and_honest_upgrade_over_three_node_quic() 
     assert_eq!(r_init.installed_or_swapped, 1);
     assert_eq!(r_init.rejected, 0);
     assert_eq!(
-        slots.current_slot(&abi_id).expect("v1 active").rank().proven_stack_bytes(),
+        slots.current_slot(&abi_id).expect("v1 active").proven_stack_bytes(),
         128
     );
 
@@ -415,14 +415,14 @@ async fn chaos_1_byzantine_peer_flood_and_honest_upgrade_over_three_node_quic() 
 
     let active = slots.current_slot(&abi_id).expect("v2 active");
     assert_eq!(active.artifact_blake3(), v2.artifact_blake3());
-    assert_eq!(active.rank().proven_step_bound(), NPKG_PINNED_STEP_BOUND);
-    assert_eq!(active.rank().proven_stack_bytes(), 64);
+    assert_eq!(active.proven_step_bound_at_min(), 40);
+    assert_eq!(active.proven_stack_bytes(), 64);
     assert_eq!(fs::read(slots.artifact_path(&abi_id)).expect("read v2 art"), v2.artifact_bytes());
     let receipt: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(slots.receipt_path(&abi_id)).expect("read receipt"))
             .expect("parse receipt");
     assert_eq!(receipt["artifact_blake3"], v2.artifact_blake3().to_hex());
-    assert_eq!(receipt["step_bound"], NPKG_PINNED_STEP_BOUND);
+    assert_eq!(receipt["step_bound"], 40);
     assert_eq!(receipt["stack_bytes"], 64);
     assert_eq!(count_orphan_tmps(&out_dir), 0);
 
@@ -563,8 +563,8 @@ async fn chaos_2_monotonicity_under_concurrent_downgrade_over_three_node_quic() 
     // Active slot in memory and on disk MUST remain strictly v_best (stack=64).
     let active = slots.current_slot(&abi_id).expect("v_best still active");
     assert_eq!(active.artifact_blake3(), v_best.artifact_blake3());
-    assert_eq!(active.rank().proven_step_bound(), NPKG_PINNED_STEP_BOUND);
-    assert_eq!(active.rank().proven_stack_bytes(), 64);
+    assert_eq!(active.proven_step_bound_at_min(), 40);
+    assert_eq!(active.proven_stack_bytes(), 64);
     assert_eq!(
         fs::read(slots.artifact_path(&abi_id)).expect("read v_best art"),
         v_best.artifact_bytes()
@@ -653,7 +653,7 @@ async fn chaos_3_crash_recovery_and_torn_slot_resilience_over_three_node_quic() 
     assert_eq!(rec_a.valid_committed_slots.len(), 1);
     assert_eq!(rec_a.valid_committed_slots[0].abi_id, abi_id);
     assert_eq!(rec_a.valid_committed_slots[0].artifact_blake3, *v1.artifact_blake3());
-    assert_eq!(rec_a.valid_committed_slots[0].step_bound, NPKG_PINNED_STEP_BOUND);
+    assert_eq!(rec_a.valid_committed_slots[0].step_bound, 100);
     assert_eq!(rec_a.valid_committed_slots[0].stack_bytes, 128);
     assert_eq!(fs::read(&v1_art_path).expect("v1 artifact intact"), v1.artifact_bytes());
     assert_eq!(count_orphan_tmps(&out_dir), 0);
@@ -876,7 +876,7 @@ async fn chaos_4_multi_abi_isolation_over_three_node_quic() {
     // Verify abi_2 upgraded cleanly to v2 (stack=32).
     let active_2 = slots.current_slot(&abi_2).expect("abi_2 active");
     assert_eq!(active_2.artifact_blake3(), abi2_v2.artifact_blake3());
-    assert_eq!(active_2.rank().proven_stack_bytes(), 32);
+    assert_eq!(active_2.proven_stack_bytes(), 32);
     assert_eq!(
         fs::read(slots.artifact_path(&abi_2)).expect("read abi_2 v2"),
         abi2_v2.artifact_bytes()
@@ -885,7 +885,7 @@ async fn chaos_4_multi_abi_isolation_over_three_node_quic() {
     // Verify abi_1 was NOT perturbed in memory OR on disk.
     let active_1 = slots.current_slot(&abi_1).expect("abi_1 still active");
     assert_eq!(active_1.artifact_blake3(), abi1_v1.artifact_blake3());
-    assert_eq!(active_1.rank().proven_stack_bytes(), 128);
+    assert_eq!(active_1.proven_stack_bytes(), 128);
     assert_eq!(fs::read(&abi1_art_path).expect("read abi_1 art"), abi1_art_snapshot);
     assert_eq!(
         fs::read(&abi1_receipt_path).expect("read abi_1 receipt"),

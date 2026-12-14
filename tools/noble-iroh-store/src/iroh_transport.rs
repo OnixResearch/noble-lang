@@ -605,14 +605,120 @@ mod tests {
     impl AdmissionVerifierPort for LoopbackStrictVerifier {
         fn verify_bundle(&self, bundle: &ImplBundle) -> AdmissionVerdict {
             if bundle.witness_payload() == "LIVE_TRIPLE_KERNEL_REPLAY_OK" {
-                AdmissionVerdict::Verified(AdmissionReceipt::from_live_verified_verdict(
-                    bundle.abi_id().clone(),
-                    bundle.artifact_blake3().clone(),
-                    bundle.bundle_blake3().clone(),
-                    bundle.claimed_step_bound(),
-                    bundle.claimed_stack_bytes(),
-                    "loopback-verified".to_string(),
-                ))
+                use crate::core::{
+                    CalleeBindingParams, CalleeBindingRecord, CertifiedCheckerMetadata,
+                    PeakStackBinding,
+                };
+                use noble_verify_core::evidence::{
+                    AdapterSoundnessMeta, CallerVisibleMemoryObligations, ConsumerAdmissionPolicy,
+                    EntryPreconditionWitness, EstablishedProperties, EvidenceIdentities,
+                    ExecutionModel, ProofScope, PropertyStatus, ReleaseProfile, ResearchEvidence,
+                    ResourceObserverKind, SpecAgreementEvidence, StackInitialStateAssumption,
+                    TheoremRef,
+                };
+                use noble_verify_core::resource_bound::{
+                    AccountingRule, BoundExpr, InputDomain, ProvenBound, ResourceEvidence,
+                    ResourceUnit,
+                };
+                use std::collections::BTreeMap;
+
+                let checker = *blake3::hash(b"loopback-test-checker").as_bytes();
+                let policy = ConsumerAdmissionPolicy::strict(checker).unwrap();
+                let dom = InputDomain::new("unit", BTreeMap::new()).unwrap();
+                let step_b = ProvenBound::new(
+                    ResourceUnit::InclusiveNativeInstructions,
+                    dom.clone(),
+                    BoundExpr::Const(bundle.claimed_step_bound()),
+                    ExecutionModel::X86_64StoreWorld,
+                    AccountingRule::InclusiveNativeInsnCount,
+                    "LoopbackTest.step",
+                )
+                .unwrap();
+                let stack_b = ProvenBound::new(
+                    ResourceUnit::StackBytes,
+                    dom,
+                    BoundExpr::Const(bundle.claimed_stack_bytes()),
+                    ExecutionModel::X86_64StoreWorld,
+                    AccountingRule::StaticPeakStackBytes,
+                    "LoopbackTest.stack",
+                )
+                .unwrap();
+                let thm = |n: &str| {
+                    TheoremRef::new("LoopbackTest", n, *blake3::hash(n.as_bytes()).as_bytes())
+                        .unwrap()
+                };
+                let spec_bytes = *bundle.spec_id().as_digest().as_bytes();
+                let auth = policy
+                    .mint_verified_authority(*blake3::hash(bundle.artifact_bytes()).as_bytes())
+                    .unwrap();
+                let ev = ResearchEvidence::new(
+                    EvidenceIdentities {
+                        kernel_name: "loopback_test".to_string(),
+                        artifact_blake3: *bundle.artifact_blake3().as_bytes(),
+                        source_ssa_blake3: *blake3::hash(b"loopback_ssa").as_bytes(),
+                        spec_id: Some(spec_bytes),
+                        checker_digest: checker,
+                        statement_authority: auth,
+                    },
+                    ExecutionModel::X86_64StoreWorld,
+                    ProofScope::UnboundedSymbolic,
+                    AdapterSoundnessMeta {
+                        stack_mem_initial: StackInitialStateAssumption::ArbitraryStackMem0,
+                        entry_precondition: EntryPreconditionWitness::Inhabited(thm("entry")),
+                        resource_observer: ResourceObserverKind::ConcreteComputable,
+                    },
+                    EstablishedProperties {
+                        return_value: PropertyStatus::Established(thm("ret")),
+                        final_memory: CallerVisibleMemoryObligations {
+                            output_bytes_match_source: PropertyStatus::Established(thm("out")),
+                            preservation_outside_write_footprint: PropertyStatus::Established(
+                                thm("pres"),
+                            ),
+                            private_frame_extent: PropertyStatus::Established(thm("frame")),
+                            stack_safety: PropertyStatus::Established(thm("ss")),
+                            return_slot_integrity: PropertyStatus::Established(thm("rs")),
+                            region_frame_disjointness: PropertyStatus::Established(thm("rd")),
+                            stack_bound: PropertyStatus::Established(stack_b.clone()),
+                        },
+                        spec_agreement: PropertyStatus::Established(SpecAgreementEvidence {
+                            spec_id: spec_bytes,
+                            behavioral_spec_ref: thm("spec"),
+                        }),
+                        termination: PropertyStatus::Established(thm("term")),
+                        execution_bound: ResourceEvidence::proven(step_b),
+                        access_safety: PropertyStatus::Established(thm("acc")),
+                        abi_restoration: PropertyStatus::Established(thm("abi")),
+                        leakage: None,
+                    },
+                )
+                .unwrap();
+                let cap = policy.authorize(&ev, ReleaseProfile::CallableCallee).unwrap();
+                let binding = CalleeBindingRecord::new(CalleeBindingParams {
+                    entry_precondition: "SWEntryPreSat".to_string(),
+                    target_offset: 0,
+                    callee_bytes_blake3: bundle.artifact_blake3().clone(),
+                    contract_id: bundle.contract_id().clone(),
+                    exec_fn: "ExecStoreWorldLinked".to_string(),
+                    peak_stack_fn: PeakStackBinding::new("peakStack", bundle.claimed_stack_bytes())
+                        .unwrap(),
+                    transitive_deps: Vec::new(),
+                })
+                .unwrap();
+                let receipt = AdmissionReceipt::from_capability(
+                    &cap,
+                    CertifiedCheckerMetadata {
+                        spec_id: bundle.spec_id().clone(),
+                        contract_id: bundle.contract_id().clone(),
+                        abi_id: bundle.abi_id().clone(),
+                        bundle_blake3: bundle.bundle_blake3().clone(),
+                        required_isa: bundle.isa_required(),
+                        proven_stack_bound: stack_b,
+                        callee_binding: binding,
+                        checker_summary: "loopback-verified".to_string(),
+                    },
+                )
+                .unwrap();
+                AdmissionVerdict::Verified(Box::new(receipt))
             } else {
                 AdmissionVerdict::Rejected {
                     code: "E_UNVERIFIED".to_string(),
@@ -670,7 +776,7 @@ mod tests {
             v1.artifact_blake3()
         );
         assert_eq!(
-            slots.current_slot(&abi_id).unwrap().rank().proven_step_bound(),
+            slots.current_slot(&abi_id).unwrap().proven_step_bound_at_min(),
             200
         );
 
@@ -701,7 +807,7 @@ mod tests {
             v2.artifact_blake3()
         );
         assert_eq!(
-            slots.current_slot(&abi_id).unwrap().rank().proven_step_bound(),
+            slots.current_slot(&abi_id).unwrap().proven_step_bound_at_min(),
             80
         );
 
@@ -756,7 +862,7 @@ mod tests {
         // Active slot MUST still be v2!
         let active = slots.current_slot(&abi_id).unwrap();
         assert_eq!(active.artifact_blake3(), v2.artifact_blake3());
-        assert_eq!(active.rank().proven_step_bound(), 80);
+        assert_eq!(active.proven_step_bound_at_min(), 80);
 
         peer_b.close().await;
         peer_a_task.abort();

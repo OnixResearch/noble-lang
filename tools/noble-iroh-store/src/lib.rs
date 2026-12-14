@@ -2,12 +2,15 @@
 //! Zero-Trust Distributed Global Code/Proof Store Adapter over Iroh QUIC.
 //!
 //! Strictly outside Noble's Trusted Computing Base (`noble-pcc`, `noble-pcc-core`,
-//! `noble-witness-check`, `noble-ssa`). Untrusted Iroh peers, relays, DHT nodes,
-//! and doc indexes can never admit or hot-swap unverified code.
+//! `noble-witness-check`, `noble-ssa`). Re-exports the offline-first `noble-store-core`
+//! modules (`core`, `fs_slot`, `local_disk`) and adds Iroh QUIC networking, gossip,
+//! and subprocess witness verification adapters.
 
-pub mod core;
+pub use noble_store_core::core;
+pub use noble_store_core::fs_slot;
+pub use noble_store_core::local_disk;
+
 pub mod disk_store;
-pub mod fs_slot;
 pub mod gossip_mesh;
 pub mod iroh_transport;
 pub mod witness_adapter;

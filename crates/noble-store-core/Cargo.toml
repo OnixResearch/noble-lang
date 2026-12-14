@@ -1,0 +1,15 @@
+[package]
+name = "noble-store-core"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Offline-first zero-trust code/proof store core (zero iroh, zero tokio, zero network dependencies)"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[dependencies]
+blake3 = "1.5"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+noble-verify-core = { path = "../noble-verify-core" }

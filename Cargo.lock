@@ -188,6 +188,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "noble-store-core"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "noble-verify-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "noble-tools"
 version = "0.1.0"
 dependencies = [

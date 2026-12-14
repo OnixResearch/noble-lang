@@ -24,9 +24,9 @@ pub mod pcc_report;
 pub mod pcc_store_world;
 pub mod pcc_store_world_cli;
 pub mod pcc_store_world_regalloc;
+pub mod proof_scope;
 pub mod r5_loader_admission;
 pub mod r5_release_profile;
-pub mod refinement_store;
 pub mod release;
 pub mod verify_elf;
 

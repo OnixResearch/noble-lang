@@ -1,0 +1,908 @@
+#![forbid(unsafe_code)]
+//! Atomic filesystem slot table and bounded watch-sync loop for `noble-store-core`.
+//!
+//! Zero `iroh`, zero `tokio`, zero network I/O.
+//! Only `VerifiedImplSlot` values minted from a Step 3 `AdmissionCapability`-backed
+//! `AdmissionReceipt` and passing 3-step selection (Eligibility -> Preference ->
+//! Linked Layout Binding) can ever be written to `--out-dir`.
+
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use serde::Deserialize;
+
+use crate::core::{
+    reject_duplicate_json_keys, AbiId, AdmissionVerifierPort, Blake3Hex32, BlobStorePort,
+    BundleHash, ContractId, CoreError, DocIndexPort, InMemorySlotTable, InstalledSlotReceipt,
+    IsaTarget, LinkedLayoutSpec, SlotSelectionPolicy, SlotTablePort, SpecId, SwapOutcome,
+    VerifiedImplSlot, WorldStoreSyncEngine, MAX_ARTIFACT_BYTES,
+};
+
+static ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+const MAX_SLOT_RECEIPT_BYTES: usize = 256 * 1024;
+const MAX_SLOT_DIR_ENTRIES: usize = 4096;
+
+/// Canonical schema tag for persisted atomic slot commit receipts (`<abi_id>.slot.json`).
+pub const SLOT_RECEIPT_SCHEMA_V2: &str = "noble-store-slot-receipt/v2";
+
+/// Monotonic atomic write sequence counter for unique `.tmp.<pid>.<seq>` filenames.
+pub fn next_atomic_write_seq() -> u64 {
+    ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Extract the numeric PID from an atomic temp filename containing `.tmp.<pid>.`.
+pub fn parse_tmp_pid(name: &str) -> Option<u32> {
+    let idx = name.find(".tmp.")?;
+    let after = name.get(idx.saturating_add(5)..)?;
+    let pid_part = after.split('.').next()?;
+    pid_part.parse::<u32>().ok()
+}
+
+/// Check whether a local OS process `pid` is currently alive (pure `std`, zero `libc`).
+pub fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    if pid == std::process::id() {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Path::new(&format!("/proc/{pid}")).exists()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+// Exact OS/architecture `O_NOFOLLOW` bitmasks matching kernel UAPI headers and `libc`:
+// - Linux x86/x86_64/riscv/s390x/loongarch64: 0o400_000 (0x20000)
+// - Linux aarch64/arm/powerpc/powerpc64:      0o100_000 (0x8000)
+// - macOS/iOS/BSD family:                     0x0100
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "riscv64",
+        target_arch = "riscv32",
+        target_arch = "s390x",
+        target_arch = "loongarch64",
+    )
+))]
+const O_NOFOLLOW_FLAG: i32 = 0o400_000;
+
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+    )
+))]
+const O_NOFOLLOW_FLAG: i32 = 0o100_000;
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "dragonfly",
+    target_os = "openbsd",
+    target_os = "netbsd",
+))]
+const O_NOFOLLOW_FLAG: i32 = 0x0100;
+
+#[cfg(all(
+    unix,
+    not(any(
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "riscv64",
+                target_arch = "riscv32",
+                target_arch = "s390x",
+                target_arch = "loongarch64",
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "powerpc",
+                target_arch = "powerpc64",
+            )
+        ),
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "openbsd",
+        target_os = "netbsd",
+    ))
+))]
+compile_error!(
+    "O_NOFOLLOW_FLAG is not defined for this Unix target OS/architecture; \
+     refusing to silently compile with an incorrect flag bitmask"
+);
+
+/// Return the compile-time-verified `O_NOFOLLOW` bitmask for the active Unix target.
+#[cfg(unix)]
+pub const fn o_nofollow_flag() -> i32 {
+    O_NOFOLLOW_FLAG
+}
+
+/// Atomic filesystem-backed `SlotTablePort`.
+///
+/// Persists content-addressed `<out_dir>/<abi_id>.<artifact_blake3>.artifact.bin`
+/// first, then atomically commits `<out_dir>/<abi_id>.slot.json` as the sole
+/// atomic commit point via `create_new(true)` + `O_NOFOLLOW` temp files ONLY
+/// when `InMemorySlotTable`'s 3-step selection (Eligibility -> Preference -> Binding)
+/// admits an initial install or improving hot-swap.
+#[derive(Debug, Clone)]
+pub struct AtomicFsSlotTable {
+    out_dir: PathBuf,
+    inner: InMemorySlotTable,
+    last_io_error: Option<String>,
+}
+
+pub fn reject_parent_dir_components(path: &Path) -> Result<(), CoreError> {
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(CoreError::Transport(format!(
+            "out_dir `{}` contains forbidden parent traversal `..` component (rejected fail-closed)",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+pub fn resolve_out_dir_path(out_dir: &Path) -> Result<PathBuf, CoreError> {
+    reject_parent_dir_components(out_dir)?;
+    let mut resolved = if out_dir.is_relative() {
+        fs::canonicalize(".").map_err(|e| {
+            CoreError::Transport(format!("canonicalize working directory `.`: {e}"))
+        })?
+    } else {
+        PathBuf::new()
+    };
+    for component in out_dir.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(CoreError::Transport(format!(
+                    "out_dir `{}` contains forbidden parent traversal `..` component (rejected fail-closed)",
+                    out_dir.display()
+                )));
+            }
+            other => resolved.push(other),
+        }
+    }
+    Ok(resolved)
+}
+
+pub fn reject_symlink_in_path(path: &Path, allow_missing_tail: bool) -> Result<(), CoreError> {
+    reject_parent_dir_components(path)?;
+    let mut prefix = PathBuf::new();
+    for component in path.components() {
+        prefix.push(component);
+        match fs::symlink_metadata(&prefix) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(CoreError::Transport(format!(
+                        "out_dir component `{}` is a symlink (rejected fail-closed)",
+                        prefix.display()
+                    )));
+                }
+            }
+            Err(e) if allow_missing_tail && e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => {
+                return Err(CoreError::Transport(format!(
+                    "stat out_dir component `{}`: {e}",
+                    prefix.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn verify_existing_dir_no_symlinks(dir: &Path) -> Result<(), CoreError> {
+    reject_symlink_in_path(dir, false)?;
+    let meta = fs::symlink_metadata(dir)
+        .map_err(|e| CoreError::Transport(format!("stat out_dir `{}`: {e}", dir.display())))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(CoreError::Transport(format!(
+            "out_dir `{}` must be a non-symlink directory",
+            dir.display()
+        )));
+    }
+    Ok(())
+}
+
+pub fn write_new_nofollow_temp_mode(
+    tmp_path: &Path,
+    bytes: &[u8],
+    mode_override: Option<u32>,
+) -> Result<(), String> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        opts.custom_flags(O_NOFOLLOW_FLAG);
+        if let Some(mode) = mode_override {
+            opts.mode(mode);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = mode_override;
+    }
+    let mut file = opts
+        .open(tmp_path)
+        .map_err(|e| format!("create temp file `{}`: {e}", tmp_path.display()))?;
+    if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        match fs::remove_file(tmp_path) {
+            Ok(()) => {}
+            Err(cleanup_err) => {
+                return Err(format!(
+                    "write temp file `{}`: {e} (cleanup also failed: {cleanup_err})",
+                    tmp_path.display()
+                ));
+            }
+        }
+        return Err(format!("write temp file `{}`: {e}", tmp_path.display()));
+    }
+    Ok(())
+}
+
+pub fn atomic_write_via_nofollow_temp_mode(
+    tmp_path: &Path,
+    dest_path: &Path,
+    bytes: &[u8],
+    mode_override: Option<u32>,
+) -> Result<(), String> {
+    write_new_nofollow_temp_mode(tmp_path, bytes, mode_override)?;
+    if let Err(e) = fs::rename(tmp_path, dest_path) {
+        match fs::remove_file(tmp_path) {
+            Ok(()) => {}
+            Err(cleanup_err) => {
+                return Err(format!(
+                    "atomic rename `{}` -> `{}`: {e} (cleanup also failed: {cleanup_err})",
+                    tmp_path.display(),
+                    dest_path.display()
+                ));
+            }
+        }
+        return Err(format!(
+            "atomic rename `{}` -> `{}`: {e}",
+            tmp_path.display(),
+            dest_path.display()
+        ));
+    }
+    Ok(())
+}
+
+pub fn atomic_write_via_nofollow_temp(
+    tmp_path: &Path,
+    dest_path: &Path,
+    bytes: &[u8],
+) -> Result<(), String> {
+    atomic_write_via_nofollow_temp_mode(tmp_path, dest_path, bytes, None)
+}
+
+pub enum ReadRegularFileError {
+    SymlinkAttack(String),
+    Other,
+}
+
+enum ValidateSlotError {
+    SymlinkAttack(String),
+    Torn,
+}
+
+#[cfg(target_os = "linux")]
+const ELOOP_ERRNO: i32 = 40;
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "dragonfly",
+    target_os = "openbsd",
+    target_os = "netbsd",
+))]
+const ELOOP_ERRNO: i32 = 62;
+
+fn is_eloop_error(err: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        err.raw_os_error() == Some(ELOOP_ERRNO)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = err;
+        false
+    }
+}
+
+pub fn read_regular_file_nofollow(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Vec<u8>, ReadRegularFileError> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        opts.custom_flags(O_NOFOLLOW_FLAG);
+    }
+    let file = opts.open(path).map_err(|e| {
+        if is_eloop_error(&e) {
+            ReadRegularFileError::SymlinkAttack(format!(
+                "symlink attack (ELOOP) on open `{}` with O_NOFOLLOW: {e}",
+                path.display()
+            ))
+        } else {
+            ReadRegularFileError::Other
+        }
+    })?;
+    let meta = file.metadata().map_err(|_| ReadRegularFileError::Other)?;
+    if !meta.is_file() {
+        return Err(ReadRegularFileError::Other);
+    }
+    let mut bytes = Vec::new();
+    let limit = (max_bytes as u64).saturating_add(1);
+    file.take(limit)
+        .read_to_end(&mut bytes)
+        .map_err(|_| ReadRegularFileError::Other)?;
+    if bytes.len() > max_bytes {
+        return Err(ReadRegularFileError::Other);
+    }
+    Ok(bytes)
+}
+
+/// Private wire struct for validating committed `<abi_id>.slot.json` files during
+/// crash recovery. Discarded immediately; NEVER constructs a `VerifiedImplSlot`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SlotReceiptDiskWire {
+    schema: String,
+    status: String,
+    spec_id: String,
+    contract_id: String,
+    abi_id: String,
+    artifact_blake3: String,
+    artifact_filename: String,
+    bundle_blake3: String,
+    isa_required: IsaTarget,
+    execution_model: String,
+    checker_digest: String,
+    capability_blake3: String,
+    step_bound: u64,
+    step_bound_unit: String,
+    step_bound_expr_json: String,
+    stack_bytes: u64,
+    artifact_len: usize,
+    target_offset: u64,
+    exec_fn: String,
+    peak_stack_fn: String,
+    layout_binding_blake3: String,
+    slot_receipt_blake3: String,
+    checker_summary: String,
+}
+
+/// Integrity-checked metadata summary of a committed on-disk slot found during
+/// crash recovery. Intentionally NOT a `VerifiedImplSlot` (never bypasses live
+/// cryptographic replay for runtime admission).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommittedSlotRecord {
+    pub spec_id: SpecId,
+    pub contract_id: ContractId,
+    pub abi_id: AbiId,
+    pub artifact_blake3: Blake3Hex32,
+    pub bundle_blake3: BundleHash,
+    pub isa_required: IsaTarget,
+    pub execution_model: String,
+    pub checker_digest: Blake3Hex32,
+    pub capability_blake3: Blake3Hex32,
+    pub layout_binding_blake3: Blake3Hex32,
+    pub slot_receipt_blake3: Blake3Hex32,
+    pub artifact_path: PathBuf,
+    pub receipt_path: PathBuf,
+    pub step_bound: u64,
+    pub stack_bytes: u64,
+    pub artifact_len: usize,
+    pub target_offset: u64,
+}
+
+/// Deterministic report returned by [`AtomicFsSlotTable::recover_slot_dir`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlotDirRecoveryReport {
+    pub orphan_tmps_removed: usize,
+    pub valid_committed_slots: Vec<CommittedSlotRecord>,
+    pub torn_slot_files: Vec<PathBuf>,
+}
+
+impl From<ReadRegularFileError> for ValidateSlotError {
+    fn from(err: ReadRegularFileError) -> Self {
+        match err {
+            ReadRegularFileError::SymlinkAttack(msg) => Self::SymlinkAttack(msg),
+            ReadRegularFileError::Other => Self::Torn,
+        }
+    }
+}
+
+fn validate_committed_slot_file(
+    out_dir: &Path,
+    expected_abi_hex: &str,
+    receipt_path: &Path,
+) -> Result<CommittedSlotRecord, ValidateSlotError> {
+    let raw = read_regular_file_nofollow(receipt_path, MAX_SLOT_RECEIPT_BYTES)?;
+    reject_duplicate_json_keys(&raw).map_err(|_| ValidateSlotError::Torn)?;
+    let wire: SlotReceiptDiskWire =
+        serde_json::from_slice(&raw).map_err(|_| ValidateSlotError::Torn)?;
+    let SlotReceiptDiskWire {
+        schema,
+        status,
+        spec_id: wire_spec_hex,
+        contract_id: wire_contract_hex,
+        abi_id: wire_abi_hex,
+        artifact_blake3: wire_art_hex,
+        artifact_filename,
+        bundle_blake3: wire_bundle_hex,
+        isa_required,
+        execution_model,
+        checker_digest: wire_checker_hex,
+        capability_blake3: wire_cap_hex,
+        step_bound,
+        step_bound_unit,
+        step_bound_expr_json,
+        stack_bytes,
+        artifact_len,
+        target_offset,
+        exec_fn,
+        peak_stack_fn,
+        layout_binding_blake3: wire_layout_hex,
+        slot_receipt_blake3: wire_rcpt_hex,
+        checker_summary,
+    } = wire;
+
+    if schema != SLOT_RECEIPT_SCHEMA_V2 {
+        return Err(ValidateSlotError::Torn);
+    }
+    if status != "admitted_live_replayed" {
+        return Err(ValidateSlotError::Torn);
+    }
+    if checker_summary.is_empty()
+        || execution_model.is_empty()
+        || execution_model == "noble_region_machine"
+        || step_bound == u64::MAX
+        || stack_bytes == 0
+        || stack_bytes == u64::MAX
+        || step_bound_unit.is_empty()
+        || step_bound_expr_json.is_empty()
+        || exec_fn.is_empty()
+        || peak_stack_fn.is_empty()
+    {
+        return Err(ValidateSlotError::Torn);
+    }
+    if wire_abi_hex != expected_abi_hex {
+        return Err(ValidateSlotError::Torn);
+    }
+
+    let spec_id = SpecId::parse_hex(&wire_spec_hex).map_err(|_| ValidateSlotError::Torn)?;
+    let contract_id =
+        ContractId::parse_hex(&wire_contract_hex).map_err(|_| ValidateSlotError::Torn)?;
+    let abi_id = AbiId::parse_hex(&wire_abi_hex).map_err(|_| ValidateSlotError::Torn)?;
+    let artifact_blake3 =
+        Blake3Hex32::parse_hex(&wire_art_hex).map_err(|_| ValidateSlotError::Torn)?;
+    let bundle_blake3 =
+        BundleHash::parse_hex(&wire_bundle_hex).map_err(|_| ValidateSlotError::Torn)?;
+    let checker_digest =
+        Blake3Hex32::parse_hex(&wire_checker_hex).map_err(|_| ValidateSlotError::Torn)?;
+    let capability_blake3 =
+        Blake3Hex32::parse_hex(&wire_cap_hex).map_err(|_| ValidateSlotError::Torn)?;
+    let layout_binding_blake3 =
+        Blake3Hex32::parse_hex(&wire_layout_hex).map_err(|_| ValidateSlotError::Torn)?;
+    let slot_receipt_blake3 =
+        Blake3Hex32::parse_hex(&wire_rcpt_hex).map_err(|_| ValidateSlotError::Torn)?;
+
+    let expected_filename = format!("{}.{}.artifact.bin", abi_id.to_hex(), artifact_blake3.to_hex());
+    if artifact_filename != expected_filename {
+        return Err(ValidateSlotError::Torn);
+    }
+    if artifact_len == 0 || artifact_len > MAX_ARTIFACT_BYTES {
+        return Err(ValidateSlotError::Torn);
+    }
+
+    let artifact_path = out_dir.join(&expected_filename);
+    let art_bytes = read_regular_file_nofollow(&artifact_path, MAX_ARTIFACT_BYTES)?;
+    if art_bytes.len() != artifact_len {
+        return Err(ValidateSlotError::Torn);
+    }
+    let actual_blake3 = Blake3Hex32::of_bytes(&art_bytes);
+    if actual_blake3 != artifact_blake3 {
+        return Err(ValidateSlotError::Torn);
+    }
+
+    Ok(CommittedSlotRecord {
+        spec_id,
+        contract_id,
+        abi_id,
+        artifact_blake3,
+        bundle_blake3,
+        isa_required,
+        execution_model,
+        checker_digest,
+        capability_blake3,
+        layout_binding_blake3,
+        slot_receipt_blake3,
+        artifact_path,
+        receipt_path: receipt_path.to_path_buf(),
+        step_bound,
+        stack_bytes,
+        artifact_len,
+        target_offset,
+    })
+}
+
+impl AtomicFsSlotTable {
+    pub fn new(out_dir: PathBuf) -> Result<Self, CoreError> {
+        Self::with_policy(
+            out_dir,
+            SlotSelectionPolicy::with_stack_limit(1024 * 1024),
+            LinkedLayoutSpec::default_for_offline_slot(),
+        )
+    }
+
+    pub fn with_policy(
+        out_dir: PathBuf,
+        policy: SlotSelectionPolicy,
+        layout: LinkedLayoutSpec,
+    ) -> Result<Self, CoreError> {
+        let resolved = resolve_out_dir_path(&out_dir)?;
+        reject_symlink_in_path(&resolved, true)?;
+        fs::create_dir_all(&resolved).map_err(|e| {
+            CoreError::Transport(format!("create out_dir `{}`: {e}", resolved.display()))
+        })?;
+        verify_existing_dir_no_symlinks(&resolved)?;
+        Ok(Self {
+            out_dir: resolved,
+            inner: InMemorySlotTable::with_policy(policy, layout),
+            last_io_error: None,
+        })
+    }
+
+    pub fn policy(&self) -> &SlotSelectionPolicy {
+        self.inner.policy()
+    }
+
+    pub fn set_policy(&mut self, policy: SlotSelectionPolicy) {
+        self.inner.set_policy(policy);
+    }
+
+    pub fn set_layout(&mut self, layout: LinkedLayoutSpec) {
+        self.inner.set_layout(layout);
+    }
+
+    /// Sweep orphan `.tmp.*` staging artifacts left by interrupted writes and
+    /// cryptographically verify every committed `<abi_id>.slot.json` against its
+    /// content-addressed `<abi_id>.<artifact_blake3>.artifact.bin` via `O_NOFOLLOW`.
+    pub fn recover_slot_dir(&self) -> Result<SlotDirRecoveryReport, CoreError> {
+        verify_existing_dir_no_symlinks(&self.out_dir)?;
+        let mut entries: Vec<(String, PathBuf)> = Vec::new();
+        let read_dir = fs::read_dir(&self.out_dir).map_err(|e| {
+            CoreError::Transport(format!("read_dir `{}`: {e}", self.out_dir.display()))
+        })?;
+        for entry_res in read_dir {
+            if entries.len() >= MAX_SLOT_DIR_ENTRIES {
+                return Err(CoreError::Transport(format!(
+                    "slot dir `{}` exceeds MAX_SLOT_DIR_ENTRIES ({MAX_SLOT_DIR_ENTRIES})",
+                    self.out_dir.display()
+                )));
+            }
+            let entry = entry_res.map_err(|e| {
+                CoreError::Transport(format!("read_dir entry in `{}`: {e}", self.out_dir.display()))
+            })?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            entries.push((name, entry.path()));
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut orphan_tmps_removed = 0usize;
+        let mut valid_committed_slots = Vec::new();
+        let mut torn_slot_files = Vec::new();
+
+        for (name, path) in entries {
+            let meta = fs::symlink_metadata(&path).map_err(|e| {
+                CoreError::Transport(format!("lstat `{}` during recovery: {e}", path.display()))
+            })?;
+            if meta.file_type().is_symlink() {
+                return Err(CoreError::Transport(format!(
+                    "symlink `{}` found in slot directory during recovery (rejected fail-closed)",
+                    path.display()
+                )));
+            }
+
+            if name.starts_with('.') && name.contains(".tmp.") && meta.is_file() {
+                if let Some(pid) = parse_tmp_pid(&name) {
+                    if is_pid_alive(pid) {
+                        continue;
+                    }
+                }
+                fs::remove_file(&path).map_err(|e| {
+                    CoreError::Transport(format!(
+                        "remove orphan temp file `{}`: {e}",
+                        path.display()
+                    ))
+                })?;
+                orphan_tmps_removed = orphan_tmps_removed.saturating_add(1);
+                continue;
+            }
+
+            if !name.starts_with('.') {
+                if let Some(abi_hex) = name.strip_suffix(".slot.json") {
+                    match validate_committed_slot_file(&self.out_dir, abi_hex, &path) {
+                        Ok(record) => {
+                            if valid_committed_slots.len() < MAX_SLOT_DIR_ENTRIES {
+                                valid_committed_slots.push(record);
+                            }
+                        }
+                        Err(ValidateSlotError::SymlinkAttack(msg)) => {
+                            return Err(CoreError::Transport(msg));
+                        }
+                        Err(ValidateSlotError::Torn) => {
+                            if torn_slot_files.len() < MAX_SLOT_DIR_ENTRIES {
+                                torn_slot_files.push(path);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(SlotDirRecoveryReport {
+            orphan_tmps_removed,
+            valid_committed_slots,
+            torn_slot_files,
+        })
+    }
+
+    pub fn out_dir(&self) -> &Path {
+        &self.out_dir
+    }
+
+    pub fn content_addressed_artifact_path(
+        &self,
+        abi_id: &AbiId,
+        artifact_blake3: &Blake3Hex32,
+    ) -> PathBuf {
+        self.out_dir.join(format!(
+            "{}.{}.artifact.bin",
+            abi_id.to_hex(),
+            artifact_blake3.to_hex()
+        ))
+    }
+
+    pub fn artifact_path(&self, abi_id: &AbiId) -> PathBuf {
+        match self.inner.current_slot(abi_id) {
+            Some(slot) => self.content_addressed_artifact_path(abi_id, slot.artifact_blake3()),
+            None => self.out_dir.join(format!("{}.artifact.bin", abi_id.to_hex())),
+        }
+    }
+
+    pub fn receipt_path(&self, abi_id: &AbiId) -> PathBuf {
+        self.out_dir.join(format!("{}.slot.json", abi_id.to_hex()))
+    }
+
+    pub fn last_io_error(&self) -> Option<&str> {
+        self.last_io_error.as_deref()
+    }
+
+    fn persist_slot_atomically(
+        &self,
+        slot: &VerifiedImplSlot,
+        installed_receipt: &InstalledSlotReceipt,
+    ) -> Result<(), String> {
+        let seq = ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+        self.persist_slot_atomically_with_seq(slot, installed_receipt, seq)
+    }
+
+    fn persist_slot_atomically_with_seq(
+        &self,
+        slot: &VerifiedImplSlot,
+        installed_receipt: &InstalledSlotReceipt,
+        seq: u64,
+    ) -> Result<(), String> {
+        verify_existing_dir_no_symlinks(&self.out_dir).map_err(|e| e.to_string())?;
+        let pid = std::process::id();
+        let abi_hex = slot.abi_id().to_hex();
+        let art_hex = slot.artifact_blake3().to_hex();
+        let artifact_filename = format!("{abi_hex}.{art_hex}.artifact.bin");
+        let artifact_dest = self.out_dir.join(&artifact_filename);
+
+        let artifact_existed_before = match fs::symlink_metadata(&artifact_dest) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "content-addressed artifact destination `{}` is a symlink (rejected fail-closed)",
+                        artifact_dest.display()
+                    ));
+                }
+                true
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => {
+                return Err(format!(
+                    "stat artifact destination `{}`: {e}",
+                    artifact_dest.display()
+                ));
+            }
+        };
+        let is_active_artifact = self
+            .inner
+            .current_slot(slot.abi_id())
+            .is_some_and(|cur| cur.artifact_blake3() == slot.artifact_blake3());
+
+        // Step 1: Persist immutable content-addressed artifact first via create_new + O_NOFOLLOW.
+        let artifact_tmp = self
+            .out_dir
+            .join(format!(".{abi_hex}.{art_hex}.artifact.bin.tmp.{pid}.{seq}"));
+        atomic_write_via_nofollow_temp(&artifact_tmp, &artifact_dest, slot.artifact_bytes())?;
+
+        // Step 2: Re-verify out_dir and atomically commit `<abi_id>.slot.json` as sole commit point.
+        let commit_res = (|| -> Result<(), String> {
+            verify_existing_dir_no_symlinks(&self.out_dir).map_err(|e| e.to_string())?;
+            let receipt_json = serde_json::json!({
+                "schema": SLOT_RECEIPT_SCHEMA_V2,
+                "status": "admitted_live_replayed",
+                "spec_id": slot.spec_id().to_hex(),
+                "contract_id": slot.contract_id().to_hex(),
+                "abi_id": abi_hex,
+                "artifact_blake3": art_hex,
+                "artifact_filename": artifact_filename,
+                "bundle_blake3": slot.bundle_blake3().to_hex(),
+                "isa_required": slot.isa_required(),
+                "execution_model": slot.execution_model().label(),
+                "checker_digest": slot.checker_digest().to_hex(),
+                "capability_blake3": installed_receipt.capability_blake3().to_hex(),
+                "step_bound": slot.proven_step_bound_at_min(),
+                "step_bound_unit": slot.proven_step_bound().unit().as_str(),
+                "step_bound_expr_json": slot.proven_step_bound().expr().to_canonical_json(),
+                "stack_bytes": slot.proven_stack_bytes(),
+                "artifact_len": slot.artifact_bytes().len(),
+                "target_offset": installed_receipt.target_offset(),
+                "exec_fn": slot.callee_binding().exec_fn(),
+                "peak_stack_fn": slot.callee_binding().peak_stack_fn().fn_name(),
+                "layout_binding_blake3": installed_receipt.layout_binding_blake3().to_hex(),
+                "slot_receipt_blake3": installed_receipt.slot_receipt_blake3().to_hex(),
+                "checker_summary": slot.checker_summary(),
+            });
+            let receipt_bytes = serde_json::to_vec_pretty(&receipt_json)
+                .map_err(|e| format!("serialize slot receipt: {e}"))?;
+
+            let receipt_dest = self.receipt_path(slot.abi_id());
+            match fs::symlink_metadata(&receipt_dest) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(format!(
+                        "slot receipt destination `{}` is a symlink (rejected fail-closed)",
+                        receipt_dest.display()
+                    ));
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(format!(
+                        "stat slot receipt destination `{}`: {e}",
+                        receipt_dest.display()
+                    ));
+                }
+            }
+            let receipt_tmp = self
+                .out_dir
+                .join(format!(".{abi_hex}.slot.json.tmp.{pid}.{seq}"));
+            atomic_write_via_nofollow_temp(&receipt_tmp, &receipt_dest, &receipt_bytes)
+        })();
+
+        if let Err(err) = commit_res {
+            if !is_active_artifact && !artifact_existed_before {
+                if let Err(cleanup_err) = fs::remove_file(&artifact_dest) {
+                    return Err(format!(
+                        "{err} (artifact rollback also failed: {cleanup_err})"
+                    ));
+                }
+            }
+            return Err(err);
+        }
+
+        Ok(())
+    }
+}
+
+impl SlotTablePort for AtomicFsSlotTable {
+    fn current_slot(&self, abi_id: &AbiId) -> Option<VerifiedImplSlot> {
+        self.inner.current_slot(abi_id)
+    }
+
+    fn current_receipt(&self, abi_id: &AbiId) -> Option<InstalledSlotReceipt> {
+        self.inner.current_receipt(abi_id)
+    }
+
+    fn install_or_swap(&mut self, slot: VerifiedImplSlot) -> Result<SwapOutcome, CoreError> {
+        // Run the EXACT same 3-step selection (Eligibility -> Preference -> Layout Binding)
+        // BEFORE touching disk so ineligible or non-improving candidates never rewrite disk state.
+        if let Some((_basis, planned_receipt)) = self.inner.plan_install_or_swap(&slot)? {
+            if let Err(err) = self.persist_slot_atomically(&slot, &planned_receipt) {
+                self.last_io_error = Some(err.clone());
+                return Err(CoreError::Transport(err));
+            }
+        }
+
+        self.inner.install_or_swap(slot)
+    }
+
+    fn list_slots(&self) -> Vec<VerifiedImplSlot> {
+        self.inner.list_slots()
+    }
+}
+
+/// Summary of a bounded `watch-sync` execution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WatchSyncSummary {
+    pub cycles_completed: usize,
+    pub total_candidates_seen: usize,
+    pub total_installed_or_swapped: usize,
+    pub total_retained_current: usize,
+    pub total_rejected: usize,
+}
+
+/// Run a bounded deterministic watch-sync loop for `max_cycles` passes.
+pub fn run_watch_sync_bounded<B, D, V, S>(
+    engine: &mut WorldStoreSyncEngine,
+    blob_store: &B,
+    doc_index: &D,
+    verifier: &V,
+    slots: &mut S,
+    max_cycles: usize,
+    interval: Duration,
+) -> Result<WatchSyncSummary, CoreError>
+where
+    B: BlobStorePort,
+    D: DocIndexPort,
+    V: AdmissionVerifierPort,
+    S: SlotTablePort,
+{
+    let mut summary = WatchSyncSummary {
+        cycles_completed: 0,
+        total_candidates_seen: 0,
+        total_installed_or_swapped: 0,
+        total_retained_current: 0,
+        total_rejected: 0,
+    };
+
+    for cycle in 0..max_cycles {
+        let report = engine.sync_once(blob_store, doc_index, verifier, slots)?;
+        summary.cycles_completed = summary.cycles_completed.saturating_add(1);
+        summary.total_candidates_seen = summary
+            .total_candidates_seen
+            .saturating_add(report.candidates_seen);
+        summary.total_installed_or_swapped = summary
+            .total_installed_or_swapped
+            .saturating_add(report.installed_or_swapped);
+        summary.total_retained_current = summary
+            .total_retained_current
+            .saturating_add(report.retained_current);
+        summary.total_rejected = summary.total_rejected.saturating_add(report.rejected);
+
+        if cycle.saturating_add(1) < max_cycles && !interval.is_zero() {
+            std::thread::sleep(interval);
+        }
+    }
+
+    Ok(summary)
+}

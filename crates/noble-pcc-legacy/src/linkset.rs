@@ -23,7 +23,7 @@ use noble_ssa::os_roles::{ExactImportCatalog, SwImportEntry, SwImportId};
 use noble_ssa::pcc_ssa::hash_pcc_text_bytes;
 
 use crate::bridge_audit::decode_direct_call_rel32_sites;
-use crate::refinement_store::ProofScope;
+use crate::proof_scope::ProofScope;
 use crate::r5_loader_admission::{LoaderImage, RxRange, StaticPvh};
 use crate::pcc_linked_core::VerifiedCallSiteInfo;
 use noble_pcc::pcc_report::validate_non_placeholder_digest;

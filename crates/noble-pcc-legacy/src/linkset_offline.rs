@@ -41,7 +41,7 @@ use crate::pcc_report::{
 use crate::pcc_store_world::{StoreWorldProgram, PCC_STORE_WORLD_RECEIPT_SCHEMA, PINNED_STORE_WORLD_SEMANTICS_BLAKE3};
 use crate::pcc_store_world_cli::VerifyStoreWorldPccReceipt;
 use crate::pcc_store_world_cli::{run_verify_store_world_pcc, VerifyStoreWorldPccArgs};
-use crate::refinement_store::ProofScope;
+use crate::proof_scope::ProofScope;
 use crate::release::check::{decode_hex_32, Subject};
 use crate::release::custody::{ApprovedSourceClosure, RELEASE_TRUST_MODEL};
 

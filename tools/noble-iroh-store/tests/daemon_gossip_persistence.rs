@@ -16,7 +16,8 @@ use std::sync::Arc;
 
 use noble_iroh_store::core::{
     AbiId, AdmissionReceipt, AdmissionVerdict, AdmissionVerifierPort, AuthorId, Blake3Hex32,
-    BlobStorePort, BundleHash, ContractId, DocIndexPort, ImplBundle, ImplBundleParams, IsaTarget,
+    BlobStorePort, BundleHash, CalleeBindingParams, CalleeBindingRecord, CertifiedCheckerMetadata,
+    ContractId, DocIndexPort, ImplBundle, ImplBundleParams, IsaTarget, PeakStackBinding,
     SlotTablePort, SpecId, WorldStoreSyncEngine,
 };
 use noble_iroh_store::disk_store::{DataDirLayout, DiskBlobStore, DiskDocIndex};
@@ -26,6 +27,16 @@ use noble_iroh_store::gossip_mesh::{
     MAX_GOSSIP_HOPS,
 };
 use noble_iroh_store::witness_adapter::{PackageSoWitnessConfig, SubprocessPackageSoVerifier};
+use noble_verify_core::evidence::{
+    AdapterSoundnessMeta, CallerVisibleMemoryObligations, ConsumerAdmissionPolicy,
+    EntryPreconditionWitness, EstablishedProperties, EvidenceIdentities, ExecutionModel,
+    ProofScope, PropertyStatus, ReleaseProfile, ResearchEvidence, ResourceObserverKind,
+    SpecAgreementEvidence, StackInitialStateAssumption, TheoremRef,
+};
+use noble_verify_core::resource_bound::{
+    AccountingRule, BoundExpr, InputDomain, ProvenBound, ResourceEvidence, ResourceUnit,
+};
+use std::collections::BTreeMap;
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -42,17 +53,151 @@ fn temp_dir(label: &str) -> PathBuf {
 
 struct StrictTagVerifier;
 
+fn make_test_theorem_ref(name: &str) -> TheoremRef {
+    TheoremRef::new("DaemonTest", name, *blake3::hash(name.as_bytes()).as_bytes())
+        .expect("theorem ref")
+}
+
+fn make_test_research_evidence(
+    bundle: &ImplBundle,
+    checker_digest: [u8; 32],
+    step_bound: Option<u64>,
+    stack_bytes: u64,
+) -> (ResearchEvidence, ProvenBound) {
+    let policy = ConsumerAdmissionPolicy::strict(checker_digest).expect("policy");
+    let dom = InputDomain::new("unit", BTreeMap::new()).expect("domain");
+    let stack_b = ProvenBound::new(
+        ResourceUnit::StackBytes,
+        dom.clone(),
+        BoundExpr::Const(stack_bytes),
+        ExecutionModel::X86_64StoreWorld,
+        AccountingRule::StaticPeakStackBytes,
+        "DaemonTest.stack",
+    )
+    .expect("stack bound");
+    let exec_ev = match step_bound {
+        Some(steps) => ResourceEvidence::proven(
+            ProvenBound::new(
+                ResourceUnit::InclusiveNativeInstructions,
+                dom,
+                BoundExpr::Const(steps),
+                ExecutionModel::X86_64StoreWorld,
+                AccountingRule::InclusiveNativeInsnCount,
+                "DaemonTest.steps",
+            )
+            .expect("step bound"),
+        ),
+        None => ResourceEvidence::NotEstablished,
+    };
+    let spec_bytes = *bundle.spec_id().as_digest().as_bytes();
+    let auth = policy
+        .mint_verified_authority(*blake3::hash(bundle.artifact_bytes()).as_bytes())
+        .expect("authority");
+    let ev = ResearchEvidence::new(
+        EvidenceIdentities {
+            kernel_name: "daemon_test".to_string(),
+            artifact_blake3: *bundle.artifact_blake3().as_bytes(),
+            source_ssa_blake3: *blake3::hash(b"daemon_ssa").as_bytes(),
+            spec_id: Some(spec_bytes),
+            checker_digest,
+            statement_authority: auth,
+        },
+        ExecutionModel::X86_64StoreWorld,
+        ProofScope::UnboundedSymbolic,
+        AdapterSoundnessMeta {
+            stack_mem_initial: StackInitialStateAssumption::ArbitraryStackMem0,
+            entry_precondition: EntryPreconditionWitness::Inhabited(make_test_theorem_ref("entry")),
+            resource_observer: ResourceObserverKind::ConcreteComputable,
+        },
+        EstablishedProperties {
+            return_value: PropertyStatus::Established(make_test_theorem_ref("ret")),
+            final_memory: CallerVisibleMemoryObligations {
+                output_bytes_match_source: PropertyStatus::Established(make_test_theorem_ref("out")),
+                preservation_outside_write_footprint: PropertyStatus::Established(
+                    make_test_theorem_ref("pres"),
+                ),
+                private_frame_extent: PropertyStatus::Established(make_test_theorem_ref("frame")),
+                stack_safety: PropertyStatus::Established(make_test_theorem_ref("ss")),
+                return_slot_integrity: PropertyStatus::Established(make_test_theorem_ref("rs")),
+                region_frame_disjointness: PropertyStatus::Established(make_test_theorem_ref("rd")),
+                stack_bound: PropertyStatus::Established(stack_b.clone()),
+            },
+            spec_agreement: PropertyStatus::Established(SpecAgreementEvidence {
+                spec_id: spec_bytes,
+                behavioral_spec_ref: make_test_theorem_ref("spec"),
+            }),
+            termination: PropertyStatus::Established(make_test_theorem_ref("term")),
+            execution_bound: exec_ev,
+            access_safety: PropertyStatus::Established(make_test_theorem_ref("acc")),
+            abi_restoration: PropertyStatus::Established(make_test_theorem_ref("abi")),
+            leakage: None,
+        },
+    )
+    .expect("research evidence");
+    (ev, stack_b)
+}
+
+fn mint_test_receipt(bundle: &ImplBundle, step_bound: u64, stack_bytes: u64, note: &str) -> AdmissionVerdict {
+    let checker_digest = *blake3::hash(b"daemon-test-triple-kernel").as_bytes();
+    let (evidence, stack_b) =
+        make_test_research_evidence(bundle, checker_digest, Some(step_bound), stack_bytes);
+    let policy = ConsumerAdmissionPolicy::strict(checker_digest).expect("policy");
+    let capability = match policy.authorize(&evidence, ReleaseProfile::CallableCallee) {
+        Ok(c) => c,
+        Err(e) => {
+            return AdmissionVerdict::Rejected {
+                code: "E_TEST_AUTH".to_string(),
+                reason: e.to_string(),
+            }
+        }
+    };
+    let callee_binding = match CalleeBindingRecord::new(CalleeBindingParams {
+        entry_precondition: "SWEntryPreSat".to_string(),
+        target_offset: 0,
+        callee_bytes_blake3: bundle.artifact_blake3().clone(),
+        contract_id: bundle.contract_id().clone(),
+        exec_fn: "ExecStoreWorldLinked".to_string(),
+        peak_stack_fn: PeakStackBinding::new("peakStack", stack_bytes.max(1)).expect("stack"),
+        transitive_deps: Vec::new(),
+    }) {
+        Ok(cb) => cb,
+        Err(e) => {
+            return AdmissionVerdict::Rejected {
+                code: "E_TEST_BINDING".to_string(),
+                reason: e.to_string(),
+            }
+        }
+    };
+    match AdmissionReceipt::from_capability(
+        &capability,
+        CertifiedCheckerMetadata {
+            spec_id: bundle.spec_id().clone(),
+            contract_id: bundle.contract_id().clone(),
+            abi_id: bundle.abi_id().clone(),
+            bundle_blake3: bundle.bundle_blake3().clone(),
+            required_isa: bundle.isa_required(),
+            proven_stack_bound: stack_b,
+            callee_binding,
+            checker_summary: note.to_string(),
+        },
+    ) {
+        Ok(r) => AdmissionVerdict::Verified(Box::new(r)),
+        Err(e) => AdmissionVerdict::Rejected {
+            code: "E_TEST_RECEIPT".to_string(),
+            reason: e.to_string(),
+        },
+    }
+}
+
 impl AdmissionVerifierPort for StrictTagVerifier {
     fn verify_bundle(&self, bundle: &ImplBundle) -> AdmissionVerdict {
         if bundle.witness_payload() == "LIVE_TRIPLE_KERNEL_REPLAY_OK" {
-            AdmissionVerdict::Verified(AdmissionReceipt::from_live_verified_verdict(
-                bundle.abi_id().clone(),
-                bundle.artifact_blake3().clone(),
-                bundle.bundle_blake3().clone(),
+            mint_test_receipt(
+                bundle,
                 bundle.claimed_step_bound(),
                 bundle.claimed_stack_bytes(),
-                "triple-kernel-replay-verified".to_string(),
-            ))
+                "triple-kernel-replay-verified",
+            )
         } else {
             AdmissionVerdict::Rejected {
                 code: "E_WITNESS_UNVERIFIED".to_string(),
@@ -157,11 +302,11 @@ async fn live_three_node_multihop_iroh_quic_gossip_propagates_and_hotswaps() {
     // Both B and C must have verified and atomically committed v1!
     let b_slot_v1 = node_b.current_slot(&abi_id).unwrap().expect("B admitted v1");
     assert_eq!(b_slot_v1.artifact_blake3(), v1.artifact_blake3());
-    assert_eq!(b_slot_v1.rank().proven_step_bound(), 120);
+    assert_eq!(b_slot_v1.proven_step_bound_at_min(), 120);
 
     let c_slot_v1 = node_c.current_slot(&abi_id).unwrap().expect("C admitted v1 via B");
     assert_eq!(c_slot_v1.artifact_blake3(), v1.artifact_blake3());
-    assert_eq!(c_slot_v1.rank().proven_step_bound(), 120);
+    assert_eq!(c_slot_v1.proven_step_bound_at_min(), 120);
     assert!(node_b.stats().unwrap().announces_forwarded >= 1);
 
     // Verify C's on-disk AtomicFsSlotTable receipt & content-addressed artifact!
@@ -181,7 +326,7 @@ async fn live_three_node_multihop_iroh_quic_gossip_propagates_and_hotswaps() {
 
     let c_slot_v2 = node_c.current_slot(&abi_id).unwrap().expect("C hot-swapped v2");
     assert_eq!(c_slot_v2.artifact_blake3(), v2.artifact_blake3());
-    assert_eq!(c_slot_v2.rank().proven_step_bound(), 40);
+    assert_eq!(c_slot_v2.proven_step_bound_at_min(), 40);
 
     a_handle.abort();
     b_handle.abort();
@@ -262,7 +407,7 @@ async fn byzantine_gossip_quarantine_blocks_tampered_and_forged_cost_and_allows_
         .await
         .expect("A publish v1");
     assert_eq!(
-        node_c.current_slot(&abi_id).unwrap().unwrap().rank().proven_step_bound(),
+        node_c.current_slot(&abi_id).unwrap().unwrap().proven_step_bound_at_min(),
         200
     );
     let c_received_before_attack = node_c.stats().unwrap().announces_received;
@@ -326,11 +471,11 @@ async fn byzantine_gossip_quarantine_blocks_tampered_and_forged_cost_and_allows_
         .await
         .expect("A publish v2");
     assert_eq!(
-        node_b.current_slot(&abi_id).unwrap().unwrap().rank().proven_step_bound(),
+        node_b.current_slot(&abi_id).unwrap().unwrap().proven_step_bound_at_min(),
         50
     );
     assert_eq!(
-        node_c.current_slot(&abi_id).unwrap().unwrap().rank().proven_step_bound(),
+        node_c.current_slot(&abi_id).unwrap().unwrap().proven_step_bound_at_min(),
         50
     );
 
@@ -510,7 +655,7 @@ ABI_HEX="$(extract_field abi_id)"
 MODE="$(cat -- "$SO_PATH" | cut -d: -f2)"
 case "$MODE" in
   OK)
-    printf '{"status":"verified_live_replayed","verification_depth":"spec_verified","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"unverified_text_bytes":0,"wx_clean":true,"spec_id":"%s","contract_id":"%s","abi_id":"%s","so_blake3":"%s","verification_mode":"live_option_b_dual_kernel_replayed","symbol_receipts":{"exported_symbol_count":3,"verified_symbol_count":3,"all_exported_symbols_bound":true,"live_replayed":true,"bundle_blake3":"%s"}}\n' "$SPEC_HEX" "$CONTRACT_HEX" "$ABI_HEX" "$SO_HEX" "$SO_HEX"
+    printf '{"status":"verified_live_replayed","verification_depth":"spec_verified","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"unverified_text_bytes":0,"wx_clean":true,"spec_id":"%s","contract_id":"%s","abi_id":"%s","so_blake3":"%s","proven_step_bound":60,"verification_mode":"live_option_b_dual_kernel_replayed","symbol_receipts":{"exported_symbol_count":3,"verified_symbol_count":3,"all_exported_symbols_bound":true,"live_replayed":true,"bundle_blake3":"%s"}}\n' "$SPEC_HEX" "$CONTRACT_HEX" "$ABI_HEX" "$SO_HEX" "$SO_HEX"
     exit 0
     ;;
   OFFLINE)
@@ -723,28 +868,40 @@ fn cli_daemon_ready_shutdown_and_gc_receipt_smoke() {
     let _ = fs::remove_dir_all(&work);
 }
 
-struct PinnedStepBoundPackageSoVerifier;
+struct BoundAwarePackageSoVerifier;
 
-impl AdmissionVerifierPort for PinnedStepBoundPackageSoVerifier {
+impl AdmissionVerifierPort for BoundAwarePackageSoVerifier {
     fn verify_bundle(&self, bundle: &ImplBundle) -> AdmissionVerdict {
-        AdmissionVerdict::Verified(AdmissionReceipt::from_live_verified_verdict(
-            bundle.abi_id().clone(),
-            bundle.artifact_blake3().clone(),
-            bundle.bundle_blake3().clone(),
-            noble_iroh_store::witness_adapter::PACKAGE_SO_PINNED_STEP_BOUND,
+        if bundle.witness_payload() == "PACKAGE_SO_BOUNDLESS" {
+            let checker_digest = *blake3::hash(b"package-so-checker").as_bytes();
+            let (research, _) = make_test_research_evidence(
+                bundle,
+                checker_digest,
+                None,
+                bundle.claimed_stack_bytes(),
+            );
+            return AdmissionVerdict::ResearchOnly {
+                code: "E_ADMISSION_BOUND_REQUIRED".to_string(),
+                reason: "package-so lacks certified execution-bound proof".to_string(),
+                evidence: Box::new(research),
+            };
+        }
+        mint_test_receipt(
+            bundle,
+            bundle.claimed_step_bound(),
             bundle.claimed_stack_bytes(),
-            "package-so-live-verified".to_string(),
-        ))
+            "package-so-live-verified",
+        )
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn audit_w15_p1_a_and_p2_a_package_so_gossip_admits_and_gc_preserves_live_slot_tmp() {
+async fn audit_w15_p1_a_and_p2_a_package_so_gossip_admits_bounded_rejects_boundless_and_gc_preserves_live_slot_tmp() {
     let dir_a = temp_dir("p1a-node-a");
     let dir_b = temp_dir("p1a-node-b");
     let abi_id = AbiId::parse_hex(&"ab".repeat(32)).unwrap();
     let verifier: Arc<dyn AdmissionVerifierPort + Send + Sync> =
-        Arc::new(PinnedStepBoundPackageSoVerifier);
+        Arc::new(BoundAwarePackageSoVerifier);
 
     let (node_a, _) = GossipMeshNode::open_and_bind(
         GossipMeshConfig {
@@ -775,8 +932,17 @@ async fn audit_w15_p1_a_and_p2_a_package_so_gossip_admits_and_gc_preserves_live_
     node_b.gossip_round().await.expect("node_b gossip round");
     node_a.gossip_round().await.expect("node_a gossip round");
 
-    // P1-A: Honest package-so bundle with claimed_step_bound < u64::MAX must be admitted
-    // on peer B (NOT quarantined!) when SubprocessPackageSoVerifier pins proven_step_bound = u64::MAX.
+    // Step 6: A boundless package-so bundle (ResearchOnly) MUST NOT install on peer B!
+    let boundless_pkg = make_bundle(&abi_id, 16, 64, b"\x90\x90\xc3", "PACKAGE_SO_BOUNDLESS");
+    let _ = node_a
+        .publish_and_gossip(AuthorId::parse("node-a").unwrap(), &boundless_pkg)
+        .await;
+    assert!(
+        node_b.current_slot(&abi_id).unwrap().is_none(),
+        "boundless ResearchOnly package-so MUST NOT be admitted to a slot over gossip"
+    );
+
+    // Real finite-bound package-so bundle IS admitted cleanly on peer B!
     let pkg = make_bundle(&abi_id, 128, 256, b"\x90\xc3", "PACKAGE_SO_LIVE");
     node_a
         .publish_and_gossip(AuthorId::parse("node-a").unwrap(), &pkg)
@@ -786,9 +952,9 @@ async fn audit_w15_p1_a_and_p2_a_package_so_gossip_admits_and_gc_preserves_live_
     let b_slot = node_b
         .current_slot(&abi_id)
         .unwrap()
-        .expect("peer B must admit honest package-so bundle over gossip despite PACKAGE_SO_PINNED_STEP_BOUND");
+        .expect("peer B must admit honest bounded package-so bundle over gossip");
     assert_eq!(b_slot.artifact_blake3(), pkg.artifact_blake3());
-    assert_eq!(node_b.stats().unwrap().announces_quarantined, 0);
+    assert_eq!(b_slot.proven_step_bound_at_min(), 128);
 
     // P2-A: GC via recover_slot_dir must preserve `.tmp.<live-pid>.*` in `slots/` while
     // removing dead-PID orphan `.tmp.*` files.

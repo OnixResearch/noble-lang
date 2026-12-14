@@ -639,7 +639,7 @@ impl GossipMeshNode {
                     slots_admitted_or_swapped,
                 } = &mut *guard;
                 if let Ok(SwapOutcome::InstalledInitial { .. } | SwapOutcome::HotSwapped { .. }) =
-                    engine.admit_verified_receipt(bundle.clone(), receipt, slots)
+                    engine.admit_verified_receipt(bundle.clone(), *receipt, slots)
                 {
                     *slots_admitted_or_swapped = slots_admitted_or_swapped.saturating_add(1);
                 }
@@ -1168,20 +1168,26 @@ impl GossipMeshNode {
         drop(_verify_permit);
 
         let receipt = match verdict {
-            AdmissionVerdict::Verified(r) => r,
+            AdmissionVerdict::Verified(r) => *r,
+            AdmissionVerdict::ResearchOnly {
+                code,
+                reason,
+                evidence: _,
+            } => {
+                self.record_quarantine(sender_id, quarantine_key, QuarantineScope::RecordBundle);
+                return Err(format!("research-only evidence refused from slot admission ({code}): {reason}"));
+            }
             AdmissionVerdict::Rejected { code, reason } => {
                 self.record_quarantine(sender_id, quarantine_key, QuarantineScope::RecordBundle);
                 return Err(format!("verifier rejected ({code}): {reason}"));
             }
         };
 
-        let step_bound_exceeded =
-            receipt.proven_step_bound() != crate::witness_adapter::PACKAGE_SO_PINNED_STEP_BOUND
-                && receipt.proven_step_bound() > step_bound;
+        // Enforce strict proven step-bound & stack-bound checks with ZERO u64::MAX exemption!
         if receipt.abi_id() != &abi_id
             || receipt.artifact_blake3() != &artifact_blake3
             || receipt.bundle_blake3() != bundle.bundle_blake3()
-            || step_bound_exceeded
+            || receipt.proven_step_bound_at_min() > step_bound
             || receipt.proven_stack_bytes() > stack_bytes
         {
             self.record_quarantine(sender_id, quarantine_key, QuarantineScope::RecordBundle);
@@ -1488,18 +1494,122 @@ mod tests {
         let _ = fs::remove_dir_all(&work);
     }
 
+    fn mint_mesh_test_receipt(bundle: &ImplBundle, summary: &str) -> AdmissionReceipt {
+        use crate::core::{
+            CalleeBindingParams, CalleeBindingRecord, CertifiedCheckerMetadata, PeakStackBinding,
+        };
+        use noble_verify_core::evidence::{
+            AdapterSoundnessMeta, CallerVisibleMemoryObligations, ConsumerAdmissionPolicy,
+            EntryPreconditionWitness, EstablishedProperties, EvidenceIdentities, ExecutionModel,
+            ProofScope, PropertyStatus, ReleaseProfile, ResearchEvidence, ResourceObserverKind,
+            SpecAgreementEvidence, StackInitialStateAssumption, TheoremRef,
+        };
+        use noble_verify_core::resource_bound::{
+            AccountingRule, BoundExpr, InputDomain, ProvenBound, ResourceEvidence, ResourceUnit,
+        };
+        let checker = *blake3::hash(b"mesh-test-checker").as_bytes();
+        let policy = ConsumerAdmissionPolicy::strict(checker).unwrap();
+        let dom = InputDomain::new("unit", BTreeMap::new()).unwrap();
+        let step_b = ProvenBound::new(
+            ResourceUnit::InclusiveNativeInstructions,
+            dom.clone(),
+            BoundExpr::Const(bundle.claimed_step_bound()),
+            ExecutionModel::X86_64StoreWorld,
+            AccountingRule::InclusiveNativeInsnCount,
+            "MeshTest.step",
+        )
+        .unwrap();
+        let stack_b = ProvenBound::new(
+            ResourceUnit::StackBytes,
+            dom,
+            BoundExpr::Const(bundle.claimed_stack_bytes()),
+            ExecutionModel::X86_64StoreWorld,
+            AccountingRule::StaticPeakStackBytes,
+            "MeshTest.stack",
+        )
+        .unwrap();
+        let thm = |n: &str| {
+            TheoremRef::new("MeshTest", n, *blake3::hash(n.as_bytes()).as_bytes()).unwrap()
+        };
+        let spec_bytes = *bundle.spec_id().as_digest().as_bytes();
+        let auth = policy
+            .mint_verified_authority(*blake3::hash(bundle.artifact_bytes()).as_bytes())
+            .unwrap();
+        let ev = ResearchEvidence::new(
+            EvidenceIdentities {
+                kernel_name: "mesh_test".to_string(),
+                artifact_blake3: *bundle.artifact_blake3().as_bytes(),
+                source_ssa_blake3: *blake3::hash(b"mesh_ssa").as_bytes(),
+                spec_id: Some(spec_bytes),
+                checker_digest: checker,
+                statement_authority: auth,
+            },
+            ExecutionModel::X86_64StoreWorld,
+            ProofScope::UnboundedSymbolic,
+            AdapterSoundnessMeta {
+                stack_mem_initial: StackInitialStateAssumption::ArbitraryStackMem0,
+                entry_precondition: EntryPreconditionWitness::Inhabited(thm("entry")),
+                resource_observer: ResourceObserverKind::ConcreteComputable,
+            },
+            EstablishedProperties {
+                return_value: PropertyStatus::Established(thm("ret")),
+                final_memory: CallerVisibleMemoryObligations {
+                    output_bytes_match_source: PropertyStatus::Established(thm("out")),
+                    preservation_outside_write_footprint: PropertyStatus::Established(thm("pres")),
+                    private_frame_extent: PropertyStatus::Established(thm("frame")),
+                    stack_safety: PropertyStatus::Established(thm("ss")),
+                    return_slot_integrity: PropertyStatus::Established(thm("rs")),
+                    region_frame_disjointness: PropertyStatus::Established(thm("rd")),
+                    stack_bound: PropertyStatus::Established(stack_b.clone()),
+                },
+                spec_agreement: PropertyStatus::Established(SpecAgreementEvidence {
+                    spec_id: spec_bytes,
+                    behavioral_spec_ref: thm("spec"),
+                }),
+                termination: PropertyStatus::Established(thm("term")),
+                execution_bound: ResourceEvidence::proven(step_b),
+                access_safety: PropertyStatus::Established(thm("acc")),
+                abi_restoration: PropertyStatus::Established(thm("abi")),
+                leakage: None,
+            },
+        )
+        .unwrap();
+        let cap = policy.authorize(&ev, ReleaseProfile::CallableCallee).unwrap();
+        let binding = CalleeBindingRecord::new(CalleeBindingParams {
+            entry_precondition: "SWEntryPreSat".to_string(),
+            target_offset: 0,
+            callee_bytes_blake3: bundle.artifact_blake3().clone(),
+            contract_id: bundle.contract_id().clone(),
+            exec_fn: "ExecStoreWorldLinked".to_string(),
+            peak_stack_fn: PeakStackBinding::new("peakStack", bundle.claimed_stack_bytes())
+                .unwrap(),
+            transitive_deps: Vec::new(),
+        })
+        .unwrap();
+        AdmissionReceipt::from_capability(
+            &cap,
+            CertifiedCheckerMetadata {
+                spec_id: bundle.spec_id().clone(),
+                contract_id: bundle.contract_id().clone(),
+                abi_id: bundle.abi_id().clone(),
+                bundle_blake3: bundle.bundle_blake3().clone(),
+                required_isa: bundle.isa_required(),
+                proven_stack_bound: stack_b,
+                callee_binding: binding,
+                checker_summary: summary.to_string(),
+            },
+        )
+        .unwrap()
+    }
+
     struct AcceptTaggedVerifier;
     impl AdmissionVerifierPort for AcceptTaggedVerifier {
         fn verify_bundle(&self, bundle: &ImplBundle) -> AdmissionVerdict {
             if bundle.witness_payload() == "HONEST_OK" {
-                AdmissionVerdict::Verified(AdmissionReceipt::from_live_verified_verdict(
-                    bundle.abi_id().clone(),
-                    bundle.artifact_blake3().clone(),
-                    bundle.bundle_blake3().clone(),
-                    bundle.claimed_step_bound(),
-                    bundle.claimed_stack_bytes(),
-                    "test-honest-ok".to_string(),
-                ))
+                AdmissionVerdict::Verified(Box::new(mint_mesh_test_receipt(
+                    bundle,
+                    "test-honest-ok",
+                )))
             } else {
                 AdmissionVerdict::Rejected {
                     code: "E_BAD_WITNESS".to_string(),

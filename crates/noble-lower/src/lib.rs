@@ -39,7 +39,7 @@ pub mod unikernel_resp;
 pub mod x86_typed;
 
 pub use noble_pcc::pcc_elf;
-pub use noble_pcc_legacy::{pcc_mem, refinement_store, verify_elf};
+pub use noble_pcc_legacy::{pcc_mem, proof_scope, verify_elf};
 pub use noble_research::{
     certify, equiv, lower_cuda_hip, lower_gemm_tiled, lower_mlir, lower_mlx, lower_rwkv7_1b5,
     lower_rwkv7_1b5_fast, lower_rwkv7_layer, lower_rwkv7_scaled, lower_wkv7_scan, lsp_server,

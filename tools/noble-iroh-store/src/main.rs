@@ -23,8 +23,13 @@ use noble_iroh_store::fs_slot::{run_watch_sync_bounded, AtomicFsSlotTable};
 use noble_iroh_store::gossip_mesh::{GossipMeshConfig, GossipMeshNode, PeerExchangePolicy};
 use noble_iroh_store::iroh_transport::{IrohPeerNode, IrohRemoteClient};
 use noble_iroh_store::witness_adapter::{
-    AdapterAvailability, NpkgPubkeySource, NpkgWitnessConfig, PackageSoWitnessConfig,
+    default_witness_checker_digest, NpkgPubkeySource, NpkgWitnessConfig, PackageSoWitnessConfig,
     SubprocessNpkgVerifier, SubprocessPackageSoVerifier, SubprocessWitnessVerifier,
+    WitnessCheckConfig,
+};
+use noble_verify_core::evidence::{ConsumerAdmissionPolicy, ExecutionModel, ReleaseProfile};
+use noble_verify_core::resource_bound::{
+    AccountingRule, BoundExpr, InputDomain, ProvenBound, ResourceUnit,
 };
 
 fn print_usage() {
@@ -35,7 +40,6 @@ fn print_usage() {
            publish      Build a self-consistent ImplBundle JSON from artifact + witness files\n\
            serve        Bind a real Iroh QUIC peer serving an ImplBundle (default --verify-mode npkg)\n\
            admit        Verify a local ImplBundle via noble-witness-check (default --verify-mode npkg) and optionally install into --out-dir\n\
-           sync         (QUARANTINED / UNAVAILABLE) Legacy Option B sync path; fails closed until consumer-owned certification lands\n\
            pull         Pull candidates for --abi-id from --peer over Iroh QUIC, verify via --witness-bin (default --verify-mode npkg), and atomically hot-swap into --out-dir\n\
            watch-sync   Bounded polling/sync loop over Iroh QUIC hot-swapping strictly improving verified implementations into --out-dir (default --verify-mode npkg)\n\
            daemon       Long-running persistent multi-hop Iroh QUIC gossip + world-store daemon (default --verify-mode npkg)\n\
@@ -44,19 +48,9 @@ fn print_usage() {
          Verification Modes (--verify-mode):\n\
            npkg         (DEFAULT) `noble-witness-check verify-npkg --require-replayed`\n\
            package-so   `noble-witness-check verify-package-so --require-replayed`\n\
-           option-b     (QUARANTINED / UNAVAILABLE) Rejected fail-closed with E_STORE_OPTION_B_ADAPTER_QUARANTINED\n",
+           option-b     `noble-witness-check verify-option-b-export --nonvacuous-theorem ... --live-replay` (consumer-owned certification)\n",
         env!("CARGO_PKG_VERSION")
     );
-}
-
-fn option_b_quarantine_error() -> String {
-    match SubprocessWitnessVerifier::availability() {
-        AdapterAvailability::Quarantined { code, reason } => format!("{code}: {reason}"),
-        AdapterAvailability::Available => {
-            "E_STORE_OPTION_B_ADAPTER_QUARANTINED: Option B store adapter is unavailable"
-                .to_string()
-        }
-    }
 }
 
 fn req_flag(args: &[String], flag: &str) -> Result<String, String> {
@@ -223,7 +217,7 @@ async fn cmd_serve(args: &[String]) -> Result<(), String> {
 }
 
 async fn cmd_sync(_args: &[String]) -> Result<(), String> {
-    Err(option_b_quarantine_error())
+    Err("legacy `sync` subcommand removed; use `pull`, `watch-sync`, or `admit` with `--verify-mode option-b|npkg|package-so`".to_string())
 }
 
 fn parse_peer_addr(raw: &str) -> Result<iroh::EndpointAddr, String> {
@@ -251,6 +245,7 @@ fn parse_peer_addr(raw: &str) -> Result<iroh::EndpointAddr, String> {
 enum VerifyMode {
     Npkg,
     PackageSo,
+    OptionB,
 }
 
 impl VerifyMode {
@@ -258,6 +253,7 @@ impl VerifyMode {
         match self {
             Self::Npkg => "npkg",
             Self::PackageSo => "package-so",
+            Self::OptionB => "option-b",
         }
     }
 }
@@ -267,9 +263,9 @@ fn parse_verify_mode(args: &[String]) -> Result<VerifyMode, String> {
     match mode.as_str() {
         "npkg" => Ok(VerifyMode::Npkg),
         "package-so" => Ok(VerifyMode::PackageSo),
-        "option-b" => Err(option_b_quarantine_error()),
+        "option-b" => Ok(VerifyMode::OptionB),
         other => Err(format!(
-            "unsupported --verify-mode `{other}` (expected `npkg` or `package-so`; `option-b` is quarantined)"
+            "unsupported --verify-mode `{other}` (expected `npkg`, `package-so`, or `option-b`)"
         )),
     }
 }
@@ -277,6 +273,7 @@ fn parse_verify_mode(args: &[String]) -> Result<VerifyMode, String> {
 enum CliVerifier {
     Npkg(SubprocessNpkgVerifier),
     PackageSo(SubprocessPackageSoVerifier),
+    OptionB(SubprocessWitnessVerifier),
 }
 
 impl AdmissionVerifierPort for CliVerifier {
@@ -284,6 +281,7 @@ impl AdmissionVerifierPort for CliVerifier {
         match self {
             Self::Npkg(v) => v.verify_bundle(bundle),
             Self::PackageSo(v) => v.verify_bundle(bundle),
+            Self::OptionB(v) => v.verify_bundle(bundle),
         }
     }
 }
@@ -380,6 +378,105 @@ fn build_cli_verifier(args: &[String], default_staging: PathBuf) -> Result<(Veri
                 },
             ))
         }
+        VerifyMode::OptionB => {
+            let binary_path = PathBuf::from(
+                opt_flag(args, "--witness-bin")
+                    .or_else(|| opt_flag(args, "--witness-check-bin"))
+                    .unwrap_or_else(|| "noble-witness-check".to_string()),
+            );
+            let manifest_path = PathBuf::from(req_flag(args, "--manifest")?);
+            let lms_pubkey_hex = req_flag(args, "--lms-pubkey-hex")?;
+            let ssa_path = PathBuf::from(req_flag(args, "--ssa")?);
+            let target_theorem = req_flag(args, "--target-theorem")?;
+            let prog_def = req_flag(args, "--prog-def")?;
+            let entry_pre_def = req_flag(args, "--entry-pre-def")?;
+            let nonvacuous_theorem = req_flag(args, "--nonvacuous-theorem")?;
+            let artifact_def = req_flag(args, "--artifact-def")?;
+            let artifact_chunked = args.iter().any(|a| a == "--artifact-chunked");
+            let candidate_ssa_blake3 = req_flag(args, "--candidate-ssa-blake3")?;
+            let expected_prop_merkle = req_flag(args, "--expected-prop-merkle")?;
+            let spec_def = opt_flag(args, "--spec-def");
+            let spec_ast_blake3 = opt_flag(args, "--spec-ast-blake3");
+            let required_isa = match opt_flag(args, "--isa") {
+                Some(s) => parse_isa(&s)?,
+                None => IsaTarget::X86_64Baseline,
+            };
+            let expected_exec_fn = opt_flag(args, "--exec-fn")
+                .unwrap_or_else(|| "ExecStoreWorldLinked".to_string());
+            let peak_stack_fn_name = opt_flag(args, "--peak-stack-fn")
+                .unwrap_or_else(|| "peakStackSWLinkedCalleeInclusiveFn".to_string());
+            let certified_proven_bound = match opt_flag(args, "--proven-step-bound") {
+                Some(raw) => {
+                    let steps: u64 = raw
+                        .parse()
+                        .map_err(|e| format!("invalid --proven-step-bound: {e}"))?;
+                    let dom = InputDomain::new("cli_const_domain", std::collections::BTreeMap::new())
+                        .map_err(|e| e.to_string())?;
+                    let pb = ProvenBound::new(
+                        ResourceUnit::InclusiveNativeInstructions,
+                        dom,
+                        BoundExpr::Const(steps),
+                        ExecutionModel::X86_64StoreWorld,
+                        AccountingRule::InclusiveNativeInsnCount,
+                        target_theorem.clone(),
+                    )
+                    .map_err(|e| e.to_string())?;
+                    Some(pb)
+                }
+                None => None,
+            };
+            let checker_digest = match opt_flag(args, "--checker-digest") {
+                Some(hex_str) => *noble_iroh_store::core::Blake3Hex32::parse_hex(&hex_str)
+                    .map_err(|e| e.to_string())?
+                    .as_bytes(),
+                None => default_witness_checker_digest(),
+            };
+            let admission_policy =
+                ConsumerAdmissionPolicy::strict(checker_digest).map_err(|e| e.to_string())?;
+            let required_profile = if spec_def.is_some() {
+                ReleaseProfile::CallableCallee
+            } else {
+                ReleaseProfile::CompilationVerified
+            };
+            let lean_bin = opt_flag(args, "--lean-bin").map(PathBuf::from);
+            let timeout_ms: u64 = opt_flag(args, "--timeout-ms")
+                .unwrap_or_else(|| "180000".to_string())
+                .parse()
+                .map_err(|e| format!("invalid --timeout-ms: {e}"))?;
+            let staging_dir = opt_flag(args, "--staging-dir")
+                .map(PathBuf::from)
+                .unwrap_or(default_staging);
+
+            let ndjson_export_path = opt_flag(args, "--ndjson").map(PathBuf::from);
+            CliVerifier::OptionB(SubprocessWitnessVerifier::new(WitnessCheckConfig {
+                binary_path,
+                manifest_path,
+                lms_pubkey_hex,
+                ssa_path,
+                ndjson_export_path,
+                target_theorem,
+                prog_def,
+                entry_pre_def,
+                nonvacuous_theorem,
+                artifact_def,
+                artifact_chunked,
+                candidate_ssa_blake3,
+                expected_prop_merkle,
+                spec_def,
+                spec_ast_blake3,
+                required_isa,
+                expected_exec_fn,
+                peak_stack_fn_name,
+                expected_execution_model: ExecutionModel::X86_64StoreWorld,
+                certified_proven_bound,
+                transitive_deps: Vec::new(),
+                admission_policy,
+                required_profile,
+                lean_bin,
+                timeout_ms,
+                staging_dir,
+            }))
+        }
     };
     Ok((mode, verifier))
 }
@@ -406,6 +503,7 @@ fn cmd_admit(args: &[String]) -> Result<(), String> {
 
     match verifier.verify_bundle(&bundle) {
         AdmissionVerdict::Verified(receipt) => {
+            let receipt = *receipt;
             let mut slot_outcome = "verified_not_installed";
             let mut artifact_path: Option<String> = None;
             let mut receipt_path: Option<String> = None;
@@ -444,7 +542,7 @@ fn cmd_admit(args: &[String]) -> Result<(), String> {
                 "abi_id": receipt.abi_id().to_hex(),
                 "artifact_blake3": receipt.artifact_blake3().to_hex(),
                 "bundle_blake3": receipt.bundle_blake3().to_hex(),
-                "proven_step_bound": receipt.proven_step_bound(),
+                "proven_step_bound": receipt.proven_step_bound_at_min(),
                 "proven_stack_bytes": receipt.proven_stack_bytes(),
                 "verifier_summary": receipt.checker_summary(),
                 "artifact_path": artifact_path,
@@ -452,6 +550,21 @@ fn cmd_admit(args: &[String]) -> Result<(), String> {
             });
             println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
             Ok(())
+        }
+        AdmissionVerdict::ResearchOnly {
+            code,
+            reason,
+            evidence: _,
+        } => {
+            let out = serde_json::json!({
+                "status": "research_evidence_only",
+                "admitted": false,
+                "verify_mode": verify_mode.as_str(),
+                "error_code": code,
+                "reason": reason
+            });
+            println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+            Err(format!("{code}: {reason}"))
         }
         AdmissionVerdict::Rejected { code, reason } => {
             let out = serde_json::json!({
