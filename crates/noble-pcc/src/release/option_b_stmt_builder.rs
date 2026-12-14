@@ -9,7 +9,7 @@ use noble_ssa_ast::{
     LoadWidth, MemRegionClass, ScalarBinOp, StoreWidth, StoreWorldEntryPre, StoreWorldSsaProgram,
     StoreWorldStmt, WritableTableExtent,
 };
-use noble_verify_core::linked_admission::ValidatedLinkedGraph;
+use noble_verify_core::linked_admission::{BuiltinCalleeKind, ResolvedLinkedCallee, ValidatedLinkedGraph};
 
 use super::check::decode_hex_32;
 use super::custody::ReleaseDenial;
@@ -718,6 +718,21 @@ pub fn build_consumer_linked_store_world_obligation(
     build_consumer_store_world_obligation_inner(spec, Some((caller_def_name, linked_graph)))
 }
 
+fn builtin_linked_callee_ast(lc: &ResolvedLinkedCallee, bytes_def: &str) -> Option<OptionBExprAst> {
+    let (contract_fn, exec_fn, peak_fn, sound_thm) = match lc.kind() {
+        BuiltinCalleeKind::Fnv1aHashU8 => ("X86_64CallLinkSem.fnv1aHashU8Contract", "X86_64CallLinkSem.execFnv1aCallee", "X86_64CallLinkSem.execFnv1aPeakStack", "X86_64CallLinkSem.fnv1a_hash_u8_callee_sound"),
+        BuiltinCalleeKind::Rfc1071CksumU8 => ("X86_64CallLinkSem.rfc1071CksumU8Contract", "X86_64CallLinkSem.execCksumCallee", "X86_64CallLinkSem.execCksumPeakStack", "X86_64CallLinkSem.rfc1071_cksum_u8_callee_sound"),
+        BuiltinCalleeKind::BytesEqAvx512 => ("X86_64CallLinkSem.bytesEqAvx512Contract", "X86_64CallLinkSem.execBytesEqCallee", "X86_64CallLinkSem.execBytesEqPeakStack", "X86_64CallLinkSem.bytes_eq_avx512_callee_sound"),
+        BuiltinCalleeKind::RespIndexLfAvx512 => ("X86_64CallLinkSem.respIndexLfAvx512Contract", "X86_64CallLinkSem.execRespIndexCallee", "X86_64CallLinkSem.execRespIndexPeakStack", "X86_64CallLinkSem.resp_index_lf_avx512_callee_sound"),
+        BuiltinCalleeKind::MemEqU8 | BuiltinCalleeKind::RespCtrlScanAvx2 | BuiltinCalleeKind::StoreWorldCallee => return None,
+    };
+    let fn_hash = OptionBExprAst::StrVal(encode_hex32(&lc.placed_bytes_blake3()));
+    Some(app(
+        c("X86_64CallLinkSem.LinkedCallee.mk"),
+        vec![nat_u64(lc.target_offset()), app(c(contract_fn), vec![fn_hash.clone()]), c(bytes_def), c(exec_fn), c(peak_fn), app(c(sound_thm), vec![fn_hash])],
+    ))
+}
+
 fn build_consumer_store_world_obligation_inner(
     spec: &ConsumerStoreWorldSpec<'_>,
     linked: Option<(&str, &ValidatedLinkedGraph)>,
@@ -790,14 +805,19 @@ fn build_consumer_store_world_obligation_inner(
             });
         }
         for lc in graph.direct_callees() {
+            let bytes_def = format!("{}.bytes", lc.lean_linked_callee_ident());
             expected_defs.push(OptionBExpectedDef {
-                name: format!("{}.bytes", lc.lean_linked_callee_ident()),
+                name: bytes_def.clone(),
                 expected: OptionBExpectedDefValue::ByteListMatchingBlake3 {
-                    is_chunked_list: false,
-                    expected_blake3: lc.placed_bytes_blake3(),
-                    expected_len: lc.placed_bytes().len(),
+                    is_chunked_list: false, expected_blake3: lc.placed_bytes_blake3(), expected_len: lc.placed_bytes().len(),
                 },
             });
+            if let Some(callee_ast) = builtin_linked_callee_ast(lc, &bytes_def) {
+                expected_defs.push(OptionBExpectedDef {
+                    name: lc.lean_linked_callee_ident().to_string(),
+                    expected: OptionBExpectedDefValue::ExactDefValueAst(callee_ast),
+                });
+            }
         }
         build_store_world_linked_pcc_sound_stmt_ast(prog_def_name, entry_pre_def_name, caller_def_name, artifact_def_name, artifact_layout, max_stack_bytes, graph)
     } else {

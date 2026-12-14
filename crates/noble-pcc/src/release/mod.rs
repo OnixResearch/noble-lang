@@ -53,10 +53,11 @@ pub use boundary_ledger::{
     BOUNDARY_LEDGER_DIGEST_DOMAIN, BOUNDARY_LEDGER_SCHEMA, OFFLINE_BOUNDARY_AUDIT_SCHEMA,
 };
 pub use check::{
-    certify_option_b, certify_option_b_export, certify_option_b_export_from_ssa,
-    certify_option_b_from_ssa, BoundObligation, OptionBCertifyRequest,
-    OptionBConsumerSsaCertifyRequest, OptionBExportCertifyRequest,
-    OptionBExportConsumerSsaCertifyRequest, ReleaseChecker, ReleaseEvidence, Subject,
+    certify_linked_option_b_export_from_ssa, certify_linked_option_b_from_ssa, certify_option_b,
+    certify_option_b_export, certify_option_b_export_from_ssa, certify_option_b_from_ssa,
+    BoundObligation, OptionBCertifyRequest, OptionBConsumerSsaCertifyRequest,
+    OptionBExportCertifyRequest, OptionBExportConsumerSsaCertifyRequest, ReleaseChecker,
+    ReleaseEvidence, Subject,
 };
 pub use custody::{
     CustodyMode, PinnedToolchain, ReleaseDenial, LEGACY_DUAL_KERNEL_TRUST_MODEL,

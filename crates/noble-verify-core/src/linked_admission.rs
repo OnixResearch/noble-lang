@@ -69,6 +69,17 @@ pub const E_LINKED_LEAKAGE_SECRET_TO_PUBLIC: &str = "E_LINKED_LEAKAGE_SECRET_TO_
 pub const E_LINKED_LEAKAGE_OBSERVER_MISMATCH: &str = "E_LINKED_LEAKAGE_OBSERVER_MISMATCH";
 /// Denial code: callee leakage contract weakens policy, evades declassification, or lacks proof.
 pub const E_LINKED_LEAKAGE_POLICY_WEAKENED: &str = "E_LINKED_LEAKAGE_POLICY_WEAKENED";
+/// Denial code: secret-handling caller invokes a call edge without explicit `caller_arg_labels`.
+pub const E_LINKED_LEAKAGE_MISSING_CALLER_ARG_LABELS: &str =
+    "E_LINKED_LEAKAGE_MISSING_CALLER_ARG_LABELS";
+/// Denial code: secret-handling caller invokes a callee lacking a declared `CalleeLeakageContract`.
+pub const E_LINKED_LEAKAGE_MISSING_CALLEE_CONTRACT: &str =
+    "E_LINKED_LEAKAGE_MISSING_CALLEE_CONTRACT";
+/// Denial code: secret-handling caller invokes a callee lacking proven `LeakagePolicyEvidence`.
+pub const E_LINKED_LEAKAGE_UNPROVEN: &str = "E_LINKED_LEAKAGE_UNPROVEN";
+/// Denial code: nested callee (`depth > 1`) placed byte range escapes its enclosing callee's `placed_bytes` window.
+pub const E_LINKED_NESTED_PLACEMENT_OUT_OF_WINDOW: &str =
+    "E_LINKED_NESTED_PLACEMENT_OUT_OF_WINDOW";
 /// Denial code: callee carries a fake/zero `peakStackFn` instead of a concrete execution-derived bound.
 pub const E_LINKED_ZERO_PEAK_STACK: &str = "E_LINKED_ZERO_PEAK_STACK";
 /// Denial code: dependency graph contains a cycle (direct or transitive recursion).
@@ -1269,6 +1280,7 @@ impl ConsumerLinkedGraph {
                 1,
                 0,
                 *caller_code_len,
+                linked_image_bytes.len(),
                 site,
                 leakage_context.as_ref(),
             )?;
@@ -1600,6 +1612,7 @@ fn verify_edge_recursive<'a>(
     depth: usize,
     enclosing_base: u64,
     enclosing_code_len: usize,
+    enclosing_window_len: usize,
     site: &DeclaredCallSite,
     enclosing_leakage_ctx: Option<&CallerLeakageContext>,
 ) -> Result<&'a ResolvedLinkedCallee, LinkedAdmissionError> {
@@ -1691,9 +1704,27 @@ fn verify_edge_recursive<'a>(
     }
 
     // Decode `call rel32` inside enclosing code prefix and verify exact placement
+    if enclosing_code_len == 0 || enclosing_code_len > enclosing_window_len {
+        let code = if depth > 1 {
+            E_LINKED_NESTED_PLACEMENT_OUT_OF_WINDOW
+        } else {
+            E_LINKED_PLACEMENT_MISMATCH
+        };
+        return Err(LinkedAdmissionError::new(
+            code,
+            format!(
+                "enclosing_code_len ({enclosing_code_len}) must lie in 1..={enclosing_window_len} at depth {depth}"
+            ),
+        ));
+    }
     let base_usize = usize::try_from(enclosing_base).map_err(|_| {
         LinkedAdmissionError::new(E_LINKED_PLACEMENT_MISMATCH, "enclosing_base exceeds usize")
     })?;
+    let enclosing_window_end = base_usize
+        .checked_add(enclosing_window_len)
+        .ok_or_else(|| {
+            LinkedAdmissionError::new(E_LINKED_PLACEMENT_MISMATCH, "enclosing window end overflow")
+        })?;
     let code_end = base_usize.checked_add(enclosing_code_len).ok_or_else(|| {
         LinkedAdmissionError::new(E_LINKED_PLACEMENT_MISMATCH, "enclosing code end overflow")
     })?;
@@ -1748,6 +1779,14 @@ fn verify_edge_recursive<'a>(
         .ok_or_else(|| {
             LinkedAdmissionError::new(E_LINKED_PLACEMENT_MISMATCH, "callee placed end overflows usize")
         })?;
+    if depth > 1 && (global_start < code_end || global_end > enclosing_window_end) {
+        return Err(LinkedAdmissionError::new(
+            E_LINKED_NESTED_PLACEMENT_OUT_OF_WINDOW,
+            format!(
+                "nested callee placed range [{global_start}..{global_end}) falls outside enclosing callee window [{code_end}..{enclosing_window_end}) at depth {depth}"
+            ),
+        ));
+    }
     let image_slice = ctx
         .linked_image_bytes
         .get(global_start..global_end)
@@ -1772,47 +1811,48 @@ fn verify_edge_recursive<'a>(
         ));
     }
 
-    // Leakage compatibility check
-    if let Some(arg_labels) = caller_arg_labels {
-        ctx.leakage_checked = true;
-        match (&callee.leakage_contract, enclosing_leakage_ctx) {
-            (Some(contract), Some(lctx)) => {
-                check_call_site_leakage_compatibility(
-                    lctx,
-                    arg_labels,
-                    contract,
-                    callee.callee_proven_leakage.as_ref(),
-                )?;
-            }
-            (None, _) => {
-                if arg_labels.contains(&SecrecyLabel::Secret) {
-                    return Err(LinkedAdmissionError::new(
-                        E_LINKED_LEAKAGE_SECRET_TO_PUBLIC,
-                        "call site passes Secret argument to callee lacking a leakage contract (defaults to Public)",
-                    ));
-                }
-            }
-            (Some(_), None) => {
-                if arg_labels.contains(&SecrecyLabel::Secret) {
-                    return Err(LinkedAdmissionError::new(
-                        E_LINKED_LEAKAGE_POLICY_WEAKENED,
-                        "call site passes Secret argument without CallerLeakageContext",
-                    ));
-                }
-            }
-        }
-    } else if let (Some(lctx), Some(contract)) = (enclosing_leakage_ctx, &callee.leakage_contract) {
-        ctx.leakage_checked = true;
-        if contract.observer_model != lctx.observer_model {
+    // Leakage compatibility check (fail-closed on EVERY edge under a secret-handling context)
+    if let Some(lctx) = enclosing_leakage_ctx {
+        let Some(arg_labels) = caller_arg_labels else {
             return Err(LinkedAdmissionError::new(
-                E_LINKED_LEAKAGE_OBSERVER_MISMATCH,
-                "callee observer_model disagrees with caller leakage context",
+                E_LINKED_LEAKAGE_MISSING_CALLER_ARG_LABELS,
+                format!(
+                    "secret-handling call site to `{}` at depth {depth} omits required caller_arg_labels",
+                    callee.kind.canonical_name()
+                ),
             ));
-        }
-        if leakage_policy_rank(contract.policy_kind) < leakage_policy_rank(lctx.required_policy) {
+        };
+        let Some(contract) = &callee.leakage_contract else {
+            return Err(LinkedAdmissionError::new(
+                E_LINKED_LEAKAGE_MISSING_CALLEE_CONTRACT,
+                format!(
+                    "secret-handling call site invokes `{}` at depth {depth} lacking a declared CalleeLeakageContract",
+                    callee.kind.canonical_name()
+                ),
+            ));
+        };
+        let Some(proven_leakage) = callee.callee_proven_leakage.as_ref() else {
+            return Err(LinkedAdmissionError::new(
+                E_LINKED_LEAKAGE_UNPROVEN,
+                format!(
+                    "secret-handling call site invokes `{}` at depth {depth} lacking proven LeakagePolicyEvidence",
+                    callee.kind.canonical_name()
+                ),
+            ));
+        };
+        check_call_site_leakage_compatibility(lctx, arg_labels, contract, Some(proven_leakage))?;
+        ctx.leakage_checked = true;
+    } else if let Some(arg_labels) = caller_arg_labels {
+        if arg_labels.contains(&SecrecyLabel::Secret) {
+            if callee.leakage_contract.is_none() {
+                return Err(LinkedAdmissionError::new(
+                    E_LINKED_LEAKAGE_SECRET_TO_PUBLIC,
+                    "call site passes Secret argument to callee lacking a leakage contract (defaults to Public)",
+                ));
+            }
             return Err(LinkedAdmissionError::new(
                 E_LINKED_LEAKAGE_POLICY_WEAKENED,
-                "callee leakage policy weaker than caller leakage context",
+                "call site passes Secret argument without CallerLeakageContext",
             ));
         }
     }
@@ -1850,6 +1890,7 @@ fn verify_edge_recursive<'a>(
                 depth + 1,
                 global_target,
                 nested.caller_code_len,
+                callee.placed_bytes.len(),
                 child_site,
                 nested.leakage_context.as_ref().or(enclosing_leakage_ctx),
             )?;
@@ -2606,5 +2647,288 @@ mod tests {
         let ov_err = ConsumerLinkedGraph::derive_and_bind(&caller_spec, &catalog)
             .expect_err("u64 overflow in inclusive bound must fail closed");
         assert_eq!(ov_err.code, E_BOUND_OVERFLOW);
+    }
+
+    #[test]
+    fn p0_2_secret_handling_leakage_bypasses_and_nested_window_escape_fail_closed() {
+        let checker = [0xCDu8; 32];
+        let policy = ConsumerAdmissionPolicy::strict(checker).expect("policy");
+        let model = ExecutionModel::X86_64StoreWorld;
+        let leaf_bytes = vec![0x31, 0xc0, 0xc3];
+        let leaf_ssa = [0x21u8; 32];
+        let leaf_spec = [0x22u8; 32];
+        let leaf_contract_id = [0x23u8; 32];
+        let leaf_import_id = [0x24u8; 32];
+        let leaf_abi_id = [0x25u8; 32];
+
+        let mk_callee = |proven: Option<LeakagePolicyEvidence>,
+                         contract: Option<CalleeLeakageContract>| {
+            let w = make_callee_witness(
+                &policy,
+                "rfc1071_cksum_u8",
+                &leaf_bytes,
+                (leaf_ssa, leaf_spec),
+                BoundExpr::Const(10),
+                0,
+                proven,
+            );
+            ResolvedLinkedCallee::from_callee_witness(
+                &w,
+                LinkedCalleeBindingSpec {
+                    kind: BuiltinCalleeKind::Rfc1071CksumU8,
+                    arity: 3,
+                    lean_contract_ident: BuiltinCalleeKind::Rfc1071CksumU8
+                        .lean_contract_ident()
+                        .to_string(),
+                    lean_linked_callee_ident: "P02.leafCallee".to_string(),
+                    entry_precondition: EntryPreconditionBinding {
+                        lean_def_name: "P02.leafPre".to_string(),
+                        nonvacuous_theorem: thm("nv_p02", 0x51),
+                        pre_digest_blake3: [0x52u8; 32],
+                    },
+                    target_offset: 16,
+                    placed_bytes: leaf_bytes.clone(),
+                    placed_bytes_blake3: *blake3::hash(&leaf_bytes).as_bytes(),
+                    contract_id: leaf_contract_id,
+                    sw_import_id: leaf_import_id,
+                    ssa_blake3: leaf_ssa,
+                    memory_effect: LinkedMemoryEffect::ReadOnly,
+                    abi_id: leaf_abi_id,
+                    exec_fn: ExecFnBinding {
+                        fn_name: "X86_64CallLinkSem.execCksumCallee".to_string(),
+                        soundness_theorem: thm("exec_p02", 0x53),
+                    },
+                    peak_stack_fn: PeakStackFnBinding::Concrete {
+                        fn_name: "X86_64CallLinkSem.execCksumPeakStack".to_string(),
+                        soundness_theorem: thm("pk_p02", 0x54),
+                        static_peak_stack_bytes: 0,
+                    },
+                    required_isa_mask: ISA_MASK_BASELINE_X86_64,
+                    leakage_contract: contract,
+                    nested_layout: None,
+                },
+            )
+            .expect("resolved callee")
+        };
+
+        let mut img = vec![0x90u8; 16];
+        img[4..9].copy_from_slice(&encode_call_rel32(4, 16).expect("call"));
+        img.extend_from_slice(&leaf_bytes);
+
+        let ct_ctx = CallerLeakageContext {
+            observer_model: ObserverModel::ControlFlowAndAddress,
+            required_policy: LeakagePolicyKind::ConstantTimeControlAndAddress,
+            allow_callee_declassification: false,
+        };
+        let ct_contract = CalleeLeakageContract {
+            arg_labels: vec![SecrecyLabel::Secret, SecrecyLabel::Public, SecrecyLabel::Public],
+            output_label: SecrecyLabel::Secret,
+            permitted_declassification: false,
+            observer_model: ObserverModel::ControlFlowAndAddress,
+            policy_kind: LeakagePolicyKind::ConstantTimeControlAndAddress,
+            non_evasion_theorem: thm("ne_p02", 0x55),
+        };
+        let ct_proven = LeakagePolicyEvidence {
+            policy: LeakagePolicyKind::ConstantTimeControlAndAddress,
+            theorem_ref: thm("ct_p02", 0x56),
+        };
+
+        let mk_caller = |labels: Option<Vec<SecrecyLabel>>| CallerLinkedSpec {
+            caller_name: "secret_caller".to_string(),
+            caller_ssa_blake3: [0x99u8; 32],
+            caller_contract_id: [0x98u8; 32],
+            caller_abi_id: [0x97u8; 32],
+            caller_spec_id: Some(leaf_spec),
+            execution_model: model.clone(),
+            checker_digest: checker,
+            caller_frame_bytes: 48,
+            max_stack_bytes: 64,
+            caller_non_call_insns: BoundExpr::Const(10),
+            input_domain: linear_domain(1024),
+            bound_theorem_ref: "P02.caller_bound".to_string(),
+            caller_isa_mask: ISA_MASK_BASELINE_X86_64,
+            target_isa_mask: ISA_PROFILE_BASELINE_X86_64,
+            caller_code_len: 16,
+            linked_image_bytes: img.clone(),
+            call_sites: vec![DeclaredCallSite {
+                call_insn_offset: 4,
+                callee_import_id: leaf_import_id,
+                expected_contract_id: leaf_contract_id,
+                expected_abi_id: leaf_abi_id,
+                expected_target_offset: 16,
+                caller_arg_labels: labels,
+                invocation_count: BoundExpr::Const(1),
+            }],
+            leakage_context: Some(ct_ctx.clone()),
+            statement_authority: policy.mint_verified_authority([0xBCu8; 32]).expect("auth"),
+        };
+
+        // PoC 1: caller_arg_labels: None + callee.leakage_contract: None MUST fail closed!
+        let mut cat_none = BTreeMap::new();
+        cat_none.insert(leaf_import_id, mk_callee(None, None));
+        assert_eq!(
+            ConsumerLinkedGraph::derive_and_bind(&mk_caller(None), &cat_none)
+                .expect_err("missing caller_arg_labels under SecretHandlingExecution must fail")
+                .code,
+            E_LINKED_LEAKAGE_MISSING_CALLER_ARG_LABELS
+        );
+
+        // PoC 2: caller_arg_labels: Some(...) + callee.leakage_contract: None MUST fail closed!
+        let all_pub = Some(vec![
+            SecrecyLabel::Public,
+            SecrecyLabel::Public,
+            SecrecyLabel::Public,
+        ]);
+        assert_eq!(
+            ConsumerLinkedGraph::derive_and_bind(&mk_caller(all_pub.clone()), &cat_none)
+                .expect_err("missing callee leakage contract under SecretHandlingExecution must fail")
+                .code,
+            E_LINKED_LEAKAGE_MISSING_CALLEE_CONTRACT
+        );
+
+        // PoC 3: caller_arg_labels: Some(...) + callee.leakage_contract: Some(all-Public) + unproven callee MUST fail closed!
+        let pub_contract = CalleeLeakageContract {
+            arg_labels: vec![SecrecyLabel::Public, SecrecyLabel::Public, SecrecyLabel::Public],
+            output_label: SecrecyLabel::Public,
+            permitted_declassification: false,
+            observer_model: ObserverModel::ControlFlowAndAddress,
+            policy_kind: LeakagePolicyKind::ConstantTimeControlAndAddress,
+            non_evasion_theorem: thm("ne_pub_p02", 0x57),
+        };
+        let mut cat_unproven = BTreeMap::new();
+        cat_unproven.insert(leaf_import_id, mk_callee(None, Some(pub_contract)));
+        assert_eq!(
+            ConsumerLinkedGraph::derive_and_bind(&mk_caller(all_pub.clone()), &cat_unproven)
+                .expect_err("unproven callee leakage under SecretHandlingExecution must fail")
+                .code,
+            E_LINKED_LEAKAGE_UNPROVEN
+        );
+
+        // Positive control: caller_arg_labels + callee contract + proven leakage PASSES!
+        let mut cat_ok = BTreeMap::new();
+        cat_ok.insert(
+            leaf_import_id,
+            mk_callee(Some(ct_proven.clone()), Some(ct_contract.clone())),
+        );
+        let ok_graph = ConsumerLinkedGraph::derive_and_bind(&mk_caller(all_pub), &cat_ok)
+            .expect("fully proven secret-handling edge must pass");
+        assert!(ok_graph.leakage_checked());
+
+        // PoC 4: Nested placement escape at depth == 2 MUST fail closed with E_LINKED_NESTED_PLACEMENT_OUT_OF_WINDOW!
+        // `mid.placed_bytes` is 32 B (code prefix = 16 B, window = [0..32)), but mid's `call rel32`
+        // targets local offset 36 (OUTSIDE mid's 32 B placed_bytes window, landing in outer's tail)!
+        let mut mid_placed = vec![0x90u8; 32];
+        mid_placed[4..9].copy_from_slice(&encode_call_rel32(4, 36).expect("escaped call"));
+        let mid_ssa = [0x31u8; 32];
+        let mid_spec = [0x32u8; 32];
+        let mid_contract_id = [0x33u8; 32];
+        let mid_import_id = [0x34u8; 32];
+        let mid_abi_id = [0x35u8; 32];
+        let mid_w = make_callee_witness(
+            &policy,
+            "mid_escape",
+            &mid_placed,
+            (mid_ssa, mid_spec),
+            BoundExpr::Const(40),
+            64,
+            None,
+        );
+        let mid_resolved = ResolvedLinkedCallee::from_callee_witness(
+            &mid_w,
+            LinkedCalleeBindingSpec {
+                kind: BuiltinCalleeKind::StoreWorldCallee,
+                arity: 3,
+                lean_contract_ident: BuiltinCalleeKind::StoreWorldCallee
+                    .lean_contract_ident()
+                    .to_string(),
+                lean_linked_callee_ident: "P02.midEscape".to_string(),
+                entry_precondition: EntryPreconditionBinding {
+                    lean_def_name: "P02.midPre".to_string(),
+                    nonvacuous_theorem: thm("nv_mid", 0x61),
+                    pre_digest_blake3: [0x62u8; 32],
+                },
+                target_offset: 32,
+                placed_bytes: mid_placed.clone(),
+                placed_bytes_blake3: *blake3::hash(&mid_placed).as_bytes(),
+                contract_id: mid_contract_id,
+                sw_import_id: mid_import_id,
+                ssa_blake3: mid_ssa,
+                memory_effect: LinkedMemoryEffect::ReadOnly,
+                abi_id: mid_abi_id,
+                exec_fn: ExecFnBinding {
+                    fn_name: "X86_64StoreWorldSem.execSWLinkedCalleeInclusiveFn".to_string(),
+                    soundness_theorem: thm("exec_mid", 0x63),
+                },
+                peak_stack_fn: PeakStackFnBinding::Concrete {
+                    fn_name: "X86_64StoreWorldSem.peakStackSWLinkedCalleeInclusiveFn".to_string(),
+                    soundness_theorem: thm("pk_mid", 0x64),
+                    static_peak_stack_bytes: 64,
+                },
+                required_isa_mask: ISA_MASK_BASELINE_X86_64,
+                leakage_contract: None,
+                nested_layout: Some(NestedCalleeLayout {
+                    caller_code_len: 16,
+                    local_frame_bytes: 56,
+                    local_non_call_insns: BoundExpr::Const(10),
+                    call_sites: vec![DeclaredCallSite {
+                        call_insn_offset: 4,
+                        callee_import_id: leaf_import_id,
+                        expected_contract_id: leaf_contract_id,
+                        expected_abi_id: leaf_abi_id,
+                        expected_target_offset: 36,
+                        caller_arg_labels: None,
+                        invocation_count: BoundExpr::Const(1),
+                    }],
+                    leakage_context: None,
+                }),
+            },
+        )
+        .expect("resolved mid");
+        let mut nest_cat = BTreeMap::new();
+        nest_cat.insert(leaf_import_id, mk_callee(None, None));
+        nest_cat.insert(mid_import_id, mid_resolved);
+
+        // Outer image: [0..32) outer code calling mid@32, [32..64) mid_placed, [64..68) pad, [68..71) leaf_bytes!
+        let mut outer_img = vec![0x90u8; 32];
+        outer_img[8..13].copy_from_slice(&encode_call_rel32(8, 32).expect("outer call mid"));
+        outer_img.extend_from_slice(&mid_placed);
+        outer_img.resize(32 + 36, 0x90);
+        outer_img.extend_from_slice(&leaf_bytes);
+
+        let outer_spec = CallerLinkedSpec {
+            caller_name: "outer_escape_caller".to_string(),
+            caller_ssa_blake3: [0xA9u8; 32],
+            caller_contract_id: [0xA8u8; 32],
+            caller_abi_id: [0xA7u8; 32],
+            caller_spec_id: Some(mid_spec),
+            execution_model: model,
+            checker_digest: checker,
+            caller_frame_bytes: 72,
+            max_stack_bytes: 160,
+            caller_non_call_insns: BoundExpr::Const(15),
+            input_domain: linear_domain(1024),
+            bound_theorem_ref: "P02.outer_bound".to_string(),
+            caller_isa_mask: ISA_MASK_BASELINE_X86_64,
+            target_isa_mask: ISA_PROFILE_BASELINE_X86_64,
+            caller_code_len: 32,
+            linked_image_bytes: outer_img,
+            call_sites: vec![DeclaredCallSite {
+                call_insn_offset: 8,
+                callee_import_id: mid_import_id,
+                expected_contract_id: mid_contract_id,
+                expected_abi_id: mid_abi_id,
+                expected_target_offset: 32,
+                caller_arg_labels: None,
+                invocation_count: BoundExpr::Const(1),
+            }],
+            leakage_context: None,
+            statement_authority: policy.mint_verified_authority([0xBDu8; 32]).expect("auth"),
+        };
+        assert_eq!(
+            ConsumerLinkedGraph::derive_and_bind(&outer_spec, &nest_cat)
+                .expect_err("nested callee placed past enclosing mid window must fail closed")
+                .code,
+            E_LINKED_NESTED_PLACEMENT_OUT_OF_WINDOW
+        );
     }
 }

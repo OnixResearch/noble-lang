@@ -26,7 +26,12 @@ use super::option_b_sandbox::{
     OptionBReplayVerdict, OptionBSandboxPolicy, OptionBStatementAuthority, OptionBTargetBinding,
     VerifiedOptionBExport,
 };
-use super::option_b_stmt_builder::{build_consumer_store_world_obligation, ConsumerStoreWorldSpec};
+use noble_verify_core::linked_admission::ValidatedLinkedGraph;
+
+use super::option_b_stmt_builder::{
+    build_consumer_linked_store_world_obligation, build_consumer_store_world_obligation,
+    ConsumerBuiltObligation, ConsumerStoreWorldSpec,
+};
 use super::receipt::{ReleaseReceipt, VerificationDepth};
 use super::spec_manifest::{
     verify_spec_profile_manifest, UntrustedSpecProfileManifest, VerifiedSpecProfileManifest,
@@ -710,22 +715,24 @@ pub fn certify_option_b_export(
 
 /// Top-level consumer-owned Option B sandboxed certification façade (generates statement AST &
 /// value bindings strictly inside `noble-pcc` from parsed `.nssa`).
-pub fn certify_option_b_from_ssa(
-    toolchain: PinnedToolchain,
-    timeout_ms: u64,
-    req: OptionBConsumerSsaCertifyRequest<'_>,
-) -> Result<ReleaseReceipt, ReleaseDenial> {
+pub fn certify_option_b_from_ssa(toolchain: PinnedToolchain, timeout_ms: u64, req: OptionBConsumerSsaCertifyRequest<'_>) -> Result<ReleaseReceipt, ReleaseDenial> {
     ReleaseChecker::new(toolchain, timeout_ms, None).certify_option_b_from_ssa(req)
 }
 
 /// Top-level consumer-owned Option B NDJSON export certification façade (generates statement AST &
 /// value bindings strictly inside `noble-pcc` from parsed `.nssa`).
-pub fn certify_option_b_export_from_ssa(
-    toolchain: PinnedToolchain,
-    timeout_ms: u64,
-    req: OptionBExportConsumerSsaCertifyRequest<'_>,
-) -> Result<ReleaseReceipt, ReleaseDenial> {
+pub fn certify_option_b_export_from_ssa(toolchain: PinnedToolchain, timeout_ms: u64, req: OptionBExportConsumerSsaCertifyRequest<'_>) -> Result<ReleaseReceipt, ReleaseDenial> {
     ReleaseChecker::new(toolchain, timeout_ms, None).certify_option_b_export_from_ssa(req)
+}
+
+/// Top-level consumer-owned linked Option B sandboxed certification façade binding `&ValidatedLinkedGraph`.
+pub fn certify_linked_option_b_from_ssa(toolchain: PinnedToolchain, timeout_ms: u64, req: OptionBConsumerSsaCertifyRequest<'_>, caller_def_name: &str, linked_graph: &ValidatedLinkedGraph) -> Result<ReleaseReceipt, ReleaseDenial> {
+    ReleaseChecker::new(toolchain, timeout_ms, None).certify_linked_option_b_from_ssa(req, caller_def_name, linked_graph)
+}
+
+/// Top-level consumer-owned linked Option B NDJSON export certification façade binding `&ValidatedLinkedGraph`.
+pub fn certify_linked_option_b_export_from_ssa(toolchain: PinnedToolchain, timeout_ms: u64, req: OptionBExportConsumerSsaCertifyRequest<'_>, caller_def_name: &str, linked_graph: &ValidatedLinkedGraph) -> Result<ReleaseReceipt, ReleaseDenial> {
+    ReleaseChecker::new(toolchain, timeout_ms, None).certify_linked_option_b_export_from_ssa(req, caller_def_name, linked_graph)
 }
 
 /// Option-B-only release-verification authority (`ReleaseChecker`).
@@ -810,110 +817,56 @@ impl ReleaseChecker {
 
     /// Consumer-owned fail-closed Option B sandboxed certification (generates `expected_theorem_ast`
     /// and `expected_defs` strictly INSIDE `noble-pcc` from parsed `.nssa` — closes Soundness Audit C2).
-    pub fn certify_option_b_from_ssa(
-        &self,
-        req: OptionBConsumerSsaCertifyRequest<'_>,
-    ) -> Result<ReleaseReceipt, ReleaseDenial> {
+    pub fn certify_option_b_from_ssa(&self, req: OptionBConsumerSsaCertifyRequest<'_>) -> Result<ReleaseReceipt, ReleaseDenial> {
+        let built = build_consumer_store_world_obligation(&req.consumer_spec)?;
+        self.certify_consumer_sandbox_with_built(req, &built)
+    }
+
+    /// Consumer-owned fail-closed linked Option B sandboxed certification binding `&ValidatedLinkedGraph`.
+    pub fn certify_linked_option_b_from_ssa(&self, req: OptionBConsumerSsaCertifyRequest<'_>, caller_def_name: &str, linked_graph: &ValidatedLinkedGraph) -> Result<ReleaseReceipt, ReleaseDenial> {
+        let built = build_consumer_linked_store_world_obligation(&req.consumer_spec, caller_def_name, linked_graph)?;
+        self.certify_consumer_sandbox_with_built(req, &built)
+    }
+
+    fn certify_consumer_sandbox_with_built(&self, req: OptionBConsumerSsaCertifyRequest<'_>, built: &ConsumerBuiltObligation) -> Result<ReleaseReceipt, ReleaseDenial> {
         self.ensure_no_olean_cache_configured()?;
         let OptionBConsumerSsaCertifyRequest {
-            sandbox_policy,
-            module_name,
-            untrusted_lean_source,
-            export_roots,
-            staged_base_olean_dir,
-            consumer_spec,
-            pinned_base,
-            untrusted_manifest,
-            pinned_lms_pubkey,
-            admitted_sw_imports,
+            sandbox_policy, module_name, untrusted_lean_source, export_roots, staged_base_olean_dir,
+            consumer_spec: _, pinned_base, untrusted_manifest, pinned_lms_pubkey, admitted_sw_imports,
         } = req;
-
-        let built = build_consumer_store_world_obligation(&consumer_spec)?;
-        let manifest = verify_spec_profile_manifest(
-            untrusted_manifest,
-            pinned_lms_pubkey,
-            admitted_sw_imports,
-        )?;
+        let manifest = verify_spec_profile_manifest(untrusted_manifest, pinned_lms_pubkey, admitted_sw_imports)?;
         check_manifest_pre_binding(&manifest, built.binding(), pinned_base)?;
-
-        let exported = elaborate_and_export_in_sandbox(
-            sandbox_policy,
-            &self.toolchain,
-            module_name,
-            untrusted_lean_source,
-            export_roots,
-            staged_base_olean_dir,
-        )?;
-        self.certify_option_b_export_with_verified_manifest(
-            exported.raw_ndjson(),
-            Statement::Consumer(&built),
-            pinned_base,
-            &manifest,
-        )
+        let exported = elaborate_and_export_in_sandbox(sandbox_policy, &self.toolchain, module_name, untrusted_lean_source, export_roots, staged_base_olean_dir)?;
+        self.certify_option_b_export_with_verified_manifest(exported.raw_ndjson(), Statement::Consumer(built), pinned_base, &manifest)
     }
 
     /// Public fail-closed Option B certification façade for an untrusted NDJSON `ExportDag` buffer.
-    pub fn certify_option_b_export(
-        &self,
-        req: OptionBExportCertifyRequest<'_>,
-    ) -> Result<ReleaseReceipt, ReleaseDenial> {
+    pub fn certify_option_b_export(&self, req: OptionBExportCertifyRequest<'_>) -> Result<ReleaseReceipt, ReleaseDenial> {
         self.ensure_no_olean_cache_configured()?;
-        let OptionBExportCertifyRequest {
-            raw_ndjson,
-            binding,
-            expected_theorem_ast,
-            pinned_base,
-            untrusted_manifest,
-            pinned_lms_pubkey,
-            admitted_sw_imports,
-        } = req;
-
-        let manifest = verify_spec_profile_manifest(
-            untrusted_manifest,
-            pinned_lms_pubkey,
-            admitted_sw_imports,
-        )?;
+        let OptionBExportCertifyRequest { raw_ndjson, binding, expected_theorem_ast, pinned_base, untrusted_manifest, pinned_lms_pubkey, admitted_sw_imports } = req;
+        let manifest = verify_spec_profile_manifest(untrusted_manifest, pinned_lms_pubkey, admitted_sw_imports)?;
         check_manifest_pre_binding(&manifest, binding, pinned_base)?;
-
-        self.certify_option_b_export_with_verified_manifest(
-            raw_ndjson,
-            Statement::External(binding, expected_theorem_ast),
-            pinned_base,
-            &manifest,
-        )
+        self.certify_option_b_export_with_verified_manifest(raw_ndjson, Statement::External(binding, expected_theorem_ast), pinned_base, &manifest)
     }
 
-    /// Consumer-owned fail-closed Option B certification for an untrusted NDJSON `ExportDag` buffer
-    /// (generates `expected_theorem_ast` and `expected_defs` strictly INSIDE `noble-pcc` from
-    /// parsed `.nssa` — closes Soundness Audit C2).
-    pub fn certify_option_b_export_from_ssa(
-        &self,
-        req: OptionBExportConsumerSsaCertifyRequest<'_>,
-    ) -> Result<ReleaseReceipt, ReleaseDenial> {
+    /// Consumer-owned fail-closed Option B certification for an untrusted NDJSON `ExportDag` buffer.
+    pub fn certify_option_b_export_from_ssa(&self, req: OptionBExportConsumerSsaCertifyRequest<'_>) -> Result<ReleaseReceipt, ReleaseDenial> {
+        let built = build_consumer_store_world_obligation(&req.consumer_spec)?;
+        self.certify_consumer_export_with_built(req, &built)
+    }
+
+    /// Consumer-owned fail-closed linked Option B NDJSON export certification binding `&ValidatedLinkedGraph`.
+    pub fn certify_linked_option_b_export_from_ssa(&self, req: OptionBExportConsumerSsaCertifyRequest<'_>, caller_def_name: &str, linked_graph: &ValidatedLinkedGraph) -> Result<ReleaseReceipt, ReleaseDenial> {
+        let built = build_consumer_linked_store_world_obligation(&req.consumer_spec, caller_def_name, linked_graph)?;
+        self.certify_consumer_export_with_built(req, &built)
+    }
+
+    fn certify_consumer_export_with_built(&self, req: OptionBExportConsumerSsaCertifyRequest<'_>, built: &ConsumerBuiltObligation) -> Result<ReleaseReceipt, ReleaseDenial> {
         self.ensure_no_olean_cache_configured()?;
-        let OptionBExportConsumerSsaCertifyRequest {
-            raw_ndjson,
-            consumer_spec,
-            pinned_base,
-            untrusted_manifest,
-            pinned_lms_pubkey,
-            admitted_sw_imports,
-        } = req;
-
-        let built = build_consumer_store_world_obligation(&consumer_spec)?;
-        let manifest = verify_spec_profile_manifest(
-            untrusted_manifest,
-            pinned_lms_pubkey,
-            admitted_sw_imports,
-        )?;
+        let OptionBExportConsumerSsaCertifyRequest { raw_ndjson, consumer_spec: _, pinned_base, untrusted_manifest, pinned_lms_pubkey, admitted_sw_imports } = req;
+        let manifest = verify_spec_profile_manifest(untrusted_manifest, pinned_lms_pubkey, admitted_sw_imports)?;
         check_manifest_pre_binding(&manifest, built.binding(), pinned_base)?;
-
-        self.certify_option_b_export_with_verified_manifest(
-            raw_ndjson,
-            Statement::Consumer(&built),
-            pinned_base,
-            &manifest,
-        )
+        self.certify_option_b_export_with_verified_manifest(raw_ndjson, Statement::Consumer(built), pinned_base, &manifest)
     }
 
     /// Public fail-closed Option B receipt minter for callers already holding the three
