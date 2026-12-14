@@ -726,6 +726,7 @@ fn compute_impl_candidate_id(cand: &ImplCandidateRef) -> String {
 #[derive(Debug, Clone)]
 pub struct LocalOfflineStore {
     layout: DataDirLayout,
+    slot_layout: LinkedLayoutSpec,
     blobs: DiskBlobStore,
     docs: DiskDocIndex,
     active_slots: BTreeMap<AbiId, VerifiedImplSlot>,
@@ -733,11 +734,21 @@ pub struct LocalOfflineStore {
 
 impl LocalOfflineStore {
     pub fn open(root: PathBuf) -> Result<Self, CoreError> {
+        Self::open_with_slot_layout(root, LinkedLayoutSpec::default_for_offline_slot())
+    }
+
+    /// Open a local offline store with an explicit [`LinkedLayoutSpec`] enforced whenever
+    /// [`SlotStoragePort::commit_slot_atomic`] validates and persists `<abi_id>.slot.json`.
+    pub fn open_with_slot_layout(
+        root: PathBuf,
+        slot_layout: LinkedLayoutSpec,
+    ) -> Result<Self, CoreError> {
         let layout = DataDirLayout::open(root)?;
         let blobs = DiskBlobStore::open(layout.blobs_dir().to_path_buf())?;
         let docs = DiskDocIndex::open_from_layout(&layout)?;
         Ok(Self {
             layout,
+            slot_layout,
             blobs,
             docs,
             active_slots: BTreeMap::new(),
@@ -746,6 +757,14 @@ impl LocalOfflineStore {
 
     pub fn layout(&self) -> &DataDirLayout {
         &self.layout
+    }
+
+    pub fn slot_layout(&self) -> &LinkedLayoutSpec {
+        &self.slot_layout
+    }
+
+    pub fn set_slot_layout(&mut self, slot_layout: LinkedLayoutSpec) {
+        self.slot_layout = slot_layout;
     }
 
     pub fn blobs(&self) -> &DiskBlobStore {
@@ -1141,13 +1160,7 @@ impl SlotStoragePort for LocalOfflineStore {
             });
         }
 
-        let persistence_layout = LinkedLayoutSpec {
-            image_capacity_bytes: u64::MAX,
-            required_alignment: 1,
-            reserved_peer_intervals: Vec::new(),
-            optional_fragments: None,
-        };
-        let receipt = validate_and_bind_linked_layout(&slot, &persistence_layout)?;
+        let receipt = validate_and_bind_linked_layout(&slot, &self.slot_layout)?;
         let is_active_artifact = self
             .active_slots
             .get(&abi_id)
@@ -1621,6 +1634,170 @@ mod tests {
         assert_eq!(recovery.valid_committed_slots.len(), 1);
         assert_eq!(recovery.valid_committed_slots[0].abi_id, abi_id);
         assert_eq!(recovery.valid_committed_slots[0].artifact_blake3, v2_art);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn local_offline_store_commit_slot_atomic_enforces_and_persists_slot_layout() {
+        use noble_verify_core::pilot_binding::HintFragment;
+
+        let root = temp_store_dir("slot-layout-enforced");
+        let spec_id = SpecId::from_digest(Blake3Hex32::of_bytes(b"disk-layout-spec"));
+        let contract_id = ContractId::from_digest(Blake3Hex32::of_bytes(b"disk-layout-contract"));
+        let abi_id = AbiId::from_digest(Blake3Hex32::of_bytes(b"disk-layout-abi"));
+
+        let valid_bytes = vec![0x90u8; 16];
+        let strict_layout = LinkedLayoutSpec {
+            image_capacity_bytes: 32,
+            required_alignment: 16,
+            reserved_peer_intervals: vec![(32, 64)],
+            optional_fragments: Some((
+                vec![HintFragment {
+                    offset: 0,
+                    len: valid_bytes.len() as u64,
+                    bytes: valid_bytes.clone(),
+                    jump_targets: Vec::new(),
+                }],
+                0,
+            )),
+        };
+
+        let mut store = LocalOfflineStore::open_with_slot_layout(root.clone(), strict_layout.clone())
+            .expect("open local store with strict slot layout");
+        assert_eq!(store.slot_layout(), &strict_layout);
+
+        // 1) Oversized slot (> image_capacity_bytes = 32) rejected fail-closed by commit_slot_atomic.
+        let oversized_bundle = ImplBundle::build(ImplBundleParams {
+            spec_id: spec_id.clone(),
+            contract_id: contract_id.clone(),
+            abi_id: abi_id.clone(),
+            isa_required: IsaTarget::X86_64Baseline,
+            claimed_step_bound: 50,
+            claimed_stack_bytes: 64,
+            artifact_bytes: vec![0x90u8; 40],
+            witness_payload: "oversized".to_string(),
+        })
+        .expect("oversized bundle");
+        let oversized_rcpt = mint_disk_receipt(&oversized_bundle, 50, 64);
+        let oversized_slot =
+            VerifiedImplSlot::admit(oversized_bundle, oversized_rcpt, None).expect("admit oversized");
+        let err_cap = store
+            .commit_slot_atomic(oversized_slot)
+            .expect_err("oversized slot must fail closed against configured slot_layout");
+        assert!(matches!(
+            err_cap,
+            StoreError::Core(CoreError::LayoutValidationFailed {
+                code: _,
+                message: _,
+            })
+        ));
+
+        // 2) Same-length slot whose bytes violate optional_fragments is rejected fail-closed.
+        let wrong_frag_bundle = ImplBundle::build(ImplBundleParams {
+            spec_id: spec_id.clone(),
+            contract_id: contract_id.clone(),
+            abi_id: abi_id.clone(),
+            isa_required: IsaTarget::X86_64Baseline,
+            claimed_step_bound: 50,
+            claimed_stack_bytes: 64,
+            artifact_bytes: vec![0xc3u8; 16],
+            witness_payload: "wrong-frag".to_string(),
+        })
+        .expect("wrong frag bundle");
+        let wrong_frag_rcpt = mint_disk_receipt(&wrong_frag_bundle, 50, 64);
+        let wrong_frag_slot = VerifiedImplSlot::admit(wrong_frag_bundle, wrong_frag_rcpt, None)
+            .expect("admit wrong frag");
+        let err_frag = store
+            .commit_slot_atomic(wrong_frag_slot)
+            .expect_err("fragment-mismatched slot must fail closed against configured slot_layout");
+        assert!(matches!(
+            err_frag,
+            StoreError::Core(CoreError::LayoutValidationFailed {
+                code: _,
+                message: _,
+            })
+        ));
+
+        // Verify zero slot files leaked onto disk after rejected commits.
+        let empty_recovery = AtomicFsSlotTable::new(store.layout().slots_dir().to_path_buf())
+            .expect("open slot table")
+            .recover_slot_dir()
+            .expect("recover empty slot dir");
+        assert_eq!(empty_recovery.valid_committed_slots.len(), 0);
+        assert_eq!(empty_recovery.torn_slot_files.len(), 0);
+
+        // 3) Valid slot satisfying strict_layout commits cleanly through ZeroTrustSlotController,
+        //    and disk recovery preserves the exact layout_binding_blake3 + slot_receipt_blake3
+        //    bound to `strict_layout` (distinct from a permissive `optional_fragments: None` layout).
+        let mut policy = SlotSelectionPolicy::with_stack_limit(256);
+        policy.required_contract_id = Some(contract_id.clone());
+        policy.required_abi_id = Some(abi_id.clone());
+        policy.required_leakage_policy = Some(LeakagePolicyKind::ConstantTimeFullMicroarchFence);
+
+        let mut controller = ZeroTrustSlotController::new(store, policy, strict_layout.clone());
+        let valid_bundle = ImplBundle::build(ImplBundleParams {
+            spec_id,
+            contract_id,
+            abi_id: abi_id.clone(),
+            isa_required: IsaTarget::X86_64Baseline,
+            claimed_step_bound: 40,
+            claimed_stack_bytes: 64,
+            artifact_bytes: valid_bytes,
+            witness_payload: "valid-strict-layout".to_string(),
+        })
+        .expect("valid bundle");
+        let valid_rcpt = mint_disk_receipt(&valid_bundle, 40, 64);
+        let reference_slot = VerifiedImplSlot::admit(valid_bundle.clone(), valid_rcpt.clone(), None)
+            .expect("reference slot");
+        let permissive_receipt = validate_and_bind_linked_layout(
+            &reference_slot,
+            &LinkedLayoutSpec::default_for_offline_slot(),
+        )
+        .expect("permissive reference receipt");
+
+        let outcome = controller
+            .admit_verified_bundle(valid_bundle, valid_rcpt, None)
+            .expect("install valid slot under strict layout");
+        assert!(matches!(
+            outcome,
+            SwapOutcome::InstalledInitial {
+                abi_id: _,
+                artifact_blake3: _,
+                artifact_len: 16,
+                proven_step_bound_at_min: 40,
+                proven_stack_bytes: 64,
+                installed_receipt: _,
+            }
+        ));
+        let controller_receipt = controller
+            .current_receipt(&abi_id)
+            .expect("controller receipt installed");
+
+        let slots_dir = controller.storage().layout().slots_dir().to_path_buf();
+        let recovery = AtomicFsSlotTable::new(slots_dir)
+            .expect("open slot table")
+            .recover_slot_dir()
+            .expect("recover committed slot");
+        assert_eq!(recovery.torn_slot_files.len(), 0);
+        assert_eq!(recovery.valid_committed_slots.len(), 1);
+        let recovered = &recovery.valid_committed_slots[0];
+        assert_eq!(
+            &recovered.layout_binding_blake3,
+            controller_receipt.layout_binding_blake3()
+        );
+        assert_eq!(
+            &recovered.slot_receipt_blake3,
+            controller_receipt.slot_receipt_blake3()
+        );
+        assert_ne!(
+            &recovered.layout_binding_blake3,
+            permissive_receipt.layout_binding_blake3()
+        );
+        assert_ne!(
+            &recovered.slot_receipt_blake3,
+            permissive_receipt.slot_receipt_blake3()
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

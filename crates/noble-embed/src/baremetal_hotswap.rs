@@ -47,6 +47,7 @@ pub enum BareMetalHotswapErrorKind {
     NoActiveSlot,
     ActiveSlotAlreadyInstalled,
     RevokedHistoryFull,
+    RevokedRangeReuse,
     WxCore(WxHotswapError),
 }
 
@@ -63,6 +64,7 @@ impl BareMetalHotswapErrorKind {
             Self::NoActiveSlot => "E_BM_WX_NO_ACTIVE_SLOT",
             Self::ActiveSlotAlreadyInstalled => "E_BM_WX_ACTIVE_ALREADY_INSTALLED",
             Self::RevokedHistoryFull => "E_BM_WX_REVOKED_HISTORY_FULL",
+            Self::RevokedRangeReuse => "E_BAREMETAL_REVOKED_RANGE_REUSE",
             Self::WxCore(err) => match err {
                 WxHotswapError::NullBaseVaddr => "E_BM_WX_NULL_BASE_VADDR",
                 WxHotswapError::UnalignedBaseVaddr => "E_BM_WX_UNALIGNED_BASE_VADDR",
@@ -118,8 +120,16 @@ impl fmt::Display for BareMetalHotswapError {
 
 impl core::error::Error for BareMetalHotswapError {}
 
+/// Closed witness provenance recording how a [`VerifiedBareMetalCodeImage`] was authenticated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VerifiedImageSourceKind {
+    NpkgContainer,
+    RawCodeArtifact,
+}
+
 /// Sealed, authenticated bare-metal executable code image minted SOLELY by
-/// [`BareMetalAdmissionLoader::load_verified_npkg`] (private fields, ZERO `Deserialize`,
+/// [`BareMetalAdmissionLoader::load_verified_npkg`] or
+/// [`BareMetalAdmissionLoader::verify_raw_code_image`] (private fields, ZERO `Deserialize`,
 /// ZERO `Default`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedBareMetalCodeImage {
@@ -129,6 +139,7 @@ pub struct VerifiedBareMetalCodeImage {
     spec_id: [u8; 32],
     capability_blake3: [u8; 32],
     slot_binding_blake3: [u8; 32],
+    source_kind: VerifiedImageSourceKind,
 }
 
 impl VerifiedBareMetalCodeImage {
@@ -157,8 +168,8 @@ impl VerifiedBareMetalCodeImage {
     }
 }
 
-/// Pure `#![no_std]` zero-POSIX bare-metal loader authenticating `.npkg` containers against
-/// a sealed [`AdmissionCapability`].
+/// Pure `#![no_std]` zero-POSIX bare-metal loader authenticating `.npkg` containers or raw
+/// certified code bytes against a sealed [`AdmissionCapability`].
 pub struct BareMetalAdmissionLoader;
 
 impl BareMetalAdmissionLoader {
@@ -188,6 +199,64 @@ impl BareMetalAdmissionLoader {
             ));
         }
         Ok(pages)
+    }
+
+    /// Verifies raw executable code bytes directly against a sealed [`AdmissionCapability`]
+    /// by checking `blake3(code_bytes) == capability.identities().artifact_blake3` (constant-time)
+    /// and binding the resulting [`VerifiedBareMetalCodeImage`] to that capability.
+    pub fn verify_raw_code_image(
+        capability: &AdmissionCapability,
+        code_bytes: &[u8],
+    ) -> Result<VerifiedBareMetalCodeImage, BareMetalHotswapError> {
+        if code_bytes.is_empty() {
+            return Err(BareMetalHotswapError::new(
+                BareMetalHotswapErrorKind::EmptyCodeImage,
+                "raw bare-metal code image must be non-empty",
+            ));
+        }
+        if code_bytes.len() > MAX_BAREMETAL_CODE_BYTES {
+            return Err(BareMetalHotswapError::new(
+                BareMetalHotswapErrorKind::CodeImageTooLarge,
+                format!(
+                    "raw code length {} exceeds MAX_BAREMETAL_CODE_BYTES ({})",
+                    code_bytes.len(),
+                    MAX_BAREMETAL_CODE_BYTES
+                ),
+            ));
+        }
+
+        let slot_binding = AdmissionSlotBinding::from_capability(capability).map_err(|e| {
+            BareMetalHotswapError::new(
+                BareMetalHotswapErrorKind::AdmissionBindingFailed,
+                format!("AdmissionSlotBinding derivation failed: {e}"),
+            )
+        })?;
+
+        let cap_ids = capability.identities();
+        let actual_code_b3 = *blake3::hash(code_bytes).as_bytes();
+        if !ct_root_eq(&actual_code_b3, &cap_ids.artifact_blake3) {
+            return Err(BareMetalHotswapError::new(
+                BareMetalHotswapErrorKind::ArtifactDigestMismatch,
+                "blake3(code_bytes) disagrees with AdmissionCapability.identities.artifact_blake3",
+            ));
+        }
+
+        let spec_id = cap_ids.spec_id.ok_or_else(|| {
+            BareMetalHotswapError::new(
+                BareMetalHotswapErrorKind::SpecIdMismatch,
+                "AdmissionCapability is missing required spec_id for bare-metal raw code image",
+            )
+        })?;
+
+        Ok(VerifiedBareMetalCodeImage {
+            code_bytes: code_bytes.to_vec(),
+            exec_text_blake3: actual_code_b3,
+            artifact_blake3: actual_code_b3,
+            spec_id,
+            capability_blake3: capability.capability_blake3(),
+            slot_binding_blake3: slot_binding.slot_binding_blake3(),
+            source_kind: VerifiedImageSourceKind::RawCodeArtifact,
+        })
     }
 
     /// Verifies an `.npkg` binary container in pure `#![no_std]` RAM and binds its executable
@@ -261,20 +330,24 @@ impl BareMetalAdmissionLoader {
             spec_id: *view.spec_id(),
             capability_blake3: capability.capability_blake3(),
             slot_binding_blake3: slot_binding.slot_binding_blake3(),
+            source_kind: VerifiedImageSourceKind::NpkgContainer,
         })
     }
 }
 
 /// Private-field managed W^X code-page slot backing [`BareMetalWxDispatcher`]
-/// (ZERO `Deserialize`, ZERO `Default`).
+/// (ZERO `Deserialize`, ZERO `Default`, unconditionally bound to a verified artifact &
+/// capability digest).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ManagedWxSlot {
     descriptor: WxPageSlot,
     page_backing: Vec<u8>,
     code_len_usize: usize,
     expected_code_blake3: [u8; 32],
-    artifact_blake3: Option<[u8; 32]>,
-    slot_binding_blake3: Option<[u8; 32]>,
+    expected_artifact_blake3: [u8; 32],
+    expected_capability_blake3: [u8; 32],
+    slot_binding_blake3: [u8; 32],
+    source_kind: VerifiedImageSourceKind,
 }
 
 impl ManagedWxSlot {
@@ -302,12 +375,16 @@ impl ManagedWxSlot {
         &self.expected_code_blake3
     }
 
-    pub const fn artifact_blake3(&self) -> Option<[u8; 32]> {
-        self.artifact_blake3
+    pub const fn expected_artifact_blake3(&self) -> &[u8; 32] {
+        &self.expected_artifact_blake3
     }
 
-    pub const fn slot_binding_blake3(&self) -> Option<[u8; 32]> {
-        self.slot_binding_blake3
+    pub const fn expected_capability_blake3(&self) -> &[u8; 32] {
+        &self.expected_capability_blake3
+    }
+
+    pub const fn slot_binding_blake3(&self) -> &[u8; 32] {
+        &self.slot_binding_blake3
     }
 
     #[cfg(test)]
@@ -325,7 +402,8 @@ pub struct BareMetalHotSwapReceipt {
     new_active: WxPageSlot,
     revoked_old: WxPageSlot,
     new_code_blake3: [u8; 32],
-    new_slot_binding_blake3: Option<[u8; 32]>,
+    new_artifact_blake3: [u8; 32],
+    new_slot_binding_blake3: [u8; 32],
 }
 
 impl BareMetalHotSwapReceipt {
@@ -341,8 +419,12 @@ impl BareMetalHotSwapReceipt {
         &self.new_code_blake3
     }
 
-    pub const fn new_slot_binding_blake3(&self) -> Option<[u8; 32]> {
-        self.new_slot_binding_blake3
+    pub const fn new_artifact_blake3(&self) -> &[u8; 32] {
+        &self.new_artifact_blake3
+    }
+
+    pub const fn new_slot_binding_blake3(&self) -> &[u8; 32] {
+        &self.new_slot_binding_blake3
     }
 }
 
@@ -374,16 +456,79 @@ impl BareMetalWxDispatcher {
         &self.revoked_history
     }
 
-    /// Stages `code_bytes` into a freshly allocated 4 KiB-aligned `RwNx` slot via
-    /// [`wx_begin_stage`].
+    fn slot_byte_end(slot: WxPageSlot) -> Result<u64, BareMetalHotswapError> {
+        let WxPageSlot {
+            base_vaddr,
+            num_pages,
+            code_len: _,
+            generation: _,
+            perm: _,
+            admission_verified: _,
+            bytes_hash_matched: _,
+            tlb_flushed: _,
+        } = slot;
+        if num_pages == 0u64 {
+            return Err(BareMetalHotswapError::from_wx_core(
+                WxHotswapError::ZeroPages,
+                "slot page count must be non-zero",
+            ));
+        }
+        let mapped_bytes = num_pages.checked_mul(WX_PAGE_SIZE_4K).ok_or_else(|| {
+            BareMetalHotswapError::from_wx_core(
+                WxHotswapError::RangeSizeOverflow,
+                "slot mapped byte length overflow",
+            )
+        })?;
+        base_vaddr.checked_add(mapped_bytes).ok_or_else(|| {
+            BareMetalHotswapError::from_wx_core(
+                WxHotswapError::RangeEndOverflow,
+                "slot exclusive end address overflow",
+            )
+        })
+    }
+
+    fn ensure_disjoint_from_revoked(
+        &self,
+        candidate: WxPageSlot,
+    ) -> Result<(), BareMetalHotswapError> {
+        let cand_start = candidate.base_vaddr;
+        let cand_end = Self::slot_byte_end(candidate)?;
+        for revoked in &self.revoked_history {
+            let rev_start = revoked.base_vaddr;
+            let rev_end = Self::slot_byte_end(*revoked)?;
+            let disjoint = cand_end <= rev_start || rev_end <= cand_start;
+            if !disjoint {
+                return Err(BareMetalHotswapError::new(
+                    BareMetalHotswapErrorKind::RevokedRangeReuse,
+                    format!(
+                        "slot range [{cand_start:#x}..{cand_end:#x}) overlaps revoked P=0 guard range [{rev_start:#x}..{rev_end:#x}) (gen {})",
+                        revoked.generation
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Stages a [`VerifiedBareMetalCodeImage`] into freshly allocated 4 KiB-aligned `RwNx` pages
+    /// at `base_vaddr` for `next_gen` via [`wx_begin_stage`], rejecting any overlap with
+    /// previously revoked `P=0` guard slots fail-closed (`E_BAREMETAL_REVOKED_RANGE_REUSE`).
     pub fn stage_code_pages(
         &self,
+        image: &VerifiedBareMetalCodeImage,
         base_vaddr: u64,
-        code_bytes: &[u8],
-        expected_code_blake3: [u8; 32],
-        artifact_blake3: Option<[u8; 32]>,
         next_gen: u64,
     ) -> Result<ManagedWxSlot, BareMetalHotswapError> {
+        let VerifiedBareMetalCodeImage {
+            code_bytes,
+            exec_text_blake3,
+            artifact_blake3,
+            spec_id: _,
+            capability_blake3,
+            slot_binding_blake3,
+            source_kind,
+        } = image;
+
         if code_bytes.is_empty() {
             return Err(BareMetalHotswapError::new(
                 BareMetalHotswapErrorKind::EmptyCodeImage,
@@ -400,6 +545,22 @@ impl BareMetalWxDispatcher {
                 ),
             ));
         }
+
+        let observed_b3 = *blake3::hash(code_bytes).as_bytes();
+        let digest_ok = match source_kind {
+            VerifiedImageSourceKind::RawCodeArtifact => {
+                ct_root_eq(&observed_b3, exec_text_blake3)
+                    && ct_root_eq(&observed_b3, artifact_blake3)
+            }
+            VerifiedImageSourceKind::NpkgContainer => ct_root_eq(&observed_b3, exec_text_blake3),
+        };
+        if !digest_ok {
+            return Err(BareMetalHotswapError::from_wx_core(
+                WxHotswapError::BytesHashMismatch,
+                "VerifiedBareMetalCodeImage code bytes digest mismatch before staging",
+            ));
+        }
+
         let code_len_u64 = u64::try_from(code_bytes.len()).map_err(|_| {
             BareMetalHotswapError::new(
                 BareMetalHotswapErrorKind::CodeImageTooLarge,
@@ -409,6 +570,8 @@ impl BareMetalWxDispatcher {
         let num_pages = BareMetalAdmissionLoader::required_pages_4k(code_len_u64)?;
         let descriptor = wx_begin_stage(base_vaddr, num_pages, code_len_u64, next_gen)
             .map_err(|e| BareMetalHotswapError::from_wx_core(e, "wx_begin_stage failed"))?;
+
+        self.ensure_disjoint_from_revoked(descriptor)?;
 
         let backing_len_u64 = num_pages.checked_mul(WX_PAGE_SIZE_4K).ok_or_else(|| {
             BareMetalHotswapError::new(
@@ -429,9 +592,11 @@ impl BareMetalWxDispatcher {
             descriptor,
             page_backing,
             code_len_usize: code_bytes.len(),
-            expected_code_blake3,
-            artifact_blake3,
-            slot_binding_blake3: None,
+            expected_code_blake3: *exec_text_blake3,
+            expected_artifact_blake3: *artifact_blake3,
+            expected_capability_blake3: *capability_blake3,
+            slot_binding_blake3: *slot_binding_blake3,
+            source_kind: *source_kind,
         })
     }
 
@@ -442,21 +607,13 @@ impl BareMetalWxDispatcher {
         base_vaddr: u64,
         next_gen: u64,
     ) -> Result<ManagedWxSlot, BareMetalHotswapError> {
-        let mut staged = self.stage_code_pages(
-            base_vaddr,
-            image.code_bytes(),
-            *image.exec_text_blake3(),
-            Some(*image.artifact_blake3()),
-            next_gen,
-        )?;
-        staged.slot_binding_blake3 = Some(*image.slot_binding_blake3());
-        Ok(staged)
+        self.stage_code_pages(image, base_vaddr, next_gen)
     }
 
-    /// Verifies BOTH formal admission (`AdmissionCapability` + artifact digest binding) AND the
-    /// exact BLAKE3 digest of the bytes currently residing in the staged `RwNx` buffer (zero
-    /// double-fetch TOCTOU!), then seals the slot to `PagePermState::RxClean` via
-    /// [`wx_seal_rx_after_verify`].
+    /// Verifies BOTH formal admission (`AdmissionCapability` + unconditional artifact,
+    /// capability, and slot-binding digest match) AND the exact BLAKE3 digest of the bytes
+    /// currently residing in the staged `RwNx` buffer (zero double-fetch TOCTOU!), then seals
+    /// the slot to `PagePermState::RxClean` via [`wx_seal_rx_after_verify`].
     pub fn seal_rx_after_verify(
         &self,
         staged: ManagedWxSlot,
@@ -467,29 +624,38 @@ impl BareMetalWxDispatcher {
             page_backing,
             code_len_usize,
             expected_code_blake3,
-            artifact_blake3,
-            slot_binding_blake3: existing_binding,
+            expected_artifact_blake3,
+            expected_capability_blake3,
+            slot_binding_blake3,
+            source_kind,
         } = staged;
 
-        let (admission_ok, resolved_binding) = match capability {
-            None => (false, existing_binding),
+        let admission_ok = match capability {
+            None => false,
             Some(cap) => match AdmissionSlotBinding::from_capability(cap) {
-                Err(_) => (false, existing_binding),
+                Err(_) => false,
                 Ok(binding) => {
-                    let artifact_ok = match artifact_blake3 {
-                        Some(expected_art) => {
-                            ct_root_eq(&cap.identities().artifact_blake3, &expected_art)
-                        }
-                        None => true,
-                    };
-                    (artifact_ok, Some(binding.slot_binding_blake3()))
+                    let artifact_ok =
+                        ct_root_eq(&cap.identities().artifact_blake3, &expected_artifact_blake3);
+                    let cap_ok = ct_root_eq(&cap.capability_blake3(), &expected_capability_blake3);
+                    let binding_ok =
+                        ct_root_eq(&binding.slot_binding_blake3(), &slot_binding_blake3);
+                    artifact_ok && cap_ok && binding_ok
                 }
             },
         };
 
         let staged_code = &page_backing[..code_len_usize];
         let observed_hash = *blake3::hash(staged_code).as_bytes();
-        let bytes_hash_matched = ct_root_eq(&observed_hash, &expected_code_blake3);
+        let bytes_hash_matched = match source_kind {
+            VerifiedImageSourceKind::RawCodeArtifact => {
+                ct_root_eq(&observed_hash, &expected_code_blake3)
+                    && ct_root_eq(&observed_hash, &expected_artifact_blake3)
+            }
+            VerifiedImageSourceKind::NpkgContainer => {
+                ct_root_eq(&observed_hash, &expected_code_blake3)
+            }
+        };
 
         let sealed_descriptor =
             wx_seal_rx_after_verify(descriptor, admission_ok, bytes_hash_matched).map_err(|e| {
@@ -501,8 +667,10 @@ impl BareMetalWxDispatcher {
             page_backing,
             code_len_usize,
             expected_code_blake3,
-            artifact_blake3,
-            slot_binding_blake3: resolved_binding,
+            expected_artifact_blake3,
+            expected_capability_blake3,
+            slot_binding_blake3,
+            source_kind,
         })
     }
 
@@ -517,8 +685,10 @@ impl BareMetalWxDispatcher {
             page_backing,
             code_len_usize,
             expected_code_blake3,
-            artifact_blake3,
+            expected_artifact_blake3,
+            expected_capability_blake3,
             slot_binding_blake3,
+            source_kind,
         } = sealed;
 
         let flushed_descriptor = wx_mark_tlb_flushed(descriptor)
@@ -529,13 +699,16 @@ impl BareMetalWxDispatcher {
             page_backing,
             code_len_usize,
             expected_code_blake3,
-            artifact_blake3,
+            expected_artifact_blake3,
+            expected_capability_blake3,
             slot_binding_blake3,
+            source_kind,
         })
     }
 
     /// Installs the initial `RxClean`, admission-verified, hash-matched, TLB-flushed slot as the
-    /// active dispatch slot (`gen 1` or initial generation).
+    /// active dispatch slot (`gen 1` or initial generation), rejecting any overlap with
+    /// previously revoked `P=0` guard ranges (`E_BAREMETAL_REVOKED_RANGE_REUSE`).
     pub fn install_initial_active(
         &mut self,
         ready: ManagedWxSlot,
@@ -546,6 +719,7 @@ impl BareMetalWxDispatcher {
                 "active slot is already installed; use commit_hotswap for atomic replacement",
             ));
         }
+        self.ensure_disjoint_from_revoked(ready.descriptor)?;
         wx_can_execute(ready.descriptor).map_err(|e| {
             BareMetalHotswapError::from_wx_core(e, "install_initial_active wx_can_execute failed")
         })?;
@@ -554,9 +728,11 @@ impl BareMetalWxDispatcher {
         Ok(installed)
     }
 
-    /// Atomically swaps the active slot to `ready_staged` via [`wx_commit_hotswap`], revoking the
-    /// previous active slot to `PagePermState::Revoked` (`P=0` guard page) and verifying
-    /// [`wx_can_execute`] on the newly active slot.
+    /// Atomically swaps the active slot to `ready_staged` via [`wx_commit_hotswap`], enforcing
+    /// address disjointness against BOTH `active` and every entry in `revoked_history`
+    /// (`E_BAREMETAL_REVOKED_RANGE_REUSE`), revoking the previous active slot to
+    /// `PagePermState::Revoked` (`P=0` guard page), and verifying [`wx_can_execute`] on the
+    /// newly active slot.
     pub fn commit_hotswap(
         &mut self,
         ready_staged: ManagedWxSlot,
@@ -575,6 +751,8 @@ impl BareMetalWxDispatcher {
             ));
         }
 
+        self.ensure_disjoint_from_revoked(ready_staged.descriptor)?;
+
         let (new_active_desc, revoked_old_desc) =
             wx_commit_hotswap(active_ref.descriptor, ready_staged.descriptor)
                 .map_err(|e| BareMetalHotswapError::from_wx_core(e, "wx_commit_hotswap failed"))?;
@@ -588,8 +766,10 @@ impl BareMetalWxDispatcher {
             page_backing,
             code_len_usize,
             expected_code_blake3,
-            artifact_blake3,
+            expected_artifact_blake3,
+            expected_capability_blake3,
             slot_binding_blake3,
+            source_kind,
         } = ready_staged;
 
         self.revoked_history.push(revoked_old_desc);
@@ -598,14 +778,17 @@ impl BareMetalWxDispatcher {
             page_backing,
             code_len_usize,
             expected_code_blake3,
-            artifact_blake3,
+            expected_artifact_blake3,
+            expected_capability_blake3,
             slot_binding_blake3,
+            source_kind,
         });
 
         Ok(BareMetalHotSwapReceipt {
             new_active: new_active_desc,
             revoked_old: revoked_old_desc,
             new_code_blake3: expected_code_blake3,
+            new_artifact_blake3: expected_artifact_blake3,
             new_slot_binding_blake3: slot_binding_blake3,
         })
     }
@@ -910,9 +1093,10 @@ mod tests {
         assert_eq!(receipt.revoked_old().base_vaddr, 0x10_0000);
         assert_eq!(receipt.revoked_old().perm, PagePermState::Revoked);
         assert_eq!(receipt.new_code_blake3(), img_v2.exec_text_blake3());
+        assert_eq!(receipt.new_artifact_blake3(), img_v2.artifact_blake3());
         assert_eq!(
             receipt.new_slot_binding_blake3(),
-            Some(*img_v2.slot_binding_blake3())
+            img_v2.slot_binding_blake3()
         );
         assert_eq!(
             dispatcher.verify_active_executable(),
@@ -1189,5 +1373,215 @@ mod tests {
             wx_mark_tlb_flushed(revoked_old),
             Err(WxHotswapError::SlotRevoked)
         );
+    }
+
+    #[test]
+    fn positive_verify_raw_code_image_stage_seal_and_hotswap() {
+        let spec_id = *blake3::hash(b"noble-bm-wx-raw-pos").as_bytes();
+        let raw_v1 = [0x48u8, 0x31, 0xc0, 0xc3];
+        let raw_v2 = [0xb8u8, 0x07, 0x00, 0x00, 0x00, 0xc3];
+        let cap_v1 = mint_admitted_capability("raw_v1", spec_id, *blake3::hash(&raw_v1).as_bytes());
+        let cap_v2 = mint_admitted_capability("raw_v2", spec_id, *blake3::hash(&raw_v2).as_bytes());
+
+        let img_v1 = BareMetalAdmissionLoader::verify_raw_code_image(&cap_v1, &raw_v1)
+            .expect("verify_raw_code_image v1");
+        let img_v2 = BareMetalAdmissionLoader::verify_raw_code_image(&cap_v2, &raw_v2)
+            .expect("verify_raw_code_image v2");
+
+        let mut dispatcher = BareMetalWxDispatcher::new();
+        let staged_v1 = dispatcher
+            .stage_code_pages(&img_v1, 0x80_0000, 1)
+            .expect("stage raw v1");
+        assert_eq!(staged_v1.expected_artifact_blake3(), img_v1.artifact_blake3());
+        assert_eq!(staged_v1.expected_code_blake3(), img_v1.artifact_blake3());
+        let ready_v1 = dispatcher
+            .mark_tlb_flushed(
+                dispatcher
+                    .seal_rx_after_verify(staged_v1, Some(&cap_v1))
+                    .expect("seal raw v1"),
+            )
+            .expect("flush raw v1");
+        dispatcher
+            .install_initial_active(ready_v1)
+            .expect("install raw v1");
+
+        let ready_v2 = dispatcher
+            .mark_tlb_flushed(
+                dispatcher
+                    .seal_rx_after_verify(
+                        dispatcher
+                            .stage_code_pages(&img_v2, 0x80_1000, 2)
+                            .expect("stage raw v2"),
+                        Some(&cap_v2),
+                    )
+                    .expect("seal raw v2"),
+            )
+            .expect("flush raw v2");
+        let receipt = dispatcher.commit_hotswap(ready_v2).expect("hotswap raw v2");
+        assert_eq!(receipt.new_artifact_blake3(), img_v2.artifact_blake3());
+        assert_eq!(receipt.new_code_blake3(), img_v2.exec_text_blake3());
+    }
+
+    #[test]
+    fn negative_7_gate_zposix_p1_poc_unverified_raw_bytes_rejected_fail_closed() {
+        // Reproduces gate-zposix P1 PoC: attempt to admit raw unverified bytes `[0xCC; 4]`
+        // under an unrelated valid AdmissionCapability.
+        // Because `stage_code_pages` requires `&VerifiedBareMetalCodeImage` (private constructor)
+        // and `verify_raw_code_image` checks `blake3(code_bytes) == cap.identities().artifact_blake3`,
+        // raw unverified bytes can NEVER be staged or sealed under an unrelated capability.
+        let spec_id = *blake3::hash(b"noble-bm-wx-p1-poc").as_bytes();
+        let legit_bytes = [0x48u8, 0x31, 0xc0, 0xc3];
+        let unrelated_cap = mint_admitted_capability(
+            "legit_kernel",
+            spec_id,
+            *blake3::hash(&legit_bytes).as_bytes(),
+        );
+        let hostile_bytes = [0xCCu8; 4];
+
+        let err = BareMetalAdmissionLoader::verify_raw_code_image(&unrelated_cap, &hostile_bytes)
+            .expect_err("hostile raw bytes must fail closed against unrelated capability");
+        assert_eq!(err.kind, BareMetalHotswapErrorKind::ArtifactDigestMismatch);
+        assert_eq!(err.code, "E_BM_WX_ARTIFACT_DIGEST_MISMATCH");
+
+        // Even if a legitimate VerifiedBareMetalCodeImage is minted for `legit_bytes`,
+        // tampering its staged page bytes OR passing a different AdmissionCapability
+        // unconditionally fails closed in `seal_rx_after_verify` (zero `None => true` bypass).
+        let legit_img = BareMetalAdmissionLoader::verify_raw_code_image(&unrelated_cap, &legit_bytes)
+            .expect("verify_raw_code_image legit");
+        let dispatcher = BareMetalWxDispatcher::new();
+
+        let other_cap = mint_admitted_capability(
+            "other_kernel",
+            spec_id,
+            *blake3::hash(&hostile_bytes).as_bytes(),
+        );
+        let staged_for_wrong_cap = dispatcher
+            .stage_code_pages(&legit_img, 0x90_0000, 1)
+            .expect("stage legit");
+        let wrong_cap_err = dispatcher
+            .seal_rx_after_verify(staged_for_wrong_cap, Some(&other_cap))
+            .expect_err("mismatched capability must fail closed");
+        assert_eq!(
+            wrong_cap_err.kind,
+            BareMetalHotswapErrorKind::WxCore(WxHotswapError::AdmissionNotVerified)
+        );
+        assert_eq!(wrong_cap_err.code, "E_BM_WX_ADMISSION_NOT_VERIFIED");
+
+        let mut staged_tampered = dispatcher
+            .stage_code_pages(&legit_img, 0x90_0000, 1)
+            .expect("stage legit 2");
+        staged_tampered.tamper_staged_byte_for_test(0);
+        let tamper_err = dispatcher
+            .seal_rx_after_verify(staged_tampered, Some(&unrelated_cap))
+            .expect_err("tampered raw staged bytes must fail closed");
+        assert_eq!(
+            tamper_err.kind,
+            BareMetalHotswapErrorKind::WxCore(WxHotswapError::BytesHashMismatch)
+        );
+        assert_eq!(tamper_err.code, "E_BM_WX_BYTES_HASH_MISMATCH");
+    }
+
+    #[test]
+    fn negative_8_revoked_guard_range_reuse_rejected_fail_closed() {
+        let spec_id = *blake3::hash(b"noble-bm-wx-neg8-revoked-reuse").as_bytes();
+        // v1 occupies 2 pages: [0x70_0000, 0x70_2000)
+        let code_v1 = vec![0x90u8; 5000];
+        let code_v2 = [0x31u8, 0xc0, 0xc3];
+        let code_v3 = [0xb8u8, 0x01, 0x00, 0x00, 0x00, 0xc3];
+
+        let (img_v1, cap_v1) = load_fixture_image(spec_id, &code_v1, b"payload-neg8-v1", "k_v1");
+        let (img_v2, cap_v2) = load_fixture_image(spec_id, &code_v2, b"payload-neg8-v2", "k_v2");
+        let (img_v3, cap_v3) = load_fixture_image(spec_id, &code_v3, b"payload-neg8-v3", "k_v3");
+
+        let mut dispatcher = BareMetalWxDispatcher::new();
+        let ready_v1 = dispatcher
+            .mark_tlb_flushed(
+                dispatcher
+                    .seal_rx_after_verify(
+                        dispatcher
+                            .stage_code_pages(&img_v1, 0x70_0000, 1)
+                            .expect("stage v1"),
+                        Some(&cap_v1),
+                    )
+                    .expect("seal v1"),
+            )
+            .expect("flush v1");
+        assert_eq!(ready_v1.descriptor().num_pages, 2);
+        dispatcher
+            .install_initial_active(ready_v1)
+            .expect("install v1");
+
+        // Pre-stage a gen 3 slot overlapping v1's second page [0x70_1000, 0x70_2000) BEFORE
+        // v1 is revoked, so we also exercise `commit_hotswap`'s revoked_history guard directly!
+        let pre_staged_v3_reusing_v1 = dispatcher
+            .mark_tlb_flushed(
+                dispatcher
+                    .seal_rx_after_verify(
+                        dispatcher
+                            .stage_code_pages(&img_v3, 0x70_1000, 3)
+                            .expect("pre-stage v3 before v1 revoked"),
+                        Some(&cap_v3),
+                    )
+                    .expect("seal pre-staged v3"),
+            )
+            .expect("flush pre-staged v3");
+
+        // Commit v2 at [0x70_2000, 0x70_3000) -> v1 [0x70_0000, 0x70_2000) becomes Revoked!
+        let ready_v2 = dispatcher
+            .mark_tlb_flushed(
+                dispatcher
+                    .seal_rx_after_verify(
+                        dispatcher
+                            .stage_code_pages(&img_v2, 0x70_2000, 2)
+                            .expect("stage v2"),
+                        Some(&cap_v2),
+                    )
+                    .expect("seal v2"),
+            )
+            .expect("flush v2");
+        dispatcher
+            .commit_hotswap(ready_v2)
+            .expect("commit v1 -> v2");
+
+        // 1) Staging at exact revoked base 0x70_0000 MUST fail closed!
+        let err_stage_exact = dispatcher
+            .stage_code_pages(&img_v3, 0x70_0000, 3)
+            .expect_err("reusing exact revoked address must fail closed at stage");
+        assert_eq!(err_stage_exact.kind, BareMetalHotswapErrorKind::RevokedRangeReuse);
+        assert_eq!(err_stage_exact.code, "E_BAREMETAL_REVOKED_RANGE_REUSE");
+
+        // 2) Staging at partial overlap 0x70_1000 (page 2 of revoked v1) MUST fail closed!
+        let err_stage_partial = dispatcher
+            .stage_code_pages(&img_v3, 0x70_1000, 3)
+            .expect_err("overlapping revoked guard range must fail closed at stage");
+        assert_eq!(err_stage_partial.kind, BareMetalHotswapErrorKind::RevokedRangeReuse);
+        assert_eq!(err_stage_partial.code, "E_BAREMETAL_REVOKED_RANGE_REUSE");
+
+        // 3) Committing a pre-staged slot overlapping revoked v1 MUST fail closed in commit_hotswap!
+        let err_commit_reuse = dispatcher
+            .commit_hotswap(pre_staged_v3_reusing_v1)
+            .expect_err("committing pre-staged slot overlapping revoked range must fail closed");
+        assert_eq!(err_commit_reuse.kind, BareMetalHotswapErrorKind::RevokedRangeReuse);
+        assert_eq!(err_commit_reuse.code, "E_BAREMETAL_REVOKED_RANGE_REUSE");
+
+        // 4) Staging & committing gen 3 at fresh disjoint range 0x70_3000 succeeds cleanly!
+        let ready_v3_fresh = dispatcher
+            .mark_tlb_flushed(
+                dispatcher
+                    .seal_rx_after_verify(
+                        dispatcher
+                            .stage_code_pages(&img_v3, 0x70_3000, 3)
+                            .expect("stage fresh v3"),
+                        Some(&cap_v3),
+                    )
+                    .expect("seal fresh v3"),
+            )
+            .expect("flush fresh v3");
+        let receipt_v3 = dispatcher
+            .commit_hotswap(ready_v3_fresh)
+            .expect("commit fresh v3");
+        assert_eq!(receipt_v3.new_active().generation, 3);
+        assert_eq!(receipt_v3.new_active().base_vaddr, 0x70_3000);
+        assert_eq!(dispatcher.revoked_slots().len(), 2);
     }
 }
