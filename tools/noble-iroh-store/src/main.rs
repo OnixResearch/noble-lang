@@ -273,7 +273,7 @@ fn parse_verify_mode(args: &[String]) -> Result<VerifyMode, String> {
 enum CliVerifier {
     Npkg(SubprocessNpkgVerifier),
     PackageSo(SubprocessPackageSoVerifier),
-    OptionB(SubprocessWitnessVerifier),
+    OptionB(Box<SubprocessWitnessVerifier>),
 }
 
 impl AdmissionVerifierPort for CliVerifier {
@@ -448,7 +448,7 @@ fn build_cli_verifier(args: &[String], default_staging: PathBuf) -> Result<(Veri
                 .unwrap_or(default_staging);
 
             let ndjson_export_path = opt_flag(args, "--ndjson").map(PathBuf::from);
-            CliVerifier::OptionB(SubprocessWitnessVerifier::new(WitnessCheckConfig {
+            CliVerifier::OptionB(Box::new(SubprocessWitnessVerifier::new(WitnessCheckConfig {
                 binary_path,
                 manifest_path,
                 lms_pubkey_hex,
@@ -475,7 +475,7 @@ fn build_cli_verifier(args: &[String], default_staging: PathBuf) -> Result<(Veri
                 lean_bin,
                 timeout_ms,
                 staging_dir,
-            }))
+            })))
         }
     };
     Ok((mode, verifier))

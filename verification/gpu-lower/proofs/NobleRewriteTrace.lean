@@ -1550,33 +1550,33 @@ theorem replayTrace_sound {orig opt : List CoreInsn} {trace : List RewriteStep}
     ============================================================================ -/
 
 /-- Secrecy taint label for constant-time validation (`pub` = public, `sec` = secret). -/
-inductive SecrecyLabel where
-  | pub : SecrecyLabel
-  | sec : SecrecyLabel
+inductive RtSecrecyLabel where
+  | pub : RtSecrecyLabel
+  | sec : RtSecrecyLabel
   deriving DecidableEq, Repr
 
 /-- Lattice join on secrecy labels (`sec` dominates `pub`). -/
-def SecrecyLabel.join : SecrecyLabel → SecrecyLabel → SecrecyLabel
+def RtSecrecyLabel.join : RtSecrecyLabel → RtSecrecyLabel → RtSecrecyLabel
   | .pub, .pub => .pub
   | _,    _    => .sec
 
 /-- Lattice ordering `a ≤ b` (`pub ≤ pub`, `pub ≤ sec`, `sec ≤ sec`; `sec ≤ pub = false`). -/
-def SecrecyLabel.le : SecrecyLabel → SecrecyLabel → Bool
+def RtSecrecyLabel.le : RtSecrecyLabel → RtSecrecyLabel → Bool
   | .pub, _    => true
   | .sec, .sec => true
   | .sec, .pub => false
 
-private theorem secrecy_join_pub_iff (a b : SecrecyLabel) :
-    SecrecyLabel.join a b = .pub ↔ a = .pub ∧ b = .pub := by
-  cases a <;> cases b <;> simp [SecrecyLabel.join]
+private theorem secrecy_join_pub_iff (a b : RtSecrecyLabel) :
+    RtSecrecyLabel.join a b = .pub ↔ a = .pub ∧ b = .pub := by
+  cases a <;> cases b <;> simp [RtSecrecyLabel.join]
 
-private theorem secrecy_le_pub {a b : SecrecyLabel} (hle : a.le b = true) (hb : b = .pub) :
+private theorem secrecy_le_pub {a b : RtSecrecyLabel} (hle : a.le b = true) (hb : b = .pub) :
     a = .pub := by
-  subst hb; cases a <;> simp [SecrecyLabel.le] at hle ⊢
+  subst hb; cases a <;> simp [RtSecrecyLabel.le] at hle ⊢
 
 /-- Look up the entry secrecy label of register `r` from `pubLabels` (indexed by `r.enc`).
     Fail-closed default: unlabeled registers default to `.sec`. -/
-def labelOfList (pubLabels : List SecrecyLabel) (r : Gpr) : SecrecyLabel :=
+def labelOfList (pubLabels : List RtSecrecyLabel) (r : Gpr) : RtSecrecyLabel :=
   pubLabels[r.enc.toNat]?.getD .sec
 
 /-- Finite representation of all 16 GPRs for computable lattice checks. -/
@@ -1589,45 +1589,45 @@ private theorem mem_allGprs (r : Gpr) : r ∈ allGprs := by
 
 /-- Abstract taint state over the 16 GPRs and RFLAGS. -/
 structure CtAbstractState where
-  regs  : List SecrecyLabel
-  flags : SecrecyLabel
+  regs  : List RtSecrecyLabel
+  flags : RtSecrecyLabel
   deriving DecidableEq, Repr
 
-def CtAbstractState.getReg (abs : CtAbstractState) (r : Gpr) : SecrecyLabel :=
+def CtAbstractState.getReg (abs : CtAbstractState) (r : Gpr) : RtSecrecyLabel :=
   abs.regs[r.enc.toNat]?.getD .sec
 
-def CtAbstractState.setReg (abs : CtAbstractState) (r : Gpr) (lbl : SecrecyLabel) : CtAbstractState :=
+def CtAbstractState.setReg (abs : CtAbstractState) (r : Gpr) (lbl : RtSecrecyLabel) : CtAbstractState :=
   { abs with regs := allGprs.map fun g => if g == r then lbl else abs.getReg g }
 
-def CtAbstractState.init (pubLabels : List SecrecyLabel) : CtAbstractState :=
+def CtAbstractState.init (pubLabels : List RtSecrecyLabel) : CtAbstractState :=
   { regs := allGprs.map (labelOfList pubLabels), flags := .sec }
 
 def CtAbstractState.join (a b : CtAbstractState) : CtAbstractState :=
-  { regs  := allGprs.map fun g => SecrecyLabel.join (a.getReg g) (b.getReg g)
-    flags := SecrecyLabel.join a.flags b.flags }
+  { regs  := allGprs.map fun g => RtSecrecyLabel.join (a.getReg g) (b.getReg g)
+    flags := RtSecrecyLabel.join a.flags b.flags }
 
 def CtAbstractState.le (a b : CtAbstractState) : Bool :=
-  SecrecyLabel.le a.flags b.flags &&
-  allGprs.all fun g => SecrecyLabel.le (a.getReg g) (b.getReg g)
+  RtSecrecyLabel.le a.flags b.flags &&
+  allGprs.all fun g => RtSecrecyLabel.le (a.getReg g) (b.getReg g)
 
-private theorem getReg_map_allGprs (f : Gpr → SecrecyLabel) (r : Gpr) :
+private theorem getReg_map_allGprs (f : Gpr → RtSecrecyLabel) (r : Gpr) :
     (allGprs.map f)[r.enc.toNat]?.getD .sec = f r := by
   cases r <;> rfl
 
-private theorem ctAbstract_setReg_eq (abs : CtAbstractState) (r : Gpr) (lbl : SecrecyLabel) :
+private theorem ctAbstract_setReg_eq (abs : CtAbstractState) (r : Gpr) (lbl : RtSecrecyLabel) :
     (abs.setReg r lbl).getReg r = lbl := by
   unfold CtAbstractState.getReg CtAbstractState.setReg
   rw [getReg_map_allGprs]
   simp
 
-private theorem ctAbstract_setReg_ne (abs : CtAbstractState) {r g : Gpr} (lbl : SecrecyLabel)
+private theorem ctAbstract_setReg_ne (abs : CtAbstractState) {r g : Gpr} (lbl : RtSecrecyLabel)
     (hne : g ≠ r) : (abs.setReg r lbl).getReg g = abs.getReg g := by
   unfold CtAbstractState.getReg CtAbstractState.setReg
   rw [getReg_map_allGprs]
   simp only [beq_false_of_ne hne, Bool.false_eq_true, ↓reduceIte]
   rfl
 
-private theorem ctAbstract_init_getReg (pubLabels : List SecrecyLabel) (r : Gpr) :
+private theorem ctAbstract_init_getReg (pubLabels : List RtSecrecyLabel) (r : Gpr) :
     (CtAbstractState.init pubLabels).getReg r = labelOfList pubLabels r := by
   unfold CtAbstractState.getReg CtAbstractState.init
   exact getReg_map_allGprs (labelOfList pubLabels) r
@@ -1648,20 +1648,20 @@ def ctInsnSafe (abs : CtAbstractState) : CoreInsn → Bool
 def ctStepAbstract (abs : CtAbstractState) : CoreInsn → CtAbstractState
   | .movRR dst src     => abs.setReg dst (abs.getReg src)
   | .movImm dst _      => abs.setReg dst .pub
-  | .addRR dst src     => { abs.setReg dst (SecrecyLabel.join (abs.getReg dst) (abs.getReg src)) with flags := .sec }
+  | .addRR dst src     => { abs.setReg dst (RtSecrecyLabel.join (abs.getReg dst) (abs.getReg src)) with flags := .sec }
   | .addImm dst _      => { abs.setReg dst (abs.getReg dst) with flags := .sec }
-  | .xorRR dst src     => { abs.setReg dst (SecrecyLabel.join (abs.getReg dst) (abs.getReg src)) with flags := .sec }
-  | .orRR dst src      => { abs.setReg dst (SecrecyLabel.join (abs.getReg dst) (abs.getReg src)) with flags := .sec }
-  | .andRR dst src     => { abs.setReg dst (SecrecyLabel.join (abs.getReg dst) (abs.getReg src)) with flags := .sec }
+  | .xorRR dst src     => { abs.setReg dst (RtSecrecyLabel.join (abs.getReg dst) (abs.getReg src)) with flags := .sec }
+  | .orRR dst src      => { abs.setReg dst (RtSecrecyLabel.join (abs.getReg dst) (abs.getReg src)) with flags := .sec }
+  | .andRR dst src     => { abs.setReg dst (RtSecrecyLabel.join (abs.getReg dst) (abs.getReg src)) with flags := .sec }
   | .shlImm dst _      => { abs.setReg dst (abs.getReg dst) with flags := .sec }
   | .shrImm dst _      => { abs.setReg dst (abs.getReg dst) with flags := .sec }
   | .shlOneCompact dst => { abs.setReg dst (abs.getReg dst) with flags := .sec }
   | .rolImm dst _      => { abs.setReg dst (abs.getReg dst) with flags := .sec }
-  | .cmpRR lhs rhs     => { abs with flags := SecrecyLabel.join (abs.getReg lhs) (abs.getReg rhs) }
+  | .cmpRR lhs rhs     => { abs with flags := RtSecrecyLabel.join (abs.getReg lhs) (abs.getReg rhs) }
   | .cmpImm lhs _      => { abs with flags := abs.getReg lhs }
   | .testSelf reg      => { abs with flags := abs.getReg reg }
   | .cmov _ dst src    =>
-    abs.setReg dst (SecrecyLabel.join abs.flags (SecrecyLabel.join (abs.getReg dst) (abs.getReg src)))
+    abs.setReg dst (RtSecrecyLabel.join abs.flags (RtSecrecyLabel.join (abs.getReg dst) (abs.getReg src)))
   | .jcc _ _           => abs
   | .jmp _             => abs
   | .load64 dst _      => abs.setReg dst .sec  -- conservative: loaded memory may hold secrets
@@ -1706,7 +1706,7 @@ def ctFixpointAux (prog : List CoreInsn) :
     let next := ctPropagateOnce prog tbl
     if next == tbl then tbl else ctFixpointAux prog fuel next
 
-def computeCtTable (prog : List CoreInsn) (pubLabels : List SecrecyLabel) :
+def computeCtTable (prog : List CoreInsn) (pubLabels : List RtSecrecyLabel) :
     List (Option CtAbstractState) :=
   match prog with
   | [] => []
@@ -1717,7 +1717,7 @@ def computeCtTable (prog : List CoreInsn) (pubLabels : List SecrecyLabel) :
 
 /-- Single-pass sound checker verifying that `tbl` is a valid constant-time CFG certificate
     for `prog` under public input labeling `pubLabels`. -/
-def checkCtTable (prog : List CoreInsn) (pubLabels : List SecrecyLabel)
+def checkCtTable (prog : List CoreInsn) (pubLabels : List RtSecrecyLabel)
     (tbl : List (Option CtAbstractState)) : Bool :=
   !prog.isEmpty &&
   (tbl.length == prog.length) &&
@@ -1738,7 +1738,7 @@ def checkCtTable (prog : List CoreInsn) (pubLabels : List SecrecyLabel)
 
 /-- Separate sound constant-time validator over a final optimized program and public input labels.
     Rejects any secret-dependent branch condition or secret-dependent memory address. -/
-def validateOptimizedCt (prog : List CoreInsn) (pubLabels : List SecrecyLabel) : Bool :=
+def validateOptimizedCt (prog : List CoreInsn) (pubLabels : List RtSecrecyLabel) : Bool :=
   checkCtTable prog pubLabels (computeCtTable prog pubLabels)
 
 /-- Low-equivalence relation between two concrete machine states under abstract state `abs`. -/
@@ -1796,10 +1796,10 @@ private theorem ct_one_step_ni (bpc : Nat) (abs : CtAbstractState) (ins : CoreIn
     simp only [stepOneInsn, ctStepAbstract] at hr ⊢
     by_cases hrd : r = dst
     · subst hrd
-      change (abs.setReg r (SecrecyLabel.join (abs.getReg r) (abs.getReg src))).getReg r = .pub at hr
+      change (abs.setReg r (RtSecrecyLabel.join (abs.getReg r) (abs.getReg src))).getReg r = .pub at hr
       rw [ctAbstract_setReg_eq, secrecy_join_pub_iff] at hr
       simp [updateReg_eq, hregs r hr.1, hregs src hr.2]
-    · change (abs.setReg dst (SecrecyLabel.join (abs.getReg dst) (abs.getReg src))).getReg r = .pub at hr
+    · change (abs.setReg dst (RtSecrecyLabel.join (abs.getReg dst) (abs.getReg src))).getReg r = .pub at hr
       rw [ctAbstract_setReg_ne _ _ hrd] at hr
       simp [updateReg_ne _ _ hrd, hregs r hr]
   | addImm dst imm =>
@@ -1820,10 +1820,10 @@ private theorem ct_one_step_ni (bpc : Nat) (abs : CtAbstractState) (ins : CoreIn
     simp only [stepOneInsn, ctStepAbstract] at hr ⊢
     by_cases hrd : r = dst
     · subst hrd
-      change (abs.setReg r (SecrecyLabel.join (abs.getReg r) (abs.getReg src))).getReg r = .pub at hr
+      change (abs.setReg r (RtSecrecyLabel.join (abs.getReg r) (abs.getReg src))).getReg r = .pub at hr
       rw [ctAbstract_setReg_eq, secrecy_join_pub_iff] at hr
       simp [updateReg_eq, hregs r hr.1, hregs src hr.2]
-    · change (abs.setReg dst (SecrecyLabel.join (abs.getReg dst) (abs.getReg src))).getReg r = .pub at hr
+    · change (abs.setReg dst (RtSecrecyLabel.join (abs.getReg dst) (abs.getReg src))).getReg r = .pub at hr
       rw [ctAbstract_setReg_ne _ _ hrd] at hr
       simp [updateReg_ne _ _ hrd, hregs r hr]
   | orRR dst src =>
@@ -1832,10 +1832,10 @@ private theorem ct_one_step_ni (bpc : Nat) (abs : CtAbstractState) (ins : CoreIn
     simp only [stepOneInsn, ctStepAbstract] at hr ⊢
     by_cases hrd : r = dst
     · subst hrd
-      change (abs.setReg r (SecrecyLabel.join (abs.getReg r) (abs.getReg src))).getReg r = .pub at hr
+      change (abs.setReg r (RtSecrecyLabel.join (abs.getReg r) (abs.getReg src))).getReg r = .pub at hr
       rw [ctAbstract_setReg_eq, secrecy_join_pub_iff] at hr
       simp [updateReg_eq, hregs r hr.1, hregs src hr.2]
-    · change (abs.setReg dst (SecrecyLabel.join (abs.getReg dst) (abs.getReg src))).getReg r = .pub at hr
+    · change (abs.setReg dst (RtSecrecyLabel.join (abs.getReg dst) (abs.getReg src))).getReg r = .pub at hr
       rw [ctAbstract_setReg_ne _ _ hrd] at hr
       simp [updateReg_ne _ _ hrd, hregs r hr]
   | andRR dst src =>
@@ -1844,10 +1844,10 @@ private theorem ct_one_step_ni (bpc : Nat) (abs : CtAbstractState) (ins : CoreIn
     simp only [stepOneInsn, ctStepAbstract] at hr ⊢
     by_cases hrd : r = dst
     · subst hrd
-      change (abs.setReg r (SecrecyLabel.join (abs.getReg r) (abs.getReg src))).getReg r = .pub at hr
+      change (abs.setReg r (RtSecrecyLabel.join (abs.getReg r) (abs.getReg src))).getReg r = .pub at hr
       rw [ctAbstract_setReg_eq, secrecy_join_pub_iff] at hr
       simp [updateReg_eq, hregs r hr.1, hregs src hr.2]
-    · change (abs.setReg dst (SecrecyLabel.join (abs.getReg dst) (abs.getReg src))).getReg r = .pub at hr
+    · change (abs.setReg dst (RtSecrecyLabel.join (abs.getReg dst) (abs.getReg src))).getReg r = .pub at hr
       rw [ctAbstract_setReg_ne _ _ hrd] at hr
       simp [updateReg_ne _ _ hrd, hregs r hr]
   | shlImm dst k =>
@@ -2011,7 +2011,7 @@ private theorem stepOneInsn_next_pc_in_succs {bpc : Nat} {ins : CoreInsn} {s : R
     | some fl => simp [stepOneInsn, hsf, insnSuccs]
   | _ => simp [stepOneInsn, insnSuccs]
 
-private theorem checkCtTable_at {prog : List CoreInsn} {pubLabels : List SecrecyLabel}
+private theorem checkCtTable_at {prog : List CoreInsn} {pubLabels : List RtSecrecyLabel}
     {tbl : List (Option CtAbstractState)} {pc : Nat} {abs : CtAbstractState}
     (hchk : checkCtTable prog pubLabels tbl = true)
     (hget : tbl[pc]? = some (some abs)) :
@@ -2044,7 +2044,7 @@ private theorem checkCtTable_at {prog : List CoreInsn} {pubLabels : List Secrecy
         rw [hts] at hs
         exact ⟨absSucc, rfl, hs⟩
 
-private theorem checkCtTable_lockstep {prog : List CoreInsn} {pubLabels : List SecrecyLabel}
+private theorem checkCtTable_lockstep {prog : List CoreInsn} {pubLabels : List RtSecrecyLabel}
     {tbl : List (Option CtAbstractState)}
     (hchk : checkCtTable prog pubLabels tbl = true) :
     ∀ {f1 f2 : Nat} {s1 s2 u1 u2 : RtState} {tr1 tr2 : List RtLeakEvent} {abs : CtAbstractState},
@@ -2122,7 +2122,7 @@ private theorem checkCtTable_lockstep {prog : List CoreInsn} {pubLabels : List S
               exact ih (fun _ => htblSucc) (ctStatesAgree_mono hle hagNext) hr1 hr2
 
 /-- Public-input agreement predicate for two initial states under `pubLabels`. -/
-def PublicInputsAgree (pubLabels : List SecrecyLabel) (s1 s2 : RtState) : Prop :=
+def PublicInputsAgree (pubLabels : List RtSecrecyLabel) (s1 s2 : RtState) : Prop :=
   s1.pc = 0 ∧ s2.pc = 0 ∧
   s1.halted = false ∧ s2.halted = false ∧
   s1.fault = false ∧ s2.fault = false ∧
@@ -2133,7 +2133,7 @@ def PublicInputsAgree (pubLabels : List SecrecyLabel) (s1 s2 : RtState) : Prop :
     final optimized program `prog` with equal public inputs emit **IDENTICAL** observable
     leakage traces (exact fetch byte PCs + branch outcomes + memory read/write addresses),
     regardless of arbitrary differences in secret registers, initial flags, or memory contents. -/
-theorem validateOptimizedCt_sound {prog : List CoreInsn} {pubLabels : List SecrecyLabel}
+theorem validateOptimizedCt_sound {prog : List CoreInsn} {pubLabels : List RtSecrecyLabel}
     (hct : validateOptimizedCt prog pubLabels = true)
     {f1 f2 : Nat} {s1 s2 u1 u2 : RtState} {tr1 tr2 : List RtLeakEvent}
     (hpub : PublicInputsAgree pubLabels s1 s2)
@@ -2167,7 +2167,7 @@ theorem validateOptimizedCt_sound {prog : List CoreInsn} {pubLabels : List Secre
 
 /-- Entry secrecy labels: `rdi` (enc 7, first SysV arg) is `.sec`; `rsi` (enc 6) & `rsp` (enc 4)
     are `.pub`; all remaining registers default cleanly. -/
-def secretRdiLabels : List SecrecyLabel :=
+def secretRdiLabels : List RtSecrecyLabel :=
   [ .pub, .pub, .pub, .pub, .pub, .pub, .pub, .sec,
     .pub, .pub, .pub, .pub, .pub, .pub, .pub, .pub ]
 

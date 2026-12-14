@@ -19,8 +19,6 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use crate::{cli_arg_val, cli_has_flag};
-
 /// Default relative directory containing Noble's Lean proof modules.
 pub const DEFAULT_PROOF_DIR_REL: &str = "verification/gpu-lower/proofs";
 
@@ -92,6 +90,10 @@ pub const ACTIVE_CORE_PROOF_FILES: &[&str] = &[
     "X86_64FlagSafety.lean",
     "X86_64RegAllocLinkedSem.lean",
     "X86_64RegAllocSem.lean",
+    "X86_64InclusiveAccounting.lean",
+    "NobleLeakageContract.lean",
+    "NobleRewriteTrace.lean",
+    "NobleNssaVcGen.lean",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -464,10 +466,37 @@ pub fn check_lean_core_uniqueness(
 
 /// CLI entrypoint for `noble-ci-gates lean-core-uniqueness [--proof-dir <DIR>] [--json]`.
 pub fn run_lean_core_uniqueness_cli(repo_root: &Path, args: &[String]) -> Result<(), String> {
-    let proof_dir = cli_arg_val(args, "--proof-dir")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| repo_root.join(DEFAULT_PROOF_DIR_REL));
-    let json_mode = cli_has_flag(args, "--json");
+    let mut proof_dir_override: Option<PathBuf> = None;
+    let mut json_mode = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--proof-dir" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err(
+                        "E_CLI_UNKNOWN_ARG: `--proof-dir` requires a directory value".to_string(),
+                    );
+                };
+                if val.is_empty() || val.starts_with('-') {
+                    return Err(format!(
+                        "E_CLI_UNKNOWN_ARG: invalid `--proof-dir` value `{val}`"
+                    ));
+                }
+                proof_dir_override = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--json" => {
+                json_mode = true;
+                i += 1;
+            }
+            other => {
+                return Err(format!(
+                    "E_CLI_UNKNOWN_ARG: unknown argument `{other}` for `lean-core-uniqueness`"
+                ));
+            }
+        }
+    }
+    let proof_dir = proof_dir_override.unwrap_or_else(|| repo_root.join(DEFAULT_PROOF_DIR_REL));
 
     let report = check_lean_core_uniqueness(&proof_dir)?;
 
@@ -649,5 +678,23 @@ structure RealType where
         })();
         let _ = remove_dir_all_checked(&tmp);
         res.expect("active core duplicate test");
+    }
+
+    #[test]
+    fn cli_rejects_unknown_flags_fail_closed() {
+        let tmp = create_private_temp_dir("noble-lean-dup-cli-neg").expect("temp dir");
+        let err = run_lean_core_uniqueness_cli(&tmp, &["--unknown-flag".to_string()])
+            .expect_err("unknown CLI flag MUST fail closed");
+        assert!(
+            err.contains("E_CLI_UNKNOWN_ARG"),
+            "expected E_CLI_UNKNOWN_ARG, got `{err}`"
+        );
+        let missing_val = run_lean_core_uniqueness_cli(&tmp, &["--proof-dir".to_string()])
+            .expect_err("--proof-dir without value MUST fail closed");
+        assert!(
+            missing_val.contains("E_CLI_UNKNOWN_ARG"),
+            "expected E_CLI_UNKNOWN_ARG on missing --proof-dir value, got `{missing_val}`"
+        );
+        let _ = remove_dir_all_checked(&tmp);
     }
 }

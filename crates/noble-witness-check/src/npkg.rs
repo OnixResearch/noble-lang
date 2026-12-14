@@ -185,6 +185,10 @@ pub struct VerifiedNpkgWitness {
     replayed_symbol_count: usize,
     verified_symbol_count: usize,
     symbols: Vec<VerifiedNpkgSymbol>,
+    execution_model: Option<String>,
+    exec_fn: Option<String>,
+    peak_stack_fn: Option<String>,
+    proven_execution_bound: Option<serde_json::Value>,
     symbol_receipts: Option<VerifiedSymbolReceiptsSummary>,
     /// `null` when no validated witness supplied independently authenticated `spec_id` bindings.
     pinned_spec_ids: Option<BTreeMap<String, String>>,
@@ -196,13 +200,9 @@ impl VerifiedNpkgWitness {
     pub const fn schema(&self) -> &'static str { self.schema }
     pub const fn status(&self) -> &'static str { self.status }
     pub const fn auth_mode(&self) -> &'static str { self.auth_mode }
-    /// Exact bytes and executables span were authenticated (LMS signature or consumer pins).
     pub const fn authenticated(&self) -> bool { self.authenticated }
-    /// A consumer-owned proof obligation was discharged. Container inspection never sets this.
     pub const fn admitted(&self) -> bool { self.admitted }
-    /// A certified proof claim was verified. Container inspection never sets this.
     pub const fn verified(&self) -> bool { self.verified }
-    /// The submitted exports were replayed through the pinned kernels (statement check).
     pub const fn live_replayed(&self) -> bool { self.live_replayed }
     pub const fn independent_kernel_verified(&self) -> bool { self.independent_kernel_verified }
     pub const fn unverified_text_bytes(&self) -> u64 { self.unverified_text_bytes }
@@ -220,18 +220,15 @@ impl VerifiedNpkgWitness {
     pub const fn exported_symbol_count(&self) -> usize { self.exported_symbol_count }
     pub const fn authenticated_symbol_count(&self) -> usize { self.authenticated_symbol_count }
     pub const fn replayed_symbol_count(&self) -> usize { self.replayed_symbol_count }
-    /// Symbol-level proof admissions. Always `0`: this checker has no consumer obligation.
     pub const fn verified_symbol_count(&self) -> usize { self.verified_symbol_count }
     pub fn symbols(&self) -> &[VerifiedNpkgSymbol] { &self.symbols }
-    pub fn symbol_receipts(&self) -> Option<&VerifiedSymbolReceiptsSummary> {
-        self.symbol_receipts.as_ref()
-    }
-    pub fn pinned_spec_ids(&self) -> Option<&BTreeMap<String, String>> {
-        self.pinned_spec_ids.as_ref()
-    }
-    pub fn replayed_kernel_pins(&self) -> Option<&VerifiedReplayKernelPins> {
-        self.replayed_kernel_pins.as_ref()
-    }
+    pub fn execution_model(&self) -> Option<&str> { self.execution_model.as_deref() }
+    pub fn exec_fn(&self) -> Option<&str> { self.exec_fn.as_deref() }
+    pub fn peak_stack_fn(&self) -> Option<&str> { self.peak_stack_fn.as_deref() }
+    pub fn proven_execution_bound(&self) -> Option<&serde_json::Value> { self.proven_execution_bound.as_ref() }
+    pub fn symbol_receipts(&self) -> Option<&VerifiedSymbolReceiptsSummary> { self.symbol_receipts.as_ref() }
+    pub fn pinned_spec_ids(&self) -> Option<&BTreeMap<String, String>> { self.pinned_spec_ids.as_ref() }
+    pub fn replayed_kernel_pins(&self) -> Option<&VerifiedReplayKernelPins> { self.replayed_kernel_pins.as_ref() }
 }
 
 struct ParsedNpkgHeader {
@@ -1107,10 +1104,12 @@ fn npkg_lookup_sysv_hash(
     Ok(None)
 }
 
+type ExportedElfSymbols = BTreeMap<String, ([u8; 32], usize, u64)>;
+
 /// Pure loader-view ELF64 `.dynsym` + `PT_DYNAMIC` + zero-unverified-RX audit for keyless `.npkg` mode.
 fn audit_npkg_elf_dynsym_zero_unverified(
     so_bytes: &[u8],
-) -> Result<BTreeMap<String, ([u8; 32], usize, u64)>, WitnessCheckError> {
+) -> Result<ExportedElfSymbols, WitnessCheckError> {
     let ehdr = parse_elf64_header(so_bytes)
         .map_err(|e| werr("E_WITNESS_ELF_HEADER", format!("ELF64 header invalid: {e:?}")))?;
     if ehdr.e_type != ET_DYN {
@@ -1200,7 +1199,7 @@ fn audit_npkg_elf_dynsym_zero_unverified(
     let hash_hdr = map_npkg_vaddr_in_pt_loads(so_bytes, pt_loads, dt_hash, 8, "DT_HASH")?;
     let nbucket = read_u32_le(hash_hdr, 0).ok_or_else(|| werr("E_WITNESS_ELF_DYNSYM_HASH", "DT_HASH nbucket"))?;
     let nchain = read_u32_le(hash_hdr, 4).ok_or_else(|| werr("E_WITNESS_ELF_DYNSYM_HASH", "DT_HASH nchain"))?;
-    if nbucket == 0 || nchain < 2 || nchain > MAX_NPKG_DYNSYM_ENTRIES {
+    if nbucket == 0 || !(2..=MAX_NPKG_DYNSYM_ENTRIES).contains(&nchain) {
         return Err(werr("E_WITNESS_ELF_DYNSYM_HASH", format!("invalid DT_HASH nbucket={nbucket} nchain={nchain}")));
     }
     let hash_bytes = u64::from(nbucket).checked_add(u64::from(nchain)).and_then(|n| n.checked_add(2)).and_then(|n| n.checked_mul(4))
@@ -1638,9 +1637,8 @@ pub fn verify_npkg_bytes_with_policy(
                 replayed_symbol_count: if live_replayed { exported_symbol_count } else { 0 },
                 verified_symbol_count: 0,
                 symbols: verified_symbols,
-                symbol_receipts: None,
-                pinned_spec_ids: verified_pinned_map,
-                replayed_kernel_pins: kernel_pins,
+                execution_model: None, exec_fn: None, peak_stack_fn: None, proven_execution_bound: None,
+                symbol_receipts: None, pinned_spec_ids: verified_pinned_map, replayed_kernel_pins: kernel_pins,
             })
         }
         NpkgAuthPolicy::LmsPubkey(pubkey)
@@ -1813,14 +1811,14 @@ pub fn verify_npkg_bytes_with_policy(
                 exec_text_blake3: encode_hex(&container.exec_text_blake3),
                 exec_text_off: container.exec_text_off,
                 exec_text_len: container.exec_text_len,
-                exported_symbol_count,
-                authenticated_symbol_count: exported_symbol_count,
-                replayed_symbol_count,
-                verified_symbol_count: 0,
+                exported_symbol_count, authenticated_symbol_count: exported_symbol_count,
+                replayed_symbol_count, verified_symbol_count: 0,
                 symbols: verified_symbols,
-                symbol_receipts,
-                pinned_spec_ids: verified_pinned_map,
-                replayed_kernel_pins,
+                execution_model: pkg_witness.execution_model().map(ToOwned::to_owned),
+                exec_fn: pkg_witness.exec_fn().map(ToOwned::to_owned),
+                peak_stack_fn: pkg_witness.peak_stack_fn().map(ToOwned::to_owned),
+                proven_execution_bound: pkg_witness.proven_execution_bound().cloned(),
+                symbol_receipts, pinned_spec_ids: verified_pinned_map, replayed_kernel_pins,
             })
         }
     }

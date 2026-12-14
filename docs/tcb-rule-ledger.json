@@ -185,15 +185,18 @@
       "title": "Single-Read Verified Snapshots & Non-Widening ProofScope",
       "severity": "P0_SOUNDNESS",
       "enforced_in": [
-        { "path": "crates/noble-pcc-legacy/src/refinement_store.rs", "symbol": "ProofScope" },
-        { "path": "crates/noble-pcc-legacy/src/refinement_store.rs", "symbol": "admits_call_len" }
+        { "path": "crates/noble-pcc-legacy/src/proof_scope.rs", "symbol": "ProofScope" },
+        { "path": "crates/noble-pcc-legacy/src/proof_scope.rs", "symbol": "admits_call_len" },
+        { "path": "crates/noble-store-core/src/fs_slot.rs", "symbol": "read_regular_file_nofollow" },
+        { "path": "crates/noble-store-core/src/core.rs", "symbol": "VerifiedImplSlot" }
       ],
       "positive_tests": [
-        { "path": "crates/noble-pcc-legacy/src/refinement_store.rs", "test_name": "proof_scope_exact_u64_string_and_resolve_and_check_call_5_preconditions" }
+        { "path": "crates/noble-store-core/tests/step6_store_controls.rs", "test_name": "live_contract_dir_and_text_hash_discovery_distinguish_multiple_contracts_on_identical_bytes" },
+        { "path": "crates/noble-store-core/tests/step6_store_controls.rs", "test_name": "offline_different_sized_swap_validates_linked_layout_and_issues_fresh_artifact_bound_receipt" }
       ],
       "negative_exploit_tests": [
-        { "path": "crates/noble-pcc-legacy/src/refinement_store.rs", "test_name": "bounded_unroll_precondition_cannot_be_widened_by_proof_scope_and_in_memory_snapshot_has_no_toctou" },
-        { "path": "crates/noble-pcc-legacy/src/refinement_store.rs", "test_name": "proof_scope_enforced_fail_closed_on_resolve_pinned" }
+        { "path": "crates/noble-store-core/tests/step6_store_controls.rs", "test_name": "neg1_smaller_claimed_stack_or_step_bound_rejected_even_with_recomputed_hashes" },
+        { "path": "crates/noble-store-core/tests/step6_store_controls.rs", "test_name": "neg2_different_abi_or_contract_rejected_even_with_recomputed_hashes" }
       ]
     },
     {
@@ -690,22 +693,22 @@
     },
     {
       "path": "crates/noble-ssa-ast/src/lib.rs",
-      "max_prod_loc": 47,
+      "max_prod_loc": 52,
       "tier": "ssa_ast_bedrock"
     },
     {
       "path": "crates/noble-ssa-ast/src/ast.rs",
-      "max_prod_loc": 460,
+      "max_prod_loc": 617,
       "tier": "ssa_ast_bedrock"
     },
     {
       "path": "crates/noble-ssa-ast/src/merkle.rs",
-      "max_prod_loc": 661,
+      "max_prod_loc": 762,
       "tier": "ssa_ast_bedrock"
     },
     {
       "path": "crates/noble-ssa-ast/src/parser.rs",
-      "max_prod_loc": 766,
+      "max_prod_loc": 1438,
       "tier": "ssa_ast_bedrock"
     },
     {

@@ -1674,10 +1674,12 @@ fn test_elf_sysv_hash(name: &[u8]) -> u32 {
     h
 }
 
+type MultiSymEntry<'a> = (&'a str, &'a [u8], u8, Option<(u64, u64)>);
+
 /// Build a sectionless (`e_shnum = 0`) multi-symbol `ET_DYN` `.so` matching `libnoble_crypto.so`
 /// layout: `PT_LOAD(R)` at 0x0, `PT_LOAD(RX)` at 0x1000, `PT_DYNAMIC`, and NX `PT_GNU_STACK`.
 fn build_multisymbol_so(
-    entries: &[(&str, &[u8], u8, Option<(u64, u64)>)],
+    entries: &[MultiSymEntry<'_>],
     inter_gap: &[u8],
 ) -> (Vec<u8>, Vec<u8>) {
     let page_size = 0x1000usize;
@@ -3477,9 +3479,7 @@ fn rehash_npkg_header(buf: &mut [u8]) {
 }
 
 fn build_test_npkg(
-    spec_id_hex: &str,
-    contract_id_hex: &str,
-    abi_id_hex: &str,
+    (spec_id_hex, contract_id_hex, abi_id_hex): (&str, &str, &str),
     text_vaddr: u64,
     exec_text: &[u8],
     payload: &[u8],
@@ -3706,7 +3706,7 @@ fn live_certified_symbol_round_trip_requires_receipt_export_and_entry_witness() 
     let witness = serde_json::to_vec(&bundle).expect("bundle");
     let authenticate = |receipt: Option<&[u8]>| {
         let sym = TestNpkgSymSpec { name: NAME, offset: 0, size: 4226, stack_bound: STACK, isa: "x86_64" };
-        let (pkg, _) = build_test_npkg(&env.spec_id, &env.contract_id, &env.abi_id, 0x1000, &text, &so, &[sym], receipt, Some(&approval));
+        let (pkg, _) = build_test_npkg((&env.spec_id, &env.contract_id, &env.abi_id), 0x1000, &text, &so, &[sym], receipt, Some(&approval));
         verify_npkg_bytes(&NpkgVerifyRequest {
             npkg_bytes: &pkg, pubkey: &pk, manifest_override_json: None,
             symbol_receipts_override_json: None, replay_policy: NpkgReplayPolicy::StaticUnreplayed,
@@ -3895,9 +3895,7 @@ fn verify_npkg_positive_static_and_live_triple_kernel_replay_plus_all_tamper_con
         TestNpkgSymSpec { name: "sym_beta", offset: 4, size: 6, stack_bound: 32, isa: "x86_64" },
     ];
     let (npkg_bytes, layout) = build_test_npkg(
-        &env.spec_id,
-        &env.contract_id,
-        &env.abi_id,
+        (&env.spec_id, &env.contract_id, &env.abi_id),
         0x1000,
         &text_bytes,
         &so_bytes,
@@ -4157,9 +4155,7 @@ fn verify_npkg_positive_static_and_live_triple_kernel_replay_plus_all_tamper_con
     // 7. SEMANTIC ATTACK D: Header identity (`spec_id`) diverging from verified LMS approval -> E_NPKG_IDENTITY_MISMATCH
     let spoof_spec = encode_hex(blake3::hash(b"spoofed-spec-id").as_bytes());
     let (bad_id_npkg, _) = build_test_npkg(
-        &spoof_spec,
-        &env.contract_id,
-        &env.abi_id,
+        (&spoof_spec, &env.contract_id, &env.abi_id),
         0x1000,
         &text_bytes,
         &so_bytes,
@@ -4172,9 +4168,7 @@ fn verify_npkg_positive_static_and_live_triple_kernel_replay_plus_all_tamper_con
     // 8. NEGATIVE CONTROL E: Missing live replay under `--require-replayed` -> E_WITNESS_LIVE_REPLAY_REQUIRED
     //    (a) .npkg without embedded witness under --require-replayed
     let (no_wit_npkg, _) = build_test_npkg(
-        &env.spec_id,
-        &env.contract_id,
-        &env.abi_id,
+        (&env.spec_id, &env.contract_id, &env.abi_id),
         0x1000,
         &text_bytes,
         &so_bytes,
@@ -4207,9 +4201,7 @@ fn verify_npkg_positive_static_and_live_triple_kernel_replay_plus_all_tamper_con
 
     // 9. NEGATIVE CONTROL F: Missing approval & disagreeing CLI --manifest / --symbol-receipts overrides
     let (bare_npkg, _) = build_test_npkg(
-        &env.spec_id,
-        &env.contract_id,
-        &env.abi_id,
+        (&env.spec_id, &env.contract_id, &env.abi_id),
         0x1000,
         &text_bytes,
         &so_bytes,
@@ -4357,9 +4349,7 @@ fn verify_npkg_positive_static_and_live_triple_kernel_replay_plus_all_tamper_con
     // 11c. Positive keyless v2 manifest on an `.npkg` with NO `approval` section; the removed
     //      spec-only `--pinned-spec-id` flag fails closed with E_USAGE.
     let (zero_approval_npkg, _) = build_test_npkg(
-        &env.spec_id,
-        &env.contract_id,
-        &env.abi_id,
+        (&env.spec_id, &env.contract_id, &env.abi_id),
         0x1000,
         &text_bytes,
         &so_bytes,
@@ -4437,9 +4427,7 @@ fn verify_npkg_positive_static_and_live_triple_kernel_replay_plus_all_tamper_con
     );
     let bad_witness_json = serde_json::to_string(&bad_witness_bundle).expect("bad witness json");
     let (bad_witness_npkg, _) = build_test_npkg(
-        &env.spec_id,
-        &env.contract_id,
-        &env.abi_id,
+        (&env.spec_id, &env.contract_id, &env.abi_id),
         0x1000,
         &text_bytes,
         &so_bytes,

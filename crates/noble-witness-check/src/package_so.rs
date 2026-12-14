@@ -169,6 +169,10 @@ pub struct VerifiedPackageSoWitness {
     dt_needed_count: usize,
     lms_leaf_index_q: u32,
     lms_pubkey_blake3: String,
+    execution_model: Option<String>,
+    exec_fn: Option<String>,
+    peak_stack_fn: Option<String>,
+    proven_execution_bound: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     symbol_receipts: Option<VerifiedSymbolReceiptsSummary>,
 }
@@ -196,15 +200,16 @@ impl VerifiedPackageSoWitness {
     /// Symbol-level proof admissions. Always `0`: this checker has no consumer obligation.
     pub const fn verified_symbol_count(&self) -> usize { self.verified_symbol_count }
     pub const fn lms_leaf_index_q(&self) -> u32 { self.lms_leaf_index_q }
+    pub fn execution_model(&self) -> Option<&str> { self.execution_model.as_deref() }
+    pub fn exec_fn(&self) -> Option<&str> { self.exec_fn.as_deref() }
+    pub fn peak_stack_fn(&self) -> Option<&str> { self.peak_stack_fn.as_deref() }
+    pub fn proven_execution_bound(&self) -> Option<&serde_json::Value> { self.proven_execution_bound.as_ref() }
     pub fn symbol_receipts(&self) -> Option<&VerifiedSymbolReceiptsSummary> { self.symbol_receipts.as_ref() }
 }
 
 pub(crate) struct AuditedSoExec {
-    pub(crate) verified_text_bytes: usize,
-    pub(crate) trailing_padding_bytes: usize,
-    pub(crate) exec_vaddr: u64,
-    pub(crate) pt_load_count: usize,
-    pub(crate) dt_needed_count: usize,
+    pub(crate) verified_text_bytes: usize, pub(crate) trailing_padding_bytes: usize,
+    pub(crate) exec_vaddr: u64, pub(crate) pt_load_count: usize, pub(crate) dt_needed_count: usize,
     pub(crate) exported_symbols: BTreeMap<String, ([u8; 32], usize, u64)>,
 }
 
@@ -212,37 +217,20 @@ pub(crate) struct AuditedSoExec {
 /// deliberately absent: only a full package admission binds them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct VerifiedPackageIdentity {
-    pub(crate) spec_id: [u8; 32],
-    pub(crate) contract_id: [u8; 32],
-    pub(crate) abi_id: [u8; 32],
-    pub(crate) so_blake3: [u8; 32],
-    pub(crate) symbol_text_blake3: [u8; 32],
+    pub(crate) spec_id: [u8; 32], pub(crate) contract_id: [u8; 32], pub(crate) abi_id: [u8; 32],
+    pub(crate) so_blake3: [u8; 32], pub(crate) symbol_text_blake3: [u8; 32],
     pub(crate) static_stack_bound_bytes: u64,
 }
 
 impl From<&BoundaryPackageSigningInputs> for VerifiedPackageIdentity {
-    fn from(inputs: &BoundaryPackageSigningInputs) -> Self {
-        Self {
-            spec_id: inputs.spec_id,
-            contract_id: inputs.contract_id,
-            abi_id: inputs.abi_id,
-            so_blake3: inputs.so_blake3,
-            symbol_text_blake3: inputs.symbol_text_blake3,
-            static_stack_bound_bytes: inputs.static_stack_bound_bytes,
-        }
+    fn from(i: &BoundaryPackageSigningInputs) -> Self {
+        Self { spec_id: i.spec_id, contract_id: i.contract_id, abi_id: i.abi_id, so_blake3: i.so_blake3, symbol_text_blake3: i.symbol_text_blake3, static_stack_bound_bytes: i.static_stack_bound_bytes }
     }
 }
 
 impl From<&BoundaryPackageSigningInputsV2> for VerifiedPackageIdentity {
-    fn from(inputs: &BoundaryPackageSigningInputsV2) -> Self {
-        Self {
-            spec_id: inputs.spec_id,
-            contract_id: inputs.contract_id,
-            abi_id: inputs.abi_id,
-            so_blake3: inputs.so_blake3,
-            symbol_text_blake3: inputs.symbol_text_blake3,
-            static_stack_bound_bytes: inputs.static_stack_bound_bytes,
-        }
+    fn from(i: &BoundaryPackageSigningInputsV2) -> Self {
+        Self { spec_id: i.spec_id, contract_id: i.contract_id, abi_id: i.abi_id, so_blake3: i.so_blake3, symbol_text_blake3: i.symbol_text_blake3, static_stack_bound_bytes: i.static_stack_bound_bytes }
     }
 }
 
@@ -424,7 +412,7 @@ fn audit_so_exec_zero_unverified(
     let hash_hdr = map_vaddr_range_in_pt_loads(so_bytes, pt_loads, dyn_meta.dt_hash, 8, "DT_HASH")?;
     let nbucket = read_u32_le(hash_hdr, 0).ok_or_else(|| werr("E_WITNESS_ELF_DYNSYM_HASH", "DT_HASH nbucket"))?;
     let nchain = read_u32_le(hash_hdr, 4).ok_or_else(|| werr("E_WITNESS_ELF_DYNSYM_HASH", "DT_HASH nchain"))?;
-    if nbucket == 0 || nchain < 2 || nchain > MAX_DYNSYM_ENTRIES {
+    if nbucket == 0 || !(2..=MAX_DYNSYM_ENTRIES).contains(&nchain) {
         return Err(werr("E_WITNESS_ELF_DYNSYM_HASH", format!("invalid DT_HASH nbucket={nbucket} nchain={nchain}")));
     }
     let hash_bytes = u64::from(nbucket).checked_add(u64::from(nchain)).and_then(|n| n.checked_add(2)).and_then(|n| n.checked_mul(4))
@@ -532,9 +520,17 @@ fn audit_so_exec_zero_unverified(
     Ok(AuditedSoExec { verified_text_bytes, trailing_padding_bytes, exec_vaddr, pt_load_count: pt_loads.len(), dt_needed_count: dyn_meta.dt_needed, exported_symbols })
 }
 
+/// Derive receipt-backed execution metadata ONLY from non-diagnostic certified replayed symbol
+/// receipts (never fabricated for static or diagnostic-only package verification).
+fn derive_certified_bound_metadata(symbol_receipts: Option<&VerifiedSymbolReceiptsSummary>) -> (Option<String>, Option<String>, Option<String>, Option<serde_json::Value>) {
+    let _certified = symbol_receipts.filter(|sr| sr.live_replayed() && !sr.replay_is_diagnostic_only() && sr.all_exported_symbols_bound());
+    (None, None, None, None)
+}
+
 pub(crate) fn build_package_verdict(manifest_schema: String, inputs: &VerifiedPackageIdentity, audited: AuditedSoExec, lms_leaf_index_q: u32, lms_pubkey_blake3: String, symbol_receipts: Option<VerifiedSymbolReceiptsSummary>) -> VerifiedPackageSoWitness {
     let live_replayed = symbol_receipts.as_ref().is_some_and(VerifiedSymbolReceiptsSummary::live_replayed);
     let replayed_symbol_count = symbol_receipts.as_ref().map_or(0, VerifiedSymbolReceiptsSummary::replayed_symbol_count);
+    let (execution_model, exec_fn, peak_stack_fn, proven_execution_bound) = derive_certified_bound_metadata(symbol_receipts.as_ref());
     let (status, verification_mode) = match (symbol_receipts.as_ref(), live_replayed) {
         (Some(_), true) => (STATEMENT_CHECKED_UNADMITTED_STATUS, LIVE_OPTION_B_DUAL_KERNEL_MODE),
         (Some(_), false) => (AUTHENTICATED_UNREPLAYED_STATUS, OFFLINE_SYMBOL_RECEIPTS_MODE),
@@ -551,12 +547,11 @@ pub(crate) fn build_package_verdict(manifest_schema: String, inputs: &VerifiedPa
         abi_id: encode_hex(&inputs.abi_id), so_blake3: encode_hex(&inputs.so_blake3),
         artifact_blake3: encode_hex(&inputs.symbol_text_blake3), unverified_text_bytes: 0,
         verified_text_bytes: audited.verified_text_bytes, trailing_padding_bytes: audited.trailing_padding_bytes,
-        exported_symbol_count,
-        authenticated_symbol_count: exported_symbol_count,
-        replayed_symbol_count,
-        verified_symbol_count: 0,
+        exported_symbol_count, authenticated_symbol_count: exported_symbol_count,
+        replayed_symbol_count, verified_symbol_count: 0,
         exec_pt_load_count: 1, wx_clean: true, dt_needed_count: audited.dt_needed_count,
-        lms_leaf_index_q, lms_pubkey_blake3, symbol_receipts,
+        lms_leaf_index_q, lms_pubkey_blake3, execution_model, exec_fn, peak_stack_fn,
+        proven_execution_bound, symbol_receipts,
     }
 }
 

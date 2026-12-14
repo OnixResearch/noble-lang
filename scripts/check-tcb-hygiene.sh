@@ -65,6 +65,7 @@ if grep -rnE '^[[:space:]]*#\[allow\(' \
   tools/noble-agent-firewall/src/ \
   crates/noble-pcc-elf-core/src/ \
   crates/noble-pcc-core/src/ \
+  crates/noble-verify-core/src/ \
   crates/noble-ssa-ast/src/ \
   crates/noble-witness-check/src/ \
   crates/noble-ssa/src/block_params.rs \
@@ -83,6 +84,10 @@ if grep -rnE '^[[:space:]]*#\[allow\(' \
   crates/noble-lower/src/bp_o1_dispatch.rs \
   crates/noble-lower/src/store_world_regalloc.rs \
   crates/noble-lower/src/store_world_superopt.rs \
+  crates/noble-lower/src/store_world_emit.rs \
+  crates/noble-lower/src/nssa_call_emit.rs \
+  crates/noble-lower/src/avx2_emit.rs \
+  crates/noble-lower/src/literal_find_avx2.rs \
   crates/noble-lower/src/x86_typed.rs \
   crates/noble-lower/tests/x86_typed_differential.rs \
   crates/noble-lower/src/bin/noble-multi-isa.rs \
@@ -225,6 +230,10 @@ required_files = [
     "verification/gpu-lower/proofs/Aarch64Blake3ByteProof.lean",
     "verification/gpu-lower/proofs/X86_64FlagSafety.lean",
     "verification/gpu-lower/proofs/NobleRegionBridge.lean",
+    "verification/gpu-lower/proofs/X86_64InclusiveAccounting.lean",
+    "verification/gpu-lower/proofs/NobleLeakageContract.lean",
+    "verification/gpu-lower/proofs/NobleRewriteTrace.lean",
+    "verification/gpu-lower/proofs/NobleNssaVcGen.lean",
 ]
 hits = []
 for lf in required_files:

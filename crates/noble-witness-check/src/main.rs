@@ -174,7 +174,7 @@ fn run_verify_option_b_export(rest: &[String]) -> Result<(), WitnessCheckError> 
     let timeout_ms = parse_opt_u64_checked(rest, "--timeout-ms")
         .map_err(|e| WitnessCheckError::new("E_USAGE", e.message))?
         .unwrap_or(DEFAULT_STORE_WORLD_INDEPENDENT_KERNEL_TIMEOUT_MS);
-    let replay_cfg = cli_has_flag(rest, "--live-replay").then(|| LiveReplayConfig { lean_bin, timeout_ms });
+    let replay_cfg = cli_has_flag(rest, "--live-replay").then_some(LiveReplayConfig { lean_bin, timeout_ms });
     let request = OptionBStandaloneRequest {
         raw_ndjson: &raw_ndjson,
         manifest_json: &raw_manifest,

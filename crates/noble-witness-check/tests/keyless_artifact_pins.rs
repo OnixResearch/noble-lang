@@ -82,9 +82,11 @@ struct Package {
     symbols: Vec<(String, u32, String)>,
 }
 
+type BuiltSo = (Vec<u8>, Vec<u8>, Vec<(String, u64, u64)>);
+
 /// Sectionless ET_DYN shaped like `libnoble_crypto.so`: PT_LOAD(R) @0, PT_LOAD(RX) @0x1000,
 /// PT_DYNAMIC and an NX PT_GNU_STACK. `pad_before[i]` NOP bytes precede symbol `i`.
-fn build_so(entries: &[(&str, &[u8])], pad_before: &[usize]) -> (Vec<u8>, Vec<u8>, Vec<(String, u64, u64)>) {
+fn build_so(entries: &[(&str, &[u8])], pad_before: &[usize]) -> BuiltSo {
     let page = 0x1000usize;
     let mut text = Vec::new();
     let mut layout = Vec::new();
@@ -288,7 +290,7 @@ fn build_package(entries: &[(&str, &[u8])], pad_before: &[usize]) -> Package {
             (name.clone(), u32::try_from(va - TEXT_VADDR).expect("u32"), b3hex(code))
         })
         .collect();
-    let a = |v: usize, al: usize| if v % al == 0 { v } else { v + (al - v % al) };
+    let a = |v: usize, al: usize| if v.is_multiple_of(al) { v } else { v + (al - v % al) };
     let mut symtab = Vec::new();
     let mut meta_syms = Vec::new();
     for ((name, off, _), (_, _, size)) in symbols.iter().zip(layout.iter()) {

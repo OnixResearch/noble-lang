@@ -687,7 +687,7 @@ impl ParsedExportDag {
                         for arr_key in ["types", "ctors", "recs"] {
                             if let Some(arr) = ind.get(arr_key).and_then(serde_json::Value::as_array) {
                                 for sub in arr {
-                                    let (nm, d) = parse_decl_obj(sub, DagDeclKind::Other, DeclValuePolicy::NoValue, &name_strings, line_no)?;
+                                    let (nm, d) = parse_decl_obj(sub, DagDeclKind::Other, DeclValuePolicy::Absent, &name_strings, line_no)?;
                                     if decls.insert(nm.clone(), d).is_some() {
                                         return Err(inv(format!("duplicate declaration `{nm}` at line {line_no}")));
                                     }
@@ -697,7 +697,7 @@ impl ParsedExportDag {
                     } else {
                         let (nm, d) = parse_decl_obj(
                             map.get("inductive").ok_or_else(|| inv("missing inductive".to_string()))?,
-                            DagDeclKind::Other, DeclValuePolicy::NoValue, &name_strings, line_no,
+                            DagDeclKind::Other, DeclValuePolicy::Absent, &name_strings, line_no,
                         )?;
                         if decls.insert(nm.clone(), d).is_some() {
                             return Err(inv(format!("duplicate declaration `{nm}` at line {line_no}")));
@@ -707,11 +707,11 @@ impl ParsedExportDag {
                 } else {
                     let (key, val) = map.iter().next().ok_or_else(|| inv(format!("empty line {line_no}")))?;
                     let (dkind, val_policy) = match key.as_str() {
-                        "axiom" => (DagDeclKind::Axiom, DeclValuePolicy::NoValue),
-                        "thm" => (DagDeclKind::Thm, DeclValuePolicy::RequireValue),
-                        "def" => (DagDeclKind::Def, DeclValuePolicy::RequireSafeDefValue),
-                        "opaque" => (DagDeclKind::Other, DeclValuePolicy::RequireValue),
-                        "quot" | "ctor" | "rec" => (DagDeclKind::Other, DeclValuePolicy::NoValue),
+                        "axiom" => (DagDeclKind::Axiom, DeclValuePolicy::Absent),
+                        "thm" => (DagDeclKind::Thm, DeclValuePolicy::Required),
+                        "def" => (DagDeclKind::Def, DeclValuePolicy::RequiredSafeDef),
+                        "opaque" => (DagDeclKind::Other, DeclValuePolicy::Required),
+                        "quot" | "ctor" | "rec" => (DagDeclKind::Other, DeclValuePolicy::Absent),
                         other => return Err(inv(format!("unrecognized NDJSON record `{other}` at line {line_no}"))),
                     };
                     let (nm, d) = parse_decl_obj(val, dkind, val_policy, &name_strings, line_no)?;
@@ -1283,9 +1283,9 @@ fn parse_dag_expr(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DeclValuePolicy {
-    NoValue,
-    RequireValue,
-    RequireSafeDefValue,
+    Absent,
+    Required,
+    RequiredSafeDef,
 }
 
 fn parse_decl_obj(
@@ -1297,7 +1297,7 @@ fn parse_decl_obj(
 ) -> Result<(String, DagDecl), WitnessCheckError> {
     let inv = |msg: String| werr("E_WITNESS_LIVE_REPLAY_FAILED", msg);
     let obj = val.as_object().ok_or_else(|| inv(format!("decl record not an object at line {line_no}")))?;
-    if val_policy == DeclValuePolicy::RequireSafeDefValue {
+    if val_policy == DeclValuePolicy::RequiredSafeDef {
         let safety = obj.get("safety").and_then(serde_json::Value::as_str)
             .ok_or_else(|| inv(format!("def missing `safety` at line {line_no}")))?;
         if safety != "safe" {
@@ -1318,8 +1318,8 @@ fn parse_decl_obj(
         .ok_or_else(|| inv(format!("decl `{name}` missing `levelParams` at line {line_no}")))?
         .len();
     let value_expr = match val_policy {
-        DeclValuePolicy::NoValue => None,
-        DeclValuePolicy::RequireValue | DeclValuePolicy::RequireSafeDefValue => Some(
+        DeclValuePolicy::Absent => None,
+        DeclValuePolicy::Required | DeclValuePolicy::RequiredSafeDef => Some(
             obj.get("value").and_then(serde_json::Value::as_u64)
                 .ok_or_else(|| inv(format!("decl `{name}` missing `value` at line {line_no}")))?,
         ),

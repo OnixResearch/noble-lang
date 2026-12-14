@@ -544,7 +544,7 @@ fn verify_symbol_receipt_bundle(
         }
     }
 
-    verified_entries.sort_by(|a, b| a.vaddr.cmp(&b.vaddr));
+    verified_entries.sort_by_key(|a| a.vaddr);
     let all_live_replayed = live_replay.is_some()
         && !verified_entries.is_empty()
         && verified_entries.iter().all(|e| e.live_replayed);

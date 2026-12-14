@@ -73,6 +73,10 @@ pub const REQUIRED_NANODA_STACK_BYTES: u64 = 8 * 1024 * 1024;
 /// Denial code: statement-replay output (`statement_replayed`) cannot be admitted.
 pub const E_OPTB_STATEMENT_REPLAY_NOT_ADMITTED: &str = "E_OPTB_STATEMENT_REPLAY_NOT_ADMITTED";
 
+/// Downgrade code when checker JSON omits required certified execution metadata
+/// (`execution_model`, `exec_fn`, or `peak_stack_fn`) — silent defaults are forbidden!
+pub const E_ADMISSION_MISSING_CHECKER_METADATA: &str = "E_ADMISSION_MISSING_CHECKER_METADATA";
+
 /// Domain tag for deterministic checker-toolchain digest computation.
 const CHECKER_TOOLCHAIN_DIGEST_DOMAIN: &[u8] = b"noble-checker-toolchain-digest/v1\0";
 
@@ -265,6 +269,7 @@ struct NpkgStdoutWire {
     exec_text_off: u64,
     exec_text_len: u64,
     exported_symbol_count: usize,
+    replayed_symbol_count: Option<usize>,
     verified_symbol_count: usize,
     symbols: Option<serde_json::Value>,
     symbol_receipts: Option<serde_json::Value>,
@@ -281,7 +286,8 @@ struct NpkgStdoutWire {
 #[derive(Debug, Deserialize)]
 struct PackageSoSymbolReceiptsWire {
     exported_symbol_count: usize,
-    verified_symbol_count: usize,
+    verified_symbol_count: Option<usize>,
+    replayed_symbol_count: Option<usize>,
     all_exported_symbols_bound: bool,
     live_replayed: bool,
     bundle_blake3: Option<String>,
@@ -304,7 +310,7 @@ struct PackageSoStdoutWire {
     so_blake3: String,
     static_stack_bound_bytes: Option<u64>,
     verification_mode: Option<String>,
-    symbol_receipts: PackageSoSymbolReceiptsWire,
+    symbol_receipts: Option<PackageSoSymbolReceiptsWire>,
     proven_step_bound: Option<u64>,
     proven_execution_bound: Option<CertifiedBoundWire>,
     execution_model: Option<String>,
@@ -1338,6 +1344,334 @@ pub fn parse_option_b_certification_output(
     })
 }
 
+struct MissingMetadataResearchInput<'a> {
+    bundle: &'a ImplBundle,
+    spec_id: SpecId,
+    artifact_blake3: Blake3Hex32,
+    checker_digest: [u8; 32],
+    statement_blake3: [u8; 32],
+    policy: &'a ConsumerAdmissionPolicy,
+    provided_model: Option<ExecutionModel>,
+    provided_exec_fn: Option<String>,
+    code: &'static str,
+    reason: String,
+}
+
+fn build_research_only_verdict(input: MissingMetadataResearchInput<'_>) -> AdmissionVerdict {
+    let MissingMetadataResearchInput {
+        bundle,
+        spec_id,
+        artifact_blake3,
+        checker_digest,
+        statement_blake3,
+        policy,
+        provided_model,
+        provided_exec_fn,
+        code,
+        reason,
+    } = input;
+
+    let authority = match policy.mint_verified_authority(statement_blake3) {
+        Ok(tok) => tok,
+        Err(e) => {
+            return AdmissionVerdict::Rejected {
+                code: e.code.to_string(),
+                reason: e.message,
+            };
+        }
+    };
+    let t_entry = match TheoremRef::new("NobleWitnessAdapter", "entry_nonvacuous", statement_blake3)
+    {
+        Ok(t) => t,
+        Err(e) => {
+            return AdmissionVerdict::Rejected {
+                code: e.code.to_string(),
+                reason: e.message,
+            };
+        }
+    };
+    // Never default a missing execution model to an admitted native model; use model-only
+    // `NobleRegionMachine` for diagnostic ResearchOnly evidence when omitted.
+    let model = provided_model.unwrap_or(ExecutionModel::NobleRegionMachine);
+    let kernel_name = provided_exec_fn.unwrap_or_else(|| "missing_checker_metadata".to_string());
+    let spec_bytes = *spec_id.as_digest().as_bytes();
+
+    let evidence = match ResearchEvidence::new(
+        EvidenceIdentities {
+            kernel_name,
+            artifact_blake3: *artifact_blake3.as_bytes(),
+            source_ssa_blake3: *blake3::hash(bundle.witness_payload().as_bytes()).as_bytes(),
+            spec_id: Some(spec_bytes),
+            checker_digest,
+            statement_authority: authority,
+        },
+        model,
+        ProofScope::UnboundedSymbolic,
+        AdapterSoundnessMeta {
+            stack_mem_initial: StackInitialStateAssumption::ArbitraryStackMem0,
+            entry_precondition: EntryPreconditionWitness::Inhabited(t_entry),
+            resource_observer: ResourceObserverKind::ConcreteComputable,
+        },
+        EstablishedProperties {
+            return_value: PropertyStatus::NotEstablished,
+            final_memory: CallerVisibleMemoryObligations {
+                output_bytes_match_source: PropertyStatus::NotEstablished,
+                preservation_outside_write_footprint: PropertyStatus::NotEstablished,
+                private_frame_extent: PropertyStatus::NotEstablished,
+                stack_safety: PropertyStatus::NotEstablished,
+                return_slot_integrity: PropertyStatus::NotEstablished,
+                region_frame_disjointness: PropertyStatus::NotEstablished,
+                stack_bound: PropertyStatus::NotEstablished,
+            },
+            spec_agreement: PropertyStatus::NotEstablished,
+            termination: PropertyStatus::NotEstablished,
+            execution_bound: ResourceEvidence::NotEstablished,
+            access_safety: PropertyStatus::NotEstablished,
+            abi_restoration: PropertyStatus::NotEstablished,
+            leakage: None,
+        },
+    ) {
+        Ok(ev) => ev,
+        Err(e) => {
+            return AdmissionVerdict::Rejected {
+                code: e.code.to_string(),
+                reason: e.message,
+            };
+        }
+    };
+
+    AdmissionVerdict::ResearchOnly {
+        code: code.to_string(),
+        reason,
+        evidence: Box::new(evidence),
+    }
+}
+
+struct RequiredCheckerMetadataRaw {
+    proven_execution_bound: Option<CertifiedBoundWire>,
+    proven_step_bound: Option<u64>,
+    execution_model: Option<String>,
+    exec_fn: Option<String>,
+    peak_stack_fn: Option<String>,
+    default_thm_ref: &'static str,
+    is_statement_checked_unadmitted: bool,
+}
+
+struct ValidatedCheckerMetadata {
+    model: ExecutionModel,
+    bound: ProvenBound,
+    exec_fn: String,
+    peak_stack_fn: String,
+}
+
+enum CheckerMetadataOutcome {
+    Valid(Box<ValidatedCheckerMetadata>),
+    Verdict(AdmissionVerdict),
+}
+
+/// Strictly require certified execution bound AND explicit `execution_model`, `exec_fn`, and
+/// `peak_stack_fn` from checker JSON — ZERO silent defaults!
+///
+/// - Invalid/forged values (`u64::MAX` placeholder, unknown `execution_model`, malformed bound)
+///   fail closed with `AdmissionVerdict::Rejected`.
+/// - Missing certified execution bound, diagnostic `statement_checked_unadmitted` output, or any
+///   missing/empty `execution_model`, `exec_fn`, or `peak_stack_fn` fails closed into
+///   `AdmissionVerdict::ResearchOnly` (`E_ADMISSION_BOUND_REQUIRED` /
+///   `E_ADMISSION_MISSING_CHECKER_METADATA`), refusing slot admission.
+fn validate_required_checker_metadata_and_bound(
+    raw: RequiredCheckerMetadataRaw,
+    bundle: &ImplBundle,
+    spec_id: SpecId,
+    artifact_blake3: Blake3Hex32,
+    checker_digest: [u8; 32],
+    statement_blake3: [u8; 32],
+    policy: &ConsumerAdmissionPolicy,
+) -> CheckerMetadataOutcome {
+    let RequiredCheckerMetadataRaw {
+        proven_execution_bound,
+        proven_step_bound,
+        execution_model,
+        exec_fn,
+        peak_stack_fn,
+        default_thm_ref,
+        is_statement_checked_unadmitted,
+    } = raw;
+
+    // 1. Always reject forbidden u64::MAX placeholders and malformed wire fields first.
+    if proven_step_bound == Some(u64::MAX) {
+        return CheckerMetadataOutcome::Verdict(AdmissionVerdict::Rejected {
+            code: "E_BOUND_PLACEHOLDER_FORBIDDEN".to_string(),
+            reason: "u64::MAX step-bound placeholder is forbidden".to_string(),
+        });
+    }
+
+    let parsed_model = match execution_model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw_model) => match parse_execution_model_strict(raw_model) {
+            Ok(m) => Some(m),
+            Err(reason) => {
+                return CheckerMetadataOutcome::Verdict(AdmissionVerdict::Rejected {
+                    code: "E_WITNESS_INVALID_MODEL".to_string(),
+                    reason,
+                });
+            }
+        },
+        None => None,
+    };
+
+    let parsed_exec_fn = exec_fn
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let parsed_peak_stack_fn = peak_stack_fn
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    // Validate structured `proven_execution_bound` early so malformed/u64::MAX bounds always
+    // hard-reject even if another metadata field was omitted.
+    let prevalidated_structured_bound = match proven_execution_bound {
+        Some(bw) => {
+            let model_hint = parsed_model
+                .clone()
+                .unwrap_or(ExecutionModel::NobleRegionMachine);
+            match parse_certified_bound_from_wire(Some(bw), None, &model_hint, default_thm_ref) {
+                Ok(b) => b,
+                Err((code, reason)) => {
+                    return CheckerMetadataOutcome::Verdict(AdmissionVerdict::Rejected {
+                        code,
+                        reason,
+                    });
+                }
+            }
+        }
+        None => None,
+    };
+
+    let has_bound = prevalidated_structured_bound.is_some() || proven_step_bound.is_some();
+
+    // 2. Diagnostic `statement_checked_unadmitted` from real `noble-witness-check` never grants
+    //    slot admission; downgrade fail-closed to ResearchOnly.
+    if is_statement_checked_unadmitted {
+        let (code, reason) = if !has_bound {
+            (
+                E_ADMISSION_BOUND_REQUIRED,
+                "checker emitted `statement_checked_unadmitted` with no certified execution bound (ResearchOnly — slot admission refused)".to_string(),
+            )
+        } else {
+            (
+                E_ADMISSION_MISSING_CHECKER_METADATA,
+                "checker emitted diagnostic `statement_checked_unadmitted` without consumer proof admission (ResearchOnly — slot admission refused)".to_string(),
+            )
+        };
+        return CheckerMetadataOutcome::Verdict(build_research_only_verdict(
+            MissingMetadataResearchInput {
+                bundle,
+                spec_id,
+                artifact_blake3,
+                checker_digest,
+                statement_blake3,
+                policy,
+                provided_model: parsed_model,
+                provided_exec_fn: parsed_exec_fn,
+                code,
+                reason,
+            },
+        ));
+    }
+
+    // 3. Missing certified execution bound -> ResearchOnly (E_ADMISSION_BOUND_REQUIRED).
+    if !has_bound {
+        return CheckerMetadataOutcome::Verdict(build_research_only_verdict(
+            MissingMetadataResearchInput {
+                bundle,
+                spec_id,
+                artifact_blake3,
+                checker_digest,
+                statement_blake3,
+                policy,
+                provided_model: parsed_model,
+                provided_exec_fn: parsed_exec_fn,
+                code: E_ADMISSION_BOUND_REQUIRED,
+                reason: "checker output lacks certified proven_execution_bound / proven_step_bound (ResearchOnly — slot admission refused)".to_string(),
+            },
+        ));
+    }
+
+    // 4. Require explicit execution_model, exec_fn, and peak_stack_fn — ZERO silent defaults!
+    let mut missing: Vec<&'static str> = Vec::new();
+    if parsed_model.is_none() {
+        missing.push("execution_model");
+    }
+    if parsed_exec_fn.is_none() {
+        missing.push("exec_fn");
+    }
+    if parsed_peak_stack_fn.is_none() {
+        missing.push("peak_stack_fn");
+    }
+    if !missing.is_empty() {
+        return CheckerMetadataOutcome::Verdict(build_research_only_verdict(
+            MissingMetadataResearchInput {
+                bundle,
+                spec_id,
+                artifact_blake3,
+                checker_digest,
+                statement_blake3,
+                policy,
+                provided_model: parsed_model,
+                provided_exec_fn: parsed_exec_fn,
+                code: E_ADMISSION_MISSING_CHECKER_METADATA,
+                reason: format!(
+                    "checker output omitted required certified metadata [{}] — silent defaults are forbidden",
+                    missing.join(", ")
+                ),
+            },
+        ));
+    }
+
+    let (Some(model), Some(exec_fn_str), Some(peak_stack_fn_str)) =
+        (parsed_model, parsed_exec_fn, parsed_peak_stack_fn)
+    else {
+        return CheckerMetadataOutcome::Verdict(AdmissionVerdict::Rejected {
+            code: E_ADMISSION_MISSING_CHECKER_METADATA.to_string(),
+            reason: "missing required checker metadata".to_string(),
+        });
+    };
+
+    let bound = match prevalidated_structured_bound {
+        Some(pb) => pb,
+        None => match parse_certified_bound_from_wire(None, proven_step_bound, &model, default_thm_ref) {
+            Ok(Some(pb)) => pb,
+            Ok(None) => {
+                return CheckerMetadataOutcome::Verdict(build_research_only_verdict(
+                    MissingMetadataResearchInput {
+                        bundle,
+                        spec_id,
+                        artifact_blake3,
+                        checker_digest,
+                        statement_blake3,
+                        policy,
+                        provided_model: Some(model),
+                        provided_exec_fn: Some(exec_fn_str),
+                        code: E_ADMISSION_BOUND_REQUIRED,
+                        reason: "checker output lacks certified execution bound".to_string(),
+                    },
+                ));
+            }
+            Err((code, reason)) => {
+                return CheckerMetadataOutcome::Verdict(AdmissionVerdict::Rejected {
+                    code,
+                    reason,
+                });
+            }
+        },
+    };
+
+    CheckerMetadataOutcome::Valid(Box::new(ValidatedCheckerMetadata {
+        model,
+        bound,
+        exec_fn: exec_fn_str,
+        peak_stack_fn: peak_stack_fn_str,
+    }))
+}
+
 /// Strictly validate exit code + stdout JSON from `noble-witness-check verify-package-so --require-replayed`
 /// and route strictly through `ConsumerAdmissionPolicy::authorize` -> `AdmissionCapability`.
 ///
@@ -1403,6 +1737,7 @@ pub fn parse_package_so_witness_output(
 
     if status == "offline_symbol_receipts_format_validated"
         || status == "format_validated_unreplayed"
+        || status == "authenticated_unreplayed"
     {
         return AdmissionVerdict::Rejected {
             code: "E_UNREPLAYED_STATUS".to_string(),
@@ -1410,13 +1745,16 @@ pub fn parse_package_so_witness_output(
         };
     }
 
-    if status != "verified_live_replayed"
-        || verification_depth.as_deref() != Some("spec_verified")
-        || !admitted
-        || !verified
-        || !live_replayed
-        || !independent_kernel_verified
-    {
+    let is_statement_checked_unadmitted =
+        status == "statement_checked_unadmitted" && live_replayed && independent_kernel_verified;
+    let is_certified_live_replayed = status == "verified_live_replayed"
+        && verification_depth.as_deref() == Some("spec_verified")
+        && admitted
+        && verified
+        && live_replayed
+        && independent_kernel_verified;
+
+    if !is_statement_checked_unadmitted && !is_certified_live_replayed {
         return AdmissionVerdict::Rejected {
             code: "E_WITNESS_NOT_ADMITTED".to_string(),
             reason: format!(
@@ -1509,23 +1847,32 @@ pub fn parse_package_so_witness_output(
         };
     }
 
-    let PackageSoSymbolReceiptsWire {
+    let Some(PackageSoSymbolReceiptsWire {
         exported_symbol_count,
         verified_symbol_count,
+        replayed_symbol_count,
         all_exported_symbols_bound,
         live_replayed: sr_live_replayed,
         bundle_blake3: sr_bundle_blake3,
-    } = symbol_receipts;
+    }) = symbol_receipts
+    else {
+        return AdmissionVerdict::Rejected {
+            code: "E_WITNESS_SYMBOL_RECEIPTS_INCOMPLETE".to_string(),
+            reason: "verify-package-so output missing symbol_receipts summary".to_string(),
+        };
+    };
 
-    if !all_exported_symbols_bound
-        || exported_symbol_count == 0
-        || exported_symbol_count != verified_symbol_count
-        || !sr_live_replayed
+    let symbol_count_ok = if is_certified_live_replayed {
+        verified_symbol_count == Some(exported_symbol_count)
+    } else {
+        replayed_symbol_count == Some(exported_symbol_count)
+    };
+    if !all_exported_symbols_bound || exported_symbol_count == 0 || !symbol_count_ok || !sr_live_replayed
     {
         return AdmissionVerdict::Rejected {
             code: "E_WITNESS_SYMBOL_RECEIPTS_INCOMPLETE".to_string(),
             reason: format!(
-                "symbol_receipts not fully bound & live replayed (bound={all_exported_symbols_bound}, exported={exported_symbol_count}, verified={verified_symbol_count}, sr_live_replayed={sr_live_replayed})"
+                "symbol_receipts not fully bound & live replayed (bound={all_exported_symbols_bound}, exported={exported_symbol_count}, verified={verified_symbol_count:?}, replayed={replayed_symbol_count:?}, sr_live_replayed={sr_live_replayed})"
             ),
         };
     }
@@ -1541,29 +1888,6 @@ pub fn parse_package_so_witness_output(
         }
     }
 
-    let model = match execution_model.as_deref() {
-        Some(raw) => match parse_execution_model_strict(raw) {
-            Ok(m) => m,
-            Err(reason) => {
-                return AdmissionVerdict::Rejected {
-                    code: "E_WITNESS_INVALID_MODEL".to_string(),
-                    reason,
-                };
-            }
-        },
-        None => ExecutionModel::X86_64StoreWorld,
-    };
-
-    let bound = match parse_certified_bound_from_wire(
-        proven_execution_bound,
-        proven_step_bound,
-        &model,
-        "PackageSo.certified_execution_bound",
-    ) {
-        Ok(b) => b,
-        Err((code, reason)) => return AdmissionVerdict::Rejected { code, reason },
-    };
-
     let checker = default_witness_checker_digest();
     let policy = match ConsumerAdmissionPolicy::strict(checker) {
         Ok(p) => p,
@@ -1575,11 +1899,39 @@ pub fn parse_package_so_witness_output(
         }
     };
     let stmt_b3 = *blake3::hash(stdout).as_bytes();
+
+    let ValidatedCheckerMetadata {
+        model,
+        bound,
+        exec_fn: validated_exec_fn,
+        peak_stack_fn: validated_peak_stack_fn,
+    } = match validate_required_checker_metadata_and_bound(
+        RequiredCheckerMetadataRaw {
+            proven_execution_bound,
+            proven_step_bound,
+            execution_model,
+            exec_fn,
+            peak_stack_fn,
+            default_thm_ref: "PackageSo.certified_execution_bound",
+            is_statement_checked_unadmitted,
+        },
+        bundle,
+        checked_spec.clone(),
+        checked_so_hash.clone(),
+        checker,
+        stmt_b3,
+        &policy,
+    ) {
+        CheckerMetadataOutcome::Valid(v) => *v,
+        CheckerMetadataOutcome::Verdict(verdict) => return verdict,
+    };
+
     let mode_str =
         verification_mode.unwrap_or_else(|| "live_option_b_dual_kernel_replayed".to_string());
     let sr_b3 = sr_bundle_blake3.unwrap_or_else(|| "unreported".to_string());
+    let verified_count = verified_symbol_count.unwrap_or(0);
     let summary = format!(
-        "noble-witness-check:verify-package-so:{mode_str}:syms={verified_symbol_count}/{exported_symbol_count}:stack={verified_manifest_stack_bytes}:bundle={sr_b3}"
+        "noble-witness-check:verify-package-so:{mode_str}:syms={verified_count}/{exported_symbol_count}:stack={verified_manifest_stack_bytes}:bundle={sr_b3}"
     );
 
     authorize_adapter_evidence(AdapterAuthorizationInput {
@@ -1592,10 +1944,10 @@ pub fn parse_package_so_witness_output(
         artifact_blake3: checked_so_hash,
         required_isa: isa_required.unwrap_or_else(|| bundle.isa_required()),
         execution_model: model,
-        proven_step_bound: bound,
+        proven_step_bound: Some(bound),
         proven_stack_bytes: verified_manifest_stack_bytes,
-        exec_fn: exec_fn.unwrap_or_else(|| "ExecStoreWorldLinked".to_string()),
-        peak_stack_fn_name: peak_stack_fn.unwrap_or_else(|| "PackageSo.static_stack_bound".to_string()),
+        exec_fn: validated_exec_fn,
+        peak_stack_fn_name: validated_peak_stack_fn,
         entry_precondition: "PackageSo.lms_manifest_entry_pre".to_string(),
         target_offset: 0,
         transitive_deps: Vec::new(),
@@ -1680,6 +2032,7 @@ pub fn parse_npkg_witness_output(
         exec_text_off,
         exec_text_len,
         exported_symbol_count,
+        replayed_symbol_count,
         verified_symbol_count,
         symbols,
         symbol_receipts,
@@ -1702,6 +2055,7 @@ pub fn parse_npkg_witness_output(
     if status == "verified_static_unreplayed"
         || status == "offline_symbol_receipts_format_validated"
         || status == "format_validated_unreplayed"
+        || status == "authenticated_unreplayed"
     {
         return AdmissionVerdict::Rejected {
             code: "E_UNREPLAYED_STATUS".to_string(),
@@ -1709,13 +2063,16 @@ pub fn parse_npkg_witness_output(
         };
     }
 
-    if status != "verified_live_replayed"
-        || verification_depth.as_deref() != Some("spec_verified")
-        || !admitted
-        || !verified
-        || !live_replayed
-        || !independent_kernel_verified
-    {
+    let is_statement_checked_unadmitted =
+        status == "statement_checked_unadmitted" && live_replayed && independent_kernel_verified;
+    let is_certified_live_replayed = status == "verified_live_replayed"
+        && verification_depth.as_deref() == Some("spec_verified")
+        && admitted
+        && verified
+        && live_replayed
+        && independent_kernel_verified;
+
+    if !is_statement_checked_unadmitted && !is_certified_live_replayed {
         return AdmissionVerdict::Rejected {
             code: "E_WITNESS_NOT_ADMITTED".to_string(),
             reason: format!(
@@ -1854,21 +2211,35 @@ pub fn parse_npkg_witness_output(
         };
     }
 
-    if exported_symbol_count == 0 || exported_symbol_count != verified_symbol_count {
+    let symbol_counts_ok = if is_certified_live_replayed {
+        exported_symbol_count > 0 && exported_symbol_count == verified_symbol_count
+    } else {
+        exported_symbol_count > 0 && replayed_symbol_count == Some(exported_symbol_count)
+    };
+    if !symbol_counts_ok {
         return AdmissionVerdict::Rejected {
             code: "E_WITNESS_SYMBOL_RECEIPTS_INCOMPLETE".to_string(),
             reason: format!(
-                "verify-npkg symbol coverage incomplete (exported={exported_symbol_count}, verified={verified_symbol_count})"
+                "verify-npkg symbol coverage incomplete (exported={exported_symbol_count}, verified={verified_symbol_count}, replayed={replayed_symbol_count:?})"
             ),
         };
     }
 
-    let complete = symbol_receipts.as_ref().is_some_and(|sr| {
-        sr["live_replayed"] == true
-            && sr["all_exported_symbols_bound"] == true
-            && sr["exported_symbol_count"] == exported_symbol_count
-            && sr["verified_symbol_count"] == exported_symbol_count
-    });
+    let complete = if is_certified_live_replayed {
+        symbol_receipts.as_ref().is_some_and(|sr| {
+            sr["live_replayed"] == true
+                && sr["all_exported_symbols_bound"] == true
+                && sr["exported_symbol_count"] == exported_symbol_count
+                && sr["verified_symbol_count"] == exported_symbol_count
+        })
+    } else {
+        symbol_receipts.as_ref().is_none_or(|sr| {
+            sr["live_replayed"] == true
+                && sr["all_exported_symbols_bound"] == true
+                && sr["exported_symbol_count"] == exported_symbol_count
+                && sr["replayed_symbol_count"] == exported_symbol_count
+        })
+    };
     if !complete {
         return AdmissionVerdict::Rejected {
             code: "E_WITNESS_SYMBOL_RECEIPTS_INCOMPLETE".to_string(),
@@ -1885,29 +2256,6 @@ pub fn parse_npkg_witness_output(
         };
     };
 
-    let model = match execution_model.as_deref() {
-        Some(raw) => match parse_execution_model_strict(raw) {
-            Ok(m) => m,
-            Err(reason) => {
-                return AdmissionVerdict::Rejected {
-                    code: "E_WITNESS_INVALID_MODEL".to_string(),
-                    reason,
-                };
-            }
-        },
-        None => ExecutionModel::X86_64StoreWorld,
-    };
-
-    let bound = match parse_certified_bound_from_wire(
-        proven_execution_bound,
-        proven_step_bound,
-        &model,
-        "Npkg.certified_execution_bound",
-    ) {
-        Ok(b) => b,
-        Err((code, reason)) => return AdmissionVerdict::Rejected { code, reason },
-    };
-
     let checker = default_witness_checker_digest();
     let policy = match ConsumerAdmissionPolicy::strict(checker) {
         Ok(p) => p,
@@ -1919,6 +2267,33 @@ pub fn parse_npkg_witness_output(
         }
     };
     let stmt_b3 = *blake3::hash(stdout).as_bytes();
+
+    let ValidatedCheckerMetadata {
+        model,
+        bound,
+        exec_fn: validated_exec_fn,
+        peak_stack_fn: validated_peak_stack_fn,
+    } = match validate_required_checker_metadata_and_bound(
+        RequiredCheckerMetadataRaw {
+            proven_execution_bound,
+            proven_step_bound,
+            execution_model,
+            exec_fn,
+            peak_stack_fn,
+            default_thm_ref: "Npkg.certified_execution_bound",
+            is_statement_checked_unadmitted,
+        },
+        bundle,
+        checked_spec.clone(),
+        checked_npkg_hash.clone(),
+        checker,
+        stmt_b3,
+        &policy,
+    ) {
+        CheckerMetadataOutcome::Valid(v) => *v,
+        CheckerMetadataOutcome::Verdict(verdict) => return verdict,
+    };
+
     let summary = format!(
         "noble-witness-check:verify-npkg:syms={verified_symbol_count}/{exported_symbol_count}:hdr={}:art={}:so={}:exec={}:off={exec_text_off}:len={exec_text_len}",
         checked_header.to_hex(),
@@ -1937,10 +2312,10 @@ pub fn parse_npkg_witness_output(
         artifact_blake3: checked_npkg_hash,
         required_isa: isa_required.unwrap_or_else(|| bundle.isa_required()),
         execution_model: model,
-        proven_step_bound: bound,
+        proven_step_bound: Some(bound),
         proven_stack_bytes,
-        exec_fn: exec_fn.unwrap_or_else(|| "ExecStoreWorldLinked".to_string()),
-        peak_stack_fn_name: peak_stack_fn.unwrap_or_else(|| "Npkg.static_stack_bound".to_string()),
+        exec_fn: validated_exec_fn,
+        peak_stack_fn_name: validated_peak_stack_fn,
         entry_precondition: "Npkg.lms_entry_pre".to_string(),
         target_offset: 0,
         transitive_deps: Vec::new(),
