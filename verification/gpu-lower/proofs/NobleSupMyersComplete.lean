@@ -19,22 +19,37 @@ open X86_64ScalarSuperoptSem X86_64RegAllocSem NobleByteLev.Native NobleNative.R
 open NobleByteLev.Myers NobleByteLev
 
 set_option maxRecDepth 100000 in
-/-- The image refines the source program under the lowering's hints. -/
-theorem validated : validate layout (NobleNative.program layout) hints source 1000000 = true := by
+/-- The 1,917-byte superoptimized image strictly binds to its raw bytes and refines
+the shared source program under the lowering's hints. -/
+theorem validated :
+    validateBound layout (NobleNative.imageBytes layout.image) hints source 1000000 = true := by
   decide +kernel
 
 /-- Both lowerings report the same source program. -/
 theorem same_source : source = Reg.source := rfl
 
-/-- The byte-levenshtein/v1 contract at this build's 160-byte frame. -/
+/-- The byte-levenshtein/v1 contract at this build's 160-byte frame (112 B locals + 48 B pushes). -/
 def frameContract : Layout := ⟨[], 112, fun m => 2048 + 40 * m⟩
 
-/-- Every valid call returns the edit distance, restoring the callee-saved registers and the
-stack pointer, and the result is optimal. -/
+/-- Every valid call to superopt Myers obtains its strict image binding, final-memory
+read-only preservation, and computable inclusive native-instruction upper bound
+`insnBound layout (Reg.myersSourceBound a.m a.n)` directly from the ONE shared
+source bound in `NobleRegMyersSrcComplete` — ZERO per-build bound proof here. -/
 theorem valid_run {a : Call} (hv : valid frameContract a = true) :
-    ∃ N t, (∀ f, N ≤ f → NobleNative.runMachine layout (toCall (Reg.contract.space a.m) a) f
-        (NobleNative.entry (toCall (Reg.contract.space a.m) a)) = some t) ∧
-      Reg.restored a t = true ∧ (t.r .rax).toNat = D a.x a.y ∧ Optimal a.x a.y (t.r .rax).toNat :=
-  Reg.distance_run (same_source ▸ validated) rfl (fun _ => rfl) hv
+    let rc := toCall (Reg.contract.space a.m) a
+    let Smax := Reg.myersSourceBound a.m a.n
+    NobleNative.ImageBound layout (NobleNative.imageBytes layout.image) = true ∧
+    ∃ t insns,
+      (∀ f, NobleNative.fragBound layout Smax ≤ f →
+        NobleNative.execRegionInsns layout rc f (NobleNative.entry rc) = some (t, insns)) ∧
+      (∀ f, NobleNative.fragBound layout Smax ≤ f →
+        NobleNative.runMachine layout rc f (NobleNative.entry rc) = some t) ∧
+      insns ≤ NobleNative.insnBound layout Smax ∧
+      Reg.restored a t = true ∧
+      (t.r .rax).toNat = D a.x a.y ∧
+      Optimal a.x a.y (t.r .rax).toNat ∧
+      (∀ p o, NobleNative.locate rc.regions 0 p.toNat 1 = some (o, false) →
+        NobleNative.callerVisibleMem rc t.heap p = NobleNative.callerVisibleMem rc rc.heap0 p) :=
+  (Reg.distance_run (same_source ▸ validated) rfl (fun _ => rfl) hv).2
 
 end NobleByteLev.Myers.Sup

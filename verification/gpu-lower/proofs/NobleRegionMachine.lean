@@ -449,4 +449,407 @@ theorem w_add (p : W) (k : Nat) : w (p.toNat + k) = p + w k := by
   apply BitVec.eq_of_toNat_eq
   simp only [w, BitVec.toNat_ofNat, BitVec.toNat_add, Nat.add_mod_mod]
 
+/-! ### Caller-visible memory projection -/
+
+/-- Caller-visible memory projection of a native heap over the call's declared
+regions, explicitly separate from the private stack frame `[a.sp - L.frame, a.sp)`.
+Returns `some b` when address `p` lies in a declared region and byte `o` is held
+(`some b`), and `none` for uninitialized scratch or addresses outside all regions. -/
+def callerVisibleMem (a : Call) (heap : Buf) (p : W) : Option UInt8 :=
+  match locate a.regions 0 p.toNat 1 with
+  | some (o, _) => heap[o]?.join
+  | none => none
+
+/-! ### Strict image binding
+
+`program L` uses `L.image.filterMap compile`, which can silently drop undecodable
+fragments. `compileImageStrict` and `ImageBound` reject any undecodable byte,
+displaced/out-of-order/duplicate fragment offset, invalid jump target, extra
+trailing/executable byte after `ret`, or mismatch against the loader byte slice. -/
+
+/-- Concatenate all fragment byte slices in image order. -/
+def imageBytes (fs : List Fragment) : List UInt8 :=
+  fs.flatMap Fragment.bytes
+
+/-- A non-ret fragment's terminal transfer, if any, must resolve in-bounds to a
+declared fragment start. -/
+def jumpTargetOK (starts : List Nat) (next : Nat) : Inst → Bool
+  | .reg (.jccRel32 _ d) | .reg (.jmpRel32 d) =>
+    match applyRel32 next d with
+    | some target => starts.contains target
+    | none => false
+  | _ => true
+
+/-- Strictly compile a contiguous fragment list starting at `pc`. -/
+def compileImageStrictLoop (starts : List Nat) : List Fragment → Nat → Option (List Code)
+  | [], _ => none
+  | f :: fs, pc =>
+    if pc == f.pc then
+      match f.decoded with
+      | none => none
+      | some ops =>
+        match ops.getLast? with
+        | none => none
+        | some last =>
+          let next := f.nextPC
+          let code : Code := ⟨f.pc, next, ops⟩
+          match last with
+          | .reg .ret =>
+            if fs.isEmpty then some [code] else none
+          | _ =>
+            if jumpTargetOK starts next last then
+              match compileImageStrictLoop starts fs next with
+              | none => none
+              | some rest => some (code :: rest)
+            else none
+    else none
+
+/-- Strictly compile `fs` and bind its raw byte concatenation byte-for-byte to
+`loaderBytes`. Returns `none` if any byte fails to decode, fragment offsets are
+displaced/out-of-order/duplicated, a jump target is invalid, extra trailing or
+executable bytes exist, or `imageBytes fs != loaderBytes`. -/
+def compileImageStrict (loaderBytes : List UInt8) (fs : List Fragment) : Option (List Code) :=
+  if imageBytes fs == loaderBytes then
+    compileImageStrictLoop (fs.map Fragment.pc) fs 0
+  else none
+
+/-- Strict boolean image-binding predicate for a layout against `loaderBytes`. -/
+def ImageBound (L : Layout) (loaderBytes : List UInt8) : Bool :=
+  (compileImageStrict loaderBytes L.image).isSome
+
+private theorem unpack_nonempty_bytes : ∀ (fuel : Nat) (bs : List UInt8) (ops : List Inst) (last : Inst),
+    unpack fuel bs = some ops → ops.getLast? = some last → 0 < bs.length
+  | 0, [], _, _, h, hlast => by
+    simp [unpack] at h; subst h; simp at hlast
+  | fuel+1, [], _, _, h, hlast => by
+    simp [unpack] at h; subst h; simp at hlast
+  | _, _ :: _, _, _, _, _ => Nat.succ_pos _
+
+theorem compileImageStrictLoop_sound (starts : List Nat) :
+    ∀ (fs : List Fragment) (pc : Nat) (codes : List Code),
+      compileImageStrictLoop starts fs pc = some codes →
+      fs.filterMap compile = codes ∧
+      (∀ f ∈ fs, (compile f).isSome = true) ∧
+      (fs.map Fragment.pc).Pairwise (· < ·) ∧
+      (∀ f ∈ fs, pc ≤ f.pc)
+  | [], _, _, h => by cases h
+  | f :: fs, pc, codes, h => by
+    unfold compileImageStrictLoop at h
+    split at h
+    · rename_i hpc
+      rw [beq_iff_eq] at hpc
+      split at h
+      · cases h
+      · rename_i ops hdec
+        split at h
+        · cases h
+        · rename_i last hlast
+          have hpos : 0 < f.bytes.length := unpack_nonempty_bytes f.bytes.length f.bytes ops last hdec hlast
+          have hcomp : compile f = some ⟨f.pc, f.nextPC, ops⟩ := by
+            simp [compile, hdec]
+          split at h
+          · split at h
+            · rename_i hemp
+              cases h
+              have hfs : fs = [] := List.isEmpty_iff.mp hemp
+              subst hfs
+              refine ⟨by simp [hcomp], ?_, ?_, ?_⟩
+              · intro g hg
+                simp only [List.mem_singleton] at hg
+                subst hg; simp [hcomp]
+              · simp
+              · intro g hg
+                simp only [List.mem_singleton] at hg
+                subst hg; omega
+            · cases h
+          · dsimp only at h
+            split at h
+            · split at h
+              · cases h
+              · rename_i rest hrest
+                cases h
+                obtain ⟨hfm, hall, hpw, hge⟩ := compileImageStrictLoop_sound starts fs f.nextPC rest hrest
+                refine ⟨by simp [hcomp, hfm], ?_, ?_, ?_⟩
+                · intro g hg
+                  rcases List.mem_cons.mp hg with rfl | hg
+                  · simp [hcomp]
+                  · exact hall g hg
+                · simp only [List.map_cons, List.pairwise_cons]
+                  refine ⟨?_, hpw⟩
+                  intro p hp
+                  obtain ⟨g, hg, rfl⟩ := List.mem_map.mp hp
+                  have hgf := hge g hg
+                  unfold Fragment.nextPC at hgf
+                  omega
+                · intro g hg
+                  rcases List.mem_cons.mp hg with rfl | hg
+                  · omega
+                  · have hgf := hge g hg
+                    unfold Fragment.nextPC at hgf
+                    omega
+            · cases h
+    · cases h
+
+/-- If `compileImageStrict loaderBytes L.image = some codes`, then `program L = codes`
+(zero dropped bytes), `imageBytes L.image = loaderBytes`, every fragment decodes,
+and fragment offsets are strictly increasing (no duplicates or displacements). -/
+theorem compileImageStrict_sound {loaderBytes : List UInt8} {L : Layout} {codes : List Code}
+    (h : compileImageStrict loaderBytes L.image = some codes) :
+    program L = codes ∧
+    imageBytes L.image = loaderBytes ∧
+    (∀ f ∈ L.image, (compile f).isSome = true) ∧
+    (L.image.map Fragment.pc).Pairwise (· < ·) := by
+  unfold compileImageStrict at h
+  split at h
+  · rename_i hbytes
+    obtain ⟨hfm, hall, hpw, _⟩ := compileImageStrictLoop_sound (L.image.map Fragment.pc) L.image 0 codes h
+    exact ⟨hfm, beq_iff_eq.mp hbytes, hall, hpw⟩
+  · cases h
+
+/-- `ImageBound_sound`: strict image binding discharges `program L = codes`, proves
+exact loader-byte equality, rules out silently dropped undecodable fragments, and
+establishes strictly increasing fragment offsets. -/
+theorem ImageBound_sound {L : Layout} {loaderBytes : List UInt8}
+    (hb : ImageBound L loaderBytes = true) :
+    compileImageStrict loaderBytes L.image = some (program L) ∧
+    imageBytes L.image = loaderBytes ∧
+    (∀ f ∈ L.image, (compile f).isSome = true) ∧
+    (L.image.map Fragment.pc).Pairwise (· < ·) := by
+  unfold ImageBound at hb
+  cases hc : compileImageStrict loaderBytes L.image with
+  | none => rw [hc] at hb; cases hb
+  | some codes =>
+    obtain ⟨hp, hbytes, hall, hpw⟩ := compileImageStrict_sound hc
+    exact ⟨by rw [hp], hbytes, hall, hpw⟩
+
+/-! ### Strict image-binding negative controls -/
+
+/-- Bad image 1a: displaced fragment offset (`0x2` instead of `0x0`). -/
+theorem neg_imageBound_displaced :
+    compileImageStrict [0xc3] [⟨0x2, [0xc3]⟩] = none ∧
+    ImageBound ⟨[⟨0x2, [0xc3]⟩], [], 0⟩ [0xc3] = false := ⟨rfl, rfl⟩
+
+/-- Bad image 1b: duplicate fragment offset (`0x0` repeated). -/
+theorem neg_imageBound_duplicate :
+    compileImageStrict [0x48, 0x89, 0xc0, 0xc3] [⟨0x0, [0x48, 0x89, 0xc0]⟩, ⟨0x0, [0xc3]⟩] = none ∧
+    ImageBound ⟨[⟨0x0, [0x48, 0x89, 0xc0]⟩, ⟨0x0, [0xc3]⟩], [], 0⟩ [0x48, 0x89, 0xc0, 0xc3] = false :=
+  ⟨rfl, rfl⟩
+
+/-- Bad image 2: undecodable bytes (scaled SIB `4e 8b 0c 5a` before `ret`).
+`program` (`filterMap compile`) silently drops the undecodable fragment and keeps `[ret]`,
+whereas `compileImageStrict` / `ImageBound` fail closed. -/
+theorem neg_imageBound_undecodable :
+    (program ⟨[⟨0x0, [0x4e, 0x8b, 0x0c, 0x5a]⟩, ⟨0x4, [0xc3]⟩], [], 0⟩).length = 1 ∧
+    compileImageStrict [0x4e, 0x8b, 0x0c, 0x5a, 0xc3]
+      [⟨0x0, [0x4e, 0x8b, 0x0c, 0x5a]⟩, ⟨0x4, [0xc3]⟩] = none ∧
+    ImageBound ⟨[⟨0x0, [0x4e, 0x8b, 0x0c, 0x5a]⟩, ⟨0x4, [0xc3]⟩], [], 0⟩
+      [0x4e, 0x8b, 0x0c, 0x5a, 0xc3] = false :=
+  ⟨rfl, rfl, rfl⟩
+
+/-- Bad image 3: extra trailing executable bytes after `ret`. -/
+theorem neg_imageBound_extra_exec :
+    compileImageStrict [0xc3, 0xc3] [⟨0x0, [0xc3]⟩, ⟨0x1, [0xc3]⟩] = none ∧
+    ImageBound ⟨[⟨0x0, [0xc3]⟩, ⟨0x1, [0xc3]⟩], [], 0⟩ [0xc3, 0xc3] = false :=
+  ⟨rfl, rfl⟩
+
+/-- Bad image 4: differing loader bytes (image `[0xc3]` vs loader `[0x90]`). -/
+theorem neg_imageBound_loader_mismatch :
+    compileImageStrict [0x90] [⟨0x0, [0xc3]⟩] = none ∧
+    ImageBound ⟨[⟨0x0, [0xc3]⟩], [], 0⟩ [0x90] = false :=
+  ⟨rfl, rfl⟩
+
+/-- Bad image 5: invalid jump target not aligned to any declared fragment start. -/
+theorem neg_imageBound_bad_jump :
+    compileImageStrict [0xe9, 0x10, 0x00, 0x00, 0x00, 0xc3]
+      [⟨0x0, [0xe9, 0x10, 0x00, 0x00, 0x00]⟩, ⟨0x5, [0xc3]⟩] = none ∧
+    ImageBound ⟨[⟨0x0, [0xe9, 0x10, 0x00, 0x00, 0x00]⟩, ⟨0x5, [0xc3]⟩], [], 0⟩
+      [0xe9, 0x10, 0x00, 0x00, 0x00, 0xc3] = false :=
+  ⟨rfl, rfl⟩
+
+/-! ### Layout constants and inclusive native-instruction counting -/
+
+/-- Number of native x86-64 instructions executed by the fragment at `pc`. -/
+def fragInsnCount (L : Layout) (pc : Nat) : Nat :=
+  match atPC L pc with
+  | some b => b.ops.length
+  | none => 0
+
+/-- Maximum number of native x86-64 instructions in any single fragment of `L`. -/
+def maxFragInsns (L : Layout) : Nat :=
+  (program L).foldl (fun acc b => max acc b.ops.length) 0
+
+/-- Maximum number of fragments permitted per validator sync segment. -/
+def maxStepFrags (L : Layout) : Nat :=
+  (program L).length
+
+/-- Per-build layout constants derived from `L` alone, yielding the computable
+inclusive native-instruction bound `A(L) * S + B(L)` (`insnPerSeg * S + insnOverhead`)
+from any source sync-segment measure `S`. -/
+structure LayoutConstants where
+  fragCount : Nat
+  maxFragInsns : Nat
+  maxStepFrags : Nat
+  totalImageInsns : Nat
+  insnPerSeg : Nat
+  insnOverhead : Nat
+  deriving DecidableEq, Repr
+
+def layoutConstants (L : Layout) : LayoutConstants :=
+  let cs := program L
+  let mfi := cs.foldl (fun acc b => max acc b.ops.length) 0
+  let fc := cs.length
+  let tot := cs.foldl (fun acc b => acc + b.ops.length) 0
+  ⟨fc, mfi, fc, tot, fc * mfi, mfi⟩
+
+/-- Computable fragment-step bound `maxStepFrags L * S + 1` for source measure `S`. -/
+def fragBound (L : Layout) (S : Nat) : Nat :=
+  (layoutConstants L).maxStepFrags * S + 1
+
+/-- Computable inclusive native-instruction bound `A(L) * S + B(L)` for source measure `S`. -/
+def insnBound (L : Layout) (S : Nat) : Nat :=
+  (layoutConstants L).insnPerSeg * S + (layoutConstants L).insnOverhead
+
+/-- Plain machine run returning BOTH the final CPU state and the exact inclusive
+count of native x86-64 instructions executed along the run. -/
+def execRegionInsns (L : Layout) (a : Call) : Nat → Cpu → Option (Cpu × Nat)
+  | 0, s => if s.returned.isSome then some (s, 0) else none
+  | n+1, s =>
+    if s.returned.isSome then some (s, 0)
+    else match advance L a s with
+      | none => none
+      | some t =>
+        match execRegionInsns L a n t with
+        | none => none
+        | some (u, insns) => some (u, fragInsnCount L s.pc + insns)
+
+private theorem foldl_max_ge (init : Nat) : ∀ (cs : List Code),
+    init ≤ cs.foldl (fun acc b => max acc b.ops.length) init
+  | [] => Nat.le_refl _
+  | b :: bs =>
+    Nat.le_trans (Nat.le_max_left init b.ops.length) (foldl_max_ge (max init b.ops.length) bs)
+
+private theorem foldl_max_mem : ∀ (cs : List Code) (init : Nat) (b : Code),
+    b ∈ cs → b.ops.length ≤ cs.foldl (fun acc c => max acc c.ops.length) init
+  | [], _, _, h => by cases h
+  | c :: cs, init, b, h => by
+    simp only [List.foldl_cons]
+    rcases List.mem_cons.mp h with rfl | hb
+    · exact Nat.le_trans (Nat.le_max_right init b.ops.length) (foldl_max_ge (max init b.ops.length) cs)
+    · exact foldl_max_mem cs (max init c.ops.length) b hb
+
+theorem fragInsnCount_le_max (L : Layout) (pc : Nat) :
+    fragInsnCount L pc ≤ maxFragInsns L := by
+  unfold fragInsnCount maxFragInsns
+  cases hf : atPC L pc with
+  | none => exact Nat.zero_le _
+  | some b =>
+    exact foldl_max_mem (program L) 0 b (List.mem_of_find?_eq_some hf)
+
+theorem execRegionInsns_runMachine {L : Layout} {a : Call} :
+    ∀ {f : Nat} {s u : Cpu} {insns : Nat},
+      execRegionInsns L a f s = some (u, insns) → runMachine L a f s = some u
+  | 0, s, u, insns, h => by
+    simp only [execRegionInsns] at h
+    split at h
+    · rename_i hd; cases h; simp [runMachine, hd]
+    · cases h
+  | f+1, s, u, insns, h => by
+    simp only [execRegionInsns] at h
+    split at h
+    · rename_i hd; cases h; simp [runMachine, hd]
+    · rename_i hd
+      rw [runMachine, ite_eq_right hd]
+      cases ha : advance L a s with
+      | none => simp only [ha] at h; cases h
+      | some t =>
+        simp only [ha] at h ⊢
+        cases hr : execRegionInsns L a f t with
+        | none => simp only [hr] at h; cases h
+        | some p =>
+          simp only [hr] at h
+          cases h
+          exact execRegionInsns_runMachine hr
+
+theorem execRegionInsns_more {L : Layout} {a : Call} :
+    ∀ {d f : Nat} {s u : Cpu} {insns : Nat},
+      execRegionInsns L a d s = some (u, insns) → d ≤ f →
+      execRegionInsns L a f s = some (u, insns)
+  | 0, f, s, u, insns, h, _ => by
+    simp only [execRegionInsns] at h
+    split at h
+    · rename_i hd; cases h
+      cases f <;> simp [execRegionInsns, hd]
+    · cases h
+  | d+1, f, s, u, insns, h, hf => by
+    cases f with
+    | zero => omega
+    | succ f =>
+      simp only [execRegionInsns] at h ⊢
+      split at h <;> rename_i hd
+      · rw [ite_eq_left hd]; exact h
+      · rw [ite_eq_right hd]
+        cases ha : advance L a s with
+        | none => simp only [ha] at h; cases h
+        | some t =>
+          simp only [ha] at h ⊢
+          cases hr : execRegionInsns L a d t with
+          | none => simp only [hr] at h; cases h
+          | some p =>
+            simp only [hr] at h
+            cases h
+            rw [execRegionInsns_more hr (by omega)]
+
+theorem execRegionInsns_done {L : Layout} {a : Call} {t : Cpu}
+    (done : t.returned.isSome = true) (f : Nat) :
+    execRegionInsns L a f t = some (t, 0) := by
+  cases f <;> simp [execRegionInsns, done]
+
+theorem execRegionInsns_step {L : Layout} {a : Call} {s t u : Cpu} {d f insns : Nat}
+    (st : advance L a s = some t) (h : execRegionInsns L a d t = some (u, insns))
+    (hf : 1 + d ≤ f) :
+    execRegionInsns L a f s = some (u, fragInsnCount L s.pc + insns) := by
+  cases f with
+  | zero => omega
+  | succ f =>
+    simp only [execRegionInsns, advance_live st, Option.isSome_none, Bool.false_eq_true, ↓reduceIte, st]
+    rw [execRegionInsns_more h (by omega)]
+
+theorem path_execRegionInsns {L : Layout} {a : Call} {s t u : Cpu} {k d f insns : Nat}
+    (p : Path L a k s t) (h : execRegionInsns L a d t = some (u, insns)) (hf : k + d ≤ f) :
+    ∃ insns', execRegionInsns L a f s = some (u, insns') ∧ insns' ≤ k * maxFragInsns L + insns := by
+  induction p generalizing d f insns with
+  | nil =>
+    exact ⟨insns, execRegionInsns_more h (by omega), by omega⟩
+  | @step s1 t1 st =>
+    refine ⟨fragInsnCount L s1.pc + insns, execRegionInsns_step st h hf, ?_⟩
+    have hle := fragInsnCount_le_max L s1.pc
+    omega
+  | @cat m n s1 t1 u1 p1 p2 ih1 ih2 =>
+    obtain ⟨insns2, h2, hb2⟩ := ih2 h (f := n + d) (by omega)
+    obtain ⟨insns1, h1, hb1⟩ := ih1 h2 (f := f) (by omega)
+    refine ⟨insns1, h1, ?_⟩
+    rw [Nat.add_mul]
+    omega
+  | @mono m n s1 t1 p1 hmn ih =>
+    obtain ⟨insns', h1, hb1⟩ := ih h (f := f) (by omega)
+    refine ⟨insns', h1, ?_⟩
+    have := Nat.mul_le_mul_right (maxFragInsns L) hmn
+    omega
+
+/-- Fragment-to-native-instruction conversion theorem: any bounded machine path of at most
+`fragBound L S` fragments reaching a returned state `u` executes in `execRegionInsns` with
+exact inclusive native instruction count `≤ A(L) * S + B(L)` (`insnBound L S`). -/
+theorem fragment_to_native_insns_bound {L : Layout} {a : Call} {u : Cpu} {S : Nat}
+    (hp : Path L a (fragBound L S) (entry a) u) (done : u.returned.isSome = true) :
+    ∃ insns, (∀ f, fragBound L S ≤ f → execRegionInsns L a f (entry a) = some (u, insns)) ∧
+      insns ≤ insnBound L S := by
+  obtain ⟨insns, hrun, hb⟩ :=
+    path_execRegionInsns hp (execRegionInsns_done done 0) (f := fragBound L S) (by omega)
+  refine ⟨insns, fun f hf => execRegionInsns_more hrun hf, ?_⟩
+  have heq : fragBound L S * maxFragInsns L + 0 = insnBound L S := by
+    simp only [fragBound, insnBound, layoutConstants, maxFragInsns, Nat.add_zero, Nat.add_mul,
+      Nat.one_mul, Nat.mul_assoc]
+    rw [Nat.mul_comm S]
+  omega
+
 end NobleNative

@@ -515,5 +515,175 @@ theorem evalG_agree (a : Call) :
     · exact evalG_agree a s2 _ _ _
     · rfl
 
+/-! ### Computable source-level sync-segment measure
+
+`evalSegs` / `sourceMeasure` counts the exact number of validator sync-segment
+transitions executed by `evalSWBreakStmt []`, completely independent of any
+native layout `L` or call-region contract `a`. Any two lowerings of the same
+source program share the exact same `sourceMeasure`. -/
+
+/-- Exact sync-segment transitions inside a `forLoop`'s iterations (including the
+normal-exit sync when `k = 0`, or the terminating `breakIf` sync on early break). -/
+def iterSegs
+    (bodyEval : X86_64CallLinkSem.SlotEnv → World → X86_64CallLinkSem.SlotEnv × World × LoopCtrl)
+    (bodySegs : X86_64CallLinkSem.SlotEnv → World → Nat)
+    (it : Nat) : Nat → Nat → X86_64CallLinkSem.SlotEnv → World → Nat
+  | _, 0, _, _ => 1
+  | base, k + 1, env, w =>
+    let r := bodyEval env w
+    let b := bodySegs env w + 1
+    match r.2.2 with
+    | .brk => b
+    | .cont => b + iterSegs bodyEval bodySegs it (base + 1) k
+        (X86_64CallLinkSem.updateSlot r.1 it (BitVec.ofNat 64 base + 1#64)) r.2.1
+
+/-- Sync-segment transitions strictly inside a source statement (excluding the one
+terminating sync of its enclosing block/body). -/
+def evalSegs : SWBreakStmt → X86_64CallLinkSem.SlotEnv → World → Nat
+  | .nop, _, _ => 0
+  | .setConst _ _, _, _ => 0
+  | .copy _ _, _, _ => 0
+  | .binOp _ _ _ _, _, _ => 0
+  | .load _ _ _ _ _, _, _ => 0
+  | .loadBE _ _ _ _ _, _, _ => 0
+  | .store _ _ _ _ _, _, _ => 0
+  | .storeBE _ _ _ _ _, _, _ => 0
+  | .call _ _ _ _, _, _ => 0
+  | .callSW _ _ _ _, _, _ => 0
+  | .breakIf _, _, _ => 0
+  | .ifNz cond t e, env, w =>
+    if env cond != 0#64 then evalSegs t env w else evalSegs e env w
+  | .forLoop countSlot iterSlot body, env, w =>
+    1 + iterSegs (evalSWBreakStmt [] body) (evalSegs body) iterSlot 0 (env countSlot).toNat
+      (X86_64CallLinkSem.updateSlot env iterSlot 0#64) w
+  | .pair s1 s2, env, w =>
+    let r1 := evalSWBreakStmt [] s1 env w
+    match r1.2.2 with
+    | .brk => evalSegs s1 env w
+    | .cont => evalSegs s1 env w + evalSegs s2 r1.1 r1.2.1
+
+/-- Sync-segment transitions for a statement list run until break or end of list. -/
+def evalListSegs : List SWBreakStmt → X86_64CallLinkSem.SlotEnv → World → Nat
+  | [], _, _ => 1
+  | s :: rest, env, w =>
+    let r := evalSWBreakStmt [] s env w
+    match r.2.2 with
+    | .brk => evalSegs s env w + 1
+    | .cont => evalSegs s env w + evalListSegs rest r.1 r.2.1
+
+/-- Computable source-level sync-segment measure for a `SWBreakProg` on inputs
+`(a0, a1, a2, a3, mem0)`. Independent of any native lowering or layout `L`. -/
+def sourceMeasure (src : NobleBoundedBreakSem.SWBreakProg) (a0 a1 a2 a3 : W)
+    (mem0 : NobleMemSem.Mem) : Nat :=
+  evalSegs src.body (X86_64CallLinkSem.initSlotEnv a0 a1 a2 a3) ⟨mem0⟩ + 1
+
+theorem evalListSegs_cons_cont {s : SWBreakStmt} {rest : List SWBreakStmt}
+    {env : X86_64CallLinkSem.SlotEnv} {w : World}
+    {env1 : X86_64CallLinkSem.SlotEnv} {w1 : World}
+    (h : evalSWBreakStmt [] s env w = (env1, w1, .cont)) :
+    evalListSegs (s :: rest) env w = evalSegs s env w + evalListSegs rest env1 w1 := by
+  simp only [evalListSegs, h]
+
+theorem evalListSegs_cons_brk {s : SWBreakStmt} {rest : List SWBreakStmt}
+    {env : X86_64CallLinkSem.SlotEnv} {w : World}
+    {env1 : X86_64CallLinkSem.SlotEnv} {w1 : World}
+    (h : evalSWBreakStmt [] s env w = (env1, w1, .brk)) :
+    evalListSegs (s :: rest) env w = evalSegs s env w + 1 := by
+  simp only [evalListSegs, h]
+
+theorem evalListSegs_single (s : SWBreakStmt) (env : X86_64CallLinkSem.SlotEnv) (w : World) :
+    evalListSegs [s] env w = evalSegs s env w + 1 := by
+  rcases h : evalSWBreakStmt [] s env w with ⟨e1, w1, c1⟩
+  cases c1 with
+  | brk => exact evalListSegs_cons_brk h
+  | cont => rw [evalListSegs_cons_cont h]; rfl
+
+theorem evalListSegs_pair (x y : SWBreakStmt) (rest : List SWBreakStmt)
+    (env : X86_64CallLinkSem.SlotEnv) (w : World) :
+    evalListSegs (.pair x y :: rest) env w = evalListSegs (x :: y :: rest) env w := by
+  rcases hx : evalSWBreakStmt [] x env w with ⟨e1, w1, c1⟩
+  cases c1 with
+  | brk =>
+    have hp : evalSWBreakStmt [] (.pair x y) env w = (e1, w1, .brk) := by
+      simp only [evalSWBreakStmt, hx]
+    rw [evalListSegs_cons_brk hp, evalListSegs_cons_brk hx]
+    simp only [evalSegs, hx]
+  | cont =>
+    have hp : evalSWBreakStmt [] (.pair x y) env w = evalSWBreakStmt [] y e1 w1 := by
+      simp only [evalSWBreakStmt, hx]
+    have hps : evalSegs (.pair x y) env w = evalSegs x env w + evalSegs y e1 w1 := by
+      simp only [evalSegs, hx]
+    rw [evalListSegs_cons_cont hx]
+    rcases hy : evalSWBreakStmt [] y e1 w1 with ⟨e2, w2, c2⟩
+    cases c2 with
+    | brk =>
+      rw [evalListSegs_cons_brk (hp.trans hy), evalListSegs_cons_brk hy, hps, Nat.add_assoc]
+    | cont =>
+      rw [evalListSegs_cons_cont (hp.trans hy), evalListSegs_cons_cont hy, hps, Nat.add_assoc]
+
+/-- Syntactic predicate: statement contains no `forLoop`. -/
+def noLoops : SWBreakStmt → Bool
+  | .forLoop _ _ _ => false
+  | .ifNz _ t e => noLoops t && noLoops e
+  | .pair s1 s2 => noLoops s1 && noLoops s2
+  | _ => true
+
+theorem evalSegs_of_noLoops : ∀ (s : SWBreakStmt) (env : X86_64CallLinkSem.SlotEnv) (w : World),
+    noLoops s = true → evalSegs s env w = 0
+  | .nop, _, _, _ | .setConst _ _, _, _, _ | .copy _ _, _, _, _ | .binOp _ _ _ _, _, _, _
+  | .load _ _ _ _ _, _, _, _ | .loadBE _ _ _ _ _, _, _, _ | .store _ _ _ _ _, _, _, _
+  | .storeBE _ _ _ _ _, _, _, _ | .call _ _ _ _, _, _, _ | .callSW _ _ _ _, _, _, _
+  | .breakIf _, _, _, _ => rfl
+  | .forLoop _ _ _, _, _, h => by cases h
+  | .ifNz c t e, env, w, h => by
+    simp only [noLoops, Bool.and_eq_true] at h
+    simp only [evalSegs]
+    split
+    · exact evalSegs_of_noLoops t env w h.1
+    · exact evalSegs_of_noLoops e env w h.2
+  | .pair s1 s2, env, w, h => by
+    simp only [noLoops, Bool.and_eq_true] at h
+    simp only [evalSegs]
+    split
+    · exact evalSegs_of_noLoops s1 env w h.1
+    · rw [evalSegs_of_noLoops s1 env w h.1, evalSegs_of_noLoops s2 _ _ h.2]
+
+/-- Generic invariant-based upper bound on `iterSegs`: if each iteration's body has
+`bodySegs ≤ c` under `Inv`, then `iterSegs ≤ k * (c + 1) + 1`. -/
+theorem iterSegs_bound
+    (bodyEval : X86_64CallLinkSem.SlotEnv → World → X86_64CallLinkSem.SlotEnv × World × LoopCtrl)
+    (bodySegs : X86_64CallLinkSem.SlotEnv → World → Nat)
+    (it c : Nat) (Inv : X86_64CallLinkSem.SlotEnv → World → Prop)
+    (hstep : ∀ base env w, Inv env w →
+      bodySegs env w ≤ c ∧
+      ((bodyEval env w).2.2 = .cont →
+        Inv (X86_64CallLinkSem.updateSlot (bodyEval env w).1 it (BitVec.ofNat 64 base + 1#64)) (bodyEval env w).2.1)) :
+    ∀ (base k : Nat) (env : X86_64CallLinkSem.SlotEnv) (w : World), Inv env w →
+      iterSegs bodyEval bodySegs it base k env w ≤ k * (c + 1) + 1
+  | _, 0, _, _, _ => by simp [iterSegs]
+  | base, k + 1, env, w, hinv => by
+    obtain ⟨hb, hnext⟩ := hstep base env w hinv
+    simp only [iterSegs]
+    cases hc : (bodyEval env w).2.2 with
+    | brk =>
+      have : 0 ≤ k * (c + 1) := Nat.zero_le _
+      simp only [Nat.add_mul, Nat.one_mul]
+      omega
+    | cont =>
+      have ih := iterSegs_bound bodyEval bodySegs it c Inv hstep (base + 1) k
+        (X86_64CallLinkSem.updateSlot (bodyEval env w).1 it (BitVec.ofNat 64 base + 1#64))
+        (bodyEval env w).2.1 (hnext hc)
+      simp only [Nat.add_mul, Nat.one_mul]
+      omega
+
+/-- Any loop whose body contains no inner loops executes at most `k + 1` sync segments
+over `k` iterations (including early break or normal exit). -/
+theorem iterSegs_of_noLoops {body : SWBreakStmt} (h : noLoops body = true) (it base k : Nat)
+    (env : X86_64CallLinkSem.SlotEnv) (w : World) :
+    iterSegs (evalSWBreakStmt [] body) (evalSegs body) it base k env w ≤ k + 1 := by
+  have hb := iterSegs_bound (evalSWBreakStmt [] body) (evalSegs body) it 0 (fun _ _ => True)
+    (fun _ e w' _ => ⟨by rw [evalSegs_of_noLoops body e w' h]; exact Nat.le_refl 0, fun _ => trivial⟩)
+    base k env w trivial
+  simpa using hb
 
 end NobleNative.Refine

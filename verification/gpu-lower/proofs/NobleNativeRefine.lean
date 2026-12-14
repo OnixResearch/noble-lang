@@ -395,11 +395,13 @@ def wrOK (seeds : List (E × Nat)) : (Nat × E × Nat) × (E × Nat × E) → Bo
 def writesOK (ps : PS) (S : St) : Bool :=
   S.writes.length == ps.stores.length && (S.writes.zip ps.stores).all (wrOK ps.seedS)
 
-/-- The path reaches `pc` where `live` sit in their locations. -/
+/-- The path reaches `pc` within at most `codes.length` fragments, where `live`
+sit in their locations. -/
 def syncTo (L : Layout) (codes : List Code) (H : Hints) (ps : PS) (pc : Nat) (live : List Nat) : Bool :=
   match discover (fun q => runTo L codes q pc runFuel 0 q.start)
       (ps.seedL.length + ps.seedS.length + 2) ps with
-  | some (q, (_, S)) =>
+  | some (q, (m, S)) =>
+    decide (m ≤ codes.length) &&
     S.obls.length == q.facts.length &&
     (S.obls.zip q.facts).all (fun p => oblOK p.1 p.2) &&
     S.stack.all (fun p => L.top < p.1) &&
@@ -571,5 +573,14 @@ def validate (L : Layout) (codes : List Code) (H : Hints) (src : SWBreakProg) (f
    | some b => epiOK L (H.loc src.retSlot) b.ops
    | none => false) &&
   walk L codes H src.retSlot fuel none [src.body] .done entryPS
+
+/-- Strictly bound validation: compiles `L.image` via `compileImageStrict` against
+`loaderBytes` (rejecting undecodable bytes, displaced/duplicate offsets, bad jump
+targets, extra trailing executable bytes, and loader-byte mismatches), then runs
+`validate` on the strictly compiled program. -/
+def validateBound (L : Layout) (loaderBytes : List UInt8) (H : Hints) (src : SWBreakProg) (fuel : Nat) : Bool :=
+  match compileImageStrict loaderBytes L.image with
+  | some codes => validate L codes H src fuel
+  | none => false
 
 end NobleNative.Refine

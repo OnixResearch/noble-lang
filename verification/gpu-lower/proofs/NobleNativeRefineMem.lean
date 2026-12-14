@@ -20,13 +20,98 @@ def CallMem (a : Call) (mem : SMem) : Prop :=
 
 /-- The native heap holds, for each held byte, the source byte at its
 address; it holds exactly the bytes the caller initialized or `init` marks
-written. -/
-structure MemRel (a : Call) (init : Nat → Bool) (mem : SMem) (heap : Buf) : Prop where
+written; unwritten bytes and read-only regions remain unchanged from entry
+memory `mem0` and `a.heap0`; and source addresses outside all writable regions
+remain unchanged from `mem0`. -/
+structure MemRel (a : Call) (wrMask : Nat → Bool) (mem0 mem : SMem) (heap : Buf) : Prop where
   bytes : ∀ j o wr b, locate a.regions 0 j 1 = some (o, wr) → heap[o]? = some (some b) → mem (w j) = b
-  init : ∀ i, i < heap.size → (heap[i]?.join.isSome = (init i || (a.heap0[i]?.join).isSome))
+  init : ∀ i, i < heap.size → (heap[i]?.join.isSome = (wrMask i || (a.heap0[i]?.join).isSome))
+  unwritten_heap : ∀ i, i < heap.size → wrMask i = false → heap[i]? = a.heap0[i]?
+  ro_unwritten : ∀ j o, locate a.regions 0 j 1 = some (o, false) → wrMask o = false
+  outside_writable_src : ∀ p, (∀ o, locate a.regions 0 p.toNat 1 ≠ some (o, true)) → mem p = mem0 p
+  unwritten_src : ∀ j o wr, locate a.regions 0 j 1 = some (o, wr) → wrMask o = false → mem (w j) = mem0 (w j)
 
-theorem CallMem.rel {a : Call} {mem : SMem} (h : CallMem a mem) : MemRel a (fun _ => false) mem a.heap0 :=
-  ⟨h, fun _ _ => by simp⟩
+theorem CallMem.rel {a : Call} {mem0 : SMem} (h : CallMem a mem0) :
+    MemRel a (fun _ => false) mem0 mem0 a.heap0 :=
+  ⟨h, fun _ _ => by simp, fun _ _ _ => rfl, fun _ _ _ => rfl, fun _ _ => rfl, fun _ _ _ _ _ => rfl⟩
+
+/-- Caller-visible final-memory relation after a verified call returns:
+- Every held byte in every region agrees byte-for-byte with final source memory `memFin`.
+- Every byte initialized at entry or written during execution is held and equals `memFin`.
+- Every read-only region byte is preserved unchanged in both the native heap and `memFin`.
+- Every byte outside the write footprint (`init o = false`) is preserved unchanged in both
+  the native heap and `memFin`, and every address outside all writable regions is unchanged
+  in `memFin`.
+- Private stack-frame spill bytes (`[a.sp - L.frame, a.sp)`) are NOT claimed unchanged;
+  stack safety, return-slot integrity, and region/frame disjointness are separate obligations. -/
+structure FinalMem (a : Call) (init : Nat → Bool) (mem0 memFin : SMem) (heap : Buf) : Prop where
+  size : heap.size = total a.regions
+  agree : ∀ p b, callerVisibleMem a heap p = some b → memFin p = b
+  defined : ∀ p o wr, locate a.regions 0 p.toNat 1 = some (o, wr) →
+    (init o = true ∨ (a.heap0[o]?.join).isSome = true) →
+    callerVisibleMem a heap p = some (memFin p)
+  ro_heap : ∀ p o, locate a.regions 0 p.toNat 1 = some (o, false) →
+    callerVisibleMem a heap p = callerVisibleMem a a.heap0 p
+  unwritten_heap : ∀ p o wr, locate a.regions 0 p.toNat 1 = some (o, wr) →
+    init o = false → callerVisibleMem a heap p = callerVisibleMem a a.heap0 p
+  outside_writable_src : ∀ p, (∀ o, locate a.regions 0 p.toNat 1 ≠ some (o, true)) →
+    memFin p = mem0 p
+  unwritten_src : ∀ p o wr, locate a.regions 0 p.toNat 1 = some (o, wr) →
+    init o = false → memFin p = mem0 p
+
+private theorem w_of_toNat (p : W) : w p.toNat = p := by
+  apply BitVec.eq_of_toNat_eq
+  exact w_toNat p.toNat p.isLt
+
+theorem MemRel.toFinalMem {a : Call} {init : Nat → Bool} {mem0 memFin : SMem} {heap : Buf}
+    (hsz : heap.size = total a.regions) (hm : MemRel a init mem0 memFin heap) :
+    FinalMem a init mem0 memFin heap where
+  size := hsz
+  agree p b hcv := by
+    unfold callerVisibleMem at hcv
+    cases hloc : locate a.regions 0 p.toNat 1 with
+    | none => simp only [hloc] at hcv; cases hcv
+    | some ow =>
+      rcases ow with ⟨o, wr⟩
+      simp only [hloc] at hcv
+      cases hget : heap[o]? with
+      | none => simp only [hget] at hcv; cases hcv
+      | some opt =>
+        cases opt with
+        | none => simp only [hget] at hcv; cases hcv
+        | some b' =>
+          simp only [hget, Option.join_some] at hcv
+          cases hcv
+          have hb := hm.bytes p.toNat o wr b hloc hget
+          rwa [w_of_toNat] at hb
+  defined p o wr hloc hdef := by
+    have hr := locate_range a.regions 0 p.toNat 1 o wr hloc
+    have hin := hm.init o (by omega)
+    have htrue : (init o || (a.heap0[o]?.join).isSome) = true := by
+      rcases hdef with h | h <;> simp [h]
+    rw [htrue] at hin
+    cases hget : heap[o]? with
+    | none => rw [hget] at hin; cases hin
+    | some opt =>
+      cases opt with
+      | none => rw [hget] at hin; cases hin
+      | some b =>
+        have hb := hm.bytes p.toNat o wr b hloc hget
+        rw [w_of_toNat] at hb
+        simp only [callerVisibleMem, hloc, hget, Option.join_some, hb]
+  ro_heap p o hloc := by
+    have hr := locate_range a.regions 0 p.toNat 1 o false hloc
+    have hu := hm.ro_unwritten p.toNat o hloc
+    have heq := hm.unwritten_heap o (by omega) hu
+    simp only [callerVisibleMem, hloc, heq]
+  unwritten_heap p o wr hloc hinit := by
+    have hr := locate_range a.regions 0 p.toNat 1 o wr hloc
+    have heq := hm.unwritten_heap o (by omega) hinit
+    simp only [callerVisibleMem, hloc, heq]
+  outside_writable_src := hm.outside_writable_src
+  unwritten_src p o wr hloc hinit := by
+    have h := hm.unwritten_src p.toNat o wr hloc hinit
+    rwa [w_of_toNat] at h
 
 /-- The source memory a call presents: each initialized region byte at its
 address, zero elsewhere. -/
@@ -146,7 +231,7 @@ theorem readU64_bytes (mem : SMem) (p : W) :
 
 /-- A source load of held bytes inside one region reads the same value natively. -/
 theorem loadAt_src {L : Layout} {a : Call} (hv : valid L a = true) {s : Cpu} {init : Nat → Bool}
-    {mem : SMem} (hsz : s.heap.size = total a.regions) (hm : MemRel a init mem s.heap)
+    {mem0 mem : SMem} (hsz : s.heap.size = total a.regions) (hm : MemRel a init mem0 mem s.heap)
     {addr : W} {lw' : LoadWidth} {n : Nat} (hn : lw lw' = some n)
     (hf : loadFits a init addr n = true) :
     loadAt a s addr n = some (readLoadWidth mem addr lw') := by
@@ -196,18 +281,19 @@ theorem storeAt_src {a : Call} {s : Cpu} {addr : W} {n : Nat} (hf : storeFits a 
   storeAt_eq (storeFits_locate hf) v
 
 /-- A source store inside a writable region and the native write of the same
-bytes keep the relation; the written bytes become held. -/
+bytes keep the relation; the written bytes become held, while read-only regions
+and unwritten bytes remain preserved from `mem0` and `a.heap0`. -/
 theorem MemRel.store {L : Layout} {a : Call} (hv : valid L a = true) {init : Nat → Bool}
-    {mem : SMem} {scr : Buf} (hsz : scr.size = total a.regions) (hm : MemRel a init mem scr)
+    {mem0 mem : SMem} {scr : Buf} (hsz : scr.size = total a.regions) (hm : MemRel a init mem0 mem scr)
     {addr : W} {sw' : StoreWidth} {n : Nat} (hn : sw sw' = some n)
     (hf : storeFits a addr n = true) (v : W) :
     MemRel a (fun i => init i || (heapOff a addr n ≤ i && i < heapOff a addr n + n))
-      (writeStoreWidth mem addr sw' v) (writeBytes (heapOff a addr n) v n scr) := by
+      mem0 (writeStoreWidth mem addr sw' v) (writeBytes (heapOff a addr n) v n scr) := by
   have hloc := storeFits_locate hf
   generalize heapOff a addr n = o at hloc ⊢
   have hr := locate_range a.regions 0 addr.toNat n o true hloc
   have hfit := locate_fit a.regions 0 addr.toNat n o true (valid_fit hv) hloc
-  refine ⟨?_, ?_⟩
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
   · intro j o' wr' b hj hb
     by_cases hin : o ≤ o' ∧ o' < o + n
     · have hk : o' - o < n := by omega
@@ -248,5 +334,47 @@ theorem MemRel.store {L : Layout} {a : Call} (hv : valid L a = true) {init : Nat
       have : (o ≤ i && i < o + n) = false := by
         simp only [Bool.and_eq_false_iff, decide_eq_false_iff_not]; omega
       rw [this, Bool.or_false]
+  · intro i hi hinit
+    rw [writeBytes_size] at hi
+    simp only [Bool.or_eq_false_iff, Bool.and_eq_false_iff, decide_eq_false_iff_not] at hinit
+    have hold : (writeBytes o v n scr)[i]? = scr[i]? := by
+      rcases Nat.lt_or_ge i o with h | h
+      · exact writeBytes_get_of_lt _ v n scr i h
+      · exact writeBytes_get_of_le _ v n scr i (by omega)
+    rw [hold, hm.unwritten_heap i hi hinit.1]
+  · intro j o' hj
+    have hprev := hm.ro_unwritten j o' hj
+    have hnot : ¬ (o ≤ o' ∧ o' < o + n) := by
+      intro ⟨hlo, hhi⟩
+      have hk : o' - o < n := by omega
+      have hsub := locate_sub a.regions 0 addr.toNat n o true (o' - o) (valid_disjoint hv) hloc hk
+      rw [show o + (o' - o) = o' by omega] at hsub
+      have hjj := locate_inj a.regions 0 j _ o' false true hj hsub
+      rw [hjj, hsub] at hj
+      simp at hj
+    simp only [hprev, Bool.false_or, Bool.and_eq_false_iff, decide_eq_false_iff_not]
+    omega
+  · intro p hp
+    rw [store_other hn mem addr v p ?_]
+    · exact hm.outside_writable_src p hp
+    intro k hk he
+    have hpN : p.toNat = addr.toNat + k := by
+      rw [he, toNat_add_w (by omega)]
+    have hsub := locate_sub a.regions 0 addr.toNat n o true k (valid_disjoint hv) hloc hk
+    rw [← hpN] at hsub
+    exact hp (o + k) hsub
+  · intro j o' wr' hj hinit
+    simp only [Bool.or_eq_false_iff, Bool.and_eq_false_iff, decide_eq_false_iff_not] at hinit
+    rw [store_other hn mem addr v (w j) ?_]
+    · exact hm.unwritten_src j o' wr' hj hinit.1
+    intro k hk he
+    have hj1 := locate_fit a.regions 0 j 1 o' wr' (valid_fit hv) hj
+    have := congrArg BitVec.toNat he
+    rw [w_toNat j (by omega), toNat_add_w (by omega)] at this
+    subst this
+    have hsub := locate_sub a.regions 0 addr.toNat n o true k (valid_disjoint hv) hloc hk
+    rw [hj] at hsub
+    simp only [Option.some.injEq, Prod.mk.injEq] at hsub
+    omega
 
 end NobleNative.Refine

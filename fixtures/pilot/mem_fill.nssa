@@ -1,0 +1,13 @@
+// Writable-output pilot kernel for Step 3A final-memory & native-instruction bound proof.
+// Fills %out[0..%len) with byte (%val & 0xff) and returns %len.
+// %ro is a caller-visible read-only guard region (e.g. caller header/metadata) that
+// remains byte-for-byte unchanged across execution.
+@pre readable_const 0 8
+fn noble_mem_fill(buf.u8 %ro, buf.u8 %out, %len: i64, %val: i64) -> i64 {
+  %c255 = const 255
+  %byte = i64.and %val, %c255
+  for %i in 0..%len {
+    buf.store.u8 %out, %i, %byte
+  }
+  ret %len
+}

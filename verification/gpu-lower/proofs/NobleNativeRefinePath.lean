@@ -37,12 +37,12 @@ def Holds (L : Layout) (H : Hints) (s : Cpu) (k : Nat) (v : W) : Prop :=
   | .dead => False
 
 /-- At a sync point: the frame, the live slots in their locations, and the
-written scratch bytes. -/
-structure Sim (L : Layout) (H : Hints) (a : Call) (live : List Nat) (env : SEnv) (mem : SMem)
-    (init : Nat → Bool) (s : Cpu) : Prop where
+memory relation from entry memory `memBase` to current source memory `mem`. -/
+structure Sim (L : Layout) (H : Hints) (a : Call) (live : List Nat) (memBase : SMem)
+    (env : SEnv) (mem : SMem) (init : Nat → Bool) (s : Cpu) : Prop where
   saved : Saved L a s
   slots : ∀ k ∈ live, Holds L H s k (env k)
-  mem : MemRel a init mem s.heap
+  mem : MemRel a init memBase mem s.heap
 
 /-! ### Value indices -/
 
@@ -177,11 +177,11 @@ theorem initSt_ext (a : Call) (c : Ctx) (xs : List W) (n : Nat) (hn : n ≤ c.va
     exact initSt_ext a c xs n hn rest _ fun q hq => h q (List.mem_cons_of_mem _ hq)
 
 /-- Source stores and their native writes keep the memory relation. -/
-theorem applySt_rel {L : Layout} {a : Call} (hv : valid L a = true) (c : Ctx) :
+theorem applySt_rel {L : Layout} {a : Call} (hv : valid L a = true) (c : Ctx) {memBase : SMem} :
     ∀ (l : List (E × Nat × E)) (init : Nat → Bool) (mem : SMem) (scr : Buf),
-      scr.size = total a.regions → MemRel a init mem scr →
+      scr.size = total a.regions → MemRel a init memBase mem scr →
       (∀ q ∈ l, storeFits a (q.1.eval c) q.2.1 = true ∧ (q.2.1 = 1 ∨ q.2.1 = 8)) →
-      MemRel a (initSt a c l init) (applySt c l mem) (applyNat a c l scr)
+      MemRel a (initSt a c l init) memBase (applySt c l mem) (applyNat a c l scr)
   | [], _, _, _, _, hm, _ => hm
   | (ad, n, v) :: rest, init, mem, scr, hsz, hm, hq => by
     have h0 := hq (ad, n, v) (List.mem_cons_self ..)
@@ -575,13 +575,14 @@ theorem pops_spec (L : Layout) (a : Call) (hle : L.top ≤ a.sp.toNat) :
       ((popOps rs).foldl (step L a) s).r .rsp = a.sp - w (8*k) ∧
       (∀ r, r ≠ .rsp → ((popOps rs).foldl (step L a) s).r r = if r ∈ rs then a.regs r else s.r r) ∧
       ((popOps rs).foldl (step L a) s).stack = s.stack ∧ ((popOps rs).foldl (step L a) s).ok = s.ok ∧
-      ((popOps rs).foldl (step L a) s).returned = s.returned
+      ((popOps rs).foldl (step L a) s).returned = s.returned ∧
+      ((popOps rs).foldl (step L a) s).heap = s.heap
   | [], k, s, _, _, hsp, _ => by
     simp only [popOps, List.reverse_nil, List.map_nil, List.foldl_nil, List.length_nil, Nat.add_zero] at hsp ⊢
-    refine ⟨hsp, fun r _ => by simp, ?_, ?_, ?_⟩ <;> first | rfl | trivial
+    refine ⟨hsp, fun r _ => by simp, ?_, ?_, ?_, ?_⟩ <;> first | rfl | trivial
   | r :: rs, k, s, hr, hk, hsp, hst => by
     simp only [List.length_cons] at hk hsp
-    obtain ⟨r1, rr, rst, rok, rret⟩ := pops_spec L a hle rs (k+1) s
+    obtain ⟨r1, rr, rst, rok, rret, rheap⟩ := pops_spec L a hle rs (k+1) s
       (fun q hq => hr q (List.mem_cons_of_mem _ hq)) (by omega)
       (by rw [hsp]; congr 2; omega)
       (fun i h => by
@@ -589,11 +590,11 @@ theorem pops_spec (L : Layout) (a : Call) (hle : L.top ≤ a.sp.toNat) :
         rw [show 8*(k+(i+1)+1) = 8*(k+1+i+1) by omega, List.getElem_cons_succ] at this
         exact this)
     rw [popOps_cons, List.foldl_append, List.foldl_cons, List.foldl_nil]
-    generalize ht : (popOps rs).foldl (step L a) s = t at r1 rr rst rok rret
+    generalize ht : (popOps rs).foldl (step L a) s = t at r1 rr rst rok rret rheap
     have h0 : t.stack (8*(k+1)) = some (a.regs r) := by
       rw [rst]; have := hst 0 (by simp); simpa using this
     rw [pop_eq L a t r (k+1) (a.regs r) ⟨by omega, by omega⟩ r1 hle h0]
-    refine ⟨?_, ?_, rst, rok, rret⟩
+    refine ⟨?_, ?_, rst, rok, rret, rheap⟩
     · simp only [Nat.add_sub_cancel]
       by_cases hrr : Gpr.rsp = r
       · exact absurd hrr.symm (hr r (List.mem_cons_self ..))
@@ -604,8 +605,9 @@ theorem pops_spec (L : Layout) (a : Call) (hle : L.top ≤ a.sp.toNat) :
       · simp only [updateReg, beq_iff_eq, hqr, ↓reduceIte, hq, List.mem_cons, false_or]
         exact rr q hq
 
-/-- After the epilogue: returned with the frame restored and `v` in `rax`. -/
-structure Returned (a : Call) (v : W) (u : Cpu) : Prop where
+/-- After the epilogue: returned with the frame restored, `v` in `rax`, and the
+caller-visible final-memory relation `FinalMem a init mem0 memFin u.heap`. -/
+structure Returned (a : Call) (v : W) (mem0 memFin : SMem) (init : Nat → Bool) (u : Cpu) : Prop where
   ok : u.ok = true
   ret : u.returned = some (readMem64Le a.stackMem0 a.sp)
   rax : u.r .rax = v
@@ -616,21 +618,24 @@ structure Returned (a : Call) (v : W) (u : Cpu) : Prop where
   r13 : u.r .r13 = a.regs .r13
   r14 : u.r .r14 = a.regs .r14
   r15 : u.r .r15 = a.regs .r15
+  mem : FinalMem a init mem0 memFin u.heap
 
 /-- The pops and `ret` from the saved registers' slots, with `rbp` restored. -/
-theorem pops_ret (L : Layout) (a : Call) (t : Cpu) (v : W) (hle : L.top ≤ a.sp.toNat)
+theorem pops_ret (L : Layout) (a : Call) (t : Cpu) (v : W) {mem0 memFin : SMem} {init : Nat → Bool}
+    (hle : L.top ≤ a.sp.toNat)
     (hsv : L.saved.all calleeSaved.contains = true) (hok : t.ok = true)
     (hsp : t.r .rsp = a.sp - w (8*L.saved.length)) (hbp : t.r .rbp = a.regs .rbp)
     (hpushed : ∀ i (h : i < L.saved.length), t.stack (8*(i+1)) = some (a.regs L.saved[i]))
-    (hkeep : ∀ r ∈ unsaved L, t.r r = a.regs r) (hrax : t.r .rax = v) :
-    Returned a v ((popOps L.saved ++ [Inst.reg .ret]).foldl (step L a) t) := by
+    (hkeep : ∀ r ∈ unsaved L, t.r r = a.regs r) (hrax : t.r .rax = v)
+    (hmem : FinalMem a init mem0 memFin t.heap) :
+    Returned a v mem0 memFin init ((popOps L.saved ++ [Inst.reg .ret]).foldl (step L a) t) := by
   have hne : ∀ r ∈ L.saved, r ≠ .rsp ∧ r ≠ .rbp ∧ r ≠ .rax := fun r hr =>
     calleeSaved_ne (List.all_eq_true.mp hsv r hr)
-  obtain ⟨r1, rr, _, rok, _⟩ := pops_spec L a hle L.saved 0 t (fun r hr => (hne r hr).1)
+  obtain ⟨r1, rr, _, rok, _, rheap⟩ := pops_spec L a hle L.saved 0 t (fun r hr => (hne r hr).1)
     (by unfold Layout.pushes; omega) (by rw [hsp]; simp)
     (fun i h => by rw [show 8*(0+i+1) = 8*(i+1) by omega]; exact hpushed i h)
   rw [List.foldl_append, List.foldl_cons, List.foldl_nil]
-  generalize ht : (popOps L.saved).foldl (step L a) t = u at r1 rr rok
+  generalize ht : (popOps L.saved).foldl (step L a) t = u at r1 rr rok rheap
   have hsp0 : u.r .rsp = a.sp := by rw [r1]; simp
   have hreg : ∀ r ∈ calleeSaved, u.r r = a.regs r := by
     intro r hr
@@ -657,11 +662,16 @@ theorem pops_ret (L : Layout) (a : Call) (t : Cpu) (v : W) (hle : L.top ≤ a.sp
   · rw [hfin .r13 (by simp)]; exact hreg .r13 (by simp [calleeSaved])
   · rw [hfin .r14 (by simp)]; exact hreg .r14 (by simp [calleeSaved])
   · rw [hfin .r15 (by simp)]; exact hreg .r15 (by simp [calleeSaved])
+  · show FinalMem a init mem0 memFin (step L a u (.reg .ret)).heap
+    simp only [step, regOp, put, rheap]
+    exact hmem
 
 /-- The epilogue after the return value is in `rax`. -/
-theorem tail_ops (L : Layout) (a : Call) (ops : List Inst) (t : Cpu) (v : W) (hv : valid L a = true)
+theorem tail_ops (L : Layout) (a : Call) (ops : List Inst) (t : Cpu) (v : W)
+    {mem0 memFin : SMem} {init : Nat → Bool} (hv : valid L a = true)
     (hsv : L.saved.all calleeSaved.contains = true) (htail : tailOK L ops = true)
-    (hs : Saved L a t) (hrax : t.r .rax = v) : Returned a v (ops.foldl (step L a) t) := by
+    (hs : Saved L a t) (hrax : t.r .rax = v) (hmem : FinalMem a init mem0 memFin t.heap) :
+    Returned a v mem0 memFin init (ops.foldl (step L a) t) := by
   have hle := valid_frame hv
   have htop : L.top ≤ a.sp.toNat := by unfold Layout.frame at hle; omega
   unfold tailOK at htail
@@ -671,7 +681,7 @@ theorem tail_ops (L : Layout) (a : Call) (ops : List Inst) (t : Cpu) (v : W) (hv
     have hfr : L.frame = 8 * L.saved.length := by
       simp [Layout.frame, Layout.top, Layout.pushes, hl]
     refine pops_ret L a t v htop hsv hs.ok (by rw [hs.sp, hfr]) (by rw [hs.bp]; simp [hl])
-      hs.pushed hs.keep hrax
+      hs.pushed hs.keep hrax hmem
   · simp only [hl, ↓reduceIte] at htail
     split at htail
     · rename_i i rest
@@ -698,6 +708,7 @@ theorem tail_ops (L : Layout) (a : Call) (ops : List Inst) (t : Cpu) (v : W) (hv
         have h1 := mem_unsaved hr
         simp [updateReg, arith, put, h1.1, h1.2.1, hs.keep r hr]
       · simp [updateReg, arith, put, hrax]
+      · exact hmem
     · cases htail
 
 theorem Saved.put_rax {L : Layout} {a : Call} {t : Cpu} (hs : Saved L a t) (v : W) :
@@ -711,10 +722,12 @@ theorem Saved.put_rax {L : Layout} {a : Call} {t : Cpu} (hs : Saved L a t) (v : 
   keep r hr := by simp [put, updateReg, (mem_unsaved hr).2.2, hs.keep r hr]
   size := hs.size
 
-theorem epi_ops (L : Layout) (a : Call) (H : Hints) (ret : Nat) (ops : List Inst) (v : W) (t : Cpu)
+theorem epi_ops (L : Layout) (a : Call) (H : Hints) (ret : Nat) (ops : List Inst) (v : W)
+    {mem0 memFin : SMem} {init : Nat → Bool} (t : Cpu)
     (p : Nat) (hv : valid L a = true) (hsv : L.saved.all calleeSaved.contains = true)
-    (hops : epiOK L (H.loc ret) ops = true) (hs : Saved L a t) (hh : Holds L H t ret v) :
-    Returned a v (ops.foldl (step L a) {t with pc := p}) := by
+    (hops : epiOK L (H.loc ret) ops = true) (hs : Saved L a t) (hh : Holds L H t ret v)
+    (hmem : FinalMem a init mem0 memFin t.heap) :
+    Returned a v mem0 memFin init (ops.foldl (step L a) {t with pc := p}) := by
   have hs' : Saved L a {t with pc := p} :=
     ⟨hs.ok, hs.live, hs.sp, hs.bp, hs.pushed, hs.rbp, hs.keep, hs.size⟩
   unfold Holds at hh
@@ -741,7 +754,7 @@ theorem epi_ops (L : Layout) (a : Call) (H : Hints) (ret : Nat) (ops : List Inst
         ↓reduceIte, hd', readSlot, hin, Cpu.slot, hsd, Option.isSome_some, Option.getD_some]
       simp [requireB, hs.ok]
     rw [hstep]
-    exact tail_ops L a rest _ v hv hsv htail (hs'.put_rax v) (by simp [put])
+    exact tail_ops L a rest _ v hv hsv htail (hs'.put_rax v) (by simp [put]) hmem
   · rename_i r q rest heq
     rw [heq] at hh
     simp only [Bool.and_eq_true, beq_iff_eq] at hops
@@ -750,18 +763,18 @@ theorem epi_ops (L : Layout) (a : Call) (H : Hints) (ret : Nat) (ops : List Inst
     have hstep : step L a {t with pc := p} (.reg (.movRR .rax r)) = put {t with pc := p} .rax v := by
       simp only [step, regOp]; rw [← hh]
     rw [hstep]
-    exact tail_ops L a rest _ v hv hsv htail (hs'.put_rax v) (by simp [put])
+    exact tail_ops L a rest _ v hv hsv htail (hs'.put_rax v) (by simp [put]) hmem
   · cases hops
 
 /-! ### The invariant along a path -/
 
 /-- `ps` describes the concrete path from `c.s`, where the source memory is
-`mem0` and `init0` marks the written scratch bytes, to the source state
-`env`, `mem`, `init`. -/
-structure Cons (L : Layout) (H : Hints) (a : Call) (ps : PS) (c : Ctx) (mem0 : SMem)
+`mem0` (from entry memory `memBase`) and `init0` marks the written scratch bytes,
+to the source state `env`, `mem`, `init`. -/
+structure Cons (L : Layout) (H : Hints) (a : Call) (ps : PS) (c : Ctx) (memBase mem0 : SMem)
     (init0 : Nat → Bool) (env : SEnv) (mem : SMem) (init : Nat → Bool) : Prop where
   saved : Saved L a c.s
-  rel0 : MemRel a init0 mem0 c.s.heap
+  rel0 : MemRel a init0 memBase mem0 c.s.heap
   known : ∀ k ∈ ps.known, (c.s.stack k).isSome = true
   vlen : c.vals.length = ps.loads.length
   vals : ∀ k e, lookup k ps.env = some e → e.eval c = env k ∧ ebnd ps.loads.length e
@@ -789,10 +802,10 @@ def offsOf (a : Call) (c : Ctx) (seeds : List (E × Nat)) : List Nat :=
 /-- The executor's context for a path: its store offsets. -/
 def runCtx (a : Call) (ps : PS) (c : Ctx) : Ctx := {c with offs := offsOf a c ps.seedS}
 
-theorem Cons.reseed {L : Layout} {H : Hints} {a : Call} {ps q : PS} {c : Ctx} {mem0 mem : SMem}
-    {init0 init : Nat → Bool} {env : SEnv} (hc : Cons L H a ps c mem0 init0 env mem init)
+theorem Cons.reseed {L : Layout} {H : Hints} {a : Call} {ps q : PS} {c : Ctx} {memBase mem0 mem : SMem}
+    {init0 init : Nat → Bool} {env : SEnv} (hc : Cons L H a ps c memBase mem0 init0 env mem init)
     (hs : SeedOK q) (eq : q = {ps with seedL := q.seedL, seedS := q.seedS}) :
-    Cons L H a q c mem0 init0 env mem init := by
+    Cons L H a q c memBase mem0 init0 env mem init := by
   obtain ⟨sv, m0, kn, vl, vs, ld, _, st, gh, sb, fc⟩ := hc
   have e1 : q.known = ps.known := by rw [eq]
   have e2 : q.loads = ps.loads := by rw [eq]
@@ -804,8 +817,8 @@ theorem Cons.reseed {L : Layout} {H : Hints} {a : Call} {ps q : PS} {c : Ctx} {m
     by rw [e5, e2]; exact fc⟩
 
 /-- The executor's environment for a path. -/
-theorem Cons.env {L : Layout} {H : Hints} {a : Call} {ps : PS} {c : Ctx} {mem0 mem : SMem}
-    {init0 init : Nat → Bool} {env : SEnv} (hc : Cons L H a ps c mem0 init0 env mem init) :
+theorem Cons.env {L : Layout} {H : Hints} {a : Call} {ps : PS} {c : Ctx} {memBase mem0 mem : SMem}
+    {init0 init : Nat → Bool} {env : SEnv} (hc : Cons L H a ps c memBase mem0 init0 env mem init) :
     Env L a (runCtx a ps c) ps.known ps.seedL ps.seedS where
   bp hl := by show c.s.r .rbp = _; rw [hc.saved.bp]; simp [hl]
   sp := hc.saved.sp
@@ -1000,18 +1013,20 @@ theorem pro_pc (L : Layout) (a : Call) (b : Code) (hpro : proOK L b.ops = true) 
       exact pushOps_pc L a L.saved _
     · cases hframe
 
-/-- A path that `syncTo` accepts reaches `pc` with `live` in their locations. -/
+/-- A path that `syncTo` accepts reaches `pc` within `codes.length` fragments,
+with `live` in their locations and the memory relation preserved from `memBase`. -/
 theorem syncTo_sound {L : Layout} {codes : List Code} {H : Hints} {a : Call}
     (hprog : program L = codes) (hv : valid L a = true)
     {ps : PS} {pc : Nat} {live : List Nat} (h : syncTo L codes H ps pc live = true)
-    {c : Ctx} {mem0 mem : SMem} {init0 init : Nat → Bool} {env : SEnv}
-    (hc : Cons L H a ps c mem0 init0 env mem init) (hb : Begin L codes a ps c) :
-    ∃ n t, Path L a n (pstart a ps c) t ∧ t.pc = pc ∧ Sim L H a live env mem init t := by
+    {c : Ctx} {memBase mem0 mem : SMem} {init0 init : Nat → Bool} {env : SEnv}
+    (hc : Cons L H a ps c memBase mem0 init0 env mem init) (hb : Begin L codes a ps c) :
+    ∃ t, Path L a codes.length (pstart a ps c) t ∧ t.pc = pc ∧
+      Sim L H a live memBase env mem init t := by
   unfold syncTo at h
   split at h
   · rename_i q m S hdisc
     simp only [writesOK, Bool.and_eq_true, beq_iff_eq, List.all_eq_true, decide_eq_true_eq] at h
-    obtain ⟨⟨⟨⟨⟨hlen, hobl⟩, hstk⟩, hkeep⟩, hlive⟩, hwlen, hw⟩ := h
+    obtain ⟨⟨⟨⟨⟨⟨hmle, hlen⟩, hobl⟩, hstk⟩, hkeep⟩, hlive⟩, hwlen, hw⟩ := h
     obtain ⟨hrun, hsq, eq⟩ := discover_spec _ ps q (m, S) hdisc hc.seeds
     have hcq := hc.reseed hsq eq
     have he : q.entry = ps.entry := by rw [eq]
@@ -1020,26 +1035,26 @@ theorem syncTo_sound {L : Layout} {codes : List Code} {H : Hints} {a : Call}
     have hO : ∀ o ∈ S.obls, o.Holds (runCtx a q c) :=
       obls_hold S.obls q.facts hlen hobl fun f hf => by
         rw [runCtx, eval_offs]; exact (hcq.facts f hf).1
-    obtain ⟨n, t, hp, rel, hpc⟩ : ∃ n t, Path L a n (pstart a ps c) t ∧ Rel L a (runCtx a q c) S t ∧
-        S.pc = pc := by
+    obtain ⟨t, hp, rel, hpc⟩ : ∃ t, Path L a codes.length (pstart a ps c) t ∧
+        Rel L a (runCtx a q c) S t ∧ S.pc = pc := by
       unfold Begin at hb
       unfold pstart
       cases hent : ps.entry with
       | false =>
         rw [hent] at hb
         simp only [Bool.false_eq_true, ite_false] at hb ⊢
-        obtain ⟨k, hk, _, hpc, _⟩ := runTo_spec runFuel 0 q.start S m (Or.inl (he.trans hent)) hrun
+        obtain ⟨k, hk, hm, hpc, _⟩ := runTo_spec runFuel 0 q.start S m (Or.inl (he.trans hent)) hrun
         have hst : q.start = start (runCtx a q c).s.pc q.dec := by
           show start q.pc0 q.dec = start c.s.pc q.dec
           rw [hp0, hb]
         rw [hst] at hk
         obtain ⟨t, hp, rel⟩ := run_sound envq hprog hcq.saved.ok hcq.saved.live hk hO
-        exact ⟨k, t, hp, rel, hpc⟩
+        exact ⟨t, hp.mono (by omega), rel, hpc⟩
       | true =>
         rw [hent] at hb
         simp only [ite_true] at hb ⊢
         obtain ⟨b, hb0, hpro, hs⟩ := hb
-        obtain ⟨b', S1, k, hb', h1, hk, _, hpc, _⟩ := runTo_entry (he.trans hent) hrun
+        obtain ⟨b', S1, k, hb', h1, hk, hm, hpc, _⟩ := runTo_entry (he.trans hent) hrun
         rw [hb0] at hb'
         cases hb'
         have hO1 : ∀ o ∈ S1.obls, o.Holds (runCtx a q c) := fun o ho =>
@@ -1047,8 +1062,8 @@ theorem syncTo_sound {L : Layout} {codes : List Code} {H : Hints} {a : Call}
         obtain ⟨t1, hp1, rel1⟩ := entry_step envq hprog hb0 hs (by rw [show (runCtx a q c).s = c.s
           from rfl, hs, pro_pc L a b hpro]) hcq.saved.ok hcq.saved.live h1 hO1
         obtain ⟨t, hp, rel⟩ := symRun_sound envq hprog k S1 S t1 rel1 hk hO
-        exact ⟨1 + k, t, hp1.cat hp, rel, hpc⟩
-    refine ⟨n, t, hp, rel.pc.trans hpc, ?_, ?_, ?_⟩
+        exact ⟨t, (hp1.cat hp).mono (by omega), rel, hpc⟩
+    refine ⟨t, hp, rel.pc.trans hpc, ?_, ?_, ?_⟩
     · exact Saved.run (c := runCtx a q c) hcq.saved rel (fun p hp => hstk p hp) hkeep
     · intro k hk
       exact slotOK_holds (hlive k hk) rel (fun k e he => by rw [runCtx, eval_offs]; exact (hcq.vals k e he).1)
