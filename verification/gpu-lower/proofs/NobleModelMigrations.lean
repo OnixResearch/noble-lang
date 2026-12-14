@@ -5522,37 +5522,42 @@ def clCalleeRegionCall (init : MemAbiInitState) : Call :=
   ⟨memAbiInitToRegs init, writeMem64Le init.mem0 init.rsp0 init.retAddr,
     [⟨addr, 8, false⟩], bytes8⟩
 
-/-- Concrete executor for `clCalleeLayout` on `NobleRegionMachine` (completely independent of
-caller flags `zf0/sf0/of0/cf0`, establishing `LinkedCalleeEntryFlagsInvariant` honestly!). -/
-def execClBridgedCallee (_bytes : List UInt8) (_writable : List MemRange) (fuel : Nat)
+/-- Concrete byte-checked executor for `clCalleeLayout` on `NobleRegionMachine` (strictly binds
+`bytes == clCalleeBytes` and is completely independent of caller flags `zf0/sf0/of0/cf0`,
+establishing `LinkedCalleeEntryFlagsInvariant` honestly!). -/
+def execClBridgedCallee (bytes : List UInt8) (_writable : List MemRange) (fuel : Nat)
     (init : MemAbiInitState) : Option MemAbiPostState :=
-  if fuel < 4 then none
-  else
-    let a := clCalleeRegionCall init
-    match execRegionInsns clCalleeLayout a 2 (entry a) with
-    | none => none
-    | some (u, insns) =>
-      if insns ≤ fuel then
-        match u.returned with
-        | none => none
-        | some rv =>
-          some {
-            rax := u.r .rax, rbx := u.r .rbx, rbp := u.r .rbp,
-            r12 := u.r .r12, r13 := u.r .r13, r14 := u.r .r14, r15 := u.r .r15,
-            rsp := u.r .rsp, retPc := rv,
-            flags := { zf := none, sf := none, of := none, cf := none },
-            mem := init.mem0
-          }
-      else none
+  if bytes == clCalleeBytes then
+    if fuel < 4 then none
+    else
+      let a := clCalleeRegionCall init
+      match execRegionInsns clCalleeLayout a 2 (entry a) with
+      | none => none
+      | some (u, insns) =>
+        if insns ≤ fuel then
+          match u.returned with
+          | none => none
+          | some rv =>
+            some {
+              rax := u.r .rax, rbx := u.r .rbx, rbp := u.r .rbp,
+              r12 := u.r .r12, r13 := u.r .r13, r14 := u.r .r14, r15 := u.r .r15,
+              rsp := u.r .rsp, retPc := rv,
+              flags := { zf := none, sf := none, of := none, cf := none },
+              mem := init.mem0
+            }
+        else none
+  else none
 
-def peakStackClBridgedCallee (_bytes : List UInt8) (_writable : List MemRange) (fuel : Nat)
+def peakStackClBridgedCallee (bytes : List UInt8) (_writable : List MemRange) (fuel : Nat)
     (init : MemAbiInitState) : Option Nat :=
-  if fuel < 4 then none
-  else
-    let a := clCalleeRegionCall init
-    match execRegionInsns clCalleeLayout a 2 (entry a) with
-    | none => none
-    | some (_, insns) => if insns ≤ fuel then some 0 else none
+  if bytes == clCalleeBytes then
+    if fuel < 4 then none
+    else
+      let a := clCalleeRegionCall init
+      match execRegionInsns clCalleeLayout a 2 (entry a) with
+      | none => none
+      | some (_, insns) => if insns ≤ fuel then some 0 else none
+  else none
 
 /-- Callee contract for `clCalleeLayout`: reads `[rdi + rcx]`, returns `readU64 mem (rdi + rcx) + rcx + 1`,
 preserves memory unchanged, exact step bound `4`, `calleeStackBytes = 0`. -/
@@ -5826,7 +5831,7 @@ theorem bridge_calllink_inst
       flags := { zf := none, sf := none, of := none, cf := none }, mem := init.mem0 }
   have hcExecEq : execClBridgedCallee clCalleeBytes writable 4 cInit = some cPost := by
     unfold execClBridgedCallee
-    dsimp only
+    simp only [beq_self_eq_true, ↓reduceIte]
     rw [hcExec.1]
     dsimp only
     rw [hcExec.2.2.2.2.2.2.2.2.2]
@@ -5908,5 +5913,219 @@ theorem bridge_calllink_inst
     simp only [calleeRet, BitVec.add_assoc]; rfl
   exact ⟨rfl, hct, ⟨s7, none⟩, htrStrict, htrBase, htrLB, htrLBR, rfl, hraxSum,
     rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, Nat.le_refl 32, fun _ => rfl⟩
+
+/-! ============================================================================
+    SECTION 4: P2 #4 Closure — Byte-Tamper Negative Control & Constructive
+               Non-Vacuity Witnesses (`RegAlloc`, `StoreWorld`, `CallLink`)
+    ============================================================================ -/
+
+/-- 1-bit tampered copy of `clCalleeBytes` (flips bit 0 of byte 0: `0x48 -> 0x49`). -/
+def clCalleeBytesTampered : List UInt8 :=
+  match clCalleeBytes with
+  | b :: rest => (b ^^^ 1) :: rest
+  | [] => [1]
+
+/-- General fail-closed byte-binding check: passing ANY `bytes ≠ clCalleeBytes` causes BOTH
+`execClBridgedCallee` and `peakStackClBridgedCallee` to return `none`. -/
+theorem execClBridgedCallee_rejects_ne_bytes
+    {bytes : List UInt8} (hne : bytes ≠ clCalleeBytes)
+    (writable : List MemRange) (fuel : Nat) (init : MemAbiInitState) :
+    execClBridgedCallee bytes writable fuel init = none ∧
+    peakStackClBridgedCallee bytes writable fuel init = none := by
+  have hbeq : (bytes == clCalleeBytes) = false := beq_eq_false_iff_ne.mpr hne
+  simp [execClBridgedCallee, peakStackClBridgedCallee, hbeq]
+
+/-- **Fail-Closed Negative Control (`neg_cl_bridged_callee_byte_tamper_rejected`):**
+Mutating 1 bit of byte 0 of `clCalleeBytes` preserves length (`11 B`) yet causes BOTH
+`execClBridgedCallee` and `peakStackClBridgedCallee` to fail closed (`none`) for EVERY
+`writable`, `fuel`, and `init`! -/
+theorem neg_cl_bridged_callee_byte_tamper_rejected
+    (writable : List MemRange) (fuel : Nat) (init : MemAbiInitState) :
+    clCalleeBytesTampered ≠ clCalleeBytes ∧
+    clCalleeBytesTampered.length = clCalleeBytes.length ∧
+    execClBridgedCallee clCalleeBytesTampered writable fuel init = none ∧
+    peakStackClBridgedCallee clCalleeBytesTampered writable fuel init = none := by
+  have hne : clCalleeBytesTampered ≠ clCalleeBytes := by decide
+  have hlen : clCalleeBytesTampered.length = clCalleeBytes.length := by decide
+  obtain ⟨he, hp⟩ := execClBridgedCallee_rejects_ne_bytes hne writable fuel init
+  exact ⟨hne, hlen, he, hp⟩
+
+/-- Concrete register file witnessing Model 2 (`bridge_regalloc_inst_spilling_leaf`):
+8-byte read-only input at `0x2000`, 8-byte writable output at `0x3000`, `rdx = 7`, `rcx = 0`,
+16-byte aligned entry `rsp = 0x8008`. -/
+def raWitnessRegs : RegFile := fun r => match r with
+  | .rdi => 0x2000#64
+  | .rsi => 0x3000#64
+  | .rdx => 7#64
+  | .rcx => 0#64
+  | .rsp => 0x8008#64
+  | _ => 0x100#64
+
+def raWitnessRo : Array UInt8 := #[0x23, 0, 0, 0, 0, 0, 0, 0]
+def raWitnessOut : Buf := Array.replicate 8 none
+
+private theorem valid_stackMem0_irrel (L : Layout) (regs : RegFile) (s1 s2 : Mem)
+    (rs : List Region) (h0 : Buf) :
+    valid L ⟨regs, s1, rs, h0⟩ = valid L ⟨regs, s2, rs, h0⟩ := rfl
+
+private theorem raWitness_valid (stackMem0 : Mem) :
+    valid raSpillLayout ⟨raWitnessRegs, stackMem0,
+      [⟨raWitnessRegs .rdi, raWitnessRo.size, false⟩,
+       ⟨raWitnessRegs .rsi, raWitnessOut.size, true⟩],
+      raWitnessRo.map some ++ raWitnessOut⟩ = true := by
+  rw [valid_stackMem0_irrel _ _ _ (fun _ => 0x55)]
+  decide +kernel
+
+/-- **Constructive Non-Vacuity Witness (`bridge_regalloc_inst_nonvacuous`):**
+For arbitrary initial stack memory `stackMem0 : Mem` and arbitrary initial `flags0 : X86Flags`,
+exhibits concrete valid `Call` and `CallMem` satisfying ALL hypotheses of
+`bridge_regalloc_inst_spilling_leaf` and producing a halting verified `ExecX86StrictFlags` +
+`execX86` run with `rax = readU64 mem0 0x2000 + 7` and intact return slot `readMem64Le stackMem0 0x8008`. -/
+theorem bridge_regalloc_inst_nonvacuous (stackMem0 : Mem) (flags0 : X86Flags) :
+    let a : Call := ⟨raWitnessRegs, stackMem0,
+      [⟨raWitnessRegs .rdi, raWitnessRo.size, false⟩,
+       ⟨raWitnessRegs .rsi, raWitnessOut.size, true⟩],
+      raWitnessRo.map some ++ raWitnessOut⟩
+    let mem0 : Mem := memOf a
+    let stS0 := mkRegAllocEntryState raSpillLayout a mem0
+    let st0 : RegAllocState :=
+      { regs := stS0.regs, flags := flags0, pc := 0, mem := stS0.mem, halted := false, steps := 0 }
+    valid raSpillLayout a = true ∧
+    CallMem a mem0 ∧
+    ∃ stSFin stFin,
+      execX86StrictFlags raSpillImage 15 stS0 = some stSFin ∧
+      execX86 raSpillImage 15 st0 = some stFin ∧
+      raStatesAgree stFin stSFin ∧
+      stFin.halted = true ∧
+      stFin.steps = 15 ∧
+      stFin.regs .rax = readU64 mem0 (raWitnessRegs .rdi) + 7#64 ∧
+      stFin.regs .rsp = raWitnessRegs .rsp ∧
+      readMem64Le stFin.mem (raWitnessRegs .rsp) = readMem64Le stackMem0 (raWitnessRegs .rsp) ∧
+      readU64 (unifiedToHeapMem a.sp raSpillLayout.frame mem0 stFin.mem) (raWitnessRegs .rsi) =
+        readU64 mem0 (raWitnessRegs .rdi) + 7#64 := by
+  intro a mem0 stS0 st0
+  have hv : valid raSpillLayout a = true := raWitness_valid stackMem0
+  have hcm : CallMem a mem0 := memOf_callMem hv
+  obtain ⟨stSFin, stFin, hS, hB, hag, hhalt, hsteps, hrax, _, _, _, _, _, _, hrsp, hret, hout, _⟩ :=
+    bridge_regalloc_inst_spilling_leaf raWitnessRegs stackMem0 mem0 flags0
+      raWitnessRo raWitnessOut rfl rfl rfl hv hcm
+  exact ⟨hv, hcm, stSFin, stFin, hS, hB, hag, hhalt, hsteps, hrax, hrsp, hret, hout⟩
+
+/-- Concrete register file witnessing Model 3 (`bridge_storeworld_inst`):
+8-byte writable buffer at `0x2000`, `rcx = 0`, 16-byte aligned entry `rsp = 0x8008`. -/
+def swWitnessRegs : RegFile := fun r => match r with
+  | .rdi => 0x2000#64
+  | .rcx => 0#64
+  | .rsp => 0x8008#64
+  | _ => 0x100#64
+
+def swWitnessBuf : Array UInt8 := #[0x2a, 0, 0, 0, 0, 0, 0, 0]
+
+private theorem swWitness_valid (stackMem0 : Mem) :
+    valid swInstLayout ⟨swWitnessRegs, stackMem0,
+      [⟨swWitnessRegs .rdi, swWitnessBuf.size, true⟩],
+      swWitnessBuf.map some⟩ = true := by
+  rw [valid_stackMem0_irrel _ _ _ (fun _ => 0x55)]
+  decide +kernel
+
+/-- **Constructive Non-Vacuity Witness (`bridge_storeworld_inst_nonvacuous`):**
+For arbitrary initial stack memory `stackMem0 : Mem` and universal adversarial `havoc`,
+exhibits concrete valid `Call` and `CallMem` satisfying ALL hypotheses of `bridge_storeworld_inst`
+and producing halting verified executions across ALL FOUR `X86_64StoreWorldSem` relations! -/
+theorem bridge_storeworld_inst_nonvacuous (stackMem0 : Mem) (havoc : Nat → CallerSavedHavoc) :
+    let a : Call := ⟨swWitnessRegs, stackMem0,
+      [⟨swWitnessRegs .rdi, swWitnessBuf.size, true⟩],
+      swWitnessBuf.map some⟩
+    let mem0 : Mem := memOf a
+    let st0 := mkCallLinkEntryState a mem0 32
+    let expected := swInstSpec (readU64 mem0 (swWitnessRegs .rdi))
+    valid swInstLayout a = true ∧
+    CallMem a mem0 ∧
+    ∃ insns stFin,
+      insns ≤ 12 ∧
+      ExecStoreWorldStrictFlags swInstImage (fun _ => none) havoc insns st0 stFin ∧
+      ExecStoreWorld swInstImage (fun _ => none) havoc insns st0.base stFin.base ∧
+      ExecStoreWorldLinkedStrictFlags swInstImage [] havoc insns st0 stFin ∧
+      ExecStoreWorldLinked swInstImage [] havoc insns st0.base stFin.base ∧
+      stFin.base.halted = true ∧
+      stFin.base.rax = expected ∧
+      stFin.base.rsp = swWitnessRegs .rsp + 8#64 ∧
+      stFin.base.retPc = readMem64Le stackMem0 (swWitnessRegs .rsp) ∧
+      stFin.base.mem (swWitnessRegs .rdi) = expected.toNat.toUInt8 := by
+  intro a mem0 st0 expected
+  have hv : valid swInstLayout a = true := swWitness_valid stackMem0
+  have hcm : CallMem a mem0 := memOf_callMem hv
+  obtain ⟨insns, stFin, hinsns, h1, h2, h3, h4, hhalt, hrax, _, _, _, _, _, _, hrsp, hret, _, hmem, _⟩ :=
+    bridge_storeworld_inst swWitnessRegs stackMem0 mem0 havoc swWitnessBuf 32 rfl rfl (Nat.le_refl 32) hv hcm
+  exact ⟨hv, hcm, insns, stFin, hinsns, h1, h2, h3, h4, hhalt, hrax, hrsp, hret, hmem⟩
+
+/-- Concrete `MemAbiInitState` witnessing Model 4 (`bridge_calllink_inst`):
+16-byte readable region `[0x2000, 0x2010)`, `rdi = 0x2000`, `rcx = 8` (reading `[0x2008, 0x2010)`),
+16-byte aligned entry `rsp0 = 0x8008`, non-trivial initial memory `[0x2008] = 0x10`. -/
+def clWitnessInit : MemAbiInitState where
+  rdi      := 0x2000#64
+  rsi      := 0x3000#64
+  rdx      := 0#64
+  rcx      := 8#64
+  rax0     := 0#64
+  rbx0     := 0x1111#64
+  rbp0     := 0x2222#64
+  r8_0     := 0#64
+  r9_0     := 0#64
+  r10_0    := 0#64
+  r11_0    := 0#64
+  r12_0    := 0x3333#64
+  r13_0    := 0x4444#64
+  r14_0    := 0x5555#64
+  r15_0    := 0x6666#64
+  zf0      := none
+  sf0      := none
+  of0      := none
+  cf0      := none
+  rsp0     := 0x8008#64
+  retAddr  := 0xdeadbeef#64
+  mem0     := fun a => if a == 0x2008#64 then 0x10 else 0
+  readable := [(0x2000#64, 16#64)]
+
+def clWitnessWritable : List MemRange := [(0x3000#64, 16#64)]
+
+private theorem clWitness_pre :
+    clWitnessInit.rsp0.toNat % 16 = 8 ∧
+    clCalleeContract.precond clWitnessInit.rdi clWitnessInit.rsi clWitnessInit.rdx clWitnessInit.rcx
+      clWitnessInit.mem0 clWitnessInit.readable clWitnessWritable := by
+  refine ⟨by decide, ?_, ?_⟩
+  · unfold clWitnessInit inAnyRangeSpanB inRangeSpanB; decide
+  · unfold clWitnessInit; decide
+
+/-- **Constructive Non-Vacuity Witness (`bridge_calllink_inst_nonvacuous`):**
+For arbitrary initial stack memory `stackMem0 : Mem` and universal adversarial `havoc`,
+exhibits concrete `clWitnessInit` and `clWitnessWritable` satisfying ALL entry hypotheses of
+`bridge_calllink_inst` and producing halting verified linked executions across ALL FOUR
+`X86_64CallLinkSem` relations with exact inclusive native-instruction total `11` and concrete
+return value `rax = 0x10 + 8 + 2 = 0x1a`! -/
+theorem bridge_calllink_inst_nonvacuous (stackMem0 : Mem) (havoc : Nat → CallerSavedHavoc) :
+    let linkEnv := mkLinkEnv [clPlacedCallee.toLinkEntry]
+    let st0 : StrictCallLinkState := ⟨initCallLinkState clWitnessInit clWitnessWritable 32 stackMem0, none⟩
+    clWitnessInit.rsp0.toNat % 16 = 8 ∧
+    clCalleeContract.precond clWitnessInit.rdi clWitnessInit.rsi clWitnessInit.rdx clWitnessInit.rcx
+      clWitnessInit.mem0 clWitnessInit.readable clWitnessWritable ∧
+    CalleeTableCorresp clLinkedImage linkEnv [clPlacedCallee] ∧
+    ∃ stFin,
+      ExecCallLinkStrictFlags clLinkedImage linkEnv havoc 7 st0 stFin ∧
+      ExecCallLink clLinkedImage linkEnv havoc 7 st0.base stFin.base ∧
+      ExecLinkedBinary clLinkedImage [clPlacedCallee] havoc 7 st0.base stFin.base ∧
+      ExecLinkedBinaryResource clLinkedImage [clPlacedCallee] havoc 7 11 st0.base stFin.base ∧
+      stFin.base.halted = true ∧
+      stFin.base.rax = 0x1a#64 ∧
+      stFin.base.rsp = clWitnessInit.rsp0 + 8#64 ∧
+      stFin.base.retPc = clWitnessInit.retAddr ∧
+      stFin.base.maxStackUsed ≤ 32 := by
+  intro linkEnv st0
+  obtain ⟨halign, hpre⟩ := clWitness_pre
+  obtain ⟨_, hct, stFin, h1, h2, h3, h4, hhalt, hrax, _, _, _, _, _, _, hrsp, hret, hstk, _⟩ :=
+    bridge_calllink_inst clWitnessInit clWitnessWritable stackMem0 havoc 32 halign (Nat.le_refl 32) hpre
+  have hraxVal : readU64 clWitnessInit.mem0 (clWitnessInit.rdi + clWitnessInit.rcx) + clWitnessInit.rcx + 2#64 = 0x1a#64 := by
+    unfold clWitnessInit readU64; decide
+  exact ⟨halign, hpre, hct, stFin, h1, h2, h3, h4, hhalt, hrax.trans hraxVal, hrsp, hret, hstk⟩
 
 end NobleModelMigrations
