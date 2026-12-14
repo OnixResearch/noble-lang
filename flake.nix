@@ -1097,6 +1097,9 @@ EOF
             NobleAeadUniversalE2E.aead_seal_open_universal_roundtrip \
             NobleAeadUniversalE2E.aead_open_tamper_zero_wipe_universal \
             NobleAeadUniversalE2E.aead_universal_ct_noninterference \
+            NobleAeadUniversalE2E.univAead_seal_driver_ct_noninterference \
+            NobleAeadUniversalE2E.univAead_open_driver_ct_noninterference \
+            NobleAeadUniversalE2E.univAead_driver_ct_nonvacuous \
             NobleAeadUniversalE2E.aead_universal_linked_execution_sound \
             NobleAeadUniversalE2E.aead_universal_nonvacuous \
             NobleAeadUniversalE2E.neg_aead_1bit_ct_tamper_zero_wipe \
