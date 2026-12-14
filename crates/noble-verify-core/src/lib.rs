@@ -14,6 +14,7 @@ extern crate alloc;
 extern crate std;
 
 pub mod evidence;
+pub mod linked_admission;
 pub mod npkg_core;
 pub mod pilot_binding;
 pub mod ports;
@@ -45,6 +46,24 @@ pub use evidence::{
     E_ADMISSION_STACK_BOUND_MODEL_MISMATCH, E_ADMISSION_STATEMENT_NOT_CONSUMER_OWNED,
     E_ADMISSION_UNTRUSTED_BRIDGE, E_EVIDENCE_BOUND_MODEL_MISMATCH, E_EVIDENCE_INVALID_IDENTIFIER,
     E_EVIDENCE_STACK_BOUND_WRONG_UNIT, E_POLICY_CHECKER_DIGEST_REQUIRED, E_THEOREM_REF_INVALID,
+};
+pub use linked_admission::{
+    check_call_site_leakage_compatibility, decode_call_rel32_at, encode_call_rel32,
+    BuiltinCalleeKind, CalleeLeakageContract, CallerLeakageContext, CallerLinkedSpec,
+    ConsumerLinkedAdmissionBundle, ConsumerLinkedGraph, DeclaredCallSite,
+    EntryPreconditionBinding, ExecFnBinding, LinkedAdmissionError, LinkedCalleeBindingSpec,
+    LinkedMemoryEffect, NestedCalleeLayout, ObserverModel, PeakStackFnBinding,
+    ResolvedLinkedCallee, SecrecyLabel, ValidatedLinkedGraph, VerifiedCallEdge,
+    ALL_BUILTIN_CALLEE_KINDS, E_LINKED_BOUND_WRONG_UNIT, E_LINKED_CALLEE_SUBSTITUTION,
+    E_LINKED_CHECKER_MISMATCH, E_LINKED_CONTRACT_MISMATCH, E_LINKED_DEPENDENCY_CYCLE,
+    E_LINKED_INVALID_IDENTIFIER, E_LINKED_ISA_INELIGIBLE, E_LINKED_LEAKAGE_OBSERVER_MISMATCH,
+    E_LINKED_LEAKAGE_POLICY_WEAKENED, E_LINKED_LEAKAGE_SECRET_TO_PUBLIC, E_LINKED_MISSING_CALLEE,
+    E_LINKED_MODEL_MISMATCH, E_LINKED_PLACEMENT_MISMATCH, E_LINKED_STACK_BUDGET_EXCEEDED,
+    E_LINKED_TRANSITIVE_INCOMPATIBLE, E_LINKED_ZERO_PEAK_STACK, ISA_MASK_AVX2, ISA_MASK_AVX512BW,
+    ISA_MASK_AVX512F, ISA_MASK_BASELINE_X86_64, ISA_MASK_BMI1, ISA_MASK_BMI2, ISA_MASK_POPCNT,
+    ISA_PROFILE_AVX2, ISA_PROFILE_AVX512, ISA_PROFILE_BASELINE_X86_64,
+    LINKED_ADMISSION_BUNDLE_DIGEST_DOMAIN, LINKED_ADMISSION_DIGEST_DOMAIN,
+    LINKED_CALLEE_BINDING_DIGEST_DOMAIN, MAX_LINKED_GRAPH_DEPTH,
 };
 pub use pilot_binding::{
     ConsumerParsedNssa, ConsumerPilotStatement, ElfBindingMode, HintFragment, LocationHints,

@@ -71,7 +71,8 @@ pub use option_b_sandbox::{
     OPTB_PREFLIGHT_DIGEST_DOMAIN,
 };
 pub use option_b_stmt_builder::{
-    build_consumer_store_world_obligation, build_regalloc_linked_stmt_ast,
+    build_consumer_linked_store_world_obligation, build_consumer_store_world_obligation,
+    build_regalloc_linked_stmt_ast, build_store_world_linked_pcc_sound_stmt_ast,
     build_store_world_nonvacuous_companion_ast, build_store_world_pcc_sound_stmt_ast,
     build_store_world_prog_eq_companion_ast, store_world_entry_pre_to_optb_ast,
     store_world_prog_to_optb_ast, store_world_stmt_to_optb_ast, ArtifactByteListLayout,
@@ -85,7 +86,7 @@ pub use receipt::{
 };
 
 pub use noble_verify_core::{
-    evidence, pilot_binding, proof_index, resource_bound, witness_envelope,
+    evidence, linked_admission, pilot_binding, proof_index, resource_bound, witness_envelope,
 };
 
 /// Consumer `.nssa` parser adapter backed by minimal trusted `noble-ssa-ast`.

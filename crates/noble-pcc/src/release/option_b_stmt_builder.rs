@@ -9,6 +9,7 @@ use noble_ssa_ast::{
     LoadWidth, MemRegionClass, ScalarBinOp, StoreWidth, StoreWorldEntryPre, StoreWorldSsaProgram,
     StoreWorldStmt, WritableTableExtent,
 };
+use noble_verify_core::linked_admission::ValidatedLinkedGraph;
 
 use super::check::decode_hex_32;
 use super::custody::ReleaseDenial;
@@ -430,9 +431,6 @@ pub fn store_world_entry_pre_to_optb_ast(
 
 /// Consumer-owned builder for the hardened `validateStoreWorldLinked = true ∧ ExecStoreWorldLinked`
 /// Option B target theorem AST (0-callee StoreWorld leaf kernel shape).
-///
-/// The leading `X86_64StoreWorldSem.validateStoreWorldLinked prog [] chunks chunks = true` conjunct
-/// closes the stale-flag raw-proof bypass at the Lean statement level (`X86_64FlagSafety.CallLinkAndStoreWorld.validateStoreWorldLinked_strict_flags_equiv`).
 pub fn build_store_world_pcc_sound_stmt_ast(
     prog_def_name: &str,
     entry_pre_def_name: &str,
@@ -440,173 +438,176 @@ pub fn build_store_world_pcc_sound_stmt_ast(
     artifact_layout: ArtifactByteListLayout,
     max_stack_bytes: u64,
 ) -> OptionBExprAst {
+    build_sw_stmt_ast_inner(
+        prog_def_name, entry_pre_def_name, artifact_def_name, artifact_def_name, artifact_layout, max_stack_bytes, None,
+    )
+}
+
+/// Consumer-owned linked Option B theorem AST builder deriving non-empty `callees`, `linkTable`,
+/// `validateStoreWorldLinked ... = Bool.true`, `ExecStoreWorldLinkedWithRes`, and inclusive bound
+/// `totalSteps ≤ swInclusiveStepBound` directly from `&ValidatedLinkedGraph`.
+pub fn build_store_world_linked_pcc_sound_stmt_ast(
+    prog_def_name: &str,
+    entry_pre_def_name: &str,
+    caller_def_name: &str,
+    artifact_def_name: &str,
+    artifact_layout: ArtifactByteListLayout,
+    max_stack_bytes: u64,
+    linked_graph: &ValidatedLinkedGraph,
+) -> OptionBExprAst {
+    build_sw_stmt_ast_inner(
+        prog_def_name, entry_pre_def_name, caller_def_name, artifact_def_name, artifact_layout, max_stack_bytes, Some(linked_graph),
+    )
+}
+
+fn linked_table_asts(linked_graph: Option<&ValidatedLinkedGraph>) -> (OptionBExprAst, OptionBExprAst, bool) {
+    let direct = linked_graph.map_or(&[][..], ValidatedLinkedGraph::direct_callees);
+    let callees = list_ast(
+        &c("X86_64CallLinkSem.LinkedCallee"),
+        direct.iter().map(|lc| c(lc.lean_linked_callee_ident())).collect(),
+    );
+    let links = list_ast(
+        &c("X86_64CallLinkSem.LinkEntry"),
+        direct
+            .iter()
+            .map(|lc| app(c("X86_64CallLinkSem.LinkedCallee.toLinkEntry"), vec![c(lc.lean_linked_callee_ident())]))
+            .collect(),
+    );
+    (callees, links, !direct.is_empty())
+}
+
+fn build_sw_stmt_ast_inner(
+    prog_def_name: &str,
+    entry_pre_def_name: &str,
+    caller_def_name: &str,
+    artifact_def_name: &str,
+    artifact_layout: ArtifactByteListLayout,
+    max_stack_bytes: u64,
+    linked_graph: Option<&ValidatedLinkedGraph>,
+) -> OptionBExprAst {
     let init_field = |field: &str, depth: u64| {
         app(c(&format!("X86_64MemSem.MemAbiInitState.{field}")), vec![OptionBExprAst::BVar(depth)])
     };
     let post_field = |field: &str, depth: u64| {
         app(c(&format!("X86_64CallLinkSem.CallLinkState.{field}")), vec![OptionBExprAst::BVar(depth)])
     };
-
-    let nil_link = app(c("List.nil"), vec![c("X86_64CallLinkSem.LinkEntry")]);
-    let nil_callee = app(c("List.nil"), vec![c("X86_64CallLinkSem.LinkedCallee")]);
+    let (callees, links, is_linked) = linked_table_asts(linked_graph);
+    let d = u64::from(is_linked);
     let spec_ty = prod_ty(bv64_ty(), c("NobleMemSem.Mem"));
-    let artifact_chunks = match artifact_layout {
-        ArtifactByteListLayout::ChunkedListOfLists => c(artifact_def_name),
-        ArtifactByteListLayout::FlatListUInt8 => {
-            list_ast(&app(c("List"), vec![c("UInt8")]), vec![c(artifact_def_name)])
-        }
+    let chunks_of = |def: &str| match artifact_layout {
+        ArtifactByteListLayout::ChunkedListOfLists => c(def),
+        ArtifactByteListLayout::FlatListUInt8 => list_ast(&app(c("List"), vec![c("UInt8")]), vec![c(def)]),
     };
     let validator_conj = eq_ast(
         c("Bool"),
         app(
             c("X86_64StoreWorldSem.validateStoreWorldLinked"),
-            vec![c(prog_def_name), nil_callee.clone(), artifact_chunks.clone(), artifact_chunks],
+            vec![c(prog_def_name), callees.clone(), chunks_of(caller_def_name), chunks_of(artifact_def_name)],
         ),
         c("Bool.true"),
     );
-
-    let body_and = and_chain(vec![
-        app(
-            c("X86_64StoreWorldSem.ExecStoreWorldLinked"),
-            vec![
-                artifact_bytes_expr(artifact_def_name, artifact_layout),
-                nil_callee,
-                OptionBExprAst::BVar(2),
-                OptionBExprAst::BVar(1),
-                app(
-                    c("X86_64CallLinkSem.initCallLinkState"),
-                    vec![
-                        OptionBExprAst::BVar(11),
-                        OptionBExprAst::BVar(10),
-                        OptionBExprAst::BVar(9),
-                        OptionBExprAst::BVar(8),
-                    ],
-                ),
-                OptionBExprAst::BVar(0),
-            ],
-        ),
-        le_nat(
-            OptionBExprAst::BVar(1),
+    let init_state = app(
+        c("X86_64CallLinkSem.initCallLinkState"),
+        vec![OptionBExprAst::BVar(11 + d), OptionBExprAst::BVar(10 + d), OptionBExprAst::BVar(9 + d), OptionBExprAst::BVar(8 + d)],
+    );
+    let mut body_items = if is_linked {
+        vec![
             app(
-                c("X86_64StoreWorldSem.swStepBound"),
-                vec![c(prog_def_name), nil_link.clone(), OptionBExprAst::BVar(11)],
+                c("X86_64StoreWorldSem.ExecStoreWorldLinkedWithRes"),
+                vec![
+                    artifact_bytes_expr(artifact_def_name, artifact_layout),
+                    callees,
+                    OptionBExprAst::BVar(3),
+                    OptionBExprAst::BVar(2),
+                    OptionBExprAst::BVar(1),
+                    init_state,
+                    OptionBExprAst::BVar(0),
+                ],
             ),
-        ),
+            le_nat(
+                OptionBExprAst::BVar(2),
+                app(c("X86_64StoreWorldSem.swStepBound"), vec![c(prog_def_name), links.clone(), OptionBExprAst::BVar(12)]),
+            ),
+            le_nat(
+                OptionBExprAst::BVar(1),
+                app(c("X86_64StoreWorldSem.swInclusiveStepBound"), vec![c(prog_def_name), links.clone(), OptionBExprAst::BVar(12)]),
+            ),
+        ]
+    } else {
+        vec![
+            app(
+                c("X86_64StoreWorldSem.ExecStoreWorldLinked"),
+                vec![
+                    artifact_bytes_expr(artifact_def_name, artifact_layout),
+                    callees,
+                    OptionBExprAst::BVar(2),
+                    OptionBExprAst::BVar(1),
+                    init_state,
+                    OptionBExprAst::BVar(0),
+                ],
+            ),
+            le_nat(
+                OptionBExprAst::BVar(1),
+                app(c("X86_64StoreWorldSem.swStepBound"), vec![c(prog_def_name), links.clone(), OptionBExprAst::BVar(11)]),
+            ),
+        ]
+    };
+    body_items.extend([
         eq_ast(c("Bool"), post_field("halted", 0), c("Bool.true")),
-        eq_ast(
-            bv64_ty(),
-            post_field("rax", 0),
-            app(c("Prod.fst"), vec![bv64_ty(), c("NobleMemSem.Mem"), OptionBExprAst::BVar(3)]),
-        ),
+        eq_ast(bv64_ty(), post_field("rax", 0), app(c("Prod.fst"), vec![bv64_ty(), c("NobleMemSem.Mem"), OptionBExprAst::BVar(3 + d)])),
         forall_e(
             bv64_ty(),
             eq_ast(
                 c("UInt8"),
                 app(post_field("mem", 1), vec![OptionBExprAst::BVar(0)]),
-                app(
-                    app(c("Prod.snd"), vec![bv64_ty(), c("NobleMemSem.Mem"), OptionBExprAst::BVar(4)]),
-                    vec![OptionBExprAst::BVar(0)],
-                ),
+                app(app(c("Prod.snd"), vec![bv64_ty(), c("NobleMemSem.Mem"), OptionBExprAst::BVar(4 + d)]), vec![OptionBExprAst::BVar(0)]),
             ),
         ),
-        app(
-            c("NobleMemSem.memFramePreserved"),
-            vec![init_field("mem0", 11), post_field("mem", 0), OptionBExprAst::BVar(10)],
-        ),
-        eq_ast(bv64_ty(), post_field("rbx", 0), init_field("rbx0", 11)),
-        eq_ast(bv64_ty(), post_field("rbp", 0), init_field("rbp0", 11)),
-        eq_ast(bv64_ty(), post_field("r12", 0), init_field("r12_0", 11)),
-        eq_ast(bv64_ty(), post_field("r13", 0), init_field("r13_0", 11)),
-        eq_ast(bv64_ty(), post_field("r14", 0), init_field("r14_0", 11)),
-        eq_ast(bv64_ty(), post_field("r15", 0), init_field("r15_0", 11)),
+        app(c("NobleMemSem.memFramePreserved"), vec![init_field("mem0", 11 + d), post_field("mem", 0), OptionBExprAst::BVar(10 + d)]),
+        eq_ast(bv64_ty(), post_field("rbx", 0), init_field("rbx0", 11 + d)),
+        eq_ast(bv64_ty(), post_field("rbp", 0), init_field("rbp0", 11 + d)),
+        eq_ast(bv64_ty(), post_field("r12", 0), init_field("r12_0", 11 + d)),
+        eq_ast(bv64_ty(), post_field("r13", 0), init_field("r13_0", 11 + d)),
+        eq_ast(bv64_ty(), post_field("r14", 0), init_field("r14_0", 11 + d)),
+        eq_ast(bv64_ty(), post_field("r15", 0), init_field("r15_0", 11 + d)),
         eq_ast(
             bv64_ty(),
             post_field("rsp", 0),
             app(
                 c("HAdd.hAdd"),
                 vec![
-                    bv64_ty(),
-                    bv64_ty(),
-                    bv64_ty(),
+                    bv64_ty(), bv64_ty(), bv64_ty(),
                     app(c("instHAdd"), vec![bv64_ty(), app(c("BitVec.instAdd"), vec![nat_lit("64")])]),
-                    init_field("rsp0", 11),
+                    init_field("rsp0", 11 + d),
                     app(c("BitVec.ofNat"), vec![nat_lit("64"), nat_lit("8")]),
                 ],
             ),
         ),
-        eq_ast(bv64_ty(), post_field("retPc", 0), init_field("retAddr", 11)),
+        eq_ast(bv64_ty(), post_field("retPc", 0), init_field("retAddr", 11 + d)),
         le_nat(post_field("maxStackUsed", 0), nat_u64(max_stack_bytes)),
     ]);
-
-    let exists_post = app(
-        c("Exists"),
-        vec![c("X86_64CallLinkSem.CallLinkState"), lam(c("X86_64CallLinkSem.CallLinkState"), body_and)],
-    );
-    let exists_steps = app(c("Exists"), vec![c("Nat"), lam(c("Nat"), exists_post)]);
+    let exists_post = app(c("Exists"), vec![c("X86_64CallLinkSem.CallLinkState"), lam(c("X86_64CallLinkSem.CallLinkState"), and_chain(body_items))]);
+    let exists_inner = if is_linked { app(c("Exists"), vec![c("Nat"), lam(c("Nat"), exists_post)]) } else { exists_post };
+    let exists_steps = app(c("Exists"), vec![c("Nat"), lam(c("Nat"), exists_inner)]);
     let forall_havoc = forall_e(forall_e(c("Nat"), c("X86_64CallLinkSem.CallerSavedHavoc")), exists_steps);
-
     let eval_spec_val = app(
         c("X86_64StoreWorldSem.evalStoreWorldProg"),
-        vec![
-            c(prog_def_name),
-            nil_link,
-            init_field("rdi", 7),
-            init_field("rsi", 7),
-            init_field("rdx", 7),
-            init_field("rcx", 7),
-            init_field("mem0", 7),
-        ],
+        vec![c(prog_def_name), links, init_field("rdi", 7), init_field("rsi", 7), init_field("rdx", 7), init_field("rcx", 7), init_field("mem0", 7)],
     );
-    let let_spec = OptionBExprAst::LetE {
-        ty: Box::new(spec_ty),
-        val: Box::new(eval_spec_val),
-        body: Box::new(forall_havoc),
-    };
-
+    let let_spec = OptionBExprAst::LetE { ty: Box::new(spec_ty), val: Box::new(eval_spec_val), body: Box::new(forall_havoc) };
     let halign_ty = eq_ast(
         c("Nat"),
-        app(
-            c("HMod.hMod"),
-            vec![
-                c("Nat"),
-                c("Nat"),
-                c("Nat"),
-                app(c("instHMod"), vec![c("Nat"), c("Nat.instMod")]),
-                app(c("BitVec.toNat"), vec![nat_lit("64"), init_field("rsp0", 3)]),
-                nat_lit("16"),
-            ],
-        ),
+        app(c("HMod.hMod"), vec![c("Nat"), c("Nat"), c("Nat"), app(c("instHMod"), vec![c("Nat"), c("Nat.instMod")]), app(c("BitVec.toNat"), vec![nat_lit("64"), init_field("rsp0", 3)]), nat_lit("16")]),
         nat_lit("8"),
     );
     let hstack_ty = le_nat(nat_u64(max_stack_bytes), OptionBExprAst::BVar(2));
-    let hdisj_ty = app(
-        c("X86_64CallLinkSem.StackMemDisjoint"),
-        vec![
-            init_field("rsp0", 5),
-            OptionBExprAst::BVar(3),
-            init_field("readable", 5),
-            OptionBExprAst::BVar(4),
-        ],
-    );
-    let hpre_ty = app(
-        c("X86_64StoreWorldSem.SWEntryPreSat"),
-        vec![c(entry_pre_def_name), OptionBExprAst::BVar(6), OptionBExprAst::BVar(5)],
-    );
-
+    let hdisj_ty = app(c("X86_64CallLinkSem.StackMemDisjoint"), vec![init_field("rsp0", 5), OptionBExprAst::BVar(3), init_field("readable", 5), OptionBExprAst::BVar(4)]);
+    let hpre_ty = app(c("X86_64StoreWorldSem.SWEntryPreSat"), vec![c(entry_pre_def_name), OptionBExprAst::BVar(6), OptionBExprAst::BVar(5)]);
     let exec_forall = forall_e(
         c("X86_64MemSem.MemAbiInitState"),
         forall_e(
             app(c("List"), vec![c("NobleMemSem.MemRange")]),
-            forall_e(
-                c("Nat"),
-                forall_e(
-                    c("NobleMemSem.Mem"),
-                    forall_e(
-                        halign_ty,
-                        forall_e(hstack_ty, forall_e(hdisj_ty, forall_e(hpre_ty, let_spec))),
-                    ),
-                ),
-            ),
+            forall_e(c("Nat"), forall_e(c("NobleMemSem.Mem"), forall_e(halign_ty, forall_e(hstack_ty, forall_e(hdisj_ty, forall_e(hpre_ty, let_spec)))))),
         ),
     );
     app(c("And"), vec![validator_conj, exec_forall])
@@ -634,7 +635,7 @@ pub fn build_store_world_prog_eq_companion_ast(
 ) -> Result<OptionBExprAst, ReleaseDenial> {
     let parsed_prog_ast = store_world_prog_to_optb_ast(parsed)?;
     let nil_link = app(c("List.nil"), vec![c("X86_64CallLinkSem.LinkEntry")]);
-    let eval_eq = universal_result_eq(prog_def_name, evaluator(parsed_prog_ast.clone()));
+    let eval_eq = universal_result_eq(prog_def_name, evaluator(parsed_prog_ast.clone(), nil_link.clone()), nil_link.clone());
     let step_lhs = app(
         c("X86_64StoreWorldSem.swStepBound"),
         vec![c(prog_def_name), nil_link.clone(), OptionBExprAst::BVar(0)],
@@ -647,16 +648,15 @@ pub fn build_store_world_prog_eq_companion_ast(
     Ok(app(c("And"), vec![eval_eq, step_eq]))
 }
 
-fn evaluator(prog: OptionBExprAst) -> OptionBExprAst {
-    let links = app(c("List.nil"), vec![c("X86_64CallLinkSem.LinkEntry")]);
+fn evaluator(prog: OptionBExprAst, links: OptionBExprAst) -> OptionBExprAst {
     app(c("X86_64StoreWorldSem.evalStoreWorldProg"), vec![prog, links])
 }
 
 /// Both functions receive exactly the same inputs; equality includes the final memory.
-fn universal_result_eq(prog: &str, rhs: OptionBExprAst) -> OptionBExprAst {
+fn universal_result_eq(prog: &str, rhs: OptionBExprAst, links: OptionBExprAst) -> OptionBExprAst {
     let apply = |f| app(f, (0..5).rev().map(OptionBExprAst::BVar).collect());
     let ty = prod_ty(bv64_ty(), c("NobleMemSem.Mem"));
-    let eq = eq_ast(ty, apply(evaluator(c(prog))), apply(rhs));
+    let eq = eq_ast(ty, apply(evaluator(c(prog), links)), apply(rhs));
     (0..4).fold(forall_e(c("NobleMemSem.Mem"), eq), |body, _| forall_e(bv64_ty(), body))
 }
 
@@ -705,100 +705,111 @@ pub fn build_store_world_nonvacuous_companion_ast(
 pub fn build_consumer_store_world_obligation(
     spec: &ConsumerStoreWorldSpec<'_>,
 ) -> Result<ConsumerBuiltObligation, ReleaseDenial> {
-    let ConsumerStoreWorldSpec {
-        parsed_ssa,
-        spec_id,
-        contract_id,
-        abi_id,
-        artifact_blake3,
-        artifact_len,
-        artifact_layout,
-        theorem_name,
-        artifact_def_name,
-        prog_def_name,
-        entry_pre_def_name,
-        max_stack_bytes,
-        ref prog_binding_mode,
-        nonvacuous_theorem_name,
-        behavioral_spec,
-    } = *spec;
+    build_consumer_store_world_obligation_inner(spec, None)
+}
 
+/// Consumer-owned linked Option B obligation builder binding a consumer-verified
+/// [`ValidatedLinkedGraph`] into `expected_defs` and the hardened linked theorem AST.
+pub fn build_consumer_linked_store_world_obligation(
+    spec: &ConsumerStoreWorldSpec<'_>,
+    caller_def_name: &str,
+    linked_graph: &ValidatedLinkedGraph,
+) -> Result<ConsumerBuiltObligation, ReleaseDenial> {
+    build_consumer_store_world_obligation_inner(spec, Some((caller_def_name, linked_graph)))
+}
+
+fn build_consumer_store_world_obligation_inner(
+    spec: &ConsumerStoreWorldSpec<'_>,
+    linked: Option<(&str, &ValidatedLinkedGraph)>,
+) -> Result<ConsumerBuiltObligation, ReleaseDenial> {
+    let ConsumerStoreWorldSpec {
+        parsed_ssa, spec_id, contract_id, abi_id, artifact_blake3, artifact_len, artifact_layout,
+        theorem_name, artifact_def_name, prog_def_name, entry_pre_def_name, max_stack_bytes,
+        ref prog_binding_mode, nonvacuous_theorem_name, behavioral_spec,
+    } = *spec;
     for (label, val) in [
-        ("theorem_name", theorem_name),
-        ("artifact_def_name", artifact_def_name),
-        ("prog_def_name", prog_def_name),
-        ("entry_pre_def_name", entry_pre_def_name),
+        ("theorem_name", theorem_name), ("artifact_def_name", artifact_def_name),
+        ("prog_def_name", prog_def_name), ("entry_pre_def_name", entry_pre_def_name),
         ("nonvacuous_theorem_name", nonvacuous_theorem_name),
     ] {
         if val.trim().is_empty() {
-            return Err(ReleaseDenial::new(
-                "E_OPTB_INVALID_IDENTIFIER",
-                format!("consumer Option B statement builder requires non-empty `{label}`"),
-            ));
+            return Err(ReleaseDenial::new("E_OPTB_INVALID_IDENTIFIER", format!("consumer Option B statement builder requires non-empty `{label}`")));
         }
     }
-
     let candidate_ssa_blake3 = decode_hex_32(parsed_ssa.ssa_blake3(), "candidate_ssa_blake3")?;
     let entry_pre_ast = store_world_entry_pre_to_optb_ast(parsed_ssa.entry_pre())?;
-
     let mut expected_defs = vec![
         OptionBExpectedDef {
             name: artifact_def_name.to_string(),
             expected: OptionBExpectedDefValue::ByteListMatchingBlake3 {
-                is_chunked_list: artifact_layout.is_chunked(),
-                expected_blake3: artifact_blake3,
-                expected_len: artifact_len,
+                is_chunked_list: artifact_layout.is_chunked(), expected_blake3: artifact_blake3, expected_len: artifact_len,
             },
         },
-        OptionBExpectedDef {
-            name: entry_pre_def_name.to_string(),
-            expected: OptionBExpectedDefValue::ExactDefValueAst(entry_pre_ast),
-        },
+        OptionBExpectedDef { name: entry_pre_def_name.to_string(), expected: OptionBExpectedDefValue::ExactDefValueAst(entry_pre_ast) },
     ];
     match prog_binding_mode {
-        OptionBProgBindingMode::DirectExactDef => {
-            expected_defs.push(OptionBExpectedDef {
-                name: prog_def_name.to_string(),
-                expected: OptionBExpectedDefValue::ExactDefValueAst(store_world_prog_to_optb_ast(
-                    parsed_ssa,
-                )?),
-            });
-        }
+        OptionBProgBindingMode::DirectExactDef => expected_defs.push(OptionBExpectedDef {
+            name: prog_def_name.to_string(),
+            expected: OptionBExpectedDefValue::ExactDefValueAst(store_world_prog_to_optb_ast(parsed_ssa)?),
+        }),
         OptionBProgBindingMode::CompanionProgEq { theorem_name: eq_thm } => {
             if eq_thm.trim().is_empty() {
-                return Err(ReleaseDenial::new(
-                    "E_OPTB_INVALID_IDENTIFIER",
-                    "CompanionProgEq theorem_name must be non-empty",
-                ));
+                return Err(ReleaseDenial::new("E_OPTB_INVALID_IDENTIFIER", "CompanionProgEq theorem_name must be non-empty"));
             }
             expected_defs.push(OptionBExpectedDef {
                 name: eq_thm.clone(),
-                expected: OptionBExpectedDefValue::CompanionTheoremAst(
-                    build_store_world_prog_eq_companion_ast(prog_def_name, parsed_ssa)?,
-                ),
+                expected: OptionBExpectedDefValue::CompanionTheoremAst(build_store_world_prog_eq_companion_ast(prog_def_name, parsed_ssa)?),
             });
         }
     }
     expected_defs.push(OptionBExpectedDef {
         name: nonvacuous_theorem_name.to_string(),
-        expected: OptionBExpectedDefValue::CompanionTheoremAst(
-            build_store_world_nonvacuous_companion_ast(entry_pre_def_name, max_stack_bytes),
-        ),
+        expected: OptionBExpectedDefValue::CompanionTheoremAst(build_store_world_nonvacuous_companion_ast(entry_pre_def_name, max_stack_bytes)),
     });
-    let translation = build_store_world_pcc_sound_stmt_ast(
-        prog_def_name,
-        entry_pre_def_name,
-        artifact_def_name,
-        artifact_layout,
-        max_stack_bytes,
-    );
-
+    let translation = if let Some((caller_def_name, graph)) = linked {
+        if caller_def_name.trim().is_empty() {
+            return Err(ReleaseDenial::new("E_OPTB_INVALID_IDENTIFIER", "linked builder requires non-empty `caller_def_name`"));
+        }
+        if graph.caller_ssa_blake3() != candidate_ssa_blake3 {
+            return Err(ReleaseDenial::new("E_LINKED_CONTRACT_MISMATCH", "ValidatedLinkedGraph caller_ssa_blake3 disagrees with parsed .nssa"));
+        }
+        if graph.linked_image_blake3() != artifact_blake3 || graph.linked_image_len() != artifact_len {
+            return Err(ReleaseDenial::new("E_LINKED_CALLEE_SUBSTITUTION", "ValidatedLinkedGraph linked image disagrees with ConsumerStoreWorldSpec artifact"));
+        }
+        if graph.composed_stack_bytes() > max_stack_bytes {
+            return Err(ReleaseDenial::new("E_LINKED_STACK_BUDGET_EXCEEDED", "ValidatedLinkedGraph composed stack exceeds max_stack_bytes"));
+        }
+        if caller_def_name != artifact_def_name {
+            expected_defs.push(OptionBExpectedDef {
+                name: caller_def_name.to_string(),
+                expected: OptionBExpectedDefValue::ByteListMatchingBlake3 {
+                    is_chunked_list: artifact_layout.is_chunked(),
+                    expected_blake3: graph.caller_code_blake3(),
+                    expected_len: graph.caller_code_len(),
+                },
+            });
+        }
+        for lc in graph.direct_callees() {
+            expected_defs.push(OptionBExpectedDef {
+                name: format!("{}.bytes", lc.lean_linked_callee_ident()),
+                expected: OptionBExpectedDefValue::ByteListMatchingBlake3 {
+                    is_chunked_list: false,
+                    expected_blake3: lc.placed_bytes_blake3(),
+                    expected_len: lc.placed_bytes().len(),
+                },
+            });
+        }
+        build_store_world_linked_pcc_sound_stmt_ast(prog_def_name, entry_pre_def_name, caller_def_name, artifact_def_name, artifact_layout, max_stack_bytes, graph)
+    } else {
+        build_store_world_pcc_sound_stmt_ast(prog_def_name, entry_pre_def_name, artifact_def_name, artifact_layout, max_stack_bytes)
+    };
     let (expected_theorem_ast, depth) = match behavioral_spec {
         None => (translation, VerificationDepth::CompilationVerified),
         Some(pin) => {
             let expected_ast_blake3 = pin.expected_ast_blake3;
             let name = pin.definition_name();
-            let bridge = universal_result_eq(prog_def_name, c(&name));
+            let (_, links, _) = linked_table_asts(linked.map(|(_, g)| g));
+            let bridge = universal_result_eq(prog_def_name, c(&name), links);
             expected_defs.push(OptionBExpectedDef {
                 name, expected: OptionBExpectedDefValue::BehavioralSpecAstDigest { expected_ast_blake3 },
             });
@@ -807,17 +818,9 @@ pub fn build_consumer_store_world_obligation(
     };
     Ok(ConsumerBuiltObligation {
         binding: OptionBTargetBinding {
-            spec_id,
-            contract_id,
-            abi_id,
-            candidate_ssa_blake3,
-            artifact_blake3,
-            theorem_name: theorem_name.to_string(),
-            expected_defs,
+            spec_id, contract_id, abi_id, candidate_ssa_blake3, artifact_blake3, theorem_name: theorem_name.to_string(), expected_defs,
         },
-        expected_theorem_ast,
-        depth,
-        max_stack_bytes,
+        expected_theorem_ast, depth, max_stack_bytes,
     })
 }
 
@@ -867,7 +870,7 @@ fn add_const_demo(buf.u8 %dst, %a: i64, %b: i64, %c: i64) -> i64 {
         assert_eq!(strong.depth(), VerificationDepth::SpecVerified);
         assert_eq!(strong.expected_theorem_ast(), &app(c("And"), vec![
             built.expected_theorem_ast().clone(),
-            universal_result_eq("Demo.prog", c(&format!("NobleSpec.h{}", "a5".repeat(32)))),
+            universal_result_eq("Demo.prog", c(&format!("NobleSpec.h{}", "a5".repeat(32))), app(c("List.nil"), vec![c("X86_64CallLinkSem.LinkEntry")])),
         ]));
         spec.nonvacuous_theorem_name = "";
         assert_eq!(build_consumer_store_world_obligation(&spec).unwrap_err().code, "E_OPTB_INVALID_IDENTIFIER");
