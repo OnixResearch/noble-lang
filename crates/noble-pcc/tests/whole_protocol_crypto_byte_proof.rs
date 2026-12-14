@@ -168,20 +168,6 @@ fn find_c_compiler() -> PathBuf {
     PathBuf::from("cc")
 }
 
-fn find_bun_bin() -> PathBuf {
-    let candidates = [
-        "/nix/store/ffgyf7g2n4gbhi1zgbcphssivfah1c4s-bun-1.3.10/bin/bun",
-        "/run/current-system/sw/bin/bun",
-    ];
-    for c in candidates {
-        let p = Path::new(c);
-        if p.is_file() {
-            return p.to_path_buf();
-        }
-    }
-    PathBuf::from("bun")
-}
-
 #[test]
 fn streaming_loop_and_whole_protocol_lean_proofs_pinned() {
     let root = repo_root();
@@ -1023,17 +1009,54 @@ fn whole_protocol_crypto_zen5_prot_none_multi_kib_fuzz_and_kats() {
     let root = repo_root();
     let tmp = PrivateTempDir::create("whole-proto-zen5");
 
-    // 1. Build 13-kernel libnoble_crypto.npkg + libnoble_crypto.so via build-so.mjs
-    let bun = find_bun_bin();
-    let build_out = Command::new(&bun)
-        .arg(root.join("tools/noble-crypto-so/build-so.mjs"))
-        .arg("--out-dir")
-        .arg(tmp.path())
-        .output()
-        .expect("run tools/noble-crypto-so/build-so.mjs");
+    // 1. Build 14-kernel libnoble_crypto.npkg + libnoble_crypto.so via Rust `noble-tools crypto-so build`
+    let tools_bin = std::env::var_os("NOBLE_TOOLS_BIN")
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+        .or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|e| e.parent().and_then(|p| p.parent()).map(|d| d.join("noble-tools")))
+                .filter(|p| p.is_file())
+        })
+        .or_else(|| {
+            [
+                root.join("target/release/noble-tools"),
+                root.join("target/debug/noble-tools"),
+            ]
+            .into_iter()
+            .find(|p| p.is_file())
+        });
+    let build_out = if let Some(bin) = tools_bin {
+        Command::new(&bin)
+            .current_dir(&root)
+            .args(["crypto-so", "build", "--out-dir"])
+            .arg(tmp.path())
+            .output()
+            .expect("run noble-tools crypto-so build")
+    } else {
+        Command::new("cargo")
+            .current_dir(&root)
+            .args([
+                "run",
+                "--offline",
+                "--locked",
+                "-p",
+                "noble-tools",
+                "--bin",
+                "noble-tools",
+                "--",
+                "crypto-so",
+                "build",
+                "--out-dir",
+            ])
+            .arg(tmp.path())
+            .output()
+            .expect("run cargo noble-tools crypto-so build")
+    };
     assert!(
         build_out.status.success(),
-        "build-so.mjs failed:\nstdout={}\nstderr={}",
+        "noble-tools crypto-so build failed:\nstdout={}\nstderr={}",
         String::from_utf8_lossy(&build_out.stdout),
         String::from_utf8_lossy(&build_out.stderr),
     );

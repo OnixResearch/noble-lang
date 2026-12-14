@@ -24,10 +24,6 @@ let config = fun n ty cmd => {
   node_id = n, kind = ty, command = cmd, cwd = [], env = [], timeout_secs = 900, pipe_stdin = true,
 } in
 let run = fun n cmd => config n "shell" ("set -eu; cd \"${NOBLE_REPO_ROOT:-$PWD}\"; " ++ cmd) in
-let bunTests = fun path =>
-  "(bun test --reporter=junit --reporter-outfile=\"$log.xml\" " ++ path ++
-  " && python3 -c 'import sys, xml.etree.ElementTree as ET; [print(t.attrib[\"name\"]) for t in ET.parse(sys.argv[1]).iter(\"testcase\") if not any(t.find(k) is not None for k in (\"skipped\",\"failure\",\"error\"))]' \"$log.xml\" && rm -f \"$log.xml\")"
-in
 let check = fun cmd markers tag =>
   "umask 077; log=$(mktemp \"${NOBLE_GATE_LOG_DIR:-/tmp}/" ++ tag ++ ".XXXXXX\"); "
   ++ "if ! " ++ cmd ++ " >\"$log\" 2>&1; then cat \"$log\" >&2; exit 1; fi; "
@@ -93,8 +89,8 @@ in
       "'v2_receipts_declaration_and_null_spec_ids_never_elevate ... ok'" "embed-ok"),
     run 8 (check "cargo test --locked --offline --manifest-path tools/noble-pack/Cargo.toml --lib --test npkg_integration -- --format pretty"
       "'authenticated_bytes_declarations_and_verdict_downgrades ... ok' 'test_fat_multi_isa_pack_dispatch_and_negative_controls ... ok'" "pack-ok"),
-    run 9 (check (bunTests "tools/noble-release/prepare-bundle-artifacts.test.mjs")
-      "'evidence transport refuses a receipt the CLI does not rederive' 'standalone export replay is statement_checked and never verified'" "transport-ok"),
+    run 9 (check "cargo test --locked --offline -p noble-tools --test tools_integration -- --format pretty"
+      "'evidence_transport_positive_and_all_fail_closed_controls ... ok' 'crypto_so_build_coverage_and_parser_negative_controls ... ok'" "transport-ok"),
     run 10 (check "bash scripts/check-tcb-hygiene.sh"
       "ALL_TCB_HYGIENE_GATES_PASSED" "tcb-ok"),
     run 11 (check "python3 -B -m unittest discover -v -s scripts/tests"

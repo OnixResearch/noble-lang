@@ -360,10 +360,10 @@ fn full_parser_refinement_valid_and_negative_controls() {
     // Negative control C: overstated T1 claim -> E_FULL_PARSER_T1_CLAIM_UNSUPPORTED
     // Tested BOTH with `--check` AND standalone `--strict-release-claim` (soundness fix vs JS!).
     let rel_src = fs::read_to_string(
-        repo_root().join("tools/noble-release/prepare-bundle-artifacts.mjs"),
+        repo_root().join("crates/noble-tools/src/release_bundle.rs"),
     )
-    .expect("read release script");
-    let bad_rel = tmp.join("bad_rel.mjs");
+    .expect("read release bundle source");
+    let bad_rel = tmp.join("bad_rel.rs");
     write_file(
         &bad_rel,
         &rel_src.replace("AUTHENTICATED_BYTES_TIER", "\"T1_NATIVE_BYTES\""),

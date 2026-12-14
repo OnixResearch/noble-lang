@@ -145,20 +145,21 @@ let prologue =
   ++ "REPO=\"${NOBLE_REPO_ROOT:-$PWD}\"; cd \"$REPO\"; "
   ++ "OUT_ROOT=\"${NOBLE_CRYPTO_SO_OUT_DIR:-artifacts/noble-crypto-so-release}\"; "
   ++ "BUN=\"${NOBLE_BUN_BIN:-bun}\"; "
+  ++ "TOOLS_BIN=\"${NOBLE_TOOLS_BIN:-target/release/noble-tools}\"; "
   ++ "CLANG=\"${NOBLE_CLANG_BIN:-clang}\"; "
   ++ "mkdir -p \"$OUT_ROOT/dist\"; "
 in
 
 let build_so_cmd =
   prologue
-  ++ "\"$BUN\" tools/noble-crypto-so/build-so.mjs --out-dir \"$OUT_ROOT/dist\" "
+  ++ "\"$TOOLS_BIN\" crypto-so build --out-dir \"$OUT_ROOT/dist\" "
   ++ "> \"$OUT_ROOT/build-so.json\"; "
   ++ "echo \"build_so:pass\""
 in
 
 let verify_package_so_cmd =
   prologue
-  ++ "\"$BUN\" tools/noble-crypto-so/verify-and-smoke.mjs "
+  ++ "\"$TOOLS_BIN\" crypto-so verify-and-smoke "
   ++ "--stage verify-package-so --so-dir \"$OUT_ROOT/dist\" "
   ++ "--out-json \"$OUT_ROOT/verify-package-so.json\" > /dev/null; "
   ++ "echo \"verify_package_so:pass\""
@@ -175,7 +176,7 @@ in
 
 let iroh_bundle_hotswap_cmd =
   prologue
-  ++ "\"$BUN\" tools/noble-crypto-so/iroh-bundle-hotswap.mjs "
+  ++ "\"$TOOLS_BIN\" crypto-so iroh-bundle-hotswap "
   ++ "--out-json \"$OUT_ROOT/iroh-hotswap.json\" > /dev/null; "
   ++ "echo \"iroh_bundle_hotswap:pass\""
 in

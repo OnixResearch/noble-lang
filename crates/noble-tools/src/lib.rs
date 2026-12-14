@@ -1,0 +1,20 @@
+#![forbid(unsafe_code)]
+//! Noble CI & Core Developer Tools (`noble-tools`).
+//!
+//! Pure safe Rust (`#![forbid(unsafe_code)]`, zero `#[allow(...)]`, zero new external dependencies)
+//! porting:
+//!   - `linkset`: AND-OR linkset solver, `check_locked`, `authorize_now`, and live `noble-pcc-legacy` parity
+//!   - `json_lower`: strict AST equality & mutation fail-closed JSON lowerer
+//!   - `wasm_uleb_check`: WASM 1.0 T2 decoder, symbolic validator & 5th-byte ULEB128/SLEB128 guard
+//!   - `mcp_server`: untrusted JSON-RPC 2.0 stdio MCP server & 101+ assertion confinement self-test
+//!   - `crypto_so` + `evidence_transport` + `lms_signer`: `libnoble_crypto.npkg`/`.so` builder, verifier & hot-swap
+//!   - `release_bundle`: consumer release bundle stager (`libnoble_crypto.npkg`, `libnoble_parse.npkg`, 4-ISA fat `.npkg`)
+
+pub mod crypto_so;
+pub mod evidence_transport;
+pub mod json_lower;
+pub mod linkset;
+pub mod lms_signer;
+pub mod mcp_server;
+pub mod release_bundle;
+pub mod wasm_uleb_check;

@@ -137,28 +137,27 @@ let prologue =
   ++ "REPO=\"${NOBLE_REPO_ROOT:-$PWD}\"; cd \"$REPO\"; "
   ++ "OUT_ROOT=\"${NOBLE_ANNEAL_OUT_DIR:-artifacts/anneal-certify}\"; "
   ++ "BUN=\"${NOBLE_BUN_BIN:-bun}\"; "
+  ++ "DOSSIER_BIN=\"${NOBLE_SPEC_DOSSIER_BIN:-target/release/noble-spec-dossier}\"; "
+  ++ "TOOLS_BIN=\"${NOBLE_TOOLS_BIN:-target/release/noble-tools}\"; "
   ++ "CARGO=\"${NOBLE_CARGO_BIN:-cargo}\"; "
   ++ "mkdir -p \"$OUT_ROOT\"; "
 in
 
 let spec_break_cmd =
   prologue
-  ++ "\"$BUN\" tools/noble-spec-dossier/spec-breaker.mjs --self-test --json "
+  ++ "\"$DOSSIER_BIN\" spec-breaker --self-test --json "
   ++ "> \"$OUT_ROOT/spec-break.json\"; "
-  ++ "\"$BUN\" -e 'const r = JSON.parse(require(\"node:fs\").readFileSync(process.argv[1], \"utf8\")); if (r.passed !== true) process.exit(1);' "
+  ++ "python3 -c 'import json, sys; r = json.load(open(sys.argv[1])); sys.exit(0 if r.get(\"passed\") is True else 1)' "
   ++ "\"$OUT_ROOT/spec-break.json\"; "
   ++ "echo \"spec_break:pass\""
 in
 
 let mcp_and_skills_cmd =
   prologue
-  ++ "\"$BUN\" tools/noble-mcp/server.test.mjs > \"$OUT_ROOT/mcp-server-test.json\"; "
+  ++ "\"$TOOLS_BIN\" mcp-server --self-test > \"$OUT_ROOT/mcp-server-test.json\"; "
   ++ "./scripts/noble skill list > \"$OUT_ROOT/skill-list.txt\"; "
-  ++ "\"$BUN\" -e ' "
-  ++ "const fs = require(\"node:fs\"); "
-  ++ "const r = JSON.parse(fs.readFileSync(process.argv[1], \"utf8\")); "
-  ++ "if (r.passed !== true || !(r.assertions_passed >= 101) || r.skills_verified !== 4) process.exit(1); "
-  ++ "' \"$OUT_ROOT/mcp-server-test.json\"; "
+  ++ "python3 -c 'import json, sys; r = json.load(open(sys.argv[1])); sys.exit(0 if r.get(\"passed\") is True and r.get(\"assertions_passed\", 0) >= 101 and r.get(\"skills_verified\") == 4 else 1)' "
+  ++ "\"$OUT_ROOT/mcp-server-test.json\"; "
   ++ "echo \"mcp_and_skills_gate:pass\""
 in
 

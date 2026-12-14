@@ -41,10 +41,10 @@ RUN mkdir -p /etc/nix && \
 WORKDIR /workspace/noble
 COPY . /workspace/noble
 
-# Pre-realize the pinned Lean 4.35 + Rust + Bun devShell and build trusted release CLIs
+# Pre-realize the pinned Lean 4.35 + Rust devShell and build trusted release CLIs
 RUN nix build --no-link .#lean && \
     nix develop --command bash -euo pipefail -c ' \
-      cargo build --locked --release -p noble-witness-check -p noble-pcc -p noble-lower --bins && \
+      cargo build --locked --release -p noble-witness-check -p noble-pcc -p noble-lower -p noble-tools --bins && \
       cargo build --locked --release --manifest-path tools/noble-pack/Cargo.toml --target-dir target/noble-pack && \
       ./scripts/check-tcb-hygiene.sh && \
       ./scripts/noble skill list \
@@ -56,6 +56,6 @@ CMD ["nix", "develop", "--command", "bash", "-euo", "pipefail", "-c", "\
   echo '=== [1/3] Bundled AI Agent Skills ===' && \
   ./scripts/noble skill list && \
   echo '=== [2/3] Authenticated-Byte .npkg Verification + Negative Controls ===' && \
-  bun tools/noble-crypto-so/verify-and-smoke.mjs && \
+  target/release/noble-tools crypto-so verify-and-smoke && \
   echo '=== [3/3] MCP Server Entrypoint Ready: ./scripts/noble mcp ===' \
 "]

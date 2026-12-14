@@ -84,7 +84,7 @@ let prologue =
   "set -eu; "
   ++ "REPO=\"${NOBLE_REPO_ROOT:-$PWD}\"; cd \"$REPO\"; "
   ++ "OUT_DIR=\"${NOBLE_PHASE2_OUT_DIR:-artifacts/phase2-gatekeeper}\"; "
-  ++ "BUN=\"${NOBLE_BUN_BIN:-bun}\"; "
+  ++ "DOSSIER_BIN=\"${NOBLE_SPEC_DOSSIER_BIN:-target/release/noble-spec-dossier}\"; "
   ++ "PKG=\"${NOBLE_PACKAGE_BIN:-target/release/noble-package}\"; "
   ++ "LOWER=\"${NOBLE_LOWER_BIN:-target/release/noble-lower}\"; "
   ++ "PCC=\"${NOBLE_PCC_BIN:-target/release/noble-pcc}\"; "
@@ -95,7 +95,7 @@ in
 let freeze_dossier_check_cmd =
   prologue
   ++ "mkdir -p \"$OUT_DIR\"; "
-  ++ "\"$BUN\" tools/noble-spec-dossier/freeze-mcp-egress-dossier.mjs --check-only "
+  ++ "\"$DOSSIER_BIN\" verify --dossier \"$DOSSIER\" --allow-legacy-v1 --json "
   ++ "> \"$OUT_DIR/dossier-check.json\"; "
   ++ "echo \"phase2:dossier-check-ok\""
 in

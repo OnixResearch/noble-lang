@@ -3,10 +3,10 @@
 #
 # Runs all 5 mandatory TCB, ledger, static-lint, verifier, and spec-dossier gates:
 #   1. ./scripts/check-tcb-hygiene.sh (10/10)
-#   2. bun scripts/check-tcb-rule-ledger.mjs (30/30)
+#   2. cargo run --offline --locked -p noble-ci-gates --bin noble-ci-gates -- check-tcb-rule-ledger (30/30)
 #   3. cargo-octet check (0 errors)
 #   4. cargo test --offline --locked -p noble-witness-check
-#   5. bun tools/noble-spec-dossier/verify-spec-dossier.mjs
+#   5. cargo run --offline --locked -p noble-spec-dossier -- verify-all --allow-legacy-v1 --json
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -54,14 +54,14 @@ echo "=== [1/5] TCB Hygiene & Production-LOC Ratchet ==="
 ./scripts/check-tcb-hygiene.sh
 
 echo "=== [2/5] TCB Rule Ledger & Bedrock Lock (30/30) ==="
-LEDGER_OUT="$(bun scripts/check-tcb-rule-ledger.mjs)"
+LEDGER_OUT="$(cargo run --offline --locked -p noble-ci-gates --bin noble-ci-gates -- check-tcb-rule-ledger)"
 echo "$LEDGER_OUT"
-bun -e '
-  const r = JSON.parse(process.argv[1]);
-  if (r.status !== "passed" || r.rules_verified !== 30 || r.tcb_lock_verified !== true) {
-    console.error("FAIL: TCB rule ledger did not achieve 30/30 passed");
-    process.exit(1);
-  }
+python3 -c '
+import json, sys
+r = json.loads(sys.argv[1])
+if r.get("status") != "passed" or r.get("rules_verified") != 30 or r.get("tcb_lock_verified") is not True:
+    sys.stderr.write("FAIL: TCB rule ledger did not achieve 30/30 passed\n")
+    sys.exit(1)
 ' "$LEDGER_OUT"
 
 echo "=== [3/5] cargo-octet Static Policy Gate (0 Errors) ==="
@@ -76,14 +76,6 @@ echo "=== [4/5] Standalone Zero-Compiler-Dep Verifier Tests (noble-witness-check
 cargo test --offline --locked -p noble-witness-check
 
 echo "=== [5/5] 4-Layer Spec Dossier & M1 Subsumption Verification ==="
-RECEIPT_REL="tools/noble-spec-dossier/receipts/spec-dossier-receipt.json"
-RECEIPT_WAS_CLEAN=0
-if git rev-parse --is-inside-work-tree >/dev/null 2>&1 && git diff --quiet -- "$RECEIPT_REL" 2>/dev/null; then
-  RECEIPT_WAS_CLEAN=1
-fi
-bun tools/noble-spec-dossier/verify-spec-dossier.mjs
-if [[ "$RECEIPT_WAS_CLEAN" -eq 1 ]]; then
-  git checkout -- "$RECEIPT_REL" >/dev/null 2>&1 || true
-fi
+cargo run --offline --locked -p noble-spec-dossier -- verify-all --allow-legacy-v1 --json
 
 echo "=== AUTORESEARCH_CHECKS_ALL_PASSED (5/5) ==="

@@ -17,7 +17,7 @@
 #
 # Usage:
 #   ./tools/noble-release/build-consumer-bundle.sh [--out-dir <DIR>] [--version <VER>]
-#       [--witness-bin <PATH>] [--pack-bin <PATH>] [--lower-bin <PATH>]
+#       [--witness-bin <PATH>] [--pack-bin <PATH>] [--lower-bin <PATH>] [--tools-bin <PATH>]
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -28,6 +28,7 @@ VERSION="v0.1-alpha"
 WITNESS_BIN=""
 PACK_BIN=""
 LOWER_BIN=""
+TOOLS_BIN=""
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -51,6 +52,10 @@ while [ $# -gt 0 ]; do
       LOWER_BIN="$2"
       shift 2
       ;;
+    --tools-bin)
+      TOOLS_BIN="$2"
+      shift 2
+      ;;
     --help|-h)
       sed -n '2,22p' "$0"
       exit 0
@@ -61,12 +66,6 @@ while [ $# -gt 0 ]; do
       ;;
   esac
 done
-
-BUN_BIN="${NOBLE_BUN_BIN:-$(command -v bun 2>/dev/null || true)}"
-if [ -z "$BUN_BIN" ] || [ ! -x "$BUN_BIN" ]; then
-  echo "ERROR: 'bun' not found on PATH (run inside 'nix develop' or set NOBLE_BUN_BIN)" >&2
-  exit 1
-fi
 
 CARGO_BIN="${NOBLE_CARGO_BIN:-$(command -v cargo 2>/dev/null || true)}"
 
@@ -132,6 +131,21 @@ if [ ! -x "$LOWER_BIN" ]; then
   exit 1
 fi
 
+if [ -z "$TOOLS_BIN" ]; then
+  if [ -z "$CARGO_BIN" ] || [ ! -x "$CARGO_BIN" ]; then
+    echo "ERROR: 'cargo' not found on PATH (run inside 'nix develop' or pass --tools-bin)" >&2
+    exit 1
+  fi
+  echo "[3b/5] Building release noble-tools..."
+  (cd "$REPO_ROOT" && "$CARGO_BIN" build --offline --locked --release -p noble-tools --bin noble-tools)
+  TARGET_DIR="$(resolve_cargo_target_dir)"
+  TOOLS_BIN="$TARGET_DIR/release/noble-tools"
+fi
+if [ ! -x "$TOOLS_BIN" ]; then
+  echo "ERROR: noble-tools binary not executable: $TOOLS_BIN" >&2
+  exit 1
+fi
+
 WORK_DIR="$(mktemp -d)"
 trap 'rm -rf "$WORK_DIR"' EXIT
 
@@ -140,7 +154,7 @@ STAGE_DIR="$WORK_DIR/$BUNDLE_NAME"
 mkdir -p "$STAGE_DIR/bin" "$STAGE_DIR/include" "$STAGE_DIR/lib" "$STAGE_DIR/pins" "$STAGE_DIR/examples/ff-consumer-demo"
 
 echo "[4/5] Building libnoble_crypto.npkg + libnoble_parse.npkg + 4-ISA libnoble_crypto_fat.npkg + pins..."
-ARTIFACT_META="$("$BUN_BIN" "$SCRIPT_DIR/prepare-bundle-artifacts.mjs" \
+ARTIFACT_META="$("$TOOLS_BIN" release-bundle \
   --stage-dir "$STAGE_DIR" \
   --witness-bin "$WITNESS_BIN" \
   --pack-bin "$PACK_BIN" \
@@ -181,7 +195,7 @@ fi
 if command -v b3sum >/dev/null 2>&1; then
   (cd "$OUT_DIR" && b3sum "$TARBALL_NAME" > BLAKE3SUMS)
 else
-  TARBALL_B3_HEX="$("$BUN_BIN" "$SCRIPT_DIR/prepare-bundle-artifacts.mjs" --blake3-file "$TARBALL_PATH")"
+  TARBALL_B3_HEX="$("$TOOLS_BIN" release-bundle --blake3-file "$TARBALL_PATH")"
   printf '%s  %s\n' "$TARBALL_B3_HEX" "$TARBALL_NAME" > "$OUT_DIR/BLAKE3SUMS"
 fi
 

@@ -325,17 +325,6 @@ fn test_sql_projection_and_honest_verify() {
     assert_eq!(report.unverified_text_bytes, 0);
 }
 
-fn find_in_path(bin: &str) -> Option<PathBuf> {
-    let path_var = env::var_os("PATH")?;
-    for dir in env::split_paths(&path_var) {
-        let cand = dir.join(bin);
-        if cand.is_file() {
-            return Some(cand);
-        }
-    }
-    None
-}
-
 fn compiler_supports_dlfcn(cc: &Path, probe_dir: &Path) -> bool {
     let probe_c = probe_dir.join("probe_dlfcn.c");
     let probe_out = probe_dir.join("probe_dlfcn.bin");
@@ -380,6 +369,55 @@ fn find_working_c_compiler(probe_dir: &Path) -> Option<PathBuf> {
     None
 }
 
+fn run_noble_crypto_so_build(repo_root: &Path, out_dir: &Path) -> std::process::Output {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(v) = std::env::var_os("NOBLE_TOOLS_BIN") {
+        candidates.push(PathBuf::from(v));
+    }
+    if let Some(ctd) = std::env::var_os("CARGO_TARGET_DIR") {
+        let base = PathBuf::from(ctd);
+        candidates.push(base.join("release/noble-tools"));
+        candidates.push(base.join("debug/noble-tools"));
+    }
+    candidates.push(repo_root.join("target/release/noble-tools"));
+    candidates.push(repo_root.join("target/debug/noble-tools"));
+    if let Some(home) = std::env::var_os("HOME") {
+        let base = PathBuf::from(home).join(".cargo-target");
+        candidates.push(base.join("release/noble-tools"));
+        candidates.push(base.join("debug/noble-tools"));
+    }
+    if let Some(bin) = candidates.into_iter().find(|p| p.is_file()) {
+        return Command::new(&bin)
+            .current_dir(repo_root)
+            .env("NOBLE_PACK_BIN", env!("CARGO_BIN_EXE_noble-pack"))
+            .args(["crypto-so", "build", "--out-dir"])
+            .arg(out_dir)
+            .output()
+            .expect("run noble-tools crypto-so build");
+    }
+    Command::new("cargo")
+        .current_dir(repo_root)
+        .env("NOBLE_PACK_BIN", env!("CARGO_BIN_EXE_noble-pack"))
+        .args([
+            "run",
+            "--offline",
+            "--locked",
+            "--manifest-path",
+            &repo_root.join("Cargo.toml").to_string_lossy(),
+            "-p",
+            "noble-tools",
+            "--bin",
+            "noble-tools",
+            "--",
+            "crypto-so",
+            "build",
+            "--out-dir",
+        ])
+        .arg(out_dir)
+        .output()
+        .expect("run cargo noble-tools crypto-so build")
+}
+
 #[test]
 fn test_live_noble_exec_bench_parity_and_tamper_controls() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -388,28 +426,17 @@ fn test_live_noble_exec_bench_parity_and_tamper_controls() {
         .and_then(Path::parent)
         .expect("repo root")
         .to_path_buf();
-    let build_so = repo_root.join("tools/noble-crypto-so/build-so.mjs");
-    assert!(build_so.is_file(), "expected {}", build_so.display());
 
-    let Some(bun_bin) = find_in_path("bun") else {
-        panic!("bun not found in PATH for live noble_exec_bench integration test");
-    };
     let tmp = unique_temp_dir("live-bench");
     let Some(cc_bin) = find_working_c_compiler(&tmp) else {
         panic!("working C compiler with dlfcn.h not found in PATH for live noble_exec_bench test");
     };
 
-    // 1. Build live 9-kernel libnoble_crypto.so + noble-crypto-manifest.json
-    let so_build = Command::new(&bun_bin)
-        .env("NOBLE_PACK_BIN", env!("CARGO_BIN_EXE_noble-pack"))
-        .arg(&build_so)
-        .arg("--out-dir")
-        .arg(&tmp)
-        .output()
-        .expect("run build-so.mjs");
+    // 1. Build live 14-kernel libnoble_crypto.so + noble-crypto-manifest.json via Rust noble-tools
+    let so_build = run_noble_crypto_so_build(&repo_root, &tmp);
     assert!(
         so_build.status.success(),
-        "build-so.mjs failed: {}",
+        "noble-tools crypto-so build failed: {}",
         String::from_utf8_lossy(&so_build.stderr)
     );
 
@@ -587,26 +614,16 @@ fn test_noble_npkg_h_c99_smoke_and_cli_input_output_flags() {
         .and_then(Path::parent)
         .expect("repo root")
         .to_path_buf();
-    let build_so = repo_root.join("tools/noble-crypto-so/build-so.mjs");
-    let Some(bun_bin) = find_in_path("bun") else {
-        panic!("bun not found in PATH");
-    };
     let tmp = unique_temp_dir("npkg-h-c99");
     let Some(cc_bin) = find_working_c_compiler(&tmp) else {
         panic!("working C compiler not found in PATH");
     };
 
-    // Build libnoble_crypto.so + manifest
-    let so_build = Command::new(&bun_bin)
-        .env("NOBLE_PACK_BIN", env!("CARGO_BIN_EXE_noble-pack"))
-        .arg(&build_so)
-        .arg("--out-dir")
-        .arg(&tmp)
-        .output()
-        .expect("run build-so.mjs");
+    // Build libnoble_crypto.so + manifest via Rust noble-tools
+    let so_build = run_noble_crypto_so_build(&repo_root, &tmp);
     assert!(
         so_build.status.success(),
-        "build-so.mjs failed: {}",
+        "noble-tools crypto-so build failed: {}",
         String::from_utf8_lossy(&so_build.stderr)
     );
 

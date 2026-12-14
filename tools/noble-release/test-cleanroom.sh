@@ -29,6 +29,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
 VERSION="v0.1-alpha"
+TOOLS_BIN=""
 EXTRA_BUILD_ARGS=()
 
 while [ $# -gt 0 ]; do
@@ -48,6 +49,11 @@ while [ $# -gt 0 ]; do
       ;;
     --lower-bin)
       EXTRA_BUILD_ARGS+=(--lower-bin "$2")
+      shift 2
+      ;;
+    --tools-bin)
+      TOOLS_BIN="$2"
+      EXTRA_BUILD_ARGS+=(--tools-bin "$2")
       shift 2
       ;;
     *)
@@ -77,12 +83,19 @@ echo "=== [Clean-Room 2/5] Verifying BLAKE3SUMS & unpacking tarball ==="
 if command -v b3sum >/dev/null 2>&1; then
   (cd "$BUILD_DIR" && b3sum -c BLAKE3SUMS)
 else
-  BUN_BIN="${NOBLE_BUN_BIN:-$(command -v bun 2>/dev/null || true)}"
-  if [ -z "$BUN_BIN" ] || [ ! -x "$BUN_BIN" ]; then
-    echo "[FAIL] Neither b3sum nor bun found to verify BLAKE3SUMS" >&2
+  if [ -z "$TOOLS_BIN" ] || [ ! -x "$TOOLS_BIN" ]; then
+    for cand in "${CARGO_TARGET_DIR:-$REPO_ROOT/target}/release/noble-tools" "$HOME/.cargo-target/release/noble-tools"; do
+      if [ -x "$cand" ]; then
+        TOOLS_BIN="$cand"
+        break
+      fi
+    done
+  fi
+  if [ -z "$TOOLS_BIN" ] || [ ! -x "$TOOLS_BIN" ]; then
+    echo "[FAIL] Neither b3sum nor noble-tools found to verify BLAKE3SUMS" >&2
     exit 1
   fi
-  ACTUAL_B3="$("$BUN_BIN" "$SCRIPT_DIR/prepare-bundle-artifacts.mjs" --blake3-file "$TARBALL_PATH")"
+  ACTUAL_B3="$("$TOOLS_BIN" release-bundle --blake3-file "$TARBALL_PATH")"
   EXPECTED_FILE="$(awk '{print $2}' "$BUILD_DIR/BLAKE3SUMS")"
   if [ "$ACTUAL_B3" != "$TARBALL_BLAKE3" ] || [ "$EXPECTED_FILE" != "$TARBALL_NAME" ]; then
     echo "[FAIL] BLAKE3SUMS mismatch: expected ${TARBALL_BLAKE3} ${TARBALL_NAME}, got ${ACTUAL_B3} ${EXPECTED_FILE}" >&2

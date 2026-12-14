@@ -148,15 +148,16 @@ let prologue =
   ++ "REPO=\"${NOBLE_REPO_ROOT:-$PWD}\"; cd \"$REPO\"; "
   ++ "OUT_ROOT=\"${NOBLE_IROH_FACTORY_OUT_DIR:-artifacts/iroh-ai-factory}\"; "
   ++ "BUN=\"${NOBLE_BUN_BIN:-bun}\"; "
+  ++ "DOSSIER_BIN=\"${NOBLE_SPEC_DOSSIER_BIN:-target/release/noble-spec-dossier}\"; "
   ++ "CARGO=\"${NOBLE_CARGO_BIN:-cargo}\"; "
   ++ "mkdir -p \"$OUT_ROOT\"; "
 in
 
 let spec_redteam_gate_cmd =
   prologue
-  ++ "\"$BUN\" tools/noble-spec-dossier/spec-breaker.mjs --self-test --json "
+  ++ "\"$DOSSIER_BIN\" spec-breaker --self-test --json "
   ++ "> \"$OUT_ROOT/spec-redteam.json\"; "
-  ++ "\"$BUN\" -e 'const r = JSON.parse(require(\"node:fs\").readFileSync(process.argv[1], \"utf8\")); if (r.passed !== true) process.exit(1);' "
+  ++ "python3 -c 'import json, sys; r = json.load(open(sys.argv[1])); sys.exit(0 if r.get(\"passed\") is True else 1)' "
   ++ "\"$OUT_ROOT/spec-redteam.json\"; "
   ++ "echo \"spec_redteam_gate:pass\""
 in

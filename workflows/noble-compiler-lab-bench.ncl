@@ -143,7 +143,7 @@ let prologue =
   "set -eu; "
   ++ "REPO=\"${NOBLE_REPO_ROOT:-$PWD}\"; cd \"$REPO\"; "
   ++ "OUT_ROOT=\"${NOBLE_BENCH_OUT_DIR:-artifacts/noble-compiler-lab-bench}\"; "
-  ++ "BUN=\"${NOBLE_BUN_BIN:-bun}\"; "
+  ++ "TOOLS_BIN=\"${NOBLE_TOOLS_BIN:-target/release/noble-tools}\"; "
   ++ "CLANG=\"${NOBLE_CLANG_BIN:-clang}\"; "
   ++ "COMPILER_LAB=\"${NOBLE_BENCH_COMPILER_LAB_BIN:-compiler-lab}\"; "
   ++ "SAMPLES=\"${NOBLE_BENCH_SAMPLES:-40}\"; "
@@ -163,7 +163,7 @@ let build_libnoble_crypto_cmd =
   ++ "    --target-dir \"$OUT_ROOT/target-bench\"; "
   ++ "  cp \"$OUT_ROOT/target-bench/release/noble-compiler-lab-bench\" \"$BENCH_BIN\"; "
   ++ "fi; "
-  ++ "\"$BUN\" tools/noble-crypto-so/build-so.mjs --out-dir \"$OUT_ROOT/dist\" "
+  ++ "\"$TOOLS_BIN\" crypto-so build --out-dir \"$OUT_ROOT/dist\" "
   ++ "> \"$OUT_ROOT/build-so.json\"; "
   ++ "echo \"build_libnoble_crypto:pass\""
 in

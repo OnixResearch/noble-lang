@@ -20,8 +20,8 @@ use serde_json::{json, Value};
 
 const MODULE_REL: &str = "verification/gpu-lower/proofs/NobleFullParserRefinement.lean";
 const ROUTE_LEDGER_REL: &str = "verification/pcc-route-coverage.json";
-const RELEASE_SCRIPT_REL: &str = "tools/noble-release/prepare-bundle-artifacts.mjs";
-const TRANSPORT_SCRIPT_REL: &str = "tools/noble-crypto-so/evidence-transport.mjs";
+const RELEASE_SCRIPT_REL: &str = "crates/noble-tools/src/release_bundle.rs";
+const TRANSPORT_SCRIPT_REL: &str = "crates/noble-tools/src/evidence_transport.rs";
 const CTX_CANARY: u64 = 0xAAAA_AAAA_AAAA_AAAA;
 
 struct ParserPin {
@@ -1339,33 +1339,52 @@ fn check_release_claim(
     let authenticated_tier = if transport_path.is_file() {
         let transport_src = fs::read_to_string(&transport_path)
             .map_err(|e| format!("failed reading {}: {e}", transport_path.display()))?;
-        extract_after_key_quoted(&transport_src, "export const AUTHENTICATED_BYTES_TIER =")
+        extract_after_key_quoted(&transport_src, "pub const AUTHENTICATED_BYTES_TIER: &str =")
+            .or_else(|| {
+                extract_after_key_quoted(&transport_src, "export const AUTHENTICATED_BYTES_TIER =")
+            })
             .unwrap_or_else(|| "AUTHENTICATED_BYTES".to_string())
     } else {
         "AUTHENTICATED_BYTES".to_string()
     };
 
-    let parse_section = match release_src.find("const parseManifest = {") {
-        Some(start) => match release_src[start..].find("const parseSoPath") {
-            Some(rel_end) => &release_src[start..start + rel_end],
-            None => "",
-        },
-        None => "",
-    };
-
     let resolve_tier = |tok: Option<String>| -> Option<String> {
         tok.map(|t| {
-            if t == "AUTHENTICATED_BYTES_TIER" {
+            let trimmed = t.trim().trim_end_matches(';').trim();
+            if trimmed == "AUTHENTICATED_BYTES_TIER" {
                 authenticated_tier.clone()
             } else {
-                t.trim_matches('"').to_string()
+                trimmed.trim_matches('"').to_string()
             }
         })
     };
 
-    let manifest_tier = resolve_tier(extract_after_key_token(parse_section, "verification_tier:"));
-    let semantic_admission_false = has_semantic_admission_false(parse_section);
-    let manifest_evidence_scope = extract_after_key_quoted(parse_section, "evidence_scope:");
+    let (manifest_tier, semantic_admission_false, manifest_evidence_scope) =
+        if release_src.contains("PARSE_MANIFEST_VERIFICATION_TIER") {
+            let tier = resolve_tier(extract_after_key_token(
+                &release_src,
+                "pub const PARSE_MANIFEST_VERIFICATION_TIER: &str =",
+            ));
+            let scope = extract_after_key_quoted(
+                &release_src,
+                "pub const PARSE_MANIFEST_EVIDENCE_SCOPE: &str =",
+            );
+            let sem_false = release_src
+                .contains("pub const PARSE_MANIFEST_SEMANTIC_ADMISSION: bool = false;");
+            (tier, sem_false, scope)
+        } else {
+            let parse_section = match release_src.find("const parseManifest = {") {
+                Some(start) => match release_src[start..].find("const parseSoPath") {
+                    Some(rel_end) => &release_src[start..start + rel_end],
+                    None => "",
+                },
+                None => "",
+            };
+            let tier = resolve_tier(extract_after_key_token(parse_section, "verification_tier:"));
+            let sem_false = has_semantic_admission_false(parse_section);
+            let scope = extract_after_key_quoted(parse_section, "evidence_scope:");
+            (tier, sem_false, scope)
+        };
 
     let parse_symbol = |symbol: &str| -> (bool, Option<String>, Option<String>) {
         let needle = format!("symbol: \"{symbol}\"");

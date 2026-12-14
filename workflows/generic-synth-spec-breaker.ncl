@@ -134,6 +134,7 @@ let prologue =
   ++ "OUT_ROOT=\"${NOBLE_FUNNEL_OUT_DIR:-artifacts/synth-funnel}\"; "
   ++ "DOSSIER=\"${NOBLE_DOSSIER:-tools/noble-spec-dossier/dossiers/mcp-egress-filter.v1.json}\"; "
   ++ "BUN=\"${NOBLE_BUN_BIN:-bun}\"; "
+  ++ "DOSSIER_BIN=\"${NOBLE_SPEC_DOSSIER_BIN:-target/release/noble-spec-dossier}\"; "
   ++ "SYNTH=\"${NOBLE_SYNTH_CHECK_BIN:-target/release/noble-synth-check}\"; "
   ++ "LOWER=\"${NOBLE_LOWER_BIN:-target/release/noble-lower}\"; "
   ++ "PCC=\"${NOBLE_PCC_BIN:-target/release/noble-pcc}\"; "
@@ -143,7 +144,7 @@ let spec_breaker_cmd =
   prologue
   ++ "mkdir -p \"$OUT_ROOT\"; "
   ++ "MAX_SCORE=\"${NOBLE_SPEC_BREAKER_MAX_SCORE:-25}\"; "
-  ++ "\"$BUN\" tools/noble-spec-dossier/spec-breaker.mjs "
+  ++ "\"$DOSSIER_BIN\" spec-breaker "
   ++ "--dossier \"$DOSSIER\" --max-score \"$MAX_SCORE\" --json "
   ++ "> \"$OUT_ROOT/spec-breaker-report.json\"; "
   ++ "echo \"spec-breaker:pass\""

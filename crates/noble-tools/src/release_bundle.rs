@@ -1,0 +1,1372 @@
+//! Deterministic Stage Helper for the Noble Consumer Release Bundle (`release-bundle`).
+//!
+//! Direct Rust port of `tools/noble-release/prepare-bundle-artifacts.mjs`.
+//! Builds and self-verifies THREE authenticated-byte `.npkg` containers:
+//!   1. `lib/libnoble_crypto.npkg` (14 symbols, 12,967 B .text, 0 B uncovered RX)
+//!   2. `lib/libnoble_parse.npkg`  (3 symbols: UTF-8 AVX2 506 B + HTTP/1.1 + DNS, 0 B uncovered RX)
+//!   3. `lib/libnoble_crypto_fat.npkg` (4-ISA multi-ISA fat `.npkg`: x86_64-avx512vl, x86_64-avx2,
+//!      aarch64-neon, wasm32)
+//!
+//! Never fabricates receipts or theorem statements; shipping metadata declares `AUTHENTICATED_BYTES`
+//! and `semantic_admission: false`. Also provides `--blake3-file <PATH>` for `BLAKE3SUMS`.
+
+use std::collections::BTreeSet;
+use std::env;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde_json::{json, Map, Value};
+
+use crate::crypto_so::{
+    blake3_domain_parts, blake3_hex, build_elf64_shared_object, build_lib_noble_crypto,
+    current_git_commit, extract_lean_chunks, extract_lean_static_stack_bound, make_temp_dir,
+    pack_lib_noble_crypto_npkg, strip_lean_comments, BuildCryptoOptions, ElfKernelInput,
+    KERNEL_SPECS,
+};
+use crate::evidence_transport::{
+    assert_authenticated_unreplayed_verdict, build_boundary_package_envelope_v2,
+    build_spec_pins_manifest, load_transport_evidence, ExpectedVerdict, OptionalBoundaryEvidence,
+    AUTHENTICATED_BYTES_TIER,
+};
+use crate::lms_signer::{npkg_signing_inputs_from_header, sign_npkg_envelope, TestLmsSigner};
+
+const FREESTANDING_BLAKE3_C: &str = r#"
+typedef unsigned char uint8_t;
+typedef unsigned int uint32_t;
+typedef long long int64_t;
+
+static inline uint32_t b3_rd32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8)
+         | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static inline void b3_wr32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
+}
+static inline uint32_t b3_rotr32(uint32_t x, uint32_t n) {
+    return (x >> n) | (x << (32u - n));
+}
+static inline void b3_g(uint32_t s[16], int a, int b, int c, int d, uint32_t mx, uint32_t my) {
+    s[a] = s[a] + s[b] + mx; s[d] = b3_rotr32(s[d] ^ s[a], 16u);
+    s[c] = s[c] + s[d];      s[b] = b3_rotr32(s[b] ^ s[c], 12u);
+    s[a] = s[a] + s[b] + my; s[d] = b3_rotr32(s[d] ^ s[a], 8u);
+    s[c] = s[c] + s[d];      s[b] = b3_rotr32(s[b] ^ s[c], 7u);
+}
+static inline void b3_permute(uint32_t m[16]) {
+    uint32_t t0=m[2],t1=m[6],t2=m[3],t3=m[10],t4=m[7],t5=m[0],t6=m[4],t7=m[13];
+    uint32_t t8=m[1],t9=m[11],t10=m[12],t11=m[5],t12=m[9],t13=m[14],t14=m[15],t15=m[8];
+    m[0]=t0;m[1]=t1;m[2]=t2;m[3]=t3;m[4]=t4;m[5]=t5;m[6]=t6;m[7]=t7;
+    m[8]=t8;m[9]=t9;m[10]=t10;m[11]=t11;m[12]=t12;m[13]=t13;m[14]=t14;m[15]=t15;
+}
+int64_t noble_blake3_compress(uint8_t *ctx, uint8_t *io, int64_t op, int64_t len) {
+    (void)len;
+    if (op != 1 && op != 2) return -44;
+    uint32_t cv[8], m[16], s[16];
+    for (int i = 0; i < 8; i++) cv[i] = b3_rd32(ctx + i * 4);
+    for (int i = 0; i < 16; i++) m[i] = b3_rd32(io + i * 4);
+    for (int i = 0; i < 8; i++) s[i] = cv[i];
+    s[8]=0x6A09E667u; s[9]=0xBB67AE85u; s[10]=0x3C6EF372u; s[11]=0xA54FF53Au;
+    s[12]=b3_rd32(ctx+32); s[13]=b3_rd32(ctx+36); s[14]=b3_rd32(ctx+40); s[15]=b3_rd32(ctx+44);
+    for (int r = 0; r < 7; r++) {
+        b3_g(s,0,4,8,12,m[0],m[1]);   b3_g(s,1,5,9,13,m[2],m[3]);
+        b3_g(s,2,6,10,14,m[4],m[5]);  b3_g(s,3,7,11,15,m[6],m[7]);
+        b3_g(s,0,5,10,15,m[8],m[9]);  b3_g(s,1,6,11,12,m[10],m[11]);
+        b3_g(s,2,7,8,13,m[12],m[13]); b3_g(s,3,4,9,14,m[14],m[15]);
+        if (r < 6) b3_permute(m);
+    }
+    for (int i = 0; i < 8; i++) { s[i] ^= s[i+8]; s[i+8] ^= cv[i]; }
+    int n = (op == 1) ? 16 : 8;
+    for (int i = 0; i < n; i++) b3_wr32(io + 64 + i * 4, s[i]);
+    return (op == 1) ? 64 : 32;
+}
+"#;
+
+fn resolve_executable(name: &str, env_key: &str, extra: &[&str]) -> Result<PathBuf, String> {
+    if let Ok(v) = env::var(env_key) {
+        let p = PathBuf::from(v);
+        if p.is_file() {
+            return Ok(p);
+        }
+    }
+    if let Ok(out) = Command::new("which").arg(name).output() {
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !s.is_empty() {
+                return Ok(PathBuf::from(s));
+            }
+        }
+    }
+    for cand in extra {
+        let p = PathBuf::from(cand);
+        if p.is_file() {
+            return Ok(p);
+        }
+    }
+    Err(format!("Required executable '{name}' not found"))
+}
+
+fn resolve_noble_lower_bin(repo_root: &Path, lower_bin: Option<&Path>) -> Result<PathBuf, String> {
+    if let Some(p) = lower_bin {
+        if p.is_file() {
+            return Ok(p.to_path_buf());
+        }
+    }
+    let home = env::var("HOME").ok().map(PathBuf::from);
+    let ctd = env::var("CARGO_TARGET_DIR").ok().map(PathBuf::from);
+    let mut cands = vec![
+        env::var("NOBLE_LOWER_BIN").ok().map(PathBuf::from),
+        ctd.as_ref().map(|d| d.join("release/noble-lower")),
+        ctd.as_ref().map(|d| d.join("debug/noble-lower")),
+        Some(repo_root.join("target/release/noble-lower")),
+        Some(repo_root.join("target/debug/noble-lower")),
+        home.as_ref().map(|h| h.join(".cargo-target/release/noble-lower")),
+        home.as_ref().map(|h| h.join(".cargo-target/debug/noble-lower")),
+    ];
+    let mut existing: Vec<PathBuf> = cands
+        .drain(..)
+        .flatten()
+        .filter(|p| p.is_file())
+        .collect();
+    existing.sort_by(|a, b| {
+        let ma = fs::metadata(a).and_then(|m| m.modified()).ok();
+        let mb = fs::metadata(b).and_then(|m| m.modified()).ok();
+        mb.cmp(&ma)
+    });
+    existing.into_iter().next().ok_or_else(|| {
+        "noble-lower binary not found (pass --lower-bin <PATH> or build release noble-lower)".to_string()
+    })
+}
+
+/// Extract `def <def_name> : List (List Nat) := [...]` or `List (List UInt8)` from Lean source.
+pub fn extract_lean_nat_or_uint8_chunks(lean_abs: &Path, def_name: &str) -> Result<Vec<u8>, String> {
+    let raw = fs::read_to_string(lean_abs)
+        .map_err(|e| format!("failed reading {}: {e}", lean_abs.display()))?;
+    let src = strip_lean_comments(&raw)?;
+    let nat_marker = format!("def {def_name} : List (List Nat) :=");
+    let Some(idx) = src.find(&nat_marker) else {
+        return extract_lean_chunks(lean_abs, def_name);
+    };
+    let tail = &src[idx + nat_marker.len()..];
+    let open = tail
+        .find('[')
+        .ok_or_else(|| format!("Missing '[' after '{nat_marker}' in {}", lean_abs.display()))?;
+    let mut depth = 0usize;
+    let mut end = None;
+    for (off, ch) in tail[open..].char_indices() {
+        if ch == '[' {
+            depth += 1;
+        } else if ch == ']' {
+            depth -= 1;
+            if depth == 0 {
+                end = Some(open + off + 1);
+                break;
+            }
+        }
+    }
+    let end = end.ok_or_else(|| format!("Unclosed '[' after '{nat_marker}'"))?;
+    let body = &tail[open..end];
+    let mut out = Vec::new();
+    let bytes = body.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            if i + 1 < bytes.len() && bytes[i] == b'0' && (bytes[i + 1] == b'x' || bytes[i + 1] == b'X') {
+                i += 2;
+                while i < bytes.len() && bytes[i].is_ascii_hexdigit() {
+                    i += 1;
+                }
+                let tok = &body[start..i];
+                let val = u32::from_str_radix(&tok[2..], 16)
+                    .map_err(|_| format!("Invalid byte literal '{tok}' in {def_name}"))?;
+                if val > 255 {
+                    return Err(format!("Invalid byte literal '{tok}' in {def_name}"));
+                }
+                out.push(val as u8);
+            } else {
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                let tok = &body[start..i];
+                let val = tok
+                    .parse::<u32>()
+                    .map_err(|_| format!("Invalid byte literal '{tok}' in {def_name}"))?;
+                if val > 255 {
+                    return Err(format!("Invalid byte literal '{tok}' in {def_name}"));
+                }
+                out.push(val as u8);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    if out.is_empty() {
+        return Err(format!("Empty byte list in {def_name}"));
+    }
+    Ok(out)
+}
+
+fn compile_nssa_regalloc(
+    repo_root: &Path,
+    lower_exe: &Path,
+    nssa_rel: &str,
+    out_bin: &Path,
+) -> Result<(Value, Vec<u8>), String> {
+    let nssa_abs = repo_root.join(nssa_rel);
+    let out = Command::new(lower_exe)
+        .args([
+            "compile-store-world-regalloc",
+            "--ssa",
+            &nssa_abs.to_string_lossy(),
+            "--out-bin",
+            &out_bin.to_string_lossy(),
+        ])
+        .current_dir(repo_root)
+        .output()
+        .map_err(|e| format!("failed running noble-lower: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "noble-lower compile-store-world-regalloc failed for {nssa_rel}:\n{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        ));
+    }
+    let meta: Value = serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())?;
+    if meta["status"].as_str() != Some("ok") {
+        return Err(format!("noble-lower returned non-ok for {nssa_rel}: {meta}"));
+    }
+    let bytes = fs::read(out_bin).map_err(|e| e.to_string())?;
+    let expected_len = meta["regalloc_text_len"].as_u64().unwrap_or(0) as usize;
+    if bytes.len() != expected_len {
+        return Err(format!(
+            "compiled binary length mismatch for {nssa_rel}: {} != {expected_len}",
+            bytes.len()
+        ));
+    }
+    Ok((meta, bytes))
+}
+
+fn self_verify_npkg_dual_mode(
+    witness_exe: &Path,
+    npkg_path: &Path,
+    pubkey_path: &Path,
+    spec_pins_path: &Path,
+    expected_manifest: &Value,
+    expected_blake3: &str,
+    witness: &str,
+) -> Result<(Value, Value), String> {
+    let v_run = Command::new(witness_exe)
+        .args([
+            "verify-npkg",
+            "--npkg",
+            &npkg_path.to_string_lossy(),
+            "--pubkey-json",
+            &pubkey_path.to_string_lossy(),
+        ])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !v_run.status.success() {
+        return Err(format!(
+            "noble-witness-check verify-npkg (LMS) failed for {}:\n{}\n{}",
+            npkg_path.display(),
+            String::from_utf8_lossy(&v_run.stdout),
+            String::from_utf8_lossy(&v_run.stderr),
+        ));
+    }
+    let verdict: Value = serde_json::from_slice(&v_run.stdout).map_err(|e| e.to_string())?;
+    let exp = ExpectedVerdict {
+        abi_id: expected_manifest["abi_id"].as_str(),
+        npkg_blake3: Some(expected_blake3),
+        exported_symbol_count: expected_manifest["kernel_count"].as_u64(),
+    };
+    assert_authenticated_unreplayed_verdict(&verdict, &exp)?;
+    if verdict["wx_clean"].as_bool() != Some(true) {
+        return Err("expected wx_clean=true".to_string());
+    }
+    if witness == "symbol_receipts" {
+        if verdict["symbol_receipts"]["receipt_bound_symbol_count"].as_u64()
+            != expected_manifest["kernel_count"].as_u64()
+        {
+            return Err("symbol_receipts receipt_bound_symbol_count mismatch".to_string());
+        }
+    } else if !verdict["symbol_receipts"].is_null() {
+        return Err("expected symbol_receipts=null when witness=none".to_string());
+    }
+
+    let k_run = Command::new(witness_exe)
+        .args([
+            "verify-npkg",
+            "--npkg",
+            &npkg_path.to_string_lossy(),
+            "--pinned-spec-manifest",
+            &spec_pins_path.to_string_lossy(),
+        ])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !k_run.status.success() {
+        return Err(format!(
+            "noble-witness-check verify-npkg (--pinned-spec-manifest) failed for {}:\n{}\n{}",
+            npkg_path.display(),
+            String::from_utf8_lossy(&k_run.stdout),
+            String::from_utf8_lossy(&k_run.stderr),
+        ));
+    }
+    let keyless_verdict: Value = serde_json::from_slice(&k_run.stdout).map_err(|e| e.to_string())?;
+    if keyless_verdict["auth_mode"].as_str() != Some("pinned_spec_id_zero_key") {
+        return Err("expected auth_mode=pinned_spec_id_zero_key".to_string());
+    }
+    assert_authenticated_unreplayed_verdict(&keyless_verdict, &exp)?;
+    if witness == "symbol_receipts" {
+        let cnt = keyless_verdict["pinned_spec_ids"]
+            .as_object()
+            .map(Map::len)
+            .unwrap_or(0) as u64;
+        if Some(cnt) != expected_manifest["kernel_count"].as_u64() {
+            return Err("keyless pinned_spec_ids count mismatch".to_string());
+        }
+    } else if !keyless_verdict["pinned_spec_ids"].is_null() {
+        return Err("no-witness pins must not claim a spec map".to_string());
+    }
+    Ok((verdict, keyless_verdict))
+}
+
+/// Validates a WebAssembly 1.0 binary header (`\0asm\x01\x00\x00\x00`) and verifies all sections
+/// are well-formed and complete (plus checks export of `noble_blake3_compress`).
+fn validate_wasm_binary_basic(wasm_bytes: &[u8]) -> Result<(), String> {
+    if wasm_bytes.len() < 8 || &wasm_bytes[0..8] != b"\x00asm\x01\x00\x00\x00" {
+        return Err("invalid WebAssembly 1.0 magic/version header".to_string());
+    }
+    let mut pos = 8usize;
+    let mut found_export_name = false;
+    while pos < wasm_bytes.len() {
+        let sec_id = wasm_bytes[pos];
+        pos += 1;
+        let mut size: u32 = 0;
+        let mut shift = 0u32;
+        let mut count = 0u32;
+        let mut done = false;
+        while pos < wasm_bytes.len() && count < 5 {
+            let b = wasm_bytes[pos];
+            pos += 1;
+            if count == 4 && (b & 0xf0) != 0 {
+                return Err("malformed ULEB128 section size in wasm32 slice".to_string());
+            }
+            size |= u32::from(b & 0x7f) << shift;
+            shift += 7;
+            count += 1;
+            if (b & 0x80) == 0 {
+                done = true;
+                break;
+            }
+        }
+        if !done || pos + (size as usize) > wasm_bytes.len() {
+            return Err("truncated section in wasm32 slice".to_string());
+        }
+        let payload = &wasm_bytes[pos..pos + (size as usize)];
+        if sec_id == 7
+            && payload
+                .windows(b"noble_blake3_compress".len())
+                .any(|w| w == b"noble_blake3_compress")
+        {
+            found_export_name = true;
+        }
+        pos += size as usize;
+    }
+    if !found_export_name {
+        return Err("wasm32 slice missing noble_blake3_compress export".to_string());
+    }
+    Ok(())
+}
+
+pub struct ReleaseBundleArgs {
+    pub stage_dir: PathBuf,
+    pub witness_bin: PathBuf,
+    pub pack_bin: PathBuf,
+    pub lower_bin: Option<PathBuf>,
+    pub evidence_dir: Option<PathBuf>,
+    pub independent_pubkey_json: Option<PathBuf>,
+}
+
+/// Deterministic parse-manifest metadata descriptor audited by `noble-ci-gates check-full-parser-refinement`.
+/// Kept explicit so any accidental overstatement (e.g. `T1_NATIVE_BYTES` without universal byte proof)
+/// fails closed at CI time.
+pub struct ParseSymbolClaim {
+    pub symbol: &'static str,
+    pub verification_tier: &'static str,
+    pub evidence_scope: &'static str,
+}
+
+pub const PARSE_MANIFEST_VERIFICATION_TIER: &str = AUTHENTICATED_BYTES_TIER;
+pub const PARSE_MANIFEST_EVIDENCE_SCOPE: &str = "authenticated_bytes_only";
+pub const PARSE_MANIFEST_SEMANTIC_ADMISSION: bool = false;
+
+pub const PARSE_SYMBOL_CLAIMS: [ParseSymbolClaim; 3] = [
+    ParseSymbolClaim {
+        symbol: "noble_utf8_validate_fast",
+        verification_tier: AUTHENTICATED_BYTES_TIER,
+        evidence_scope: "authenticated_bytes_no_consumer_certification",
+    },
+    ParseSymbolClaim {
+        symbol: "noble_http1_req_parse",
+        verification_tier: AUTHENTICATED_BYTES_TIER,
+        evidence_scope: "spec_only_no_compiled_byte_refinement",
+    },
+    ParseSymbolClaim {
+        symbol: "noble_dns_wire_parse",
+        verification_tier: AUTHENTICATED_BYTES_TIER,
+        evidence_scope: "spec_only_no_compiled_byte_refinement",
+    },
+];
+
+pub fn prepare_bundle_artifacts(repo_root: &Path, args: &ReleaseBundleArgs) -> Result<Value, String> {
+    if args.evidence_dir.is_some() != args.independent_pubkey_json.is_some() {
+        return Err("--evidence-dir and --independent-pubkey-json must be supplied together".to_string());
+    }
+
+    let scratch_dir = make_temp_dir("noble-release-stage")?;
+    let result = (|| -> Result<Value, String> {
+        let lib_dir = args.stage_dir.join("lib");
+        let pins_dir = args.stage_dir.join("pins");
+        let include_dir = args.stage_dir.join("include");
+        fs::create_dir_all(&lib_dir).map_err(|e| e.to_string())?;
+        fs::create_dir_all(&pins_dir).map_err(|e| e.to_string())?;
+        fs::create_dir_all(&include_dir).map_err(|e| e.to_string())?;
+
+        for hdr in ["noble_npkg_core.h", "noble_npkg_port_baremetal.h", "noble_npkg.h"] {
+            let src = repo_root.join("tools/noble-pack/include").join(hdr);
+            let dst = include_dir.join(hdr);
+            fs::copy(&src, &dst)
+                .map_err(|e| format!("failed copying {}: {e}", src.display()))?;
+            fs::set_permissions(&dst, fs::Permissions::from_mode(0o644))
+                .map_err(|e| e.to_string())?;
+        }
+
+        let git_commit = current_git_commit(repo_root);
+        let signer = TestLmsSigner::dev_ci_default();
+        let pubkey_hex = signer.public_key_hex();
+        let pubkey_obj = json!({
+            "schema": "noble-lms-pubkey/v1",
+            "algorithm": "NIST SP 800-208 LMS_SHAKE_M32_H5",
+            "key_role": "dev_ci_test_only",
+            "warning": "Deterministic dev/CI LMS test key for alpha release packaging (NOT a hardware HSM root). For keyless zero-trust verification, pin pins/spec-pins.json or pins/parse-spec-pins.json (--pinned-spec-manifest), or re-sign with your own hardware root key.",
+            "lms_pubkey_hex": pubkey_hex,
+        });
+        let pubkey_path = pins_dir.join("dev-ci-lms-pubkey.json");
+        fs::write(
+            &pubkey_path,
+            format!("{}\n", serde_json::to_string_pretty(&pubkey_obj).unwrap_or_default()),
+        )
+        .map_err(|e| e.to_string())?;
+
+        // 1. Build 14-symbol libnoble_crypto.npkg
+        let mut built_crypto = build_lib_noble_crypto(
+            repo_root,
+            &scratch_dir,
+            &BuildCryptoOptions {
+                emit_npkg: false,
+                ..BuildCryptoOptions::default()
+            },
+        )?;
+        let manifest = &mut built_crypto.manifest;
+        if manifest["kernel_count"].as_u64() != Some(14)
+            || manifest["text_len_bytes"].as_u64() != Some(12967)
+            || manifest["uncovered_rx_bytes"].as_u64() != Some(0)
+            || manifest["max_stack_bound_bytes"].as_u64() != Some(264)
+        {
+            return Err("unexpected libnoble_crypto manifest invariants".to_string());
+        }
+        manifest["verification_tier"] = json!(AUTHENTICATED_BYTES_TIER);
+        manifest["evidence_scope"] = json!("authenticated_bytes_no_consumer_certification");
+        manifest["semantic_admission"] = json!(false);
+        if let Some(syms) = manifest["symbols"].as_array_mut() {
+            for sym in syms {
+                sym["verification_tier"] = json!(AUTHENTICATED_BYTES_TIER);
+                sym["evidence_scope"] = json!("authenticated_bytes_no_consumer_certification");
+            }
+        }
+        fs::write(
+            &built_crypto.manifest_path,
+            format!("{}\n", serde_json::to_string_pretty(manifest).unwrap_or_default()),
+        )
+        .map_err(|e| e.to_string())?;
+
+        let crypto_evidence = if let (Some(ed), Some(pk)) =
+            (args.evidence_dir.as_deref(), args.independent_pubkey_json.as_deref())
+        {
+            let ev = load_transport_evidence(ed, manifest, &args.witness_bin, pk)?;
+            if ev.approval["spec_id"] != manifest["spec_id"]
+                || ev.approval["contract_id"] != manifest["contract_id"]
+                || ev.approval["abi_id"] != manifest["abi_id"]
+                || ev.approval["so_blake3"] != manifest["so_blake3"]
+            {
+                return Err("evidence identity != manifest".to_string());
+            }
+            Some(ev)
+        } else {
+            None
+        };
+
+        let (crypto_approval_path, crypto_sym_bundle_path, crypto_pubkey_path) =
+            if crypto_evidence.is_some() {
+                let ed = args.evidence_dir.as_deref().expect("checked");
+                let pk = args.independent_pubkey_json.as_deref().expect("checked");
+                (
+                    ed.join("approval.json"),
+                    Some(ed.join("symbol-receipts.json")),
+                    pk.to_path_buf(),
+                )
+            } else {
+                let crypto_env = build_boundary_package_envelope_v2(
+                    &signer,
+                    0,
+                    manifest,
+                    &OptionalBoundaryEvidence::default(),
+                )?;
+                let env_path = scratch_dir.join("crypto-lms-envelope.json");
+                fs::write(
+                    &env_path,
+                    format!("{}\n", serde_json::to_string_pretty(&crypto_env).unwrap_or_default()),
+                )
+                .map_err(|e| e.to_string())?;
+                (env_path, None, pubkey_path.clone())
+            };
+
+        let npkg_out_path = lib_dir.join("libnoble_crypto.npkg");
+        let packed_crypto = pack_lib_noble_crypto_npkg(
+            repo_root,
+            &built_crypto.so_path,
+            &built_crypto.manifest_path,
+            &npkg_out_path,
+            crypto_sym_bundle_path.as_deref(),
+            Some(&crypto_approval_path),
+            Some(&args.pack_bin),
+        )?;
+
+        let spec_pins_path = pins_dir.join("spec-pins.json");
+        let crypto_witness = if crypto_evidence.is_some() {
+            "symbol_receipts"
+        } else {
+            "none"
+        };
+        let spec_pins = build_spec_pins_manifest(
+            manifest,
+            crypto_evidence.as_ref().map(|e| &e.bundle),
+            crypto_witness,
+        )?;
+        fs::write(
+            &spec_pins_path,
+            format!("{}\n", serde_json::to_string_pretty(&spec_pins).unwrap_or_default()),
+        )
+        .map_err(|e| e.to_string())?;
+
+        let (crypto_verdict, _) = self_verify_npkg_dual_mode(
+            &args.witness_bin,
+            &npkg_out_path,
+            &crypto_pubkey_path,
+            &spec_pins_path,
+            manifest,
+            &packed_crypto.npkg_blake3,
+            crypto_witness,
+        )?;
+
+        // 2. Build 3-symbol libnoble_parse.npkg (UTF-8 AVX2 506 B + HTTP/1.1 + DNS)
+        let lower_exe = resolve_noble_lower_bin(repo_root, args.lower_bin.as_deref())?;
+        let parse_lean_rel = "verification/gpu-lower/proofs/NobleParseFastByteProof.lean";
+        let parse_lean_abs = repo_root.join(parse_lean_rel);
+
+        let utf8_bytes = extract_lean_nat_or_uint8_chunks(&parse_lean_abs, "utf8ValidateFastChunks")?;
+        if utf8_bytes.len() != 506 {
+            return Err(format!("expected 506 B UTF-8 AVX2 kernel, got {}", utf8_bytes.len()));
+        }
+        let utf8_stack = extract_lean_static_stack_bound(&parse_lean_abs, "utf8ValidateFastStackBound", None)?;
+        if utf8_stack != 8 {
+            return Err(format!("expected 8 B UTF-8 stack bound, got {utf8_stack}"));
+        }
+
+        let (http1_meta, http1_bytes) = compile_nssa_regalloc(
+            repo_root,
+            &lower_exe,
+            "kernels/parse/http1_req_parse.nssa",
+            &scratch_dir.join("http1_req_parse.bin"),
+        )?;
+        let (dns_meta, dns_bytes) = compile_nssa_regalloc(
+            repo_root,
+            &lower_exe,
+            "kernels/parse/dns_wire_parse.nssa",
+            &scratch_dir.join("dns_wire_parse.bin"),
+        )?;
+
+        struct ParseKernelSpec {
+            symbol: &'static str,
+            nssa_path: &'static str,
+            lean_def: &'static str,
+            lean_prog: &'static str,
+            isa_required: &'static str,
+            stack_bound_bytes: u64,
+            verification_tier: &'static str,
+            evidence_scope: &'static str,
+            bytes: Vec<u8>,
+            artifact_blake3: String,
+            nssa_blake3: String,
+        }
+
+        let parse_kernels = [
+            ParseKernelSpec {
+                symbol: PARSE_SYMBOL_CLAIMS[0].symbol,
+                nssa_path: "kernels/parse/utf8_validate_simd.nssa",
+                lean_def: "utf8ValidateFastChunks",
+                lean_prog: "utf8ValidateFastStackBound",
+                isa_required: "x86_64+avx2",
+                stack_bound_bytes: utf8_stack,
+                verification_tier: PARSE_SYMBOL_CLAIMS[0].verification_tier,
+                evidence_scope: PARSE_SYMBOL_CLAIMS[0].evidence_scope,
+                artifact_blake3: blake3_hex(&utf8_bytes),
+                nssa_blake3: blake3_hex(
+                    &fs::read(repo_root.join("kernels/parse/utf8_validate_simd.nssa"))
+                        .map_err(|e| e.to_string())?,
+                ),
+                bytes: utf8_bytes,
+            },
+            ParseKernelSpec {
+                symbol: PARSE_SYMBOL_CLAIMS[1].symbol,
+                nssa_path: "kernels/parse/http1_req_parse.nssa",
+                lean_def: "http1ReqParseSpec",
+                lean_prog: "http1ReqParseSpec",
+                isa_required: "x86_64",
+                stack_bound_bytes: http1_meta["static_stack_bound_bytes"]
+                    .as_u64()
+                    .ok_or("http1 missing static_stack_bound_bytes")?,
+                verification_tier: PARSE_SYMBOL_CLAIMS[1].verification_tier,
+                evidence_scope: PARSE_SYMBOL_CLAIMS[1].evidence_scope,
+                artifact_blake3: blake3_hex(&http1_bytes),
+                nssa_blake3: blake3_hex(
+                    &fs::read(repo_root.join("kernels/parse/http1_req_parse.nssa"))
+                        .map_err(|e| e.to_string())?,
+                ),
+                bytes: http1_bytes,
+            },
+            ParseKernelSpec {
+                symbol: PARSE_SYMBOL_CLAIMS[2].symbol,
+                nssa_path: "kernels/parse/dns_wire_parse.nssa",
+                lean_def: "dnsWireParseSpec",
+                lean_prog: "dnsWireParseSpec",
+                isa_required: "x86_64",
+                stack_bound_bytes: dns_meta["static_stack_bound_bytes"]
+                    .as_u64()
+                    .ok_or("dns missing static_stack_bound_bytes")?,
+                verification_tier: PARSE_SYMBOL_CLAIMS[2].verification_tier,
+                evidence_scope: PARSE_SYMBOL_CLAIMS[2].evidence_scope,
+                artifact_blake3: blake3_hex(&dns_bytes),
+                nssa_blake3: blake3_hex(
+                    &fs::read(repo_root.join("kernels/parse/dns_wire_parse.nssa"))
+                        .map_err(|e| e.to_string())?,
+                ),
+                bytes: dns_bytes,
+            },
+        ];
+
+        let parse_elf_inputs: Vec<ElfKernelInput> = parse_kernels
+            .iter()
+            .map(|k| ElfKernelInput {
+                symbol: k.symbol.to_string(),
+                bytes: k.bytes.clone(),
+                stack_bound_bytes: k.stack_bound_bytes,
+            })
+            .collect();
+        let parse_built = build_elf64_shared_object(&parse_elf_inputs, 62)?;
+        let parse_so_blake3 = blake3_hex(&parse_built.elf);
+        let parse_text_blake3 = blake3_hex(&parse_built.text_bytes);
+        let parse_max_stack = parse_kernels
+            .iter()
+            .map(|k| k.stack_bound_bytes)
+            .max()
+            .unwrap_or(0);
+
+        let mut parse_order: Vec<usize> = (0..parse_kernels.len()).collect();
+        parse_order.sort_by(|&a, &b| parse_kernels[a].symbol.cmp(parse_kernels[b].symbol));
+        let mut parse_spec_parts = vec!["libnoble_parse/v1".to_string()];
+        for &idx in &parse_order {
+            parse_spec_parts.push(format!(
+                "{}:{}",
+                parse_kernels[idx].symbol, parse_kernels[idx].nssa_blake3
+            ));
+        }
+        let parse_spec_refs: Vec<&str> = parse_spec_parts.iter().map(String::as_str).collect();
+        let parse_spec_id = blake3_domain_parts("noble-spec/v1", &parse_spec_refs);
+        let parse_contract_id = blake3_domain_parts(
+            "noble-contract/v1",
+            &[
+                &parse_spec_id,
+                "x86_64-storeworld-4arg",
+                "wx_clean:true",
+                "zero_dt_needed:true",
+                "zero_unverified_rx_bytes:true",
+            ],
+        );
+        let parse_stack_part = format!("max_stack_bytes:{parse_max_stack}");
+        let parse_abi_id = blake3_domain_parts(
+            "noble-abi/v1",
+            &[
+                &parse_contract_id,
+                "x86_64-unknown-linux-gnu",
+                "sysv_amd64",
+                "isa_required:x86_64+avx2",
+                &parse_stack_part,
+            ],
+        );
+
+        let parse_symbols_json: Vec<Value> = parse_kernels
+            .iter()
+            .zip(parse_built.symbol_layout.iter())
+            .map(|(k, lay)| {
+                json!({
+                    "name": k.symbol,
+                    "vaddr": lay.vaddr,
+                    "size_bytes": lay.size_bytes,
+                    "artifact_blake3": k.artifact_blake3,
+                    "nssa_source": k.nssa_path,
+                    "nssa_blake3": k.nssa_blake3,
+                    "lean_proof": parse_lean_rel,
+                    "lean_def": k.lean_def,
+                    "lean_prog": k.lean_prog,
+                    "lean_plan": null,
+                    "isa_required": k.isa_required,
+                    "stack_bound_bytes": k.stack_bound_bytes,
+                    "verification_tier": k.verification_tier,
+                    "evidence_scope": k.evidence_scope,
+                })
+            })
+            .collect();
+
+        let parse_manifest = json!({
+            "schema": "noble-crypto-so-manifest/v1",
+            "library_name": "libnoble_parse.so",
+            "git_commit": git_commit,
+            "verification_tier": PARSE_MANIFEST_VERIFICATION_TIER,
+            "evidence_scope": PARSE_MANIFEST_EVIDENCE_SCOPE,
+            "semantic_admission": PARSE_MANIFEST_SEMANTIC_ADMISSION,
+            "isa_required": "x86_64+avx2",
+            "kernel_count": parse_built.symbol_layout.len(),
+            "spec_id": parse_spec_id,
+            "contract_id": parse_contract_id,
+            "abi_id": parse_abi_id,
+            "so_blake3": parse_so_blake3,
+            "so_size_bytes": parse_built.elf.len(),
+            "text_vaddr": 0x1000,
+            "text_len_bytes": parse_built.text_bytes.len(),
+            "text_blake3": parse_text_blake3,
+            "uncovered_rx_bytes": 0,
+            "inter_symbol_padding_bytes": 0,
+            "trailing_padding_bytes": 0,
+            "max_stack_bound_bytes": parse_max_stack,
+            "elf_security": {
+                "elf_type": "ET_DYN",
+                "wx_clean": true,
+                "pt_load_count": 2,
+                "exec_pt_load_count": 1,
+                "dt_needed_count": 0,
+                "pt_interp_present": false,
+                "pt_tls_present": false,
+                "pt_gnu_stack_nx": true,
+                "pt_dynamic_mapped_equal": true,
+                "section_headers_present": true,
+                "ifunc_count": 0,
+            },
+            "symbols": parse_symbols_json,
+        });
+
+        let parse_so_path = scratch_dir.join("libnoble_parse.so");
+        let parse_manifest_path = scratch_dir.join("noble-parse-manifest.json");
+        fs::write(&parse_so_path, &parse_built.elf).map_err(|e| e.to_string())?;
+        fs::write(
+            &parse_manifest_path,
+            format!("{}\n", serde_json::to_string_pretty(&parse_manifest).unwrap_or_default()),
+        )
+        .map_err(|e| e.to_string())?;
+
+        let parse_env = build_boundary_package_envelope_v2(
+            &signer,
+            2,
+            &parse_manifest,
+            &OptionalBoundaryEvidence::default(),
+        )?;
+        let parse_env_path = scratch_dir.join("parse-lms-envelope.json");
+        fs::write(
+            &parse_env_path,
+            format!("{}\n", serde_json::to_string_pretty(&parse_env).unwrap_or_default()),
+        )
+        .map_err(|e| e.to_string())?;
+
+        let parse_npkg_out = lib_dir.join("libnoble_parse.npkg");
+        let packed_parse = pack_lib_noble_crypto_npkg(
+            repo_root,
+            &parse_so_path,
+            &parse_manifest_path,
+            &parse_npkg_out,
+            None,
+            Some(&parse_env_path),
+            Some(&args.pack_bin),
+        )?;
+
+        let parse_spec_pins_path = pins_dir.join("parse-spec-pins.json");
+        let parse_pins = build_spec_pins_manifest(&parse_manifest, None, "none")?;
+        fs::write(
+            &parse_spec_pins_path,
+            format!("{}\n", serde_json::to_string_pretty(&parse_pins).unwrap_or_default()),
+        )
+        .map_err(|e| e.to_string())?;
+
+        let (parse_verdict, _) = self_verify_npkg_dual_mode(
+            &args.witness_bin,
+            &parse_npkg_out,
+            &pubkey_path,
+            &parse_spec_pins_path,
+            &parse_manifest,
+            &packed_parse.npkg_blake3,
+            "none",
+        )?;
+
+        // 3. Build 4-ISA Multi-ISA Fat libnoble_crypto_fat.npkg
+        let avx2_compat: BTreeSet<&str> = BTreeSet::from([
+            "noble_rfc8439_ct_verify",
+            "noble_mlkem1024_ntt",
+            "noble_mldsa87_ntt",
+            "noble_mlkem1024_fo_select_verify",
+            "noble_mldsa87_verify_gate",
+            "noble_poly1305_mac",
+            "noble_keccak_f1600",
+            "noble_sha3_sponge_absorb_pad",
+        ]);
+        struct Avx2Kernel {
+            symbol: &'static str,
+            nssa_path: &'static str,
+            lean_path: &'static str,
+            def_name: &'static str,
+            stack_bound_bytes: u64,
+            bytes: Vec<u8>,
+            artifact_blake3: String,
+        }
+        let mut avx2_kernels = Vec::new();
+        for spec in KERNEL_SPECS {
+            if !avx2_compat.contains(spec.symbol) {
+                continue;
+            }
+            let lean_abs = repo_root.join(spec.lean_path);
+            let bytes = extract_lean_chunks(&lean_abs, spec.def_name)?;
+            let stack = extract_lean_static_stack_bound(&lean_abs, spec.prog_name, spec.plan_name)?;
+            avx2_kernels.push(Avx2Kernel {
+                symbol: spec.symbol,
+                nssa_path: spec.nssa_path,
+                lean_path: spec.lean_path,
+                def_name: spec.def_name,
+                stack_bound_bytes: stack,
+                artifact_blake3: blake3_hex(&bytes),
+                bytes,
+            });
+        }
+        let b3_lean_rel = "verification/gpu-lower/proofs/NobleBlake3FastByteProof.lean";
+        let b3_lean_abs = repo_root.join(b3_lean_rel);
+        let b3_avx2_bytes = extract_lean_chunks(&b3_lean_abs, "blake3CompressV1Chunks")?;
+        if b3_avx2_bytes.len() != 473 {
+            return Err(format!(
+                "expected 473 B pure-AVX2 BLAKE3 v1, got {}",
+                b3_avx2_bytes.len()
+            ));
+        }
+        let b3_avx2_stack = extract_lean_static_stack_bound(&b3_lean_abs, "blake3CompressV1Prog", None)?;
+        avx2_kernels.push(Avx2Kernel {
+            symbol: "noble_blake3_compress",
+            nssa_path: "kernels/crypto/blake3_compress.nssa",
+            lean_path: b3_lean_rel,
+            def_name: "blake3CompressV1Chunks",
+            stack_bound_bytes: b3_avx2_stack,
+            artifact_blake3: blake3_hex(&b3_avx2_bytes),
+            bytes: b3_avx2_bytes,
+        });
+
+        let avx2_inputs: Vec<ElfKernelInput> = avx2_kernels
+            .iter()
+            .map(|k| ElfKernelInput {
+                symbol: k.symbol.to_string(),
+                bytes: k.bytes.clone(),
+                stack_bound_bytes: k.stack_bound_bytes,
+            })
+            .collect();
+        let avx2_built = build_elf64_shared_object(&avx2_inputs, 62)?;
+        let avx2_so_path = scratch_dir.join("libnoble_crypto_avx2.so");
+        fs::write(&avx2_so_path, &avx2_built.elf).map_err(|e| e.to_string())?;
+        let avx2_max_stack = avx2_kernels
+            .iter()
+            .map(|k| k.stack_bound_bytes)
+            .max()
+            .unwrap_or(0);
+        let avx2_stack_part = format!("max_stack_bytes:{avx2_max_stack}");
+        let avx2_abi_id = blake3_domain_parts(
+            "noble-abi/v1",
+            &[
+                manifest["contract_id"].as_str().unwrap_or(""),
+                "x86_64-unknown-linux-gnu",
+                "sysv_amd64",
+                "isa_required:x86_64-avx2",
+                &avx2_stack_part,
+            ],
+        );
+
+        let arm64_lean_rel = "verification/gpu-lower/proofs/Aarch64Blake3ByteProof.lean";
+        let arm64_lean_abs = repo_root.join(arm64_lean_rel);
+        let arm64_text_bytes = extract_lean_chunks(&arm64_lean_abs, "aarch64Blake3Chunks")?;
+        let arm64_text_blake3 = blake3_hex(&arm64_text_bytes);
+        const EXPECTED_AARCH64_LEN: usize = 448;
+        const EXPECTED_AARCH64_HASH: &str =
+            "9f06a7b64cfe4824c1dd3a922216294a4a10c0ced9548c6daf69e78460a5ae9a";
+        if arm64_text_bytes.len() != EXPECTED_AARCH64_LEN {
+            return Err(format!(
+                "Aarch64Blake3ByteProof.lean length mismatch: {} != {EXPECTED_AARCH64_LEN}",
+                arm64_text_bytes.len()
+            ));
+        }
+        if arm64_text_blake3 != EXPECTED_AARCH64_HASH {
+            return Err(format!(
+                "Aarch64Blake3ByteProof.lean BLAKE3 mismatch: {arm64_text_blake3} != {EXPECTED_AARCH64_HASH}"
+            ));
+        }
+        let arm64_built = build_elf64_shared_object(
+            &[ElfKernelInput {
+                symbol: "noble_blake3_compress".to_string(),
+                bytes: arm64_text_bytes.clone(),
+                stack_bound_bytes: 0,
+            }],
+            183,
+        )?;
+        let arm64_so_path = scratch_dir.join("libnoble_crypto_arm64.so");
+        fs::write(&arm64_so_path, &arm64_built.elf).map_err(|e| e.to_string())?;
+        let arm64_abi_id = blake3_domain_parts(
+            "noble-abi/v1",
+            &[
+                manifest["contract_id"].as_str().unwrap_or(""),
+                "aarch64-unknown-linux-gnu",
+                "aapcs64",
+                "isa_required:aarch64-neon",
+                "max_stack_bytes:0",
+            ],
+        );
+
+        let clang_exe = resolve_executable(
+            "clang",
+            "NOBLE_CLANG_BIN",
+            &[
+                "/nix/store/kwvw84h9r7w0q40d3cm5xgfz0rpv7yzc-noble-lean-release-4.35.0/bin/clang",
+                "/nix/store/0skhb15j2szcq05929gs9m1dbpiydhb7-clang-21.1.8/bin/clang",
+            ],
+        )?;
+        let lld_exe = resolve_executable(
+            "ld.lld",
+            "NOBLE_LLD_BIN",
+            &[
+                "/nix/store/kwvw84h9r7w0q40d3cm5xgfz0rpv7yzc-noble-lean-release-4.35.0/bin/ld.lld",
+                "/nix/store/3naz0qnnfax2pdvwlgmjd3j57axrass4-lld-21.1.8/bin/ld.lld",
+            ],
+        )?;
+
+        let freestanding_src_path = scratch_dir.join("noble_blake3_freestanding.c");
+        fs::write(&freestanding_src_path, FREESTANDING_BLAKE3_C).map_err(|e| e.to_string())?;
+        let wasm_obj_path = scratch_dir.join("b3_wasm32.o");
+        let wasm_out_path = scratch_dir.join("libnoble_crypto_wasm32.wasm");
+
+        let wasm_cc = Command::new(&clang_exe)
+            .env("NIX_HARDENING_ENABLE", "")
+            .args([
+                "--target=wasm32-unknown-unknown",
+                "-ffreestanding",
+                "-O2",
+                "-c",
+                &freestanding_src_path.to_string_lossy(),
+                "-o",
+                &wasm_obj_path.to_string_lossy(),
+            ])
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !wasm_cc.status.success() {
+            return Err(format!(
+                "clang wasm32 failed:\n{}\n{}",
+                String::from_utf8_lossy(&wasm_cc.stdout),
+                String::from_utf8_lossy(&wasm_cc.stderr),
+            ));
+        }
+
+        let wasm_ld = Command::new(&lld_exe)
+            .env("NIX_HARDENING_ENABLE", "")
+            .args([
+                "-flavor",
+                "wasm",
+                "--no-entry",
+                "--export=noble_blake3_compress",
+                "--export-memory",
+                &wasm_obj_path.to_string_lossy(),
+                "-o",
+                &wasm_out_path.to_string_lossy(),
+            ])
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !wasm_ld.status.success() {
+            return Err(format!(
+                "ld.lld -flavor wasm failed:\n{}\n{}",
+                String::from_utf8_lossy(&wasm_ld.stdout),
+                String::from_utf8_lossy(&wasm_ld.stderr),
+            ));
+        }
+
+        let wasm_bytes = fs::read(&wasm_out_path).map_err(|e| e.to_string())?;
+        validate_wasm_binary_basic(&wasm_bytes)?;
+        let wasm_abi_id = blake3_domain_parts(
+            "noble-abi/v1",
+            &[
+                manifest["contract_id"].as_str().unwrap_or(""),
+                "wasm32-unknown-unknown",
+                "wasm32_mvp",
+                "isa_required:wasm32",
+                "max_stack_bytes:0",
+            ],
+        );
+
+        let text_vaddr = manifest["text_vaddr"].as_u64().unwrap_or(0x1000);
+        let fat_cfg = json!({
+            "package_name": "libnoble_crypto_fat.npkg",
+            "git_commit": git_commit,
+            "spec_id": manifest["spec_id"],
+            "contract_id": manifest["contract_id"],
+            "slices": [
+                {
+                    "isa_profile": "x86_64-avx512vl",
+                    "abi_id": manifest["abi_id"],
+                    "artifact_path": built_crypto.so_path.file_name().and_then(|s| s.to_str()).unwrap_or("libnoble_crypto.so"),
+                    "stack_bound_bytes": manifest["max_stack_bound_bytes"],
+                    "verification_tier": AUTHENTICATED_BYTES_TIER,
+                    "symbols": manifest["symbols"].as_array().unwrap_or(&Vec::new()).iter().map(|s| json!({
+                        "name": s["name"],
+                        "exec_offset": s["vaddr"].as_u64().unwrap_or(text_vaddr) - text_vaddr,
+                        "size_bytes": s["size_bytes"],
+                        "stack_bound_bytes": s["stack_bound_bytes"],
+                        "isa_required": "x86_64-avx512vl",
+                        "artifact_blake3": s["artifact_blake3"],
+                        "nssa_source": s["nssa_source"],
+                        "lean_proof": s["lean_proof"],
+                        "lean_def": s["lean_def"],
+                    })).collect::<Vec<_>>(),
+                },
+                {
+                    "isa_profile": "x86_64-avx2",
+                    "abi_id": avx2_abi_id,
+                    "artifact_path": "libnoble_crypto_avx2.so",
+                    "stack_bound_bytes": avx2_max_stack,
+                    "verification_tier": AUTHENTICATED_BYTES_TIER,
+                    "symbols": avx2_kernels.iter().zip(avx2_built.symbol_layout.iter()).map(|(k, lay)| json!({
+                        "name": k.symbol,
+                        "exec_offset": lay.text_offset,
+                        "size_bytes": k.bytes.len(),
+                        "stack_bound_bytes": k.stack_bound_bytes,
+                        "isa_required": "x86_64-avx2",
+                        "artifact_blake3": k.artifact_blake3,
+                        "nssa_source": k.nssa_path,
+                        "lean_proof": k.lean_path,
+                        "lean_def": k.def_name,
+                    })).collect::<Vec<_>>(),
+                },
+                {
+                    "isa_profile": "aarch64-neon",
+                    "abi_id": arm64_abi_id,
+                    "artifact_path": "libnoble_crypto_arm64.so",
+                    "stack_bound_bytes": 0,
+                    "verification_tier": AUTHENTICATED_BYTES_TIER,
+                    "symbols": [{
+                        "name": "noble_blake3_compress",
+                        "exec_offset": 0,
+                        "size_bytes": arm64_text_bytes.len(),
+                        "stack_bound_bytes": 0,
+                        "isa_required": "aarch64-neon",
+                        "artifact_blake3": arm64_text_blake3,
+                        "nssa_source": "kernels/crypto/blake3_compress.nssa",
+                        "lean_proof": arm64_lean_rel,
+                        "lean_def": "aarch64Blake3Chunks",
+                    }],
+                },
+                {
+                    "isa_profile": "wasm32",
+                    "abi_id": wasm_abi_id,
+                    "artifact_path": "libnoble_crypto_wasm32.wasm",
+                    "stack_bound_bytes": 0,
+                    "verification_tier": AUTHENTICATED_BYTES_TIER,
+                    "symbols": [{
+                        "name": "noble_blake3_compress",
+                        "exec_offset": 0,
+                        "size_bytes": wasm_bytes.len(),
+                        "stack_bound_bytes": 0,
+                        "isa_required": "wasm32",
+                        "artifact_blake3": blake3_hex(&wasm_bytes),
+                        "nssa_source": "kernels/crypto/blake3_compress.nssa",
+                    }],
+                }
+            ]
+        });
+        let fat_cfg_path = scratch_dir.join("fat-pack-config.json");
+        fs::write(
+            &fat_cfg_path,
+            format!("{}\n", serde_json::to_string_pretty(&fat_cfg).unwrap_or_default()),
+        )
+        .map_err(|e| e.to_string())?;
+
+        let fat_npkg_out = lib_dir.join("libnoble_crypto_fat.npkg");
+        let run_fat_pack = |extra: &[&str]| -> Result<Value, String> {
+            let mut cmd_args = vec![
+                "fat-pack".to_string(),
+                "--config".to_string(),
+                fat_cfg_path.to_string_lossy().into_owned(),
+            ];
+            for e in extra {
+                cmd_args.push((*e).to_string());
+            }
+            cmd_args.push("--output".to_string());
+            cmd_args.push(fat_npkg_out.to_string_lossy().into_owned());
+            let out = Command::new(&args.pack_bin)
+                .args(&cmd_args)
+                .output()
+                .map_err(|e| e.to_string())?;
+            if !out.status.success() {
+                return Err(format!(
+                    "noble-pack fat-pack failed:\n{}\n{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr),
+                ));
+            }
+            serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())
+        };
+
+        let _ = run_fat_pack(&[])?;
+        let first_fat_bytes = fs::read(&fat_npkg_out).map_err(|e| e.to_string())?;
+        let fat_signing_inputs = npkg_signing_inputs_from_header(&first_fat_bytes)?;
+        if !fat_signing_inputs.is_fat_multi_isa {
+            return Err("expected is_fat_multi_isa=true in fat header".to_string());
+        }
+        let fat_env = sign_npkg_envelope(&signer, 4, &fat_signing_inputs)?;
+        let fat_env_path = scratch_dir.join("fat-lms-envelope.json");
+        fs::write(
+            &fat_env_path,
+            format!("{}\n", serde_json::to_string_pretty(&fat_env).unwrap_or_default()),
+        )
+        .map_err(|e| e.to_string())?;
+
+        let fat_env_s = fat_env_path.to_string_lossy().into_owned();
+        let fat_pack_info = run_fat_pack(&["--approval", &fat_env_s])?;
+        let fat_npkg_bytes = fs::read(&fat_npkg_out).map_err(|e| e.to_string())?;
+        let fat_npkg_blake3 = blake3_hex(&fat_npkg_bytes);
+        if fat_pack_info["npkg_blake3"].as_str() != Some(fat_npkg_blake3.as_str()) {
+            return Err("fat npkg_blake3 mismatch".to_string());
+        }
+        if npkg_signing_inputs_from_header(&fat_npkg_bytes)? != fat_signing_inputs {
+            return Err("fat .npkg section digests changed when its LMS approval was attached".to_string());
+        }
+        let fat_flags = u32::from_le_bytes([
+            fat_npkg_bytes[12],
+            fat_npkg_bytes[13],
+            fat_npkg_bytes[14],
+            fat_npkg_bytes[15],
+        ]);
+        if (fat_flags & (1 << 2)) == 0 {
+            return Err("fat .npkg is missing its LMS approval section".to_string());
+        }
+
+        for profile in ["x86_64-avx512vl", "x86_64-avx2", "aarch64-neon", "wasm32"] {
+            let insp = Command::new(&args.pack_bin)
+                .args([
+                    "inspect-isa",
+                    &fat_npkg_out.to_string_lossy(),
+                    "--host-isa",
+                    profile,
+                ])
+                .output()
+                .map_err(|e| e.to_string())?;
+            if !insp.status.success() {
+                return Err(format!(
+                    "inspect-isa --host-isa {profile} failed:\n{}",
+                    String::from_utf8_lossy(&insp.stderr)
+                ));
+            }
+            let parsed: Value = serde_json::from_slice(&insp.stdout).map_err(|e| e.to_string())?;
+            if parsed["is_fat_multi_isa"].as_bool() != Some(true)
+                || parsed["selected_isa_profile"].as_str() != Some(profile)
+                || parsed["spec_id"] != manifest["spec_id"]
+                || parsed["slices"].as_array().map(Vec::len) != Some(4)
+                || parsed["evidence_depth"].as_str() != Some("CONTAINER_INTEGRITY_ONLY")
+            {
+                return Err(format!("unexpected inspect-isa output for {profile}: {parsed}"));
+            }
+            if profile == "aarch64-neon"
+                && (parsed["selected_slice"]["size_bytes"].as_u64() != Some(EXPECTED_AARCH64_LEN as u64)
+                    || parsed["selected_slice"]["exec_blake3"].as_str() != Some(EXPECTED_AARCH64_HASH))
+            {
+                return Err("aarch64-neon slice pin mismatch in fat .npkg".to_string());
+            }
+        }
+
+        let host_insp = Command::new(&args.pack_bin)
+            .args([
+                "inspect-isa",
+                &fat_npkg_out.to_string_lossy(),
+                "--detect-host",
+            ])
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !host_insp.status.success() {
+            return Err(format!(
+                "inspect-isa --detect-host failed:\n{}",
+                String::from_utf8_lossy(&host_insp.stderr)
+            ));
+        }
+        let host_insp_json: Value =
+            serde_json::from_slice(&host_insp.stdout).map_err(|e| e.to_string())?;
+
+        Ok(json!({
+            "evidence_tier": if crypto_evidence.is_some() { "STATEMENT_CHECKED" } else { AUTHENTICATED_BYTES_TIER },
+            "semantic_admission": false,
+            "crypto_npkg": {
+                "file": "lib/libnoble_crypto.npkg",
+                "size_bytes": packed_crypto.npkg_bytes.len(),
+                "blake3": packed_crypto.npkg_blake3,
+                "text_len_bytes": manifest["text_len_bytes"],
+                "uncovered_rx_bytes": manifest["uncovered_rx_bytes"],
+                "max_stack_bound_bytes": manifest["max_stack_bound_bytes"],
+                "exported_symbol_count": crypto_verdict["exported_symbol_count"],
+                "witness": crypto_witness,
+                "verification_tier": manifest["verification_tier"],
+                "abi_id": manifest["abi_id"],
+                "contract_id": manifest["contract_id"],
+                "spec_pins": "pins/spec-pins.json",
+            },
+            "parse_npkg": {
+                "file": "lib/libnoble_parse.npkg",
+                "size_bytes": packed_parse.npkg_bytes.len(),
+                "blake3": packed_parse.npkg_blake3,
+                "text_len_bytes": parse_manifest["text_len_bytes"],
+                "uncovered_rx_bytes": parse_manifest["uncovered_rx_bytes"],
+                "max_stack_bound_bytes": parse_manifest["max_stack_bound_bytes"],
+                "exported_symbol_count": parse_verdict["exported_symbol_count"],
+                "verification_tier": parse_manifest["verification_tier"],
+                "evidence_scope": parse_manifest["evidence_scope"],
+                "symbols": parse_manifest["symbols"].as_array().unwrap_or(&Vec::new()).iter().map(|s| json!({
+                    "name": s["name"],
+                    "size_bytes": s["size_bytes"],
+                    "stack_bound_bytes": s["stack_bound_bytes"],
+                    "isa_required": s["isa_required"],
+                    "verification_tier": s["verification_tier"],
+                    "evidence_scope": s["evidence_scope"],
+                })).collect::<Vec<_>>(),
+                "abi_id": parse_manifest["abi_id"],
+                "contract_id": parse_manifest["contract_id"],
+                "spec_pins": "pins/parse-spec-pins.json",
+            },
+            "crypto_fat_npkg": {
+                "file": "lib/libnoble_crypto_fat.npkg",
+                "size_bytes": fat_npkg_bytes.len(),
+                "blake3": fat_npkg_blake3,
+                "spec_id": fat_pack_info["spec_id"],
+                "contract_id": fat_pack_info["contract_id"],
+                "slice_count": fat_pack_info["slice_count"],
+                "isa_profiles": fat_pack_info["isa_profiles"],
+                "symbol_count": fat_pack_info["symbol_count"],
+                "host_detected_isa": host_insp_json["selected_isa_profile"],
+                "verification_tier_by_slice": {
+                    "x86_64-avx512vl": AUTHENTICATED_BYTES_TIER,
+                    "x86_64-avx2": AUTHENTICATED_BYTES_TIER,
+                    "aarch64-neon": AUTHENTICATED_BYTES_TIER,
+                    "wasm32": AUTHENTICATED_BYTES_TIER,
+                },
+                "lms_approval_schema": fat_env["schema"],
+                "lms_leaf_index_q": fat_env["lms_leaf_index_q"],
+            },
+            "dev_ci_pubkey": "pins/dev-ci-lms-pubkey.json",
+        }))
+    })();
+
+    let _ = fs::remove_dir_all(&scratch_dir);
+    result
+}
+
+pub fn run_cli(repo_root: &Path, args: &[String]) -> Result<(), String> {
+    let mut stage_dir: Option<PathBuf> = None;
+    let mut witness_bin: Option<PathBuf> = None;
+    let mut pack_bin: Option<PathBuf> = None;
+    let mut lower_bin: Option<PathBuf> = None;
+    let mut blake3_file: Option<PathBuf> = None;
+    let mut evidence_dir: Option<PathBuf> = None;
+    let mut independent_pubkey_json: Option<PathBuf> = None;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--stage-dir" => {
+                i += 1;
+                stage_dir = Some(PathBuf::from(args.get(i).ok_or("--stage-dir needs value")?));
+            }
+            "--witness-bin" => {
+                i += 1;
+                witness_bin = Some(PathBuf::from(args.get(i).ok_or("--witness-bin needs value")?));
+            }
+            "--pack-bin" => {
+                i += 1;
+                pack_bin = Some(PathBuf::from(args.get(i).ok_or("--pack-bin needs value")?));
+            }
+            "--lower-bin" => {
+                i += 1;
+                lower_bin = Some(PathBuf::from(args.get(i).ok_or("--lower-bin needs value")?));
+            }
+            "--blake3-file" => {
+                i += 1;
+                blake3_file = Some(PathBuf::from(args.get(i).ok_or("--blake3-file needs value")?));
+            }
+            "--evidence-dir" => {
+                i += 1;
+                evidence_dir = Some(PathBuf::from(args.get(i).ok_or("--evidence-dir needs value")?));
+            }
+            "--independent-pubkey-json" => {
+                i += 1;
+                independent_pubkey_json = Some(PathBuf::from(
+                    args.get(i).ok_or("--independent-pubkey-json needs value")?,
+                ));
+            }
+            other => return Err(format!("Unknown argument: {other}")),
+        }
+        i += 1;
+    }
+
+    if let Some(file) = blake3_file {
+        let bytes = fs::read(&file)
+            .map_err(|e| format!("failed reading {}: {e}", file.display()))?;
+        println!("{}", blake3_hex(&bytes));
+        return Ok(());
+    }
+
+    let (Some(sd), Some(wb), Some(pb)) = (stage_dir, witness_bin, pack_bin) else {
+        return Err(
+            "Usage: noble-tools release-bundle --stage-dir <DIR> --witness-bin <PATH> --pack-bin <PATH> [--lower-bin <PATH>] [--evidence-dir <DIR> --independent-pubkey-json <PATH>] | --blake3-file <PATH>".to_string()
+        );
+    };
+
+    let meta = prepare_bundle_artifacts(
+        repo_root,
+        &ReleaseBundleArgs {
+            stage_dir: sd,
+            witness_bin: wb,
+            pack_bin: pb,
+            lower_bin,
+            evidence_dir,
+            independent_pubkey_json,
+        },
+    )?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&meta).map_err(|e| e.to_string())?
+    );
+    Ok(())
+}

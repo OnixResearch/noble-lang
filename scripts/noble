@@ -31,7 +31,7 @@ Commands:
   skill show <name>            Print a bundled skill's `SKILL.md` (closed allowlist)
   skill install --target <dir> [--skill <name>]
                                Install bundled skills safely into `<dir>/<skill>/SKILL.md`
-  mcp [args...]                Run untrusted Noble MCP JSON-RPC 2.0 stdio server (`tools/noble-mcp/server.mjs`)
+  mcp [args...]                Run untrusted Noble MCP JSON-RPC 2.0 stdio server (`noble-tools mcp-server`)
   pull [args...]               Pull & verify `.npkg` candidates (default `--verify-mode npkg`) over Iroh QUIC via `tools/noble-iroh-store`
   pqc-silicon [args...]        Run CNSA 2.0 PQC Zen 5 PROT_NONE silicon parity (`./tools/pqc-silicon-harness/run-all.sh`)
   help                         Show this help message
@@ -505,8 +505,7 @@ case "$cmd" in
     cmd_skill "$@"
     ;;
   mcp)
-    BUN_BIN="$(resolve_bun_bin)"
-    exec "$BUN_BIN" "$REPO_ROOT/tools/noble-mcp/server.mjs" "$@"
+    run_release_bin "noble-tools" "mcp-server" "$@"
     ;;
   pull)
     cmd_pull "$@"
