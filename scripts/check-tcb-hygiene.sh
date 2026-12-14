@@ -222,6 +222,7 @@ required_files = [
     "verification/gpu-lower/proofs/NobleWholeProtocolCryptoByteProof.lean",
     "verification/gpu-lower/proofs/Aarch64Blake3ByteProof.lean",
     "verification/gpu-lower/proofs/X86_64FlagSafety.lean",
+    "verification/gpu-lower/proofs/NobleRegionBridge.lean",
 ]
 hits = []
 for lf in required_files:

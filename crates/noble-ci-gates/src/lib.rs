@@ -12,10 +12,12 @@
 //! - `pcc-safety-diagnose`: Reflective safety-checker diagnostic evaluator.
 //! - `check-full-parser-refinement`: Full-parser compiled-byte execution & release-claim honesty gate.
 //! - `verify-release-claims`: End-to-end release profile, frozen dossier, and claim registry gate.
+//! - `lean-core-uniqueness`: Single-definition-per-core-type uniqueness ratchet across Lean proofs.
 
 pub mod baseline_manifest;
 pub mod elf_hash;
 pub mod full_parser_refinement;
+pub mod lean_dup_check;
 pub mod live_dossier_gates;
 pub mod mjs_ratchet;
 pub mod pcc_safety_diagnose;

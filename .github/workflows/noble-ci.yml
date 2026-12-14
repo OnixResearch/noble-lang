@@ -316,6 +316,9 @@ jobs:
       - name: Enforce Machine-Verified TCB Rule Ledger, Bedrock LOC Firewall & tcb.lock Gate
         run: target/release/noble-ci-gates check-tcb-rule-ledger
 
+      - name: Enforce Lean single-definition-per-core-type uniqueness gate
+        run: target/release/noble-ci-gates lean-core-uniqueness
+
       - name: Enforce static TCB hygiene & anti-regression gate (prod_loc <= 45,156)
         run: ./scripts/check-tcb-hygiene.sh
 

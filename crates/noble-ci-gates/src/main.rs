@@ -6,6 +6,7 @@ use std::process::ExitCode;
 use noble_ci_gates::baseline_manifest::run_baseline_manifest_cli;
 use noble_ci_gates::find_repo_root;
 use noble_ci_gates::full_parser_refinement::run_full_parser_refinement_cli;
+use noble_ci_gates::lean_dup_check::run_lean_core_uniqueness_cli;
 use noble_ci_gates::mjs_ratchet::run_mjs_ratchet_cli;
 use noble_ci_gates::pcc_safety_diagnose::run_pcc_safety_diagnose_cli;
 use noble_ci_gates::route_coverage::run_route_coverage_cli;
@@ -31,7 +32,8 @@ fn print_usage() {
          \x20                              [--strict-route-ledger] [--fuzz <N>] [--json] [--keep]\n\
          \x20                              [--module <PATH>] [--release-script <PATH>] [--transport-script <PATH>]\n\
          \x20 verify-release-claims [--check-only] [--live-replay] [--olean-dir <DIR>]\n\
-         \x20                       [--out-admitted-composed-elf <PATH>] [--out-admitted-composed-json <PATH>]\n"
+         \x20                       [--out-admitted-composed-elf <PATH>] [--out-admitted-composed-json <PATH>]\n\
+         \x20 lean-core-uniqueness [--proof-dir <DIR>] [--json]\n"
     );
 }
 
@@ -71,6 +73,7 @@ fn main() -> ExitCode {
         "pcc-safety-diagnose" => run_pcc_safety_diagnose_cli(&repo_root, rest),
         "check-full-parser-refinement" => run_full_parser_refinement_cli(&repo_root, rest),
         "verify-release-claims" => run_verify_release_claims_cli(&repo_root, rest),
+        "lean-core-uniqueness" => run_lean_core_uniqueness_cli(&repo_root, rest),
         other => {
             eprintln!("noble-ci-gates: unknown subcommand `{other}`");
             print_usage();
