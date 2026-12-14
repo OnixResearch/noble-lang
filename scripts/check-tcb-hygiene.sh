@@ -74,6 +74,8 @@ if grep -rnE '^[[:space:]]*#\[allow\(' \
   crates/noble-ci-gates/src/ \
   crates/noble-spec-dossier/src/ \
   crates/noble-spec-dossier/tests/ \
+  crates/noble-workflow-tools/src/ \
+  crates/noble-workflow-tools/tests/ \
   crates/noble-lower/src/bp_o1_dispatch.rs \
   crates/noble-lower/src/store_world_regalloc.rs \
   crates/noble-lower/src/store_world_superopt.rs \
@@ -86,7 +88,7 @@ fi
 
 # 2. Every Rust crate root must declare #![forbid(unsafe_code)]
 MISSING_FORBID=0
-for f in crates/noble-pcc/src/lib.rs crates/noble-pcc-legacy/src/lib.rs crates/noble-witness-check/src/lib.rs crates/noble-witness-check/src/main.rs crates/noble-ssa-ast/src/lib.rs crates/noble-ssa/src/lib.rs crates/noble-lower/src/lib.rs crates/noble-pcc-elf-core/src/lib.rs crates/noble-pcc-core/src/lib.rs crates/noble-embed/src/lib.rs crates/noble-research/src/lib.rs crates/noble-ci-gates/src/lib.rs crates/noble-ci-gates/src/main.rs crates/noble-spec-dossier/src/lib.rs crates/noble-spec-dossier/src/main.rs; do
+for f in crates/noble-pcc/src/lib.rs crates/noble-pcc-legacy/src/lib.rs crates/noble-witness-check/src/lib.rs crates/noble-witness-check/src/main.rs crates/noble-ssa-ast/src/lib.rs crates/noble-ssa/src/lib.rs crates/noble-lower/src/lib.rs crates/noble-pcc-elf-core/src/lib.rs crates/noble-pcc-core/src/lib.rs crates/noble-embed/src/lib.rs crates/noble-research/src/lib.rs crates/noble-ci-gates/src/lib.rs crates/noble-ci-gates/src/main.rs crates/noble-spec-dossier/src/lib.rs crates/noble-spec-dossier/src/main.rs crates/noble-workflow-tools/src/lib.rs crates/noble-workflow-tools/src/main.rs; do
   if [ -f "$f" ] && ! grep -q '#!\[forbid(unsafe_code)\]' "$f"; then
     echo "  missing #![forbid(unsafe_code)] in $f" >&2
     MISSING_FORBID=1
@@ -134,12 +136,12 @@ else
   pass "4/10 Zero innerHTML/outerHTML/insertAdjacentHTML in /join/ peer UI"
 fi
 
-# 5. Loopback-only guard in wan-mesh-daemon.mjs + zero committed .olean files
+# 5. Loopback-only guard in crates/noble-workflow-tools/src/sandbox.rs + zero committed .olean files
 OLEANS=$(find verification/gpu-lower/proofs -name '*.olean' 2>/dev/null | wc -l)
 if [ "$OLEANS" -ne 0 ]; then
   fail "Found $OLEANS .olean files in verification/gpu-lower/proofs/"
-elif ! grep -q 'E_WAN_LOOPBACK_ONLY' tools/noble-sandbox/wan-mesh-daemon.mjs 2>/dev/null; then
-  fail "Missing E_WAN_LOOPBACK_ONLY guard in tools/noble-sandbox/wan-mesh-daemon.mjs"
+elif ! grep -q 'E_WAN_LOOPBACK_ONLY' crates/noble-workflow-tools/src/sandbox.rs 2>/dev/null; then
+  fail "Missing E_WAN_LOOPBACK_ONLY guard in crates/noble-workflow-tools/src/sandbox.rs"
 else
   pass "5/10 Loopback-only WAN guard active & 0 .olean files in proofs/"
 fi
@@ -538,8 +540,8 @@ else
   fi
 fi
 
-# 12. JavaScript stop-adding ratchet (Phase 2B): tracked `*.mjs` file count MUST NOT exceed ceiling.
-MJS_CEILING=108
+# 12. JavaScript stop-adding ratchet (Phase 3B): tracked `*.mjs` file count MUST NOT exceed ceiling.
+MJS_CEILING=58
 MJS_COUNT=$(git ls-files '*.mjs' | wc -l | tr -d '[:space:]')
 if [ "$MJS_COUNT" -gt "$MJS_CEILING" ]; then
   fail "Tracked .mjs file count is ${MJS_COUNT} (> ${MJS_CEILING} stop-adding ratchet ceiling; port new tooling to Rust)"
