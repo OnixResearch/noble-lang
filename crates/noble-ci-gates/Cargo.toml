@@ -1,0 +1,24 @@
+[package]
+name = "noble-ci-gates"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Unified Noble CI gates: baseline outcome manifest with independent ELF64 loader-view hashing, automatic PCC route-coverage ledger, and JavaScript stop-adding ratchet."
+
+[lints]
+workspace = true
+
+[lib]
+name = "noble_ci_gates"
+path = "src/lib.rs"
+
+[[bin]]
+name = "noble-ci-gates"
+path = "src/main.rs"
+
+[dependencies]
+noble-pcc-elf-core = { path = "../noble-pcc-elf-core" }
+noble-ssa-ast = { path = "../noble-ssa-ast" }
+blake3.workspace = true
+serde.workspace = true
+serde_json.workspace = true

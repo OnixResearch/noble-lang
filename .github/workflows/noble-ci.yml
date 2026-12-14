@@ -40,6 +40,11 @@
 #      `NobleLiteralFindAvx2ByteProof.lean` and audits its axioms, and runs
 #      `scripts/pcc-safety-diagnose.mjs` on one verified and one rejected kernel. DIAGNOSTIC ONLY
 #      (`trust_model: "unpinned-dev"`, Lean kernel alone): never a release-custody replay.
+#   7. `baseline-manifest-gate` (ubuntu-24.04):
+#      Builds release `noble-lower` and `noble-ci-gates`, recomputes the frozen 6-route outcome
+#      manifest (`verification/baseline-manifest.json`) with independent ELF64 loader-view hashing
+#      via `noble-pcc-elf-core` and must-reject negative controls (`baseline-manifest --check`),
+#      and enforces the downward JavaScript stop-adding ceiling (`mjs-ratchet`).
 
 name: Noble CI (Rust Workspace, Release Profile, Bun Verification & Verus Gate)
 
@@ -518,6 +523,47 @@ jobs:
             echo "ERROR: guarded silicon parity receipt missing" >&2
             exit 1
           fi
+
+  baseline-manifest-gate:
+    name: Baseline outcome manifest (independent ELF64 loader-view hashes, 6 routes) & JS stop-adding ratchet
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out source revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install stable
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - name: Cache Cargo registry & build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-noble-baseline-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-noble-baseline-cargo-
+
+      - name: Build release noble-lower and noble-ci-gates from the exact commit
+        run: cargo build --locked --release -p noble-lower -p noble-ci-gates --bins
+
+      - name: Run noble-ci-gates unit tests
+        run: cargo test --locked -p noble-ci-gates
+
+      - name: Recompute and check verification/baseline-manifest.json across all 6 routes
+        run: target/release/noble-ci-gates baseline-manifest --check --noble-lower target/release/noble-lower
+
+      - name: Enforce JavaScript stop-adding ratchet (tracked .mjs count <= ceiling)
+        run: target/release/noble-ci-gates mjs-ratchet
 
   pcc-route-coverage:
     name: Automatic-proof route coverage ledger (every kernel x regalloc leaf + linked routes, Lean 4.35 diagnostic)

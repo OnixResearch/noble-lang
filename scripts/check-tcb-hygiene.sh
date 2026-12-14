@@ -71,6 +71,7 @@ if grep -rnE '^[[:space:]]*#\[allow\(' \
   crates/noble-ssa/src/sw_merkle_bridge.rs \
   crates/noble-embed/src/ \
   crates/noble-research/src/ \
+  crates/noble-ci-gates/src/ \
   crates/noble-lower/src/bp_o1_dispatch.rs \
   crates/noble-lower/src/store_world_regalloc.rs \
   crates/noble-lower/src/store_world_superopt.rs \
@@ -83,7 +84,7 @@ fi
 
 # 2. Every Rust crate root must declare #![forbid(unsafe_code)]
 MISSING_FORBID=0
-for f in crates/noble-pcc/src/lib.rs crates/noble-pcc-legacy/src/lib.rs crates/noble-witness-check/src/lib.rs crates/noble-witness-check/src/main.rs crates/noble-ssa-ast/src/lib.rs crates/noble-ssa/src/lib.rs crates/noble-lower/src/lib.rs crates/noble-pcc-elf-core/src/lib.rs crates/noble-pcc-core/src/lib.rs crates/noble-embed/src/lib.rs crates/noble-research/src/lib.rs; do
+for f in crates/noble-pcc/src/lib.rs crates/noble-pcc-legacy/src/lib.rs crates/noble-witness-check/src/lib.rs crates/noble-witness-check/src/main.rs crates/noble-ssa-ast/src/lib.rs crates/noble-ssa/src/lib.rs crates/noble-lower/src/lib.rs crates/noble-pcc-elf-core/src/lib.rs crates/noble-pcc-core/src/lib.rs crates/noble-embed/src/lib.rs crates/noble-research/src/lib.rs crates/noble-ci-gates/src/lib.rs crates/noble-ci-gates/src/main.rs; do
   if [ -f "$f" ] && ! grep -q '#!\[forbid(unsafe_code)\]' "$f"; then
     echo "  missing #![forbid(unsafe_code)] in $f" >&2
     MISSING_FORBID=1
@@ -527,12 +528,21 @@ else
       if [ "$FS_OK" -ne 1 ]; then
         fail "Freestanding C99 zero-POSIX compile failed on x86_64/aarch64/wasm32"
       else
-        pass "11/11 Zero-POSIX core source/header/tree ban & 3-target freestanding C99 compile clean"
+        pass "11/12 Zero-POSIX core source/header/tree ban & 3-target freestanding C99 compile clean"
       fi
     else
-      pass "11/11 Zero-POSIX core source/header/tree ban clean"
+      pass "11/12 Zero-POSIX core source/header/tree ban clean"
     fi
   fi
+fi
+
+# 12. JavaScript stop-adding ratchet (Step 1): tracked `*.mjs` file count MUST NOT exceed ceiling.
+MJS_CEILING=662
+MJS_COUNT=$(git ls-files '*.mjs' | wc -l | tr -d '[:space:]')
+if [ "$MJS_COUNT" -gt "$MJS_CEILING" ]; then
+  fail "Tracked .mjs file count is ${MJS_COUNT} (> ${MJS_CEILING} stop-adding ratchet ceiling; port new tooling to Rust)"
+else
+  pass "12/12 JavaScript stop-adding ratchet clean (${MJS_COUNT} <= ${MJS_CEILING} tracked .mjs files)"
 fi
 
 if [ "$FAIL" -ne 0 ]; then
