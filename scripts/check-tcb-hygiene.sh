@@ -30,11 +30,6 @@ pass() {
 # 1. Zero #[allow(...)] across ALL of crates/noble-pcc/src/ plus hardened Wave 1-16 TCB/test/tool Rust modules
 if grep -rnE '^[[:space:]]*#\[allow\(' \
   crates/noble-pcc/src/ \
-  crates/noble-pcc-legacy/src/pcc_store_world_regalloc.rs \
-  crates/noble-pcc-legacy/src/r5_loader_admission.rs \
-  crates/noble-pcc-legacy/src/release/ \
-  crates/noble-pcc-legacy/tests/virtio_dma_3tier_ownership.rs \
-  crates/noble-pcc-legacy/tests/depth3_inclusive_resources_g4.rs \
   crates/noble-pcc/tests/mlkem1024_option_b_proof.rs \
   crates/noble-pcc/tests/mlkem1024_poly_option_b_proof.rs \
   crates/noble-pcc/tests/mldsa87_option_b_proof.rs \
@@ -99,7 +94,7 @@ fi
 
 # 2. Every Rust crate root must declare #![forbid(unsafe_code)]
 MISSING_FORBID=0
-for f in crates/noble-pcc/src/lib.rs crates/noble-pcc-legacy/src/lib.rs crates/noble-witness-check/src/lib.rs crates/noble-witness-check/src/main.rs crates/noble-ssa-ast/src/lib.rs crates/noble-ssa/src/lib.rs crates/noble-lower/src/lib.rs crates/noble-pcc-elf-core/src/lib.rs crates/noble-pcc-core/src/lib.rs crates/noble-embed/src/lib.rs crates/noble-research/src/lib.rs crates/noble-ci-gates/src/lib.rs crates/noble-ci-gates/src/main.rs crates/noble-spec-dossier/src/lib.rs crates/noble-spec-dossier/src/main.rs crates/noble-tools/src/lib.rs crates/noble-tools/src/main.rs crates/noble-workflow-tools/src/lib.rs crates/noble-workflow-tools/src/main.rs crates/noble-store-core/src/lib.rs; do
+for f in crates/noble-pcc/src/lib.rs crates/noble-witness-check/src/lib.rs crates/noble-witness-check/src/main.rs crates/noble-ssa-ast/src/lib.rs crates/noble-ssa/src/lib.rs crates/noble-lower/src/lib.rs crates/noble-pcc-elf-core/src/lib.rs crates/noble-pcc-core/src/lib.rs crates/noble-embed/src/lib.rs crates/noble-research/src/lib.rs crates/noble-ci-gates/src/lib.rs crates/noble-ci-gates/src/main.rs crates/noble-spec-dossier/src/lib.rs crates/noble-spec-dossier/src/main.rs crates/noble-tools/src/lib.rs crates/noble-tools/src/main.rs crates/noble-workflow-tools/src/lib.rs crates/noble-workflow-tools/src/main.rs crates/noble-store-core/src/lib.rs; do
   if [ -f "$f" ] && ! grep -q '#!\[forbid(unsafe_code)\]' "$f"; then
     echo "  missing #![forbid(unsafe_code)] in $f" >&2
     MISSING_FORBID=1

@@ -8,7 +8,6 @@ members = [
     "crates/noble-store-core",
     "crates/noble-pcc",
     "crates/noble-witness-check",
-    "crates/noble-pcc-legacy",
     "crates/noble-research",
     "crates/noble-lower",
     "crates/noble-embed",

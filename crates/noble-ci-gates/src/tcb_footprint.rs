@@ -564,7 +564,6 @@ pub struct OptionBReceiptDependencies {
 pub struct SeparateDisclosure {
     pub noble_pcc_core_pvh_os: ExcludedPvhOsEntry,
     pub noble_ssa: ExcludedCrateEntry,
-    pub noble_pcc_legacy: ExcludedCrateEntry,
     pub external_pinned_verifier_binaries: ExternalBinariesDisclosure,
 }
 
@@ -638,8 +637,6 @@ pub fn build_tcb_footprint_report(repo_root: &Path) -> Result<TcbFootprintReport
         summarize_rust_files(repo_root, &walk_files(repo_root, "crates/noble-verify-core/src", ".rs")?)?;
     let ssa_full =
         summarize_rust_files(repo_root, &walk_files(repo_root, "crates/noble-ssa/src", ".rs")?)?;
-    let legacy =
-        summarize_rust_files(repo_root, &walk_files(repo_root, "crates/noble-pcc-legacy/src", ".rs")?)?;
 
     let pcc_depends_on_noble_ssa =
         manifest_has_normal_dep(repo_root, "crates/noble-pcc/Cargo.toml", "noble-ssa")?;
@@ -712,7 +709,7 @@ pub fn build_tcb_footprint_report(repo_root: &Path) -> Result<TcbFootprintReport
 
     Ok(TcbFootprintReport {
         schema: "noble-tcb-footprint-report/v2".to_string(),
-        accounting_policy: "Counts production Rust in noble-pcc-elf-core, noble-ssa-ast, noble-verify-core, noble-witness-check and noble-pcc, plus the stated Lean base. Optional PVH/OS code, full noble-ssa and noble-pcc-legacy are separate. Source line counts measure neither proof coverage nor solver use.".to_string(),
+        accounting_policy: "Counts production Rust in noble-pcc-elf-core, noble-ssa-ast, noble-verify-core, noble-witness-check and noble-pcc, plus the stated Lean base. Optional PVH/OS code and full noble-ssa are separate (legacy Option A reflective crate archived on origin/legacy). Source line counts measure neither proof coverage nor solver use.".to_string(),
         option_b_receipt_dependencies: OptionBReceiptDependencies {
             rust_crates: RustCratesFootprint {
                 noble_pcc_elf_core: CrateFootprintEntry {
@@ -797,19 +794,11 @@ pub fn build_tcb_footprint_report(repo_root: &Path) -> Result<TcbFootprintReport
             },
             noble_ssa: ExcludedCrateEntry {
                 path: "crates/noble-ssa/src".to_string(),
-                role: "Outside Option B admission path (replaced by noble-ssa-ast in Wave 18); used ONLY by untrusted noble-lower, noble-research, and noble-pcc-legacy".to_string(),
+                role: "Outside Option B admission path (replaced by noble-ssa-ast in Wave 18); used ONLY by untrusted noble-lower and noble-research".to_string(),
                 in_option_b_admission_path: false,
                 file_count: ssa_full.file_count,
                 prod_loc: ssa_full.prod_loc,
                 total_loc: ssa_full.total_loc,
-            },
-            noble_pcc_legacy: ExcludedCrateEntry {
-                path: "crates/noble-pcc-legacy/src".to_string(),
-                role: "Outside Option B admission path; required ONLY for legacy Option A reflective CLIs (leaf/linked/StoreWorld/regalloc reflective verifiers, linkset checker, Alive2 refinement store)".to_string(),
-                in_option_b_admission_path: false,
-                file_count: legacy.file_count,
-                prod_loc: legacy.prod_loc,
-                total_loc: legacy.total_loc,
             },
             external_pinned_verifier_binaries: ExternalBinariesDisclosure {
                 role: "External BLAKE3/SHA-256-pinned proof checkers & Lean runtime outside repo LOC (pinned in crates/noble-pcc/src/pcc_elf/toolchain.rs and flake.nix)".to_string(),
@@ -884,9 +873,6 @@ pub fn format_tcb_footprint_markdown(report: &TcbFootprintReport) -> String {
     let ssa_out = &report
         .separate_disclosure_outside_option_b_admission
         .noble_ssa;
-    let leg = &report
-        .separate_disclosure_outside_option_b_admission
-        .noble_pcc_legacy;
     let tier = &report.minimal_definition_tcb_tier;
 
     let minimal_path = lc
@@ -1002,13 +988,6 @@ pub fn format_tcb_footprint_markdown(report: &TcbFootprintReport) -> String {
             ssa_out.file_count,
             format_commas(ssa_out.prod_loc),
             format_commas(ssa_out.total_loc)
-        ),
-        format!(
-            "- `noble-pcc-legacy` (`{}`, {} files): **{} prod LOC** ({} total LOC) — strictly outside the Option B admission path; required **only** for legacy Option A reflective CLIs.",
-            leg.path,
-            leg.file_count,
-            format_commas(leg.prod_loc),
-            format_commas(leg.total_loc)
         ),
         "- External BLAKE3/SHA-256-pinned verifier binaries (outside repo LOC): `lean 4.35.0` (+ `libleanshared.so`, `libInit_shared.so`), `leanexport`, `nanoda_bin` (8 MiB stack), `con-ron` (`--verified --jobs=1`), and `leanchecker-paranoid` (`--fresh --from-export`).".to_string(),
         String::new(),

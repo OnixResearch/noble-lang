@@ -1183,8 +1183,17 @@ fn smoke_caller(buf.u8 %buf, %n: i64, %seed: i64) -> i64 {
                 );
             }
             let wjson = serde_json::to_string(&art.witness).unwrap();
-            let parsed_w = noble_pcc_legacy::pcc_linked::parse_linked_witness_data_only(&wjson)
-                .expect("noble-pcc data-only witness parse must succeed");
+            let wval: serde_json::Value = serde_json::from_str(&wjson)
+                .expect("serialized LinkedCallWitness must be valid JSON");
+            let wobj = wval.as_object().expect("witness JSON must be an object");
+            for forbidden in ["lean_proof_tactic", "lean_stub", "lean_source", "proof_script"] {
+                assert!(
+                    !wobj.contains_key(forbidden),
+                    "witness must remain strictly data-only (no `{forbidden}`)"
+                );
+            }
+            let parsed_w: LinkedCallWitness = serde_json::from_value(wval)
+                .expect("data-only LinkedCallWitness roundtrip parse must succeed");
             assert_eq!(parsed_w, art.witness);
         }
     }

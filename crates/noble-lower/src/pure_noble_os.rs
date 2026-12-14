@@ -13,21 +13,191 @@
 //!
 //! Boots natively on both Cloud Hypervisor 54.0 and QEMU 11.1.2 KVM.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use noble_pcc_legacy::pcc_store_world_regalloc::{
-    derive_sw_import_id_with_role_binding, SwImportRoleBinding, SwImportRolePolicy,
+use noble_pcc::pcc_elf::PccElfError;
+use noble_pcc::pcc_store_world_regalloc::{
+    PCC_SW_STORE_CANONICAL_CONTRACT_NAME, PCC_SW_STORE_PORTABLE_SPEC_DOMAIN,
 };
+use noble_ssa::ir::blake3_domain;
 use noble_ssa::nssa_call_ir::{Blake3Hex, CallError, CalleeRegistry};
 use noble_ssa::nssa_store_world_ir::{
-    parse_store_world_ssa, CodeBodySubrange, SwLinkCalleeInput, SwLinkInputTable,
-    UntrustedSwLinkSpec,
+    compute_portable_store_world_prog_blake3, parse_store_world_ssa, CodeBodySubrange,
+    StoreWorldSsaProgram, SwLinkCalleeInput, SwLinkInputTable, UntrustedSwLinkSpec,
 };
 use noble_ssa::os_roles::{
     MailboxWordInvariant, OwnedEffectSet, ParamContractKind, PermitConsumptionSpec, PermitKind,
-    PermitProductionSpec, ProtectedRegionSpec, SuccessPredicate, SwImportId,
+    PermitProductionSpec, PortableSwContract, ProtectedRegionSpec, SuccessPredicate, SwImportId,
 };
 use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SwImportRoleBinding {
+    pub spec_id_override: Option<Blake3Hex>,
+    pub contract_name: Option<String>,
+    pub param_kinds_override: Option<Vec<ParamContractKind>>,
+    pub produces_permit: PermitProductionSpec,
+    pub consumes_permit: Option<PermitConsumptionSpec>,
+    pub owned_effects: OwnedEffectSet,
+}
+
+impl Default for SwImportRoleBinding {
+    fn default() -> Self {
+        Self {
+            spec_id_override: None,
+            contract_name: None,
+            param_kinds_override: None,
+            produces_permit: PermitProductionSpec::None,
+            consumes_permit: None,
+            owned_effects: OwnedEffectSet {
+                owned_regions: Vec::new(),
+                allows_mmio_volatile: false,
+                exported_permits: Vec::new(),
+                consumed_permits: Vec::new(),
+                required_authorities: Vec::new(),
+            },
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SwImportRolePolicy {
+    bindings_by_portable_prog: BTreeMap<[u8; 32], SwImportRoleBinding>,
+    require_explicit_binding_for_all: bool,
+}
+
+impl SwImportRolePolicy {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn strict() -> Self {
+        Self {
+            bindings_by_portable_prog: BTreeMap::new(),
+            require_explicit_binding_for_all: true,
+        }
+    }
+
+    pub fn bind_program(
+        &mut self,
+        prog: &StoreWorldSsaProgram,
+        binding: SwImportRoleBinding,
+    ) -> Result<SwImportId, PccElfError> {
+        let portable_prog_b3 = compute_portable_store_world_prog_blake3(prog).map_err(|e| {
+            PccElfError::new(
+                "E_PCC_REGALLOC_SELECTOR_MISMATCH",
+                format!("failed hashing portable StoreWorld program `{}`: {e}", prog.fn_name()),
+            )
+        })?;
+        let (import_id, _, _) = derive_sw_import_id_with_role_binding(prog, &binding)?;
+        self.bind_portable_prog_blake3(portable_prog_b3, binding)?;
+        Ok(import_id)
+    }
+
+    pub fn bind_portable_prog_blake3(
+        &mut self,
+        portable_prog_blake3: [u8; 32],
+        binding: SwImportRoleBinding,
+    ) -> Result<(), PccElfError> {
+        if let Some(existing) = self.bindings_by_portable_prog.get(&portable_prog_blake3) {
+            return if existing == &binding {
+                Ok(())
+            } else {
+                Err(PccElfError::new(
+                    "E_PCC_REGALLOC_SELECTOR_MISMATCH",
+                    "conflicting SwImportRoleBinding registered for identical portable_prog_blake3",
+                ))
+            };
+        }
+        self.bindings_by_portable_prog.insert(portable_prog_blake3, binding);
+        Ok(())
+    }
+
+    pub fn binding_for_portable_prog(
+        &self,
+        portable_prog_blake3: &[u8; 32],
+    ) -> Option<&SwImportRoleBinding> {
+        self.bindings_by_portable_prog.get(portable_prog_blake3)
+    }
+
+    pub fn is_strict(&self) -> bool {
+        self.require_explicit_binding_for_all
+    }
+
+    pub fn len(&self) -> usize {
+        self.bindings_by_portable_prog.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.bindings_by_portable_prog.is_empty()
+    }
+}
+
+pub fn derive_sw_import_id_with_role_binding(
+    prog: &StoreWorldSsaProgram,
+    binding: &SwImportRoleBinding,
+) -> Result<(SwImportId, PortableSwContract, OwnedEffectSet), PccElfError> {
+    let SwImportRoleBinding {
+        ref spec_id_override,
+        ref contract_name,
+        ref param_kinds_override,
+        ref produces_permit,
+        ref consumes_permit,
+        ref owned_effects,
+    } = *binding;
+
+    let portable_prog_b3 = compute_portable_store_world_prog_blake3(prog).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_REGALLOC_SELECTOR_MISMATCH",
+            format!("failed hashing portable StoreWorld program `{}`: {e}", prog.fn_name()),
+        )
+    })?;
+    let spec_id = match spec_id_override {
+        Some(explicit) => explicit.clone(),
+        None => Blake3Hex::parse(&blake3_domain(PCC_SW_STORE_PORTABLE_SPEC_DOMAIN, &portable_prog_b3))
+            .map_err(|e| PccElfError::new("E_PCC_REGALLOC_SELECTOR_MISMATCH", format!("invalid derived portable spec_id: {e}")))?,
+    };
+    let entry_pre = prog.entry_pre();
+    let param_kinds = match param_kinds_override {
+        Some(explicit) => explicit.clone(),
+        None => (0..prog.arity())
+            .map(|arg_idx| {
+                let max_in = |xs: &[(usize, u64)]| {
+                    xs.iter()
+                        .filter_map(|&(a, n)| (a == arg_idx && n > 0 && n < (1u64 << 62)).then_some(n))
+                        .max()
+                };
+                if let Some(byte_len) = max_in(&entry_pre.writable_const) {
+                    ParamContractKind::WritableBuffer { byte_len }
+                } else if let Some(byte_len) = max_in(&entry_pre.readable_const) {
+                    ParamContractKind::ReadableBuffer { byte_len }
+                } else {
+                    ParamContractKind::Scalar
+                }
+            })
+            .collect(),
+    };
+    let contract = PortableSwContract {
+        spec_id,
+        contract_name: contract_name
+            .clone()
+            .unwrap_or_else(|| PCC_SW_STORE_CANONICAL_CONTRACT_NAME.to_string()),
+        arity: prog.arity(),
+        param_kinds,
+        entry_pre: entry_pre.clone(),
+        produces_permit: produces_permit.clone(),
+        consumes_permit: consumes_permit.clone(),
+    };
+    let owned_effects_cloned = owned_effects.clone();
+    let import_id = SwImportId::derive(prog, &contract, &owned_effects_cloned).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_REGALLOC_SELECTOR_MISMATCH",
+            format!("failed deriving canonical SwImportId for `{}`: {e}", prog.fn_name()),
+        )
+    })?;
+    Ok((import_id, contract, owned_effects_cloned))
+}
 
 use crate::store_world_emit::{
     compile_store_world_ssa_to_linked_elf, compile_store_world_ssa_with_link_inputs,
@@ -10527,10 +10697,10 @@ pub struct CompiledR5ComposedOsImage {
 }
 
 impl CompiledR5ComposedOsImage {
-    /// Construct the exact [`noble_pcc_legacy::bridge_audit::ComposedNvmeBridgeSpec`] for this image
-    /// so `noble_pcc_legacy::bridge_audit::audit_composed_nvme_bridge` audits every instruction and layout invariant.
-    pub fn bridge_audit_spec(&self) -> noble_pcc_legacy::bridge_audit::ComposedNvmeBridgeSpec {
-        use noble_pcc_legacy::bridge_audit::{ComposedNvmeBridgeSpec, VaddrRange};
+    /// Construct the exact [`crate::bridge_audit::ComposedNvmeBridgeSpec`] for this image
+    /// so `crate::bridge_audit::audit_composed_nvme_bridge` audits every instruction and layout invariant.
+    pub fn bridge_audit_spec(&self) -> crate::bridge_audit::ComposedNvmeBridgeSpec {
+        use crate::bridge_audit::{ComposedNvmeBridgeSpec, VaddrRange};
 
         let mut admitted_nonroot_ranges = Vec::with_capacity(self.callees.len());
         let mut proven_body_ranges = Vec::with_capacity(1 + self.callees.len());
@@ -10808,7 +10978,7 @@ fn emit_r5c_nvme_admin_init(a: &mut TrampolineAsm) -> Result<usize, CallError> {
 /// Emit frozen runtime NVMe SUBMIT + CQ1 POLL helper (`fn_nvme_exec_io() -> rax`).
 ///
 /// Assumes caller has populated `io_buf[0]=slot, [8]=epoch, [32..72)=(opcode,nsid,slba,nlb,prp1)`.
-/// Satisfies every check of `noble_pcc_legacy::bridge_audit::audit_composed_nvme_bridge`:
+/// Satisfies every check of `crate::bridge_audit::audit_composed_nvme_bridge`:
 /// - Calls ONLY `R5C_OS_STEP_VADDR` (`os_step_root_nvme_auth_exec`) with exact `rdi=os_world, rsi=io_buf`.
 /// - 64-bit `test rax, rax; jnz` skips SQE copy, SQ1 doorbell, and POLL on any non-zero SUBMIT rc.
 /// - Strictly on `rax == 0`: loads `[io_buf + 112]` (`new_tail`), copies exact 64B SQE via `rep movsq`,
@@ -11312,7 +11482,7 @@ fn emit_r5_composed_pvh_elf64(
 
 /// Build the complete Step 2/3 `--r5-hw-composed` zero-bypass PVH ELF64 shipping candidate
 /// parameterized over any candidate Child 3 NVMe queue `.nssa` source, verifying exact `0xCC`
-/// inter-function + trailing padding and `noble_pcc_legacy::bridge_audit::audit_composed_nvme_bridge`.
+/// inter-function + trailing padding and `crate::bridge_audit::audit_composed_nvme_bridge`.
 pub fn build_pure_noble_os_r5_composed_image_with_nvme_ssa(
     nvme_queue_ssa: &str,
 ) -> Result<CompiledR5ComposedOsImage, CallError> {
@@ -11379,9 +11549,9 @@ pub fn build_pure_noble_os_r5_composed_image_with_nvme_ssa(
         callees: compiled.callees,
     };
 
-    // Fail-closed strict bridge audit (`noble_pcc_legacy::bridge_audit::audit_composed_nvme_bridge`)!
+    // Fail-closed strict bridge audit (`crate::bridge_audit::audit_composed_nvme_bridge`)!
     let spec = img.bridge_audit_spec();
-    let audit = noble_pcc_legacy::bridge_audit::audit_composed_nvme_bridge(&img.elf_bytes, &spec)
+    let audit = crate::bridge_audit::audit_composed_nvme_bridge(&img.elf_bytes, &spec)
         .map_err(|e| CallError::new("E_PURE_OS_R5_COMPOSED_BRIDGE_AUDIT", e.to_string()))?;
     if audit.bridge_to_nonroot_subsystem_edges() != 0 {
         return Err(CallError::new(
@@ -11404,7 +11574,7 @@ pub fn build_pure_noble_os_r5_composed_image_with_nvme_ssa(
 }
 
 /// Build the complete Step 2 Wave 2 `--r5-hw-composed` zero-bypass PVH ELF64 shipping candidate,
-/// verifying it against `noble_pcc_legacy::bridge_audit::audit_composed_nvme_bridge`.
+/// verifying it against `crate::bridge_audit::audit_composed_nvme_bridge`.
 pub fn build_pure_noble_os_r5_composed_image() -> Result<CompiledR5ComposedOsImage, CallError> {
     build_pure_noble_os_r5_composed_image_with_nvme_ssa(OS_NVME_QUEUE_V2_SSA)
 }
@@ -11908,7 +12078,7 @@ mod tests {
 
     #[test]
     fn builds_and_passes_bridge_audit_for_composed_root_pvh_elf() {
-        use noble_pcc_legacy::bridge_audit::{
+        use crate::bridge_audit::{
             audit_bridge_closure, decode_direct_call_rel32_sites, BridgePolicy, VaddrRange,
         };
         use noble_pcc::loader_image::{LoaderImage, StaticPvh};
@@ -11985,7 +12155,7 @@ mod tests {
 
     #[test]
     fn legacy_r5_hw_pvh_elf_rejected_by_bridge_audit_with_direct_subsystem_call() {
-        use noble_pcc_legacy::bridge_audit::{
+        use crate::bridge_audit::{
             audit_bridge_closure, BridgePolicy, VaddrRange, E_BRIDGE_DIRECT_SUBSYSTEM_CALL,
         };
         use noble_pcc::loader_image::{LoaderImage, StaticPvh};
@@ -12591,7 +12761,7 @@ mod tests {
         let img = build_pure_noble_os_r5_composed_image()
             .expect("--r5-hw-composed PVH ELF MUST build and pass audit_composed_nvme_bridge");
         let spec = img.bridge_audit_spec();
-        let audit = noble_pcc_legacy::bridge_audit::audit_composed_nvme_bridge(&img.elf_bytes, &spec)
+        let audit = crate::bridge_audit::audit_composed_nvme_bridge(&img.elf_bytes, &spec)
             .expect("audit_composed_nvme_bridge MUST succeed");
         println!(
             "R5_COMPOSED_ELF: elf_bytes={} bridge_bytes={} pm32_boot_len={} rt_entry=0x{:x} total_rx={} proven_body={} padding={} unverified_rx={} submit_tx={} poll_tx={} nonroot_edges={}",
@@ -12849,7 +13019,7 @@ mod tests {
     #[test]
     fn builds_and_audits_r5_hw_composed_pvh_elf_with_alternate_nvme_queue_candidate() {
         use crate::store_world_emit::eval_store_world_ssa_with_link_inputs;
-        use noble_pcc_legacy::bridge_audit::audit_composed_nvme_bridge_for_image;
+        use crate::bridge_audit::audit_composed_nvme_bridge_for_image;
         use noble_pcc::loader_image::{LoaderImage, StaticPvh};
         use std::collections::BTreeMap;
 

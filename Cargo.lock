@@ -84,6 +84,7 @@ name = "noble-ci-gates"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "noble-pcc-core",
  "noble-pcc-elf-core",
  "noble-spec-dossier",
  "noble-ssa-ast",
@@ -109,7 +110,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "noble-pcc",
- "noble-pcc-legacy",
+ "noble-pcc-elf-core",
  "noble-research",
  "noble-ssa",
  "serde",
@@ -139,18 +140,6 @@ dependencies = [
 [[package]]
 name = "noble-pcc-elf-core"
 version = "0.1.0"
-
-[[package]]
-name = "noble-pcc-legacy"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "noble-pcc",
- "noble-pcc-core",
- "noble-ssa",
- "serde",
- "serde_json",
-]
 
 [[package]]
 name = "noble-research"

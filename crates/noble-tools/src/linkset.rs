@@ -1,7 +1,7 @@
 //! Noble Untrusted AND-OR Linkset Dependency Solver & Independent Validator (`linkset`).
 //!
 //! Direct Rust port of `tools/noble-linkset/solve.mjs` + `verify-linkset-solve.mjs` interop suite:
-//! - Exact wire compatibility with `crates/noble-pcc-legacy/src/linkset.rs` & `NobleLinksetSem.lean`.
+//! - Exact wire compatibility with `NobleLinksetSem.lean` and `noble-verify-core::linked_admission`.
 //! - Exact canonical `noble-linkset/v1` BLAKE3 digest (`linkset_blake3` strictly immutable).
 //! - Exact `noble-repr/v1` computation via `noble_spec_dossier::canon`.
 //! - Exact caller-vs-callee fabric equality (`E_LINKSET_CROSS_FABRIC_CALL`).
@@ -11,15 +11,17 @@
 //! - Heterogeneous multi-fabric `system_linkset` connected strictly via POD `PackedLayout` wire ports.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::Path;
 
 use noble_spec_dossier::canon::{blake3_domain, canonicalize_serde_value};
+use noble_verify_core::evidence::{LeakagePolicyEvidence, LeakagePolicyKind, TheoremRef};
+use noble_verify_core::linked_admission::{
+    check_call_site_leakage_compatibility, BuiltinCalleeKind, CalleeLeakageContract,
+    CallerLeakageContext, ObserverModel, SecrecyLabel, E_LINKED_LEAKAGE_OBSERVER_MISMATCH,
+    E_LINKED_LEAKAGE_SECRET_TO_PUBLIC,
+};
 use serde_json::{json, Map, Value};
-
-use crate::crypto_so::make_temp_dir;
 
 pub const SOLVER_ID: &str = "noble-linkset-solver/v1";
 pub const DOMAIN_LINKSET: &str = "noble-linkset/v1";
@@ -3002,289 +3004,253 @@ fn solve_linkset_inner(
     }))
 }
 
-/// Live CI interop verification suite mirroring `tools/noble-linkset/verify-linkset-solve.mjs`:
-/// exercises D2 solver, `check_locked`, `authorize_now`, cross-fabric refusal, repr coherence,
-/// knapsack backtracking, and live `noble-pcc-legacy check-linkset` + `admit-linkset` parity!
-pub fn run_verify_suite(repo_root: &Path) -> Result<Value, String> {
-    let pcc_legacy = resolve_pcc_legacy_bin(repo_root)?;
-    let tmp = make_temp_dir("noble-linkset-verify")?;
+/// Offline CI verification suite exercising `noble-tools`'s D2 AND-OR linkset solver,
+/// `check_locked`, `authorize_now`, cross-fabric refusal, repr coherence, revoked-cert refusal,
+/// and `#![no_std]` `noble-verify-core::linked_admission` leakage & callee admission checks.
+pub fn run_verify_suite(_repo_root: &Path) -> Result<Value, String> {
+    let make_spec = |name: &str| domain_hash_json("noble-spec/v1", &json!({ "name": name })).expect("hash");
+    let make_abi = |name: &str| domain_hash_json("noble-abi/v1", &json!({ "name": name })).expect("hash");
+    let make_art = |name: &str| domain_hash_str("noble-artifact/v1", name).expect("hash");
+    let make_impl = |name: &str| domain_hash_str("noble-impl-cert/v1", name).expect("hash");
 
-    let result = (|| -> Result<Value, String> {
-        let make_spec = |name: &str| domain_hash_json("noble-spec/v1", &json!({ "name": name })).expect("hash");
-        let make_abi = |name: &str| domain_hash_json("noble-abi/v1", &json!({ "name": name })).expect("hash");
-        let make_art = |name: &str| domain_hash_str("noble-artifact/v1", name).expect("hash");
-        let make_impl = |name: &str| domain_hash_str("noble-impl-cert/v1", name).expect("hash");
+    // 1. Valid multi-node graph + offline check_locked + authorize_now verification
+    let root_spec = make_spec("d2_root");
+    let leaf_spec = make_spec("d2_leaf");
+    let root_abi = make_abi("d2_root_x86");
+    let leaf_abi = make_abi("d2_leaf_x86");
+    let (repr_id, repr_spec) = compute_repr_id(&json!({
+        "layout": { "kind": "soa_ring", "slots": 64 },
+        "abstraction_relation": "ring_equiv_v1",
+        "dict_op_spec_ids": { "hash": make_spec("fnv1a") },
+    }))?;
 
-        // 1. Valid multi-node graph + live noble-pcc-legacy check-linkset + admit-linkset parity
-        let root_spec = make_spec("d2_root");
-        let leaf_spec = make_spec("d2_leaf");
-        let root_abi = make_abi("d2_root_x86");
-        let leaf_abi = make_abi("d2_leaf_x86");
-        let (repr_id, repr_spec) = compute_repr_id(&json!({
-            "layout": { "kind": "soa_ring", "slots": 64 },
-            "abstraction_relation": "ring_equiv_v1",
-            "dict_op_spec_ids": { "hash": make_spec("fnv1a") },
-        }))?;
+    let registry = json!({
+        "abis": [
+            {
+                "abi_id": root_abi,
+                "contract_id": root_abi,
+                "spec_id": root_spec,
+                "target_fabric": "x86_64",
+                "max_stack_bytes": 512,
+                "clobbers": ["rax", "rcx"],
+                "caps": ["net_rx"]
+            },
+            {
+                "abi_id": leaf_abi,
+                "contract_id": leaf_abi,
+                "spec_id": leaf_spec,
+                "target_fabric": "x86_64",
+                "max_stack_bytes": 128,
+                "clobbers": ["rax"],
+                "step_grade": 100,
+                "caps": ["net_rx"],
+                "oom_success_region": 16
+            }
+        ],
+        "impls": [
+            {
+                "impl_id": make_impl("root_v1"),
+                "abi_id": root_abi,
+                "contract_id": root_abi,
+                "spec_id": root_spec,
+                "artifact_blake3": make_art("root_v1"),
+                "target_fabric": "x86_64",
+                "tier": "T1_NATIVE_BYTES",
+                "isa_required": ["avx2"],
+                "checker_id": "lean4.35+nanoda",
+                "max_stack_bytes": 512,
+                "frame_live_bytes": 64,
+                "clobbers": ["rax"],
+                "caps": ["net_rx"],
+                "rx_bytes": 512,
+                "rx_page_ids": ["page_0"],
+                "arena_bytes": 1024,
+                "callee_assumptions": [{
+                    "site_id": "0",
+                    "assumed_abi_id": leaf_abi,
+                    "state_token": "tok_ring_0",
+                    "call_overhead_bytes": 8
+                }]
+            },
+            {
+                "impl_id": make_impl("leaf_fast"),
+                "abi_id": leaf_abi,
+                "contract_id": leaf_abi,
+                "spec_id": leaf_spec,
+                "artifact_blake3": make_art("leaf_fast"),
+                "target_fabric": "x86_64",
+                "tier": "T1_NATIVE_BYTES",
+                "isa_required": ["avx2"],
+                "checker_id": "lean4.35+nanoda",
+                "max_stack_bytes": 64,
+                "frame_live_bytes": 64,
+                "clobbers": ["rax"],
+                "step_grade": 40,
+                "caps": ["net_rx"],
+                "oom_success_region": 32,
+                "repr_id": repr_id,
+                "repr_spec": repr_spec,
+                "rx_bytes": 256,
+                "rx_page_ids": ["page_0"],
+                "arena_bytes": 512,
+                "callee_assumptions": []
+            }
+        ]
+    });
 
-        let registry = json!({
-            "abis": [
-                {
-                    "abi_id": root_abi,
-                    "contract_id": root_abi,
-                    "spec_id": root_spec,
-                    "target_fabric": "x86_64",
-                    "max_stack_bytes": 512,
-                    "clobbers": ["rax", "rcx"],
-                    "caps": ["net_rx"]
-                },
-                {
-                    "abi_id": leaf_abi,
-                    "contract_id": leaf_abi,
-                    "spec_id": leaf_spec,
-                    "target_fabric": "x86_64",
-                    "max_stack_bytes": 128,
-                    "clobbers": ["rax"],
-                    "step_grade": 100,
-                    "caps": ["net_rx"],
-                    "oom_success_region": 16
-                }
-            ],
-            "impls": [
-                {
-                    "impl_id": make_impl("root_v1"),
-                    "abi_id": root_abi,
-                    "contract_id": root_abi,
-                    "spec_id": root_spec,
-                    "artifact_blake3": make_art("root_v1"),
-                    "target_fabric": "x86_64",
-                    "tier": "T1_NATIVE_BYTES",
-                    "isa_required": ["avx2"],
-                    "checker_id": "lean4.35+nanoda",
-                    "max_stack_bytes": 512,
-                    "frame_live_bytes": 64,
-                    "clobbers": ["rax"],
-                    "caps": ["net_rx"],
-                    "rx_bytes": 512,
-                    "rx_page_ids": ["page_0"],
-                    "arena_bytes": 1024,
-                    "callee_assumptions": [{
-                        "site_id": "0",
-                        "assumed_abi_id": leaf_abi,
-                        "state_token": "tok_ring_0",
-                        "call_overhead_bytes": 8
-                    }]
-                },
-                {
-                    "impl_id": make_impl("leaf_fast"),
-                    "abi_id": leaf_abi,
-                    "contract_id": leaf_abi,
-                    "spec_id": leaf_spec,
-                    "artifact_blake3": make_art("leaf_fast"),
-                    "target_fabric": "x86_64",
-                    "tier": "T1_NATIVE_BYTES",
-                    "isa_required": ["avx2"],
-                    "checker_id": "lean4.35+nanoda",
-                    "max_stack_bytes": 64,
-                    "frame_live_bytes": 64,
-                    "clobbers": ["rax"],
-                    "step_grade": 40,
-                    "caps": ["net_rx"],
-                    "oom_success_region": 32,
-                    "repr_id": repr_id,
-                    "repr_spec": repr_spec,
-                    "rx_bytes": 256,
-                    "rx_page_ids": ["page_0"],
-                    "arena_bytes": 512,
-                    "callee_assumptions": []
-                }
-            ]
-        });
+    let target_profile = json!({ "fabric": "x86_64", "isa_features": ["avx2"] });
+    let policy = json!({
+        "allowed_tiers": ["T1_NATIVE_BYTES"],
+        "rx_page_budget": 4,
+        "heap_budget": 4096,
+        "max_instances": 16
+    });
 
-        let target_profile = json!({ "fabric": "x86_64", "isa_features": ["avx2"] });
-        let policy = json!({
-            "allowed_tiers": ["T1_NATIVE_BYTES"],
-            "rx_page_budget": 4,
-            "heap_budget": 4096,
-            "max_instances": 16
-        });
-
-        let solved = solve_linkset(&root_abi, &registry, &target_profile, &policy);
-        if solved["ok"].as_bool() != Some(true) {
-            return Err(format!("baseline solve_linkset failed: {solved}"));
-        }
-        if solved["authorize_now"]["structural_policy_ok"].as_bool() != Some(true)
-            || solved["authorize_now"]["admitted"].as_bool() != Some(false)
-        {
-            return Err(format!(
-                "authorize_now must preserve structural_policy_ok=true & admitted=false: {}",
-                solved["authorize_now"]
-            ));
-        }
-
-        // Live Rust noble-pcc-legacy check-linkset + admit-linkset interop parity!
-        let m_path = tmp.join("manifest.json");
-        let p_path = tmp.join("policy.json");
-        fs::write(&m_path, serde_json::to_string_pretty(&solved["manifest"]).unwrap_or_default())
-            .map_err(|e| e.to_string())?;
-        let admit_pol = to_admit_policy_json(&policy, Some(&target_profile))?;
-        fs::write(&p_path, serde_json::to_string_pretty(&admit_pol).unwrap_or_default())
-            .map_err(|e| e.to_string())?;
-
-        let chk = Command::new(&pcc_legacy)
-            .args(["check-linkset", &m_path.to_string_lossy()])
-            .output()
-            .map_err(|e| e.to_string())?;
-        if !chk.status.success() {
-            return Err(format!(
-                "noble-pcc-legacy check-linkset failed:\n{}\n{}",
-                String::from_utf8_lossy(&chk.stdout),
-                String::from_utf8_lossy(&chk.stderr)
-            ));
-        }
-        let chk_json: Value = serde_json::from_slice(&chk.stdout).map_err(|e| e.to_string())?;
-        if chk_json["linkset_blake3"] != solved["linkset_blake3"] {
-            return Err(format!(
-                "linkset_blake3 drift: noble-tools={} vs noble-pcc-legacy={}",
-                solved["linkset_blake3"], chk_json["linkset_blake3"]
-            ));
-        }
-
-        let adm = Command::new(&pcc_legacy)
-            .args([
-                "admit-linkset",
-                &m_path.to_string_lossy(),
-                "--policy",
-                &p_path.to_string_lossy(),
-            ])
-            .output()
-            .map_err(|e| e.to_string())?;
-        if !adm.status.success() {
-            return Err(format!(
-                "noble-pcc-legacy admit-linkset failed:\n{}\n{}",
-                String::from_utf8_lossy(&adm.stdout),
-                String::from_utf8_lossy(&adm.stderr)
-            ));
-        }
-        let adm_json: Value = serde_json::from_slice(&adm.stdout).map_err(|e| e.to_string())?;
-        if adm_json["structural_policy_ok"].as_bool() != Some(true)
-            || adm_json["admitted"].as_bool() != Some(false)
-            || adm_json["certificate_bundles_verified"].as_bool() != Some(false)
-        {
-            return Err(format!(
-                "noble-pcc-legacy admit-linkset unexpected status: {adm_json}"
-            ));
-        }
-        if adm_json["policy_blake3"] != solved["authorize_now"]["policy_blake3"] {
-            return Err(format!(
-                "policy_blake3 drift: noble-tools={} vs noble-pcc-legacy={}",
-                solved["authorize_now"]["policy_blake3"], adm_json["policy_blake3"]
-            ));
-        }
-
-        // Negative control 1: Cross-fabric raw call rejected by both noble-tools AND noble-pcc-legacy!
-        let mut cross_fab_manifest = solved["manifest"].clone();
-        cross_fab_manifest["nodes"][0]["target_fabric"] = json!("wasm32");
-        let (cf_hash, _) = compute_linkset_blake3(&cross_fab_manifest)?;
-        cross_fab_manifest["linkset_blake3"] = json!(cf_hash);
-        let cf_local = check_locked(&cross_fab_manifest);
-        if cf_local["ok"].as_bool() != Some(false)
-            || cf_local["code"].as_str() != Some("E_LINKSET_CROSS_FABRIC_CALL")
-        {
-            return Err(format!("expected E_LINKSET_CROSS_FABRIC_CALL locally, got {cf_local}"));
-        }
-        let cf_path = tmp.join("cross_fabric.json");
-        fs::write(&cf_path, serde_json::to_string_pretty(&cross_fab_manifest).unwrap_or_default())
-            .map_err(|e| e.to_string())?;
-        let cf_pcc = Command::new(&pcc_legacy)
-            .args(["check-linkset", &cf_path.to_string_lossy()])
-            .output()
-            .map_err(|e| e.to_string())?;
-        let cf_pcc_json: Value = serde_json::from_slice(&cf_pcc.stdout).unwrap_or(Value::Null);
-        if cf_pcc.status.success()
-            || cf_pcc_json["error_code"].as_str() != Some("E_LINKSET_CROSS_FABRIC_CALL")
-        {
-            return Err(format!(
-                "expected noble-pcc-legacy E_LINKSET_CROSS_FABRIC_CALL, got status={:?} json={cf_pcc_json}",
-                cf_pcc.status.code()
-            ));
-        }
-
-        // Negative control 2: Revoked cert refused by authorize_now & noble-pcc-legacy admit-linkset
-        let revoked_pol = to_admit_policy_json(
-            &json!({
-                "allowed_tiers": ["T1_NATIVE_BYTES"],
-                "revoked_impls": [make_impl("leaf_fast")],
-            }),
-            Some(&target_profile),
-        )?;
-        let rev_local = authorize_now(&solved["manifest"], &revoked_pol, Some(&target_profile));
-        if rev_local["ok"].as_bool() != Some(false)
-            || rev_local["code"].as_str() != Some("E_LINKSET_REVOKED_CERT")
-        {
-            return Err(format!("expected E_LINKSET_REVOKED_CERT locally, got {rev_local}"));
-        }
-        let rp_path = tmp.join("revoked_policy.json");
-        fs::write(&rp_path, serde_json::to_string_pretty(&revoked_pol).unwrap_or_default())
-            .map_err(|e| e.to_string())?;
-        let rev_pcc = Command::new(&pcc_legacy)
-            .args([
-                "admit-linkset",
-                &m_path.to_string_lossy(),
-                "--policy",
-                &rp_path.to_string_lossy(),
-            ])
-            .output()
-            .map_err(|e| e.to_string())?;
-        let rev_pcc_json: Value = serde_json::from_slice(&rev_pcc.stdout).unwrap_or(Value::Null);
-        if rev_pcc.status.success()
-            || rev_pcc_json["error_code"].as_str() != Some("E_LINKSET_REVOKED_CERT")
-        {
-            return Err(format!(
-                "noble-pcc-legacy admit-linkset must reject revoked cert with E_LINKSET_REVOKED_CERT, got status={:?} json={rev_pcc_json}",
-                rev_pcc.status.code()
-            ));
-        }
-
-        Ok(json!({
-            "schema": "noble-linkset-verify-suite/v1",
-            "passed": true,
-            "linkset_blake3": solved["linkset_blake3"],
-            "policy_blake3": solved["authorize_now"]["policy_blake3"],
-            "rust_pcc_legacy_interop_matched": true,
-            "cross_fabric_rejected_both": true,
-            "revoked_cert_rejected_both": true,
-        }))
-    })();
-
-    let _ = fs::remove_dir_all(&tmp);
-    result
-}
-
-fn resolve_pcc_legacy_bin(repo_root: &Path) -> Result<PathBuf, String> {
-    if let Ok(p) = env::var("NOBLE_PCC_LEGACY_BIN") {
-        let pb = PathBuf::from(p);
-        if pb.is_file() {
-            return Ok(pb);
-        }
+    let solved = solve_linkset(&root_abi, &registry, &target_profile, &policy);
+    if solved["ok"].as_bool() != Some(true) {
+        return Err(format!("baseline solve_linkset failed: {solved}"));
     }
-    let home = env::var("HOME").ok().map(PathBuf::from);
-    let ctd = env::var("CARGO_TARGET_DIR").ok().map(PathBuf::from);
-    for cand in [
-        ctd.as_ref().map(|d| d.join("release/noble-pcc-legacy")),
-        ctd.as_ref().map(|d| d.join("debug/noble-pcc-legacy")),
-        Some(repo_root.join("target/release/noble-pcc-legacy")),
-        Some(repo_root.join("target/debug/noble-pcc-legacy")),
-        home.as_ref().map(|h| h.join(".cargo-target/release/noble-pcc-legacy")),
-        home.as_ref().map(|h| h.join(".cargo-target/debug/noble-pcc-legacy")),
-    ]
-    .into_iter()
-    .flatten()
+    if solved["authorize_now"]["structural_policy_ok"].as_bool() != Some(true)
+        || solved["authorize_now"]["admitted"].as_bool() != Some(false)
     {
-        if cand.is_file() {
-            return Ok(cand);
-        }
+        return Err(format!(
+            "authorize_now must preserve structural_policy_ok=true & admitted=false: {}",
+            solved["authorize_now"]
+        ));
     }
-    Err("noble-pcc-legacy binary not found (set NOBLE_PCC_LEGACY_BIN or build noble-pcc-legacy)".to_string())
+
+    let chk_ok = check_locked(&solved["manifest"]);
+    if chk_ok["ok"].as_bool() != Some(true)
+        || chk_ok["linkset_blake3"] != solved["linkset_blake3"]
+    {
+        return Err(format!("offline check_locked failed on solved manifest: {chk_ok}"));
+    }
+
+    let admit_pol = to_admit_policy_json(&policy, Some(&target_profile))?;
+    let adm_ok = authorize_now(&solved["manifest"], &admit_pol, Some(&target_profile));
+    if adm_ok["ok"].as_bool() != Some(true)
+        || adm_ok["structural_policy_ok"].as_bool() != Some(true)
+        || adm_ok["admitted"].as_bool() != Some(false)
+        || adm_ok["policy_blake3"] != solved["authorize_now"]["policy_blake3"]
+    {
+        return Err(format!("offline authorize_now drift: {adm_ok}"));
+    }
+
+    // Negative control 1: Cross-fabric raw call rejected fail-closed
+    let mut cross_fab_manifest = solved["manifest"].clone();
+    cross_fab_manifest["nodes"][0]["target_fabric"] = json!("wasm32");
+    let (cf_hash, _) = compute_linkset_blake3(&cross_fab_manifest)?;
+    cross_fab_manifest["linkset_blake3"] = json!(cf_hash);
+    let cf_local = check_locked(&cross_fab_manifest);
+    if cf_local["ok"].as_bool() != Some(false)
+        || cf_local["code"].as_str() != Some("E_LINKSET_CROSS_FABRIC_CALL")
+    {
+        return Err(format!("expected E_LINKSET_CROSS_FABRIC_CALL locally, got {cf_local}"));
+    }
+
+    // Negative control 2: Revoked cert refused fail-closed by authorize_now
+    let revoked_pol = to_admit_policy_json(
+        &json!({
+            "allowed_tiers": ["T1_NATIVE_BYTES"],
+            "revoked_impls": [make_impl("leaf_fast")],
+        }),
+        Some(&target_profile),
+    )?;
+    let rev_local = authorize_now(&solved["manifest"], &revoked_pol, Some(&target_profile));
+    if rev_local["ok"].as_bool() != Some(false)
+        || rev_local["code"].as_str() != Some("E_LINKSET_REVOKED_CERT")
+    {
+        return Err(format!("expected E_LINKSET_REVOKED_CERT locally, got {rev_local}"));
+    }
+
+    // 2. Live #![no_std] noble-verify-core::linked_admission verification (positive + negative)
+    if BuiltinCalleeKind::Fnv1aHashU8.canonical_name() != "fnv1a_hash_u8" {
+        return Err("noble-verify-core BuiltinCalleeKind::Fnv1aHashU8 canonical_name mismatch".to_string());
+    }
+    let thm_ref = TheoremRef::new(
+        "NobleCtComposition",
+        "ct_call_return_non_evasion",
+        [0x42u8; 32],
+    )
+    .map_err(|e| format!("TheoremRef::new failed: {e}"))?;
+    let caller_ctx = CallerLeakageContext {
+        observer_model: ObserverModel::ControlFlowAndAddress,
+        required_policy: LeakagePolicyKind::ConstantTimeControlAndAddress,
+        allow_callee_declassification: false,
+    };
+    let callee_contract = CalleeLeakageContract {
+        arg_labels: vec![SecrecyLabel::Secret, SecrecyLabel::Public],
+        output_label: SecrecyLabel::Secret,
+        permitted_declassification: false,
+        observer_model: ObserverModel::ControlFlowAndAddress,
+        policy_kind: LeakagePolicyKind::ConstantTimeControlAndAddress,
+        non_evasion_theorem: thm_ref.clone(),
+    };
+    let proven_leakage = LeakagePolicyEvidence {
+        policy: LeakagePolicyKind::ConstantTimeControlAndAddress,
+        theorem_ref: thm_ref,
+    };
+    let out_label = check_call_site_leakage_compatibility(
+        &caller_ctx,
+        &[SecrecyLabel::Secret, SecrecyLabel::Public],
+        &callee_contract,
+        Some(&proven_leakage),
+    )
+    .map_err(|e| format!("expected valid CT linked call compatibility, got {e}"))?;
+    if out_label != SecrecyLabel::Secret {
+        return Err(format!("unexpected output secrecy label: {out_label:?}"));
+    }
+
+    // Negative control 3: Secret caller arg into Public callee arg rejected fail-closed
+    let public_callee_contract = CalleeLeakageContract {
+        arg_labels: vec![SecrecyLabel::Public, SecrecyLabel::Public],
+        ..callee_contract.clone()
+    };
+    let sec_err = check_call_site_leakage_compatibility(
+        &caller_ctx,
+        &[SecrecyLabel::Secret, SecrecyLabel::Public],
+        &public_callee_contract,
+        Some(&proven_leakage),
+    )
+    .expect_err("passing Secret into Public callee arg MUST fail closed");
+    if sec_err.code != E_LINKED_LEAKAGE_SECRET_TO_PUBLIC {
+        return Err(format!(
+            "expected {E_LINKED_LEAKAGE_SECRET_TO_PUBLIC}, got {}",
+            sec_err.code
+        ));
+    }
+
+    // Negative control 4: Observer model mismatch rejected fail-closed
+    let mismatched_obs_contract = CalleeLeakageContract {
+        observer_model: ObserverModel::PublicOnly,
+        ..callee_contract
+    };
+    let obs_err = check_call_site_leakage_compatibility(
+        &caller_ctx,
+        &[SecrecyLabel::Secret, SecrecyLabel::Public],
+        &mismatched_obs_contract,
+        Some(&proven_leakage),
+    )
+    .expect_err("observer model mismatch MUST fail closed");
+    if obs_err.code != E_LINKED_LEAKAGE_OBSERVER_MISMATCH {
+        return Err(format!(
+            "expected {E_LINKED_LEAKAGE_OBSERVER_MISMATCH}, got {}",
+            obs_err.code
+        ));
+    }
+
+    Ok(json!({
+        "schema": "noble-linkset-verify-suite/v1",
+        "passed": true,
+        "linkset_blake3": solved["linkset_blake3"],
+        "policy_blake3": solved["authorize_now"]["policy_blake3"],
+        "offline_linkset_verified": true,
+        "linked_admission_core_verified": true,
+        "cross_fabric_rejected": true,
+        "revoked_cert_rejected": true,
+        "secret_to_public_rejected": true,
+        "observer_mismatch_rejected": true,
+    }))
 }
 
 pub fn run_cli(repo_root: &Path, args: &[String]) -> Result<(), String> {
@@ -3364,5 +3330,22 @@ pub fn run_cli(repo_root: &Path, args: &[String]) -> Result<(), String> {
         other => Err(format!(
             "unknown linkset subcommand '{other}' (expected: verify-suite, check, authorize, solve)"
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offline_linkset_and_linked_admission_verify_suite_passes() {
+        let report = run_verify_suite(Path::new(".")).expect("verify suite must pass");
+        assert_eq!(report["passed"], true);
+        assert_eq!(report["offline_linkset_verified"], true);
+        assert_eq!(report["linked_admission_core_verified"], true);
+        assert_eq!(report["cross_fabric_rejected"], true);
+        assert_eq!(report["revoked_cert_rejected"], true);
+        assert_eq!(report["secret_to_public_rejected"], true);
+        assert_eq!(report["observer_mismatch_rejected"], true);
     }
 }

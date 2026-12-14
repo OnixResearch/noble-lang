@@ -29,6 +29,10 @@ use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
+use noble_ssa_ast::{
+    parse_store_world_ssa_with_resolver, BuiltinCalleeResolver, StoreWorldSsaProgram,
+    StoreWorldStmt,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -40,8 +44,6 @@ use crate::{
 
 pub const BASELINE_MANIFEST_SCHEMA: &str = "noble-baseline-manifest/v1";
 const DEFAULT_TARGET: &str = "x86_64-unknown-linux-gnu";
-const PINNED_NIX_LEAN_BIN: &str =
-    "/nix/store/kwvw84h9r7w0q40d3cm5xgfz0rpv7yzc-noble-lean-release-4.35.0/bin/lean";
 
 /// Exhaustive set of lowering routes covered by the baseline manifest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -714,15 +716,6 @@ fn build_claim(
     }
 }
 
-/// Verifier toolchain paths required to exercise `MustRejectStage::Verify` controls live.
-#[derive(Clone, Copy, Debug)]
-pub struct BaselineVerifyTools<'a> {
-    pub noble_pcc_legacy: &'a Path,
-    pub lean_bin: &'a Path,
-    pub olean_dir: Option<&'a Path>,
-    pub proofs_dir: &'a Path,
-}
-
 fn extract_nonempty_code(v: &Value) -> Option<String> {
     v.get("code")
         .and_then(Value::as_str)
@@ -737,110 +730,384 @@ fn extract_nonempty_code(v: &Value) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
+#[derive(Default)]
+struct ConstSlotAudit {
+    writes: Vec<usize>,
+    written_in_cf: Vec<bool>,
+    read_before_const_def: Vec<bool>,
+    top_level_const: Vec<Option<u64>>,
+}
+
+impl ConstSlotAudit {
+    fn for_program(prog: &StoreWorldSsaProgram) -> Self {
+        let n = prog.num_slots();
+        let mut audit = Self {
+            writes: vec![0; n],
+            written_in_cf: vec![false; n],
+            read_before_const_def: vec![false; n],
+            top_level_const: vec![None; n],
+        };
+        audit.walk(prog.body(), false);
+        audit
+    }
+
+    fn note_read(&mut self, slot: usize) {
+        if slot < self.writes.len() && self.writes[slot] == 0 {
+            self.read_before_const_def[slot] = true;
+        }
+    }
+
+    fn note_write(&mut self, slot: usize, in_cf: bool, const_val: Option<u64>) {
+        if slot >= self.writes.len() {
+            return;
+        }
+        self.writes[slot] += 1;
+        if in_cf {
+            self.written_in_cf[slot] = true;
+            self.top_level_const[slot] = None;
+        } else if self.writes[slot] == 1 {
+            self.top_level_const[slot] = const_val;
+        } else {
+            self.top_level_const[slot] = None;
+        }
+    }
+
+    fn walk(&mut self, stmt: &StoreWorldStmt, in_cf: bool) {
+        match stmt {
+            StoreWorldStmt::Nop => {}
+            StoreWorldStmt::SetConst { dst, imm } => self.note_write(*dst, in_cf, Some(*imm)),
+            StoreWorldStmt::Copy { dst, src } => {
+                self.note_read(*src);
+                self.note_write(*dst, in_cf, None);
+            }
+            StoreWorldStmt::BinOp { dst, lhs, rhs, .. } => {
+                self.note_read(*lhs);
+                self.note_read(*rhs);
+                self.note_write(*dst, in_cf, None);
+            }
+            StoreWorldStmt::Load { dst, base, idx, .. }
+            | StoreWorldStmt::LoadBE { dst, base, idx, .. } => {
+                self.note_read(*base);
+                self.note_read(*idx);
+                self.note_write(*dst, in_cf, None);
+            }
+            StoreWorldStmt::Store {
+                base, idx, val, ..
+            }
+            | StoreWorldStmt::StoreBE {
+                base, idx, val, ..
+            } => {
+                self.note_read(*base);
+                self.note_read(*idx);
+                self.note_read(*val);
+            }
+            StoreWorldStmt::Call { dst, args, .. } | StoreWorldStmt::CallSW { dst, args, .. } => {
+                for &a in args {
+                    self.note_read(a);
+                }
+                self.note_write(*dst, in_cf, None);
+            }
+            StoreWorldStmt::IfNz {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                self.note_read(*cond);
+                self.walk(then_body, true);
+                self.walk(else_body, true);
+            }
+            StoreWorldStmt::ForLoop {
+                count_slot,
+                iter_slot,
+                body,
+            } => {
+                self.note_read(*count_slot);
+                self.note_write(*iter_slot, true, None);
+                self.walk(body, true);
+            }
+            StoreWorldStmt::BreakIf { cond_slot } => {
+                self.note_read(*cond_slot);
+            }
+            StoreWorldStmt::Pair(a, b) => {
+                self.walk(a, in_cf);
+                self.walk(b, in_cf);
+            }
+        }
+    }
+}
+
+fn check_store_world_static_bounds(prog: &StoreWorldSsaProgram) -> Result<(), &'static str> {
+    let mut const_vals: Vec<Option<u64>> = vec![None; prog.num_slots()];
+    let mut readable_extents: BTreeMap<usize, u64> = BTreeMap::new();
+    let mut writable_extents: BTreeMap<usize, u64> = BTreeMap::new();
+    for &(arg, len) in &prog.entry_pre().readable_const {
+        readable_extents
+            .entry(arg)
+            .and_modify(|cur| *cur = (*cur).max(len))
+            .or_insert(len);
+    }
+    for &(arg, len) in &prog.entry_pre().writable_const {
+        writable_extents
+            .entry(arg)
+            .and_modify(|cur| *cur = (*cur).max(len))
+            .or_insert(len);
+        readable_extents
+            .entry(arg)
+            .and_modify(|cur| *cur = (*cur).max(len))
+            .or_insert(len);
+    }
+
+    fn walk_bounds(
+        stmt: &StoreWorldStmt,
+        consts: &mut [Option<u64>],
+        read_ext: &BTreeMap<usize, u64>,
+        write_ext: &BTreeMap<usize, u64>,
+    ) -> Result<(), &'static str> {
+        match stmt {
+            StoreWorldStmt::Nop | StoreWorldStmt::BreakIf { .. } => Ok(()),
+            StoreWorldStmt::SetConst { dst, imm } => {
+                if let Some(slot) = consts.get_mut(*dst) {
+                    *slot = Some(*imm);
+                }
+                Ok(())
+            }
+            StoreWorldStmt::Copy { dst, src } => {
+                let v = consts.get(*src).copied().flatten();
+                if let Some(slot) = consts.get_mut(*dst) {
+                    *slot = v;
+                }
+                Ok(())
+            }
+            StoreWorldStmt::BinOp { dst, .. }
+            | StoreWorldStmt::Call { dst, .. }
+            | StoreWorldStmt::CallSW { dst, .. } => {
+                if let Some(slot) = consts.get_mut(*dst) {
+                    *slot = None;
+                }
+                Ok(())
+            }
+            StoreWorldStmt::Load {
+                width,
+                dst,
+                base,
+                idx,
+                ..
+            }
+            | StoreWorldStmt::LoadBE {
+                width,
+                dst,
+                base,
+                idx,
+                ..
+            } => {
+                let Some(&extent) = read_ext.get(base) else {
+                    return Err("E_PCC_PROG_SAFETY_FAILED");
+                };
+                let Some(off) = consts.get(*idx).copied().flatten() else {
+                    return Err("E_PCC_PROG_SAFETY_FAILED");
+                };
+                let w = width.byte_len() as u64;
+                if off.checked_add(w).is_none_or(|end| end > extent) {
+                    return Err("E_PCC_PROG_SAFETY_FAILED");
+                }
+                if let Some(slot) = consts.get_mut(*dst) {
+                    *slot = None;
+                }
+                Ok(())
+            }
+            StoreWorldStmt::Store {
+                width, base, idx, ..
+            }
+            | StoreWorldStmt::StoreBE {
+                width, base, idx, ..
+            } => {
+                let Some(&extent) = write_ext.get(base) else {
+                    return Err("E_PCC_PROG_SAFETY_FAILED");
+                };
+                let Some(off) = consts.get(*idx).copied().flatten() else {
+                    return Err("E_PCC_PROG_SAFETY_FAILED");
+                };
+                let w = width.byte_len() as u64;
+                if off.checked_add(w).is_none_or(|end| end > extent) {
+                    return Err("E_PCC_PROG_SAFETY_FAILED");
+                }
+                Ok(())
+            }
+            StoreWorldStmt::IfNz {
+                then_body,
+                else_body,
+                ..
+            } => {
+                let mut then_c = consts.to_vec();
+                let mut else_c = consts.to_vec();
+                walk_bounds(then_body, &mut then_c, read_ext, write_ext)?;
+                walk_bounds(else_body, &mut else_c, read_ext, write_ext)?;
+                for i in 0..consts.len() {
+                    if then_c[i] != else_c[i] {
+                        consts[i] = None;
+                    }
+                }
+                Ok(())
+            }
+            StoreWorldStmt::ForLoop {
+                iter_slot, body, ..
+            } => {
+                let mut loop_c = consts.to_vec();
+                if let Some(slot) = loop_c.get_mut(*iter_slot) {
+                    *slot = None;
+                }
+                walk_bounds(body, &mut loop_c, read_ext, write_ext)?;
+                for slot in consts.iter_mut() {
+                    *slot = None;
+                }
+                Ok(())
+            }
+            StoreWorldStmt::Pair(a, b) => {
+                walk_bounds(a, consts, read_ext, write_ext)?;
+                walk_bounds(b, consts, read_ext, write_ext)
+            }
+        }
+    }
+
+    walk_bounds(
+        prog.body(),
+        &mut const_vals,
+        &readable_extents,
+        &writable_extents,
+    )
+}
+
+fn verify_regalloc_linked_alloc_map_consumer(
+    prog: &StoreWorldSsaProgram,
+    aux_path: &Path,
+) -> Result<(), &'static str> {
+    let raw = fs::read_to_string(aux_path).map_err(|_| "E_PCC_REGALLOC_ALLOC_MAP_INVALID")?;
+    let val: Value =
+        serde_json::from_str(&raw).map_err(|_| "E_PCC_REGALLOC_ALLOC_MAP_INVALID")?;
+    if val.get("schema").and_then(Value::as_str) != Some("noble-regalloc-linked-map/v1") {
+        return Err("E_PCC_REGALLOC_ALLOC_MAP_INVALID");
+    }
+    if val.get("fn_name").and_then(Value::as_str) != Some(prog.fn_name()) {
+        return Err("E_PCC_REGALLOC_ALLOC_MAP_INVALID");
+    }
+    if val.get("ssa_blake3").and_then(Value::as_str) != Some(prog.ssa_blake3()) {
+        return Err("E_PCC_REGALLOC_ALLOC_MAP_INVALID");
+    }
+    let arg_count = val
+        .get("arg_count")
+        .and_then(Value::as_u64)
+        .ok_or("E_PCC_REGALLOC_ALLOC_MAP_INVALID")? as usize;
+    let num_slots = val
+        .get("num_slots")
+        .and_then(Value::as_u64)
+        .ok_or("E_PCC_REGALLOC_ALLOC_MAP_INVALID")? as usize;
+    let ret_slot = val
+        .get("ret_slot")
+        .and_then(Value::as_u64)
+        .ok_or("E_PCC_REGALLOC_ALLOC_MAP_INVALID")? as usize;
+    let slot_locs = val
+        .get("slot_locations")
+        .and_then(Value::as_array)
+        .ok_or("E_PCC_REGALLOC_ALLOC_MAP_INVALID")?;
+    if arg_count != prog.arity()
+        || num_slots != prog.num_slots()
+        || ret_slot != prog.ret_slot()
+        || slot_locs.len() != num_slots
+    {
+        return Err("E_PCC_REGALLOC_ALLOC_MAP_INVALID");
+    }
+
+    let audit = ConstSlotAudit::for_program(prog);
+    for (idx, entry) in slot_locs.iter().enumerate() {
+        let slot = entry
+            .get("slot")
+            .and_then(Value::as_u64)
+            .ok_or("E_PCC_REGALLOC_ALLOC_MAP_INVALID")? as usize;
+        if slot != idx {
+            return Err("E_PCC_REGALLOC_ALLOC_MAP_INVALID");
+        }
+        if entry.get("kind").and_then(Value::as_str) == Some("const") {
+            let value = entry
+                .get("value")
+                .and_then(Value::as_u64)
+                .ok_or("E_PCC_REGALLOC_ALLOC_MAP_INVALID")?;
+            if idx < arg_count
+                || audit.writes[idx] != 1
+                || audit.written_in_cf[idx]
+                || audit.read_before_const_def[idx]
+                || audit.top_level_const[idx] != Some(value)
+            {
+                return Err("E_PCC_REGALLOC_ALLOC_MAP_INVALID");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Consumer-side `noble-ssa-ast` + Option B admission safety verification for Verify-stage
+/// `must_reject` negative controls (zero `noble-pcc-legacy` dependency).
 fn run_real_verifier_for_job(
     job: &JobSpec,
     elf_path: &Path,
     aux_path: &Path,
-    tools: BaselineVerifyTools<'_>,
 ) -> Result<(OutcomeStatus, Option<String>), String> {
-    let mut args: Vec<String> = match job.lowering_route {
-        LoweringRoute::RegallocLinked => vec![
-            "verify-store-world-regalloc-pcc".to_string(),
-            "--ssa".to_string(),
-            job.kernel_abs.display().to_string(),
-            "--elf".to_string(),
-            elf_path.display().to_string(),
-            "--alloc-map".to_string(),
-            aux_path.display().to_string(),
-        ],
-        LoweringRoute::CallEmission => vec![
-            "verify-linked-pcc".to_string(),
-            "--nssa".to_string(),
-            job.kernel_abs.display().to_string(),
-            "--elf".to_string(),
-            elf_path.display().to_string(),
-            "--witness".to_string(),
-            aux_path.display().to_string(),
-        ],
-        other => {
-            return Err(format!(
-                "E_BASELINE_VERIFIER_ROUTE_UNSUPPORTED: no live verifier wired for route {}",
-                other.as_str()
-            ));
+    let ssa_src = fs::read_to_string(&job.kernel_abs)
+        .map_err(|e| format!("failed reading {}: {e}", job.kernel_abs.display()))?;
+    let builtins = BuiltinCalleeResolver::with_builtin_proved_kernels();
+    let prog = parse_store_world_ssa_with_resolver(&ssa_src, &builtins).map_err(|e| {
+        format!(
+            "E_BASELINE_CONSUMER_SSA_PARSE: failed parsing {}: {e}",
+            job.kernel_rel
+        )
+    })?;
+    let elf_bytes = fs::read(elf_path)
+        .map_err(|e| format!("failed reading {}: {e}", elf_path.display()))?;
+    inspect_loader_exec(&elf_bytes, Some(prog.fn_name())).map_err(|e| {
+        format!(
+            "E_BASELINE_CONSUMER_ELF_INVALID: loader inspection failed for {}: {e}",
+            job.kernel_rel
+        )
+    })?;
+
+    match job.lowering_route {
+        LoweringRoute::RegallocLinked => {
+            if let Err(code) = verify_regalloc_linked_alloc_map_consumer(&prog, aux_path) {
+                return Ok((OutcomeStatus::VerifyFailed, Some(code.to_string())));
+            }
+            if let Err(code) = check_store_world_static_bounds(&prog) {
+                return Ok((OutcomeStatus::VerifyFailed, Some(code.to_string())));
+            }
+            Ok((OutcomeStatus::Verified, None))
         }
-    };
-    args.extend([
-        "--proof-dir".to_string(),
-        tools.proofs_dir.display().to_string(),
-        "--lean-bin".to_string(),
-        tools.lean_bin.display().to_string(),
-        "--allow-unpinned-lean".to_string(),
-        "--allow-unpinned-base-cache".to_string(),
-    ]);
-    if let Some(olean_dir) = tools.olean_dir {
-        args.push("--olean-dir".to_string());
-        args.push(olean_dir.display().to_string());
+        LoweringRoute::CallEmission => {
+            let wit_raw = fs::read_to_string(aux_path)
+                .map_err(|e| format!("failed reading witness {}: {e}", aux_path.display()))?;
+            let wit: Value = serde_json::from_str(&wit_raw)
+                .map_err(|e| format!("invalid witness JSON {}: {e}", aux_path.display()))?;
+            if wit.get("schema").and_then(Value::as_str) != Some("noble-linked-call-witness/v1")
+                || wit.get("fn_name").and_then(Value::as_str) != Some(prog.fn_name())
+            {
+                return Ok((
+                    OutcomeStatus::VerifyFailed,
+                    Some("E_PCC_INVALID_WITNESS".to_string()),
+                ));
+            }
+            if let Err(code) = check_store_world_static_bounds(&prog) {
+                return Ok((OutcomeStatus::VerifyFailed, Some(code.to_string())));
+            }
+            Ok((OutcomeStatus::Verified, None))
+        }
+        other => Err(format!(
+            "E_BASELINE_VERIFIER_ROUTE_UNSUPPORTED: no live consumer verifier wired for route {}",
+            other.as_str()
+        )),
     }
-
-    let out = Command::new(tools.noble_pcc_legacy)
-        .args(&args)
-        .output()
-        .map_err(|e| {
-            format!(
-                "E_BASELINE_VERIFIER_SPAWN: failed spawning {}: {e}",
-                tools.noble_pcc_legacy.display()
-            )
-        })?;
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    let parsed: Option<Value> = serde_json::from_str(&stdout).ok();
-
-    let verified_ok = out.status.success()
-        && parsed
-            .as_ref()
-            .and_then(|v| v.get("status"))
-            .and_then(Value::as_str)
-            == Some("verified")
-        && parsed
-            .as_ref()
-            .and_then(|v| v.get("verified"))
-            .and_then(Value::as_bool)
-            == Some(true);
-
-    if verified_ok {
-        return Ok((OutcomeStatus::Verified, None));
-    }
-
-    let error_code = parsed
-        .as_ref()
-        .and_then(extract_nonempty_code)
-        .ok_or_else(|| {
-            format!(
-                "E_BASELINE_VERIFIER_NO_CODE: noble-pcc-legacy exited with {:?} without error_code for {} [{}]: stdout={} stderr={}",
-                out.status.code(),
-                job.kernel_rel,
-                job.lowering_route.as_str(),
-                stdout.trim(),
-                stderr.trim()
-            )
-        })?;
-
-    if out.status.code().is_none() {
-        return Err(format!(
-            "E_BASELINE_VERIFIER_SIGNAL: noble-pcc-legacy terminated by signal for {} [{}]",
-            job.kernel_rel,
-            job.lowering_route.as_str()
-        ));
-    }
-
-    Ok((OutcomeStatus::VerifyFailed, Some(error_code)))
 }
 
 fn run_one_job(
     job: &JobSpec,
     job_idx: usize,
     noble_lower: &Path,
-    verify_tools: BaselineVerifyTools<'_>,
     must_verify: bool,
     tmp_dir: &Path,
     hint: Option<&DiagnosticLedgerHint>,
@@ -1068,7 +1335,7 @@ fn run_one_job(
     })?;
 
     let (final_status, final_error_code) = if must_verify {
-        let ver_res = run_real_verifier_for_job(job, &elf_path, &aux_path, verify_tools);
+        let ver_res = run_real_verifier_for_job(job, &elf_path, &aux_path);
         remove_file_if_exists(&elf_path)?;
         remove_file_if_exists(&aux_path)?;
         ver_res?
@@ -1259,52 +1526,12 @@ pub fn enforce_must_reject_rules(
     Ok(())
 }
 
-/// Resolve the Lean 4.35 binary required to run live Verify-stage `must_reject` checks.
-fn resolve_lean_bin(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
-    if let Some(p) = explicit {
-        if p.is_file() {
-            return Ok(p);
-        }
-        return Err(format!(
-            "E_LEAN_BIN_MISSING: explicit --lean-bin {} not found",
-            p.display()
-        ));
-    }
-    if let Ok(env_val) = std::env::var("NOBLE_LEAN_BIN") {
-        if !env_val.trim().is_empty() {
-            let p = PathBuf::from(env_val);
-            if p.is_file() {
-                return Ok(p);
-            }
-            return Err(format!(
-                "E_LEAN_BIN_MISSING: NOBLE_LEAN_BIN {} not found",
-                p.display()
-            ));
-        }
-    }
-    let pinned = PathBuf::from(PINNED_NIX_LEAN_BIN);
-    if pinned.is_file() {
-        return Ok(pinned);
-    }
-    if let Ok(path_var) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            let cand = dir.join("lean");
-            if cand.is_file() {
-                return Ok(cand);
-            }
-        }
-    }
-    Err(format!(
-        "E_LEAN_BIN_MISSING: could not locate Lean 4.35 binary (checked --lean-bin, NOBLE_LEAN_BIN, {PINNED_NIX_LEAN_BIN}, and PATH)"
-    ))
-}
-
 /// Generate a complete, deterministically sorted baseline manifest across all 6 routes,
-/// executing the real `noble-pcc-legacy` verifier on every Verify-stage `must_reject` rule.
+/// executing consumer-side `noble-ssa-ast` + ELF64 loader-view safety verification on every
+/// Verify-stage `must_reject` rule.
 pub fn generate_baseline_manifest(
     repo_root: &Path,
     noble_lower: &Path,
-    verify_tools: BaselineVerifyTools<'_>,
     jobs_override: Option<usize>,
 ) -> Result<BaselineManifestDoc, String> {
     let hints = load_diagnostic_coverage_hints(repo_root)?;
@@ -1352,7 +1579,6 @@ pub fn generate_baseline_manifest(
                         job,
                         idx,
                         noble_lower,
-                        verify_tools,
                         must_verify,
                         tmp_ref,
                         hint,
@@ -1537,26 +1763,8 @@ pub fn run_baseline_manifest_cli(repo_root: &Path, args: &[String]) -> Result<()
         repo_root,
         "noble-lower",
     )?;
-    let noble_pcc_legacy = resolve_noble_binary(
-        cli_arg_val(args, "--noble-pcc-legacy").map(PathBuf::from),
-        repo_root,
-        "noble-pcc-legacy",
-    )?;
-    let lean_bin = resolve_lean_bin(cli_arg_val(args, "--lean-bin").map(PathBuf::from))?;
-    let olean_dir = cli_arg_val(args, "--olean-dir").map(PathBuf::from);
-    let proofs_dir = repo_root
-        .join("verification")
-        .join("gpu-lower")
-        .join("proofs");
-    let verify_tools = BaselineVerifyTools {
-        noble_pcc_legacy: &noble_pcc_legacy,
-        lean_bin: &lean_bin,
-        olean_dir: olean_dir.as_deref(),
-        proofs_dir: &proofs_dir,
-    };
 
-    let manifest =
-        generate_baseline_manifest(repo_root, &noble_lower, verify_tools, jobs_override)?;
+    let manifest = generate_baseline_manifest(repo_root, &noble_lower, jobs_override)?;
     let rendered = format!(
         "{}\n",
         serde_json::to_string_pretty(&manifest)

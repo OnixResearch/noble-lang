@@ -17,6 +17,7 @@ name = "noble-ci-gates"
 path = "src/main.rs"
 
 [dependencies]
+noble-pcc-core = { path = "../noble-pcc-core" }
 noble-pcc-elf-core = { path = "../noble-pcc-elf-core" }
 noble-spec-dossier = { path = "../noble-spec-dossier" }
 noble-ssa-ast = { path = "../noble-ssa-ast" }

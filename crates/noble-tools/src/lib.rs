@@ -3,7 +3,7 @@
 //!
 //! Pure safe Rust (`#![forbid(unsafe_code)]`, zero `#[allow(...)]`, zero new external dependencies)
 //! porting:
-//!   - `linkset`: AND-OR linkset solver, `check_locked`, `authorize_now`, and live `noble-pcc-legacy` parity
+//!   - `linkset`: AND-OR linkset solver, `check_locked`, `authorize_now`, and `noble-verify-core::linked_admission` checks
 //!   - `json_lower`: strict AST equality & mutation fail-closed JSON lowerer
 //!   - `wasm_uleb_check`: WASM 1.0 T2 decoder, symbolic validator & 5th-byte ULEB128/SLEB128 guard
 //!   - `mcp_server`: untrusted JSON-RPC 2.0 stdio MCP server & 101+ assertion confinement self-test

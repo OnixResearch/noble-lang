@@ -15,6 +15,7 @@
 
 pub mod avx2_emit;
 pub mod bp_o1_dispatch;
+pub mod bridge_audit;
 pub mod build_ffi;
 pub mod certify_pipeline;
 pub mod crossover_search;
@@ -24,6 +25,8 @@ pub mod lower_llvm_gpu;
 pub mod lower_noble_native;
 pub mod nssa_call_emit;
 pub mod package_so;
+pub mod pcc_mem;
+pub mod proof_scope;
 pub mod propagate_hash;
 pub mod pure_noble_os;
 pub mod store_world_emit;
@@ -36,10 +39,10 @@ pub mod unikernel_mesh;
 pub mod unikernel_net;
 pub mod unikernel_os;
 pub mod unikernel_resp;
+pub mod verify_elf;
 pub mod x86_typed;
 
 pub use noble_pcc::pcc_elf;
-pub use noble_pcc_legacy::{pcc_mem, proof_scope, verify_elf};
 pub use noble_research::{
     certify, equiv, lower_cuda_hip, lower_gemm_tiled, lower_mlir, lower_mlx, lower_rwkv7_1b5,
     lower_rwkv7_1b5_fast, lower_rwkv7_layer, lower_rwkv7_scaled, lower_wkv7_scan, lsp_server,

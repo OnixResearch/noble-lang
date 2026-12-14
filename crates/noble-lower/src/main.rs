@@ -20,7 +20,17 @@ use noble_lower::certify_pipeline::{
 };
 use noble_research::certify::CertifyArgs;
 use noble_pcc::cli::{cli_has_flag, try_dispatch_pcc_cli};
-use noble_pcc_legacy::cli::cli_arg_val;
+
+fn cli_arg_val(args: &[String], flag: &str) -> Option<String> {
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == flag {
+            return args.get(i + 1).cloned();
+        }
+        i += 1;
+    }
+    None
+}
 use noble_lower::emit_kernels::{
     run_emit_bytes_eq_pcc, run_emit_fnv1a_pcc, run_emit_rfc1071_cksum_pcc,
     EmitBytesEqPccArgs, EmitFnv1aPccArgs, EmitRfc1071CksumPccArgs,
@@ -596,7 +606,7 @@ fn main() {
         noble_lower::propagate_hash::run_propagate_hash_cli(&args[3..]);
         return;
     }
-    if try_dispatch_pcc_cli(&args) || noble_pcc_legacy::cli::try_dispatch_legacy_pcc_cli(&args) {
+    if try_dispatch_pcc_cli(&args) {
         return;
     }
     if args.get(1).map(String::as_str) == Some("compile-store-world-superopt") {

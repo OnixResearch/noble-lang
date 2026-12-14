@@ -19,15 +19,15 @@ fn print_usage() {
         "Usage: noble-ci-gates <subcommand> [options]\n\
          \n\
          Subcommands:\n\
-         \x20 baseline-manifest [--out <PATH>] [--check] [--noble-lower <BIN>] [--noble-pcc-legacy <BIN>]\n\
+         \x20 baseline-manifest [--out <PATH>] [--check] [--noble-lower <BIN>]\n\
          \x20                   [--lean-bin <LEAN>] [--olean-dir <DIR>] [--jobs <N>]\n\
          \x20 route-coverage --lean-bin <LEAN> --olean-dir <DIR> [--check] [--only <SUBSTR>]\n\
-         \x20                [--noble-lower <BIN>] [--noble-pcc-legacy <BIN>] [--timeout-ms <MS>]\n\
+         \x20                [--noble-lower <BIN>] [--timeout-ms <MS>]\n\
          \x20 mjs-ratchet [--max <CEILING>] [--closure <PATH>] [--exclude-prefix <PREFIX>]...\n\
          \x20 tcb-footprint-report [--json | --markdown] [--repo-root <DIR>]\n\
          \x20 check-tcb-rule-ledger [--repo-root <DIR>]\n\
          \x20 pcc-safety-diagnose --lean-bin <LEAN> --olean-dir <DIR> [--noble-lower <BIN>]\n\
-         \x20                     [--noble-pcc-legacy <BIN>] <kernel.nssa>...\n\
+         \x20                     [--consumer-lean <PATH>] <kernel.nssa>...\n\
          \x20 check-full-parser-refinement [--noble-lower <BIN>] [--check] [--strict-release-claim]\n\
          \x20                              [--strict-route-ledger] [--fuzz <N>] [--json] [--keep]\n\
          \x20                              [--module <PATH>] [--release-script <PATH>] [--transport-script <PATH>]\n\

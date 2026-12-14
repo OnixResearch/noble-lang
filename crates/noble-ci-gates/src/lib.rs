@@ -107,7 +107,7 @@ pub fn find_repo_root(start: &Path) -> Result<PathBuf, String> {
     }
 }
 
-/// Resolve a sibling Noble binary (`noble-lower`, `noble-pcc-legacy`):
+/// Resolve a sibling Noble binary (`noble-lower`, `noble-pcc`):
 /// 1. Explicit CLI override if provided
 /// 2. Sibling next to the current `noble-ci-gates` executable (supports custom Cargo `target-dir`)
 /// 3. `<repo_root>/target/release/<name>`

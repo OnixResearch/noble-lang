@@ -82,7 +82,7 @@ fn require_tool(name: &str) -> PathBuf {
         .collect::<Vec<_>>()
         .join(", ");
     panic!(
-        "required binary `{name}` not found (never silently skip live gate tests!). Checked: {checked}. Build with: cargo build --release -p noble-lower -p noble-pcc -p noble-pcc-legacy"
+        "required binary `{name}` not found (never silently skip live gate tests!). Checked: {checked}. Build with: cargo build --release -p noble-lower -p noble-pcc"
     );
 }
 
@@ -262,8 +262,6 @@ fn pcc_safety_diagnose_fails_closed_on_missing_inputs_and_binaries() {
         "--olean-dir",
         empty.to_str().expect("utf8"),
         "--noble-lower",
-        fake_bin.to_str().expect("utf8"),
-        "--noble-pcc-legacy",
         fake_bin.to_str().expect("utf8"),
         "kernels/crypto/chacha20_block.nssa",
     ]);
@@ -574,15 +572,12 @@ fn verify_release_claims_dossier_tamper_and_schema_controls() {
 
     // 5g. Live end-to-end check (NEVER silently skip if required binaries are missing!)
     let pcc = require_tool("noble-pcc");
-    let leg = require_tool("noble-pcc-legacy");
     let lower = require_tool("noble-lower");
     let out_live = run_gates(&[
         "verify-release-claims",
         "--check-only",
         "--noble-pcc",
         pcc.to_str().expect("utf8"),
-        "--noble-pcc-legacy",
-        leg.to_str().expect("utf8"),
         "--noble-lower",
         lower.to_str().expect("utf8"),
     ]);
