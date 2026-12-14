@@ -182,18 +182,38 @@ for req in python3 truncate timeout git; do
     fi
 done
 
+resolve_noble_tools_bin() {
+    if [[ -n "${NOBLE_TOOLS_BIN:-}" && -x "${NOBLE_TOOLS_BIN}" ]]; then
+        printf '%s\n' "${NOBLE_TOOLS_BIN}"
+        return 0
+    fi
+    local cand
+    for cand in \
+        "${REPO_ROOT}/target/release/noble-tools" \
+        "${REPO_ROOT}/target/debug/noble-tools" \
+        "${CARGO_TARGET_DIR:-}/release/noble-tools" \
+        "${HOME}/.cargo-target/release/noble-tools"; do
+        if [[ -n "${cand}" && -x "${cand}" ]]; then
+            printf '%s\n' "${cand}"
+            return 0
+        fi
+    done
+    if command -v noble-tools >/dev/null 2>&1; then
+        command -v noble-tools
+        return 0
+    fi
+    return 1
+}
+
 hash_blake3_file() {
     local target="$1"
+    local tools_bin=""
     if command -v b3sum >/dev/null 2>&1; then
         b3sum "${target}" | awk '{print $1}'
-    elif command -v bun >/dev/null 2>&1; then
-        bun -e '
-          import fs from "node:fs";
-          import { blake3Bytes, bytesToHex } from "./tools/noble-spec-dossier/blake3.mjs";
-          console.log(bytesToHex(blake3Bytes(new Uint8Array(fs.readFileSync(process.argv[1])))));
-        ' "${target}"
+    elif tools_bin="$(resolve_noble_tools_bin)"; then
+        "${tools_bin}" release-bundle --blake3-file "${target}" | awk '{print $1}'
     else
-        echo "ERROR: neither b3sum nor bun is available to compute BLAKE3" >&2
+        echo "ERROR: neither b3sum nor noble-tools is available to compute BLAKE3" >&2
         return 1
     fi
 }
@@ -373,27 +393,43 @@ verify_tamper_control = int(verify_tamper_control_s) == 1
 elf_size_bytes = os.path.getsize(boot_elf_path)
 
 
+def resolve_noble_tools_bin() -> str | None:
+    env_bin = os.environ.get("NOBLE_TOOLS_BIN", "")
+    if env_bin and os.access(env_bin, os.X_OK):
+        return env_bin
+    candidates = [
+        os.path.join(repo_root, "target", "release", "noble-tools"),
+        os.path.join(repo_root, "target", "debug", "noble-tools"),
+    ]
+    cargo_td = os.environ.get("CARGO_TARGET_DIR", "")
+    if cargo_td:
+        candidates.append(os.path.join(cargo_td, "release", "noble-tools"))
+    home = os.environ.get("HOME", "")
+    if home:
+        candidates.append(os.path.join(home, ".cargo-target", "release", "noble-tools"))
+    for cand in candidates:
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return shutil.which("noble-tools")
+
+
 def blake3_hex_bytes(data: bytes) -> str:
     if shutil.which("b3sum"):
         res = subprocess.run(["b3sum", "--no-names", "-"], input=data, capture_output=True, check=True)
         return res.stdout.decode("ascii").strip()
-    if shutil.which("bun"):
+    tools_bin = resolve_noble_tools_bin()
+    if tools_bin:
         tmp_f = os.path.join(work_dir, "hash-payload.bin")
         with open(tmp_f, "wb") as fh:
             fh.write(data)
         res = subprocess.run(
-            [
-                "bun",
-                "-e",
-                'import fs from "node:fs"; import { blake3Bytes, bytesToHex } from "./tools/noble-spec-dossier/blake3.mjs"; console.log(bytesToHex(blake3Bytes(new Uint8Array(fs.readFileSync(process.argv[1])))));',
-                tmp_f,
-            ],
+            [tools_bin, "release-bundle", "--blake3-file", tmp_f],
             cwd=repo_root,
             capture_output=True,
             check=True,
         )
-        return res.stdout.decode("ascii").strip()
-    raise RuntimeError("neither b3sum nor bun available for BLAKE3 computation")
+        return res.stdout.decode("ascii").strip().split()[0]
+    raise RuntimeError("neither b3sum nor noble-tools available for BLAKE3 computation")
 
 
 def recompute_v2_release_receipt_blake3(rec: dict) -> str:

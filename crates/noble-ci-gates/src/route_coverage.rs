@@ -25,7 +25,10 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::route_binding::{require_route_binding, CoverageRouteId};
-use crate::{cli_arg_val, cli_has_flag, first_line_200, list_nssa_files, rel_slash_path, resolve_noble_binary};
+use crate::{
+    cli_arg_val, cli_has_flag, create_private_temp_dir, first_line_200, list_nssa_files,
+    rel_slash_path, remove_dir_all_checked, resolve_noble_binary,
+};
 
 const LEDGER_SCHEMA: &str = "noble-pcc-route-coverage/v1";
 const REQUIRED_LEAN_VERSION: &str = "4.35.0";
@@ -478,6 +481,42 @@ struct RouteRunCtx<'a> {
     timeout_ms: u64,
 }
 
+/// Extract a non-empty error code from JSON (`code` falling through to `error_code` when
+/// `code` is missing, `null`, non-string, or empty/whitespace).
+fn extract_nonempty_error_code(val: &Value) -> Option<String> {
+    val.get("code")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            val.get("error_code")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .map(ToOwned::to_owned)
+}
+
+/// Classify a non-verified verifier run into either a definite rejection verdict
+/// (`Some(error_code)`) or `None` (unfinished: timed out, killed by signal / `status: None`,
+/// missing or empty `error_code`).
+fn classify_rejected_verdict(
+    exit_code: Option<i32>,
+    stopped: Option<&str>,
+    ver_json: Option<&Value>,
+    detail: &str,
+) -> Option<String> {
+    if stopped == Some("timeout") || exit_code.is_none() {
+        return None;
+    }
+    let error_code = ver_json.and_then(extract_nonempty_error_code)?;
+    let detail_lower = detail.to_ascii_lowercase();
+    if detail.contains("(exit None)") || detail_lower.contains("timed out") {
+        return None;
+    }
+    Some(error_code)
+}
+
 fn run_route_for_kernel(
     route: RouteSpec,
     kernel_path: &Path,
@@ -513,10 +552,8 @@ fn run_route_for_kernel(
     if !comp_ok {
         let code = comp_json
             .as_ref()
-            .and_then(|v| v.get("code").or_else(|| v.get("error_code")))
-            .and_then(Value::as_str)
-            .unwrap_or("E_COMPILE_FAILED")
-            .to_string();
+            .and_then(extract_nonempty_error_code)
+            .unwrap_or_else(|| "E_COMPILE_FAILED".to_string());
         let detail = comp_json
             .as_ref()
             .and_then(|v| v.get("error"))
@@ -694,17 +731,9 @@ fn run_route_for_kernel(
         .and_then(Value::as_str)
         .map(first_line_200)
         .unwrap_or_else(|| first_line_200(&ver.stderr));
-    let error_code = ver_json
-        .as_ref()
-        .and_then(|v| v.get("error_code"))
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned);
-    let detail_lower = detail.to_ascii_lowercase();
-    if ver.stopped == Some("timeout")
-        || error_code.is_none()
-        || detail.contains("(exit None)")
-        || detail_lower.contains("timed out")
-    {
+    let Some(error_code) =
+        classify_rejected_verdict(ver.status, ver.stopped, ver_json.as_ref(), &detail)
+    else {
         return Ok(RouteOutcome::Unfinished {
             reason: if detail.is_empty() {
                 "no receipt".to_string()
@@ -712,7 +741,7 @@ fn run_route_for_kernel(
                 detail
             },
         });
-    }
+    };
 
     Ok(RouteOutcome::Finished {
         entry: LedgerRouteEntry {
@@ -720,7 +749,7 @@ fn run_route_for_kernel(
             text_len: Some(text_len),
             baseline_text_len: Some(baseline_len),
             verify: Some("rejected".to_string()),
-            error_code,
+            error_code: Some(error_code),
         },
         ms: Some(elapsed_ms),
         detail: if detail.is_empty() { None } else { Some(detail) },
@@ -812,13 +841,7 @@ pub fn run_route_coverage_cli(repo_root: &Path, args: &[String]) -> Result<(), S
         pins.insert(m.clone(), digest);
     }
 
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "pcc-route-coverage-{}-{}",
-        std::process::id(),
-        Instant::now().elapsed().as_nanos()
-    ));
-    fs::create_dir_all(&tmp_dir)
-        .map_err(|e| format!("failed creating temp dir {}: {e}", tmp_dir.display()))?;
+    let tmp_dir = create_private_temp_dir("pcc-route-coverage")?;
 
     let all_kernels = list_nssa_files(&kernels_dir)?;
     let selected: Vec<PathBuf> = all_kernels
@@ -829,7 +852,7 @@ pub fn run_route_coverage_cli(repo_root: &Path, args: &[String]) -> Result<(), S
         })
         .collect();
     if selected.is_empty() {
-        let _ = fs::remove_dir_all(&tmp_dir);
+        remove_dir_all_checked(&tmp_dir)?;
         return Err("no kernels selected".to_string());
     }
 
@@ -934,7 +957,7 @@ pub fn run_route_coverage_cli(repo_root: &Path, args: &[String]) -> Result<(), S
         );
     }
 
-    let _ = fs::remove_dir_all(&tmp_dir);
+    remove_dir_all_checked(&tmp_dir)?;
 
     if !unfinished.is_empty() {
         return Err(format!(
@@ -1024,5 +1047,38 @@ mod tests {
         assert!(!cleaned.contains("Fake2"));
         assert!(cleaned.contains("import NobleBaseDefs"));
         assert!(cleaned.contains("import X86_64MemSem"));
+    }
+
+    #[test]
+    fn error_code_extraction_and_verdict_classification_fail_closed() {
+        // `code: null` must fall through cleanly to `error_code`
+        let null_code = serde_json::json!({
+            "code": null,
+            "error_code": "E_PCC_REGALLOC_ALLOC_MAP_INVALID"
+        });
+        assert_eq!(
+            extract_nonempty_error_code(&null_code).as_deref(),
+            Some("E_PCC_REGALLOC_ALLOC_MAP_INVALID")
+        );
+
+        // Empty or whitespace-only error_code MUST be rejected (never accepted as a verdict)
+        let empty_err = serde_json::json!({ "error_code": "   " });
+        assert_eq!(extract_nonempty_error_code(&empty_err), None);
+        assert_eq!(
+            classify_rejected_verdict(Some(1), None, Some(&empty_err), ""),
+            None
+        );
+
+        // Signal-killed (`exit_code: None`) MUST be treated as unfinished even if JSON has error_code
+        assert_eq!(
+            classify_rejected_verdict(None, None, Some(&null_code), ""),
+            None
+        );
+
+        // Definite non-zero exit with non-empty error_code produces the rejection verdict
+        assert_eq!(
+            classify_rejected_verdict(Some(1), None, Some(&null_code), "bad alloc map").as_deref(),
+            Some("E_PCC_REGALLOC_ALLOC_MAP_INVALID")
+        );
     }
 }

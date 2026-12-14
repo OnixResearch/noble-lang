@@ -74,6 +74,8 @@ if grep -rnE '^[[:space:]]*#\[allow\(' \
   crates/noble-ci-gates/src/ \
   crates/noble-spec-dossier/src/ \
   crates/noble-spec-dossier/tests/ \
+  crates/noble-tools/src/ \
+  crates/noble-tools/tests/ \
   crates/noble-workflow-tools/src/ \
   crates/noble-workflow-tools/tests/ \
   crates/noble-lower/src/bp_o1_dispatch.rs \
@@ -83,12 +85,12 @@ if grep -rnE '^[[:space:]]*#\[allow\(' \
   2>/dev/null; then
   fail "Found forbidden #[allow(...)] attribute in hardened TCB/compiler Rust modules"
 else
-  pass "1/10 Zero #[allow(...)] attributes in hardened TCB/compiler Rust modules"
+  pass "1/12 Zero #[allow(...)] attributes in hardened TCB/compiler Rust modules"
 fi
 
 # 2. Every Rust crate root must declare #![forbid(unsafe_code)]
 MISSING_FORBID=0
-for f in crates/noble-pcc/src/lib.rs crates/noble-pcc-legacy/src/lib.rs crates/noble-witness-check/src/lib.rs crates/noble-witness-check/src/main.rs crates/noble-ssa-ast/src/lib.rs crates/noble-ssa/src/lib.rs crates/noble-lower/src/lib.rs crates/noble-pcc-elf-core/src/lib.rs crates/noble-pcc-core/src/lib.rs crates/noble-embed/src/lib.rs crates/noble-research/src/lib.rs crates/noble-ci-gates/src/lib.rs crates/noble-ci-gates/src/main.rs crates/noble-spec-dossier/src/lib.rs crates/noble-spec-dossier/src/main.rs crates/noble-workflow-tools/src/lib.rs crates/noble-workflow-tools/src/main.rs; do
+for f in crates/noble-pcc/src/lib.rs crates/noble-pcc-legacy/src/lib.rs crates/noble-witness-check/src/lib.rs crates/noble-witness-check/src/main.rs crates/noble-ssa-ast/src/lib.rs crates/noble-ssa/src/lib.rs crates/noble-lower/src/lib.rs crates/noble-pcc-elf-core/src/lib.rs crates/noble-pcc-core/src/lib.rs crates/noble-embed/src/lib.rs crates/noble-research/src/lib.rs crates/noble-ci-gates/src/lib.rs crates/noble-ci-gates/src/main.rs crates/noble-spec-dossier/src/lib.rs crates/noble-spec-dossier/src/main.rs crates/noble-tools/src/lib.rs crates/noble-tools/src/main.rs crates/noble-workflow-tools/src/lib.rs crates/noble-workflow-tools/src/main.rs; do
   if [ -f "$f" ] && ! grep -q '#!\[forbid(unsafe_code)\]' "$f"; then
     echo "  missing #![forbid(unsafe_code)] in $f" >&2
     MISSING_FORBID=1
@@ -97,7 +99,7 @@ done
 if [ "$MISSING_FORBID" -ne 0 ]; then
   fail "Missing #![forbid(unsafe_code)] in workspace crate root"
 else
-  pass "2/10 All workspace crate roots enforce #![forbid(unsafe_code)]"
+  pass "2/12 All workspace crate roots enforce #![forbid(unsafe_code)]"
 fi
 
 # 3. Zero Deserialize on in-memory proof witness types (fail-closed: scanner errors fail check)
@@ -126,14 +128,14 @@ if [ "$DESER_EXIT" -ne 0 ]; then
   [ -n "$DESER_HITS" ] && echo "$DESER_HITS" >&2
   fail "Proof-witness Deserialize scan failed (exit=$DESER_EXIT)"
 else
-  pass "3/10 Zero Deserialize derives on proof-witness types"
+  pass "3/12 Zero Deserialize derives on proof-witness types"
 fi
 
 # 4. Zero innerHTML / outerHTML / insertAdjacentHTML in /join/ peer UI
 if grep -rnE '\.(innerHTML|outerHTML)\s*=|insertAdjacentHTML\s*\(' tools/noble-wasm-unikernel/join/ 2>/dev/null; then
   fail "Found forbidden DOM HTML interpolation in tools/noble-wasm-unikernel/join/"
 else
-  pass "4/10 Zero innerHTML/outerHTML/insertAdjacentHTML in /join/ peer UI"
+  pass "4/12 Zero innerHTML/outerHTML/insertAdjacentHTML in /join/ peer UI"
 fi
 
 # 5. Loopback-only guard in crates/noble-workflow-tools/src/sandbox.rs + zero committed .olean files
@@ -143,7 +145,7 @@ if [ "$OLEANS" -ne 0 ]; then
 elif ! grep -q 'E_WAN_LOOPBACK_ONLY' crates/noble-workflow-tools/src/sandbox.rs 2>/dev/null; then
   fail "Missing E_WAN_LOOPBACK_ONLY guard in crates/noble-workflow-tools/src/sandbox.rs"
 else
-  pass "5/10 Loopback-only WAN guard active & 0 .olean files in proofs/"
+  pass "5/12 Loopback-only WAN guard active & 0 .olean files in proofs/"
 fi
 
 # 6. Zero non-comment sorry / admit / native_decide / bv_decide in canonical Lean proofs (fail-closed)
@@ -217,6 +219,7 @@ required_files = [
     "verification/gpu-lower/proofs/NobleCtComposition.lean",
     "verification/gpu-lower/proofs/NobleWholeProtocolCryptoByteProof.lean",
     "verification/gpu-lower/proofs/Aarch64Blake3ByteProof.lean",
+    "verification/gpu-lower/proofs/X86_64FlagSafety.lean",
 ]
 hits = []
 for lf in required_files:
@@ -237,12 +240,12 @@ if [ "$LEAN_EXIT" -ne 0 ]; then
   [ -n "$LEAN_HITS" ] && echo "$LEAN_HITS" >&2
   fail "Canonical Lean sorry/admit/native_decide/bv_decide scan failed (exit=$LEAN_EXIT)"
 else
-  pass "6/10 Zero non-comment sorry/admit/native_decide/bv_decide in canonical Lean proofs"
+  pass "6/12 Zero non-comment sorry/admit/native_decide/bv_decide in canonical Lean proofs"
 fi
 
 # 7. Mneme vault hygiene gate (zero host-local paths)
 if ./scripts/sync-mneme-vault.sh --check-hygiene-only >/dev/null 2>&1; then
-  pass "7/10 Mneme vault hygiene gate clean"
+  pass "7/12 Mneme vault hygiene gate clean"
 else
   fail "Mneme vault hygiene gate failed"
 fi
@@ -251,7 +254,7 @@ fi
 if grep -rnE 'independent_kernel_verified\s*:\s*true' crates/noble-lower/src/ crates/noble-research/src/ 2>/dev/null; then
   fail "Untrusted noble-lower/noble-research must NEVER fabricate independent_kernel_verified: true"
 else
-  pass "8/10 Zero synthetic independent_kernel_verified: true in untrusted crates/noble-lower/src/ and crates/noble-research/src/"
+  pass "8/12 Zero synthetic independent_kernel_verified: true in untrusted crates/noble-lower/src/ and crates/noble-research/src/"
 fi
 
 # 9. Rule-size ratchet: AGENTS.md MUST stay <= 22,000 bytes (below Antigravity's 24,000-byte silent truncation cliff)
@@ -259,7 +262,7 @@ AGENTS_BYTES=$(wc -c < AGENTS.md | tr -d '[:space:]')
 if [ "$AGENTS_BYTES" -gt 22000 ]; then
   fail "AGENTS.md is ${AGENTS_BYTES} bytes (> 22,000-byte ratchet limit; trim or split long reference docs into docs/)"
 else
-  pass "9/10 AGENTS.md rule-size ratchet clean (${AGENTS_BYTES} <= 22,000 bytes)"
+  pass "9/12 AGENTS.md rule-size ratchet clean (${AGENTS_BYTES} <= 22,000 bytes)"
 fi
 
 # 10. Downward production-LOC ceiling ratchet on `crates/noble-pcc/src/` (one-way TCB shrinkage ceiling;
@@ -423,7 +426,7 @@ if [ "$PCC_LOC_EXIT" -ne 0 ]; then
   [ -n "$PCC_LOC_SUMMARY" ] && echo "  $PCC_LOC_SUMMARY" >&2
   fail "noble-pcc production-LOC ceiling ratchet exceeded (exit=$PCC_LOC_EXIT; ceiling=${PCC_LOC_CEILING})"
 else
-  pass "10/11 noble-pcc production-LOC ceiling ratchet clean (${PCC_LOC_SUMMARY})"
+  pass "10/12 noble-pcc production-LOC ceiling ratchet clean (${PCC_LOC_SUMMARY})"
 fi
 
 # 11. Zero-POSIX Core & Freestanding C99 enforcement (Wave 24):
@@ -540,13 +543,42 @@ else
   fi
 fi
 
-# 12. JavaScript stop-adding ratchet (Phase 3B): tracked `*.mjs` file count MUST NOT exceed ceiling.
-MJS_CEILING=58
-MJS_COUNT=$(git ls-files '*.mjs' | wc -l | tr -d '[:space:]')
-if [ "$MJS_COUNT" -gt "$MJS_CEILING" ]; then
-  fail "Tracked .mjs file count is ${MJS_COUNT} (> ${MJS_CEILING} stop-adding ratchet ceiling; port new tooling to Rust)"
+# 12. JavaScript stop-adding ratchet & website-closure containment:
+#     tracked `*.mjs` file count MUST NOT exceed 29 AND every tracked `.mjs` file MUST appear in `docs/website-js-closure.json`.
+MJS_CEILING=29
+MJS_EXIT=0
+MJS_SUMMARY=$(python3 - "$MJS_CEILING" <<'PY'
+import json, subprocess, sys
+
+ceiling = int(sys.argv[1])
+closure = json.load(open("docs/website-js-closure.json", encoding="utf-8"))
+if closure.get("schema") != "noble-website-js-closure/v1":
+    sys.stderr.write("ERROR: unexpected docs/website-js-closure.json schema\n")
+    sys.exit(2)
+allowed = {item["path"] for item in closure.get("files", [])}
+tracked = sorted(
+    line.strip()
+    for line in subprocess.check_output(["git", "ls-files", "*.mjs"], text=True).splitlines()
+    if line.strip()
+)
+outside = [p for p in tracked if p not in allowed]
+if len(tracked) > ceiling:
+    sys.stderr.write(
+        f"E_MJS_RATCHET_EXCEEDED: tracked .mjs file count is {len(tracked)} (> {ceiling})\n"
+    )
+    sys.exit(1)
+if outside:
+    sys.stderr.write(
+        f"E_MJS_OUTSIDE_WEBSITE_CLOSURE: {len(outside)} tracked .mjs file(s) outside docs/website-js-closure.json: {', '.join(outside)}\n"
+    )
+    sys.exit(1)
+print(f"{len(tracked)} <= {ceiling} tracked .mjs files; 100% inside docs/website-js-closure.json ({len(allowed)} entries)")
+PY
+) || MJS_EXIT=$?
+if [ "$MJS_EXIT" -ne 0 ]; then
+  fail "JavaScript stop-adding / website-closure ratchet failed (exit=$MJS_EXIT)"
 else
-  pass "12/12 JavaScript stop-adding ratchet clean (${MJS_COUNT} <= ${MJS_CEILING} tracked .mjs files)"
+  pass "12/12 JavaScript stop-adding & website-closure ratchet clean (${MJS_SUMMARY})"
 fi
 
 if [ "$FAIL" -ne 0 ]; then

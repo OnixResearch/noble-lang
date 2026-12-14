@@ -13,7 +13,6 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -1325,6 +1324,7 @@ fn has_semantic_admission_false(section: &str) -> bool {
 fn check_release_claim(
     repo_root: &Path,
     release_script_override: Option<&Path>,
+    transport_script_override: Option<&Path>,
     http1_depth: &str,
     dns_depth: &str,
 ) -> Result<(Value, bool), String> {
@@ -1335,18 +1335,31 @@ fn check_release_claim(
     let release_src = fs::read_to_string(&release_path)
         .map_err(|e| format!("failed reading {}: {e}", release_path.display()))?;
 
-    let transport_path = repo_root.join(TRANSPORT_SCRIPT_REL);
-    let authenticated_tier = if transport_path.is_file() {
-        let transport_src = fs::read_to_string(&transport_path)
-            .map_err(|e| format!("failed reading {}: {e}", transport_path.display()))?;
+    let transport_path = match transport_script_override {
+        Some(p) => p.to_path_buf(),
+        None => repo_root.join(TRANSPORT_SCRIPT_REL),
+    };
+    let transport_src = fs::read_to_string(&transport_path).map_err(|e| {
+        format!(
+            "E_TRANSPORT_SCRIPT_UNREADABLE: failed reading {}: {e}",
+            transport_path.display()
+        )
+    })?;
+    let authenticated_tier =
         extract_after_key_quoted(&transport_src, "pub const AUTHENTICATED_BYTES_TIER: &str =")
             .or_else(|| {
-                extract_after_key_quoted(&transport_src, "export const AUTHENTICATED_BYTES_TIER =")
+                extract_after_key_quoted(
+                    &transport_src,
+                    "export const AUTHENTICATED_BYTES_TIER =",
+                )
             })
-            .unwrap_or_else(|| "AUTHENTICATED_BYTES".to_string())
-    } else {
-        "AUTHENTICATED_BYTES".to_string()
-    };
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| {
+                format!(
+                    "E_TRANSPORT_TIER_MISSING: {} does not declare non-empty AUTHENTICATED_BYTES_TIER",
+                    transport_path.display()
+                )
+            })?;
 
     let resolve_tier = |tok: Option<String>| -> Option<String> {
         tok.map(|t| {
@@ -1704,6 +1717,7 @@ struct FullParserOpts {
     keep: bool,
     module: Option<PathBuf>,
     release_script: Option<PathBuf>,
+    transport_script: Option<PathBuf>,
 }
 
 /// Execute `noble-ci-gates check-full-parser-refinement`.
@@ -1718,6 +1732,7 @@ pub fn run_full_parser_refinement_cli(repo_root: &Path, args: &[String]) -> Resu
         keep: false,
         module: None,
         release_script: None,
+        transport_script: None,
     };
 
     let mut i = 0usize;
@@ -1746,7 +1761,9 @@ pub fn run_full_parser_refinement_cli(repo_root: &Path, args: &[String]) -> Resu
                 let val = args
                     .get(i + 1)
                     .ok_or_else(|| "--fuzz requires an integer".to_string())?;
-                opts.fuzz = val.parse::<usize>().unwrap_or(0);
+                opts.fuzz = val
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --fuzz integer `{val}`"))?;
                 i += 2;
             }
             "--json" => {
@@ -1771,29 +1788,30 @@ pub fn run_full_parser_refinement_cli(repo_root: &Path, args: &[String]) -> Resu
                 opts.release_script = Some(PathBuf::from(val));
                 i += 2;
             }
+            "--transport-script" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--transport-script requires a path".to_string())?;
+                opts.transport_script = Some(PathBuf::from(val));
+                i += 2;
+            }
             other => {
                 return Err(format!("unknown argument: {other}"));
             }
         }
     }
 
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "noble-full-parser-{}-{nonce}",
-        std::process::id()
-    ));
-    fs::create_dir_all(&tmp_dir)
-        .map_err(|e| format!("failed creating temp dir {}: {e}", tmp_dir.display()))?;
+    let tmp_dir = crate::create_private_temp_dir("noble-full-parser")?;
 
     let res = run_full_parser_inner(repo_root, &opts, &tmp_dir);
 
     if opts.keep {
         eprintln!("[full-parser] kept temporary directory: {}", tmp_dir.display());
-    } else {
-        let _ = fs::remove_dir_all(&tmp_dir);
+    } else if let Err(cleanup_err) = crate::remove_dir_all_checked(&tmp_dir) {
+        if res.is_ok() {
+            return Err(cleanup_err);
+        }
+        eprintln!("[full-parser] warning: {cleanup_err}");
     }
 
     res
@@ -2117,6 +2135,7 @@ fn run_full_parser_inner(
     let release_claim = match check_release_claim(
         repo_root,
         opts.release_script.as_deref(),
+        opts.transport_script.as_deref(),
         &http1_depth,
         &dns_depth,
     ) {
@@ -2286,5 +2305,73 @@ mod tests {
         );
         assert!(extract_uint8_list(src, "missingBytes").is_err());
         assert!(extract_depth(src, "missingDepth").is_err());
+    }
+
+    #[test]
+    fn release_claim_fails_closed_when_transport_file_missing_or_corrupted() {
+        let tmp = crate::create_private_temp_dir("noble-fpr-transport-unit")
+            .expect("create private temp dir");
+        let rel_path = tmp.join("release_bundle.rs");
+        fs::write(
+            &rel_path,
+            r#"
+pub const PARSE_MANIFEST_VERIFICATION_TIER: &str = AUTHENTICATED_BYTES_TIER;
+pub const PARSE_MANIFEST_EVIDENCE_SCOPE: &str = "authenticated_bytes_only";
+pub const PARSE_MANIFEST_SEMANTIC_ADMISSION: bool = false;
+symbol: "noble_http1_req_parse", verification_tier: AUTHENTICATED_BYTES_TIER, evidence_scope: "spec_only_no_compiled_byte_refinement"
+symbol: "noble_dns_wire_parse", verification_tier: AUTHENTICATED_BYTES_TIER, evidence_scope: "spec_only_no_compiled_byte_refinement"
+"#,
+        )
+        .expect("write release fixture");
+
+        // 1. Missing transport file MUST fail closed (never default to AUTHENTICATED_BYTES)
+        let missing = tmp.join("missing_transport.rs");
+        let err_missing = check_release_claim(
+            &tmp,
+            Some(&rel_path),
+            Some(&missing),
+            "observedBytesKAT",
+            "observedBytesKAT",
+        )
+        .expect_err("missing transport file must fail closed");
+        assert!(
+            err_missing.contains("E_TRANSPORT_SCRIPT_UNREADABLE"),
+            "unexpected err: {err_missing}"
+        );
+
+        // 2. Corrupted / tierless transport file MUST fail closed
+        let corrupt = tmp.join("corrupt_transport.rs");
+        fs::write(&corrupt, "// no tier declaration here\n").expect("write corrupt fixture");
+        let err_corrupt = check_release_claim(
+            &tmp,
+            Some(&rel_path),
+            Some(&corrupt),
+            "observedBytesKAT",
+            "observedBytesKAT",
+        )
+        .expect_err("transport file without AUTHENTICATED_BYTES_TIER must fail closed");
+        assert!(
+            err_corrupt.contains("E_TRANSPORT_TIER_MISSING"),
+            "unexpected err: {err_corrupt}"
+        );
+
+        // 3. Valid transport file succeeds cleanly
+        let valid = tmp.join("valid_transport.rs");
+        fs::write(
+            &valid,
+            "pub const AUTHENTICATED_BYTES_TIER: &str = \"AUTHENTICATED_BYTES\";\n",
+        )
+        .expect("write valid fixture");
+        let (_, unsupported) = check_release_claim(
+            &tmp,
+            Some(&rel_path),
+            Some(&valid),
+            "observedBytesKAT",
+            "observedBytesKAT",
+        )
+        .expect("valid transport fixture must pass");
+        assert!(!unsupported);
+
+        crate::remove_dir_all_checked(&tmp).expect("cleanup temp dir");
     }
 }

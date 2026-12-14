@@ -3,6 +3,7 @@
 //! subcommands (`tcb-footprint-report`, `check-tcb-rule-ledger`, `pcc-safety-diagnose`,
 //! `check-full-parser-refinement`, `verify-release-claims`, `mjs-ratchet`, `route-binding`).
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -10,7 +11,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use noble_ci_gates::find_repo_root;
-use noble_ci_gates::mjs_ratchet::{check_mjs_count, DEFAULT_MJS_CEILING};
+use noble_ci_gates::mjs_ratchet::{
+    check_mjs_against_closure, check_mjs_count, DEFAULT_MJS_CEILING,
+};
 use noble_ci_gates::pcc_safety_diagnose::build_diagnostic_lean_source;
 use noble_ci_gates::tcb_footprint::build_tcb_footprint_report;
 use noble_ci_gates::tcb_rule_ledger::verify_tcb_rule_ledger;
@@ -50,23 +53,37 @@ fn run_gates(args: &[&str]) -> Output {
         .expect("spawn noble-ci-gates")
 }
 
-fn find_release_tool(name: &str) -> Option<PathBuf> {
+fn require_tool(name: &str) -> PathBuf {
     let root = repo_root();
-    let mut candidates = vec![
-        root.join("target/release").join(name),
-        root.join("target/debug").join(name),
-    ];
+    let mut candidates = Vec::new();
+    if let Some(dir) = gates_bin().parent() {
+        candidates.push(dir.join(name));
+    }
+    candidates.push(root.join("target/release").join(name));
+    candidates.push(root.join("target/debug").join(name));
     if let Ok(td) = std::env::var("CARGO_TARGET_DIR") {
         if !td.is_empty() {
             candidates.push(PathBuf::from(&td).join("release").join(name));
+            candidates.push(PathBuf::from(&td).join("debug").join(name));
         }
     }
     if let Ok(home) = std::env::var("HOME") {
         if !home.is_empty() {
-            candidates.push(PathBuf::from(home).join(".cargo-target/release").join(name));
+            candidates.push(PathBuf::from(&home).join(".cargo-target/release").join(name));
+            candidates.push(PathBuf::from(&home).join(".cargo-target/debug").join(name));
         }
     }
-    candidates.into_iter().find(|p| p.is_file())
+    if let Some(found) = candidates.iter().find(|p| p.is_file()) {
+        return found.clone();
+    }
+    let checked = candidates
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    panic!(
+        "required binary `{name}` not found (never silently skip live gate tests!). Checked: {checked}. Build with: cargo build --release -p noble-lower -p noble-pcc -p noble-pcc-legacy"
+    );
 }
 
 fn write_file(path: &Path, content: &str) {
@@ -280,10 +297,8 @@ fn full_parser_refinement_valid_and_negative_controls() {
     let out_unknown = run_gates(&["check-full-parser-refinement", "--unknown-flag"]);
     assert!(!out_unknown.status.success());
 
-    // Live binary checks (run whenever release/debug noble-lower is present)
-    let Some(lower) = find_release_tool("noble-lower") else {
-        return;
-    };
+    // Live binary checks (NEVER silently skip if noble-lower is missing!)
+    let lower = require_tool("noble-lower");
     let lower_s = lower.to_str().expect("utf8");
     let tmp = make_temp_dir("fpr");
 
@@ -406,6 +421,54 @@ fn full_parser_refinement_valid_and_negative_controls() {
     let miss_json: Value = serde_json::from_slice(&out_missing.stdout).expect("valid JSON");
     assert_eq!(miss_json["failures"][0]["code"], "E_RELEASE_SCRIPT_UNREADABLE");
 
+    // Negative control E: missing or tierless transport file MUST fail closed (never default to AUTHENTICATED_BYTES)
+    let missing_transport = tmp.join("missing_transport.rs");
+    let out_miss_tr = run_gates(&[
+        "check-full-parser-refinement",
+        "--check",
+        "--fuzz",
+        "5",
+        "--json",
+        "--noble-lower",
+        lower_s,
+        "--transport-script",
+        missing_transport.to_str().expect("utf8"),
+    ]);
+    assert!(
+        !out_miss_tr.status.success(),
+        "missing transport file must fail closed"
+    );
+    let miss_tr_json: Value = serde_json::from_slice(&out_miss_tr.stdout).expect("valid JSON");
+    assert_eq!(miss_tr_json["result"], "fail");
+    assert!(miss_tr_json["failures"][0]["message"]
+        .as_str()
+        .unwrap_or("")
+        .contains("E_TRANSPORT_SCRIPT_UNREADABLE"));
+
+    let bad_transport = tmp.join("corrupt_transport.rs");
+    write_file(&bad_transport, "// corrupted transport without tier constant\n");
+    let out_bad_tr = run_gates(&[
+        "check-full-parser-refinement",
+        "--check",
+        "--fuzz",
+        "5",
+        "--json",
+        "--noble-lower",
+        lower_s,
+        "--transport-script",
+        bad_transport.to_str().expect("utf8"),
+    ]);
+    assert!(
+        !out_bad_tr.status.success(),
+        "corrupted transport file without AUTHENTICATED_BYTES_TIER must fail closed"
+    );
+    let bad_tr_json: Value = serde_json::from_slice(&out_bad_tr.stdout).expect("valid JSON");
+    assert_eq!(bad_tr_json["result"], "fail");
+    assert!(bad_tr_json["failures"][0]["message"]
+        .as_str()
+        .unwrap_or("")
+        .contains("E_TRANSPORT_TIER_MISSING"));
+
     let _ = fs::remove_dir_all(&tmp);
 }
 
@@ -509,44 +572,41 @@ fn verify_release_claims_dossier_tamper_and_schema_controls() {
     ]);
     assert!(!out_empty.status.success());
 
-    // 5g. Live end-to-end check when release binaries are available
-    if let (Some(pcc), Some(leg), Some(lower)) = (
-        find_release_tool("noble-pcc"),
-        find_release_tool("noble-pcc-legacy"),
-        find_release_tool("noble-lower"),
-    ) {
-        let out_live = run_gates(&[
-            "verify-release-claims",
-            "--check-only",
-            "--noble-pcc",
-            pcc.to_str().expect("utf8"),
-            "--noble-pcc-legacy",
-            leg.to_str().expect("utf8"),
-            "--noble-lower",
-            lower.to_str().expect("utf8"),
-        ]);
-        assert!(
-            out_live.status.success(),
-            "stderr={}",
-            String::from_utf8_lossy(&out_live.stderr)
-        );
-        let parsed: Value = serde_json::from_slice(&out_live.stdout).expect("valid JSON");
-        assert_eq!(parsed["status"], "passed");
-        assert_eq!(parsed["mode"], "check-only");
-        assert_eq!(parsed["stage2_claim_counts"]["total"], 10);
-        assert_eq!(parsed["stage2_claim_counts"]["joined_kernels"], 2);
-    }
+    // 5g. Live end-to-end check (NEVER silently skip if required binaries are missing!)
+    let pcc = require_tool("noble-pcc");
+    let leg = require_tool("noble-pcc-legacy");
+    let lower = require_tool("noble-lower");
+    let out_live = run_gates(&[
+        "verify-release-claims",
+        "--check-only",
+        "--noble-pcc",
+        pcc.to_str().expect("utf8"),
+        "--noble-pcc-legacy",
+        leg.to_str().expect("utf8"),
+        "--noble-lower",
+        lower.to_str().expect("utf8"),
+    ]);
+    assert!(
+        out_live.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out_live.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&out_live.stdout).expect("valid JSON");
+    assert_eq!(parsed["status"], "passed");
+    assert_eq!(parsed["mode"], "check-only");
+    assert_eq!(parsed["stage2_claim_counts"]["total"], 10);
+    assert_eq!(parsed["stage2_claim_counts"]["joined_kernels"], 2);
 
     let _ = fs::remove_dir_all(&tmp);
 }
 
 // ============================================================================
-// 6. mjs-ratchet ceiling verification
+// 6. mjs-ratchet ceiling & website closure verification
 // ============================================================================
 
 #[test]
-fn mjs_ratchet_enforces_phase_2a_ceiling() {
-    assert_eq!(DEFAULT_MJS_CEILING, 114);
+fn mjs_ratchet_enforces_website_closure_ceiling() {
+    assert_eq!(DEFAULT_MJS_CEILING, 29);
     let at_ceiling: Vec<String> = (0..DEFAULT_MJS_CEILING)
         .map(|i| format!("tools/f{i}.mjs"))
         .collect();
@@ -556,4 +616,28 @@ fn mjs_ratchet_enforces_phase_2a_ceiling() {
     over.push("scripts/forbidden.mjs".to_string());
     let err = check_mjs_count(&over, DEFAULT_MJS_CEILING).expect_err("must reject above ceiling");
     assert!(err.contains("E_MJS_RATCHET_EXCEEDED"));
+
+    // Closure enforcement rejects non-website .mjs even when count <= ceiling
+    let allowed: BTreeSet<String> = ["tools/site.mjs".to_string()].into_iter().collect();
+    let bad = vec![
+        "tools/site.mjs".to_string(),
+        "tools/noble-spec-dossier/blake3.mjs".to_string(),
+    ];
+    let err_closure = check_mjs_against_closure(&bad, &allowed, DEFAULT_MJS_CEILING)
+        .expect_err("must reject non-website .mjs outside closure");
+    assert!(err_closure.contains("E_MJS_OUTSIDE_WEBSITE_CLOSURE"));
+
+    // Live repository check: exact 29-file audited website closure
+    let out = run_gates(&["mjs-ratchet"]);
+    assert!(
+        out.status.success(),
+        "live mjs-ratchet failed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let live: Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
+    assert_eq!(live["tracked_mjs_count"], 29);
+    assert_eq!(live["ceiling"], 29);
+    assert_eq!(live["headroom"], 0);
+    assert_eq!(live["website_closure_verified"], true);
+    assert_eq!(live["website_closure_size"], 29);
 }

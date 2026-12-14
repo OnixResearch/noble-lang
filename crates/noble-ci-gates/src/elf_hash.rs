@@ -133,6 +133,7 @@ pub fn inspect_loader_exec(
             let slice = elf_bytes
                 .get(start..end)
                 .ok_or_else(|| "E_ELF_BOUNDS: executable PT_LOAD outside file".to_string())?;
+            exec_hasher.update(&(slice.len() as u64).to_le_bytes());
             exec_hasher.update(slice);
             exec_segment_count += 1;
             loader_exec_len = loader_exec_len
@@ -436,12 +437,19 @@ mod tests {
         let code = [0x31u8, 0xc0, 0xc3]; // xor eax, eax; ret
         let img = build_minimal_et_dyn(&code, "demo_fn", PF_R | PF_X);
         let d = inspect_loader_exec(&img, Some("demo_fn")).expect("valid ET_DYN must parse");
-        let expected_hash = blake3::hash(&code).to_hex().to_string();
+        let expected_sym_hash = blake3::hash(&code).to_hex().to_string();
+        let mut framed = blake3::Hasher::new();
+        framed.update(&(code.len() as u64).to_le_bytes());
+        framed.update(&code);
+        let expected_loader_hash = framed.finalize().to_hex().to_string();
         assert_eq!(d.exec_segment_count, 1);
         assert_eq!(d.loader_exec_len, 3);
-        assert_eq!(d.loader_exec_blake3, expected_hash);
+        assert_eq!(d.loader_exec_blake3, expected_loader_hash);
         assert_eq!(d.symbol_exec_len, Some(3));
-        assert_eq!(d.symbol_exec_blake3.as_deref(), Some(expected_hash.as_str()));
+        assert_eq!(
+            d.symbol_exec_blake3.as_deref(),
+            Some(expected_sym_hash.as_str())
+        );
 
         // Flip 1 byte in code -> independent hash must change
         let mut tampered = img.clone();
@@ -460,5 +468,53 @@ mod tests {
         let err_wx = inspect_loader_exec(&wx_img, Some("demo_fn"))
             .expect_err("W+X segment must fail closed");
         assert!(err_wx.starts_with("E_ELF_PT_LOAD_GEOMETRY:"));
+    }
+
+    #[test]
+    fn multi_segment_exec_hash_uses_length_framing() {
+        let build_two_exec = |seg_a: &[u8], seg_b: &[u8]| -> Vec<u8> {
+            let mut img = vec![0u8; 0x3000];
+            img[0..4].copy_from_slice(&ELF_MAGIC);
+            img[4] = ELFCLASS64;
+            img[5] = ELFDATA2LSB;
+            img[6] = EV_CURRENT;
+            img[16..18].copy_from_slice(&ET_EXEC.to_le_bytes());
+            img[18..20].copy_from_slice(&EM_X86_64.to_le_bytes());
+            img[20..24].copy_from_slice(&(EV_CURRENT as u32).to_le_bytes());
+            img[32..40].copy_from_slice(&64u64.to_le_bytes());
+            img[52..54].copy_from_slice(&(ELF64_EHDR_SIZE as u16).to_le_bytes());
+            img[54..56].copy_from_slice(&ELF64_PHENTSIZE.to_le_bytes());
+            img[56..58].copy_from_slice(&2u16.to_le_bytes());
+
+            let write_phdr = |buf: &mut [u8], idx: usize, off: u64, sz: u64| {
+                let base = 64 + idx * usize::from(ELF64_PHENTSIZE);
+                buf[base..base + 4].copy_from_slice(&PT_LOAD.to_le_bytes());
+                buf[base + 4..base + 8].copy_from_slice(&(PF_R | PF_X).to_le_bytes());
+                buf[base + 8..base + 16].copy_from_slice(&off.to_le_bytes());
+                buf[base + 16..base + 24].copy_from_slice(&off.to_le_bytes());
+                buf[base + 24..base + 32].copy_from_slice(&off.to_le_bytes());
+                buf[base + 32..base + 40].copy_from_slice(&sz.to_le_bytes());
+                buf[base + 40..base + 48].copy_from_slice(&sz.to_le_bytes());
+                buf[base + 48..base + 56].copy_from_slice(&0x1000u64.to_le_bytes());
+            };
+            write_phdr(&mut img, 0, 0x1000, seg_a.len() as u64);
+            write_phdr(&mut img, 1, 0x2000, seg_b.len() as u64);
+            img[0x1000..0x1000 + seg_a.len()].copy_from_slice(seg_a);
+            img[0x2000..0x2000 + seg_b.len()].copy_from_slice(seg_b);
+            img
+        };
+
+        let img1 = build_two_exec(&[0x31, 0xc0], &[0xc3]);
+        let img2 = build_two_exec(&[0x31], &[0xc0, 0xc3]);
+        let d1 = inspect_loader_exec(&img1, None).expect("two-segment img1 parses");
+        let d2 = inspect_loader_exec(&img2, None).expect("two-segment img2 parses");
+        assert_eq!(d1.exec_segment_count, 2);
+        assert_eq!(d2.exec_segment_count, 2);
+        assert_eq!(d1.loader_exec_len, 3);
+        assert_eq!(d2.loader_exec_len, 3);
+        assert_ne!(
+            d1.loader_exec_blake3, d2.loader_exec_blake3,
+            "length framing must distinguish different PF_X segment boundaries with identical concatenated bytes"
+        );
     }
 }

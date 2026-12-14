@@ -2,8 +2,8 @@
 # Noble Terrane-Inspired Fail-Closed Correctness & Anti-Cheating Gate (`autoresearch.checks.sh`).
 #
 # Runs all 5 mandatory TCB, ledger, static-lint, verifier, and spec-dossier gates:
-#   1. ./scripts/check-tcb-hygiene.sh (10/10)
-#   2. cargo run --offline --locked -p noble-ci-gates --bin noble-ci-gates -- check-tcb-rule-ledger (30/30)
+#   1. ./scripts/check-tcb-hygiene.sh (12/12)
+#   2. cargo run --offline --locked -p noble-ci-gates --bin noble-ci-gates -- check-tcb-rule-ledger (31/31)
 #   3. cargo-octet check (0 errors)
 #   4. cargo test --offline --locked -p noble-witness-check
 #   5. cargo run --offline --locked -p noble-spec-dossier -- verify-all --allow-legacy-v1 --json
@@ -53,14 +53,14 @@ export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
 echo "=== [1/5] TCB Hygiene & Production-LOC Ratchet ==="
 ./scripts/check-tcb-hygiene.sh
 
-echo "=== [2/5] TCB Rule Ledger & Bedrock Lock (30/30) ==="
+echo "=== [2/5] TCB Rule Ledger & Bedrock Lock (31/31) ==="
 LEDGER_OUT="$(cargo run --offline --locked -p noble-ci-gates --bin noble-ci-gates -- check-tcb-rule-ledger)"
 echo "$LEDGER_OUT"
 python3 -c '
 import json, sys
 r = json.loads(sys.argv[1])
-if r.get("status") != "passed" or r.get("rules_verified") != 30 or r.get("tcb_lock_verified") is not True:
-    sys.stderr.write("FAIL: TCB rule ledger did not achieve 30/30 passed\n")
+if r.get("status") != "passed" or r.get("rules_verified") != 31 or r.get("tcb_lock_verified") is not True:
+    sys.stderr.write("FAIL: TCB rule ledger did not achieve 31/31 passed\n")
     sys.exit(1)
 ' "$LEDGER_OUT"
 

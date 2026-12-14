@@ -629,6 +629,33 @@ fn verify_stage0_behavioral_identities(
     let mcp_egress = verify_frozen_pin(repo_root, &FROZEN_MCP_EGRESS_PIN)?;
     let composed = verify_frozen_pin(repo_root, &FROZEN_COMPOSED_PIN)?;
 
+    // Live Rust Dual-Spec Differential + 100% Mutation Kill-Rate Gate (`noble-spec-dossier`,
+    // `E_SPEC_MUTANT_SURVIVED`) across ALL 5 frozen behavioral dossiers.
+    let live = crate::live_dossier_gates::run_all_five_live_dossier_gates(repo_root)?;
+    for (label, frozen_cases, summary) in [
+        ("nvme", nvme.dual_spec_cases, &live.nvme),
+        ("gpu", gpu.dual_spec_cases, &live.gpu),
+        ("rfc8439", rfc8439.dual_spec_cases, &live.rfc8439),
+        ("mcp_egress", mcp_egress.dual_spec_cases, &live.mcp_egress),
+        ("composed", composed.dual_spec_cases, &live.composed),
+    ] {
+        if summary.dual_spec_cases as u64 != frozen_cases {
+            return Err(format!(
+                "Stage 0 live dual-spec case count drift for {label}: live {} != frozen {frozen_cases}",
+                summary.dual_spec_cases
+            ));
+        }
+        if summary.mutation_kill_rate_pct != 100
+            || summary.total_mutants == 0
+            || summary.killed_mutants != summary.total_mutants
+        {
+            return Err(format!(
+                "E_SPEC_MUTANT_SURVIVED: live mutation gate for {label} killed {}/{} ({}%)",
+                summary.killed_mutants, summary.total_mutants, summary.mutation_kill_rate_pct
+            ));
+        }
+    }
+
     // Invariance Vector 1: Candidate SSA/bytes invariance — ZERO candidate SSA hash or target/stack in Layers 1–2
     let nvme_ssa = require_str(
         nx_nvme.get("canonical_ssa_blake3").unwrap_or(&Value::Null),

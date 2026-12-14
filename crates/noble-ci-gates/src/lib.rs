@@ -16,6 +16,7 @@
 pub mod baseline_manifest;
 pub mod elf_hash;
 pub mod full_parser_refinement;
+pub mod live_dossier_gates;
 pub mod mjs_ratchet;
 pub mod pcc_safety_diagnose;
 pub mod route_binding;
@@ -24,7 +25,62 @@ pub mod tcb_footprint;
 pub mod tcb_rule_ledger;
 pub mod verify_release_claims;
 
+use std::fs;
+use std::io::ErrorKind;
+#[cfg(unix)]
+use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static PRIVATE_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Create a unique, private (`0o700` on Unix) temporary directory without using `create_dir_all`.
+/// Fails closed on pre-existing path collisions by advancing an atomic counter.
+pub fn create_private_temp_dir(prefix: &str) -> Result<PathBuf, String> {
+    let base = std::env::temp_dir();
+    let pid = std::process::id();
+    for _ in 0..1024 {
+        let seq = PRIVATE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = base.join(format!("{prefix}-{pid}-{seq}"));
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        builder.mode(0o700);
+        match builder.create(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!(
+                    "failed creating private temp dir {}: {e}",
+                    candidate.display()
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "failed allocating unique private temp dir with prefix `{prefix}` after 1024 attempts"
+    ))
+}
+
+/// Remove a file if present; returns `Err` on any non-`NotFound` I/O failure.
+pub fn remove_file_if_exists(path: &Path) -> Result<(), String> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("failed removing temp file {}: {e}", path.display())),
+    }
+}
+
+/// Remove a temporary directory tree; returns `Err` on any non-`NotFound` I/O failure.
+pub fn remove_dir_all_checked(path: &Path) -> Result<(), String> {
+    match fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!(
+            "failed removing temp directory {}: {e}",
+            path.display()
+        )),
+    }
+}
 
 /// Locate repository root by walking up from `start` until `Cargo.toml` and `kernels/` exist.
 pub fn find_repo_root(start: &Path) -> Result<PathBuf, String> {

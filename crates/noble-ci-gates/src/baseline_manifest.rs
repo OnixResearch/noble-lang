@@ -33,10 +33,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::elf_hash::inspect_loader_exec;
-use crate::{cli_arg_val, cli_has_flag, list_nssa_files, rel_slash_path, resolve_noble_binary};
+use crate::{
+    cli_arg_val, cli_has_flag, create_private_temp_dir, list_nssa_files, rel_slash_path,
+    remove_dir_all_checked, remove_file_if_exists, resolve_noble_binary,
+};
 
 pub const BASELINE_MANIFEST_SCHEMA: &str = "noble-baseline-manifest/v1";
 const DEFAULT_TARGET: &str = "x86_64-unknown-linux-gnu";
+const PINNED_NIX_LEAN_BIN: &str =
+    "/nix/store/kwvw84h9r7w0q40d3cm5xgfz0rpv7yzc-noble-lean-release-4.35.0/bin/lean";
 
 /// Exhaustive set of lowering routes covered by the baseline manifest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -243,31 +248,38 @@ fn load_diagnostic_coverage_hints(
     let path = repo_root
         .join("verification")
         .join("pcc-route-coverage.json");
-    let mut hints = BTreeMap::new();
     if !path.is_file() {
-        return Ok(hints);
+        return Err(format!(
+            "E_DIAGNOSTIC_LEDGER_MISSING: required coverage ledger {} is missing",
+            path.display()
+        ));
     }
+    let mut hints = BTreeMap::new();
     let raw = fs::read_to_string(&path)
         .map_err(|e| format!("failed reading {}: {e}", path.display()))?;
     let val: Value = serde_json::from_str(&raw)
         .map_err(|e| format!("failed parsing {}: {e}", path.display()))?;
-    if let Some(kernels) = val.get("kernels").and_then(Value::as_object) {
-        for (kernel, routes_val) in kernels {
-            if let Some(routes_obj) = routes_val.as_object() {
-                for (route_id, entry_val) in routes_obj {
-                    let verify = entry_val
-                        .get("verify")
-                        .and_then(Value::as_str)
-                        .map(ToOwned::to_owned);
-                    let error_code = entry_val
-                        .get("error_code")
-                        .and_then(Value::as_str)
-                        .map(ToOwned::to_owned);
-                    hints.insert(
-                        (kernel.clone(), route_id.clone()),
-                        DiagnosticLedgerHint { verify, error_code },
-                    );
-                }
+    let kernels = val.get("kernels").and_then(Value::as_object).ok_or_else(|| {
+        format!(
+            "E_DIAGNOSTIC_LEDGER_INVALID: {} missing `kernels` object",
+            path.display()
+        )
+    })?;
+    for (kernel, routes_val) in kernels {
+        if let Some(routes_obj) = routes_val.as_object() {
+            for (route_id, entry_val) in routes_obj {
+                let verify = entry_val
+                    .get("verify")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+                let error_code = entry_val
+                    .get("error_code")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+                hints.insert(
+                    (kernel.clone(), route_id.clone()),
+                    DiagnosticLedgerHint { verify, error_code },
+                );
             }
         }
     }
@@ -375,8 +387,8 @@ fn default_must_reject_rules() -> Vec<MustRejectRule> {
             lowering_route: LoweringRoute::CallEmission,
             flags: vec!["compile-linked-call".to_string()],
             rejection_stage: MustRejectStage::Verify,
-            expected_error_code: "E_PCC_CHECK_PROG_SAFE_REJECTED".to_string(),
-            reason: "NSSA-1.5 negative control (1 byte past extent): untrusted compiler emits bytes, Lean checkProgSafe MUST reject.".to_string(),
+            expected_error_code: "E_PCC_PROG_SAFETY_FAILED".to_string(),
+            reason: "NSSA-1.5 negative control (1 byte past extent): untrusted compiler emits bytes, Lean checkProgSafe MUST reject via noble-pcc-legacy verify-linked-pcc.".to_string(),
         },
         MustRejectRule {
             kernel: "kernels/search/levenshtein.nssa".to_string(),
@@ -519,21 +531,39 @@ fn build_job_list(repo_root: &Path) -> Result<Vec<JobSpec>, String> {
     Ok(jobs)
 }
 
-fn extract_callee_closure(route: LoweringRoute, receipt: &Value) -> Vec<String> {
+fn extract_callee_closure(
+    route: LoweringRoute,
+    kernel_rel: &str,
+    receipt: &Value,
+) -> Result<Vec<String>, String> {
     let mut callees = Vec::new();
     match route {
         LoweringRoute::RegallocLinked => {
             if let Some(arr) = receipt.get("callee_placements").and_then(Value::as_array) {
-                for item in arr {
+                for (idx, item) in arr.iter().enumerate() {
                     let name = item
                         .get("name")
-                        .or_else(|| item.get("canonical_name"))
                         .and_then(Value::as_str)
-                        .unwrap_or("unknown");
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| {
+                            item.get("canonical_name")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.trim().is_empty())
+                        })
+                        .ok_or_else(|| {
+                            format!(
+                                "E_CALLEE_MISSING_NAME: {kernel_rel} [regalloc_linked] callee_placements[{idx}] lacks name/canonical_name"
+                            )
+                        })?;
                     let hash = item
                         .get("raw_text_blake3")
-                        .or_else(|| item.get("callee_hash"))
                         .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| {
+                            item.get("callee_hash")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.trim().is_empty())
+                        })
                         .unwrap_or("");
                     if hash.is_empty() {
                         callees.push(name.to_string());
@@ -550,16 +580,31 @@ fn extract_callee_closure(route: LoweringRoute, receipt: &Value) -> Vec<String> 
                 .and_then(|w| w.get("callees"))
                 .and_then(Value::as_array)
             {
-                for item in arr {
+                for (idx, item) in arr.iter().enumerate() {
                     let name = item
                         .get("name")
-                        .or_else(|| item.get("canonical_name"))
                         .and_then(Value::as_str)
-                        .unwrap_or("unknown");
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| {
+                            item.get("canonical_name")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.trim().is_empty())
+                        })
+                        .ok_or_else(|| {
+                            format!(
+                                "E_CALLEE_MISSING_NAME: {kernel_rel} [{}] witness.callees[{idx}] lacks name/canonical_name",
+                                route.as_str()
+                            )
+                        })?;
                     let hash = item
                         .get("raw_text_blake3")
-                        .or_else(|| item.get("text_blake3"))
                         .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| {
+                            item.get("text_blake3")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.trim().is_empty())
+                        })
                         .unwrap_or("");
                     if hash.is_empty() {
                         callees.push(name.to_string());
@@ -573,7 +618,7 @@ fn extract_callee_closure(route: LoweringRoute, receipt: &Value) -> Vec<String> 
     }
     callees.sort();
     callees.dedup();
-    callees
+    Ok(callees)
 }
 
 fn build_claim(
@@ -646,7 +691,10 @@ fn build_claim(
         },
     };
 
-    let (diag_verify, diag_err) = if matches!(status, OutcomeStatus::Compiled) {
+    let (diag_verify, diag_err) = if matches!(
+        status,
+        OutcomeStatus::Compiled | OutcomeStatus::Verified | OutcomeStatus::VerifyFailed
+    ) {
         match hint {
             Some(h) => (h.verify.clone(), h.error_code.clone()),
             None => (None, None),
@@ -666,10 +714,134 @@ fn build_claim(
     }
 }
 
+/// Verifier toolchain paths required to exercise `MustRejectStage::Verify` controls live.
+#[derive(Clone, Copy, Debug)]
+pub struct BaselineVerifyTools<'a> {
+    pub noble_pcc_legacy: &'a Path,
+    pub lean_bin: &'a Path,
+    pub olean_dir: Option<&'a Path>,
+    pub proofs_dir: &'a Path,
+}
+
+fn extract_nonempty_code(v: &Value) -> Option<String> {
+    v.get("code")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            v.get("error_code")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .map(ToOwned::to_owned)
+}
+
+fn run_real_verifier_for_job(
+    job: &JobSpec,
+    elf_path: &Path,
+    aux_path: &Path,
+    tools: BaselineVerifyTools<'_>,
+) -> Result<(OutcomeStatus, Option<String>), String> {
+    let mut args: Vec<String> = match job.lowering_route {
+        LoweringRoute::RegallocLinked => vec![
+            "verify-store-world-regalloc-pcc".to_string(),
+            "--ssa".to_string(),
+            job.kernel_abs.display().to_string(),
+            "--elf".to_string(),
+            elf_path.display().to_string(),
+            "--alloc-map".to_string(),
+            aux_path.display().to_string(),
+        ],
+        LoweringRoute::CallEmission => vec![
+            "verify-linked-pcc".to_string(),
+            "--nssa".to_string(),
+            job.kernel_abs.display().to_string(),
+            "--elf".to_string(),
+            elf_path.display().to_string(),
+            "--witness".to_string(),
+            aux_path.display().to_string(),
+        ],
+        other => {
+            return Err(format!(
+                "E_BASELINE_VERIFIER_ROUTE_UNSUPPORTED: no live verifier wired for route {}",
+                other.as_str()
+            ));
+        }
+    };
+    args.extend([
+        "--proof-dir".to_string(),
+        tools.proofs_dir.display().to_string(),
+        "--lean-bin".to_string(),
+        tools.lean_bin.display().to_string(),
+        "--allow-unpinned-lean".to_string(),
+        "--allow-unpinned-base-cache".to_string(),
+    ]);
+    if let Some(olean_dir) = tools.olean_dir {
+        args.push("--olean-dir".to_string());
+        args.push(olean_dir.display().to_string());
+    }
+
+    let out = Command::new(tools.noble_pcc_legacy)
+        .args(&args)
+        .output()
+        .map_err(|e| {
+            format!(
+                "E_BASELINE_VERIFIER_SPAWN: failed spawning {}: {e}",
+                tools.noble_pcc_legacy.display()
+            )
+        })?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let parsed: Option<Value> = serde_json::from_str(&stdout).ok();
+
+    let verified_ok = out.status.success()
+        && parsed
+            .as_ref()
+            .and_then(|v| v.get("status"))
+            .and_then(Value::as_str)
+            == Some("verified")
+        && parsed
+            .as_ref()
+            .and_then(|v| v.get("verified"))
+            .and_then(Value::as_bool)
+            == Some(true);
+
+    if verified_ok {
+        return Ok((OutcomeStatus::Verified, None));
+    }
+
+    let error_code = parsed
+        .as_ref()
+        .and_then(extract_nonempty_code)
+        .ok_or_else(|| {
+            format!(
+                "E_BASELINE_VERIFIER_NO_CODE: noble-pcc-legacy exited with {:?} without error_code for {} [{}]: stdout={} stderr={}",
+                out.status.code(),
+                job.kernel_rel,
+                job.lowering_route.as_str(),
+                stdout.trim(),
+                stderr.trim()
+            )
+        })?;
+
+    if out.status.code().is_none() {
+        return Err(format!(
+            "E_BASELINE_VERIFIER_SIGNAL: noble-pcc-legacy terminated by signal for {} [{}]",
+            job.kernel_rel,
+            job.lowering_route.as_str()
+        ));
+    }
+
+    Ok((OutcomeStatus::VerifyFailed, Some(error_code)))
+}
+
 fn run_one_job(
     job: &JobSpec,
     job_idx: usize,
     noble_lower: &Path,
+    verify_tools: BaselineVerifyTools<'_>,
+    must_verify: bool,
     tmp_dir: &Path,
     hint: Option<&DiagnosticLedgerHint>,
 ) -> Result<ManifestOutcomeEntry, String> {
@@ -802,12 +974,10 @@ fn run_one_job(
     if !status_ok {
         let error_code = receipt
             .as_ref()
-            .and_then(|v| v.get("code").or_else(|| v.get("error_code")))
-            .and_then(Value::as_str)
-            .unwrap_or("E_COMPILE_FAILED")
-            .to_string();
-        let _ = fs::remove_file(&elf_path);
-        let _ = fs::remove_file(&aux_path);
+            .and_then(extract_nonempty_code)
+            .unwrap_or_else(|| "E_COMPILE_FAILED".to_string());
+        remove_file_if_exists(&elf_path)?;
+        remove_file_if_exists(&aux_path)?;
         return Ok(ManifestOutcomeEntry {
             kernel: job.kernel_rel.clone(),
             kernel_source_blake3,
@@ -896,8 +1066,17 @@ fn run_one_job(
             job.lowering_route.as_str()
         )
     })?;
-    let _ = fs::remove_file(&elf_path);
-    let _ = fs::remove_file(&aux_path);
+
+    let (final_status, final_error_code) = if must_verify {
+        let ver_res = run_real_verifier_for_job(job, &elf_path, &aux_path, verify_tools);
+        remove_file_if_exists(&elf_path)?;
+        remove_file_if_exists(&aux_path)?;
+        ver_res?
+    } else {
+        remove_file_if_exists(&elf_path)?;
+        remove_file_if_exists(&aux_path)?;
+        (OutcomeStatus::Compiled, None)
+    };
 
     let digest = inspect_loader_exec(&elf_bytes, Some(&fn_name)).map_err(|e| {
         format!(
@@ -948,7 +1127,7 @@ fn run_one_job(
         None => CompilerCrossCheck::NotReported,
     };
 
-    let callee_closure = extract_callee_closure(job.lowering_route, &receipt);
+    let callee_closure = extract_callee_closure(job.lowering_route, &job.kernel_rel, &receipt)?;
 
     Ok(ManifestOutcomeEntry {
         kernel: job.kernel_rel.clone(),
@@ -958,8 +1137,8 @@ fn run_one_job(
         lowering_route: job.lowering_route,
         flags: job.flags.clone(),
         callee_closure,
-        status: OutcomeStatus::Compiled,
-        error_code: None,
+        status: final_status,
+        error_code: final_error_code,
         loader_hashes: Some(LoaderArtifactHashes {
             elf_blake3: digest.elf_blake3,
             elf_len: digest.elf_len,
@@ -973,7 +1152,7 @@ fn run_one_job(
             compiler_reported_blake3,
             compiler_cross_check: cross_check,
         }),
-        claim: build_claim(job, OutcomeStatus::Compiled, hint),
+        claim: build_claim(job, final_status, hint),
     })
 }
 
@@ -1029,6 +1208,24 @@ pub fn enforce_must_reject_rules(
                         rule.lowering_route.as_str()
                     ));
                 }
+                if outcome.status != OutcomeStatus::VerifyFailed {
+                    return Err(format!(
+                        "E_MUST_REJECT_UNVERIFIED: {} [{}] had status {:?} (must be verify_failed with {}; vacuous compile-only checks are forbidden)",
+                        rule.kernel,
+                        rule.lowering_route.as_str(),
+                        outcome.status,
+                        rule.expected_error_code
+                    ));
+                }
+                if outcome.error_code.as_deref() != Some(rule.expected_error_code.as_str()) {
+                    return Err(format!(
+                        "E_MUST_REJECT_CODE_DRIFT: {} [{}] verify_failed with {:?} != expected {}",
+                        rule.kernel,
+                        rule.lowering_route.as_str(),
+                        outcome.error_code,
+                        rule.expected_error_code
+                    ));
+                }
                 if outcome.claim.release_eligible {
                     return Err(format!(
                         "E_MUST_REJECT_RELEASE_ELIGIBLE: {} [{}] marked release_eligible=true!",
@@ -1062,25 +1259,59 @@ pub fn enforce_must_reject_rules(
     Ok(())
 }
 
-/// Generate a complete, deterministically sorted baseline manifest across all 6 routes.
+/// Resolve the Lean 4.35 binary required to run live Verify-stage `must_reject` checks.
+fn resolve_lean_bin(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
+    if let Some(p) = explicit {
+        if p.is_file() {
+            return Ok(p);
+        }
+        return Err(format!(
+            "E_LEAN_BIN_MISSING: explicit --lean-bin {} not found",
+            p.display()
+        ));
+    }
+    if let Ok(env_val) = std::env::var("NOBLE_LEAN_BIN") {
+        if !env_val.trim().is_empty() {
+            let p = PathBuf::from(env_val);
+            if p.is_file() {
+                return Ok(p);
+            }
+            return Err(format!(
+                "E_LEAN_BIN_MISSING: NOBLE_LEAN_BIN {} not found",
+                p.display()
+            ));
+        }
+    }
+    let pinned = PathBuf::from(PINNED_NIX_LEAN_BIN);
+    if pinned.is_file() {
+        return Ok(pinned);
+    }
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let cand = dir.join("lean");
+            if cand.is_file() {
+                return Ok(cand);
+            }
+        }
+    }
+    Err(format!(
+        "E_LEAN_BIN_MISSING: could not locate Lean 4.35 binary (checked --lean-bin, NOBLE_LEAN_BIN, {PINNED_NIX_LEAN_BIN}, and PATH)"
+    ))
+}
+
+/// Generate a complete, deterministically sorted baseline manifest across all 6 routes,
+/// executing the real `noble-pcc-legacy` verifier on every Verify-stage `must_reject` rule.
 pub fn generate_baseline_manifest(
     repo_root: &Path,
     noble_lower: &Path,
+    verify_tools: BaselineVerifyTools<'_>,
     jobs_override: Option<usize>,
 ) -> Result<BaselineManifestDoc, String> {
     let hints = load_diagnostic_coverage_hints(repo_root)?;
     let job_specs = build_job_list(repo_root)?;
+    let must_reject = default_must_reject_rules();
 
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "noble-baseline-manifest-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    fs::create_dir_all(&tmp_dir)
-        .map_err(|e| format!("failed creating temp dir {}: {e}", tmp_dir.display()))?;
+    let tmp_dir = create_private_temp_dir("noble-baseline-manifest")?;
 
     let worker_count = jobs_override
         .unwrap_or_else(|| {
@@ -1096,6 +1327,7 @@ pub fn generate_baseline_manifest(
         for _ in 0..worker_count {
             let job_specs_ref = &job_specs;
             let hints_ref = &hints;
+            let must_reject_ref = &must_reject;
             let next_ref = &next_idx;
             let tmp_ref = &tmp_dir;
             handles.push(scope.spawn(move || -> Result<Vec<(usize, ManifestOutcomeEntry)>, String> {
@@ -1110,7 +1342,21 @@ pub fn generate_baseline_manifest(
                         job.kernel_rel.clone(),
                         job.lowering_route.as_str().to_string(),
                     ));
-                    let outcome = run_one_job(job, idx, noble_lower, tmp_ref, hint)?;
+                    let must_verify = must_reject_ref.iter().any(|r| {
+                        r.rejection_stage == MustRejectStage::Verify
+                            && r.kernel == job.kernel_rel
+                            && r.lowering_route == job.lowering_route
+                            && r.flags == job.flags
+                    });
+                    let outcome = run_one_job(
+                        job,
+                        idx,
+                        noble_lower,
+                        verify_tools,
+                        must_verify,
+                        tmp_ref,
+                        hint,
+                    )?;
                     local.push((idx, outcome));
                 }
                 Ok(local)
@@ -1126,12 +1372,16 @@ pub fn generate_baseline_manifest(
         Ok(merged)
     });
 
-    let _ = fs::remove_dir_all(&tmp_dir);
+    if let Err(cleanup_err) = remove_dir_all_checked(&tmp_dir) {
+        if results.is_ok() {
+            return Err(cleanup_err);
+        }
+        eprintln!("[baseline-manifest] warning: {cleanup_err}");
+    }
     let mut indexed = results?;
     indexed.sort_by_key(|(idx, _)| *idx);
     let outcomes: Vec<ManifestOutcomeEntry> = indexed.into_iter().map(|(_, entry)| entry).collect();
 
-    let must_reject = default_must_reject_rules();
     enforce_must_reject_rules(&must_reject, &outcomes)?;
 
     let mut route_counts: BTreeMap<String, RouteOutcomeCounts> = BTreeMap::new();
@@ -1287,8 +1537,26 @@ pub fn run_baseline_manifest_cli(repo_root: &Path, args: &[String]) -> Result<()
         repo_root,
         "noble-lower",
     )?;
+    let noble_pcc_legacy = resolve_noble_binary(
+        cli_arg_val(args, "--noble-pcc-legacy").map(PathBuf::from),
+        repo_root,
+        "noble-pcc-legacy",
+    )?;
+    let lean_bin = resolve_lean_bin(cli_arg_val(args, "--lean-bin").map(PathBuf::from))?;
+    let olean_dir = cli_arg_val(args, "--olean-dir").map(PathBuf::from);
+    let proofs_dir = repo_root
+        .join("verification")
+        .join("gpu-lower")
+        .join("proofs");
+    let verify_tools = BaselineVerifyTools {
+        noble_pcc_legacy: &noble_pcc_legacy,
+        lean_bin: &lean_bin,
+        olean_dir: olean_dir.as_deref(),
+        proofs_dir: &proofs_dir,
+    };
 
-    let manifest = generate_baseline_manifest(repo_root, &noble_lower, jobs_override)?;
+    let manifest =
+        generate_baseline_manifest(repo_root, &noble_lower, verify_tools, jobs_override)?;
     let rendered = format!(
         "{}\n",
         serde_json::to_string_pretty(&manifest)
@@ -1429,17 +1697,86 @@ mod tests {
             expected_error_code: "E_PCC_REGALLOC_ALLOC_MAP_INVALID".to_string(),
             reason: "test".to_string(),
         };
-        let bad_verify = sample_outcome(
+
+        // Vacuous `Compiled` outcome (verifier never ran!) MUST fail closed
+        let vacuous_compiled = sample_outcome(
             "kernels/nssa1/unsafe_oob_caller.nssa",
             LoweringRoute::RegallocLinked,
             &["compile-store-world-regalloc", "--canonical-linked-pcc"],
             OutcomeStatus::Compiled,
             None,
+            None,
+            None,
+        );
+        let err_vacuous = enforce_must_reject_rules(
+            std::slice::from_ref(&rule_verify),
+            &[vacuous_compiled],
+        )
+        .expect_err("compile-only outcome on Verify must_reject rule must fail closed");
+        assert!(err_vacuous.contains("E_MUST_REJECT_UNVERIFIED"));
+
+        // `Verified` outcome MUST fail closed
+        let bad_verified = sample_outcome(
+            "kernels/nssa1/unsafe_oob_caller.nssa",
+            LoweringRoute::RegallocLinked,
+            &["compile-store-world-regalloc", "--canonical-linked-pcc"],
+            OutcomeStatus::Verified,
+            None,
             Some("verified"),
             None,
         );
-        let err2 = enforce_must_reject_rules(&[rule_verify], &[bad_verify])
-            .expect_err("must_reject flipping to verified must fail closed");
-        assert!(err2.contains("E_MUST_REJECT_LEDGER_DRIFT"));
+        let err_ver =
+            enforce_must_reject_rules(std::slice::from_ref(&rule_verify), &[bad_verified])
+                .expect_err("verified must_reject kernel must fail closed");
+        assert!(err_ver.contains("E_MUST_REJECT_VERIFIED"));
+
+        // Wrong verify_failed error_code MUST fail closed
+        let wrong_code = sample_outcome(
+            "kernels/nssa1/unsafe_oob_caller.nssa",
+            LoweringRoute::RegallocLinked,
+            &["compile-store-world-regalloc", "--canonical-linked-pcc"],
+            OutcomeStatus::VerifyFailed,
+            Some("E_SOME_OTHER_ERROR"),
+            Some("rejected"),
+            Some("E_PCC_REGALLOC_ALLOC_MAP_INVALID"),
+        );
+        let err_code =
+            enforce_must_reject_rules(std::slice::from_ref(&rule_verify), &[wrong_code])
+                .expect_err("mismatched verify error_code must fail closed");
+        assert!(err_code.contains("E_MUST_REJECT_CODE_DRIFT"));
+
+        // Real VerifyFailed with matching error_code passes
+        let ok_verify_failed = sample_outcome(
+            "kernels/nssa1/unsafe_oob_caller.nssa",
+            LoweringRoute::RegallocLinked,
+            &["compile-store-world-regalloc", "--canonical-linked-pcc"],
+            OutcomeStatus::VerifyFailed,
+            Some("E_PCC_REGALLOC_ALLOC_MAP_INVALID"),
+            Some("rejected"),
+            Some("E_PCC_REGALLOC_ALLOC_MAP_INVALID"),
+        );
+        enforce_must_reject_rules(&[rule_verify], &[ok_verify_failed])
+            .expect("real VerifyFailed with exact expected error_code must pass");
+    }
+
+    #[test]
+    fn missing_diagnostic_coverage_ledger_fails_closed() {
+        let tmp = create_private_temp_dir("noble-bm-missing-ledger").expect("tmp dir");
+        let err = load_diagnostic_coverage_hints(&tmp)
+            .expect_err("missing verification/pcc-route-coverage.json must fail closed");
+        assert!(err.contains("E_DIAGNOSTIC_LEDGER_MISSING"));
+        remove_dir_all_checked(&tmp).expect("cleanup");
+    }
+
+    #[test]
+    fn callee_closure_rejects_unnamed_callee_entry() {
+        let receipt = serde_json::json!({
+            "callee_placements": [
+                { "raw_text_blake3": "abcd" }
+            ]
+        });
+        let err = extract_callee_closure(LoweringRoute::RegallocLinked, "test.nssa", &receipt)
+            .expect_err("missing callee name must fail closed");
+        assert!(err.contains("E_CALLEE_MISSING_NAME"));
     }
 }

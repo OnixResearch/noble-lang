@@ -79,11 +79,6 @@ jobs:
           cargo --version
           cargo clippy --version
 
-      - name: Set up pinned Bun 1.3.10 for required release-profile gate
-        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
-        with:
-          bun-version: 1.3.10
-
       - name: Cache Cargo registry & build artifacts
         uses: actions/cache@v4
         with:
@@ -357,11 +352,6 @@ jobs:
           rustc --version
           cargo --version
 
-      - name: Set up pinned Bun 1.3.10
-        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
-        with:
-          bun-version: 1.3.10
-
       - name: Cache Cargo registry & build artifacts
         uses: actions/cache@v4
         with:
@@ -452,9 +442,12 @@ jobs:
           fi
 
   baseline-manifest-gate:
-    name: Baseline outcome manifest (independent ELF64 loader-view hashes, 6 routes) & JS stop-adding ratchet
+    name: Baseline outcome manifest (independent ELF64 loader-view hashes, 6 routes, live Verify must_reject) & JS website-closure ratchet
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 25
+    env:
+      LEAN_TARBALL_URL: https://github.com/leanprover/lean4/releases/download/v4.35.0/lean-4.35.0-linux.tar.zst
+      LEAN_TARBALL_SHA256: 7289597a44543246c9227b8cae501767e095ce17f6d448b95fc4a8dc97268f6d
     steps:
       - name: Check out source revision
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -480,16 +473,31 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-noble-baseline-cargo-
 
-      - name: Build release noble-lower and noble-ci-gates from the exact commit
-        run: cargo build --locked --release -p noble-lower -p noble-ci-gates --bins
+      - name: Install the official Lean 4.35.0 release (SHA-256 pinned tarball for live Verify must_reject controls)
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/lean"
+          curl -sSfL "$LEAN_TARBALL_URL" -o "$RUNNER_TEMP/lean.tar.zst"
+          echo "$LEAN_TARBALL_SHA256  $RUNNER_TEMP/lean.tar.zst" | sha256sum -c -
+          tar --zstd -xf "$RUNNER_TEMP/lean.tar.zst" -C "$RUNNER_TEMP/lean" --strip-components=1
+          rm -f "$RUNNER_TEMP/lean.tar.zst"
+          "$RUNNER_TEMP/lean/bin/lean" --version
 
-      - name: Run noble-ci-gates unit tests
+      - name: Build release noble-lower, noble-pcc, noble-pcc-legacy and noble-ci-gates from the exact commit
+        run: cargo build --locked --release -p noble-lower -p noble-pcc -p noble-pcc-legacy -p noble-ci-gates --bins
+
+      - name: Run noble-ci-gates unit and live control tests
         run: cargo test --locked -p noble-ci-gates
 
-      - name: Recompute and check verification/baseline-manifest.json across all 6 routes
-        run: target/release/noble-ci-gates baseline-manifest --check --noble-lower target/release/noble-lower
+      - name: Recompute and check verification/baseline-manifest.json across all 6 routes (with real Verify must_reject replay)
+        run: |
+          target/release/noble-ci-gates baseline-manifest \
+            --check \
+            --noble-lower target/release/noble-lower \
+            --noble-pcc-legacy target/release/noble-pcc-legacy \
+            --lean-bin "$RUNNER_TEMP/lean/bin/lean"
 
-      - name: Enforce JavaScript stop-adding ratchet (tracked .mjs count <= ceiling)
+      - name: Enforce JavaScript stop-adding & website-closure ratchet (tracked .mjs count <= 29, 100% in docs/website-js-closure.json)
         run: target/release/noble-ci-gates mjs-ratchet
 
   pcc-route-coverage:
@@ -511,11 +519,6 @@ jobs:
           rustup default stable
           rustc --version
           cargo --version
-
-      - name: Set up pinned Bun 1.3.10
-        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
-        with:
-          bun-version: 1.3.10
 
       - name: Cache Cargo registry & build artifacts
         uses: actions/cache@v4
@@ -539,8 +542,8 @@ jobs:
           rm -f "$RUNNER_TEMP/lean.tar.zst"
           "$RUNNER_TEMP/lean/bin/lean" --version
 
-      - name: Build release noble-lower, noble-pcc-legacy and noble-ci-gates from the exact commit
-        run: cargo build --locked --release -p noble-lower -p noble-pcc-legacy -p noble-ci-gates --bins
+      - name: Build release noble-lower, noble-pcc, noble-pcc-legacy and noble-ci-gates from the exact commit
+        run: cargo build --locked --release -p noble-lower -p noble-pcc -p noble-pcc-legacy -p noble-ci-gates --bins
 
       - name: Recompute the route coverage ledger and require it to equal the committed one
         run: |
@@ -563,6 +566,14 @@ jobs:
             --olean-dir "$RUNNER_TEMP/noble-routecov-oleans" \
             --module NobleLiteralFindAvx2ByteProof \
             --expect-theorems 17
+
+      - name: Compile X86_64FlagSafety (Pre-Step Check 1 stale-flag equivalence) and audit every theorem's axioms
+        run: |
+          set -euo pipefail
+          bash scripts/lean-diagnostic-module-check.sh \
+            --lean-bin "$RUNNER_TEMP/lean/bin/lean" \
+            --olean-dir "$RUNNER_TEMP/noble-routecov-oleans" \
+            --module X86_64FlagSafety
 
       - name: Safety-checker diagnostic names the rejected statement (poly1305_mac) and passes a verified kernel (chacha20_block)
         run: |
@@ -613,8 +624,8 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Build release noble-pcc, noble-pcc-legacy, noble-lower, noble-ci-gates and noble-spec-dossier binaries from exact commit
-        run: cargo build --locked --release --bin noble-pcc --bin noble-pcc-legacy --bin noble-lower --bin noble-ci-gates --bin noble-spec-dossier
+      - name: Build release noble-pcc, noble-pcc-legacy, noble-lower, noble-ci-gates, noble-spec-dossier and noble-tools binaries from exact commit
+        run: cargo build --locked --release --bin noble-pcc --bin noble-pcc-legacy --bin noble-lower --bin noble-ci-gates --bin noble-spec-dossier --bin noble-tools
 
       - name: Enforce R5 NVMe v2 & Step 2 Composed Auth NVMe Dual-Spec Dossier freeze & 100% mutation kill-rate gates
         run: |
@@ -626,6 +637,7 @@ jobs:
           NOBLE_PCC_BIN: ${{ github.workspace }}/target/release/noble-pcc
           NOBLE_PCC_LEGACY_BIN: ${{ github.workspace }}/target/release/noble-pcc-legacy
           NOBLE_LOWER_BIN: ${{ github.workspace }}/target/release/noble-lower
+          NOBLE_TOOLS_BIN: ${{ github.workspace }}/target/release/noble-tools
         run: |
           set -euo pipefail
           ART_DIR="${{ runner.temp }}/ci-step2-artifacts"
@@ -641,17 +653,16 @@ jobs:
             --live-replay \
             --out-admitted-composed-elf "$ADMITTED_ELF" \
             --out-admitted-composed-json "$ADMISSION_JSON"
-          bun -e '
-            import assert from "node:assert/strict";
-            import fs from "node:fs";
-            const r = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
-            assert.equal(r.passed, true);
-            assert.equal(r.admitted, true);
-            assert.equal(r.live_replayed, true);
-            assert.equal(r.unverified_rx_bytes, 6623);
-            assert.equal(r.entries[0].composition_theorem, "NobleComposedNvmeAuthE2E.composed_nvme_auth_e2e_closed_certified");
-            assert.equal(r.release_receipt?.schema, "noble-pcc-release-receipt/v2");
-          ' "$ADMISSION_JSON"
+          python3 - "$ADMISSION_JSON" <<'PY'
+          import json, sys
+          r = json.load(open(sys.argv[1], encoding="utf-8"))
+          assert r["passed"] is True
+          assert r["admitted"] is True
+          assert r["live_replayed"] is True
+          assert r["unverified_rx_bytes"] == 6623
+          assert r["entries"][0]["composition_theorem"] == "NobleComposedNvmeAuthE2E.composed_nvme_auth_e2e_closed_certified"
+          assert (r.get("release_receipt") or {}).get("schema") == "noble-pcc-release-receipt/v2"
+          PY
           bash scripts/test-r5-composed-nvme-kvm.sh \
             --elf "$ADMITTED_ELF" \
             --admitted-receipt "$ADMISSION_JSON" \
@@ -659,40 +670,37 @@ jobs:
             --replay-admission \
             --verify-tamper-control \
             --out-json "$KVM_JSON"
-          bun -e '
-            import assert from "node:assert/strict";
-            import crypto from "node:crypto";
-            import fs from "node:fs";
-            import { execSync } from "node:child_process";
-            import { blake3Bytes, bytesToHex } from "./tools/noble-spec-dossier/blake3.mjs";
-            const adm = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
-            const kvm = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
-            const elfBytes = fs.readFileSync(process.argv[3]);
-            const pccBytes = fs.readFileSync(process.argv[4]);
-            const headCommit = execSync("git rev-parse HEAD", { encoding: "utf8" }).trim();
-            const expectedSha256 = crypto.createHash("sha256").update(elfBytes).digest("hex");
-            const expectedBlake3 = bytesToHex(blake3Bytes(new Uint8Array(elfBytes)));
-            const expectedPccSha256 = crypto.createHash("sha256").update(pccBytes).digest("hex");
-            assert.equal(kvm.passed, true);
-            assert.equal(kvm.evidence_class, "ObservedRun");
-            assert.equal(kvm.release_admitted, true);
-            assert.equal(kvm.admission_replayed_on_boot_copy, true);
-            assert.equal(kvm.admission_receipt_verified, true);
-            assert.equal(kvm.external_receipt_digest_matched, true);
-            assert.equal(kvm.admitted_os_image_digest, adm.admitted_os_image_digest);
-            assert.equal(kvm.tamper_control_rejected_root_1bit, true);
-            assert.equal(kvm.git_commit, headCommit);
-            assert.equal(kvm.noble_pcc_sha256, expectedPccSha256);
-            assert.equal(adm.image_blake3, expectedBlake3);
-            assert.equal(kvm.elf_blake3_pre, expectedBlake3);
-            assert.equal(kvm.elf_blake3_post, expectedBlake3);
-            assert.equal(kvm.elf_sha256_pre, expectedSha256);
-            assert.equal(kvm.elf_sha256_post, expectedSha256);
-            assert.equal(kvm.qemu_exit_code, 0);
-            assert.equal(kvm.qemu_trace_sq1_doorbell_count, 1);
-            assert.equal(kvm.qemu_trace_cq1_doorbell_count, 1);
-            console.log("PASS: commit-bound post-admission ObservedRun QEMU KVM verified on immutable admitted ELF", adm.image_blake3, "commit", headCommit);
-          ' "$ADMISSION_JSON" "$KVM_JSON" "$ADMITTED_ELF" "$NOBLE_PCC_LEGACY_BIN"
+          ELF_BLAKE3="$("$NOBLE_TOOLS_BIN" release-bundle --blake3-file "$ADMITTED_ELF")"
+          python3 - "$ADMISSION_JSON" "$KVM_JSON" "$ADMITTED_ELF" "$NOBLE_PCC_LEGACY_BIN" "$ELF_BLAKE3" <<'PY'
+          import hashlib, json, subprocess, sys
+          adm = json.load(open(sys.argv[1], encoding="utf-8"))
+          kvm = json.load(open(sys.argv[2], encoding="utf-8"))
+          elf_bytes = open(sys.argv[3], "rb").read()
+          pcc_bytes = open(sys.argv[4], "rb").read()
+          expected_blake3 = sys.argv[5].strip()
+          head_commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+          expected_sha256 = hashlib.sha256(elf_bytes).hexdigest()
+          expected_pcc_sha256 = hashlib.sha256(pcc_bytes).hexdigest()
+          assert kvm["passed"] is True
+          assert kvm["evidence_class"] == "ObservedRun"
+          assert kvm["release_admitted"] is True
+          assert kvm["admission_replayed_on_boot_copy"] is True
+          assert kvm["admission_receipt_verified"] is True
+          assert kvm["external_receipt_digest_matched"] is True
+          assert kvm["admitted_os_image_digest"] == adm["admitted_os_image_digest"]
+          assert kvm["tamper_control_rejected_root_1bit"] is True
+          assert kvm["git_commit"] == head_commit
+          assert kvm["noble_pcc_sha256"] == expected_pcc_sha256
+          assert adm["image_blake3"] == expected_blake3
+          assert kvm["elf_blake3_pre"] == expected_blake3
+          assert kvm["elf_blake3_post"] == expected_blake3
+          assert kvm["elf_sha256_pre"] == expected_sha256
+          assert kvm["elf_sha256_post"] == expected_sha256
+          assert kvm["qemu_exit_code"] == 0
+          assert kvm["qemu_trace_sq1_doorbell_count"] == 1
+          assert kvm["qemu_trace_cq1_doorbell_count"] == 1
+          print("PASS: commit-bound post-admission ObservedRun QEMU KVM verified on immutable admitted ELF", adm["image_blake3"], "commit", head_commit)
+          PY
 
       - name: Upload retained Step 2 admission receipt and post-admission KVM ObservedRun artifacts
         uses: actions/upload-artifact@v4
@@ -820,6 +828,15 @@ jobs:
 
       - name: Compile and triple-kernel verify all 3 CNSA 2.0 PQC Lean modules (NoblePqcLmsSem, NobleMlKem1024Sem, NobleMlDsa87Sem)
         run: bash scripts/verify-pqc-ci.sh --mode lean-triple-kernel
+
+      - name: Run Pre-Step Check 1 real-route stale-flag negative controls across all 4 validator-backed routes (exact 4 passed; 0 ignored)
+        run: |
+          set -euo pipefail
+          out="$(cargo test --locked --release -p noble-pcc-legacy --test stale_flag_controls -- --nocapture 2>&1 | tee /dev/stderr)"
+          if ! printf '%s\n' "$out" | grep -qE 'test result: ok\. 4 passed; 0 failed; 0 ignored;'; then
+            echo "ERROR: Expected exact 'test result: ok. 4 passed; 0 failed; 0 ignored;' for stale_flag_controls" >&2
+            exit 1
+          fi
 
       - name: Verify a real StoreWorld package and refuse missing proof inputs
         run: |
