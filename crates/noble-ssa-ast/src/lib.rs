@@ -22,21 +22,26 @@ pub mod roles;
 
 pub use ast::{
     AstError, Blake3Hex, BuiltinCalleeKind, ByteOrder, CalleeLookup, EmptyCalleeResolver,
-    LoadWidth, MemRegionClass, ResolvedBuiltinCallee, ResolvedSwCallee, ResolvedSwImport,
-    ResolvedSwTarget, ScalarBinOp, StoreWidth, StoreWorldEntryPre, StoreWorldSsaProgram,
-    StoreWorldStmt, WritableTableExtent, MAX_STORE_WORLD_SSA_BYTES, MAX_SW_CALL_DEPTH,
-    MAX_SW_FRAME_BYTES, MAX_SW_NESTING_DEPTH, MAX_SW_SLOTS, MAX_SW_STATIC_STACK_BYTES,
+    LoadWidth, LoopInvariant, MemRegionClass, PostAnnotation, ResolvedBuiltinCallee,
+    ResolvedSwCallee, ResolvedSwImport, ResolvedSwTarget, ScalarBinOp, SpecArithOp, SpecCmpOp,
+    SpecExpr, SpecMemSnapshot, SpecPred, SpecScopeMode, StoreWidth, StoreWorldEntryPre,
+    StoreWorldSsaProgram, StoreWorldStmt, WritableTableExtent, MAX_SPEC_ANNOTATIONS,
+    MAX_SPEC_DEPTH, MAX_STORE_WORLD_SSA_BYTES, MAX_SW_CALL_DEPTH, MAX_SW_FRAME_BYTES,
+    MAX_SW_NESTING_DEPTH, MAX_SW_SLOTS, MAX_SW_STATIC_STACK_BYTES,
 };
 pub use builtins::BuiltinCalleeResolver;
 pub use merkle::{
     blake3_domain, blake3_domain_raw, compute_portable_store_world_prog_blake3,
-    compute_store_world_ssa_blake3, decode_hex_bytes, encode_hex_bytes,
-    hash_store_world_as_merkle_v2, hash_store_world_as_merkle_v2_with_alias, ExportAliasSideTable,
-    StoreWorldMerkleEdge, StoreWorldMerkleNode, EXPORT_ALIAS_SIDE_TABLE_SCHEMA, MERKLE_SCHEMA,
+    compute_spec_annotations_blake3, compute_store_world_ssa_blake3, decode_hex_bytes,
+    encode_hex_bytes, hash_store_world_as_merkle_v2, hash_store_world_as_merkle_v2_with_alias,
+    ExportAliasSideTable, StoreWorldMerkleEdge, StoreWorldMerkleNode,
+    EXPORT_ALIAS_SIDE_TABLE_SCHEMA, MERKLE_SCHEMA, SPEC_ANNOTATIONS_DOMAIN,
     STORE_WORLD_SSA_DOMAIN, SW_MERKLE_BODY_DOMAIN, SW_MERKLE_ENTRY_PRE_DOMAIN, SW_MERKLE_NODE_KIND,
     SW_MERKLE_V2_DOMAIN, SW_PORTABLE_PROG_DOMAIN,
 };
-pub use parser::{parse_store_world_ssa, parse_store_world_ssa_with_resolver, seq_sw_stmts};
+pub use parser::{
+    parse_spec_pred, parse_store_world_ssa, parse_store_world_ssa_with_resolver, seq_sw_stmts,
+};
 pub use pcc_types::{
     bytes_to_hex, hash_pcc_ssa_source, hash_pcc_text_bytes, validate_carrier_fn_name,
     validate_carrier_ssa_ident, PccElfError, MAX_PCC_SSA_BYTES, PCC_SSA_DOMAIN, PCC_TEXT_DOMAIN,

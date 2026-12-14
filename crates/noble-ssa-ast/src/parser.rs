@@ -11,9 +11,11 @@ use core::fmt;
 
 use crate::ast::{
     AstError, Blake3Hex, ByteOrder, CalleeLookup, CheckedDefInit, EmptyCalleeResolver, LoadWidth,
-    MemRegionClass, ResolvedBuiltinCallee, ResolvedSwCallee, ResolvedSwImport, ResolvedSwTarget,
-    ScalarBinOp, StoreWidth, StoreWorldEntryPre, StoreWorldSsaProgram, StoreWorldStmt,
-    WritableTableExtent, MAX_STORE_WORLD_SSA_BYTES, MAX_SW_NESTING_DEPTH, MAX_SW_SLOTS,
+    LoopInvariant, MemRegionClass, PostAnnotation, ResolvedBuiltinCallee, ResolvedSwCallee,
+    ResolvedSwImport, ResolvedSwTarget, ScalarBinOp, SpecArithOp, SpecCmpOp, SpecExpr,
+    SpecMemSnapshot, SpecPred, SpecScopeMode, StoreWidth, StoreWorldEntryPre,
+    StoreWorldSsaProgram, StoreWorldStmt, WritableTableExtent, MAX_SPEC_ANNOTATIONS,
+    MAX_SPEC_DEPTH, MAX_STORE_WORLD_SSA_BYTES, MAX_SW_NESTING_DEPTH, MAX_SW_SLOTS,
 };
 use crate::merkle::{compute_store_world_ssa_blake3, StoreWorldHashInputs};
 
@@ -125,6 +127,594 @@ fn strip_region_class(rest: &str) -> (MemRegionClass, &str) {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SpecTok {
+    Forall,
+    In,
+    Ret,
+    WritesOnly,
+    Preserved,
+    MemLoad(SpecMemSnapshot, LoadWidth),
+    Var(String),
+    Int(u64),
+    LParen,
+    RParen,
+    LBracket,
+    RBracket,
+    Colon,
+    Comma,
+    DotDot,
+    Implies,
+    AndAnd,
+    EqEq,
+    BangEq,
+    Le,
+    Lt,
+    Ge,
+    Gt,
+    Plus,
+    Minus,
+    Star,
+    Amp,
+    Pipe,
+    Caret,
+    Shl,
+    Shr,
+}
+
+fn spec_err(line_no: usize, msg: impl fmt::Display) -> AstError {
+    coded_err("E_SW_SPEC_PARSE", line_no, msg)
+}
+
+fn lex_spec_tokens(src: &str, line_no: usize) -> Result<Vec<SpecTok>, AstError> {
+    let mut out = Vec::with_capacity(16);
+    let mut iter = src.char_indices().peekable();
+    while let Some(&(start, ch)) = iter.peek() {
+        if ch.is_whitespace() {
+            iter.next();
+            continue;
+        }
+        let rest = &src[start..];
+        if rest.starts_with("=>") {
+            iter.next();
+            iter.next();
+            out.push(SpecTok::Implies);
+            continue;
+        }
+        if rest.starts_with("&&") {
+            iter.next();
+            iter.next();
+            out.push(SpecTok::AndAnd);
+            continue;
+        }
+        if rest.starts_with("==") {
+            iter.next();
+            iter.next();
+            out.push(SpecTok::EqEq);
+            continue;
+        }
+        if rest.starts_with("!=") {
+            iter.next();
+            iter.next();
+            out.push(SpecTok::BangEq);
+            continue;
+        }
+        if rest.starts_with("<=") {
+            iter.next();
+            iter.next();
+            out.push(SpecTok::Le);
+            continue;
+        }
+        if rest.starts_with(">=") {
+            iter.next();
+            iter.next();
+            out.push(SpecTok::Ge);
+            continue;
+        }
+        if rest.starts_with("<<") {
+            iter.next();
+            iter.next();
+            out.push(SpecTok::Shl);
+            continue;
+        }
+        if rest.starts_with(">>") {
+            iter.next();
+            iter.next();
+            out.push(SpecTok::Shr);
+            continue;
+        }
+        if rest.starts_with("..") {
+            iter.next();
+            iter.next();
+            out.push(SpecTok::DotDot);
+            continue;
+        }
+        let single = match ch {
+            '(' => Some(SpecTok::LParen),
+            ')' => Some(SpecTok::RParen),
+            '[' => Some(SpecTok::LBracket),
+            ']' => Some(SpecTok::RBracket),
+            ':' => Some(SpecTok::Colon),
+            ',' => Some(SpecTok::Comma),
+            '<' => Some(SpecTok::Lt),
+            '>' => Some(SpecTok::Gt),
+            '+' => Some(SpecTok::Plus),
+            '-' => Some(SpecTok::Minus),
+            '*' => Some(SpecTok::Star),
+            '&' => Some(SpecTok::Amp),
+            '|' => Some(SpecTok::Pipe),
+            '^' => Some(SpecTok::Caret),
+            _ => None,
+        };
+        if let Some(tok) = single {
+            iter.next();
+            out.push(tok);
+            continue;
+        }
+        if ch == '%' {
+            iter.next();
+            let mut end = start.saturating_add(ch.len_utf8());
+            while let Some(&(idx, c)) = iter.peek() {
+                if c.is_ascii_alphanumeric() || c == '_' || c == '.' {
+                    end = idx.saturating_add(c.len_utf8());
+                    iter.next();
+                } else {
+                    break;
+                }
+            }
+            let raw = &src[start..end];
+            let valid = validate_var_name(raw, line_no)
+                .map_err(|e| spec_err(line_no, e.message))?;
+            out.push(SpecTok::Var(valid));
+            continue;
+        }
+        if ch.is_ascii_digit() {
+            let mut end = start;
+            while let Some(&(idx, c)) = iter.peek() {
+                if c.is_ascii_alphanumeric() || c == '_' {
+                    end = idx.saturating_add(c.len_utf8());
+                    iter.next();
+                } else {
+                    break;
+                }
+            }
+            let raw = &src[start..end];
+            let val = parse_u64_imm(raw, line_no)
+                .map_err(|e| spec_err(line_no, e.message))?;
+            out.push(SpecTok::Int(val));
+            continue;
+        }
+        if ch.is_ascii_alphabetic() || ch == '_' {
+            let mut end = start;
+            while let Some(&(idx, c)) = iter.peek() {
+                if c.is_ascii_alphanumeric() || c == '_' || c == '.' {
+                    end = idx.saturating_add(c.len_utf8());
+                    iter.next();
+                } else {
+                    break;
+                }
+            }
+            let word = &src[start..end];
+            let tok = match word {
+                "forall" => SpecTok::Forall,
+                "in" => SpecTok::In,
+                "ret" => SpecTok::Ret,
+                "writes_only" => SpecTok::WritesOnly,
+                "preserved" => SpecTok::Preserved,
+                "mem.u8" => SpecTok::MemLoad(SpecMemSnapshot::Current, LoadWidth::U8),
+                "mem.u16" => SpecTok::MemLoad(SpecMemSnapshot::Current, LoadWidth::U16),
+                "mem.u32" => SpecTok::MemLoad(SpecMemSnapshot::Current, LoadWidth::U32),
+                "mem.u64" => SpecTok::MemLoad(SpecMemSnapshot::Current, LoadWidth::U64),
+                "old.mem.u8" => SpecTok::MemLoad(SpecMemSnapshot::EntryOld, LoadWidth::U8),
+                "old.mem.u16" => SpecTok::MemLoad(SpecMemSnapshot::EntryOld, LoadWidth::U16),
+                "old.mem.u32" => SpecTok::MemLoad(SpecMemSnapshot::EntryOld, LoadWidth::U32),
+                "old.mem.u64" => SpecTok::MemLoad(SpecMemSnapshot::EntryOld, LoadWidth::U64),
+                other => {
+                    return Err(spec_err(
+                        line_no,
+                        format!("unexpected identifier `{other}` in spec annotation"),
+                    ));
+                }
+            };
+            out.push(tok);
+            continue;
+        }
+        return Err(spec_err(
+            line_no,
+            format!("unexpected character `{ch}` in spec annotation"),
+        ));
+    }
+    Ok(out)
+}
+
+struct SpecParser<'a> {
+    tokens: Vec<SpecTok>,
+    pos: usize,
+    line_no: usize,
+    mode: SpecScopeMode,
+    slots: &'a BTreeMap<String, usize>,
+    defined: &'a BTreeSet<String>,
+    bound_vars: Vec<String>,
+    depth: usize,
+}
+
+impl<'a> SpecParser<'a> {
+    fn peek(&self) -> Option<&SpecTok> {
+        self.tokens.get(self.pos)
+    }
+
+    fn next_tok(&mut self) -> Option<SpecTok> {
+        let tok = self.tokens.get(self.pos).cloned();
+        if tok.is_some() {
+            self.pos = self.pos.saturating_add(1);
+        }
+        tok
+    }
+
+    fn expect(&mut self, expected: &SpecTok, desc: &str) -> Result<(), AstError> {
+        match self.next_tok() {
+            Some(ref tok) if tok == expected => Ok(()),
+            Some(other) => Err(spec_err(
+                self.line_no,
+                format!("expected {desc} in spec annotation, got `{other:?}`"),
+            )),
+            None => Err(spec_err(
+                self.line_no,
+                format!("unexpected end of spec annotation; expected {desc}"),
+            )),
+        }
+    }
+
+    fn enter_depth(&mut self) -> Result<(), AstError> {
+        if self.depth >= MAX_SPEC_DEPTH {
+            return Err(coded_err(
+                "E_SW_SPEC_TOO_DEEP",
+                self.line_no,
+                format!("spec annotation nesting exceeds maximum {MAX_SPEC_DEPTH}"),
+            ));
+        }
+        self.depth = self.depth.saturating_add(1);
+        Ok(())
+    }
+
+    fn leave_depth(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
+    }
+
+    fn parse_pred(&mut self) -> Result<SpecPred, AstError> {
+        self.enter_depth()?;
+        let res = if matches!(self.peek(), Some(SpecTok::Forall)) {
+            self.next_tok();
+            let var = match self.next_tok() {
+                Some(SpecTok::Var(v)) => v,
+                other => {
+                    self.leave_depth();
+                    return Err(spec_err(
+                        self.line_no,
+                        format!("expected `%var` after `forall`, got `{other:?}`"),
+                    ));
+                }
+            };
+            if self.defined.contains(&var) || self.bound_vars.contains(&var) {
+                self.leave_depth();
+                return Err(coded_err(
+                    "E_SW_SPEC_SHADOW_VAR",
+                    self.line_no,
+                    format!("`forall` bound variable `{var}` shadows an in-scope variable"),
+                ));
+            }
+            if let Err(e) = self.expect(&SpecTok::In, "`in`") {
+                self.leave_depth();
+                return Err(e);
+            }
+            let lo = match self.parse_expr() {
+                Ok(v) => v,
+                Err(e) => { self.leave_depth(); return Err(e); }
+            };
+            if let Err(e) = self.expect(&SpecTok::DotDot, "`..`") {
+                self.leave_depth();
+                return Err(e);
+            }
+            let hi = match self.parse_expr() {
+                Ok(v) => v,
+                Err(e) => { self.leave_depth(); return Err(e); }
+            };
+            if let Err(e) = self.expect(&SpecTok::Colon, "`:`") {
+                self.leave_depth();
+                return Err(e);
+            }
+            self.bound_vars.push(var);
+            let body_res = self.parse_pred();
+            self.bound_vars.pop();
+            let body = match body_res {
+                Ok(b) => b,
+                Err(e) => { self.leave_depth(); return Err(e); }
+            };
+            Ok(SpecPred::ForallRange { lo, hi, body: Box::new(body) })
+        } else {
+            self.parse_implies()
+        };
+        self.leave_depth();
+        res
+    }
+
+    fn parse_implies(&mut self) -> Result<SpecPred, AstError> {
+        let lhs = self.parse_and()?;
+        if matches!(self.peek(), Some(SpecTok::Implies)) {
+            self.next_tok();
+            let rhs = self.parse_pred()?;
+            Ok(SpecPred::Implies(Box::new(lhs), Box::new(rhs)))
+        } else {
+            Ok(lhs)
+        }
+    }
+
+    fn parse_and(&mut self) -> Result<SpecPred, AstError> {
+        let mut lhs = self.parse_atom_pred()?;
+        while matches!(self.peek(), Some(SpecTok::AndAnd)) {
+            self.next_tok();
+            let rhs = self.parse_atom_pred()?;
+            lhs = SpecPred::And(Box::new(lhs), Box::new(rhs));
+        }
+        Ok(lhs)
+    }
+
+    fn next_is_expr_continuation(&self) -> bool {
+        matches!(
+            self.peek(),
+            Some(
+                SpecTok::EqEq
+                    | SpecTok::BangEq
+                    | SpecTok::Le
+                    | SpecTok::Lt
+                    | SpecTok::Ge
+                    | SpecTok::Gt
+                    | SpecTok::Plus
+                    | SpecTok::Minus
+                    | SpecTok::Star
+                    | SpecTok::Amp
+                    | SpecTok::Pipe
+                    | SpecTok::Caret
+                    | SpecTok::Shl
+                    | SpecTok::Shr
+            )
+        )
+    }
+
+    fn parse_range_pred(&mut self, kw: &str) -> Result<(SpecExpr, SpecExpr, SpecExpr), AstError> {
+        let base = self.parse_expr()?;
+        self.expect(&SpecTok::LBracket, &format!("`[` after `{kw}` base"))?;
+        let lo = self.parse_expr()?;
+        self.expect(&SpecTok::DotDot, "`..` in half-open interval")?;
+        let hi = self.parse_expr()?;
+        self.expect(&SpecTok::RParen, "`)` closing half-open interval `[lo..hi)`")?;
+        Ok((base, lo, hi))
+    }
+
+    fn parse_atom_pred(&mut self) -> Result<SpecPred, AstError> {
+        match self.peek() {
+            Some(SpecTok::WritesOnly) => {
+                self.next_tok();
+                let (base, lo, hi) = self.parse_range_pred("writes_only")?;
+                return Ok(SpecPred::WritesOnly { base, lo, hi });
+            }
+            Some(SpecTok::Preserved) => {
+                self.next_tok();
+                let (base, lo, hi) = self.parse_range_pred("preserved")?;
+                return Ok(SpecPred::Preserved { base, lo, hi });
+            }
+            Some(SpecTok::LParen) => {
+                let saved = self.pos;
+                self.next_tok();
+                if let Ok(inner) = self.parse_pred() {
+                    if matches!(self.peek(), Some(SpecTok::RParen)) {
+                        self.next_tok();
+                        if !self.next_is_expr_continuation() {
+                            return Ok(inner);
+                        }
+                    }
+                }
+                self.pos = saved;
+            }
+            _ => {}
+        }
+        let lhs = self.parse_expr()?;
+        let op = match self.next_tok() {
+            Some(SpecTok::EqEq) => SpecCmpOp::Eq,
+            Some(SpecTok::BangEq) => SpecCmpOp::Ne,
+            Some(SpecTok::Le) => SpecCmpOp::Ule,
+            Some(SpecTok::Lt) => SpecCmpOp::Ult,
+            Some(SpecTok::Ge) => SpecCmpOp::Uge,
+            Some(SpecTok::Gt) => SpecCmpOp::Ugt,
+            other => {
+                return Err(spec_err(
+                    self.line_no,
+                    format!("expected comparison operator (`==`, `!=`, `<=`, `<`, `>=`, `>`), got `{other:?}`"),
+                ));
+            }
+        };
+        let rhs = self.parse_expr()?;
+        Ok(SpecPred::Cmp { op, lhs, rhs })
+    }
+
+    fn parse_expr(&mut self) -> Result<SpecExpr, AstError> {
+        self.enter_depth()?;
+        let res = self.parse_bitor();
+        self.leave_depth();
+        res
+    }
+
+    fn parse_bitor(&mut self) -> Result<SpecExpr, AstError> {
+        let mut lhs = self.parse_bitxor()?;
+        while matches!(self.peek(), Some(SpecTok::Pipe)) {
+            self.next_tok();
+            let rhs = self.parse_bitxor()?;
+            lhs = SpecExpr::BinOp { op: SpecArithOp::Bor, lhs: Box::new(lhs), rhs: Box::new(rhs) };
+        }
+        Ok(lhs)
+    }
+
+    fn parse_bitxor(&mut self) -> Result<SpecExpr, AstError> {
+        let mut lhs = self.parse_bitand()?;
+        while matches!(self.peek(), Some(SpecTok::Caret)) {
+            self.next_tok();
+            let rhs = self.parse_bitand()?;
+            lhs = SpecExpr::BinOp { op: SpecArithOp::Bxor, lhs: Box::new(lhs), rhs: Box::new(rhs) };
+        }
+        Ok(lhs)
+    }
+
+    fn parse_bitand(&mut self) -> Result<SpecExpr, AstError> {
+        let mut lhs = self.parse_shift()?;
+        while matches!(self.peek(), Some(SpecTok::Amp)) {
+            self.next_tok();
+            let rhs = self.parse_shift()?;
+            lhs = SpecExpr::BinOp { op: SpecArithOp::Band, lhs: Box::new(lhs), rhs: Box::new(rhs) };
+        }
+        Ok(lhs)
+    }
+
+    fn parse_shift(&mut self) -> Result<SpecExpr, AstError> {
+        let mut lhs = self.parse_add()?;
+        loop {
+            let op = match self.peek() {
+                Some(SpecTok::Shl) => SpecArithOp::Shl,
+                Some(SpecTok::Shr) => SpecArithOp::Shr,
+                _ => break,
+            };
+            self.next_tok();
+            let rhs = self.parse_add()?;
+            lhs = SpecExpr::BinOp { op, lhs: Box::new(lhs), rhs: Box::new(rhs) };
+        }
+        Ok(lhs)
+    }
+
+    fn parse_add(&mut self) -> Result<SpecExpr, AstError> {
+        let mut lhs = self.parse_mul()?;
+        loop {
+            let op = match self.peek() {
+                Some(SpecTok::Plus) => SpecArithOp::Add,
+                Some(SpecTok::Minus) => SpecArithOp::Sub,
+                _ => break,
+            };
+            self.next_tok();
+            let rhs = self.parse_mul()?;
+            lhs = SpecExpr::BinOp { op, lhs: Box::new(lhs), rhs: Box::new(rhs) };
+        }
+        Ok(lhs)
+    }
+
+    fn parse_mul(&mut self) -> Result<SpecExpr, AstError> {
+        let mut lhs = self.parse_primary()?;
+        while matches!(self.peek(), Some(SpecTok::Star)) {
+            self.next_tok();
+            let rhs = self.parse_primary()?;
+            lhs = SpecExpr::BinOp { op: SpecArithOp::Mul, lhs: Box::new(lhs), rhs: Box::new(rhs) };
+        }
+        Ok(lhs)
+    }
+
+    fn parse_primary(&mut self) -> Result<SpecExpr, AstError> {
+        match self.next_tok() {
+            Some(SpecTok::LParen) => {
+                let inner = self.parse_expr()?;
+                self.expect(&SpecTok::RParen, "`)`")?;
+                Ok(inner)
+            }
+            Some(SpecTok::Ret) => match self.mode {
+                SpecScopeMode::Postcondition => Ok(SpecExpr::Ret),
+                SpecScopeMode::LoopInvariant => Err(coded_err(
+                    "E_SW_SPEC_INVALID_RET",
+                    self.line_no,
+                    "`ret` is only permitted inside `@post`, not inside `@inv`",
+                )),
+            },
+            Some(SpecTok::Int(v)) => Ok(SpecExpr::Imm(v)),
+            Some(SpecTok::Var(name)) => {
+                if let Some(pos_from_top) = self.bound_vars.iter().rev().position(|b| b == &name) {
+                    return Ok(SpecExpr::BoundVar(pos_from_top));
+                }
+                if !self.defined.contains(&name) {
+                    return Err(coded_err(
+                        "E_SW_SPEC_UNKNOWN_VAR",
+                        self.line_no,
+                        format!("spec annotation references out-of-scope variable `{name}`"),
+                    ));
+                }
+                let slot = self.slots.get(&name).copied().ok_or_else(|| {
+                    coded_err(
+                        "E_SW_SPEC_UNKNOWN_VAR",
+                        self.line_no,
+                        format!("spec annotation references undefined variable `{name}`"),
+                    )
+                })?;
+                Ok(SpecExpr::Slot(slot))
+            }
+            Some(SpecTok::MemLoad(snapshot, width)) => {
+                self.expect(&SpecTok::LBracket, "`[` after `mem.*`")?;
+                let first = self.parse_expr()?;
+                let (base, offset) = if matches!(self.peek(), Some(SpecTok::Comma)) {
+                    self.next_tok();
+                    let off = self.parse_expr()?;
+                    (first, off)
+                } else {
+                    match first {
+                        SpecExpr::BinOp { op: SpecArithOp::Add, lhs, rhs } => (*lhs, *rhs),
+                        other => (other, SpecExpr::Imm(0)),
+                    }
+                };
+                self.expect(&SpecTok::RBracket, "`]` closing memory read")?;
+                Ok(SpecExpr::MemLoad {
+                    snapshot,
+                    width,
+                    base: Box::new(base),
+                    offset: Box::new(offset),
+                })
+            }
+            other => Err(spec_err(
+                self.line_no,
+                format!("expected spec expression, got `{other:?}`"),
+            )),
+        }
+    }
+}
+
+/// Parse a first-order `@post` or `@inv` predicate expression against an explicit variable scope.
+pub fn parse_spec_pred(
+    raw: &str,
+    line_no: usize,
+    mode: SpecScopeMode,
+    slots: &BTreeMap<String, usize>,
+    defined: &BTreeSet<String>,
+) -> Result<SpecPred, AstError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(spec_err(line_no, "empty spec predicate"));
+    }
+    let tokens = lex_spec_tokens(trimmed, line_no)?;
+    if tokens.is_empty() {
+        return Err(spec_err(line_no, "empty spec predicate"));
+    }
+    let mut parser = SpecParser {
+        tokens,
+        pos: 0,
+        line_no,
+        mode,
+        slots,
+        defined,
+        bound_vars: Vec::new(),
+        depth: 0,
+    };
+    let pred = parser.parse_pred()?;
+    if let Some(trailing) = parser.peek() {
+        return Err(spec_err(
+            line_no,
+            format!("unexpected trailing token `{trailing:?}` in spec annotation"),
+        ));
+    }
+    Ok(pred)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BlockMode { TopLevel, IfThen, ClosedOnly }
 
@@ -140,6 +730,9 @@ struct SwParser<'a, R: CalleeLookup> {
     pos: usize,
     resolver: &'a R,
     entry_pre: StoreWorldEntryPre,
+    postconditions: Vec<PostAnnotation>,
+    loop_invariants: Vec<LoopInvariant>,
+    next_loop_idx: usize,
     slots: BTreeMap<String, usize>,
     defined: BTreeSet<String>,
     nesting_depth: usize,
@@ -168,6 +761,9 @@ impl<'a, R: CalleeLookup> SwParser<'a, R> {
             pos: 0,
             resolver,
             entry_pre: StoreWorldEntryPre::default(),
+            postconditions: Vec::new(),
+            loop_invariants: Vec::new(),
+            next_loop_idx: 0,
             slots: BTreeMap::new(),
             defined: BTreeSet::new(),
             nesting_depth: 0,
@@ -412,10 +1008,23 @@ impl<'a, R: CalleeLookup> SwParser<'a, R> {
 
     fn parse_program(&mut self) -> Result<StoreWorldSsaProgram, AstError> {
         let mut entry_pre = StoreWorldEntryPre::default();
+        let mut pending_posts: Vec<(usize, String)> = Vec::new();
         while let Some((line_no, line)) = self.lines.get(self.pos).cloned() {
             if let Some(rest) = line.strip_prefix("@pre ") {
                 Self::parse_pre_directive(&mut entry_pre, rest.trim(), line_no)?;
                 self.pos = self.pos.saturating_add(1);
+            } else if line == "@pre" {
+                return Err(parse_err(line_no, "empty `@pre` directive"));
+            } else if let Some(rest) = line.strip_prefix("@post ") {
+                if pending_posts.len() >= MAX_SPEC_ANNOTATIONS {
+                    return Err(spec_err(line_no, format!("too many `@post` annotations (cap {MAX_SPEC_ANNOTATIONS})")));
+                }
+                pending_posts.push((line_no, rest.trim().to_string()));
+                self.pos = self.pos.saturating_add(1);
+            } else if line == "@post" {
+                return Err(spec_err(line_no, "empty `@post` directive"));
+            } else if line == "@inv" || line.starts_with("@inv ") {
+                return Err(coded_err("E_SW_ORPHAN_INV", line_no, "`@inv` is only permitted immediately before a `for` loop"));
             } else {
                 break;
             }
@@ -423,6 +1032,16 @@ impl<'a, R: CalleeLookup> SwParser<'a, R> {
         self.entry_pre = entry_pre.clone();
 
         let (fn_name, arity) = self.parse_fn_header()?;
+        for (post_line, raw_post) in pending_posts {
+            let pred = parse_spec_pred(
+                &raw_post,
+                post_line,
+                SpecScopeMode::Postcondition,
+                &self.slots,
+                &self.defined,
+            )?;
+            self.postconditions.push(PostAnnotation { pred });
+        }
         let (stmts, ret_opt, _close) = self.parse_block(BlockMode::TopLevel)?;
         if let Some((trail_line, trailing)) = self.lines.get(self.pos) {
             return Err(coded_err(
@@ -448,6 +1067,8 @@ impl<'a, R: CalleeLookup> SwParser<'a, R> {
 
         Ok(StoreWorldSsaProgram {
             fn_name, arity, num_slots, frame_bytes, body, ret_slot, entry_pre,
+            postconditions: self.postconditions.clone(),
+            loop_invariants: self.loop_invariants.clone(),
             callees: self.callees.clone(),
             sw_callees: self.sw_callees.clone(),
             sw_imports: self.sw_imports.clone(),
@@ -486,20 +1107,50 @@ impl<'a, R: CalleeLookup> SwParser<'a, R> {
         let is_top_level = mode == BlockMode::TopLevel;
         let mut stmts = Vec::with_capacity(self.lines.len().saturating_sub(self.pos).min(64));
         let mut ret_slot: Option<usize> = None;
+        let mut pending_invs: Vec<(usize, String)> = Vec::new();
 
         while self.pos < self.lines.len() {
             let (line_no, line) = self.lines[self.pos].clone();
             self.pos = self.pos.saturating_add(1);
 
             if line == "}" {
+                if let Some((inv_line, _)) = pending_invs.first() {
+                    return Err(coded_err("E_SW_ORPHAN_INV", *inv_line, "`@inv` must be immediately followed by a `for` loop"));
+                }
                 return Ok((stmts, ret_slot, BlockClose::Brace));
             }
             if let Some(after_brace) = line.strip_prefix('}') {
+                if let Some((inv_line, _)) = pending_invs.first() {
+                    return Err(coded_err("E_SW_ORPHAN_INV", *inv_line, "`@inv` must be immediately followed by a `for` loop"));
+                }
                 let close = Self::parse_close_brace(mode, &line, after_brace.trim(), line_no)?;
                 return Ok((stmts, ret_slot, close));
             }
             if is_top_level && ret_slot.is_some() {
                 return Err(coded_err("E_SW_UNREACHABLE_AFTER_RET", line_no, format!("statement `{line}` after terminal `ret` is unreachable")));
+            }
+            if line == "@post" || line.starts_with("@post ") {
+                return Err(coded_err("E_SW_SPEC_MISPLACED", line_no, "`@post` is only permitted before the `fn` header"));
+            }
+            if line == "@inv" {
+                return Err(spec_err(line_no, "empty `@inv` directive"));
+            }
+            if let Some(rest) = line.strip_prefix("@inv ") {
+                let total = self.loop_invariants.len().saturating_add(pending_invs.len());
+                if total >= MAX_SPEC_ANNOTATIONS {
+                    return Err(spec_err(line_no, format!("too many `@inv` annotations (cap {MAX_SPEC_ANNOTATIONS})")));
+                }
+                pending_invs.push((line_no, rest.trim().to_string()));
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("for ") {
+                let invs = core::mem::take(&mut pending_invs);
+                let stmt = self.parse_for_stmt(rest, line_no, &mut stmts, invs)?;
+                stmts.push(stmt);
+                continue;
+            }
+            if let Some((inv_line, _)) = pending_invs.first() {
+                return Err(coded_err("E_SW_ORPHAN_INV", *inv_line, "`@inv` must be immediately followed by a `for` loop"));
             }
             if let Some(arg) = line.strip_prefix("ret ") {
                 if !is_top_level {
@@ -510,9 +1161,6 @@ impl<'a, R: CalleeLookup> SwParser<'a, R> {
                 return Err(parse_err(line_no, "`ret` requires a return operand"));
             } else if let Some(rest) = line.strip_prefix("if ") {
                 let stmt = self.parse_if_stmt(rest, line_no, &mut stmts)?;
-                stmts.push(stmt);
-            } else if let Some(rest) = line.strip_prefix("for ") {
-                let stmt = self.parse_for_stmt(rest, line_no, &mut stmts)?;
                 stmts.push(stmt);
             } else if line == "break_if" {
                 return Err(parse_err(line_no, "`break_if` requires a condition operand"));
@@ -716,7 +1364,13 @@ impl<'a, R: CalleeLookup> SwParser<'a, R> {
         Ok(StoreWorldStmt::IfNz { cond, then_body: Box::new(seq_sw_stmts(then_stmts)), else_body: Box::new(else_body) })
     }
 
-    fn parse_for_stmt(&mut self, rest: &str, line_no: usize, outer_stmts: &mut Vec<StoreWorldStmt>) -> Result<StoreWorldStmt, AstError> {
+    fn parse_for_stmt(
+        &mut self,
+        rest: &str,
+        line_no: usize,
+        outer_stmts: &mut Vec<StoreWorldStmt>,
+        pending_invs: Vec<(usize, String)>,
+    ) -> Result<StoreWorldStmt, AstError> {
         if self.nesting_depth >= MAX_SW_NESTING_DEPTH {
             return Err(coded_err("E_SW_NESTING_TOO_DEEP", line_no, format!("control-flow nesting depth exceeds maximum {MAX_SW_NESTING_DEPTH}")));
         }
@@ -733,6 +1387,23 @@ impl<'a, R: CalleeLookup> SwParser<'a, R> {
         if iter_slot == count_slot {
             self.defined = pre_defined;
             return Err(parse_err(line_no, "`for` iterator slot must differ from count slot"));
+        }
+        let loop_idx = self.next_loop_idx;
+        self.next_loop_idx = self.next_loop_idx.saturating_add(1);
+        for (inv_line, raw_inv) in pending_invs {
+            let pred = parse_spec_pred(
+                &raw_inv,
+                inv_line,
+                SpecScopeMode::LoopInvariant,
+                &self.slots,
+                &self.defined,
+            )?;
+            self.loop_invariants.push(LoopInvariant {
+                loop_idx,
+                iter_slot,
+                count_slot,
+                pred,
+            });
         }
         self.nesting_depth = self.nesting_depth.saturating_add(1);
         self.loop_depth = self.loop_depth.saturating_add(1);
@@ -763,4 +1434,202 @@ pub fn parse_store_world_ssa_with_resolver<R: CalleeLookup>(
 /// Parse a leaf `StoreWorld` `.nssa` source string (zero external `call`/`call_sw` edges).
 pub fn parse_store_world_ssa(src: &str) -> Result<StoreWorldSsaProgram, AstError> {
     parse_store_world_ssa_with_resolver(src, &EmptyCalleeResolver)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::merkle::compute_spec_annotations_blake3;
+
+    #[test]
+    fn mem_fill_annotated_matches_unannotated_hash_and_parses_structured_spec() {
+        let plain = include_str!("../../../fixtures/pilot/mem_fill.nssa");
+        let annotated = include_str!("../../../fixtures/pilot/mem_fill_annotated.nssa");
+        let p_plain = parse_store_world_ssa(plain).expect("parse mem_fill.nssa");
+        let p_ann = parse_store_world_ssa(annotated).expect("parse mem_fill_annotated.nssa");
+
+        assert_eq!(p_plain.ssa_blake3(), p_ann.ssa_blake3(), "annotations must not alter executable ssa_blake3");
+        assert_eq!(p_plain.body(), p_ann.body(), "annotations must not alter executable body AST");
+        assert!(p_plain.postconditions().is_empty());
+        assert!(p_plain.loop_invariants().is_empty());
+        assert_eq!(p_ann.postconditions().len(), 3);
+        assert_eq!(p_ann.loop_invariants().len(), 3);
+
+        assert_eq!(
+            p_ann.postconditions()[0].pred,
+            SpecPred::Cmp {
+                op: SpecCmpOp::Eq,
+                lhs: SpecExpr::Ret,
+                rhs: SpecExpr::Slot(2),
+            }
+        );
+        assert_eq!(
+            p_ann.postconditions()[1].pred,
+            SpecPred::ForallRange {
+                lo: SpecExpr::Imm(0),
+                hi: SpecExpr::Slot(2),
+                body: Box::new(SpecPred::Cmp {
+                    op: SpecCmpOp::Eq,
+                    lhs: SpecExpr::MemLoad {
+                        snapshot: SpecMemSnapshot::Current,
+                        width: LoadWidth::U8,
+                        base: Box::new(SpecExpr::Slot(1)),
+                        offset: Box::new(SpecExpr::BoundVar(0)),
+                    },
+                    rhs: SpecExpr::BinOp {
+                        op: SpecArithOp::Band,
+                        lhs: Box::new(SpecExpr::Slot(3)),
+                        rhs: Box::new(SpecExpr::Imm(255)),
+                    },
+                }),
+            }
+        );
+        assert_eq!(
+            p_ann.postconditions()[2].pred,
+            SpecPred::WritesOnly {
+                base: SpecExpr::Slot(1),
+                lo: SpecExpr::Imm(0),
+                hi: SpecExpr::Slot(2),
+            }
+        );
+        for inv in p_ann.loop_invariants() {
+            assert_eq!(inv.loop_idx, 0);
+            assert_eq!(inv.count_slot, 2);
+            assert_eq!(inv.iter_slot, 6);
+        }
+        assert_eq!(
+            p_ann.loop_invariants()[0].pred,
+            SpecPred::Cmp {
+                op: SpecCmpOp::Ule,
+                lhs: SpecExpr::Slot(6),
+                rhs: SpecExpr::Slot(2),
+            }
+        );
+    }
+
+    #[test]
+    fn spec_annotations_digest_is_alpha_invariant_and_tamper_sensitive() {
+        let src_a = r#"
+@pre readable_const 0 8
+@post ret == %len && (forall %j in 0..%len: mem.u8[%out + %j] == (%val & 0xff))
+@post preserved %ro[0..8)
+fn f_a(buf.u8 %ro, buf.u8 %out, %len: i64, %val: i64) -> i64 {
+  %m = const 255
+  %b = i64.and %val, %m
+  @inv %i <= %len
+  @inv forall %k in 0..%i: mem.u8[%out + %k] == %b
+  for %i in 0..%len {
+    buf.store.u8 %out, %i, %b
+  }
+  ret %len
+}
+"#;
+        let src_b = r#"
+@pre readable_const 0 8
+@post ret == %n && (forall %idx in 0..%n: mem.u8[%dst + %idx] == (%v & 255))
+@post preserved %hdr[0..8)
+fn f_renamed(buf.u8 %hdr, buf.u8 %dst, %n: i64, %v: i64) -> i64 {
+  %mask = const 0xff
+  %fill = i64.and %v, %mask
+  @inv %t <= %n
+  @inv forall %q in 0..%t: mem.u8[%dst + %q] == %fill
+  for %t in 0..%n {
+    buf.store.u8 %dst, %t, %fill
+  }
+  ret %n
+}
+"#;
+        let src_tampered = src_a.replace("0xff", "0xfe");
+        let pa = parse_store_world_ssa(src_a).expect("parse a");
+        let pb = parse_store_world_ssa(src_b).expect("parse b");
+        let pt = parse_store_world_ssa(&src_tampered).expect("parse tampered");
+
+        let da = compute_spec_annotations_blake3(pa.postconditions(), pa.loop_invariants()).expect("da");
+        let db = compute_spec_annotations_blake3(pb.postconditions(), pb.loop_invariants()).expect("db");
+        let dt = compute_spec_annotations_blake3(pt.postconditions(), pt.loop_invariants()).expect("dt");
+
+        assert_eq!(da, db, "alpha-renamed variables and quantifier binders must keep identical spec digest");
+        assert_ne!(da, dt, "mutating @post constant must change spec digest");
+    }
+
+    #[test]
+    fn spec_annotations_fail_closed_on_malformed_and_misplaced_syntax() {
+        let cases: &[(&str, &str)] = &[
+            (
+                "@post\nfn f(%x: i64) -> i64 {\n  ret %x\n}\n",
+                "E_SW_SPEC_PARSE",
+            ),
+            (
+                "@post ret == %x extra_tok\nfn f(%x: i64) -> i64 {\n  ret %x\n}\n",
+                "E_SW_SPEC_PARSE",
+            ),
+            (
+                "@post ret == %missing\nfn f(%x: i64) -> i64 {\n  ret %x\n}\n",
+                "E_SW_SPEC_UNKNOWN_VAR",
+            ),
+            (
+                "@post forall %x in 0..10: %x < 10\nfn f(%x: i64) -> i64 {\n  ret %x\n}\n",
+                "E_SW_SPEC_SHADOW_VAR",
+            ),
+            (
+                "@inv %x == 0\nfn f(%x: i64) -> i64 {\n  ret %x\n}\n",
+                "E_SW_ORPHAN_INV",
+            ),
+            (
+                "fn f(%x: i64) -> i64 {\n  @post ret == %x\n  ret %x\n}\n",
+                "E_SW_SPEC_MISPLACED",
+            ),
+            (
+                "fn f(%x: i64) -> i64 {\n  @inv\n  for %i in 0..%x {\n  }\n  ret %x\n}\n",
+                "E_SW_SPEC_PARSE",
+            ),
+            (
+                "fn f(%x: i64) -> i64 {\n  @inv ret == %x\n  for %i in 0..%x {\n  }\n  ret %x\n}\n",
+                "E_SW_SPEC_INVALID_RET",
+            ),
+            (
+                "fn f(%x: i64) -> i64 {\n  @inv %x <= 10\n  %y = const 1\n  ret %y\n}\n",
+                "E_SW_ORPHAN_INV",
+            ),
+            (
+                "fn f(%x: i64) -> i64 {\n  @inv %i <= %x\n  ret %x\n}\n",
+                "E_SW_ORPHAN_INV",
+            ),
+            (
+                "fn f(%x: i64) -> i64 {\n  @inv %not_yet_defined == 0\n  for %i in 0..%x {\n    %not_yet_defined = const 0\n  }\n  ret %x\n}\n",
+                "E_SW_SPEC_UNKNOWN_VAR",
+            ),
+            (
+                "@post writes_only %p[0..%n]\nfn f(buf.u8 %p, %n: i64) -> i64 {\n  ret %n\n}\n",
+                "E_SW_SPEC_PARSE",
+            ),
+            (
+                "@post old.mem.u128[%p + 0] == 0\nfn f(buf.u8 %p) -> i64 {\n  ret 0\n}\n",
+                "E_SW_SPEC_PARSE",
+            ),
+        ];
+        for &(src, expected_code) in cases {
+            let err = parse_store_world_ssa(src)
+                .expect_err(&format!("expected failure `{expected_code}` for:\n{src}"));
+            assert_eq!(
+                err.code, expected_code,
+                "wrong error code for:\n{src}\ngot: {err}"
+            );
+        }
+
+        // Deep nesting > MAX_SPEC_DEPTH must fail closed with E_SW_SPEC_TOO_DEEP.
+        let mut deep = String::from("@post ");
+        for _ in 0..40 {
+            deep.push('(');
+        }
+        deep.push_str("ret == %x");
+        for _ in 0..40 {
+            deep.push(')');
+        }
+        deep.push_str("\nfn f(%x: i64) -> i64 {\n  ret %x\n}\n");
+        assert_eq!(
+            parse_store_world_ssa(&deep).expect_err("deep spec must fail").code,
+            "E_SW_SPEC_TOO_DEEP"
+        );
+    }
 }

@@ -1,0 +1,18 @@
+// Annotated writable-output pilot kernel for the `@post` / `@inv` VC-generation spike.
+// Identical executable NSSA body to `fixtures/pilot/mem_fill.nssa` (same `ssa_blake3`),
+// augmented with optional first-order `@post` postconditions and `@inv` loop invariants.
+@pre readable_const 0 8
+@post ret == %len
+@post forall %j in 0..%len: mem.u8[%out + %j] == (%val & 255)
+@post writes_only %out[0..%len)
+fn noble_mem_fill(buf.u8 %ro, buf.u8 %out, %len: i64, %val: i64) -> i64 {
+  %c255 = const 255
+  %byte = i64.and %val, %c255
+  @inv %i <= %len
+  @inv forall %j in 0..%i: mem.u8[%out + %j] == %byte
+  @inv writes_only %out[0..%i)
+  for %i in 0..%len {
+    buf.store.u8 %out, %i, %byte
+  }
+  ret %len
+}
