@@ -13,8 +13,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use noble_iroh_store::core::{
-    AbiId, AdmissionVerdict, AdmissionVerifierPort, AuthorId, Blake3Hex32, ContractId, ImplBundle,
-    ImplBundleParams, InMemorySlotTable, IsaTarget, SlotTablePort, SpecId, WorldStoreSyncEngine,
+    AbiId, AdmissionVerdict, AdmissionVerifierPort, AuthorId, ContractId, ImplBundle,
+    ImplBundleParams, IsaTarget, SlotTablePort, SpecId, WorldStoreSyncEngine,
 };
 use noble_iroh_store::disk_store::{
     gc_unreferenced_blobs, write_file_atomic_nofollow, DataDirLayout, DiskBlobStore, DiskDocIndex,
@@ -23,8 +23,8 @@ use noble_iroh_store::fs_slot::{run_watch_sync_bounded, AtomicFsSlotTable};
 use noble_iroh_store::gossip_mesh::{GossipMeshConfig, GossipMeshNode, PeerExchangePolicy};
 use noble_iroh_store::iroh_transport::{IrohPeerNode, IrohRemoteClient};
 use noble_iroh_store::witness_adapter::{
-    NpkgPubkeySource, NpkgWitnessConfig, PackageSoWitnessConfig, SubprocessNpkgVerifier,
-    SubprocessPackageSoVerifier, SubprocessWitnessVerifier, WitnessCheckConfig,
+    AdapterAvailability, NpkgPubkeySource, NpkgWitnessConfig, PackageSoWitnessConfig,
+    SubprocessNpkgVerifier, SubprocessPackageSoVerifier, SubprocessWitnessVerifier,
 };
 
 fn print_usage() {
@@ -35,7 +35,7 @@ fn print_usage() {
            publish      Build a self-consistent ImplBundle JSON from artifact + witness files\n\
            serve        Bind a real Iroh QUIC peer serving an ImplBundle (default --verify-mode npkg)\n\
            admit        Verify a local ImplBundle via noble-witness-check (default --verify-mode npkg) and optionally install into --out-dir\n\
-           sync         Connect to a remote Iroh QUIC peer, verify via noble-witness-check, and report slot admission\n\
+           sync         (QUARANTINED / UNAVAILABLE) Legacy Option B sync path; fails closed until consumer-owned certification lands\n\
            pull         Pull candidates for --abi-id from --peer over Iroh QUIC, verify via --witness-bin (default --verify-mode npkg), and atomically hot-swap into --out-dir\n\
            watch-sync   Bounded polling/sync loop over Iroh QUIC hot-swapping strictly improving verified implementations into --out-dir (default --verify-mode npkg)\n\
            daemon       Long-running persistent multi-hop Iroh QUIC gossip + world-store daemon (default --verify-mode npkg)\n\
@@ -44,9 +44,19 @@ fn print_usage() {
          Verification Modes (--verify-mode):\n\
            npkg         (DEFAULT) `noble-witness-check verify-npkg --require-replayed`\n\
            package-so   `noble-witness-check verify-package-so --require-replayed`\n\
-           option-b     `noble-witness-check verify-option-b-export --live-replay`\n",
+           option-b     (QUARANTINED / UNAVAILABLE) Rejected fail-closed with E_STORE_OPTION_B_ADAPTER_QUARANTINED\n",
         env!("CARGO_PKG_VERSION")
     );
+}
+
+fn option_b_quarantine_error() -> String {
+    match SubprocessWitnessVerifier::availability() {
+        AdapterAvailability::Quarantined { code, reason } => format!("{code}: {reason}"),
+        AdapterAvailability::Available => {
+            "E_STORE_OPTION_B_ADAPTER_QUARANTINED: Option B store adapter is unavailable"
+                .to_string()
+        }
+    }
 }
 
 fn req_flag(args: &[String], flag: &str) -> Result<String, String> {
@@ -212,69 +222,8 @@ async fn cmd_serve(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-async fn cmd_sync(args: &[String]) -> Result<(), String> {
-    let peer_addr_json = req_flag(args, "--peer-addr-json")?;
-    let peer_addr: iroh::EndpointAddr = serde_json::from_str(&peer_addr_json)
-        .map_err(|e| format!("invalid --peer-addr-json: {e}"))?;
-    let abi_id = AbiId::parse_hex(&req_flag(args, "--abi-id")?).map_err(|e| e.to_string())?;
-
-    let witness_bin = PathBuf::from(
-        opt_flag(args, "--witness-check-bin").unwrap_or_else(|| "noble-witness-check".to_string()),
-    );
-    let manifest_path = PathBuf::from(req_flag(args, "--manifest")?);
-    let lms_pubkey_hex = req_flag(args, "--lms-pubkey-hex")?;
-    let target_theorem = req_flag(args, "--target-theorem")?;
-    let artifact_def = req_flag(args, "--artifact-def")?;
-    let candidate_ssa_blake3 = req_flag(args, "--candidate-ssa-blake3")?;
-    let expected_prop_merkle = req_flag(args, "--expected-prop-merkle")?;
-    let lean_bin = opt_flag(args, "--lean-bin").map(PathBuf::from);
-    let timeout_ms: u64 = opt_flag(args, "--timeout-ms")
-        .unwrap_or_else(|| "60000".to_string())
-        .parse()
-        .map_err(|e| format!("invalid --timeout-ms: {e}"))?;
-    let staging_dir = PathBuf::from(
-        opt_flag(args, "--staging-dir").unwrap_or_else(|| ".noble-iroh-staging".to_string()),
-    );
-
-    let client = IrohRemoteClient::bind_loopback(vec![peer_addr])
-        .await
-        .map_err(|e| e.to_string())?;
-    let verifier = SubprocessWitnessVerifier::new(WitnessCheckConfig {
-        binary_path: witness_bin,
-        manifest_path,
-        lms_pubkey_hex,
-        target_theorem,
-        artifact_def,
-        candidate_ssa_blake3,
-        expected_prop_merkle,
-        lean_bin,
-        timeout_ms,
-        staging_dir,
-    });
-
-    let mut engine = WorldStoreSyncEngine::new();
-    engine.subscribe(abi_id.clone());
-    let mut slots = InMemorySlotTable::new();
-
-    let report = engine
-        .sync_once(&client, &client, &verifier, &mut slots)
-        .map_err(|e| e.to_string())?;
-    client.close().await;
-
-    let active_artifact = slots
-        .current_slot(&abi_id)
-        .map(|s| s.artifact_blake3().to_hex());
-    let out = serde_json::json!({
-        "status": "sync_complete",
-        "subscribed_abis": report.subscribed_abis,
-        "candidates_seen": report.candidates_seen,
-        "installed_or_swapped": report.installed_or_swapped,
-        "retained_current": report.retained_current,
-        "rejected": report.rejected,
-        "active_artifact_blake3": active_artifact
-    });
-    println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
-    Ok(())
+async fn cmd_sync(_args: &[String]) -> Result<(), String> {
+    Err(option_b_quarantine_error())
 }
 
 fn parse_peer_addr(raw: &str) -> Result<iroh::EndpointAddr, String> {
@@ -298,53 +247,10 @@ fn parse_peer_addr(raw: &str) -> Result<iroh::EndpointAddr, String> {
     Ok(iroh::EndpointAddr::new(id))
 }
 
-fn build_witness_config_from_args(
-    args: &[String],
-    witness_bin_flag: &str,
-) -> Result<WitnessCheckConfig, String> {
-    let witness_bin = PathBuf::from(
-        opt_flag(args, witness_bin_flag)
-            .or_else(|| opt_flag(args, "--witness-check-bin"))
-            .unwrap_or_else(|| "noble-witness-check".to_string()),
-    );
-    let manifest_path = PathBuf::from(
-        opt_flag(args, "--manifest").unwrap_or_else(|| "manifest.json".to_string()),
-    );
-    let zero_hex = Blake3Hex32::of_bytes(b"unspecified").to_hex();
-    let lms_pubkey_hex = opt_flag(args, "--lms-pubkey-hex").unwrap_or_else(|| "00".repeat(32));
-    let target_theorem = opt_flag(args, "--target-theorem").unwrap_or_else(|| "target".to_string());
-    let artifact_def = opt_flag(args, "--artifact-def").unwrap_or_else(|| "artifact".to_string());
-    let candidate_ssa_blake3 =
-        opt_flag(args, "--candidate-ssa-blake3").unwrap_or_else(|| zero_hex.clone());
-    let expected_prop_merkle = opt_flag(args, "--expected-prop-merkle").unwrap_or(zero_hex);
-    let lean_bin = opt_flag(args, "--lean-bin").map(PathBuf::from);
-    let timeout_ms: u64 = opt_flag(args, "--timeout-ms")
-        .unwrap_or_else(|| "60000".to_string())
-        .parse()
-        .map_err(|e| format!("invalid --timeout-ms: {e}"))?;
-    let staging_dir = PathBuf::from(
-        opt_flag(args, "--staging-dir").unwrap_or_else(|| ".noble-iroh-staging".to_string()),
-    );
-
-    Ok(WitnessCheckConfig {
-        binary_path: witness_bin,
-        manifest_path,
-        lms_pubkey_hex,
-        target_theorem,
-        artifact_def,
-        candidate_ssa_blake3,
-        expected_prop_merkle,
-        lean_bin,
-        timeout_ms,
-        staging_dir,
-    })
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum VerifyMode {
     Npkg,
     PackageSo,
-    OptionB,
 }
 
 impl VerifyMode {
@@ -352,7 +258,6 @@ impl VerifyMode {
         match self {
             Self::Npkg => "npkg",
             Self::PackageSo => "package-so",
-            Self::OptionB => "option-b",
         }
     }
 }
@@ -362,9 +267,9 @@ fn parse_verify_mode(args: &[String]) -> Result<VerifyMode, String> {
     match mode.as_str() {
         "npkg" => Ok(VerifyMode::Npkg),
         "package-so" => Ok(VerifyMode::PackageSo),
-        "option-b" => Ok(VerifyMode::OptionB),
+        "option-b" => Err(option_b_quarantine_error()),
         other => Err(format!(
-            "unsupported --verify-mode `{other}` (expected `npkg`, `package-so`, or `option-b`)"
+            "unsupported --verify-mode `{other}` (expected `npkg` or `package-so`; `option-b` is quarantined)"
         )),
     }
 }
@@ -372,7 +277,6 @@ fn parse_verify_mode(args: &[String]) -> Result<VerifyMode, String> {
 enum CliVerifier {
     Npkg(SubprocessNpkgVerifier),
     PackageSo(SubprocessPackageSoVerifier),
-    OptionB(SubprocessWitnessVerifier),
 }
 
 impl AdmissionVerifierPort for CliVerifier {
@@ -380,7 +284,6 @@ impl AdmissionVerifierPort for CliVerifier {
         match self {
             Self::Npkg(v) => v.verify_bundle(bundle),
             Self::PackageSo(v) => v.verify_bundle(bundle),
-            Self::OptionB(v) => v.verify_bundle(bundle),
         }
     }
 }
@@ -437,13 +340,6 @@ fn build_cli_verifier(args: &[String], default_staging: PathBuf) -> Result<(Veri
                 timeout_ms,
                 staging_dir,
             }))
-        }
-        VerifyMode::OptionB => {
-            let mut cfg = build_witness_config_from_args(args, "--witness-bin")?;
-            if opt_flag(args, "--staging-dir").is_none() {
-                cfg.staging_dir = default_staging;
-            }
-            CliVerifier::OptionB(SubprocessWitnessVerifier::new(cfg))
         }
         VerifyMode::PackageSo => {
             let binary_path = PathBuf::from(

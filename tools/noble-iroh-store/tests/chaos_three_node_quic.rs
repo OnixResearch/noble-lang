@@ -2,18 +2,19 @@
 //! Live 3-Node Adversarial Iroh 1.5.0 QUIC Chaos & `watch-sync` Resilience Suite.
 //!
 //! Strictly outside Noble's TCB. Exercises real loopback `iroh::Endpoint` QUIC nodes,
-//! `SubprocessWitnessVerifier` across an explicit OS process boundary, `AtomicFsSlotTable`,
+//! `SubprocessNpkgVerifier` across an explicit OS process boundary, `AtomicFsSlotTable`,
 //! and bounded `watch-sync` loops under four adversarial scenarios:
-//! 1. Byzantine peer flood (`cost=1` forged/unreplayed/tampered/duplicate-key/oversized)
-//!    concurrently with an honest verified upgrade (`cost=40` vs active `cost=100`).
-//! 2. Monotonicity under concurrent downgrade attempts across 3 peers (`cost=80`, `cost=60`,
-//!    and equal-cost tie `cost=40` must never silently downgrade active `cost=40`).
+//! 1. Byzantine peer flood (`stack=8` forged/unreplayed/tampered/duplicate-key/oversized)
+//!    concurrently with an honest verified upgrade (`stack=64` vs active `stack=128`).
+//! 2. Monotonicity under concurrent downgrade attempts across 3 peers (`stack=128`, `stack=96`,
+//!    `stack=256`, and equal-rank tie `stack=64` must never silently downgrade active `stack=64`).
 //! 3. Crash-recovery & torn-slot resilience (orphan `.tmp.*` files and truncated `.slot.json`
 //!    recovery + live QUIC healing without split-brain or data corruption).
 //! 4. Multi-ABI isolation (two distinct `abi_id`s sharing one `AtomicFsSlotTable` directory
 //!    under concurrent updates, Byzantine floods, and cross-ABI key confusion attacks).
 
 use std::fs;
+use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -26,7 +27,10 @@ use noble_iroh_store::core::{
 };
 use noble_iroh_store::fs_slot::{run_watch_sync_bounded, AtomicFsSlotTable};
 use noble_iroh_store::iroh_transport::{IrohPeerNode, IrohRemoteClient};
-use noble_iroh_store::witness_adapter::{SubprocessWitnessVerifier, WitnessCheckConfig};
+use noble_iroh_store::witness_adapter::{
+    NpkgPubkeySource, NpkgWitnessConfig, SubprocessNpkgVerifier, NPKG_PINNED_STEP_BOUND,
+    NPKG_WITNESS_SCHEMA,
+};
 
 static CHAOS_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -41,38 +45,81 @@ fn make_chaos_temp_dir(label: &str) -> PathBuf {
     dir
 }
 
-/// Write a deterministic mock `noble-witness-check` executable modeling the strict
-/// subprocess admission boundary (`MODE:VERIFIED`, `MODE:UNREPLAYED`, `MODE:TAMPERED_HASH`,
-/// and `MODE:FORGED_REJECT`).
-fn write_chaos_witness_checker(dir: &Path) -> PathBuf {
-    let script_path = dir.join("chaos-mock-noble-witness-check.sh");
-    let script = r#"#!/usr/bin/env bash
+fn register_chaos_case(
+    catalog_path: &Path,
+    tag: &str,
+    mode: &str,
+    bundle: &ImplBundle,
+    proven_stack: u64,
+) {
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(catalog_path)
+        .expect("open chaos catalog");
+    writeln!(
+        file,
+        "{tag}|{mode}|{}|{}|{}|{}|{proven_stack}",
+        bundle.artifact_blake3().to_hex(),
+        bundle.spec_id().to_hex(),
+        bundle.contract_id().to_hex(),
+        bundle.abi_id().to_hex(),
+    )
+    .expect("append chaos catalog");
+}
+
+/// Write a deterministic mock `noble-witness-check verify-npkg` executable modeling the strict
+/// subprocess admission boundary (`VERIFIED`, `UNREPLAYED`, `TAMPERED_HASH`, `FORGED_REJECT`).
+fn write_chaos_npkg_checker(dir: &Path, catalog_path: &Path) -> PathBuf {
+    let script_path = dir.join("chaos-mock-noble-witness-check-npkg.sh");
+    let hdr = Blake3Hex32::of_bytes(b"chaos-hdr").to_hex();
+    let art = Blake3Hex32::of_bytes(b"chaos-art").to_hex();
+    let so = Blake3Hex32::of_bytes(b"chaos-so").to_hex();
+    let txt = Blake3Hex32::of_bytes(b"chaos-txt").to_hex();
+    let script = format!(
+        r#"#!/usr/bin/env bash
 set -euo pipefail
-NDJSON=""
-ART_HASH=""
+SUB="$1"; shift
+if [ "$SUB" != "verify-npkg" ]; then exit 2; fi
+NPKG=""
+REQ=0
 while [ $# -gt 0 ]; do
   case "$1" in
-    --ndjson) NDJSON="$2"; shift 2 ;;
-    --artifact-blake3) ART_HASH="$2"; shift 2 ;;
+    --npkg) NPKG="$2"; shift 2 ;;
+    --require-replayed) REQ=1; shift 1 ;;
     *) shift 1 ;;
   esac
 done
-CONTENT="$(cat -- "$NDJSON")"
-if echo "$CONTENT" | grep -q "MODE:UNREPLAYED"; then
-  printf '{"status":"format_validated_unreplayed","admitted":false,"verified":false,"live_replayed":false,"independent_kernel_verified":false,"artifact_blake3":"%s"}\n' "$ART_HASH"
-  exit 0
+if [ -z "$NPKG" ] || [ "$REQ" -ne 1 ]; then exit 2; fi
+TAG="$(head -n 1 "$NPKG" | tr -cd 'A-Za-z0-9_:-')"
+ROW="$(grep -E "^${{TAG}}\|" "{catalog}" | head -n 1 || true)"
+if [ -z "$ROW" ]; then
+  echo '{{"status":"rejected","admitted":false,"verified":false}}'
+  exit 1
 fi
-if echo "$CONTENT" | grep -q "MODE:TAMPERED_HASH"; then
-  printf '{"status":"verified","verification_depth":"spec_verified","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"artifact_blake3":"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"}\n'
-  exit 0
-fi
-if echo "$CONTENT" | grep -q "MODE:VERIFIED"; then
-  printf '{"status":"verified","verification_depth":"spec_verified","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"artifact_blake3":"%s","verification_mode":"triple_kernel_live_replayed","export_blake3":"2222222222222222222222222222222222222222222222222222222222222222"}\n' "$ART_HASH"
-  exit 0
-fi
-echo '{"status":"rejected","admitted":false,"verified":false,"live_replayed":false,"independent_kernel_verified":false,"artifact_blake3":""}'
-exit 1
-"#;
+IFS='|' read -r _TAG MODE B3 SPEC CONTRACT ABI STACK <<< "$ROW"
+case "$MODE" in
+  UNREPLAYED)
+    printf '{{"schema":"{schema}","status":"verified_static_unreplayed","admitted":true,"verified":true,"live_replayed":false,"independent_kernel_verified":false,"unverified_text_bytes":0,"wx_clean":true,"npkg_blake3":"%s","header_blake3":"{hdr}","spec_id":"%s","contract_id":"%s","abi_id":"%s","artifact_blake3":"{art}","so_blake3":"{so}","exec_text_blake3":"{txt}","exec_text_off":4096,"exec_text_len":4096,"exported_symbol_count":2,"verified_symbol_count":2,"symbols":[],"symbol_receipts":null}}\n' "$B3" "$SPEC" "$CONTRACT" "$ABI"
+    exit 0
+    ;;
+  TAMPERED_HASH)
+    printf '{{"schema":"{schema}","status":"verified_live_replayed","verification_depth":"spec_verified","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"unverified_text_bytes":0,"wx_clean":true,"npkg_blake3":"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff","header_blake3":"{hdr}","spec_id":"%s","contract_id":"%s","abi_id":"%s","artifact_blake3":"{art}","so_blake3":"{so}","exec_text_blake3":"{txt}","exec_text_off":4096,"exec_text_len":4096,"exported_symbol_count":2,"verified_symbol_count":2,"symbols":[{{"name":"k","stack_bound_bytes":%s}}],"symbol_receipts":{{"exported_symbol_count":2,"verified_symbol_count":2,"all_exported_symbols_bound":true,"live_replayed":true}}}}\n' "$SPEC" "$CONTRACT" "$ABI" "$STACK"
+    exit 0
+    ;;
+  VERIFIED)
+    printf '{{"schema":"{schema}","status":"verified_live_replayed","verification_depth":"spec_verified","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"unverified_text_bytes":0,"wx_clean":true,"npkg_blake3":"%s","header_blake3":"{hdr}","spec_id":"%s","contract_id":"%s","abi_id":"%s","artifact_blake3":"{art}","so_blake3":"{so}","exec_text_blake3":"{txt}","exec_text_off":4096,"exec_text_len":4096,"exported_symbol_count":2,"verified_symbol_count":2,"symbols":[{{"name":"k","stack_bound_bytes":%s}}],"symbol_receipts":{{"exported_symbol_count":2,"verified_symbol_count":2,"all_exported_symbols_bound":true,"live_replayed":true}}}}\n' "$B3" "$SPEC" "$CONTRACT" "$ABI" "$STACK"
+    exit 0
+    ;;
+  *)
+    echo '{{"status":"rejected","admitted":false,"verified":false}}'
+    exit 1
+    ;;
+esac
+"#,
+        catalog = catalog_path.display(),
+        schema = NPKG_WITNESS_SCHEMA,
+    );
     fs::write(&script_path, script).expect("write chaos witness checker");
     let mut perms = fs::metadata(&script_path).expect("metadata").permissions();
     perms.set_mode(0o755);
@@ -80,39 +127,46 @@ exit 1
     script_path
 }
 
-fn make_verifier(work_dir: &Path, checker_bin: PathBuf) -> SubprocessWitnessVerifier {
-    SubprocessWitnessVerifier::new(WitnessCheckConfig {
+fn make_verifier(work_dir: &Path, checker_bin: PathBuf) -> SubprocessNpkgVerifier {
+    SubprocessNpkgVerifier::new(NpkgWitnessConfig {
         binary_path: checker_bin,
-        manifest_path: work_dir.join("manifest.json"),
-        lms_pubkey_hex: "00".repeat(32),
-        target_theorem: "cnsa2_chaos_target_thm".to_string(),
-        artifact_def: "cnsa2_chaos_artifact_def".to_string(),
-        candidate_ssa_blake3: Blake3Hex32::of_bytes(b"chaos-ssa").to_hex(),
-        expected_prop_merkle: Blake3Hex32::of_bytes(b"chaos-prop").to_hex(),
+        pubkey: NpkgPubkeySource::PubkeyHex("aa".repeat(56)),
+        manifest_path: None,
+        symbol_receipts_path: None,
+        symbol_exports_dir: None,
         lean_bin: None,
+        nanoda_bin: None,
+        con_ron_bin: None,
+        leanchecker_paranoid_bin: None,
         timeout_ms: 10_000,
         staging_dir: work_dir.join("staging"),
     })
 }
 
-fn build_bundle(
+fn build_tagged_bundle(
+    catalog_path: &Path,
+    tag: &str,
+    mode: &str,
     abi_id: &AbiId,
     step_bound: u64,
     stack_bytes: u64,
-    artifact: &[u8],
-    witness_mode: &str,
+    payload_suffix: &[u8],
 ) -> ImplBundle {
-    ImplBundle::build(ImplBundleParams {
+    let mut artifact = format!("{tag}\n").into_bytes();
+    artifact.extend_from_slice(payload_suffix);
+    let bundle = ImplBundle::build(ImplBundleParams {
         spec_id: SpecId::from_digest(Blake3Hex32::of_bytes(b"chaos-spec")),
         contract_id: ContractId::from_digest(Blake3Hex32::of_bytes(b"chaos-contract")),
         abi_id: abi_id.clone(),
         isa_required: IsaTarget::X86_64Avx512,
         claimed_step_bound: step_bound,
         claimed_stack_bytes: stack_bytes,
-        artifact_bytes: artifact.to_vec(),
-        witness_payload: format!("{{\"mode\":\"{witness_mode}\"}}"),
+        artifact_bytes: artifact,
+        witness_payload: format!("{{\"mode\":\"{mode}\"}}"),
     })
-    .expect("build chaos bundle")
+    .expect("build chaos bundle");
+    register_chaos_case(catalog_path, tag, mode, &bundle, stack_bytes);
+    bundle
 }
 
 fn count_orphan_tmps(dir: &Path) -> usize {
@@ -127,7 +181,8 @@ fn count_orphan_tmps(dir: &Path) -> usize {
 async fn chaos_1_byzantine_peer_flood_and_honest_upgrade_over_three_node_quic() {
     let work_dir = make_chaos_temp_dir("byzantine-flood");
     let out_dir = work_dir.join("slots");
-    let checker_bin = write_chaos_witness_checker(&work_dir);
+    let catalog_path = work_dir.join("catalog.txt");
+    let checker_bin = write_chaos_npkg_checker(&work_dir, &catalog_path);
     let verifier = make_verifier(&work_dir, checker_bin);
     let abi_id = AbiId::from_digest(Blake3Hex32::of_bytes(b"chaos-abi-mlkem1024"));
 
@@ -150,9 +205,16 @@ async fn chaos_1_byzantine_peer_flood_and_honest_upgrade_over_three_node_quic() 
     engine.subscribe(abi_id.clone());
     let mut slots = AtomicFsSlotTable::new(out_dir.clone()).expect("create fs slot table");
 
-    // Step 1: Honest peer publishes verified baseline v1 (cost=100).
-    let v1_bytes = b"\x55\x48\x89\xe5\x48\x31\xc0\x5d\xc3";
-    let v1 = build_bundle(&abi_id, 100, 128, v1_bytes, "MODE:VERIFIED");
+    // Step 1: Honest peer publishes verified baseline v1 (stack=128).
+    let v1 = build_tagged_bundle(
+        &catalog_path,
+        "C1_V1",
+        "VERIFIED",
+        &abi_id,
+        100,
+        128,
+        b"\x55\x48\x89\xe5\x48\x31\xc0\x5d\xc3",
+    );
     peer_honest
         .publish_bundle(AuthorId::parse("honest-v1").unwrap(), &v1)
         .expect("publish honest v1");
@@ -163,28 +225,60 @@ async fn chaos_1_byzantine_peer_flood_and_honest_upgrade_over_three_node_quic() 
     assert_eq!(r_init.installed_or_swapped, 1);
     assert_eq!(r_init.rejected, 0);
     assert_eq!(
-        slots.current_slot(&abi_id).expect("v1 active").rank().proven_step_bound(),
-        100
+        slots.current_slot(&abi_id).expect("v1 active").rank().proven_stack_bytes(),
+        128
     );
 
-    // Step 2: Byzantine Peer A floods 6 distinct hostile candidates all claiming cost=1!
-    let byz_unreplayed = build_bundle(&abi_id, 1, 8, b"\x90\x01\xc3", "MODE:UNREPLAYED");
+    // Step 2: Byzantine Peer A floods 6 distinct hostile candidates all claiming stack=8!
+    let byz_unreplayed = build_tagged_bundle(
+        &catalog_path,
+        "C1_BYZ_UNREP",
+        "UNREPLAYED",
+        &abi_id,
+        1,
+        8,
+        b"\x90\x01\xc3",
+    );
     peer_byzantine
         .publish_bundle(AuthorId::parse("byz-unreplayed").unwrap(), &byz_unreplayed)
         .expect("publish byz unreplayed");
 
-    let byz_forged = build_bundle(&abi_id, 1, 8, b"\x90\x02\xc3", "MODE:FORGED_REJECT");
+    let byz_forged = build_tagged_bundle(
+        &catalog_path,
+        "C1_BYZ_FORGED",
+        "FORGED_REJECT",
+        &abi_id,
+        1,
+        8,
+        b"\x90\x02\xc3",
+    );
     peer_byzantine
         .publish_bundle(AuthorId::parse("byz-forged").unwrap(), &byz_forged)
         .expect("publish byz forged");
 
-    let byz_tampered_hash = build_bundle(&abi_id, 1, 8, b"\x90\x03\xc3", "MODE:TAMPERED_HASH");
+    let byz_tampered_hash = build_tagged_bundle(
+        &catalog_path,
+        "C1_BYZ_TAMPER",
+        "TAMPERED_HASH",
+        &abi_id,
+        1,
+        8,
+        b"\x90\x03\xc3",
+    );
     peer_byzantine
         .publish_bundle(AuthorId::parse("byz-tampered-hash").unwrap(), &byz_tampered_hash)
         .expect("publish byz tampered hash");
 
     // 1-bit flipped wire blob (fails BLAKE3 integrity check before witness verifier).
-    let byz_bitflip_base = build_bundle(&abi_id, 1, 8, b"\x90\x04\xc3", "MODE:VERIFIED");
+    let byz_bitflip_base = build_tagged_bundle(
+        &catalog_path,
+        "C1_BYZ_BITFLIP",
+        "VERIFIED",
+        &abi_id,
+        1,
+        8,
+        b"\x90\x04\xc3",
+    );
     let mut bitflip_wire = byz_bitflip_base.to_wire_bytes().expect("wire bytes");
     let bitflip_advertised_hash = BundleHash::of_bytes(&bitflip_wire);
     let mid = bitflip_wire.len() / 2;
@@ -235,9 +329,16 @@ async fn chaos_1_byzantine_peer_flood_and_honest_upgrade_over_three_node_quic() 
         )
         .expect("publish byz oversize");
 
-    // Step 3: Honest Peer B publishes strictly better verified v2 (cost=40).
-    let v2_bytes = b"\x31\xc0\xc3";
-    let v2 = build_bundle(&abi_id, 40, 64, v2_bytes, "MODE:VERIFIED");
+    // Step 3: Honest Peer B publishes strictly better verified v2 (stack=64 < 128).
+    let v2 = build_tagged_bundle(
+        &catalog_path,
+        "C1_V2",
+        "VERIFIED",
+        &abi_id,
+        40,
+        64,
+        b"\x31\xc0\xc3",
+    );
     peer_honest
         .publish_bundle(AuthorId::parse("honest-v2").unwrap(), &v2)
         .expect("publish honest v2");
@@ -270,7 +371,7 @@ async fn chaos_1_byzantine_peer_flood_and_honest_upgrade_over_three_node_quic() 
             author,
             reason: SyncRejectionReason::VerifierRejected { code, .. },
             ..
-        } if author == "byz-tampered-hash" && code == "E_WITNESS_ARTIFACT_MISMATCH"
+        } if author == "byz-tampered-hash" && code == "E_WITNESS_NPKG_HASH_MISMATCH"
     )));
     assert!(r_chaos.outcomes.iter().any(|o| matches!(
         o,
@@ -314,13 +415,15 @@ async fn chaos_1_byzantine_peer_flood_and_honest_upgrade_over_three_node_quic() 
 
     let active = slots.current_slot(&abi_id).expect("v2 active");
     assert_eq!(active.artifact_blake3(), v2.artifact_blake3());
-    assert_eq!(active.rank().proven_step_bound(), 40);
-    assert_eq!(fs::read(slots.artifact_path(&abi_id)).expect("read v2 art"), v2_bytes);
+    assert_eq!(active.rank().proven_step_bound(), NPKG_PINNED_STEP_BOUND);
+    assert_eq!(active.rank().proven_stack_bytes(), 64);
+    assert_eq!(fs::read(slots.artifact_path(&abi_id)).expect("read v2 art"), v2.artifact_bytes());
     let receipt: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(slots.receipt_path(&abi_id)).expect("read receipt"))
             .expect("parse receipt");
     assert_eq!(receipt["artifact_blake3"], v2.artifact_blake3().to_hex());
-    assert_eq!(receipt["step_bound"], 40);
+    assert_eq!(receipt["step_bound"], NPKG_PINNED_STEP_BOUND);
+    assert_eq!(receipt["stack_bytes"], 64);
     assert_eq!(count_orphan_tmps(&out_dir), 0);
 
     consumer.close().await;
@@ -335,7 +438,8 @@ async fn chaos_1_byzantine_peer_flood_and_honest_upgrade_over_three_node_quic() 
 async fn chaos_2_monotonicity_under_concurrent_downgrade_over_three_node_quic() {
     let work_dir = make_chaos_temp_dir("monotonic-downgrade");
     let out_dir = work_dir.join("slots");
-    let checker_bin = write_chaos_witness_checker(&work_dir);
+    let catalog_path = work_dir.join("catalog.txt");
+    let checker_bin = write_chaos_npkg_checker(&work_dir, &catalog_path);
     let verifier = make_verifier(&work_dir, checker_bin);
     let abi_id = AbiId::from_digest(Blake3Hex32::of_bytes(b"chaos-abi-mldsa87"));
 
@@ -358,9 +462,16 @@ async fn chaos_2_monotonicity_under_concurrent_downgrade_over_three_node_quic() 
     engine.subscribe(abi_id.clone());
     let mut slots = AtomicFsSlotTable::new(out_dir.clone()).expect("create fs slot table");
 
-    // Upgrade to verified v_best (cost=40, stack=64).
-    let best_bytes = b"\x31\xc0\xc3";
-    let v_best = build_bundle(&abi_id, 40, 64, best_bytes, "MODE:VERIFIED");
+    // Upgrade to verified v_best (stack=64).
+    let v_best = build_tagged_bundle(
+        &catalog_path,
+        "C2_BEST",
+        "VERIFIED",
+        &abi_id,
+        40,
+        64,
+        b"\x31\xc0\xc3",
+    );
     peer_a
         .publish_bundle(AuthorId::parse("honest-best").unwrap(), &v_best)
         .expect("publish v_best");
@@ -372,25 +483,57 @@ async fn chaos_2_monotonicity_under_concurrent_downgrade_over_three_node_quic() 
     let receipt_before = fs::read(slots.receipt_path(&abi_id)).expect("snapshot v_best receipt");
 
     // Concurrent downgrade pressure across peers:
-    // - Peer B advertises verified strictly worse candidate (cost=80) and equal-rank tie (cost=40, stack=64)
-    // - Peer C advertises verified strictly worse candidate (cost=60) and worse-stack tie (cost=40, stack=128)
-    let v_worse_80 = build_bundle(&abi_id, 80, 64, b"\x90\x90\x31\xc0\xc3", "MODE:VERIFIED");
-    let v_tie_40 = build_bundle(&abi_id, 40, 64, b"\x33\xc0\xc3", "MODE:VERIFIED");
-    let v_worse_60 = build_bundle(&abi_id, 60, 64, b"\x90\x31\xc0\xc3", "MODE:VERIFIED");
-    let v_worse_stack = build_bundle(&abi_id, 40, 128, b"\x48\x31\xc0\xc3", "MODE:VERIFIED");
+    // - Peer B advertises verified strictly worse candidate (stack=128) and equal-rank tie (stack=64)
+    // - Peer C advertises verified strictly worse candidates (stack=96 and stack=256)
+    let v_worse_128 = build_tagged_bundle(
+        &catalog_path,
+        "C2_WORSE_128",
+        "VERIFIED",
+        &abi_id,
+        80,
+        128,
+        b"\x90\x90\x31\xc0\xc3",
+    );
+    let v_tie_64 = build_tagged_bundle(
+        &catalog_path,
+        "C2_TIE_64",
+        "VERIFIED",
+        &abi_id,
+        40,
+        64,
+        b"\x33\xc0\xc3",
+    );
+    let v_worse_96 = build_tagged_bundle(
+        &catalog_path,
+        "C2_WORSE_96",
+        "VERIFIED",
+        &abi_id,
+        60,
+        96,
+        b"\x90\x31\xc0\xc3",
+    );
+    let v_worse_256 = build_tagged_bundle(
+        &catalog_path,
+        "C2_WORSE_256",
+        "VERIFIED",
+        &abi_id,
+        40,
+        256,
+        b"\x48\x31\xc0\xc3",
+    );
 
     peer_b
-        .publish_bundle(AuthorId::parse("peer-b-downgrade-80").unwrap(), &v_worse_80)
-        .expect("publish worse 80");
+        .publish_bundle(AuthorId::parse("peer-b-downgrade-128").unwrap(), &v_worse_128)
+        .expect("publish worse 128");
     peer_b
-        .publish_bundle(AuthorId::parse("peer-b-tie-40").unwrap(), &v_tie_40)
-        .expect("publish tie 40");
+        .publish_bundle(AuthorId::parse("peer-b-tie-64").unwrap(), &v_tie_64)
+        .expect("publish tie 64");
     peer_c
-        .publish_bundle(AuthorId::parse("peer-c-downgrade-60").unwrap(), &v_worse_60)
-        .expect("publish worse 60");
+        .publish_bundle(AuthorId::parse("peer-c-downgrade-96").unwrap(), &v_worse_96)
+        .expect("publish worse 96");
     peer_c
-        .publish_bundle(AuthorId::parse("peer-c-worse-stack").unwrap(), &v_worse_stack)
-        .expect("publish worse stack");
+        .publish_bundle(AuthorId::parse("peer-c-worse-256").unwrap(), &v_worse_256)
+        .expect("publish worse 256");
 
     let r2 = engine
         .sync_once(&consumer, &consumer, &verifier, &mut slots)
@@ -417,12 +560,15 @@ async fn chaos_2_monotonicity_under_concurrent_downgrade_over_three_node_quic() 
     assert_eq!(ws.total_installed_or_swapped, 0);
     assert_eq!(ws.total_retained_current, 10);
 
-    // Active slot in memory and on disk MUST remain strictly v_best (cost=40).
+    // Active slot in memory and on disk MUST remain strictly v_best (stack=64).
     let active = slots.current_slot(&abi_id).expect("v_best still active");
     assert_eq!(active.artifact_blake3(), v_best.artifact_blake3());
-    assert_eq!(active.rank().proven_step_bound(), 40);
+    assert_eq!(active.rank().proven_step_bound(), NPKG_PINNED_STEP_BOUND);
     assert_eq!(active.rank().proven_stack_bytes(), 64);
-    assert_eq!(fs::read(slots.artifact_path(&abi_id)).expect("read v_best art"), best_bytes);
+    assert_eq!(
+        fs::read(slots.artifact_path(&abi_id)).expect("read v_best art"),
+        v_best.artifact_bytes()
+    );
     assert_eq!(
         fs::read(slots.receipt_path(&abi_id)).expect("read v_best receipt"),
         receipt_before,
@@ -443,7 +589,8 @@ async fn chaos_2_monotonicity_under_concurrent_downgrade_over_three_node_quic() 
 async fn chaos_3_crash_recovery_and_torn_slot_resilience_over_three_node_quic() {
     let work_dir = make_chaos_temp_dir("crash-recovery");
     let out_dir = work_dir.join("slots");
-    let checker_bin = write_chaos_witness_checker(&work_dir);
+    let catalog_path = work_dir.join("catalog.txt");
+    let checker_bin = write_chaos_npkg_checker(&work_dir, &catalog_path);
     let verifier = make_verifier(&work_dir, checker_bin);
     let abi_id = AbiId::from_digest(Blake3Hex32::of_bytes(b"chaos-abi-chacha20"));
 
@@ -462,9 +609,16 @@ async fn chaos_3_crash_recovery_and_torn_slot_resilience_over_three_node_quic() 
     let mut engine = WorldStoreSyncEngine::new();
     engine.subscribe(abi_id.clone());
 
-    // Step 1: Install verified v1 (cost=100) cleanly to disk.
-    let v1_bytes = b"\x55\x48\x89\xe5\x5d\xc3";
-    let v1 = build_bundle(&abi_id, 100, 128, v1_bytes, "MODE:VERIFIED");
+    // Step 1: Install verified v1 (stack=128) cleanly to disk.
+    let v1 = build_tagged_bundle(
+        &catalog_path,
+        "C3_V1",
+        "VERIFIED",
+        &abi_id,
+        100,
+        128,
+        b"\x55\x48\x89\xe5\x5d\xc3",
+    );
     peer_hon
         .publish_bundle(AuthorId::parse("honest-v1").unwrap(), &v1)
         .expect("publish v1");
@@ -499,8 +653,9 @@ async fn chaos_3_crash_recovery_and_torn_slot_resilience_over_three_node_quic() 
     assert_eq!(rec_a.valid_committed_slots.len(), 1);
     assert_eq!(rec_a.valid_committed_slots[0].abi_id, abi_id);
     assert_eq!(rec_a.valid_committed_slots[0].artifact_blake3, *v1.artifact_blake3());
-    assert_eq!(rec_a.valid_committed_slots[0].step_bound, 100);
-    assert_eq!(fs::read(&v1_art_path).expect("v1 artifact intact"), v1_bytes);
+    assert_eq!(rec_a.valid_committed_slots[0].step_bound, NPKG_PINNED_STEP_BOUND);
+    assert_eq!(rec_a.valid_committed_slots[0].stack_bytes, 128);
+    assert_eq!(fs::read(&v1_art_path).expect("v1 artifact intact"), v1.artifact_bytes());
     assert_eq!(count_orphan_tmps(&out_dir), 0);
 
     // Phase B: Simulate directly torn/truncated `.slot.json` file + another orphan `.tmp.*`.
@@ -514,16 +669,34 @@ async fn chaos_3_crash_recovery_and_torn_slot_resilience_over_three_node_quic() 
     assert_eq!(rec_b.orphan_tmps_removed, 1);
     assert!(rec_b.valid_committed_slots.is_empty(), "torn slot MUST fail closed");
     assert_eq!(rec_b.torn_slot_files, vec![receipt_path.clone()]);
-    assert_eq!(fs::read(&v1_art_path).expect("v1 content-addressed artifact intact"), v1_bytes);
+    assert_eq!(
+        fs::read(&v1_art_path).expect("v1 content-addressed artifact intact"),
+        v1.artifact_bytes()
+    );
 
-    // Phase C: Heal cleanly from live QUIC peers (Byzantine peer tries cost=1 hijack during recovery;
-    // Honest peer serves verified v2 cost=40). Consumer MUST reject Byzantine and commit v2 cleanly!
-    let byz_hijack = build_bundle(&abi_id, 1, 8, b"\xcc\xcc\xc3", "MODE:UNREPLAYED");
+    // Phase C: Heal cleanly from live QUIC peers (Byzantine peer tries stack=8 hijack during recovery;
+    // Honest peer serves verified v2 stack=64). Consumer MUST reject Byzantine and commit v2 cleanly!
+    let byz_hijack = build_tagged_bundle(
+        &catalog_path,
+        "C3_BYZ_HIJACK",
+        "UNREPLAYED",
+        &abi_id,
+        1,
+        8,
+        b"\xcc\xcc\xc3",
+    );
     peer_byz
         .publish_bundle(AuthorId::parse("byz-recovery-hijack").unwrap(), &byz_hijack)
         .expect("publish byz recovery hijack");
-    let v2_bytes = b"\x31\xc0\xc3";
-    let v2 = build_bundle(&abi_id, 40, 64, v2_bytes, "MODE:VERIFIED");
+    let v2 = build_tagged_bundle(
+        &catalog_path,
+        "C3_V2",
+        "VERIFIED",
+        &abi_id,
+        40,
+        64,
+        b"\x31\xc0\xc3",
+    );
     peer_hon
         .publish_bundle(AuthorId::parse("honest-v2").unwrap(), &v2)
         .expect("publish honest v2");
@@ -546,8 +719,11 @@ async fn chaos_3_crash_recovery_and_torn_slot_resilience_over_three_node_quic() 
     assert!(rec_after.torn_slot_files.is_empty(), "torn .slot.json must be atomically healed");
     assert_eq!(rec_after.valid_committed_slots.len(), 1);
     assert_eq!(rec_after.valid_committed_slots[0].artifact_blake3, *v2.artifact_blake3());
-    assert_eq!(rec_after.valid_committed_slots[0].step_bound, 40);
-    assert_eq!(fs::read(restarted_b.artifact_path(&abi_id)).expect("read v2"), v2_bytes);
+    assert_eq!(rec_after.valid_committed_slots[0].stack_bytes, 64);
+    assert_eq!(
+        fs::read(restarted_b.artifact_path(&abi_id)).expect("read v2"),
+        v2.artifact_bytes()
+    );
     assert_eq!(
         restarted_b.current_slot(&abi_id).expect("in-memory v2").artifact_blake3(),
         v2.artifact_blake3()
@@ -566,7 +742,8 @@ async fn chaos_3_crash_recovery_and_torn_slot_resilience_over_three_node_quic() 
 async fn chaos_4_multi_abi_isolation_over_three_node_quic() {
     let work_dir = make_chaos_temp_dir("multi-abi-isolation");
     let out_dir = work_dir.join("slots");
-    let checker_bin = write_chaos_witness_checker(&work_dir);
+    let catalog_path = work_dir.join("catalog.txt");
+    let checker_bin = write_chaos_npkg_checker(&work_dir, &catalog_path);
     let verifier = make_verifier(&work_dir, checker_bin);
 
     let abi_1 = AbiId::from_digest(Blake3Hex32::of_bytes(b"chaos-abi-1-sha3"));
@@ -589,11 +766,25 @@ async fn chaos_4_multi_abi_isolation_over_three_node_quic() {
     engine.subscribe(abi_2.clone());
     let mut slots = AtomicFsSlotTable::new(out_dir.clone()).expect("create shared slot table");
 
-    // Step 1: Install verified v1 (cost=100) for both abi_1 and abi_2 in the same dir.
-    let abi1_v1_bytes = b"\x48\xc7\xc0\x01\x00\x00\x00\xc3";
-    let abi2_v1_bytes = b"\x48\xc7\xc0\x02\x00\x00\x00\xc3";
-    let abi1_v1 = build_bundle(&abi_1, 100, 128, abi1_v1_bytes, "MODE:VERIFIED");
-    let abi2_v1 = build_bundle(&abi_2, 100, 128, abi2_v1_bytes, "MODE:VERIFIED");
+    // Step 1: Install verified v1 (stack=128) for both abi_1 and abi_2 in the same dir.
+    let abi1_v1 = build_tagged_bundle(
+        &catalog_path,
+        "C4_ABI1_V1",
+        "VERIFIED",
+        &abi_1,
+        100,
+        128,
+        b"\x48\xc7\xc0\x01\x00\x00\x00\xc3",
+    );
+    let abi2_v1 = build_tagged_bundle(
+        &catalog_path,
+        "C4_ABI2_V1",
+        "VERIFIED",
+        &abi_2,
+        100,
+        128,
+        b"\x48\xc7\xc0\x02\x00\x00\x00\xc3",
+    );
     peer_hon
         .publish_bundle(AuthorId::parse("hon-abi1-v1").unwrap(), &abi1_v1)
         .expect("publish abi1_v1");
@@ -612,17 +803,33 @@ async fn chaos_4_multi_abi_isolation_over_three_node_quic() {
     let abi1_receipt_path = slots.receipt_path(&abi_1);
     let abi1_art_snapshot = fs::read(&abi1_art_path).expect("snapshot abi_1 artifact");
     let abi1_receipt_snapshot = fs::read(&abi1_receipt_path).expect("snapshot abi_1 receipt");
-    assert_eq!(abi1_art_snapshot, abi1_v1_bytes);
+    assert_eq!(abi1_art_snapshot, abi1_v1.artifact_bytes());
 
     // Step 2: Attack abi_2 with Byzantine candidates + cross-ABI key confusion (publishing
     // a bundle built for abi_1 under DocKey::Impl { abi_id: abi_2, ... }), while Honest peer
-    // publishes verified upgrade abi2_v2 (cost=25).
-    let byz_abi2_unreplayed = build_bundle(&abi_2, 1, 8, b"\xeb\xfe", "MODE:UNREPLAYED");
+    // publishes verified upgrade abi2_v2 (stack=32).
+    let byz_abi2_unreplayed = build_tagged_bundle(
+        &catalog_path,
+        "C4_BYZ_UNREP",
+        "UNREPLAYED",
+        &abi_2,
+        1,
+        8,
+        b"\xeb\xfe",
+    );
     peer_byz
         .publish_bundle(AuthorId::parse("byz-abi2-unreplayed").unwrap(), &byz_abi2_unreplayed)
         .expect("publish byz abi2 unreplayed");
 
-    let cross_abi_bundle = build_bundle(&abi_1, 1, 8, b"\x90\x90\xc3", "MODE:VERIFIED");
+    let cross_abi_bundle = build_tagged_bundle(
+        &catalog_path,
+        "C4_CROSS_ABI",
+        "VERIFIED",
+        &abi_1,
+        1,
+        8,
+        b"\x90\x90\xc3",
+    );
     let cross_abi_wire = cross_abi_bundle.to_wire_bytes().expect("cross abi wire");
     peer_byz
         .publish_raw_entry(
@@ -639,8 +846,15 @@ async fn chaos_4_multi_abi_isolation_over_three_node_quic() {
         )
         .expect("publish cross-abi confusion entry");
 
-    let abi2_v2_bytes = b"\x31\xc0\x40\xc3";
-    let abi2_v2 = build_bundle(&abi_2, 25, 32, abi2_v2_bytes, "MODE:VERIFIED");
+    let abi2_v2 = build_tagged_bundle(
+        &catalog_path,
+        "C4_ABI2_V2",
+        "VERIFIED",
+        &abi_2,
+        25,
+        32,
+        b"\x31\xc0\x40\xc3",
+    );
     peer_hon
         .publish_bundle(AuthorId::parse("hon-abi2-v2").unwrap(), &abi2_v2)
         .expect("publish abi2_v2");
@@ -659,16 +873,19 @@ async fn chaos_4_multi_abi_isolation_over_three_node_quic() {
         } if author == "byz-cross-abi"
     )));
 
-    // Verify abi_2 upgraded cleanly to v2 (cost=25).
+    // Verify abi_2 upgraded cleanly to v2 (stack=32).
     let active_2 = slots.current_slot(&abi_2).expect("abi_2 active");
     assert_eq!(active_2.artifact_blake3(), abi2_v2.artifact_blake3());
-    assert_eq!(active_2.rank().proven_step_bound(), 25);
-    assert_eq!(fs::read(slots.artifact_path(&abi_2)).expect("read abi_2 v2"), abi2_v2_bytes);
+    assert_eq!(active_2.rank().proven_stack_bytes(), 32);
+    assert_eq!(
+        fs::read(slots.artifact_path(&abi_2)).expect("read abi_2 v2"),
+        abi2_v2.artifact_bytes()
+    );
 
     // Verify abi_1 was NOT perturbed in memory OR on disk.
     let active_1 = slots.current_slot(&abi_1).expect("abi_1 still active");
     assert_eq!(active_1.artifact_blake3(), abi1_v1.artifact_blake3());
-    assert_eq!(active_1.rank().proven_step_bound(), 100);
+    assert_eq!(active_1.rank().proven_stack_bytes(), 128);
     assert_eq!(fs::read(&abi1_art_path).expect("read abi_1 art"), abi1_art_snapshot);
     assert_eq!(
         fs::read(&abi1_receipt_path).expect("read abi_1 receipt"),

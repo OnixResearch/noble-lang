@@ -1,15 +1,17 @@
 #![forbid(unsafe_code)]
 //! Subprocess boundary adapter bridging `AdmissionVerifierPort` to `noble-witness-check`.
 //!
-//! Supports three live-replayed subprocess verification modes:
-//! 1. `SubprocessNpkgVerifier` (`verify-npkg --require-replayed`) — DEFAULT container mode
-//! 2. `SubprocessPackageSoVerifier` (`verify-package-so --require-replayed`)
-//! 3. `SubprocessWitnessVerifier` (`verify-option-b-export --live-replay`)
+//! Supports two active live-replayed subprocess verification modes and one quarantined mode:
+//! 1. `SubprocessNpkgVerifier` (`verify-npkg --require-replayed`) — DEFAULT container mode (Available)
+//! 2. `SubprocessPackageSoVerifier` (`verify-package-so --require-replayed`) (Available)
+//! 3. `SubprocessWitnessVerifier` (`verify-option-b-export --live-replay`) — QUARANTINED / UNAVAILABLE
+//!    (unconditionally fails closed with `E_STORE_OPTION_B_ADAPTER_QUARANTINED` until consumer-owned
+//!    certification lands in Steps 3/5/6).
 //!
 //! Strictly enforces Invariant #1 (Consumer-Owned Statement & Receipt Binding) and
 //! Invariant #15 (Commit-Bound Receipts & Honest Labels):
 //! - NEVER fabricates `status: "verified"` or `independent_kernel_verified: true`.
-//! - ALWAYS invokes `noble-witness-check` across an explicit OS process boundary.
+//! - ALWAYS invokes `noble-witness-check` across an explicit OS process boundary for active modes.
 //! - Rejects `verified_static_unreplayed`, `format_validated_unreplayed`,
 //!   `offline_symbol_receipts_format_validated`, `admitted: false`, `live_replayed: false`,
 //!   `unverified_text_bytes > 0`, `wx_clean: false`, non-zero exit status, duplicate JSON keys,
@@ -49,6 +51,43 @@ const NPKG_PAGE_SIZE: u64 = 4096;
 
 /// Expected JSON schema emitted by `noble-witness-check verify-npkg`.
 pub const NPKG_WITNESS_SCHEMA: &str = "noble-witness-check-npkg/v1";
+
+/// Canonical fail-closed rejection code emitted by the quarantined Option B store adapter.
+pub const OPTION_B_ADAPTER_QUARANTINE_CODE: &str = "E_STORE_OPTION_B_ADAPTER_QUARANTINED";
+
+/// Canonical diagnostic reason explaining why the Option B store adapter is quarantined.
+pub const OPTION_B_ADAPTER_QUARANTINE_REASON: &str =
+    "Option B store adapter is quarantined until consumer-owned certification lands in Steps 3/5/6";
+
+/// Explicit closed availability state for a store verification adapter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdapterAvailability {
+    /// Adapter is active and may admit live-replayed verified artifacts.
+    Available,
+    /// Adapter is quarantined and unconditionally refuses admission fail-closed.
+    Quarantined {
+        code: &'static str,
+        reason: &'static str,
+    },
+}
+
+impl AdapterAvailability {
+    /// Returns `true` iff this adapter is currently active and available for admission.
+    pub const fn is_available(self) -> bool {
+        match self {
+            Self::Available => true,
+            Self::Quarantined { .. } => false,
+        }
+    }
+
+    /// Returns `true` iff this adapter is quarantined and unconditionally fails closed.
+    pub const fn is_quarantined(self) -> bool {
+        match self {
+            Self::Available => false,
+            Self::Quarantined { .. } => true,
+        }
+    }
+}
 
 /// Hard cap on stdout bytes read from a `noble-witness-check` subprocess (1 MiB).
 pub const MAX_WITNESS_STDOUT_BYTES: usize = 1024 * 1024;
@@ -145,21 +184,6 @@ struct NpkgStdoutWire {
     symbols: Option<serde_json::Value>,
     symbol_receipts: Option<serde_json::Value>,
     static_stack_bound_bytes: Option<u64>,
-}
-
-/// Untrusted JSON output wire struct parsed from `noble-witness-check verify-option-b-export` stdout.
-/// Not a proof witness type; validated immediately and discarded.
-#[derive(Debug, Deserialize)]
-struct WitnessCheckStdoutWire {
-    status: String,
-    verification_depth: Option<String>,
-    admitted: bool,
-    verified: bool,
-    live_replayed: bool,
-    independent_kernel_verified: bool,
-    artifact_blake3: String,
-    verification_mode: Option<String>,
-    export_blake3: Option<String>,
 }
 
 /// Untrusted JSON nested `symbol_receipts` summary parsed from `verify-package-so` stdout.
@@ -343,7 +367,23 @@ fn reject_subprocess_error(err: SubprocessRunError, label: &str) -> AdmissionVer
     }
 }
 
-/// Real subprocess verifier calling `noble-witness-check verify-option-b-export --live-replay`.
+fn quarantined_option_b_verdict() -> AdmissionVerdict {
+    AdmissionVerdict::Rejected {
+        code: OPTION_B_ADAPTER_QUARANTINE_CODE.to_string(),
+        reason: OPTION_B_ADAPTER_QUARANTINE_REASON.to_string(),
+    }
+}
+
+/// QUARANTINED subprocess verifier handle for `noble-witness-check verify-option-b-export --live-replay`.
+///
+/// Unconditionally fails closed with [`OPTION_B_ADAPTER_QUARANTINE_CODE`] and never returns
+/// `AdmissionVerdict::Verified`, because:
+/// - Its legacy success path trusted the candidate bundle's own `abi_id`, `claimed_step_bound`,
+///   and `claimed_stack_bytes` without binding spec/contract/ISA labels to the checked theorem.
+/// - Real `noble-witness-check verify-option-b-export --live-replay` emits `statement_replayed`
+///   with `admitted: false`.
+///
+/// Remains quarantined until consumer-owned certification lands in Steps 3/5/6.
 #[derive(Debug, Clone)]
 pub struct SubprocessWitnessVerifier {
     config: WitnessCheckConfig,
@@ -352,6 +392,24 @@ pub struct SubprocessWitnessVerifier {
 impl SubprocessWitnessVerifier {
     pub fn new(config: WitnessCheckConfig) -> Self {
         Self { config }
+    }
+
+    /// Explicit static availability status for callers and diagnostics.
+    pub const fn availability() -> AdapterAvailability {
+        AdapterAvailability::Quarantined {
+            code: OPTION_B_ADAPTER_QUARANTINE_CODE,
+            reason: OPTION_B_ADAPTER_QUARANTINE_REASON,
+        }
+    }
+
+    /// Explicit instance availability status for callers holding a verifier handle.
+    pub const fn status(&self) -> AdapterAvailability {
+        Self::availability()
+    }
+
+    /// Inspect stored configuration (diagnostics only; never executed while quarantined).
+    pub const fn config(&self) -> &WitnessCheckConfig {
+        &self.config
     }
 }
 
@@ -365,6 +423,16 @@ impl SubprocessPackageSoVerifier {
     pub fn new(config: PackageSoWitnessConfig) -> Self {
         Self { config }
     }
+
+    /// Explicit static availability status for callers and diagnostics.
+    pub const fn availability() -> AdapterAvailability {
+        AdapterAvailability::Available
+    }
+
+    /// Explicit instance availability status for callers holding a verifier handle.
+    pub const fn status(&self) -> AdapterAvailability {
+        Self::availability()
+    }
 }
 
 /// Real subprocess verifier calling `noble-witness-check verify-npkg --require-replayed`.
@@ -377,6 +445,16 @@ pub struct SubprocessNpkgVerifier {
 impl SubprocessNpkgVerifier {
     pub fn new(config: NpkgWitnessConfig) -> Self {
         Self { config }
+    }
+
+    /// Explicit static availability status for callers and diagnostics.
+    pub const fn availability() -> AdapterAvailability {
+        AdapterAvailability::Available
+    }
+
+    /// Explicit instance availability status for callers holding a verifier handle.
+    pub const fn status(&self) -> AdapterAvailability {
+        Self::availability()
     }
 }
 
@@ -397,101 +475,16 @@ fn cleanup_staged_file(path: &Path) -> Result<(), String> {
     }
 }
 
-/// Strictly validate exit code + stdout JSON from `noble-witness-check verify-option-b-export`
-/// and bind the verdict to `bundle`.
+/// Quarantined Option B subprocess stdout parser.
+///
+/// Unconditionally fails closed with [`OPTION_B_ADAPTER_QUARANTINE_CODE`] and NEVER
+/// returns `AdmissionVerdict::Verified`, even when supplied synthetic success JSON.
 pub fn parse_witness_check_output(
-    exit_code: Option<i32>,
-    stdout: &[u8],
-    bundle: &ImplBundle,
+    _exit_code: Option<i32>,
+    _stdout: &[u8],
+    _bundle: &ImplBundle,
 ) -> AdmissionVerdict {
-    if exit_code != Some(0) {
-        return AdmissionVerdict::Rejected {
-            code: "E_WITNESS_NONZERO_EXIT".to_string(),
-            reason: format!("noble-witness-check exited with {:?}", exit_code),
-        };
-    }
-
-    if let Err(err) = reject_duplicate_json_keys(stdout) {
-        return AdmissionVerdict::Rejected {
-            code: "E_WITNESS_JSON_STRUCTURE".to_string(),
-            reason: err.to_string(),
-        };
-    }
-
-    let parsed: WitnessCheckStdoutWire = match serde_json::from_slice(stdout) {
-        Ok(v) => v,
-        Err(err) => {
-            return AdmissionVerdict::Rejected {
-                code: "E_WITNESS_JSON_PARSE".to_string(),
-                reason: format!("failed to parse noble-witness-check JSON: {err}"),
-            };
-        }
-    };
-
-    let WitnessCheckStdoutWire {
-        status,
-        verification_depth,
-        admitted,
-        verified,
-        live_replayed,
-        independent_kernel_verified,
-        artifact_blake3,
-        verification_mode,
-        export_blake3,
-    } = parsed;
-
-    if status == "format_validated_unreplayed" {
-        return AdmissionVerdict::Rejected {
-            code: "E_UNREPLAYED_STATUS".to_string(),
-            reason: "format_validated_unreplayed cannot be promoted to an admitted slot"
-                .to_string(),
-        };
-    }
-
-    if status != "verified" || verification_depth.as_deref() != Some("spec_verified")
-        || !admitted || !verified || !live_replayed || !independent_kernel_verified
-    {
-        return AdmissionVerdict::Rejected {
-            code: "E_WITNESS_NOT_ADMITTED".to_string(),
-            reason: format!(
-                "checker did not grant live-replayed admission (status={status}, admitted={admitted}, verified={verified}, live_replayed={live_replayed}, independent_kernel_verified={independent_kernel_verified})"
-            ),
-        };
-    }
-
-    let checked_artifact = match Blake3Hex32::parse_hex(&artifact_blake3) {
-        Ok(h) => h,
-        Err(err) => {
-            return AdmissionVerdict::Rejected {
-                code: "E_WITNESS_BAD_ARTIFACT_HASH".to_string(),
-                reason: err.to_string(),
-            };
-        }
-    };
-
-    if &checked_artifact != bundle.artifact_blake3() {
-        return AdmissionVerdict::Rejected {
-            code: "E_WITNESS_ARTIFACT_MISMATCH".to_string(),
-            reason: format!(
-                "checker artifact_blake3 `{}` != bundle artifact_blake3 `{}`",
-                checked_artifact.to_hex(),
-                bundle.artifact_blake3().to_hex()
-            ),
-        };
-    }
-
-    let mode_str = verification_mode.unwrap_or_else(|| "live_replayed".to_string());
-    let export_str = export_blake3.unwrap_or_else(|| "unreported".to_string());
-    let summary = format!("noble-witness-check:{mode_str}:export={export_str}");
-
-    AdmissionVerdict::Verified(AdmissionReceipt::from_live_verified_verdict(
-        bundle.abi_id().clone(),
-        checked_artifact,
-        bundle.bundle_blake3().clone(),
-        bundle.claimed_step_bound(),
-        bundle.claimed_stack_bytes(),
-        summary,
-    ))
+    quarantined_option_b_verdict()
 }
 
 /// Strictly validate exit code + stdout JSON from `noble-witness-check verify-package-so --require-replayed`
@@ -1049,73 +1042,8 @@ pub fn parse_npkg_witness_output(
 }
 
 impl AdmissionVerifierPort for SubprocessWitnessVerifier {
-    fn verify_bundle(&self, bundle: &ImplBundle) -> AdmissionVerdict {
-        let staging_dir = match prepare_staging_dir(&self.config.staging_dir) {
-            Ok(d) => d,
-            Err(reason) => {
-                return AdmissionVerdict::Rejected {
-                    code: "E_STAGING_DIR".to_string(),
-                    reason,
-                };
-            }
-        };
-
-        let seq = NEXT_STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
-        let ndjson_path = staging_dir.join(format!(
-            "candidate-{}-{}-{seq}.ndjson",
-            std::process::id(),
-            bundle.bundle_blake3().to_hex()
-        ));
-
-        if let Err(reason) =
-            write_new_nofollow_temp_mode(&ndjson_path, bundle.witness_payload().as_bytes(), None)
-        {
-            return AdmissionVerdict::Rejected {
-                code: "E_STAGING_WRITE".to_string(),
-                reason,
-            };
-        }
-
-        let mut cmd = Command::new(&self.config.binary_path);
-        cmd.arg("verify-option-b-export")
-            .arg("--live-replay")
-            .arg("--ndjson")
-            .arg(&ndjson_path)
-            .arg("--manifest")
-            .arg(&self.config.manifest_path)
-            .arg("--lms-pubkey-hex")
-            .arg(&self.config.lms_pubkey_hex)
-            .arg("--target-theorem")
-            .arg(&self.config.target_theorem)
-            .arg("--artifact-def")
-            .arg(&self.config.artifact_def)
-            .arg("--artifact-len")
-            .arg(bundle.artifact_bytes().len().to_string())
-            .arg("--candidate-ssa-blake3")
-            .arg(&self.config.candidate_ssa_blake3)
-            .arg("--artifact-blake3")
-            .arg(bundle.artifact_blake3().to_hex())
-            .arg("--expected-prop-merkle")
-            .arg(&self.config.expected_prop_merkle)
-            .arg("--timeout-ms")
-            .arg(self.config.timeout_ms.to_string());
-
-        if let Some(lean_bin) = &self.config.lean_bin {
-            cmd.arg("--lean-bin").arg(lean_bin);
-        }
-
-        let output_res = run_bounded_subprocess(&mut cmd, self.config.timeout_ms);
-        if let Err(cleanup_err) = cleanup_staged_file(&ndjson_path) {
-            return AdmissionVerdict::Rejected {
-                code: "E_STAGING_CLEANUP".to_string(),
-                reason: cleanup_err,
-            };
-        }
-
-        match output_res {
-            Ok(out) => parse_witness_check_output(out.exit_code, &out.stdout, bundle),
-            Err(err) => reject_subprocess_error(err, "noble-witness-check"),
-        }
+    fn verify_bundle(&self, _bundle: &ImplBundle) -> AdmissionVerdict {
+        quarantined_option_b_verdict()
     }
 }
 
@@ -1422,9 +1350,34 @@ mod tests {
     }
 
     #[test]
-    fn admits_only_live_replayed_verified_matching_artifact() {
+    fn option_b_adapter_reports_quarantined_while_npkg_and_package_so_are_available() {
+        assert_eq!(
+            SubprocessWitnessVerifier::availability(),
+            AdapterAvailability::Quarantined {
+                code: OPTION_B_ADAPTER_QUARANTINE_CODE,
+                reason: OPTION_B_ADAPTER_QUARANTINE_REASON,
+            }
+        );
+        assert!(SubprocessWitnessVerifier::availability().is_quarantined());
+        assert!(!SubprocessWitnessVerifier::availability().is_available());
+
+        assert_eq!(SubprocessNpkgVerifier::availability(), AdapterAvailability::Available);
+        assert!(SubprocessNpkgVerifier::availability().is_available());
+        assert!(!SubprocessNpkgVerifier::availability().is_quarantined());
+
+        assert_eq!(
+            SubprocessPackageSoVerifier::availability(),
+            AdapterAvailability::Available
+        );
+        assert!(SubprocessPackageSoVerifier::availability().is_available());
+    }
+
+    #[test]
+    fn option_b_parse_rejects_synthetic_verified_json_and_real_statement_replayed() {
         let bundle = sample_bundle();
-        let ok_json = serde_json::json!({
+
+        // 1. Synthetic "verified" / "admitted: true" JSON MUST be rejected while quarantined!
+        let synthetic_ok_json = serde_json::json!({
             "status": "verified",
             "verification_depth": "spec_verified",
             "admitted": true,
@@ -1435,14 +1388,35 @@ mod tests {
             "verification_mode": "triple_kernel_live_replayed",
             "export_blake3": Blake3Hex32::of_bytes(b"exp").to_hex()
         });
-        let raw = serde_json::to_vec(&ok_json).unwrap();
-        let verdict = parse_witness_check_output(Some(0), &raw, &bundle);
-        assert!(matches!(verdict, AdmissionVerdict::Verified(_)));
-    }
+        let raw_ok = serde_json::to_vec(&synthetic_ok_json).unwrap();
+        assert!(matches!(
+            parse_witness_check_output(Some(0), &raw_ok, &bundle),
+            AdmissionVerdict::Rejected { ref code, ref reason }
+                if code == OPTION_B_ADAPTER_QUARANTINE_CODE
+                    && reason == OPTION_B_ADAPTER_QUARANTINE_REASON
+        ));
 
-    #[test]
-    fn rejects_format_validated_unreplayed_fail_closed() {
-        let bundle = sample_bundle();
+        // 2. Real `verify-option-b-export --live-replay` output (`statement_replayed`, `admitted: false`)
+        //    MUST also be rejected fail-closed with the quarantine code!
+        let real_statement_replayed = serde_json::json!({
+            "status": "statement_replayed",
+            "admitted": false,
+            "verified": false,
+            "live_replayed": true,
+            "independent_kernel_verified": true,
+            "artifact_blake3": bundle.artifact_blake3().to_hex(),
+            "verification_mode": "triple_kernel_live_replayed"
+        });
+        assert!(matches!(
+            parse_witness_check_output(
+                Some(0),
+                &serde_json::to_vec(&real_statement_replayed).unwrap(),
+                &bundle,
+            ),
+            AdmissionVerdict::Rejected { ref code, .. } if code == OPTION_B_ADAPTER_QUARANTINE_CODE
+        ));
+
+        // 3. Unreplayed, nonzero exit, mismatched artifact hash, and duplicate keys ALL fail closed.
         let unreplayed_json = serde_json::json!({
             "status": "format_validated_unreplayed",
             "admitted": false,
@@ -1451,60 +1425,77 @@ mod tests {
             "independent_kernel_verified": false,
             "artifact_blake3": bundle.artifact_blake3().to_hex()
         });
-        let raw = serde_json::to_vec(&unreplayed_json).unwrap();
-        let verdict = parse_witness_check_output(Some(0), &raw, &bundle);
         assert!(matches!(
-            verdict,
-            AdmissionVerdict::Rejected { ref code, .. } if code == "E_UNREPLAYED_STATUS"
+            parse_witness_check_output(
+                Some(0),
+                &serde_json::to_vec(&unreplayed_json).unwrap(),
+                &bundle,
+            ),
+            AdmissionVerdict::Rejected { ref code, .. } if code == OPTION_B_ADAPTER_QUARANTINE_CODE
+        ));
+        assert!(matches!(
+            parse_witness_check_output(Some(1), &raw_ok, &bundle),
+            AdmissionVerdict::Rejected { ref code, .. } if code == OPTION_B_ADAPTER_QUARANTINE_CODE
         ));
     }
 
+    #[cfg(unix)]
     #[test]
-    fn rejects_nonzero_exit_mismatch_and_duplicate_keys() {
+    fn option_b_subprocess_verifier_quarantine_blocks_synthetic_success_binary_and_missing_binary() {
+        use std::os::unix::fs::PermissionsExt;
+
         let bundle = sample_bundle();
-        let ok_json = serde_json::json!({
-            "status": "verified",
-            "verification_depth": "spec_verified",
-            "admitted": true,
-            "verified": true,
-            "live_replayed": true,
-            "independent_kernel_verified": true,
-            "artifact_blake3": bundle.artifact_blake3().to_hex()
-        });
-        let raw = serde_json::to_vec(&ok_json).unwrap();
-        assert!(matches!(
-            parse_witness_check_output(Some(1), &raw, &bundle),
-            AdmissionVerdict::Rejected { ref code, .. } if code == "E_WITNESS_NONZERO_EXIT"
+        let dir = std::env::temp_dir().join(format!(
+            "noble-iroh-optb-quarantine-{}",
+            std::process::id()
         ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
 
-        let wrong_art = serde_json::json!({
-            "status": "verified",
-            "verification_depth": "spec_verified",
-            "admitted": true,
-            "verified": true,
-            "live_replayed": true,
-            "independent_kernel_verified": true,
-            "artifact_blake3": Blake3Hex32::of_bytes(b"other").to_hex()
-        });
-        assert!(matches!(
-            parse_witness_check_output(Some(0), &serde_json::to_vec(&wrong_art).unwrap(), &bundle),
-            AdmissionVerdict::Rejected { ref code, .. } if code == "E_WITNESS_ARTIFACT_MISMATCH"
-        ));
-
-        let dup_raw = format!(
-            "{{\"status\":\"rejected\",\"status\":\"verified\",\"admitted\":true,\"verified\":true,\"live_replayed\":true,\"independent_kernel_verified\":true,\"artifact_blake3\":\"{}\"}}",
-            bundle.artifact_blake3().to_hex()
+        let marker = dir.join("should-never-execute.marker");
+        let mock_bin = dir.join("synthetic-ok-option-b.sh");
+        let script = format!(
+            "#!/usr/bin/env bash\n\
+             touch \"{}\"\n\
+             printf '{{\"status\":\"verified\",\"verification_depth\":\"spec_verified\",\"admitted\":true,\"verified\":true,\"live_replayed\":true,\"independent_kernel_verified\":true,\"artifact_blake3\":\"{}\"}}\\n'\n\
+             exit 0\n",
+            marker.display(),
+            bundle.artifact_blake3().to_hex(),
         );
-        assert!(matches!(
-            parse_witness_check_output(Some(0), dup_raw.as_bytes(), &bundle),
-            AdmissionVerdict::Rejected { ref code, .. } if code == "E_WITNESS_JSON_STRUCTURE"
-        ));
-    }
+        fs::write(&mock_bin, script).unwrap();
+        fs::set_permissions(&mock_bin, fs::Permissions::from_mode(0o755)).unwrap();
 
-    #[test]
-    fn missing_witness_binary_fails_closed() {
-        let bundle = sample_bundle();
         let verifier = SubprocessWitnessVerifier::new(WitnessCheckConfig {
+            binary_path: mock_bin,
+            manifest_path: dir.join("manifest.json"),
+            lms_pubkey_hex: "00".repeat(32),
+            target_theorem: "t".to_string(),
+            artifact_def: "a".to_string(),
+            candidate_ssa_blake3: Blake3Hex32::of_bytes(b"ssa").to_hex(),
+            expected_prop_merkle: Blake3Hex32::of_bytes(b"prop").to_hex(),
+            lean_bin: None,
+            timeout_ms: 5_000,
+            staging_dir: dir.join("staging"),
+        });
+        assert!(verifier.status().is_quarantined());
+        assert_eq!(verifier.config().timeout_ms, 5_000);
+
+        let verdict = verifier.verify_bundle(&bundle);
+        assert!(
+            matches!(
+                verdict,
+                AdmissionVerdict::Rejected { ref code, ref reason }
+                    if code == OPTION_B_ADAPTER_QUARANTINE_CODE
+                        && reason == OPTION_B_ADAPTER_QUARANTINE_REASON
+            ),
+            "quarantined Option B adapter MUST reject even with synthetic-success binary, got {verdict:?}"
+        );
+        assert!(
+            !marker.exists(),
+            "quarantined Option B adapter must never spawn the configured subprocess"
+        );
+
+        let missing_verifier = SubprocessWitnessVerifier::new(WitnessCheckConfig {
             binary_path: PathBuf::from("nonexistent-noble-witness-check-bin"),
             manifest_path: PathBuf::from("manifest.json"),
             lms_pubkey_hex: "00".repeat(32),
@@ -1514,12 +1505,14 @@ mod tests {
             expected_prop_merkle: Blake3Hex32::of_bytes(b"prop").to_hex(),
             lean_bin: None,
             timeout_ms: 5_000,
-            staging_dir: std::env::temp_dir().join("noble-iroh-store-test-staging"),
+            staging_dir: dir.join("staging-missing"),
         });
         assert!(matches!(
-            verifier.verify_bundle(&bundle),
-            AdmissionVerdict::Rejected { ref code, .. } if code == "E_WITNESS_SPAWN"
+            missing_verifier.verify_bundle(&bundle),
+            AdmissionVerdict::Rejected { ref code, .. } if code == OPTION_B_ADAPTER_QUARANTINE_CODE
         ));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

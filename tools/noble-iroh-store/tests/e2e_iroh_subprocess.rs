@@ -1,24 +1,37 @@
 #![forbid(unsafe_code)]
 //! End-to-End Subprocess Boundary Tests over real `iroh 1.5.0` QUIC:
-//! Proves that `SubprocessWitnessVerifier` + `AtomicFsSlotTable` + `WorldStoreSyncEngine`:
-//! (a) REJECTS `format_validated_unreplayed` (`admitted: false`) fail-closed and NEVER hot-swaps;
-//! (b) REJECTS tampered `artifact_blake3` fail-closed and NEVER hot-swaps;
-//! (c) ADMITS live-replayed `status: "verified", admitted: true` and atomically hot-swaps v1 -> v2;
-//! (d) Runs bounded `watch-sync` cycles discovering and hot-swapping strictly improving verified artifacts.
+//! Proves that:
+//! 1. Active `SubprocessNpkgVerifier` + `AtomicFsSlotTable` + `WorldStoreSyncEngine`:
+//!    (a) REJECTS `verified_static_unreplayed` (`live_replayed: false`) fail-closed and NEVER hot-swaps;
+//!    (b) REJECTS tampered `npkg_blake3` fail-closed and NEVER hot-swaps;
+//!    (c) ADMITS live-replayed `status: "verified_live_replayed", admitted: true` and atomically hot-swaps v1 -> v2;
+//!    (d) Runs bounded `watch-sync` cycles discovering and hot-swapping strictly improving verified artifacts.
+//! 2. Quarantined `SubprocessWitnessVerifier` (`--verify-mode option-b` & `sync` subcommand):
+//!    (a) Unconditionally REJECTS even synthetic `"status": "verified", "admitted": true` JSON over real Iroh QUIC;
+//!    (b) Never spawns the configured Option B subprocess and never writes any slot to disk;
+//!    (c) Every CLI entry point selecting Option B (`admit`, `serve`, `pull`, `watch-sync`, `daemon`, `sync`)
+//!    fails closed with `E_STORE_OPTION_B_ADAPTER_QUARANTINED`.
+//! 3. `noble-iroh-store admit` defaults to `--verify-mode npkg` and enforces fail-closed admission.
 
 use std::fs;
+use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use noble_iroh_store::core::{
-    AbiId, AuthorId, Blake3Hex32, ContractId, ImplBundle, ImplBundleParams, IsaTarget,
-    SlotTablePort, SpecId, WorldStoreSyncEngine,
+    AbiId, AuthorId, Blake3Hex32, CandidateOutcome, ContractId, ImplBundle, ImplBundleParams,
+    IsaTarget, SlotTablePort, SpecId, SyncRejectionReason, WorldStoreSyncEngine,
 };
 use noble_iroh_store::fs_slot::{run_watch_sync_bounded, AtomicFsSlotTable};
 use noble_iroh_store::iroh_transport::{IrohPeerNode, IrohRemoteClient};
-use noble_iroh_store::witness_adapter::{SubprocessWitnessVerifier, WitnessCheckConfig};
+use noble_iroh_store::witness_adapter::{
+    NpkgPubkeySource, NpkgWitnessConfig, SubprocessNpkgVerifier, SubprocessWitnessVerifier,
+    WitnessCheckConfig, NPKG_PINNED_STEP_BOUND, NPKG_WITNESS_SCHEMA,
+    OPTION_B_ADAPTER_QUARANTINE_CODE,
+};
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -33,55 +46,91 @@ fn make_temp_dir(label: &str) -> PathBuf {
     dir
 }
 
-/// Write an executable mock-contract `noble-witness-check` boundary script that
-/// inspects the `--ndjson` payload and `--artifact-blake3` argument:
-/// - payload containing `"MODE:UNREPLAYED"` -> emits `status: "format_validated_unreplayed", admitted: false`
-/// - payload containing `"MODE:TAMPERED_HASH"` -> emits `status: "verified", admitted: true` with a mismatched `artifact_blake3`
-/// - payload containing `"MODE:VERIFIED"` -> emits `status: "verified", admitted: true, verified: true, live_replayed: true, independent_kernel_verified: true` with matching `artifact_blake3`
-fn write_mock_witness_checker(dir: &Path) -> PathBuf {
-    let script_path = dir.join("mock-noble-witness-check.sh");
-    let script = r#"#!/usr/bin/env bash
+/// Append a bundle verdict row into the test's mock `verify-npkg` catalog file.
+fn register_npkg_mock_case(catalog_path: &Path, tag: &str, mode: &str, bundle: &ImplBundle, stack: u64) {
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(catalog_path)
+        .expect("open mock catalog");
+    writeln!(
+        file,
+        "{tag}|{mode}|{}|{}|{}|{}|{stack}",
+        bundle.artifact_blake3().to_hex(),
+        bundle.spec_id().to_hex(),
+        bundle.contract_id().to_hex(),
+        bundle.abi_id().to_hex(),
+    )
+    .expect("append mock catalog");
+}
+
+/// Write an executable mock-contract `noble-witness-check verify-npkg` boundary script backed
+/// by `catalog_path` (works under `run_bounded_subprocess`'s scrubbed minimal `PATH`).
+fn write_mock_npkg_checker(dir: &Path, catalog_path: &Path) -> PathBuf {
+    let script_path = dir.join("mock-noble-witness-check-npkg.sh");
+    let hdr = Blake3Hex32::of_bytes(b"e2e-hdr").to_hex();
+    let art = Blake3Hex32::of_bytes(b"e2e-art").to_hex();
+    let so = Blake3Hex32::of_bytes(b"e2e-so").to_hex();
+    let txt = Blake3Hex32::of_bytes(b"e2e-txt").to_hex();
+    let script = format!(
+        r#"#!/usr/bin/env bash
 set -euo pipefail
-NDJSON=""
-ART_HASH=""
+SUB="$1"; shift
+if [ "$SUB" != "verify-npkg" ]; then exit 2; fi
+NPKG=""
+REQ=0
 while [ $# -gt 0 ]; do
   case "$1" in
-    --ndjson) NDJSON="$2"; shift 2 ;;
-    --artifact-blake3) ART_HASH="$2"; shift 2 ;;
+    --npkg) NPKG="$2"; shift 2 ;;
+    --require-replayed) REQ=1; shift 1 ;;
     *) shift 1 ;;
   esac
 done
-CONTENT="$(cat -- "$NDJSON")"
-if echo "$CONTENT" | grep -q "MODE:UNREPLAYED"; then
-  printf '{"status":"format_validated_unreplayed","admitted":false,"verified":false,"live_replayed":false,"independent_kernel_verified":false,"artifact_blake3":"%s"}\n' "$ART_HASH"
-  exit 0
+if [ -z "$NPKG" ] || [ "$REQ" -ne 1 ]; then exit 2; fi
+TAG="$(head -n 1 "$NPKG" | tr -cd 'A-Za-z0-9_:-')"
+ROW="$(grep -F "^${{TAG}}|" "{catalog}" 2>/dev/null || grep -E "^${{TAG}}\|" "{catalog}" | head -n 1 || true)"
+if [ -z "$ROW" ]; then
+  echo '{{"status":"rejected","admitted":false,"verified":false}}'
+  exit 1
 fi
-if echo "$CONTENT" | grep -q "MODE:TAMPERED_HASH"; then
-  printf '{"status":"verified","verification_depth":"spec_verified","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"artifact_blake3":"0000000000000000000000000000000000000000000000000000000000000000"}\n'
-  exit 0
-fi
-if echo "$CONTENT" | grep -q "MODE:VERIFIED"; then
-  printf '{"status":"verified","verification_depth":"spec_verified","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"artifact_blake3":"%s","verification_mode":"triple_kernel_live_replayed","export_blake3":"1111111111111111111111111111111111111111111111111111111111111111"}\n' "$ART_HASH"
-  exit 0
-fi
-echo '{"status":"rejected","admitted":false,"verified":false,"live_replayed":false,"independent_kernel_verified":false,"artifact_blake3":""}'
-exit 1
-"#;
-    fs::write(&script_path, script).expect("write mock witness checker");
+IFS='|' read -r _TAG MODE B3 SPEC CONTRACT ABI STACK <<< "$ROW"
+case "$MODE" in
+  UNREPLAYED)
+    printf '{{"schema":"{schema}","status":"verified_static_unreplayed","admitted":true,"verified":true,"live_replayed":false,"independent_kernel_verified":false,"unverified_text_bytes":0,"wx_clean":true,"npkg_blake3":"%s","header_blake3":"{hdr}","spec_id":"%s","contract_id":"%s","abi_id":"%s","artifact_blake3":"{art}","so_blake3":"{so}","exec_text_blake3":"{txt}","exec_text_off":4096,"exec_text_len":4096,"exported_symbol_count":2,"verified_symbol_count":2,"symbols":[],"symbol_receipts":null}}\n' "$B3" "$SPEC" "$CONTRACT" "$ABI"
+    exit 0
+    ;;
+  TAMPERED_HASH)
+    printf '{{"schema":"{schema}","status":"verified_live_replayed","verification_depth":"spec_verified","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"unverified_text_bytes":0,"wx_clean":true,"npkg_blake3":"0000000000000000000000000000000000000000000000000000000000000000","header_blake3":"{hdr}","spec_id":"%s","contract_id":"%s","abi_id":"%s","artifact_blake3":"{art}","so_blake3":"{so}","exec_text_blake3":"{txt}","exec_text_off":4096,"exec_text_len":4096,"exported_symbol_count":2,"verified_symbol_count":2,"symbols":[{{"name":"k","stack_bound_bytes":%s}}],"symbol_receipts":{{"exported_symbol_count":2,"verified_symbol_count":2,"all_exported_symbols_bound":true,"live_replayed":true}}}}\n' "$SPEC" "$CONTRACT" "$ABI" "$STACK"
+    exit 0
+    ;;
+  VERIFIED)
+    printf '{{"schema":"{schema}","status":"verified_live_replayed","verification_depth":"spec_verified","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"unverified_text_bytes":0,"wx_clean":true,"npkg_blake3":"%s","header_blake3":"{hdr}","spec_id":"%s","contract_id":"%s","abi_id":"%s","artifact_blake3":"{art}","so_blake3":"{so}","exec_text_blake3":"{txt}","exec_text_off":4096,"exec_text_len":4096,"exported_symbol_count":2,"verified_symbol_count":2,"symbols":[{{"name":"k","stack_bound_bytes":%s}}],"symbol_receipts":{{"exported_symbol_count":2,"verified_symbol_count":2,"all_exported_symbols_bound":true,"live_replayed":true}}}}\n' "$B3" "$SPEC" "$CONTRACT" "$ABI" "$STACK"
+    exit 0
+    ;;
+  *)
+    echo '{{"status":"rejected","admitted":false,"verified":false}}'
+    exit 1
+    ;;
+esac
+"#,
+        catalog = catalog_path.display(),
+        schema = NPKG_WITNESS_SCHEMA,
+    );
+    fs::write(&script_path, script).expect("write mock npkg witness checker");
     let mut perms = fs::metadata(&script_path).expect("metadata").permissions();
     perms.set_mode(0o755);
     fs::set_permissions(&script_path, perms).expect("chmod +x");
     script_path
 }
 
-fn make_bundle(abi_id: &AbiId, step_bound: u64, artifact: &[u8], witness_mode: &str) -> ImplBundle {
+fn make_bundle(abi_id: &AbiId, step_bound: u64, stack_bytes: u64, artifact: &[u8], witness_mode: &str) -> ImplBundle {
     ImplBundle::build(ImplBundleParams {
         spec_id: SpecId::from_digest(Blake3Hex32::of_bytes(b"e2e-spec")),
         contract_id: ContractId::from_digest(Blake3Hex32::of_bytes(b"e2e-contract")),
         abi_id: abi_id.clone(),
         isa_required: IsaTarget::X86_64Avx512,
         claimed_step_bound: step_bound,
-        claimed_stack_bytes: 64,
+        claimed_stack_bytes: stack_bytes,
         artifact_bytes: artifact.to_vec(),
         witness_payload: format!("{{\"mode\":\"{witness_mode}\"}}"),
     })
@@ -93,7 +142,8 @@ async fn e2e_iroh_quic_subprocess_boundary_rejects_unreplayed_and_tampered_and_h
     let work_dir = make_temp_dir("boundary");
     let out_dir = work_dir.join("out-slots");
     let staging_dir = work_dir.join("staging");
-    let checker_bin = write_mock_witness_checker(&work_dir);
+    let catalog_path = work_dir.join("catalog.txt");
+    let checker_bin = write_mock_npkg_checker(&work_dir, &catalog_path);
 
     let abi_id = AbiId::from_digest(Blake3Hex32::of_bytes(b"abi-e2e-factory"));
     let peer = IrohPeerNode::bind_loopback().await.expect("bind peer");
@@ -103,15 +153,16 @@ async fn e2e_iroh_quic_subprocess_boundary_rejects_unreplayed_and_tampered_and_h
         .await
         .expect("bind client");
 
-    let verifier = SubprocessWitnessVerifier::new(WitnessCheckConfig {
+    let verifier = SubprocessNpkgVerifier::new(NpkgWitnessConfig {
         binary_path: checker_bin,
-        manifest_path: work_dir.join("manifest.json"),
-        lms_pubkey_hex: "00".repeat(32),
-        target_theorem: "target_thm".to_string(),
-        artifact_def: "artifact_def".to_string(),
-        candidate_ssa_blake3: Blake3Hex32::of_bytes(b"ssa").to_hex(),
-        expected_prop_merkle: Blake3Hex32::of_bytes(b"prop").to_hex(),
+        pubkey: NpkgPubkeySource::PubkeyHex("aa".repeat(56)),
+        manifest_path: None,
+        symbol_receipts_path: None,
+        symbol_exports_dir: None,
         lean_bin: None,
+        nanoda_bin: None,
+        con_ron_bin: None,
+        leanchecker_paranoid_bin: None,
         timeout_ms: 10_000,
         staging_dir,
     });
@@ -120,13 +171,15 @@ async fn e2e_iroh_quic_subprocess_boundary_rejects_unreplayed_and_tampered_and_h
     engine.subscribe(abi_id.clone());
     let mut slots = AtomicFsSlotTable::new(out_dir.clone()).expect("create fs slot table");
 
-    // (a) Publish `format_validated_unreplayed` candidate -> MUST be rejected fail-closed.
-    let unreplayed = make_bundle(&abi_id, 10, b"unreplayed-code", "MODE:UNREPLAYED");
+    // (a) Publish `verified_static_unreplayed` candidate -> MUST be rejected fail-closed.
+    let unreplayed = make_bundle(&abi_id, 10, 64, b"CASE_UNREPLAYED\n", "embedded");
+    register_npkg_mock_case(&catalog_path, "CASE_UNREPLAYED", "UNREPLAYED", &unreplayed, 64);
     peer.publish_bundle(AuthorId::parse("author-unreplayed").unwrap(), &unreplayed)
         .expect("publish unreplayed");
 
-    // (b) Publish tampered `artifact_blake3` candidate -> MUST be rejected fail-closed.
-    let tampered = make_bundle(&abi_id, 5, b"tampered-code", "MODE:TAMPERED_HASH");
+    // (b) Publish tampered `npkg_blake3` candidate -> MUST be rejected fail-closed.
+    let tampered = make_bundle(&abi_id, 5, 32, b"CASE_TAMPERED\n", "embedded");
+    register_npkg_mock_case(&catalog_path, "CASE_TAMPERED", "TAMPERED_HASH", &tampered, 32);
     peer.publish_bundle(AuthorId::parse("author-tampered").unwrap(), &tampered)
         .expect("publish tampered");
 
@@ -139,8 +192,10 @@ async fn e2e_iroh_quic_subprocess_boundary_rejects_unreplayed_and_tampered_and_h
     assert!(!slots.artifact_path(&abi_id).exists(), "no artifact file on disk");
     assert!(!slots.receipt_path(&abi_id).exists(), "no receipt file on disk");
 
-    // (c) Publish live-replayed verified v1 (step_bound=100) -> MUST be admitted & written atomically.
-    let v1 = make_bundle(&abi_id, 100, b"\x48\x31\xc0\xc3", "MODE:VERIFIED");
+    // (c) Publish live-replayed verified v1 (stack=128) -> MUST be admitted & written atomically.
+    let v1_bytes = b"CASE_V1\n\x48\x31\xc0\xc3";
+    let v1 = make_bundle(&abi_id, 100, 128, v1_bytes, "embedded");
+    register_npkg_mock_case(&catalog_path, "CASE_V1", "VERIFIED", &v1, 128);
     peer.publish_bundle(AuthorId::parse("author-v1").unwrap(), &v1)
         .expect("publish v1");
 
@@ -154,11 +209,13 @@ async fn e2e_iroh_quic_subprocess_boundary_rejects_unreplayed_and_tampered_and_h
     );
     assert_eq!(
         fs::read(slots.artifact_path(&abi_id)).expect("read v1 artifact"),
-        b"\x48\x31\xc0\xc3"
+        v1_bytes
     );
 
-    // (d) Publish faster live-replayed verified v2 (step_bound=42) -> bounded watch-sync MUST hot-swap v1 -> v2!
-    let v2 = make_bundle(&abi_id, 42, b"\x31\xc0\xc3", "MODE:VERIFIED");
+    // (d) Publish better live-replayed verified v2 (stack=64 < 128) -> bounded watch-sync MUST hot-swap v1 -> v2!
+    let v2_bytes = b"CASE_V2\n\x31\xc0\xc3";
+    let v2 = make_bundle(&abi_id, 42, 64, v2_bytes, "embedded");
+    register_npkg_mock_case(&catalog_path, "CASE_V2", "VERIFIED", &v2, 64);
     peer.publish_bundle(AuthorId::parse("author-v2").unwrap(), &v2)
         .expect("publish v2");
 
@@ -181,13 +238,160 @@ async fn e2e_iroh_quic_subprocess_boundary_rejects_unreplayed_and_tampered_and_h
     );
     assert_eq!(
         fs::read(slots.artifact_path(&abi_id)).expect("read v2 artifact"),
-        b"\x31\xc0\xc3"
+        v2_bytes
     );
     let receipt_raw = fs::read_to_string(slots.receipt_path(&abi_id)).expect("read receipt");
     let receipt_val: serde_json::Value = serde_json::from_str(&receipt_raw).expect("parse receipt");
     assert_eq!(receipt_val["status"], "admitted_live_replayed");
     assert_eq!(receipt_val["artifact_blake3"], v2.artifact_blake3().to_hex());
-    assert_eq!(receipt_val["step_bound"], 42);
+    assert_eq!(receipt_val["step_bound"], NPKG_PINNED_STEP_BOUND);
+    assert_eq!(receipt_val["stack_bytes"], 64);
+
+    client.close().await;
+    accept_handle.abort();
+    peer.close().await;
+    let _ = fs::remove_dir_all(&work_dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_option_b_adapter_quarantined_rejects_synthetic_json_over_quic_and_cli() {
+    let work_dir = make_temp_dir("optb-quarantine");
+    let out_dir = work_dir.join("out-slots");
+    let staging_dir = work_dir.join("staging");
+    let marker = work_dir.join("synthetic-optb-executed.marker");
+
+    let abi_id = AbiId::from_digest(Blake3Hex32::of_bytes(b"abi-e2e-optb-quarantine"));
+    let synthetic_bundle = make_bundle(&abi_id, 10, 32, b"\x31\xc0\xc3", "MODE:VERIFIED");
+    let bundle_path = work_dir.join("synthetic-optb.bundle.json");
+    fs::write(&bundle_path, synthetic_bundle.to_wire_bytes().unwrap()).unwrap();
+
+    // Synthetic-JSON mock executable that would previously have fooled SubprocessWitnessVerifier.
+    let mock_optb = work_dir.join("mock-synthetic-optb.sh");
+    let mock_script = format!(
+        "#!/usr/bin/env bash\n\
+         touch \"{}\"\n\
+         printf '{{\"status\":\"verified\",\"verification_depth\":\"spec_verified\",\"admitted\":true,\"verified\":true,\"live_replayed\":true,\"independent_kernel_verified\":true,\"artifact_blake3\":\"{}\"}}\\n'\n\
+         exit 0\n",
+        marker.display(),
+        synthetic_bundle.artifact_blake3().to_hex(),
+    );
+    fs::write(&mock_optb, mock_script).unwrap();
+    let mut perms = fs::metadata(&mock_optb).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&mock_optb, perms).unwrap();
+
+    let peer = IrohPeerNode::bind_loopback().await.expect("bind peer");
+    let accept_handle = peer.spawn_accept_loop();
+    peer.publish_bundle(AuthorId::parse("peer-optb").unwrap(), &synthetic_bundle)
+        .expect("publish bundle");
+
+    let client = IrohRemoteClient::bind_loopback(vec![peer.endpoint_addr()])
+        .await
+        .expect("bind client");
+
+    let verifier = SubprocessWitnessVerifier::new(WitnessCheckConfig {
+        binary_path: mock_optb.clone(),
+        manifest_path: work_dir.join("manifest.json"),
+        lms_pubkey_hex: "00".repeat(32),
+        target_theorem: "target_thm".to_string(),
+        artifact_def: "artifact_def".to_string(),
+        candidate_ssa_blake3: Blake3Hex32::of_bytes(b"ssa").to_hex(),
+        expected_prop_merkle: Blake3Hex32::of_bytes(b"prop").to_hex(),
+        lean_bin: None,
+        timeout_ms: 10_000,
+        staging_dir,
+    });
+    assert!(verifier.status().is_quarantined());
+
+    let mut engine = WorldStoreSyncEngine::new();
+    engine.subscribe(abi_id.clone());
+    let mut slots = AtomicFsSlotTable::new(out_dir.clone()).expect("create fs slot table");
+
+    let rep = engine
+        .sync_once(&client, &client, &verifier, &mut slots)
+        .expect("sync_once under quarantine");
+    assert_eq!(rep.installed_or_swapped, 0, "quarantined Option B adapter must NEVER install");
+    assert_eq!(rep.rejected, 1);
+    assert!(rep.outcomes.iter().any(|o| matches!(
+        o,
+        CandidateOutcome::Rejected {
+            reason: SyncRejectionReason::VerifierRejected { code, .. },
+            ..
+        } if code == OPTION_B_ADAPTER_QUARANTINE_CODE
+    )));
+    assert!(slots.current_slot(&abi_id).is_none());
+    assert!(!slots.artifact_path(&abi_id).exists());
+    assert!(!slots.receipt_path(&abi_id).exists());
+    assert!(!marker.exists(), "quarantined Option B adapter must NEVER execute subprocess");
+
+    // Verify every CLI route that selects Option B fails closed with E_STORE_OPTION_B_ADAPTER_QUARANTINED.
+    let bin = env!("CARGO_BIN_EXE_noble-iroh-store");
+    let peer_addr_json = serde_json::to_string(&peer.endpoint_addr()).unwrap();
+    let cli_cases: Vec<Vec<String>> = vec![
+        vec![
+            "admit".to_string(),
+            "--verify-mode".to_string(),
+            "option-b".to_string(),
+            "--bundle".to_string(),
+            bundle_path.display().to_string(),
+            "--witness-bin".to_string(),
+            mock_optb.display().to_string(),
+        ],
+        vec![
+            "serve".to_string(),
+            "--verify-mode".to_string(),
+            "option-b".to_string(),
+            "--bundle".to_string(),
+            bundle_path.display().to_string(),
+        ],
+        vec![
+            "pull".to_string(),
+            "--verify-mode".to_string(),
+            "option-b".to_string(),
+            "--abi-id".to_string(),
+            abi_id.to_hex(),
+            "--peer".to_string(),
+            peer_addr_json.clone(),
+            "--out-dir".to_string(),
+            out_dir.display().to_string(),
+        ],
+        vec![
+            "watch-sync".to_string(),
+            "--verify-mode".to_string(),
+            "option-b".to_string(),
+            "--abi-id".to_string(),
+            abi_id.to_hex(),
+            "--peer".to_string(),
+            peer_addr_json,
+            "--out-dir".to_string(),
+            out_dir.display().to_string(),
+        ],
+        vec![
+            "daemon".to_string(),
+            "--verify-mode".to_string(),
+            "option-b".to_string(),
+            "--data-dir".to_string(),
+            work_dir.join("daemon-data").display().to_string(),
+        ],
+        vec!["sync".to_string()],
+    ];
+
+    for args in cli_cases {
+        let out = Command::new(bin)
+            .args(&args)
+            .output()
+            .expect("invoke noble-iroh-store CLI");
+        assert!(
+            !out.status.success(),
+            "CLI `{args:?}` MUST fail closed while Option B adapter is quarantined"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(OPTION_B_ADAPTER_QUARANTINE_CODE),
+            "CLI `{args:?}` stderr must contain `{OPTION_B_ADAPTER_QUARANTINE_CODE}`, got: {stderr}"
+        );
+    }
+    assert!(!marker.exists(), "CLI must never spawn Option B mock binary");
 
     client.close().await;
     accept_handle.abort();
@@ -197,8 +401,6 @@ async fn e2e_iroh_quic_subprocess_boundary_rejects_unreplayed_and_tampered_and_h
 
 #[test]
 fn cli_admit_defaults_to_npkg_verify_mode_and_enforces_fail_closed() {
-    use std::process::Command;
-
     let work_dir = make_temp_dir("cli-admit-npkg");
     let out_dir = work_dir.join("out-slots");
     let staging_dir = work_dir.join("staging");
@@ -210,8 +412,8 @@ fn cli_admit_defaults_to_npkg_verify_mode_and_enforces_fail_closed() {
     .expect("write pubkey.json");
 
     let abi_id = AbiId::from_digest(Blake3Hex32::of_bytes(b"abi-npkg-cli-default"));
-    let good_bundle = make_bundle(&abi_id, 128, b"NPKG\x01\x00\x00\x00GOOD_NPKG", "embedded");
-    let bad_bundle = make_bundle(&abi_id, 32, b"NPKG\x01\x00\x00\x00BAD_NPKG", "embedded");
+    let good_bundle = make_bundle(&abi_id, 128, 64, b"NPKG\x01\x00\x00\x00GOOD_NPKG", "embedded");
+    let bad_bundle = make_bundle(&abi_id, 32, 64, b"NPKG\x01\x00\x00\x00BAD_NPKG", "embedded");
     let good_bundle_path = work_dir.join("good.bundle.json");
     let bad_bundle_path = work_dir.join("bad.bundle.json");
     fs::write(&good_bundle_path, good_bundle.to_wire_bytes().unwrap()).unwrap();

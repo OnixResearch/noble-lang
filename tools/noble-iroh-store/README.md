@@ -27,7 +27,7 @@
 - **Subprocess Verifier Adapters (`src/witness_adapter.rs`)**:
   - `SubprocessNpkgVerifier` (**DEFAULT** `--verify-mode npkg`): invokes `noble-witness-check verify-npkg --npkg <STAGED_NPKG> (--pubkey-json <PUBKEY> | --pubkey-hex <HEX>) --require-replayed` across the OS process boundary, requiring `schema == "noble-witness-check-npkg/v1"`, `status == "verified_live_replayed"`, `admitted == true`, `verified == true`, `live_replayed == true`, `independent_kernel_verified == true`, `unverified_text_bytes == 0`, `wx_clean == true`, `npkg_blake3 == bundle.artifact_blake3`, `abi_id == bundle.abi_id`, and `exported_symbol_count > 0 && exported_symbol_count == verified_symbol_count`.
   - `SubprocessPackageSoVerifier` (`--verify-mode package-so`): invokes `noble-witness-check verify-package-so --require-replayed` across the OS process boundary, requiring `status == "verified_live_replayed"`, `admitted == true`, `verified == true`, `live_replayed == true`, `independent_kernel_verified == true`, `unverified_text_bytes == 0`, `wx_clean == true`, `so_blake3 == bundle.artifact_blake3`, and 100% bound multi-symbol receipts (`exported_symbol_count > 0 && exported_symbol_count == verified_symbol_count`).
-  - `SubprocessWitnessVerifier` (`--verify-mode option-b`): invokes `noble-witness-check verify-option-b-export --live-replay`.
+  - `SubprocessWitnessVerifier` (`--verify-mode option-b` / `sync`): **QUARANTINED / UNAVAILABLE** (`AdapterAvailability::Quarantined`). Unconditionally fails closed with `E_STORE_OPTION_B_ADAPTER_QUARANTINED` (even if handed synthetic success JSON) until consumer-owned certification lands in Steps 3/5/6.
 
 ## CLI Subcommands
 
@@ -56,16 +56,9 @@ noble-iroh-store gc --data-dir ./node-data
 # Serve a single bundle over real Iroh QUIC (backward-compatible)
 noble-iroh-store serve --bundle bundle.json --author peer-a
 
-# Sync from a remote Iroh peer and verify across the noble-witness-check boundary
-noble-iroh-store sync \
-  --peer-addr-json '<EndpointAddr JSON>' \
-  --abi-id <64-hex> \
-  --manifest manifest.json \
-  --lms-pubkey-hex <64-hex> \
-  --target-theorem <name> \
-  --artifact-def <name> \
-  --candidate-ssa-blake3 <64-hex> \
-  --expected-prop-merkle <64-hex>
+# Legacy Option B `sync` subcommand is QUARANTINED / UNAVAILABLE (fails closed with
+# `E_STORE_OPTION_B_ADAPTER_QUARANTINED`); use `pull`, `admit`, or `daemon` with
+# `--verify-mode npkg` (default) or `--verify-mode package-so` instead.
 ```
 
 ## Verification
