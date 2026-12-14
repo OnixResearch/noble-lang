@@ -16,6 +16,7 @@ use noble_pcc_elf_core::elf64_loader::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::bound::CertifiedExecutionBound;
 use crate::live_replay_so::{STATEMENT_CHECKED_UNADMITTED_STATUS, LIVE_OPTION_B_DUAL_KERNEL_MODE};
 use crate::multisym_so::{VerifiedSymbolReceiptsSummary, OFFLINE_SYMBOL_RECEIPTS_MODE};
 use crate::{decode_strict_hex_32, parse_strict_json, werr, WitnessCheckError, OFFLINE_STRUCTURAL_MODE};
@@ -172,7 +173,7 @@ pub struct VerifiedPackageSoWitness {
     execution_model: Option<String>,
     exec_fn: Option<String>,
     peak_stack_fn: Option<String>,
-    proven_execution_bound: Option<serde_json::Value>,
+    proven_execution_bound: Option<CertifiedExecutionBound>,
     #[serde(skip_serializing_if = "Option::is_none")]
     symbol_receipts: Option<VerifiedSymbolReceiptsSummary>,
 }
@@ -203,7 +204,7 @@ impl VerifiedPackageSoWitness {
     pub fn execution_model(&self) -> Option<&str> { self.execution_model.as_deref() }
     pub fn exec_fn(&self) -> Option<&str> { self.exec_fn.as_deref() }
     pub fn peak_stack_fn(&self) -> Option<&str> { self.peak_stack_fn.as_deref() }
-    pub fn proven_execution_bound(&self) -> Option<&serde_json::Value> { self.proven_execution_bound.as_ref() }
+    pub fn proven_execution_bound(&self) -> Option<&CertifiedExecutionBound> { self.proven_execution_bound.as_ref() }
     pub fn symbol_receipts(&self) -> Option<&VerifiedSymbolReceiptsSummary> { self.symbol_receipts.as_ref() }
 }
 
@@ -522,7 +523,7 @@ fn audit_so_exec_zero_unverified(
 
 /// Derive receipt-backed execution metadata ONLY from non-diagnostic certified replayed symbol
 /// receipts (never fabricated for static or diagnostic-only package verification).
-fn derive_certified_bound_metadata(symbol_receipts: Option<&VerifiedSymbolReceiptsSummary>) -> (Option<String>, Option<String>, Option<String>, Option<serde_json::Value>) {
+fn derive_certified_bound_metadata(symbol_receipts: Option<&VerifiedSymbolReceiptsSummary>) -> (Option<String>, Option<String>, Option<String>, Option<CertifiedExecutionBound>) {
     let _certified = symbol_receipts.filter(|sr| sr.live_replayed() && !sr.replay_is_diagnostic_only() && sr.all_exported_symbols_bound());
     (None, None, None, None)
 }

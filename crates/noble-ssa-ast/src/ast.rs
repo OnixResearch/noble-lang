@@ -12,8 +12,6 @@ pub const MAX_SW_SLOTS: usize = 16_384;
 pub const MAX_SW_FRAME_BYTES: usize = 1024 * 1024;
 pub const MAX_SW_STATIC_STACK_BYTES: usize = (1 << 20) - 1;
 pub const MAX_SW_CALL_DEPTH: usize = 64;
-pub const MAX_SPEC_DEPTH: usize = 32;
-pub const MAX_SPEC_ANNOTATIONS: usize = 256;
 
 /// Structured fail-closed error carrying a machine-checkable error code (`E_SW_*` / `E_CALL_*`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -413,157 +411,6 @@ impl CalleeLookup for EmptyCalleeResolver {
     }
 }
 
-/// Closed scope selector distinguishing function `@post` annotations from loop `@inv` annotations.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SpecScopeMode {
-    /// Function-level `@post` annotation (`ret` permitted; parameters in scope).
-    Postcondition,
-    /// Loop-header `@inv` annotation (`ret` forbidden; pre-loop vars + loop iterator in scope).
-    LoopInvariant,
-}
-
-/// Binary arithmetic / bitwise operator permitted inside first-order `@post` and `@inv` terms.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SpecArithOp {
-    Add,
-    Sub,
-    Mul,
-    Band,
-    Bor,
-    Bxor,
-    Shl,
-    Shr,
-}
-
-impl SpecArithOp {
-    pub const fn canonical_tag(self) -> u8 {
-        match self {
-            Self::Add => 1,
-            Self::Sub => 2,
-            Self::Mul => 3,
-            Self::Band => 4,
-            Self::Bor => 5,
-            Self::Bxor => 6,
-            Self::Shl => 7,
-            Self::Shr => 8,
-        }
-    }
-}
-
-/// Comparison operator permitted inside first-order `@post` and `@inv` predicates.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SpecCmpOp {
-    Eq,
-    Ne,
-    Ule,
-    Ult,
-    Uge,
-    Ugt,
-}
-
-impl SpecCmpOp {
-    pub const fn canonical_tag(self) -> u8 {
-        match self {
-            Self::Eq => 1,
-            Self::Ne => 2,
-            Self::Ule => 3,
-            Self::Ult => 4,
-            Self::Uge => 5,
-            Self::Ugt => 6,
-        }
-    }
-}
-
-/// Memory snapshot selector inside `@post`/`@inv` memory reads (`mem.*` vs `old.mem.*`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SpecMemSnapshot {
-    Current,
-    EntryOld,
-}
-
-impl SpecMemSnapshot {
-    pub const fn canonical_tag(self) -> u8 {
-        match self {
-            Self::Current => 1,
-            Self::EntryOld => 2,
-        }
-    }
-}
-
-/// First-order 64-bit scalar / memory term inside `@post` and `@inv` annotations.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SpecExpr {
-    /// Resolved SSA variable slot (`%x` -> slot index).
-    Slot(usize),
-    /// Alpha-normalized De Bruijn index for a `forall`-bound quantifier variable (0 = innermost).
-    BoundVar(usize),
-    /// Function return value (`ret`, valid only in `@post`).
-    Ret,
-    /// 64-bit unsigned integer immediate.
-    Imm(u64),
-    /// Binary arithmetic or bitwise operation.
-    BinOp {
-        op: SpecArithOp,
-        lhs: Box<SpecExpr>,
-        rhs: Box<SpecExpr>,
-    },
-    /// Typed memory read `mem.uN[base + offset]` or `old.mem.uN[base + offset]`.
-    MemLoad {
-        snapshot: SpecMemSnapshot,
-        width: LoadWidth,
-        base: Box<SpecExpr>,
-        offset: Box<SpecExpr>,
-    },
-}
-
-/// First-order predicate AST for optional `@post` and `@inv` annotations on NSSA.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SpecPred {
-    /// Scalar comparison (`lhs <op> rhs`).
-    Cmp {
-        op: SpecCmpOp,
-        lhs: SpecExpr,
-        rhs: SpecExpr,
-    },
-    /// Logical conjunction (`lhs && rhs`).
-    And(Box<SpecPred>, Box<SpecPred>),
-    /// Logical implication (`lhs => rhs`).
-    Implies(Box<SpecPred>, Box<SpecPred>),
-    /// Bounded universal quantification (`forall %j in lo..hi: body`).
-    ForallRange {
-        lo: SpecExpr,
-        hi: SpecExpr,
-        body: Box<SpecPred>,
-    },
-    /// Write-footprint frame predicate (`writes_only base[lo..hi)`).
-    WritesOnly {
-        base: SpecExpr,
-        lo: SpecExpr,
-        hi: SpecExpr,
-    },
-    /// Unmodified-region preservation predicate (`preserved base[lo..hi)`).
-    Preserved {
-        base: SpecExpr,
-        lo: SpecExpr,
-        hi: SpecExpr,
-    },
-}
-
-/// Structured optional function postcondition (`@post <pred>`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PostAnnotation {
-    pub pred: SpecPred,
-}
-
-/// Structured optional loop invariant (`@inv <pred>`) bound to a `for` loop in pre-order.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LoopInvariant {
-    pub loop_idx: usize,
-    pub iter_slot: usize,
-    pub count_slot: usize,
-    pub pred: SpecPred,
-}
-
 /// Private zero-sized witness token proving definite-assignment validation succeeded at parse time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct CheckedDefInit;
@@ -571,20 +418,15 @@ pub(crate) struct CheckedDefInit;
 /// Immutable, consumer-parsed & definite-assignment-checked `StoreWorld` SSA program.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoreWorldSsaProgram {
-    pub(crate) fn_name: String,
-    pub(crate) arity: usize,
-    pub(crate) num_slots: usize,
-    pub(crate) frame_bytes: usize,
-    pub(crate) body: StoreWorldStmt,
-    pub(crate) ret_slot: usize,
-    pub(crate) entry_pre: StoreWorldEntryPre,
-    pub(crate) postconditions: Vec<PostAnnotation>,
-    pub(crate) loop_invariants: Vec<LoopInvariant>,
-    pub(crate) callees: Vec<ResolvedBuiltinCallee>,
-    pub(crate) sw_callees: Vec<ResolvedSwCallee>,
-    pub(crate) sw_imports: Vec<ResolvedSwImport>,
-    pub(crate) ssa_blake3: Blake3Hex,
-    pub(crate) _def_init_checked: CheckedDefInit,
+    pub(crate) fn_name: String, pub(crate) arity: usize, pub(crate) num_slots: usize,
+    pub(crate) frame_bytes: usize, pub(crate) body: StoreWorldStmt, pub(crate) ret_slot: usize,
+    pub(crate) entry_pre: StoreWorldEntryPre, pub(crate) callees: Vec<ResolvedBuiltinCallee>,
+    pub(crate) sw_callees: Vec<ResolvedSwCallee>, pub(crate) sw_imports: Vec<ResolvedSwImport>,
+    pub(crate) ssa_blake3: Blake3Hex, pub(crate) _def_init_checked: CheckedDefInit,
+    #[cfg(feature = "experimental-vcgen-annotations")]
+    pub(crate) postconditions: Vec<crate::vcgen_annotations::PostAnnotation>,
+    #[cfg(feature = "experimental-vcgen-annotations")]
+    pub(crate) loop_invariants: Vec<crate::vcgen_annotations::LoopInvariant>,
 }
 
 impl StoreWorldSsaProgram {
@@ -595,8 +437,10 @@ impl StoreWorldSsaProgram {
     pub fn body(&self) -> &StoreWorldStmt { &self.body }
     pub const fn ret_slot(&self) -> usize { self.ret_slot }
     pub fn entry_pre(&self) -> &StoreWorldEntryPre { &self.entry_pre }
-    pub fn postconditions(&self) -> &[PostAnnotation] { &self.postconditions }
-    pub fn loop_invariants(&self) -> &[LoopInvariant] { &self.loop_invariants }
+    #[cfg(feature = "experimental-vcgen-annotations")]
+    pub fn postconditions(&self) -> &[crate::vcgen_annotations::PostAnnotation] { &self.postconditions }
+    #[cfg(feature = "experimental-vcgen-annotations")]
+    pub fn loop_invariants(&self) -> &[crate::vcgen_annotations::LoopInvariant] { &self.loop_invariants }
     pub fn callees(&self) -> &[ResolvedBuiltinCallee] { &self.callees }
     pub fn sw_callees(&self) -> &[ResolvedSwCallee] { &self.sw_callees }
     pub fn sw_imports(&self) -> &[ResolvedSwImport] { &self.sw_imports }
@@ -611,7 +455,6 @@ impl StoreWorldSsaProgram {
 
     pub fn depth(&self) -> usize {
         let v1_max = self.sw_callees.iter().map(|c| c.depth).max().unwrap_or(0);
-        let v2_max = self.sw_imports.iter().map(|c| c.depth).max().unwrap_or(0);
-        v1_max.max(v2_max).saturating_add(1)
+        v1_max.max(self.sw_imports.iter().map(|c| c.depth).max().unwrap_or(0)).saturating_add(1)
     }
 }

@@ -236,14 +236,17 @@ pub struct NpkgWitnessConfig {
     pub staging_dir: PathBuf,
 }
 
-/// Optional checker-certified execution bound record parsed from checker stdout JSON.
+/// Structured checker-certified execution bound record parsed from checker stdout JSON.
+/// Every field is optional on the wire so any omission fails closed to
+/// `AdmissionVerdict::ResearchOnly` (`E_ADMISSION_BOUND_REQUIRED`) rather than fabricating defaults.
 #[derive(Debug, Deserialize)]
 struct CertifiedBoundWire {
-    unit: String,
-    accounting_rule: String,
-    execution_model: String,
-    expr_json: String,
-    theorem_ref: String,
+    unit: Option<String>,
+    accounting_rule: Option<String>,
+    execution_model: Option<String>,
+    expr_json: Option<String>,
+    theorem_ref: Option<String>,
+    theorem_digest: Option<String>,
 }
 
 /// Untrusted JSON output wire struct parsed from `noble-witness-check verify-npkg` stdout.
@@ -521,51 +524,159 @@ fn parse_accounting_rule_strict(raw: &str) -> Result<AccountingRule, String> {
     }
 }
 
+enum ParsedCertifiedBound {
+    Certified {
+        bound: ProvenBound,
+        theorem_digest: [u8; 32],
+    },
+    MissingOrIncomplete(String),
+    Invalid(String, String),
+}
+
+fn non_empty_trimmed(opt: Option<String>) -> Option<String> {
+    opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
 fn parse_certified_bound_from_wire(
     bound_wire: Option<CertifiedBoundWire>,
     scalar_step: Option<u64>,
-    default_model: &ExecutionModel,
-    default_thm_ref: &str,
-) -> Result<Option<ProvenBound>, (String, String)> {
-    if let Some(bw) = bound_wire {
-        let CertifiedBoundWire {
-            unit,
-            accounting_rule,
-            execution_model,
-            expr_json,
-            theorem_ref,
-        } = bw;
-        let parsed_unit = ResourceUnit::parse_strict(&unit)
-            .map_err(|e| (e.code.to_string(), e.message))?;
-        let parsed_rule = parse_accounting_rule_strict(&accounting_rule)
-            .map_err(|m| ("E_WITNESS_INVALID_BOUND".to_string(), m))?;
-        let parsed_model = parse_execution_model_strict(&execution_model)
-            .map_err(|m| ("E_WITNESS_INVALID_BOUND".to_string(), m))?;
-        let expr = BoundExpr::from_canonical_json(&expr_json)
-            .map_err(|e| (e.code.to_string(), e.message))?;
-        let dom = InputDomain::new("checker_certified_domain", BTreeMap::new())
-            .map_err(|e| (e.code.to_string(), e.message))?;
-        let pb = ProvenBound::new(parsed_unit, dom, expr, parsed_model, parsed_rule, theorem_ref)
-            .map_err(|e| (e.code.to_string(), e.message))?;
-        return Ok(Some(pb));
+) -> ParsedCertifiedBound {
+    if scalar_step == Some(u64::MAX) {
+        return ParsedCertifiedBound::Invalid(
+            "E_BOUND_PLACEHOLDER_FORBIDDEN".to_string(),
+            "u64::MAX step-bound placeholder is forbidden".to_string(),
+        );
     }
 
-    if let Some(steps) = scalar_step {
-        let dom = InputDomain::new("checker_certified_const", BTreeMap::new())
-            .map_err(|e| (e.code.to_string(), e.message))?;
-        let pb = ProvenBound::new(
-            ResourceUnit::InclusiveNativeInstructions,
-            dom,
-            BoundExpr::Const(steps),
-            default_model.clone(),
-            AccountingRule::InclusiveNativeInsnCount,
-            default_thm_ref,
-        )
-        .map_err(|e| (e.code.to_string(), e.message))?;
-        return Ok(Some(pb));
+    let Some(bw) = bound_wire else {
+        let reason = if scalar_step.is_some() {
+            "checker emitted bare scalar proven_step_bound without structured proven_execution_bound theorem metadata (ResearchOnly — slot admission refused)"
+        } else {
+            "checker output lacks structured proven_execution_bound (ResearchOnly — slot admission refused)"
+        };
+        return ParsedCertifiedBound::MissingOrIncomplete(reason.to_string());
+    };
+
+    let CertifiedBoundWire {
+        unit,
+        accounting_rule,
+        execution_model,
+        expr_json,
+        theorem_ref,
+        theorem_digest,
+    } = bw;
+
+    let unit = non_empty_trimmed(unit);
+    let accounting_rule = non_empty_trimmed(accounting_rule);
+    let execution_model = non_empty_trimmed(execution_model);
+    let expr_json = non_empty_trimmed(expr_json);
+    let theorem_ref = non_empty_trimmed(theorem_ref);
+    let theorem_digest = non_empty_trimmed(theorem_digest);
+
+    // Always validate any present `expr_json` early so forged `u64::MAX` placeholders or
+    // malformed expressions hard-reject even if another structured bound field was omitted.
+    let parsed_expr = match expr_json.as_deref() {
+        Some(raw_expr) => match BoundExpr::from_canonical_json(raw_expr) {
+            Ok(expr) => Some(expr),
+            Err(e) => return ParsedCertifiedBound::Invalid(e.code.to_string(), e.message),
+        },
+        None => None,
+    };
+
+    let mut missing: Vec<&'static str> = Vec::new();
+    if unit.is_none() {
+        missing.push("unit");
+    }
+    if parsed_expr.is_none() {
+        missing.push("expr_json");
+    }
+    if execution_model.is_none() {
+        missing.push("execution_model");
+    }
+    if accounting_rule.is_none() {
+        missing.push("accounting_rule");
+    }
+    if theorem_ref.is_none() {
+        missing.push("theorem_ref");
+    }
+    if theorem_digest.is_none() {
+        missing.push("theorem_digest");
+    }
+    if !missing.is_empty() {
+        return ParsedCertifiedBound::MissingOrIncomplete(format!(
+            "structured proven_execution_bound omitted required field(s) [{}] (ResearchOnly — slot admission refused)",
+            missing.join(", ")
+        ));
     }
 
-    Ok(None)
+    let (
+        Some(unit),
+        Some(expr),
+        Some(execution_model),
+        Some(accounting_rule),
+        Some(theorem_ref),
+        Some(theorem_digest_hex),
+    ) = (
+        unit,
+        parsed_expr,
+        execution_model,
+        accounting_rule,
+        theorem_ref,
+        theorem_digest,
+    )
+    else {
+        return ParsedCertifiedBound::MissingOrIncomplete(
+            "structured proven_execution_bound incomplete".to_string(),
+        );
+    };
+
+    let parsed_unit = match ResourceUnit::parse_strict(&unit) {
+        Ok(u) => u,
+        Err(e) => return ParsedCertifiedBound::Invalid(e.code.to_string(), e.message),
+    };
+    let parsed_rule = match parse_accounting_rule_strict(&accounting_rule) {
+        Ok(r) => r,
+        Err(m) => return ParsedCertifiedBound::Invalid("E_WITNESS_INVALID_BOUND".to_string(), m),
+    };
+    let parsed_model = match parse_execution_model_strict(&execution_model) {
+        Ok(m) => m,
+        Err(m) => return ParsedCertifiedBound::Invalid("E_WITNESS_INVALID_BOUND".to_string(), m),
+    };
+    let parsed_digest = match Blake3Hex32::parse_hex(&theorem_digest_hex) {
+        Ok(d) => *d.as_bytes(),
+        Err(e) => {
+            return ParsedCertifiedBound::Invalid(
+                "E_WITNESS_INVALID_BOUND".to_string(),
+                format!("invalid proven_execution_bound.theorem_digest: {e}"),
+            );
+        }
+    };
+    if parsed_digest == [0u8; 32] {
+        return ParsedCertifiedBound::Invalid(
+            "E_WITNESS_INVALID_BOUND".to_string(),
+            "proven_execution_bound.theorem_digest must be non-zero".to_string(),
+        );
+    }
+    let dom = match InputDomain::new("checker_certified_domain", BTreeMap::new()) {
+        Ok(d) => d,
+        Err(e) => return ParsedCertifiedBound::Invalid(e.code.to_string(), e.message),
+    };
+    let pb = match ProvenBound::new(
+        parsed_unit,
+        dom,
+        expr,
+        parsed_model,
+        parsed_rule,
+        theorem_ref,
+    ) {
+        Ok(b) => b,
+        Err(e) => return ParsedCertifiedBound::Invalid(e.code.to_string(), e.message),
+    };
+
+    ParsedCertifiedBound::Certified {
+        bound: pb,
+        theorem_digest: parsed_digest,
+    }
 }
 
 struct AdapterAuthorizationInput<'a> {
@@ -1453,13 +1564,13 @@ struct RequiredCheckerMetadataRaw {
     execution_model: Option<String>,
     exec_fn: Option<String>,
     peak_stack_fn: Option<String>,
-    default_thm_ref: &'static str,
     is_statement_checked_unadmitted: bool,
 }
 
 struct ValidatedCheckerMetadata {
     model: ExecutionModel,
     bound: ProvenBound,
+    theorem_digest: [u8; 32],
     exec_fn: String,
     peak_stack_fn: String,
 }
@@ -1469,15 +1580,18 @@ enum CheckerMetadataOutcome {
     Verdict(AdmissionVerdict),
 }
 
-/// Strictly require certified execution bound AND explicit `execution_model`, `exec_fn`, and
-/// `peak_stack_fn` from checker JSON — ZERO silent defaults!
+/// Strictly require structured checker-emitted `proven_execution_bound` AND explicit
+/// `execution_model`, `exec_fn`, and `peak_stack_fn` from checker JSON — ZERO silent defaults
+/// and ZERO bare-scalar fallback fabrication!
 ///
-/// - Invalid/forged values (`u64::MAX` placeholder, unknown `execution_model`, malformed bound)
-///   fail closed with `AdmissionVerdict::Rejected`.
-/// - Missing certified execution bound, diagnostic `statement_checked_unadmitted` output, or any
-///   missing/empty `execution_model`, `exec_fn`, or `peak_stack_fn` fails closed into
-///   `AdmissionVerdict::ResearchOnly` (`E_ADMISSION_BOUND_REQUIRED` /
-///   `E_ADMISSION_MISSING_CHECKER_METADATA`), refusing slot admission.
+/// - Invalid/forged values (`u64::MAX` placeholder, unknown `execution_model`, malformed bound,
+///   all-zero `theorem_digest`, model disagreement) fail closed with `AdmissionVerdict::Rejected`.
+/// - Missing/incomplete structured `proven_execution_bound` (including bare scalar
+///   `proven_step_bound` without structured theorem metadata), diagnostic
+///   `statement_checked_unadmitted` output, or any missing/empty `execution_model`, `exec_fn`, or
+///   `peak_stack_fn` fails closed into `AdmissionVerdict::ResearchOnly`
+///   (`E_ADMISSION_BOUND_REQUIRED` / `E_ADMISSION_MISSING_CHECKER_METADATA`), refusing slot
+///   admission.
 fn validate_required_checker_metadata_and_bound(
     raw: RequiredCheckerMetadataRaw,
     bundle: &ImplBundle,
@@ -1493,17 +1607,22 @@ fn validate_required_checker_metadata_and_bound(
         execution_model,
         exec_fn,
         peak_stack_fn,
-        default_thm_ref,
         is_statement_checked_unadmitted,
     } = raw;
 
-    // 1. Always reject forbidden u64::MAX placeholders and malformed wire fields first.
-    if proven_step_bound == Some(u64::MAX) {
-        return CheckerMetadataOutcome::Verdict(AdmissionVerdict::Rejected {
-            code: "E_BOUND_PLACEHOLDER_FORBIDDEN".to_string(),
-            reason: "u64::MAX step-bound placeholder is forbidden".to_string(),
-        });
-    }
+    // 1. Validate structured execution bound (and reject forbidden u64::MAX placeholders / malformed
+    //    fields fail-closed before any ResearchOnly downgrade).
+    let parsed_bound = parse_certified_bound_from_wire(proven_execution_bound, proven_step_bound);
+    let (certified_bound, missing_bound_reason) = match parsed_bound {
+        ParsedCertifiedBound::Certified {
+            bound,
+            theorem_digest,
+        } => (Some((bound, theorem_digest)), None),
+        ParsedCertifiedBound::MissingOrIncomplete(reason) => (None, Some(reason)),
+        ParsedCertifiedBound::Invalid(code, reason) => {
+            return CheckerMetadataOutcome::Verdict(AdmissionVerdict::Rejected { code, reason });
+        }
+    };
 
     let parsed_model = match execution_model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw_model) => match parse_execution_model_strict(raw_model) {
@@ -1525,32 +1644,10 @@ fn validate_required_checker_metadata_and_bound(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
-    // Validate structured `proven_execution_bound` early so malformed/u64::MAX bounds always
-    // hard-reject even if another metadata field was omitted.
-    let prevalidated_structured_bound = match proven_execution_bound {
-        Some(bw) => {
-            let model_hint = parsed_model
-                .clone()
-                .unwrap_or(ExecutionModel::NobleRegionMachine);
-            match parse_certified_bound_from_wire(Some(bw), None, &model_hint, default_thm_ref) {
-                Ok(b) => b,
-                Err((code, reason)) => {
-                    return CheckerMetadataOutcome::Verdict(AdmissionVerdict::Rejected {
-                        code,
-                        reason,
-                    });
-                }
-            }
-        }
-        None => None,
-    };
-
-    let has_bound = prevalidated_structured_bound.is_some() || proven_step_bound.is_some();
-
     // 2. Diagnostic `statement_checked_unadmitted` from real `noble-witness-check` never grants
     //    slot admission; downgrade fail-closed to ResearchOnly.
     if is_statement_checked_unadmitted {
-        let (code, reason) = if !has_bound {
+        let (code, reason) = if certified_bound.is_none() {
             (
                 E_ADMISSION_BOUND_REQUIRED,
                 "checker emitted `statement_checked_unadmitted` with no certified execution bound (ResearchOnly — slot admission refused)".to_string(),
@@ -1577,8 +1674,10 @@ fn validate_required_checker_metadata_and_bound(
         ));
     }
 
-    // 3. Missing certified execution bound -> ResearchOnly (E_ADMISSION_BOUND_REQUIRED).
-    if !has_bound {
+    // 3. Missing or incomplete structured `proven_execution_bound` (including bare scalar
+    //    `proven_step_bound` without structured theorem metadata) -> ResearchOnly
+    //    (`E_ADMISSION_BOUND_REQUIRED`).
+    let Some((bound, theorem_digest)) = certified_bound else {
         return CheckerMetadataOutcome::Verdict(build_research_only_verdict(
             MissingMetadataResearchInput {
                 bundle,
@@ -1590,10 +1689,12 @@ fn validate_required_checker_metadata_and_bound(
                 provided_model: parsed_model,
                 provided_exec_fn: parsed_exec_fn,
                 code: E_ADMISSION_BOUND_REQUIRED,
-                reason: "checker output lacks certified proven_execution_bound / proven_step_bound (ResearchOnly — slot admission refused)".to_string(),
+                reason: missing_bound_reason.unwrap_or_else(|| {
+                    "checker output lacks structured proven_execution_bound (ResearchOnly — slot admission refused)".to_string()
+                }),
             },
         ));
-    }
+    };
 
     // 4. Require explicit execution_model, exec_fn, and peak_stack_fn — ZERO silent defaults!
     let mut missing: Vec<&'static str> = Vec::new();
@@ -1635,38 +1736,21 @@ fn validate_required_checker_metadata_and_bound(
         });
     };
 
-    let bound = match prevalidated_structured_bound {
-        Some(pb) => pb,
-        None => match parse_certified_bound_from_wire(None, proven_step_bound, &model, default_thm_ref) {
-            Ok(Some(pb)) => pb,
-            Ok(None) => {
-                return CheckerMetadataOutcome::Verdict(build_research_only_verdict(
-                    MissingMetadataResearchInput {
-                        bundle,
-                        spec_id,
-                        artifact_blake3,
-                        checker_digest,
-                        statement_blake3,
-                        policy,
-                        provided_model: Some(model),
-                        provided_exec_fn: Some(exec_fn_str),
-                        code: E_ADMISSION_BOUND_REQUIRED,
-                        reason: "checker output lacks certified execution bound".to_string(),
-                    },
-                ));
-            }
-            Err((code, reason)) => {
-                return CheckerMetadataOutcome::Verdict(AdmissionVerdict::Rejected {
-                    code,
-                    reason,
-                });
-            }
-        },
-    };
+    if bound.execution_model() != &model {
+        return CheckerMetadataOutcome::Verdict(AdmissionVerdict::Rejected {
+            code: "E_WITNESS_INVALID_BOUND".to_string(),
+            reason: format!(
+                "proven_execution_bound.execution_model `{}` disagrees with top-level execution_model `{}`",
+                bound.execution_model().label(),
+                model.label(),
+            ),
+        });
+    }
 
     CheckerMetadataOutcome::Valid(Box::new(ValidatedCheckerMetadata {
         model,
         bound,
+        theorem_digest,
         exec_fn: exec_fn_str,
         peak_stack_fn: peak_stack_fn_str,
     }))
@@ -1903,6 +1987,7 @@ pub fn parse_package_so_witness_output(
     let ValidatedCheckerMetadata {
         model,
         bound,
+        theorem_digest: bound_theorem_digest,
         exec_fn: validated_exec_fn,
         peak_stack_fn: validated_peak_stack_fn,
     } = match validate_required_checker_metadata_and_bound(
@@ -1912,7 +1997,6 @@ pub fn parse_package_so_witness_output(
             execution_model,
             exec_fn,
             peak_stack_fn,
-            default_thm_ref: "PackageSo.certified_execution_bound",
             is_statement_checked_unadmitted,
         },
         bundle,
@@ -1930,8 +2014,9 @@ pub fn parse_package_so_witness_output(
         verification_mode.unwrap_or_else(|| "live_option_b_dual_kernel_replayed".to_string());
     let sr_b3 = sr_bundle_blake3.unwrap_or_else(|| "unreported".to_string());
     let verified_count = verified_symbol_count.unwrap_or(0);
+    let bound_thm_hex = blake3::Hash::from_bytes(bound_theorem_digest).to_hex();
     let summary = format!(
-        "noble-witness-check:verify-package-so:{mode_str}:syms={verified_count}/{exported_symbol_count}:stack={verified_manifest_stack_bytes}:bundle={sr_b3}"
+        "noble-witness-check:verify-package-so:{mode_str}:syms={verified_count}/{exported_symbol_count}:stack={verified_manifest_stack_bytes}:bundle={sr_b3}:bound_thm={bound_thm_hex}"
     );
 
     authorize_adapter_evidence(AdapterAuthorizationInput {
@@ -2271,6 +2356,7 @@ pub fn parse_npkg_witness_output(
     let ValidatedCheckerMetadata {
         model,
         bound,
+        theorem_digest: bound_theorem_digest,
         exec_fn: validated_exec_fn,
         peak_stack_fn: validated_peak_stack_fn,
     } = match validate_required_checker_metadata_and_bound(
@@ -2280,7 +2366,6 @@ pub fn parse_npkg_witness_output(
             execution_model,
             exec_fn,
             peak_stack_fn,
-            default_thm_ref: "Npkg.certified_execution_bound",
             is_statement_checked_unadmitted,
         },
         bundle,
@@ -2294,8 +2379,9 @@ pub fn parse_npkg_witness_output(
         CheckerMetadataOutcome::Verdict(verdict) => return verdict,
     };
 
+    let bound_thm_hex = blake3::Hash::from_bytes(bound_theorem_digest).to_hex();
     let summary = format!(
-        "noble-witness-check:verify-npkg:syms={verified_symbol_count}/{exported_symbol_count}:hdr={}:art={}:so={}:exec={}:off={exec_text_off}:len={exec_text_len}",
+        "noble-witness-check:verify-npkg:syms={verified_symbol_count}/{exported_symbol_count}:hdr={}:art={}:so={}:exec={}:off={exec_text_off}:len={exec_text_len}:bound_thm={bound_thm_hex}",
         checked_header.to_hex(),
         checked_art.to_hex(),
         checked_so.to_hex(),
@@ -2784,5 +2870,229 @@ impl AdmissionVerifierPort for SubprocessNpkgVerifier {
             Ok(out) => parse_npkg_witness_output(out.exit_code, &out.stdout, bundle),
             Err(err) => reject_subprocess_error(err, "noble-witness-check verify-npkg"),
         }
+    }
+}
+
+#[cfg(test)]
+mod p2_3_structured_bound_unit_tests {
+    use super::*;
+    use crate::core::ImplBundleParams;
+
+    fn sample_bundle(bytes: &[u8], claimed_step: u64) -> ImplBundle {
+        let spec_id = SpecId::from_digest(Blake3Hex32::of_bytes(b"p2-3-spec"));
+        let contract_id = ContractId::from_digest(Blake3Hex32::of_bytes(b"p2-3-contract"));
+        let abi_id = AbiId::from_digest(Blake3Hex32::of_bytes(b"p2-3-abi"));
+        ImplBundle::build(ImplBundleParams {
+            spec_id,
+            contract_id,
+            abi_id,
+            isa_required: IsaTarget::X86_64Avx512,
+            claimed_step_bound: claimed_step,
+            claimed_stack_bytes: 64,
+            artifact_bytes: bytes.to_vec(),
+            witness_payload: "p2-3-unit".to_string(),
+        })
+        .expect("build sample bundle")
+    }
+
+    fn structured_bound_json(step: u64, model: &str, thm_digest: &str) -> serde_json::Value {
+        serde_json::json!({
+            "unit": "inclusive_native_instructions",
+            "expr_json": format!("{{\"op\":\"const\",\"value\":\"{step}\"}}"),
+            "execution_model": model,
+            "accounting_rule": "inclusive_native_insn_count",
+            "theorem_ref": "NobleCert.step_bound",
+            "theorem_digest": thm_digest,
+        })
+    }
+
+    fn base_package_so_json(bundle: &ImplBundle) -> serde_json::Value {
+        serde_json::json!({
+            "status": "verified_live_replayed",
+            "verification_depth": "spec_verified",
+            "admitted": true,
+            "verified": true,
+            "live_replayed": true,
+            "independent_kernel_verified": true,
+            "unverified_text_bytes": 0,
+            "wx_clean": true,
+            "spec_id": bundle.spec_id().to_hex(),
+            "contract_id": bundle.contract_id().to_hex(),
+            "abi_id": bundle.abi_id().to_hex(),
+            "so_blake3": bundle.artifact_blake3().to_hex(),
+            "execution_model": "x86_64_store_world",
+            "exec_fn": "ExecStoreWorldLinked",
+            "peak_stack_fn": "peakStack",
+            "verification_mode": "live_option_b_dual_kernel_replayed",
+            "symbol_receipts": {
+                "exported_symbol_count": 2,
+                "verified_symbol_count": 2,
+                "all_exported_symbols_bound": true,
+                "live_replayed": true,
+                "bundle_blake3": bundle.artifact_blake3().to_hex()
+            }
+        })
+    }
+
+    fn base_npkg_json(bundle: &ImplBundle) -> serde_json::Value {
+        let hdr = Blake3Hex32::of_bytes(b"hdr").to_hex();
+        let art = Blake3Hex32::of_bytes(b"art").to_hex();
+        let so = Blake3Hex32::of_bytes(b"so").to_hex();
+        let txt = Blake3Hex32::of_bytes(b"txt").to_hex();
+        serde_json::json!({
+            "schema": NPKG_WITNESS_SCHEMA,
+            "status": "verified_live_replayed",
+            "verification_depth": "spec_verified",
+            "admitted": true,
+            "verified": true,
+            "live_replayed": true,
+            "independent_kernel_verified": true,
+            "unverified_text_bytes": 0,
+            "wx_clean": true,
+            "npkg_blake3": bundle.artifact_blake3().to_hex(),
+            "header_blake3": hdr,
+            "spec_id": bundle.spec_id().to_hex(),
+            "contract_id": bundle.contract_id().to_hex(),
+            "abi_id": bundle.abi_id().to_hex(),
+            "artifact_blake3": art,
+            "so_blake3": so,
+            "exec_text_blake3": txt,
+            "exec_text_off": 4096,
+            "exec_text_len": 4096,
+            "execution_model": "x86_64_store_world",
+            "exec_fn": "ExecStoreWorldLinked",
+            "peak_stack_fn": "peakStack",
+            "exported_symbol_count": 2,
+            "verified_symbol_count": 2,
+            "symbols": [{"name": "k", "stack_bound_bytes": 64}],
+            "symbol_receipts": {
+                "exported_symbol_count": 2,
+                "verified_symbol_count": 2,
+                "all_exported_symbols_bound": true,
+                "live_replayed": true
+            }
+        })
+    }
+
+    #[test]
+    fn structured_bound_admits_and_bare_scalar_fails_closed_to_research_only() {
+        let thm_digest = Blake3Hex32::of_bytes(b"real-bound-theorem").to_hex();
+
+        // 1. Positive structured bound admission (.so + .npkg)
+        let so_bundle = sample_bundle(b"so-structured-ok", 64);
+        let mut so_ok = base_package_so_json(&so_bundle);
+        so_ok["proven_execution_bound"] = structured_bound_json(64, "x86_64_store_world", &thm_digest);
+        let so_bytes = serde_json::to_vec(&so_ok).expect("serialize");
+        match parse_package_so_witness_output(Some(0), &so_bytes, &so_bundle, 64) {
+            AdmissionVerdict::Verified(rcpt) => {
+                assert_eq!(rcpt.proven_step_bound_at_min(), 64);
+                assert!(rcpt.checker_summary().contains(&thm_digest));
+            }
+            other => panic!("expected Verified for structured .so bound, got {other:?}"),
+        }
+
+        let npkg_bundle = sample_bundle(b"npkg-structured-ok", 48);
+        let mut npkg_ok = base_npkg_json(&npkg_bundle);
+        npkg_ok["proven_execution_bound"] = structured_bound_json(48, "x86_64_store_world", &thm_digest);
+        let npkg_bytes = serde_json::to_vec(&npkg_ok).expect("serialize");
+        match parse_npkg_witness_output(Some(0), &npkg_bytes, &npkg_bundle) {
+            AdmissionVerdict::Verified(rcpt) => {
+                assert_eq!(rcpt.proven_step_bound_at_min(), 48);
+                assert!(rcpt.checker_summary().contains(&thm_digest));
+            }
+            other => panic!("expected Verified for structured .npkg bound, got {other:?}"),
+        }
+
+        // 2. Bare scalar `proven_step_bound` without structured `proven_execution_bound` MUST fail
+        //    closed to ResearchOnly (`E_ADMISSION_BOUND_REQUIRED`) on BOTH `.so` and `.npkg`!
+        let mut so_scalar = base_package_so_json(&so_bundle);
+        so_scalar["proven_step_bound"] = serde_json::json!(64);
+        let so_scalar_bytes = serde_json::to_vec(&so_scalar).expect("serialize");
+        match parse_package_so_witness_output(Some(0), &so_scalar_bytes, &so_bundle, 64) {
+            AdmissionVerdict::ResearchOnly {
+                code,
+                reason: _,
+                evidence: _,
+            } => {
+                assert_eq!(code, E_ADMISSION_BOUND_REQUIRED);
+            }
+            other => panic!("bare scalar .so bound must fail closed to ResearchOnly, got {other:?}"),
+        }
+
+        let mut npkg_scalar = base_npkg_json(&npkg_bundle);
+        npkg_scalar["proven_step_bound"] = serde_json::json!(48);
+        let npkg_scalar_bytes = serde_json::to_vec(&npkg_scalar).expect("serialize");
+        match parse_npkg_witness_output(Some(0), &npkg_scalar_bytes, &npkg_bundle) {
+            AdmissionVerdict::ResearchOnly {
+                code,
+                reason: _,
+                evidence: _,
+            } => {
+                assert_eq!(code, E_ADMISSION_BOUND_REQUIRED);
+            }
+            other => panic!("bare scalar .npkg bound must fail closed to ResearchOnly, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn omitting_any_structured_bound_field_fails_closed_to_research_only_and_invalid_values_reject() {
+        let thm_digest = Blake3Hex32::of_bytes(b"real-bound-theorem-2").to_hex();
+        let npkg_bundle = sample_bundle(b"npkg-missing-fields", 64);
+
+        for omitted in [
+            "unit",
+            "expr_json",
+            "execution_model",
+            "accounting_rule",
+            "theorem_ref",
+            "theorem_digest",
+        ] {
+            let mut payload = base_npkg_json(&npkg_bundle);
+            let mut bound = structured_bound_json(64, "x86_64_store_world", &thm_digest);
+            bound.as_object_mut().expect("obj").remove(omitted);
+            payload["proven_execution_bound"] = bound;
+            let bytes = serde_json::to_vec(&payload).expect("serialize");
+            match parse_npkg_witness_output(Some(0), &bytes, &npkg_bundle) {
+                AdmissionVerdict::ResearchOnly {
+                    code,
+                    reason,
+                    evidence: _,
+                } => {
+                    assert_eq!(code, E_ADMISSION_BOUND_REQUIRED, "omitted `{omitted}`");
+                    assert!(reason.contains(omitted), "reason should name `{omitted}`: {reason}");
+                }
+                other => panic!("omitting `{omitted}` must yield ResearchOnly, got {other:?}"),
+            }
+        }
+
+        // All-zero theorem_digest -> hard Rejected
+        let mut zero_digest = base_npkg_json(&npkg_bundle);
+        zero_digest["proven_execution_bound"] =
+            structured_bound_json(64, "x86_64_store_world", &"00".repeat(32));
+        let bytes = serde_json::to_vec(&zero_digest).expect("serialize");
+        assert!(matches!(
+            parse_npkg_witness_output(Some(0), &bytes, &npkg_bundle),
+            AdmissionVerdict::Rejected { ref code, reason: _ } if code == "E_WITNESS_INVALID_BOUND"
+        ));
+
+        // Model disagreement between bound and top-level execution_model -> hard Rejected
+        let mut model_mismatch = base_npkg_json(&npkg_bundle);
+        model_mismatch["proven_execution_bound"] =
+            structured_bound_json(64, "x86_64_regalloc_linked", &thm_digest);
+        let bytes = serde_json::to_vec(&model_mismatch).expect("serialize");
+        assert!(matches!(
+            parse_npkg_witness_output(Some(0), &bytes, &npkg_bundle),
+            AdmissionVerdict::Rejected { ref code, reason: _ } if code == "E_WITNESS_INVALID_BOUND"
+        ));
+
+        // u64::MAX placeholder inside expr_json -> hard Rejected (`E_BOUND_PLACEHOLDER_FORBIDDEN`)
+        let mut max_expr = base_npkg_json(&npkg_bundle);
+        max_expr["proven_execution_bound"] =
+            structured_bound_json(u64::MAX, "x86_64_store_world", &thm_digest);
+        let bytes = serde_json::to_vec(&max_expr).expect("serialize");
+        assert!(matches!(
+            parse_npkg_witness_output(Some(0), &bytes, &npkg_bundle),
+            AdmissionVerdict::Rejected { ref code, reason: _ } if code == "E_BOUND_PLACEHOLDER_FORBIDDEN"
+        ));
     }
 }

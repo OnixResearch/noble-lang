@@ -1163,6 +1163,10 @@ fn real_option_b_subprocess_e2e_cmp_eq_probe_admits_rejects_replay_and_controls(
     let replay_json: serde_json::Value =
         serde_json::from_slice(&replay_out.stdout).expect("parse statement_replayed JSON");
     assert_eq!(replay_json["status"], "statement_replayed");
+    assert!(
+        replay_json["proven_execution_bound"].is_null(),
+        "uncertified verify-option-b-export statement_replayed must emit null proven_execution_bound"
+    );
     assert_eq!(replay_json["admitted"], false);
 
     let manifest_bytes = fs::read(&manifest_path).expect("read manifest bytes");
@@ -1800,7 +1804,7 @@ HEADER="$(head -n 1 "$NPKG")"
 IFS='|' read -r MODE B3 STEP STACK MODEL EXECFN PEAKFN <<< "$HEADER"
 case "$MODE" in
   OK)
-    printf '{{"schema":"{schema}","status":"verified_live_replayed","verification_depth":"spec_verified","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"unverified_text_bytes":0,"wx_clean":true,"npkg_blake3":"%s","header_blake3":"{hdr}","spec_id":"{spec}","contract_id":"{contract}","abi_id":"{abi}","artifact_blake3":"{art}","so_blake3":"{so}","exec_text_blake3":"{txt}","exec_text_off":4096,"exec_text_len":4096,"proven_step_bound":%s,"execution_model":"%s","exec_fn":"%s","peak_stack_fn":"%s","exported_symbol_count":2,"verified_symbol_count":2,"symbols":[{{"name":"k","stack_bound_bytes":%s}}],"symbol_receipts":{{"exported_symbol_count":2,"verified_symbol_count":2,"all_exported_symbols_bound":true,"live_replayed":true}}}}\n' "$B3" "$STEP" "$MODEL" "$EXECFN" "$PEAKFN" "$STACK"
+    printf '{{"schema":"{schema}","status":"verified_live_replayed","verification_depth":"spec_verified","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"unverified_text_bytes":0,"wx_clean":true,"npkg_blake3":"%s","header_blake3":"{hdr}","spec_id":"{spec}","contract_id":"{contract}","abi_id":"{abi}","artifact_blake3":"{art}","so_blake3":"{so}","exec_text_blake3":"{txt}","exec_text_off":4096,"exec_text_len":4096,"proven_execution_bound":{{"unit":"inclusive_native_instructions","expr_json":"{{\\"op\\":\\"const\\",\\"value\\":\\"%s\\"}}","execution_model":"%s","accounting_rule":"inclusive_native_insn_count","theorem_ref":"NobleCert.step_bound","theorem_digest":"{art}"}},"execution_model":"%s","exec_fn":"%s","peak_stack_fn":"%s","exported_symbol_count":2,"verified_symbol_count":2,"symbols":[{{"name":"k","stack_bound_bytes":%s}}],"symbol_receipts":{{"exported_symbol_count":2,"verified_symbol_count":2,"all_exported_symbols_bound":true,"live_replayed":true}}}}\n' "$B3" "$STEP" "$MODEL" "$MODEL" "$EXECFN" "$PEAKFN" "$STACK"
     ;;
   BOUNDLESS)
     printf '{{"schema":"{schema}","status":"verified_live_replayed","verification_depth":"spec_verified","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"unverified_text_bytes":0,"wx_clean":true,"npkg_blake3":"%s","header_blake3":"{hdr}","spec_id":"{spec}","contract_id":"{contract}","abi_id":"{abi}","artifact_blake3":"{art}","so_blake3":"{so}","exec_text_blake3":"{txt}","exec_text_off":4096,"exec_text_len":4096,"exported_symbol_count":2,"verified_symbol_count":2,"symbols":[{{"name":"k","stack_bound_bytes":%s}}],"symbol_receipts":{{"exported_symbol_count":2,"verified_symbol_count":2,"all_exported_symbols_bound":true,"live_replayed":true}}}}\n' "$B3" "$STACK"
@@ -1857,7 +1861,7 @@ if [ -z "$ROW" ]; then exit 1; fi
 IFS='|' read -r _T MODE B3 STEP STACK MODEL EXECFN PEAKFN <<< "$ROW"
 case "$MODE" in
   OK)
-    printf '{{"schema":"{schema}","status":"verified_live_replayed","verification_depth":"spec_verified","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"unverified_text_bytes":0,"wx_clean":true,"npkg_blake3":"%s","header_blake3":"{hdr}","spec_id":"{spec}","contract_id":"{contract}","abi_id":"{abi}","artifact_blake3":"{art}","so_blake3":"{so}","exec_text_blake3":"{txt}","exec_text_off":4096,"exec_text_len":4096,"proven_step_bound":%s,"execution_model":"%s","exec_fn":"%s","peak_stack_fn":"%s","exported_symbol_count":2,"verified_symbol_count":2,"symbols":[{{"name":"k","stack_bound_bytes":%s}}],"symbol_receipts":{{"exported_symbol_count":2,"verified_symbol_count":2,"all_exported_symbols_bound":true,"live_replayed":true}}}}\n' "$B3" "$STEP" "$MODEL" "$EXECFN" "$PEAKFN" "$STACK"
+    printf '{{"schema":"{schema}","status":"verified_live_replayed","verification_depth":"spec_verified","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"unverified_text_bytes":0,"wx_clean":true,"npkg_blake3":"%s","header_blake3":"{hdr}","spec_id":"{spec}","contract_id":"{contract}","abi_id":"{abi}","artifact_blake3":"{art}","so_blake3":"{so}","exec_text_blake3":"{txt}","exec_text_off":4096,"exec_text_len":4096,"proven_execution_bound":{{"unit":"inclusive_native_instructions","expr_json":"{{\\"op\\":\\"const\\",\\"value\\":\\"%s\\"}}","execution_model":"%s","accounting_rule":"inclusive_native_insn_count","theorem_ref":"NobleCert.step_bound","theorem_digest":"{art}"}},"execution_model":"%s","exec_fn":"%s","peak_stack_fn":"%s","exported_symbol_count":2,"verified_symbol_count":2,"symbols":[{{"name":"k","stack_bound_bytes":%s}}],"symbol_receipts":{{"exported_symbol_count":2,"verified_symbol_count":2,"all_exported_symbols_bound":true,"live_replayed":true}}}}\n' "$B3" "$STEP" "$MODEL" "$MODEL" "$EXECFN" "$PEAKFN" "$STACK"
     ;;
   BOUNDLESS)
     printf '{{"schema":"{schema}","status":"verified_live_replayed","verification_depth":"spec_verified","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"unverified_text_bytes":0,"wx_clean":true,"npkg_blake3":"%s","header_blake3":"{hdr}","spec_id":"{spec}","contract_id":"{contract}","abi_id":"{abi}","artifact_blake3":"{art}","so_blake3":"{so}","exec_text_blake3":"{txt}","exec_text_off":4096,"exec_text_len":4096,"exported_symbol_count":2,"verified_symbol_count":2,"symbols":[{{"name":"k","stack_bound_bytes":%s}}],"symbol_receipts":{{"exported_symbol_count":2,"verified_symbol_count":2,"all_exported_symbols_bound":true,"live_replayed":true}}}}\n' "$B3" "$STACK"
@@ -1866,13 +1870,19 @@ case "$MODE" in
     printf '{{"schema":"{schema}","status":"verified_live_replayed","verification_depth":"spec_verified","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"unverified_text_bytes":0,"wx_clean":true,"npkg_blake3":"%s","header_blake3":"{hdr}","spec_id":"{spec}","contract_id":"{contract}","abi_id":"{abi}","artifact_blake3":"{art}","so_blake3":"{so}","exec_text_blake3":"{txt}","exec_text_off":4096,"exec_text_len":4096,"proven_step_bound":18446744073709551615,"exported_symbol_count":2,"verified_symbol_count":2,"symbols":[{{"name":"k","stack_bound_bytes":%s}}],"symbol_receipts":{{"exported_symbol_count":2,"verified_symbol_count":2,"all_exported_symbols_bound":true,"live_replayed":true}}}}\n' "$B3" "$STACK"
     ;;
   MISSING_MODEL)
-    printf '{{"schema":"{schema}","status":"verified_live_replayed","verification_depth":"spec_verified","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"unverified_text_bytes":0,"wx_clean":true,"npkg_blake3":"%s","header_blake3":"{hdr}","spec_id":"{spec}","contract_id":"{contract}","abi_id":"{abi}","artifact_blake3":"{art}","so_blake3":"{so}","exec_text_blake3":"{txt}","exec_text_off":4096,"exec_text_len":4096,"proven_step_bound":%s,"exec_fn":"%s","peak_stack_fn":"%s","exported_symbol_count":2,"verified_symbol_count":2,"symbols":[{{"name":"k","stack_bound_bytes":%s}}],"symbol_receipts":{{"exported_symbol_count":2,"verified_symbol_count":2,"all_exported_symbols_bound":true,"live_replayed":true}}}}\n' "$B3" "$STEP" "$EXECFN" "$PEAKFN" "$STACK"
+    printf '{{"schema":"{schema}","status":"verified_live_replayed","verification_depth":"spec_verified","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"unverified_text_bytes":0,"wx_clean":true,"npkg_blake3":"%s","header_blake3":"{hdr}","spec_id":"{spec}","contract_id":"{contract}","abi_id":"{abi}","artifact_blake3":"{art}","so_blake3":"{so}","exec_text_blake3":"{txt}","exec_text_off":4096,"exec_text_len":4096,"proven_execution_bound":{{"unit":"inclusive_native_instructions","expr_json":"{{\\"op\\":\\"const\\",\\"value\\":\\"%s\\"}}","execution_model":"%s","accounting_rule":"inclusive_native_insn_count","theorem_ref":"NobleCert.step_bound","theorem_digest":"{art}"}},"exec_fn":"%s","peak_stack_fn":"%s","exported_symbol_count":2,"verified_symbol_count":2,"symbols":[{{"name":"k","stack_bound_bytes":%s}}],"symbol_receipts":{{"exported_symbol_count":2,"verified_symbol_count":2,"all_exported_symbols_bound":true,"live_replayed":true}}}}\n' "$B3" "$STEP" "$MODEL" "$EXECFN" "$PEAKFN" "$STACK"
     ;;
   MISSING_EXEC_FN)
-    printf '{{"schema":"{schema}","status":"verified_live_replayed","verification_depth":"spec_verified","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"unverified_text_bytes":0,"wx_clean":true,"npkg_blake3":"%s","header_blake3":"{hdr}","spec_id":"{spec}","contract_id":"{contract}","abi_id":"{abi}","artifact_blake3":"{art}","so_blake3":"{so}","exec_text_blake3":"{txt}","exec_text_off":4096,"exec_text_len":4096,"proven_step_bound":%s,"execution_model":"%s","peak_stack_fn":"%s","exported_symbol_count":2,"verified_symbol_count":2,"symbols":[{{"name":"k","stack_bound_bytes":%s}}],"symbol_receipts":{{"exported_symbol_count":2,"verified_symbol_count":2,"all_exported_symbols_bound":true,"live_replayed":true}}}}\n' "$B3" "$STEP" "$MODEL" "$PEAKFN" "$STACK"
+    printf '{{"schema":"{schema}","status":"verified_live_replayed","verification_depth":"spec_verified","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"unverified_text_bytes":0,"wx_clean":true,"npkg_blake3":"%s","header_blake3":"{hdr}","spec_id":"{spec}","contract_id":"{contract}","abi_id":"{abi}","artifact_blake3":"{art}","so_blake3":"{so}","exec_text_blake3":"{txt}","exec_text_off":4096,"exec_text_len":4096,"proven_execution_bound":{{"unit":"inclusive_native_instructions","expr_json":"{{\\"op\\":\\"const\\",\\"value\\":\\"%s\\"}}","execution_model":"%s","accounting_rule":"inclusive_native_insn_count","theorem_ref":"NobleCert.step_bound","theorem_digest":"{art}"}},"execution_model":"%s","peak_stack_fn":"%s","exported_symbol_count":2,"verified_symbol_count":2,"symbols":[{{"name":"k","stack_bound_bytes":%s}}],"symbol_receipts":{{"exported_symbol_count":2,"verified_symbol_count":2,"all_exported_symbols_bound":true,"live_replayed":true}}}}\n' "$B3" "$STEP" "$MODEL" "$MODEL" "$PEAKFN" "$STACK"
     ;;
   MISSING_PEAK_FN)
-    printf '{{"schema":"{schema}","status":"verified_live_replayed","verification_depth":"spec_verified","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"unverified_text_bytes":0,"wx_clean":true,"npkg_blake3":"%s","header_blake3":"{hdr}","spec_id":"{spec}","contract_id":"{contract}","abi_id":"{abi}","artifact_blake3":"{art}","so_blake3":"{so}","exec_text_blake3":"{txt}","exec_text_off":4096,"exec_text_len":4096,"proven_step_bound":%s,"execution_model":"%s","exec_fn":"%s","exported_symbol_count":2,"verified_symbol_count":2,"symbols":[{{"name":"k","stack_bound_bytes":%s}}],"symbol_receipts":{{"exported_symbol_count":2,"verified_symbol_count":2,"all_exported_symbols_bound":true,"live_replayed":true}}}}\n' "$B3" "$STEP" "$MODEL" "$EXECFN" "$STACK"
+    printf '{{"schema":"{schema}","status":"verified_live_replayed","verification_depth":"spec_verified","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"unverified_text_bytes":0,"wx_clean":true,"npkg_blake3":"%s","header_blake3":"{hdr}","spec_id":"{spec}","contract_id":"{contract}","abi_id":"{abi}","artifact_blake3":"{art}","so_blake3":"{so}","exec_text_blake3":"{txt}","exec_text_off":4096,"exec_text_len":4096,"proven_execution_bound":{{"unit":"inclusive_native_instructions","expr_json":"{{\\"op\\":\\"const\\",\\"value\\":\\"%s\\"}}","execution_model":"%s","accounting_rule":"inclusive_native_insn_count","theorem_ref":"NobleCert.step_bound","theorem_digest":"{art}"}},"execution_model":"%s","exec_fn":"%s","exported_symbol_count":2,"verified_symbol_count":2,"symbols":[{{"name":"k","stack_bound_bytes":%s}}],"symbol_receipts":{{"exported_symbol_count":2,"verified_symbol_count":2,"all_exported_symbols_bound":true,"live_replayed":true}}}}\n' "$B3" "$STEP" "$MODEL" "$MODEL" "$EXECFN" "$STACK"
+    ;;
+  SCALAR_ONLY)
+    printf '{{"schema":"{schema}","status":"verified_live_replayed","verification_depth":"spec_verified","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"unverified_text_bytes":0,"wx_clean":true,"npkg_blake3":"%s","header_blake3":"{hdr}","spec_id":"{spec}","contract_id":"{contract}","abi_id":"{abi}","artifact_blake3":"{art}","so_blake3":"{so}","exec_text_blake3":"{txt}","exec_text_off":4096,"exec_text_len":4096,"proven_step_bound":%s,"execution_model":"%s","exec_fn":"%s","peak_stack_fn":"%s","exported_symbol_count":2,"verified_symbol_count":2,"symbols":[{{"name":"k","stack_bound_bytes":%s}}],"symbol_receipts":{{"exported_symbol_count":2,"verified_symbol_count":2,"all_exported_symbols_bound":true,"live_replayed":true}}}}\n' "$B3" "$STEP" "$MODEL" "$EXECFN" "$PEAKFN" "$STACK"
+    ;;
+  INCOMPLETE_BOUND)
+    printf '{{"schema":"{schema}","status":"verified_live_replayed","verification_depth":"spec_verified","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"unverified_text_bytes":0,"wx_clean":true,"npkg_blake3":"%s","header_blake3":"{hdr}","spec_id":"{spec}","contract_id":"{contract}","abi_id":"{abi}","artifact_blake3":"{art}","so_blake3":"{so}","exec_text_blake3":"{txt}","exec_text_off":4096,"exec_text_len":4096,"proven_execution_bound":{{"unit":"inclusive_native_instructions","expr_json":"{{\\"op\\":\\"const\\",\\"value\\":\\"%s\\"}}","execution_model":"%s","accounting_rule":"inclusive_native_insn_count","theorem_ref":"NobleCert.step_bound"}},"execution_model":"%s","exec_fn":"%s","peak_stack_fn":"%s","exported_symbol_count":2,"verified_symbol_count":2,"symbols":[{{"name":"k","stack_bound_bytes":%s}}],"symbol_receipts":{{"exported_symbol_count":2,"verified_symbol_count":2,"all_exported_symbols_bound":true,"live_replayed":true}}}}\n' "$B3" "$STEP" "$MODEL" "$MODEL" "$EXECFN" "$PEAKFN" "$STACK"
     ;;
   *)
     exit 1
@@ -2104,6 +2114,41 @@ esac
         assert!(missing_meta_npkg_slots.current_slot(&abi_id).is_none());
     }
 
+    // (f3) P2 #3 fail-closed controls on `.npkg`: bare scalar `proven_step_bound` without
+    // structured `proven_execution_bound` (and incomplete structured bound missing
+    // `theorem_digest`) MUST fail closed to ResearchOnly (`E_ADMISSION_BOUND_REQUIRED`) and
+    // refuse slot admission!
+    for (tag, mode) in [
+        ("NPKG_SCALAR_ONLY", "SCALAR_ONLY"),
+        ("NPKG_INCOMPLETE_BOUND", "INCOMPLETE_BOUND"),
+    ] {
+        let bad_bound = add_npkg_case(
+            tag,
+            mode,
+            50,
+            50,
+            64,
+            64,
+            "x86_64_store_world",
+            "ExecStoreWorldLinked",
+            "peakStack",
+            16,
+        );
+        let verdict = npkg_verifier.verify_bundle(&bad_bound);
+        assert!(
+            matches!(
+                verdict,
+                AdmissionVerdict::ResearchOnly { ref code, .. }
+                    if code == E_ADMISSION_BOUND_REQUIRED
+            ),
+            "npkg case `{mode}` MUST yield ResearchOnly ({E_ADMISSION_BOUND_REQUIRED}), got {verdict:?}"
+        );
+        assert!(missing_meta_engine
+            .verify_and_admit_bundle(bad_bound, &npkg_verifier, &mut missing_meta_npkg_slots)
+            .is_err());
+        assert!(missing_meta_npkg_slots.current_slot(&abi_id).is_none());
+    }
+
     // (g) POSITIVE CONTROL + OFFLINE DIFFERENT-SIZED SWAP (v1 size=38 B -> v2 size=150 B)!
     let npkg_v1 = add_npkg_case(
         "NPKG_V1_SMALL",
@@ -2197,7 +2242,7 @@ ABI_HEX="$(extract abi_id)"
 MODE="$(cat -- "$SO_PATH" | cut -d: -f2)"
 case "$MODE" in
   OK)
-    printf '{"status":"verified_live_replayed","verification_depth":"spec_verified","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"unverified_text_bytes":0,"wx_clean":true,"spec_id":"%s","contract_id":"%s","abi_id":"%s","so_blake3":"%s","proven_step_bound":60,"execution_model":"x86_64_store_world","exec_fn":"ExecStoreWorldLinked","peak_stack_fn":"peakStack","verification_mode":"live_option_b_dual_kernel_replayed","symbol_receipts":{"exported_symbol_count":2,"verified_symbol_count":2,"all_exported_symbols_bound":true,"live_replayed":true,"bundle_blake3":"%s"}}\n' "$SPEC_HEX" "$CONTRACT_HEX" "$ABI_HEX" "$SO_HEX" "$SO_HEX"
+    printf '{"status":"verified_live_replayed","verification_depth":"spec_verified","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"unverified_text_bytes":0,"wx_clean":true,"spec_id":"%s","contract_id":"%s","abi_id":"%s","so_blake3":"%s","proven_execution_bound":{"unit":"inclusive_native_instructions","expr_json":"{\\"op\\":\\"const\\",\\"value\\":\\"60\\"}","execution_model":"x86_64_store_world","accounting_rule":"inclusive_native_insn_count","theorem_ref":"NobleCert.step_bound","theorem_digest":"%s"},"execution_model":"x86_64_store_world","exec_fn":"ExecStoreWorldLinked","peak_stack_fn":"peakStack","verification_mode":"live_option_b_dual_kernel_replayed","symbol_receipts":{"exported_symbol_count":2,"verified_symbol_count":2,"all_exported_symbols_bound":true,"live_replayed":true,"bundle_blake3":"%s"}}\n' "$SPEC_HEX" "$CONTRACT_HEX" "$ABI_HEX" "$SO_HEX" "$SO_HEX" "$SO_HEX"
     ;;
   BOUNDLESS)
     printf '{"status":"verified_live_replayed","verification_depth":"spec_verified","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"unverified_text_bytes":0,"wx_clean":true,"spec_id":"%s","contract_id":"%s","abi_id":"%s","so_blake3":"%s","verification_mode":"live_option_b_dual_kernel_replayed","symbol_receipts":{"exported_symbol_count":2,"verified_symbol_count":2,"all_exported_symbols_bound":true,"live_replayed":true,"bundle_blake3":"%s"}}\n' "$SPEC_HEX" "$CONTRACT_HEX" "$ABI_HEX" "$SO_HEX" "$SO_HEX"
@@ -2206,13 +2251,19 @@ case "$MODE" in
     printf '{"status":"verified_live_replayed","verification_depth":"spec_verified","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"unverified_text_bytes":0,"wx_clean":true,"spec_id":"%s","contract_id":"%s","abi_id":"%s","so_blake3":"%s","proven_step_bound":18446744073709551615,"verification_mode":"live_option_b_dual_kernel_replayed","symbol_receipts":{"exported_symbol_count":2,"verified_symbol_count":2,"all_exported_symbols_bound":true,"live_replayed":true,"bundle_blake3":"%s"}}\n' "$SPEC_HEX" "$CONTRACT_HEX" "$ABI_HEX" "$SO_HEX" "$SO_HEX"
     ;;
   MISSING_MODEL)
-    printf '{"status":"verified_live_replayed","verification_depth":"spec_verified","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"unverified_text_bytes":0,"wx_clean":true,"spec_id":"%s","contract_id":"%s","abi_id":"%s","so_blake3":"%s","proven_step_bound":60,"exec_fn":"ExecStoreWorldLinked","peak_stack_fn":"peakStack","verification_mode":"live_option_b_dual_kernel_replayed","symbol_receipts":{"exported_symbol_count":2,"verified_symbol_count":2,"all_exported_symbols_bound":true,"live_replayed":true,"bundle_blake3":"%s"}}\n' "$SPEC_HEX" "$CONTRACT_HEX" "$ABI_HEX" "$SO_HEX" "$SO_HEX"
+    printf '{"status":"verified_live_replayed","verification_depth":"spec_verified","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"unverified_text_bytes":0,"wx_clean":true,"spec_id":"%s","contract_id":"%s","abi_id":"%s","so_blake3":"%s","proven_execution_bound":{"unit":"inclusive_native_instructions","expr_json":"{\\"op\\":\\"const\\",\\"value\\":\\"60\\"}","execution_model":"x86_64_store_world","accounting_rule":"inclusive_native_insn_count","theorem_ref":"NobleCert.step_bound","theorem_digest":"%s"},"exec_fn":"ExecStoreWorldLinked","peak_stack_fn":"peakStack","verification_mode":"live_option_b_dual_kernel_replayed","symbol_receipts":{"exported_symbol_count":2,"verified_symbol_count":2,"all_exported_symbols_bound":true,"live_replayed":true,"bundle_blake3":"%s"}}\n' "$SPEC_HEX" "$CONTRACT_HEX" "$ABI_HEX" "$SO_HEX" "$SO_HEX" "$SO_HEX"
     ;;
   MISSING_EXEC_FN)
-    printf '{"status":"verified_live_replayed","verification_depth":"spec_verified","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"unverified_text_bytes":0,"wx_clean":true,"spec_id":"%s","contract_id":"%s","abi_id":"%s","so_blake3":"%s","proven_step_bound":60,"execution_model":"x86_64_store_world","peak_stack_fn":"peakStack","verification_mode":"live_option_b_dual_kernel_replayed","symbol_receipts":{"exported_symbol_count":2,"verified_symbol_count":2,"all_exported_symbols_bound":true,"live_replayed":true,"bundle_blake3":"%s"}}\n' "$SPEC_HEX" "$CONTRACT_HEX" "$ABI_HEX" "$SO_HEX" "$SO_HEX"
+    printf '{"status":"verified_live_replayed","verification_depth":"spec_verified","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"unverified_text_bytes":0,"wx_clean":true,"spec_id":"%s","contract_id":"%s","abi_id":"%s","so_blake3":"%s","proven_execution_bound":{"unit":"inclusive_native_instructions","expr_json":"{\\"op\\":\\"const\\",\\"value\\":\\"60\\"}","execution_model":"x86_64_store_world","accounting_rule":"inclusive_native_insn_count","theorem_ref":"NobleCert.step_bound","theorem_digest":"%s"},"execution_model":"x86_64_store_world","peak_stack_fn":"peakStack","verification_mode":"live_option_b_dual_kernel_replayed","symbol_receipts":{"exported_symbol_count":2,"verified_symbol_count":2,"all_exported_symbols_bound":true,"live_replayed":true,"bundle_blake3":"%s"}}\n' "$SPEC_HEX" "$CONTRACT_HEX" "$ABI_HEX" "$SO_HEX" "$SO_HEX" "$SO_HEX"
     ;;
   MISSING_PEAK_FN)
-    printf '{"status":"verified_live_replayed","verification_depth":"spec_verified","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"unverified_text_bytes":0,"wx_clean":true,"spec_id":"%s","contract_id":"%s","abi_id":"%s","so_blake3":"%s","proven_step_bound":60,"execution_model":"x86_64_store_world","exec_fn":"ExecStoreWorldLinked","verification_mode":"live_option_b_dual_kernel_replayed","symbol_receipts":{"exported_symbol_count":2,"verified_symbol_count":2,"all_exported_symbols_bound":true,"live_replayed":true,"bundle_blake3":"%s"}}\n' "$SPEC_HEX" "$CONTRACT_HEX" "$ABI_HEX" "$SO_HEX" "$SO_HEX"
+    printf '{"status":"verified_live_replayed","verification_depth":"spec_verified","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"unverified_text_bytes":0,"wx_clean":true,"spec_id":"%s","contract_id":"%s","abi_id":"%s","so_blake3":"%s","proven_execution_bound":{"unit":"inclusive_native_instructions","expr_json":"{\\"op\\":\\"const\\",\\"value\\":\\"60\\"}","execution_model":"x86_64_store_world","accounting_rule":"inclusive_native_insn_count","theorem_ref":"NobleCert.step_bound","theorem_digest":"%s"},"execution_model":"x86_64_store_world","exec_fn":"ExecStoreWorldLinked","verification_mode":"live_option_b_dual_kernel_replayed","symbol_receipts":{"exported_symbol_count":2,"verified_symbol_count":2,"all_exported_symbols_bound":true,"live_replayed":true,"bundle_blake3":"%s"}}\n' "$SPEC_HEX" "$CONTRACT_HEX" "$ABI_HEX" "$SO_HEX" "$SO_HEX" "$SO_HEX"
+    ;;
+  SCALAR_ONLY)
+    printf '{"status":"verified_live_replayed","verification_depth":"spec_verified","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"unverified_text_bytes":0,"wx_clean":true,"spec_id":"%s","contract_id":"%s","abi_id":"%s","so_blake3":"%s","proven_step_bound":60,"execution_model":"x86_64_store_world","exec_fn":"ExecStoreWorldLinked","peak_stack_fn":"peakStack","verification_mode":"live_option_b_dual_kernel_replayed","symbol_receipts":{"exported_symbol_count":2,"verified_symbol_count":2,"all_exported_symbols_bound":true,"live_replayed":true,"bundle_blake3":"%s"}}\n' "$SPEC_HEX" "$CONTRACT_HEX" "$ABI_HEX" "$SO_HEX" "$SO_HEX"
+    ;;
+  INCOMPLETE_BOUND)
+    printf '{"status":"verified_live_replayed","verification_depth":"spec_verified","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"unverified_text_bytes":0,"wx_clean":true,"spec_id":"%s","contract_id":"%s","abi_id":"%s","so_blake3":"%s","proven_execution_bound":{"unit":"inclusive_native_instructions","expr_json":"{\\"op\\":\\"const\\",\\"value\\":\\"60\\"}","execution_model":"x86_64_store_world","accounting_rule":"inclusive_native_insn_count","theorem_ref":"NobleCert.step_bound"},"execution_model":"x86_64_store_world","exec_fn":"ExecStoreWorldLinked","peak_stack_fn":"peakStack","verification_mode":"live_option_b_dual_kernel_replayed","symbol_receipts":{"exported_symbol_count":2,"verified_symbol_count":2,"all_exported_symbols_bound":true,"live_replayed":true,"bundle_blake3":"%s"}}\n' "$SPEC_HEX" "$CONTRACT_HEX" "$ABI_HEX" "$SO_HEX" "$SO_HEX"
     ;;
   *)
     exit 1
@@ -2329,6 +2380,37 @@ esac
         );
         assert!(engine
             .verify_and_admit_bundle(so_missing, &so_verifier, &mut missing_so_slots)
+            .is_err());
+        assert!(missing_so_slots.current_slot(&abi_id).is_none());
+    }
+
+    // P2 #3 fail-closed controls on `.so`: bare scalar `proven_step_bound` without structured
+    // `proven_execution_bound` (and incomplete structured bound missing `theorem_digest`) MUST
+    // fail closed to ResearchOnly (`E_ADMISSION_BOUND_REQUIRED`) and refuse slot admission!
+    for mode in ["SCALAR_ONLY", "INCOMPLETE_BOUND"] {
+        let so_bad_bound = ImplBundle::build(ImplBundleParams {
+            spec_id: spec_id.clone(),
+            contract_id: contract_id.clone(),
+            abi_id: abi_id.clone(),
+            isa_required: IsaTarget::X86_64Avx512,
+            claimed_step_bound: 60,
+            claimed_stack_bytes: 64,
+            artifact_bytes: format!("SO:{mode}:bytes").into_bytes(),
+            witness_payload: "pkg-so".to_string(),
+        })
+        .unwrap();
+        write_so_manifest(&so_bad_bound);
+        let verdict = so_verifier.verify_bundle(&so_bad_bound);
+        assert!(
+            matches!(
+                verdict,
+                AdmissionVerdict::ResearchOnly { ref code, .. }
+                    if code == E_ADMISSION_BOUND_REQUIRED
+            ),
+            ".so case `{mode}` MUST yield ResearchOnly ({E_ADMISSION_BOUND_REQUIRED}), got {verdict:?}"
+        );
+        assert!(engine
+            .verify_and_admit_bundle(so_bad_bound, &so_verifier, &mut missing_so_slots)
             .is_err());
         assert!(missing_so_slots.current_slot(&abi_id).is_none());
     }

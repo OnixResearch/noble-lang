@@ -27,6 +27,7 @@ pub use pinned::{
     NPKG_PINNED_SPEC_MANIFEST_SCHEMA_V1,
 };
 
+use crate::bound::CertifiedExecutionBound;
 use crate::live_replay_so::{
     replay_symbol_option_b_export, verify_pinned_replay_kernels, PackageSoLiveReplayConfig,
     SymbolReplayTarget, VerifiedReplayKernelPins, STATEMENT_CHECKED_UNADMITTED_STATUS,
@@ -188,7 +189,7 @@ pub struct VerifiedNpkgWitness {
     execution_model: Option<String>,
     exec_fn: Option<String>,
     peak_stack_fn: Option<String>,
-    proven_execution_bound: Option<serde_json::Value>,
+    proven_execution_bound: Option<CertifiedExecutionBound>,
     symbol_receipts: Option<VerifiedSymbolReceiptsSummary>,
     /// `null` when no validated witness supplied independently authenticated `spec_id` bindings.
     pinned_spec_ids: Option<BTreeMap<String, String>>,
@@ -225,7 +226,7 @@ impl VerifiedNpkgWitness {
     pub fn execution_model(&self) -> Option<&str> { self.execution_model.as_deref() }
     pub fn exec_fn(&self) -> Option<&str> { self.exec_fn.as_deref() }
     pub fn peak_stack_fn(&self) -> Option<&str> { self.peak_stack_fn.as_deref() }
-    pub fn proven_execution_bound(&self) -> Option<&serde_json::Value> { self.proven_execution_bound.as_ref() }
+    pub fn proven_execution_bound(&self) -> Option<&CertifiedExecutionBound> { self.proven_execution_bound.as_ref() }
     pub fn symbol_receipts(&self) -> Option<&VerifiedSymbolReceiptsSummary> { self.symbol_receipts.as_ref() }
     pub fn pinned_spec_ids(&self) -> Option<&BTreeMap<String, String>> { self.pinned_spec_ids.as_ref() }
     pub fn replayed_kernel_pins(&self) -> Option<&VerifiedReplayKernelPins> { self.replayed_kernel_pins.as_ref() }

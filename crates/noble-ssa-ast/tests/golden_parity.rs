@@ -303,7 +303,7 @@ fn source_hygiene_zero_unsafe_allow_command_or_bool_params() {
             }
         }
     }
-    assert_eq!(file_count, 7);
+    assert_eq!(file_count, 8);
 }
 
 #[test]

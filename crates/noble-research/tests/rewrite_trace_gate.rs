@@ -1,13 +1,15 @@
 #![forbid(unsafe_code)]
 
 use noble_research::rewrite_trace::{
-    byte_offset, exec_logged, program_byte_len, replay_and_validate_trace, validate_optimized_ct,
-    CondCode, CoreInsn, Gpr, RewriteError, RewriteRuleEntry, RewriteRuleStore, RewriteSideCond,
-    RewriteStep, RtLeakEvent, RtState, RuleId, SecrecyLabel,
+    byte_offset, canonical_theorem_export_digest, exec_logged, pinned_theorem_export_digest,
+    program_byte_len, replay_and_validate_trace, validate_optimized_ct,
+    verify_rule_against_lean_export, verify_theorem_against_lean_export, CondCode, CoreInsn, Gpr,
+    RewriteError, RewriteRuleEntry, RewriteRuleStore, RewriteSideCond, RewriteStep, RtLeakEvent,
+    RtState, RuleId, SecrecyLabel, PINNED_RULE_ADD_ZERO_ELIM_DIGEST,
+    PINNED_RULE_SHIFT_BY_ONE_COMPACT_DIGEST, PINNED_RULE_SHIFT_OR_TO_ROL_DIGEST,
+    PINNED_VALIDATE_OPTIMIZED_CT_DIGEST, THM_RULE_ADD_ZERO_ELIM, THM_RULE_SHIFT_BY_ONE_COMPACT,
+    THM_RULE_SHIFT_OR_TO_ROL, THM_VALIDATE_OPTIMIZED_CT,
 };
-
-const DEMO_EXPORT_DIGEST: &str =
-    "noble-rewrite-trace-lean435-triple-kernel-export-v1";
 
 fn secret_rdi_labels() -> [SecrecyLabel; 16] {
     let mut labels = [SecrecyLabel::Pub; 16];
@@ -44,7 +46,7 @@ fn assert_functional_equiv(a: &RtState, b: &RtState) {
 #[test]
 fn gate_length_changing_shift_or_to_rol_accepted() {
     let mut store = RewriteRuleStore::new();
-    let rol_rule = RewriteRuleEntry::rule_shift_or_to_rol(Gpr::Rax, Gpr::R10, 7, DEMO_EXPORT_DIGEST);
+    let rol_rule = RewriteRuleEntry::pinned_shift_or_to_rol(Gpr::Rax, Gpr::R10, 7);
     let rol_id = store.insert(rol_rule).expect("insert ruleShiftOrToRol");
 
     // Matches NobleRewriteTrace.sampleOrigProg structure with forward branch across window.
@@ -117,8 +119,7 @@ fn gate_length_changing_shift_or_to_rol_accepted() {
 #[test]
 fn gate_length_changing_shift_by_one_compact_accepted() {
     let mut store = RewriteRuleStore::new();
-    let compact_rule =
-        RewriteRuleEntry::rule_shift_by_one_compact(Gpr::Rax, DEMO_EXPORT_DIGEST);
+    let compact_rule = RewriteRuleEntry::pinned_shift_by_one_compact(Gpr::Rax);
     let compact_id = store
         .insert(compact_rule)
         .expect("insert ruleShiftByOneCompact");
@@ -161,7 +162,7 @@ fn gate_length_changing_shift_by_one_compact_accepted() {
 #[test]
 fn gate_length_changing_add_zero_elim_accepted() {
     let mut store = RewriteRuleStore::new();
-    let add0_rule = RewriteRuleEntry::rule_add_zero_elim(Gpr::Rax, DEMO_EXPORT_DIGEST);
+    let add0_rule = RewriteRuleEntry::pinned_add_zero_elim(Gpr::Rax);
     let add0_id = store.insert(add0_rule).expect("insert ruleAddZeroElim");
 
     let orig = vec![
@@ -194,24 +195,13 @@ fn gate_length_changing_add_zero_elim_accepted() {
 fn gate_combined_multi_step_trace_with_loop_relocation_accepted() {
     let mut store = RewriteRuleStore::new();
     let rol_id = store
-        .insert(RewriteRuleEntry::rule_shift_or_to_rol(
-            Gpr::Rax,
-            Gpr::R10,
-            7,
-            DEMO_EXPORT_DIGEST,
-        ))
+        .insert(RewriteRuleEntry::pinned_shift_or_to_rol(Gpr::Rax, Gpr::R10, 7))
         .unwrap();
     let shl1_id = store
-        .insert(RewriteRuleEntry::rule_shift_by_one_compact(
-            Gpr::Rax,
-            DEMO_EXPORT_DIGEST,
-        ))
+        .insert(RewriteRuleEntry::pinned_shift_by_one_compact(Gpr::Rax))
         .unwrap();
     let add0_id = store
-        .insert(RewriteRuleEntry::rule_add_zero_elim(
-            Gpr::Rax,
-            DEMO_EXPORT_DIGEST,
-        ))
+        .insert(RewriteRuleEntry::pinned_add_zero_elim(Gpr::Rax))
         .unwrap();
 
     // Public-trip-count loop (rsi = trip count, rdi = secret state) containing all 3 patterns!
@@ -382,12 +372,7 @@ fn gate_secret_mem_addr_rewrite_rejected() {
 fn gate_interior_jump_target_rejected() {
     let mut store = RewriteRuleStore::new();
     let rol_id = store
-        .insert(RewriteRuleEntry::rule_shift_or_to_rol(
-            Gpr::Rax,
-            Gpr::R10,
-            7,
-            DEMO_EXPORT_DIGEST,
-        ))
+        .insert(RewriteRuleEntry::pinned_shift_or_to_rol(Gpr::Rax, Gpr::R10, 7))
         .unwrap();
 
     // Jump lands at index 2, strictly inside window [1, 5).
@@ -422,10 +407,7 @@ fn gate_interior_jump_target_rejected() {
 fn gate_live_flags_violation_rejected() {
     let mut store = RewriteRuleStore::new();
     let add0_id = store
-        .insert(RewriteRuleEntry::rule_add_zero_elim(
-            Gpr::Rax,
-            DEMO_EXPORT_DIGEST,
-        ))
+        .insert(RewriteRuleEntry::pinned_add_zero_elim(Gpr::Rax))
         .unwrap();
 
     // `add rax, 0` immediately before `jcc` (flags are LIVE after offset 1!).
@@ -466,12 +448,7 @@ fn gate_live_flags_violation_rejected() {
 fn gate_live_scratch_reg_violation_rejected() {
     let mut store = RewriteRuleStore::new();
     let rol_r10_id = store
-        .insert(RewriteRuleEntry::rule_shift_or_to_rol(
-            Gpr::Rax,
-            Gpr::R10,
-            7,
-            DEMO_EXPORT_DIGEST,
-        ))
+        .insert(RewriteRuleEntry::pinned_shift_or_to_rol(Gpr::Rax, Gpr::R10, 7))
         .unwrap();
 
     // `r10` is read by `add rax, r10` after the rotate window!
@@ -497,12 +474,7 @@ fn gate_live_scratch_reg_violation_rejected() {
 
     // Callee-saved register `rbx` can NEVER be treated as dead scratch before `ret`.
     let rol_rbx_id = store
-        .insert(RewriteRuleEntry::rule_shift_or_to_rol(
-            Gpr::Rax,
-            Gpr::Rbx,
-            7,
-            DEMO_EXPORT_DIGEST,
-        ))
+        .insert(RewriteRuleEntry::pinned_shift_or_to_rol(Gpr::Rax, Gpr::Rbx, 7))
         .unwrap();
     let prog_rbx = vec![
         CoreInsn::MovRR { dst: Gpr::Rbx, src: Gpr::Rax },
@@ -527,7 +499,7 @@ fn gate_live_scratch_reg_violation_rejected() {
 #[test]
 fn gate_unknown_and_tampered_rule_id_rejected() {
     let mut store = RewriteRuleStore::new();
-    let valid_rule = RewriteRuleEntry::rule_shift_by_one_compact(Gpr::Rax, DEMO_EXPORT_DIGEST);
+    let valid_rule = RewriteRuleEntry::pinned_shift_by_one_compact(Gpr::Rax);
     let valid_id = store.insert(valid_rule.clone()).unwrap();
 
     // 1. Tampered rule_id (1-bit flip) rejected on insert (E_REWRITE_RULE_DIGEST_MISMATCH).
@@ -589,7 +561,7 @@ fn gate_resource_regression_rejected() {
         },
         "NobleRewriteTrace",
         "synthetic_bloat",
-        DEMO_EXPORT_DIGEST,
+        "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
     );
     let bloat_id = store.insert(bloat_rule).unwrap();
 
@@ -611,4 +583,278 @@ fn gate_resource_regression_rejected() {
     )
     .expect_err("expanding instruction/byte count must be REJECTED");
     assert_eq!(err.code(), "E_REWRITE_RESOURCE_REGRESSION");
+}
+
+#[test]
+fn gate_lean_export_digest_determinism_and_synthetic_tamper_controls() {
+    let ndjson_a = r#"{"meta":{"format":{"version":"3.1.0"}}}
+{"in":1,"str":{"pre":0,"str":"NobleRewriteTrace"}}
+{"in":2,"str":{"pre":1,"str":"ruleShiftByOneCompact_sound"}}
+{"in":3,"str":{"pre":0,"str":"propext"}}
+{"il":1,"succ":0}
+{"ie":0,"sort":0}
+{"ie":1,"sort":1}
+{"ie":2,"const":{"name":3,"us":[]}}
+{"axiom":{"levelParams":[],"name":3,"type":0}}
+{"thm":{"all":[2],"levelParams":[],"name":2,"type":0,"value":2}}
+"#;
+    // Same theorem with renumbered `in`/`ie` table IDs -> MUST yield identical canonical digest!
+    let ndjson_renumbered = r#"{"meta":{"format":{"version":"3.1.0"}}}
+{"in":10,"str":{"pre":0,"str":"NobleRewriteTrace"}}
+{"in":20,"str":{"pre":10,"str":"ruleShiftByOneCompact_sound"}}
+{"in":30,"str":{"pre":0,"str":"propext"}}
+{"ie":100,"sort":0}
+{"ie":200,"const":{"name":30,"us":[]}}
+{"axiom":{"levelParams":[],"name":30,"type":100}}
+{"thm":{"all":[20],"levelParams":[],"name":20,"type":100,"value":200}}
+"#;
+
+    let d1 = canonical_theorem_export_digest(ndjson_a, THM_RULE_SHIFT_BY_ONE_COMPACT)
+        .expect("compute canonical digest A");
+    let d2 = canonical_theorem_export_digest(ndjson_renumbered, THM_RULE_SHIFT_BY_ONE_COMPACT)
+        .expect("compute canonical digest renumbered");
+    assert_eq!(d1, d2, "canonical digest must be table-index-independent");
+    assert_eq!(d1.len(), 64);
+
+    // 1. Missing theorem -> E_REWRITE_THEOREM_NOT_IN_EXPORT.
+    let err_missing = canonical_theorem_export_digest(ndjson_a, THM_RULE_ADD_ZERO_ELIM)
+        .expect_err("absent theorem must fail closed");
+    assert_eq!(err_missing.code(), "E_REWRITE_THEOREM_NOT_IN_EXPORT");
+
+    // 2. Synthetic NDJSON theorem does NOT match real pinned Lean 4.35 digest -> E_REWRITE_EXPORT_DIGEST_MISMATCH!
+    let forged_rule = RewriteRuleEntry::rule_shift_by_one_compact(Gpr::Rax, &d1);
+    let err_forged = verify_rule_against_lean_export(&forged_rule, ndjson_a)
+        .expect_err("synthetic export must fail against pinned real Lean 4.35 digest");
+    assert_eq!(err_forged.code(), "E_REWRITE_EXPORT_DIGEST_MISMATCH");
+
+    // 3. Forbidden `sorryAx` axiom in export -> E_REWRITE_INVALID_LEAN_EXPORT.
+    let ndjson_sorry = r#"{"meta":{"format":{"version":"3.1.0"}}}
+{"in":1,"str":{"pre":0,"str":"sorryAx"}}
+{"in":2,"str":{"pre":0,"str":"NobleRewriteTrace"}}
+{"in":3,"str":{"pre":2,"str":"ruleAddZeroElim_sound"}}
+{"ie":0,"sort":0}
+{"ie":1,"const":{"name":1,"us":[]}}
+{"axiom":{"levelParams":[],"name":1,"type":0}}
+{"thm":{"all":[3],"levelParams":[],"name":3,"type":0,"value":1}}
+"#;
+    let err_sorry = canonical_theorem_export_digest(ndjson_sorry, THM_RULE_ADD_ZERO_ELIM)
+        .expect_err("sorryAx in export must fail closed");
+    assert_eq!(err_sorry.code(), "E_REWRITE_INVALID_LEAN_EXPORT");
+}
+
+#[test]
+fn gate_live_lean_435_export_verifies_all_four_pinned_theorems_and_rejects_tamper() {
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    const PINNED_LEAN_BIN_DIR: &str =
+        "/nix/store/kwvw84h9r7w0q40d3cm5xgfz0rpv7yzc-noble-lean-release-4.35.0/bin";
+
+    struct TempGuard(PathBuf);
+    impl Drop for TempGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let ndjson = if let Ok(pre_exported) = std::env::var("NOBLE_REWRITE_EXPORT_NDJSON") {
+        std::fs::read_to_string(&pre_exported).expect("read pre-exported NDJSON")
+    } else {
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace root");
+        let proofs_dir = workspace_root.join("verification/gpu-lower/proofs");
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "noble-rewrite-trace-live-export-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+        let _guard = TempGuard(tmp_dir.clone());
+
+        let lean_bin = Path::new(PINNED_LEAN_BIN_DIR).join("lean");
+        let leanexport_bin = Path::new(PINNED_LEAN_BIN_DIR).join("leanexport");
+        let path_env = format!(
+            "{PINNED_LEAN_BIN_DIR}:{}",
+            std::env::var("PATH").unwrap_or_default()
+        );
+
+        let st1 = Command::new(&lean_bin)
+            .env("PATH", &path_env)
+            .args(["-j", "1", "-R"])
+            .arg(&proofs_dir)
+            .arg("-o")
+            .arg(tmp_dir.join("X86_64RegAllocSem.olean"))
+            .arg(proofs_dir.join("X86_64RegAllocSem.lean"))
+            .status()
+            .expect("run pinned lean on X86_64RegAllocSem.lean");
+        assert!(st1.success(), "X86_64RegAllocSem.lean compilation failed");
+
+        let st2 = Command::new(&lean_bin)
+            .env("PATH", &path_env)
+            .env("LEAN_PATH", &tmp_dir)
+            .args(["-j", "1", "-R"])
+            .arg(&proofs_dir)
+            .arg("-o")
+            .arg(tmp_dir.join("NobleRewriteTrace.olean"))
+            .arg(proofs_dir.join("NobleRewriteTrace.lean"))
+            .status()
+            .expect("run pinned lean on NobleRewriteTrace.lean");
+        assert!(st2.success(), "NobleRewriteTrace.lean compilation failed");
+
+        let out = Command::new(&leanexport_bin)
+            .env("PATH", &path_env)
+            .env("LEAN_PATH", &tmp_dir)
+            .args([
+                "NobleRewriteTrace",
+                "--",
+                THM_RULE_SHIFT_OR_TO_ROL,
+                THM_RULE_SHIFT_BY_ONE_COMPACT,
+                THM_RULE_ADD_ZERO_ELIM,
+                THM_VALIDATE_OPTIMIZED_CT,
+            ])
+            .output()
+            .expect("run pinned leanexport on NobleRewriteTrace");
+        assert!(
+            out.status.success(),
+            "leanexport failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).expect("leanexport UTF-8 NDJSON")
+    };
+
+    // 1. Positive controls: all 3 rewrite rules + CT soundness theorem verify against live Lean 4.35 export!
+    let rol_rule = RewriteRuleEntry::pinned_shift_or_to_rol(Gpr::Rax, Gpr::R10, 7);
+    let compact_rule = RewriteRuleEntry::pinned_shift_by_one_compact(Gpr::Rax);
+    let add0_rule = RewriteRuleEntry::pinned_add_zero_elim(Gpr::Rax);
+
+    assert_eq!(
+        verify_rule_against_lean_export(&rol_rule, &ndjson)
+            .expect("ruleShiftOrToRol_sound must match live Lean 4.35 export"),
+        PINNED_RULE_SHIFT_OR_TO_ROL_DIGEST
+    );
+    assert_eq!(
+        verify_rule_against_lean_export(&compact_rule, &ndjson)
+            .expect("ruleShiftByOneCompact_sound must match live Lean 4.35 export"),
+        PINNED_RULE_SHIFT_BY_ONE_COMPACT_DIGEST
+    );
+    assert_eq!(
+        verify_rule_against_lean_export(&add0_rule, &ndjson)
+            .expect("ruleAddZeroElim_sound must match live Lean 4.35 export"),
+        PINNED_RULE_ADD_ZERO_ELIM_DIGEST
+    );
+    assert_eq!(
+        verify_theorem_against_lean_export(
+            THM_VALIDATE_OPTIMIZED_CT,
+            PINNED_VALIDATE_OPTIMIZED_CT_DIGEST,
+            &ndjson
+        )
+        .expect("validateOptimizedCt_sound must match live Lean 4.35 export"),
+        PINNED_VALIDATE_OPTIMIZED_CT_DIGEST
+    );
+    assert_eq!(
+        pinned_theorem_export_digest(THM_VALIDATE_OPTIMIZED_CT),
+        Some(PINNED_VALIDATE_OPTIMIZED_CT_DIGEST)
+    );
+
+    // 2. Negative control: forged / arbitrary digest in rule -> E_REWRITE_EXPORT_DIGEST_MISMATCH!
+    let forged_digest_rule = RewriteRuleEntry::rule_shift_or_to_rol(
+        Gpr::Rax,
+        Gpr::R10,
+        7,
+        "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+    );
+    let err_forged = verify_rule_against_lean_export(&forged_digest_rule, &ndjson)
+        .expect_err("forged digest must be rejected fail-closed");
+    assert_eq!(err_forged.code(), "E_REWRITE_EXPORT_DIGEST_MISMATCH");
+
+    // 3. Negative control: missing theorem in export -> E_REWRITE_THEOREM_NOT_IN_EXPORT!
+    let missing_rule = RewriteRuleEntry::new(
+        "ruleMissing",
+        vec![CoreInsn::ShlImm { dst: Gpr::Rax, shamt: 1 }],
+        vec![CoreInsn::ShlOneCompact { dst: Gpr::Rax }],
+        RewriteSideCond {
+            no_internal_jump_target: true,
+            flags_dead_after: false,
+            scratch_reg_dead: None,
+        },
+        "NobleRewriteTrace",
+        "NobleRewriteTrace.nonexistent_theorem_sound",
+        PINNED_RULE_SHIFT_BY_ONE_COMPACT_DIGEST,
+    );
+    let err_missing = verify_rule_against_lean_export(&missing_rule, &ndjson)
+        .expect_err("theorem absent from export must be rejected fail-closed");
+    assert_eq!(err_missing.code(), "E_REWRITE_THEOREM_NOT_IN_EXPORT");
+
+    // 4. Negative control: tampered live NDJSON (swap theorem's `value` to its `type`) -> E_REWRITE_EXPORT_DIGEST_MISMATCH!
+    let mut tampered_lines = Vec::new();
+    let mut tampered_any = false;
+    for line in ndjson.lines() {
+        if !tampered_any && line.starts_with("{\"thm\":") && line.contains("\"value\":") {
+            let mut val: serde_json::Value = serde_json::from_str(line).expect("thm json");
+            if let Some(thm) = val.get_mut("thm").and_then(serde_json::Value::as_object_mut) {
+                if let Some(ty_id) = thm.get("type").cloned() {
+                    // Point proof value to type expr (different AST!) to tamper theorem proof term
+                    thm.insert("value".to_string(), ty_id);
+                    tampered_any = true;
+                }
+            }
+            tampered_lines.push(serde_json::to_string(&val).expect("serialize tampered"));
+        } else {
+            tampered_lines.push(line.to_string());
+        }
+    }
+    assert!(tampered_any, "must locate at least one theorem line to tamper");
+    let tampered_ndjson = tampered_lines.join("\n");
+    let any_tampered_rejected = [
+        verify_rule_against_lean_export(&rol_rule, &tampered_ndjson),
+        verify_rule_against_lean_export(&compact_rule, &tampered_ndjson),
+        verify_rule_against_lean_export(&add0_rule, &tampered_ndjson),
+        verify_theorem_against_lean_export(
+            THM_VALIDATE_OPTIMIZED_CT,
+            PINNED_VALIDATE_OPTIMIZED_CT_DIGEST,
+            &tampered_ndjson,
+        ),
+    ]
+    .iter()
+    .any(|res| matches!(res, Err(e) if e.code() == "E_REWRITE_EXPORT_DIGEST_MISMATCH"));
+    // Even if the first tampered theorem was a helper lemma, explicitly tamper the final root theorem too:
+    let mut tampered_root_lines = Vec::new();
+    let total_thm_lines: Vec<usize> = ndjson
+        .lines()
+        .enumerate()
+        .filter(|(_, l)| l.starts_with("{\"thm\":"))
+        .map(|(i, _)| i)
+        .collect();
+    let last_thm_idx = *total_thm_lines.last().expect("at least one thm line");
+    for (i, line) in ndjson.lines().enumerate() {
+        if i == last_thm_idx {
+            let mut val: serde_json::Value = serde_json::from_str(line).expect("last thm json");
+            if let Some(thm) = val.get_mut("thm").and_then(serde_json::Value::as_object_mut) {
+                let ty_id = thm.get("type").cloned().expect("thm type");
+                thm.insert("value".to_string(), ty_id);
+            }
+            tampered_root_lines.push(serde_json::to_string(&val).expect("serialize tampered root"));
+        } else {
+            tampered_root_lines.push(line.to_string());
+        }
+    }
+    let tampered_root_ndjson = tampered_root_lines.join("\n");
+    let root_rejected = [
+        verify_rule_against_lean_export(&rol_rule, &tampered_root_ndjson),
+        verify_rule_against_lean_export(&compact_rule, &tampered_root_ndjson),
+        verify_rule_against_lean_export(&add0_rule, &tampered_root_ndjson),
+        verify_theorem_against_lean_export(
+            THM_VALIDATE_OPTIMIZED_CT,
+            PINNED_VALIDATE_OPTIMIZED_CT_DIGEST,
+            &tampered_root_ndjson,
+        ),
+    ]
+    .iter()
+    .any(|res| matches!(res, Err(e) if e.code() == "E_REWRITE_EXPORT_DIGEST_MISMATCH"));
+    assert!(
+        any_tampered_rejected || root_rejected,
+        "tampering exported theorem record MUST trigger E_REWRITE_EXPORT_DIGEST_MISMATCH"
+    );
 }

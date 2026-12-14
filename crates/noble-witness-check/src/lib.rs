@@ -5,6 +5,7 @@
 //! `noble-ssa`, `blake3`, `serde`, and `serde_json` — ZERO dependency on `noble-lower`,
 //! `noble-research`, `noble-pcc-legacy`, or `noble-embed`.
 
+pub mod bound;
 pub mod live_replay_so;
 pub mod multisym_so;
 pub mod npkg;
@@ -13,35 +14,21 @@ pub mod package_so;
 
 use std::fmt;
 
-use noble_pcc::pcc_elf::{
-    PINNED_CON_RON_435_SHA256, PINNED_LEANCHECKER_PARANOID_435_SHA256, PINNED_LEANEXPORT_435_SHA256,
-    PINNED_LEAN_435_BINARY_SHA256, PINNED_LEAN_435_STORE_PREFIX, PINNED_LIBINIT_SHARED_435_SHA256,
-    PINNED_LIBLEANSHARED_435_SHA256, PINNED_NANODA_435_SHA256,
-};
+use noble_pcc::pcc_elf::{PINNED_CON_RON_435_SHA256, PINNED_LEANCHECKER_PARANOID_435_SHA256, PINNED_LEANEXPORT_435_SHA256, PINNED_LEAN_435_BINARY_SHA256, PINNED_LEAN_435_STORE_PREFIX, PINNED_LIBINIT_SHARED_435_SHA256, PINNED_LIBLEANSHARED_435_SHA256, PINNED_NANODA_435_SHA256};
 use noble_pcc::pcc_leaf::PCC_LEAF_RECEIPT_SCHEMA;
 use noble_pcc::pcc_linked::PCC_LINKED_RECEIPT_SCHEMA;
 use noble_pcc::pcc_store_world::PCC_STORE_WORLD_RECEIPT_SCHEMA;
 use noble_pcc::pcc_store_world_regalloc::PCC_REGALLOC_RECEIPT_SCHEMA;
-use noble_pcc::pqc_lms::{
-    decode_hex, encode_hex, LmsPublicKey, LMOTS_SHAKE_N32_W8, LMS_ALGORITHM_LABEL,
-    LMS_DOSSIER_APPROVAL_SIGNATURE_KIND, LMS_SHAKE_M32_H5,
-};
+use noble_pcc::pqc_lms::{decode_hex, encode_hex, LmsPublicKey, LMOTS_SHAKE_N32_W8, LMS_ALGORITHM_LABEL, LMS_DOSSIER_APPROVAL_SIGNATURE_KIND, LMS_SHAKE_M32_H5};
 use noble_pcc::release::option_b_sandbox::OptionBPinnedBaseClosure;
-use noble_pcc::release::receipt::{
-    verify_lms_signed_release_receipt, FormatValidatedUnreplayed,
-    LMS_SIGNED_RECEIPT_ENVELOPE_SCHEMA, UntrustedLmsSignedReceiptEnvelope, VerificationDepth,
-};
-use noble_pcc::release::spec_manifest::{
-    verify_spec_profile_manifest_json, BoundObligationSexp, HardeningPolicy,
-    SPEC_PROFILE_MANIFEST_SCHEMA,
-};
-use noble_pcc::release::{
-    ReleaseDenial, ReleasePolicy, UntrustedReceipt, RELEASE_NANODA_STACK_BYTES,
-    RELEASE_PERMITTED_AXIOMS, RELEASE_RECEIPT_SCHEMA, RELEASE_TRUST_MODEL,
-};
+use noble_pcc::release::receipt::{verify_lms_signed_release_receipt, FormatValidatedUnreplayed, LMS_SIGNED_RECEIPT_ENVELOPE_SCHEMA, UntrustedLmsSignedReceiptEnvelope, VerificationDepth};
+use noble_pcc::release::spec_manifest::{verify_spec_profile_manifest_json, BoundObligationSexp, HardeningPolicy, SPEC_PROFILE_MANIFEST_SCHEMA};
+use noble_pcc::release::{ReleaseDenial, ReleasePolicy, UntrustedReceipt, RELEASE_NANODA_STACK_BYTES, RELEASE_PERMITTED_AXIOMS, RELEASE_RECEIPT_SCHEMA, RELEASE_TRUST_MODEL};
 use noble_pcc::strict_json::{parse_strict_json_object, StrictJsonError};
 use noble_ssa_ast::SwImportId;
 use serde::{Deserialize, Serialize};
+
+pub use bound::{CertifiedAccountingRule, CertifiedBoundSpec, CertifiedExecutionBound, CertifiedExecutionModel, CertifiedResourceUnit};
 
 pub use live_replay_so::{compute_optb_theorem_ast_blake3_from_ndjson, run_verify_package_so_cli, PackageSoLiveReplayConfig, UntrustedSymbolOptionBExport, VerifiedReplayKernelPins, LIVE_OPTION_B_DUAL_KERNEL_MODE, STATEMENT_CHECKED_UNADMITTED_STATUS};
 pub use multisym_so::{canonical_symbol_receipt_bundle_signing_message, compute_symbol_receipt_bundle_blake3, verify_package_so_with_live_replay, verify_package_so_with_receipts, ReplayRequirement, SymbolReceiptBundleSigningInputs, SymbolReceiptDigestInput, UntrustedSymbolReceiptBundle, UntrustedSymbolReceiptEntry, VerifiedSymbolReceiptEntry, VerifiedSymbolReceiptsSummary, OFFLINE_SYMBOL_RECEIPTS_MODE, SYMBOL_RECEIPTS_AUTHENTICATED_STATUS, SYMBOL_RECEIPT_BUNDLE_DIGEST_DOMAIN, SYMBOL_RECEIPT_BUNDLE_LMS_SIGNING_DOMAIN, SYMBOL_RECEIPT_BUNDLE_SCHEMA};

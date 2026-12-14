@@ -693,22 +693,22 @@
     },
     {
       "path": "crates/noble-ssa-ast/src/lib.rs",
-      "max_prod_loc": 52,
+      "max_prod_loc": 47,
       "tier": "ssa_ast_bedrock"
     },
     {
       "path": "crates/noble-ssa-ast/src/ast.rs",
-      "max_prod_loc": 617,
+      "max_prod_loc": 460,
       "tier": "ssa_ast_bedrock"
     },
     {
       "path": "crates/noble-ssa-ast/src/merkle.rs",
-      "max_prod_loc": 762,
+      "max_prod_loc": 661,
       "tier": "ssa_ast_bedrock"
     },
     {
       "path": "crates/noble-ssa-ast/src/parser.rs",
-      "max_prod_loc": 1438,
+      "max_prod_loc": 766,
       "tier": "ssa_ast_bedrock"
     },
     {

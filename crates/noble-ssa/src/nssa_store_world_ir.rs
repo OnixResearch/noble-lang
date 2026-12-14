@@ -28,6 +28,7 @@ use crate::nssa_call_ir::{
     LoadWidth, ResolvedCallee, ScalarBinOp, StrictJsonError,
 };
 use crate::pcc_ssa::{bytes_to_hex, hash_pcc_text_bytes};
+#[cfg(feature = "experimental-vcgen-annotations")]
 pub use noble_ssa_ast::{
     compute_spec_annotations_blake3, parse_spec_pred, LoopInvariant, PostAnnotation, SpecArithOp,
     SpecCmpOp, SpecExpr, SpecMemSnapshot, SpecPred, SpecScopeMode, MAX_SPEC_ANNOTATIONS,
@@ -2909,7 +2910,9 @@ impl TryFrom<RawStoreWorldSsaProgram> for StoreWorldSsaProgram {
             body,
             ret_slot,
             entry_pre,
+            #[cfg(feature = "experimental-vcgen-annotations")]
             postconditions: Vec::new(),
+            #[cfg(feature = "experimental-vcgen-annotations")]
             loop_invariants: Vec::new(),
             callees,
             sw_callees,
@@ -2934,8 +2937,10 @@ pub struct StoreWorldSsaProgram {
     body: StoreWorldStmt,
     ret_slot: usize,
     entry_pre: StoreWorldEntryPre,
+    #[cfg(feature = "experimental-vcgen-annotations")]
     #[serde(skip)]
     postconditions: Vec<PostAnnotation>,
+    #[cfg(feature = "experimental-vcgen-annotations")]
     #[serde(skip)]
     loop_invariants: Vec<LoopInvariant>,
     callees: Vec<ResolvedCallee>,
@@ -2976,10 +2981,12 @@ impl StoreWorldSsaProgram {
         &self.entry_pre
     }
 
+    #[cfg(feature = "experimental-vcgen-annotations")]
     pub fn postconditions(&self) -> &[PostAnnotation] {
         &self.postconditions
     }
 
+    #[cfg(feature = "experimental-vcgen-annotations")]
     pub fn loop_invariants(&self) -> &[LoopInvariant] {
         &self.loop_invariants
     }
@@ -3541,7 +3548,9 @@ pub fn compute_portable_store_world_prog_blake3(
         body,
         ret_slot,
         entry_pre,
+        #[cfg(feature = "experimental-vcgen-annotations")]
         postconditions: _,
+        #[cfg(feature = "experimental-vcgen-annotations")]
         loop_invariants: _,
         callees,
         sw_callees,
@@ -3829,8 +3838,11 @@ struct SwParser<'a> {
     sw_store: Option<&'a StoreWorldCalleeStore>,
     exact_imports: Option<&'a crate::os_roles::ExactImportCatalog>,
     entry_pre: StoreWorldEntryPre,
+    #[cfg(feature = "experimental-vcgen-annotations")]
     postconditions: Vec<PostAnnotation>,
+    #[cfg(feature = "experimental-vcgen-annotations")]
     loop_invariants: Vec<LoopInvariant>,
+    #[cfg(feature = "experimental-vcgen-annotations")]
     next_loop_idx: usize,
     slots: BTreeMap<String, usize>,
     defined: BTreeSet<String>,
@@ -3866,8 +3878,11 @@ impl<'a> SwParser<'a> {
             sw_store,
             exact_imports,
             entry_pre: StoreWorldEntryPre::default(),
+            #[cfg(feature = "experimental-vcgen-annotations")]
             postconditions: Vec::new(),
+            #[cfg(feature = "experimental-vcgen-annotations")]
             loop_invariants: Vec::new(),
+            #[cfg(feature = "experimental-vcgen-annotations")]
             next_loop_idx: 0,
             slots: BTreeMap::new(),
             defined: BTreeSet::new(),
@@ -4197,17 +4212,21 @@ impl<'a> SwParser<'a> {
 
     fn parse_program(&mut self) -> Result<StoreWorldSsaProgram, CallError> {
         let mut entry_pre = StoreWorldEntryPre::default();
+        #[cfg(feature = "experimental-vcgen-annotations")]
         let mut pending_posts: Vec<(usize, String)> = Vec::new();
         while let Some((line_no, line)) = self.lines.get(self.pos).cloned() {
             if let Some(rest) = line.strip_prefix("@pre ") {
                 Self::parse_pre_directive(&mut entry_pre, rest.trim(), line_no)?;
                 self.pos = self.pos.saturating_add(1);
+                continue;
             } else if line == "@pre" {
                 return Err(CallError::new(
                     "E_SW_PARSE",
                     format!("line {line_no}: empty `@pre` directive"),
                 ));
-            } else if let Some(rest) = line.strip_prefix("@post ") {
+            }
+            #[cfg(feature = "experimental-vcgen-annotations")]
+            if let Some(rest) = line.strip_prefix("@post ") {
                 if pending_posts.len() >= MAX_SPEC_ANNOTATIONS {
                     return Err(CallError::new(
                         "E_SW_SPEC_PARSE",
@@ -4216,6 +4235,7 @@ impl<'a> SwParser<'a> {
                 }
                 pending_posts.push((line_no, rest.trim().to_string()));
                 self.pos = self.pos.saturating_add(1);
+                continue;
             } else if line == "@post" {
                 return Err(CallError::new(
                     "E_SW_SPEC_PARSE",
@@ -4226,9 +4246,8 @@ impl<'a> SwParser<'a> {
                     "E_SW_ORPHAN_INV",
                     format!("line {line_no}: `@inv` is only permitted immediately before a `for` loop"),
                 ));
-            } else {
-                break;
             }
+            break;
         }
         self.entry_pre = entry_pre.clone();
 
@@ -4328,6 +4347,7 @@ impl<'a> SwParser<'a> {
             self.defined.insert(vname);
         }
 
+        #[cfg(feature = "experimental-vcgen-annotations")]
         for (post_line, raw_post) in pending_posts {
             let pred = parse_spec_pred(
                 &raw_post,
@@ -4389,7 +4409,9 @@ impl<'a> SwParser<'a> {
             body,
             ret_slot,
             entry_pre,
+            #[cfg(feature = "experimental-vcgen-annotations")]
             postconditions: self.postconditions.clone(),
+            #[cfg(feature = "experimental-vcgen-annotations")]
             loop_invariants: self.loop_invariants.clone(),
             callees: self.callees.clone(),
             sw_callees: self.sw_callees.clone(),
@@ -4406,6 +4428,7 @@ impl<'a> SwParser<'a> {
         let is_top_level = mode == BlockMode::TopLevel;
         let mut stmts = Vec::with_capacity(self.lines.len().saturating_sub(self.pos).min(64));
         let mut ret_slot: Option<usize> = None;
+        #[cfg(feature = "experimental-vcgen-annotations")]
         let mut pending_invs: Vec<(usize, String)> = Vec::new();
 
         while self.pos < self.lines.len() {
@@ -4413,6 +4436,7 @@ impl<'a> SwParser<'a> {
             self.pos = self.pos.saturating_add(1);
 
             if line == "}" {
+                #[cfg(feature = "experimental-vcgen-annotations")]
                 if let Some((inv_line, _)) = pending_invs.first() {
                     return Err(CallError::new(
                         "E_SW_ORPHAN_INV",
@@ -4422,6 +4446,7 @@ impl<'a> SwParser<'a> {
                 return Ok((stmts, ret_slot, BlockClose::Brace));
             }
             if let Some(after_brace) = line.strip_prefix('}') {
+                #[cfg(feature = "experimental-vcgen-annotations")]
                 if let Some((inv_line, _)) = pending_invs.first() {
                     return Err(CallError::new(
                         "E_SW_ORPHAN_INV",
@@ -4483,18 +4508,21 @@ impl<'a> SwParser<'a> {
                 ));
             }
 
+            #[cfg(feature = "experimental-vcgen-annotations")]
             if line == "@post" || line.starts_with("@post ") {
                 return Err(CallError::new(
                     "E_SW_SPEC_MISPLACED",
                     format!("line {line_no}: `@post` is only permitted before the `fn` header"),
                 ));
             }
+            #[cfg(feature = "experimental-vcgen-annotations")]
             if line == "@inv" {
                 return Err(CallError::new(
                     "E_SW_SPEC_PARSE",
                     format!("line {line_no}: empty `@inv` directive"),
                 ));
             }
+            #[cfg(feature = "experimental-vcgen-annotations")]
             if let Some(rest) = line.strip_prefix("@inv ") {
                 let total = self.loop_invariants.len().saturating_add(pending_invs.len());
                 if total >= MAX_SPEC_ANNOTATIONS {
@@ -4508,12 +4536,15 @@ impl<'a> SwParser<'a> {
             }
 
             if let Some(rest) = line.strip_prefix("for ") {
-                let invs = std::mem::take(&mut pending_invs);
-                let stmt = self.parse_for_stmt(rest, line_no, &mut stmts, invs)?;
+                #[cfg(feature = "experimental-vcgen-annotations")]
+                let stmt = self.parse_for_stmt(rest, line_no, &mut stmts, std::mem::take(&mut pending_invs))?;
+                #[cfg(not(feature = "experimental-vcgen-annotations"))]
+                let stmt = self.parse_for_stmt(rest, line_no, &mut stmts)?;
                 stmts.push(stmt);
                 continue;
             }
 
+            #[cfg(feature = "experimental-vcgen-annotations")]
             if let Some((inv_line, _)) = pending_invs.first() {
                 return Err(CallError::new(
                     "E_SW_ORPHAN_INV",
@@ -5070,6 +5101,7 @@ impl<'a> SwParser<'a> {
         rest: &str,
         line_no: usize,
         outer_stmts: &mut Vec<StoreWorldStmt>,
+        #[cfg(feature = "experimental-vcgen-annotations")]
         pending_invs: Vec<(usize, String)>,
     ) -> Result<StoreWorldStmt, CallError> {
         if self.nesting_depth >= MAX_SW_NESTING_DEPTH {
@@ -5111,23 +5143,26 @@ impl<'a> SwParser<'a> {
                 format!("line {line_no}: `for` iterator slot must differ from count slot"),
             ));
         }
-        let loop_idx = self.next_loop_idx;
-        self.next_loop_idx = self.next_loop_idx.saturating_add(1);
-        for (inv_line, raw_inv) in pending_invs {
-            let pred = parse_spec_pred(
-                &raw_inv,
-                inv_line,
-                SpecScopeMode::LoopInvariant,
-                &self.slots,
-                &self.defined,
-            )
-            .map_err(|e| CallError::new(e.code, e.message))?;
-            self.loop_invariants.push(LoopInvariant {
-                loop_idx,
-                iter_slot,
-                count_slot,
-                pred,
-            });
+        #[cfg(feature = "experimental-vcgen-annotations")]
+        {
+            let loop_idx = self.next_loop_idx;
+            self.next_loop_idx = self.next_loop_idx.saturating_add(1);
+            for (inv_line, raw_inv) in pending_invs {
+                let pred = parse_spec_pred(
+                    &raw_inv,
+                    inv_line,
+                    SpecScopeMode::LoopInvariant,
+                    &self.slots,
+                    &self.defined,
+                )
+                .map_err(|e| CallError::new(e.code, e.message))?;
+                self.loop_invariants.push(LoopInvariant {
+                    loop_idx,
+                    iter_slot,
+                    count_slot,
+                    pred,
+                });
+            }
         }
         self.nesting_depth = self.nesting_depth.saturating_add(1);
         self.loop_depth = self.loop_depth.saturating_add(1);
@@ -6958,6 +6993,7 @@ fn bad_if_break(%n: i64, %flag: i64, %c: i64) -> i64 {
         );
     }
 
+    #[cfg(feature = "experimental-vcgen-annotations")]
     #[test]
     fn post_and_inv_annotations_parse_preserve_hash_and_fail_closed() {
         let reg = CalleeRegistry::with_builtin_proved_kernels();

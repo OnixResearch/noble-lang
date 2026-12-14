@@ -655,7 +655,7 @@ ABI_HEX="$(extract_field abi_id)"
 MODE="$(cat -- "$SO_PATH" | cut -d: -f2)"
 case "$MODE" in
   OK)
-    printf '{"status":"verified_live_replayed","verification_depth":"spec_verified","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"unverified_text_bytes":0,"wx_clean":true,"spec_id":"%s","contract_id":"%s","abi_id":"%s","so_blake3":"%s","proven_step_bound":60,"execution_model":"x86_64_store_world","exec_fn":"ExecStoreWorldLinked","peak_stack_fn":"peakStack","verification_mode":"live_option_b_dual_kernel_replayed","symbol_receipts":{"exported_symbol_count":3,"verified_symbol_count":3,"all_exported_symbols_bound":true,"live_replayed":true,"bundle_blake3":"%s"}}\n' "$SPEC_HEX" "$CONTRACT_HEX" "$ABI_HEX" "$SO_HEX" "$SO_HEX"
+    printf '{"status":"verified_live_replayed","verification_depth":"spec_verified","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"unverified_text_bytes":0,"wx_clean":true,"spec_id":"%s","contract_id":"%s","abi_id":"%s","so_blake3":"%s","proven_execution_bound":{"unit":"inclusive_native_instructions","expr_json":"{\\"op\\":\\"const\\",\\"value\\":\\"60\\"}","execution_model":"x86_64_store_world","accounting_rule":"inclusive_native_insn_count","theorem_ref":"NobleCert.step_bound","theorem_digest":"%s"},"execution_model":"x86_64_store_world","exec_fn":"ExecStoreWorldLinked","peak_stack_fn":"peakStack","verification_mode":"live_option_b_dual_kernel_replayed","symbol_receipts":{"exported_symbol_count":3,"verified_symbol_count":3,"all_exported_symbols_bound":true,"live_replayed":true,"bundle_blake3":"%s"}}\n' "$SPEC_HEX" "$CONTRACT_HEX" "$ABI_HEX" "$SO_HEX" "$SO_HEX" "$SO_HEX"
     exit 0
     ;;
   OFFLINE)

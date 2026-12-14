@@ -12,6 +12,10 @@ workspace = true
 name = "noble_ssa"
 path = "src/lib.rs"
 
+[features]
+default = []
+experimental-vcgen-annotations = ["noble-ssa-ast/experimental-vcgen-annotations"]
+
 [dependencies]
 noble-ssa-ast = { path = "../noble-ssa-ast" }
 blake3.workspace = true

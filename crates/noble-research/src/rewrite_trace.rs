@@ -19,6 +19,39 @@ use serde::{Deserialize, Serialize};
 /// Domain separation prefix for content-addressed rewrite rules (`noble-rewrite-rule/v1`).
 pub const REWRITE_RULE_DOMAIN: &str = "noble-rewrite-rule/v1";
 
+/// Domain separation prefix for canonical Lean 4.35 NDJSON theorem export digests.
+pub const REWRITE_LEAN_EXPORT_DOMAIN: &str = "noble-rewrite-lean-export/v1";
+
+/// Permitted canonical Lean axioms in verified rewrite exports (zero `sorryAx`, zero `ofReduceBool`).
+const PERMITTED_REWRITE_AXIOMS: [&str; 3] = ["propext", "Classical.choice", "Quot.sound"];
+
+/// Canonical Lean 4.35 theorem names proved in `verification/gpu-lower/proofs/NobleRewriteTrace.lean`.
+pub const THM_RULE_SHIFT_OR_TO_ROL: &str = "NobleRewriteTrace.ruleShiftOrToRol_sound";
+pub const THM_RULE_SHIFT_BY_ONE_COMPACT: &str = "NobleRewriteTrace.ruleShiftByOneCompact_sound";
+pub const THM_RULE_ADD_ZERO_ELIM: &str = "NobleRewriteTrace.ruleAddZeroElim_sound";
+pub const THM_VALIDATE_OPTIMIZED_CT: &str = "NobleRewriteTrace.validateOptimizedCt_sound";
+
+/// Pinned real Lean 4.35 `leanexport` canonical theorem digests (`noble-rewrite-lean-export/v1`).
+pub const PINNED_RULE_SHIFT_OR_TO_ROL_DIGEST: &str =
+    "3e4c66d73414cd15166d6275ac3ccb3df3a876091036828ff7f14942bffd45c6";
+pub const PINNED_RULE_SHIFT_BY_ONE_COMPACT_DIGEST: &str =
+    "e9f1ea4ec262cedfd4776dcaf64229d52fbc2b22d7e7b92255cbeb373f3f2fbd";
+pub const PINNED_RULE_ADD_ZERO_ELIM_DIGEST: &str =
+    "60ce2d014d439dcbbecc2c1ed635c0ae262c2178594a2bc01b5936d2e29c4daa";
+pub const PINNED_VALIDATE_OPTIMIZED_CT_DIGEST: &str =
+    "e66e0e24c92b67d273e75ea924721fd1c62bb1796af41534404126b88c49b6d8";
+
+/// Look up the pinned real Lean 4.35 export digest for a proved `NobleRewriteTrace` theorem.
+pub fn pinned_theorem_export_digest(theorem_name: &str) -> Option<&'static str> {
+    match theorem_name {
+        THM_RULE_SHIFT_OR_TO_ROL => Some(PINNED_RULE_SHIFT_OR_TO_ROL_DIGEST),
+        THM_RULE_SHIFT_BY_ONE_COMPACT => Some(PINNED_RULE_SHIFT_BY_ONE_COMPACT_DIGEST),
+        THM_RULE_ADD_ZERO_ELIM => Some(PINNED_RULE_ADD_ZERO_ELIM_DIGEST),
+        THM_VALIDATE_OPTIMIZED_CT => Some(PINNED_VALIDATE_OPTIMIZED_CT_DIGEST),
+        _ => None,
+    }
+}
+
 /// All 16 System V AMD64 general-purpose registers (hardware encoding order `0..15`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Gpr {
@@ -492,6 +525,17 @@ pub enum RewriteError {
         byte_pc: usize,
         reg: Gpr,
     },
+    TheoremNotInExport {
+        theorem_name: String,
+    },
+    ExportDigestMismatch {
+        theorem_name: String,
+        expected: String,
+        actual: String,
+    },
+    InvalidLeanExport {
+        reason: String,
+    },
 }
 
 impl RewriteError {
@@ -511,6 +555,9 @@ impl RewriteError {
             RewriteError::LayoutInvalid { .. } => "E_REWRITE_LAYOUT_INVALID",
             RewriteError::CtSecretBranch { .. } => "E_REWRITE_CT_SECRET_BRANCH",
             RewriteError::CtSecretMemAddr { .. } => "E_REWRITE_CT_SECRET_MEM_ADDR",
+            RewriteError::TheoremNotInExport { .. } => "E_REWRITE_THEOREM_NOT_IN_EXPORT",
+            RewriteError::ExportDigestMismatch { .. } => "E_REWRITE_EXPORT_DIGEST_MISMATCH",
+            RewriteError::InvalidLeanExport { .. } => "E_REWRITE_INVALID_LEAN_EXPORT",
         }
     }
 }
@@ -676,10 +723,459 @@ impl RewriteRuleEntry {
                 scratch_reg_dead: None,
             },
             "NobleRewriteTrace",
-            "NobleRewriteTrace.ruleAddZeroElim_sound",
+            THM_RULE_ADD_ZERO_ELIM,
             theorem_export_digest,
         )
     }
+
+    /// Canonical Lean 4.35 theorem name proving this rewrite rule.
+    pub fn lean_theorem_name(&self) -> &str {
+        &self.lean_theorem
+    }
+
+    /// Construct Rule 1 bound to its pinned real Lean 4.35 export digest.
+    pub fn pinned_shift_or_to_rol(r: Gpr, tmp: Gpr, k: u8) -> Self {
+        Self::rule_shift_or_to_rol(r, tmp, k, PINNED_RULE_SHIFT_OR_TO_ROL_DIGEST)
+    }
+
+    /// Construct Rule 2 bound to its pinned real Lean 4.35 export digest.
+    pub fn pinned_shift_by_one_compact(r: Gpr) -> Self {
+        Self::rule_shift_by_one_compact(r, PINNED_RULE_SHIFT_BY_ONE_COMPACT_DIGEST)
+    }
+
+    /// Construct Rule 3 bound to its pinned real Lean 4.35 export digest.
+    pub fn pinned_add_zero_elim(r: Gpr) -> Self {
+        Self::rule_add_zero_elim(r, PINNED_RULE_ADD_ZERO_ELIM_DIGEST)
+    }
+}
+
+fn hash_tagged(tag: &[u8], parts: &[&[u8]]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(REWRITE_LEAN_EXPORT_DOMAIN.as_bytes());
+    h.update(&[0u8]);
+    h.update(tag);
+    h.update(&[0u8]);
+    for part in parts {
+        h.update(&(part.len() as u64).to_le_bytes());
+        h.update(part);
+    }
+    *h.finalize().as_bytes()
+}
+
+fn invalid_export(reason: impl Into<String>) -> RewriteError {
+    RewriteError::InvalidLeanExport {
+        reason: reason.into(),
+    }
+}
+
+/// Compute a deterministic, table-index-independent canonical BLAKE3 digest
+/// (`noble-rewrite-lean-export/v1`) over the named Lean 4.35 NDJSON `"thm"` declaration
+/// (binding its full theorem name, universe level parameters, resolved type AST, and
+/// resolved proof-term value AST) while rejecting malformed exports or forbidden axioms.
+pub fn canonical_theorem_export_digest(
+    raw_ndjson: &str,
+    theorem_name: &str,
+) -> Result<String, RewriteError> {
+    if raw_ndjson.trim().is_empty() {
+        return Err(invalid_export("Lean export NDJSON is empty"));
+    }
+    if theorem_name.trim().is_empty() {
+        return Err(RewriteError::TheoremNotInExport {
+            theorem_name: theorem_name.to_string(),
+        });
+    }
+
+    let mut names: BTreeMap<u64, (String, [u8; 32])> = BTreeMap::from([(
+        0u64,
+        (String::new(), hash_tagged(b"name:anon", &[])),
+    )]);
+    let mut levels: BTreeMap<u64, [u8; 32]> =
+        BTreeMap::from([(0u64, hash_tagged(b"level:zero", &[]))]);
+    let mut exprs: BTreeMap<u64, [u8; 32]> = BTreeMap::new();
+    let mut theorems: BTreeMap<String, [u8; 32]> = BTreeMap::new();
+    let mut saw_meta = false;
+
+    for (idx, raw_line) in raw_ndjson.lines().enumerate() {
+        let line_no = idx.saturating_add(1);
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let val: serde_json::Value = serde_json::from_str(trimmed)
+            .map_err(|e| invalid_export(format!("NDJSON line {line_no} parse error: {e}")))?;
+        let Some(map) = val.as_object() else {
+            return Err(invalid_export(format!("NDJSON line {line_no} is not a JSON object")));
+        };
+
+        if let Some(meta) = map.get("meta") {
+            let ver = meta
+                .get("format")
+                .and_then(|f| f.get("version"))
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| {
+                    invalid_export(format!("meta record missing format.version at line {line_no}"))
+                })?;
+            if ver.is_empty() {
+                return Err(invalid_export(format!("empty meta.format.version at line {line_no}")));
+            }
+            saw_meta = true;
+        } else if let Some(id) = map.get("in").and_then(serde_json::Value::as_u64) {
+            let (full, digest) = if let Some(p) = map.get("str") {
+                let pre = p
+                    .get("pre")
+                    .and_then(serde_json::Value::as_u64)
+                    .ok_or_else(|| invalid_export(format!("missing str.pre at line {line_no}")))?;
+                let seg = p
+                    .get("str")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| invalid_export(format!("missing str.str at line {line_no}")))?;
+                let (pre_name, pre_hash) = names
+                    .get(&pre)
+                    .ok_or_else(|| invalid_export(format!("dangling name prefix {pre} at line {line_no}")))?;
+                let full = if pre_name.is_empty() {
+                    seg.to_string()
+                } else {
+                    format!("{pre_name}.{seg}")
+                };
+                let digest = hash_tagged(b"name:str", &[pre_hash, seg.as_bytes()]);
+                (full, digest)
+            } else if let Some(p) = map.get("num") {
+                let pre = p
+                    .get("pre")
+                    .and_then(serde_json::Value::as_u64)
+                    .ok_or_else(|| invalid_export(format!("missing num.pre at line {line_no}")))?;
+                let num = p
+                    .get("i")
+                    .and_then(serde_json::Value::as_u64)
+                    .ok_or_else(|| invalid_export(format!("missing num.i at line {line_no}")))?;
+                let (pre_name, pre_hash) = names
+                    .get(&pre)
+                    .ok_or_else(|| invalid_export(format!("dangling name prefix {pre} at line {line_no}")))?;
+                let full = if pre_name.is_empty() {
+                    format!("#{num}")
+                } else {
+                    format!("{pre_name}.#{num}")
+                };
+                let digest = hash_tagged(b"name:num", &[pre_hash, &num.to_le_bytes()]);
+                (full, digest)
+            } else {
+                return Err(invalid_export(format!("unrecognized `in` record at line {line_no}")));
+            };
+            if names.insert(id, (full, digest)).is_some() {
+                return Err(invalid_export(format!("duplicate `in` id {id} at line {line_no}")));
+            }
+        } else if let Some(id) = map.get("il").and_then(serde_json::Value::as_u64) {
+            let digest = if let Some(a) = map.get("succ").and_then(serde_json::Value::as_u64) {
+                let ah = levels
+                    .get(&a)
+                    .ok_or_else(|| invalid_export(format!("dangling level {a} at line {line_no}")))?;
+                hash_tagged(b"level:succ", &[ah])
+            } else if let Some(pair) = map
+                .get("max")
+                .or_else(|| map.get("imax"))
+                .and_then(serde_json::Value::as_array)
+            {
+                if pair.len() != 2 {
+                    return Err(invalid_export(format!("malformed max/imax level at line {line_no}")));
+                }
+                let a = pair[0]
+                    .as_u64()
+                    .ok_or_else(|| invalid_export(format!("bad max/imax[0] at line {line_no}")))?;
+                let b = pair[1]
+                    .as_u64()
+                    .ok_or_else(|| invalid_export(format!("bad max/imax[1] at line {line_no}")))?;
+                let ah = levels
+                    .get(&a)
+                    .ok_or_else(|| invalid_export(format!("dangling level {a} at line {line_no}")))?;
+                let bh = levels
+                    .get(&b)
+                    .ok_or_else(|| invalid_export(format!("dangling level {b} at line {line_no}")))?;
+                let tag: &[u8] = if map.contains_key("max") {
+                    b"level:max"
+                } else {
+                    b"level:imax"
+                };
+                hash_tagged(tag, &[ah, bh])
+            } else if let Some(nid) = map.get("param").and_then(serde_json::Value::as_u64) {
+                let (_, nh) = names
+                    .get(&nid)
+                    .ok_or_else(|| invalid_export(format!("dangling level param name {nid} at line {line_no}")))?;
+                hash_tagged(b"level:param", &[nh])
+            } else {
+                return Err(invalid_export(format!("unrecognized `il` record at line {line_no}")));
+            };
+            if levels.insert(id, digest).is_some() {
+                return Err(invalid_export(format!("duplicate `il` id {id} at line {line_no}")));
+            }
+        } else if let Some(id) = map.get("ie").and_then(serde_json::Value::as_u64) {
+            let digest = if let Some(bvar) = map.get("bvar").and_then(serde_json::Value::as_u64) {
+                hash_tagged(b"expr:bvar", &[&bvar.to_le_bytes()])
+            } else if let Some(lid) = map.get("sort").and_then(serde_json::Value::as_u64) {
+                let lh = levels
+                    .get(&lid)
+                    .ok_or_else(|| invalid_export(format!("dangling sort level {lid} at line {line_no}")))?;
+                hash_tagged(b"expr:sort", &[lh])
+            } else if let Some(c) = map.get("const") {
+                let nid = c
+                    .get("name")
+                    .and_then(serde_json::Value::as_u64)
+                    .ok_or_else(|| invalid_export(format!("const missing name at line {line_no}")))?;
+                let (_, nh) = names
+                    .get(&nid)
+                    .ok_or_else(|| invalid_export(format!("dangling const name {nid} at line {line_no}")))?;
+                let us = c
+                    .get("us")
+                    .and_then(serde_json::Value::as_array)
+                    .ok_or_else(|| invalid_export(format!("const missing us at line {line_no}")))?;
+                let mut h = blake3::Hasher::new();
+                h.update(REWRITE_LEAN_EXPORT_DOMAIN.as_bytes());
+                h.update(b"\0expr:const\0");
+                h.update(nh);
+                h.update(&(us.len() as u64).to_le_bytes());
+                for u in us {
+                    let uid = u
+                        .as_u64()
+                        .ok_or_else(|| invalid_export(format!("bad const level id at line {line_no}")))?;
+                    let lh = levels
+                        .get(&uid)
+                        .ok_or_else(|| invalid_export(format!("dangling const level {uid} at line {line_no}")))?;
+                    h.update(lh);
+                }
+                *h.finalize().as_bytes()
+            } else if let Some(a) = map.get("app") {
+                let fid = a
+                    .get("fn")
+                    .and_then(serde_json::Value::as_u64)
+                    .ok_or_else(|| invalid_export(format!("app missing fn at line {line_no}")))?;
+                let aid = a
+                    .get("arg")
+                    .and_then(serde_json::Value::as_u64)
+                    .ok_or_else(|| invalid_export(format!("app missing arg at line {line_no}")))?;
+                let fh = exprs
+                    .get(&fid)
+                    .ok_or_else(|| invalid_export(format!("dangling app.fn {fid} at line {line_no}")))?;
+                let ah = exprs
+                    .get(&aid)
+                    .ok_or_else(|| invalid_export(format!("dangling app.arg {aid} at line {line_no}")))?;
+                hash_tagged(b"expr:app", &[fh, ah])
+            } else if let Some(l) = map.get("lam") {
+                let tid = l
+                    .get("type")
+                    .and_then(serde_json::Value::as_u64)
+                    .ok_or_else(|| invalid_export(format!("lam missing type at line {line_no}")))?;
+                let bid = l
+                    .get("body")
+                    .and_then(serde_json::Value::as_u64)
+                    .ok_or_else(|| invalid_export(format!("lam missing body at line {line_no}")))?;
+                let th = exprs
+                    .get(&tid)
+                    .ok_or_else(|| invalid_export(format!("dangling lam.type {tid} at line {line_no}")))?;
+                let bh = exprs
+                    .get(&bid)
+                    .ok_or_else(|| invalid_export(format!("dangling lam.body {bid} at line {line_no}")))?;
+                hash_tagged(b"expr:lam", &[th, bh])
+            } else if let Some(f) = map.get("forallE") {
+                let tid = f
+                    .get("type")
+                    .and_then(serde_json::Value::as_u64)
+                    .ok_or_else(|| invalid_export(format!("forallE missing type at line {line_no}")))?;
+                let bid = f
+                    .get("body")
+                    .and_then(serde_json::Value::as_u64)
+                    .ok_or_else(|| invalid_export(format!("forallE missing body at line {line_no}")))?;
+                let th = exprs
+                    .get(&tid)
+                    .ok_or_else(|| invalid_export(format!("dangling forallE.type {tid} at line {line_no}")))?;
+                let bh = exprs
+                    .get(&bid)
+                    .ok_or_else(|| invalid_export(format!("dangling forallE.body {bid} at line {line_no}")))?;
+                hash_tagged(b"expr:forallE", &[th, bh])
+            } else if let Some(l) = map.get("letE") {
+                let tid = l
+                    .get("type")
+                    .and_then(serde_json::Value::as_u64)
+                    .ok_or_else(|| invalid_export(format!("letE missing type at line {line_no}")))?;
+                let vid = l
+                    .get("value")
+                    .and_then(serde_json::Value::as_u64)
+                    .ok_or_else(|| invalid_export(format!("letE missing value at line {line_no}")))?;
+                let bid = l
+                    .get("body")
+                    .and_then(serde_json::Value::as_u64)
+                    .ok_or_else(|| invalid_export(format!("letE missing body at line {line_no}")))?;
+                let th = exprs
+                    .get(&tid)
+                    .ok_or_else(|| invalid_export(format!("dangling letE.type {tid} at line {line_no}")))?;
+                let vh = exprs
+                    .get(&vid)
+                    .ok_or_else(|| invalid_export(format!("dangling letE.value {vid} at line {line_no}")))?;
+                let bh = exprs
+                    .get(&bid)
+                    .ok_or_else(|| invalid_export(format!("dangling letE.body {bid} at line {line_no}")))?;
+                hash_tagged(b"expr:letE", &[th, vh, bh])
+            } else if let Some(p) = map.get("proj") {
+                let tnid = p
+                    .get("typeName")
+                    .and_then(serde_json::Value::as_u64)
+                    .ok_or_else(|| invalid_export(format!("proj missing typeName at line {line_no}")))?;
+                let pidx = p
+                    .get("idx")
+                    .and_then(serde_json::Value::as_u64)
+                    .ok_or_else(|| invalid_export(format!("proj missing idx at line {line_no}")))?;
+                let sid = p
+                    .get("struct")
+                    .and_then(serde_json::Value::as_u64)
+                    .ok_or_else(|| invalid_export(format!("proj missing struct at line {line_no}")))?;
+                let (_, tnh) = names
+                    .get(&tnid)
+                    .ok_or_else(|| invalid_export(format!("dangling proj.typeName {tnid} at line {line_no}")))?;
+                let sh = exprs
+                    .get(&sid)
+                    .ok_or_else(|| invalid_export(format!("dangling proj.struct {sid} at line {line_no}")))?;
+                hash_tagged(b"expr:proj", &[tnh, &pidx.to_le_bytes(), sh])
+            } else if let Some(n) = map.get("natVal").and_then(serde_json::Value::as_str) {
+                hash_tagged(b"expr:natVal", &[n.as_bytes()])
+            } else if let Some(s) = map.get("strVal").and_then(serde_json::Value::as_str) {
+                hash_tagged(b"expr:strVal", &[s.as_bytes()])
+            } else if let Some(m) = map.get("mdata") {
+                let inner = m
+                    .get("expr")
+                    .and_then(serde_json::Value::as_u64)
+                    .ok_or_else(|| invalid_export(format!("mdata missing expr at line {line_no}")))?;
+                *exprs
+                    .get(&inner)
+                    .ok_or_else(|| invalid_export(format!("dangling mdata.expr {inner} at line {line_no}")))?
+            } else {
+                return Err(invalid_export(format!("unrecognized `ie` record at line {line_no}")));
+            };
+            if exprs.insert(id, digest).is_some() {
+                return Err(invalid_export(format!("duplicate `ie` id {id} at line {line_no}")));
+            }
+        } else if let Some(ax) = map.get("axiom") {
+            let nid = ax
+                .get("name")
+                .and_then(serde_json::Value::as_u64)
+                .ok_or_else(|| invalid_export(format!("axiom missing name at line {line_no}")))?;
+            let (ax_name, _) = names
+                .get(&nid)
+                .ok_or_else(|| invalid_export(format!("dangling axiom name {nid} at line {line_no}")))?;
+            if !PERMITTED_REWRITE_AXIOMS.contains(&ax_name.as_str()) {
+                return Err(invalid_export(format!(
+                    "unpermitted Lean axiom `{ax_name}` in rewrite export at line {line_no}"
+                )));
+            }
+        } else if let Some(thm) = map.get("thm") {
+            let nid = thm
+                .get("name")
+                .and_then(serde_json::Value::as_u64)
+                .ok_or_else(|| invalid_export(format!("thm missing name at line {line_no}")))?;
+            let tid = thm
+                .get("type")
+                .and_then(serde_json::Value::as_u64)
+                .ok_or_else(|| invalid_export(format!("thm missing type at line {line_no}")))?;
+            let vid = thm
+                .get("value")
+                .and_then(serde_json::Value::as_u64)
+                .ok_or_else(|| invalid_export(format!("thm missing value at line {line_no}")))?;
+            let lps = thm
+                .get("levelParams")
+                .and_then(serde_json::Value::as_array)
+                .ok_or_else(|| invalid_export(format!("thm missing levelParams at line {line_no}")))?;
+            let (tname, _) = names
+                .get(&nid)
+                .ok_or_else(|| invalid_export(format!("dangling thm name {nid} at line {line_no}")))?;
+            let th = exprs
+                .get(&tid)
+                .ok_or_else(|| invalid_export(format!("dangling thm type {tid} at line {line_no}")))?;
+            let vh = exprs
+                .get(&vid)
+                .ok_or_else(|| invalid_export(format!("dangling thm value {vid} at line {line_no}")))?;
+
+            let mut h = blake3::Hasher::new();
+            h.update(REWRITE_LEAN_EXPORT_DOMAIN.as_bytes());
+            h.update(&[0u8]);
+            hash_str(&mut h, tname);
+            h.update(&[0u8]);
+            h.update(&(lps.len() as u64).to_le_bytes());
+            for lp in lps {
+                let lpid = lp
+                    .as_u64()
+                    .ok_or_else(|| invalid_export(format!("bad thm levelParam id at line {line_no}")))?;
+                let (_, lph) = names.get(&lpid).ok_or_else(|| {
+                    invalid_export(format!("dangling thm levelParam name {lpid} at line {line_no}"))
+                })?;
+                h.update(lph);
+            }
+            h.update(th);
+            h.update(vh);
+            let digest = *h.finalize().as_bytes();
+            if theorems.insert(tname.clone(), digest).is_some() {
+                return Err(invalid_export(format!("duplicate theorem `{tname}` at line {line_no}")));
+            }
+        }
+    }
+
+    if !saw_meta {
+        return Err(invalid_export("Lean export NDJSON missing `meta` header"));
+    }
+
+    let Some(digest) = theorems.get(theorem_name) else {
+        return Err(RewriteError::TheoremNotInExport {
+            theorem_name: theorem_name.to_string(),
+        });
+    };
+    Ok(RuleId::from_bytes(*digest).to_hex())
+}
+
+/// Verify that `raw_ndjson` contains `theorem_name` with a canonical Lean 4.35 export digest
+/// matching BOTH `expected_digest` and the compiled-in pinned digest (`noble-rewrite-lean-export/v1`).
+pub fn verify_theorem_against_lean_export(
+    theorem_name: &str,
+    expected_digest: &str,
+    raw_ndjson: &str,
+) -> Result<String, RewriteError> {
+    let computed = canonical_theorem_export_digest(raw_ndjson, theorem_name)?;
+    let Some(pinned) = pinned_theorem_export_digest(theorem_name) else {
+        return Err(RewriteError::ExportDigestMismatch {
+            theorem_name: theorem_name.to_string(),
+            expected: "<pinned_theorem_required>".to_string(),
+            actual: computed,
+        });
+    };
+    if computed != pinned {
+        return Err(RewriteError::ExportDigestMismatch {
+            theorem_name: theorem_name.to_string(),
+            expected: pinned.to_string(),
+            actual: computed,
+        });
+    }
+    if expected_digest != computed {
+        return Err(RewriteError::ExportDigestMismatch {
+            theorem_name: theorem_name.to_string(),
+            expected: computed,
+            actual: expected_digest.to_string(),
+        });
+    }
+    Ok(computed)
+}
+
+/// Verify a `RewriteRuleEntry` against a real Lean 4.35 NDJSON export:
+/// - Re-checks content-addressed `rule_id` integrity.
+/// - Confirms the NDJSON export contains `rule.lean_theorem` (`E_REWRITE_THEOREM_NOT_IN_EXPORT`).
+/// - Confirms the computed canonical digest matches BOTH `rule.theorem_export_digest` AND the
+///   pinned real Lean 4.35 digest (`E_REWRITE_EXPORT_DIGEST_MISMATCH`).
+pub fn verify_rule_against_lean_export(
+    rule: &RewriteRuleEntry,
+    raw_ndjson: &str,
+) -> Result<String, RewriteError> {
+    let computed_id = rule.compute_rule_id();
+    if computed_id != rule.rule_id {
+        return Err(RewriteError::RuleDigestMismatch {
+            expected: computed_id,
+            actual: rule.rule_id,
+        });
+    }
+    verify_theorem_against_lean_export(&rule.lean_theorem, &rule.theorem_export_digest, raw_ndjson)
 }
 
 fn hash_str(hasher: &mut blake3::Hasher, s: &str) {

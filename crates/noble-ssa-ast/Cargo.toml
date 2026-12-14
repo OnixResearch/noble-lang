@@ -12,5 +12,9 @@ workspace = true
 name = "noble_ssa_ast"
 path = "src/lib.rs"
 
+[features]
+default = []
+experimental-vcgen-annotations = []
+
 [dependencies]
 blake3 = { version = "1.5", default-features = false, features = ["pure"] }

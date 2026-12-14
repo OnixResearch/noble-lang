@@ -7,14 +7,12 @@
 use alloc::{borrow::ToOwned, collections::BTreeMap, format, string::{String, ToString}, vec::Vec};
 
 use crate::ast::{
-    AstError, Blake3Hex, LoopInvariant, PostAnnotation, ResolvedBuiltinCallee, ResolvedSwCallee,
-    ResolvedSwImport, SpecExpr, SpecPred, StoreWorldEntryPre, StoreWorldSsaProgram, StoreWorldStmt,
-    WritableTableExtent,
+    AstError, Blake3Hex, ResolvedBuiltinCallee, ResolvedSwCallee, ResolvedSwImport,
+    StoreWorldEntryPre, StoreWorldSsaProgram, StoreWorldStmt, WritableTableExtent,
 };
 
 pub const STORE_WORLD_SSA_DOMAIN: &str = "noble-pcc-store-world-ssa/v1";
 pub const SW_PORTABLE_PROG_DOMAIN: &str = "noble-sw-portable-prog/v2";
-pub const SPEC_ANNOTATIONS_DOMAIN: &str = "noble-spec-annotations/v1";
 pub const MERKLE_SCHEMA: &str = "noble-merkle-ssa/v1";
 pub const SW_MERKLE_NODE_KIND: &str = "store_world_v2";
 pub const SW_MERKLE_V2_DOMAIN: &str = "noble-merkle-ssa/v1:store-world/v2";
@@ -464,7 +462,8 @@ pub fn compute_store_world_ssa_blake3(inputs: StoreWorldHashInputs<'_>) -> Resul
 pub fn compute_portable_store_world_prog_blake3(prog: &StoreWorldSsaProgram) -> Result<[u8; 32], AstError> {
     let StoreWorldSsaProgram {
         fn_name: _, arity, num_slots, frame_bytes: _, body, ret_slot, entry_pre,
-        postconditions: _, loop_invariants: _,
+        #[cfg(feature = "experimental-vcgen-annotations")] postconditions: _,
+        #[cfg(feature = "experimental-vcgen-annotations")] loop_invariants: _,
         callees, sw_callees, sw_imports, ssa_blake3: _, _def_init_checked: _,
     } = prog;
     let mut buf = Vec::with_capacity(512);
@@ -562,7 +561,8 @@ pub fn hash_store_world_as_merkle_v2_with_alias(
 ) -> Result<StoreWorldMerkleNode, AstError> {
     let StoreWorldSsaProgram {
         fn_name, arity, num_slots, frame_bytes: _, body, ret_slot, entry_pre,
-        postconditions: _, loop_invariants: _,
+        #[cfg(feature = "experimental-vcgen-annotations")] postconditions: _,
+        #[cfg(feature = "experimental-vcgen-annotations")] loop_invariants: _,
         callees, sw_callees, sw_imports, ssa_blake3: _, _def_init_checked: _,
     } = prog;
 
@@ -644,119 +644,12 @@ pub fn hash_store_world_as_merkle_v2_with_alias(
     aliases.insert(fn_name.clone(), merkle_blake3.clone());
 
     Ok(StoreWorldMerkleNode {
-        schema: MERKLE_SCHEMA.to_string(),
-        node_kind: SW_MERKLE_NODE_KIND.to_string(),
-        merkle_blake3,
-        entry_pre_blake3,
-        body_blake3,
-        arity: *arity,
-        num_slots: *num_slots,
-        ret_slot: *ret_slot,
-        callee_edges,
-        canonical_bytes_hex: encode_hex_bytes(&canonical_bytes),
+        schema: MERKLE_SCHEMA.to_string(), node_kind: SW_MERKLE_NODE_KIND.to_string(),
+        merkle_blake3, entry_pre_blake3, body_blake3, arity: *arity, num_slots: *num_slots,
+        ret_slot: *ret_slot, callee_edges, canonical_bytes_hex: encode_hex_bytes(&canonical_bytes),
         export_alias_side_table: ExportAliasSideTable {
-            schema: EXPORT_ALIAS_SIDE_TABLE_SCHEMA.to_string(),
-            root_export_alias: fn_name.clone(),
-            aliases,
-            callee_diagnostic_labels,
-            source_path_hint: source_path_hint.map(ToOwned::to_owned),
+            schema: EXPORT_ALIAS_SIDE_TABLE_SCHEMA.to_string(), root_export_alias: fn_name.clone(),
+            aliases, callee_diagnostic_labels, source_path_hint: source_path_hint.map(ToOwned::to_owned),
         },
     })
-}
-
-fn encode_spec_expr(expr: &SpecExpr, out: &mut Vec<u8>) -> Result<(), AstError> {
-    match expr {
-        SpecExpr::Slot(slot) => {
-            out.push(0x01);
-            push_checked_u32(*slot, "spec.slot", out)?;
-        }
-        SpecExpr::BoundVar(idx) => {
-            out.push(0x02);
-            push_checked_u32(*idx, "spec.bound_var", out)?;
-        }
-        SpecExpr::Ret => {
-            out.push(0x03);
-        }
-        SpecExpr::Imm(imm) => {
-            out.push(0x04);
-            out.extend_from_slice(&imm.to_le_bytes());
-        }
-        SpecExpr::BinOp { op, lhs, rhs } => {
-            out.push(0x05);
-            out.push(op.canonical_tag());
-            encode_spec_expr(lhs, out)?;
-            encode_spec_expr(rhs, out)?;
-        }
-        SpecExpr::MemLoad { snapshot, width, base, offset } => {
-            out.push(0x06);
-            out.push(snapshot.canonical_tag());
-            out.push(width.canonical_tag());
-            encode_spec_expr(base, out)?;
-            encode_spec_expr(offset, out)?;
-        }
-    }
-    Ok(())
-}
-
-fn encode_spec_pred(pred: &SpecPred, out: &mut Vec<u8>) -> Result<(), AstError> {
-    match pred {
-        SpecPred::Cmp { op, lhs, rhs } => {
-            out.push(0x11);
-            out.push(op.canonical_tag());
-            encode_spec_expr(lhs, out)?;
-            encode_spec_expr(rhs, out)?;
-        }
-        SpecPred::And(lhs, rhs) => {
-            out.push(0x12);
-            encode_spec_pred(lhs, out)?;
-            encode_spec_pred(rhs, out)?;
-        }
-        SpecPred::Implies(lhs, rhs) => {
-            out.push(0x13);
-            encode_spec_pred(lhs, out)?;
-            encode_spec_pred(rhs, out)?;
-        }
-        SpecPred::ForallRange { lo, hi, body } => {
-            out.push(0x14);
-            encode_spec_expr(lo, out)?;
-            encode_spec_expr(hi, out)?;
-            encode_spec_pred(body, out)?;
-        }
-        SpecPred::WritesOnly { base, lo, hi } => {
-            out.push(0x15);
-            encode_spec_expr(base, out)?;
-            encode_spec_expr(lo, out)?;
-            encode_spec_expr(hi, out)?;
-        }
-        SpecPred::Preserved { base, lo, hi } => {
-            out.push(0x16);
-            encode_spec_expr(base, out)?;
-            encode_spec_expr(lo, out)?;
-            encode_spec_expr(hi, out)?;
-        }
-    }
-    Ok(())
-}
-
-/// Compute an alpha-normalized BLAKE3 digest over optional `@post` and `@inv` annotations
-/// (`noble-spec-annotations/v1`). Independent of executable `ssa_blake3`.
-pub fn compute_spec_annotations_blake3(
-    postconditions: &[PostAnnotation],
-    loop_invariants: &[LoopInvariant],
-) -> Result<Blake3Hex, AstError> {
-    let mut buf = Vec::with_capacity(256);
-    push_checked_u32(postconditions.len(), "postconditions.len", &mut buf)?;
-    for post in postconditions {
-        let PostAnnotation { pred } = post;
-        encode_spec_pred(pred, &mut buf)?;
-    }
-    push_checked_u32(loop_invariants.len(), "loop_invariants.len", &mut buf)?;
-    for inv in loop_invariants {
-        let LoopInvariant { loop_idx, iter_slot, count_slot, pred } = inv;
-        push_checked_u32(*loop_idx, "loop_inv.loop_idx", &mut buf)?;
-        push_checked_u32(*iter_slot, "loop_inv.iter_slot", &mut buf)?;
-        push_checked_u32(*count_slot, "loop_inv.count_slot", &mut buf)?;
-        encode_spec_pred(pred, &mut buf)?;
-    }
-    Blake3Hex::parse(&blake3_domain(SPEC_ANNOTATIONS_DOMAIN, &buf))
 }

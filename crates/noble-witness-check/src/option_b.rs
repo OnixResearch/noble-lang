@@ -15,11 +15,7 @@ use std::path::PathBuf;
 use noble_pcc::pcc_elf::{LeanTrustOptions, DEFAULT_LEAN_BIN};
 use noble_pcc::pqc_lms::{encode_hex, LmsPublicKey};
 use noble_pcc::release::custody::{PinnedToolchain, RELEASE_NANODA_STACK_BYTES, RELEASE_TRUST_MODEL};
-use noble_pcc::release::option_b_sandbox::{
-    replay_option_b_export_triple_kernel, verify_option_b_export,
-    OptionBExpectedDef, OptionBExpectedDefValue, OptionBExprAst, OptionBPinnedBaseClosure,
-    OptionBTargetBinding, E_OPTB_SPEC_VERIFICATION_REQUIRED,
-};
+use noble_pcc::release::option_b_sandbox::{replay_option_b_export_triple_kernel, verify_option_b_export, OptionBExpectedDef, OptionBExpectedDefValue, OptionBExprAst, OptionBPinnedBaseClosure, OptionBTargetBinding, E_OPTB_SPEC_VERIFICATION_REQUIRED};
 use noble_pcc::release::option_b_stmt_builder::{store_world_entry_pre_to_optb_ast, store_world_prog_to_optb_ast};
 use noble_pcc::release::receipt::VerificationDepth;
 use noble_pcc::release::spec_manifest::{verify_spec_profile_manifest_json, BoundObligationSexp};
@@ -27,10 +23,7 @@ use noble_pcc::strict_json::parse_strict_json_object;
 use noble_ssa_ast::{parse_store_world_ssa_with_resolver, BuiltinCalleeResolver, SwImportId};
 use serde::Serialize;
 
-use crate::{
-    decode_strict_hex_32, werr, WitnessCheckError, EXPORT_DAG_UNREPLAYED_MODE,
-    OFFLINE_FORMAT_VALIDATED_STATUS, TRIPLE_KERNEL_LIVE_REPLAYED_MODE,
-};
+use crate::{CertifiedExecutionBound, decode_strict_hex_32, werr, WitnessCheckError, EXPORT_DAG_UNREPLAYED_MODE, OFFLINE_FORMAT_VALIDATED_STATUS, TRIPLE_KERNEL_LIVE_REPLAYED_MODE};
 
 mod certification;
 pub use certification::{certify_npkg_store_world, certify_store_world_export, CertifiedStoreWorldSymbols, StoreWorldSymbolRequest};
@@ -115,6 +108,7 @@ pub struct VerifiedOptionBExportWitness {
     nanoda_declarations_checked: Option<usize>,
     con_ron_declarations_checked: Option<usize>,
     leanchecker_paranoid_passed: Option<bool>,
+    proven_execution_bound: Option<CertifiedExecutionBound>,
 }
 
 impl VerifiedOptionBExportWitness {
@@ -127,6 +121,7 @@ impl VerifiedOptionBExportWitness {
     pub fn target_theorem(&self) -> &str { &self.target_theorem }
     pub fn export_blake3(&self) -> &str { &self.export_blake3 }
     pub fn target_theorem_ast_blake3(&self) -> &str { &self.target_theorem_ast_blake3 }
+    pub fn proven_execution_bound(&self) -> Option<&CertifiedExecutionBound> { self.proven_execution_bound.as_ref() }
 }
 
 fn collect_ast_const_names(expr: &OptionBExprAst) -> BTreeSet<String> {
@@ -273,6 +268,7 @@ pub fn verify_option_b_export_with_binding(
         nanoda_declarations_checked: nan_decls,
         con_ron_declarations_checked: con_decls,
         leanchecker_paranoid_passed: par_ok,
+        proven_execution_bound: None,
     })
 }
 
