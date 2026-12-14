@@ -30,10 +30,13 @@
      - `chacha20Simd_ct_trace_eq` (unconditional full CT across ALL secret keys/nonces/messages),
      - `poly1305Fast_op1_ct_trace_eq` (unconditional full CT for `op = 1`),
      - `poly1305Fast_op2_ct_trace_eq_within_verdict` & `aeadCtVerify_ct_trace_eq_within_verdict`.
-     - `aead_universal_ct_noninterference`: composes via `NobleLeakageContract.composed_leakage_sound`
-       / `NobleCtComposition.checkCtCfg_sound` with an instruction-derived `ObserverModel` on
-       verbatim placed `aeadSealComposedBytes` (1,673 B, full secret-indistinguishability) AND
-       `aeadOpenComposedBytes` (1,829 B, equal traces under equal disclosed authentication verdict bit).
+     - `aead_universal_ct_noninterference`: unifies whole-driver compositional CT non-interference
+       directly on the exact 1,586 B `univAeadLinkedImage` (`univAeadSealDriverBytes` 153 B @
+       `offUnivAeadSeal = 1155` and `univAeadOpenDriverBytes` 278 B @ `offUnivAeadOpen = 1308`)
+       covering ALL 3 native crypto callees (`chacha20SimdBytes`, `poly1305FastBytes`,
+       `aeadCtVerifyBytes`) via `univAead_seal_driver_ct_noninterference`,
+       `univAead_open_driver_ct_noninterference`, and constructive inhabited non-vacuity
+       `univAead_driver_ct_nonvacuous` (ZERO uninhabitable call-pre hypotheses).
   3. **Linked Native x86-64 AEAD Execution (`aead_universal_linked_execution_sound`)**:
      - `CalleeInterfaceHolds` & `InclusiveCalleeInterface` for all three verbatim native crypto
        callees (`aeadCtVerifyBytes` 167 B @ 0, `chacha20SimdBytes` 534 B @ 167,
@@ -5971,18 +5974,6 @@ def univAeadContractOfOff (off : Nat) : Option CalleeLeakageContract :=
   else if off == offPoly1305Fast then some univAeadPolyLeakageContract
   else none
 
-/-- Pure-kernel `rfl` proof: EVERY call site in verbatim 1,673 B `aeadSealComposedInsts`
-passes `callSiteCompatible` under `DeclassificationPolicy.none` (single O(N) pass)! -/
-theorem aeadSeal_call_sites_compat_rfl :
-    checkUnivAeadInvCallSitesCompat offAeadSeal aeadSealComposedInsts aeadSealCtInv
-      univAeadContractOfOff = true := rfl
-
-/-- Pure-kernel `rfl` proof: EVERY call site in verbatim 1,829 B `aeadOpenComposedInsts`
-passes `callSiteCompatible` under `DeclassificationPolicy.none` (single O(N) pass)! -/
-theorem aeadOpen_call_sites_compat_rfl :
-    checkUnivAeadInvCallSitesCompat offAeadOpen aeadOpenComposedInsts aeadOpenCtInv
-      univAeadContractOfOff = true := rfl
-
 private theorem lookupCtInv_mem_univ {inv : List (Nat × CtTaint)} {pc : Nat} {t : CtTaint}
     (h : NobleWholeProtocolCryptoByteProof.lookupCtInv inv pc = some t) : (pc, t) ∈ inv := by
   induction inv with
@@ -6097,231 +6088,6 @@ private theorem checkUnivAeadInvCallSitesCompat_sound
     have hcont := List.all_eq_true.mp hok.1 (j, t) hmem
     exact List.contains_iff_mem.mp hcont
   exact checkUnivAeadProgCallSitesAux_sound hdecProg hok.2 hin hdec htgt hat hcon
-
-/-- Placed `CtSite` for verbatim 1,673 B `aeadSealComposedBytes` (at `offAeadSeal = 5570`)
-wired to the instruction-derived `univAeadChildTrace` and verified `univAeadChaChaCallee`! -/
-noncomputable def aeadSealCtSite (image : List UInt8) (rr wr : List MemRange) : CtSite where
-  image := image
-  base := offAeadSeal
-  prog := aeadSealComposedInsts
-  inv := aeadSealCtInv
-  entry := ⟨NobleWholeProtocolCryptoByteProof.pubAeadMask, 0, false⟩
-  verdictPcs := []
-  allowCalls := true
-  children := [univAeadChaChaCallee]
-  rr := rr
-  wr := wr
-  childTrace := univAeadChildTrace
-
-/-- Placed `CtSite` for verbatim 1,829 B `aeadOpenComposedBytes` (at `offAeadOpen = 7243`)
-wired to the instruction-derived `univAeadChildTrace` and verified
-`[univAeadChaChaCallee, univAeadCtVerifyCallee]`! -/
-noncomputable def aeadOpenCtSite (image : List UInt8) (rr wr : List MemRange) : CtSite where
-  image := image
-  base := offAeadOpen
-  prog := aeadOpenComposedInsts
-  inv := aeadOpenCtInv
-  entry := ⟨NobleWholeProtocolCryptoByteProof.pubAeadMask, 0, false⟩
-  verdictPcs := [1538]
-  allowCalls := true
-  children := [univAeadChaChaCallee, univAeadCtVerifyCallee]
-  rr := rr
-  wr := wr
-  childTrace := univAeadChildTrace
-
-/-- Constructive `ComposedLeakageEnv` for verbatim 1,673 B `aeadSealComposedBytes`:
-ZERO extra hypotheses, ZERO declassification, 100% instruction-derived child trace! -/
-noncomputable def aeadSealComposedEnv (image : List UInt8) (rr wr : List MemRange)
-    (hplaced : NobleWholeProtocolCryptoByteProof.decodeLinkedProgAt (image.drop offAeadSeal) 0 aeadSealComposedInsts) :
-    ComposedLeakageEnv (aeadSealCtSite image rr wr) univAeadInstrObserver where
-  obs_full_pc := rfl
-  obs_full_br := rfl
-  obs_full_mem := rfl
-  obs_full_call := rfl
-  obs_matches := rfl
-  unique_callees := by
-    intro l r hl hr _
-    simp only [aeadSealCtSite, List.mem_singleton] at hl hr
-    rw [hl, hr]
-  abi_sound := by
-    intro l hl
-    simp only [aeadSealCtSite, List.mem_singleton] at hl
-    subst hl; exact univAeadChaChaCallee_iface
-  calleeContract := fun _ => univAeadChaChaLeakageContract
-  callerDeclass := DeclassificationPolicy.none
-  callee_sound := by
-    intro l hl
-    simp only [aeadSealCtSite, List.mem_singleton] at hl
-    subst hl; exact univAeadChaChaLeakageContract_holds
-  call_sites_compatible := by
-    intro pc rel next t lc hmem hdec htgt hat
-    simp only [aeadSealCtSite, List.mem_singleton] at hmem
-    subst hmem
-    exact checkUnivAeadInvCallSitesCompat_sound hplaced aeadSeal_call_sites_compat_rfl
-      hdec htgt hat rfl
-  call_sites_declass_agree := by
-    intro a b rel next t lc _ _ _ _ _ _
-    exact ⟨(fun _ _ h _ => by cases h), trivial⟩
-
-/-- Constructive `ComposedLeakageEnv` for verbatim 1,829 B `aeadOpenComposedBytes`:
-discharges BOTH `chacha20SimdBytes` (full secret-indistinguishability) AND `aeadCtVerifyBytes`
-(equal instruction-derived traces under equal disclosed 1-bit `aeadTagsEqual` verdict)! -/
-noncomputable def aeadOpenComposedEnv (image : List UInt8) (rr wr : List MemRange)
-    (hplaced : NobleWholeProtocolCryptoByteProof.decodeLinkedProgAt (image.drop offAeadOpen) 0 aeadOpenComposedInsts)
-    (hCtVerifyCallPre :
-      ∀ {a b : RALinkedState} {rel next t},
-        decodeLinkedAt image a.pc = some (.callRel32 rel, next) →
-        X86_64RegAllocSem.applyRel32 next rel = some offCtVerify →
-        a.pc = b.pc →
-        (aeadOpenCtSite image rr wr).atPc a.pc = some t →
-        CtTaintAgree t a b →
-        RegAllocEntryPre aeadCtVerifyEntryPre 16 (mkCallChildInit a next rr)
-          [((mkCallChildInit a next rr).rsi, 64#64)] 16 ∧
-        RegAllocEntryPre aeadCtVerifyEntryPre 16 (mkCallChildInit b next rr)
-          [((mkCallChildInit b next rr).rsi, 64#64)] 16 ∧
-        aeadTagsEqual (mkCallChildInit a next rr).mem0 (mkCallChildInit a next rr).rdi =
-        aeadTagsEqual (mkCallChildInit b next rr).mem0 (mkCallChildInit b next rr).rdi) :
-    ComposedLeakageEnv (aeadOpenCtSite image rr wr) univAeadInstrObserver where
-  obs_full_pc := rfl
-  obs_full_br := rfl
-  obs_full_mem := rfl
-  obs_full_call := rfl
-  obs_matches := rfl
-  unique_callees := by
-    intro l r hl hr hoff
-    simp only [aeadOpenCtSite, List.mem_cons, List.not_mem_nil, or_false] at hl hr
-    rcases hl with rfl | rfl <;> rcases hr with rfl | rfl
-    · rfl
-    · exfalso; exact absurd hoff (by decide)
-    · exfalso; exact absurd hoff (by decide)
-    · rfl
-  abi_sound := by
-    intro l hl
-    simp only [aeadOpenCtSite, List.mem_cons, List.not_mem_nil, or_false] at hl
-    rcases hl with rfl | rfl
-    · exact univAeadChaChaCallee_iface
-    · exact univAeadCtVerifyCallee_iface
-  calleeContract := fun lc =>
-    if lc.targetOff == offChaCha20Block then univAeadChaChaLeakageContract
-    else univAeadCtVerifyLeakageContract
-  callerDeclass := DeclassificationPolicy.none
-  callee_sound := by
-    intro l hl
-    simp only [aeadOpenCtSite, List.mem_cons, List.not_mem_nil, or_false] at hl
-    rcases hl with rfl | rfl
-    · simp only [univAeadChaChaCallee, beq_self_eq_true, ↓reduceIte]
-      exact univAeadChaChaLeakageContract_holds
-    · simp only [univAeadCtVerifyCallee, X86_64RegAllocLinkedSem.mkRegAllocCallee,
-                 show (offCtVerify == offChaCha20Block) = false from rfl, Bool.false_eq_true, ↓reduceIte]
-      exact univAeadCtVerifyLeakageContract_holds
-  call_sites_compatible := by
-    intro pc rel next t lc hmem hdec htgt hat
-    simp only [aeadOpenCtSite, List.mem_cons, List.not_mem_nil, or_false] at hmem
-    rcases hmem with rfl | rfl
-    · simp only [univAeadChaChaCallee, beq_self_eq_true, ↓reduceIte]
-      exact checkUnivAeadInvCallSitesCompat_sound hplaced aeadOpen_call_sites_compat_rfl
-        hdec htgt hat rfl
-    · simp only [univAeadCtVerifyCallee, X86_64RegAllocLinkedSem.mkRegAllocCallee,
-                 show (offCtVerify == offChaCha20Block) = false from rfl, Bool.false_eq_true, ↓reduceIte]
-      exact checkUnivAeadInvCallSitesCompat_sound hplaced aeadOpen_call_sites_compat_rfl
-        hdec htgt hat rfl
-  call_sites_declass_agree := by
-    intro a b rel next t lc hmem hdec htgt hpc hat hag
-    simp only [aeadOpenCtSite, List.mem_cons, List.not_mem_nil, or_false] at hmem
-    rcases hmem with rfl | rfl
-    · simp only [univAeadChaChaCallee, beq_self_eq_true, ↓reduceIte]
-      exact ⟨(fun _ _ h _ => by cases h), trivial⟩
-    · simp only [univAeadCtVerifyCallee, X86_64RegAllocLinkedSem.mkRegAllocCallee,
-                 show (offCtVerify == offChaCha20Block) = false from rfl, Bool.false_eq_true, ↓reduceIte]
-      exact ⟨(fun _ _ h _ => by cases h), hCtVerifyCallPre hdec htgt hpc hat hag⟩
-
-/-- **Master Compositional Constant-Time Theorem (`aead_universal_ct_noninterference`)**:
-Discharges ALL child-trace contracts constructively from decoded instruction-level execution
-traces (ZERO hand-written trace lists, ZERO unproved child-trace axioms) and composes through
-`NobleLeakageContract.composed_leakage_sound` (wrapping `NobleCtComposition.checkCtCfg_sound`):
-1. **AEAD `seal` (1,673 B verbatim `aeadSealComposedBytes`, `verdictPcs = []`, ZERO declassification)**:
-   Full secret-indistinguishability across ALL secret keys, nonces, AAD, plaintexts, and
-   independent adversarial havoc schedules `(h, g)` — identical step counts (`n = m`) AND
-   identical complete instruction-derived leakage traces (`tr = ur`).
-2. **AEAD `open` (1,829 B verbatim `aeadOpenComposedBytes`, disclosed 1-bit verdict at PC 1538)**:
-   Identical step counts (`n = m`) AND identical complete instruction-derived leakage traces
-   (`tr = ur`) across ALL secret inputs sharing the same public lengths `(aadLen, ctLen)` and
-   same disclosed 1-bit authentication verdict (`bit : Bool`).
-3. **All 3 Native Crypto Kernels**: Exports instruction-derived `CalleeLeakageContractHolds` for
-   `chacha20SimdBytes` (534 B), `poly1305FastBytes` (454 B), and `aeadCtVerifyBytes` (167 B). -/
-theorem aead_universal_ct_noninterference
-    (image : List UInt8) (rr wr : List MemRange) :
-    -- 1. Full secret-indistinguishability for `seal` (verbatim 1,673 B placed binary)
-    (∀ (suffix : List UInt8),
-      image.drop offAeadSeal = aeadSealComposedBytes ++ suffix →
-      let c := aeadSealCtSite image rr wr
-      ∀ {bit : Bool} {h g : RAHavoc} {a b x y : RALinkedState} {tr ur : List CtLeakEvent} {n m : Nat},
-        c.Safe bit h a → c.Safe bit g b →
-        a.pc = offAeadSeal → b.pc = offAeadSeal →
-        a.halted = false → b.halted = false →
-        CtTaintAgree c.entry a b →
-        c.Run h n a x tr → c.Run g m b y ur →
-        x.halted = true → y.halted = true →
-        n = m ∧ tr = ur ∧
-        univAeadInstrObserver.observeTrace tr = univAeadInstrObserver.observeTrace ur) ∧
-    -- 2. Equal traces under equal disclosed 1-bit authentication verdict for `open` (verbatim 1,829 B)
-    (∀ (suffix : List UInt8),
-      image.drop offAeadOpen = aeadOpenComposedBytes ++ suffix →
-      let c := aeadOpenCtSite image rr wr
-      (∀ {a b : RALinkedState} {rel next t},
-        decodeLinkedAt image a.pc = some (.callRel32 rel, next) →
-        X86_64RegAllocSem.applyRel32 next rel = some offCtVerify →
-        a.pc = b.pc → c.atPc a.pc = some t → CtTaintAgree t a b →
-        RegAllocEntryPre aeadCtVerifyEntryPre 16 (mkCallChildInit a next rr)
-          [((mkCallChildInit a next rr).rsi, 64#64)] 16 ∧
-        RegAllocEntryPre aeadCtVerifyEntryPre 16 (mkCallChildInit b next rr)
-          [((mkCallChildInit b next rr).rsi, 64#64)] 16 ∧
-        aeadTagsEqual (mkCallChildInit a next rr).mem0 (mkCallChildInit a next rr).rdi =
-        aeadTagsEqual (mkCallChildInit b next rr).mem0 (mkCallChildInit b next rr).rdi) →
-      ∀ {bit : Bool} {h g : RAHavoc} {a b x y : RALinkedState} {tr ur : List CtLeakEvent} {n m : Nat},
-        c.Safe bit h a → c.Safe bit g b →
-        a.pc = offAeadOpen → b.pc = offAeadOpen →
-        a.halted = false → b.halted = false →
-        CtTaintAgree c.entry a b →
-        c.Run h n a x tr → c.Run g m b y ur →
-        x.halted = true → y.halted = true →
-        n = m ∧ tr = ur ∧
-        univAeadInstrObserver.observeTrace tr = univAeadInstrObserver.observeTrace ur) ∧
-    -- 3. Constructive instruction-derived `CalleeLeakageContractHolds` for all 3 kernels
-    (CalleeLeakageContractHolds univAeadInstrObserver univAeadChaChaCallee univAeadChaChaLeakageContract ∧
-     CalleeLeakageContractHolds univAeadInstrObserver univAeadPolyCallee univAeadPolyLeakageContract ∧
-     CalleeLeakageContractHolds univAeadInstrObserver univAeadCtVerifyCallee univAeadCtVerifyLeakageContract) := by
-  refine ⟨?_, ?_, univAeadChaChaLeakageContract_holds, univAeadPolyLeakageContract_holds,
-    univAeadCtVerifyLeakageContract_holds⟩
-  · intro suffix hdrop
-    have hplaced : NobleWholeProtocolCryptoByteProof.decodeLinkedProgAt (image.drop offAeadSeal) 0 aeadSealComposedInsts := by
-      have hhas : X86_64CallLinkSem.hasBytesAt image offAeadSeal
-          (NobleWholeProtocolCryptoByteProof.encodeLinkedProg aeadSealComposedInsts) := by
-        unfold X86_64CallLinkSem.hasBytesAt
-        rw [NobleWholeProtocolCryptoByteProof.aeadSeal_encode_eq_chunks, hdrop,
-            ← List.drop_drop, hdrop, List.drop_left]
-      exact NobleWholeProtocolCryptoByteProof.decode_placed_caller hhas rfl
-    have hchecked : (aeadSealCtSite image rr wr).Checked :=
-      ⟨NobleWholeProtocolCryptoByteProof.aeadSeal_ct_cfg_validates, hplaced⟩
-    dsimp only
-    intro bit h g a b x y tr ur n m sa sb aa bb la lb ag ra rb hx hy
-    exact NobleLeakageContract.composed_leakage_sound hchecked
-      (aeadSealComposedEnv image rr wr hplaced) sa sb aa bb la lb ag ra rb hx hy
-  · intro suffix hdrop
-    dsimp only
-    intro hCtVerifyCallPre
-    have hplaced : NobleWholeProtocolCryptoByteProof.decodeLinkedProgAt (image.drop offAeadOpen) 0 aeadOpenComposedInsts := by
-      have hhas : X86_64CallLinkSem.hasBytesAt image offAeadOpen
-          (NobleWholeProtocolCryptoByteProof.encodeLinkedProg aeadOpenComposedInsts) := by
-        unfold X86_64CallLinkSem.hasBytesAt
-        rw [NobleWholeProtocolCryptoByteProof.aeadOpen_encode_eq_chunks, hdrop,
-            ← List.drop_drop, hdrop, List.drop_left]
-      exact NobleWholeProtocolCryptoByteProof.decode_placed_caller hhas rfl
-    have hchecked : (aeadOpenCtSite image rr wr).Checked :=
-      ⟨NobleWholeProtocolCryptoByteProof.aeadOpen_ct_cfg_validates_with_verdict, hplaced⟩
-    intro bit h g a b x y tr ur n m sa sb aa bb la lb ag ra rb hx hy
-    exact NobleLeakageContract.composed_leakage_sound hchecked
-      (aeadOpenComposedEnv image rr wr hplaced hCtVerifyCallPre) sa sb aa bb la lb ag ra rb hx hy
 
 /-! ============================================================================
     SECTION 3C: Universal Linked Native x86-64 AEAD Execution & Universal
@@ -10160,6 +9926,2068 @@ theorem neg_aead_1bit_ct_tamper_zero_wipe (havoc : RAHavoc) :
   rcases hres with ⟨hmath, post, tot, nc, sites, hex, hinc, _, _, _, hhalt, hrax, hraxNe, _, _, _, _, _, _, _, _, hwipe, hframe⟩
   exact ⟨hmath, post, tot, nc, sites, hex, hinc, hhalt, hrax, hraxNe, hwipe, hframe⟩
 
+/-! ============================================================================
+    SECTION 4B: Unified Whole-Driver Compositional Constant-Time Non-Interference
+                & Constructive Non-Vacuity on `univAeadLinkedImage` (1,586 B)
+    ============================================================================ -/
+
+/-- Instruction-derived child-trace observer parameterized by the caller's writable memory ranges
+`wr`, wired directly to ALL THREE verbatim native crypto kernels in `univAeadLinkedImage`:
+- `offChaCha20Block` (167): `execSimdCtLogged` on 534 B `chacha20SimdBytes`
+- `offPoly1305Fast` (701): `execPolyFastCtLogged` on 454 B `poly1305FastBytes`
+- `offCtVerify` (0): `execRALinkedCtLogged` on 167 B `aeadCtVerifyBytes` over `init.readable`/`wr`. -/
+noncomputable def univAeadDriverChildTrace (wr : List MemRange)
+    (lc : RALinkedCallee) (init : MemAbiInitState) : List CtLeakEvent :=
+  open Classical in
+  if lc.targetOff == offChaCha20Block then
+    let rr : List MemRange := [(init.rdi, 48#64), (init.rsi, init.rcx), (init.rsp0 - 64#64, 64#64)]
+    let wrC : List MemRange := [(init.rsi, 64#64), (init.rsi + 1024#64, init.rcx), (init.rsp0 - 64#64, 64#64)]
+    if h : ∃ f sf tr, execSimdCtLogged rr wrC chacha20SimdBytes f (mkSimdInitFromAbi init) = some (sf, tr) then
+      Classical.choose (Classical.choose_spec (Classical.choose_spec h))
+    else []
+  else if lc.targetOff == offPoly1305Fast then
+    let rr : List MemRange := [(init.rdi, 128#64), (init.rsi, 1024#64), (init.rsp0 - 64#64, 64#64)]
+    let wrP : List MemRange := [(init.rdi + 32#64, 16#64), (init.rsp0 - 64#64, 64#64)]
+    if h : ∃ f sf tr, execPolyFastCtLogged rr wrP poly1305FastBytes f (mkPolyInitFromAbi init) = some (sf, tr) then
+      Classical.choose (Classical.choose_spec (Classical.choose_spec h))
+    else []
+  else if lc.targetOff == offCtVerify then
+    if h : ∃ f post tr, execRALinkedCtLogged aeadCtVerifyBytes init.readable wr f
+        (mkInitialRAState init 16 init.mem0) = some (post, tr) then
+      Classical.choose (Classical.choose_spec (Classical.choose_spec h))
+    else []
+  else []
+
+/-- Canonical full microarchitectural observer (`fetchPc` + `branch` + `memAddr` +
+instruction-derived `univAeadDriverChildTrace wr`) for `univAeadLinkedImage`. -/
+noncomputable def univAeadDriverInstrObserver (wr : List MemRange) : ObserverModel :=
+  mkFullCtObserver (univAeadDriverChildTrace wr)
+
+/-- Leakage contract for `aeadCtVerifyBytes` under caller writable ranges `wr`. -/
+def univAeadDriverCtVerifyLeakageContract (wr : List MemRange) : CalleeLeakageContract where
+  observerModelName := fullCtObserverName
+  arity := 2
+  paramSecrecy := fun _ => .Public
+  retSecrecy := .Secret
+  outMemSecrecy := .Secret
+  permittedDeclass := DeclassificationPolicy.none
+  extraPubMemEq := fun c1 c2 =>
+    RegAllocEntryPre aeadCtVerifyEntryPre 16 c1 wr 16 ∧
+    RegAllocEntryPre aeadCtVerifyEntryPre 16 c2 wr 16 ∧
+    aeadTagsEqual c1.mem0 c1.rdi = aeadTagsEqual c2.mem0 c2.rdi
+
+theorem univAeadDriverChaChaContract_holds (wr : List MemRange) :
+    CalleeLeakageContractHolds (univAeadDriverInstrObserver wr) univAeadChaChaCallee
+      univAeadChaChaLeakageContract := by
+  refine ⟨rfl, ?_⟩
+  intro c1 c2 hpub
+  have h := univAeadChaChaLeakageContract_holds.2 c1 c2 hpub
+  rw [NobleLeakageContract.observeTrace_full_eq_id _ rfl rfl rfl,
+      NobleLeakageContract.observeTrace_full_eq_id _ rfl rfl rfl] at h ⊢
+  exact h
+
+theorem univAeadDriverPolyContract_holds (wr : List MemRange) :
+    CalleeLeakageContractHolds (univAeadDriverInstrObserver wr) univAeadPolyCallee
+      univAeadPolyLeakageContract := by
+  refine ⟨rfl, ?_⟩
+  intro c1 c2 hpub
+  have h := univAeadPolyLeakageContract_holds.2 c1 c2 hpub
+  rw [NobleLeakageContract.observeTrace_full_eq_id _ rfl rfl rfl,
+      NobleLeakageContract.observeTrace_full_eq_id _ rfl rfl rfl] at h ⊢
+  exact h
+
+theorem univAeadDriverCtVerifyContract_holds (wr : List MemRange) :
+    CalleeLeakageContractHolds (univAeadDriverInstrObserver wr) univAeadCtVerifyCallee
+      (univAeadDriverCtVerifyLeakageContract wr) := by
+  refine ⟨rfl, ?_⟩
+  intro c1 c2 hpub
+  rcases hpub with ⟨hrsp, _, hargs, ⟨hpre1, hpre2, hverd⟩⟩
+  have hrdi : c1.rdi = c2.rdi := hargs 0 (show 0 < 2 by decide) rfl
+  have hrsi : c1.rsi = c2.rsi := hargs 1 (show 1 < 2 by decide) rfl
+  rw [NobleLeakageContract.observeTrace_full_eq_id _ rfl rfl rfl,
+      NobleLeakageContract.observeTrace_full_eq_id _ rfl rfl rfl]
+  change univAeadDriverChildTrace wr univAeadCtVerifyCallee c1 =
+         univAeadDriverChildTrace wr univAeadCtVerifyCallee c2
+  unfold univAeadDriverChildTrace
+  simp only [univAeadCtVerifyCallee, X86_64RegAllocLinkedSem.mkRegAllocCallee,
+             show (offCtVerify == offChaCha20Block) = false from rfl,
+             show (offCtVerify == offPoly1305Fast) = false from rfl,
+             Bool.false_eq_true, beq_self_eq_true, ↓reduceIte]
+  obtain ⟨st1, p1, hex1, _, hp1⟩ :=
+    aeadCtVerify_ra_pcc_sound c1 wr 16 c1.mem0 X86_64RegAllocLinkedSem.raDefaultHavoc
+      hpre1.1 hpre1.2.1 hpre1.2.2.2.1 hpre1.2.2.2.2
+  obtain ⟨tr1, hlog1⟩ := NobleCtLeakageByteSem.execRALinked_to_ctLogged hex1 hp1.1
+  obtain ⟨st2, p2, hex2, _, hp2⟩ :=
+    aeadCtVerify_ra_pcc_sound c2 wr 16 c2.mem0 X86_64RegAllocLinkedSem.raDefaultHavoc
+      hpre2.1 hpre2.2.1 hpre2.2.2.2.1 hpre2.2.2.2.2
+  obtain ⟨tr2, hlog2⟩ := NobleCtLeakageByteSem.execRALinked_to_ctLogged hex2 hp2.1
+  have hEx1 : ∃ f post tr, execRALinkedCtLogged aeadCtVerifyBytes c1.readable wr f
+      (mkInitialRAState c1 16 c1.mem0) = some (post, tr) := ⟨st1, p1, tr1, hlog1⟩
+  have hEx2 : ∃ f post tr, execRALinkedCtLogged aeadCtVerifyBytes c2.readable wr f
+      (mkInitialRAState c2 16 c2.mem0) = some (post, tr) := ⟨st2, p2, tr2, hlog2⟩
+  rw [dif_pos hEx1, dif_pos hEx2]
+  exact aeadCtVerify_ct_trace_eq_within_verdict hpre1 hpre2 hrdi hrsi hrsp hverd
+    (Classical.choose_spec (Classical.choose_spec (Classical.choose_spec hEx1)))
+    (Classical.choose_spec (Classical.choose_spec (Classical.choose_spec hEx2)))
+
+/-- Entry taint for `univAeadSealDriverBytes` and `univAeadOpenDriverBytes`:
+only the 4 public ABI args `(rdi = ctx, rsi = io, rdx = aadPad, rcx = msgLen)` and `rsp` are public
+(`0x00d6`); `spills = 0`, `flags = false`, and all callee-saved / scratch GPRs & heap secrets vary arbitrarily! -/
+def univAeadDriverEntryTaint : CtTaint := ⟨0x00d6, 0x0000, false⟩
+
+/-- Exact CFG constant-time taint invariant for 153 B `univAeadSealDriverInsts` (45 instructions,
+`spills = 0` everywhere, `verdictPcs = []`). -/
+def univAeadSealDriverCtInv : List (Nat × CtTaint) := [
+  (0, ⟨0x00d6, 0x0000, false⟩), (1, ⟨0x00d6, 0x0000, false⟩), (3, ⟨0x00d6, 0x0000, false⟩),
+  (5, ⟨0x00d6, 0x0000, false⟩), (7, ⟨0x00d6, 0x0000, false⟩), (9, ⟨0x00d6, 0x0000, false⟩),
+  (12, ⟨0x10d6, 0x0000, false⟩), (15, ⟨0x30d6, 0x0000, false⟩), (18, ⟨0x70d6, 0x0000, false⟩),
+  (21, ⟨0xf0d6, 0x0000, false⟩), (23, ⟨0xf0d7, 0x0000, true⟩), (28, ⟨0xf0d7, 0x0000, true⟩),
+  (32, ⟨0xf0d7, 0x0000, true⟩), (35, ⟨0xf0d7, 0x0000, true⟩), (38, ⟨0xf0d7, 0x0000, true⟩),
+  (45, ⟨0xf0d7, 0x0000, true⟩), (50, ⟨0xf0d7, 0x0000, true⟩), (52, ⟨0xf0d7, 0x0000, true⟩),
+  (57, ⟨0xf010, 0x0000, false⟩), (62, ⟨0xf011, 0x0000, false⟩), (67, ⟨0xf015, 0x0000, false⟩),
+  (71, ⟨0xf015, 0x0000, false⟩), (74, ⟨0xf095, 0x0000, false⟩), (77, ⟨0xf0d5, 0x0000, false⟩),
+  (82, ⟨0xf0d5, 0x0000, false⟩), (85, ⟨0xf0d7, 0x0000, false⟩), (90, ⟨0xf010, 0x0000, false⟩),
+  (93, ⟨0xf090, 0x0000, false⟩), (100, ⟨0xf090, 0x0000, false⟩), (103, ⟨0xf0d0, 0x0000, false⟩),
+  (110, ⟨0xf0d0, 0x0000, false⟩), (113, ⟨0xf0d0, 0x0000, false⟩), (118, ⟨0xf0d4, 0x0000, false⟩),
+  (121, ⟨0xf0d6, 0x0000, false⟩), (125, ⟨0xf0d6, 0x0000, false⟩), (129, ⟨0xf0d6, 0x0000, false⟩),
+  (132, ⟨0xf0d6, 0x0000, false⟩), (136, ⟨0xf0d6, 0x0000, false⟩), (141, ⟨0xf010, 0x0000, false⟩),
+  (143, ⟨0xf011, 0x0000, true⟩), (145, ⟨0x7011, 0x0000, true⟩), (147, ⟨0x3011, 0x0000, true⟩),
+  (149, ⟨0x1011, 0x0000, true⟩), (151, ⟨0x0011, 0x0000, true⟩), (152, ⟨0x0011, 0x0000, true⟩)
+]
+
+/-- Exact CFG constant-time taint invariant for 278 B `univAeadOpenDriverInsts` (73 instructions,
+`spills = 0` everywhere, single disclosed 1-bit authentication verdict PC `176`). -/
+def univAeadOpenDriverCtInv : List (Nat × CtTaint) := [
+  (0, ⟨0x00d6, 0x0000, false⟩), (1, ⟨0x00d6, 0x0000, false⟩), (3, ⟨0x00d6, 0x0000, false⟩),
+  (5, ⟨0x00d6, 0x0000, false⟩), (7, ⟨0x00d6, 0x0000, false⟩), (9, ⟨0x00d6, 0x0000, false⟩),
+  (12, ⟨0x10d6, 0x0000, false⟩), (15, ⟨0x30d6, 0x0000, false⟩), (18, ⟨0x70d6, 0x0000, false⟩),
+  (21, ⟨0xf0d6, 0x0000, false⟩), (23, ⟨0xf0d7, 0x0000, true⟩), (28, ⟨0xf0d7, 0x0000, true⟩),
+  (32, ⟨0xf0d7, 0x0000, true⟩), (35, ⟨0xf0d7, 0x0000, true⟩), (38, ⟨0xf0d7, 0x0000, true⟩),
+  (45, ⟨0xf0d7, 0x0000, true⟩), (50, ⟨0xf0d7, 0x0000, true⟩), (52, ⟨0xf0d7, 0x0000, true⟩),
+  (57, ⟨0xf010, 0x0000, false⟩), (60, ⟨0xf090, 0x0000, false⟩), (67, ⟨0xf090, 0x0000, false⟩),
+  (70, ⟨0xf0d0, 0x0000, false⟩), (77, ⟨0xf0d0, 0x0000, false⟩), (80, ⟨0xf0d0, 0x0000, false⟩),
+  (85, ⟨0xf0d4, 0x0000, false⟩), (88, ⟨0xf0d6, 0x0000, false⟩), (92, ⟨0xf0d6, 0x0000, false⟩),
+  (96, ⟨0xf0d6, 0x0000, false⟩), (99, ⟨0xf0d6, 0x0000, false⟩), (103, ⟨0xf0d6, 0x0000, false⟩),
+  (108, ⟨0xf010, 0x0000, false⟩), (113, ⟨0xf014, 0x0000, false⟩), (117, ⟨0xf014, 0x0000, false⟩),
+  (122, ⟨0xf014, 0x0000, false⟩), (126, ⟨0xf014, 0x0000, false⟩), (131, ⟨0xf014, 0x0000, false⟩),
+  (135, ⟨0xf014, 0x0000, false⟩), (140, ⟨0xf014, 0x0000, false⟩), (144, ⟨0xf014, 0x0000, false⟩),
+  (147, ⟨0xf094, 0x0000, false⟩), (154, ⟨0xf094, 0x0000, false⟩), (157, ⟨0xf0d4, 0x0000, false⟩),
+  (164, ⟨0xf0d4, 0x0000, false⟩), (166, ⟨0xf0d4, 0x0000, true⟩), (168, ⟨0xf0d6, 0x0000, true⟩),
+  (173, ⟨0xf010, 0x0000, false⟩), (176, ⟨0xf010, 0x0000, false⟩), (182, ⟨0xf010, 0x0000, false⟩),
+  (187, ⟨0xf011, 0x0000, false⟩), (192, ⟨0xf015, 0x0000, false⟩), (196, ⟨0xf015, 0x0000, false⟩),
+  (199, ⟨0xf095, 0x0000, false⟩), (202, ⟨0xf0d5, 0x0000, false⟩), (207, ⟨0xf0d5, 0x0000, false⟩),
+  (210, ⟨0xf0d7, 0x0000, false⟩), (215, ⟨0xf010, 0x0000, false⟩), (217, ⟨0xf011, 0x0000, true⟩),
+  (222, ⟨0xf010, 0x0000, false⟩), (225, ⟨0xf110, 0x0000, true⟩), (228, ⟨0xf310, 0x0000, true⟩),
+  (235, ⟨0xf310, 0x0000, true⟩), (237, ⟨0xf311, 0x0000, false⟩), (240, ⟨0xf311, 0x0000, true⟩),
+  (246, ⟨0xf311, 0x0000, true⟩), (250, ⟨0xf311, 0x0000, true⟩), (253, ⟨0xf311, 0x0000, false⟩),
+  (258, ⟨0xf311, 0x0000, true⟩), (268, ⟨0xf011, 0x0000, true⟩), (270, ⟨0x7011, 0x0000, true⟩),
+  (272, ⟨0x3011, 0x0000, true⟩), (274, ⟨0x1011, 0x0000, true⟩), (276, ⟨0x0011, 0x0000, true⟩),
+  (277, ⟨0x0011, 0x0000, true⟩)
+]
+
+/-- Placed `CtSite` for verbatim 153 B `univAeadSealDriverBytes` @ `offUnivAeadSeal = 1155`
+inside the exact 1,586 B `univAeadLinkedImage`, covering ALL 3 verified crypto callees. -/
+noncomputable def univAeadSealDriverCtSite (rr wr : List MemRange) : CtSite where
+  image := univAeadLinkedImage
+  base := offUnivAeadSeal
+  prog := univAeadSealDriverInsts
+  inv := univAeadSealDriverCtInv
+  entry := univAeadDriverEntryTaint
+  verdictPcs := []
+  allowCalls := true
+  children := univAeadLinkedCallees
+  rr := rr
+  wr := wr
+  childTrace := univAeadDriverChildTrace wr
+
+/-- Placed `CtSite` for verbatim 278 B `univAeadOpenDriverBytes` @ `offUnivAeadOpen = 1308`
+inside the exact 1,586 B `univAeadLinkedImage`, covering ALL 3 verified crypto callees. -/
+noncomputable def univAeadOpenDriverCtSite (rr wr : List MemRange) : CtSite where
+  image := univAeadLinkedImage
+  base := offUnivAeadOpen
+  prog := univAeadOpenDriverInsts
+  inv := univAeadOpenDriverCtInv
+  entry := univAeadDriverEntryTaint
+  verdictPcs := [176]
+  allowCalls := true
+  children := univAeadLinkedCallees
+  rr := rr
+  wr := wr
+  childTrace := univAeadDriverChildTrace wr
+
+theorem univAeadSealDriver_ct_cfg_validates :
+    NobleWholeProtocolCryptoByteProof.checkCtCfg univAeadSealDriverInsts
+      univAeadSealDriverCtInv univAeadDriverEntryTaint [] true = true := rfl
+
+theorem univAeadOpenDriver_ct_cfg_validates :
+    NobleWholeProtocolCryptoByteProof.checkCtCfg univAeadOpenDriverInsts
+      univAeadOpenDriverCtInv univAeadDriverEntryTaint [176] true = true := rfl
+
+theorem univAeadSealDriver_call_sites_compat_rfl :
+    checkUnivAeadInvCallSitesCompat offUnivAeadSeal univAeadSealDriverInsts
+      univAeadSealDriverCtInv univAeadContractOfOff = true := rfl
+
+theorem univAeadOpenDriver_call_sites_compat_rfl :
+    checkUnivAeadInvCallSitesCompat offUnivAeadOpen univAeadOpenDriverInsts
+      univAeadOpenDriverCtInv univAeadContractOfOff = true := rfl
+
+theorem univAeadSealDriverCtSite_checked (rr wr : List MemRange) :
+    (univAeadSealDriverCtSite rr wr).Checked :=
+  ⟨univAeadSealDriver_ct_cfg_validates, univAeadLinkedImage_decodes_seal⟩
+
+theorem univAeadOpenDriverCtSite_checked (rr wr : List MemRange) :
+    (univAeadOpenDriverCtSite rr wr).Checked :=
+  ⟨univAeadOpenDriver_ct_cfg_validates, univAeadLinkedImage_decodes_open⟩
+
+private theorem instLeakEvents_len_pos (inst : LinkedX86Inst) (st : RALinkedState) :
+    1 ≤ (NobleCtLeakageByteSem.instLeakEvents inst st).length := by
+  cases inst with
+  | callRel32 _ => simp [NobleCtLeakageByteSem.instLeakEvents]
+  | loadMemSub _ _ _ _ => simp [NobleCtLeakageByteSem.instLeakEvents]
+  | storeMemSub _ _ _ _ => simp [NobleCtLeakageByteSem.instLeakEvents]
+  | bswap16Reg _ => simp [NobleCtLeakageByteSem.instLeakEvents]
+  | bswap32Reg _ => simp [NobleCtLeakageByteSem.instLeakEvents]
+  | bswap64Reg _ => simp [NobleCtLeakageByteSem.instLeakEvents]
+  | loadSpillNeg128 _ => simp [NobleCtLeakageByteSem.instLeakEvents]
+  | storeSpillNeg128 _ => simp [NobleCtLeakageByteSem.instLeakEvents]
+  | loadSpill32 _ _ => simp [NobleCtLeakageByteSem.instLeakEvents]
+  | storeSpill32 _ _ => simp [NobleCtLeakageByteSem.instLeakEvents]
+  | base b => cases b <;> simp [NobleCtLeakageByteSem.instLeakEvents]
+
+/-- Lift ANY `ExecRALinked` run directly into an instruction-derived `ExecRALinkedCtLogged` run
+with identical step count, identical post-state, and trace length `≥ n`. -/
+theorem univAead_execRALinked_to_ctLogged
+    {image : List UInt8} {callees : List RALinkedCallee}
+    {rr wr : List MemRange} {havoc : RAHavoc}
+    {childTrace : RALinkedCallee → MemAbiInitState → List CtLeakEvent}
+    {n : Nat} {s0 s1 : RALinkedState}
+    (h : ExecRALinked image callees rr wr havoc n s0 s1) :
+    ∃ tr : List CtLeakEvent,
+      ExecRALinkedCtLogged image callees rr wr havoc childTrace n s0 s1 tr ∧
+      n ≤ tr.length := by
+  induction h with
+  | refl st => exact ⟨[], .refl st, Nat.le_refl 0⟩
+  | @step _ s0 s1 _ hst _ ih =>
+    rcases ih with ⟨rest, hrest, hlen⟩
+    cases hst with
+    | nonCall _ inst nextPc hrun hdec hstep =>
+      have h1 := instLeakEvents_len_pos inst s0
+      refine ⟨NobleCtLeakageByteSem.instLeakEvents inst s0 ++ rest,
+        .step (.nonCall s0 s1 inst nextPc hrun hdec hstep) hrest, ?_⟩
+      rw [List.length_append]; omega
+    | callRel32 rel nextPc tgt lc fuel peak cPost hrun hdec halign htgt hmem hoff hbytes hdisj hpre hexec =>
+      have h1 := instLeakEvents_len_pos (.callRel32 rel) s0
+      refine ⟨(NobleCtLeakageByteSem.instLeakEvents (.callRel32 rel) s0 ++
+               childTrace lc (mkCallChildInit s0 nextPc rr)) ++ rest,
+        .step (.callRel32 s0 rel nextPc tgt lc fuel peak cPost
+                hrun hdec halign htgt hmem hoff hbytes hdisj hpre hexec) hrest, ?_⟩
+      rw [List.length_append, List.length_append]; omega
+
+private theorem univAeadLinkedCallees_unique {l r : RALinkedCallee}
+    (hl : l ∈ univAeadLinkedCallees) (hr : r ∈ univAeadLinkedCallees)
+    (hoff : l.targetOff = r.targetOff) : l = r := by
+  simp only [univAeadLinkedCallees, univAeadInclusiveCallees, List.map_cons, List.map_nil,
+             univAeadCtVerifyInclusiveCallee, univAeadChaChaInclusiveCallee, univAeadPolyInclusiveCallee,
+             List.mem_cons, List.not_mem_nil, or_false] at hl hr
+  rcases hl with rfl | rfl | rfl <;> rcases hr with rfl | rfl | rfl
+  · rfl
+  · exfalso; exact absurd hoff (by decide)
+  · exfalso; exact absurd hoff (by decide)
+  · exfalso; exact absurd hoff (by decide)
+  · rfl
+  · exfalso; exact absurd hoff (by decide)
+  · exfalso; exact absurd hoff (by decide)
+  · exfalso; exact absurd hoff (by decide)
+  · rfl
+
+private theorem univAeadLinkedCallees_iface {l : RALinkedCallee}
+    (hl : l ∈ univAeadLinkedCallees) : CalleeInterfaceHolds l := by
+  simp only [univAeadLinkedCallees, univAeadInclusiveCallees, List.map_cons, List.map_nil,
+             univAeadCtVerifyInclusiveCallee, univAeadChaChaInclusiveCallee, univAeadPolyInclusiveCallee,
+             List.mem_cons, List.not_mem_nil, or_false] at hl
+  rcases hl with rfl | rfl | rfl
+  · exact univAeadCtVerifyCallee_iface
+  · exact univAeadChaChaCallee_iface
+  · exact univAeadPolyCallee_iface
+
+/-- Determinism of `StepRALinked` on `univAeadLinkedImage` + `univAeadLinkedCallees`. -/
+private theorem univAead_stepRALinked_det
+    {rr wr : List MemRange} {havoc : RAHavoc} {s s1 s2 : RALinkedState}
+    (h1 : StepRALinked univAeadLinkedImage univAeadLinkedCallees rr wr havoc s s1)
+    (h2 : StepRALinked univAeadLinkedImage univAeadLinkedCallees rr wr havoc s s2) :
+    s1 = s2 := by
+  cases h1 with
+  | nonCall _ inst1 next1 hrun1 hdec1 hstep1 =>
+    cases h2 with
+    | nonCall _ inst2 next2 _ hdec2 hstep2 =>
+      rw [hdec1] at hdec2; cases hdec2
+      rw [hstep1] at hstep2; cases hstep2; rfl
+    | callRel32 rel2 _ _ _ _ _ _ _ hdec2 _ _ _ _ _ _ _ _ =>
+      rw [hdec1] at hdec2; cases hdec2; simp [stepRANonCall] at hstep1
+  | callRel32 rel1 next1 tgt1 lc1 f1 pk1 cp1 hrun1 hdec1 halign1 htgt1 hmem1 hoff1 _ hdisj1 hpre1 hex1 =>
+    cases h2 with
+    | nonCall _ inst2 next2 _ hdec2 hstep2 =>
+      rw [hdec1] at hdec2; cases hdec2; simp [stepRANonCall] at hstep2
+    | callRel32 rel2 next2 tgt2 lc2 f2 pk2 cp2 _ hdec2 _ htgt2 hmem2 hoff2 _ _ _ hex2 =>
+      rw [hdec1] at hdec2; cases hdec2
+      rw [htgt1] at htgt2; cases htgt2
+      have hlc : lc1 = lc2 := univAeadLinkedCallees_unique hmem1 hmem2 (hoff1.trans hoff2.symm)
+      subst hlc
+      have hiface := univAeadLinkedCallees_iface hmem1
+      have hchildAlign : (s.regs .rsp - 8#64).toNat % 16 = 8 :=
+        NobleWholeProtocolCryptoByteProof.childRsp0_mod16 halign1
+      obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hdetExec, hdetPeak⟩ :=
+        hiface.1 (mkCallChildInit s next1 rr) wr hchildAlign hdisj1 hpre1
+      have hcp : cp1 = cp2 := hdetExec f1 f2 cp1 cp2 hex1.1 hex2.1
+      have hpk : pk1 = pk2 := hdetPeak f1 f2 pk1 pk2 hex1.2.1 hex2.2.1
+      subst hcp; subst hpk; rfl
+
+private theorem univAead_execRALinked_det
+    {rr wr : List MemRange} {havoc : RAHavoc} {k : Nat} {s s1 s2 : RALinkedState}
+    (h1 : ExecRALinked univAeadLinkedImage univAeadLinkedCallees rr wr havoc k s s1)
+    (h2 : ExecRALinked univAeadLinkedImage univAeadLinkedCallees rr wr havoc k s s2) :
+    s1 = s2 := by
+  induction h1 with
+  | refl _ => cases h2; rfl
+  | step hs1 _ ih =>
+    cases h2 with
+    | step hs2 hr2 =>
+      have hmid := univAead_stepRALinked_det hs1 hs2
+      subst hmid
+      exact ih hr2
+
+private theorem univAead_execRALinked_split
+    {image : List UInt8} {callees : List RALinkedCallee}
+    {rr wr : List MemRange} {havoc : RAHavoc} {a b : Nat} {s0 s2 : RALinkedState}
+    (h : ExecRALinked image callees rr wr havoc (a + b) s0 s2) :
+    ∃ s1 : RALinkedState,
+      ExecRALinked image callees rr wr havoc a s0 s1 ∧
+      ExecRALinked image callees rr wr havoc b s1 s2 := by
+  induction a generalizing s0 with
+  | zero => exact ⟨s0, .refl s0, by simpa using h⟩
+  | succ a' ih =>
+    rw [Nat.succ_add] at h
+    cases h with
+    | step hst hrest =>
+      obtain ⟨s1, ha, hb⟩ := ih hrest
+      exact ⟨s1, .step hst ha, hb⟩
+
+/-- Unconditional exact evaluation of `univAeadCtVerifyCallee.contract.specRet` in terms of
+`aeadTagsEqual` (holds for ALL `tagsPtr, outPtr, rdx, rcx, mem`). -/
+private theorem univAeadCtVerify_specRet_eq_aeadTagsEqual
+    (tagsPtr outPtr rdx rcx : BitVec 64) (mem : Mem) :
+    univAeadCtVerifyCallee.contract.specRet tagsPtr outPtr rdx rcx mem =
+      if aeadTagsEqual mem tagsPtr then 0#64 else 0xffffffffffffffdf#64 := by
+  let w0 := NobleMemSem.readU64 mem (tagsPtr + 0#64)
+  let w1 := NobleMemSem.readU64 mem (tagsPtr + 8#64)
+  let w2 := NobleMemSem.readU64 mem (tagsPtr + 16#64)
+  let w3 := NobleMemSem.readU64 mem (tagsPtr + 24#64)
+  let diff : BitVec 64 := (w0 ^^^ w2) ||| (w1 ^^^ w3)
+  let e0 := X86_64CallLinkSem.initSlotEnv tagsPtr outPtr rdx rcx
+  let e4 := X86_64CallLinkSem.updateSlot
+    (X86_64CallLinkSem.updateSlot
+      (X86_64CallLinkSem.updateSlot
+        (X86_64CallLinkSem.updateSlot e0 4 0#64) 5 8#64) 6 16#64) 7 24#64
+  let e8 := X86_64CallLinkSem.updateSlot
+    (X86_64CallLinkSem.updateSlot
+      (X86_64CallLinkSem.updateSlot
+        (X86_64CallLinkSem.updateSlot e4 8 w0) 9 w1) 10 w2) 11 w3
+  let e12 := X86_64CallLinkSem.updateSlot
+    (X86_64CallLinkSem.updateSlot
+      (X86_64CallLinkSem.updateSlot
+        (X86_64CallLinkSem.updateSlot e8 12 (w0 ^^^ w2)) 13 (w1 ^^^ w3)) 14 diff) 15 0#64
+  let wWorld : X86_64StoreWorldSem.World := { mem := mem }
+  have hpair : ∀ (s1 s2 : X86_64StoreWorldSem.StoreWorldStmt) e w e' w' e'' w'',
+      X86_64StoreWorldSem.evalStoreWorldStmt [] s1 e w = (e', w') →
+      X86_64StoreWorldSem.evalStoreWorldStmt [] s2 e' w' = (e'', w'') →
+      X86_64StoreWorldSem.evalStoreWorldStmt [] (.pair s1 s2) e w = (e'', w'') := by
+    intro s1 s2 e w e' w' e'' w'' h1 h2
+    simp only [X86_64StoreWorldSem.evalStoreWorldStmt]; rw [h1]; exact h2
+  have h1 : X86_64StoreWorldSem.evalStoreWorldStmt []
+      (.pair (.pair (.setConst 4 0#64) (.setConst 5 8#64))
+             (.pair (.setConst 6 16#64) (.setConst 7 24#64))) e0 wWorld = (e4, wWorld) := rfl
+  have h2 : X86_64StoreWorldSem.evalStoreWorldStmt []
+      (.pair (.pair (.load .ram .u64 8 0 4) (.load .ram .u64 9 0 5))
+             (.pair (.load .ram .u64 10 0 6) (.load .ram .u64 11 0 7))) e4 wWorld = (e8, wWorld) := rfl
+  have h3 : X86_64StoreWorldSem.evalStoreWorldStmt []
+      (.pair (.pair (.binOp .bxor 12 8 10) (.binOp .bxor 13 9 11))
+             (.pair (.binOp .bor 14 12 13) (.setConst 15 0#64))) e8 wWorld = (e12, wWorld) := rfl
+  have h4 : X86_64StoreWorldSem.evalStoreWorldStmt []
+      (.ifNz 14
+        (.pair (.store .ram .u64 1 4 4)
+               (.pair (.store .ram .u64 1 5 4) (.setConst 15 0xffffffffffffffdf#64)))
+        .nop) e12 wWorld =
+      (if diff != 0#64 then X86_64CallLinkSem.updateSlot e12 15 0xffffffffffffffdf#64 else e12,
+       if diff != 0#64 then
+         { wWorld with mem := NobleMemSem.writeU64 (NobleMemSem.writeU64 mem (outPtr + 0#64) 0#64) (outPtr + 8#64) 0#64 }
+       else wWorld) := by
+    change (if diff != 0#64 then
+              (X86_64CallLinkSem.updateSlot e12 15 0xffffffffffffffdf#64,
+               { wWorld with mem := NobleMemSem.writeU64 (NobleMemSem.writeU64 mem (outPtr + 0#64) 0#64) (outPtr + 8#64) 0#64 })
+            else (e12, wWorld)) = _
+    cases (diff != 0#64) <;> rfl
+  have hbody := hpair _ _ e0 wWorld _ _ _ _
+    (hpair _ _ e0 wWorld _ _ _ _ h1 h2) (hpair _ _ e8 wWorld _ _ _ _ h3 h4)
+  have heval : (X86_64StoreWorldSem.evalStoreWorldProg aeadCtVerifyProg [] tagsPtr outPtr rdx rcx mem).1 =
+      if diff != 0#64 then 0xffffffffffffffdf#64 else 0#64 := by
+    unfold X86_64StoreWorldSem.evalStoreWorldProg aeadCtVerifyProg
+    dsimp only; rw [hbody]
+    cases (diff != 0#64) <;> rfl
+  change (X86_64StoreWorldSem.evalStoreWorldProg aeadCtVerifyProg [] tagsPtr outPtr rdx rcx mem).1 = _
+  rw [heval]
+  change (if !(diff == 0#64) then 0xffffffffffffffdf#64 else 0#64) =
+         (if (diff == 0#64) then 0#64 else 0xffffffffffffffdf#64)
+  cases (diff == 0#64) <;> rfl
+
+private theorem evalCond_ne_flagsOfTest_ctVerify
+    (tagsPtr outPtr rdx rcx : BitVec 64) (mem : Mem) :
+    X86_64RegAllocSem.evalCond .ne
+      (X86_64RegAllocSem.flagsOfTest
+        (univAeadCtVerifyCallee.contract.specRet tagsPtr outPtr rdx rcx mem)) =
+    !(aeadTagsEqual mem tagsPtr) := by
+  rw [univAeadCtVerify_specRet_eq_aeadTagsEqual]
+  cases aeadTagsEqual mem tagsPtr <;> rfl
+
+private theorem univAead_rel_shift (base : Nat) {pc tgt : Nat} {r : BitVec 32}
+    (h : X86_64RegAllocSem.applyRel32 pc r = some tgt) :
+    X86_64RegAllocSem.applyRel32 (base + pc) r = some (base + tgt) := by
+  simp only [X86_64RegAllocSem.applyRel32] at *
+  split at h
+  · contradiction
+  · cases h; split
+    · omega
+    · congr 1; omega
+
+private theorem univAead_succ_shift {next : Nat} {inst : LinkedX86Inst} {post : CtTaint}
+    {inv : List (Nat × CtTaint)} (base : Nat)
+    (ok : NobleWholeProtocolCryptoByteProof.ctSuccOk inv inst next post = true) :
+    NobleWholeProtocolCryptoByteProof.ctSuccOk
+      (NobleWholeProtocolCryptoByteProof.shiftInv base inv) inst (base + next) post = true := by
+  cases inst with
+  | base b =>
+    cases b with
+    | jccRel32 cc rel =>
+      cases ht : X86_64RegAllocSem.applyRel32 next rel with
+      | none => simp [NobleWholeProtocolCryptoByteProof.ctSuccOk, ht] at ok
+      | some tgt =>
+        simpa only [NobleWholeProtocolCryptoByteProof.ctSuccOk, ht, univAead_rel_shift base ht,
+                    lookup_shiftInv_eq] using ok
+    | jmpRel32 rel =>
+      cases ht : X86_64RegAllocSem.applyRel32 next rel with
+      | none => simp [NobleWholeProtocolCryptoByteProof.ctSuccOk, ht] at ok
+      | some tgt =>
+        simpa only [NobleWholeProtocolCryptoByteProof.ctSuccOk, ht, univAead_rel_shift base ht,
+                    lookup_shiftInv_eq] using ok
+    | ret => rfl
+    | _ => simpa only [NobleWholeProtocolCryptoByteProof.ctSuccOk, lookup_shiftInv_eq] using ok
+  | _ => simpa only [NobleWholeProtocolCryptoByteProof.ctSuccOk, lookup_shiftInv_eq] using ok
+
+private theorem univAead_ctSite_fetch {c : CtSite} (checked : c.Checked) {pc t}
+    (atPC : c.atPc pc = some t) :
+    ∃ i n u, decodeLinkedAt c.image pc = some (i, n) ∧
+      NobleWholeProtocolCryptoByteProof.ctStepInst i t (c.permit pc) c.allowCalls = some u ∧
+      NobleWholeProtocolCryptoByteProof.ctSuccOk
+        (NobleWholeProtocolCryptoByteProof.shiftInv c.base c.inv) i n u = true := by
+  have le := lookup_shiftInv_base_le atPC
+  obtain ⟨j, rfl⟩ := Nat.exists_eq_add_of_le le
+  rw [CtSite.atPc, lookup_shiftInv_eq] at atPC
+  obtain ⟨i, next, post, dec, ts, edges⟩ :=
+    NobleWholeProtocolCryptoByteProof.ctCfg_fetch checked.1 checked.2 atPC
+  exact ⟨i, c.base + next, post, decodeLinkedAt_drop_shift dec,
+    by simpa [CtSite.permit] using ts, univAead_succ_shift c.base edges⟩
+
+private theorem univAead_ctSite_start {c : CtSite} (checked : c.Checked) :
+    ∃ t, c.atPc c.base = some t ∧ c.entry.le t = true := by
+  have good := checked.1
+  unfold NobleWholeProtocolCryptoByteProof.checkCtCfg at good
+  split at good
+  · rename_i t tl he
+    rw [Bool.and_eq_true] at good
+    refine ⟨t, ?_, good.1⟩
+    change NobleWholeProtocolCryptoByteProof.lookupCtInv _ (c.base + 0) = _
+    rw [lookup_shiftInv_eq, he, NobleWholeProtocolCryptoByteProof.lookupCtInv]; rfl
+  · contradiction
+
+private theorem univAead_live_step {c : CtSite} {h a x tr} (st : c.Step h a x tr) :
+    a.halted = false := by
+  cases st <;> assumption
+
+private theorem univAead_ctSite_advance {c : CtSite} {bit h a x tr}
+    (safe : c.Safe bit h a) (st : c.Step h a x tr) : c.Safe bit h x :=
+  fun {_ _ _} tail => safe (.step st tail)
+
+private theorem univAead_branch_agree {cc rel t post v calls a b}
+    (h : NobleWholeProtocolCryptoByteProof.ctStepInst (.base (.jccRel32 cc rel)) t v calls = some post)
+    (ag : CtTaintAgree t a b) (disclosed : v = true → evalCond cc a.flags = evalCond cc b.flags) :
+    evalCond cc a.flags = evalCond cc b.flags := by
+  cases hv : v with
+  | true => exact disclosed hv
+  | false =>
+    have ht : t.flags = true := by
+      cases hf : t.flags with
+      | false =>
+        simp [NobleWholeProtocolCryptoByteProof.ctStepInst,
+              NobleWholeProtocolCryptoByteProof.ctWritesRbp,
+              NobleWholeProtocolCryptoByteProof.ctWriteDst,
+              NobleWholeProtocolCryptoByteProof.ctStepInstCore, hf, hv] at h
+      | true => rfl
+    rw [ag.2.2 ht]
+
+/-- **Reachable-Run Compositional One-Step CT Lockstep (`univAead_driver_ct_one_step`)**:
+Proves lockstep instruction-derived trace equality across ALL 3 verified crypto callees
+(`chacha20SimdBytes`, `poly1305FastBytes`, `aeadCtVerifyBytes`) directly from the reachable
+`StepRALinkedCtLogged` call premises (`halign`, `hchildDisj`, `hchildPre`, `hcallExec`) and
+caller `c.Safe` — discharging BOTH `poly1305Fast` (`rdx = 1`) AND `aeadCtVerify`
+(`RegAllocEntryPre` + equal 1-bit `aeadTagsEqual` verdict) with ZERO extra hypotheses! -/
+private theorem univAead_driver_ct_one_step
+    {c : CtSite} {bit : Bool} {h g : RAHavoc} {a b x y : RALinkedState} {tr ur : List CtLeakEvent}
+    (hchildren : c.children = univAeadLinkedCallees)
+    (hchildTr : c.childTrace = univAeadDriverChildTrace c.wr)
+    (checked : c.Checked)
+    (hcompat : ∀ {pc rel next t lc}, lc ∈ univAeadLinkedCallees →
+      decodeLinkedAt c.image pc = some (.callRel32 rel, next) →
+      X86_64RegAllocSem.applyRel32 next rel = some lc.targetOff →
+      c.atPc pc = some t →
+      callSiteCompatible
+        (callerArgSecrecyFromTaint fullCtObserverName t DeclassificationPolicy.none)
+        (if lc.targetOff == offChaCha20Block then univAeadChaChaLeakageContract
+         else if lc.targetOff == offPoly1305Fast then univAeadPolyLeakageContract
+         else univAeadDriverCtVerifyLeakageContract c.wr) = true)
+    (hctVerifyAfter : ∀ {pc rel next t},
+      decodeLinkedAt c.image pc = some (.callRel32 rel, next) →
+      X86_64RegAllocSem.applyRel32 next rel = some offCtVerify →
+      c.atPc pc = some t →
+      decodeLinkedAt c.image next = some (.base (.testSelf .rax), next + 3) ∧
+      decodeLinkedAt c.image (next + 3) = some (.base (.jccRel32 .ne 0x00000028#32), next + 9) ∧
+      (∃ tJcc, c.atPc (next + 3) = some tJcc) ∧
+      c.permit (next + 3) = true)
+    (sa : c.Safe bit h a) (sb : c.Safe bit g b) (sync : c.Aligned a b)
+    (ha : c.Step h a x tr) (hb : c.Step g b y ur) : tr = ur ∧ c.Aligned x y := by
+  have la := univAead_live_step ha
+  have lb := univAead_live_step hb
+  have pc := sync.1
+  obtain ⟨t, atA, ag⟩ := sync.2.2 la
+  have atB : c.atPc b.pc = some t := pc ▸ atA
+  obtain ⟨pa, da, fa⟩ := sa (.refl a) la t atA
+  obtain ⟨pb, db, fb⟩ := sb (.refl b) lb t atB
+  obtain ⟨inst, n, u, dec, transfer, edges⟩ := univAead_ctSite_fetch checked atA
+  have decB : decodeLinkedAt c.image b.pc = some (inst, n) := pc ▸ dec
+  have branch : ∀ cc rel, inst = .base (.jccRel32 cc rel) →
+      evalCond cc a.flags = evalCond cc b.flags := by
+    intro cc rel eq
+    subst inst
+    exact univAead_branch_agree transfer ag fun v =>
+      (da _ _ _ dec v).trans (db _ _ _ decB (by rw [← pc]; exact v)).symm
+  have leaks := NobleWholeProtocolCryptoByteProof.ctStepInst_leak_eq inst t u _ _ a b pc
+    transfer ag (fun cc r he _ => branch cc r he)
+  cases ha with
+  | nonCall _ i k _ d1 s1 =>
+    rw [dec] at d1; cases d1
+    cases hb with
+    | nonCall _ j m _ d2 s2 =>
+      rw [decB] at d2; cases d2
+      have nextAg := NobleWholeProtocolCryptoByteProof.ctNonCall_agree transfer ag pa pb s1 s2
+      obtain ⟨ps, hs, go⟩ := NobleWholeProtocolCryptoByteProof.ctNonCall_edge la lb s1 s2 branch edges
+      refine ⟨leaks, ps, hs, fun live => ?_⟩
+      obtain ⟨v, lookup, le⟩ := go live
+      exact ⟨v, lookup, NobleWholeProtocolCryptoByteProof.ctTaintAgree_mono le nextAg⟩
+    | callRel32 r m _ _ _ _ _ _ d2 _ _ _ _ _ _ _ _ =>
+      rw [decB] at d2
+      obtain ⟨eq, _⟩ := Prod.mk.inj (Option.some.inj d2)
+      rw [eq] at s1; contradiction
+  | callRel32 r k target l f p out _ d1 align1 tgt ml ol _ dis1 pre1 ret1 =>
+    rw [dec] at d1
+    obtain ⟨eq, en⟩ := Prod.mk.inj (Option.some.inj d1)
+    subst inst; subst n
+    cases hb with
+    | nonCall _ j m _ d2 s2 =>
+      rw [decB] at d2; cases d2; contradiction
+    | callRel32 r' m target' l' f' p' out' _ d2 align2 tgt' ml' ol' _ dis2 pre2 ret2 =>
+      rw [decB] at d2; cases d2
+      rw [tgt] at tgt'; cases tgt'
+      have mlU : l ∈ univAeadLinkedCallees := hchildren ▸ ml
+      have mlU' : l' ∈ univAeadLinkedCallees := hchildren ▸ ml'
+      have eqL := univAeadLinkedCallees_unique mlU mlU' (ol.trans ol'.symm)
+      subst l'
+      have toL : X86_64RegAllocSem.applyRel32 k r = some l.targetOff := by rw [ol]; exact tgt
+      have hrspPub : t.regPub .rsp = true :=
+        (NobleWholeProtocolCryptoByteProof.ctStepInst_callRel32 transfer).2.1
+      have hcompatL := hcompat mlU dec toL atA
+      -- Discharge child trace equality for ALL 3 verified crypto callees constructively!
+      have child : c.childTrace l (mkCallChildInit a k c.rr) =
+          c.childTrace l (mkCallChildInit b k c.rr) := by
+        rw [hchildTr]
+        have mlCases := mlU
+        simp only [univAeadLinkedCallees, univAeadInclusiveCallees, List.map_cons, List.map_nil,
+                   univAeadCtVerifyInclusiveCallee, univAeadChaChaInclusiveCallee, univAeadPolyInclusiveCallee,
+                   List.mem_cons, List.not_mem_nil, or_false] at mlCases
+        rcases mlCases with rfl | rfl | rfl
+        · -- Case 1: `univAeadCtVerifyCallee` (`offCtVerify = 0`)
+          have hcompV : callSiteCompatible
+              (callerArgSecrecyFromTaint fullCtObserverName t DeclassificationPolicy.none)
+              (univAeadDriverCtVerifyLeakageContract c.wr) = true := by
+            simpa [univAeadCtVerifyCallee, X86_64RegAllocLinkedSem.mkRegAllocCallee,
+                   show (offCtVerify == offChaCha20Block) = false from rfl,
+                   show (offCtVerify == offPoly1305Fast) = false from rfl] using hcompatL
+          have hregPre1 : RegAllocEntryPre aeadCtVerifyEntryPre 16 (mkCallChildInit a k c.rr) c.wr 16 :=
+            ⟨NobleWholeProtocolCryptoByteProof.childRsp0_mod16 align1, Nat.le_refl 16, by decide, dis1, pre1⟩
+          have hregPre2 : RegAllocEntryPre aeadCtVerifyEntryPre 16 (mkCallChildInit b k c.rr) c.wr 16 :=
+            ⟨NobleWholeProtocolCryptoByteProof.childRsp0_mod16 align2, Nat.le_refl 16, by decide, dis2, pre2⟩
+          -- Derive `aeadTagsEqual` equality directly from `c.Safe bit` + `testSelf .rax` + `jccRel32 .ne`!
+          obtain ⟨hdecTest, hdecJcc, ⟨tJcc, hatJcc⟩, hpermJcc⟩ := hctVerifyAfter dec toL atA
+          have hverd1 : aeadTagsEqual (mkCallChildInit a k c.rr).mem0 (mkCallChildInit a k c.rr).rdi = !bit := by
+            obtain ⟨fB, _, pB, _, _, hexB, _, hraxB, _, _, _, _, _, _, _, _, _, hdetExec, _⟩ :=
+              univAeadCtVerifyCallee_iface.1 (mkCallChildInit a k c.rr) c.wr hregPre1.1 dis1 pre1
+            have hpEq : out = pB := hdetExec f fB out pB ret1.1 hexB
+            have hraxEq : out.rax = univAeadCtVerifyCallee.contract.specRet
+                (mkCallChildInit a k c.rr).rdi (mkCallChildInit a k c.rr).rsi
+                (mkCallChildInit a k c.rr).rdx (mkCallChildInit a k c.rr).rcx
+                (mkCallChildInit a k c.rr).mem0 := by rw [hpEq]; exact hraxB
+            let stAfterCall : RALinkedState :=
+              { regs := applyCallPostRegs out (h.callerSaved a.callCount)
+                flags := h.flags a.callCount
+                mem := fun addr =>
+                  if inStackRegionB (a.regs .rsp - 8#64) univAeadCtVerifyCallee.contract.calleeStackBytes addr
+                  then h.childStack a.callCount addr else out.mem addr
+                pc := k, halted := false, retPc := a.retPc, stackDepth := a.stackDepth,
+                peakStack := Nat.max a.peakStack (a.stackDepth + 8 + p), callCount := a.callCount + 1 }
+            let stAtJcc : RALinkedState :=
+              { stAfterCall with flags := X86_64RegAllocSem.flagsOfTest out.rax, pc := k + 3 }
+            have hstepCall : c.Step h a stAfterCall
+                (NobleCtLeakageByteSem.instLeakEvents (.callRel32 r) a ++ c.childTrace univAeadCtVerifyCallee (mkCallChildInit a k c.rr)) :=
+              .callRel32 a r k target univAeadCtVerifyCallee f p out la dec align1 tgt ml ol ‹_› dis1 pre1 ret1
+            have hstepTest : c.Step h stAfterCall stAtJcc
+                (NobleCtLeakageByteSem.instLeakEvents (.base (.testSelf .rax)) stAfterCall) :=
+              .nonCall stAfterCall stAtJcc (.base (.testSelf .rax)) (k + 3) rfl hdecTest
+                (by simp [stepRANonCall, stAfterCall, stAtJcc, applyCallPostRegs])
+            have hvalJcc := sa (.step hstepCall (.step hstepTest (.refl stAtJcc))) rfl tJcc hatJcc
+            have hevalBit : X86_64RegAllocSem.evalCond .ne (X86_64RegAllocSem.flagsOfTest out.rax) = bit :=
+              hvalJcc.2.1 .ne 0x00000028#32 (k + 9) hdecJcc hpermJcc
+            rw [hraxEq, evalCond_ne_flagsOfTest_ctVerify] at hevalBit
+            cases htv : aeadTagsEqual (mkCallChildInit a k c.rr).mem0 (mkCallChildInit a k c.rr).rdi <;>
+              cases bit <;> simp_all
+          have hverd2 : aeadTagsEqual (mkCallChildInit b k c.rr).mem0 (mkCallChildInit b k c.rr).rdi = !bit := by
+            obtain ⟨fB, _, pB, _, _, hexB, _, hraxB, _, _, _, _, _, _, _, _, _, hdetExec, _⟩ :=
+              univAeadCtVerifyCallee_iface.1 (mkCallChildInit b k c.rr) c.wr hregPre2.1 dis2 pre2
+            have hpEq : out' = pB := hdetExec f' fB out' pB ret2.1 hexB
+            have hraxEq : out'.rax = univAeadCtVerifyCallee.contract.specRet
+                (mkCallChildInit b k c.rr).rdi (mkCallChildInit b k c.rr).rsi
+                (mkCallChildInit b k c.rr).rdx (mkCallChildInit b k c.rr).rcx
+                (mkCallChildInit b k c.rr).mem0 := by rw [hpEq]; exact hraxB
+            let stAfterCall : RALinkedState :=
+              { regs := applyCallPostRegs out' (g.callerSaved b.callCount)
+                flags := g.flags b.callCount
+                mem := fun addr =>
+                  if inStackRegionB (b.regs .rsp - 8#64) univAeadCtVerifyCallee.contract.calleeStackBytes addr
+                  then g.childStack b.callCount addr else out'.mem addr
+                pc := k, halted := false, retPc := b.retPc, stackDepth := b.stackDepth,
+                peakStack := Nat.max b.peakStack (b.stackDepth + 8 + p'), callCount := b.callCount + 1 }
+            let stAtJcc : RALinkedState :=
+              { stAfterCall with flags := X86_64RegAllocSem.flagsOfTest out'.rax, pc := k + 3 }
+            have hstepCall : c.Step g b stAfterCall
+                (NobleCtLeakageByteSem.instLeakEvents (.callRel32 r) b ++ c.childTrace univAeadCtVerifyCallee (mkCallChildInit b k c.rr)) :=
+              .callRel32 b r k target univAeadCtVerifyCallee f' p' out' lb decB align2 tgt ml' ol' ‹_› dis2 pre2 ret2
+            have hstepTest : c.Step g stAfterCall stAtJcc
+                (NobleCtLeakageByteSem.instLeakEvents (.base (.testSelf .rax)) stAfterCall) :=
+              .nonCall stAfterCall stAtJcc (.base (.testSelf .rax)) (k + 3) rfl hdecTest
+                (by simp [stepRANonCall, stAfterCall, stAtJcc, applyCallPostRegs])
+            have hvalJcc := sb (.step hstepCall (.step hstepTest (.refl stAtJcc))) rfl tJcc hatJcc
+            have hevalBit : X86_64RegAllocSem.evalCond .ne (X86_64RegAllocSem.flagsOfTest out'.rax) = bit :=
+              hvalJcc.2.1 .ne 0x00000028#32 (k + 9) hdecJcc hpermJcc
+            rw [hraxEq, evalCond_ne_flagsOfTest_ctVerify] at hevalBit
+            cases htv : aeadTagsEqual (mkCallChildInit b k c.rr).mem0 (mkCallChildInit b k c.rr).rdi <;>
+              cases bit <;> simp_all
+          have hpubEq := NobleLeakageContract.taintAgree_and_callSiteCompatible_implies_pubEq
+            hcompV hrspPub ag ⟨(fun _ _ h _ => by cases h), ⟨hregPre1, hregPre2, hverd1.trans hverd2.symm⟩⟩
+          have hobsEq := (univAeadDriverCtVerifyContract_holds c.wr).2 _ _ hpubEq
+          rwa [NobleLeakageContract.observeTrace_full_eq_id _ rfl rfl rfl,
+               NobleLeakageContract.observeTrace_full_eq_id _ rfl rfl rfl] at hobsEq
+        · -- Case 2: `univAeadChaChaCallee` (`offChaCha20Block = 167`)
+          have hcompC : callSiteCompatible
+              (callerArgSecrecyFromTaint fullCtObserverName t DeclassificationPolicy.none)
+              univAeadChaChaLeakageContract = true := by
+            simpa [univAeadChaChaCallee] using hcompatL
+          have hpubEq := NobleLeakageContract.taintAgree_and_callSiteCompatible_implies_pubEq
+            (rr := c.rr) (next := k) hcompC hrspPub ag ⟨(fun _ _ h _ => by cases h), trivial⟩
+          have hobsEq := (univAeadDriverChaChaContract_holds c.wr).2 _ _ hpubEq
+          rwa [NobleLeakageContract.observeTrace_full_eq_id _ rfl rfl rfl,
+               NobleLeakageContract.observeTrace_full_eq_id _ rfl rfl rfl] at hobsEq
+        · -- Case 3: `univAeadPolyCallee` (`offPoly1305Fast = 701`)
+          have hcompP : callSiteCompatible
+              (callerArgSecrecyFromTaint fullCtObserverName t DeclassificationPolicy.none)
+              univAeadPolyLeakageContract = true := by
+            simpa [univAeadPolyCallee, show (offPoly1305Fast == offChaCha20Block) = false from rfl] using hcompatL
+          have hpubEq := NobleLeakageContract.taintAgree_and_callSiteCompatible_implies_pubEq
+            (rr := c.rr) (next := k) hcompP hrspPub ag ⟨(fun _ _ h _ => by cases h), ⟨pre1.1, pre2.1⟩⟩
+          have hobsEq := (univAeadDriverPolyContract_holds c.wr).2 _ _ hpubEq
+          rwa [NobleLeakageContract.observeTrace_full_eq_id _ rfl rfl rfl,
+               NobleLeakageContract.observeTrace_full_eq_id _ rfl rfl rfl] at hobsEq
+      refine ⟨by rw [leaks, child], rfl, rfl, fun _ => ?_⟩
+      have pr1 := fa _ _ _ ml dec toL
+      have pr2 := fb _ _ _ ml decB toL
+      have after := NobleWholeProtocolCryptoByteProof.ctCall_agree h g p p' transfer ag pr1 pr2
+        (univAeadLinkedCallees_iface mlU) dis1 dis2 pre1 pre2 ret1 ret2 align1 align2
+      simp only [NobleWholeProtocolCryptoByteProof.ctSuccOk] at edges
+      split at edges
+      · contradiction
+      · rename_i v he
+        exact ⟨v, he, NobleWholeProtocolCryptoByteProof.ctTaintAgree_mono edges after⟩
+
+private theorem univAead_driver_ct_lockstep
+    {c : CtSite} {bit : Bool} {h g : RAHavoc} {a b x y : RALinkedState}
+    {tr ur : List CtLeakEvent} {n m : Nat}
+    (hchildren : c.children = univAeadLinkedCallees)
+    (hchildTr : c.childTrace = univAeadDriverChildTrace c.wr)
+    (checked : c.Checked)
+    (hcompat : ∀ {pc rel next t lc}, lc ∈ univAeadLinkedCallees →
+      decodeLinkedAt c.image pc = some (.callRel32 rel, next) →
+      X86_64RegAllocSem.applyRel32 next rel = some lc.targetOff →
+      c.atPc pc = some t →
+      callSiteCompatible
+        (callerArgSecrecyFromTaint fullCtObserverName t DeclassificationPolicy.none)
+        (if lc.targetOff == offChaCha20Block then univAeadChaChaLeakageContract
+         else if lc.targetOff == offPoly1305Fast then univAeadPolyLeakageContract
+         else univAeadDriverCtVerifyLeakageContract c.wr) = true)
+    (hctVerifyAfter : ∀ {pc rel next t},
+      decodeLinkedAt c.image pc = some (.callRel32 rel, next) →
+      X86_64RegAllocSem.applyRel32 next rel = some offCtVerify →
+      c.atPc pc = some t →
+      decodeLinkedAt c.image next = some (.base (.testSelf .rax), next + 3) ∧
+      decodeLinkedAt c.image (next + 3) = some (.base (.jccRel32 .ne 0x00000028#32), next + 9) ∧
+      (∃ tJcc, c.atPc (next + 3) = some tJcc) ∧
+      c.permit (next + 3) = true)
+    (sa : c.Safe bit h a) (sb : c.Safe bit g b) (sync : c.Aligned a b)
+    (ra : c.Run h n a x tr) (rb : c.Run g m b y ur)
+    (hx : x.halted = true) (hy : y.halted = true) :
+    n = m ∧ tr = ur ∧
+    (univAeadDriverInstrObserver c.wr).observeTrace tr =
+    (univAeadDriverInstrObserver c.wr).observeTrace ur := by
+  have hmain : n = m ∧ tr = ur := by
+    induction ra generalizing b m ur with
+    | refl =>
+      cases rb with
+      | refl => exact ⟨rfl, rfl⟩
+      | step st _ =>
+        have bad := sync.2.1.trans (univAead_live_step st)
+        rw [hx] at bad; contradiction
+    | step st rest ih =>
+      cases rb with
+      | refl =>
+        have bad := sync.2.1.symm.trans (univAead_live_step st)
+        rw [hy] at bad; contradiction
+      | step st' rest' =>
+        obtain ⟨obs, aligned⟩ := univAead_driver_ct_one_step hchildren hchildTr checked
+          hcompat hctVerifyAfter sa sb sync st st'
+        obtain ⟨count, traces⟩ := ih (univAead_ctSite_advance sa st)
+          (univAead_ctSite_advance sb st') aligned rest' hx
+        exact ⟨congrArg Nat.succ count, by rw [obs, traces]⟩
+  exact ⟨hmain.1, hmain.2, congrArg (univAeadDriverInstrObserver c.wr).observeTrace hmain.2⟩
+
+/-- Static O(N) check that every `.callRel32` targeting `offCtVerify` in `prog` lies at an allowed
+relative PC (`allowedOffs`). -/
+private def checkCtVerifyCallRelPcs (base : Nat) (allowedOffs : List Nat) :
+    Nat → List LinkedX86Inst → Bool
+  | _, [] => true
+  | pc, inst :: rest =>
+    let nextPc := pc + (X86_64RegAllocLinkedSem.encodeLinkedInst inst).length
+    let okHere :=
+      match inst with
+      | .callRel32 rel =>
+        match X86_64RegAllocSem.applyRel32 (base + nextPc) rel with
+        | some tgt => if tgt == offCtVerify then allowedOffs.contains pc else true
+        | none => true
+      | _ => true
+    okHere && checkCtVerifyCallRelPcs base allowedOffs nextPc rest
+
+private theorem checkCtVerifyCallRelPcs_sound
+    {image : List UInt8} {base startPc : Nat} {allowedOffs : List Nat}
+    {prog : List LinkedX86Inst}
+    (hdecProg : NobleWholeProtocolCryptoByteProof.decodeLinkedProgAt (image.drop base) startPc prog)
+    (hok : checkCtVerifyCallRelPcs base allowedOffs startPc prog = true)
+    {j next : Nat} {r : BitVec 32}
+    (hin : j ∈ univAeadProgOffsetsAux startPc prog)
+    (hdec : decodeLinkedAt image (base + j) = some (.callRel32 r, next))
+    (htgt : X86_64RegAllocSem.applyRel32 next r = some offCtVerify) :
+    j ∈ allowedOffs := by
+  induction prog generalizing startPc with
+  | nil => cases hin
+  | cons inst rest ih =>
+    rcases hdecProg with ⟨hHere, hRest⟩
+    unfold checkCtVerifyCallRelPcs at hok
+    simp only [Bool.and_eq_true] at hok
+    unfold univAeadProgOffsetsAux at hin
+    rcases List.mem_cons.mp hin with rfl | htail
+    · have hdec0 := decodeLinkedAt_drop_shift hHere
+      rw [hdec] at hdec0
+      injection hdec0 with hpair
+      injection hpair with hiEq hnextEq
+      subst hiEq; subst hnextEq
+      have h1 := hok.1
+      dsimp only at h1
+      rw [htgt] at h1
+      simp only [beq_self_eq_true, ↓reduceIte] at h1
+      exact List.contains_iff_mem.mp h1
+    · exact ih hRest hok.2 htail
+
+private theorem univAeadSealDriver_no_ctVerify_calls_rfl :
+    checkCtVerifyCallRelPcs offUnivAeadSeal [] 0 univAeadSealDriverInsts = true := rfl
+
+private theorem univAeadOpenDriver_ctVerify_only_at_168_rfl :
+    checkCtVerifyCallRelPcs offUnivAeadOpen [168] 0 univAeadOpenDriverInsts = true := rfl
+
+private theorem univAeadSealDriver_inv_in_offs_rfl :
+    univAeadSealDriverCtInv.all (fun e => (univAeadProgOffsetsAux 0 univAeadSealDriverInsts).contains e.1) = true := rfl
+
+private theorem univAeadOpenDriver_inv_in_offs_rfl :
+    univAeadOpenDriverCtInv.all (fun e => (univAeadProgOffsetsAux 0 univAeadOpenDriverInsts).contains e.1) = true := rfl
+
+private theorem univAeadSealDriver_inv_zero_spills_rfl :
+    univAeadSealDriverCtInv.all (fun e => e.2.spills == 0) = true := rfl
+
+private theorem univAeadOpenDriver_inv_zero_spills_rfl :
+    univAeadOpenDriverCtInv.all (fun e => e.2.spills == 0) = true := rfl
+
+private theorem lookup_inv_zero_spills {base pc : Nat} {inv : List (Nat × CtTaint)} {t : CtTaint}
+    (hall : inv.all (fun e => e.2.spills == 0) = true)
+    (hat : NobleWholeProtocolCryptoByteProof.lookupCtInv
+      (NobleWholeProtocolCryptoByteProof.shiftInv base inv) pc = some t) :
+    t.spills = 0 := by
+  have hle := lookup_shiftInv_base_le hat
+  obtain ⟨j, rfl⟩ := Nat.exists_eq_add_of_le hle
+  rw [lookup_shiftInv_eq] at hat
+  have hmem := lookupCtInv_mem_univ hat
+  exact beq_iff_eq.mp (List.all_eq_true.mp hall (j, t) hmem)
+
+private theorem ctSpillPrivate_of_zero_spills {t : CtTaint} {s : RALinkedState} {wr : List MemRange}
+    (hsp : t.spills = 0) : NobleWholeProtocolCryptoByteProof.CtSpillPrivate t s wr := by
+  intro i _ hpub
+  unfold NobleWholeProtocolCryptoByteProof.CtTaint.spillPub at hpub
+  rw [hsp] at hpub
+  simp at hpub
+
+private theorem ctCallSpillPrivate_of_zero_spills {t : CtTaint} {lc : RALinkedCallee}
+    {s : RALinkedState} {wr : List MemRange} (hsp : t.spills = 0) :
+    NobleWholeProtocolCryptoByteProof.CtCallSpillPrivate t lc s wr := by
+  intro i _ hpub
+  unfold NobleWholeProtocolCryptoByteProof.CtTaint.spillPub at hpub
+  rw [hsp] at hpub
+  simp at hpub
+
+private theorem univAead_driver_compat_bridge
+    {base : Nat} {prog : List LinkedX86Inst} {inv : List (Nat × CtTaint)}
+    {wr : List MemRange}
+    (hdecProg : NobleWholeProtocolCryptoByteProof.decodeLinkedProgAt (univAeadLinkedImage.drop base) 0 prog)
+    (hok : checkUnivAeadInvCallSitesCompat base prog inv univAeadContractOfOff = true)
+    {pc : Nat} {rel : BitVec 32} {next : Nat} {t : CtTaint} {lc : RALinkedCallee}
+    (hmem : lc ∈ univAeadLinkedCallees)
+    (hdec : decodeLinkedAt univAeadLinkedImage pc = some (.callRel32 rel, next))
+    (htgt : X86_64RegAllocSem.applyRel32 next rel = some lc.targetOff)
+    (hat : NobleWholeProtocolCryptoByteProof.lookupCtInv
+      (NobleWholeProtocolCryptoByteProof.shiftInv base inv) pc = some t) :
+    callSiteCompatible
+      (callerArgSecrecyFromTaint fullCtObserverName t DeclassificationPolicy.none)
+      (if lc.targetOff == offChaCha20Block then univAeadChaChaLeakageContract
+       else if lc.targetOff == offPoly1305Fast then univAeadPolyLeakageContract
+       else univAeadDriverCtVerifyLeakageContract wr) = true := by
+  simp only [univAeadLinkedCallees, univAeadInclusiveCallees, List.map_cons, List.map_nil,
+             univAeadCtVerifyInclusiveCallee, univAeadChaChaInclusiveCallee, univAeadPolyInclusiveCallee,
+             List.mem_cons, List.not_mem_nil, or_false] at hmem
+  rcases hmem with rfl | rfl | rfl
+  · have h1 := checkUnivAeadInvCallSitesCompat_sound hdecProg hok hdec htgt hat
+      (contract := univAeadCtVerifyLeakageContract) rfl
+    simpa [univAeadCtVerifyCallee, X86_64RegAllocLinkedSem.mkRegAllocCallee,
+           show (offCtVerify == offChaCha20Block) = false from rfl,
+           show (offCtVerify == offPoly1305Fast) = false from rfl,
+           callSiteCompatible, NobleLeakageContract.argSlotCompatible,
+           univAeadDriverCtVerifyLeakageContract, univAeadCtVerifyLeakageContract] using h1
+  · have h1 := checkUnivAeadInvCallSitesCompat_sound hdecProg hok hdec htgt hat
+      (contract := univAeadChaChaLeakageContract) rfl
+    simpa [univAeadChaChaCallee] using h1
+  · have h1 := checkUnivAeadInvCallSitesCompat_sound hdecProg hok hdec htgt hat
+      (contract := univAeadPolyLeakageContract) rfl
+    simpa [univAeadPolyCallee, show (offPoly1305Fast == offChaCha20Block) = false from rfl] using h1
+
+/-- **Whole-Driver Compositional CT Site Soundness for `univAeadSealDriverBytes` (153 B @ 1155)**:
+ZERO extra hypotheses, ZERO declassification (`verdictPcs = []`), covers ALL 3 crypto callees! -/
+theorem univAead_seal_driver_ct_site_sound
+    (rr wr : List MemRange)
+    {bit : Bool} {h g : RAHavoc} {a b x y : RALinkedState}
+    {tr ur : List CtLeakEvent} {n m : Nat}
+    (sa : (univAeadSealDriverCtSite rr wr).Safe bit h a)
+    (sb : (univAeadSealDriverCtSite rr wr).Safe bit g b)
+    (aa : a.pc = offUnivAeadSeal) (bb : b.pc = offUnivAeadSeal)
+    (la : a.halted = false) (lb : b.halted = false)
+    (ag : CtTaintAgree univAeadDriverEntryTaint a b)
+    (ra : (univAeadSealDriverCtSite rr wr).Run h n a x tr)
+    (rb : (univAeadSealDriverCtSite rr wr).Run g m b y ur)
+    (hx : x.halted = true) (hy : y.halted = true) :
+    n = m ∧ tr = ur ∧
+    (univAeadDriverInstrObserver wr).observeTrace tr =
+    (univAeadDriverInstrObserver wr).observeTrace ur := by
+  have hchecked := univAeadSealDriverCtSite_checked rr wr
+  obtain ⟨t0, hfirst, hle⟩ := univAead_ctSite_start hchecked
+  have hsync : (univAeadSealDriverCtSite rr wr).Aligned a b :=
+    ⟨aa.trans bb.symm, la.trans lb.symm, fun _ =>
+      ⟨t0, by rw [aa]; exact hfirst, NobleWholeProtocolCryptoByteProof.ctTaintAgree_mono hle ag⟩⟩
+  refine univAead_driver_ct_lockstep rfl rfl hchecked
+    (fun hmem hdec htgt hat => univAead_driver_compat_bridge univAeadLinkedImage_decodes_seal
+      univAeadSealDriver_call_sites_compat_rfl hmem hdec htgt hat)
+    (fun {pc rel next t} hdec htgt hat => by
+      have hleB := lookup_shiftInv_base_le hat
+      obtain ⟨j, rfl⟩ := Nat.exists_eq_add_of_le hleB
+      rw [CtSite.atPc, lookup_shiftInv_eq] at hat
+      have hmemInv := lookupCtInv_mem_univ hat
+      have hinOffs : j ∈ univAeadProgOffsetsAux 0 univAeadSealDriverInsts :=
+        List.contains_iff_mem.mp (List.all_eq_true.mp univAeadSealDriver_inv_in_offs_rfl (j, t) hmemInv)
+      have hcontra := checkCtVerifyCallRelPcs_sound univAeadLinkedImage_decodes_seal
+        univAeadSealDriver_no_ctVerify_calls_rfl hinOffs hdec htgt
+      cases hcontra)
+    sa sb hsync ra rb hx hy
+
+/-- **Whole-Driver Compositional CT Site Soundness for `univAeadOpenDriverBytes` (278 B @ 1308)**:
+ZERO `hCtVerifyCallPre` hypothesis! Discharges `poly1305Fast` (`op = 1`) AND `aeadCtVerify`
+(`RegAllocEntryPre` + equal 1-bit `aeadTagsEqual` verdict) constructively from `c.Safe` + `c.Run`! -/
+theorem univAead_open_driver_ct_site_sound
+    (rr wr : List MemRange)
+    {bit : Bool} {h g : RAHavoc} {a b x y : RALinkedState}
+    {tr ur : List CtLeakEvent} {n m : Nat}
+    (sa : (univAeadOpenDriverCtSite rr wr).Safe bit h a)
+    (sb : (univAeadOpenDriverCtSite rr wr).Safe bit g b)
+    (aa : a.pc = offUnivAeadOpen) (bb : b.pc = offUnivAeadOpen)
+    (la : a.halted = false) (lb : b.halted = false)
+    (ag : CtTaintAgree univAeadDriverEntryTaint a b)
+    (ra : (univAeadOpenDriverCtSite rr wr).Run h n a x tr)
+    (rb : (univAeadOpenDriverCtSite rr wr).Run g m b y ur)
+    (hx : x.halted = true) (hy : y.halted = true) :
+    n = m ∧ tr = ur ∧
+    (univAeadDriverInstrObserver wr).observeTrace tr =
+    (univAeadDriverInstrObserver wr).observeTrace ur := by
+  have hchecked := univAeadOpenDriverCtSite_checked rr wr
+  obtain ⟨t0, hfirst, hle⟩ := univAead_ctSite_start hchecked
+  have hsync : (univAeadOpenDriverCtSite rr wr).Aligned a b :=
+    ⟨aa.trans bb.symm, la.trans lb.symm, fun _ =>
+      ⟨t0, by rw [aa]; exact hfirst, NobleWholeProtocolCryptoByteProof.ctTaintAgree_mono hle ag⟩⟩
+  refine univAead_driver_ct_lockstep rfl rfl hchecked
+    (fun hmem hdec htgt hat => univAead_driver_compat_bridge univAeadLinkedImage_decodes_open
+      univAeadOpenDriver_call_sites_compat_rfl hmem hdec htgt hat)
+    (fun {pc rel next t} hdec htgt hat => by
+      have hleB := lookup_shiftInv_base_le hat
+      obtain ⟨j, rfl⟩ := Nat.exists_eq_add_of_le hleB
+      rw [CtSite.atPc, lookup_shiftInv_eq] at hat
+      have hmemInv := lookupCtInv_mem_univ hat
+      have hinOffs : j ∈ univAeadProgOffsetsAux 0 univAeadOpenDriverInsts :=
+        List.contains_iff_mem.mp (List.all_eq_true.mp univAeadOpenDriver_inv_in_offs_rfl (j, t) hmemInv)
+      have hj168 : j ∈ [168] := checkCtVerifyCallRelPcs_sound univAeadLinkedImage_decodes_open
+        univAeadOpenDriver_ctVerify_only_at_168_rfl hinOffs hdec htgt
+      simp only [List.mem_singleton] at hj168
+      subst hj168
+      have hdec168 : decodeLinkedAt univAeadLinkedImage (offUnivAeadOpen + 168) =
+          some (.callRel32 0xfffffa37#32, offUnivAeadOpen + 173) :=
+        decode_open_at (relPc := 168) (nextRel := 173) rfl
+      dsimp only [univAeadOpenDriverCtSite] at hdec
+      rw [hdec168] at hdec
+      injection hdec with hpair
+      injection hpair with _ hnextEq
+      subst hnextEq
+      refine ⟨decode_open_at (relPc := 173) (nextRel := 176) rfl,
+              decode_open_at (relPc := 176) (nextRel := 182) rfl,
+              ⟨⟨0xf010, 0x0000, false⟩, rfl⟩, rfl⟩)
+    sa sb hsync ra rb hx hy
+
+/-- Unconditional `CtSite.Safe` for `univAeadSealDriverCtSite`: zero spills + empty `verdictPcs`! -/
+theorem univAead_seal_driver_safe (rr wr : List MemRange) (bit : Bool) (h : RAHavoc)
+    (s : RALinkedState) : (univAeadSealDriverCtSite rr wr).Safe bit h s := by
+  intro k x trace _ _ t hat
+  have hsp : t.spills = 0 := lookup_inv_zero_spills univAeadSealDriver_inv_zero_spills_rfl hat
+  refine ⟨ctSpillPrivate_of_zero_spills hsp, ?_, ?_⟩
+  · intro _ _ _ _ hperm; cases hperm
+  · intro _ _ _ _ _ _; exact ctCallSpillPrivate_of_zero_spills hsp
+
+/-! ### Universal `CtSite.Safe` Discharge for `univAeadOpenDriverCtSite` -/
+
+private def univAeadOpenPrefixPcs : List Nat :=
+  [0, 1, 3, 5, 7, 9, 12, 15, 18, 21, 23, 28, 32, 35, 38, 45, 50, 52, 57, 60, 67, 70, 77,
+   80, 85, 88, 92, 96, 99, 103, 108, 113, 117, 122, 126, 131, 135, 140, 144, 147, 154,
+   157, 164, 166, 168, 173, 176]
+
+private def univAeadOpenSuffixPcs : List Nat :=
+  [182, 187, 192, 196, 199, 202, 207, 210, 215, 217, 222, 225, 228, 235, 237, 240, 246,
+   250, 253, 258, 268, 270, 272, 274, 276, 277]
+
+private def isStraightLineInst : LinkedX86Inst → Bool
+  | .base (.jmpRel32 _) => false
+  | .base (.jccRel32 _ _) => false
+  | .base .ret => false
+  | _ => true
+
+private def checkOpenPrefixSteps : Nat → Bool
+  | 0 => true
+  | k + 1 =>
+    let pc := univAeadOpenPrefixPcs.getD k 0
+    let nxt := univAeadOpenPrefixPcs.getD (k + 1) 0
+    let okHere :=
+      decide (pc < 176) &&
+      match univAeadInstAtPc 0 univAeadOpenDriverInsts pc with
+      | some (inst, nextRel) => (nextRel == nxt) && isStraightLineInst inst
+      | none => false
+    okHere && checkOpenPrefixSteps k
+
+private def checkOpenSuffixClosed : List Nat → Bool
+  | [] => true
+  | p :: rest =>
+    let okHere :=
+      decide (176 < p) &&
+      match univAeadInstAtPc 0 univAeadOpenDriverInsts p with
+      | none => false
+      | some (inst, nextRel) =>
+        match inst with
+        | .base .ret => true
+        | .base (.jmpRel32 rel) =>
+          match X86_64RegAllocSem.applyRel32 nextRel rel with
+          | some tgt => univAeadOpenSuffixPcs.contains tgt
+          | none => false
+        | .base (.jccRel32 _ rel) =>
+          univAeadOpenSuffixPcs.contains nextRel &&
+          match X86_64RegAllocSem.applyRel32 nextRel rel with
+          | some tgt => univAeadOpenSuffixPcs.contains tgt
+          | none => false
+        | _ => univAeadOpenSuffixPcs.contains nextRel
+    okHere && checkOpenSuffixClosed rest
+
+private theorem univAead_open_prefix_steps_rfl : checkOpenPrefixSteps 46 = true := rfl
+private theorem univAead_open_suffix_closed_rfl : checkOpenSuffixClosed univAeadOpenSuffixPcs = true := rfl
+
+private theorem stepRANonCall_straightLine_pc
+    {rr wr : List MemRange} {inst : LinkedX86Inst} {s s' : RALinkedState} {nextPc : Nat}
+    (hstr : isStraightLineInst inst = true)
+    (hstep : stepRANonCall rr wr inst s nextPc = some s') :
+    s'.pc = nextPc ∧ s'.halted = s.halted := by
+  cases inst with
+  | callRel32 _ => cases hstep
+  | loadMemSub _ _ _ _ | storeMemSub _ _ _ _ | bswap16Reg _ | bswap32Reg _ | bswap64Reg _
+  | loadSpillNeg128 _ | storeSpillNeg128 _ | loadSpill32 _ _ | storeSpill32 _ _ =>
+    simp only [stepRANonCall] at hstep
+    repeat' (first | contradiction | (cases hstep; exact ⟨rfl, rfl⟩) | split at hstep)
+  | base b =>
+    cases b with
+    | jmpRel32 _ => cases hstr
+    | jccRel32 _ _ => cases hstr
+    | ret => cases hstr
+    | _ =>
+      simp only [stepRANonCall] at hstep
+      repeat' (first | contradiction | (cases hstep; exact ⟨rfl, rfl⟩) | split at hstep)
+
+private theorem checkOpenPrefixSteps_at {n k : Nat} (hok : checkOpenPrefixSteps n = true) (hk : k < n) :
+    univAeadOpenPrefixPcs.getD k 0 < 176 ∧
+    ∃ inst, univAeadInstAtPc 0 univAeadOpenDriverInsts (univAeadOpenPrefixPcs.getD k 0) =
+      some (inst, univAeadOpenPrefixPcs.getD (k + 1) 0) ∧ isStraightLineInst inst = true := by
+  induction n with
+  | zero => omega
+  | succ m ih =>
+    unfold checkOpenPrefixSteps at hok
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hok
+    by_cases heq : k = m
+    · subst heq
+      cases hinst : univAeadInstAtPc 0 univAeadOpenDriverInsts (univAeadOpenPrefixPcs.getD k 0) with
+      | none => rw [hinst] at hok; simp at hok
+      | some p =>
+        rcases p with ⟨inst, nextRel⟩
+        rw [hinst] at hok
+        simp only [Bool.and_eq_true, beq_iff_eq] at hok
+        exact ⟨hok.1.1, inst, by rw [← hok.1.2.1], hok.1.2.2⟩
+    · exact ih hok.2 (by omega)
+
+private theorem univAead_open_prefix_lt_176
+    {rr wr : List MemRange} {havoc : RAHavoc} {k : Nat} {s0 x : RALinkedState}
+    (hk : k < 46) (hpc0 : s0.pc = offUnivAeadOpen) (hrun0 : s0.halted = false)
+    (hex : ExecRALinked univAeadLinkedImage univAeadLinkedCallees rr wr havoc k s0 x) :
+    x.pc < offUnivAeadOpen + 176 := by
+  have haux : ∀ m (s : RALinkedState), m ≤ 46 →
+      ExecRALinked univAeadLinkedImage univAeadLinkedCallees rr wr havoc m s0 s →
+      s.pc = offUnivAeadOpen + univAeadOpenPrefixPcs.getD m 0 ∧ s.halted = false := by
+    intro m; induction m with
+    | zero =>
+      intro s _ hr; cases hr; exact ⟨hpc0, hrun0⟩
+    | succ m' ih =>
+      intro s hm hr
+      obtain ⟨mid, hpre, h1⟩ := univAead_execRALinked_split (a := m') (b := 1) hr
+      obtain ⟨hmidPc, hmidRun⟩ := ih mid (by omega) hpre
+      cases h1 with
+      | step hst hrest =>
+        cases hrest
+        obtain ⟨_, inst, hat, hstr⟩ := checkOpenPrefixSteps_at univAead_open_prefix_steps_rfl (by omega : m' < 46)
+        have hdec := decode_open_at hat
+        cases hst with
+        | nonCall _ i' next' _ hd' hs' =>
+          rw [hmidPc, hdec] at hd'; cases hd'
+          obtain ⟨hp', hh'⟩ := stepRANonCall_straightLine_pc hstr hs'
+          exact ⟨hp', hh'.trans hmidRun⟩
+        | callRel32 _ next' _ _ _ _ _ _ hd' _ _ _ _ _ _ _ _ =>
+          rw [hmidPc, hdec] at hd'; cases hd'
+          exact ⟨rfl, rfl⟩
+  obtain ⟨hxPc, _⟩ := haux k x (by omega) hex
+  have hlt := (checkOpenPrefixSteps_at univAead_open_prefix_steps_rfl hk).1
+  omega
+
+private theorem univAead_open_suffix_stays_gt_176
+    {rr wr : List MemRange} {havoc : RAHavoc} {k : Nat} {s x : RALinkedState}
+    (hs : ∃ p ∈ univAeadOpenSuffixPcs, s.pc = offUnivAeadOpen + p)
+    (hex : ExecRALinked univAeadLinkedImage univAeadLinkedCallees rr wr havoc k s x)
+    (hrunX : x.halted = false) :
+    offUnivAeadOpen + 176 < x.pc := by
+  have hstep1 : ∀ {a b : RALinkedState},
+      (∃ p ∈ univAeadOpenSuffixPcs, a.pc = offUnivAeadOpen + p) →
+      StepRALinked univAeadLinkedImage univAeadLinkedCallees rr wr havoc a b →
+      b.halted = false →
+      ∃ q ∈ univAeadOpenSuffixPcs, b.pc = offUnivAeadOpen + q := by
+    intro a b ⟨p, hp, hapc⟩ hst hbrun
+    have hmemOk : ∀ {xs : List Nat}, checkOpenSuffixClosed xs = true → p ∈ xs →
+        176 < p ∧ ∃ inst nextRel, univAeadInstAtPc 0 univAeadOpenDriverInsts p = some (inst, nextRel) ∧
+          (match inst with
+           | .base .ret => True
+           | .base (.jmpRel32 rel) =>
+             ∃ tgt, X86_64RegAllocSem.applyRel32 nextRel rel = some tgt ∧ tgt ∈ univAeadOpenSuffixPcs
+           | .base (.jccRel32 _ rel) =>
+             nextRel ∈ univAeadOpenSuffixPcs ∧
+             ∃ tgt, X86_64RegAllocSem.applyRel32 nextRel rel = some tgt ∧ tgt ∈ univAeadOpenSuffixPcs
+           | _ => nextRel ∈ univAeadOpenSuffixPcs) := by
+      intro xs hcl hpin
+      induction xs with
+      | nil => cases hpin
+      | cons hd tl ih =>
+        unfold checkOpenSuffixClosed at hcl
+        simp only [Bool.and_eq_true, decide_eq_true_eq] at hcl
+        rcases List.mem_cons.mp hpin with rfl | htail
+        · cases hinst : univAeadInstAtPc 0 univAeadOpenDriverInsts p with
+          | none => simp [hinst] at hcl
+          | some pr =>
+            rcases pr with ⟨inst, nextRel⟩
+            simp only [hinst] at hcl
+            refine ⟨hcl.1.1, inst, nextRel, rfl, ?_⟩
+            cases inst with
+            | base b0 =>
+              cases b0 with
+              | ret => trivial
+              | jmpRel32 rel =>
+                cases ht : X86_64RegAllocSem.applyRel32 nextRel rel with
+                | none => simp [ht] at hcl
+                | some tgt =>
+                  simp only [ht] at hcl
+                  exact ⟨tgt, ht, List.contains_iff_mem.mp hcl.1.2⟩
+              | jccRel32 _ rel =>
+                simp only [Bool.and_eq_true] at hcl
+                cases ht : X86_64RegAllocSem.applyRel32 nextRel rel with
+                | none => simp [ht] at hcl
+                | some tgt =>
+                  simp only [ht] at hcl
+                  exact ⟨List.contains_iff_mem.mp hcl.1.2.1, tgt, ht, List.contains_iff_mem.mp hcl.1.2.2⟩
+              | _ => exact List.contains_iff_mem.mp hcl.1.2
+            | _ => exact List.contains_iff_mem.mp hcl.1.2
+        · exact ih hcl.2 htail
+    obtain ⟨_, inst, nextRel, hat, hsucc⟩ := hmemOk univAead_open_suffix_closed_rfl hp
+    have hdec := decode_open_at hat
+    cases hst with
+    | callRel32 _ next' _ _ _ _ _ _ hd' _ _ _ _ _ _ _ _ =>
+      rw [hapc, hdec] at hd'; cases hd'
+      exact ⟨nextRel, hsucc, rfl⟩
+    | nonCall _ i' next' _ hd' hs' =>
+      rw [hapc, hdec] at hd'; cases hd'
+      cases inst with
+      | callRel32 _ => simp [stepRANonCall] at hs'
+      | base b0 =>
+        cases b0 with
+        | ret =>
+          simp only [stepRANonCall] at hs'
+          cases hs'; simp at hbrun
+        | jmpRel32 rel =>
+          rcases hsucc with ⟨tgt, htgt, htgtMem⟩
+          have htgtAbs := univAead_rel_shift offUnivAeadOpen htgt
+          simp only [stepRANonCall, htgtAbs] at hs'
+          cases hs'; exact ⟨tgt, htgtMem, rfl⟩
+        | jccRel32 cc rel =>
+          rcases hsucc with ⟨hnextMem, tgt, htgt, htgtMem⟩
+          have htgtAbs := univAead_rel_shift offUnivAeadOpen htgt
+          simp only [stepRANonCall] at hs'
+          cases hc : evalCond cc a.flags with
+          | false =>
+            simp only [hc, Bool.false_eq_true, ↓reduceIte] at hs'
+            cases hs'; exact ⟨nextRel, hnextMem, rfl⟩
+          | true =>
+            simp only [hc, ↓reduceIte, htgtAbs] at hs'
+            cases hs'; exact ⟨tgt, htgtMem, rfl⟩
+        | _ =>
+          obtain ⟨hp', _⟩ := stepRANonCall_straightLine_pc rfl hs'
+          exact ⟨nextRel, hsucc, hp'⟩
+      | _ =>
+        obtain ⟨hp', _⟩ := stepRANonCall_straightLine_pc rfl hs'
+        exact ⟨nextRel, hsucc, hp'⟩
+  have hinv : ∀ {m : Nat} {a b : RALinkedState},
+      (∃ p ∈ univAeadOpenSuffixPcs, a.pc = offUnivAeadOpen + p) →
+      ExecRALinked univAeadLinkedImage univAeadLinkedCallees rr wr havoc m a b →
+      b.halted = false →
+      ∃ q ∈ univAeadOpenSuffixPcs, b.pc = offUnivAeadOpen + q := by
+    intro m a b ha hr
+    induction hr with
+    | refl _ => intro _; exact ha
+    | step hst hrest ih =>
+      intro hbr
+      have hmidRun : ∀ {j : Nat} {u v : RALinkedState},
+          ExecRALinked univAeadLinkedImage univAeadLinkedCallees rr wr havoc j u v →
+          v.halted = false → u.halted = false := by
+        intro j u v hrv hvr
+        cases hrv with
+        | refl _ => exact hvr
+        | step hs0 _ => cases hs0 <;> assumption
+      exact ih (hstep1 ha hst (hmidRun hrest hbr)) hbr
+  obtain ⟨q, hq, hqPc⟩ := hinv hs hex hrunX
+  have hgt : 176 < q := by
+    have haux : ∀ {xs : List Nat}, checkOpenSuffixClosed xs = true → q ∈ xs → 176 < q := by
+      intro xs hcl hqin; induction xs with
+      | nil => cases hqin
+      | cons hd tl ih =>
+        unfold checkOpenSuffixClosed at hcl
+        simp only [Bool.and_eq_true, decide_eq_true_eq] at hcl
+        rcases List.mem_cons.mp hqin with rfl | htail
+        · exact hcl.1.1
+        · exact ih hcl.2 htail
+    exact haux univAead_open_suffix_closed_rfl hq
+  omega
+
+/-- Shared 46-step prefix of `univAeadOpenDriverInsts` reaching the verdict branch PC
+`offUnivAeadOpen + 176` with `evalCond .ne s5.flags = verdict` and stepping into `univAeadOpenSuffixPcs`. -/
+private theorem univAead_open_prefix46_to_verdict
+    (init : MemAbiInitState) (rr wr : List MemRange) (stackMem0 : Mem) (havoc : RAHavoc)
+    (key nonce aad ct providedTag : List Nat) (verdict : Bool)
+    (habi : UnivAeadDriverAbiPre init.rdi init.rsi init.rsp0 rr wr)
+    (hmem : UnivAeadOpenMemPre init.rdi init.rsi init.mem0 key nonce aad ct providedTag)
+    (hrdx : init.rdx = BitVec.ofNat 64 (((aad.length + 15) / 16) * 16))
+    (hrcx : init.rcx = BitVec.ofNat 64 ct.length)
+    (hverdict : NobleRfc8439Sem.ctTagEq
+      (poly1305Mac (NobleRfc8439Sem.aeadPoly1305Otk key nonce) (NobleRfc8439Sem.aeadMacData aad ct))
+      providedTag = !verdict) :
+    let st0 : RALinkedState := { mkInitialRAState init 120 stackMem0 with pc := offUnivAeadOpen }
+    ∃ s5 s6 : RALinkedState,
+      ExecRALinked univAeadLinkedImage univAeadLinkedCallees rr wr havoc 46 st0 s5 ∧
+      s5.pc = offUnivAeadOpen + 176 ∧
+      s5.halted = false ∧
+      X86_64RegAllocSem.evalCond .ne s5.flags = verdict ∧
+      StepRALinked univAeadLinkedImage univAeadLinkedCallees rr wr havoc s5 s6 ∧
+      ∃ p ∈ univAeadOpenSuffixPcs, s6.pc = offUnivAeadOpen + p := by
+  dsimp only
+  rcases hmem with ⟨hkeyLen, hnonceLen, htagLen, htotalLe, hkeyM, hnonceM, hprovM, hctM, hmacM⟩
+  let ctx := init.rdi; let io := init.rsi
+  let aadPad := ((aad.length + 15) / 16) * 16
+  let ctPad := ((ct.length + 15) / 16) * 16
+  have haadLe : aadPad ≤ 1024 := by omega
+  have hctLe : ct.length ≤ 1024 := by have := pad16_total_len ct; omega
+  have hctxNW := habi.ctx_noWrap; have hioNW := habi.io_noWrap
+  obtain ⟨s1, hex1, hrun1, hpc1, hrsp1, hrbp1, hr12_1, hr13_1, hr14_1, hr15_1, _,
+          _, _, _, _, _, _, hmem1⟩ :=
+    univAead_prologue_exec (base := offUnivAeadOpen) (rr := rr) (wr := wr) (havoc := havoc)
+      (init := init) (stackMem0 := stackMem0)
+      (decode_open_at (relPc := 0) (nextRel := 1) rfl)
+      (decode_open_at (relPc := 1) (nextRel := 3) rfl)
+      (decode_open_at (relPc := 3) (nextRel := 5) rfl)
+      (decode_open_at (relPc := 5) (nextRel := 7) rfl)
+      (decode_open_at (relPc := 7) (nextRel := 9) rfl)
+      (decode_open_at (relPc := 9) (nextRel := 12) rfl)
+      (decode_open_at (relPc := 12) (nextRel := 15) rfl)
+      (decode_open_at (relPc := 15) (nextRel := 18) rfl)
+      (decode_open_at (relPc := 18) (nextRel := 21) rfl)
+      habi.stack_disj
+  obtain ⟨s2, hex2, hrun2, hpc2, _, _, _, _, hr12_2, hr13_2, hr14_2, hr15_2, hrsp2,
+          _, hotk2, hmem2⟩ :=
+    univAead_otk_call_seg (base := offUnivAeadOpen) (relCall := 0xfffffb52#32)
+      (decode_open_at (relPc := 21) (nextRel := 23) rfl)
+      (decode_open_at (relPc := 23) (nextRel := 28) rfl)
+      (decode_open_at (relPc := 28) (nextRel := 32) rfl)
+      (decode_open_at (relPc := 32) (nextRel := 35) rfl)
+      (decode_open_at (relPc := 35) (nextRel := 38) rfl)
+      (decode_open_at (relPc := 38) (nextRel := 45) rfl)
+      (decode_open_at (relPc := 45) (nextRel := 50) rfl)
+      (decode_open_at (relPc := 50) (nextRel := 52) rfl)
+      (decode_open_at (relPc := 52) (nextRel := 57) rfl)
+      rfl habi hrun1 hpc1 hrsp1 hr12_1 hr13_1
+  obtain ⟨s3, hex3, hrun3, hpc3, _, _, _, _, hr12_3, _, _, _, hrsp3,
+          _, htag3, hmem3⟩ :=
+    univAead_poly_mac_seg (base := offUnivAeadOpen) (off0 := 57) (relCall := 0xfffffd35#32)
+      (decode_open_at (relPc := 57) (nextRel := 60) rfl)
+      (decode_open_at (relPc := 60) (nextRel := 67) rfl)
+      (decode_open_at (relPc := 67) (nextRel := 70) rfl)
+      (decode_open_at (relPc := 70) (nextRel := 77) rfl)
+      (decode_open_at (relPc := 77) (nextRel := 80) rfl)
+      (decode_open_at (relPc := 80) (nextRel := 85) rfl)
+      (decode_open_at (relPc := 85) (nextRel := 88) rfl)
+      (decode_open_at (relPc := 88) (nextRel := 92) rfl)
+      (decode_open_at (relPc := 92) (nextRel := 96) rfl)
+      (decode_open_at (relPc := 96) (nextRel := 99) rfl)
+      (decode_open_at (relPc := 99) (nextRel := 103) rfl)
+      (decode_open_at (relPc := 103) (nextRel := 108) rfl)
+      rfl habi haadLe hctLe htotalLe hrun2 hpc2 hrsp2 hr12_2 hr13_2
+      (by rw [hr14_2, hr14_1, hrdx]) (by rw [hr15_2, hr15_1, hrcx])
+  obtain ⟨s4, hex4, hrun4, hpc4, _, _, _, _, _, _, _, _, _, _, hctEq4, hctNe4, _⟩ :=
+    univAead_copy_and_verify_seg habi hrun3 hpc3 hrsp3 hr12_3
+  have hnotStkCtx : ∀ k < 2304, inStackRegionB init.rsp0 120 (ctx + BitVec.ofNat 64 k) = false :=
+    fun k hk => by
+      have h0 := inStackRegion_disj_of_subRange habi.stack_disj (Or.inl habi.ctx_in_rr)
+        (univAeadSubRange_of_offset hctxNW (off := 0) (len := 2304) (by omega)) hk
+      simpa [ctx, BitVec.add_zero] using h0
+  have hnotStkIo : ∀ k < 2048, inStackRegionB init.rsp0 120 (io + BitVec.ofNat 64 k) = false :=
+    fun k hk => by
+      have h0 := inStackRegion_disj_of_subRange habi.stack_disj (Or.inl habi.io_in_rr)
+        (univAeadSubRange_of_offset hioNW (off := 0) (len := 2048) (by omega)) hk
+      simpa [io, BitVec.add_zero] using h0
+  have hctxIoNe : ∀ (i j : Nat), i < 2304 → j < 2048 → ctx + BitVec.ofNat 64 i ≠ io + BitVec.ofNat 64 j := by
+    intro i j hi hj heq; have h1 := congrArg BitVec.toNat heq; have := ctx.isLt; have := io.isLt
+    simp only [BitVec.toNat_add, BitVec.toNat_ofNat] at h1
+    dsimp only [ctx, io] at h1
+    rcases habi.ctx_io_disj with h | h <;> omega
+  have hctxNe : ∀ (i j : Nat), i < 2304 → j < 2304 → i ≠ j → ctx + BitVec.ofNat 64 i ≠ ctx + BitVec.ofNat 64 j := by
+    intro i j hi hj hij heq; have h1 := congrArg BitVec.toNat heq; have := ctx.isLt
+    simp only [BitVec.toNat_add, BitVec.toNat_ofNat] at h1; omega
+  have hs1_key : readMemBytes s1.mem ctx 32 = key := by
+    rw [← hkeyM]; exact readMemBytes_congr_univ _ _ _ _ (fun k hk => hmem1 _ (hnotStkCtx k (by omega)))
+  have hs1_nonce : readMemBytes s1.mem (ctx + 32#64) 12 = nonce := by
+    rw [← hnonceM]; exact readMemBytes_congr_univ _ _ _ _ (fun k hk => by
+      have ha : ctx + 32#64 + BitVec.ofNat 64 k = ctx + BitVec.ofNat 64 (32 + k) := by
+        rw [BitVec.add_assoc]; congr 1; apply BitVec.eq_of_toNat_eq; simp [BitVec.toNat_add]
+      rw [ha]; exact hmem1 _ (hnotStkCtx (32 + k) (by omega)))
+  rw [hs1_key, hs1_nonce] at hotk2
+  have hs2_macData : readMemBytes s2.mem (io + 1024#64 - BitVec.ofNat 64 aadPad) (aadPad + ctPad + 16) =
+      NobleRfc8439Sem.aeadMacData aad ct := by
+    rw [← hmacM]; apply readMemBytes_congr_univ; intro k hk
+    have ha0 : io + 1024#64 - BitVec.ofNat 64 aadPad + BitVec.ofNat 64 k = io + BitVec.ofNat 64 (1024 - aadPad + k) := by
+      apply BitVec.eq_of_toNat_eq; have := io.isLt
+      simp only [BitVec.toNat_add, BitVec.toNat_sub, BitVec.toNat_ofNat]; omega
+    rw [ha0]
+    exact (hmem2 _
+      (fun j hj heq => by
+        have ha : ctx + 44#64 + BitVec.ofNat 64 j = ctx + BitVec.ofNat 64 (44 + j) := by
+          rw [BitVec.add_assoc]; congr 1; apply BitVec.eq_of_toNat_eq; simp [BitVec.toNat_add]
+        rw [ha] at heq; exact hctxIoNe (44 + j) (1024 - aadPad + k) (by omega) (by omega) heq.symm)
+      (fun j hj heq => by
+        have ha : ctx + 256#64 + BitVec.ofNat 64 j = ctx + BitVec.ofNat 64 (256 + j) := by
+          rw [BitVec.add_assoc]; congr 1; apply BitVec.eq_of_toNat_eq; simp [BitVec.toNat_add]
+        rw [ha] at heq; exact hctxIoNe (256 + j) (1024 - aadPad + k) (by omega) (by omega) heq.symm)
+      (hnotStkIo (1024 - aadPad + k) (by omega))).trans (hmem1 _ (hnotStkIo (1024 - aadPad + k) (by omega)))
+  rw [hotk2, hs2_macData] at htag3
+  have hs3_prov : readMemBytes s3.mem (ctx + 320#64) 16 = providedTag := by
+    rw [← hprovM]; apply readMemBytes_congr_univ; intro k hk
+    have ha0 : ctx + 320#64 + BitVec.ofNat 64 k = ctx + BitVec.ofNat 64 (320 + k) := by
+      rw [BitVec.add_assoc]; congr 1; apply BitVec.eq_of_toNat_eq; simp [BitVec.toNat_add]
+    rw [ha0]
+    exact (hmem3 _ (fun j hj heq => by
+        have ha : ctx + 288#64 + BitVec.ofNat 64 j = ctx + BitVec.ofNat 64 (288 + j) := by
+          rw [BitVec.add_assoc]; congr 1; apply BitVec.eq_of_toNat_eq; simp [BitVec.toNat_add]
+        rw [ha] at heq; exact hctxNe (320 + k) (288 + j) (by omega) (by omega) (by omega) heq)
+      (hnotStkCtx (320 + k) (by omega))).trans
+      ((hmem2 _
+        (fun j hj heq => by
+          have ha : ctx + 44#64 + BitVec.ofNat 64 j = ctx + BitVec.ofNat 64 (44 + j) := by
+            rw [BitVec.add_assoc]; congr 1; apply BitVec.eq_of_toNat_eq; simp [BitVec.toNat_add]
+          rw [ha] at heq; exact hctxNe (320 + k) (44 + j) (by omega) (by omega) (by omega) heq)
+        (fun j hj heq => by
+          have ha : ctx + 256#64 + BitVec.ofNat 64 j = ctx + BitVec.ofNat 64 (256 + j) := by
+            rw [BitVec.add_assoc]; congr 1; apply BitVec.eq_of_toNat_eq; simp [BitVec.toNat_add]
+          rw [ha] at heq; exact hctxNe (320 + k) (256 + j) (by omega) (by omega) (by omega) heq)
+        (hnotStkCtx (320 + k) (by omega))).trans (hmem1 _ (hnotStkCtx (320 + k) (by omega))))
+  have h14 := execRALinked_append (execRALinked_append (execRALinked_append hex1 hex2) hex3) hex4
+  cases verdict with
+  | false =>
+    have heqTag : poly1305Mac (NobleRfc8439Sem.aeadPoly1305Otk key nonce) (NobleRfc8439Sem.aeadMacData aad ct) = providedTag :=
+      (NobleRfc8439Sem.ctTagEq_iff_eq _ _).mp hverdict
+    have hrax4 : s4.regs .rax = 0#64 := hctEq4 (by rw [htag3, hs3_prov, heqTag])
+    let s5 : RALinkedState := { s4 with flags := X86_64RegAllocSem.flagsOfTest 0#64, pc := offUnivAeadOpen + 176 }
+    let s6 : RALinkedState := { s5 with pc := offUnivAeadOpen + 182 }
+    have hst5 : StepRALinked univAeadLinkedImage univAeadLinkedCallees rr wr havoc s4 s5 :=
+      .nonCall s4 s5 (.base (.testSelf .rax)) (offUnivAeadOpen + 176) hrun4
+        (by rw [hpc4]; exact decode_open_at (relPc := 173) (nextRel := 176) rfl)
+        (by simp [stepRANonCall, s5, hrax4])
+    have hst6 : StepRALinked univAeadLinkedImage univAeadLinkedCallees rr wr havoc s5 s6 :=
+      .nonCall s5 s6 (.base (.jccRel32 .ne 0x00000028#32)) (offUnivAeadOpen + 182) hrun4
+        (decode_open_at (relPc := 176) (nextRel := 182) rfl)
+        (by simp [stepRANonCall, s5, s6, show X86_64RegAllocSem.evalCond .ne (X86_64RegAllocSem.flagsOfTest 0#64) = false from rfl])
+    exact ⟨s5, s6, execRALinked_append h14 (.step hst5 (.refl s5)), rfl, hrun4, rfl, hst6,
+      ⟨182, List.Mem.head _, rfl⟩⟩
+  | true =>
+    have hneTag : poly1305Mac (NobleRfc8439Sem.aeadPoly1305Otk key nonce) (NobleRfc8439Sem.aeadMacData aad ct) ≠ providedTag := by
+      intro heq
+      have htrue := (NobleRfc8439Sem.ctTagEq_iff_eq _ _).mpr heq
+      rw [htrue] at hverdict; cases hverdict
+    have hrax4 : s4.regs .rax = 0xffffffffffffffdf#64 := hctNe4 (by rw [htag3, hs3_prov]; exact hneTag)
+    let s5 : RALinkedState := { s4 with flags := X86_64RegAllocSem.flagsOfTest 0xffffffffffffffdf#64, pc := offUnivAeadOpen + 176 }
+    let s6 : RALinkedState := { s5 with pc := offUnivAeadOpen + 222 }
+    have hbtTamp : X86_64RegAllocSem.applyRel32 (offUnivAeadOpen + 182) 0x00000028#32 = some (offUnivAeadOpen + 222) := rfl
+    have hst5 : StepRALinked univAeadLinkedImage univAeadLinkedCallees rr wr havoc s4 s5 :=
+      .nonCall s4 s5 (.base (.testSelf .rax)) (offUnivAeadOpen + 176) hrun4
+        (by rw [hpc4]; exact decode_open_at (relPc := 173) (nextRel := 176) rfl)
+        (by simp [stepRANonCall, s5, hrax4])
+    have hst6 : StepRALinked univAeadLinkedImage univAeadLinkedCallees rr wr havoc s5 s6 :=
+      .nonCall s5 s6 (.base (.jccRel32 .ne 0x00000028#32)) (offUnivAeadOpen + 182) hrun4
+        (decode_open_at (relPc := 176) (nextRel := 182) rfl)
+        (by simp [stepRANonCall, s5, s6, hbtTamp,
+                  show X86_64RegAllocSem.evalCond .ne (X86_64RegAllocSem.flagsOfTest 0xffffffffffffffdf#64) = true from rfl])
+    exact ⟨s5, s6, execRALinked_append h14 (.step hst5 (.refl s5)), rfl, hrun4, rfl, hst6,
+      ⟨222, by decide, rfl⟩⟩
+
+/-- Universal `CtSite.Safe` for `univAeadOpenDriverCtSite` across ALL 32 B keys, 12 B nonces,
+bounded AAD/ciphertexts, 16 B tags (BOTH valid `verdict = false` AND tampered `verdict = true`),
+arbitrary `stackMem0`, and arbitrary adversarial `havoc`! -/
+theorem univAead_open_driver_safe
+    (init : MemAbiInitState) (rr wr : List MemRange) (stackMem0 : Mem) (havoc : RAHavoc)
+    (key nonce aad ct providedTag : List Nat) (verdict : Bool)
+    (habi : UnivAeadDriverAbiPre init.rdi init.rsi init.rsp0 rr wr)
+    (hmem : UnivAeadOpenMemPre init.rdi init.rsi init.mem0 key nonce aad ct providedTag)
+    (hrdx : init.rdx = BitVec.ofNat 64 (((aad.length + 15) / 16) * 16))
+    (hrcx : init.rcx = BitVec.ofNat 64 ct.length)
+    (hverdict : NobleRfc8439Sem.ctTagEq
+      (poly1305Mac (NobleRfc8439Sem.aeadPoly1305Otk key nonce) (NobleRfc8439Sem.aeadMacData aad ct))
+      providedTag = !verdict) :
+    let st0 : RALinkedState := { mkInitialRAState init 120 stackMem0 with pc := offUnivAeadOpen }
+    (univAeadOpenDriverCtSite rr wr).Safe verdict havoc st0 := by
+  dsimp only
+  obtain ⟨s5, s6, hex46, hpc5, _, hcond5, hst6, hs6Suf⟩ :=
+    univAead_open_prefix46_to_verdict init rr wr stackMem0 havoc key nonce aad ct providedTag
+      verdict habi hmem hrdx hrcx hverdict
+  intro k x trace hrun hnotHalt t hat
+  have hsp : t.spills = 0 := lookup_inv_zero_spills univAeadOpenDriver_inv_zero_spills_rfl hat
+  refine ⟨ctSpillPrivate_of_zero_spills hsp, ?_, fun _ _ _ _ _ _ => ctCallSpillPrivate_of_zero_spills hsp⟩
+  intro cc rel next hdec hperm
+  have hx176 : x.pc = offUnivAeadOpen + 176 := by
+    have hleB := lookup_shiftInv_base_le hat
+    simp only [CtSite.permit, univAeadOpenDriverCtSite, List.contains_cons, List.contains_nil,
+               Bool.or_false, beq_iff_eq] at hperm
+    omega
+  have hex := NobleWholeProtocolCryptoByteProof.execRALinkedCtLogged_sound_execRALinked hrun
+  by_cases hlt : k < 46
+  · have hpcLt := univAead_open_prefix_lt_176 hlt rfl rfl hex
+    omega
+  · by_cases heq : k = 46
+    · subst heq
+      have hxEq : x = s5 := univAead_execRALinked_det hex hex46
+      subst hxEq
+      have hdec176 : decodeLinkedAt univAeadLinkedImage (offUnivAeadOpen + 176) =
+          some (.base (.jccRel32 .ne 0x00000028#32), offUnivAeadOpen + 182) :=
+        decode_open_at (relPc := 176) (nextRel := 182) rfl
+      dsimp only [univAeadOpenDriverCtSite] at hdec
+      rw [hpc5, hdec176] at hdec
+      injection hdec with hpair; injection hpair with hiEq _; injection hiEq with hbEq
+      injection hbEq with hccEq _
+      subst hccEq
+      exact hcond5
+    · have hge : 47 ≤ k := by omega
+      obtain ⟨r, rfl⟩ : ∃ r, k = 46 + (1 + r) := ⟨k - 47, by omega⟩
+      obtain ⟨mid, h46, htail⟩ := univAead_execRALinked_split (a := 46) (b := 1 + r) hex
+      have hmidEq : mid = s5 := univAead_execRALinked_det h46 hex46
+      subst hmidEq
+      obtain ⟨mid1, h1, hrest⟩ := univAead_execRALinked_split (a := 1) (b := r) htail
+      cases h1 with
+      | step hstepMid hzero =>
+        cases hzero
+        have hmid1Eq : mid1 = s6 := univAead_stepRALinked_det hstepMid hst6
+        subst hmid1Eq
+        have hgt := univAead_open_suffix_stays_gt_176 hs6Suf hrest hnotHalt
+        omega
+
+private theorem univAead_entry_taintAgree
+    {init1 init2 : MemAbiInitState} {stackMem1 stackMem2 : Mem} {pc0 : Nat}
+    (hrdi : init1.rdi = init2.rdi) (hrsi : init1.rsi = init2.rsi)
+    (hrdx : init1.rdx = init2.rdx) (hrcx : init1.rcx = init2.rcx)
+    (hrsp : init1.rsp0 = init2.rsp0) :
+    CtTaintAgree univAeadDriverEntryTaint
+      { mkInitialRAState init1 120 stackMem1 with pc := pc0 }
+      { mkInitialRAState init2 120 stackMem2 with pc := pc0 } := by
+  refine ⟨?_, (fun _ _ h => by unfold NobleWholeProtocolCryptoByteProof.CtTaint.spillPub at h; simp [univAeadDriverEntryTaint] at h),
+          (fun h => by cases h)⟩
+  intro r hr
+  cases r with
+  | rdi => exact hrdi
+  | rsi => exact hrsi
+  | rdx => exact hrdx
+  | rcx => exact hrcx
+  | rsp => exact hrsp
+  | rax | rbx | rbp | r8 | r9 | r10 | r11 | r12 | r13 | r14 | r15 =>
+    exact absurd hr (by decide)
+
+/-- **Universal Whole-Driver Constant-Time Non-Interference for `seal` (`univAead_seal_driver_ct_noninterference`)**:
+Directly on the exact 1,586 B `univAeadLinkedImage` (`univAeadSealDriverBytes` 153 B @ `1155`),
+for ANY two arbitrary secret inputs `(key1, nonce1, aad1, pt1)` and `(key2, nonce2, aad2, pt2)`
+sharing public lengths `(aad1.length = aad2.length, pt1.length = pt2.length)` and public ABI
+pointers `(ctx, io, rsp0)`, under arbitrary independent initial stack memories `(stackMem1, stackMem2)`
+and arbitrary independent adversarial post-call havoc schedules `(havoc1, havoc2)`:
+1. `(univAeadSealDriverCtSite rr wr).Checked` holds by pure-kernel `rfl`.
+2. BOTH runs satisfy `c.Safe false` (unconditionally, ZERO extra hypotheses!).
+3. BOTH runs constructively halt in `45` outer steps under `ExecRALinkedCtLogged`, emitting
+   IDENTICAL complete instruction-derived microarchitectural traces `tr1 = tr2` (`tr1.length ≥ 45 > 0`),
+   including the concrete instruction-derived traces of EVERY ChaCha20 (`execSimdCtLogged`) and
+   Poly1305 (`execPolyFastCtLogged`) child call!
+4. ANY two halting runs from `(st0_1, st0_2)` produce identical step counts `n1 = n2` and identical
+   traces `ur1 = ur2`! -/
+theorem univAead_seal_driver_ct_noninterference
+    (init1 init2 : MemAbiInitState) (rr wr : List MemRange)
+    (stackMem1 stackMem2 : Mem) (havoc1 havoc2 : RAHavoc)
+    (key1 nonce1 aad1 pt1 key2 nonce2 aad2 pt2 : List Nat)
+    (habi : UnivAeadDriverAbiPre init1.rdi init1.rsi init1.rsp0 rr wr)
+    (hrdi : init1.rdi = init2.rdi) (hrsi : init1.rsi = init2.rsi) (hrsp : init1.rsp0 = init2.rsp0)
+    (haadLen : aad1.length = aad2.length) (hptLen : pt1.length = pt2.length)
+    (hrdx1 : init1.rdx = BitVec.ofNat 64 (((aad1.length + 15) / 16) * 16))
+    (hrdx2 : init2.rdx = BitVec.ofNat 64 (((aad2.length + 15) / 16) * 16))
+    (hrcx1 : init1.rcx = BitVec.ofNat 64 pt1.length)
+    (hrcx2 : init2.rcx = BitVec.ofNat 64 pt2.length)
+    (hmem1 : UnivAeadSealMemPre init1.rdi init1.rsi init1.mem0 key1 nonce1 aad1 pt1)
+    (hmem2 : UnivAeadSealMemPre init2.rdi init2.rsi init2.mem0 key2 nonce2 aad2 pt2) :
+    let c := univAeadSealDriverCtSite rr wr
+    let st0_1 : RALinkedState := { mkInitialRAState init1 120 stackMem1 with pc := offUnivAeadSeal }
+    let st0_2 : RALinkedState := { mkInitialRAState init2 120 stackMem2 with pc := offUnivAeadSeal }
+    c.Checked ∧
+    c.Safe false havoc1 st0_1 ∧ c.Safe false havoc2 st0_2 ∧
+    (∃ (post1 post2 : RALinkedState) (tr1 tr2 : List CtLeakEvent),
+      c.Run havoc1 45 st0_1 post1 tr1 ∧ post1.halted = true ∧ post1.regs .rax = 0#64 ∧
+      c.Run havoc2 45 st0_2 post2 tr2 ∧ post2.halted = true ∧ post2.regs .rax = 0#64 ∧
+      tr1 = tr2 ∧
+      (univAeadDriverInstrObserver wr).observeTrace tr1 =
+      (univAeadDriverInstrObserver wr).observeTrace tr2 ∧
+      tr1.length ≥ 45 ∧ tr1.length > 0) ∧
+    (∀ {n1 n2 : Nat} {x1 x2 : RALinkedState} {ur1 ur2 : List CtLeakEvent},
+      c.Run havoc1 n1 st0_1 x1 ur1 → c.Run havoc2 n2 st0_2 x2 ur2 →
+      x1.halted = true → x2.halted = true →
+      n1 = n2 ∧ ur1 = ur2 ∧
+      (univAeadDriverInstrObserver wr).observeTrace ur1 =
+      (univAeadDriverInstrObserver wr).observeTrace ur2) := by
+  dsimp only
+  have habi2 : UnivAeadDriverAbiPre init2.rdi init2.rsi init2.rsp0 rr wr := by
+    rw [← hrdi, ← hrsi, ← hrsp]; exact habi
+  have hrdxEq : init1.rdx = init2.rdx := by rw [hrdx1, hrdx2, haadLen]
+  have hrcxEq : init1.rcx = init2.rcx := by rw [hrcx1, hrcx2, hptLen]
+  have hsafe1 : (univAeadSealDriverCtSite rr wr).Safe false havoc1
+      { mkInitialRAState init1 120 stackMem1 with pc := offUnivAeadSeal } :=
+    univAead_seal_driver_safe rr wr false havoc1
+      { mkInitialRAState init1 120 stackMem1 with pc := offUnivAeadSeal }
+  have hsafe2 : (univAeadSealDriverCtSite rr wr).Safe false havoc2
+      { mkInitialRAState init2 120 stackMem2 with pc := offUnivAeadSeal } :=
+    univAead_seal_driver_safe rr wr false havoc2
+      { mkInitialRAState init2 120 stackMem2 with pc := offUnivAeadSeal }
+  have hag := univAead_entry_taintAgree (stackMem1 := stackMem1) (stackMem2 := stackMem2)
+    (pc0 := offUnivAeadSeal) hrdi hrsi hrdxEq hrcxEq hrsp
+  obtain ⟨post1, hex1, hhalt1, hrax1, _⟩ :=
+    univAead_seal_driver_exec init1 rr wr stackMem1 havoc1 key1 nonce1 aad1 pt1 habi hmem1 hrdx1 hrcx1
+  obtain ⟨post2, hex2, hhalt2, hrax2, _⟩ :=
+    univAead_seal_driver_exec init2 rr wr stackMem2 havoc2 key2 nonce2 aad2 pt2 habi2 hmem2 hrdx2 hrcx2
+  obtain ⟨tr1, hrun1, hlen1⟩ :=
+    univAead_execRALinked_to_ctLogged (childTrace := univAeadDriverChildTrace wr) hex1
+  obtain ⟨tr2, hrun2, _⟩ :=
+    univAead_execRALinked_to_ctLogged (childTrace := univAeadDriverChildTrace wr) hex2
+  obtain ⟨_, htrEq, hobsEq⟩ := univAead_seal_driver_ct_site_sound rr wr hsafe1 hsafe2
+    rfl rfl rfl rfl hag hrun1 hrun2 hhalt1 hhalt2
+  refine ⟨univAeadSealDriverCtSite_checked rr wr, hsafe1, hsafe2,
+    ⟨post1, post2, tr1, tr2, hrun1, hhalt1, hrax1, hrun2, hhalt2, hrax2,
+     htrEq, hobsEq, hlen1, by omega⟩, ?_⟩
+  intro n1 n2 x1 x2 ur1 ur2 hr1 hr2 hx1 hx2
+  exact univAead_seal_driver_ct_site_sound rr wr hsafe1 hsafe2 rfl rfl rfl rfl hag hr1 hr2 hx1 hx2
+
+/-- **Universal Whole-Driver Constant-Time Non-Interference for `open` (`univAead_open_driver_ct_noninterference`)**:
+Directly on the exact 1,586 B `univAeadLinkedImage` (`univAeadOpenDriverBytes` 278 B @ `1308`),
+for ANY two arbitrary secret inputs `(key1, nonce1, aad1, ct1, tag1)` and
+`(key2, nonce2, aad2, ct2, tag2)` sharing public lengths `(aad1.length = aad2.length, ct1.length = ct2.length)`,
+public ABI pointers `(ctx, io, rsp0)`, and equal disclosed 1-bit authentication verdict `verdict : Bool`
+(`false` = both valid, `true` = both tampered), under arbitrary independent stack memories and
+arbitrary independent adversarial havoc schedules:
+1. `(univAeadOpenDriverCtSite rr wr).Checked` holds by pure-kernel `rfl`.
+2. BOTH runs constructively satisfy `c.Safe verdict` (ZERO uninstantiated hypotheses!).
+3. BOTH runs constructively halt in `n = if verdict then 5 * ct1.length + 60 else 63` outer steps
+   under `ExecRALinkedCtLogged`, emitting IDENTICAL complete instruction-derived traces `tr1 = tr2`
+   (`tr1.length ≥ n > 0`), including ChaCha20 (`execSimdCtLogged`), Poly1305 (`execPolyFastCtLogged`),
+   AND `aeadCtVerify` (`execRALinkedCtLogged`) child traces!
+4. ANY two halting runs from `(st0_1, st0_2)` produce identical step counts `n1 = n2` and identical
+   traces `ur1 = ur2`! -/
+theorem univAead_open_driver_ct_noninterference
+    (init1 init2 : MemAbiInitState) (rr wr : List MemRange)
+    (stackMem1 stackMem2 : Mem) (havoc1 havoc2 : RAHavoc)
+    (key1 nonce1 aad1 ct1 tag1 key2 nonce2 aad2 ct2 tag2 : List Nat)
+    (verdict : Bool)
+    (habi : UnivAeadDriverAbiPre init1.rdi init1.rsi init1.rsp0 rr wr)
+    (hrdi : init1.rdi = init2.rdi) (hrsi : init1.rsi = init2.rsi) (hrsp : init1.rsp0 = init2.rsp0)
+    (haadLen : aad1.length = aad2.length) (hctLen : ct1.length = ct2.length)
+    (hrdx1 : init1.rdx = BitVec.ofNat 64 (((aad1.length + 15) / 16) * 16))
+    (hrdx2 : init2.rdx = BitVec.ofNat 64 (((aad2.length + 15) / 16) * 16))
+    (hrcx1 : init1.rcx = BitVec.ofNat 64 ct1.length)
+    (hrcx2 : init2.rcx = BitVec.ofNat 64 ct2.length)
+    (hmem1 : UnivAeadOpenMemPre init1.rdi init1.rsi init1.mem0 key1 nonce1 aad1 ct1 tag1)
+    (hmem2 : UnivAeadOpenMemPre init2.rdi init2.rsi init2.mem0 key2 nonce2 aad2 ct2 tag2)
+    (hverd1 : NobleRfc8439Sem.ctTagEq
+      (poly1305Mac (NobleRfc8439Sem.aeadPoly1305Otk key1 nonce1) (NobleRfc8439Sem.aeadMacData aad1 ct1))
+      tag1 = !verdict)
+    (hverd2 : NobleRfc8439Sem.ctTagEq
+      (poly1305Mac (NobleRfc8439Sem.aeadPoly1305Otk key2 nonce2) (NobleRfc8439Sem.aeadMacData aad2 ct2))
+      tag2 = !verdict) :
+    let c := univAeadOpenDriverCtSite rr wr
+    let st0_1 : RALinkedState := { mkInitialRAState init1 120 stackMem1 with pc := offUnivAeadOpen }
+    let st0_2 : RALinkedState := { mkInitialRAState init2 120 stackMem2 with pc := offUnivAeadOpen }
+    let n : Nat := if verdict then 5 * ct1.length + 60 else 63
+    c.Checked ∧
+    c.Safe verdict havoc1 st0_1 ∧ c.Safe verdict havoc2 st0_2 ∧
+    (∃ (post1 post2 : RALinkedState) (tr1 tr2 : List CtLeakEvent),
+      c.Run havoc1 n st0_1 post1 tr1 ∧ post1.halted = true ∧
+      post1.regs .rax = (if verdict then 0xffffffffffffffdf#64 else 0#64) ∧
+      c.Run havoc2 n st0_2 post2 tr2 ∧ post2.halted = true ∧
+      post2.regs .rax = (if verdict then 0xffffffffffffffdf#64 else 0#64) ∧
+      tr1 = tr2 ∧
+      (univAeadDriverInstrObserver wr).observeTrace tr1 =
+      (univAeadDriverInstrObserver wr).observeTrace tr2 ∧
+      tr1.length ≥ n ∧ tr1.length > 0) ∧
+    (∀ {n1 n2 : Nat} {x1 x2 : RALinkedState} {ur1 ur2 : List CtLeakEvent},
+      c.Run havoc1 n1 st0_1 x1 ur1 → c.Run havoc2 n2 st0_2 x2 ur2 →
+      x1.halted = true → x2.halted = true →
+      n1 = n2 ∧ ur1 = ur2 ∧
+      (univAeadDriverInstrObserver wr).observeTrace ur1 =
+      (univAeadDriverInstrObserver wr).observeTrace ur2) := by
+  dsimp only
+  have habi2 : UnivAeadDriverAbiPre init2.rdi init2.rsi init2.rsp0 rr wr := by
+    rw [← hrdi, ← hrsi, ← hrsp]; exact habi
+  have hrdxEq : init1.rdx = init2.rdx := by rw [hrdx1, hrdx2, haadLen]
+  have hrcxEq : init1.rcx = init2.rcx := by rw [hrcx1, hrcx2, hctLen]
+  have hsafe1 : (univAeadOpenDriverCtSite rr wr).Safe verdict havoc1
+      { mkInitialRAState init1 120 stackMem1 with pc := offUnivAeadOpen } :=
+    univAead_open_driver_safe init1 rr wr stackMem1 havoc1
+      key1 nonce1 aad1 ct1 tag1 verdict habi hmem1 hrdx1 hrcx1 hverd1
+  have hsafe2 : (univAeadOpenDriverCtSite rr wr).Safe verdict havoc2
+      { mkInitialRAState init2 120 stackMem2 with pc := offUnivAeadOpen } :=
+    univAead_open_driver_safe init2 rr wr stackMem2 havoc2
+      key2 nonce2 aad2 ct2 tag2 verdict habi2 hmem2 hrdx2 hrcx2 hverd2
+  have hag := univAead_entry_taintAgree (stackMem1 := stackMem1) (stackMem2 := stackMem2)
+    (pc0 := offUnivAeadOpen) hrdi hrsi hrdxEq hrcxEq hrsp
+  have hruns :
+      let n : Nat := if verdict then 5 * ct1.length + 60 else 63
+      ∃ (post1 post2 : RALinkedState) (tr1 tr2 : List CtLeakEvent),
+        (univAeadOpenDriverCtSite rr wr).Run havoc1 n
+          { mkInitialRAState init1 120 stackMem1 with pc := offUnivAeadOpen } post1 tr1 ∧
+        post1.halted = true ∧
+        post1.regs .rax = (if verdict then 0xffffffffffffffdf#64 else 0#64) ∧
+        (univAeadOpenDriverCtSite rr wr).Run havoc2 n
+          { mkInitialRAState init2 120 stackMem2 with pc := offUnivAeadOpen } post2 tr2 ∧
+        post2.halted = true ∧
+        post2.regs .rax = (if verdict then 0xffffffffffffffdf#64 else 0#64) ∧
+        tr1 = tr2 ∧
+        (univAeadDriverInstrObserver wr).observeTrace tr1 =
+        (univAeadDriverInstrObserver wr).observeTrace tr2 ∧
+        tr1.length ≥ n ∧ tr1.length > 0 := by
+    cases verdict with
+    | false =>
+      have hv1 : tag1 = poly1305Mac (NobleRfc8439Sem.aeadPoly1305Otk key1 nonce1) (NobleRfc8439Sem.aeadMacData aad1 ct1) :=
+        ((NobleRfc8439Sem.ctTagEq_iff_eq _ _).mp hverd1).symm
+      have hv2 : tag2 = poly1305Mac (NobleRfc8439Sem.aeadPoly1305Otk key2 nonce2) (NobleRfc8439Sem.aeadMacData aad2 ct2) :=
+        ((NobleRfc8439Sem.ctTagEq_iff_eq _ _).mp hverd2).symm
+      obtain ⟨post1, hex1, hhalt1, hrax1, _⟩ :=
+        univAead_open_driver_valid_exec init1 rr wr stackMem1 havoc1 key1 nonce1 aad1 ct1 tag1 habi hmem1 hrdx1 hrcx1 hv1
+      obtain ⟨post2, hex2, hhalt2, hrax2, _⟩ :=
+        univAead_open_driver_valid_exec init2 rr wr stackMem2 havoc2 key2 nonce2 aad2 ct2 tag2 habi2 hmem2 hrdx2 hrcx2 hv2
+      obtain ⟨tr1, hrun1, hlen1⟩ :=
+        univAead_execRALinked_to_ctLogged (childTrace := univAeadDriverChildTrace wr) hex1
+      obtain ⟨tr2, hrun2, _⟩ :=
+        univAead_execRALinked_to_ctLogged (childTrace := univAeadDriverChildTrace wr) hex2
+      obtain ⟨_, htrEq, hobsEq⟩ := univAead_open_driver_ct_site_sound rr wr hsafe1 hsafe2
+        rfl rfl rfl rfl hag hrun1 hrun2 hhalt1 hhalt2
+      exact ⟨post1, post2, tr1, tr2, hrun1, hhalt1, hrax1, hrun2, hhalt2, hrax2,
+        htrEq, hobsEq, hlen1, by omega⟩
+    | true =>
+      have ht1 : tag1 ≠ poly1305Mac (NobleRfc8439Sem.aeadPoly1305Otk key1 nonce1) (NobleRfc8439Sem.aeadMacData aad1 ct1) := by
+        intro heq; have htrue := (NobleRfc8439Sem.ctTagEq_iff_eq _ _).mpr heq.symm
+        rw [htrue] at hverd1; cases hverd1
+      have ht2 : tag2 ≠ poly1305Mac (NobleRfc8439Sem.aeadPoly1305Otk key2 nonce2) (NobleRfc8439Sem.aeadMacData aad2 ct2) := by
+        intro heq; have htrue := (NobleRfc8439Sem.ctTagEq_iff_eq _ _).mpr heq.symm
+        rw [htrue] at hverd2; cases hverd2
+      obtain ⟨post1, hex1, hhalt1, hrax1, _⟩ :=
+        univAead_open_driver_tamper_exec init1 rr wr stackMem1 havoc1 key1 nonce1 aad1 ct1 tag1 habi hmem1 hrdx1 hrcx1 ht1
+      obtain ⟨post2, hex2, hhalt2, hrax2, _⟩ :=
+        univAead_open_driver_tamper_exec init2 rr wr stackMem2 havoc2 key2 nonce2 aad2 ct2 tag2 habi2 hmem2 hrdx2 hrcx2 ht2
+      rw [← hctLen] at hex2
+      obtain ⟨tr1, hrun1, hlen1⟩ :=
+        univAead_execRALinked_to_ctLogged (childTrace := univAeadDriverChildTrace wr) hex1
+      obtain ⟨tr2, hrun2, _⟩ :=
+        univAead_execRALinked_to_ctLogged (childTrace := univAeadDriverChildTrace wr) hex2
+      obtain ⟨_, htrEq, hobsEq⟩ := univAead_open_driver_ct_site_sound rr wr hsafe1 hsafe2
+        rfl rfl rfl rfl hag hrun1 hrun2 hhalt1 hhalt2
+      exact ⟨post1, post2, tr1, tr2, hrun1, hhalt1, hrax1, hrun2, hhalt2, hrax2,
+        htrEq, hobsEq, hlen1, by omega⟩
+  refine ⟨univAeadOpenDriverCtSite_checked rr wr, hsafe1, hsafe2, hruns, ?_⟩
+  intro n1 n2 x1 x2 ur1 ur2 hr1 hr2 hx1 hx2
+  exact univAead_open_driver_ct_site_sound rr wr hsafe1 hsafe2 rfl rfl rfl rfl hag hr1 hr2 hx1 hx2
+
+/-! ### Constructive Inhabited Non-Vacuity for Whole-Driver CT (`univAead_driver_ct_nonvacuous`) -/
+
+def univAeadAltKeyNat : List Nat := List.replicate 32 0x42
+def univAeadAltNonceNat : List Nat := List.replicate 12 0x24
+def univAeadAltPtNat : List Nat := List.replicate 114 0x5A
+def univAeadAltCtNat : List Nat :=
+  chacha20Xor univAeadAltKeyNat 1 univAeadAltNonceNat univAeadAltPtNat
+def univAeadAltTagNat : List Nat :=
+  poly1305Mac
+    (NobleRfc8439Sem.aeadPoly1305Otk univAeadAltKeyNat univAeadAltNonceNat)
+    (NobleRfc8439Sem.aeadMacData univAeadSunscreenAadNat univAeadAltCtNat)
+def univAeadAltTamperedTagNat : List Nat :=
+  ((univAeadAltTagNat.headD 0 + 1) % 256) :: univAeadAltTagNat.tail
+
+/-- Parametric initial heap memory for 114-byte AEAD `seal` witnesses. -/
+def univAeadParamSealMem0 (key nonce aad pt : List Nat) : Mem :=
+  let m0 : Mem := fun _ => 0x33
+  let m1 := writeNatBytes m0 univAeadSunscreenCtxAddr key
+  let m2 := writeNatBytes m1 (univAeadSunscreenCtxAddr + 32#64) nonce
+  let m3 := writeNatBytes m2 univAeadSunscreenIoAddr pt
+  let aadBlock := aad ++ NobleRfc8439Sem.pad16 aad
+  let m4 := writeNatBytes m3 (univAeadSunscreenIoAddr + 1024#64 - 16#64) aadBlock
+  let tailBlock := NobleRfc8439Sem.pad16 pt ++
+    NobleRfc8439Sem.writeLe64 aad.length ++
+    NobleRfc8439Sem.writeLe64 pt.length
+  writeNatBytes m4 (univAeadSunscreenIoAddr + 1024#64 + 114#64) tailBlock
+
+/-- Parametric initial heap memory for 114-byte AEAD `open` witnesses. -/
+def univAeadParamOpenMem0 (key nonce aad ct tag : List Nat) : Mem :=
+  let m0 : Mem := fun _ => 0x77
+  let m1 := writeNatBytes m0 univAeadSunscreenCtxAddr key
+  let m2 := writeNatBytes m1 (univAeadSunscreenCtxAddr + 32#64) nonce
+  let m3 := writeNatBytes m2 (univAeadSunscreenCtxAddr + 320#64) tag
+  let m4 := writeNatBytes m3 univAeadSunscreenIoAddr ct
+  writeNatBytes m4 (univAeadSunscreenIoAddr + 1024#64 - 16#64)
+    (NobleRfc8439Sem.aeadMacData aad ct)
+
+private theorem univAeadParamSealMem0_pre (key nonce aad pt : List Nat)
+    (hkL : key.length = 32) (hnL : nonce.length = 12) (haL : aad.length = 12) (hpL : pt.length = 114)
+    (hkB : ∀ b ∈ key, b < 256) (hnB : ∀ b ∈ nonce, b < 256)
+    (haB : ∀ b ∈ aad, b < 256) (hpB : ∀ b ∈ pt, b < 256) :
+    UnivAeadSealMemPre univAeadSunscreenCtxAddr univAeadSunscreenIoAddr
+      (univAeadParamSealMem0 key nonce aad pt) key nonce aad pt := by
+  let aadBlock := aad ++ NobleRfc8439Sem.pad16 aad
+  let tailBlock := NobleRfc8439Sem.pad16 pt ++
+    NobleRfc8439Sem.writeLe64 aad.length ++
+    NobleRfc8439Sem.writeLe64 pt.length
+  have habL : aadBlock.length = 16 := by
+    simp [aadBlock, NobleRfc8439Sem.pad16, haL]
+  have htbL : tailBlock.length = 30 := by
+    simp [tailBlock, NobleRfc8439Sem.pad16, NobleRfc8439Sem.writeLe64, NobleRfc8439Sem.writeLe32, hpL]
+  have habB : ∀ b ∈ aadBlock, b < 256 := fun b hb => by
+    rcases List.mem_append.mp hb with h | h
+    · exact haB b h
+    · exact univAead_pad16_lt_256 _ b h
+  have htbB : ∀ b ∈ tailBlock, b < 256 := fun b hb => by
+    simp only [tailBlock, List.mem_append] at hb
+    rcases hb with ((h | h) | h)
+    · exact univAead_pad16_lt_256 _ b h
+    · exact univAead_writeLe64_lt_256 _ b h
+    · exact univAead_writeLe64_lt_256 _ b h
+  unfold UnivAeadSealMemPre
+  refine ⟨hkL, hnL, by rw [haL, hpL]; omega, ?_, ?_, ?_, ?_, ?_⟩
+  · unfold univAeadParamSealMem0
+    rw [readMemBytes_writeNatBytes_disj_univ _ _ _ _ _ (univAead_addr_disj_nat _ _ 32 _ (by decide) (by rw [htbL]; decide) (Or.inl (by decide))),
+        readMemBytes_writeNatBytes_disj_univ _ _ _ _ _ (univAead_addr_disj_nat _ _ 32 _ (by decide) (by rw [habL]; decide) (Or.inl (by decide))),
+        readMemBytes_writeNatBytes_disj_univ _ _ _ _ _ (univAead_addr_disj_nat _ _ 32 _ (by decide) (by rw [hpL]; decide) (Or.inl (by decide))),
+        readMemBytes_writeNatBytes_disj_univ _ _ _ _ _ (univAead_addr_disj_nat _ _ 32 _ (by decide) (by rw [hnL]; decide) (Or.inl (by decide)))]
+    simpa [hkL] using readMemBytes_writeNatBytes_eq (fun _ => 0x33) univAeadSunscreenCtxAddr key (by rw [hkL]; decide) hkB
+  · unfold univAeadParamSealMem0
+    rw [readMemBytes_writeNatBytes_disj_univ _ _ _ _ _ (univAead_addr_disj_nat _ _ 12 _ (by decide) (by rw [htbL]; decide) (Or.inl (by decide))),
+        readMemBytes_writeNatBytes_disj_univ _ _ _ _ _ (univAead_addr_disj_nat _ _ 12 _ (by decide) (by rw [habL]; decide) (Or.inl (by decide))),
+        readMemBytes_writeNatBytes_disj_univ _ _ _ _ _ (univAead_addr_disj_nat _ _ 12 _ (by decide) (by rw [hpL]; decide) (Or.inl (by decide)))]
+    simpa [hnL] using readMemBytes_writeNatBytes_eq _ (univAeadSunscreenCtxAddr + 32#64) nonce (by rw [hnL]; decide) hnB
+  · unfold univAeadParamSealMem0
+    rw [readMemBytes_writeNatBytes_disj_univ _ _ _ _ _ (univAead_addr_disj_nat _ _ _ _ (by rw [hpL]; decide) (by rw [htbL]; decide) (Or.inl (by rw [hpL]; decide))),
+        readMemBytes_writeNatBytes_disj_univ _ _ _ _ _ (univAead_addr_disj_nat _ _ _ _ (by rw [hpL]; decide) (by rw [habL]; decide) (Or.inl (by rw [hpL]; decide)))]
+    exact readMemBytes_writeNatBytes_eq _ univAeadSunscreenIoAddr pt (by rw [hpL]; decide) hpB
+  · unfold univAeadParamSealMem0
+    have haP : ((aad.length + 15) / 16) * 16 = 16 := by rw [haL]
+    rw [haP,
+        readMemBytes_writeNatBytes_disj_univ _ _ _ _ _ (univAead_addr_disj_nat _ _ 16 _ (by decide) (by rw [htbL]; decide) (Or.inl (by decide)))]
+    simpa [habL] using readMemBytes_writeNatBytes_eq _ (univAeadSunscreenIoAddr + 1024#64 - 16#64) aadBlock (by rw [habL]; decide) habB
+  · unfold univAeadParamSealMem0
+    have hlenT : ((pt.length + 15) / 16) * 16 - pt.length + 16 = tailBlock.length := by rw [hpL, htbL]
+    have hpt114 : BitVec.ofNat 64 pt.length = 114#64 := by rw [hpL]
+    rw [hlenT, hpt114]
+    exact readMemBytes_writeNatBytes_eq _ (univAeadSunscreenIoAddr + 1024#64 + 114#64) tailBlock (by rw [htbL]; decide) htbB
+
+private theorem univAeadParamOpenMem0_pre (key nonce aad ct tag : List Nat)
+    (hkL : key.length = 32) (hnL : nonce.length = 12) (haL : aad.length = 12)
+    (hctL : ct.length = 114) (htagL : tag.length = 16)
+    (hkB : ∀ b ∈ key, b < 256) (hnB : ∀ b ∈ nonce, b < 256)
+    (haB : ∀ b ∈ aad, b < 256) (hctB : ∀ b ∈ ct, b < 256) (htagB : ∀ b ∈ tag, b < 256) :
+    UnivAeadOpenMemPre univAeadSunscreenCtxAddr univAeadSunscreenIoAddr
+      (univAeadParamOpenMem0 key nonce aad ct tag) key nonce aad ct tag := by
+  have hmL : (NobleRfc8439Sem.aeadMacData aad ct).length = 160 := by
+    rw [poly1305MacData_len, haL, hctL]
+  have hmB : ∀ b ∈ NobleRfc8439Sem.aeadMacData aad ct, b < 256 :=
+    univAead_aeadMacData_lt_256 haB hctB
+  unfold UnivAeadOpenMemPre
+  refine ⟨hkL, hnL, htagL, by rw [haL, hctL]; omega, ?_, ?_, ?_, ?_, ?_⟩
+  · unfold univAeadParamOpenMem0
+    rw [readMemBytes_writeNatBytes_disj_univ _ _ _ _ _ (univAead_addr_disj_nat _ _ 32 _ (by decide) (by rw [hmL]; decide) (Or.inl (by decide))),
+        readMemBytes_writeNatBytes_disj_univ _ _ _ _ _ (univAead_addr_disj_nat _ _ 32 _ (by decide) (by rw [hctL]; decide) (Or.inl (by decide))),
+        readMemBytes_writeNatBytes_disj_univ _ _ _ _ _ (univAead_addr_disj_nat _ _ 32 _ (by decide) (by rw [htagL]; decide) (Or.inl (by decide))),
+        readMemBytes_writeNatBytes_disj_univ _ _ _ _ _ (univAead_addr_disj_nat _ _ 32 _ (by decide) (by rw [hnL]; decide) (Or.inl (by decide)))]
+    simpa [hkL] using readMemBytes_writeNatBytes_eq (fun _ => 0x77) univAeadSunscreenCtxAddr key (by rw [hkL]; decide) hkB
+  · unfold univAeadParamOpenMem0
+    rw [readMemBytes_writeNatBytes_disj_univ _ _ _ _ _ (univAead_addr_disj_nat _ _ 12 _ (by decide) (by rw [hmL]; decide) (Or.inl (by decide))),
+        readMemBytes_writeNatBytes_disj_univ _ _ _ _ _ (univAead_addr_disj_nat _ _ 12 _ (by decide) (by rw [hctL]; decide) (Or.inl (by decide))),
+        readMemBytes_writeNatBytes_disj_univ _ _ _ _ _ (univAead_addr_disj_nat _ _ 12 _ (by decide) (by rw [htagL]; decide) (Or.inl (by decide)))]
+    simpa [hnL] using readMemBytes_writeNatBytes_eq _ (univAeadSunscreenCtxAddr + 32#64) nonce (by rw [hnL]; decide) hnB
+  · unfold univAeadParamOpenMem0
+    rw [readMemBytes_writeNatBytes_disj_univ _ _ _ _ _ (univAead_addr_disj_nat _ _ 16 _ (by decide) (by rw [hmL]; decide) (Or.inl (by decide))),
+        readMemBytes_writeNatBytes_disj_univ _ _ _ _ _ (univAead_addr_disj_nat _ _ 16 _ (by decide) (by rw [hctL]; decide) (Or.inl (by decide)))]
+    simpa [htagL] using readMemBytes_writeNatBytes_eq _ (univAeadSunscreenCtxAddr + 320#64) tag (by rw [htagL]; decide) htagB
+  · unfold univAeadParamOpenMem0
+    rw [hctL,
+        readMemBytes_writeNatBytes_disj_univ _ _ _ _ _ (univAead_addr_disj_nat _ _ 114 _ (by decide) (by rw [hmL]; decide) (Or.inl (by decide)))]
+    simpa [hctL] using readMemBytes_writeNatBytes_eq _ univAeadSunscreenIoAddr ct (by rw [hctL]; decide) hctB
+  · unfold univAeadParamOpenMem0
+    have haP : ((aad.length + 15) / 16) * 16 = 16 := by rw [haL]
+    have hcP : ((ct.length + 15) / 16) * 16 = 128 := by rw [hctL]
+    rw [haP, hcP]
+    simpa [hmL] using readMemBytes_writeNatBytes_eq _ (univAeadSunscreenIoAddr + 1024#64 - 16#64)
+      (NobleRfc8439Sem.aeadMacData aad ct) (by rw [hmL]; decide) hmB
+
+/-- **Constructive Inhabited Non-Vacuity for Whole-Driver CT (`univAead_driver_ct_nonvacuous`)**:
+Witnesses concrete halting `c.Checked` + `c.Safe` + `c.Run` + `halted = true` + `tr1 = tr2` +
+`tr1.length > 0` on the exact 1,586 B `univAeadLinkedImage` across ALL THREE regimes under two
+genuinely distinct secret keys/nonces/plaintexts (RFC 8439 §2.8.2 Sunscreen vs distinct alternate
+secret vector, under two distinct poisoned stacks `0xA5` / `0x3C` and two independent adversarial
+havoc schedules `havoc1` / `havoc2` — ZERO uninstantiated hypotheses!):
+1. **Valid `seal`** (`univAeadSealDriverBytes` @ `1155`, 45 steps, `tr1 = tr2`, `tr1.length > 0`).
+2. **Valid `open`** (`univAeadOpenDriverBytes` @ `1308`, `verdict = false`, 63 steps, `tr1 = tr2`, `tr1.length > 0`).
+3. **1-Bit Tampered `open`** (`univAeadOpenDriverBytes` @ `1308`, `verdict = true`, 630 steps, `rax = -33#64`, `tr1 = tr2`, `tr1.length > 0`). -/
+theorem univAead_driver_ct_nonvacuous (havoc1 havoc2 : RAHavoc) :
+    let cS := univAeadSealDriverCtSite univAeadSunscreenRanges univAeadSunscreenRanges
+    let cO := univAeadOpenDriverCtSite univAeadSunscreenRanges univAeadSunscreenRanges
+    univAeadSunscreenKeyNat ≠ univAeadAltKeyNat ∧
+    univAeadSunscreenPtNat ≠ univAeadAltPtNat ∧
+    -- 1. Valid `seal` witness (two distinct secret keys & plaintexts -> identical trace, len > 0)
+    (let stS1 : RALinkedState :=
+       { mkInitialRAState (univAeadSunscreenInitState univAeadSunscreenSealMem0) 120 (fun _ => 0xA5) with pc := offUnivAeadSeal }
+     let stS2 : RALinkedState :=
+       { mkInitialRAState (univAeadSunscreenInitState
+           (univAeadParamSealMem0 univAeadAltKeyNat univAeadAltNonceNat univAeadSunscreenAadNat univAeadAltPtNat))
+           120 (fun _ => 0x3C) with pc := offUnivAeadSeal }
+     cS.Checked ∧ cS.Safe false havoc1 stS1 ∧ cS.Safe false havoc2 stS2 ∧
+     ∃ post1 post2 tr1 tr2,
+       cS.Run havoc1 45 stS1 post1 tr1 ∧ post1.halted = true ∧ post1.regs .rax = 0#64 ∧
+       cS.Run havoc2 45 stS2 post2 tr2 ∧ post2.halted = true ∧ post2.regs .rax = 0#64 ∧
+       tr1 = tr2 ∧ tr1.length > 0) ∧
+    -- 2. Valid `open` witness (two distinct secret keys & ciphertexts -> identical trace, len > 0)
+    (let stV1 : RALinkedState :=
+       { mkInitialRAState (univAeadSunscreenInitState (univAeadSunscreenOpenMem0 univAeadSunscreenCtNat univAeadSunscreenTagNat))
+           120 (fun _ => 0xA5) with pc := offUnivAeadOpen }
+     let stV2 : RALinkedState :=
+       { mkInitialRAState (univAeadSunscreenInitState
+           (univAeadParamOpenMem0 univAeadAltKeyNat univAeadAltNonceNat univAeadSunscreenAadNat univAeadAltCtNat univAeadAltTagNat))
+           120 (fun _ => 0x3C) with pc := offUnivAeadOpen }
+     cO.Checked ∧ cO.Safe false havoc1 stV1 ∧ cO.Safe false havoc2 stV2 ∧
+     ∃ post1 post2 tr1 tr2,
+       cO.Run havoc1 63 stV1 post1 tr1 ∧ post1.halted = true ∧ post1.regs .rax = 0#64 ∧
+       cO.Run havoc2 63 stV2 post2 tr2 ∧ post2.halted = true ∧ post2.regs .rax = 0#64 ∧
+       tr1 = tr2 ∧ tr1.length > 0) ∧
+    -- 3. 1-bit tampered `open` witness (Sunscreen 1-bit tampered ct vs alt tampered tag -> identical trace, len > 0)
+    (let stT1 : RALinkedState :=
+       { mkInitialRAState (univAeadSunscreenInitState (univAeadSunscreenOpenMem0 univAeadSunscreenTamperedCtNat univAeadSunscreenTagNat))
+           120 (fun _ => 0xA5) with pc := offUnivAeadOpen }
+     let stT2 : RALinkedState :=
+       { mkInitialRAState (univAeadSunscreenInitState
+           (univAeadParamOpenMem0 univAeadAltKeyNat univAeadAltNonceNat univAeadSunscreenAadNat univAeadAltCtNat univAeadAltTamperedTagNat))
+           120 (fun _ => 0x3C) with pc := offUnivAeadOpen }
+     cO.Checked ∧ cO.Safe true havoc1 stT1 ∧ cO.Safe true havoc2 stT2 ∧
+     ∃ post1 post2 tr1 tr2,
+       cO.Run havoc1 630 stT1 post1 tr1 ∧ post1.halted = true ∧ post1.regs .rax = 0xffffffffffffffdf#64 ∧
+       cO.Run havoc2 630 stT2 post2 tr2 ∧ post2.halted = true ∧ post2.regs .rax = 0xffffffffffffffdf#64 ∧
+       tr1 = tr2 ∧ tr1.length > 0) := by
+  dsimp only
+  have hkeyNe : univAeadSunscreenKeyNat ≠ univAeadAltKeyNat := by decide
+  have hptNe : univAeadSunscreenPtNat ≠ univAeadAltPtNat := by decide
+  have haltKeyB : ∀ b ∈ univAeadAltKeyNat, b < 256 := fun b hb => by
+    have := List.eq_of_mem_replicate hb; omega
+  have haltNonceB : ∀ b ∈ univAeadAltNonceNat, b < 256 := fun b hb => by
+    have := List.eq_of_mem_replicate hb; omega
+  have haltPtB : ∀ b ∈ univAeadAltPtNat, b < 256 := fun b hb => by
+    have := List.eq_of_mem_replicate hb; omega
+  have haltCtL : univAeadAltCtNat.length = 114 := by
+    unfold univAeadAltCtNat; rw [chacha20Xor_len_univ]; rfl
+  have haltTagL : univAeadAltTagNat.length = 16 := poly1305Mac_len_univ _ _
+  have haltCtB : ∀ b ∈ univAeadAltCtNat, b < 256 := chacha20Xor_lt_256_univ _ _ _ _
+  have haltTagB : ∀ b ∈ univAeadAltTagNat, b < 256 := poly1305Mac_lt_256_univ _ _
+  have haltTampL : univAeadAltTamperedTagNat.length = 16 := by
+    unfold univAeadAltTamperedTagNat
+    cases ht : univAeadAltTagNat with
+    | nil => rw [ht] at haltTagL; cases haltTagL
+    | cons x xs =>
+      rw [ht] at haltTagL
+      simp only [List.tail_cons, List.length_cons] at haltTagL ⊢
+      exact haltTagL
+  have haltTampB : ∀ b ∈ univAeadAltTamperedTagNat, b < 256 := by
+    intro b hb
+    unfold univAeadAltTamperedTagNat at hb
+    rcases List.mem_cons.mp hb with rfl | htl
+    · exact Nat.mod_lt _ (by omega)
+    · exact haltTagB b (List.mem_of_mem_tail htl)
+  have haltTampNe : univAeadAltTagNat ≠ univAeadAltTamperedTagNat := by
+    unfold univAeadAltTamperedTagNat
+    cases ht : univAeadAltTagNat with
+    | nil => rw [ht] at haltTagL; cases haltTagL
+    | cons x xs =>
+      intro heq
+      have hxLt : x < 256 := haltTagB x (by rw [ht]; exact List.Mem.head _)
+      simp only [List.headD_cons, List.tail_cons, List.cons.injEq] at heq
+      omega
+  have hsunTagEq :
+      poly1305Mac (NobleRfc8439Sem.aeadPoly1305Otk univAeadSunscreenKeyNat univAeadSunscreenNonceNat)
+        (NobleRfc8439Sem.aeadMacData univAeadSunscreenAadNat univAeadSunscreenCtNat) =
+      univAeadSunscreenTagNat := by
+    have h := univAead_sunscreen_rfc8439_eq
+    unfold NobleRfc8439Sem.aeadSeal NobleRfc8439Sem.aeadTag at h
+    simp only [Prod.mk.injEq] at h
+    rw [← h.1, h.2]
+  have hsunTampNe :
+      poly1305Mac (NobleRfc8439Sem.aeadPoly1305Otk univAeadSunscreenKeyNat univAeadSunscreenNonceNat)
+        (NobleRfc8439Sem.aeadMacData univAeadSunscreenAadNat univAeadSunscreenTamperedCtNat) ≠
+      univAeadSunscreenTagNat := by
+    intro heq
+    have h0 := congrArg (fun xs => xs.head?) heq
+    have hne : (poly1305Mac (NobleRfc8439Sem.aeadPoly1305Otk univAeadSunscreenKeyNat univAeadSunscreenNonceNat)
+        (NobleRfc8439Sem.aeadMacData univAeadSunscreenAadNat univAeadSunscreenTamperedCtNat)).head? ≠
+        univAeadSunscreenTagNat.head? := by decide
+    exact hne h0
+  have htctB : ∀ b ∈ univAeadSunscreenTamperedCtNat, b < 256 := by
+    have hall : univAeadSunscreenTamperedCtNat.all (fun b => decide (b < 256)) = true := rfl
+    intro b hb; exact of_decide_eq_true (List.all_eq_true.mp hall b hb)
+  have hctEqFalse : ∀ (a b : List Nat), a ≠ b → NobleRfc8439Sem.ctTagEq a b = false := by
+    intro a b hne
+    cases h : NobleRfc8439Sem.ctTagEq a b with
+    | false => rfl
+    | true => exact absurd ((NobleRfc8439Sem.ctTagEq_iff_eq a b).mp h) hne
+  refine ⟨hkeyNe, hptNe, ?_, ?_, ?_⟩
+  · -- 1. Valid `seal` CT non-vacuity
+    have hS := univAead_seal_driver_ct_noninterference
+      (univAeadSunscreenInitState univAeadSunscreenSealMem0)
+      (univAeadSunscreenInitState (univAeadParamSealMem0 univAeadAltKeyNat univAeadAltNonceNat univAeadSunscreenAadNat univAeadAltPtNat))
+      univAeadSunscreenRanges univAeadSunscreenRanges (fun _ => 0xA5) (fun _ => 0x3C) havoc1 havoc2
+      univAeadSunscreenKeyNat univAeadSunscreenNonceNat univAeadSunscreenAadNat univAeadSunscreenPtNat
+      univAeadAltKeyNat univAeadAltNonceNat univAeadSunscreenAadNat univAeadAltPtNat
+      univAeadSunscreen_abiPre rfl rfl rfl rfl rfl rfl rfl rfl rfl
+      univAeadSunscreenSealMem0_pre
+      (univAeadParamSealMem0_pre _ _ _ _ rfl rfl rfl rfl haltKeyB haltNonceB (univAead_map_u8_lt_256 _) haltPtB)
+    rcases hS with ⟨hchk, hs1, hs2, ⟨p1, p2, tr1, tr2, hr1, hh1, hrax1, hr2, hh2, hrax2, htrEq, _, _, hpos⟩, _⟩
+    exact ⟨hchk, hs1, hs2, p1, p2, tr1, tr2, hr1, hh1, hrax1, hr2, hh2, hrax2, htrEq, hpos⟩
+  · -- 2. Valid `open` CT non-vacuity
+    have hV := univAead_open_driver_ct_noninterference
+      (univAeadSunscreenInitState (univAeadSunscreenOpenMem0 univAeadSunscreenCtNat univAeadSunscreenTagNat))
+      (univAeadSunscreenInitState (univAeadParamOpenMem0 univAeadAltKeyNat univAeadAltNonceNat univAeadSunscreenAadNat univAeadAltCtNat univAeadAltTagNat))
+      univAeadSunscreenRanges univAeadSunscreenRanges (fun _ => 0xA5) (fun _ => 0x3C) havoc1 havoc2
+      univAeadSunscreenKeyNat univAeadSunscreenNonceNat univAeadSunscreenAadNat univAeadSunscreenCtNat univAeadSunscreenTagNat
+      univAeadAltKeyNat univAeadAltNonceNat univAeadSunscreenAadNat univAeadAltCtNat univAeadAltTagNat
+      false univAeadSunscreen_abiPre rfl rfl rfl rfl (by rw [haltCtL]; rfl) rfl rfl rfl (by rw [haltCtL]; rfl)
+      (univAeadSunscreenOpenMem0_pre _ _ rfl rfl (univAead_map_u8_lt_256 _) (univAead_map_u8_lt_256 _))
+      (univAeadParamOpenMem0_pre _ _ _ _ _ rfl rfl rfl haltCtL haltTagL haltKeyB haltNonceB (univAead_map_u8_lt_256 _) haltCtB haltTagB)
+      ((NobleRfc8439Sem.ctTagEq_iff_eq _ _).mpr hsunTagEq)
+      ((NobleRfc8439Sem.ctTagEq_iff_eq _ _).mpr rfl)
+    rcases hV with ⟨hchk, hs1, hs2, ⟨p1, p2, tr1, tr2, hr1, hh1, hrax1, hr2, hh2, hrax2, htrEq, _, _, hpos⟩, _⟩
+    exact ⟨hchk, hs1, hs2, p1, p2, tr1, tr2, hr1, hh1, hrax1, hr2, hh2, hrax2, htrEq, hpos⟩
+  · -- 3. 1-bit tampered `open` CT non-vacuity
+    have hT := univAead_open_driver_ct_noninterference
+      (univAeadSunscreenInitState (univAeadSunscreenOpenMem0 univAeadSunscreenTamperedCtNat univAeadSunscreenTagNat))
+      (univAeadSunscreenInitState (univAeadParamOpenMem0 univAeadAltKeyNat univAeadAltNonceNat univAeadSunscreenAadNat univAeadAltCtNat univAeadAltTamperedTagNat))
+      univAeadSunscreenRanges univAeadSunscreenRanges (fun _ => 0xA5) (fun _ => 0x3C) havoc1 havoc2
+      univAeadSunscreenKeyNat univAeadSunscreenNonceNat univAeadSunscreenAadNat univAeadSunscreenTamperedCtNat univAeadSunscreenTagNat
+      univAeadAltKeyNat univAeadAltNonceNat univAeadSunscreenAadNat univAeadAltCtNat univAeadAltTamperedTagNat
+      true univAeadSunscreen_abiPre rfl rfl rfl rfl (by rw [haltCtL]; rfl) rfl rfl rfl (by rw [haltCtL]; rfl)
+      (univAeadSunscreenOpenMem0_pre _ _ rfl rfl htctB (univAead_map_u8_lt_256 _))
+      (univAeadParamOpenMem0_pre _ _ _ _ _ rfl rfl rfl haltCtL haltTampL haltKeyB haltNonceB (univAead_map_u8_lt_256 _) haltCtB haltTampB)
+      (hctEqFalse _ _ hsunTampNe)
+      (hctEqFalse _ _ haltTampNe)
+    rcases hT with ⟨hchk, hs1, hs2, ⟨p1, p2, tr1, tr2, hr1, hh1, hrax1, hr2, hh2, hrax2, htrEq, _, _, hpos⟩, _⟩
+    exact ⟨hchk, hs1, hs2, p1, p2, tr1, tr2, hr1, hh1, hrax1, hr2, hh2, hrax2, htrEq, hpos⟩
+
+/-- **Unified Master Compositional Constant-Time Theorem (`aead_universal_ct_noninterference`)**:
+Proves whole-driver instruction-derived constant-time non-interference directly on the exact
+1,586 B `univAeadLinkedImage` (`univAeadSealDriverBytes` 153 B @ `1155` + `univAeadOpenDriverBytes`
+278 B @ `1308`) with ZERO uninhabitable call-pre hypotheses and constructive inhabited non-vacuity:
+1. Whole-driver `univAeadSealDriverCtSite` compositional CT (`verdictPcs = []`, ZERO extra hypotheses).
+2. Whole-driver `univAeadOpenDriverCtSite` compositional CT (`verdictPcs = [176]`, ZERO `hCtVerifyCallPre`).
+3. Universal concrete-input whole-driver `seal` & `open` CT non-interference (`c.Safe` + halting `c.Run` + `tr1 = tr2` + `tr1.length > 0`).
+4. Constructive inhabited RFC 8439 §2.8.2 Sunscreen non-vacuity (`univAead_driver_ct_nonvacuous`) across valid seal, valid open, and 1-bit tampered open.
+5. Instruction-derived `CalleeLeakageContractHolds` for ALL 3 native crypto kernels (`chacha20SimdBytes`, `poly1305FastBytes`, `aeadCtVerifyBytes`). -/
+theorem aead_universal_ct_noninterference (rr wr : List MemRange) :
+    -- 1. Whole-driver `CtSite` compositional CT for `univAeadSealDriverBytes` (153 B @ 1155)
+    ((univAeadSealDriverCtSite rr wr).Checked ∧
+     ∀ {bit : Bool} {h g : RAHavoc} {a b x y : RALinkedState} {tr ur : List CtLeakEvent} {n m : Nat},
+       (univAeadSealDriverCtSite rr wr).Safe bit h a → (univAeadSealDriverCtSite rr wr).Safe bit g b →
+       a.pc = offUnivAeadSeal → b.pc = offUnivAeadSeal →
+       a.halted = false → b.halted = false →
+       CtTaintAgree univAeadDriverEntryTaint a b →
+       (univAeadSealDriverCtSite rr wr).Run h n a x tr →
+       (univAeadSealDriverCtSite rr wr).Run g m b y ur →
+       x.halted = true → y.halted = true →
+       n = m ∧ tr = ur ∧
+       (univAeadDriverInstrObserver wr).observeTrace tr =
+       (univAeadDriverInstrObserver wr).observeTrace ur) ∧
+    -- 2. Whole-driver `CtSite` compositional CT for `univAeadOpenDriverBytes` (278 B @ 1308, ZERO extra call-pre)
+    ((univAeadOpenDriverCtSite rr wr).Checked ∧
+     ∀ {bit : Bool} {h g : RAHavoc} {a b x y : RALinkedState} {tr ur : List CtLeakEvent} {n m : Nat},
+       (univAeadOpenDriverCtSite rr wr).Safe bit h a → (univAeadOpenDriverCtSite rr wr).Safe bit g b →
+       a.pc = offUnivAeadOpen → b.pc = offUnivAeadOpen →
+       a.halted = false → b.halted = false →
+       CtTaintAgree univAeadDriverEntryTaint a b →
+       (univAeadOpenDriverCtSite rr wr).Run h n a x tr →
+       (univAeadOpenDriverCtSite rr wr).Run g m b y ur →
+       x.halted = true → y.halted = true →
+       n = m ∧ tr = ur ∧
+       (univAeadDriverInstrObserver wr).observeTrace tr =
+       (univAeadDriverInstrObserver wr).observeTrace ur) ∧
+    -- 3. Constructive inhabited non-vacuity on `univAeadLinkedImage` across valid seal, valid open, and 1-bit tampered open
+    (∀ havoc1 havoc2 : RAHavoc,
+      let cS := univAeadSealDriverCtSite univAeadSunscreenRanges univAeadSunscreenRanges
+      let cO := univAeadOpenDriverCtSite univAeadSunscreenRanges univAeadSunscreenRanges
+      univAeadSunscreenKeyNat ≠ univAeadAltKeyNat ∧
+      univAeadSunscreenPtNat ≠ univAeadAltPtNat ∧
+      (let stS1 : RALinkedState :=
+         { mkInitialRAState (univAeadSunscreenInitState univAeadSunscreenSealMem0) 120 (fun _ => 0xA5) with pc := offUnivAeadSeal }
+       let stS2 : RALinkedState :=
+         { mkInitialRAState (univAeadSunscreenInitState
+             (univAeadParamSealMem0 univAeadAltKeyNat univAeadAltNonceNat univAeadSunscreenAadNat univAeadAltPtNat))
+             120 (fun _ => 0x3C) with pc := offUnivAeadSeal }
+       cS.Checked ∧ cS.Safe false havoc1 stS1 ∧ cS.Safe false havoc2 stS2 ∧
+       ∃ post1 post2 tr1 tr2,
+         cS.Run havoc1 45 stS1 post1 tr1 ∧ post1.halted = true ∧ post1.regs .rax = 0#64 ∧
+         cS.Run havoc2 45 stS2 post2 tr2 ∧ post2.halted = true ∧ post2.regs .rax = 0#64 ∧
+         tr1 = tr2 ∧ tr1.length > 0) ∧
+      (let stV1 : RALinkedState :=
+         { mkInitialRAState (univAeadSunscreenInitState (univAeadSunscreenOpenMem0 univAeadSunscreenCtNat univAeadSunscreenTagNat))
+             120 (fun _ => 0xA5) with pc := offUnivAeadOpen }
+       let stV2 : RALinkedState :=
+         { mkInitialRAState (univAeadSunscreenInitState
+             (univAeadParamOpenMem0 univAeadAltKeyNat univAeadAltNonceNat univAeadSunscreenAadNat univAeadAltCtNat univAeadAltTagNat))
+             120 (fun _ => 0x3C) with pc := offUnivAeadOpen }
+       cO.Checked ∧ cO.Safe false havoc1 stV1 ∧ cO.Safe false havoc2 stV2 ∧
+       ∃ post1 post2 tr1 tr2,
+         cO.Run havoc1 63 stV1 post1 tr1 ∧ post1.halted = true ∧ post1.regs .rax = 0#64 ∧
+         cO.Run havoc2 63 stV2 post2 tr2 ∧ post2.halted = true ∧ post2.regs .rax = 0#64 ∧
+         tr1 = tr2 ∧ tr1.length > 0) ∧
+      (let stT1 : RALinkedState :=
+         { mkInitialRAState (univAeadSunscreenInitState (univAeadSunscreenOpenMem0 univAeadSunscreenTamperedCtNat univAeadSunscreenTagNat))
+             120 (fun _ => 0xA5) with pc := offUnivAeadOpen }
+       let stT2 : RALinkedState :=
+         { mkInitialRAState (univAeadSunscreenInitState
+             (univAeadParamOpenMem0 univAeadAltKeyNat univAeadAltNonceNat univAeadSunscreenAadNat univAeadAltCtNat univAeadAltTamperedTagNat))
+             120 (fun _ => 0x3C) with pc := offUnivAeadOpen }
+       cO.Checked ∧ cO.Safe true havoc1 stT1 ∧ cO.Safe true havoc2 stT2 ∧
+       ∃ post1 post2 tr1 tr2,
+         cO.Run havoc1 630 stT1 post1 tr1 ∧ post1.halted = true ∧ post1.regs .rax = 0xffffffffffffffdf#64 ∧
+         cO.Run havoc2 630 stT2 post2 tr2 ∧ post2.halted = true ∧ post2.regs .rax = 0xffffffffffffffdf#64 ∧
+         tr1 = tr2 ∧ tr1.length > 0)) ∧
+    -- 4. Instruction-derived `CalleeLeakageContractHolds` for ALL 3 native crypto kernels
+    (CalleeLeakageContractHolds (univAeadDriverInstrObserver wr) univAeadChaChaCallee univAeadChaChaLeakageContract ∧
+     CalleeLeakageContractHolds (univAeadDriverInstrObserver wr) univAeadPolyCallee univAeadPolyLeakageContract ∧
+     CalleeLeakageContractHolds (univAeadDriverInstrObserver wr) univAeadCtVerifyCallee (univAeadDriverCtVerifyLeakageContract wr)) :=
+  ⟨⟨univAeadSealDriverCtSite_checked rr wr, fun sa sb aa bb la lb ag ra rb hx hy =>
+      univAead_seal_driver_ct_site_sound rr wr sa sb aa bb la lb ag ra rb hx hy⟩,
+   ⟨univAeadOpenDriverCtSite_checked rr wr, fun sa sb aa bb la lb ag ra rb hx hy =>
+      univAead_open_driver_ct_site_sound rr wr sa sb aa bb la lb ag ra rb hx hy⟩,
+   univAead_driver_ct_nonvacuous,
+   univAeadDriverChaChaContract_holds wr,
+   univAeadDriverPolyContract_holds wr,
+   univAeadDriverCtVerifyContract_holds wr⟩
+
 /-- Real 65-byte decoded x86-64 **non-constant-time early-exit** 16-byte tag-compare binary:
 exits immediately at PC 18 (`jccRel32 .ne +30 -> PC 54`) if qword 0 differs, instead of
 comparing both qwords unconditionally. Used as Fail-Closed Counterexample #2! -/
@@ -10374,9 +12202,15 @@ theorem neg_early_exit_tag_cmp_violates_ct :
 #print axioms aead_open_tamper_zero_wipe_universal
 #print axioms aead_universal_linked_execution_sound
 #print axioms aead_universal_ct_noninterference
+#print axioms univAead_seal_driver_ct_noninterference
+#print axioms univAead_open_driver_ct_noninterference
+#print axioms univAead_driver_ct_nonvacuous
 #print axioms univAeadChaChaLeakageContract_holds
 #print axioms univAeadPolyLeakageContract_holds
 #print axioms univAeadCtVerifyLeakageContract_holds
+#print axioms univAeadDriverChaChaContract_holds
+#print axioms univAeadDriverPolyContract_holds
+#print axioms univAeadDriverCtVerifyContract_holds
 #print axioms aead_universal_nonvacuous
 #print axioms neg_aead_1bit_ct_tamper_zero_wipe
 #print axioms neg_early_exit_tag_cmp_violates_ct
