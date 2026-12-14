@@ -11,10 +11,21 @@
 //! - Zero `serde`, zero POSIX/OS/filesystem calls, zero `#[allow(...)]`, zero `..` wildcards,
 //!   zero raw `bool` parameters.
 
-use alloc::vec::Vec;
+use alloc::{
+    collections::BTreeMap,
+    format,
+    string::{String, ToString},
+    vec,
+    vec::Vec,
+};
+use core::fmt;
 
+use crate::lean_kernel_nostd::{check_export_dag_kernel, KernelCheckLimits, NoStdKernelError};
 use crate::npkg_core::{
     verify_npkg_container_bytes, NpkgContainerView, NpkgCoreAuth, NpkgCoreError,
+};
+use crate::option_b_dag::{
+    audit_option_b_export_nostd, NoStdOptionBBinding, OptionBNoStdError,
 };
 use crate::pqc_lms::{
     shake256, verify_hss_signature, verify_lms_signature, HssPublicKey, HssSignature, LmsError,
@@ -149,6 +160,585 @@ pub trait MonotonicClockPort {
     fn now_secs(&self) -> u64;
 }
 
+// ============================================================================
+// Zero-POSIX Option B Proof Kernel, W^X Executable Memory & Sandbox Ports
+// ============================================================================
+
+/// Identifier stamped into [`CheckedExportReceipt`] when verified by [`NoStdLeanKernel`].
+pub const NOSTD_LEAN_KERNEL_ID: &str = "noble-nostd-lean435-kernel/v1";
+
+/// Denial code emitted by [`DisabledSandboxPort`] in bare-metal `#![no_std]` environments.
+pub const E_SANDBOX_DISABLED_IN_NOSTD: &str = "E_SANDBOX_DISABLED_IN_NOSTD";
+
+/// Denial code: zero-length executable region allocation rejected.
+pub const E_EXEC_MEM_ZERO_SIZE: &str = "E_EXEC_MEM_ZERO_SIZE";
+/// Denial code: simulated W^X executable memory pool capacity exceeded.
+pub const E_EXEC_MEM_CAPACITY_EXCEEDED: &str = "E_EXEC_MEM_CAPACITY_EXCEEDED";
+/// Denial code: unknown executable region handle.
+pub const E_EXEC_MEM_UNKNOWN_REGION: &str = "E_EXEC_MEM_UNKNOWN_REGION";
+/// Denial code: attempted write to a sealed `RxClean` executable region (W^X violation).
+pub const E_EXEC_MEM_WRITE_TO_RX_FORBIDDEN: &str = "E_EXEC_MEM_WRITE_TO_RX_FORBIDDEN";
+/// Denial code: write slice out of allocated region bounds.
+pub const E_EXEC_MEM_OUT_OF_BOUNDS: &str = "E_EXEC_MEM_OUT_OF_BOUNDS";
+/// Denial code: attempted to seal a region already in `RxClean` state.
+pub const E_EXEC_MEM_ALREADY_SEALED: &str = "E_EXEC_MEM_ALREADY_SEALED";
+
+/// Fail-closed error returned by [`ProofKernelPort`] implementations.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProofKernelError {
+    OptionBAudit(OptionBNoStdError),
+    KernelCheck(NoStdKernelError),
+    Sandbox(ZeroTrustSandboxError),
+}
+
+impl ProofKernelError {
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::OptionBAudit(e) => e.code,
+            Self::KernelCheck(e) => e.code,
+            Self::Sandbox(e) => e.code,
+        }
+    }
+}
+
+impl fmt::Display for ProofKernelError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::OptionBAudit(e) => write!(f, "{e}"),
+            Self::KernelCheck(e) => write!(f, "{e}"),
+            Self::Sandbox(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl From<OptionBNoStdError> for ProofKernelError {
+    fn from(err: OptionBNoStdError) -> Self {
+        Self::OptionBAudit(err)
+    }
+}
+
+impl From<NoStdKernelError> for ProofKernelError {
+    fn from(err: NoStdKernelError) -> Self {
+        Self::KernelCheck(err)
+    }
+}
+
+impl From<ZeroTrustSandboxError> for ProofKernelError {
+    fn from(err: ZeroTrustSandboxError) -> Self {
+        Self::Sandbox(err)
+    }
+}
+
+/// Sealed proof-verification receipt minted ONLY after BOTH `option_b_dag` C1 AST/DAG audit
+/// AND `lean_kernel_nostd` CIC kernel typechecking succeed.
+///
+/// Private fields, private constructor, ZERO `Deserialize`, ZERO `Default`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckedExportReceipt {
+    export_blake3: [u8; 32],
+    theorem_name: String,
+    theorem_type_blake3: [u8; 32],
+    format_version: String,
+    checked_decls: usize,
+    checked_theorems: usize,
+    checked_defs: usize,
+    verified_base_decls: usize,
+    value_bound_defs: usize,
+    axioms: Vec<String>,
+    steps_used: u64,
+    expr_nodes_allocated: usize,
+    kernel_id: &'static str,
+}
+
+impl CheckedExportReceipt {
+    pub const fn export_blake3(&self) -> [u8; 32] {
+        self.export_blake3
+    }
+
+    pub fn theorem_name(&self) -> &str {
+        &self.theorem_name
+    }
+
+    pub const fn theorem_type_blake3(&self) -> [u8; 32] {
+        self.theorem_type_blake3
+    }
+
+    pub fn format_version(&self) -> &str {
+        &self.format_version
+    }
+
+    pub const fn checked_decls(&self) -> usize {
+        self.checked_decls
+    }
+
+    pub const fn checked_theorems(&self) -> usize {
+        self.checked_theorems
+    }
+
+    pub const fn checked_defs(&self) -> usize {
+        self.checked_defs
+    }
+
+    pub const fn verified_base_decls(&self) -> usize {
+        self.verified_base_decls
+    }
+
+    pub const fn value_bound_defs(&self) -> usize {
+        self.value_bound_defs
+    }
+
+    pub fn axioms(&self) -> &[String] {
+        &self.axioms
+    }
+
+    pub const fn steps_used(&self) -> u64 {
+        self.steps_used
+    }
+
+    pub const fn expr_nodes_allocated(&self) -> usize {
+        self.expr_nodes_allocated
+    }
+
+    pub const fn kernel_id(&self) -> &'static str {
+        self.kernel_id
+    }
+}
+
+/// Hexagonal port for zero-POSIX Option B export verification (C1 AST/DAG audit + CIC kernel check).
+pub trait ProofKernelPort {
+    /// Audits `raw_ndjson` against consumer-owned `binding` and independently typechecks the
+    /// target theorem closure under explicit `limits`, returning a sealed [`CheckedExportReceipt`].
+    fn verify_option_b_export(
+        &self,
+        raw_ndjson: &[u8],
+        binding: &NoStdOptionBBinding,
+        limits: &KernelCheckLimits,
+    ) -> Result<CheckedExportReceipt, ProofKernelError>;
+}
+
+/// Default pure `#![no_std]` implementation of [`ProofKernelPort`]: executes BOTH
+/// `audit_option_b_export_nostd` (C1 AST/DAG closure) AND `check_export_dag_kernel` (CIC kernel).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NoStdLeanKernel;
+
+impl NoStdLeanKernel {
+    pub const fn new() -> Self {
+        Self
+    }
+
+    /// Inherent entry point forwarding to [`ProofKernelPort::verify_option_b_export`].
+    pub fn verify_option_b_export(
+        &self,
+        raw_ndjson: &[u8],
+        binding: &NoStdOptionBBinding,
+        limits: &KernelCheckLimits,
+    ) -> Result<CheckedExportReceipt, ProofKernelError> {
+        let (dag, audit) = audit_option_b_export_nostd(raw_ndjson, binding)?;
+        let kernel = check_export_dag_kernel(&dag, &binding.theorem_name, limits)?;
+        Ok(CheckedExportReceipt {
+            export_blake3: audit.export_blake3(),
+            theorem_name: audit.theorem_name().to_string(),
+            theorem_type_blake3: audit.theorem_type_blake3(),
+            format_version: audit.format_version().to_string(),
+            checked_decls: kernel.checked_decls(),
+            checked_theorems: kernel.checked_theorems(),
+            checked_defs: kernel.checked_defs(),
+            verified_base_decls: audit.verified_base_decls(),
+            value_bound_defs: audit.value_bound_defs(),
+            axioms: kernel.axioms_used().to_vec(),
+            steps_used: kernel.steps_used(),
+            expr_nodes_allocated: kernel.expr_nodes_allocated(),
+            kernel_id: NOSTD_LEAN_KERNEL_ID,
+        })
+    }
+}
+
+impl ProofKernelPort for NoStdLeanKernel {
+    fn verify_option_b_export(
+        &self,
+        raw_ndjson: &[u8],
+        binding: &NoStdOptionBBinding,
+        limits: &KernelCheckLimits,
+    ) -> Result<CheckedExportReceipt, ProofKernelError> {
+        Self::verify_option_b_export(self, raw_ndjson, binding, limits)
+    }
+}
+
+/// Strict W^X page state machine (`RwNx -> RxClean`, one-way irreversible transition).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WxPageState {
+    RwNx,
+    RxClean,
+}
+
+/// Opaque handle to an allocated executable memory region.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ExecRegionId(u64);
+
+impl ExecRegionId {
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
+}
+
+/// Fail-closed error returned by [`ExecMemoryPort`] implementations.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExecMemoryError {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl ExecMemoryError {
+    pub fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for ExecMemoryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+
+/// Sealed witness minted ONLY by [`ExecMemoryPort::seal_rx_and_flush`] after transitioning a
+/// region from `RwNx` to `RxClean` and hashing the immutable executable bytes.
+///
+/// Private fields, private constructor, ZERO `Deserialize`, ZERO `Default`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SealedExecRegion {
+    region_id: ExecRegionId,
+    byte_len: usize,
+    page_aligned_len: usize,
+    code_blake3: [u8; 32],
+}
+
+impl SealedExecRegion {
+    pub const fn region_id(&self) -> ExecRegionId {
+        self.region_id
+    }
+
+    pub const fn byte_len(&self) -> usize {
+        self.byte_len
+    }
+
+    pub const fn page_aligned_len(&self) -> usize {
+        self.page_aligned_len
+    }
+
+    pub const fn code_blake3(&self) -> [u8; 32] {
+        self.code_blake3
+    }
+}
+
+/// Hexagonal port for zero-POSIX W^X executable memory allocation, code staging, and RX sealing.
+pub trait ExecMemoryPort {
+    /// Allocate page-aligned writable non-executable (`RwNx`) memory covering `byte_len` bytes.
+    fn alloc_rw_pages(&mut self, byte_len: usize) -> Result<ExecRegionId, ExecMemoryError>;
+
+    /// Write code bytes into an `RwNx` region at `offset`. Fails closed on `RxClean` regions.
+    fn write_code(
+        &mut self,
+        region: ExecRegionId,
+        offset: usize,
+        bytes: &[u8],
+    ) -> Result<(), ExecMemoryError>;
+
+    /// Transition `region` irreversibly from `RwNx` to `RxClean`, flush instruction cache, and
+    /// return a [`SealedExecRegion`] digesting the immutable RX bytes.
+    fn seal_rx_and_flush(
+        &mut self,
+        region: ExecRegionId,
+    ) -> Result<SealedExecRegion, ExecMemoryError>;
+
+    /// Inspect current W^X state of `region`.
+    fn region_state(&self, region: ExecRegionId) -> Result<WxPageState, ExecMemoryError>;
+}
+
+#[derive(Debug)]
+struct SimulatedWxRegion {
+    state: WxPageState,
+    requested_len: usize,
+    pages: Vec<u8>,
+}
+
+/// Pure `#![no_std]` deterministic [`ExecMemoryPort`] simulator enforcing strict W^X transitions
+/// (`RwNx -> RxClean`, rejecting any write to `RxClean`) with zero `unsafe` or POSIX `mmap`.
+#[derive(Debug)]
+pub struct SimulatedWxMemoryPort {
+    page_size: usize,
+    max_total_bytes: usize,
+    allocated_bytes: usize,
+    next_id: u64,
+    regions: BTreeMap<ExecRegionId, SimulatedWxRegion>,
+}
+
+impl SimulatedWxMemoryPort {
+    pub const DEFAULT_PAGE_SIZE: usize = 4096;
+
+    pub const fn new(max_total_bytes: usize) -> Self {
+        Self {
+            page_size: Self::DEFAULT_PAGE_SIZE,
+            max_total_bytes,
+            allocated_bytes: 0,
+            next_id: 1,
+            regions: BTreeMap::new(),
+        }
+    }
+
+    pub const fn allocated_bytes(&self) -> usize {
+        self.allocated_bytes
+    }
+
+    /// Inspect immutable bytes of a sealed `RxClean` region.
+    pub fn read_sealed_bytes(&self, region: ExecRegionId) -> Result<&[u8], ExecMemoryError> {
+        let entry = self.regions.get(&region).ok_or_else(|| {
+            ExecMemoryError::new(
+                E_EXEC_MEM_UNKNOWN_REGION,
+                format!("unknown executable region id {}", region.raw()),
+            )
+        })?;
+        match entry.state {
+            WxPageState::RxClean => Ok(&entry.pages[..entry.requested_len]),
+            WxPageState::RwNx => Err(ExecMemoryError::new(
+                E_EXEC_MEM_WRITE_TO_RX_FORBIDDEN,
+                "region is not yet sealed in RxClean state",
+            )),
+        }
+    }
+}
+
+impl ExecMemoryPort for SimulatedWxMemoryPort {
+    fn alloc_rw_pages(&mut self, byte_len: usize) -> Result<ExecRegionId, ExecMemoryError> {
+        if byte_len == 0 {
+            return Err(ExecMemoryError::new(
+                E_EXEC_MEM_ZERO_SIZE,
+                "executable region allocation must be strictly non-zero",
+            ));
+        }
+        let rem = byte_len % self.page_size;
+        let aligned = if rem == 0 {
+            byte_len
+        } else {
+            byte_len
+                .checked_add(self.page_size.saturating_sub(rem))
+                .ok_or_else(|| {
+                    ExecMemoryError::new(
+                        E_EXEC_MEM_CAPACITY_EXCEEDED,
+                        "page-aligned allocation size overflow",
+                    )
+                })?
+        };
+        let new_total = self
+            .allocated_bytes
+            .checked_add(aligned)
+            .ok_or_else(|| {
+                ExecMemoryError::new(
+                    E_EXEC_MEM_CAPACITY_EXCEEDED,
+                    "total allocated executable memory overflow",
+                )
+            })?;
+        if new_total > self.max_total_bytes {
+            return Err(ExecMemoryError::new(
+                E_EXEC_MEM_CAPACITY_EXCEEDED,
+                format!(
+                    "allocation of {aligned} bytes exceeds pool capacity {} (currently {})",
+                    self.max_total_bytes, self.allocated_bytes
+                ),
+            ));
+        }
+        let id = ExecRegionId(self.next_id);
+        self.next_id = self.next_id.checked_add(1).ok_or_else(|| {
+            ExecMemoryError::new(E_EXEC_MEM_CAPACITY_EXCEEDED, "region id counter overflow")
+        })?;
+        self.allocated_bytes = new_total;
+        self.regions.insert(
+            id,
+            SimulatedWxRegion {
+                state: WxPageState::RwNx,
+                requested_len: byte_len,
+                pages: vec![0u8; aligned],
+            },
+        );
+        Ok(id)
+    }
+
+    fn write_code(
+        &mut self,
+        region: ExecRegionId,
+        offset: usize,
+        bytes: &[u8],
+    ) -> Result<(), ExecMemoryError> {
+        let entry = self.regions.get_mut(&region).ok_or_else(|| {
+            ExecMemoryError::new(
+                E_EXEC_MEM_UNKNOWN_REGION,
+                format!("unknown executable region id {}", region.raw()),
+            )
+        })?;
+        match entry.state {
+            WxPageState::RxClean => {
+                return Err(ExecMemoryError::new(
+                    E_EXEC_MEM_WRITE_TO_RX_FORBIDDEN,
+                    format!(
+                        "W^X violation: write rejected on sealed RxClean region {}",
+                        region.raw()
+                    ),
+                ));
+            }
+            WxPageState::RwNx => {}
+        }
+        let end = offset.checked_add(bytes.len()).ok_or_else(|| {
+            ExecMemoryError::new(E_EXEC_MEM_OUT_OF_BOUNDS, "write offset + len overflow")
+        })?;
+        if end > entry.requested_len {
+            return Err(ExecMemoryError::new(
+                E_EXEC_MEM_OUT_OF_BOUNDS,
+                format!(
+                    "write [{offset}..{end}) exceeds region byte length {}",
+                    entry.requested_len
+                ),
+            ));
+        }
+        entry.pages[offset..end].copy_from_slice(bytes);
+        Ok(())
+    }
+
+    fn seal_rx_and_flush(
+        &mut self,
+        region: ExecRegionId,
+    ) -> Result<SealedExecRegion, ExecMemoryError> {
+        let entry = self.regions.get_mut(&region).ok_or_else(|| {
+            ExecMemoryError::new(
+                E_EXEC_MEM_UNKNOWN_REGION,
+                format!("unknown executable region id {}", region.raw()),
+            )
+        })?;
+        match entry.state {
+            WxPageState::RxClean => {
+                return Err(ExecMemoryError::new(
+                    E_EXEC_MEM_ALREADY_SEALED,
+                    format!("region {} is already sealed in RxClean state", region.raw()),
+                ));
+            }
+            WxPageState::RwNx => {}
+        }
+        entry.state = WxPageState::RxClean;
+        let code_blake3 = *blake3::hash(&entry.pages[..entry.requested_len]).as_bytes();
+        Ok(SealedExecRegion {
+            region_id: region,
+            byte_len: entry.requested_len,
+            page_aligned_len: entry.pages.len(),
+            code_blake3,
+        })
+    }
+
+    fn region_state(&self, region: ExecRegionId) -> Result<WxPageState, ExecMemoryError> {
+        self.regions
+            .get(&region)
+            .map(|r| r.state)
+            .ok_or_else(|| {
+                ExecMemoryError::new(
+                    E_EXEC_MEM_UNKNOWN_REGION,
+                    format!("unknown executable region id {}", region.raw()),
+                )
+            })
+    }
+}
+
+/// Resource quotas passed across [`ZeroTrustSandboxPort`] for optional untrusted elaboration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SandboxQuotas {
+    pub cpu_seconds_cap: u64,
+    pub memory_bytes_cap: u64,
+    pub wall_timeout_ms: u64,
+    pub max_output_bytes: usize,
+}
+
+/// Untrusted elaboration request handed to a host/VM [`ZeroTrustSandboxPort`] adapter.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UntrustedElaborationRequest {
+    pub module_name: String,
+    pub source_utf8: Vec<u8>,
+    pub export_roots: Vec<String>,
+    pub quotas: SandboxQuotas,
+}
+
+/// Raw untrusted export bytes returned by [`ZeroTrustSandboxPort`].
+///
+/// Explicitly untrusted: MUST pass [`ProofKernelPort::verify_option_b_export`] before any
+/// admission or execution decision.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UntrustedExportArtifact {
+    pub raw_ndjson: Vec<u8>,
+    pub export_blake3: [u8; 32],
+    pub elapsed_ms: u64,
+}
+
+/// Fail-closed error returned by [`ZeroTrustSandboxPort`] implementations.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ZeroTrustSandboxError {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl ZeroTrustSandboxError {
+    pub fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for ZeroTrustSandboxError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+
+/// Pure `#![no_std]` Hexagonal Port decoupling optional untrusted elaboration/export from
+/// Linux-specific `bwrap`/`prlimit`/`seccomp` sandbox implementations.
+pub trait ZeroTrustSandboxPort {
+    /// Elaborate an untrusted source module inside an isolated sandbox and emit raw NDJSON bytes.
+    fn elaborate_and_export(
+        &self,
+        request: &UntrustedElaborationRequest,
+    ) -> Result<UntrustedExportArtifact, ZeroTrustSandboxError>;
+}
+
+/// Fail-closed bare-metal `#![no_std]` [`ZeroTrustSandboxPort`] implementation that refuses
+/// local untrusted elaboration (bare-metal consumers verify pre-exported NDJSON artifacts only).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DisabledSandboxPort;
+
+impl DisabledSandboxPort {
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+impl ZeroTrustSandboxPort for DisabledSandboxPort {
+    fn elaborate_and_export(
+        &self,
+        request: &UntrustedElaborationRequest,
+    ) -> Result<UntrustedExportArtifact, ZeroTrustSandboxError> {
+        let UntrustedElaborationRequest {
+            ref module_name,
+            source_utf8: _,
+            export_roots: _,
+            quotas: _,
+        } = *request;
+        Err(ZeroTrustSandboxError::new(
+            E_SANDBOX_DISABLED_IN_NOSTD,
+            format!(
+                "untrusted elaboration of `{module_name}` disabled in bare-metal #![no_std] verifier"
+            ),
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -246,5 +836,80 @@ mod tests {
             .verify_container(&loaded, &auth)
             .expect_err("truncated non-npkg must fail closed");
         assert_eq!(err.kind, NpkgCoreErrorKind::TooShort);
+    }
+
+    #[test]
+    fn simulated_wx_memory_port_enforces_wx_transitions_and_bounds() {
+        let mut mem = SimulatedWxMemoryPort::new(8192);
+
+        let err_zero = mem
+            .alloc_rw_pages(0)
+            .expect_err("zero-size alloc must fail closed");
+        assert_eq!(err_zero.code, E_EXEC_MEM_ZERO_SIZE);
+
+        let err_cap = mem
+            .alloc_rw_pages(12_000)
+            .expect_err("over-capacity alloc must fail closed");
+        assert_eq!(err_cap.code, E_EXEC_MEM_CAPACITY_EXCEEDED);
+
+        let code = [0x48u8, 0x31, 0xc0, 0xc3];
+        let region = mem
+            .alloc_rw_pages(code.len())
+            .expect("allocate 1 RW-NX page");
+        assert_eq!(mem.region_state(region).expect("state"), WxPageState::RwNx);
+        assert_eq!(mem.allocated_bytes(), SimulatedWxMemoryPort::DEFAULT_PAGE_SIZE);
+
+        let err_oob = mem
+            .write_code(region, 2, &[0x90, 0x90, 0x90])
+            .expect_err("out-of-bounds write must fail closed");
+        assert_eq!(err_oob.code, E_EXEC_MEM_OUT_OF_BOUNDS);
+
+        mem.write_code(region, 0, &code)
+            .expect("write code into RwNx region");
+        let sealed = mem
+            .seal_rx_and_flush(region)
+            .expect("seal RwNx -> RxClean");
+        assert_eq!(sealed.region_id(), region);
+        assert_eq!(sealed.byte_len(), code.len());
+        assert_eq!(
+            sealed.page_aligned_len(),
+            SimulatedWxMemoryPort::DEFAULT_PAGE_SIZE
+        );
+        assert_eq!(sealed.code_blake3(), *blake3::hash(&code).as_bytes());
+        assert_eq!(
+            mem.region_state(region).expect("state"),
+            WxPageState::RxClean
+        );
+        assert_eq!(mem.read_sealed_bytes(region).expect("read RX"), &code);
+
+        let err_wx = mem
+            .write_code(region, 0, &[0xcc])
+            .expect_err("W^X write to RxClean must fail closed");
+        assert_eq!(err_wx.code, E_EXEC_MEM_WRITE_TO_RX_FORBIDDEN);
+
+        let err_double_seal = mem
+            .seal_rx_and_flush(region)
+            .expect_err("double seal must fail closed");
+        assert_eq!(err_double_seal.code, E_EXEC_MEM_ALREADY_SEALED);
+    }
+
+    #[test]
+    fn disabled_sandbox_port_fails_closed_in_nostd() {
+        let sb = DisabledSandboxPort::new();
+        let req = UntrustedElaborationRequest {
+            module_name: "UntrustedProof".to_string(),
+            source_utf8: b"theorem t : True := trivial".to_vec(),
+            export_roots: vec!["t".to_string()],
+            quotas: SandboxQuotas {
+                cpu_seconds_cap: 5,
+                memory_bytes_cap: 64 * 1024 * 1024,
+                wall_timeout_ms: 5000,
+                max_output_bytes: 1024 * 1024,
+            },
+        };
+        let err = sb
+            .elaborate_and_export(&req)
+            .expect_err("disabled sandbox must fail closed");
+        assert_eq!(err.code, E_SANDBOX_DISABLED_IN_NOSTD);
     }
 }

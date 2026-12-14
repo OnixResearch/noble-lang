@@ -14,8 +14,10 @@ extern crate alloc;
 extern crate std;
 
 pub mod evidence;
+pub mod lean_kernel_nostd;
 pub mod linked_admission;
 pub mod npkg_core;
+pub mod option_b_dag;
 pub mod pilot_binding;
 pub mod ports;
 pub mod pqc_lms;
@@ -96,9 +98,35 @@ pub use witness_envelope::{
     MAX_STRICT_JSON_DEPTH, WITNESS_ENVELOPE_DIGEST_DOMAIN, WITNESS_ENVELOPE_SCHEMA_V1,
 };
 
+pub use lean_kernel_nostd::{
+    check_export_dag_kernel, KernelCheckLimits, NoStdKernelError, NoStdKernelReport,
+    E_KERNEL_ALLOC_EXCEEDED, E_KERNEL_CYCLIC_DECL, E_KERNEL_DECL_LIMIT_EXCEEDED,
+    E_KERNEL_DEPTH_EXCEEDED, E_KERNEL_FORBIDDEN_AXIOM, E_KERNEL_FUEL_EXHAUSTED,
+    E_KERNEL_INVALID_PROJ, E_KERNEL_LEVEL_ARITY_MISMATCH, E_KERNEL_NOT_A_FUNCTION,
+    E_KERNEL_NOT_A_TYPE, E_KERNEL_THEOREM_NOT_PROP, E_KERNEL_TYPE_MISMATCH,
+    E_KERNEL_UNBOUND_BVAR, E_KERNEL_UNBOUND_LEVEL_PARAM, E_KERNEL_UNKNOWN_CONST,
+};
+pub use option_b_dag::{
+    audit_option_b_export_nostd, decode_hex32_strict, BinderInfo, ByteListLayout, ExportDag,
+    ExportDecl, ExportDeclDetail, ExportDeclKind, ExportExpr, ExportLevel, ExportLit,
+    ExportNameArena, ExportRecRule, NoStdOptionBBinding, OptionBNoStdAuditReport,
+    OptionBNoStdError, OptionBNoStdExpectedDef, OptionBNoStdExpectedDefValue, OptionBNoStdExprAst,
+    QuotKind, ReducibilityHint, E_NOSTD_OPTB_ARTIFACT_HASH_MISMATCH,
+    E_NOSTD_OPTB_BASE_DIGEST_MISMATCH, E_NOSTD_OPTB_DEF_VALUE_MISMATCH,
+    E_NOSTD_OPTB_FORBIDDEN_AXIOM, E_NOSTD_OPTB_PARSE_INVALID, E_NOSTD_OPTB_STMT_MISMATCH,
+    E_NOSTD_OPTB_THEOREM_MISSING, E_NOSTD_OPTB_UNBOUND_CONST, MAX_NOSTD_DECODED_ARTIFACT_BYTES,
+    MAX_NOSTD_EXPR_DEPTH, MAX_NOSTD_JSON_DEPTH, MAX_NOSTD_NDJSON_LINE_BYTES,
+    NOSTD_PERMITTED_AXIOMS, NOSTD_PINNED_PERMITTED_AXIOM_PINS, OPTB_BASE_DECL_DIGEST_DOMAIN,
+};
 pub use ports::{
-    ArtifactByteSourcePort, HashKernelPort, LmsVerifierPort, MonotonicClockPort, NpkgVerifierPort,
-    RustHashKernel, RustLmsVerifier, RustNpkgVerifier,
+    ArtifactByteSourcePort, CheckedExportReceipt, DisabledSandboxPort, ExecMemoryError,
+    ExecMemoryPort, ExecRegionId, HashKernelPort, LmsVerifierPort, MonotonicClockPort,
+    NoStdLeanKernel, NpkgVerifierPort, ProofKernelError, ProofKernelPort, RustHashKernel,
+    RustLmsVerifier, RustNpkgVerifier, SandboxQuotas, SealedExecRegion, SimulatedWxMemoryPort,
+    UntrustedElaborationRequest, UntrustedExportArtifact, WxPageState, ZeroTrustSandboxError,
+    ZeroTrustSandboxPort, E_EXEC_MEM_ALREADY_SEALED, E_EXEC_MEM_CAPACITY_EXCEEDED,
+    E_EXEC_MEM_OUT_OF_BOUNDS, E_EXEC_MEM_UNKNOWN_REGION, E_EXEC_MEM_WRITE_TO_RX_FORBIDDEN,
+    E_EXEC_MEM_ZERO_SIZE, E_SANDBOX_DISABLED_IN_NOSTD, NOSTD_LEAN_KERNEL_ID,
 };
 
 pub use npkg_core::{
