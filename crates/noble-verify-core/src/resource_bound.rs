@@ -20,7 +20,7 @@ use alloc::{
 };
 use core::fmt;
 
-use noble_pcc_core::admission_core::{
+use noble_pcc_elf_core::admission_core::{
     checked_bound_add_u64, checked_bound_eval_affine, checked_bound_mul_u64, AdmissionCoreError,
 };
 

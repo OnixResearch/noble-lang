@@ -2,9 +2,12 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 
+pub mod admission_core;
 pub mod elf64_loader;
 pub mod extent_math;
 pub mod interval_math;
+pub mod linked_window_core;
+pub mod npkg_header_core;
 
 #[cfg(test)]
 #[cfg(not(verus_keep_ghost))]

@@ -658,7 +658,12 @@
     },
     {
       "path": "crates/noble-pcc-elf-core/src/lib.rs",
-      "max_prod_loc": 8,
+      "max_prod_loc": 11,
+      "tier": "verus_elf_core_bedrock"
+    },
+    {
+      "path": "crates/noble-pcc-elf-core/src/admission_core.rs",
+      "max_prod_loc": 800,
       "tier": "verus_elf_core_bedrock"
     },
     {
@@ -677,8 +682,18 @@
       "tier": "verus_elf_core_bedrock"
     },
     {
+      "path": "crates/noble-pcc-elf-core/src/linked_window_core.rs",
+      "max_prod_loc": 325,
+      "tier": "verus_elf_core_bedrock"
+    },
+    {
+      "path": "crates/noble-pcc-elf-core/src/npkg_header_core.rs",
+      "max_prod_loc": 535,
+      "tier": "verus_elf_core_bedrock"
+    },
+    {
       "path": "crates/noble-pcc-core/src/lib.rs",
-      "max_prod_loc": 22,
+      "max_prod_loc": 33,
       "tier": "verus_core_bedrock"
     },
     {

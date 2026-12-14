@@ -1,0 +1,40 @@
+= Noble End-to-End Formal Proof: Verus TCB Core, Connected Spec-to-Bytes Chain & P2 Closures (`8dab0cc9` -> `HEAD`)
+:scope: noble
+:repo: OnixResearch/noble-lang
+:tags: noble, e2e-proof, verus, lean4, triple-kernel, option-b, tcb, zen5, receipts
+:updated: 2026-12-14
+
+== 1. Summary
+
+This milestone closes the end-to-end formal verification chain across both the Rust `#![no_std]` TCB core (Verus `--no-cheating`) and the Lean 4.35 triple-kernel (`nanoda_bin` @ strict 8 MiB stack, `con-ron --verified --jobs=1`, `leanchecker-paranoid --fresh`, axioms `⊆ ["propext", "Classical.choice", "Quot.sound"]`) spec-to-shipped-bytes theorem stack, while closing all 5 non-blocking P2 items from the instruction-layer plan's final audit.
+
+== 2. Verus-Verified Rust `#![no_std]` TCB Core (`crates/noble-pcc-elf-core` + `crates/noble-pcc-core` + `crates/noble-verify-core`)
+
+* Added 3 single-source, zero-duplication Verus `#![no_std]` modules to `crates/noble-pcc-elf-core/src/` (re-exported and verified inside `crates/noble-pcc-core` via `./scripts/verify-verus.sh`, keeping optional PVH/OS `noble-pcc-core` strictly outside userland `noble-verify-core` / `noble-witness-check`; 0 `assume`, 0 `admit`, 0 `external_body`, 0 `unsafe`, 0 `#[allow]`, 0 `..` struct wildcards):
+  - `admission_core.rs`: `required_props_for_profile`, `admit_policy_decision`, `check_nested_leakage_monotonicity`, `check_witness_leakage_coherence`, `checked_bound_add_u64`, `checked_bound_mul_u64`, `checked_bound_eval_affine`, plus proof lemmas (`lemma_required_props_monotone`, `lemma_release_rejects_bounded_domain`, `lemma_nested_leakage_monotone_transitive`).
+  - `linked_window_core.rs`: `validate_callee_placement_window`, `check_composed_stack_budget`, `check_inclusive_step_sum`, plus `lemma_placement_window_pointwise_subset`.
+  - `npkg_header_core.rs`: `validate_npkg_header_geometry`, `validate_npkg_v2_slice_entry`, `validate_npkg_file_sections_disjoint`, plus containment lemmas.
+* Wired `crates/noble-verify-core` (`evidence.rs`, `resource_bound.rs`, `linked_admission.rs`, `npkg_core.rs`) directly onto `noble_pcc_elf_core::{admission_core, linked_window_core, npkg_header_core}` while preserving freestanding `#![no_std]` zero-POSIX compilation (`x86_64-unknown-none`, `aarch64-unknown-none`) and zero new edges in `docs/tcb.lock`.
+* Pinned-closure Verus gate (`./scripts/verify-verus.sh`): **`510` verified items (`0` errors)** across **`83`** named production obligations (19 new) and **`83`** independent reviewed-property pins in `scripts/verus-reviewed-properties.json` (`VERIFIED_COUNT` floor raised `370 -> 500`).
+
+== 3. Unbroken Lean 4.35 Spec-to-Shipped-Bytes Proof Chain (`NobleE2ESpecToBytes.lean` & `NobleModelMigrations.lean`)
+
+* **Closed P2 #4 (`verification/gpu-lower/proofs/NobleModelMigrations.lean`, 25 exported theorems):**
+  - Bound `bytes == clCalleeBytes` inside `execClBridgedCallee` and `peakStackClBridgedCallee`, proved 1-bit tamper rejection (`execClBridgedCallee_rejects_ne_bytes`, `neg_cl_bridged_callee_byte_tamper_rejected`), and added constructive non-vacuity witnesses over arbitrary `stackMem0 : Mem` (`bridge_regalloc_inst_nonvacuous`, `bridge_storeworld_inst_nonvacuous`, `bridge_calllink_inst_nonvacuous`).
+  - Cold triple-kernel PASS: `nanoda_bin` 8 MiB `5,343` decls, `con-ron --verified --jobs=1` `4,729` decls, `leanchecker-paranoid --fresh` PASS.
+* **Connected E2E Module (`verification/gpu-lower/proofs/NobleE2ESpecToBytes.lean`, 18 exported theorems, 0 new types):**
+  - `e2e_mem_fill_spec_to_admitted_x86_bytes` (+ `e2e_mem_fill_nonvacuous`, `e2e_mem_fill_byte_tamper_refuted`): connects `memFillSpec` <-> `NobleNssaVcGen` (`memFillAnnProg`, `mem_fill_vcs_hold`) <-> `NoblePilot.MemFill.source` <-> `validateBound` (`FinalMem`, strict 47 B `ImageBound`, computable native-instruction bound `30*(len+3)+6`) <-> `NobleRegionBridge.bridge_transfer` <-> `ExecRALinkedStrictFlags` (47 B regalloc) AND `ExecStoreWorldStrictFlags` (`memFillSWChunks`), over arbitrary `stk : Mem`.
+  - `e2e_myers_dual_build_spec_to_admitted_bytes` (+ `e2e_myers_nonvacuous`, `e2e_myers_byte_tamper_refuted`): connects ONE frozen `NobleByteLev.D`/`Optimal` spec -> ONE shared Myers NSSA source + ONE shared source bound (`myersSourceBound`) -> BOTH validated native builds (`Regalloc Myers 2,195 B` and `Superopt Myers 1,917 B`) with strict `ImageBound`, computable native bounds, ABI restoration, and equal return values.
+  - `e2e_linked_caller_inclusive_ct_spec_to_bytes` (+ `e2e_linked_nonvacuous`): connects linked `CallLink`/`StoreWorldLinked` caller + byte-checked `clPlacedCallee` + 2-level nested `outerCksum -> midCksum -> rfc1071_cksum_u8` (`ExecRALinkedInclusive` exact total + undercount refutation) + `NobleLeakageContract.composed_leakage_sound` constant-time non-interference.
+  - Cold triple-kernel PASS: `nanoda_bin` 8 MiB `13,237` decls, `con-ron --verified --jobs=1` `12,203` decls, `leanchecker-paranoid --fresh` PASS; `lean-core-uniqueness`: `193` `.lean` files, `0` violations.
+
+== 4. Live Connected E2E Pipeline & Remaining P2 Closures
+
+* **P2 #2 & Live Connected E2E Suite (`option_b_stmt_builder.rs`, `option_b_sandbox.rs`, `step5_linked_option_b.rs`, `e2e_connected_chain.rs`):**
+  - Wired `RespCtrlScanAvx2` to `X86_64ContractSwapSem.byteClassScannerContract` / `execK1Avx2Callee` / `execK1Avx2PeakStack` / `k1_avx2_callee_sound` with 6 pinned Lean 4.35 Merkle digests and C1 `CompanionTheoremAst` enforcement; replaced silent `None` on `MemEqU8` and `StoreWorldCallee` with explicit fail-closed codes (`E_OPTB_UNSUPPORTED_CALLEE_KIND`, `E_OPTB_STORE_WORLD_CALLEE_METADATA_REQUIRED`); kept `noble-pcc` `prod_loc = 16,717 <= 16,733`.
+  - `crates/noble-pcc/tests/e2e_connected_chain.rs`: end-to-end live pipeline from `.nssa` parse -> raw-free `noble-lower` compile (`mem_fill` 47 B, `ipv4_cksum_caller` 311 B) -> Verus-verified `noble-pcc-elf-core` ELF64 loader-view check -> **6,000 live AMD Zen 5 `PROT_NONE` + poisoned-stack (`0xA5A5A5A5DEADBEEF`) silicon calls** (`0` mismatches, `0` SIGSEGV, `0` ABI clobbers) -> live sandboxed triple-kernel Option B linked certification (`con-ron` `5,122` decls, `nanoda_bin` 8 MiB) -> Verus-backed `noble-verify-core` `AdmissionCapability` -> offline `noble-store-core` slot install + `4/4` fail-closed negative controls.
+* **P2 #3 (`tools/noble-iroh-store/src/witness_adapter.rs`, `crates/noble-witness-check/src/bound.rs`):** Eliminated silent bare-scalar fallback defaults; adapters strictly require a full 6-field checker-emitted `proven_execution_bound` (bare scalar -> `ResearchOnly` `E_ADMISSION_BOUND_REQUIRED`).
+* **P2 #5 (`crates/noble-ssa-ast`, `docs/tcb-rule-ledger.json`):** Gated `@post`/`@inv` spike annotations behind non-default feature `experimental-vcgen-annotations` (`vcgen_annotations.rs`) and restored tight pre-spike `ssa_ast_bedrock` LOC ceilings (`47 / 460 / 661 / 766`; actual `30 / 460 / 655 / 765`).
+* **P2 #6 (`crates/noble-research/src/rewrite_trace.rs`):** Replaced `DEMO_EXPORT_DIGEST` with real pinned Lean 4.35 `leanexport` NDJSON canonical theorem digests (`noble-rewrite-lean-export/v1`) and fail-closed `verify_rule_against_lean_export` verified live against `NobleRewriteTrace.lean`.
+
+Upstream Friction: none

@@ -11,7 +11,7 @@
       "requires": [],
       "sha256": "3d5eeb988d4695bd6c48757aaaab935703a870d7d3c251bffc4b776908c723c0",
       "signature": "pub fn admit_policy_decision(input: &AdmissionPolicyInput) -> Result<(), AdmissionCoreError>",
-      "source": "crates/noble-pcc-core/src/admission_core.rs"
+      "source": "crates/noble-pcc-elf-core/src/admission_core.rs"
     },
     "lib::admission_core::check_nested_leakage_monotonicity": {
       "attributes": [
@@ -24,7 +24,7 @@
       "requires": [],
       "sha256": "506937ffa5ebf2b02a2adc1d87d0c8620ca9b58f0f6f897f81df19121d617030",
       "signature": "pub fn check_nested_leakage_monotonicity( enclosing_observer: u8, enclosing_rank: u8, enclosing_allow_declass: bool, nested_observer: u8, nested_rank: u8, nested_allow_declass: bool, ) -> Result<(), AdmissionCoreError>",
-      "source": "crates/noble-pcc-core/src/admission_core.rs"
+      "source": "crates/noble-pcc-elf-core/src/admission_core.rs"
     },
     "lib::admission_core::check_witness_leakage_coherence": {
       "attributes": [
@@ -37,7 +37,7 @@
       "requires": [],
       "sha256": "77372f446da3598522643300cab5e8e3649f863c384a55746782d3af143925f3",
       "signature": "pub fn check_witness_leakage_coherence( nested_observer: u8, nested_rank: u8, nested_allow_declass: bool, has_witness_evidence: bool, witness_rank: u8, has_callee_contract: bool, contract_observer: u8, contract_rank: u8, contract_allow_declass: bool, ) -> Result<(), AdmissionCoreError>",
-      "source": "crates/noble-pcc-core/src/admission_core.rs"
+      "source": "crates/noble-pcc-elf-core/src/admission_core.rs"
     },
     "lib::admission_core::checked_bound_add_u64": {
       "attributes": [
@@ -50,7 +50,7 @@
       "requires": [],
       "sha256": "93df5df80b783925a3b307282da9a5dd8fac76ca57f670e3993b1381f1ce7bd5",
       "signature": "pub fn checked_bound_add_u64(a: u64, b: u64) -> Result<u64, AdmissionCoreError>",
-      "source": "crates/noble-pcc-core/src/admission_core.rs"
+      "source": "crates/noble-pcc-elf-core/src/admission_core.rs"
     },
     "lib::admission_core::checked_bound_eval_affine": {
       "attributes": [
@@ -63,7 +63,7 @@
       "requires": [],
       "sha256": "86405b5936283b843732bf95733cb6a52379f8cd37f7721fbbc343f44f2542ee",
       "signature": "pub fn checked_bound_eval_affine(a: u64, s: u64, b: u64) -> Result<u64, AdmissionCoreError>",
-      "source": "crates/noble-pcc-core/src/admission_core.rs"
+      "source": "crates/noble-pcc-elf-core/src/admission_core.rs"
     },
     "lib::admission_core::checked_bound_mul_u64": {
       "attributes": [
@@ -76,7 +76,7 @@
       "requires": [],
       "sha256": "f437827f08c7a2311fee2503df75a792bb336b3a2f1d2797e41629f94c4f23ee",
       "signature": "pub fn checked_bound_mul_u64(a: u64, b: u64) -> Result<u64, AdmissionCoreError>",
-      "source": "crates/noble-pcc-core/src/admission_core.rs"
+      "source": "crates/noble-pcc-elf-core/src/admission_core.rs"
     },
     "lib::admission_core::lemma_nested_leakage_monotone_transitive": {
       "attributes": [],
@@ -91,7 +91,7 @@
       ],
       "sha256": "408def2b1c374a309ca3267ccec2035b37a3182206c0b6d42118b6e59228c191",
       "signature": "pub proof fn lemma_nested_leakage_monotone_transitive( obs_a: u8, rank_a: u8, declass_a: bool, obs_b: u8, rank_b: u8, declass_b: bool, obs_c: u8, rank_c: u8, declass_c: bool, )",
-      "source": "crates/noble-pcc-core/src/admission_core.rs"
+      "source": "crates/noble-pcc-elf-core/src/admission_core.rs"
     },
     "lib::admission_core::lemma_release_rejects_bounded_domain": {
       "attributes": [],
@@ -106,7 +106,7 @@
       ],
       "sha256": "7c56c7a966bd1d4e944532134d94223a1155e2311fb2cdc4211a858ae1ca5d23",
       "signature": "pub proof fn lemma_release_rejects_bounded_domain( input: AdmissionPolicyInput, max_input_measure: u64, )",
-      "source": "crates/noble-pcc-core/src/admission_core.rs"
+      "source": "crates/noble-pcc-elf-core/src/admission_core.rs"
     },
     "lib::admission_core::lemma_required_props_monotone": {
       "attributes": [],
@@ -119,7 +119,7 @@
       "requires": [],
       "sha256": "e6f0cdf6b93a420ca1aca014d114512bc252193177676c2eb7f8e2a411f6043f",
       "signature": "pub proof fn lemma_required_props_monotone()",
-      "source": "crates/noble-pcc-core/src/admission_core.rs"
+      "source": "crates/noble-pcc-elf-core/src/admission_core.rs"
     },
     "lib::admission_core::required_props_for_profile": {
       "attributes": [
@@ -132,7 +132,7 @@
       "requires": [],
       "sha256": "922268af0bd532e2cc181b6c5a54d379b078f9a295cb32c4d37836910101231a",
       "signature": "pub fn required_props_for_profile(profile: CoreReleaseProfile) -> u32",
-      "source": "crates/noble-pcc-core/src/admission_core.rs"
+      "source": "crates/noble-pcc-elf-core/src/admission_core.rs"
     },
     "lib::ca_fs::plan_append_extent": {
       "attributes": [
@@ -383,7 +383,7 @@
       "requires": [],
       "sha256": "19e49dfaf3c1223e2129d86c2d098d86c06fb3720d86057a68b1d714a2edd5f8",
       "signature": "pub fn check_composed_stack_budget( caller_stack: u64, callee_peak_stack: u64, max_stack: u64, ) -> Result<u64, LinkedWindowError>",
-      "source": "crates/noble-pcc-core/src/linked_window_core.rs"
+      "source": "crates/noble-pcc-elf-core/src/linked_window_core.rs"
     },
     "lib::linked_window_core::check_inclusive_step_sum": {
       "attributes": [
@@ -396,7 +396,7 @@
       "requires": [],
       "sha256": "9e08f0e5ceaf3b38974591a3dd572fe25290c6b98a760de923fb7f602faf2284",
       "signature": "pub fn check_inclusive_step_sum( outer_steps: u64, child_steps: u64, ) -> Result<u64, LinkedWindowError>",
-      "source": "crates/noble-pcc-core/src/linked_window_core.rs"
+      "source": "crates/noble-pcc-elf-core/src/linked_window_core.rs"
     },
     "lib::linked_window_core::lemma_placement_window_pointwise_subset": {
       "attributes": [],
@@ -411,7 +411,7 @@
       ],
       "sha256": "93f25597addaf0d188ae2411c3e1cdb6caa4f8e5e9615ea9083d9b3614b1fb86",
       "signature": "pub proof fn lemma_placement_window_pointwise_subset( caller_len: u64, linked_len: u64, target_off: u64, callee_len: u64, parent_win_start: u64, parent_win_end: u64, )",
-      "source": "crates/noble-pcc-core/src/linked_window_core.rs"
+      "source": "crates/noble-pcc-elf-core/src/linked_window_core.rs"
     },
     "lib::linked_window_core::validate_callee_placement_window": {
       "attributes": [
@@ -424,7 +424,7 @@
       "requires": [],
       "sha256": "8545961f86a0b5537ab8c51cc04f727f54d06da87944b7a46ae58c4e12470e3d",
       "signature": "pub fn validate_callee_placement_window( caller_len: u64, linked_len: u64, target_off: u64, callee_len: u64, parent_win_start: u64, parent_win_end: u64, ) -> Result<u64, LinkedWindowError>",
-      "source": "crates/noble-pcc-core/src/linked_window_core.rs"
+      "source": "crates/noble-pcc-elf-core/src/linked_window_core.rs"
     },
     "lib::mesh_proto::decode_mesh_header": {
       "attributes": [
@@ -478,7 +478,7 @@
       ],
       "sha256": "f887080260e669f15f73f33ae71a1e3eff4124b1a01ec0a16d2c8b79d5d8efcb",
       "signature": "pub proof fn lemma_npkg_header_geometry_contained( total_len: u64, header_len: u64, payload_off: u64, payload_len: u64, text_off: u64, text_len: u64, )",
-      "source": "crates/noble-pcc-core/src/npkg_header_core.rs"
+      "source": "crates/noble-pcc-elf-core/src/npkg_header_core.rs"
     },
     "lib::npkg_header_core::lemma_npkg_v2_slice_entry_contained": {
       "attributes": [],
@@ -493,7 +493,7 @@
       ],
       "sha256": "99337ce009eced81a80f053f0133485a25321d1e790cf3db471e290ea927739a",
       "signature": "pub proof fn lemma_npkg_v2_slice_entry_contained( slice_off: u64, slice_len: u64, payload_len: u64, entry_off: u64, exec_len: u64, )",
-      "source": "crates/noble-pcc-core/src/npkg_header_core.rs"
+      "source": "crates/noble-pcc-elf-core/src/npkg_header_core.rs"
     },
     "lib::npkg_header_core::validate_npkg_file_sections_disjoint": {
       "attributes": [
@@ -506,7 +506,7 @@
       "requires": [],
       "sha256": "9ad9116d12b687edb45b373137b5571e908e36262d75077e1ac7e8399886aee6",
       "signature": "pub fn validate_npkg_file_sections_disjoint( total_len: u64, header_len: u64, payload_off: u64, payload_len: u64, exec_text_off: u64, exec_text_len: u64, ) -> Result<(u64, u64), NpkgHeaderCoreError>",
-      "source": "crates/noble-pcc-core/src/npkg_header_core.rs"
+      "source": "crates/noble-pcc-elf-core/src/npkg_header_core.rs"
     },
     "lib::npkg_header_core::validate_npkg_header_geometry": {
       "attributes": [
@@ -519,7 +519,7 @@
       "requires": [],
       "sha256": "b20d5b3135e327eb61d34c050b2f969b189ab515db046e8f8f9d641bcd82adeb",
       "signature": "pub fn validate_npkg_header_geometry( total_len: u64, header_len: u64, payload_off: u64, payload_len: u64, text_off: u64, text_len: u64, ) -> Result<ValidatedNpkgHeaderGeometry, NpkgHeaderCoreError>",
-      "source": "crates/noble-pcc-core/src/npkg_header_core.rs"
+      "source": "crates/noble-pcc-elf-core/src/npkg_header_core.rs"
     },
     "lib::npkg_header_core::validate_npkg_v2_slice_entry": {
       "attributes": [
@@ -532,7 +532,7 @@
       "requires": [],
       "sha256": "89e244a167d56462571b82d62cf63fddaac00dc3b569b4fa82e58f906b15b028",
       "signature": "pub fn validate_npkg_v2_slice_entry( slice_off: u64, slice_len: u64, payload_len: u64, entry_off: u64, exec_len: u64, ) -> Result<ValidatedNpkgSliceEntry, NpkgHeaderCoreError>",
-      "source": "crates/noble-pcc-core/src/npkg_header_core.rs"
+      "source": "crates/noble-pcc-elf-core/src/npkg_header_core.rs"
     },
     "lib::pvh_pt_audit::audit_r5_boot_image": {
       "attributes": [

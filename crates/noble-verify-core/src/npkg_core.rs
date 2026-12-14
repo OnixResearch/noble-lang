@@ -22,7 +22,7 @@ use alloc::{
 };
 use core::fmt;
 
-use noble_pcc_core::npkg_header_core::{
+use noble_pcc_elf_core::npkg_header_core::{
     validate_npkg_file_sections_disjoint, validate_npkg_header_geometry,
     validate_npkg_v2_slice_entry, NpkgHeaderCoreError,
 };

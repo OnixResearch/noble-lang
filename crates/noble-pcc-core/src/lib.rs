@@ -2,11 +2,15 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 
-pub mod admission_core;
 pub mod ca_fs;
 pub mod cap_arena;
 #[cfg(not(verus_keep_ghost))]
-pub use noble_pcc_elf_core::{elf64_loader, extent_math, interval_math};
+pub use noble_pcc_elf_core::{
+    admission_core, elf64_loader, extent_math, interval_math, linked_window_core, npkg_header_core,
+};
+#[cfg(verus_keep_ghost)]
+#[path = "../../noble-pcc-elf-core/src/admission_core.rs"]
+pub mod admission_core;
 #[cfg(verus_keep_ghost)]
 #[path = "../../noble-pcc-elf-core/src/elf64_loader.rs"]
 pub mod elf64_loader;
@@ -17,8 +21,12 @@ pub mod extent_math;
 #[path = "../../noble-pcc-elf-core/src/interval_math.rs"]
 pub mod interval_math;
 pub mod linear_ring;
+#[cfg(verus_keep_ghost)]
+#[path = "../../noble-pcc-elf-core/src/linked_window_core.rs"]
 pub mod linked_window_core;
 pub mod mesh_proto;
+#[cfg(verus_keep_ghost)]
+#[path = "../../noble-pcc-elf-core/src/npkg_header_core.rs"]
 pub mod npkg_header_core;
 pub mod pvh_pt_audit;
 pub mod sip_loader;

@@ -109,7 +109,7 @@ fi
 # forbid assume(, admit(, external_body, assume_specification, external_fn_specification,
 # external_type_specification, verifier::external, unsafe keyword, and #[allow / #![allow.
 shopt -s nullglob
-rs_files=("${CORE_SRC_DIR}"/*.rs)
+rs_files=("${CORE_SRC_DIR}"/*.rs "${REPO_ROOT}/crates/noble-pcc-elf-core/src"/*.rs)
 if [[ ${#rs_files[@]} -eq 0 ]]; then
     echo "ERROR: no Rust source files found in ${CORE_SRC_DIR}" >&2
     exit 1

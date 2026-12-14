@@ -18,7 +18,7 @@
 use alloc::{collections::BTreeSet, format, string::String};
 use core::fmt;
 
-use noble_pcc_core::admission_core::{
+use noble_pcc_elf_core::admission_core::{
     admit_policy_decision, AdmissionCoreError, AdmissionPolicyInput, CoreExecutionModelKind,
     CoreProofScope, CoreReleaseProfile, PROP_ABI_RESTORATION, PROP_ACCESS_SAFETY,
     PROP_FINAL_MEMORY, PROP_LEAKAGE, PROP_RESOURCE_ACCOUNTING, PROP_RETURN_VALUE,

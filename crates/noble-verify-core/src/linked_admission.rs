@@ -28,10 +28,10 @@ use alloc::{
 };
 use core::fmt;
 
-use noble_pcc_core::admission_core::{
+use noble_pcc_elf_core::admission_core::{
     check_nested_leakage_monotonicity, check_witness_leakage_coherence, AdmissionCoreError,
 };
-use noble_pcc_core::linked_window_core::{
+use noble_pcc_elf_core::linked_window_core::{
     check_composed_stack_budget, check_inclusive_step_sum, validate_callee_placement_window,
     LinkedWindowError,
 };
