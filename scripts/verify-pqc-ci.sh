@@ -258,7 +258,7 @@ run_lean_triple_kernel() {
       NobleRegMyersSrcBase NobleRegMyersSrcEdges NobleRegMyersSrcClear NobleRegMyersSrcSingle
       NobleRegMyersSrcTable NobleRegMyersSrcDouble NobleRegMyersSrcLong NobleRegMyersSrcComplete
       NobleRegMyersComplete NobleSupMyersBytes NobleSupMyersComplete NobleLitFindBytes
-      NobleLitFindSrc NobleLitFindComplete)
+      NobleLitFindSrc NobleLitFindComplete NobleMemFillBytes NobleMemFillComplete)
   elif [ "$MODE" = proof-boundaries ]; then
     # NobleTransformInputs contains only definitions, imported by both runs.
     pqc_mods=(
@@ -588,9 +588,18 @@ example (a : Call) (t : NobleNative.Cpu) : restored a t =
       t.r .r12 == a.regs .r12 && t.r .r13 == a.regs .r13 && t.r .r14 == a.regs .r14 &&
       t.r .r15 == a.regs .r15) := rfl
 example (a : Call) (hv : valid frameContract a = true) :
-    ∃ N t, (∀ f, N ≤ f → NobleNative.runMachine layout (toCall (contract.space a.m) a) f
-        (NobleNative.entry (toCall (contract.space a.m) a)) = some t) ∧
-      restored a t = true ∧ (t.r .rax).toNat = D a.x a.y ∧ Optimal a.x a.y (t.r .rax).toNat :=
+    let rc := toCall (contract.space a.m) a
+    let Smax := myersSourceBound a.m a.n
+    NobleNative.ImageBound layout (NobleNative.imageBytes layout.image) = true ∧
+    ∃ t insns,
+      (∀ f, NobleNative.fragBound layout Smax ≤ f →
+        NobleNative.execRegionInsns layout rc f (NobleNative.entry rc) = some (t, insns)) ∧
+      (∀ f, NobleNative.fragBound layout Smax ≤ f →
+        NobleNative.runMachine layout rc f (NobleNative.entry rc) = some t) ∧
+      insns ≤ NobleNative.insnBound layout Smax ∧
+      restored a t = true ∧ (t.r .rax).toNat = D a.x a.y ∧ Optimal a.x a.y (t.r .rax).toNat ∧
+      (∀ p o, NobleNative.locate rc.regions 0 p.toNat 1 = some (o, false) →
+        NobleNative.callerVisibleMem rc t.heap p = NobleNative.callerVisibleMem rc rc.heap0 p) :=
   valid_run hv
 LEAN
       elif [ "$mod" = NobleLitFindComplete ]; then
@@ -601,9 +610,18 @@ example {a : Call} (hv : valid layout a = true)
     (hok : (evalG a source.body
       (X86_64CallLinkSem.initSlotEnv (a.regs .rdi) (a.regs .rsi) (a.regs .rdx) (a.regs .rcx))
       ⟨memOf a⟩ ⟨fun _ => false, true⟩).2.2.2.ok = true) :
-    ∃ N u, (∀ f, N ≤ f → runMachine layout a f (entry a) = some u) ∧
-      Returned a (NobleBoundedBreakSem.evalSWBreakProg source [] (a.regs .rdi) (a.regs .rsi)
-        (a.regs .rdx) (a.regs .rcx) (memOf a)).1 u :=
+    let S := sourceMeasure source (a.regs .rdi) (a.regs .rsi) (a.regs .rdx) (a.regs .rcx) (memOf a)
+    let res := NobleBoundedBreakSem.evalSWBreakProg source [] (a.regs .rdi) (a.regs .rsi)
+      (a.regs .rdx) (a.regs .rcx) (memOf a)
+    let init := (evalG a source.body
+      (X86_64CallLinkSem.initSlotEnv (a.regs .rdi) (a.regs .rsi) (a.regs .rdx) (a.regs .rcx))
+      ⟨memOf a⟩ ⟨fun _ => false, true⟩).2.2.2.init
+    ImageBound layout (imageBytes layout.image) = true ∧
+    ∃ u insns,
+      (∀ f, fragBound layout S ≤ f → execRegionInsns layout a f (entry a) = some (u, insns)) ∧
+      (∀ f, fragBound layout S ≤ f → runMachine layout a f (entry a) = some u) ∧
+      insns ≤ insnBound layout S ∧
+      Returned a res.1 (memOf a) res.2 init u :=
   refines hv hok
 example (regs : RegFile) (stk : Mem) (ctx hay : Array UInt8) :
     call regs stk ctx hay = ⟨regs, stk, [⟨regs .rdi, ctx.size, false⟩, ⟨regs .rsi, hay.size, false⟩],
@@ -611,10 +629,19 @@ example (regs : RegFile) (stk : Mem) (ctx hay : Array UInt8) :
 example {regs : RegFile} {stk : Mem} {ctx hay : Array UInt8}
     (hv : valid layout (call regs stk ctx hay) = true) (hctx : ctx.size = 72)
     (hrcx : (regs .rcx).toNat = hay.size) :
-    ∃ N u, (∀ f, N ≤ f →
-        runMachine layout (call regs stk ctx hay) f (entry (call regs stk ctx hay)) = some u) ∧
-      Returned (call regs stk ctx hay) (NobleBoundedBreakSem.evalSWBreakProg source [] (regs .rdi)
-        (regs .rsi) (regs .rdx) (regs .rcx) (memOf (call regs stk ctx hay))).1 u :=
+    let a := call regs stk ctx hay
+    let S := sourceMeasure source (a.regs .rdi) (a.regs .rsi) (a.regs .rdx) (a.regs .rcx) (memOf a)
+    let res := NobleBoundedBreakSem.evalSWBreakProg source [] (a.regs .rdi) (a.regs .rsi)
+      (a.regs .rdx) (a.regs .rcx) (memOf a)
+    let init := (evalG a source.body
+      (X86_64CallLinkSem.initSlotEnv (a.regs .rdi) (a.regs .rsi) (a.regs .rdx) (a.regs .rcx))
+      ⟨memOf a⟩ ⟨fun _ => false, true⟩).2.2.2.init
+    ImageBound layout (imageBytes layout.image) = true ∧
+    ∃ u insns,
+      (∀ f, fragBound layout S ≤ f → execRegionInsns layout a f (entry a) = some (u, insns)) ∧
+      (∀ f, fragBound layout S ≤ f → runMachine layout a f (entry a) = some u) ∧
+      insns ≤ insnBound layout S ∧
+      Returned a res.1 (memOf a) res.2 init u :=
   find_run hv hctx hrcx
 LEAN
       elif [ "$mod" = NobleSupMyersComplete ]; then
@@ -623,10 +650,43 @@ open X86_64RegAllocSem NobleByteLev NobleByteLev.Native NobleByteLev.Myers Noble
 example : layout = ⟨image, [.rbx, .r12, .r13, .r14, .r15], 112⟩ := rfl
 example : frameContract = ⟨[], 112, fun m => 2048 + 40 * m⟩ := rfl
 example (a : Call) (hv : valid frameContract a = true) :
-    ∃ N t, (∀ f, N ≤ f → NobleNative.runMachine layout (toCall (Reg.contract.space a.m) a) f
-        (NobleNative.entry (toCall (Reg.contract.space a.m) a)) = some t) ∧
-      Reg.restored a t = true ∧ (t.r .rax).toNat = D a.x a.y ∧ Optimal a.x a.y (t.r .rax).toNat :=
+    let rc := toCall (Reg.contract.space a.m) a
+    let Smax := Reg.myersSourceBound a.m a.n
+    NobleNative.ImageBound layout (NobleNative.imageBytes layout.image) = true ∧
+    ∃ t insns,
+      (∀ f, NobleNative.fragBound layout Smax ≤ f →
+        NobleNative.execRegionInsns layout rc f (NobleNative.entry rc) = some (t, insns)) ∧
+      (∀ f, NobleNative.fragBound layout Smax ≤ f →
+        NobleNative.runMachine layout rc f (NobleNative.entry rc) = some t) ∧
+      insns ≤ NobleNative.insnBound layout Smax ∧
+      Reg.restored a t = true ∧ (t.r .rax).toNat = D a.x a.y ∧ Optimal a.x a.y (t.r .rax).toNat ∧
+      (∀ p o, NobleNative.locate rc.regions 0 p.toNat 1 = some (o, false) →
+        NobleNative.callerVisibleMem rc t.heap p = NobleNative.callerVisibleMem rc rc.heap0 p) :=
   valid_run hv
+LEAN
+      elif [ "$mod" = NobleMemFillComplete ]; then
+        cat <<'LEAN'
+open X86_64RegAllocSem NobleNative NobleNative.Refine NoblePilot.MemFill
+example : layout = ⟨image, [], 0⟩ := rfl
+example : layoutConstants layout = ⟨5, 6, 5, 13, 30, 6⟩ := layout_constants_eq
+example {regs : RegFile} {stk : Mem} {ro : Array UInt8} {out0 : Buf}
+    (hv : valid layout (memFillCall regs stk ro out0) = true)
+    (hlen : (regs .rdx).toNat ≤ out0.size) :
+    let a := memFillCall regs stk ro out0
+    let len := (regs .rdx).toNat
+    let fillByte : UInt8 := (regs .rcx &&& 0xff#64).toNat.toUInt8
+    let Smax := memFillSourceBound len
+    ImageBound layout (imageBytes layout.image) = true ∧
+    ∃ u insns,
+      (∀ f, fragBound layout Smax ≤ f → execRegionInsns layout a f (entry a) = some (u, insns)) ∧
+      (∀ f, fragBound layout Smax ≤ f → runMachine layout a f (entry a) = some u) ∧
+      insns ≤ insnBound layout Smax ∧
+      u.ok = true ∧
+      u.returned = some (readMem64Le stk (regs .rsp)) ∧
+      u.r .rax = regs .rdx ∧
+      u.r .rsp = regs .rsp + 8 ∧
+      memFillSpec a (regs .rdi) (regs .rsi) ro.size out0.size len fillByte u.heap :=
+  mem_fill_run hv hlen
 LEAN
       elif [ "$mod" = NobleBlocksSum ]; then
         cat <<'LEAN'

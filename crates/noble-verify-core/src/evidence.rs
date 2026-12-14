@@ -73,6 +73,19 @@ pub const E_EVIDENCE_BOUND_MODEL_MISMATCH: &str = "E_EVIDENCE_BOUND_MODEL_MISMAT
 pub const E_EVIDENCE_STACK_BOUND_WRONG_UNIT: &str = "E_EVIDENCE_STACK_BOUND_WRONG_UNIT";
 /// Denial code: invalid empty identifier or theorem reference.
 pub const E_EVIDENCE_INVALID_IDENTIFIER: &str = "E_EVIDENCE_INVALID_IDENTIFIER";
+/// Denial code: invalid `TheoremRef` (zero digest, empty/whitespace, control, or non-ASCII name).
+pub const E_THEOREM_REF_INVALID: &str = "E_THEOREM_REF_INVALID";
+/// Denial code: `BridgedToAdmitted` bridge theorem is not registered in consumer `trusted_bridges`.
+pub const E_ADMISSION_UNTRUSTED_BRIDGE: &str = "E_ADMISSION_UNTRUSTED_BRIDGE";
+/// Denial code: registered bridge rule does not transfer every property required by the profile.
+pub const E_ADMISSION_BRIDGE_PROPERTY_NOT_TRANSFERRED: &str =
+    "E_ADMISSION_BRIDGE_PROPERTY_NOT_TRANSFERRED";
+/// Denial code: `ProofScope::BoundedDomain` is rejected without explicit matching consumer opt-in.
+pub const E_ADMISSION_BOUNDED_DOMAIN_REJECTED: &str = "E_ADMISSION_BOUNDED_DOMAIN_REJECTED";
+/// Denial code: consumer admission policy requires a non-zero pinned `required_checker_digest`.
+pub const E_POLICY_CHECKER_DIGEST_REQUIRED: &str = "E_POLICY_CHECKER_DIGEST_REQUIRED";
+/// Denial code: `final_memory.stack_bound` execution model does not match the admitted native model.
+pub const E_ADMISSION_STACK_BOUND_MODEL_MISMATCH: &str = "E_ADMISSION_STACK_BOUND_MODEL_MISMATCH";
 
 /// Fail-closed error returned by evidence construction, adapter repackaging, or admission policy.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -97,11 +110,15 @@ impl fmt::Display for AdmissionPolicyError {
 }
 
 /// Content-addressed reference to a specific independently checked Lean theorem.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TheoremRef {
     module: String,
     theorem_name: String,
     statement_blake3: [u8; 32],
+}
+
+fn is_valid_theorem_ident(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic())
 }
 
 impl TheoremRef {
@@ -112,10 +129,16 @@ impl TheoremRef {
     ) -> Result<Self, AdmissionPolicyError> {
         let module = module.into();
         let theorem_name = theorem_name.into();
-        if module.is_empty() || theorem_name.is_empty() {
+        if statement_blake3 == [0u8; 32] {
             return Err(AdmissionPolicyError::new(
-                E_EVIDENCE_INVALID_IDENTIFIER,
-                "TheoremRef requires non-empty module and theorem_name",
+                E_THEOREM_REF_INVALID,
+                "TheoremRef rejects all-zero statement_blake3 digest",
+            ));
+        }
+        if !is_valid_theorem_ident(&module) || !is_valid_theorem_ident(&theorem_name) {
+            return Err(AdmissionPolicyError::new(
+                E_THEOREM_REF_INVALID,
+                "TheoremRef requires non-empty printable ASCII module and theorem_name without whitespace or control characters",
             ));
         }
         Ok(Self {
@@ -603,11 +626,172 @@ impl AdmittedTargetModel {
     }
 }
 
+/// Closed enum of properties that a registered semantic bridge theorem may transfer from a
+/// [`BridgedSourceModel`] to an [`AdmittedTargetModel`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum BridgeTransferredProperty {
+    ReturnValue,
+    AccessSafety,
+    AbiRestoration,
+    Termination,
+    SpecAgreement,
+    FinalMemory,
+    ResourceAccounting,
+    Leakage,
+}
+
+impl BridgeTransferredProperty {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ReturnValue => "return_value",
+            Self::AccessSafety => "access_safety",
+            Self::AbiRestoration => "abi_restoration",
+            Self::Termination => "termination",
+            Self::SpecAgreement => "spec_agreement",
+            Self::FinalMemory => "final_memory",
+            Self::ResourceAccounting => "resource_accounting",
+            Self::Leakage => "leakage",
+        }
+    }
+
+    pub const fn required_for_profile(profile: ReleaseProfile) -> &'static [Self] {
+        match profile {
+            ReleaseProfile::CompilationVerified => &[
+                Self::ReturnValue,
+                Self::AccessSafety,
+                Self::AbiRestoration,
+                Self::Termination,
+                Self::ResourceAccounting,
+            ],
+            ReleaseProfile::SpecVerified => &[
+                Self::ReturnValue,
+                Self::AccessSafety,
+                Self::AbiRestoration,
+                Self::Termination,
+                Self::ResourceAccounting,
+                Self::SpecAgreement,
+            ],
+            ReleaseProfile::CallableCallee => &[
+                Self::ReturnValue,
+                Self::AccessSafety,
+                Self::AbiRestoration,
+                Self::Termination,
+                Self::ResourceAccounting,
+                Self::SpecAgreement,
+                Self::FinalMemory,
+            ],
+            ReleaseProfile::SecretHandlingExecution => &[
+                Self::ReturnValue,
+                Self::AccessSafety,
+                Self::AbiRestoration,
+                Self::Termination,
+                Self::ResourceAccounting,
+                Self::SpecAgreement,
+                Self::FinalMemory,
+                Self::Leakage,
+            ],
+        }
+    }
+}
+
+/// Consumer-pinned trusted semantic bridge rule registered on [`ConsumerAdmissionPolicy`].
+///
+/// Pins `(source_model, target_model, bridge_theorem_digest, transferred_properties)` with a
+/// validated constructor rejecting all-zero theorem digests and empty property transfer sets.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TrustedBridgeRule {
+    source_model: BridgedSourceModel,
+    target_model: AdmittedTargetModel,
+    bridge_theorem_digest: [u8; 32],
+    transferred_properties: BTreeSet<BridgeTransferredProperty>,
+}
+
+impl TrustedBridgeRule {
+    pub fn new(
+        source_model: BridgedSourceModel,
+        target_model: AdmittedTargetModel,
+        bridge_theorem_digest: [u8; 32],
+        transferred_properties: BTreeSet<BridgeTransferredProperty>,
+    ) -> Result<Self, AdmissionPolicyError> {
+        if bridge_theorem_digest == [0u8; 32] {
+            return Err(AdmissionPolicyError::new(
+                E_THEOREM_REF_INVALID,
+                "TrustedBridgeRule rejects all-zero bridge_theorem_digest",
+            ));
+        }
+        if transferred_properties.is_empty() {
+            return Err(AdmissionPolicyError::new(
+                E_ADMISSION_BRIDGE_PROPERTY_NOT_TRANSFERRED,
+                "TrustedBridgeRule requires at least one transferred property",
+            ));
+        }
+        Ok(Self {
+            source_model,
+            target_model,
+            bridge_theorem_digest,
+            transferred_properties,
+        })
+    }
+
+    /// Convenience constructor for a verified bridge theorem transferring every property.
+    pub fn full_transfer(
+        source_model: BridgedSourceModel,
+        target_model: AdmittedTargetModel,
+        bridge_theorem_digest: [u8; 32],
+    ) -> Result<Self, AdmissionPolicyError> {
+        let mut props = BTreeSet::new();
+        for p in BridgeTransferredProperty::required_for_profile(
+            ReleaseProfile::SecretHandlingExecution,
+        ) {
+            props.insert(*p);
+        }
+        Self::new(source_model, target_model, bridge_theorem_digest, props)
+    }
+
+    pub const fn source_model(&self) -> BridgedSourceModel {
+        self.source_model
+    }
+
+    pub const fn target_model(&self) -> AdmittedTargetModel {
+        self.target_model
+    }
+
+    pub const fn bridge_theorem_digest(&self) -> [u8; 32] {
+        self.bridge_theorem_digest
+    }
+
+    pub fn transferred_properties(&self) -> &BTreeSet<BridgeTransferredProperty> {
+        &self.transferred_properties
+    }
+
+    pub fn transfers(&self, prop: BridgeTransferredProperty) -> bool {
+        self.transferred_properties.contains(&prop)
+    }
+
+    pub fn matches_bridge(
+        &self,
+        source_model: BridgedSourceModel,
+        target_model: AdmittedTargetModel,
+        bridge_theorem: &TheoremRef,
+    ) -> bool {
+        let Self {
+            source_model: rule_src,
+            target_model: rule_tgt,
+            bridge_theorem_digest,
+            transferred_properties: _,
+        } = self;
+        *rule_src == source_model
+            && *rule_tgt == target_model
+            && *bridge_theorem_digest != [0u8; 32]
+            && *bridge_theorem_digest == bridge_theorem.statement_blake3()
+    }
+}
+
 /// Closed enum of formal execution models in Noble.
 ///
 /// [`ExecutionModel::NobleRegionMachine`] is strictly model-only and CANNOT be admitted
-/// directly; it must be bridged via [`ExecutionModel::BridgedToAdmitted`] with a checked
-/// semantic bridge theorem.
+/// directly; it must be bridged via [`ExecutionModel::BridgedToAdmitted`] matching a
+/// consumer-registered [`TrustedBridgeRule`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExecutionModel {
     NobleRegionMachine,
@@ -650,6 +834,34 @@ impl ExecutionModel {
         }
     }
 
+    pub const fn as_direct_admitted_target(&self) -> Option<AdmittedTargetModel> {
+        match self {
+            Self::X86_64StoreWorld => Some(AdmittedTargetModel::X86_64StoreWorld),
+            Self::X86_64RegAllocLinked => Some(AdmittedTargetModel::X86_64RegAllocLinked),
+            Self::X86_64NativeAdmitted => Some(AdmittedTargetModel::X86_64NativeAdmitted),
+            Self::NobleRegionMachine
+            | Self::BridgedToAdmitted {
+                source_model: _,
+                target_model: _,
+                bridge_theorem: _,
+            } => None,
+        }
+    }
+
+    pub const fn as_direct_bridged_source(&self) -> Option<BridgedSourceModel> {
+        match self {
+            Self::NobleRegionMachine => Some(BridgedSourceModel::NobleRegionMachine),
+            Self::X86_64StoreWorld
+            | Self::X86_64RegAllocLinked
+            | Self::X86_64NativeAdmitted
+            | Self::BridgedToAdmitted {
+                source_model: _,
+                target_model: _,
+                bridge_theorem: _,
+            } => None,
+        }
+    }
+
     pub const fn effective_admitted_model(&self) -> Option<AdmittedTargetModel> {
         match self {
             Self::NobleRegionMachine => None,
@@ -664,31 +876,115 @@ impl ExecutionModel {
         }
     }
 
-    pub fn matches_bound_model(&self, bound_model: &ExecutionModel) -> bool {
-        if self == bound_model {
-            return true;
-        }
-        match (self, bound_model) {
-            (
-                Self::BridgedToAdmitted {
-                    source_model: BridgedSourceModel::NobleRegionMachine,
-                    target_model,
-                    bridge_theorem: _,
-                },
-                Self::NobleRegionMachine,
-            ) => {
-                let _ = target_model;
-                false
+    /// Verifies exact correspondence between this evidence execution model and `bound_model`
+    /// under an optional consumer-registered [`TrustedBridgeRule`].
+    ///
+    /// - For non-bridged models: requires exact equality (`self == bound_model`).
+    /// - For [`ExecutionModel::BridgedToAdmitted`]: NEVER blindly matches an unverified
+    ///   `bridge_theorem`; requires a matching `trusted_bridge` rule that explicitly transfers
+    ///   [`BridgeTransferredProperty::ResourceAccounting`], after which bounds on the bridged
+    ///   model itself, its exact `target_model`, or its `source_model` are accepted.
+    pub fn matches_bound_model(
+        &self,
+        bound_model: &ExecutionModel,
+        trusted_bridge: Option<&TrustedBridgeRule>,
+    ) -> bool {
+        match self {
+            Self::NobleRegionMachine
+            | Self::X86_64StoreWorld
+            | Self::X86_64RegAllocLinked
+            | Self::X86_64NativeAdmitted => self == bound_model,
+            Self::BridgedToAdmitted {
+                source_model,
+                target_model,
+                bridge_theorem,
+            } => {
+                let Some(rule) = trusted_bridge else {
+                    return false;
+                };
+                if !rule.matches_bridge(*source_model, *target_model, bridge_theorem)
+                    || !rule.transfers(BridgeTransferredProperty::ResourceAccounting)
+                {
+                    return false;
+                }
+                bound_model == self
+                    || bound_model.as_direct_admitted_target() == Some(*target_model)
+                    || bound_model.as_direct_bridged_source() == Some(*source_model)
             }
-            (
-                Self::BridgedToAdmitted {
-                    source_model: _,
-                    target_model,
-                    bridge_theorem: _,
-                },
-                other,
-            ) => other.effective_admitted_model() == Some(*target_model),
-            _ => false,
+        }
+    }
+
+    /// Strict stack-bound model correspondence check.
+    ///
+    /// Native stack bounds MUST NEVER come from model-only [`ExecutionModel::NobleRegionMachine`]
+    /// on any admitted or bridged execution model; bridged models additionally require a matching
+    /// [`TrustedBridgeRule`] transferring BOTH `ResourceAccounting` and `FinalMemory`.
+    pub fn matches_stack_bound_model(
+        &self,
+        stack_bound_model: &ExecutionModel,
+        trusted_bridge: Option<&TrustedBridgeRule>,
+    ) -> bool {
+        match self {
+            Self::NobleRegionMachine => stack_bound_model == &Self::NobleRegionMachine,
+            Self::X86_64StoreWorld | Self::X86_64RegAllocLinked | Self::X86_64NativeAdmitted => {
+                self == stack_bound_model
+            }
+            Self::BridgedToAdmitted {
+                source_model,
+                target_model,
+                bridge_theorem,
+            } => {
+                if stack_bound_model.is_model_only() {
+                    return false;
+                }
+                let Some(rule) = trusted_bridge else {
+                    return false;
+                };
+                if !rule.matches_bridge(*source_model, *target_model, bridge_theorem)
+                    || !rule.transfers(BridgeTransferredProperty::ResourceAccounting)
+                    || !rule.transfers(BridgeTransferredProperty::FinalMemory)
+                {
+                    return false;
+                }
+                stack_bound_model == self
+                    || stack_bound_model.as_direct_admitted_target() == Some(*target_model)
+            }
+        }
+    }
+
+    fn matches_bound_model_structural(&self, bound_model: &ExecutionModel) -> bool {
+        match self {
+            Self::NobleRegionMachine
+            | Self::X86_64StoreWorld
+            | Self::X86_64RegAllocLinked
+            | Self::X86_64NativeAdmitted => self == bound_model,
+            Self::BridgedToAdmitted {
+                source_model,
+                target_model,
+                bridge_theorem: _,
+            } => {
+                bound_model == self
+                    || bound_model.as_direct_admitted_target() == Some(*target_model)
+                    || bound_model.as_direct_bridged_source() == Some(*source_model)
+            }
+        }
+    }
+
+    fn matches_stack_bound_model_structural(&self, stack_bound_model: &ExecutionModel) -> bool {
+        match self {
+            Self::NobleRegionMachine => stack_bound_model == &Self::NobleRegionMachine,
+            Self::X86_64StoreWorld | Self::X86_64RegAllocLinked | Self::X86_64NativeAdmitted => {
+                self == stack_bound_model
+            }
+            Self::BridgedToAdmitted {
+                source_model: _,
+                target_model,
+                bridge_theorem: _,
+            } => {
+                !stack_bound_model.is_model_only()
+                    && (stack_bound_model == self
+                        || stack_bound_model.as_direct_admitted_target() == Some(*target_model))
+            }
         }
     }
 
@@ -747,11 +1043,70 @@ impl ProofScope {
     }
 }
 
-/// Closed enum tracking whether the theorem statement was built strictly by the consumer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ConsumerAuthorityToken {
+enum AuthorityKind {
     ConsumerOwned,
     UntrustedExternal,
+}
+
+/// Opaque, unforgeable token recording whether a theorem statement was built strictly by the
+/// trusted consumer (private fields, ZERO `Deserialize`, ZERO public `ConsumerOwned` variant).
+///
+/// Consumer-owned tokens can ONLY be minted by:
+/// - [`crate::pilot_binding::ConsumerPilotStatement::authority_token`], or
+/// - [`ConsumerAdmissionPolicy::mint_verified_authority`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConsumerAuthorityToken {
+    kind: AuthorityKind,
+    statement_blake3: [u8; 32],
+}
+
+impl ConsumerAuthorityToken {
+    /// Marks a statement as externally supplied / untrusted (always rejected on admission).
+    pub const fn untrusted_external() -> Self {
+        Self {
+            kind: AuthorityKind::UntrustedExternal,
+            statement_blake3: [0u8; 32],
+        }
+    }
+
+    pub(crate) fn mint_consumer_owned(
+        statement_blake3: [u8; 32],
+    ) -> Result<Self, AdmissionPolicyError> {
+        if statement_blake3 == [0u8; 32] {
+            return Err(AdmissionPolicyError::new(
+                E_ADMISSION_STATEMENT_NOT_CONSUMER_OWNED,
+                "consumer-owned authority token requires a non-zero statement_blake3",
+            ));
+        }
+        Ok(Self {
+            kind: AuthorityKind::ConsumerOwned,
+            statement_blake3,
+        })
+    }
+
+    pub const fn is_consumer_owned(&self) -> bool {
+        match self.kind {
+            AuthorityKind::ConsumerOwned => true,
+            AuthorityKind::UntrustedExternal => false,
+        }
+    }
+
+    pub const fn statement_blake3(&self) -> [u8; 32] {
+        self.statement_blake3
+    }
+
+    fn hash_into(&self, h: &mut blake3::Hasher) {
+        let Self {
+            kind,
+            statement_blake3,
+        } = self;
+        match kind {
+            AuthorityKind::ConsumerOwned => h.update(&[1u8]),
+            AuthorityKind::UntrustedExternal => h.update(&[0u8]),
+        };
+        h.update(statement_blake3);
+    }
 }
 
 /// Content-addressed identities bound to an evidence record.
@@ -807,10 +1162,7 @@ impl EvidenceIdentities {
             }
         }
         h.update(checker_digest);
-        match statement_authority {
-            ConsumerAuthorityToken::ConsumerOwned => h.update(&[1u8]),
-            ConsumerAuthorityToken::UntrustedExternal => h.update(&[0u8]),
-        };
+        statement_authority.hash_into(h);
     }
 }
 
@@ -841,12 +1193,24 @@ impl ResearchEvidence {
         adapter_meta.validate()?;
         properties.final_memory.validate_units()?;
         if let ResourceEvidence::Proven(ref bound) = properties.execution_bound {
-            if !execution_model.matches_bound_model(bound.execution_model()) {
+            if !execution_model.matches_bound_model_structural(bound.execution_model()) {
                 return Err(AdmissionPolicyError::new(
                     E_EVIDENCE_BOUND_MODEL_MISMATCH,
                     format!(
                         "ProvenBound execution model `{}` disagrees with evidence execution model `{}`",
                         bound.execution_model().label(),
+                        execution_model.label()
+                    ),
+                ));
+            }
+        }
+        if let PropertyStatus::Established(ref sb) = properties.final_memory.stack_bound {
+            if !execution_model.matches_stack_bound_model_structural(sb.execution_model()) {
+                return Err(AdmissionPolicyError::new(
+                    E_ADMISSION_STACK_BOUND_MODEL_MISMATCH,
+                    format!(
+                        "final_memory.stack_bound execution model `{}` disagrees with evidence execution model `{}`",
+                        sb.execution_model().label(),
                         execution_model.label()
                     ),
                 ));
@@ -1115,35 +1479,78 @@ impl ReleaseProfile {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConsumerAdmissionPolicy {
     pub admitted_models: BTreeSet<AdmittedTargetModel>,
+    pub trusted_bridges: BTreeSet<TrustedBridgeRule>,
     pub required_pinned_spec_id: Option<[u8; 32]>,
     pub required_leakage_policy: Option<LeakagePolicyKind>,
-    pub required_checker_digest: Option<[u8; 32]>,
+    pub required_checker_digest: [u8; 32],
+    pub allow_bounded_domain: bool,
+    pub allowed_bounded_domain: Option<u64>,
 }
 
 impl ConsumerAdmissionPolicy {
-    /// Strict default consumer policy admitting `X86_64NativeAdmitted`, `X86_64StoreWorld`,
-    /// and `X86_64RegAllocLinked` (NEVER model-only `NobleRegionMachine`).
-    pub fn strict_default() -> Self {
+    /// Strict consumer policy admitting `X86_64NativeAdmitted`, `X86_64StoreWorld`,
+    /// and `X86_64RegAllocLinked` (NEVER model-only `NobleRegionMachine`), with ZERO trusted
+    /// bridges by default, `allow_bounded_domain: false`, and a mandatory non-zero
+    /// `required_checker_digest`.
+    pub fn strict(checker_digest: [u8; 32]) -> Result<Self, AdmissionPolicyError> {
+        if checker_digest == [0u8; 32] {
+            return Err(AdmissionPolicyError::new(
+                E_POLICY_CHECKER_DIGEST_REQUIRED,
+                "ConsumerAdmissionPolicy::strict requires a non-zero required_checker_digest",
+            ));
+        }
         let mut admitted_models = BTreeSet::new();
         admitted_models.insert(AdmittedTargetModel::X86_64NativeAdmitted);
         admitted_models.insert(AdmittedTargetModel::X86_64StoreWorld);
         admitted_models.insert(AdmittedTargetModel::X86_64RegAllocLinked);
-        Self {
+        Ok(Self {
             admitted_models,
+            trusted_bridges: BTreeSet::new(),
             required_pinned_spec_id: None,
             required_leakage_policy: None,
-            required_checker_digest: None,
+            required_checker_digest: checker_digest,
+            allow_bounded_domain: false,
+            allowed_bounded_domain: None,
+        })
+    }
+
+    /// Registers a consumer-pinned [`TrustedBridgeRule`] on this policy.
+    pub fn with_trusted_bridge(mut self, rule: TrustedBridgeRule) -> Self {
+        self.trusted_bridges.insert(rule);
+        self
+    }
+
+    /// Mints a consumer-owned [`ConsumerAuthorityToken`] bound to a non-zero `statement_blake3`
+    /// after verifying this policy carries a non-zero `required_checker_digest`.
+    pub fn mint_verified_authority(
+        &self,
+        statement_blake3: [u8; 32],
+    ) -> Result<ConsumerAuthorityToken, AdmissionPolicyError> {
+        if self.required_checker_digest == [0u8; 32] {
+            return Err(AdmissionPolicyError::new(
+                E_POLICY_CHECKER_DIGEST_REQUIRED,
+                "cannot mint verified authority with an all-zero required_checker_digest",
+            ));
         }
+        ConsumerAuthorityToken::mint_consumer_owned(statement_blake3)
     }
 
     /// Authorizes [`ResearchEvidence`] for `required_profile`, returning a sealed
     /// [`AdmissionCapability`] ONLY when every requirement holds.
     ///
     /// Hard rules:
+    /// - All-zero `required_checker_digest` fails closed with [`E_POLICY_CHECKER_DIGEST_REQUIRED`].
+    /// - `ProofScope::BoundedDomain` fails closed with [`E_ADMISSION_BOUNDED_DOMAIN_REJECTED`]
+    ///   unless `allow_bounded_domain == true` AND `allowed_bounded_domain == Some(max_input_measure)`.
     /// - Model-only or unadmitted execution models fail closed with
     ///   [`E_ADMISSION_MODEL_ONLY_NOT_ADMITTED`].
+    /// - `ExecutionModel::BridgedToAdmitted` requires a matching registered [`TrustedBridgeRule`]
+    ///   (`E_ADMISSION_UNTRUSTED_BRIDGE`) transferring EVERY property required by `required_profile`
+    ///   (`E_ADMISSION_BRIDGE_PROPERTY_NOT_TRANSFERRED`).
     /// - Missing [`ProvenBound`] fails closed on ALL four profiles with
     ///   [`E_ADMISSION_BOUND_REQUIRED`].
+    /// - `final_memory.stack_bound` model mismatches (including `NobleRegionMachine`) fail closed
+    ///   with [`E_ADMISSION_STACK_BOUND_MODEL_MISMATCH`].
     /// - Missing required properties NEVER weaken the requested profile.
     pub fn authorize(
         &self,
@@ -1152,10 +1559,20 @@ impl ConsumerAdmissionPolicy {
     ) -> Result<AdmissionCapability, AdmissionPolicyError> {
         let Self {
             admitted_models,
+            trusted_bridges,
             required_pinned_spec_id,
             required_leakage_policy,
             required_checker_digest,
+            allow_bounded_domain,
+            allowed_bounded_domain,
         } = self;
+
+        if *required_checker_digest == [0u8; 32] {
+            return Err(AdmissionPolicyError::new(
+                E_POLICY_CHECKER_DIGEST_REQUIRED,
+                "ConsumerAdmissionPolicy requires a non-zero required_checker_digest",
+            ));
+        }
 
         let ResearchEvidence {
             identities,
@@ -1169,40 +1586,115 @@ impl ConsumerAdmissionPolicy {
         adapter_meta.validate()?;
         properties.final_memory.validate_units()?;
 
-        if identities.statement_authority != ConsumerAuthorityToken::ConsumerOwned {
+        if !identities.statement_authority.is_consumer_owned()
+            || identities.statement_authority.statement_blake3() == [0u8; 32]
+        {
             return Err(AdmissionPolicyError::new(
                 E_ADMISSION_STATEMENT_NOT_CONSUMER_OWNED,
-                "admission requires ConsumerOwned theorem statement authority",
+                "admission requires a consumer-minted ConsumerAuthorityToken",
             ));
         }
 
-        if let Some(expected_checker) = required_checker_digest {
-            if identities.checker_digest != *expected_checker {
-                return Err(AdmissionPolicyError::new(
-                    E_ADMISSION_CHECKER_DIGEST_MISMATCH,
-                    "evidence checker_digest disagrees with consumer admission policy pin",
-                ));
+        if identities.checker_digest != *required_checker_digest {
+            return Err(AdmissionPolicyError::new(
+                E_ADMISSION_CHECKER_DIGEST_MISMATCH,
+                "evidence checker_digest disagrees with consumer admission policy pin",
+            ));
+        }
+
+        match proof_scope {
+            ProofScope::UnboundedSymbolic => {}
+            ProofScope::BoundedDomain { max_input_measure } => {
+                let permitted = *allow_bounded_domain
+                    && matches!(
+                        allowed_bounded_domain,
+                        Some(expected) if *expected > 0 && *max_input_measure == *expected
+                    );
+                if !permitted {
+                    return Err(AdmissionPolicyError::new(
+                        E_ADMISSION_BOUNDED_DOMAIN_REJECTED,
+                        format!(
+                            "ProofScope::BoundedDomain({max_input_measure}) is rejected on release profile `{}` without matching consumer opt-in",
+                            required_profile.as_str()
+                        ),
+                    ));
+                }
             }
         }
 
-        let Some(target_model) = execution_model.effective_admitted_model() else {
-            return Err(AdmissionPolicyError::new(
-                E_ADMISSION_MODEL_ONLY_NOT_ADMITTED,
-                format!(
-                    "model-only execution model `{}` cannot be admitted without a verified bridge",
-                    execution_model.label()
-                ),
-            ));
+        let matched_bridge: Option<&TrustedBridgeRule> = match execution_model {
+            ExecutionModel::NobleRegionMachine => {
+                return Err(AdmissionPolicyError::new(
+                    E_ADMISSION_MODEL_ONLY_NOT_ADMITTED,
+                    "model-only execution model `noble_region_machine` cannot be admitted without a registered trusted bridge",
+                ));
+            }
+            ExecutionModel::X86_64StoreWorld
+            | ExecutionModel::X86_64RegAllocLinked
+            | ExecutionModel::X86_64NativeAdmitted => {
+                let Some(target_model) = execution_model.as_direct_admitted_target() else {
+                    return Err(AdmissionPolicyError::new(
+                        E_ADMISSION_MODEL_ONLY_NOT_ADMITTED,
+                        "execution model is not an admitted target model",
+                    ));
+                };
+                if !admitted_models.contains(&target_model) {
+                    return Err(AdmissionPolicyError::new(
+                        E_ADMISSION_MODEL_ONLY_NOT_ADMITTED,
+                        format!(
+                            "execution model `{}` is not in consumer policy's admitted_models set",
+                            target_model.as_str()
+                        ),
+                    ));
+                }
+                None
+            }
+            ExecutionModel::BridgedToAdmitted {
+                source_model,
+                target_model,
+                bridge_theorem,
+            } => {
+                if !admitted_models.contains(target_model) {
+                    return Err(AdmissionPolicyError::new(
+                        E_ADMISSION_MODEL_ONLY_NOT_ADMITTED,
+                        format!(
+                            "bridged target model `{}` is not in consumer policy's admitted_models set",
+                            target_model.as_str()
+                        ),
+                    ));
+                }
+                let Some(rule) = trusted_bridges
+                    .iter()
+                    .find(|r| r.matches_bridge(*source_model, *target_model, bridge_theorem))
+                else {
+                    return Err(AdmissionPolicyError::new(
+                        E_ADMISSION_UNTRUSTED_BRIDGE,
+                        format!(
+                            "untrusted semantic bridge `{}::{}` from `{}` to `{}` is not registered in policy.trusted_bridges",
+                            bridge_theorem.module(),
+                            bridge_theorem.theorem_name(),
+                            source_model.as_str(),
+                            target_model.as_str(),
+                        ),
+                    ));
+                };
+                for req_prop in BridgeTransferredProperty::required_for_profile(required_profile) {
+                    if !rule.transfers(*req_prop) {
+                        return Err(AdmissionPolicyError::new(
+                            E_ADMISSION_BRIDGE_PROPERTY_NOT_TRANSFERRED,
+                            format!(
+                                "registered bridge `{}::{}` does not transfer `{}` required by `{}`",
+                                bridge_theorem.module(),
+                                bridge_theorem.theorem_name(),
+                                req_prop.as_str(),
+                                required_profile.as_str(),
+                            ),
+                        ));
+                    }
+                }
+                Some(rule)
+            }
         };
-        if !admitted_models.contains(&target_model) {
-            return Err(AdmissionPolicyError::new(
-                E_ADMISSION_MODEL_ONLY_NOT_ADMITTED,
-                format!(
-                    "execution model `{}` is not in consumer policy's admitted_models set",
-                    target_model.as_str()
-                ),
-            ));
-        }
 
         let EstablishedProperties {
             return_value,
@@ -1226,15 +1718,28 @@ impl ConsumerAdmissionPolicy {
                 ));
             }
             ResourceEvidence::Proven(b) => {
-                if !execution_model.matches_bound_model(b.execution_model()) {
+                if !execution_model.matches_bound_model(b.execution_model(), matched_bridge) {
                     return Err(AdmissionPolicyError::new(
                         E_EVIDENCE_BOUND_MODEL_MISMATCH,
-                        "ProvenBound execution model disagrees with evidence execution model",
+                        "ProvenBound execution model disagrees with evidence execution model or bridge accounting",
                     ));
                 }
                 b.as_ref().clone()
             }
         };
+
+        if let PropertyStatus::Established(ref sb) = final_memory.stack_bound {
+            if !execution_model.matches_stack_bound_model(sb.execution_model(), matched_bridge) {
+                return Err(AdmissionPolicyError::new(
+                    E_ADMISSION_STACK_BOUND_MODEL_MISMATCH,
+                    format!(
+                        "final_memory.stack_bound execution model `{}` is not valid for admitted execution model `{}`",
+                        sb.execution_model().label(),
+                        execution_model.label(),
+                    ),
+                ));
+            }
+        }
 
         // Base obligations required by CompilationVerified and every stronger profile.
         if !return_value.is_established() {
@@ -1561,6 +2066,16 @@ impl CallableCalleeWitness {
         properties
             .final_memory
             .check_complete_for_callable_callee()?;
+        if let PropertyStatus::Established(ref sb) = properties.final_memory.stack_bound {
+            if sb.execution_model().is_model_only()
+                || !execution_model.matches_stack_bound_model_structural(sb.execution_model())
+            {
+                return Err(AdmissionPolicyError::new(
+                    E_ADMISSION_STACK_BOUND_MODEL_MISMATCH,
+                    "CallableCalleeWitness rejects model-only or mismatched final_memory.stack_bound",
+                ));
+            }
+        }
 
         let mut h = blake3::Hasher::new();
         h.update(CALLABLE_CALLEE_WITNESS_DIGEST_DOMAIN.as_bytes());
@@ -1726,15 +2241,28 @@ mod tests {
     #[test]
     fn model_only_rejected_while_admitted_and_bridged_pass() {
         let spec_id = [0x22u8; 32];
+        let checker = [0x55u8; 32];
+        let bridge_thm = thm("region_to_native_bridge");
+        let bridge_rule = TrustedBridgeRule::full_transfer(
+            BridgedSourceModel::NobleRegionMachine,
+            AdmittedTargetModel::X86_64NativeAdmitted,
+            bridge_thm.statement_blake3(),
+        )
+        .expect("trusted bridge rule");
+        let policy = ConsumerAdmissionPolicy::strict(checker)
+            .expect("strict policy")
+            .with_trusted_bridge(bridge_rule);
+        let auth = policy
+            .mint_verified_authority([0x77u8; 32])
+            .expect("minted consumer authority");
         let ids = EvidenceIdentities {
             kernel_name: "noble_levenshtein".to_string(),
             artifact_blake3: [0x33u8; 32],
             source_ssa_blake3: [0x44u8; 32],
             spec_id: Some(spec_id),
-            checker_digest: [0x55u8; 32],
-            statement_authority: ConsumerAuthorityToken::ConsumerOwned,
+            checker_digest: checker,
+            statement_authority: auth,
         };
-        let policy = ConsumerAdmissionPolicy::strict_default();
 
         let model_only = ResearchEvidence::new(
             ids.clone(),
@@ -1752,7 +2280,7 @@ mod tests {
         let bridged_model = ExecutionModel::BridgedToAdmitted {
             source_model: BridgedSourceModel::NobleRegionMachine,
             target_model: AdmittedTargetModel::X86_64NativeAdmitted,
-            bridge_theorem: thm("region_to_native_bridge"),
+            bridge_theorem: bridge_thm,
         };
         let bridged = ResearchEvidence::new(
             ids,
@@ -1774,13 +2302,18 @@ mod tests {
     #[test]
     fn unsafe_adapters_and_widening_rejected_fail_closed() {
         let spec_id = [0x22u8; 32];
+        let checker = [0x55u8; 32];
+        let policy = ConsumerAdmissionPolicy::strict(checker).expect("strict policy");
+        let auth = policy
+            .mint_verified_authority([0x77u8; 32])
+            .expect("minted consumer authority");
         let ids = EvidenceIdentities {
             kernel_name: "k".to_string(),
             artifact_blake3: [0x33u8; 32],
             source_ssa_blake3: [0x44u8; 32],
             spec_id: Some(spec_id),
-            checker_digest: [0x55u8; 32],
-            statement_authority: ConsumerAuthorityToken::ConsumerOwned,
+            checker_digest: checker,
+            statement_authority: auth,
         };
 
         let mut bad_zero = sound_meta();
@@ -1836,5 +2369,142 @@ mod tests {
         let widen_err = verify_repackage_monotone(narrowed.properties(), &full)
             .expect_err("widening must fail");
         assert_eq!(widen_err.code, E_ADAPTER_WIDENED_GUARANTEE);
+    }
+
+    #[test]
+    fn p0_theorem_ref_untrusted_bridge_bounded_domain_and_stack_model_rejected() {
+        // 1. TheoremRef rejects zero digest, empty, whitespace, control, non-ASCII.
+        assert_eq!(
+            TheoremRef::new("NobleTest", "thm", [0u8; 32])
+                .expect_err("zero digest")
+                .code,
+            E_THEOREM_REF_INVALID
+        );
+        assert_eq!(
+            TheoremRef::new("Noble Test", "thm", [0x11u8; 32])
+                .expect_err("whitespace module")
+                .code,
+            E_THEOREM_REF_INVALID
+        );
+        assert_eq!(
+            TheoremRef::new("NobleTest", "thm\n", [0x11u8; 32])
+                .expect_err("control char")
+                .code,
+            E_THEOREM_REF_INVALID
+        );
+        assert_eq!(
+            TheoremRef::new("NobleTest", "théorem", [0x11u8; 32])
+                .expect_err("non-ascii")
+                .code,
+            E_THEOREM_REF_INVALID
+        );
+
+        // 2. Policy rejects all-zero checker digest.
+        assert_eq!(
+            ConsumerAdmissionPolicy::strict([0u8; 32])
+                .expect_err("zero checker digest")
+                .code,
+            E_POLICY_CHECKER_DIGEST_REQUIRED
+        );
+
+        // 3. Untrusted BridgedToAdmitted rejected, and partial bridge missing properties rejected.
+        let checker = [0x99u8; 32];
+        let spec_id = [0x22u8; 32];
+        let strict_pol = ConsumerAdmissionPolicy::strict(checker).expect("strict");
+        let auth = strict_pol
+            .mint_verified_authority([0xAAu8; 32])
+            .expect("auth");
+        let ids = EvidenceIdentities {
+            kernel_name: "k".to_string(),
+            artifact_blake3: [0x33u8; 32],
+            source_ssa_blake3: [0x44u8; 32],
+            spec_id: Some(spec_id),
+            checker_digest: checker,
+            statement_authority: auth,
+        };
+        let bridge_thm = thm("forged_bridge");
+        let bridged_model = ExecutionModel::BridgedToAdmitted {
+            source_model: BridgedSourceModel::NobleRegionMachine,
+            target_model: AdmittedTargetModel::X86_64NativeAdmitted,
+            bridge_theorem: bridge_thm.clone(),
+        };
+        assert!(!bridged_model.matches_bound_model(&ExecutionModel::X86_64NativeAdmitted, None));
+
+        let bridged_ev = ResearchEvidence::new(
+            ids.clone(),
+            bridged_model.clone(),
+            ProofScope::UnboundedSymbolic,
+            sound_meta(),
+            full_props(bridged_model.clone(), spec_id),
+        )
+        .expect("structural research evidence");
+        assert_eq!(
+            strict_pol
+                .authorize(&bridged_ev, ReleaseProfile::CompilationVerified)
+                .expect_err("untrusted bridge must fail")
+                .code,
+            E_ADMISSION_UNTRUSTED_BRIDGE
+        );
+
+        // Bridge registered with only ReturnValue fails missing required properties.
+        let mut partial_props = BTreeSet::new();
+        partial_props.insert(BridgeTransferredProperty::ReturnValue);
+        let partial_rule = TrustedBridgeRule::new(
+            BridgedSourceModel::NobleRegionMachine,
+            AdmittedTargetModel::X86_64NativeAdmitted,
+            bridge_thm.statement_blake3(),
+            partial_props,
+        )
+        .expect("partial rule");
+        let partial_pol = strict_pol.clone().with_trusted_bridge(partial_rule);
+        assert_eq!(
+            partial_pol
+                .authorize(&bridged_ev, ReleaseProfile::CompilationVerified)
+                .expect_err("bridge missing required properties")
+                .code,
+            E_ADMISSION_BRIDGE_PROPERTY_NOT_TRANSFERRED
+        );
+
+        // 4. ProofScope::BoundedDomain rejected on all release profiles by default.
+        let bounded_ev = ResearchEvidence::new(
+            ids.clone(),
+            ExecutionModel::X86_64NativeAdmitted,
+            ProofScope::BoundedDomain {
+                max_input_measure: 64,
+            },
+            sound_meta(),
+            full_props(ExecutionModel::X86_64NativeAdmitted, spec_id),
+        )
+        .expect("bounded research evidence");
+        assert_eq!(
+            strict_pol
+                .authorize(&bounded_ev, ReleaseProfile::CompilationVerified)
+                .expect_err("bounded domain rejected by default")
+                .code,
+            E_ADMISSION_BOUNDED_DOMAIN_REJECTED
+        );
+        let mut opt_in = strict_pol.clone();
+        opt_in.allow_bounded_domain = true;
+        opt_in.allowed_bounded_domain = Some(64);
+        assert!(opt_in
+            .authorize(&bounded_ev, ReleaseProfile::CompilationVerified)
+            .is_ok());
+
+        // 5. NobleRegionMachine stack_bound rejected from admitted/bridged models.
+        let mut bad_stack = full_props(ExecutionModel::X86_64NativeAdmitted, spec_id);
+        bad_stack.final_memory.stack_bound =
+            PropertyStatus::Established(sample_stack_bound(ExecutionModel::NobleRegionMachine));
+        assert_eq!(
+            ResearchEvidence::new(
+                ids,
+                ExecutionModel::X86_64NativeAdmitted,
+                ProofScope::UnboundedSymbolic,
+                sound_meta(),
+                bad_stack,
+            )
+            .expect_err("NobleRegionMachine stack_bound rejected")
+            .code,
+            E_ADMISSION_STACK_BOUND_MODEL_MISMATCH
+        );
     }
 }

@@ -27,23 +27,28 @@ use noble_pcc::release::{
     build_consumer_pilot_statement,
     evidence::{
         repackage_evidence, verify_repackage_monotone, AdapterSoundnessMeta, AdmissionSlotBinding,
-        AdmittedTargetModel, BridgedSourceModel, CallableCalleeWitness,
+        AdmittedTargetModel, BridgeTransferredProperty, BridgedSourceModel, CallableCalleeWitness,
         CallerVisibleMemoryObligations, ConsumerAdmissionPolicy, ConsumerAuthorityToken,
         EntryPreconditionWitness, EstablishedProperties, EvidenceIdentities, ExecutionModel,
         LeakagePolicyEvidence, LeakagePolicyKind, ProofScope, ProjectionChoice, PropertyProjection,
         PropertyStatus, ReleaseProfile, ResearchEvidence, ResourceObserverKind,
-        SpecAgreementEvidence, StackInitialStateAssumption, TheoremRef,
+        SpecAgreementEvidence, StackInitialStateAssumption, TheoremRef, TrustedBridgeRule,
         E_ADAPTER_UNCONSTRAINED_RESOURCE_OBSERVER, E_ADAPTER_VACUOUS_ENTRY_PRECONDITION,
-        E_ADAPTER_WIDENED_GUARANTEE, E_ADAPTER_ZEROED_STACK_ASSUMPTION, E_ADMISSION_BOUND_REQUIRED,
-        E_ADMISSION_INCOMPLETE_FINAL_MEMORY, E_ADMISSION_LEAKAGE_POLICY_MISMATCH,
-        E_ADMISSION_MISSING_LEAKAGE_POLICY, E_ADMISSION_MODEL_ONLY_NOT_ADMITTED,
-        E_ADMISSION_PROFILE_TOO_WEAK_FOR_CALLEE, E_ADMISSION_STATEMENT_NOT_CONSUMER_OWNED,
-        E_EVIDENCE_STACK_BOUND_WRONG_UNIT,
+        E_ADAPTER_WIDENED_GUARANTEE, E_ADAPTER_ZEROED_STACK_ASSUMPTION,
+        E_ADMISSION_BOUNDED_DOMAIN_REJECTED, E_ADMISSION_BOUND_REQUIRED,
+        E_ADMISSION_BRIDGE_PROPERTY_NOT_TRANSFERRED, E_ADMISSION_INCOMPLETE_FINAL_MEMORY,
+        E_ADMISSION_LEAKAGE_POLICY_MISMATCH, E_ADMISSION_MISSING_LEAKAGE_POLICY,
+        E_ADMISSION_MODEL_ONLY_NOT_ADMITTED, E_ADMISSION_PROFILE_TOO_WEAK_FOR_CALLEE,
+        E_ADMISSION_STACK_BOUND_MODEL_MISMATCH, E_ADMISSION_STATEMENT_NOT_CONSUMER_OWNED,
+        E_ADMISSION_UNTRUSTED_BRIDGE, E_EVIDENCE_STACK_BOUND_WRONG_UNIT,
+        E_POLICY_CHECKER_DIGEST_REQUIRED, E_THEOREM_REF_INVALID,
     },
     pilot_binding::{
-        HintFragment, LocationHints, NssaSourceParserPort, ValidatedImageBinding,
+        ElfBindingMode, HintFragment, LocationHints, NssaSourceParserPort, ValidatedImageBinding,
+        E_ELF_DYNAMIC_FORBIDDEN, E_ELF_NOT_ET_EXEC, E_ELF_PVH_PHYSICAL_INVALID,
         E_IMAGE_EXTRA_EXEC_BYTES, E_IMAGE_FRAGMENT_DISPLACED, E_IMAGE_FRAGMENT_DUPLICATE,
-        E_IMAGE_INVALID_JUMP_TARGET, E_IMAGE_LOADER_BYTES_MISMATCH, E_IMAGE_UNDECODABLE_GAP,
+        E_IMAGE_INVALID_JUMP_TARGET, E_IMAGE_LOADER_BYTES_MISMATCH,
+        E_IMAGE_UNDECLARED_BRANCH_TARGET, E_IMAGE_UNDECODABLE_GAP, E_IMAGE_UNDECODABLE_INSTRUCTION,
         E_PILOT_SOURCE_AUTHORITY_MISMATCH,
     },
     proof_index::{
@@ -52,8 +57,9 @@ use noble_pcc::release::{
     resource_bound::{
         compare_bounds, AccountingRule, BoundExpr, BoundOrder, InputDomain, InputParamRange,
         ProvenBound, ResourceEvidence, ResourceUnit, E_BOUND_ACCOUNTING_UNIT_MISMATCH,
-        E_BOUND_EMPTY_DOMAIN, E_BOUND_OUT_OF_DOMAIN, E_BOUND_OVERFLOW,
-        E_BOUND_PLACEHOLDER_FORBIDDEN, E_BOUND_UNIT_MISMATCH,
+        E_BOUND_DOMAIN_MISMATCH, E_BOUND_EMPTY_DOMAIN, E_BOUND_INVALID_DOMAIN,
+        E_BOUND_OUT_OF_DOMAIN, E_BOUND_OVERFLOW, E_BOUND_PLACEHOLDER_FORBIDDEN,
+        E_BOUND_UNDECLARED_VAR, E_BOUND_UNIT_MISMATCH,
     },
     witness_envelope::{
         AllocationWitness, CalleeDependencyEntry, DependencyWitness, FragmentLayoutEntry,
@@ -64,8 +70,8 @@ use noble_pcc::release::{
     NobleSsaAstParser,
 };
 use noble_pcc_elf_core::elf64_loader::{
-    ELF64_EHDR_SIZE, ELF64_PHENTSIZE, ELFCLASS64, ELFDATA2LSB, ELF_MAGIC, EM_X86_64, ET_EXEC,
-    EV_CURRENT, PF_R, PF_X,
+    ELF64_EHDR_SIZE, ELF64_PHENTSIZE, ELFCLASS64, ELFDATA2LSB, ELF_MAGIC, EM_X86_64, ET_DYN,
+    ET_EXEC, EV_CURRENT, PF_R, PF_X,
 };
 
 fn repo_root() -> PathBuf {
@@ -213,33 +219,61 @@ fn full_established_properties(
     }
 }
 
+fn emit_valid_x86_64_block(len: usize, seed: u8) -> Vec<u8> {
+    let mut out = Vec::with_capacity(len);
+    if len >= 4 {
+        // add rax, imm8 (seed-distinct deterministic 4-byte x86-64 instruction)
+        out.extend_from_slice(&[0x48, 0x83, 0xc0, seed]);
+    }
+    while out.len() + 3 <= len {
+        // mov r8, r9 (3-byte x86-64 instruction)
+        out.extend_from_slice(&[0x4d, 0x89, 0xc8]);
+    }
+    while out.len() + 2 <= len {
+        // xor eax, eax (2-byte x86-64 instruction)
+        out.extend_from_slice(&[0x31, 0xc0]);
+    }
+    while out.len() < len {
+        // nop (1-byte x86-64 instruction)
+        out.push(0x90);
+    }
+    out
+}
+
 fn build_deterministic_image(seed: u8, total_len: usize) -> (Vec<u8>, Vec<HintFragment>, u64) {
     assert!(total_len >= 16);
-    let mut rx = Vec::with_capacity(total_len);
-    for i in 0..total_len {
-        rx.push(seed.wrapping_add((i as u8).wrapping_mul(13)));
-    }
     let epi_len = 8usize;
     let body_len = total_len - epi_len;
     let mid = body_len / 2;
     let epi_off = body_len as u64;
+
+    let frag0 = emit_valid_x86_64_block(mid, seed);
+    let frag1 = emit_valid_x86_64_block(body_len - mid, seed.wrapping_add(1));
+    // Valid 8-byte x86-64 epilogue: mov rax, rbx (3B) + add rax, imm8 (4B) + ret (1B)
+    let frag2 = vec![0x48u8, 0x89, 0xd8, 0x48, 0x83, 0xc0, seed, 0xc3];
+    let mut rx = Vec::with_capacity(total_len);
+    rx.extend_from_slice(&frag0);
+    rx.extend_from_slice(&frag1);
+    rx.extend_from_slice(&frag2);
+    assert_eq!(rx.len(), total_len);
+
     let frags = vec![
         HintFragment {
             offset: 0,
             len: mid as u64,
-            bytes: rx[0..mid].to_vec(),
+            bytes: frag0,
             jump_targets: vec![mid as u64, epi_off],
         },
         HintFragment {
             offset: mid as u64,
             len: (body_len - mid) as u64,
-            bytes: rx[mid..body_len].to_vec(),
+            bytes: frag1,
             jump_targets: vec![mid as u64, epi_off],
         },
         HintFragment {
             offset: epi_off,
             len: epi_len as u64,
-            bytes: rx[body_len..total_len].to_vec(),
+            bytes: frag2,
             jump_targets: vec![],
         },
     ];
@@ -367,11 +401,20 @@ fn gate1_both_myers_builds_and_writable_kernel_reach_pilot_statement_and_proof_i
     )
     .expect("writable-output kv_slot_commit pilot statement");
 
-    let policy = ConsumerAdmissionPolicy::strict_default();
+    let bridge_thm = thm("NobleRegionBridge", "region_to_native_admitted", 0x99);
+    let bridge_rule = TrustedBridgeRule::full_transfer(
+        BridgedSourceModel::NobleRegionMachine,
+        AdmittedTargetModel::X86_64NativeAdmitted,
+        bridge_thm.statement_blake3(),
+    )
+    .expect("trusted bridge rule");
+    let policy = ConsumerAdmissionPolicy::strict(checker_digest)
+        .expect("strict policy")
+        .with_trusted_bridge(bridge_rule);
     let bridged_model = ExecutionModel::BridgedToAdmitted {
         source_model: BridgedSourceModel::NobleRegionMachine,
         target_model: AdmittedTargetModel::X86_64NativeAdmitted,
-        bridge_theorem: thm("NobleRegionBridge", "region_to_native_admitted", 0x99),
+        bridge_theorem: bridge_thm,
     };
 
     let reg_bound = ProvenBound::new(
@@ -421,7 +464,7 @@ fn gate1_both_myers_builds_and_writable_kernel_reach_pilot_statement_and_proof_i
             source_ssa_blake3: reg_stmt.ssa_blake3(),
             spec_id: reg_stmt.spec_id(),
             checker_digest,
-            statement_authority: ConsumerAuthorityToken::ConsumerOwned,
+            statement_authority: reg_stmt.authority_token(),
         },
         bridged_model.clone(),
         ProofScope::UnboundedSymbolic,
@@ -443,7 +486,7 @@ fn gate1_both_myers_builds_and_writable_kernel_reach_pilot_statement_and_proof_i
             source_ssa_blake3: sup_stmt.ssa_blake3(),
             spec_id: sup_stmt.spec_id(),
             checker_digest,
-            statement_authority: ConsumerAuthorityToken::ConsumerOwned,
+            statement_authority: sup_stmt.authority_token(),
         },
         bridged_model.clone(),
         ProofScope::UnboundedSymbolic,
@@ -465,7 +508,7 @@ fn gate1_both_myers_builds_and_writable_kernel_reach_pilot_statement_and_proof_i
             source_ssa_blake3: kv_stmt.ssa_blake3(),
             spec_id: kv_stmt.spec_id(),
             checker_digest,
-            statement_authority: ConsumerAuthorityToken::ConsumerOwned,
+            statement_authority: kv_stmt.authority_token(),
         },
         ExecutionModel::X86_64NativeAdmitted,
         ProofScope::UnboundedSymbolic,
@@ -532,19 +575,20 @@ fn gate1_both_myers_builds_and_writable_kernel_reach_pilot_statement_and_proof_i
 #[test]
 fn gate2_model_only_rejected_while_admitted_and_bridged_pass_and_missing_fields_never_weaken() {
     let spec_id = [0x5Au8; 32];
+    let checker = [0x33u8; 32];
+    let mut policy = ConsumerAdmissionPolicy::strict(checker).expect("strict policy");
+    policy.required_pinned_spec_id = Some(spec_id);
+    policy.required_leakage_policy = Some(LeakagePolicyKind::ConstantTimeControlAndAddress);
+    let auth = policy
+        .mint_verified_authority([0x88u8; 32])
+        .expect("minted consumer authority");
     let ids = EvidenceIdentities {
         kernel_name: "noble_levenshtein".to_string(),
         artifact_blake3: [0x11u8; 32],
         source_ssa_blake3: [0x22u8; 32],
         spec_id: Some(spec_id),
-        checker_digest: [0x33u8; 32],
-        statement_authority: ConsumerAuthorityToken::ConsumerOwned,
-    };
-    let policy = ConsumerAdmissionPolicy {
-        required_pinned_spec_id: Some(spec_id),
-        required_leakage_policy: Some(LeakagePolicyKind::ConstantTimeControlAndAddress),
-        required_checker_digest: Some([0x33u8; 32]),
-        admitted_models: ConsumerAdmissionPolicy::strict_default().admitted_models,
+        checker_digest: checker,
+        statement_authority: auth,
     };
 
     // Model-only NobleRegionMachine with valid hashes & proven bound CANNOT be admitted under any profile!
@@ -701,15 +745,19 @@ fn gate2_model_only_rejected_while_admitted_and_bridged_pass_and_missing_fields_
 #[test]
 fn gate3_unknown_resource_and_placeholder_u64_max_cannot_satisfy_any_admitted_profile() {
     let spec_id = [0x66u8; 32];
+    let checker = [0x99u8; 32];
+    let policy = ConsumerAdmissionPolicy::strict(checker).expect("strict policy");
+    let auth = policy
+        .mint_verified_authority([0xAAu8; 32])
+        .expect("minted consumer authority");
     let ids = EvidenceIdentities {
         kernel_name: "kv_slot_commit".to_string(),
         artifact_blake3: [0x77u8; 32],
         source_ssa_blake3: [0x88u8; 32],
         spec_id: Some(spec_id),
-        checker_digest: [0x99u8; 32],
-        statement_authority: ConsumerAuthorityToken::ConsumerOwned,
+        checker_digest: checker,
+        statement_authority: auth,
     };
-    let policy = ConsumerAdmissionPolicy::strict_default();
 
     let unbound_ev = ResearchEvidence::new(
         ids.clone(),
@@ -1155,13 +1203,18 @@ fn gate6_image_binding_elf64_and_tampered_source_hints_rejected_with_exact_codes
 #[test]
 fn gate7_unsafe_adapters_and_external_statement_authority_rejected() {
     let spec_id = [0xABu8; 32];
+    let checker = [0x12u8; 32];
+    let policy = ConsumerAdmissionPolicy::strict(checker).expect("strict policy");
+    let auth = policy
+        .mint_verified_authority([0x34u8; 32])
+        .expect("minted consumer authority");
     let ids = EvidenceIdentities {
         kernel_name: "kv_slot_commit".to_string(),
         artifact_blake3: [0xCDu8; 32],
         source_ssa_blake3: [0xEFu8; 32],
         spec_id: Some(spec_id),
-        checker_digest: [0x12u8; 32],
-        statement_authority: ConsumerAuthorityToken::ConsumerOwned,
+        checker_digest: checker,
+        statement_authority: auth,
     };
     let model = ExecutionModel::X86_64NativeAdmitted;
     let props = full_established_properties(
@@ -1233,7 +1286,7 @@ fn gate7_unsafe_adapters_and_external_statement_authority_rejected() {
 
     // 5. External/non-consumer statement authority rejected on admission
     let mut ext_ids = ids;
-    ext_ids.statement_authority = ConsumerAuthorityToken::UntrustedExternal;
+    ext_ids.statement_authority = ConsumerAuthorityToken::untrusted_external();
     let ext_ev = ResearchEvidence::new(
         ext_ids,
         model,
@@ -1243,7 +1296,7 @@ fn gate7_unsafe_adapters_and_external_statement_authority_rejected() {
     )
     .expect("research evidence");
     assert_eq!(
-        ConsumerAdmissionPolicy::strict_default()
+        policy
             .authorize(&ext_ev, ReleaseProfile::CompilationVerified)
             .expect_err("untrusted external statement")
             .code,
@@ -1353,10 +1406,10 @@ fn gate8_witness_envelope_versioning_and_proof_index_multi_build_coexistence() {
     );
 
     // Part B: ProofIndex multi-build coexistence (scalar, regalloc, superopt, vector + research)
-    let policy = ConsumerAdmissionPolicy::strict_default();
     let spec_id = [0x44u8; 32];
     let ssa_hash = [0x55u8; 32];
     let checker = [0x66u8; 32];
+    let policy = ConsumerAdmissionPolicy::strict(checker).expect("strict policy");
     let mut index = ProofIndex::new();
 
     let build_specs = [
@@ -1372,6 +1425,10 @@ fn gate8_witness_envelope_versioning_and_proof_index_multi_build_coexistence() {
 
     for (variant, art_hash, profile) in build_specs {
         let model = ExecutionModel::X86_64NativeAdmitted;
+        let stmt_hash = [art_hash[0].wrapping_add(0x80); 32];
+        let auth = policy
+            .mint_verified_authority(stmt_hash)
+            .expect("minted consumer authority");
         let ev = ResearchEvidence::new(
             EvidenceIdentities {
                 kernel_name: "noble_levenshtein".to_string(),
@@ -1379,7 +1436,7 @@ fn gate8_witness_envelope_versioning_and_proof_index_multi_build_coexistence() {
                 source_ssa_blake3: ssa_hash,
                 spec_id: Some(spec_id),
                 checker_digest: checker,
-                statement_authority: ConsumerAuthorityToken::ConsumerOwned,
+                statement_authority: auth,
             },
             model.clone(),
             ProofScope::UnboundedSymbolic,
@@ -1398,11 +1455,14 @@ fn gate8_witness_envelope_versioning_and_proof_index_multi_build_coexistence() {
         .expect("build evidence");
         let cap = policy.authorize(&ev, profile).expect("authorized");
         index
-            .record_admitted(variant, &cap, [art_hash[0].wrapping_add(0x80); 32])
+            .record_admitted(variant, &cap, stmt_hash)
             .expect("record admitted");
     }
 
     // Same kernel also carries a model-only ResearchOnly row without overwriting any admitted row!
+    let research_auth = policy
+        .mint_verified_authority([0xEEu8; 32])
+        .expect("research auth");
     let research_ev = ResearchEvidence::new(
         EvidenceIdentities {
             kernel_name: "noble_levenshtein".to_string(),
@@ -1410,7 +1470,7 @@ fn gate8_witness_envelope_versioning_and_proof_index_multi_build_coexistence() {
             source_ssa_blake3: ssa_hash,
             spec_id: Some(spec_id),
             checker_digest: checker,
-            statement_authority: ConsumerAuthorityToken::ConsumerOwned,
+            statement_authority: research_auth,
         },
         ExecutionModel::NobleRegionMachine,
         ProofScope::UnboundedSymbolic,
@@ -1458,4 +1518,445 @@ fn gate8_witness_envelope_versioning_and_proof_index_multi_build_coexistence() {
     let idx_json = index.to_canonical_json();
     assert!(idx_json.contains("\"schema\":\"noble-proof-index/v1\""));
     assert_eq!(index.digest_blake3(), index.digest_blake3());
+}
+
+#[test]
+fn gate9_p0_p1_audit_poc_regressions_all_fail_closed() {
+    let checker = [0xC1u8; 32];
+    let spec_id = [0xD2u8; 32];
+    let strict_policy = ConsumerAdmissionPolicy::strict(checker).expect("strict policy");
+    let auth = strict_policy
+        .mint_verified_authority([0xE3u8; 32])
+        .expect("minted consumer authority");
+    let ids = EvidenceIdentities {
+        kernel_name: "poc_kernel".to_string(),
+        artifact_blake3: [0x11u8; 32],
+        source_ssa_blake3: [0x22u8; 32],
+        spec_id: Some(spec_id),
+        checker_digest: checker,
+        statement_authority: auth,
+    };
+
+    // PoC 1: Fabricated zero-digest / bad-name TheoremRef + untrusted BridgedToAdmitted +
+    // partial bridge missing required profile properties + zero policy checker digest.
+    assert_eq!(
+        TheoremRef::new("NobleFake", "forged_bridge", [0u8; 32])
+            .expect_err("zero digest must fail")
+            .code,
+        E_THEOREM_REF_INVALID
+    );
+    assert_eq!(
+        TheoremRef::new("Noble Fake", "bad_ws", [0x11u8; 32])
+            .expect_err("whitespace module must fail")
+            .code,
+        E_THEOREM_REF_INVALID
+    );
+    assert_eq!(
+        TheoremRef::new("NobleFake", "bad\x07ctrl", [0x11u8; 32])
+            .expect_err("control char must fail")
+            .code,
+        E_THEOREM_REF_INVALID
+    );
+    assert_eq!(
+        ConsumerAdmissionPolicy::strict([0u8; 32])
+            .expect_err("zero checker digest must fail")
+            .code,
+        E_POLICY_CHECKER_DIGEST_REQUIRED
+    );
+
+    let forged_bridge = thm("ForgedMod", "fake_bridge", 0xFA);
+    let bridged_model = ExecutionModel::BridgedToAdmitted {
+        source_model: BridgedSourceModel::NobleRegionMachine,
+        target_model: AdmittedTargetModel::X86_64NativeAdmitted,
+        bridge_theorem: forged_bridge.clone(),
+    };
+    let bridged_ev = ResearchEvidence::new(
+        ids.clone(),
+        bridged_model.clone(),
+        ProofScope::UnboundedSymbolic,
+        sound_adapter_meta(),
+        full_established_properties(
+            bridged_model.clone(),
+            spec_id,
+            ResourceEvidence::proven(native_insn_bound(
+                bridged_model.clone(),
+                10,
+                20,
+                "Noble.bridged",
+            )),
+            128,
+            Some(LeakagePolicyEvidence {
+                policy: LeakagePolicyKind::ConstantTimeControlAndAddress,
+                theorem_ref: thm("NobleCt", "ct_ok", 0xBB),
+            }),
+        ),
+    )
+    .expect("structural research evidence");
+    for profile in [
+        ReleaseProfile::CompilationVerified,
+        ReleaseProfile::SpecVerified,
+        ReleaseProfile::CallableCallee,
+        ReleaseProfile::SecretHandlingExecution,
+    ] {
+        assert_eq!(
+            strict_policy
+                .authorize(&bridged_ev, profile)
+                .expect_err("untrusted bridge must be rejected")
+                .code,
+            E_ADMISSION_UNTRUSTED_BRIDGE
+        );
+    }
+
+    // Bridge registered without Leakage cannot admit SecretHandlingExecution!
+    let mut no_leak_props = std::collections::BTreeSet::new();
+    for p in BridgeTransferredProperty::required_for_profile(ReleaseProfile::CallableCallee) {
+        no_leak_props.insert(*p);
+    }
+    let partial_bridge_pol = strict_policy.clone().with_trusted_bridge(
+        TrustedBridgeRule::new(
+            BridgedSourceModel::NobleRegionMachine,
+            AdmittedTargetModel::X86_64NativeAdmitted,
+            forged_bridge.statement_blake3(),
+            no_leak_props,
+        )
+        .expect("partial bridge rule"),
+    );
+    assert!(partial_bridge_pol
+        .authorize(&bridged_ev, ReleaseProfile::CallableCallee)
+        .is_ok());
+    assert_eq!(
+        partial_bridge_pol
+            .authorize(&bridged_ev, ReleaseProfile::SecretHandlingExecution)
+            .expect_err("bridge without Leakage must fail SecretHandlingExecution")
+            .code,
+        E_ADMISSION_BRIDGE_PROPERTY_NOT_TRANSFERRED
+    );
+
+    // PoC 2: ProofScope::BoundedDomain rejected on ALL 4 release profiles by default!
+    let native_ev_bounded = ResearchEvidence::new(
+        ids.clone(),
+        ExecutionModel::X86_64NativeAdmitted,
+        ProofScope::BoundedDomain {
+            max_input_measure: 256,
+        },
+        sound_adapter_meta(),
+        full_established_properties(
+            ExecutionModel::X86_64NativeAdmitted,
+            spec_id,
+            ResourceEvidence::proven(native_insn_bound(
+                ExecutionModel::X86_64NativeAdmitted,
+                10,
+                20,
+                "Noble.native",
+            )),
+            128,
+            Some(LeakagePolicyEvidence {
+                policy: LeakagePolicyKind::ConstantTimeControlAndAddress,
+                theorem_ref: thm("NobleCt", "ct_ok", 0xBC),
+            }),
+        ),
+    )
+    .expect("bounded research evidence");
+    for profile in [
+        ReleaseProfile::CompilationVerified,
+        ReleaseProfile::SpecVerified,
+        ReleaseProfile::CallableCallee,
+        ReleaseProfile::SecretHandlingExecution,
+    ] {
+        assert_eq!(
+            strict_policy
+                .authorize(&native_ev_bounded, profile)
+                .expect_err("BoundedDomain must fail on all release profiles by default")
+                .code,
+            E_ADMISSION_BOUNDED_DOMAIN_REJECTED
+        );
+    }
+
+    // PoC 3: NobleRegionMachine stack_bound rejected on BOTH direct native and bridged models!
+    let mut bad_stack_direct = full_established_properties(
+        ExecutionModel::X86_64NativeAdmitted,
+        spec_id,
+        ResourceEvidence::proven(native_insn_bound(
+            ExecutionModel::X86_64NativeAdmitted,
+            10,
+            20,
+            "Noble.native",
+        )),
+        128,
+        Some(LeakagePolicyEvidence {
+            policy: LeakagePolicyKind::ConstantTimeControlAndAddress,
+            theorem_ref: thm("NobleCt", "ct_ok", 0xBD),
+        }),
+    );
+    bad_stack_direct.final_memory.stack_bound = PropertyStatus::Established(stack_bound(
+        ExecutionModel::NobleRegionMachine,
+        128,
+        "NobleRegion.fake_stack",
+    ));
+    assert_eq!(
+        ResearchEvidence::new(
+            ids.clone(),
+            ExecutionModel::X86_64NativeAdmitted,
+            ProofScope::UnboundedSymbolic,
+            sound_adapter_meta(),
+            bad_stack_direct,
+        )
+        .expect_err("NobleRegionMachine stack_bound must fail on native model")
+        .code,
+        E_ADMISSION_STACK_BOUND_MODEL_MISMATCH
+    );
+
+    let mut bad_stack_bridged = full_established_properties(
+        bridged_model.clone(),
+        spec_id,
+        ResourceEvidence::proven(native_insn_bound(
+            bridged_model.clone(),
+            10,
+            20,
+            "Noble.bridged",
+        )),
+        128,
+        None,
+    );
+    bad_stack_bridged.final_memory.stack_bound = PropertyStatus::Established(stack_bound(
+        ExecutionModel::NobleRegionMachine,
+        128,
+        "NobleRegion.fake_stack_bridged",
+    ));
+    assert_eq!(
+        ResearchEvidence::new(
+            ids,
+            bridged_model,
+            ProofScope::UnboundedSymbolic,
+            sound_adapter_meta(),
+            bad_stack_bridged,
+        )
+        .expect_err("NobleRegionMachine stack_bound must fail on bridged model")
+        .code,
+        E_ADMISSION_STACK_BOUND_MODEL_MISMATCH
+    );
+
+    // PoC 4: Invariant 8 — ET_DYN + PT_DYNAMIC + p_paddr != p_vaddr ELF rejected fail-closed!
+    let (rx, frags, epi) = build_deterministic_image(0x51, 32);
+    let slot_vaddr = 0x40_1000u64;
+    let base_elf = build_minimal_elf64_with_rx_slot(&rx, slot_vaddr);
+    assert!(
+        ValidatedImageBinding::check_from_elf64(&base_elf, slot_vaddr, 32, &frags, epi).is_ok()
+    );
+
+    // 4a. Combined hostile ELF: ET_DYN + PT_DYNAMIC + p_paddr != p_vaddr
+    let mut hostile_elf = base_elf.clone();
+    hostile_elf[16..18].copy_from_slice(&ET_DYN.to_le_bytes());
+    let ph0 = ELF64_EHDR_SIZE;
+    hostile_elf[ph0 + 24..ph0 + 32].copy_from_slice(&(slot_vaddr + 0x2000).to_le_bytes());
+    assert_eq!(
+        ValidatedImageBinding::check_from_elf64(&hostile_elf, slot_vaddr, 32, &frags, epi)
+            .expect_err("ET_DYN hostile ELF rejected in StaticPvhExec mode")
+            .code,
+        E_ELF_NOT_ET_EXEC
+    );
+    // Explicit DynamicSharedObject mode accepts ET_DYN when W^X PT_LOAD geometry is valid.
+    assert!(ValidatedImageBinding::check_from_elf64_with_mode(
+        &hostile_elf,
+        slot_vaddr,
+        32,
+        &frags,
+        epi,
+        ElfBindingMode::DynamicSharedObject,
+    )
+    .is_ok());
+
+    // 4b. ET_EXEC with p_paddr != p_vaddr rejected via validate_pvh_physical_placement!
+    let mut bad_paddr_elf = base_elf.clone();
+    bad_paddr_elf[ph0 + 24..ph0 + 32].copy_from_slice(&(slot_vaddr + 0x2000).to_le_bytes());
+    assert_eq!(
+        ValidatedImageBinding::check_from_elf64(&bad_paddr_elf, slot_vaddr, 32, &frags, epi)
+            .expect_err("p_paddr != p_vaddr rejected")
+            .code,
+        E_ELF_PVH_PHYSICAL_INVALID
+    );
+
+    // 4c. ET_EXEC with PT_DYNAMIC program header rejected!
+    let mut dyn_phdr_elf = base_elf.clone();
+    dyn_phdr_elf[56..58].copy_from_slice(&2u16.to_le_bytes()); // e_phnum = 2
+    let ph1 = ELF64_EHDR_SIZE + usize::from(ELF64_PHENTSIZE);
+    dyn_phdr_elf[ph1..ph1 + 4].copy_from_slice(&2u32.to_le_bytes()); // PT_DYNAMIC
+    assert_eq!(
+        ValidatedImageBinding::check_from_elf64(&dyn_phdr_elf, slot_vaddr, 32, &frags, epi)
+            .expect_err("PT_DYNAMIC rejected in StaticPvhExec")
+            .code,
+        E_ELF_DYNAMIC_FORBIDDEN
+    );
+
+    // 4d. ET_EXEC with SHT_RELA relocation section header rejected!
+    let mut rela_elf = base_elf;
+    let sh_off = rela_elf.len() as u64;
+    let mut shdr = [0u8; 64];
+    shdr[4..8].copy_from_slice(&4u32.to_le_bytes()); // SHT_RELA
+    rela_elf.extend_from_slice(&shdr);
+    rela_elf[40..48].copy_from_slice(&sh_off.to_le_bytes()); // e_shoff
+    rela_elf[58..60].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize
+    rela_elf[60..62].copy_from_slice(&1u16.to_le_bytes()); // e_shnum
+    assert_eq!(
+        ValidatedImageBinding::check_from_elf64(&rela_elf, slot_vaddr, 32, &frags, epi)
+            .expect_err("SHT_RELA rejected in StaticPvhExec")
+            .code,
+        E_ELF_DYNAMIC_FORBIDDEN
+    );
+
+    // PoC 5: Undecodable x86-64 bytes AND undeclared mid-fragment jmp rejected!
+    let bad_op = vec![0x06u8, 0x90, 0xc3];
+    let bad_op_frags = vec![HintFragment {
+        offset: 0,
+        len: 3,
+        bytes: bad_op.clone(),
+        jump_targets: vec![],
+    }];
+    assert_eq!(
+        ValidatedImageBinding::check(&bad_op, 3, &bad_op_frags, 0)
+            .expect_err("invalid x86-64 opcode 0x06")
+            .code,
+        E_IMAGE_UNDECODABLE_INSTRUCTION
+    );
+
+    let mid_jmp_rx = vec![0xeb, 0x01, 0x90, 0x90, 0xc3];
+    let mid_jmp_frags = vec![
+        HintFragment {
+            offset: 0,
+            len: 2,
+            bytes: mid_jmp_rx[0..2].to_vec(),
+            jump_targets: vec![],
+        },
+        HintFragment {
+            offset: 2,
+            len: 3,
+            bytes: mid_jmp_rx[2..5].to_vec(),
+            jump_targets: vec![],
+        },
+    ];
+    assert_eq!(
+        ValidatedImageBinding::check(&mid_jmp_rx, 5, &mid_jmp_frags, 2)
+            .expect_err("undeclared mid-fragment jmp")
+            .code,
+        E_IMAGE_INVALID_JUMP_TARGET
+    );
+
+    let undecl_valid_jmp_rx = vec![0xeb, 0x00, 0xc3];
+    let undecl_valid_jmp_frags = vec![
+        HintFragment {
+            offset: 0,
+            len: 2,
+            bytes: undecl_valid_jmp_rx[0..2].to_vec(),
+            jump_targets: vec![],
+        },
+        HintFragment {
+            offset: 2,
+            len: 1,
+            bytes: undecl_valid_jmp_rx[2..3].to_vec(),
+            jump_targets: vec![],
+        },
+    ];
+    assert_eq!(
+        ValidatedImageBinding::check(&undecl_valid_jmp_rx, 3, &undecl_valid_jmp_frags, 2)
+            .expect_err("omitted valid-fragment jmp target")
+            .code,
+        E_IMAGE_UNDECLARED_BRANCH_TARGET
+    );
+
+    // PoC 6: compare_bounds single-point [0] gaming, mismatched domain, undeclared var,
+    // and degenerate min == u64::MAX && max == None!
+    let dom_100 = linear_domain("n", Some(100));
+    let b_lhs = ProvenBound::new(
+        ResourceUnit::InclusiveNativeInstructions,
+        dom_100.clone(),
+        BoundExpr::Linear {
+            coeff: 20,
+            var: "n".to_string(),
+            offset: 100,
+        },
+        ExecutionModel::X86_64NativeAdmitted,
+        AccountingRule::InclusiveNativeInsnCount,
+        "Noble.lhs",
+    )
+    .expect("lhs");
+    let b_rhs = ProvenBound::new(
+        ResourceUnit::InclusiveNativeInstructions,
+        dom_100,
+        BoundExpr::Linear {
+            coeff: 2,
+            var: "n".to_string(),
+            offset: 1000,
+        },
+        ExecutionModel::X86_64NativeAdmitted,
+        AccountingRule::InclusiveNativeInsnCount,
+        "Noble.rhs",
+    )
+    .expect("rhs");
+    let skewed_single = vec![BTreeMap::from([("n".to_string(), 0u64)])];
+    match compare_bounds(&b_lhs, &b_rhs, &skewed_single).expect("must detect crossing") {
+        BoundOrder::IncomparableCrossing {
+            lhs_smaller_at,
+            rhs_smaller_at,
+            lhs_at_first,
+            rhs_at_first,
+            lhs_at_second,
+            rhs_at_second,
+        } => {
+            assert_eq!(lhs_smaller_at.get("n"), Some(&0));
+            assert!(lhs_at_first < rhs_at_first);
+            assert!(rhs_smaller_at.get("n").copied().unwrap_or(0) > 50);
+            assert!(rhs_at_second < lhs_at_second);
+        }
+        other => panic!("expected IncomparableCrossing on single-point [0], got {other:?}"),
+    }
+
+    let b_other_dom = ProvenBound::new(
+        ResourceUnit::InclusiveNativeInstructions,
+        linear_domain("n", Some(200)),
+        BoundExpr::Linear {
+            coeff: 2,
+            var: "n".to_string(),
+            offset: 1000,
+        },
+        ExecutionModel::X86_64NativeAdmitted,
+        AccountingRule::InclusiveNativeInsnCount,
+        "Noble.rhs_200",
+    )
+    .expect("rhs_200");
+    assert_eq!(
+        compare_bounds(&b_lhs, &b_other_dom, &skewed_single)
+            .expect_err("mismatched input_domain")
+            .code,
+        E_BOUND_DOMAIN_MISMATCH
+    );
+
+    assert_eq!(
+        ProvenBound::new(
+            ResourceUnit::InclusiveNativeInstructions,
+            linear_domain("n", Some(100)),
+            BoundExpr::Var("ghost_var".to_string()),
+            ExecutionModel::X86_64NativeAdmitted,
+            AccountingRule::InclusiveNativeInsnCount,
+            "Noble.ghost",
+        )
+        .expect_err("undeclared AST variable")
+        .code,
+        E_BOUND_UNDECLARED_VAR
+    );
+
+    assert_eq!(
+        InputDomain::new(
+            "bad_unbounded",
+            BTreeMap::from([(
+                "n".to_string(),
+                InputParamRange {
+                    min: u64::MAX,
+                    max: None,
+                },
+            )]),
+        )
+        .expect_err("degenerate u64::MAX.. range")
+        .code,
+        E_BOUND_INVALID_DOMAIN
+    );
 }

@@ -43,8 +43,16 @@ pub const E_BOUND_ACCOUNTING_UNIT_MISMATCH: &str = "E_BOUND_ACCOUNTING_UNIT_MISM
 pub const E_BOUND_UNKNOWN_VAR: &str = "E_BOUND_UNKNOWN_VAR";
 /// Denial code: domain comparison invoked with zero sample points.
 pub const E_BOUND_EMPTY_DOMAIN: &str = "E_BOUND_EMPTY_DOMAIN";
-/// Denial code: invalid parameter domain or sample point outside declared [`InputDomain`].
+/// Denial code: invalid parameter domain (`min > max`, `min == u64::MAX` unbounded, or bad name).
+pub const E_BOUND_INVALID_DOMAIN: &str = "E_BOUND_INVALID_DOMAIN";
+/// Denial code: sample point falls outside declared [`InputDomain`].
 pub const E_BOUND_OUT_OF_DOMAIN: &str = "E_BOUND_OUT_OF_DOMAIN";
+/// Denial code: `BoundExpr` references a variable not declared in `ProvenBound.input_domain.params`.
+pub const E_BOUND_UNDECLARED_VAR: &str = "E_BOUND_UNDECLARED_VAR";
+/// Denial code: attempted comparison between bounds with differing [`InputDomain`]s.
+pub const E_BOUND_DOMAIN_MISMATCH: &str = "E_BOUND_DOMAIN_MISMATCH";
+/// Denial code: attempted comparison between bounds with differing [`AccountingRule`]s.
+pub const E_BOUND_ACCOUNTING_MISMATCH: &str = "E_BOUND_ACCOUNTING_MISMATCH";
 /// Denial code: missing or empty theorem reference on [`ProvenBound`].
 pub const E_BOUND_MISSING_THEOREM_REF: &str = "E_BOUND_MISSING_THEOREM_REF";
 /// Denial code: [`BoundExpr`] exceeded maximum nesting depth.
@@ -151,24 +159,32 @@ impl InputParamRange {
                 .all(|b| b.is_ascii_alphanumeric() || b == b'_')
         {
             return Err(ResourceBoundError::new(
-                E_BOUND_OUT_OF_DOMAIN,
+                E_BOUND_INVALID_DOMAIN,
                 format!("invalid parameter name `{param_name}` in InputDomain"),
             ));
         }
+        if self.min == u64::MAX && self.max.is_none() {
+            return Err(ResourceBoundError::new(
+                E_BOUND_INVALID_DOMAIN,
+                format!(
+                    "invalid InputParamRange for `{param_name}`: unbounded range starting at u64::MAX is degenerate"
+                ),
+            ));
+        }
         if let Some(max) = self.max {
-            if self.min > max {
-                return Err(ResourceBoundError::new(
-                    E_BOUND_OUT_OF_DOMAIN,
-                    format!(
-                        "invalid InputParamRange for `{param_name}`: min ({}) > max ({max})",
-                        self.min
-                    ),
-                ));
-            }
             if max == u64::MAX {
                 return Err(ResourceBoundError::new(
                     E_BOUND_PLACEHOLDER_FORBIDDEN,
                     format!("parameter `{param_name}` max uses forbidden u64::MAX sentinel"),
+                ));
+            }
+            if self.min > max {
+                return Err(ResourceBoundError::new(
+                    E_BOUND_INVALID_DOMAIN,
+                    format!(
+                        "invalid InputParamRange for `{param_name}`: min ({}) > max ({max})",
+                        self.min
+                    ),
                 ));
             }
         }
@@ -273,6 +289,69 @@ impl BoundExpr {
     /// Checks AST nesting depth and rejects `u64::MAX` placeholder sentinels anywhere in the tree.
     pub fn validate_no_placeholder(&self) -> Result<(), ResourceBoundError> {
         self.validate_recursive(0)
+    }
+
+    /// Walks the AST and verifies EVERY variable referenced anywhere in `self` is declared in
+    /// `input_domain.params` (failing closed with [`E_BOUND_UNDECLARED_VAR`]).
+    pub fn validate_vars_declared(
+        &self,
+        input_domain: &InputDomain,
+    ) -> Result<(), ResourceBoundError> {
+        self.validate_vars_recursive(input_domain, 0)
+    }
+
+    fn validate_vars_recursive(
+        &self,
+        input_domain: &InputDomain,
+        depth: usize,
+    ) -> Result<(), ResourceBoundError> {
+        if depth > MAX_BOUND_EXPR_DEPTH {
+            return Err(ResourceBoundError::new(
+                E_BOUND_MAX_DEPTH,
+                format!("BoundExpr depth exceeds maximum {MAX_BOUND_EXPR_DEPTH}"),
+            ));
+        }
+        let check_var = |name: &str| -> Result<(), ResourceBoundError> {
+            if !input_domain.params.contains_key(name) {
+                return Err(ResourceBoundError::new(
+                    E_BOUND_UNDECLARED_VAR,
+                    format!(
+                        "BoundExpr variable `{name}` is not declared in InputDomain `{}`",
+                        input_domain.name
+                    ),
+                ));
+            }
+            Ok(())
+        };
+        match self {
+            Self::Const(_) => Ok(()),
+            Self::Var(name) => check_var(name),
+            Self::Linear {
+                coeff: _,
+                var,
+                offset: _,
+            } => check_var(var),
+            Self::Affine2 {
+                coeff_a: _,
+                var_a,
+                coeff_b: _,
+                var_b,
+                offset: _,
+            } => {
+                check_var(var_a)?;
+                check_var(var_b)
+            }
+            Self::Add(lhs, rhs) | Self::Mul(lhs, rhs) | Self::Max(lhs, rhs) => {
+                lhs.validate_vars_recursive(input_domain, depth + 1)?;
+                rhs.validate_vars_recursive(input_domain, depth + 1)
+            }
+            Self::Sum(terms) => {
+                for term in terms {
+                    term.validate_vars_recursive(input_domain, depth + 1)?;
+                }
+                Ok(())
+            }
+        }
     }
 
     fn validate_recursive(&self, depth: usize) -> Result<(), ResourceBoundError> {
@@ -772,6 +851,7 @@ impl ProvenBound {
         }
         input_domain.validate()?;
         expr.validate_no_placeholder()?;
+        expr.validate_vars_declared(&input_domain)?;
         Ok(Self {
             unit,
             input_domain,
@@ -897,12 +977,16 @@ pub enum BoundOrder {
     },
 }
 
-/// Compares two [`ProvenBound`]s across explicit `domain_points`.
+/// Compares two [`ProvenBound`]s across caller-supplied `domain_points` PLUS automatically
+/// synthesized domain boundary points (each parameter's `min`, midpoint, `max` / upper probe)
+/// and exact algebraic crossing points for linear/affine expressions.
 ///
 /// - Refuses unit mismatches fail-closed with [`E_BOUND_UNIT_MISMATCH`].
+/// - Refuses accounting-rule mismatches fail-closed with [`E_BOUND_ACCOUNTING_MISMATCH`].
+/// - Refuses input-domain mismatches fail-closed with [`E_BOUND_DOMAIN_MISMATCH`].
 /// - Refuses empty point sets with [`E_BOUND_EMPTY_DOMAIN`].
 /// - Uses exact checked `u64` evaluation at every point (`E_BOUND_OVERFLOW` on overflow).
-/// - Detects crossing bounds cleanly rather than collapsing to a single point scalar.
+/// - Detects crossing bounds cleanly even if caller supplies only a single skewed point.
 pub fn compare_bounds(
     lhs: &ProvenBound,
     rhs: &ProvenBound,
@@ -915,6 +999,26 @@ pub fn compare_bounds(
                 "cannot compare bounds in different units: `{}` vs `{}`",
                 lhs.unit().as_str(),
                 rhs.unit().as_str()
+            ),
+        ));
+    }
+    if lhs.accounting_rule() != rhs.accounting_rule() {
+        return Err(ResourceBoundError::new(
+            E_BOUND_ACCOUNTING_MISMATCH,
+            format!(
+                "cannot compare bounds with different accounting rules: `{}` vs `{}`",
+                lhs.accounting_rule().as_str(),
+                rhs.accounting_rule().as_str()
+            ),
+        ));
+    }
+    if lhs.input_domain() != rhs.input_domain() {
+        return Err(ResourceBoundError::new(
+            E_BOUND_DOMAIN_MISMATCH,
+            format!(
+                "cannot compare bounds over different InputDomains: `{}` vs `{}`",
+                lhs.input_domain().name,
+                rhs.input_domain().name
             ),
         ));
     }
@@ -938,6 +1042,32 @@ pub fn compare_bounds(
         }
     }
 
+    let domain = lhs.input_domain();
+    let all_bounded = domain.params.values().all(|r| r.max.is_some());
+    let auto_points = synthesize_boundary_and_crossing_points(domain, lhs.expr(), rhs.expr());
+    for point in &auto_points {
+        let eval_res = (lhs.eval_u64(point), rhs.eval_u64(point));
+        let (lv, rv) = match eval_res {
+            (Ok(l), Ok(r)) => (l, r),
+            (Err(e), _) | (_, Err(e)) => {
+                if !all_bounded && e.code == E_BOUND_OVERFLOW {
+                    // Synthetic upper probes on an unbounded domain may exceed u64 for large
+                    // coefficients; skip only overflowing synthetic probes on unbounded domains.
+                    continue;
+                }
+                return Err(e);
+            }
+        };
+        if lv < rv && first_lhs_smaller.is_none() {
+            first_lhs_smaller = Some((point.clone(), lv, rv));
+        } else if rv < lv && first_rhs_smaller.is_none() {
+            first_rhs_smaller = Some((point.clone(), lv, rv));
+        }
+        if first_lhs_smaller.is_some() && first_rhs_smaller.is_some() {
+            break;
+        }
+    }
+
     match (first_lhs_smaller, first_rhs_smaller) {
         (None, None) => Ok(BoundOrder::EqualOnDomain),
         (Some(_), None) => Ok(BoundOrder::LhsStrictlyTighter),
@@ -951,6 +1081,246 @@ pub fn compare_bounds(
             rhs_at_second: r2,
         }),
     }
+}
+
+struct AffineForm {
+    coeffs: BTreeMap<String, i128>,
+    offset: i128,
+}
+
+fn try_extract_affine(expr: &BoundExpr, depth: usize) -> Option<AffineForm> {
+    if depth > MAX_BOUND_EXPR_DEPTH {
+        return None;
+    }
+    match expr {
+        BoundExpr::Const(v) => Some(AffineForm {
+            coeffs: BTreeMap::new(),
+            offset: i128::from(*v),
+        }),
+        BoundExpr::Var(name) => {
+            let mut coeffs = BTreeMap::new();
+            coeffs.insert(name.clone(), 1i128);
+            Some(AffineForm { coeffs, offset: 0 })
+        }
+        BoundExpr::Linear { coeff, var, offset } => {
+            let mut coeffs = BTreeMap::new();
+            coeffs.insert(var.clone(), i128::from(*coeff));
+            Some(AffineForm {
+                coeffs,
+                offset: i128::from(*offset),
+            })
+        }
+        BoundExpr::Affine2 {
+            coeff_a,
+            var_a,
+            coeff_b,
+            var_b,
+            offset,
+        } => {
+            let mut coeffs = BTreeMap::new();
+            let entry_a = coeffs.entry(var_a.clone()).or_insert(0i128);
+            *entry_a = entry_a.checked_add(i128::from(*coeff_a))?;
+            let entry_b = coeffs.entry(var_b.clone()).or_insert(0i128);
+            *entry_b = entry_b.checked_add(i128::from(*coeff_b))?;
+            Some(AffineForm {
+                coeffs,
+                offset: i128::from(*offset),
+            })
+        }
+        BoundExpr::Add(lhs, rhs) => {
+            let mut a = try_extract_affine(lhs, depth + 1)?;
+            let b = try_extract_affine(rhs, depth + 1)?;
+            a.offset = a.offset.checked_add(b.offset)?;
+            for (k, v) in b.coeffs {
+                let entry = a.coeffs.entry(k).or_insert(0i128);
+                *entry = entry.checked_add(v)?;
+            }
+            Some(a)
+        }
+        BoundExpr::Sum(terms) => {
+            let mut acc = AffineForm {
+                coeffs: BTreeMap::new(),
+                offset: 0,
+            };
+            for term in terms {
+                let t = try_extract_affine(term, depth + 1)?;
+                acc.offset = acc.offset.checked_add(t.offset)?;
+                for (k, v) in t.coeffs {
+                    let entry = acc.coeffs.entry(k).or_insert(0i128);
+                    *entry = entry.checked_add(v)?;
+                }
+            }
+            Some(acc)
+        }
+        BoundExpr::Mul(lhs, rhs) => {
+            let a = try_extract_affine(lhs, depth + 1)?;
+            let b = try_extract_affine(rhs, depth + 1)?;
+            if a.coeffs.is_empty() {
+                let factor = a.offset;
+                let mut coeffs = BTreeMap::new();
+                for (k, v) in b.coeffs {
+                    coeffs.insert(k, v.checked_mul(factor)?);
+                }
+                Some(AffineForm {
+                    coeffs,
+                    offset: b.offset.checked_mul(factor)?,
+                })
+            } else if b.coeffs.is_empty() {
+                let factor = b.offset;
+                let mut coeffs = BTreeMap::new();
+                for (k, v) in a.coeffs {
+                    coeffs.insert(k, v.checked_mul(factor)?);
+                }
+                Some(AffineForm {
+                    coeffs,
+                    offset: a.offset.checked_mul(factor)?,
+                })
+            } else {
+                None
+            }
+        }
+        BoundExpr::Max(_, _) => None,
+    }
+}
+
+fn param_probe_values(range: InputParamRange) -> Vec<u64> {
+    let mut vals = Vec::new();
+    let push_uniq = |out: &mut Vec<u64>, v: u64| {
+        if range.contains(v) && !out.contains(&v) {
+            out.push(v);
+        }
+    };
+    push_uniq(&mut vals, range.min);
+    match range.max {
+        Some(max) => {
+            let mid = range.min.saturating_add((max - range.min) / 2);
+            push_uniq(&mut vals, mid);
+            push_uniq(&mut vals, max);
+        }
+        None => {
+            for delta in [1u64, 10, 100, 10_000] {
+                if let Some(v) = range.min.checked_add(delta) {
+                    if v < u64::MAX {
+                        push_uniq(&mut vals, v);
+                    }
+                }
+            }
+        }
+    }
+    vals
+}
+
+fn synthesize_boundary_and_crossing_points(
+    domain: &InputDomain,
+    lhs: &BoundExpr,
+    rhs: &BoundExpr,
+) -> Vec<BTreeMap<String, u64>> {
+    let mut points: Vec<BTreeMap<String, u64>> = Vec::new();
+    if domain.params.is_empty() {
+        points.push(BTreeMap::new());
+        return points;
+    }
+
+    let mut min_pt = BTreeMap::new();
+    let mut mid_pt = BTreeMap::new();
+    let mut max_pt = BTreeMap::new();
+    for (name, range) in &domain.params {
+        let probes = param_probe_values(*range);
+        let lo = probes[0];
+        let hi = *probes.last().unwrap_or(&lo);
+        let mid = probes[probes.len() / 2];
+        min_pt.insert(name.clone(), lo);
+        mid_pt.insert(name.clone(), mid);
+        max_pt.insert(name.clone(), hi);
+    }
+
+    let anchors = [min_pt.clone(), mid_pt.clone(), max_pt.clone()];
+    for anchor in &anchors {
+        if !points.contains(anchor) {
+            points.push(anchor.clone());
+        }
+    }
+
+    // Sweep each parameter across its boundary/midpoint probes against each anchor.
+    for (name, range) in &domain.params {
+        let probes = param_probe_values(*range);
+        for anchor in &anchors {
+            for &val in &probes {
+                let mut pt = anchor.clone();
+                pt.insert(name.clone(), val);
+                if !points.contains(&pt) {
+                    points.push(pt);
+                }
+            }
+        }
+    }
+
+    // Solve exact 1D algebraic crossing points for affine expressions along each parameter axis.
+    if let (Some(la), Some(ra)) = (try_extract_affine(lhs, 0), try_extract_affine(rhs, 0)) {
+        for (name, range) in &domain.params {
+            let a_l = la.coeffs.get(name).copied().unwrap_or(0);
+            let a_r = ra.coeffs.get(name).copied().unwrap_or(0);
+            let delta_a = a_l - a_r;
+            if delta_a == 0 {
+                continue;
+            }
+            for anchor in &anchors {
+                let mut lhs_rest = la.offset;
+                let mut rhs_rest = ra.offset;
+                let mut ok = true;
+                for (other, &val) in anchor {
+                    if other == name {
+                        continue;
+                    }
+                    let c_l = la.coeffs.get(other).copied().unwrap_or(0);
+                    let c_r = ra.coeffs.get(other).copied().unwrap_or(0);
+                    match c_l.checked_mul(i128::from(val)).and_then(|p| lhs_rest.checked_add(p)) {
+                        Some(v) => lhs_rest = v,
+                        None => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    match c_r.checked_mul(i128::from(val)).and_then(|p| rhs_rest.checked_add(p)) {
+                        Some(v) => rhs_rest = v,
+                        None => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !ok {
+                    continue;
+                }
+                let Some(delta_b) = rhs_rest.checked_sub(lhs_rest) else {
+                    continue;
+                };
+                // Crossing occurs at delta_a * x = delta_b; only non-negative x can lie in u64.
+                let non_neg = (delta_a > 0 && delta_b >= 0) || (delta_a < 0 && delta_b <= 0);
+                if !non_neg {
+                    continue;
+                }
+                let x_floor_u128 = delta_b.unsigned_abs() / delta_a.unsigned_abs();
+                if let Ok(x_floor) = u64::try_from(x_floor_u128) {
+                    for cand in [
+                        x_floor.saturating_sub(1),
+                        x_floor,
+                        x_floor.saturating_add(1),
+                    ] {
+                        if range.contains(cand) {
+                            let mut pt = anchor.clone();
+                            pt.insert(name.clone(), cand);
+                            if !points.contains(&pt) {
+                                points.push(pt);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    points
 }
 
 #[cfg(test)]
@@ -1072,6 +1442,119 @@ mod tests {
                 assert_eq!(rhs_smaller_at.get("n"), Some(&100));
                 assert_eq!((lhs_at_first, rhs_at_first), (300, 1020));
                 assert_eq!((lhs_at_second, rhs_at_second), (2100, 1200));
+            }
+            other => panic!("expected IncomparableCrossing, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn p1_domain_validation_undeclared_var_mismatch_and_single_point_crossing() {
+        // 1. min == u64::MAX with max == None rejected; min > max rejected.
+        let deg_range = InputParamRange {
+            min: u64::MAX,
+            max: None,
+        };
+        assert_eq!(
+            deg_range.validate("n").expect_err("degenerate u64::MAX..").code,
+            E_BOUND_INVALID_DOMAIN
+        );
+        let inv_range = InputParamRange {
+            min: 50,
+            max: Some(10),
+        };
+        assert_eq!(
+            inv_range.validate("n").expect_err("min > max").code,
+            E_BOUND_INVALID_DOMAIN
+        );
+
+        // 2. ProvenBound::new rejects undeclared AST variable.
+        let undecl = ProvenBound::new(
+            ResourceUnit::InclusiveNativeInstructions,
+            n_domain(),
+            BoundExpr::Add(
+                Box::new(BoundExpr::Var("n".to_string())),
+                Box::new(BoundExpr::Var("undeclared_k".to_string())),
+            ),
+            ExecutionModel::X86_64NativeAdmitted,
+            AccountingRule::InclusiveNativeInsnCount,
+            "Noble.undecl",
+        )
+        .expect_err("undeclared var");
+        assert_eq!(undecl.code, E_BOUND_UNDECLARED_VAR);
+
+        // 3. Mismatched InputDomain rejected in compare_bounds.
+        let dom_100 = InputDomain::new(
+            "n_100",
+            BTreeMap::from([(
+                "n".to_string(),
+                InputParamRange {
+                    min: 0,
+                    max: Some(100),
+                },
+            )]),
+        )
+        .expect("dom_100");
+        let b1 = ProvenBound::new(
+            ResourceUnit::InclusiveNativeInstructions,
+            dom_100.clone(),
+            BoundExpr::Linear {
+                coeff: 20,
+                var: "n".to_string(),
+                offset: 100,
+            },
+            ExecutionModel::X86_64NativeAdmitted,
+            AccountingRule::InclusiveNativeInsnCount,
+            "Noble.b1",
+        )
+        .expect("b1");
+        let b2 = ProvenBound::new(
+            ResourceUnit::InclusiveNativeInstructions,
+            dom_100,
+            BoundExpr::Linear {
+                coeff: 2,
+                var: "n".to_string(),
+                offset: 1000,
+            },
+            ExecutionModel::X86_64NativeAdmitted,
+            AccountingRule::InclusiveNativeInsnCount,
+            "Noble.b2",
+        )
+        .expect("b2");
+        let b_other_dom = ProvenBound::new(
+            ResourceUnit::InclusiveNativeInstructions,
+            n_domain(),
+            BoundExpr::Linear {
+                coeff: 2,
+                var: "n".to_string(),
+                offset: 1000,
+            },
+            ExecutionModel::X86_64NativeAdmitted,
+            AccountingRule::InclusiveNativeInsnCount,
+            "Noble.b_other",
+        )
+        .expect("b_other");
+        let single_zero = vec![BTreeMap::from([("n".to_string(), 0u64)])];
+        assert_eq!(
+            compare_bounds(&b1, &b_other_dom, &single_zero)
+                .expect_err("mismatched input_domain")
+                .code,
+            E_BOUND_DOMAIN_MISMATCH
+        );
+
+        // 4. Single-point [0] caller input STILL detects crossing over n in [0, 100]!
+        match compare_bounds(&b1, &b2, &single_zero).expect("crossing detected") {
+            BoundOrder::IncomparableCrossing {
+                lhs_smaller_at,
+                rhs_smaller_at,
+                lhs_at_first,
+                rhs_at_first,
+                lhs_at_second,
+                rhs_at_second,
+            } => {
+                assert_eq!(lhs_smaller_at.get("n"), Some(&0));
+                assert!(lhs_at_first < rhs_at_first);
+                assert!(rhs_smaller_at.get("n").copied().unwrap_or(0) > 50);
+                assert!(rhs_at_second < lhs_at_second);
             }
             other => panic!("expected IncomparableCrossing, got {other:?}"),
         }
