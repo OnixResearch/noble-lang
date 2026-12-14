@@ -2010,8 +2010,17 @@ pub fn parse_package_so_witness_output(
         CheckerMetadataOutcome::Verdict(verdict) => return verdict,
     };
 
-    let mode_str =
-        verification_mode.unwrap_or_else(|| "live_option_b_dual_kernel_replayed".to_string());
+    let Some(mode_str) = verification_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return AdmissionVerdict::Rejected {
+            code: E_ADMISSION_MISSING_CHECKER_METADATA.to_string(),
+            reason: "verify-package-so admitted output missing explicit checker-emitted `verification_mode`"
+                .to_string(),
+        };
+    };
     let sr_b3 = sr_bundle_blake3.unwrap_or_else(|| "unreported".to_string());
     let verified_count = verified_symbol_count.unwrap_or(0);
     let bound_thm_hex = blake3::Hash::from_bytes(bound_theorem_digest).to_hex();
@@ -3094,5 +3103,46 @@ mod p2_3_structured_bound_unit_tests {
             parse_npkg_witness_output(Some(0), &bytes, &npkg_bundle),
             AdmissionVerdict::Rejected { ref code, reason: _ } if code == "E_BOUND_PLACEHOLDER_FORBIDDEN"
         ));
+    }
+
+    #[test]
+    fn package_so_admitted_output_missing_or_blank_verification_mode_fails_closed() {
+        let thm_digest = Blake3Hex32::of_bytes(b"real-bound-theorem-mode").to_hex();
+        let so_bundle = sample_bundle(b"so-missing-mode", 64);
+
+        let mut missing_mode = base_package_so_json(&so_bundle);
+        missing_mode["proven_execution_bound"] =
+            structured_bound_json(64, "x86_64_store_world", &thm_digest);
+        missing_mode
+            .as_object_mut()
+            .expect("obj")
+            .remove("verification_mode");
+        let missing_bytes = serde_json::to_vec(&missing_mode).expect("serialize");
+        match parse_package_so_witness_output(Some(0), &missing_bytes, &so_bundle, 64) {
+            AdmissionVerdict::Rejected { code, reason } => {
+                assert_eq!(code, E_ADMISSION_MISSING_CHECKER_METADATA);
+                assert!(
+                    reason.contains("verification_mode"),
+                    "expected verification_mode diagnostic, got: {reason}"
+                );
+            }
+            other => panic!("missing verification_mode MUST fail closed, got {other:?}"),
+        }
+
+        let mut blank_mode = base_package_so_json(&so_bundle);
+        blank_mode["proven_execution_bound"] =
+            structured_bound_json(64, "x86_64_store_world", &thm_digest);
+        blank_mode["verification_mode"] = serde_json::json!("   ");
+        let blank_bytes = serde_json::to_vec(&blank_mode).expect("serialize");
+        match parse_package_so_witness_output(Some(0), &blank_bytes, &so_bundle, 64) {
+            AdmissionVerdict::Rejected { code, reason } => {
+                assert_eq!(code, E_ADMISSION_MISSING_CHECKER_METADATA);
+                assert!(
+                    reason.contains("verification_mode"),
+                    "expected verification_mode diagnostic, got: {reason}"
+                );
+            }
+            other => panic!("blank verification_mode MUST fail closed, got {other:?}"),
+        }
     }
 }

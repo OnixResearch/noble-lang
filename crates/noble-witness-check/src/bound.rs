@@ -4,15 +4,22 @@
 //! `Serialize` ONLY — ZERO `Deserialize`, ZERO `Default`, ZERO silent scalar fallbacks.
 //! A `CertifiedExecutionBound` can ONLY be minted from a live consumer-generated
 //! `ReleaseReceipt` (`statement_authority == ConsumerGenerated`, `verification_depth` in
-//! `{CompilationVerified, SpecVerified}`) paired with explicit closed-enum unit, accounting
-//! rule, execution model, non-placeholder canonical `BoundExpr` JSON, theorem reference,
-//! and non-zero 32-byte theorem digest.
+//! `{CompilationVerified, SpecVerified}`, pinned schema/trust model/nanoda stack) paired
+//! with explicit closed-enum unit, accounting rule, execution model, non-placeholder
+//! canonical `BoundExpr` JSON, theorem reference, and a theorem digest cryptographically
+//! bound to `(receipt_blake3, claim_id, artifact_blake3)` and all bound metadata.
 
 use noble_pcc::pqc_lms::encode_hex;
-use noble_pcc::release::receipt::{OptionBStatementAuthority, ReleaseReceipt, VerificationDepth};
+use noble_pcc::release::custody::{RELEASE_NANODA_STACK_BYTES, RELEASE_TRUST_MODEL};
+use noble_pcc::release::receipt::{
+    OptionBStatementAuthority, ReleaseReceipt, VerificationDepth, RELEASE_RECEIPT_SCHEMA,
+};
 use serde::Serialize;
 
-use crate::{parse_strict_json, werr, WitnessCheckError};
+use crate::{decode_strict_hex_32, parse_strict_json, werr, WitnessCheckError};
+
+/// Domain separator for binding a certified execution bound to its `ReleaseReceipt`.
+pub const CERTIFIED_BOUND_DIGEST_DOMAIN: &str = "noble-certified-execution-bound/v1";
 
 /// Closed resource accounting unit for [`CertifiedExecutionBound`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,8 +91,9 @@ impl CertifiedExecutionModel {
 /// Sealed structured execution bound emitted by `noble-witness-check` when certified
 /// (`Serialize` ONLY — ZERO `Deserialize`, ZERO `Default`).
 ///
-/// Uncertified or diagnostic-only verification paths MUST emit `None` (`null` in JSON)
-/// rather than fabricating defaults or bare scalars.
+/// Cryptographically tied to the live `ReleaseReceipt` identity (`receipt_blake3`,
+/// `claim_id`, `artifact_blake3`). Uncertified or diagnostic-only verification paths
+/// MUST emit `None` (`null` in JSON) rather than fabricating defaults or bare scalars.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct CertifiedExecutionBound {
     unit: &'static str,
@@ -94,6 +102,9 @@ pub struct CertifiedExecutionBound {
     accounting_rule: &'static str,
     theorem_ref: String,
     theorem_digest: String,
+    receipt_blake3: String,
+    claim_id: String,
+    artifact_blake3: String,
 }
 
 /// Exact inputs required to construct a [`CertifiedExecutionBound`] from a certified receipt.
@@ -105,6 +116,53 @@ pub struct CertifiedBoundSpec {
     pub expr_json: String,
     pub theorem_ref: String,
     pub theorem_digest: [u8; 32],
+    pub expected_receipt_blake3: [u8; 32],
+    pub expected_claim_id: [u8; 32],
+    pub expected_artifact_blake3: [u8; 32],
+}
+
+/// Receipt identity snapshot extracted exclusively from a live [`ReleaseReceipt`].
+struct ReceiptIdentityView<'a> {
+    schema: &'a str,
+    trust_model: &'a str,
+    nanoda_stack_size_bytes: u64,
+    statement_authority: Option<OptionBStatementAuthority>,
+    verification_depth: VerificationDepth,
+    receipt_blake3: &'a str,
+    claim_id: &'a str,
+    artifact_blake3: &'a str,
+}
+
+/// Compute the canonical receipt-bound theorem digest tying a certified execution bound
+/// to `(receipt_blake3, claim_id, artifact_blake3)` and all bound metadata.
+pub fn derive_bound_theorem_digest(
+    receipt_blake3: &[u8; 32],
+    claim_id: &[u8; 32],
+    artifact_blake3: &[u8; 32],
+    unit: CertifiedResourceUnit,
+    accounting_rule: CertifiedAccountingRule,
+    execution_model: CertifiedExecutionModel,
+    expr_json: &str,
+    theorem_ref: &str,
+) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(CERTIFIED_BOUND_DIGEST_DOMAIN.as_bytes());
+    h.update(&[0u8]);
+    h.update(receipt_blake3);
+    h.update(claim_id);
+    h.update(artifact_blake3);
+    for field in [
+        unit.as_str(),
+        accounting_rule.as_str(),
+        execution_model.as_str(),
+        expr_json.trim(),
+        theorem_ref.trim(),
+    ] {
+        h.update(&(field.len() as u64).to_le_bytes());
+        h.update(field.as_bytes());
+        h.update(&[0u8]);
+    }
+    *h.finalize().as_bytes()
 }
 
 impl CertifiedExecutionBound {
@@ -119,18 +177,69 @@ impl CertifiedExecutionBound {
         Ok(format!("{{\"op\":\"const\",\"value\":\"{steps}\"}}"))
     }
 
-    /// Mint a [`CertifiedExecutionBound`] strictly from a live consumer-generated [`ReleaseReceipt`].
+    /// Mint a [`CertifiedExecutionBound`] strictly from a live consumer-generated [`ReleaseReceipt`],
+    /// binding it directly to `(receipt.receipt_blake3(), receipt.claim_id(), receipt.artifact_blake3())`.
     pub fn from_certified_receipt(
         receipt: &ReleaseReceipt,
         spec: CertifiedBoundSpec,
     ) -> Result<Self, WitnessCheckError> {
-        if receipt.statement_authority() != Some(OptionBStatementAuthority::ConsumerGenerated) {
+        Self::validate_with_receipt_view(
+            ReceiptIdentityView {
+                schema: receipt.schema(),
+                trust_model: receipt.trust_model(),
+                nanoda_stack_size_bytes: receipt.nanoda_stack_size_bytes(),
+                statement_authority: receipt.statement_authority(),
+                verification_depth: receipt.verification_depth(),
+                receipt_blake3: receipt.receipt_blake3(),
+                claim_id: receipt.claim_id(),
+                artifact_blake3: receipt.artifact_blake3(),
+            },
+            spec,
+        )
+    }
+
+    fn validate_with_receipt_view(
+        view: ReceiptIdentityView<'_>,
+        spec: CertifiedBoundSpec,
+    ) -> Result<Self, WitnessCheckError> {
+        let ReceiptIdentityView {
+            schema,
+            trust_model,
+            nanoda_stack_size_bytes,
+            statement_authority,
+            verification_depth,
+            receipt_blake3,
+            claim_id,
+            artifact_blake3,
+        } = view;
+
+        if schema != RELEASE_RECEIPT_SCHEMA {
+            return Err(werr(
+                "E_BOUND_RECEIPT_METADATA_MISMATCH",
+                format!("unexpected receipt schema `{schema}` (expected `{RELEASE_RECEIPT_SCHEMA}`)"),
+            ));
+        }
+        if trust_model != RELEASE_TRUST_MODEL {
+            return Err(werr(
+                "E_BOUND_RECEIPT_METADATA_MISMATCH",
+                format!("unexpected receipt trust_model `{trust_model}` (expected `{RELEASE_TRUST_MODEL}`)"),
+            ));
+        }
+        if nanoda_stack_size_bytes != RELEASE_NANODA_STACK_BYTES {
+            return Err(werr(
+                "E_BOUND_RECEIPT_METADATA_MISMATCH",
+                format!(
+                    "unexpected receipt nanoda_stack_size_bytes={nanoda_stack_size_bytes} (expected {RELEASE_NANODA_STACK_BYTES})"
+                ),
+            ));
+        }
+        if statement_authority != Some(OptionBStatementAuthority::ConsumerGenerated) {
             return Err(werr(
                 "E_BOUND_NOT_CONSUMER_GENERATED",
                 "CertifiedExecutionBound requires statement_authority == consumer_generated",
             ));
         }
-        match receipt.verification_depth() {
+        match verification_depth {
             VerificationDepth::CompilationVerified | VerificationDepth::SpecVerified => {}
             VerificationDepth::StatementChecked => {
                 return Err(werr(
@@ -139,10 +248,11 @@ impl CertifiedExecutionBound {
                 ));
             }
         }
-        Self::validate_spec(spec)
-    }
 
-    fn validate_spec(spec: CertifiedBoundSpec) -> Result<Self, WitnessCheckError> {
+        let rcpt_b3 = decode_non_zero_hex_32(receipt_blake3, "receipt_blake3")?;
+        let claim_b3 = decode_non_zero_hex_32(claim_id, "claim_id")?;
+        let art_b3 = decode_non_zero_hex_32(artifact_blake3, "artifact_blake3")?;
+
         let CertifiedBoundSpec {
             unit,
             accounting_rule,
@@ -150,7 +260,29 @@ impl CertifiedExecutionBound {
             expr_json,
             theorem_ref,
             theorem_digest,
+            expected_receipt_blake3,
+            expected_claim_id,
+            expected_artifact_blake3,
         } = spec;
+
+        if expected_receipt_blake3 != rcpt_b3 {
+            return Err(werr(
+                "E_BOUND_RECEIPT_MISMATCH",
+                "CertifiedBoundSpec expected_receipt_blake3 disagrees with live ReleaseReceipt",
+            ));
+        }
+        if expected_claim_id != claim_b3 {
+            return Err(werr(
+                "E_BOUND_CLAIM_MISMATCH",
+                "CertifiedBoundSpec expected_claim_id disagrees with live ReleaseReceipt claim_id",
+            ));
+        }
+        if expected_artifact_blake3 != art_b3 {
+            return Err(werr(
+                "E_BOUND_ARTIFACT_MISMATCH",
+                "CertifiedBoundSpec expected_artifact_blake3 disagrees with live ReleaseReceipt artifact_blake3",
+            ));
+        }
 
         if accounting_rule.expected_unit() != unit {
             return Err(werr(
@@ -210,6 +342,23 @@ impl CertifiedExecutionBound {
             ));
         }
 
+        let expected_theorem_digest = derive_bound_theorem_digest(
+            &rcpt_b3,
+            &claim_b3,
+            &art_b3,
+            unit,
+            accounting_rule,
+            execution_model,
+            trimmed_expr,
+            trimmed_ref,
+        );
+        if theorem_digest != expected_theorem_digest {
+            return Err(werr(
+                "E_BOUND_THEOREM_DIGEST_MISMATCH",
+                "CertifiedExecutionBound theorem_digest is not cryptographically bound to the live ReleaseReceipt and bound spec",
+            ));
+        }
+
         Ok(Self {
             unit: unit.as_str(),
             expr_json: trimmed_expr.to_string(),
@@ -217,6 +366,9 @@ impl CertifiedExecutionBound {
             accounting_rule: accounting_rule.as_str(),
             theorem_ref: trimmed_ref.to_string(),
             theorem_digest: encode_hex(&theorem_digest),
+            receipt_blake3: encode_hex(&rcpt_b3),
+            claim_id: encode_hex(&claim_b3),
+            artifact_blake3: encode_hex(&art_b3),
         })
     }
 
@@ -226,6 +378,20 @@ impl CertifiedExecutionBound {
     pub const fn accounting_rule(&self) -> &'static str { self.accounting_rule }
     pub fn theorem_ref(&self) -> &str { &self.theorem_ref }
     pub fn theorem_digest(&self) -> &str { &self.theorem_digest }
+    pub fn receipt_blake3(&self) -> &str { &self.receipt_blake3 }
+    pub fn claim_id(&self) -> &str { &self.claim_id }
+    pub fn artifact_blake3(&self) -> &str { &self.artifact_blake3 }
+}
+
+fn decode_non_zero_hex_32(hex: &str, label: &str) -> Result<[u8; 32], WitnessCheckError> {
+    let bytes = decode_strict_hex_32(hex, label)?;
+    if bytes == [0u8; 32] {
+        return Err(werr(
+            "E_BOUND_RECEIPT_METADATA_MISMATCH",
+            format!("receipt `{label}` must be non-zero"),
+        ));
+    }
+    Ok(bytes)
 }
 
 fn contains_u64_max_sentinel(val: &serde_json::Value) -> bool {
@@ -243,6 +409,43 @@ fn contains_u64_max_sentinel(val: &serde_json::Value) -> bool {
 mod tests {
     use super::*;
 
+    fn sample_receipt_digests() -> ([u8; 32], [u8; 32], [u8; 32]) {
+        (
+            *blake3::hash(b"sample-receipt").as_bytes(),
+            *blake3::hash(b"sample-claim-id").as_bytes(),
+            *blake3::hash(b"sample-artifact").as_bytes(),
+        )
+    }
+
+    fn sample_spec(
+        rcpt_b3: [u8; 32],
+        claim_b3: [u8; 32],
+        art_b3: [u8; 32],
+        expr_json: String,
+    ) -> CertifiedBoundSpec {
+        let theorem_digest = derive_bound_theorem_digest(
+            &rcpt_b3,
+            &claim_b3,
+            &art_b3,
+            CertifiedResourceUnit::InclusiveNativeInstructions,
+            CertifiedAccountingRule::InclusiveNativeInsnCount,
+            CertifiedExecutionModel::X86_64StoreWorld,
+            &expr_json,
+            "NobleCert.step_bound",
+        );
+        CertifiedBoundSpec {
+            unit: CertifiedResourceUnit::InclusiveNativeInstructions,
+            accounting_rule: CertifiedAccountingRule::InclusiveNativeInsnCount,
+            execution_model: CertifiedExecutionModel::X86_64StoreWorld,
+            expr_json,
+            theorem_ref: "NobleCert.step_bound".to_string(),
+            theorem_digest,
+            expected_receipt_blake3: rcpt_b3,
+            expected_claim_id: claim_b3,
+            expected_artifact_blake3: art_b3,
+        }
+    }
+
     #[test]
     fn const_expr_json_formats_canonical_and_rejects_u64_max() {
         assert_eq!(
@@ -254,16 +457,31 @@ mod tests {
     }
 
     #[test]
-    fn certified_bound_spec_serializes_all_six_fields_and_rejects_invalid_inputs() {
-        let valid = CertifiedExecutionBound::validate_spec(CertifiedBoundSpec {
-            unit: CertifiedResourceUnit::InclusiveNativeInstructions,
-            accounting_rule: CertifiedAccountingRule::InclusiveNativeInsnCount,
-            execution_model: CertifiedExecutionModel::X86_64StoreWorld,
-            expr_json: CertifiedExecutionBound::const_expr_json(128).expect("const"),
-            theorem_ref: "NobleCert.step_bound".to_string(),
-            theorem_digest: [0x5a; 32],
-        })
-        .expect("valid certified bound");
+    fn certified_bound_binds_receipt_identity_and_rejects_mismatches_fail_closed() {
+        let (rcpt_b3, claim_b3, art_b3) = sample_receipt_digests();
+        let rcpt_hex = encode_hex(&rcpt_b3);
+        let claim_hex = encode_hex(&claim_b3);
+        let art_hex = encode_hex(&art_b3);
+        let mk_view = || ReceiptIdentityView {
+            schema: RELEASE_RECEIPT_SCHEMA,
+            trust_model: RELEASE_TRUST_MODEL,
+            nanoda_stack_size_bytes: RELEASE_NANODA_STACK_BYTES,
+            statement_authority: Some(OptionBStatementAuthority::ConsumerGenerated),
+            verification_depth: VerificationDepth::SpecVerified,
+            receipt_blake3: &rcpt_hex,
+            claim_id: &claim_hex,
+            artifact_blake3: &art_hex,
+        };
+
+        let spec = sample_spec(
+            rcpt_b3,
+            claim_b3,
+            art_b3,
+            CertifiedExecutionBound::const_expr_json(128).expect("const"),
+        );
+        let expected_thm_hex = encode_hex(&spec.theorem_digest);
+        let valid = CertifiedExecutionBound::validate_with_receipt_view(mk_view(), spec.clone())
+            .expect("valid receipt-bound CertifiedExecutionBound");
 
         let json: serde_json::Value = serde_json::to_value(&valid).expect("serialize");
         assert_eq!(json["unit"], "inclusive_native_instructions");
@@ -271,54 +489,115 @@ mod tests {
         assert_eq!(json["execution_model"], "x86_64_store_world");
         assert_eq!(json["accounting_rule"], "inclusive_native_insn_count");
         assert_eq!(json["theorem_ref"], "NobleCert.step_bound");
-        assert_eq!(json["theorem_digest"], "5a".repeat(32));
+        assert_eq!(json["theorem_digest"], expected_thm_hex);
+        assert_eq!(json["receipt_blake3"], rcpt_hex);
+        assert_eq!(json["claim_id"], claim_hex);
+        assert_eq!(json["artifact_blake3"], art_hex);
 
-        // Unit / accounting_rule mismatch rejected.
-        let bad_unit = CertifiedExecutionBound::validate_spec(CertifiedBoundSpec {
-            unit: CertifiedResourceUnit::StackBytes,
-            accounting_rule: CertifiedAccountingRule::InclusiveNativeInsnCount,
-            execution_model: CertifiedExecutionModel::X86_64StoreWorld,
-            expr_json: r#"{"op":"const","value":"128"}"#.to_string(),
-            theorem_ref: "NobleCert.step_bound".to_string(),
-            theorem_digest: [0x5a; 32],
-        })
-        .expect_err("unit mismatch must fail");
-        assert_eq!(bad_unit.code, "E_BOUND_ACCOUNTING_UNIT_MISMATCH");
+        // Unbound / arbitrary theorem_digest rejected fail-closed.
+        let mut bad_thm = spec.clone();
+        bad_thm.theorem_digest = [0x5a; 32];
+        assert_eq!(
+            CertifiedExecutionBound::validate_with_receipt_view(mk_view(), bad_thm)
+                .expect_err("detached theorem_digest must fail")
+                .code,
+            "E_BOUND_THEOREM_DIGEST_MISMATCH"
+        );
 
-        // Zero digest rejected.
-        let bad_digest = CertifiedExecutionBound::validate_spec(CertifiedBoundSpec {
-            unit: CertifiedResourceUnit::InclusiveNativeInstructions,
-            accounting_rule: CertifiedAccountingRule::InclusiveNativeInsnCount,
-            execution_model: CertifiedExecutionModel::X86_64StoreWorld,
-            expr_json: r#"{"op":"const","value":"128"}"#.to_string(),
-            theorem_ref: "NobleCert.step_bound".to_string(),
-            theorem_digest: [0u8; 32],
-        })
-        .expect_err("zero digest must fail");
-        assert_eq!(bad_digest.code, "E_BOUND_ZERO_THEOREM_DIGEST");
+        // Mutating expr_json without matching receipt-bound theorem_digest rejected.
+        let mut tampered_expr = spec.clone();
+        tampered_expr.expr_json = r#"{"op":"const","value":"64"}"#.to_string();
+        assert_eq!(
+            CertifiedExecutionBound::validate_with_receipt_view(mk_view(), tampered_expr)
+                .expect_err("tampered expr_json must fail")
+                .code,
+            "E_BOUND_THEOREM_DIGEST_MISMATCH"
+        );
 
-        // Empty theorem_ref rejected.
-        let bad_ref = CertifiedExecutionBound::validate_spec(CertifiedBoundSpec {
-            unit: CertifiedResourceUnit::InclusiveNativeInstructions,
-            accounting_rule: CertifiedAccountingRule::InclusiveNativeInsnCount,
-            execution_model: CertifiedExecutionModel::X86_64StoreWorld,
-            expr_json: r#"{"op":"const","value":"128"}"#.to_string(),
-            theorem_ref: "   ".to_string(),
-            theorem_digest: [0x5a; 32],
-        })
-        .expect_err("empty theorem_ref must fail");
-        assert_eq!(bad_ref.code, "E_BOUND_MISSING_THEOREM_REF");
+        // Mismatched expected_receipt_blake3, expected_claim_id, expected_artifact_blake3 rejected.
+        let mut bad_rcpt = spec.clone();
+        bad_rcpt.expected_receipt_blake3[0] ^= 0x01;
+        assert_eq!(
+            CertifiedExecutionBound::validate_with_receipt_view(mk_view(), bad_rcpt)
+                .expect_err("receipt mismatch must fail")
+                .code,
+            "E_BOUND_RECEIPT_MISMATCH"
+        );
+        let mut bad_claim = spec.clone();
+        bad_claim.expected_claim_id[0] ^= 0x01;
+        assert_eq!(
+            CertifiedExecutionBound::validate_with_receipt_view(mk_view(), bad_claim)
+                .expect_err("claim mismatch must fail")
+                .code,
+            "E_BOUND_CLAIM_MISMATCH"
+        );
+        let mut bad_art = spec.clone();
+        bad_art.expected_artifact_blake3[0] ^= 0x01;
+        assert_eq!(
+            CertifiedExecutionBound::validate_with_receipt_view(mk_view(), bad_art)
+                .expect_err("artifact mismatch must fail")
+                .code,
+            "E_BOUND_ARTIFACT_MISMATCH"
+        );
 
-        // u64::MAX sentinel inside expr_json rejected.
-        let bad_max = CertifiedExecutionBound::validate_spec(CertifiedBoundSpec {
-            unit: CertifiedResourceUnit::InclusiveNativeInstructions,
-            accounting_rule: CertifiedAccountingRule::InclusiveNativeInsnCount,
-            execution_model: CertifiedExecutionModel::X86_64StoreWorld,
-            expr_json: r#"{"op":"const","value":"18446744073709551615"}"#.to_string(),
-            theorem_ref: "NobleCert.step_bound".to_string(),
-            theorem_digest: [0x5a; 32],
-        })
-        .expect_err("u64::MAX expr_json must fail");
-        assert_eq!(bad_max.code, "E_BOUND_PLACEHOLDER_FORBIDDEN");
+        // Non-matching receipt metadata (trust_model, nanoda stack, depth, authority) rejected.
+        let mut bad_trust = mk_view();
+        bad_trust.trust_model = "unpinned-dev";
+        assert_eq!(
+            CertifiedExecutionBound::validate_with_receipt_view(bad_trust, spec.clone())
+                .expect_err("unpinned trust_model must fail")
+                .code,
+            "E_BOUND_RECEIPT_METADATA_MISMATCH"
+        );
+        let mut bad_depth = mk_view();
+        bad_depth.verification_depth = VerificationDepth::StatementChecked;
+        assert_eq!(
+            CertifiedExecutionBound::validate_with_receipt_view(bad_depth, spec.clone())
+                .expect_err("StatementChecked must fail")
+                .code,
+            "E_BOUND_STATEMENT_CHECKED_ONLY"
+        );
+        let mut bad_auth = mk_view();
+        bad_auth.statement_authority = None;
+        assert_eq!(
+            CertifiedExecutionBound::validate_with_receipt_view(bad_auth, spec.clone())
+                .expect_err("missing ConsumerGenerated must fail")
+                .code,
+            "E_BOUND_NOT_CONSUMER_GENERATED"
+        );
+
+        // Unit mismatch, zero digest, empty theorem_ref, u64::MAX sentinel rejected.
+        let mut bad_unit = spec.clone();
+        bad_unit.unit = CertifiedResourceUnit::StackBytes;
+        assert_eq!(
+            CertifiedExecutionBound::validate_with_receipt_view(mk_view(), bad_unit)
+                .expect_err("unit mismatch must fail")
+                .code,
+            "E_BOUND_ACCOUNTING_UNIT_MISMATCH"
+        );
+        let mut zero_digest = spec.clone();
+        zero_digest.theorem_digest = [0u8; 32];
+        assert_eq!(
+            CertifiedExecutionBound::validate_with_receipt_view(mk_view(), zero_digest)
+                .expect_err("zero digest must fail")
+                .code,
+            "E_BOUND_ZERO_THEOREM_DIGEST"
+        );
+        let mut bad_ref = spec.clone();
+        bad_ref.theorem_ref = "   ".to_string();
+        assert_eq!(
+            CertifiedExecutionBound::validate_with_receipt_view(mk_view(), bad_ref)
+                .expect_err("empty theorem_ref must fail")
+                .code,
+            "E_BOUND_MISSING_THEOREM_REF"
+        );
+        let mut bad_max = spec;
+        bad_max.expr_json = r#"{"op":"const","value":"18446744073709551615"}"#.to_string();
+        assert_eq!(
+            CertifiedExecutionBound::validate_with_receipt_view(mk_view(), bad_max)
+                .expect_err("u64::MAX expr_json must fail")
+                .code,
+            "E_BOUND_PLACEHOLDER_FORBIDDEN"
+        );
     }
 }

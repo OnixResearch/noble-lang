@@ -588,6 +588,56 @@ fn thm(name: &str, tag: u8) -> TheoremRef {
     TheoremRef::new("NobleE2EConnected", name, [tag; 32]).expect("valid TheoremRef")
 }
 
+fn derive_checker_digest_from_pins(
+    trust_model: &str,
+    lean_sha256: &str,
+    nanoda_sha256: &str,
+    con_ron_sha256: &str,
+    paranoid_sha256: &str,
+    nanoda_stack_bytes: u64,
+) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"noble-e2e-checker-digest/v1\0");
+    for field in [
+        trust_model,
+        lean_sha256,
+        nanoda_sha256,
+        con_ron_sha256,
+        paranoid_sha256,
+    ] {
+        h.update(&(field.len() as u64).to_le_bytes());
+        h.update(field.as_bytes());
+        h.update(&[0u8]);
+    }
+    h.update(&nanoda_stack_bytes.to_le_bytes());
+    *h.finalize().as_bytes()
+}
+
+fn derive_receipt_theorem_ref(
+    receipt: &noble_pcc::release::ReleaseReceipt,
+    module: &str,
+    obligation_name: &str,
+) -> TheoremRef {
+    let receipt_b3 = decode_hex_32(receipt.receipt_blake3());
+    let claim_b3 = decode_hex_32(receipt.claim_id());
+    let export_b3 = decode_hex_32(receipt.export_blake3());
+    let artifact_b3 = decode_hex_32(receipt.artifact_blake3());
+    let mut h = blake3::Hasher::new();
+    h.update(b"noble-e2e-receipt-theorem-ref/v1\0");
+    h.update(&receipt_b3);
+    h.update(&claim_b3);
+    h.update(&export_b3);
+    h.update(&artifact_b3);
+    h.update(&(module.len() as u64).to_le_bytes());
+    h.update(module.as_bytes());
+    h.update(&[0u8]);
+    h.update(&(obligation_name.len() as u64).to_le_bytes());
+    h.update(obligation_name.as_bytes());
+    h.update(&[0u8]);
+    TheoremRef::new(module, obligation_name, *h.finalize().as_bytes())
+        .expect("valid receipt-derived TheoremRef")
+}
+
 fn sound_meta() -> AdapterSoundnessMeta {
     AdapterSoundnessMeta {
         stack_mem_initial: StackInitialStateAssumption::ArbitraryStackMem0,
@@ -1086,7 +1136,23 @@ fn e2e_connected_chain_nssa_to_zen5_to_option_b_to_slot_and_controls() {
     //      `nanoda_bin` 8 MiB + `con-ron --verified --jobs=1` +
     //      `leanchecker-paranoid --fresh`) on the EXACT `noble-lower` bytes!
     // ========================================================================
-    let checker_digest = [0xE2u8; 32];
+    let sandbox_policy = OptionBSandboxPolicy::default_hardened()
+        .expect("default hardened sandbox policy")
+        .with_quotas(180, 8 * 1024 * 1024 * 1024, 180_000, 128 * 1024 * 1024)
+        .expect("quotas");
+    let toolchain = PinnedToolchain::verify(
+        Path::new(DEFAULT_LEAN_BIN),
+        &LeanTrustOptions::default(),
+    )
+    .expect("verify pinned Lean 4.35 triple-kernel toolchain");
+    let checker_digest = derive_checker_digest_from_pins(
+        RELEASE_TRUST_MODEL,
+        toolchain.lean_binary_sha256(),
+        toolchain.nanoda_sha256(),
+        toolchain.con_ron_sha256(),
+        toolchain.leanchecker_paranoid_sha256(),
+        RELEASE_NANODA_STACK_BYTES,
+    );
     let adm_policy = ConsumerAdmissionPolicy::strict(checker_digest).expect("strict policy");
     let model = ExecutionModel::X86_64StoreWorld;
 
@@ -1191,15 +1257,6 @@ fn e2e_connected_chain_nssa_to_zen5_to_option_b_to_slot_and_controls() {
     let graph = ConsumerLinkedGraph::derive_and_bind(&caller_spec, &catalog)
         .expect("derive linked graph on noble-lower ipv4_cksum_caller bytes");
 
-    let sandbox_policy = OptionBSandboxPolicy::default_hardened()
-        .expect("default hardened sandbox policy")
-        .with_quotas(180, 8 * 1024 * 1024 * 1024, 180_000, 128 * 1024 * 1024)
-        .expect("quotas");
-    let toolchain = PinnedToolchain::verify(
-        Path::new(DEFAULT_LEAN_BIN),
-        &LeanTrustOptions::default(),
-    )
-    .expect("verify pinned Lean 4.35 triple-kernel toolchain");
     let staged_base = load_store_world_stage(&toolchain);
     let pinned_base = OptionBPinnedBaseClosure::compiled_in_store_world();
 
@@ -1402,51 +1459,127 @@ fn e2e_connected_chain_nssa_to_zen5_to_option_b_to_slot_and_controls() {
 
     // ========================================================================
     // (e) Authorize `ResearchEvidence` -> `AdmissionCapability` via
-    //     `noble-verify-core`, install into offline `noble-store-core` v2 slot,
-    //     and confirm ELF64 loader-view identity match!
+    //     `noble-verify-core`, deriving `checker_digest`, `statement_blake3`,
+    //     and every `TheoremRef` directly from the live minted `ReleaseReceipt`,
+    //     install into offline `noble-store-core` v2 slot, and confirm ELF64
+    //     loader-view identity match!
     // ========================================================================
+    let receipt_checker_digest = derive_checker_digest_from_pins(
+        receipt.trust_model(),
+        receipt.lean_binary_sha256(),
+        receipt.nanoda_sha256(),
+        receipt.con_ron_sha256(),
+        receipt.leanchecker_paranoid_sha256(),
+        receipt.nanoda_stack_size_bytes(),
+    );
+    assert_eq!(
+        receipt_checker_digest,
+        graph.checker_digest(),
+        "live ReleaseReceipt checker_digest must match pinned toolchain checker_digest"
+    );
+    let receipt_statement_b3 = decode_hex_32(receipt.claim_id());
     let caller_auth = adm_policy
-        .mint_verified_authority(graph.graph_blake3())
-        .expect("mint caller authority");
+        .mint_verified_authority(receipt_statement_b3)
+        .expect("mint caller authority directly from live ReleaseReceipt claim_id");
+    let receipt_sound_meta = AdapterSoundnessMeta {
+        stack_mem_initial: StackInitialStateAssumption::ArbitraryStackMem0,
+        entry_precondition: EntryPreconditionWitness::Inhabited(derive_receipt_theorem_ref(
+            &receipt,
+            "E2ERfc1071",
+            "nonvacuous",
+        )),
+        resource_observer: ResourceObserverKind::ConcreteComputable,
+    };
     let caller_props = EstablishedProperties {
-        return_value: PropertyStatus::Established(thm("caller_ret", 0x31)),
+        return_value: PropertyStatus::Established(derive_receipt_theorem_ref(
+            &receipt,
+            "E2ERfc1071",
+            "ipv4_cksum_sound::return_value",
+        )),
         final_memory: CallerVisibleMemoryObligations {
-            output_bytes_match_source: PropertyStatus::Established(thm("caller_out", 0x32)),
-            preservation_outside_write_footprint: PropertyStatus::Established(thm("caller_pres", 0x33)),
-            private_frame_extent: PropertyStatus::Established(thm("caller_frame", 0x34)),
-            stack_safety: PropertyStatus::Established(thm("caller_ss", 0x35)),
-            return_slot_integrity: PropertyStatus::Established(thm("caller_rsi", 0x36)),
-            region_frame_disjointness: PropertyStatus::Established(thm("caller_disj", 0x37)),
+            output_bytes_match_source: PropertyStatus::Established(derive_receipt_theorem_ref(
+                &receipt,
+                "E2ERfc1071",
+                "ipv4_cksum_sound::output_bytes_match_source",
+            )),
+            preservation_outside_write_footprint: PropertyStatus::Established(
+                derive_receipt_theorem_ref(
+                    &receipt,
+                    "E2ERfc1071",
+                    "ipv4_cksum_sound::preservation_outside_write_footprint",
+                ),
+            ),
+            private_frame_extent: PropertyStatus::Established(derive_receipt_theorem_ref(
+                &receipt,
+                "E2ERfc1071",
+                "ipv4_cksum_sound::private_frame_extent",
+            )),
+            stack_safety: PropertyStatus::Established(derive_receipt_theorem_ref(
+                &receipt,
+                "E2ERfc1071",
+                "ipv4_cksum_sound::stack_safety",
+            )),
+            return_slot_integrity: PropertyStatus::Established(derive_receipt_theorem_ref(
+                &receipt,
+                "E2ERfc1071",
+                "ipv4_cksum_sound::return_slot_integrity",
+            )),
+            region_frame_disjointness: PropertyStatus::Established(derive_receipt_theorem_ref(
+                &receipt,
+                "E2ERfc1071",
+                "ipv4_cksum_sound::region_frame_disjointness",
+            )),
             stack_bound: PropertyStatus::Established(graph.composed_stack_bound().clone()),
         },
         spec_agreement: PropertyStatus::Established(SpecAgreementEvidence {
             spec_id: caller_spec_id,
-            behavioral_spec_ref: thm("caller_spec", 0x38),
+            behavioral_spec_ref: derive_receipt_theorem_ref(
+                &receipt,
+                "E2ERfc1071",
+                "ipv4_cksum_sound::spec_agreement",
+            ),
         }),
-        termination: PropertyStatus::Established(thm("caller_term", 0x39)),
+        termination: PropertyStatus::Established(derive_receipt_theorem_ref(
+            &receipt,
+            "E2ERfc1071",
+            "ipv4_cksum_sound::termination",
+        )),
         execution_bound: ResourceEvidence::proven(graph.composed_inclusive_bound().clone()),
-        access_safety: PropertyStatus::Established(thm("caller_acc", 0x3A)),
-        abi_restoration: PropertyStatus::Established(thm("caller_abi", 0x3B)),
+        access_safety: PropertyStatus::Established(derive_receipt_theorem_ref(
+            &receipt,
+            "E2ERfc1071",
+            "ipv4_cksum_sound::access_safety",
+        )),
+        abi_restoration: PropertyStatus::Established(derive_receipt_theorem_ref(
+            &receipt,
+            "E2ERfc1071",
+            "ipv4_cksum_sound::abi_restoration",
+        )),
         leakage: None,
     };
     let caller_ev = ResearchEvidence::new(
         EvidenceIdentities {
             kernel_name: graph.caller_name().to_string(),
-            artifact_blake3: graph.linked_image_blake3(),
+            artifact_blake3: decode_hex_32(receipt.artifact_blake3()),
             source_ssa_blake3: graph.caller_ssa_blake3(),
             spec_id: Some(caller_spec_id),
-            checker_digest: graph.checker_digest(),
+            checker_digest: receipt_checker_digest,
             statement_authority: caller_auth,
         },
         graph.execution_model().clone(),
         ProofScope::UnboundedSymbolic,
-        sound_meta(),
+        receipt_sound_meta,
         caller_props.clone(),
     )
     .expect("valid linked caller ResearchEvidence");
     let adm_cap = adm_policy
         .authorize(&caller_ev, ReleaseProfile::CallableCallee)
         .expect("authorize private-constructor AdmissionCapability");
+    assert_eq!(
+        adm_cap.identities().statement_authority.statement_blake3(),
+        receipt_statement_b3
+    );
+    assert_eq!(adm_cap.identities().checker_digest, receipt_checker_digest);
     let adm_bundle = ConsumerLinkedAdmissionBundle::bind(&adm_cap, graph.clone())
         .expect("bind ConsumerLinkedAdmissionBundle");
 
@@ -1497,7 +1630,39 @@ fn e2e_connected_chain_nssa_to_zen5_to_option_b_to_slot_and_controls() {
         &graph,
     )
     .expect_err("1-bit tampered linked image MUST fail closed");
-    assert_eq!(err_tamper.code, "E_OPTB_SANDBOX_ESCAPE_OR_FAILED");
+    assert!(
+        err_tamper.code == "E_OPTB_SANDBOX_ESCAPE_OR_FAILED"
+            || err_tamper.code == E_OPTB_EXPECTED_DEF_VALUE_MISMATCH,
+        "unexpected 1-bit tamper error code: {} ({})",
+        err_tamper.code,
+        err_tamper.message
+    );
+    assert_ne!(
+        err_tamper.code, "E_OPTB_SANDBOX_RESOURCE_LIMIT",
+        "1-bit tamper MUST NOT fail due to resource limit / timeout / OOM: {}",
+        err_tamper.message
+    );
+    let tamper_msg_lower = err_tamper.message.to_ascii_lowercase();
+    assert!(
+        !tamper_msg_lower.contains("timed out")
+            && !tamper_msg_lower.contains("timeout")
+            && !tamper_msg_lower.contains("out of memory")
+            && !tamper_msg_lower.contains("sigkill")
+            && !tamper_msg_lower.contains("killed"),
+        "1-bit tamper MUST be a genuine Lean proof failure (not timeout/OOM), got: {}",
+        err_tamper.message
+    );
+    assert!(
+        err_tamper.code == E_OPTB_EXPECTED_DEF_VALUE_MISMATCH
+            || err_tamper.message.contains("validateStoreWorldLinked")
+            || tamper_msg_lower.contains("type mismatch")
+            || tamper_msg_lower.contains("rfl")
+            || tamper_msg_lower.contains("definitionally equal")
+            || err_tamper.message.contains("E_OPTB_EXPECTED_DEF_VALUE_MISMATCH"),
+        "Invariant 11: 1-bit tamper MUST fail on genuine Lean validateStoreWorldLinked/rfl/type mismatch or E_OPTB_EXPECTED_DEF_VALUE_MISMATCH, got code={} msg={}",
+        err_tamper.code,
+        err_tamper.message
+    );
 
     // Control 2: Swapped callee offset fails closed (`E_LINKED_PLACEMENT_MISMATCH` +
     // `E_OPTB_EXPECTED_DEF_VALUE_MISMATCH`)

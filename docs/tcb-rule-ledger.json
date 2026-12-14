@@ -740,6 +740,11 @@
       "path": "crates/noble-ssa-ast/src/roles.rs",
       "max_prod_loc": 867,
       "tier": "ssa_ast_bedrock"
+    },
+    {
+      "path": "crates/noble-ssa-ast/src/vcgen_annotations.rs",
+      "max_prod_loc": 1010,
+      "tier": "ssa_ast_experimental_opt_in"
     }
   ],
   "lean_minimal_defs_firewalls": [

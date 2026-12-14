@@ -95,29 +95,94 @@ fn workspace_root() -> PathBuf {
 }
 
 fn locate_real_noble_witness_check() -> PathBuf {
-    let from_exe = std::env::current_exe().ok().and_then(|p| {
-        p.parent()
-            .and_then(|deps| deps.parent())
-            .map(|profile_dir| profile_dir.join("noble-witness-check"))
-    });
-    let candidates: Vec<PathBuf> = [
-        from_exe,
-        std::env::var_os("CARGO_TARGET_DIR")
-            .map(|d| PathBuf::from(d).join("debug/noble-witness-check")),
-        std::env::var_os("CARGO_TARGET_DIR")
-            .map(|d| PathBuf::from(d).join("release/noble-witness-check")),
-        Some(workspace_root().join("target/debug/noble-witness-check")),
-        Some(workspace_root().join("target/release/noble-witness-check")),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    if let Some(found) = candidates.into_iter().find(|p| p.is_file()) {
-        return found;
-    }
-    panic!(
-        "real `noble-witness-check` binary not found; build it first with `cargo build --offline -p noble-witness-check`"
-    );
+    use std::sync::OnceLock;
+    static BIN: OnceLock<PathBuf> = OnceLock::new();
+    BIN.get_or_init(|| {
+        // 1. Explicit CARGO_BIN_EXE_noble-witness-check (runtime or compile-time) wins and fails closed if missing.
+        if let Some(explicit) = std::env::var_os("CARGO_BIN_EXE_noble-witness-check")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| option_env!("CARGO_BIN_EXE_noble-witness-check").map(PathBuf::from))
+        {
+            assert!(
+                explicit.is_file(),
+                "CARGO_BIN_EXE_noble-witness-check points to missing binary: {}",
+                explicit.display()
+            );
+            return explicit;
+        }
+
+        let current_exe_profile_dir = std::env::current_exe().ok().and_then(|p| {
+            let deps_dir = p.parent()?;
+            let profile_dir = if deps_dir.file_name().and_then(|n| n.to_str()) == Some("deps") {
+                deps_dir.parent()?
+            } else {
+                deps_dir
+            };
+            Some(profile_dir.to_path_buf())
+        });
+        let active_profile = current_exe_profile_dir
+            .as_deref()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .filter(|p| *p == "debug" || *p == "release")
+            .unwrap_or(if cfg!(debug_assertions) {
+                "debug"
+            } else {
+                "release"
+            });
+
+        // 2. Active target dir: explicit CARGO_TARGET_DIR first, then current test executable's target dir.
+        //    NEVER silently fall back to a stale `workspace_root/target/debug/noble-witness-check`!
+        let active_target_dir = std::env::var_os("CARGO_TARGET_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                current_exe_profile_dir
+                    .as_deref()
+                    .and_then(|p| p.parent())
+                    .map(Path::to_path_buf)
+            })
+            .unwrap_or_else(|| workspace_root().join("target"));
+
+        let active_bin = active_target_dir
+            .join(active_profile)
+            .join("noble-witness-check");
+        if active_bin.is_file() {
+            return active_bin;
+        }
+
+        // Build fresh binary directly into the active target dir rather than touching a stale fallback path.
+        let mut cmd = Command::new("cargo");
+        cmd.current_dir(workspace_root())
+            .env("RUSTC_WRAPPER", "")
+            .arg("build")
+            .arg("--offline")
+            .arg("-p")
+            .arg("noble-witness-check")
+            .arg("--bin")
+            .arg("noble-witness-check")
+            .arg("--target-dir")
+            .arg(&active_target_dir);
+        if active_profile == "release" {
+            cmd.arg("--release");
+        }
+        let status = cmd
+            .status()
+            .expect("invoke cargo build --offline -p noble-witness-check");
+        assert!(
+            status.success(),
+            "failed to build fresh `noble-witness-check` into {}",
+            active_target_dir.display()
+        );
+        assert!(
+            active_bin.is_file(),
+            "built `noble-witness-check` missing at expected active target path {}",
+            active_bin.display()
+        );
+        active_bin
+    })
+    .clone()
 }
 
 // =============================================================================
