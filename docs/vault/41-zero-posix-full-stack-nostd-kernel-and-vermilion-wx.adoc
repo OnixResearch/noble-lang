@@ -1,0 +1,28 @@
+= Noble Zero-POSIX Full-Stack Verification: `#![no_std]` Store, Embedded Lean 4.35 CIC Kernel & Verus/Vermilion W^X Hot-Swap (`0412c4b6` -> `HEAD`)
+:scope: noble
+:repo: OnixResearch/noble-lang
+:tags: noble, zero-posix, no-std, lean-kernel, option-b, verus, vermilion, wx-hotswap, hexagonal-ports, receipts
+:updated: 2026-12-14
+
+== 1. Summary
+
+This milestone removes mandatory POSIX / Unix / Linux dependencies across the entire zero-trust admission, Option B proof-export checking, contract/slot storage, and W^X code hot-swap pipeline, enforcing compile-time proof-by-construction across bare-metal `x86_64-unknown-none`, `aarch64-unknown-none`, `riscv64gc-unknown-none-elf` (Rust `#![no_std]+alloc`), and `x86_64-unknown-none`, `aarch64-unknown-none`, `wasm32-unknown-unknown` (freestanding C99):
+
+1. **`#![no_std]` Offline Store & Zero-Trust Auto-Opt Controller (`crates/noble-store-core`):** Converted `noble-store-core` to `#![cfg_attr(not(feature = "std"), no_std)]` + `alloc` (`default = ["std"]`), introduced hexagonal `SlotStoragePort` over typed keys (`ContractId`, `AbiId`, `Blake3Hex32`), `InMemorySlotStorage`, and `ZeroTrustSlotController<S>` (with `LocalOfflineStore` as an opt-in `std` adapter). Zero `libc`/`nix`/`rustix`/`iroh`/`tokio` under `--no-default-features`.
+2. **`#![no_std]` Option B C1 AST/DAG Verifier + Embedded Lean 4.35 CIC Kernel (`crates/noble-verify-core`):**
+   - `option_b_dag.rs`: Pure `&[u8]` zero-`serde` Lean 4.35 `leanexport` NDJSON parser, bit-exact `OPTB_BASE_DECL_DIGEST_DOMAIN` Merkle hashing (verified bit-exact against compiled-in `propext`, `Classical.choice`, `Quot.sound` pins), and consumer-owned C1 audit (`audit_option_b_export_nostd`).
+   - `lean_kernel_nostd.rs`: Pure `#![no_std]` + `alloc` Dependent Type Theory (CIC) kernel checker (`check_export_dag_kernel`) with explicit `KernelCheckLimits` budgets (zero OS `ulimit`), iterative 3-color cycle detection, Lean 4 universe level arithmetic, bi-directional `infer_type`, `whnf` (β/ζ/δ/ι-recursor, K-like, structure η, `Quot.lift`/`Quot.ind`, `Proj`, built-in `Nat`), and `is_def_eq` (`Prop` proof irrelevance, function/structure η).
+   - Live Lean 4.35 export roundtrip (`NoStdLeanKernel::verify_option_b_export`): PASS (`318` decls, `56` thms, `148` defs, `axioms=["propext", "Quot.sound"]`) plus 6 forged-export attacks + fuel exhaustion + non-`Prop` theorem rejected fail-closed.
+   - Added zero-POSIX Hexagonal Ports in `ports.rs`: `ProofKernelPort` (`NoStdLeanKernel`), `ExecMemoryPort` (`SimulatedWxMemoryPort`), and `ZeroTrustSandboxPort` (`DisabledSandboxPort`).
+3. **Verus + Vermilion Verified `#![no_std]` W^X Code-Page Hot-Swap Core & Bare-Metal Loader (`crates/noble-pcc-elf-core/src/wx_hotswap_core.rs`, `crates/noble-embed/src/baremetal_hotswap.rs`):**
+   - Proved `PagePermState` (`Unmapped`/`RwNx`/`RxClean`/`Revoked` — `W+X` unrepresentable), `wx_begin_stage`, `wx_seal_rx_after_verify`, `wx_mark_tlb_flushed`, `wx_commit_hotswap`, `wx_can_execute`, and monotonicity/disjointness/revocation lemmas in BOTH pinned Verus (`532` verified items, `0` errors, `91/91` named obligations & reviewed-property pins) AND live Vermilion -> Lean 4 (`wx_hotswap_core`: `112/112` obligations; all **7/7** userland `noble-pcc-elf-core` modules: **`997 / 997` obligations**, `#vrml_audit` PASS, `0` failed, `0` refused, `0` measured SMT winners).
+   - Wired pure `#![no_std]` `BareMetalAdmissionLoader` + `BareMetalWxDispatcher` in `crates/noble-embed/src/baremetal_hotswap.rs` with anti-TOCTOU staged re-hashing, mandatory TLB flush gate, disjoint 4 KiB hot-swap, old-page revocation, and 6 fail-closed controls.
+4. **Expanded Compile-Time Zero-POSIX CI Enforcement (`scripts/check-zero-posix.sh`, `scripts/check-tcb-hygiene.sh`):**
+   - Extended `check-zero-posix.sh` to compile all **6 workspace `#![no_std]` crates** (`noble-pcc-elf-core`, `noble-pcc-core`, `noble-ssa-ast`, `noble-verify-core`, `noble-store-core`, `noble-embed`) across **3 bare-metal CPU ISAs** (`x86_64-unknown-none`, `aarch64-unknown-none`, `riscv64gc-unknown-none-elf`) plus all 4 standalone tool cores (= **10 FCIS `#![no_std]` cores**), enforce zero POSIX crates in `cargo tree`, compile 3-target freestanding C99 (`x86_64`/`aarch64`/`wasm32`), and run pure `#![no_std]` unit tests across `noble-verify-core`, `noble-store-core`, and `noble-embed`.
+
+== 2. Honest Scope & Residual OS Boundaries
+
+* **Untrusted elaboration (`lean` + `leanexport`)** remains an off-box / host-side activity: untrusted producers run Lean 4.35 anywhere and ship plain NDJSON proof exports + code capsules over zero trust. Consumers verify and admit them strictly inside `#![no_std]` (`NoStdLeanKernel` + `AdmissionCapability` + `ZeroTrustSlotController` + `BareMetalWxDispatcher`) with zero POSIX/Linux syscalls.
+* **Production triple-kernel release policy (`noble-pcc`)** continues to run independent external kernels (`nanoda_bin` 8 MiB, `con-ron --verified --jobs=1`, `leanchecker-paranoid --fresh`) on hosted verifiers; `NoStdLeanKernel` provides the zero-POSIX embedded kernel checker for bare-metal / Wasm / freestanding consumers and is explicitly accounted as a `#![no_std]` Rust checker (`#![forbid(unsafe_code)]`, zero `#[allow]`).
+
+Upstream Friction: OnixResearch/kiln: `aspen1` Kiln fleet store disk full -> fell back to `bots.claims` with RFC 3339 UTC ETA per swarm protocol.

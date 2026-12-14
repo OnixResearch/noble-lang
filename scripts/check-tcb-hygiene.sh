@@ -464,6 +464,9 @@ rust_core_globs = [
     "crates/noble-pcc-core/src/**/*.rs",
     "crates/noble-ssa-ast/src/**/*.rs",
     "crates/noble-verify-core/src/**/*.rs",
+    "crates/noble-store-core/src/core.rs",
+    "crates/noble-store-core/src/storage_port.rs",
+    "crates/noble-embed/src/baremetal_hotswap.rs",
     "tools/noble-pack/src/elf.rs",
     "tools/noble-pack/src/format.rs",
     "tools/noble-pack/src/isa.rs",
@@ -534,7 +537,7 @@ if [ "$ZERO_POSIX_EXIT" -ne 0 ]; then
 else
   TREE_FORBIDDEN=""
   if command -v cargo >/dev/null 2>&1; then
-    TREE_OUT=$(cargo tree --offline -p noble-pcc-elf-core -p noble-pcc-core -p noble-ssa-ast -p noble-verify-core 2>&1 || true)
+    TREE_OUT=$(cargo tree --offline --no-default-features -p noble-pcc-elf-core -p noble-pcc-core -p noble-ssa-ast -p noble-verify-core -p noble-store-core 2>&1 || true)
     TREE_FORBIDDEN=$(printf '%s\n' "$TREE_OUT" | grep -E '\b(libc|nix|rustix|errno|signal-hook|uds)\s+v[0-9]' || true)
   fi
   if [ -n "$TREE_FORBIDDEN" ]; then
