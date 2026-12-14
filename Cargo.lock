@@ -161,6 +161,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "noble-spec-dossier"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "noble-ssa"
 version = "0.1.0"
 dependencies = [

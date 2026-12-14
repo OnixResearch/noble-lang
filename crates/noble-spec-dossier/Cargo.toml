@@ -1,0 +1,22 @@
+[package]
+name = "noble-spec-dossier"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Normative noble-canon-json/v1 canonicalizer, 4-layer BLAKE3 identity verifier, dual-spec/mutation dossier engine, and adversarial spec-breaker."
+
+[lints]
+workspace = true
+
+[lib]
+name = "noble_spec_dossier"
+path = "src/lib.rs"
+
+[[bin]]
+name = "noble-spec-dossier"
+path = "src/main.rs"
+
+[dependencies]
+blake3.workspace = true
+serde.workspace = true
+serde_json.workspace = true

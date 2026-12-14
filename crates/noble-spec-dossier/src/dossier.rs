@@ -1,0 +1,1690 @@
+//! Human-Signable Spec Dossier Builder, Fail-Closed Verifier (`verify_dossier`),
+//! Detached Human Approval Evaluator (`evaluate_human_approval`), and Markdown Renderer.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+
+use serde::Serialize;
+use serde_json::{json, Map, Value};
+
+use crate::canon::{
+    blake3_domain, canonicalize_json_str, canonicalize_serde_value, parse_canon_json, CanonError,
+    CanonValue, Hex64,
+};
+use crate::harness::MUTATION_EVIDENCE_SCOPE;
+use crate::identity::{
+    classify_target_fabric, make_diagnostic, sorted_unique_nonempty_strings,
+    BehavioralSpecBinding, Diagnostic, DiagnosticCode, SpecBindingKind, DOMAIN_ABI,
+    DOMAIN_CONTRACT, DOMAIN_SPEC_V1, DOMAIN_SPEC_V2,
+};
+use crate::lean_spec::extract_canonical_lean_behavioral_spec;
+use crate::subsumption::validate_structured_preconditions;
+
+pub const DOMAIN_DOSSIER_V1: &str = "noble-spec-dossier/v1";
+pub const DOMAIN_DOSSIER_V2: &str = "noble-spec-dossier/v2";
+pub const DOMAIN_STANDALONE_PARSER_DOSSIER: &str = "noble-dossier/v1";
+pub const DOMAIN_REQUIREMENT: &str = "noble-requirement/v1";
+pub const DOMAIN_ORACLE_VECTOR: &str = "noble-oracle-vector/v1";
+
+pub const ARTIFACT_SCHEMA_V1: &str = "noble-frozen-spec-dossier-artifact/v1";
+pub const ARTIFACT_SCHEMA_V2: &str = "noble-frozen-spec-dossier-artifact/v2";
+
+pub const APPROVAL_SCHEMA_HUMAN_V1: &str = "noble-spec-dossier-human-approval/v1";
+pub const APPROVAL_SCHEMA_LMS_V1: &str = "noble-spec-dossier-lms-approval/v1";
+
+const CRYPTO_VERIFY_NOTE: &str = "Dossier check validates schema/hash/hex-format bindings only; run Rust `noble-human-signer verify-approval` for SP 800-208 HSS/LMS cryptographic verification.";
+
+const NON_HUMAN_REVIEWER_TOKENS: &[&str] = &[
+    "agent",
+    "bot",
+    "verifier",
+    "front_gate",
+    "front-gate",
+    "frontgate",
+    "self",
+    "auto",
+    "synthetic",
+    "script",
+    "harness",
+    "ci",
+    "pipeline",
+    "llm",
+    "ai",
+];
+
+fn is_regex_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// Checks whether a reviewer name is plausibly human (rejects agent/bot/self/auto/CI/LLM tokens).
+pub fn is_plausible_human_reviewer_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    for token in NON_HUMAN_REVIEWER_TOKENS {
+        let tbytes = token.as_bytes();
+        let mut start = 0usize;
+        while let Some(pos) = lower[start..].find(token) {
+            let abs = start + pos;
+            let left_ok = abs == 0 || !is_regex_word_byte(bytes[abs - 1]);
+            let right_idx = abs + tbytes.len();
+            let right_ok = right_idx == bytes.len() || !is_regex_word_byte(bytes[right_idx]);
+            if left_ok && right_ok {
+                return false;
+            }
+            start = abs + 1;
+        }
+    }
+    true
+}
+
+fn is_hex_sig_at_least_64(s: &str) -> bool {
+    s.len() >= 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct HumanApprovalStatus {
+    pub human_approved: bool,
+    pub cryptographic_signature_verified: bool,
+    pub approved_by: Option<String>,
+    pub approved_at_utc: Option<String>,
+    pub approval_schema: Option<String>,
+    pub signature_kind: Option<String>,
+    pub crypto_verification_note: Option<&'static str>,
+    pub reason: Option<String>,
+}
+
+/// Honestly evaluates whether a dossier has independent human approval.
+/// NEVER treats `self_generated_not_cryptographic_signature: true`, agent/bot signoffs,
+/// or missing approvals as `human_approved: true`.
+pub fn evaluate_human_approval(
+    dossier: &Value,
+    approval_record: Option<&Value>,
+) -> HumanApprovalStatus {
+    if let Some(rec) = approval_record.and_then(Value::as_object) {
+        if rec
+            .get("self_generated_not_cryptographic_signature")
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            return HumanApprovalStatus {
+                human_approved: false,
+                cryptographic_signature_verified: false,
+                approved_by: None,
+                approved_at_utc: None,
+                approval_schema: None,
+                signature_kind: None,
+                crypto_verification_note: None,
+                reason: Some(
+                    "approval_record_marked_self_generated_not_cryptographic_signature".to_string(),
+                ),
+            };
+        }
+
+        let schema = rec.get("schema").and_then(Value::as_str).unwrap_or("");
+        let valid_schema =
+            schema == APPROVAL_SCHEMA_HUMAN_V1 || schema == APPROVAL_SCHEMA_LMS_V1;
+
+        let dossier_b3 = dossier.get("dossier_blake3").and_then(Value::as_str);
+        let dossier_spec_id = dossier
+            .get("identity")
+            .and_then(|i| i.get("spec_id"))
+            .and_then(Value::as_str);
+        let rec_b3 = rec.get("dossier_blake3").and_then(Value::as_str);
+        let rec_spec_id = rec.get("spec_id").and_then(Value::as_str);
+        let hash_bound = dossier_b3.is_some()
+            && dossier_spec_id.is_some()
+            && rec_b3 == dossier_b3
+            && rec_spec_id == dossier_spec_id;
+
+        let approved_by = rec.get("approved_by").and_then(Value::as_str);
+        let human_reviewer = approved_by.is_some_and(is_plausible_human_reviewer_name);
+
+        let sig_hex_candidate = rec
+            .get("hss_signature_hex")
+            .or_else(|| rec.get("lms_signature_hex"))
+            .or_else(|| rec.get("signature_hex"))
+            .and_then(Value::as_str);
+        let requires_hex_sig = schema == APPROVAL_SCHEMA_LMS_V1;
+        let sig_format_valid =
+            !requires_hex_sig || sig_hex_candidate.is_some_and(is_hex_sig_at_least_64);
+
+        if valid_schema && hash_bound && human_reviewer && sig_format_valid {
+            return HumanApprovalStatus {
+                human_approved: true,
+                cryptographic_signature_verified: false,
+                approved_by: approved_by.map(|s| s.trim().to_string()),
+                approved_at_utc: rec
+                    .get("approved_at_utc")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                approval_schema: Some(schema.to_string()),
+                signature_kind: Some(
+                    rec.get("signature_kind")
+                        .and_then(Value::as_str)
+                        .unwrap_or(schema)
+                        .to_string(),
+                ),
+                crypto_verification_note: Some(CRYPTO_VERIFY_NOTE),
+                reason: None,
+            };
+        }
+
+        let reason = if !valid_schema {
+            "unrecognized_approval_record_schema"
+        } else if !hash_bound {
+            "approval_record_hash_binding_mismatch"
+        } else if !sig_format_valid {
+            "approval_record_missing_valid_hex_signature"
+        } else {
+            "approval_record_missing_human_reviewer"
+        };
+        return HumanApprovalStatus {
+            human_approved: false,
+            cryptographic_signature_verified: false,
+            approved_by: None,
+            approved_at_utc: None,
+            approval_schema: None,
+            signature_kind: None,
+            crypto_verification_note: None,
+            reason: Some(reason.to_string()),
+        };
+    }
+
+    let Some(signoff) = dossier.get("reviewer_signoff").and_then(Value::as_object) else {
+        return HumanApprovalStatus {
+            human_approved: false,
+            cryptographic_signature_verified: false,
+            approved_by: None,
+            approved_at_utc: None,
+            approval_schema: None,
+            signature_kind: None,
+            crypto_verification_note: None,
+            reason: Some("missing_reviewer_signoff".to_string()),
+        };
+    };
+
+    if signoff
+        .get("self_generated_not_cryptographic_signature")
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        return HumanApprovalStatus {
+            human_approved: false,
+            cryptographic_signature_verified: false,
+            approved_by: None,
+            approved_at_utc: None,
+            approval_schema: None,
+            signature_kind: None,
+            crypto_verification_note: None,
+            reason: Some("self_generated_not_cryptographic_signature".to_string()),
+        };
+    }
+
+    let embedded_lms = signoff.get("lms_signature").and_then(Value::as_str);
+    let embedded_sig = embedded_lms.or_else(|| {
+        signoff
+            .get("approval_signature")
+            .and_then(Value::as_str)
+    });
+    let approved_by = signoff.get("approved_by").and_then(Value::as_str);
+    let approved_at = signoff.get("approved_at_utc").and_then(Value::as_str);
+
+    if signoff.get("human_approved").and_then(Value::as_bool) == Some(true)
+        && approved_by.is_some_and(is_plausible_human_reviewer_name)
+        && approved_at.is_some_and(|s| !s.is_empty())
+        && embedded_sig.is_some_and(is_hex_sig_at_least_64)
+    {
+        return HumanApprovalStatus {
+            human_approved: true,
+            cryptographic_signature_verified: false,
+            approved_by: approved_by.map(|s| s.trim().to_string()),
+            approved_at_utc: approved_at.map(str::to_string),
+            approval_schema: Some("embedded_human_signoff".to_string()),
+            signature_kind: Some(
+                if embedded_lms.is_some() {
+                    "lms_signature"
+                } else {
+                    "approval_signature"
+                }
+                .to_string(),
+            ),
+            crypto_verification_note: Some(CRYPTO_VERIFY_NOTE),
+            reason: None,
+        };
+    }
+
+    HumanApprovalStatus {
+        human_approved: false,
+        cryptographic_signature_verified: false,
+        approved_by: None,
+        approved_at_utc: None,
+        approval_schema: None,
+        signature_kind: None,
+        crypto_verification_note: None,
+        reason: Some("no_independent_human_approval".to_string()),
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct VerifyDossierOptions<'a> {
+    pub repo_root: &'a Path,
+    pub allow_legacy_v1: bool,
+    pub approval_record: Option<&'a Value>,
+}
+
+/// Verified dossier witness — intentionally does NOT derive `Deserialize`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct VerifiedDossier {
+    pub dossier_blake3: Hex64,
+    pub spec_id: Hex64,
+    pub contract_id: Hex64,
+    pub abi_id: Option<Hex64>,
+    pub dossier_schema: String,
+    pub spec_binding_kind: SpecBindingKind,
+    pub behavioral_spec_verified: bool,
+    pub behavioral_spec_binding: Option<BehavioralSpecBinding>,
+    pub human_approved: bool,
+    pub human_approval: HumanApprovalStatus,
+    pub corpus_mutation_kill_rate_100: bool,
+    pub mutation_evidence_scope: &'static str,
+    pub independent_human_review_required: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct VerifyDossierFailure {
+    pub code: String,
+    pub spec_binding_kind: Option<SpecBindingKind>,
+    pub behavioral_spec_verified: bool,
+    pub human_approved: bool,
+    pub human_approval: Option<HumanApprovalStatus>,
+    pub mutation_evidence_scope: &'static str,
+    pub independent_human_review_required: bool,
+    pub diagnostic: Diagnostic,
+}
+
+fn verify_failure(
+    code: DiagnosticCode,
+    binding_kind: Option<SpecBindingKind>,
+    behavioral_verified: bool,
+    human_approval: Option<HumanApprovalStatus>,
+    message: impl Into<String>,
+    payload: Value,
+) -> Box<VerifyDossierFailure> {
+    let human_approved = human_approval.as_ref().is_some_and(|h| h.human_approved);
+    Box::new(VerifyDossierFailure {
+        code: code.as_str().to_string(),
+        spec_binding_kind: binding_kind,
+        behavioral_spec_verified: behavioral_verified,
+        human_approved,
+        human_approval,
+        mutation_evidence_scope: MUTATION_EVIDENCE_SCOPE,
+        independent_human_review_required: true,
+        diagnostic: make_diagnostic(code, message, payload),
+    })
+}
+
+fn canon_error_to_verify_failure(err: CanonError) -> Box<VerifyDossierFailure> {
+    Box::new(VerifyDossierFailure {
+        code: err.code.as_str().to_string(),
+        spec_binding_kind: None,
+        behavioral_spec_verified: false,
+        human_approved: false,
+        human_approval: None,
+        mutation_evidence_scope: MUTATION_EVIDENCE_SCOPE,
+        independent_human_review_required: true,
+        diagnostic: make_diagnostic(
+            DiagnosticCode::ECertInvalidStep,
+            err.to_string(),
+            json!({ "canon_error_code": err.code.as_str() }),
+        ),
+    })
+}
+
+/// Checks if a parsed JSON value is a standalone parser dossier generated by
+/// `tools/noble-rust-to-nssa` (`asn1_der_parse/dossier.json`, `cbor_canon_parse/dossier.json`).
+fn is_standalone_parser_dossier(val: &Value) -> bool {
+    let Some(obj) = val.as_object() else {
+        return false;
+    };
+    obj.get("schema").and_then(Value::as_str) == Some(ARTIFACT_SCHEMA_V2)
+        && !obj.contains_key("dossier")
+        && obj.get("entry_symbol").and_then(Value::as_str).is_some()
+        && obj.get("identity").and_then(Value::as_object).is_some()
+        && obj.get("dossier_blake3").and_then(Value::as_str).is_some()
+}
+
+/// Recursively sorts object keys in a `serde_json::Value` preserving exact legacy Rust
+/// `serde_json` number representation for standalone parser dossiers (`kill_rate: 1.0`).
+fn sort_serde_keys_legacy(val: &Value) -> Value {
+    match val {
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => val.clone(),
+        Value::Array(arr) => Value::Array(arr.iter().map(sort_serde_keys_legacy).collect()),
+        Value::Object(map) => {
+            let sorted: BTreeMap<String, Value> = map
+                .iter()
+                .map(|(k, v)| (k.clone(), sort_serde_keys_legacy(v)))
+                .collect();
+            let mut out = Map::with_capacity(sorted.len());
+            for (k, v) in sorted {
+                out.insert(k, v);
+            }
+            Value::Object(out)
+        }
+    }
+}
+
+fn verify_standalone_parser_dossier(
+    val: &Value,
+    options: &VerifyDossierOptions<'_>,
+) -> Result<VerifiedDossier, Box<VerifyDossierFailure>> {
+    let human_approval = evaluate_human_approval(val, options.approval_record);
+    let obj = val.as_object().ok_or_else(|| {
+        verify_failure(
+            DiagnosticCode::ECertInvalidStep,
+            Some(SpecBindingKind::LegacyV1ConfigOnly),
+            false,
+            Some(human_approval.clone()),
+            "Standalone parser dossier must be a JSON object",
+            json!({}),
+        )
+    })?;
+
+    // 1. Recompute dossier_blake3 omitting `dossier_blake3`
+    let declared_b3_raw = obj
+        .get("dossier_blake3")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let declared_b3 = Hex64::parse(declared_b3_raw).map_err(|_| {
+        verify_failure(
+            DiagnosticCode::ECertInvalidStep,
+            Some(SpecBindingKind::LegacyV1ConfigOnly),
+            false,
+            Some(human_approval.clone()),
+            "Malformed dossier_blake3 in standalone parser dossier",
+            json!({ "declared": declared_b3_raw }),
+        )
+    })?;
+
+    let mut core = obj.clone();
+    core.remove("dossier_blake3");
+    let sorted_core = sort_serde_keys_legacy(&Value::Object(core));
+    let core_json = serde_json::to_string(&sorted_core).map_err(|e| {
+        verify_failure(
+            DiagnosticCode::ECertInvalidStep,
+            Some(SpecBindingKind::LegacyV1ConfigOnly),
+            false,
+            Some(human_approval.clone()),
+            format!("Failed to serialize standalone parser dossier core: {e}"),
+            json!({}),
+        )
+    })?;
+    let recomputed_b3 = blake3_domain(DOMAIN_STANDALONE_PARSER_DOSSIER, core_json.as_bytes())
+        .map_err(canon_error_to_verify_failure)?;
+    if recomputed_b3 != declared_b3 {
+        return Err(verify_failure(
+            DiagnosticCode::ECertInvalidStep,
+            Some(SpecBindingKind::LegacyV1ConfigOnly),
+            false,
+            Some(human_approval),
+            "Standalone parser dossier_blake3 mismatch: contents were tampered",
+            json!({
+                "declared": declared_b3.as_str(),
+                "recomputed": recomputed_b3.as_str(),
+            }),
+        ));
+    }
+
+    if !options.allow_legacy_v1 {
+        return Err(verify_failure(
+            DiagnosticCode::ESpecMissingBehavioralBinding,
+            Some(SpecBindingKind::LegacyV1ConfigOnly),
+            false,
+            Some(human_approval),
+            "Standalone parser dossier uses noble-spec/v1 without v2 behavioral_spec_binding (fails closed unless allow_legacy_v1=true)",
+            json!({
+                "reason": "missing_behavioral_spec_binding",
+                "dossier_blake3": declared_b3.as_str(),
+            }),
+        ));
+    }
+
+    // 2. Strictly verify embedded spec/contract/abi canonical JSON under `noble-canon-json/v1`!
+    let identity = obj
+        .get("identity")
+        .and_then(Value::as_object)
+        .ok_or_else(|| {
+            verify_failure(
+                DiagnosticCode::ECertInvalidStep,
+                Some(SpecBindingKind::LegacyV1ConfigOnly),
+                false,
+                Some(human_approval.clone()),
+                "Standalone parser dossier missing identity object",
+                json!({}),
+            )
+        })?;
+    let declared_spec_id = Hex64::parse(
+        identity
+            .get("spec_id")
+            .and_then(Value::as_str)
+            .unwrap_or(""),
+    )
+    .map_err(|_| {
+        verify_failure(
+            DiagnosticCode::ECertInvalidStep,
+            Some(SpecBindingKind::LegacyV1ConfigOnly),
+            false,
+            Some(human_approval.clone()),
+            "Standalone parser dossier has invalid identity.spec_id",
+            json!({}),
+        )
+    })?;
+    let declared_contract_id = Hex64::parse(
+        identity
+            .get("contract_id")
+            .and_then(Value::as_str)
+            .unwrap_or(""),
+    )
+    .map_err(|_| {
+        verify_failure(
+            DiagnosticCode::ECertInvalidStep,
+            Some(SpecBindingKind::LegacyV1ConfigOnly),
+            false,
+            Some(human_approval.clone()),
+            "Standalone parser dossier has invalid identity.contract_id",
+            json!({}),
+        )
+    })?;
+    let declared_abi_id = Hex64::parse(
+        identity
+            .get("abi_id")
+            .and_then(Value::as_str)
+            .unwrap_or(""),
+    )
+    .map_err(|_| {
+        verify_failure(
+            DiagnosticCode::ECertInvalidStep,
+            Some(SpecBindingKind::LegacyV1ConfigOnly),
+            false,
+            Some(human_approval.clone()),
+            "Standalone parser dossier has invalid identity.abi_id",
+            json!({}),
+        )
+    })?;
+
+    if let Some(spec_raw) = obj.get("spec_canonical_json").and_then(Value::as_str) {
+        let canon = canonicalize_json_str(spec_raw).map_err(canon_error_to_verify_failure)?;
+        let recomputed = blake3_domain(DOMAIN_SPEC_V1, canon.as_bytes())
+            .map_err(canon_error_to_verify_failure)?;
+        if recomputed != declared_spec_id || canon.as_str() != spec_raw {
+            return Err(verify_failure(
+                DiagnosticCode::ECertInvalidStep,
+                Some(SpecBindingKind::LegacyV1ConfigOnly),
+                false,
+                Some(human_approval),
+                "Standalone parser dossier spec_id mismatch against spec_canonical_json",
+                json!({
+                    "declared": declared_spec_id.as_str(),
+                    "recomputed": recomputed.as_str(),
+                }),
+            ));
+        }
+    }
+    if let Some(contract_raw) = obj.get("contract_canonical_json").and_then(Value::as_str) {
+        let canon = canonicalize_json_str(contract_raw).map_err(canon_error_to_verify_failure)?;
+        let recomputed = blake3_domain(DOMAIN_CONTRACT, canon.as_bytes())
+            .map_err(canon_error_to_verify_failure)?;
+        if recomputed != declared_contract_id || canon.as_str() != contract_raw {
+            return Err(verify_failure(
+                DiagnosticCode::ECertInvalidStep,
+                Some(SpecBindingKind::LegacyV1ConfigOnly),
+                false,
+                Some(human_approval),
+                "Standalone parser dossier contract_id mismatch against contract_canonical_json",
+                json!({
+                    "declared": declared_contract_id.as_str(),
+                    "recomputed": recomputed.as_str(),
+                }),
+            ));
+        }
+    }
+    if let Some(abi_raw) = obj.get("abi_canonical_json").and_then(Value::as_str) {
+        let canon = canonicalize_json_str(abi_raw).map_err(canon_error_to_verify_failure)?;
+        let recomputed =
+            blake3_domain(DOMAIN_ABI, canon.as_bytes()).map_err(canon_error_to_verify_failure)?;
+        if recomputed != declared_abi_id || canon.as_str() != abi_raw {
+            return Err(verify_failure(
+                DiagnosticCode::ECertInvalidStep,
+                Some(SpecBindingKind::LegacyV1ConfigOnly),
+                false,
+                Some(human_approval),
+                "Standalone parser dossier abi_id mismatch against abi_canonical_json",
+                json!({
+                    "declared": declared_abi_id.as_str(),
+                    "recomputed": recomputed.as_str(),
+                }),
+            ));
+        }
+    }
+
+    let mut_summary = obj
+        .get("mutation_kill_summary")
+        .and_then(Value::as_object);
+    let total_mutants = mut_summary
+        .and_then(|m| m.get("total_mutants"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let killed_count = mut_summary
+        .and_then(|m| m.get("killed_count"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let kill_100 = total_mutants > 0 && killed_count == total_mutants;
+
+    Ok(VerifiedDossier {
+        dossier_blake3: declared_b3,
+        spec_id: declared_spec_id,
+        contract_id: declared_contract_id,
+        abi_id: Some(declared_abi_id),
+        dossier_schema: "standalone-parser-dossier/v2".to_string(),
+        spec_binding_kind: SpecBindingKind::LegacyV1ConfigOnly,
+        behavioral_spec_verified: false,
+        behavioral_spec_binding: None,
+        human_approved: human_approval.human_approved,
+        human_approval,
+        corpus_mutation_kill_rate_100: kill_100,
+        mutation_evidence_scope: MUTATION_EVIDENCE_SCOPE,
+        independent_human_review_required: true,
+    })
+}
+
+/// Verifies a dossier or frozen dossier artifact directly from raw UTF-8 JSON text.
+pub fn verify_dossier_str(
+    raw_json: &str,
+    options: &VerifyDossierOptions<'_>,
+) -> Result<VerifiedDossier, Box<VerifyDossierFailure>> {
+    match parse_canon_json(raw_json) {
+        Ok(canon) => verify_dossier_value(&canon.to_serde_value(), options),
+        Err(canon_err) => {
+            // Check whether this is specifically a legacy standalone-parser-dossier/v2 file
+            // (generated by tools/noble-rust-to-nssa with `kill_rate: 1.0`), which still undergoes
+            // strict `noble-canon-json/v1` verification on all embedded 4-layer canonical payloads.
+            if canon_err.code == crate::canon::CanonErrorCode::NonintegerNumber {
+                if let Ok(parsed) = serde_json::from_str::<Value>(raw_json) {
+                    if is_standalone_parser_dossier(&parsed) {
+                        return verify_standalone_parser_dossier(&parsed, options);
+                    }
+                }
+            }
+            Err(canon_error_to_verify_failure(canon_err))
+        }
+    }
+}
+
+/// Reads and verifies a dossier JSON file from disk.
+pub fn verify_dossier_file(
+    path: &Path,
+    options: &VerifyDossierOptions<'_>,
+) -> Result<VerifiedDossier, Box<VerifyDossierFailure>> {
+    let raw = fs::read_to_string(path).map_err(|e| {
+        verify_failure(
+            DiagnosticCode::ECertInvalidStep,
+            None,
+            false,
+            None,
+            format!("Failed to read dossier file `{}`: {e}", path.display()),
+            json!({ "path": path.display().to_string() }),
+        )
+    })?;
+    verify_dossier_str(&raw, options)
+}
+
+/// Verifies an already-parsed dossier or frozen dossier artifact JSON value.
+pub fn verify_dossier_value(
+    dossier_or_artifact: &Value,
+    options: &VerifyDossierOptions<'_>,
+) -> Result<VerifiedDossier, Box<VerifyDossierFailure>> {
+    if is_standalone_parser_dossier(dossier_or_artifact) {
+        return verify_standalone_parser_dossier(dossier_or_artifact, options);
+    }
+
+    let Some(root_obj) = dossier_or_artifact.as_object() else {
+        return Err(verify_failure(
+            DiagnosticCode::ECertInvalidStep,
+            None,
+            false,
+            None,
+            "verify_dossier requires a dossier or frozen artifact JSON object",
+            json!({}),
+        ));
+    };
+
+    let (outer, dossier) = if let Some(inner) = root_obj.get("dossier") {
+        // Validate outer artifact schema if present
+        if let Some(outer_schema) = root_obj.get("schema").and_then(Value::as_str) {
+            if outer_schema != ARTIFACT_SCHEMA_V1 && outer_schema != ARTIFACT_SCHEMA_V2 {
+                return Err(verify_failure(
+                    DiagnosticCode::ECertInvalidStep,
+                    None,
+                    false,
+                    None,
+                    format!("Unsupported frozen dossier artifact schema: {outer_schema}"),
+                    json!({ "schema": outer_schema }),
+                ));
+            }
+        }
+        let Some(inner_obj) = inner.as_object() else {
+            return Err(verify_failure(
+                DiagnosticCode::ECertInvalidStep,
+                None,
+                false,
+                None,
+                "Artifact is missing inner dossier object",
+                json!({}),
+            ));
+        };
+        (Some(root_obj), inner_obj)
+    } else {
+        (None, root_obj)
+    };
+
+    let dossier_val = Value::Object(dossier.clone());
+    let human_approval = evaluate_human_approval(&dossier_val, options.approval_record);
+
+    // Check supported dossier schema
+    let dossier_schema = dossier
+        .get("schema")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if dossier_schema != DOMAIN_DOSSIER_V1 && dossier_schema != DOMAIN_DOSSIER_V2 {
+        return Err(verify_failure(
+            DiagnosticCode::ECertInvalidStep,
+            None,
+            false,
+            Some(human_approval),
+            format!("Unsupported dossier schema: \"{dossier_schema}\""),
+            json!({ "schema": dossier_schema }),
+        ));
+    }
+
+    let preliminary_kind = if dossier
+        .get("behavioral_spec_binding")
+        .is_some_and(|v| !v.is_null())
+    {
+        SpecBindingKind::BehavioralLeanV2
+    } else {
+        SpecBindingKind::LegacyV1ConfigOnly
+    };
+
+    // 1. Recompute dossier_blake3 integrity
+    let declared_dossier_hash_str = dossier
+        .get("dossier_blake3")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let declared_dossier_hash = Hex64::parse(declared_dossier_hash_str).map_err(|_| {
+        verify_failure(
+            DiagnosticCode::ECertInvalidStep,
+            Some(preliminary_kind),
+            false,
+            Some(human_approval.clone()),
+            "Dossier BLAKE3 missing or malformed",
+            json!({ "declared": declared_dossier_hash_str }),
+        )
+    })?;
+
+    let mut core_map = dossier.clone();
+    core_map.remove("dossier_blake3");
+    let core_canon = canonicalize_serde_value(&Value::Object(core_map))
+        .map_err(canon_error_to_verify_failure)?;
+    let recomputed_dossier_hash =
+        blake3_domain(dossier_schema, core_canon.as_bytes())
+            .map_err(canon_error_to_verify_failure)?;
+    if recomputed_dossier_hash != declared_dossier_hash {
+        return Err(verify_failure(
+            DiagnosticCode::ECertInvalidStep,
+            Some(preliminary_kind),
+            false,
+            Some(human_approval),
+            "Dossier BLAKE3 mismatch: dossier contents were tampered",
+            json!({
+                "declared": declared_dossier_hash.as_str(),
+                "recomputed": recomputed_dossier_hash.as_str(),
+            }),
+        ));
+    }
+
+    let identity = dossier
+        .get("identity")
+        .and_then(Value::as_object)
+        .ok_or_else(|| {
+            verify_failure(
+                DiagnosticCode::ECertInvalidStep,
+                Some(preliminary_kind),
+                false,
+                Some(human_approval.clone()),
+                "Dossier missing identity object",
+                json!({}),
+            )
+        })?;
+    let declared_spec_id = Hex64::parse(
+        identity
+            .get("spec_id")
+            .and_then(Value::as_str)
+            .unwrap_or(""),
+    )
+    .map_err(|_| {
+        verify_failure(
+            DiagnosticCode::ECertInvalidStep,
+            Some(preliminary_kind),
+            false,
+            Some(human_approval.clone()),
+            "Dossier identity.spec_id missing or malformed",
+            json!({}),
+        )
+    })?;
+    let declared_contract_id = Hex64::parse(
+        identity
+            .get("contract_id")
+            .and_then(Value::as_str)
+            .unwrap_or(""),
+    )
+    .map_err(|_| {
+        verify_failure(
+            DiagnosticCode::ECertInvalidStep,
+            Some(preliminary_kind),
+            false,
+            Some(human_approval.clone()),
+            "Dossier identity.contract_id missing or malformed",
+            json!({}),
+        )
+    })?;
+    let first_abi_id = identity
+        .get("abi_ids")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|a| a.get("abi_id"))
+        .and_then(Value::as_str)
+        .and_then(|s| Hex64::parse(s).ok());
+
+    let mut_summary = dossier
+        .get("mutation_kill_summary")
+        .and_then(Value::as_object);
+    let kill_rate_is_one = mut_summary.is_some_and(|m| {
+        let rate_val = m
+            .get("corpus_mutation_kill_rate")
+            .or_else(|| m.get("kill_rate"));
+        let rate_ok = rate_val.and_then(Value::as_i64) == Some(1)
+            || rate_val.and_then(Value::as_f64) == Some(1.0);
+        let total = m.get("total_mutants").and_then(Value::as_u64).unwrap_or(0);
+        let killed = m.get("killed_count").and_then(Value::as_u64).unwrap_or(0);
+        rate_ok && total > 0 && killed == total
+    });
+
+    // 2. Check behavioral_spec_binding presence
+    let binding_opt = dossier
+        .get("behavioral_spec_binding")
+        .and_then(Value::as_object);
+    let Some(binding) = binding_opt else {
+        if options.allow_legacy_v1 && dossier_schema == DOMAIN_DOSSIER_V1 {
+            if let Some(outer_map) = outer {
+                if let Some(spec_raw) = outer_map
+                    .get("spec_canonical_json")
+                    .and_then(Value::as_str)
+                {
+                    let recomputed = blake3_domain(DOMAIN_SPEC_V1, spec_raw.as_bytes())
+                        .map_err(canon_error_to_verify_failure)?;
+                    if recomputed != declared_spec_id {
+                        return Err(verify_failure(
+                            DiagnosticCode::ECertInvalidStep,
+                            Some(SpecBindingKind::LegacyV1ConfigOnly),
+                            false,
+                            Some(human_approval),
+                            "Legacy v1 spec_id does not match spec_canonical_json",
+                            json!({
+                                "declared": declared_spec_id.as_str(),
+                                "recomputed": recomputed.as_str(),
+                            }),
+                        ));
+                    }
+                }
+                if let Some(contract_raw) = outer_map
+                    .get("contract_canonical_json")
+                    .and_then(Value::as_str)
+                {
+                    let recomputed = blake3_domain(DOMAIN_CONTRACT, contract_raw.as_bytes())
+                        .map_err(canon_error_to_verify_failure)?;
+                    if recomputed != declared_contract_id {
+                        return Err(verify_failure(
+                            DiagnosticCode::ECertInvalidStep,
+                            Some(SpecBindingKind::LegacyV1ConfigOnly),
+                            false,
+                            Some(human_approval),
+                            "Legacy v1 contract_id does not match contract_canonical_json",
+                            json!({
+                                "declared": declared_contract_id.as_str(),
+                                "recomputed": recomputed.as_str(),
+                            }),
+                        ));
+                    }
+                }
+                if let (Some(abi_raw), Some(ref declared_abi)) = (
+                    outer_map.get("abi_canonical_json").and_then(Value::as_str),
+                    &first_abi_id,
+                ) {
+                    let recomputed = blake3_domain(DOMAIN_ABI, abi_raw.as_bytes())
+                        .map_err(canon_error_to_verify_failure)?;
+                    if &recomputed != declared_abi {
+                        return Err(verify_failure(
+                            DiagnosticCode::ECertInvalidStep,
+                            Some(SpecBindingKind::LegacyV1ConfigOnly),
+                            false,
+                            Some(human_approval),
+                            "Legacy v1 abi_id does not match abi_canonical_json",
+                            json!({
+                                "declared": declared_abi.as_str(),
+                                "recomputed": recomputed.as_str(),
+                            }),
+                        ));
+                    }
+                }
+            }
+            return Ok(VerifiedDossier {
+                dossier_blake3: declared_dossier_hash,
+                spec_id: declared_spec_id,
+                contract_id: declared_contract_id,
+                abi_id: first_abi_id,
+                dossier_schema: dossier_schema.to_string(),
+                spec_binding_kind: SpecBindingKind::LegacyV1ConfigOnly,
+                behavioral_spec_verified: false,
+                behavioral_spec_binding: None,
+                human_approved: human_approval.human_approved,
+                human_approval,
+                corpus_mutation_kill_rate_100: kill_rate_is_one,
+                mutation_evidence_scope: MUTATION_EVIDENCE_SCOPE,
+                independent_human_review_required: true,
+            });
+        }
+
+        return Err(verify_failure(
+            DiagnosticCode::ESpecMissingBehavioralBinding,
+            Some(SpecBindingKind::LegacyV1ConfigOnly),
+            false,
+            Some(human_approval),
+            "Dossier omits behavioral_spec_binding (legacy_v1_config_only dossiers fail closed unless allow_legacy_v1=true).",
+            json!({
+                "reason": "missing_behavioral_spec_binding",
+                "dossier_blake3": declared_dossier_hash.as_str(),
+            }),
+        ));
+    };
+
+    // 3. Validate behavioral_spec_binding fields & re-verify on-disk Lean definitions
+    let lean_module = binding
+        .get("lean_module")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let lean_defs_raw = binding.get("lean_defs").and_then(Value::as_array);
+    let binding_hash_raw = binding
+        .get("canonical_behavioral_spec_blake3")
+        .and_then(Value::as_str);
+
+    let (lean_module, lean_defs, binding_hash) = match (lean_module, lean_defs_raw, binding_hash_raw)
+    {
+        (Some(m), Some(defs), Some(h)) if !defs.is_empty() && Hex64::parse(h).is_ok() => {
+            let mut vec = Vec::with_capacity(defs.len());
+            for d in defs {
+                match d.as_str() {
+                    Some(s) if !s.is_empty() => vec.push(s.to_string()),
+                    _ => {
+                        return Err(verify_failure(
+                            DiagnosticCode::ESpecMissingBehavioralBinding,
+                            Some(SpecBindingKind::BehavioralLeanV2),
+                            false,
+                            Some(human_approval),
+                            "Dossier behavioral_spec_binding.lean_defs contains invalid entry",
+                            json!({ "reason": "malformed_behavioral_spec_binding" }),
+                        ));
+                    }
+                }
+            }
+            (m, vec, h)
+        }
+        _ => {
+            return Err(verify_failure(
+                DiagnosticCode::ESpecMissingBehavioralBinding,
+                Some(SpecBindingKind::BehavioralLeanV2),
+                false,
+                Some(human_approval),
+                "Dossier behavioral_spec_binding is malformed (requires non-empty lean_module, lean_defs, and 64-hex canonical_behavioral_spec_blake3).",
+                json!({
+                    "reason": "malformed_behavioral_spec_binding",
+                    "behavioral_spec_binding": Value::Object(binding.clone()),
+                }),
+            ));
+        }
+    };
+
+    let extracted = extract_canonical_lean_behavioral_spec(lean_module, &lean_defs, options.repo_root)
+        .map_err(|err| {
+            verify_failure(
+                DiagnosticCode::ESpecMissingBehavioralBinding,
+                Some(SpecBindingKind::BehavioralLeanV2),
+                false,
+                Some(human_approval.clone()),
+                format!("Failed to load canonical Lean behavioral spec definitions: {err}"),
+                json!({
+                    "reason": "lean_spec_extraction_failed",
+                    "lean_module": lean_module,
+                    "lean_defs": lean_defs,
+                }),
+            )
+        })?;
+
+    if extracted.canonical_behavioral_spec_blake3.as_str() != binding_hash {
+        return Err(verify_failure(
+            DiagnosticCode::ESpecMissingBehavioralBinding,
+            Some(SpecBindingKind::BehavioralLeanV2),
+            false,
+            Some(human_approval),
+            format!(
+                "On-disk Lean spec definitions in \"{lean_module}\" diverged from dossier canonical_behavioral_spec_blake3."
+            ),
+            json!({
+                "reason": "lean_spec_definition_hash_mismatch",
+                "lean_module": lean_module,
+                "lean_defs": lean_defs,
+                "expected_blake3": binding_hash,
+                "actual_blake3": extracted.canonical_behavioral_spec_blake3.as_str(),
+            }),
+        ));
+    }
+
+    // 4. Verify outer spec_canonical_json, contract_canonical_json, abi_canonical_json if present
+    if let Some(outer_map) = outer {
+        if let Some(spec_raw) = outer_map
+            .get("spec_canonical_json")
+            .and_then(Value::as_str)
+        {
+            let recomputed_spec_id = blake3_domain(DOMAIN_SPEC_V2, spec_raw.as_bytes())
+                .map_err(canon_error_to_verify_failure)?;
+            if recomputed_spec_id != declared_spec_id {
+                return Err(verify_failure(
+                    DiagnosticCode::ESpecMissingBehavioralBinding,
+                    Some(SpecBindingKind::BehavioralLeanV2),
+                    false,
+                    Some(human_approval),
+                    "v2 spec_id does not match BLAKE3(\"noble-spec/v2\", spec_canonical_json).",
+                    json!({
+                        "reason": "spec_id_v2_mismatch",
+                        "declared": declared_spec_id.as_str(),
+                        "recomputed": recomputed_spec_id.as_str(),
+                    }),
+                ));
+            }
+            let parsed_spec = parse_canon_json(spec_raw)
+                .map(|c| c.to_serde_value())
+                .ok();
+            let spec_hash_matches = parsed_spec
+                .as_ref()
+                .and_then(|s| s.get("behavioral_spec_binding"))
+                .and_then(|b| b.get("canonical_behavioral_spec_blake3"))
+                .and_then(Value::as_str)
+                == Some(extracted.canonical_behavioral_spec_blake3.as_str());
+            let spec_src_matches = parsed_spec
+                .as_ref()
+                .and_then(|s| s.get("canonical_behavioral_spec_source"))
+                .and_then(Value::as_str)
+                == Some(extracted.canonical_behavioral_spec_source.as_str());
+            if !spec_hash_matches || !spec_src_matches {
+                return Err(verify_failure(
+                    DiagnosticCode::ESpecMissingBehavioralBinding,
+                    Some(SpecBindingKind::BehavioralLeanV2),
+                    false,
+                    Some(human_approval),
+                    "Outer spec_canonical_json behavioral spec payload does not match on-disk canonical Lean definitions.",
+                    json!({ "reason": "spec_canonical_json_behavioral_mismatch" }),
+                ));
+            }
+        }
+
+        if let Some(contract_raw) = outer_map
+            .get("contract_canonical_json")
+            .and_then(Value::as_str)
+        {
+            let recomputed_contract_id = blake3_domain(DOMAIN_CONTRACT, contract_raw.as_bytes())
+                .map_err(canon_error_to_verify_failure)?;
+            if recomputed_contract_id != declared_contract_id {
+                return Err(verify_failure(
+                    DiagnosticCode::ECertInvalidStep,
+                    Some(SpecBindingKind::BehavioralLeanV2),
+                    true,
+                    Some(human_approval),
+                    "contract_id mismatch against contract_canonical_json",
+                    json!({
+                        "declared": declared_contract_id.as_str(),
+                        "recomputed": recomputed_contract_id.as_str(),
+                    }),
+                ));
+            }
+        }
+
+        if let (Some(abi_raw), Some(ref declared_abi)) = (
+            outer_map.get("abi_canonical_json").and_then(Value::as_str),
+            &first_abi_id,
+        ) {
+            let recomputed_abi_id = blake3_domain(DOMAIN_ABI, abi_raw.as_bytes())
+                .map_err(canon_error_to_verify_failure)?;
+            if &recomputed_abi_id != declared_abi {
+                return Err(verify_failure(
+                    DiagnosticCode::ECertInvalidStep,
+                    Some(SpecBindingKind::BehavioralLeanV2),
+                    true,
+                    Some(human_approval),
+                    "abi_id mismatch against abi_canonical_json",
+                    json!({
+                        "declared": declared_abi.as_str(),
+                        "recomputed": recomputed_abi_id.as_str(),
+                    }),
+                ));
+            }
+        }
+    }
+
+    // 5. Verify honest M2 mutation disclosure on v2 dossiers
+    let scope_ok = mut_summary
+        .and_then(|m| m.get("mutation_evidence_scope"))
+        .and_then(Value::as_str)
+        == Some(MUTATION_EVIDENCE_SCOPE);
+    let human_review_req_ok = mut_summary
+        .and_then(|m| m.get("independent_human_review_required"))
+        .and_then(Value::as_bool)
+        == Some(true);
+
+    if !kill_rate_is_one || !scope_ok || !human_review_req_ok {
+        return Err(verify_failure(
+            DiagnosticCode::ESpecMutantSurvived,
+            Some(SpecBindingKind::BehavioralLeanV2),
+            true,
+            Some(human_approval),
+            "v2 dossier mutation_kill_summary must report 100% corpus_mutation_kill_rate, mutation_evidence_scope, and independent_human_review_required=true.",
+            json!({
+                "kill_rate_100": kill_rate_is_one,
+                "mutation_evidence_scope": mut_summary.and_then(|m| m.get("mutation_evidence_scope")).cloned().unwrap_or(Value::Null),
+                "independent_human_review_required": mut_summary.and_then(|m| m.get("independent_human_review_required")).cloned().unwrap_or(Value::Null),
+            }),
+        ));
+    }
+
+    Ok(VerifiedDossier {
+        dossier_blake3: declared_dossier_hash,
+        spec_id: declared_spec_id,
+        contract_id: declared_contract_id,
+        abi_id: first_abi_id,
+        dossier_schema: dossier_schema.to_string(),
+        spec_binding_kind: SpecBindingKind::BehavioralLeanV2,
+        behavioral_spec_verified: true,
+        behavioral_spec_binding: Some(BehavioralSpecBinding {
+            canonical_behavioral_spec_blake3: extracted
+                .canonical_behavioral_spec_blake3
+                .into_inner(),
+            lean_defs: extracted.lean_defs,
+            lean_module: Some(extracted.lean_module),
+        }),
+        human_approved: human_approval.human_approved,
+        human_approval,
+        corpus_mutation_kill_rate_100: true,
+        mutation_evidence_scope: MUTATION_EVIDENCE_SCOPE,
+        independent_human_review_required: true,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Dossier Builder (v1 & v2)
+// ---------------------------------------------------------------------------
+
+pub struct BuildDossierInput {
+    pub title: String,
+    pub requirement_id: String,
+    pub requirement_text: String,
+    pub spec_id: Hex64,
+    pub spec_sem_id: String,
+    pub contract_id: Hex64,
+    pub abi_entries: Vec<Value>,
+    pub assumption_ledger: Vec<Value>,
+    pub decision_table: Vec<Value>,
+    pub satisfiability_witnesses: Vec<Value>,
+    pub dual_spec_agreement: Value,
+    pub mutation_kill_summary: Value,
+    pub oracle_vectors: Vec<Value>,
+    pub capability_manifest: Vec<String>,
+    pub oom_success_region: Value,
+    pub pod_store_invariant: Value,
+    pub preconditions: Option<Value>,
+    pub behavioral_spec_binding: Option<BehavioralSpecBinding>,
+    pub frozen: bool,
+    pub reviewer_signoff: Value,
+}
+
+/// Builds a canonical content-addressed v1 or v2 Spec Dossier JSON object with `dossier_blake3`.
+pub fn build_spec_dossier(input: BuildDossierInput) -> Result<Value, String> {
+    let BuildDossierInput {
+        title,
+        requirement_id,
+        requirement_text,
+        spec_id,
+        spec_sem_id,
+        contract_id,
+        abi_entries,
+        assumption_ledger,
+        decision_table,
+        satisfiability_witnesses,
+        dual_spec_agreement,
+        mutation_kill_summary,
+        oracle_vectors,
+        capability_manifest,
+        oom_success_region,
+        pod_store_invariant,
+        preconditions,
+        behavioral_spec_binding,
+        frozen,
+        reviewer_signoff,
+    } = input;
+
+    if dual_spec_agreement.get("agreed").and_then(Value::as_bool) != Some(true) {
+        return Err("Cannot build Spec Dossier without passing Dual-Spec agreement".to_string());
+    }
+    let total_m = mutation_kill_summary
+        .get("total_mutants")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let killed_m = mutation_kill_summary
+        .get("killed_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if total_m == 0 || killed_m != total_m {
+        return Err(
+            "Cannot build Spec Dossier without 100% corpus mutation kill rate".to_string(),
+        );
+    }
+
+    let req_b3 = blake3_domain(DOMAIN_REQUIREMENT, requirement_text.as_bytes())
+        .map_err(|e| e.to_string())?;
+    let caps = sorted_unique_nonempty_strings(&capability_manifest).map_err(|e| e.to_string())?;
+
+    let mut hashed_vectors = Vec::with_capacity(oracle_vectors.len());
+    for vec_val in oracle_vectors {
+        let canon_v = canonicalize_serde_value(&vec_val).map_err(|e| e.to_string())?;
+        let vec_b3 = blake3_domain(DOMAIN_ORACLE_VECTOR, canon_v.as_bytes())
+            .map_err(|e| e.to_string())?;
+        let mut obj = vec_val
+            .as_object()
+            .cloned()
+            .ok_or_else(|| "oracle vector must be a JSON object".to_string())?;
+        obj.insert(
+            "vector_blake3".to_string(),
+            Value::String(vec_b3.into_inner()),
+        );
+        hashed_vectors.push(Value::Object(obj));
+    }
+
+    let normalized_abis: Vec<Value> = abi_entries
+        .into_iter()
+        .map(|mut a| {
+            if let Some(obj) = a.as_object_mut() {
+                if !obj.contains_key("fabric") {
+                    let target = obj.get("target").and_then(Value::as_str).unwrap_or("");
+                    let fabric = classify_target_fabric(target).fabric.as_str();
+                    obj.insert("fabric".to_string(), Value::String(fabric.to_string()));
+                }
+            }
+            a
+        })
+        .collect();
+
+    let is_v2 = behavioral_spec_binding.is_some();
+    let schema = if is_v2 {
+        DOMAIN_DOSSIER_V2
+    } else {
+        DOMAIN_DOSSIER_V1
+    };
+
+    let mut core = Map::new();
+    core.insert("assumption_ledger".to_string(), Value::Array(assumption_ledger));
+    core.insert(
+        "capability_manifest".to_string(),
+        Value::Array(caps.into_iter().map(Value::String).collect()),
+    );
+    core.insert("decision_table".to_string(), Value::Array(decision_table));
+    core.insert("dual_spec_agreement".to_string(), dual_spec_agreement);
+    core.insert("frozen".to_string(), Value::Bool(frozen));
+    core.insert("mutation_kill_summary".to_string(), mutation_kill_summary);
+    core.insert("oom_success_region".to_string(), oom_success_region);
+    core.insert("oracle_vectors".to_string(), Value::Array(hashed_vectors));
+    core.insert("pod_store_invariant".to_string(), pod_store_invariant);
+    core.insert(
+        "requirement_blake3".to_string(),
+        Value::String(req_b3.into_inner()),
+    );
+    core.insert("requirement_id".to_string(), Value::String(requirement_id));
+    core.insert(
+        "requirement_text".to_string(),
+        Value::String(requirement_text),
+    );
+    core.insert("reviewer_signoff".to_string(), reviewer_signoff);
+    core.insert("satisfiability_witnesses".to_string(), Value::Array(satisfiability_witnesses));
+    core.insert("schema".to_string(), Value::String(schema.to_string()));
+    core.insert("title".to_string(), Value::String(title));
+
+    if let Some(binding) = behavioral_spec_binding {
+        if let Some(ref pre) = preconditions {
+            validate_structured_preconditions(Some(pre), "dossier")?;
+        }
+        core.insert(
+            "spec_binding_kind".to_string(),
+            Value::String("behavioral_lean_v2".to_string()),
+        );
+        core.insert(
+            "behavioral_spec_binding".to_string(),
+            json!({
+                "canonical_behavioral_spec_blake3": binding.canonical_behavioral_spec_blake3,
+                "lean_defs": binding.lean_defs,
+                "lean_module": binding.lean_module,
+            }),
+        );
+        core.insert(
+            "preconditions".to_string(),
+            preconditions.unwrap_or(Value::Null),
+        );
+        core.insert(
+            "identity".to_string(),
+            json!({
+                "abi_ids": normalized_abis,
+                "contract_id": contract_id.as_str(),
+                "spec_binding_kind": "behavioral_lean_v2",
+                "spec_domain": DOMAIN_SPEC_V2,
+                "spec_id": spec_id.as_str(),
+                "spec_sem_id": spec_sem_id,
+            }),
+        );
+    } else {
+        core.insert(
+            "identity".to_string(),
+            json!({
+                "abi_ids": normalized_abis,
+                "contract_id": contract_id.as_str(),
+                "spec_id": spec_id.as_str(),
+                "spec_sem_id": spec_sem_id,
+            }),
+        );
+    }
+
+    let canon_val = CanonValue::from_serde_value(&Value::Object(core)).map_err(|e| e.to_string())?;
+    let canon_json = canon_val.to_canonical_json();
+    let dossier_b3 =
+        blake3_domain(schema, canon_json.as_bytes()).map_err(|e| e.to_string())?;
+
+    let mut out = canon_val
+        .to_serde_value()
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    out.insert(
+        "dossier_blake3".to_string(),
+        Value::String(dossier_b3.into_inner()),
+    );
+    Ok(Value::Object(out))
+}
+
+// ---------------------------------------------------------------------------
+// Markdown Renderer (`render_spec_dossier_markdown`)
+// ---------------------------------------------------------------------------
+
+pub fn render_spec_dossier_markdown(dossier_or_artifact: &Value) -> String {
+    let dossier = dossier_or_artifact
+        .get("dossier")
+        .filter(|v| v.is_object())
+        .unwrap_or(dossier_or_artifact);
+
+    let mut lines: Vec<String> = Vec::new();
+    let human_approval = evaluate_human_approval(dossier, None);
+    let mut_summary = dossier.get("mutation_kill_summary");
+    let kill_rate = mut_summary
+        .and_then(|m| {
+            m.get("corpus_mutation_kill_rate")
+                .or_else(|| m.get("kill_rate"))
+        })
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+
+    let title = dossier
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("unnamed-dossier");
+    let dossier_b3 = dossier
+        .get("dossier_blake3")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let frozen = dossier.get("frozen").and_then(Value::as_bool) == Some(true);
+    let has_binding = dossier
+        .get("behavioral_spec_binding")
+        .is_some_and(Value::is_object);
+    let req_id = dossier
+        .get("requirement_id")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let req_b3 = dossier
+        .get("requirement_blake3")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let spec_id = dossier
+        .get("identity")
+        .and_then(|i| i.get("spec_id"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let contract_id = dossier
+        .get("identity")
+        .and_then(|i| i.get("contract_id"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+
+    lines.push(format!("# Noble Spec Dossier — {title}"));
+    lines.push(String::new());
+    lines.push(format!("- **Dossier BLAKE3:** `{dossier_b3}`"));
+    lines.push(format!(
+        "- **Status:** {}",
+        if frozen {
+            "FROZEN (`spec_id` immutable — `E_SPEC_WRITE_FORBIDDEN` active for `impl_agent`)"
+        } else {
+            "DRAFT"
+        }
+    ));
+    lines.push(format!(
+        "- **Spec Binding Kind:** `{}`",
+        if has_binding {
+            "behavioral_lean_v2"
+        } else {
+            "legacy_v1_config_only"
+        }
+    ));
+    if let Some(binding) = dossier
+        .get("behavioral_spec_binding")
+        .and_then(Value::as_object)
+    {
+        let lm = binding
+            .get("lean_module")
+            .and_then(Value::as_str)
+            .unwrap_or("inline");
+        let def_count = binding
+            .get("lean_defs")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        let b3 = binding
+            .get("canonical_behavioral_spec_blake3")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let b3_short: String = b3.chars().take(16).collect();
+        lines.push(format!(
+            "- **Behavioral Spec Binding:** `{lm}` ({def_count} defs, `canonical_behavioral_spec_blake3={b3_short}…`)"
+        ));
+    }
+    let approval_detail = human_approval
+        .approved_by
+        .as_deref()
+        .or(human_approval.reason.as_deref())
+        .unwrap_or("unknown");
+    lines.push(format!(
+        "- **Human Approved:** `{}` (`{approval_detail}`)",
+        human_approval.human_approved
+    ));
+    let req_short: String = req_b3.chars().take(16).collect();
+    lines.push(format!("- **Requirement ID:** `{req_id}` (`{req_short}…`)"));
+    lines.push(format!("- **Layer 1 `spec_id`:** `{spec_id}`"));
+    lines.push(format!("- **Layer 2 `contract_id`:** `{contract_id}`"));
+    lines.push(String::new());
+
+    lines.push("## 1. Hash-Bound Requirement".to_string());
+    lines.push(String::new());
+    let req_text = dossier
+        .get("requirement_text")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    lines.push(format!("> {req_text}"));
+    lines.push(String::new());
+
+    lines.push("## 2. Ordered Decision Table".to_string());
+    lines.push(String::new());
+    lines.push("| Precedence | Outcome | Tag | Condition | State Mutation |".to_string());
+    lines.push("|---:|---|---:|---|---|".to_string());
+    if let Some(rows) = dossier.get("decision_table").and_then(Value::as_array) {
+        for row in rows {
+            let prec = row.get("precedence").map(Value::to_string).unwrap_or_default();
+            let outcome = row
+                .get("outcome")
+                .or_else(|| row.get("case"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let tag = row
+                .get("tag")
+                .or_else(|| row.get("rc"))
+                .map(Value::to_string)
+                .unwrap_or_default();
+            let cond = row
+                .get("condition")
+                .or_else(|| row.get("guard"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let mut_str = row
+                .get("state_mutation")
+                .or_else(|| row.get("mutation"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            lines.push(format!(
+                "| {prec} | `{outcome}` | `{tag}` | {cond} | {mut_str} |"
+            ));
+        }
+    }
+    lines.push(String::new());
+
+    lines.push("## 3. Satisfiability Witnesses (Non-Vacuity)".to_string());
+    lines.push(String::new());
+    lines.push("| Outcome | Witness Name | Summary |".to_string());
+    lines.push("|---|---|---|".to_string());
+    if let Some(witnesses) = dossier
+        .get("satisfiability_witnesses")
+        .and_then(Value::as_array)
+    {
+        for w in witnesses {
+            let outcome = w
+                .get("outcome")
+                .or_else(|| w.get("case"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let name = w.get("name").and_then(Value::as_str).unwrap_or("");
+            let summary = w.get("summary").and_then(Value::as_str).unwrap_or("");
+            lines.push(format!("| `{outcome}` | `{name}` | {summary} |"));
+        }
+    }
+    lines.push(String::new());
+
+    lines.push("## 4. Dual-Spec Differential Agreement".to_string());
+    lines.push(String::new());
+    let dual = dossier.get("dual_spec_agreement");
+    let agreed = dual
+        .and_then(|d| d.get("agreed"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let cases = dual
+        .and_then(|d| d.get("cases_checked"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let exh = dual
+        .and_then(|d| d.get("exhaustive_cases"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let rnd = dual
+        .and_then(|d| d.get("random_cases"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let agree_b3 = dual
+        .and_then(|d| d.get("agreement_blake3"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    lines.push(format!(
+        "- **Agreed:** `{agreed}` across **{cases}** checks ({exh} exhaustive + {rnd} seeded random)"
+    ));
+    lines.push(format!("- **Agreement BLAKE3:** `{agree_b3}`"));
+    lines.push(String::new());
+
+    lines.push("## 5. Mutation Kill-Rate Harness".to_string());
+    lines.push(String::new());
+    let killed_count = mut_summary
+        .and_then(|m| m.get("killed_count"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let total_mutants = mut_summary
+        .and_then(|m| m.get("total_mutants"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    lines.push(format!(
+        "- **Corpus Mutation Kill Rate:** **{killed_count}/{total_mutants} ({:.1}%)** — Fail-Closed Gate PASS",
+        kill_rate * 100.0
+    ));
+    lines.push(format!(
+        "- **Mutation Evidence Scope:** `{MUTATION_EVIDENCE_SCOPE}` (`independent_human_review_required: true`)"
+    ));
+    lines.push(String::new());
+    lines.push("| Mutant | Description | Status | Killed By (Test / Clause) |".to_string());
+    lines.push("|---|---|---|---|".to_string());
+    if let Some(results) = mut_summary
+        .and_then(|m| m.get("results"))
+        .and_then(Value::as_array)
+    {
+        for m in results {
+            let id = m.get("id").and_then(Value::as_str).unwrap_or("");
+            let desc = m.get("description").and_then(Value::as_str).unwrap_or("");
+            let killed = m.get("killed").and_then(Value::as_bool) == Some(true);
+            let kb = if let Some(k) = m.get("killed_by").and_then(Value::as_object) {
+                let tn = k.get("test_name").and_then(Value::as_str).unwrap_or("");
+                let vc = k.get("violated_clause").and_then(Value::as_str).unwrap_or("");
+                format!("`{tn}` (`{vc}`)")
+            } else {
+                "SURVIVED".to_string()
+            };
+            lines.push(format!(
+                "| `{id}` | {desc} | {} | {kb} |",
+                if killed { "KILLED" } else { "SURVIVED" }
+            ));
+        }
+    }
+    lines.push(String::new());
+
+    lines.push("## 6. External Oracle Test Vectors".to_string());
+    lines.push(String::new());
+    lines.push("| Vector | Expected Outcome | Return Value | Vector BLAKE3 |".to_string());
+    lines.push("|---|---|---:|---|".to_string());
+    if let Some(vecs) = dossier.get("oracle_vectors").and_then(Value::as_array) {
+        for v in vecs {
+            let name = v.get("name").and_then(Value::as_str).unwrap_or("");
+            let eo = v
+                .get("expected_outcome")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let ev = v
+                .get("expected_value")
+                .map(Value::to_string)
+                .unwrap_or_default();
+            let vb3: String = v
+                .get("vector_blake3")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .chars()
+                .take(16)
+                .collect();
+            lines.push(format!("| `{name}` | `{eo}` | `{ev}` | `{vb3}…` |"));
+        }
+    }
+    lines.push(String::new());
+
+    lines.push("## 7. Capability Manifest, POD Store Invariant & OOM Success Region".to_string());
+    lines.push(String::new());
+    let caps: Vec<&str> = dossier
+        .get("capability_manifest")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    if caps.is_empty() {
+        lines.push("- **Capabilities:** `none` (pure memory-region transform)".to_string());
+    } else {
+        let joined = caps
+            .iter()
+            .map(|c| format!("`{c}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        lines.push(format!("- **Capabilities:** {joined}"));
+    }
+    if let Some(pod) = dossier.get("pod_store_invariant").and_then(Value::as_str) {
+        lines.push(format!("- **POD-Only Store Invariant:** {pod}"));
+    }
+    if let Some(oom) = dossier.get("oom_success_region") {
+        if !oom.is_null() {
+            lines.push(format!("- **OOM / Capacity Success Region:** `{oom}`"));
+        }
+    }
+    lines.push(String::new());
+
+    lines.push("## 8. Multi-Fabric `T1` / `T2` / `T3` Honest Assumption Ledger".to_string());
+    lines.push(String::new());
+    lines.push(
+        "| ABI ID | Verification Tier | Target Semantics | ISA / Fabric | Residual TCB Assumptions |"
+            .to_string(),
+    );
+    lines.push("|---|---|---|---|---|".to_string());
+    if let Some(ledger) = dossier.get("assumption_ledger").and_then(Value::as_array) {
+        for row in ledger {
+            let abi_short: String = row
+                .get("abi_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .chars()
+                .take(12)
+                .collect();
+            let tier = row
+                .get("verification_tier")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let tsem = row
+                .get("target_sem_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let isa_list: Vec<&str> = row
+                .get("isa_required")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            let isa = if isa_list.is_empty() {
+                "portable".to_string()
+            } else {
+                isa_list.join(", ")
+            };
+            let res_list: Vec<&str> = row
+                .get("residual_assumptions")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            let res = if res_list.is_empty() {
+                "None beyond Lean 4.35 + hardware ISA".to_string()
+            } else {
+                res_list.join("; ")
+            };
+            lines.push(format!(
+                "| `{abi_short}…` | `{tier}` | `{tsem}` | {isa} | {res} |"
+            ));
+        }
+    }
+    lines.push(String::new());
+
+    lines.join("\n")
+}

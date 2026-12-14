@@ -12,6 +12,7 @@ members = [
     "crates/noble-lower",
     "crates/noble-embed",
     "crates/noble-ci-gates",
+    "crates/noble-spec-dossier",
 ]
 resolver = "2"
 
