@@ -1,0 +1,38 @@
+= Noble All-Proofs Wave: Legacy Archive, Adapted LAP Unification, Universal Parsers/LitFind/AEAD, Cryptographic Receipt Bounds & Offline `nix flake check` (`798df0cb` -> `HEAD`)
+:scope: noble
+:repo: OnixResearch/noble-lang
+:tags: noble, legacy-archive, lap, x86-64, universal-proofs, aead, ct, parsers, literal-find, vermilion, receipts, nix-flake-check
+:updated: 2026-12-14
+
+== 1. Summary
+
+This milestone archives all pre-NSSA legacy code onto a dedicated `legacy` branch, unifies every remaining x86-64/AVX-512 emitter onto Noble's bidirectional Adapted LAP specification, closes the last major universal proof gaps (full HTTP/1.1 & DNS parsers, `literal_find` first-match correctness, and all-message RFC 8439 ChaCha20-Poly1305 AEAD with instruction-derived constant-time child-trace discharge), commits `ProvenBound` cryptographically inside `ReleaseReceipt`, refreshes the 12/12 Vermilion receipt, and consolidates all verification gates into offline pure-sandbox `nix flake check --offline`:
+
+1. **Legacy Archive & `main` Pruning (`798df0cb` on `origin/legacy`, `badb8797`, `c71abcc6` on `main`):**
+   - Preserved full pre-prune history on branch `legacy` (`origin/legacy` @ `798df0cb`).
+   - Removed 485 archived pre-NSSA files (`proofs/`, `specs/`, `REVIEW.md`, and 46 legacy `nix/*.{nix,patch}`; retaining only active `nix/lean-release.nix` and `nix/verifiers.nix`, `-717,702` lines).
+   - Completely detached `noble-lower`, `noble-tools`, `noble-ci-gates`, `scripts/check-tcb-hygiene.sh`, and `docs/tcb-rule-ledger.json` from `crates/noble-pcc-legacy/` and deleted `crates/noble-pcc-legacy/` (`-108,127` lines; `-825,829` lines total removed from `main`).
+2. **Full Adapted LAP (Lisp Assembly Program) Bidirectional Encoder/Decoder Unification (`ef4b5223`):**
+   - Eliminated all 36 remaining hand-written raw x86-64 byte-emitter sites across `crates/noble-lower/src/bp_o1_dispatch.rs` (28), `emit_kernels.rs` (4), and `unikernel.rs` (4), routing every x86-64/AVX-512 emitter through `crates/noble-lower/src/x86_typed.rs` (`22` new typed instruction forms, single shared bidirectional `encode` + `decode_one` spec).
+   - Verified `9,398 / 9,398` bidirectional `encode -> decode_one -> encode` roundtrips, `8,383 / 8,383` live Lean 4.35 `X86_64EncodingDiff` differential checks, `326 / 326` `baseline-manifest --check` byte-identical outputs, and structural compile-time/test gate `lap_zero_raw_x86_emitter_sites` (0 raw byte sites in `crates/noble-lower/src/`).
+3. **Cryptographic `ProvenBound` Commitment in `ReleaseReceipt` + 12/12 Vermilion Receipt (`08cc9605`):**
+   - Added `certified_bound_blake3` (`OPTB_CERTIFIED_BOUND_DOMAIN`) to `ReleaseReceipt` (`crates/noble-pcc/src/release/receipt.rs`) and `UntrustedReceipt` (`crates/noble-witness-check/src/option_b.rs`, `package_so.rs`, `npkg.rs`), rejecting tampered bounds fail-closed (`E_RECEIPT_BOUND_DIGEST_MISMATCH`) while lowering `noble-pcc` production LOC (`16,717 -> 16,627 <= 16,733`).
+   - Regenerated `verification/gpu-lower/receipts/vermilion-full-tcb-receipt.json` from pinned Vermilion (`e73578c7cc307cfd333f506ac2b0ab063e3bdd3a`): `7/7` userland `noble-pcc-elf-core` modules (`997 / 997` obligations incl. `wx_hotswap_core` `112/112`) + `12/12` full core modules (`2,465 / 2,465` obligations, `0` failed, `0` refused, `0` measured SMT winners).
+4. **Universal All-Input Proofs (Cold Triple-Kernel Verified, Zero `sorryAx` / Native Axioms):**
+   - **`NobleFullParserUniversal.lean` (`c9b1c33b`, `7,404` LOC, 34 public theorems, 1,484 constants):** Proves `dns_universal : NobleFullParserExecution.Universal .dns`, `http_universal : NobleFullParserExecution.Universal .http`, and `all_parsers_universal` on the exact shipped `1,180 B` DNS and `3,682 B` HTTP/1.1 native x86-64 binaries over ALL `op`, ALL `input.length <= 4097`, and ALL arbitrary initial `stack : Mem`, plus 11 universal malformed-input rejection theorems (CL+TE smuggling, duplicate Content-Length, leading NUL/bare-LF, DNS compression pointer self/forward loops, reserved label tags) and 4 non-vacuity witnesses.
+   - **`NobleLitFindFirstMatch.lean` (`c9b1c33b`, `2,229` LOC, 39 public theorems, 438 constants):** Proves pure `firstMatchIndex` specification, algebraic 8-byte SWAR zero-byte filter (`litFind_swar_add_no_carry`, `litFindSwar_cand_iff`), universal source refinement (`lit_find_source_first_match`), and joined native refinement (`lit_find_first_match_native_run`, `lit_find_first_match_native_search_run`) on the exact `1,026 B` `literal_find` x86-64 binary, plus 7 constructive found/not-found/refusal witnesses.
+   - **`NobleAeadUniversalE2E.lean` (`b45638c3`, `10,385` LOC, 42 public theorems, 1,866 constants):** Proves universal all-message RFC 8439 §2.8 ChaCha20-Poly1305 AEAD `seal`/`open` roundtrip (`aead_seal_open_universal_roundtrip`), universal tamper zero-wipe (`aead_open_tamper_zero_wipe_universal`), linked inclusive-cost execution (`aead_universal_linked_execution_sound`), and instruction-derived constant-time child-trace discharge for `NobleCtComposition` (`aead_universal_ct_noninterference`) with zero hand-written traces, plus RFC 8439 §2.8.2 Sunscreen non-vacuity (`aead_universal_nonvacuous`), 1-bit tamper wipe witness, and 65 B early-exit tag-compare CT refutation (`neg_early_exit_tag_cmp_violates_ct`).
+5. **Pure-Sandbox `nix flake check --offline` Full Proof Gate (`flake.nix`, 6 checks):**
+   - `verifier-provenance`: verifies exact BLAKE3/SHA-256 provenance of pinned Lean 4.35, `leanexport`, `nanoda_bin`, `con-ron`, and `leanchecker-paranoid`.
+   - `noble-base-oleans`: cold-builds content-addressed Option B base `.olean` closures.
+   - `rust-tcb-lap-and-gates`: runs offline Rust tests across all `#![no_std]` TCB cores + `noble-witness-check` + `noble-ci-gates`, Adapted LAP + live Lean 4.35 `X86_64EncodingDiff` (`8,383` cases), `check-tcb-rule-ledger`, `lean-core-uniqueness`, `tcb-footprint-report`, and `baseline-manifest --check` (`326/326`).
+   - `tcb-hygiene-and-zero-posix`: runs `./scripts/check-tcb-hygiene.sh` (12/12) + 3-target freestanding C99 zero-POSIX compile check (`x86_64-unknown-none`, `aarch64-unknown-none`, `wasm32-unknown-unknown`).
+   - `lean-triple-kernel-master`: cold-builds `NobleSystemMasterE2E` (`74/74` modules) + exhaustive `Lean.collectAxioms` + `nanoda_bin` (strict 8 MiB stack) + `con-ron --verified --jobs=1` + `leanchecker-paranoid --fresh`.
+   - `lean-triple-kernel-universal`: cold-builds `NobleFullParserUniversal`, `NobleLitFindFirstMatch`, and `NobleAeadUniversalE2E` + exhaustive `Lean.collectAxioms` + `nanoda_bin` (strict 8 MiB stack) + `con-ron --verified --jobs=1` + `leanchecker-paranoid --fresh`.
+
+== 2. Honest Residual Boundaries
+
+* **Independent Verus + Vermilion + 3-ISA `#![no_std]` Rust builds:** Run locally via `./scripts/verify-verus.sh` (`532/532`, `0` errors), `./scripts/verify-vermilion-core.sh` (`12/12`, `2,465/2,465`), and `./scripts/check-zero-posix.sh` (`7/7`), because the pinned Verus binary and `vermilion` repo sit outside `flake.lock`.
+* **Live hardware execution & host/browser/GPU TCBs:** AMD Zen 5 `PROT_NONE` silicon fuzzing remains host-side hardware verification (`>= 5,000` live checks); browser WASM JIT (`T2_PORTABLE_BYTECODE`) and GPU drivers (`T3_ACCEL_IR`) remain explicitly disclosed outside Lean's TCB.
+
+Upstream Friction: OnixResearch/kiln: `aspen1` Kiln fleet store disk full -> fell back to `bots.claims` with RFC 3339 UTC ETA per swarm protocol.

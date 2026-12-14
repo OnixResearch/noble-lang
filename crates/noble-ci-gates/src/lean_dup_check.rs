@@ -99,6 +99,9 @@ pub const ACTIVE_CORE_PROOF_FILES: &[&str] = &[
     "NobleProofChainAlgebra.lean",
     "NobleZeroTrustAutoOpt.lean",
     "NobleSystemMasterE2E.lean",
+    "NobleFullParserUniversal.lean",
+    "NobleLitFindFirstMatch.lean",
+    "NobleAeadUniversalE2E.lean",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]

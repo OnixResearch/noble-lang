@@ -234,6 +234,9 @@ required_files = [
     "verification/gpu-lower/proofs/NobleProofChainAlgebra.lean",
     "verification/gpu-lower/proofs/NobleZeroTrustAutoOpt.lean",
     "verification/gpu-lower/proofs/NobleSystemMasterE2E.lean",
+    "verification/gpu-lower/proofs/NobleFullParserUniversal.lean",
+    "verification/gpu-lower/proofs/NobleLitFindFirstMatch.lean",
+    "verification/gpu-lower/proofs/NobleAeadUniversalE2E.lean",
 ]
 hits = []
 for lf in required_files:
