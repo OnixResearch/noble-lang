@@ -880,6 +880,51 @@ impl ResolvedLinkedCallee {
                     .validate_no_placeholder()
                     .map_err(LinkedAdmissionError::from_bound_err)?;
             }
+            if let Some(ref sub_ctx) = nested.leakage_context {
+                if let Some(ref ev) = callee_proven_leakage {
+                    if leakage_policy_rank(sub_ctx.required_policy) < leakage_policy_rank(ev.policy)
+                    {
+                        return Err(LinkedAdmissionError::new(
+                            E_LINKED_LEAKAGE_POLICY_WEAKENED,
+                            format!(
+                                "nested callee leakage_context policy `{}` is weaker than witness leakage `{}`",
+                                sub_ctx.required_policy.as_str(),
+                                ev.policy.as_str()
+                            ),
+                        ));
+                    }
+                }
+                if let Some(ref lc) = leakage_contract {
+                    if sub_ctx.observer_model != lc.observer_model {
+                        return Err(LinkedAdmissionError::new(
+                            E_LINKED_LEAKAGE_OBSERVER_MISMATCH,
+                            format!(
+                                "nested callee leakage_context observer `{}` does not match callee contract `{}`",
+                                sub_ctx.observer_model.as_str(),
+                                lc.observer_model.as_str()
+                            ),
+                        ));
+                    }
+                    if leakage_policy_rank(sub_ctx.required_policy)
+                        < leakage_policy_rank(lc.policy_kind)
+                    {
+                        return Err(LinkedAdmissionError::new(
+                            E_LINKED_LEAKAGE_POLICY_WEAKENED,
+                            format!(
+                                "nested callee leakage_context policy `{}` is weaker than callee contract `{}`",
+                                sub_ctx.required_policy.as_str(),
+                                lc.policy_kind.as_str()
+                            ),
+                        ));
+                    }
+                    if sub_ctx.allow_callee_declassification && !lc.permitted_declassification {
+                        return Err(LinkedAdmissionError::new(
+                            E_LINKED_LEAKAGE_POLICY_WEAKENED,
+                            "nested callee leakage_context allows declassification forbidden by callee contract",
+                        ));
+                    }
+                }
+            }
         }
 
         let callee_witness_blake3 = witness.callee_witness_blake3();
@@ -1885,6 +1930,45 @@ fn verify_edge_recursive<'a>(
                     "duplicate call_insn_offset inside nested callee",
                 ));
             }
+            let child_leakage_ctx = match (enclosing_leakage_ctx, nested.leakage_context.as_ref()) {
+                (Some(enc), Some(sub)) => {
+                    if sub.observer_model != enc.observer_model {
+                        ctx.visiting.remove(&callee.sw_import_id);
+                        return Err(LinkedAdmissionError::new(
+                            E_LINKED_LEAKAGE_OBSERVER_MISMATCH,
+                            format!(
+                                "nested callee leakage_context observer `{}` does not match enclosing `{}`",
+                                sub.observer_model.as_str(),
+                                enc.observer_model.as_str()
+                            ),
+                        ));
+                    }
+                    if leakage_policy_rank(sub.required_policy)
+                        < leakage_policy_rank(enc.required_policy)
+                    {
+                        ctx.visiting.remove(&callee.sw_import_id);
+                        return Err(LinkedAdmissionError::new(
+                            E_LINKED_LEAKAGE_POLICY_WEAKENED,
+                            format!(
+                                "nested callee leakage_context policy `{}` weakens enclosing `{}`",
+                                sub.required_policy.as_str(),
+                                enc.required_policy.as_str()
+                            ),
+                        ));
+                    }
+                    if sub.allow_callee_declassification && !enc.allow_callee_declassification {
+                        ctx.visiting.remove(&callee.sw_import_id);
+                        return Err(LinkedAdmissionError::new(
+                            E_LINKED_LEAKAGE_POLICY_WEAKENED,
+                            "nested callee leakage_context enables declassification forbidden by enclosing caller",
+                        ));
+                    }
+                    Some(sub)
+                }
+                (Some(enc), None) => Some(enc),
+                (None, Some(sub)) => Some(sub),
+                (None, None) => None,
+            };
             let child = verify_edge_recursive(
                 ctx,
                 depth + 1,
@@ -1892,7 +1976,7 @@ fn verify_edge_recursive<'a>(
                 nested.caller_code_len,
                 callee.placed_bytes.len(),
                 child_site,
-                nested.leakage_context.as_ref().or(enclosing_leakage_ctx),
+                child_leakage_ctx,
             )?;
             check_domain_covers(ctx.root_domain, child.inclusive_bound().input_domain())?;
             let child_stack_edge = 8u64
@@ -2929,6 +3013,258 @@ mod tests {
                 .expect_err("nested callee placed past enclosing mid window must fail closed")
                 .code,
             E_LINKED_NESTED_PLACEMENT_OUT_OF_WINDOW
+        );
+    }
+
+    #[test]
+    fn p1_nested_leakage_context_cannot_weaken_root_policy() {
+        let checker = [0x91u8; 32];
+        let policy = ConsumerAdmissionPolicy::strict(checker).expect("strict policy");
+        let model = ExecutionModel::X86_64StoreWorld;
+
+        let strict_ctx = CallerLeakageContext {
+            observer_model: ObserverModel::FullMicroarchFence,
+            required_policy: LeakagePolicyKind::ConstantTimeFullMicroarchFence,
+            allow_callee_declassification: false,
+        };
+        let weak_ctx_policy = CallerLeakageContext {
+            observer_model: ObserverModel::FullMicroarchFence,
+            required_policy: LeakagePolicyKind::ConstantTimeControlAndAddress,
+            allow_callee_declassification: false,
+        };
+        let weak_ctx_declass = CallerLeakageContext {
+            observer_model: ObserverModel::FullMicroarchFence,
+            required_policy: LeakagePolicyKind::ConstantTimeFullMicroarchFence,
+            allow_callee_declassification: true,
+        };
+        let weak_ctx_obs = CallerLeakageContext {
+            observer_model: ObserverModel::ControlFlowAndAddress,
+            required_policy: LeakagePolicyKind::ConstantTimeFullMicroarchFence,
+            allow_callee_declassification: false,
+        };
+
+        let leaf_bytes = vec![0x31u8, 0xc0, 0xc3];
+        let leaf_ssa = [0xC1u8; 32];
+        let leaf_contract_id = [0xC2u8; 32];
+        let leaf_abi_id = [0xC3u8; 32];
+        let leaf_import_id = [0xC4u8; 32];
+        let leaf_spec = [0xC5u8; 32];
+
+        let weak_leaf_witness = make_callee_witness(
+            &policy,
+            "weak_leaf",
+            &leaf_bytes,
+            (leaf_ssa, leaf_spec),
+            BoundExpr::Const(10),
+            32,
+            Some(LeakagePolicyEvidence {
+                policy: LeakagePolicyKind::ConstantTimeControlAndAddress,
+                theorem_ref: thm("leaf_ct", 0xC6),
+            }),
+        );
+        let weak_leaf_resolved = ResolvedLinkedCallee::from_callee_witness(
+            &weak_leaf_witness,
+            LinkedCalleeBindingSpec {
+                kind: BuiltinCalleeKind::Rfc1071CksumU8,
+                arity: 3,
+                lean_contract_ident: BuiltinCalleeKind::Rfc1071CksumU8
+                    .lean_contract_ident()
+                    .to_string(),
+                lean_linked_callee_ident: "P1.weakLeaf".to_string(),
+                entry_precondition: EntryPreconditionBinding {
+                    lean_def_name: "P1.leafPre".to_string(),
+                    nonvacuous_theorem: thm("nv_leaf", 0xC8),
+                    pre_digest_blake3: [0xC8u8; 32],
+                },
+                target_offset: 16,
+                placed_bytes: leaf_bytes.clone(),
+                placed_bytes_blake3: *blake3::hash(&leaf_bytes).as_bytes(),
+                contract_id: leaf_contract_id,
+                sw_import_id: leaf_import_id,
+                ssa_blake3: leaf_ssa,
+                memory_effect: LinkedMemoryEffect::ReadOnly,
+                abi_id: leaf_abi_id,
+                exec_fn: ExecFnBinding {
+                    fn_name: "X86_64CksumSem.execRfc1071".to_string(),
+                    soundness_theorem: thm("exec_leaf", 0xC9),
+                },
+                peak_stack_fn: PeakStackFnBinding::Concrete {
+                    fn_name: "X86_64CksumSem.peakStackRfc1071".to_string(),
+                    soundness_theorem: thm("pk_leaf", 0xCA),
+                    static_peak_stack_bytes: 32,
+                },
+                required_isa_mask: ISA_MASK_BASELINE_X86_64,
+                leakage_contract: Some(CalleeLeakageContract {
+                    arg_labels: vec![SecrecyLabel::Secret, SecrecyLabel::Public, SecrecyLabel::Public],
+                    output_label: SecrecyLabel::Public,
+                    permitted_declassification: true,
+                    observer_model: ObserverModel::ControlFlowAndAddress,
+                    policy_kind: LeakagePolicyKind::ConstantTimeControlAndAddress,
+                    non_evasion_theorem: thm("ne_leaf", 0xCB),
+                }),
+                nested_layout: None,
+            },
+        )
+        .expect("weak leaf resolved");
+
+        // Mid callee: placed [0..16) mid caller calling leaf@16, [16..19) leaf_bytes
+        let mut mid_placed = vec![0x90u8; 16];
+        mid_placed[4..9].copy_from_slice(&encode_call_rel32(4, 16).expect("mid call leaf"));
+        mid_placed.extend_from_slice(&leaf_bytes);
+        let mid_ssa = [0xD1u8; 32];
+        let mid_contract_id = [0xD2u8; 32];
+        let mid_abi_id = [0xD3u8; 32];
+        let mid_import_id = [0xD4u8; 32];
+        let mid_spec = [0xD5u8; 32];
+
+        let mid_witness = make_callee_witness(
+            &policy,
+            "strict_mid",
+            &mid_placed,
+            (mid_ssa, mid_spec),
+            BoundExpr::Const(64),
+            96,
+            Some(LeakagePolicyEvidence {
+                policy: LeakagePolicyKind::ConstantTimeFullMicroarchFence,
+                theorem_ref: thm("mid_ct", 0xD6),
+            }),
+        );
+
+        let mk_mid_spec = |nested_ctx: Option<CallerLeakageContext>| LinkedCalleeBindingSpec {
+            kind: BuiltinCalleeKind::StoreWorldCallee,
+            arity: 3,
+            lean_contract_ident: BuiltinCalleeKind::StoreWorldCallee
+                .lean_contract_ident()
+                .to_string(),
+            lean_linked_callee_ident: "P1.mid".to_string(),
+            entry_precondition: EntryPreconditionBinding {
+                lean_def_name: "P1.midPre".to_string(),
+                nonvacuous_theorem: thm("nv_mid", 0xD8),
+                pre_digest_blake3: [0xD8u8; 32],
+            },
+            target_offset: 32,
+            placed_bytes: mid_placed.clone(),
+            placed_bytes_blake3: *blake3::hash(&mid_placed).as_bytes(),
+            contract_id: mid_contract_id,
+            sw_import_id: mid_import_id,
+            ssa_blake3: mid_ssa,
+            memory_effect: LinkedMemoryEffect::ReadOnly,
+            abi_id: mid_abi_id,
+            exec_fn: ExecFnBinding {
+                fn_name: "X86_64StoreWorldSem.execSWLinkedCalleeInclusiveFn".to_string(),
+                soundness_theorem: thm("exec_mid", 0xD9),
+            },
+            peak_stack_fn: PeakStackFnBinding::Concrete {
+                fn_name: "X86_64StoreWorldSem.peakStackSWLinkedCalleeInclusiveFn".to_string(),
+                soundness_theorem: thm("pk_mid", 0xDA),
+                static_peak_stack_bytes: 96,
+            },
+            required_isa_mask: ISA_MASK_BASELINE_X86_64,
+            leakage_contract: Some(CalleeLeakageContract {
+                arg_labels: vec![SecrecyLabel::Secret, SecrecyLabel::Public, SecrecyLabel::Public],
+                output_label: SecrecyLabel::Secret,
+                permitted_declassification: false,
+                observer_model: ObserverModel::FullMicroarchFence,
+                policy_kind: LeakagePolicyKind::ConstantTimeFullMicroarchFence,
+                non_evasion_theorem: thm("ne_mid", 0xDB),
+            }),
+            nested_layout: Some(NestedCalleeLayout {
+                caller_code_len: 16,
+                local_frame_bytes: 32,
+                local_non_call_insns: BoundExpr::Const(10),
+                call_sites: vec![DeclaredCallSite {
+                    call_insn_offset: 4,
+                    callee_import_id: leaf_import_id,
+                    expected_contract_id: leaf_contract_id,
+                    expected_abi_id: leaf_abi_id,
+                    expected_target_offset: 16,
+                    caller_arg_labels: Some(vec![
+                        SecrecyLabel::Secret,
+                        SecrecyLabel::Public,
+                        SecrecyLabel::Public,
+                    ]),
+                    invocation_count: BoundExpr::Const(1),
+                }],
+                leakage_context: nested_ctx,
+            }),
+        };
+
+        // 1. Weakened nested leakage_context rejected at witness binding itself!
+        assert_eq!(
+            ResolvedLinkedCallee::from_callee_witness(&mid_witness, mk_mid_spec(Some(weak_ctx_obs)))
+                .expect_err("weakened observer nested_layout must fail closed")
+                .code,
+            E_LINKED_LEAKAGE_OBSERVER_MISMATCH
+        );
+        assert_eq!(
+            ResolvedLinkedCallee::from_callee_witness(
+                &mid_witness,
+                mk_mid_spec(Some(weak_ctx_policy))
+            )
+            .expect_err("weakened policy nested_layout must fail closed")
+            .code,
+            E_LINKED_LEAKAGE_POLICY_WEAKENED
+        );
+        assert_eq!(
+            ResolvedLinkedCallee::from_callee_witness(
+                &mid_witness,
+                mk_mid_spec(Some(weak_ctx_declass))
+            )
+            .expect_err("declassification-enabling nested_layout must fail closed")
+            .code,
+            E_LINKED_LEAKAGE_POLICY_WEAKENED
+        );
+
+        // 2. Even with nested_layout.leakage_context == None, root strict_ctx inherits to grandchild
+        //    and rejects weak_leaf_resolved!
+        let mid_resolved = ResolvedLinkedCallee::from_callee_witness(&mid_witness, mk_mid_spec(None))
+            .expect("mid with inherited leakage_context resolves");
+        let mut cat = BTreeMap::new();
+        cat.insert(leaf_import_id, weak_leaf_resolved);
+        cat.insert(mid_import_id, mid_resolved);
+
+        let mut outer_img = vec![0x90u8; 32];
+        outer_img[8..13].copy_from_slice(&encode_call_rel32(8, 32).expect("outer call mid"));
+        outer_img.extend_from_slice(&mid_placed);
+
+        let outer_spec = CallerLinkedSpec {
+            caller_name: "outer_strict_ct".to_string(),
+            caller_ssa_blake3: [0xE1u8; 32],
+            caller_contract_id: [0xE2u8; 32],
+            caller_abi_id: [0xE3u8; 32],
+            caller_spec_id: Some(mid_spec),
+            execution_model: model,
+            checker_digest: checker,
+            caller_frame_bytes: 64,
+            max_stack_bytes: 256,
+            caller_non_call_insns: BoundExpr::Const(12),
+            input_domain: linear_domain(1024),
+            bound_theorem_ref: "P1.outer_bound".to_string(),
+            caller_isa_mask: ISA_MASK_BASELINE_X86_64,
+            target_isa_mask: ISA_PROFILE_BASELINE_X86_64,
+            caller_code_len: 32,
+            linked_image_bytes: outer_img,
+            call_sites: vec![DeclaredCallSite {
+                call_insn_offset: 8,
+                callee_import_id: mid_import_id,
+                expected_contract_id: mid_contract_id,
+                expected_abi_id: mid_abi_id,
+                expected_target_offset: 32,
+                caller_arg_labels: Some(vec![
+                    SecrecyLabel::Secret,
+                    SecrecyLabel::Public,
+                    SecrecyLabel::Public,
+                ]),
+                invocation_count: BoundExpr::Const(1),
+            }],
+            leakage_context: Some(strict_ctx),
+            statement_authority: policy.mint_verified_authority([0xE4u8; 32]).expect("auth"),
+        };
+        assert_eq!(
+            ConsumerLinkedGraph::derive_and_bind(&outer_spec, &cat)
+                .expect_err("root strict CT context must reject weak grandchild")
+                .code,
+            E_LINKED_LEAKAGE_OBSERVER_MISMATCH
         );
     }
 }

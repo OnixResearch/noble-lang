@@ -6,7 +6,7 @@
 
 ## 1. Model Migration Summary (All 4 Admitted x86-64 Models)
 
-Step 4 (`verification/gpu-lower/proofs/NobleRegionBridge.lean`) bridged `NobleRegionMachine` to **Model 1 (`X86_64RegAllocLinkedSem`)** under 7 explicit bridge invariants (`FlagLivenessInv`, `MemPermInv`, `InitReadInv`, `StackRepInv`, `RetContInv`, `FaultInv`, `ResourceAccInv`). Step 7B (`verification/gpu-lower/proofs/NobleModelMigrations.lean`, `5,912` lines, `0` errors, `0` warnings) migrates the remaining **3 admitted models** one at a time under the exact same 7 invariants, with **arbitrary `stackMem0 : Mem` and `mem0 : Mem`**, zero `emptyMem` defaults, zero `sorry`/`admit`/`native_decide`/`bv_decide`, and `0` duplicate core type definitions (`noble-ci-gates lean-core-uniqueness`: `188` `.lean` files, `0` violations).
+Step 4 (`verification/gpu-lower/proofs/NobleRegionBridge.lean`) bridged `NobleRegionMachine` to **Model 1 (`X86_64RegAllocLinkedSem`)** under 7 explicit bridge invariants (`FlagLivenessInv`, `MemPermInv`, `InitReadInv`, `StackRepInv`, `RetContInv`, `FaultInv`, `ResourceAccInv`). Step 7B (`verification/gpu-lower/proofs/NobleModelMigrations.lean`, `5,912` lines, `0` errors, `0` warnings) migrates the remaining **3 admitted models** one at a time under the exact same 7 invariants, with **arbitrary `stackMem0 : Mem` and `mem0 : Mem`**, zero `emptyMem` defaults, zero `sorry`/`admit`/`native_decide`/`bv_decide`, and `0` duplicate core type definitions (`noble-ci-gates lean-core-uniqueness`: `192` `.lean` files, `0` violations).
 
 | # | Admitted Target Model | Module | State Relation | Entry / Step / Transfer Theorems | Concrete Promoted Instance | Key Model-Specific Semantics Handled |
 |---|---|---|---|---|---|---|
@@ -21,7 +21,7 @@ Step 4 (`verification/gpu-lower/proofs/NobleRegionBridge.lean`) bridged `NobleRe
 - **`nanoda_bin` @ strict 8 MiB stack (`ulimit -s 8192`, `stack_size_bytes: 8388608`, `unpermitted_axiom_hard_error: true`):** **`Checked 5298 declarations with no typechecker errors`** (`4,076 ms`, `69.4 MiB` peak RSS).
 - **`con-ron --verified --jobs=1`:** **`con-ron: accepted 4684 declarations (--verified)`** (`4,707 ms`, `170.9 MiB` peak RSS).
 - **`leanchecker-paranoid --fresh --verbose NobleModelMigrations`:** **PASS** (`338,042 ms`, `replaying NobleModelMigrations with --fresh`).
-- **CI & Hygiene Gates:** `noble-ci-gates lean-core-uniqueness` **PASS** (`188` `.lean` files, `0` violations); `./scripts/check-tcb-hygiene.sh` **12/12 PASS** (`0` stray `.olean`s).
+- **CI & Hygiene Gates:** `noble-ci-gates lean-core-uniqueness` **PASS** (`192` `.lean` files, `0` violations); `./scripts/check-tcb-hygiene.sh` **12/12 PASS** (`0` stray `.olean`s).
 
 ---
 

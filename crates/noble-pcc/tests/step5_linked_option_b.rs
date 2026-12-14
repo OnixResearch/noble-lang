@@ -2515,28 +2515,96 @@ fn gate4_live_sandboxed_certify_linked_option_b_rfc1071_and_tamper_controls() {
     .expect_err("omitting callee value binding MUST fail closed in audit_parsed_dag");
     assert_eq!(err_unbound.code, E_OPTB_UNBOUND_NONBASE_CONST);
 
-    // 4. Negative Control C: Forged `targetOff` in `OptBRfc1071.rfc1071LinkedCallee` fails closed
-    //    with `E_OPTB_EXPECTED_DEF_VALUE_MISMATCH` inside `certify_linked_option_b_export_from_ssa`!
-    let forged_off_src = render_linked_lean(&rfc_bytes, &linked_img, target_off + 16);
-    // Replace the `validateStoreWorldLinked` proof attempt with just exporting the defs so we
-    // test `audit_parsed_dag`'s `ExactDefValueAst` rejection directly, OR pass a tampered target
-    // in `expected_defs` on the live export!
-    let _ = forged_off_src;
-    let mut bad_callee_export_binding = built.binding().clone();
-    for def in &mut bad_callee_export_binding.expected_defs {
-        if def.name == "OptBRfc1071.rfc1071LinkedCallee" {
-            def.expected = OptionBExpectedDefValue::ExactDefValueAst(OptionBExprAst::Const(
-                "Nat.zero".to_string(),
-            ));
-        }
-    }
+    // 4. Negative Control C: Real adversarial Lean export whose `OptBRfc1071.rfc1071LinkedCallee`
+    //    declares a forged `targetOff` (`target_off + 16`) MUST fail closed with
+    //    `E_OPTB_EXPECTED_DEF_VALUE_MISMATCH` inside `audit_parsed_dag` / `verify_option_b_export`!
+    let forged_off_src = clean_src
+        .replace(
+            &format!("LinkedCallee.mk {target_off} (rfc1071CksumU8Contract"),
+            &format!("LinkedCallee.mk {} (rfc1071CksumU8Contract", target_off + 16),
+        )
+        .split("theorem ipv4_cksum_sound :")
+        .next()
+        .expect("split clean_src before ipv4_cksum_sound")
+        .to_string()
+        + "theorem forged_target_off_probe :\n\
+           \x20\x20validateStoreWorldLinked prog [rfc1071LinkedCallee] callerChunks linkedChunks = false :=\n\
+           \x20\x20rfl\n\
+           end OptBRfc1071\n";
+    let forged_roots: &[&str] = &[
+        OPTB_BINDING_DEF_SPEC_ID,
+        OPTB_BINDING_DEF_CONTRACT_ID,
+        OPTB_BINDING_DEF_ABI_ID,
+        OPTB_BINDING_DEF_CANDIDATE_SSA,
+        OPTB_BINDING_DEF_ARTIFACT,
+        "OptBRfc1071.forged_target_off_probe",
+        "OptBRfc1071.nonvacuous",
+        "OptBRfc1071.prog",
+        "OptBRfc1071.entryPre",
+        "OptBRfc1071.rfc1071LinkedCallee",
+        "OptBRfc1071.rfc1071LinkedCallee.bytes",
+        "OptBRfc1071.callerChunks",
+        "OptBRfc1071.linkedChunks",
+        "X86_64StoreWorldSem.StoreWorldProg",
+        "X86_64StoreWorldSem.StoreWorldStmt",
+        "X86_64StoreWorldSem.StoreWorldEntryPre",
+        "X86_64StoreWorldSem.SWEntryPreSat",
+        "X86_64StoreWorldSem.evalStoreWorldProg",
+        "X86_64StoreWorldSem.swStepBound",
+        "X86_64CallLinkSem.CallLinkState",
+        "X86_64CallLinkSem.LinkedCallee",
+        "X86_64CallLinkSem.initCallLinkState",
+        "X86_64CallLinkSem.CallerSavedHavoc",
+        "X86_64CallLinkSem.StackMemDisjoint",
+        "X86_64MemSem.MemAbiInitState",
+        "NobleMemSem.memFramePreserved",
+        "NobleMemSem.MemRange",
+        "NobleMemSem.Mem",
+    ];
+    let forged_off_export = elaborate_and_export_in_sandbox(
+        &sandbox_policy,
+        &toolchain,
+        "OptBStep5Rfc1071ForgedOff",
+        &forged_off_src,
+        forged_roots,
+        Some(staged_base.path()),
+    )
+    .expect("forged targetOff adversarial Lean module MUST elaborate & export");
+    let mut forged_off_binding = built.binding().clone();
+    forged_off_binding.theorem_name = "OptBRfc1071.forged_target_off_probe".to_string();
+    let forged_probe_stmt = OptionBExprAst::app_chain(
+        OptionBExprAst::Const("Eq".to_string()),
+        vec![
+            OptionBExprAst::Const("Bool".to_string()),
+            OptionBExprAst::app_chain(
+                OptionBExprAst::Const("X86_64StoreWorldSem.validateStoreWorldLinked".to_string()),
+                vec![
+                    OptionBExprAst::Const("OptBRfc1071.prog".to_string()),
+                    OptionBExprAst::app_chain(
+                        OptionBExprAst::Const("List.cons".to_string()),
+                        vec![
+                            OptionBExprAst::Const("X86_64CallLinkSem.LinkedCallee".to_string()),
+                            OptionBExprAst::Const("OptBRfc1071.rfc1071LinkedCallee".to_string()),
+                            OptionBExprAst::app(
+                                OptionBExprAst::Const("List.nil".to_string()),
+                                OptionBExprAst::Const("X86_64CallLinkSem.LinkedCallee".to_string()),
+                            ),
+                        ],
+                    ),
+                    OptionBExprAst::Const("OptBRfc1071.callerChunks".to_string()),
+                    OptionBExprAst::Const("OptBRfc1071.linkedChunks".to_string()),
+                ],
+            ),
+            OptionBExprAst::Const("Bool.false".to_string()),
+        ],
+    );
     let err_forged_callee = verify_option_b_export(
-        probe_export.raw_ndjson(),
-        &bad_callee_export_binding,
-        built.expected_theorem_ast(),
+        forged_off_export.raw_ndjson(),
+        &forged_off_binding,
+        &forged_probe_stmt,
         &pinned_base,
     )
-    .expect_err("forged LinkedCallee definition MUST fail closed in audit_parsed_dag");
+    .expect_err("real adversarial export with forged targetOff in LinkedCallee MUST fail closed");
     assert_eq!(err_forged_callee.code, E_OPTB_EXPECTED_DEF_VALUE_MISMATCH);
 
     // 5. Also verify `certify_linked_option_b_export_from_ssa` end-to-end on the live NDJSON export!

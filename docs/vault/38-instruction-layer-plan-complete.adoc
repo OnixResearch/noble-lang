@@ -6,7 +6,7 @@
 
 == 1. Summary
 
-All seven dependency-ordered steps, both pre-step soundness checks, the optional rewrite-trace experiment, the parallel JavaScript removal track, and the later `@post`/`@inv` NSSA annotation spike from the Noble instruction-layer plan (baseline `dce28382`) are implemented, independently gate-audited, and verified under triple-kernel Lean 4.35 (`nanoda_bin` @ strict 8 MiB stack, `con-ron --verified --jobs=1`, `leanchecker-paranoid --fresh`, axioms `⊆ ["propext", "Classical.choice", "Quot.sound"]`) and live AMD Zen 5 `PROT_NONE` guarded silicon checks.
+All seven dependency-ordered steps, both pre-step soundness checks, the optional rewrite-trace experiment, the parallel JavaScript removal track, and the later `@post`/`@inv` NSSA annotation spike from the Noble instruction-layer plan (baseline `dce28382`) are implemented and verified under triple-kernel Lean 4.35 (`nanoda_bin` @ strict 8 MiB stack, `con-ron --verified --jobs=1`, `leanchecker-paranoid --fresh`, axioms `⊆ ["propext", "Classical.choice", "Quot.sound"]`) and live AMD Zen 5 `PROT_NONE` guarded silicon checks, across multi-wave independent adversarial gate audits (Wave 0 via Claude Opus 5.5, Steps 2–3 and Steps 4–6 via Gemini 4 Hydrogen XHigh during Opus 5.5 5h rate-limit windows, and full-plan end-to-end re-verification via Claude Opus 5.5).
 
 == 2. Pre-Step Checks
 
