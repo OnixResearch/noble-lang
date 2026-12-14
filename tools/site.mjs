@@ -27,6 +27,7 @@ export const STUDIO_STATIC_FILES = [
   'studio.html',
   'unikernel.html',
   'studio.mjs',
+  'blake3.mjs',
   'nssa-to-wasm.mjs',
   'pure-os-wasm-peer.mjs',
   'noble-vm.mjs',
@@ -66,16 +67,11 @@ export const STUDIO_STATIC_FILES = [
 ];
 
 /**
- * Shared ES modules outside `tools/noble-wasm-unikernel/` imported via relative URLs
- * (e.g. `nssa-to-wasm.mjs` imports `../noble-spec-dossier/blake3.mjs`, which browsers
- * resolve from `/nssa-to-wasm.mjs` to `/noble-spec-dossier/blake3.mjs`).
+ * Shared non-JS runtime assets outside `tools/noble-wasm-unikernel/` published into
+ * the static site tree (website JS runtime is strictly self-contained under
+ * `tools/noble-wasm-unikernel/` with zero imports from `tools/noble-spec-dossier/`).
  */
 export const SHARED_RUNTIME_ASSETS = [
-  {
-    subtreeRel: 'tools/noble-spec-dossier',
-    fileRel: 'blake3.mjs',
-    outRel: 'noble-spec-dossier/blake3.mjs',
-  },
   {
     subtreeRel: 'kernels/os',
     fileRel: 'os_cont_suspend.nssa',
@@ -228,14 +224,7 @@ export function buildSite({ root = ROOT, outDir, revision = 'main' } = {}) {
     }
     const rawBytes = readFileSync(src);
     checkedFiles.set(relPath, rawBytes);
-    let outBytes = rawBytes;
-    if (relPath === 'nssa-to-wasm.mjs') {
-      const rewritten = rawBytes
-        .toString('utf8')
-        .replace("'../noble-spec-dossier/blake3.mjs'", "'./noble-spec-dossier/blake3.mjs'");
-      outBytes = Buffer.from(rewritten, 'utf8');
-    }
-    writeOutput(relPath, outBytes);
+    writeOutput(relPath, rawBytes);
   }
 
   for (const asset of SHARED_RUNTIME_ASSETS) {

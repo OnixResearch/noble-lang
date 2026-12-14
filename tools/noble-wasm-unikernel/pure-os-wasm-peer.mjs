@@ -17,7 +17,7 @@
  * directly into ONE spec-valid WebAssembly 1.0 binary exporting `memory` + all 8 OS functions.
  */
 
-import { blake3Bytes, blake3Hex, bytesToHex } from '../noble-spec-dossier/blake3.mjs';
+import { blake3Bytes, blake3Hex, bytesToHex } from './blake3.mjs';
 
 export { blake3Bytes, blake3Hex, bytesToHex };
 

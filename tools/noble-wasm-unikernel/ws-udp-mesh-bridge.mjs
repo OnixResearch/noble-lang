@@ -475,8 +475,8 @@ function serveBridgeHttpAsset(reqPath, statusSupplier) {
     filePath = path.join(__dirname, 'pure-os-mesh.html');
   } else if (reqPath === '/pure-os-wasm-peer.mjs') {
     filePath = path.join(__dirname, 'pure-os-wasm-peer.mjs');
-  } else if (reqPath === '/noble-spec-dossier/blake3.mjs' || reqPath === '/tools/noble-spec-dossier/blake3.mjs') {
-    filePath = path.resolve(__dirname, '..', 'noble-spec-dossier', 'blake3.mjs');
+  } else if (reqPath === '/blake3.mjs') {
+    filePath = path.join(__dirname, 'blake3.mjs');
   } else if (reqPath.startsWith('/kernels/os/')) {
     const base = path.basename(reqPath);
     if (ALLOWED_OS_KERNELS.has(base) && reqPath === `/kernels/os/${base}`) {

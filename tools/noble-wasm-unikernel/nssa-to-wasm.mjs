@@ -20,7 +20,7 @@
  * (e.g. `noble-resp.wasm` importing `env.noble_k1_scan`) with ZERO JS trampoline!
  */
 
-import { blake3Bytes, bytesToHex } from '../noble-spec-dossier/blake3.mjs';
+import { blake3Bytes, bytesToHex } from './blake3.mjs';
 
 export { blake3Bytes, bytesToHex };
 

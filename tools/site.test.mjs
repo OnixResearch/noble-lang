@@ -72,10 +72,15 @@ describe('noble-lang.org WASM Studio static site build', () => {
         .map((f) => f.path)
         .filter((p) => p.endsWith('.mjs') || p.endsWith('.html'));
       let checkedImports = 0;
+      // Zero emitted JS/HTML files or shared runtime assets may depend on tools/noble-spec-dossier
+      for (const asset of SHARED_RUNTIME_ASSETS) {
+        expect(asset.subtreeRel).not.toContain('noble-spec-dossier');
+      }
       for (const rel of emittedCodeFiles) {
         const text = readFileSync(path.join(outDir, rel), 'utf8');
         const baseUrl = `${ORIGIN}/${rel}`;
         for (const spec of extractStaticModuleSpecifiers(text)) {
+          expect(spec).not.toContain('noble-spec-dossier');
           if (!spec.startsWith('.') && !spec.startsWith('/')) continue;
           const resolvedUrl = new URL(spec, baseUrl);
           expect(resolvedUrl.origin).toBe(ORIGIN);
@@ -119,8 +124,8 @@ describe('noble-lang.org WASM Studio static site build', () => {
         '/',
         '/studio.html',
         '/studio.mjs',
+        '/blake3.mjs',
         '/nssa-to-wasm.mjs',
-        '/noble-spec-dossier/blake3.mjs',
         '/protocols/resp.mjs',
         '/unikernel.html',
         '/pure-noble-mvp/index.html',
@@ -140,8 +145,8 @@ describe('noble-lang.org WASM Studio static site build', () => {
         expect(body.byteLength).toBeGreaterThan(0);
       }
 
-      // Actually execute the emitted module graph from site-dist/noble-spec-dossier/blake3.mjs & protocols/resp.mjs
-      const blake3Mod = await import(path.join(outDir, 'noble-spec-dossier', 'blake3.mjs'));
+      // Actually execute the emitted module graph from site-dist/blake3.mjs & protocols/resp.mjs
+      const blake3Mod = await import(path.join(outDir, 'blake3.mjs'));
       expect(typeof blake3Mod.blake3Bytes).toBe('function');
       const respMod = await import(path.join(outDir, 'protocols', 'resp.mjs'));
       expect(typeof respMod.RespProtocolClient).toBe('function');

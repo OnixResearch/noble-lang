@@ -1,0 +1,571 @@
+{
+  "schema": "noble-identity-canonicalization-golden/v1",
+  "protocol_doc": "docs/identity-canonicalization-protocol.md",
+  "generated_by": "tools/noble-spec-dossier/blake3.mjs + tools/noble-spec-dossier/dossier.mjs",
+  "baseline_commit": "dce28382e39112d20ea936eba43fd411dc05cbe4",
+  "counts": {
+    "positive_vectors": 10,
+    "committed_dossier_vectors": 10,
+    "negative_vectors": 27
+  },
+  "positive_vectors": [
+    {
+      "id": "empty_object",
+      "description": "Empty JSON object",
+      "raw_input_json": "{}",
+      "domain": "noble-canon-test/v1",
+      "canonical_json": "{}",
+      "canonical_utf8_hex": "7b7d",
+      "raw_blake3": "6e46dd10defc9b56c29a6ec56b508c21f54c08192194e4df25bf36f0c9c3c279",
+      "domain_blake3": "4010356d0478b98a3eb85efbd337cf8ae8364d4f36f57e1665a7f622fedcf857"
+    },
+    {
+      "id": "empty_array",
+      "description": "Empty JSON array",
+      "raw_input_json": "[]",
+      "domain": "noble-canon-test/v1",
+      "canonical_json": "[]",
+      "canonical_utf8_hex": "5b5d",
+      "raw_blake3": "d53d18c23212ea7b6300594bb89bce60218f6eff2b9d628b8cc42d3e79bbd5ab",
+      "domain_blake3": "ea87b870ddbbbeca8a43470797d34ecb68fe68c52e3393acdf8ffc331aa2d994"
+    },
+    {
+      "id": "key_sort_nested",
+      "description": "Lexicographic ASCII key sorting across nested objects and arrays",
+      "raw_input_json": "{\n  \"z\": [3, 2, 1],\n  \"a\": { \"d\": true, \"b\": null, \"c\": false },\n  \"A\": 0,\n  \"_\": \"underscore\"\n}",
+      "domain": "noble-canon-test/v1",
+      "canonical_json": "{\"A\":0,\"_\":\"underscore\",\"a\":{\"b\":null,\"c\":false,\"d\":true},\"z\":[3,2,1]}",
+      "canonical_utf8_hex": "7b2241223a302c225f223a22756e64657273636f7265222c2261223a7b2262223a6e756c6c2c2263223a66616c73652c2264223a747275657d2c227a223a5b332c322c315d7d",
+      "raw_blake3": "e4023f9917dec8668c50988786a85142756cea76a660d65e5f3ca99e79b4860d",
+      "domain_blake3": "553cc1834c823aad143de864c8c696117dc7fa9cce1f48584ebf24890beda297"
+    },
+    {
+      "id": "neg_zero_normalized",
+      "description": "Negative zero integer token normalizes to 0",
+      "raw_input_json": "{\"neg\": -0, \"pos\": 0}",
+      "domain": "noble-canon-test/v1",
+      "canonical_json": "{\"neg\":0,\"pos\":0}",
+      "canonical_utf8_hex": "7b226e6567223a302c22706f73223a307d",
+      "raw_blake3": "01758cca0c3c2e085ab4dc2d76a4b8b2597dc413ceaef39b80d16afdf95c7418",
+      "domain_blake3": "029053f49ef62540d01b83bd4271d0fed40c742bff92599c4c9cf2797c17cff8"
+    },
+    {
+      "id": "safe_int_bounds",
+      "description": "Exact IEEE-754 safe integer boundaries ±(2^53 - 1)",
+      "raw_input_json": "{\"max_safe\": 9007199254740991, \"min_safe\": -9007199254740991, \"zero\": 0, \"small_neg\": -261888}",
+      "domain": "noble-canon-test/v1",
+      "canonical_json": "{\"max_safe\":9007199254740991,\"min_safe\":-9007199254740991,\"small_neg\":-261888,\"zero\":0}",
+      "canonical_utf8_hex": "7b226d61785f73616665223a393030373139393235343734303939312c226d696e5f73616665223a2d393030373139393235343734303939312c22736d616c6c5f6e6567223a2d3236313838382c227a65726f223a307d",
+      "raw_blake3": "1ef9a1559bc3519a6b73461e1481869915087e160e30dbaf0e25a925e9beb54d",
+      "domain_blake3": "85b77333bf478a9b89604e2952613253bb72f1b627945df26d78aaa701bea069"
+    },
+    {
+      "id": "control_char_escaping",
+      "description": "RFC 8259 control escapes, quotes, backslashes, and unescaped forward slash",
+      "raw_input_json": "{\"esc\": \"\\b\\t\\n\\f\\r\\\"\\\\/\\u0000\\u0001\\u001b\\u001f\"}",
+      "domain": "noble-canon-test/v1",
+      "canonical_json": "{\"esc\":\"\\b\\t\\n\\f\\r\\\"\\\\/\\u0000\\u0001\\u001b\\u001f\"}",
+      "canonical_utf8_hex": "7b22657363223a225c625c745c6e5c665c725c225c5c2f5c75303030305c75303030315c75303031625c7530303166227d",
+      "raw_blake3": "8cb5cc973e035f477c8152a28d9b383068677e5f98b09d193e7ea0e71d7a6700",
+      "domain_blake3": "3920e9042a20e556d4d09c46d0819697dde33b3bb2773f9035486c0eb85f2bdf"
+    },
+    {
+      "id": "bmp_unicode_values",
+      "description": "BMP mathematical/typography symbols from committed dossiers preserved as raw UTF-8",
+      "raw_input_json": "{\"formula\": \"§7: a × b → (x ∧ y) ∧ (u ≤ v) ∧ (w ≥ 0) ⟨ok⟩\"}",
+      "domain": "noble-canon-test/v1",
+      "canonical_json": "{\"formula\":\"§7: a × b → (x ∧ y) ∧ (u ≤ v) ∧ (w ≥ 0) ⟨ok⟩\"}",
+      "canonical_utf8_hex": "7b22666f726d756c61223a22c2a7373a206120c397206220e2869220287820e288a720792920e288a720287520e289a420762920e288a720287720e289a520302920e29fa86f6be29fa9227d",
+      "raw_blake3": "d6180fff1088da7a0bcd5fbb1c19379e01341ae3b9a600ef81d1390117fb57b6",
+      "domain_blake3": "7ea7be324ca829d473fe83befd37c9db7b4521486f6949a5d11a2ebe06c8be91"
+    },
+    {
+      "id": "surrogate_pair_value",
+      "description": "Valid UTF-16 surrogate pair in string value decoded and emitted as raw UTF-8",
+      "raw_input_json": "{\"rocket\": \"\\uD83D\\uDE80\", \"plain\": \"ok\"}",
+      "domain": "noble-canon-test/v1",
+      "canonical_json": "{\"plain\":\"ok\",\"rocket\":\"🚀\"}",
+      "canonical_utf8_hex": "7b22706c61696e223a226f6b222c22726f636b6574223a22f09f9a80227d",
+      "raw_blake3": "2fdf92b684c7b69529053722f263ca49753465b1b8c1e5c17b85f42342889012",
+      "domain_blake3": "9930c4b4f0fc29e6e48bced1d1a6b6f509d2c27a56b197bdb449aa1edf47f90b"
+    },
+    {
+      "id": "explicit_null_preserved",
+      "description": "Explicit null field in generic canonical JSON is preserved",
+      "raw_input_json": "{\"present_null\": null, \"empty_str\": \"\", \"nested_empty\": {}}",
+      "domain": "noble-canon-test/v1",
+      "canonical_json": "{\"empty_str\":\"\",\"nested_empty\":{},\"present_null\":null}",
+      "canonical_utf8_hex": "7b22656d7074795f737472223a22222c226e65737465645f656d707479223a7b7d2c2270726573656e745f6e756c6c223a6e756c6c7d",
+      "raw_blake3": "b9e751670077fde672e89f1c9391be31564fba0392c523a57efe6e000e301f8c",
+      "domain_blake3": "0b6d6b25ddbd547139d4608d1f3413671b57dfe91abbf0ea18494f86ddde0110"
+    },
+    {
+      "id": "multichunk_blake3_over_1024b",
+      "description": "Payload exceeding 1024 bytes exercises BLAKE3 multi-chunk parent/root tree compression",
+      "raw_input_json": "{\"payload\":\"noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-\",\"count\":80}",
+      "domain": "noble-canon-test/v1",
+      "canonical_json": "{\"count\":80,\"payload\":\"noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-noble-canon-chunk-\"}",
+      "canonical_utf8_hex": "7b22636f756e74223a38302c227061796c6f6164223a226e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d6e6f626c652d63616e6f6e2d6368756e6b2d227d",
+      "raw_blake3": "628f37f649b5639d87e7c2617a7e39e146c0f89abd5a50d6fdcda613fb785313",
+      "domain_blake3": "e06051423e8ed7d0abb03c834baa505f0ba30aebb22bd0e21f2c8d2c3a386665"
+    }
+  ],
+  "four_layer_golden": {
+    "spec_v1": {
+      "domain": "noble-spec/v1",
+      "input": {
+        "pure_spec_ast": {
+          "name": "golden_fnv1a_u8",
+          "params": [
+            {
+              "name": "buf",
+              "type": "Slice<u8, ro>"
+            }
+          ],
+          "returns": "u64"
+        },
+        "spec_sem_id": "noble-spec-sem/v1:total-step-transition"
+      },
+      "canonical_json": "{\"pure_spec_ast\":{\"name\":\"golden_fnv1a_u8\",\"params\":[{\"name\":\"buf\",\"type\":\"Slice<u8, ro>\"}],\"returns\":\"u64\"},\"spec_sem_id\":\"noble-spec-sem/v1:total-step-transition\"}",
+      "spec_id": "b716363e9339858eb457f5079692d627e05c05e448bb36ccf25534421a31e0e6"
+    },
+    "spec_v2_inline": {
+      "domain": "noble-spec/v2",
+      "raw_lean_source": "-- line comment\n/- nested /- block -/ comment -/\ndef goldenAdd (a b : Nat) : Nat :=\n  a + b\n",
+      "canonical_lean_source": "def goldenAdd (a b : Nat) : Nat := a + b",
+      "behavioral_spec_binding": {
+        "lean_module": null,
+        "lean_defs": [],
+        "canonical_behavioral_spec_blake3": "8b7387112480f5dfa1db77eaed2a462ec4c016043dab7101bc0f89c1b1f4ed1b"
+      },
+      "canonical_json": "{\"behavioral_spec_binding\":{\"canonical_behavioral_spec_blake3\":\"8b7387112480f5dfa1db77eaed2a462ec4c016043dab7101bc0f89c1b1f4ed1b\",\"lean_defs\":[],\"lean_module\":null},\"canonical_behavioral_spec_source\":\"def goldenAdd (a b : Nat) : Nat := a + b\",\"pure_spec_ast\":{\"name\":\"golden_add\",\"params\":[\"a\",\"b\"],\"returns\":\"Nat\"},\"spec_sem_id\":\"noble-spec-sem/v2:lean-behavioral\"}",
+      "spec_id": "016fbf975a5fd2ff8b0d7ab6b2d48156b4c9e21eb5fc4b081ee053fe961e3799"
+    },
+    "contract": {
+      "domain": "noble-contract/v1",
+      "input": {
+        "spec_id": "b716363e9339858eb457f5079692d627e05c05e448bb36ccf25534421a31e0e6",
+        "types": {
+          "buf": "Slice<u8>",
+          "ret": "u64"
+        },
+        "ownership": {
+          "buf": "ro"
+        },
+        "capabilities": [
+          "mem.region.ro"
+        ],
+        "sparse_grades": {
+          "max_steps": 512
+        },
+        "oom_success_region": {
+          "min_guaranteed_capacity": 8,
+          "max_entry_bytes": 32,
+          "min_free_arena_bytes": 256
+        }
+      },
+      "sparse_equivalent_input": {
+        "spec_id": "b716363e9339858eb457f5079692d627e05c05e448bb36ccf25534421a31e0e6",
+        "types": {
+          "ret": "u64",
+          "buf": "Slice<u8>"
+        },
+        "ownership": {
+          "buf": "ro"
+        },
+        "capabilities": [
+          "mem.region.ro",
+          "mem.region.ro"
+        ],
+        "sparse_grades": {
+          "max_steps": 512,
+          "exact_cycles_wcet": null,
+          "lut_budget": null,
+          "unused_nested": {}
+        },
+        "oom_success_region": {
+          "min_free_arena_bytes": 256,
+          "max_entry_bytes": 32,
+          "min_guaranteed_capacity": 8
+        }
+      },
+      "canonical_json": "{\"capabilities\":[\"mem.region.ro\"],\"oom_success_region\":{\"max_entry_bytes\":32,\"min_free_arena_bytes\":256,\"min_guaranteed_capacity\":8},\"ownership\":{\"buf\":\"ro\"},\"sparse_grades\":{\"max_steps\":512},\"spec_id\":\"b716363e9339858eb457f5079692d627e05c05e448bb36ccf25534421a31e0e6\",\"types\":{\"buf\":\"Slice<u8>\",\"ret\":\"u64\"}}",
+      "contract_id": "875b3acad666098577d788621ac099cdc5ea8a5f6cbccf43eac0aa9725978292"
+    },
+    "abi": {
+      "domain": "noble-abi/v1",
+      "input": {
+        "contract_id": "875b3acad666098577d788621ac099cdc5ea8a5f6cbccf43eac0aa9725978292",
+        "target": "x86_64-linux-sysv",
+        "calling_conv": "sysv64",
+        "max_stack_bytes": 64,
+        "allowed_clobbers": [
+          "rcx",
+          "rax",
+          "rax"
+        ]
+      },
+      "canonical_json": "{\"allowed_clobbers\":[\"rax\",\"rcx\"],\"calling_conv\":\"sysv64\",\"contract_id\":\"875b3acad666098577d788621ac099cdc5ea8a5f6cbccf43eac0aa9725978292\",\"max_stack_bytes\":64,\"target\":\"x86_64-linux-sysv\"}",
+      "abi_id": "530f3595dbdc5ab5de4a7bf0f35878537a1f6b0e9a309a7d581e50c40ca5a558"
+    },
+    "repr": {
+      "domain": "noble-repr/v1",
+      "input": {
+        "layout": {
+          "kind": "open_addr_pod_v1",
+          "cap": 1024,
+          "slot_bytes": 32
+        },
+        "abstraction_relation": "OpenAddrMapRel_v1",
+        "dict_op_spec_ids": {
+          "hash": "b716363e9339858eb457f5079692d627e05c05e448bb36ccf25534421a31e0e6",
+          "eq": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+        }
+      },
+      "canonical_json": "{\"abstraction_relation\":\"OpenAddrMapRel_v1\",\"dict_op_spec_ids\":{\"eq\":\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\",\"hash\":\"b716363e9339858eb457f5079692d627e05c05e448bb36ccf25534421a31e0e6\"},\"layout\":{\"cap\":1024,\"kind\":\"open_addr_pod_v1\",\"slot_bytes\":32}}",
+      "repr_id": "cdd88331e4f809e08325234487769a7355069cc8d2fcc15b98eb33e76c795a5d"
+    },
+    "impl_cert": {
+      "domain": "noble-impl-cert/v1",
+      "input": {
+        "abi_id": "530f3595dbdc5ab5de4a7bf0f35878537a1f6b0e9a309a7d581e50c40ca5a558",
+        "artifact_blake3": "d24fd2bc18cf6ae63c0a3e43bd96565d1ffe6a32fad3a1f4cfecfeee141f0fce",
+        "core_sem_id": "noble-core-sem/v1",
+        "target_sem_id": "noble-x86_64-sem/v1",
+        "checker_id": "lean-4.35.0+nanoda_bin+leanchecker-paranoid",
+        "verification_tier": "T1_NATIVE_BYTES",
+        "residual_assumptions": [
+          "x86_64 silicon matches Lean model"
+        ],
+        "isa_required": [
+          "avx2",
+          "x86_64"
+        ],
+        "target": "x86_64-linux-sysv",
+        "sparse_grades": {
+          "max_steps": 400
+        }
+      },
+      "canonical_json": "{\"abi_id\":\"530f3595dbdc5ab5de4a7bf0f35878537a1f6b0e9a309a7d581e50c40ca5a558\",\"artifact_blake3\":\"d24fd2bc18cf6ae63c0a3e43bd96565d1ffe6a32fad3a1f4cfecfeee141f0fce\",\"canonical_tier\":\"T1_NATIVE_BYTES\",\"checker_id\":\"lean-4.35.0+nanoda_bin+leanchecker-paranoid\",\"core_sem_id\":\"noble-core-sem/v1\",\"isa_required\":[\"avx2\",\"x86_64\"],\"residual_assumptions\":[\"x86_64 silicon matches Lean model\"],\"target_sem_id\":\"noble-x86_64-sem/v1\",\"verification_tier\":\"T1_NATIVE_BYTES\"}",
+      "impl_cert_blake3": "e8a2101bd8c195a93c070b3605220e40abe6b30482ac5c361c6bc123718360a0"
+    }
+  },
+  "committed_dossier_vectors": [
+    {
+      "dossier_path": "tools/noble-spec-dossier/dossiers/keccak-sha3-fips202.v2.json",
+      "artifact_schema": "noble-frozen-spec-dossier-artifact/v2",
+      "dossier_schema": "noble-spec-dossier/v2",
+      "spec_domain": "noble-spec/v2",
+      "spec_id": "325349dfdc593612da255efffd2ee88b7ad2a762bccaf0b3f5d89d8ee428f80d",
+      "contract_id": "fa824a1df1927f1cb69ecd5342e1aed73f970b3fcefaf22262b1d406f0cf0b8d",
+      "first_abi_id": "14f5baa04ac2b820ac5a229f288ae356223090d5696546755135e7946e0a2c72",
+      "dossier_blake3": "35a0a9ffa2d102d47f5ac71df6405888c37f1ed7198c86fbb4674059f48113ba",
+      "spec_canonical_json_bytes": 8941,
+      "contract_canonical_json_bytes": 800
+    },
+    {
+      "dossier_path": "tools/noble-spec-dossier/dossiers/rfc8439-chacha20-poly1305.v1.json",
+      "artifact_schema": "noble-frozen-spec-dossier-artifact/v1",
+      "dossier_schema": "noble-spec-dossier/v1",
+      "spec_domain": "noble-spec/v1",
+      "spec_id": "a434347957feb557a7f9627715405e40737d515d062812885e1082c4b8e3cf62",
+      "contract_id": "a78568922e2b37d445ffddab7c9cd1576ea87b02f5ac9e3e9c3f17053c748458",
+      "first_abi_id": "1737e78dc14fca1942b085dce18e24c23bd2232c3ae7a3f25a9084cf359bd88a",
+      "dossier_blake3": "2697eaf205c31aa1b5172b3e4968484915f5e21d9b1a78df542d2888914d8ef5",
+      "spec_canonical_json_bytes": 1278,
+      "contract_canonical_json_bytes": 801
+    },
+    {
+      "dossier_path": "tools/noble-spec-dossier/dossiers/rfc8439-chacha20-poly1305.v2.json",
+      "artifact_schema": "noble-frozen-spec-dossier-artifact/v2",
+      "dossier_schema": "noble-spec-dossier/v2",
+      "spec_domain": "noble-spec/v2",
+      "spec_id": "9ab62b78fd237680c0f0e80513a43b3bcf5cad6f42470ea7df00ffcc5d73b3b8",
+      "contract_id": "7880a2c134b48b987f25e85beaa6aa64859d860465f7c220bdc9aa024ed994bc",
+      "first_abi_id": "8e09f9048eab576906d5f51970b539fc8079338df5f1799cedcc4d942161c7cc",
+      "dossier_blake3": "a81f67d82a2feab1d65745c3bc57668dc9a0c46c7ac9602b57ac32a3738d6110",
+      "spec_canonical_json_bytes": 8223,
+      "contract_canonical_json_bytes": 801
+    },
+    {
+      "dossier_path": "tools/noble-spec-dossier/dossiers/pqc-mlkem1024-cnsa2.v2.json",
+      "artifact_schema": "noble-frozen-spec-dossier-artifact/v2",
+      "dossier_schema": "noble-spec-dossier/v2",
+      "spec_domain": "noble-spec/v2",
+      "spec_id": "4e4b4a47738c6cd1b87efd3d5a363ee121a7b8beb23cd01e1a7167afda90ec2f",
+      "contract_id": "ffcb17cebef52a477966fb311c3def79b3680339c6eefff36403e2bc15947fc5",
+      "first_abi_id": "0a24f382879bb38f682d55df0b96d5d7b6160cd564f354eb155738286115b1d5",
+      "dossier_blake3": "e21f6d334918351f6cf25662262e10a46b977873fa678b76a6e2c423ee82cedc",
+      "spec_canonical_json_bytes": 4204,
+      "contract_canonical_json_bytes": 845
+    },
+    {
+      "dossier_path": "tools/noble-spec-dossier/dossiers/pqc-mldsa87-cnsa2.v2.json",
+      "artifact_schema": "noble-frozen-spec-dossier-artifact/v2",
+      "dossier_schema": "noble-spec-dossier/v2",
+      "spec_domain": "noble-spec/v2",
+      "spec_id": "db6a2291fde647b88d2f41b66d072749bcf2da1640ac0e4b8882553aa5245b33",
+      "contract_id": "753fdd608c6ec2735c0dba24a657eb2de930ef2b5d1aeef92486778d7fff9b75",
+      "first_abi_id": "5702ff6055565e5ec1e663410b1a59372ffc2fa8216511d5e051933fc320cca5",
+      "dossier_blake3": "714ed5559283eb274c951f8b54dba18c8306749ecbb06c8779b51d3f431d0132",
+      "spec_canonical_json_bytes": 4734,
+      "contract_canonical_json_bytes": 856
+    },
+    {
+      "dossier_path": "tools/noble-spec-dossier/dossiers/parse-utf8.v1.json",
+      "artifact_schema": "noble-frozen-spec-dossier-artifact/v2",
+      "dossier_schema": "noble-spec-dossier/v2",
+      "spec_domain": "noble-spec/v2",
+      "spec_id": "8ec6744fa7be65cf5d275f55cecc60a58fc1e17c12cb04849ac1c1571b13fce6",
+      "contract_id": "639fc3f8153fb0f0bf8c807c70b604eb7f419a14c7c858775f168668bdc162b1",
+      "first_abi_id": "02b795e6a4f876e1d7b1c0a4eae34afd4f69b5bc9973820a2825f2c4e20ef798",
+      "dossier_blake3": "49f2cd3e2bf99b61f2e05f48b25e5598dc3c7617c38d78c81a7152d108245dc8",
+      "spec_canonical_json_bytes": 2765,
+      "contract_canonical_json_bytes": 743
+    },
+    {
+      "dossier_path": "tools/noble-spec-dossier/dossiers/r5-composed-auth-nvme.v1.json",
+      "artifact_schema": "noble-frozen-spec-dossier-artifact/v2",
+      "dossier_schema": "noble-spec-dossier/v1",
+      "spec_domain": "noble-spec/v1",
+      "spec_id": "1056f4185607c2153b1678696c593b5b1ef1a6e1b7e1f6933cf38296500df57f",
+      "contract_id": "02dfe41056c9411574be9513f6b04d2828e260b7de3959e789f0531e442e461a",
+      "first_abi_id": "ba0e0ba3fb888d87f8fda49e87f4ddd02cf0522bdc310ea332f553ce03885b99",
+      "dossier_blake3": "c2ab0f53228003896727109acf3d3c35808073ca55cf94da0b727a345d5d51e6",
+      "spec_canonical_json_bytes": 6387,
+      "contract_canonical_json_bytes": 1200
+    },
+    {
+      "dossier_path": "tools/noble-spec-dossier/dossiers/mcp-egress-filter.v1.json",
+      "artifact_schema": "noble-frozen-spec-dossier-artifact/v2",
+      "dossier_schema": "noble-spec-dossier/v1",
+      "spec_domain": "noble-spec/v1",
+      "spec_id": "2a38b856410eb6a8520c9ebfc4cdc0b65061a13e3288c4eef3159a2927f61ed5",
+      "contract_id": "b3a643a42f438ef7c55a852db2b012672098479b48aec867dab545bb96036314",
+      "first_abi_id": "95f003f2d4a3f0a102095746fbf692251b707ed3d18170a49d909fcc06b12010",
+      "dossier_blake3": "8a41fca2f9b5235f206c63bea286e8d18464f3c0e4cf9bfc558e54106ad6cb7a",
+      "spec_canonical_json_bytes": 960,
+      "contract_canonical_json_bytes": 791
+    },
+    {
+      "dossier_path": "tools/noble-spec-dossier/dossiers/asn1_der_parse/dossier.json",
+      "artifact_schema": "noble-frozen-spec-dossier-artifact/v2",
+      "dossier_schema": "standalone-parser-dossier/v2",
+      "spec_domain": "noble-spec/v1",
+      "spec_id": "5ad5607c67e0a6cde30d4d65c44ce73df129b7e74fea9f23c459525d61054b56",
+      "contract_id": "f1ae8e628c02db93570b1a326eef38ac852129a23838e66112021790109fd511",
+      "first_abi_id": "93f2988140b3ee5215b97a119d43d8ac50b4cc52bbe58ada68f97180880f0203",
+      "dossier_blake3": "49754400dc8ba13506e32db2276f8009234d719ac4930b235ecc5c3ec49edf23",
+      "spec_canonical_json_bytes": 693,
+      "contract_canonical_json_bytes": 722
+    },
+    {
+      "dossier_path": "tools/noble-spec-dossier/dossiers/cbor_canon_parse/dossier.json",
+      "artifact_schema": "noble-frozen-spec-dossier-artifact/v2",
+      "dossier_schema": "standalone-parser-dossier/v2",
+      "spec_domain": "noble-spec/v1",
+      "spec_id": "5c9ff48089cd1f5581ebb99ce2e37628d8f78090170ddef28853ce70883cf485",
+      "contract_id": "59459073c6459720bb19af623a2c81e615a80db6c6636cc89fc29525018ca983",
+      "first_abi_id": "3e8efe351e2069e6f22c056674fb92e3c424ece26fdfb6fd06a1f8007379420b",
+      "dossier_blake3": "7c355949aac9f764c9f4889c012e1c4150f08c9d8d48053c6893306fd98846a4",
+      "spec_canonical_json_bytes": 635,
+      "contract_canonical_json_bytes": 729
+    }
+  ],
+  "negative_vectors": [
+    {
+      "id": "numeric_object_keys_array_index",
+      "category": "numeric_object_key",
+      "raw_input_json": "{\"10\":1,\"2\":2}",
+      "expected_error_code": "E_CANON_NUMERIC_OBJECT_KEY",
+      "legacy_js_hazard": "ECMA-262 [[OwnPropertyKeys]] reorders array-index keys numerically to {\"2\":2,\"10\":1} while Rust BTreeMap emits {\"10\":1,\"2\":2}."
+    },
+    {
+      "id": "numeric_object_keys_mixed_punctuation",
+      "category": "numeric_object_key",
+      "raw_input_json": "{\"10\":1,\"2\":2,\"!\":4,\"a\":3}",
+      "expected_error_code": "E_CANON_NUMERIC_OBJECT_KEY",
+      "legacy_js_hazard": "JS puts \"2\",\"10\" before \"!\" (ASCII 0x21), diverging from UTF-8 lexicographic order."
+    },
+    {
+      "id": "numeric_object_key_zero_padded",
+      "category": "numeric_object_key",
+      "raw_input_json": "{\"01\":1,\"1\":2}",
+      "expected_error_code": "E_CANON_NUMERIC_OBJECT_KEY",
+      "legacy_js_hazard": "All-ASCII-digit keys are forbidden in canonical identity maps to prevent numeric-key ambiguity."
+    },
+    {
+      "id": "proto_pollution_top_level",
+      "category": "forbidden_key",
+      "raw_input_json": "{\"__proto__\":{\"polluted\":true},\"a\":1}",
+      "expected_error_code": "E_CANON_FORBIDDEN_KEY",
+      "legacy_js_hazard": "out[\"__proto__\"] = v triggers Object.prototype setter and silently drops \"__proto__\" in JS while Rust retains it."
+    },
+    {
+      "id": "proto_pollution_constructor_nested",
+      "category": "forbidden_key",
+      "raw_input_json": "{\"nested\":{\"constructor\":\"bad\"}}",
+      "expected_error_code": "E_CANON_FORBIDDEN_KEY",
+      "legacy_js_hazard": "Prototype-chain key \"constructor\" forbidden at every nesting depth."
+    },
+    {
+      "id": "proto_pollution_prototype_key",
+      "category": "forbidden_key",
+      "raw_input_json": "{\"prototype\":{}}",
+      "expected_error_code": "E_CANON_FORBIDDEN_KEY",
+      "legacy_js_hazard": "Prototype-chain key \"prototype\" forbidden at every nesting depth."
+    },
+    {
+      "id": "unsafe_integer_2_53_plus_1",
+      "category": "unsafe_integer",
+      "raw_input_json": "{\"x\":9007199254740993}",
+      "expected_error_code": "E_CANON_UNSAFE_INTEGER",
+      "legacy_js_hazard": "JS JSON.parse silently rounds 9007199254740993 (2^53+1) to 9007199254740992 while Rust serde_json preserves 9007199254740993."
+    },
+    {
+      "id": "unsafe_integer_2_53",
+      "category": "unsafe_integer",
+      "raw_input_json": "{\"x\":9007199254740992}",
+      "expected_error_code": "E_CANON_UNSAFE_INTEGER",
+      "legacy_js_hazard": "2^53 is outside IEEE-754 Number.MAX_SAFE_INTEGER (2^53 - 1)."
+    },
+    {
+      "id": "unsafe_integer_neg_2_53",
+      "category": "unsafe_integer",
+      "raw_input_json": "{\"x\":-9007199254740992}",
+      "expected_error_code": "E_CANON_UNSAFE_INTEGER",
+      "legacy_js_hazard": "-2^53 is outside IEEE-754 Number.MIN_SAFE_INTEGER (-(2^53 - 1))."
+    },
+    {
+      "id": "unsafe_integer_u64_max",
+      "category": "unsafe_integer",
+      "raw_input_json": "{\"mask\":18446744073709551615}",
+      "expected_error_code": "E_CANON_UNSAFE_INTEGER",
+      "legacy_js_hazard": "u64::MAX must be encoded as a string in canonical identity JSON."
+    },
+    {
+      "id": "float_fractional",
+      "category": "noninteger_number",
+      "raw_input_json": "{\"x\":1.5}",
+      "expected_error_code": "E_CANON_NONINTEGER_NUMBER",
+      "legacy_js_hazard": "Fractional floating-point numbers are forbidden in canonical identity JSON."
+    },
+    {
+      "id": "float_integer_valued_decimal",
+      "category": "noninteger_number",
+      "raw_input_json": "{\"x\":1.0}",
+      "expected_error_code": "E_CANON_NONINTEGER_NUMBER",
+      "legacy_js_hazard": "Decimal-point literal 1.0 formats as 1 in JS and 1.0 in Rust serde_json."
+    },
+    {
+      "id": "float_scientific_notation",
+      "category": "noninteger_number",
+      "raw_input_json": "{\"x\":1e5}",
+      "expected_error_code": "E_CANON_NONINTEGER_NUMBER",
+      "legacy_js_hazard": "Scientific-notation literal 1e5 formats as 100000 in JS and 100000.0 in Rust serde_json."
+    },
+    {
+      "id": "nonfinite_nan_host",
+      "category": "nonfinite_number",
+      "raw_input_json": "{\"x\":NaN}",
+      "expected_error_code": "E_CANON_NONFINITE_NUMBER",
+      "legacy_js_hazard": "NaN is neither valid RFC 8259 JSON nor canonically serializable."
+    },
+    {
+      "id": "nonfinite_infinity_host",
+      "category": "nonfinite_number",
+      "raw_input_json": "{\"x\":Infinity}",
+      "expected_error_code": "E_CANON_NONFINITE_NUMBER",
+      "legacy_js_hazard": "Infinity / -Infinity cannot be canonically serialized."
+    },
+    {
+      "id": "duplicate_key_literal",
+      "category": "duplicate_key",
+      "raw_input_json": "{\"a\":1,\"a\":2}",
+      "expected_error_code": "E_CANON_DUPLICATE_KEY",
+      "legacy_js_hazard": "Default JSON.parse and serde_json::Value silently overwrite earlier keys (last-key-wins hash smuggling)."
+    },
+    {
+      "id": "duplicate_key_unicode_escape_alias",
+      "category": "duplicate_key",
+      "raw_input_json": "{\"a\":1,\"\\u0061\":2}",
+      "expected_error_code": "E_CANON_DUPLICATE_KEY",
+      "legacy_js_hazard": "Duplicate keys must be detected AFTER JSON string unescaping."
+    },
+    {
+      "id": "lone_high_surrogate",
+      "category": "lone_surrogate",
+      "raw_input_json": "{\"s\":\"\\uD800\"}",
+      "expected_error_code": "E_CANON_LONE_SURROGATE",
+      "legacy_js_hazard": "Lone UTF-16 surrogates are invalid Unicode scalar values and cannot be encoded as valid UTF-8."
+    },
+    {
+      "id": "lone_low_surrogate",
+      "category": "lone_surrogate",
+      "raw_input_json": "{\"s\":\"\\uDC00\"}",
+      "expected_error_code": "E_CANON_LONE_SURROGATE",
+      "legacy_js_hazard": "Unpaired trailing UTF-16 surrogate must be rejected."
+    },
+    {
+      "id": "reversed_surrogate_pair",
+      "category": "lone_surrogate",
+      "raw_input_json": "{\"s\":\"\\uDC00\\uD800\"}",
+      "expected_error_code": "E_CANON_LONE_SURROGATE",
+      "legacy_js_hazard": "Low-before-high surrogate sequence is NOT a valid surrogate pair."
+    },
+    {
+      "id": "astral_object_key_sort_divergence",
+      "category": "astral_object_key",
+      "raw_input_json": "{\"\\uE000\":1,\"\\uD83D\\uDE80\":2}",
+      "expected_error_code": "E_CANON_ASTRAL_OBJECT_KEY",
+      "legacy_js_hazard": "JS UTF-16 code-unit sort orders U+1F680 (0xD83D) before U+E000, whereas Rust UTF-8 byte sort orders U+E000 before U+1F680."
+    },
+    {
+      "id": "utf8_bom_prefix",
+      "category": "bom_forbidden",
+      "raw_input_json": "﻿{\"a\":1}",
+      "expected_error_code": "E_CANON_BOM_FORBIDDEN",
+      "legacy_js_hazard": "UTF-8 Byte Order Mark is forbidden in canonical JSON inputs."
+    },
+    {
+      "id": "domain_empty",
+      "category": "invalid_domain",
+      "domain": "",
+      "raw_input_json": "{}",
+      "expected_error_code": "E_CANON_INVALID_DOMAIN",
+      "legacy_js_hazard": "Empty domain tag collapses domain separation."
+    },
+    {
+      "id": "domain_embedded_nul",
+      "category": "invalid_domain",
+      "domain": "noble-spec\u0000/v1",
+      "raw_input_json": "{}",
+      "expected_error_code": "E_CANON_INVALID_DOMAIN",
+      "legacy_js_hazard": "NUL byte inside domain tag collides with the 0x00 domain-payload separator."
+    },
+    {
+      "id": "typed_envelope_unknown_field",
+      "category": "unknown_field",
+      "envelope_type": "AbiInput",
+      "raw_input_json": "{\"contract_id\":\"875b3acad666098577d788621ac099cdc5ea8a5f6cbccf43eac0aa9725978292\",\"target\":\"x86_64-linux-sysv\",\"calling_conv\":\"sysv64\",\"max_stack_bytes\":64,\"allowed_clobbers\":[\"rcx\",\"rax\",\"rax\"],\"smuggled_extra_field\":\"unhashed\"}",
+      "expected_error_code": "E_IDENTITY_UNKNOWN_FIELD",
+      "legacy_js_hazard": "Typed Layer 1-4 envelopes must reject unknown fields via #[serde(deny_unknown_fields)]."
+    },
+    {
+      "id": "impl_cert_t2_missing_residual_assumptions",
+      "category": "verification_tier_honesty",
+      "envelope_type": "ImplCertInput",
+      "raw_input_json": "{\"abi_id\":\"530f3595dbdc5ab5de4a7bf0f35878537a1f6b0e9a309a7d581e50c40ca5a558\",\"artifact_blake3\":\"d24fd2bc18cf6ae63c0a3e43bd96565d1ffe6a32fad3a1f4cfecfeee141f0fce\",\"core_sem_id\":\"noble-core-sem/v1\",\"target_sem_id\":\"noble-x86_64-sem/v1\",\"checker_id\":\"lean-4.35.0+nanoda_bin+leanchecker-paranoid\",\"verification_tier\":\"T2_PORTABLE_BYTECODE\",\"residual_assumptions\":[],\"isa_required\":[\"avx2\",\"x86_64\"],\"target\":\"x86_64-linux-sysv\",\"sparse_grades\":{\"max_steps\":400}}",
+      "expected_error_code": "E_CERT_INVALID_STEP",
+      "legacy_js_hazard": "T2_PORTABLE_BYTECODE and T3_ACCEL_IR MUST disclose non-empty residual_assumptions."
+    },
+    {
+      "id": "impl_cert_ooo_cpu_exact_cycles_forbidden",
+      "category": "timing_grade_honesty",
+      "envelope_type": "ImplCertInput",
+      "raw_input_json": "{\"abi_id\":\"530f3595dbdc5ab5de4a7bf0f35878537a1f6b0e9a309a7d581e50c40ca5a558\",\"artifact_blake3\":\"d24fd2bc18cf6ae63c0a3e43bd96565d1ffe6a32fad3a1f4cfecfeee141f0fce\",\"core_sem_id\":\"noble-core-sem/v1\",\"target_sem_id\":\"noble-x86_64-sem/v1\",\"checker_id\":\"lean-4.35.0+nanoda_bin+leanchecker-paranoid\",\"verification_tier\":\"T1_NATIVE_BYTES\",\"residual_assumptions\":[\"x86_64 silicon matches Lean model\"],\"isa_required\":[\"avx2\",\"x86_64\"],\"target\":\"x86_64-linux-sysv\",\"sparse_grades\":{\"exact_cycles_wcet\":42}}",
+      "expected_error_code": "E_SUBSUMPTION_VIOLATED",
+      "legacy_js_hazard": "Out-of-order CPUs (x86_64/aarch64) cannot attach exact_cycles_wcet grades."
+    }
+  ]
+}
