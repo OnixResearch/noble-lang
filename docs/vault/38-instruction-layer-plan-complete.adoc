@@ -1,0 +1,65 @@
+= Noble Instruction-Layer Plan: Complete Implementation Receipts (`dce28382` -> `HEAD`)
+:scope: noble
+:repo: OnixResearch/noble-lang
+:tags: noble, instruction-layer, typed-emitter, validator, semantic-bridge, linked-admission, offline-store, js-removal, vcgen, rewrite-trace, receipts
+:updated: 2026-12-14
+
+== 1. Summary
+
+All seven dependency-ordered steps, both pre-step soundness checks, the optional rewrite-trace experiment, the parallel JavaScript removal track, and the later `@post`/`@inv` NSSA annotation spike from the Noble instruction-layer plan (baseline `dce28382`) are implemented, independently gate-audited, and verified under triple-kernel Lean 4.35 (`nanoda_bin` @ strict 8 MiB stack, `con-ron --verified --jobs=1`, `leanchecker-paranoid --fresh`, axioms `⊆ ["propext", "Classical.choice", "Quot.sound"]`) and live AMD Zen 5 `PROT_NONE` guarded silicon checks.
+
+== 2. Pre-Step Checks
+
+* **Pre-Step Check 1 — Stale-Flag Models (`X86_64FlagSafety.lean`, `docs/flag-model-inventory.md`, `crates/noble-pcc-legacy/tests/stale_flag_controls.rs`, `crates/noble-pcc/tests/option_b_stale_flag_controls.rs`):**
+  - Inventoried every x86-64 semantics model and retained verification/admission route.
+  - Proved exact equivalence with strict flag-clearing semantics (including call-entry and call-return flag clearing and `bswap16Reg`/`rol r16, 8`) across all 4 retained validator-backed flag-keeping models (`X86_64RegAllocSem`, `X86_64RegAllocLinkedSem`, `X86_64CallLinkSem`, `X86_64StoreWorldSem`) — 36 exported theorems verified under cold triple-kernel replay (`nanoda_bin` 8 MiB `4,783` decls, `con-ron --verified` `4,096` decls, `leanchecker-paranoid --fresh` PASS).
+  - Hardened Option B `StoreWorldLinked` statement builder (`crates/noble-pcc/src/release/option_b_stmt_builder.rs`) with a leading `X86_64StoreWorldSem.validateStoreWorldLinked ... = Bool.true` conjunct (live sandbox triple-kernel verified on clean baseline + RFC 8439 ChaCha20, failing closed on unhardened theorems and `cmp; add; sete` tampers), and quarantined `RegAllocLinked` Option B (`E_OPTION_B_REGALLOC_LINKED_STALE_FLAG_QUARANTINED`).
+  - Verified 4/4 real-route stale-flag negative controls (`regalloc_leaf`, `regalloc_linked`, `store_world_linked`, `call_link`).
+* **Pre-Step Check 2 — Store Option B Adapter Quarantine & Split Audit (`tools/noble-iroh-store`, `docs/store-split-audit.md`):**
+  - Quarantined `SubprocessWitnessVerifier` fail-closed (`E_STORE_OPTION_B_ADAPTER_QUARANTINED`) until Step 6 replaced it with real consumer-owned certification.
+
+== 3. Seven Dependency-Ordered Steps
+
+=== Step 1 — Baseline & Outcome Manifest (`crates/noble-ci-gates`, `verification/baseline-manifest.json`)
+* Created `#![forbid(unsafe_code)]`, zero-`#[allow]` `crates/noble-ci-gates` with independent Verus-backed (`noble-pcc-elf-core`) length-framed `PF_X` ELF64 hashing (`elf_hash.rs`), 6-route outcome manifest (`baseline-manifest`: `326` frozen outcomes across `regalloc_leaf`, `regalloc_linked`, `superopt`, `baseline`, `call_emission`, `avx2`), real verifier execution on Verify-stage `must_reject` rules (`unsafe_oob_caller`), Rust port of `pcc-route-coverage` + `pcc-route-binding`, and `.mjs` ratchet (`mjs-ratchet`).
+* Verified 100% byte-identical hash and refusal reproducibility across two clean builds and wired `baseline-manifest-gate` into `.github/workflows/noble-ci.yml`.
+
+=== Step 2 & Step 7A — Typed x86-64 / AVX2 / AVX-512 Emitter Migration (`crates/noble-lower/src/x86_typed.rs`, `docs/emitter-encoding-inventory.md`)
+* Migrated Step 2 pilot (`store_world_regalloc.rs`: `139 -> 0` raw sites) and Step 7A remaining 5 emitters (`store_world_superopt.rs`, `store_world_emit.rs`, `nssa_call_emit.rs`, `avx2_emit.rs`, `literal_find_avx2.rs`: total `369` raw calls + `67` inline hex arrays + `4` static templates `-> 0`) onto raw-free typed instruction enums (`110` distinct concrete forms, ZERO `Raw` constructors, symbolic layout finishing before byte hashing).
+* `baseline-manifest --check`: `326 / 326` outcomes across all 6 routes **100% byte-identical** to Step 1.
+* `X86_64EncodingDiff.lean` + `x86_typed_differential`: `8,383 / 8,383` live Lean 4.35 byte-identical encodings and prefix-decoder roundtrips (`6,457` `RegAllocInst` + `1,926` `SuperoptTypedInst`/VEX-256).
+* Live AMD Zen 5 `PROT_NONE` guarded silicon checks: `>= 28,000` calls (`0` mismatches, `0` SIGSEGV, `0` callee-saved clobbers).
+
+=== Step 3 — Validator Proof Strengthening & Common Evidence / Admission Interface
+* **Lean Validator (`NobleRegionMachine.lean`, `NobleNativeRefine*.lean`, `NobleRegMyers*`, `NobleSupMyers*`, `NobleLitFind*`, `NobleMemFill*`, `fixtures/pilot/mem_fill.nssa`):**
+  - Carried caller-visible `FinalMem` relation (with separate private-frame extent, stack safety, return-slot integrity, and region/frame disjointness) through `validate_run_bound`.
+  - Replaced silent `filterMap compile` drops with strict `compileImageStrict` / `ImageBound` + 6 negative controls (`displaced`, `duplicate`, `undecodable`, `extra_exec`, `loader_mismatch`, `bad_jump`).
+  - Replaced existential fuel with computable inclusive native-instruction bound (`insnBound`, `fragment_to_native_insns_bound`) — ONE shared Myers source bound (`myersSourceBound`) serves both regalloc Myers (128 B spilling frame) and superopt Myers.
+  - Proved writable-output `mem_fill` (`memFillSpec`, `mem_fill_run`) + right-`rax`-wrong-memory mutant and OOB write rejections; all 8 modules passed cold triple-kernel replay (`nanoda_bin` 8 MiB, `con-ron`, `leanchecker-paranoid --fresh`).
+* **Rust TCB Core (`crates/noble-verify-core/src/{evidence,resource_bound,witness_envelope,proof_index,pilot_binding}.rs`, `crates/noble-pcc/tests/step3_evidence_admission.rs`):**
+  - `#![no_std]` zero-POSIX separate `EstablishedProperties`, `ResearchEvidence` vs private-constructor `AdmissionCapability` (mandatory `ProvenBound` across all 4 `ReleaseProfile`s, model-only `NobleRegionMachine` refusal, registered `TrustedBridgeRule`s, `BoundedDomain` refusal, unforgeable `ConsumerAuthorityToken`, Invariant 8 PVH physical placement via `noble-pcc-elf-core`, `#![no_std]` x86-64 fragment decoder + jump-target checker, checked `u64` bound arithmetic + domain/unit/crossing checks, `WitnessEnvelopeV1`, `(artifact_blake3, ClaimKind, spec_id)` `ProofIndex`).
+
+=== Step 4 & Step 7B — Semantic Bridges & Matched Cost Comparisons
+* **`NobleRegionBridge.lean` (`docs/core-model-review.md`):** Reusable simulation theorem `bridge_transfer` from `NobleRegionMachine` to `X86_64RegAllocLinkedSem` / `ExecRALinkedStrictFlags` under 7 explicit invariants (`FlagLivenessInv`, `MemPermInv`, `InitReadInv`, `StackRepInv`, `RetContInv`, `FaultInv`, `ResourceAccInv`), proving all 3 hard instances (flag-sensitive + stale-flag control, spilling leaf for arbitrary `stackMem0 : Mem`, concrete `callRel32`+callee+`ret`) and promoting Step 3's `mem_fill_run` along the connected bridge path (`nanoda_bin` 8 MiB `6,631` decls, `con-ron` `6,004`, `leanchecker-paranoid --fresh` PASS).
+* **`NobleModelMigrations.lean` (`docs/step7-matched-comparison.md`):** Bridged the remaining 3 admitted models one at a time under Step 4's 7 invariants (`X86_64RegAllocSem`, `X86_64StoreWorldSem`, `X86_64CallLinkSem` — 20 exported theorems, `nanoda_bin` 8 MiB `5,298` decls, `con-ron` `4,684`, `leanchecker-paranoid --fresh` PASS). Matched measurement on the exact same `1,917 B` superoptimized Myers image shows `NobleSupMyersComplete` reduces artifact-specific hand lines **75.9x** (`4,172 -> 55`), Lean compile **10.2x** (`141.9 s -> 13.8 s`), and `nanoda_bin` check time **5.4x** (`69.1 s -> 12.8 s`).
+* **Single-Definition-Per-Core-Type CI Gate (`crates/noble-ci-gates/src/lean_dup_check.rs`):** Enforces single ownership across all active core proof modules (`E_LEAN_DUPLICATE_CORE_TYPE`, `0` violations).
+
+=== Step 5 — Consumer-Owned Linked Admission
+* **Lean (`X86_64InclusiveAccounting.lean`, `NobleLeakageContract.lean`):**
+  - Proved inclusive native-instruction accounting (`execRALinkedInclusive_charges_call_child_ret`, `execRALinkedInclusive_corresponds_to_concrete_exec`), instantiated across all 7 built-in callee kinds (`rfc1071_cksum_u8`, `bytes_eq_avx512`, `fnv1a_hash_u8`, etc.), a concrete 2-level nested caller (`outer -> mid -> rfc1071_cksum_u8`), and strict outer-step undercount negative controls (`nanoda_bin` 8 MiB `11,780` decls, `con-ron` `10,820`, `leanchecker-paranoid --fresh` PASS).
+  - Proved compositional leakage contracts (`composed_leakage_sound`) + secret-into-public arg rejection (`nanoda_bin` 8 MiB `3,820` decls, `con-ron` `3,392`, `leanchecker-paranoid --fresh` PASS).
+* **Rust (`crates/noble-verify-core/src/linked_admission.rs`, `crates/noble-pcc/src/release/{option_b_stmt_builder,option_b_sandbox,check}.rs`, `crates/noble-pcc/tests/step5_linked_option_b.rs`):**
+  - Consumer-derived transitive linked dependency graph, 6 hostile-store bindings, call-site leakage non-evasion, nested placement window enforcement, non-empty `callees`/`linkTable` Option B statement builder with exact Merkle-pinned `X86_64StoreWorldSem` decls, and live sandboxed triple-kernel `certify_linked_option_b_from_ssa` on `ipv4_cksum_caller -> rfc1071_cksum_u8` (`311 B`, `con_ron_decls=5122`, `nanoda_stack=8388608`).
+
+=== Step 6 — Offline Store Integration & `refinement_store.rs` Retirement
+* Split `crates/noble-store-core` (zero `iroh`, zero `tokio`, zero networking crates) with live `contract/` + `impl/` storage, text-hash discovery -> exact semantic matching, `AdmissionCapability`-only slot admission preserving all 6 hostile-store bindings, and 3-step `Eligibility -> Preference -> Binding` selection replacing `PerformanceRank::strictly_better_than` in both `core.rs` and `fs_slot.rs`.
+* Removed `u64::MAX` placeholder bounds & gossip exemption and eliminated silent metadata defaults in `.npkg`/`.so` adapters (`ResearchOnly` when certified execution bound or checker metadata is absent); unquarantined Option B adapter strictly via real `noble-witness-check verify-option-b-export --live-replay` consumer certification (`statement_replayed` stays rejected).
+* Retired and deleted `crates/noble-pcc-legacy/src/refinement_store.rs` (moving `ProofScope` to `proof_scope.rs` and updating `docs/tcb-rule-ledger.json` `INV-12`), with all 8 negative controls and offline different-sized swap passing (`noble-store-core` 11/11, `noble-iroh-store` 22/22).
+
+== 4. Optional Experiment, Later Spike & Parallel JavaScript Removal
+
+* **Optional Rewrite-Trace Experiment (`NobleRewriteTrace.lean`, `crates/noble-research/src/rewrite_trace.rs`, `docs/rewrite-trace-experiment.md`):** Proved functional refinement of length-changing peephole rules (`ruleShiftOrToRol`, `ruleShiftByOneCompact`, `ruleAddZeroElim`) + separate sound CT validator on optimized bytes (`validateOptimizedCt_sound`, `nanoda_bin` 8 MiB `3,351` decls, `con-ron` `2,997`, `leanchecker-paranoid --fresh` PASS); content-addressed trace replay passes 32/32 `noble-research` tests (zero e-graphs in `noble-pcc`).
+* **Later Spike — `@post` & `@inv` on NSSA (`crates/noble-ssa-ast`, `crates/noble-ssa`, `NobleNssaVcGen.lean`, `docs/nssa-postcond-spike.md`):** Strictly optional annotations preserving 100% of existing golden hashes + pure-Lean sound VC generator (`vcGen_sound`, zero SMT, `nanoda_bin` 8 MiB `6,584` decls, `con-ron` `5,944`, `leanchecker-paranoid --fresh` PASS) cutting `mem_fill` kernel-specific proof bodies by `-73.2%` to `-75.5%` (`+1.0%` checking decl overhead) to full linked `spec_verified`.
+* **Parallel JavaScript Removal (`docs/identity-canonicalization-protocol.md`, `docs/website-js-closure.json`, `crates/{noble-ci-gates,noble-spec-dossier,noble-tools,noble-workflow-tools}`):** Reduced tracked `.mjs` files from **`662` (`345,342` lines)** to **`29` (`20,817` lines)** — 100% inside the audited website dependency closure (`tools/site.test.mjs` 2/2, 178 expects; `noble-pcc` prod LOC `16,698 <= 16,733`; `check-tcb-hygiene.sh` 12/12 PASS).
+
+Upstream Friction: none

@@ -94,6 +94,7 @@ pub const ACTIVE_CORE_PROOF_FILES: &[&str] = &[
     "NobleLeakageContract.lean",
     "NobleRewriteTrace.lean",
     "NobleNssaVcGen.lean",
+    "NobleModelMigrations.lean",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
