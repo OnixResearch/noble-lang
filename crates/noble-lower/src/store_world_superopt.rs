@@ -29,97 +29,15 @@ use crate::store_world_locations::{
     location_report, EmittedLoop, ImageFacts, LocationReport, SlotLocation,
 };
 use crate::store_world_regalloc::compile_store_world_regalloc;
+use crate::x86_typed::{
+    AluOp, BranchRelaxPolicy, CondCode, DispKind, Gpr, LabelId, MemWidth, RegAllocInst, ShiftOp,
+    SpillDisp, SuperoptTypedInst, TypedAsmProgram, X86ExtEncodeError, Ymm,
+};
 
 /// Data-only schema identifier for untrusted superoptimizer witnesses.
 pub const SUPEROPT_WITNESS_SCHEMA: &str = "noble-store-world-superopt-witness/v1";
 
 static PARITY_RUN_SEQ: AtomicU64 = AtomicU64::new(0);
-
-/// Hardware x86-64 64-bit general-purpose registers (System V AMD64 encoding).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-#[repr(u8)]
-enum Gpr {
-    Rax = 0,
-    Rcx = 1,
-    Rdx = 2,
-    Rbx = 3,
-    Rsp = 4,
-    Rbp = 5,
-    Rsi = 6,
-    Rdi = 7,
-    R8 = 8,
-    R9 = 9,
-    R10 = 10,
-    R11 = 11,
-    R12 = 12,
-    R13 = 13,
-    R14 = 14,
-    R15 = 15,
-}
-
-impl Gpr {
-    const fn enc(self) -> u8 {
-        self as u8
-    }
-
-    const fn low3(self) -> u8 {
-        (self as u8) & 7
-    }
-
-    const fn is_ext(self) -> bool {
-        (self as u8) >= 8
-    }
-
-    const fn is_callee_saved(self) -> bool {
-        matches!(
-            self,
-            Self::Rbx | Self::R12 | Self::R13 | Self::R14 | Self::R15
-        )
-    }
-
-    const fn name(self) -> &'static str {
-        match self {
-            Self::Rax => "rax",
-            Self::Rcx => "rcx",
-            Self::Rdx => "rdx",
-            Self::Rbx => "rbx",
-            Self::Rsp => "rsp",
-            Self::Rbp => "rbp",
-            Self::Rsi => "rsi",
-            Self::Rdi => "rdi",
-            Self::R8 => "r8",
-            Self::R9 => "r9",
-            Self::R10 => "r10",
-            Self::R11 => "r11",
-            Self::R12 => "r12",
-            Self::R13 => "r13",
-            Self::R14 => "r14",
-            Self::R15 => "r15",
-        }
-    }
-}
-
-/// Hardware AVX2 256-bit YMM register index (`ymm0..ymm15`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-enum Ymm {
-    Ymm0 = 0,
-    Ymm1 = 1,
-}
-
-impl Ymm {
-    const fn enc(self) -> u8 {
-        self as u8
-    }
-
-    const fn low3(self) -> u8 {
-        (self as u8) & 7
-    }
-
-    const fn is_ext(self) -> bool {
-        (self as u8) >= 8
-    }
-}
 
 /// Expanded 11-register leaf allocatable pool:
 /// caller-saved `rdi, rsi, r8..r11` first (zero save/restore cost; arg0/arg1 stay in place!),
@@ -363,11 +281,11 @@ impl SlotLoc {
     }
 }
 
-/// A scalar loop's labels, resolved to offsets after assembly.
+/// A scalar loop's symbolic labels, resolved to byte offsets after layout.
 struct LoopLabels {
     ordinal: usize,
-    head: usize,
-    exit: usize,
+    head: LabelId,
+    exit: LabelId,
     iter_slot: usize,
     count_slot: usize,
 }
@@ -2031,10 +1949,8 @@ fn resolve_fused_peephole_temps(
         for (&t, &cnt) in &counts {
             let w = writes.get(&t).copied().unwrap_or(0);
             let r = reads.get(&t).copied().unwrap_or(0);
-            if cnt != w || cnt != r {
-                if eligible.remove(&t) {
-                    changed = true;
-                }
+            if (cnt != w || cnt != r) && eligible.remove(&t) {
+                changed = true;
             }
         }
         if !changed {
@@ -2624,679 +2540,515 @@ fn build_superopt_plan(prog: &StoreWorldSsaProgram) -> Result<SuperoptPlan, Call
 }
 
 // ============================================================================
-// Pass 2: Exact x86-64 + AVX2 VEX Byte Emitters & Short-Branch Relaxer
+// Pass 2: Typed x86-64 + AVX2 VEX Instruction Stream Builders
 // ============================================================================
 
-fn emit_rex(out: &mut Vec<u8>, w: bool, r: bool, x: bool, b: bool, force: bool) {
-    let byte = 0x40
-        | (if w { 8 } else { 0 })
-        | (if r { 4 } else { 0 })
-        | (if x { 2 } else { 0 })
-        | (if b { 1 } else { 0 });
-    if byte != 0x40 || force {
-        out.push(byte);
+fn superopt_encode_err(err: X86ExtEncodeError) -> CallError {
+    let code = match err {
+        X86ExtEncodeError::Base(crate::x86_typed::X86EncodeError::InvalidSpillOffset { .. })
+        | X86ExtEncodeError::Base(crate::x86_typed::X86EncodeError::InvalidSpillDisp8 { .. })
+        | X86ExtEncodeError::Base(crate::x86_typed::X86EncodeError::InvalidSpillDisp32 { .. }) => {
+            "E_SUPEROPT_FRAME_OVERFLOW"
+        }
+        X86ExtEncodeError::Base(crate::x86_typed::X86EncodeError::BranchOutOfRange {
+            width: "rel8",
+            ..
+        }) => "E_SUPEROPT_REL8_RANGE",
+        X86ExtEncodeError::Base(crate::x86_typed::X86EncodeError::BranchOutOfRange { .. }) => {
+            "E_SUPEROPT_REL32_RANGE"
+        }
+        X86ExtEncodeError::Base(crate::x86_typed::X86EncodeError::UndefinedLabel { .. })
+        | X86ExtEncodeError::Base(crate::x86_typed::X86EncodeError::DuplicateLabel { .. }) => {
+            "E_SUPEROPT_LABEL"
+        }
+        _ => "E_SUPEROPT_ENCODE",
+    };
+    CallError::new(code, err.to_string())
+}
+
+fn load_width_to_mem_width(w: LoadWidth) -> MemWidth {
+    match w {
+        LoadWidth::U8 => MemWidth::U8,
+        LoadWidth::U16 => MemWidth::U16,
+        LoadWidth::U32 => MemWidth::U32,
+        LoadWidth::U64 => MemWidth::U64,
     }
 }
 
-fn emit_push(out: &mut Vec<u8>, r: Gpr) {
-    if r.is_ext() {
-        out.push(0x41);
+fn store_width_to_mem_width(w: StoreWidth) -> MemWidth {
+    match w {
+        StoreWidth::U8 => MemWidth::U8,
+        StoreWidth::U16 => MemWidth::U16,
+        StoreWidth::U32 => MemWidth::U32,
+        StoreWidth::U64 => MemWidth::U64,
     }
-    out.push(0x50 | r.low3());
 }
 
-fn emit_pop(out: &mut Vec<u8>, r: Gpr) {
-    if r.is_ext() {
-        out.push(0x41);
-    }
-    out.push(0x58 | r.low3());
+fn emit_push(asm: &mut TypedAsmProgram<SuperoptTypedInst>, r: Gpr) {
+    asm.push(SuperoptTypedInst::Base(RegAllocInst::PushReg(r)));
 }
 
-fn emit_mov_rr(out: &mut Vec<u8>, dst: Gpr, src: Gpr) {
+fn emit_pop(asm: &mut TypedAsmProgram<SuperoptTypedInst>, r: Gpr) {
+    asm.push(SuperoptTypedInst::Base(RegAllocInst::PopReg(r)));
+}
+
+fn emit_mov_rr(asm: &mut TypedAsmProgram<SuperoptTypedInst>, dst: Gpr, src: Gpr) {
     if dst == src {
         return;
     }
-    emit_rex(out, true, src.is_ext(), false, dst.is_ext(), false);
-    out.push(0x89);
-    out.push(0xc0 | (src.low3() << 3) | dst.low3());
+    asm.push(SuperoptTypedInst::Base(RegAllocInst::MovRR { dst, src }));
 }
 
 /// 2–3 byte `mov dst32, src32` (exact `src & 0xFFFFFFFF`, matching `SuperoptInst.mov32ZextRR`).
-fn emit_mov32_zext_rr(out: &mut Vec<u8>, dst: Gpr, src: Gpr) {
-    emit_rex(out, false, src.is_ext(), false, dst.is_ext(), false);
-    out.push(0x89);
-    out.push(0xc0 | (src.low3() << 3) | dst.low3());
+fn emit_mov32_zext_rr(asm: &mut TypedAsmProgram<SuperoptTypedInst>, dst: Gpr, src: Gpr) {
+    asm.push(SuperoptTypedInst::Mov32ZextRR { dst, src });
 }
 
-fn emit_mov_imm(out: &mut Vec<u8>, dst: Gpr, imm: u64, stats: &mut SuperoptPassStats) {
+fn emit_mov_imm(
+    asm: &mut TypedAsmProgram<SuperoptTypedInst>,
+    dst: Gpr,
+    imm: u64,
+    stats: &mut SuperoptPassStats,
+) {
     if imm == 0 {
-        let modrm = 0xc0 | (dst.low3() << 3) | dst.low3();
-        if dst.is_ext() {
-            out.extend_from_slice(&[0x45, 0x31, modrm]);
-        } else {
-            out.extend_from_slice(&[0x31, modrm]);
-        }
+        asm.push(SuperoptTypedInst::Base(RegAllocInst::XorSelf32 { dst }));
         stats.mov32_zext_folded += 1;
     } else if imm <= u32::MAX as u64 {
-        if dst.is_ext() {
-            out.push(0x41);
-        }
-        out.push(0xb8 | dst.low3());
-        out.extend_from_slice(&(imm as u32).to_le_bytes());
+        asm.push(SuperoptTypedInst::Base(RegAllocInst::MovImm32Z {
+            dst,
+            imm: imm as u32,
+        }));
         stats.mov32_zext_folded += 1;
     } else if let Some(s32) = fits_i32(imm) {
-        emit_rex(out, true, false, false, dst.is_ext(), false);
-        out.push(0xc7);
-        out.push(0xc0 | dst.low3());
-        out.extend_from_slice(&s32.to_le_bytes());
+        asm.push(SuperoptTypedInst::Base(RegAllocInst::MovImm32S {
+            dst,
+            imm: s32,
+        }));
     } else {
-        emit_rex(out, true, false, false, dst.is_ext(), false);
-        out.push(0xb8 | dst.low3());
-        out.extend_from_slice(&imm.to_le_bytes());
+        asm.push(SuperoptTypedInst::Base(RegAllocInst::MovImm64 { dst, imm }));
     }
 }
 
-fn emit_sub_rsp(out: &mut Vec<u8>, bytes: usize) -> Result<(), CallError> {
+fn emit_sub_rsp(
+    asm: &mut TypedAsmProgram<SuperoptTypedInst>,
+    bytes: usize,
+) -> Result<(), CallError> {
     if bytes == 0 {
         return Ok(());
     }
     let imm = i32::try_from(bytes)
         .map_err(|_| CallError::new("E_SUPEROPT_FRAME_OVERFLOW", "frame exceeds i32"))?;
-    emit_alu_ri(out, 5, Gpr::Rsp, imm);
+    emit_alu_ri(asm, AluOp::Sub, Gpr::Rsp, imm);
     Ok(())
 }
 
-fn emit_add_rsp(out: &mut Vec<u8>, bytes: usize) -> Result<(), CallError> {
+fn emit_add_rsp(
+    asm: &mut TypedAsmProgram<SuperoptTypedInst>,
+    bytes: usize,
+) -> Result<(), CallError> {
     if bytes == 0 {
         return Ok(());
     }
     let imm = i32::try_from(bytes)
         .map_err(|_| CallError::new("E_SUPEROPT_FRAME_OVERFLOW", "frame exceeds i32"))?;
-    emit_alu_ri(out, 0, Gpr::Rsp, imm);
+    emit_alu_ri(asm, AluOp::Add, Gpr::Rsp, imm);
     Ok(())
 }
 
-fn emit_alu_rr(out: &mut Vec<u8>, opcode: u8, dst: Gpr, src: Gpr) {
-    emit_rex(out, true, src.is_ext(), false, dst.is_ext(), false);
-    out.push(opcode);
-    out.push(0xc0 | (src.low3() << 3) | dst.low3());
+fn emit_alu_rr(asm: &mut TypedAsmProgram<SuperoptTypedInst>, op: AluOp, dst: Gpr, src: Gpr) {
+    asm.push(SuperoptTypedInst::Base(RegAllocInst::AluRR { op, dst, src }));
 }
 
-fn emit_alu_ri(out: &mut Vec<u8>, subop: u8, dst: Gpr, imm: i32) {
-    emit_rex(out, true, false, false, dst.is_ext(), false);
+fn emit_alu_ri(asm: &mut TypedAsmProgram<SuperoptTypedInst>, op: AluOp, dst: Gpr, imm: i32) {
     if let Some(imm8) = fits_i8(imm) {
-        out.push(0x83);
-        out.push(0xc0 | ((subop & 7) << 3) | dst.low3());
-        out.push(imm8 as u8);
+        asm.push(SuperoptTypedInst::Base(RegAllocInst::AluRI8 {
+            op,
+            dst,
+            imm8,
+        }));
     } else {
-        out.push(0x81);
-        out.push(0xc0 | ((subop & 7) << 3) | dst.low3());
-        out.extend_from_slice(&imm.to_le_bytes());
+        asm.push(SuperoptTypedInst::Base(RegAllocInst::AluRI32 {
+            op,
+            dst,
+            imm32: imm,
+        }));
     }
 }
 
-fn emit_imul_rr(out: &mut Vec<u8>, dst: Gpr, src: Gpr) {
-    emit_rex(out, true, dst.is_ext(), false, src.is_ext(), false);
-    out.extend_from_slice(&[0x0f, 0xaf, 0xc0 | (dst.low3() << 3) | src.low3()]);
+fn emit_cmp_rr(asm: &mut TypedAsmProgram<SuperoptTypedInst>, lhs: Gpr, rhs: Gpr) {
+    asm.push(SuperoptTypedInst::Base(RegAllocInst::CmpRR { lhs, rhs }));
+}
+
+fn emit_cmp_ri(asm: &mut TypedAsmProgram<SuperoptTypedInst>, lhs: Gpr, imm: i32) {
+    if let Some(imm8) = fits_i8(imm) {
+        asm.push(SuperoptTypedInst::Base(RegAllocInst::CmpRI8 { lhs, imm8 }));
+    } else {
+        asm.push(SuperoptTypedInst::Base(RegAllocInst::CmpRI32 {
+            lhs,
+            imm32: imm,
+        }));
+    }
+}
+
+fn emit_imul_rr(asm: &mut TypedAsmProgram<SuperoptTypedInst>, dst: Gpr, src: Gpr) {
+    asm.push(SuperoptTypedInst::Base(RegAllocInst::ImulRR { dst, src }));
 }
 
 /// 3-operand `imul dst, src, imm8/imm32` (`SuperoptInst.imulRRI8` / `imulRRI32`).
-fn emit_imul_rri(out: &mut Vec<u8>, dst: Gpr, src: Gpr, imm: i32) {
-    emit_rex(out, true, dst.is_ext(), false, src.is_ext(), false);
+fn emit_imul_rri(asm: &mut TypedAsmProgram<SuperoptTypedInst>, dst: Gpr, src: Gpr, imm: i32) {
     if let Some(imm8) = fits_i8(imm) {
-        out.extend_from_slice(&[0x6b, 0xc0 | (dst.low3() << 3) | src.low3(), imm8 as u8]);
+        asm.push(SuperoptTypedInst::ImulRRI8 { dst, src, imm8 });
     } else {
-        out.extend_from_slice(&[0x69, 0xc0 | (dst.low3() << 3) | src.low3()]);
-        out.extend_from_slice(&imm.to_le_bytes());
+        asm.push(SuperoptTypedInst::ImulRRI32 {
+            dst,
+            src,
+            imm32: imm,
+        });
     }
 }
 
-fn emit_shift_cl(out: &mut Vec<u8>, is_shr: bool, dst: Gpr) {
-    emit_rex(out, true, false, false, dst.is_ext(), false);
-    out.push(0xd3);
-    out.push((if is_shr { 0xe8 } else { 0xe0 }) | dst.low3());
+fn emit_shift_cl(asm: &mut TypedAsmProgram<SuperoptTypedInst>, is_shr: bool, dst: Gpr) {
+    let op = if is_shr { ShiftOp::Shr } else { ShiftOp::Shl };
+    asm.push(SuperoptTypedInst::Base(RegAllocInst::ShiftCl { op, dst }));
 }
 
 /// Compact `shl/shr dst, imm8` (`REX.W D1` 3-byte form for 1, `REX.W C1` 4-byte form for 2..63).
-fn emit_shift_imm(out: &mut Vec<u8>, is_shr: bool, dst: Gpr, shamt: u8) {
+fn emit_shift_imm(asm: &mut TypedAsmProgram<SuperoptTypedInst>, is_shr: bool, dst: Gpr, shamt: u8) {
     let sh = shamt & 63;
     if sh == 0 {
         return;
     }
-    emit_rex(out, true, false, false, dst.is_ext(), false);
-    let modrm = (if is_shr { 0xe8 } else { 0xe0 }) | dst.low3();
+    let op = if is_shr { ShiftOp::Shr } else { ShiftOp::Shl };
     if sh == 1 {
-        out.extend_from_slice(&[0xd1, modrm]);
+        asm.push(SuperoptTypedInst::Base(RegAllocInst::ShiftOne { op, dst }));
     } else {
-        out.extend_from_slice(&[0xc1, modrm, sh]);
+        asm.push(SuperoptTypedInst::Base(RegAllocInst::ShiftImm8 {
+            op,
+            dst,
+            shamt: sh,
+        }));
     }
 }
 
 /// Hardware 64-bit rotate left (`rol dst64, imm8`; uses 3-byte `rol dst64, 1` for 1 and
 /// 3-byte `ror dst64, 1` for 63).
-fn emit_rol64_imm(out: &mut Vec<u8>, dst: Gpr, shamt: u8) {
+fn emit_rol64_imm(asm: &mut TypedAsmProgram<SuperoptTypedInst>, dst: Gpr, shamt: u8) {
     let sh = shamt & 63;
     if sh == 0 {
         return;
     }
-    emit_rex(out, true, false, false, dst.is_ext(), false);
     if sh == 1 {
-        out.extend_from_slice(&[0xd1, 0xc0 | dst.low3()]);
+        asm.push(SuperoptTypedInst::Rol64One(dst));
     } else if sh == 63 {
-        out.extend_from_slice(&[0xd1, 0xc8 | dst.low3()]);
+        asm.push(SuperoptTypedInst::Ror64One(dst));
     } else {
-        out.extend_from_slice(&[0xc1, 0xc0 | dst.low3(), sh]);
+        asm.push(SuperoptTypedInst::Rol64Imm8 { dst, shamt: sh });
     }
 }
 
 /// Hardware 64-bit variable rotate left (`rol dst64, cl`: `REX.W D3 /0`).
-fn emit_rol64_cl(out: &mut Vec<u8>, dst: Gpr) {
-    emit_rex(out, true, false, false, dst.is_ext(), false);
-    out.extend_from_slice(&[0xd3, 0xc0 | dst.low3()]);
+fn emit_rol64_cl(asm: &mut TypedAsmProgram<SuperoptTypedInst>, dst: Gpr) {
+    asm.push(SuperoptTypedInst::Rol64Cl(dst));
 }
 
 /// Hardware 32-bit rotate left (`rol dst32, imm8`; uses 2–3 byte `rol dst32, 1` for 1 and
 /// `ror dst32, 1` for 31). Requires `1 <= (shamt & 31) <= 31`, which ALWAYS writes the 32-bit
 /// register and zero-extends bits `[32..63]` to 0 on x86-64.
-fn emit_rol32_imm(out: &mut Vec<u8>, dst: Gpr, shamt: u8) {
+fn emit_rol32_imm(asm: &mut TypedAsmProgram<SuperoptTypedInst>, dst: Gpr, shamt: u8) {
     let sh = shamt & 31;
     if sh == 0 {
-        emit_mov32_zext_rr(out, dst, dst);
+        emit_mov32_zext_rr(asm, dst, dst);
         return;
     }
-    emit_rex(out, false, false, false, dst.is_ext(), false);
     if sh == 1 {
-        out.extend_from_slice(&[0xd1, 0xc0 | dst.low3()]);
+        asm.push(SuperoptTypedInst::Rol32One(dst));
     } else if sh == 31 {
-        out.extend_from_slice(&[0xd1, 0xc8 | dst.low3()]);
+        asm.push(SuperoptTypedInst::Ror32One(dst));
     } else {
-        out.extend_from_slice(&[0xc1, 0xc0 | dst.low3(), sh]);
+        asm.push(SuperoptTypedInst::Rol32Imm8 { dst, shamt: sh });
     }
 }
 
 /// 2–3 byte 32-bit GPR ALU op (`add/sub/and/or/xor dst32, src32`), zero-extending bits `[32..63]` to 0.
-fn emit_alu32_rr(out: &mut Vec<u8>, opcode: u8, dst: Gpr, src: Gpr) {
-    emit_rex(out, false, src.is_ext(), false, dst.is_ext(), false);
-    out.push(opcode);
-    out.push(0xc0 | (src.low3() << 3) | dst.low3());
+fn emit_alu32_rr(asm: &mut TypedAsmProgram<SuperoptTypedInst>, op: AluOp, dst: Gpr, src: Gpr) {
+    asm.push(SuperoptTypedInst::Alu32RR { op, dst, src });
 }
 
 /// 3–6 byte 32-bit GPR immediate ALU op (`add/sub/and/or/xor dst32, imm8/imm32`), zero-extending to 64 bits.
-fn emit_alu32_ri(out: &mut Vec<u8>, subop: u8, dst: Gpr, imm: i32) {
-    emit_rex(out, false, false, false, dst.is_ext(), false);
+fn emit_alu32_ri(asm: &mut TypedAsmProgram<SuperoptTypedInst>, op: AluOp, dst: Gpr, imm: i32) {
     if let Some(imm8) = fits_i8(imm) {
-        out.push(0x83);
-        out.push(0xc0 | ((subop & 7) << 3) | dst.low3());
-        out.push(imm8 as u8);
+        asm.push(SuperoptTypedInst::Alu32RI8 { op, dst, imm8 });
     } else {
-        out.push(0x81);
-        out.push(0xc0 | ((subop & 7) << 3) | dst.low3());
-        out.extend_from_slice(&imm.to_le_bytes());
+        asm.push(SuperoptTypedInst::Alu32RI32 {
+            op,
+            dst,
+            imm32: imm,
+        });
     }
 }
 
 /// 3-operand 32-bit `imul dst32, src32, imm8/imm32` (exact `(src * imm32) & 0xFFFFFFFF`), zero-extending to 64 bits.
-fn emit_imul32_rri(out: &mut Vec<u8>, dst: Gpr, src: Gpr, imm: i32) {
-    emit_rex(out, false, dst.is_ext(), false, src.is_ext(), false);
+fn emit_imul32_rri(asm: &mut TypedAsmProgram<SuperoptTypedInst>, dst: Gpr, src: Gpr, imm: i32) {
     if let Some(imm8) = fits_i8(imm) {
-        out.extend_from_slice(&[0x6b, 0xc0 | (dst.low3() << 3) | src.low3(), imm8 as u8]);
+        asm.push(SuperoptTypedInst::Imul32RRI8 { dst, src, imm8 });
     } else {
-        out.extend_from_slice(&[0x69, 0xc0 | (dst.low3() << 3) | src.low3()]);
-        out.extend_from_slice(&imm.to_le_bytes());
+        asm.push(SuperoptTypedInst::Imul32RRI32 {
+            dst,
+            src,
+            imm32: imm,
+        });
     }
 }
 
-fn emit_test_rr(out: &mut Vec<u8>, reg: Gpr) {
-    emit_rex(out, true, reg.is_ext(), false, reg.is_ext(), false);
-    out.extend_from_slice(&[0x85, 0xc0 | (reg.low3() << 3) | reg.low3()]);
+fn emit_test_rr(asm: &mut TypedAsmProgram<SuperoptTypedInst>, reg: Gpr) {
+    asm.push(SuperoptTypedInst::Base(RegAllocInst::TestSelf(reg)));
 }
 
-fn emit_inc_r(out: &mut Vec<u8>, reg: Gpr) {
-    emit_rex(out, true, false, false, reg.is_ext(), false);
-    out.extend_from_slice(&[0xff, 0xc0 | reg.low3()]);
+fn emit_inc_r(asm: &mut TypedAsmProgram<SuperoptTypedInst>, reg: Gpr) {
+    asm.push(SuperoptTypedInst::Base(RegAllocInst::IncReg(reg)));
 }
 
-fn emit_setcc_to_reg(out: &mut Vec<u8>, setcc_op2: u8, dst: Gpr) {
-    out.extend_from_slice(&[0x0f, setcc_op2, 0xc0]);
-    emit_rex(out, false, dst.is_ext(), false, false, false);
-    out.extend_from_slice(&[0x0f, 0xb6, 0xc0 | (dst.low3() << 3)]);
+fn emit_setcc_to_reg(asm: &mut TypedAsmProgram<SuperoptTypedInst>, cc: CondCode, dst: Gpr) {
+    asm.push(SuperoptTypedInst::Base(RegAllocInst::SetccAl(cc)));
+    asm.push(SuperoptTypedInst::Base(RegAllocInst::MovzxAl { dst }));
 }
 
-fn emit_mem_modrm_sib_disp(
-    out: &mut Vec<u8>,
-    reg_low3: u8,
+/// 3-operand `lea dst, [base + index + disp]` (`SuperoptInst.leaDisp` when `index = None`).
+fn emit_lea(
+    asm: &mut TypedAsmProgram<SuperoptTypedInst>,
+    dst: Gpr,
     base: Gpr,
     index: Option<Gpr>,
     disp: i32,
 ) {
-    let reg_bits = (reg_low3 & 7) << 3;
-    let need_disp0 = base.low3() == 5 && disp == 0;
-    let (mod_bits, disp_len): (u8, usize) = if disp == 0 && !need_disp0 {
-        (0x00, 0)
-    } else if fits_i8(disp).is_some() {
-        (0x40, 1)
-    } else {
-        (0x80, 4)
-    };
+    let disp_kind = DispKind::shortest_for_base(base, disp);
     match index {
-        Some(idx) => {
-            out.push(mod_bits | reg_bits | 4);
-            out.push((idx.low3() << 3) | base.low3());
-        }
-        None => {
-            if base.low3() == 4 {
-                out.push(mod_bits | reg_bits | 4);
-                out.push(0x24);
-            } else {
-                out.push(mod_bits | reg_bits | base.low3());
-            }
-        }
-    }
-    match disp_len {
-        0 => {}
-        1 => out.push((disp as i8) as u8),
-        4 => out.extend_from_slice(&disp.to_le_bytes()),
-        _ => unreachable!(),
+        None => asm.push(SuperoptTypedInst::LeaDisp {
+            dst,
+            base,
+            disp: disp_kind,
+        }),
+        Some(idx) => asm.push(SuperoptTypedInst::LeaIdxDisp {
+            dst,
+            base,
+            idx,
+            disp: disp_kind,
+        }),
     }
 }
 
-/// 3-operand `lea dst, [base + index + disp]` (`SuperoptInst.leaDisp` when `index = None`).
-fn emit_lea(out: &mut Vec<u8>, dst: Gpr, base: Gpr, index: Option<Gpr>, disp: i32) {
-    let x = index.is_some_and(Gpr::is_ext);
-    emit_rex(out, true, dst.is_ext(), x, base.is_ext(), false);
-    out.push(0x8d);
-    emit_mem_modrm_sib_disp(out, dst.low3(), base, index, disp);
-}
-
-fn emit_load_stack(out: &mut Vec<u8>, dst: Gpr, off: u32) -> Result<(), CallError> {
-    let disp = i32::try_from(off)
-        .ok()
-        .and_then(i32::checked_neg)
-        .ok_or_else(|| CallError::new("E_SUPEROPT_FRAME_OVERFLOW", "spill offset exceeds i32"))?;
-    emit_rex(out, true, dst.is_ext(), false, false, false);
-    out.push(0x8b);
-    emit_mem_modrm_sib_disp(out, dst.low3(), Gpr::Rbp, None, disp);
+fn emit_load_stack(
+    asm: &mut TypedAsmProgram<SuperoptTypedInst>,
+    dst: Gpr,
+    off: u32,
+) -> Result<(), CallError> {
+    let inst = RegAllocInst::load_spill_for_offset(dst, off)
+        .map_err(|e| superopt_encode_err(X86ExtEncodeError::Base(e)))?;
+    asm.push(SuperoptTypedInst::Base(inst));
     Ok(())
 }
 
-fn emit_store_stack(out: &mut Vec<u8>, off: u32, src: Gpr) -> Result<(), CallError> {
-    let disp = i32::try_from(off)
-        .ok()
-        .and_then(i32::checked_neg)
-        .ok_or_else(|| CallError::new("E_SUPEROPT_FRAME_OVERFLOW", "spill offset exceeds i32"))?;
-    emit_rex(out, true, src.is_ext(), false, false, false);
-    out.push(0x89);
-    emit_mem_modrm_sib_disp(out, src.low3(), Gpr::Rbp, None, disp);
+fn emit_store_stack(
+    asm: &mut TypedAsmProgram<SuperoptTypedInst>,
+    off: u32,
+    src: Gpr,
+) -> Result<(), CallError> {
+    let inst = RegAllocInst::store_spill_for_offset(off, src)
+        .map_err(|e| superopt_encode_err(X86ExtEncodeError::Base(e)))?;
+    asm.push(SuperoptTypedInst::Base(inst));
     Ok(())
 }
 
-fn emit_cmp_stack_imm(out: &mut Vec<u8>, off: u32, imm: i32) -> Result<(), CallError> {
-    let disp = i32::try_from(off)
-        .ok()
-        .and_then(i32::checked_neg)
-        .ok_or_else(|| CallError::new("E_SUPEROPT_FRAME_OVERFLOW", "spill offset exceeds i32"))?;
-    emit_rex(out, true, false, false, false, false);
+fn emit_cmp_stack_imm(
+    asm: &mut TypedAsmProgram<SuperoptTypedInst>,
+    off: u32,
+    imm: i32,
+) -> Result<(), CallError> {
+    let disp = SpillDisp::from_offset(off)
+        .map_err(|e| superopt_encode_err(X86ExtEncodeError::Base(e)))?;
     if let Some(imm8) = fits_i8(imm) {
-        out.push(0x83);
-        emit_mem_modrm_sib_disp(out, 7, Gpr::Rbp, None, disp);
-        out.push(imm8 as u8);
+        asm.push(SuperoptTypedInst::Base(RegAllocInst::CmpSpillImm8 {
+            disp,
+            imm8,
+        }));
     } else {
-        out.push(0x81);
-        emit_mem_modrm_sib_disp(out, 7, Gpr::Rbp, None, disp);
-        out.extend_from_slice(&imm.to_le_bytes());
+        asm.push(SuperoptTypedInst::Base(RegAllocInst::CmpSpillImm32 {
+            disp,
+            imm32: imm,
+        }));
     }
     Ok(())
 }
 
 fn emit_mem_load(
-    out: &mut Vec<u8>,
+    asm: &mut TypedAsmProgram<SuperoptTypedInst>,
     width: LoadWidth,
     dst: Gpr,
     base: Gpr,
     index: Option<Gpr>,
     disp: i32,
 ) {
-    let x = index.is_some_and(Gpr::is_ext);
-    match width {
-        LoadWidth::U8 => {
-            emit_rex(out, false, dst.is_ext(), x, base.is_ext(), false);
-            out.extend_from_slice(&[0x0f, 0xb6]);
-            emit_mem_modrm_sib_disp(out, dst.low3(), base, index, disp);
-        }
-        LoadWidth::U16 => {
-            emit_rex(out, false, dst.is_ext(), x, base.is_ext(), false);
-            out.extend_from_slice(&[0x0f, 0xb7]);
-            emit_mem_modrm_sib_disp(out, dst.low3(), base, index, disp);
-        }
-        LoadWidth::U32 => {
-            emit_rex(out, false, dst.is_ext(), x, base.is_ext(), false);
-            out.push(0x8b);
-            emit_mem_modrm_sib_disp(out, dst.low3(), base, index, disp);
-        }
-        LoadWidth::U64 => {
-            emit_rex(out, true, dst.is_ext(), x, base.is_ext(), false);
-            out.push(0x8b);
-            emit_mem_modrm_sib_disp(out, dst.low3(), base, index, disp);
-        }
+    let w = load_width_to_mem_width(width);
+    let disp_kind = DispKind::shortest_for_base(base, disp);
+    match index {
+        None => asm.push(SuperoptTypedInst::Base(RegAllocInst::LoadMemDisp {
+            width: w,
+            dst,
+            base,
+            disp: disp_kind,
+        })),
+        Some(idx) => asm.push(SuperoptTypedInst::LoadMemIdxDisp {
+            width: w,
+            dst,
+            base,
+            idx,
+            disp: disp_kind,
+        }),
     }
 }
 
 fn emit_mem_store(
-    out: &mut Vec<u8>,
+    asm: &mut TypedAsmProgram<SuperoptTypedInst>,
     width: StoreWidth,
     src: Gpr,
     base: Gpr,
     index: Option<Gpr>,
     disp: i32,
 ) {
-    let x = index.is_some_and(Gpr::is_ext);
-    match width {
-        StoreWidth::U8 => {
-            let force_rex = src.enc() >= 4;
-            emit_rex(out, false, src.is_ext(), x, base.is_ext(), force_rex);
-            out.push(0x88);
-            emit_mem_modrm_sib_disp(out, src.low3(), base, index, disp);
-        }
-        StoreWidth::U16 => {
-            out.push(0x66);
-            emit_rex(out, false, src.is_ext(), x, base.is_ext(), false);
-            out.push(0x89);
-            emit_mem_modrm_sib_disp(out, src.low3(), base, index, disp);
-        }
-        StoreWidth::U32 => {
-            emit_rex(out, false, src.is_ext(), x, base.is_ext(), false);
-            out.push(0x89);
-            emit_mem_modrm_sib_disp(out, src.low3(), base, index, disp);
-        }
-        StoreWidth::U64 => {
-            emit_rex(out, true, src.is_ext(), x, base.is_ext(), false);
-            out.push(0x89);
-            emit_mem_modrm_sib_disp(out, src.low3(), base, index, disp);
-        }
+    let w = store_width_to_mem_width(width);
+    let disp_kind = DispKind::shortest_for_base(base, disp);
+    match index {
+        None => asm.push(SuperoptTypedInst::Base(RegAllocInst::StoreMemDisp {
+            width: w,
+            base,
+            disp: disp_kind,
+            src,
+        })),
+        Some(idx) => asm.push(SuperoptTypedInst::StoreMemIdxDisp {
+            width: w,
+            base,
+            idx,
+            disp: disp_kind,
+            src,
+        }),
     }
 }
 
-fn emit_bswap_load(out: &mut Vec<u8>, width: LoadWidth, reg: Gpr) {
+fn emit_bswap_load(asm: &mut TypedAsmProgram<SuperoptTypedInst>, width: LoadWidth, reg: Gpr) {
     match width {
         LoadWidth::U8 => {}
-        LoadWidth::U16 => {
-            out.push(0x66);
-            emit_rex(out, false, false, false, reg.is_ext(), false);
-            out.extend_from_slice(&[0xc1, 0xc0 | reg.low3(), 0x08]);
-        }
-        LoadWidth::U32 => {
-            emit_rex(out, false, false, false, reg.is_ext(), false);
-            out.extend_from_slice(&[0x0f, 0xc8 | reg.low3()]);
-        }
-        LoadWidth::U64 => {
-            emit_rex(out, true, false, false, reg.is_ext(), false);
-            out.extend_from_slice(&[0x0f, 0xc8 | reg.low3()]);
-        }
+        LoadWidth::U16 => asm.push(SuperoptTypedInst::Base(RegAllocInst::Bswap16Reg(reg))),
+        LoadWidth::U32 => asm.push(SuperoptTypedInst::Base(RegAllocInst::Bswap32Reg(reg))),
+        LoadWidth::U64 => asm.push(SuperoptTypedInst::Base(RegAllocInst::Bswap64Reg(reg))),
     }
 }
 
-fn emit_bswap_store_rax(out: &mut Vec<u8>, width: StoreWidth) {
+fn emit_bswap_store_rax(asm: &mut TypedAsmProgram<SuperoptTypedInst>, width: StoreWidth) {
     match width {
         StoreWidth::U8 => {}
-        StoreWidth::U16 => out.extend_from_slice(&[0x66, 0xc1, 0xc0, 0x08]),
-        StoreWidth::U32 => out.extend_from_slice(&[0x0f, 0xc8]),
-        StoreWidth::U64 => out.extend_from_slice(&[0x48, 0x0f, 0xc8]),
+        StoreWidth::U16 => asm.push(SuperoptTypedInst::Base(RegAllocInst::Bswap16Reg(Gpr::Rax))),
+        StoreWidth::U32 => asm.push(SuperoptTypedInst::Base(RegAllocInst::Bswap32Reg(Gpr::Rax))),
+        StoreWidth::U64 => asm.push(SuperoptTypedInst::Base(RegAllocInst::Bswap64Reg(Gpr::Rax))),
     }
 }
 
-// --- Exact AVX2 VEX 2-byte (`0xC5`) / 3-byte (`0xC4`) Emitters ---
+// --- Typed AVX2 VEX-256 Instruction Stream Emitters ---
 // Matches `X86_64RegAllocSuperoptSem.encodeVex256` / `encodeSuperoptInst` bit-for-bit!
 
-fn emit_vex256(out: &mut Vec<u8>, r_ext: bool, x_ext: bool, b_ext: bool, vvvv: u8, pp: u8) {
-    let vvvv_inv = 0x0f - (vvvv & 0x0f);
-    let b2 = (vvvv_inv << 3) | 0x04 | (pp & 0x03);
-    if !x_ext && !b_ext {
-        out.push(0xc5);
-        out.push((if r_ext { 0x00 } else { 0x80 }) | b2);
-    } else {
-        let b1 = (if r_ext { 0x00 } else { 0x80 })
-            | (if x_ext { 0x00 } else { 0x40 })
-            | (if b_ext { 0x00 } else { 0x20 })
-            | 0x01;
-        out.extend_from_slice(&[0xc4, b1, b2]);
-    }
-}
-
-fn emit_vmovdqu_load(out: &mut Vec<u8>, dst: Ymm, base: Gpr, disp: i32, stats: &mut SuperoptPassStats) {
-    emit_vex256(out, dst.is_ext(), false, base.is_ext(), 0, 0x02);
-    out.push(0x6f);
-    emit_mem_modrm_sib_disp(out, dst.low3(), base, None, disp);
+fn emit_vmovdqu_load(
+    asm: &mut TypedAsmProgram<SuperoptTypedInst>,
+    dst: Ymm,
+    base: Gpr,
+    disp: i32,
+    stats: &mut SuperoptPassStats,
+) {
+    asm.push(SuperoptTypedInst::VmovdquLoad {
+        dst,
+        base,
+        disp: DispKind::shortest_for_base(base, disp),
+    });
     stats.avx2_instructions_emitted += 1;
 }
 
-fn emit_vmovdqu_store(out: &mut Vec<u8>, base: Gpr, disp: i32, src: Ymm, stats: &mut SuperoptPassStats) {
-    emit_vex256(out, src.is_ext(), false, base.is_ext(), 0, 0x02);
-    out.push(0x7f);
-    emit_mem_modrm_sib_disp(out, src.low3(), base, None, disp);
+fn emit_vmovdqu_store(
+    asm: &mut TypedAsmProgram<SuperoptTypedInst>,
+    base: Gpr,
+    disp: i32,
+    src: Ymm,
+    stats: &mut SuperoptPassStats,
+) {
+    asm.push(SuperoptTypedInst::VmovdquStore {
+        base,
+        disp: DispKind::shortest_for_base(base, disp),
+        src,
+    });
     stats.avx2_instructions_emitted += 1;
 }
 
-fn emit_vpxor(out: &mut Vec<u8>, dst: Ymm, src1: Ymm, src2: Ymm, stats: &mut SuperoptPassStats) {
-    emit_vex256(out, dst.is_ext(), false, src2.is_ext(), src1.enc(), 0x01);
-    out.extend_from_slice(&[0xef, 0xc0 | (dst.low3() << 3) | src2.low3()]);
+fn emit_vpxor(
+    asm: &mut TypedAsmProgram<SuperoptTypedInst>,
+    dst: Ymm,
+    src1: Ymm,
+    src2: Ymm,
+    stats: &mut SuperoptPassStats,
+) {
+    asm.push(SuperoptTypedInst::Vpxor { dst, src1, src2 });
     stats.avx2_instructions_emitted += 1;
 }
 
-fn emit_vpaddd(out: &mut Vec<u8>, dst: Ymm, src1: Ymm, src2: Ymm, stats: &mut SuperoptPassStats) {
-    emit_vex256(out, dst.is_ext(), false, src2.is_ext(), src1.enc(), 0x01);
-    out.extend_from_slice(&[0xfe, 0xc0 | (dst.low3() << 3) | src2.low3()]);
+fn emit_vpaddd(
+    asm: &mut TypedAsmProgram<SuperoptTypedInst>,
+    dst: Ymm,
+    src1: Ymm,
+    src2: Ymm,
+    stats: &mut SuperoptPassStats,
+) {
+    asm.push(SuperoptTypedInst::Vpaddd { dst, src1, src2 });
     stats.avx2_instructions_emitted += 1;
 }
 
-fn emit_vzeroupper(out: &mut Vec<u8>, stats: &mut SuperoptPassStats) {
-    out.extend_from_slice(&[0xc5, 0xf8, 0x77]);
+fn emit_vzeroupper(
+    asm: &mut TypedAsmProgram<SuperoptTypedInst>,
+    stats: &mut SuperoptPassStats,
+) {
+    asm.push(SuperoptTypedInst::Vzeroupper);
     stats.avx2_instructions_emitted += 1;
 }
 
-fn cmp_setcc_op2_swapped(op: ScalarBinOp, swapped: bool) -> u8 {
+fn cmp_cc_swapped(op: ScalarBinOp, swapped: bool) -> CondCode {
     match (op, swapped) {
-        (ScalarBinOp::Eq, _) => 0x94,
-        (ScalarBinOp::Ne, _) => 0x95,
-        (ScalarBinOp::Ult, false) => 0x92,
-        (ScalarBinOp::Ult, true) => 0x97, // rhs >_u lhs
-        (ScalarBinOp::Ule, false) => 0x96,
-        (ScalarBinOp::Ule, true) => 0x93, // rhs >=_u lhs
-        (ScalarBinOp::Slt, false) => 0x9c,
-        (ScalarBinOp::Slt, true) => 0x9f, // rhs >_s lhs
-        (ScalarBinOp::Sle, false) => 0x9e,
-        (ScalarBinOp::Sle, true) => 0x9d, // rhs >=_s lhs
+        (ScalarBinOp::Eq, _) => CondCode::Eq,
+        (ScalarBinOp::Ne, _) => CondCode::Ne,
+        (ScalarBinOp::Ult, false) => CondCode::Ult,
+        (ScalarBinOp::Ult, true) => CondCode::Ugt, // rhs >_u lhs
+        (ScalarBinOp::Ule, false) => CondCode::Ule,
+        (ScalarBinOp::Ule, true) => CondCode::Uge, // rhs >=_u lhs
+        (ScalarBinOp::Slt, false) => CondCode::Slt,
+        (ScalarBinOp::Slt, true) => CondCode::Sgt, // rhs >_s lhs
+        (ScalarBinOp::Sle, false) => CondCode::Sle,
+        (ScalarBinOp::Sle, true) => CondCode::Sge, // rhs >=_s lhs
         _ => unreachable!(),
     }
 }
 
-fn cmp_jcc_op2_swapped(op: ScalarBinOp, swapped: bool, jump_if_true: bool) -> u8 {
-    let jcc_true = cmp_setcc_op2_swapped(op, swapped) - 0x10;
-    if jump_if_true {
-        jcc_true
-    } else {
-        jcc_true ^ 1
+fn invert_cc(cc: CondCode) -> CondCode {
+    match cc {
+        CondCode::Eq => CondCode::Ne,
+        CondCode::Ne => CondCode::Eq,
+        CondCode::Ult => CondCode::Uge,
+        CondCode::Uge => CondCode::Ult,
+        CondCode::Ule => CondCode::Ugt,
+        CondCode::Ugt => CondCode::Ule,
+        CondCode::Slt => CondCode::Sge,
+        CondCode::Sge => CondCode::Slt,
+        CondCode::Sle => CondCode::Sgt,
+        CondCode::Sgt => CondCode::Sle,
     }
 }
 
-/// Label-aware code chunk stream enabling exact 2-pass `rel8` / `rel32` branch relaxation!
-#[derive(Clone, Debug)]
-enum CodeItem {
-    Bytes(Vec<u8>),
-    Label(usize),
-    /// Conditional jump (`op2` in `0x80..=0x8f`; short `rel8` opcode is `op2 - 0x10`).
-    Jcc { op2: u8, target: usize },
-    /// Unconditional jump (`0xEB rel8` or `0xE9 rel32`).
-    Jmp { target: usize },
-    /// Marker recording the start/end byte range of a vectorized SIMD site.
-    SimdMarkStart(usize),
-    SimdMarkEnd(usize),
-}
-
-struct SuperoptCodeStream {
-    items: Vec<CodeItem>,
-    cur: Vec<u8>,
-    next_label: usize,
-}
-
-impl SuperoptCodeStream {
-    fn new() -> Self {
-        Self {
-            items: Vec::with_capacity(256),
-            cur: Vec::with_capacity(256),
-            next_label: 0,
-        }
-    }
-
-    fn flush(&mut self) {
-        if !self.cur.is_empty() {
-            let bytes = std::mem::take(&mut self.cur);
-            self.items.push(CodeItem::Bytes(bytes));
-        }
-    }
-
-    fn new_label(&mut self) -> usize {
-        let id = self.next_label;
-        self.next_label += 1;
-        id
-    }
-
-    fn bind_label(&mut self, label: usize) {
-        self.flush();
-        self.items.push(CodeItem::Label(label));
-    }
-
-    fn emit_jcc(&mut self, op2: u8, target: usize) {
-        self.flush();
-        self.items.push(CodeItem::Jcc { op2, target });
-    }
-
-    fn emit_jmp(&mut self, target: usize) {
-        self.flush();
-        self.items.push(CodeItem::Jmp { target });
-    }
-
-    fn mark_simd_start(&mut self, site_idx: usize) {
-        self.flush();
-        self.items.push(CodeItem::SimdMarkStart(site_idx));
-    }
-
-    fn mark_simd_end(&mut self, site_idx: usize) {
-        self.flush();
-        self.items.push(CodeItem::SimdMarkEnd(site_idx));
-    }
-
-    /// Assemble with exact iterative `rel8`/`rel32` branch relaxation!
-    /// The text bytes and the offset of every label.
-    fn assemble(
-        mut self,
-        simd_sites: &mut [SuperoptSimdSite],
-        stats: &mut SuperoptPassStats,
-    ) -> Result<(Vec<u8>, Vec<usize>), CallError> {
-        self.flush();
-        let n_items = self.items.len();
-        // Start optimistically with short 2-byte branches and widen any out-of-range branch monotonically
-        // until fixed point (guaranteed to terminate in <= n_items iterations!).
-        let mut is_short = vec![true; n_items];
-        let mut label_offsets = vec![0usize; self.next_label];
-
-        loop {
-            let mut pc = 0usize;
-            for (idx, item) in self.items.iter().enumerate() {
-                match item {
-                    CodeItem::Bytes(b) => pc += b.len(),
-                    CodeItem::Label(l) => label_offsets[*l] = pc,
-                    CodeItem::Jcc { .. } => pc += if is_short[idx] { 2 } else { 6 },
-                    CodeItem::Jmp { .. } => pc += if is_short[idx] { 2 } else { 5 },
-                    CodeItem::SimdMarkStart(_) | CodeItem::SimdMarkEnd(_) => {}
-                }
-            }
-
-            let mut changed = false;
-            pc = 0;
-            for (idx, item) in self.items.iter().enumerate() {
-                match item {
-                    CodeItem::Bytes(b) => pc += b.len(),
-                    CodeItem::Label(_) | CodeItem::SimdMarkStart(_) | CodeItem::SimdMarkEnd(_) => {}
-                    CodeItem::Jcc { target, .. } => {
-                        let len = if is_short[idx] { 2 } else { 6 };
-                        let rel = (label_offsets[*target] as i64) - ((pc + len) as i64);
-                        if is_short[idx] && i8::try_from(rel).is_err() {
-                            is_short[idx] = false;
-                            changed = true;
-                        }
-                        pc += len;
-                    }
-                    CodeItem::Jmp { target } => {
-                        let len = if is_short[idx] { 2 } else { 5 };
-                        let rel = (label_offsets[*target] as i64) - ((pc + len) as i64);
-                        if is_short[idx] && i8::try_from(rel).is_err() {
-                            is_short[idx] = false;
-                            changed = true;
-                        }
-                        pc += len;
-                    }
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
-
-        let mut out = Vec::with_capacity(512);
-        for (idx, item) in self.items.iter().enumerate() {
-            match item {
-                CodeItem::Bytes(b) => out.extend_from_slice(b),
-                CodeItem::Label(_) => {}
-                CodeItem::SimdMarkStart(si) => {
-                    if let Some(site) = simd_sites.get_mut(*si) {
-                        site.byte_offset = out.len();
-                    }
-                }
-                CodeItem::SimdMarkEnd(si) => {
-                    if let Some(site) = simd_sites.get_mut(*si) {
-                        site.byte_len = out.len().saturating_sub(site.byte_offset);
-                    }
-                }
-                CodeItem::Jcc { op2, target } => {
-                    if is_short[idx] {
-                        let rel = (label_offsets[*target] as i64) - ((out.len() + 2) as i64);
-                        let rel8 = i8::try_from(rel).map_err(|_| {
-                            CallError::new("E_SUPEROPT_REL8_RANGE", "short jcc overflow")
-                        })?;
-                        out.push(op2 - 0x10);
-                        out.push(rel8 as u8);
-                        stats.short_branch_relaxed += 1;
-                    } else {
-                        let rel = (label_offsets[*target] as i64) - ((out.len() + 6) as i64);
-                        let rel32 = i32::try_from(rel).map_err(|_| {
-                            CallError::new("E_SUPEROPT_REL32_RANGE", "jcc disp exceeds i32")
-                        })?;
-                        out.extend_from_slice(&[0x0f, *op2]);
-                        out.extend_from_slice(&rel32.to_le_bytes());
-                    }
-                }
-                CodeItem::Jmp { target } => {
-                    if is_short[idx] {
-                        let rel = (label_offsets[*target] as i64) - ((out.len() + 2) as i64);
-                        let rel8 = i8::try_from(rel).map_err(|_| {
-                            CallError::new("E_SUPEROPT_REL8_RANGE", "short jmp overflow")
-                        })?;
-                        out.push(0xeb);
-                        out.push(rel8 as u8);
-                        stats.short_branch_relaxed += 1;
-                    } else {
-                        let rel = (label_offsets[*target] as i64) - ((out.len() + 5) as i64);
-                        let rel32 = i32::try_from(rel).map_err(|_| {
-                            CallError::new("E_SUPEROPT_REL32_RANGE", "jmp disp exceeds i32")
-                        })?;
-                        out.push(0xe9);
-                        out.extend_from_slice(&rel32.to_le_bytes());
-                    }
-                }
-            }
-        }
-        Ok((out, label_offsets))
-    }
+fn cmp_jcc_swapped(op: ScalarBinOp, swapped: bool, jump_if_true: bool) -> CondCode {
+    let cc = cmp_cc_swapped(op, swapped);
+    if jump_if_true { cc } else { invert_cc(cc) }
 }
 
 // ============================================================================
@@ -3305,11 +3057,12 @@ impl SuperoptCodeStream {
 
 struct SuperoptEmitter<'a> {
     plan: &'a SuperoptPlan,
-    code: SuperoptCodeStream,
+    asm: TypedAsmProgram<SuperoptTypedInst>,
     stats: SuperoptPassStats,
     simd_sites: Vec<SuperoptSimdSite>,
+    simd_label_ranges: Vec<(LabelId, LabelId)>,
     loop_ord: usize,
-    loop_exit: Option<usize>,
+    loop_exit: Option<LabelId>,
     /// Scalar loops emitted for `ForLoop` statements, for the location report.
     loops: Vec<LoopLabels>,
 }
@@ -3318,9 +3071,10 @@ impl<'a> SuperoptEmitter<'a> {
     fn new(plan: &'a SuperoptPlan) -> Self {
         Self {
             plan,
-            code: SuperoptCodeStream::new(),
+            asm: TypedAsmProgram::new(),
             stats: SuperoptPassStats::default(),
             simd_sites: Vec::new(),
+            simd_label_ranges: Vec::new(),
             loop_ord: 0,
             loop_exit: None,
             loops: Vec::new(),
@@ -3343,11 +3097,11 @@ impl<'a> SuperoptEmitter<'a> {
         match self.loc(slot)? {
             SlotLoc::Reg(r) => Ok(r),
             SlotLoc::Stack(off) => {
-                emit_load_stack(&mut self.code.cur, scratch, off)?;
+                emit_load_stack(&mut self.asm, scratch, off)?;
                 Ok(scratch)
             }
             SlotLoc::Const(imm) => {
-                emit_mov_imm(&mut self.code.cur, scratch, imm, &mut self.stats);
+                emit_mov_imm(&mut self.asm, scratch, imm, &mut self.stats);
                 Ok(scratch)
             }
             SlotLoc::Dead | SlotLoc::FusedCond | SlotLoc::FusedTemp | SlotLoc::FoldedAddr { .. } => {
@@ -3361,9 +3115,9 @@ impl<'a> SuperoptEmitter<'a> {
 
     fn load_slot_into(&mut self, slot: usize, dst: Gpr) -> Result<(), CallError> {
         match self.loc(slot)? {
-            SlotLoc::Reg(r) => emit_mov_rr(&mut self.code.cur, dst, r),
-            SlotLoc::Stack(off) => emit_load_stack(&mut self.code.cur, dst, off)?,
-            SlotLoc::Const(imm) => emit_mov_imm(&mut self.code.cur, dst, imm, &mut self.stats),
+            SlotLoc::Reg(r) => emit_mov_rr(&mut self.asm, dst, r),
+            SlotLoc::Stack(off) => emit_load_stack(&mut self.asm, dst, off)?,
+            SlotLoc::Const(imm) => emit_mov_imm(&mut self.asm, dst, imm, &mut self.stats),
             SlotLoc::Dead | SlotLoc::FusedCond | SlotLoc::FusedTemp | SlotLoc::FoldedAddr { .. } => {
                 return Err(CallError::new(
                     "E_SUPEROPT_NON_MATERIALIZED",
@@ -3376,8 +3130,8 @@ impl<'a> SuperoptEmitter<'a> {
 
     fn store_reg_to_slot(&mut self, dst_slot: usize, src: Gpr) -> Result<(), CallError> {
         match self.loc(dst_slot)? {
-            SlotLoc::Reg(r) => emit_mov_rr(&mut self.code.cur, r, src),
-            SlotLoc::Stack(off) => emit_store_stack(&mut self.code.cur, off, src)?,
+            SlotLoc::Reg(r) => emit_mov_rr(&mut self.asm, r, src),
+            SlotLoc::Stack(off) => emit_store_stack(&mut self.asm, off, src)?,
             SlotLoc::Dead
             | SlotLoc::Const(_)
             | SlotLoc::FusedCond
@@ -3401,7 +3155,7 @@ impl<'a> SuperoptEmitter<'a> {
                     self.stats.disp_mem_folded += 1;
                     Ok((base_reg, None, disp))
                 } else {
-                    emit_mov_imm(&mut self.code.cur, Gpr::Rcx, c, &mut self.stats);
+                    emit_mov_imm(&mut self.asm, Gpr::Rcx, c, &mut self.stats);
                     Ok((base_reg, Some(Gpr::Rcx), 0))
                 }
             }
@@ -3416,7 +3170,7 @@ impl<'a> SuperoptEmitter<'a> {
             }
             SlotLoc::Reg(ir) => Ok((base_reg, Some(ir), 0)),
             SlotLoc::Stack(off) => {
-                emit_load_stack(&mut self.code.cur, Gpr::Rcx, off)?;
+                emit_load_stack(&mut self.asm, Gpr::Rcx, off)?;
                 Ok((base_reg, Some(Gpr::Rcx), 0))
             }
             SlotLoc::Dead | SlotLoc::FusedCond | SlotLoc::FusedTemp => Err(CallError::new(
@@ -3449,28 +3203,28 @@ impl<'a> SuperoptEmitter<'a> {
 
     /// Emit `cmp` for `(lhs, rhs)`, folding immediate constants on EITHER side.
     /// Returns `Ok(true)` iff operands were swapped (`cmp rhs, lhs`) so the caller must
-    /// flip directional condition codes via [`cmp_setcc_op2_swapped`] / [`cmp_jcc_op2_swapped`].
+    /// flip directional condition codes via [`cmp_cc_swapped`] / [`cmp_jcc_swapped`].
     fn emit_cmp_slots_maybe_swap(&mut self, lhs: usize, rhs: usize) -> Result<bool, CallError> {
         match (self.loc(lhs)?, self.loc(rhs)?) {
             (SlotLoc::Stack(off), SlotLoc::Const(c)) if fits_i32(c).is_some() => {
                 self.stats.imm_cmp_folded += 1;
-                emit_cmp_stack_imm(&mut self.code.cur, off, fits_i32(c).unwrap_or(0))?;
+                emit_cmp_stack_imm(&mut self.asm, off, fits_i32(c).unwrap_or(0))?;
                 Ok(false)
             }
             (SlotLoc::Reg(lr), SlotLoc::Const(c)) if fits_i32(c).is_some() => {
                 self.stats.imm_cmp_folded += 1;
-                emit_alu_ri(&mut self.code.cur, 7, lr, fits_i32(c).unwrap_or(0));
+                emit_cmp_ri(&mut self.asm, lr, fits_i32(c).unwrap_or(0));
                 Ok(false)
             }
             // Swapped-immediate folding: catches `i64.uge %x, const` (desugared as `Ule const, %x`)!
             (SlotLoc::Const(c), SlotLoc::Stack(off)) if fits_i32(c).is_some() => {
                 self.stats.imm_cmp_folded += 1;
-                emit_cmp_stack_imm(&mut self.code.cur, off, fits_i32(c).unwrap_or(0))?;
+                emit_cmp_stack_imm(&mut self.asm, off, fits_i32(c).unwrap_or(0))?;
                 Ok(true)
             }
             (SlotLoc::Const(c), SlotLoc::Reg(rr)) if fits_i32(c).is_some() => {
                 self.stats.imm_cmp_folded += 1;
-                emit_alu_ri(&mut self.code.cur, 7, rr, fits_i32(c).unwrap_or(0));
+                emit_cmp_ri(&mut self.asm, rr, fits_i32(c).unwrap_or(0));
                 Ok(true)
             }
             _ => {
@@ -3478,11 +3232,11 @@ impl<'a> SuperoptEmitter<'a> {
                 match self.loc(rhs)? {
                     SlotLoc::Const(c) if fits_i32(c).is_some() => {
                         self.stats.imm_cmp_folded += 1;
-                        emit_alu_ri(&mut self.code.cur, 7, lr, fits_i32(c).unwrap_or(0));
+                        emit_cmp_ri(&mut self.asm, lr, fits_i32(c).unwrap_or(0));
                     }
                     _ => {
                         let rr = self.materialize_in_reg(rhs, Gpr::Rcx)?;
-                        emit_alu_rr(&mut self.code.cur, 0x39, lr, rr);
+                        emit_cmp_rr(&mut self.asm, lr, rr);
                     }
                 }
                 Ok(false)
@@ -3492,34 +3246,34 @@ impl<'a> SuperoptEmitter<'a> {
 
     fn emit_branch_bodies(
         &mut self,
-        jcc_if_false: u8,
-        jcc_if_true: u8,
+        jcc_if_false: CondCode,
+        jcc_if_true: CondCode,
         then_body: &StoreWorldStmt,
         else_body: &StoreWorldStmt,
     ) -> Result<(), CallError> {
         let then_empty = self.is_effectively_nop(then_body);
         let else_empty = self.is_effectively_nop(else_body);
         if else_empty {
-            let end_lbl = self.code.new_label();
-            self.code.emit_jcc(jcc_if_false, end_lbl);
+            let end_lbl = self.asm.new_label();
+            self.asm.jcc(jcc_if_false, end_lbl);
             self.emit_stmt(then_body)?;
-            self.code.bind_label(end_lbl);
+            self.asm.bind_label(end_lbl);
             Ok(())
         } else if then_empty {
-            let end_lbl = self.code.new_label();
-            self.code.emit_jcc(jcc_if_true, end_lbl);
+            let end_lbl = self.asm.new_label();
+            self.asm.jcc(jcc_if_true, end_lbl);
             self.emit_stmt(else_body)?;
-            self.code.bind_label(end_lbl);
+            self.asm.bind_label(end_lbl);
             Ok(())
         } else {
-            let else_lbl = self.code.new_label();
-            let end_lbl = self.code.new_label();
-            self.code.emit_jcc(jcc_if_false, else_lbl);
+            let else_lbl = self.asm.new_label();
+            let end_lbl = self.asm.new_label();
+            self.asm.jcc(jcc_if_false, else_lbl);
             self.emit_stmt(then_body)?;
-            self.code.emit_jmp(end_lbl);
-            self.code.bind_label(else_lbl);
+            self.asm.jmp(end_lbl);
+            self.asm.bind_label(else_lbl);
             self.emit_stmt(else_body)?;
-            self.code.bind_label(end_lbl);
+            self.asm.bind_label(end_lbl);
             Ok(())
         }
     }
@@ -3561,7 +3315,7 @@ impl<'a> SuperoptEmitter<'a> {
                     _ => Gpr::Rax,
                 };
                 let sr = self.materialize_in_reg(src_slot, Gpr::Rax)?;
-                emit_mov32_zext_rr(&mut self.code.cur, target, sr);
+                emit_mov32_zext_rr(&mut self.asm, target, sr);
                 self.stats.mov32_zext_folded += 1;
                 return self.store_reg_to_slot(dst, target);
             }
@@ -3573,7 +3327,7 @@ impl<'a> SuperoptEmitter<'a> {
                 if let (SlotLoc::Reg(lr), SlotLoc::Const(c)) = (lhs_loc, rhs_loc) {
                     if dr != lr {
                         if let Some(disp) = fits_i32(c) {
-                            emit_lea(&mut self.code.cur, dr, lr, None, disp);
+                            emit_lea(&mut self.asm, dr, lr, None, disp);
                             self.stats.lea_folded += 1;
                             self.stats.imm_alu_folded += 1;
                             return Ok(());
@@ -3583,7 +3337,7 @@ impl<'a> SuperoptEmitter<'a> {
                 if let (SlotLoc::Const(c), SlotLoc::Reg(rr)) = (lhs_loc, rhs_loc) {
                     if dr != rr {
                         if let Some(disp) = fits_i32(c) {
-                            emit_lea(&mut self.code.cur, dr, rr, None, disp);
+                            emit_lea(&mut self.asm, dr, rr, None, disp);
                             self.stats.lea_folded += 1;
                             self.stats.imm_alu_folded += 1;
                             return Ok(());
@@ -3592,7 +3346,7 @@ impl<'a> SuperoptEmitter<'a> {
                 }
                 if let (SlotLoc::Reg(lr), SlotLoc::Reg(rr)) = (lhs_loc, rhs_loc) {
                     if dr != lr && dr != rr {
-                        emit_lea(&mut self.code.cur, dr, lr, Some(rr), 0);
+                        emit_lea(&mut self.asm, dr, lr, Some(rr), 0);
                         self.stats.lea_folded += 1;
                         return Ok(());
                     }
@@ -3600,12 +3354,12 @@ impl<'a> SuperoptEmitter<'a> {
             }
         }
 
-        let (rr_op, ri_subop, commutative) = match op {
-            ScalarBinOp::Add => (0x01u8, 0u8, true),
-            ScalarBinOp::Bor => (0x09u8, 1u8, true),
-            ScalarBinOp::Band => (0x21u8, 4u8, true),
-            ScalarBinOp::Sub => (0x29u8, 5u8, false),
-            ScalarBinOp::Bxor => (0x31u8, 6u8, true),
+        let (alu_op, commutative) = match op {
+            ScalarBinOp::Add => (AluOp::Add, true),
+            ScalarBinOp::Bor => (AluOp::Bor, true),
+            ScalarBinOp::Band => (AluOp::Band, true),
+            ScalarBinOp::Sub => (AluOp::Sub, false),
+            ScalarBinOp::Bxor => (AluOp::Bxor, true),
             _ => unreachable!(),
         };
 
@@ -3614,7 +3368,7 @@ impl<'a> SuperoptEmitter<'a> {
                 if let Some(imm) = fits_i32(c) {
                     self.load_slot_into(lhs, dr)?;
                     if imm != 0 || op == ScalarBinOp::Band {
-                        emit_alu_ri(&mut self.code.cur, ri_subop, dr, imm);
+                        emit_alu_ri(&mut self.asm, alu_op, dr, imm);
                         self.stats.imm_alu_folded += 1;
                     }
                     return Ok(());
@@ -3625,7 +3379,7 @@ impl<'a> SuperoptEmitter<'a> {
                     if let Some(imm) = fits_i32(c) {
                         self.load_slot_into(rhs, dr)?;
                         if imm != 0 || op == ScalarBinOp::Band {
-                            emit_alu_ri(&mut self.code.cur, ri_subop, dr, imm);
+                            emit_alu_ri(&mut self.asm, alu_op, dr, imm);
                             self.stats.imm_alu_folded += 1;
                         }
                         return Ok(());
@@ -3635,17 +3389,17 @@ impl<'a> SuperoptEmitter<'a> {
             if let SlotLoc::Reg(rr) = rhs_loc {
                 if dr != rr {
                     self.load_slot_into(lhs, dr)?;
-                    emit_alu_rr(&mut self.code.cur, rr_op, dr, rr);
+                    emit_alu_rr(&mut self.asm, alu_op, dr, rr);
                     return Ok(());
                 } else if commutative {
                     let lr = self.materialize_in_reg(lhs, Gpr::Rax)?;
-                    emit_alu_rr(&mut self.code.cur, rr_op, dr, lr);
+                    emit_alu_rr(&mut self.asm, alu_op, dr, lr);
                     return Ok(());
                 }
             }
             if lhs_loc == SlotLoc::Reg(dr) {
                 let rr = self.materialize_in_reg(rhs, Gpr::Rcx)?;
-                emit_alu_rr(&mut self.code.cur, rr_op, dr, rr);
+                emit_alu_rr(&mut self.asm, alu_op, dr, rr);
                 return Ok(());
             }
         }
@@ -3655,7 +3409,7 @@ impl<'a> SuperoptEmitter<'a> {
                 if let Some(imm) = fits_i32(c) {
                     self.load_slot_into(rhs, Gpr::Rax)?;
                     if imm != 0 || op == ScalarBinOp::Band {
-                        emit_alu_ri(&mut self.code.cur, ri_subop, Gpr::Rax, imm);
+                        emit_alu_ri(&mut self.asm, alu_op, Gpr::Rax, imm);
                         self.stats.imm_alu_folded += 1;
                     }
                     return self.store_reg_to_slot(dst, Gpr::Rax);
@@ -3668,13 +3422,13 @@ impl<'a> SuperoptEmitter<'a> {
             SlotLoc::Const(c) if fits_i32(c).is_some() => {
                 let imm = fits_i32(c).unwrap_or(0);
                 if imm != 0 || op == ScalarBinOp::Band {
-                    emit_alu_ri(&mut self.code.cur, ri_subop, Gpr::Rax, imm);
+                    emit_alu_ri(&mut self.asm, alu_op, Gpr::Rax, imm);
                     self.stats.imm_alu_folded += 1;
                 }
             }
             _ => {
                 let rr = self.materialize_in_reg(rhs, Gpr::Rcx)?;
-                emit_alu_rr(&mut self.code.cur, rr_op, Gpr::Rax, rr);
+                emit_alu_rr(&mut self.asm, alu_op, Gpr::Rax, rr);
             }
         }
         self.store_reg_to_slot(dst, Gpr::Rax)
@@ -3716,7 +3470,7 @@ impl<'a> SuperoptEmitter<'a> {
                 if let SlotLoc::Const(c) = rhs_loc {
                     if let Some(imm) = fits_i32(c) {
                         let sr = self.materialize_in_reg(lhs, Gpr::Rax)?;
-                        emit_imul_rri(&mut self.code.cur, target, sr, imm);
+                        emit_imul_rri(&mut self.asm, target, sr, imm);
                         self.stats.imm_mul_folded += 1;
                         return self.store_reg_to_slot(dst, target);
                     }
@@ -3724,7 +3478,7 @@ impl<'a> SuperoptEmitter<'a> {
                 if let SlotLoc::Const(c) = lhs_loc {
                     if let Some(imm) = fits_i32(c) {
                         let sr = self.materialize_in_reg(rhs, Gpr::Rax)?;
-                        emit_imul_rri(&mut self.code.cur, target, sr, imm);
+                        emit_imul_rri(&mut self.asm, target, sr, imm);
                         self.stats.imm_mul_folded += 1;
                         return self.store_reg_to_slot(dst, target);
                     }
@@ -3733,20 +3487,20 @@ impl<'a> SuperoptEmitter<'a> {
                     if rhs_loc != SlotLoc::Reg(dr) {
                         self.load_slot_into(lhs, dr)?;
                         let rr = self.materialize_in_reg(rhs, Gpr::Rcx)?;
-                        emit_imul_rr(&mut self.code.cur, dr, rr);
+                        emit_imul_rr(&mut self.asm, dr, rr);
                         return Ok(());
                     } else if lhs_loc != SlotLoc::Reg(dr) {
                         let lr = self.materialize_in_reg(lhs, Gpr::Rax)?;
-                        emit_imul_rr(&mut self.code.cur, dr, lr);
+                        emit_imul_rr(&mut self.asm, dr, lr);
                         return Ok(());
                     } else {
-                        emit_imul_rr(&mut self.code.cur, dr, dr);
+                        emit_imul_rr(&mut self.asm, dr, dr);
                         return Ok(());
                     }
                 }
                 self.load_slot_into(lhs, Gpr::Rax)?;
                 let rr = self.materialize_in_reg(rhs, Gpr::Rcx)?;
-                emit_imul_rr(&mut self.code.cur, Gpr::Rax, rr);
+                emit_imul_rr(&mut self.asm, Gpr::Rax, rr);
                 self.store_reg_to_slot(dst, Gpr::Rax)
             }
 
@@ -3759,12 +3513,12 @@ impl<'a> SuperoptEmitter<'a> {
                 };
                 if let SlotLoc::Const(c) = rhs_loc {
                     self.load_slot_into(lhs, target)?;
-                    emit_shift_imm(&mut self.code.cur, is_shr, target, (c & 63) as u8);
+                    emit_shift_imm(&mut self.asm, is_shr, target, (c & 63) as u8);
                     self.stats.imm_shift_folded += 1;
                 } else {
                     self.load_slot_into(rhs, Gpr::Rcx)?;
                     self.load_slot_into(lhs, target)?;
-                    emit_shift_cl(&mut self.code.cur, is_shr, target);
+                    emit_shift_cl(&mut self.asm, is_shr, target);
                 }
                 self.store_reg_to_slot(dst, target)
             }
@@ -3776,12 +3530,12 @@ impl<'a> SuperoptEmitter<'a> {
             | ScalarBinOp::Slt
             | ScalarBinOp::Sle => {
                 let swapped = self.emit_cmp_slots_maybe_swap(lhs, rhs)?;
-                let setcc_op2 = cmp_setcc_op2_swapped(op, swapped);
+                let cc = cmp_cc_swapped(op, swapped);
                 match dst_loc {
-                    SlotLoc::Reg(dr) => emit_setcc_to_reg(&mut self.code.cur, setcc_op2, dr),
+                    SlotLoc::Reg(dr) => emit_setcc_to_reg(&mut self.asm, cc, dr),
                     SlotLoc::Stack(off) => {
-                        emit_setcc_to_reg(&mut self.code.cur, setcc_op2, Gpr::Rax);
-                        emit_store_stack(&mut self.code.cur, off, Gpr::Rax)?;
+                        emit_setcc_to_reg(&mut self.asm, cc, Gpr::Rax);
+                        emit_store_stack(&mut self.asm, off, Gpr::Rax)?;
                     }
                     SlotLoc::Dead
                     | SlotLoc::Const(_)
@@ -3801,17 +3555,17 @@ impl<'a> SuperoptEmitter<'a> {
         dst_reg: Gpr,
         dst_disp: i32,
         src_reg: Gpr,
-        fallback_lbl: usize,
+        fallback_lbl: LabelId,
     ) {
         if dst_disp == 0 {
-            emit_mov_rr(&mut self.code.cur, Gpr::Rax, dst_reg);
+            emit_mov_rr(&mut self.asm, Gpr::Rax, dst_reg);
         } else {
-            emit_lea(&mut self.code.cur, Gpr::Rax, dst_reg, None, dst_disp);
+            emit_lea(&mut self.asm, Gpr::Rax, dst_reg, None, dst_disp);
         }
-        emit_alu_rr(&mut self.code.cur, 0x29, Gpr::Rax, src_reg); // sub rax, src_reg
-        emit_alu_ri(&mut self.code.cur, 5, Gpr::Rax, 1); // sub rax, 1
-        emit_alu_ri(&mut self.code.cur, 7, Gpr::Rax, 31); // cmp rax, 31
-        self.code.emit_jcc(0x82, fallback_lbl); // jb fallback_lbl
+        emit_alu_rr(&mut self.asm, AluOp::Sub, Gpr::Rax, src_reg); // sub rax, src_reg
+        emit_alu_ri(&mut self.asm, AluOp::Sub, Gpr::Rax, 1); // sub rax, 1
+        emit_cmp_ri(&mut self.asm, Gpr::Rax, 31); // cmp rax, 31
+        self.asm.jcc(CondCode::Ult, fallback_lbl); // jb fallback_lbl
     }
 
     /// Emit a scalar `ForLoop` (used for non-SIMD loops and runtime alias fallbacks);
@@ -3821,13 +3575,13 @@ impl<'a> SuperoptEmitter<'a> {
         count_slot: usize,
         iter_slot: usize,
         body: &StoreWorldStmt,
-    ) -> Result<(usize, usize), CallError> {
+    ) -> Result<(LabelId, LabelId), CallError> {
         let iter_loc = self.loc(iter_slot)?;
         match iter_loc {
-            SlotLoc::Reg(ir) => emit_mov_imm(&mut self.code.cur, ir, 0, &mut self.stats),
+            SlotLoc::Reg(ir) => emit_mov_imm(&mut self.asm, ir, 0, &mut self.stats),
             SlotLoc::Stack(off) => {
-                emit_mov_imm(&mut self.code.cur, Gpr::Rax, 0, &mut self.stats);
-                emit_store_stack(&mut self.code.cur, off, Gpr::Rax)?;
+                emit_mov_imm(&mut self.asm, Gpr::Rax, 0, &mut self.stats);
+                emit_store_stack(&mut self.asm, off, Gpr::Rax)?;
             }
             _ => {
                 return Err(CallError::new(
@@ -3836,12 +3590,12 @@ impl<'a> SuperoptEmitter<'a> {
                 ));
             }
         }
-        let head_lbl = self.code.new_label();
-        let exit_lbl = self.code.new_label();
-        self.code.bind_label(head_lbl);
+        let head_lbl = self.asm.new_label();
+        let exit_lbl = self.asm.new_label();
+        self.asm.bind_label(head_lbl);
         let swapped = self.emit_cmp_slots_maybe_swap(iter_slot, count_slot)?;
-        self.code.emit_jcc(
-            cmp_jcc_op2_swapped(ScalarBinOp::Ult, swapped, false),
+        self.asm.jcc(
+            cmp_jcc_swapped(ScalarBinOp::Ult, swapped, false),
             exit_lbl,
         ); // exit if !(iter < count)
         // A break skips the increment, and exits only the innermost loop.
@@ -3850,16 +3604,16 @@ impl<'a> SuperoptEmitter<'a> {
         self.loop_exit = outer;
         result?;
         match iter_loc {
-            SlotLoc::Reg(ir) => emit_inc_r(&mut self.code.cur, ir),
+            SlotLoc::Reg(ir) => emit_inc_r(&mut self.asm, ir),
             SlotLoc::Stack(off) => {
-                emit_load_stack(&mut self.code.cur, Gpr::Rax, off)?;
-                emit_inc_r(&mut self.code.cur, Gpr::Rax);
-                emit_store_stack(&mut self.code.cur, off, Gpr::Rax)?;
+                emit_load_stack(&mut self.asm, Gpr::Rax, off)?;
+                emit_inc_r(&mut self.asm, Gpr::Rax);
+                emit_store_stack(&mut self.asm, off, Gpr::Rax)?;
             }
             _ => unreachable!(),
         }
-        self.code.emit_jmp(head_lbl);
-        self.code.bind_label(exit_lbl);
+        self.asm.jmp(head_lbl);
+        self.asm.bind_label(exit_lbl);
         Ok((head_lbl, exit_lbl))
     }
 
@@ -3893,10 +3647,11 @@ impl<'a> SuperoptEmitter<'a> {
                     &self.plan.origins,
                 );
                 let need_guard = !no_ov1 || !no_ov2;
-                let fallback_lbl = self.code.new_label();
-                let done_lbl = self.code.new_label();
+                let fallback_lbl = self.asm.new_label();
+                let done_lbl = self.asm.new_label();
 
-                let site_idx = self.simd_sites.len();
+                let simd_start_lbl = self.asm.new_label();
+                let simd_end_lbl = self.asm.new_label();
                 self.simd_sites.push(SuperoptSimdSite {
                     kind: SuperoptSimdKind::Xor32Bytes,
                     byte_offset: 0,
@@ -3905,7 +3660,8 @@ impl<'a> SuperoptEmitter<'a> {
                     scalar_iters_replaced: chunks * 32,
                     runtime_alias_guarded: need_guard,
                 });
-                self.code.mark_simd_start(site_idx);
+                self.simd_label_ranges.push((simd_start_lbl, simd_end_lbl));
+                self.asm.bind_label(simd_start_lbl);
 
                 let dst_r = self.materialize_in_reg(dst_slot, Gpr::Rdx)?;
                 let s1_r = self.materialize_in_reg(src1_slot, Gpr::Rcx)?;
@@ -3924,12 +3680,11 @@ impl<'a> SuperoptEmitter<'a> {
                         if s2_check == Gpr::Rax {
                             // Need to compare dst_r - rax without clobbering rax first:
                             // `sub rax, dst_r; neg rax` -> dst_r - s2
-                            emit_alu_rr(&mut self.code.cur, 0x29, Gpr::Rax, dst_r);
-                            // neg rax = 48 f7 d8
-                            self.code.cur.extend_from_slice(&[0x48, 0xf7, 0xd8]);
-                            emit_alu_ri(&mut self.code.cur, 5, Gpr::Rax, 1);
-                            emit_alu_ri(&mut self.code.cur, 7, Gpr::Rax, 31);
-                            self.code.emit_jcc(0x82, fallback_lbl);
+                            emit_alu_rr(&mut self.asm, AluOp::Sub, Gpr::Rax, dst_r);
+                            self.asm.push(SuperoptTypedInst::Neg64(Gpr::Rax));
+                            emit_alu_ri(&mut self.asm, AluOp::Sub, Gpr::Rax, 1);
+                            emit_cmp_ri(&mut self.asm, Gpr::Rax, 31);
+                            self.asm.jcc(CondCode::Ult, fallback_lbl);
                         } else {
                             self.emit_forward_overlap_guard(dst_r, 0, s2_check, fallback_lbl);
                         }
@@ -3939,42 +3694,42 @@ impl<'a> SuperoptEmitter<'a> {
                 let s2_r = self.materialize_in_reg(src2_slot, Gpr::Rax)?;
                 for c in 0..chunks {
                     let disp = (c * 32) as i32;
-                    emit_vmovdqu_load(&mut self.code.cur, Ymm::Ymm0, s1_r, disp, &mut self.stats);
-                    emit_vmovdqu_load(&mut self.code.cur, Ymm::Ymm1, s2_r, disp, &mut self.stats);
+                    emit_vmovdqu_load(&mut self.asm, Ymm::Ymm0, s1_r, disp, &mut self.stats);
+                    emit_vmovdqu_load(&mut self.asm, Ymm::Ymm1, s2_r, disp, &mut self.stats);
                     emit_vpxor(
-                        &mut self.code.cur,
+                        &mut self.asm,
                         Ymm::Ymm0,
                         Ymm::Ymm0,
                         Ymm::Ymm1,
                         &mut self.stats,
                     );
-                    emit_vmovdqu_store(&mut self.code.cur, dst_r, disp, Ymm::Ymm0, &mut self.stats);
+                    emit_vmovdqu_store(&mut self.asm, dst_r, disp, Ymm::Ymm0, &mut self.stats);
                 }
-                emit_vzeroupper(&mut self.code.cur, &mut self.stats);
+                emit_vzeroupper(&mut self.asm, &mut self.stats);
                 // Preserve exact final iter_slot value (`count = 32 * chunks`)!
                 match self.loc(it)? {
                     SlotLoc::Reg(ir) => {
-                        emit_mov_imm(&mut self.code.cur, ir, (chunks * 32) as u64, &mut self.stats);
+                        emit_mov_imm(&mut self.asm, ir, (chunks * 32) as u64, &mut self.stats);
                     }
                     SlotLoc::Stack(off) => {
                         emit_mov_imm(
-                            &mut self.code.cur,
+                            &mut self.asm,
                             Gpr::Rax,
                             (chunks * 32) as u64,
                             &mut self.stats,
                         );
-                        emit_store_stack(&mut self.code.cur, off, Gpr::Rax)?;
+                        emit_store_stack(&mut self.asm, off, Gpr::Rax)?;
                     }
                     _ => {}
                 }
-                self.code.mark_simd_end(site_idx);
+                self.asm.bind_label(simd_end_lbl);
                 self.stats.avx2_xor32_loops += 1;
 
                 if need_guard {
-                    self.code.emit_jmp(done_lbl);
-                    self.code.bind_label(fallback_lbl);
+                    self.asm.jmp(done_lbl);
+                    self.asm.bind_label(fallback_lbl);
                     self.emit_scalar_for_loop(count_slot, iter_slot, body)?;
-                    self.code.bind_label(done_lbl);
+                    self.asm.bind_label(done_lbl);
                 }
                 Ok(())
             }
@@ -4002,10 +3757,11 @@ impl<'a> SuperoptEmitter<'a> {
                     }
                 };
                 let need_guard = !no_ov1 || !no_ov2 || !no_ov_m;
-                let fallback_lbl = self.code.new_label();
-                let done_lbl = self.code.new_label();
+                let fallback_lbl = self.asm.new_label();
+                let done_lbl = self.asm.new_label();
 
-                let site_idx = self.simd_sites.len();
+                let simd_start_lbl = self.asm.new_label();
+                let simd_end_lbl = self.asm.new_label();
                 self.simd_sites.push(SuperoptSimdSite {
                     kind: if mirror_cond_slot.is_some() {
                         SuperoptSimdKind::Add32x8WithCondMirror
@@ -4018,7 +3774,8 @@ impl<'a> SuperoptEmitter<'a> {
                     scalar_iters_replaced: chunks * 8,
                     runtime_alias_guarded: need_guard,
                 });
-                self.code.mark_simd_start(site_idx);
+                self.simd_label_ranges.push((simd_start_lbl, simd_end_lbl));
+                self.asm.bind_label(simd_start_lbl);
 
                 let dst_r = self.materialize_in_reg(dst_slot, Gpr::Rdx)?;
                 let s1_r = self.materialize_in_reg(src1_slot, Gpr::Rcx)?;
@@ -4029,11 +3786,11 @@ impl<'a> SuperoptEmitter<'a> {
                     if !no_ov2 {
                         let s2_r = self.materialize_in_reg(src2_slot, Gpr::Rax)?;
                         if s2_r == Gpr::Rax {
-                            emit_alu_rr(&mut self.code.cur, 0x29, Gpr::Rax, dst_r);
-                            self.code.cur.extend_from_slice(&[0x48, 0xf7, 0xd8]);
-                            emit_alu_ri(&mut self.code.cur, 5, Gpr::Rax, 1);
-                            emit_alu_ri(&mut self.code.cur, 7, Gpr::Rax, 31);
-                            self.code.emit_jcc(0x82, fallback_lbl);
+                            emit_alu_rr(&mut self.asm, AluOp::Sub, Gpr::Rax, dst_r);
+                            self.asm.push(SuperoptTypedInst::Neg64(Gpr::Rax));
+                            emit_alu_ri(&mut self.asm, AluOp::Sub, Gpr::Rax, 1);
+                            emit_cmp_ri(&mut self.asm, Gpr::Rax, 31);
+                            self.asm.jcc(CondCode::Ult, fallback_lbl);
                         } else {
                             self.emit_forward_overlap_guard(dst_r, 0, s2_r, fallback_lbl);
                         }
@@ -4043,7 +3800,7 @@ impl<'a> SuperoptEmitter<'a> {
                             let md_r = self.materialize_in_reg(md, Gpr::Rax)?;
                             if md_r == Gpr::Rax {
                                 // Conservative: if mirror dst is spilled, guard against s1_r.
-                                self.code.emit_jmp(fallback_lbl);
+                                self.asm.jmp(fallback_lbl);
                             } else {
                                 self.emit_forward_overlap_guard(md_r, 0, s1_r, fallback_lbl);
                                 let s2_c = self.materialize_in_reg(src2_slot, Gpr::Rax)?;
@@ -4057,11 +3814,11 @@ impl<'a> SuperoptEmitter<'a> {
                                     //   sub rax, 1      -> rax = (md_r - src2) - 1
                                     //   cmp rax, 31
                                     //   jb fallback_lbl
-                                    emit_alu_rr(&mut self.code.cur, 0x29, Gpr::Rax, md_r);
-                                    self.code.cur.extend_from_slice(&[0x48, 0xf7, 0xd8]);
-                                    emit_alu_ri(&mut self.code.cur, 5, Gpr::Rax, 1);
-                                    emit_alu_ri(&mut self.code.cur, 7, Gpr::Rax, 31);
-                                    self.code.emit_jcc(0x82, fallback_lbl);
+                                    emit_alu_rr(&mut self.asm, AluOp::Sub, Gpr::Rax, md_r);
+                                    self.asm.push(SuperoptTypedInst::Neg64(Gpr::Rax));
+                                    emit_alu_ri(&mut self.asm, AluOp::Sub, Gpr::Rax, 1);
+                                    emit_cmp_ri(&mut self.asm, Gpr::Rax, 31);
+                                    self.asm.jcc(CondCode::Ult, fallback_lbl);
                                 }
                                 self.emit_forward_overlap_guard(md_r, 0, dst_r, fallback_lbl);
                             }
@@ -4071,23 +3828,23 @@ impl<'a> SuperoptEmitter<'a> {
 
                 let s2_r = self.materialize_in_reg(src2_slot, Gpr::Rax)?;
                 if let (Some(cond_slot), Some(md_slot)) = (mirror_cond_slot, mirror_dst_slot) {
-                    let skip_mirror_lbl = self.code.new_label();
-                    let after_chunks_lbl = self.code.new_label();
+                    let skip_mirror_lbl = self.asm.new_label();
+                    let after_chunks_lbl = self.asm.new_label();
                     // Check mirror condition once outside the chunks!
                     match self.loc(cond_slot)? {
-                        SlotLoc::Reg(cr) => emit_test_rr(&mut self.code.cur, cr),
+                        SlotLoc::Reg(cr) => emit_test_rr(&mut self.asm, cr),
                         SlotLoc::Stack(off) => {
                             // Preserve s2_r if it was in Rax by reloading after branch if needed
-                            emit_load_stack(&mut self.code.cur, Gpr::Rax, off)?;
-                            emit_test_rr(&mut self.code.cur, Gpr::Rax);
+                            emit_load_stack(&mut self.asm, Gpr::Rax, off)?;
+                            emit_test_rr(&mut self.asm, Gpr::Rax);
                         }
                         SlotLoc::Const(0) => {
-                            self.code.emit_jmp(skip_mirror_lbl);
+                            self.asm.jmp(skip_mirror_lbl);
                         }
                         _ => {}
                     }
                     if !matches!(self.loc(cond_slot)?, SlotLoc::Const(_)) {
-                        self.code.emit_jcc(0x84, skip_mirror_lbl); // je skip_mirror
+                        self.asm.jcc(CondCode::Eq, skip_mirror_lbl); // je skip_mirror
                     }
                     // Mirror-enabled path: write both dst and mirror_dst
                     let s2_r1 = self.materialize_in_reg(src2_slot, Gpr::Rax)?;
@@ -4097,119 +3854,83 @@ impl<'a> SuperoptEmitter<'a> {
                     };
                     for c in 0..chunks {
                         let disp = (c * 32) as i32;
-                        emit_vmovdqu_load(&mut self.code.cur, Ymm::Ymm0, s1_r, disp, &mut self.stats);
-                        emit_vmovdqu_load(
-                            &mut self.code.cur,
-                            Ymm::Ymm1,
-                            s2_r1,
-                            disp,
-                            &mut self.stats,
-                        );
+                        emit_vmovdqu_load(&mut self.asm, Ymm::Ymm0, s1_r, disp, &mut self.stats);
+                        emit_vmovdqu_load(&mut self.asm, Ymm::Ymm1, s2_r1, disp, &mut self.stats);
                         emit_vpaddd(
-                            &mut self.code.cur,
+                            &mut self.asm,
                             Ymm::Ymm0,
                             Ymm::Ymm0,
                             Ymm::Ymm1,
                             &mut self.stats,
                         );
-                        emit_vmovdqu_store(
-                            &mut self.code.cur,
-                            dst_r,
-                            disp,
-                            Ymm::Ymm0,
-                            &mut self.stats,
-                        );
+                        emit_vmovdqu_store(&mut self.asm, dst_r, disp, Ymm::Ymm0, &mut self.stats);
                         let md_r = match md_in_reg {
                             Some(r) => r,
                             None => self.materialize_in_reg(md_slot, Gpr::Rax)?,
                         };
-                        emit_vmovdqu_store(
-                            &mut self.code.cur,
-                            md_r,
-                            disp,
-                            Ymm::Ymm0,
-                            &mut self.stats,
-                        );
+                        emit_vmovdqu_store(&mut self.asm, md_r, disp, Ymm::Ymm0, &mut self.stats);
                         if md_in_reg.is_none() && s2_r1 == Gpr::Rax {
                             let _ = self.materialize_in_reg(src2_slot, Gpr::Rax)?;
                         }
                     }
-                    self.code.emit_jmp(after_chunks_lbl);
+                    self.asm.jmp(after_chunks_lbl);
 
                     // Non-mirror path: write only dst
-                    self.code.bind_label(skip_mirror_lbl);
+                    self.asm.bind_label(skip_mirror_lbl);
                     let s2_r2 = self.materialize_in_reg(src2_slot, Gpr::Rax)?;
                     for c in 0..chunks {
                         let disp = (c * 32) as i32;
-                        emit_vmovdqu_load(&mut self.code.cur, Ymm::Ymm0, s1_r, disp, &mut self.stats);
-                        emit_vmovdqu_load(
-                            &mut self.code.cur,
-                            Ymm::Ymm1,
-                            s2_r2,
-                            disp,
-                            &mut self.stats,
-                        );
+                        emit_vmovdqu_load(&mut self.asm, Ymm::Ymm0, s1_r, disp, &mut self.stats);
+                        emit_vmovdqu_load(&mut self.asm, Ymm::Ymm1, s2_r2, disp, &mut self.stats);
                         emit_vpaddd(
-                            &mut self.code.cur,
+                            &mut self.asm,
                             Ymm::Ymm0,
                             Ymm::Ymm0,
                             Ymm::Ymm1,
                             &mut self.stats,
                         );
-                        emit_vmovdqu_store(
-                            &mut self.code.cur,
-                            dst_r,
-                            disp,
-                            Ymm::Ymm0,
-                            &mut self.stats,
-                        );
+                        emit_vmovdqu_store(&mut self.asm, dst_r, disp, Ymm::Ymm0, &mut self.stats);
                     }
-                    self.code.bind_label(after_chunks_lbl);
+                    self.asm.bind_label(after_chunks_lbl);
                 } else {
                     for c in 0..chunks {
                         let disp = (c * 32) as i32;
-                        emit_vmovdqu_load(&mut self.code.cur, Ymm::Ymm0, s1_r, disp, &mut self.stats);
-                        emit_vmovdqu_load(&mut self.code.cur, Ymm::Ymm1, s2_r, disp, &mut self.stats);
+                        emit_vmovdqu_load(&mut self.asm, Ymm::Ymm0, s1_r, disp, &mut self.stats);
+                        emit_vmovdqu_load(&mut self.asm, Ymm::Ymm1, s2_r, disp, &mut self.stats);
                         emit_vpaddd(
-                            &mut self.code.cur,
+                            &mut self.asm,
                             Ymm::Ymm0,
                             Ymm::Ymm0,
                             Ymm::Ymm1,
                             &mut self.stats,
                         );
-                        emit_vmovdqu_store(
-                            &mut self.code.cur,
-                            dst_r,
-                            disp,
-                            Ymm::Ymm0,
-                            &mut self.stats,
-                        );
+                        emit_vmovdqu_store(&mut self.asm, dst_r, disp, Ymm::Ymm0, &mut self.stats);
                     }
                 }
-                emit_vzeroupper(&mut self.code.cur, &mut self.stats);
+                emit_vzeroupper(&mut self.asm, &mut self.stats);
                 match self.loc(it)? {
                     SlotLoc::Reg(ir) => {
-                        emit_mov_imm(&mut self.code.cur, ir, (chunks * 8) as u64, &mut self.stats);
+                        emit_mov_imm(&mut self.asm, ir, (chunks * 8) as u64, &mut self.stats);
                     }
                     SlotLoc::Stack(off) => {
                         emit_mov_imm(
-                            &mut self.code.cur,
+                            &mut self.asm,
                             Gpr::Rax,
                             (chunks * 8) as u64,
                             &mut self.stats,
                         );
-                        emit_store_stack(&mut self.code.cur, off, Gpr::Rax)?;
+                        emit_store_stack(&mut self.asm, off, Gpr::Rax)?;
                     }
                     _ => {}
                 }
-                self.code.mark_simd_end(site_idx);
+                self.asm.bind_label(simd_end_lbl);
                 self.stats.avx2_add32_8x_loops += 1;
 
                 if need_guard {
-                    self.code.emit_jmp(done_lbl);
-                    self.code.bind_label(fallback_lbl);
+                    self.asm.jmp(done_lbl);
+                    self.asm.bind_label(fallback_lbl);
                     self.emit_scalar_for_loop(count_slot, iter_slot, body)?;
-                    self.code.bind_label(done_lbl);
+                    self.asm.bind_label(done_lbl);
                 }
                 Ok(())
             }
@@ -4230,10 +3951,11 @@ impl<'a> SuperoptEmitter<'a> {
                     &self.plan.origins,
                 );
                 let need_guard = !no_ov;
-                let fallback_lbl = self.code.new_label();
-                let done_lbl = self.code.new_label();
+                let fallback_lbl = self.asm.new_label();
+                let done_lbl = self.asm.new_label();
 
-                let site_idx = self.simd_sites.len();
+                let simd_start_lbl = self.asm.new_label();
+                let simd_end_lbl = self.asm.new_label();
                 self.simd_sites.push(SuperoptSimdSite {
                     kind: SuperoptSimdKind::Copy32Bytes,
                     byte_offset: 0,
@@ -4242,7 +3964,8 @@ impl<'a> SuperoptEmitter<'a> {
                     scalar_iters_replaced: chunks * 8,
                     runtime_alias_guarded: need_guard,
                 });
-                self.code.mark_simd_start(site_idx);
+                self.simd_label_ranges.push((simd_start_lbl, simd_end_lbl));
+                self.asm.bind_label(simd_start_lbl);
 
                 let dst_r = self.materialize_in_reg(dst_slot, Gpr::Rdx)?;
                 let src_r = self.materialize_in_reg(src_slot, Gpr::Rcx)?;
@@ -4265,33 +3988,33 @@ impl<'a> SuperoptEmitter<'a> {
                             "Copy32 destination displacement overflows i32",
                         )
                     })?;
-                    emit_vmovdqu_load(&mut self.code.cur, Ymm::Ymm0, src_r, s_disp, &mut self.stats);
-                    emit_vmovdqu_store(&mut self.code.cur, dst_r, d_disp, Ymm::Ymm0, &mut self.stats);
+                    emit_vmovdqu_load(&mut self.asm, Ymm::Ymm0, src_r, s_disp, &mut self.stats);
+                    emit_vmovdqu_store(&mut self.asm, dst_r, d_disp, Ymm::Ymm0, &mut self.stats);
                 }
-                emit_vzeroupper(&mut self.code.cur, &mut self.stats);
+                emit_vzeroupper(&mut self.asm, &mut self.stats);
                 match self.loc(it)? {
                     SlotLoc::Reg(ir) => {
-                        emit_mov_imm(&mut self.code.cur, ir, (chunks * 8) as u64, &mut self.stats);
+                        emit_mov_imm(&mut self.asm, ir, (chunks * 8) as u64, &mut self.stats);
                     }
                     SlotLoc::Stack(off) => {
                         emit_mov_imm(
-                            &mut self.code.cur,
+                            &mut self.asm,
                             Gpr::Rax,
                             (chunks * 8) as u64,
                             &mut self.stats,
                         );
-                        emit_store_stack(&mut self.code.cur, off, Gpr::Rax)?;
+                        emit_store_stack(&mut self.asm, off, Gpr::Rax)?;
                     }
                     _ => {}
                 }
-                self.code.mark_simd_end(site_idx);
+                self.asm.bind_label(simd_end_lbl);
                 self.stats.avx2_copy32_loops += 1;
 
                 if need_guard {
-                    self.code.emit_jmp(done_lbl);
-                    self.code.bind_label(fallback_lbl);
+                    self.asm.jmp(done_lbl);
+                    self.asm.bind_label(fallback_lbl);
                     self.emit_scalar_for_loop(count_slot, iter_slot, body)?;
-                    self.code.bind_label(done_lbl);
+                    self.asm.bind_label(done_lbl);
                 }
                 Ok(())
             }
@@ -4322,7 +4045,7 @@ impl<'a> SuperoptEmitter<'a> {
                     _ => Gpr::Rax,
                 };
                 self.load_slot_into(src_x, target)?;
-                emit_rol64_imm(&mut self.code.cur, target, shamt);
+                emit_rol64_imm(&mut self.asm, target, shamt);
                 self.stats.rol64_fusions += 1;
                 self.store_reg_to_slot(dst, target)
             }
@@ -4350,7 +4073,7 @@ impl<'a> SuperoptEmitter<'a> {
                 };
                 self.load_slot_into(rot_slot, Gpr::Rcx)?;
                 self.load_slot_into(src_x, target)?;
-                emit_rol64_cl(&mut self.code.cur, target);
+                emit_rol64_cl(&mut self.asm, target);
                 self.stats.rol64_fusions += 1;
                 self.store_reg_to_slot(dst, target)
             }
@@ -4377,7 +4100,7 @@ impl<'a> SuperoptEmitter<'a> {
                     _ => Gpr::Rax,
                 };
                 self.load_slot_into(src_x, target)?;
-                emit_rol32_imm(&mut self.code.cur, target, shamt);
+                emit_rol32_imm(&mut self.asm, target, shamt);
                 self.stats.rol32_fusions += 1;
                 self.store_reg_to_slot(dst, target)
             }
@@ -4406,9 +4129,9 @@ impl<'a> SuperoptEmitter<'a> {
                     let imm32 = (c as u32) as i32;
                     self.load_slot_into(lhs, target)?;
                     if imm32 == 0 {
-                        emit_mov32_zext_rr(&mut self.code.cur, target, target);
+                        emit_mov32_zext_rr(&mut self.asm, target, target);
                     } else {
-                        emit_alu32_ri(&mut self.code.cur, 0, target, imm32);
+                        emit_alu32_ri(&mut self.asm, AluOp::Add, target, imm32);
                         self.stats.imm_alu_folded += 1;
                     }
                     return self.store_reg_to_slot(dst, target);
@@ -4417,9 +4140,9 @@ impl<'a> SuperoptEmitter<'a> {
                     let imm32 = (c as u32) as i32;
                     self.load_slot_into(rhs, target)?;
                     if imm32 == 0 {
-                        emit_mov32_zext_rr(&mut self.code.cur, target, target);
+                        emit_mov32_zext_rr(&mut self.asm, target, target);
                     } else {
-                        emit_alu32_ri(&mut self.code.cur, 0, target, imm32);
+                        emit_alu32_ri(&mut self.asm, AluOp::Add, target, imm32);
                         self.stats.imm_alu_folded += 1;
                     }
                     return self.store_reg_to_slot(dst, target);
@@ -4429,23 +4152,23 @@ impl<'a> SuperoptEmitter<'a> {
                     if let SlotLoc::Reg(rr) = rhs_loc {
                         if dr != rr {
                             self.load_slot_into(lhs, dr)?;
-                            emit_alu32_rr(&mut self.code.cur, 0x01, dr, rr);
+                            emit_alu32_rr(&mut self.asm, AluOp::Add, dr, rr);
                             return Ok(());
                         } else {
                             let lr = self.materialize_in_reg(lhs, Gpr::Rax)?;
-                            emit_alu32_rr(&mut self.code.cur, 0x01, dr, lr);
+                            emit_alu32_rr(&mut self.asm, AluOp::Add, dr, lr);
                             return Ok(());
                         }
                     }
                     if lhs_loc == SlotLoc::Reg(dr) {
                         let rr = self.materialize_in_reg(rhs, Gpr::Rcx)?;
-                        emit_alu32_rr(&mut self.code.cur, 0x01, dr, rr);
+                        emit_alu32_rr(&mut self.asm, AluOp::Add, dr, rr);
                         return Ok(());
                     }
                 }
                 self.load_slot_into(lhs, target)?;
                 let rr = self.materialize_in_reg(rhs, Gpr::Rcx)?;
-                emit_alu32_rr(&mut self.code.cur, 0x01, target, rr);
+                emit_alu32_rr(&mut self.asm, AluOp::Add, target, rr);
                 self.store_reg_to_slot(dst, target)
             }
 
@@ -4471,7 +4194,7 @@ impl<'a> SuperoptEmitter<'a> {
                     _ => Gpr::Rax,
                 };
                 let sr = self.materialize_in_reg(src_x, Gpr::Rax)?;
-                emit_imul32_rri(&mut self.code.cur, target, sr, imm32);
+                emit_imul32_rri(&mut self.asm, target, sr, imm32);
                 self.stats.imm_mul_folded += 1;
                 self.stats.alu32_wrap_folded += 1;
                 self.store_reg_to_slot(dst, target)
@@ -4523,8 +4246,8 @@ impl<'a> SuperoptEmitter<'a> {
                         {
                             let swapped = self.emit_cmp_slots_maybe_swap(*lhs, *rhs)?;
                             self.emit_branch_bodies(
-                                cmp_jcc_op2_swapped(*op, swapped, false),
-                                cmp_jcc_op2_swapped(*op, swapped, true),
+                                cmp_jcc_swapped(*op, swapped, false),
+                                cmp_jcc_swapped(*op, swapped, true),
                                 then_body,
                                 else_body,
                             )?;
@@ -4569,12 +4292,12 @@ impl<'a> SuperoptEmitter<'a> {
                 | SlotLoc::FusedTemp
                 | SlotLoc::FoldedAddr { .. } => Ok(()),
                 SlotLoc::Reg(dr) => {
-                    emit_mov_imm(&mut self.code.cur, dr, *imm, &mut self.stats);
+                    emit_mov_imm(&mut self.asm, dr, *imm, &mut self.stats);
                     Ok(())
                 }
                 SlotLoc::Stack(off) => {
-                    emit_mov_imm(&mut self.code.cur, Gpr::Rax, *imm, &mut self.stats);
-                    emit_store_stack(&mut self.code.cur, off, Gpr::Rax)
+                    emit_mov_imm(&mut self.asm, Gpr::Rax, *imm, &mut self.stats);
+                    emit_store_stack(&mut self.asm, off, Gpr::Rax)
                 }
             },
 
@@ -4590,10 +4313,10 @@ impl<'a> SuperoptEmitter<'a> {
                     | SlotLoc::FoldedAddr { .. } => Ok(()),
                     SlotLoc::Reg(dr) => self.load_slot_into(*src, dr),
                     SlotLoc::Stack(off) => match self.loc(*src)? {
-                        SlotLoc::Reg(sr) => emit_store_stack(&mut self.code.cur, off, sr),
+                        SlotLoc::Reg(sr) => emit_store_stack(&mut self.asm, off, sr),
                         _ => {
                             self.load_slot_into(*src, Gpr::Rax)?;
-                            emit_store_stack(&mut self.code.cur, off, Gpr::Rax)
+                            emit_store_stack(&mut self.asm, off, Gpr::Rax)
                         }
                     },
                 }
@@ -4617,7 +4340,7 @@ impl<'a> SuperoptEmitter<'a> {
                     SlotLoc::Reg(dr) => dr,
                     _ => Gpr::Rax,
                 };
-                emit_mem_load(&mut self.code.cur, *width, target, base_reg, idx_reg, disp);
+                emit_mem_load(&mut self.asm, *width, target, base_reg, idx_reg, disp);
                 self.store_reg_to_slot(*dst, target)
             }
 
@@ -4637,8 +4360,8 @@ impl<'a> SuperoptEmitter<'a> {
                     SlotLoc::Reg(dr) => dr,
                     _ => Gpr::Rax,
                 };
-                emit_mem_load(&mut self.code.cur, *width, target, base_reg, idx_reg, disp);
-                emit_bswap_load(&mut self.code.cur, *width, target);
+                emit_mem_load(&mut self.asm, *width, target, base_reg, idx_reg, disp);
+                emit_bswap_load(&mut self.asm, *width, target);
                 self.store_reg_to_slot(*dst, target)
             }
 
@@ -4651,7 +4374,7 @@ impl<'a> SuperoptEmitter<'a> {
             } => {
                 let (base_reg, idx_reg, disp) = self.resolve_base_index(*base, *idx)?;
                 let val_reg = self.materialize_in_reg(*val, Gpr::Rax)?;
-                emit_mem_store(&mut self.code.cur, *width, val_reg, base_reg, idx_reg, disp);
+                emit_mem_store(&mut self.asm, *width, val_reg, base_reg, idx_reg, disp);
                 Ok(())
             }
 
@@ -4664,8 +4387,8 @@ impl<'a> SuperoptEmitter<'a> {
             } => {
                 let (base_reg, idx_reg, disp) = self.resolve_base_index(*base, *idx)?;
                 self.load_slot_into(*val, Gpr::Rax)?;
-                emit_bswap_store_rax(&mut self.code.cur, *width);
-                emit_mem_store(&mut self.code.cur, *width, Gpr::Rax, base_reg, idx_reg, disp);
+                emit_bswap_store_rax(&mut self.asm, *width);
+                emit_mem_store(&mut self.asm, *width, Gpr::Rax, base_reg, idx_reg, disp);
                 Ok(())
             }
 
@@ -4690,14 +4413,14 @@ impl<'a> SuperoptEmitter<'a> {
                     return Ok(());
                 }
                 match self.loc(*cond)? {
-                    SlotLoc::Reg(cr) => emit_test_rr(&mut self.code.cur, cr),
+                    SlotLoc::Reg(cr) => emit_test_rr(&mut self.asm, cr),
                     SlotLoc::Stack(off) => {
-                        emit_load_stack(&mut self.code.cur, Gpr::Rax, off)?;
-                        emit_test_rr(&mut self.code.cur, Gpr::Rax);
+                        emit_load_stack(&mut self.asm, Gpr::Rax, off)?;
+                        emit_test_rr(&mut self.asm, Gpr::Rax);
                     }
                     _ => unreachable!(),
                 }
-                self.emit_branch_bodies(0x84, 0x85, then_body, else_body)
+                self.emit_branch_bodies(CondCode::Eq, CondCode::Ne, then_body, else_body)
             }
 
             StoreWorldStmt::ForLoop {
@@ -4737,12 +4460,12 @@ impl<'a> SuperoptEmitter<'a> {
                 })?;
                 if let SlotLoc::Const(value) = self.loc(*cond_slot)? {
                     if value != 0 {
-                        self.code.emit_jmp(exit);
+                        self.asm.jmp(exit);
                     }
                 } else {
                     let reg = self.materialize_in_reg(*cond_slot, Gpr::Rax)?;
-                    emit_test_rr(&mut self.code.cur, reg);
-                    self.code.emit_jcc(0x85, exit); // JNZ
+                    emit_test_rr(&mut self.asm, reg);
+                    self.asm.jcc(CondCode::Ne, exit); // JNZ
                 }
                 Ok(())
             }
@@ -4777,21 +4500,20 @@ pub fn compile_store_world_superopt(
 
     // System V AMD64 Prologue
     for &reg in &plan.saved_callee_regs {
-        emit_push(&mut emitter.code.cur, reg);
+        emit_push(&mut emitter.asm, reg);
     }
     if plan.frame_bytes > 0 {
-        emit_push(&mut emitter.code.cur, Gpr::Rbp);
-        emit_mov_rr(&mut emitter.code.cur, Gpr::Rbp, Gpr::Rsp);
-        emit_sub_rsp(&mut emitter.code.cur, plan.frame_bytes)?;
+        emit_push(&mut emitter.asm, Gpr::Rbp);
+        emit_mov_rr(&mut emitter.asm, Gpr::Rbp, Gpr::Rsp);
+        emit_sub_rsp(&mut emitter.asm, plan.frame_bytes)?;
     }
 
     // Move live entry args into allocated slots (cycle-safe parallel move via `rax`!).
     // 1. Store any spilled args first while `rdi, rsi, rdx, rcx` are completely unmodified.
     let mut reg_moves: Vec<(Gpr, Gpr)> = Vec::new();
-    for slot_idx in 0..prog.arity().min(4) {
-        let arg_reg = ENTRY_ARG_REGS[slot_idx];
+    for (slot_idx, &arg_reg) in ENTRY_ARG_REGS.iter().enumerate().take(prog.arity().min(4)) {
         match plan.slot_locs[slot_idx] {
-            SlotLoc::Stack(off) => emit_store_stack(&mut emitter.code.cur, off, arg_reg)?,
+            SlotLoc::Stack(off) => emit_store_stack(&mut emitter.asm, off, arg_reg)?,
             SlotLoc::Reg(dr) if dr != arg_reg => reg_moves.push((arg_reg, dr)),
             _ => {}
         }
@@ -4803,10 +4525,10 @@ pub fn compile_store_world_superopt(
             .position(|&(_, dst)| !reg_moves.iter().any(|&(s, _)| s == dst))
         {
             let (src, dst) = reg_moves.remove(pos);
-            emit_mov_rr(&mut emitter.code.cur, dst, src);
+            emit_mov_rr(&mut emitter.asm, dst, src);
         } else {
             let (src, dst) = reg_moves.remove(0);
-            emit_mov_rr(&mut emitter.code.cur, Gpr::Rax, src);
+            emit_mov_rr(&mut emitter.asm, Gpr::Rax, src);
             for mv in &mut reg_moves {
                 if mv.0 == src {
                     mv.0 = Gpr::Rax;
@@ -4817,29 +4539,40 @@ pub fn compile_store_world_superopt(
     }
 
     emitter.emit_stmt(prog.body())?;
-    let epilogue_lbl = emitter.code.new_label();
-    emitter.code.bind_label(epilogue_lbl);
+    let epilogue_lbl = emitter.asm.new_label();
+    emitter.asm.bind_label(epilogue_lbl);
 
     // Epilogue
     emitter.load_slot_into(prog.ret_slot(), Gpr::Rax)?;
     if plan.frame_bytes > 0 {
-        emit_add_rsp(&mut emitter.code.cur, plan.frame_bytes)?;
-        emit_pop(&mut emitter.code.cur, Gpr::Rbp);
+        emit_add_rsp(&mut emitter.asm, plan.frame_bytes)?;
+        emit_pop(&mut emitter.asm, Gpr::Rbp);
     }
     for &reg in plan.saved_callee_regs.iter().rev() {
-        emit_pop(&mut emitter.code.cur, reg);
+        emit_pop(&mut emitter.asm, reg);
     }
-    emitter.code.cur.push(0xc3);
+    emitter.asm.push(SuperoptTypedInst::Base(RegAllocInst::Ret));
 
     let mut simd_sites = emitter.simd_sites;
+    let simd_label_ranges = emitter.simd_label_ranges;
     let mut stats = emitter.stats;
     let loop_labels = emitter.loops;
-    let (text_bytes, label_offsets) = emitter.code.assemble(&mut simd_sites, &mut stats)?;
-    let offset_of = |label: usize| {
-        label_offsets.get(label).copied().ok_or_else(|| {
-            CallError::new("E_SUPEROPT_LABEL", format!("label {label} was never bound"))
-        })
+    let encoded = emitter
+        .asm
+        .encode_leaf(BranchRelaxPolicy::RelaxShort)
+        .map_err(superopt_encode_err)?;
+    stats.short_branch_relaxed = encoded.short_branch_count;
+    let offset_of = |label: LabelId| {
+        encoded
+            .label_offset(label)
+            .map_err(|e| superopt_encode_err(X86ExtEncodeError::Base(e)))
     };
+    for (site, &(start_lbl, end_lbl)) in simd_sites.iter_mut().zip(simd_label_ranges.iter()) {
+        let start = offset_of(start_lbl)?;
+        let end = offset_of(end_lbl)?;
+        site.byte_offset = start;
+        site.byte_len = end.saturating_sub(start);
+    }
     let epilogue_offset = offset_of(epilogue_lbl)?;
     let mut loops = Vec::with_capacity(loop_labels.len());
     for l in &loop_labels {
@@ -4851,6 +4584,7 @@ pub fn compile_store_world_superopt(
             count_slot: l.count_slot,
         });
     }
+    let text_bytes = encoded.bytes;
     let elf_bytes = package_linked_pic_elf64_so(prog.fn_name(), &text_bytes, &[])?;
     let text_blake3 = hash_pcc_text_bytes(&text_bytes);
     let raw_text_blake3 = blake3::hash(&text_bytes).to_hex().to_string();
@@ -5740,14 +5474,18 @@ mod tests {
 
     #[test]
     fn superopt_avx2_vex_bytes_match_lean_superopt_sem() {
-        let mut out = Vec::new();
+        let mut asm = TypedAsmProgram::new();
         let mut stats = SuperoptPassStats::default();
-        emit_vmovdqu_load(&mut out, Ymm::Ymm0, Gpr::Rsi, 0, &mut stats);
-        emit_vmovdqu_load(&mut out, Ymm::Ymm1, Gpr::Rdx, 0, &mut stats);
-        emit_vpxor(&mut out, Ymm::Ymm0, Ymm::Ymm0, Ymm::Ymm1, &mut stats);
-        emit_vmovdqu_store(&mut out, Gpr::Rdi, 0, Ymm::Ymm0, &mut stats);
-        emit_vzeroupper(&mut out, &mut stats);
-        out.push(0xc3);
+        emit_vmovdqu_load(&mut asm, Ymm::Ymm0, Gpr::Rsi, 0, &mut stats);
+        emit_vmovdqu_load(&mut asm, Ymm::Ymm1, Gpr::Rdx, 0, &mut stats);
+        emit_vpxor(&mut asm, Ymm::Ymm0, Ymm::Ymm0, Ymm::Ymm1, &mut stats);
+        emit_vmovdqu_store(&mut asm, Gpr::Rdi, 0, Ymm::Ymm0, &mut stats);
+        emit_vzeroupper(&mut asm, &mut stats);
+        asm.push(SuperoptTypedInst::Base(RegAllocInst::Ret));
+        let out = asm
+            .encode_leaf(BranchRelaxPolicy::RelaxShort)
+            .expect("encode xor kernel")
+            .bytes;
 
         // Exact byte-for-byte match with `X86_64RegAllocSuperoptSem.avx2Xor32KernelBytes`!
         let expected_xor: [u8; 20] = [
@@ -5761,13 +5499,17 @@ mod tests {
         assert_eq!(out.as_slice(), &expected_xor);
         assert_eq!(stats.avx2_instructions_emitted, 5);
 
-        let mut out_add = Vec::new();
-        emit_vmovdqu_load(&mut out_add, Ymm::Ymm0, Gpr::Rsi, 0, &mut stats);
-        emit_vmovdqu_load(&mut out_add, Ymm::Ymm1, Gpr::Rdx, 0, &mut stats);
-        emit_vpaddd(&mut out_add, Ymm::Ymm0, Ymm::Ymm0, Ymm::Ymm1, &mut stats);
-        emit_vmovdqu_store(&mut out_add, Gpr::Rdi, 0, Ymm::Ymm0, &mut stats);
-        emit_vzeroupper(&mut out_add, &mut stats);
-        out_add.push(0xc3);
+        let mut asm_add = TypedAsmProgram::new();
+        emit_vmovdqu_load(&mut asm_add, Ymm::Ymm0, Gpr::Rsi, 0, &mut stats);
+        emit_vmovdqu_load(&mut asm_add, Ymm::Ymm1, Gpr::Rdx, 0, &mut stats);
+        emit_vpaddd(&mut asm_add, Ymm::Ymm0, Ymm::Ymm0, Ymm::Ymm1, &mut stats);
+        emit_vmovdqu_store(&mut asm_add, Gpr::Rdi, 0, Ymm::Ymm0, &mut stats);
+        emit_vzeroupper(&mut asm_add, &mut stats);
+        asm_add.push(SuperoptTypedInst::Base(RegAllocInst::Ret));
+        let out_add = asm_add
+            .encode_leaf(BranchRelaxPolicy::RelaxShort)
+            .expect("encode add kernel")
+            .bytes;
 
         // Exact byte-for-byte match with `X86_64RegAllocSuperoptSem.avx2Add32x8KernelBytes`!
         let expected_add: [u8; 20] = [
@@ -6598,16 +6340,20 @@ fn p2_4_overflow_disp_copy32(buf.u8 %dst, buf.u8 %src, %unused2: i64, %unused3: 
     #[test]
     fn superopt_rotate_and_32bit_peephole_bytes_and_soundness_controls() {
         // 1. Exact x86-64 hardware byte encodings for rol64/ror64/rol32/ror32/rol64_cl/add32/imul32.
-        let mut bytes = Vec::new();
-        emit_rol64_imm(&mut bytes, Gpr::Rax, 1); // 48 d1 c0
-        emit_rol64_imm(&mut bytes, Gpr::R8, 63); // 49 d1 c8 (ror r8, 1)
-        emit_rol64_imm(&mut bytes, Gpr::Rdi, 13); // 48 c1 c7 0d
-        emit_rol64_cl(&mut bytes, Gpr::R12); // 49 d3 c4
-        emit_rol32_imm(&mut bytes, Gpr::Rax, 1); // d1 c0
-        emit_rol32_imm(&mut bytes, Gpr::R9, 31); // 41 d1 c9 (ror r9d, 1)
-        emit_rol32_imm(&mut bytes, Gpr::Rdx, 16); // c1 c2 10
-        emit_alu32_rr(&mut bytes, 0x01, Gpr::Rax, Gpr::Rsi); // 01 f0
-        emit_imul32_rri(&mut bytes, Gpr::Rax, Gpr::Rdi, -58_728_449i32); // 69 c7 ff 1f 80 fc? check exact le bytes
+        let mut asm = TypedAsmProgram::new();
+        emit_rol64_imm(&mut asm, Gpr::Rax, 1); // 48 d1 c0
+        emit_rol64_imm(&mut asm, Gpr::R8, 63); // 49 d1 c8 (ror r8, 1)
+        emit_rol64_imm(&mut asm, Gpr::Rdi, 13); // 48 c1 c7 0d
+        emit_rol64_cl(&mut asm, Gpr::R12); // 49 d3 c4
+        emit_rol32_imm(&mut asm, Gpr::Rax, 1); // d1 c0
+        emit_rol32_imm(&mut asm, Gpr::R9, 31); // 41 d1 c9 (ror r9d, 1)
+        emit_rol32_imm(&mut asm, Gpr::Rdx, 16); // c1 c2 10
+        emit_alu32_rr(&mut asm, AluOp::Add, Gpr::Rax, Gpr::Rsi); // 01 f0
+        emit_imul32_rri(&mut asm, Gpr::Rax, Gpr::Rdi, -58_728_449i32); // 69 c7 ...
+        let bytes = asm
+            .encode_leaf(BranchRelaxPolicy::RelaxShort)
+            .expect("encode rotate/32-bit peepholes")
+            .bytes;
         let expected_imm = (-58_728_449i32).to_le_bytes();
         let mut expected = vec![
             0x48, 0xd1, 0xc0, // rol rax, 1

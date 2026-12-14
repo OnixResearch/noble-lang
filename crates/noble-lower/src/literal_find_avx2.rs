@@ -31,258 +31,398 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::nssa_call_emit::package_linked_pic_elf64_so;
+use crate::x86_typed::{
+    AluOp, Avx2TypedInst, BranchRelaxPolicy, CondCode, DispKind, Gpr, MemWidth, RegAllocInst,
+    SubWidth, SuperoptTypedInst, TypedAsmProgram, Xmm, Ymm,
+};
 use noble_ssa::nssa_call_ir::{CallError, CalleeRegistry};
 use noble_ssa::nssa_store_world_ir::{parse_store_world_ssa, StoreWorldSsaProgram};
 
 /// The specification the template implements, as committed.
 pub const LITERAL_FIND_SPEC_NSSA: &str = include_str!("../../../kernels/search/literal_find.nssa");
 
-/// Length of [`LITERAL_FIND_AVX2_TEXT`].
+/// Length of the emitted literal-find AVX2 `.text` image.
 pub const LITERAL_FIND_AVX2_TEXT_LEN: usize = 412;
 
-/// BLAKE3 of [`LITERAL_FIND_AVX2_TEXT`].
+/// BLAKE3 of the emitted literal-find AVX2 `.text` image.
 pub const LITERAL_FIND_AVX2_TEXT_BLAKE3: &str =
     "9b4f325f81efc1088b9c385e41b51e9e9bdf28584bf36d511d89e9fed41f8886";
 
-/// Standalone PIC x86-64 AVX2 machine code for `noble_literal_find`.
+/// Emit standalone PIC x86-64 AVX2 machine code for `noble_literal_find` via the raw-free
+/// [`TypedAsmProgram<Avx2TypedInst>`] instruction stream and single fail-closed encoder.
 ///
 /// StoreWorld 4-arg ABI: `rdi = ctx`, `rsi = io`, `rdx = op`, `rcx = len`, result in `rax`.
-/// It uses caller-saved registers only, no stack beyond the return address, and no
-/// RIP-relative data. After the argument checks (op, then `len <= 65536`, then the u64 needle
-/// length in `1..=64`, read one byte at a time), it broadcasts the needle's first and last
-/// bytes and, for each 32-byte step `p` with `p + (L - 1) + 32 <= len`, masks the positions
-/// where both bytes match, then confirms candidates lowest first. The index of the lowest set
-/// bit is `popcnt(!m & (m - 1))`, since the AVX2 semantics model `popcnt` and not `tzcnt`.
-/// The last positions (fewer than 32) are compared one at a time.
-#[rustfmt::skip]
-pub const LITERAL_FIND_AVX2_TEXT: [u8; LITERAL_FIND_AVX2_TEXT_LEN] = [
-    // 0x000  movabs rax,-44
-    0x48, 0xB8, 0xD4, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
-    // 0x00a  cmp rdx,0x1
-    0x48, 0x83, 0xFA, 0x01,
-    // 0x00e  jne .Lret
-    0x0F, 0x85, 0x87, 0x01, 0x00, 0x00,
-    // 0x014  movabs rax,-1
-    0x48, 0xB8, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
-    // 0x01e  mov edx,0x10000
-    0xBA, 0x00, 0x00, 0x01, 0x00,
-    // 0x023  cmp rcx,rdx
-    0x48, 0x39, 0xD1,
-    // 0x026  ja .Lret
-    0x0F, 0x87, 0x6F, 0x01, 0x00, 0x00,
-    // 0x02c  movzx edx,byte [rdi+0x1]
-    0x0F, 0xB6, 0x57, 0x01,
-    // 0x030  test rdx,rdx
-    0x48, 0x85, 0xD2,
-    // 0x033  jne .Lret
-    0x0F, 0x85, 0x62, 0x01, 0x00, 0x00,
-    // 0x039  movzx edx,byte [rdi+0x2]
-    0x0F, 0xB6, 0x57, 0x02,
-    // 0x03d  test rdx,rdx
-    0x48, 0x85, 0xD2,
-    // 0x040  jne .Lret
-    0x0F, 0x85, 0x55, 0x01, 0x00, 0x00,
-    // 0x046  movzx edx,byte [rdi+0x3]
-    0x0F, 0xB6, 0x57, 0x03,
-    // 0x04a  test rdx,rdx
-    0x48, 0x85, 0xD2,
-    // 0x04d  jne .Lret
-    0x0F, 0x85, 0x48, 0x01, 0x00, 0x00,
-    // 0x053  movzx edx,byte [rdi+0x4]
-    0x0F, 0xB6, 0x57, 0x04,
-    // 0x057  test rdx,rdx
-    0x48, 0x85, 0xD2,
-    // 0x05a  jne .Lret
-    0x0F, 0x85, 0x3B, 0x01, 0x00, 0x00,
-    // 0x060  movzx edx,byte [rdi+0x5]
-    0x0F, 0xB6, 0x57, 0x05,
-    // 0x064  test rdx,rdx
-    0x48, 0x85, 0xD2,
-    // 0x067  jne .Lret
-    0x0F, 0x85, 0x2E, 0x01, 0x00, 0x00,
-    // 0x06d  movzx edx,byte [rdi+0x6]
-    0x0F, 0xB6, 0x57, 0x06,
-    // 0x071  test rdx,rdx
-    0x48, 0x85, 0xD2,
-    // 0x074  jne .Lret
-    0x0F, 0x85, 0x21, 0x01, 0x00, 0x00,
-    // 0x07a  movzx edx,byte [rdi+0x7]
-    0x0F, 0xB6, 0x57, 0x07,
-    // 0x07e  test rdx,rdx
-    0x48, 0x85, 0xD2,
-    // 0x081  jne .Lret
-    0x0F, 0x85, 0x14, 0x01, 0x00, 0x00,
-    // 0x087  movzx r8d,byte [rdi]
-    0x44, 0x0F, 0xB6, 0x07,
-    // 0x08b  dec r8
-    0x49, 0xFF, 0xC8,
-    // 0x08e  cmp r8,0x3f
-    0x49, 0x83, 0xF8, 0x3F,
-    // 0x092  ja .Lret
-    0x0F, 0x87, 0x03, 0x01, 0x00, 0x00,
-    // 0x098  movzx edx,byte [rdi+0x8]
-    0x0F, 0xB6, 0x57, 0x08,
-    // 0x09c  vmovd xmm0,edx
-    0xC5, 0xF9, 0x6E, 0xC2,
-    // 0x0a0  vpbroadcastb ymm0,xmm0
-    0xC4, 0xE2, 0x7D, 0x78, 0xC0,
-    // 0x0a5  movzx edx,byte [rdi+r8+0x8]
-    0x42, 0x0F, 0xB6, 0x54, 0x07, 0x08,
-    // 0x0ab  vmovd xmm1,edx
-    0xC5, 0xF9, 0x6E, 0xCA,
-    // 0x0af  vpbroadcastb ymm1,xmm1
-    0xC4, 0xE2, 0x7D, 0x78, 0xC9,
-    // 0x0b4  xor eax,eax
-    0x31, 0xC0,
-    // .Lvloop:
-    // 0x0b6  mov r10,rax
-    0x49, 0x89, 0xC2,
-    // 0x0b9  add r10,r8
-    0x4D, 0x01, 0xC2,
-    // 0x0bc  add r10,0x20
-    0x49, 0x83, 0xC2, 0x20,
-    // 0x0c0  cmp r10,rcx
-    0x49, 0x39, 0xCA,
-    // 0x0c3  ja .Ltail
-    0x0F, 0x87, 0x8F, 0x00, 0x00, 0x00,
-    // 0x0c9  vmovdqu ymm2,[rsi+rax]
-    0xC5, 0xFE, 0x6F, 0x14, 0x06,
-    // 0x0ce  vpcmpeqb ymm2,ymm2,ymm0
-    0xC5, 0xED, 0x74, 0xD0,
-    // 0x0d2  mov r11,rax
-    0x49, 0x89, 0xC3,
-    // 0x0d5  add r11,r8
-    0x4D, 0x01, 0xC3,
-    // 0x0d8  vmovdqu ymm3,[rsi+r11]
-    0xC4, 0xA1, 0x7E, 0x6F, 0x1C, 0x1E,
-    // 0x0de  vpcmpeqb ymm3,ymm3,ymm1
-    0xC5, 0xE5, 0x74, 0xD9,
-    // 0x0e2  vpand ymm2,ymm2,ymm3
-    0xC5, 0xED, 0xDB, 0xD3,
-    // 0x0e6  vpmovmskb r9d,ymm2
-    0xC5, 0x7D, 0xD7, 0xCA,
-    // .Lcand:
-    // 0x0ea  test r9,r9
-    0x4D, 0x85, 0xC9,
-    // 0x0ed  je .Lnext
-    0x74, 0x60,
-    // 0x0ef  mov r10,r9
-    0x4D, 0x89, 0xCA,
-    // 0x0f2  dec r10
-    0x49, 0xFF, 0xCA,
-    // 0x0f5  mov r11,r9
-    0x4D, 0x89, 0xCB,
-    // 0x0f8  not r11d
-    0x41, 0xF7, 0xD3,
-    // 0x0fb  and r11d,r10d
-    0x45, 0x21, 0xD3,
-    // 0x0fe  popcnt r11d,r11d
-    0xF3, 0x45, 0x0F, 0xB8, 0xDB,
-    // 0x103  mov r10,rax
-    0x49, 0x89, 0xC2,
-    // 0x106  add r10,r11
-    0x4D, 0x01, 0xDA,
-    // 0x109  mov r11d,0x1
-    0x41, 0xBB, 0x01, 0x00, 0x00, 0x00,
-    // 0x10f  inc r10
-    0x49, 0xFF, 0xC2,
-    // .Lvfy:
-    // 0x112  movzx edx,byte [rdi]
-    0x0F, 0xB6, 0x17,
-    // 0x115  dec rdx
-    0x48, 0xFF, 0xCA,
-    // 0x118  cmp r11,rdx
-    0x49, 0x39, 0xD3,
-    // 0x11b  jae .Lvfound
-    0x73, 0x2A,
-    // 0x11d  movzx edx,byte [rsi+r10]
-    0x42, 0x0F, 0xB6, 0x14, 0x16,
-    // 0x122  movzx r8d,byte [rdi+r11+0x8]
-    0x46, 0x0F, 0xB6, 0x44, 0x1F, 0x08,
-    // 0x128  cmp rdx,r8
-    0x4C, 0x39, 0xC2,
-    // 0x12b  jne .Lmiss
-    0x75, 0x08,
-    // 0x12d  inc r10
-    0x49, 0xFF, 0xC2,
-    // 0x130  inc r11
-    0x49, 0xFF, 0xC3,
-    // 0x133  jmp .Lvfy
-    0xEB, 0xDD,
-    // .Lmiss:
-    // 0x135  movzx r8d,byte [rdi]
-    0x44, 0x0F, 0xB6, 0x07,
-    // 0x139  dec r8
-    0x49, 0xFF, 0xC8,
-    // 0x13c  mov r10,r9
-    0x4D, 0x89, 0xCA,
-    // 0x13f  dec r10
-    0x49, 0xFF, 0xCA,
-    // 0x142  and r9d,r10d
-    0x45, 0x21, 0xD1,
-    // 0x145  jmp .Lcand
-    0xEB, 0xA3,
-    // .Lvfound:
-    // 0x147  sub r10,r11
-    0x4D, 0x29, 0xDA,
-    // 0x14a  mov rax,r10
-    0x4C, 0x89, 0xD0,
-    // 0x14d  jmp .Ldone
-    0xEB, 0x49,
-    // .Lnext:
-    // 0x14f  add rax,0x20
-    0x48, 0x83, 0xC0, 0x20,
-    // 0x153  jmp .Lvloop
-    0xE9, 0x5E, 0xFF, 0xFF, 0xFF,
-    // .Ltail:
-    // 0x158  movzx edx,byte [rdi]
-    0x0F, 0xB6, 0x17,
-    // 0x15b  add rdx,rax
-    0x48, 0x01, 0xC2,
-    // 0x15e  cmp rdx,rcx
-    0x48, 0x39, 0xCA,
-    // 0x161  ja .Lnotfound
-    0x77, 0x2B,
-    // 0x163  mov r10,rax
-    0x49, 0x89, 0xC2,
-    // 0x166  xor r11d,r11d
-    0x45, 0x31, 0xDB,
-    // .Ltcmp:
-    // 0x169  movzx edx,byte [rdi]
-    0x0F, 0xB6, 0x17,
-    // 0x16c  cmp r11,rdx
-    0x49, 0x39, 0xD3,
-    // 0x16f  jae .Ldone
-    0x73, 0x27,
-    // 0x171  movzx edx,byte [rsi+r10]
-    0x42, 0x0F, 0xB6, 0x14, 0x16,
-    // 0x176  movzx r8d,byte [rdi+r11+0x8]
-    0x46, 0x0F, 0xB6, 0x44, 0x1F, 0x08,
-    // 0x17c  cmp rdx,r8
-    0x4C, 0x39, 0xC2,
-    // 0x17f  jne .Ltnext
-    0x75, 0x08,
-    // 0x181  inc r10
-    0x49, 0xFF, 0xC2,
-    // 0x184  inc r11
-    0x49, 0xFF, 0xC3,
-    // 0x187  jmp .Ltcmp
-    0xEB, 0xE0,
-    // .Ltnext:
-    // 0x189  inc rax
-    0x48, 0xFF, 0xC0,
-    // 0x18c  jmp .Ltail
-    0xEB, 0xCA,
-    // .Lnotfound:
-    // 0x18e  movabs rax,-2
-    0x48, 0xB8, 0xFE, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
-    // .Ldone:
-    // 0x198  vzeroupper
-    0xC5, 0xF8, 0x77,
-    // .Lret:
-    // 0x19b  ret
-    0xC3,
-];
+/// Uses caller-saved registers only, zero stack beyond the return address, and zero RIP-relative
+/// data. Resolves all symbolic labels before returning bytes.
+pub fn emit_literal_find_avx2_text() -> Result<Vec<u8>, CallError> {
+    use AluOp as A;
+    use Avx2TypedInst as I;
+    use CondCode as CC;
+    use DispKind as D;
+    use Gpr as R;
+    use MemWidth as MW;
+    use RegAllocInst as RI;
+    use SubWidth as SW;
+    use SuperoptTypedInst as SI;
+
+    let mut asm: TypedAsmProgram<Avx2TypedInst> = TypedAsmProgram::new();
+    let l_vloop = asm.new_label();
+    let l_cand = asm.new_label();
+    let l_vfy = asm.new_label();
+    let l_miss = asm.new_label();
+    let l_vfound = asm.new_label();
+    let l_next = asm.new_label();
+    let l_tail = asm.new_label();
+    let l_tcmp = asm.new_label();
+    let l_tnext = asm.new_label();
+    let l_notfound = asm.new_label();
+    let l_done = asm.new_label();
+    let l_ret = asm.new_label();
+
+    // Entry checks: op == 1, len <= 65536, ctx[1..8] == 0, ctx[0] in 1..=64
+    asm.push(I::base(RI::MovImm64 {
+        dst: R::Rax,
+        imm: (-44i64) as u64,
+    }));
+    asm.push(I::base(RI::CmpRI8 {
+        lhs: R::Rdx,
+        imm8: 1,
+    }));
+    asm.jcc(CC::Ne, l_ret);
+
+    asm.push(I::base(RI::MovImm64 {
+        dst: R::Rax,
+        imm: (-1i64) as u64,
+    }));
+    asm.push(I::base(RI::MovImm32Z {
+        dst: R::Rdx,
+        imm: 0x10000,
+    }));
+    asm.push(I::base(RI::CmpRR {
+        lhs: R::Rcx,
+        rhs: R::Rdx,
+    }));
+    asm.jcc(CC::Ugt, l_ret);
+
+    for off in 1i8..=7i8 {
+        asm.push(I::base(RI::LoadMemDisp {
+            width: MW::U8,
+            dst: R::Rdx,
+            base: R::Rdi,
+            disp: D::Disp8(off),
+        }));
+        asm.push(I::base(RI::TestSelf(R::Rdx)));
+        asm.jcc(CC::Ne, l_ret);
+    }
+
+    asm.push(I::base(RI::LoadMemDisp {
+        width: MW::U8,
+        dst: R::R8,
+        base: R::Rdi,
+        disp: D::Zero,
+    }));
+    asm.push(I::DecReg(R::R8));
+    asm.push(I::base(RI::CmpRI8 {
+        lhs: R::R8,
+        imm8: 0x3f,
+    }));
+    asm.jcc(CC::Ugt, l_ret);
+
+    // Broadcast needle's first and last bytes into ymm0 / ymm1
+    asm.push(I::base(RI::LoadMemDisp {
+        width: MW::U8,
+        dst: R::Rdx,
+        base: R::Rdi,
+        disp: D::Disp8(8),
+    }));
+    asm.push(I::VmovdFromGpr32 {
+        dst: Xmm::Xmm0,
+        src: R::Rdx,
+    });
+    asm.push(I::VpbroadcastbYmm {
+        dst: Ymm::Ymm0,
+        src: Xmm::Xmm0,
+    });
+    asm.push(I::Superopt(SI::LoadMemIdxDisp {
+        width: MW::U8,
+        dst: R::Rdx,
+        base: R::Rdi,
+        idx: R::R8,
+        disp: D::Disp8(8),
+    }));
+    asm.push(I::VmovdFromGpr32 {
+        dst: Xmm::Xmm1,
+        src: R::Rdx,
+    });
+    asm.push(I::VpbroadcastbYmm {
+        dst: Ymm::Ymm1,
+        src: Xmm::Xmm1,
+    });
+    asm.push(I::base(RI::XorSelf32 { dst: R::Rax }));
+
+    // .Lvloop: 32-byte AVX2 first/last-byte filter
+    asm.bind_label(l_vloop);
+    asm.push(I::base(RI::MovRR {
+        dst: R::R10,
+        src: R::Rax,
+    }));
+    asm.push(I::base(RI::AluRR {
+        op: A::Add,
+        dst: R::R10,
+        src: R::R8,
+    }));
+    asm.push(I::base(RI::AluRI8 {
+        op: A::Add,
+        dst: R::R10,
+        imm8: 0x20,
+    }));
+    asm.push(I::base(RI::CmpRR {
+        lhs: R::R10,
+        rhs: R::Rcx,
+    }));
+    asm.jcc(CC::Ugt, l_tail);
+
+    asm.push(I::Superopt(SI::VmovdquLoadIdx {
+        dst: Ymm::Ymm2,
+        base: R::Rsi,
+        idx: R::Rax,
+    }));
+    asm.push(I::VpcmpeqbYmm {
+        dst: Ymm::Ymm2,
+        src1: Ymm::Ymm2,
+        src2: Ymm::Ymm0,
+    });
+    asm.push(I::base(RI::MovRR {
+        dst: R::R11,
+        src: R::Rax,
+    }));
+    asm.push(I::base(RI::AluRR {
+        op: A::Add,
+        dst: R::R11,
+        src: R::R8,
+    }));
+    asm.push(I::Superopt(SI::VmovdquLoadIdx {
+        dst: Ymm::Ymm3,
+        base: R::Rsi,
+        idx: R::R11,
+    }));
+    asm.push(I::VpcmpeqbYmm {
+        dst: Ymm::Ymm3,
+        src1: Ymm::Ymm3,
+        src2: Ymm::Ymm1,
+    });
+    asm.push(I::VpandYmm {
+        dst: Ymm::Ymm2,
+        src1: Ymm::Ymm2,
+        src2: Ymm::Ymm3,
+    });
+    asm.push(I::VpmovmskbYmm {
+        dst: R::R9,
+        src: Ymm::Ymm2,
+    });
+
+    // .Lcand: verify candidates lowest set bit first via popcnt(!m & (m - 1))
+    asm.bind_label(l_cand);
+    asm.push(I::base(RI::TestSelf(R::R9)));
+    asm.jcc(CC::Eq, l_next);
+    asm.push(I::base(RI::MovRR {
+        dst: R::R10,
+        src: R::R9,
+    }));
+    asm.push(I::DecReg(R::R10));
+    asm.push(I::base(RI::MovRR {
+        dst: R::R11,
+        src: R::R9,
+    }));
+    asm.push(I::Not32(R::R11));
+    asm.push(I::Superopt(SI::Alu32RR {
+        op: A::Band,
+        dst: R::R11,
+        src: R::R10,
+    }));
+    asm.push(I::Popcnt32 {
+        dst: R::R11,
+        src: R::R11,
+    });
+    asm.push(I::base(RI::MovRR {
+        dst: R::R10,
+        src: R::Rax,
+    }));
+    asm.push(I::base(RI::AluRR {
+        op: A::Add,
+        dst: R::R10,
+        src: R::R11,
+    }));
+    asm.push(I::base(RI::MovImm32Z {
+        dst: R::R11,
+        imm: 1,
+    }));
+    asm.push(I::base(RI::IncReg(R::R10)));
+
+    // .Lvfy: confirm inner needle bytes [1..L-1)
+    asm.bind_label(l_vfy);
+    asm.push(I::base(RI::LoadMemDisp {
+        width: MW::U8,
+        dst: R::Rdx,
+        base: R::Rdi,
+        disp: D::Zero,
+    }));
+    asm.push(I::DecReg(R::Rdx));
+    asm.push(I::base(RI::CmpRR {
+        lhs: R::R11,
+        rhs: R::Rdx,
+    }));
+    asm.jcc(CC::Uge, l_vfound);
+    asm.push(I::base(RI::LoadMemIdxSubCompact {
+        width: SW::U8,
+        dst: R::Rdx,
+        base: R::Rsi,
+        idx: R::R10,
+    }));
+    asm.push(I::Superopt(SI::LoadMemIdxDisp {
+        width: MW::U8,
+        dst: R::R8,
+        base: R::Rdi,
+        idx: R::R11,
+        disp: D::Disp8(8),
+    }));
+    asm.push(I::base(RI::CmpRR {
+        lhs: R::Rdx,
+        rhs: R::R8,
+    }));
+    asm.jcc(CC::Ne, l_miss);
+    asm.push(I::base(RI::IncReg(R::R10)));
+    asm.push(I::base(RI::IncReg(R::R11)));
+    asm.jmp(l_vfy);
+
+    // .Lmiss: clear lowest candidate bit and continue
+    asm.bind_label(l_miss);
+    asm.push(I::base(RI::LoadMemDisp {
+        width: MW::U8,
+        dst: R::R8,
+        base: R::Rdi,
+        disp: D::Zero,
+    }));
+    asm.push(I::DecReg(R::R8));
+    asm.push(I::base(RI::MovRR {
+        dst: R::R10,
+        src: R::R9,
+    }));
+    asm.push(I::DecReg(R::R10));
+    asm.push(I::Superopt(SI::Alu32RR {
+        op: A::Band,
+        dst: R::R9,
+        src: R::R10,
+    }));
+    asm.jmp(l_cand);
+
+    // .Lvfound: recover start offset r10 - r11
+    asm.bind_label(l_vfound);
+    asm.push(I::base(RI::AluRR {
+        op: A::Sub,
+        dst: R::R10,
+        src: R::R11,
+    }));
+    asm.push(I::base(RI::MovRR {
+        dst: R::Rax,
+        src: R::R10,
+    }));
+    asm.jmp(l_done);
+
+    // .Lnext: advance vector step by 32
+    asm.bind_label(l_next);
+    asm.push(I::base(RI::AluRI8 {
+        op: A::Add,
+        dst: R::Rax,
+        imm8: 0x20,
+    }));
+    asm.jmp(l_vloop);
+
+    // .Ltail: scalar confirmation of remaining < 32 positions
+    asm.bind_label(l_tail);
+    asm.push(I::base(RI::LoadMemDisp {
+        width: MW::U8,
+        dst: R::Rdx,
+        base: R::Rdi,
+        disp: D::Zero,
+    }));
+    asm.push(I::base(RI::AluRR {
+        op: A::Add,
+        dst: R::Rdx,
+        src: R::Rax,
+    }));
+    asm.push(I::base(RI::CmpRR {
+        lhs: R::Rdx,
+        rhs: R::Rcx,
+    }));
+    asm.jcc(CC::Ugt, l_notfound);
+    asm.push(I::base(RI::MovRR {
+        dst: R::R10,
+        src: R::Rax,
+    }));
+    asm.push(I::base(RI::XorSelf32 { dst: R::R11 }));
+
+    // .Ltcmp
+    asm.bind_label(l_tcmp);
+    asm.push(I::base(RI::LoadMemDisp {
+        width: MW::U8,
+        dst: R::Rdx,
+        base: R::Rdi,
+        disp: D::Zero,
+    }));
+    asm.push(I::base(RI::CmpRR {
+        lhs: R::R11,
+        rhs: R::Rdx,
+    }));
+    asm.jcc(CC::Uge, l_done);
+    asm.push(I::base(RI::LoadMemIdxSubCompact {
+        width: SW::U8,
+        dst: R::Rdx,
+        base: R::Rsi,
+        idx: R::R10,
+    }));
+    asm.push(I::Superopt(SI::LoadMemIdxDisp {
+        width: MW::U8,
+        dst: R::R8,
+        base: R::Rdi,
+        idx: R::R11,
+        disp: D::Disp8(8),
+    }));
+    asm.push(I::base(RI::CmpRR {
+        lhs: R::Rdx,
+        rhs: R::R8,
+    }));
+    asm.jcc(CC::Ne, l_tnext);
+    asm.push(I::base(RI::IncReg(R::R10)));
+    asm.push(I::base(RI::IncReg(R::R11)));
+    asm.jmp(l_tcmp);
+
+    // .Ltnext
+    asm.bind_label(l_tnext);
+    asm.push(I::base(RI::IncReg(R::Rax)));
+    asm.jmp(l_tail);
+
+    // .Lnotfound
+    asm.bind_label(l_notfound);
+    asm.push(I::base(RI::MovImm64 {
+        dst: R::Rax,
+        imm: (-2i64) as u64,
+    }));
+
+    // .Ldone
+    asm.bind_label(l_done);
+    asm.push(I::Superopt(SI::Vzeroupper));
+
+    // .Lret
+    asm.bind_label(l_ret);
+    asm.push(I::base(RI::Ret));
+
+    let encoded = asm
+        .encode_leaf(BranchRelaxPolicy::RelaxShort)
+        .map_err(|e| CallError::new("E_LITERAL_FIND_ENCODE", format!("x86_typed encode failed: {e}")))?;
+    debug_assert_eq!(encoded.bytes.len(), LITERAL_FIND_AVX2_TEXT_LEN);
+    Ok(encoded.bytes)
+}
 
 /// Static stack use beyond the return address.
 pub const LITERAL_FIND_AVX2_STACK_BOUND_BYTES: usize = 0;
@@ -362,7 +502,7 @@ pub fn compile_literal_find_avx2(
         .filter(|s| !s.is_empty())
         .unwrap_or(prog.fn_name())
         .to_string();
-    let text_bytes = LITERAL_FIND_AVX2_TEXT.to_vec();
+    let text_bytes = emit_literal_find_avx2_text()?;
     let elf_bytes = package_linked_pic_elf64_so(&fn_name, &text_bytes, &[])?;
     Ok(CompiledLiteralFindAvx2 {
         fn_name,
@@ -497,7 +637,8 @@ mod tests {
             .split(',')
             .map(|tok| tok.trim().parse::<u8>().expect("decimal byte literal"))
             .collect();
-        assert_eq!(lean_bytes.as_slice(), &LITERAL_FIND_AVX2_TEXT[..]);
+        let emitted = emit_literal_find_avx2_text().expect("typed emit");
+        assert_eq!(lean_bytes.as_slice(), emitted.as_slice());
         assert!(
             LEAN_MODULE.contains(LITERAL_FIND_AVX2_TEXT_BLAKE3),
             "Lean module names the pinned BLAKE3"
@@ -506,17 +647,19 @@ mod tests {
 
     #[test]
     fn template_is_pinned_and_packaged_byte_for_byte() {
+        let emitted = emit_literal_find_avx2_text().expect("typed emit");
+        assert_eq!(emitted.len(), LITERAL_FIND_AVX2_TEXT_LEN);
         assert_eq!(
-            blake3::hash(&LITERAL_FIND_AVX2_TEXT).to_hex().as_str(),
+            blake3::hash(&emitted).to_hex().as_str(),
             LITERAL_FIND_AVX2_TEXT_BLAKE3
         );
         let out = compile_literal_find_avx2(LITERAL_FIND_SPEC_NSSA, None).expect("spec compiles");
         assert_eq!(out.fn_name, "noble_literal_find");
-        assert_eq!(out.text_bytes.as_slice(), &LITERAL_FIND_AVX2_TEXT[..]);
+        assert_eq!(out.text_bytes.as_slice(), emitted.as_slice());
         let loader_view =
             noble_pcc::pcc_elf::extract_elf_symbol_text(&out.elf_bytes, "noble_literal_find")
                 .expect("loader-view extraction");
-        assert_eq!(loader_view.bytes.as_slice(), &LITERAL_FIND_AVX2_TEXT[..]);
+        assert_eq!(loader_view.bytes.as_slice(), emitted.as_slice());
     }
 
     #[test]
@@ -927,9 +1070,9 @@ int main(int argc, char **argv) {
                 return;
             }
             let spec = recognize_literal_find_spec(LITERAL_FIND_SPEC_NSSA).expect("spec");
+            let emitted = emit_literal_find_avx2_text().expect("typed emit");
             let cases = cases(CASES);
-            let rows =
-                run("parity", &LITERAL_FIND_AVX2_TEXT, &cases).expect("harness ran to completion");
+            let rows = run("parity", &emitted, &cases).expect("harness ran to completion");
             assert_eq!(rows.len(), CASES);
             let mut found = 0usize;
             let mut refused = 0usize;
@@ -969,7 +1112,7 @@ int main(int argc, char **argv) {
                 eprintln!("SKIP: host CPU lacks AVX2 or POPCNT");
                 return;
             }
-            let mut mutant = LITERAL_FIND_AVX2_TEXT;
+            let mut mutant = emit_literal_find_avx2_text().expect("typed emit");
             assert_eq!(mutant[NOT_FOUND_IMM], 0xFE, "not-found immediate moved");
             mutant[NOT_FOUND_IMM] = 0xFD; // returns -3 instead of -2
             let cases = cases(600);
@@ -988,7 +1131,7 @@ int main(int argc, char **argv) {
                 eprintln!("SKIP: host CPU lacks AVX2 or POPCNT");
                 return;
             }
-            let mut mutant = LITERAL_FIND_AVX2_TEXT;
+            let mut mutant = emit_literal_find_avx2_text().expect("typed emit");
             assert_eq!(mutant[LOOP_BOUND_IMM], 0x20, "vector-loop bound moved");
             mutant[LOOP_BOUND_IMM] = 0x1F; // one more vector step: reads io[len]
             let status =

@@ -21,6 +21,10 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::x86_typed::{
+    AluOp, Avx2TypedInst, BranchRelaxPolicy, CondCode, DispKind, Gpr, MemWidth, Opmask,
+    RegAllocInst, ShiftOp, SubWidth, SuperoptTypedInst, TypedAsmProgram, Xmm, Ymm, Zmm,
+};
 use noble_pcc::pcc_elf::{
     bytes_to_hex, hash_pcc_ssa_source, hash_pcc_text_bytes, validate_carrier_fn_name, PccElfError,
 };
@@ -38,35 +42,6 @@ pub const OFFSET_LO_TBL_LO64: usize = 0x28;
 pub const OFFSET_LO_TBL_HI64: usize = 0x37;
 pub const OFFSET_HI_TBL_U32: usize = 0x4F;
 pub const OFFSET_SCALAR_MASK_U64: usize = 0xB7;
-
-/// Base 231-byte standalone PIC x86_64 AVX2 template (with zeroed constant slots at
-/// `0x28..0x30`, `0x37..0x3F`, `0x4F..0x53`, and `0xB7..0xBF`).
-///
-/// Instruction layout:
-/// - `0x00..0x18`: `xor eax,eax; test rdx,rdx; jle 0xE3; xor r8d,r8d; cmp rdx,0x20; jb 0xB5`
-/// - `0x18..0x61`: `ymm0 = broadcast(0x0F)`, `ymm1 = lo_tbl[0..16] x2`, `ymm2 = hi_tbl[0..4] x2`, `ymm3 = 0`
-/// - `0x61..0x70`: `rcx = rdx & -32; 8-byte nop`
-/// - `0x70..0xAD`: 32B AVX2 vector loop (`vmovdqu`, `vpsrlw 4`, `vpand`, `vpshufb`, `vpcmpeqb`, `vpmovmskb`, `not`, `popcnt`, `add`)
-/// - `0xAD..0xB5`: `vzeroupper; cmp r8, rdx; jae 0xE3`
-/// - `0xB5..0xE3`: `movabs r9, scalar_mask; nop;` + bitmask-shift scalar tail loop
-/// - `0xE3..0xE7`: `mov [rsi], rax; ret`
-const AVX2_TEMPLATE_BASE: [u8; AVX2_NIBBLE_LUT_TEMPLATE_LEN] = [
-    0x31, 0xC0, 0x48, 0x85, 0xD2, 0x0F, 0x8E, 0xD8, 0x00, 0x00, 0x00, 0x45, 0x31, 0xC0, 0x48, 0x83,
-    0xFA, 0x20, 0x0F, 0x82, 0x9D, 0x00, 0x00, 0x00, 0xB9, 0x0F, 0x00, 0x00, 0x00, 0xC5, 0xF9, 0x6E,
-    0xC1, 0xC4, 0xE2, 0x7D, 0x78, 0xC0, 0x48, 0xB9, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0xC4, 0xE1, 0xF9, 0x6E, 0xC9, 0x48, 0xB9, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC4,
-    0xE1, 0xF9, 0x6E, 0xD1, 0xC5, 0xF1, 0x6C, 0xCA, 0xC4, 0xE3, 0x75, 0x38, 0xC9, 0x01, 0xB9, 0x00,
-    0x00, 0x00, 0x00, 0xC5, 0xF9, 0x6E, 0xD1, 0xC4, 0xE3, 0x6D, 0x38, 0xD2, 0x01, 0xC5, 0xE1, 0xEF,
-    0xDB, 0x48, 0x89, 0xD1, 0x48, 0x83, 0xE1, 0xE0, 0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0xC4, 0xA1, 0x7E, 0x6F, 0x24, 0x07, 0xC5, 0xD5, 0x71, 0xD4, 0x04, 0xC5, 0xDD, 0xDB, 0xE0, 0xC4,
-    0xE2, 0x75, 0x00, 0xE4, 0xC5, 0xD5, 0xDB, 0xE8, 0xC4, 0xE2, 0x6D, 0x00, 0xED, 0xC5, 0xD5, 0xDB,
-    0xE4, 0xC5, 0xDD, 0x74, 0xE3, 0xC5, 0x7D, 0xD7, 0xCC, 0x41, 0xF7, 0xD1, 0xF3, 0x45, 0x0F, 0xB8,
-    0xC9, 0x4C, 0x01, 0xC8, 0x49, 0x83, 0xC0, 0x20, 0x49, 0x39, 0xC8, 0x72, 0xC3, 0xC5, 0xF8, 0x77,
-    0x49, 0x39, 0xD0, 0x73, 0x2E, 0x49, 0xB9, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x90,
-    0x42, 0x0F, 0xB6, 0x0C, 0x07, 0x45, 0x31, 0xD2, 0x80, 0xF9, 0x40, 0x41, 0x0F, 0x92, 0xC2, 0x4D,
-    0x89, 0xCB, 0x49, 0xD3, 0xEB, 0x45, 0x21, 0xDA, 0x4C, 0x01, 0xD0, 0x49, 0xFF, 0xC0, 0x49, 0x39,
-    0xD0, 0x72, 0xDD, 0x48, 0x89, 0x06, 0xC3,
-];
 
 /// Synthesized 2-nibble `vpshufb` lookup tables + 64-bit scalar tail mask for a byte-class scanner.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -633,63 +608,516 @@ pub const AVX512_OFFSET_LO_TBL_HI64: usize = 39;
 pub const AVX512_OFFSET_HI_TBL_LO64: usize = 65;
 pub const AVX512_OFFSET_HI_TBL_HI64: usize = 80;
 
-const AVX512_SEG0: [u8; 24] = [
-    0x31, 0xC0, 0x48, 0x85, 0xD2, 0x0F, 0x8E, 0x0C, 0x01, 0x00, 0x00, 0xB9, 0x0F, 0x00, 0x00, 0x00,
-    0x62, 0xF2, 0x7D, 0x48, 0x7A, 0xC1, 0x48, 0xB9,
-];
-const AVX512_SEG1: [u8; 7] = [0xC4, 0xE1, 0xF9, 0x6E, 0xC9, 0x48, 0xB9];
-const AVX512_SEG2: [u8; 18] = [
-    0xC4, 0xE1, 0xF9, 0x6E, 0xD1, 0xC5, 0xF1, 0x6C, 0xCA, 0x62, 0xF3, 0xF5, 0x48, 0x43, 0xC9, 0x00,
-    0x48, 0xB9,
-];
-const AVX512_SEG3: [u8; 7] = [0xC4, 0xE1, 0xF9, 0x6E, 0xD1, 0x48, 0xB9];
-const AVX512_SEG4: [u8; 195] = [
-    0xC4, 0xE1, 0xF9, 0x6E, 0xD9, 0xC5, 0xE9, 0x6C, 0xD3, 0x62, 0xF3, 0xED, 0x48, 0x43, 0xD2, 0x00,
-    0x45, 0x31, 0xC0, 0x48, 0x89, 0xD1, 0x48, 0x83, 0xE1, 0xC0, 0x74, 0x4E, 0x0F, 0x1F, 0x84, 0x00,
-    0x00, 0x00, 0x00, 0x00, 0x0F, 0x1F, 0x40, 0x00, 0x62, 0xB1, 0x7F, 0x48, 0x6F, 0x24, 0x07, 0x62,
-    0xF1, 0x55, 0x48, 0x71, 0xD4, 0x04, 0x62, 0xF1, 0xDD, 0x48, 0xDB, 0xE0, 0x62, 0xF2, 0x75, 0x48,
-    0x00, 0xE4, 0x62, 0xF1, 0xD5, 0x48, 0xDB, 0xE8, 0x62, 0xF2, 0x6D, 0x48, 0x00, 0xED, 0x62, 0xF2,
-    0x55, 0x48, 0x26, 0xCC, 0xC4, 0x61, 0xFB, 0x93, 0xC9, 0xF3, 0x4D, 0x0F, 0xB8, 0xC9, 0x4C, 0x01,
-    0xC8, 0x49, 0x83, 0xC0, 0x40, 0x49, 0x39, 0xC8, 0x72, 0xBE, 0x48, 0x89, 0xD1, 0x4C, 0x29, 0xC1,
-    0x74, 0x4A, 0x41, 0xB9, 0x01, 0x00, 0x00, 0x00, 0x49, 0xD3, 0xE1, 0x49, 0xFF, 0xC9, 0xC4, 0xC1,
-    0xFB, 0x92, 0xD1, 0x62, 0xB1, 0x7F, 0xCA, 0x6F, 0x24, 0x07, 0x62, 0xF1, 0x55, 0x48, 0x71, 0xD4,
-    0x04, 0x62, 0xF1, 0xDD, 0x48, 0xDB, 0xE0, 0x62, 0xF2, 0x75, 0x48, 0x00, 0xE4, 0x62, 0xF1, 0xD5,
-    0x48, 0xDB, 0xE8, 0x62, 0xF2, 0x6D, 0x48, 0x00, 0xED, 0x62, 0xF2, 0x55, 0x4A, 0x26, 0xCC, 0xC4,
-    0x61, 0xFB, 0x93, 0xC9, 0xF3, 0x4D, 0x0F, 0xB8, 0xC9, 0x4C, 0x01, 0xC8, 0xC5, 0xF8, 0x77, 0x48,
-    0x89, 0x06, 0xC3,
-];
+fn build_avx512_nibble_lut_program(lut: &Avx512NibbleLutSpec) -> TypedAsmProgram<Avx2TypedInst> {
+    use AluOp as A;
+    use Avx2TypedInst as I;
+    use CondCode as CC;
+    use DispKind as D;
+    use Gpr as R;
+    use MemWidth as MW;
+    use Opmask as K;
+    use RegAllocInst as RI;
+    use ShiftOp as SH;
+    use SuperoptTypedInst as SI;
 
-/// Emits the exact 283-byte standalone PIC x86_64 AVX-512BW full-`u8` `.text` machine code for `lut`.
-pub fn emit_avx512_nibble_lut_text(lut: &Avx512NibbleLutSpec) -> Vec<u8> {
-    let mut text = Vec::with_capacity(AVX512_NIBBLE_LUT_TEMPLATE_LEN);
-    text.extend_from_slice(&AVX512_SEG0);
-    debug_assert_eq!(text.len(), AVX512_OFFSET_LO_TBL_LO64);
-    text.extend_from_slice(&lut.lo_tbl_lo64.to_le_bytes());
-    text.extend_from_slice(&AVX512_SEG1);
-    debug_assert_eq!(text.len(), AVX512_OFFSET_LO_TBL_HI64);
-    text.extend_from_slice(&lut.lo_tbl_hi64.to_le_bytes());
-    text.extend_from_slice(&AVX512_SEG2);
-    debug_assert_eq!(text.len(), AVX512_OFFSET_HI_TBL_LO64);
-    text.extend_from_slice(&lut.hi_tbl_lo64.to_le_bytes());
-    text.extend_from_slice(&AVX512_SEG3);
-    debug_assert_eq!(text.len(), AVX512_OFFSET_HI_TBL_HI64);
-    text.extend_from_slice(&lut.hi_tbl_hi64.to_le_bytes());
-    text.extend_from_slice(&AVX512_SEG4);
-    debug_assert_eq!(text.len(), AVX512_NIBBLE_LUT_TEMPLATE_LEN);
-    text
+    let mut asm: TypedAsmProgram<Avx2TypedInst> = TypedAsmProgram::new();
+    let l_vec_loop = asm.new_label();
+    let l_tail = asm.new_label();
+    let l_done = asm.new_label();
+    let l_store_ret = asm.new_label();
+
+    // Entry: count = 0; if n <= 0 goto store_ret
+    asm.push(I::base(RI::XorSelf32 { dst: R::Rax }));
+    asm.push(I::base(RI::TestSelf(R::Rdx)));
+    asm.jcc(CC::Sle, l_store_ret);
+
+    // Broadcast nibble mask 0x0F into zmm0
+    asm.push(I::base(RI::MovImm32Z {
+        dst: R::Rcx,
+        imm: 0x0f,
+    }));
+    asm.push(I::VpbroadcastbZmmFromGpr {
+        dst: Zmm::Zmm0,
+        src: R::Rcx,
+    });
+
+    // Load 16-byte lo_tbl into all four 128-bit lanes of zmm1
+    asm.push(I::base(RI::MovImm64 {
+        dst: R::Rcx,
+        imm: lut.lo_tbl_lo64,
+    }));
+    asm.push(I::VmovqFromGpr64 {
+        dst: Xmm::Xmm1,
+        src: R::Rcx,
+    });
+    asm.push(I::base(RI::MovImm64 {
+        dst: R::Rcx,
+        imm: lut.lo_tbl_hi64,
+    }));
+    asm.push(I::VmovqFromGpr64 {
+        dst: Xmm::Xmm2,
+        src: R::Rcx,
+    });
+    asm.push(I::VpunpcklqdqXmm {
+        dst: Xmm::Xmm1,
+        src1: Xmm::Xmm1,
+        src2: Xmm::Xmm2,
+    });
+    asm.push(I::Vshufi64x2Zmm {
+        dst: Zmm::Zmm1,
+        src1: Zmm::Zmm1,
+        src2: Zmm::Zmm1,
+        imm8: 0,
+    });
+
+    // Load 16-byte hi_tbl into all four 128-bit lanes of zmm2
+    asm.push(I::base(RI::MovImm64 {
+        dst: R::Rcx,
+        imm: lut.hi_tbl_lo64,
+    }));
+    asm.push(I::VmovqFromGpr64 {
+        dst: Xmm::Xmm2,
+        src: R::Rcx,
+    });
+    asm.push(I::base(RI::MovImm64 {
+        dst: R::Rcx,
+        imm: lut.hi_tbl_hi64,
+    }));
+    asm.push(I::VmovqFromGpr64 {
+        dst: Xmm::Xmm3,
+        src: R::Rcx,
+    });
+    asm.push(I::VpunpcklqdqXmm {
+        dst: Xmm::Xmm2,
+        src1: Xmm::Xmm2,
+        src2: Xmm::Xmm3,
+    });
+    asm.push(I::Vshufi64x2Zmm {
+        dst: Zmm::Zmm2,
+        src1: Zmm::Zmm2,
+        src2: Zmm::Zmm2,
+        imm8: 0,
+    });
+
+    // r8 = 0; rcx = n & -64; if rcx == 0 goto tail
+    asm.push(I::base(RI::XorSelf32 { dst: R::R8 }));
+    asm.push(I::base(RI::MovRR {
+        dst: R::Rcx,
+        src: R::Rdx,
+    }));
+    asm.push(I::base(RI::AluRI8 {
+        op: A::Band,
+        dst: R::Rcx,
+        imm8: -64,
+    }));
+    asm.jcc(CC::Eq, l_tail);
+    asm.push(I::Nop8);
+    asm.push(I::Nop4);
+
+    // 64B/iter AVX-512BW main loop
+    asm.bind_label(l_vec_loop);
+    asm.push(I::Vmovdqu8ZmmLoadIdx {
+        dst: Zmm::Zmm4,
+        base: R::Rdi,
+        idx: R::R8,
+        mask: None,
+    });
+    asm.push(I::VpsrlwZmmImm8 {
+        dst: Zmm::Zmm5,
+        src: Zmm::Zmm4,
+        imm8: 4,
+    });
+    asm.push(I::VpandqZmm {
+        dst: Zmm::Zmm4,
+        src1: Zmm::Zmm4,
+        src2: Zmm::Zmm0,
+    });
+    asm.push(I::VpshufbZmm {
+        dst: Zmm::Zmm4,
+        src1: Zmm::Zmm1,
+        src2: Zmm::Zmm4,
+    });
+    asm.push(I::VpandqZmm {
+        dst: Zmm::Zmm5,
+        src1: Zmm::Zmm5,
+        src2: Zmm::Zmm0,
+    });
+    asm.push(I::VpshufbZmm {
+        dst: Zmm::Zmm5,
+        src1: Zmm::Zmm2,
+        src2: Zmm::Zmm5,
+    });
+    asm.push(I::VptestmbZmm {
+        dst: K::K1,
+        src1: Zmm::Zmm5,
+        src2: Zmm::Zmm4,
+        mask: None,
+    });
+    asm.push(I::KmovqToGpr {
+        dst: R::R9,
+        src: K::K1,
+    });
+    asm.push(I::Popcnt64 {
+        dst: R::R9,
+        src: R::R9,
+    });
+    asm.push(I::base(RI::AluRR {
+        op: A::Add,
+        dst: R::Rax,
+        src: R::R9,
+    }));
+    asm.push(I::base(RI::AluRI8 {
+        op: A::Add,
+        dst: R::R8,
+        imm8: 64,
+    }));
+    asm.push(I::base(RI::CmpRR {
+        lhs: R::R8,
+        rhs: R::Rcx,
+    }));
+    asm.jcc(CC::Ult, l_vec_loop);
+
+    // Fault-suppressing opmask tail for rem = n - r8 in 1..=63
+    asm.bind_label(l_tail);
+    asm.push(I::base(RI::MovRR {
+        dst: R::Rcx,
+        src: R::Rdx,
+    }));
+    asm.push(I::base(RI::AluRR {
+        op: A::Sub,
+        dst: R::Rcx,
+        src: R::R8,
+    }));
+    asm.jcc(CC::Eq, l_done);
+    asm.push(I::base(RI::MovImm32Z {
+        dst: R::R9,
+        imm: 1,
+    }));
+    asm.push(I::base(RI::ShiftCl {
+        op: SH::Shl,
+        dst: R::R9,
+    }));
+    asm.push(I::DecReg(R::R9));
+    asm.push(I::KmovqFromGpr {
+        dst: K::K2,
+        src: R::R9,
+    });
+    asm.push(I::Vmovdqu8ZmmLoadIdx {
+        dst: Zmm::Zmm4,
+        base: R::Rdi,
+        idx: R::R8,
+        mask: Some((K::K2, true)),
+    });
+    asm.push(I::VpsrlwZmmImm8 {
+        dst: Zmm::Zmm5,
+        src: Zmm::Zmm4,
+        imm8: 4,
+    });
+    asm.push(I::VpandqZmm {
+        dst: Zmm::Zmm4,
+        src1: Zmm::Zmm4,
+        src2: Zmm::Zmm0,
+    });
+    asm.push(I::VpshufbZmm {
+        dst: Zmm::Zmm4,
+        src1: Zmm::Zmm1,
+        src2: Zmm::Zmm4,
+    });
+    asm.push(I::VpandqZmm {
+        dst: Zmm::Zmm5,
+        src1: Zmm::Zmm5,
+        src2: Zmm::Zmm0,
+    });
+    asm.push(I::VpshufbZmm {
+        dst: Zmm::Zmm5,
+        src1: Zmm::Zmm2,
+        src2: Zmm::Zmm5,
+    });
+    asm.push(I::VptestmbZmm {
+        dst: K::K1,
+        src1: Zmm::Zmm5,
+        src2: Zmm::Zmm4,
+        mask: Some(K::K2),
+    });
+    asm.push(I::KmovqToGpr {
+        dst: R::R9,
+        src: K::K1,
+    });
+    asm.push(I::Popcnt64 {
+        dst: R::R9,
+        src: R::R9,
+    });
+    asm.push(I::base(RI::AluRR {
+        op: A::Add,
+        dst: R::Rax,
+        src: R::R9,
+    }));
+
+    asm.bind_label(l_done);
+    asm.push(I::Superopt(SI::Vzeroupper));
+
+    asm.bind_label(l_store_ret);
+    asm.push(I::base(RI::StoreMemDisp {
+        width: MW::U64,
+        base: R::Rsi,
+        disp: D::Zero,
+        src: R::Rax,
+    }));
+    asm.push(I::base(RI::Ret));
+    asm
 }
 
-/// Emits the exact 231-byte standalone PIC x86_64 AVX2 `.text` machine code for `lut`.
+fn build_avx2_nibble_lut_program(lut: &Avx2NibbleLutSpec) -> TypedAsmProgram<Avx2TypedInst> {
+    use AluOp as A;
+    use Avx2TypedInst as I;
+    use CondCode as CC;
+    use DispKind as D;
+    use Gpr as R;
+    use MemWidth as MW;
+    use RegAllocInst as RI;
+    use ShiftOp as SH;
+    use SubWidth as SW;
+    use SuperoptTypedInst as SI;
+
+    let mut asm: TypedAsmProgram<Avx2TypedInst> = TypedAsmProgram::new();
+    let l_vec_loop = asm.new_label();
+    let l_scalar_init = asm.new_label();
+    let l_scalar_loop = asm.new_label();
+    let l_store_ret = asm.new_label();
+
+    // Prologue: rax = 0; if rdx <= 0 goto store_ret; r8 = 0; if rdx < 32 goto scalar_init
+    asm.push(I::base(RI::XorSelf32 { dst: R::Rax }));
+    asm.push(I::base(RI::TestSelf(R::Rdx)));
+    asm.jcc(CC::Sle, l_store_ret);
+    asm.push(I::base(RI::XorSelf32 { dst: R::R8 }));
+    asm.push(I::base(RI::CmpRI8 {
+        lhs: R::Rdx,
+        imm8: 0x20,
+    }));
+    asm.jcc(CC::Ult, l_scalar_init);
+
+    // Vector table setup: ymm0 = broadcast(0x0F), ymm1 = lo_tbl x2, ymm2 = hi_tbl x2, ymm3 = 0
+    asm.push(I::base(RI::MovImm32Z {
+        dst: R::Rcx,
+        imm: 0x0f,
+    }));
+    asm.push(I::VmovdFromGpr32 {
+        dst: Xmm::Xmm0,
+        src: R::Rcx,
+    });
+    asm.push(I::VpbroadcastbYmm {
+        dst: Ymm::Ymm0,
+        src: Xmm::Xmm0,
+    });
+    asm.push(I::base(RI::MovImm64 {
+        dst: R::Rcx,
+        imm: lut.lo_tbl_lo64,
+    }));
+    asm.push(I::VmovqFromGpr64 {
+        dst: Xmm::Xmm1,
+        src: R::Rcx,
+    });
+    asm.push(I::base(RI::MovImm64 {
+        dst: R::Rcx,
+        imm: lut.lo_tbl_hi64,
+    }));
+    asm.push(I::VmovqFromGpr64 {
+        dst: Xmm::Xmm2,
+        src: R::Rcx,
+    });
+    asm.push(I::VpunpcklqdqXmm {
+        dst: Xmm::Xmm1,
+        src1: Xmm::Xmm1,
+        src2: Xmm::Xmm2,
+    });
+    asm.push(I::Vinserti128 {
+        dst: Ymm::Ymm1,
+        src1: Ymm::Ymm1,
+        src2: Xmm::Xmm1,
+        imm8: 1,
+    });
+    asm.push(I::base(RI::MovImm32Z {
+        dst: R::Rcx,
+        imm: lut.hi_tbl_u32,
+    }));
+    asm.push(I::VmovdFromGpr32 {
+        dst: Xmm::Xmm2,
+        src: R::Rcx,
+    });
+    asm.push(I::Vinserti128 {
+        dst: Ymm::Ymm2,
+        src1: Ymm::Ymm2,
+        src2: Xmm::Xmm2,
+        imm8: 1,
+    });
+    asm.push(I::VpxorXmm {
+        dst: Xmm::Xmm3,
+        src1: Xmm::Xmm3,
+        src2: Xmm::Xmm3,
+    });
+    asm.push(I::base(RI::MovRR {
+        dst: R::Rcx,
+        src: R::Rdx,
+    }));
+    asm.push(I::base(RI::AluRI8 {
+        op: A::Band,
+        dst: R::Rcx,
+        imm8: -32,
+    }));
+    asm.push(I::Nop8);
+
+    // 32B/iter AVX2 nibble-LUT loop
+    asm.bind_label(l_vec_loop);
+    asm.push(I::Superopt(SI::VmovdquLoadIdx {
+        dst: Ymm::Ymm4,
+        base: R::Rdi,
+        idx: R::R8,
+    }));
+    asm.push(I::VpsrlwYmmImm8 {
+        dst: Ymm::Ymm5,
+        src: Ymm::Ymm4,
+        imm8: 4,
+    });
+    asm.push(I::VpandYmm {
+        dst: Ymm::Ymm4,
+        src1: Ymm::Ymm4,
+        src2: Ymm::Ymm0,
+    });
+    asm.push(I::VpshufbYmm {
+        dst: Ymm::Ymm4,
+        src1: Ymm::Ymm1,
+        src2: Ymm::Ymm4,
+    });
+    asm.push(I::VpandYmm {
+        dst: Ymm::Ymm5,
+        src1: Ymm::Ymm5,
+        src2: Ymm::Ymm0,
+    });
+    asm.push(I::VpshufbYmm {
+        dst: Ymm::Ymm5,
+        src1: Ymm::Ymm2,
+        src2: Ymm::Ymm5,
+    });
+    asm.push(I::VpandYmm {
+        dst: Ymm::Ymm4,
+        src1: Ymm::Ymm5,
+        src2: Ymm::Ymm4,
+    });
+    asm.push(I::VpcmpeqbYmm {
+        dst: Ymm::Ymm4,
+        src1: Ymm::Ymm4,
+        src2: Ymm::Ymm3,
+    });
+    asm.push(I::VpmovmskbYmm {
+        dst: R::R9,
+        src: Ymm::Ymm4,
+    });
+    asm.push(I::Not32(R::R9));
+    asm.push(I::Popcnt32 {
+        dst: R::R9,
+        src: R::R9,
+    });
+    asm.push(I::base(RI::AluRR {
+        op: A::Add,
+        dst: R::Rax,
+        src: R::R9,
+    }));
+    asm.push(I::base(RI::AluRI8 {
+        op: A::Add,
+        dst: R::R8,
+        imm8: 32,
+    }));
+    asm.push(I::base(RI::CmpRR {
+        lhs: R::R8,
+        rhs: R::Rcx,
+    }));
+    asm.jcc(CC::Ult, l_vec_loop);
+
+    asm.push(I::Superopt(SI::Vzeroupper));
+    asm.push(I::base(RI::CmpRR {
+        lhs: R::R8,
+        rhs: R::Rdx,
+    }));
+    asm.jcc(CC::Uge, l_store_ret);
+
+    // Scalar bitmask-shift tail loop
+    asm.bind_label(l_scalar_init);
+    asm.push(I::base(RI::MovImm64 {
+        dst: R::R9,
+        imm: lut.scalar_mask,
+    }));
+    asm.push(I::Nop1);
+
+    asm.bind_label(l_scalar_loop);
+    asm.push(I::base(RI::LoadMemIdxSubCompact {
+        width: SW::U8,
+        dst: R::Rcx,
+        base: R::Rdi,
+        idx: R::R8,
+    }));
+    asm.push(I::base(RI::XorSelf32 { dst: R::R10 }));
+    asm.push(I::Cmp8RI8 {
+        lhs: R::Rcx,
+        imm8: 64,
+    });
+    asm.push(I::SetccReg8 {
+        cc: CC::Ult,
+        dst: R::R10,
+    });
+    asm.push(I::base(RI::MovRR {
+        dst: R::R11,
+        src: R::R9,
+    }));
+    asm.push(I::base(RI::ShiftCl {
+        op: SH::Shr,
+        dst: R::R11,
+    }));
+    asm.push(I::Superopt(SI::Alu32RR {
+        op: A::Band,
+        dst: R::R10,
+        src: R::R11,
+    }));
+    asm.push(I::base(RI::AluRR {
+        op: A::Add,
+        dst: R::Rax,
+        src: R::R10,
+    }));
+    asm.push(I::base(RI::IncReg(R::R8)));
+    asm.push(I::base(RI::CmpRR {
+        lhs: R::R8,
+        rhs: R::Rdx,
+    }));
+    asm.jcc(CC::Ult, l_scalar_loop);
+
+    asm.bind_label(l_store_ret);
+    asm.push(I::base(RI::StoreMemDisp {
+        width: MW::U64,
+        base: R::Rsi,
+        disp: D::Zero,
+        src: R::Rax,
+    }));
+    asm.push(I::base(RI::Ret));
+    asm
+}
+
+/// Emits the exact 283-byte standalone PIC x86_64 AVX-512BW full-`u8` `.text` machine code for `lut`
+/// via the raw-free [`TypedAsmProgram<Avx2TypedInst>`] instruction stream.
+pub fn emit_avx512_nibble_lut_text(lut: &Avx512NibbleLutSpec) -> Vec<u8> {
+    let encoded = build_avx512_nibble_lut_program(lut)
+        .encode_leaf(BranchRelaxPolicy::RelaxShort)
+        .expect("static AVX-512BW nibble-LUT typed program must encode");
+    debug_assert_eq!(encoded.bytes.len(), AVX512_NIBBLE_LUT_TEMPLATE_LEN);
+    encoded.bytes
+}
+
+/// Emits the exact 231-byte standalone PIC x86_64 AVX2 `.text` machine code for `lut`
+/// via the raw-free [`TypedAsmProgram<Avx2TypedInst>`] instruction stream.
 pub fn emit_avx2_nibble_lut_text(lut: &Avx2NibbleLutSpec) -> Vec<u8> {
-    let mut text = AVX2_TEMPLATE_BASE.to_vec();
-    text[OFFSET_LO_TBL_LO64..OFFSET_LO_TBL_LO64 + 8]
-        .copy_from_slice(&lut.lo_tbl_lo64.to_le_bytes());
-    text[OFFSET_LO_TBL_HI64..OFFSET_LO_TBL_HI64 + 8]
-        .copy_from_slice(&lut.lo_tbl_hi64.to_le_bytes());
-    text[OFFSET_HI_TBL_U32..OFFSET_HI_TBL_U32 + 4].copy_from_slice(&lut.hi_tbl_u32.to_le_bytes());
-    text[OFFSET_SCALAR_MASK_U64..OFFSET_SCALAR_MASK_U64 + 8]
-        .copy_from_slice(&lut.scalar_mask.to_le_bytes());
-    text
+    let encoded = build_avx2_nibble_lut_program(lut)
+        .encode_leaf(BranchRelaxPolicy::RelaxShort)
+        .expect("static AVX2 nibble-LUT typed program must encode");
+    debug_assert_eq!(encoded.bytes.len(), AVX2_NIBBLE_LUT_TEMPLATE_LEN);
+    encoded.bytes
 }
 
 // ============================================================================
@@ -701,9 +1129,7 @@ fn align_up_usize(val: usize, align: usize) -> usize {
     (val + align - 1) & !(align - 1)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn push_phdr(
-    buf: &mut Vec<u8>,
+struct ElfPhdrSpec {
     p_type: u32,
     p_flags: u32,
     p_offset: u64,
@@ -711,20 +1137,20 @@ fn push_phdr(
     p_filesz: u64,
     p_memsz: u64,
     p_align: u64,
-) {
-    buf.extend_from_slice(&p_type.to_le_bytes());
-    buf.extend_from_slice(&p_flags.to_le_bytes());
-    buf.extend_from_slice(&p_offset.to_le_bytes());
-    buf.extend_from_slice(&p_vaddr.to_le_bytes());
-    buf.extend_from_slice(&p_vaddr.to_le_bytes()); // p_paddr
-    buf.extend_from_slice(&p_filesz.to_le_bytes());
-    buf.extend_from_slice(&p_memsz.to_le_bytes());
-    buf.extend_from_slice(&p_align.to_le_bytes());
 }
 
-#[allow(clippy::too_many_arguments)]
-fn push_shdr(
-    buf: &mut Vec<u8>,
+fn push_phdr(buf: &mut Vec<u8>, spec: ElfPhdrSpec) {
+    buf.extend_from_slice(&spec.p_type.to_le_bytes());
+    buf.extend_from_slice(&spec.p_flags.to_le_bytes());
+    buf.extend_from_slice(&spec.p_offset.to_le_bytes());
+    buf.extend_from_slice(&spec.p_vaddr.to_le_bytes());
+    buf.extend_from_slice(&spec.p_vaddr.to_le_bytes()); // p_paddr
+    buf.extend_from_slice(&spec.p_filesz.to_le_bytes());
+    buf.extend_from_slice(&spec.p_memsz.to_le_bytes());
+    buf.extend_from_slice(&spec.p_align.to_le_bytes());
+}
+
+struct ElfShdrSpec {
     sh_name: u32,
     sh_type: u32,
     sh_flags: u64,
@@ -735,17 +1161,19 @@ fn push_shdr(
     sh_info: u32,
     sh_addralign: u64,
     sh_entsize: u64,
-) {
-    buf.extend_from_slice(&sh_name.to_le_bytes());
-    buf.extend_from_slice(&sh_type.to_le_bytes());
-    buf.extend_from_slice(&sh_flags.to_le_bytes());
-    buf.extend_from_slice(&sh_addr.to_le_bytes());
-    buf.extend_from_slice(&sh_offset.to_le_bytes());
-    buf.extend_from_slice(&sh_size.to_le_bytes());
-    buf.extend_from_slice(&sh_link.to_le_bytes());
-    buf.extend_from_slice(&sh_info.to_le_bytes());
-    buf.extend_from_slice(&sh_addralign.to_le_bytes());
-    buf.extend_from_slice(&sh_entsize.to_le_bytes());
+}
+
+fn push_shdr(buf: &mut Vec<u8>, spec: ElfShdrSpec) {
+    buf.extend_from_slice(&spec.sh_name.to_le_bytes());
+    buf.extend_from_slice(&spec.sh_type.to_le_bytes());
+    buf.extend_from_slice(&spec.sh_flags.to_le_bytes());
+    buf.extend_from_slice(&spec.sh_addr.to_le_bytes());
+    buf.extend_from_slice(&spec.sh_offset.to_le_bytes());
+    buf.extend_from_slice(&spec.sh_size.to_le_bytes());
+    buf.extend_from_slice(&spec.sh_link.to_le_bytes());
+    buf.extend_from_slice(&spec.sh_info.to_le_bytes());
+    buf.extend_from_slice(&spec.sh_addralign.to_le_bytes());
+    buf.extend_from_slice(&spec.sh_entsize.to_le_bytes());
 }
 
 /// Packages standalone PIC x86_64 `.text` bytes into a clean `-nostdlib` ELF64 `ET_DYN` shared
@@ -896,146 +1324,204 @@ pub fn package_pic_text_as_elf64_so(
     // Emit 9 section headers (NULL, .dynsym, .dynstr, .text, .dynamic, .symtab, .strtab, .shstrtab, .hash)
     let shnum: u16 = 9;
     let shstrndx: u16 = 7;
-    push_shdr(&mut elf, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0); // 0: NULL
     push_shdr(
         &mut elf,
-        sh_dynsym_name,
-        SHT_DYNSYM,
-        SHF_ALLOC,
-        dynsym_off as u64,
-        dynsym_off as u64,
-        sym_entries.len() as u64,
-        2,
-        1,
-        8,
-        24,
+        ElfShdrSpec {
+            sh_name: 0,
+            sh_type: 0,
+            sh_flags: 0,
+            sh_addr: 0,
+            sh_offset: 0,
+            sh_size: 0,
+            sh_link: 0,
+            sh_info: 0,
+            sh_addralign: 0,
+            sh_entsize: 0,
+        },
+    ); // 0: NULL
+    push_shdr(
+        &mut elf,
+        ElfShdrSpec {
+            sh_name: sh_dynsym_name,
+            sh_type: SHT_DYNSYM,
+            sh_flags: SHF_ALLOC,
+            sh_addr: dynsym_off as u64,
+            sh_offset: dynsym_off as u64,
+            sh_size: sym_entries.len() as u64,
+            sh_link: 2,
+            sh_info: 1,
+            sh_addralign: 8,
+            sh_entsize: 24,
+        },
     ); // 1: .dynsym
     push_shdr(
         &mut elf,
-        sh_dynstr_name,
-        SHT_STRTAB,
-        SHF_ALLOC,
-        dynstr_off as u64,
-        dynstr_off as u64,
-        dynstr.len() as u64,
-        0,
-        0,
-        1,
-        0,
+        ElfShdrSpec {
+            sh_name: sh_dynstr_name,
+            sh_type: SHT_STRTAB,
+            sh_flags: SHF_ALLOC,
+            sh_addr: dynstr_off as u64,
+            sh_offset: dynstr_off as u64,
+            sh_size: dynstr.len() as u64,
+            sh_link: 0,
+            sh_info: 0,
+            sh_addralign: 1,
+            sh_entsize: 0,
+        },
     ); // 2: .dynstr
     push_shdr(
         &mut elf,
-        sh_text_name,
-        SHT_PROGBITS,
-        SHF_ALLOC | SHF_EXECINSTR,
-        text_vaddr,
-        text_off as u64,
-        text_bytes.len() as u64,
-        0,
-        0,
-        16,
-        0,
+        ElfShdrSpec {
+            sh_name: sh_text_name,
+            sh_type: SHT_PROGBITS,
+            sh_flags: SHF_ALLOC | SHF_EXECINSTR,
+            sh_addr: text_vaddr,
+            sh_offset: text_off as u64,
+            sh_size: text_bytes.len() as u64,
+            sh_link: 0,
+            sh_info: 0,
+            sh_addralign: 16,
+            sh_entsize: 0,
+        },
     ); // 3: .text
     push_shdr(
         &mut elf,
-        sh_dynamic_name,
-        SHT_DYNAMIC,
-        SHF_WRITE | SHF_ALLOC,
-        dynamic_off as u64,
-        dynamic_off as u64,
-        dyn_bytes.len() as u64,
-        2,
-        0,
-        8,
-        16,
+        ElfShdrSpec {
+            sh_name: sh_dynamic_name,
+            sh_type: SHT_DYNAMIC,
+            sh_flags: SHF_WRITE | SHF_ALLOC,
+            sh_addr: dynamic_off as u64,
+            sh_offset: dynamic_off as u64,
+            sh_size: dyn_bytes.len() as u64,
+            sh_link: 2,
+            sh_info: 0,
+            sh_addralign: 8,
+            sh_entsize: 16,
+        },
     ); // 4: .dynamic
     push_shdr(
         &mut elf,
-        sh_symtab_name,
-        SHT_SYMTAB,
-        0,
-        0,
-        symtab_off as u64,
-        sym_entries.len() as u64,
-        6,
-        1,
-        8,
-        24,
+        ElfShdrSpec {
+            sh_name: sh_symtab_name,
+            sh_type: SHT_SYMTAB,
+            sh_flags: 0,
+            sh_addr: 0,
+            sh_offset: symtab_off as u64,
+            sh_size: sym_entries.len() as u64,
+            sh_link: 6,
+            sh_info: 1,
+            sh_addralign: 8,
+            sh_entsize: 24,
+        },
     ); // 5: .symtab
     push_shdr(
         &mut elf,
-        sh_strtab_name,
-        SHT_STRTAB,
-        0,
-        0,
-        strtab_off as u64,
-        dynstr.len() as u64,
-        0,
-        0,
-        1,
-        0,
+        ElfShdrSpec {
+            sh_name: sh_strtab_name,
+            sh_type: SHT_STRTAB,
+            sh_flags: 0,
+            sh_addr: 0,
+            sh_offset: strtab_off as u64,
+            sh_size: dynstr.len() as u64,
+            sh_link: 0,
+            sh_info: 0,
+            sh_addralign: 1,
+            sh_entsize: 0,
+        },
     ); // 6: .strtab
     push_shdr(
         &mut elf,
-        sh_shstrtab_name,
-        SHT_STRTAB,
-        0,
-        0,
-        shstrtab_off as u64,
-        shstrtab.len() as u64,
-        0,
-        0,
-        1,
-        0,
+        ElfShdrSpec {
+            sh_name: sh_shstrtab_name,
+            sh_type: SHT_STRTAB,
+            sh_flags: 0,
+            sh_addr: 0,
+            sh_offset: shstrtab_off as u64,
+            sh_size: shstrtab.len() as u64,
+            sh_link: 0,
+            sh_info: 0,
+            sh_addralign: 1,
+            sh_entsize: 0,
+        },
     ); // 7: .shstrtab
     push_shdr(
         &mut elf,
-        sh_hash_name,
-        SHT_HASH,
-        SHF_ALLOC,
-        hash_off as u64,
-        hash_off as u64,
-        hash_bytes.len() as u64,
-        1,
-        0,
-        4,
-        4,
+        ElfShdrSpec {
+            sh_name: sh_hash_name,
+            sh_type: SHT_HASH,
+            sh_flags: SHF_ALLOC,
+            sh_addr: hash_off as u64,
+            sh_offset: hash_off as u64,
+            sh_size: hash_bytes.len() as u64,
+            sh_link: 1,
+            sh_info: 0,
+            sh_addralign: 4,
+            sh_entsize: 4,
+        },
     ); // 8: .hash
 
     // Write Program Headers
     let mut ph_buf = Vec::with_capacity((phnum as usize) * ELF64_PHDR_SIZE);
-    push_phdr(&mut ph_buf, PT_LOAD, PF_R, 0, 0, ro_filesz, ro_filesz, 0x1000);
     push_phdr(
         &mut ph_buf,
-        PT_LOAD,
-        PF_R | PF_X,
-        text_off as u64,
-        text_vaddr,
-        text_bytes.len() as u64,
-        text_bytes.len() as u64,
-        0x1000,
+        ElfPhdrSpec {
+            p_type: PT_LOAD,
+            p_flags: PF_R,
+            p_offset: 0,
+            p_vaddr: 0,
+            p_filesz: ro_filesz,
+            p_memsz: ro_filesz,
+            p_align: 0x1000,
+        },
     );
     push_phdr(
         &mut ph_buf,
-        PT_LOAD,
-        PF_R | PF_W,
-        dynamic_off as u64,
-        dynamic_off as u64,
-        rw_filesz,
-        rw_filesz,
-        0x1000,
+        ElfPhdrSpec {
+            p_type: PT_LOAD,
+            p_flags: PF_R | PF_X,
+            p_offset: text_off as u64,
+            p_vaddr: text_vaddr,
+            p_filesz: text_bytes.len() as u64,
+            p_memsz: text_bytes.len() as u64,
+            p_align: 0x1000,
+        },
     );
     push_phdr(
         &mut ph_buf,
-        PT_DYNAMIC,
-        PF_R | PF_W,
-        dynamic_off as u64,
-        dynamic_off as u64,
-        rw_filesz,
-        rw_filesz,
-        8,
+        ElfPhdrSpec {
+            p_type: PT_LOAD,
+            p_flags: PF_R | PF_W,
+            p_offset: dynamic_off as u64,
+            p_vaddr: dynamic_off as u64,
+            p_filesz: rw_filesz,
+            p_memsz: rw_filesz,
+            p_align: 0x1000,
+        },
     );
-    push_phdr(&mut ph_buf, PT_GNU_STACK, PF_R | PF_W, 0, 0, 0, 0, 0x10);
+    push_phdr(
+        &mut ph_buf,
+        ElfPhdrSpec {
+            p_type: PT_DYNAMIC,
+            p_flags: PF_R | PF_W,
+            p_offset: dynamic_off as u64,
+            p_vaddr: dynamic_off as u64,
+            p_filesz: rw_filesz,
+            p_memsz: rw_filesz,
+            p_align: 8,
+        },
+    );
+    push_phdr(
+        &mut ph_buf,
+        ElfPhdrSpec {
+            p_type: PT_GNU_STACK,
+            p_flags: PF_R | PF_W,
+            p_offset: 0,
+            p_vaddr: 0,
+            p_filesz: 0,
+            p_memsz: 0,
+            p_align: 0x10,
+        },
+    );
     elf[ELF64_EHDR_SIZE..ELF64_EHDR_SIZE + ph_buf.len()].copy_from_slice(&ph_buf);
 
     // Write ELF64 Header (ET_DYN, EM_X86_64)
@@ -1110,20 +1596,199 @@ pub const RESP_INDEX_AVX512_TEMPLATE_LEN: usize = 191;
 /// 191-byte AVX-512BW + BMI1/BMI2 delimiter indexer template (`0x0A` for `'\n'`, `0x0D` for `'\r'`).
 pub const RESP_INDEX_AVX512_OFFSET_DELIM: usize = 0x16;
 
-const RESP_INDEX_AVX512_TEMPLATE_BASE: [u8; RESP_INDEX_AVX512_TEMPLATE_LEN] = [
-    0x31, 0xC0, 0x48, 0x85, 0xD2, 0x0F, 0x8E, 0xB3, 0x00, 0x00, 0x00, 0x48, 0x85, 0xC9, 0x0F, 0x8E,
-    0xAA, 0x00, 0x00, 0x00, 0x41, 0xB8, 0x0A, 0x00, 0x00, 0x00, 0x62, 0xD2, 0x7D, 0x48, 0x7A, 0xC0,
-    0x45, 0x31, 0xC9, 0x49, 0x89, 0xD0, 0x49, 0x83, 0xE0, 0xC0, 0x74, 0x3B, 0x62, 0xB1, 0x7F, 0x48,
-    0x6F, 0x0C, 0x0F, 0x62, 0xF1, 0x75, 0x48, 0x74, 0xC8, 0xC4, 0x61, 0xFB, 0x93, 0xD1, 0x4D, 0x85,
-    0xD2, 0x74, 0x1B, 0xF3, 0x4D, 0x0F, 0xBC, 0xDA, 0x4D, 0x01, 0xCB, 0x4C, 0x89, 0x1C, 0xC6, 0x48,
-    0xFF, 0xC0, 0x48, 0x39, 0xC8, 0x74, 0x64, 0xC4, 0xC2, 0xA8, 0xF3, 0xCA, 0x75, 0xE5, 0x49, 0x83,
-    0xC1, 0x40, 0x4D, 0x39, 0xC1, 0x72, 0xC5, 0x49, 0x89, 0xD0, 0x4D, 0x29, 0xC8, 0x74, 0x4C, 0x49,
-    0xC7, 0xC2, 0xFF, 0xFF, 0xFF, 0xFF, 0x41, 0xBB, 0x40, 0x00, 0x00, 0x00, 0x4D, 0x29, 0xC3, 0xC4,
-    0x42, 0xA3, 0xF7, 0xD2, 0xC4, 0xC1, 0xFB, 0x92, 0xD2, 0x62, 0xB1, 0x7F, 0xCA, 0x6F, 0x0C, 0x0F,
-    0x62, 0xF1, 0x75, 0x4A, 0x74, 0xC8, 0xC4, 0x61, 0xFB, 0x93, 0xD1, 0x4D, 0x85, 0xD2, 0x74, 0x1B,
-    0xF3, 0x4D, 0x0F, 0xBC, 0xDA, 0x4D, 0x01, 0xCB, 0x4C, 0x89, 0x1C, 0xC6, 0x48, 0xFF, 0xC0, 0x48,
-    0x39, 0xC8, 0x74, 0x07, 0xC4, 0xC2, 0xA8, 0xF3, 0xCA, 0x75, 0xE5, 0xC5, 0xF8, 0x77, 0xC3,
-];
+fn build_resp_index_avx512_program(delimiter_byte: u8) -> TypedAsmProgram<Avx2TypedInst> {
+    use AluOp as A;
+    use Avx2TypedInst as I;
+    use CondCode as CC;
+    use Gpr as R;
+    use Opmask as K;
+    use RegAllocInst as RI;
+    use SuperoptTypedInst as SI;
+
+    let mut asm: TypedAsmProgram<Avx2TypedInst> = TypedAsmProgram::new();
+    let l_vec_loop = asm.new_label();
+    let l_vec_bits = asm.new_label();
+    let l_vec_next = asm.new_label();
+    let l_tail = asm.new_label();
+    let l_tail_bits = asm.new_label();
+    let l_done = asm.new_label();
+    let l_ret = asm.new_label();
+
+    // Entry: count = 0; if n <= 0 || max_offsets <= 0 goto ret
+    asm.push(I::base(RI::XorSelf32 { dst: R::Rax }));
+    asm.push(I::base(RI::TestSelf(R::Rdx)));
+    asm.jcc(CC::Sle, l_ret);
+    asm.push(I::base(RI::TestSelf(R::Rcx)));
+    asm.jcc(CC::Sle, l_ret);
+
+    // Broadcast delimiter byte into zmm0; r9 = 0; r8 = n & -64
+    asm.push(I::base(RI::MovImm32Z {
+        dst: R::R8,
+        imm: u32::from(delimiter_byte),
+    }));
+    asm.push(I::VpbroadcastbZmmFromGpr {
+        dst: Zmm::Zmm0,
+        src: R::R8,
+    });
+    asm.push(I::base(RI::XorSelf32 { dst: R::R9 }));
+    asm.push(I::base(RI::MovRR {
+        dst: R::R8,
+        src: R::Rdx,
+    }));
+    asm.push(I::base(RI::AluRI8 {
+        op: A::Band,
+        dst: R::R8,
+        imm8: -64,
+    }));
+    asm.jcc(CC::Eq, l_tail);
+
+    // 64B/iter AVX-512BW + BMI1 tzcnt/blsr loop
+    asm.bind_label(l_vec_loop);
+    asm.push(I::Vmovdqu8ZmmLoadIdx {
+        dst: Zmm::Zmm1,
+        base: R::Rdi,
+        idx: R::R9,
+        mask: None,
+    });
+    asm.push(I::VpcmpeqbZmm {
+        dst: K::K1,
+        src1: Zmm::Zmm1,
+        src2: Zmm::Zmm0,
+        mask: None,
+    });
+    asm.push(I::KmovqToGpr {
+        dst: R::R10,
+        src: K::K1,
+    });
+    asm.push(I::base(RI::TestSelf(R::R10)));
+    asm.jcc(CC::Eq, l_vec_next);
+
+    asm.bind_label(l_vec_bits);
+    asm.push(I::Tzcnt64 {
+        dst: R::R11,
+        src: R::R10,
+    });
+    asm.push(I::base(RI::AluRR {
+        op: A::Add,
+        dst: R::R11,
+        src: R::R9,
+    }));
+    asm.push(I::StoreMemIdxScale8 {
+        base: R::Rsi,
+        idx: R::Rax,
+        src: R::R11,
+    });
+    asm.push(I::base(RI::IncReg(R::Rax)));
+    asm.push(I::base(RI::CmpRR {
+        lhs: R::Rax,
+        rhs: R::Rcx,
+    }));
+    asm.jcc(CC::Eq, l_done);
+    asm.push(I::Blsr64 {
+        dst: R::R10,
+        src: R::R10,
+    });
+    asm.jcc(CC::Ne, l_vec_bits);
+
+    asm.bind_label(l_vec_next);
+    asm.push(I::base(RI::AluRI8 {
+        op: A::Add,
+        dst: R::R9,
+        imm8: 64,
+    }));
+    asm.push(I::base(RI::CmpRR {
+        lhs: R::R9,
+        rhs: R::R8,
+    }));
+    asm.jcc(CC::Ult, l_vec_loop);
+
+    // Fault-suppressing opmask tail for rem = n - r9 in 1..=63
+    asm.bind_label(l_tail);
+    asm.push(I::base(RI::MovRR {
+        dst: R::R8,
+        src: R::Rdx,
+    }));
+    asm.push(I::base(RI::AluRR {
+        op: A::Sub,
+        dst: R::R8,
+        src: R::R9,
+    }));
+    asm.jcc(CC::Eq, l_done);
+    asm.push(I::base(RI::MovImm32S {
+        dst: R::R10,
+        imm: -1,
+    }));
+    asm.push(I::base(RI::MovImm32Z {
+        dst: R::R11,
+        imm: 64,
+    }));
+    asm.push(I::base(RI::AluRR {
+        op: A::Sub,
+        dst: R::R11,
+        src: R::R8,
+    }));
+    asm.push(I::Shrx64 {
+        dst: R::R10,
+        src: R::R10,
+        count: R::R11,
+    });
+    asm.push(I::KmovqFromGpr {
+        dst: K::K2,
+        src: R::R10,
+    });
+    asm.push(I::Vmovdqu8ZmmLoadIdx {
+        dst: Zmm::Zmm1,
+        base: R::Rdi,
+        idx: R::R9,
+        mask: Some((K::K2, true)),
+    });
+    asm.push(I::VpcmpeqbZmm {
+        dst: K::K1,
+        src1: Zmm::Zmm1,
+        src2: Zmm::Zmm0,
+        mask: Some(K::K2),
+    });
+    asm.push(I::KmovqToGpr {
+        dst: R::R10,
+        src: K::K1,
+    });
+    asm.push(I::base(RI::TestSelf(R::R10)));
+    asm.jcc(CC::Eq, l_done);
+
+    asm.bind_label(l_tail_bits);
+    asm.push(I::Tzcnt64 {
+        dst: R::R11,
+        src: R::R10,
+    });
+    asm.push(I::base(RI::AluRR {
+        op: A::Add,
+        dst: R::R11,
+        src: R::R9,
+    }));
+    asm.push(I::StoreMemIdxScale8 {
+        base: R::Rsi,
+        idx: R::Rax,
+        src: R::R11,
+    });
+    asm.push(I::base(RI::IncReg(R::Rax)));
+    asm.push(I::base(RI::CmpRR {
+        lhs: R::Rax,
+        rhs: R::Rcx,
+    }));
+    asm.jcc(CC::Eq, l_done);
+    asm.push(I::Blsr64 {
+        dst: R::R10,
+        src: R::R10,
+    });
+    asm.jcc(CC::Ne, l_tail_bits);
+
+    asm.bind_label(l_done);
+    asm.push(I::Superopt(SI::Vzeroupper));
+
+    asm.bind_label(l_ret);
+    asm.push(I::base(RI::Ret));
+    asm
+}
 
 /// Complete compiled AVX-512BW + BMI1/BMI2 delimiter/offset indexer produced from a Noble `.nssa` program.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1359,11 +2024,14 @@ pub fn extract_delimiter_indexer_byte_from_ssa(
 }
 
 /// Emits the exact 191-byte standalone PIC x86_64 AVX-512BW + BMI1/BMI2 delimiter indexer `.text`
-/// matching `X86_64RespIndexSem.buildRespIndexBytes` byte-for-byte.
+/// matching `X86_64RespIndexSem.buildRespIndexBytes` byte-for-byte via the raw-free
+/// [`TypedAsmProgram<Avx2TypedInst>`] instruction stream.
 pub fn emit_resp_index_avx512_text(delimiter_byte: u8) -> Vec<u8> {
-    let mut text = RESP_INDEX_AVX512_TEMPLATE_BASE.to_vec();
-    text[RESP_INDEX_AVX512_OFFSET_DELIM] = delimiter_byte;
-    text
+    let encoded = build_resp_index_avx512_program(delimiter_byte)
+        .encode_leaf(BranchRelaxPolicy::RelaxShort)
+        .expect("static AVX-512BW RESP indexer typed program must encode");
+    debug_assert_eq!(encoded.bytes.len(), RESP_INDEX_AVX512_TEMPLATE_LEN);
+    encoded.bytes
 }
 
 /// Compiles a parsed Noble `.nssa` delimiter/offset indexer directly to standalone 191-byte PIC

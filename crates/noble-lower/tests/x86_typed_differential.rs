@@ -23,9 +23,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use noble_lower::x86_typed::{
-    assemble_linked_text, encode_stream, pad_int3_to, AluOp, AsmProgram, BranchRelaxPolicy,
-    CallSiteId, CondCode, DispKind, Gpr, LabelId, MemWidth, RegAllocInst, ShiftOp, SpillDisp,
-    SubWidth, X86EncodeError,
+    assemble_linked_text, encode_stream, encode_typed_stream, pad_int3_to, AluOp, AsmProgram,
+    Avx2TypedInst, BranchRelaxPolicy, CallSiteId, CondCode, DispKind, Gpr, LabelId, MemWidth,
+    Opmask, RegAllocInst, RexWSubWidth, ShiftOp, SpillDisp, StoreWorldTypedInst, SubWidth,
+    SuperoptTypedInst, TypedAsmProgram, X86EncodeError, X86ExtEncodeError, Xmm, Ymm, Zmm,
 };
 
 struct DiffCase {
@@ -633,7 +634,12 @@ fn compile_lean_mod(lean_bin: &Path, proof_dir: &Path, olean_dir: &Path, module:
     );
 }
 
+static OLEAN_BUILD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn ensure_diff_oleans(lean_bin: &Path, proof_dir: &Path) -> PathBuf {
+    let _guard = OLEAN_BUILD_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     // Content-addressed cache strictly outside verification/gpu-lower/proofs/.
     let modules = [
         "NobleMemSem",
@@ -1314,4 +1320,1149 @@ fn pilot_structural_invariants_zero_raw_constructor_and_zero_raw_byte_pushes() {
             "store_world_regalloc.rs codegen section must contain ZERO `{forbidden}` raw byte sites"
         );
     }
+
+    // Step 7A structural invariant: ZERO `#[allow(` in x86_typed.rs or any of the 5 newly migrated emitters,
+    // and ZERO raw machine-code byte-push / template / patch_rel32 sites across all 5 remaining emitters!
+    for rel in [
+        "src/x86_typed.rs",
+        "src/store_world_superopt.rs",
+        "src/store_world_emit.rs",
+        "src/nssa_call_emit.rs",
+        "src/avx2_emit.rs",
+        "src/literal_find_avx2.rs",
+    ] {
+        let src = std::fs::read_to_string(manifest_dir.join(rel))
+            .unwrap_or_else(|e| panic!("read {rel}: {e}"));
+        assert!(
+            !src.contains("#[allow("),
+            "{rel} must contain ZERO `#[allow(...)]` attributes"
+        );
+    }
+
+    // store_world_superopt.rs: zero raw codegen pushes or SuperoptCodeStream
+    let superopt_src = std::fs::read_to_string(manifest_dir.join("src/store_world_superopt.rs"))
+        .expect("read store_world_superopt.rs");
+    let superopt_prod = &superopt_src[..superopt_src.find("#[cfg(test)]").unwrap_or(superopt_src.len())];
+    for forbidden in [
+        "fn emit_rex(",
+        "fn emit_vex256(",
+        "struct SuperoptCodeStream",
+        "self.code.cur",
+        "emitter.code.cur",
+        "patch_rel32",
+    ] {
+        assert!(
+            !superopt_prod.contains(forbidden),
+            "store_world_superopt.rs must contain ZERO `{forbidden}`"
+        );
+    }
+
+    // store_world_emit.rs: zero patch_rel32 or raw code Vec pushes in codegen section (before AST hash helper)
+    let sw_emit_src = std::fs::read_to_string(manifest_dir.join("src/store_world_emit.rs"))
+        .expect("read store_world_emit.rs");
+    let sw_emit_codegen_end = sw_emit_src
+        .find("fn push_checked_u32_emit(")
+        .expect("store_world_emit AST hash helper start");
+    let sw_emit_prod = &sw_emit_src[..sw_emit_codegen_end];
+    for forbidden in [
+        "fn patch_rel32(",
+        "code.push(",
+        "code.extend_from_slice(",
+        "out.push(",
+        "out.extend_from_slice(",
+        "linked_text_bytes.extend_from_slice(",
+        "linked_text_bytes.resize(",
+    ] {
+        assert!(
+            !sw_emit_prod.contains(forbidden),
+            "store_world_emit.rs must contain ZERO `{forbidden}`"
+        );
+    }
+
+    // nssa_call_emit.rs: zero raw codegen pushes before ELF64 packaging section
+    let call_emit_src = std::fs::read_to_string(manifest_dir.join("src/nssa_call_emit.rs"))
+        .expect("read nssa_call_emit.rs");
+    let call_prod_end = call_emit_src
+        .find("pub fn package_linked_pic_elf64_so")
+        .expect("package_linked_pic_elf64_so");
+    let call_codegen = &call_emit_src[..call_prod_end];
+    for forbidden in [
+        "fn patch_rel32(",
+        "code.push(",
+        "code.extend_from_slice(",
+        "out.push(",
+        "out.extend_from_slice(",
+        "linked_text_bytes.extend_from_slice(",
+        "linked_text_bytes.resize(",
+    ] {
+        assert!(
+            !call_codegen.contains(forbidden),
+            "nssa_call_emit.rs codegen section must contain ZERO `{forbidden}`"
+        );
+    }
+
+    // avx2_emit.rs & literal_find_avx2.rs: zero static machine-code byte template arrays
+    let avx2_src = std::fs::read_to_string(manifest_dir.join("src/avx2_emit.rs"))
+        .expect("read avx2_emit.rs");
+    let avx2_prod = &avx2_src[..avx2_src.find("#[cfg(test)]").unwrap_or(avx2_src.len())];
+    for forbidden in [
+        "AVX2_TEMPLATE_BASE",
+        "AVX512_SEG0",
+        "RESP_INDEX_AVX512_TEMPLATE_BASE",
+    ] {
+        assert!(
+            !avx2_prod.contains(forbidden),
+            "avx2_emit.rs must contain ZERO static template `{forbidden}`"
+        );
+    }
+    let lit_src = std::fs::read_to_string(manifest_dir.join("src/literal_find_avx2.rs"))
+        .expect("read literal_find_avx2.rs");
+    let lit_prod = &lit_src[..lit_src.find("#[cfg(test)]").unwrap_or(lit_src.len())];
+    assert!(
+        !lit_prod.contains("LITERAL_FIND_AVX2_TEXT: [u8;"),
+        "literal_find_avx2.rs must contain ZERO static raw template array"
+    );
+}
+
+struct SuperoptDiffCase {
+    inst: SuperoptTypedInst,
+    lean_query: String,
+}
+
+fn build_superopt_lean_differential_corpus() -> Vec<SuperoptDiffCase> {
+    let mut cases = Vec::new();
+    let mut push = |inst: SuperoptTypedInst, lean_query: String| {
+        cases.push(SuperoptDiffCase { inst, lean_query });
+    };
+
+    let key_gprs = [
+        Gpr::Rax,
+        Gpr::Rcx,
+        Gpr::Rsp,
+        Gpr::Rbp,
+        Gpr::Rdi,
+        Gpr::R8,
+        Gpr::R12,
+        Gpr::R13,
+        Gpr::R15,
+    ];
+    let disp_bases = [Gpr::Rax, Gpr::Rsp, Gpr::Rdi, Gpr::R8, Gpr::R12, Gpr::R13, Gpr::R15];
+    let sib_bases = [Gpr::Rax, Gpr::Rsp, Gpr::Rbp, Gpr::R8, Gpr::R12, Gpr::R13, Gpr::R15];
+    let sib_idxs = [Gpr::Rax, Gpr::Rcx, Gpr::Rbp, Gpr::R8, Gpr::R12, Gpr::R13, Gpr::R15];
+    let key_ymms = [
+        Ymm::Ymm0,
+        Ymm::Ymm1,
+        Ymm::Ymm3,
+        Ymm::Ymm7,
+        Ymm::Ymm8,
+        Ymm::Ymm11,
+        Ymm::Ymm15,
+    ];
+    let disps = [
+        DispKind::Zero,
+        DispKind::Disp8(0),
+        DispKind::Disp8(32),
+        DispKind::Disp8(127),
+        DispKind::Disp8(-128),
+        DispKind::Disp32(128),
+        DispKind::Disp32(-129),
+        DispKind::Disp32(i32::MIN),
+        DispKind::Disp32(i32::MAX),
+    ];
+    let imm8_bounds: [i8; 6] = [0, 1, 127, -128, -1, -33];
+    let imm32_bounds: [i32; 7] = [0, 1, 127, -128, 128, i32::MIN, i32::MAX];
+
+    // 1. Mov32ZextRR across key GPR pairs (covers optional REX = none, 0x41, 0x44, 0x45)
+    for &dst in &key_gprs {
+        for &src in &key_gprs {
+            push(
+                SuperoptTypedInst::Mov32ZextRR { dst, src },
+                format!("mov32_zext_rr {} {}", dst.enc(), src.enc()),
+            );
+        }
+    }
+
+    // 2-3. ImulRRI8 & ImulRRI32
+    for &dst in &[Gpr::Rax, Gpr::Rdi, Gpr::R8, Gpr::R15] {
+        for &src in &[Gpr::Rcx, Gpr::Rbp, Gpr::R9, Gpr::R13] {
+            for &imm8 in &imm8_bounds {
+                push(
+                    SuperoptTypedInst::ImulRRI8 { dst, src, imm8 },
+                    format!("imul_rri8 {} {} {}", dst.enc(), src.enc(), imm8 as u8),
+                );
+            }
+            for &imm32 in &imm32_bounds {
+                push(
+                    SuperoptTypedInst::ImulRRI32 { dst, src, imm32 },
+                    format!("imul_rri32 {} {} {}", dst.enc(), src.enc(), imm32 as u32),
+                );
+            }
+        }
+    }
+
+    // 4. LeaDisp (exercises rsp/r12 SIB 0x24 and r13 disp8=0)
+    for &dst in &[Gpr::Rax, Gpr::Rdi, Gpr::R8, Gpr::R15] {
+        for &base in &disp_bases {
+            for &disp in &disps {
+                if disp == DispKind::Zero && base.low3() == 5 {
+                    continue;
+                }
+                push(
+                    SuperoptTypedInst::LeaDisp { dst, base, disp },
+                    format!("lea_disp {} {} {}", dst.enc(), base.enc(), disp_query(disp)),
+                );
+            }
+        }
+    }
+
+    // 5-6. VmovdquLoad & VmovdquStore (exercises 2-byte 0xC5 vs 3-byte 0xC4 VEX, ymm0..15, rsp/r12/r13)
+    for &ymm in &key_ymms {
+        for &base in &disp_bases {
+            for &disp in &disps {
+                if disp == DispKind::Zero && base.low3() == 5 {
+                    continue;
+                }
+                push(
+                    SuperoptTypedInst::VmovdquLoad {
+                        dst: ymm,
+                        base,
+                        disp,
+                    },
+                    format!(
+                        "vmovdqu_load {} {} {}",
+                        ymm.enc(),
+                        base.enc(),
+                        disp_query(disp)
+                    ),
+                );
+                push(
+                    SuperoptTypedInst::VmovdquStore {
+                        base,
+                        disp,
+                        src: ymm,
+                    },
+                    format!(
+                        "vmovdqu_store {} {} {}",
+                        base.enc(),
+                        ymm.enc(),
+                        disp_query(disp)
+                    ),
+                );
+            }
+        }
+    }
+
+    // 7-8. VmovdquLoadIdx & VmovdquStoreIdx (all VEX R/X/B combos + rbp/r13 disp8=0)
+    for &ymm in &[Ymm::Ymm0, Ymm::Ymm1, Ymm::Ymm8, Ymm::Ymm15] {
+        for &base in &sib_bases {
+            for &idx in &sib_idxs {
+                push(
+                    SuperoptTypedInst::VmovdquLoadIdx {
+                        dst: ymm,
+                        base,
+                        idx,
+                    },
+                    format!("vmovdqu_load_idx {} {} {}", ymm.enc(), base.enc(), idx.enc()),
+                );
+                push(
+                    SuperoptTypedInst::VmovdquStoreIdx {
+                        base,
+                        idx,
+                        src: ymm,
+                    },
+                    format!(
+                        "vmovdqu_store_idx {} {} {}",
+                        base.enc(),
+                        idx.enc(),
+                        ymm.enc()
+                    ),
+                );
+            }
+        }
+    }
+
+    // 9-10. Vpaddd & Vpxor (all 3-operand VEX R/B/vvvv combos across low/high YMMs)
+    for &dst in &[Ymm::Ymm0, Ymm::Ymm3, Ymm::Ymm8, Ymm::Ymm15] {
+        for &src1 in &[Ymm::Ymm0, Ymm::Ymm5, Ymm::Ymm8, Ymm::Ymm15] {
+            for &src2 in &[Ymm::Ymm1, Ymm::Ymm7, Ymm::Ymm9, Ymm::Ymm15] {
+                push(
+                    SuperoptTypedInst::Vpaddd { dst, src1, src2 },
+                    format!("vpaddd {} {} {}", dst.enc(), src1.enc(), src2.enc()),
+                );
+                push(
+                    SuperoptTypedInst::Vpxor { dst, src1, src2 },
+                    format!("vpxor {} {} {}", dst.enc(), src1.enc(), src2.enc()),
+                );
+            }
+        }
+    }
+
+    // 11. Vzeroupper
+    push(SuperoptTypedInst::Vzeroupper, "vzeroupper".to_string());
+
+    cases
+}
+
+#[test]
+fn lean435_live_differential_superopt_and_avx2_corpus() {
+    let cases = build_superopt_lean_differential_corpus();
+    assert!(
+        cases.len() >= 1500,
+        "superopt Lean differential corpus must cover >= 1500 cases, got {}",
+        cases.len()
+    );
+
+    let mut rust_hexes = Vec::with_capacity(cases.len());
+    for (idx, c) in cases.iter().enumerate() {
+        let bytes = c
+            .inst
+            .encode_to_vec()
+            .unwrap_or_else(|e| panic!("Rust encode failed on superopt case #{idx} ({:?}): {e}", c.inst));
+        rust_hexes.push(bytes_to_hex(&bytes));
+    }
+
+    let require_lean = std::env::var("NOBLE_REQUIRE_LEAN_DIFF")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let Some(lean_bin) = find_lean_binary() else {
+        assert!(
+            !require_lean,
+            "NOBLE_REQUIRE_LEAN_DIFF=1 set but no Lean 4.35 binary found"
+        );
+        return;
+    };
+
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("repo root")
+        .to_path_buf();
+    let proof_dir = repo_root.join("verification/gpu-lower/proofs");
+    let olean_dir = ensure_diff_oleans(&lean_bin, &proof_dir);
+
+    // Ephemeral Lean driver strictly in temp_dir (never inside verification/gpu-lower/proofs/).
+    let driver_path = olean_dir.join("superopt_ext_diff_driver.lean");
+    let driver_src = r#"import X86_64RegAllocSuperoptSem
+open X86_64RegAllocSem (Gpr)
+open X86_64RegAllocSuperoptSem (YmmReg DispKind SuperoptInst encodeSuperoptInst decodeSuperoptPrefix)
+
+private def hexDigit (n : Nat) : Char :=
+  match n &&& 0x0f with
+  | 0 => '0' | 1 => '1' | 2 => '2' | 3 => '3'
+  | 4 => '4' | 5 => '5' | 6 => '6' | 7 => '7'
+  | 8 => '8' | 9 => '9' | 10 => 'a' | 11 => 'b'
+  | 12 => 'c' | 13 => 'd' | 14 => 'e' | _ => 'f'
+
+private def bytesToHex (bs : List UInt8) : String :=
+  String.ofList <| bs.foldr (fun b acc =>
+    hexDigit (b.toNat >>> 4) :: hexDigit (b.toNat &&& 0x0f) :: acc) []
+
+private def parseGpr? (s : String) : Option Gpr := do
+  let n ← s.toNat?
+  if n < 16 then Gpr.ofEnc? (UInt8.ofNat n) else none
+
+private def parseYmm? (s : String) : Option YmmReg := do
+  let n ← s.toNat?
+  if n < 16 then YmmReg.ofEnc? (UInt8.ofNat n) else none
+
+private def parseBv8? (s : String) : Option (BitVec 8) := do
+  let n ← s.toNat?
+  if n < 256 then some (BitVec.ofNat 8 n) else none
+
+private def parseBv32? (s : String) : Option (BitVec 32) := do
+  let n ← s.toNat?
+  if n < 2 ^ 32 then some (BitVec.ofNat 32 n) else none
+
+private def parseDisp? : List String → Option DispKind
+  | ["zero"] => some .zero
+  | ["disp8", d] => do some (.disp8 (← parseBv8? d))
+  | ["disp32", d] => do some (.disp32 (← parseBv32? d))
+  | _ => none
+
+private def evalSuperopt (inst : SuperoptInst) : List UInt8 × Bool :=
+  let bs := encodeSuperoptInst inst
+  let rt := match decodeSuperoptPrefix bs with
+    | some (dec, len) => decide (dec = inst ∧ len = bs.length)
+    | none => false
+  (bs, rt)
+
+private def evalQuery (tokens : List String) : Except String (String × List UInt8 × Bool) :=
+  match tokens with
+  | id :: tag :: args =>
+    let run : Option (List UInt8 × Bool) := match tag, args with
+      | "mov32_zext_rr", [dst, src] => do
+        pure <| evalSuperopt (.mov32ZextRR (← parseGpr? dst) (← parseGpr? src))
+      | "imul_rri8", [dst, src, imm] => do
+        pure <| evalSuperopt (.imulRRI8 (← parseGpr? dst) (← parseGpr? src) (← parseBv8? imm))
+      | "imul_rri32", [dst, src, imm] => do
+        pure <| evalSuperopt (.imulRRI32 (← parseGpr? dst) (← parseGpr? src) (← parseBv32? imm))
+      | "lea_disp", dst :: base :: dispArgs => do
+        pure <| evalSuperopt (.leaDisp (← parseGpr? dst) (← parseGpr? base) (← parseDisp? dispArgs))
+      | "vmovdqu_load", dst :: base :: dispArgs => do
+        pure <| evalSuperopt (.vmovdquLoad (← parseYmm? dst) (← parseGpr? base) (← parseDisp? dispArgs))
+      | "vmovdqu_store", base :: src :: dispArgs => do
+        pure <| evalSuperopt (.vmovdquStore (← parseGpr? base) (← parseDisp? dispArgs) (← parseYmm? src))
+      | "vmovdqu_load_idx", [dst, base, idx] => do
+        pure <| evalSuperopt (.vmovdquLoadIdx (← parseYmm? dst) (← parseGpr? base) (← parseGpr? idx))
+      | "vmovdqu_store_idx", [base, idx, src] => do
+        pure <| evalSuperopt (.vmovdquStoreIdx (← parseGpr? base) (← parseGpr? idx) (← parseYmm? src))
+      | "vpaddd", [dst, s1, s2] => do
+        pure <| evalSuperopt (.vpaddd (← parseYmm? dst) (← parseYmm? s1) (← parseYmm? s2))
+      | "vpxor", [dst, s1, s2] => do
+        pure <| evalSuperopt (.vpxor (← parseYmm? dst) (← parseYmm? s1) (← parseYmm? s2))
+      | "vzeroupper", [] =>
+        some (evalSuperopt .vzeroupper)
+      | _, _ => none
+    match run with
+    | some (bs, rt) => .ok (id, bs, rt)
+    | none => .error s!"malformed query: {String.intercalate " " tokens}"
+  | _ => .error "expected '<id> <tag> [args...]'"
+
+def main : IO UInt32 := do
+  let stdin ← IO.getStdin
+  let stdout ← IO.getStdout
+  let stderr ← IO.getStderr
+  let content ← stdin.readToEnd
+  for raw in content.splitOn "\n" do
+    let line := raw.trimAscii.toString
+    if line.isEmpty then continue
+    let toks := (line.splitOn " ").filter (fun s => !s.isEmpty)
+    match evalQuery toks with
+    | .ok (id, bs, rt) =>
+      stdout.putStrLn s!"{id} {bytesToHex bs} {if rt then "1" else "0"}"
+    | .error msg =>
+      stderr.putStrLn s!"ERROR: {msg}"
+      return 1
+  return 0
+"#;
+    std::fs::write(&driver_path, driver_src).expect("write temp superopt diff driver");
+
+    let mut child = Command::new(&lean_bin)
+        .env("LEAN_PATH", &olean_dir)
+        .arg("--run")
+        .arg(&driver_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn lean --run superopt_ext_diff_driver.lean");
+
+    {
+        let mut stdin = child.stdin.take().expect("child stdin");
+        for (idx, c) in cases.iter().enumerate() {
+            if writeln!(stdin, "{idx} {}", c.lean_query).is_err() {
+                break;
+            }
+        }
+    }
+
+    let output = child.wait_with_output().expect("wait superopt lean diff");
+    assert!(
+        output.status.success(),
+        "Lean superopt diff driver failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
+    let mut matched = 0usize;
+    let mut roundtripped = 0usize;
+    for line in stdout.lines().filter(|l| !l.trim().is_empty()) {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        assert_eq!(parts.len(), 3, "unexpected Lean output line: `{line}`");
+        let idx: usize = parts[0].parse().expect("parse case idx");
+        assert_eq!(
+            rust_hexes[idx], parts[1],
+            "Rust vs Lean superopt mismatch on case #{idx} ({:?}, query=`{}`)",
+            cases[idx].inst, cases[idx].lean_query
+        );
+        assert_eq!(
+            parts[2], "1",
+            "Lean decodeSuperoptPrefix failed roundtrip on case #{idx} ({:?}, hex={})",
+            cases[idx].inst, parts[1]
+        );
+        matched += 1;
+        roundtripped += 1;
+    }
+    assert_eq!(matched, cases.len());
+    assert_eq!(roundtripped, cases.len());
+
+    eprintln!(
+        "[x86_typed_differential] LIVE Lean 4.35 Superopt+AVX2 PASS: {matched}/{matched} byte-identical, {roundtripped}/{roundtripped} Lean decodeSuperoptPrefix roundtrips"
+    );
+}
+
+#[test]
+fn step7a_store_world_superopt_and_avx2_typed_encodings_and_refusals() {
+    // --- 1. StoreWorldTypedInst forms (baseline StoreWorld + nssa_call_emit) ---
+    assert_eq!(
+        StoreWorldTypedInst::MovzxAl64 { dst: Gpr::Rax }
+            .encode_to_vec()
+            .expect("movzx rax, al"),
+        vec![0x48, 0x0f, 0xb6, 0xc0]
+    );
+    assert_eq!(
+        StoreWorldTypedInst::MovzxAl64 { dst: Gpr::R11 }
+            .encode_to_vec()
+            .expect("movzx r11, al"),
+        vec![0x4c, 0x0f, 0xb6, 0xd8]
+    );
+    assert_eq!(
+        StoreWorldTypedInst::LoadMemIdxSubRexW {
+            width: RexWSubWidth::U8,
+            dst: Gpr::Rax,
+            base: Gpr::Rdi,
+            idx: Gpr::Rcx,
+        }
+        .encode_to_vec()
+        .expect("rex.w movzx u8"),
+        vec![0x48, 0x0f, 0xb6, 0x04, 0x0f]
+    );
+    assert_eq!(
+        StoreWorldTypedInst::LoadMemIdxSubRexW {
+            width: RexWSubWidth::U16,
+            dst: Gpr::R8,
+            base: Gpr::R13,
+            idx: Gpr::R12,
+        }
+        .encode_to_vec()
+        .expect("rex.w movzx u16 ext+r13"),
+        vec![0x4f, 0x0f, 0xb7, 0x44, 0x25, 0x00]
+    );
+    assert_eq!(
+        StoreWorldTypedInst::XchgAlAh
+            .encode_to_vec()
+            .expect("xchg al, ah"),
+        vec![0x86, 0xe0]
+    );
+
+    // --- 2. SuperoptTypedInst scalar 32-bit, rotate, neg, indexed+disp forms ---
+    let superopt_golden: &[(SuperoptTypedInst, &[u8])] = &[
+        (
+            SuperoptTypedInst::Imul32RRI8 {
+                dst: Gpr::Rax,
+                src: Gpr::Rdi,
+                imm8: -5,
+            },
+            &[0x6b, 0xc7, 0xfb],
+        ),
+        (
+            SuperoptTypedInst::Imul32RRI32 {
+                dst: Gpr::R8,
+                src: Gpr::R15,
+                imm32: 0x1234_5678,
+            },
+            &[0x45, 0x69, 0xc7, 0x78, 0x56, 0x34, 0x12],
+        ),
+        (
+            SuperoptTypedInst::Alu32RR {
+                op: AluOp::Add,
+                dst: Gpr::Rax,
+                src: Gpr::Rsi,
+            },
+            &[0x01, 0xf0],
+        ),
+        (
+            SuperoptTypedInst::Alu32RR {
+                op: AluOp::Bxor,
+                dst: Gpr::R8,
+                src: Gpr::R9,
+            },
+            &[0x45, 0x31, 0xc8],
+        ),
+        (
+            SuperoptTypedInst::Alu32RI8 {
+                op: AluOp::Sub,
+                dst: Gpr::R10,
+                imm8: 16,
+            },
+            &[0x41, 0x83, 0xea, 0x10],
+        ),
+        (
+            SuperoptTypedInst::Alu32RI32 {
+                op: AluOp::Band,
+                dst: Gpr::Rdx,
+                imm32: 0x0f0f_0f0f,
+            },
+            &[0x81, 0xe2, 0x0f, 0x0f, 0x0f, 0x0f],
+        ),
+        (SuperoptTypedInst::Rol64One(Gpr::Rax), &[0x48, 0xd1, 0xc0]),
+        (SuperoptTypedInst::Ror64One(Gpr::R8), &[0x49, 0xd1, 0xc8]),
+        (
+            SuperoptTypedInst::Rol64Imm8 {
+                dst: Gpr::Rdi,
+                shamt: 13,
+            },
+            &[0x48, 0xc1, 0xc7, 0x0d],
+        ),
+        (SuperoptTypedInst::Rol64Cl(Gpr::R12), &[0x49, 0xd3, 0xc4]),
+        (SuperoptTypedInst::Rol32One(Gpr::Rax), &[0xd1, 0xc0]),
+        (SuperoptTypedInst::Ror32One(Gpr::R9), &[0x41, 0xd1, 0xc9]),
+        (
+            SuperoptTypedInst::Rol32Imm8 {
+                dst: Gpr::Rdx,
+                shamt: 16,
+            },
+            &[0xc1, 0xc2, 0x10],
+        ),
+        (SuperoptTypedInst::Neg64(Gpr::Rax), &[0x48, 0xf7, 0xd8]),
+        (SuperoptTypedInst::Neg64(Gpr::R14), &[0x49, 0xf7, 0xde]),
+        (
+            SuperoptTypedInst::LeaIdxDisp {
+                dst: Gpr::Rax,
+                base: Gpr::Rdi,
+                idx: Gpr::Rsi,
+                disp: DispKind::Zero,
+            },
+            &[0x48, 0x8d, 0x04, 0x37],
+        ),
+        (
+            SuperoptTypedInst::LeaIdxDisp {
+                dst: Gpr::R8,
+                base: Gpr::R13,
+                idx: Gpr::R12,
+                disp: DispKind::Disp8(0),
+            },
+            &[0x4f, 0x8d, 0x44, 0x25, 0x00],
+        ),
+        (
+            SuperoptTypedInst::LoadMemIdxDisp {
+                width: MemWidth::U32,
+                dst: Gpr::Rax,
+                base: Gpr::Rdi,
+                idx: Gpr::Rcx,
+                disp: DispKind::Disp8(16),
+            },
+            &[0x8b, 0x44, 0x0f, 0x10],
+        ),
+        (
+            SuperoptTypedInst::LoadMemIdxDisp {
+                width: MemWidth::U64,
+                dst: Gpr::R10,
+                base: Gpr::R13,
+                idx: Gpr::R11,
+                disp: DispKind::Disp32(256),
+            },
+            &[0x4f, 0x8b, 0x94, 0x1d, 0x00, 0x01, 0x00, 0x00],
+        ),
+        (
+            SuperoptTypedInst::StoreMemIdxDisp {
+                width: MemWidth::U8,
+                base: Gpr::Rdi,
+                idx: Gpr::Rcx,
+                disp: DispKind::Disp8(4),
+                src: Gpr::Rsi, // sil forces 0x40 REX
+            },
+            &[0x40, 0x88, 0x74, 0x0f, 0x04],
+        ),
+        (
+            SuperoptTypedInst::StoreMemIdxDisp {
+                width: MemWidth::U16,
+                base: Gpr::Rdi,
+                idx: Gpr::Rcx,
+                disp: DispKind::Zero,
+                src: Gpr::Rax,
+            },
+            &[0x66, 0x89, 0x04, 0x0f],
+        ),
+    ];
+    for (inst, expected) in superopt_golden {
+        assert_eq!(
+            inst.encode_to_vec().expect("encode superopt golden"),
+            *expected,
+            "mismatch for {inst:?}"
+        );
+    }
+
+    // --- 3. Avx2TypedInst: all 33 AVX2 / AVX-512BW / BMI1 / BMI2 / opmask variants ---
+    let avx2_golden: &[(Avx2TypedInst, &[u8])] = &[
+        (Avx2TypedInst::DecReg(Gpr::R10), &[0x49, 0xff, 0xca]),
+        (Avx2TypedInst::Not32(Gpr::Rcx), &[0xf7, 0xd1]),
+        (Avx2TypedInst::Not32(Gpr::R9), &[0x41, 0xf7, 0xd1]),
+        (
+            Avx2TypedInst::Popcnt32 {
+                dst: Gpr::Rcx,
+                src: Gpr::Rcx,
+            },
+            &[0xf3, 0x0f, 0xb8, 0xc9],
+        ),
+        (
+            Avx2TypedInst::Popcnt64 {
+                dst: Gpr::Rcx,
+                src: Gpr::Rcx,
+            },
+            &[0xf3, 0x48, 0x0f, 0xb8, 0xc9],
+        ),
+        (
+            Avx2TypedInst::Tzcnt64 {
+                dst: Gpr::R11,
+                src: Gpr::R8,
+            },
+            &[0xf3, 0x4d, 0x0f, 0xbc, 0xd8],
+        ),
+        (
+            Avx2TypedInst::Cmp8RI8 {
+                lhs: Gpr::R10,
+                imm8: 0x0a,
+            },
+            &[0x41, 0x80, 0xfa, 0x0a],
+        ),
+        (
+            Avx2TypedInst::Cmp8RI8 {
+                lhs: Gpr::Rsi, // sil forces 0x40 REX
+                imm8: 0x20,
+            },
+            &[0x40, 0x80, 0xfe, 0x20],
+        ),
+        (
+            Avx2TypedInst::SetccReg8 {
+                cc: CondCode::Eq,
+                dst: Gpr::Rcx,
+            },
+            &[0x0f, 0x94, 0xc1],
+        ),
+        (
+            Avx2TypedInst::SetccReg8 {
+                cc: CondCode::Ne,
+                dst: Gpr::Rdi, // dil forces 0x40 REX
+            },
+            &[0x40, 0x0f, 0x95, 0xc7],
+        ),
+        (
+            Avx2TypedInst::StoreMemIdxScale8 {
+                base: Gpr::Rdx,
+                idx: Gpr::R9,
+                src: Gpr::R11,
+            },
+            &[0x4e, 0x89, 0x1c, 0xca],
+        ),
+        (Avx2TypedInst::Nop1, &[0x90]),
+        (Avx2TypedInst::Nop4, &[0x0f, 0x1f, 0x40, 0x00]),
+        (
+            Avx2TypedInst::Nop8,
+            &[0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00],
+        ),
+        (
+            Avx2TypedInst::Blsr64 {
+                dst: Gpr::R8,
+                src: Gpr::R8,
+            },
+            &[0xc4, 0xc2, 0xb8, 0xf3, 0xc8],
+        ),
+        (
+            Avx2TypedInst::Shrx64 {
+                dst: Gpr::Rcx,
+                src: Gpr::Rcx,
+                count: Gpr::R10,
+            },
+            &[0xc4, 0xe2, 0xab, 0xf7, 0xc9],
+        ),
+        (
+            Avx2TypedInst::VmovdFromGpr32 {
+                dst: Xmm::Xmm0,
+                src: Gpr::Rdx,
+            },
+            &[0xc5, 0xf9, 0x6e, 0xc2],
+        ),
+        (
+            Avx2TypedInst::VmovqFromGpr64 {
+                dst: Xmm::Xmm0,
+                src: Gpr::Rax,
+            },
+            &[0xc4, 0xe1, 0xf9, 0x6e, 0xc0],
+        ),
+        (
+            Avx2TypedInst::VpbroadcastbYmm {
+                dst: Ymm::Ymm0,
+                src: Xmm::Xmm0,
+            },
+            &[0xc4, 0xe2, 0x7d, 0x78, 0xc0],
+        ),
+        (
+            Avx2TypedInst::VpunpcklqdqXmm {
+                dst: Xmm::Xmm0,
+                src1: Xmm::Xmm0,
+                src2: Xmm::Xmm1,
+            },
+            &[0xc5, 0xf9, 0x6c, 0xc1],
+        ),
+        (
+            Avx2TypedInst::Vinserti128 {
+                dst: Ymm::Ymm0,
+                src1: Ymm::Ymm0,
+                src2: Xmm::Xmm0,
+                imm8: 1,
+            },
+            &[0xc4, 0xe3, 0x7d, 0x38, 0xc0, 0x01],
+        ),
+        (
+            Avx2TypedInst::VpxorXmm {
+                dst: Xmm::Xmm4,
+                src1: Xmm::Xmm4,
+                src2: Xmm::Xmm4,
+            },
+            &[0xc5, 0xd9, 0xef, 0xe4],
+        ),
+        (
+            Avx2TypedInst::VpsrlwYmmImm8 {
+                dst: Ymm::Ymm3,
+                src: Ymm::Ymm2,
+                imm8: 4,
+            },
+            &[0xc5, 0xe5, 0x71, 0xd2, 0x04],
+        ),
+        (
+            Avx2TypedInst::VpandYmm {
+                dst: Ymm::Ymm3,
+                src1: Ymm::Ymm3,
+                src2: Ymm::Ymm1,
+            },
+            &[0xc5, 0xe5, 0xdb, 0xd9],
+        ),
+        (
+            Avx2TypedInst::VpshufbYmm {
+                dst: Ymm::Ymm3,
+                src1: Ymm::Ymm0,
+                src2: Ymm::Ymm3,
+            },
+            &[0xc4, 0xe2, 0x7d, 0x00, 0xdb],
+        ),
+        (
+            Avx2TypedInst::VpcmpeqbYmm {
+                dst: Ymm::Ymm3,
+                src1: Ymm::Ymm3,
+                src2: Ymm::Ymm4,
+            },
+            &[0xc5, 0xe5, 0x74, 0xdc],
+        ),
+        (
+            Avx2TypedInst::VpmovmskbYmm {
+                dst: Gpr::Rcx,
+                src: Ymm::Ymm3,
+            },
+            &[0xc5, 0xfd, 0xd7, 0xcb],
+        ),
+        (
+            Avx2TypedInst::KmovqToGpr {
+                dst: Gpr::R8,
+                src: Opmask::K0,
+            },
+            &[0xc4, 0x61, 0xfb, 0x93, 0xc0],
+        ),
+        (
+            Avx2TypedInst::KmovqFromGpr {
+                dst: Opmask::K1,
+                src: Gpr::Rcx,
+            },
+            &[0xc4, 0xe1, 0xfb, 0x92, 0xc9],
+        ),
+        (
+            Avx2TypedInst::VpbroadcastbZmmFromGpr {
+                dst: Zmm::Zmm0,
+                src: Gpr::Rax,
+            },
+            &[0x62, 0xf2, 0x7d, 0x48, 0x7a, 0xc0],
+        ),
+        (
+            Avx2TypedInst::Vshufi64x2Zmm {
+                dst: Zmm::Zmm0,
+                src1: Zmm::Zmm0,
+                src2: Zmm::Zmm0,
+                imm8: 0,
+            },
+            &[0x62, 0xf3, 0xfd, 0x48, 0x43, 0xc0, 0x00],
+        ),
+        (
+            Avx2TypedInst::Vmovdqu8ZmmLoadIdx {
+                dst: Zmm::Zmm2,
+                base: Gpr::Rdi,
+                idx: Gpr::Rdx,
+                mask: None,
+            },
+            &[0x62, 0xf1, 0x7f, 0x48, 0x6f, 0x14, 0x17],
+        ),
+        (
+            Avx2TypedInst::Vmovdqu8ZmmLoadIdx {
+                dst: Zmm::Zmm2,
+                base: Gpr::Rdi,
+                idx: Gpr::Rdx,
+                mask: Some((Opmask::K1, true)),
+            },
+            &[0x62, 0xf1, 0x7f, 0xc9, 0x6f, 0x14, 0x17],
+        ),
+        (
+            Avx2TypedInst::VpsrlwZmmImm8 {
+                dst: Zmm::Zmm3,
+                src: Zmm::Zmm2,
+                imm8: 4,
+            },
+            &[0x62, 0xf1, 0x65, 0x48, 0x71, 0xd2, 0x04],
+        ),
+        (
+            Avx2TypedInst::VpandqZmm {
+                dst: Zmm::Zmm3,
+                src1: Zmm::Zmm3,
+                src2: Zmm::Zmm1,
+            },
+            &[0x62, 0xf1, 0xe5, 0x48, 0xdb, 0xd9],
+        ),
+        (
+            Avx2TypedInst::VpshufbZmm {
+                dst: Zmm::Zmm3,
+                src1: Zmm::Zmm0,
+                src2: Zmm::Zmm3,
+            },
+            &[0x62, 0xf2, 0x7d, 0x48, 0x00, 0xdb],
+        ),
+        (
+            Avx2TypedInst::VptestmbZmm {
+                dst: Opmask::K0,
+                src1: Zmm::Zmm2,
+                src2: Zmm::Zmm3,
+                mask: None,
+            },
+            &[0x62, 0xf2, 0x6d, 0x48, 0x26, 0xc3],
+        ),
+        (
+            Avx2TypedInst::VptestmbZmm {
+                dst: Opmask::K0,
+                src1: Zmm::Zmm2,
+                src2: Zmm::Zmm3,
+                mask: Some(Opmask::K1),
+            },
+            &[0x62, 0xf2, 0x6d, 0x49, 0x26, 0xc3],
+        ),
+        (
+            Avx2TypedInst::VpcmpeqbZmm {
+                dst: Opmask::K0,
+                src1: Zmm::Zmm1,
+                src2: Zmm::Zmm0,
+                mask: Some(Opmask::K1),
+            },
+            &[0x62, 0xf1, 0x75, 0x49, 0x74, 0xc0],
+        ),
+    ];
+    for (inst, expected) in avx2_golden {
+        assert_eq!(
+            inst.encode_to_vec().expect("encode avx2 golden"),
+            *expected,
+            "mismatch for {inst:?}"
+        );
+    }
+
+    // --- 4. Fail-closed invalid-operand refusals for all Step 7A extended error classes ---
+    assert_eq!(
+        Xmm::from_enc(16),
+        Err(X86ExtEncodeError::InvalidVectorRegisterEncoding {
+            kind: "xmm",
+            enc: 16
+        })
+    );
+    assert_eq!(
+        Ymm::from_enc(16),
+        Err(X86ExtEncodeError::InvalidVectorRegisterEncoding {
+            kind: "ymm",
+            enc: 16
+        })
+    );
+    assert_eq!(
+        Zmm::from_enc(16),
+        Err(X86ExtEncodeError::InvalidVectorRegisterEncoding {
+            kind: "zmm",
+            enc: 16
+        })
+    );
+    assert_eq!(
+        Opmask::from_enc(8),
+        Err(X86ExtEncodeError::InvalidVectorRegisterEncoding {
+            kind: "opmask",
+            enc: 8
+        })
+    );
+    assert_eq!(
+        StoreWorldTypedInst::LoadMemIdxSubRexW {
+            width: RexWSubWidth::U8,
+            dst: Gpr::Rax,
+            base: Gpr::Rdi,
+            idx: Gpr::Rsp,
+        }
+        .encode_to_vec(),
+        Err(X86EncodeError::InvalidSibIndexRsp)
+    );
+    assert_eq!(
+        SuperoptTypedInst::Rol64Imm8 {
+            dst: Gpr::Rax,
+            shamt: 64
+        }
+        .encode_to_vec(),
+        Err(X86ExtEncodeError::InvalidRotateAmount {
+            shamt: 64,
+            width: 64
+        })
+    );
+    assert_eq!(
+        SuperoptTypedInst::Rol32Imm8 {
+            dst: Gpr::Rax,
+            shamt: 32
+        }
+        .encode_to_vec(),
+        Err(X86ExtEncodeError::InvalidRotateAmount {
+            shamt: 32,
+            width: 32
+        })
+    );
+    assert_eq!(
+        SuperoptTypedInst::LeaDisp {
+            dst: Gpr::Rax,
+            base: Gpr::Rbp,
+            disp: DispKind::Disp8(8),
+        }
+        .encode_to_vec(),
+        Err(X86ExtEncodeError::Base(X86EncodeError::InvalidDispBaseRbp))
+    );
+    assert_eq!(
+        SuperoptTypedInst::LeaDisp {
+            dst: Gpr::Rax,
+            base: Gpr::R13,
+            disp: DispKind::Zero,
+        }
+        .encode_to_vec(),
+        Err(X86ExtEncodeError::Base(
+            X86EncodeError::InvalidZeroDispForRbpOrR13 { base: Gpr::R13 }
+        ))
+    );
+    assert_eq!(
+        SuperoptTypedInst::LeaIdxDisp {
+            dst: Gpr::Rax,
+            base: Gpr::Rdi,
+            idx: Gpr::Rsp,
+            disp: DispKind::Zero,
+        }
+        .encode_to_vec(),
+        Err(X86ExtEncodeError::Base(X86EncodeError::InvalidSibIndexRsp))
+    );
+    assert_eq!(
+        SuperoptTypedInst::LoadMemIdxDisp {
+            width: MemWidth::U64,
+            dst: Gpr::Rax,
+            base: Gpr::R13,
+            idx: Gpr::Rcx,
+            disp: DispKind::Zero,
+        }
+        .encode_to_vec(),
+        Err(X86ExtEncodeError::Base(
+            X86EncodeError::InvalidZeroDispForRbpOrR13 { base: Gpr::R13 }
+        ))
+    );
+    assert_eq!(
+        SuperoptTypedInst::StoreMemIdxDisp {
+            width: MemWidth::U32,
+            base: Gpr::Rdi,
+            idx: Gpr::Rsp,
+            disp: DispKind::Disp8(4),
+            src: Gpr::Rax,
+        }
+        .encode_to_vec(),
+        Err(X86ExtEncodeError::Base(X86EncodeError::InvalidSibIndexRsp))
+    );
+    assert_eq!(
+        SuperoptTypedInst::VmovdquLoad {
+            dst: Ymm::Ymm0,
+            base: Gpr::Rbp,
+            disp: DispKind::Disp8(0),
+        }
+        .encode_to_vec(),
+        Err(X86ExtEncodeError::Base(X86EncodeError::InvalidDispBaseRbp))
+    );
+    assert_eq!(
+        SuperoptTypedInst::VmovdquStore {
+            base: Gpr::R13,
+            disp: DispKind::Zero,
+            src: Ymm::Ymm0,
+        }
+        .encode_to_vec(),
+        Err(X86ExtEncodeError::Base(
+            X86EncodeError::InvalidZeroDispForRbpOrR13 { base: Gpr::R13 }
+        ))
+    );
+    assert_eq!(
+        SuperoptTypedInst::VmovdquLoadIdx {
+            dst: Ymm::Ymm0,
+            base: Gpr::Rdi,
+            idx: Gpr::Rsp,
+        }
+        .encode_to_vec(),
+        Err(X86ExtEncodeError::Base(X86EncodeError::InvalidSibIndexRsp))
+    );
+    assert_eq!(
+        SuperoptTypedInst::VmovdquStoreIdx {
+            base: Gpr::Rdi,
+            idx: Gpr::Rsp,
+            src: Ymm::Ymm0,
+        }
+        .encode_to_vec(),
+        Err(X86ExtEncodeError::Base(X86EncodeError::InvalidSibIndexRsp))
+    );
+    assert_eq!(
+        Avx2TypedInst::StoreMemIdxScale8 {
+            base: Gpr::Rdx,
+            idx: Gpr::Rsp,
+            src: Gpr::Rax,
+        }
+        .encode_to_vec(),
+        Err(X86ExtEncodeError::Base(X86EncodeError::InvalidSibIndexRsp))
+    );
+    assert_eq!(
+        Avx2TypedInst::Vinserti128 {
+            dst: Ymm::Ymm0,
+            src1: Ymm::Ymm0,
+            src2: Xmm::Xmm0,
+            imm8: 2,
+        }
+        .encode_to_vec(),
+        Err(X86ExtEncodeError::InvalidLaneSelectImm { imm8: 2 })
+    );
+    assert_eq!(
+        Avx2TypedInst::Vmovdqu8ZmmLoadIdx {
+            dst: Zmm::Zmm2,
+            base: Gpr::Rdi,
+            idx: Gpr::Rdx,
+            mask: Some((Opmask::K0, true)),
+        }
+        .encode_to_vec(),
+        Err(X86ExtEncodeError::InvalidZeroingMaskK0)
+    );
+    assert_eq!(
+        Avx2TypedInst::Vmovdqu8ZmmLoadIdx {
+            dst: Zmm::Zmm2,
+            base: Gpr::Rdi,
+            idx: Gpr::Rsp,
+            mask: None,
+        }
+        .encode_to_vec(),
+        Err(X86ExtEncodeError::Base(X86EncodeError::InvalidSibIndexRsp))
+    );
+    assert!(encode_typed_stream(&[
+        Avx2TypedInst::Nop1,
+        Avx2TypedInst::Vmovdqu8ZmmLoadIdx {
+            dst: Zmm::Zmm0,
+            base: Gpr::Rdi,
+            idx: Gpr::Rdx,
+            mask: Some((Opmask::K0, true)),
+        },
+    ])
+    .is_err());
+
+    // Confirm TypedAsmProgram short_branch_count tracks relaxed branches accurately
+    let mut asm: TypedAsmProgram<SuperoptTypedInst> = TypedAsmProgram::new();
+    let end = asm.new_label();
+    asm.jcc(CondCode::Eq, end);
+    asm.push(SuperoptTypedInst::Vzeroupper);
+    asm.bind_label(end);
+    asm.push(SuperoptTypedInst::Base(RegAllocInst::Ret));
+    let enc = asm
+        .encode_leaf(BranchRelaxPolicy::RelaxShort)
+        .expect("encode typed superopt stream");
+    assert_eq!(enc.short_branch_count, 1);
+    assert_eq!(enc.bytes, vec![0x74, 0x03, 0xc5, 0xf8, 0x77, 0xc3]);
 }

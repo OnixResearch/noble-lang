@@ -1,26 +1,46 @@
-# Noble x86-64 Emitter Encoding Inventory (Step 2 Pilot Migration)
+# Noble x86-64 / AVX2 / AVX-512 Emitter Encoding Inventory (Step 7A Full Migration)
 
-This document inventories every x86-64 machine-code encoding form emitted by the Step 2 pilot route (`crates/noble-lower/src/store_world_regalloc.rs`, covering both `regalloc_leaf` / `RegallocEmitMode::OptimizedLeaf` and `regalloc_linked` / `RegallocEmitMode::CanonicalLinkedPcc`) and transparently reports the remaining hand-written raw byte emission sites on the excluded lowering routes.
+This document inventories every x86-64, AVX2, AVX-512BW, BMI1, and BMI2 machine-code encoding form emitted across **all 6 migrated lowering emitters** in `crates/noble-lower/src/`:
 
-## 1. Pilot Route Summary (`store_world_regalloc.rs` -> `x86_typed.rs`)
-
-| Metric | Before Step 2 (`HEAD 81e7f310`) | After Step 2 |
-|---|---|---|
-| Raw machine-code `push`/`extend_from_slice`/`copy_from_slice`/`resize` sites in `store_world_regalloc.rs` | **139** calls across **39** functions | **0** |
-| Raw branch/call fixup patching sites (`patch_rel32`) in `store_world_regalloc.rs` | **14** call sites + `patch_rel32` | **0** (replaced by `AsmProgram` + `LabelId` / `CallSiteId`) |
-| Typed `RegAllocInst` enum variants (`crates/noble-lower/src/x86_typed.rs`) | N/A | **47** concrete x86-64 variants (**0 `Raw(Vec<u8>)` constructors**) |
-| Single byte encoder | N/A | `RegAllocInst::encode(&self, out: &mut Vec<u8>) -> Result<(), X86EncodeError>` |
-| `baseline-manifest --check` parity | 326 outcomes / 6 routes / 6 `must_reject` | **326 / 326 byte-identical** (0 hash or refusal diffs) |
-
-> **Important Encoding-Policy Finding (`ShiftOne` in `regalloc_leaf`):**
-> `store_world_regalloc.rs` (`OptimizedLeaf` mode, `emit_shift_imm`) emits the 3-byte compact shift-by-1 form `REX.W D1 /4|/5` (`SuperoptInst.shiftOne`) whenever `shamt & 63 == 1`, and the 4-byte `REX.W C1 /4|/5 imm8` (`X86Inst.shiftImm8`) for `shamt in 2..=63`. For example, compiling `kernels/search/levenshtein.nssa` (Myers bit-parallel edit distance, 2,195 bytes) on `regalloc_leaf` emits **10** `ShiftOne` instructions (`48 d1 e0`, `48 d1 e3`, `49 d1 e4`, `49 d1 e7` at offset 2081, `49 d1 e3`). Meanwhile, `X86Inst.shiftImm8` encodes shift-by-1 as 4 bytes (`49 c1 e7 01`). Both forms are kept as distinct variants (`RegAllocInst::ShiftOne` vs `RegAllocInst::ShiftImm8`) so forms sharing an architectural meaning preserve their exact distinct byte encodings.
-
-> **Important REX-Byte Distinction (Sub-64-Bit Indexed Loads/Stores):**
-> `CanonicalLinkedPcc` (`regalloc_linked`) always emits an explicit `0x40..=0x47` REX prefix on sub-64-bit indexed memory accesses (`[rax + rcx]`) to match `X86_64RegAllocLinkedSem.LinkedX86Inst.{loadMemSub,storeMemSub}` bit-for-bit (e.g., `40 0f b6 04 08`). `OptimizedLeaf` (`regalloc_leaf`) omits the `0x40` REX byte when `R=0, X=0, B=0` (except `u8` stores from `spl/bpl/sil/dil`, `enc >= 4`, which require `0x40`). Both forms are kept as distinct variants (`LoadMemIdxSubForcedRex`/`StoreMemIdxSubForcedRex` vs `LoadMemIdxSubCompact`/`StoreMemIdxSubCompact`).
+1. `crates/noble-lower/src/store_world_regalloc.rs` (`regalloc_leaf` / `regalloc_linked`, Step 2 pilot)
+2. `crates/noble-lower/src/store_world_superopt.rs` (`superopt`, Step 7A)
+3. `crates/noble-lower/src/store_world_emit.rs` (`baseline`, Step 7A)
+4. `crates/noble-lower/src/nssa_call_emit.rs` (`call_emission`, Step 7A)
+5. `crates/noble-lower/src/avx2_emit.rs` (`avx2` nibble LUT / RESP index, Step 7A)
+6. `crates/noble-lower/src/literal_find_avx2.rs` (`avx2` `literal_find`, Step 7A)
 
 ---
 
-## 2. Complete Pilot Encoding-Form Inventory (`RegAllocInst`, 47 Variants)
+## 1. End-to-End Migration Summary (All 6 Emitters -> `x86_typed.rs`)
+
+| Route | File | Before Migration (Raw Calls / Hex Arrays / Templates) | After Step 7A | Typed Instruction Enum | Branch / Layout Policy |
+|---|---|---|---|---|---|
+| `regalloc_leaf`, `regalloc_linked` | `crates/noble-lower/src/store_world_regalloc.rs` | 139 calls (39 fns) + 14 `patch_rel32` | **0** | `RegAllocInst` (47 variants) | `AsmProgram` (`FixedRel32` / `RelaxShort` + `CallSiteId`) |
+| `superopt` | `crates/noble-lower/src/store_world_superopt.rs` | 110 calls / 9 hex arrays | **0** | `SuperoptTypedInst` (28 variants; wraps `RegAllocInst` + 27 extensions) | `TypedAsmProgram<SuperoptTypedInst>` (`RelaxShort` + SIMD range `LabelId`s) |
+| `baseline` | `crates/noble-lower/src/store_world_emit.rs` | 57 calls / 37 hex arrays + `patch_rel32` | **0** | `StoreWorldTypedInst` (4 variants; wraps `RegAllocInst` + 3 extensions) | `TypedAsmProgram<StoreWorldTypedInst>` (`FixedRel32` + `CallSiteId`) |
+| `call_emission` | `crates/noble-lower/src/nssa_call_emit.rs` | 50 calls / 21 hex arrays + `patch_rel32` | **0** | `StoreWorldTypedInst` | `TypedAsmProgram<StoreWorldTypedInst>` (`FixedRel32` + `CallSiteId`) |
+| `avx2` (nibble LUT / RESP) | `crates/noble-lower/src/avx2_emit.rs` | 13 calls / 3 static templates (`AVX2_TEMPLATE_BASE`, `AVX512_SEG0..4`, `RESP_INDEX_AVX512_TEMPLATE_BASE`) | **0** | `Avx2TypedInst` (34 variants; wraps `SuperoptTypedInst` + 33 extensions) | `TypedAsmProgram<Avx2TypedInst>` (`RelaxShort`) |
+| `avx2` (`literal_find`) | `crates/noble-lower/src/literal_find_avx2.rs` | 0 calls / 1 static template (`LITERAL_FIND_AVX2_TEXT`) | **0** | `Avx2TypedInst` | `TypedAsmProgram<Avx2TypedInst>` (`RelaxShort`) |
+| **Total (All 6 Emitters)** | **6 files** | **369 raw calls + 67 inline hex arrays + 4 static templates + 16+ `patch_rel32` sites** | **0** | **110 distinct concrete instruction forms, 0 `Raw` constructors** | Layout finalized before any byte is hashed |
+
+### Hard Verification Gates (Step 7A)
+- **Zero `Raw(Vec<u8>)` constructors:** None of `RegAllocInst`, `StoreWorldTypedInst`, `SuperoptTypedInst`, or `Avx2TypedInst` defines a raw-byte escape hatch.
+- **Zero `#[allow(...)]` attributes:** Eliminated all 4 legacy `#[allow(clippy::too_many_arguments)]` attributes in `avx2_emit.rs` and `nssa_call_emit.rs` (via `ElfPhdrSpec` / `ElfShdrSpec`), cleaned up both pre-existing clippy lints in `store_world_superopt.rs`, and enforced zero `#[allow(...)]` across all 6 emitter files + `x86_typed.rs`.
+- **100% Byte-Identity Gate (`baseline-manifest --check`):** **326 / 326 outcomes across all 6 routes (`regalloc_leaf`, `regalloc_linked`, `superopt`, `baseline`, `call_emission`, `avx2`) + all 6 `must_reject` rules remain 100% byte-identical** to `verification/baseline-manifest.json`.
+- **Live Lean 4.35 Differential Parity (`NOBLE_REQUIRE_LEAN_DIFF=1`):** **8,383 / 8,383** byte-identical encodings and **8,383 / 8,383** independent Lean prefix-decoder roundtrips (`6,457 / 6,457` on the `RegAllocInst` corpus via `X86_64EncodingDiff.lean` + `1,926 / 1,926` on the `SuperoptTypedInst` + AVX2 VEX-256 corpus via `X86_64RegAllocSuperoptSem`), plus full golden-byte and fail-closed refusal coverage across `StoreWorldTypedInst`, `SuperoptTypedInst`, and `Avx2TypedInst`.
+- **Live AMD Zen 5 `PROT_NONE` Silicon Checks (`cargo test --offline -p noble-lower --lib`):** **138 / 138** tests pass, including `>= 28,000` live guarded hardware calls (`6,000` in `store_world_superopt`, `12,000+` in `store_world_regalloc`, `10,000` in `package_so`, plus live guarded `literal_find_avx2` silicon + negative controls) with `0` mismatches, `0` SIGSEGV, and `0` callee-saved clobbers.
+
+> **Important Encoding-Policy Distinctions Preserved Across All 6 Routes:**
+> 1. **`ShiftOne` vs `ShiftImm8`:** `OptimizedLeaf` (`store_world_regalloc.rs`) and `superopt` (`store_world_superopt.rs`) emit 3-byte `REX.W D1 /4|/5` (`RegAllocInst::ShiftOne`) for shift-by-1 and 4-byte `REX.W C1 /4|/5 imm8` (`RegAllocInst::ShiftImm8`) for `2..=63`.
+> 2. **Forced-REX vs Compact vs `REX.W` Sub-64-Bit Loads/Stores:**
+>    - `CanonicalLinkedPcc` (`regalloc_linked`) uses `LoadMemIdxSubForcedRex` / `StoreMemIdxSubForcedRex` (mandatory `0x40..=0x47` REX).
+>    - `OptimizedLeaf` (`regalloc_leaf`) uses `LoadMemIdxSubCompact` / `StoreMemIdxSubCompact` (optional REX; forces `0x40` for `u8` stores from `spl/bpl/sil/dil`).
+>    - `baseline` (`store_world_emit.rs`) uses `StoreWorldTypedInst::LoadMemIdxSubRexW` (`48 0F B6/B7 SIB`) for `u8`/`u16` loads, `StoreWorldTypedInst::MovzxAl64` (`48 0F B6 C0`) for `setcc` zero-extension, and `StoreWorldTypedInst::XchgAlAh` (`86 E0`) for `u16` big-endian byte swap.
+> 3. **Short (`rel8`) vs Near (`rel32`) Branches:** `baseline`, `call_emission`, and `regalloc_linked` use `BranchRelaxPolicy::FixedRel32`; `superopt`, `avx2_emit`, and `literal_find_avx2` use `BranchRelaxPolicy::RelaxShort` (monotone fixed-point relaxation converging before bytes are emitted or hashed).
+
+---
+
+## 2. Complete `RegAllocInst` Encoding-Form Inventory (47 Variants, Unchanged)
 
 Every encoding form emitted by `crates/noble-lower/src/store_world_regalloc.rs` (both `OptimizedLeaf` and `CanonicalLinkedPcc`) maps to a concrete `RegAllocInst` variant below.
 
@@ -76,38 +96,85 @@ Every encoding form emitted by `crates/noble-lower/src/store_world_regalloc.rs` 
 | # | `RegAllocInst` Variant | Encoding Bytes | Modes | Lean Counterpart | Fail-Closed Constraints |
 |---|---|---|---|---|---|
 | 38 | `ShiftOne { op, dst }` | `REX.W(0,0,dst) D1 ({E0,E8} \| low3)` | Leaf (`shamt == 1`) | `SuperoptInst.shiftOne` | `ShiftOp` |
-| 39 | `LoadMemDisp { width, dst, base, disp }` | `optREX/REX.W {0F B6, 0F B7, 8B} ModRM(+SIB 24 if rsp/r12)+disp` | Leaf (const-index load) | `SuperoptInst.loadMemDisp` | Rejects `base == rbp` or `(disp == Zero && base.low3 == 5)` |
-| 40 | `StoreMemDisp { width, base, disp, src }` | `[66 if u16] optREX(force if u8 && enc>=4)/REX.W {88,89} ModRM+disp` | Leaf (const-index store) | `SuperoptInst.storeMemDisp` | Rejects `base == rbp` or `(disp == Zero && base.low3 == 5)` |
+| 39 | `LoadMemDisp { width, dst, base, disp }` | `optREX/REX.W {0F B6, 0F B7, 8B} ModRM(+SIB 24 if rsp/r12)+disp` | Leaf, Baseline, Call, Superopt, AVX2 | `SuperoptInst.loadMemDisp` | Rejects `base == rbp` or `(disp == Zero && base.low3 == 5)` |
+| 40 | `StoreMemDisp { width, base, disp, src }` | `[66 if u16] optREX(force if u8 && enc>=4)/REX.W {88,89} ModRM+disp` | Leaf, Baseline, Call, Superopt, AVX2 | `SuperoptInst.storeMemDisp` | Rejects `base == rbp` or `(disp == Zero && base.low3 == 5)` |
 
 ### 2.4 `OptimizedLeaf`-Specific Compact Forms & Short-Branch/Trap Forms (7 Variants)
 
 | # | `RegAllocInst` Variant | Encoding Bytes | Modes | Notes / Fail-Closed Constraints |
 |---|---|---|---|---|
-| 41 | `LoadMemIdxSubCompact { width, dst, base, idx }` | `optREX(0,dst,idx,base) {0F B6, 0F B7, 8B} SIB` | Leaf (var-index `u8/u16/u32` load) | Omits `0x40` REX when `r=x=b=0`; rejects `idx == rsp` |
-| 42 | `StoreMemIdxSubCompact { width, base, idx, src }` | `[66 if u16] optREX(force if u8 && enc>=4) {88,89} SIB` | Leaf (var-index `u8/u16/u32` store) | Omits `0x40` when not required; rejects `idx == rsp` |
-| 43 | `CmpSpillImm8 { disp, imm8 }` | `48 83 ModRM(/7, [rbp - off]) disp_bytes imm8` | Leaf (`cmp [rbp - off], imm8`) | Validates `SpillDisp` (`Disp8(1..=128)` / `Disp32(129..=i32::MAX)`) |
-| 44 | `CmpSpillImm32 { disp, imm32 }` | `48 81 ModRM(/7, [rbp - off]) disp_bytes imm32_le` | Leaf (`cmp [rbp - off], imm32`) | Validates `SpillDisp` |
-| 45 | `JccRel8 { cc, rel8 }` | `(7x) rel8` | Short-branch relaxation API | Checked `i8` displacement (`BranchRelaxPolicy::RelaxShort`) |
-| 46 | `JmpRel8 { rel8 }` | `EB rel8` | Short-branch relaxation API | Checked `i8` displacement (`BranchRelaxPolicy::RelaxShort`) |
+| 41 | `LoadMemIdxSubCompact { width, dst, base, idx }` | `optREX(0,dst,idx,base) {0F B6, 0F B7, 8B} SIB` | Leaf, Baseline (`u32`) | Omits `0x40` REX when `r=x=b=0`; rejects `idx == rsp` |
+| 42 | `StoreMemIdxSubCompact { width, base, idx, src }` | `[66 if u16] optREX(force if u8 && enc>=4) {88,89} SIB` | Leaf, Baseline | Omits `0x40` when not required; rejects `idx == rsp` |
+| 43 | `CmpSpillImm8 { disp, imm8 }` | `48 83 ModRM(/7, [rbp - off]) disp_bytes imm8` | Leaf, Superopt | Validates `SpillDisp` (`Disp8(1..=128)` / `Disp32(129..=i32::MAX)`) |
+| 44 | `CmpSpillImm32 { disp, imm32 }` | `48 81 ModRM(/7, [rbp - off]) disp_bytes imm32_le` | Leaf, Superopt | Validates `SpillDisp` |
+| 45 | `JccRel8 { cc, rel8 }` | `(7x) rel8` | `RelaxShort` routes | Checked `i8` displacement |
+| 46 | `JmpRel8 { rel8 }` | `EB rel8` | `RelaxShort` routes | Checked `i8` displacement |
 | 47 | `Int3` | `CC` | Linked inter-function padding | 16-byte alignment trap padding via `assemble_linked_text` |
 
 ---
 
-## 3. Excluded Lowering Routes — Transparent Raw Byte Emission Count
+## 3. Step 7A Companion Typed Instruction Enums (63 New Concrete Forms, Zero `Raw`)
 
-Per Step 2 scope, the remaining 5 lowering files are **not yet migrated** and retain hand-written raw byte emission sites (excluding ELF64 header serialization and SSA AST hashing buffers). These counts establish the transparent baseline for future steps:
+### 3.1 `StoreWorldTypedInst` (`store_world_emit.rs` & `nssa_call_emit.rs`, 3 New Variants + `Base(RegAllocInst)`)
 
-| Route | File | Raw Machine-Code `push`/`extend`/`copy`/`resize` Calls | Inline Hex Byte-Array Literals | Static Raw Machine-Code Templates | Notes |
-|---|---|---|---|---|---|
-| `superopt` | `crates/noble-lower/src/store_world_superopt.rs` | **110** | 9 | 0 | Scalar superopt + 256-bit VEX AVX2 (`emit_rex`, `emit_vex256`, `assemble`, `emit_simd_for_loop`, etc.) |
-| `baseline` | `crates/noble-lower/src/store_world_emit.rs` | **57** | 37 | 0 | Stack-slot reference StoreWorld emitter (`emit_load_slot`, `emit_store_slot`, `emit_sw_stmt`, `*_core_bytes`, link assembly) |
-| `call_emission` | `crates/noble-lower/src/nssa_call_emit.rs` | **50** | 21 | 0 | NSSA-1.5 linked scalar call emitter (`emit_load_slot`, `emit_store_slot`, `emit_stmt`, `compile_and_link_scalar_call`; excludes `package_linked_pic_elf64_so` ELF64 packing) |
-| `avx2` (nibble LUT / RESP) | `crates/noble-lower/src/avx2_emit.rs` | **13** | 0 | **3** (`AVX2_TEMPLATE_BASE`, `AVX512_SEG0..4`, `RESP_INDEX_AVX512_TEMPLATE_BASE`) | Pinned AVX2/AVX-512 templates + 64-bit LUT immediate splicing (excludes `package_pic_text_as_elf64_so` ELF64 packing) |
-| `avx2` (`literal_find`) | `crates/noble-lower/src/literal_find_avx2.rs` | **0** | 0 | **1** (`LITERAL_FIND_AVX2_TEXT`) | Single pinned byte-slice template matched against `NobleLiteralFindAvx2ByteProof.lean` |
-| **Total (Excluded Routes)** | **5 files** | **230** | **67** | **4 templates** | Untouched in Step 2; tracked separately from pilot |
+| # | `StoreWorldTypedInst` Variant | Encoding Bytes | Routes | Fail-Closed Constraints |
+|---|---|---|---|---|
+| 48 | `MovzxAl64 { dst }` | `REX.W(dst,0,0) 0F B6 ModRM(11,dst,0)` | `baseline`, `call_emission` | `Gpr` |
+| 49 | `LoadMemIdxSubRexW { width, dst, base, idx }` | `REX.W(dst,idx,base) {0F B6, 0F B7} SIB` | `baseline` (`u8`/`u16` loads) | Rejects `idx == rsp` |
+| 50 | `XchgAlAh` | `86 E0` | `baseline` (`u16` BE bswap) | — |
 
-### Breakdown of Pilot Route (`store_world_regalloc.rs`) Before vs After
+### 3.2 `SuperoptTypedInst` (`store_world_superopt.rs`, 27 New Variants + `Base(RegAllocInst)`)
 
-Before Step 2, `store_world_regalloc.rs` contained **139** raw machine-code byte-emission calls across 39 functions (`emit_rex`: 1, `emit_push`: 2, `emit_pop`: 2, `emit_sub_rsp`: 3, `emit_add_rsp`: 3, `emit_mov_rr`: 2, `emit_mov_imm`: 9, `emit_mem_modrm_sib_disp`: 7, `emit_load_stack`: 1, `emit_store_stack`: 1, `emit_mov_imm_canonical`: 6, `emit_load_stack_canonical`: 5, `emit_store_stack_canonical`: 5, `emit_sub_rsp_canonical`: 3, `emit_add_rsp_canonical`: 3, `emit_load_mem_core_canonical`: 4, `emit_bswap_load_canonical`: 3, `emit_store_mem_core_canonical`: 4, `emit_bswap_store_canonical`: 3, `emit_alu_rr`: 2, `emit_alu_ri`: 6, `emit_imul_rr`: 2, `emit_shift_cl`: 2, `emit_shift_imm`: 5, `emit_test_rr`: 2, `emit_inc_r`: 2, `emit_cmp_stack_imm`: 4, `emit_setcc_to_reg`: 2, `emit_bswap_load`: 8, `emit_bswap_store_rax`: 3, `emit_mem_load`: 4, `emit_mem_store`: 5, `patch_rel32`: 1, `emit_branch_bodies`: 2, `emit_stmt`: 1, `emit_single_stmt`: 9, `emit_canonical_linked_stmt`: 7, `compile_store_world_regalloc`: 1, `compile_store_world_regalloc_linked_core`: 4).
+| # | `SuperoptTypedInst` Variant | Encoding Bytes | Lean Counterpart | Fail-Closed Constraints |
+|---|---|---|---|---|
+| 51 | `Mov32ZextRR { dst, src }` | `optREX(src,0,dst) 89 ModRM(11,src,dst)` | `SuperoptInst.mov32ZextRR` | `Gpr` |
+| 52 | `ImulRRI8 { dst, src, imm8 }` | `REX.W(dst,0,src) 6B ModRM(11,dst,src) imm8` | `SuperoptInst.imulRRI8` | `i8` |
+| 53 | `ImulRRI32 { dst, src, imm32 }` | `REX.W(dst,0,src) 69 ModRM(11,dst,src) imm32_le` | `SuperoptInst.imulRRI32` | `i32` |
+| 54 | `Imul32RRI8 { dst, src, imm8 }` | `optREX(dst,0,src) 6B ModRM(11,dst,src) imm8` | 32-bit wrap peephole | `i8` |
+| 55 | `Imul32RRI32 { dst, src, imm32 }` | `optREX(dst,0,src) 69 ModRM(11,dst,src) imm32_le` | 32-bit wrap peephole | `i32` |
+| 56 | `Alu32RR { op, dst, src }` | `optREX(src,0,dst) {01,09,21,29,31} ModRM(11,src,dst)` | 32-bit wrap peephole | `AluOp` |
+| 57 | `Alu32RI8 { op, dst, imm8 }` | `optREX(0,0,dst) 83 ModRM(11,/subop,dst) imm8` | 32-bit wrap peephole | `i8` |
+| 58 | `Alu32RI32 { op, dst, imm32 }` | `optREX(0,0,dst) 81 ModRM(11,/subop,dst) imm32_le` | 32-bit wrap peephole | `i32` |
+| 59 | `Rol64One(dst)` | `REX.W(0,0,dst) D1 (C0 \| low3)` | 64-bit rotate peephole | `Gpr` |
+| 60 | `Ror64One(dst)` | `REX.W(0,0,dst) D1 (C8 \| low3)` | 64-bit rotate peephole | `Gpr` |
+| 61 | `Rol64Imm8 { dst, shamt }` | `REX.W(0,0,dst) C1 (C0 \| low3) shamt` | 64-bit rotate peephole | Rejects `shamt > 63` |
+| 62 | `Rol64Cl(dst)` | `REX.W(0,0,dst) D3 (C0 \| low3)` | 64-bit rotate peephole | `Gpr` |
+| 63 | `Rol32One(dst)` | `optREX(0,0,dst) D1 (C0 \| low3)` | 32-bit rotate peephole | `Gpr` |
+| 64 | `Ror32One(dst)` | `optREX(0,0,dst) D1 (C8 \| low3)` | 32-bit rotate peephole | `Gpr` |
+| 65 | `Rol32Imm8 { dst, shamt }` | `optREX(0,0,dst) C1 (C0 \| low3) shamt` | 32-bit rotate peephole | Rejects `shamt > 31` |
+| 66 | `Neg64(r)` | `REX.W(0,0,r) F7 (D8 \| low3)` | Alias guard helper | `Gpr` |
+| 67 | `LeaDisp { dst, base, disp }` | `REX.W(dst,0,base) 8D ModRM(+SIB 24)+disp` | `SuperoptInst.leaDisp` | Rejects `base == rbp` or `(Zero && base.low3 == 5)` |
+| 68 | `LeaIdxDisp { dst, base, idx, disp }` | `REX.W(dst,idx,base) 8D SIB+disp` | Addr-index LEA | Rejects `idx == rsp` or `(Zero && base.low3 == 5)` |
+| 69 | `LoadMemIdxDisp { width, dst, base, idx, disp }` | `optREX/REX.W {0F B6,0F B7,8B} SIB+disp` | Folded addr-index load | Rejects `idx == rsp` or `(Zero && base.low3 == 5)` |
+| 70 | `StoreMemIdxDisp { width, base, idx, disp, src }` | `[66?] optREX/REX.W {88,89} SIB+disp` | Folded addr-index store | Rejects `idx == rsp` or `(Zero && base.low3 == 5)` |
+| 71 | `VmovdquLoad { dst, base, disp }` | `VEX.256.F3.0F 6F ModRM+disp` (`0xC5`/`0xC4`) | `SuperoptInst.vmovdquLoad` | Rejects `base == rbp` or `(Zero && base.low3 == 5)` |
+| 72 | `VmovdquLoadIdx { dst, base, idx }` | `VEX.256.F3.0F 6F SIB` (`0xC5`/`0xC4`) | `SuperoptInst.vmovdquLoadIdx` | Rejects `idx == rsp` |
+| 73 | `VmovdquStore { base, disp, src }` | `VEX.256.F3.0F 7F ModRM+disp` (`0xC5`/`0xC4`) | `SuperoptInst.vmovdquStore` | Rejects `base == rbp` or `(Zero && base.low3 == 5)` |
+| 74 | `VmovdquStoreIdx { base, idx, src }` | `VEX.256.F3.0F 7F SIB` (`0xC5`/`0xC4`) | `SuperoptInst.vmovdquStoreIdx` | Rejects `idx == rsp` |
+| 75 | `Vpaddd { dst, src1, src2 }` | `VEX.256.66.0F FE ModRM(11,dst,src2)` | `SuperoptInst.vpaddd` | `Ymm` (`0..=15`) |
+| 76 | `Vpxor { dst, src1, src2 }` | `VEX.256.66.0F EF ModRM(11,dst,src2)` | `SuperoptInst.vpxor` | `Ymm` (`0..=15`) |
+| 77 | `Vzeroupper` | `C5 F8 77` | `SuperoptInst.vzeroupper` | — |
 
-After Step 2, `store_world_regalloc.rs` contains **0** raw machine-code byte-emission calls. Every machine byte emitted on the pilot route passes through `RegAllocInst::encode` in `crates/noble-lower/src/x86_typed.rs`.
+### 3.3 `Avx2TypedInst` (`avx2_emit.rs` & `literal_find_avx2.rs`, 33 New Variants + `Superopt(SuperoptTypedInst)`)
+
+| # | `Avx2TypedInst` Variant | Encoding Family | Routes | Fail-Closed Constraints |
+|---|---|---|---|---|
+| 78–85 | `DecReg`, `Not32`, `Popcnt32`, `Popcnt64`, `Tzcnt64`, `Cmp8RI8`, `SetccReg8`, `StoreMemIdxScale8` | Scalar x86-64 / `POPCNT` / `TZCNT` / scaled SIB store | `avx2_emit`, `literal_find_avx2` | `StoreMemIdxScale8` rejects `idx == rsp`; `Cmp8RI8`/`SetccReg8` force `0x40` for `enc >= 4` |
+| 86–88 | `Nop1`, `Nop4`, `Nop8` | Canonical 1/4/8-byte alignment NOPs (`90`, `0F 1F 40 00`, `0F 1F 84 00 00 00 00 00`) | `avx2_emit` | — |
+| 89–90 | `Blsr64`, `Shrx64` | BMI1 (`VEX.LZ.0F38.W1 F3 /1`) / BMI2 (`VEX.LZ.F2.0F38.W1 F7 /r`) | `avx2_emit`, `literal_find_avx2` | `Gpr` |
+| 91–101 | `VmovdFromGpr32`, `VmovqFromGpr64`, `VpbroadcastbYmm`, `VpunpcklqdqXmm`, `Vinserti128`, `VpxorXmm`, `VpsrlwYmmImm8`, `VpandYmm`, `VpshufbYmm`, `VpcmpeqbYmm`, `VpmovmskbYmm` | AVX2 VEX-128 / VEX-256 (`0xC5`/`0xC4`) | `avx2_emit`, `literal_find_avx2` | `Vinserti128` rejects `imm8 > 1`; validated `Xmm`/`Ymm` (`0..=15`) |
+| 102–103 | `KmovqToGpr`, `KmovqFromGpr` | AVX-512BW opmask transfers (`VEX.L0.F2.0F.W1 93/92`) | `avx2_emit` | Validated `Opmask` (`k0..=k7`) |
+| 104–110 | `VpbroadcastbZmmFromGpr`, `Vshufi64x2Zmm`, `Vmovdqu8ZmmLoadIdx`, `VpsrlwZmmImm8`, `VpandqZmm`, `VpshufbZmm`, `VptestmbZmm`, `VpcmpeqbZmm` | AVX-512BW EVEX-512 (`0x62` 4-byte EVEX) | `avx2_emit` | `Vmovdqu8ZmmLoadIdx` rejects `idx == rsp` and zeroing mask with `k0` (`InvalidZeroingMaskK0`); validated `Zmm` (`0..=15`) & `Opmask` (`0..=7`) |
+
+---
+
+## 4. Historical Before-Migration Breakdown (All 6 Emitters -> 0 Remaining)
+
+- **`store_world_regalloc.rs` (Step 2 Pilot):** 139 raw calls across 39 functions + 14 `patch_rel32` call sites -> **0**.
+- **`store_world_superopt.rs` (Step 7A):** 110 raw calls + 9 inline hex arrays + custom `SuperoptCodeStream` -> **0**.
+- **`store_world_emit.rs` (Step 7A):** 57 raw calls + 37 inline hex arrays + `patch_rel32` + `loop_break_patches` -> **0**.
+- **`nssa_call_emit.rs` (Step 7A):** 50 raw calls + 21 inline hex arrays + `patch_rel32` -> **0**.
+- **`avx2_emit.rs` (Step 7A):** 13 raw calls + 3 static raw byte templates (`AVX2_TEMPLATE_BASE` 231 B, `AVX512_SEG0..4` 283 B, `RESP_INDEX_AVX512_TEMPLATE_BASE` 191 B) -> **0**.
+- **`literal_find_avx2.rs` (Step 7A):** 1 static raw byte template (`LITERAL_FIND_AVX2_TEXT` 412 B) -> **0**.
+
+Every machine-code byte across all 6 x86-64 / AVX2 / AVX-512 lowering routes in `crates/noble-lower` now flows through the raw-free typed instruction stream in `crates/noble-lower/src/x86_typed.rs`, with symbolic layout finalized before any byte is hashed.

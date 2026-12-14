@@ -17,8 +17,15 @@
 //!   bytes from the ELF64 `PT_LOAD` segment, generates the consumer-owned hash-pinned Lean
 //!   statement, and verifies it via Lean 4.35 + `nanoda_bin` (strict 8 MB stack).
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
+use crate::x86_typed::{
+    assemble_linked_text, AluOp, BranchRelaxPolicy, CallSiteId, CondCode, DispKind, Gpr, MemWidth,
+    RegAllocInst, RexWSubWidth, ShiftOp, StoreWorldTypedInst, SubWidth, TypedAsmProgram,
+    X86EncodeError,
+};
 use noble_ssa::nssa_call_ir::{
     CallError, LinkedCallWitness, LinkedCalleeWitness, LoadWidth, ParsedScalarCallFn,
     ResolvedCallee, ScalarBinOp, ScalarCallProg, ScalarCallStmt, LINKED_CALL_WITNESS_SCHEMA,
@@ -86,70 +93,55 @@ fn align_up_usize(val: usize, align: usize) -> usize {
     (val + align - 1) & !(align - 1)
 }
 
-fn slot_disp32(slot: usize) -> Result<[u8; 4], CallError> {
+fn slot_disp32_i32(slot: usize) -> Result<i32, CallError> {
     let off = slot.checked_mul(8).ok_or_else(|| {
         CallError::new("E_CALL_EMIT", format!("slot offset overflow for slot {slot}"))
     })?;
-    let off_u32 = u32::try_from(off).map_err(|_| {
-        CallError::new("E_CALL_EMIT", format!("slot offset {off} exceeds u32"))
-    })?;
-    Ok(off_u32.to_le_bytes())
+    i32::try_from(off)
+        .map_err(|_| CallError::new("E_CALL_EMIT", format!("slot offset {off} exceeds i32")))
+}
+
+fn map_encode_err(err: X86EncodeError) -> CallError {
+    let code = match err {
+        X86EncodeError::BranchOutOfRange { .. } => "E_CALL_REL32_RANGE",
+        _ => "E_CALL_EMIT",
+    };
+    CallError::new(code, format!("x86_typed encode error: {err}"))
 }
 
 // ============================================================================
-// Exact x86_64 Instruction Encoders (System V AMD64 PIC)
+// Typed x86_64 Instruction Stream Emitters (System V AMD64 PIC, Zero Raw Bytes)
 // ============================================================================
 
-fn emit_load_slot(out: &mut Vec<u8>, modrm_reg: u8, slot: usize) -> Result<(), CallError> {
-    let disp = slot_disp32(slot)?;
-    out.extend_from_slice(&[0x48, 0x8b, modrm_reg, 0x24]);
-    out.extend_from_slice(&disp);
+type CallAsmProgram = TypedAsmProgram<StoreWorldTypedInst>;
+
+struct PendingCallSite {
+    site_id: CallSiteId,
+    callee_idx: usize,
+    callee_hash: String,
+    target_offset: usize,
+}
+
+fn emit_load_slot(asm: &mut CallAsmProgram, dst: Gpr, slot: usize) -> Result<(), CallError> {
+    let disp = slot_disp32_i32(slot)?;
+    asm.push(StoreWorldTypedInst::Base(RegAllocInst::LoadMemDisp {
+        width: MemWidth::U64,
+        dst,
+        base: Gpr::Rsp,
+        disp: DispKind::Disp32(disp),
+    }));
     Ok(())
 }
 
-fn emit_store_slot(out: &mut Vec<u8>, modrm_reg: u8, slot: usize) -> Result<(), CallError> {
-    let disp = slot_disp32(slot)?;
-    out.extend_from_slice(&[0x48, 0x89, modrm_reg, 0x24]);
-    out.extend_from_slice(&disp);
+fn emit_store_slot(asm: &mut CallAsmProgram, src: Gpr, slot: usize) -> Result<(), CallError> {
+    let disp = slot_disp32_i32(slot)?;
+    asm.push(StoreWorldTypedInst::Base(RegAllocInst::StoreMemDisp {
+        width: MemWidth::U64,
+        base: Gpr::Rsp,
+        disp: DispKind::Disp32(disp),
+        src,
+    }));
     Ok(())
-}
-
-const MODRM_RAX: u8 = 0x84;
-const MODRM_RCX: u8 = 0x8c;
-const MODRM_RDX: u8 = 0x94;
-const MODRM_RSI: u8 = 0xb4;
-const MODRM_RDI: u8 = 0xbc;
-
-fn emit_load_rax(out: &mut Vec<u8>, slot: usize) -> Result<(), CallError> {
-    emit_load_slot(out, MODRM_RAX, slot)
-}
-fn emit_load_rcx(out: &mut Vec<u8>, slot: usize) -> Result<(), CallError> {
-    emit_load_slot(out, MODRM_RCX, slot)
-}
-fn emit_load_rdx(out: &mut Vec<u8>, slot: usize) -> Result<(), CallError> {
-    emit_load_slot(out, MODRM_RDX, slot)
-}
-fn emit_load_rsi(out: &mut Vec<u8>, slot: usize) -> Result<(), CallError> {
-    emit_load_slot(out, MODRM_RSI, slot)
-}
-fn emit_load_rdi(out: &mut Vec<u8>, slot: usize) -> Result<(), CallError> {
-    emit_load_slot(out, MODRM_RDI, slot)
-}
-
-fn emit_store_rax(out: &mut Vec<u8>, slot: usize) -> Result<(), CallError> {
-    emit_store_slot(out, MODRM_RAX, slot)
-}
-fn emit_store_rcx(out: &mut Vec<u8>, slot: usize) -> Result<(), CallError> {
-    emit_store_slot(out, MODRM_RCX, slot)
-}
-fn emit_store_rdx(out: &mut Vec<u8>, slot: usize) -> Result<(), CallError> {
-    emit_store_slot(out, MODRM_RDX, slot)
-}
-fn emit_store_rsi(out: &mut Vec<u8>, slot: usize) -> Result<(), CallError> {
-    emit_store_slot(out, MODRM_RSI, slot)
-}
-fn emit_store_rdi(out: &mut Vec<u8>, slot: usize) -> Result<(), CallError> {
-    emit_store_slot(out, MODRM_RDI, slot)
 }
 
 /// Exact encoded byte length of a `ScalarCallStmt`.
@@ -198,56 +190,83 @@ pub fn stmt_encoded_len(stmt: &ScalarCallStmt) -> usize {
     }
 }
 
+fn emit_cmp_setcc(asm: &mut CallAsmProgram, cc: CondCode) {
+    asm.push(StoreWorldTypedInst::Base(RegAllocInst::CmpRR {
+        lhs: Gpr::Rax,
+        rhs: Gpr::Rcx,
+    }));
+    asm.push(StoreWorldTypedInst::Base(RegAllocInst::SetccAl(cc)));
+    asm.push(StoreWorldTypedInst::MovzxAl64 { dst: Gpr::Rax });
+}
+
 fn emit_stmt(
     stmt: &ScalarCallStmt,
     callees: &[LinkedCalleeWitness],
-    out: &mut Vec<u8>,
-    call_sites: &mut Vec<CallSitePatch>,
+    asm: &mut CallAsmProgram,
+    pending_calls: &mut Vec<PendingCallSite>,
 ) -> Result<(), CallError> {
-    let start_len = out.len();
     match stmt {
         ScalarCallStmt::Nop => {}
         ScalarCallStmt::SetConst { dst, imm } => {
-            out.extend_from_slice(&[0x48, 0xb8]);
-            out.extend_from_slice(&imm.to_le_bytes());
-            emit_store_rax(out, *dst)?;
+            asm.push(StoreWorldTypedInst::Base(RegAllocInst::MovImm64 {
+                dst: Gpr::Rax,
+                imm: *imm,
+            }));
+            emit_store_slot(asm, Gpr::Rax, *dst)?;
         }
         ScalarCallStmt::Copy { dst, src } => {
-            emit_load_rax(out, *src)?;
-            emit_store_rax(out, *dst)?;
+            emit_load_slot(asm, Gpr::Rax, *src)?;
+            emit_store_slot(asm, Gpr::Rax, *dst)?;
         }
         ScalarCallStmt::BinOp { op, dst, lhs, rhs } => {
-            emit_load_rax(out, *lhs)?;
-            emit_load_rcx(out, *rhs)?;
+            emit_load_slot(asm, Gpr::Rax, *lhs)?;
+            emit_load_slot(asm, Gpr::Rcx, *rhs)?;
             match op {
-                ScalarBinOp::Add => out.extend_from_slice(&[0x48, 0x01, 0xc8]),
-                ScalarBinOp::Sub => out.extend_from_slice(&[0x48, 0x29, 0xc8]),
-                ScalarBinOp::Mul => out.extend_from_slice(&[0x48, 0x0f, 0xaf, 0xc1]),
-                ScalarBinOp::Band => out.extend_from_slice(&[0x48, 0x21, 0xc8]),
-                ScalarBinOp::Bor => out.extend_from_slice(&[0x48, 0x09, 0xc8]),
-                ScalarBinOp::Bxor => out.extend_from_slice(&[0x48, 0x31, 0xc8]),
-                ScalarBinOp::Shl => out.extend_from_slice(&[0x48, 0xd3, 0xe0]),
-                ScalarBinOp::Shr => out.extend_from_slice(&[0x48, 0xd3, 0xe8]),
-                ScalarBinOp::Eq => out.extend_from_slice(&[
-                    0x48, 0x39, 0xc8, 0x0f, 0x94, 0xc0, 0x48, 0x0f, 0xb6, 0xc0,
-                ]),
-                ScalarBinOp::Ne => out.extend_from_slice(&[
-                    0x48, 0x39, 0xc8, 0x0f, 0x95, 0xc0, 0x48, 0x0f, 0xb6, 0xc0,
-                ]),
-                ScalarBinOp::Ult => out.extend_from_slice(&[
-                    0x48, 0x39, 0xc8, 0x0f, 0x92, 0xc0, 0x48, 0x0f, 0xb6, 0xc0,
-                ]),
-                ScalarBinOp::Ule => out.extend_from_slice(&[
-                    0x48, 0x39, 0xc8, 0x0f, 0x96, 0xc0, 0x48, 0x0f, 0xb6, 0xc0,
-                ]),
-                ScalarBinOp::Slt => out.extend_from_slice(&[
-                    0x48, 0x39, 0xc8, 0x0f, 0x9c, 0xc0, 0x48, 0x0f, 0xb6, 0xc0,
-                ]),
-                ScalarBinOp::Sle => out.extend_from_slice(&[
-                    0x48, 0x39, 0xc8, 0x0f, 0x9e, 0xc0, 0x48, 0x0f, 0xb6, 0xc0,
-                ]),
+                ScalarBinOp::Add => asm.push(StoreWorldTypedInst::Base(RegAllocInst::AluRR {
+                    op: AluOp::Add,
+                    dst: Gpr::Rax,
+                    src: Gpr::Rcx,
+                })),
+                ScalarBinOp::Sub => asm.push(StoreWorldTypedInst::Base(RegAllocInst::AluRR {
+                    op: AluOp::Sub,
+                    dst: Gpr::Rax,
+                    src: Gpr::Rcx,
+                })),
+                ScalarBinOp::Mul => asm.push(StoreWorldTypedInst::Base(RegAllocInst::ImulRR {
+                    dst: Gpr::Rax,
+                    src: Gpr::Rcx,
+                })),
+                ScalarBinOp::Band => asm.push(StoreWorldTypedInst::Base(RegAllocInst::AluRR {
+                    op: AluOp::Band,
+                    dst: Gpr::Rax,
+                    src: Gpr::Rcx,
+                })),
+                ScalarBinOp::Bor => asm.push(StoreWorldTypedInst::Base(RegAllocInst::AluRR {
+                    op: AluOp::Bor,
+                    dst: Gpr::Rax,
+                    src: Gpr::Rcx,
+                })),
+                ScalarBinOp::Bxor => asm.push(StoreWorldTypedInst::Base(RegAllocInst::AluRR {
+                    op: AluOp::Bxor,
+                    dst: Gpr::Rax,
+                    src: Gpr::Rcx,
+                })),
+                ScalarBinOp::Shl => asm.push(StoreWorldTypedInst::Base(RegAllocInst::ShiftCl {
+                    op: ShiftOp::Shl,
+                    dst: Gpr::Rax,
+                })),
+                ScalarBinOp::Shr => asm.push(StoreWorldTypedInst::Base(RegAllocInst::ShiftCl {
+                    op: ShiftOp::Shr,
+                    dst: Gpr::Rax,
+                })),
+                ScalarBinOp::Eq => emit_cmp_setcc(asm, CondCode::Eq),
+                ScalarBinOp::Ne => emit_cmp_setcc(asm, CondCode::Ne),
+                ScalarBinOp::Ult => emit_cmp_setcc(asm, CondCode::Ult),
+                ScalarBinOp::Ule => emit_cmp_setcc(asm, CondCode::Ule),
+                ScalarBinOp::Slt => emit_cmp_setcc(asm, CondCode::Slt),
+                ScalarBinOp::Sle => emit_cmp_setcc(asm, CondCode::Sle),
             }
-            emit_store_rax(out, *dst)?;
+            emit_store_slot(asm, Gpr::Rax, *dst)?;
         }
         ScalarCallStmt::Load {
             width,
@@ -255,15 +274,36 @@ fn emit_stmt(
             base,
             idx,
         } => {
-            emit_load_rdi(out, *base)?;
-            emit_load_rcx(out, *idx)?;
+            emit_load_slot(asm, Gpr::Rdi, *base)?;
+            emit_load_slot(asm, Gpr::Rcx, *idx)?;
             match width {
-                LoadWidth::U8 => out.extend_from_slice(&[0x48, 0x0f, 0xb6, 0x04, 0x0f]),
-                LoadWidth::U16 => out.extend_from_slice(&[0x48, 0x0f, 0xb7, 0x04, 0x0f]),
-                LoadWidth::U32 => out.extend_from_slice(&[0x8b, 0x04, 0x0f]),
-                LoadWidth::U64 => out.extend_from_slice(&[0x48, 0x8b, 0x04, 0x0f]),
+                LoadWidth::U8 => asm.push(StoreWorldTypedInst::LoadMemIdxSubRexW {
+                    width: RexWSubWidth::U8,
+                    dst: Gpr::Rax,
+                    base: Gpr::Rdi,
+                    idx: Gpr::Rcx,
+                }),
+                LoadWidth::U16 => asm.push(StoreWorldTypedInst::LoadMemIdxSubRexW {
+                    width: RexWSubWidth::U16,
+                    dst: Gpr::Rax,
+                    base: Gpr::Rdi,
+                    idx: Gpr::Rcx,
+                }),
+                LoadWidth::U32 => asm.push(StoreWorldTypedInst::Base(
+                    RegAllocInst::LoadMemIdxSubCompact {
+                        width: SubWidth::U32,
+                        dst: Gpr::Rax,
+                        base: Gpr::Rdi,
+                        idx: Gpr::Rcx,
+                    },
+                )),
+                LoadWidth::U64 => asm.push(StoreWorldTypedInst::Base(RegAllocInst::LoadMemIdx {
+                    dst: Gpr::Rax,
+                    base: Gpr::Rdi,
+                    idx: Gpr::Rcx,
+                })),
             }
-            emit_store_rax(out, *dst)?;
+            emit_store_slot(asm, Gpr::Rax, *dst)?;
         }
         ScalarCallStmt::Call {
             dst,
@@ -300,32 +340,17 @@ fn emit_stmt(
                     ),
                 ));
             }
-            for (i, &arg_slot) in args.iter().enumerate() {
-                match i {
-                    0 => emit_load_rdi(out, arg_slot)?,
-                    1 => emit_load_rsi(out, arg_slot)?,
-                    2 => emit_load_rdx(out, arg_slot)?,
-                    3 => emit_load_rcx(out, arg_slot)?,
-                    _ => unreachable!(),
-                }
+            let arg_regs = [Gpr::Rdi, Gpr::Rsi, Gpr::Rdx, Gpr::Rcx];
+            for (&arg_slot, &reg) in args.iter().zip(arg_regs.iter()) {
+                emit_load_slot(asm, reg, arg_slot)?;
             }
-            let call_site_pc = out.len();
-            let rel = (entry.target_offset as i64) - (call_site_pc as i64 + 5);
-            let disp32 = i32::try_from(rel).map_err(|_| {
-                CallError::new(
-                    "E_CALL_REL32_RANGE",
-                    format!("call rel32 displacement {rel} out of i32 range"),
-                )
-            })?;
-            out.push(0xe8);
-            out.extend_from_slice(&disp32.to_le_bytes());
-            emit_store_rax(out, *dst)?;
-            call_sites.push(CallSitePatch {
-                call_site_pc,
+            let site_id = asm.call_site();
+            emit_store_slot(asm, Gpr::Rax, *dst)?;
+            pending_calls.push(PendingCallSite {
+                site_id,
                 callee_idx: *callee_idx,
                 callee_hash: callee_hash.clone(),
                 target_offset: entry.target_offset,
-                disp32,
             });
         }
         ScalarCallStmt::IfNz {
@@ -333,20 +358,16 @@ fn emit_stmt(
             then_body,
             else_body,
         } => {
-            let then_len = stmt_encoded_len(then_body);
-            let else_len = stmt_encoded_len(else_body);
-            let je_disp = i32::try_from(then_len + 5)
-                .map_err(|_| CallError::new("E_CALL_EMIT", "ifNz then-branch exceeds i32 rel32"))?;
-            let jmp_disp = i32::try_from(else_len)
-                .map_err(|_| CallError::new("E_CALL_EMIT", "ifNz else-branch exceeds i32 rel32"))?;
-            emit_load_rax(out, *cond)?;
-            out.extend_from_slice(&[0x48, 0x85, 0xc0]); // test rax, rax
-            out.extend_from_slice(&[0x0f, 0x84]); // je elseStart
-            out.extend_from_slice(&je_disp.to_le_bytes());
-            emit_stmt(then_body, callees, out, call_sites)?;
-            out.push(0xe9); // jmp afterElse
-            out.extend_from_slice(&jmp_disp.to_le_bytes());
-            emit_stmt(else_body, callees, out, call_sites)?;
+            let else_lbl = asm.new_label();
+            let end_lbl = asm.new_label();
+            emit_load_slot(asm, Gpr::Rax, *cond)?;
+            asm.push(StoreWorldTypedInst::Base(RegAllocInst::TestSelf(Gpr::Rax)));
+            asm.jcc(CondCode::Eq, else_lbl);
+            emit_stmt(then_body, callees, asm, pending_calls)?;
+            asm.jmp(end_lbl);
+            asm.bind_label(else_lbl);
+            emit_stmt(else_body, callees, asm, pending_calls)?;
+            asm.bind_label(end_lbl);
         }
         ScalarCallStmt::ForLoop {
             count_slot,
@@ -359,32 +380,32 @@ fn emit_stmt(
                     format!("forLoop iterSlot ({iter_slot}) must not equal countSlot"),
                 ));
             }
-            let body_len = stmt_encoded_len(body);
-            let exit_disp = i32::try_from(body_len + 24)
-                .map_err(|_| CallError::new("E_CALL_EMIT", "forLoop body exceeds i32 rel32"))?;
-            let back_disp = -i32::try_from(body_len + 49).map_err(|_| {
-                CallError::new("E_CALL_EMIT", "forLoop back-edge exceeds i32 rel32")
-            })?;
-            out.extend_from_slice(&[0x31, 0xc0]); // xor eax, eax
-            emit_store_rax(out, *iter_slot)?;
-            emit_load_rax(out, *iter_slot)?;
-            emit_load_rcx(out, *count_slot)?;
-            out.extend_from_slice(&[0x48, 0x39, 0xc8]); // cmp rax, rcx
-            out.extend_from_slice(&[0x0f, 0x83]); // jae loopExit
-            out.extend_from_slice(&exit_disp.to_le_bytes());
-            emit_stmt(body, callees, out, call_sites)?;
-            emit_load_rax(out, *iter_slot)?;
-            out.extend_from_slice(&[0x48, 0xff, 0xc0]); // inc rax
-            emit_store_rax(out, *iter_slot)?;
-            out.push(0xe9); // jmp loopStart
-            out.extend_from_slice(&back_disp.to_le_bytes());
+            let loop_start = asm.new_label();
+            let loop_exit = asm.new_label();
+            asm.push(StoreWorldTypedInst::Base(RegAllocInst::XorSelf32 {
+                dst: Gpr::Rax,
+            }));
+            emit_store_slot(asm, Gpr::Rax, *iter_slot)?;
+            asm.bind_label(loop_start);
+            emit_load_slot(asm, Gpr::Rax, *iter_slot)?;
+            emit_load_slot(asm, Gpr::Rcx, *count_slot)?;
+            asm.push(StoreWorldTypedInst::Base(RegAllocInst::CmpRR {
+                lhs: Gpr::Rax,
+                rhs: Gpr::Rcx,
+            }));
+            asm.jcc(CondCode::Uge, loop_exit);
+            emit_stmt(body, callees, asm, pending_calls)?;
+            emit_load_slot(asm, Gpr::Rax, *iter_slot)?;
+            asm.push(StoreWorldTypedInst::Base(RegAllocInst::IncReg(Gpr::Rax)));
+            emit_store_slot(asm, Gpr::Rax, *iter_slot)?;
+            asm.jmp(loop_start);
+            asm.bind_label(loop_exit);
         }
         ScalarCallStmt::Pair(a, b) => {
-            emit_stmt(a, callees, out, call_sites)?;
-            emit_stmt(b, callees, out, call_sites)?;
+            emit_stmt(a, callees, asm, pending_calls)?;
+            emit_stmt(b, callees, asm, pending_calls)?;
         }
     }
-    debug_assert_eq!(out.len() - start_len, stmt_encoded_len(stmt));
     Ok(())
 }
 
@@ -480,37 +501,68 @@ pub fn compile_and_link_scalar_call(
         cursor = align_up_16(cursor + c.text_bytes.len());
     }
 
-    // Pass 2: Emit caller bytes (Prologue + Body + Epilogue) with patched `call rel32`.
-    let mut caller_bytes = Vec::with_capacity(caller_len);
-    let frame_u32 = u32::try_from(prog.frame_bytes)
-        .map_err(|_| CallError::new("E_CALL_EMIT", "frame_bytes exceeds u32"))?;
-    caller_bytes.push(0x53); // push rbx
-    caller_bytes.extend_from_slice(&[0x48, 0x81, 0xec]); // sub rsp, frame_bytes
-    caller_bytes.extend_from_slice(&frame_u32.to_le_bytes());
-    emit_store_rdi(&mut caller_bytes, 0)?;
-    emit_store_rsi(&mut caller_bytes, 1)?;
-    emit_store_rdx(&mut caller_bytes, 2)?;
-    emit_store_rcx(&mut caller_bytes, 3)?;
-    debug_assert_eq!(caller_bytes.len(), PROLOGUE_LEN);
+    // Pass 2: Build typed instruction stream (Prologue + Body + Epilogue) and resolve layout
+    // BEFORE emitting or hashing any machine bytes.
+    let frame_i32 = i32::try_from(prog.frame_bytes)
+        .map_err(|_| CallError::new("E_CALL_EMIT", "frame_bytes exceeds i32"))?;
+    let mut asm = CallAsmProgram::new();
+    asm.push(StoreWorldTypedInst::Base(RegAllocInst::PushReg(Gpr::Rbx)));
+    asm.push(StoreWorldTypedInst::Base(RegAllocInst::AluRI32 {
+        op: AluOp::Sub,
+        dst: Gpr::Rsp,
+        imm32: frame_i32,
+    }));
+    emit_store_slot(&mut asm, Gpr::Rdi, 0)?;
+    emit_store_slot(&mut asm, Gpr::Rsi, 1)?;
+    emit_store_slot(&mut asm, Gpr::Rdx, 2)?;
+    emit_store_slot(&mut asm, Gpr::Rcx, 3)?;
 
-    let mut call_sites = Vec::new();
-    emit_stmt(&prog.body, &witness_callees, &mut caller_bytes, &mut call_sites)?;
+    let mut pending_calls = Vec::new();
+    emit_stmt(&prog.body, &witness_callees, &mut asm, &mut pending_calls)?;
 
-    emit_load_rax(&mut caller_bytes, prog.ret_slot)?;
-    caller_bytes.extend_from_slice(&[0x48, 0x81, 0xc4]); // add rsp, frame_bytes
-    caller_bytes.extend_from_slice(&frame_u32.to_le_bytes());
-    caller_bytes.push(0x5b); // pop rbx
-    caller_bytes.push(0xc3); // ret
+    emit_load_slot(&mut asm, Gpr::Rax, prog.ret_slot)?;
+    asm.push(StoreWorldTypedInst::Base(RegAllocInst::AluRI32 {
+        op: AluOp::Add,
+        dst: Gpr::Rsp,
+        imm32: frame_i32,
+    }));
+    asm.push(StoreWorldTypedInst::Base(RegAllocInst::PopReg(Gpr::Rbx)));
+    asm.push(StoreWorldTypedInst::Base(RegAllocInst::Ret));
+
+    let layout = asm
+        .compute_layout(BranchRelaxPolicy::FixedRel32)
+        .map_err(map_encode_err)?;
+    debug_assert_eq!(layout.total_bytes, caller_len);
+
+    let mut call_targets = BTreeMap::new();
+    for pending in &pending_calls {
+        call_targets.insert(pending.site_id, pending.target_offset);
+    }
+    let encoded = asm
+        .encode_with_layout(&layout, &call_targets)
+        .map_err(map_encode_err)?;
+    let mut call_sites = Vec::with_capacity(pending_calls.len());
+    for pending in pending_calls {
+        let (call_site_pc, disp32) = encoded.call_site(pending.site_id).map_err(map_encode_err)?;
+        call_sites.push(CallSitePatch {
+            call_site_pc,
+            callee_idx: pending.callee_idx,
+            callee_hash: pending.callee_hash,
+            target_offset: pending.target_offset,
+            disp32,
+        });
+    }
+    let caller_bytes = encoded.bytes;
     debug_assert_eq!(caller_bytes.len(), caller_len);
 
-    // Assemble contiguous linked `.text` image (`0xCC` INT3 trap padding between functions).
-    let mut linked_text_bytes = Vec::with_capacity(cursor);
-    linked_text_bytes.extend_from_slice(&caller_bytes);
-    for (entry, callee) in witness_callees.iter().zip(parsed.callees.iter()) {
-        debug_assert!(entry.target_offset >= linked_text_bytes.len());
-        linked_text_bytes.resize(entry.target_offset, 0xCC);
-        linked_text_bytes.extend_from_slice(&callee.text_bytes);
-    }
+    // Assemble contiguous linked `.text` image via typed `Int3` trap padding.
+    let placed_callees: Vec<(usize, &[u8])> = witness_callees
+        .iter()
+        .zip(parsed.callees.iter())
+        .map(|(entry, callee)| (entry.target_offset, callee.text_bytes.as_slice()))
+        .collect();
+    let linked_text_bytes =
+        assemble_linked_text(&caller_bytes, &placed_callees, cursor).map_err(map_encode_err)?;
 
     let extra_syms: Vec<ExportedTextSymbol> = witness_callees
         .iter()
@@ -595,9 +647,7 @@ fn validate_symbol_name(name: &str) -> Result<(), CallError> {
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn push_phdr(
-    buf: &mut Vec<u8>,
+struct ElfPhdrSpec {
     p_type: u32,
     p_flags: u32,
     p_offset: u64,
@@ -605,20 +655,20 @@ fn push_phdr(
     p_filesz: u64,
     p_memsz: u64,
     p_align: u64,
-) {
-    buf.extend_from_slice(&p_type.to_le_bytes());
-    buf.extend_from_slice(&p_flags.to_le_bytes());
-    buf.extend_from_slice(&p_offset.to_le_bytes());
-    buf.extend_from_slice(&p_vaddr.to_le_bytes());
-    buf.extend_from_slice(&p_vaddr.to_le_bytes()); // p_paddr
-    buf.extend_from_slice(&p_filesz.to_le_bytes());
-    buf.extend_from_slice(&p_memsz.to_le_bytes());
-    buf.extend_from_slice(&p_align.to_le_bytes());
 }
 
-#[allow(clippy::too_many_arguments)]
-fn push_shdr(
-    buf: &mut Vec<u8>,
+fn push_phdr(buf: &mut Vec<u8>, spec: ElfPhdrSpec) {
+    buf.extend_from_slice(&spec.p_type.to_le_bytes());
+    buf.extend_from_slice(&spec.p_flags.to_le_bytes());
+    buf.extend_from_slice(&spec.p_offset.to_le_bytes());
+    buf.extend_from_slice(&spec.p_vaddr.to_le_bytes());
+    buf.extend_from_slice(&spec.p_vaddr.to_le_bytes()); // p_paddr
+    buf.extend_from_slice(&spec.p_filesz.to_le_bytes());
+    buf.extend_from_slice(&spec.p_memsz.to_le_bytes());
+    buf.extend_from_slice(&spec.p_align.to_le_bytes());
+}
+
+struct ElfShdrSpec {
     sh_name: u32,
     sh_type: u32,
     sh_flags: u64,
@@ -629,17 +679,19 @@ fn push_shdr(
     sh_info: u32,
     sh_addralign: u64,
     sh_entsize: u64,
-) {
-    buf.extend_from_slice(&sh_name.to_le_bytes());
-    buf.extend_from_slice(&sh_type.to_le_bytes());
-    buf.extend_from_slice(&sh_flags.to_le_bytes());
-    buf.extend_from_slice(&sh_addr.to_le_bytes());
-    buf.extend_from_slice(&sh_offset.to_le_bytes());
-    buf.extend_from_slice(&sh_size.to_le_bytes());
-    buf.extend_from_slice(&sh_link.to_le_bytes());
-    buf.extend_from_slice(&sh_info.to_le_bytes());
-    buf.extend_from_slice(&sh_addralign.to_le_bytes());
-    buf.extend_from_slice(&sh_entsize.to_le_bytes());
+}
+
+fn push_shdr(buf: &mut Vec<u8>, spec: ElfShdrSpec) {
+    buf.extend_from_slice(&spec.sh_name.to_le_bytes());
+    buf.extend_from_slice(&spec.sh_type.to_le_bytes());
+    buf.extend_from_slice(&spec.sh_flags.to_le_bytes());
+    buf.extend_from_slice(&spec.sh_addr.to_le_bytes());
+    buf.extend_from_slice(&spec.sh_offset.to_le_bytes());
+    buf.extend_from_slice(&spec.sh_size.to_le_bytes());
+    buf.extend_from_slice(&spec.sh_link.to_le_bytes());
+    buf.extend_from_slice(&spec.sh_info.to_le_bytes());
+    buf.extend_from_slice(&spec.sh_addralign.to_le_bytes());
+    buf.extend_from_slice(&spec.sh_entsize.to_le_bytes());
 }
 
 /// Package a contiguous linked PIC x86_64 `.text` image into a standalone `-nostdlib`
@@ -819,145 +871,203 @@ pub fn package_linked_pic_elf64_so(
 
     let shnum: u16 = 9;
     let shstrndx: u16 = 7;
-    push_shdr(&mut elf, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
     push_shdr(
         &mut elf,
-        sh_dynsym_name,
-        SHT_DYNSYM,
-        SHF_ALLOC,
-        dynsym_off as u64,
-        dynsym_off as u64,
-        sym_entries.len() as u64,
-        2,
-        1,
-        8,
-        24,
+        ElfShdrSpec {
+            sh_name: 0,
+            sh_type: 0,
+            sh_flags: 0,
+            sh_addr: 0,
+            sh_offset: 0,
+            sh_size: 0,
+            sh_link: 0,
+            sh_info: 0,
+            sh_addralign: 0,
+            sh_entsize: 0,
+        },
     );
     push_shdr(
         &mut elf,
-        sh_dynstr_name,
-        SHT_STRTAB,
-        SHF_ALLOC,
-        dynstr_off as u64,
-        dynstr_off as u64,
-        dynstr.len() as u64,
-        0,
-        0,
-        1,
-        0,
+        ElfShdrSpec {
+            sh_name: sh_dynsym_name,
+            sh_type: SHT_DYNSYM,
+            sh_flags: SHF_ALLOC,
+            sh_addr: dynsym_off as u64,
+            sh_offset: dynsym_off as u64,
+            sh_size: sym_entries.len() as u64,
+            sh_link: 2,
+            sh_info: 1,
+            sh_addralign: 8,
+            sh_entsize: 24,
+        },
     );
     push_shdr(
         &mut elf,
-        sh_text_name,
-        SHT_PROGBITS,
-        SHF_ALLOC | SHF_EXECINSTR,
-        text_vaddr,
-        text_off as u64,
-        text_bytes.len() as u64,
-        0,
-        0,
-        16,
-        0,
+        ElfShdrSpec {
+            sh_name: sh_dynstr_name,
+            sh_type: SHT_STRTAB,
+            sh_flags: SHF_ALLOC,
+            sh_addr: dynstr_off as u64,
+            sh_offset: dynstr_off as u64,
+            sh_size: dynstr.len() as u64,
+            sh_link: 0,
+            sh_info: 0,
+            sh_addralign: 1,
+            sh_entsize: 0,
+        },
     );
     push_shdr(
         &mut elf,
-        sh_dynamic_name,
-        SHT_DYNAMIC,
-        SHF_WRITE | SHF_ALLOC,
-        dynamic_off as u64,
-        dynamic_off as u64,
-        dyn_bytes.len() as u64,
-        2,
-        0,
-        8,
-        16,
+        ElfShdrSpec {
+            sh_name: sh_text_name,
+            sh_type: SHT_PROGBITS,
+            sh_flags: SHF_ALLOC | SHF_EXECINSTR,
+            sh_addr: text_vaddr,
+            sh_offset: text_off as u64,
+            sh_size: text_bytes.len() as u64,
+            sh_link: 0,
+            sh_info: 0,
+            sh_addralign: 16,
+            sh_entsize: 0,
+        },
     );
     push_shdr(
         &mut elf,
-        sh_symtab_name,
-        SHT_SYMTAB,
-        0,
-        0,
-        symtab_off as u64,
-        sym_entries.len() as u64,
-        6,
-        1,
-        8,
-        24,
+        ElfShdrSpec {
+            sh_name: sh_dynamic_name,
+            sh_type: SHT_DYNAMIC,
+            sh_flags: SHF_WRITE | SHF_ALLOC,
+            sh_addr: dynamic_off as u64,
+            sh_offset: dynamic_off as u64,
+            sh_size: dyn_bytes.len() as u64,
+            sh_link: 2,
+            sh_info: 0,
+            sh_addralign: 8,
+            sh_entsize: 16,
+        },
     );
     push_shdr(
         &mut elf,
-        sh_strtab_name,
-        SHT_STRTAB,
-        0,
-        0,
-        strtab_off as u64,
-        dynstr.len() as u64,
-        0,
-        0,
-        1,
-        0,
+        ElfShdrSpec {
+            sh_name: sh_symtab_name,
+            sh_type: SHT_SYMTAB,
+            sh_flags: 0,
+            sh_addr: 0,
+            sh_offset: symtab_off as u64,
+            sh_size: sym_entries.len() as u64,
+            sh_link: 6,
+            sh_info: 1,
+            sh_addralign: 8,
+            sh_entsize: 24,
+        },
     );
     push_shdr(
         &mut elf,
-        sh_shstrtab_name,
-        SHT_STRTAB,
-        0,
-        0,
-        shstrtab_off as u64,
-        shstrtab.len() as u64,
-        0,
-        0,
-        1,
-        0,
+        ElfShdrSpec {
+            sh_name: sh_strtab_name,
+            sh_type: SHT_STRTAB,
+            sh_flags: 0,
+            sh_addr: 0,
+            sh_offset: strtab_off as u64,
+            sh_size: dynstr.len() as u64,
+            sh_link: 0,
+            sh_info: 0,
+            sh_addralign: 1,
+            sh_entsize: 0,
+        },
     );
     push_shdr(
         &mut elf,
-        sh_hash_name,
-        SHT_HASH,
-        SHF_ALLOC,
-        hash_off as u64,
-        hash_off as u64,
-        hash_bytes.len() as u64,
-        1,
-        0,
-        4,
-        4,
+        ElfShdrSpec {
+            sh_name: sh_shstrtab_name,
+            sh_type: SHT_STRTAB,
+            sh_flags: 0,
+            sh_addr: 0,
+            sh_offset: shstrtab_off as u64,
+            sh_size: shstrtab.len() as u64,
+            sh_link: 0,
+            sh_info: 0,
+            sh_addralign: 1,
+            sh_entsize: 0,
+        },
+    );
+    push_shdr(
+        &mut elf,
+        ElfShdrSpec {
+            sh_name: sh_hash_name,
+            sh_type: SHT_HASH,
+            sh_flags: SHF_ALLOC,
+            sh_addr: hash_off as u64,
+            sh_offset: hash_off as u64,
+            sh_size: hash_bytes.len() as u64,
+            sh_link: 1,
+            sh_info: 0,
+            sh_addralign: 4,
+            sh_entsize: 4,
+        },
     );
 
     let mut ph_buf = Vec::with_capacity((phnum as usize) * ELF64_PHDR_SIZE);
-    push_phdr(&mut ph_buf, PT_LOAD, PF_R, 0, 0, ro_filesz, ro_filesz, 0x1000);
     push_phdr(
         &mut ph_buf,
-        PT_LOAD,
-        PF_R | PF_X,
-        text_off as u64,
-        text_vaddr,
-        text_bytes.len() as u64,
-        text_bytes.len() as u64,
-        0x1000,
+        ElfPhdrSpec {
+            p_type: PT_LOAD,
+            p_flags: PF_R,
+            p_offset: 0,
+            p_vaddr: 0,
+            p_filesz: ro_filesz,
+            p_memsz: ro_filesz,
+            p_align: 0x1000,
+        },
     );
     push_phdr(
         &mut ph_buf,
-        PT_LOAD,
-        PF_R | PF_W,
-        dynamic_off as u64,
-        dynamic_off as u64,
-        rw_filesz,
-        rw_filesz,
-        0x1000,
+        ElfPhdrSpec {
+            p_type: PT_LOAD,
+            p_flags: PF_R | PF_X,
+            p_offset: text_off as u64,
+            p_vaddr: text_vaddr,
+            p_filesz: text_bytes.len() as u64,
+            p_memsz: text_bytes.len() as u64,
+            p_align: 0x1000,
+        },
     );
     push_phdr(
         &mut ph_buf,
-        PT_DYNAMIC,
-        PF_R | PF_W,
-        dynamic_off as u64,
-        dynamic_off as u64,
-        rw_filesz,
-        rw_filesz,
-        8,
+        ElfPhdrSpec {
+            p_type: PT_LOAD,
+            p_flags: PF_R | PF_W,
+            p_offset: dynamic_off as u64,
+            p_vaddr: dynamic_off as u64,
+            p_filesz: rw_filesz,
+            p_memsz: rw_filesz,
+            p_align: 0x1000,
+        },
     );
-    push_phdr(&mut ph_buf, PT_GNU_STACK, PF_R | PF_W, 0, 0, 0, 0, 0x10);
+    push_phdr(
+        &mut ph_buf,
+        ElfPhdrSpec {
+            p_type: PT_DYNAMIC,
+            p_flags: PF_R | PF_W,
+            p_offset: dynamic_off as u64,
+            p_vaddr: dynamic_off as u64,
+            p_filesz: rw_filesz,
+            p_memsz: rw_filesz,
+            p_align: 8,
+        },
+    );
+    push_phdr(
+        &mut ph_buf,
+        ElfPhdrSpec {
+            p_type: PT_GNU_STACK,
+            p_flags: PF_R | PF_W,
+            p_offset: 0,
+            p_vaddr: 0,
+            p_filesz: 0,
+            p_memsz: 0,
+            p_align: 0x10,
+        },
+    );
     elf[ELF64_EHDR_SIZE..ELF64_EHDR_SIZE + ph_buf.len()].copy_from_slice(&ph_buf);
 
     elf[0..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
