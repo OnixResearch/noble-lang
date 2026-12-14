@@ -30,8 +30,8 @@ use alloc::{
 use core::fmt;
 
 use crate::option_b_dag::{
-    ExportDag, ExportDecl, ExportDeclDetail, ExportDeclKind, ExportExpr, ExportLevel, ExportLit,
-    QuotKind, ReducibilityHint, NOSTD_PERMITTED_AXIOMS,
+    is_canonical_decimal_nat, ExportDag, ExportDecl, ExportDeclDetail, ExportDeclKind, ExportExpr,
+    ExportLevel, ExportLit, ExportRecRule, QuotKind, ReducibilityHint, NOSTD_PERMITTED_AXIOMS,
 };
 
 /// Denial code: reachable declaration references an unknown/undeclared constant.
@@ -44,6 +44,8 @@ pub const E_KERNEL_FORBIDDEN_AXIOM: &str = "E_KERNEL_FORBIDDEN_AXIOM";
 pub const E_KERNEL_UNBOUND_LEVEL_PARAM: &str = "E_KERNEL_UNBOUND_LEVEL_PARAM";
 /// Denial code: universe level argument count disagrees with declaration `levelParams`.
 pub const E_KERNEL_LEVEL_ARITY_MISMATCH: &str = "E_KERNEL_LEVEL_ARITY_MISMATCH";
+/// Denial code: universe instantiation argument count disagrees with declaration `levelParams`.
+pub const E_KERNEL_UNIVERSE_ARITY_MISMATCH: &str = "E_KERNEL_UNIVERSE_ARITY_MISMATCH";
 /// Denial code: CIC type mismatch (`is_def_eq(inferred, expected) == false`).
 pub const E_KERNEL_TYPE_MISMATCH: &str = "E_KERNEL_TYPE_MISMATCH";
 /// Denial code: theorem type does not inhabit `Prop` (`Sort 0`).
@@ -52,8 +54,20 @@ pub const E_KERNEL_THEOREM_NOT_PROP: &str = "E_KERNEL_THEOREM_NOT_PROP";
 pub const E_KERNEL_NOT_A_TYPE: &str = "E_KERNEL_NOT_A_TYPE";
 /// Denial code: applied expression is not a function (`ForallE`).
 pub const E_KERNEL_NOT_A_FUNCTION: &str = "E_KERNEL_NOT_A_FUNCTION";
-/// Denial code: invalid structure projection or illegal `Prop` elimination.
+/// Denial code: invalid structure projection.
 pub const E_KERNEL_INVALID_PROJ: &str = "E_KERNEL_INVALID_PROJ";
+/// Denial code: illegal elimination or projection from a `Prop` inductive/structure into a non-`Prop` type.
+pub const E_KERNEL_ILLEGAL_PROP_ELIM: &str = "E_KERNEL_ILLEGAL_PROP_ELIM";
+/// Denial code: non-canonical or malformed `natVal` literal (empty, non-digit, or leading zero).
+pub const E_KERNEL_INVALID_NAT_LIT: &str = "E_KERNEL_INVALID_NAT_LIT";
+/// Denial code: forged or malformed `Quot` declaration.
+pub const E_KERNEL_INVALID_QUOT: &str = "E_KERNEL_INVALID_QUOT";
+/// Denial code: malformed inductive (`Ind`) declaration.
+pub const E_KERNEL_INVALID_IND: &str = "E_KERNEL_INVALID_IND";
+/// Denial code: forged or malformed constructor (`Ctor`) declaration.
+pub const E_KERNEL_INVALID_CTOR: &str = "E_KERNEL_INVALID_CTOR";
+/// Denial code: forged or malformed recursor (`Rec`) declaration.
+pub const E_KERNEL_INVALID_REC: &str = "E_KERNEL_INVALID_REC";
 /// Denial code: dangling bound variable (`BVar`) escaped its binder.
 pub const E_KERNEL_UNBOUND_BVAR: &str = "E_KERNEL_UNBOUND_BVAR";
 /// Denial code: kernel step fuel exhausted (`KernelCheckLimits::max_steps`).
@@ -64,6 +78,84 @@ pub const E_KERNEL_DEPTH_EXCEEDED: &str = "E_KERNEL_DEPTH_EXCEEDED";
 pub const E_KERNEL_ALLOC_EXCEEDED: &str = "E_KERNEL_ALLOC_EXCEEDED";
 /// Denial code: reachable declaration count cap exceeded (`KernelCheckLimits::max_decls`).
 pub const E_KERNEL_DECL_LIMIT_EXCEEDED: &str = "E_KERNEL_DECL_LIMIT_EXCEEDED";
+
+/// Compiled-in pinned Lean 4.35 `OPTB_BASE_DECL_DIGEST_DOMAIN` Merkle digest for `Init.Prelude.Nat`.
+const PINNED_LEAN435_NAT_DIGEST: [u8; 32] = [
+    0x6d, 0x89, 0xb8, 0x85, 0xa6, 0xae, 0x3c, 0x9b, 0x7f, 0x63, 0x53, 0xf2, 0x6f, 0xfa, 0x67, 0xf6,
+    0x0b, 0xdb, 0xa5, 0xa3, 0xca, 0xcd, 0x84, 0x0d, 0x24, 0x6e, 0xbf, 0xa4, 0x2b, 0x61, 0xda, 0x57,
+];
+const PINNED_LEAN435_NAT_ADD_DIGEST: [u8; 32] = [
+    0x50, 0x89, 0x2b, 0xd3, 0x69, 0x44, 0x6b, 0xe7, 0xeb, 0xf6, 0x9b, 0x0b, 0xfa, 0x4f, 0x8c, 0xbc,
+    0xab, 0xa5, 0x3f, 0x2c, 0xf0, 0xc9, 0x12, 0xf5, 0x45, 0x84, 0x38, 0x7d, 0x2d, 0x50, 0xc5, 0xbd,
+];
+const PINNED_LEAN435_NAT_SUB_DIGEST: [u8; 32] = [
+    0x1f, 0xfe, 0xc8, 0x6f, 0x3e, 0x94, 0xab, 0xa1, 0xf4, 0x7d, 0x17, 0x7b, 0xff, 0xe2, 0xe6, 0x4e,
+    0xf4, 0x7c, 0xc6, 0x91, 0xfc, 0xa3, 0x2e, 0x58, 0xb5, 0x94, 0x76, 0xb5, 0xcd, 0xa4, 0x1b, 0x66,
+];
+const PINNED_LEAN435_NAT_MUL_DIGEST: [u8; 32] = [
+    0xba, 0x41, 0xd3, 0x1c, 0x81, 0x4c, 0x16, 0x77, 0x29, 0xd4, 0xa7, 0xfc, 0x06, 0xf9, 0x05, 0x29,
+    0xaf, 0xab, 0x70, 0x07, 0x46, 0x28, 0x71, 0xe0, 0xb5, 0x4b, 0xa0, 0x77, 0x4e, 0x1d, 0xc0, 0x7d,
+];
+const PINNED_LEAN435_NAT_DIV_DIGEST: [u8; 32] = [
+    0xb4, 0xa1, 0xd0, 0xfd, 0x5f, 0x38, 0xd4, 0xcc, 0x3d, 0x4c, 0x36, 0x6b, 0x2c, 0xa1, 0xa2, 0xd5,
+    0x1c, 0xdf, 0x67, 0x96, 0x77, 0xe4, 0x91, 0x91, 0x18, 0x30, 0x8b, 0xf2, 0xbf, 0x23, 0x1a, 0xd6,
+];
+const PINNED_LEAN435_NAT_MOD_DIGEST: [u8; 32] = [
+    0xf5, 0x40, 0xb1, 0x8d, 0x3b, 0xaa, 0xb7, 0xee, 0x3a, 0x06, 0x42, 0x48, 0x2d, 0x4d, 0xd7, 0x1a,
+    0xf2, 0x0e, 0x30, 0xcc, 0x2b, 0x07, 0x29, 0x66, 0xde, 0x8d, 0xbd, 0x8d, 0xc8, 0x88, 0x38, 0x0e,
+];
+const PINNED_LEAN435_NAT_POW_DIGEST: [u8; 32] = [
+    0x89, 0x41, 0xbf, 0xbc, 0x5d, 0x82, 0xb8, 0x8e, 0x81, 0xa6, 0x05, 0x9f, 0xf3, 0x17, 0xc9, 0xfd,
+    0x3f, 0xeb, 0xe7, 0x02, 0x7b, 0x71, 0x41, 0xc2, 0x17, 0x8b, 0x96, 0xe3, 0x4e, 0x46, 0x17, 0x73,
+];
+const PINNED_LEAN435_NAT_BEQ_DIGEST: [u8; 32] = [
+    0x49, 0xbc, 0x06, 0xa4, 0xca, 0x04, 0x8d, 0x8e, 0x8d, 0x52, 0x37, 0x43, 0x62, 0x25, 0x94, 0xa1,
+    0x60, 0x27, 0xa1, 0x02, 0xf9, 0xbb, 0x8d, 0x8a, 0x88, 0x48, 0x3f, 0x02, 0x66, 0xa0, 0xd1, 0x3f,
+];
+const PINNED_LEAN435_NAT_BLE_DIGEST: [u8; 32] = [
+    0x1a, 0x10, 0x54, 0xe9, 0x2e, 0x03, 0xa2, 0x7d, 0x85, 0x05, 0xf7, 0x09, 0x7b, 0xb2, 0xaf, 0x11,
+    0x2b, 0x6a, 0x44, 0xc4, 0x5d, 0xe2, 0x96, 0x88, 0xd5, 0x56, 0x64, 0xbb, 0x66, 0xf6, 0x2d, 0x6c,
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NatBuiltinOp {
+    Add = 0,
+    Sub = 1,
+    Mul = 2,
+    Div = 3,
+    Mod = 4,
+    Pow = 5,
+    Beq = 6,
+    Ble = 7,
+}
+
+impl NatBuiltinOp {
+    const fn decl_name(self) -> &'static str {
+        match self {
+            Self::Add => "Nat.add",
+            Self::Sub => "Nat.sub",
+            Self::Mul => "Nat.mul",
+            Self::Div => "Nat.div",
+            Self::Mod => "Nat.mod",
+            Self::Pow => "Nat.pow",
+            Self::Beq => "Nat.beq",
+            Self::Ble => "Nat.ble",
+        }
+    }
+
+    const fn pinned_digest(self) -> [u8; 32] {
+        match self {
+            Self::Add => PINNED_LEAN435_NAT_ADD_DIGEST,
+            Self::Sub => PINNED_LEAN435_NAT_SUB_DIGEST,
+            Self::Mul => PINNED_LEAN435_NAT_MUL_DIGEST,
+            Self::Div => PINNED_LEAN435_NAT_DIV_DIGEST,
+            Self::Mod => PINNED_LEAN435_NAT_MOD_DIGEST,
+            Self::Pow => PINNED_LEAN435_NAT_POW_DIGEST,
+            Self::Beq => PINNED_LEAN435_NAT_BEQ_DIGEST,
+            Self::Ble => PINNED_LEAN435_NAT_BLE_DIGEST,
+        }
+    }
+}
 
 /// Explicit resource budgets enforced inside the `#![no_std]` Lean 4.35 kernel checker
 /// (zero OS `ulimit` dependency).
@@ -444,6 +536,16 @@ impl KLevelArena {
         args: &[KLevelId],
         depth: usize,
     ) -> Result<KLevelId, NoStdKernelError> {
+        if params.len() != args.len() {
+            return Err(NoStdKernelError::new(
+                E_KERNEL_UNIVERSE_ARITY_MISMATCH,
+                format!(
+                    "universe level instantiation arity mismatch: expected {} args, got {}",
+                    params.len(),
+                    args.len()
+                ),
+            ));
+        }
         if params.is_empty() {
             return Ok(id);
         }
@@ -458,7 +560,12 @@ impl KLevelArena {
             KLevel::Param(p) => {
                 for (i, &lp) in params.iter().enumerate() {
                     if lp == p {
-                        return Ok(args[i]);
+                        return args.get(i).copied().ok_or_else(|| {
+                            NoStdKernelError::new(
+                                E_KERNEL_UNIVERSE_ARITY_MISMATCH,
+                                "universe level argument index out of range",
+                            )
+                        });
                     }
                 }
                 Ok(id)
@@ -643,7 +750,7 @@ struct LocalDecl {
 }
 
 fn dec_decimal_str(s: &str) -> Option<String> {
-    if s.is_empty() || s == "0" || !s.bytes().all(|b| b.is_ascii_digit()) {
+    if !is_canonical_decimal_nat(s) || s == "0" {
         return None;
     }
     let mut digits: Vec<u8> = s.bytes().collect();
@@ -665,6 +772,9 @@ fn dec_decimal_str(s: &str) -> Option<String> {
 }
 
 fn parse_nat_u128(s: &str) -> Option<u128> {
+    if !is_canonical_decimal_nat(s) {
+        return None;
+    }
     s.parse::<u128>().ok()
 }
 
@@ -692,6 +802,9 @@ struct KernelChecker<'a> {
     nm_string: Option<u32>,
     nm_bool_true: Option<u32>,
     nm_bool_false: Option<u32>,
+    // Lazy cryptographic pin verification cache for Lean 4.35 Init.Nat.* built-in reduction
+    nat_pin_ok: Option<bool>,
+    nat_op_pin_ok: [Option<bool>; 8],
 }
 
 impl<'a> KernelChecker<'a> {
@@ -716,7 +829,37 @@ impl<'a> KernelChecker<'a> {
             nm_string: names.lookup_dotted("String"),
             nm_bool_true: names.lookup_dotted("Bool.true"),
             nm_bool_false: names.lookup_dotted("Bool.false"),
+            nat_pin_ok: None,
+            nat_op_pin_ok: [None; 8],
         }
+    }
+
+    fn is_pinned_lean435_nat(&mut self) -> bool {
+        if let Some(cached) = self.nat_pin_ok {
+            return cached;
+        }
+        let verified = self
+            .dag
+            .compute_transitive_decl_digest("Nat")
+            .is_ok_and(|d| d == PINNED_LEAN435_NAT_DIGEST);
+        self.nat_pin_ok = Some(verified);
+        verified
+    }
+
+    fn is_pinned_lean435_nat_op(&mut self, op: NatBuiltinOp) -> bool {
+        if !self.is_pinned_lean435_nat() {
+            return false;
+        }
+        let slot = op as usize;
+        if let Some(cached) = self.nat_op_pin_ok[slot] {
+            return cached;
+        }
+        let verified = self
+            .dag
+            .compute_transitive_decl_digest(op.decl_name())
+            .is_ok_and(|d| d == op.pinned_digest());
+        self.nat_op_pin_ok[slot] = Some(verified);
+        verified
     }
 
     #[inline]
@@ -865,7 +1008,15 @@ impl<'a> KernelChecker<'a> {
                 ExportExpr::MData { inner } => {
                     stack.push(*inner);
                 }
-                ExportExpr::BVar(_) | ExportExpr::Lit(_) => {}
+                ExportExpr::Lit(ExportLit::NatVal(s)) => {
+                    if !is_canonical_decimal_nat(s) {
+                        return Err(NoStdKernelError::new(
+                            E_KERNEL_INVALID_NAT_LIT,
+                            format!("non-canonical or invalid natVal literal `{s}`"),
+                        ));
+                    }
+                }
+                ExportExpr::BVar(_) | ExportExpr::Lit(ExportLit::StrVal(_)) => {}
             }
         }
         Ok(())
@@ -956,6 +1107,12 @@ impl<'a> KernelChecker<'a> {
                 })?
             }
             ExportExpr::Lit(ExportLit::NatVal(s)) => {
+                if !is_canonical_decimal_nat(s) {
+                    return Err(NoStdKernelError::new(
+                        E_KERNEL_INVALID_NAT_LIT,
+                        format!("non-canonical or invalid natVal literal `{s}`"),
+                    ));
+                }
                 self.exprs.alloc(KExpr::Lit(KLiteral::Nat(s.clone())))?
             }
             ExportExpr::Lit(ExportLit::StrVal(s)) => {
@@ -1231,6 +1388,16 @@ impl<'a> KernelChecker<'a> {
         args: &[KLevelId],
         depth: usize,
     ) -> Result<KExprId, NoStdKernelError> {
+        if params.len() != args.len() {
+            return Err(NoStdKernelError::new(
+                E_KERNEL_UNIVERSE_ARITY_MISMATCH,
+                format!(
+                    "universe expression instantiation arity mismatch: expected {} args, got {}",
+                    params.len(),
+                    args.len()
+                ),
+            ));
+        }
         if params.is_empty() {
             return Ok(e);
         }
@@ -1382,26 +1549,45 @@ impl<'a> KernelChecker<'a> {
         args: &[KExprId],
         depth: usize,
     ) -> Result<Option<KExprId>, NoStdKernelError> {
-        let names = self.dag.names();
-        if args.len() == 2 {
-            let is_nat_bin = names.matches_dotted_str(name, "Nat.add")
-                || names.matches_dotted_str(name, "Nat.sub")
-                || names.matches_dotted_str(name, "Nat.mul")
-                || names.matches_dotted_str(name, "Nat.div")
-                || names.matches_dotted_str(name, "Nat.mod")
-                || names.matches_dotted_str(name, "Nat.pow")
-                || names.matches_dotted_str(name, "Nat.beq")
-                || names.matches_dotted_str(name, "Nat.ble");
-            if !is_nat_bin {
+        if args.len() != 2 {
+            return Ok(None);
+        }
+        let op = {
+            let names = self.dag.names();
+            if names.matches_dotted_str(name, "Nat.add") {
+                NatBuiltinOp::Add
+            } else if names.matches_dotted_str(name, "Nat.sub") {
+                NatBuiltinOp::Sub
+            } else if names.matches_dotted_str(name, "Nat.mul") {
+                NatBuiltinOp::Mul
+            } else if names.matches_dotted_str(name, "Nat.div") {
+                NatBuiltinOp::Div
+            } else if names.matches_dotted_str(name, "Nat.mod") {
+                NatBuiltinOp::Mod
+            } else if names.matches_dotted_str(name, "Nat.pow") {
+                NatBuiltinOp::Pow
+            } else if names.matches_dotted_str(name, "Nat.beq") {
+                NatBuiltinOp::Beq
+            } else if names.matches_dotted_str(name, "Nat.ble") {
+                NatBuiltinOp::Ble
+            } else {
                 return Ok(None);
             }
-            let Some(a) = self.eval_nat_u128(args[0], depth.saturating_add(1))? else {
-                return Ok(None);
-            };
-            let Some(b) = self.eval_nat_u128(args[1], depth.saturating_add(1))? else {
-                return Ok(None);
-            };
-            if names.matches_dotted_str(name, "Nat.beq") {
+        };
+        // Cryptographically gate fast-path Nat.* reduction on BOTH `Nat` AND `Nat.<op>`
+        // matching the compiled-in pinned Lean 4.35 `OPTB_BASE_DECL_DIGEST_DOMAIN` Merkle digests.
+        // Any shadowed or non-standard `Nat.*` falls strictly through to true CIC delta/iota reduction.
+        if !self.is_pinned_lean435_nat_op(op) {
+            return Ok(None);
+        }
+        let Some(a) = self.eval_nat_u128(args[0], depth.saturating_add(1))? else {
+            return Ok(None);
+        };
+        let Some(b) = self.eval_nat_u128(args[1], depth.saturating_add(1))? else {
+            return Ok(None);
+        };
+        match op {
+            NatBuiltinOp::Beq => {
                 let res_nm = if a == b {
                     self.nm_bool_true
                 } else {
@@ -1413,9 +1599,9 @@ impl<'a> KernelChecker<'a> {
                         us: Vec::new(),
                     })?));
                 }
-                return Ok(None);
+                Ok(None)
             }
-            if names.matches_dotted_str(name, "Nat.ble") {
+            NatBuiltinOp::Ble => {
                 let res_nm = if a <= b {
                     self.nm_bool_true
                 } else {
@@ -1427,36 +1613,46 @@ impl<'a> KernelChecker<'a> {
                         us: Vec::new(),
                     })?));
                 }
-                return Ok(None);
+                Ok(None)
             }
-            let val_opt = if names.matches_dotted_str(name, "Nat.add") {
-                a.checked_add(b)
-            } else if names.matches_dotted_str(name, "Nat.sub") {
-                Some(a.saturating_sub(b))
-            } else if names.matches_dotted_str(name, "Nat.mul") {
-                a.checked_mul(b)
-            } else if names.matches_dotted_str(name, "Nat.div") {
-                Some(a.checked_div(b).unwrap_or(0))
-            } else if names.matches_dotted_str(name, "Nat.mod") {
-                Some(a.checked_rem(b).unwrap_or(a))
-            } else if names.matches_dotted_str(name, "Nat.pow") {
-                u32::try_from(b).ok().and_then(|exp| a.checked_pow(exp))
-            } else {
-                None
-            };
-            if let Some(v) = val_opt {
-                return Ok(Some(
-                    self.exprs.alloc(KExpr::Lit(KLiteral::Nat(v.to_string())))?,
-                ));
+            NatBuiltinOp::Add
+            | NatBuiltinOp::Sub
+            | NatBuiltinOp::Mul
+            | NatBuiltinOp::Div
+            | NatBuiltinOp::Mod
+            | NatBuiltinOp::Pow => {
+                let val_opt = match op {
+                    NatBuiltinOp::Add => a.checked_add(b),
+                    NatBuiltinOp::Sub => Some(a.saturating_sub(b)),
+                    NatBuiltinOp::Mul => a.checked_mul(b),
+                    NatBuiltinOp::Div => Some(a.checked_div(b).unwrap_or(0)),
+                    NatBuiltinOp::Mod => Some(a.checked_rem(b).unwrap_or(a)),
+                    NatBuiltinOp::Pow => u32::try_from(b).ok().and_then(|exp| a.checked_pow(exp)),
+                    NatBuiltinOp::Beq | NatBuiltinOp::Ble => None,
+                };
+                if let Some(v) = val_opt {
+                    return Ok(Some(
+                        self.exprs.alloc(KExpr::Lit(KLiteral::Nat(v.to_string())))?,
+                    ));
+                }
+                Ok(None)
             }
         }
-        Ok(None)
     }
 
     fn expand_nat_lit_step(&mut self, e: KExprId) -> Result<Option<KExprId>, NoStdKernelError> {
         let KExpr::Lit(KLiteral::Nat(s)) = self.exprs.get(e).clone() else {
             return Ok(None);
         };
+        if !is_canonical_decimal_nat(&s) {
+            return Err(NoStdKernelError::new(
+                E_KERNEL_INVALID_NAT_LIT,
+                format!("non-canonical or invalid natVal literal `{s}`"),
+            ));
+        }
+        if !self.is_pinned_lean435_nat() {
+            return Ok(None);
+        }
         if s == "0" {
             let Some(z) = self.nm_nat_zero else {
                 return Ok(None);
@@ -1573,6 +1769,17 @@ impl<'a> KernelChecker<'a> {
         else {
             return Ok(None);
         };
+        if rec_us.len() != rec_decl.level_params.len() {
+            return Err(NoStdKernelError::new(
+                E_KERNEL_UNIVERSE_ARITY_MISMATCH,
+                format!(
+                    "recursor `{}` expects {} universe args, got {}",
+                    self.dag.names().display(rec_decl.name),
+                    rec_decl.level_params.len(),
+                    rec_us.len()
+                ),
+            ));
+        }
         let major_idx_u64 = num_params
             .saturating_add(num_motives)
             .saturating_add(num_minors)
@@ -1933,6 +2140,17 @@ impl<'a> KernelChecker<'a> {
         if decl.kind != ExportDeclKind::Def {
             return Ok(None);
         }
+        if us.len() != decl.level_params.len() {
+            return Err(NoStdKernelError::new(
+                E_KERNEL_UNIVERSE_ARITY_MISMATCH,
+                format!(
+                    "def `{}` expects {} universe args, got {}",
+                    self.dag.names().display(name),
+                    decl.level_params.len(),
+                    us.len()
+                ),
+            ));
+        }
         let Some(val_export_id) = decl.value_expr else {
             return Ok(None);
         };
@@ -2035,7 +2253,13 @@ impl<'a> KernelChecker<'a> {
                 let su = self.levels.succ(u)?;
                 self.exprs.alloc(KExpr::Sort(su))?
             }
-            KExpr::Lit(KLiteral::Nat(_)) => {
+            KExpr::Lit(KLiteral::Nat(s)) => {
+                if !is_canonical_decimal_nat(&s) {
+                    return Err(NoStdKernelError::new(
+                        E_KERNEL_INVALID_NAT_LIT,
+                        format!("non-canonical or invalid natVal literal `{s}`"),
+                    ));
+                }
                 let nat_nm = self.nm_nat.ok_or_else(|| {
                     NoStdKernelError::new(
                         E_KERNEL_UNKNOWN_CONST,
@@ -2261,6 +2485,17 @@ impl<'a> KernelChecker<'a> {
                         format!("Proj index {idx} out of range (num_fields={num_fields})"),
                     ));
                 }
+                if ind_us.len() != ctor_decl.level_params.len() {
+                    return Err(NoStdKernelError::new(
+                        E_KERNEL_UNIVERSE_ARITY_MISMATCH,
+                        format!(
+                            "Proj constructor `{}` expects {} universe args, got {}",
+                            self.dag.names().display(ctor_decl.name),
+                            ctor_decl.level_params.len(),
+                            ind_us.len()
+                        ),
+                    ));
+                }
                 let ctor_ty_raw = self.import_expr(ctor_decl.type_expr, depth.saturating_add(1))?;
                 let mut cur_ty = self.inst_expr_levels(
                     ctor_ty_raw,
@@ -2288,7 +2523,7 @@ impl<'a> KernelChecker<'a> {
                     cur_ty = self.whnf(cur_ty, depth.saturating_add(1))?;
                     let KExpr::ForallE {
                         name: _,
-                        ty: _,
+                        ty: prev_ty,
                         body,
                     } = *self.exprs.get(cur_ty)
                     else {
@@ -2297,6 +2532,15 @@ impl<'a> KernelChecker<'a> {
                             "malformed structure constructor field telescope",
                         ));
                     };
+                    if struct_is_prop && !self.is_prop_type(prev_ty, depth.saturating_add(1))? {
+                        return Err(NoStdKernelError::new(
+                            E_KERNEL_ILLEGAL_PROP_ELIM,
+                            format!(
+                                "illegal projection from Prop structure `{}` across non-Prop prior field {prev_i}",
+                                self.dag.names().display(type_name)
+                            ),
+                        ));
+                    }
                     let prev_proj = self.exprs.alloc(KExpr::Proj {
                         type_name,
                         idx: prev_i,
@@ -2318,8 +2562,11 @@ impl<'a> KernelChecker<'a> {
                 };
                 if struct_is_prop && !self.is_prop_type(field_ty, depth.saturating_add(1))? {
                     return Err(NoStdKernelError::new(
-                        E_KERNEL_INVALID_PROJ,
-                        "illegal projection of non-Prop field from Prop structure",
+                        E_KERNEL_ILLEGAL_PROP_ELIM,
+                        format!(
+                            "illegal projection of non-Prop field {idx} from Prop structure `{}`",
+                            self.dag.names().display(type_name)
+                        ),
                     ));
                 }
                 field_ty
@@ -2739,8 +2986,2032 @@ impl<'a> KernelChecker<'a> {
     }
 
     // ========================================================================
-    // Declaration Checking
+    // Declaration Checking (Quot, Ind, Ctor, Rec & Standard CIC Decls)
     // ========================================================================
+
+    fn with_saved_lctx<T, F>(&mut self, f: F) -> Result<T, NoStdKernelError>
+    where
+        F: FnOnce(&mut Self) -> Result<T, NoStdKernelError>,
+    {
+        let saved = self.lctx.len();
+        let res = f(self);
+        self.lctx.truncate(saved);
+        res
+    }
+
+    fn expr_alpha_eq(
+        &mut self,
+        a: KExprId,
+        b: KExprId,
+        depth: usize,
+    ) -> Result<bool, NoStdKernelError> {
+        self.check_depth(depth)?;
+        self.consume_step()?;
+        if a == b {
+            return Ok(true);
+        }
+        match (self.exprs.get(a).clone(), self.exprs.get(b).clone()) {
+            (KExpr::BVar(i1), KExpr::BVar(i2)) => Ok(i1 == i2),
+            (KExpr::FVar(i1), KExpr::FVar(i2)) => Ok(i1 == i2),
+            (KExpr::Sort(u1), KExpr::Sort(u2)) => self.levels.is_eq(u1, u2),
+            (KExpr::Const { name: n1, us: u1 }, KExpr::Const { name: n2, us: u2 }) => {
+                Ok(n1 == n2 && self.level_list_eq(&u1, &u2)?)
+            }
+            (KExpr::App(f1, a1), KExpr::App(f2, a2)) => {
+                Ok(self.expr_alpha_eq(f1, f2, depth.saturating_add(1))?
+                    && self.expr_alpha_eq(a1, a2, depth.saturating_add(1))?)
+            }
+            (
+                KExpr::Lam {
+                    name: _,
+                    ty: t1,
+                    body: b1,
+                },
+                KExpr::Lam {
+                    name: _,
+                    ty: t2,
+                    body: b2,
+                },
+            )
+            | (
+                KExpr::ForallE {
+                    name: _,
+                    ty: t1,
+                    body: b1,
+                },
+                KExpr::ForallE {
+                    name: _,
+                    ty: t2,
+                    body: b2,
+                },
+            ) => Ok(self.expr_alpha_eq(t1, t2, depth.saturating_add(1))?
+                && self.expr_alpha_eq(b1, b2, depth.saturating_add(1))?),
+            (
+                KExpr::LetE {
+                    name: _,
+                    ty: t1,
+                    val: v1,
+                    body: b1,
+                },
+                KExpr::LetE {
+                    name: _,
+                    ty: t2,
+                    val: v2,
+                    body: b2,
+                },
+            ) => Ok(self.expr_alpha_eq(t1, t2, depth.saturating_add(1))?
+                && self.expr_alpha_eq(v1, v2, depth.saturating_add(1))?
+                && self.expr_alpha_eq(b1, b2, depth.saturating_add(1))?),
+            (KExpr::Lit(l1), KExpr::Lit(l2)) => Ok(l1 == l2),
+            (
+                KExpr::Proj {
+                    type_name: tn1,
+                    idx: i1,
+                    struct_expr: s1,
+                },
+                KExpr::Proj {
+                    type_name: tn2,
+                    idx: i2,
+                    struct_expr: s2,
+                },
+            ) => Ok(tn1 == tn2
+                && i1 == i2
+                && self.expr_alpha_eq(s1, s2, depth.saturating_add(1))?),
+            _ => Ok(false),
+        }
+    }
+
+    fn expr_mentions_any(
+        &self,
+        e: KExprId,
+        targets: &BTreeSet<u32>,
+        depth: usize,
+    ) -> Result<bool, NoStdKernelError> {
+        self.check_depth(depth)?;
+        match self.exprs.get(e) {
+            KExpr::BVar(_) | KExpr::FVar(_) | KExpr::Sort(_) | KExpr::Lit(_) => Ok(false),
+            KExpr::Const { name, us: _ } => Ok(targets.contains(name)),
+            KExpr::App(f, a) => {
+                Ok(self.expr_mentions_any(*f, targets, depth.saturating_add(1))?
+                    || self.expr_mentions_any(*a, targets, depth.saturating_add(1))?)
+            }
+            KExpr::Lam { name: _, ty, body } | KExpr::ForallE { name: _, ty, body } => {
+                Ok(self.expr_mentions_any(*ty, targets, depth.saturating_add(1))?
+                    || self.expr_mentions_any(*body, targets, depth.saturating_add(1))?)
+            }
+            KExpr::LetE {
+                name: _,
+                ty,
+                val,
+                body,
+            } => Ok(self.expr_mentions_any(*ty, targets, depth.saturating_add(1))?
+                || self.expr_mentions_any(*val, targets, depth.saturating_add(1))?
+                || self.expr_mentions_any(*body, targets, depth.saturating_add(1))?),
+            KExpr::Proj {
+                type_name,
+                idx: _,
+                struct_expr,
+            } => Ok(targets.contains(type_name)
+                || self.expr_mentions_any(*struct_expr, targets, depth.saturating_add(1))?),
+        }
+    }
+
+    fn mk_forall_binders(
+        &mut self,
+        binders: &[(u32, KExprId, KExprId)],
+        mut body: KExprId,
+    ) -> Result<KExprId, NoStdKernelError> {
+        for &(fv_id, _, dom_ty) in binders.iter().rev() {
+            let abs = self.abstract_fvar(body, fv_id, 0, 0)?;
+            body = self.exprs.alloc(KExpr::ForallE {
+                name: 0,
+                ty: dom_ty,
+                body: abs,
+            })?;
+        }
+        Ok(body)
+    }
+
+    fn mk_lam_binders(
+        &mut self,
+        binders: &[(u32, KExprId, KExprId)],
+        mut body: KExprId,
+    ) -> Result<KExprId, NoStdKernelError> {
+        for &(fv_id, _, dom_ty) in binders.iter().rev() {
+            let abs = self.abstract_fvar(body, fv_id, 0, 0)?;
+            body = self.exprs.alloc(KExpr::Lam {
+                name: 0,
+                ty: dom_ty,
+                body: abs,
+            })?;
+        }
+        Ok(body)
+    }
+
+    fn check_quot_decl(
+        &mut self,
+        decl: &ExportDecl,
+        quot_kind: QuotKind,
+        ty_k: KExprId,
+    ) -> Result<(), NoStdKernelError> {
+        let inv = |msg: String| NoStdKernelError::new(E_KERNEL_INVALID_QUOT, msg);
+        if decl.value_expr.is_some() {
+            return Err(inv(format!(
+                "quot declaration `{}` unexpectedly carries a value expression",
+                self.dag.names().display(decl.name)
+            )));
+        }
+        let (expected_name, expected_lps) = match quot_kind {
+            QuotKind::Type => ("Quot", 1usize),
+            QuotKind::Ctor => ("Quot.mk", 1usize),
+            QuotKind::Lift => ("Quot.lift", 2usize),
+            QuotKind::Ind => ("Quot.ind", 1usize),
+        };
+        if !self.dag.names().matches_dotted_str(decl.name, expected_name)
+            || decl.level_params.len() != expected_lps
+        {
+            return Err(inv(format!(
+                "forged or non-standard quot declaration `{}` (kind={quot_kind:?}, expected `{expected_name}` with {expected_lps} levelParams, got {})",
+                self.dag.names().display(decl.name),
+                decl.level_params.len()
+            )));
+        }
+        let _ = self.ensure_sort(ty_k, 0)?;
+
+        let zero_lvl = self.levels.zero();
+        let prop = self.exprs.alloc(KExpr::Sort(zero_lvl))?;
+        let u_lvl = self.levels.alloc(KLevel::Param(decl.level_params[0]))?;
+        let sort_u = self.exprs.alloc(KExpr::Sort(u_lvl))?;
+        let b0 = self.exprs.alloc(KExpr::BVar(0))?;
+        let b1 = self.exprs.alloc(KExpr::BVar(1))?;
+        let b2 = self.exprs.alloc(KExpr::BVar(2))?;
+        let b3 = self.exprs.alloc(KExpr::BVar(3))?;
+        let b4 = self.exprs.alloc(KExpr::BVar(4))?;
+
+        // r : α → α → Prop  (at depth 1 under α : Sort u)
+        let r_inner = self.exprs.alloc(KExpr::ForallE {
+            name: 0,
+            ty: b1,
+            body: prop,
+        })?;
+        let r_ty = self.exprs.alloc(KExpr::ForallE {
+            name: 0,
+            ty: b0,
+            body: r_inner,
+        })?;
+
+        let require_quot_type = |checker: &Self| -> Result<u32, NoStdKernelError> {
+            let qnm = checker.dag.names().lookup_dotted("Quot").ok_or_else(|| {
+                NoStdKernelError::new(E_KERNEL_INVALID_QUOT, "`Quot` declaration missing from DAG")
+            })?;
+            let qdecl = checker.dag.get_decl(qnm).ok_or_else(|| {
+                NoStdKernelError::new(E_KERNEL_INVALID_QUOT, "`Quot` declaration missing from DAG")
+            })?;
+            if !matches!(
+                qdecl.detail,
+                ExportDeclDetail::Quot {
+                    quot_kind: QuotKind::Type
+                }
+            ) {
+                return Err(NoStdKernelError::new(
+                    E_KERNEL_INVALID_QUOT,
+                    "`Quot` is not a QuotKind::Type declaration",
+                ));
+            }
+            Ok(qnm)
+        };
+
+        let expected_ty = match quot_kind {
+            QuotKind::Type => {
+                // ∀ (α : Sort u) (r : α → α → Prop), Sort u
+                let body = self.exprs.alloc(KExpr::ForallE {
+                    name: 0,
+                    ty: r_ty,
+                    body: sort_u,
+                })?;
+                self.exprs.alloc(KExpr::ForallE {
+                    name: 0,
+                    ty: sort_u,
+                    body,
+                })?
+            }
+            QuotKind::Ctor => {
+                // ∀ (α : Sort u) (r : α → α → Prop) (a : α), Quot.{u} α r
+                let quot_nm = require_quot_type(self)?;
+                let quot_c = self.exprs.alloc(KExpr::Const {
+                    name: quot_nm,
+                    us: vec![u_lvl],
+                })?;
+                let ret = self.exprs.mk_apps(quot_c, &[b2, b1])?;
+                let body2 = self.exprs.alloc(KExpr::ForallE {
+                    name: 0,
+                    ty: b1,
+                    body: ret,
+                })?;
+                let body1 = self.exprs.alloc(KExpr::ForallE {
+                    name: 0,
+                    ty: r_ty,
+                    body: body2,
+                })?;
+                self.exprs.alloc(KExpr::ForallE {
+                    name: 0,
+                    ty: sort_u,
+                    body: body1,
+                })?
+            }
+            QuotKind::Lift => {
+                // ∀ {α : Sort u} {r : α → α → Prop} {β : Sort v} (f : α → β),
+                //   (∀ a b, r a b → Eq.{v} β (f a) (f b)) → Quot.{u} α r → β
+                let quot_nm = require_quot_type(self)?;
+                let eq_nm = self.dag.names().lookup_dotted("Eq").ok_or_else(|| {
+                    inv("`Eq` declaration missing from DAG for `Quot.lift`".to_string())
+                })?;
+                let eq_decl = self.dag.get_decl(eq_nm).ok_or_else(|| {
+                    inv("`Eq` declaration missing from DAG for `Quot.lift`".to_string())
+                })?;
+                let ExportDeclDetail::Ind {
+                    num_params: eq_np,
+                    num_indices: eq_ni,
+                    all: ref eq_all,
+                    ctors: ref eq_ctors,
+                    is_rec: _,
+                    is_reflexive: _,
+                    num_nested: eq_nested,
+                } = eq_decl.detail
+                else {
+                    return Err(inv("`Eq` in `Quot.lift` is not an inductive type".to_string()));
+                };
+                let eq_refl_ok = self.dag.get_decl(eq_ctors[0]).is_some_and(|cd| {
+                    matches!(
+                        cd.detail,
+                        ExportDeclDetail::Ctor {
+                            induct,
+                            cidx: 0,
+                            num_params: 2,
+                            num_fields: 0,
+                        } if induct == eq_nm
+                    )
+                });
+                if eq_np != 2
+                    || eq_ni != 1
+                    || eq_all.len() != 1
+                    || eq_ctors.len() != 1
+                    || eq_nested != 0
+                    || !self.dag.names().matches_dotted_str(eq_ctors[0], "Eq.refl")
+                    || !eq_refl_ok
+                {
+                    return Err(inv(
+                        "`Eq` in `Quot.lift` does not match canonical Lean 4 `Eq` inductive"
+                            .to_string(),
+                    ));
+                }
+                let v_lvl = self.levels.alloc(KLevel::Param(decl.level_params[1]))?;
+                let sort_v = self.exprs.alloc(KExpr::Sort(v_lvl))?;
+                let quot_c = self.exprs.alloc(KExpr::Const {
+                    name: quot_nm,
+                    us: vec![u_lvl],
+                })?;
+                let eq_c = self.exprs.alloc(KExpr::Const {
+                    name: eq_nm,
+                    us: vec![v_lvl],
+                })?;
+
+                // f : α → β  (depth 3: α=#2, r=#1, β=#0; under a:α: β=#1)
+                let f_ty = self.exprs.alloc(KExpr::ForallE {
+                    name: 0,
+                    ty: b2,
+                    body: b1,
+                })?;
+                // h : ∀ (a : #3) (b : #4) (_ : #4 #1 #0), Eq.{v} #4 (#3 #2) (#3 #1)
+                let r_ab = self.exprs.mk_apps(b4, &[b1, b0])?;
+                let fa = self.exprs.alloc(KExpr::App(b3, b2))?;
+                let fb = self.exprs.alloc(KExpr::App(b3, b1))?;
+                let eq_fa_fb = self.exprs.mk_apps(eq_c, &[b4, fa, fb])?;
+                let h_body2 = self.exprs.alloc(KExpr::ForallE {
+                    name: 0,
+                    ty: r_ab,
+                    body: eq_fa_fb,
+                })?;
+                let h_body1 = self.exprs.alloc(KExpr::ForallE {
+                    name: 0,
+                    ty: b4,
+                    body: h_body2,
+                })?;
+                let h_ty = self.exprs.alloc(KExpr::ForallE {
+                    name: 0,
+                    ty: b3,
+                    body: h_body1,
+                })?;
+                // q : Quot.{u} #4 #3 -> #3
+                let q_ty = self.exprs.mk_apps(quot_c, &[b4, b3])?;
+                let t5 = self.exprs.alloc(KExpr::ForallE {
+                    name: 0,
+                    ty: q_ty,
+                    body: b3,
+                })?;
+                let t4 = self.exprs.alloc(KExpr::ForallE {
+                    name: 0,
+                    ty: h_ty,
+                    body: t5,
+                })?;
+                let t3 = self.exprs.alloc(KExpr::ForallE {
+                    name: 0,
+                    ty: f_ty,
+                    body: t4,
+                })?;
+                let t2 = self.exprs.alloc(KExpr::ForallE {
+                    name: 0,
+                    ty: sort_v,
+                    body: t3,
+                })?;
+                let t1 = self.exprs.alloc(KExpr::ForallE {
+                    name: 0,
+                    ty: r_ty,
+                    body: t2,
+                })?;
+                self.exprs.alloc(KExpr::ForallE {
+                    name: 0,
+                    ty: sort_u,
+                    body: t1,
+                })?
+            }
+            QuotKind::Ind => {
+                // ∀ {α : Sort u} {r : α → α → Prop} {β : Quot.{u} α r → Prop},
+                //   (∀ a, β (Quot.mk.{u} α r a)) → ∀ q, β q
+                let quot_nm = require_quot_type(self)?;
+                let qmk_nm = self.dag.names().lookup_dotted("Quot.mk").ok_or_else(|| {
+                    inv("`Quot.mk` declaration missing from DAG for `Quot.ind`".to_string())
+                })?;
+                let qmk_decl = self.dag.get_decl(qmk_nm).ok_or_else(|| {
+                    inv("`Quot.mk` declaration missing from DAG for `Quot.ind`".to_string())
+                })?;
+                if !matches!(
+                    qmk_decl.detail,
+                    ExportDeclDetail::Quot {
+                        quot_kind: QuotKind::Ctor
+                    }
+                ) {
+                    return Err(inv(
+                        "`Quot.mk` is not a QuotKind::Ctor declaration".to_string(),
+                    ));
+                }
+                let quot_c = self.exprs.alloc(KExpr::Const {
+                    name: quot_nm,
+                    us: vec![u_lvl],
+                })?;
+                let qmk_c = self.exprs.alloc(KExpr::Const {
+                    name: qmk_nm,
+                    us: vec![u_lvl],
+                })?;
+                // β : Quot.{u} #1 #0 → Prop
+                let q_10 = self.exprs.mk_apps(quot_c, &[b1, b0])?;
+                let beta_ty = self.exprs.alloc(KExpr::ForallE {
+                    name: 0,
+                    ty: q_10,
+                    body: prop,
+                })?;
+                // mk : ∀ (a : #2), #1 (Quot.mk.{u} #3 #2 #0)
+                let qmk_app = self.exprs.mk_apps(qmk_c, &[b3, b2, b0])?;
+                let beta_qmk = self.exprs.alloc(KExpr::App(b1, qmk_app))?;
+                let mk_ty = self.exprs.alloc(KExpr::ForallE {
+                    name: 0,
+                    ty: b2,
+                    body: beta_qmk,
+                })?;
+                // q : Quot.{u} #3 #2 -> #2 #0
+                let q_32 = self.exprs.mk_apps(quot_c, &[b3, b2])?;
+                let beta_q = self.exprs.alloc(KExpr::App(b2, b0))?;
+                let t4 = self.exprs.alloc(KExpr::ForallE {
+                    name: 0,
+                    ty: q_32,
+                    body: beta_q,
+                })?;
+                let t3 = self.exprs.alloc(KExpr::ForallE {
+                    name: 0,
+                    ty: mk_ty,
+                    body: t4,
+                })?;
+                let t2 = self.exprs.alloc(KExpr::ForallE {
+                    name: 0,
+                    ty: beta_ty,
+                    body: t3,
+                })?;
+                let t1 = self.exprs.alloc(KExpr::ForallE {
+                    name: 0,
+                    ty: r_ty,
+                    body: t2,
+                })?;
+                self.exprs.alloc(KExpr::ForallE {
+                    name: 0,
+                    ty: sort_u,
+                    body: t1,
+                })?
+            }
+        };
+
+        if !self.expr_alpha_eq(ty_k, expected_ty, 0)? {
+            return Err(inv(format!(
+                "quot declaration `{}` type does not match canonical Lean 4 `{expected_name}` type",
+                self.dag.names().display(decl.name)
+            )));
+        }
+        Ok(())
+    }
+
+    /// Open `ind_decl.type_expr` by peeling `num_params` parameters (pushed onto `self.lctx`)
+    /// and `num_indices` indices (temporarily pushed and popped) to recover the inductive's
+    /// parameter binders and result universe level `Sort u`.
+    fn open_ind_params_and_level(
+        &mut self,
+        ind_decl: &ExportDecl,
+        err_code: &'static str,
+    ) -> Result<(Vec<(u32, KExprId, KExprId)>, KLevelId), NoStdKernelError> {
+        let ExportDeclDetail::Ind {
+            num_params,
+            num_indices,
+            all: _,
+            ctors: _,
+            is_rec: _,
+            is_reflexive: _,
+            num_nested: _,
+        } = ind_decl.detail
+        else {
+            return Err(NoStdKernelError::new(
+                err_code,
+                format!(
+                    "`{}` is not an inductive declaration",
+                    self.dag.names().display(ind_decl.name)
+                ),
+            ));
+        };
+        let np = usize::try_from(num_params).map_err(|_| {
+            NoStdKernelError::new(err_code, "inductive num_params exceeds usize")
+        })?;
+        let ni = usize::try_from(num_indices).map_err(|_| {
+            NoStdKernelError::new(err_code, "inductive num_indices exceeds usize")
+        })?;
+        if np.saturating_add(ni) > self.limits.max_depth {
+            return Err(NoStdKernelError::new(
+                err_code,
+                "inductive parameter + index arity exceeds depth limit",
+            ));
+        }
+
+        let mut cur = self.import_expr(ind_decl.type_expr, 0)?;
+        let mut params = Vec::with_capacity(np);
+        for _ in 0..np {
+            cur = self.whnf(cur, 0)?;
+            let KExpr::ForallE {
+                name: _,
+                ty: dom,
+                body,
+            } = *self.exprs.get(cur)
+            else {
+                return Err(NoStdKernelError::new(
+                    err_code,
+                    format!(
+                        "inductive `{}` type has fewer than {np} parameter binders",
+                        self.dag.names().display(ind_decl.name)
+                    ),
+                ));
+            };
+            let _ = self.ensure_sort(dom, 0)?;
+            let (fv_id, fv_expr) = self.push_local(dom, None)?;
+            params.push((fv_id, fv_expr, dom));
+            cur = self.instantiate1(body, fv_expr)?;
+        }
+
+        let saved_after_params = self.lctx.len();
+        let idx_res: Result<KLevelId, NoStdKernelError> = (|| {
+            for _ in 0..ni {
+                cur = self.whnf(cur, 0)?;
+                let KExpr::ForallE {
+                    name: _,
+                    ty: dom,
+                    body,
+                } = *self.exprs.get(cur)
+                else {
+                    return Err(NoStdKernelError::new(
+                        err_code,
+                        format!(
+                            "inductive `{}` type has fewer than {ni} index binders",
+                            self.dag.names().display(ind_decl.name)
+                        ),
+                    ));
+                };
+                let _ = self.ensure_sort(dom, 0)?;
+                let (_, fv_expr) = self.push_local(dom, None)?;
+                cur = self.instantiate1(body, fv_expr)?;
+            }
+            cur = self.whnf(cur, 0)?;
+            match *self.exprs.get(cur) {
+                KExpr::Sort(u) => Ok(u),
+                _ => Err(NoStdKernelError::new(
+                    err_code,
+                    format!(
+                        "inductive `{}` type does not end in a Sort after {np} params + {ni} indices",
+                        self.dag.names().display(ind_decl.name)
+                    ),
+                )),
+            }
+        })();
+        self.lctx.truncate(saved_after_params);
+        let ind_level = idx_res?;
+        Ok((params, ind_level))
+    }
+
+    fn check_ind_decl(&mut self, decl: &ExportDecl, ty_k: KExprId) -> Result<(), NoStdKernelError> {
+        let inv = |msg: String| NoStdKernelError::new(E_KERNEL_INVALID_IND, msg);
+        if decl.value_expr.is_some() {
+            return Err(inv(format!(
+                "inductive `{}` unexpectedly carries a value expression",
+                self.dag.names().display(decl.name)
+            )));
+        }
+        let ExportDeclDetail::Ind {
+            num_params,
+            num_indices: _,
+            ref all,
+            ref ctors,
+            is_rec: _,
+            is_reflexive: _,
+            num_nested,
+        } = decl.detail
+        else {
+            return Err(inv("expected Ind detail".to_string()));
+        };
+        if num_nested != 0 {
+            return Err(inv(format!(
+                "unsupported nested inductive `{}` (num_nested={num_nested})",
+                self.dag.names().display(decl.name)
+            )));
+        }
+        if all.is_empty() || !all.contains(&decl.name) {
+            return Err(inv(format!(
+                "inductive `{}` has empty `all` or omits itself from `all`",
+                self.dag.names().display(decl.name)
+            )));
+        }
+        let mut seen_all: BTreeSet<u32> = BTreeSet::new();
+        let mut block_names: BTreeSet<u32> = BTreeSet::new();
+        for &sib in all {
+            if !seen_all.insert(sib) {
+                return Err(inv(format!(
+                    "inductive `{}` has duplicate entry `{}` in `all`",
+                    self.dag.names().display(decl.name),
+                    self.dag.names().display(sib)
+                )));
+            }
+            block_names.insert(sib);
+            let sdecl = self.dag.get_decl(sib).ok_or_else(|| {
+                inv(format!(
+                    "inductive `{}` references unknown mutual sibling `{}`",
+                    self.dag.names().display(decl.name),
+                    self.dag.names().display(sib)
+                ))
+            })?;
+            let ExportDeclDetail::Ind {
+                num_params: s_np,
+                num_indices: _,
+                all: ref s_all,
+                ctors: ref s_ctors,
+                is_rec: _,
+                is_reflexive: _,
+                num_nested: s_nested,
+            } = sdecl.detail
+            else {
+                return Err(inv(format!(
+                    "inductive `{}` sibling `{}` is not an Ind",
+                    self.dag.names().display(decl.name),
+                    self.dag.names().display(sib)
+                )));
+            };
+            if sdecl.level_params != decl.level_params
+                || s_np != num_params
+                || s_all != all
+                || s_nested != 0
+            {
+                return Err(inv(format!(
+                    "inductive `{}` mutual sibling `{}` disagrees on levelParams/numParams/all",
+                    self.dag.names().display(decl.name),
+                    self.dag.names().display(sib)
+                )));
+            }
+            for &sc in s_ctors {
+                block_names.insert(sc);
+            }
+        }
+        // Inductive type's own formation signature MUST NOT reference any type or ctor of its own block.
+        if self.expr_mentions_any(ty_k, &block_names, 0)? {
+            return Err(inv(format!(
+                "inductive `{}` type illegally references its own inductive block",
+                self.dag.names().display(decl.name)
+            )));
+        }
+
+        let _ = self.ensure_sort(ty_k, 0)?;
+
+        // Verify inductive telescope ends in Sort u and mutual siblings share param telescope + level.
+        self.with_saved_lctx(|checker| {
+            let (params, ind_level) = checker.open_ind_params_and_level(decl, E_KERNEL_INVALID_IND)?;
+            for &sib in all {
+                if sib == decl.name {
+                    continue;
+                }
+                let sdecl = checker.dag.get_decl(sib).ok_or_else(|| {
+                    NoStdKernelError::new(E_KERNEL_INVALID_IND, "mutual sibling disappeared")
+                })?;
+                let saved_sib = checker.lctx.len();
+                let sib_check: Result<(), NoStdKernelError> = (|| {
+                    let mut scur = checker.import_expr(sdecl.type_expr, 0)?;
+                    for &(_, p_fv, p_dom) in &params {
+                        scur = checker.whnf(scur, 0)?;
+                        let KExpr::ForallE {
+                            name: _,
+                            ty: s_dom,
+                            body: s_body,
+                        } = *checker.exprs.get(scur)
+                        else {
+                            return Err(NoStdKernelError::new(
+                                E_KERNEL_INVALID_IND,
+                                "mutual sibling has fewer parameter binders",
+                            ));
+                        };
+                        if !checker.is_def_eq_core(s_dom, p_dom, 0)? {
+                            return Err(NoStdKernelError::new(
+                                E_KERNEL_INVALID_IND,
+                                "mutual sibling parameter type disagrees",
+                            ));
+                        }
+                        scur = checker.instantiate1(s_body, p_fv)?;
+                    }
+                    let ExportDeclDetail::Ind {
+                        num_params: _,
+                        num_indices: s_ni,
+                        all: _,
+                        ctors: _,
+                        is_rec: _,
+                        is_reflexive: _,
+                        num_nested: _,
+                    } = sdecl.detail
+                    else {
+                        return Err(NoStdKernelError::new(
+                            E_KERNEL_INVALID_IND,
+                            "mutual sibling not Ind",
+                        ));
+                    };
+                    let s_ni_usize = usize::try_from(s_ni).map_err(|_| {
+                        NoStdKernelError::new(E_KERNEL_INVALID_IND, "sibling num_indices overflow")
+                    })?;
+                    for _ in 0..s_ni_usize {
+                        scur = checker.whnf(scur, 0)?;
+                        let KExpr::ForallE {
+                            name: _,
+                            ty: dom,
+                            body,
+                        } = *checker.exprs.get(scur)
+                        else {
+                            return Err(NoStdKernelError::new(
+                                E_KERNEL_INVALID_IND,
+                                "mutual sibling index telescope malformed",
+                            ));
+                        };
+                        let (_, fv) = checker.push_local(dom, None)?;
+                        scur = checker.instantiate1(body, fv)?;
+                    }
+                    scur = checker.whnf(scur, 0)?;
+                    match *checker.exprs.get(scur) {
+                        KExpr::Sort(su) => {
+                            if !checker.levels.is_eq(su, ind_level)? {
+                                return Err(NoStdKernelError::new(
+                                    E_KERNEL_INVALID_IND,
+                                    "mutual inductive siblings disagree on result universe level",
+                                ));
+                            }
+                            Ok(())
+                        }
+                        _ => Err(NoStdKernelError::new(
+                            E_KERNEL_INVALID_IND,
+                            "mutual inductive sibling does not end in Sort",
+                        )),
+                    }
+                })();
+                checker.lctx.truncate(saved_sib);
+                sib_check?;
+            }
+            Ok(())
+        })?;
+
+        // Verify every constructor in `ctors` exists, is distinct, and points back to this Ind with exact cidx.
+        let mut seen_ctors: BTreeSet<u32> = BTreeSet::new();
+        for (expected_cidx, &ctor_nm) in ctors.iter().enumerate() {
+            if !seen_ctors.insert(ctor_nm) {
+                return Err(inv(format!(
+                    "inductive `{}` lists duplicate constructor `{}`",
+                    self.dag.names().display(decl.name),
+                    self.dag.names().display(ctor_nm)
+                )));
+            }
+            let cdecl = self.dag.get_decl(ctor_nm).ok_or_else(|| {
+                inv(format!(
+                    "inductive `{}` references missing constructor `{}`",
+                    self.dag.names().display(decl.name),
+                    self.dag.names().display(ctor_nm)
+                ))
+            })?;
+            let ExportDeclDetail::Ctor {
+                induct,
+                cidx,
+                num_params: c_np,
+                num_fields: _,
+            } = cdecl.detail
+            else {
+                return Err(inv(format!(
+                    "inductive `{}` constructor `{}` is not a Ctor declaration",
+                    self.dag.names().display(decl.name),
+                    self.dag.names().display(ctor_nm)
+                )));
+            };
+            if induct != decl.name
+                || cidx != expected_cidx as u64
+                || c_np != num_params
+                || cdecl.level_params != decl.level_params
+            {
+                return Err(inv(format!(
+                    "inductive `{}` constructor `{}` metadata disagrees (induct/cidx/numParams/levelParams)",
+                    self.dag.names().display(decl.name),
+                    self.dag.names().display(ctor_nm)
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_strictly_positive(
+        &mut self,
+        field_ty: KExprId,
+        ind_block: &BTreeSet<u32>,
+        param_fvs: &[KExprId],
+        ind_lps: &[u32],
+        depth: usize,
+    ) -> Result<(), NoStdKernelError> {
+        self.check_depth(depth)?;
+        self.consume_step()?;
+        if !self.expr_mentions_any(field_ty, ind_block, 0)? {
+            return Ok(());
+        }
+        let w = self.whnf(field_ty, depth.saturating_add(1))?;
+        if !self.expr_mentions_any(w, ind_block, 0)? {
+            return Ok(());
+        }
+        match self.exprs.get(w).clone() {
+            KExpr::ForallE {
+                name: _,
+                ty: dom,
+                body,
+            } => {
+                // Strictly positive: NO occurrence of any inductive in the block may appear
+                // to the left of an arrow in a constructor field domain.
+                if self.expr_mentions_any(dom, ind_block, 0)? {
+                    return Err(NoStdKernelError::new(
+                        E_KERNEL_INVALID_CTOR,
+                        "non-strictly-positive occurrence of inductive type to the left of an arrow",
+                    ));
+                }
+                let (_, fv) = self.push_local(dom, None)?;
+                let opened = self.instantiate1(body, fv)?;
+                let res = self.check_strictly_positive(
+                    opened,
+                    ind_block,
+                    param_fvs,
+                    ind_lps,
+                    depth.saturating_add(1),
+                );
+                self.lctx.pop();
+                res
+            }
+            _ => {
+                let (head, args) = self.exprs.decompose_app(w);
+                let KExpr::Const { name: ind_nm, us } = self.exprs.get(head).clone() else {
+                    return Err(NoStdKernelError::new(
+                        E_KERNEL_INVALID_CTOR,
+                        "non-strictly-positive recursive occurrence of inductive type in constructor field",
+                    ));
+                };
+                if !ind_block.contains(&ind_nm) {
+                    return Err(NoStdKernelError::new(
+                        E_KERNEL_INVALID_CTOR,
+                        format!(
+                            "unsupported nested or non-positive inductive occurrence under `{}`",
+                            self.dag.names().display(ind_nm)
+                        ),
+                    ));
+                }
+                let target_ind = self.dag.get_decl(ind_nm).ok_or_else(|| {
+                    NoStdKernelError::new(E_KERNEL_INVALID_CTOR, "missing mutual inductive")
+                })?;
+                let ExportDeclDetail::Ind {
+                    num_params: t_np,
+                    num_indices: t_ni,
+                    all: _,
+                    ctors: _,
+                    is_rec: _,
+                    is_reflexive: _,
+                    num_nested: _,
+                } = target_ind.detail
+                else {
+                    return Err(NoStdKernelError::new(
+                        E_KERNEL_INVALID_CTOR,
+                        "target recursive head is not an inductive",
+                    ));
+                };
+                if us.len() != ind_lps.len() {
+                    return Err(NoStdKernelError::new(
+                        E_KERNEL_INVALID_CTOR,
+                        "recursive inductive application has wrong universe argument count",
+                    ));
+                }
+                for (&u, &lp) in us.iter().zip(ind_lps.iter()) {
+                    let expected_u = self.levels.alloc(KLevel::Param(lp))?;
+                    if !self.levels.is_eq(u, expected_u)? {
+                        return Err(NoStdKernelError::new(
+                            E_KERNEL_INVALID_CTOR,
+                            "recursive inductive application universe level disagrees with inductive levelParams",
+                        ));
+                    }
+                }
+                let expected_arity = (t_np as usize).saturating_add(t_ni as usize);
+                if args.len() != expected_arity || param_fvs.len() != t_np as usize {
+                    return Err(NoStdKernelError::new(
+                        E_KERNEL_INVALID_CTOR,
+                        "recursive inductive application arity mismatch",
+                    ));
+                }
+                for (i, &p_fv) in param_fvs.iter().enumerate() {
+                    if !self.is_def_eq_core(args[i], p_fv, depth.saturating_add(1))? {
+                        return Err(NoStdKernelError::new(
+                            E_KERNEL_INVALID_CTOR,
+                            "recursive inductive application parameter does not match inductive parameter",
+                        ));
+                    }
+                }
+                for &idx_arg in &args[param_fvs.len()..] {
+                    if self.expr_mentions_any(idx_arg, ind_block, 0)? {
+                        return Err(NoStdKernelError::new(
+                            E_KERNEL_INVALID_CTOR,
+                            "inductive type occurs illegally inside index argument of recursive field",
+                        ));
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn check_ctor_decl(&mut self, decl: &ExportDecl, ty_k: KExprId) -> Result<(), NoStdKernelError> {
+        let inv = |msg: String| NoStdKernelError::new(E_KERNEL_INVALID_CTOR, msg);
+        if decl.value_expr.is_some() {
+            return Err(inv(format!(
+                "ctor `{}` unexpectedly carries a value expression",
+                self.dag.names().display(decl.name)
+            )));
+        }
+        let ExportDeclDetail::Ctor {
+            induct,
+            cidx,
+            num_params,
+            num_fields,
+        } = decl.detail
+        else {
+            return Err(inv("expected Ctor detail".to_string()));
+        };
+        let ind_decl = self.dag.get_decl(induct).ok_or_else(|| {
+            inv(format!(
+                "ctor `{}` references unknown inductive `{}`",
+                self.dag.names().display(decl.name),
+                self.dag.names().display(induct)
+            ))
+        })?;
+        let ExportDeclDetail::Ind {
+            num_params: ind_np,
+            num_indices: ind_ni,
+            all: ref ind_all,
+            ctors: ref ind_ctors,
+            is_rec: _,
+            is_reflexive: _,
+            num_nested,
+        } = ind_decl.detail
+        else {
+            return Err(inv(format!(
+                "ctor `{}` parent `{}` is not an inductive declaration",
+                self.dag.names().display(decl.name),
+                self.dag.names().display(induct)
+            )));
+        };
+        if num_nested != 0 {
+            return Err(inv(format!(
+                "ctor `{}` belongs to unsupported nested inductive `{}`",
+                self.dag.names().display(decl.name),
+                self.dag.names().display(induct)
+            )));
+        }
+        let cidx_usize = usize::try_from(cidx)
+            .map_err(|_| inv("ctor cidx exceeds usize".to_string()))?;
+        if ind_ctors.get(cidx_usize).copied() != Some(decl.name) {
+            return Err(inv(format!(
+                "forged ctor `{}` is not listed at cidx {cidx} of inductive `{}`",
+                self.dag.names().display(decl.name),
+                self.dag.names().display(induct)
+            )));
+        }
+        if decl.level_params != ind_decl.level_params || num_params != ind_np {
+            return Err(inv(format!(
+                "ctor `{}` levelParams/numParams disagree with inductive `{}`",
+                self.dag.names().display(decl.name),
+                self.dag.names().display(induct)
+            )));
+        }
+        let nf = usize::try_from(num_fields)
+            .map_err(|_| inv("ctor num_fields exceeds usize".to_string()))?;
+        if nf > self.limits.max_depth {
+            return Err(inv("ctor num_fields exceeds depth limit".to_string()));
+        }
+
+        let _ = self.ensure_sort(ty_k, 0)?;
+
+        let ind_block: BTreeSet<u32> = ind_all.iter().copied().collect();
+        self.with_saved_lctx(|checker| {
+            let (ind_params, ind_level) =
+                checker.open_ind_params_and_level(ind_decl, E_KERNEL_INVALID_CTOR)?;
+            let ind_is_prop = checker.levels.is_zero(ind_level)?;
+            let param_fvs: Vec<KExprId> = ind_params.iter().map(|&(_, fv, _)| fv).collect();
+
+            let mut cur = ty_k;
+            // 1. Peel num_params binders and verify each param domain matches the inductive's param domain.
+            for &(_, p_fv, ind_p_dom) in &ind_params {
+                cur = checker.whnf(cur, 0)?;
+                let KExpr::ForallE {
+                    name: _,
+                    ty: ctor_p_dom,
+                    body,
+                } = *checker.exprs.get(cur)
+                else {
+                    return Err(NoStdKernelError::new(
+                        E_KERNEL_INVALID_CTOR,
+                        format!(
+                            "ctor `{}` has fewer than {} parameter binders",
+                            checker.dag.names().display(decl.name),
+                            ind_params.len()
+                        ),
+                    ));
+                };
+                let _ = checker.ensure_sort(ctor_p_dom, 0)?;
+                if !checker.is_def_eq_core(ctor_p_dom, ind_p_dom, 0)? {
+                    return Err(NoStdKernelError::new(
+                        E_KERNEL_INVALID_CTOR,
+                        format!(
+                            "ctor `{}` parameter type disagrees with inductive `{}`",
+                            checker.dag.names().display(decl.name),
+                            checker.dag.names().display(induct)
+                        ),
+                    ));
+                }
+                cur = checker.instantiate1(body, p_fv)?;
+            }
+
+            // 2. Peel num_fields binders: check Sort, universe <= ind_level (if non-Prop), and strict positivity.
+            for field_idx in 0..nf {
+                cur = checker.whnf(cur, 0)?;
+                let KExpr::ForallE {
+                    name: _,
+                    ty: field_ty,
+                    body,
+                } = *checker.exprs.get(cur)
+                else {
+                    return Err(NoStdKernelError::new(
+                        E_KERNEL_INVALID_CTOR,
+                        format!(
+                            "ctor `{}` has fewer than {nf} field binders (stopped at {field_idx})",
+                            checker.dag.names().display(decl.name)
+                        ),
+                    ));
+                };
+                let field_sort = checker.ensure_sort(field_ty, 0)?;
+                if !ind_is_prop && !checker.levels.is_leq(field_sort, ind_level, 0, 0)? {
+                    return Err(NoStdKernelError::new(
+                        E_KERNEL_INVALID_CTOR,
+                        format!(
+                            "ctor `{}` field {field_idx} universe exceeds inductive universe level",
+                            checker.dag.names().display(decl.name)
+                        ),
+                    ));
+                }
+                checker.check_strictly_positive(
+                    field_ty,
+                    &ind_block,
+                    &param_fvs,
+                    &ind_decl.level_params,
+                    0,
+                )?;
+                let (_, fv_expr) = checker.push_local(field_ty, None)?;
+                cur = checker.instantiate1(body, fv_expr)?;
+            }
+
+            // 3. Verify return type is strictly `Const(induct, ind.level_params)` applied to
+            //    `param_fvs[0..num_params]` followed by `num_indices` non-recursive index arguments.
+            let ret = checker.whnf(cur, 0)?;
+            let (ret_head, ret_args) = checker.exprs.decompose_app(ret);
+            let KExpr::Const {
+                name: ret_nm,
+                us: ret_us,
+            } = checker.exprs.get(ret_head).clone()
+            else {
+                return Err(NoStdKernelError::new(
+                    E_KERNEL_INVALID_CTOR,
+                    format!(
+                        "ctor `{}` return type is not headed by inductive `{}`",
+                        checker.dag.names().display(decl.name),
+                        checker.dag.names().display(induct)
+                    ),
+                ));
+            };
+            if ret_nm != induct {
+                return Err(NoStdKernelError::new(
+                    E_KERNEL_INVALID_CTOR,
+                    format!(
+                        "ctor `{}` returns `{}` instead of parent inductive `{}`",
+                        checker.dag.names().display(decl.name),
+                        checker.dag.names().display(ret_nm),
+                        checker.dag.names().display(induct)
+                    ),
+                ));
+            }
+            if ret_us.len() != ind_decl.level_params.len() {
+                return Err(NoStdKernelError::new(
+                    E_KERNEL_INVALID_CTOR,
+                    "ctor return type has wrong universe argument count",
+                ));
+            }
+            for (&u, &lp) in ret_us.iter().zip(ind_decl.level_params.iter()) {
+                let expected_u = checker.levels.alloc(KLevel::Param(lp))?;
+                if !checker.levels.is_eq(u, expected_u)? {
+                    return Err(NoStdKernelError::new(
+                        E_KERNEL_INVALID_CTOR,
+                        "ctor return type universe arg disagrees with inductive levelParams",
+                    ));
+                }
+            }
+            let expected_ret_args = param_fvs.len().saturating_add(ind_ni as usize);
+            if ret_args.len() != expected_ret_args {
+                return Err(NoStdKernelError::new(
+                    E_KERNEL_INVALID_CTOR,
+                    format!(
+                        "ctor `{}` return type has {} args, expected {expected_ret_args}",
+                        checker.dag.names().display(decl.name),
+                        ret_args.len()
+                    ),
+                ));
+            }
+            for (i, &p_fv) in param_fvs.iter().enumerate() {
+                if !checker.is_def_eq_core(ret_args[i], p_fv, 0)? {
+                    return Err(NoStdKernelError::new(
+                        E_KERNEL_INVALID_CTOR,
+                        format!(
+                            "ctor `{}` return parameter {i} disagrees with inductive parameter binder",
+                            checker.dag.names().display(decl.name)
+                        ),
+                    ));
+                }
+            }
+            for &idx_arg in &ret_args[param_fvs.len()..] {
+                if checker.expr_mentions_any(idx_arg, &ind_block, 0)? {
+                    return Err(NoStdKernelError::new(
+                        E_KERNEL_INVALID_CTOR,
+                        "ctor return index illegally mentions inductive block",
+                    ));
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Lean 4 subsingleton elimination rule for `Prop` (or potentially-`Prop`) inductives:
+    /// large elimination into `Sort u` is sound iff `all.len() == 1`, `num_nested == 0`,
+    /// and either `ctors.is_empty()` or `ctors.len() == 1` with every non-`Prop` field appearing
+    /// directly as an index argument in the constructor's return type.
+    fn ind_supports_subsingleton_elim(
+        &mut self,
+        ind_decl: &ExportDecl,
+    ) -> Result<bool, NoStdKernelError> {
+        let ExportDeclDetail::Ind {
+            num_params: _,
+            num_indices: _,
+            ref all,
+            ref ctors,
+            is_rec: _,
+            is_reflexive: _,
+            num_nested,
+        } = ind_decl.detail
+        else {
+            return Ok(false);
+        };
+        if all.len() != 1 || num_nested != 0 {
+            return Ok(false);
+        }
+        if ctors.is_empty() {
+            return Ok(true);
+        }
+        if ctors.len() > 1 {
+            return Ok(false);
+        }
+        let Some(ctor_decl) = self.dag.get_decl(ctors[0]) else {
+            return Ok(false);
+        };
+        let ExportDeclDetail::Ctor {
+            induct: _,
+            cidx: _,
+            num_params: _,
+            num_fields,
+        } = ctor_decl.detail
+        else {
+            return Ok(false);
+        };
+        if num_fields == 0 {
+            return Ok(true);
+        }
+        self.with_saved_lctx(|checker| {
+            let (ind_params, _) =
+                checker.open_ind_params_and_level(ind_decl, E_KERNEL_INVALID_REC)?;
+            let mut cur = checker.import_expr(ctor_decl.type_expr, 0)?;
+            for &(_, p_fv, _) in &ind_params {
+                cur = checker.whnf(cur, 0)?;
+                let KExpr::ForallE {
+                    name: _,
+                    ty: _,
+                    body,
+                } = *checker.exprs.get(cur)
+                else {
+                    return Ok(false);
+                };
+                cur = checker.instantiate1(body, p_fv)?;
+            }
+            let nf = usize::try_from(num_fields).unwrap_or(usize::MAX);
+            let mut field_info: Vec<(u32, bool)> = Vec::with_capacity(nf.min(64));
+            for _ in 0..nf {
+                cur = checker.whnf(cur, 0)?;
+                let KExpr::ForallE {
+                    name: _,
+                    ty: f_ty,
+                    body,
+                } = *checker.exprs.get(cur)
+                else {
+                    return Ok(false);
+                };
+                let is_p = checker.is_prop_type(f_ty, 0)?;
+                let (fv_id, fv_expr) = checker.push_local(f_ty, None)?;
+                field_info.push((fv_id, is_p));
+                cur = checker.instantiate1(body, fv_expr)?;
+            }
+            let ret = checker.whnf(cur, 0)?;
+            let (_, ret_args) = checker.exprs.decompose_app(ret);
+            let ret_indices = ret_args.get(ind_params.len()..).unwrap_or(&[]);
+            for &(fv_id, is_p) in &field_info {
+                if is_p {
+                    continue;
+                }
+                let in_indices = ret_indices
+                    .iter()
+                    .any(|&arg| matches!(*checker.exprs.get(arg), KExpr::FVar(id) if id == fv_id));
+                if !in_indices {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        })
+    }
+
+    fn check_rec_decl(
+        &mut self,
+        decl: &ExportDecl,
+        ty_k: KExprId,
+        allowed_lps: &BTreeSet<u32>,
+    ) -> Result<(), NoStdKernelError> {
+        let inv = |msg: String| NoStdKernelError::new(E_KERNEL_INVALID_REC, msg);
+        if decl.value_expr.is_some() {
+            return Err(inv(format!(
+                "recursor `{}` unexpectedly carries a value expression",
+                self.dag.names().display(decl.name)
+            )));
+        }
+        let ExportDeclDetail::Rec {
+            ref all,
+            num_params,
+            num_indices,
+            num_motives,
+            num_minors,
+            ref rules,
+            k,
+        } = decl.detail
+        else {
+            return Err(inv("expected Rec detail".to_string()));
+        };
+        if all.is_empty() {
+            return Err(inv(format!(
+                "recursor `{}` has empty `all` list",
+                self.dag.names().display(decl.name)
+            )));
+        }
+        // Locate target inductive in `all` matching `<target_ind>.rec`.
+        let rec_name_str = self.dag.names().display(decl.name);
+        let mut target_idx_opt: Option<usize> = None;
+        for (i, &ind_nm) in all.iter().enumerate() {
+            let expected_rec_name = format!("{}.rec", self.dag.names().display(ind_nm));
+            if rec_name_str == expected_rec_name {
+                target_idx_opt = Some(i);
+                break;
+            }
+        }
+        let target_idx = target_idx_opt.ok_or_else(|| {
+            inv(format!(
+                "recursor `{rec_name_str}` does not match `<ind>.rec` for any inductive in `all`"
+            ))
+        })?;
+        let target_ind_nm = all[target_idx];
+        let target_ind_decl = self.dag.get_decl(target_ind_nm).ok_or_else(|| {
+            inv(format!(
+                "recursor `{rec_name_str}` references missing inductive `{}`",
+                self.dag.names().display(target_ind_nm)
+            ))
+        })?;
+        let ExportDeclDetail::Ind {
+            num_params: ind_np,
+            num_indices: ind_ni,
+            all: ref ind_all,
+            ctors: ref target_ctors,
+            is_rec: _,
+            is_reflexive: _,
+            num_nested,
+        } = target_ind_decl.detail
+        else {
+            return Err(inv(format!(
+                "recursor `{rec_name_str}` target `{}` is not an Ind",
+                self.dag.names().display(target_ind_nm)
+            )));
+        };
+        if num_nested != 0 || ind_all != all {
+            return Err(inv(format!(
+                "recursor `{rec_name_str}` disagrees with inductive `all` or uses unsupported nested inductive"
+            )));
+        }
+
+        // Compute total constructors across all mutual inductives in `all`.
+        let mut total_minors: u64 = 0;
+        for &sib_nm in all {
+            let sdecl = self.dag.get_decl(sib_nm).ok_or_else(|| {
+                inv(format!(
+                    "recursor `{rec_name_str}` references missing sibling inductive `{}`",
+                    self.dag.names().display(sib_nm)
+                ))
+            })?;
+            let ExportDeclDetail::Ind {
+                num_params: s_np,
+                num_indices: _,
+                all: _,
+                ctors: ref s_ctors,
+                is_rec: _,
+                is_reflexive: _,
+                num_nested: s_nested,
+            } = sdecl.detail
+            else {
+                return Err(inv(format!(
+                    "recursor `{rec_name_str}` sibling `{}` is not an Ind",
+                    self.dag.names().display(sib_nm)
+                )));
+            };
+            if s_np != ind_np || s_nested != 0 {
+                return Err(inv(format!(
+                    "recursor `{rec_name_str}` sibling `{}` metadata mismatch",
+                    self.dag.names().display(sib_nm)
+                )));
+            }
+            total_minors = total_minors.saturating_add(s_ctors.len() as u64);
+        }
+
+        if num_params != ind_np
+            || num_indices != ind_ni
+            || num_motives != all.len() as u64
+            || num_minors != total_minors
+            || rules.len() != target_ctors.len()
+        {
+            return Err(inv(format!(
+                "recursor `{rec_name_str}` arity mismatch (params={num_params}/{ind_np}, indices={num_indices}/{ind_ni}, motives={num_motives}/{}, minors={num_minors}/{total_minors}, rules={}/{})",
+                all.len(),
+                rules.len(),
+                target_ctors.len()
+            )));
+        }
+
+        // Check level_params, large-elimination eligibility, and K-like reduction eligibility.
+        let ind_level = self.with_saved_lctx(|checker| {
+            let (_, lvl) =
+                checker.open_ind_params_and_level(target_ind_decl, E_KERNEL_INVALID_REC)?;
+            Ok(lvl)
+        })?;
+        let ind_is_prop = self.levels.is_zero(ind_level)?;
+        let ind_def_nonzero = self.levels.is_definitely_nonzero(ind_level, 0);
+        let can_large_elim =
+            ind_def_nonzero || self.ind_supports_subsingleton_elim(target_ind_decl)?;
+
+        let elim_level = if decl.level_params.len() == target_ind_decl.level_params.len().saturating_add(1) {
+            if !can_large_elim {
+                return Err(NoStdKernelError::new(
+                    E_KERNEL_ILLEGAL_PROP_ELIM,
+                    format!(
+                        "recursor `{rec_name_str}` illegally eliminates non-subsingleton Prop inductive into Sort u"
+                    ),
+                ));
+            }
+            if decl.level_params[1..] != target_ind_decl.level_params[..] {
+                return Err(inv(format!(
+                    "recursor `{rec_name_str}` levelParams suffix disagrees with inductive levelParams"
+                )));
+            }
+            self.levels.alloc(KLevel::Param(decl.level_params[0]))?
+        } else if decl.level_params.len() == target_ind_decl.level_params.len() {
+            if decl.level_params != target_ind_decl.level_params {
+                return Err(inv(format!(
+                    "recursor `{rec_name_str}` levelParams disagree with inductive levelParams"
+                )));
+            }
+            self.levels.zero()
+        } else {
+            return Err(inv(format!(
+                "recursor `{rec_name_str}` has invalid levelParams count {} (inductive has {})",
+                decl.level_params.len(),
+                target_ind_decl.level_params.len()
+            )));
+        };
+
+        if k {
+            let k_allowed = ind_is_prop
+                && all.len() == 1
+                && match target_ctors.len() {
+                    0 => true,
+                    1 => self.dag.get_decl(target_ctors[0]).is_some_and(|cd| {
+                        matches!(
+                            cd.detail,
+                            ExportDeclDetail::Ctor {
+                                induct: _,
+                                cidx: _,
+                                num_params: _,
+                                num_fields: 0,
+                            }
+                        )
+                    }),
+                    _ => false,
+                };
+            if !k_allowed {
+                return Err(inv(format!(
+                    "recursor `{rec_name_str}` sets k=true on an inductive ineligible for K-reduction"
+                )));
+            }
+        }
+
+        // Verify rule list matches `target_ctors` 1-to-1 with exact nfields.
+        for (idx, (&expected_ctor, rule)) in target_ctors.iter().zip(rules.iter()).enumerate() {
+            let ExportRecRule {
+                ctor,
+                nfields,
+                rhs: _,
+            } = *rule;
+            if ctor != expected_ctor {
+                return Err(inv(format!(
+                    "recursor `{rec_name_str}` rule {idx} ctor `{}` != expected `{}`",
+                    self.dag.names().display(ctor),
+                    self.dag.names().display(expected_ctor)
+                )));
+            }
+            let cdecl = self.dag.get_decl(ctor).ok_or_else(|| {
+                inv(format!(
+                    "recursor `{rec_name_str}` rule references unknown ctor `{}`",
+                    self.dag.names().display(ctor)
+                ))
+            })?;
+            let ExportDeclDetail::Ctor {
+                induct: _,
+                cidx: _,
+                num_params: _,
+                num_fields,
+            } = cdecl.detail
+            else {
+                return Err(inv(format!(
+                    "recursor `{rec_name_str}` rule target `{}` is not a Ctor",
+                    self.dag.names().display(ctor)
+                )));
+            };
+            if nfields != num_fields {
+                return Err(inv(format!(
+                    "recursor `{rec_name_str}` rule `{}` nfields ({nfields}) != ctor num_fields ({num_fields})",
+                    self.dag.names().display(ctor)
+                )));
+            }
+        }
+
+        let _ = self.ensure_sort(ty_k, 0)?;
+
+        // Synthesize the EXACT canonical recursor type AND every expected rule RHS directly from
+        // the validated inductive block, and verify definitional equality against `decl.type_expr`
+        // and each `rule.rhs`!
+        let ind_lps_k: Vec<KLevelId> = target_ind_decl
+            .level_params
+            .iter()
+            .map(|&lp| self.levels.alloc(KLevel::Param(lp)))
+            .collect::<Result<Vec<_>, _>>()?;
+        let rec_lps_k: Vec<KLevelId> = decl
+            .level_params
+            .iter()
+            .map(|&lp| self.levels.alloc(KLevel::Param(lp)))
+            .collect::<Result<Vec<_>, _>>()?;
+        let ind_block: BTreeSet<u32> = all.iter().copied().collect();
+
+        let (expected_rec_ty, expected_rule_rhss) = self.with_saved_lctx(|checker| {
+            // 1. Parameters
+            let (param_binders, _) =
+                checker.open_ind_params_and_level(target_ind_decl, E_KERNEL_INVALID_REC)?;
+            let param_fvs: Vec<KExprId> = param_binders.iter().map(|&(_, fv, _)| fv).collect();
+
+            // 2. Motives (one per inductive I_m in `all`)
+            let mut motive_binders: Vec<(u32, KExprId, KExprId)> = Vec::with_capacity(all.len());
+            let mut motive_fvs: Vec<KExprId> = Vec::with_capacity(all.len());
+            let elim_sort = checker.exprs.alloc(KExpr::Sort(elim_level))?;
+            for &sib_nm in all {
+                let sdecl = checker.dag.get_decl(sib_nm).ok_or_else(|| {
+                    NoStdKernelError::new(E_KERNEL_INVALID_REC, "missing sibling inductive")
+                })?;
+                let ExportDeclDetail::Ind {
+                    num_params: _,
+                    num_indices: s_ni,
+                    all: _,
+                    ctors: _,
+                    is_rec: _,
+                    is_reflexive: _,
+                    num_nested: _,
+                } = sdecl.detail
+                else {
+                    return Err(NoStdKernelError::new(
+                        E_KERNEL_INVALID_REC,
+                        "sibling not Ind",
+                    ));
+                };
+                let motive_ty = checker.with_saved_lctx(|c2| {
+                    let mut scur = c2.import_expr(sdecl.type_expr, 0)?;
+                    for &p_fv in &param_fvs {
+                        scur = c2.whnf(scur, 0)?;
+                        let KExpr::ForallE {
+                            name: _,
+                            ty: _,
+                            body,
+                        } = *c2.exprs.get(scur)
+                        else {
+                            return Err(NoStdKernelError::new(
+                                E_KERNEL_INVALID_REC,
+                                "malformed sibling parameter telescope",
+                            ));
+                        };
+                        scur = c2.instantiate1(body, p_fv)?;
+                    }
+                    let s_ni_usize = usize::try_from(s_ni).map_err(|_| {
+                        NoStdKernelError::new(E_KERNEL_INVALID_REC, "num_indices overflow")
+                    })?;
+                    let mut idx_binders: Vec<(u32, KExprId, KExprId)> =
+                        Vec::with_capacity(s_ni_usize);
+                    let mut idx_fvs: Vec<KExprId> = Vec::with_capacity(s_ni_usize);
+                    for _ in 0..s_ni_usize {
+                        scur = c2.whnf(scur, 0)?;
+                        let KExpr::ForallE {
+                            name: _,
+                            ty: dom,
+                            body,
+                        } = *c2.exprs.get(scur)
+                        else {
+                            return Err(NoStdKernelError::new(
+                                E_KERNEL_INVALID_REC,
+                                "malformed sibling index telescope",
+                            ));
+                        };
+                        let (fv_id, fv_expr) = c2.push_local(dom, None)?;
+                        idx_binders.push((fv_id, fv_expr, dom));
+                        idx_fvs.push(fv_expr);
+                        scur = c2.instantiate1(body, fv_expr)?;
+                    }
+                    let sib_c = c2.exprs.alloc(KExpr::Const {
+                        name: sib_nm,
+                        us: ind_lps_k.clone(),
+                    })?;
+                    let sib_p = c2.exprs.mk_apps(sib_c, &param_fvs)?;
+                    let major_ty = c2.exprs.mk_apps(sib_p, &idx_fvs)?;
+                    let (m_fv_id, _) = c2.push_local(major_ty, None)?;
+                    let mut all_m_binders = idx_binders;
+                    all_m_binders.push((m_fv_id, major_ty, major_ty));
+                    c2.mk_forall_binders(&all_m_binders, elim_sort)
+                })?;
+                let (fv_id, fv_expr) = checker.push_local(motive_ty, None)?;
+                motive_binders.push((fv_id, fv_expr, motive_ty));
+                motive_fvs.push(fv_expr);
+            }
+
+            // 3. Minors (for every ctor of every I_k in `all`)
+            struct TargetCtorRuleSpec {
+                minor_fv: KExprId,
+                ctor_decl_idx: u32,
+            }
+            let mut minor_binders: Vec<(u32, KExprId, KExprId)> = Vec::new();
+            let mut minor_fvs: Vec<KExprId> = Vec::new();
+            let mut target_rule_specs: Vec<TargetCtorRuleSpec> =
+                Vec::with_capacity(target_ctors.len());
+
+            for (sib_idx, &sib_nm) in all.iter().enumerate() {
+                let sdecl = checker.dag.get_decl(sib_nm).ok_or_else(|| {
+                    NoStdKernelError::new(E_KERNEL_INVALID_REC, "missing sibling inductive")
+                })?;
+                let ExportDeclDetail::Ind {
+                    num_params: _,
+                    num_indices: _,
+                    all: _,
+                    ctors: ref s_ctors,
+                    is_rec: _,
+                    is_reflexive: _,
+                    num_nested: _,
+                } = sdecl.detail
+                else {
+                    return Err(NoStdKernelError::new(
+                        E_KERNEL_INVALID_REC,
+                        "sibling not Ind",
+                    ));
+                };
+                for &ctor_nm in s_ctors {
+                    let cdecl = checker.dag.get_decl(ctor_nm).ok_or_else(|| {
+                        NoStdKernelError::new(E_KERNEL_INVALID_REC, "missing ctor in minor synth")
+                    })?;
+                    let ExportDeclDetail::Ctor {
+                        induct: _,
+                        cidx: _,
+                        num_params: _,
+                        num_fields: c_nf,
+                    } = cdecl.detail
+                    else {
+                        return Err(NoStdKernelError::new(
+                            E_KERNEL_INVALID_REC,
+                            "ctor decl not Ctor",
+                        ));
+                    };
+                    let nf = usize::try_from(c_nf).map_err(|_| {
+                        NoStdKernelError::new(E_KERNEL_INVALID_REC, "ctor num_fields overflow")
+                    })?;
+
+                    let minor_ty = checker.with_saved_lctx(|c2| {
+                        let mut ccur = c2.import_expr(cdecl.type_expr, 0)?;
+                        for &p_fv in &param_fvs {
+                            ccur = c2.whnf(ccur, 0)?;
+                            let KExpr::ForallE {
+                                name: _,
+                                ty: _,
+                                body,
+                            } = *c2.exprs.get(ccur)
+                            else {
+                                return Err(NoStdKernelError::new(
+                                    E_KERNEL_INVALID_REC,
+                                    "ctor param telescope malformed",
+                                ));
+                            };
+                            ccur = c2.instantiate1(body, p_fv)?;
+                        }
+                        let mut field_binders: Vec<(u32, KExprId, KExprId)> =
+                            Vec::with_capacity(nf);
+                        let mut field_fvs: Vec<KExprId> = Vec::with_capacity(nf);
+                        let mut ih_tys: Vec<KExprId> = Vec::new();
+                        for _ in 0..nf {
+                            ccur = c2.whnf(ccur, 0)?;
+                            let KExpr::ForallE {
+                                name: _,
+                                ty: f_ty,
+                                body,
+                            } = *c2.exprs.get(ccur)
+                            else {
+                                return Err(NoStdKernelError::new(
+                                    E_KERNEL_INVALID_REC,
+                                    "ctor field telescope malformed",
+                                ));
+                            };
+                            let (fv_id, fv_expr) = c2.push_local(f_ty, None)?;
+                            field_binders.push((fv_id, fv_expr, f_ty));
+                            field_fvs.push(fv_expr);
+                            if c2.expr_mentions_any(f_ty, &ind_block, 0)? {
+                                let ih_ty = c2.with_saved_lctx(|c3| {
+                                    let mut fcur = f_ty;
+                                    let mut extra_binders: Vec<(u32, KExprId, KExprId)> =
+                                        Vec::new();
+                                    let mut extra_fvs: Vec<KExprId> = Vec::new();
+                                    loop {
+                                        fcur = c3.whnf(fcur, 0)?;
+                                        if let KExpr::ForallE {
+                                            name: _,
+                                            ty: x_dom,
+                                            body: x_body,
+                                        } = *c3.exprs.get(fcur)
+                                        {
+                                            let (x_id, x_fv) = c3.push_local(x_dom, None)?;
+                                            extra_binders.push((x_id, x_fv, x_dom));
+                                            extra_fvs.push(x_fv);
+                                            fcur = c3.instantiate1(x_body, x_fv)?;
+                                        } else {
+                                            break;
+                                        }
+                                    }
+                                    let (fhead, fargs) = c3.exprs.decompose_app(fcur);
+                                    let KExpr::Const {
+                                        name: rec_ind_nm,
+                                        us: _,
+                                    } = *c3.exprs.get(fhead)
+                                    else {
+                                        return Err(NoStdKernelError::new(
+                                            E_KERNEL_INVALID_REC,
+                                            "non-inductive recursive field in minor premise",
+                                        ));
+                                    };
+                                    let rec_m_idx = all
+                                        .iter()
+                                        .position(|&a| a == rec_ind_nm)
+                                        .ok_or_else(|| {
+                                            NoStdKernelError::new(
+                                                E_KERNEL_INVALID_REC,
+                                                "recursive field head outside inductive block",
+                                            )
+                                        })?;
+                                    let rec_indices =
+                                        fargs.get(param_fvs.len()..).ok_or_else(|| {
+                                            NoStdKernelError::new(
+                                                E_KERNEL_INVALID_REC,
+                                                "recursive field missing parameter args",
+                                            )
+                                        })?;
+                                    let applied_f = c3.exprs.mk_apps(fv_expr, &extra_fvs)?;
+                                    let mut ih_body =
+                                        c3.exprs.mk_apps(motive_fvs[rec_m_idx], rec_indices)?;
+                                    ih_body = c3.exprs.alloc(KExpr::App(ih_body, applied_f))?;
+                                    c3.mk_forall_binders(&extra_binders, ih_body)
+                                })?;
+                                ih_tys.push(ih_ty);
+                            }
+                            ccur = c2.instantiate1(body, fv_expr)?;
+                        }
+                        let ret = c2.whnf(ccur, 0)?;
+                        let (_, ret_args) = c2.exprs.decompose_app(ret);
+                        let ret_indices = ret_args.get(param_fvs.len()..).ok_or_else(|| {
+                            NoStdKernelError::new(
+                                E_KERNEL_INVALID_REC,
+                                "ctor return type missing params",
+                            )
+                        })?;
+                        let ctor_c = c2.exprs.alloc(KExpr::Const {
+                            name: ctor_nm,
+                            us: ind_lps_k.clone(),
+                        })?;
+                        let ctor_p = c2.exprs.mk_apps(ctor_c, &param_fvs)?;
+                        let ctor_app = c2.exprs.mk_apps(ctor_p, &field_fvs)?;
+                        let mut minor_ret = c2.exprs.mk_apps(motive_fvs[sib_idx], ret_indices)?;
+                        minor_ret = c2.exprs.alloc(KExpr::App(minor_ret, ctor_app))?;
+
+                        let mut ih_binders: Vec<(u32, KExprId, KExprId)> =
+                            Vec::with_capacity(ih_tys.len());
+                        for ih_ty in ih_tys {
+                            let (ih_id, ih_fv) = c2.push_local(ih_ty, None)?;
+                            ih_binders.push((ih_id, ih_fv, ih_ty));
+                        }
+                        let with_ihs = c2.mk_forall_binders(&ih_binders, minor_ret)?;
+                        c2.mk_forall_binders(&field_binders, with_ihs)
+                    })?;
+
+                    let (fv_id, fv_expr) = checker.push_local(minor_ty, None)?;
+                    minor_binders.push((fv_id, fv_expr, minor_ty));
+                    minor_fvs.push(fv_expr);
+                    if sib_idx == target_idx {
+                        target_rule_specs.push(TargetCtorRuleSpec {
+                            minor_fv: fv_expr,
+                            ctor_decl_idx: ctor_nm,
+                        });
+                    }
+                }
+            }
+
+            // 4. Major indices + Major premise + Return type for `target_ind_decl`
+            let target_suffix = checker.with_saved_lctx(|c2| {
+                let mut tcur = c2.import_expr(target_ind_decl.type_expr, 0)?;
+                for &p_fv in &param_fvs {
+                    tcur = c2.whnf(tcur, 0)?;
+                    let KExpr::ForallE {
+                        name: _,
+                        ty: _,
+                        body,
+                    } = *c2.exprs.get(tcur)
+                    else {
+                        return Err(NoStdKernelError::new(
+                            E_KERNEL_INVALID_REC,
+                            "target ind param telescope malformed",
+                        ));
+                    };
+                    tcur = c2.instantiate1(body, p_fv)?;
+                }
+                let ni_usize = usize::try_from(ind_ni).map_err(|_| {
+                    NoStdKernelError::new(E_KERNEL_INVALID_REC, "target num_indices overflow")
+                })?;
+                let mut idx_binders: Vec<(u32, KExprId, KExprId)> = Vec::with_capacity(ni_usize);
+                let mut idx_fvs: Vec<KExprId> = Vec::with_capacity(ni_usize);
+                for _ in 0..ni_usize {
+                    tcur = c2.whnf(tcur, 0)?;
+                    let KExpr::ForallE {
+                        name: _,
+                        ty: dom,
+                        body,
+                    } = *c2.exprs.get(tcur)
+                    else {
+                        return Err(NoStdKernelError::new(
+                            E_KERNEL_INVALID_REC,
+                            "target ind index telescope malformed",
+                        ));
+                    };
+                    let (fv_id, fv_expr) = c2.push_local(dom, None)?;
+                    idx_binders.push((fv_id, fv_expr, dom));
+                    idx_fvs.push(fv_expr);
+                    tcur = c2.instantiate1(body, fv_expr)?;
+                }
+                let ind_c = c2.exprs.alloc(KExpr::Const {
+                    name: target_ind_nm,
+                    us: ind_lps_k.clone(),
+                })?;
+                let ind_p = c2.exprs.mk_apps(ind_c, &param_fvs)?;
+                let major_ty = c2.exprs.mk_apps(ind_p, &idx_fvs)?;
+                let (maj_id, maj_fv) = c2.push_local(major_ty, None)?;
+                let mut ret = c2.exprs.mk_apps(motive_fvs[target_idx], &idx_fvs)?;
+                ret = c2.exprs.alloc(KExpr::App(ret, maj_fv))?;
+                let mut all_tail = idx_binders;
+                all_tail.push((maj_id, maj_fv, major_ty));
+                c2.mk_forall_binders(&all_tail, ret)
+            })?;
+
+            let mut prefix_binders: Vec<(u32, KExprId, KExprId)> = Vec::with_capacity(
+                param_binders
+                    .len()
+                    .saturating_add(motive_binders.len())
+                    .saturating_add(minor_binders.len()),
+            );
+            prefix_binders.extend_from_slice(&param_binders);
+            prefix_binders.extend_from_slice(&motive_binders);
+            prefix_binders.extend_from_slice(&minor_binders);
+
+            let expected_rec_ty = checker.mk_forall_binders(&prefix_binders, target_suffix)?;
+
+            // 5. Expected `rule.rhs` for every constructor of `target_ind`
+            let mut expected_rhss: Vec<KExprId> = Vec::with_capacity(target_rule_specs.len());
+            for spec in &target_rule_specs {
+                let cdecl = checker.dag.get_decl(spec.ctor_decl_idx).ok_or_else(|| {
+                    NoStdKernelError::new(E_KERNEL_INVALID_REC, "missing ctor in rhs synth")
+                })?;
+                let ExportDeclDetail::Ctor {
+                    induct: _,
+                    cidx: _,
+                    num_params: _,
+                    num_fields: c_nf,
+                } = cdecl.detail
+                else {
+                    return Err(NoStdKernelError::new(
+                        E_KERNEL_INVALID_REC,
+                        "ctor decl not Ctor",
+                    ));
+                };
+                let nf = usize::try_from(c_nf).map_err(|_| {
+                    NoStdKernelError::new(E_KERNEL_INVALID_REC, "ctor num_fields overflow")
+                })?;
+                let rule_inner = checker.with_saved_lctx(|c2| {
+                    let mut ccur = c2.import_expr(cdecl.type_expr, 0)?;
+                    for &p_fv in &param_fvs {
+                        ccur = c2.whnf(ccur, 0)?;
+                        let KExpr::ForallE {
+                            name: _,
+                            ty: _,
+                            body,
+                        } = *c2.exprs.get(ccur)
+                        else {
+                            return Err(NoStdKernelError::new(
+                                E_KERNEL_INVALID_REC,
+                                "ctor param telescope malformed in rhs synth",
+                            ));
+                        };
+                        ccur = c2.instantiate1(body, p_fv)?;
+                    }
+                    let mut field_binders: Vec<(u32, KExprId, KExprId)> = Vec::with_capacity(nf);
+                    let mut field_fvs: Vec<KExprId> = Vec::with_capacity(nf);
+                    let mut ih_terms: Vec<KExprId> = Vec::new();
+                    for _ in 0..nf {
+                        ccur = c2.whnf(ccur, 0)?;
+                        let KExpr::ForallE {
+                            name: _,
+                            ty: f_ty,
+                            body,
+                        } = *c2.exprs.get(ccur)
+                        else {
+                            return Err(NoStdKernelError::new(
+                                E_KERNEL_INVALID_REC,
+                                "ctor field telescope malformed in rhs synth",
+                            ));
+                        };
+                        let (fv_id, fv_expr) = c2.push_local(f_ty, None)?;
+                        field_binders.push((fv_id, fv_expr, f_ty));
+                        field_fvs.push(fv_expr);
+                        if c2.expr_mentions_any(f_ty, &ind_block, 0)? {
+                            let ih_term = c2.with_saved_lctx(|c3| {
+                                let mut fcur = f_ty;
+                                let mut extra_binders: Vec<(u32, KExprId, KExprId)> = Vec::new();
+                                let mut extra_fvs: Vec<KExprId> = Vec::new();
+                                loop {
+                                    fcur = c3.whnf(fcur, 0)?;
+                                    if let KExpr::ForallE {
+                                        name: _,
+                                        ty: x_dom,
+                                        body: x_body,
+                                    } = *c3.exprs.get(fcur)
+                                    {
+                                        let (x_id, x_fv) = c3.push_local(x_dom, None)?;
+                                        extra_binders.push((x_id, x_fv, x_dom));
+                                        extra_fvs.push(x_fv);
+                                        fcur = c3.instantiate1(x_body, x_fv)?;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                let (fhead, fargs) = c3.exprs.decompose_app(fcur);
+                                let KExpr::Const {
+                                    name: rec_ind_nm,
+                                    us: _,
+                                } = *c3.exprs.get(fhead)
+                                else {
+                                    return Err(NoStdKernelError::new(
+                                        E_KERNEL_INVALID_REC,
+                                        "non-inductive recursive field in rhs synth",
+                                    ));
+                                };
+                                let rec_const_nm = if rec_ind_nm == target_ind_nm {
+                                    decl.name
+                                } else {
+                                    let sib_rec_str =
+                                        format!("{}.rec", c3.dag.names().display(rec_ind_nm));
+                                    c3.dag.names().lookup_dotted(&sib_rec_str).ok_or_else(|| {
+                                        NoStdKernelError::new(
+                                            E_KERNEL_INVALID_REC,
+                                            format!(
+                                                "missing mutual recursor `{sib_rec_str}` in export DAG"
+                                            ),
+                                        )
+                                    })?
+                                };
+                                let rec_indices =
+                                    fargs.get(param_fvs.len()..).ok_or_else(|| {
+                                        NoStdKernelError::new(
+                                            E_KERNEL_INVALID_REC,
+                                            "recursive field missing parameter args in rhs",
+                                        )
+                                    })?;
+                                let applied_f = c3.exprs.mk_apps(fv_expr, &extra_fvs)?;
+                                let mut rec_call = c3.exprs.alloc(KExpr::Const {
+                                    name: rec_const_nm,
+                                    us: rec_lps_k.clone(),
+                                })?;
+                                rec_call = c3.exprs.mk_apps(rec_call, &param_fvs)?;
+                                rec_call = c3.exprs.mk_apps(rec_call, &motive_fvs)?;
+                                rec_call = c3.exprs.mk_apps(rec_call, &minor_fvs)?;
+                                rec_call = c3.exprs.mk_apps(rec_call, rec_indices)?;
+                                rec_call = c3.exprs.alloc(KExpr::App(rec_call, applied_f))?;
+                                c3.mk_lam_binders(&extra_binders, rec_call)
+                            })?;
+                            ih_terms.push(ih_term);
+                        }
+                        ccur = c2.instantiate1(body, fv_expr)?;
+                    }
+                    let mut body_app = c2.exprs.mk_apps(spec.minor_fv, &field_fvs)?;
+                    body_app = c2.exprs.mk_apps(body_app, &ih_terms)?;
+                    c2.mk_lam_binders(&field_binders, body_app)
+                })?;
+                let rhs_full = checker.mk_lam_binders(&prefix_binders, rule_inner)?;
+                expected_rhss.push(rhs_full);
+            }
+
+            Ok((expected_rec_ty, expected_rhss))
+        })?;
+
+        if !self.is_def_eq_core(ty_k, expected_rec_ty, 0)? {
+            return Err(inv(format!(
+                "recursor `{rec_name_str}` type does not match canonical synthesized recursor type"
+            )));
+        }
+
+        let pm_count = num_params
+            .saturating_add(num_motives)
+            .saturating_add(num_minors) as usize;
+        for (rule, &expected_rhs) in rules.iter().zip(expected_rule_rhss.iter()) {
+            self.validate_expr_level_params(rule.rhs, allowed_lps)?;
+            let rhs_k = self.import_expr(rule.rhs, 0)?;
+            let _ = self.infer_type_core(rhs_k, true, 0)?;
+            if !self.is_def_eq_core(rhs_k, expected_rhs, 0)? {
+                return Err(inv(format!(
+                    "recursor `{rec_name_str}` rule `{}` rhs disagrees with canonical iota-reduction equation",
+                    self.dag.names().display(rule.ctor)
+                )));
+            }
+            // Strip exact lambda prefix (params + motives + minors + nfields) and assert strict
+            // structural alpha-equality on the reduction body so Prop proof-irrelevance can NEVER
+            // accept a forged or self-looping Prop recursor rule RHS!
+            let total_lams = pm_count.saturating_add(rule.nfields as usize);
+            let body_eq = self.with_saved_lctx(|checker| {
+                let mut cur_actual = rhs_k;
+                let mut cur_expected = expected_rhs;
+                for _ in 0..total_lams {
+                    let (
+                        &KExpr::Lam {
+                            name: _,
+                            ty: t1,
+                            body: b1,
+                        },
+                        &KExpr::Lam {
+                            name: _,
+                            ty: t2,
+                            body: b2,
+                        },
+                    ) = (
+                        checker.exprs.get(cur_actual),
+                        checker.exprs.get(cur_expected),
+                    )
+                    else {
+                        return Ok(false);
+                    };
+                    if !checker.is_def_eq_core(t1, t2, 0)? {
+                        return Ok(false);
+                    }
+                    let (_, fv) = checker.push_local(t1, None)?;
+                    cur_actual = checker.instantiate1(b1, fv)?;
+                    cur_expected = checker.instantiate1(b2, fv)?;
+                }
+                checker.expr_alpha_eq(cur_actual, cur_expected, 0)
+            })?;
+            if !body_eq {
+                return Err(inv(format!(
+                    "recursor `{rec_name_str}` rule `{}` rhs body is not structurally equal to canonical minor application",
+                    self.dag.names().display(rule.ctor)
+                )));
+            }
+        }
+
+        Ok(())
+    }
 
     fn check_decl(&mut self, decl: &ExportDecl) -> Result<(), NoStdKernelError> {
         let mut allowed_lps: BTreeSet<u32> = BTreeSet::new();
@@ -2832,6 +5103,9 @@ impl<'a> KernelChecker<'a> {
                 }
                 Ok(())
             }
+            ExportDeclDetail::Quot { quot_kind } => {
+                self.check_quot_decl(decl, *quot_kind, ty_k)
+            }
             ExportDeclDetail::Ind {
                 num_params: _,
                 num_indices: _,
@@ -2840,54 +5114,22 @@ impl<'a> KernelChecker<'a> {
                 is_rec: _,
                 is_reflexive: _,
                 num_nested: _,
-            }
-            | ExportDeclDetail::Ctor {
+            } => self.check_ind_decl(decl, ty_k),
+            ExportDeclDetail::Ctor {
                 induct: _,
                 cidx: _,
                 num_params: _,
                 num_fields: _,
-            }
-            | ExportDeclDetail::Quot { quot_kind: _ } => {
-                let _ = self.ensure_sort(ty_k, 0)?;
-                Ok(())
-            }
+            } => self.check_ctor_decl(decl, ty_k),
             ExportDeclDetail::Rec {
                 all: _,
                 num_params: _,
                 num_indices: _,
                 num_motives: _,
                 num_minors: _,
-                rules,
+                rules: _,
                 k: _,
-            } => {
-                let _ = self.ensure_sort(ty_k, 0)?;
-                for rule in rules {
-                    let Some(cdecl) = self.dag.get_decl(rule.ctor) else {
-                        return Err(NoStdKernelError::new(
-                            E_KERNEL_UNKNOWN_CONST,
-                            format!(
-                                "recursor `{}` rule references unknown ctor `{}`",
-                                self.dag.names().display(decl.name),
-                                self.dag.names().display(rule.ctor)
-                            ),
-                        ));
-                    };
-                    if cdecl.kind != ExportDeclKind::Ctor {
-                        return Err(NoStdKernelError::new(
-                            E_KERNEL_TYPE_MISMATCH,
-                            format!(
-                                "recursor `{}` rule target `{}` is not a constructor",
-                                self.dag.names().display(decl.name),
-                                self.dag.names().display(rule.ctor)
-                            ),
-                        ));
-                    }
-                    self.validate_expr_level_params(rule.rhs, &allowed_lps)?;
-                    let rhs_k = self.import_expr(rule.rhs, 0)?;
-                    let _ = self.infer_type_core(rhs_k, true, 0)?;
-                }
-                Ok(())
-            }
+            } => self.check_rec_decl(decl, ty_k, &allowed_lps),
         }
     }
 }
@@ -3347,9 +5589,10 @@ pub fn check_export_dag_kernel(
 mod tests {
     use super::*;
     use crate::option_b_dag::{
-        ByteListLayout, NoStdOptionBBinding, OptionBNoStdExpectedDef,
+        audit_option_b_export_nostd, ByteListLayout, NoStdOptionBBinding, OptionBNoStdExpectedDef,
         OptionBNoStdExpectedDefValue, OptionBNoStdExprAst, E_NOSTD_OPTB_ARTIFACT_HASH_MISMATCH,
-        E_NOSTD_OPTB_FORBIDDEN_AXIOM, E_NOSTD_OPTB_STMT_MISMATCH, E_NOSTD_OPTB_UNBOUND_CONST,
+        E_NOSTD_OPTB_FORBIDDEN_AXIOM, E_NOSTD_OPTB_INVALID_NAT_LIT, E_NOSTD_OPTB_STMT_MISMATCH,
+        E_NOSTD_OPTB_UNBOUND_CONST,
     };
     use crate::ports::{NoStdLeanKernel, ProofKernelPort, NOSTD_LEAN_KERNEL_ID};
     use std::path::PathBuf;
@@ -3749,5 +5992,472 @@ theorem master_verified_thm : List.length artifact_bytes = expected_len_def := b
         let err_np = check_export_dag_kernel(&np_dag, "bad_type_thm", &limits)
             .expect_err("non-Prop theorem must fail closed");
         assert_eq!(err_np.code, E_KERNEL_THEOREM_NOT_PROP);
+    }
+
+    #[test]
+    fn p0_1_forged_quot_and_ctor_false_rejected() {
+        // Reproduce exact gate-zposix #117 P0 #1 PoCs:
+        // Compile a real Lean 4.35 module proving `List.length [0xcc, 0xcc, 0xcc, 0xcc] = 999999`
+        // via `axiom fakeAx : False`, then rewrite `fakeAx`'s declaration line to:
+        //   (a) forged `"quot"` (`"kind":"type"`) `fakeAx : False`
+        //   (b) forged `"ctor"` (`"induct":<False>,"cidx":0,"numParams":0,"numFields":0`) `fakeAx : False`
+        // Both MUST fail closed in BOTH `NoStdLeanKernel::verify_option_b_export` AND `check_export_dag_kernel`!
+        let lean_src = r#"
+axiom fakeAx : False
+
+def artifact_bytes : List UInt8 := [0xcc, 0xcc, 0xcc, 0xcc]
+
+def expected_len_def : Nat := 999999
+
+theorem master_verified_thm : List.length artifact_bytes = expected_len_def :=
+  False.elim fakeAx
+"#;
+        let ndjson = compile_and_export_lean435(
+            "p0-1-forged",
+            "P01Forged",
+            lean_src,
+            &["master_verified_thm", "artifact_bytes", "expected_len_def"],
+        );
+        let base_dag = ExportDag::parse_ndjson(&ndjson, 16 * 1024 * 1024).expect("parse base dag");
+        let fake_ax_decl = base_dag.get_decl_by_str("fakeAx").expect("fakeAx decl");
+        let false_type_expr = fake_ax_decl.type_expr;
+        let ndjson_str = core::str::from_utf8(&ndjson).expect("utf8");
+
+        // Locate the export name IDs for `fakeAx` and `False` from the NDJSON stream.
+        let mut fake_ax_export_id: Option<u64> = None;
+        let mut false_export_id: Option<u64> = None;
+        for line in ndjson_str.lines() {
+            if line.contains("\"str\":\"fakeAx\"") && line.contains("\"pre\":0") {
+                if let Some(after) = line.strip_prefix("{\"in\":") {
+                    if let Some(num_str) = after.split(',').next() {
+                        fake_ax_export_id = num_str.parse::<u64>().ok();
+                    }
+                }
+            }
+            if line.contains("\"str\":\"False\"") && line.contains("\"pre\":0") {
+                if let Some(after) = line.strip_prefix("{\"in\":") {
+                    if let Some(num_str) = after.split(',').next() {
+                        false_export_id = num_str.parse::<u64>().ok();
+                    }
+                }
+            }
+        }
+        let fake_nid = fake_ax_export_id.expect("find fakeAx export id");
+        let false_nid = false_export_id.expect("find False export id");
+
+        let mut binding = build_consumer_binding(&base_dag, &[0xcc, 0xcc, 0xcc, 0xcc]);
+        binding.expected_defs[1].expected = OptionBNoStdExpectedDefValue::ExactDefValueAst(
+            OptionBNoStdExprAst::app_chain(
+                OptionBNoStdExprAst::Const("OfNat.ofNat".to_string()),
+                vec![
+                    OptionBNoStdExprAst::Const("Nat".to_string()),
+                    OptionBNoStdExprAst::NatVal("999999".to_string()),
+                    OptionBNoStdExprAst::app(
+                        OptionBNoStdExprAst::Const("instOfNatNat".to_string()),
+                        OptionBNoStdExprAst::NatVal("999999".to_string()),
+                    ),
+                ],
+            ),
+        );
+        let kernel = NoStdLeanKernel::new();
+        let limits = KernelCheckLimits::default_nostd();
+
+        let axiom_needle = format!(
+            "{{\"axiom\":{{\"isUnsafe\":false,\"levelParams\":[],\"name\":{fake_nid},\"type\":{false_type_expr}}}}}"
+        );
+        assert!(
+            ndjson_str.contains(&axiom_needle),
+            "expected fakeAx axiom line `{axiom_needle}` in export"
+        );
+
+        // (a) Forged `"quot"` `fakeAx : False`
+        let forged_quot_line = format!(
+            "{{\"quot\":{{\"kind\":\"type\",\"levelParams\":[],\"name\":{fake_nid},\"type\":{false_type_expr}}}}}"
+        );
+        let forged_quot_ndjson = ndjson_str.replacen(&axiom_needle, &forged_quot_line, 1);
+        assert!(
+            kernel
+                .verify_option_b_export(forged_quot_ndjson.as_bytes(), &binding, &limits)
+                .is_err(),
+            "P0 #1a: forged quot fakeAx : False MUST be rejected by verify_option_b_export"
+        );
+        let forged_quot_dag =
+            ExportDag::parse_ndjson(forged_quot_ndjson.as_bytes(), 16 * 1024 * 1024)
+                .expect("parse forged quot dag");
+        let err_quot = check_export_dag_kernel(&forged_quot_dag, "master_verified_thm", &limits)
+            .expect_err("P0 #1a: forged quot fakeAx : False MUST fail kernel check");
+        assert_eq!(err_quot.code, E_KERNEL_INVALID_QUOT);
+
+        // (b) Forged `"ctor"` `fakeAx : False`
+        let forged_ctor_line = format!(
+            "{{\"ctor\":{{\"cidx\":0,\"induct\":{false_nid},\"isUnsafe\":false,\"levelParams\":[],\"name\":{fake_nid},\"numFields\":0,\"numParams\":0,\"type\":{false_type_expr}}}}}"
+        );
+        let forged_ctor_ndjson = ndjson_str.replacen(&axiom_needle, &forged_ctor_line, 1);
+        assert!(
+            kernel
+                .verify_option_b_export(forged_ctor_ndjson.as_bytes(), &binding, &limits)
+                .is_err(),
+            "P0 #1b: forged ctor fakeAx : False MUST be rejected by verify_option_b_export"
+        );
+        let forged_ctor_dag =
+            ExportDag::parse_ndjson(forged_ctor_ndjson.as_bytes(), 16 * 1024 * 1024)
+                .expect("parse forged ctor dag");
+        let err_ctor = check_export_dag_kernel(&forged_ctor_dag, "master_verified_thm", &limits)
+            .expect_err("P0 #1b: forged ctor fakeAx : False MUST fail kernel check");
+        assert_eq!(err_ctor.code, E_KERNEL_INVALID_CTOR);
+
+        // (c) Forged non-strictly-positive inductive `Bad | mk : (Bad -> False) -> Bad`
+        let non_pos_ndjson = concat!(
+            "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
+            "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"False\"}}\n",
+            "{\"in\":2,\"str\":{\"pre\":1,\"str\":\"rec\"}}\n",
+            "{\"in\":3,\"str\":{\"pre\":0,\"str\":\"u\"}}\n",
+            "{\"in\":4,\"str\":{\"pre\":0,\"str\":\"Bad\"}}\n",
+            "{\"in\":5,\"str\":{\"pre\":4,\"str\":\"mk\"}}\n",
+            "{\"in\":6,\"str\":{\"pre\":4,\"str\":\"rec\"}}\n",
+            "{\"in\":7,\"str\":{\"pre\":0,\"str\":\"x\"}}\n",
+            "{\"il\":1,\"succ\":0}\n",
+            "{\"il\":2,\"param\":3}\n",
+            "{\"ie\":0,\"sort\":0}\n",
+            "{\"ie\":1,\"sort\":1}\n",
+            "{\"ie\":2,\"const\":{\"name\":1,\"us\":[]}}\n",
+            "{\"ie\":3,\"const\":{\"name\":4,\"us\":[]}}\n",
+            "{\"ie\":4,\"forallE\":{\"binderInfo\":\"default\",\"body\":2,\"name\":7,\"type\":3}}\n",
+            "{\"ie\":5,\"forallE\":{\"binderInfo\":\"default\",\"body\":3,\"name\":7,\"type\":4}}\n",
+            "{\"ie\":6,\"sort\":2}\n",
+            "{\"ie\":7,\"bvar\":0}\n",
+            "{\"ie\":8,\"bvar\":1}\n",
+            "{\"ie\":9,\"forallE\":{\"binderInfo\":\"default\",\"body\":6,\"name\":7,\"type\":2}}\n",
+            "{\"ie\":10,\"app\":{\"arg\":7,\"fn\":8}}\n",
+            "{\"ie\":11,\"forallE\":{\"binderInfo\":\"default\",\"body\":10,\"name\":7,\"type\":2}}\n",
+            "{\"ie\":12,\"forallE\":{\"binderInfo\":\"default\",\"body\":11,\"name\":7,\"type\":9}}\n",
+            "{\"inductive\":{\"ctors\":[],\"recs\":[{\"all\":[1],\"isUnsafe\":false,\"k\":false,\"levelParams\":[3],\"name\":2,\"numIndices\":0,\"numMinors\":0,\"numMotives\":1,\"numParams\":0,\"rules\":[],\"type\":12}],\"types\":[{\"all\":[1],\"ctors\":[],\"isRec\":false,\"isReflexive\":false,\"isUnsafe\":false,\"levelParams\":[],\"name\":1,\"numIndices\":0,\"numNested\":0,\"numParams\":0,\"type\":0}]}}\n",
+            "{\"inductive\":{\"ctors\":[{\"cidx\":0,\"induct\":4,\"isUnsafe\":false,\"levelParams\":[],\"name\":5,\"numFields\":1,\"numParams\":0,\"type\":5}],\"recs\":[],\"types\":[{\"all\":[4],\"ctors\":[5],\"isRec\":true,\"isReflexive\":false,\"isUnsafe\":false,\"levelParams\":[],\"name\":4,\"numIndices\":0,\"numNested\":0,\"numParams\":0,\"type\":1}]}}\n"
+        );
+        let non_pos_dag = ExportDag::parse_ndjson(non_pos_ndjson.as_bytes(), 1024 * 1024)
+            .expect("parse non-positive ind dag");
+        let err_pos = check_export_dag_kernel(&non_pos_dag, "Bad.mk", &limits)
+            .expect_err("non-strictly-positive constructor MUST fail closed");
+        assert_eq!(err_pos.code, E_KERNEL_INVALID_CTOR);
+
+        // (d) Forged Rec eliminating a 2-ctor Prop inductive into Sort u -> E_KERNEL_ILLEGAL_PROP_ELIM
+        let bad_prop_rec_ndjson = concat!(
+            "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
+            "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"TwoProp\"}}\n",
+            "{\"in\":2,\"str\":{\"pre\":1,\"str\":\"a\"}}\n",
+            "{\"in\":3,\"str\":{\"pre\":1,\"str\":\"b\"}}\n",
+            "{\"in\":4,\"str\":{\"pre\":1,\"str\":\"rec\"}}\n",
+            "{\"in\":5,\"str\":{\"pre\":0,\"str\":\"u\"}}\n",
+            "{\"in\":6,\"str\":{\"pre\":0,\"str\":\"x\"}}\n",
+            "{\"il\":1,\"param\":5}\n",
+            "{\"ie\":0,\"sort\":0}\n",
+            "{\"ie\":1,\"sort\":1}\n",
+            "{\"ie\":2,\"const\":{\"name\":1,\"us\":[]}}\n",
+            "{\"ie\":3,\"const\":{\"name\":2,\"us\":[]}}\n",
+            "{\"ie\":4,\"const\":{\"name\":3,\"us\":[]}}\n",
+            "{\"ie\":5,\"forallE\":{\"binderInfo\":\"default\",\"body\":1,\"name\":6,\"type\":2}}\n",
+            "{\"ie\":6,\"bvar\":0}\n",
+            "{\"ie\":7,\"bvar\":1}\n",
+            "{\"ie\":8,\"bvar\":2}\n",
+            "{\"ie\":9,\"bvar\":3}\n",
+            "{\"ie\":10,\"app\":{\"arg\":3,\"fn\":6}}\n",
+            "{\"ie\":11,\"app\":{\"arg\":4,\"fn\":7}}\n",
+            "{\"ie\":12,\"app\":{\"arg\":6,\"fn\":9}}\n",
+            "{\"ie\":13,\"forallE\":{\"binderInfo\":\"default\",\"body\":12,\"name\":6,\"type\":2}}\n",
+            "{\"ie\":14,\"forallE\":{\"binderInfo\":\"default\",\"body\":13,\"name\":6,\"type\":11}}\n",
+            "{\"ie\":15,\"forallE\":{\"binderInfo\":\"default\",\"body\":14,\"name\":6,\"type\":10}}\n",
+            "{\"ie\":16,\"forallE\":{\"binderInfo\":\"default\",\"body\":15,\"name\":6,\"type\":5}}\n",
+            "{\"ie\":17,\"lam\":{\"binderInfo\":\"default\",\"body\":7,\"name\":6,\"type\":11}}\n",
+            "{\"ie\":18,\"lam\":{\"binderInfo\":\"default\",\"body\":17,\"name\":6,\"type\":10}}\n",
+            "{\"ie\":19,\"lam\":{\"binderInfo\":\"default\",\"body\":18,\"name\":6,\"type\":5}}\n",
+            "{\"ie\":20,\"lam\":{\"binderInfo\":\"default\",\"body\":6,\"name\":6,\"type\":11}}\n",
+            "{\"ie\":21,\"lam\":{\"binderInfo\":\"default\",\"body\":20,\"name\":6,\"type\":10}}\n",
+            "{\"ie\":22,\"lam\":{\"binderInfo\":\"default\",\"body\":21,\"name\":6,\"type\":5}}\n",
+            "{\"inductive\":{\"ctors\":[{\"cidx\":0,\"induct\":1,\"isUnsafe\":false,\"levelParams\":[],\"name\":2,\"numFields\":0,\"numParams\":0,\"type\":2},{\"cidx\":1,\"induct\":1,\"isUnsafe\":false,\"levelParams\":[],\"name\":3,\"numFields\":0,\"numParams\":0,\"type\":2}],\"recs\":[{\"all\":[1],\"isUnsafe\":false,\"k\":false,\"levelParams\":[5],\"name\":4,\"numIndices\":0,\"numMinors\":2,\"numMotives\":1,\"numParams\":0,\"rules\":[{\"ctor\":2,\"nfields\":0,\"rhs\":19},{\"ctor\":3,\"nfields\":0,\"rhs\":22}],\"type\":16}],\"types\":[{\"all\":[1],\"ctors\":[2,3],\"isRec\":false,\"isReflexive\":false,\"isUnsafe\":false,\"levelParams\":[],\"name\":1,\"numIndices\":0,\"numNested\":0,\"numParams\":0,\"type\":0}]}}\n"
+        );
+        let bad_rec_dag = ExportDag::parse_ndjson(bad_prop_rec_ndjson.as_bytes(), 1024 * 1024)
+            .expect("parse bad prop rec dag");
+        let err_elim = check_export_dag_kernel(&bad_rec_dag, "TwoProp.rec", &limits)
+            .expect_err("large elimination out of 2-ctor Prop inductive MUST fail closed");
+        assert_eq!(err_elim.code, E_KERNEL_ILLEGAL_PROP_ELIM);
+    }
+
+    #[test]
+    fn p0_2_leading_zero_natval_00_rejected() {
+        // Reproduce exact gate-zposix #117 P0 #2 PoC: `"natVal":"00"` MUST fail closed in BOTH
+        // `audit_option_b_export_nostd` AND `check_export_dag_kernel`!
+        let lean_src = r#"
+theorem nat42_check : Nat.beq 42 Nat.zero = false := rfl
+"#;
+        let ndjson = compile_and_export_lean435(
+            "p0-2-nat00",
+            "P02Nat00",
+            lean_src,
+            &["nat42_check"],
+        );
+        let clean_dag = ExportDag::parse_ndjson(&ndjson, 16 * 1024 * 1024).expect("parse clean dag");
+        let ndjson_str = core::str::from_utf8(&ndjson).expect("utf8");
+        assert!(
+            ndjson_str.contains("\"natVal\":\"42\""),
+            "expected natVal 42 in export"
+        );
+        let poisoned_ndjson = ndjson_str.replacen("\"natVal\":\"42\"", "\"natVal\":\"00\"", 1);
+
+        let binding = NoStdOptionBBinding {
+            theorem_name: "nat42_check".to_string(),
+            expected_statement: OptionBNoStdExprAst::Const("True".to_string()),
+            expected_defs: Vec::new(),
+            pinned_base_decls: BTreeMap::new(),
+            protected_namespaces: Vec::new(),
+            max_export_bytes: 16 * 1024 * 1024,
+        };
+
+        // 1. `audit_option_b_export_nostd` rejects `"natVal":"00"` fail-closed.
+        let err_audit = audit_option_b_export_nostd(poisoned_ndjson.as_bytes(), &binding)
+            .expect_err("P0 #2: leading-zero natVal \"00\" MUST fail audit_option_b_export_nostd");
+        assert_eq!(err_audit.code, E_NOSTD_OPTB_INVALID_NAT_LIT);
+
+        // 2. `NoStdLeanKernel::verify_option_b_export` rejects `"natVal":"00"` fail-closed.
+        let kernel = NoStdLeanKernel::new();
+        let limits = KernelCheckLimits::default_nostd();
+        let err_port = kernel
+            .verify_option_b_export(poisoned_ndjson.as_bytes(), &binding, &limits)
+            .expect_err("P0 #2: leading-zero natVal \"00\" MUST fail verify_option_b_export");
+        assert_eq!(err_port.code(), E_NOSTD_OPTB_INVALID_NAT_LIT);
+
+        // 3. `check_export_dag_kernel` independently rejects non-canonical `NatVal("00")` fail-closed.
+        let mut mutated_dag = clean_dag;
+        let nat_expr_id = mutated_dag
+            .debug_find_first_nat_lit_expr_id()
+            .expect("find NatVal expr in clean dag");
+        assert!(mutated_dag.debug_override_nat_lit(nat_expr_id, "00".to_string()));
+        let err_kernel = check_export_dag_kernel(&mutated_dag, "nat42_check", &limits)
+            .expect_err("P0 #2: leading-zero NatVal(\"00\") MUST fail check_export_dag_kernel");
+        assert_eq!(err_kernel.code, E_KERNEL_INVALID_NAT_LIT);
+
+        // 4. Direct decimal helper guards.
+        assert_eq!(parse_nat_u128("00"), None);
+        assert_eq!(parse_nat_u128("01"), None);
+        assert_eq!(parse_nat_u128("0"), Some(0));
+        assert_eq!(dec_decimal_str("00"), None);
+        assert_eq!(dec_decimal_str("0"), None);
+        assert_eq!(dec_decimal_str("1"), Some("0".to_string()));
+    }
+
+    #[test]
+    fn p0_3_shadowed_nat_add_999_cannot_prove_false() {
+        // Reproduce exact gate-zposix #117 P0 #3 PoC:
+        // Shadow `def Nat.add (_ _ : Nat) : Nat := 999` and attempt to prove `False` by exploiting
+        // `Nat.add 0 0 = 0` (old unpinned builtin) vs `Nat.add 0 = fun _ => 999` (eta unfolding).
+        // With cryptographic Lean 4.35 Merkle pinning on `Nat` + `Nat.*`, shadowed `Nat.add` MUST
+        // NOT trigger `try_reduce_nat_builtin` and MUST fail closed with `E_KERNEL_TYPE_MISMATCH`!
+        let lean_src = r#"
+def shadowedAdd (_ _ : Nat) : Nat := 999
+
+axiom spoofEqZero : shadowedAdd 0 0 = 0
+
+theorem nat_add_bug : False := by
+  have h1 : shadowedAdd 0 0 = 0 := spoofEqZero
+  have h2 : shadowedAdd 0 = (fun _ => 999) := Eq.refl (fun _ => 999)
+  have h3 : shadowedAdd 0 0 = 999 := congrFun h2 0
+  have h4 : (999 : Nat) = 0 := Eq.trans (Eq.symm h3) h1
+  exact Nat.noConfusion h4
+
+theorem real_nat_refl : Eq (Nat.zero) (Nat.zero) := Eq.refl Nat.zero
+"#;
+        let ndjson = compile_and_export_lean435(
+            "p0-3-nat-add-shadow",
+            "P03NatAddShadow",
+            lean_src,
+            &["real_nat_refl", "nat_add_bug"],
+        );
+        let base_dag = ExportDag::parse_ndjson(&ndjson, 16 * 1024 * 1024).expect("parse base");
+        let ndjson_str = core::str::from_utf8(&ndjson).expect("utf8");
+
+        // Find export IDs for `Nat`, `shadowedAdd`, `spoofEqZero`, and `Eq.refl Nat.zero`.
+        let mut nat_nid: Option<u64> = None;
+        let mut shadowed_nid: Option<u64> = None;
+        let mut spoof_nid: Option<u64> = None;
+        let mut spoof_const_eid: Option<u64> = None;
+        for line in ndjson_str.lines() {
+            if line.contains("\"str\":\"Nat\"") && line.contains("\"pre\":0") {
+                if let Some(num_str) = line.strip_prefix("{\"in\":").and_then(|s| s.split(',').next()) {
+                    nat_nid = num_str.parse::<u64>().ok();
+                }
+            }
+            if line.contains("\"str\":\"shadowedAdd\"") && line.contains("\"pre\":0") {
+                if let Some(num_str) = line.strip_prefix("{\"in\":").and_then(|s| s.split(',').next()) {
+                    shadowed_nid = num_str.parse::<u64>().ok();
+                }
+            }
+            if line.contains("\"str\":\"spoofEqZero\"") && line.contains("\"pre\":0") {
+                if let Some(num_str) = line.strip_prefix("{\"in\":").and_then(|s| s.split(',').next()) {
+                    spoof_nid = num_str.parse::<u64>().ok();
+                }
+            }
+        }
+        let nat_nid = nat_nid.expect("find Nat export id");
+        let shadowed_nid = shadowed_nid.expect("find shadowedAdd export id");
+        let spoof_nid = spoof_nid.expect("find spoofEqZero export id");
+
+        let refl_zero_eid = base_dag
+            .get_decl_by_str("real_nat_refl")
+            .expect("real_nat_refl decl")
+            .value_expr
+            .expect("Eq.refl Nat.zero expr id");
+
+        let spoof_name_pat = format!("\"name\":{spoof_nid},");
+        let spoof_name_end = format!("\"name\":{spoof_nid}}}");
+        let mut spoof_expr_line_old: Option<String> = None;
+        for line in ndjson_str.lines() {
+            if line.contains("\"ie\":")
+                && line.contains("\"const\":")
+                && (line.contains(&spoof_name_pat) || line.contains(&spoof_name_end))
+            {
+                if let Some(after_ie) = line.split("\"ie\":").nth(1) {
+                    let num_str: String = after_ie
+                        .chars()
+                        .take_while(|c| c.is_ascii_digit())
+                        .collect();
+                    spoof_const_eid = num_str.parse::<u64>().ok();
+                    spoof_expr_line_old = Some(line.to_string());
+                }
+            }
+        }
+        let spoof_const_eid = spoof_const_eid.unwrap_or_else(|| {
+            panic!("find spoofEqZero const expr id (spoof_nid={spoof_nid})")
+        });
+        let spoof_expr_line_old = spoof_expr_line_old.expect("old spoof expr line");
+
+        // Rewrite:
+        // 1. Rename `shadowedAdd` -> `Nat.add` (`{"in":shadowed_nid,"str":{"pre":nat_nid,"str":"add"}}`)
+        // 2. Replace `spoofEqZero` const expr with `mdata` pointing to `Eq.refl Nat.zero` (so proof term
+        //    attempts `h1 : Nat.add 0 0 = 0 := Eq.refl Nat.zero` with ZERO axioms!)
+        // 3. Drop the `spoofEqZero` axiom declaration line.
+        let mut rewritten: Vec<String> = Vec::new();
+        let old_name_line = format!(
+            "{{\"in\":{shadowed_nid},\"str\":{{\"pre\":0,\"str\":\"shadowedAdd\"}}}}"
+        );
+        let new_name_line = format!(
+            "{{\"in\":{shadowed_nid},\"str\":{{\"pre\":{nat_nid},\"str\":\"add\"}}}}"
+        );
+        let new_spoof_expr_line = format!(
+            "{{\"ie\":{spoof_const_eid},\"mdata\":{{\"data\":{{}},\"expr\":{refl_zero_eid}}}}}"
+        );
+        let spoof_ax_frag = format!("\"name\":{spoof_nid},");
+        let mut renamed = false;
+        let mut replaced_expr = false;
+        let mut dropped_ax = false;
+        for line in ndjson_str.lines() {
+            if line == old_name_line {
+                rewritten.push(new_name_line.clone());
+                renamed = true;
+            } else if line == spoof_expr_line_old {
+                rewritten.push(new_spoof_expr_line.clone());
+                replaced_expr = true;
+            } else if line.contains("\"axiom\":") && line.contains(&spoof_ax_frag) {
+                dropped_ax = true;
+            } else {
+                rewritten.push(line.to_string());
+            }
+        }
+        assert!(renamed && replaced_expr && dropped_ax, "rewrite PoC lines");
+
+        let poc_ndjson = rewritten.join("\n");
+        let poc_dag = ExportDag::parse_ndjson(poc_ndjson.as_bytes(), 16 * 1024 * 1024)
+            .expect("parse shadowed Nat.add PoC DAG");
+        assert!(
+            poc_dag.axioms().is_empty(),
+            "PoC DAG uses zero axioms (pure shadowed Nat.add)"
+        );
+        let limits = KernelCheckLimits::default_nostd();
+        let err = check_export_dag_kernel(&poc_dag, "nat_add_bug", &limits)
+            .expect_err("P0 #3: shadowed `def Nat.add := 999` MUST NOT prove False");
+        assert_eq!(err.code, E_KERNEL_TYPE_MISMATCH);
+
+        // Positive check: genuine pinned Lean 4.35 `Nat.{add,sub,mul,div,mod,pow,beq,ble}` all pass!
+        let real_nat_src = r#"
+theorem all_real_nat_ops :
+    (Nat.add 100 234 = 334) ∧ (Nat.sub 50 17 = 33) ∧ (Nat.mul 12 13 = 156) ∧
+    (Nat.div 100 7 = 14) ∧ (Nat.mod 100 7 = 2) ∧ (Nat.pow 2 10 = 1024) ∧
+    (Nat.beq 42 42 = true) ∧ (Nat.ble 10 20 = true) :=
+  ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+"#;
+        let real_nd = compile_and_export_lean435(
+            "p0-3-real-nat-ops",
+            "P03RealNatOps",
+            real_nat_src,
+            &["all_real_nat_ops"],
+        );
+        let real_dag =
+            ExportDag::parse_ndjson(&real_nd, 16 * 1024 * 1024).expect("parse real nat ops");
+        let report = check_export_dag_kernel(&real_dag, "all_real_nat_ops", &limits)
+            .expect("genuine pinned Lean 4.35 Nat.* ops MUST pass fast-path kernel check");
+        assert!(report.axioms_used().is_empty());
+    }
+
+    #[test]
+    fn p2_1_proj_prop_prior_field_and_universe_arity_rejected() {
+        // 1. P2 #1a: `Proj(Exists, 1, e)` projects a Prop field across a NON-Prop prior field `w : α`
+        //    of the Prop structure `Exists` -> MUST fail closed with `E_KERNEL_ILLEGAL_PROP_ELIM`!
+        let lean_src = r#"
+theorem ex_base (h : Exists (fun n : Nat => n = 0)) : True := trivial
+"#;
+        let ndjson = compile_and_export_lean435(
+            "p2-1-proj",
+            "P21Proj",
+            lean_src,
+            &["ex_base"],
+        );
+        let base_dag = ExportDag::parse_ndjson(&ndjson, 16 * 1024 * 1024).expect("parse base");
+        let ndjson_str = core::str::from_utf8(&ndjson).expect("utf8");
+
+        let mut exists_nid: Option<u64> = None;
+        for line in ndjson_str.lines() {
+            if line.contains("\"str\":\"Exists\"") && line.contains("\"pre\":0") {
+                if let Some(num_str) = line.strip_prefix("{\"in\":").and_then(|s| s.split(',').next()) {
+                    exists_nid = num_str.parse::<u64>().ok();
+                }
+            }
+        }
+        let exists_nid = exists_nid.expect("find Exists export id");
+        let ex_base_decl = base_dag.get_decl_by_str("ex_base").expect("ex_base decl");
+        // Extract domain `Exists (fun n : Nat => n = 0)` from `ex_base : Exists ... -> True`
+        let ExportExpr::ForallE {
+            binder_name: _,
+            binder_info: _,
+            ty: exists_ty_eid,
+            body: _,
+        } = *base_dag.get_expr(ex_base_decl.type_expr).expect("ex_base ty")
+        else {
+            panic!("expected ForallE for ex_base");
+        };
+
+        // Append `bad_proj_thm : ∀ (h : Exists (fun n : Nat => n = 0)), Proj(Exists, 0, h) = 0 := fun h => Proj(Exists, 1, h)`
+        // Even simpler: `bad_proj_def : ∀ (h : Exists ...), (fun _ : Nat => True) 0 := fun h => let _ := Proj(Exists, 1, h); True.intro`
+        // Better: infer type of `fun (h : Exists ...) => Proj(Exists, 1, h)` directly in a `def` whose type doesn't matter because `infer_type_core` checks `Proj(Exists, 1, h)` BEFORE checking equality!
+        let bad_proj_ndjson = format!(
+            "{ndjson_str}\n\
+{{\"in\":999801,\"str\":{{\"pre\":0,\"str\":\"bad_proj_def\"}}}}\n\
+{{\"ie\":999801,\"bvar\":0}}\n\
+{{\"ie\":999802,\"proj\":{{\"idx\":1,\"struct\":999801,\"typeName\":{exists_nid}}}}}\n\
+{{\"ie\":999803,\"lam\":{{\"binderInfo\":\"default\",\"body\":999802,\"name\":999801,\"type\":{exists_ty_eid}}}}}\n\
+{{\"def\":{{\"hints\":\"abbrev\",\"levelParams\":[],\"name\":999801,\"safety\":\"safe\",\"type\":{},\"value\":999803}}}}\n",
+            ex_base_decl.type_expr
+        );
+        let bad_proj_dag = ExportDag::parse_ndjson(bad_proj_ndjson.as_bytes(), 16 * 1024 * 1024)
+            .expect("parse bad proj dag");
+        let limits = KernelCheckLimits::default_nostd();
+        let err_proj = check_export_dag_kernel(&bad_proj_dag, "bad_proj_def", &limits)
+            .expect_err("P2 #1a: Proj(Exists, 1, h) across non-Prop field 0 MUST fail closed");
+        assert_eq!(err_proj.code, E_KERNEL_ILLEGAL_PROP_ELIM);
+
+        // 2. P2 #1b: Universe arity mismatch in `inst_levels` MUST fail closed with `E_KERNEL_UNIVERSE_ARITY_MISMATCH`.
+        let mut lvl_arena = KLevelArena::new(64);
+        let p0 = lvl_arena.alloc(KLevel::Param(1)).expect("param 1");
+        let err_arity = lvl_arena
+            .inst_levels(p0, &[1, 2], &[KLevelId(0)], 0)
+            .expect_err("P2 #1b: inst_levels arity mismatch MUST fail closed");
+        assert_eq!(err_arity.code, E_KERNEL_UNIVERSE_ARITY_MISMATCH);
     }
 }

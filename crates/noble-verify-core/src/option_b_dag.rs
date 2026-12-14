@@ -64,6 +64,8 @@ pub const MAX_NOSTD_DECODED_ARTIFACT_BYTES: usize = 1024 * 1024;
 
 /// Denial code: malformed NDJSON, duplicate index, dangling ref, unsafe decl, or budget exceeded.
 pub const E_NOSTD_OPTB_PARSE_INVALID: &str = "E_NOSTD_OPTB_PARSE_INVALID";
+/// Denial code: non-canonical or malformed `natVal` decimal literal (empty, non-digit, or leading zero).
+pub const E_NOSTD_OPTB_INVALID_NAT_LIT: &str = "E_NOSTD_OPTB_INVALID_NAT_LIT";
 /// Denial code: export declares a forbidden axiom (e.g. `sorryAx`, `Lean.ofReduceBool`, `Lean.trustCompiler`).
 pub const E_NOSTD_OPTB_FORBIDDEN_AXIOM: &str = "E_NOSTD_OPTB_FORBIDDEN_AXIOM";
 /// Denial code: required target theorem is absent or universe-polymorphic.
@@ -99,6 +101,12 @@ impl fmt::Display for OptionBNoStdError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}: {}", self.code, self.message)
     }
+}
+
+pub(crate) fn is_canonical_decimal_nat(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes().all(|b| b.is_ascii_digit())
+        && !(s.len() > 1 && s.starts_with('0'))
 }
 
 fn encode_hex32(bytes: &[u8; 32]) -> String {
@@ -1969,10 +1977,13 @@ impl ExportDag {
                     h.update(&(s.len() as u64).to_le_bytes());
                     h.update(s.as_bytes());
                     let lit = if key == "natVal" {
-                        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
-                            return Err(inv(format!(
-                                "invalid natVal literal `{s}` at line {line_no}"
-                            )));
+                        if !is_canonical_decimal_nat(&s) {
+                            return Err(OptionBNoStdError::new(
+                                E_NOSTD_OPTB_INVALID_NAT_LIT,
+                                format!(
+                                    "non-canonical or invalid natVal literal `{s}` at line {line_no}"
+                                ),
+                            ));
                         }
                         ExportLit::NatVal(s)
                     } else {
@@ -2307,6 +2318,24 @@ impl ExportDag {
 
     pub fn get_expr(&self, id: u64) -> Option<&ExportExpr> {
         self.exprs.get(&id).map(|r| &r.expr)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn debug_override_nat_lit(&mut self, expr_id: u64, raw: String) -> bool {
+        if let Some(rec) = self.exprs.get_mut(&expr_id) {
+            rec.expr = ExportExpr::Lit(ExportLit::NatVal(raw));
+            true
+        } else {
+            false
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn debug_find_first_nat_lit_expr_id(&self) -> Option<u64> {
+        self.exprs.iter().find_map(|(&id, rec)| match rec.expr {
+            ExportExpr::Lit(ExportLit::NatVal(_)) => Some(id),
+            _ => None,
+        })
     }
 
     pub fn expr_merkle_digest(&self, id: u64) -> Result<[u8; 32], OptionBNoStdError> {
@@ -3579,6 +3608,337 @@ pub fn audit_option_b_export_nostd(
         }
     }
 
+    // 3b. Structural validation of Quot/Ind/Ctor/Rec declarations (fail-closed against forged decls).
+    for decl in dag.decls.values() {
+        let ExportDecl {
+            name: decl_name,
+            kind: _,
+            ref level_params,
+            type_expr: _,
+            value_expr,
+            ref detail,
+        } = *decl;
+        match detail {
+            ExportDeclDetail::Quot { quot_kind } => {
+                if value_expr.is_some() {
+                    return Err(OptionBNoStdError::new(
+                        E_NOSTD_OPTB_PARSE_INVALID,
+                        format!(
+                            "quot declaration `{}` unexpectedly carries a value expression",
+                            dag.names.display(decl_name)
+                        ),
+                    ));
+                }
+                let valid_quot = match quot_kind {
+                    QuotKind::Type => {
+                        dag.names.matches_dotted_str(decl_name, "Quot") && level_params.len() == 1
+                    }
+                    QuotKind::Ctor => {
+                        dag.names.matches_dotted_str(decl_name, "Quot.mk")
+                            && level_params.len() == 1
+                    }
+                    QuotKind::Lift => {
+                        dag.names.matches_dotted_str(decl_name, "Quot.lift")
+                            && level_params.len() == 2
+                    }
+                    QuotKind::Ind => {
+                        dag.names.matches_dotted_str(decl_name, "Quot.ind")
+                            && level_params.len() == 1
+                    }
+                };
+                if !valid_quot {
+                    return Err(OptionBNoStdError::new(
+                        E_NOSTD_OPTB_PARSE_INVALID,
+                        format!(
+                            "forged or non-standard quot declaration `{}` (kind={quot_kind:?}, levelParams={})",
+                            dag.names.display(decl_name),
+                            level_params.len()
+                        ),
+                    ));
+                }
+            }
+            ExportDeclDetail::Ind {
+                num_params,
+                num_indices: _,
+                all,
+                ctors,
+                is_rec: _,
+                is_reflexive: _,
+                num_nested,
+            } => {
+                if value_expr.is_some() || *num_nested != 0 {
+                    return Err(OptionBNoStdError::new(
+                        E_NOSTD_OPTB_PARSE_INVALID,
+                        format!(
+                            "invalid inductive declaration `{}` (value_expr or unsupported nested inductive)",
+                            dag.names.display(decl_name)
+                        ),
+                    ));
+                }
+                if all.is_empty() || !all.contains(&decl_name) {
+                    return Err(OptionBNoStdError::new(
+                        E_NOSTD_OPTB_PARSE_INVALID,
+                        format!(
+                            "inductive `{}` missing from its own `all` list",
+                            dag.names.display(decl_name)
+                        ),
+                    ));
+                }
+                for &sib in all {
+                    let Some(sdecl) = dag.decls.get(&sib) else {
+                        return Err(OptionBNoStdError::new(
+                            E_NOSTD_OPTB_PARSE_INVALID,
+                            format!(
+                                "inductive `{}` references missing mutual sibling `{}`",
+                                dag.names.display(decl_name),
+                                dag.names.display(sib)
+                            ),
+                        ));
+                    };
+                    let ExportDeclDetail::Ind {
+                        num_params: s_np,
+                        num_indices: _,
+                        all: ref s_all,
+                        ctors: _,
+                        is_rec: _,
+                        is_reflexive: _,
+                        num_nested: s_nested,
+                    } = sdecl.detail
+                    else {
+                        return Err(OptionBNoStdError::new(
+                            E_NOSTD_OPTB_PARSE_INVALID,
+                            format!(
+                                "inductive `{}` mutual sibling `{}` is not an inductive",
+                                dag.names.display(decl_name),
+                                dag.names.display(sib)
+                            ),
+                        ));
+                    };
+                    if sdecl.level_params != *level_params
+                        || s_np != *num_params
+                        || s_all != all
+                        || s_nested != 0
+                    {
+                        return Err(OptionBNoStdError::new(
+                            E_NOSTD_OPTB_PARSE_INVALID,
+                            format!(
+                                "inductive `{}` mutual sibling `{}` metadata mismatch",
+                                dag.names.display(decl_name),
+                                dag.names.display(sib)
+                            ),
+                        ));
+                    }
+                }
+                for (expected_cidx, &ctor_nm) in ctors.iter().enumerate() {
+                    let Some(cdecl) = dag.decls.get(&ctor_nm) else {
+                        return Err(OptionBNoStdError::new(
+                            E_NOSTD_OPTB_PARSE_INVALID,
+                            format!(
+                                "inductive `{}` references missing constructor `{}`",
+                                dag.names.display(decl_name),
+                                dag.names.display(ctor_nm)
+                            ),
+                        ));
+                    };
+                    let ExportDeclDetail::Ctor {
+                        induct: c_ind,
+                        cidx: c_cidx,
+                        num_params: c_np,
+                        num_fields: _,
+                    } = cdecl.detail
+                    else {
+                        return Err(OptionBNoStdError::new(
+                            E_NOSTD_OPTB_PARSE_INVALID,
+                            format!(
+                                "inductive `{}` constructor `{}` is not a Ctor",
+                                dag.names.display(decl_name),
+                                dag.names.display(ctor_nm)
+                            ),
+                        ));
+                    };
+                    if c_ind != decl_name
+                        || c_cidx != expected_cidx as u64
+                        || c_np != *num_params
+                        || cdecl.level_params != *level_params
+                    {
+                        return Err(OptionBNoStdError::new(
+                            E_NOSTD_OPTB_PARSE_INVALID,
+                            format!(
+                                "inductive `{}` constructor `{}` metadata mismatch",
+                                dag.names.display(decl_name),
+                                dag.names.display(ctor_nm)
+                            ),
+                        ));
+                    }
+                }
+            }
+            ExportDeclDetail::Ctor {
+                induct,
+                cidx,
+                num_params,
+                num_fields: _,
+            } => {
+                if value_expr.is_some() {
+                    return Err(OptionBNoStdError::new(
+                        E_NOSTD_OPTB_PARSE_INVALID,
+                        format!(
+                            "ctor `{}` unexpectedly carries a value expression",
+                            dag.names.display(decl_name)
+                        ),
+                    ));
+                }
+                let Some(idecl) = dag.decls.get(induct) else {
+                    return Err(OptionBNoStdError::new(
+                        E_NOSTD_OPTB_PARSE_INVALID,
+                        format!(
+                            "ctor `{}` references unknown inductive `{}`",
+                            dag.names.display(decl_name),
+                            dag.names.display(*induct)
+                        ),
+                    ));
+                };
+                let ExportDeclDetail::Ind {
+                    num_params: i_np,
+                    num_indices: _,
+                    all: _,
+                    ctors: ref i_ctors,
+                    is_rec: _,
+                    is_reflexive: _,
+                    num_nested: _,
+                } = idecl.detail
+                else {
+                    return Err(OptionBNoStdError::new(
+                        E_NOSTD_OPTB_PARSE_INVALID,
+                        format!(
+                            "ctor `{}` target `{}` is not an inductive",
+                            dag.names.display(decl_name),
+                            dag.names.display(*induct)
+                        ),
+                    ));
+                };
+                let cidx_usize = usize::try_from(*cidx).ok();
+                let listed = cidx_usize
+                    .and_then(|idx| i_ctors.get(idx))
+                    .is_some_and(|&listed_nm| listed_nm == decl_name);
+                if !listed || *num_params != i_np || *level_params != idecl.level_params {
+                    return Err(OptionBNoStdError::new(
+                        E_NOSTD_OPTB_PARSE_INVALID,
+                        format!(
+                            "forged or inconsistent ctor `{}` for inductive `{}`",
+                            dag.names.display(decl_name),
+                            dag.names.display(*induct)
+                        ),
+                    ));
+                }
+            }
+            ExportDeclDetail::Rec {
+                all,
+                num_params,
+                num_indices: _,
+                num_motives: _,
+                num_minors: _,
+                rules,
+                k: _,
+            } => {
+                if value_expr.is_some() || all.is_empty() {
+                    return Err(OptionBNoStdError::new(
+                        E_NOSTD_OPTB_PARSE_INVALID,
+                        format!(
+                            "invalid recursor `{}` (empty `all` or unexpected value)",
+                            dag.names.display(decl_name)
+                        ),
+                    ));
+                }
+                let Some(first_ind) = dag.decls.get(&all[0]) else {
+                    return Err(OptionBNoStdError::new(
+                        E_NOSTD_OPTB_PARSE_INVALID,
+                        format!(
+                            "recursor `{}` references missing inductive `{}`",
+                            dag.names.display(decl_name),
+                            dag.names.display(all[0])
+                        ),
+                    ));
+                };
+                let ExportDeclDetail::Ind {
+                    num_params: i_np,
+                    num_indices: _,
+                    all: ref i_all,
+                    ctors: _,
+                    is_rec: _,
+                    is_reflexive: _,
+                    num_nested: i_nested,
+                } = first_ind.detail
+                else {
+                    return Err(OptionBNoStdError::new(
+                        E_NOSTD_OPTB_PARSE_INVALID,
+                        format!(
+                            "recursor `{}` target `{}` is not an inductive",
+                            dag.names.display(decl_name),
+                            dag.names.display(all[0])
+                        ),
+                    ));
+                };
+                if *num_params != i_np || i_all != all || i_nested != 0 {
+                    return Err(OptionBNoStdError::new(
+                        E_NOSTD_OPTB_PARSE_INVALID,
+                        format!(
+                            "recursor `{}` disagrees with inductive `{}` metadata",
+                            dag.names.display(decl_name),
+                            dag.names.display(all[0])
+                        ),
+                    ));
+                }
+                for rule in rules {
+                    let ExportRecRule {
+                        ctor,
+                        nfields,
+                        rhs: _,
+                    } = *rule;
+                    let Some(cdecl) = dag.decls.get(&ctor) else {
+                        return Err(OptionBNoStdError::new(
+                            E_NOSTD_OPTB_PARSE_INVALID,
+                            format!(
+                                "recursor `{}` rule references missing ctor `{}`",
+                                dag.names.display(decl_name),
+                                dag.names.display(ctor)
+                            ),
+                        ));
+                    };
+                    let ExportDeclDetail::Ctor {
+                        induct: _,
+                        cidx: _,
+                        num_params: _,
+                        num_fields: c_nf,
+                    } = cdecl.detail
+                    else {
+                        return Err(OptionBNoStdError::new(
+                            E_NOSTD_OPTB_PARSE_INVALID,
+                            format!(
+                                "recursor `{}` rule target `{}` is not a ctor",
+                                dag.names.display(decl_name),
+                                dag.names.display(ctor)
+                            ),
+                        ));
+                    };
+                    if nfields != c_nf {
+                        return Err(OptionBNoStdError::new(
+                            E_NOSTD_OPTB_PARSE_INVALID,
+                            format!(
+                                "recursor `{}` rule `{}` nfields ({nfields}) != ctor num_fields ({c_nf})",
+                                dag.names.display(decl_name),
+                                dag.names.display(ctor)
+                            ),
+                        ));
+                    }
+                }
+            }
+            ExportDeclDetail::Axiom
+            | ExportDeclDetail::Def { hints: _ }
+            | ExportDeclDetail::Thm
+            | ExportDeclDetail::Opaque => {}
+        }
+    }
+
     // 4. Verify monomorphic target theorem presence & exact structural AST equality.
     let thm_key = dag.names.lookup_dotted(theorem_name).ok_or_else(|| {
         OptionBNoStdError::new(
@@ -3931,5 +4291,31 @@ theorem uses_all_three_axioms (p q : Prop) (h : p ↔ q)
         let err = audit_option_b_export_nostd(injected.as_bytes(), &binding)
             .expect_err("injected protected namespace decl must fail closed");
         assert_eq!(err.code, E_NOSTD_OPTB_BASE_DIGEST_MISMATCH);
+    }
+
+    #[test]
+    fn parser_rejects_leading_zero_natval_fail_closed() {
+        let bad_00 = concat!(
+            "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
+            "{\"ie\":0,\"natVal\":\"00\"}\n"
+        );
+        let err = ExportDag::parse_ndjson(bad_00.as_bytes(), 4096)
+            .expect_err("leading-zero natVal \"00\" must fail closed");
+        assert_eq!(err.code, E_NOSTD_OPTB_INVALID_NAT_LIT);
+
+        let bad_07 = concat!(
+            "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
+            "{\"ie\":0,\"natVal\":\"07\"}\n"
+        );
+        let err2 = ExportDag::parse_ndjson(bad_07.as_bytes(), 4096)
+            .expect_err("leading-zero natVal \"07\" must fail closed");
+        assert_eq!(err2.code, E_NOSTD_OPTB_INVALID_NAT_LIT);
+
+        let good_0 = concat!(
+            "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
+            "{\"ie\":0,\"natVal\":\"0\"}\n"
+        );
+        ExportDag::parse_ndjson(good_0.as_bytes(), 4096)
+            .expect("canonical natVal \"0\" must parse cleanly");
     }
 }
