@@ -7,12 +7,22 @@
 //! - `route-coverage`: Direct Rust port of `scripts/pcc-route-coverage.mjs` +
 //!   `scripts/pcc-route-binding.mjs` (`noble-pcc-route-coverage/v1`).
 //! - `mjs-ratchet`: Enforces the downward stop-adding ceiling on tracked `.mjs` files.
+//! - `tcb-footprint-report`: Machine-verified Option B TCB LOC footprint report (`v2`).
+//! - `check-tcb-rule-ledger`: Machine-verified TCB rule ledger, bedrock LOC firewall & `tcb.lock` gate.
+//! - `pcc-safety-diagnose`: Reflective safety-checker diagnostic evaluator.
+//! - `check-full-parser-refinement`: Full-parser compiled-byte execution & release-claim honesty gate.
+//! - `verify-release-claims`: End-to-end release profile, frozen dossier, and claim registry gate.
 
 pub mod baseline_manifest;
 pub mod elf_hash;
+pub mod full_parser_refinement;
 pub mod mjs_ratchet;
+pub mod pcc_safety_diagnose;
 pub mod route_binding;
 pub mod route_coverage;
+pub mod tcb_footprint;
+pub mod tcb_rule_ledger;
+pub mod verify_release_claims;
 
 use std::path::{Path, PathBuf};
 

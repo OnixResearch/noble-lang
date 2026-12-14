@@ -167,13 +167,13 @@ in
 
 let tcb_rule_ledger_cmd =
   prologue
-  ++ "\"$BUN\" scripts/check-tcb-rule-ledger.mjs > \"$OUT_ROOT/tcb-rule-ledger.json\"; "
+  ++ "\"$CARGO\" run --locked --offline --release -p noble-ci-gates --bin noble-ci-gates -- check-tcb-rule-ledger > \"$OUT_ROOT/tcb-rule-ledger.json\"; "
   ++ "echo \"tcb_rule_ledger:pass\""
 in
 
 let release_claims_cmd =
   prologue
-  ++ "\"$BUN\" scripts/verify-release-claims.mjs --check-only > \"$OUT_ROOT/release-claims.json\"; "
+  ++ "\"$CARGO\" run --locked --offline --release -p noble-ci-gates --bin noble-ci-gates -- verify-release-claims --check-only > \"$OUT_ROOT/release-claims.json\"; "
   ++ "echo \"release_claims:pass\""
 in
 

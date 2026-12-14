@@ -59,14 +59,14 @@ in
     { source = 36, target = 38 }, { source = 37, target = 42 },
   ],
   configs = [
-    run 11 "cargo build --locked --offline -p noble-lower --bin noble-lower >&2; echo compiler-built",
+    run 11 "cargo build --locked --offline -p noble-lower -p noble-ci-gates --bins >&2; echo compiler-built",
     run 0 (check "cargo test --locked --offline -p noble-witness-check --test witness_check_cli -- --format pretty --ignored --exact live_certified_symbol_round_trip_requires_receipt_export_and_entry_witness"
       "'live_certified_symbol_round_trip_requires_receipt_export_and_entry_witness ... ok'" "receipt-ok"),
     run 1 (check "cargo test --locked --offline -p noble-pcc --test option_b_facade -- --ignored --format pretty --exact live_option_b_facade_certifies_and_revalidates_receipt"
       "'live_option_b_facade_certifies_and_revalidates_receipt ... ok'" "facade-ok"),
     run 2 (check "cargo test --locked --offline -p noble-pcc --test reflective_parse_byte_proof --test aarch64_blake3_t1_proof -- --nocapture"
       "'W23-REFL-PARSE NEG-CONTROLS PASS' 'W23-AARCH64-T1 PASS'" "roots-ok"),
-    run 3 ("test \"$(cat)\" = compiler-built; " ++ check "bun scripts/check-full-parser-refinement.mjs --check --strict-release-claim --strict-route-ledger --noble-lower \"${CARGO_TARGET_DIR:-target}/debug/noble-lower\""
+    run 3 ("test \"$(cat)\" = compiler-built; " ++ check "\"${CARGO_TARGET_DIR:-target}/debug/noble-ci-gates\" check-full-parser-refinement --check --strict-release-claim --strict-route-ledger --noble-lower \"${CARGO_TARGET_DIR:-target}/debug/noble-lower\""
       "'PASS (execution agreement)'" "parser-ok"),
     run 4 (check "bash scripts/verify-verus.sh"
       "'PASS [PINNED-CLOSURE]'" "verus-ok"),

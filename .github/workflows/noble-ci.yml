@@ -6,8 +6,8 @@
 #      `clippy --workspace --all-targets -D warnings`, enforces `noble-pcc` and standalone
 #      `noble-witness-check` zero-dependency boundaries (`noble-lower`/`noble-research`/
 #      `noble-pcc-legacy`/`noble-embed`), runs Wave 3-6 Anneal pre-flight/Option B/CNSA 2.0
-#      integration tests, builds release `noble-pcc`, `noble-lower`, and `noble-witness-check`,
-#      and runs `bun scripts/verify-release-claims.mjs --check-only` (live
+#      integration tests, builds release `noble-pcc`, `noble-lower`, `noble-witness-check`, and `noble-ci-gates`,
+#      and runs `target/release/noble-ci-gates verify-release-claims --check-only` (live
 #      `verify-release-profile --profile r5-hw-nvme-connected` & `r5-hw-full` positive controls,
 #      1-bit NVMe/GPU tamper DENY, and closed `ClaimRegistry` verification).
 #   2. `bun-and-hygiene` (ubuntu-24.04):
@@ -34,11 +34,11 @@
 #   6. `pcc-route-coverage` (ubuntu-24.04):
 #      Installs the official Lean 4.35.0 release (SHA-256 pinned tarball), rebuilds the regalloc
 #      base `.olean` closure outside the repository, then runs
-#      `bun scripts/pcc-route-coverage.mjs --check`: every `kernels/**/*.nssa` is compiled by
+#      `target/release/noble-ci-gates route-coverage --check`: every `kernels/**/*.nssa` is compiled by
 #      `noble-lower` and offered to both zero-bespoke-Lean regalloc proof routes, and the
 #      outcome must equal the committed `verification/pcc-route-coverage.json`. Also compiles
 #      `NobleLiteralFindAvx2ByteProof.lean` and audits its axioms, and runs
-#      `scripts/pcc-safety-diagnose.mjs` on one verified and one rejected kernel. DIAGNOSTIC ONLY
+#      `target/release/noble-ci-gates pcc-safety-diagnose` on one verified and one rejected kernel. DIAGNOSTIC ONLY
 #      (`trust_model: "unpinned-dev"`, Lean kernel alone): never a release-custody replay.
 #   7. `baseline-manifest-gate` (ubuntu-24.04):
 #      Builds release `noble-lower` and `noble-ci-gates`, recomputes the frozen 6-route outcome
@@ -177,8 +177,8 @@ jobs:
             --test mldsa87_poly_option_b_proof \
             --test mlkem1024_poly_option_b_proof
 
-      - name: Build release verifiers, compiler and synth checker for release-profile & Step 3 gates
-        run: cargo build --locked --release -p noble-pcc -p noble-pcc-legacy -p noble-witness-check -p noble-lower --bins
+      - name: Build release verifiers, compiler, synth checker and CI gates for release-profile & Step 3 gates
+        run: cargo build --locked --release -p noble-pcc -p noble-pcc-legacy -p noble-witness-check -p noble-lower -p noble-ci-gates --bins
 
       - name: Enforce Step 3 noble-synth-check zero-embedded-source blindness, 10,000-case differential parity & generic --dossier gate
         run: |
@@ -209,9 +209,9 @@ jobs:
           NOBLE_PCC_BIN: ${{ github.workspace }}/target/release/noble-pcc
           NOBLE_PCC_LEGACY_BIN: ${{ github.workspace }}/target/release/noble-pcc-legacy
           NOBLE_LOWER_BIN: ${{ github.workspace }}/target/release/noble-lower
-        run: bun scripts/verify-release-claims.mjs --check-only
+        run: target/release/noble-ci-gates verify-release-claims --check-only
 
-      - name: Upload both release verifiers and noble-lower
+      - name: Upload both release verifiers, noble-lower, and noble-ci-gates
         uses: actions/upload-artifact@v4
         with:
           name: noble-pcc-release
@@ -219,6 +219,7 @@ jobs:
             target/release/noble-pcc
             target/release/noble-pcc-legacy
             target/release/noble-lower
+            target/release/noble-ci-gates
           if-no-files-found: error
           retention-days: 1
 
@@ -239,9 +240,9 @@ jobs:
           name: noble-pcc-release
           path: target/release
 
-      - name: Verify downloaded verifiers and noble-lower are executable
+      - name: Verify downloaded verifiers, noble-lower, and noble-ci-gates are executable
         run: |
-          for exe in target/release/noble-pcc target/release/noble-pcc-legacy target/release/noble-lower; do
+          for exe in target/release/noble-pcc target/release/noble-pcc-legacy target/release/noble-lower target/release/noble-ci-gates; do
             chmod +x "$exe"
             test -x "$exe"
           done
@@ -379,7 +380,7 @@ jobs:
           NOBLE_PCC_BIN: ${{ github.workspace }}/target/release/noble-pcc
           NOBLE_PCC_LEGACY_BIN: ${{ github.workspace }}/target/release/noble-pcc-legacy
           NOBLE_LOWER_BIN: ${{ github.workspace }}/target/release/noble-lower
-        run: bun scripts/verify-release-claims.mjs --check-only
+        run: target/release/noble-ci-gates verify-release-claims --check-only
 
       - name: Enforce Mneme vault hygiene gate
         run: ./scripts/sync-mneme-vault.sh --check-hygiene-only
@@ -393,7 +394,7 @@ jobs:
           echo "PASS: Verus custody script pins closure digests, forbids release overrides, and requires audit_r5_boot_image (live Verus execution enforced fail-closed by verus-pinned-proof-gate)"
 
       - name: Enforce Machine-Verified TCB Rule Ledger, Bedrock LOC Firewall & tcb.lock Gate
-        run: bun scripts/check-tcb-rule-ledger.mjs
+        run: target/release/noble-ci-gates check-tcb-rule-ledger
 
       - name: Enforce static TCB hygiene & anti-regression gate (prod_loc <= 45,156)
         run: ./scripts/check-tcb-hygiene.sh
@@ -612,17 +613,18 @@ jobs:
           rm -f "$RUNNER_TEMP/lean.tar.zst"
           "$RUNNER_TEMP/lean/bin/lean" --version
 
-      - name: Build release noble-lower and noble-pcc-legacy from the exact commit
-        run: cargo build --locked --release -p noble-lower -p noble-pcc-legacy --bins
+      - name: Build release noble-lower, noble-pcc-legacy and noble-ci-gates from the exact commit
+        run: cargo build --locked --release -p noble-lower -p noble-pcc-legacy -p noble-ci-gates --bins
 
       - name: Recompute the route coverage ledger and require it to equal the committed one
         run: |
           set -euo pipefail
-          bun test scripts/pcc-route-binding.test.mjs tools/noble-release/prepare-bundle-artifacts.test.mjs
-          bun scripts/check-full-parser-refinement.mjs --check --strict-release-claim --noble-lower target/release/noble-lower
+          cargo test --locked -p noble-ci-gates
+          bun test tools/noble-release/prepare-bundle-artifacts.test.mjs
+          target/release/noble-ci-gates check-full-parser-refinement --check --strict-release-claim --noble-lower target/release/noble-lower
           # The base .olean closure is rebuilt from the checked-out sources on every run (no
           # cross-run cache), into a directory outside the repository.
-          bun scripts/pcc-route-coverage.mjs \
+          target/release/noble-ci-gates route-coverage \
             --lean-bin "$RUNNER_TEMP/lean/bin/lean" \
             --olean-dir "$RUNNER_TEMP/noble-routecov-oleans" \
             --check
@@ -639,7 +641,7 @@ jobs:
       - name: Safety-checker diagnostic names the rejected statement (poly1305_mac) and passes a verified kernel (chacha20_block)
         run: |
           set -euo pipefail
-          out="$(bun scripts/pcc-safety-diagnose.mjs \
+          out="$(target/release/noble-ci-gates pcc-safety-diagnose \
             --lean-bin "$RUNNER_TEMP/lean/bin/lean" \
             --olean-dir "$RUNNER_TEMP/noble-routecov-oleans" \
             kernels/crypto/chacha20_block.nssa kernels/crypto/poly1305_mac.nssa 2>&1 || true)"
@@ -685,8 +687,8 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Build release noble-pcc, noble-pcc-legacy and noble-lower binaries from exact commit
-        run: cargo build --locked --release --bin noble-pcc --bin noble-pcc-legacy --bin noble-lower
+      - name: Build release noble-pcc, noble-pcc-legacy, noble-lower and noble-ci-gates binaries from exact commit
+        run: cargo build --locked --release --bin noble-pcc --bin noble-pcc-legacy --bin noble-lower --bin noble-ci-gates
 
       - name: Enforce R5 NVMe v2 & Step 2 Composed Auth NVMe Dual-Spec Dossier freeze & 100% mutation kill-rate gates
         run: |
@@ -708,7 +710,7 @@ jobs:
           ADMITTED_ELF="$WORK_DIR/r5-hw-composed-admitted.elf"
           ADMISSION_JSON="$ART_DIR/r5-hw-composed-admission.json"
           KVM_JSON="$ART_DIR/r5-hw-composed-kvm-observed.json"
-          bun scripts/verify-release-claims.mjs \
+          target/release/noble-ci-gates verify-release-claims \
             --check-only \
             --live-replay \
             --out-admitted-composed-elf "$ADMITTED_ELF" \

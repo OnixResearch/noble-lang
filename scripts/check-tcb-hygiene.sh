@@ -536,8 +536,8 @@ else
   fi
 fi
 
-# 12. JavaScript stop-adding ratchet (Step 1): tracked `*.mjs` file count MUST NOT exceed ceiling.
-MJS_CEILING=122
+# 12. JavaScript stop-adding ratchet (Phase 2A): tracked `*.mjs` file count MUST NOT exceed ceiling.
+MJS_CEILING=114
 MJS_COUNT=$(git ls-files '*.mjs' | wc -l | tr -d '[:space:]')
 if [ "$MJS_COUNT" -gt "$MJS_CEILING" ]; then
   fail "Tracked .mjs file count is ${MJS_COUNT} (> ${MJS_CEILING} stop-adding ratchet ceiling; port new tooling to Rust)"

@@ -5,8 +5,13 @@ use std::process::ExitCode;
 
 use noble_ci_gates::baseline_manifest::run_baseline_manifest_cli;
 use noble_ci_gates::find_repo_root;
+use noble_ci_gates::full_parser_refinement::run_full_parser_refinement_cli;
 use noble_ci_gates::mjs_ratchet::run_mjs_ratchet_cli;
+use noble_ci_gates::pcc_safety_diagnose::run_pcc_safety_diagnose_cli;
 use noble_ci_gates::route_coverage::run_route_coverage_cli;
+use noble_ci_gates::tcb_footprint::run_tcb_footprint_cli;
+use noble_ci_gates::tcb_rule_ledger::run_tcb_rule_ledger_cli;
+use noble_ci_gates::verify_release_claims::run_verify_release_claims_cli;
 
 fn print_usage() {
     eprintln!(
@@ -16,7 +21,16 @@ fn print_usage() {
          \x20 baseline-manifest [--out <PATH>] [--check] [--noble-lower <BIN>] [--jobs <N>]\n\
          \x20 route-coverage --lean-bin <LEAN> --olean-dir <DIR> [--check] [--only <SUBSTR>]\n\
          \x20                [--noble-lower <BIN>] [--noble-pcc-legacy <BIN>] [--timeout-ms <MS>]\n\
-         \x20 mjs-ratchet [--max <CEILING>] [--exclude-prefix <PREFIX>]...\n"
+         \x20 mjs-ratchet [--max <CEILING>] [--exclude-prefix <PREFIX>]...\n\
+         \x20 tcb-footprint-report [--json | --markdown] [--repo-root <DIR>]\n\
+         \x20 check-tcb-rule-ledger [--repo-root <DIR>]\n\
+         \x20 pcc-safety-diagnose --lean-bin <LEAN> --olean-dir <DIR> [--noble-lower <BIN>]\n\
+         \x20                     [--noble-pcc-legacy <BIN>] <kernel.nssa>...\n\
+         \x20 check-full-parser-refinement [--noble-lower <BIN>] [--check] [--strict-release-claim]\n\
+         \x20                              [--strict-route-ledger] [--fuzz <N>] [--json] [--keep]\n\
+         \x20                              [--module <PATH>] [--release-script <PATH>]\n\
+         \x20 verify-release-claims [--check-only] [--live-replay] [--olean-dir <DIR>]\n\
+         \x20                       [--out-admitted-composed-elf <PATH>] [--out-admitted-composed-json <PATH>]\n"
     );
 }
 
@@ -51,6 +65,11 @@ fn main() -> ExitCode {
         "baseline-manifest" => run_baseline_manifest_cli(&repo_root, rest),
         "route-coverage" => run_route_coverage_cli(&repo_root, rest),
         "mjs-ratchet" => run_mjs_ratchet_cli(&repo_root, rest),
+        "tcb-footprint-report" => run_tcb_footprint_cli(&repo_root, rest),
+        "check-tcb-rule-ledger" => run_tcb_rule_ledger_cli(&repo_root, rest),
+        "pcc-safety-diagnose" => run_pcc_safety_diagnose_cli(&repo_root, rest),
+        "check-full-parser-refinement" => run_full_parser_refinement_cli(&repo_root, rest),
+        "verify-release-claims" => run_verify_release_claims_cli(&repo_root, rest),
         other => {
             eprintln!("noble-ci-gates: unknown subcommand `{other}`");
             print_usage();

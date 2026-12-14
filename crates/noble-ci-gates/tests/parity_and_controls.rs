@@ -1,0 +1,559 @@
+#![forbid(unsafe_code)]
+//! Verdict, parity, and fail-closed negative-control tests for all ported `noble-ci-gates`
+//! subcommands (`tcb-footprint-report`, `check-tcb-rule-ledger`, `pcc-safety-diagnose`,
+//! `check-full-parser-refinement`, `verify-release-claims`, `mjs-ratchet`, `route-binding`).
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use noble_ci_gates::find_repo_root;
+use noble_ci_gates::mjs_ratchet::{check_mjs_count, DEFAULT_MJS_CEILING};
+use noble_ci_gates::pcc_safety_diagnose::build_diagnostic_lean_source;
+use noble_ci_gates::tcb_footprint::build_tcb_footprint_report;
+use noble_ci_gates::tcb_rule_ledger::verify_tcb_rule_ledger;
+use noble_ci_gates::verify_release_claims::verify_frozen_dossier_file;
+use serde_json::Value;
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn repo_root() -> PathBuf {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    find_repo_root(&manifest_dir).expect("must locate repo root")
+}
+
+fn gates_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_noble-ci-gates"))
+}
+
+fn make_temp_dir(tag: &str) -> PathBuf {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "noble-ci-gates-test-{tag}-{}-{nonce}-{seq}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn run_gates(args: &[&str]) -> Output {
+    Command::new(gates_bin())
+        .current_dir(repo_root())
+        .args(args)
+        .output()
+        .expect("spawn noble-ci-gates")
+}
+
+fn find_release_tool(name: &str) -> Option<PathBuf> {
+    let root = repo_root();
+    let mut candidates = vec![
+        root.join("target/release").join(name),
+        root.join("target/debug").join(name),
+    ];
+    if let Ok(td) = std::env::var("CARGO_TARGET_DIR") {
+        if !td.is_empty() {
+            candidates.push(PathBuf::from(&td).join("release").join(name));
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.is_empty() {
+            candidates.push(PathBuf::from(home).join(".cargo-target/release").join(name));
+        }
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+fn write_file(path: &Path, content: &str) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("create parent dirs");
+    }
+    fs::write(path, content).expect("write test fixture");
+}
+
+// ============================================================================
+// 1. tcb-footprint-report: valid + fail-closed TCB cutover regression controls
+// ============================================================================
+
+#[test]
+fn tcb_footprint_report_live_repo_and_cli_modes() {
+    let report = build_tcb_footprint_report(&repo_root()).expect("live TCB footprint must pass");
+    assert_eq!(report.schema, "noble-tcb-footprint-report/v2");
+    assert!(!report.option_b_receipt_dependencies.totals.noble_pcc_depends_on_noble_ssa);
+    assert!(
+        !report
+            .option_b_receipt_dependencies
+            .totals
+            .noble_witness_check_depends_on_noble_ssa
+    );
+    assert!(
+        !report
+            .option_b_receipt_dependencies
+            .totals
+            .noble_witness_check_depends_on_full_pcc_core
+    );
+    assert!(
+        report
+            .option_b_receipt_dependencies
+            .totals
+            .option_b_live_rust_tcb_prod_loc
+            > 0
+    );
+
+    let out_json = run_gates(&["tcb-footprint-report", "--json"]);
+    assert!(out_json.status.success(), "stderr={}", String::from_utf8_lossy(&out_json.stderr));
+    let parsed: Value = serde_json::from_slice(&out_json.stdout).expect("valid JSON");
+    assert_eq!(parsed["schema"], "noble-tcb-footprint-report/v2");
+
+    let out_md = run_gates(&["tcb-footprint-report", "--markdown"]);
+    assert!(out_md.status.success());
+    let md = String::from_utf8_lossy(&out_md.stdout);
+    assert!(md.contains("Noble Total Option B Receipt-Dependency TCB Footprint"));
+    assert!(!md.contains("## Machine-Readable JSON"));
+
+    let out_bad_flag = run_gates(&["tcb-footprint-report", "--no-such-flag"]);
+    assert!(!out_bad_flag.status.success());
+}
+
+#[test]
+fn tcb_footprint_report_fails_closed_on_tcb_dependency_regression_or_missing_files() {
+    let tmp = make_temp_dir("fp-reg");
+    write_file(
+        &tmp.join("crates/noble-pcc/Cargo.toml"),
+        "[package]\nname = \"noble-pcc\"\n[dependencies]\nnoble-ssa = { path = \"../noble-ssa\" }\n",
+    );
+    write_file(
+        &tmp.join("crates/noble-witness-check/Cargo.toml"),
+        "[package]\nname = \"noble-witness-check\"\n[dependencies]\n",
+    );
+    let err = build_tcb_footprint_report(&tmp).expect_err("reintroducing noble-ssa must fail closed");
+    assert!(err.contains("TCB cutover regression"), "unexpected err: {err}");
+
+    write_file(
+        &tmp.join("crates/noble-pcc/Cargo.toml"),
+        "[package]\nname = \"noble-pcc\"\n[dependencies]\n",
+    );
+    write_file(
+        &tmp.join("crates/noble-witness-check/Cargo.toml"),
+        "[package]\nname = \"noble-witness-check\"\n[dependencies]\nnoble-pcc-core = { path = \"../noble-pcc-core\" }\n",
+    );
+    let err2 =
+        build_tcb_footprint_report(&tmp).expect_err("reintroducing noble-pcc-core must fail closed");
+    assert!(err2.contains("TCB split regression"), "unexpected err: {err2}");
+
+    let empty = make_temp_dir("fp-empty");
+    let out = run_gates(&["tcb-footprint-report", "--repo-root", empty.to_str().expect("utf8")]);
+    assert!(!out.status.success());
+
+    let _ = fs::remove_dir_all(&tmp);
+    let _ = fs::remove_dir_all(&empty);
+}
+
+// ============================================================================
+// 2. check-tcb-rule-ledger: valid + malformed / unsupported / tampered controls
+// ============================================================================
+
+#[test]
+fn tcb_rule_ledger_live_repo_passes() {
+    let summary = verify_tcb_rule_ledger(&repo_root()).expect("live TCB rule ledger must pass");
+    assert_eq!(summary.status, "passed");
+    assert_eq!(summary.rules_verified, 31);
+    assert!(summary.tcb_lock_verified);
+    assert!(summary.symbols_verified > 0);
+    assert!(summary.tests_verified > 0);
+
+    let out = run_gates(&["check-tcb-rule-ledger"]);
+    assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    let parsed: Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
+    assert_eq!(parsed["status"], "passed");
+    assert_eq!(parsed["tcb_lock_verified"], true);
+}
+
+#[test]
+fn tcb_rule_ledger_fails_closed_on_corrupted_json_unsupported_schema_host_paths_and_missing_files() {
+    // Missing files
+    let empty = make_temp_dir("rl-empty");
+    let fail = verify_tcb_rule_ledger(&empty).expect_err("empty repo must fail closed");
+    assert_eq!(fail.status, "failed");
+    assert!(fail.errors.iter().any(|e| e.contains("missing required file docs/tcb-rule-ledger.json")));
+    assert!(fail.errors.iter().any(|e| e.contains("missing required file docs/tcb.lock")));
+
+    // Corrupted JSON + host-local path leak
+    let bad = make_temp_dir("rl-bad");
+    let leak_path = format!("{}{}{}", "/", "home/", "alice/secret");
+    write_file(&bad.join("docs/tcb-rule-ledger.json"), &format!("{{ not valid json {leak_path}"));
+    write_file(&bad.join("docs/tcb.lock"), r#"{"schema":"noble-tcb-lock/v999"}"#);
+    let fail2 = verify_tcb_rule_ledger(&bad).expect_err("corrupted ledger + unsupported lock schema must fail");
+    assert!(fail2.errors.iter().any(|e| e.contains("forbidden host-local path")));
+    assert!(fail2.errors.iter().any(|e| e.contains("invalid JSON")));
+    assert!(fail2.errors.iter().any(|e| e.contains("expected schema \"noble-tcb-lock/v1\"")));
+
+    // Unsupported ledger schema
+    let bad_schema = make_temp_dir("rl-schema");
+    write_file(
+        &bad_schema.join("docs/tcb-rule-ledger.json"),
+        r#"{"schema":"noble-tcb-rule-ledger/v99","rules":[],"bedrock_loc_firewalls":[]}"#,
+    );
+    write_file(&bad_schema.join("docs/tcb.lock"), r#"{"schema":"noble-tcb-lock/v1"}"#);
+    let out = run_gates(&[
+        "check-tcb-rule-ledger",
+        "--repo-root",
+        bad_schema.to_str().expect("utf8"),
+    ]);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("noble-tcb-rule-ledger/v1"));
+
+    let _ = fs::remove_dir_all(&empty);
+    let _ = fs::remove_dir_all(&bad);
+    let _ = fs::remove_dir_all(&bad_schema);
+}
+
+// ============================================================================
+// 3. pcc-safety-diagnose: missing args, missing binaries, missing oleans, AST
+// ============================================================================
+
+#[test]
+fn pcc_safety_diagnose_fails_closed_on_missing_inputs_and_binaries() {
+    let empty = make_temp_dir("diag-empty");
+
+    let out_no_args = run_gates(&["pcc-safety-diagnose"]);
+    assert!(!out_no_args.status.success());
+
+    let out_no_lean = run_gates(&[
+        "pcc-safety-diagnose",
+        "--lean-bin",
+        "/nonexistent/lean",
+        "--olean-dir",
+        empty.to_str().expect("utf8"),
+        "kernels/crypto/chacha20_block.nssa",
+    ]);
+    assert!(!out_no_lean.status.success());
+
+    // Valid lean binary path simulated with a real file but missing .oleans in empty olean-dir
+    let fake_bin = empty.join("fake-bin");
+    write_file(&fake_bin, "#!/bin/sh\nexit 0\n");
+    let out_missing_oleans = run_gates(&[
+        "pcc-safety-diagnose",
+        "--lean-bin",
+        fake_bin.to_str().expect("utf8"),
+        "--olean-dir",
+        empty.to_str().expect("utf8"),
+        "--noble-lower",
+        fake_bin.to_str().expect("utf8"),
+        "--noble-pcc-legacy",
+        fake_bin.to_str().expect("utf8"),
+        "kernels/crypto/chacha20_block.nssa",
+    ]);
+    assert!(!out_missing_oleans.status.success());
+    let stderr = String::from_utf8_lossy(&out_missing_oleans.stderr);
+    assert!(stderr.contains(".olean"), "expected missing olean error, got: {stderr}");
+
+    assert!(build_diagnostic_lean_source("namespace X\ndef a := 1\ntheorem t : True := trivial\n").is_some());
+    assert!(build_diagnostic_lean_source("no namespace here").is_none());
+
+    let _ = fs::remove_dir_all(&empty);
+}
+
+// ============================================================================
+// 4. check-full-parser-refinement: valid + tamper + status + release claim + soundness fixes
+// ============================================================================
+
+#[test]
+fn full_parser_refinement_valid_and_negative_controls() {
+    // Explicit nonexistent --noble-lower MUST fail closed (soundness fix vs JS fallback)
+    let out_bad_bin = run_gates(&[
+        "check-full-parser-refinement",
+        "--check",
+        "--noble-lower",
+        "/nonexistent/noble-lower",
+    ]);
+    assert!(!out_bad_bin.status.success());
+    assert!(String::from_utf8_lossy(&out_bad_bin.stderr).contains("not found"));
+
+    // Unknown CLI argument MUST fail closed
+    let out_unknown = run_gates(&["check-full-parser-refinement", "--unknown-flag"]);
+    assert!(!out_unknown.status.success());
+
+    // Live binary checks (run whenever release/debug noble-lower is present)
+    let Some(lower) = find_release_tool("noble-lower") else {
+        return;
+    };
+    let lower_s = lower.to_str().expect("utf8");
+    let tmp = make_temp_dir("fpr");
+
+    // Positive control
+    let out_ok = run_gates(&[
+        "check-full-parser-refinement",
+        "--check",
+        "--strict-release-claim",
+        "--fuzz",
+        "25",
+        "--json",
+        "--noble-lower",
+        lower_s,
+    ]);
+    assert!(
+        out_ok.status.success(),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&out_ok.stdout),
+        String::from_utf8_lossy(&out_ok.stderr)
+    );
+    let ok_json: Value = serde_json::from_slice(&out_ok.stdout).expect("valid JSON");
+    assert_eq!(ok_json["schema"], "noble-full-parser-refinement-check/v1");
+    assert_eq!(ok_json["result"], "pass");
+    assert_eq!(ok_json["outcomes"]["http1"]["divergences"], 0);
+    assert_eq!(ok_json["outcomes"]["dns"]["divergences"], 0);
+
+    // Negative control A: tampered embedded bytes -> E_MODULE_BYTES_DRIFT
+    let mod_src = fs::read_to_string(
+        repo_root().join("verification/gpu-lower/proofs/NobleFullParserRefinement.lean"),
+    )
+    .expect("read Lean module");
+    let bad_bytes = tmp.join("bad_bytes.lean");
+    write_file(&bad_bytes, &mod_src.replacen("0x55", "0x54", 1));
+    let out_drift = run_gates(&[
+        "check-full-parser-refinement",
+        "--check",
+        "--fuzz",
+        "5",
+        "--json",
+        "--noble-lower",
+        lower_s,
+        "--module",
+        bad_bytes.to_str().expect("utf8"),
+    ]);
+    assert!(!out_drift.status.success());
+    let drift_json: Value = serde_json::from_slice(&out_drift.stdout).expect("valid JSON");
+    assert_eq!(drift_json["failures"][0]["code"], "E_MODULE_BYTES_DRIFT");
+
+    // Negative control B: status drift -> E_MODULE_PROOF_STATUS_CHANGED
+    let bad_depth = tmp.join("bad_depth.lean");
+    write_file(
+        &bad_depth,
+        &mod_src.replacen(
+            "def http1ProofDepth : ParserProofDepth := .observedBytesKAT",
+            "def http1ProofDepth : ParserProofDepth := .universalBytesExecution",
+            1,
+        ),
+    );
+    let out_depth = run_gates(&[
+        "check-full-parser-refinement",
+        "--check",
+        "--fuzz",
+        "5",
+        "--json",
+        "--noble-lower",
+        lower_s,
+        "--module",
+        bad_depth.to_str().expect("utf8"),
+    ]);
+    assert!(!out_depth.status.success());
+    let depth_json: Value = serde_json::from_slice(&out_depth.stdout).expect("valid JSON");
+    assert_eq!(depth_json["failures"][0]["code"], "E_MODULE_PROOF_STATUS_CHANGED");
+
+    // Negative control C: overstated T1 claim -> E_FULL_PARSER_T1_CLAIM_UNSUPPORTED
+    // Tested BOTH with `--check` AND standalone `--strict-release-claim` (soundness fix vs JS!).
+    let rel_src = fs::read_to_string(
+        repo_root().join("tools/noble-release/prepare-bundle-artifacts.mjs"),
+    )
+    .expect("read release script");
+    let bad_rel = tmp.join("bad_rel.mjs");
+    write_file(
+        &bad_rel,
+        &rel_src.replace("AUTHENTICATED_BYTES_TIER", "\"T1_NATIVE_BYTES\""),
+    );
+    for mode_flag in ["--check", "--strict-release-claim"] {
+        let out_rel = run_gates(&[
+            "check-full-parser-refinement",
+            mode_flag,
+            "--fuzz",
+            "5",
+            "--json",
+            "--noble-lower",
+            lower_s,
+            "--release-script",
+            bad_rel.to_str().expect("utf8"),
+        ]);
+        assert!(!out_rel.status.success(), "{mode_flag} must fail closed on overstated T1 claim");
+        let rel_json: Value = serde_json::from_slice(&out_rel.stdout).expect("valid JSON");
+        assert_eq!(rel_json["result"], "fail");
+        assert_eq!(
+            rel_json["failures"][0]["code"],
+            "E_FULL_PARSER_T1_CLAIM_UNSUPPORTED"
+        );
+    }
+
+    // Negative control D: missing release script -> E_RELEASE_SCRIPT_UNREADABLE
+    let missing_rel = tmp.join("missing.mjs");
+    let out_missing = run_gates(&[
+        "check-full-parser-refinement",
+        "--check",
+        "--fuzz",
+        "5",
+        "--json",
+        "--noble-lower",
+        lower_s,
+        "--release-script",
+        missing_rel.to_str().expect("utf8"),
+    ]);
+    assert!(!out_missing.status.success());
+    let miss_json: Value = serde_json::from_slice(&out_missing.stdout).expect("valid JSON");
+    assert_eq!(miss_json["failures"][0]["code"], "E_RELEASE_SCRIPT_UNREADABLE");
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+// ============================================================================
+// 5. verify-release-claims: frozen dossier controls + tamper + live E2E
+// ============================================================================
+
+#[test]
+fn verify_release_claims_dossier_tamper_and_schema_controls() {
+    let root = repo_root();
+    let nvme_rel = "tools/noble-spec-dossier/dossiers/r5-nvme-queue-behavioral.v2.json";
+    let ok = verify_frozen_dossier_file(
+        &root,
+        nvme_rel,
+        "noble-frozen-spec-dossier-artifact/v2",
+        "cbb80cca9347b220a33606cfdf9390f16c19405f34b5699667fc465fd5a2d1e8",
+        "c6ddf13168995553b55ae51849b2ed0fefacbdfde633349144968942e61e3d5d",
+        "47fca442e661624dec3463cad5589734e4177e0ce73fccc0d32692d0b2361b01",
+        "e9c879bbe3bf1d63deaa09833150caff745ad702b8083b63b2db3401d2106fae",
+    )
+    .expect("committed NVMe v2 dossier must verify");
+    assert_eq!(ok.dual_spec_cases, 2007);
+    assert_eq!(ok.mutation_kill_rate, 1);
+
+    let raw = fs::read_to_string(root.join(nvme_rel)).expect("read nvme dossier");
+    let tmp = make_temp_dir("vrc-tamper");
+
+    // 5a. Corrupted JSON
+    write_file(&tmp.join("corrupt.json"), "{ invalid");
+    assert!(verify_frozen_dossier_file(
+        &tmp,
+        "corrupt.json",
+        "noble-frozen-spec-dossier-artifact/v2",
+        &ok.dossier_blake3,
+        &ok.spec_id,
+        &ok.contract_id,
+        &ok.abi_id,
+    )
+    .is_err());
+
+    // 5b. Unsupported artifact schema
+    let mut v_schema: Value = serde_json::from_str(&raw).expect("parse");
+    v_schema["schema"] = Value::String("noble-frozen-spec-dossier-artifact/v99".to_string());
+    write_file(&tmp.join("bad_schema.json"), &serde_json::to_string(&v_schema).expect("ser"));
+    assert!(verify_frozen_dossier_file(
+        &tmp,
+        "bad_schema.json",
+        "noble-frozen-spec-dossier-artifact/v2",
+        &ok.dossier_blake3,
+        &ok.spec_id,
+        &ok.contract_id,
+        &ok.abi_id,
+    )
+    .is_err());
+
+    // 5c. Tampered dossier content without updating dossier_blake3
+    let mut v_tamper: Value = serde_json::from_str(&raw).expect("parse");
+    v_tamper["dossier"]["title"] = Value::String("TAMPERED TITLE".to_string());
+    write_file(&tmp.join("tampered.json"), &serde_json::to_string(&v_tamper).expect("ser"));
+    assert!(verify_frozen_dossier_file(
+        &tmp,
+        "tampered.json",
+        "noble-frozen-spec-dossier-artifact/v2",
+        &ok.dossier_blake3,
+        &ok.spec_id,
+        &ok.contract_id,
+        &ok.abi_id,
+    )
+    .is_err());
+
+    // 5d. Surviving mutant (kill_rate < 1)
+    let mut v_mut: Value = serde_json::from_str(&raw).expect("parse");
+    v_mut["dossier"]["mutation_kill_summary"]["kill_rate"] = serde_json::json!(0.5);
+    write_file(&tmp.join("mutant.json"), &serde_json::to_string(&v_mut).expect("ser"));
+    assert!(verify_frozen_dossier_file(
+        &tmp,
+        "mutant.json",
+        "noble-frozen-spec-dossier-artifact/v2",
+        &ok.dossier_blake3,
+        &ok.spec_id,
+        &ok.contract_id,
+        &ok.abi_id,
+    )
+    .is_err());
+
+    // 5e. Nonexistent explicit binary fails closed (soundness fix vs JS fallback)
+    let out_bad_bin = run_gates(&[
+        "verify-release-claims",
+        "--check-only",
+        "--noble-pcc",
+        "/nonexistent/noble-pcc",
+    ]);
+    assert!(!out_bad_bin.status.success());
+
+    // 5f. Missing receipts/dossiers in synthetic repo root fails closed
+    let out_empty = run_gates(&[
+        "verify-release-claims",
+        "--check-only",
+        "--repo-root",
+        tmp.to_str().expect("utf8"),
+    ]);
+    assert!(!out_empty.status.success());
+
+    // 5g. Live end-to-end check when release binaries are available
+    if let (Some(pcc), Some(leg), Some(lower)) = (
+        find_release_tool("noble-pcc"),
+        find_release_tool("noble-pcc-legacy"),
+        find_release_tool("noble-lower"),
+    ) {
+        let out_live = run_gates(&[
+            "verify-release-claims",
+            "--check-only",
+            "--noble-pcc",
+            pcc.to_str().expect("utf8"),
+            "--noble-pcc-legacy",
+            leg.to_str().expect("utf8"),
+            "--noble-lower",
+            lower.to_str().expect("utf8"),
+        ]);
+        assert!(
+            out_live.status.success(),
+            "stderr={}",
+            String::from_utf8_lossy(&out_live.stderr)
+        );
+        let parsed: Value = serde_json::from_slice(&out_live.stdout).expect("valid JSON");
+        assert_eq!(parsed["status"], "passed");
+        assert_eq!(parsed["mode"], "check-only");
+        assert_eq!(parsed["stage2_claim_counts"]["total"], 10);
+        assert_eq!(parsed["stage2_claim_counts"]["joined_kernels"], 2);
+    }
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+// ============================================================================
+// 6. mjs-ratchet ceiling verification
+// ============================================================================
+
+#[test]
+fn mjs_ratchet_enforces_phase_2a_ceiling() {
+    assert_eq!(DEFAULT_MJS_CEILING, 114);
+    let at_ceiling: Vec<String> = (0..DEFAULT_MJS_CEILING)
+        .map(|i| format!("tools/f{i}.mjs"))
+        .collect();
+    assert!(check_mjs_count(&at_ceiling, DEFAULT_MJS_CEILING).is_ok());
+
+    let mut over = at_ceiling;
+    over.push("scripts/forbidden.mjs".to_string());
+    let err = check_mjs_count(&over, DEFAULT_MJS_CEILING).expect_err("must reject above ceiling");
+    assert!(err.contains("E_MJS_RATCHET_EXCEEDED"));
+}

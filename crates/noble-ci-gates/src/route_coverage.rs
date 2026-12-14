@@ -379,7 +379,7 @@ fn local_imports(proofs_dir: &Path, module: &str) -> Result<Vec<String>, String>
     Ok(out)
 }
 
-fn closure_of(proofs_dir: &Path, root: &str) -> Result<Vec<String>, String> {
+pub(crate) fn closure_of(proofs_dir: &Path, root: &str) -> Result<Vec<String>, String> {
     let mut order = Vec::new();
     let mut seen = BTreeSet::new();
     fn visit(

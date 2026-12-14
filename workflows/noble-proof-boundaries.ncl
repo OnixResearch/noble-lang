@@ -87,8 +87,8 @@ in
       "'test_16_noble_execd_library_admit_rpc_integration ... ok'" "firewall-ok"),
     run 5 (check "cargo test --locked --offline --manifest-path tools/noble-iroh-store/Cargo.toml --lib -- --format pretty witness_adapter"
       "'no_spec_proof_or_missing_summary_never_installs ... ok'" "relay-ok"),
-    run 6 (check (bunTests "scripts/pcc-route-binding.test.mjs")
-      "'another lowering, symbol, or allocation cannot fill a linked coverage slot'" "route-ok"),
+    run 6 (check "cargo test --locked --offline -p noble-ci-gates --lib route_binding -- --format pretty"
+      "'another_lowering_symbol_or_allocation_cannot_fill_linked_coverage_slot ... ok'" "route-ok"),
     run 7 (check "cargo test --locked --offline -p noble-embed --test keyless_offset_pins --test wave22_redteam_audit -- --format pretty"
       "'v2_receipts_declaration_and_null_spec_ids_never_elevate ... ok'" "embed-ok"),
     run 8 (check "cargo test --locked --offline --manifest-path tools/noble-pack/Cargo.toml --lib --test npkg_integration -- --format pretty"
@@ -99,7 +99,7 @@ in
       "ALL_TCB_HYGIENE_GATES_PASSED" "tcb-ok"),
     run 11 (check "python3 -B -m unittest discover -v -s scripts/tests"
       "test_failed_lowering_beside_successful_module_is_not_full_verification test_weakened_postcondition_fails_even_when_aggregate_passes OK" "reports-ok"),
-    run 12 (check "bun scripts/check-tcb-rule-ledger.mjs"
+    run 12 (check "cargo run --locked --offline -p noble-ci-gates --bin noble-ci-gates -- check-tcb-rule-ledger"
       "'\"tcb_lock_verified\":true'" "ruleledger-ok"),
     (config 13 "merge" "") & { merge_policy = "collect", merge_required_inputs = ["authority", "package", "leaf", "execd", "firewall", "relay", "route", "embed", "pack", "transport", "tcb", "reports", "ruleledger"] },
     run 14 "result=$(cat); for tag in authority-ok package-ok leaf-ok execd-ok firewall-ok relay-ok route-ok embed-ok pack-ok transport-ok tcb-ok reports-ok ruleledger-ok; do case \"$result\" in *\"$tag\"*) ;; *) echo missing; exit 0;; esac; done; echo complete",
