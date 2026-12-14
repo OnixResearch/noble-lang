@@ -9,8 +9,8 @@ use std::process::Command;
 
 use crate::cli_arg_val;
 
-/// Default downward `.mjs` file ceiling (ratcheted down after JS Phase 2A deletion of `scripts/*.mjs`).
-pub const DEFAULT_MJS_CEILING: usize = 114;
+/// Default downward `.mjs` file ceiling (ratcheted down after JS Phase 2B dossier port).
+pub const DEFAULT_MJS_CEILING: usize = 108;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MjsRatchetReport {
