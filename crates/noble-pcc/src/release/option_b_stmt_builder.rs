@@ -59,13 +59,18 @@ impl BehavioralSpecPin {
     }
 }
 
+/// Denial code when `RegAllocLinked` Option B statement building is attempted while
+/// `X86_64RegAllocLinkedSem` awaits Step 4/5 strict flag-clearing semantics & pinned base closure.
+pub const E_OPTION_B_REGALLOC_LINKED_STALE_FLAG_QUARANTINED: &str =
+    "E_OPTION_B_REGALLOC_LINKED_STALE_FLAG_QUARANTINED";
+
 /// Closed enum of supported consumer-owned Option B theorem shapes (`X86_64StoreWorldSem` and
-/// `X86_64RegAllocLinkedSem`).
+/// quarantined `X86_64RegAllocLinkedSem`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OptionBTheoremShape {
-    /// 15-conjunct `X86_64StoreWorldSem.ExecStoreWorldLinked` theorem (`max_stack_bytes` bound).
+    /// `validateStoreWorldLinked = true` + 15-conjunct `ExecStoreWorldLinked` theorem (`max_stack_bytes` bound).
     StoreWorldLinked { max_stack_bytes: u64 },
-    /// `X86_64RegAllocLinkedSem.ExecRALinked` + `raCallerStepBound` + `LinkedPost` theorem.
+    /// Quarantined (`E_OPTION_B_REGALLOC_LINKED_STALE_FLAG_QUARANTINED`) until Step 4/5 strict-flag bridge.
     RegAllocLinked,
 }
 
@@ -423,8 +428,11 @@ pub fn store_world_entry_pre_to_optb_ast(
     ))
 }
 
-/// Consumer-owned builder for the canonical 15-conjunct `X86_64StoreWorldSem.ExecStoreWorldLinked`
+/// Consumer-owned builder for the hardened `validateStoreWorldLinked = true ∧ ExecStoreWorldLinked`
 /// Option B target theorem AST (0-callee StoreWorld leaf kernel shape).
+///
+/// The leading `X86_64StoreWorldSem.validateStoreWorldLinked prog [] chunks chunks = true` conjunct
+/// closes the stale-flag raw-proof bypass at the Lean statement level (`X86_64FlagSafety.CallLinkAndStoreWorld.validateStoreWorldLinked_strict_flags_equiv`).
 pub fn build_store_world_pcc_sound_stmt_ast(
     prog_def_name: &str,
     entry_pre_def_name: &str,
@@ -442,6 +450,20 @@ pub fn build_store_world_pcc_sound_stmt_ast(
     let nil_link = app(c("List.nil"), vec![c("X86_64CallLinkSem.LinkEntry")]);
     let nil_callee = app(c("List.nil"), vec![c("X86_64CallLinkSem.LinkedCallee")]);
     let spec_ty = prod_ty(bv64_ty(), c("NobleMemSem.Mem"));
+    let artifact_chunks = match artifact_layout {
+        ArtifactByteListLayout::ChunkedListOfLists => c(artifact_def_name),
+        ArtifactByteListLayout::FlatListUInt8 => {
+            list_ast(&app(c("List"), vec![c("UInt8")]), vec![c(artifact_def_name)])
+        }
+    };
+    let validator_conj = eq_ast(
+        c("Bool"),
+        app(
+            c("X86_64StoreWorldSem.validateStoreWorldLinked"),
+            vec![c(prog_def_name), nil_callee.clone(), artifact_chunks.clone(), artifact_chunks],
+        ),
+        c("Bool.true"),
+    );
 
     let body_and = and_chain(vec![
         app(
@@ -571,7 +593,7 @@ pub fn build_store_world_pcc_sound_stmt_ast(
         vec![c(entry_pre_def_name), OptionBExprAst::BVar(6), OptionBExprAst::BVar(5)],
     );
 
-    forall_e(
+    let exec_forall = forall_e(
         c("X86_64MemSem.MemAbiInitState"),
         forall_e(
             app(c("List"), vec![c("NobleMemSem.MemRange")]),
@@ -586,103 +608,22 @@ pub fn build_store_world_pcc_sound_stmt_ast(
                 ),
             ),
         ),
-    )
+    );
+    app(c("And"), vec![validator_conj, exec_forall])
 }
 
-/// Consumer-owned builder for the `X86_64RegAllocLinkedSem.ExecRALinked` Option B theorem AST
-/// matching `validateRALinked_sound` (`EntryOK -> ∃ steps post, ExecRALinked ∧ steps ≤ raCallerStepBound ∧ LinkedPost`).
+/// Quarantined Option B `RegAllocLinked` statement builder (fail-closed until Step 4/5 bridges
+/// `X86_64RegAllocLinkedSem` to strict flag-clearing semantics and a compiled-in base closure).
 pub fn build_regalloc_linked_stmt_ast(
-    prog_def_name: &str,
-    plan_def_name: &str,
-    artifact_def_name: &str,
-    artifact_layout: ArtifactByteListLayout,
-) -> OptionBExprAst {
-    let nil_ra_callee = app(c("List.nil"), vec![c("X86_64RegAllocLinkedSem.RALinkedCallee")]);
-    let nil_link = app(c("List.nil"), vec![c("X86_64CallLinkSem.LinkEntry")]);
-    let init_field = |field: &str, depth: u64| {
-        app(c(&format!("X86_64MemSem.MemAbiInitState.{field}")), vec![OptionBExprAst::BVar(depth)])
-    };
-
-    let body_and = and_chain(vec![
-        app(
-            c("X86_64RegAllocLinkedSem.ExecRALinked"),
-            vec![
-                artifact_bytes_expr(artifact_def_name, artifact_layout),
-                nil_ra_callee.clone(),
-                init_field("readable", 7),
-                OptionBExprAst::BVar(6),
-                OptionBExprAst::BVar(3),
-                OptionBExprAst::BVar(1),
-                app(
-                    c("X86_64RegAllocLinkedSem.mkInitialRAState"),
-                    vec![OptionBExprAst::BVar(7), OptionBExprAst::BVar(5), OptionBExprAst::BVar(4)],
-                ),
-                OptionBExprAst::BVar(0),
-            ],
-        ),
-        le_nat(
-            OptionBExprAst::BVar(1),
-            app(
-                c("X86_64RegAllocLinkedSem.raCallerStepBound"),
-                vec![
-                    c(prog_def_name),
-                    c(plan_def_name),
-                    nil_link,
-                    init_field("rdi", 7),
-                    init_field("rsi", 7),
-                    init_field("rdx", 7),
-                    init_field("rcx", 7),
-                    init_field("mem0", 7),
-                ],
-            ),
-        ),
-        app(
-            c("X86_64RegAllocLinkedSem.LinkedPost"),
-            vec![
-                c(prog_def_name),
-                c(plan_def_name),
-                nil_ra_callee.clone(),
-                OptionBExprAst::BVar(7),
-                OptionBExprAst::BVar(6),
-                OptionBExprAst::BVar(5),
-                OptionBExprAst::BVar(0),
-            ],
-        ),
-    ]);
-
-    let exists_post = app(
-        c("Exists"),
-        vec![
-            c("X86_64RegAllocLinkedSem.RALinkedState"),
-            lam(c("X86_64RegAllocLinkedSem.RALinkedState"), body_and),
-        ],
-    );
-    let exists_steps = app(c("Exists"), vec![c("Nat"), lam(c("Nat"), exists_post)]);
-    let hentry_ty = app(
-        c("X86_64RegAllocLinkedSem.EntryOK"),
-        vec![
-            c(prog_def_name),
-            c(plan_def_name),
-            nil_ra_callee,
-            OptionBExprAst::BVar(4),
-            OptionBExprAst::BVar(3),
-            OptionBExprAst::BVar(2),
-        ],
-    );
-
-    forall_e(
-        c("X86_64MemSem.MemAbiInitState"),
-        forall_e(
-            app(c("List"), vec![c("NobleMemSem.MemRange")]),
-            forall_e(
-                c("Nat"),
-                forall_e(
-                    c("NobleMemSem.Mem"),
-                    forall_e(c("X86_64RegAllocLinkedSem.RAHavoc"), forall_e(hentry_ty, exists_steps)),
-                ),
-            ),
-        ),
-    )
+    _prog_def_name: &str,
+    _plan_def_name: &str,
+    _artifact_def_name: &str,
+    _artifact_layout: ArtifactByteListLayout,
+) -> Result<OptionBExprAst, ReleaseDenial> {
+    Err(ReleaseDenial::new(
+        E_OPTION_B_REGALLOC_LINKED_STALE_FLAG_QUARANTINED,
+        "Option B RegAllocLinked statement builder is quarantined until Step 4/5 bridges X86_64RegAllocLinkedSem to strict flag-clearing semantics and a compiled-in pinned base closure",
+    ))
 }
 
 /// Consumer-owned builder for the `evalStoreWorldProg ∧ swStepBound` companion equivalence theorem
@@ -933,16 +874,20 @@ fn add_const_demo(buf.u8 %dst, %a: i64, %b: i64, %c: i64) -> i64 {
 
         assert_eq!(built.authority(), OptionBStatementAuthority::ConsumerGenerated);
         assert_eq!(built.binding().expected_defs.len(), 4);
-        assert!(matches!(
-            built.expected_theorem_ast(),
-            OptionBExprAst::ForallE { ty: _, body: _ }
-        ));
-        let ra_ast = build_regalloc_linked_stmt_ast(
+        match built.expected_theorem_ast() {
+            OptionBExprAst::App(lhs_and, rhs_exec) => {
+                assert!(matches!(rhs_exec.as_ref(), OptionBExprAst::ForallE { ty: _, body: _ }));
+                assert!(matches!(lhs_and.as_ref(), OptionBExprAst::App(_, _)));
+            }
+            other => panic!("expected top-level And(validateStoreWorldLinked = true, ForallE ...), got {other:?}"),
+        }
+        let ra_err = build_regalloc_linked_stmt_ast(
             "Demo.prog",
             "Demo.plan",
             "Demo.codeChunks",
             ArtifactByteListLayout::ChunkedListOfLists,
-        );
-        assert!(matches!(ra_ast, OptionBExprAst::ForallE { ty: _, body: _ }));
+        )
+        .expect_err("RegAllocLinked Option B statement builder must be quarantined");
+        assert_eq!(ra_err.code, E_OPTION_B_REGALLOC_LINKED_STALE_FLAG_QUARANTINED);
     }
 }

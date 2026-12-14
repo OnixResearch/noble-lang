@@ -76,7 +76,7 @@ pub use option_b_stmt_builder::{
     build_store_world_prog_eq_companion_ast, store_world_entry_pre_to_optb_ast,
     store_world_prog_to_optb_ast, store_world_stmt_to_optb_ast, ArtifactByteListLayout,
     BehavioralSpecPin, ConsumerBuiltObligation, ConsumerStoreWorldSpec, OptionBProgBindingMode,
-    OptionBTheoremShape,
+    OptionBTheoremShape, E_OPTION_B_REGALLOC_LINKED_STALE_FLAG_QUARANTINED,
 };
 pub use receipt::{
     compute_receipt_blake3_with_depth, compute_receipt_blake3_with_metadata,

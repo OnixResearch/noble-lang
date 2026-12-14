@@ -2260,7 +2260,8 @@ def stepRANonCallStrictFlags (readable writable : List MemRange)
 
 /-- Strict flag-clearing linked step relation (`StepRALinkedStrictFlags`): identical to
 `StepRALinked` except non-call instructions use `stepRANonCallStrictFlags` and `callRel32`
-clears `flagsOpt := none` upon return. -/
+clears BOTH callee entry flags (`cInit` has `zf0/sf0/of0/cf0 := none`, never inheriting
+caller flags!) AND caller return flags (`flagsOpt := none`). -/
 inductive StepRALinkedStrictFlags (image : List UInt8) (callees : List RALinkedCallee)
     (readable writable : List MemRange) (havoc : RAHavoc) :
     StrictRALinkedState → StrictRALinkedState → Prop where
@@ -2293,7 +2294,7 @@ inductive StepRALinkedStrictFlags (image : List UInt8) (callees : List RALinkedC
           r8_0 := st.base.regs .r8, r9_0 := st.base.regs .r9, r10_0 := st.base.regs .r10, r11_0 := st.base.regs .r11,
           r12_0 := st.base.regs .r12, r13_0 := st.base.regs .r13,
           r14_0 := st.base.regs .r14, r15_0 := st.base.regs .r15,
-          zf0 := st.base.flags.zf, sf0 := st.base.flags.sf, of0 := st.base.flags.of_, cf0 := st.base.flags.cf,
+          zf0 := none, sf0 := none, of0 := none, cf0 := none,
           rsp0 := childRsp0, retAddr := BitVec.ofNat 64 nextPc,
           mem0 := memPushed, readable := readable }
         lc.execFn lc.calleeBytes writable fuel cInit = some cPost ∧
@@ -2314,6 +2315,21 @@ inductive StepRALinkedStrictFlags (image : List UInt8) (callees : List RALinkedC
            peakStack := Nat.max st.base.peakStack (st.base.stackDepth + 8 + childPeak)
            callCount := st.base.callCount + 1 },
          none⟩
+
+/-- A linked callee's concrete `execFn` and `peakStackFn` are independent of caller flags on entry:
+entering with cleared `zf0/sf0/of0/cf0 := none` produces the exact same result as entering with
+arbitrary concrete caller flags `fl`. Holds trivially for `callees = []` and for any callee
+verified under `X86_64MemSem` / strict flag-clearing semantics. -/
+def CalleeEntryFlagsInvariant (lc : RALinkedCallee) : Prop :=
+  ∀ writable fuel (cInit : X86_64MemSem.MemAbiInitState) (fl : X86Flags),
+    lc.execFn lc.calleeBytes writable fuel
+      { cInit with zf0 := some fl.zf, sf0 := some fl.sf, of0 := some fl.of_, cf0 := some fl.cf } =
+    lc.execFn lc.calleeBytes writable fuel
+      { cInit with zf0 := none, sf0 := none, of0 := none, cf0 := none } ∧
+    lc.peakStackFn lc.calleeBytes writable fuel
+      { cInit with zf0 := some fl.zf, sf0 := some fl.sf, of0 := some fl.of_, cf0 := some fl.cf } =
+    lc.peakStackFn lc.calleeBytes writable fuel
+      { cInit with zf0 := none, sf0 := none, of0 := none, cf0 := none }
 
 /-- Multi-step strict flag-clearing execution relation for `X86_64RegAllocLinkedSem`. -/
 inductive ExecRALinkedStrictFlags (image : List UInt8) (callees : List RALinkedCallee)
@@ -2394,10 +2410,12 @@ private theorem stepRANonCall_consuming_preserves_flags {readable writable inst 
     | _ => simp [flagConsumingLinked, flagConsumingRA] at hcons
   | _ => simp [flagConsumingLinked] at hcons
 
-/-- **Reverse Soundness (Strict → Base, unconditional from `flagsOpt := none`):**
+/-- **Reverse Soundness (Strict → Base, from `flagsOpt := none`)**:
 Any `ExecRALinkedStrictFlags` trace whose live `flagsOpt` agrees with `base.flags` (automatically
-true starting from `flagsOpt := none`) is a valid `ExecRALinked` trace with identical states! -/
+true starting from `flagsOpt := none`) and whose callees satisfy `CalleeEntryFlagsInvariant` is a
+valid `ExecRALinked` trace with identical states! -/
 theorem execRALinkedStrictFlags_to_exec {image callees readable writable havoc n s0 s1}
+    (hcallees : ∀ lc ∈ callees, CalleeEntryFlagsInvariant lc)
     (hinv : ∀ f, s0.flagsOpt = some f → f = s0.base.flags)
     (hex : ExecRALinkedStrictFlags image callees readable writable havoc n s0 s1) :
     ExecRALinked image callees readable writable havoc n s0.base s1.base := by
@@ -2448,8 +2466,31 @@ theorem execRALinkedStrictFlags_to_exec {image callees readable writable havoc n
             (ih (fun f hf => by rw [hinv f hf, hfp]))
     | callRel32 rel32 nextPc targetOff lc fuel childPeak cPost hrun hdec halign htgt hmemLc
         hoff hbytes hchildDisj hchildPre hcallExec =>
+      rcases hcallExec with ⟨hexec, hpeak, hretPc, hrsp⟩
+      let childRsp0 := a.base.regs .rsp - 8#64
+      let memPushed := X86_64RegAllocSem.writeMem64Le a.base.mem childRsp0 (BitVec.ofNat 64 nextPc)
+      let cInitBase : X86_64MemSem.MemAbiInitState := {
+        rdi := a.base.regs .rdi, rsi := a.base.regs .rsi, rdx := a.base.regs .rdx, rcx := a.base.regs .rcx,
+        rax0 := a.base.regs .rax, rbx0 := a.base.regs .rbx, rbp0 := a.base.regs .rbp,
+        r8_0 := a.base.regs .r8, r9_0 := a.base.regs .r9, r10_0 := a.base.regs .r10, r11_0 := a.base.regs .r11,
+        r12_0 := a.base.regs .r12, r13_0 := a.base.regs .r13,
+        r14_0 := a.base.regs .r14, r15_0 := a.base.regs .r15,
+        zf0 := none, sf0 := none, of0 := none, cf0 := none,
+        rsp0 := childRsp0, retAddr := BitVec.ofNat 64 nextPc,
+        mem0 := memPushed, readable := readable }
+      rcases hcallees lc hmemLc writable fuel cInitBase a.base.flags with ⟨hEqExec, hEqPeak⟩
+      let cInitBase' : X86_64MemSem.MemAbiInitState :=
+        { cInitBase with
+          zf0 := some a.base.flags.zf, sf0 := some a.base.flags.sf,
+          of0 := some a.base.flags.of_, cf0 := some a.base.flags.cf }
+      have hcallExecBase :
+          lc.execFn lc.calleeBytes writable fuel cInitBase' = some cPost ∧
+          lc.peakStackFn lc.calleeBytes writable fuel cInitBase' = some childPeak ∧
+          cPost.retPc = BitVec.ofNat 64 nextPc ∧
+          cPost.rsp = a.base.regs .rsp :=
+        ⟨hEqExec.trans hexec, hEqPeak.trans hpeak, hretPc, hrsp⟩
       exact .step (.callRel32 a.base rel32 nextPc targetOff lc fuel childPeak cPost hrun hdec
-        halign htgt hmemLc hoff hbytes hchildDisj hchildPre hcallExec)
+        halign htgt hmemLc hoff hbytes hchildDisj hchildPre hcallExecBase)
         (ih (fun _ h => by cases h))
 
 /-- Closed 2-state flag-safety CFG invariant for `X86_64RegAllocLinkedSem`. -/
@@ -2543,10 +2584,12 @@ private theorem stepRANonCall_pc_linked {readable writable inst st nextPc st'}
       split at hstep <;> (cases hstep <;> exact ⟨rfl, rfl⟩)
 
 /-- **General Simulation Theorem (`execRALinked_to_strictFlags_of_cfg`)**:
-For ANY linked binary admitting `FlagSafeCfgLinked`, EVERY `ExecRALinked` trace from `SafePC s0.pc`
+For ANY linked binary admitting `FlagSafeCfgLinked` and flag-oblivious callees
+(`CalleeEntryFlagsInvariant`), EVERY `ExecRALinked` trace from `SafePC s0.pc`
 lifts to an exact `ExecRALinkedStrictFlags` trace starting from `flagsOpt := none`! -/
 theorem execRALinked_to_strictFlags_of_cfg {image callees readable writable havoc SafePC LivePC}
-    (hcfg : FlagSafeCfgLinked image SafePC LivePC) :
+    (hcfg : FlagSafeCfgLinked image SafePC LivePC)
+    (hcallees : ∀ lc ∈ callees, CalleeEntryFlagsInvariant lc) :
     ∀ {n s0 s1} (flOpt0 : Option X86Flags),
       ((LivePC s0.pc ∧ flOpt0 = some s0.flags) ∨ SafePC s0.pc) →
       ExecRALinked image callees readable writable havoc n s0 s1 →
@@ -2740,9 +2783,28 @@ theorem execRALinked_to_strictFlags_of_cfg {image callees readable writable havo
           rw [hdec] at hdec'; simp only [Option.some.injEq, Prod.mk.injEq] at hdec'
           rcases hdec' with ⟨rfl, rfl⟩
           exact hnext
+      rcases hcallExec with ⟨hexec, hpeak, hretPc, hrsp⟩
+      let childRsp0 := a.regs .rsp - 8#64
+      let memPushed := X86_64RegAllocSem.writeMem64Le a.mem childRsp0 (BitVec.ofNat 64 nextPc)
+      let cInitStrict : X86_64MemSem.MemAbiInitState := {
+        rdi := a.regs .rdi, rsi := a.regs .rsi, rdx := a.regs .rdx, rcx := a.regs .rcx,
+        rax0 := a.regs .rax, rbx0 := a.regs .rbx, rbp0 := a.regs .rbp,
+        r8_0 := a.regs .r8, r9_0 := a.regs .r9, r10_0 := a.regs .r10, r11_0 := a.regs .r11,
+        r12_0 := a.regs .r12, r13_0 := a.regs .r13,
+        r14_0 := a.regs .r14, r15_0 := a.regs .r15,
+        zf0 := none, sf0 := none, of0 := none, cf0 := none,
+        rsp0 := childRsp0, retAddr := BitVec.ofNat 64 nextPc,
+        mem0 := memPushed, readable := readable }
+      rcases hcallees lc hmemLc writable fuel cInitStrict a.flags with ⟨hEqExec, hEqPeak⟩
+      have hcallExecStrict :
+          lc.execFn lc.calleeBytes writable fuel cInitStrict = some cPost ∧
+          lc.peakStackFn lc.calleeBytes writable fuel cInitStrict = some childPeak ∧
+          cPost.retPc = BitVec.ofNat 64 nextPc ∧
+          cPost.rsp = a.regs .rsp :=
+        ⟨hEqExec.symm.trans hexec, hEqPeak.symm.trans hpeak, hretPc, hrsp⟩
       rcases ih none (Or.inr hSnext) with ⟨fl1, hex'⟩
       exact ⟨fl1, .step (.callRel32 ⟨a, flOpt0⟩ rel32 nextPc targetOff lc fuel childPeak cPost
-        hrun hdec halign htgt hmemLc hoff hbytes hchildDisj hchildPre hcallExec) hex'⟩
+        hrun hdec halign htgt hmemLc hoff hbytes hchildDisj hchildPre hcallExecStrict) hex'⟩
 
 /-- Compositional open fragment for `X86_64RegAllocLinkedSem` over byte range `[pcEntry, pcExit)`. -/
 structure FlagSafeFragBodyLinked (image : List UInt8) (pcEntry pcExit : Nat)
@@ -4182,6 +4244,7 @@ every ALU/mul/shift/inc/xorSelf32/bswap16Reg/call instruction and failing closed
 theorem validateRALinked_strict_flags_equiv (prog : StoreWorldProg) (plan : RALinkedPlan)
     (callees : List RALinkedCallee) (imageChunks : List (List UInt8))
     (hval : validateRALinked prog plan callees imageChunks = true)
+    (hcallees : ∀ lc ∈ callees, CalleeEntryFlagsInvariant lc)
     (readable writable : List MemRange) (havoc : RAHavoc)
     (n : Nat) (s0 s1 : RALinkedState) (hpc0 : s0.pc = 0) :
     ExecRALinked imageChunks.flatten callees readable writable havoc n s0 s1 ↔
@@ -4190,9 +4253,9 @@ theorem validateRALinked_strict_flags_equiv (prog : StoreWorldProg) (plan : RALi
   constructor
   · intro hex
     rcases validateRALinked_flagSafeCfg prog plan callees imageChunks hval with ⟨S, L, h0, hcfg⟩
-    exact execRALinked_to_strictFlags_of_cfg hcfg none (Or.inr (hpc0 ▸ h0)) hex
+    exact execRALinked_to_strictFlags_of_cfg hcfg hcallees none (Or.inr (hpc0 ▸ h0)) hex
   · rintro ⟨flOpt1, hexS⟩
-    exact execRALinkedStrictFlags_to_exec (fun _ h => by cases h) hexS
+    exact execRALinkedStrictFlags_to_exec hcallees (fun _ h => by cases h) hexS
 
 end RegAllocLinked
 
@@ -4379,15 +4442,65 @@ inductive ExecStoreWorldStrictFlags (code : List UInt8) (linkEnv : LinkEnv)
       (h2 : ExecStoreWorldStrictFlags code linkEnv havoc n s1 s2) :
       ExecStoreWorldStrictFlags code linkEnv havoc (n + 1) s0 s2
 
-/-- Strict flag-clearing concrete linked-binary step relation for `X86_64StoreWorldSem`. -/
+/-- A linked `StoreWorld`/`CallLink` callee's concrete `execFn` is independent of caller flags on
+entry: entering with cleared `zf0/sf0/of0/cf0 := none` produces the exact same result as entering
+with arbitrary concrete caller flags `fl`. -/
+def LinkedCalleeEntryFlagsInvariant (lc : LinkedCallee) : Prop :=
+  ∀ writable fuel (cInit : X86_64MemSem.MemAbiInitState) (fl : CallFlags),
+    lc.execFn lc.calleeBytes writable fuel
+      { cInit with zf0 := some fl.zf, sf0 := some fl.sf, of0 := some fl.of, cf0 := some fl.cf } =
+    lc.execFn lc.calleeBytes writable fuel
+      { cInit with zf0 := none, sf0 := none, of0 := none, cf0 := none }
+
+/-- Strict flag-clearing concrete linked-binary step relation for `X86_64StoreWorldSem`:
+non-call instructions step under `StepStoreWorldNonCallStrictFlags`, and `concreteCall` clears
+BOTH callee entry flags (`cInit` has `zf0/sf0/of0/cf0 := none`, never inheriting caller flags!)
+AND caller return flags (`flagsOpt := none`). -/
 inductive StepStoreWorldLinkedStrictFlags (linkedImage : List UInt8) (callees : List LinkedCallee)
     (havoc : Nat → CallerSavedHavoc) : StrictCallLinkState → StrictCallLinkState → Prop where
-  | step {s0 s1 : CallLinkState} {f0 f1 : Option CallFlags} {ins : StoreWorldInstr} {len : Nat}
-      (hdec : decodeStoreWorldAt linkedImage s0.pc = some (ins, len))
-      (hflUse : flagConsumingSW ins = true → f0 = some s0.flags)
-      (hstep : StepStoreWorldLinked linkedImage callees havoc s0 s1)
-      (hflNext : strictFlagsTransitionSW ins f0 s1 = some f1) :
-      StepStoreWorldLinkedStrictFlags linkedImage callees havoc ⟨s0, f0⟩ ⟨s1, f1⟩
+  | callerInstr {s0 s1 : StrictCallLinkState}
+      (h : StepStoreWorldNonCallStrictFlags linkedImage s0 s1) :
+      StepStoreWorldLinkedStrictFlags linkedImage callees havoc s0 s1
+  | concreteCall {st : StrictCallLinkState} {disp : BitVec 32} {targetOff : Nat}
+      {lc : LinkedCallee} {fuel : Nat} {cPost : X86_64MemSem.MemAbiPostState}
+      (hrun : st.base.halted = false)
+      (hdec : decodeStoreWorldAt linkedImage st.base.pc = some (.base (.callRel32 disp), 5))
+      (htarget : (st.base.pc + 5 : Int) + disp.toInt = (targetOff : Int))
+      (hmem_lc : lc ∈ callees)
+      (hoff_eq : lc.targetOff = targetOff)
+      (hbytes : hasBytesAt linkedImage targetOff lc.calleeBytes)
+      (halign : st.base.rsp.toNat % 16 = 0)
+      (hlim : st.base.stackDepth + 8 + lc.contract.calleeStackBytes ≤ st.base.stackLimit)
+      (hpre : lc.contract.precond st.base.rdi st.base.rsi st.base.rdx st.base.rcx
+        st.base.mem st.base.readable st.base.writable)
+      (hcalleeExec :
+        let cInit : X86_64MemSem.MemAbiInitState :=
+          { rdi := st.base.rdi, rsi := st.base.rsi, rdx := st.base.rdx, rcx := st.base.rcx,
+            rax0 := st.base.rax, r8_0 := st.base.r8, r9_0 := st.base.r9,
+            r10_0 := st.base.r10, r11_0 := st.base.r11,
+            rbx0 := st.base.rbx, rbp0 := st.base.rbp, r12_0 := st.base.r12,
+            r13_0 := st.base.r13, r14_0 := st.base.r14, r15_0 := st.base.r15,
+            rsp0 := st.base.rsp - 8#64,
+            zf0 := none, sf0 := none, of0 := none, cf0 := none,
+            mem0 := st.base.mem, readable := st.base.readable,
+            retAddr := BitVec.ofNat 64 (st.base.pc + 5) }
+        lc.execFn lc.calleeBytes st.base.writable fuel cInit = some cPost ∧
+        cPost.rsp = st.base.rsp ∧
+        cPost.retPc = BitVec.ofNat 64 (st.base.pc + 5)) :
+      StepStoreWorldLinkedStrictFlags linkedImage callees havoc st
+        ⟨let hv := havoc st.base.callCount
+         { st.base with
+           rax := cPost.rax,
+           mem := cPost.mem,
+           rbx := cPost.rbx, rbp := cPost.rbp,
+           r12 := cPost.r12, r13 := cPost.r13, r14 := cPost.r14, r15 := cPost.r15,
+           rcx := hv.rcx, rdx := hv.rdx, rsi := hv.rsi, rdi := hv.rdi,
+           r8 := hv.r8, r9 := hv.r9, r10 := hv.r10, r11 := hv.r11,
+           flags := hv.flags,
+           maxStackUsed := Nat.max st.base.maxStackUsed (st.base.stackDepth + 8 + lc.contract.calleeStackBytes),
+           pc := st.base.pc + 5,
+           callCount := st.base.callCount + 1 },
+         none⟩
 
 inductive ExecStoreWorldLinkedStrictFlags (linkedImage : List UInt8) (callees : List LinkedCallee)
     (havoc : Nat → CallerSavedHavoc) : Nat → StrictCallLinkState → StrictCallLinkState → Prop where
@@ -4413,11 +4526,33 @@ theorem execStoreWorldStrictFlags_to_exec {code linkEnv havoc n s0 s1}
   | step h1 _ ih => cases h1 with | step _ _ hs _ => exact .step hs ih
 
 theorem execStoreWorldLinkedStrictFlags_to_exec {linkedImage callees havoc n s0 s1}
+    (hcallees : ∀ lc ∈ callees, LinkedCalleeEntryFlagsInvariant lc)
     (hex : ExecStoreWorldLinkedStrictFlags linkedImage callees havoc n s0 s1) :
     ExecStoreWorldLinked linkedImage callees havoc n s0.base s1.base := by
   induction hex with
   | zero _ => exact .zero _
-  | step h1 _ ih => cases h1 with | step _ _ hs _ => exact .step hs ih
+  | @step _ a _ _ h1 _ ih =>
+    cases h1 with
+    | callerInstr hnc =>
+      cases hnc with
+      | step _ _ hs _ => exact .step (.callerInstr hs) ih
+    | @concreteCall disp targetOff lc fuel cPost hrun hdec htarget hmem_lc hoff_eq hbytes halign hlim hpre hcalleeExec =>
+      rcases hcalleeExec with ⟨hexec, hrsp, hret⟩
+      let cInitBase : X86_64MemSem.MemAbiInitState :=
+        { rdi := a.base.rdi, rsi := a.base.rsi, rdx := a.base.rdx, rcx := a.base.rcx,
+          rax0 := a.base.rax, r8_0 := a.base.r8, r9_0 := a.base.r9,
+          r10_0 := a.base.r10, r11_0 := a.base.r11,
+          rbx0 := a.base.rbx, rbp0 := a.base.rbp, r12_0 := a.base.r12,
+          r13_0 := a.base.r13, r14_0 := a.base.r14, r15_0 := a.base.r15,
+          rsp0 := a.base.rsp - 8#64,
+          zf0 := none, sf0 := none, of0 := none, cf0 := none,
+          mem0 := a.base.mem, readable := a.base.readable,
+          retAddr := BitVec.ofNat 64 (a.base.pc + 5) }
+      have hEqExec := hcallees lc hmem_lc a.base.writable fuel cInitBase a.base.flags
+      exact .step
+        (.concreteCall hrun hdec htarget hmem_lc hoff_eq hbytes halign hlim hpre
+          ⟨hEqExec.trans hexec, hrsp, hret⟩)
+        ih
 
 /-! ### Unified 2-State Flag-Safety CFG for `CallLink` and `StoreWorld` -/
 
@@ -4833,7 +4968,8 @@ theorem execStoreWorld_to_strictFlags_of_cfg {code linkEnv havoc SafePC LivePC}
       exact ⟨fl2, .step (.step hdec huse h1 htr) hex'⟩
 
 theorem execStoreWorldLinked_to_strictFlags_of_cfg {linkedImage callees havoc SafePC LivePC}
-    (hcfg : FlagSafeCfgSW linkedImage SafePC LivePC) :
+    (hcfg : FlagSafeCfgSW linkedImage SafePC LivePC)
+    (hcallees : ∀ lc ∈ callees, LinkedCalleeEntryFlagsInvariant lc) :
     ∀ {n s0 s1} (flOpt0 : Option CallFlags),
       ((LivePC s0.pc ∧ flOpt0 = some s0.flags) ∨ SafePC s0.pc) →
       ExecStoreWorldLinked linkedImage callees havoc n s0 s1 →
@@ -4842,25 +4978,43 @@ theorem execStoreWorldLinked_to_strictFlags_of_cfg {linkedImage callees havoc Sa
   induction hex generalizing flOpt0 with
   | zero st => exact ⟨flOpt0, .zero ⟨st, flOpt0⟩⟩
   | @step m a b c h1 hrest ih =>
-    have hinfo : ∃ ins len, decodeStoreWorldAt linkedImage a.pc = some (ins, len) ∧
-        (flagPreservingSW ins = true → b.flags = a.flags) ∧
-        (flagConsumingSW ins = true → b.flags = a.flags) ∧
-        swStepPcRel a b ins len := by
-      cases h1 with
-      | callerInstr hnc => exact stepSWNonCall_info hnc
-      | concreteCall _ hd _ _ _ _ _ _ _ _ =>
-        exact ⟨_, _, hd, fun h => by simp [flagPreservingSW, flagClobberingSW, flagClobberingCL] at h,
-          fun h => by simp [flagConsumingSW, flagConsumingCL] at h, rfl⟩
-    rcases hinfo with ⟨ins, len, hdec, hpr, hco, hpc⟩
-    rcases lift_stepSW_of_cfg hcfg hdec hpr hco hpc flOpt0 hinv with ⟨fl1, huse, htr, hhalted | hinvB⟩
-    · cases hrest with
-      | zero _ => exact ⟨fl1, .step (.step hdec huse h1 htr) (.zero _)⟩
-      | step h2 _ =>
-        cases h2 with
-        | callerInstr hnc2 => have hr2 := stepSWNonCall_not_halted hnc2; rw [hhalted] at hr2; cases hr2
-        | concreteCall hr2 _ _ _ _ _ _ _ _ _ => rw [hhalted] at hr2; cases hr2
-    · rcases ih fl1 hinvB with ⟨fl2, hex'⟩
-      exact ⟨fl2, .step (.step hdec huse h1 htr) hex'⟩
+    cases h1 with
+    | callerInstr hnc =>
+      rcases stepSWNonCall_info hnc with ⟨ins, len, hdec, hpr, hco, hpc⟩
+      rcases lift_stepSW_of_cfg hcfg hdec hpr hco hpc flOpt0 hinv with ⟨fl1, huse, htr, hhalted | hinvB⟩
+      · cases hrest with
+        | zero _ => exact ⟨fl1, .step (.callerInstr (.step hdec huse hnc htr)) (.zero _)⟩
+        | step h2 _ =>
+          cases h2 with
+          | callerInstr hnc2 => have hr2 := stepSWNonCall_not_halted hnc2; rw [hhalted] at hr2; cases hr2
+          | concreteCall hr2 _ _ _ _ _ _ _ _ _ => rw [hhalted] at hr2; cases hr2
+      · rcases ih fl1 hinvB with ⟨fl2, hex'⟩
+        exact ⟨fl2, .step (.callerInstr (.step hdec huse hnc htr)) hex'⟩
+    | @concreteCall disp targetOff lc fuel cPost hrun hdec htarget hmem_lc hoff_eq hbytes halign hlim hpre hcalleeExec =>
+      have hSnext : SafePC (a.pc + 5) := by
+        rcases hinv with ⟨hL, _⟩ | hS
+        · rcases hcfg.live_step a.pc hL with ⟨ins', len', ⟨hd', _⟩, hncl, _⟩
+          rw [hdec] at hd'; simp only [Option.some.injEq, Prod.mk.injEq] at hd'
+          rcases hd' with ⟨rfl, rfl⟩
+          simp [flagClobberingSW, flagClobberingCL] at hncl
+        · rcases hcfg.safe_step a.pc hS with ⟨ins', len', ⟨hd', _⟩, _, hnext⟩
+          rw [hdec] at hd'; simp only [Option.some.injEq, Prod.mk.injEq] at hd'
+          rcases hd' with ⟨rfl, rfl⟩
+          exact hnext
+      rcases hcalleeExec with ⟨hexec, hrsp, hret⟩
+      let cInitStrict : X86_64MemSem.MemAbiInitState :=
+        { rdi := a.rdi, rsi := a.rsi, rdx := a.rdx, rcx := a.rcx,
+          rax0 := a.rax, r8_0 := a.r8, r9_0 := a.r9, r10_0 := a.r10, r11_0 := a.r11,
+          rbx0 := a.rbx, rbp0 := a.rbp, r12_0 := a.r12, r13_0 := a.r13,
+          r14_0 := a.r14, r15_0 := a.r15, rsp0 := a.rsp - 8#64,
+          zf0 := none, sf0 := none, of0 := none, cf0 := none,
+          mem0 := a.mem, readable := a.readable, retAddr := BitVec.ofNat 64 (a.pc + 5) }
+      have hEqExec := hcallees lc hmem_lc a.writable fuel cInitStrict a.flags
+      rcases ih none (Or.inr hSnext) with ⟨fl2, hex'⟩
+      exact ⟨fl2, .step
+        (.concreteCall (st := ⟨a, flOpt0⟩) hrun hdec htarget hmem_lc hoff_eq hbytes halign hlim hpre
+          ⟨hEqExec.symm.trans hexec, hrsp, hret⟩)
+        hex'⟩
 
 /-! ### Compositional Open Fragments & Validator Proofs for `CallLink` and `StoreWorld` -/
 
@@ -6091,6 +6245,7 @@ Exact IFF equivalence between `ExecStoreWorldLinked` and strict flag-clearing
 theorem validateStoreWorldLinked_strict_flags_equiv (prog : StoreWorldProg) (callees : List LinkedCallee)
     (callerChunks linkedImageChunks : List (List UInt8))
     (hval : validateStoreWorldLinked prog callees callerChunks linkedImageChunks = true)
+    (hcallees : ∀ lc ∈ callees, LinkedCalleeEntryFlagsInvariant lc)
     (havoc : Nat → CallerSavedHavoc)
     (n : Nat) (s0 s1 : CallLinkState) (hpc0 : s0.pc = 0) :
     ExecStoreWorldLinked linkedImageChunks.flatten callees havoc n s0 s1 ↔
@@ -6098,9 +6253,9 @@ theorem validateStoreWorldLinked_strict_flags_equiv (prog : StoreWorldProg) (cal
   constructor
   · intro hex
     rcases validateStoreWorldLinked_flagSafeCfg prog callees callerChunks linkedImageChunks hval with ⟨S, L, h0, hcfg⟩
-    exact execStoreWorldLinked_to_strictFlags_of_cfg hcfg none (Or.inr (hpc0 ▸ h0)) hex
+    exact execStoreWorldLinked_to_strictFlags_of_cfg hcfg hcallees none (Or.inr (hpc0 ▸ h0)) hex
   · rintro ⟨_, hexS⟩
-    exact execStoreWorldLinkedStrictFlags_to_exec hexS
+    exact execStoreWorldLinkedStrictFlags_to_exec hcallees hexS
 
 /-! ### `X86_64CallLinkSem` (`validateScalarCallProg` & `validateLinkedBinary`) via Embedding into `StoreWorld`! -/
 
@@ -6510,6 +6665,55 @@ theorem neg_ctrl_validateStoreWorldLinked_rejects_stale_flag :
     validateStoreWorldProg sampleSWProg [] [staleCmpAddJccBytes] = false ∧
     validateStoreWorldLinked sampleSWProg [] [staleCmpAddJccBytes] [staleCmpAddJccBytes] = false := by
   constructor <;> decide
+
+/-- **Negative Control 10 (`neg_ctrl_ra_linked_strict_clears_callee_entry_flags`)**:
+Under `StepRALinkedStrictFlags`, `callRel32` clears all 4 entry flags (`zf0/sf0/of0/cf0 := none`)
+passed to `lc.execFn`, so a callee that tries to read `cInit.zf0` inherited from the caller's live
+flags is rejected fail-closed! -/
+theorem neg_ctrl_ra_linked_strict_clears_callee_entry_flags
+    (image : List UInt8) (lc : X86_64RegAllocLinkedSem.RALinkedCallee)
+    (readable writable : List NobleMemSem.MemRange) (havoc : X86_64RegAllocLinkedSem.RAHavoc)
+    (st : RegAllocLinked.StrictRALinkedState) (rel32 : BitVec 32) (nextPc : Nat)
+    (hdec : decodeLinkedAt image st.base.pc = some (.callRel32 rel32, nextPc))
+    (hneedsFlag : ∀ bytes w fuel (cInit : X86_64MemSem.MemAbiInitState),
+      cInit.zf0 = none → lc.execFn bytes w fuel cInit = none) :
+    ¬ ∃ st', RegAllocLinked.StepRALinkedStrictFlags image [lc] readable writable havoc st st' := by
+  rintro ⟨st', hstep⟩
+  cases hstep with
+  | nonCall _ inst _ _ hdec' hnc =>
+    rw [hdec] at hdec'; simp only [Option.some.injEq, Prod.mk.injEq] at hdec'
+    rcases hdec' with ⟨rfl, rfl⟩
+    simp [RegAllocLinked.stepRANonCallStrictFlags, RegAllocLinked.flagConsumingLinked,
+      RegAllocLinked.flagClobberingLinked, stepRANonCall] at hnc
+  | callRel32 _ _ _ lc' _ _ _ _ _ _ _ hmem _ _ _ _ hcallExec =>
+    simp only [List.mem_singleton] at hmem; subst hmem
+    rcases hcallExec with ⟨hexec, _, _, _⟩
+    rw [hneedsFlag _ _ _ _ rfl] at hexec
+    cases hexec
+
+/-- **Negative Control 11 (`neg_ctrl_sw_linked_strict_clears_callee_entry_flags`)**:
+Under `StepStoreWorldLinkedStrictFlags`, `concreteCall` clears all 4 entry flags
+(`zf0/sf0/of0/cf0 := none`) passed to `lc.execFn`, so a callee that tries to read `cInit.zf0`
+inherited from the caller's live flags is rejected fail-closed! -/
+theorem neg_ctrl_sw_linked_strict_clears_callee_entry_flags
+    (image : List UInt8) (lc : X86_64CallLinkSem.LinkedCallee)
+    (havoc : Nat → X86_64CallLinkSem.CallerSavedHavoc)
+    (st : CallLinkAndStoreWorld.StrictCallLinkState) (disp : BitVec 32)
+    (hdec : X86_64StoreWorldSem.decodeStoreWorldAt image st.base.pc = some (.base (.callRel32 disp), 5))
+    (hneedsFlag : ∀ bytes w fuel (cInit : X86_64MemSem.MemAbiInitState),
+      cInit.zf0 = none → lc.execFn bytes w fuel cInit = none) :
+    ¬ ∃ st', CallLinkAndStoreWorld.StepStoreWorldLinkedStrictFlags image [lc] havoc st st' := by
+  rintro ⟨st', hstep⟩
+  cases hstep with
+  | callerInstr hnc =>
+    cases hnc with
+    | step _ _ hs _ =>
+      cases hs <;> simp_all
+  | concreteCall _ _ _ hmem _ _ _ _ _ hcalleeExec =>
+    simp only [List.mem_singleton] at hmem; subst hmem
+    rcases hcalleeExec with ⟨hexec, _, _⟩
+    rw [hneedsFlag _ _ _ _ rfl] at hexec
+    cases hexec
 
 /-- **Positive Control (`pos_ctrl_ra_strict_allows_nonadjacent_mov_between_cmp_jcc`)**:
 Confirms our strict flag-clearing semantics does NOT require syntactic adjacency — a flag-preserving

@@ -104,7 +104,29 @@ pub enum EggExpr {
     },
 }
 
+/// Fallible domain-separated BLAKE3 (`BLAKE3(domain || 0x00 || data)`), rejecting empty or
+/// NUL-containing domains with `E_CANON_INVALID_DOMAIN` per `docs/identity-canonicalization-protocol.md`.
+pub fn try_blake3_domain(domain: &str, data: &[u8]) -> Result<String, String> {
+    if domain.is_empty() || domain.as_bytes().contains(&0) {
+        return Err(
+            "E_CANON_INVALID_DOMAIN: blake3 domain must be non-empty and contain no NUL bytes"
+                .to_string(),
+        );
+    }
+    let mut h = blake3::Hasher::new();
+    h.update(domain.as_bytes());
+    h.update(b"\0");
+    h.update(data);
+    Ok(h.finalize().to_hex().to_string())
+}
+
+/// Domain-separated BLAKE3 (`BLAKE3(domain || 0x00 || data)`).
+/// Panics with `E_CANON_INVALID_DOMAIN` if `domain` is empty or contains a NUL byte (`0x00`).
 pub fn blake3_domain(domain: &str, data: &[u8]) -> String {
+    assert!(
+        !domain.is_empty() && !domain.as_bytes().contains(&0),
+        "E_CANON_INVALID_DOMAIN: blake3 domain must be non-empty and contain no NUL bytes"
+    );
     let mut h = blake3::Hasher::new();
     h.update(domain.as_bytes());
     h.update(b"\0");
@@ -475,5 +497,37 @@ impl NGraph {
             exprs.push(e);
         }
         Ok(exprs[out_node].clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blake3_domain_matches_canonical_formula_and_rejects_invalid_domains() {
+        let h = blake3_domain("noble-spec/v1", b"payload");
+        assert_eq!(h.len(), 64);
+        assert!(h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        assert_eq!(try_blake3_domain("noble-spec/v1", b"payload").expect("valid domain"), h);
+
+        let err_empty = try_blake3_domain("", b"payload").expect_err("empty domain must fail");
+        assert!(err_empty.contains("E_CANON_INVALID_DOMAIN"), "got: {err_empty}");
+
+        let err_nul = try_blake3_domain("noble-spec\0/v1", b"payload")
+            .expect_err("NUL-containing domain must fail");
+        assert!(err_nul.contains("E_CANON_INVALID_DOMAIN"), "got: {err_nul}");
+    }
+
+    #[test]
+    #[should_panic(expected = "E_CANON_INVALID_DOMAIN")]
+    fn blake3_domain_panics_on_empty_domain() {
+        let _ = blake3_domain("", b"payload");
+    }
+
+    #[test]
+    #[should_panic(expected = "E_CANON_INVALID_DOMAIN")]
+    fn blake3_domain_panics_on_nul_byte_in_domain() {
+        let _ = blake3_domain("noble\0domain", b"payload");
     }
 }

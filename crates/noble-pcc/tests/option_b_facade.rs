@@ -66,6 +66,7 @@ use noble_ssa_ast::{
 
 const OPTB_BINDING_THM_PROG_EQ: &str = "optb_chacha20BlockProg_eq";
 const OPTB_BINDING_THM_NONVACUOUS: &str = "optb_chacha20_entry_pre_nonvacuous";
+const OPTB_BINDING_THM_VALIDATED_SOUND: &str = "optb_chacha20_sw_pcc_sound_validated";
 
 const CHACHA20_ARTIFACT_BLAKE3_HEX: &str =
     "b04f52c48eb5bddd950d41f669854f601ebfeefd05a395250ad1876480fe8f4c";
@@ -880,7 +881,7 @@ fn chacha20_binding(
         abi_id: *blake3::hash(b"noble-abi/v1:x86_64-sysv-store-world:stack1032").as_bytes(),
         candidate_ssa_blake3,
         artifact_blake3,
-        theorem_name: "NobleRfc8439LoopByteProof.sw_store_world_pcc_sound".to_string(),
+        theorem_name: OPTB_BINDING_THM_VALIDATED_SOUND.to_string(),
         expected_defs: vec![
             OptionBExpectedDef {
                 name: "NobleRfc8439LoopByteProof.chacha20BlockChunks".to_string(),
@@ -1128,7 +1129,7 @@ fn expected_chacha20_sw_pcc_sound_ast() -> OptionBExprAst {
         ],
     );
 
-    forall_e(
+    let exec_forall = forall_e(
         c("X86_64MemSem.MemAbiInitState"),
         forall_e(
             app(c("List"), vec![c("NobleMemSem.MemRange")]),
@@ -1146,7 +1147,21 @@ fn expected_chacha20_sw_pcc_sound_ast() -> OptionBExprAst {
                 ),
             ),
         ),
-    )
+    );
+    let validator_conj = eq(
+        c("Bool"),
+        app(
+            c("X86_64StoreWorldSem.validateStoreWorldLinked"),
+            vec![
+                c("NobleRfc8439LoopByteProof.chacha20BlockProg"),
+                app(c("List.nil"), vec![c("X86_64CallLinkSem.LinkedCallee")]),
+                c("NobleRfc8439LoopByteProof.chacha20BlockChunks"),
+                c("NobleRfc8439LoopByteProof.chacha20BlockChunks"),
+            ],
+        ),
+        c("Bool.true"),
+    );
+    app(c("And"), vec![validator_conj, exec_forall])
 }
 
 #[test]
@@ -1348,6 +1363,34 @@ fn live_option_b_facade_certifies_and_revalidates_receipt() {
     proof_src.push_str(&render_binding_defs_lean(&binding));
     proof_src.push_str(&render_chacha20_prog_eq_theorem_lean(&parsed_ssa));
     proof_src.push_str(&render_chacha20_nonvacuous_theorem_lean());
+    proof_src.push_str(&format!(
+        "\ntheorem {OPTB_BINDING_THM_VALIDATED_SOUND} :\n\
+         \x20\x20X86_64StoreWorldSem.validateStoreWorldLinked NobleRfc8439LoopByteProof.chacha20BlockProg []\n\
+         \x20\x20\x20\x20NobleRfc8439LoopByteProof.chacha20BlockChunks NobleRfc8439LoopByteProof.chacha20BlockChunks = true ∧\n\
+         \x20\x20(∀ (init : X86_64MemSem.MemAbiInitState) (writable : List NobleMemSem.MemRange) (stackLimit : Nat)\n\
+         \x20\x20\x20\x20(stackMem0 : NobleMemSem.Mem)\n\
+         \x20\x20\x20\x20(halign : init.rsp0.toNat % 16 = 8)\n\
+         \x20\x20\x20\x20(hstack : 1032 ≤ stackLimit)\n\
+         \x20\x20\x20\x20(hdisj : X86_64CallLinkSem.StackMemDisjoint init.rsp0 stackLimit init.readable writable)\n\
+         \x20\x20\x20\x20(hpre : X86_64StoreWorldSem.SWEntryPreSat NobleRfc8439LoopByteProof.chacha20BlockEntryPre init writable),\n\
+         \x20\x20\x20\x20let spec := X86_64StoreWorldSem.evalStoreWorldProg NobleRfc8439LoopByteProof.chacha20BlockProg []\n\
+         \x20\x20\x20\x20\x20\x20init.rdi init.rsi init.rdx init.rcx init.mem0\n\
+         \x20\x20\x20\x20∀ (havoc : Nat → X86_64CallLinkSem.CallerSavedHavoc),\n\
+         \x20\x20\x20\x20\x20\x20∃ (steps : Nat) (post : X86_64CallLinkSem.CallLinkState),\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20X86_64StoreWorldSem.ExecStoreWorldLinked NobleRfc8439LoopByteProof.chacha20BlockChunks.flatten []\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20havoc steps (X86_64CallLinkSem.initCallLinkState init writable stackLimit stackMem0) post ∧\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20steps ≤ X86_64StoreWorldSem.swStepBound NobleRfc8439LoopByteProof.chacha20BlockProg [] init ∧\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20post.halted = true ∧\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20post.rax = spec.1 ∧\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20(∀ addr : BitVec 64, post.mem addr = spec.2 addr) ∧\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20NobleMemSem.memFramePreserved init.mem0 post.mem writable ∧\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20post.rbx = init.rbx0 ∧ post.rbp = init.rbp0 ∧\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20post.r12 = init.r12_0 ∧ post.r13 = init.r13_0 ∧\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20post.r14 = init.r14_0 ∧ post.r15 = init.r15_0 ∧\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20post.rsp = init.rsp0 + 8#64 ∧ post.retPc = init.retAddr ∧\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20post.maxStackUsed ≤ 1032) :=\n\
+         \x20\x20⟨NobleRfc8439LoopByteProof.chacha20Block_validate_linked, NobleRfc8439LoopByteProof.sw_store_world_pcc_sound⟩\n"
+    ));
 
     let roots = [
         binding.theorem_name.as_str(),

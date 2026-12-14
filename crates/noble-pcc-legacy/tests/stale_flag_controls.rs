@@ -17,9 +17,12 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::ops::Deref;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use noble_pcc::pcc_elf::{LeanTrustOptions, DEFAULT_LEAN_BIN, PINNED_LEAN_435_BINARY_SHA256};
 use noble_pcc_legacy::pcc_legacy_runner::{
@@ -86,107 +89,161 @@ fn proof_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../verification/gpu-lower/proofs")
 }
 
-fn make_temp_dir(label: &str) -> PathBuf {
-    let seq = TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "noble-stale-flag-ctrl-{label}-{}-{seq}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).expect("create temp test dir");
-    dir
+/// Private `0o700` temporary directory with PID + monotonic counter + nanosecond nonce,
+/// created exclusively via `DirBuilder::create` and automatically removed on `Drop`.
+struct PrivateTempDir {
+    path: PathBuf,
+}
+
+impl PrivateTempDir {
+    fn new(label: &str) -> Self {
+        let pid = std::process::id();
+        let base = std::env::temp_dir();
+        for _ in 0..64 {
+            let seq = TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+            let nonce = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0u128, |d| d.as_nanos());
+            let dir = base.join(format!("noble-stale-flag-ctrl-{label}-{pid}-{seq}-{nonce:x}"));
+            match fs::DirBuilder::new().mode(0o700).create(&dir) {
+                Ok(()) => return Self { path: dir },
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("create private 0o700 temp dir `{}`: {e}", dir.display()),
+            }
+        }
+        panic!("exhausted private temp dir attempts for `{label}`");
+    }
+}
+
+impl Deref for PrivateTempDir {
+    type Target = Path;
+
+    fn deref(&self) -> &Self::Target {
+        &self.path
+    }
+}
+
+impl Drop for PrivateTempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+enum SharedOleanDir {
+    EnvOverride(PathBuf),
+    Private(Arc<PrivateTempDir>),
+}
+
+impl SharedOleanDir {
+    fn oleans_path(&self) -> PathBuf {
+        match self {
+            Self::EnvOverride(p) => p.clone(),
+            Self::Private(guard) => guard.join("oleans"),
+        }
+    }
+}
+
+fn make_temp_dir(label: &str) -> PrivateTempDir {
+    PrivateTempDir::new(label)
 }
 
 /// Shared 12-module base `.olean` directory (contains the entire closure for all 4 routes:
 /// `X86_64CallLinkSem`, `X86_64StoreWorldSem`, `X86_64RegAllocSem`, `X86_64RegAllocLinkedSem`).
-/// Reuses prebuilt `.olean`s from `NOBLE_TEST_REGALLOC_LINKED_OLEAN_DIR` or
-/// `/tmp/noble_flag_check_oleans` when present; otherwise cold-builds once via
-/// `AdmittedBaseClosure::compile_from_snapshot`.
-fn shared_all_base_oleans_dir() -> PathBuf {
-    static SHARED: OnceLock<PathBuf> = OnceLock::new();
-    SHARED
-        .get_or_init(|| {
-            let candidates = [
-                std::env::var("NOBLE_TEST_REGALLOC_LINKED_OLEAN_DIR")
-                    .ok()
-                    .map(PathBuf::from),
-                Some(PathBuf::from("/tmp/noble_flag_check_oleans")),
-            ];
-            for candidate in candidates.into_iter().flatten() {
-                if REGALLOC_LINKED_LEAN_MODULES
-                    .iter()
-                    .chain(CALL_LINK_LEAN_MODULES.iter())
-                    .all(|m| candidate.join(format!("{m}.olean")).is_file())
-                {
-                    return candidate;
-                }
-            }
-            let pdir = proof_dir();
-            let root = make_temp_dir("shared-oleans");
-            let tc = PinnedToolchain::verify(
-                Path::new(DEFAULT_LEAN_BIN),
-                &LeanTrustOptions::default(),
-            )
-            .expect("verify pinned Lean 4.35 toolchain");
-            let snap_ra = SourceSnapshot::materialize_approved_closure(
-                &root.join("src_snapshot_ra"),
-                ApprovedSourceClosure::StoreWorldRegallocLinked,
-                &pdir,
-            )
-            .expect("load StoreWorldRegallocLinked source snapshot");
-            let built_ra = AdmittedBaseClosure::compile_from_snapshot(
-                &tc,
-                &snap_ra,
-                &root.join("work_ra"),
-                &root.join("staged_ra"),
-                ApprovedSourceClosure::StoreWorldRegallocLinked.ordered_modules(),
-                360_000,
-            )
-            .expect("compile 12-module regalloc linked base closure");
-            let snap_cl = SourceSnapshot::materialize_approved_closure(
-                &root.join("src_snapshot_cl"),
-                ApprovedSourceClosure::Linked,
-                &pdir,
-            )
-            .expect("load Linked source snapshot");
-            let built_cl = AdmittedBaseClosure::compile_from_snapshot(
-                &tc,
-                &snap_cl,
-                &root.join("work_cl"),
-                &root.join("staged_cl"),
-                ApprovedSourceClosure::Linked.ordered_modules(),
-                360_000,
-            )
-            .expect("compile Linked base closure");
-            let out_dir = root.join("oleans");
-            fs::create_dir_all(&out_dir).expect("mkdir shared oleans");
-            for &m in ApprovedSourceClosure::StoreWorldRegallocLinked.ordered_modules() {
-                fs::copy(
-                    built_ra.staged_base_dir().join(format!("{m}.olean")),
-                    out_dir.join(format!("{m}.olean")),
-                )
-                .expect("copy compiled regalloc base olean");
-            }
-            for &m in ApprovedSourceClosure::Linked.ordered_modules() {
-                let dst = out_dir.join(format!("{m}.olean"));
-                if !dst.is_file() {
-                    fs::copy(built_cl.staged_base_dir().join(format!("{m}.olean")), dst)
-                        .expect("copy compiled call-link base olean");
-                }
-            }
-            out_dir
-        })
-        .clone()
+/// Reuses prebuilt `.olean`s ONLY when `NOBLE_TEST_REGALLOC_LINKED_OLEAN_DIR` is explicitly set;
+/// otherwise cold-builds once into a private `0o700` PID+nonce temp dir cleaned up on `Drop`.
+fn shared_all_base_oleans_dir() -> SharedOleanDir {
+    if let Ok(raw) = std::env::var("NOBLE_TEST_REGALLOC_LINKED_OLEAN_DIR") {
+        let candidate = PathBuf::from(raw);
+        if REGALLOC_LINKED_LEAN_MODULES
+            .iter()
+            .chain(CALL_LINK_LEAN_MODULES.iter())
+            .all(|m| candidate.join(format!("{m}.olean")).is_file())
+        {
+            return SharedOleanDir::EnvOverride(candidate);
+        }
+    }
+    static SHARED: Mutex<Option<Weak<PrivateTempDir>>> = Mutex::new(None);
+    let mut slot = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = slot.as_ref().and_then(Weak::upgrade) {
+        return SharedOleanDir::Private(existing);
+    }
+    let pdir = proof_dir();
+    let root = PrivateTempDir::new("shared-oleans");
+    let tc = PinnedToolchain::verify(Path::new(DEFAULT_LEAN_BIN), &LeanTrustOptions::default())
+        .expect("verify pinned Lean 4.35 toolchain");
+    let snap_ra = SourceSnapshot::materialize_approved_closure(
+        &root.join("src_snapshot_ra"),
+        ApprovedSourceClosure::StoreWorldRegallocLinked,
+        &pdir,
+    )
+    .expect("load StoreWorldRegallocLinked source snapshot");
+    let built_ra = AdmittedBaseClosure::compile_from_snapshot(
+        &tc,
+        &snap_ra,
+        &root.join("work_ra"),
+        &root.join("staged_ra"),
+        ApprovedSourceClosure::StoreWorldRegallocLinked.ordered_modules(),
+        360_000,
+    )
+    .expect("compile 12-module regalloc linked base closure");
+    let snap_cl = SourceSnapshot::materialize_approved_closure(
+        &root.join("src_snapshot_cl"),
+        ApprovedSourceClosure::Linked,
+        &pdir,
+    )
+    .expect("load Linked source snapshot");
+    let built_cl = AdmittedBaseClosure::compile_from_snapshot(
+        &tc,
+        &snap_cl,
+        &root.join("work_cl"),
+        &root.join("staged_cl"),
+        ApprovedSourceClosure::Linked.ordered_modules(),
+        360_000,
+    )
+    .expect("compile Linked base closure");
+    let out_dir = root.join("oleans");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&out_dir)
+        .expect("mkdir private shared oleans");
+    for &m in ApprovedSourceClosure::StoreWorldRegallocLinked.ordered_modules() {
+        fs::copy(
+            built_ra.staged_base_dir().join(format!("{m}.olean")),
+            out_dir.join(format!("{m}.olean")),
+        )
+        .expect("copy compiled regalloc base olean");
+    }
+    for &m in ApprovedSourceClosure::Linked.ordered_modules() {
+        let dst = out_dir.join(format!("{m}.olean"));
+        if !dst.is_file() {
+            fs::copy(built_cl.staged_base_dir().join(format!("{m}.olean")), dst)
+                .expect("copy compiled call-link base olean");
+        }
+    }
+    for sub in [
+        "src_snapshot_ra",
+        "work_ra",
+        "staged_ra",
+        "src_snapshot_cl",
+        "work_cl",
+        "staged_cl",
+    ] {
+        let _ = fs::remove_dir_all(root.join(sub));
+    }
+    let arc = Arc::new(root);
+    *slot = Some(Arc::downgrade(&arc));
+    SharedOleanDir::Private(arc)
 }
 
 /// Stage a subset of `.olean`s into `dest_dir`, optionally writing a `BaseOleansManifest`,
-/// and return `LeanTrustOptions` with exact per-module BLAKE3 pins.
+/// and return `(SharedOleanDir, LeanTrustOptions)` with exact per-module BLAKE3 pins.
 fn prepare_pinned_olean_cache(
     dest_dir: &Path,
     modules: &[&str],
     manifest_spec: Option<(&str, &str, &str, &str)>,
-) -> LeanTrustOptions {
-    let src_dir = shared_all_base_oleans_dir();
+) -> (SharedOleanDir, LeanTrustOptions) {
+    let shared = shared_all_base_oleans_dir();
+    let src_dir = shared.oleans_path();
     fs::create_dir_all(dest_dir).expect("create olean cache dir");
     let mut mod_hashes = BTreeMap::new();
     for &m in modules {
@@ -215,11 +272,14 @@ fn prepare_pinned_olean_cache(
         let json = serde_json::to_string_pretty(&manifest).expect("serialize base manifest");
         fs::write(dest_dir.join(filename), json).expect("write base-oleans-manifest.json");
     }
-    LeanTrustOptions {
-        require_pinned_oleans: true,
-        expected_olean_blake3: mod_hashes,
-        ..LeanTrustOptions::default()
-    }
+    (
+        shared,
+        LeanTrustOptions {
+            require_pinned_oleans: true,
+            expected_olean_blake3: mod_hashes,
+            ..LeanTrustOptions::default()
+        },
+    )
 }
 
 /// Build a minimal loader-valid `ET_DYN` ELF64 `.so` defining dynamic symbol `sym_name`
@@ -783,7 +843,7 @@ fn regalloc_leaf_stale_flag_controls() {
     .expect("write leaf alloc map");
 
     let olean_cache = dir.join("oleans");
-    let trust = prepare_pinned_olean_cache(&olean_cache, &["X86_64RegAllocSem"], None);
+    let (_shared_oleans, trust) = prepare_pinned_olean_cache(&olean_cache, &["X86_64RegAllocSem"], None);
 
     let run_with_text = |label: &str, text: &[u8]| {
         let elf_path = dir.join(format!("{label}.so"));
@@ -904,7 +964,7 @@ fn regalloc_linked_stale_flag_controls() {
     .expect("write linked alloc map");
 
     let olean_cache = dir.join("oleans");
-    let trust = prepare_pinned_olean_cache(&olean_cache, REGALLOC_LINKED_LEAN_MODULES, None);
+    let (_shared_oleans, trust) = prepare_pinned_olean_cache(&olean_cache, REGALLOC_LINKED_LEAN_MODULES, None);
 
     let run_with_text = |label: &str, text: &[u8]| {
         let elf_path = dir.join(format!("{label}.so"));
@@ -1023,7 +1083,7 @@ fn store_world_linked_stale_flag_controls() {
         .expect("parse StoreWorld probe");
     let frame_bytes: usize = 48; // 8 * 6 slots, 16-byte aligned
     let olean_cache = dir.join("oleans");
-    let trust = prepare_pinned_olean_cache(
+    let (_shared_oleans, trust) = prepare_pinned_olean_cache(
         &olean_cache,
         STORE_WORLD_LEAN_MODULES,
         Some((
@@ -1137,7 +1197,7 @@ fn call_link_stale_flag_controls() {
 
     let frame_bytes: usize = 48; // 8 * 6 slots, 16-byte aligned
     let olean_cache = dir.join("oleans");
-    let trust = prepare_pinned_olean_cache(
+    let (_shared_oleans, trust) = prepare_pinned_olean_cache(
         &olean_cache,
         CALL_LINK_LEAN_MODULES,
         Some((
