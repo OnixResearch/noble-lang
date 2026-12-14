@@ -1,5 +1,139 @@
 {
   "functions": {
+    "lib::admission_core::admit_policy_decision": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_admit_policy_ok(*input), match res { Ok(()) => spec_admit_policy_ok(*input), Err(_) => !spec_admit_policy_ok(*input), }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "3d5eeb988d4695bd6c48757aaaab935703a870d7d3c251bffc4b776908c723c0",
+      "signature": "pub fn admit_policy_decision(input: &AdmissionPolicyInput) -> Result<(), AdmissionCoreError>",
+      "source": "crates/noble-pcc-core/src/admission_core.rs"
+    },
+    "lib::admission_core::check_nested_leakage_monotonicity": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_nested_leakage_monotone( enclosing_observer, enclosing_rank, enclosing_allow_declass, nested_observer, nested_rank, nested_allow_declass, ), match res { Ok(()) => { nested_observer == enclosing_observer && nested_rank >= enclosing_rank && (!nested_allow_declass || enclosing_allow_declass) }, Err(AdmissionCoreError::LeakageObserverMismatch) => { nested_observer != enclosing_observer }, Err(AdmissionCoreError::LeakagePolicyWeakened) => { nested_observer == enclosing_observer && nested_rank < enclosing_rank }, Err(AdmissionCoreError::LeakageDeclassificationEscalation) => { nested_observer == enclosing_observer && nested_rank >= enclosing_rank && nested_allow_declass && !enclosing_allow_declass }, Err(_) => false, }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "506937ffa5ebf2b02a2adc1d87d0c8620ca9b58f0f6f897f81df19121d617030",
+      "signature": "pub fn check_nested_leakage_monotonicity( enclosing_observer: u8, enclosing_rank: u8, enclosing_allow_declass: bool, nested_observer: u8, nested_rank: u8, nested_allow_declass: bool, ) -> Result<(), AdmissionCoreError>",
+      "source": "crates/noble-pcc-core/src/admission_core.rs"
+    },
+    "lib::admission_core::check_witness_leakage_coherence": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_witness_leakage_coherent( nested_observer, nested_rank, nested_allow_declass, has_witness_evidence, witness_rank, has_callee_contract, contract_observer, contract_rank, contract_allow_declass, ), match res { Ok(()) => spec_witness_leakage_coherent( nested_observer, nested_rank, nested_allow_declass, has_witness_evidence, witness_rank, has_callee_contract, contract_observer, contract_rank, contract_allow_declass, ), Err(AdmissionCoreError::LeakageObserverMismatch) | Err(AdmissionCoreError::LeakagePolicyWeakened) | Err(AdmissionCoreError::LeakageDeclassificationEscalation) => { !spec_witness_leakage_coherent( nested_observer, nested_rank, nested_allow_declass, has_witness_evidence, witness_rank, has_callee_contract, contract_observer, contract_rank, contract_allow_declass, ) }, Err(_) => false, }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "77372f446da3598522643300cab5e8e3649f863c384a55746782d3af143925f3",
+      "signature": "pub fn check_witness_leakage_coherence( nested_observer: u8, nested_rank: u8, nested_allow_declass: bool, has_witness_evidence: bool, witness_rank: u8, has_callee_contract: bool, contract_observer: u8, contract_rank: u8, contract_allow_declass: bool, ) -> Result<(), AdmissionCoreError>",
+      "source": "crates/noble-pcc-core/src/admission_core.rs"
+    },
+    "lib::admission_core::checked_bound_add_u64": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_bound_add_ok(a, b), match res { Ok(sum) => { a < u64::MAX && b < u64::MAX && sum < u64::MAX && sum as int == (a as int) + (b as int) }, Err(AdmissionCoreError::PlaceholderSentinel) => { a == u64::MAX || b == u64::MAX || (a as int) + (b as int) == u64::MAX as int }, Err(AdmissionCoreError::BoundOverflow) => { a < u64::MAX && b < u64::MAX && (a as int) + (b as int) > u64::MAX as int }, Err(_) => false, }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "93df5df80b783925a3b307282da9a5dd8fac76ca57f670e3993b1381f1ce7bd5",
+      "signature": "pub fn checked_bound_add_u64(a: u64, b: u64) -> Result<u64, AdmissionCoreError>",
+      "source": "crates/noble-pcc-core/src/admission_core.rs"
+    },
+    "lib::admission_core::checked_bound_eval_affine": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_bound_affine_ok(a, s, b), match res { Ok(val) => { a < u64::MAX && s < u64::MAX && b < u64::MAX && val < u64::MAX && val as int == (a as int) * (s as int) + (b as int) }, Err(AdmissionCoreError::PlaceholderSentinel) | Err(AdmissionCoreError::BoundOverflow) => !spec_bound_affine_ok(a, s, b), Err(_) => false, }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "86405b5936283b843732bf95733cb6a52379f8cd37f7721fbbc343f44f2542ee",
+      "signature": "pub fn checked_bound_eval_affine(a: u64, s: u64, b: u64) -> Result<u64, AdmissionCoreError>",
+      "source": "crates/noble-pcc-core/src/admission_core.rs"
+    },
+    "lib::admission_core::checked_bound_mul_u64": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_bound_mul_ok(a, b), match res { Ok(prod) => { a < u64::MAX && b < u64::MAX && prod < u64::MAX && prod as int == (a as int) * (b as int) }, Err(AdmissionCoreError::PlaceholderSentinel) => { a == u64::MAX || b == u64::MAX || (a as int) * (b as int) == u64::MAX as int }, Err(AdmissionCoreError::BoundOverflow) => { a < u64::MAX && b < u64::MAX && (a as int) * (b as int) > u64::MAX as int }, Err(_) => false, }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "f437827f08c7a2311fee2503df75a792bb336b3a2f1d2797e41629f94c4f23ee",
+      "signature": "pub fn checked_bound_mul_u64(a: u64, b: u64) -> Result<u64, AdmissionCoreError>",
+      "source": "crates/noble-pcc-core/src/admission_core.rs"
+    },
+    "lib::admission_core::lemma_nested_leakage_monotone_transitive": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "spec_nested_leakage_monotone(obs_a, rank_a, declass_a, obs_c, rank_c, declass_c),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "spec_nested_leakage_monotone(obs_a, rank_a, declass_a, obs_b, rank_b, declass_b), spec_nested_leakage_monotone(obs_b, rank_b, declass_b, obs_c, rank_c, declass_c),"
+      ],
+      "sha256": "408def2b1c374a309ca3267ccec2035b37a3182206c0b6d42118b6e59228c191",
+      "signature": "pub proof fn lemma_nested_leakage_monotone_transitive( obs_a: u8, rank_a: u8, declass_a: bool, obs_b: u8, rank_b: u8, declass_b: bool, obs_c: u8, rank_c: u8, declass_c: bool, )",
+      "source": "crates/noble-pcc-core/src/admission_core.rs"
+    },
+    "lib::admission_core::lemma_release_rejects_bounded_domain": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_proof_scope_admitted(input), !spec_admit_policy_ok(input),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "!input.allow_bounded_domain, input.proof_scope == (CoreProofScope::BoundedDomain { max_input_measure }),"
+      ],
+      "sha256": "7c56c7a966bd1d4e944532134d94223a1155e2311fb2cdc4211a858ae1ca5d23",
+      "signature": "pub proof fn lemma_release_rejects_bounded_domain( input: AdmissionPolicyInput, max_input_measure: u64, )",
+      "source": "crates/noble-pcc-core/src/admission_core.rs"
+    },
+    "lib::admission_core::lemma_required_props_monotone": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "REQUIRED_PROPS_COMPILATION == 0x1fu32, REQUIRED_PROPS_SPEC == 0x3fu32, REQUIRED_PROPS_CALLABLE == 0x7fu32, REQUIRED_PROPS_SECRET == 0xffu32, (REQUIRED_PROPS_SPEC & REQUIRED_PROPS_COMPILATION) == REQUIRED_PROPS_COMPILATION, (REQUIRED_PROPS_CALLABLE & REQUIRED_PROPS_SPEC) == REQUIRED_PROPS_SPEC, (REQUIRED_PROPS_SECRET & REQUIRED_PROPS_CALLABLE) == REQUIRED_PROPS_CALLABLE,"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "e6f0cdf6b93a420ca1aca014d114512bc252193177676c2eb7f8e2a411f6043f",
+      "signature": "pub proof fn lemma_required_props_monotone()",
+      "source": "crates/noble-pcc-core/src/admission_core.rs"
+    },
+    "lib::admission_core::required_props_for_profile": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_required_props_for_profile(profile), ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "922268af0bd532e2cc181b6c5a54d379b078f9a295cb32c4d37836910101231a",
+      "signature": "pub fn required_props_for_profile(profile: CoreReleaseProfile) -> u32",
+      "source": "crates/noble-pcc-core/src/admission_core.rs"
+    },
     "lib::ca_fs::plan_append_extent": {
       "attributes": [
         "#[cfg_attr( verus_keep_ghost, verus_spec(res => requires spec_valid_superblock(*sb), ensures match res { Ok((ext, new_next_free)) => { (sb.entry_count as usize) < CAFS_MAX_ENTRIES && byte_len <= CAFS_MAX_FILE_BYTES && ext.active && ext.start_block == sb.next_free_block && ext.block_count as nat == spec_blocks_for_bytes(byte_len) && ext.byte_len == byte_len && (ext.block_count as int) * (CAFS_BLOCK_SIZE as int) <= u64::MAX as int && ((ext.block_count == 0u64 && byte_len == 0u64) || (ext.block_count > 0u64 && ((ext.block_count - 1) as int) * 4096 < byte_len as int && byte_len as int <= (ext.block_count as int) * 4096)) && (new_next_free as int) == (sb.next_free_block as int) + (ext.block_count as int) && sb.next_free_block <= new_next_free && new_next_free <= sb.total_blocks && spec_valid_superblock(CaFsSuperblock { next_free_block: new_next_free, entry_count: (sb.entry_count + 1) as u32, ..*sb }) && spec_valid_cafs_extent( ext, CaFsSuperblock { next_free_block: new_next_free, entry_count: (sb.entry_count + 1) as u32, ..*sb }, ) }, Err(CaFsError::DirectoryFull) => (sb.entry_count as usize) >= CAFS_MAX_ENTRIES, Err(CaFsError::FileTooLarge) => { (sb.entry_count as usize) < CAFS_MAX_ENTRIES && byte_len > CAFS_MAX_FILE_BYTES }, Err(CaFsError::NoSpaceLeft) => { (sb.entry_count as usize) < CAFS_MAX_ENTRIES && byte_len <= CAFS_MAX_FILE_BYTES && (sb.next_free_block as int) + (spec_blocks_for_bytes(byte_len) as int) > (sb.total_blocks as int) }, Err(_) => false, }, ) )]"
@@ -238,6 +372,60 @@
       "signature": "pub fn validate_ring_ownership( state: &LinearRingState, slots: &[RingDescriptor], ) -> Result<(), LinearRingError>",
       "source": "crates/noble-pcc-core/src/linear_ring.rs"
     },
+    "lib::linked_window_core::check_composed_stack_budget": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_composed_stack_budget_ok( caller_stack, callee_peak_stack, max_stack, ), match res { Ok(total) => { total as int == (caller_stack as int) + (callee_peak_stack as int) && total <= max_stack && (caller_stack as int) + (callee_peak_stack as int) <= max_stack as int }, Err(LinkedWindowError::StackBudgetOverflow) => { (caller_stack as int) + (callee_peak_stack as int) > u64::MAX as int }, Err(LinkedWindowError::StackBudgetExceeded) => { (caller_stack as int) + (callee_peak_stack as int) <= u64::MAX as int && (caller_stack as int) + (callee_peak_stack as int) > max_stack as int }, Err(_) => false, }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "19e49dfaf3c1223e2129d86c2d098d86c06fb3720d86057a68b1d714a2edd5f8",
+      "signature": "pub fn check_composed_stack_budget( caller_stack: u64, callee_peak_stack: u64, max_stack: u64, ) -> Result<u64, LinkedWindowError>",
+      "source": "crates/noble-pcc-core/src/linked_window_core.rs"
+    },
+    "lib::linked_window_core::check_inclusive_step_sum": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_inclusive_step_sum_ok(outer_steps, child_steps), match res { Ok(total) => { outer_steps < u64::MAX && child_steps < u64::MAX && total < u64::MAX && total as int == (outer_steps as int) + (child_steps as int) }, Err(LinkedWindowError::StepPlaceholderSentinel) => { outer_steps == u64::MAX || child_steps == u64::MAX || (outer_steps as int) + (child_steps as int) == u64::MAX as int }, Err(LinkedWindowError::StepSumOverflow) => { outer_steps < u64::MAX && child_steps < u64::MAX && (outer_steps as int) + (child_steps as int) > u64::MAX as int }, Err(_) => false, }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "9e08f0e5ceaf3b38974591a3dd572fe25290c6b98a760de923fb7f602faf2284",
+      "signature": "pub fn check_inclusive_step_sum( outer_steps: u64, child_steps: u64, ) -> Result<u64, LinkedWindowError>",
+      "source": "crates/noble-pcc-core/src/linked_window_core.rs"
+    },
+    "lib::linked_window_core::lemma_placement_window_pointwise_subset": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "forall|addr: int| spec_in_interval( addr, target_off as int, (target_off as int) + (callee_len as int), ) ==> ( spec_in_interval(addr, parent_win_start as int, parent_win_end as int) && spec_in_interval(addr, caller_len as int, linked_len as int) && !spec_in_interval(addr, 0, caller_len as int) ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "spec_callee_placement_window_valid( caller_len, linked_len, target_off, callee_len, parent_win_start, parent_win_end, ),"
+      ],
+      "sha256": "93f25597addaf0d188ae2411c3e1cdb6caa4f8e5e9615ea9083d9b3614b1fb86",
+      "signature": "pub proof fn lemma_placement_window_pointwise_subset( caller_len: u64, linked_len: u64, target_off: u64, callee_len: u64, parent_win_start: u64, parent_win_end: u64, )",
+      "source": "crates/noble-pcc-core/src/linked_window_core.rs"
+    },
+    "lib::linked_window_core::validate_callee_placement_window": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_callee_placement_window_valid( caller_len, linked_len, target_off, callee_len, parent_win_start, parent_win_end, ), match res { Ok(target_end) => { spec_callee_placement_window_valid( caller_len, linked_len, target_off, callee_len, parent_win_start, parent_win_end, ) && target_end as int == (target_off as int) + (callee_len as int) && caller_len as int <= target_off as int && target_end as int <= linked_len as int && parent_win_start as int <= target_off as int && target_end as int <= parent_win_end as int && (forall|addr: int| spec_in_interval(addr, target_off as int, target_end as int) ==> ( spec_in_interval(addr, parent_win_start as int, parent_win_end as int) && spec_in_interval(addr, caller_len as int, linked_len as int) && !spec_in_interval(addr, 0, caller_len as int) )) }, Err(LinkedWindowError::EmptyCallee) => callee_len == 0u64, Err(LinkedWindowError::InvalidWindowBounds) => { callee_len > 0u64 && (caller_len > linked_len || parent_win_start > parent_win_end || parent_win_end > linked_len) }, Err(LinkedWindowError::TargetInsideCallerCode) => { callee_len > 0u64 && caller_len <= linked_len && parent_win_start <= parent_win_end && parent_win_end <= linked_len && target_off < caller_len }, Err(LinkedWindowError::TargetEndOverflow) => { (target_off as int) + (callee_len as int) > u64::MAX as int }, Err(LinkedWindowError::OutsideParentWindow) => { target_off < parent_win_start || (target_off as int) + (callee_len as int) > parent_win_end as int }, Err(LinkedWindowError::TargetExceedsLinkedImage) => { (target_off as int) + (callee_len as int) > linked_len as int }, Err(_) => false, }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "8545961f86a0b5537ab8c51cc04f727f54d06da87944b7a46ae58c4e12470e3d",
+      "signature": "pub fn validate_callee_placement_window( caller_len: u64, linked_len: u64, target_off: u64, callee_len: u64, parent_win_start: u64, parent_win_end: u64, ) -> Result<u64, LinkedWindowError>",
+      "source": "crates/noble-pcc-core/src/linked_window_core.rs"
+    },
     "lib::mesh_proto::decode_mesh_header": {
       "attributes": [
         "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_decode_mesh_header(buf@), match res { Ok(hdr) => spec_valid_mesh_header(hdr) && spec_mesh_header_layout(hdr, buf@), Err(_) => true, }, ) )]"
@@ -276,6 +464,75 @@
       "sha256": "0d1c417808115f4891892572a6a6ea4281dbc1428492a54db3527046235ad1ba",
       "signature": "pub fn encode_mesh_header(hdr: &MeshHeader, out: &mut [u8]) -> Result<usize, MeshProtoError>",
       "source": "crates/noble-pcc-core/src/mesh_proto.rs"
+    },
+    "lib::npkg_header_core::lemma_npkg_header_geometry_contained": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "(payload_off as int) + (text_off as int) + (text_len as int) <= total_len as int, forall|addr: int| spec_in_byte_span( addr, payload_off as int, (payload_off as int) + (payload_len as int), ) ==> ( !spec_in_byte_span(addr, 0, header_len as int) && spec_in_byte_span(addr, header_len as int, total_len as int) ), forall|addr: int| spec_in_byte_span( addr, (payload_off as int) + (text_off as int), (payload_off as int) + (text_off as int) + (text_len as int), ) ==> ( spec_in_byte_span( addr, payload_off as int, (payload_off as int) + (payload_len as int), ) && !spec_in_byte_span(addr, 0, header_len as int) && spec_in_byte_span(addr, 0, total_len as int) ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "spec_npkg_header_geometry_valid( total_len, header_len, payload_off, payload_len, text_off, text_len, ),"
+      ],
+      "sha256": "f887080260e669f15f73f33ae71a1e3eff4124b1a01ec0a16d2c8b79d5d8efcb",
+      "signature": "pub proof fn lemma_npkg_header_geometry_contained( total_len: u64, header_len: u64, payload_off: u64, payload_len: u64, text_off: u64, text_len: u64, )",
+      "source": "crates/noble-pcc-core/src/npkg_header_core.rs"
+    },
+    "lib::npkg_header_core::lemma_npkg_v2_slice_entry_contained": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "(slice_off as int) + (entry_off as int) + (exec_len as int) <= payload_len as int, forall|addr: int| spec_in_byte_span( addr, slice_off as int, (slice_off as int) + (slice_len as int), ) ==> spec_in_byte_span(addr, 0, payload_len as int), forall|addr: int| spec_in_byte_span( addr, (slice_off as int) + (entry_off as int), (slice_off as int) + (entry_off as int) + (exec_len as int), ) ==> ( spec_in_byte_span( addr, slice_off as int, (slice_off as int) + (slice_len as int), ) && spec_in_byte_span(addr, 0, payload_len as int) ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "spec_npkg_v2_slice_entry_valid(slice_off, slice_len, payload_len, entry_off, exec_len),"
+      ],
+      "sha256": "99337ce009eced81a80f053f0133485a25321d1e790cf3db471e290ea927739a",
+      "signature": "pub proof fn lemma_npkg_v2_slice_entry_contained( slice_off: u64, slice_len: u64, payload_len: u64, entry_off: u64, exec_len: u64, )",
+      "source": "crates/noble-pcc-core/src/npkg_header_core.rs"
+    },
+    "lib::npkg_header_core::validate_npkg_file_sections_disjoint": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_npkg_file_sections_disjoint( total_len, header_len, payload_off, payload_len, exec_text_off, exec_text_len, ), match res { Ok((payload_end, exec_text_end)) => { spec_npkg_file_sections_disjoint( total_len, header_len, payload_off, payload_len, exec_text_off, exec_text_len, ) && payload_end as int == (payload_off as int) + (payload_len as int) && exec_text_end as int == (exec_text_off as int) + (exec_text_len as int) && (forall|addr: int| !(spec_in_byte_span(addr, 0, header_len as int) && spec_in_byte_span(addr, payload_off as int, payload_end as int)) && !(spec_in_byte_span(addr, 0, header_len as int) && spec_in_byte_span( addr, exec_text_off as int, exec_text_end as int, )) && !(spec_in_byte_span(addr, payload_off as int, payload_end as int) && spec_in_byte_span( addr, exec_text_off as int, exec_text_end as int, ))) }, Err(_) => !spec_npkg_file_sections_disjoint( total_len, header_len, payload_off, payload_len, exec_text_off, exec_text_len, ), }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "9ad9116d12b687edb45b373137b5571e908e36262d75077e1ac7e8399886aee6",
+      "signature": "pub fn validate_npkg_file_sections_disjoint( total_len: u64, header_len: u64, payload_off: u64, payload_len: u64, exec_text_off: u64, exec_text_len: u64, ) -> Result<(u64, u64), NpkgHeaderCoreError>",
+      "source": "crates/noble-pcc-core/src/npkg_header_core.rs"
+    },
+    "lib::npkg_header_core::validate_npkg_header_geometry": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_npkg_header_geometry_valid( total_len, header_len, payload_off, payload_len, text_off, text_len, ), match res { Ok(geom) => { spec_npkg_header_geometry_valid( total_len, header_len, payload_off, payload_len, text_off, text_len, ) && geom.payload_end as int == (payload_off as int) + (payload_len as int) && geom.text_abs_start as int == (payload_off as int) + (text_off as int) && geom.text_abs_end as int == (payload_off as int) + (text_off as int) + (text_len as int) && geom.payload_end <= total_len && geom.text_abs_end <= geom.payload_end }, Err(NpkgHeaderCoreError::InvalidHeaderLen) => header_len == 0u64, Err(NpkgHeaderCoreError::HeaderExceedsFile) => { header_len > 0u64 && header_len > total_len }, Err(NpkgHeaderCoreError::EmptyPayload) => payload_len == 0u64, Err(NpkgHeaderCoreError::PayloadOverlapsHeader) => payload_off < header_len, Err(NpkgHeaderCoreError::PayloadOverflow) => { (payload_off as int) + (payload_len as int) > u64::MAX as int }, Err(NpkgHeaderCoreError::PayloadExceedsFile) => { (payload_off as int) + (payload_len as int) > total_len as int }, Err(NpkgHeaderCoreError::TextOverflow) => { (text_off as int) + (text_len as int) > u64::MAX as int }, Err(NpkgHeaderCoreError::TextExceedsPayload) => { (text_off as int) + (text_len as int) > payload_len as int }, Err(_) => false, }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "b20d5b3135e327eb61d34c050b2f969b189ab515db046e8f8f9d641bcd82adeb",
+      "signature": "pub fn validate_npkg_header_geometry( total_len: u64, header_len: u64, payload_off: u64, payload_len: u64, text_off: u64, text_len: u64, ) -> Result<ValidatedNpkgHeaderGeometry, NpkgHeaderCoreError>",
+      "source": "crates/noble-pcc-core/src/npkg_header_core.rs"
+    },
+    "lib::npkg_header_core::validate_npkg_v2_slice_entry": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_npkg_v2_slice_entry_valid( slice_off, slice_len, payload_len, entry_off, exec_len, ), match res { Ok(span) => { spec_npkg_v2_slice_entry_valid( slice_off, slice_len, payload_len, entry_off, exec_len, ) && span.slice_end as int == (slice_off as int) + (slice_len as int) && span.entry_abs_start as int == (slice_off as int) + (entry_off as int) && span.entry_abs_end as int == (slice_off as int) + (entry_off as int) + (exec_len as int) && span.slice_end <= payload_len && span.entry_abs_end <= span.slice_end && (forall|addr: int| #[trigger] spec_in_byte_span(addr, span.entry_abs_start as int, span.entry_abs_end as int) ==> ( spec_in_byte_span(addr, slice_off as int, span.slice_end as int) && spec_in_byte_span(addr, 0, payload_len as int) )) }, Err(NpkgHeaderCoreError::EmptySlice) => slice_len == 0u64, Err(NpkgHeaderCoreError::SliceOverflow) => { (slice_off as int) + (slice_len as int) > u64::MAX as int }, Err(NpkgHeaderCoreError::SliceExceedsPayload) => { (slice_off as int) + (slice_len as int) > payload_len as int }, Err(NpkgHeaderCoreError::EntryOverflow) => { (entry_off as int) + (exec_len as int) > u64::MAX as int }, Err(NpkgHeaderCoreError::EntryExceedsSlice) => { (entry_off as int) + (exec_len as int) > slice_len as int }, Err(_) => false, }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "89e244a167d56462571b82d62cf63fddaac00dc3b569b4fa82e58f906b15b028",
+      "signature": "pub fn validate_npkg_v2_slice_entry( slice_off: u64, slice_len: u64, payload_len: u64, entry_off: u64, exec_len: u64, ) -> Result<ValidatedNpkgSliceEntry, NpkgHeaderCoreError>",
+      "source": "crates/noble-pcc-core/src/npkg_header_core.rs"
     },
     "lib::pvh_pt_audit::audit_r5_boot_image": {
       "attributes": [

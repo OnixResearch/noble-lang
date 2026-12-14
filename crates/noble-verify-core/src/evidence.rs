@@ -18,7 +18,14 @@
 use alloc::{collections::BTreeSet, format, string::String};
 use core::fmt;
 
-use crate::resource_bound::{ProvenBound, ResourceEvidence, ResourceUnit};
+use noble_pcc_core::admission_core::{
+    admit_policy_decision, AdmissionCoreError, AdmissionPolicyInput, CoreExecutionModelKind,
+    CoreProofScope, CoreReleaseProfile, PROP_ABI_RESTORATION, PROP_ACCESS_SAFETY,
+    PROP_FINAL_MEMORY, PROP_LEAKAGE, PROP_RESOURCE_ACCOUNTING, PROP_RETURN_VALUE,
+    PROP_SPEC_AGREEMENT, PROP_TERMINATION,
+};
+
+use crate::resource_bound::{BoundExpr, ProvenBound, ResourceEvidence, ResourceUnit};
 
 /// Domain tag for canonical BLAKE3 digest of [`ExecutionModel`].
 pub const EXECUTION_MODEL_DIGEST_DOMAIN: &str = "noble-execution-model-digest/v1";
@@ -1586,115 +1593,53 @@ impl ConsumerAdmissionPolicy {
         adapter_meta.validate()?;
         properties.final_memory.validate_units()?;
 
-        if !identities.statement_authority.is_consumer_owned()
-            || identities.statement_authority.statement_blake3() == [0u8; 32]
-        {
-            return Err(AdmissionPolicyError::new(
-                E_ADMISSION_STATEMENT_NOT_CONSUMER_OWNED,
-                "admission requires a consumer-minted ConsumerAuthorityToken",
-            ));
-        }
-
-        if identities.checker_digest != *required_checker_digest {
-            return Err(AdmissionPolicyError::new(
-                E_ADMISSION_CHECKER_DIGEST_MISMATCH,
-                "evidence checker_digest disagrees with consumer admission policy pin",
-            ));
-        }
-
-        match proof_scope {
-            ProofScope::UnboundedSymbolic => {}
+        let core_profile = to_core_release_profile(required_profile);
+        let core_proof_scope = match *proof_scope {
+            ProofScope::UnboundedSymbolic => CoreProofScope::UnboundedSymbolic,
             ProofScope::BoundedDomain { max_input_measure } => {
-                let permitted = *allow_bounded_domain
-                    && matches!(
-                        allowed_bounded_domain,
-                        Some(expected) if *expected > 0 && *max_input_measure == *expected
-                    );
-                if !permitted {
-                    return Err(AdmissionPolicyError::new(
-                        E_ADMISSION_BOUNDED_DOMAIN_REJECTED,
-                        format!(
-                            "ProofScope::BoundedDomain({max_input_measure}) is rejected on release profile `{}` without matching consumer opt-in",
-                            required_profile.as_str()
-                        ),
-                    ));
-                }
-            }
-        }
-
-        let matched_bridge: Option<&TrustedBridgeRule> = match execution_model {
-            ExecutionModel::NobleRegionMachine => {
-                return Err(AdmissionPolicyError::new(
-                    E_ADMISSION_MODEL_ONLY_NOT_ADMITTED,
-                    "model-only execution model `noble_region_machine` cannot be admitted without a registered trusted bridge",
-                ));
-            }
-            ExecutionModel::X86_64StoreWorld
-            | ExecutionModel::X86_64RegAllocLinked
-            | ExecutionModel::X86_64NativeAdmitted => {
-                let Some(target_model) = execution_model.as_direct_admitted_target() else {
-                    return Err(AdmissionPolicyError::new(
-                        E_ADMISSION_MODEL_ONLY_NOT_ADMITTED,
-                        "execution model is not an admitted target model",
-                    ));
-                };
-                if !admitted_models.contains(&target_model) {
-                    return Err(AdmissionPolicyError::new(
-                        E_ADMISSION_MODEL_ONLY_NOT_ADMITTED,
-                        format!(
-                            "execution model `{}` is not in consumer policy's admitted_models set",
-                            target_model.as_str()
-                        ),
-                    ));
-                }
-                None
-            }
-            ExecutionModel::BridgedToAdmitted {
-                source_model,
-                target_model,
-                bridge_theorem,
-            } => {
-                if !admitted_models.contains(target_model) {
-                    return Err(AdmissionPolicyError::new(
-                        E_ADMISSION_MODEL_ONLY_NOT_ADMITTED,
-                        format!(
-                            "bridged target model `{}` is not in consumer policy's admitted_models set",
-                            target_model.as_str()
-                        ),
-                    ));
-                }
-                let Some(rule) = trusted_bridges
-                    .iter()
-                    .find(|r| r.matches_bridge(*source_model, *target_model, bridge_theorem))
-                else {
-                    return Err(AdmissionPolicyError::new(
-                        E_ADMISSION_UNTRUSTED_BRIDGE,
-                        format!(
-                            "untrusted semantic bridge `{}::{}` from `{}` to `{}` is not registered in policy.trusted_bridges",
-                            bridge_theorem.module(),
-                            bridge_theorem.theorem_name(),
-                            source_model.as_str(),
-                            target_model.as_str(),
-                        ),
-                    ));
-                };
-                for req_prop in BridgeTransferredProperty::required_for_profile(required_profile) {
-                    if !rule.transfers(*req_prop) {
-                        return Err(AdmissionPolicyError::new(
-                            E_ADMISSION_BRIDGE_PROPERTY_NOT_TRANSFERRED,
-                            format!(
-                                "registered bridge `{}::{}` does not transfer `{}` required by `{}`",
-                                bridge_theorem.module(),
-                                bridge_theorem.theorem_name(),
-                                req_prop.as_str(),
-                                required_profile.as_str(),
-                            ),
-                        ));
-                    }
-                }
-                Some(rule)
+                CoreProofScope::BoundedDomain { max_input_measure }
             }
         };
+        let allowed_bounded_domain_u64 = match *allowed_bounded_domain {
+            Some(expected) => expected,
+            None => 0u64,
+        };
+
+        let (model_kind, target_model_admitted, matched_bridge, bridge_transferred_mask) =
+            match execution_model {
+                ExecutionModel::NobleRegionMachine => {
+                    (CoreExecutionModelKind::ModelOnly, false, None, 0u32)
+                }
+                ExecutionModel::X86_64StoreWorld
+                | ExecutionModel::X86_64RegAllocLinked
+                | ExecutionModel::X86_64NativeAdmitted => {
+                    let admitted = match execution_model.as_direct_admitted_target() {
+                        Some(target_model) => admitted_models.contains(&target_model),
+                        None => false,
+                    };
+                    (CoreExecutionModelKind::DirectAdmitted, admitted, None, 0u32)
+                }
+                ExecutionModel::BridgedToAdmitted {
+                    source_model,
+                    target_model,
+                    bridge_theorem,
+                } => {
+                    let target_ok = admitted_models.contains(target_model);
+                    let rule_opt = trusted_bridges
+                        .iter()
+                        .find(|r| r.matches_bridge(*source_model, *target_model, bridge_theorem));
+                    let mask = match rule_opt {
+                        Some(rule) => bridge_rule_transferred_mask(rule),
+                        None => 0u32,
+                    };
+                    (
+                        CoreExecutionModelKind::BridgedToAdmitted,
+                        target_ok,
+                        rule_opt,
+                        mask,
+                    )
+                }
+            };
 
         let EstablishedProperties {
             return_value,
@@ -1707,7 +1652,90 @@ impl ConsumerAdmissionPolicy {
             leakage,
         } = properties;
 
+        let (has_proven_bound, bound_sample_value, bound_model_matches) = match execution_bound {
+            ResourceEvidence::NotEstablished => (false, 0u64, false),
+            ResourceEvidence::Proven(b) => (
+                true,
+                bound_expr_placeholder_probe(b.expr()),
+                execution_model.matches_bound_model(b.execution_model(), matched_bridge),
+            ),
+        };
+
+        let stack_bound_model_matches = match &final_memory.stack_bound {
+            PropertyStatus::NotEstablished => true,
+            PropertyStatus::Established(sb) => {
+                execution_model.matches_stack_bound_model(sb.execution_model(), matched_bridge)
+            }
+        };
+
+        let (has_spec_agreement, spec_id_matches) = match spec_agreement.as_established() {
+            Some(sa) => {
+                let id_ok = identities.spec_id == Some(sa.spec_id)
+                    && match required_pinned_spec_id {
+                        Some(pinned_spec) => sa.spec_id == *pinned_spec,
+                        None => true,
+                    };
+                (true, id_ok)
+            }
+            None => (false, false),
+        };
+
+        let has_complete_final_memory = final_memory.check_complete_for_callable_callee().is_ok();
+
+        let (has_leakage_policy, evidence_leakage_observer, evidence_leakage_rank) = match leakage {
+            Some(le) => {
+                let (obs, rank) = leakage_policy_observer_and_rank(le.policy);
+                (true, obs, rank)
+            }
+            None => (false, 0u8, 0u8),
+        };
+        let (required_leakage_observer, required_leakage_rank) = match required_leakage_policy {
+            Some(req_pol) => leakage_policy_observer_and_rank(*req_pol),
+            None => (evidence_leakage_observer, 1u8),
+        };
+
+        let decision_input = AdmissionPolicyInput {
+            profile: core_profile,
+            checker_digest_nonzero: *required_checker_digest != [0u8; 32],
+            checker_digest_matches: identities.checker_digest == *required_checker_digest,
+            consumer_owned_statement: identities.statement_authority.is_consumer_owned()
+                && identities.statement_authority.statement_blake3() != [0u8; 32],
+            proof_scope: core_proof_scope,
+            allow_bounded_domain: *allow_bounded_domain,
+            allowed_bounded_domain: allowed_bounded_domain_u64,
+            model_kind,
+            target_model_admitted,
+            bridge_registered: matched_bridge.is_some(),
+            bridge_transferred_mask,
+            has_proven_bound,
+            bound_sample_value,
+            bound_model_matches,
+            stack_bound_model_matches,
+            has_return_value: return_value.is_established(),
+            has_access_safety: access_safety.is_established(),
+            has_abi_restoration: abi_restoration.is_established(),
+            has_termination: termination.is_established(),
+            has_spec_agreement,
+            spec_id_matches,
+            has_complete_final_memory,
+            has_leakage_policy,
+            required_leakage_observer,
+            evidence_leakage_observer,
+            required_leakage_rank,
+            evidence_leakage_rank,
+        };
+
+        if let Err(core_err) = admit_policy_decision(&decision_input) {
+            return Err(map_admission_core_error(
+                core_err,
+                required_profile,
+                execution_model,
+                final_memory,
+            ));
+        }
+
         let proven_bound = match execution_bound {
+            ResourceEvidence::Proven(b) => b.as_ref().clone(),
             ResourceEvidence::NotEstablished => {
                 return Err(AdmissionPolicyError::new(
                     E_ADMISSION_BOUND_REQUIRED,
@@ -1717,117 +1745,7 @@ impl ConsumerAdmissionPolicy {
                     ),
                 ));
             }
-            ResourceEvidence::Proven(b) => {
-                if !execution_model.matches_bound_model(b.execution_model(), matched_bridge) {
-                    return Err(AdmissionPolicyError::new(
-                        E_EVIDENCE_BOUND_MODEL_MISMATCH,
-                        "ProvenBound execution model disagrees with evidence execution model or bridge accounting",
-                    ));
-                }
-                b.as_ref().clone()
-            }
         };
-
-        if let PropertyStatus::Established(ref sb) = final_memory.stack_bound {
-            if !execution_model.matches_stack_bound_model(sb.execution_model(), matched_bridge) {
-                return Err(AdmissionPolicyError::new(
-                    E_ADMISSION_STACK_BOUND_MODEL_MISMATCH,
-                    format!(
-                        "final_memory.stack_bound execution model `{}` is not valid for admitted execution model `{}`",
-                        sb.execution_model().label(),
-                        execution_model.label(),
-                    ),
-                ));
-            }
-        }
-
-        // Base obligations required by CompilationVerified and every stronger profile.
-        if !return_value.is_established() {
-            return Err(AdmissionPolicyError::new(
-                E_ADMISSION_MISSING_RETURN_VALUE,
-                "missing return_value refinement property",
-            ));
-        }
-        if !access_safety.is_established() {
-            return Err(AdmissionPolicyError::new(
-                E_ADMISSION_MISSING_ACCESS_SAFETY,
-                "missing access_safety property",
-            ));
-        }
-        if !abi_restoration.is_established() {
-            return Err(AdmissionPolicyError::new(
-                E_ADMISSION_MISSING_ABI_RESTORATION,
-                "missing abi_restoration property",
-            ));
-        }
-        if !termination.is_established() {
-            return Err(AdmissionPolicyError::new(
-                E_ADMISSION_MISSING_TERMINATION,
-                "missing termination property",
-            ));
-        }
-
-        // SpecVerified and stronger require spec_agreement bound to pinned spec_id.
-        if matches!(
-            required_profile,
-            ReleaseProfile::SpecVerified
-                | ReleaseProfile::CallableCallee
-                | ReleaseProfile::SecretHandlingExecution
-        ) {
-            let Some(sa) = spec_agreement.as_established() else {
-                return Err(AdmissionPolicyError::new(
-                    E_ADMISSION_MISSING_SPEC_AGREEMENT,
-                    format!(
-                        "release profile `{}` requires spec_agreement",
-                        required_profile.as_str()
-                    ),
-                ));
-            };
-            if identities.spec_id != Some(sa.spec_id) {
-                return Err(AdmissionPolicyError::new(
-                    E_ADMISSION_SPEC_ID_MISMATCH,
-                    "identities.spec_id does not match spec_agreement.spec_id",
-                ));
-            }
-            if let Some(pinned_spec) = required_pinned_spec_id {
-                if sa.spec_id != *pinned_spec {
-                    return Err(AdmissionPolicyError::new(
-                        E_ADMISSION_SPEC_ID_MISMATCH,
-                        "spec_agreement.spec_id disagrees with consumer policy required_pinned_spec_id",
-                    ));
-                }
-            }
-        }
-
-        // CallableCallee and SecretHandlingExecution require complete caller-visible final memory.
-        if matches!(
-            required_profile,
-            ReleaseProfile::CallableCallee | ReleaseProfile::SecretHandlingExecution
-        ) {
-            final_memory.check_complete_for_callable_callee()?;
-        }
-
-        // SecretHandlingExecution additionally requires matching leakage policy evidence.
-        if matches!(required_profile, ReleaseProfile::SecretHandlingExecution) {
-            let Some(le) = leakage else {
-                return Err(AdmissionPolicyError::new(
-                    E_ADMISSION_MISSING_LEAKAGE_POLICY,
-                    "SecretHandlingExecution requires leakage policy evidence",
-                ));
-            };
-            if let Some(req_pol) = required_leakage_policy {
-                if le.policy != *req_pol {
-                    return Err(AdmissionPolicyError::new(
-                        E_ADMISSION_LEAKAGE_POLICY_MISMATCH,
-                        format!(
-                            "leakage policy `{}` disagrees with required `{}`",
-                            le.policy.as_str(),
-                            req_pol.as_str()
-                        ),
-                    ));
-                }
-            }
-        }
 
         let capability_blake3 = compute_capability_blake3(
             required_profile,
@@ -1849,6 +1767,178 @@ impl ConsumerAdmissionPolicy {
             proven_bound,
             capability_blake3,
         })
+    }
+}
+
+const fn to_core_release_profile(profile: ReleaseProfile) -> CoreReleaseProfile {
+    match profile {
+        ReleaseProfile::CompilationVerified => CoreReleaseProfile::CompilationVerified,
+        ReleaseProfile::SpecVerified => CoreReleaseProfile::SpecVerified,
+        ReleaseProfile::CallableCallee => CoreReleaseProfile::CallableCallee,
+        ReleaseProfile::SecretHandlingExecution => CoreReleaseProfile::SecretHandlingExecution,
+    }
+}
+
+fn bridge_rule_transferred_mask(rule: &TrustedBridgeRule) -> u32 {
+    let mut mask = 0u32;
+    for prop in rule.transferred_properties() {
+        let bit = match prop {
+            BridgeTransferredProperty::ReturnValue => PROP_RETURN_VALUE,
+            BridgeTransferredProperty::AccessSafety => PROP_ACCESS_SAFETY,
+            BridgeTransferredProperty::AbiRestoration => PROP_ABI_RESTORATION,
+            BridgeTransferredProperty::Termination => PROP_TERMINATION,
+            BridgeTransferredProperty::ResourceAccounting => PROP_RESOURCE_ACCOUNTING,
+            BridgeTransferredProperty::SpecAgreement => PROP_SPEC_AGREEMENT,
+            BridgeTransferredProperty::FinalMemory => PROP_FINAL_MEMORY,
+            BridgeTransferredProperty::Leakage => PROP_LEAKAGE,
+        };
+        mask |= bit;
+    }
+    mask
+}
+
+const fn leakage_policy_observer_and_rank(policy: LeakagePolicyKind) -> (u8, u8) {
+    match policy {
+        LeakagePolicyKind::ConstantTimeControlAndAddress => (1u8, 1u8),
+        LeakagePolicyKind::ConstantTimeFullMicroarchFence => (2u8, 2u8),
+    }
+}
+
+fn bound_expr_placeholder_probe(expr: &BoundExpr) -> u64 {
+    if expr.validate_no_placeholder().is_err() {
+        return u64::MAX;
+    }
+    match expr {
+        BoundExpr::Const(v) => *v,
+        BoundExpr::Var(_)
+        | BoundExpr::Linear {
+            coeff: _,
+            var: _,
+            offset: _,
+        }
+        | BoundExpr::Affine2 {
+            coeff_a: _,
+            var_a: _,
+            coeff_b: _,
+            var_b: _,
+            offset: _,
+        }
+        | BoundExpr::Add(_, _)
+        | BoundExpr::Sum(_)
+        | BoundExpr::Mul(_, _)
+        | BoundExpr::Max(_, _) => 0u64,
+    }
+}
+
+fn map_admission_core_error(
+    err: AdmissionCoreError,
+    required_profile: ReleaseProfile,
+    execution_model: &ExecutionModel,
+    final_memory: &CallerVisibleMemoryObligations,
+) -> AdmissionPolicyError {
+    match err {
+        AdmissionCoreError::CheckerDigestRequired => AdmissionPolicyError::new(
+            E_POLICY_CHECKER_DIGEST_REQUIRED,
+            "ConsumerAdmissionPolicy requires a non-zero required_checker_digest",
+        ),
+        AdmissionCoreError::StatementNotConsumerOwned => AdmissionPolicyError::new(
+            E_ADMISSION_STATEMENT_NOT_CONSUMER_OWNED,
+            "admission requires a consumer-minted ConsumerAuthorityToken",
+        ),
+        AdmissionCoreError::CheckerDigestMismatch => AdmissionPolicyError::new(
+            E_ADMISSION_CHECKER_DIGEST_MISMATCH,
+            "evidence checker_digest disagrees with consumer admission policy pin",
+        ),
+        AdmissionCoreError::BoundedDomainRejected => AdmissionPolicyError::new(
+            E_ADMISSION_BOUNDED_DOMAIN_REJECTED,
+            format!(
+                "ProofScope::BoundedDomain is rejected on release profile `{}` without matching consumer opt-in",
+                required_profile.as_str()
+            ),
+        ),
+        AdmissionCoreError::ModelNotAdmitted => AdmissionPolicyError::new(
+            E_ADMISSION_MODEL_ONLY_NOT_ADMITTED,
+            format!(
+                "execution model `{}` is not admitted by consumer policy",
+                execution_model.label()
+            ),
+        ),
+        AdmissionCoreError::UntrustedBridge => AdmissionPolicyError::new(
+            E_ADMISSION_UNTRUSTED_BRIDGE,
+            "semantic bridge is not registered in policy.trusted_bridges",
+        ),
+        AdmissionCoreError::BridgePropertyNotTransferred => AdmissionPolicyError::new(
+            E_ADMISSION_BRIDGE_PROPERTY_NOT_TRANSFERRED,
+            format!(
+                "registered semantic bridge does not transfer every property required by `{}`",
+                required_profile.as_str()
+            ),
+        ),
+        AdmissionCoreError::BoundRequired
+        | AdmissionCoreError::BoundPlaceholderForbidden
+        | AdmissionCoreError::BoundOverflow
+        | AdmissionCoreError::PlaceholderSentinel => AdmissionPolicyError::new(
+            E_ADMISSION_BOUND_REQUIRED,
+            format!(
+                "release profile `{}` requires a valid non-placeholder ProvenBound",
+                required_profile.as_str()
+            ),
+        ),
+        AdmissionCoreError::BoundModelMismatch => AdmissionPolicyError::new(
+            E_EVIDENCE_BOUND_MODEL_MISMATCH,
+            "ProvenBound execution model disagrees with evidence execution model or bridge accounting",
+        ),
+        AdmissionCoreError::StackBoundModelMismatch => AdmissionPolicyError::new(
+            E_ADMISSION_STACK_BOUND_MODEL_MISMATCH,
+            format!(
+                "final_memory.stack_bound execution model is not valid for admitted execution model `{}`",
+                execution_model.label()
+            ),
+        ),
+        AdmissionCoreError::MissingReturnValue => AdmissionPolicyError::new(
+            E_ADMISSION_MISSING_RETURN_VALUE,
+            "missing return_value refinement property",
+        ),
+        AdmissionCoreError::MissingAccessSafety => AdmissionPolicyError::new(
+            E_ADMISSION_MISSING_ACCESS_SAFETY,
+            "missing access_safety property",
+        ),
+        AdmissionCoreError::MissingAbiRestoration => AdmissionPolicyError::new(
+            E_ADMISSION_MISSING_ABI_RESTORATION,
+            "missing abi_restoration property",
+        ),
+        AdmissionCoreError::MissingTermination => AdmissionPolicyError::new(
+            E_ADMISSION_MISSING_TERMINATION,
+            "missing termination property",
+        ),
+        AdmissionCoreError::MissingSpecAgreement => AdmissionPolicyError::new(
+            E_ADMISSION_MISSING_SPEC_AGREEMENT,
+            format!(
+                "release profile `{}` requires spec_agreement",
+                required_profile.as_str()
+            ),
+        ),
+        AdmissionCoreError::SpecIdMismatch => AdmissionPolicyError::new(
+            E_ADMISSION_SPEC_ID_MISMATCH,
+            "spec_agreement.spec_id disagrees with evidence or consumer policy pin",
+        ),
+        AdmissionCoreError::IncompleteFinalMemory => match final_memory.check_complete_for_callable_callee() {
+            Err(detail) => detail,
+            Ok(()) => AdmissionPolicyError::new(
+                E_ADMISSION_INCOMPLETE_FINAL_MEMORY,
+                "incomplete caller-visible final_memory obligations",
+            ),
+        },
+        AdmissionCoreError::MissingLeakagePolicy => AdmissionPolicyError::new(
+            E_ADMISSION_MISSING_LEAKAGE_POLICY,
+            "SecretHandlingExecution requires leakage policy evidence",
+        ),
+        AdmissionCoreError::LeakageObserverMismatch
+        | AdmissionCoreError::LeakagePolicyWeakened
+        | AdmissionCoreError::LeakageDeclassificationEscalation => AdmissionPolicyError::new(
+            E_ADMISSION_LEAKAGE_POLICY_MISMATCH,
+            "leakage policy disagrees with consumer admission requirement",
+        ),
     }
 }
 
@@ -2505,6 +2595,73 @@ mod tests {
             .expect_err("NobleRegionMachine stack_bound rejected")
             .code,
             E_ADMISSION_STACK_BOUND_MODEL_MISMATCH
+        );
+    }
+
+    #[test]
+    fn verus_admission_core_gates_all_profiles_and_secret_leakage_policy() {
+        let checker = [0x66u8; 32];
+        let spec_id = [0x77u8; 32];
+        let mut policy = ConsumerAdmissionPolicy::strict(checker).expect("strict policy");
+        policy.required_pinned_spec_id = Some(spec_id);
+        policy.required_leakage_policy = Some(LeakagePolicyKind::ConstantTimeFullMicroarchFence);
+
+        let ids = EvidenceIdentities {
+            kernel_name: "ct_chacha".to_string(),
+            artifact_blake3: [0x11u8; 32],
+            source_ssa_blake3: [0x22u8; 32],
+            spec_id: Some(spec_id),
+            checker_digest: checker,
+            statement_authority: policy
+                .mint_verified_authority([0x33u8; 32])
+                .expect("consumer authority"),
+        };
+
+        let mut props = full_props(ExecutionModel::X86_64NativeAdmitted, spec_id);
+        props.leakage = Some(LeakagePolicyEvidence {
+            policy: LeakagePolicyKind::ConstantTimeFullMicroarchFence,
+            theorem_ref: TheoremRef::new("NobleTest", "Noble.ct_fence", [0x91u8; 32])
+                .expect("valid ct_fence theorem ref"),
+        });
+        let full_ev = ResearchEvidence::new(
+            ids.clone(),
+            ExecutionModel::X86_64NativeAdmitted,
+            ProofScope::UnboundedSymbolic,
+            sound_meta(),
+            props.clone(),
+        )
+        .expect("full secret-handling evidence");
+
+        for prof in [
+            ReleaseProfile::CompilationVerified,
+            ReleaseProfile::SpecVerified,
+            ReleaseProfile::CallableCallee,
+            ReleaseProfile::SecretHandlingExecution,
+        ] {
+            assert!(policy.authorize(&full_ev, prof).is_ok());
+        }
+
+        // Weaker leakage policy rejected on SecretHandlingExecution via Verus admission_core.
+        let mut weak_props = props;
+        weak_props.leakage = Some(LeakagePolicyEvidence {
+            policy: LeakagePolicyKind::ConstantTimeControlAndAddress,
+            theorem_ref: TheoremRef::new("NobleTest", "Noble.ct_weak", [0x92u8; 32])
+                .expect("valid ct_weak theorem ref"),
+        });
+        let weak_ev = ResearchEvidence::new(
+            ids,
+            ExecutionModel::X86_64NativeAdmitted,
+            ProofScope::UnboundedSymbolic,
+            sound_meta(),
+            weak_props,
+        )
+        .expect("weak leakage research evidence");
+        assert_eq!(
+            policy
+                .authorize(&weak_ev, ReleaseProfile::SecretHandlingExecution)
+                .expect_err("weaker leakage policy must fail closed")
+                .code,
+            E_ADMISSION_LEAKAGE_POLICY_MISMATCH
         );
     }
 }

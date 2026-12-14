@@ -22,6 +22,10 @@ use alloc::{
 };
 use core::fmt;
 
+use noble_pcc_core::npkg_header_core::{
+    validate_npkg_file_sections_disjoint, validate_npkg_header_geometry,
+    validate_npkg_v2_slice_entry, NpkgHeaderCoreError,
+};
 use noble_pcc_elf_core::elf64_loader::{read_u32_le, read_u64_le};
 
 use crate::pqc_lms::{
@@ -947,9 +951,36 @@ fn decode_nul_padded_str(slice: &[u8], field: &'static str) -> Result<String, Np
         })
 }
 
+fn map_npkg_header_core_err(err: NpkgHeaderCoreError, context: &'static str) -> NpkgCoreError {
+    let kind = match err {
+        NpkgHeaderCoreError::InvalidHeaderLen | NpkgHeaderCoreError::HeaderExceedsFile => {
+            NpkgCoreErrorKind::TooShort
+        }
+        NpkgHeaderCoreError::PayloadOverlapsHeader
+        | NpkgHeaderCoreError::ExecTextOverlapsHeader
+        | NpkgHeaderCoreError::PayloadExecTextOverlap => NpkgCoreErrorKind::Overlap,
+        NpkgHeaderCoreError::EmptyPayload
+        | NpkgHeaderCoreError::PayloadOverflow
+        | NpkgHeaderCoreError::PayloadExceedsFile
+        | NpkgHeaderCoreError::TextOverflow
+        | NpkgHeaderCoreError::TextExceedsPayload
+        | NpkgHeaderCoreError::EmptyExecText
+        | NpkgHeaderCoreError::ExecTextOverflow
+        | NpkgHeaderCoreError::ExecTextExceedsFile
+        | NpkgHeaderCoreError::EmptySlice
+        | NpkgHeaderCoreError::SliceOverflow
+        | NpkgHeaderCoreError::SliceExceedsPayload
+        | NpkgHeaderCoreError::EntryOverflow
+        | NpkgHeaderCoreError::EntryExceedsSlice => NpkgCoreErrorKind::SectionOob,
+    };
+    NpkgCoreError::new(kind, format!("{context} ({err:?})"))
+}
+
 fn decode_flat_symtab(
     bytes: &[u8],
     count: u32,
+    total_file_len: u64,
+    exec_text_off: u64,
     exec_text_len: u64,
     layout: NpkgFatLayoutMode,
 ) -> Result<Vec<NpkgFlatSymbolEntry>, NpkgCoreError> {
@@ -996,17 +1027,25 @@ fn decode_flat_symtab(
                 format!("symtab[{idx}] `{name}` has zero size"),
             ));
         }
-        let end = u64::from(offset).checked_add(u64::from(size)).ok_or_else(|| {
-            NpkgCoreError::new(NpkgCoreErrorKind::SymbolForged, "symbol span overflow")
+        let header_len_u64 = u64::try_from(NPKG_HEADER_SIZE).map_err(|_| {
+            NpkgCoreError::new(NpkgCoreErrorKind::SymbolForged, "header size exceeds u64")
         })?;
-        if end > exec_text_len {
-            return Err(NpkgCoreError::new(
+        validate_npkg_header_geometry(
+            total_file_len,
+            header_len_u64,
+            exec_text_off,
+            exec_text_len,
+            u64::from(offset),
+            u64::from(size),
+        )
+        .map_err(|_| {
+            NpkgCoreError::new(
                 NpkgCoreErrorKind::SymbolForged,
                 format!(
-                    "symbol `{name}` span [{offset}..{end}) exceeds exec_text ({exec_text_len})"
+                    "symbol `{name}` span [{offset}..+{size}) exceeds exec_text ({exec_text_len})"
                 ),
-            ));
-        }
+            )
+        })?;
         let isa = decode_nul_padded_str(&entry[80..128], "sym.isa")?;
         match layout {
             NpkgFatLayoutMode::FatMultiIsa => {
@@ -1140,6 +1179,29 @@ fn decode_nfat_directory<'a>(payload: &'a [u8]) -> Result<Vec<NpkgFatSliceRecord
                 format!("fat slice `{}` payload_size_bytes must be > 0", isa_profile.as_str()),
             ));
         }
+        let payload_len_u64 = u64::try_from(payload.len()).map_err(|_| {
+            NpkgCoreError::new(NpkgCoreErrorKind::SectionOob, "fat payload len overflows u64")
+        })?;
+        let dir_end_u64 = u64::try_from(dir_end).map_err(|_| {
+            NpkgCoreError::new(NpkgCoreErrorKind::SectionOob, "fat dir_end overflows u64")
+        })?;
+        let validated_slice = validate_npkg_v2_slice_entry(
+            rec_pay_off,
+            rec_pay_len,
+            payload_len_u64,
+            0u64,
+            rec_pay_len,
+        )
+        .map_err(|err| map_npkg_header_core_err(err, "fat v2 slice entry geometry"))?;
+        validate_npkg_header_geometry(
+            payload_len_u64,
+            dir_end_u64,
+            rec_pay_off,
+            rec_pay_len,
+            0u64,
+            rec_pay_len,
+        )
+        .map_err(|err| map_npkg_header_core_err(err, "fat v2 slice directory separation"))?;
         let slice_bytes =
             checked_slice(payload, rec_pay_off, rec_pay_len, "fat_payload_slice")?;
         if *blake3::hash(slice_bytes).as_bytes() != rec_b3 {
@@ -1151,10 +1213,7 @@ fn decode_nfat_directory<'a>(payload: &'a [u8]) -> Result<Vec<NpkgFatSliceRecord
         let p_start = usize::try_from(rec_pay_off).map_err(|_| {
             NpkgCoreError::new(NpkgCoreErrorKind::SectionOob, "fat payload_offset overflow")
         })?;
-        let p_len = usize::try_from(rec_pay_len).map_err(|_| {
-            NpkgCoreError::new(NpkgCoreErrorKind::SectionOob, "fat payload_size overflow")
-        })?;
-        let p_end = p_start.checked_add(p_len).ok_or_else(|| {
+        let p_end = usize::try_from(validated_slice.slice_end).map_err(|_| {
             NpkgCoreError::new(NpkgCoreErrorKind::SectionOob, "fat payload end overflow")
         })?;
         pay_regions.push((p_start, p_end, isa_profile.as_str()));
@@ -1329,6 +1388,18 @@ pub fn verify_npkg_structural_bytes<'a>(
         ));
     }
 
+    let header_len_u64 = u64::try_from(NPKG_HEADER_SIZE)
+        .map_err(|_| NpkgCoreError::new(NpkgCoreErrorKind::TooShort, "header size exceeds u64"))?;
+    validate_npkg_file_sections_disjoint(
+        file_len_u64,
+        header_len_u64,
+        payload_off,
+        payload_len,
+        exec_text_off,
+        exec_text_len,
+    )
+    .map_err(|err| map_npkg_header_core_err(err, "npkg header/payload/exec_text geometry"))?;
+
     let symtab_len = u64::from(symtab_count)
         .checked_mul(u64::from(symtab_entry_size))
         .ok_or_else(|| {
@@ -1411,7 +1482,14 @@ pub fn verify_npkg_structural_bytes<'a>(
     }
 
     let layout = format.layout_mode();
-    let symbols = decode_flat_symtab(symtab_slice, symtab_count, exec_text_len, layout)?;
+    let symbols = decode_flat_symtab(
+        symtab_slice,
+        symtab_count,
+        total_file_len,
+        exec_text_off,
+        exec_text_len,
+        layout,
+    )?;
     let fat_slices = match layout {
         NpkgFatLayoutMode::SingleIsa => Vec::new(),
         NpkgFatLayoutMode::FatMultiIsa => decode_nfat_directory(payload_slice)?,
@@ -1853,6 +1931,49 @@ mod tests {
                 .unwrap_err()
                 .kind,
             NpkgCoreErrorKind::SliceHashMismatch
+        );
+
+        // Forged symbol span exceeding exec_text_len -> SymbolForged via Verus npkg_header_core.
+        let forged_sym = make_symtab_entry("forged_oob", 0, 8192, 0, "x86_64-avx512vl");
+        let forged_sym_container = build_npkg_fixture(
+            NPKG_MAGIC_V2,
+            NPKG_VERSION_V2,
+            NPKG_FLAG_FAT_MULTI_ISA,
+            spec_id,
+            &forged_sym,
+            1,
+            meta,
+            &exec_text,
+            &nfat_payload,
+        );
+        assert_eq!(
+            verify_npkg_structural_bytes(&forged_sym_container)
+                .unwrap_err()
+                .kind,
+            NpkgCoreErrorKind::SymbolForged
+        );
+
+        // Fat v2 slice escaping payload_len -> SectionOob via Verus validate_npkg_v2_slice_entry.
+        let mut oob_nfat = nfat_payload.clone();
+        let rec0 = NFAT_PAYLOAD_HEADER_SIZE;
+        let oob_len = (oob_nfat.len() as u64) + 64;
+        oob_nfat[rec0 + 16..rec0 + 24].copy_from_slice(&oob_len.to_le_bytes());
+        let oob_slice_container = build_npkg_fixture(
+            NPKG_MAGIC_V2,
+            NPKG_VERSION_V2,
+            NPKG_FLAG_FAT_MULTI_ISA,
+            spec_id,
+            &symtab,
+            2,
+            meta,
+            &exec_text,
+            &oob_nfat,
+        );
+        assert_eq!(
+            verify_npkg_structural_bytes(&oob_slice_container)
+                .unwrap_err()
+                .kind,
+            NpkgCoreErrorKind::SectionOob
         );
     }
 }

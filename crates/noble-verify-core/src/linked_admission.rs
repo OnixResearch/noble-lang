@@ -28,6 +28,14 @@ use alloc::{
 };
 use core::fmt;
 
+use noble_pcc_core::admission_core::{
+    check_nested_leakage_monotonicity, check_witness_leakage_coherence, AdmissionCoreError,
+};
+use noble_pcc_core::linked_window_core::{
+    check_composed_stack_budget, check_inclusive_step_sum, validate_callee_placement_window,
+    LinkedWindowError,
+};
+
 use crate::evidence::{
     AdmissionCapability, AdmissionSlotBinding, CallableCalleeWitness, ConsumerAuthorityToken,
     ExecutionModel, LeakagePolicyEvidence, LeakagePolicyKind, PropertyStatus, ReleaseProfile,
@@ -881,48 +889,39 @@ impl ResolvedLinkedCallee {
                     .map_err(LinkedAdmissionError::from_bound_err)?;
             }
             if let Some(ref sub_ctx) = nested.leakage_context {
-                if let Some(ref ev) = callee_proven_leakage {
-                    if leakage_policy_rank(sub_ctx.required_policy) < leakage_policy_rank(ev.policy)
-                    {
-                        return Err(LinkedAdmissionError::new(
-                            E_LINKED_LEAKAGE_POLICY_WEAKENED,
-                            format!(
-                                "nested callee leakage_context policy `{}` is weaker than witness leakage `{}`",
-                                sub_ctx.required_policy.as_str(),
-                                ev.policy.as_str()
-                            ),
-                        ));
-                    }
-                }
-                if let Some(ref lc) = leakage_contract {
-                    if sub_ctx.observer_model != lc.observer_model {
-                        return Err(LinkedAdmissionError::new(
-                            E_LINKED_LEAKAGE_OBSERVER_MISMATCH,
-                            format!(
-                                "nested callee leakage_context observer `{}` does not match callee contract `{}`",
-                                sub_ctx.observer_model.as_str(),
-                                lc.observer_model.as_str()
-                            ),
-                        ));
-                    }
-                    if leakage_policy_rank(sub_ctx.required_policy)
-                        < leakage_policy_rank(lc.policy_kind)
-                    {
-                        return Err(LinkedAdmissionError::new(
-                            E_LINKED_LEAKAGE_POLICY_WEAKENED,
-                            format!(
-                                "nested callee leakage_context policy `{}` is weaker than callee contract `{}`",
-                                sub_ctx.required_policy.as_str(),
-                                lc.policy_kind.as_str()
-                            ),
-                        ));
-                    }
-                    if sub_ctx.allow_callee_declassification && !lc.permitted_declassification {
-                        return Err(LinkedAdmissionError::new(
-                            E_LINKED_LEAKAGE_POLICY_WEAKENED,
-                            "nested callee leakage_context allows declassification forbidden by callee contract",
-                        ));
-                    }
+                let (has_witness_evidence, witness_rank) = match callee_proven_leakage {
+                    Some(ref ev) => (true, leakage_policy_rank(ev.policy)),
+                    None => (false, 0u8),
+                };
+                let (
+                    has_callee_contract,
+                    contract_observer,
+                    contract_rank,
+                    contract_allow_declass,
+                ) = match leakage_contract {
+                    Some(ref lc) => (
+                        true,
+                        lc.observer_model.canonical_tag(),
+                        leakage_policy_rank(lc.policy_kind),
+                        lc.permitted_declassification,
+                    ),
+                    None => (false, 0u8, 0u8, false),
+                };
+                if let Err(err) = check_witness_leakage_coherence(
+                    sub_ctx.observer_model.canonical_tag(),
+                    leakage_policy_rank(sub_ctx.required_policy),
+                    sub_ctx.allow_callee_declassification,
+                    has_witness_evidence,
+                    witness_rank,
+                    has_callee_contract,
+                    contract_observer,
+                    contract_rank,
+                    contract_allow_declass,
+                ) {
+                    return Err(map_leakage_core_err(
+                        err,
+                        "nested callee leakage_context is incoherent with callee witness evidence or contract",
+                    ));
                 }
             }
         }
@@ -1352,13 +1351,14 @@ impl ConsumerLinkedGraph {
             };
             bound_terms.push(site_term);
 
-            // Transitive stack accounting: `8 + callee_peak_stack`
-            let edge_stack = 8u64
-                .checked_add(callee.static_peak_stack_bytes())
-                .ok_or_else(|| {
-                    LinkedAdmissionError::new(
-                        E_BOUND_OVERFLOW,
+            // Transitive stack accounting: `8 + callee_peak_stack` (Verus-verified checked sum)
+            let edge_stack = check_inclusive_step_sum(8u64, callee.static_peak_stack_bytes())
+                .map_err(|err| {
+                    map_window_core_err(
+                        err,
+                        1,
                         "u64 overflow computing 8 + callee_peak_stack",
+                        E_LINKED_STACK_BUDGET_EXCEEDED,
                     )
                 })?;
             if edge_stack > max_child_stack_edge {
@@ -1398,22 +1398,16 @@ impl ConsumerLinkedGraph {
         check_bound_no_u64_overflow(&composed_inclusive_bound)?;
 
         // Certify composed transitive stack bound: `caller_frame + max_call_site(8 + callee_peak_stack)`.
-        let composed_stack_bytes = caller_frame_bytes
-            .checked_add(max_child_stack_edge)
-            .ok_or_else(|| {
-                LinkedAdmissionError::new(
-                    E_BOUND_OVERFLOW,
-                    "u64 overflow computing caller_frame + max(8 + callee_peak_stack)",
-                )
-            })?;
-        if composed_stack_bytes > *max_stack_bytes {
-            return Err(LinkedAdmissionError::new(
-                E_LINKED_STACK_BUDGET_EXCEEDED,
-                format!(
-                    "composed transitive stack {composed_stack_bytes} B exceeds max_stack_bytes {max_stack_bytes} B"
-                ),
-            ));
-        }
+        let composed_stack_bytes =
+            check_composed_stack_budget(*caller_frame_bytes, max_child_stack_edge, *max_stack_bytes)
+                .map_err(|err| {
+                    map_window_core_err(
+                        err,
+                        1,
+                        "composed transitive stack check failed",
+                        E_LINKED_STACK_BUDGET_EXCEEDED,
+                    )
+                })?;
         let stack_domain = InputDomain::new("static_linked_stack", BTreeMap::new())
             .map_err(LinkedAdmissionError::from_bound_err)?;
         let composed_stack_bound = ProvenBound::new(
@@ -1816,22 +1810,40 @@ fn verify_edge_recursive<'a>(
         .ok_or_else(|| {
             LinkedAdmissionError::new(E_LINKED_PLACEMENT_MISMATCH, "global target offset overflows u64")
         })?;
+    let code_end_u64 = u64::try_from(code_end).map_err(|_| {
+        LinkedAdmissionError::new(E_LINKED_PLACEMENT_MISMATCH, "enclosing code_end exceeds u64")
+    })?;
+    let linked_len_u64 = u64::try_from(ctx.linked_image_bytes.len()).map_err(|_| {
+        LinkedAdmissionError::new(E_LINKED_PLACEMENT_MISMATCH, "linked_image_bytes len exceeds u64")
+    })?;
+    let callee_len_u64 = u64::try_from(callee.placed_bytes.len()).map_err(|_| {
+        LinkedAdmissionError::new(E_LINKED_PLACEMENT_MISMATCH, "callee placed_bytes len exceeds u64")
+    })?;
+    let parent_win_end_u64 = u64::try_from(enclosing_window_end).map_err(|_| {
+        LinkedAdmissionError::new(E_LINKED_PLACEMENT_MISMATCH, "enclosing window end exceeds u64")
+    })?;
+    let global_end_u64 = validate_callee_placement_window(
+        code_end_u64,
+        linked_len_u64,
+        global_target,
+        callee_len_u64,
+        code_end_u64,
+        parent_win_end_u64,
+    )
+    .map_err(|err| {
+        map_window_core_err(
+            err,
+            depth,
+            "callee placement window check failed",
+            E_LINKED_STACK_BUDGET_EXCEEDED,
+        )
+    })?;
     let global_start = usize::try_from(global_target).map_err(|_| {
         LinkedAdmissionError::new(E_LINKED_PLACEMENT_MISMATCH, "global target exceeds usize")
     })?;
-    let global_end = global_start
-        .checked_add(callee.placed_bytes.len())
-        .ok_or_else(|| {
-            LinkedAdmissionError::new(E_LINKED_PLACEMENT_MISMATCH, "callee placed end overflows usize")
-        })?;
-    if depth > 1 && (global_start < code_end || global_end > enclosing_window_end) {
-        return Err(LinkedAdmissionError::new(
-            E_LINKED_NESTED_PLACEMENT_OUT_OF_WINDOW,
-            format!(
-                "nested callee placed range [{global_start}..{global_end}) falls outside enclosing callee window [{code_end}..{enclosing_window_end}) at depth {depth}"
-            ),
-        ));
-    }
+    let global_end = usize::try_from(global_end_u64).map_err(|_| {
+        LinkedAdmissionError::new(E_LINKED_PLACEMENT_MISMATCH, "callee placed end exceeds usize")
+    })?;
     let image_slice = ctx
         .linked_image_bytes
         .get(global_start..global_end)
@@ -1932,35 +1944,18 @@ fn verify_edge_recursive<'a>(
             }
             let child_leakage_ctx = match (enclosing_leakage_ctx, nested.leakage_context.as_ref()) {
                 (Some(enc), Some(sub)) => {
-                    if sub.observer_model != enc.observer_model {
+                    if let Err(err) = check_nested_leakage_monotonicity(
+                        enc.observer_model.canonical_tag(),
+                        leakage_policy_rank(enc.required_policy),
+                        enc.allow_callee_declassification,
+                        sub.observer_model.canonical_tag(),
+                        leakage_policy_rank(sub.required_policy),
+                        sub.allow_callee_declassification,
+                    ) {
                         ctx.visiting.remove(&callee.sw_import_id);
-                        return Err(LinkedAdmissionError::new(
-                            E_LINKED_LEAKAGE_OBSERVER_MISMATCH,
-                            format!(
-                                "nested callee leakage_context observer `{}` does not match enclosing `{}`",
-                                sub.observer_model.as_str(),
-                                enc.observer_model.as_str()
-                            ),
-                        ));
-                    }
-                    if leakage_policy_rank(sub.required_policy)
-                        < leakage_policy_rank(enc.required_policy)
-                    {
-                        ctx.visiting.remove(&callee.sw_import_id);
-                        return Err(LinkedAdmissionError::new(
-                            E_LINKED_LEAKAGE_POLICY_WEAKENED,
-                            format!(
-                                "nested callee leakage_context policy `{}` weakens enclosing `{}`",
-                                sub.required_policy.as_str(),
-                                enc.required_policy.as_str()
-                            ),
-                        ));
-                    }
-                    if sub.allow_callee_declassification && !enc.allow_callee_declassification {
-                        ctx.visiting.remove(&callee.sw_import_id);
-                        return Err(LinkedAdmissionError::new(
-                            E_LINKED_LEAKAGE_POLICY_WEAKENED,
-                            "nested callee leakage_context enables declassification forbidden by enclosing caller",
+                        return Err(map_leakage_core_err(
+                            err,
+                            "nested callee leakage_context violates monotonicity w.r.t. enclosing caller",
                         ));
                     }
                     Some(sub)
@@ -1979,12 +1974,13 @@ fn verify_edge_recursive<'a>(
                 child_leakage_ctx,
             )?;
             check_domain_covers(ctx.root_domain, child.inclusive_bound().input_domain())?;
-            let child_stack_edge = 8u64
-                .checked_add(child.static_peak_stack_bytes)
-                .ok_or_else(|| {
-                    LinkedAdmissionError::new(
-                        E_BOUND_OVERFLOW,
+            let child_stack_edge = check_inclusive_step_sum(8u64, child.static_peak_stack_bytes)
+                .map_err(|err| {
+                    map_window_core_err(
+                        err,
+                        depth,
                         "u64 overflow computing nested 8 + child_peak_stack",
+                        E_LINKED_TRANSITIVE_INCOMPATIBLE,
                     )
                 })?;
             if child_stack_edge > nested_max_edge_stack {
@@ -2002,23 +1998,17 @@ fn verify_edge_recursive<'a>(
         }
 
         // Verify transitive stack budget consistency of intermediate callee
-        let required_nested_stack = nested
-            .local_frame_bytes
-            .checked_add(nested_max_edge_stack)
-            .ok_or_else(|| {
-                LinkedAdmissionError::new(
-                    E_BOUND_OVERFLOW,
-                    "u64 overflow computing nested callee transitive stack",
-                )
-            })?;
-        if callee.static_peak_stack_bytes < required_nested_stack {
+        if let Err(err) = check_composed_stack_budget(
+            nested.local_frame_bytes,
+            nested_max_edge_stack,
+            callee.static_peak_stack_bytes,
+        ) {
             ctx.visiting.remove(&callee.sw_import_id);
-            return Err(LinkedAdmissionError::new(
+            return Err(map_window_core_err(
+                err,
+                depth,
+                "nested callee declared peak stack violates transitive stack budget",
                 E_LINKED_TRANSITIVE_INCOMPATIBLE,
-                format!(
-                    "nested callee declared peak stack {} B < transitive requirement {} B",
-                    callee.static_peak_stack_bytes, required_nested_stack
-                ),
             ));
         }
 
@@ -2123,13 +2113,29 @@ fn domain_boundary_points(domain: &InputDomain) -> (BTreeMap<String, u64>, BTree
 
 fn check_bound_no_u64_overflow(bound: &ProvenBound) -> Result<(), LinkedAdmissionError> {
     let (min_pt, max_pt) = domain_boundary_points(bound.input_domain());
-    bound
+    let lo = bound
         .eval_u64(&min_pt)
         .map_err(LinkedAdmissionError::from_bound_err)?;
+    check_inclusive_step_sum(lo, 0u64).map_err(|err| {
+        map_window_core_err(
+            err,
+            1,
+            "composed inclusive bound evaluated to invalid/sentinel u64",
+            E_LINKED_STACK_BUDGET_EXCEEDED,
+        )
+    })?;
     if max_pt != min_pt {
-        bound
+        let hi = bound
             .eval_u64(&max_pt)
             .map_err(LinkedAdmissionError::from_bound_err)?;
+        check_inclusive_step_sum(hi, 0u64).map_err(|err| {
+            map_window_core_err(
+                err,
+                1,
+                "composed inclusive bound evaluated to invalid/sentinel u64",
+                E_LINKED_STACK_BUDGET_EXCEEDED,
+            )
+        })?;
     }
     Ok(())
 }
@@ -2176,6 +2182,72 @@ fn extract_witness_stack_bytes(
         .eval_u64(&max_pt)
         .map_err(LinkedAdmissionError::from_bound_err)?;
     Ok(if hi >= lo { hi } else { lo })
+}
+
+fn map_leakage_core_err(err: AdmissionCoreError, detail: &'static str) -> LinkedAdmissionError {
+    match err {
+        AdmissionCoreError::LeakageObserverMismatch => {
+            LinkedAdmissionError::new(E_LINKED_LEAKAGE_OBSERVER_MISMATCH, detail)
+        }
+        AdmissionCoreError::LeakagePolicyWeakened
+        | AdmissionCoreError::LeakageDeclassificationEscalation
+        | AdmissionCoreError::CheckerDigestRequired
+        | AdmissionCoreError::StatementNotConsumerOwned
+        | AdmissionCoreError::CheckerDigestMismatch
+        | AdmissionCoreError::BoundedDomainRejected
+        | AdmissionCoreError::ModelNotAdmitted
+        | AdmissionCoreError::UntrustedBridge
+        | AdmissionCoreError::BridgePropertyNotTransferred
+        | AdmissionCoreError::BoundRequired
+        | AdmissionCoreError::BoundPlaceholderForbidden
+        | AdmissionCoreError::BoundModelMismatch
+        | AdmissionCoreError::StackBoundModelMismatch
+        | AdmissionCoreError::MissingReturnValue
+        | AdmissionCoreError::MissingAccessSafety
+        | AdmissionCoreError::MissingAbiRestoration
+        | AdmissionCoreError::MissingTermination
+        | AdmissionCoreError::MissingSpecAgreement
+        | AdmissionCoreError::SpecIdMismatch
+        | AdmissionCoreError::IncompleteFinalMemory
+        | AdmissionCoreError::MissingLeakagePolicy
+        | AdmissionCoreError::BoundOverflow
+        | AdmissionCoreError::PlaceholderSentinel => {
+            LinkedAdmissionError::new(E_LINKED_LEAKAGE_POLICY_WEAKENED, detail)
+        }
+    }
+}
+
+fn map_window_core_err(
+    err: LinkedWindowError,
+    depth: usize,
+    detail: &'static str,
+    stack_exceeded_code: &'static str,
+) -> LinkedAdmissionError {
+    match err {
+        LinkedWindowError::OutsideParentWindow => {
+            let code = if depth > 1 {
+                E_LINKED_NESTED_PLACEMENT_OUT_OF_WINDOW
+            } else {
+                E_LINKED_PLACEMENT_MISMATCH
+            };
+            LinkedAdmissionError::new(code, detail)
+        }
+        LinkedWindowError::EmptyCallee
+        | LinkedWindowError::InvalidWindowBounds
+        | LinkedWindowError::TargetInsideCallerCode
+        | LinkedWindowError::TargetEndOverflow
+        | LinkedWindowError::TargetExceedsLinkedImage => {
+            LinkedAdmissionError::new(E_LINKED_PLACEMENT_MISMATCH, detail)
+        }
+        LinkedWindowError::StackBudgetOverflow
+        | LinkedWindowError::StepSumOverflow
+        | LinkedWindowError::StepPlaceholderSentinel => {
+            LinkedAdmissionError::new(E_BOUND_OVERFLOW, detail)
+        }
+        LinkedWindowError::StackBudgetExceeded => {
+            LinkedAdmissionError::new(stack_exceeded_code, detail)
+        }
+    }
 }
 
 fn is_valid_ascii_ident(s: &str) -> bool {

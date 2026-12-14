@@ -185,8 +185,8 @@ if [[ "${ERROR_COUNT}" != "0" ]]; then
     exit 1
 fi
 
-if [[ "${VERIFIED_COUNT}" -lt 370 ]]; then
-    echo "ERROR: Verus verified ${VERIFIED_COUNT} items (expected >= 370)" >&2
+if [[ "${VERIFIED_COUNT}" -lt 500 ]]; then
+    echo "ERROR: Verus verified ${VERIFIED_COUNT} items (expected >= 500)" >&2
     exit 1
 fi
 
@@ -255,6 +255,25 @@ REQUIRED_FUNCS=(
     "lib::pvh_pt_audit::lemma_va_from_indices_4k"
     "lib::pvh_pt_audit::check_exec_leaves_covered_by_layout"
     "lib::pvh_pt_audit::lemma_exact_exec_page_closure"
+    "lib::admission_core::required_props_for_profile"
+    "lib::admission_core::admit_policy_decision"
+    "lib::admission_core::check_nested_leakage_monotonicity"
+    "lib::admission_core::check_witness_leakage_coherence"
+    "lib::admission_core::checked_bound_add_u64"
+    "lib::admission_core::checked_bound_mul_u64"
+    "lib::admission_core::checked_bound_eval_affine"
+    "lib::admission_core::lemma_required_props_monotone"
+    "lib::admission_core::lemma_release_rejects_bounded_domain"
+    "lib::admission_core::lemma_nested_leakage_monotone_transitive"
+    "lib::linked_window_core::validate_callee_placement_window"
+    "lib::linked_window_core::check_composed_stack_budget"
+    "lib::linked_window_core::check_inclusive_step_sum"
+    "lib::linked_window_core::lemma_placement_window_pointwise_subset"
+    "lib::npkg_header_core::validate_npkg_header_geometry"
+    "lib::npkg_header_core::validate_npkg_v2_slice_entry"
+    "lib::npkg_header_core::validate_npkg_file_sections_disjoint"
+    "lib::npkg_header_core::lemma_npkg_header_geometry_contained"
+    "lib::npkg_header_core::lemma_npkg_v2_slice_entry_contained"
 )
 
 for fn_name in "${REQUIRED_FUNCS[@]}"; do

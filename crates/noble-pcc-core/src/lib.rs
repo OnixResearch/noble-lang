@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 
+pub mod admission_core;
 pub mod ca_fs;
 pub mod cap_arena;
 #[cfg(not(verus_keep_ghost))]
@@ -16,7 +17,9 @@ pub mod extent_math;
 #[path = "../../noble-pcc-elf-core/src/interval_math.rs"]
 pub mod interval_math;
 pub mod linear_ring;
+pub mod linked_window_core;
 pub mod mesh_proto;
+pub mod npkg_header_core;
 pub mod pvh_pt_audit;
 pub mod sip_loader;
 
@@ -926,5 +929,329 @@ mod tests {
         assert_eq!(delegate_mesh_capability(0x20, CAP_RIGHT_READ, 0), Err(MeshProtoError::InvalidCapRights));
         assert_eq!(delegate_mesh_capability(CAP_RIGHT_READ, 0x80, 0), Err(MeshProtoError::InvalidCapRights));
         assert_eq!(delegate_mesh_capability(CAP_RIGHT_ALL, CAP_RIGHT_ALL, MESH_MAX_HOPS - 1), Ok((CAP_RIGHT_ALL, MESH_MAX_HOPS)));
+    }
+
+    #[test]
+    fn admission_core_policy_leakage_and_checked_bounds() {
+        use crate::admission_core::{
+            admit_policy_decision, check_nested_leakage_monotonicity,
+            check_witness_leakage_coherence, checked_bound_add_u64, checked_bound_eval_affine,
+            checked_bound_mul_u64, required_props_for_profile, AdmissionCoreError,
+            AdmissionPolicyInput, CoreExecutionModelKind, CoreProofScope, CoreReleaseProfile,
+            PROP_LEAKAGE, REQUIRED_PROPS_CALLABLE, REQUIRED_PROPS_COMPILATION,
+            REQUIRED_PROPS_SECRET, REQUIRED_PROPS_SPEC,
+        };
+
+        assert_eq!(
+            required_props_for_profile(CoreReleaseProfile::CompilationVerified),
+            REQUIRED_PROPS_COMPILATION
+        );
+        assert_eq!(
+            required_props_for_profile(CoreReleaseProfile::SpecVerified),
+            REQUIRED_PROPS_SPEC
+        );
+        assert_eq!(
+            required_props_for_profile(CoreReleaseProfile::CallableCallee),
+            REQUIRED_PROPS_CALLABLE
+        );
+        assert_eq!(
+            required_props_for_profile(CoreReleaseProfile::SecretHandlingExecution),
+            REQUIRED_PROPS_SECRET
+        );
+
+        let full_secret_input = AdmissionPolicyInput {
+            profile: CoreReleaseProfile::SecretHandlingExecution,
+            checker_digest_nonzero: true,
+            checker_digest_matches: true,
+            consumer_owned_statement: true,
+            proof_scope: CoreProofScope::UnboundedSymbolic,
+            allow_bounded_domain: false,
+            allowed_bounded_domain: 0,
+            model_kind: CoreExecutionModelKind::DirectAdmitted,
+            target_model_admitted: true,
+            bridge_registered: false,
+            bridge_transferred_mask: 0,
+            has_proven_bound: true,
+            bound_sample_value: 1024,
+            bound_model_matches: true,
+            stack_bound_model_matches: true,
+            has_return_value: true,
+            has_access_safety: true,
+            has_abi_restoration: true,
+            has_termination: true,
+            has_spec_agreement: true,
+            spec_id_matches: true,
+            has_complete_final_memory: true,
+            has_leakage_policy: true,
+            required_leakage_observer: 2,
+            evidence_leakage_observer: 2,
+            required_leakage_rank: 2,
+            evidence_leakage_rank: 2,
+        };
+        assert_eq!(admit_policy_decision(&full_secret_input), Ok(()));
+
+        // Bridged model requires registered bridge covering EVERY profile property.
+        let mut bridged = full_secret_input;
+        bridged.model_kind = CoreExecutionModelKind::BridgedToAdmitted;
+        bridged.bridge_registered = false;
+        assert_eq!(
+            admit_policy_decision(&bridged),
+            Err(AdmissionCoreError::UntrustedBridge)
+        );
+        bridged.bridge_registered = true;
+        bridged.bridge_transferred_mask = REQUIRED_PROPS_SECRET & !PROP_LEAKAGE;
+        assert_eq!(
+            admit_policy_decision(&bridged),
+            Err(AdmissionCoreError::BridgePropertyNotTransferred)
+        );
+        bridged.bridge_transferred_mask = REQUIRED_PROPS_SECRET;
+        assert_eq!(admit_policy_decision(&bridged), Ok(()));
+
+        // Model-only, placeholder u64::MAX bound, BoundedDomain on release, and weak leakage fail closed.
+        let mut model_only = full_secret_input;
+        model_only.model_kind = CoreExecutionModelKind::ModelOnly;
+        assert_eq!(
+            admit_policy_decision(&model_only),
+            Err(AdmissionCoreError::ModelNotAdmitted)
+        );
+
+        let mut placeholder_bound = full_secret_input;
+        placeholder_bound.bound_sample_value = u64::MAX;
+        assert_eq!(
+            admit_policy_decision(&placeholder_bound),
+            Err(AdmissionCoreError::BoundPlaceholderForbidden)
+        );
+
+        let mut bounded_release = full_secret_input;
+        bounded_release.proof_scope = CoreProofScope::BoundedDomain {
+            max_input_measure: 64,
+        };
+        assert_eq!(
+            admit_policy_decision(&bounded_release),
+            Err(AdmissionCoreError::BoundedDomainRejected)
+        );
+        bounded_release.allow_bounded_domain = true;
+        bounded_release.allowed_bounded_domain = 64;
+        assert_eq!(admit_policy_decision(&bounded_release), Ok(()));
+
+        let mut weak_leakage = full_secret_input;
+        weak_leakage.evidence_leakage_rank = 1;
+        assert_eq!(
+            admit_policy_decision(&weak_leakage),
+            Err(AdmissionCoreError::LeakagePolicyWeakened)
+        );
+        weak_leakage.evidence_leakage_observer = 1;
+        assert_eq!(
+            admit_policy_decision(&weak_leakage),
+            Err(AdmissionCoreError::LeakageObserverMismatch)
+        );
+
+        // Nested leakage monotonicity & witness coherence.
+        assert_eq!(
+            check_nested_leakage_monotonicity(2, 1, false, 2, 2, false),
+            Ok(())
+        );
+        assert_eq!(
+            check_nested_leakage_monotonicity(2, 1, true, 2, 1, false),
+            Ok(())
+        );
+        assert_eq!(
+            check_nested_leakage_monotonicity(2, 1, false, 1, 2, false),
+            Err(AdmissionCoreError::LeakageObserverMismatch)
+        );
+        assert_eq!(
+            check_nested_leakage_monotonicity(2, 2, false, 2, 1, false),
+            Err(AdmissionCoreError::LeakagePolicyWeakened)
+        );
+        assert_eq!(
+            check_nested_leakage_monotonicity(2, 1, false, 2, 1, true),
+            Err(AdmissionCoreError::LeakageDeclassificationEscalation)
+        );
+        assert_eq!(
+            check_witness_leakage_coherence(2, 2, false, true, 2, true, 2, 1, false),
+            Ok(())
+        );
+        assert_eq!(
+            check_witness_leakage_coherence(2, 1, false, true, 2, true, 2, 1, false),
+            Err(AdmissionCoreError::LeakagePolicyWeakened)
+        );
+        assert_eq!(
+            check_witness_leakage_coherence(1, 2, false, true, 1, true, 2, 1, false),
+            Err(AdmissionCoreError::LeakageObserverMismatch)
+        );
+
+        // Checked bound arithmetic: exact results, zero overflow, u64::MAX sentinel rejection.
+        assert_eq!(checked_bound_add_u64(10, 32), Ok(42));
+        assert_eq!(
+            checked_bound_add_u64(u64::MAX, 0),
+            Err(AdmissionCoreError::PlaceholderSentinel)
+        );
+        assert_eq!(
+            checked_bound_add_u64(u64::MAX - 5, 5),
+            Err(AdmissionCoreError::PlaceholderSentinel)
+        );
+        assert_eq!(
+            checked_bound_add_u64(u64::MAX - 1, 10),
+            Err(AdmissionCoreError::BoundOverflow)
+        );
+        assert_eq!(checked_bound_mul_u64(7, 9), Ok(63));
+        assert_eq!(
+            checked_bound_mul_u64(3, u64::MAX / 3),
+            Err(AdmissionCoreError::PlaceholderSentinel)
+        );
+        assert_eq!(
+            checked_bound_mul_u64(20, u64::MAX / 10),
+            Err(AdmissionCoreError::BoundOverflow)
+        );
+        assert_eq!(checked_bound_eval_affine(12, 100, 7), Ok(1207));
+        assert_eq!(
+            checked_bound_eval_affine(1, u64::MAX - 1, 1),
+            Err(AdmissionCoreError::PlaceholderSentinel)
+        );
+        assert_eq!(
+            checked_bound_eval_affine(20, u64::MAX / 10, 1),
+            Err(AdmissionCoreError::BoundOverflow)
+        );
+    }
+
+    #[test]
+    fn linked_window_core_placement_stack_and_step_sum() {
+        use crate::linked_window_core::{
+            check_composed_stack_budget, check_inclusive_step_sum,
+            validate_callee_placement_window, LinkedWindowError,
+        };
+
+        assert_eq!(
+            validate_callee_placement_window(32, 256, 64, 48, 32, 128),
+            Ok(112)
+        );
+        assert_eq!(
+            validate_callee_placement_window(32, 256, 64, 0, 32, 128),
+            Err(LinkedWindowError::EmptyCallee)
+        );
+        assert_eq!(
+            validate_callee_placement_window(32, 256, 16, 48, 32, 128),
+            Err(LinkedWindowError::TargetInsideCallerCode)
+        );
+        assert_eq!(
+            validate_callee_placement_window(32, 256, u64::MAX - 4, 16, 32, 256),
+            Err(LinkedWindowError::TargetEndOverflow)
+        );
+        assert_eq!(
+            validate_callee_placement_window(32, 256, 96, 48, 32, 128),
+            Err(LinkedWindowError::OutsideParentWindow)
+        );
+        assert_eq!(
+            validate_callee_placement_window(32, 256, 48, 16, 64, 128),
+            Err(LinkedWindowError::OutsideParentWindow)
+        );
+        assert_eq!(
+            validate_callee_placement_window(32, 128, 64, 16, 32, 256),
+            Err(LinkedWindowError::InvalidWindowBounds)
+        );
+
+        assert_eq!(check_composed_stack_budget(64, 128, 256), Ok(192));
+        assert_eq!(
+            check_composed_stack_budget(128, 136, 256),
+            Err(LinkedWindowError::StackBudgetExceeded)
+        );
+        assert_eq!(
+            check_composed_stack_budget(u64::MAX - 8, 16, u64::MAX),
+            Err(LinkedWindowError::StackBudgetOverflow)
+        );
+
+        assert_eq!(check_inclusive_step_sum(100, 250), Ok(350));
+        assert_eq!(
+            check_inclusive_step_sum(u64::MAX, 0),
+            Err(LinkedWindowError::StepPlaceholderSentinel)
+        );
+        assert_eq!(
+            check_inclusive_step_sum(u64::MAX - 1, 1),
+            Err(LinkedWindowError::StepPlaceholderSentinel)
+        );
+        assert_eq!(
+            check_inclusive_step_sum(u64::MAX - 1, 2),
+            Err(LinkedWindowError::StepSumOverflow)
+        );
+    }
+
+    #[test]
+    fn npkg_header_core_file_geometry_and_v2_slices() {
+        use crate::npkg_header_core::{
+            validate_npkg_file_sections_disjoint, validate_npkg_header_geometry,
+            validate_npkg_v2_slice_entry, NpkgHeaderCoreError, ValidatedNpkgHeaderGeometry,
+            ValidatedNpkgSliceEntry,
+        };
+
+        assert_eq!(
+            validate_npkg_header_geometry(16384, 512, 4096, 8192, 64, 128),
+            Ok(ValidatedNpkgHeaderGeometry {
+                payload_end: 12288,
+                text_abs_start: 4160,
+                text_abs_end: 4288,
+            })
+        );
+        assert_eq!(
+            validate_npkg_header_geometry(16384, 0, 4096, 8192, 0, 128),
+            Err(NpkgHeaderCoreError::InvalidHeaderLen)
+        );
+        assert_eq!(
+            validate_npkg_header_geometry(256, 512, 512, 64, 0, 0),
+            Err(NpkgHeaderCoreError::HeaderExceedsFile)
+        );
+        assert_eq!(
+            validate_npkg_header_geometry(16384, 512, 256, 8192, 0, 64),
+            Err(NpkgHeaderCoreError::PayloadOverlapsHeader)
+        );
+        assert_eq!(
+            validate_npkg_header_geometry(16384, 512, u64::MAX - 4, 16, 0, 0),
+            Err(NpkgHeaderCoreError::PayloadOverflow)
+        );
+        assert_eq!(
+            validate_npkg_header_geometry(8192, 512, 4096, 8192, 0, 64),
+            Err(NpkgHeaderCoreError::PayloadExceedsFile)
+        );
+        assert_eq!(
+            validate_npkg_header_geometry(16384, 512, 4096, 128, 100, 64),
+            Err(NpkgHeaderCoreError::TextExceedsPayload)
+        );
+
+        assert_eq!(
+            validate_npkg_v2_slice_entry(144, 256, 512, 32, 64),
+            Ok(ValidatedNpkgSliceEntry {
+                slice_end: 400,
+                entry_abs_start: 176,
+                entry_abs_end: 240,
+            })
+        );
+        assert_eq!(
+            validate_npkg_v2_slice_entry(144, 0, 512, 0, 0),
+            Err(NpkgHeaderCoreError::EmptySlice)
+        );
+        assert_eq!(
+            validate_npkg_v2_slice_entry(u64::MAX - 8, 16, u64::MAX, 0, 0),
+            Err(NpkgHeaderCoreError::SliceOverflow)
+        );
+        assert_eq!(
+            validate_npkg_v2_slice_entry(400, 200, 512, 0, 64),
+            Err(NpkgHeaderCoreError::SliceExceedsPayload)
+        );
+        assert_eq!(
+            validate_npkg_v2_slice_entry(144, 256, 512, 240, 32),
+            Err(NpkgHeaderCoreError::EntryExceedsSlice)
+        );
+
+        assert_eq!(
+            validate_npkg_file_sections_disjoint(16384, 512, 8192, 4096, 4096, 2048),
+            Ok((12288, 6144))
+        );
+        assert_eq!(
+            validate_npkg_file_sections_disjoint(16384, 512, 4096, 4096, 6144, 2048),
+            Err(NpkgHeaderCoreError::PayloadExecTextOverlap)
+        );
+        assert_eq!(
+            validate_npkg_file_sections_disjoint(16384, 512, 256, 512, 4096, 2048),
+            Err(NpkgHeaderCoreError::PayloadOverlapsHeader)
+        );
     }
 }

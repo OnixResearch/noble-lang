@@ -20,6 +20,10 @@ use alloc::{
 };
 use core::fmt;
 
+use noble_pcc_core::admission_core::{
+    checked_bound_add_u64, checked_bound_eval_affine, checked_bound_mul_u64, AdmissionCoreError,
+};
+
 use crate::evidence::ExecutionModel;
 use crate::witness_envelope::mini_json::{
     escape_json_string, parse_strict_json, JsonValue, MiniJsonError,
@@ -445,16 +449,10 @@ impl BoundExpr {
                         format!("unbound variable `{var}` in Linear BoundExpr"),
                     )
                 })?;
-                let prod = coeff.checked_mul(x).ok_or_else(|| {
-                    ResourceBoundError::new(
-                        E_BOUND_OVERFLOW,
-                        format!("u64 overflow computing {coeff} * {var}({x})"),
-                    )
-                })?;
-                prod.checked_add(*offset).ok_or_else(|| {
-                    ResourceBoundError::new(
-                        E_BOUND_OVERFLOW,
-                        format!("u64 overflow computing ({coeff} * {var}({x})) + {offset}"),
+                checked_bound_eval_affine(*coeff, x, *offset).map_err(|err| {
+                    map_bound_core_err(
+                        err,
+                        format!("affine bound evaluation failed for ({coeff} * {var}({x})) + {offset}"),
                     )
                 })
             }
@@ -477,50 +475,32 @@ impl BoundExpr {
                         format!("unbound variable `{var_b}` in Affine2 BoundExpr"),
                     )
                 })?;
-                let pa = coeff_a.checked_mul(xa).ok_or_else(|| {
-                    ResourceBoundError::new(
-                        E_BOUND_OVERFLOW,
-                        format!("u64 overflow computing {coeff_a} * {var_a}({xa})"),
-                    )
+                let pa = checked_bound_mul_u64(*coeff_a, xa).map_err(|err| {
+                    map_bound_core_err(err, format!("u64 bound mul failed computing {coeff_a} * {var_a}({xa})"))
                 })?;
-                let pb = coeff_b.checked_mul(xb).ok_or_else(|| {
-                    ResourceBoundError::new(
-                        E_BOUND_OVERFLOW,
-                        format!("u64 overflow computing {coeff_b} * {var_b}({xb})"),
-                    )
+                let pb = checked_bound_mul_u64(*coeff_b, xb).map_err(|err| {
+                    map_bound_core_err(err, format!("u64 bound mul failed computing {coeff_b} * {var_b}({xb})"))
                 })?;
-                let sum_ab = pa.checked_add(pb).ok_or_else(|| {
-                    ResourceBoundError::new(
-                        E_BOUND_OVERFLOW,
-                        format!("u64 overflow computing {pa} + {pb}"),
-                    )
+                let sum_ab = checked_bound_add_u64(pa, pb).map_err(|err| {
+                    map_bound_core_err(err, format!("u64 bound add failed computing {pa} + {pb}"))
                 })?;
-                sum_ab.checked_add(*offset).ok_or_else(|| {
-                    ResourceBoundError::new(
-                        E_BOUND_OVERFLOW,
-                        format!("u64 overflow computing {sum_ab} + {offset}"),
-                    )
+                checked_bound_add_u64(sum_ab, *offset).map_err(|err| {
+                    map_bound_core_err(err, format!("u64 bound add failed computing {sum_ab} + {offset}"))
                 })
             }
             Self::Add(lhs, rhs) => {
                 let a = lhs.eval_recursive(env, depth + 1)?;
                 let b = rhs.eval_recursive(env, depth + 1)?;
-                a.checked_add(b).ok_or_else(|| {
-                    ResourceBoundError::new(
-                        E_BOUND_OVERFLOW,
-                        format!("u64 overflow computing {a} + {b}"),
-                    )
+                checked_bound_add_u64(a, b).map_err(|err| {
+                    map_bound_core_err(err, format!("u64 bound add failed computing {a} + {b}"))
                 })
             }
             Self::Sum(terms) => {
                 let mut acc = 0u64;
                 for term in terms {
                     let v = term.eval_recursive(env, depth + 1)?;
-                    acc = acc.checked_add(v).ok_or_else(|| {
-                        ResourceBoundError::new(
-                            E_BOUND_OVERFLOW,
-                            format!("u64 overflow computing sum {acc} + {v}"),
-                        )
+                    acc = checked_bound_add_u64(acc, v).map_err(|err| {
+                        map_bound_core_err(err, format!("u64 bound sum failed computing {acc} + {v}"))
                     })?;
                 }
                 Ok(acc)
@@ -528,11 +508,8 @@ impl BoundExpr {
             Self::Mul(lhs, rhs) => {
                 let a = lhs.eval_recursive(env, depth + 1)?;
                 let b = rhs.eval_recursive(env, depth + 1)?;
-                a.checked_mul(b).ok_or_else(|| {
-                    ResourceBoundError::new(
-                        E_BOUND_OVERFLOW,
-                        format!("u64 overflow computing {a} * {b}"),
-                    )
+                checked_bound_mul_u64(a, b).map_err(|err| {
+                    map_bound_core_err(err, format!("u64 bound mul failed computing {a} * {b}"))
                 })
             }
             Self::Max(lhs, rhs) => {
@@ -632,6 +609,38 @@ impl BoundExpr {
     pub fn from_canonical_json(raw: &str) -> Result<Self, ResourceBoundError> {
         let root = parse_strict_json(raw).map_err(map_bound_json_err)?;
         parse_bound_expr_val(&root, 0)
+    }
+}
+
+fn map_bound_core_err(err: AdmissionCoreError, msg: String) -> ResourceBoundError {
+    match err {
+        AdmissionCoreError::PlaceholderSentinel | AdmissionCoreError::BoundPlaceholderForbidden => {
+            ResourceBoundError::new(E_BOUND_PLACEHOLDER_FORBIDDEN, msg)
+        }
+        AdmissionCoreError::BoundOverflow
+        | AdmissionCoreError::CheckerDigestRequired
+        | AdmissionCoreError::StatementNotConsumerOwned
+        | AdmissionCoreError::CheckerDigestMismatch
+        | AdmissionCoreError::BoundedDomainRejected
+        | AdmissionCoreError::ModelNotAdmitted
+        | AdmissionCoreError::UntrustedBridge
+        | AdmissionCoreError::BridgePropertyNotTransferred
+        | AdmissionCoreError::BoundRequired
+        | AdmissionCoreError::BoundModelMismatch
+        | AdmissionCoreError::StackBoundModelMismatch
+        | AdmissionCoreError::MissingReturnValue
+        | AdmissionCoreError::MissingAccessSafety
+        | AdmissionCoreError::MissingAbiRestoration
+        | AdmissionCoreError::MissingTermination
+        | AdmissionCoreError::MissingSpecAgreement
+        | AdmissionCoreError::SpecIdMismatch
+        | AdmissionCoreError::IncompleteFinalMemory
+        | AdmissionCoreError::MissingLeakagePolicy
+        | AdmissionCoreError::LeakageObserverMismatch
+        | AdmissionCoreError::LeakagePolicyWeakened
+        | AdmissionCoreError::LeakageDeclassificationEscalation => {
+            ResourceBoundError::new(E_BOUND_OVERFLOW, msg)
+        }
     }
 }
 
@@ -1558,5 +1567,42 @@ mod tests {
             }
             other => panic!("expected IncomparableCrossing, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn verus_checked_bound_arithmetic_rejects_u64_max_sentinel_results() {
+        let sum_to_max = BoundExpr::Add(
+            Box::new(BoundExpr::Const(u64::MAX - 5)),
+            Box::new(BoundExpr::Const(5)),
+        );
+        assert_eq!(
+            sum_to_max
+                .eval_u64(&BTreeMap::new())
+                .expect_err("u64::MAX sum sentinel rejected")
+                .code,
+            E_BOUND_PLACEHOLDER_FORBIDDEN
+        );
+
+        let affine_to_max = BoundExpr::Linear {
+            coeff: 1,
+            var: "n".to_string(),
+            offset: 1,
+        };
+        let env = BTreeMap::from([("n".to_string(), u64::MAX - 1)]);
+        assert_eq!(
+            affine_to_max
+                .eval_u64(&env)
+                .expect_err("u64::MAX affine sentinel rejected")
+                .code,
+            E_BOUND_PLACEHOLDER_FORBIDDEN
+        );
+
+        let exact_affine = BoundExpr::Linear {
+            coeff: 16,
+            var: "n".to_string(),
+            offset: 24,
+        };
+        let ok_env = BTreeMap::from([("n".to_string(), 100u64)]);
+        assert_eq!(exact_affine.eval_u64(&ok_env), Ok(1624));
     }
 }
