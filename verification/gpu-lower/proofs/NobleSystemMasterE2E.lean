@@ -51,15 +51,20 @@ Noble system into one machine-checked, non-vacuous, cold triple-kernel-verified 
 
 3. **Layer 3 — Compositional Proof-Chain Algebra & Incremental Zero-Reproof Validity (`NobleProofChainAlgebra`):**
    - `cert_valid_under_store_extension`: monotonic certificate store validity with zero re-proof.
-   - `proof_chain_vertical_4stage_compose` + `memFill4StageChain_exact_bound`: O(1) 4-stage
-     vertical composition preserving exact composed affine step bounds and caller-visible `FinalMem`.
+   - `proof_chain_vertical_4stage_compose` + `memFill4StageChain_exact_bound` +
+     `memFill4StageChain_preserves_memFillSpec`: O(1) 4-stage vertical composition wiring
+     `NoblePilot.MemFill.memFillSpec` in Stage 1 and transporting exact fill-byte & preservation
+     postconditions, exact affine step bounds, and caller-visible `FinalMem` to final x86-64 memory.
    - `NobleProofChainAlgebra`: `proof_chain_horizontal_compose`: linking a
      caller proved once against an abstract `CalleeSlotSpec` with any matching `CertStore` callee.
-   - `proof_chain_zero_reproof_swap` (+ `concrete_depth2_dag_zero_reproof_swap_base_fast_avx2`
-     + `k1_three_certs_distinct_code_sizes`): arbitrary-depth `k`-level call-DAG sub-module swap
-     (`k1Base 101 B -> k1Fast 69 B -> k1Avx2 231 B`) with zero caller/ancestor re-proof.
-   - All 3 fail-closed negative controls: `neg_swap_mismatched_contractId_rejected`,
-     `neg_swap_weaker_leakage_policy_rejected`, `neg_swap_stack_budget_exceeded_rejected`.
+   - Real code-backed `CallDagCert` / `DagCallerModule` (zero unconstrained `localValid : Prop`):
+     `callDagValid_derives_real_interface`, `proof_chain_zero_reproof_swap`,
+     `cksumDepth2Dag_valid` (`outerCksum -> midCksum -> rfc1071_cksum_u8`),
+     `concrete_depth2_dag_zero_reproof_swap_base_fast_avx2` (`scannerOuter -> scannerMid -> k1Base 101 B -> k1Fast 69 B -> k1Avx2 231 B`),
+     and `k1_three_certs_distinct_code_sizes` with zero caller/ancestor re-proof.
+   - All 4 fail-closed negative controls: `neg_swap_mismatched_contractId_rejected`,
+     `neg_swap_weaker_leakage_policy_rejected`, `neg_swap_stack_budget_exceeded_rejected`,
+     `neg_forged_empty_node_and_uncertified_leaf_rejected`.
 
 4. **Layer 4 — Zero-Trust Adversarial Auto-Optimization & Monotonic Bound Improvement (`NobleZeroTrustAutoOpt`):**
    - `zero_trust_adversarial_safety`: every adversarial proposal is rejected fail-closed with
@@ -486,19 +491,24 @@ theorem layer2_linked_inclusive_ct_sound : NobleMasterLayer2Sound :=
 
 /-- Unified proposition for Layer 3 (`NobleProofChainAlgebra`):
 1. Incremental store extension monotonicity (`cert_valid_under_store_extension`),
-2. 4-stage vertical composition soundness & exact affine bound formula
-   (`proof_chain_vertical_4stage_compose` + `memFill4StageChain_exact_bound`),
+2. 4-stage vertical composition soundness, exact affine bound formula, and end-to-end
+   `memFillSpec` fill-byte & preservation transport
+   (`proof_chain_vertical_4stage_compose`, `memFill4StageChain_exact_bound`,
+    `memFill4StageChain_preserves_memFillSpec`),
 3. Horizontal multi-module composition (`proof_chain_horizontal_compose`),
-4. Arbitrary-depth `k`-level zero-reproof call-DAG swap (`proof_chain_zero_reproof_swap`),
-5. Concrete depth-2 swap `k1Base (101 B) -> k1Fast (69 B) -> k1Avx2 (231 B)` with distinct code sizes,
-6. All 3 fail-closed negative controls (mismatched `contractId`, weaker leakage policy, stack overflow). -/
+4. Real code-backed call-DAG interface derivation (`callDagValid_derives_real_interface`) and
+   arbitrary-depth `k`-level zero-reproof substitution (`proof_chain_zero_reproof_swap`),
+5. Concrete real code-backed depth-2 DAGs (`cksumDepth2Dag_valid`: `outerCksum -> midCksum -> rfc1071_cksum_u8`;
+   `concrete_depth2_dag_zero_reproof_swap_base_fast_avx2`: `scannerOuter -> scannerMid -> k1Base 101 B -> k1Fast 69 B -> k1Avx2 231 B`),
+6. All 4 fail-closed negative controls (mismatched `contractId`, weaker leakage policy, stack overflow,
+   and forged empty/uncertified/wrong-contract DAG nodes). -/
 def NobleMasterLayer3Sound : Prop :=
   -- 3A. Incremental monotonic validity under store extension
   (∀ {s s' : NobleProofChainAlgebra.CertStore} {cert : NobleProofChainAlgebra.ProofChainCert},
      NobleProofChainAlgebra.CertStore.Extends s s' →
      NobleProofChainAlgebra.CertValidIn s cert →
      NobleProofChainAlgebra.CertValidIn s' cert) ∧
-  -- 3B. General 4-stage vertical composition soundness + exact composed affine bound
+  -- 3B. General 4-stage vertical composition soundness + exact composed affine bound + memFillSpec transport
   (∀ {α β γ δ ε : Type}
      (s1 : NobleProofChainAlgebra.VerticalStageCert α β)
      (s2 : NobleProofChainAlgebra.VerticalStageCert β γ)
@@ -530,6 +540,39 @@ def NobleMasterLayer3Sound : Prop :=
        c.bound.eval S = s4.bound.eval (s3.bound.eval (s2.bound.eval (s1.bound.eval S))))) ∧
   (∀ (havoc : X86_64RegAllocLinkedSem.RAHavoc) (len : Nat),
      (NobleProofChainAlgebra.memFill4StageChainCert havoc).bound.eval len = 30 * (len + 3) + 6) ∧
+  (∀ (havoc : X86_64RegAllocLinkedSem.RAHavoc) {regs : X86_64RegAllocSem.RegFile}
+     {stk : NobleMemSem.Mem} {ro : Array UInt8} {out0 : NobleNative.Buf} {mem0 : NobleMemSem.Mem},
+     NobleNative.valid NoblePilot.MemFill.layout (NoblePilot.MemFill.memFillCall regs stk ro out0) = true →
+     (regs .rdx).toNat ≤ out0.size →
+     (regs .rdx).toNat < 2 ^ 62 →
+     NobleNative.Refine.CallMem (NoblePilot.MemFill.memFillCall regs stk ro out0) mem0 →
+     let a := NoblePilot.MemFill.memFillCall regs stk ro out0
+     let bytes := NobleNative.imageBytes NoblePilot.MemFill.layout.image
+     let st0 := NobleRegionBridge.mkBridgeEntryState NoblePilot.MemFill.layout a mem0
+     let len := (regs .rdx).toNat
+     let fillByte : UInt8 := (regs .rcx &&& 0xff#64).toNat.toUInt8
+     ∃ (stFin : X86_64FlagSafety.RegAllocLinked.StrictRALinkedState) (insns : Nat),
+       let finalHeap := X86_64RegAllocLinkedSem.unifiedToHeapMem a.sp NoblePilot.MemFill.layout.frame mem0 stFin.base.mem
+       X86_64FlagSafety.RegAllocLinked.ExecRALinkedStrictFlags bytes []
+         (NobleRegionBridge.regionsReadable a.regions) (NobleRegionBridge.regionsWritable a.regions)
+         havoc insns st0 stFin ∧
+       X86_64InclusiveAccounting.ExecRALinkedInclusive bytes []
+         (NobleRegionBridge.regionsReadable a.regions) (NobleRegionBridge.regionsWritable a.regions)
+         havoc insns insns insns [] st0.base stFin.base ∧
+       insns ≤ 30 * (len + 3) + 6 ∧
+       stFin.base.halted = true ∧
+       stFin.base.regs .rax = regs .rdx ∧
+       stFin.base.retPc = X86_64RegAllocSem.readMem64Le stk (regs .rsp) ∧
+       (∀ i, i < len → finalHeap (regs .rsi + NobleNative.w i) = fillByte) ∧
+       (∀ i b, len ≤ i → i < out0.size →
+         NobleNative.callerVisibleMem a a.heap0 (regs .rsi + NobleNative.w i) = some b →
+         finalHeap (regs .rsi + NobleNative.w i) = b) ∧
+       (∀ i b, i < ro.size →
+         NobleNative.callerVisibleMem a a.heap0 (regs .rdi + NobleNative.w i) = some b →
+         finalHeap (regs .rdi + NobleNative.w i) = b) ∧
+       NobleMemSem.memFramePreserved mem0 finalHeap (NobleRegionBridge.regionsWritable a.regions) ∧
+       (∃ specHeap : NobleNative.Buf,
+         NoblePilot.MemFill.memFillSpec a (regs .rdi) (regs .rsi) ro.size out0.size len fillByte specHeap)) ∧
   -- 3C. Horizontal multi-module composition without re-proving caller or callee internals
   (∀ {store : NobleProofChainAlgebra.CertStore}
      (caller : NobleProofChainAlgebra.CertifiedCallerModule)
@@ -575,7 +618,10 @@ def NobleMasterLayer3Sound : Prop :=
          site.Run havoc2 n2 (X86_64RegAllocLinkedSem.mkInitialRAState init2 stackLimit stk2) post2 tr2 ∧
          post1.halted = true ∧ post2.halted = true ∧
          n1 = n2 ∧ tr1 = tr2 ∧ obs.observeTrace tr1 = obs.observeTrace tr2)) ∧
-  -- 3D. Zero-reproof arbitrary-depth call-DAG substitution
+  -- 3D. Real code-backed call-DAG interface derivation + zero-reproof arbitrary-depth substitution
+  (∀ {store : NobleProofChainAlgebra.CertStore} (dag : NobleProofChainAlgebra.CallDagCert),
+     NobleProofChainAlgebra.CallDagValid store dag →
+     ∃ ic obs, NobleProofChainAlgebra.DagRealInterface dag ic obs) ∧
   (∀ {store store' : NobleProofChainAlgebra.CertStore},
      NobleProofChainAlgebra.CertStore.Extends store store' →
      ∀ (path : List Nat) (dag oldSub newSub : NobleProofChainAlgebra.CallDagCert),
@@ -584,25 +630,27 @@ def NobleMasterLayer3Sound : Prop :=
        NobleProofChainAlgebra.CallDagValid store' newSub →
        NobleProofChainAlgebra.DagRefines newSub oldSub →
        NobleProofChainAlgebra.CallDagValid store' (dag.replaceAt path newSub) ∧
-       NobleProofChainAlgebra.DagRefines (dag.replaceAt path newSub) dag) ∧
-  -- 3E. Concrete depth-2 swap (`k1Base` 101 B -> `k1Fast` 69 B -> `k1Avx2` 231 B) + binary diversity
+       NobleProofChainAlgebra.DagRefines (dag.replaceAt path newSub) dag ∧
+       (∃ ic obs, NobleProofChainAlgebra.DagRealInterface (dag.replaceAt path newSub) ic obs)) ∧
+  -- 3E. Concrete real code-backed depth-2 DAGs (`cksumDepth2Dag` + `scannerDagWithBase` swap) + binary diversity
+  (NobleProofChainAlgebra.CallDagValid NobleProofChainAlgebra.nobleBaseStore
+     NobleProofChainAlgebra.cksumDepth2Dag ∧
+   (∃ ic obs, NobleProofChainAlgebra.DagRealInterface NobleProofChainAlgebra.cksumDepth2Dag ic obs)) ∧
   (let dagFast := NobleProofChainAlgebra.scannerDagWithBase.replaceAt [0, 0]
      (.leaf (NobleProofChainAlgebra.certK1Fast 128))
    let dagAvx2 := dagFast.replaceAt [0, 0] (.leaf (NobleProofChainAlgebra.certK1Avx2 128))
    NobleProofChainAlgebra.CallDagValid NobleProofChainAlgebra.nobleExtendedStore dagFast ∧
    NobleProofChainAlgebra.DagRefines dagFast NobleProofChainAlgebra.scannerDagWithBase ∧
+   (∃ ic obs, NobleProofChainAlgebra.DagRealInterface dagFast ic obs) ∧
    NobleProofChainAlgebra.CallDagValid NobleProofChainAlgebra.nobleExtendedStore dagAvx2 ∧
    NobleProofChainAlgebra.DagRefines dagAvx2 dagFast ∧
-   dagAvx2.topStack ≤ NobleProofChainAlgebra.scannerDagWithBase.topStack ∧
-   (∀ a0 a1 a2 a3 mem,
-     dagAvx2.topBound a0 a1 a2 a3 mem ≤
-       NobleProofChainAlgebra.scannerDagWithBase.topBound a0 a1 a2 a3 mem)) ∧
+   (∃ ic obs, NobleProofChainAlgebra.DagRealInterface dagAvx2 ic obs)) ∧
   ((NobleProofChainAlgebra.certK1Base 128).witness.callee.callee.calleeBytes.length = 101 ∧
    (NobleProofChainAlgebra.certK1Fast 128).witness.callee.callee.calleeBytes.length = 69 ∧
    (NobleProofChainAlgebra.certK1Avx2 128).witness.callee.callee.calleeBytes.length = 231 ∧
    (NobleProofChainAlgebra.certK1Base 128).key.contractId = (NobleProofChainAlgebra.certK1Fast 128).key.contractId ∧
    (NobleProofChainAlgebra.certK1Fast 128).key.contractId = (NobleProofChainAlgebra.certK1Avx2 128).key.contractId) ∧
-  -- 3F. All 3 fail-closed negative controls
+  -- 3F. All 4 fail-closed negative controls (contractId, leakage, stack budget, forged empty/uncertified/wrong-contract DAG)
   (NobleProofChainAlgebra.certMatchesSlot NobleProofChainAlgebra.k1ScannerSlot
      (NobleProofChainAlgebra.certRfc1071 128) = false ∧
    ¬ NobleProofChainAlgebra.CertSatisfiesSlot NobleProofChainAlgebra.k1ScannerSlot
@@ -616,7 +664,15 @@ def NobleMasterLayer3Sound : Prop :=
   (NobleProofChainAlgebra.certMatchesSlot NobleProofChainAlgebra.tightZeroStackScannerSlot
      (NobleProofChainAlgebra.certK1Base 128) = false ∧
    ¬ NobleProofChainAlgebra.CertSatisfiesSlot NobleProofChainAlgebra.tightZeroStackScannerSlot
-     (NobleProofChainAlgebra.certK1Base 128))
+     (NobleProofChainAlgebra.certK1Base 128)) ∧
+  (∀ (store : NobleProofChainAlgebra.CertStore) (mod : NobleProofChainAlgebra.DagCallerModule)
+     (cert : NobleProofChainAlgebra.ProofChainCert),
+     cert ∉ store.entries →
+     (mod.callerPrefixBytes ≠ [] ∧ mod.childSlots ≠ []) ∧
+     ¬ NobleProofChainAlgebra.CallDagValid store (.node mod []) ∧
+     ¬ NobleProofChainAlgebra.CallDagValid store (.leaf cert) ∧
+     ¬ NobleProofChainAlgebra.CallDagValid NobleProofChainAlgebra.nobleExtendedStore
+         (NobleProofChainAlgebra.scannerDagWithBase.replaceAt [0, 0] (.leaf (NobleProofChainAlgebra.certRfc1071 128))))
 
 theorem layer3_proof_chain_algebra_sound : NobleMasterLayer3Sound :=
   ⟨fun hext hval => NobleProofChainAlgebra.cert_valid_under_store_extension hext hval,
@@ -626,17 +682,22 @@ theorem layer3_proof_chain_algebra_sound : NobleMasterLayer3Sound :=
        hm12 hs12 hp12 hc12 hmem12 hwr12 hm23 hs23 hp23 hc23 hmem23 hwr23
        hm34 hs34 hp34 hc34 hmem34 hwr34,
    NobleProofChainAlgebra.memFill4StageChain_exact_bound,
+   fun havoc {_ _ _ _ _} hv hlen hlen62 hcm =>
+     NobleProofChainAlgebra.memFill4StageChain_preserves_memFillSpec havoc hv hlen hlen62 hcm,
    fun caller cert hVal hMatch hPc hBr hMem hCall init1 init2 wr sl stk1 stk2 hv1 hv2
        hREq hRdi hRsi hRsp hAl hStk hD1 hD2 hP1 hP2 =>
      NobleProofChainAlgebra.proof_chain_horizontal_compose caller cert hVal hMatch
        hPc hBr hMem hCall init1 init2 wr sl stk1 stk2 hv1 hv2
        hREq hRdi hRsi hRsp hAl hStk hD1 hD2 hP1 hP2,
+   fun dag hval => NobleProofChainAlgebra.callDagValid_derives_real_interface dag hval,
    fun hext => NobleProofChainAlgebra.proof_chain_zero_reproof_swap hext,
+   NobleProofChainAlgebra.cksumDepth2Dag_valid,
    NobleProofChainAlgebra.concrete_depth2_dag_zero_reproof_swap_base_fast_avx2,
    NobleProofChainAlgebra.k1_three_certs_distinct_code_sizes,
    NobleProofChainAlgebra.neg_swap_mismatched_contractId_rejected,
    NobleProofChainAlgebra.neg_swap_weaker_leakage_policy_rejected,
-   NobleProofChainAlgebra.neg_swap_stack_budget_exceeded_rejected⟩
+   NobleProofChainAlgebra.neg_swap_stack_budget_exceeded_rejected,
+   NobleProofChainAlgebra.neg_forged_empty_node_and_uncertified_leaf_rejected⟩
 
 /-! ============================================================================
     LAYER 4: Zero-Trust Adversarial Auto-Optimization & Monotonic Bound Improvement
@@ -1418,7 +1479,7 @@ theorem noble_system_master_e2e_nonvacuous
        tr1 = tr2 ∧
        NobleE2ESpecToBytes.outerCksumInstrDerivedObserver.observeTrace tr1 =
          NobleE2ESpecToBytes.outerCksumInstrDerivedObserver.observeTrace tr2) ∧
-    -- Layer 3: Compositional Proof-Chain Algebra non-vacuity (4-stage chain + store ext + depth-2 swap + negs)
+    -- Layer 3: Compositional Proof-Chain Algebra non-vacuity (4-stage chain + memFillSpec + store ext + depth-2 DAGs + negs)
     (let regs := NoblePilot.MemFill.probeRegs 4#64
      let a := NoblePilot.MemFill.memFillCall regs stk1 NoblePilot.MemFill.probeRo NoblePilot.MemFill.probeOut
      let mem0 := NobleNative.Refine.memOf a
@@ -1432,12 +1493,16 @@ theorem noble_system_master_e2e_nonvacuous
          (NobleRegionBridge.regionsReadable a.regions) (NobleRegionBridge.regionsWritable a.regions)
          havocRA1 insns insns insns [] st0.base stFin.base ∧
        insns ≤ 216 ∧ stFin.base.regs .rax = 4#64 ∧
+       (∀ i, i < 4 →
+         X86_64RegAllocLinkedSem.unifiedToHeapMem a.sp NoblePilot.MemFill.layout.frame mem0 stFin.base.mem
+           (regs .rsi + NobleNative.w i) = (regs .rcx &&& 0xff#64).toNat.toUInt8) ∧
        NobleMemSem.memFramePreserved mem0
          (X86_64RegAllocLinkedSem.unifiedToHeapMem a.sp NoblePilot.MemFill.layout.frame mem0 stFin.base.mem)
          (NobleRegionBridge.regionsWritable a.regions)) ∧
      NobleProofChainAlgebra.CertValidIn NobleProofChainAlgebra.nobleExtendedStore (NobleProofChainAlgebra.certRfc1071 128) ∧
      NobleProofChainAlgebra.CertValidIn NobleProofChainAlgebra.nobleExtendedStore NobleProofChainAlgebra.certMidCksum ∧
      NobleProofChainAlgebra.CertValidIn NobleProofChainAlgebra.nobleExtendedStore NobleProofChainAlgebra.certClCallee ∧
+     NobleProofChainAlgebra.CallDagValid NobleProofChainAlgebra.nobleBaseStore NobleProofChainAlgebra.cksumDepth2Dag ∧
      NobleProofChainAlgebra.CallDagValid NobleProofChainAlgebra.nobleExtendedStore
        ((NobleProofChainAlgebra.scannerDagWithBase.replaceAt [0, 0] (.leaf (NobleProofChainAlgebra.certK1Fast 128))).replaceAt [0, 0]
          (.leaf (NobleProofChainAlgebra.certK1Avx2 128))) ∧
@@ -1488,15 +1553,20 @@ theorem noble_system_master_e2e_nonvacuous
       st1.cr3 = st0.cr3 ∧
       NoblePtBootInitBridge.walk4Level st1.ptMem st1.cr3 NoblePtBootInitBridge.r5HwBootLayout.guardVaddr = none ∧
       NoblePtBootInitBridge.r5HwBootLayout.guardVaddr.toNat + 4096 ≤ st1.rsp.toNat)) ∧
-    -- Layer 5B: Concrete Noble OS page table + stack guard + reachable SPSC TSO ring (`N = 8`)
+    -- Layer 5B: Concrete Noble OS page table + stack guard + non-trivial 4-step SPSC TSO ring enqueue->flush->flush->dequeue (`N = 8`)
     (X86_64PageTableTsoSem.validNoblePageTable
        X86_64PageTableTsoSem.nobleOsPageTableMem X86_64PageTableTsoSem.nobleOsPageTableConfig ∧
      X86_64PageTableTsoSem.walk4Level X86_64PageTableTsoSem.nobleOsPageTableMem
        X86_64PageTableTsoSem.PML4_VADDR X86_64PageTableTsoSem.STACK_GUARD_VADDR = none ∧
-     (X86_64PageTableTsoSem.spscInit 8).dequeued =
-       (X86_64PageTableTsoSem.spscInit 8).enqueued.take (X86_64PageTableTsoSem.spscInit 8).consHead ∧
-     (X86_64PageTableTsoSem.spscInit 8).consHead ≤ (X86_64PageTableTsoSem.spscInit 8).prodTail ∧
-     (X86_64PageTableTsoSem.spscInit 8).prodTail - (X86_64PageTableTsoSem.spscInit 8).consHead ≤ 8) ∧
+     (∃ sTso : X86_64PageTableTsoSem.SpscTsoSystem 8,
+       X86_64PageTableTsoSem.SpscSteps 8 (X86_64PageTableTsoSem.spscInit 8) sTso ∧
+       sTso.enqueued = [(0xCAFEBABE : UInt64)] ∧
+       sTso.dequeued = [(0xCAFEBABE : UInt64)] ∧
+       sTso.prodTail = 1 ∧
+       sTso.consHead = 1 ∧
+       sTso.dequeued = sTso.enqueued.take sTso.consHead ∧
+       sTso.consHead ≤ sTso.prodTail ∧
+       sTso.prodTail - sTso.consHead ≤ 8)) ∧
     -- Layer 5C: Real 47-byte `fnv1a_hash_u8` x86-64 3-tier DMA processor + `echoXorPktProcessor3Tier`
     ((∃ post : X86_64MemSem.MemAbiPostState,
         X86_64VirtioDmaSem.execX86MemAbiLogged X86_64VirtioDmaSem.fnv1aHashU8Bytes47 [] (6 + 6 * 2)
@@ -1526,11 +1596,37 @@ theorem noble_system_master_e2e_nonvacuous
     [] (fun _ h => by cases h)
   have hIrq := NoblePtBootInitBridge.irq_entry_preserves_pt_and_guard
     NoblePtBootInitBridge.r5HwBootLayout.stackTop 32 (by decide) (Nat.le_refl _)
-  have hTsoReach : X86_64PageTableTsoSem.SpscSteps 8
-      (X86_64PageTableTsoSem.spscInit 8) (X86_64PageTableTsoSem.spscInit 8) :=
-    X86_64PageTableTsoSem.SpscSteps.refl _
-  have hTsoDeliv := X86_64PageTableTsoSem.tso_ring_fifo_exact_delivery 8 _ hTsoReach
-  have hTsoBnd := X86_64PageTableTsoSem.tso_ring_bounded_no_overflow 8 _ hTsoReach
+  let sTso0 : X86_64PageTableTsoSem.SpscTsoSystem 8 := X86_64PageTableTsoSem.spscInit 8
+  let sTso1 : X86_64PageTableTsoSem.SpscTsoSystem 8 := {
+    tso := X86_64PageTableTsoSem.tsoStore
+      (X86_64PageTableTsoSem.tsoStore sTso0.tso .core0 (X86_64PageTableTsoSem.slotAddr (sTso0.prodTail % 8)) (0xCAFEBABE : UInt64))
+      .core0 X86_64PageTableTsoSem.TAIL_ADDR (UInt64.ofNat (sTso0.prodTail + 1))
+    enqueued := sTso0.enqueued ++ [(0xCAFEBABE : UInt64)]
+    dequeued := sTso0.dequeued
+    prodTail := sTso0.prodTail + 1
+    consHead := sTso0.consHead }
+  let sTso2 : X86_64PageTableTsoSem.SpscTsoSystem 8 :=
+    { sTso1 with tso := X86_64PageTableTsoSem.tsoFlushOne sTso1.tso .core0 }
+  let sTso3 : X86_64PageTableTsoSem.SpscTsoSystem 8 :=
+    { sTso2 with tso := X86_64PageTableTsoSem.tsoFlushOne sTso2.tso .core0 }
+  let sTso4 : X86_64PageTableTsoSem.SpscTsoSystem 8 := {
+    tso := X86_64PageTableTsoSem.tsoStore sTso3.tso .core1 X86_64PageTableTsoSem.HEAD_ADDR (UInt64.ofNat (sTso3.consHead + 1))
+    enqueued := sTso3.enqueued
+    dequeued := sTso3.dequeued ++ [X86_64PageTableTsoSem.tsoRead sTso3.tso .core1 (X86_64PageTableTsoSem.slotAddr (sTso3.consHead % 8))]
+    prodTail := sTso3.prodTail
+    consHead := sTso3.consHead + 1 }
+  have hTsoStep1 : X86_64PageTableTsoSem.SpscStep 8 sTso0 sTso1 :=
+    X86_64PageTableTsoSem.SpscStep.prodEnqueue sTso0 (0xCAFEBABE : UInt64) (by decide) (by decide)
+  have hTsoStep2 : X86_64PageTableTsoSem.SpscStep 8 sTso1 sTso2 :=
+    X86_64PageTableTsoSem.SpscStep.flushCore0 sTso1
+  have hTsoStep3 : X86_64PageTableTsoSem.SpscStep 8 sTso2 sTso3 :=
+    X86_64PageTableTsoSem.SpscStep.flushCore0 sTso2
+  have hTsoStep4 : X86_64PageTableTsoSem.SpscStep 8 sTso3 sTso4 :=
+    X86_64PageTableTsoSem.SpscStep.consDequeue sTso3 (by decide)
+  have hTsoReach : X86_64PageTableTsoSem.SpscSteps 8 (X86_64PageTableTsoSem.spscInit 8) sTso4 :=
+    .step hTsoStep1 (.step hTsoStep2 (.step hTsoStep3 (.step hTsoStep4 (.refl _))))
+  have hTsoDeliv := X86_64PageTableTsoSem.tso_ring_fifo_exact_delivery 8 sTso4 hTsoReach
+  have hTsoBnd := X86_64PageTableTsoSem.tso_ring_bounded_no_overflow 8 sTso4 hTsoReach
   have hSlhInBnd := X86_64HardeningSem.slh_masked_load_in_bounds
     (fun _ => true) X86_64HardeningSem.slhPow2Prog 4
     { pc := 0, regs := fun _ => 999, misspec := false, halted := false }
@@ -1545,7 +1641,7 @@ theorem noble_system_master_e2e_nonvacuous
     ⟨hPtIso.1, ⟨hIrq.1, hIrq.2.2.1, hIrq.2.2.2⟩⟩,
     ⟨X86_64PageTableTsoSem.nobleOsPageTable_valid,
      X86_64PageTableTsoSem.nobleOs_stack_guard_faults,
-     hTsoDeliv, hTsoBnd.1, hTsoBnd.2⟩,
+     ⟨sTso4, hTsoReach, rfl, by decide, rfl, rfl, hTsoDeliv, hTsoBnd.1, hTsoBnd.2⟩⟩,
     ⟨X86_64VirtioDmaSem.fnv1aX86PktProcessor3Tier_nonvacuous,
      X86_64VirtioDmaSem.echoXorPktProcessor3Tier_inhabited_nonvacuous⟩,
     ⟨X86_64HardeningSem.pos_rdpkru_accepted,

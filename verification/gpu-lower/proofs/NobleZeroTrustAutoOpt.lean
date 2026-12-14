@@ -109,8 +109,74 @@ open NobleModelMigrations (clCalleeBytes clCalleeBytesTampered clPlacedCallee cl
   execClBridgedCallee peakStackClBridgedCallee neg_cl_bridged_callee_byte_tamper_rejected)
 
 /-! ============================================================================
-    SECTION 1: 4-Layer Content-Addressed Identity & Zero-Trust Adversarial Model
+    SECTION 1: Canonical CoreInsn Byte Encoder, 4-Layer Content-Addressed
+               Identity & Zero-Trust Adversarial Model
     ============================================================================ -/
+
+/-- Exact byte encoder for `CoreInsn` whose emitted length matches `insnByteLen` identically
+(used directly by the consumer's zero-trust `.rewrite` eligibility gate to bind abstract
+rewrite-trace outputs to exact admitted machine bytes). -/
+def ztEncodeCoreInsn : CoreInsn → List UInt8
+  | .movRR dst src         => [0x48, 0x89, (dst.enc <<< 4) ||| src.enc]
+  | .movImm dst imm        => [0x48, 0xb8 ||| (dst.enc &&& 7),
+                               (imm >>> 0).toNat.toUInt8, (imm >>> 8).toNat.toUInt8,
+                               (imm >>> 16).toNat.toUInt8, (imm >>> 24).toNat.toUInt8,
+                               (imm >>> 32).toNat.toUInt8, (imm >>> 40).toNat.toUInt8,
+                               (imm >>> 48).toNat.toUInt8, (imm >>> 56).toNat.toUInt8]
+  | .addRR dst src         => [0x48, 0x01, (dst.enc <<< 4) ||| src.enc]
+  | .addImm dst imm        => if imm == 0#64 then [0x48, 0x83, 0xc0 ||| dst.enc, 0x00]
+                              else [0x48, 0x81, 0xc0 ||| dst.enc,
+                                    (imm >>> 0).toNat.toUInt8, (imm >>> 8).toNat.toUInt8,
+                                    (imm >>> 16).toNat.toUInt8, (imm >>> 24).toNat.toUInt8]
+  | .xorRR dst src         => [0x48, 0x31, (dst.enc <<< 4) ||| src.enc]
+  | .orRR dst src          => [0x48, 0x09, (dst.enc <<< 4) ||| src.enc]
+  | .andRR dst src         => [0x48, 0x21, (dst.enc <<< 4) ||| src.enc]
+  | .shlImm dst k          => [0x48, 0xc1, 0xe0 ||| dst.enc, k]
+  | .shrImm dst k          => [0x48, 0xc1, 0xe8 ||| dst.enc, k]
+  | .shlOneCompact dst     => [0x48, 0xd1, 0xe0 ||| dst.enc]
+  | .rolImm dst k          => if k == 1 then [0x48, 0xd1, 0xc0 ||| dst.enc]
+                              else [0x48, 0xc1, 0xc0 ||| dst.enc, k]
+  | .cmpRR lhs rhs         => [0x48, 0x39, (lhs.enc <<< 4) ||| rhs.enc]
+  | .cmpImm lhs imm        => if imm == 0#64 then [0x48, 0x83, 0xf8 ||| lhs.enc, 0x00]
+                              else [0x48, 0x81, 0xf8 ||| lhs.enc,
+                                    (imm >>> 0).toNat.toUInt8, (imm >>> 8).toNat.toUInt8,
+                                    (imm >>> 16).toNat.toUInt8, (imm >>> 24).toNat.toUInt8]
+  | .testSelf reg          => [0x48, 0x85, (reg.enc <<< 4) ||| reg.enc]
+  | .cmov _ dst src        => [0x48, 0x0f, 0x44, (dst.enc <<< 4) ||| src.enc]
+  | .jcc _ tgt             => [0x0f, 0x84, tgt.toUInt8, 0, 0, 0]
+  | .jmp tgt               => [0xe9, tgt.toUInt8, 0, 0, 0]
+  | .load64 dst addrReg    => if addrReg.low3 == 4 || addrReg.low3 == 5
+                              then [0x48, 0x8b, (dst.enc <<< 4) ||| addrReg.enc, 0x00]
+                              else [0x48, 0x8b, (dst.enc <<< 4) ||| addrReg.enc]
+  | .store64 addrReg valReg => if addrReg.low3 == 4 || addrReg.low3 == 5
+                              then [0x48, 0x89, (valReg.enc <<< 4) ||| addrReg.enc, 0x00]
+                              else [0x48, 0x89, (valReg.enc <<< 4) ||| addrReg.enc]
+  | .pushReg r             => if r.isExt then [0x41, 0x50 ||| r.low3] else [0x50 ||| r.low3]
+  | .popReg r              => if r.isExt then [0x41, 0x58 ||| r.low3] else [0x58 ||| r.low3]
+  | .ret                   => [0xc3]
+
+/-- Encode an entire `List CoreInsn` into exact x86-64 bytes. -/
+def ztEncodeCoreProg (prog : List CoreInsn) : List UInt8 :=
+  prog.flatMap ztEncodeCoreInsn
+
+private theorem ztEncodeCoreInsn_len (ins : CoreInsn) :
+    (ztEncodeCoreInsn ins).length = insnByteLen ins := by
+  cases ins <;> simp only [ztEncodeCoreInsn, insnByteLen] <;>
+    (try split) <;> rfl
+
+/-- Exact byte-length parity between `ztEncodeCoreProg` and `NobleRewriteTrace.programByteLen`. -/
+theorem ztEncodeCoreProg_length_eq_programByteLen (prog : List CoreInsn) :
+    (ztEncodeCoreProg prog).length = programByteLen prog := by
+  have haux : ∀ (ps : List CoreInsn) (acc : Nat),
+      acc + (ps.flatMap ztEncodeCoreInsn).length = ps.foldl (fun a i => a + insnByteLen i) acc := by
+    intro ps
+    induction ps with
+    | nil => intro acc; simp
+    | cons ins rest ih =>
+      intro acc
+      simp only [List.flatMap_cons, List.length_append, List.foldl_cons, ztEncodeCoreInsn_len]
+      rw [← Nat.add_assoc, ih (acc + insnByteLen ins)]
+  simpa [ztEncodeCoreProg, programByteLen] using haux prog 0
 
 /-- 4-layer content-addressed identity matching Noble's decoupled BLAKE3 hierarchy:
 - `specId`: target/ISA-agnostic frozen mathematical specification identity
@@ -326,6 +392,7 @@ structure ZtSlotInvariant (policy : ZtFrozenSlotPolicy) (s : ZtSlotState policy)
     ∀ baseP, policy.baseCoreProg = some baseP →
       ∃ curP,
         s.coreProg = some curP ∧
+        s.artifactBytes = ztEncodeCoreProg curP ∧
         validateLayout curP = true ∧
         validateOptimizedCt curP policy.pubLabels = true ∧
         curP.length ≤ s.provenBound ∧
@@ -362,7 +429,8 @@ Independently validates EVERY security and semantic precondition WITHOUT trustin
      stack soundness (`w.provenStackBytes ≤ p.claimedStackBytes`), and exact `targetOff` match.
    - `.rewrite w`: replays `replayTrace curProg w.steps == some optProg` over the current slot's
      verified program, checks `validateLayout optProg`, separate `validateOptimizedCt optProg
-     policy.pubLabels`, `resourceNonRegression curProg optProg`, exact byte equality
+     policy.pubLabels`, `resourceNonRegression curProg optProg`, exact canonical encoding equality
+     (`p.candidateBytes == ztEncodeCoreProg optProg`) AND witness byte equality
      (`p.candidateBytes == w.boundBytes`), bound soundness (`w.provenBound ≤ p.claimedBound` and
      `optProg.length ≤ p.claimedBound`), stack soundness, and exact `targetOff` match. -/
 def ztCheckEligibility (policy : ZtFrozenSlotPolicy) (s : ZtSlotState policy)
@@ -418,6 +486,8 @@ def ztCheckEligibility (policy : ZtFrozenSlotPolicy) (s : ZtSlotState policy)
           .error .invalidRewriteTrace
         else if !resourceNonRegression curP optP then
           .error .nonImprovingBound
+        else if !(p.candidateBytes == ztEncodeCoreProg optP) then
+          .error .byteTamper
         else if !(p.candidateBytes == w.boundBytes) then
           .error .byteTamper
         else if !(decide (w.targetOff == s.targetOff)) then
@@ -561,6 +631,7 @@ def ZtProposalAdversarial (policy : ZtFrozenSlotPolicy) (mode : ZtOptMode)
         validateLayout optP = false ∨
         replayTrace curP w.steps ≠ some optP ∨
         resourceNonRegression curP optP = false ∨
+        p.candidateBytes ≠ ztEncodeCoreProg optP ∨
         p.candidateBytes ≠ w.boundBytes ∨
         w.targetOff ≠ s.targetOff ∨
         p.claimedStackBytes < w.provenStackBytes ∨
@@ -602,6 +673,7 @@ private theorem ztCheckEligibility_ok_unpack {policy : ZtFrozenSlotPolicy}
         validateLayout optP = true ∧
         replayTrace curP w.steps = some optP ∧
         resourceNonRegression curP optP = true ∧
+        p.candidateBytes = ztEncodeCoreProg optP ∧
         p.candidateBytes = w.boundBytes ∧
         w.targetOff = s.targetOff ∧
         w.provenStackBytes ≤ p.claimedStackBytes ∧
@@ -700,30 +772,34 @@ private theorem ztCheckEligibility_ok_unpack {policy : ZtFrozenSlotPolicy}
                     | false => simp only [hres, Bool.not_false, ↓reduceIte] at hok; cases hok
                     | true =>
                       simp only [hres, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hok
-                      cases hbytes : (p.candidateBytes == w.boundBytes) with
-                      | false => simp only [hbytes, Bool.not_false, ↓reduceIte] at hok; cases hok
+                      cases henc : (p.candidateBytes == ztEncodeCoreProg optP) with
+                      | false => simp only [henc, Bool.not_false, ↓reduceIte] at hok; cases hok
                       | true =>
-                        simp only [hbytes, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hok
-                        cases htgt : decide (w.targetOff == s.targetOff) with
-                        | false => simp only [htgt, Bool.not_false, ↓reduceIte] at hok; cases hok
+                        simp only [henc, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hok
+                        cases hbytes : (p.candidateBytes == w.boundBytes) with
+                        | false => simp only [hbytes, Bool.not_false, ↓reduceIte] at hok; cases hok
                         | true =>
-                          simp only [htgt, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hok
-                          cases hstkW : decide (w.provenStackBytes ≤ p.claimedStackBytes) with
-                          | false => simp only [hstkW, Bool.not_false, ↓reduceIte] at hok; cases hok
+                          simp only [hbytes, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hok
+                          cases htgt : decide (w.targetOff == s.targetOff) with
+                          | false => simp only [htgt, Bool.not_false, ↓reduceIte] at hok; cases hok
                           | true =>
-                            simp only [hstkW, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hok
-                            cases hbndW : decide (w.provenBound ≤ p.claimedBound && optP.length ≤ p.claimedBound) with
-                            | false => simp only [hbndW, Bool.not_false, ↓reduceIte] at hok; cases hok
+                            simp only [htgt, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hok
+                            cases hstkW : decide (w.provenStackBytes ≤ p.claimedStackBytes) with
+                            | false => simp only [hstkW, Bool.not_false, ↓reduceIte] at hok; cases hok
                             | true =>
-                              simp only [hbndW, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hok
-                              have hbndPair := of_decide_eq_true hbndW
-                              simp only [Bool.and_eq_true, decide_eq_true_eq] at hbndPair
-                              cases hok
-                              exact ⟨h1.1.1, h1.1.2, h1.2, hHash, hStk, rfl,
-                                Or.inr ⟨w, curP, optP, rfl, rfl, rfl, hct, hlay,
-                                  beq_iff_eq.mp hrep, hres, beq_iff_eq.mp hbytes,
-                                  beq_iff_eq.mp (of_decide_eq_true htgt),
-                                  of_decide_eq_true hstkW, hbndPair.1, hbndPair.2, rfl⟩⟩
+                              simp only [hstkW, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hok
+                              cases hbndW : decide (w.provenBound ≤ p.claimedBound && optP.length ≤ p.claimedBound) with
+                              | false => simp only [hbndW, Bool.not_false, ↓reduceIte] at hok; cases hok
+                              | true =>
+                                simp only [hbndW, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hok
+                                have hbndPair := of_decide_eq_true hbndW
+                                simp only [Bool.and_eq_true, decide_eq_true_eq] at hbndPair
+                                cases hok
+                                exact ⟨h1.1.1, h1.1.2, h1.2, hHash, hStk, rfl,
+                                  Or.inr ⟨w, curP, optP, rfl, rfl, rfl, hct, hlay,
+                                    beq_iff_eq.mp hrep, hres, beq_iff_eq.mp henc, beq_iff_eq.mp hbytes,
+                                    beq_iff_eq.mp (of_decide_eq_true htgt),
+                                    of_decide_eq_true hstkW, hbndPair.1, hbndPair.2, rfl⟩⟩
 
 /-- **Core Security Theorem 1 (`zero_trust_adversarial_safety`):**
 For EVERY adversarial proposal `p` (wrong spec/contract/ABI, tampered artifact hash, tampered
@@ -775,7 +851,7 @@ theorem zero_trust_adversarial_safety
             · omega
           · rw [hpp] at hpp'; cases hpp'
         · rcases h8 with ⟨w, hpp, hbad⟩
-          rcases hbranch with ⟨_, hpp', _⟩ | ⟨w', curP, optP, hpp', hsc, hpc, hct, hlay, hrep, hres, hbytes, htgt, hstkW, hbndW, hlenW, _⟩
+          rcases hbranch with ⟨_, hpp', _⟩ | ⟨w', curP, optP, hpp', hsc, hpc, hct, hlay, hrep, hres, henc, hbytes, htgt, hstkW, hbndW, hlenW, _⟩
           · rw [hpp] at hpp'; cases hpp'
           · rw [hpp] at hpp'; injection hpp' with hweq; subst hweq
             rcases hbad with hNone | hNone | ⟨curP', optP', hc1, hc2, hbadR⟩
@@ -783,11 +859,12 @@ theorem zero_trust_adversarial_safety
             · rw [hpc] at hNone; cases hNone
             · rw [hsc] at hc1; injection hc1 with hc1; subst hc1
               rw [hpc] at hc2; injection hc2 with hc2; subst hc2
-              rcases hbadR with hb | hb | hb | hb | hb | hb | hb | hb | hb
+              rcases hbadR with hb | hb | hb | hb | hb | hb | hb | hb | hb | hb
               · rw [hb] at hct; cases hct
               · rw [hb] at hlay; cases hlay
               · exact hb hrep
               · rw [hb] at hres; cases hres
+              · exact hb henc
               · exact hb hbytes
               · exact hb htgt
               · omega
@@ -831,7 +908,7 @@ theorem auto_opt_step_preserves_invariant
         intro hm; subst hm; simp only [ztCheckPreference, decide_eq_true_eq] at hpref; exact hpref
       obtain ⟨_, _, _, hHashOk, hStkOk, _, hbranch⟩ := ztCheckEligibility_ok_unpack helig
       rcases hbranch with ⟨w, _, hbaseNone, hbytesEq, htgtEq, hstkW, hbndW, hcandEq⟩ |
-        ⟨w, curP, optP, _, hsc, _, hct, hlay, hrep, _, hbytesEq, htgtEq, hstkW, hbndW, hlenW, hcandEq⟩
+        ⟨w, curP, optP, _, hsc, _, hct, hlay, hrep, _, hencEq, hbytesEq, htgtEq, hstkW, hbndW, hlenW, hcandEq⟩
       · subst hcandEq
         refine ⟨?_, htgtEq, rfl, hboundLe, hboundLt⟩
         refine {
@@ -868,9 +945,9 @@ theorem auto_opt_step_preserves_invariant
             Nat.le_trans (w.peak_stack_sound init wr f pk (by rwa [← hbytesEq])) hstkW
           ct_holds := w.ct_holds
           core_prog_valid := fun baseP hbase => by
-            obtain ⟨curP0, hcurEq, _, _, _, hrefBase⟩ := hinv.core_prog_valid baseP hbase
+            obtain ⟨curP0, hcurEq, _, _, _, _, hrefBase⟩ := hinv.core_prog_valid baseP hbase
             rw [hsc] at hcurEq; injection hcurEq with hcurEq; subst hcurEq
-            refine ⟨optP, rfl, hlay, hct, hlenW, ?_⟩
+            refine ⟨optP, rfl, hencEq, hlay, hct, hlenW, ?_⟩
             intro f s0 sf hpc0 hh0 hf0 hexBase
             obtain ⟨f1, sf1, hexCur, heq1⟩ := hrefBase f s0 sf hpc0 hh0 hf0 hexBase
             obtain ⟨f2, sf2, hexOpt, heq2⟩ :=
@@ -945,7 +1022,7 @@ theorem auto_opt_step_preserves_spec_ct_and_improves_bound
       hretLe, Nat.le_trans hbndLe (hinv'.bound_sound init.rdi init.rsi init.rdx init.rcx init.mem0),
       hrax, hmem, hrbx, hrbp, hr12, hr13, hr14, hr15, hrsp, hret⟩
   · intro baseP hbase
-    obtain ⟨optP, hoptEq, _, hct, _, _⟩ := hinv'.core_prog_valid baseP hbase
+    obtain ⟨optP, hoptEq, _, _, hct, _, _⟩ := hinv'.core_prog_valid baseP hbase
     exact ⟨optP, hoptEq, fun _ _ _ _ _ _ _ _ hpub hr1 hr2 =>
       validateOptimizedCt_sound hct hpub hr1 hr2⟩
 
@@ -1271,70 +1348,6 @@ theorem auto_opt_preserves_caller_without_reproof
                Length-Changing Rules) + Bridge Provenance + 4 Adversarial
                Counterexamples + Constructive Non-Vacuity
     ============================================================================ -/
-
-/-- Exact byte encoder for `CoreInsn` whose emitted length matches `insnByteLen` identically
-(enabling concrete byte-tamper detection on rewrite-optimized programs). -/
-def ztEncodeCoreInsn : CoreInsn → List UInt8
-  | .movRR dst src         => [0x48, 0x89, (dst.enc <<< 4) ||| src.enc]
-  | .movImm dst imm        => [0x48, 0xb8 ||| (dst.enc &&& 7),
-                               (imm >>> 0).toNat.toUInt8, (imm >>> 8).toNat.toUInt8,
-                               (imm >>> 16).toNat.toUInt8, (imm >>> 24).toNat.toUInt8,
-                               (imm >>> 32).toNat.toUInt8, (imm >>> 40).toNat.toUInt8,
-                               (imm >>> 48).toNat.toUInt8, (imm >>> 56).toNat.toUInt8]
-  | .addRR dst src         => [0x48, 0x01, (dst.enc <<< 4) ||| src.enc]
-  | .addImm dst imm        => if imm == 0#64 then [0x48, 0x83, 0xc0 ||| dst.enc, 0x00]
-                              else [0x48, 0x81, 0xc0 ||| dst.enc,
-                                    (imm >>> 0).toNat.toUInt8, (imm >>> 8).toNat.toUInt8,
-                                    (imm >>> 16).toNat.toUInt8, (imm >>> 24).toNat.toUInt8]
-  | .xorRR dst src         => [0x48, 0x31, (dst.enc <<< 4) ||| src.enc]
-  | .orRR dst src          => [0x48, 0x09, (dst.enc <<< 4) ||| src.enc]
-  | .andRR dst src         => [0x48, 0x21, (dst.enc <<< 4) ||| src.enc]
-  | .shlImm dst k          => [0x48, 0xc1, 0xe0 ||| dst.enc, k]
-  | .shrImm dst k          => [0x48, 0xc1, 0xe8 ||| dst.enc, k]
-  | .shlOneCompact dst     => [0x48, 0xd1, 0xe0 ||| dst.enc]
-  | .rolImm dst k          => if k == 1 then [0x48, 0xd1, 0xc0 ||| dst.enc]
-                              else [0x48, 0xc1, 0xc0 ||| dst.enc, k]
-  | .cmpRR lhs rhs         => [0x48, 0x39, (lhs.enc <<< 4) ||| rhs.enc]
-  | .cmpImm lhs imm        => if imm == 0#64 then [0x48, 0x83, 0xf8 ||| lhs.enc, 0x00]
-                              else [0x48, 0x81, 0xf8 ||| lhs.enc,
-                                    (imm >>> 0).toNat.toUInt8, (imm >>> 8).toNat.toUInt8,
-                                    (imm >>> 16).toNat.toUInt8, (imm >>> 24).toNat.toUInt8]
-  | .testSelf reg          => [0x48, 0x85, (reg.enc <<< 4) ||| reg.enc]
-  | .cmov _ dst src        => [0x48, 0x0f, 0x44, (dst.enc <<< 4) ||| src.enc]
-  | .jcc _ tgt             => [0x0f, 0x84, tgt.toUInt8, 0, 0, 0]
-  | .jmp tgt               => [0xe9, tgt.toUInt8, 0, 0, 0]
-  | .load64 dst addrReg    => if addrReg.low3 == 4 || addrReg.low3 == 5
-                              then [0x48, 0x8b, (dst.enc <<< 4) ||| addrReg.enc, 0x00]
-                              else [0x48, 0x8b, (dst.enc <<< 4) ||| addrReg.enc]
-  | .store64 addrReg valReg => if addrReg.low3 == 4 || addrReg.low3 == 5
-                              then [0x48, 0x89, (valReg.enc <<< 4) ||| addrReg.enc, 0x00]
-                              else [0x48, 0x89, (valReg.enc <<< 4) ||| addrReg.enc]
-  | .pushReg r             => if r.isExt then [0x41, 0x50 ||| r.low3] else [0x50 ||| r.low3]
-  | .popReg r              => if r.isExt then [0x41, 0x58 ||| r.low3] else [0x58 ||| r.low3]
-  | .ret                   => [0xc3]
-
-/-- Encode an entire `List CoreInsn` into exact x86-64 bytes. -/
-def ztEncodeCoreProg (prog : List CoreInsn) : List UInt8 :=
-  prog.flatMap ztEncodeCoreInsn
-
-private theorem ztEncodeCoreInsn_len (ins : CoreInsn) :
-    (ztEncodeCoreInsn ins).length = insnByteLen ins := by
-  cases ins <;> simp only [ztEncodeCoreInsn, insnByteLen] <;>
-    (try split) <;> rfl
-
-/-- Exact byte-length parity between `ztEncodeCoreProg` and `NobleRewriteTrace.programByteLen`. -/
-theorem ztEncodeCoreProg_length_eq_programByteLen (prog : List CoreInsn) :
-    (ztEncodeCoreProg prog).length = programByteLen prog := by
-  have haux : ∀ (ps : List CoreInsn) (acc : Nat),
-      acc + (ps.flatMap ztEncodeCoreInsn).length = ps.foldl (fun a i => a + insnByteLen i) acc := by
-    intro ps
-    induction ps with
-    | nil => intro acc; simp
-    | cons ins rest ih =>
-      intro acc
-      simp only [List.flatMap_cons, List.length_append, List.foldl_cons, ztEncodeCoreInsn_len]
-      rw [← Nat.add_assoc, ih (acc + insnByteLen ins)]
-  simpa [ztEncodeCoreProg, programByteLen] using haux prog 0
 
 /-- Deterministic kernel-fast hex nibble encoding (zero `Nat.toDigits` recursion). -/
 def ztHexNibble (n : Nat) : Char :=
@@ -1896,7 +1909,7 @@ theorem ztSampleSlot0_valid : ZtSlotInvariant ztStrictSamplePolicy ztSampleSlot0
     ct_holds := ztOrig_ct_holds 128
     core_prog_valid := fun baseP hbase => by
       injection hbase with hbase; subst hbase
-      refine ⟨sampleOrigProg, rfl, ztOrigProg_layout, ztSampleOrig_ct_strict, by decide, ?_⟩
+      refine ⟨sampleOrigProg, rfl, rfl, ztOrigProg_layout, ztSampleOrig_ct_strict, by decide, ?_⟩
       intro f s0 sf hpc0 hh0 hf0 hex
       exact replayTrace_sound (trace := []) rfl (fun _ h => by cases h) hpc0 hh0 hf0 hex
   }
@@ -2033,6 +2046,7 @@ private theorem ztCheckEligibility_rewrite_ok
     (hlay : validateLayout optP = true)
     (hrep : replayTrace curP w.steps = some optP)
     (hres : resourceNonRegression curP optP = true)
+    (henc : p.candidateBytes = ztEncodeCoreProg optP)
     (hbytes : p.candidateBytes = w.boundBytes)
     (htgt : w.targetOff = s.targetOff)
     (hstkW : w.provenStackBytes ≤ p.claimedStackBytes)
@@ -2047,8 +2061,9 @@ private theorem ztCheckEligibility_rewrite_ok
             inclusiveCallee := w.inclusiveCallee
             nextCoreProg    := some optP } := by
   unfold ztCheckEligibility
+  have hbw : ztEncodeCoreProg optP = w.boundBytes := henc.symm.trans hbytes
   rw [hid, hhash]
-  simp only [decide_eq_true hstk, hpp, hsc, hpc, hct, hlay, hrep, hres, hbytes, htgt,
+  simp only [decide_eq_true hstk, hpp, hsc, hpc, hct, hlay, hrep, hres, henc, hbw, htgt,
     decide_eq_true hstkW, decide_eq_true hbndW, decide_eq_true hlenW,
     beq_self_eq_true, Bool.and_self, decide_true, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
 
@@ -2095,10 +2110,10 @@ private theorem ztCheckEligibility_rewrite_byteTamper_err
     (hlay : validateLayout optP = true)
     (hrep : replayTrace curP w.steps = some optP)
     (hres : resourceNonRegression curP optP = true)
-    (hbytes : (p.candidateBytes == w.boundBytes) = false) :
+    (henc : (p.candidateBytes == ztEncodeCoreProg optP) = false) :
     ztCheckEligibility policy s p = .error .byteTamper := by
   unfold ztCheckEligibility
-  simp only [hid, hhash, decide_eq_true hstk, hpp, hsc, hpc, hct, hlay, hrep, hres, hbytes,
+  simp only [hid, hhash, decide_eq_true hstk, hpp, hsc, hpc, hct, hlay, hrep, hres, henc,
     beq_self_eq_true, Bool.not_true, Bool.not_false, Bool.false_eq_true, ↓reduceIte]
 
 private theorem ztCheckEligibility_rewrite_fakeBound_err
@@ -2116,6 +2131,7 @@ private theorem ztCheckEligibility_rewrite_fakeBound_err
     (hlay : validateLayout optP = true)
     (hrep : replayTrace curP w.steps = some optP)
     (hres : resourceNonRegression curP optP = true)
+    (henc : p.candidateBytes = ztEncodeCoreProg optP)
     (hbytes : p.candidateBytes = w.boundBytes)
     (htgt : w.targetOff = s.targetOff)
     (hstkW : w.provenStackBytes ≤ p.claimedStackBytes)
@@ -2130,8 +2146,9 @@ private theorem ztCheckEligibility_rewrite_fakeBound_err
       have hpair := of_decide_eq_true hd
       simp only [Bool.and_eq_true, decide_eq_true_eq] at hpair
       exact hpair
+  have hbw : ztEncodeCoreProg optP = w.boundBytes := henc.symm.trans hbytes
   rw [hid, hhash]
-  simp only [decide_eq_true hstk, hpp, hsc, hpc, hct, hlay, hrep, hres, hbytes, htgt,
+  simp only [decide_eq_true hstk, hpp, hsc, hpc, hct, hlay, hrep, hres, henc, hbw, htgt,
     decide_eq_true hstkW, hdecBad, beq_self_eq_true, decide_true,
     Bool.not_true, Bool.not_false, Bool.false_eq_true, ↓reduceIte]
 
@@ -2139,7 +2156,7 @@ private theorem ztWave1_elig :
     ztCheckEligibility ztStrictSamplePolicy ztSampleSlot0 ztWave1Proposal = .ok ztWave1Cand :=
   ztCheckEligibility_rewrite_ok (w := ztWave1Witness) rfl (beq_self_eq_true _) (by decide) rfl rfl rfl
     ztSampleMid_ct_strict ztMidProg_layout ztWave1_replay ztWave1_resNonReg
-    rfl rfl (Nat.le_refl 0) (Nat.le_refl 7) (by decide)
+    rfl rfl rfl (Nat.le_refl 0) (Nat.le_refl 7) (by decide)
 
 private theorem ztSampleSlot1_eq :
     ztSampleSlot1 = ztBindSlot ztStrictSamplePolicy ztSampleSlot0 ztWave1Cand := by
@@ -2160,7 +2177,7 @@ private theorem ztWave2_elig :
   ztCheckEligibility_rewrite_ok (w := ztWave2Witness) rfl (beq_self_eq_true _) (by decide) rfl
     (by rw [ztSampleSlot1_eq]; rfl) rfl
     ztSampleOpt_ct_strict ztOptProg_layout ztWave2_replay ztWave2_resNonReg
-    rfl (by rw [ztSampleSlot1_eq]; rfl) (Nat.le_refl 0) (Nat.le_refl 6) (by decide)
+    rfl rfl (by rw [ztSampleSlot1_eq]; rfl) (Nat.le_refl 0) (Nat.le_refl 6) (by decide)
 
 private theorem ztSampleSlot2_eq :
     ztSampleSlot2 = ztBindSlot ztStrictSamplePolicy ztSampleSlot1 ztWave2Cand := by
@@ -2305,7 +2322,7 @@ theorem neg_zt_fake_bound_rejected :
       ztCheckEligibility_rewrite_fakeBound_err rfl (beq_self_eq_true _) (by decide) rfl
         (by rw [ztSampleSlot1_eq]; rfl) rfl
         ztSampleOpt_ct_strict ztOptProg_layout ztWave2_replay ztWave2_resNonReg
-        rfl (by rw [ztSampleSlot1_eq]; rfl) (Nat.le_refl 0) (by decide)
+        rfl rfl (by rw [ztSampleSlot1_eq]; rfl) (Nat.le_refl 0) (by decide)
     unfold ztAutoOptStep
     rw [helig]
   refine ⟨hstep, (ztAutoOptStep_rejected_unchanged hstep).2, ?_⟩
@@ -2382,6 +2399,26 @@ theorem neg_zt_byte_tamper_rejected
     rw [helig]
   obtain ⟨hclNe, _, hclExec, hclPeak⟩ := neg_cl_bridged_callee_byte_tamper_rejected writable fuel init
   exact ⟨hne, hlen, hstep, (ztAutoOptStep_rejected_unchanged hstep).2, hclNe, hclExec, hclPeak⟩
+
+/-- **Adversarial Counterexample 3B (`neg_zt_rewrite_encoding_mismatch_rejected`):**
+Even when an attacker supplies a matching witness `w` with `p.candidateBytes = w.boundBytes`
+and valid `artifactHash`, ANY `.rewrite` proposal whose `candidateBytes` differs from the
+canonical encoding `ztEncodeCoreProg optP` of the replayed program `optP` is REJECTED fail-closed
+by `ztCheckEligibility` with `.rejected .byteTamper`! -/
+theorem neg_zt_rewrite_encoding_mismatch_rejected
+    {policy : ZtFrozenSlotPolicy} {mode : ZtOptMode}
+    {s : ZtSlotState policy} {p : ZtUntrustedProposal policy}
+    {w : ZtRewriteWitness policy} {curP optP : List CoreInsn}
+    (hpp : p.proofPayload = .rewrite w)
+    (hsc : s.coreProg = some curP)
+    (hpc : p.candidateCoreProg = some optP)
+    (hne : p.candidateBytes ≠ ztEncodeCoreProg optP) :
+    (∃ r : ZtRejectionReason, ztAutoOptStep policy mode s p = .rejected r s) ∧
+    ztAutoOptNext policy mode s p = s :=
+  zero_trust_adversarial_safety policy mode s p
+    (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl
+      ⟨w, hpp, Or.inr (Or.inr ⟨curP, optP, hsc, hpc,
+        Or.inr (Or.inr (Or.inr (Or.inr (Or.inl hne))))⟩)⟩))))))))
 
 /-- Adversarial Proposal 4: Lower-step candidate (`claimedBound = 3 < 6`, `producerSelfAttested = true`)
 requiring `64 B` stack against `ztStrictSamplePolicy.maxStackBytes = 32 B`! -/
@@ -2640,5 +2677,6 @@ end NobleZeroTrustAutoOpt
 #print axioms NobleZeroTrustAutoOpt.neg_zt_secret_branch_rejected
 #print axioms NobleZeroTrustAutoOpt.neg_zt_fake_bound_rejected
 #print axioms NobleZeroTrustAutoOpt.neg_zt_byte_tamper_rejected
+#print axioms NobleZeroTrustAutoOpt.neg_zt_rewrite_encoding_mismatch_rejected
 #print axioms NobleZeroTrustAutoOpt.neg_zt_stack_budget_exceeded_rejected
 #print axioms NobleZeroTrustAutoOpt.zt_auto_opt_nonvacuous
