@@ -23,8 +23,8 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 EXPECTED_VERMILION_REV="e73578c7cc307cfd333f506ac2b0ab063e3bdd3a"
 ALLOW_UNPINNED_VERMILION=0
 VERMILION_ROOT_ARG="${VERMILION_ROOT:-${VERMILION_HOME:-}}"
-MODULES_CSV="extent_math,interval_math,elf64_loader,ca_fs,cap_arena,linear_ring,mesh_proto,sip_loader"
-ALL_CORE_MODULES_CSV="extent_math,interval_math,elf64_loader,ca_fs,cap_arena,linear_ring,mesh_proto,pvh_pt_audit,sip_loader"
+MODULES_CSV="admission_core,linked_window_core,npkg_header_core,extent_math,interval_math,elf64_loader,ca_fs,cap_arena,linear_ring,mesh_proto,sip_loader"
+ALL_CORE_MODULES_CSV="admission_core,linked_window_core,npkg_header_core,extent_math,interval_math,elf64_loader,ca_fs,cap_arena,linear_ring,mesh_proto,pvh_pt_audit,sip_loader"
 RUNG_BUDGET="${VRML_RUNG_BUDGET:-5000}"
 SATURATE_BUDGET="${VRML_SATURATE_BUDGET:-160000}"
 SMT_BUDGET="${VRML_SMT_BUDGET:-2000}"
@@ -244,7 +244,7 @@ if [[ "${TOOLCHAIN_READY}" -eq 1 ]]; then
 
         for mod in "${TARGET_MODULES[@]}"; do
             MOD_DIR="${TMP_WORK}/mod_${mod}"
-            mkdir -p "${MOD_DIR}/gen"
+            mkdir -p "${MOD_DIR}/gen" "${MOD_DIR}/work/generated"
             MOD_IR="${MOD_DIR}/${mod}.ir.sexp"
             MOD_LOWER_LOG="${MOD_DIR}/lowering.log"
             MOD_GEN_LOG="${MOD_DIR}/gen.log"
@@ -269,18 +269,24 @@ if [[ "${TOOLCHAIN_READY}" -eq 1 ]]; then
                 (
                     cd "${MOD_DIR}"
                     "${VERMILION_INSTALLED_HOME}/bin/vrml_gen" \
-                        --generated-root gen "${MOD_IR}" \
+                        --generated-root work/generated "${MOD_IR}" \
                         >"${MOD_GEN_LOG}" 2>&1
                 )
                 MOD_GEN_EXIT=$?
             fi
 
-            MANIFEST="${MOD_DIR}/gen/${mod}.json"
+            MANIFEST_REL="work/generated/${mod}.json"
+            if [[ -f "${MOD_DIR}/${MANIFEST_REL}" ]]; then
+                cp "${MOD_DIR}/${MANIFEST_REL}" "${MOD_DIR}/gen/${mod}.json"
+            elif [[ -f "${MOD_DIR}/gen/${mod}.json" ]]; then
+                MANIFEST_REL="gen/${mod}.json"
+            fi
+            MANIFEST="${MOD_DIR}/${MANIFEST_REL}"
             if [[ "${MOD_GEN_EXIT}" == "0" && -f "${MANIFEST}" ]]; then
                 (
                     cd "${MOD_DIR}"
                     "${VERMILION_INSTALLED_HOME}/bin/vrml_check" \
-                        "gen/${mod}.json" \
+                        "${MANIFEST_REL}" \
                         --rung-budget "${RUNG_BUDGET}" \
                         --saturate-budget "${SATURATE_BUDGET}" \
                         --smt-budget "${SMT_BUDGET}" \
@@ -326,10 +332,10 @@ PY
                     (
                         cd "${MOD_DIR}"
                         "${VERMILION_INSTALLED_HOME}/bin/vrml_sync" \
-                            "gen/${mod}.json" --failures "${MOD_CHK_JSON}" \
+                            "${MANIFEST_REL}" --failures "${MOD_CHK_JSON}" \
                             >"${MOD_SYNC_LOG}" 2>&1 &&
                         "${VERMILION_INSTALLED_HOME}/bin/vrml_check" \
-                            "gen/${mod}.json" --twin-check "${ONLY_ARGS[@]}" \
+                            "${MANIFEST_REL}" --twin-check "${ONLY_ARGS[@]}" \
                             >"${MOD_AUDIT_LOG}" 2>&1
                     )
                     MOD_AUDIT_EXIT=$?

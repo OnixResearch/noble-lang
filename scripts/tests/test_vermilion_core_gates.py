@@ -71,6 +71,8 @@ if tool == "vermilion_direct":
         sys.exit(1)
     if mode == "empty":
         Path(out).write_text("(module empty)\n")
+    elif "ir_text" in cfg:
+        Path(out).write_text(cfg["ir_text"])
     else:
         Path(out).write_text("(function (id 0))\n(function (id 1))\n")
     sys.exit(0)
@@ -283,6 +285,18 @@ class VerifyVermilionCoreControls(unittest.TestCase):
             fixture.configure({"extent_math": {"hints": hints}})
             report = fixture.run("extent_math")
             self.assertEqual(report["lean_verified_obligation_solver_provenance"]["status"], "unknown")
+        # A partial hint map that STILL records an `smt` winner must never be hidden.
+        fixture.configure({"extent_math": {"hints": {"h1": "smt"}}})
+        report = fixture.run("extent_math")
+        self.assertIs(report["z3_used_for_lean_verified_obligations"], True)
+        self.assertEqual(
+            report["lean_verified_obligation_solver_provenance"]["status"],
+            "measured_smt_discharge",
+        )
+        self.assertEqual(
+            report["lean_verified_obligation_solver_provenance"]["smt_rung_winner_obligations"],
+            1,
+        )
         fixture.configure({"extent_math": {}})
         report = fixture.run("extent_math")
         self.assertEqual(report["lean_verified_obligation_solver_provenance"]["status"], "measured_no_smt_discharge")
@@ -301,6 +315,62 @@ class VerifyVermilionCoreControls(unittest.TestCase):
         self.assertFalse(module["coverage_ok"])
         self.assertIn("twin_audit_failed", module["coverage_failures"])
         self.assertIn("no_audited_functions", module["coverage_failures"])
+
+    def test_empty_body_declared_const_allowed_but_uncovered_fn_rejected(self):
+        fixture = self.make_fixture(["extent_math"])
+        src_path = Path(fixture.root) / "crates" / "noble-pcc-core" / "src" / "extent_math.rs"
+        src_path.write_text(
+            "pub const LITERAL_C: u64 = 42;\n"
+            "pub const SHIFT_C: u32 = 1u32 << 0;\n"
+            "pub fn fn_a() {}\n"
+            "pub fn fn_b() {}\n"
+            "pub fn uncovered_fn() {}\n",
+            encoding="utf-8",
+        )
+        # 1) Empty-body IR for declared `const LITERAL_C` alongside 2 covered fns -> PASS.
+        ir_with_const = (
+            '(function (id "lib" ("extent_math") "LITERAL_C")\n'
+            '  (typarams)\n  (binders)\n  (requires)\n  (body\n  ))\n'
+            '(function (id "lib" ("extent_math") "fn_a")\n'
+            '  (typarams)\n  (binders)\n  (requires)\n  (body (ensures x)))\n'
+            '(function (id "lib" ("extent_math") "fn_b")\n'
+            '  (typarams)\n  (binders)\n  (requires)\n  (body (ensures y)))\n'
+        )
+        fixture.configure({"extent_math": {"ir_text": ir_with_const}})
+        report = fixture.run("extent_math")
+        self.assertTrue(report["all_target_modules_fully_verified"])
+        mod = report["modules"][0]
+        self.assertEqual(mod["lowered_functions"], 3)
+        self.assertEqual(mod["zero_obligation_consts"], 1)
+        self.assertEqual(mod["obligation_bearing_functions"], 2)
+
+        # 2) Empty-body IR for non-const `uncovered_fn` MUST fail closed.
+        ir_with_uncovered_fn = (
+            '(function (id "lib" ("extent_math") "uncovered_fn")\n'
+            '  (typarams)\n  (binders)\n  (requires)\n  (body\n  ))\n'
+            '(function (id "lib" ("extent_math") "fn_a")\n'
+            '  (typarams)\n  (binders)\n  (requires)\n  (body (ensures x)))\n'
+            '(function (id "lib" ("extent_math") "fn_b")\n'
+            '  (typarams)\n  (binders)\n  (requires)\n  (body (ensures y)))\n'
+        )
+        fixture.configure({"extent_math": {"ir_text": ir_with_uncovered_fn}})
+        report = fixture.run("extent_math")
+        self.assertFalse(report["all_target_modules_fully_verified"])
+        self.assertIn("incomplete_function_coverage", report["modules"][0]["coverage_failures"])
+
+        # 3) Non-empty-body IR for `const SHIFT_C` missing obligations MUST fail closed.
+        ir_with_nonempty_const = (
+            '(function (id "lib" ("extent_math") "SHIFT_C")\n'
+            '  (typarams)\n  (binders)\n  (requires)\n  (body (assert x)))\n'
+            '(function (id "lib" ("extent_math") "fn_a")\n'
+            '  (typarams)\n  (binders)\n  (requires)\n  (body (ensures x)))\n'
+            '(function (id "lib" ("extent_math") "fn_b")\n'
+            '  (typarams)\n  (binders)\n  (requires)\n  (body (ensures y)))\n'
+        )
+        fixture.configure({"extent_math": {"ir_text": ir_with_nonempty_const}})
+        report = fixture.run("extent_math")
+        self.assertFalse(report["all_target_modules_fully_verified"])
+        self.assertIn("incomplete_function_coverage", report["modules"][0]["coverage_failures"])
 
 
 if __name__ == "__main__":

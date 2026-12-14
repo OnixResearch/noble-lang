@@ -372,6 +372,87 @@ pub fn required_props_for_profile(profile: CoreReleaseProfile) -> u32 {
     }
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_proof_scope_admitted(*input)))]
+fn check_proof_scope(input: &AdmissionPolicyInput) -> Result<(), AdmissionCoreError> {
+    match input.proof_scope {
+        CoreProofScope::UnboundedSymbolic => Ok(()),
+        CoreProofScope::BoundedDomain { max_input_measure } => {
+            if !input.allow_bounded_domain
+                || input.allowed_bounded_domain == 0u64
+                || input.allowed_bounded_domain == u64::MAX
+                || max_input_measure != input.allowed_bounded_domain
+            {
+                return Err(AdmissionCoreError::BoundedDomainRejected);
+            }
+            Ok(())
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_execution_model_admitted(*input)))]
+fn check_execution_model(input: &AdmissionPolicyInput) -> Result<(), AdmissionCoreError> {
+    let req_mask = required_props_for_profile(input.profile);
+    match input.model_kind {
+        CoreExecutionModelKind::ModelOnly => Err(AdmissionCoreError::ModelNotAdmitted),
+        CoreExecutionModelKind::DirectAdmitted => {
+            if !input.target_model_admitted { return Err(AdmissionCoreError::ModelNotAdmitted); }
+            Ok(())
+        }
+        CoreExecutionModelKind::BridgedToAdmitted => {
+            if !input.target_model_admitted { return Err(AdmissionCoreError::ModelNotAdmitted); }
+            if !input.bridge_registered { return Err(AdmissionCoreError::UntrustedBridge); }
+            if (input.bridge_transferred_mask & req_mask) != req_mask {
+                return Err(AdmissionCoreError::BridgePropertyNotTransferred);
+            }
+            Ok(())
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_proven_bound_valid(*input)))]
+fn check_proven_bound(input: &AdmissionPolicyInput) -> Result<(), AdmissionCoreError> {
+    if !input.has_proven_bound { return Err(AdmissionCoreError::BoundRequired); }
+    if input.bound_sample_value == u64::MAX { return Err(AdmissionCoreError::BoundPlaceholderForbidden); }
+    if !input.bound_model_matches { return Err(AdmissionCoreError::BoundModelMismatch); }
+    if !input.stack_bound_model_matches { return Err(AdmissionCoreError::StackBoundModelMismatch); }
+    Ok(())
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_profile_properties_satisfied(*input)))]
+fn check_profile_properties(input: &AdmissionPolicyInput) -> Result<(), AdmissionCoreError> {
+    if !input.has_return_value { return Err(AdmissionCoreError::MissingReturnValue); }
+    if !input.has_access_safety { return Err(AdmissionCoreError::MissingAccessSafety); }
+    if !input.has_abi_restoration { return Err(AdmissionCoreError::MissingAbiRestoration); }
+    if !input.has_termination { return Err(AdmissionCoreError::MissingTermination); }
+    match input.profile {
+        CoreReleaseProfile::CompilationVerified => Ok(()),
+        CoreReleaseProfile::SpecVerified => {
+            if !input.has_spec_agreement { return Err(AdmissionCoreError::MissingSpecAgreement); }
+            if !input.spec_id_matches { return Err(AdmissionCoreError::SpecIdMismatch); }
+            Ok(())
+        }
+        CoreReleaseProfile::CallableCallee => {
+            if !input.has_spec_agreement { return Err(AdmissionCoreError::MissingSpecAgreement); }
+            if !input.spec_id_matches { return Err(AdmissionCoreError::SpecIdMismatch); }
+            if !input.has_complete_final_memory { return Err(AdmissionCoreError::IncompleteFinalMemory); }
+            Ok(())
+        }
+        CoreReleaseProfile::SecretHandlingExecution => {
+            if !input.has_spec_agreement { return Err(AdmissionCoreError::MissingSpecAgreement); }
+            if !input.spec_id_matches { return Err(AdmissionCoreError::SpecIdMismatch); }
+            if !input.has_complete_final_memory { return Err(AdmissionCoreError::IncompleteFinalMemory); }
+            if !input.has_leakage_policy { return Err(AdmissionCoreError::MissingLeakagePolicy); }
+            if input.evidence_leakage_observer != input.required_leakage_observer {
+                return Err(AdmissionCoreError::LeakageObserverMismatch);
+            }
+            if input.evidence_leakage_rank < input.required_leakage_rank {
+                return Err(AdmissionCoreError::LeakagePolicyWeakened);
+            }
+            Ok(())
+        }
+    }
+}
+
 /// Verus-verified `#![no_std]` policy authorization core.
 ///
 /// Proves `Ok(())` IFF every requirement for `input.profile` holds:
@@ -394,149 +475,23 @@ pub fn required_props_for_profile(profile: CoreReleaseProfile) -> u32 {
 )]
 pub fn admit_policy_decision(input: &AdmissionPolicyInput) -> Result<(), AdmissionCoreError> {
     let AdmissionPolicyInput {
-        profile,
-        checker_digest_nonzero,
-        checker_digest_matches,
-        consumer_owned_statement,
-        proof_scope,
-        allow_bounded_domain,
-        allowed_bounded_domain,
-        model_kind,
-        target_model_admitted,
-        bridge_registered,
-        bridge_transferred_mask,
-        has_proven_bound,
-        bound_sample_value,
-        bound_model_matches,
-        stack_bound_model_matches,
-        has_return_value,
-        has_access_safety,
-        has_abi_restoration,
-        has_termination,
-        has_spec_agreement,
-        spec_id_matches,
-        has_complete_final_memory,
-        has_leakage_policy,
-        required_leakage_observer,
-        evidence_leakage_observer,
-        required_leakage_rank,
-        evidence_leakage_rank,
+        profile: _, checker_digest_nonzero, checker_digest_matches, consumer_owned_statement,
+        proof_scope: _, allow_bounded_domain: _, allowed_bounded_domain: _, model_kind: _,
+        target_model_admitted: _, bridge_registered: _, bridge_transferred_mask: _,
+        has_proven_bound: _, bound_sample_value: _, bound_model_matches: _,
+        stack_bound_model_matches: _, has_return_value: _, has_access_safety: _,
+        has_abi_restoration: _, has_termination: _, has_spec_agreement: _, spec_id_matches: _,
+        has_complete_final_memory: _, has_leakage_policy: _, required_leakage_observer: _,
+        evidence_leakage_observer: _, required_leakage_rank: _, evidence_leakage_rank: _,
     } = *input;
 
-    if !checker_digest_nonzero {
-        return Err(AdmissionCoreError::CheckerDigestRequired);
-    }
-    if !consumer_owned_statement {
-        return Err(AdmissionCoreError::StatementNotConsumerOwned);
-    }
-    if !checker_digest_matches {
-        return Err(AdmissionCoreError::CheckerDigestMismatch);
-    }
-
-    match proof_scope {
-        CoreProofScope::UnboundedSymbolic => {}
-        CoreProofScope::BoundedDomain { max_input_measure } => {
-            if !allow_bounded_domain
-                || allowed_bounded_domain == 0u64
-                || allowed_bounded_domain == u64::MAX
-                || max_input_measure != allowed_bounded_domain
-            {
-                return Err(AdmissionCoreError::BoundedDomainRejected);
-            }
-        }
-    }
-
-    let req_mask = required_props_for_profile(profile);
-    match model_kind {
-        CoreExecutionModelKind::ModelOnly => {
-            return Err(AdmissionCoreError::ModelNotAdmitted);
-        }
-        CoreExecutionModelKind::DirectAdmitted => {
-            if !target_model_admitted {
-                return Err(AdmissionCoreError::ModelNotAdmitted);
-            }
-        }
-        CoreExecutionModelKind::BridgedToAdmitted => {
-            if !target_model_admitted {
-                return Err(AdmissionCoreError::ModelNotAdmitted);
-            }
-            if !bridge_registered {
-                return Err(AdmissionCoreError::UntrustedBridge);
-            }
-            if (bridge_transferred_mask & req_mask) != req_mask {
-                return Err(AdmissionCoreError::BridgePropertyNotTransferred);
-            }
-        }
-    }
-
-    if !has_proven_bound {
-        return Err(AdmissionCoreError::BoundRequired);
-    }
-    if bound_sample_value == u64::MAX {
-        return Err(AdmissionCoreError::BoundPlaceholderForbidden);
-    }
-    if !bound_model_matches {
-        return Err(AdmissionCoreError::BoundModelMismatch);
-    }
-    if !stack_bound_model_matches {
-        return Err(AdmissionCoreError::StackBoundModelMismatch);
-    }
-
-    if !has_return_value {
-        return Err(AdmissionCoreError::MissingReturnValue);
-    }
-    if !has_access_safety {
-        return Err(AdmissionCoreError::MissingAccessSafety);
-    }
-    if !has_abi_restoration {
-        return Err(AdmissionCoreError::MissingAbiRestoration);
-    }
-    if !has_termination {
-        return Err(AdmissionCoreError::MissingTermination);
-    }
-
-    match profile {
-        CoreReleaseProfile::CompilationVerified => return Ok(()),
-        CoreReleaseProfile::SpecVerified
-        | CoreReleaseProfile::CallableCallee
-        | CoreReleaseProfile::SecretHandlingExecution => {}
-    }
-
-    if !has_spec_agreement {
-        return Err(AdmissionCoreError::MissingSpecAgreement);
-    }
-    if !spec_id_matches {
-        return Err(AdmissionCoreError::SpecIdMismatch);
-    }
-
-    match profile {
-        CoreReleaseProfile::CompilationVerified | CoreReleaseProfile::SpecVerified => {
-            return Ok(());
-        }
-        CoreReleaseProfile::CallableCallee | CoreReleaseProfile::SecretHandlingExecution => {}
-    }
-
-    if !has_complete_final_memory {
-        return Err(AdmissionCoreError::IncompleteFinalMemory);
-    }
-
-    match profile {
-        CoreReleaseProfile::SecretHandlingExecution => {
-            if !has_leakage_policy {
-                return Err(AdmissionCoreError::MissingLeakagePolicy);
-            }
-            if evidence_leakage_observer != required_leakage_observer {
-                return Err(AdmissionCoreError::LeakageObserverMismatch);
-            }
-            if evidence_leakage_rank < required_leakage_rank {
-                return Err(AdmissionCoreError::LeakagePolicyWeakened);
-            }
-            Ok(())
-        }
-        CoreReleaseProfile::CompilationVerified
-        | CoreReleaseProfile::SpecVerified
-        | CoreReleaseProfile::CallableCallee => Ok(()),
-    }
+    if !checker_digest_nonzero { return Err(AdmissionCoreError::CheckerDigestRequired); }
+    if !consumer_owned_statement { return Err(AdmissionCoreError::StatementNotConsumerOwned); }
+    if !checker_digest_matches { return Err(AdmissionCoreError::CheckerDigestMismatch); }
+    match check_proof_scope(input) { Ok(()) => {}, Err(e) => return Err(e) }
+    match check_execution_model(input) { Ok(()) => {}, Err(e) => return Err(e) }
+    match check_proven_bound(input) { Ok(()) => {}, Err(e) => return Err(e) }
+    check_profile_properties(input)
 }
 
 /// Verus-verified nested call-site leakage monotonicity check.
@@ -749,6 +704,11 @@ pub fn checked_bound_add_u64(a: u64, b: u64) -> Result<u64, AdmissionCoreError> 
 pub fn checked_bound_mul_u64(a: u64, b: u64) -> Result<u64, AdmissionCoreError> {
     if a == u64::MAX || b == u64::MAX {
         return Err(AdmissionCoreError::PlaceholderSentinel);
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(0 <= (a as int) * (b as int)) by (nonlinear_arith)
+            requires 0 <= a as int, 0 <= b as int;
     }
     let prod = match a.checked_mul(b) {
         Some(v) => v,

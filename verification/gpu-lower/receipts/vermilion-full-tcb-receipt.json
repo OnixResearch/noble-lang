@@ -1,0 +1,2360 @@
+{
+  "schema": "noble-vermilion-full-tcb-receipt/v1",
+  "base_commit": "ca560d77d2b56bdfee19b7583eb7487894c8b198",
+  "vermilion_rev": "e73578c7cc307cfd333f506ac2b0ab063e3bdd3a",
+  "pipeline": "5-stage Vermilion (rust_verify VIR -> vermilion_direct -> vrml_gen -> vrml_check -> vrml_sync + vrml_check --twin-check #vrml_audit)",
+  "permitted_axioms": [
+    "propext",
+    "Classical.choice",
+    "Quot.sound"
+  ],
+  "summary": {
+    "userland_elf_core_6mod": {
+      "status": "fully_verified_lean4_kernel_checked",
+      "all_target_modules_fully_verified": true,
+      "audit_passed": true,
+      "smt_rung_winner_obligations": 0,
+      "rung_winner_counts": {
+        "bitvec_arith": 4,
+        "clip_nlinarith": 1,
+        "datatype_cases": 3,
+        "grind": 325,
+        "omega": 29,
+        "quant_saturate": 108,
+        "scalar_saturate": 1,
+        "simp_all": 2,
+        "simp_disch_omega": 19,
+        "split_ifs": 1,
+        "split_ifs_hyps": 5,
+        "subst_bits": 1
+      },
+      "target_summary": {
+        "target_modules": 6,
+        "modules_coverage_ok": 6,
+        "modules_coverage_failed": 0,
+        "lowered_functions": 118,
+        "zero_obligation_consts": 18,
+        "obligation_bearing_functions": 100,
+        "refused_functions": 0,
+        "functions_with_obligations": 100,
+        "total_obligations": 885,
+        "passed_obligations": 885,
+        "failed_obligations": 0,
+        "audited_verified_functions_count": 100,
+        "audited_verified_obligations_count": 885
+      }
+    },
+    "full_core_11mod": {
+      "status": "fully_verified_lean4_kernel_checked",
+      "all_target_modules_fully_verified": true,
+      "audit_passed": true,
+      "smt_rung_winner_obligations": 0,
+      "rung_winner_counts": {
+        "bitvec_arith": 32,
+        "bitvec_bitwise": 13,
+        "clip_nlinarith": 1,
+        "datatype_cases": 20,
+        "grind": 690,
+        "omega": 54,
+        "quant_saturate": 158,
+        "scalar_saturate": 1,
+        "simp_all": 14,
+        "simp_disch_omega": 40,
+        "simp_omega": 6,
+        "split_ifs": 10,
+        "split_ifs_hyps": 17,
+        "subst_bits": 2
+      },
+      "target_summary": {
+        "target_modules": 11,
+        "modules_coverage_ok": 11,
+        "modules_coverage_failed": 0,
+        "lowered_functions": 270,
+        "zero_obligation_consts": 36,
+        "obligation_bearing_functions": 234,
+        "refused_functions": 0,
+        "functions_with_obligations": 234,
+        "total_obligations": 2353,
+        "passed_obligations": 2353,
+        "failed_obligations": 0,
+        "audited_verified_functions_count": 234,
+        "audited_verified_obligations_count": 2353
+      }
+    }
+  },
+  "userland_elf_core_run": {
+    "schema": "noble-vermilion-core-probe/v3",
+    "status": "fully_verified_lean4_kernel_checked",
+    "all_target_modules_fully_verified": true,
+    "module_roster": {
+      "expected": [
+        "admission_core",
+        "linked_window_core",
+        "npkg_header_core",
+        "elf64_loader",
+        "extent_math",
+        "interval_math"
+      ],
+      "reported": [
+        "admission_core",
+        "linked_window_core",
+        "npkg_header_core",
+        "elf64_loader",
+        "extent_math",
+        "interval_math"
+      ],
+      "missing": [],
+      "unexpected": [],
+      "duplicates": [],
+      "complete": true
+    },
+    "audit_passed": true,
+    "permitted_axioms": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ],
+    "z3_used_for_lean_verified_obligations": null,
+    "lean_verified_obligation_solver_provenance": {
+      "status": "unknown",
+      "allowed_statuses": [
+        "measured_no_smt_discharge",
+        "measured_smt_discharge",
+        "unknown"
+      ],
+      "measurement": "vermilion.vrml_check.rung_hints",
+      "measurement_path": ".vermilion/rung-hints.json",
+      "smt_rung_winner_obligations": 0,
+      "rung_winner_counts": {
+        "bitvec_arith": 4,
+        "clip_nlinarith": 1,
+        "datatype_cases": 3,
+        "grind": 325,
+        "omega": 29,
+        "quant_saturate": 108,
+        "scalar_saturate": 1,
+        "simp_all": 2,
+        "simp_disch_omega": 19,
+        "split_ifs": 1,
+        "split_ifs_hyps": 5,
+        "subst_bits": 1
+      },
+      "modules_measured": [],
+      "modules_unmeasured": [
+        "admission_core",
+        "linked_window_core",
+        "npkg_header_core",
+        "elf64_loader",
+        "extent_math",
+        "interval_math"
+      ],
+      "limitations": "vrml_check records only the rung that discharged each verified obligation. A non-winning smt attempt is not observed, so this report never claims that Z3/cvc5 was unused; `smt (trust := false)` proofs are kernel-rechecked and no solver-trust claim is made."
+    },
+    "vermilion_toolchain": {
+      "discovered_layout": "explicit-root",
+      "toolchain_ready": true,
+      "expected_vermilion_rev": "e73578c7cc307cfd333f506ac2b0ab063e3bdd3a",
+      "observed_vermilion_rev": "e73578c7cc307cfd333f506ac2b0ab063e3bdd3a",
+      "revision_verified": true,
+      "allow_unpinned_vermilion": false,
+      "budgets": {
+        "rung_budget": 5000,
+        "saturate_budget": 160000,
+        "smt_budget": 2000,
+        "smt_timeout_secs": 2
+      }
+    },
+    "whole_crate_lowering": {
+      "frontend_exit_code": 0,
+      "lowering_exit_code": 0,
+      "lowered_functions": 118,
+      "refused_functions": 0
+    },
+    "target_summary": {
+      "target_modules": 6,
+      "modules_coverage_ok": 6,
+      "modules_coverage_failed": 0,
+      "lowered_functions": 118,
+      "zero_obligation_consts": 18,
+      "obligation_bearing_functions": 100,
+      "refused_functions": 0,
+      "functions_with_obligations": 100,
+      "total_obligations": 885,
+      "passed_obligations": 885,
+      "failed_obligations": 0,
+      "audited_verified_functions_count": 100,
+      "audited_verified_obligations_count": 885
+    },
+    "modules": [
+      {
+        "module": "admission_core",
+        "module_path": "crates/noble-pcc-elf-core/src/admission_core.rs",
+        "artifacts_present": true,
+        "source_counts": {
+          "spec_fns": 11,
+          "proof_fns": 3,
+          "exec_fns": 11
+        },
+        "lowering_exit_code": 0,
+        "gen_exit_code": 0,
+        "check_exit_code": 0,
+        "audit_exit_code": 0,
+        "lowered_functions": 31,
+        "zero_obligation_consts": 4,
+        "obligation_bearing_functions": 27,
+        "refused_functions": 0,
+        "total_obligations": 135,
+        "passed_obligations": 135,
+        "failed_obligations": 0,
+        "audited_verified_functions_count": 27,
+        "audited_verified_obligations_count": 135,
+        "functions_with_obligations": 27,
+        "audit_passed": true,
+        "check_complete": true,
+        "rung_hints_state": "incomplete",
+        "smt_rung_winner_obligations": 0,
+        "rung_winner_counts": {
+          "clip_nlinarith": 1,
+          "grind": 72
+        },
+        "verified_functions": [
+          {
+            "function": "lib.admission_core.PROP_ABI_RESTORATION",
+            "obligations": 1
+          },
+          {
+            "function": "lib.admission_core.PROP_ACCESS_SAFETY",
+            "obligations": 1
+          },
+          {
+            "function": "lib.admission_core.PROP_FINAL_MEMORY",
+            "obligations": 1
+          },
+          {
+            "function": "lib.admission_core.PROP_LEAKAGE",
+            "obligations": 1
+          },
+          {
+            "function": "lib.admission_core.PROP_RESOURCE_ACCOUNTING",
+            "obligations": 1
+          },
+          {
+            "function": "lib.admission_core.PROP_RETURN_VALUE",
+            "obligations": 1
+          },
+          {
+            "function": "lib.admission_core.PROP_SPEC_AGREEMENT",
+            "obligations": 1
+          },
+          {
+            "function": "lib.admission_core.PROP_TERMINATION",
+            "obligations": 1
+          },
+          {
+            "function": "lib.admission_core.admit_policy_decision",
+            "obligations": 14
+          },
+          {
+            "function": "lib.admission_core.check_execution_model",
+            "obligations": 5
+          },
+          {
+            "function": "lib.admission_core.check_nested_leakage_monotonicity",
+            "obligations": 8
+          },
+          {
+            "function": "lib.admission_core.check_profile_properties",
+            "obligations": 16
+          },
+          {
+            "function": "lib.admission_core.check_proof_scope",
+            "obligations": 2
+          },
+          {
+            "function": "lib.admission_core.check_proven_bound",
+            "obligations": 5
+          },
+          {
+            "function": "lib.admission_core.check_witness_leakage_coherence",
+            "obligations": 6
+          },
+          {
+            "function": "lib.admission_core.checked_bound_add_u64",
+            "obligations": 8
+          },
+          {
+            "function": "lib.admission_core.checked_bound_eval_affine",
+            "obligations": 6
+          },
+          {
+            "function": "lib.admission_core.checked_bound_mul_u64",
+            "obligations": 11
+          },
+          {
+            "function": "lib.admission_core.impl__1.clone",
+            "obligations": 1
+          },
+          {
+            "function": "lib.admission_core.impl__15.clone",
+            "obligations": 1
+          },
+          {
+            "function": "lib.admission_core.impl__22.clone",
+            "obligations": 1
+          },
+          {
+            "function": "lib.admission_core.impl__29.clone",
+            "obligations": 1
+          },
+          {
+            "function": "lib.admission_core.impl__8.clone",
+            "obligations": 1
+          },
+          {
+            "function": "lib.admission_core.lemma_nested_leakage_monotone_transitive",
+            "obligations": 1
+          },
+          {
+            "function": "lib.admission_core.lemma_release_rejects_bounded_domain",
+            "obligations": 2
+          },
+          {
+            "function": "lib.admission_core.lemma_required_props_monotone",
+            "obligations": 37
+          },
+          {
+            "function": "lib.admission_core.required_props_for_profile",
+            "obligations": 1
+          }
+        ],
+        "unverified_functions": [],
+        "refusals": [],
+        "coverage_ok": true,
+        "coverage_failures": []
+      },
+      {
+        "module": "linked_window_core",
+        "module_path": "crates/noble-pcc-elf-core/src/linked_window_core.rs",
+        "artifacts_present": true,
+        "source_counts": {
+          "spec_fns": 4,
+          "proof_fns": 1,
+          "exec_fns": 3
+        },
+        "lowering_exit_code": 0,
+        "gen_exit_code": 0,
+        "check_exit_code": 0,
+        "audit_exit_code": 0,
+        "lowered_functions": 5,
+        "zero_obligation_consts": 0,
+        "obligation_bearing_functions": 5,
+        "refused_functions": 0,
+        "total_obligations": 31,
+        "passed_obligations": 31,
+        "failed_obligations": 0,
+        "audited_verified_functions_count": 5,
+        "audited_verified_obligations_count": 31,
+        "functions_with_obligations": 5,
+        "audit_passed": true,
+        "check_complete": true,
+        "rung_hints_state": "incomplete",
+        "smt_rung_winner_obligations": 0,
+        "rung_winner_counts": {
+          "grind": 20,
+          "simp_disch_omega": 2
+        },
+        "verified_functions": [
+          {
+            "function": "lib.linked_window_core.check_composed_stack_budget",
+            "obligations": 6
+          },
+          {
+            "function": "lib.linked_window_core.check_inclusive_step_sum",
+            "obligations": 8
+          },
+          {
+            "function": "lib.linked_window_core.impl__1.clone",
+            "obligations": 1
+          },
+          {
+            "function": "lib.linked_window_core.lemma_placement_window_pointwise_subset",
+            "obligations": 1
+          },
+          {
+            "function": "lib.linked_window_core.validate_callee_placement_window",
+            "obligations": 15
+          }
+        ],
+        "unverified_functions": [],
+        "refusals": [],
+        "coverage_ok": true,
+        "coverage_failures": []
+      },
+      {
+        "module": "npkg_header_core",
+        "module_path": "crates/noble-pcc-elf-core/src/npkg_header_core.rs",
+        "artifacts_present": true,
+        "source_counts": {
+          "spec_fns": 4,
+          "proof_fns": 2,
+          "exec_fns": 3
+        },
+        "lowering_exit_code": 0,
+        "gen_exit_code": 0,
+        "check_exit_code": 0,
+        "audit_exit_code": 0,
+        "lowered_functions": 8,
+        "zero_obligation_consts": 0,
+        "obligation_bearing_functions": 8,
+        "refused_functions": 0,
+        "total_obligations": 69,
+        "passed_obligations": 69,
+        "failed_obligations": 0,
+        "audited_verified_functions_count": 8,
+        "audited_verified_obligations_count": 69,
+        "functions_with_obligations": 8,
+        "audit_passed": true,
+        "check_complete": true,
+        "rung_hints_state": "incomplete",
+        "smt_rung_winner_obligations": 0,
+        "rung_winner_counts": {
+          "grind": 21,
+          "simp_disch_omega": 5
+        },
+        "verified_functions": [
+          {
+            "function": "lib.npkg_header_core.impl__1.clone",
+            "obligations": 1
+          },
+          {
+            "function": "lib.npkg_header_core.impl__15.clone",
+            "obligations": 1
+          },
+          {
+            "function": "lib.npkg_header_core.impl__8.clone",
+            "obligations": 1
+          },
+          {
+            "function": "lib.npkg_header_core.lemma_npkg_header_geometry_contained",
+            "obligations": 3
+          },
+          {
+            "function": "lib.npkg_header_core.lemma_npkg_v2_slice_entry_contained",
+            "obligations": 3
+          },
+          {
+            "function": "lib.npkg_header_core.validate_npkg_file_sections_disjoint",
+            "obligations": 24
+          },
+          {
+            "function": "lib.npkg_header_core.validate_npkg_header_geometry",
+            "obligations": 21
+          },
+          {
+            "function": "lib.npkg_header_core.validate_npkg_v2_slice_entry",
+            "obligations": 15
+          }
+        ],
+        "unverified_functions": [],
+        "refusals": [],
+        "coverage_ok": true,
+        "coverage_failures": []
+      },
+      {
+        "module": "elf64_loader",
+        "module_path": "crates/noble-pcc-elf-core/src/elf64_loader.rs",
+        "artifacts_present": true,
+        "source_counts": {
+          "spec_fns": 19,
+          "proof_fns": 6,
+          "exec_fns": 10
+        },
+        "lowering_exit_code": 0,
+        "gen_exit_code": 0,
+        "check_exit_code": 0,
+        "audit_exit_code": 0,
+        "lowered_functions": 32,
+        "zero_obligation_consts": 13,
+        "obligation_bearing_functions": 19,
+        "refused_functions": 0,
+        "total_obligations": 214,
+        "passed_obligations": 214,
+        "failed_obligations": 0,
+        "audited_verified_functions_count": 19,
+        "audited_verified_obligations_count": 214,
+        "functions_with_obligations": 19,
+        "audit_passed": true,
+        "check_complete": true,
+        "rung_hints_state": "incomplete",
+        "smt_rung_winner_obligations": 0,
+        "rung_winner_counts": {
+          "bitvec_arith": 4,
+          "grind": 64,
+          "omega": 26,
+          "quant_saturate": 24,
+          "scalar_saturate": 1,
+          "simp_all": 2,
+          "simp_disch_omega": 1,
+          "split_ifs": 1,
+          "split_ifs_hyps": 4,
+          "subst_bits": 1
+        },
+        "verified_functions": [
+          {
+            "function": "lib.elf64_loader.checked_phdr_table_end",
+            "obligations": 2
+          },
+          {
+            "function": "lib.elf64_loader.elf_gnu_hash",
+            "obligations": 12
+          },
+          {
+            "function": "lib.elf64_loader.elf_sysv_hash",
+            "obligations": 17
+          },
+          {
+            "function": "lib.elf64_loader.find_containing_pt_load",
+            "obligations": 20
+          },
+          {
+            "function": "lib.elf64_loader.impl__16.clone",
+            "obligations": 1
+          },
+          {
+            "function": "lib.elf64_loader.impl__2.clone",
+            "obligations": 1
+          },
+          {
+            "function": "lib.elf64_loader.impl__9.clone",
+            "obligations": 1
+          },
+          {
+            "function": "lib.elf64_loader.lemma_page_div_monotone",
+            "obligations": 1
+          },
+          {
+            "function": "lib.elf64_loader.lemma_sysv_hash_top_nibble_zero",
+            "obligations": 4
+          },
+          {
+            "function": "lib.elf64_loader.lemma_u16_le_bits_eq_arith",
+            "obligations": 3
+          },
+          {
+            "function": "lib.elf64_loader.lemma_u32_le_bits_eq_arith",
+            "obligations": 3
+          },
+          {
+            "function": "lib.elf64_loader.lemma_u64_le_bits_eq_arith",
+            "obligations": 3
+          },
+          {
+            "function": "lib.elf64_loader.lemma_zero_top_nibble",
+            "obligations": 3
+          },
+          {
+            "function": "lib.elf64_loader.parse_elf64_header",
+            "obligations": 33
+          },
+          {
+            "function": "lib.elf64_loader.read_u16_le",
+            "obligations": 7
+          },
+          {
+            "function": "lib.elf64_loader.read_u32_le",
+            "obligations": 11
+          },
+          {
+            "function": "lib.elf64_loader.read_u64_le",
+            "obligations": 19
+          },
+          {
+            "function": "lib.elf64_loader.validate_pt_load_geometry",
+            "obligations": 42
+          },
+          {
+            "function": "lib.elf64_loader.validate_pvh_physical_placement",
+            "obligations": 31
+          }
+        ],
+        "unverified_functions": [],
+        "refusals": [],
+        "coverage_ok": true,
+        "coverage_failures": []
+      },
+      {
+        "module": "extent_math",
+        "module_path": "crates/noble-pcc-elf-core/src/extent_math.rs",
+        "artifacts_present": true,
+        "source_counts": {
+          "spec_fns": 9,
+          "proof_fns": 8,
+          "exec_fns": 11
+        },
+        "lowering_exit_code": 0,
+        "gen_exit_code": 0,
+        "check_exit_code": 0,
+        "audit_exit_code": 0,
+        "lowered_functions": 23,
+        "zero_obligation_consts": 1,
+        "obligation_bearing_functions": 22,
+        "refused_functions": 0,
+        "total_obligations": 145,
+        "passed_obligations": 145,
+        "failed_obligations": 0,
+        "audited_verified_functions_count": 22,
+        "audited_verified_obligations_count": 145,
+        "functions_with_obligations": 22,
+        "audit_passed": true,
+        "check_complete": true,
+        "rung_hints_state": "incomplete",
+        "smt_rung_winner_obligations": 0,
+        "rung_winner_counts": {
+          "datatype_cases": 2,
+          "grind": 54,
+          "quant_saturate": 4,
+          "simp_disch_omega": 1,
+          "split_ifs_hyps": 1
+        },
+        "verified_functions": [
+          {
+            "function": "lib.extent_math.MAX_ADMISSIBLE_UNBOUNDED_LEN",
+            "obligations": 1
+          },
+          {
+            "function": "lib.extent_math.check_ptr_nonnull_aligned_nowrap",
+            "obligations": 9
+          },
+          {
+            "function": "lib.extent_math.check_three_region_call_geometry",
+            "obligations": 32
+          },
+          {
+            "function": "lib.extent_math.checked_const_access_end_bytes",
+            "obligations": 10
+          },
+          {
+            "function": "lib.extent_math.checked_loop_iter_extent_bytes",
+            "obligations": 17
+          },
+          {
+            "function": "lib.extent_math.checked_monotone_loop_acc_extent_bytes",
+            "obligations": 4
+          },
+          {
+            "function": "lib.extent_math.checked_mul_stride_to_u64",
+            "obligations": 4
+          },
+          {
+            "function": "lib.extent_math.checked_nonnegative_i64",
+            "obligations": 2
+          },
+          {
+            "function": "lib.extent_math.checked_stack_arena_range",
+            "obligations": 10
+          },
+          {
+            "function": "lib.extent_math.half_open_ranges_disjoint",
+            "obligations": 3
+          },
+          {
+            "function": "lib.extent_math.impl__1.clone",
+            "obligations": 1
+          },
+          {
+            "function": "lib.extent_math.impl__8.clone",
+            "obligations": 1
+          },
+          {
+            "function": "lib.extent_math.is_valid_pow2_align",
+            "obligations": 3
+          },
+          {
+            "function": "lib.extent_math.lemma_half_open_disjoint_iff",
+            "obligations": 3
+          },
+          {
+            "function": "lib.extent_math.lemma_loop_iter_exact_bound",
+            "obligations": 4
+          },
+          {
+            "function": "lib.extent_math.lemma_monotone_acc_le_step",
+            "obligations": 5
+          },
+          {
+            "function": "lib.extent_math.lemma_monotone_loop_acc_exact_bound",
+            "obligations": 7
+          },
+          {
+            "function": "lib.extent_math.lemma_standard_pow2_aligns_valid",
+            "obligations": 15
+          },
+          {
+            "function": "lib.extent_math.lemma_three_region_valid_implies_pointwise_safety",
+            "obligations": 2
+          },
+          {
+            "function": "lib.extent_math.lemma_u128_stride_mul_no_overflow",
+            "obligations": 4
+          },
+          {
+            "function": "lib.extent_math.lemma_unbounded_constants_exact",
+            "obligations": 7
+          },
+          {
+            "function": "lib.extent_math.sum3_u64_to_u128",
+            "obligations": 1
+          }
+        ],
+        "unverified_functions": [],
+        "refusals": [],
+        "coverage_ok": true,
+        "coverage_failures": []
+      },
+      {
+        "module": "interval_math",
+        "module_path": "crates/noble-pcc-elf-core/src/interval_math.rs",
+        "artifacts_present": true,
+        "source_counts": {
+          "spec_fns": 9,
+          "proof_fns": 8,
+          "exec_fns": 9
+        },
+        "lowering_exit_code": 0,
+        "gen_exit_code": 0,
+        "check_exit_code": 0,
+        "audit_exit_code": 0,
+        "lowered_functions": 19,
+        "zero_obligation_consts": 0,
+        "obligation_bearing_functions": 19,
+        "refused_functions": 0,
+        "total_obligations": 291,
+        "passed_obligations": 291,
+        "failed_obligations": 0,
+        "audited_verified_functions_count": 19,
+        "audited_verified_obligations_count": 291,
+        "functions_with_obligations": 19,
+        "audit_passed": true,
+        "check_complete": true,
+        "rung_hints_state": "incomplete",
+        "smt_rung_winner_obligations": 0,
+        "rung_winner_counts": {
+          "datatype_cases": 1,
+          "grind": 94,
+          "omega": 3,
+          "quant_saturate": 80,
+          "simp_disch_omega": 10
+        },
+        "verified_functions": [
+          {
+            "function": "lib.interval_math.check_monotonic_unverified_gate",
+            "obligations": 1
+          },
+          {
+            "function": "lib.interval_math.compute_unverified_exec_bytes",
+            "obligations": 1
+          },
+          {
+            "function": "lib.interval_math.ensure_ranges_disjoint",
+            "obligations": 1
+          },
+          {
+            "function": "lib.interval_math.impl__1.clone",
+            "obligations": 1
+          },
+          {
+            "function": "lib.interval_math.impl__8.clone",
+            "obligations": 1
+          },
+          {
+            "function": "lib.interval_math.interval_contained_in_canonical",
+            "obligations": 40
+          },
+          {
+            "function": "lib.interval_math.lemma_canonical_interval_containment_equiv",
+            "obligations": 13
+          },
+          {
+            "function": "lib.interval_math.lemma_canonical_pairwise_separated",
+            "obligations": 4
+          },
+          {
+            "function": "lib.interval_math.lemma_canonical_pairwise_separated_pair",
+            "obligations": 7
+          },
+          {
+            "function": "lib.interval_math.lemma_canonical_sum_bounded",
+            "obligations": 21
+          },
+          {
+            "function": "lib.interval_math.lemma_merge_step_disjoint",
+            "obligations": 29
+          },
+          {
+            "function": "lib.interval_math.lemma_merge_step_overlap",
+            "obligations": 39
+          },
+          {
+            "function": "lib.interval_math.lemma_sorted_lo_monotonic",
+            "obligations": 5
+          },
+          {
+            "function": "lib.interval_math.lemma_unverified_monotonic",
+            "obligations": 2
+          },
+          {
+            "function": "lib.interval_math.merge_sorted_intervals_in_place",
+            "obligations": 69
+          },
+          {
+            "function": "lib.interval_math.point_in_canonical",
+            "obligations": 25
+          },
+          {
+            "function": "lib.interval_math.range_end_checked",
+            "obligations": 1
+          },
+          {
+            "function": "lib.interval_math.ranges_disjoint_checked",
+            "obligations": 4
+          },
+          {
+            "function": "lib.interval_math.validate_canonical_intervals",
+            "obligations": 27
+          }
+        ],
+        "unverified_functions": [],
+        "refusals": [],
+        "coverage_ok": true,
+        "coverage_failures": []
+      }
+    ]
+  },
+  "full_core_run": {
+    "schema": "noble-vermilion-core-probe/v3",
+    "status": "fully_verified_lean4_kernel_checked",
+    "all_target_modules_fully_verified": true,
+    "module_roster": {
+      "expected": [
+        "admission_core",
+        "linked_window_core",
+        "npkg_header_core",
+        "elf64_loader",
+        "extent_math",
+        "interval_math",
+        "ca_fs",
+        "cap_arena",
+        "linear_ring",
+        "mesh_proto",
+        "sip_loader"
+      ],
+      "reported": [
+        "admission_core",
+        "linked_window_core",
+        "npkg_header_core",
+        "elf64_loader",
+        "extent_math",
+        "interval_math",
+        "ca_fs",
+        "cap_arena",
+        "linear_ring",
+        "mesh_proto",
+        "sip_loader"
+      ],
+      "missing": [],
+      "unexpected": [],
+      "duplicates": [],
+      "complete": true
+    },
+    "audit_passed": true,
+    "permitted_axioms": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ],
+    "z3_used_for_lean_verified_obligations": null,
+    "lean_verified_obligation_solver_provenance": {
+      "status": "unknown",
+      "allowed_statuses": [
+        "measured_no_smt_discharge",
+        "measured_smt_discharge",
+        "unknown"
+      ],
+      "measurement": "vermilion.vrml_check.rung_hints",
+      "measurement_path": ".vermilion/rung-hints.json",
+      "smt_rung_winner_obligations": 0,
+      "rung_winner_counts": {
+        "bitvec_arith": 32,
+        "bitvec_bitwise": 13,
+        "clip_nlinarith": 1,
+        "datatype_cases": 20,
+        "grind": 690,
+        "omega": 54,
+        "quant_saturate": 158,
+        "scalar_saturate": 1,
+        "simp_all": 14,
+        "simp_disch_omega": 40,
+        "simp_omega": 6,
+        "split_ifs": 10,
+        "split_ifs_hyps": 17,
+        "subst_bits": 2
+      },
+      "modules_measured": [],
+      "modules_unmeasured": [
+        "admission_core",
+        "linked_window_core",
+        "npkg_header_core",
+        "elf64_loader",
+        "extent_math",
+        "interval_math",
+        "ca_fs",
+        "cap_arena",
+        "linear_ring",
+        "mesh_proto",
+        "sip_loader"
+      ],
+      "limitations": "vrml_check records only the rung that discharged each verified obligation. A non-winning smt attempt is not observed, so this report never claims that Z3/cvc5 was unused; `smt (trust := false)` proofs are kernel-rechecked and no solver-trust claim is made."
+    },
+    "vermilion_toolchain": {
+      "discovered_layout": "explicit-root",
+      "toolchain_ready": true,
+      "expected_vermilion_rev": "e73578c7cc307cfd333f506ac2b0ab063e3bdd3a",
+      "observed_vermilion_rev": "e73578c7cc307cfd333f506ac2b0ab063e3bdd3a",
+      "revision_verified": true,
+      "allow_unpinned_vermilion": false,
+      "budgets": {
+        "rung_budget": 5000,
+        "saturate_budget": 160000,
+        "smt_budget": 2000,
+        "smt_timeout_secs": 2
+      }
+    },
+    "whole_crate_lowering": {
+      "frontend_exit_code": 0,
+      "lowering_exit_code": 0,
+      "lowered_functions": 372,
+      "refused_functions": 0
+    },
+    "target_summary": {
+      "target_modules": 11,
+      "modules_coverage_ok": 11,
+      "modules_coverage_failed": 0,
+      "lowered_functions": 270,
+      "zero_obligation_consts": 36,
+      "obligation_bearing_functions": 234,
+      "refused_functions": 0,
+      "functions_with_obligations": 234,
+      "total_obligations": 2353,
+      "passed_obligations": 2353,
+      "failed_obligations": 0,
+      "audited_verified_functions_count": 234,
+      "audited_verified_obligations_count": 2353
+    },
+    "modules": [
+      {
+        "module": "admission_core",
+        "module_path": "crates/noble-pcc-elf-core/src/admission_core.rs",
+        "artifacts_present": true,
+        "source_counts": {
+          "spec_fns": 11,
+          "proof_fns": 3,
+          "exec_fns": 11
+        },
+        "lowering_exit_code": 0,
+        "gen_exit_code": 0,
+        "check_exit_code": 0,
+        "audit_exit_code": 0,
+        "lowered_functions": 31,
+        "zero_obligation_consts": 4,
+        "obligation_bearing_functions": 27,
+        "refused_functions": 0,
+        "total_obligations": 135,
+        "passed_obligations": 135,
+        "failed_obligations": 0,
+        "audited_verified_functions_count": 27,
+        "audited_verified_obligations_count": 135,
+        "functions_with_obligations": 27,
+        "audit_passed": true,
+        "check_complete": true,
+        "rung_hints_state": "incomplete",
+        "smt_rung_winner_obligations": 0,
+        "rung_winner_counts": {
+          "clip_nlinarith": 1,
+          "grind": 72
+        },
+        "verified_functions": [
+          {
+            "function": "lib.admission_core.PROP_ABI_RESTORATION",
+            "obligations": 1
+          },
+          {
+            "function": "lib.admission_core.PROP_ACCESS_SAFETY",
+            "obligations": 1
+          },
+          {
+            "function": "lib.admission_core.PROP_FINAL_MEMORY",
+            "obligations": 1
+          },
+          {
+            "function": "lib.admission_core.PROP_LEAKAGE",
+            "obligations": 1
+          },
+          {
+            "function": "lib.admission_core.PROP_RESOURCE_ACCOUNTING",
+            "obligations": 1
+          },
+          {
+            "function": "lib.admission_core.PROP_RETURN_VALUE",
+            "obligations": 1
+          },
+          {
+            "function": "lib.admission_core.PROP_SPEC_AGREEMENT",
+            "obligations": 1
+          },
+          {
+            "function": "lib.admission_core.PROP_TERMINATION",
+            "obligations": 1
+          },
+          {
+            "function": "lib.admission_core.admit_policy_decision",
+            "obligations": 14
+          },
+          {
+            "function": "lib.admission_core.check_execution_model",
+            "obligations": 5
+          },
+          {
+            "function": "lib.admission_core.check_nested_leakage_monotonicity",
+            "obligations": 8
+          },
+          {
+            "function": "lib.admission_core.check_profile_properties",
+            "obligations": 16
+          },
+          {
+            "function": "lib.admission_core.check_proof_scope",
+            "obligations": 2
+          },
+          {
+            "function": "lib.admission_core.check_proven_bound",
+            "obligations": 5
+          },
+          {
+            "function": "lib.admission_core.check_witness_leakage_coherence",
+            "obligations": 6
+          },
+          {
+            "function": "lib.admission_core.checked_bound_add_u64",
+            "obligations": 8
+          },
+          {
+            "function": "lib.admission_core.checked_bound_eval_affine",
+            "obligations": 6
+          },
+          {
+            "function": "lib.admission_core.checked_bound_mul_u64",
+            "obligations": 11
+          },
+          {
+            "function": "lib.admission_core.impl__1.clone",
+            "obligations": 1
+          },
+          {
+            "function": "lib.admission_core.impl__15.clone",
+            "obligations": 1
+          },
+          {
+            "function": "lib.admission_core.impl__22.clone",
+            "obligations": 1
+          },
+          {
+            "function": "lib.admission_core.impl__29.clone",
+            "obligations": 1
+          },
+          {
+            "function": "lib.admission_core.impl__8.clone",
+            "obligations": 1
+          },
+          {
+            "function": "lib.admission_core.lemma_nested_leakage_monotone_transitive",
+            "obligations": 1
+          },
+          {
+            "function": "lib.admission_core.lemma_release_rejects_bounded_domain",
+            "obligations": 2
+          },
+          {
+            "function": "lib.admission_core.lemma_required_props_monotone",
+            "obligations": 37
+          },
+          {
+            "function": "lib.admission_core.required_props_for_profile",
+            "obligations": 1
+          }
+        ],
+        "unverified_functions": [],
+        "refusals": [],
+        "coverage_ok": true,
+        "coverage_failures": []
+      },
+      {
+        "module": "linked_window_core",
+        "module_path": "crates/noble-pcc-elf-core/src/linked_window_core.rs",
+        "artifacts_present": true,
+        "source_counts": {
+          "spec_fns": 4,
+          "proof_fns": 1,
+          "exec_fns": 3
+        },
+        "lowering_exit_code": 0,
+        "gen_exit_code": 0,
+        "check_exit_code": 0,
+        "audit_exit_code": 0,
+        "lowered_functions": 5,
+        "zero_obligation_consts": 0,
+        "obligation_bearing_functions": 5,
+        "refused_functions": 0,
+        "total_obligations": 31,
+        "passed_obligations": 31,
+        "failed_obligations": 0,
+        "audited_verified_functions_count": 5,
+        "audited_verified_obligations_count": 31,
+        "functions_with_obligations": 5,
+        "audit_passed": true,
+        "check_complete": true,
+        "rung_hints_state": "incomplete",
+        "smt_rung_winner_obligations": 0,
+        "rung_winner_counts": {
+          "grind": 20,
+          "simp_disch_omega": 2
+        },
+        "verified_functions": [
+          {
+            "function": "lib.linked_window_core.check_composed_stack_budget",
+            "obligations": 6
+          },
+          {
+            "function": "lib.linked_window_core.check_inclusive_step_sum",
+            "obligations": 8
+          },
+          {
+            "function": "lib.linked_window_core.impl__1.clone",
+            "obligations": 1
+          },
+          {
+            "function": "lib.linked_window_core.lemma_placement_window_pointwise_subset",
+            "obligations": 1
+          },
+          {
+            "function": "lib.linked_window_core.validate_callee_placement_window",
+            "obligations": 15
+          }
+        ],
+        "unverified_functions": [],
+        "refusals": [],
+        "coverage_ok": true,
+        "coverage_failures": []
+      },
+      {
+        "module": "npkg_header_core",
+        "module_path": "crates/noble-pcc-elf-core/src/npkg_header_core.rs",
+        "artifacts_present": true,
+        "source_counts": {
+          "spec_fns": 4,
+          "proof_fns": 2,
+          "exec_fns": 3
+        },
+        "lowering_exit_code": 0,
+        "gen_exit_code": 0,
+        "check_exit_code": 0,
+        "audit_exit_code": 0,
+        "lowered_functions": 8,
+        "zero_obligation_consts": 0,
+        "obligation_bearing_functions": 8,
+        "refused_functions": 0,
+        "total_obligations": 69,
+        "passed_obligations": 69,
+        "failed_obligations": 0,
+        "audited_verified_functions_count": 8,
+        "audited_verified_obligations_count": 69,
+        "functions_with_obligations": 8,
+        "audit_passed": true,
+        "check_complete": true,
+        "rung_hints_state": "incomplete",
+        "smt_rung_winner_obligations": 0,
+        "rung_winner_counts": {
+          "grind": 21,
+          "simp_disch_omega": 5
+        },
+        "verified_functions": [
+          {
+            "function": "lib.npkg_header_core.impl__1.clone",
+            "obligations": 1
+          },
+          {
+            "function": "lib.npkg_header_core.impl__15.clone",
+            "obligations": 1
+          },
+          {
+            "function": "lib.npkg_header_core.impl__8.clone",
+            "obligations": 1
+          },
+          {
+            "function": "lib.npkg_header_core.lemma_npkg_header_geometry_contained",
+            "obligations": 3
+          },
+          {
+            "function": "lib.npkg_header_core.lemma_npkg_v2_slice_entry_contained",
+            "obligations": 3
+          },
+          {
+            "function": "lib.npkg_header_core.validate_npkg_file_sections_disjoint",
+            "obligations": 24
+          },
+          {
+            "function": "lib.npkg_header_core.validate_npkg_header_geometry",
+            "obligations": 21
+          },
+          {
+            "function": "lib.npkg_header_core.validate_npkg_v2_slice_entry",
+            "obligations": 15
+          }
+        ],
+        "unverified_functions": [],
+        "refusals": [],
+        "coverage_ok": true,
+        "coverage_failures": []
+      },
+      {
+        "module": "elf64_loader",
+        "module_path": "crates/noble-pcc-elf-core/src/elf64_loader.rs",
+        "artifacts_present": true,
+        "source_counts": {
+          "spec_fns": 19,
+          "proof_fns": 6,
+          "exec_fns": 10
+        },
+        "lowering_exit_code": 0,
+        "gen_exit_code": 0,
+        "check_exit_code": 0,
+        "audit_exit_code": 0,
+        "lowered_functions": 32,
+        "zero_obligation_consts": 13,
+        "obligation_bearing_functions": 19,
+        "refused_functions": 0,
+        "total_obligations": 214,
+        "passed_obligations": 214,
+        "failed_obligations": 0,
+        "audited_verified_functions_count": 19,
+        "audited_verified_obligations_count": 214,
+        "functions_with_obligations": 19,
+        "audit_passed": true,
+        "check_complete": true,
+        "rung_hints_state": "incomplete",
+        "smt_rung_winner_obligations": 0,
+        "rung_winner_counts": {
+          "bitvec_arith": 4,
+          "grind": 64,
+          "omega": 26,
+          "quant_saturate": 24,
+          "scalar_saturate": 1,
+          "simp_all": 2,
+          "simp_disch_omega": 1,
+          "split_ifs": 1,
+          "split_ifs_hyps": 4,
+          "subst_bits": 1
+        },
+        "verified_functions": [
+          {
+            "function": "lib.elf64_loader.checked_phdr_table_end",
+            "obligations": 2
+          },
+          {
+            "function": "lib.elf64_loader.elf_gnu_hash",
+            "obligations": 12
+          },
+          {
+            "function": "lib.elf64_loader.elf_sysv_hash",
+            "obligations": 17
+          },
+          {
+            "function": "lib.elf64_loader.find_containing_pt_load",
+            "obligations": 20
+          },
+          {
+            "function": "lib.elf64_loader.impl__16.clone",
+            "obligations": 1
+          },
+          {
+            "function": "lib.elf64_loader.impl__2.clone",
+            "obligations": 1
+          },
+          {
+            "function": "lib.elf64_loader.impl__9.clone",
+            "obligations": 1
+          },
+          {
+            "function": "lib.elf64_loader.lemma_page_div_monotone",
+            "obligations": 1
+          },
+          {
+            "function": "lib.elf64_loader.lemma_sysv_hash_top_nibble_zero",
+            "obligations": 4
+          },
+          {
+            "function": "lib.elf64_loader.lemma_u16_le_bits_eq_arith",
+            "obligations": 3
+          },
+          {
+            "function": "lib.elf64_loader.lemma_u32_le_bits_eq_arith",
+            "obligations": 3
+          },
+          {
+            "function": "lib.elf64_loader.lemma_u64_le_bits_eq_arith",
+            "obligations": 3
+          },
+          {
+            "function": "lib.elf64_loader.lemma_zero_top_nibble",
+            "obligations": 3
+          },
+          {
+            "function": "lib.elf64_loader.parse_elf64_header",
+            "obligations": 33
+          },
+          {
+            "function": "lib.elf64_loader.read_u16_le",
+            "obligations": 7
+          },
+          {
+            "function": "lib.elf64_loader.read_u32_le",
+            "obligations": 11
+          },
+          {
+            "function": "lib.elf64_loader.read_u64_le",
+            "obligations": 19
+          },
+          {
+            "function": "lib.elf64_loader.validate_pt_load_geometry",
+            "obligations": 42
+          },
+          {
+            "function": "lib.elf64_loader.validate_pvh_physical_placement",
+            "obligations": 31
+          }
+        ],
+        "unverified_functions": [],
+        "refusals": [],
+        "coverage_ok": true,
+        "coverage_failures": []
+      },
+      {
+        "module": "extent_math",
+        "module_path": "crates/noble-pcc-elf-core/src/extent_math.rs",
+        "artifacts_present": true,
+        "source_counts": {
+          "spec_fns": 9,
+          "proof_fns": 8,
+          "exec_fns": 11
+        },
+        "lowering_exit_code": 0,
+        "gen_exit_code": 0,
+        "check_exit_code": 0,
+        "audit_exit_code": 0,
+        "lowered_functions": 23,
+        "zero_obligation_consts": 1,
+        "obligation_bearing_functions": 22,
+        "refused_functions": 0,
+        "total_obligations": 145,
+        "passed_obligations": 145,
+        "failed_obligations": 0,
+        "audited_verified_functions_count": 22,
+        "audited_verified_obligations_count": 145,
+        "functions_with_obligations": 22,
+        "audit_passed": true,
+        "check_complete": true,
+        "rung_hints_state": "incomplete",
+        "smt_rung_winner_obligations": 0,
+        "rung_winner_counts": {
+          "datatype_cases": 2,
+          "grind": 54,
+          "quant_saturate": 4,
+          "simp_disch_omega": 1,
+          "split_ifs_hyps": 1
+        },
+        "verified_functions": [
+          {
+            "function": "lib.extent_math.MAX_ADMISSIBLE_UNBOUNDED_LEN",
+            "obligations": 1
+          },
+          {
+            "function": "lib.extent_math.check_ptr_nonnull_aligned_nowrap",
+            "obligations": 9
+          },
+          {
+            "function": "lib.extent_math.check_three_region_call_geometry",
+            "obligations": 32
+          },
+          {
+            "function": "lib.extent_math.checked_const_access_end_bytes",
+            "obligations": 10
+          },
+          {
+            "function": "lib.extent_math.checked_loop_iter_extent_bytes",
+            "obligations": 17
+          },
+          {
+            "function": "lib.extent_math.checked_monotone_loop_acc_extent_bytes",
+            "obligations": 4
+          },
+          {
+            "function": "lib.extent_math.checked_mul_stride_to_u64",
+            "obligations": 4
+          },
+          {
+            "function": "lib.extent_math.checked_nonnegative_i64",
+            "obligations": 2
+          },
+          {
+            "function": "lib.extent_math.checked_stack_arena_range",
+            "obligations": 10
+          },
+          {
+            "function": "lib.extent_math.half_open_ranges_disjoint",
+            "obligations": 3
+          },
+          {
+            "function": "lib.extent_math.impl__1.clone",
+            "obligations": 1
+          },
+          {
+            "function": "lib.extent_math.impl__8.clone",
+            "obligations": 1
+          },
+          {
+            "function": "lib.extent_math.is_valid_pow2_align",
+            "obligations": 3
+          },
+          {
+            "function": "lib.extent_math.lemma_half_open_disjoint_iff",
+            "obligations": 3
+          },
+          {
+            "function": "lib.extent_math.lemma_loop_iter_exact_bound",
+            "obligations": 4
+          },
+          {
+            "function": "lib.extent_math.lemma_monotone_acc_le_step",
+            "obligations": 5
+          },
+          {
+            "function": "lib.extent_math.lemma_monotone_loop_acc_exact_bound",
+            "obligations": 7
+          },
+          {
+            "function": "lib.extent_math.lemma_standard_pow2_aligns_valid",
+            "obligations": 15
+          },
+          {
+            "function": "lib.extent_math.lemma_three_region_valid_implies_pointwise_safety",
+            "obligations": 2
+          },
+          {
+            "function": "lib.extent_math.lemma_u128_stride_mul_no_overflow",
+            "obligations": 4
+          },
+          {
+            "function": "lib.extent_math.lemma_unbounded_constants_exact",
+            "obligations": 7
+          },
+          {
+            "function": "lib.extent_math.sum3_u64_to_u128",
+            "obligations": 1
+          }
+        ],
+        "unverified_functions": [],
+        "refusals": [],
+        "coverage_ok": true,
+        "coverage_failures": []
+      },
+      {
+        "module": "interval_math",
+        "module_path": "crates/noble-pcc-elf-core/src/interval_math.rs",
+        "artifacts_present": true,
+        "source_counts": {
+          "spec_fns": 9,
+          "proof_fns": 8,
+          "exec_fns": 9
+        },
+        "lowering_exit_code": 0,
+        "gen_exit_code": 0,
+        "check_exit_code": 0,
+        "audit_exit_code": 0,
+        "lowered_functions": 19,
+        "zero_obligation_consts": 0,
+        "obligation_bearing_functions": 19,
+        "refused_functions": 0,
+        "total_obligations": 291,
+        "passed_obligations": 291,
+        "failed_obligations": 0,
+        "audited_verified_functions_count": 19,
+        "audited_verified_obligations_count": 291,
+        "functions_with_obligations": 19,
+        "audit_passed": true,
+        "check_complete": true,
+        "rung_hints_state": "incomplete",
+        "smt_rung_winner_obligations": 0,
+        "rung_winner_counts": {
+          "datatype_cases": 1,
+          "grind": 94,
+          "omega": 3,
+          "quant_saturate": 80,
+          "simp_disch_omega": 10
+        },
+        "verified_functions": [
+          {
+            "function": "lib.interval_math.check_monotonic_unverified_gate",
+            "obligations": 1
+          },
+          {
+            "function": "lib.interval_math.compute_unverified_exec_bytes",
+            "obligations": 1
+          },
+          {
+            "function": "lib.interval_math.ensure_ranges_disjoint",
+            "obligations": 1
+          },
+          {
+            "function": "lib.interval_math.impl__1.clone",
+            "obligations": 1
+          },
+          {
+            "function": "lib.interval_math.impl__8.clone",
+            "obligations": 1
+          },
+          {
+            "function": "lib.interval_math.interval_contained_in_canonical",
+            "obligations": 40
+          },
+          {
+            "function": "lib.interval_math.lemma_canonical_interval_containment_equiv",
+            "obligations": 13
+          },
+          {
+            "function": "lib.interval_math.lemma_canonical_pairwise_separated",
+            "obligations": 4
+          },
+          {
+            "function": "lib.interval_math.lemma_canonical_pairwise_separated_pair",
+            "obligations": 7
+          },
+          {
+            "function": "lib.interval_math.lemma_canonical_sum_bounded",
+            "obligations": 21
+          },
+          {
+            "function": "lib.interval_math.lemma_merge_step_disjoint",
+            "obligations": 29
+          },
+          {
+            "function": "lib.interval_math.lemma_merge_step_overlap",
+            "obligations": 39
+          },
+          {
+            "function": "lib.interval_math.lemma_sorted_lo_monotonic",
+            "obligations": 5
+          },
+          {
+            "function": "lib.interval_math.lemma_unverified_monotonic",
+            "obligations": 2
+          },
+          {
+            "function": "lib.interval_math.merge_sorted_intervals_in_place",
+            "obligations": 69
+          },
+          {
+            "function": "lib.interval_math.point_in_canonical",
+            "obligations": 25
+          },
+          {
+            "function": "lib.interval_math.range_end_checked",
+            "obligations": 1
+          },
+          {
+            "function": "lib.interval_math.ranges_disjoint_checked",
+            "obligations": 4
+          },
+          {
+            "function": "lib.interval_math.validate_canonical_intervals",
+            "obligations": 27
+          }
+        ],
+        "unverified_functions": [],
+        "refusals": [],
+        "coverage_ok": true,
+        "coverage_failures": []
+      },
+      {
+        "module": "ca_fs",
+        "module_path": "crates/noble-pcc-core/src/ca_fs.rs",
+        "artifacts_present": true,
+        "source_counts": {
+          "spec_fns": 6,
+          "proof_fns": 4,
+          "exec_fns": 5
+        },
+        "lowering_exit_code": 0,
+        "gen_exit_code": 0,
+        "check_exit_code": 0,
+        "audit_exit_code": 0,
+        "lowered_functions": 18,
+        "zero_obligation_consts": 6,
+        "obligation_bearing_functions": 12,
+        "refused_functions": 0,
+        "total_obligations": 131,
+        "passed_obligations": 131,
+        "failed_obligations": 0,
+        "audited_verified_functions_count": 12,
+        "audited_verified_obligations_count": 131,
+        "functions_with_obligations": 12,
+        "audit_passed": true,
+        "check_complete": true,
+        "rung_hints_state": "incomplete",
+        "smt_rung_winner_obligations": 0,
+        "rung_winner_counts": {
+          "datatype_cases": 1,
+          "grind": 31,
+          "omega": 1,
+          "quant_saturate": 10,
+          "simp_disch_omega": 10,
+          "split_ifs_hyps": 1
+        },
+        "verified_functions": [
+          {
+            "function": "lib.ca_fs.blocks_for_bytes",
+            "obligations": 7
+          },
+          {
+            "function": "lib.ca_fs.impl__1.clone",
+            "obligations": 1
+          },
+          {
+            "function": "lib.ca_fs.impl__15.clone",
+            "obligations": 1
+          },
+          {
+            "function": "lib.ca_fs.impl__8.clone",
+            "obligations": 1
+          },
+          {
+            "function": "lib.ca_fs.lemma_append_disjoint_from_committed",
+            "obligations": 24
+          },
+          {
+            "function": "lib.ca_fs.lemma_extent_monotone_sb",
+            "obligations": 3
+          },
+          {
+            "function": "lib.ca_fs.lemma_valid_cafs_extents_at_one",
+            "obligations": 1
+          },
+          {
+            "function": "lib.ca_fs.lemma_valid_cafs_extents_at_pair",
+            "obligations": 1
+          },
+          {
+            "function": "lib.ca_fs.plan_append_extent",
+            "obligations": 5
+          },
+          {
+            "function": "lib.ca_fs.validate_cafs_extents",
+            "obligations": 63
+          },
+          {
+            "function": "lib.ca_fs.validate_single_cafs_extent",
+            "obligations": 14
+          },
+          {
+            "function": "lib.ca_fs.validate_superblock",
+            "obligations": 10
+          }
+        ],
+        "unverified_functions": [],
+        "refusals": [],
+        "coverage_ok": true,
+        "coverage_failures": []
+      },
+      {
+        "module": "cap_arena",
+        "module_path": "crates/noble-pcc-core/src/cap_arena.rs",
+        "artifacts_present": true,
+        "source_counts": {
+          "spec_fns": 8,
+          "proof_fns": 13,
+          "exec_fns": 12
+        },
+        "lowering_exit_code": 0,
+        "gen_exit_code": 0,
+        "check_exit_code": 0,
+        "audit_exit_code": 0,
+        "lowered_functions": 41,
+        "zero_obligation_consts": 2,
+        "obligation_bearing_functions": 39,
+        "refused_functions": 0,
+        "total_obligations": 410,
+        "passed_obligations": 410,
+        "failed_obligations": 0,
+        "audited_verified_functions_count": 39,
+        "audited_verified_obligations_count": 410,
+        "functions_with_obligations": 39,
+        "audit_passed": true,
+        "check_complete": true,
+        "rung_hints_state": "incomplete",
+        "smt_rung_winner_obligations": 0,
+        "rung_winner_counts": {
+          "bitvec_arith": 14,
+          "bitvec_bitwise": 8,
+          "datatype_cases": 1,
+          "grind": 102,
+          "omega": 22,
+          "quant_saturate": 10,
+          "simp_all": 6,
+          "simp_disch_omega": 6,
+          "simp_omega": 3,
+          "split_ifs": 3
+        },
+        "verified_functions": [
+          {
+            "function": "lib.cap_arena.ARENA_FLAG_EXEC",
+            "obligations": 1
+          },
+          {
+            "function": "lib.cap_arena.ARENA_FLAG_READ",
+            "obligations": 1
+          },
+          {
+            "function": "lib.cap_arena.ARENA_FLAG_WRITE",
+            "obligations": 1
+          },
+          {
+            "function": "lib.cap_arena.CAP_RIGHT_DELEGATE",
+            "obligations": 1
+          },
+          {
+            "function": "lib.cap_arena.CAP_RIGHT_EXEC",
+            "obligations": 1
+          },
+          {
+            "function": "lib.cap_arena.CAP_RIGHT_READ",
+            "obligations": 1
+          },
+          {
+            "function": "lib.cap_arena.CAP_RIGHT_SCHEME_BIND",
+            "obligations": 1
+          },
+          {
+            "function": "lib.cap_arena.CAP_RIGHT_WRITE",
+            "obligations": 1
+          },
+          {
+            "function": "lib.cap_arena.attenuate_delegate_rights",
+            "obligations": 5
+          },
+          {
+            "function": "lib.cap_arena.attenuate_rights",
+            "obligations": 6
+          },
+          {
+            "function": "lib.cap_arena.checked_inc_gen",
+            "obligations": 1
+          },
+          {
+            "function": "lib.cap_arena.checked_slot_u16",
+            "obligations": 1
+          },
+          {
+            "function": "lib.cap_arena.delegate_cap_handle",
+            "obligations": 72
+          },
+          {
+            "function": "lib.cap_arena.impl__1.clone",
+            "obligations": 1
+          },
+          {
+            "function": "lib.cap_arena.impl__15.clone",
+            "obligations": 1
+          },
+          {
+            "function": "lib.cap_arena.impl__22.clone",
+            "obligations": 1
+          },
+          {
+            "function": "lib.cap_arena.impl__29.clone",
+            "obligations": 1
+          },
+          {
+            "function": "lib.cap_arena.impl__36.clone",
+            "obligations": 1
+          },
+          {
+            "function": "lib.cap_arena.impl__8.clone",
+            "obligations": 1
+          },
+          {
+            "function": "lib.cap_arena.lemma_attenuate_rights_monotone",
+            "obligations": 9
+          },
+          {
+            "function": "lib.cap_arena.lemma_cap_right_constants_exact",
+            "obligations": 22
+          },
+          {
+            "function": "lib.cap_arena.lemma_count_arenas_nonneg",
+            "obligations": 2
+          },
+          {
+            "function": "lib.cap_arena.lemma_count_arenas_prefix_eq",
+            "obligations": 13
+          },
+          {
+            "function": "lib.cap_arena.lemma_count_arenas_take_step",
+            "obligations": 4
+          },
+          {
+            "function": "lib.cap_arena.lemma_count_update_one",
+            "obligations": 8
+          },
+          {
+            "function": "lib.cap_arena.lemma_count_update_prefix",
+            "obligations": 11
+          },
+          {
+            "function": "lib.cap_arena.lemma_delegate_rights_subset",
+            "obligations": 15
+          },
+          {
+            "function": "lib.cap_arena.lemma_delegate_stale_handles_invalid",
+            "obligations": 5
+          },
+          {
+            "function": "lib.cap_arena.lemma_disjoint_table_at",
+            "obligations": 1
+          },
+          {
+            "function": "lib.cap_arena.lemma_scheme_registry_unique_at",
+            "obligations": 1
+          },
+          {
+            "function": "lib.cap_arena.lemma_transfer_preserves_arena_count",
+            "obligations": 31
+          },
+          {
+            "function": "lib.cap_arena.lemma_valid_arena_table_unique_owner",
+            "obligations": 4
+          },
+          {
+            "function": "lib.cap_arena.lookup_cap_handle",
+            "obligations": 15
+          },
+          {
+            "function": "lib.cap_arena.lookup_delegate_src",
+            "obligations": 1
+          },
+          {
+            "function": "lib.cap_arena.lookup_scheme_provider",
+            "obligations": 22
+          },
+          {
+            "function": "lib.cap_arena.scheme_kind_eq",
+            "obligations": 1
+          },
+          {
+            "function": "lib.cap_arena.transfer_arena_ownership",
+            "obligations": 38
+          },
+          {
+            "function": "lib.cap_arena.validate_arena_table_disjoint",
+            "obligations": 71
+          },
+          {
+            "function": "lib.cap_arena.validate_scheme_registry",
+            "obligations": 37
+          }
+        ],
+        "unverified_functions": [],
+        "refusals": [],
+        "coverage_ok": true,
+        "coverage_failures": []
+      },
+      {
+        "module": "linear_ring",
+        "module_path": "crates/noble-pcc-core/src/linear_ring.rs",
+        "artifacts_present": true,
+        "source_counts": {
+          "spec_fns": 6,
+          "proof_fns": 14,
+          "exec_fns": 9
+        },
+        "lowering_exit_code": 0,
+        "gen_exit_code": 0,
+        "check_exit_code": 0,
+        "audit_exit_code": 0,
+        "lowered_functions": 27,
+        "zero_obligation_consts": 0,
+        "obligation_bearing_functions": 27,
+        "refused_functions": 0,
+        "total_obligations": 223,
+        "passed_obligations": 223,
+        "failed_obligations": 0,
+        "audited_verified_functions_count": 27,
+        "audited_verified_obligations_count": 223,
+        "functions_with_obligations": 27,
+        "audit_passed": true,
+        "check_complete": true,
+        "rung_hints_state": "incomplete",
+        "smt_rung_winner_obligations": 0,
+        "rung_winner_counts": {
+          "bitvec_arith": 5,
+          "datatype_cases": 3,
+          "grind": 67,
+          "omega": 1,
+          "quant_saturate": 15,
+          "simp_all": 4,
+          "simp_disch_omega": 1,
+          "simp_omega": 1,
+          "split_ifs": 1,
+          "split_ifs_hyps": 2,
+          "subst_bits": 1
+        },
+        "verified_functions": [
+          {
+            "function": "lib.linear_ring.impl__1.clone",
+            "obligations": 1
+          },
+          {
+            "function": "lib.linear_ring.impl__15.clone",
+            "obligations": 1
+          },
+          {
+            "function": "lib.linear_ring.impl__22.clone",
+            "obligations": 1
+          },
+          {
+            "function": "lib.linear_ring.impl__8.clone",
+            "obligations": 1
+          },
+          {
+            "function": "lib.linear_ring.init_linear_ring",
+            "obligations": 4
+          },
+          {
+            "function": "lib.linear_ring.is_consumer_owner",
+            "obligations": 1
+          },
+          {
+            "function": "lib.linear_ring.is_producer_owner",
+            "obligations": 1
+          },
+          {
+            "function": "lib.linear_ring.lemma_consume_slot_counts",
+            "obligations": 13
+          },
+          {
+            "function": "lib.linear_ring.lemma_count_owner_nonneg",
+            "obligations": 2
+          },
+          {
+            "function": "lib.linear_ring.lemma_count_owner_prefix_eq",
+            "obligations": 13
+          },
+          {
+            "function": "lib.linear_ring.lemma_count_owner_take_step",
+            "obligations": 4
+          },
+          {
+            "function": "lib.linear_ring.lemma_count_owner_update_one",
+            "obligations": 8
+          },
+          {
+            "function": "lib.linear_ring.lemma_count_owner_update_prefix",
+            "obligations": 13
+          },
+          {
+            "function": "lib.linear_ring.lemma_full_cycle_preserves_conservation",
+            "obligations": 15
+          },
+          {
+            "function": "lib.linear_ring.lemma_mask_in_bounds",
+            "obligations": 13
+          },
+          {
+            "function": "lib.linear_ring.lemma_not_consumer_match_zero",
+            "obligations": 3
+          },
+          {
+            "function": "lib.linear_ring.lemma_owner_conservation",
+            "obligations": 3
+          },
+          {
+            "function": "lib.linear_ring.lemma_owner_conservation_prefix",
+            "obligations": 15
+          },
+          {
+            "function": "lib.linear_ring.lemma_produce_slot_counts",
+            "obligations": 13
+          },
+          {
+            "function": "lib.linear_ring.lemma_wrapping_in_flight_consume",
+            "obligations": 1
+          },
+          {
+            "function": "lib.linear_ring.lemma_wrapping_in_flight_produce",
+            "obligations": 1
+          },
+          {
+            "function": "lib.linear_ring.ring_in_flight",
+            "obligations": 1
+          },
+          {
+            "function": "lib.linear_ring.ring_slot_index",
+            "obligations": 4
+          },
+          {
+            "function": "lib.linear_ring.ring_try_consume",
+            "obligations": 29
+          },
+          {
+            "function": "lib.linear_ring.ring_try_produce",
+            "obligations": 29
+          },
+          {
+            "function": "lib.linear_ring.ring_wrapping_inc_u32",
+            "obligations": 1
+          },
+          {
+            "function": "lib.linear_ring.validate_ring_ownership",
+            "obligations": 32
+          }
+        ],
+        "unverified_functions": [],
+        "refusals": [],
+        "coverage_ok": true,
+        "coverage_failures": []
+      },
+      {
+        "module": "mesh_proto",
+        "module_path": "crates/noble-pcc-core/src/mesh_proto.rs",
+        "artifacts_present": true,
+        "source_counts": {
+          "spec_fns": 5,
+          "proof_fns": 11,
+          "exec_fns": 12
+        },
+        "lowering_exit_code": 0,
+        "gen_exit_code": 0,
+        "check_exit_code": 0,
+        "audit_exit_code": 0,
+        "lowered_functions": 31,
+        "zero_obligation_consts": 5,
+        "obligation_bearing_functions": 26,
+        "refused_functions": 0,
+        "total_obligations": 362,
+        "passed_obligations": 362,
+        "failed_obligations": 0,
+        "audited_verified_functions_count": 26,
+        "audited_verified_obligations_count": 362,
+        "functions_with_obligations": 26,
+        "audit_passed": true,
+        "check_complete": true,
+        "rung_hints_state": "incomplete",
+        "smt_rung_winner_obligations": 0,
+        "rung_winner_counts": {
+          "bitvec_arith": 5,
+          "bitvec_bitwise": 4,
+          "datatype_cases": 6,
+          "grind": 77,
+          "quant_saturate": 10,
+          "simp_disch_omega": 3,
+          "split_ifs": 1,
+          "split_ifs_hyps": 3
+        },
+        "verified_functions": [
+          {
+            "function": "lib.mesh_proto.check_mesh_delegation_attenuated",
+            "obligations": 6
+          },
+          {
+            "function": "lib.mesh_proto.decode_mesh_header",
+            "obligations": 46
+          },
+          {
+            "function": "lib.mesh_proto.delegate_mesh_capability",
+            "obligations": 8
+          },
+          {
+            "function": "lib.mesh_proto.encode_mesh_header",
+            "obligations": 57
+          },
+          {
+            "function": "lib.mesh_proto.impl__1.clone",
+            "obligations": 1
+          },
+          {
+            "function": "lib.mesh_proto.impl__15.clone",
+            "obligations": 1
+          },
+          {
+            "function": "lib.mesh_proto.impl__8.clone",
+            "obligations": 1
+          },
+          {
+            "function": "lib.mesh_proto.lemma_decode_mesh_header_ok",
+            "obligations": 1
+          },
+          {
+            "function": "lib.mesh_proto.lemma_disjoint_write_preserves_u16",
+            "obligations": 3
+          },
+          {
+            "function": "lib.mesh_proto.lemma_disjoint_write_preserves_u32",
+            "obligations": 5
+          },
+          {
+            "function": "lib.mesh_proto.lemma_mesh_decode_canonical",
+            "obligations": 21
+          },
+          {
+            "function": "lib.mesh_proto.lemma_mesh_delegate_attenuates",
+            "obligations": 9
+          },
+          {
+            "function": "lib.mesh_proto.lemma_mesh_delegate_chain_subset",
+            "obligations": 3
+          },
+          {
+            "function": "lib.mesh_proto.lemma_mesh_header_roundtrip",
+            "obligations": 50
+          },
+          {
+            "function": "lib.mesh_proto.lemma_mesh_op_roundtrip",
+            "obligations": 52
+          },
+          {
+            "function": "lib.mesh_proto.lemma_option_mesh_op_cases",
+            "obligations": 1
+          },
+          {
+            "function": "lib.mesh_proto.lemma_u16_le_split_roundtrip",
+            "obligations": 3
+          },
+          {
+            "function": "lib.mesh_proto.lemma_u32_le_split_roundtrip",
+            "obligations": 3
+          },
+          {
+            "function": "lib.mesh_proto.mesh_op_from_u8",
+            "obligations": 1
+          },
+          {
+            "function": "lib.mesh_proto.mesh_op_to_u8",
+            "obligations": 1
+          },
+          {
+            "function": "lib.mesh_proto.write_mesh_header_0_8",
+            "obligations": 25
+          },
+          {
+            "function": "lib.mesh_proto.write_mesh_header_16_24",
+            "obligations": 10
+          },
+          {
+            "function": "lib.mesh_proto.write_mesh_header_8_16",
+            "obligations": 20
+          },
+          {
+            "function": "lib.mesh_proto.write_two_bytes",
+            "obligations": 6
+          },
+          {
+            "function": "lib.mesh_proto.write_u16_le",
+            "obligations": 9
+          },
+          {
+            "function": "lib.mesh_proto.write_u32_le",
+            "obligations": 19
+          }
+        ],
+        "unverified_functions": [],
+        "refusals": [],
+        "coverage_ok": true,
+        "coverage_failures": []
+      },
+      {
+        "module": "sip_loader",
+        "module_path": "crates/noble-pcc-core/src/sip_loader.rs",
+        "artifacts_present": true,
+        "source_counts": {
+          "spec_fns": 12,
+          "proof_fns": 16,
+          "exec_fns": 10
+        },
+        "lowering_exit_code": 0,
+        "gen_exit_code": 0,
+        "check_exit_code": 0,
+        "audit_exit_code": 0,
+        "lowered_functions": 35,
+        "zero_obligation_consts": 5,
+        "obligation_bearing_functions": 30,
+        "refused_functions": 0,
+        "total_obligations": 342,
+        "passed_obligations": 342,
+        "failed_obligations": 0,
+        "audited_verified_functions_count": 30,
+        "audited_verified_obligations_count": 342,
+        "functions_with_obligations": 30,
+        "audit_passed": true,
+        "check_complete": true,
+        "rung_hints_state": "incomplete",
+        "smt_rung_winner_obligations": 0,
+        "rung_winner_counts": {
+          "bitvec_arith": 4,
+          "bitvec_bitwise": 1,
+          "datatype_cases": 6,
+          "grind": 88,
+          "omega": 1,
+          "quant_saturate": 5,
+          "simp_all": 2,
+          "simp_disch_omega": 1,
+          "simp_omega": 2,
+          "split_ifs": 4,
+          "split_ifs_hyps": 6
+        },
+        "verified_functions": [
+          {
+            "function": "lib.sip_loader.check_arena_disjoint_with_end",
+            "obligations": 1
+          },
+          {
+            "function": "lib.sip_loader.check_hotswap_subsumption",
+            "obligations": 14
+          },
+          {
+            "function": "lib.sip_loader.checked_add_u64_end",
+            "obligations": 1
+          },
+          {
+            "function": "lib.sip_loader.compute_sip_world_len",
+            "obligations": 3
+          },
+          {
+            "function": "lib.sip_loader.find_conflicting_arena",
+            "obligations": 23
+          },
+          {
+            "function": "lib.sip_loader.impl__1.clone",
+            "obligations": 1
+          },
+          {
+            "function": "lib.sip_loader.impl__15.clone",
+            "obligations": 1
+          },
+          {
+            "function": "lib.sip_loader.impl__22.clone",
+            "obligations": 1
+          },
+          {
+            "function": "lib.sip_loader.impl__8.clone",
+            "obligations": 1
+          },
+          {
+            "function": "lib.sip_loader.lemma_admitted_arenas_extend_valid_table",
+            "obligations": 30
+          },
+          {
+            "function": "lib.sip_loader.lemma_arenas_disjoint_sym",
+            "obligations": 1
+          },
+          {
+            "function": "lib.sip_loader.lemma_build_sip_admission_ok",
+            "obligations": 1
+          },
+          {
+            "function": "lib.sip_loader.lemma_extended_table_pair_disjoint",
+            "obligations": 31
+          },
+          {
+            "function": "lib.sip_loader.lemma_hotswap_subsumption_reflexive",
+            "obligations": 3
+          },
+          {
+            "function": "lib.sip_loader.lemma_hotswap_subsumption_transitive",
+            "obligations": 3
+          },
+          {
+            "function": "lib.sip_loader.lemma_mul_4096_mod",
+            "obligations": 1
+          },
+          {
+            "function": "lib.sip_loader.lemma_no_skip_freeze",
+            "obligations": 3
+          },
+          {
+            "function": "lib.sip_loader.lemma_no_split_brain_after_transfer",
+            "obligations": 5
+          },
+          {
+            "function": "lib.sip_loader.lemma_post_transfer_step_closed",
+            "obligations": 3
+          },
+          {
+            "function": "lib.sip_loader.lemma_post_transfer_trace_prefix",
+            "obligations": 8
+          },
+          {
+            "function": "lib.sip_loader.lemma_seq_push_index_old",
+            "obligations": 1
+          },
+          {
+            "function": "lib.sip_loader.lemma_sip_admission_conflict_rejects",
+            "obligations": 5
+          },
+          {
+            "function": "lib.sip_loader.lemma_sip_admission_disjoint_at",
+            "obligations": 2
+          },
+          {
+            "function": "lib.sip_loader.lemma_sip_arena_flags_exact",
+            "obligations": 33
+          },
+          {
+            "function": "lib.sip_loader.lemma_sip_rx_rw_valid",
+            "obligations": 7
+          },
+          {
+            "function": "lib.sip_loader.transition_migration_state",
+            "obligations": 4
+          },
+          {
+            "function": "lib.sip_loader.validate_sip_admission",
+            "obligations": 133
+          },
+          {
+            "function": "lib.sip_loader.validate_sip_contract",
+            "obligations": 8
+          },
+          {
+            "function": "lib.sip_loader.validate_sip_rw_arena",
+            "obligations": 9
+          },
+          {
+            "function": "lib.sip_loader.validate_sip_rx_arena",
+            "obligations": 5
+          }
+        ],
+        "unverified_functions": [],
+        "refusals": [],
+        "coverage_ok": true,
+        "coverage_failures": []
+      }
+    ]
+  }
+}

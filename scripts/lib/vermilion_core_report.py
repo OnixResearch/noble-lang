@@ -29,6 +29,19 @@ PROVENANCE_KNOWN_STATUSES = (
     "measured_smt_discharge",
     "unknown",
 )
+EMPTY_BODY_IR_FN_RE = re.compile(
+    r'\(function \(id "[^"]+" \([^)]*\) "([^"]+)"\)'
+    r'\s*\(typarams\)\s*\(binders\)\s*\(requires\)\s*\(body\s*\)\)'
+)
+
+
+def declared_const_names(src):
+    """Return `const` item names declared in Rust source (excluding comments)."""
+    cleaned = re.sub(r"/\*.*?\*/", "", src, flags=re.S)
+    cleaned = re.sub(r"//[^\n]*", "", cleaned)
+    return set(
+        re.findall(r"(?m)^\s*(?:pub(?:\([^)]*\))?\s+)?const\s+([A-Za-z0-9_]+)\s*:", cleaned)
+    )
 
 
 def read_text(path, errors="strict"):
@@ -101,13 +114,27 @@ def read_rung_hints(mod_dir, obligations):
         isinstance(k, str) and isinstance(v, str) for k, v in data.items()
     ):
         return {"state": "invalid", "counts": {}, "smt_winner_count": 0}
-    # vrml_check writes a best-effort map keyed by statement_hash, not a
-    # proof ledger. An empty/partial map cannot witness a negative claim.
+    # vrml_check writes a best-effort map keyed by statement_hash for obligations
+    # that enter the ladder (obligations closed pre-ladder emit no ladder trace).
+    # An empty/partial map cannot witness a negative claim (`state` stays
+    # `incomplete`), but any measured in-scope rung counts (especially `smt`)
+    # MUST still be surfaced rather than dropped to zero.
     hashes = [o.get("statement_hash") for o in obligations]
-    if (not hashes or not all(isinstance(h, str) and h for h in hashes)
+    valid_hashes = bool(hashes) and all(isinstance(h, str) and h for h in hashes)
+    hash_set = set(hashes) if valid_hashes else set()
+    in_scope_counts = Counter(
+        rung.strip()
+        for h, rung in data.items()
+        if h in hash_set and rung.strip()
+    )
+    if (not valid_hashes
             or set(hashes) != set(data) or len(set(hashes)) != len(hashes)
             or any(not rung.strip() for rung in data.values())):
-        return {"state": "incomplete", "counts": {}, "smt_winner_count": 0}
+        return {
+            "state": "incomplete",
+            "counts": dict(sorted(in_scope_counts.items())),
+            "smt_winner_count": in_scope_counts.get("smt", 0),
+        }
     counts = Counter(data.values())
     return {
         "state": "readable",
@@ -125,6 +152,7 @@ def module_entry(repo_root, results_dir, mod):
     spec_fns = re.findall(r"\b(?:pub\s+)?(?:open\s+|closed\s+)?spec\s+fn\s+([A-Za-z0-9_]+)", src)
     proof_fns = re.findall(r"\b(?:pub\s+)?proof\s+fn\s+([A-Za-z0-9_]+)", src)
     exec_fns = re.findall(r"(?m)^(?:pub\s+)?fn\s+([A-Za-z0-9_]+)", src)
+    const_names = declared_const_names(src)
 
     meta_path = os.path.join(results_dir, f"{mod}.meta.json")
     entry = {
@@ -141,6 +169,8 @@ def module_entry(repo_root, results_dir, mod):
         "check_exit_code": None,
         "audit_exit_code": None,
         "lowered_functions": 0,
+        "zero_obligation_consts": 0,
+        "obligation_bearing_functions": 0,
         "refused_functions": 0,
         "total_obligations": 0,
         "passed_obligations": 0,
@@ -182,6 +212,13 @@ def module_entry(repo_root, results_dir, mod):
     if os.path.isfile(mod_ir):
         ir_text = read_text(mod_ir, errors="replace")
         entry["lowered_functions"] = len(re.findall(r"\(function \(id ", ir_text))
+        empty_consts = [
+            name for name in EMPTY_BODY_IR_FN_RE.findall(ir_text) if name in const_names
+        ]
+        entry["zero_obligation_consts"] = len(empty_consts)
+        entry["obligation_bearing_functions"] = max(
+            0, entry["lowered_functions"] - entry["zero_obligation_consts"]
+        )
         entry["refused_functions"] = len(re.findall(r"\(refused \(id ", ir_text))
 
     manifest_path = os.path.join(mod_dir, "gen", f"{mod}.json")
@@ -281,7 +318,7 @@ def module_entry(repo_root, results_dir, mod):
         failures.append("failed_obligations")
     if entry["audited_verified_functions_count"] == 0:
         failures.append("no_audited_functions")
-    if entry["lowered_functions"] != entry["functions_with_obligations"]:
+    if entry["obligation_bearing_functions"] != entry["functions_with_obligations"]:
         failures.append("incomplete_function_coverage")
     if entry["audited_verified_obligations_count"] != entry["total_obligations"]:
         failures.append("unaudited_obligations")
@@ -444,6 +481,10 @@ def build_report(
             "modules_coverage_ok": len(coverage_modules),
             "modules_coverage_failed": len(failed_modules),
             "lowered_functions": sum(e["lowered_functions"] for e in entries),
+            "zero_obligation_consts": sum(e["zero_obligation_consts"] for e in entries),
+            "obligation_bearing_functions": sum(
+                e["obligation_bearing_functions"] for e in entries
+            ),
             "refused_functions": sum(e["refused_functions"] for e in entries),
             "functions_with_obligations": sum(
                 e["functions_with_obligations"] for e in entries
