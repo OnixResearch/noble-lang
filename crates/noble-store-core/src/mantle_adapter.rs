@@ -33,6 +33,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use noble_verify_core::recipe::NobleRecipeV1;
 use serde::{Deserialize, Serialize};
 
 use crate::core::{
@@ -54,13 +55,14 @@ use crate::mantle_compat::{
     validate_single_atomic_batch, MantleActiveSlotMetadata, MantleCastoreIndexEntry,
     MantleCastoreNode, MantleChunkedBlobManifest, MantleCrunchBridgeExport, MantleDiscoveryPort,
     MantleDiscoveryView, MantleError, MantleIdentityValidationDecision, MantleOutputLookup,
-    MantleOutputPathInfo, MantlePayloadKind, MantleRetentionInterest, MantleRetentionPort,
-    MantleRootChange, MantleRootRegistry, MantleStoreBackend, MantleStoreIdentityRecord,
-    MantleTrustPolicy, DEFAULT_CASTORE_CHUNK_BYTES, MANTLE_CASTORE_ROOT_PREFIX,
-    MANTLE_INTEREST_SCHEMA_VERSION, MANTLE_MAX_TRUST_FILE_BYTES, MANTLE_OUTPUT_ROOT_PREFIX,
-    MANTLE_RETENTION_INTERESTS_DIR, MANTLE_STORE_IDENTITY_FILE_NAME, MANTLE_TRUST_FILE_NAME,
-    MAX_ACTIVE_SLOT_META_BYTES, MAX_BRIDGE_EXPORT_ROOTS, MAX_BRIDGE_EXPORT_SLOTS,
-    MAX_CASTORE_NODE_BYTES, MAX_MANTLE_IDENTITY_BYTES, MAX_RETENTION_INTEREST_BYTES,
+    MantleOutputPathInfo, MantlePayloadKind, MantleRecipeCachePointer, MantleRetentionInterest,
+    MantleRetentionPort, MantleRootChange, MantleRootRegistry, MantleStoreBackend,
+    MantleStoreIdentityRecord, MantleTrustPolicy, DEFAULT_CASTORE_CHUNK_BYTES,
+    MANTLE_CASTORE_ROOT_PREFIX, MANTLE_INTEREST_SCHEMA_VERSION, MANTLE_MAX_TRUST_FILE_BYTES,
+    MANTLE_OUTPUT_ROOT_PREFIX, MANTLE_RECIPE_CACHE_POINTER_SCHEMA, MANTLE_RETENTION_INTERESTS_DIR,
+    MANTLE_STORE_IDENTITY_FILE_NAME, MANTLE_TRUST_FILE_NAME, MAX_ACTIVE_SLOT_META_BYTES,
+    MAX_BRIDGE_EXPORT_ROOTS, MAX_BRIDGE_EXPORT_SLOTS, MAX_CASTORE_NODE_BYTES,
+    MAX_MANTLE_IDENTITY_BYTES, MAX_RECIPE_CACHE_POINTER_BYTES, MAX_RETENTION_INTEREST_BYTES,
     MAX_RETENTION_OWNER_BYTES, MAX_RETENTION_PINNED_ROOTS,
 };
 use crate::storage_port::{ContractStoreEntry, SlotStoragePort, StoreError};
@@ -98,6 +100,23 @@ pub struct MantleChunkedPublishReport {
     pub chunks_written: usize,
     pub logical_bytes: u64,
     pub physical_bytes_written: u64,
+}
+
+/// Reproducible artifact cache report returned by [`MantleFsStore::put_recipe_realization`].
+///
+/// SECURITY BOUNDARY (Noble Never-Regress #1/#3/#16):
+/// Strictly a **reproducible artifact cache record** — it NEVER constructs
+/// `AdmissionReceipt`, `AdmissionCapability`, or `VerifiedImplSlot`!
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MantleRecipeRealizationReport {
+    pub recipe_blake3: Blake3Hex32,
+    pub recipe_castore_root: String,
+    pub output_blake3: Blake3Hex32,
+    pub output_castore_root: String,
+    pub output_is_chunked: bool,
+    pub output_byte_len: u64,
+    pub recipe_reused: bool,
+    pub output_reused: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -143,6 +162,7 @@ pub struct MantleFsStore {
     index_blobs_dir: PathBuf,
     index_chunked_dir: PathBuf,
     index_active_meta_dir: PathBuf,
+    index_recipes_dir: PathBuf,
     slots_dir: PathBuf,
     slot_layout: LinkedLayoutSpec,
     active_slots: BTreeMap<AbiId, VerifiedImplSlot>,
@@ -528,6 +548,7 @@ impl MantleFsStore {
         let index_blobs_dir = ensure_hardened_dir(&index_dir.join("blobs"))?;
         let index_chunked_dir = ensure_hardened_dir(&index_dir.join("chunked"))?;
         let index_active_meta_dir = ensure_hardened_dir(&index_dir.join("active-meta"))?;
+        let index_recipes_dir = ensure_hardened_dir(&index_dir.join("recipes"))?;
         let slots_dir = ensure_hardened_dir(&index_dir.join("slots"))?;
 
         // 4. Initialize `store-identity.json` (v2) with no-clobber (`create_new`) ONLY when absent.
@@ -586,6 +607,7 @@ impl MantleFsStore {
             index_blobs_dir,
             index_chunked_dir,
             index_active_meta_dir,
+            index_recipes_dir,
             slots_dir,
             slot_layout,
             active_slots: BTreeMap::new(),
@@ -631,6 +653,11 @@ impl MantleFsStore {
     #[must_use]
     pub fn active_meta_dir(&self) -> &Path {
         &self.index_active_meta_dir
+    }
+
+    #[must_use]
+    pub fn recipes_dir(&self) -> &Path {
+        &self.index_recipes_dir
     }
 
     /// Construct a read-only output lookup capability view.
@@ -1069,6 +1096,281 @@ impl MantleFsStore {
 
         let full = reassemble_castore_chunks(&manifest, &chunks)?;
         Ok(Some(full))
+    }
+
+    /// Persist a content-addressed [`NobleRecipeV1`] and its materialized `output_bytes` in
+    /// `mantle/castore/<64-hex>/{content, node.postcard}`, indexed under
+    /// `noble-index/recipes/<recipe_blake3>.json`.
+    ///
+    /// - Re-validates `casita-trusted-public-keys` under `Casita`.
+    /// - Recomputes and verifies `recipe.recompute_recipe_blake3() == recipe.recipe_blake3`
+    ///   AND `BLAKE3(output_bytes) == recipe.expected_output_blake3` fail-closed.
+    /// - Automatically chunks outputs `> 64 KiB` (`DEFAULT_CASTORE_CHUNK_BYTES`) into newline-aligned
+    ///   castore chunks; stores outputs `<= 64 KiB` as a single castore envelope.
+    /// - **CRITICAL TCB RULE:** Strictly a **reproducible artifact cache** — NEVER constructs
+    ///   `AdmissionReceipt`, `AdmissionCapability`, or `VerifiedImplSlot`!
+    pub fn put_recipe_realization(
+        &mut self,
+        recipe: &NobleRecipeV1,
+        output_bytes: &[u8],
+    ) -> Result<MantleRecipeRealizationReport, StoreError> {
+        let _ = self.revalidate_casita_trust_policy()?;
+        verify_existing_dir_no_symlinks(&self.index_recipes_dir)?;
+
+        recipe.validate().map_err(|err| {
+            MantleError::CasitaEnvelopeInvalid(format!("invalid NobleRecipeV1: {err}"))
+        })?;
+        let recipe_blake3 = Blake3Hex32::parse_hex(&recipe.recipe_blake3).map_err(|err| {
+            MantleError::CasitaEnvelopeInvalid(format!("invalid recipe_blake3: {err}"))
+        })?;
+        let expected_output_blake3 = Blake3Hex32::parse_hex(&recipe.expected_output_blake3)
+            .map_err(|err| {
+                MantleError::CasitaEnvelopeInvalid(format!(
+                    "invalid recipe expected_output_blake3: {err}"
+                ))
+            })?;
+
+        if output_bytes.len() > MAX_BUNDLE_BYTES {
+            return Err(StoreError::BlobTooLarge {
+                actual: output_bytes.len(),
+                max: MAX_BUNDLE_BYTES,
+            });
+        }
+        let actual_output_blake3 = Blake3Hex32::of_bytes(output_bytes);
+        if actual_output_blake3 != expected_output_blake3 {
+            return Err(StoreError::BlobDigestMismatch {
+                expected: expected_output_blake3,
+                actual: actual_output_blake3,
+            });
+        }
+        let output_byte_len = u64::try_from(output_bytes.len()).map_err(|_| {
+            MantleError::CasitaEnvelopeInvalid("recipe output length exceeds u64".to_string())
+        })?;
+
+        // 1. Store canonical recipe JSON in `mantle/castore/<64-hex>/{content, node.postcard}`.
+        let recipe_json = recipe.to_canonical_json();
+        let recipe_bytes = recipe_json.as_bytes();
+        let recipe_len = u64::try_from(recipe_bytes.len()).map_err(|_| {
+            MantleError::CasitaEnvelopeInvalid("recipe JSON length exceeds u64".to_string())
+        })?;
+        let recipe_node = MantleCastoreNode {
+            payload_blake3: Blake3Hex32::of_bytes(recipe_bytes),
+            size: recipe_len,
+            executable: false,
+            kind: MantlePayloadKind::RecipeManifest,
+        };
+        let (recipe_castore_root, _, recipe_reused) =
+            self.publish_castore_envelope(&recipe_node, recipe_bytes)?;
+
+        // 2. Store materialized output bytes in castore (chunked if > 64 KiB, single envelope otherwise).
+        let (output_castore_root, output_is_chunked, output_reused) =
+            if output_bytes.len() > DEFAULT_CASTORE_CHUNK_BYTES {
+                let report = self.put_chunked_blob_verified(
+                    &expected_output_blake3,
+                    output_bytes,
+                    MantlePayloadKind::RecipeRealization,
+                )?;
+                (report.manifest_root, true, report.chunks_written == 0)
+            } else {
+                let output_node = MantleCastoreNode {
+                    payload_blake3: expected_output_blake3.clone(),
+                    size: output_byte_len,
+                    executable: false,
+                    kind: MantlePayloadKind::RecipeRealization,
+                };
+                let (out_root, _, reused) =
+                    self.publish_castore_envelope(&output_node, output_bytes)?;
+                (out_root, false, reused)
+            };
+
+        // 3. Persist recipe index pointer under `noble-index/recipes/<recipe_blake3>.json`.
+        let pointer = MantleRecipeCachePointer {
+            schema: MANTLE_RECIPE_CACHE_POINTER_SCHEMA.to_string(),
+            recipe_blake3: recipe_blake3.to_hex(),
+            recipe_castore_root: recipe_castore_root.clone(),
+            expected_output_blake3: expected_output_blake3.to_hex(),
+            output_castore_root: output_castore_root.clone(),
+            output_is_chunked,
+            output_byte_len,
+        };
+        let ptr_bytes = pointer.to_canonical_json_bytes()?;
+        let ptr_path = self
+            .index_recipes_dir
+            .join(format!("{}.json", recipe_blake3.to_hex()));
+
+        if fs::symlink_metadata(&ptr_path).is_ok() {
+            let existing = read_recipe_cache_pointer(&ptr_path)?;
+            if existing != pointer {
+                return Err(MantleError::CasitaRootConflict(format!(
+                    "recipe index pointer for `{}` already exists with differing metadata",
+                    recipe_blake3.to_hex()
+                ))
+                .into());
+            }
+        } else {
+            reject_symlink_dest(&ptr_path)?;
+            write_file_atomic_nofollow(&ptr_path, &ptr_bytes)?;
+        }
+
+        Ok(MantleRecipeRealizationReport {
+            recipe_blake3,
+            recipe_castore_root,
+            output_blake3: expected_output_blake3,
+            output_castore_root,
+            output_is_chunked,
+            output_byte_len,
+            recipe_reused,
+            output_reused,
+        })
+    }
+
+    /// Retrieve and cryptographically re-verify a cached [`NobleRecipeV1`] and its materialized
+    /// output bytes indexed by `recipe_blake3`.
+    ///
+    /// - Re-validates `casita-trusted-public-keys` under `Casita`.
+    /// - Re-verifies the recipe index pointer, the recipe castore envelope (including
+    ///   `recompute_recipe_blake3() == recipe_blake3`), AND the output castore envelope(s)
+    ///   (`BLAKE3(output) == recipe.expected_output_blake3`), failing closed with
+    ///   `casita-envelope-invalid` on any 1-bit on-disk tamper!
+    pub fn get_recipe_realization(
+        &self,
+        recipe_blake3: &Blake3Hex32,
+    ) -> Result<Option<(NobleRecipeV1, Vec<u8>)>, StoreError> {
+        let _ = self.revalidate_casita_trust_policy()?;
+        verify_existing_dir_no_symlinks(&self.index_recipes_dir)?;
+
+        let ptr_path = self
+            .index_recipes_dir
+            .join(format!("{}.json", recipe_blake3.to_hex()));
+        let ptr = match fs::symlink_metadata(&ptr_path) {
+            Ok(_) => read_recipe_cache_pointer(&ptr_path)?,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => {
+                return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                    "stat recipe cache pointer `{}`: {err}",
+                    ptr_path.display()
+                ))
+                .into());
+            }
+        };
+
+        if ptr.recipe_blake3 != recipe_blake3.to_hex() {
+            return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                "recipe cache pointer recipe_blake3 `{}` disagrees with lookup `{}`",
+                ptr.recipe_blake3,
+                recipe_blake3.to_hex()
+            ))
+            .into());
+        }
+
+        // 1. Re-verify recipe castore envelope and recompute `recipe_blake3`.
+        let (recipe_node, recipe_bytes) =
+            self.read_castore_envelope_by_name(&ptr.recipe_castore_root)?;
+        if recipe_node.kind != MantlePayloadKind::RecipeManifest {
+            return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                "recipe castore root `{}` has unexpected kind {:?}",
+                ptr.recipe_castore_root, recipe_node.kind
+            ))
+            .into());
+        }
+        let recipe = NobleRecipeV1::from_json_bytes(&recipe_bytes).map_err(|err| {
+            MantleError::CasitaEnvelopeInvalid(format!(
+                "cached NobleRecipeV1 failed strict verification: {err}"
+            ))
+        })?;
+        if recipe.recipe_blake3 != recipe_blake3.to_hex() {
+            return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                "cached recipe digest `{}` disagrees with requested `{}`",
+                recipe.recipe_blake3,
+                recipe_blake3.to_hex()
+            ))
+            .into());
+        }
+        if recipe.expected_output_blake3 != ptr.expected_output_blake3 {
+            return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                "cached recipe expected_output_blake3 `{}` disagrees with pointer `{}`",
+                recipe.expected_output_blake3, ptr.expected_output_blake3
+            ))
+            .into());
+        }
+
+        // 2. Re-verify materialized output castore envelope(s) on disk.
+        let output_bytes = if ptr.output_is_chunked {
+            let (manifest_node, manifest_bytes) =
+                self.read_castore_envelope_by_name(&ptr.output_castore_root)?;
+            if manifest_node.kind != MantlePayloadKind::ProofManifest {
+                return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                    "chunked recipe output root `{}` has unexpected kind {:?}",
+                    ptr.output_castore_root, manifest_node.kind
+                ))
+                .into());
+            }
+            let manifest = MantleChunkedBlobManifest::from_json_bytes(&manifest_bytes).map_err(
+                |err| {
+                    MantleError::CasitaEnvelopeInvalid(format!(
+                        "chunked recipe output manifest invalid: {err}"
+                    ))
+                },
+            )?;
+            if manifest.full_blob_blake3 != recipe.expected_output_blake3 {
+                return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                    "chunked recipe output manifest full_blob_blake3 `{}` disagrees with recipe expected_output_blake3 `{}`",
+                    manifest.full_blob_blake3, recipe.expected_output_blake3
+                ))
+                .into());
+            }
+            let mut chunks: Vec<Vec<u8>> = Vec::with_capacity(manifest.chunks.len());
+            for entry in &manifest.chunks {
+                let (chunk_node, chunk_bytes) =
+                    self.read_castore_envelope_by_name(&entry.castore_root)?;
+                if chunk_node.kind != MantlePayloadKind::RecipeRealization
+                    || chunk_node.size != entry.byte_len
+                {
+                    return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                        "recipe output chunk envelope `{}` metadata disagrees with manifest",
+                        entry.castore_root
+                    ))
+                    .into());
+                }
+                chunks.push(chunk_bytes);
+            }
+            reassemble_castore_chunks(&manifest, &chunks).map_err(|err| {
+                MantleError::CasitaEnvelopeInvalid(format!(
+                    "chunked recipe output reassembly verification failed: {err}"
+                ))
+            })?
+        } else {
+            let (out_node, out_bytes) =
+                self.read_castore_envelope_by_name(&ptr.output_castore_root)?;
+            if out_node.kind != MantlePayloadKind::RecipeRealization {
+                return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                    "recipe output castore root `{}` has unexpected kind {:?}",
+                    ptr.output_castore_root, out_node.kind
+                ))
+                .into());
+            }
+            out_bytes
+        };
+
+        let actual_len = u64::try_from(output_bytes.len()).map_err(|_| {
+            MantleError::CasitaEnvelopeInvalid("cached output length exceeds u64".to_string())
+        })?;
+        if actual_len != ptr.output_byte_len {
+            return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                "cached recipe output length {actual_len} disagrees with pointer {}",
+                ptr.output_byte_len
+            ))
+            .into());
+        }
+        recipe
+            .verify_replayed_output(&output_bytes, &recipe.pinned_toolchain_blake3)
+            .map_err(|err| {
+                MantleError::CasitaEnvelopeInvalid(format!(
+                    "cached recipe output digest verification failed: {err}"
+                ))
+            })?;
+
+        Ok(Some((recipe, output_bytes)))
     }
 
     /// Register an untrusted discovery entry in the O(1) `(contract_id, abi_id, text_blake3)` index.
@@ -1620,6 +1922,31 @@ impl MantleFsStore {
         }
         Ok(())
     }
+}
+
+fn read_recipe_cache_pointer(path: &Path) -> Result<MantleRecipeCachePointer, MantleError> {
+    let meta = fs::symlink_metadata(path).map_err(|err| {
+        MantleError::CasitaEnvelopeInvalid(format!(
+            "stat recipe cache pointer `{}`: {err}",
+            path.display()
+        ))
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(MantleError::CasitaEnvelopeInvalid(format!(
+            "recipe cache pointer `{}` must be a regular non-symlink file",
+            path.display()
+        )));
+    }
+    let raw = read_regular_file_nofollow(path, MAX_RECIPE_CACHE_POINTER_BYTES).map_err(|err| {
+        match err {
+            ReadRegularFileError::SymlinkAttack(msg) => MantleError::CasitaEnvelopeInvalid(msg),
+            ReadRegularFileError::Other => MantleError::CasitaEnvelopeInvalid(format!(
+                "failed reading recipe cache pointer `{}`",
+                path.display()
+            )),
+        }
+    })?;
+    MantleRecipeCachePointer::from_json_bytes(&raw)
 }
 
 fn read_optional_index_json<T: for<'de> Deserialize<'de>>(

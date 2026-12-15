@@ -22,6 +22,7 @@ pub mod pilot_binding;
 pub mod ports;
 pub mod pqc_lms;
 pub mod proof_index;
+pub mod recipe;
 pub mod release_receipt_wire;
 pub mod resource_bound;
 pub mod vcgen_refine_pipeline;
@@ -83,6 +84,19 @@ pub use proof_index::{
     ClaimKind, ProofIndex, ProofIndexEntry, ProofIndexError, ProofIndexKey, ProofIndexSummary,
     E_PROOF_INDEX_CONFLICTING_ENTRY, E_PROOF_INDEX_INVALID_VARIANT, PROOF_INDEX_DIGEST_DOMAIN,
     PROOF_INDEX_SCHEMA_V1,
+};
+pub use recipe::{
+    alpha_normalize_nssa_source, alpha_rename_nssa_ident, compute_alpha_canonical_ssa_blake3,
+    evaluate_semantic_early_cutoff, validate_blake3_hex64, verify_caller_import_compatibility,
+    verify_rewrite_trace_rule_hashes, NobleRecipeV1, NobleRecipeV1Params, RecipeError,
+    RecipeLayerIdentity, RecipeTransformKind, SemanticCutoffDecision, E_RECIPE_DIGEST_MISMATCH,
+    E_RECIPE_DUPLICATE_KEY, E_RECIPE_IDENT_COLLISION, E_RECIPE_INVALID_DIGEST,
+    E_RECIPE_INVALID_IDENT, E_RECIPE_INVALID_VALUE, E_RECIPE_JSON_SYNTAX, E_RECIPE_MISSING_FIELD,
+    E_RECIPE_OUTPUT_MISMATCH, E_RECIPE_PARAMS_TOO_LARGE, E_RECIPE_RESERVED_KEYWORD,
+    E_RECIPE_STALE_CALLER_CONTRACT, E_RECIPE_TOOLCHAIN_MISMATCH, E_RECIPE_TOO_MANY_RULES,
+    E_RECIPE_UNKNOWN_FIELD, E_RECIPE_UNPROVED_RULE, E_RECIPE_UNSUPPORTED_SCHEMA, E_RECIPE_UTF8,
+    MAX_RECIPE_JSON_BYTES, MAX_RECIPE_PARAMS_JSON_BYTES, MAX_RECIPE_RULE_HASHES,
+    NOBLE_RECIPE_DIGEST_DOMAIN_V1, NOBLE_RECIPE_SCHEMA_V1, NSSA_ALPHA_CANON_DIGEST_DOMAIN_V1,
 };
 pub use release_receipt_wire::{
     compute_certified_bound_blake3, compute_proven_bound_commitment,

@@ -115,6 +115,10 @@ pub const MAX_BRIDGE_EXPORT_SLOTS: usize = 4096;
 pub const MAX_BRIDGE_EXPORT_ROOTS: usize = 16_384;
 /// Hard bound on serialized `MantleCrunchBridgeExport` JSON bytes (8 MiB).
 pub const MAX_BRIDGE_EXPORT_BYTES: usize = 8 * 1024 * 1024;
+/// Schema tag for recipe-indexed castore realization cache pointers (`noble-index/recipes/<recipe_blake3>.json`).
+pub const MANTLE_RECIPE_CACHE_POINTER_SCHEMA: &str = "noble-mantle-recipe-cache-ptr/v1";
+/// Hard bound on serialized `MantleRecipeCachePointer` JSON bytes (16 KiB).
+pub const MAX_RECIPE_CACHE_POINTER_BYTES: usize = 16 * 1024;
 
 const MANTLE_CASTORE_NODE_MAGIC: [u8; 16] = *b"NOBLE-MANTLE-CN1";
 const MANTLE_CASTORE_NODE_VERSION: u8 = 1;
@@ -606,6 +610,8 @@ pub enum MantlePayloadKind {
     ProofDeltaChunk,
     ProofManifest,
     SlotIndex,
+    RecipeManifest,
+    RecipeRealization,
 }
 
 impl MantlePayloadKind {
@@ -618,6 +624,8 @@ impl MantlePayloadKind {
             Self::ProofDeltaChunk => 4,
             Self::ProofManifest => 5,
             Self::SlotIndex => 6,
+            Self::RecipeManifest => 7,
+            Self::RecipeRealization => 8,
         }
     }
 
@@ -629,6 +637,8 @@ impl MantlePayloadKind {
             4 => Ok(Self::ProofDeltaChunk),
             5 => Ok(Self::ProofManifest),
             6 => Ok(Self::SlotIndex),
+            7 => Ok(Self::RecipeManifest),
+            8 => Ok(Self::RecipeRealization),
             other => Err(MantleError::CasitaEnvelopeInvalid(format!(
                 "unknown MantlePayloadKind tag {other}"
             ))),
@@ -2571,6 +2581,92 @@ impl MantleCrunchBridgeExport {
         })?;
         parsed.validate()?;
         Ok(parsed)
+    }
+}
+
+/// Pure `#![no_std]` recipe-indexed castore realization cache pointer persisted under
+/// `noble-index/recipes/<recipe_blake3>.json`.
+///
+/// SECURITY BOUNDARY (Noble Never-Regress #1/#3/#16):
+/// Strictly a **reproducible artifact cache pointer**. It NEVER constructs or bypasses
+/// [`crate::core::AdmissionReceipt`], [`VerifiedImplSlot`], or
+/// `noble_verify_core::evidence::AdmissionCapability`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MantleRecipeCachePointer {
+    pub schema: String,
+    pub recipe_blake3: String,
+    pub recipe_castore_root: String,
+    pub expected_output_blake3: String,
+    pub output_castore_root: String,
+    pub output_is_chunked: bool,
+    pub output_byte_len: u64,
+}
+
+impl MantleRecipeCachePointer {
+    /// Strictly validate every field (exhaustive destructuring, ZERO `..` wildcards).
+    pub fn validate(&self) -> Result<(), MantleError> {
+        let Self {
+            schema,
+            recipe_blake3,
+            recipe_castore_root,
+            expected_output_blake3,
+            output_castore_root,
+            output_is_chunked: _,
+            output_byte_len,
+        } = self;
+
+        if schema != MANTLE_RECIPE_CACHE_POINTER_SCHEMA {
+            return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                "unsupported recipe cache pointer schema `{schema}` (expected `{MANTLE_RECIPE_CACHE_POINTER_SCHEMA}`)"
+            )));
+        }
+        let _ = Blake3Hex32::parse_hex(recipe_blake3).map_err(|err| {
+            MantleError::CasitaEnvelopeInvalid(format!("invalid recipe_blake3: {err}"))
+        })?;
+        let _ = parse_mantle_castore_root_name(recipe_castore_root)?;
+        let _ = Blake3Hex32::parse_hex(expected_output_blake3).map_err(|err| {
+            MantleError::CasitaEnvelopeInvalid(format!("invalid expected_output_blake3: {err}"))
+        })?;
+        let _ = parse_mantle_castore_root_name(output_castore_root)?;
+        if *output_byte_len > MAX_CASTORE_PAYLOAD_BYTES {
+            return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                "recipe cache output_byte_len {output_byte_len} exceeds maximum {MAX_CASTORE_PAYLOAD_BYTES}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Validate and serialize canonically as JSON bytes.
+    pub fn to_canonical_json_bytes(&self) -> Result<Vec<u8>, MantleError> {
+        self.validate()?;
+        let bytes = serde_json::to_vec(self).map_err(|err| {
+            MantleError::CasitaEnvelopeInvalid(format!("serialize recipe cache pointer: {err}"))
+        })?;
+        if bytes.len() > MAX_RECIPE_CACHE_POINTER_BYTES {
+            return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                "serialized recipe cache pointer size {} exceeds maximum {MAX_RECIPE_CACHE_POINTER_BYTES}",
+                bytes.len()
+            )));
+        }
+        Ok(bytes)
+    }
+
+    /// Parse and strictly validate from JSON bytes (rejects duplicate keys and unknown fields).
+    pub fn from_json_bytes(raw: &[u8]) -> Result<Self, MantleError> {
+        if raw.len() > MAX_RECIPE_CACHE_POINTER_BYTES {
+            return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                "recipe cache pointer size {} exceeds maximum {MAX_RECIPE_CACHE_POINTER_BYTES}",
+                raw.len()
+            )));
+        }
+        reject_duplicate_json_keys(raw)
+            .map_err(|err| MantleError::CasitaEnvelopeInvalid(err.to_string()))?;
+        let ptr: Self = serde_json::from_slice(raw).map_err(|err| {
+            MantleError::CasitaEnvelopeInvalid(format!("parse recipe cache pointer: {err}"))
+        })?;
+        ptr.validate()?;
+        Ok(ptr)
     }
 }
 

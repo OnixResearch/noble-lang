@@ -33,3 +33,7 @@ required-features = ["std"]
 [[test]]
 name = "mantle_contract_parity"
 required-features = ["std"]
+
+[[test]]
+name = "mantle_recipe_cutoff"
+required-features = ["std"]
