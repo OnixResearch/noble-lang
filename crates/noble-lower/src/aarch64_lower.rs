@@ -1,0 +1,2003 @@
+#![forbid(unsafe_code)]
+//! Production Typed LAP AArch64 (`ARMv8-A`) Lowerer, Verified Kernel Emitters,
+//! AAPCS64 Callee-Saved Auditor, and Deterministic Architectural Evaluator (`noble-lower`).
+//!
+//! **Strict Structural Invariants:**
+//! - Untrusted compiler module: NEVER fabricates kernel verification verdicts.
+//! - Strictly `#![forbid(unsafe_code)]` with ZERO `#[allow(...)]` lint suppressions.
+//! - ZERO raw machine bytes: constructs ONLY [`A64Inst`] and encodes exclusively through
+//!   [`crate::aarch64_typed::encode`].
+//! - Every emitted kernel automatically runs:
+//!   1. Bidirectional LAP roundtrip self-check: `decode_stream(&bytes) == Ok(insts)`.
+//!   2. Static AAPCS64 callee-saved audit: zero writes to `x18..=x30`, balanced `sp`.
+//!   3. Exact byte length, BLAKE3 digest, static stack bound, and worst-case step bound.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use noble_ssa::nssa_call_ir::{LoadWidth, ScalarBinOp};
+use noble_ssa::nssa_store_world_ir::{StoreWidth, StoreWorldSsaProgram, StoreWorldStmt};
+use serde::Serialize;
+
+use crate::aarch64_typed::{
+    decode_stream, encode, A64Cond, A64EncodeError, A64Inst, A64PairMode, A64Reg,
+};
+
+/// Official FNV-1a 64-bit offset basis (`0xcbf29ce484222325`).
+pub const FNV1A_64_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+
+/// Official FNV-1a 64-bit prime (`0x00000100000001b3`).
+pub const FNV1A_64_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+/// Maximum AAPCS64 scalar register arguments supported by [`lower_nssa_to_aarch64`].
+pub const MAX_AARCH64_SCALAR_ARITY: usize = 8;
+
+/// Maximum 16-byte-aligned stack spill frame in bytes (`<= 4080` fits `sub sp, sp, #imm12`).
+pub const MAX_AARCH64_SPILL_FRAME_BYTES: usize = 4080;
+
+/// Caller-saved AAPCS64 registers reserved for SSA slot allocation (12 slots without spilling).
+/// Scratch registers `x13`, `x14`, `x15` are reserved exclusively for lowering temporaries.
+const ALLOC_REGS: [A64Reg; 12] = [
+    A64Reg::X0,
+    A64Reg::X1,
+    A64Reg::X2,
+    A64Reg::X3,
+    A64Reg::X4,
+    A64Reg::X5,
+    A64Reg::X6,
+    A64Reg::X7,
+    A64Reg::X9,
+    A64Reg::X10,
+    A64Reg::X11,
+    A64Reg::X12,
+];
+
+const SCRATCH_A: A64Reg = A64Reg::X13;
+const SCRATCH_B: A64Reg = A64Reg::X14;
+const SCRATCH_C: A64Reg = A64Reg::X15;
+
+/// Closed enumeration of built-in production verified AArch64 kernels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BuiltinAarch64Kernel {
+    CapAttenuate,
+    MeshDelegate,
+    SipSubsumption,
+    Fnv1aStepU64,
+    Chacha20QuarterRound,
+}
+
+impl BuiltinAarch64Kernel {
+    /// All 5 built-in production AArch64 kernels.
+    pub const ALL: [Self; 5] = [
+        Self::CapAttenuate,
+        Self::MeshDelegate,
+        Self::SipSubsumption,
+        Self::Fnv1aStepU64,
+        Self::Chacha20QuarterRound,
+    ];
+
+    /// Canonical CLI & Lean symbol name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CapAttenuate => "a64_cap_attenuate",
+            Self::MeshDelegate => "a64_mesh_delegate",
+            Self::SipSubsumption => "a64_sip_subsumption",
+            Self::Fnv1aStepU64 => "a64_fnv1a_step_u64",
+            Self::Chacha20QuarterRound => "a64_chacha20_quarter_round",
+        }
+    }
+
+    /// Strict fail-closed parser from CLI kernel name.
+    pub fn parse_strict(raw: &str) -> Result<Self, Aarch64LowerError> {
+        match raw {
+            "a64_cap_attenuate" => Ok(Self::CapAttenuate),
+            "a64_mesh_delegate" => Ok(Self::MeshDelegate),
+            "a64_sip_subsumption" => Ok(Self::SipSubsumption),
+            "a64_fnv1a_step_u64" => Ok(Self::Fnv1aStepU64),
+            "a64_chacha20_quarter_round" => Ok(Self::Chacha20QuarterRound),
+            other => Err(Aarch64LowerError::UnknownKernel {
+                name: other.to_string(),
+            }),
+        }
+    }
+}
+
+/// Static worst-case instruction-count classification for a lowered AArch64 kernel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Aarch64StepBound {
+    /// Data-independent exact instruction count (constant-time straight-line execution).
+    Exact { steps: u64 },
+    /// Acyclic upper bound across all control-flow paths.
+    Bounded { max_steps: u64 },
+    /// Contains a runtime-bounded `for` loop; records static instruction count.
+    DynamicLoop { static_inst_count: u64 },
+}
+
+impl Aarch64StepBound {
+    /// Returns the static upper bound in executed instructions when acyclic.
+    pub const fn worst_case_steps(self) -> Option<u64> {
+        match self {
+            Self::Exact { steps } => Some(steps),
+            Self::Bounded { max_steps } => Some(max_steps),
+            Self::DynamicLoop { .. } => None,
+        }
+    }
+}
+
+/// Fail-closed error returned by [`lower_nssa_to_aarch64`] and built-in kernel emitters.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Aarch64LowerError {
+    EncodeFailed(A64EncodeError),
+    LapRoundtripMismatch { detail: String },
+    CalleeSavedViolation { pc_offset: usize, reg: A64Reg },
+    StackPointerViolation { pc_offset: usize, detail: String },
+    UnsupportedStmt { op: &'static str, detail: String },
+    UnsupportedArity { arity: usize, max: usize },
+    UnsupportedCallees { fn_name: String },
+    FrameTooLarge { bytes: usize, max: usize },
+    SlotOutOfRange { slot: usize, num_slots: usize },
+    UndefinedLabel { label: String },
+    BranchOffsetOverflow { label: String },
+    UnknownKernel { name: String },
+    EmptyInstructionStream,
+}
+
+impl Aarch64LowerError {
+    /// Stable machine-readable error code.
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::EncodeFailed(_) => "E_A64_LOWER_ENCODE",
+            Self::LapRoundtripMismatch { .. } => "E_A64_LOWER_LAP_ROUNDTRIP",
+            Self::CalleeSavedViolation { .. } => "E_A64_LOWER_CALLEE_SAVED",
+            Self::StackPointerViolation { .. } => "E_A64_LOWER_SP_IMBALANCE",
+            Self::UnsupportedStmt { .. } => "E_A64_LOWER_UNSUPPORTED_STMT",
+            Self::UnsupportedArity { .. } => "E_A64_LOWER_UNSUPPORTED_ARITY",
+            Self::UnsupportedCallees { .. } => "E_A64_LOWER_UNSUPPORTED_CALLEES",
+            Self::FrameTooLarge { .. } => "E_A64_LOWER_FRAME_TOO_LARGE",
+            Self::SlotOutOfRange { .. } => "E_A64_LOWER_SLOT_OOB",
+            Self::UndefinedLabel { .. } => "E_A64_LOWER_UNDEFINED_LABEL",
+            Self::BranchOffsetOverflow { .. } => "E_A64_LOWER_BRANCH_OVERFLOW",
+            Self::UnknownKernel { .. } => "E_A64_LOWER_UNKNOWN_KERNEL",
+            Self::EmptyInstructionStream => "E_A64_LOWER_EMPTY_STREAM",
+        }
+    }
+}
+
+impl fmt::Display for Aarch64LowerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EncodeFailed(err) => write!(f, "{}: {err}", self.code()),
+            Self::LapRoundtripMismatch { detail } => {
+                write!(f, "{}: LAP roundtrip failed: {detail}", self.code())
+            }
+            Self::CalleeSavedViolation { pc_offset, reg } => write!(
+                f,
+                "{}: instruction at byte offset {pc_offset} clobbers AAPCS64 protected register {}",
+                self.code(),
+                reg.name_zr()
+            ),
+            Self::StackPointerViolation { pc_offset, detail } => write!(
+                f,
+                "{}: stack pointer violation at byte offset {pc_offset}: {detail}",
+                self.code()
+            ),
+            Self::UnsupportedStmt { op, detail } => {
+                write!(f, "{}: unsupported StoreWorld op `{op}`: {detail}", self.code())
+            }
+            Self::UnsupportedArity { arity, max } => write!(
+                f,
+                "{}: function arity {arity} exceeds AAPCS64 scalar limit {max}",
+                self.code()
+            ),
+            Self::UnsupportedCallees { fn_name } => write!(
+                f,
+                "{}: leaf AArch64 lowerer does not support non-leaf callees in `{fn_name}`",
+                self.code()
+            ),
+            Self::FrameTooLarge { bytes, max } => write!(
+                f,
+                "{}: spill stack frame {bytes} B exceeds maximum {max} B",
+                self.code()
+            ),
+            Self::SlotOutOfRange { slot, num_slots } => write!(
+                f,
+                "{}: slot index {slot} >= num_slots {num_slots}",
+                self.code()
+            ),
+            Self::UndefinedLabel { label } => {
+                write!(f, "{}: undefined branch label `{label}`", self.code())
+            }
+            Self::BranchOffsetOverflow { label } => {
+                write!(f, "{}: branch offset overflow for `{label}`", self.code())
+            }
+            Self::UnknownKernel { name } => {
+                write!(f, "{}: unknown built-in AArch64 kernel `{name}`", self.code())
+            }
+            Self::EmptyInstructionStream => {
+                write!(f, "{}: emitted AArch64 instruction stream is empty", self.code())
+            }
+        }
+    }
+}
+
+impl std::error::Error for Aarch64LowerError {}
+
+/// Fully self-checked AArch64 lowered kernel emitted strictly through [`A64Inst`] + [`encode`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Aarch64LoweredKernel {
+    pub kernel_name: String,
+    pub insts: Vec<A64Inst>,
+    pub words: Vec<u32>,
+    pub bytes: Vec<u8>,
+    pub byte_len: usize,
+    pub blake3_hex: String,
+    pub static_stack_bound_bytes: u32,
+    pub step_bound: Aarch64StepBound,
+    pub lap_roundtrip_verified: bool,
+    pub aapcs64_callee_saved_audit_passed: bool,
+    pub pure_sem_subset_only: bool,
+}
+
+/// JSON-serializable untrusted compilation report emitted by `noble-lower compile-aarch64`.
+///
+/// NOTE: `noble-lower` is untrusted and NEVER claims `independent_kernel_verified`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Aarch64CompileReport {
+    pub status: &'static str,
+    pub compiler_trust_role: &'static str,
+    pub isa: &'static str,
+    pub abi: &'static str,
+    pub kernel_name: String,
+    pub inst_count: usize,
+    pub byte_len: usize,
+    pub blake3_hex: String,
+    pub static_stack_bound_bytes: u32,
+    pub step_bound: Aarch64StepBound,
+    pub lap_roundtrip_verified: bool,
+    pub aapcs64_callee_saved_audit_passed: bool,
+    pub pure_sem_subset_only: bool,
+    pub words_hex: Vec<String>,
+    pub bytes_hex: String,
+}
+
+impl Aarch64LoweredKernel {
+    /// Convert this lowered kernel into an untrusted JSON report for `compile-aarch64`.
+    pub fn to_compile_report(&self) -> Aarch64CompileReport {
+        let words_hex = self.words.iter().map(|w| format!("0x{w:08x}")).collect();
+        let mut bytes_hex = String::with_capacity(self.bytes.len().saturating_mul(2));
+        for b in &self.bytes {
+            use std::fmt::Write as _;
+            let _ = write!(&mut bytes_hex, "{b:02x}");
+        }
+        Aarch64CompileReport {
+            status: "ok",
+            compiler_trust_role: "untrusted",
+            isa: "aarch64",
+            abi: "aapcs64",
+            kernel_name: self.kernel_name.clone(),
+            inst_count: self.insts.len(),
+            byte_len: self.byte_len,
+            blake3_hex: self.blake3_hex.clone(),
+            static_stack_bound_bytes: self.static_stack_bound_bytes,
+            step_bound: self.step_bound,
+            lap_roundtrip_verified: self.lap_roundtrip_verified,
+            aapcs64_callee_saved_audit_passed: self.aapcs64_callee_saved_audit_passed,
+            pure_sem_subset_only: self.pure_sem_subset_only,
+            words_hex,
+            bytes_hex,
+        }
+    }
+}
+
+/// Returns `true` iff `inst` belongs strictly to the 25-constructor `Aarch64PureSem.A64Instr`
+/// subset decoded by `verification/gpu-lower/proofs/Aarch64PureSem.lean`.
+pub const fn is_pure_sem_inst(inst: &A64Inst) -> bool {
+    matches!(
+        inst,
+        A64Inst::AddReg { .. }
+            | A64Inst::SubReg { .. }
+            | A64Inst::SubsReg { .. }
+            | A64Inst::AddImm { .. }
+            | A64Inst::SubImm { .. }
+            | A64Inst::SubsImm { .. }
+            | A64Inst::AndReg { .. }
+            | A64Inst::OrrReg { .. }
+            | A64Inst::EorReg { .. }
+            | A64Inst::AndImm { .. }
+            | A64Inst::OrrImm { .. }
+            | A64Inst::EorImm { .. }
+            | A64Inst::LslReg { .. }
+            | A64Inst::LsrReg { .. }
+            | A64Inst::LslImm { .. }
+            | A64Inst::LsrImm { .. }
+            | A64Inst::Movz { .. }
+            | A64Inst::Movn { .. }
+            | A64Inst::Csinc { .. }
+            | A64Inst::BCond { .. }
+            | A64Inst::Cbz { .. }
+            | A64Inst::Cbnz { .. }
+            | A64Inst::LdrU64 { .. }
+            | A64Inst::StrU64 { .. }
+            | A64Inst::Ret { .. }
+    )
+}
+
+/// Returns `true` iff `reg` is a protected AAPCS64 register (`x18` platform reg or `x19..=x30`).
+const fn is_protected_aapcs64_gpr(reg: A64Reg) -> bool {
+    let e = reg.enc();
+    e >= 18 && e <= 30
+}
+
+/// Static AAPCS64 callee-saved and balanced-SP auditor over a typed [`A64Inst`] stream.
+///
+/// Guarantees:
+/// - Zero writes to `x18` (platform register) or `x19..=x30` (`x19..x28`, `fp`, `lr`).
+/// - `sp` is only adjusted by balanced leaf prologue `SubImm SP, SP, #frame` and matching
+///   epilogue `AddImm SP, SP, #frame` before `Ret`, with zero net `sp` delta at `Ret`.
+pub fn audit_aapcs64_callee_saved(
+    insts: &[A64Inst],
+    expected_frame_bytes: u32,
+) -> Result<(), Aarch64LowerError> {
+    if insts.is_empty() {
+        return Err(Aarch64LowerError::EmptyInstructionStream);
+    }
+    let mut sp_depth: i64 = 0;
+    let mut saw_ret = false;
+
+    for (idx, inst) in insts.iter().enumerate() {
+        let pc_offset = idx.saturating_mul(4);
+        match *inst {
+            A64Inst::AddReg { rd, .. }
+            | A64Inst::AddsReg { rd, .. }
+            | A64Inst::SubReg { rd, .. }
+            | A64Inst::SubsReg { rd, .. }
+            | A64Inst::AndReg { rd, .. }
+            | A64Inst::OrrReg { rd, .. }
+            | A64Inst::EorReg { rd, .. }
+            | A64Inst::AndsReg { rd, .. }
+            | A64Inst::SubsImm { rd, .. }
+            | A64Inst::AddsImm { rd, .. }
+            | A64Inst::AndsImm { rd, .. }
+            | A64Inst::LslReg { rd, .. }
+            | A64Inst::LsrReg { rd, .. }
+            | A64Inst::AsrReg { rd, .. }
+            | A64Inst::Udiv { rd, .. }
+            | A64Inst::Sdiv { rd, .. }
+            | A64Inst::Mul { rd, .. }
+            | A64Inst::LslImm { rd, .. }
+            | A64Inst::LsrImm { rd, .. }
+            | A64Inst::AsrImm { rd, .. }
+            | A64Inst::Movz { rd, .. }
+            | A64Inst::Movn { rd, .. }
+            | A64Inst::Movk { rd, .. }
+            | A64Inst::Csinc { rd, .. }
+            | A64Inst::Adr { rd, .. }
+            | A64Inst::Adrp { rd, .. } => {
+                if is_protected_aapcs64_gpr(rd) {
+                    return Err(Aarch64LowerError::CalleeSavedViolation { pc_offset, reg: rd });
+                }
+            }
+            A64Inst::LdrU8 { rt, .. }
+            | A64Inst::LdrU16 { rt, .. }
+            | A64Inst::LdrU32 { rt, .. }
+            | A64Inst::LdrU64 { rt, .. } => {
+                if is_protected_aapcs64_gpr(rt) {
+                    return Err(Aarch64LowerError::CalleeSavedViolation { pc_offset, reg: rt });
+                }
+            }
+            A64Inst::AndImm { rd, .. }
+            | A64Inst::OrrImm { rd, .. }
+            | A64Inst::EorImm { rd, .. } => {
+                if rd == A64Reg::SP {
+                    return Err(Aarch64LowerError::StackPointerViolation {
+                        pc_offset,
+                        detail: "logical immediate must not target SP".to_string(),
+                    });
+                }
+                if is_protected_aapcs64_gpr(rd) {
+                    return Err(Aarch64LowerError::CalleeSavedViolation { pc_offset, reg: rd });
+                }
+            }
+            A64Inst::SubImm { rd, rn, imm12 } => {
+                if rd == A64Reg::SP {
+                    if rn != A64Reg::SP {
+                        return Err(Aarch64LowerError::StackPointerViolation {
+                            pc_offset,
+                            detail: "sub_imm targeting SP must read SP".to_string(),
+                        });
+                    }
+                    if idx != 0 || u32::from(imm12) != expected_frame_bytes {
+                        return Err(Aarch64LowerError::StackPointerViolation {
+                            pc_offset,
+                            detail: format!(
+                                "unexpected SP decrement {imm12} (expected prologue frame {expected_frame_bytes})"
+                            ),
+                        });
+                    }
+                    sp_depth = sp_depth.saturating_add(i64::from(imm12));
+                } else if is_protected_aapcs64_gpr(rd) {
+                    return Err(Aarch64LowerError::CalleeSavedViolation { pc_offset, reg: rd });
+                }
+            }
+            A64Inst::AddImm { rd, rn, imm12 } => {
+                if rd == A64Reg::SP {
+                    if rn != A64Reg::SP {
+                        return Err(Aarch64LowerError::StackPointerViolation {
+                            pc_offset,
+                            detail: "add_imm targeting SP must read SP".to_string(),
+                        });
+                    }
+                    if u32::from(imm12) != expected_frame_bytes {
+                        return Err(Aarch64LowerError::StackPointerViolation {
+                            pc_offset,
+                            detail: format!(
+                                "unexpected SP increment {imm12} (expected epilogue frame {expected_frame_bytes})"
+                            ),
+                        });
+                    }
+                    sp_depth = sp_depth.saturating_sub(i64::from(imm12));
+                } else if is_protected_aapcs64_gpr(rd) {
+                    return Err(Aarch64LowerError::CalleeSavedViolation { pc_offset, reg: rd });
+                }
+            }
+            A64Inst::Ldp {
+                rt1,
+                rt2,
+                rn,
+                mode,
+                ..
+            } => {
+                if is_protected_aapcs64_gpr(rt1) {
+                    return Err(Aarch64LowerError::CalleeSavedViolation {
+                        pc_offset,
+                        reg: rt1,
+                    });
+                }
+                if is_protected_aapcs64_gpr(rt2) {
+                    return Err(Aarch64LowerError::CalleeSavedViolation {
+                        pc_offset,
+                        reg: rt2,
+                    });
+                }
+                if rn == A64Reg::SP && mode != A64PairMode::SignedOffset {
+                    return Err(Aarch64LowerError::StackPointerViolation {
+                        pc_offset,
+                        detail: "writeback LDP on SP not permitted in leaf audit".to_string(),
+                    });
+                }
+            }
+            A64Inst::Stp { rn, mode, .. } => {
+                if rn == A64Reg::SP && mode != A64PairMode::SignedOffset {
+                    return Err(Aarch64LowerError::StackPointerViolation {
+                        pc_offset,
+                        detail: "writeback STP on SP not permitted in leaf audit".to_string(),
+                    });
+                }
+            }
+            A64Inst::Bl { .. } | A64Inst::Blr { .. } => {
+                return Err(Aarch64LowerError::CalleeSavedViolation {
+                    pc_offset,
+                    reg: A64Reg::LR,
+                });
+            }
+            A64Inst::Ret { rn } => {
+                if rn != A64Reg::LR {
+                    return Err(Aarch64LowerError::CalleeSavedViolation { pc_offset, reg: rn });
+                }
+                if sp_depth != 0 {
+                    return Err(Aarch64LowerError::StackPointerViolation {
+                        pc_offset,
+                        detail: format!("RET reached with unbalanced SP depth {sp_depth}"),
+                    });
+                }
+                saw_ret = true;
+            }
+            A64Inst::B { .. }
+            | A64Inst::BCond { .. }
+            | A64Inst::Cbz { .. }
+            | A64Inst::Cbnz { .. }
+            | A64Inst::Br { .. }
+            | A64Inst::StrU8 { .. }
+            | A64Inst::StrU16 { .. }
+            | A64Inst::StrU32 { .. }
+            | A64Inst::StrU64 { .. }
+            | A64Inst::Svc { .. }
+            | A64Inst::Hvc { .. }
+            | A64Inst::Brk { .. }
+            | A64Inst::Nop
+            | A64Inst::Wfe
+            | A64Inst::Wfi
+            | A64Inst::Dmb(_)
+            | A64Inst::Dsb(_)
+            | A64Inst::Isb(_) => {}
+        }
+    }
+
+    if !saw_ret || sp_depth != 0 {
+        return Err(Aarch64LowerError::StackPointerViolation {
+            pc_offset: insts.len().saturating_mul(4),
+            detail: format!("missing RET or non-zero final SP depth ({sp_depth})"),
+        });
+    }
+    Ok(())
+}
+
+/// Shared finalizer for ALL AArch64 kernels (both `.nssa`-lowered and built-in verified kernels).
+///
+/// Encodes every instruction exclusively via [`encode`], verifies exact bidirectional LAP
+/// roundtrip `decode_stream(&bytes) == Ok(insts)`, and audits AAPCS64 callee-saved invariants.
+pub fn finalize_aarch64_kernel(
+    kernel_name: String,
+    insts: Vec<A64Inst>,
+    static_stack_bound_bytes: u32,
+    step_bound: Aarch64StepBound,
+) -> Result<Aarch64LoweredKernel, Aarch64LowerError> {
+    if insts.is_empty() {
+        return Err(Aarch64LowerError::EmptyInstructionStream);
+    }
+    audit_aapcs64_callee_saved(&insts, static_stack_bound_bytes)?;
+
+    let mut bytes = Vec::with_capacity(insts.len().saturating_mul(4));
+    let mut words = Vec::with_capacity(insts.len());
+    for inst in &insts {
+        let encoded = encode(inst).map_err(Aarch64LowerError::EncodeFailed)?;
+        words.push(u32::from_le_bytes(encoded));
+        bytes.extend_from_slice(&encoded);
+    }
+
+    let decoded = decode_stream(&bytes).map_err(|err| Aarch64LowerError::LapRoundtripMismatch {
+        detail: err.to_string(),
+    })?;
+    if decoded != insts {
+        return Err(Aarch64LowerError::LapRoundtripMismatch {
+            detail: format!(
+                "decoded {} instructions did not match emitted {} instructions",
+                decoded.len(),
+                insts.len()
+            ),
+        });
+    }
+
+    let byte_len = bytes.len();
+    let blake3_hex = blake3::hash(&bytes).to_hex().to_string();
+    let pure_sem_subset_only = insts.iter().all(is_pure_sem_inst);
+
+    Ok(Aarch64LoweredKernel {
+        kernel_name,
+        insts,
+        words,
+        bytes,
+        byte_len,
+        blake3_hex,
+        static_stack_bound_bytes,
+        step_bound,
+        lap_roundtrip_verified: true,
+        aapcs64_callee_saved_audit_passed: true,
+        pure_sem_subset_only,
+    })
+}
+
+// ============================================================================
+// Production Verified Kernel Emitters (Typed A64Inst Pipeline)
+// ============================================================================
+
+/// Emit a built-in production verified AArch64 kernel through the typed [`A64Inst`] pipeline.
+pub fn emit_builtin_aarch64_kernel(
+    kernel: BuiltinAarch64Kernel,
+) -> Result<Aarch64LoweredKernel, Aarch64LowerError> {
+    match kernel {
+        BuiltinAarch64Kernel::CapAttenuate => emit_a64_cap_attenuate(),
+        BuiltinAarch64Kernel::MeshDelegate => emit_a64_mesh_delegate(),
+        BuiltinAarch64Kernel::SipSubsumption => emit_a64_sip_subsumption(),
+        BuiltinAarch64Kernel::Fnv1aStepU64 => emit_a64_fnv1a_step_u64(),
+        BuiltinAarch64Kernel::Chacha20QuarterRound => emit_a64_chacha20_quarter_round(),
+    }
+}
+
+/// 1. `a64_cap_attenuate(rights: u64 in x0, mask: u64 in x1) -> rights & (mask & 0x1F)`
+///
+/// Bit-exact match with `Aarch64PureSem.a64_cap_attenuate_words`.
+pub fn emit_a64_cap_attenuate() -> Result<Aarch64LoweredKernel, Aarch64LowerError> {
+    let insts = vec![
+        A64Inst::AndImm {
+            rd: A64Reg::X1,
+            rn: A64Reg::X1,
+            imm: 0x1f,
+        },
+        A64Inst::AndReg {
+            rd: A64Reg::X0,
+            rn: A64Reg::X0,
+            rm: A64Reg::X1,
+        },
+        A64Inst::ret_lr(),
+    ];
+    finalize_aarch64_kernel(
+        BuiltinAarch64Kernel::CapAttenuate.as_str().to_string(),
+        insts,
+        0,
+        Aarch64StepBound::Exact { steps: 3 },
+    )
+}
+
+/// 2. `a64_mesh_delegate(parent: u64 in x0, req: u64 in x1, cur_hops: u64 in x2) -> u64`
+///
+/// Bit-exact match with `Aarch64PureSem.a64_mesh_delegate_words`.
+pub fn emit_a64_mesh_delegate() -> Result<Aarch64LoweredKernel, Aarch64LowerError> {
+    let insts = vec![
+        A64Inst::AndImm {
+            rd: A64Reg::X3,
+            rn: A64Reg::X0,
+            imm: 0x10,
+        },
+        A64Inst::Cbz {
+            rt: A64Reg::X3,
+            byte_offset: 20,
+        },
+        A64Inst::cmp_imm(A64Reg::X2, 7),
+        A64Inst::BCond {
+            cond: A64Cond::Hi,
+            byte_offset: 20,
+        },
+        A64Inst::AndReg {
+            rd: A64Reg::X0,
+            rn: A64Reg::X0,
+            rm: A64Reg::X1,
+        },
+        A64Inst::ret_lr(),
+        A64Inst::Movn {
+            rd: A64Reg::X0,
+            imm16: 29,
+            hw: 0,
+        },
+        A64Inst::ret_lr(),
+        A64Inst::Movn {
+            rd: A64Reg::X0,
+            imm16: 31,
+            hw: 0,
+        },
+        A64Inst::ret_lr(),
+    ];
+    finalize_aarch64_kernel(
+        BuiltinAarch64Kernel::MeshDelegate.as_str().to_string(),
+        insts,
+        0,
+        Aarch64StepBound::Bounded { max_steps: 6 },
+    )
+}
+
+/// 3. `a64_sip_subsumption(caps_new..budget_old in x0..x5) -> 0 | -19`
+///
+/// Bit-exact match with `Aarch64PureSem.a64_sip_subsumption_words`.
+pub fn emit_a64_sip_subsumption() -> Result<Aarch64LoweredKernel, Aarch64LowerError> {
+    let insts = vec![
+        A64Inst::AndReg {
+            rd: A64Reg::X6,
+            rn: A64Reg::X0,
+            rm: A64Reg::X1,
+        },
+        A64Inst::cmp_reg(A64Reg::X6, A64Reg::X0),
+        A64Inst::BCond {
+            cond: A64Cond::Ne,
+            byte_offset: 28,
+        },
+        A64Inst::cmp_reg(A64Reg::X2, A64Reg::X3),
+        A64Inst::BCond {
+            cond: A64Cond::Hi,
+            byte_offset: 20,
+        },
+        A64Inst::cmp_reg(A64Reg::X4, A64Reg::X5),
+        A64Inst::BCond {
+            cond: A64Cond::Hi,
+            byte_offset: 12,
+        },
+        A64Inst::Movz {
+            rd: A64Reg::X0,
+            imm16: 0,
+            hw: 0,
+        },
+        A64Inst::ret_lr(),
+        A64Inst::Movn {
+            rd: A64Reg::X0,
+            imm16: 18,
+            hw: 0,
+        },
+        A64Inst::ret_lr(),
+    ];
+    finalize_aarch64_kernel(
+        BuiltinAarch64Kernel::SipSubsumption.as_str().to_string(),
+        insts,
+        0,
+        Aarch64StepBound::Bounded { max_steps: 9 },
+    )
+}
+
+/// 4. `a64_fnv1a_step_u64(hash: u64 in x0, byte_ptr: *const u8 in x1) -> u64 in x0`
+///
+/// Loads the byte at `mem[x1]` via `LdrU64` + `AndImm 0xff`, XORs into `x0`, and multiplies
+/// modulo `2^64` by the exact FNV-1a prime `0x0000_0100_0000_01B3 = 2^40 + 2^8 + 0xB3`
+/// using shift-and-add strictly inside `Aarch64PureSem.A64Instr`:
+/// - `x2 = h + (h << 1)` (`3 * h`)
+/// - `x2 = x2 + (x2 << 4)` (`51 * h = 0x33 * h`)
+/// - `x2 = x2 + (h << 7)` (`0xB3 * h`)
+/// - `x2 = x2 + (h << 8)` (`0x1B3 * h`)
+/// - `x0 = x2 + (h << 40)` (`0x0000_0100_0000_01B3 * h`)
+///
+/// Properties: 14 words (56 bytes), exact constant step count `14`, zero branches,
+/// memory invariance (`post.mem = init.mem`), `0 B` stack, AAPCS64 callee-saved preserved.
+pub fn emit_a64_fnv1a_step_u64() -> Result<Aarch64LoweredKernel, Aarch64LowerError> {
+    let insts = vec![
+        // Load byte mem[x1] without mutating memory
+        A64Inst::LdrU64 {
+            rt: A64Reg::X1,
+            rn: A64Reg::X1,
+            byte_offset: 0,
+        },
+        A64Inst::AndImm {
+            rd: A64Reg::X1,
+            rn: A64Reg::X1,
+            imm: 0xff,
+        },
+        // h = hash ^ byte
+        A64Inst::EorReg {
+            rd: A64Reg::X0,
+            rn: A64Reg::X0,
+            rm: A64Reg::X1,
+        },
+        // x2 = 3 * h
+        A64Inst::LslImm {
+            rd: A64Reg::X2,
+            rn: A64Reg::X0,
+            shamt: 1,
+        },
+        A64Inst::AddReg {
+            rd: A64Reg::X2,
+            rn: A64Reg::X0,
+            rm: A64Reg::X2,
+        },
+        // x2 = 51 * h = 0x33 * h
+        A64Inst::LslImm {
+            rd: A64Reg::X3,
+            rn: A64Reg::X2,
+            shamt: 4,
+        },
+        A64Inst::AddReg {
+            rd: A64Reg::X2,
+            rn: A64Reg::X2,
+            rm: A64Reg::X3,
+        },
+        // x2 = 0xB3 * h
+        A64Inst::LslImm {
+            rd: A64Reg::X3,
+            rn: A64Reg::X0,
+            shamt: 7,
+        },
+        A64Inst::AddReg {
+            rd: A64Reg::X2,
+            rn: A64Reg::X2,
+            rm: A64Reg::X3,
+        },
+        // x2 = 0x1B3 * h
+        A64Inst::LslImm {
+            rd: A64Reg::X3,
+            rn: A64Reg::X0,
+            shamt: 8,
+        },
+        A64Inst::AddReg {
+            rd: A64Reg::X2,
+            rn: A64Reg::X2,
+            rm: A64Reg::X3,
+        },
+        // x0 = 0x0000_0100_0000_01B3 * h
+        A64Inst::LslImm {
+            rd: A64Reg::X3,
+            rn: A64Reg::X0,
+            shamt: 40,
+        },
+        A64Inst::AddReg {
+            rd: A64Reg::X0,
+            rn: A64Reg::X2,
+            rm: A64Reg::X3,
+        },
+        A64Inst::ret_lr(),
+    ];
+    finalize_aarch64_kernel(
+        BuiltinAarch64Kernel::Fnv1aStepU64.as_str().to_string(),
+        insts,
+        0,
+        Aarch64StepBound::Exact { steps: 14 },
+    )
+}
+
+/// Append one branchless 7-instruction RFC 8439 ChaCha20 32-bit micro-step:
+/// `dst_add = (dst_add + src_add) mod 2^32; dst_rot = rotl32(dst_rot ^ dst_add, rot)`.
+fn push_chacha20_micro_step(
+    insts: &mut Vec<A64Inst>,
+    dst_add: A64Reg,
+    src_add: A64Reg,
+    dst_rot: A64Reg,
+    rot: u8,
+) {
+    const MASK32: u64 = 0xffff_ffff;
+    insts.push(A64Inst::AddReg {
+        rd: dst_add,
+        rn: dst_add,
+        rm: src_add,
+    });
+    insts.push(A64Inst::AndImm {
+        rd: dst_add,
+        rn: dst_add,
+        imm: MASK32,
+    });
+    insts.push(A64Inst::EorReg {
+        rd: dst_rot,
+        rn: dst_rot,
+        rm: dst_add,
+    });
+    insts.push(A64Inst::LslImm {
+        rd: A64Reg::X4,
+        rn: dst_rot,
+        shamt: rot,
+    });
+    insts.push(A64Inst::LsrImm {
+        rd: A64Reg::X5,
+        rn: dst_rot,
+        shamt: 32 - rot,
+    });
+    insts.push(A64Inst::OrrReg {
+        rd: dst_rot,
+        rn: A64Reg::X4,
+        rm: A64Reg::X5,
+    });
+    insts.push(A64Inst::AndImm {
+        rd: dst_rot,
+        rn: dst_rot,
+        imm: MASK32,
+    });
+}
+
+/// 5. `a64_chacha20_quarter_round(a in x0, b in x1, c in x2, d in x3) -> (a', b', c', d') in x0..x3`
+///
+/// Exact RFC 8439 §2.1 ChaCha20 quarter-round modulo `2^32`:
+/// 1. `a += b; d ^= a; d <<<= 16;`
+/// 2. `c += d; b ^= c; b <<<= 12;`
+/// 3. `a += b; d ^= a; d <<<= 8;`
+/// 4. `c += d; b ^= c; b <<<= 7;`
+///
+/// Properties: 33 words (132 bytes), zero branches (constant-time), exact step count `33`,
+/// memory invariance (`post.mem = init.mem`), `0 B` stack, AAPCS64 callee-saved preserved,
+/// strictly inside `Aarch64PureSem.A64Instr`.
+pub fn emit_a64_chacha20_quarter_round() -> Result<Aarch64LoweredKernel, Aarch64LowerError> {
+    const MASK32: u64 = 0xffff_ffff;
+    let mut insts = Vec::with_capacity(33);
+    // Normalize inputs to canonical zero-extended 32-bit state words
+    for r in [A64Reg::X0, A64Reg::X1, A64Reg::X2, A64Reg::X3] {
+        insts.push(A64Inst::AndImm {
+            rd: r,
+            rn: r,
+            imm: MASK32,
+        });
+    }
+    push_chacha20_micro_step(&mut insts, A64Reg::X0, A64Reg::X1, A64Reg::X3, 16);
+    push_chacha20_micro_step(&mut insts, A64Reg::X2, A64Reg::X3, A64Reg::X1, 12);
+    push_chacha20_micro_step(&mut insts, A64Reg::X0, A64Reg::X1, A64Reg::X3, 8);
+    push_chacha20_micro_step(&mut insts, A64Reg::X2, A64Reg::X3, A64Reg::X1, 7);
+    insts.push(A64Inst::ret_lr());
+
+    finalize_aarch64_kernel(
+        BuiltinAarch64Kernel::Chacha20QuarterRound
+            .as_str()
+            .to_string(),
+        insts,
+        0,
+        Aarch64StepBound::Exact { steps: 33 },
+    )
+}
+
+// ============================================================================
+// General StoreWorld `.nssa` Lowering (`lower_nssa_to_aarch64`)
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlotLoc {
+    Reg(A64Reg),
+    Spill(u16),
+}
+
+#[derive(Clone, Debug)]
+enum TypedBranchFixup {
+    B {
+        inst_idx: usize,
+        label: String,
+    },
+    BCond {
+        inst_idx: usize,
+        cond: A64Cond,
+        label: String,
+    },
+    Cbz {
+        inst_idx: usize,
+        rt: A64Reg,
+        label: String,
+    },
+}
+
+struct TypedA64Builder {
+    insts: Vec<A64Inst>,
+    labels: BTreeMap<String, usize>,
+    fixups: Vec<TypedBranchFixup>,
+    lbl_counter: usize,
+}
+
+impl TypedA64Builder {
+    fn new() -> Self {
+        Self {
+            insts: Vec::new(),
+            labels: BTreeMap::new(),
+            fixups: Vec::new(),
+            lbl_counter: 0,
+        }
+    }
+
+    fn emit(&mut self, inst: A64Inst) {
+        self.insts.push(inst);
+    }
+
+    fn fresh_label(&mut self, tag: &str) -> String {
+        let id = self.lbl_counter;
+        self.lbl_counter = self.lbl_counter.saturating_add(1);
+        format!("{tag}_{id}")
+    }
+
+    fn label(&mut self, name: &str) {
+        self.labels.insert(name.to_string(), self.insts.len());
+    }
+
+    fn emit_b(&mut self, label: &str) {
+        let inst_idx = self.insts.len();
+        self.insts.push(A64Inst::Nop);
+        self.fixups.push(TypedBranchFixup::B {
+            inst_idx,
+            label: label.to_string(),
+        });
+    }
+
+    fn emit_bcond(&mut self, cond: A64Cond, label: &str) {
+        let inst_idx = self.insts.len();
+        self.insts.push(A64Inst::Nop);
+        self.fixups.push(TypedBranchFixup::BCond {
+            inst_idx,
+            cond,
+            label: label.to_string(),
+        });
+    }
+
+    fn emit_cbz(&mut self, rt: A64Reg, label: &str) {
+        let inst_idx = self.insts.len();
+        self.insts.push(A64Inst::Nop);
+        self.fixups.push(TypedBranchFixup::Cbz {
+            inst_idx,
+            rt,
+            label: label.to_string(),
+        });
+    }
+
+    fn emit_mov_imm64(&mut self, rd: A64Reg, val: u64) {
+        if val == 0 {
+            self.emit(A64Inst::Movz {
+                rd,
+                imm16: 0,
+                hw: 0,
+            });
+            return;
+        }
+        let inv = !val;
+        if inv <= u64::from(u16::MAX) {
+            self.emit(A64Inst::Movn {
+                rd,
+                imm16: inv as u16,
+                hw: 0,
+            });
+            return;
+        }
+        let mut first = true;
+        for hw in 0..4u8 {
+            let chunk = ((val >> (u32::from(hw) * 16)) & 0xFFFF) as u16;
+            if chunk != 0 {
+                if first {
+                    self.emit(A64Inst::Movz {
+                        rd,
+                        imm16: chunk,
+                        hw,
+                    });
+                    first = false;
+                } else {
+                    self.emit(A64Inst::Movk {
+                        rd,
+                        imm16: chunk,
+                        hw,
+                    });
+                }
+            }
+        }
+    }
+
+    fn resolve(mut self) -> Result<Vec<A64Inst>, Aarch64LowerError> {
+        for fixup in self.fixups {
+            match fixup {
+                TypedBranchFixup::B { inst_idx, label } => {
+                    let target = *self.labels.get(&label).ok_or_else(|| {
+                        Aarch64LowerError::UndefinedLabel {
+                            label: label.clone(),
+                        }
+                    })?;
+                    let byte_offset = compute_branch_byte_offset(inst_idx, target, &label)?;
+                    self.insts[inst_idx] = A64Inst::B { byte_offset };
+                }
+                TypedBranchFixup::BCond {
+                    inst_idx,
+                    cond,
+                    label,
+                } => {
+                    let target = *self.labels.get(&label).ok_or_else(|| {
+                        Aarch64LowerError::UndefinedLabel {
+                            label: label.clone(),
+                        }
+                    })?;
+                    let byte_offset = compute_branch_byte_offset(inst_idx, target, &label)?;
+                    self.insts[inst_idx] = A64Inst::BCond { cond, byte_offset };
+                }
+                TypedBranchFixup::Cbz {
+                    inst_idx,
+                    rt,
+                    label,
+                } => {
+                    let target = *self.labels.get(&label).ok_or_else(|| {
+                        Aarch64LowerError::UndefinedLabel {
+                            label: label.clone(),
+                        }
+                    })?;
+                    let byte_offset = compute_branch_byte_offset(inst_idx, target, &label)?;
+                    self.insts[inst_idx] = A64Inst::Cbz { rt, byte_offset };
+                }
+            }
+        }
+        Ok(self.insts)
+    }
+}
+
+fn compute_branch_byte_offset(
+    from_idx: usize,
+    to_idx: usize,
+    label: &str,
+) -> Result<i32, Aarch64LowerError> {
+    let from_b = i64::try_from(from_idx)
+        .ok()
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(|| Aarch64LowerError::BranchOffsetOverflow {
+            label: label.to_string(),
+        })?;
+    let to_b = i64::try_from(to_idx)
+        .ok()
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(|| Aarch64LowerError::BranchOffsetOverflow {
+            label: label.to_string(),
+        })?;
+    let delta = to_b
+        .checked_sub(from_b)
+        .ok_or_else(|| Aarch64LowerError::BranchOffsetOverflow {
+            label: label.to_string(),
+        })?;
+    i32::try_from(delta).map_err(|_| Aarch64LowerError::BranchOffsetOverflow {
+        label: label.to_string(),
+    })
+}
+
+const fn align_up_16(n: usize) -> usize {
+    (n + 15) & !15
+}
+
+fn slot_loc(slot: usize, num_slots: usize) -> Result<SlotLoc, Aarch64LowerError> {
+    if slot >= num_slots {
+        return Err(Aarch64LowerError::SlotOutOfRange { slot, num_slots });
+    }
+    if slot < ALLOC_REGS.len() {
+        Ok(SlotLoc::Reg(ALLOC_REGS[slot]))
+    } else {
+        let spill_idx = slot - ALLOC_REGS.len();
+        let byte_offset = u16::try_from(spill_idx.saturating_mul(8)).map_err(|_| {
+            Aarch64LowerError::FrameTooLarge {
+                bytes: spill_idx.saturating_mul(8),
+                max: MAX_AARCH64_SPILL_FRAME_BYTES,
+            }
+        })?;
+        Ok(SlotLoc::Spill(byte_offset))
+    }
+}
+
+fn read_slot(
+    b: &mut TypedA64Builder,
+    slot: usize,
+    num_slots: usize,
+    scratch: A64Reg,
+) -> Result<A64Reg, Aarch64LowerError> {
+    match slot_loc(slot, num_slots)? {
+        SlotLoc::Reg(r) => Ok(r),
+        SlotLoc::Spill(byte_offset) => {
+            b.emit(A64Inst::LdrU64 {
+                rt: scratch,
+                rn: A64Reg::SP,
+                byte_offset,
+            });
+            Ok(scratch)
+        }
+    }
+}
+
+fn write_slot(
+    b: &mut TypedA64Builder,
+    slot: usize,
+    num_slots: usize,
+    src_reg: A64Reg,
+) -> Result<(), Aarch64LowerError> {
+    match slot_loc(slot, num_slots)? {
+        SlotLoc::Reg(r) => {
+            if r != src_reg {
+                b.emit(A64Inst::mov_reg(r, src_reg));
+            }
+        }
+        SlotLoc::Spill(byte_offset) => {
+            b.emit(A64Inst::StrU64 {
+                rt: src_reg,
+                rn: A64Reg::SP,
+                byte_offset,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn dst_reg_for_slot(
+    slot: usize,
+    num_slots: usize,
+    scratch: A64Reg,
+) -> Result<(A64Reg, Option<u16>), Aarch64LowerError> {
+    match slot_loc(slot, num_slots)? {
+        SlotLoc::Reg(r) => Ok((r, None)),
+        SlotLoc::Spill(off) => Ok((scratch, Some(off))),
+    }
+}
+
+fn commit_dst(b: &mut TypedA64Builder, reg: A64Reg, spill_off: Option<u16>) {
+    if let Some(byte_offset) = spill_off {
+        b.emit(A64Inst::StrU64 {
+            rt: reg,
+            rn: A64Reg::SP,
+            byte_offset,
+        });
+    }
+}
+
+#[derive(Clone, Copy)]
+struct StmtMetrics {
+    has_branch: bool,
+    has_loop: bool,
+}
+
+fn lower_stmt(
+    b: &mut TypedA64Builder,
+    stmt: &StoreWorldStmt,
+    num_slots: usize,
+    metrics: &mut StmtMetrics,
+) -> Result<(), Aarch64LowerError> {
+    match stmt {
+        StoreWorldStmt::Nop => {}
+        StoreWorldStmt::SetConst { dst, imm } => {
+            let (rd, spill_off) = dst_reg_for_slot(*dst, num_slots, SCRATCH_A)?;
+            b.emit_mov_imm64(rd, *imm);
+            commit_dst(b, rd, spill_off);
+        }
+        StoreWorldStmt::Copy { dst, src } => {
+            let rs = read_slot(b, *src, num_slots, SCRATCH_A)?;
+            write_slot(b, *dst, num_slots, rs)?;
+        }
+        StoreWorldStmt::BinOp { op, dst, lhs, rhs } => {
+            let rl = read_slot(b, *lhs, num_slots, SCRATCH_A)?;
+            let rr = read_slot(b, *rhs, num_slots, SCRATCH_B)?;
+            let (rd, spill_off) = dst_reg_for_slot(*dst, num_slots, SCRATCH_C)?;
+            match op {
+                ScalarBinOp::Add => b.emit(A64Inst::AddReg { rd, rn: rl, rm: rr }),
+                ScalarBinOp::Sub => b.emit(A64Inst::SubReg { rd, rn: rl, rm: rr }),
+                ScalarBinOp::Mul => b.emit(A64Inst::Mul { rd, rn: rl, rm: rr }),
+                ScalarBinOp::Band => b.emit(A64Inst::AndReg { rd, rn: rl, rm: rr }),
+                ScalarBinOp::Bor => b.emit(A64Inst::OrrReg { rd, rn: rl, rm: rr }),
+                ScalarBinOp::Bxor => b.emit(A64Inst::EorReg { rd, rn: rl, rm: rr }),
+                ScalarBinOp::Shl => b.emit(A64Inst::LslReg { rd, rn: rl, rm: rr }),
+                ScalarBinOp::Shr => b.emit(A64Inst::LsrReg { rd, rn: rl, rm: rr }),
+                ScalarBinOp::Eq => {
+                    b.emit(A64Inst::cmp_reg(rl, rr));
+                    let inst = A64Inst::cset(rd, A64Cond::Eq)
+                        .map_err(Aarch64LowerError::EncodeFailed)?;
+                    b.emit(inst);
+                }
+                ScalarBinOp::Ne => {
+                    b.emit(A64Inst::cmp_reg(rl, rr));
+                    let inst = A64Inst::cset(rd, A64Cond::Ne)
+                        .map_err(Aarch64LowerError::EncodeFailed)?;
+                    b.emit(inst);
+                }
+                ScalarBinOp::Ult => {
+                    b.emit(A64Inst::cmp_reg(rl, rr));
+                    let inst = A64Inst::cset(rd, A64Cond::Lo)
+                        .map_err(Aarch64LowerError::EncodeFailed)?;
+                    b.emit(inst);
+                }
+                ScalarBinOp::Ule => {
+                    b.emit(A64Inst::cmp_reg(rl, rr));
+                    let inst = A64Inst::cset(rd, A64Cond::Ls)
+                        .map_err(Aarch64LowerError::EncodeFailed)?;
+                    b.emit(inst);
+                }
+                ScalarBinOp::Slt => {
+                    b.emit(A64Inst::cmp_reg(rl, rr));
+                    let inst = A64Inst::cset(rd, A64Cond::Lt)
+                        .map_err(Aarch64LowerError::EncodeFailed)?;
+                    b.emit(inst);
+                }
+                ScalarBinOp::Sle => {
+                    b.emit(A64Inst::cmp_reg(rl, rr));
+                    let inst = A64Inst::cset(rd, A64Cond::Le)
+                        .map_err(Aarch64LowerError::EncodeFailed)?;
+                    b.emit(inst);
+                }
+            }
+            commit_dst(b, rd, spill_off);
+        }
+        StoreWorldStmt::Load {
+            rc: _,
+            width,
+            dst,
+            base,
+            idx,
+        } => {
+            let rb = read_slot(b, *base, num_slots, SCRATCH_A)?;
+            let ri = read_slot(b, *idx, num_slots, SCRATCH_B)?;
+            b.emit(A64Inst::AddReg {
+                rd: SCRATCH_A,
+                rn: rb,
+                rm: ri,
+            });
+            let (rd, spill_off) = dst_reg_for_slot(*dst, num_slots, SCRATCH_C)?;
+            match width {
+                LoadWidth::U8 => b.emit(A64Inst::LdrU8 {
+                    rt: rd,
+                    rn: SCRATCH_A,
+                    byte_offset: 0,
+                }),
+                LoadWidth::U16 => b.emit(A64Inst::LdrU16 {
+                    rt: rd,
+                    rn: SCRATCH_A,
+                    byte_offset: 0,
+                }),
+                LoadWidth::U32 => b.emit(A64Inst::LdrU32 {
+                    rt: rd,
+                    rn: SCRATCH_A,
+                    byte_offset: 0,
+                }),
+                LoadWidth::U64 => b.emit(A64Inst::LdrU64 {
+                    rt: rd,
+                    rn: SCRATCH_A,
+                    byte_offset: 0,
+                }),
+            }
+            commit_dst(b, rd, spill_off);
+        }
+        StoreWorldStmt::Store {
+            rc: _,
+            width,
+            base,
+            idx,
+            val,
+        } => {
+            let rb = read_slot(b, *base, num_slots, SCRATCH_A)?;
+            let ri = read_slot(b, *idx, num_slots, SCRATCH_B)?;
+            b.emit(A64Inst::AddReg {
+                rd: SCRATCH_A,
+                rn: rb,
+                rm: ri,
+            });
+            let rv = read_slot(b, *val, num_slots, SCRATCH_C)?;
+            match width {
+                StoreWidth::U8 => b.emit(A64Inst::StrU8 {
+                    rt: rv,
+                    rn: SCRATCH_A,
+                    byte_offset: 0,
+                }),
+                StoreWidth::U16 => b.emit(A64Inst::StrU16 {
+                    rt: rv,
+                    rn: SCRATCH_A,
+                    byte_offset: 0,
+                }),
+                StoreWidth::U32 => b.emit(A64Inst::StrU32 {
+                    rt: rv,
+                    rn: SCRATCH_A,
+                    byte_offset: 0,
+                }),
+                StoreWidth::U64 => b.emit(A64Inst::StrU64 {
+                    rt: rv,
+                    rn: SCRATCH_A,
+                    byte_offset: 0,
+                }),
+            }
+        }
+        StoreWorldStmt::IfNz {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            metrics.has_branch = true;
+            let else_lbl = b.fresh_label("if_else");
+            let end_lbl = b.fresh_label("if_end");
+            let rc = read_slot(b, *cond, num_slots, SCRATCH_A)?;
+            b.emit_cbz(rc, &else_lbl);
+            lower_stmt(b, then_body, num_slots, metrics)?;
+            b.emit_b(&end_lbl);
+            b.label(&else_lbl);
+            lower_stmt(b, else_body, num_slots, metrics)?;
+            b.label(&end_lbl);
+        }
+        StoreWorldStmt::ForLoop {
+            count_slot,
+            iter_slot,
+            body,
+        } => {
+            metrics.has_branch = true;
+            metrics.has_loop = true;
+            let head_lbl = b.fresh_label("for_head");
+            let done_lbl = b.fresh_label("for_done");
+            let (ri_init, spill_init) = dst_reg_for_slot(*iter_slot, num_slots, SCRATCH_A)?;
+            b.emit(A64Inst::Movz {
+                rd: ri_init,
+                imm16: 0,
+                hw: 0,
+            });
+            commit_dst(b, ri_init, spill_init);
+            b.label(&head_lbl);
+            let ri = read_slot(b, *iter_slot, num_slots, SCRATCH_A)?;
+            let rc = read_slot(b, *count_slot, num_slots, SCRATCH_B)?;
+            b.emit(A64Inst::cmp_reg(ri, rc));
+            b.emit_bcond(A64Cond::Hs, &done_lbl);
+            lower_stmt(b, body, num_slots, metrics)?;
+            let ri_step = read_slot(b, *iter_slot, num_slots, SCRATCH_A)?;
+            let (ri_dst, spill_dst) = dst_reg_for_slot(*iter_slot, num_slots, SCRATCH_A)?;
+            b.emit(A64Inst::AddImm {
+                rd: ri_dst,
+                rn: ri_step,
+                imm12: 1,
+            });
+            commit_dst(b, ri_dst, spill_dst);
+            b.emit_b(&head_lbl);
+            b.label(&done_lbl);
+        }
+        StoreWorldStmt::Pair(a, c) => {
+            lower_stmt(b, a, num_slots, metrics)?;
+            lower_stmt(b, c, num_slots, metrics)?;
+        }
+        StoreWorldStmt::LoadBE { .. } => {
+            return Err(Aarch64LowerError::UnsupportedStmt {
+                op: "load_be",
+                detail: "big-endian load not supported in AArch64 leaf lowerer".to_string(),
+            });
+        }
+        StoreWorldStmt::StoreBE { .. } => {
+            return Err(Aarch64LowerError::UnsupportedStmt {
+                op: "store_be",
+                detail: "big-endian store not supported in AArch64 leaf lowerer".to_string(),
+            });
+        }
+        StoreWorldStmt::Call { .. } => {
+            return Err(Aarch64LowerError::UnsupportedStmt {
+                op: "call",
+                detail: "non-leaf scalar call not supported in leaf lowerer".to_string(),
+            });
+        }
+        StoreWorldStmt::CallSW { .. } => {
+            return Err(Aarch64LowerError::UnsupportedStmt {
+                op: "call_sw",
+                detail: "non-leaf StoreWorld call not supported in leaf lowerer".to_string(),
+            });
+        }
+        StoreWorldStmt::BreakIf { cond_slot } => {
+            return Err(Aarch64LowerError::UnsupportedStmt {
+                op: "break_if",
+                detail: format!("break_if(slot={cond_slot}) not supported in AArch64 leaf lowerer"),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Lower a canonical leaf [`StoreWorldSsaProgram`] directly to typed [`A64Inst`]s with
+/// deterministic AAPCS64 register allocation (`x0..x7, x9..x12` + stack-slot spills when
+/// `num_slots > 12`), fail-closed rejection of unsupported ops, LAP roundtrip verification,
+/// and AAPCS64 callee-saved auditing.
+pub fn lower_nssa_to_aarch64(
+    prog: &StoreWorldSsaProgram,
+) -> Result<Aarch64LoweredKernel, Aarch64LowerError> {
+    if !prog.callees().is_empty() || !prog.sw_callees().is_empty() {
+        return Err(Aarch64LowerError::UnsupportedCallees {
+            fn_name: prog.fn_name().to_string(),
+        });
+    }
+    if prog.arity() > MAX_AARCH64_SCALAR_ARITY {
+        return Err(Aarch64LowerError::UnsupportedArity {
+            arity: prog.arity(),
+            max: MAX_AARCH64_SCALAR_ARITY,
+        });
+    }
+    let num_slots = prog.num_slots();
+    if prog.ret_slot() >= num_slots {
+        return Err(Aarch64LowerError::SlotOutOfRange {
+            slot: prog.ret_slot(),
+            num_slots,
+        });
+    }
+
+    let spill_count = num_slots.saturating_sub(ALLOC_REGS.len());
+    let frame_bytes = align_up_16(spill_count.saturating_mul(8));
+    if frame_bytes > MAX_AARCH64_SPILL_FRAME_BYTES {
+        return Err(Aarch64LowerError::FrameTooLarge {
+            bytes: frame_bytes,
+            max: MAX_AARCH64_SPILL_FRAME_BYTES,
+        });
+    }
+
+    let mut b = TypedA64Builder::new();
+    if frame_bytes > 0 {
+        b.emit(A64Inst::SubImm {
+            rd: A64Reg::SP,
+            rn: A64Reg::SP,
+            imm12: frame_bytes as u16,
+        });
+    }
+
+    // Zero-initialize non-argument SSA slots to match `eval_store_world_ssa` semantics.
+    for slot in prog.arity()..num_slots {
+        match slot_loc(slot, num_slots)? {
+            SlotLoc::Reg(r) => b.emit(A64Inst::Movz {
+                rd: r,
+                imm16: 0,
+                hw: 0,
+            }),
+            SlotLoc::Spill(byte_offset) => b.emit(A64Inst::StrU64 {
+                rt: A64Reg::XZR,
+                rn: A64Reg::SP,
+                byte_offset,
+            }),
+        }
+    }
+
+    let mut metrics = StmtMetrics {
+        has_branch: false,
+        has_loop: false,
+    };
+    lower_stmt(&mut b, prog.body(), num_slots, &mut metrics)?;
+
+    // Place return value in AAPCS64 `x0`.
+    let ret_reg = read_slot(&mut b, prog.ret_slot(), num_slots, SCRATCH_A)?;
+    if ret_reg != A64Reg::X0 {
+        b.emit(A64Inst::mov_reg(A64Reg::X0, ret_reg));
+    }
+
+    if frame_bytes > 0 {
+        b.emit(A64Inst::AddImm {
+            rd: A64Reg::SP,
+            rn: A64Reg::SP,
+            imm12: frame_bytes as u16,
+        });
+    }
+    b.emit(A64Inst::ret_lr());
+
+    let insts = b.resolve()?;
+    let static_inst_count = insts.len() as u64;
+    let step_bound = if metrics.has_loop {
+        Aarch64StepBound::DynamicLoop { static_inst_count }
+    } else if metrics.has_branch {
+        Aarch64StepBound::Bounded {
+            max_steps: static_inst_count,
+        }
+    } else {
+        Aarch64StepBound::Exact {
+            steps: static_inst_count,
+        }
+    };
+
+    finalize_aarch64_kernel(
+        prog.fn_name().to_string(),
+        insts,
+        frame_bytes as u32,
+        step_bound,
+    )
+}
+
+// ============================================================================
+// Deterministic ARMv8-A Architectural Interpreter (`eval_a64_insts`)
+// Matching `Aarch64PureSem.stepInstrA64` / `execA64`
+// ============================================================================
+
+/// ARM64 `NZCV` condition flags mirroring `Aarch64PureSem.A64Flags`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct A64EvalFlags {
+    pub n: bool,
+    pub z: bool,
+    pub c: bool,
+    pub v: bool,
+}
+
+/// Full architectural execution state mirroring `Aarch64PureSem.A64State`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct A64EvalState {
+    pub regs: [u64; 31],
+    pub sp: u64,
+    pub pc: u64,
+    pub flags: A64EvalFlags,
+    pub mem: BTreeMap<u64, u8>,
+    pub ret_addr: u64,
+    pub steps: u64,
+    pub halted: bool,
+}
+
+impl A64EvalState {
+    /// Construct an AAPCS64 entry state (`pc = 0`, `x30 = ret_addr`, `sp = sp`, arbitrary args).
+    pub fn aapcs64_entry(args: &[u64], sp: u64, ret_addr: u64) -> Self {
+        let mut regs = [0u64; 31];
+        for (i, &v) in args.iter().take(8).enumerate() {
+            regs[i] = v;
+        }
+        regs[30] = ret_addr;
+        Self {
+            regs,
+            sp,
+            pc: 0,
+            flags: A64EvalFlags::default(),
+            mem: BTreeMap::new(),
+            ret_addr,
+            steps: 0,
+            halted: false,
+        }
+    }
+
+    /// Write a contiguous byte slice into sparse memory starting at `base`.
+    pub fn write_bytes(&mut self, base: u64, data: &[u8]) {
+        for (i, &b) in data.iter().enumerate() {
+            self.mem.insert(base.wrapping_add(i as u64), b);
+        }
+    }
+
+    /// Read a little-endian 64-bit word from sparse memory (`0` for unwritten bytes).
+    pub fn read_mem_u64_le(&self, addr: u64) -> u64 {
+        let mut arr = [0u8; 8];
+        for (i, slot) in arr.iter_mut().enumerate() {
+            *slot = *self.mem.get(&addr.wrapping_add(i as u64)).unwrap_or(&0);
+        }
+        u64::from_le_bytes(arr)
+    }
+
+    /// Write a little-endian 64-bit word into sparse memory.
+    pub fn write_mem_u64_le(&mut self, addr: u64, val: u64) {
+        let arr = val.to_le_bytes();
+        for (i, &b) in arr.iter().enumerate() {
+            self.mem.insert(addr.wrapping_add(i as u64), b);
+        }
+    }
+
+    fn read_reg_z(&self, r: A64Reg) -> u64 {
+        let e = r.enc() as usize;
+        if e < 31 {
+            self.regs[e]
+        } else {
+            0
+        }
+    }
+
+    fn read_reg_sp(&self, r: A64Reg) -> u64 {
+        let e = r.enc() as usize;
+        if e < 31 {
+            self.regs[e]
+        } else {
+            self.sp
+        }
+    }
+
+    fn write_reg_z(&mut self, r: A64Reg, v: u64) {
+        let e = r.enc() as usize;
+        if e < 31 {
+            self.regs[e] = v;
+        }
+    }
+
+    fn write_reg_sp(&mut self, r: A64Reg, v: u64) {
+        let e = r.enc() as usize;
+        if e < 31 {
+            self.regs[e] = v;
+        } else {
+            self.sp = v;
+        }
+    }
+
+    fn read_mem_le(&self, addr: u64, nbytes: usize) -> u64 {
+        let mut acc = 0u64;
+        for i in 0..nbytes {
+            let b = *self.mem.get(&addr.wrapping_add(i as u64)).unwrap_or(&0);
+            acc |= u64::from(b) << (i * 8);
+        }
+        acc
+    }
+
+    fn write_mem_le(&mut self, addr: u64, val: u64, nbytes: usize) {
+        for i in 0..nbytes {
+            let b = ((val >> (i * 8)) & 0xff) as u8;
+            self.mem.insert(addr.wrapping_add(i as u64), b);
+        }
+    }
+}
+
+/// Fail-closed execution error returned by [`eval_a64_insts`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum A64EvalError {
+    UnalignedPc { pc: u64 },
+    PcOutOfBounds { pc: u64, code_bytes: usize },
+    FuelExhausted { steps: u64 },
+    UnsupportedInstruction { pc: u64, inst: A64Inst },
+}
+
+impl fmt::Display for A64EvalError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnalignedPc { pc } => write!(f, "E_A64_EVAL_UNALIGNED_PC: pc=0x{pc:x}"),
+            Self::PcOutOfBounds { pc, code_bytes } => write!(
+                f,
+                "E_A64_EVAL_PC_OOB: pc=0x{pc:x} outside 0..{code_bytes}"
+            ),
+            Self::FuelExhausted { steps } => {
+                write!(f, "E_A64_EVAL_FUEL_EXHAUSTED after {steps} steps")
+            }
+            Self::UnsupportedInstruction { pc, inst } => {
+                write!(f, "E_A64_EVAL_UNSUPPORTED_INST at pc=0x{pc:x}: {inst:?}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for A64EvalError {}
+
+fn sub_flags64(a: u64, b: u64) -> A64EvalFlags {
+    let res = a.wrapping_sub(b);
+    let a_msb = (a >> 63) != 0;
+    let b_msb = (b >> 63) != 0;
+    let r_msb = (res >> 63) != 0;
+    A64EvalFlags {
+        n: r_msb,
+        z: res == 0,
+        c: a >= b,
+        v: (a_msb != b_msb) && (r_msb != a_msb),
+    }
+}
+
+fn add_flags64(a: u64, b: u64) -> A64EvalFlags {
+    let (res, carry) = a.overflowing_add(b);
+    let a_msb = (a >> 63) != 0;
+    let b_msb = (b >> 63) != 0;
+    let r_msb = (res >> 63) != 0;
+    A64EvalFlags {
+        n: r_msb,
+        z: res == 0,
+        c: carry,
+        v: (a_msb == b_msb) && (r_msb != a_msb),
+    }
+}
+
+fn eval_cond(f: A64EvalFlags, cond: A64Cond) -> bool {
+    match cond {
+        A64Cond::Eq => f.z,
+        A64Cond::Ne => !f.z,
+        A64Cond::Hs => f.c,
+        A64Cond::Lo => !f.c,
+        A64Cond::Mi => f.n,
+        A64Cond::Pl => !f.n,
+        A64Cond::Vs => f.v,
+        A64Cond::Vc => !f.v,
+        A64Cond::Hi => f.c && !f.z,
+        A64Cond::Ls => !f.c || f.z,
+        A64Cond::Ge => f.n == f.v,
+        A64Cond::Lt => f.n != f.v,
+        A64Cond::Gt => !f.z && (f.n == f.v),
+        A64Cond::Le => f.z || (f.n != f.v),
+        A64Cond::Al => true,
+    }
+}
+
+/// Deterministically execute a slice of typed [`A64Inst`]s up to `fuel` steps, matching
+/// `Aarch64PureSem.stepInstrA64` and `Aarch64PureSem.execA64` bit-for-bit on all 25 core
+/// instructions plus extended leaf lowering instructions (`Mul`, `Movk`, `B`, sub-64-bit loads/stores).
+pub fn eval_a64_insts(
+    insts: &[A64Inst],
+    mut st: A64EvalState,
+    fuel: u64,
+) -> Result<A64EvalState, A64EvalError> {
+    let code_bytes = insts.len().saturating_mul(4);
+    for _ in 0..fuel {
+        if st.halted {
+            return Ok(st);
+        }
+        if (st.pc & 3) != 0 {
+            return Err(A64EvalError::UnalignedPc { pc: st.pc });
+        }
+        let idx = usize::try_from(st.pc / 4).map_err(|_| A64EvalError::PcOutOfBounds {
+            pc: st.pc,
+            code_bytes,
+        })?;
+        let Some(&inst) = insts.get(idx) else {
+            return Err(A64EvalError::PcOutOfBounds {
+                pc: st.pc,
+                code_bytes,
+            });
+        };
+
+        let mut next_pc = st.pc.wrapping_add(4);
+        match inst {
+            A64Inst::AddReg { rd, rn, rm } => {
+                let v = st.read_reg_z(rn).wrapping_add(st.read_reg_z(rm));
+                st.write_reg_z(rd, v);
+            }
+            A64Inst::AddsReg { rd, rn, rm } => {
+                let a = st.read_reg_z(rn);
+                let b = st.read_reg_z(rm);
+                let v = a.wrapping_add(b);
+                st.write_reg_z(rd, v);
+                st.flags = add_flags64(a, b);
+            }
+            A64Inst::SubReg { rd, rn, rm } => {
+                let v = st.read_reg_z(rn).wrapping_sub(st.read_reg_z(rm));
+                st.write_reg_z(rd, v);
+            }
+            A64Inst::SubsReg { rd, rn, rm } => {
+                let a = st.read_reg_z(rn);
+                let b = st.read_reg_z(rm);
+                let v = a.wrapping_sub(b);
+                st.write_reg_z(rd, v);
+                st.flags = sub_flags64(a, b);
+            }
+            A64Inst::AndReg { rd, rn, rm } => {
+                let v = st.read_reg_z(rn) & st.read_reg_z(rm);
+                st.write_reg_z(rd, v);
+            }
+            A64Inst::OrrReg { rd, rn, rm } => {
+                let v = st.read_reg_z(rn) | st.read_reg_z(rm);
+                st.write_reg_z(rd, v);
+            }
+            A64Inst::EorReg { rd, rn, rm } => {
+                let v = st.read_reg_z(rn) ^ st.read_reg_z(rm);
+                st.write_reg_z(rd, v);
+            }
+            A64Inst::AndsReg { rd, rn, rm } => {
+                let v = st.read_reg_z(rn) & st.read_reg_z(rm);
+                st.write_reg_z(rd, v);
+                st.flags = A64EvalFlags {
+                    n: (v >> 63) != 0,
+                    z: v == 0,
+                    c: false,
+                    v: false,
+                };
+            }
+            A64Inst::AddImm { rd, rn, imm12 } => {
+                let v = st.read_reg_sp(rn).wrapping_add(u64::from(imm12));
+                st.write_reg_sp(rd, v);
+            }
+            A64Inst::AddsImm { rd, rn, imm12 } => {
+                let a = st.read_reg_sp(rn);
+                let b = u64::from(imm12);
+                let v = a.wrapping_add(b);
+                st.write_reg_z(rd, v);
+                st.flags = add_flags64(a, b);
+            }
+            A64Inst::SubImm { rd, rn, imm12 } => {
+                let v = st.read_reg_sp(rn).wrapping_sub(u64::from(imm12));
+                st.write_reg_sp(rd, v);
+            }
+            A64Inst::SubsImm { rd, rn, imm12 } => {
+                let a = st.read_reg_sp(rn);
+                let b = u64::from(imm12);
+                let v = a.wrapping_sub(b);
+                st.write_reg_z(rd, v);
+                st.flags = sub_flags64(a, b);
+            }
+            A64Inst::AndImm { rd, rn, imm } => {
+                let v = st.read_reg_z(rn) & imm;
+                st.write_reg_sp(rd, v);
+            }
+            A64Inst::OrrImm { rd, rn, imm } => {
+                let v = st.read_reg_z(rn) | imm;
+                st.write_reg_sp(rd, v);
+            }
+            A64Inst::EorImm { rd, rn, imm } => {
+                let v = st.read_reg_z(rn) ^ imm;
+                st.write_reg_sp(rd, v);
+            }
+            A64Inst::AndsImm { rd, rn, imm } => {
+                let v = st.read_reg_z(rn) & imm;
+                st.write_reg_z(rd, v);
+                st.flags = A64EvalFlags {
+                    n: (v >> 63) != 0,
+                    z: v == 0,
+                    c: false,
+                    v: false,
+                };
+            }
+            A64Inst::LslReg { rd, rn, rm } => {
+                let sh = (st.read_reg_z(rm) & 63) as u32;
+                let v = st.read_reg_z(rn) << sh;
+                st.write_reg_z(rd, v);
+            }
+            A64Inst::LsrReg { rd, rn, rm } => {
+                let sh = (st.read_reg_z(rm) & 63) as u32;
+                let v = st.read_reg_z(rn) >> sh;
+                st.write_reg_z(rd, v);
+            }
+            A64Inst::AsrReg { rd, rn, rm } => {
+                let sh = (st.read_reg_z(rm) & 63) as u32;
+                let v = ((st.read_reg_z(rn) as i64) >> sh) as u64;
+                st.write_reg_z(rd, v);
+            }
+            A64Inst::Mul { rd, rn, rm } => {
+                let v = st.read_reg_z(rn).wrapping_mul(st.read_reg_z(rm));
+                st.write_reg_z(rd, v);
+            }
+            A64Inst::LslImm { rd, rn, shamt } => {
+                let v = st.read_reg_z(rn) << u32::from(shamt & 63);
+                st.write_reg_z(rd, v);
+            }
+            A64Inst::LsrImm { rd, rn, shamt } => {
+                let v = st.read_reg_z(rn) >> u32::from(shamt & 63);
+                st.write_reg_z(rd, v);
+            }
+            A64Inst::AsrImm { rd, rn, shamt } => {
+                let v = ((st.read_reg_z(rn) as i64) >> u32::from(shamt & 63)) as u64;
+                st.write_reg_z(rd, v);
+            }
+            A64Inst::Movz { rd, imm16, hw } => {
+                let v = u64::from(imm16) << (u32::from(hw) * 16);
+                st.write_reg_z(rd, v);
+            }
+            A64Inst::Movn { rd, imm16, hw } => {
+                let v = !(u64::from(imm16) << (u32::from(hw) * 16));
+                st.write_reg_z(rd, v);
+            }
+            A64Inst::Movk { rd, imm16, hw } => {
+                let shift = u32::from(hw) * 16;
+                let cur = st.read_reg_z(rd);
+                let v = (cur & !(0xFFFFu64 << shift)) | (u64::from(imm16) << shift);
+                st.write_reg_z(rd, v);
+            }
+            A64Inst::Csinc { rd, rn, rm, cond } => {
+                let v = if eval_cond(st.flags, cond) {
+                    st.read_reg_z(rn)
+                } else {
+                    st.read_reg_z(rm).wrapping_add(1)
+                };
+                st.write_reg_z(rd, v);
+            }
+            A64Inst::B { byte_offset } => {
+                next_pc = st.pc.wrapping_add_signed(i64::from(byte_offset));
+            }
+            A64Inst::BCond { cond, byte_offset } => {
+                if eval_cond(st.flags, cond) {
+                    next_pc = st.pc.wrapping_add_signed(i64::from(byte_offset));
+                }
+            }
+            A64Inst::Cbz { rt, byte_offset } => {
+                if st.read_reg_z(rt) == 0 {
+                    next_pc = st.pc.wrapping_add_signed(i64::from(byte_offset));
+                }
+            }
+            A64Inst::Cbnz { rt, byte_offset } => {
+                if st.read_reg_z(rt) != 0 {
+                    next_pc = st.pc.wrapping_add_signed(i64::from(byte_offset));
+                }
+            }
+            A64Inst::Ret { rn } => {
+                let target = st.read_reg_z(rn);
+                st.halted = target == st.ret_addr;
+                next_pc = target;
+            }
+            A64Inst::LdrU8 {
+                rt,
+                rn,
+                byte_offset,
+            } => {
+                let addr = st.read_reg_sp(rn).wrapping_add(u64::from(byte_offset));
+                let v = st.read_mem_le(addr, 1);
+                st.write_reg_z(rt, v);
+            }
+            A64Inst::LdrU16 {
+                rt,
+                rn,
+                byte_offset,
+            } => {
+                let addr = st.read_reg_sp(rn).wrapping_add(u64::from(byte_offset));
+                let v = st.read_mem_le(addr, 2);
+                st.write_reg_z(rt, v);
+            }
+            A64Inst::LdrU32 {
+                rt,
+                rn,
+                byte_offset,
+            } => {
+                let addr = st.read_reg_sp(rn).wrapping_add(u64::from(byte_offset));
+                let v = st.read_mem_le(addr, 4);
+                st.write_reg_z(rt, v);
+            }
+            A64Inst::LdrU64 {
+                rt,
+                rn,
+                byte_offset,
+            } => {
+                let addr = st.read_reg_sp(rn).wrapping_add(u64::from(byte_offset));
+                let v = st.read_mem_le(addr, 8);
+                st.write_reg_z(rt, v);
+            }
+            A64Inst::StrU8 {
+                rt,
+                rn,
+                byte_offset,
+            } => {
+                let addr = st.read_reg_sp(rn).wrapping_add(u64::from(byte_offset));
+                let v = st.read_reg_z(rt);
+                st.write_mem_le(addr, v, 1);
+            }
+            A64Inst::StrU16 {
+                rt,
+                rn,
+                byte_offset,
+            } => {
+                let addr = st.read_reg_sp(rn).wrapping_add(u64::from(byte_offset));
+                let v = st.read_reg_z(rt);
+                st.write_mem_le(addr, v, 2);
+            }
+            A64Inst::StrU32 {
+                rt,
+                rn,
+                byte_offset,
+            } => {
+                let addr = st.read_reg_sp(rn).wrapping_add(u64::from(byte_offset));
+                let v = st.read_reg_z(rt);
+                st.write_mem_le(addr, v, 4);
+            }
+            A64Inst::StrU64 {
+                rt,
+                rn,
+                byte_offset,
+            } => {
+                let addr = st.read_reg_sp(rn).wrapping_add(u64::from(byte_offset));
+                let v = st.read_reg_z(rt);
+                st.write_mem_le(addr, v, 8);
+            }
+            A64Inst::Nop => {}
+            other => {
+                return Err(A64EvalError::UnsupportedInstruction {
+                    pc: st.pc,
+                    inst: other,
+                });
+            }
+        }
+        st.pc = next_pc;
+        st.steps = st.steps.saturating_add(1);
+    }
+
+    if st.halted {
+        Ok(st)
+    } else {
+        Err(A64EvalError::FuelExhausted { steps: st.steps })
+    }
+}

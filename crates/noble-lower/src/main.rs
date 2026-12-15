@@ -6,6 +6,9 @@ mod noble_synth_check;
 use std::io::Read as _;
 use std::path::PathBuf;
 
+use noble_lower::aarch64_lower::{
+    emit_builtin_aarch64_kernel, lower_nssa_to_aarch64, BuiltinAarch64Kernel,
+};
 use noble_lower::affine_check::{
     audit_lowered_llvm_provenance, check_noble_buffer_linearity, AffineProofCertificate,
 };
@@ -3157,6 +3160,133 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("compile-aarch64") {
+        let rest = &args[2..];
+        let kernel_arg = cli_arg_val(rest, "--kernel")
+            .filter(|v| !v.trim().is_empty() && !v.starts_with("--"));
+        let ssa_arg = cli_arg_val(rest, "--ssa")
+            .filter(|v| !v.trim().is_empty() && !v.starts_with("--"));
+        let out_bin = cli_arg_val(rest, "--out-bin")
+            .filter(|v| !v.trim().is_empty() && !v.starts_with("--"))
+            .map(PathBuf::from);
+        let out_json = cli_arg_val(rest, "--out-json")
+            .filter(|v| !v.trim().is_empty() && !v.starts_with("--"))
+            .map(PathBuf::from);
+
+        let lowered = match (kernel_arg, ssa_arg) {
+            (Some(kname), None) => match BuiltinAarch64Kernel::parse_strict(&kname)
+                .and_then(emit_builtin_aarch64_kernel)
+            {
+                Ok(k) => k,
+                Err(err) => {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "status": "rejected",
+                            "compiler_trust_role": "untrusted",
+                            "error_code": err.code(),
+                            "error": err.to_string(),
+                        })
+                    );
+                    std::process::exit(1);
+                }
+            },
+            (None, Some(ssa_path)) => {
+                let ssa_src = match std::fs::read_to_string(&ssa_path) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "status": "error",
+                                "compiler_trust_role": "untrusted",
+                                "error_code": "E_A64_LOWER_IO",
+                                "error": format!("failed to read `{ssa_path}`: {err}"),
+                            })
+                        );
+                        std::process::exit(1);
+                    }
+                };
+                let reg = CalleeRegistry::with_builtin_proved_kernels();
+                let prog = match noble_ssa::nssa_store_world_ir::parse_store_world_ssa(&ssa_src, &reg)
+                {
+                    Ok(p) => p,
+                    Err(err) => {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "status": "rejected",
+                                "compiler_trust_role": "untrusted",
+                                "error_code": "E_A64_LOWER_PARSE",
+                                "error": err.to_string(),
+                            })
+                        );
+                        std::process::exit(1);
+                    }
+                };
+                match lower_nssa_to_aarch64(&prog) {
+                    Ok(k) => k,
+                    Err(err) => {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "status": "rejected",
+                                "compiler_trust_role": "untrusted",
+                                "error_code": err.code(),
+                                "error": err.to_string(),
+                            })
+                        );
+                        std::process::exit(1);
+                    }
+                }
+            }
+            _ => {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "status": "error",
+                        "compiler_trust_role": "untrusted",
+                        "error_code": "E_A64_LOWER_USAGE",
+                        "error": "compile-aarch64 requires exactly one of --kernel <name> or --ssa <file.nssa> [--out-bin <path>] [--out-json <path>]",
+                    })
+                );
+                std::process::exit(2);
+            }
+        };
+
+        if let Some(bin_path) = out_bin {
+            if let Err(err) = std::fs::write(&bin_path, &lowered.bytes) {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "status": "error",
+                        "compiler_trust_role": "untrusted",
+                        "error_code": "E_A64_LOWER_IO",
+                        "error": format!("failed to write `{}`: {err}", bin_path.display()),
+                    })
+                );
+                std::process::exit(1);
+            }
+        }
+        let report = lowered.to_compile_report();
+        let pretty = serde_json::to_string_pretty(&report).unwrap_or_default();
+        if let Some(json_path) = out_json {
+            if let Err(err) = std::fs::write(&json_path, &pretty) {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "status": "error",
+                        "compiler_trust_role": "untrusted",
+                        "error_code": "E_A64_LOWER_IO",
+                        "error": format!("failed to write `{}`: {err}", json_path.display()),
+                    })
+                );
+                std::process::exit(1);
+            }
+        }
+        println!("{pretty}");
         return;
     }
     let input = if args.len() == 3 && args[1] == "--request" {
