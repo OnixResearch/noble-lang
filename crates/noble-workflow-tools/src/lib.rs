@@ -6,11 +6,13 @@
 
 pub mod common;
 pub mod ebpf;
+pub mod ecp5_bench;
 pub mod extract_bytes;
 pub mod hints;
 pub mod levenshtein;
 pub mod proof_oracle;
 pub mod rsi_factory;
+pub mod rsi_foundry;
 pub mod rtl;
 pub mod sandbox;
 pub mod ship;

@@ -2,8 +2,7 @@
 //! Standalone runnable binary for Track 1 (`ecp5_live_bench`):
 //!   cargo run --offline --release -p noble-workflow-tools --example ecp5_live_bench -- all
 
-#[path = "../src/ecp5_bench.rs"]
-mod ecp5_bench;
+use noble_workflow_tools::ecp5_bench;
 
 use std::env;
 use std::process;

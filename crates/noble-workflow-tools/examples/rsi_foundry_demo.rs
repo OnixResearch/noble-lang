@@ -21,8 +21,7 @@
 //!    and honest trust-boundary accounting (`foundry_trust_role: "untrusted_search_orchestrator"`,
 //!    `execution_admitted: false`).
 
-#[path = "../src/rsi_foundry.rs"]
-mod rsi_foundry;
+use noble_workflow_tools::rsi_foundry;
 
 use std::collections::BTreeMap;
 use std::env;

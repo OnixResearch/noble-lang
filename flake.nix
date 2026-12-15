@@ -400,11 +400,13 @@ EOF
             -p noble-witness-check \
             -p noble-ci-gates
           cargo test --offline --frozen --release --target "$TARGET_TRIPLE" \
-            -p noble-tools --lib --test noble_cli_smoke
+            -p noble-tools --lib --test noble_cli_smoke --test noble_check_smoke
 
-          echo "=== [2/6] cargo test: Adapted LAP + live Lean 4.35 X86_64EncodingDiff & Aarch64EncodingDiff + AArch64 E2E + Standing Recipes ==="
+          echo "=== [2/6] cargo test: Adapted LAP + live Lean 4.35 X86_64EncodingDiff & Aarch64EncodingDiff + AArch64 E2E + RewriteOpt + Standing Recipes + Workflow Foundry/ECP5 ==="
           cargo test --offline --frozen --release --target "$TARGET_TRIPLE" \
-            -p noble-lower --test x86_typed_differential --test aarch64_typed_differential --test aarch64_lower_e2e --test recipe_standing_replay
+            -p noble-lower --test x86_typed_differential --test aarch64_typed_differential --test aarch64_lower_e2e --test rewrite_opt_e2e --test recipe_standing_replay
+          cargo test --offline --frozen --release --target "$TARGET_TRIPLE" \
+            -p noble-workflow-tools --lib --example rsi_foundry_demo --example ecp5_live_bench
 
           GATES_BIN="$PWD/$RELEASE_DIR/noble-ci-gates"
           LOWER_BIN="$PWD/$RELEASE_DIR/noble-lower"
@@ -1086,6 +1088,22 @@ ${verifyModuleCalls}
               "NobleRewriteTrace.neg_secret_addr_rewrite_rejected"
               "NobleRewriteTrace.alphaRefactor_preserves_eval_and_spec"
               "NobleRewriteTrace.demoAlphaRefactor_transfers_spec"
+            ];
+          }
+          {
+            name = "NobleRewriteTraceExt";
+            minDecls = 19;
+            theorems = [
+              "NobleRewriteTraceExt.totalCertifiedRewriteRuleCount_ge_20"
+              "NobleRewriteTraceExt.replayExtRewriteTrace_sound"
+              "NobleRewriteTraceExt.checkExtProgramCT_sound"
+              "NobleRewriteTraceExt.positive_ext_rewrite_and_ct_sound"
+              "NobleRewriteTraceExt.rol64_comp"
+              "NobleRewriteTraceExt.v128Rol32x4_comp"
+              "NobleRewriteTraceExt.v128Rol64x2_comp"
+              "NobleRewriteTraceExt.neg_ext_secret_branch_rejected"
+              "NobleRewriteTraceExt.neg_ext_secret_load_addr_rejected"
+              "NobleRewriteTraceExt.neg_ext_secret_store_addr_rejected"
             ];
           }
         ];
