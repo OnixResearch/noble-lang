@@ -1,0 +1,748 @@
+{
+  "schema": "noble-npkg-conformance-vectors/v1",
+  "scope_card_boundary": "Per docs/SCOPE_CARD.md: noble-verify-core (#![no_std]) authenticates whole-container structure, NFAT multi-ISA slices, and whole-text keyless BLAKE3 / LMS / HSS pins; hosted verifiers (noble-witness-check, sdk-python, sdk-bun, sdk-go) additionally enforce noble-pinned-spec-manifest/v2 per-symbol exact code & offset pins and symbol-set bijection. Keyless pin verification yields trust_level=authenticated_pinned_code (lean_proof_replayed=false), NOT Lean 4.35 proof replay.",
+  "verifiers": [
+    "noble-verify-core",
+    "noble-witness-check",
+    "sdk-python",
+    "sdk-bun",
+    "sdk-go"
+  ],
+  "fixtures_total_bytes": 28338,
+  "known_divergences": [
+    {
+      "id": "D1_SYMBOL_RECEIPTS_BLAKE3_SEMANTICS",
+      "summary": "For witness='symbol_receipts', noble-witness-check (and noble-tools/noble-embed) compares manifest.symbol_receipts_blake3 against structured bundle.bundle_blake3 (domain 'noble-symbol-receipt-bundle-digest/v1'), whereas sdk-python, sdk-bun, and sdk-go compare it against raw BLAKE3(witness_bytes).",
+      "affected_vectors": [
+        "pos_05_v1_symbol_receipts_bundle_digest",
+        "pos_06_v1_symbol_receipts_raw_section_digest"
+      ]
+    },
+    {
+      "id": "D2_WITNESS_CHECK_V1_ONLY_NO_NFAT",
+      "summary": "noble-verify-core, sdk-python, sdk-bun, and sdk-go all support NPKG\\x02 fat multi-ISA containers (NPKG_FLAG_FAT_MULTI_ISA + NFAT payload directory), whereas noble-witness-check/src/npkg.rs currently accepts only NPKG\\x01 single-ISA containers and rejects NPKG\\x02 with E_NPKG_BAD_MAGIC.",
+      "affected_vectors": [
+        "pos_02_v2_fat_multi_isa_x86_64_valid",
+        "pos_03_v2_fat_multi_isa_aarch64_valid",
+        "neg_03_flip_1bit_nfat_directory",
+        "neg_04_flip_1bit_nfat_second_isa_slice",
+        "neg_11_fat_npkg_without_target_isa",
+        "neg_12_fat_npkg_nonexistent_target_isa"
+      ]
+    },
+    {
+      "id": "D3_METADATA_JSON_AND_WITNESS_NONE_STRICTNESS",
+      "summary": "noble-witness-check parses .npkg metadata JSON strictly (rejecting duplicate keys and requiring spec_id/contract_id/abi_id parity) and rejects witness='none' when container witness_len > 0; sdk-python, sdk-bun, and sdk-go treat metadata as opaque BLAKE3-checked bytes and do not reject witness_len > 0 under witness='none'.",
+      "affected_vectors": []
+    }
+  ],
+  "vectors": [
+    {
+      "id": "pos_01_v1_single_isa_valid",
+      "category": "positive",
+      "description": "Valid v1 single-ISA .npkg (2 symbols, real ET_DYN ELF64) with exact v2 manifest pin (witness=none)",
+      "npkg_file": "fixtures/v1_single_isa.npkg",
+      "manifest_file": "manifests/v1_single_isa_valid.json",
+      "target_isa": null,
+      "mutation": null,
+      "post_auth_lookup_symbol": null,
+      "verify_core_pin": {
+        "spec_id": "d864021e229aedd71714f7861ac8e5cc1b1a146af5d3e97d06eff2d17b4486f6",
+        "exec_text_blake3": "f8dc9be8f5771559ca1637c88d08a86a7fc03f65f022216b77dcaba9340e5e76",
+        "artifact_blake3": "7600696c41a2cde078607b7934f6fffd086a924d2f1e71f4c93e5a6811be8c87"
+      },
+      "expected_accept": true,
+      "applicable_verifiers": [
+        "noble-verify-core",
+        "noble-witness-check",
+        "sdk-python",
+        "sdk-bun",
+        "sdk-go"
+      ],
+      "expected_error_class": null,
+      "verifier_divergences": {}
+    },
+    {
+      "id": "pos_02_v2_fat_multi_isa_x86_64_valid",
+      "category": "positive",
+      "description": "Valid v2 multi-ISA fat .npkg (NFAT x86_64-baseline + aarch64-neon) selecting x86_64-baseline",
+      "npkg_file": "fixtures/v2_fat_multi_isa.npkg",
+      "manifest_file": "manifests/v2_fat_x86_64_valid.json",
+      "target_isa": "x86_64-baseline",
+      "mutation": null,
+      "post_auth_lookup_symbol": null,
+      "verify_core_pin": {
+        "spec_id": "97043c7cc965c00f3d50aaea9751616bce1dace8c657a687dc4143e7c10ecd26",
+        "exec_text_blake3": "e18b1a27c79c75d05271b5d264ea8690a06411ee20117696e6d7ae4019cb73ee",
+        "artifact_blake3": "4d163fa2380460dbef1ea1ff64b50e1f58aa26880835f6f2a60cf17a8c8c6300"
+      },
+      "expected_accept": true,
+      "applicable_verifiers": [
+        "noble-verify-core",
+        "sdk-python",
+        "sdk-bun",
+        "sdk-go"
+      ],
+      "expected_error_class": null,
+      "verifier_divergences": {
+        "noble-witness-check": {
+          "divergence_id": "D2_WITNESS_CHECK_V1_ONLY_NO_NFAT",
+          "observed_accept": false,
+          "observed_error_class": "bad_magic"
+        }
+      }
+    },
+    {
+      "id": "pos_03_v2_fat_multi_isa_aarch64_valid",
+      "category": "positive",
+      "description": "Valid v2 multi-ISA fat .npkg (NFAT x86_64-baseline + aarch64-neon) selecting aarch64-neon",
+      "npkg_file": "fixtures/v2_fat_multi_isa.npkg",
+      "manifest_file": "manifests/v2_fat_aarch64_valid.json",
+      "target_isa": "aarch64-neon",
+      "mutation": null,
+      "post_auth_lookup_symbol": null,
+      "verify_core_pin": {
+        "spec_id": "97043c7cc965c00f3d50aaea9751616bce1dace8c657a687dc4143e7c10ecd26",
+        "exec_text_blake3": "e18b1a27c79c75d05271b5d264ea8690a06411ee20117696e6d7ae4019cb73ee",
+        "artifact_blake3": "4d163fa2380460dbef1ea1ff64b50e1f58aa26880835f6f2a60cf17a8c8c6300"
+      },
+      "expected_accept": true,
+      "applicable_verifiers": [
+        "noble-verify-core",
+        "sdk-python",
+        "sdk-bun",
+        "sdk-go"
+      ],
+      "expected_error_class": null,
+      "verifier_divergences": {
+        "noble-witness-check": {
+          "divergence_id": "D2_WITNESS_CHECK_V1_ONLY_NO_NFAT",
+          "observed_accept": false,
+          "observed_error_class": "bad_magic"
+        }
+      }
+    },
+    {
+      "id": "pos_04_v1_witness_default_receipts_valid",
+      "category": "positive",
+      "description": "Valid v1 .npkg with non-empty noble-symbol-receipt-bundle/v1 witness under default v2 receipts policy (5/5 verifiers agree)",
+      "npkg_file": "fixtures/v1_with_witness.npkg",
+      "manifest_file": "manifests/v1_witness_default_valid.json",
+      "target_isa": null,
+      "mutation": null,
+      "post_auth_lookup_symbol": null,
+      "verify_core_pin": {
+        "spec_id": "79e372cb85682ed33a1ade9c7e581b8e6b99931bd257f8d272dd353f9adafdc1",
+        "exec_text_blake3": "e6257c3077a60a767f3cbefe27f19c9bf28cd72fa2fbafe76b00c1f39e0e2b6c",
+        "artifact_blake3": "e7e9bb7d5e637174d884fa9a92d6a3777f02175970631762a434df5cd2a8575d"
+      },
+      "expected_accept": true,
+      "applicable_verifiers": [
+        "noble-verify-core",
+        "noble-witness-check",
+        "sdk-python",
+        "sdk-bun",
+        "sdk-go"
+      ],
+      "expected_error_class": null,
+      "verifier_divergences": {}
+    },
+    {
+      "id": "pos_05_v1_symbol_receipts_bundle_digest",
+      "category": "positive",
+      "description": "Valid v1 .npkg with witness=symbol_receipts pinning structured bundle_blake3 (Rust witness-check/tools/embed definition; D1 divergence with Python/Bun/Go SDKs)",
+      "npkg_file": "fixtures/v1_with_witness.npkg",
+      "manifest_file": "manifests/v1_symbol_receipts_bundle_digest.json",
+      "target_isa": null,
+      "mutation": null,
+      "post_auth_lookup_symbol": null,
+      "verify_core_pin": {
+        "spec_id": "79e372cb85682ed33a1ade9c7e581b8e6b99931bd257f8d272dd353f9adafdc1",
+        "exec_text_blake3": "e6257c3077a60a767f3cbefe27f19c9bf28cd72fa2fbafe76b00c1f39e0e2b6c",
+        "artifact_blake3": "e7e9bb7d5e637174d884fa9a92d6a3777f02175970631762a434df5cd2a8575d"
+      },
+      "expected_accept": true,
+      "applicable_verifiers": [
+        "noble-verify-core",
+        "noble-witness-check"
+      ],
+      "expected_error_class": null,
+      "verifier_divergences": {
+        "sdk-python": {
+          "divergence_id": "D1_SYMBOL_RECEIPTS_BLAKE3_SEMANTICS",
+          "observed_accept": false,
+          "observed_error_class": "witness_hash_mismatch"
+        },
+        "sdk-bun": {
+          "divergence_id": "D1_SYMBOL_RECEIPTS_BLAKE3_SEMANTICS",
+          "observed_accept": false,
+          "observed_error_class": "witness_hash_mismatch"
+        },
+        "sdk-go": {
+          "divergence_id": "D1_SYMBOL_RECEIPTS_BLAKE3_SEMANTICS",
+          "observed_accept": false,
+          "observed_error_class": "witness_hash_mismatch"
+        }
+      }
+    },
+    {
+      "id": "pos_06_v1_symbol_receipts_raw_section_digest",
+      "category": "positive",
+      "description": "Valid v1 .npkg with witness=symbol_receipts pinning raw BLAKE3(witness_bytes) (Python/Bun/Go SDK definition; D1 divergence with Rust witness-check)",
+      "npkg_file": "fixtures/v1_with_witness.npkg",
+      "manifest_file": "manifests/v1_symbol_receipts_raw_digest.json",
+      "target_isa": null,
+      "mutation": null,
+      "post_auth_lookup_symbol": null,
+      "verify_core_pin": {
+        "spec_id": "79e372cb85682ed33a1ade9c7e581b8e6b99931bd257f8d272dd353f9adafdc1",
+        "exec_text_blake3": "e6257c3077a60a767f3cbefe27f19c9bf28cd72fa2fbafe76b00c1f39e0e2b6c",
+        "artifact_blake3": "e7e9bb7d5e637174d884fa9a92d6a3777f02175970631762a434df5cd2a8575d"
+      },
+      "expected_accept": true,
+      "applicable_verifiers": [
+        "noble-verify-core",
+        "sdk-python",
+        "sdk-bun",
+        "sdk-go"
+      ],
+      "expected_error_class": null,
+      "verifier_divergences": {
+        "noble-witness-check": {
+          "divergence_id": "D1_SYMBOL_RECEIPTS_BLAKE3_SEMANTICS",
+          "observed_accept": false,
+          "observed_error_class": "witness_hash_mismatch"
+        }
+      }
+    },
+    {
+      "id": "neg_01_flip_1bit_exec_text",
+      "category": "negative",
+      "description": "1-bit flip inside .text executable payload section",
+      "npkg_file": "fixtures/v1_single_isa.npkg",
+      "manifest_file": "manifests/v1_single_isa_valid.json",
+      "target_isa": null,
+      "mutation": {
+        "kind": "xor_byte",
+        "offset": 4096,
+        "mask": 1
+      },
+      "post_auth_lookup_symbol": null,
+      "verify_core_pin": {
+        "spec_id": "d864021e229aedd71714f7861ac8e5cc1b1a146af5d3e97d06eff2d17b4486f6",
+        "exec_text_blake3": "f8dc9be8f5771559ca1637c88d08a86a7fc03f65f022216b77dcaba9340e5e76",
+        "artifact_blake3": "7600696c41a2cde078607b7934f6fffd086a924d2f1e71f4c93e5a6811be8c87"
+      },
+      "expected_accept": false,
+      "applicable_verifiers": [
+        "noble-verify-core",
+        "noble-witness-check",
+        "sdk-python",
+        "sdk-bun",
+        "sdk-go"
+      ],
+      "expected_error_class": "section_hash_mismatch",
+      "verifier_divergences": {}
+    },
+    {
+      "id": "neg_02_flip_1bit_header",
+      "category": "negative",
+      "description": "1-bit flip inside 512-byte .npkg header (spec_id byte 20)",
+      "npkg_file": "fixtures/v1_single_isa.npkg",
+      "manifest_file": "manifests/v1_single_isa_valid.json",
+      "target_isa": null,
+      "mutation": {
+        "kind": "xor_byte",
+        "offset": 20,
+        "mask": 1
+      },
+      "post_auth_lookup_symbol": null,
+      "verify_core_pin": {
+        "spec_id": "d864021e229aedd71714f7861ac8e5cc1b1a146af5d3e97d06eff2d17b4486f6",
+        "exec_text_blake3": "f8dc9be8f5771559ca1637c88d08a86a7fc03f65f022216b77dcaba9340e5e76",
+        "artifact_blake3": "7600696c41a2cde078607b7934f6fffd086a924d2f1e71f4c93e5a6811be8c87"
+      },
+      "expected_accept": false,
+      "applicable_verifiers": [
+        "noble-verify-core",
+        "noble-witness-check",
+        "sdk-python",
+        "sdk-bun",
+        "sdk-go"
+      ],
+      "expected_error_class": "header_hash_mismatch",
+      "verifier_divergences": {}
+    },
+    {
+      "id": "neg_03_flip_1bit_nfat_directory",
+      "category": "negative",
+      "description": "1-bit flip inside NFAT slice directory record (second ISA entry hash)",
+      "npkg_file": "fixtures/v2_fat_multi_isa.npkg",
+      "manifest_file": "manifests/v2_fat_x86_64_valid.json",
+      "target_isa": "x86_64-baseline",
+      "mutation": {
+        "kind": "xor_byte",
+        "offset": 8304,
+        "mask": 1
+      },
+      "post_auth_lookup_symbol": null,
+      "verify_core_pin": {
+        "spec_id": "97043c7cc965c00f3d50aaea9751616bce1dace8c657a687dc4143e7c10ecd26",
+        "exec_text_blake3": "e18b1a27c79c75d05271b5d264ea8690a06411ee20117696e6d7ae4019cb73ee",
+        "artifact_blake3": "4d163fa2380460dbef1ea1ff64b50e1f58aa26880835f6f2a60cf17a8c8c6300"
+      },
+      "expected_accept": false,
+      "applicable_verifiers": [
+        "noble-verify-core",
+        "sdk-python",
+        "sdk-bun",
+        "sdk-go"
+      ],
+      "expected_error_class": "section_hash_mismatch",
+      "verifier_divergences": {
+        "noble-witness-check": {
+          "divergence_id": "D2_WITNESS_CHECK_V1_ONLY_NO_NFAT",
+          "observed_accept": false,
+          "observed_error_class": "bad_magic"
+        }
+      }
+    },
+    {
+      "id": "neg_04_flip_1bit_nfat_second_isa_slice",
+      "category": "negative",
+      "description": "1-bit flip inside NFAT second ISA slice (aarch64-neon) with recomputed outer payload/header hashes -> inner NFAT slice BLAKE3 mismatch",
+      "npkg_file": "fixtures/v2_fat_multi_isa.npkg",
+      "manifest_file": "manifests/v2_fat_x86_64_valid.json",
+      "target_isa": "x86_64-baseline",
+      "mutation": {
+        "kind": "xor_byte_rehash_outer_payload",
+        "offset": 8415,
+        "mask": 1
+      },
+      "post_auth_lookup_symbol": null,
+      "verify_core_pin": {
+        "spec_id": "97043c7cc965c00f3d50aaea9751616bce1dace8c657a687dc4143e7c10ecd26",
+        "exec_text_blake3": "e18b1a27c79c75d05271b5d264ea8690a06411ee20117696e6d7ae4019cb73ee",
+        "artifact_blake3": "4d163fa2380460dbef1ea1ff64b50e1f58aa26880835f6f2a60cf17a8c8c6300"
+      },
+      "expected_accept": false,
+      "applicable_verifiers": [
+        "noble-verify-core",
+        "sdk-python",
+        "sdk-bun",
+        "sdk-go"
+      ],
+      "expected_error_class": "slice_hash_mismatch",
+      "verifier_divergences": {
+        "noble-witness-check": {
+          "divergence_id": "D2_WITNESS_CHECK_V1_ONLY_NO_NFAT",
+          "observed_accept": false,
+          "observed_error_class": "bad_magic"
+        }
+      }
+    },
+    {
+      "id": "neg_05_v1_spec_only_manifest_rejected",
+      "category": "negative",
+      "description": "Spec-only noble-pinned-spec-manifest/v1 MUST be rejected fail-closed",
+      "npkg_file": "fixtures/v1_single_isa.npkg",
+      "manifest_file": "manifests/neg_v1_spec_only.json",
+      "target_isa": null,
+      "mutation": null,
+      "post_auth_lookup_symbol": null,
+      "verify_core_pin": null,
+      "expected_accept": false,
+      "applicable_verifiers": [
+        "noble-witness-check",
+        "sdk-python",
+        "sdk-bun",
+        "sdk-go"
+      ],
+      "expected_error_class": "v1_manifest_rejected",
+      "verifier_divergences": {}
+    },
+    {
+      "id": "neg_06_missing_required_symbol_in_npkg",
+      "category": "negative",
+      "description": "Manifest pins a required symbol (noble_missing_fn) absent from .npkg",
+      "npkg_file": "fixtures/v1_single_isa.npkg",
+      "manifest_file": "manifests/neg_missing_symbol.json",
+      "target_isa": null,
+      "mutation": null,
+      "post_auth_lookup_symbol": null,
+      "verify_core_pin": null,
+      "expected_accept": false,
+      "applicable_verifiers": [
+        "noble-witness-check",
+        "sdk-python",
+        "sdk-bun",
+        "sdk-go"
+      ],
+      "expected_error_class": "symbol_bijection_mismatch",
+      "verifier_divergences": {}
+    },
+    {
+      "id": "neg_07_extra_unpinned_symbol_in_npkg",
+      "category": "negative",
+      "description": ".npkg exports extra unpinned symbol (noble_sub_u32), violating symbol-set bijection",
+      "npkg_file": "fixtures/v1_single_isa.npkg",
+      "manifest_file": "manifests/neg_extra_unpinned_symbol.json",
+      "target_isa": null,
+      "mutation": null,
+      "post_auth_lookup_symbol": null,
+      "verify_core_pin": null,
+      "expected_accept": false,
+      "applicable_verifiers": [
+        "noble-witness-check",
+        "sdk-python",
+        "sdk-bun",
+        "sdk-go"
+      ],
+      "expected_error_class": "symbol_bijection_mismatch",
+      "verifier_divergences": {}
+    },
+    {
+      "id": "neg_08_wrong_exec_offset_in_manifest",
+      "category": "negative",
+      "description": "Manifest pins wrong exec_offset (16 instead of 5) for noble_sub_u32",
+      "npkg_file": "fixtures/v1_single_isa.npkg",
+      "manifest_file": "manifests/neg_wrong_exec_offset.json",
+      "target_isa": null,
+      "mutation": null,
+      "post_auth_lookup_symbol": null,
+      "verify_core_pin": null,
+      "expected_accept": false,
+      "applicable_verifiers": [
+        "noble-witness-check",
+        "sdk-python",
+        "sdk-bun",
+        "sdk-go"
+      ],
+      "expected_error_class": "pin_offset_mismatch",
+      "verifier_divergences": {}
+    },
+    {
+      "id": "neg_09_wrong_artifact_blake3_in_manifest",
+      "category": "negative",
+      "description": "Wrong artifact_blake3 pin (1 nibble flipped in manifest / keyless pin)",
+      "npkg_file": "fixtures/v1_single_isa.npkg",
+      "manifest_file": "manifests/neg_wrong_artifact_blake3.json",
+      "target_isa": null,
+      "mutation": null,
+      "post_auth_lookup_symbol": null,
+      "verify_core_pin": {
+        "spec_id": "d864021e229aedd71714f7861ac8e5cc1b1a146af5d3e97d06eff2d17b4486f6",
+        "exec_text_blake3": "f8dc9be8f5771559ca1637c88d08a86a7fc03f65f022216b77dcaba9340e5e76",
+        "artifact_blake3": "0600696c41a2cde078607b7934f6fffd086a924d2f1e71f4c93e5a6811be8c87"
+      },
+      "expected_accept": false,
+      "applicable_verifiers": [
+        "noble-verify-core",
+        "noble-witness-check",
+        "sdk-python",
+        "sdk-bun",
+        "sdk-go"
+      ],
+      "expected_error_class": "pin_artifact_mismatch",
+      "verifier_divergences": {}
+    },
+    {
+      "id": "neg_10_wrong_spec_id_in_manifest",
+      "category": "negative",
+      "description": "Wrong spec_id pin (1 nibble flipped in manifest / keyless pin)",
+      "npkg_file": "fixtures/v1_with_witness.npkg",
+      "manifest_file": "manifests/neg_wrong_spec_id.json",
+      "target_isa": null,
+      "mutation": null,
+      "post_auth_lookup_symbol": null,
+      "verify_core_pin": {
+        "spec_id": "09e372cb85682ed33a1ade9c7e581b8e6b99931bd257f8d272dd353f9adafdc1",
+        "exec_text_blake3": "e6257c3077a60a767f3cbefe27f19c9bf28cd72fa2fbafe76b00c1f39e0e2b6c",
+        "artifact_blake3": "e7e9bb7d5e637174d884fa9a92d6a3777f02175970631762a434df5cd2a8575d"
+      },
+      "expected_accept": false,
+      "applicable_verifiers": [
+        "noble-verify-core",
+        "noble-witness-check",
+        "sdk-python",
+        "sdk-bun",
+        "sdk-go"
+      ],
+      "expected_error_class": "pin_spec_id_mismatch",
+      "verifier_divergences": {}
+    },
+    {
+      "id": "neg_11_fat_npkg_without_target_isa",
+      "category": "negative",
+      "description": "Fat multi-ISA .npkg loaded without explicit target_isa",
+      "npkg_file": "fixtures/v2_fat_multi_isa.npkg",
+      "manifest_file": "manifests/v2_fat_x86_64_valid.json",
+      "target_isa": null,
+      "mutation": null,
+      "post_auth_lookup_symbol": null,
+      "verify_core_pin": null,
+      "expected_accept": false,
+      "applicable_verifiers": [
+        "sdk-python",
+        "sdk-bun",
+        "sdk-go"
+      ],
+      "expected_error_class": "target_isa_required",
+      "verifier_divergences": {
+        "noble-witness-check": {
+          "divergence_id": "D2_WITNESS_CHECK_V1_ONLY_NO_NFAT",
+          "observed_accept": false,
+          "observed_error_class": "bad_magic"
+        }
+      }
+    },
+    {
+      "id": "neg_12_fat_npkg_nonexistent_target_isa",
+      "category": "negative",
+      "description": "Wrong/nonexistent target_isa (wasm32) requested on x86_64+aarch64 fat .npkg",
+      "npkg_file": "fixtures/v2_fat_multi_isa.npkg",
+      "manifest_file": "manifests/v2_fat_x86_64_valid.json",
+      "target_isa": "wasm32",
+      "mutation": null,
+      "post_auth_lookup_symbol": null,
+      "verify_core_pin": null,
+      "expected_accept": false,
+      "applicable_verifiers": [
+        "sdk-python",
+        "sdk-bun",
+        "sdk-go"
+      ],
+      "expected_error_class": "symbol_bijection_mismatch",
+      "verifier_divergences": {
+        "noble-witness-check": {
+          "divergence_id": "D2_WITNESS_CHECK_V1_ONLY_NO_NFAT",
+          "observed_accept": false,
+          "observed_error_class": "bad_magic"
+        }
+      }
+    },
+    {
+      "id": "neg_13_unpinned_symbol_lookup_after_auth",
+      "category": "negative",
+      "description": "Unpinned symbol lookup attempt (unpinned_smuggled_fn) after authenticated load",
+      "npkg_file": "fixtures/v1_single_isa.npkg",
+      "manifest_file": "manifests/v1_single_isa_valid.json",
+      "target_isa": null,
+      "mutation": null,
+      "post_auth_lookup_symbol": "unpinned_smuggled_fn",
+      "verify_core_pin": null,
+      "expected_accept": false,
+      "applicable_verifiers": [
+        "noble-witness-check",
+        "sdk-python",
+        "sdk-bun",
+        "sdk-go"
+      ],
+      "expected_error_class": "unpinned_symbol_lookup",
+      "verifier_divergences": {}
+    },
+    {
+      "id": "neg_14_symbol_receipts_empty_witness",
+      "category": "negative",
+      "description": "Manifest specifies witness=symbol_receipts against container with witness_len == 0",
+      "npkg_file": "fixtures/v1_single_isa.npkg",
+      "manifest_file": "manifests/neg_symbol_receipts_empty_witness.json",
+      "target_isa": null,
+      "mutation": null,
+      "post_auth_lookup_symbol": null,
+      "verify_core_pin": null,
+      "expected_accept": false,
+      "applicable_verifiers": [
+        "noble-witness-check",
+        "sdk-python",
+        "sdk-bun",
+        "sdk-go"
+      ],
+      "expected_error_class": "witness_missing",
+      "verifier_divergences": {}
+    },
+    {
+      "id": "neg_15_symbol_receipts_tampered_witness_bytes",
+      "category": "negative",
+      "description": "1-bit flip inside container witness section bytes -> container section BLAKE3 mismatch",
+      "npkg_file": "fixtures/v1_with_witness.npkg",
+      "manifest_file": "manifests/v1_witness_default_valid.json",
+      "target_isa": null,
+      "mutation": {
+        "kind": "xor_byte",
+        "offset": 11142,
+        "mask": 1
+      },
+      "post_auth_lookup_symbol": null,
+      "verify_core_pin": {
+        "spec_id": "79e372cb85682ed33a1ade9c7e581b8e6b99931bd257f8d272dd353f9adafdc1",
+        "exec_text_blake3": "e6257c3077a60a767f3cbefe27f19c9bf28cd72fa2fbafe76b00c1f39e0e2b6c",
+        "artifact_blake3": "e7e9bb7d5e637174d884fa9a92d6a3777f02175970631762a434df5cd2a8575d"
+      },
+      "expected_accept": false,
+      "applicable_verifiers": [
+        "noble-verify-core",
+        "noble-witness-check",
+        "sdk-python",
+        "sdk-bun",
+        "sdk-go"
+      ],
+      "expected_error_class": "section_hash_mismatch",
+      "verifier_divergences": {}
+    },
+    {
+      "id": "neg_16_symbol_receipts_blake3_mismatch",
+      "category": "negative",
+      "description": "witness=symbol_receipts with mismatched symbol_receipts_blake3 pin against intact witness container",
+      "npkg_file": "fixtures/v1_with_witness.npkg",
+      "manifest_file": "manifests/neg_symbol_receipts_bad_digest.json",
+      "target_isa": null,
+      "mutation": null,
+      "post_auth_lookup_symbol": null,
+      "verify_core_pin": null,
+      "expected_accept": false,
+      "applicable_verifiers": [
+        "noble-witness-check",
+        "sdk-python",
+        "sdk-bun",
+        "sdk-go"
+      ],
+      "expected_error_class": "witness_hash_mismatch",
+      "verifier_divergences": {}
+    },
+    {
+      "id": "neg_17_duplicate_json_key_in_manifest",
+      "category": "negative",
+      "description": "Duplicate JSON key (schema) in noble-pinned-spec-manifest/v2",
+      "npkg_file": "fixtures/v1_single_isa.npkg",
+      "manifest_file": "manifests/neg_duplicate_key.json",
+      "target_isa": null,
+      "mutation": null,
+      "post_auth_lookup_symbol": null,
+      "verify_core_pin": null,
+      "expected_accept": false,
+      "applicable_verifiers": [
+        "noble-witness-check",
+        "sdk-python",
+        "sdk-bun",
+        "sdk-go"
+      ],
+      "expected_error_class": "duplicate_json_key",
+      "verifier_divergences": {}
+    },
+    {
+      "id": "neg_18_truncated_npkg_lt_512",
+      "category": "negative",
+      "description": "Truncated .npkg container (< 512-byte header: 256 bytes)",
+      "npkg_file": "fixtures/v1_single_isa.npkg",
+      "manifest_file": "manifests/v1_single_isa_valid.json",
+      "target_isa": null,
+      "mutation": {
+        "kind": "truncate",
+        "len": 256
+      },
+      "post_auth_lookup_symbol": null,
+      "verify_core_pin": {
+        "spec_id": "d864021e229aedd71714f7861ac8e5cc1b1a146af5d3e97d06eff2d17b4486f6",
+        "exec_text_blake3": "f8dc9be8f5771559ca1637c88d08a86a7fc03f65f022216b77dcaba9340e5e76",
+        "artifact_blake3": "7600696c41a2cde078607b7934f6fffd086a924d2f1e71f4c93e5a6811be8c87"
+      },
+      "expected_accept": false,
+      "applicable_verifiers": [
+        "noble-verify-core",
+        "noble-witness-check",
+        "sdk-python",
+        "sdk-bun",
+        "sdk-go"
+      ],
+      "expected_error_class": "too_short",
+      "verifier_divergences": {}
+    },
+    {
+      "id": "neg_19_trailing_garbage_appended",
+      "category": "negative",
+      "description": "4 trailing garbage bytes (0xdeadbeef) appended after end of valid .npkg",
+      "npkg_file": "fixtures/v1_single_isa.npkg",
+      "manifest_file": "manifests/v1_single_isa_valid.json",
+      "target_isa": null,
+      "mutation": {
+        "kind": "append_hex",
+        "bytes_hex": "deadbeef"
+      },
+      "post_auth_lookup_symbol": null,
+      "verify_core_pin": {
+        "spec_id": "d864021e229aedd71714f7861ac8e5cc1b1a146af5d3e97d06eff2d17b4486f6",
+        "exec_text_blake3": "f8dc9be8f5771559ca1637c88d08a86a7fc03f65f022216b77dcaba9340e5e76",
+        "artifact_blake3": "7600696c41a2cde078607b7934f6fffd086a924d2f1e71f4c93e5a6811be8c87"
+      },
+      "expected_accept": false,
+      "applicable_verifiers": [
+        "noble-verify-core",
+        "noble-witness-check",
+        "sdk-python",
+        "sdk-bun",
+        "sdk-go"
+      ],
+      "expected_error_class": "length_mismatch",
+      "verifier_divergences": {}
+    },
+    {
+      "id": "neg_20_bad_magic_bytes",
+      "category": "negative",
+      "description": "Invalid .npkg header magic bytes (NOPE instead of NPKG)",
+      "npkg_file": "fixtures/v1_single_isa.npkg",
+      "manifest_file": "manifests/v1_single_isa_valid.json",
+      "target_isa": null,
+      "mutation": {
+        "kind": "overwrite_hex",
+        "offset": 0,
+        "bytes_hex": "4e4f5045"
+      },
+      "post_auth_lookup_symbol": null,
+      "verify_core_pin": {
+        "spec_id": "d864021e229aedd71714f7861ac8e5cc1b1a146af5d3e97d06eff2d17b4486f6",
+        "exec_text_blake3": "f8dc9be8f5771559ca1637c88d08a86a7fc03f65f022216b77dcaba9340e5e76",
+        "artifact_blake3": "7600696c41a2cde078607b7934f6fffd086a924d2f1e71f4c93e5a6811be8c87"
+      },
+      "expected_accept": false,
+      "applicable_verifiers": [
+        "noble-verify-core",
+        "noble-witness-check",
+        "sdk-python",
+        "sdk-bun",
+        "sdk-go"
+      ],
+      "expected_error_class": "bad_magic",
+      "verifier_divergences": {}
+    },
+    {
+      "id": "neg_21_zero_padding_gap_tamper",
+      "category": "negative",
+      "description": "1-bit flip in zero-padding gap immediately preceding exec_text (offset 4095)",
+      "npkg_file": "fixtures/v1_single_isa.npkg",
+      "manifest_file": "manifests/v1_single_isa_valid.json",
+      "target_isa": null,
+      "mutation": {
+        "kind": "xor_byte",
+        "offset": 4095,
+        "mask": 1
+      },
+      "post_auth_lookup_symbol": null,
+      "verify_core_pin": {
+        "spec_id": "d864021e229aedd71714f7861ac8e5cc1b1a146af5d3e97d06eff2d17b4486f6",
+        "exec_text_blake3": "f8dc9be8f5771559ca1637c88d08a86a7fc03f65f022216b77dcaba9340e5e76",
+        "artifact_blake3": "7600696c41a2cde078607b7934f6fffd086a924d2f1e71f4c93e5a6811be8c87"
+      },
+      "expected_accept": false,
+      "applicable_verifiers": [
+        "noble-verify-core",
+        "noble-witness-check",
+        "sdk-python",
+        "sdk-bun",
+        "sdk-go"
+      ],
+      "expected_error_class": "padding_tamper",
+      "verifier_divergences": {}
+    }
+  ]
+}

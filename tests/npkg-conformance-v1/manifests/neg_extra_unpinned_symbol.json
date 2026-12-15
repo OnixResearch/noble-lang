@@ -1,0 +1,12 @@
+{
+  "schema": "noble-pinned-spec-manifest/v2",
+  "witness": "none",
+  "abi_id": "bd511494bff245afe3096f4a4b8035792dda1bd5accda952921b4b552e31abc2",
+  "contract_id": "7ead1171d3a1b976e8a48d4f11f9d1451b12b9a8dbee64fe51117de4a49938e8",
+  "symbols": {
+    "noble_add_u32": {
+      "artifact_blake3": "e6257c3077a60a767f3cbefe27f19c9bf28cd72fa2fbafe76b00c1f39e0e2b6c",
+      "exec_offset": 0
+    }
+  }
+}

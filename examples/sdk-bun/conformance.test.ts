@@ -1,0 +1,214 @@
+/**
+ * Canonical Cross-Language `.npkg` Conformance Vector Runner v1 (`sdk-bun`).
+ *
+ * Executes `tests/npkg-conformance-v1/conformance_vectors.json` against `./noble_npkg.ts`
+ * across all 27 positive and adversarial fail-closed vectors, including W^X `bun:ffi`
+ * post-auth unpinned symbol lookup and explicit verification of recorded divergences.
+ */
+
+import { describe, expect, test } from "bun:test";
+import { FFIType } from "bun:ffi";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import {
+  blake3_256,
+  HONEST_TRUST_LEVEL,
+  loadVerifiedNpkg,
+  NPKG_HEADER_HASH_COVERED,
+  NpkgError,
+  SCHEMA_PINNED_SPEC_MANIFEST_V2,
+  verifyNpkgWithPinnedManifest,
+} from "./noble_npkg";
+
+const VERIFIER_ID = "sdk-bun";
+const EXPECTED_SCHEMA = "noble-npkg-conformance-vectors/v1";
+const SUITE_ROOT = resolve(import.meta.dir, "../../tests/npkg-conformance-v1");
+
+interface Mutation {
+  kind:
+    | "xor_byte"
+    | "xor_byte_rehash_outer_payload"
+    | "truncate"
+    | "append_hex"
+    | "overwrite_hex";
+  offset?: number;
+  mask?: number;
+  len?: number;
+  bytes_hex?: string;
+}
+
+interface DivergenceExpectation {
+  divergence_id: string;
+  observed_accept: boolean;
+  observed_error_class: string;
+}
+
+interface ConformanceVector {
+  id: string;
+  category: string;
+  description: string;
+  npkg_file: string;
+  manifest_file: string;
+  target_isa: string | null;
+  mutation: Mutation | null;
+  post_auth_lookup_symbol: string | null;
+  expected_accept: boolean;
+  applicable_verifiers: string[];
+  expected_error_class: string | null;
+  verifier_divergences: Record<string, DivergenceExpectation>;
+}
+
+interface ConformanceSuite {
+  schema: string;
+  vectors: ConformanceVector[];
+}
+
+const ERROR_CLASS_TO_CODES: Record<string, readonly string[]> = {
+  section_hash_mismatch: ["E_NPKG_SECTION_HASH_MISMATCH"],
+  header_hash_mismatch: ["E_NPKG_HEADER_HASH_MISMATCH"],
+  slice_hash_mismatch: ["E_NPKG_SLICE_HASH_MISMATCH"],
+  v1_manifest_rejected: ["E_NPKG_PINNED_SPEC_V1_REJECTED"],
+  symbol_bijection_mismatch: ["E_NPKG_PINNED_SPEC_MISSING"],
+  pin_offset_mismatch: ["E_NPKG_PIN_OFFSET_MISMATCH"],
+  pin_artifact_mismatch: ["E_NPKG_PIN_MISMATCH"],
+  pin_spec_id_mismatch: ["E_NPKG_PIN_MISMATCH"],
+  target_isa_required: ["E_NPKG_TARGET_ISA_REQUIRED"],
+  unpinned_symbol_lookup: ["E_NPKG_UNPINNED_SYMBOL"],
+  witness_missing: ["E_NPKG_WITNESS_MISSING"],
+  witness_hash_mismatch: ["E_NPKG_WITNESS_HASH_MISMATCH"],
+  duplicate_json_key: ["E_NPKG_MANIFEST_DUPLICATE_KEY"],
+  too_short: ["E_NPKG_TOO_SHORT"],
+  length_mismatch: ["E_NPKG_LENGTH_MISMATCH"],
+  bad_magic: ["E_NPKG_BAD_MAGIC"],
+  padding_tamper: ["E_NPKG_PADDING_TAMPER"],
+};
+
+function decodeHex(hex: string): Uint8Array {
+  if (hex.length % 2 !== 0) {
+    throw new Error(`odd hex length: ${hex.length}`);
+  }
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+function applyMutation(base: Uint8Array, mutation: Mutation | null, id: string): Uint8Array {
+  if (!mutation) return base;
+  const buf = new Uint8Array(base);
+  switch (mutation.kind) {
+    case "xor_byte": {
+      buf[mutation.offset!] ^= mutation.mask!;
+      return buf;
+    }
+    case "xor_byte_rehash_outer_payload": {
+      buf[mutation.offset!] ^= mutation.mask!;
+      const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+      const payOff = Number(dv.getBigUint64(176, true));
+      const payLen = Number(dv.getBigUint64(184, true));
+      const payB3 = blake3_256(buf.subarray(payOff, payOff + payLen));
+      buf.set(payB3, 112);
+      buf.set(payB3, 320);
+      buf.set(blake3_256(buf.subarray(0, NPKG_HEADER_HASH_COVERED)), 480);
+      return buf;
+    }
+    case "truncate": {
+      return buf.subarray(0, mutation.len!);
+    }
+    case "append_hex": {
+      const extra = decodeHex(mutation.bytes_hex!);
+      const out = new Uint8Array(buf.length + extra.length);
+      out.set(buf, 0);
+      out.set(extra, buf.length);
+      return out;
+    }
+    case "overwrite_hex": {
+      const patch = decodeHex(mutation.bytes_hex!);
+      buf.set(patch, mutation.offset!);
+      return buf;
+    }
+    default:
+      throw new Error(`${id}: unsupported mutation kind`);
+  }
+}
+
+describe("Canonical .npkg Conformance Suite v1 (Bun TypeScript SDK)", () => {
+  test("executes all 27 positive, adversarial, and documented-divergence vectors", () => {
+    const suite = JSON.parse(
+      readFileSync(resolve(SUITE_ROOT, "conformance_vectors.json"), "utf8")
+    ) as ConformanceSuite;
+    expect(suite.schema).toBe(EXPECTED_SCHEMA);
+    expect(suite.vectors.length).toBeGreaterThanOrEqual(20);
+
+    let applicableRan = 0;
+    let divergenceChecked = 0;
+
+    for (const vec of suite.vectors) {
+      const applies = vec.applicable_verifiers.includes(VERIFIER_ID);
+      const div = vec.verifier_divergences[VERIFIER_ID];
+      expect(applies || div !== undefined).toBe(true);
+
+      const baseBytes = new Uint8Array(readFileSync(resolve(SUITE_ROOT, vec.npkg_file)));
+      const npkgBytes = applyMutation(baseBytes, vec.mutation, vec.id);
+      const manifestJson = readFileSync(resolve(SUITE_ROOT, vec.manifest_file), "utf8");
+      const targetIsa = vec.target_isa ?? undefined;
+
+      if (applies) {
+        applicableRan++;
+        if (vec.expected_accept) {
+          const auth = verifyNpkgWithPinnedManifest(npkgBytes, manifestJson, targetIsa);
+          expect(auth.trustLevel).toBe(HONEST_TRUST_LEVEL);
+          expect(auth.leanProofReplayed).toBe(false);
+          expect(auth.manifestSchema).toBe(SCHEMA_PINNED_SPEC_MANIFEST_V2);
+        } else {
+          const wantCodes = ERROR_CLASS_TO_CODES[vec.expected_error_class!];
+          expect(wantCodes).toBeDefined();
+          let caught: unknown = null;
+          try {
+            if (vec.post_auth_lookup_symbol !== null) {
+              if (process.arch === "x64") {
+                const mod = loadVerifiedNpkg(npkgBytes, manifestJson, targetIsa);
+                try {
+                  mod.getFunction(vec.post_auth_lookup_symbol, {
+                    args: [FFIType.u32],
+                    returns: FFIType.u32,
+                  });
+                } finally {
+                  mod.close();
+                }
+              } else {
+                const auth = verifyNpkgWithPinnedManifest(npkgBytes, manifestJson, targetIsa);
+                if (!auth.pinnedSymbols.includes(vec.post_auth_lookup_symbol)) {
+                  throw new NpkgError("E_NPKG_UNPINNED_SYMBOL", "unpinned symbol");
+                }
+              }
+            } else {
+              verifyNpkgWithPinnedManifest(npkgBytes, manifestJson, targetIsa);
+            }
+          } catch (err) {
+            caught = err;
+          }
+          expect(caught).toBeInstanceOf(NpkgError);
+          expect(wantCodes).toContain((caught as NpkgError).code);
+        }
+      } else if (div) {
+        divergenceChecked++;
+        expect(div.observed_accept).toBe(false);
+        const wantCodes = ERROR_CLASS_TO_CODES[div.observed_error_class];
+        expect(wantCodes).toBeDefined();
+        let caught: unknown = null;
+        try {
+          verifyNpkgWithPinnedManifest(npkgBytes, manifestJson, targetIsa);
+        } catch (err) {
+          caught = err;
+        }
+        expect(caught).toBeInstanceOf(NpkgError);
+        expect(wantCodes).toContain((caught as NpkgError).code);
+      }
+    }
+
+    expect(applicableRan + divergenceChecked).toBe(suite.vectors.length);
+    expect(applicableRan).toBeGreaterThanOrEqual(25);
+  });
+});

@@ -1,0 +1,7 @@
+{
+  "schema": "noble-pinned-spec-manifest/v1",
+  "symbols": {
+    "noble_add_u32": "d864021e229aedd71714f7861ac8e5cc1b1a146af5d3e97d06eff2d17b4486f6",
+    "noble_sub_u32": "d864021e229aedd71714f7861ac8e5cc1b1a146af5d3e97d06eff2d17b4486f6"
+  }
+}
