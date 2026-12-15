@@ -90,6 +90,17 @@ pub const VCGEN_DEF_BOUND_A: &str = "noble_optb_bound_a";
 pub const VCGEN_DEF_BOUND_B: &str = "noble_optb_bound_b";
 pub const VCGEN_DEF_CERTIFIED_BOUND_BLAKE3: &str = "noble_optb_certified_bound_blake3";
 pub const VCGEN_DEF_ARTIFACT_BYTES: &str = "noble_optb_artifact_bytes";
+pub const VCGEN_DEF_SOURCE_PROG: &str = "noble_optb_source_prog";
+pub const VCGEN_DEF_POST_SPEC: &str = "noble_optb_post_spec";
+
+/// Conservative `#![no_std]` CIC kernel limits sized for real `NobleNssaVcGen` +
+/// `NobleNativeRefine` + `NobleRegionBridge` exports (~4,062 transitive Lean 4.35 decls).
+pub const VCGEN_REFINE_KERNEL_LIMITS: KernelCheckLimits = KernelCheckLimits {
+    max_steps: 100_000_000,
+    max_depth: 512,
+    max_expr_nodes: 10_000_000,
+    max_decls: 50_000,
+};
 
 /// System V AMD64 callee-saved register bitmask (`rbx, rbp, r12, r13, r14, r15`).
 pub const CALLEE_SAVED_RBX_BIT: u16 = 1 << 0;
@@ -104,43 +115,193 @@ pub const CALLEE_SAVED_VALID_MASK: u16 = 0x003f;
 pub const MAX_VCGEN_ANNOTATIONS: usize = 64;
 pub const MAX_VCGEN_FRAGMENTS: usize = 2048;
 
-/// Canonical Lean 4.35 preamble defining [`NobleVcGenRefineWitness`] and
-/// [`NobleNativeRefineVcObligation`] (pinned by exact `OPTB_BASE_DECL_DIGEST_DOMAIN` Merkle hash).
+/// Canonical Lean 4.35 preamble defining [`NobleNativeRefineVcObligation`] anchored directly
+/// to the real Merkle-pinned `NobleNssaVcGen`, `NobleNative.Refine`, `NobleRegionMachine`,
+/// and `NobleRegionBridge` semantics (ZERO vacuous `Bool`/`Prop` existential witnesses).
 pub const VCGEN_OBLIGATION_PREAMBLE_LEAN: &str = "\
-inductive NobleVcGenRefineWitness (boundA boundB : Nat) (artifactBytes : List UInt8) : Prop where\n\
-  | mk (validateOk : Bool)\n\
-       (validate_eq_true : validateOk = true)\n\
-       (vcAllHold : Prop)\n\
-       (vc_discharged : vcAllHold)\n\
-       (bridgeOk : Bool)\n\
-       (bridge_eq_true : bridgeOk = true)\n\
-       (insnCost : Nat → Nat)\n\
-       (bound_holds : ∀ s : Nat, insnCost s ≤ boundA * s + boundB)\n\
-       (nonempty_code : 0 < artifactBytes.length) :\n\
-       NobleVcGenRefineWitness boundA boundB artifactBytes\n\
+import NobleNssaVcGen\n\
 \n\
 def NobleNativeRefineVcObligation\n\
-    (specId contractId abiId postBlake3 : String)\n\
+    (sourceProg : NobleBoundedBreakSem.SWBreakProg)\n\
+    (postSpec : X86_64RegAllocSem.RegFile → Nat → X86_64ScalarSuperoptSem.W → NobleNssaVcGen.StatePred)\n\
     (boundA boundB : Nat)\n\
-    (certifiedBoundBlake3 : String)\n\
     (artifactBytes : List UInt8) : Prop :=\n\
-  (specId = specId) ∧\n\
-  (contractId = contractId) ∧\n\
-  (abiId = abiId) ∧\n\
-  (postBlake3 = postBlake3) ∧\n\
-  (certifiedBoundBlake3 = certifiedBoundBlake3) ∧\n\
-  NobleVcGenRefineWitness boundA boundB artifactBytes\n";
+  ∃ (L : NobleNative.Layout)\n\
+    (H : NobleNative.Refine.Hints)\n\
+    (annProg : X86_64RegAllocSem.RegFile → Nat → NobleNssaVcGen.AnnProg)\n\
+    (fuel : Nat)\n\
+    (depthOf : Nat → Nat),\n\
+    NobleNative.imageBytes L.image = artifactBytes ∧\n\
+    (∀ regs roSize, (annProg regs roSize).erase = sourceProg) ∧\n\
+    NobleNative.Refine.validateBound L artifactBytes H sourceProg fuel = true ∧\n\
+    (NobleNative.layoutConstants L).insnPerSeg = boundA ∧\n\
+    (NobleNative.layoutConstants L).insnOverhead = boundB ∧\n\
+    NobleRegionBridge.BridgeProgramClass L artifactBytes depthOf ∧\n\
+    (∀ (regs : X86_64RegAllocSem.RegFile) (stk : NobleMemSem.Mem)\n\
+       (ro : Array UInt8) (out0 : NobleNative.Buf),\n\
+      let a : NobleNative.Call :=\n\
+        ⟨regs, stk, [⟨regs .rdi, ro.size, false⟩, ⟨regs .rsi, out0.size, true⟩],\n\
+          ro.map some ++ out0⟩\n\
+      NobleNative.valid L a = true →\n\
+      (regs .rdx).toNat ≤ out0.size →\n\
+      NobleNssaVcGen.AllVCs\n\
+        (NobleNssaVcGen.vcGen a (annProg regs ro.size)\n\
+          (fun e mw g =>\n\
+            e = X86_64CallLinkSem.initSlotEnv (regs .rdi) (regs .rsi) (regs .rdx) (regs .rcx) ∧\n\
+            mw = ⟨NobleNative.Refine.memOf a⟩ ∧\n\
+            g = ⟨fun _ => false, true⟩)\n\
+          (postSpec regs ro.size))) ∧\n\
+    (∃ (regs : X86_64RegAllocSem.RegFile) (stk : NobleMemSem.Mem)\n\
+       (ro : Array UInt8) (out0 : NobleNative.Buf),\n\
+      NobleNative.valid L\n\
+        ⟨regs, stk, [⟨regs .rdi, ro.size, false⟩, ⟨regs .rsi, out0.size, true⟩],\n\
+          ro.map some ++ out0⟩ = true ∧\n\
+      (regs .rdx).toNat ≤ out0.size ∧\n\
+      0 < (regs .rdx).toNat)\n";
 
-/// Compiled-in pinned Lean 4.35 `OPTB_BASE_DECL_DIGEST_DOMAIN` Merkle digests for
-/// `NobleNativeRefineVcObligation`, `NobleVcGenRefineWitness`, and required prelude anchors.
+/// Compiled-in pinned Lean 4.35 `OPTB_BASE_DECL_DIGEST_DOMAIN` Merkle digests for the real
+/// `NobleNativeRefineVcObligation` and its `NobleNssaVcGen`, `NobleNative.Refine`,
+/// `NobleRegionMachine`, `NobleRegionBridge`, `NobleBoundedBreakSem`, and Lean 4.35 prelude anchors.
 pub const PINNED_VCGEN_REFINE_BASE_DECLS: &[(&str, &str)] = &[
     (
         "NobleNativeRefineVcObligation",
-        "e1b46de06417b5d4fff0cda9fa5b457decc798bbfc1bfef74faa49512b4efe1a",
+        "55cc486bbc688003489d0ebfbe887f67265f4e9c16fbff5e09ffbc61d9240255",
     ),
     (
-        "NobleVcGenRefineWitness",
-        "5c1e5aae3793dd008d07d687f5be996e45a2d350cbc0e6fb731d6e351eea0d23",
+        "NobleNssaVcGen.vcGen",
+        "46e97cb3b851db7af35c41072b054966db68580dc78e3e61daa24ccb656dc00b",
+    ),
+    (
+        "NobleNssaVcGen.AllVCs",
+        "8fe83b56bac78f57622b8260736b3843586866fc88882a38c078372decd91525",
+    ),
+    (
+        "NobleNssaVcGen.AnnProg",
+        "ee691a1cd647161a9ed7818a5725dcb28edaf4cd77cd3145b72cade7fc4f2afb",
+    ),
+    (
+        "NobleNssaVcGen.AnnProg.erase",
+        "dc7378ca17ed5e31999ececb959d9317bbaf12e0c9f84371ef625530c150da94",
+    ),
+    (
+        "NobleNative.Refine.validateBound",
+        "0b1229212fe3bae2dbb968e4be7082c9957c518827042261d6220544e3f7a4c5",
+    ),
+    (
+        "NobleNative.imageBytes",
+        "1ddaf7f8b6dc179ff32800e1a2c91af1f31a82301f39e35987518219f680866c",
+    ),
+    (
+        "NobleNative.layoutConstants",
+        "d17e11eef1410d0dccd293a433552f66233c65abd2579f0b297737591b92da93",
+    ),
+    (
+        "NobleNative.valid",
+        "bcecf7edebcd8aa91483c63aa16048bbc953336eae6559c369681aa6b8e3afc9",
+    ),
+    (
+        "NobleNative.Refine.memOf",
+        "d3b1704daf77c3d1129ab099e4b924f2867c36995e05a7e48ebc1d9e9e7d61e7",
+    ),
+    (
+        "NobleRegionBridge.BridgeProgramClass",
+        "1ca1793679796916203442f50b883dff7b4e2256891ffab548855e27ec6c211c",
+    ),
+    (
+        "NobleBoundedBreakSem.SWBreakProg",
+        "b75e7ce7698d40cf1e85353d1309e84d8af9581b0d036b0da81107b792483cea",
+    ),
+    (
+        "NobleBoundedBreakSem.SWBreakStmt",
+        "5eea7d535716128082e5018410f4924764ea853e4e8c3db222d54f1de8cc6e3f",
+    ),
+    (
+        "X86_64CallLinkSem.initSlotEnv",
+        "8c29714d635ef9330c67e304b32f87bf48e7fde01723d916ee24046ac890ca1b",
+    ),
+    (
+        "X86_64CallLinkSem.ScalarBinOp",
+        "1330f0458e49827a8615105b63a0ad9a3edc06cc942047a9d57a392db675e7b5",
+    ),
+    (
+        "X86_64StoreWorldSem.World",
+        "3e1a5089f756dca376b63219f2c588c2199c1326b21b6672fc27a0051a3554c2",
+    ),
+    (
+        "X86_64StoreWorldSem.World.mem",
+        "94cd20e26c0b53cc1bcab115d1215aaa71f8ef80dd2fb34a54cd5a5cb6cff122",
+    ),
+    (
+        "X86_64StoreWorldSem.StoreWidth",
+        "632b7a844470f77ad607245c771901434fbb642e87f969be4a690c8f65f7e9ff",
+    ),
+    (
+        "X86_64StoreWorldSem.MemRegionClass",
+        "bda841cafc7174cd067610f7ca12f41e682fdd67060ecf2d35cbf30b4fbc1b0b",
+    ),
+    (
+        "X86_64RegAllocSem.RegFile",
+        "ad0c4c5dff35fe5e80a1d75ffdbaba301f0dfe4da943a979b8d176a00c25a50a",
+    ),
+    (
+        "X86_64RegAllocSem.Gpr",
+        "dfb8694890cfc2d13530b9737ee099543230bf68c3a0a506a98ce6db914651ca",
+    ),
+    (
+        "X86_64ScalarSuperoptSem.W",
+        "db6195d3789842813d6ea8f3a75523d3813b930a5a9319e1fb20dbf02909c6e9",
+    ),
+    (
+        "NobleNative.Refine.SEnv",
+        "5d3033b4072d659b6d6ca849832fc5c0d425091bb778106d8f89301e0064c80c",
+    ),
+    (
+        "NobleNative.Refine.Gh",
+        "f667e108607d5a04b3d62370215efc93a9546bfdfc99918ca20ccd75f3a75165",
+    ),
+    (
+        "NobleNative.Refine.Gh.init",
+        "621126baf4b7502163083c09d6938c0488e619f73b1e0a6c61b7c5d503cf03fe",
+    ),
+    (
+        "NobleMemSem.Mem",
+        "274e7248c8fe09ce758c6878a88d820745536e69f269f58a373d00d0c2a66163",
+    ),
+    (
+        "BitVec",
+        "a03691d4099c4ae29bee85134f8843205a4490626e69d94c73e46d01db914b7e",
+    ),
+    (
+        "BitVec.ofNat",
+        "a8e99e0e7ea9f718e17b804f31aea92dc8d84faf07aaaac25ff3d560445d988c",
+    ),
+    (
+        "BitVec.toNat",
+        "5a41abb3d7ecd0c694ce157660ecfca1d62b4099b4df933b419e3e51a920a9e3",
+    ),
+    (
+        "BitVec.add",
+        "80911755ca7af49b88bcfd23996aeab82f37e25056e88547ab77ddf07becc104",
+    ),
+    (
+        "BitVec.and",
+        "db33ee09827f0ba865cc57f15171d180a3e8a16fa65a504bed4ca40ddcd24a86",
+    ),
+    (
+        "Nat.lt",
+        "c35eba996dc24a4be93c3429b5a009f62cb68795e0f414b56e9ad91d1bc0c610",
+    ),
+    (
+        "Nat.le",
+        "b622cb9addfb29bfb68e62d75c32a2340901b57d09f8771a5b3b96b6bdb49175",
+    ),
+    (
+        "Nat.add",
+        "50892bd369446be7ebf69b0bfa4f8cbcaba53f2cf0c912f54584387d2d50c5bd",
+    ),
+    (
+        "Nat.toUInt8",
+        "899220f4deed61b51cd07e8e5f33961efff5ee0b8d2fa91a08177d3a31262fcf",
     ),
     (
         "OfNat.ofNat",
@@ -189,6 +350,18 @@ pub const PINNED_VCGEN_REFINE_BASE_DECLS: &[(&str, &str)] = &[
     (
         "Bool",
         "a9f0859ca6d24eaac58c16eaa95e594127fa75eaa44a64ab24e66bf061da6630",
+    ),
+    (
+        "propext",
+        "058ed42bc1c2439945697caed0a1d80585771f64ffaf84e93b7e971ff334f97a",
+    ),
+    (
+        "Classical.choice",
+        "33f85606a192824cba6fbde975f0d53a9f4641e51331fe90d80fb2fd37b65b52",
+    ),
+    (
+        "Quot.sound",
+        "a61d69833baf16308cb4655d5ee1ab263ffe73bd63f850f5f329e7b940ddd651",
     ),
 ];
 
@@ -406,9 +579,940 @@ impl LinearInsnBound {
     }
 }
 
+/// Parsed executable `NobleBoundedBreakSem.SWBreakStmt` AST node built directly from `.nssa`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SwBreakStmtAst {
+    Nop,
+    SetConst { dst: u64, imm: u64 },
+    Copy { dst: u64, src: u64 },
+    BinOp { op: &'static str, dst: u64, lhs: u64, rhs: u64 },
+    Load { width: &'static str, dst: u64, base: u64, idx: u64 },
+    Store { width: &'static str, base: u64, idx: u64, val: u64 },
+    ForLoop { count: u64, iter: u64, body: Box<SwBreakStmtAst> },
+    BreakIf { cond: u64 },
+    Pair(Box<SwBreakStmtAst>, Box<SwBreakStmtAst>),
+}
+
+/// Parsed executable `NobleBoundedBreakSem.SWBreakProg` built directly from `.nssa`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SwBreakProgAst {
+    num_slots: u64,
+    frame_bytes: u64,
+    ret_slot: u64,
+    body: SwBreakStmtAst,
+}
+
+/// Parsed scalar expression appearing in a consumer `@post` clause.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PostValExprAst {
+    ParamGpr(&'static str),
+    Const64(u64),
+    BitAndConst { gpr: &'static str, mask: u64 },
+}
+
+/// Parsed consumer `@post` clause compiled into exact Lean `Prop` + `OptionBNoStdExprAst`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PostClauseAst {
+    RetEq(PostValExprAst),
+    ForallMemU8Eq {
+        buf_gpr: &'static str,
+        len_gpr: &'static str,
+        val: PostValExprAst,
+    },
+    WritesOnly {
+        len_gpr: &'static str,
+    },
+}
+
+fn nat_ofnat_ast(n: u64) -> OptionBNoStdExprAst {
+    let s = format!("{n}");
+    OptionBNoStdExprAst::app_chain(
+        OptionBNoStdExprAst::Const("OfNat.ofNat".to_string()),
+        vec![
+            OptionBNoStdExprAst::Const("Nat".to_string()),
+            OptionBNoStdExprAst::NatVal(s.clone()),
+            OptionBNoStdExprAst::app(
+                OptionBNoStdExprAst::Const("instOfNatNat".to_string()),
+                OptionBNoStdExprAst::NatVal(s),
+            ),
+        ],
+    )
+}
+
+fn bitvec64_ofnat_ast(n: u64) -> OptionBNoStdExprAst {
+    OptionBNoStdExprAst::app_chain(
+        OptionBNoStdExprAst::Const("BitVec.ofNat".to_string()),
+        vec![nat_ofnat_ast(64), nat_ofnat_ast(n)],
+    )
+}
+
+impl SwBreakStmtAst {
+    fn render_lean(&self) -> String {
+        match self {
+            Self::Nop => "NobleBoundedBreakSem.SWBreakStmt.nop".to_string(),
+            Self::SetConst { dst, imm } => format!(
+                "(NobleBoundedBreakSem.SWBreakStmt.setConst {dst} (BitVec.ofNat 64 {imm}))"
+            ),
+            Self::Copy { dst, src } => {
+                format!("(NobleBoundedBreakSem.SWBreakStmt.copy {dst} {src})")
+            }
+            Self::BinOp { op, dst, lhs, rhs } => format!(
+                "(NobleBoundedBreakSem.SWBreakStmt.binOp X86_64CallLinkSem.ScalarBinOp.{op} {dst} {lhs} {rhs})"
+            ),
+            Self::Load {
+                width,
+                dst,
+                base,
+                idx,
+            } => format!(
+                "(NobleBoundedBreakSem.SWBreakStmt.load X86_64StoreWorldSem.MemRegionClass.ram X86_64CallLinkSem.LoadWidth.{width} {dst} {base} {idx})"
+            ),
+            Self::Store {
+                width,
+                base,
+                idx,
+                val,
+            } => format!(
+                "(NobleBoundedBreakSem.SWBreakStmt.store X86_64StoreWorldSem.MemRegionClass.ram X86_64StoreWorldSem.StoreWidth.{width} {base} {idx} {val})"
+            ),
+            Self::ForLoop { count, iter, body } => format!(
+                "(NobleBoundedBreakSem.SWBreakStmt.forLoop {count} {iter} {})",
+                body.render_lean()
+            ),
+            Self::BreakIf { cond } => {
+                format!("(NobleBoundedBreakSem.SWBreakStmt.breakIf {cond})")
+            }
+            Self::Pair(a, b) => format!(
+                "(NobleBoundedBreakSem.SWBreakStmt.pair {} {})",
+                a.render_lean(),
+                b.render_lean()
+            ),
+        }
+    }
+
+    fn to_expr_ast(&self) -> OptionBNoStdExprAst {
+        match self {
+            Self::Nop => OptionBNoStdExprAst::Const("NobleBoundedBreakSem.SWBreakStmt.nop".to_string()),
+            Self::SetConst { dst, imm } => OptionBNoStdExprAst::app_chain(
+                OptionBNoStdExprAst::Const("NobleBoundedBreakSem.SWBreakStmt.setConst".to_string()),
+                vec![nat_ofnat_ast(*dst), bitvec64_ofnat_ast(*imm)],
+            ),
+            Self::Copy { dst, src } => OptionBNoStdExprAst::app_chain(
+                OptionBNoStdExprAst::Const("NobleBoundedBreakSem.SWBreakStmt.copy".to_string()),
+                vec![nat_ofnat_ast(*dst), nat_ofnat_ast(*src)],
+            ),
+            Self::BinOp { op, dst, lhs, rhs } => OptionBNoStdExprAst::app_chain(
+                OptionBNoStdExprAst::Const("NobleBoundedBreakSem.SWBreakStmt.binOp".to_string()),
+                vec![
+                    OptionBNoStdExprAst::Const(format!("X86_64CallLinkSem.ScalarBinOp.{op}")),
+                    nat_ofnat_ast(*dst),
+                    nat_ofnat_ast(*lhs),
+                    nat_ofnat_ast(*rhs),
+                ],
+            ),
+            Self::Load {
+                width,
+                dst,
+                base,
+                idx,
+            } => OptionBNoStdExprAst::app_chain(
+                OptionBNoStdExprAst::Const("NobleBoundedBreakSem.SWBreakStmt.load".to_string()),
+                vec![
+                    OptionBNoStdExprAst::Const("X86_64StoreWorldSem.MemRegionClass.ram".to_string()),
+                    OptionBNoStdExprAst::Const(format!("X86_64CallLinkSem.LoadWidth.{width}")),
+                    nat_ofnat_ast(*dst),
+                    nat_ofnat_ast(*base),
+                    nat_ofnat_ast(*idx),
+                ],
+            ),
+            Self::Store {
+                width,
+                base,
+                idx,
+                val,
+            } => OptionBNoStdExprAst::app_chain(
+                OptionBNoStdExprAst::Const("NobleBoundedBreakSem.SWBreakStmt.store".to_string()),
+                vec![
+                    OptionBNoStdExprAst::Const("X86_64StoreWorldSem.MemRegionClass.ram".to_string()),
+                    OptionBNoStdExprAst::Const(format!("X86_64StoreWorldSem.StoreWidth.{width}")),
+                    nat_ofnat_ast(*base),
+                    nat_ofnat_ast(*idx),
+                    nat_ofnat_ast(*val),
+                ],
+            ),
+            Self::ForLoop { count, iter, body } => OptionBNoStdExprAst::app_chain(
+                OptionBNoStdExprAst::Const("NobleBoundedBreakSem.SWBreakStmt.forLoop".to_string()),
+                vec![nat_ofnat_ast(*count), nat_ofnat_ast(*iter), body.to_expr_ast()],
+            ),
+            Self::BreakIf { cond } => OptionBNoStdExprAst::app(
+                OptionBNoStdExprAst::Const("NobleBoundedBreakSem.SWBreakStmt.breakIf".to_string()),
+                nat_ofnat_ast(*cond),
+            ),
+            Self::Pair(a, b) => OptionBNoStdExprAst::app_chain(
+                OptionBNoStdExprAst::Const("NobleBoundedBreakSem.SWBreakStmt.pair".to_string()),
+                vec![a.to_expr_ast(), b.to_expr_ast()],
+            ),
+        }
+    }
+}
+
+impl SwBreakProgAst {
+    fn render_lean(&self) -> String {
+        format!(
+            "NobleBoundedBreakSem.SWBreakProg.mk {} {} {} {}",
+            self.num_slots,
+            self.frame_bytes,
+            self.ret_slot,
+            self.body.render_lean()
+        )
+    }
+
+    fn to_expr_ast(&self) -> OptionBNoStdExprAst {
+        OptionBNoStdExprAst::app_chain(
+            OptionBNoStdExprAst::Const("NobleBoundedBreakSem.SWBreakProg.mk".to_string()),
+            vec![
+                nat_ofnat_ast(self.num_slots),
+                nat_ofnat_ast(self.frame_bytes),
+                nat_ofnat_ast(self.ret_slot),
+                self.body.to_expr_ast(),
+            ],
+        )
+    }
+}
+
+impl PostValExprAst {
+    fn render_lean(&self) -> String {
+        match self {
+            Self::ParamGpr(g) => format!("(regs X86_64RegAllocSem.Gpr.{g})"),
+            Self::Const64(c) => format!("(BitVec.ofNat 64 {c})"),
+            Self::BitAndConst { gpr, mask } => format!(
+                "(BitVec.and (regs X86_64RegAllocSem.Gpr.{gpr}) (BitVec.ofNat 64 {mask}))"
+            ),
+        }
+    }
+
+    fn to_expr_ast(&self, regs_bvar: u64) -> OptionBNoStdExprAst {
+        match self {
+            Self::ParamGpr(g) => OptionBNoStdExprAst::app(
+                OptionBNoStdExprAst::BVar(regs_bvar),
+                OptionBNoStdExprAst::Const(format!("X86_64RegAllocSem.Gpr.{g}")),
+            ),
+            Self::Const64(c) => bitvec64_ofnat_ast(*c),
+            Self::BitAndConst { gpr, mask } => OptionBNoStdExprAst::app_chain(
+                OptionBNoStdExprAst::Const("BitVec.and".to_string()),
+                vec![
+                    nat_ofnat_ast(64),
+                    OptionBNoStdExprAst::app(
+                        OptionBNoStdExprAst::BVar(regs_bvar),
+                        OptionBNoStdExprAst::Const(format!("X86_64RegAllocSem.Gpr.{gpr}")),
+                    ),
+                    bitvec64_ofnat_ast(*mask),
+                ],
+            ),
+        }
+    }
+}
+
+impl PostClauseAst {
+    fn render_lean(&self) -> String {
+        match self {
+            Self::RetEq(val) => format!("(Eq retVal {})", val.render_lean()),
+            Self::ForallMemU8Eq {
+                buf_gpr,
+                len_gpr,
+                val,
+            } => format!(
+                "(∀ i : Nat, Nat.lt i (BitVec.toNat (regs X86_64RegAllocSem.Gpr.{len_gpr})) → Eq (mw.mem (BitVec.add (regs X86_64RegAllocSem.Gpr.{buf_gpr}) (BitVec.ofNat 64 i))) (Nat.toUInt8 (BitVec.toNat {})))",
+                val.render_lean()
+            ),
+            Self::WritesOnly { len_gpr } => format!(
+                "(And (∀ i : Nat, Nat.lt i (BitVec.toNat (regs X86_64RegAllocSem.Gpr.{len_gpr})) → Eq (g.init (Nat.add roSize i)) Bool.true) (∀ i : Nat, Nat.le (BitVec.toNat (regs X86_64RegAllocSem.Gpr.{len_gpr})) i → Eq (g.init (Nat.add roSize i)) Bool.false))"
+            ),
+        }
+    }
+
+    fn to_expr_ast(&self) -> OptionBNoStdExprAst {
+        // Outer 6 lambdas: regs=BV(5), roSize=BV(4), retVal=BV(3), env=BV(2), mw=BV(1), g=BV(0).
+        match self {
+            Self::RetEq(val) => OptionBNoStdExprAst::app_chain(
+                OptionBNoStdExprAst::Const("Eq".to_string()),
+                vec![
+                    OptionBNoStdExprAst::Const("X86_64ScalarSuperoptSem.W".to_string()),
+                    OptionBNoStdExprAst::BVar(3),
+                    val.to_expr_ast(5),
+                ],
+            ),
+            Self::ForallMemU8Eq {
+                buf_gpr,
+                len_gpr,
+                val,
+            } => {
+                // Under `∀ i : Nat`, regs=BV(6), i=BV(0)
+                let dom = OptionBNoStdExprAst::app_chain(
+                    OptionBNoStdExprAst::Const("Nat.lt".to_string()),
+                    vec![
+                        OptionBNoStdExprAst::BVar(0),
+                        OptionBNoStdExprAst::app_chain(
+                            OptionBNoStdExprAst::Const("BitVec.toNat".to_string()),
+                            vec![
+                                nat_ofnat_ast(64),
+                                OptionBNoStdExprAst::app(
+                                    OptionBNoStdExprAst::BVar(6),
+                                    OptionBNoStdExprAst::Const(format!(
+                                        "X86_64RegAllocSem.Gpr.{len_gpr}"
+                                    )),
+                                ),
+                            ],
+                        ),
+                    ],
+                );
+                // Under `∀ i : Nat, ∀ _ : dom`, regs=BV(7), mw=BV(3), i=BV(1)
+                let addr = OptionBNoStdExprAst::app_chain(
+                    OptionBNoStdExprAst::Const("BitVec.add".to_string()),
+                    vec![
+                        nat_ofnat_ast(64),
+                        OptionBNoStdExprAst::app(
+                            OptionBNoStdExprAst::BVar(7),
+                            OptionBNoStdExprAst::Const(format!("X86_64RegAllocSem.Gpr.{buf_gpr}")),
+                        ),
+                        OptionBNoStdExprAst::app_chain(
+                            OptionBNoStdExprAst::Const("BitVec.ofNat".to_string()),
+                            vec![nat_ofnat_ast(64), OptionBNoStdExprAst::BVar(1)],
+                        ),
+                    ],
+                );
+                let lhs = OptionBNoStdExprAst::app(
+                    OptionBNoStdExprAst::app(
+                        OptionBNoStdExprAst::Const("X86_64StoreWorldSem.World.mem".to_string()),
+                        OptionBNoStdExprAst::BVar(3),
+                    ),
+                    addr,
+                );
+                let rhs = OptionBNoStdExprAst::app(
+                    OptionBNoStdExprAst::Const("Nat.toUInt8".to_string()),
+                    OptionBNoStdExprAst::app_chain(
+                        OptionBNoStdExprAst::Const("BitVec.toNat".to_string()),
+                        vec![nat_ofnat_ast(64), val.to_expr_ast(7)],
+                    ),
+                );
+                let body = OptionBNoStdExprAst::app_chain(
+                    OptionBNoStdExprAst::Const("Eq".to_string()),
+                    vec![OptionBNoStdExprAst::Const("UInt8".to_string()), lhs, rhs],
+                );
+                OptionBNoStdExprAst::ForallE {
+                    ty: Box::new(OptionBNoStdExprAst::Const("Nat".to_string())),
+                    body: Box::new(OptionBNoStdExprAst::ForallE {
+                        ty: Box::new(dom),
+                        body: Box::new(body),
+                    }),
+                }
+            }
+            Self::WritesOnly { len_gpr } => {
+                let len_d1 = OptionBNoStdExprAst::app_chain(
+                    OptionBNoStdExprAst::Const("BitVec.toNat".to_string()),
+                    vec![
+                        nat_ofnat_ast(64),
+                        OptionBNoStdExprAst::app(
+                            OptionBNoStdExprAst::BVar(6),
+                            OptionBNoStdExprAst::Const(format!("X86_64RegAllocSem.Gpr.{len_gpr}")),
+                        ),
+                    ],
+                );
+                let dom_lt = OptionBNoStdExprAst::app_chain(
+                    OptionBNoStdExprAst::Const("Nat.lt".to_string()),
+                    vec![OptionBNoStdExprAst::BVar(0), len_d1.clone()],
+                );
+                let dom_le = OptionBNoStdExprAst::app_chain(
+                    OptionBNoStdExprAst::Const("Nat.le".to_string()),
+                    vec![len_d1, OptionBNoStdExprAst::BVar(0)],
+                );
+                // Under `∀ i : Nat, ∀ _ : dom`, roSize=BV(6), g=BV(2), i=BV(1)
+                let g_init_at = OptionBNoStdExprAst::app(
+                    OptionBNoStdExprAst::app(
+                        OptionBNoStdExprAst::Const("NobleNative.Refine.Gh.init".to_string()),
+                        OptionBNoStdExprAst::BVar(2),
+                    ),
+                    OptionBNoStdExprAst::app_chain(
+                        OptionBNoStdExprAst::Const("Nat.add".to_string()),
+                        vec![OptionBNoStdExprAst::BVar(6), OptionBNoStdExprAst::BVar(1)],
+                    ),
+                );
+                let body_true = OptionBNoStdExprAst::app_chain(
+                    OptionBNoStdExprAst::Const("Eq".to_string()),
+                    vec![
+                        OptionBNoStdExprAst::Const("Bool".to_string()),
+                        g_init_at.clone(),
+                        OptionBNoStdExprAst::Const("Bool.true".to_string()),
+                    ],
+                );
+                let body_false = OptionBNoStdExprAst::app_chain(
+                    OptionBNoStdExprAst::Const("Eq".to_string()),
+                    vec![
+                        OptionBNoStdExprAst::Const("Bool".to_string()),
+                        g_init_at,
+                        OptionBNoStdExprAst::Const("Bool.false".to_string()),
+                    ],
+                );
+                let part1 = OptionBNoStdExprAst::ForallE {
+                    ty: Box::new(OptionBNoStdExprAst::Const("Nat".to_string())),
+                    body: Box::new(OptionBNoStdExprAst::ForallE {
+                        ty: Box::new(dom_lt),
+                        body: Box::new(body_true),
+                    }),
+                };
+                let part2 = OptionBNoStdExprAst::ForallE {
+                    ty: Box::new(OptionBNoStdExprAst::Const("Nat".to_string())),
+                    body: Box::new(OptionBNoStdExprAst::ForallE {
+                        ty: Box::new(dom_le),
+                        body: Box::new(body_false),
+                    }),
+                };
+                OptionBNoStdExprAst::app_chain(
+                    OptionBNoStdExprAst::Const("And".to_string()),
+                    vec![part1, part2],
+                )
+            }
+        }
+    }
+}
+
+fn render_post_spec_lean(clauses: &[PostClauseAst]) -> String {
+    fn fold_lean(clauses: &[PostClauseAst]) -> String {
+        match clauses {
+            [] => "True".to_string(),
+            [single] => single.render_lean(),
+            [first, rest @ ..] => format!("(And {} {})", first.render_lean(), fold_lean(rest)),
+        }
+    }
+    format!(
+        "fun regs roSize retVal _ mw g => {}",
+        fold_lean(clauses)
+    )
+}
+
+fn build_post_spec_expr_ast(clauses: &[PostClauseAst]) -> OptionBNoStdExprAst {
+    fn fold_ast(clauses: &[PostClauseAst]) -> OptionBNoStdExprAst {
+        match clauses {
+            [] => OptionBNoStdExprAst::Const("True".to_string()),
+            [single] => single.to_expr_ast(),
+            [first, rest @ ..] => OptionBNoStdExprAst::app_chain(
+                OptionBNoStdExprAst::Const("And".to_string()),
+                vec![first.to_expr_ast(), fold_ast(rest)],
+            ),
+        }
+    }
+    let body = fold_ast(clauses);
+    OptionBNoStdExprAst::Lam {
+        ty: Box::new(OptionBNoStdExprAst::Const("X86_64RegAllocSem.RegFile".to_string())),
+        body: Box::new(OptionBNoStdExprAst::Lam {
+            ty: Box::new(OptionBNoStdExprAst::Const("Nat".to_string())),
+            body: Box::new(OptionBNoStdExprAst::Lam {
+                ty: Box::new(OptionBNoStdExprAst::Const("X86_64ScalarSuperoptSem.W".to_string())),
+                body: Box::new(OptionBNoStdExprAst::Lam {
+                    ty: Box::new(OptionBNoStdExprAst::Const("NobleNative.Refine.SEnv".to_string())),
+                    body: Box::new(OptionBNoStdExprAst::Lam {
+                        ty: Box::new(OptionBNoStdExprAst::Const("X86_64StoreWorldSem.World".to_string())),
+                        body: Box::new(OptionBNoStdExprAst::Lam {
+                            ty: Box::new(OptionBNoStdExprAst::Const("NobleNative.Refine.Gh".to_string())),
+                            body: Box::new(body),
+                        }),
+                    }),
+                }),
+            }),
+        }),
+    }
+}
+
+fn extract_param_ident(param_decl: &str) -> Result<String, VcGenRefineError> {
+    for tok in param_decl.split_whitespace() {
+        let trimmed = tok.trim_end_matches(':');
+        if trimmed.starts_with('%') && trimmed.len() > 1 {
+            return Ok(trimmed.to_string());
+        }
+    }
+    Err(VcGenRefineError::new(
+        E_VCGEN_SPEC_MISMATCH,
+        format!("fn parameter `{param_decl}` missing `%name` identifier"),
+    ))
+}
+
+fn param_index_to_gpr(idx: usize) -> Result<&'static str, VcGenRefineError> {
+    match idx {
+        0 => Ok("rdi"),
+        1 => Ok("rsi"),
+        2 => Ok("rdx"),
+        3 => Ok("rcx"),
+        other => Err(VcGenRefineError::new(
+            E_VCGEN_SPEC_MISMATCH,
+            format!("parameter index {other} exceeds 4-argument System V NSSA register ABI"),
+        )),
+    }
+}
+
+fn parse_post_val_expr(
+    raw: &str,
+    param_gprs: &BTreeMap<String, &'static str>,
+) -> Result<PostValExprAst, VcGenRefineError> {
+    let trimmed = raw.trim();
+    if let Some(inner) = trimmed.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+        if let Some((lhs, rhs)) = inner.split_once('&') {
+            let lhs = lhs.trim();
+            let rhs = rhs.trim();
+            let gpr = *param_gprs.get(lhs).ok_or_else(|| {
+                VcGenRefineError::new(
+                    E_VCGEN_POST_UNPROVED,
+                    format!("unknown parameter `{lhs}` in `@post` bitwise-and expression `{raw}`"),
+                )
+            })?;
+            let mask = rhs.parse::<u64>().map_err(|_| {
+                VcGenRefineError::new(
+                    E_VCGEN_POST_UNPROVED,
+                    format!("invalid integer mask `{rhs}` in `@post` expression `{raw}`"),
+                )
+            })?;
+            return Ok(PostValExprAst::BitAndConst { gpr, mask });
+        }
+    }
+    if let Some(&gpr) = param_gprs.get(trimmed) {
+        return Ok(PostValExprAst::ParamGpr(gpr));
+    }
+    if let Ok(c) = trimmed.parse::<u64>() {
+        return Ok(PostValExprAst::Const64(c));
+    }
+    Err(VcGenRefineError::new(
+        E_VCGEN_POST_UNPROVED,
+        format!("unsupported value expression `{raw}` in `@post` clause"),
+    ))
+}
+
+fn parse_post_clause(
+    clause: &str,
+    param_gprs: &BTreeMap<String, &'static str>,
+) -> Result<PostClauseAst, VcGenRefineError> {
+    let trimmed = clause.trim();
+    if let Some(rhs) = trimmed.strip_prefix("ret ==") {
+        let val = parse_post_val_expr(rhs.trim(), param_gprs)?;
+        return Ok(PostClauseAst::RetEq(val));
+    }
+    if let Some(rest) = trimmed.strip_prefix("forall ") {
+        // Expected: `forall %j in 0..%len: mem.u8[%out + %j] == <expr>`
+        let Some((header, body)) = rest.split_once(':') else {
+            return Err(VcGenRefineError::new(
+                E_VCGEN_POST_UNPROVED,
+                format!("malformed `forall` `@post` clause `{clause}`"),
+            ));
+        };
+        let Some((iter_part, range_part)) = header.split_once(" in ") else {
+            return Err(VcGenRefineError::new(
+                E_VCGEN_POST_UNPROVED,
+                format!("`forall` `@post` clause missing `in` range: `{clause}`"),
+            ));
+        };
+        let iter_var = iter_part.trim();
+        let Some(len_ident) = range_part.trim().strip_prefix("0..") else {
+            return Err(VcGenRefineError::new(
+                E_VCGEN_POST_UNPROVED,
+                format!("`forall` `@post` range must start at `0..`: `{clause}`"),
+            ));
+        };
+        let len_gpr = *param_gprs.get(len_ident.trim()).ok_or_else(|| {
+            VcGenRefineError::new(
+                E_VCGEN_POST_UNPROVED,
+                format!("unknown length parameter `{len_ident}` in `@post` clause `{clause}`"),
+            )
+        })?;
+        let Some((lhs_mem, rhs_val)) = body.split_once("==") else {
+            return Err(VcGenRefineError::new(
+                E_VCGEN_POST_UNPROVED,
+                format!("`forall` `@post` body missing `==`: `{clause}`"),
+            ));
+        };
+        let lhs_mem = lhs_mem.trim();
+        let inner = lhs_mem
+            .strip_prefix("mem.u8[")
+            .and_then(|s| s.strip_suffix(']'))
+            .ok_or_else(|| {
+                VcGenRefineError::new(
+                    E_VCGEN_POST_UNPROVED,
+                    format!("unsupported memory predicate `{lhs_mem}` in `@post` clause `{clause}`"),
+                )
+            })?;
+        let Some((buf_ident, idx_ident)) = inner.split_once('+') else {
+            return Err(VcGenRefineError::new(
+                E_VCGEN_POST_UNPROVED,
+                format!("`mem.u8[...]` address must have form `%buf + %j`: `{clause}`"),
+            ));
+        };
+        if idx_ident.trim() != iter_var {
+            return Err(VcGenRefineError::new(
+                E_VCGEN_POST_UNPROVED,
+                format!("`mem.u8[...]` index `{}` disagrees with quantifier `{iter_var}`", idx_ident.trim()),
+            ));
+        }
+        let buf_gpr = *param_gprs.get(buf_ident.trim()).ok_or_else(|| {
+            VcGenRefineError::new(
+                E_VCGEN_POST_UNPROVED,
+                format!("unknown buffer parameter `{}` in `@post` clause `{clause}`", buf_ident.trim()),
+            )
+        })?;
+        let val = parse_post_val_expr(rhs_val.trim(), param_gprs)?;
+        return Ok(PostClauseAst::ForallMemU8Eq {
+            buf_gpr,
+            len_gpr,
+            val,
+        });
+    }
+    if let Some(rest) = trimmed.strip_prefix("writes_only ") {
+        // Expected: `writes_only %out[0..%len)`
+        let Some((buf_ident, range_raw)) = rest.trim().split_once('[') else {
+            return Err(VcGenRefineError::new(
+                E_VCGEN_POST_UNPROVED,
+                format!("malformed `writes_only` `@post` clause `{clause}`"),
+            ));
+        };
+        if !param_gprs.contains_key(buf_ident.trim()) {
+            return Err(VcGenRefineError::new(
+                E_VCGEN_POST_UNPROVED,
+                format!("unknown buffer parameter `{}` in `writes_only` `@post` clause", buf_ident.trim()),
+            ));
+        }
+        let range_inner = range_raw.strip_suffix(')').ok_or_else(|| {
+            VcGenRefineError::new(
+                E_VCGEN_POST_UNPROVED,
+                format!("`writes_only` range must end with `)`: `{clause}`"),
+            )
+        })?;
+        let len_ident = range_inner.strip_prefix("0..").ok_or_else(|| {
+            VcGenRefineError::new(
+                E_VCGEN_POST_UNPROVED,
+                format!("`writes_only` range must start with `0..`: `{clause}`"),
+            )
+        })?;
+        let len_gpr = *param_gprs.get(len_ident.trim()).ok_or_else(|| {
+            VcGenRefineError::new(
+                E_VCGEN_POST_UNPROVED,
+                format!("unknown length parameter `{len_ident}` in `writes_only` `@post` clause"),
+            )
+        })?;
+        return Ok(PostClauseAst::WritesOnly { len_gpr });
+    }
+    Err(VcGenRefineError::new(
+        E_VCGEN_POST_UNPROVED,
+        format!("unsupported `@post` clause `{clause}` (consumer refuses to ignore unparsed `@post`)"),
+    ))
+}
+
+fn parse_nssa_binop_name(op: &str) -> Option<&'static str> {
+    match op {
+        "i64.add" => Some("add"),
+        "i64.sub" => Some("sub"),
+        "i64.mul" => Some("mul"),
+        "i64.and" => Some("band"),
+        "i64.or" => Some("bor"),
+        "i64.xor" => Some("bxor"),
+        "i64.shl" => Some("shl"),
+        "i64.shr" => Some("shr"),
+        "i64.eq" => Some("eq"),
+        "i64.ne" => Some("ne"),
+        "i64.ult" => Some("ult"),
+        "i64.ule" => Some("ule"),
+        "i64.slt" => Some("slt"),
+        "i64.sle" => Some("sle"),
+        _ => None,
+    }
+}
+
+fn fold_stmt_list(stmts: Vec<SwBreakStmtAst>) -> SwBreakStmtAst {
+    let mut iter = stmts.into_iter().rev();
+    let Some(mut acc) = iter.next() else {
+        return SwBreakStmtAst::Nop;
+    };
+    for s in iter {
+        acc = SwBreakStmtAst::Pair(Box::new(s), Box::new(acc));
+    }
+    acc
+}
+
+fn parse_sw_break_block(
+    lines: &[String],
+    pos: &mut usize,
+    slots: &mut BTreeMap<String, u64>,
+    next_slot: &mut u64,
+    ret_slot: &mut Option<u64>,
+    is_top_level: bool,
+) -> Result<SwBreakStmtAst, VcGenRefineError> {
+    let mut stmts: Vec<SwBreakStmtAst> = Vec::new();
+    let alloc_slot = |name: &str, slots: &mut BTreeMap<String, u64>, next_slot: &mut u64| -> Result<u64, VcGenRefineError> {
+        if let Some(&existing) = slots.get(name) {
+            return Ok(existing);
+        }
+        let id = *next_slot;
+        *next_slot = next_slot.checked_add(1).ok_or_else(|| {
+            VcGenRefineError::new(E_VCGEN_SPEC_MISMATCH, "NSSA slot count overflow")
+        })?;
+        slots.insert(name.to_string(), id);
+        Ok(id)
+    };
+    let lookup_slot = |name: &str, slots: &BTreeMap<String, u64>| -> Result<u64, VcGenRefineError> {
+        slots.get(name).copied().ok_or_else(|| {
+            VcGenRefineError::new(
+                E_VCGEN_SPEC_MISMATCH,
+                format!("reference to undefined NSSA slot `{name}`"),
+            )
+        })
+    };
+
+    while *pos < lines.len() {
+        let line = lines[*pos].trim();
+        *pos = pos.saturating_add(1);
+        if line == "}" {
+            return Ok(fold_stmt_list(stmts));
+        }
+        if let Some(rest) = line.strip_prefix("ret ") {
+            if !is_top_level {
+                return Err(VcGenRefineError::new(
+                    E_VCGEN_SPEC_MISMATCH,
+                    "`ret` is only permitted at top-level function end",
+                ));
+            }
+            if ret_slot.is_some() {
+                return Err(VcGenRefineError::new(
+                    E_VCGEN_SPEC_MISMATCH,
+                    "duplicate `ret` in NSSA body",
+                ));
+            }
+            let r = lookup_slot(rest.trim(), slots)?;
+            *ret_slot = Some(r);
+            continue;
+        }
+        if ret_slot.is_some() {
+            return Err(VcGenRefineError::new(
+                E_VCGEN_SPEC_MISMATCH,
+                format!("unreachable statement `{line}` after `ret`"),
+            ));
+        }
+        if let Some(rest) = line.strip_prefix("for ") {
+            // `for %i in 0..%len {`
+            let header = rest.strip_suffix('{').ok_or_else(|| {
+                VcGenRefineError::new(E_VCGEN_SPEC_MISMATCH, format!("malformed `for` header `{line}`"))
+            })?;
+            let Some((iter_raw, range_raw)) = header.split_once(" in ") else {
+                return Err(VcGenRefineError::new(
+                    E_VCGEN_SPEC_MISMATCH,
+                    format!("`for` header missing `in`: `{line}`"),
+                ));
+            };
+            let iter_name = iter_raw.trim();
+            let count_name = range_raw.trim().strip_prefix("0..").ok_or_else(|| {
+                VcGenRefineError::new(
+                    E_VCGEN_SPEC_MISMATCH,
+                    format!("`for` range must start with `0..`: `{line}`"),
+                )
+            })?;
+            let count = lookup_slot(count_name.trim(), slots)?;
+            let iter = alloc_slot(iter_name, slots, next_slot)?;
+            let body = parse_sw_break_block(lines, pos, slots, next_slot, ret_slot, false)?;
+            stmts.push(SwBreakStmtAst::ForLoop {
+                count,
+                iter,
+                body: Box::new(body),
+            });
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("break_if ") {
+            let cond = lookup_slot(rest.trim(), slots)?;
+            stmts.push(SwBreakStmtAst::BreakIf { cond });
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("buf.store.") {
+            // `buf.store.u8 %out, %i, %byte`
+            let Some((width_raw, operands)) = rest.split_once(' ') else {
+                return Err(VcGenRefineError::new(
+                    E_VCGEN_SPEC_MISMATCH,
+                    format!("malformed `buf.store` `{line}`"),
+                ));
+            };
+            let width = match width_raw.trim() {
+                "u8" => "u8",
+                "u16" => "u16",
+                "u32" => "u32",
+                "u64" => "u64",
+                other => {
+                    return Err(VcGenRefineError::new(
+                        E_VCGEN_SPEC_MISMATCH,
+                        format!("unsupported store width `{other}` in `{line}`"),
+                    ));
+                }
+            };
+            let ops: Vec<&str> = operands.split(',').map(str::trim).collect();
+            if ops.len() != 3 {
+                return Err(VcGenRefineError::new(
+                    E_VCGEN_SPEC_MISMATCH,
+                    format!("`buf.store.{width}` requires 3 operands: `{line}`"),
+                ));
+            }
+            let base = lookup_slot(ops[0], slots)?;
+            let idx = lookup_slot(ops[1], slots)?;
+            let val = lookup_slot(ops[2], slots)?;
+            stmts.push(SwBreakStmtAst::Store {
+                width,
+                base,
+                idx,
+                val,
+            });
+            continue;
+        }
+        if let Some((lhs_raw, rhs_raw)) = line.split_once('=') {
+            let dst_name = lhs_raw.trim();
+            if !dst_name.starts_with('%') {
+                return Err(VcGenRefineError::new(
+                    E_VCGEN_SPEC_MISMATCH,
+                    format!("assignment LHS `{dst_name}` must start with `%`"),
+                ));
+            }
+            let rhs = rhs_raw.trim();
+            if let Some(imm_raw) = rhs.strip_prefix("const ") {
+                let imm_str = imm_raw.trim();
+                let imm = if let Some(hex) = imm_str.strip_prefix("0x") {
+                    u64::from_str_radix(hex, 16)
+                } else {
+                    imm_str.parse::<u64>()
+                }
+                .map_err(|_| {
+                    VcGenRefineError::new(
+                        E_VCGEN_SPEC_MISMATCH,
+                        format!("invalid `const` immediate `{imm_str}`"),
+                    )
+                })?;
+                let dst = alloc_slot(dst_name, slots, next_slot)?;
+                stmts.push(SwBreakStmtAst::SetConst { dst, imm });
+                continue;
+            }
+            if let Some(load_rest) = rhs.strip_prefix("buf.load.") {
+                let Some((width_raw, operands)) = load_rest.split_once(' ') else {
+                    return Err(VcGenRefineError::new(
+                        E_VCGEN_SPEC_MISMATCH,
+                        format!("malformed `buf.load` `{line}`"),
+                    ));
+                };
+                let width = match width_raw.trim() {
+                    "u8" => "u8",
+                    "u16" => "u16",
+                    "u32" => "u32",
+                    "u64" => "u64",
+                    other => {
+                        return Err(VcGenRefineError::new(
+                            E_VCGEN_SPEC_MISMATCH,
+                            format!("unsupported load width `{other}` in `{line}`"),
+                        ));
+                    }
+                };
+                let ops: Vec<&str> = operands.split(',').map(str::trim).collect();
+                if ops.len() != 2 {
+                    return Err(VcGenRefineError::new(
+                        E_VCGEN_SPEC_MISMATCH,
+                        format!("`buf.load.{width}` requires 2 operands: `{line}`"),
+                    ));
+                }
+                let base = lookup_slot(ops[0], slots)?;
+                let idx = lookup_slot(ops[1], slots)?;
+                let dst = alloc_slot(dst_name, slots, next_slot)?;
+                stmts.push(SwBreakStmtAst::Load {
+                    width,
+                    dst,
+                    base,
+                    idx,
+                });
+                continue;
+            }
+            if let Some((op_raw, operands)) = rhs.split_once(' ') {
+                if let Some(op) = parse_nssa_binop_name(op_raw.trim()) {
+                    let ops: Vec<&str> = operands.split(',').map(str::trim).collect();
+                    if ops.len() != 2 {
+                        return Err(VcGenRefineError::new(
+                            E_VCGEN_SPEC_MISMATCH,
+                            format!("`{op_raw}` requires 2 operands: `{line}`"),
+                        ));
+                    }
+                    let lhs = lookup_slot(ops[0], slots)?;
+                    let rhs_s = lookup_slot(ops[1], slots)?;
+                    let dst = alloc_slot(dst_name, slots, next_slot)?;
+                    stmts.push(SwBreakStmtAst::BinOp {
+                        op,
+                        dst,
+                        lhs,
+                        rhs: rhs_s,
+                    });
+                    continue;
+                }
+            }
+            if rhs.starts_with('%') {
+                let src = lookup_slot(rhs, slots)?;
+                let dst = alloc_slot(dst_name, slots, next_slot)?;
+                stmts.push(SwBreakStmtAst::Copy { dst, src });
+                continue;
+            }
+            return Err(VcGenRefineError::new(
+                E_VCGEN_SPEC_MISMATCH,
+                format!("unsupported NSSA assignment RHS `{rhs}` in `{line}`"),
+            ));
+        }
+        return Err(VcGenRefineError::new(
+            E_VCGEN_SPEC_MISMATCH,
+            format!("unsupported NSSA body statement `{line}`"),
+        ));
+    }
+    Err(VcGenRefineError::new(
+        E_VCGEN_SPEC_MISMATCH,
+        "unexpected EOF while parsing NSSA block (missing `}`)",
+    ))
+}
+
+fn compile_nssa_body_to_sw_break_prog(
+    params: &[String],
+    body_lines: &[String],
+) -> Result<(SwBreakProgAst, BTreeMap<String, &'static str>), VcGenRefineError> {
+    let mut slots: BTreeMap<String, u64> = BTreeMap::new();
+    let mut param_gprs: BTreeMap<String, &'static str> = BTreeMap::new();
+    for (idx, p) in params.iter().enumerate() {
+        let ident = extract_param_ident(p)?;
+        let gpr = param_index_to_gpr(idx)?;
+        if slots.insert(ident.clone(), idx as u64).is_some() {
+            return Err(VcGenRefineError::new(
+                E_VCGEN_SPEC_MISMATCH,
+                format!("duplicate fn parameter `{ident}`"),
+            ));
+        }
+        param_gprs.insert(ident, gpr);
+    }
+    let mut next_slot = params.len() as u64;
+    let mut pos = 0usize;
+    let mut ret_slot: Option<u64> = None;
+    let body = parse_sw_break_block(body_lines, &mut pos, &mut slots, &mut next_slot, &mut ret_slot, true)?;
+    if pos != body_lines.len() {
+        return Err(VcGenRefineError::new(
+            E_VCGEN_SPEC_MISMATCH,
+            "trailing statements after closing function `}`",
+        ));
+    }
+    let ret = ret_slot.ok_or_else(|| {
+        VcGenRefineError::new(E_VCGEN_SPEC_MISMATCH, "NSSA function missing `ret` statement")
+    })?;
+    Ok((
+        SwBreakProgAst {
+            num_slots: next_slot,
+            frame_bytes: 0,
+            ret_slot: ret,
+            body,
+        },
+        param_gprs,
+    ))
+}
+
 /// Consumer-parsed `@pre`/`@post`/`@inv` annotated `.nssa` specification carrying
-/// 4-layer content-addressed identities (`spec_id`, `contract_id`, `abi_id`) and a
-/// checked linear [`ProvenBound`] (`A * S + B`).
+/// 4-layer content-addressed identities (`spec_id`, `contract_id`, `abi_id`),
+/// consumer-lowered `NobleBoundedBreakSem.SWBreakProg`, consumer-compiled `@post` Lean predicate,
+/// and a checked linear [`ProvenBound`] (`A * S + B`).
 ///
 /// Private fields, private constructor, ZERO `Deserialize`, ZERO `Default`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -432,6 +1536,8 @@ pub struct AnnotatedNssaSpec {
     callee_saved_mask: u16,
     linear_bound: LinearInsnBound,
     proven_bound: ProvenBound,
+    source_prog: SwBreakProgAst,
+    parsed_post_clauses: Vec<PostClauseAst>,
 }
 
 fn contains_ident_token(haystack: &str, token: &str) -> bool {
@@ -611,6 +1717,7 @@ impl AnnotatedNssaSpec {
         let mut inv_clauses: Vec<String> = Vec::new();
         let mut pending_inv_count: usize = 0;
         let mut stripped_lines: Vec<String> = Vec::new();
+        let mut body_lines: Vec<String> = Vec::new();
         let mut fn_header: Option<(String, Vec<String>)> = None;
         let mut brace_depth: usize = 0;
         let mut fn_closed = false;
@@ -788,6 +1895,7 @@ impl AnnotatedNssaSpec {
                 }
             }
             stripped_lines.push(line.to_string());
+            body_lines.push(line.to_string());
         }
 
         let Some((fn_name, params)) = fn_header else {
@@ -807,6 +1915,12 @@ impl AnnotatedNssaSpec {
                 E_VCGEN_POST_UNPROVED,
                 format!("fn `{fn_name}` requires at least one `@post` postcondition"),
             ));
+        }
+
+        let (source_prog, param_gprs) = compile_nssa_body_to_sw_break_prog(&params, &body_lines)?;
+        let mut parsed_post_clauses: Vec<PostClauseAst> = Vec::with_capacity(post_clauses.len());
+        for clause in &post_clauses {
+            parsed_post_clauses.push(parse_post_clause(clause, &param_gprs)?);
         }
 
         let stripped_body_blake3 = hash_str_list("noble-nssa-stripped-body/v1", &stripped_lines);
@@ -890,6 +2004,8 @@ impl AnnotatedNssaSpec {
             callee_saved_mask,
             linear_bound,
             proven_bound,
+            source_prog,
+            parsed_post_clauses,
         })
     }
 
@@ -1266,21 +2382,6 @@ pub struct ConsumerNativeRefineStatement {
     callee_saved_mask: u16,
 }
 
-fn nat_ofnat_ast(n: u64) -> OptionBNoStdExprAst {
-    let s = format!("{n}");
-    OptionBNoStdExprAst::app_chain(
-        OptionBNoStdExprAst::Const("OfNat.ofNat".to_string()),
-        vec![
-            OptionBNoStdExprAst::Const("Nat".to_string()),
-            OptionBNoStdExprAst::NatVal(s.clone()),
-            OptionBNoStdExprAst::app(
-                OptionBNoStdExprAst::Const("instOfNatNat".to_string()),
-                OptionBNoStdExprAst::NatVal(s),
-            ),
-        ],
-    )
-}
-
 fn render_lean_byte_list(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len().saturating_mul(6).saturating_add(2));
     out.push('[');
@@ -1308,6 +2409,8 @@ fn render_consumer_lean_statement(
     let post_hex = encode_hex(&spec.post_blake3());
     let bound_hex = encode_hex(certified_bound_blake3);
     let bytes_lit = render_lean_byte_list(loader_rx_bytes);
+    let source_prog_lean = spec.source_prog.render_lean();
+    let post_spec_lean = render_post_spec_lean(&spec.parsed_post_clauses);
     let a = spec.linear_bound().a();
     let b = spec.linear_bound().b();
     let fn_name = spec.fn_name();
@@ -1315,23 +2418,28 @@ fn render_consumer_lean_statement(
     format!(
         "-- Consumer-owned NobleNativeRefine + NobleNssaVcGen + NobleRegionBridge Option B statement\n\
          -- Kernel: {fn_name} | target_abi: {} | spill_frame_bytes: {spill_frame_bytes} | callee_saved_mask: 0x{callee_saved_mask:04x}\n\
-         -- Anchors: NobleNssaVcGen.vcGen, NobleNative.Refine.validate, NobleNative.Refine.validate_run_bound, NobleRegionBridge.bridge_transfer\n\
+         -- Anchors: NobleNssaVcGen.vcGen, NobleNssaVcGen.AllVCs, NobleNative.Refine.validateBound, NobleNative.layoutConstants, NobleRegionBridge.BridgeProgramClass\n\
          def {VCGEN_DEF_SPEC_ID} : String := \"{spec_hex}\"\n\
          def {VCGEN_DEF_CONTRACT_ID} : String := \"{contract_hex}\"\n\
          def {VCGEN_DEF_ABI_ID} : String := \"{abi_hex}\"\n\
          def {VCGEN_DEF_POST_BLAKE3} : String := \"{post_hex}\"\n\
+         def {VCGEN_DEF_CERTIFIED_BOUND_BLAKE3} : String := \"{bound_hex}\"\n\
+         def {VCGEN_DEF_SOURCE_PROG} : NobleBoundedBreakSem.SWBreakProg :=\n\
+         \x20 {source_prog_lean}\n\
+         def {VCGEN_DEF_POST_SPEC} :\n\
+         \x20 X86_64RegAllocSem.RegFile → Nat → X86_64ScalarSuperoptSem.W → NobleNssaVcGen.StatePred :=\n\
+         \x20 {post_spec_lean}\n\
          def {VCGEN_DEF_BOUND_A} : Nat := {a}\n\
          def {VCGEN_DEF_BOUND_B} : Nat := {b}\n\
-         def {VCGEN_DEF_CERTIFIED_BOUND_BLAKE3} : String := \"{bound_hex}\"\n\
          def {VCGEN_DEF_ARTIFACT_BYTES} : List UInt8 := {bytes_lit}\n\
          \n\
-         -- Target theorem obligation (proves validate + validate_run + vcGen VC discharge +\n\
-         -- NobleRegionBridge ABI/frame preservation + inclusive native instruction bound {a} * S + {b}):\n\
+         -- Target theorem obligation (directly bound to Merkle-pinned NobleNssaVcGen +\n\
+         -- NobleNative.Refine.validateBound + NobleNative.layoutConstants ({a} * S + {b}) +\n\
+         -- NobleRegionBridge.BridgeProgramClass over exact sourceProg, postSpec, and artifactBytes):\n\
          -- theorem {theorem_name} :\n\
          --   {VCGEN_OBLIGATION_CONST}\n\
-         --     {VCGEN_DEF_SPEC_ID} {VCGEN_DEF_CONTRACT_ID} {VCGEN_DEF_ABI_ID}\n\
-         --     {VCGEN_DEF_POST_BLAKE3} {VCGEN_DEF_BOUND_A} {VCGEN_DEF_BOUND_B}\n\
-         --     {VCGEN_DEF_CERTIFIED_BOUND_BLAKE3} {VCGEN_DEF_ARTIFACT_BYTES}\n",
+         --     {VCGEN_DEF_SOURCE_PROG} {VCGEN_DEF_POST_SPEC}\n\
+         --     {VCGEN_DEF_BOUND_A} {VCGEN_DEF_BOUND_B} {VCGEN_DEF_ARTIFACT_BYTES}\n",
         spec.target_abi()
     )
 }
@@ -1557,33 +2665,33 @@ impl ConsumerNativeRefineStatement {
         self.callee_saved_mask
     }
 
-    /// Builds the exact consumer-owned Option B theorem type AST checked by `option_b_dag`.
+    /// Builds the exact consumer-owned Option B theorem type AST checked by `option_b_dag`,
+    /// directly binding `NobleNativeRefineVcObligation` to the consumer-parsed `SWBreakProg`,
+    /// consumer-compiled `@post` Lean predicate, linear native instruction bound `(boundA, boundB)`,
+    /// and exact loader-view `artifactBytes`.
     pub fn build_expected_statement_ast(&self) -> OptionBNoStdExprAst {
         OptionBNoStdExprAst::app_chain(
             OptionBNoStdExprAst::Const(VCGEN_OBLIGATION_CONST.to_string()),
             vec![
-                OptionBNoStdExprAst::Const(VCGEN_DEF_SPEC_ID.to_string()),
-                OptionBNoStdExprAst::Const(VCGEN_DEF_CONTRACT_ID.to_string()),
-                OptionBNoStdExprAst::Const(VCGEN_DEF_ABI_ID.to_string()),
-                OptionBNoStdExprAst::Const(VCGEN_DEF_POST_BLAKE3.to_string()),
+                OptionBNoStdExprAst::Const(VCGEN_DEF_SOURCE_PROG.to_string()),
+                OptionBNoStdExprAst::Const(VCGEN_DEF_POST_SPEC.to_string()),
                 OptionBNoStdExprAst::Const(VCGEN_DEF_BOUND_A.to_string()),
                 OptionBNoStdExprAst::Const(VCGEN_DEF_BOUND_B.to_string()),
-                OptionBNoStdExprAst::Const(VCGEN_DEF_CERTIFIED_BOUND_BLAKE3.to_string()),
                 OptionBNoStdExprAst::Const(VCGEN_DEF_ARTIFACT_BYTES.to_string()),
             ],
         )
     }
 
     /// Builds the full consumer-owned [`NoStdOptionBBinding`] with C1 value-binding closure
-    /// over all 8 consumer defs (`spec_id`, `contract_id`, `abi_id`, `post_blake3`, `bound_a`,
-    /// `bound_b`, `certified_bound_blake3`, and exact `artifact_bytes` BLAKE3).
+    /// over all 10 consumer defs (`artifact_bytes`, `post_spec`, `source_prog`, `bound_a`,
+    /// `bound_b`, `post_blake3`, `certified_bound_blake3`, `spec_id`, `contract_id`, `abi_id`).
     pub fn to_nostd_option_b_binding(
         &self,
         pinned_base_decls: BTreeMap<String, [u8; 32]>,
         max_export_bytes: usize,
     ) -> NoStdOptionBBinding {
         let expected_defs = vec![
-            // Ordered by diagnostic specificity: code bytes -> @post -> ProvenBound -> 4-layer IDs.
+            // Ordered by diagnostic specificity: code bytes -> @post -> sourceProg -> ProvenBound -> 4-layer IDs.
             OptionBNoStdExpectedDef {
                 name: VCGEN_DEF_ARTIFACT_BYTES.to_string(),
                 expected: OptionBNoStdExpectedDefValue::ByteListMatchingBlake3 {
@@ -1593,9 +2701,21 @@ impl ConsumerNativeRefineStatement {
                 },
             },
             OptionBNoStdExpectedDef {
+                name: VCGEN_DEF_POST_SPEC.to_string(),
+                expected: OptionBNoStdExpectedDefValue::ExactDefValueAst(
+                    build_post_spec_expr_ast(&self.spec.parsed_post_clauses),
+                ),
+            },
+            OptionBNoStdExpectedDef {
                 name: VCGEN_DEF_POST_BLAKE3.to_string(),
                 expected: OptionBNoStdExpectedDefValue::ExactDefValueAst(
                     OptionBNoStdExprAst::StrVal(encode_hex(&self.spec.post_blake3())),
+                ),
+            },
+            OptionBNoStdExpectedDef {
+                name: VCGEN_DEF_SOURCE_PROG.to_string(),
+                expected: OptionBNoStdExpectedDefValue::ExactDefValueAst(
+                    self.spec.source_prog.to_expr_ast(),
                 ),
             },
             OptionBNoStdExpectedDef {
@@ -1641,12 +2761,16 @@ impl ConsumerNativeRefineStatement {
             expected_statement: self.build_expected_statement_ast(),
             expected_defs,
             pinned_base_decls,
+            // Protect the consumer contract predicate namespace AND explicitly ban the
+            // retired vacuous `NobleVcGenRefineWitness` namespace. All semantic definitions
+            // referenced by `NobleNativeRefineVcObligation` and `expected_defs` are
+            // transitively Merkle-pinned in `pinned_base_decls` and enforced by C1 Step 2
+            // + Step 6 (value-binding closure), while proof-term helper lemmas from
+            // `NobleNssaVcGen.*` / `NobleNative.*` / `NobleRegionBridge.*` are independently
+            // typechecked from first principles by `NoStdLeanKernel`.
             protected_namespaces: vec![
-                "NobleNssaVcGen".to_string(),
-                "NobleNative".to_string(),
-                "NobleRegionBridge".to_string(),
-                "NobleMemSem".to_string(),
-                "X86_64RegAllocLinkedSem".to_string(),
+                "NobleNativeRefineVcObligation".to_string(),
+                "NobleVcGenRefineWitness".to_string(),
             ],
             max_export_bytes,
         }
@@ -1744,7 +2868,7 @@ fn classify_def_value_mismatch(
     max_export_bytes: usize,
     msg: &str,
 ) -> &'static str {
-    if msg.contains(VCGEN_DEF_POST_BLAKE3) {
+    if msg.contains(VCGEN_DEF_POST_SPEC) || msg.contains(VCGEN_DEF_POST_BLAKE3) {
         return E_VCGEN_POST_UNPROVED;
     }
     if msg.contains(VCGEN_DEF_BOUND_A)
@@ -1831,13 +2955,34 @@ pub fn verify_native_refine_export_nostd(
             ),
         ));
     }
-    if !pinned_base_decls.contains_key(VCGEN_OBLIGATION_CONST) {
-        return Err(VcGenRefineError::new(
-            E_VCGEN_SPEC_MISMATCH,
-            format!(
-                "pinned_base_decls must pin `{VCGEN_OBLIGATION_CONST}` Merkle digest fail-closed"
-            ),
-        ));
+    // Never-Regress Invariant #5: every compiled-in real semantic pin (`NobleNativeRefineVcObligation`,
+    // `NobleNssaVcGen.vcGen`, `NobleNssaVcGen.AllVCs`, `NobleNative.Refine.validateBound`,
+    // `NobleNative.imageBytes`, `NobleNative.layoutConstants`, `NobleRegionBridge.BridgeProgramClass`,
+    // `NobleBoundedBreakSem.SWBreakProg`, and all Lean 4.35 prelude anchors) MUST match the exact
+    // compiled-in `PINNED_VCGEN_REFINE_BASE_DECLS` — callers can NEVER omit or override base pins!
+    let compiled_in = compiled_in_vcgen_pinned_base_decls();
+    for (required_name, expected_digest) in &compiled_in {
+        match pinned_base_decls.get(required_name) {
+            Some(actual) if actual == expected_digest => {}
+            Some(actual) => {
+                return Err(VcGenRefineError::new(
+                    E_VCGEN_SPEC_MISMATCH,
+                    format!(
+                        "pinned_base_decls override rejected for `{required_name}`: caller `{}` != compiled-in `{}`",
+                        encode_hex(actual),
+                        encode_hex(expected_digest)
+                    ),
+                ));
+            }
+            None => {
+                return Err(VcGenRefineError::new(
+                    E_VCGEN_SPEC_MISMATCH,
+                    format!(
+                        "pinned_base_decls omits required compiled-in semantic anchor `{required_name}`"
+                    ),
+                ));
+            }
+        }
     }
 
     let recomputed_bound_b3 = compute_certified_bound_commitment(
@@ -1857,10 +3002,24 @@ pub fn verify_native_refine_export_nostd(
     let checked_export = ProofKernelPort::verify_option_b_export(&kernel, raw_ndjson, &binding, limits)
         .map_err(|err| classify_proof_kernel_error(statement, raw_ndjson, max_export_bytes, err))?;
 
-    // Mint AdmissionCapability via ConsumerAdmissionPolicy with explicit NobleRegionBridge transfer rule.
+    // Honest ReleaseProfile gating: `SpecVerified` admission is ONLY minted after C1 + CIC kernel
+    // verified every compiled-in `NobleNssaVcGen` + `NobleNative.Refine` + `NobleRegionBridge` anchor!
+    if checked_export.verified_base_decls() < compiled_in.len() {
+        return Err(VcGenRefineError::new(
+            E_VCGEN_SPEC_MISMATCH,
+            format!(
+                "checked export verified only {} base decls (required >= {} compiled-in semantic pins)",
+                checked_export.verified_base_decls(),
+                compiled_in.len()
+            ),
+        ));
+    }
+
+    // Mint AdmissionCapability via ConsumerAdmissionPolicy with explicit NobleRegionBridge transfer rule
+    // scoped honestly to `ReleaseProfile::SpecVerified`.
     let bridge_ref = canonical_bridge_theorem_ref();
     let mut transferred = BTreeSet::new();
-    for prop in BridgeTransferredProperty::required_for_profile(ReleaseProfile::CallableCallee) {
+    for prop in BridgeTransferredProperty::required_for_profile(ReleaseProfile::SpecVerified) {
         transferred.insert(*prop);
     }
     let bridge_rule = TrustedBridgeRule::new(
@@ -2078,8 +3237,11 @@ fn noble_mem_fill(buf.u8 %ro, buf.u8 %out, %len: i64, %val: i64) -> i64 {\n\
             .expect("build consumer native refine statement");
         assert_eq!(stmt.theorem_name(), "noble_optb_noble_mem_fill_vcgen_refine_sound");
         assert!(stmt.lean_statement_source().contains("NobleNssaVcGen"));
-        assert!(stmt.lean_statement_source().contains("NobleNative.Refine.validate"));
-        assert!(stmt.lean_statement_source().contains("NobleRegionBridge.bridge_transfer"));
+        assert!(stmt.lean_statement_source().contains("NobleNative.Refine.validateBound"));
+        assert!(stmt.lean_statement_source().contains("NobleRegionBridge.BridgeProgramClass"));
+        assert!(stmt.lean_statement_source().contains("noble_optb_source_prog"));
+        assert!(stmt.lean_statement_source().contains("noble_optb_post_spec"));
+        assert!(!VCGEN_OBLIGATION_PREAMBLE_LEAN.contains("NobleVcGenRefineWitness"));
         assert!(stmt.authority_token().is_consumer_owned());
         assert_ne!(stmt.stmt_blake3(), [0u8; 32]);
         assert_ne!(stmt.certified_bound_blake3(), [0u8; 32]);

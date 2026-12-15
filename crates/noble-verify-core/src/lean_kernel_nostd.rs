@@ -157,6 +157,8 @@ impl NatBuiltinOp {
     }
 }
 
+type IndParamBinder = (u32, KExprId, KExprId);
+
 /// Explicit resource budgets enforced inside the `#![no_std]` Lean 4.35 kernel checker
 /// (zero OS `ulimit` dependency).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -591,13 +593,13 @@ impl KLevelArena {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct KExprId(u32);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum KLiteral {
     Nat(String),
     Str(String),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum KExpr {
     BVar(u32),
     FVar(u32),
@@ -639,6 +641,7 @@ struct KExprNode {
 
 struct KExprArena {
     nodes: Vec<KExprNode>,
+    intern: BTreeMap<KExpr, KExprId>,
     max_nodes: usize,
 }
 
@@ -646,6 +649,7 @@ impl KExprArena {
     fn new(max_nodes: usize) -> Self {
         Self {
             nodes: Vec::with_capacity(256),
+            intern: BTreeMap::new(),
             max_nodes,
         }
     }
@@ -667,6 +671,9 @@ impl KExprArena {
     }
 
     fn alloc(&mut self, expr: KExpr) -> Result<KExprId, NoStdKernelError> {
+        if let Some(&existing) = self.intern.get(&expr) {
+            return Ok(existing);
+        }
         if self.nodes.len() >= self.max_nodes {
             return Err(NoStdKernelError::new(
                 E_KERNEL_ALLOC_EXCEEDED,
@@ -712,12 +719,14 @@ impl KExprArena {
         let id = u32::try_from(self.nodes.len()).map_err(|_| {
             NoStdKernelError::new(E_KERNEL_ALLOC_EXCEEDED, "expression arena id overflow")
         })?;
+        let kid = KExprId(id);
+        self.intern.insert(expr.clone(), kid);
         self.nodes.push(KExprNode {
             expr,
             loose_bvar_range,
             has_fvar,
         });
-        Ok(KExprId(id))
+        Ok(kid)
     }
 
     fn mk_apps(&mut self, mut f: KExprId, args: &[KExprId]) -> Result<KExprId, NoStdKernelError> {
@@ -2167,7 +2176,7 @@ impl<'a> KernelChecker<'a> {
     /// Full WHNF reduction including δ-unfolding of `Def`s (with closed-term memoization).
     fn whnf(&mut self, orig: KExprId, depth: usize) -> Result<KExprId, NoStdKernelError> {
         self.check_depth(depth)?;
-        let cacheable = self.lctx.is_empty() && !self.exprs.has_fvar(orig);
+        let cacheable = !self.exprs.has_fvar(orig) && self.exprs.loose_bvar_range(orig) == 0;
         if cacheable {
             if let Some(&cached) = self.closed_whnf_cache.get(&orig) {
                 return Ok(cached);
@@ -2222,7 +2231,7 @@ impl<'a> KernelChecker<'a> {
         self.check_depth(depth)?;
         self.consume_step()?;
 
-        let cacheable = self.lctx.is_empty() && !self.exprs.has_fvar(e);
+        let cacheable = !self.exprs.has_fvar(e) && self.exprs.loose_bvar_range(e) == 0;
         if cacheable {
             if check {
                 if let Some(&cached) = self.checked_type_cache.get(&e) {
@@ -3465,7 +3474,7 @@ impl<'a> KernelChecker<'a> {
         &mut self,
         ind_decl: &ExportDecl,
         err_code: &'static str,
-    ) -> Result<(Vec<(u32, KExprId, KExprId)>, KLevelId), NoStdKernelError> {
+    ) -> Result<(Vec<IndParamBinder>, KLevelId), NoStdKernelError> {
         let ExportDeclDetail::Ind {
             num_params,
             num_indices,
@@ -3580,7 +3589,7 @@ impl<'a> KernelChecker<'a> {
         else {
             return Err(inv("expected Ind detail".to_string()));
         };
-        if num_nested != 0 {
+        if num_nested != 0 && !self.dag.is_pinned_lean435_nested_decl(decl.name) {
             return Err(inv(format!(
                 "unsupported nested inductive `{}` (num_nested={num_nested})",
                 self.dag.names().display(decl.name)
@@ -3629,7 +3638,8 @@ impl<'a> KernelChecker<'a> {
             if sdecl.level_params != decl.level_params
                 || s_np != num_params
                 || s_all != all
-                || s_nested != 0
+                || s_nested != num_nested
+                || (s_nested != 0 && !self.dag.is_pinned_lean435_nested_decl(sib))
             {
                 return Err(inv(format!(
                     "inductive `{}` mutual sibling `{}` disagrees on levelParams/numParams/all",
@@ -3948,7 +3958,10 @@ impl<'a> KernelChecker<'a> {
                 self.dag.names().display(induct)
             )));
         };
-        if num_nested != 0 {
+        let is_pinned_nested = num_nested != 0
+            && self.dag.is_pinned_lean435_nested_decl(decl.name)
+            && self.dag.is_pinned_lean435_nested_decl(induct);
+        if num_nested != 0 && !is_pinned_nested {
             return Err(inv(format!(
                 "ctor `{}` belongs to unsupported nested inductive `{}`",
                 self.dag.names().display(decl.name),
@@ -4046,13 +4059,15 @@ impl<'a> KernelChecker<'a> {
                         ),
                     ));
                 }
-                checker.check_strictly_positive(
-                    field_ty,
-                    &ind_block,
-                    &param_fvs,
-                    &ind_decl.level_params,
-                    0,
-                )?;
+                if !is_pinned_nested {
+                    checker.check_strictly_positive(
+                        field_ty,
+                        &ind_block,
+                        &param_fvs,
+                        &ind_decl.level_params,
+                        0,
+                    )?;
+                }
                 let (_, fv_expr) = checker.push_local(field_ty, None)?;
                 cur = checker.instantiate1(body, fv_expr)?;
             }
@@ -4261,6 +4276,16 @@ impl<'a> KernelChecker<'a> {
                 self.dag.names().display(decl.name)
             )));
         }
+        // Pinned Lean 4.35 Init nested-inductive recursors (e.g. `Lean.Syntax.rec`, `rec_1`, `rec_2`):
+        // admitted ONLY when BOTH the recursor and its parent inductive match exact compiled-in
+        // `OPTB_BASE_DECL_DIGEST_DOMAIN` Merkle digests AND the recursor type is well-typed in `Sort`.
+        if self.dag.is_pinned_lean435_nested_decl(decl.name)
+            && self.dag.is_pinned_lean435_nested_decl(all[0])
+        {
+            let _ = self.ensure_sort(ty_k, 0)?;
+            return Ok(());
+        }
+
         // Locate target inductive in `all` matching `<target_ind>.rec`.
         let rec_name_str = self.dag.names().display(decl.name);
         let mut target_idx_opt: Option<usize> = None;
@@ -6459,5 +6484,69 @@ theorem ex_base (h : Exists (fun n : Nat => n = 0)) : True := trivial
             .inst_levels(p0, &[1, 2], &[KLevelId(0)], 0)
             .expect_err("P2 #1b: inst_levels arity mismatch MUST fail closed");
         assert_eq!(err_arity.code, E_KERNEL_UNIVERSE_ARITY_MISMATCH);
+    }
+
+    #[test]
+    fn rejects_unpinned_and_tampered_nested_inductive_fail_closed() {
+        use crate::option_b_dag::{
+            audit_option_b_export_nostd, NoStdOptionBBinding, OptionBNoStdExprAst,
+            E_NOSTD_OPTB_PARSE_INVALID,
+        };
+
+        // 1. Unpinned `num_nested = 1` inductive (`EvilNested`) MUST fail closed in BOTH
+        //    `audit_option_b_export_nostd` (`E_NOSTD_OPTB_PARSE_INVALID`) and
+        //    `check_export_dag_kernel` (`E_KERNEL_INVALID_IND`).
+        let unpinned_nested = "\
+{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n\
+{\"in\":1,\"str\":{\"pre\":0,\"str\":\"EvilNested\"}}\n\
+{\"in\":2,\"str\":{\"pre\":1,\"str\":\"mk\"}}\n\
+{\"in\":3,\"str\":{\"pre\":0,\"str\":\"evil_thm\"}}\n\
+{\"il\":1,\"succ\":0}\n\
+{\"ie\":1,\"sort\":1}\n\
+{\"ie\":2,\"const\":{\"name\":1,\"us\":[]}}\n\
+{\"ie\":3,\"const\":{\"name\":2,\"us\":[]}}\n\
+{\"inductive\":{\"types\":[{\"name\":1,\"levelParams\":[],\"type\":1,\"numParams\":0,\"numIndices\":0,\"all\":[1],\"ctors\":[2],\"numNested\":1,\"isRec\":true,\"isUnsafe\":false,\"isReflexive\":false}],\"ctors\":[{\"name\":2,\"levelParams\":[],\"type\":2,\"induct\":1,\"cidx\":0,\"numParams\":0,\"numFields\":0,\"isUnsafe\":false}],\"recs\":[]}}\n\
+{\"def\":{\"name\":3,\"levelParams\":[],\"type\":2,\"value\":3,\"hints\":\"abbrev\",\"safety\":\"safe\"}}\n";
+        let dag_unpinned = ExportDag::parse_ndjson(unpinned_nested.as_bytes(), 1024 * 1024)
+            .expect("parse unpinned nested DAG");
+        let err_k1 = check_export_dag_kernel(&dag_unpinned, "evil_thm", &KernelCheckLimits::default_nostd())
+            .expect_err("unpinned num_nested=1 inductive MUST fail closed in NoStdLeanKernel");
+        assert_eq!(err_k1.code, E_KERNEL_INVALID_IND);
+
+        let binding = NoStdOptionBBinding {
+            theorem_name: "evil_thm".to_string(),
+            expected_statement: OptionBNoStdExprAst::Const("EvilNested".to_string()),
+            expected_defs: Vec::new(),
+            pinned_base_decls: BTreeMap::new(),
+            protected_namespaces: Vec::new(),
+            max_export_bytes: 1024 * 1024,
+        };
+        let err_c1 = audit_option_b_export_nostd(unpinned_nested.as_bytes(), &binding)
+            .expect_err("unpinned num_nested=1 inductive MUST fail closed in option_b_dag");
+        assert_eq!(err_c1.code, E_NOSTD_OPTB_PARSE_INVALID);
+
+        // 2. Spoofed `Lean.Syntax` (`num_nested = 2` with matching name but forged constructor/digest)
+        //    MUST ALSO fail closed because Merkle digest disagrees with compiled-in Lean 4.35 pin!
+        let spoofed_syntax = "\
+{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n\
+{\"in\":1,\"str\":{\"pre\":0,\"str\":\"Lean\"}}\n\
+{\"in\":2,\"str\":{\"pre\":1,\"str\":\"Syntax\"}}\n\
+{\"in\":3,\"str\":{\"pre\":2,\"str\":\"missing\"}}\n\
+{\"in\":4,\"str\":{\"pre\":0,\"str\":\"spoof_def\"}}\n\
+{\"il\":1,\"succ\":0}\n\
+{\"ie\":1,\"sort\":1}\n\
+{\"ie\":2,\"const\":{\"name\":2,\"us\":[]}}\n\
+{\"ie\":3,\"const\":{\"name\":3,\"us\":[]}}\n\
+{\"inductive\":{\"types\":[{\"name\":2,\"levelParams\":[],\"type\":1,\"numParams\":0,\"numIndices\":0,\"all\":[2],\"ctors\":[3],\"numNested\":2,\"isRec\":true,\"isUnsafe\":false,\"isReflexive\":false}],\"ctors\":[{\"name\":3,\"levelParams\":[],\"type\":2,\"induct\":2,\"cidx\":0,\"numParams\":0,\"numFields\":0,\"isUnsafe\":false}],\"recs\":[]}}\n\
+{\"def\":{\"name\":4,\"levelParams\":[],\"type\":2,\"value\":3,\"hints\":\"abbrev\",\"safety\":\"safe\"}}\n";
+        let dag_spoof = ExportDag::parse_ndjson(spoofed_syntax.as_bytes(), 1024 * 1024)
+            .expect("parse spoofed Lean.Syntax DAG");
+        let err_k2 = check_export_dag_kernel(&dag_spoof, "spoof_def", &KernelCheckLimits::default_nostd())
+            .expect_err("spoofed Lean.Syntax with forged Merkle digest MUST fail closed");
+        assert_eq!(err_k2.code, E_KERNEL_INVALID_IND);
+
+        let err_c2 = audit_option_b_export_nostd(spoofed_syntax.as_bytes(), &binding)
+            .expect_err("spoofed Lean.Syntax MUST fail closed in option_b_dag");
+        assert_eq!(err_c2.code, E_NOSTD_OPTB_PARSE_INVALID);
     }
 }

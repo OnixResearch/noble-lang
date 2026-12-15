@@ -50,6 +50,47 @@ pub const NOSTD_PINNED_PERMITTED_AXIOM_PINS: [(&str, &str); 3] = [
     ),
 ];
 
+/// Compiled-in Lean 4.35 `OPTB_BASE_DECL_DIGEST_DOMAIN` transitive Merkle digests for the
+/// pinned `Init` nested inductive `Lean.Syntax` (`num_nested = 2`, pulled in by `Init`'s
+/// `autoParam` terms on `Std.LinearOrderPackage.ofLE` and `LawfulGetElem`).
+///
+/// Any unpinned or tampered `num_nested != 0` inductive, constructor, or recursor is ALWAYS
+/// rejected fail-closed.
+pub(crate) const PINNED_LEAN435_NESTED_INDUCTIVE_DECLS: [(&str, &str); 8] = [
+    (
+        "Lean.Syntax",
+        "df08f23b1d5b7c72aca88e535329629800eeb3572992642ca43bc9448675be8a",
+    ),
+    (
+        "Lean.Syntax.missing",
+        "dff9f846f1f0144c4b12df1d75a28b357942cd8f356a746865416e6b6ca4b544",
+    ),
+    (
+        "Lean.Syntax.node",
+        "fafe74df159d179b93950ad7eee3d384c1b69278e3c669976ae21a7c03461fbf",
+    ),
+    (
+        "Lean.Syntax.atom",
+        "21285514b13721913f4928459c9e2f3400b761d8dbd49c12fbaa43fa2b78b26e",
+    ),
+    (
+        "Lean.Syntax.ident",
+        "cdc51db1cd537f9973dff35e204f569be739d628635f0978f520626fe202269f",
+    ),
+    (
+        "Lean.Syntax.rec",
+        "d1fff1bb4e7356b94575c4a0bcededbb847cffba4be4f762eb28eed6fe65eabe",
+    ),
+    (
+        "Lean.Syntax.rec_1",
+        "167a457e1e1ebabe0e194d0d6ecdd109acdcc2153d2bdb2fa971786565730859",
+    ),
+    (
+        "Lean.Syntax.rec_2",
+        "5fa54834c93551ac9dc72b5e4495fa25e24abfb4278727d44c918b868773c02c",
+    ),
+];
+
 /// Hard upper bound on JSON object/array nesting depth per NDJSON line.
 pub const MAX_NOSTD_JSON_DEPTH: usize = 64;
 
@@ -2490,6 +2531,30 @@ impl ExportDag {
         Ok(digest)
     }
 
+    /// Returns `true` ONLY when `decl_id` matches both the exact dotted name AND the compiled-in
+    /// Lean 4.35 `OPTB_BASE_DECL_DIGEST_DOMAIN` transitive Merkle digest of a pinned `Init` nested
+    /// inductive declaration (`Lean.Syntax` / its constructors / its recursors).
+    pub(crate) fn is_pinned_lean435_nested_decl(&self, decl_id: u32) -> bool {
+        let mut expected_hex_opt: Option<&str> = None;
+        for &(name, hex) in &PINNED_LEAN435_NESTED_INDUCTIVE_DECLS {
+            if self.names.matches_dotted_str(decl_id, name) {
+                expected_hex_opt = Some(hex);
+                break;
+            }
+        }
+        let Some(expected_hex) = expected_hex_opt else {
+            return false;
+        };
+        let Ok(expected) = decode_hex32_strict(expected_hex) else {
+            return false;
+        };
+        let mut ctx = DeclDigestCtx::new();
+        match self.compute_transitive_decl_digest_inner(decl_id, &mut ctx, 0) {
+            Ok((actual, _)) => actual == expected,
+            Err(_) => false,
+        }
+    }
+
     fn compute_transitive_decl_digest_inner(
         &self,
         name: u32,
@@ -3666,7 +3731,9 @@ pub fn audit_option_b_export_nostd(
                 is_reflexive: _,
                 num_nested,
             } => {
-                if value_expr.is_some() || *num_nested != 0 {
+                if value_expr.is_some()
+                    || (*num_nested != 0 && !dag.is_pinned_lean435_nested_decl(decl_name))
+                {
                     return Err(OptionBNoStdError::new(
                         E_NOSTD_OPTB_PARSE_INVALID,
                         format!(
@@ -3717,7 +3784,8 @@ pub fn audit_option_b_export_nostd(
                     if sdecl.level_params != *level_params
                         || s_np != *num_params
                         || s_all != all
-                        || s_nested != 0
+                        || s_nested != *num_nested
+                        || (s_nested != 0 && !dag.is_pinned_lean435_nested_decl(sib))
                     {
                         return Err(OptionBNoStdError::new(
                             E_NOSTD_OPTB_PARSE_INVALID,
@@ -3878,7 +3946,12 @@ pub fn audit_option_b_export_nostd(
                         ),
                     ));
                 };
-                if *num_params != i_np || i_all != all || i_nested != 0 {
+                if *num_params != i_np
+                    || i_all != all
+                    || (i_nested != 0
+                        && !(dag.is_pinned_lean435_nested_decl(decl_name)
+                            && dag.is_pinned_lean435_nested_decl(all[0])))
+                {
                     return Err(OptionBNoStdError::new(
                         E_NOSTD_OPTB_PARSE_INVALID,
                         format!(

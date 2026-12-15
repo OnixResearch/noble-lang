@@ -9,23 +9,22 @@
 //! `noble_verify_core::vcgen_refine_pipeline`, augmented with `noble_ssa_ast`
 //! alpha-normalized `ssa_blake3` parsing (ZERO compiler dependency).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fs;
 
 use noble_pcc::cli::{cli_arg_val_checked, parse_opt_u64_checked};
 use noble_pcc::pqc_lms::{decode_hex, encode_hex};
 use noble_ssa_ast::parse_store_world_ssa;
-use noble_verify_core::lean_kernel_nostd::KernelCheckLimits;
 use noble_verify_core::option_b_dag::decode_hex32_strict;
 use noble_verify_core::vcgen_refine_pipeline::{
     compiled_in_vcgen_pinned_base_decls, verify_native_refine_export_nostd, AnnotatedNssaSpec,
     AnnotatedSpecConfig, ConsumerNativeRefineStatement, LinearInsnBound, UntrustedLocationHints,
     VcGenRefineError, CALLEE_SAVED_VALID_MASK, E_VCGEN_BOUND_MISMATCH, E_VCGEN_SPEC_MISMATCH,
-    E_VCGEN_TAMPERED_BYTES,
+    E_VCGEN_TAMPERED_BYTES, VCGEN_REFINE_KERNEL_LIMITS,
 };
 use serde::Serialize;
 
-use crate::{decode_strict_hex_32, parse_strict_json, werr, WitnessCheckError};
+use crate::{decode_strict_hex_32, werr, WitnessCheckError};
 
 /// Schema identifier for receipts emitted by `noble-witness-check certify-native-refine`.
 pub const NATIVE_REFINE_CLI_RECEIPT_SCHEMA: &str = "noble-native-refine-vcgen-receipt/v1";
@@ -148,6 +147,9 @@ impl VerifiedNativeRefineCliVerdict {
 }
 
 /// Request parameters for [`certify_native_refine_from_inputs`].
+///
+/// Never-Regress Invariant #5: base semantic Merkle pins are strictly compiled-in
+/// (`compiled_in_vcgen_pinned_base_decls()`) and CANNOT be supplied or overridden by callers.
 #[derive(Clone, Debug)]
 pub struct NativeRefineCertifyRequest<'a> {
     pub nssa_source: &'a str,
@@ -159,7 +161,6 @@ pub struct NativeRefineCertifyRequest<'a> {
     pub bound_max_s: u64,
     pub max_stack_bytes: u64,
     pub expected_certified_bound_blake3_hex: Option<&'a str>,
-    pub pinned_base_decls: Option<BTreeMap<String, [u8; 32]>>,
 }
 
 fn map_vcgen_err(err: VcGenRefineError) -> WitnessCheckError {
@@ -231,7 +232,6 @@ pub fn certify_native_refine_from_inputs(
         bound_max_s,
         max_stack_bytes,
         expected_certified_bound_blake3_hex,
-        pinned_base_decls,
     } = req;
 
     // 1. Strip `@post`/`@inv`/`@bound` directives (which `AnnotatedNssaSpec` validates strictly below)
@@ -319,19 +319,17 @@ pub fn certify_native_refine_from_inputs(
 
     let pb = statement.spec().proven_bound();
 
-    // 6. If `--export-ndjson` is supplied, execute `#![no_std]` C1 + CIC kernel verification!
+    // 6. If `--export-ndjson` is supplied, execute `#![no_std]` C1 + CIC kernel verification
+    //    strictly against compiled-in Merkle-pinned Lean 4.35 `NobleNssaVcGen` + `NobleNativeRefine`
+    //    + `NobleRegionBridge` declarations (Never-Regress Invariant #5: zero caller pin overrides).
     if let Some(raw_ndjson) = *export_ndjson {
-        let pins = match pinned_base_decls {
-            Some(custom) => custom.clone(),
-            None => compiled_in_vcgen_pinned_base_decls(),
-        };
-        let limits = KernelCheckLimits::default_nostd();
+        let pins = compiled_in_vcgen_pinned_base_decls();
         let receipt = verify_native_refine_export_nostd(
             &statement,
             raw_ndjson,
             pins,
             &expected_bound_b3,
-            &limits,
+            &VCGEN_REFINE_KERNEL_LIMITS,
             DEFAULT_MAX_EXPORT_BYTES,
         )
         .map_err(map_vcgen_err)?;
@@ -408,29 +406,9 @@ pub fn certify_native_refine_from_inputs(
     })
 }
 
-fn parse_pinned_base_json(raw_json: &str) -> Result<BTreeMap<String, [u8; 32]>, WitnessCheckError> {
-    let val = parse_strict_json(
-        raw_json,
-        E_VCGEN_SPEC_MISMATCH,
-        E_VCGEN_SPEC_MISMATCH,
-        "pinned-base-json",
-    )?;
-    let obj = val
-        .as_object()
-        .ok_or_else(|| werr(E_VCGEN_SPEC_MISMATCH, "pinned-base-json must be a JSON object"))?;
-    let mut out = BTreeMap::new();
-    for (k, v) in obj {
-        let hex = v.as_str().ok_or_else(|| {
-            werr(
-                E_VCGEN_SPEC_MISMATCH,
-                format!("pinned-base-json entry `{k}` must be a 64-char hex string"),
-            )
-        })?;
-        let digest = decode_strict_hex_32(hex, k)?;
-        out.insert(k.clone(), digest);
-    }
-    Ok(out)
-}
+/// Denial code: unknown CLI argument passed to `certify-native-refine` (including removed
+/// `--pinned-base-json` override flags).
+pub const E_CLI_UNKNOWN_ARG: &str = "E_CLI_UNKNOWN_ARG";
 
 fn check_cli_flags(rest: &[String], value_flags: &[&str]) -> Result<(), WitnessCheckError> {
     let mut seen = BTreeSet::new();
@@ -446,7 +424,10 @@ fn check_cli_flags(rest: &[String], value_flags: &[&str]) -> Result<(), WitnessC
             }
             idx = idx.saturating_add(2);
         } else {
-            return Err(werr("E_USAGE", format!("certify-native-refine: unknown argument `{tok}`")));
+            return Err(werr(
+                E_CLI_UNKNOWN_ARG,
+                format!("certify-native-refine: unknown argument `{tok}`"),
+            ));
         }
     }
     Ok(())
@@ -469,7 +450,6 @@ pub fn run_certify_native_refine_cli(
             "--bound-max-s",
             "--max-stack-bytes",
             "--expected-certified-bound-blake3",
-            "--pinned-base-json",
         ],
     )?;
 
@@ -495,7 +475,6 @@ pub fn run_certify_native_refine_cli(
         .map_err(|e| werr("E_USAGE", e.message))?
         .unwrap_or(DEFAULT_MAX_STACK_BYTES);
     let expected_bound_hex = opt_str("--expected-certified-bound-blake3")?;
-    let pinned_base_path = opt_str("--pinned-base-json")?;
 
     let nssa_source = fs::read_to_string(&nssa_path)
         .map_err(|e| werr("E_IO", format!("failed reading --nssa `{nssa_path}`: {e}")))?;
@@ -506,14 +485,6 @@ pub fn run_certify_native_refine_cli(
             fs::read(&p)
                 .map_err(|e| werr("E_IO", format!("failed reading --export-ndjson `{p}`: {e}")))?,
         ),
-        None => None,
-    };
-    let pinned_base_decls = match pinned_base_path {
-        Some(p) => {
-            let raw = fs::read_to_string(&p)
-                .map_err(|e| werr("E_IO", format!("failed reading --pinned-base-json `{p}`: {e}")))?;
-            Some(parse_pinned_base_json(&raw)?)
-        }
         None => None,
     };
 
@@ -527,7 +498,6 @@ pub fn run_certify_native_refine_cli(
         bound_max_s,
         max_stack_bytes,
         expected_certified_bound_blake3_hex: expected_bound_hex.as_deref(),
-        pinned_base_decls,
     })?;
 
     if let Some(out_path) = out_receipt_path {
