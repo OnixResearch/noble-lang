@@ -22,6 +22,11 @@ use noble_iroh_store::disk_store::{
 use noble_iroh_store::fs_slot::{run_watch_sync_bounded, AtomicFsSlotTable};
 use noble_iroh_store::gossip_mesh::{GossipMeshConfig, GossipMeshNode, PeerExchangePolicy};
 use noble_iroh_store::iroh_transport::{IrohPeerNode, IrohRemoteClient};
+use noble_iroh_store::mantle_adapter::{MantleFsStore, MantleStoreConfig};
+use noble_iroh_store::mantle_compat::{
+    MantlePayloadKind, MantleStoreBackend, DEFAULT_CASTORE_CHUNK_BYTES,
+};
+use noble_iroh_store::storage_port::SlotStoragePort;
 use noble_iroh_store::witness_adapter::{
     default_witness_checker_digest, NpkgPubkeySource, NpkgWitnessConfig, PackageSoWitnessConfig,
     SubprocessNpkgVerifier, SubprocessPackageSoVerifier, SubprocessWitnessVerifier,
@@ -43,8 +48,12 @@ fn print_usage() {
            pull         Pull candidates for --abi-id from --peer over Iroh QUIC, verify via --witness-bin (default --verify-mode npkg), and atomically hot-swap into --out-dir\n\
            watch-sync   Bounded polling/sync loop over Iroh QUIC hot-swapping strictly improving verified implementations into --out-dir (default --verify-mode npkg)\n\
            daemon       Long-running persistent multi-hop Iroh QUIC gossip + world-store daemon (default --verify-mode npkg)\n\
-           gc           Garbage-collect unreferenced orphan blobs and stale .tmp files in --data-dir\n\
-           inspect-slot Inspect a self-consistent ImplBundle or local slot JSON receipt\n\n\
+           gc                 Garbage-collect unreferenced orphan blobs and stale .tmp files in --data-dir\n\
+           inspect-slot       Inspect a self-consistent ImplBundle or local slot JSON receipt\n\
+           mantle-info        Preflight/initialize a Mantle store state dir (--state-dir, --backend snix|casita) and print capability profile\n\
+           mantle-put-chunked Store a file (e.g. Option B leanexport NDJSON) into Mantle castore with newline-aligned chunk deduplication\n\
+           mantle-get-chunked Reassemble and BLAKE3-verify a chunked castore blob from a Mantle store state dir\n\
+           mantle-admit       Verify an ImplBundle via noble-witness-check and install into a Mantle store slot + retention-interests\n\n\
          Verification Modes (--verify-mode):\n\
            npkg         (DEFAULT) `noble-witness-check verify-npkg --require-replayed`\n\
            package-so   `noble-witness-check verify-package-so --require-replayed`\n\
@@ -916,6 +925,184 @@ async fn cmd_watch_sync(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn parse_mantle_store_config(args: &[String]) -> Result<MantleStoreConfig, String> {
+    let state_dir = PathBuf::from(req_flag(args, "--state-dir")?);
+    let backend_raw = req_flag(args, "--backend")?;
+    let backend = MantleStoreBackend::parse_str(&backend_raw).map_err(|e| e.to_string())?;
+    let logical_prefix =
+        opt_flag(args, "--logical-prefix").unwrap_or_else(|| "/crunch/store".to_string());
+    let trust_policy_id =
+        opt_flag(args, "--trust-policy-id").unwrap_or_else(|| "mantle-default-trust-v1".to_string());
+    let owner_scope =
+        opt_flag(args, "--owner-scope").unwrap_or_else(|| "noble-zero-trust-slot".to_string());
+    Ok(MantleStoreConfig {
+        state_dir,
+        backend,
+        logical_prefix,
+        trust_policy_id,
+        owner_scope,
+    })
+}
+
+fn parse_mantle_payload_kind(raw: &str) -> Result<MantlePayloadKind, String> {
+    match raw {
+        "contract" => Ok(MantlePayloadKind::Contract),
+        "artifact" => Ok(MantlePayloadKind::ArtifactBytes),
+        "proof-base" => Ok(MantlePayloadKind::ProofBaseChunk),
+        "proof-delta" => Ok(MantlePayloadKind::ProofDeltaChunk),
+        "proof-manifest" => Ok(MantlePayloadKind::ProofManifest),
+        "slot-index" => Ok(MantlePayloadKind::SlotIndex),
+        other => Err(format!(
+            "unsupported --kind `{other}` (expected contract|artifact|proof-base|proof-delta|proof-manifest|slot-index)"
+        )),
+    }
+}
+
+fn cmd_mantle_info(args: &[String]) -> Result<(), String> {
+    let config = parse_mantle_store_config(args)?;
+    let store = MantleFsStore::open(config.clone()).map_err(|e| e.to_string())?;
+    let profile = store.backend().profile();
+    let trust_policy = store
+        .revalidate_casita_trust_policy()
+        .map_err(|e| e.to_string())?;
+    let trusted_key_count = trust_policy.as_ref().map_or(0usize, |p| p.keys().len());
+    let out = serde_json::json!({
+        "status": "mantle_store_ready",
+        "state_dir": store.state_dir().display().to_string(),
+        "backend": store.backend().as_str(),
+        "logical_prefix": config.logical_prefix,
+        "trust_policy_id": config.trust_policy_id,
+        "owner_scope": config.owner_scope,
+        "trusted_key_count": trusted_key_count,
+        "capabilities": {
+            "overlay_composition": profile.overlay_composition,
+            "atomic_batch_import": profile.atomic_batch_import,
+            "rust_unit_cache": profile.rust_unit_cache,
+            "unsigned_admission": profile.unsigned_admission,
+            "max_root_changes": profile.max_root_changes,
+        },
+        "trust_boundary": "Mantle Ed25519 custody signatures NEVER grant Noble execution admission; VerifiedImplSlot::admit still requires AdmissionCapability + ProvenBound."
+    });
+    println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+    Ok(())
+}
+
+fn cmd_mantle_put_chunked(args: &[String]) -> Result<(), String> {
+    let config = parse_mantle_store_config(args)?;
+    let input_path = PathBuf::from(req_flag(args, "--input")?);
+    let kind_raw = opt_flag(args, "--kind").unwrap_or_else(|| "proof-base".to_string());
+    let kind = parse_mantle_payload_kind(&kind_raw)?;
+    let chunk_target_bytes: usize = match opt_flag(args, "--chunk-bytes") {
+        Some(raw) => raw
+            .parse()
+            .map_err(|e| format!("invalid --chunk-bytes: {e}"))?,
+        None => DEFAULT_CASTORE_CHUNK_BYTES,
+    };
+    let bytes = fs::read(&input_path)
+        .map_err(|e| format!("read input `{}`: {e}", input_path.display()))?;
+    let expected = noble_iroh_store::core::Blake3Hex32::of_bytes(&bytes);
+    let mut store = MantleFsStore::open(config).map_err(|e| e.to_string())?;
+    let report = store
+        .put_chunked_blob_verified_with_target(&expected, &bytes, kind, chunk_target_bytes)
+        .map_err(|e| e.to_string())?;
+    let out = serde_json::json!({
+        "status": "mantle_chunked_stored",
+        "backend": store.backend().as_str(),
+        "full_blob_blake3": report.full_blob_blake3.to_hex(),
+        "manifest_root": report.manifest_root,
+        "chunks_total": report.chunks_total,
+        "chunks_reused": report.chunks_reused,
+        "chunks_written": report.chunks_written,
+        "logical_bytes": report.logical_bytes,
+        "physical_bytes_written": report.physical_bytes_written
+    });
+    println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+    Ok(())
+}
+
+fn cmd_mantle_get_chunked(args: &[String]) -> Result<(), String> {
+    let config = parse_mantle_store_config(args)?;
+    let digest = noble_iroh_store::core::Blake3Hex32::parse_hex(&req_flag(args, "--blake3")?)
+        .map_err(|e| e.to_string())?;
+    let out_path = PathBuf::from(req_flag(args, "--out")?);
+    let store = MantleFsStore::open(config).map_err(|e| e.to_string())?;
+    let Some(bytes) = store.get_chunked_blob(&digest).map_err(|e| e.to_string())? else {
+        return Err(format!(
+            "casita-root-missing: chunked blob `{}` not found in Mantle store",
+            digest.to_hex()
+        ));
+    };
+    write_file_atomic_nofollow(&out_path, &bytes).map_err(|e| e.to_string())?;
+    let out = serde_json::json!({
+        "status": "mantle_chunked_verified",
+        "backend": store.backend().as_str(),
+        "full_blob_blake3": digest.to_hex(),
+        "bytes_written": bytes.len(),
+        "out_path": out_path.display().to_string()
+    });
+    println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+    Ok(())
+}
+
+fn cmd_mantle_admit(args: &[String]) -> Result<(), String> {
+    let config = parse_mantle_store_config(args)?;
+    let bundle_path = req_flag(args, "--bundle")?;
+    let default_staging = config.state_dir.join(".noble-mantle-staging");
+    let (verify_mode, verifier) = build_cli_verifier(args, default_staging)?;
+    let raw = fs::read(&bundle_path).map_err(|e| format!("read `{bundle_path}`: {e}"))?;
+    let bundle = ImplBundle::from_wire_bytes(&raw).map_err(|e| e.to_string())?;
+
+    let mut store = MantleFsStore::open(config).map_err(|e| e.to_string())?;
+    match verifier.verify_bundle(&bundle) {
+        AdmissionVerdict::Verified(receipt) => {
+            let receipt = *receipt;
+            let slot =
+                noble_iroh_store::core::VerifiedImplSlot::admit(bundle.clone(), receipt, None)
+                    .map_err(|e| format!("{e:?}"))?;
+            store
+                .put_blob_verified(bundle.artifact_blake3(), bundle.artifact_bytes())
+                .map_err(|e| e.to_string())?;
+            let witness_bytes = bundle.witness_payload().as_bytes();
+            let witness_digest = noble_iroh_store::core::Blake3Hex32::of_bytes(witness_bytes);
+            let chunk_report = store
+                .put_chunked_blob_verified(
+                    &witness_digest,
+                    witness_bytes,
+                    MantlePayloadKind::ProofBaseChunk,
+                )
+                .map_err(|e| e.to_string())?;
+            store.commit_slot_atomic(slot).map_err(|e| e.to_string())?;
+            let interest = store
+                .read_retention_interest(bundle.abi_id())
+                .map_err(|e| e.to_string())?;
+            let out = serde_json::json!({
+                "status": "mantle_slot_admitted",
+                "verify_mode": verify_mode.as_str(),
+                "backend": store.backend().as_str(),
+                "abi_id": bundle.abi_id().to_hex(),
+                "artifact_blake3": bundle.artifact_blake3().to_hex(),
+                "witness_manifest_root": chunk_report.manifest_root,
+                "witness_chunks_reused": chunk_report.chunks_reused,
+                "witness_chunks_written": chunk_report.chunks_written,
+                "retention_pinned_roots": interest.map(|i| i.pinned_roots.len()).unwrap_or(0)
+            });
+            println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+            Ok(())
+        }
+        AdmissionVerdict::ResearchOnly {
+            code,
+            reason,
+            evidence,
+        } => Err(format!(
+            "mantle admission refused research-only evidence ({code}): {reason} (model={:?})",
+            evidence.execution_model()
+        )),
+        AdmissionVerdict::Rejected { code, reason } => {
+            Err(format!("mantle admission rejected fail-closed ({code}): {reason}"))
+        }
+    }
+}
+
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -935,6 +1122,10 @@ async fn main() {
         "watch-sync" => cmd_watch_sync(rest).await,
         "daemon" => cmd_daemon(rest).await,
         "gc" => cmd_gc(rest),
+        "mantle-info" => cmd_mantle_info(rest),
+        "mantle-put-chunked" => cmd_mantle_put_chunked(rest),
+        "mantle-get-chunked" => cmd_mantle_get_chunked(rest),
+        "mantle-admit" => cmd_mantle_admit(rest),
         "-h" | "--help" | "help" => {
             print_usage();
             Ok(())

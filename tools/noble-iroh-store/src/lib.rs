@@ -9,6 +9,9 @@
 pub use noble_store_core::core;
 pub use noble_store_core::fs_slot;
 pub use noble_store_core::local_disk;
+pub use noble_store_core::mantle_adapter;
+pub use noble_store_core::mantle_compat;
+pub use noble_store_core::storage_port;
 
 pub mod disk_store;
 pub mod gossip_mesh;
