@@ -13,6 +13,7 @@
 //! - Zero `Raw(...)` instruction constructors
 
 pub mod aarch64_typed;
+pub mod isa_spec;
 pub mod rewrite_opt;
 pub mod x86_typed;
 
@@ -70,6 +71,7 @@ mod tests {
             ("src/lib.rs", include_str!("lib.rs")),
             ("src/x86_typed.rs", include_str!("x86_typed.rs")),
             ("src/aarch64_typed.rs", include_str!("aarch64_typed.rs")),
+            ("src/isa_spec.rs", include_str!("isa_spec.rs")),
             ("src/rewrite_opt.rs", include_str!("rewrite_opt.rs")),
         ] {
             for (line_no, line) in src.lines().enumerate() {
@@ -91,6 +93,21 @@ mod tests {
                     "{name} must NEVER define a Raw constructor"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn isa_spec_has_zero_catchall_wildcards_in_production_tables() {
+        let src = include_str!("isa_spec.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+        for (line_no, line) in prod.lines().enumerate() {
+            let code = line.split("//").next().unwrap_or("");
+            assert!(
+                !code.contains("_ =>"),
+                "isa_spec.rs must NEVER use `_ =>` catch-all wildcard (line {}: {})",
+                line_no + 1,
+                line.trim()
+            );
         }
     }
 }
