@@ -25,6 +25,12 @@ pub const NPKG_MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
 pub const NPKG_MAX_ISA_SLICES: usize = 16;
 
 pub const NPKG_FAT_METADATA_SCHEMA: &str = "npkg-fat-metadata/v1";
+pub const NPKG_RECIPE_PROVENANCE_SCHEMA_V1: &str = "noble-npkg-recipe-provenance/v1";
+pub const NPKG_COMPACT_WITNESS_SCHEMA_V1: &str = "noble-npkg-compact-witness/v1";
+pub const NPKG_MAX_RECIPE_PROVENANCE_BYTES: usize = 1024 * 1024;
+pub const NPKG_MAX_COMPACT_WITNESS_BYTES: usize = 65_536;
+pub const NPKG_MAX_COMPACT_WITNESS_CHUNKS: u64 = 512;
+pub const NPKG_MAX_COMPACT_REWRITE_RULES: usize = 128;
 pub const NFAT_PAYLOAD_MAGIC: [u8; 8] = *b"NFAT\x01\x00\x00\x00";
 pub const NFAT_PAYLOAD_HEADER_SIZE: usize = 16;
 pub const NFAT_SLICE_RECORD_SIZE: usize = 64;
@@ -298,6 +304,9 @@ pub struct NpkgMetadata {
     pub symbols: Vec<NpkgMetadataSymbol>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub isa_slices: Vec<NpkgIsaSlice>,
+    /// Optional embedded `noble-npkg-recipe-provenance/v1` derivation provenance JSON.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipe_provenance: Option<serde_json::Value>,
 }
 
 fn default_verification_tier() -> String {
@@ -1126,6 +1135,9 @@ pub fn pack_npkg(inputs: PackInputs<'_>) -> Result<(Vec<u8>, VerifiedNpkg), Npkg
     let extracted = extract_elf64_exec(elf_bytes)?;
     validate_declarable_verification_tier(&metadata.verification_tier)?;
     reject_self_declared_admission("metadata.semantic_admission", metadata.semantic_admission)?;
+    if let Some(ref prov) = metadata.recipe_provenance {
+        validate_recipe_provenance_value(prov, true)?;
+    }
     let spec_id = decode_hex_32("spec_id", &metadata.spec_id)?;
     let contract_id = decode_hex_32("contract_id", &metadata.contract_id)?;
     let abi_id = decode_hex_32("abi_id", &metadata.abi_id)?;
@@ -1437,6 +1449,7 @@ pub struct FatPackInputs<'a> {
     pub spec_id: String,
     pub contract_id: String,
     pub slices: Vec<FatSliceInput<'a>>,
+    pub recipe_provenance: Option<serde_json::Value>,
     pub witness_bytes: Option<&'a [u8]>,
     pub approval_bytes: Option<&'a [u8]>,
 }
@@ -1498,11 +1511,15 @@ pub fn pack_fat_npkg(inputs: FatPackInputs<'_>) -> Result<(Vec<u8>, VerifiedNpkg
         spec_id: bundle_spec_id_hex,
         contract_id: bundle_contract_id_hex,
         slices,
+        recipe_provenance,
         witness_bytes,
         approval_bytes,
     } = inputs;
 
     reject_self_declared_admission("metadata.semantic_admission", semantic_admission)?;
+    if let Some(ref prov) = recipe_provenance {
+        validate_recipe_provenance_value(prov, true)?;
+    }
 
     if slices.is_empty() {
         return Err(NpkgError::PackValidation(
@@ -1832,6 +1849,7 @@ pub fn pack_fat_npkg(inputs: FatPackInputs<'_>) -> Result<(Vec<u8>, VerifiedNpkg
         max_stack_bound_bytes: Some(max_stack),
         symbols: flat_meta_symbols,
         isa_slices: meta_slices,
+        recipe_provenance,
     };
 
     let metadata_bytes =
@@ -2474,8 +2492,28 @@ impl<'de> serde::de::Visitor<'de> for StrictJsonSeed<'_> {
 }
 
 fn parse_strict_metadata_json(metadata_slice: &[u8]) -> Result<NpkgMetadata, NpkgError> {
-    let raw = core::str::from_utf8(metadata_slice)
-        .map_err(|e| NpkgError::InvalidMetadataJson(format!("metadata not valid UTF-8: {e}")))?;
+    let val = parse_strict_json_object(metadata_slice, NPKG_MAX_METADATA_BYTES, "metadata")?;
+    serde_json::from_value(val).map_err(|e| NpkgError::InvalidMetadataJson(e.to_string()))
+}
+
+fn parse_strict_json_object(
+    raw_bytes: &[u8],
+    max_bytes: u64,
+    label: &str,
+) -> Result<serde_json::Value, NpkgError> {
+    if raw_bytes.is_empty() {
+        return Err(NpkgError::InvalidMetadataJson(format!(
+            "{label} JSON payload must be non-empty"
+        )));
+    }
+    if u64::try_from(raw_bytes.len()).unwrap_or(u64::MAX) > max_bytes {
+        return Err(NpkgError::InvalidMetadataJson(format!(
+            "{label} JSON size {} exceeds maximum {max_bytes} bytes",
+            raw_bytes.len()
+        )));
+    }
+    let raw = core::str::from_utf8(raw_bytes)
+        .map_err(|e| NpkgError::InvalidMetadataJson(format!("{label} not valid UTF-8: {e}")))?;
     let mut dup_key = None;
     let mut de = serde_json::Deserializer::from_str(raw);
     let parsed = serde::de::DeserializeSeed::deserialize(
@@ -2486,18 +2524,417 @@ fn parse_strict_metadata_json(metadata_slice: &[u8]) -> Result<NpkgMetadata, Npk
     );
     if let Some(k) = dup_key {
         return Err(NpkgError::InvalidMetadataJson(format!(
-            "duplicate JSON object key `{k}`"
+            "duplicate JSON object key `{k}` in {label}"
         )));
     }
     let val = parsed.map_err(|e| NpkgError::InvalidMetadataJson(e.to_string()))?;
     de.end()
-        .map_err(|e| NpkgError::InvalidMetadataJson(format!("trailing JSON tokens: {e}")))?;
+        .map_err(|e| NpkgError::InvalidMetadataJson(format!("trailing JSON tokens in {label}: {e}")))?;
     if !val.is_object() {
-        return Err(NpkgError::InvalidMetadataJson(
-            "metadata root must be a JSON object".into(),
+        return Err(NpkgError::InvalidMetadataJson(format!(
+            "{label} root must be a JSON object"
+        )));
+    }
+    Ok(val)
+}
+
+fn is_lowercase_hex_64(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn require_lowercase_hex_64_field<'a>(
+    obj: &'a serde_json::Map<String, serde_json::Value>,
+    field: &'static str,
+) -> Result<&'a str, NpkgError> {
+    let val = obj.get(field).and_then(serde_json::Value::as_str).ok_or_else(|| {
+        NpkgError::PackValidation(format!(
+            "missing or non-string required field `{field}`"
+        ))
+    })?;
+    if !is_lowercase_hex_64(val) {
+        return Err(NpkgError::InvalidHexHash {
+            field,
+            detail: format!("expected 64 lowercase hex chars, got `{val}`"),
+        });
+    }
+    Ok(val)
+}
+
+fn reject_unknown_json_fields(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    allowed: &[&str],
+    context: &str,
+) -> Result<(), NpkgError> {
+    for key in obj.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(NpkgError::PackValidation(format!(
+                "unknown field `{key}` in {context}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_recipe_provenance_value(
+    val: &serde_json::Value,
+    require_non_empty_slices: bool,
+) -> Result<(), NpkgError> {
+    const ALLOWED_TOP_KEYS: &[&str] = &[
+        "schema",
+        "package_recipe",
+        "slice_recipes",
+        "provenance_blake3",
+    ];
+    const ALLOWED_SLICE_KEYS: &[&str] = &[
+        "isa_profile",
+        "slice_exec_blake3",
+        "slice_len_bytes",
+        "recipe",
+    ];
+
+    let obj = val.as_object().ok_or_else(|| {
+        NpkgError::PackValidation("recipe_provenance must be a JSON object".into())
+    })?;
+    reject_unknown_json_fields(obj, ALLOWED_TOP_KEYS, NPKG_RECIPE_PROVENANCE_SCHEMA_V1)?;
+
+    let schema = obj
+        .get("schema")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| {
+            NpkgError::PackValidation("recipe_provenance missing string `schema`".into())
+        })?;
+    if schema != NPKG_RECIPE_PROVENANCE_SCHEMA_V1 {
+        return Err(NpkgError::PackValidation(format!(
+            "recipe_provenance schema `{schema}` != `{NPKG_RECIPE_PROVENANCE_SCHEMA_V1}`"
+        )));
+    }
+
+    let _ = require_lowercase_hex_64_field(obj, "provenance_blake3")?;
+
+    let pkg_recipe = obj.get("package_recipe").ok_or_else(|| {
+        NpkgError::PackValidation("recipe_provenance missing required `package_recipe`".into())
+    })?;
+    if !pkg_recipe.is_object() {
+        return Err(NpkgError::PackValidation(
+            "recipe_provenance `package_recipe` must be a JSON object".into(),
         ));
     }
-    serde_json::from_value(val).map_err(|e| NpkgError::InvalidMetadataJson(e.to_string()))
+
+    let slices = obj
+        .get("slice_recipes")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| {
+            NpkgError::PackValidation(
+                "recipe_provenance missing required `slice_recipes` array".into(),
+            )
+        })?;
+    if require_non_empty_slices && slices.is_empty() {
+        return Err(NpkgError::PackValidation(
+            "recipe_provenance `slice_recipes` array must be non-empty".into(),
+        ));
+    }
+    if slices.len() > NPKG_MAX_ISA_SLICES {
+        return Err(NpkgError::PackValidation(format!(
+            "recipe_provenance `slice_recipes` count {} exceeds max {NPKG_MAX_ISA_SLICES}",
+            slices.len()
+        )));
+    }
+
+    let mut seen_isa: BTreeSet<&str> = BTreeSet::new();
+    for (idx, item) in slices.iter().enumerate() {
+        let s_obj = item.as_object().ok_or_else(|| {
+            NpkgError::PackValidation(format!(
+                "recipe_provenance slice_recipes[{idx}] must be a JSON object"
+            ))
+        })?;
+        reject_unknown_json_fields(
+            s_obj,
+            ALLOWED_SLICE_KEYS,
+            "recipe_provenance.slice_recipes[]",
+        )?;
+        let isa = s_obj
+            .get("isa_profile")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| {
+                NpkgError::PackValidation(format!(
+                    "recipe_provenance slice_recipes[{idx}] missing string `isa_profile`"
+                ))
+            })?;
+        if isa.is_empty() || isa.len() > NPKG_SYM_ISA_MAX {
+            return Err(NpkgError::PackValidation(format!(
+                "recipe_provenance slice_recipes[{idx}] invalid `isa_profile` `{isa}`"
+            )));
+        }
+        if !seen_isa.insert(isa) {
+            return Err(NpkgError::PackValidation(format!(
+                "recipe_provenance duplicate `isa_profile` `{isa}`"
+            )));
+        }
+        let _ = require_lowercase_hex_64_field(s_obj, "slice_exec_blake3")?;
+        let slice_len = s_obj
+            .get("slice_len_bytes")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| {
+                NpkgError::PackValidation(format!(
+                    "recipe_provenance slice_recipes[{idx}] missing positive u64 `slice_len_bytes`"
+                ))
+            })?;
+        if slice_len == 0 || slice_len > NPKG_MAX_FILE_BYTES {
+            return Err(NpkgError::PackValidation(format!(
+                "recipe_provenance slice_recipes[{idx}] `slice_len_bytes` {slice_len} out of range"
+            )));
+        }
+        let recipe = s_obj.get("recipe").ok_or_else(|| {
+            NpkgError::PackValidation(format!(
+                "recipe_provenance slice_recipes[{idx}] missing `recipe` object"
+            ))
+        })?;
+        if !recipe.is_object() {
+            return Err(NpkgError::PackValidation(format!(
+                "recipe_provenance slice_recipes[{idx}] `recipe` must be a JSON object"
+            )));
+        }
+    }
+
+    Ok(())
+}
+
+/// Pure `#![no_std]` validation helper for embedding `noble-npkg-recipe-provenance/v1` JSON into
+/// `metadata.recipe_provenance` during `.npkg` packing.
+///
+/// Rejects non-UTF8, oversized (> 1 MiB), duplicate JSON keys, unknown top-level/slice fields,
+/// missing/wrong `"schema": "noble-npkg-recipe-provenance/v1"`, missing/invalid 64-lowercase-hex
+/// `"provenance_blake3"`, missing `"package_recipe"`, or missing/empty/oversized `"slice_recipes"`.
+pub fn validate_recipe_provenance_json_for_pack(
+    bytes: &[u8],
+) -> Result<serde_json::Value, NpkgError> {
+    let max_u64 = u64::try_from(NPKG_MAX_RECIPE_PROVENANCE_BYTES).unwrap_or(1024 * 1024);
+    let val = parse_strict_json_object(bytes, max_u64, "recipe_provenance")?;
+    validate_recipe_provenance_value(&val, true)?;
+    Ok(val)
+}
+
+/// Pure `#![no_std]` validation helper for packing a `noble-npkg-compact-witness/v1` payload into
+/// the `.npkg` `witness` section.
+///
+/// **TRUST BOUNDARY:** Compact witnesses are strictly transport pointers or replayable proved
+/// rewrite traces (`TransportPointerOrTraceOnly`) — NEVER standalone execution admission.
+/// Enforces size `<= 65_536` bytes, valid UTF-8, strict object JSON (zero duplicate keys, zero
+/// unknown fields), exact `"schema": "noble-npkg-compact-witness/v1"`, 64-lowercase-hex
+/// `"witness_blake3"`, and closed `"witness_kind"` validation matching `noble-verify-core`.
+pub fn validate_compact_witness_json_for_pack(bytes: &[u8]) -> Result<(), NpkgError> {
+    const ALLOWED_TOP_KEYS: &[&str] = &["schema", "witness_kind", "witness_blake3"];
+    const ALLOWED_CHUNKED_KEYS: &[&str] = &[
+        "kind",
+        "full_proof_blake3",
+        "manifest_castore_root",
+        "chunk_count",
+        "total_logical_bytes",
+        "shared_base_chunks",
+    ];
+    const ALLOWED_REWRITE_KEYS: &[&str] = &[
+        "kind",
+        "base_slice_blake3",
+        "optimized_slice_blake3",
+        "base_receipt_blake3",
+        "rule_hashes",
+        "rule_offsets",
+        "ct_checked_final_program",
+        "step_bound_non_increasing",
+        "byte_len_before",
+        "byte_len_after",
+    ];
+
+    let max_u64 = u64::try_from(NPKG_MAX_COMPACT_WITNESS_BYTES).unwrap_or(65_536);
+    let val = parse_strict_json_object(bytes, max_u64, "compact_witness")?;
+    let obj = val.as_object().ok_or_else(|| {
+        NpkgError::PackValidation("compact_witness root must be a JSON object".into())
+    })?;
+    reject_unknown_json_fields(obj, ALLOWED_TOP_KEYS, NPKG_COMPACT_WITNESS_SCHEMA_V1)?;
+
+    let schema = obj
+        .get("schema")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| {
+            NpkgError::PackValidation("compact_witness missing string `schema`".into())
+        })?;
+    if schema != NPKG_COMPACT_WITNESS_SCHEMA_V1 {
+        return Err(NpkgError::PackValidation(format!(
+            "compact_witness schema `{schema}` != `{NPKG_COMPACT_WITNESS_SCHEMA_V1}`"
+        )));
+    }
+
+    let _ = require_lowercase_hex_64_field(obj, "witness_blake3")?;
+
+    let kind_obj = obj
+        .get("witness_kind")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| {
+            NpkgError::PackValidation(
+                "compact_witness missing required object `witness_kind`".into(),
+            )
+        })?;
+    let kind_tag = kind_obj
+        .get("kind")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| {
+            NpkgError::PackValidation("compact_witness `witness_kind` missing string `kind`".into())
+        })?;
+
+    match kind_tag {
+        "chunked_castore_manifest_ref" => {
+            reject_unknown_json_fields(kind_obj, ALLOWED_CHUNKED_KEYS, kind_tag)?;
+            let _ = require_lowercase_hex_64_field(kind_obj, "full_proof_blake3")?;
+            let root = kind_obj
+                .get("manifest_castore_root")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| {
+                    NpkgError::PackValidation(
+                        "chunked_castore_manifest_ref missing `manifest_castore_root`".into(),
+                    )
+                })?;
+            let Some(root_hex) = root.strip_prefix("mantle/castore/") else {
+                return Err(NpkgError::PackValidation(format!(
+                    "manifest_castore_root `{root}` must start with `mantle/castore/`"
+                )));
+            };
+            if !is_lowercase_hex_64(root_hex) {
+                return Err(NpkgError::InvalidHexHash {
+                    field: "manifest_castore_root",
+                    detail: format!("invalid 64-lowercase-hex castore root `{root}`"),
+                });
+            }
+            let chunk_count = kind_obj
+                .get("chunk_count")
+                .and_then(serde_json::Value::as_u64)
+                .ok_or_else(|| {
+                    NpkgError::PackValidation("chunked_castore_manifest_ref missing `chunk_count`".into())
+                })?;
+            let shared_base_chunks = kind_obj
+                .get("shared_base_chunks")
+                .and_then(serde_json::Value::as_u64)
+                .ok_or_else(|| {
+                    NpkgError::PackValidation(
+                        "chunked_castore_manifest_ref missing `shared_base_chunks`".into(),
+                    )
+                })?;
+            let total_logical_bytes = kind_obj
+                .get("total_logical_bytes")
+                .and_then(serde_json::Value::as_u64)
+                .ok_or_else(|| {
+                    NpkgError::PackValidation(
+                        "chunked_castore_manifest_ref missing `total_logical_bytes`".into(),
+                    )
+                })?;
+            if chunk_count == 0
+                || chunk_count > NPKG_MAX_COMPACT_WITNESS_CHUNKS
+                || shared_base_chunks > chunk_count
+                || total_logical_bytes == 0
+                || total_logical_bytes == u64::MAX
+            {
+                return Err(NpkgError::PackValidation(
+                    "chunked_castore_manifest_ref chunk/size bounds invalid".into(),
+                ));
+            }
+            Ok(())
+        }
+        "proved_rewrite_trace_witness" => {
+            reject_unknown_json_fields(kind_obj, ALLOWED_REWRITE_KEYS, kind_tag)?;
+            let _ = require_lowercase_hex_64_field(kind_obj, "base_slice_blake3")?;
+            let _ = require_lowercase_hex_64_field(kind_obj, "optimized_slice_blake3")?;
+            let _ = require_lowercase_hex_64_field(kind_obj, "base_receipt_blake3")?;
+            let rule_hashes = kind_obj
+                .get("rule_hashes")
+                .and_then(serde_json::Value::as_array)
+                .ok_or_else(|| {
+                    NpkgError::PackValidation(
+                        "proved_rewrite_trace_witness missing `rule_hashes` array".into(),
+                    )
+                })?;
+            let rule_offsets = kind_obj
+                .get("rule_offsets")
+                .and_then(serde_json::Value::as_array)
+                .ok_or_else(|| {
+                    NpkgError::PackValidation(
+                        "proved_rewrite_trace_witness missing `rule_offsets` array".into(),
+                    )
+                })?;
+            if rule_hashes.is_empty()
+                || rule_hashes.len() > NPKG_MAX_COMPACT_REWRITE_RULES
+                || rule_hashes.len() != rule_offsets.len()
+            {
+                return Err(NpkgError::PackValidation(
+                    "proved_rewrite_trace_witness `rule_hashes`/`rule_offsets` length invalid"
+                        .into(),
+                ));
+            }
+            for item in rule_hashes {
+                let Some(hex) = item.as_str() else {
+                    return Err(NpkgError::PackValidation(
+                        "proved_rewrite_trace_witness `rule_hashes` entry must be string".into(),
+                    ));
+                };
+                if !is_lowercase_hex_64(hex) {
+                    return Err(NpkgError::InvalidHexHash {
+                        field: "rule_hashes",
+                        detail: format!("invalid 64-lowercase-hex rule hash `{hex}`"),
+                    });
+                }
+            }
+            let ct_ok = kind_obj
+                .get("ct_checked_final_program")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let step_ok = kind_obj
+                .get("step_bound_non_increasing")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            if !ct_ok || !step_ok {
+                return Err(NpkgError::PackValidation(
+                    "proved_rewrite_trace_witness requires ct_checked_final_program=true and step_bound_non_increasing=true".into(),
+                ));
+            }
+            let before = kind_obj
+                .get("byte_len_before")
+                .and_then(serde_json::Value::as_u64)
+                .ok_or_else(|| {
+                    NpkgError::PackValidation(
+                        "proved_rewrite_trace_witness missing `byte_len_before`".into(),
+                    )
+                })?;
+            let after = kind_obj
+                .get("byte_len_after")
+                .and_then(serde_json::Value::as_u64)
+                .ok_or_else(|| {
+                    NpkgError::PackValidation(
+                        "proved_rewrite_trace_witness missing `byte_len_after`".into(),
+                    )
+                })?;
+            if before == 0 || after == 0 || after > before || before > u64::from(u32::MAX) {
+                return Err(NpkgError::PackValidation(
+                    "proved_rewrite_trace_witness byte_len bounds invalid".into(),
+                ));
+            }
+            for off_val in rule_offsets {
+                let Some(off) = off_val.as_u64() else {
+                    return Err(NpkgError::PackValidation(
+                        "proved_rewrite_trace_witness `rule_offsets` entry must be u32".into(),
+                    ));
+                };
+                if off >= before {
+                    return Err(NpkgError::PackValidation(format!(
+                        "proved_rewrite_trace_witness rule_offset {off} >= byte_len_before {before}"
+                    )));
+                }
+            }
+            Ok(())
+        }
+        other => Err(NpkgError::PackValidation(format!(
+            "unsupported compact_witness `witness_kind.kind`: `{other}`"
+        ))),
+    }
 }
 
 /// Strict fail-closed parser & BLAKE3 integrity verifier for `.npkg` containers.
@@ -2697,6 +3134,9 @@ pub fn parse_and_verify_npkg_integrity(bytes: &[u8]) -> Result<VerifiedNpkg, Npk
 
     let metadata = parse_strict_metadata_json(metadata_slice)?;
     reject_self_declared_admission("metadata.semantic_admission", metadata.semantic_admission)?;
+    if let Some(ref prov) = metadata.recipe_provenance {
+        validate_recipe_provenance_value(prov, is_fat_multi_isa)?;
+    }
     for sym in &metadata.symbols {
         reject_self_declared_admission(
             &format!("symbols.{}.semantic_admission", sym.name),

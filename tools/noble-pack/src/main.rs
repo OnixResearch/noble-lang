@@ -2,15 +2,18 @@
 
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use serde::{Deserialize, Serialize};
 
 use noble_pack::format::{
-    hex_encode, pack_fat_npkg, pack_npkg, parse_and_verify_npkg_integrity, FatPackInputs,
-    FatSliceInput, NpkgMetadata, NpkgMetadataSymbol, PackInputs, VerifiedIsaSlice,
-    VerifiedNpkgSpanCoverage, CONTAINER_INTEGRITY_ONLY_EVIDENCE, NPKG_HEADER_SIZE, NPKG_PAGE_SIZE,
+    hex_encode, pack_fat_npkg, pack_npkg, parse_and_verify_npkg_integrity,
+    validate_compact_witness_json_for_pack, validate_recipe_provenance_json_for_pack,
+    FatPackInputs, FatSliceInput, NpkgMetadata, NpkgMetadataSymbol, PackInputs, VerifiedIsaSlice,
+    VerifiedNpkgSpanCoverage, CONTAINER_INTEGRITY_ONLY_EVIDENCE, NPKG_HEADER_SIZE,
+    NPKG_MAX_COMPACT_WITNESS_BYTES, NPKG_MAX_RECIPE_PROVENANCE_BYTES, NPKG_PAGE_SIZE,
 };
 use noble_pack::isa::{HostIsaCaps, IsaProfile};
 use noble_pack::sql::{generate_sqlite_projection, maybe_query_with_sqlite3};
@@ -62,6 +65,7 @@ struct InspectOutput {
     total_file_len: u64,
     container_integrity_verified: bool,
     proof_live_replayed: bool,
+    has_recipe_provenance: bool,
     sections: Vec<SectionInfo>,
     symbols: Vec<InspectSymbol>,
 }
@@ -79,6 +83,7 @@ struct PackOutput {
     payload_len: u64,
     witness_len: u64,
     approval_len: u64,
+    has_recipe_provenance: bool,
     symbol_count: usize,
     distribution_evidence: &'static str,
     declared_verification_tier: String,
@@ -177,6 +182,9 @@ struct FatPackOutput {
     exec_text_len: u64,
     payload_off: u64,
     payload_len: u64,
+    witness_len: u64,
+    approval_len: u64,
+    has_recipe_provenance: bool,
     slice_count: usize,
     isa_profiles: Vec<String>,
     symbol_count: usize,
@@ -236,13 +244,47 @@ fn print_usage() {
     eprintln!(
         "noble-pack 0.1.0 — Single-file page-aligned .npkg container tool (out-of-TCB)\n\
          Subcommands:\n\
-         \x20 pack --input|--elf <SO_OR_BIN> --metadata <META.json> [--witness <FILE>] [--approval <FILE>] --output|--out <OUT.npkg>\n\
-         \x20 fat-pack --config <FAT_CONFIG.json> [--witness <FILE>] [--approval <FILE>] --output|--out <OUT.npkg>\n\
+         \x20 pack --input|--elf <SO_OR_BIN> --metadata <META.json> [--embed-recipe <PROVENANCE.json>] [--witness <FILE> | --compact-witness <FILE>] [--approval <FILE>] --output|--out <OUT.npkg>\n\
+         \x20 fat-pack --config <FAT_CONFIG.json> [--embed-recipe <PROVENANCE.json>] [--witness <FILE> | --compact-witness <FILE>] [--approval <FILE>] --output|--out <OUT.npkg>\n\
          \x20 inspect <PKG.npkg>\n\
          \x20 inspect-isa <PKG.npkg> [--host-isa <ISA_PROFILE> | --detect-host]\n\
          \x20 sql-export <PKG.npkg> --out-sql <OUT.sql> [--query <SQL>] [--db <OUT.sqlite>]\n\
          \x20 verify <PKG.npkg> [--witness-bin <BIN>] [--manifest <JSON>] [--lms-pubkey-hex <HEX>] [--symbol-receipts <JSON>] [--require-replayed] [--auth-only]"
     );
+}
+
+fn read_bounded_regular_file(path: &Path, max_bytes: usize, label: &str) -> Result<Vec<u8>, String> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("failed stat {label} {}: {e}", path.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(format!(
+            "E_NPKG_PACK_INVALID: {label} `{}` must be a regular non-symlink file",
+            path.display()
+        ));
+    }
+    let max_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+    if meta.len() > max_u64 {
+        return Err(format!(
+            "E_NPKG_PACK_INVALID: {label} `{}` size {} exceeds max {max_bytes} bytes",
+            path.display(),
+            meta.len()
+        ));
+    }
+    let mut file = fs::File::open(path)
+        .map_err(|e| format!("failed opening {label} {}: {e}", path.display()))?;
+    let mut buf = Vec::new();
+    let limit = max_u64.saturating_add(1);
+    file.by_ref()
+        .take(limit)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("failed reading {label} {}: {e}", path.display()))?;
+    if buf.len() > max_bytes {
+        return Err(format!(
+            "E_NPKG_PACK_INVALID: {label} `{}` exceeded max {max_bytes} bytes while reading",
+            path.display()
+        ));
+    }
+    Ok(buf)
 }
 
 fn next_arg(args: &[String], idx: &mut usize, flag: &str) -> Result<String, String> {
@@ -255,7 +297,9 @@ fn next_arg(args: &[String], idx: &mut usize, flag: &str) -> Result<String, Stri
 fn cmd_pack(args: &[String]) -> Result<(), String> {
     let mut elf_path: Option<PathBuf> = None;
     let mut meta_path: Option<PathBuf> = None;
+    let mut embed_recipe_path: Option<PathBuf> = None;
     let mut witness_path: Option<PathBuf> = None;
+    let mut compact_witness_path: Option<PathBuf> = None;
     let mut approval_path: Option<PathBuf> = None;
     let mut out_path: Option<PathBuf> = None;
 
@@ -267,7 +311,14 @@ fn cmd_pack(args: &[String]) -> Result<(), String> {
                 elf_path = Some(PathBuf::from(next_arg(args, &mut i, flag)?));
             }
             "--metadata" => meta_path = Some(PathBuf::from(next_arg(args, &mut i, "--metadata")?)),
+            "--embed-recipe" => {
+                embed_recipe_path = Some(PathBuf::from(next_arg(args, &mut i, "--embed-recipe")?))
+            }
             "--witness" => witness_path = Some(PathBuf::from(next_arg(args, &mut i, "--witness")?)),
+            "--compact-witness" => {
+                compact_witness_path =
+                    Some(PathBuf::from(next_arg(args, &mut i, "--compact-witness")?))
+            }
             "--approval" => {
                 approval_path = Some(PathBuf::from(next_arg(args, &mut i, "--approval")?))
             }
@@ -280,6 +331,13 @@ fn cmd_pack(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
+    if witness_path.is_some() && compact_witness_path.is_some() {
+        return Err(
+            "E_NPKG_CONFLICTING_WITNESS_FLAGS: pass either --witness or --compact-witness, not both"
+                .to_string(),
+        );
+    }
+
     let elf_p = elf_path.ok_or("pack requires --input/--elf <SO_OR_BIN>")?;
     let meta_p = meta_path.ok_or("pack requires --metadata <META.json>")?;
     let out_p = out_path.ok_or("pack requires --output/--out <OUT.npkg>")?;
@@ -288,12 +346,46 @@ fn cmd_pack(args: &[String]) -> Result<(), String> {
         fs::read(&elf_p).map_err(|e| format!("failed reading {}: {e}", elf_p.display()))?;
     let meta_bytes =
         fs::read(&meta_p).map_err(|e| format!("failed reading {}: {e}", meta_p.display()))?;
-    let metadata: NpkgMetadata = serde_json::from_slice(&meta_bytes)
+    let mut metadata: NpkgMetadata = serde_json::from_slice(&meta_bytes)
         .map_err(|e| format!("failed parsing metadata JSON {}: {e}", meta_p.display()))?;
 
-    let witness_vec = match witness_path {
-        Some(p) => Some(fs::read(&p).map_err(|e| format!("failed reading {}: {e}", p.display()))?),
-        None => None,
+    if let Some(recipe_p) = embed_recipe_path {
+        if metadata.recipe_provenance.is_some() {
+            return Err(
+                "E_NPKG_PACK_INVALID: metadata already contains recipe_provenance; do not also pass --embed-recipe"
+                    .to_string(),
+            );
+        }
+        let recipe_bytes = read_bounded_regular_file(
+            &recipe_p,
+            NPKG_MAX_RECIPE_PROVENANCE_BYTES,
+            "--embed-recipe",
+        )?;
+        let validated_prov =
+            validate_recipe_provenance_json_for_pack(&recipe_bytes).map_err(|e| e.to_string())?;
+        metadata.recipe_provenance = Some(validated_prov);
+    }
+
+    let witness_vec = match (witness_path, compact_witness_path) {
+        (Some(p), None) => {
+            Some(fs::read(&p).map_err(|e| format!("failed reading {}: {e}", p.display()))?)
+        }
+        (None, Some(p)) => {
+            let bytes = read_bounded_regular_file(
+                &p,
+                NPKG_MAX_COMPACT_WITNESS_BYTES,
+                "--compact-witness",
+            )?;
+            validate_compact_witness_json_for_pack(&bytes).map_err(|e| e.to_string())?;
+            Some(bytes)
+        }
+        (None, None) => None,
+        (Some(_), Some(_)) => {
+            return Err(
+                "E_NPKG_CONFLICTING_WITNESS_FLAGS: pass either --witness or --compact-witness, not both"
+                    .to_string(),
+            );
+        }
     };
     let approval_vec = match approval_path {
         Some(p) => Some(fs::read(&p).map_err(|e| format!("failed reading {}: {e}", p.display()))?),
@@ -325,6 +417,7 @@ fn cmd_pack(args: &[String]) -> Result<(), String> {
         payload_len: h.payload_len,
         witness_len: h.witness_len,
         approval_len: h.approval_len,
+        has_recipe_provenance: verified.metadata().recipe_provenance.is_some(),
         symbol_count: verified.symbols().len(),
         distribution_evidence: verified.evidence_depth(),
         declared_verification_tier: verified.declared_verification_tier().to_string(),
@@ -443,6 +536,7 @@ fn cmd_inspect(args: &[String]) -> Result<(), String> {
         total_file_len: h.total_file_len,
         container_integrity_verified: true,
         proof_live_replayed: false,
+        has_recipe_provenance: m.recipe_provenance.is_some(),
         sections,
         symbols,
     };
@@ -545,7 +639,9 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
 
 fn cmd_fat_pack(args: &[String]) -> Result<(), String> {
     let mut config_path: Option<PathBuf> = None;
+    let mut embed_recipe_path: Option<PathBuf> = None;
     let mut witness_path: Option<PathBuf> = None;
+    let mut compact_witness_path: Option<PathBuf> = None;
     let mut approval_path: Option<PathBuf> = None;
     let mut out_path: Option<PathBuf> = None;
 
@@ -553,7 +649,14 @@ fn cmd_fat_pack(args: &[String]) -> Result<(), String> {
     while i < args.len() {
         match args[i].as_str() {
             "--config" => config_path = Some(PathBuf::from(next_arg(args, &mut i, "--config")?)),
+            "--embed-recipe" => {
+                embed_recipe_path = Some(PathBuf::from(next_arg(args, &mut i, "--embed-recipe")?))
+            }
             "--witness" => witness_path = Some(PathBuf::from(next_arg(args, &mut i, "--witness")?)),
+            "--compact-witness" => {
+                compact_witness_path =
+                    Some(PathBuf::from(next_arg(args, &mut i, "--compact-witness")?))
+            }
             "--approval" => {
                 approval_path = Some(PathBuf::from(next_arg(args, &mut i, "--approval")?))
             }
@@ -564,6 +667,13 @@ fn cmd_fat_pack(args: &[String]) -> Result<(), String> {
             other => return Err(format!("unknown argument to fat-pack: {other}")),
         }
         i += 1;
+    }
+
+    if witness_path.is_some() && compact_witness_path.is_some() {
+        return Err(
+            "E_NPKG_CONFLICTING_WITNESS_FLAGS: pass either --witness or --compact-witness, not both"
+                .to_string(),
+        );
     }
 
     let cfg_p = config_path.ok_or("fat-pack requires --config <FAT_CONFIG.json>")?;
@@ -587,9 +697,41 @@ fn cmd_fat_pack(args: &[String]) -> Result<(), String> {
         loaded_artifacts.push(bytes);
     }
 
-    let witness_vec = match witness_path {
-        Some(p) => Some(fs::read(&p).map_err(|e| format!("failed reading {}: {e}", p.display()))?),
+    let recipe_provenance = match embed_recipe_path {
+        Some(recipe_p) => {
+            let recipe_bytes = read_bounded_regular_file(
+                &recipe_p,
+                NPKG_MAX_RECIPE_PROVENANCE_BYTES,
+                "--embed-recipe",
+            )?;
+            Some(
+                validate_recipe_provenance_json_for_pack(&recipe_bytes)
+                    .map_err(|e| e.to_string())?,
+            )
+        }
         None => None,
+    };
+
+    let witness_vec = match (witness_path, compact_witness_path) {
+        (Some(p), None) => {
+            Some(fs::read(&p).map_err(|e| format!("failed reading {}: {e}", p.display()))?)
+        }
+        (None, Some(p)) => {
+            let bytes = read_bounded_regular_file(
+                &p,
+                NPKG_MAX_COMPACT_WITNESS_BYTES,
+                "--compact-witness",
+            )?;
+            validate_compact_witness_json_for_pack(&bytes).map_err(|e| e.to_string())?;
+            Some(bytes)
+        }
+        (None, None) => None,
+        (Some(_), Some(_)) => {
+            return Err(
+                "E_NPKG_CONFLICTING_WITNESS_FLAGS: pass either --witness or --compact-witness, not both"
+                    .to_string(),
+            );
+        }
     };
     let approval_vec = match approval_path {
         Some(p) => Some(fs::read(&p).map_err(|e| format!("failed reading {}: {e}", p.display()))?),
@@ -620,6 +762,7 @@ fn cmd_fat_pack(args: &[String]) -> Result<(), String> {
         spec_id: cfg.spec_id,
         contract_id: cfg.contract_id,
         slices: slice_inputs,
+        recipe_provenance,
         witness_bytes: witness_vec.as_deref(),
         approval_bytes: approval_vec.as_deref(),
     })
@@ -640,6 +783,9 @@ fn cmd_fat_pack(args: &[String]) -> Result<(), String> {
         exec_text_len: h.exec_text_len,
         payload_off: h.payload_off,
         payload_len: h.payload_len,
+        witness_len: h.witness_len,
+        approval_len: h.approval_len,
+        has_recipe_provenance: verified.metadata().recipe_provenance.is_some(),
         slice_count: verified.isa_slices().len(),
         isa_profiles: verified
             .isa_slices()

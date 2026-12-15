@@ -33,6 +33,14 @@ use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use noble_verify_core::npkg_core::{
+    verify_npkg_container_bytes, verify_npkg_structural_bytes, NpkgContainerFormat,
+    NpkgContainerView, NpkgCoreAuth, NPKG_MAX_ISA_SLICES,
+};
+use noble_verify_core::npkg_recipe::{
+    NpkgCompactWitnessKind, NpkgCompactWitnessV1, NpkgRecipeProvenanceV1,
+    NPKG_COMPACT_WITNESS_SCHEMA_V1,
+};
 use noble_verify_core::recipe::NobleRecipeV1;
 use serde::{Deserialize, Serialize};
 
@@ -79,6 +87,12 @@ const MAX_INDEX_POINTER_BYTES: usize = 64 * 1024;
 const MAX_ENVELOPE_DIR_SCAN: usize = 16;
 /// Maximum JSON bytes permitted for `pathinfo.json` inside `mantle/outputs/<40-hex>/`.
 const MAX_OUTPUT_PATHINFO_BYTES: usize = 256 * 1024;
+/// Schema tag for recipe-indexed `.npkg` thin per-ISA slice manifests (`mantle/npkg-slices/<recipe_blake3>.json`).
+pub const MANTLE_NPKG_SLICE_MANIFEST_SCHEMA: &str = "noble-mantle-npkg-slices/v1";
+/// Domain separator for `MantleNpkgSliceManifest::manifest_blake3`.
+const MANTLE_NPKG_SLICE_MANIFEST_DOMAIN: &str = "noble-mantle-npkg-slices-digest/v1";
+/// Hard bound on serialized `MantleNpkgSliceManifest` JSON bytes (64 KiB).
+const MAX_NPKG_SLICE_MANIFEST_BYTES: usize = 64 * 1024;
 
 /// Configuration for opening a [`MantleFsStore`] backed by `Snix` or `Casita`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,6 +133,262 @@ pub struct MantleRecipeRealizationReport {
     pub output_reused: bool,
 }
 
+/// Reproducible `.npkg` container realization summary returned by
+/// [`MantleFsStore::put_npkg_recipe_realization`].
+///
+/// SECURITY BOUNDARY (Noble Never-Regress #1/#3/#16):
+/// Strictly a reproducible artifact/slice cache summary — NEVER grants execution
+/// admission or constructs `AdmissionReceipt`, `AdmissionCapability`, or `VerifiedImplSlot`!
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MantleNpkgRealizationSummary {
+    pub recipe_blake3: Blake3Hex32,
+    pub npkg_blake3: Blake3Hex32,
+    pub provenance_blake3: Blake3Hex32,
+    pub slice_isa_profiles: Vec<String>,
+    pub has_compact_witness: bool,
+    pub total_npkg_bytes: u64,
+    pub backend: MantleStoreBackend,
+}
+
+/// Thin per-ISA executable slice bundle returned by
+/// [`MantleFsStore::fetch_thin_npkg_isa_slice`].
+///
+/// SECURITY BOUNDARY: Compact witnesses (`noble-npkg-compact-witness/v1`) are strictly
+/// transport pointers or replayable proved rewrite traces (`TransportPointerOrTraceOnly`) —
+/// NEVER standalone execution admission!
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MantleThinSliceBundle {
+    pub recipe_blake3: Blake3Hex32,
+    pub isa_profile: String,
+    pub slice_blake3: Blake3Hex32,
+    pub slice_bytes: Vec<u8>,
+    pub compact_witness_bytes: Option<Vec<u8>>,
+    pub provenance_blake3: Blake3Hex32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MantleNpkgSliceManifestEntry {
+    isa_profile: String,
+    slice_blake3: String,
+    slice_len_bytes: u64,
+    castore_root: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MantleNpkgSliceManifest {
+    schema: String,
+    recipe_blake3: String,
+    npkg_blake3: String,
+    provenance_blake3: String,
+    total_npkg_bytes: u64,
+    backend: MantleStoreBackend,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    casita_signer_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    compact_witness_castore_root: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    compact_witness_blake3: Option<String>,
+    slices: Vec<MantleNpkgSliceManifestEntry>,
+    manifest_blake3: String,
+}
+
+fn hash_len_prefixed_field(h: &mut blake3::Hasher, value: &str) {
+    let len = u64::try_from(value.len()).unwrap_or(u64::MAX);
+    h.update(&len.to_le_bytes());
+    h.update(value.as_bytes());
+    h.update(&[0u8]);
+}
+
+fn hash_optional_field(h: &mut blake3::Hasher, value: Option<&str>) {
+    match value {
+        None => {
+            h.update(&[0u8]);
+        }
+        Some(v) => {
+            h.update(&[1u8]);
+            hash_len_prefixed_field(h, v);
+        }
+    }
+}
+
+impl MantleNpkgSliceManifest {
+    fn recompute_manifest_blake3(&self) -> String {
+        let Self {
+            schema,
+            recipe_blake3,
+            npkg_blake3,
+            provenance_blake3,
+            total_npkg_bytes,
+            backend,
+            casita_signer_name,
+            compact_witness_castore_root,
+            compact_witness_blake3,
+            slices,
+            manifest_blake3: _,
+        } = self;
+
+        let mut h = blake3::Hasher::new();
+        h.update(MANTLE_NPKG_SLICE_MANIFEST_DOMAIN.as_bytes());
+        h.update(&[0u8]);
+        hash_len_prefixed_field(&mut h, schema);
+        hash_len_prefixed_field(&mut h, recipe_blake3);
+        hash_len_prefixed_field(&mut h, npkg_blake3);
+        hash_len_prefixed_field(&mut h, provenance_blake3);
+        h.update(&total_npkg_bytes.to_le_bytes());
+        hash_len_prefixed_field(&mut h, backend.as_str());
+        hash_optional_field(&mut h, casita_signer_name.as_deref());
+        hash_optional_field(&mut h, compact_witness_castore_root.as_deref());
+        hash_optional_field(&mut h, compact_witness_blake3.as_deref());
+        let slice_count = u64::try_from(slices.len()).unwrap_or(u64::MAX);
+        h.update(&slice_count.to_le_bytes());
+        for entry in slices {
+            let MantleNpkgSliceManifestEntry {
+                isa_profile,
+                slice_blake3,
+                slice_len_bytes,
+                castore_root,
+            } = entry;
+            hash_len_prefixed_field(&mut h, isa_profile);
+            hash_len_prefixed_field(&mut h, slice_blake3);
+            h.update(&slice_len_bytes.to_le_bytes());
+            hash_len_prefixed_field(&mut h, castore_root);
+        }
+        h.finalize().to_hex().to_string()
+    }
+
+    fn validate(&self) -> Result<(), MantleError> {
+        let Self {
+            schema,
+            recipe_blake3,
+            npkg_blake3,
+            provenance_blake3,
+            total_npkg_bytes,
+            backend: _,
+            casita_signer_name,
+            compact_witness_castore_root,
+            compact_witness_blake3,
+            slices,
+            manifest_blake3,
+        } = self;
+
+        if schema != MANTLE_NPKG_SLICE_MANIFEST_SCHEMA {
+            return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                "npkg slice manifest schema `{schema}` != `{MANTLE_NPKG_SLICE_MANIFEST_SCHEMA}`"
+            )));
+        }
+        let _ = Blake3Hex32::parse_hex(recipe_blake3).map_err(|err| {
+            MantleError::CasitaEnvelopeInvalid(format!("invalid manifest recipe_blake3: {err}"))
+        })?;
+        let _ = Blake3Hex32::parse_hex(npkg_blake3).map_err(|err| {
+            MantleError::CasitaEnvelopeInvalid(format!("invalid manifest npkg_blake3: {err}"))
+        })?;
+        let _ = Blake3Hex32::parse_hex(provenance_blake3).map_err(|err| {
+            MantleError::CasitaEnvelopeInvalid(format!("invalid manifest provenance_blake3: {err}"))
+        })?;
+        if *total_npkg_bytes == 0 {
+            return Err(MantleError::CasitaEnvelopeInvalid(
+                "npkg slice manifest total_npkg_bytes must be > 0".to_string(),
+            ));
+        }
+        if let Some(signer) = casita_signer_name {
+            if signer.is_empty() {
+                return Err(MantleError::CasitaEnvelopeInvalid(
+                    "npkg slice manifest casita_signer_name must be non-empty".to_string(),
+                ));
+            }
+        }
+        match (compact_witness_castore_root, compact_witness_blake3) {
+            (Some(root), Some(digest)) => {
+                let _ = parse_mantle_castore_root_name(root)?;
+                let _ = Blake3Hex32::parse_hex(digest).map_err(|err| {
+                    MantleError::CasitaEnvelopeInvalid(format!(
+                        "invalid manifest compact_witness_blake3: {err}"
+                    ))
+                })?;
+            }
+            (None, None) => {}
+            _ => {
+                return Err(MantleError::CasitaEnvelopeInvalid(
+                    "npkg slice manifest compact_witness_castore_root/blake3 mismatch".to_string(),
+                ));
+            }
+        }
+        if slices.is_empty() || slices.len() > NPKG_MAX_ISA_SLICES {
+            return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                "npkg slice manifest slice count {} must be in 1..={NPKG_MAX_ISA_SLICES}",
+                slices.len()
+            )));
+        }
+        let mut seen_isa: BTreeSet<&str> = BTreeSet::new();
+        for entry in slices {
+            let MantleNpkgSliceManifestEntry {
+                isa_profile,
+                slice_blake3,
+                slice_len_bytes,
+                castore_root,
+            } = entry;
+            if isa_profile.is_empty() || !seen_isa.insert(isa_profile.as_str()) {
+                return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                    "npkg slice manifest invalid or duplicate isa_profile `{isa_profile}`"
+                )));
+            }
+            let _ = Blake3Hex32::parse_hex(slice_blake3).map_err(|err| {
+                MantleError::CasitaEnvelopeInvalid(format!(
+                    "invalid manifest slice_blake3 for `{isa_profile}`: {err}"
+                ))
+            })?;
+            if *slice_len_bytes == 0 {
+                return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                    "manifest slice_len_bytes for `{isa_profile}` must be > 0"
+                )));
+            }
+            let _ = parse_mantle_castore_root_name(castore_root)?;
+        }
+        let _ = Blake3Hex32::parse_hex(manifest_blake3).map_err(|err| {
+            MantleError::CasitaEnvelopeInvalid(format!("invalid manifest_blake3: {err}"))
+        })?;
+        let computed = self.recompute_manifest_blake3();
+        if computed != *manifest_blake3 {
+            return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                "npkg slice manifest_blake3 mismatch: declared `{manifest_blake3}`, recomputed `{computed}`"
+            )));
+        }
+        Ok(())
+    }
+
+    fn to_canonical_json_bytes(&self) -> Result<Vec<u8>, MantleError> {
+        self.validate()?;
+        let bytes = serde_json::to_vec(self).map_err(|err| {
+            MantleError::CasitaEnvelopeInvalid(format!("serialize npkg slice manifest: {err}"))
+        })?;
+        if bytes.len() > MAX_NPKG_SLICE_MANIFEST_BYTES {
+            return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                "npkg slice manifest size {} exceeds max {MAX_NPKG_SLICE_MANIFEST_BYTES}",
+                bytes.len()
+            )));
+        }
+        Ok(bytes)
+    }
+
+    fn from_json_bytes(raw: &[u8]) -> Result<Self, MantleError> {
+        if raw.len() > MAX_NPKG_SLICE_MANIFEST_BYTES {
+            return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                "npkg slice manifest size {} exceeds max {MAX_NPKG_SLICE_MANIFEST_BYTES}",
+                raw.len()
+            )));
+        }
+        reject_duplicate_json_keys(raw)
+            .map_err(|err| MantleError::CasitaEnvelopeInvalid(err.to_string()))?;
+        let parsed: Self = serde_json::from_slice(raw).map_err(|err| {
+            MantleError::CasitaEnvelopeInvalid(format!("parse npkg slice manifest: {err}"))
+        })?;
+        parsed.validate()?;
+        Ok(parsed)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ContractIndexPointer {
@@ -156,6 +426,7 @@ pub struct MantleFsStore {
     state_dir: PathBuf,
     castore_dir: PathBuf,
     outputs_dir: PathBuf,
+    npkg_slices_dir: PathBuf,
     retention_dir: PathBuf,
     index_by_key_dir: PathBuf,
     index_contracts_dir: PathBuf,
@@ -541,6 +812,7 @@ impl MantleFsStore {
         let mantle_dir = ensure_hardened_dir(&state_dir.join("mantle"))?;
         let castore_dir = ensure_hardened_dir(&mantle_dir.join("castore"))?;
         let outputs_dir = ensure_hardened_dir(&mantle_dir.join("outputs"))?;
+        let npkg_slices_dir = ensure_hardened_dir(&mantle_dir.join("npkg-slices"))?;
         let retention_dir = ensure_hardened_dir(&state_dir.join(MANTLE_RETENTION_INTERESTS_DIR))?;
         let index_dir = ensure_hardened_dir(&state_dir.join("noble-index"))?;
         let index_by_key_dir = ensure_hardened_dir(&index_dir.join("by-key"))?;
@@ -601,6 +873,7 @@ impl MantleFsStore {
             state_dir,
             castore_dir,
             outputs_dir,
+            npkg_slices_dir,
             retention_dir,
             index_by_key_dir,
             index_contracts_dir,
@@ -638,6 +911,11 @@ impl MantleFsStore {
     #[must_use]
     pub fn outputs_dir(&self) -> &Path {
         &self.outputs_dir
+    }
+
+    #[must_use]
+    pub fn npkg_slices_dir(&self) -> &Path {
+        &self.npkg_slices_dir
     }
 
     #[must_use]
@@ -1373,6 +1651,417 @@ impl MantleFsStore {
         Ok(Some((recipe, output_bytes)))
     }
 
+    /// Persist a proof-carrying `.npkg` container realization (v1 single-ISA or v1/v2 `NFAT`
+    /// multi-ISA) indexed by `recipe.recipe_blake3` across BOTH `Snix` and `Casita`:
+    ///
+    /// 1. Re-verifies `recipe.validate()` (`recompute_recipe_blake3() == recipe.recipe_blake3`)
+    ///    and `BLAKE3(npkg_bytes) == recipe.expected_output_blake3` fail-closed.
+    /// 2. Structurally verifies `npkg_bytes` via `verify_npkg_structural_bytes` and binds
+    ///    `NpkgContainerView` via `verify_npkg_container_bytes`.
+    /// 3. Extracts and cryptographically verifies embedded `NpkgRecipeProvenanceV1` via
+    ///    `extract_from_npkg_metadata` + `verify_against_npkg_view` (fails closed if missing).
+    /// 4. If the `.npkg` carries a `noble-npkg-compact-witness/v1` witness section, verifies its
+    ///    canonical digest and rewrite-trace slice binding fail-closed (transport pointer / trace
+    ///    ONLY — NEVER grants execution admission!).
+    /// 5. Persists the full `.npkg` realization under `put_recipe_realization`, writes every ISA
+    ///    slice + optional compact witness as content-addressed `mantle/castore/<64-hex>` blobs,
+    ///    and publishes the digest-bound (and Casita-authorized under `Casita`) thin-slice
+    ///    manifest at `mantle/npkg-slices/<recipe_blake3>.json`.
+    pub fn put_npkg_recipe_realization(
+        &mut self,
+        recipe: &NobleRecipeV1,
+        npkg_bytes: &[u8],
+    ) -> Result<MantleNpkgRealizationSummary, StoreError> {
+        let trust_policy = self.revalidate_casita_trust_policy()?;
+        verify_existing_dir_no_symlinks(&self.npkg_slices_dir)?;
+
+        recipe.validate().map_err(|err| {
+            MantleError::CasitaEnvelopeInvalid(format!("invalid NobleRecipeV1: {err}"))
+        })?;
+        let recipe_blake3 = Blake3Hex32::parse_hex(&recipe.recipe_blake3).map_err(|err| {
+            MantleError::CasitaEnvelopeInvalid(format!("invalid recipe_blake3: {err}"))
+        })?;
+        let expected_output =
+            Blake3Hex32::parse_hex(&recipe.expected_output_blake3).map_err(|err| {
+                MantleError::CasitaEnvelopeInvalid(format!(
+                    "invalid recipe expected_output_blake3: {err}"
+                ))
+            })?;
+        let npkg_blake3 = Blake3Hex32::of_bytes(npkg_bytes);
+        if npkg_blake3 != expected_output {
+            return Err(StoreError::BlobDigestMismatch {
+                expected: expected_output,
+                actual: npkg_blake3,
+            });
+        }
+
+        let (view, prov, compact_witness) = verify_npkg_with_provenance_and_witness(npkg_bytes)?;
+        let provenance_blake3 =
+            Blake3Hex32::parse_hex(&prov.provenance_blake3).map_err(|err| {
+                MantleError::CasitaEnvelopeInvalid(format!("invalid provenance_blake3: {err}"))
+            })?;
+        let total_npkg_bytes = u64::try_from(npkg_bytes.len()).map_err(|_| {
+            MantleError::CasitaEnvelopeInvalid("npkg byte length exceeds u64".to_string())
+        })?;
+
+        // Extract per-ISA slices from authenticated NpkgContainerView.
+        let mut extracted_slices: Vec<(String, &[u8], Blake3Hex32)> = Vec::new();
+        match view.format() {
+            NpkgContainerFormat::FatMultiIsaV1 | NpkgContainerFormat::FatMultiIsaV2 => {
+                for slice in view.fat_slices() {
+                    extracted_slices.push((
+                        slice.isa_profile().as_str().to_string(),
+                        slice.payload_slice(),
+                        Blake3Hex32::from_bytes(*slice.artifact_blake3()),
+                    ));
+                }
+            }
+            NpkgContainerFormat::SingleIsaV1 => {
+                let isa = prov
+                    .slice_recipes
+                    .first()
+                    .map(|e| e.isa_profile.clone())
+                    .or_else(|| view.symbols().first().map(|s| s.isa().to_string()))
+                    .ok_or_else(|| {
+                        MantleError::CasitaEnvelopeInvalid(
+                            "single-ISA v1 .npkg lacks ISA profile in provenance and symtab"
+                                .to_string(),
+                        )
+                    })?;
+                extracted_slices.push((
+                    isa,
+                    view.exec_text_slice(),
+                    Blake3Hex32::from_bytes(*view.exec_text_blake3()),
+                ));
+            }
+        }
+        if extracted_slices.is_empty() || extracted_slices.len() > NPKG_MAX_ISA_SLICES {
+            return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                ".npkg extracted slice count {} must be in 1..={NPKG_MAX_ISA_SLICES}",
+                extracted_slices.len()
+            ))
+            .into());
+        }
+
+        // Plan castore publication roots through CasitaBatchPlanner before mutating disk.
+        let mut planned_changes: Vec<MantleRootChange> =
+            Vec::with_capacity(extracted_slices.len().saturating_add(1));
+        let mut slice_nodes: Vec<(String, &[u8], MantleCastoreNode)> =
+            Vec::with_capacity(extracted_slices.len());
+        for (isa, bytes, digest) in extracted_slices {
+            if bytes.len() > MAX_BUNDLE_BYTES {
+                return Err(StoreError::BlobTooLarge {
+                    actual: bytes.len(),
+                    max: MAX_BUNDLE_BYTES,
+                });
+            }
+            let slice_len = u64::try_from(bytes.len()).map_err(|_| {
+                MantleError::CasitaEnvelopeInvalid("slice byte length exceeds u64".to_string())
+            })?;
+            let node = MantleCastoreNode {
+                payload_blake3: digest,
+                size: slice_len,
+                executable: true,
+                kind: MantlePayloadKind::ArtifactBytes,
+            };
+            let (root_name, root_digest) = node.castore_root_name();
+            planned_changes.push(MantleRootChange {
+                root_name,
+                target_digest: root_digest,
+            });
+            slice_nodes.push((isa, bytes, node));
+        }
+
+        let compact_witness_node = if compact_witness.is_some() {
+            let cw_bytes = view.witness_slice();
+            let cw_len = u64::try_from(cw_bytes.len()).map_err(|_| {
+                MantleError::CasitaEnvelopeInvalid("compact witness length exceeds u64".to_string())
+            })?;
+            let node = MantleCastoreNode {
+                payload_blake3: Blake3Hex32::of_bytes(cw_bytes),
+                size: cw_len,
+                executable: false,
+                kind: MantlePayloadKind::ProofManifest,
+            };
+            let (root_name, root_digest) = node.castore_root_name();
+            planned_changes.push(MantleRootChange {
+                root_name,
+                target_digest: root_digest,
+            });
+            Some((cw_bytes, node))
+        } else {
+            None
+        };
+        let _batches = plan_casita_publication_batches(self.config.backend, &planned_changes)?;
+
+        // Resolve authorized Casita signer name from live trust policy when backend is Casita.
+        let casita_signer_name = match trust_policy {
+            Some(policy) => {
+                let first_key = policy.keys().first().ok_or_else(|| {
+                    MantleError::CasitaTrustPolicyInvalid(
+                        "casita-trusted-public-keys has zero authorized keys".to_string(),
+                    )
+                })?;
+                Some(first_key.name().to_string())
+            }
+            None => None,
+        };
+
+        // 1. Store full `.npkg` realization under the standard recipe cache.
+        let _ = self.put_recipe_realization(recipe, npkg_bytes)?;
+
+        // 2. Publish each per-ISA slice blob as its own content-addressed castore envelope.
+        let mut manifest_entries: Vec<MantleNpkgSliceManifestEntry> =
+            Vec::with_capacity(slice_nodes.len());
+        let mut slice_isa_profiles: Vec<String> = Vec::with_capacity(slice_nodes.len());
+        for (isa, bytes, node) in slice_nodes {
+            let (castore_root, _, _) = self.publish_castore_envelope(&node, bytes)?;
+            manifest_entries.push(MantleNpkgSliceManifestEntry {
+                isa_profile: isa.clone(),
+                slice_blake3: node.payload_blake3.to_hex(),
+                slice_len_bytes: node.size,
+                castore_root,
+            });
+            slice_isa_profiles.push(isa);
+        }
+
+        // 3. Publish optional compact witness blob as its own castore envelope.
+        let (compact_witness_castore_root, compact_witness_blake3) =
+            match compact_witness_node {
+                Some((cw_bytes, cw_node)) => {
+                    let (cw_root, _, _) = self.publish_castore_envelope(&cw_node, cw_bytes)?;
+                    (Some(cw_root), Some(cw_node.payload_blake3.to_hex()))
+                }
+                None => (None, None),
+            };
+
+        // 4. Persist recipe-indexed thin-slice manifest at `mantle/npkg-slices/<recipe_blake3>.json`.
+        let mut manifest = MantleNpkgSliceManifest {
+            schema: MANTLE_NPKG_SLICE_MANIFEST_SCHEMA.to_string(),
+            recipe_blake3: recipe_blake3.to_hex(),
+            npkg_blake3: npkg_blake3.to_hex(),
+            provenance_blake3: provenance_blake3.to_hex(),
+            total_npkg_bytes,
+            backend: self.config.backend,
+            casita_signer_name,
+            compact_witness_castore_root,
+            compact_witness_blake3,
+            slices: manifest_entries,
+            manifest_blake3: String::new(),
+        };
+        manifest.manifest_blake3 = manifest.recompute_manifest_blake3();
+        let manifest_bytes = manifest.to_canonical_json_bytes()?;
+        let manifest_path = self
+            .npkg_slices_dir
+            .join(format!("{}.json", recipe_blake3.to_hex()));
+
+        if fs::symlink_metadata(&manifest_path).is_ok() {
+            let existing = read_npkg_slice_manifest(&manifest_path)?;
+            if existing != manifest {
+                return Err(MantleError::CasitaRootConflict(format!(
+                    "npkg slice manifest for `{}` already exists with differing contents",
+                    recipe_blake3.to_hex()
+                ))
+                .into());
+            }
+        } else {
+            reject_symlink_dest(&manifest_path)?;
+            write_file_atomic_nofollow(&manifest_path, &manifest_bytes)?;
+        }
+
+        Ok(MantleNpkgRealizationSummary {
+            recipe_blake3,
+            npkg_blake3,
+            provenance_blake3,
+            slice_isa_profiles,
+            has_compact_witness: compact_witness.is_some(),
+            total_npkg_bytes,
+            backend: self.config.backend,
+        })
+    }
+
+    /// Materialize and cryptographically re-verify a cached `.npkg` container from
+    /// `recipe_blake3` (`get_recipe_realization` + `verify_npkg_structural_bytes` +
+    /// `NpkgRecipeProvenanceV1::verify_against_npkg_view` + compact witness check).
+    pub fn materialize_npkg_from_recipe(
+        &self,
+        recipe_blake3: &Blake3Hex32,
+    ) -> Result<Vec<u8>, StoreError> {
+        let Some((_recipe, npkg_bytes)) = self.get_recipe_realization(recipe_blake3)? else {
+            return Err(MantleError::CasitaRootMissing(format!(
+                "npkg recipe `{}` not found in Mantle store",
+                recipe_blake3.to_hex()
+            ))
+            .into());
+        };
+        let (_view, _prov, _cw) = verify_npkg_with_provenance_and_witness(&npkg_bytes)?;
+        Ok(npkg_bytes)
+    }
+
+    /// Fetch ONLY the requested ISA slice bytes (plus optional compact witness) for
+    /// `recipe_blake3` directly from Mantle castore without materializing any other
+    /// architecture's slices or the full fat `.npkg`.
+    ///
+    /// Re-verifies Casita trust policy & signer authorization (when backend is `Casita`),
+    /// thin-slice manifest integrity (`manifest_blake3`), castore envelope integrity,
+    /// `BLAKE3(slice_bytes) == expected_slice_blake3`, and compact witness digest on read;
+    /// fails closed on missing ISA or any 1-bit tamper.
+    pub fn fetch_thin_npkg_isa_slice(
+        &self,
+        recipe_blake3: &Blake3Hex32,
+        isa_profile: &str,
+    ) -> Result<MantleThinSliceBundle, StoreError> {
+        let trust_policy = self.revalidate_casita_trust_policy()?;
+        verify_existing_dir_no_symlinks(&self.npkg_slices_dir)?;
+
+        let manifest_path = self
+            .npkg_slices_dir
+            .join(format!("{}.json", recipe_blake3.to_hex()));
+        let manifest = match fs::symlink_metadata(&manifest_path) {
+            Ok(_) => read_npkg_slice_manifest(&manifest_path)?,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(MantleError::CasitaRootMissing(format!(
+                    "npkg slice manifest for recipe `{}` not found",
+                    recipe_blake3.to_hex()
+                ))
+                .into());
+            }
+            Err(err) => {
+                return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                    "stat npkg slice manifest `{}`: {err}",
+                    manifest_path.display()
+                ))
+                .into());
+            }
+        };
+
+        if manifest.recipe_blake3 != recipe_blake3.to_hex() {
+            return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                "npkg slice manifest recipe_blake3 `{}` disagrees with requested `{}`",
+                manifest.recipe_blake3,
+                recipe_blake3.to_hex()
+            ))
+            .into());
+        }
+        if manifest.backend != self.config.backend {
+            return Err(MantleError::StoreBackendMismatch {
+                requested: self.config.backend,
+                declared: manifest.backend.as_str().to_string(),
+            }
+            .into());
+        }
+        if let Some(policy) = trust_policy {
+            let Some(signer) = manifest.casita_signer_name.as_deref() else {
+                return Err(MantleError::CasitaTrustUnsignedUnsupported(format!(
+                    "npkg slice manifest for `{}` is missing required casita_signer_name",
+                    recipe_blake3.to_hex()
+                ))
+                .into());
+            };
+            let _ = policy.require_trusted_signer_name(signer)?;
+        }
+
+        let Some(entry) = manifest
+            .slices
+            .iter()
+            .find(|s| s.isa_profile == isa_profile)
+        else {
+            return Err(MantleError::CasitaRootMissing(format!(
+                "ISA profile `{isa_profile}` not present in .npkg recipe `{}`",
+                recipe_blake3.to_hex()
+            ))
+            .into());
+        };
+
+        let expected_slice_blake3 = Blake3Hex32::parse_hex(&entry.slice_blake3).map_err(|err| {
+            MantleError::CasitaEnvelopeInvalid(format!("invalid slice_blake3: {err}"))
+        })?;
+        let provenance_blake3 =
+            Blake3Hex32::parse_hex(&manifest.provenance_blake3).map_err(|err| {
+                MantleError::CasitaEnvelopeInvalid(format!("invalid provenance_blake3: {err}"))
+            })?;
+
+        // Fetch ONLY the requested ISA slice's castore envelope.
+        let (slice_node, slice_bytes) = self.read_castore_envelope_by_name(&entry.castore_root)?;
+        if slice_node.kind != MantlePayloadKind::ArtifactBytes || !slice_node.executable {
+            return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                "thin slice castore root `{}` must be executable ArtifactBytes",
+                entry.castore_root
+            ))
+            .into());
+        }
+        let actual_len = u64::try_from(slice_bytes.len()).map_err(|_| {
+            MantleError::CasitaEnvelopeInvalid("thin slice byte length exceeds u64".to_string())
+        })?;
+        if actual_len != entry.slice_len_bytes {
+            return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                "thin slice `{isa_profile}` length {actual_len} disagrees with manifest {}",
+                entry.slice_len_bytes
+            ))
+            .into());
+        }
+        let actual_slice_blake3 = Blake3Hex32::of_bytes(&slice_bytes);
+        if actual_slice_blake3 != expected_slice_blake3
+            || slice_node.payload_blake3 != expected_slice_blake3
+        {
+            return Err(StoreError::BlobDigestMismatch {
+                expected: expected_slice_blake3,
+                actual: actual_slice_blake3,
+            });
+        }
+
+        // Optionally fetch and re-verify compact witness transport blob (NEVER execution admission!).
+        let compact_witness_bytes = match (
+            &manifest.compact_witness_castore_root,
+            &manifest.compact_witness_blake3,
+        ) {
+            (Some(cw_root), Some(cw_hex)) => {
+                let expected_cw = Blake3Hex32::parse_hex(cw_hex).map_err(|err| {
+                    MantleError::CasitaEnvelopeInvalid(format!(
+                        "invalid compact_witness_blake3: {err}"
+                    ))
+                })?;
+                let (cw_node, cw_bytes) = self.read_castore_envelope_by_name(cw_root)?;
+                if cw_node.kind != MantlePayloadKind::ProofManifest {
+                    return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                        "compact witness castore root `{cw_root}` has unexpected kind {:?}",
+                        cw_node.kind
+                    ))
+                    .into());
+                }
+                let actual_cw = Blake3Hex32::of_bytes(&cw_bytes);
+                if actual_cw != expected_cw {
+                    return Err(StoreError::BlobDigestMismatch {
+                        expected: expected_cw,
+                        actual: actual_cw,
+                    });
+                }
+                let _ = NpkgCompactWitnessV1::from_json_bytes(&cw_bytes).map_err(|err| {
+                    MantleError::CasitaEnvelopeInvalid(format!(
+                        "stored compact witness failed strict verification: {err}"
+                    ))
+                })?;
+                Some(cw_bytes)
+            }
+            (None, None) => None,
+            _ => {
+                return Err(MantleError::CasitaEnvelopeInvalid(
+                    "inconsistent compact witness pointers in npkg slice manifest".to_string(),
+                )
+                .into());
+            }
+        };
+
+        Ok(MantleThinSliceBundle {
+            recipe_blake3: recipe_blake3.clone(),
+            isa_profile: entry.isa_profile.clone(),
+            slice_blake3: expected_slice_blake3,
+            slice_bytes,
+            compact_witness_bytes,
+            provenance_blake3,
+        })
+    }
+
     /// Register an untrusted discovery entry in the O(1) `(contract_id, abi_id, text_blake3)` index.
     pub fn register_discovery_candidate(
         &mut self,
@@ -1922,6 +2611,135 @@ impl MantleFsStore {
         }
         Ok(())
     }
+}
+
+fn verify_npkg_with_provenance_and_witness<'a>(
+    npkg_bytes: &'a [u8],
+) -> Result<(NpkgContainerView<'a>, NpkgRecipeProvenanceV1, Option<NpkgCompactWitnessV1>), StoreError>
+{
+    let structural = verify_npkg_structural_bytes(npkg_bytes).map_err(|err| {
+        MantleError::CasitaEnvelopeInvalid(format!(".npkg structural verification failed: {err}"))
+    })?;
+    let view = verify_npkg_container_bytes(
+        npkg_bytes,
+        &NpkgCoreAuth::KeylessBlake3Pin {
+            expected_spec_id: *structural.spec_id(),
+            expected_exec_text_blake3: *structural.exec_text_blake3(),
+            expected_artifact_blake3: Some(*structural.artifact_blake3()),
+        },
+    )
+    .map_err(|err| {
+        MantleError::CasitaEnvelopeInvalid(format!(".npkg container view binding failed: {err}"))
+    })?;
+
+    let prov = NpkgRecipeProvenanceV1::extract_from_npkg_metadata(view.metadata_slice())
+        .map_err(|err| {
+            MantleError::CasitaEnvelopeInvalid(format!(
+                "embedded recipe_provenance invalid: {err}"
+            ))
+        })?
+        .ok_or_else(|| {
+            MantleError::CasitaEnvelopeInvalid(
+                "missing required embedded recipe_provenance in .npkg metadata".to_string(),
+            )
+        })?;
+    prov.verify_against_npkg_view(&view, npkg_bytes)
+        .map_err(|err| {
+            MantleError::CasitaEnvelopeInvalid(format!(
+                "recipe_provenance verification against .npkg failed: {err}"
+            ))
+        })?;
+
+    let mut slice_hex_digests: Vec<String> = Vec::new();
+    match view.format() {
+        NpkgContainerFormat::FatMultiIsaV1 | NpkgContainerFormat::FatMultiIsaV2 => {
+            for slice in view.fat_slices() {
+                slice_hex_digests.push(crate::core::encode_hex_lower(slice.artifact_blake3()));
+            }
+        }
+        NpkgContainerFormat::SingleIsaV1 => {
+            slice_hex_digests.push(crate::core::encode_hex_lower(view.exec_text_blake3()));
+        }
+    }
+
+    let witness_slice = view.witness_slice();
+    let compact_witness = if witness_slice.is_empty() {
+        None
+    } else {
+        match NpkgCompactWitnessV1::from_json_bytes(witness_slice) {
+            Ok(cw) => {
+                match &cw.witness_kind {
+                    NpkgCompactWitnessKind::ChunkedCastoreManifestRef {
+                        full_proof_blake3: _,
+                        manifest_castore_root: _,
+                        chunk_count: _,
+                        total_logical_bytes: _,
+                        shared_base_chunks: _,
+                    } => {}
+                    NpkgCompactWitnessKind::ProvedRewriteTraceWitness {
+                        base_slice_blake3: _,
+                        optimized_slice_blake3: _,
+                        base_receipt_blake3: _,
+                        rule_hashes: _,
+                        rule_offsets: _,
+                        ct_checked_final_program: _,
+                        step_bound_non_increasing: _,
+                        byte_len_before: _,
+                        byte_len_after: _,
+                    } => {
+                        let matched = slice_hex_digests
+                            .iter()
+                            .any(|d| cw.verify_against_slice_digest(d).is_ok());
+                        if !matched {
+                            return Err(MantleError::CasitaEnvelopeInvalid(
+                                "compact rewrite trace witness optimized_slice_blake3 does not match any verified .npkg slice".to_string(),
+                            )
+                            .into());
+                        }
+                    }
+                }
+                Some(cw)
+            }
+            Err(err) => {
+                let claims_compact_schema = core::str::from_utf8(witness_slice)
+                    .is_ok_and(|s| s.contains(NPKG_COMPACT_WITNESS_SCHEMA_V1));
+                if claims_compact_schema {
+                    return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                        "embedded compact witness failed strict verification: {err}"
+                    ))
+                    .into());
+                }
+                None
+            }
+        }
+    };
+
+    Ok((view, prov, compact_witness))
+}
+
+fn read_npkg_slice_manifest(path: &Path) -> Result<MantleNpkgSliceManifest, MantleError> {
+    let meta = fs::symlink_metadata(path).map_err(|err| {
+        MantleError::CasitaEnvelopeInvalid(format!(
+            "stat npkg slice manifest `{}`: {err}",
+            path.display()
+        ))
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(MantleError::CasitaEnvelopeInvalid(format!(
+            "npkg slice manifest `{}` must be a regular non-symlink file",
+            path.display()
+        )));
+    }
+    let raw = read_regular_file_nofollow(path, MAX_NPKG_SLICE_MANIFEST_BYTES).map_err(|err| {
+        match err {
+            ReadRegularFileError::SymlinkAttack(msg) => MantleError::CasitaEnvelopeInvalid(msg),
+            ReadRegularFileError::Other => MantleError::CasitaEnvelopeInvalid(format!(
+                "failed reading npkg slice manifest `{}`",
+                path.display()
+            )),
+        }
+    })?;
+    MantleNpkgSliceManifest::from_json_bytes(&raw)
 }
 
 fn read_recipe_cache_pointer(path: &Path) -> Result<MantleRecipeCachePointer, MantleError> {

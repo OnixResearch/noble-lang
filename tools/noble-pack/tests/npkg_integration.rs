@@ -8,9 +8,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use noble_pack::elf::find_elf64_symtab_symbol;
 use noble_pack::format::{
-    pack_fat_npkg, pack_npkg, parse_and_verify_npkg_integrity, FatPackInputs, FatSliceInput,
-    NpkgError, NpkgMetadata, NpkgMetadataSymbol, PackInputs, NPKG_HEADER_HASH_COVERED,
-    NPKG_PAGE_SIZE,
+    pack_fat_npkg, pack_npkg, parse_and_verify_npkg_integrity,
+    validate_compact_witness_json_for_pack, validate_recipe_provenance_json_for_pack,
+    FatPackInputs, FatSliceInput, NpkgError, NpkgMetadata, NpkgMetadataSymbol, PackInputs,
+    NPKG_COMPACT_WITNESS_SCHEMA_V1, NPKG_HEADER_HASH_COVERED, NPKG_MAX_COMPACT_WITNESS_BYTES,
+    NPKG_PAGE_SIZE, NPKG_RECIPE_PROVENANCE_SCHEMA_V1,
 };
 use noble_pack::isa::{
     HostIsaCaps, IsaProfile, TargetArch, ELF_MACHINE_AARCH64, ELF_MACHINE_X86_64, WASM_BINARY_MAGIC,
@@ -116,6 +118,7 @@ fn sample_metadata() -> NpkgMetadata {
             },
         ],
         isa_slices: Vec::new(),
+        recipe_provenance: None,
     }
 }
 
@@ -530,6 +533,7 @@ fn test_live_noble_exec_bench_parity_and_tamper_controls() {
         max_stack_bound_bytes: Some(16),
         symbols,
         isa_slices: Vec::new(),
+        recipe_provenance: None,
     };
     let (tiny_npkg_bytes, _) = pack_npkg(PackInputs {
         elf_bytes: &tiny_bytes,
@@ -850,6 +854,7 @@ fn test_fat_multi_isa_pack_dispatch_and_negative_controls() {
                 )],
             },
         ],
+        recipe_provenance: None,
         witness_bytes: None,
         approval_bytes: None,
     })
@@ -981,6 +986,7 @@ fn test_fat_multi_isa_pack_dispatch_and_negative_controls() {
                 symbols: vec![fat_symbol_meta("f", 6, 16, IsaProfile::X86_64Avx2)],
             },
         ],
+        recipe_provenance: None,
         witness_bytes: None,
         approval_bytes: None,
     })
@@ -1020,6 +1026,7 @@ fn test_fat_multi_isa_pack_dispatch_and_negative_controls() {
                 symbols: vec![fat_symbol_meta("f", 6, 16, IsaProfile::X86_64Baseline)],
             },
         ],
+        recipe_provenance: None,
         witness_bytes: None,
         approval_bytes: None,
     })
@@ -1049,6 +1056,7 @@ fn test_fat_multi_isa_pack_dispatch_and_negative_controls() {
             verification_tier: None,
             symbols: vec![fat_symbol_meta("f", 6, 16, IsaProfile::Aarch64Neon)],
         }],
+        recipe_provenance: None,
         witness_bytes: None,
         approval_bytes: None,
     })
@@ -1371,5 +1379,363 @@ fn authenticated_bytes_declarations_and_verdict_downgrades() {
     assert!(verify(&response, true, false).is_err());
     response["replayed_symbol_count"] = 0.into();
     assert!(verify(&response, false, true).is_err());
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+fn sample_recipe_provenance_json(isa_profile: &str, slice_len: u64) -> serde_json::Value {
+    let h = |tag: &[u8]| blake3::hash(tag).to_hex().to_string();
+    let dummy_recipe = serde_json::json!({
+        "schema": "noble-recipe/v1",
+        "parent_blake3": h(b"parent"),
+        "parent_canonical_ssa_blake3": h(b"ssa"),
+        "parent_contract_id": h(b"contract"),
+        "parent_abi_id": h(b"abi"),
+        "pinned_toolchain_blake3": h(b"tc"),
+        "transform": "lower_x86_regalloc",
+        "rule_hashes": [],
+        "params_canonical_json": "{}",
+        "expected_output_blake3": h(b"out"),
+        "expected_canonical_ssa_blake3": h(b"ssa"),
+        "expected_contract_id": h(b"contract"),
+        "expected_abi_id": h(b"abi"),
+        "recipe_blake3": h(b"recipe")
+    });
+    serde_json::json!({
+        "schema": NPKG_RECIPE_PROVENANCE_SCHEMA_V1,
+        "package_recipe": dummy_recipe,
+        "slice_recipes": [{
+            "isa_profile": isa_profile,
+            "slice_exec_blake3": h(b"slice-exec"),
+            "slice_len_bytes": slice_len,
+            "recipe": dummy_recipe
+        }],
+        "provenance_blake3": h(b"provenance")
+    })
+}
+
+fn sample_compact_witness_chunked_json() -> serde_json::Value {
+    let h = |tag: &[u8]| blake3::hash(tag).to_hex().to_string();
+    serde_json::json!({
+        "schema": NPKG_COMPACT_WITNESS_SCHEMA_V1,
+        "witness_kind": {
+            "kind": "chunked_castore_manifest_ref",
+            "full_proof_blake3": h(b"full-proof"),
+            "manifest_castore_root": format!("mantle/castore/{}", h(b"castore-root")),
+            "chunk_count": 12,
+            "total_logical_bytes": 524288,
+            "shared_base_chunks": 10
+        },
+        "witness_blake3": h(b"compact-witness-chunked")
+    })
+}
+
+fn sample_compact_witness_rewrite_json() -> serde_json::Value {
+    let h = |tag: &[u8]| blake3::hash(tag).to_hex().to_string();
+    serde_json::json!({
+        "schema": NPKG_COMPACT_WITNESS_SCHEMA_V1,
+        "witness_kind": {
+            "kind": "proved_rewrite_trace_witness",
+            "base_slice_blake3": h(b"base-slice"),
+            "optimized_slice_blake3": h(b"opt-slice"),
+            "base_receipt_blake3": h(b"base-receipt"),
+            "rule_hashes": [h(b"rule-1")],
+            "rule_offsets": [0],
+            "ct_checked_final_program": true,
+            "step_bound_non_increasing": true,
+            "byte_len_before": 48,
+            "byte_len_after": 48
+        },
+        "witness_blake3": h(b"compact-witness-rewrite")
+    })
+}
+
+#[test]
+fn test_embed_recipe_and_compact_witness_cli_roundtrip_and_negative_controls() {
+    let tmp = unique_temp_dir("embed-recipe-witness");
+    let code = vec![0xC3u8; 48];
+    let elf = build_synthetic_elf64_so(&code);
+    let elf_path = tmp.join("demo.so");
+    fs::write(&elf_path, &elf).expect("write elf");
+
+    let meta = sample_metadata();
+    let meta_path = tmp.join("meta.json");
+    fs::write(
+        &meta_path,
+        serde_json::to_vec_pretty(&meta).expect("serialize meta"),
+    )
+    .expect("write meta");
+
+    let prov_val = sample_recipe_provenance_json("x86_64-baseline", 48);
+    let prov_bytes = serde_json::to_vec(&prov_val).expect("serialize prov");
+    let prov_path = tmp.join("recipe_provenance.json");
+    fs::write(&prov_path, &prov_bytes).expect("write prov");
+
+    let cw_bytes = serde_json::to_vec(&sample_compact_witness_rewrite_json()).expect("cw");
+    let cw_path = tmp.join("compact_witness.json");
+    fs::write(&cw_path, &cw_bytes).expect("write cw");
+
+    let legacy_wit_path = tmp.join("legacy_witness.json");
+    fs::write(&legacy_wit_path, br#"{"legacy":true}"#).expect("write legacy witness");
+
+    // 1. Backward compatibility: packing without --embed-recipe produces byte-identical metadata
+    //    omitting `recipe_provenance` completely.
+    let legacy_out_path = tmp.join("legacy.npkg");
+    let legacy_cmd = Command::new(env!("CARGO_BIN_EXE_noble-pack"))
+        .args(["pack", "--input"])
+        .arg(&elf_path)
+        .arg("--metadata")
+        .arg(&meta_path)
+        .arg("--output")
+        .arg(&legacy_out_path)
+        .output()
+        .expect("run legacy pack");
+    assert!(
+        legacy_cmd.status.success(),
+        "legacy pack failed: {}",
+        String::from_utf8_lossy(&legacy_cmd.stderr)
+    );
+    let legacy_pkg = fs::read(&legacy_out_path).expect("read legacy npkg");
+    let legacy_verified = parse_and_verify_npkg_integrity(&legacy_pkg).expect("verify legacy");
+    assert!(legacy_verified.metadata().recipe_provenance.is_none());
+    let legacy_meta_str =
+        core::str::from_utf8(legacy_verified.metadata_bytes()).expect("utf8 meta");
+    assert!(!legacy_meta_str.contains("recipe_provenance"));
+
+    // 2. Pack with --embed-recipe AND --compact-witness succeeds & roundtrips cleanly!
+    let prov_out_path = tmp.join("with_recipe_and_cw.npkg");
+    let pack_cmd = Command::new(env!("CARGO_BIN_EXE_noble-pack"))
+        .args(["pack", "--input"])
+        .arg(&elf_path)
+        .arg("--metadata")
+        .arg(&meta_path)
+        .arg("--embed-recipe")
+        .arg(&prov_path)
+        .arg("--compact-witness")
+        .arg(&cw_path)
+        .arg("--output")
+        .arg(&prov_out_path)
+        .output()
+        .expect("run pack with --embed-recipe --compact-witness");
+    assert!(
+        pack_cmd.status.success(),
+        "pack with --embed-recipe --compact-witness failed: {}",
+        String::from_utf8_lossy(&pack_cmd.stderr)
+    );
+    let pack_json: serde_json::Value =
+        serde_json::from_slice(&pack_cmd.stdout).expect("parse pack stdout");
+    assert_eq!(pack_json["has_recipe_provenance"], true);
+    assert_eq!(pack_json["witness_len"], cw_bytes.len() as u64);
+
+    let packed_bytes = fs::read(&prov_out_path).expect("read packed npkg");
+    let verified = parse_and_verify_npkg_integrity(&packed_bytes).expect("verify packed");
+    assert_eq!(verified.metadata().recipe_provenance.as_ref(), Some(&prov_val));
+    assert_eq!(verified.witness(), cw_bytes.as_slice());
+
+    // 3. fat-pack with --embed-recipe AND --compact-witness (chunked manifest ref) succeeds!
+    let code_base: [u8; 6] = [0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3];
+    let code_arm: [u8; 8] = [0x80, 0x08, 0x80, 0xd2, 0xc0, 0x03, 0x5f, 0xd6];
+    let elf_base = build_synthetic_elf64_so_for_machine(ELF_MACHINE_X86_64, &code_base);
+    let elf_arm = build_synthetic_elf64_so_for_machine(ELF_MACHINE_AARCH64, &code_arm);
+    fs::write(tmp.join("fat_x86.so"), &elf_base).expect("write fat_x86.so");
+    fs::write(tmp.join("fat_arm.so"), &elf_arm).expect("write fat_arm.so");
+    let fat_cfg_path = tmp.join("fat_cfg.json");
+    let fat_cfg = serde_json::json!({
+        "package_name": "fat_provenanced.npkg",
+        "spec_id": "aa".repeat(32),
+        "contract_id": "bb".repeat(32),
+        "slices": [
+            {
+                "isa_profile": "x86_64-baseline",
+                "abi_id": "11".repeat(32),
+                "artifact_path": "fat_x86.so",
+                "stack_bound_bytes": 32,
+                "symbols": [{
+                    "name": "noble_demo",
+                    "exec_offset": 0,
+                    "size_bytes": 6,
+                    "stack_bound_bytes": 16,
+                    "isa_required": "x86_64-baseline"
+                }]
+            },
+            {
+                "isa_profile": "aarch64-neon",
+                "abi_id": "22".repeat(32),
+                "artifact_path": "fat_arm.so",
+                "stack_bound_bytes": 32,
+                "symbols": [{
+                    "name": "noble_demo",
+                    "exec_offset": 0,
+                    "size_bytes": 8,
+                    "stack_bound_bytes": 16,
+                    "isa_required": "aarch64-neon"
+                }]
+            }
+        ]
+    });
+    fs::write(
+        &fat_cfg_path,
+        serde_json::to_vec_pretty(&fat_cfg).expect("fat cfg json"),
+    )
+    .expect("write fat cfg");
+
+    let chunked_cw_bytes =
+        serde_json::to_vec(&sample_compact_witness_chunked_json()).expect("chunked cw");
+    let chunked_cw_path = tmp.join("chunked_cw.json");
+    fs::write(&chunked_cw_path, &chunked_cw_bytes).expect("write chunked cw");
+
+    let fat_out_path = tmp.join("fat_provenanced.npkg");
+    let fat_cmd = Command::new(env!("CARGO_BIN_EXE_noble-pack"))
+        .args(["fat-pack", "--config"])
+        .arg(&fat_cfg_path)
+        .arg("--embed-recipe")
+        .arg(&prov_path)
+        .arg("--compact-witness")
+        .arg(&chunked_cw_path)
+        .arg("--output")
+        .arg(&fat_out_path)
+        .output()
+        .expect("run fat-pack with --embed-recipe --compact-witness");
+    assert!(
+        fat_cmd.status.success(),
+        "fat-pack failed: {}",
+        String::from_utf8_lossy(&fat_cmd.stderr)
+    );
+    let fat_json: serde_json::Value =
+        serde_json::from_slice(&fat_cmd.stdout).expect("fat stdout json");
+    assert_eq!(fat_json["has_recipe_provenance"], true);
+    assert_eq!(fat_json["witness_len"], chunked_cw_bytes.len() as u64);
+    let fat_verified =
+        parse_and_verify_npkg_integrity(&fs::read(&fat_out_path).expect("read fat"))
+            .expect("verify fat");
+    assert_eq!(
+        fat_verified.metadata().recipe_provenance.as_ref(),
+        Some(&prov_val)
+    );
+    assert_eq!(fat_verified.witness(), chunked_cw_bytes.as_slice());
+
+    // 4. Conflicting --witness + --compact-witness MUST fail closed on BOTH pack and fat-pack!
+    let conflict_pack = Command::new(env!("CARGO_BIN_EXE_noble-pack"))
+        .args(["pack", "--input"])
+        .arg(&elf_path)
+        .arg("--metadata")
+        .arg(&meta_path)
+        .arg("--witness")
+        .arg(&legacy_wit_path)
+        .arg("--compact-witness")
+        .arg(&cw_path)
+        .arg("--output")
+        .arg(tmp.join("conflict.npkg"))
+        .output()
+        .expect("run conflicting pack");
+    assert!(!conflict_pack.status.success());
+    assert!(
+        String::from_utf8_lossy(&conflict_pack.stderr)
+            .contains("E_NPKG_CONFLICTING_WITNESS_FLAGS"),
+        "stderr: {}",
+        String::from_utf8_lossy(&conflict_pack.stderr)
+    );
+
+    let conflict_fat = Command::new(env!("CARGO_BIN_EXE_noble-pack"))
+        .args(["fat-pack", "--config"])
+        .arg(&fat_cfg_path)
+        .arg("--witness")
+        .arg(&legacy_wit_path)
+        .arg("--compact-witness")
+        .arg(&chunked_cw_path)
+        .arg("--output")
+        .arg(tmp.join("conflict_fat.npkg"))
+        .output()
+        .expect("run conflicting fat-pack");
+    assert!(!conflict_fat.status.success());
+    assert!(
+        String::from_utf8_lossy(&conflict_fat.stderr)
+            .contains("E_NPKG_CONFLICTING_WITNESS_FLAGS"),
+        "stderr: {}",
+        String::from_utf8_lossy(&conflict_fat.stderr)
+    );
+
+    // 5. Pure validator fail-closed negative controls for recipe_provenance
+    assert!(validate_recipe_provenance_json_for_pack(&[0xff, 0xfe]).is_err());
+    assert!(validate_recipe_provenance_json_for_pack(b"[]").is_err());
+    let mut bad_schema = prov_val.clone();
+    bad_schema["schema"] = serde_json::json!("wrong-schema/v1");
+    assert!(
+        validate_recipe_provenance_json_for_pack(&serde_json::to_vec(&bad_schema).expect("j"))
+            .is_err()
+    );
+    let mut bad_hex = prov_val.clone();
+    bad_hex["provenance_blake3"] = serde_json::json!("AA".repeat(32)); // uppercase rejected
+    assert!(
+        validate_recipe_provenance_json_for_pack(&serde_json::to_vec(&bad_hex).expect("j"))
+            .is_err()
+    );
+    let mut empty_slices = prov_val.clone();
+    empty_slices["slice_recipes"] = serde_json::json!([]);
+    assert!(
+        validate_recipe_provenance_json_for_pack(&serde_json::to_vec(&empty_slices).expect("j"))
+            .is_err()
+    );
+    let mut extra_field = prov_val;
+    extra_field["evil"] = serde_json::json!(true);
+    assert!(
+        validate_recipe_provenance_json_for_pack(&serde_json::to_vec(&extra_field).expect("j"))
+            .is_err()
+    );
+
+    // 6. Pure validator fail-closed negative controls for compact_witness
+    assert!(validate_compact_witness_json_for_pack(&[0xff, 0xfe]).is_err());
+    assert!(validate_compact_witness_json_for_pack(b"[]").is_err());
+    let mut bad_cw = sample_compact_witness_rewrite_json();
+    bad_cw["schema"] = serde_json::json!("wrong-witness/v1");
+    assert!(
+        validate_compact_witness_json_for_pack(&serde_json::to_vec(&bad_cw).expect("j")).is_err()
+    );
+    let mut forged_admission = sample_compact_witness_rewrite_json();
+    forged_admission["trust_role"] = serde_json::json!("execution_admission");
+    assert!(validate_compact_witness_json_for_pack(
+        &serde_json::to_vec(&forged_admission).expect("j")
+    )
+    .is_err());
+    let mut bad_ct = sample_compact_witness_rewrite_json();
+    bad_ct["witness_kind"]["ct_checked_final_program"] = serde_json::json!(false);
+    assert!(
+        validate_compact_witness_json_for_pack(&serde_json::to_vec(&bad_ct).expect("j")).is_err()
+    );
+    // Size > 65_536 bytes MUST be rejected
+    let oversized = vec![b' '; NPKG_MAX_COMPACT_WITNESS_BYTES + 1];
+    assert!(validate_compact_witness_json_for_pack(&oversized).is_err());
+
+    // CLI rejection of malformed recipe & malformed compact witness files
+    let bad_prov_path = tmp.join("bad_prov.json");
+    fs::write(&bad_prov_path, br#"{"schema":"wrong"}"#).expect("write bad prov");
+    let bad_prov_cmd = Command::new(env!("CARGO_BIN_EXE_noble-pack"))
+        .args(["pack", "--input"])
+        .arg(&elf_path)
+        .arg("--metadata")
+        .arg(&meta_path)
+        .arg("--embed-recipe")
+        .arg(&bad_prov_path)
+        .arg("--output")
+        .arg(tmp.join("bad_prov.npkg"))
+        .output()
+        .expect("run bad prov");
+    assert!(!bad_prov_cmd.status.success());
+
+    let bad_cw_path = tmp.join("bad_cw.json");
+    fs::write(&bad_cw_path, br#"{"schema":"noble-npkg-compact-witness/v1","witness_blake3":"short"}"#)
+        .expect("write bad cw");
+    let bad_cw_cmd = Command::new(env!("CARGO_BIN_EXE_noble-pack"))
+        .args(["pack", "--input"])
+        .arg(&elf_path)
+        .arg("--metadata")
+        .arg(&meta_path)
+        .arg("--compact-witness")
+        .arg(&bad_cw_path)
+        .arg("--output")
+        .arg(tmp.join("bad_cw.npkg"))
+        .output()
+        .expect("run bad cw");
+    assert!(!bad_cw_cmd.status.success());
+
     let _ = fs::remove_dir_all(&tmp);
 }

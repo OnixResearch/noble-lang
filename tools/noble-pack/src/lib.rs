@@ -112,6 +112,7 @@ mod nostd_tests {
                 semantic_admission: Some(false),
             }],
             isa_slices: Vec::new(),
+            recipe_provenance: None,
         }
     }
 
@@ -307,6 +308,7 @@ mod nostd_tests {
                     symbols: vec![make_sym("wasm32", 16, 16)],
                 },
             ],
+            recipe_provenance: None,
             witness_bytes: None,
             approval_bytes: None,
         })
