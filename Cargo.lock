@@ -114,6 +114,7 @@ dependencies = [
  "noble-pcc-elf-core",
  "noble-research",
  "noble-ssa",
+ "noble-verify-core",
  "serde",
  "serde_json",
 ]
