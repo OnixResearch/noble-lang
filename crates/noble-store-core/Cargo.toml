@@ -29,3 +29,7 @@ required-features = ["std"]
 [[test]]
 name = "mantle_store_compat"
 required-features = ["std"]
+
+[[test]]
+name = "mantle_contract_parity"
+required-features = ["std"]

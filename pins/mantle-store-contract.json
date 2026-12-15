@@ -1,0 +1,72 @@
+{
+  "schema": "noble-mantle-store-contract-pin/v1",
+  "upstream_repo": "OnixResearch/mantle",
+  "upstream_crate": "crates/mantle-store-contract",
+  "upstream_commit": "fbf7c6b55aa361c7e332f784879cf92c0d9e7e26",
+  "constants": {
+    "store_state_schema": "mantle-store-state-v1",
+    "store_backend_state_schema": "mantle-store-state-v2",
+    "store_identity_file_name": "store-identity.json",
+    "casita_trust_file_name": "casita-trusted-public-keys",
+    "max_trust_file_bytes": 65536,
+    "max_layer_trust_keys": 64,
+    "casita_max_root_changes": 1024,
+    "output_root_prefix": "mantle/outputs/",
+    "castore_root_prefix": "mantle/castore/",
+    "retention_interests_dir": "retention-interests"
+  },
+  "profiles": {
+    "snix": {
+      "core": [
+        "output-admission",
+        "lookup",
+        "fresh-process-reopen",
+        "closure-resolution",
+        "export",
+        "store-archive-export",
+        "store-archive-import",
+        "gc-plan",
+        "plan-bound-gc",
+        "action-result-pathinfo-output-reuse",
+        "store-sign",
+        "store-repair-final-nar"
+      ],
+      "overlay_composition": true,
+      "atomic_batch_import": true,
+      "rust_unit_cache": true,
+      "unsigned_admission": true,
+      "max_root_changes": null
+    },
+    "casita": {
+      "core": [
+        "output-admission",
+        "lookup",
+        "fresh-process-reopen",
+        "closure-resolution",
+        "export",
+        "store-archive-export",
+        "store-archive-import",
+        "gc-plan",
+        "plan-bound-gc",
+        "action-result-pathinfo-output-reuse",
+        "store-sign"
+      ],
+      "overlay_composition": false,
+      "atomic_batch_import": true,
+      "rust_unit_cache": true,
+      "unsigned_admission": false,
+      "max_root_changes": 1024
+    }
+  },
+  "error_prefixes": {
+    "store_backend_unknown": "store-backend-unknown",
+    "store_backend_mismatch": "store-backend-mismatch",
+    "store_identity_mismatch": "store-identity-mismatch",
+    "casita_trust_policy_missing": "casita-trust-policy-missing",
+    "casita_trust_policy_invalid": "casita-trust-policy-invalid",
+    "casita_signer_untrusted": "casita-signer-untrusted",
+    "casita_root_conflict": "casita-root-conflict",
+    "casita_envelope_invalid": "casita-envelope-invalid",
+    "casita_batch_limit": "casita-batch-limit"
+  }
+}
