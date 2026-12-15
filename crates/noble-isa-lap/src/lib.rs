@@ -13,6 +13,7 @@
 //! - Zero `Raw(...)` instruction constructors
 
 pub mod aarch64_typed;
+pub mod rewrite_opt;
 pub mod x86_typed;
 
 #[cfg(test)]
@@ -69,6 +70,7 @@ mod tests {
             ("src/lib.rs", include_str!("lib.rs")),
             ("src/x86_typed.rs", include_str!("x86_typed.rs")),
             ("src/aarch64_typed.rs", include_str!("aarch64_typed.rs")),
+            ("src/rewrite_opt.rs", include_str!("rewrite_opt.rs")),
         ] {
             for (line_no, line) in src.lines().enumerate() {
                 let trimmed = line.trim();

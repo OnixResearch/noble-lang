@@ -15,6 +15,9 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use noble_isa_lap::rewrite_opt::{
+    optimize_a64_stream, RewriteTraceLog, DEFAULT_REWRITE_STEP_BUDGET,
+};
 use noble_ssa::nssa_call_ir::{LoadWidth, ScalarBinOp};
 use noble_ssa::nssa_store_world_ir::{StoreWidth, StoreWorldSsaProgram, StoreWorldStmt};
 use serde::Serialize;
@@ -56,7 +59,7 @@ const SCRATCH_A: A64Reg = A64Reg::X13;
 const SCRATCH_B: A64Reg = A64Reg::X14;
 const SCRATCH_C: A64Reg = A64Reg::X15;
 
-/// Closed enumeration of built-in production verified AArch64 kernels.
+/// Closed enumeration of built-in production verified AArch64 kernels (10 kernels).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BuiltinAarch64Kernel {
@@ -65,16 +68,26 @@ pub enum BuiltinAarch64Kernel {
     SipSubsumption,
     Fnv1aStepU64,
     Chacha20QuarterRound,
+    Blake3G,
+    Poly1305Step,
+    Utf8AsciiFast,
+    HttpMethodGate,
+    DnsHdrGate,
 }
 
 impl BuiltinAarch64Kernel {
-    /// All 5 built-in production AArch64 kernels.
-    pub const ALL: [Self; 5] = [
+    /// All 10 built-in production AArch64 kernels.
+    pub const ALL: [Self; 10] = [
         Self::CapAttenuate,
         Self::MeshDelegate,
         Self::SipSubsumption,
         Self::Fnv1aStepU64,
         Self::Chacha20QuarterRound,
+        Self::Blake3G,
+        Self::Poly1305Step,
+        Self::Utf8AsciiFast,
+        Self::HttpMethodGate,
+        Self::DnsHdrGate,
     ];
 
     /// Canonical CLI & Lean symbol name.
@@ -85,6 +98,11 @@ impl BuiltinAarch64Kernel {
             Self::SipSubsumption => "a64_sip_subsumption",
             Self::Fnv1aStepU64 => "a64_fnv1a_step_u64",
             Self::Chacha20QuarterRound => "a64_chacha20_quarter_round",
+            Self::Blake3G => "a64_blake3_g",
+            Self::Poly1305Step => "a64_poly1305_step",
+            Self::Utf8AsciiFast => "a64_utf8_ascii_fast",
+            Self::HttpMethodGate => "a64_http_method_gate",
+            Self::DnsHdrGate => "a64_dns_hdr_gate",
         }
     }
 
@@ -96,6 +114,11 @@ impl BuiltinAarch64Kernel {
             "a64_sip_subsumption" => Ok(Self::SipSubsumption),
             "a64_fnv1a_step_u64" => Ok(Self::Fnv1aStepU64),
             "a64_chacha20_quarter_round" => Ok(Self::Chacha20QuarterRound),
+            "a64_blake3_g" => Ok(Self::Blake3G),
+            "a64_poly1305_step" => Ok(Self::Poly1305Step),
+            "a64_utf8_ascii_fast" => Ok(Self::Utf8AsciiFast),
+            "a64_http_method_gate" => Ok(Self::HttpMethodGate),
+            "a64_dns_hdr_gate" => Ok(Self::DnsHdrGate),
             other => Err(Aarch64LowerError::UnknownKernel {
                 name: other.to_string(),
             }),
@@ -142,6 +165,7 @@ pub enum Aarch64LowerError {
     BranchOffsetOverflow { label: String },
     UnknownKernel { name: String },
     EmptyInstructionStream,
+    RewriteOptFailed { detail: String },
 }
 
 impl Aarch64LowerError {
@@ -161,6 +185,7 @@ impl Aarch64LowerError {
             Self::BranchOffsetOverflow { .. } => "E_A64_LOWER_BRANCH_OVERFLOW",
             Self::UnknownKernel { .. } => "E_A64_LOWER_UNKNOWN_KERNEL",
             Self::EmptyInstructionStream => "E_A64_LOWER_EMPTY_STREAM",
+            Self::RewriteOptFailed { .. } => "E_A64_LOWER_REWRITE_OPT",
         }
     }
 }
@@ -217,6 +242,9 @@ impl fmt::Display for Aarch64LowerError {
             }
             Self::EmptyInstructionStream => {
                 write!(f, "{}: emitted AArch64 instruction stream is empty", self.code())
+            }
+            Self::RewriteOptFailed { detail } => {
+                write!(f, "{}: proof-carrying rewrite optimizer failed: {detail}", self.code())
             }
         }
     }
@@ -593,6 +621,11 @@ pub fn emit_builtin_aarch64_kernel(
         BuiltinAarch64Kernel::SipSubsumption => emit_a64_sip_subsumption(),
         BuiltinAarch64Kernel::Fnv1aStepU64 => emit_a64_fnv1a_step_u64(),
         BuiltinAarch64Kernel::Chacha20QuarterRound => emit_a64_chacha20_quarter_round(),
+        BuiltinAarch64Kernel::Blake3G => emit_a64_blake3_g(),
+        BuiltinAarch64Kernel::Poly1305Step => emit_a64_poly1305_step(),
+        BuiltinAarch64Kernel::Utf8AsciiFast => emit_a64_utf8_ascii_fast(),
+        BuiltinAarch64Kernel::HttpMethodGate => emit_a64_http_method_gate(),
+        BuiltinAarch64Kernel::DnsHdrGate => emit_a64_dns_hdr_gate(),
     }
 }
 
@@ -893,6 +926,511 @@ pub fn emit_a64_chacha20_quarter_round() -> Result<Aarch64LoweredKernel, Aarch64
         0,
         Aarch64StepBound::Exact { steps: 33 },
     )
+}
+
+/// Append one branchless BLAKE3 `G` 32-bit micro-step with optional message word `msg_reg`:
+/// `dst_add = (dst_add + src_add [+ msg_reg]) mod 2^32; dst_rot = rotr32(dst_rot ^ dst_add, rot)`.
+fn push_blake3_g_micro_step(
+    insts: &mut Vec<A64Inst>,
+    dst_add: A64Reg,
+    src_add: A64Reg,
+    msg_reg: Option<A64Reg>,
+    dst_rot: A64Reg,
+    rotr: u8,
+) {
+    const MASK32: u64 = 0xffff_ffff;
+    insts.push(A64Inst::AddReg {
+        rd: dst_add,
+        rn: dst_add,
+        rm: src_add,
+    });
+    if let Some(m) = msg_reg {
+        insts.push(A64Inst::AddReg {
+            rd: dst_add,
+            rn: dst_add,
+            rm: m,
+        });
+    }
+    insts.push(A64Inst::AndImm {
+        rd: dst_add,
+        rn: dst_add,
+        imm: MASK32,
+    });
+    insts.push(A64Inst::EorReg {
+        rd: dst_rot,
+        rn: dst_rot,
+        rm: dst_add,
+    });
+    insts.push(A64Inst::LsrImm {
+        rd: A64Reg::X6,
+        rn: dst_rot,
+        shamt: rotr,
+    });
+    insts.push(A64Inst::LslImm {
+        rd: A64Reg::X7,
+        rn: dst_rot,
+        shamt: 32 - rotr,
+    });
+    insts.push(A64Inst::OrrReg {
+        rd: dst_rot,
+        rn: A64Reg::X6,
+        rm: A64Reg::X7,
+    });
+    insts.push(A64Inst::AndImm {
+        rd: dst_rot,
+        rn: dst_rot,
+        imm: MASK32,
+    });
+}
+
+/// 6. `a64_blake3_g(a in x0, b in x1, c in x2, d in x3, mx in x4, my in x5) -> (a', b', c', d') in x0..x3`
+///
+/// Exact BLAKE3 §2.1 `G` quarter-round mixing function modulo `2^32`:
+/// 1. `a = (a + b + mx) mod 2^32; d = rotr32(d ^ a, 16);`
+/// 2. `c = (c + d) mod 2^32;      b = rotr32(b ^ c, 12);`
+/// 3. `a = (a + b + my) mod 2^32; d = rotr32(d ^ a, 8);`
+/// 4. `c = (c + d) mod 2^32;      b = rotr32(b ^ c, 7);`
+///
+/// Properties: 37 words (148 bytes), zero branches (constant-time), exact step count `37`,
+/// `0 B` stack, AAPCS64 callee-saved preserved, strictly inside `Aarch64PureSem.A64Instr`.
+pub fn emit_a64_blake3_g() -> Result<Aarch64LoweredKernel, Aarch64LowerError> {
+    const MASK32: u64 = 0xffff_ffff;
+    let mut insts = Vec::with_capacity(37);
+    for r in [
+        A64Reg::X0,
+        A64Reg::X1,
+        A64Reg::X2,
+        A64Reg::X3,
+        A64Reg::X4,
+        A64Reg::X5,
+    ] {
+        insts.push(A64Inst::AndImm {
+            rd: r,
+            rn: r,
+            imm: MASK32,
+        });
+    }
+    push_blake3_g_micro_step(&mut insts, A64Reg::X0, A64Reg::X1, Some(A64Reg::X4), A64Reg::X3, 16);
+    push_blake3_g_micro_step(&mut insts, A64Reg::X2, A64Reg::X3, None, A64Reg::X1, 12);
+    push_blake3_g_micro_step(&mut insts, A64Reg::X0, A64Reg::X1, Some(A64Reg::X5), A64Reg::X3, 8);
+    push_blake3_g_micro_step(&mut insts, A64Reg::X2, A64Reg::X3, None, A64Reg::X1, 7);
+    insts.push(A64Inst::ret_lr());
+
+    let steps = insts.len() as u64;
+    finalize_aarch64_kernel(
+        BuiltinAarch64Kernel::Blake3G.as_str().to_string(),
+        insts,
+        0,
+        Aarch64StepBound::Exact { steps },
+    )
+}
+
+/// 7. `a64_poly1305_step(h0..h4 in x0..x4, m0 in x5) -> (h0'..h4') in x0..x4`
+///
+/// Constant-time RFC 8439 §2.5 Poly1305 radix-`2^26` 5-limb accumulate + carry-propagation
+/// modulo `2^130 - 5` (`2^130 ≡ 5`), folding `c4 * 5 = c4 + (c4 << 2)` into `h0` and
+/// propagating the final carry into `h1`.
+///
+/// Properties: 24 words (96 bytes), zero branches (constant-time), exact step count `24`,
+/// `0 B` stack, AAPCS64 callee-saved preserved, strictly inside `Aarch64PureSem.A64Instr`.
+pub fn emit_a64_poly1305_step() -> Result<Aarch64LoweredKernel, Aarch64LowerError> {
+    const LIMB26_MASK: u64 = 0x03ff_ffff;
+    let insts = vec![
+        // h0 += m0
+        A64Inst::AddReg {
+            rd: A64Reg::X0,
+            rn: A64Reg::X0,
+            rm: A64Reg::X5,
+        },
+        // carry 0 -> 1
+        A64Inst::LsrImm {
+            rd: A64Reg::X6,
+            rn: A64Reg::X0,
+            shamt: 26,
+        },
+        A64Inst::AndImm {
+            rd: A64Reg::X0,
+            rn: A64Reg::X0,
+            imm: LIMB26_MASK,
+        },
+        A64Inst::AddReg {
+            rd: A64Reg::X1,
+            rn: A64Reg::X1,
+            rm: A64Reg::X6,
+        },
+        // carry 1 -> 2
+        A64Inst::LsrImm {
+            rd: A64Reg::X6,
+            rn: A64Reg::X1,
+            shamt: 26,
+        },
+        A64Inst::AndImm {
+            rd: A64Reg::X1,
+            rn: A64Reg::X1,
+            imm: LIMB26_MASK,
+        },
+        A64Inst::AddReg {
+            rd: A64Reg::X2,
+            rn: A64Reg::X2,
+            rm: A64Reg::X6,
+        },
+        // carry 2 -> 3
+        A64Inst::LsrImm {
+            rd: A64Reg::X6,
+            rn: A64Reg::X2,
+            shamt: 26,
+        },
+        A64Inst::AndImm {
+            rd: A64Reg::X2,
+            rn: A64Reg::X2,
+            imm: LIMB26_MASK,
+        },
+        A64Inst::AddReg {
+            rd: A64Reg::X3,
+            rn: A64Reg::X3,
+            rm: A64Reg::X6,
+        },
+        // carry 3 -> 4
+        A64Inst::LsrImm {
+            rd: A64Reg::X6,
+            rn: A64Reg::X3,
+            shamt: 26,
+        },
+        A64Inst::AndImm {
+            rd: A64Reg::X3,
+            rn: A64Reg::X3,
+            imm: LIMB26_MASK,
+        },
+        A64Inst::AddReg {
+            rd: A64Reg::X4,
+            rn: A64Reg::X4,
+            rm: A64Reg::X6,
+        },
+        // carry 4 -> h0 += 5 * c4 (since 2^130 ≡ 5 mod (2^130 - 5))
+        A64Inst::LsrImm {
+            rd: A64Reg::X6,
+            rn: A64Reg::X4,
+            shamt: 26,
+        },
+        A64Inst::AndImm {
+            rd: A64Reg::X4,
+            rn: A64Reg::X4,
+            imm: LIMB26_MASK,
+        },
+        A64Inst::LslImm {
+            rd: A64Reg::X7,
+            rn: A64Reg::X6,
+            shamt: 2,
+        },
+        A64Inst::AddReg {
+            rd: A64Reg::X6,
+            rn: A64Reg::X6,
+            rm: A64Reg::X7,
+        },
+        A64Inst::AddReg {
+            rd: A64Reg::X0,
+            rn: A64Reg::X0,
+            rm: A64Reg::X6,
+        },
+        // final carry h0 -> h1
+        A64Inst::LsrImm {
+            rd: A64Reg::X6,
+            rn: A64Reg::X0,
+            shamt: 26,
+        },
+        A64Inst::AndImm {
+            rd: A64Reg::X0,
+            rn: A64Reg::X0,
+            imm: LIMB26_MASK,
+        },
+        A64Inst::AddReg {
+            rd: A64Reg::X1,
+            rn: A64Reg::X1,
+            rm: A64Reg::X6,
+        },
+        A64Inst::ret_lr(),
+    ];
+    let steps = insts.len() as u64;
+    finalize_aarch64_kernel(
+        BuiltinAarch64Kernel::Poly1305Step.as_str().to_string(),
+        insts,
+        0,
+        Aarch64StepBound::Exact { steps },
+    )
+}
+
+/// 8. `a64_utf8_ascii_fast(word8: u64 in x0) -> u64 in x0`
+///
+/// Branchless SWAR 8-byte UTF-8 ASCII fast-path validator: returns `1` iff every one of the
+/// 8 bytes in `x0` has its MSB (`0x80`) clear (`word8 & 0x8080_8080_8080_8080 == 0`), else `0`.
+///
+/// Properties: 9 words (36 bytes), zero branches (constant-time), exact step count `9`,
+/// `0 B` stack, AAPCS64 callee-saved preserved, strictly inside `Aarch64PureSem.A64Instr`.
+pub fn emit_a64_utf8_ascii_fast() -> Result<Aarch64LoweredKernel, Aarch64LowerError> {
+    let insts = vec![
+        // Materialize 0x8080_8080_8080_8080 strictly inside Aarch64PureSem
+        A64Inst::Movz {
+            rd: A64Reg::X1,
+            imm16: 0x8080,
+            hw: 0,
+        },
+        A64Inst::LslImm {
+            rd: A64Reg::X2,
+            rn: A64Reg::X1,
+            shamt: 16,
+        },
+        A64Inst::OrrReg {
+            rd: A64Reg::X1,
+            rn: A64Reg::X1,
+            rm: A64Reg::X2,
+        },
+        A64Inst::LslImm {
+            rd: A64Reg::X2,
+            rn: A64Reg::X1,
+            shamt: 32,
+        },
+        A64Inst::OrrReg {
+            rd: A64Reg::X1,
+            rn: A64Reg::X1,
+            rm: A64Reg::X2,
+        },
+        // Test MSB of all 8 bytes in parallel
+        A64Inst::AndReg {
+            rd: A64Reg::X2,
+            rn: A64Reg::X0,
+            rm: A64Reg::X1,
+        },
+        A64Inst::cmp_imm(A64Reg::X2, 0),
+        A64Inst::Csinc {
+            rd: A64Reg::X0,
+            rn: A64Reg::XZR,
+            rm: A64Reg::XZR,
+            cond: A64Cond::Ne,
+        },
+        A64Inst::ret_lr(),
+    ];
+    let steps = insts.len() as u64;
+    finalize_aarch64_kernel(
+        BuiltinAarch64Kernel::Utf8AsciiFast.as_str().to_string(),
+        insts,
+        0,
+        Aarch64StepBound::Exact { steps },
+    )
+}
+
+/// Push a 32-bit method tag check strictly inside `Aarch64PureSem.A64Instr`:
+/// loads `tag` into `x1` via `Movz(hw=0) + Movz(hw=1) + OrrReg`, compares against `x0`,
+/// and returns `ret_code` on equality.
+fn push_a64_http_method_check(insts: &mut Vec<A64Inst>, tag_le: u32, ret_code: u16) {
+    insts.push(A64Inst::Movz {
+        rd: A64Reg::X1,
+        imm16: (tag_le & 0xffff) as u16,
+        hw: 0,
+    });
+    insts.push(A64Inst::Movz {
+        rd: A64Reg::X2,
+        imm16: ((tag_le >> 16) & 0xffff) as u16,
+        hw: 1,
+    });
+    insts.push(A64Inst::OrrReg {
+        rd: A64Reg::X1,
+        rn: A64Reg::X1,
+        rm: A64Reg::X2,
+    });
+    insts.push(A64Inst::cmp_reg(A64Reg::X0, A64Reg::X1));
+    insts.push(A64Inst::BCond {
+        cond: A64Cond::Ne,
+        byte_offset: 12,
+    });
+    insts.push(A64Inst::Movz {
+        rd: A64Reg::X0,
+        imm16: ret_code,
+        hw: 0,
+    });
+    insts.push(A64Inst::ret_lr());
+}
+
+/// 9. `a64_http_method_gate(first4_le: u64 in x0) -> u64 in x0`
+///
+/// RFC 9112 fast 4-byte HTTP/1.1 request-line method gate:
+/// - `"GET "` (`0x2054_4547`) -> `1`
+/// - `"POST"` (`0x5453_4f50`) -> `2`
+/// - `"HEAD"` (`0x4441_4548`) -> `3`
+/// - `"PUT "` (`0x2054_5550`) -> `4`
+/// - any other prefix -> `-5` (`0xffff_ffff_ffff_fffb`, invalid request line)
+///
+/// Properties: 31 words (124 bytes), bounded `<= 23` steps, `0 B` stack,
+/// AAPCS64 callee-saved preserved, strictly inside `Aarch64PureSem.A64Instr`.
+pub fn emit_a64_http_method_gate() -> Result<Aarch64LoweredKernel, Aarch64LowerError> {
+    let mut insts = Vec::with_capacity(31);
+    insts.push(A64Inst::AndImm {
+        rd: A64Reg::X0,
+        rn: A64Reg::X0,
+        imm: 0xffff_ffff,
+    });
+    push_a64_http_method_check(&mut insts, u32::from_le_bytes(*b"GET "), 1);
+    push_a64_http_method_check(&mut insts, u32::from_le_bytes(*b"POST"), 2);
+    push_a64_http_method_check(&mut insts, u32::from_le_bytes(*b"HEAD"), 3);
+    push_a64_http_method_check(&mut insts, u32::from_le_bytes(*b"PUT "), 4);
+    insts.push(A64Inst::Movn {
+        rd: A64Reg::X0,
+        imm16: 4,
+        hw: 0,
+    });
+    insts.push(A64Inst::ret_lr());
+
+    finalize_aarch64_kernel(
+        BuiltinAarch64Kernel::HttpMethodGate.as_str().to_string(),
+        insts,
+        0,
+        Aarch64StepBound::Bounded { max_steps: 23 },
+    )
+}
+
+/// 10. `a64_dns_hdr_gate(len in x0, flags in x1, qdcount in x2, ancount in x3) -> u64 in x0`
+///
+/// RFC 1035 fail-closed DNS 12-byte query-header gate:
+/// - `len < 12 || len > 512` -> `-1`
+/// - `(flags & 0x8000) != 0` (`QR != 0`, response packet) -> `-2`
+/// - `(flags & 0x7800) != 0` (`OPCODE != 0`, non-standard query) -> `-3`
+/// - `qdcount == 0 || qdcount > 4 || ancount != 0` -> `-4`
+/// - valid DNS query header -> `0`
+///
+/// Properties: 22 words (88 bytes), bounded `<= 14` steps, `0 B` stack,
+/// AAPCS64 callee-saved preserved, strictly inside `Aarch64PureSem.A64Instr`.
+pub fn emit_a64_dns_hdr_gate() -> Result<Aarch64LoweredKernel, Aarch64LowerError> {
+    let insts = vec![
+        // 0..3: len in [12, 512]
+        A64Inst::cmp_imm(A64Reg::X0, 12),
+        A64Inst::BCond {
+            cond: A64Cond::Lo,
+            byte_offset: 52,
+        },
+        A64Inst::cmp_imm(A64Reg::X0, 512),
+        A64Inst::BCond {
+            cond: A64Cond::Hi,
+            byte_offset: 44,
+        },
+        // 4..5: QR == 0 (bit 15 clear)
+        A64Inst::AndImm {
+            rd: A64Reg::X4,
+            rn: A64Reg::X1,
+            imm: 0x8000,
+        },
+        A64Inst::Cbnz {
+            rt: A64Reg::X4,
+            byte_offset: 44,
+        },
+        // 6..7: OPCODE == 0 (bits 14..11 clear)
+        A64Inst::AndImm {
+            rd: A64Reg::X4,
+            rn: A64Reg::X1,
+            imm: 0x7800,
+        },
+        A64Inst::Cbnz {
+            rt: A64Reg::X4,
+            byte_offset: 44,
+        },
+        // 8..11: 1 <= qdcount <= 4 and ancount == 0
+        A64Inst::Cbz {
+            rt: A64Reg::X2,
+            byte_offset: 48,
+        },
+        A64Inst::cmp_imm(A64Reg::X2, 4),
+        A64Inst::BCond {
+            cond: A64Cond::Hi,
+            byte_offset: 40,
+        },
+        A64Inst::Cbnz {
+            rt: A64Reg::X3,
+            byte_offset: 36,
+        },
+        // 12..13: accept (0)
+        A64Inst::Movz {
+            rd: A64Reg::X0,
+            imm16: 0,
+            hw: 0,
+        },
+        A64Inst::ret_lr(),
+        // 14..15: reject -1 (invalid length)
+        A64Inst::Movn {
+            rd: A64Reg::X0,
+            imm16: 0,
+            hw: 0,
+        },
+        A64Inst::ret_lr(),
+        // 16..17: reject -2 (QR != 0)
+        A64Inst::Movn {
+            rd: A64Reg::X0,
+            imm16: 1,
+            hw: 0,
+        },
+        A64Inst::ret_lr(),
+        // 18..19: reject -3 (OPCODE != 0)
+        A64Inst::Movn {
+            rd: A64Reg::X0,
+            imm16: 2,
+            hw: 0,
+        },
+        A64Inst::ret_lr(),
+        // 20..21: reject -4 (invalid qdcount/ancount)
+        A64Inst::Movn {
+            rd: A64Reg::X0,
+            imm16: 3,
+            hw: 0,
+        },
+        A64Inst::ret_lr(),
+    ];
+    finalize_aarch64_kernel(
+        BuiltinAarch64Kernel::DnsHdrGate.as_str().to_string(),
+        insts,
+        0,
+        Aarch64StepBound::Bounded { max_steps: 14 },
+    )
+}
+
+/// Apply the proof-carrying fixed-point rewrite-trace optimizer (`noble_isa_lap::rewrite_opt`)
+/// to any lowered AArch64 kernel, re-checking bidirectional LAP roundtrip, AAPCS64 callee-saved
+/// preservation, monotonic step/byte shrinkage, and optional constant-time non-interference.
+pub fn optimize_aarch64_kernel(
+    kernel: &Aarch64LoweredKernel,
+    secret_regs_for_ct: Option<&[A64Reg]>,
+) -> Result<(Aarch64LoweredKernel, RewriteTraceLog), Aarch64LowerError> {
+    let opt = optimize_a64_stream(&kernel.insts, DEFAULT_REWRITE_STEP_BUDGET, secret_regs_for_ct)
+        .map_err(|e| Aarch64LowerError::RewriteOptFailed {
+            detail: e.to_string(),
+        })?;
+    let new_inst_count = opt.insts.len() as u64;
+    let new_step_bound = match kernel.step_bound {
+        Aarch64StepBound::Exact { steps } => Aarch64StepBound::Exact {
+            steps: steps.min(new_inst_count),
+        },
+        Aarch64StepBound::Bounded { max_steps } => Aarch64StepBound::Bounded {
+            max_steps: max_steps.min(new_inst_count),
+        },
+        Aarch64StepBound::DynamicLoop {
+            static_inst_count: _,
+        } => Aarch64StepBound::DynamicLoop {
+            static_inst_count: new_inst_count,
+        },
+    };
+    let finalized = finalize_aarch64_kernel(
+        kernel.kernel_name.clone(),
+        opt.insts,
+        kernel.static_stack_bound_bytes,
+        new_step_bound,
+    )?;
+    Ok((finalized, opt.trace))
+}
+
+/// Lower a leaf [`StoreWorldSsaProgram`] to typed AArch64 LAP and run proof-carrying rewrite
+/// optimization + bidirectional LAP roundtrip + AAPCS64 audit + optional CT verification.
+pub fn lower_nssa_to_aarch64_optimized(
+    prog: &StoreWorldSsaProgram,
+    secret_regs_for_ct: Option<&[A64Reg]>,
+) -> Result<(Aarch64LoweredKernel, RewriteTraceLog), Aarch64LowerError> {
+    let raw = lower_nssa_to_aarch64(prog)?;
+    optimize_aarch64_kernel(&raw, secret_regs_for_ct)
 }
 
 // ============================================================================

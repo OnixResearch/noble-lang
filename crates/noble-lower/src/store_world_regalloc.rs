@@ -28,6 +28,10 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use noble_isa_lap::rewrite_opt::{
+    optimize_x86_stream, X86RewriteOptResult, DEFAULT_REWRITE_STEP_BUDGET,
+};
+use noble_isa_lap::x86_typed::decode_stream_regalloc;
 use noble_ssa::ir::blake3_domain;
 use noble_ssa::nssa_call_ir::{
     Blake3Hex, CallError, CalleeOrigin, CalleeRegistry, LoadWidth, ResolvedCallee, ScalarBinOp,
@@ -559,6 +563,10 @@ pub struct RegallocLinkedArtifact {
     pub linked_alloc_map: Option<RegallocLinkedAllocationMap>,
     pub callees: Vec<RegallocPlacedCallee>,
     pub call_sites: Vec<RegallocLinkedCallSite>,
+    /// Value-location report (`noble-store-world-locations/v2`) for the caller image when compiled
+    /// from a `StoreWorldSsaProgram`.
+    #[serde(skip)]
+    pub locations: Option<LocationReport>,
     #[serde(skip)]
     pub caller_bytes: Vec<u8>,
     #[serde(skip)]
@@ -1874,6 +1882,7 @@ fn plan_allocation_inner(
 
     let mut slot_locs = vec![SlotLoc::Dead; num_slots];
     let mut live_candidates: Vec<(u64, usize)> = Vec::new();
+    let mut reg_allocated_slots = 0usize;
     let mut const_folded_slots = 0usize;
     let mut fused_cond_slots = 0usize;
     let mut dead_slots = 0usize;
@@ -1886,7 +1895,9 @@ fn plan_allocation_inner(
             slot_locs[s] = SlotLoc::FusedCond;
             fused_cond_slots += 1;
         } else if match emit_mode {
-            RegallocEmitMode::OptimizedLeaf => analysis.reads[s] > 0 || s == ret_slot,
+            RegallocEmitMode::OptimizedLeaf => {
+                s < prog.arity || analysis.reads[s] > 0 || s == ret_slot
+            }
             RegallocEmitMode::CanonicalLinkedPcc => {
                 s < prog.arity || analysis.reads[s] > 0 || analysis.writes[s] > 0 || s == ret_slot
             }
@@ -1899,10 +1910,12 @@ fn plan_allocation_inner(
                     dead_slots += 1;
                 }
                 RegallocEmitMode::CanonicalLinkedPcc => {
-                    // Unreferenced unused parameter slots (`arity..4`) have zero reads/writes
-                    // and map cleanly to `RALinkedSlotLoc.const 0#64` (0 regs, 0 stack bytes).
-                    slot_locs[s] = SlotLoc::Const(0);
-                    const_folded_slots += 1;
+                    // Unreferenced unused slots (`s >= arity`, zero reads & zero writes) are
+                    // assigned caller-saved `r8` (zero prologue/epilogue cost, zero stack bytes,
+                    // valid under `wfRALinkedSlotLoc`, and never emit a spurious `const 0` entry
+                    // without a corresponding top-level `SetConst`).
+                    slot_locs[s] = SlotLoc::Reg(Gpr::R8);
+                    reg_allocated_slots += 1;
                 }
             }
         }
@@ -1914,7 +1927,6 @@ fn plan_allocation_inner(
     let mut reg_intervals: [Vec<(usize, (usize, usize))>; ALLOCATABLE_REGS.len()] =
         std::array::from_fn(|_| Vec::new());
     let mut spill_intervals: Vec<Vec<(usize, (usize, usize))>> = Vec::new();
-    let mut reg_allocated_slots = 0usize;
     let mut spilled_slots = 0usize;
 
     for &(_, slot) in &live_candidates {
@@ -3867,6 +3879,8 @@ impl<'a> RegallocEmitter<'a> {
                         ));
                     }
                 }
+                let ordinal = self.next_loop;
+                self.next_loop = self.next_loop.saturating_add(1);
                 let head_label = self.asm.new_label();
                 let exit_label = self.asm.new_label();
                 self.asm.bind_label(head_label);
@@ -3892,6 +3906,13 @@ impl<'a> RegallocEmitter<'a> {
                 }
                 self.asm.jmp(head_label);
                 self.asm.bind_label(exit_label);
+                self.loop_labels.push(PendingLoopLabels {
+                    ordinal,
+                    head_label,
+                    exit_label,
+                    iter_slot: *iter_slot,
+                    count_slot: *count_slot,
+                });
                 Ok(())
             }
             StoreWorldStmt::BreakIf { cond_slot } => {
@@ -4302,7 +4323,7 @@ pub fn compile_store_world_regalloc_linked_with_mode(
     emit_mode: RegallocEmitMode,
 ) -> Result<RegallocLinkedArtifact, CallError> {
     let view = RegallocProgRef::from_program(prog);
-    compile_store_world_regalloc_linked_core(&view, callees, emit_mode)
+    compile_store_world_regalloc_linked_core(&view, Some(prog), callees, emit_mode)
 }
 
 /// Backwards-compatible entry point compiling linked `StoreWorldSsaProgram` in
@@ -4316,6 +4337,7 @@ pub fn compile_store_world_regalloc_linked(
 
 fn compile_store_world_regalloc_linked_core(
     prog: &RegallocProgRef<'_>,
+    source_prog: Option<&StoreWorldSsaProgram>,
     callees: &[RegallocCalleeInput],
     emit_mode: RegallocEmitMode,
 ) -> Result<RegallocLinkedArtifact, CallError> {
@@ -4385,6 +4407,9 @@ fn compile_store_world_regalloc_linked_core(
         RegallocEmitMode::OptimizedLeaf => emitter.emit_stmt(prog.body)?,
         RegallocEmitMode::CanonicalLinkedPcc => emitter.emit_canonical_linked_stmt(prog.body)?,
     }
+    let epilogue_label = emitter.asm.new_label();
+    emitter.asm.bind_label(epilogue_label);
+    let pending_loops = std::mem::take(&mut emitter.loop_labels);
 
     // Epilogue: materialize return value into `rax`, release frame, restore callee-saved regs, `ret`.
     match emit_mode {
@@ -4468,6 +4493,19 @@ fn compile_store_world_regalloc_linked_core(
         .asm
         .encode_with_layout(&layout, &call_targets)
         .map_err(map_encode_error)?;
+    let epilogue_offset = encoded
+        .label_offset(epilogue_label)
+        .map_err(map_encode_error)?;
+    let mut emitted_loops = Vec::with_capacity(pending_loops.len());
+    for l in pending_loops {
+        emitted_loops.push(EmittedLoop {
+            ordinal: l.ordinal,
+            head_offset: encoded.label_offset(l.head_label).map_err(map_encode_error)?,
+            exit_offset: encoded.label_offset(l.exit_label).map_err(map_encode_error)?,
+            iter_slot: l.iter_slot,
+            count_slot: l.count_slot,
+        });
+    }
     let caller_bytes = encoded.bytes;
 
     let mut call_sites = Vec::with_capacity(pending_calls.len());
@@ -4630,6 +4668,42 @@ fn compile_store_world_regalloc_linked_core(
         None
     };
 
+    let locations = match source_prog {
+        Some(sp) => {
+            let lowering_name = match emit_mode {
+                RegallocEmitMode::OptimizedLeaf => "regalloc_linked_opt",
+                RegallocEmitMode::CanonicalLinkedPcc => "regalloc_linked_canonical",
+            };
+            let image = ImageFacts {
+                lowering: lowering_name,
+                raw_text_blake3: raw_caller_blake3.clone(),
+                text_bytes: caller_bytes.len(),
+                saved_callee_regs: saved_callee_regs.clone(),
+                frame_bytes: plan.frame_bytes,
+                epilogue_offset,
+            };
+            let report_slots: Vec<SlotLocation> = plan
+                .slot_locs
+                .iter()
+                .map(|&loc| loc.report_location())
+                .collect();
+            let rep = match emit_mode {
+                RegallocEmitMode::OptimizedLeaf => location_report(
+                    sp,
+                    image,
+                    report_slots,
+                    &emitted_loops,
+                    &|slot| plan.slot_locs.get(slot).and_then(|&loc| loc.const_value()),
+                )?,
+                RegallocEmitMode::CanonicalLinkedPcc => {
+                    location_report(sp, image, report_slots, &emitted_loops, &no_fold)?
+                }
+            };
+            Some(rep)
+        }
+        None => None,
+    };
+
     Ok(RegallocLinkedArtifact {
         program: format!("ssa:{}", prog.fn_name),
         emit_mode,
@@ -4663,6 +4737,7 @@ fn compile_store_world_regalloc_linked_core(
         linked_alloc_map,
         callees: placed_callees,
         call_sites,
+        locations,
         caller_bytes,
         linked_text_bytes,
         elf_bytes,
@@ -6449,7 +6524,95 @@ pub fn compile_store_world_regalloc_ssa_with_link_table(
         ret_slot: parsed.ret_slot,
         body: &parsed.body,
     };
-    compile_store_world_regalloc_linked_core(&view, &entries, emit_mode)
+    compile_store_world_regalloc_linked_core(&view, None, &entries, emit_mode)
+}
+
+/// Independent self-audit verifying that a [`RegallocLinkedAllocationMap`] satisfies every
+/// consumer alloc-map invariant (schema, slot ordering, register pool, callee-saved coverage,
+/// and exact top-level constant-slot provenance — zero `E_PCC_REGALLOC_ALLOC_MAP_INVALID` gaps).
+pub fn validate_regalloc_linked_alloc_map_invariants(
+    prog: &StoreWorldSsaProgram,
+    map: &RegallocLinkedAllocationMap,
+) -> Result<(), CallError> {
+    if map.schema != REGALLOC_LINKED_MAP_SCHEMA
+        || map.fn_name != prog.fn_name()
+        || map.ssa_blake3 != prog.ssa_blake3()
+        || map.arg_count != prog.arity()
+        || map.num_slots != prog.num_slots()
+        || map.ret_slot != prog.ret_slot()
+        || map.slot_locations.len() != prog.num_slots()
+    {
+        return Err(CallError::new(
+            "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
+            format!("linked alloc_map header mismatch for `{}`", prog.fn_name()),
+        ));
+    }
+    let mut analysis = SlotAnalysis::new(prog.num_slots(), prog.arity());
+    analysis.walk(prog.body(), 0, false);
+    let mut seen_read = vec![false; prog.num_slots()];
+    let mut top_consts = vec![None; prog.num_slots()];
+    collect_top_level_consts(prog.body(), &analysis, &mut seen_read, &mut top_consts);
+
+    for (idx, entry) in map.slot_locations.iter().enumerate() {
+        if entry.slot != idx {
+            return Err(CallError::new(
+                "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
+                format!("slot index mismatch at {idx}: got {}", entry.slot),
+            ));
+        }
+        match &entry.location {
+            RegallocLinkedSlotLocation::Reg { reg } => {
+                if !map.reg_pool.contains(reg) {
+                    return Err(CallError::new(
+                        "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
+                        format!("slot {idx} reg `{reg}` outside allocatable pool"),
+                    ));
+                }
+            }
+            RegallocLinkedSlotLocation::Spill { disp, fits_disp8 } => {
+                if *disp < 8
+                    || (*disp as usize) > map.frame_bytes
+                    || !disp.is_multiple_of(8)
+                    || *fits_disp8 != spill_off_fits_disp8(*disp)
+                {
+                    return Err(CallError::new(
+                        "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
+                        format!("slot {idx} invalid spill disp={disp} (frame={})", map.frame_bytes),
+                    ));
+                }
+            }
+            RegallocLinkedSlotLocation::Const { value } => {
+                if idx < prog.arity()
+                    || analysis.writes[idx] != 1
+                    || analysis.written_in_cf[idx]
+                    || top_consts[idx] != Some(*value)
+                {
+                    return Err(CallError::new(
+                        "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
+                        format!("slot {idx} invalid folded const {value} (writes={})", analysis.writes[idx]),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Decode an emitted x86-64 regalloc `.text` byte stream via bidirectional LAP (`RegAllocInst`)
+/// and run the proof-carrying fixed-point rewrite-trace optimizer + optional CT verification.
+pub fn optimize_regalloc_text_with_rewrite_trace(
+    text_bytes: &[u8],
+    secret_regs_for_ct: Option<&[Gpr]>,
+) -> Result<X86RewriteOptResult, CallError> {
+    let insts = decode_stream_regalloc(text_bytes).map_err(|e| {
+        CallError::new(
+            "E_REGALLOC_REWRITE_OPT_DECODE",
+            format!("LAP decode failed before rewrite_opt: {e}"),
+        )
+    })?;
+    optimize_x86_stream(&insts, DEFAULT_REWRITE_STEP_BUDGET, secret_regs_for_ct).map_err(|e| {
+        CallError::new(e.code(), e.to_string())
+    })
 }
 
 /// Parse and compile a `StoreWorld` `.nssa` program via an optional [`StoreWorldCalleeStore`]
