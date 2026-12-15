@@ -41,19 +41,95 @@
       #   `con-ron`, `leanchecker-paranoid`) are resolved portably in precedence order:
       #     explicit CLI/API path -> `$NOBLE_TOOLCHAIN_DIR/bin/<tool>` -> sibling `bin/<tool>` -> `PATH` -> Nix fallback.
       # - Every resolved binary and sibling `.so` MUST match its exact compiled-in BLAKE3-256 digest
-      #   recorded in `nix/verifiers.nix`; any non-`/nix/store/` toolchain root is additionally enforced
+      #   recorded in `pins/verifier-toolchain.json` (the single source of truth shared by `flake.nix`
+      #   and `crates/noble-pcc/build.rs`); any non-`/nix/store/` toolchain root is additionally enforced
       #   symlink-free, regular-file-only, and non-group/world-writable (`mode & 0o022 == 0`).
       # - Because `nix/lean-release.nix` applies `pkgs.autoPatchelfHook` from the pinned `nixpkgs`
       #   revision above, any `x86_64-linux` host building `.#lean` reproduces the exact store path and
-      #   byte-for-byte patched binary hashes (unpatched upstream tarball hashes are also recorded in
+      #   byte-for-byte patched binary hashes (unpatched upstream hashes are also recorded in
       #   `verifierProvenance` for transparent ELF/Nix auditability).
       # - `brittonr/vermilion` is pinned to exact git commit `e73578c7cc307cfd333f506ac2b0ab063e3bdd3a`
       #   and enforced fail-closed by `scripts/verify-vermilion-core.sh` (unless `--allow-unpinned-vermilion`).
+      verifierPins = builtins.fromJSON (builtins.readFile ./pins/verifier-toolchain.json);
       verifiers = import ./nix/verifiers.nix {
         inherit pkgs lean nixpkgsRev;
         selection = selectionPolicy;
       };
-      inherit (verifiers) verifierProvenance verifierProvenanceCheck;
+      verifierProvenance =
+        verifiers.verifierProvenance
+        // {
+          pins_schema = verifierPins.schema;
+          pins_source = "pins/verifier-toolchain.json";
+          lean_release =
+            verifiers.verifierProvenance.lean_release
+            // {
+              version = verifierPins.lean_version;
+              nix_store_prefix = verifierPins.nix_store_prefix;
+              binaries = builtins.mapAttrs (
+                name: pin:
+                (verifiers.verifierProvenance.lean_release.binaries.${name} or { })
+                // {
+                  inherit (pin) rel_path blake3 sha256;
+                }
+              ) verifierPins.binaries;
+            };
+        };
+      verifierProvenanceCheck =
+        let
+          verifyPinLines = builtins.concatStringsSep "\n" (
+            map (
+              name:
+              let
+                entry = verifierPins.binaries.${name};
+              in
+              ''
+                check_bin "${name}" "${lean}/${entry.rel_path}" "${entry.blake3}" "${entry.sha256}"
+              ''
+            ) (builtins.attrNames verifierPins.binaries)
+          );
+        in
+        pkgs.runCommand "noble-verifier-provenance-check-${verifierPins.lean_version}"
+          {
+            nativeBuildInputs = [
+              pkgs.b3sum
+              pkgs.coreutils
+            ];
+          }
+          ''
+            set -euo pipefail
+            if [ "${lean}/" != "${verifierPins.nix_store_prefix}" ]; then
+              echo "FAIL store prefix mismatch: got ${lean}/, want ${verifierPins.nix_store_prefix}" >&2
+              exit 1
+            fi
+            if [ "${lean}/bin/lean" != "${verifierPins.default_lean_bin}" ]; then
+              echo "FAIL default_lean_bin mismatch: got ${lean}/bin/lean, want ${verifierPins.default_lean_bin}" >&2
+              exit 1
+            fi
+            check_bin() {
+              local name="$1"
+              local path="$2"
+              local want_b3="$3"
+              local want_sha="$4"
+              if [ ! -f "$path" ] || [ -L "$path" ]; then
+                echo "FAIL $name: missing or symlink at $path" >&2
+                exit 1
+              fi
+              local got_b3 got_sha
+              got_b3="$(b3sum --no-names "$path")"
+              got_sha="$(sha256sum "$path" | cut -d' ' -f1)"
+              if [ "$got_b3" != "$want_b3" ]; then
+                echo "FAIL $name: BLAKE3 mismatch (got $got_b3, want $want_b3)" >&2
+                exit 1
+              fi
+              if [ "$got_sha" != "$want_sha" ]; then
+                echo "FAIL $name: SHA-256 mismatch (got $got_sha, want $want_sha)" >&2
+                exit 1
+              fi
+              echo "OK $name ($path): blake3=$got_b3 sha256=$got_sha" >> "$out"
+            }
+            : > "$out"
+            ${verifyPinLines}
+          '';
 
       # Wave 17: Content-addressed prebuilt Lean 4.35 base `.olean` closure for Option B staging
       # (`crates/noble-pcc/src/release/base_olean_stage.rs`, `NOBLE_PCC_BASE_OLEANS_DIR`).
@@ -411,6 +487,46 @@ EOF
         };
       };
 
+      proofsDir = ./verification/gpu-lower/proofs;
+      proofsEntries = builtins.readDir proofsDir;
+      directLocalLeanImports =
+        mod:
+        let
+          content = builtins.readFile (proofsDir + "/${mod}.lean");
+          lines = builtins.filter builtins.isString (builtins.split "\n" content);
+          parseImport =
+            line:
+            let
+              m = builtins.match "^[[:space:]]*import[[:space:]]+([A-Za-z0-9_.'-]+).*" line;
+            in
+            if m == null then null else builtins.elemAt m 0;
+          rawImports = builtins.filter (x: x != null) (map parseImport lines);
+        in
+        builtins.filter (d: builtins.hasAttr "${d}.lean" proofsEntries) rawImports;
+
+      resolveLeanClosure =
+        roots:
+        let
+          step =
+            visited: queue:
+            if queue == [ ] then
+              builtins.attrNames visited
+            else
+              let
+                cur = builtins.head queue;
+                rest = builtins.tail queue;
+              in
+              if builtins.hasAttr cur visited then
+                step visited rest
+              else
+                let
+                  deps = directLocalLeanImports cur;
+                  newDeps = builtins.filter (d: !(builtins.hasAttr d visited)) deps;
+                in
+                step (visited // { ${cur} = true; }) (newDeps ++ rest);
+        in
+        step { } roots;
+
       mkLeanTripleKernelCheck =
         {
           pname,
@@ -422,6 +538,11 @@ EOF
         let
           lib = pkgs.lib;
           rootMods = map (m: m.name) modules;
+          leanClosure = resolveLeanClosure rootMods;
+          leanSrc = lib.fileset.toSource {
+            root = proofsDir;
+            fileset = lib.fileset.unions (map (m: proofsDir + "/${m}.lean") leanClosure);
+          };
           rootModsShell = lib.concatMapStringsSep " " lib.escapeShellArg rootMods;
           verifyModuleCalls = lib.concatMapStringsSep "\n" (
             m:
@@ -431,8 +552,8 @@ EOF
         in
         pkgs.stdenvNoCC.mkDerivation {
           inherit pname;
-          version = selectionPolicy.lean.version;
-          src = ./verification/gpu-lower/proofs;
+          version = verifierPins.lean_version;
+          src = leanSrc;
           nativeBuildInputs = [
             lean
             pkgs.python3

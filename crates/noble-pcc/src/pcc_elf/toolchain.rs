@@ -11,27 +11,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{bytes_to_hex, elf_err, PccElfError};
 
-pub const DEFAULT_LEAN_BIN: &str = "/nix/store/kwvw84h9r7w0q40d3cm5xgfz0rpv7yzc-noble-lean-release-4.35.0/bin/lean";
-pub const PINNED_LEAN_435_BINARY_PATH: &str = DEFAULT_LEAN_BIN;
+include!(concat!(env!("OUT_DIR"), "/verifier_pins.rs"));
+
 pub const NOBLE_TOOLCHAIN_DIR_ENV: &str = "NOBLE_TOOLCHAIN_DIR";
-/// Compiled-in Nix store fallback prefix for the pinned Lean 4.35.0 release toolchain closure.
-pub const PINNED_LEAN_435_STORE_PREFIX: &str = "/nix/store/kwvw84h9r7w0q40d3cm5xgfz0rpv7yzc-noble-lean-release-4.35.0/";
-/// Primary BLAKE3-256 pins for the Lean 4.35.0 verifier toolchain closure (enforced by default).
-pub const PINNED_LEAN_435_BINARY_BLAKE3: &str = "5207829387ba5b34576b0f558535ba239d4c5df5dedf78362f563e4da15961cf";
-pub const PINNED_LIBLEANSHARED_435_BLAKE3: &str = "2f28e96803da9aeab54aa07c680e713ffef2d035dff45a42a109487279913fcc";
-pub const PINNED_LIBINIT_SHARED_435_BLAKE3: &str = "f8a0209f2bdd738f170e855cef837e4a78d39e427b82bdd885f53c48573df01e";
-pub const PINNED_LEANEXPORT_435_BLAKE3: &str = "c5ba6c7e39749e762a15da058986e721774aa0606202a4ef889cad0c12650b70";
-pub const PINNED_NANODA_435_BLAKE3: &str = "9b860d9e30bd76204c63772c5a779a6e35a9562b079da3561a960dcad4269983";
-pub const PINNED_CON_RON_435_BLAKE3: &str = "0a43f56c7a3ab6094e8ae02ccaa5fb140946572a625bd1c304a69124b3f7ccd8";
-pub const PINNED_LEANCHECKER_PARANOID_435_BLAKE3: &str = "92540a60e67f5aae979eb8b3dff18d79fd4d6dd5b7d199aaf5853d70c0469c7c";
-/// Legacy SHA-256 compatibility pins for the Lean 4.35.0 verifier toolchain closure.
-pub const PINNED_LEAN_435_BINARY_SHA256: &str = "f494cd9b0cbe5b85fe87ab98e31b4b1d2b3857db19db4acbfd5eb0c0af39380c";
-pub const PINNED_LIBLEANSHARED_435_SHA256: &str = "efef27df56f2197139afe12f1a2b63913a05f1aba81ce88824c44100431ed8c4";
-pub const PINNED_LIBINIT_SHARED_435_SHA256: &str = "7831b707e868cee76c353d26649fbd8981b2f4d7e0329af55bbf4fa9e0c69350";
-pub const PINNED_LEANEXPORT_435_SHA256: &str = "beb75c89dab5e6e40e781a006fe4340dcca81d5896e61f305e858fea491fc57f";
-pub const PINNED_NANODA_435_SHA256: &str = "42c552c48618da739861c1b807240df6b83587ab38b015b69dff0d850ed95770";
-pub const PINNED_CON_RON_435_SHA256: &str = "6a546cccd55ca70f1b1337baaa1424fab6a98542491b09ab816fcb7b6882db73";
-pub const PINNED_LEANCHECKER_PARANOID_435_SHA256: &str = "ff6f621b28bd12e7cf7c3836d80d7f8e5dc9a9661b188a6837ea53044297f8ea";
 pub const DEFAULT_PROOF_DIR: &str = "verification/gpu-lower/proofs";
 pub const DEFAULT_LEAN_TIMEOUT_MS: u64 = 30_000;
 
