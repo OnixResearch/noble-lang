@@ -37,11 +37,18 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::str::FromStr;
 
+use noble_verify_core::evidence::ExecutionModel;
+use noble_verify_core::resource_bound::{
+    compare_bounds, AccountingRule, BoundExpr, BoundOrder, InputDomain, InputParamRange,
+    ProvenBound, ResourceUnit, E_BOUND_ACCOUNTING_MISMATCH, E_BOUND_DOMAIN_MISMATCH,
+    E_BOUND_UNIT_MISMATCH,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::core::{
     encode_hex_lower, reject_duplicate_json_keys, AbiId, Blake3Hex32, ContractId, CoreError,
-    TextHash, VerifiedImplSlot, MAX_BUNDLE_BYTES,
+    EligibilityRejection, InstalledSlotReceipt, PreferenceDecision, SelectionBasis, SpecId,
+    TextHash, VerifiedImplSlot, E_STORE_CONTRACT_OR_ABI_MISMATCH, MAX_BUNDLE_BYTES,
 };
 use crate::storage_port::{ContractStoreEntry, SlotStoragePort, StoreError};
 
@@ -94,6 +101,20 @@ pub const MAX_TRUST_KEY_NAME_BYTES: usize = 128;
 pub const MAX_MANTLE_BATCH_PLAN_ROOTS: usize = 16_384;
 /// Schema tag for chunked Option B proof / blob manifests stored in castore.
 pub const MANTLE_CHUNKED_BLOB_MANIFEST_SCHEMA: &str = "noble-mantle-chunked-blob/v1";
+/// Schema tag for persisted cross-restart active-slot incumbent metadata (`noble-index/active-meta/<abi_id>.json`).
+pub const MANTLE_ACTIVE_SLOT_META_SCHEMA: &str = "noble-mantle-active-slot/v1";
+/// Hard bound on serialized `MantleActiveSlotMetadata` JSON bytes (64 KiB).
+pub const MAX_ACTIVE_SLOT_META_BYTES: usize = 64 * 1024;
+/// Hard bound on parameter count in a persisted `MantleInputDomain`.
+pub const MAX_INPUT_DOMAIN_PARAMS: usize = 64;
+/// Schema tag for Mantle `crunch-store` bridge export manifests.
+pub const MANTLE_CRUNCH_BRIDGE_EXPORT_SCHEMA: &str = "noble-mantle-crunch-bridge/v1";
+/// Hard bound on exported slots or retention interests inside one `MantleCrunchBridgeExport`.
+pub const MAX_BRIDGE_EXPORT_SLOTS: usize = 4096;
+/// Hard bound on exported castore or output roots inside one `MantleCrunchBridgeExport`.
+pub const MAX_BRIDGE_EXPORT_ROOTS: usize = 16_384;
+/// Hard bound on serialized `MantleCrunchBridgeExport` JSON bytes (8 MiB).
+pub const MAX_BRIDGE_EXPORT_BYTES: usize = 8 * 1024 * 1024;
 
 const MANTLE_CASTORE_NODE_MAGIC: [u8; 16] = *b"NOBLE-MANTLE-CN1";
 const MANTLE_CASTORE_NODE_VERSION: u8 = 1;
@@ -1859,6 +1880,718 @@ impl<'a, S: MantleRetentionPort> MantleRootRegistry<'a, S> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 8. Cross-Restart Active-Slot Incumbent Metadata & Bound Preference
+// ---------------------------------------------------------------------------
+
+/// Serializable parameter range matching [`InputParamRange`] for persisted incumbent metadata.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MantleInputParamRange {
+    pub min: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max: Option<u64>,
+}
+
+/// Serializable named input domain matching [`InputDomain`] for persisted incumbent metadata.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MantleInputDomain {
+    pub name: String,
+    pub params: BTreeMap<String, MantleInputParamRange>,
+}
+
+impl MantleInputDomain {
+    /// Convert from a validated [`InputDomain`].
+    pub fn from_input_domain(domain: &InputDomain) -> Result<Self, MantleError> {
+        let InputDomain { name, params } = domain;
+        domain.validate().map_err(|err| {
+            MantleError::CasitaEnvelopeInvalid(format!("invalid InputDomain: {err}"))
+        })?;
+        if params.len() > MAX_INPUT_DOMAIN_PARAMS {
+            return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                "InputDomain param count {} exceeds maximum {MAX_INPUT_DOMAIN_PARAMS}",
+                params.len()
+            )));
+        }
+        let mut out_params = BTreeMap::new();
+        for (k, InputParamRange { min, max }) in params {
+            out_params.insert(k.clone(), MantleInputParamRange { min: *min, max: *max });
+        }
+        Ok(Self {
+            name: name.clone(),
+            params: out_params,
+        })
+    }
+
+    /// Parse and strictly validate back into a [`InputDomain`].
+    pub fn to_input_domain(&self) -> Result<InputDomain, MantleError> {
+        let Self { name, params } = self;
+        if params.len() > MAX_INPUT_DOMAIN_PARAMS {
+            return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                "MantleInputDomain param count {} exceeds maximum {MAX_INPUT_DOMAIN_PARAMS}",
+                params.len()
+            )));
+        }
+        let mut out_params = BTreeMap::new();
+        for (k, MantleInputParamRange { min, max }) in params {
+            out_params.insert(k.clone(), InputParamRange { min: *min, max: *max });
+        }
+        InputDomain::new(name.clone(), out_params).map_err(|err| {
+            MantleError::CasitaEnvelopeInvalid(format!("invalid MantleInputDomain: {err}"))
+        })
+    }
+}
+
+fn parse_accounting_rule_strict(raw: &str) -> Result<AccountingRule, MantleError> {
+    match raw {
+        "inclusive_native_insn_count" => Ok(AccountingRule::InclusiveNativeInsnCount),
+        "region_fragment_executions" => Ok(AccountingRule::RegionFragmentExecutions),
+        "source_step_fuel" => Ok(AccountingRule::SourceStepFuel),
+        "static_peak_stack_bytes" => Ok(AccountingRule::StaticPeakStackBytes),
+        other => Err(MantleError::CasitaEnvelopeInvalid(format!(
+            "unsupported step_bound_accounting_rule `{other}`"
+        ))),
+    }
+}
+
+fn parse_admitted_execution_model_strict(raw: &str) -> Result<ExecutionModel, MantleError> {
+    match raw {
+        "x86_64_store_world" => Ok(ExecutionModel::X86_64StoreWorld),
+        "x86_64_regalloc_linked" => Ok(ExecutionModel::X86_64RegAllocLinked),
+        "x86_64_native_admitted" => Ok(ExecutionModel::X86_64NativeAdmitted),
+        other => Err(MantleError::CasitaEnvelopeInvalid(format!(
+            "unsupported or non-admitted execution_model `{other}`"
+        ))),
+    }
+}
+
+/// Persisted cross-restart active-slot incumbent metadata (`noble-index/active-meta/<abi_id>.json`).
+///
+/// SECURITY BOUNDARY (Noble Never-Regress #1/#3/#16):
+/// Strictly an *incumbent comparison & castore-verified pointer record*. It NEVER constructs or
+/// bypasses [`crate::core::AdmissionReceipt`], [`VerifiedImplSlot`], [`InstalledSlotReceipt`], or
+/// `noble_verify_core::evidence::AdmissionCapability`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MantleActiveSlotMetadata {
+    pub schema: String,
+    pub abi_id: String,
+    pub contract_id: String,
+    pub spec_id: String,
+    pub artifact_blake3: String,
+    pub bundle_blake3: String,
+    pub artifact_castore_root: String,
+    pub step_bound_unit: String,
+    pub step_bound_accounting_rule: String,
+    pub step_bound_domain: MantleInputDomain,
+    pub step_bound_expr_json: String,
+    pub proven_step_bound_at_min: u64,
+    pub proven_stack_bytes: u64,
+    pub execution_model: String,
+    pub slot_receipt_blake3: String,
+}
+
+impl MantleActiveSlotMetadata {
+    /// Construct validated incumbent metadata from an admitted [`VerifiedImplSlot`], its published
+    /// castore root, and its Step-3 [`InstalledSlotReceipt`].
+    pub fn from_verified_slot(
+        slot: &VerifiedImplSlot,
+        artifact_castore_root: &str,
+        receipt: &InstalledSlotReceipt,
+    ) -> Result<Self, MantleError> {
+        if receipt.abi_id() != slot.abi_id()
+            || receipt.contract_id() != slot.contract_id()
+            || receipt.spec_id() != slot.spec_id()
+            || receipt.artifact_blake3() != slot.artifact_blake3()
+        {
+            return Err(MantleError::CasitaEnvelopeInvalid(
+                "InstalledSlotReceipt identity disagrees with VerifiedImplSlot".to_string(),
+            ));
+        }
+        let _ = parse_mantle_castore_root_name(artifact_castore_root)?;
+        let step_bound = slot.proven_step_bound();
+        let step_bound_domain = MantleInputDomain::from_input_domain(step_bound.input_domain())?;
+        let meta = Self {
+            schema: MANTLE_ACTIVE_SLOT_META_SCHEMA.to_string(),
+            abi_id: slot.abi_id().to_hex(),
+            contract_id: slot.contract_id().to_hex(),
+            spec_id: slot.spec_id().to_hex(),
+            artifact_blake3: slot.artifact_blake3().to_hex(),
+            bundle_blake3: slot.bundle_blake3().to_hex(),
+            artifact_castore_root: artifact_castore_root.to_string(),
+            step_bound_unit: step_bound.unit().as_str().to_string(),
+            step_bound_accounting_rule: step_bound.accounting_rule().as_str().to_string(),
+            step_bound_domain,
+            step_bound_expr_json: step_bound.expr().to_canonical_json(),
+            proven_step_bound_at_min: slot.proven_step_bound_at_min(),
+            proven_stack_bytes: slot.proven_stack_bytes(),
+            execution_model: slot.execution_model().label().to_string(),
+            slot_receipt_blake3: receipt.slot_receipt_blake3().to_hex(),
+        };
+        meta.validate()?;
+        Ok(meta)
+    }
+
+    /// Parse the recorded [`ResourceUnit`] strictly.
+    pub fn parse_step_bound_unit(&self) -> Result<ResourceUnit, MantleError> {
+        ResourceUnit::parse_strict(&self.step_bound_unit).map_err(|err| {
+            MantleError::CasitaEnvelopeInvalid(format!("invalid step_bound_unit: {err}"))
+        })
+    }
+
+    /// Parse the recorded [`AccountingRule`] strictly.
+    pub fn parse_step_bound_accounting_rule(&self) -> Result<AccountingRule, MantleError> {
+        parse_accounting_rule_strict(&self.step_bound_accounting_rule)
+    }
+
+    /// Parse the recorded [`InputDomain`] strictly.
+    pub fn parse_step_bound_domain(&self) -> Result<InputDomain, MantleError> {
+        self.step_bound_domain.to_input_domain()
+    }
+
+    /// Parse the recorded [`BoundExpr`] strictly.
+    pub fn parse_step_bound_expr(&self) -> Result<BoundExpr, MantleError> {
+        BoundExpr::from_canonical_json(&self.step_bound_expr_json).map_err(|err| {
+            MantleError::CasitaEnvelopeInvalid(format!("invalid step_bound_expr_json: {err}"))
+        })
+    }
+
+    /// Parse the recorded admitted [`ExecutionModel`] strictly (rejects model-only).
+    pub fn parse_execution_model(&self) -> Result<ExecutionModel, MantleError> {
+        parse_admitted_execution_model_strict(&self.execution_model)
+    }
+
+    /// Strictly validate every field (exhaustive destructuring, zero `..` wildcards).
+    pub fn validate(&self) -> Result<(), MantleError> {
+        let Self {
+            schema,
+            abi_id,
+            contract_id,
+            spec_id,
+            artifact_blake3,
+            bundle_blake3,
+            artifact_castore_root,
+            step_bound_unit,
+            step_bound_accounting_rule,
+            step_bound_domain,
+            step_bound_expr_json,
+            proven_step_bound_at_min,
+            proven_stack_bytes,
+            execution_model,
+            slot_receipt_blake3,
+        } = self;
+
+        if schema != MANTLE_ACTIVE_SLOT_META_SCHEMA {
+            return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                "unsupported active slot metadata schema `{schema}` (expected `{MANTLE_ACTIVE_SLOT_META_SCHEMA}`)"
+            )));
+        }
+        let _ = AbiId::parse_hex(abi_id).map_err(|err| {
+            MantleError::CasitaEnvelopeInvalid(format!("invalid active slot abi_id: {err}"))
+        })?;
+        let _ = ContractId::parse_hex(contract_id).map_err(|err| {
+            MantleError::CasitaEnvelopeInvalid(format!("invalid active slot contract_id: {err}"))
+        })?;
+        let _ = SpecId::parse_hex(spec_id).map_err(|err| {
+            MantleError::CasitaEnvelopeInvalid(format!("invalid active slot spec_id: {err}"))
+        })?;
+        let _ = Blake3Hex32::parse_hex(artifact_blake3).map_err(|err| {
+            MantleError::CasitaEnvelopeInvalid(format!(
+                "invalid active slot artifact_blake3: {err}"
+            ))
+        })?;
+        let _ = Blake3Hex32::parse_hex(bundle_blake3).map_err(|err| {
+            MantleError::CasitaEnvelopeInvalid(format!("invalid active slot bundle_blake3: {err}"))
+        })?;
+        let _ = parse_mantle_castore_root_name(artifact_castore_root)?;
+        let _ = Blake3Hex32::parse_hex(slot_receipt_blake3).map_err(|err| {
+            MantleError::CasitaEnvelopeInvalid(format!(
+                "invalid active slot slot_receipt_blake3: {err}"
+            ))
+        })?;
+
+        let unit = ResourceUnit::parse_strict(step_bound_unit).map_err(|err| {
+            MantleError::CasitaEnvelopeInvalid(format!("invalid step_bound_unit: {err}"))
+        })?;
+        let rule = parse_accounting_rule_strict(step_bound_accounting_rule)?;
+        if rule.expected_unit() != unit {
+            return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                "step_bound_accounting_rule `{}` disagrees with unit `{}`",
+                rule.as_str(),
+                unit.as_str()
+            )));
+        }
+        let domain = step_bound_domain.to_input_domain()?;
+        let expr = BoundExpr::from_canonical_json(step_bound_expr_json).map_err(|err| {
+            MantleError::CasitaEnvelopeInvalid(format!("invalid step_bound_expr_json: {err}"))
+        })?;
+        expr.validate_no_placeholder().map_err(|err| {
+            MantleError::CasitaEnvelopeInvalid(format!("invalid step_bound_expr_json: {err}"))
+        })?;
+        expr.validate_vars_declared(&domain).map_err(|err| {
+            MantleError::CasitaEnvelopeInvalid(format!("step_bound_expr_json domain mismatch: {err}"))
+        })?;
+        let mut min_env = BTreeMap::new();
+        for (k, range) in &domain.params {
+            min_env.insert(k.clone(), range.min);
+        }
+        let computed_at_min = expr.eval_u64(&min_env).map_err(|err| {
+            MantleError::CasitaEnvelopeInvalid(format!(
+                "failed evaluating step_bound_expr_json at domain min: {err}"
+            ))
+        })?;
+        if computed_at_min != *proven_step_bound_at_min {
+            return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                "proven_step_bound_at_min ({proven_step_bound_at_min}) disagrees with expr at domain min ({computed_at_min})"
+            )));
+        }
+        if *proven_stack_bytes == 0 || *proven_stack_bytes == u64::MAX {
+            return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                "proven_stack_bytes ({proven_stack_bytes}) must be finite and non-zero"
+            )));
+        }
+        let _ = parse_admitted_execution_model_strict(execution_model)?;
+        Ok(())
+    }
+
+    /// Validate and serialize canonically as JSON bytes.
+    pub fn to_canonical_json_bytes(&self) -> Result<Vec<u8>, MantleError> {
+        self.validate()?;
+        let bytes = serde_json::to_vec(self).map_err(|err| {
+            MantleError::CasitaEnvelopeInvalid(format!("serialize active slot metadata: {err}"))
+        })?;
+        if bytes.len() > MAX_ACTIVE_SLOT_META_BYTES {
+            return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                "serialized active slot metadata size {} exceeds maximum {MAX_ACTIVE_SLOT_META_BYTES}",
+                bytes.len()
+            )));
+        }
+        Ok(bytes)
+    }
+
+    /// Parse and strictly validate from JSON bytes (rejects duplicate keys and unknown fields).
+    pub fn from_json_bytes(raw: &[u8]) -> Result<Self, MantleError> {
+        if raw.len() > MAX_ACTIVE_SLOT_META_BYTES {
+            return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                "active slot metadata size {} exceeds maximum {MAX_ACTIVE_SLOT_META_BYTES}",
+                raw.len()
+            )));
+        }
+        reject_duplicate_json_keys(raw)
+            .map_err(|err| MantleError::CasitaEnvelopeInvalid(err.to_string()))?;
+        let meta: Self = serde_json::from_slice(raw).map_err(|err| {
+            MantleError::CasitaEnvelopeInvalid(format!("parse active slot metadata: {err}"))
+        })?;
+        meta.validate()?;
+        Ok(meta)
+    }
+}
+
+/// Pure `#![no_std]` incumbent preference check comparing a newly verified [`VerifiedImplSlot`]
+/// against a persisted cross-restart [`MantleActiveSlotMetadata`] record using
+/// [`noble_verify_core::resource_bound::compare_bounds`] over a common input domain.
+///
+/// Refuses to clobber a strictly tighter, equal, crossing, or domain/unit-incomparable incumbent!
+pub fn compare_candidate_against_persisted_incumbent(
+    incumbent: &MantleActiveSlotMetadata,
+    candidate: &VerifiedImplSlot,
+) -> Result<PreferenceDecision, StoreError> {
+    incumbent.validate()?;
+
+    let incumbent_abi = AbiId::parse_hex(&incumbent.abi_id)?;
+    if &incumbent_abi != candidate.abi_id() {
+        return Err(StoreError::Core(CoreError::EligibilityRejected(
+            EligibilityRejection::new(
+                E_STORE_CONTRACT_OR_ABI_MISMATCH,
+                format!(
+                    "candidate abi_id `{}` disagrees with persisted incumbent `{}`",
+                    candidate.abi_id().to_hex(),
+                    incumbent_abi.to_hex()
+                ),
+            ),
+        )));
+    }
+    let incumbent_contract = ContractId::parse_hex(&incumbent.contract_id)?;
+    if &incumbent_contract != candidate.contract_id() {
+        return Err(StoreError::Core(CoreError::EligibilityRejected(
+            EligibilityRejection::new(
+                E_STORE_CONTRACT_OR_ABI_MISMATCH,
+                format!(
+                    "candidate contract_id `{}` disagrees with persisted incumbent `{}`",
+                    candidate.contract_id().to_hex(),
+                    incumbent_contract.to_hex()
+                ),
+            ),
+        )));
+    }
+    let incumbent_spec = SpecId::parse_hex(&incumbent.spec_id)?;
+    if &incumbent_spec != candidate.spec_id() {
+        return Err(StoreError::Core(CoreError::EligibilityRejected(
+            EligibilityRejection::new(
+                E_STORE_CONTRACT_OR_ABI_MISMATCH,
+                format!(
+                    "candidate spec_id `{}` disagrees with persisted incumbent `{}`",
+                    candidate.spec_id().to_hex(),
+                    incumbent_spec.to_hex()
+                ),
+            ),
+        )));
+    }
+
+    let unit = incumbent.parse_step_bound_unit()?;
+    let rule = incumbent.parse_step_bound_accounting_rule()?;
+    let domain = incumbent.parse_step_bound_domain()?;
+    let expr = incumbent.parse_step_bound_expr()?;
+    let exec_model = incumbent.parse_execution_model()?;
+
+    // Ephemeral comparison-only ProvenBound: never returned and never constructs any admission token.
+    let incumbent_bound = ProvenBound::new(
+        unit,
+        domain,
+        expr,
+        exec_model,
+        rule,
+        "MantleActiveSlotMetadata.incumbent_comparison_only",
+    )
+    .map_err(|err| {
+        MantleError::CasitaEnvelopeInvalid(format!(
+            "failed reconstructing incumbent comparison bound: {err}"
+        ))
+    })?;
+
+    let mut min_point = BTreeMap::new();
+    for (k, range) in &candidate.proven_step_bound().input_domain().params {
+        min_point.insert(k.clone(), range.min);
+    }
+
+    match compare_bounds(candidate.proven_step_bound(), &incumbent_bound, &[min_point]) {
+        Ok(BoundOrder::LhsStrictlyTighter) => Ok(PreferenceDecision::PreferCandidate(
+            SelectionBasis::ProvenStepBoundStrictlyTighter,
+        )),
+        Ok(BoundOrder::RhsStrictlyTighter) => Ok(PreferenceDecision::RetainCurrent),
+        Ok(BoundOrder::EqualOnDomain) => {
+            if candidate.proven_stack_bytes() < incumbent.proven_stack_bytes {
+                Ok(PreferenceDecision::PreferCandidate(
+                    SelectionBasis::ProvenStackBoundStrictlyTighter,
+                ))
+            } else {
+                Ok(PreferenceDecision::RetainCurrent)
+            }
+        }
+        Ok(BoundOrder::IncomparableCrossing {
+            lhs_smaller_at: _,
+            rhs_smaller_at: _,
+            lhs_at_first: _,
+            rhs_at_first: _,
+            lhs_at_second: _,
+            rhs_at_second: _,
+        }) => Ok(PreferenceDecision::RetainCurrent),
+        Err(err)
+            if err.code == E_BOUND_UNIT_MISMATCH
+                || err.code == E_BOUND_DOMAIN_MISMATCH
+                || err.code == E_BOUND_ACCOUNTING_MISMATCH =>
+        {
+            Ok(PreferenceDecision::RetainCurrent)
+        }
+        Err(err) => Err(MantleError::CasitaEnvelopeInvalid(format!(
+            "incumbent bound comparison failed: {err}"
+        ))
+        .into()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 9. Mantle `crunch-store` Bridge Export & Verification Codec
+// ---------------------------------------------------------------------------
+
+const MANTLE_CRUNCH_BRIDGE_DIGEST_DOMAIN: &[u8] = b"noble-mantle-crunch-bridge/v1\0";
+
+/// Pure `#![no_std]` content-addressed export manifest bridging a Noble Mantle state directory
+/// with Mantle's `crunch-store` root & retention-interest model.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MantleCrunchBridgeExport {
+    pub schema: String,
+    pub store_identity: MantleStoreIdentityRecord,
+    pub logical_prefix: String,
+    pub backend: MantleStoreBackend,
+    pub exported_slots: Vec<MantleActiveSlotMetadata>,
+    pub castore_roots: Vec<String>,
+    pub output_roots: Vec<String>,
+    pub retention_interests: Vec<MantleRetentionInterest>,
+    pub export_blake3: String,
+}
+
+impl MantleCrunchBridgeExport {
+    /// Build a deterministically ordered, validated, and canonically hashed bridge export.
+    pub fn build(
+        store_identity: MantleStoreIdentityRecord,
+        logical_prefix: String,
+        backend: MantleStoreBackend,
+        mut exported_slots: Vec<MantleActiveSlotMetadata>,
+        mut castore_roots: Vec<String>,
+        mut output_roots: Vec<String>,
+        mut retention_interests: Vec<MantleRetentionInterest>,
+    ) -> Result<Self, MantleError> {
+        exported_slots.sort_by(|a, b| a.abi_id.cmp(&b.abi_id));
+        castore_roots.sort();
+        output_roots.sort();
+        retention_interests.sort_by(|a, b| a.abi_id.cmp(&b.abi_id));
+
+        let mut export = Self {
+            schema: MANTLE_CRUNCH_BRIDGE_EXPORT_SCHEMA.to_string(),
+            store_identity,
+            logical_prefix,
+            backend,
+            exported_slots,
+            castore_roots,
+            output_roots,
+            retention_interests,
+            export_blake3: String::new(),
+        };
+        let digest = export.compute_export_blake3()?;
+        export.export_blake3 = digest.to_hex();
+        export.validate()?;
+        Ok(export)
+    }
+
+    /// Compute the canonical BLAKE3 digest over EVERY field (exhaustive destructuring, zero `..`).
+    pub fn compute_export_blake3(&self) -> Result<Blake3Hex32, MantleError> {
+        let Self {
+            schema,
+            store_identity,
+            logical_prefix,
+            backend,
+            exported_slots,
+            castore_roots,
+            output_roots,
+            retention_interests,
+            export_blake3: _,
+        } = self;
+
+        let MantleStoreIdentityRecord {
+            schema: id_schema,
+            logical_prefix: id_prefix,
+            trust_policy_id: id_trust,
+            backend: id_backend,
+        } = store_identity;
+
+        let mut h = blake3::Hasher::new();
+        h.update(MANTLE_CRUNCH_BRIDGE_DIGEST_DOMAIN);
+        hash_len_prefixed_str(&mut h, schema)?;
+        hash_len_prefixed_str(&mut h, id_schema)?;
+        hash_len_prefixed_str(&mut h, id_prefix)?;
+        hash_len_prefixed_str(&mut h, id_trust)?;
+        match id_backend {
+            Some(b) => {
+                h.update(&[1u8]);
+                hash_len_prefixed_str(&mut h, b)?;
+            }
+            None => {
+                h.update(&[0u8]);
+            }
+        }
+        hash_len_prefixed_str(&mut h, logical_prefix)?;
+        hash_len_prefixed_str(&mut h, backend.as_str())?;
+
+        hash_count(&mut h, exported_slots.len())?;
+        for slot in exported_slots {
+            let slot_bytes = slot.to_canonical_json_bytes()?;
+            hash_len_prefixed_bytes(&mut h, &slot_bytes)?;
+        }
+
+        hash_count(&mut h, castore_roots.len())?;
+        for root in castore_roots {
+            hash_len_prefixed_str(&mut h, root)?;
+        }
+
+        hash_count(&mut h, output_roots.len())?;
+        for root in output_roots {
+            hash_len_prefixed_str(&mut h, root)?;
+        }
+
+        hash_count(&mut h, retention_interests.len())?;
+        for interest in retention_interests {
+            let interest_bytes = interest.to_canonical_json_bytes()?;
+            hash_len_prefixed_bytes(&mut h, &interest_bytes)?;
+        }
+
+        Ok(Blake3Hex32::from_bytes(*h.finalize().as_bytes()))
+    }
+
+    /// Validate schema, store identity, bounds, cross-references, and `export_blake3`
+    /// (exhaustive destructuring, zero `..` wildcards).
+    pub fn validate(&self) -> Result<(), MantleError> {
+        let Self {
+            schema,
+            store_identity,
+            logical_prefix,
+            backend,
+            exported_slots,
+            castore_roots,
+            output_roots,
+            retention_interests,
+            export_blake3,
+        } = self;
+
+        if schema != MANTLE_CRUNCH_BRIDGE_EXPORT_SCHEMA {
+            return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                "unsupported crunch bridge export schema `{schema}` (expected `{MANTLE_CRUNCH_BRIDGE_EXPORT_SCHEMA}`)"
+            )));
+        }
+        let _ = validate_mantle_store_identity(
+            Some(store_identity),
+            *backend,
+            logical_prefix,
+            &store_identity.trust_policy_id,
+        )?;
+        if exported_slots.len() > MAX_BRIDGE_EXPORT_SLOTS {
+            return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                "exported_slots count {} exceeds maximum {MAX_BRIDGE_EXPORT_SLOTS}",
+                exported_slots.len()
+            )));
+        }
+        if castore_roots.len() > MAX_BRIDGE_EXPORT_ROOTS {
+            return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                "castore_roots count {} exceeds maximum {MAX_BRIDGE_EXPORT_ROOTS}",
+                castore_roots.len()
+            )));
+        }
+        if output_roots.len() > MAX_BRIDGE_EXPORT_ROOTS {
+            return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                "output_roots count {} exceeds maximum {MAX_BRIDGE_EXPORT_ROOTS}",
+                output_roots.len()
+            )));
+        }
+        if retention_interests.len() > MAX_BRIDGE_EXPORT_SLOTS {
+            return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                "retention_interests count {} exceeds maximum {MAX_BRIDGE_EXPORT_SLOTS}",
+                retention_interests.len()
+            )));
+        }
+
+        let mut castore_set: BTreeSet<&str> = BTreeSet::new();
+        for root in castore_roots {
+            let _ = parse_mantle_castore_root_name(root)?;
+            if !castore_set.insert(root.as_str()) {
+                return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                    "duplicate castore root `{root}` in bridge export"
+                )));
+            }
+        }
+
+        let mut output_set: BTreeSet<&str> = BTreeSet::new();
+        for root in output_roots {
+            let _ = parse_mantle_output_root_name(root)?;
+            if !output_set.insert(root.as_str()) {
+                return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                    "duplicate output root `{root}` in bridge export"
+                )));
+            }
+        }
+
+        let mut seen_slot_abis: BTreeSet<&str> = BTreeSet::new();
+        for slot in exported_slots {
+            slot.validate()?;
+            if !seen_slot_abis.insert(slot.abi_id.as_str()) {
+                return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                    "duplicate exported slot abi_id `{}`",
+                    slot.abi_id
+                )));
+            }
+            if !castore_set.contains(slot.artifact_castore_root.as_str()) {
+                return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                    "exported slot `{}` references castore root `{}` absent from castore_roots",
+                    slot.abi_id, slot.artifact_castore_root
+                )));
+            }
+        }
+
+        let mut seen_interest_abis: BTreeSet<&str> = BTreeSet::new();
+        for interest in retention_interests {
+            interest.validate()?;
+            if !seen_interest_abis.insert(interest.abi_id.as_str()) {
+                return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                    "duplicate retention interest abi_id `{}`",
+                    interest.abi_id
+                )));
+            }
+            for pinned in &interest.pinned_roots {
+                if !castore_set.contains(pinned.as_str()) && !output_set.contains(pinned.as_str()) {
+                    return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                        "retention interest `{}` pins root `{pinned}` absent from bridge export",
+                        interest.abi_id
+                    )));
+                }
+            }
+        }
+
+        let declared = Blake3Hex32::parse_hex(export_blake3).map_err(|err| {
+            MantleError::CasitaEnvelopeInvalid(format!("invalid export_blake3: {err}"))
+        })?;
+        let expected = self.compute_export_blake3()?;
+        if declared != expected {
+            return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                "bridge export_blake3 mismatch: declared {}, computed {}",
+                declared.to_hex(),
+                expected.to_hex()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Validate and serialize canonically as pretty JSON bytes.
+    pub fn to_canonical_json_bytes(&self) -> Result<Vec<u8>, MantleError> {
+        self.validate()?;
+        let bytes = serde_json::to_vec_pretty(self).map_err(|err| {
+            MantleError::CasitaEnvelopeInvalid(format!("serialize bridge export: {err}"))
+        })?;
+        if bytes.len() > MAX_BRIDGE_EXPORT_BYTES {
+            return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                "serialized bridge export size {} exceeds maximum {MAX_BRIDGE_EXPORT_BYTES}",
+                bytes.len()
+            )));
+        }
+        Ok(bytes)
+    }
+
+    /// Parse and strictly validate from JSON bytes (rejects duplicate keys and unknown fields).
+    pub fn from_json_bytes(raw: &[u8]) -> Result<Self, MantleError> {
+        if raw.len() > MAX_BRIDGE_EXPORT_BYTES {
+            return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                "bridge export size {} exceeds maximum {MAX_BRIDGE_EXPORT_BYTES}",
+                raw.len()
+            )));
+        }
+        reject_duplicate_json_keys(raw)
+            .map_err(|err| MantleError::CasitaEnvelopeInvalid(err.to_string()))?;
+        let parsed: Self = serde_json::from_slice(raw).map_err(|err| {
+            MantleError::CasitaEnvelopeInvalid(format!("parse bridge export: {err}"))
+        })?;
+        parsed.validate()?;
+        Ok(parsed)
+    }
+}
+
+fn hash_count(h: &mut blake3::Hasher, count: usize) -> Result<(), MantleError> {
+    let n = u64::try_from(count).map_err(|_| {
+        MantleError::CasitaEnvelopeInvalid("collection length exceeds u64".to_string())
+    })?;
+    h.update(&n.to_le_bytes());
+    Ok(())
+}
+
+fn hash_len_prefixed_bytes(h: &mut blake3::Hasher, bytes: &[u8]) -> Result<(), MantleError> {
+    hash_count(h, bytes.len())?;
+    h.update(bytes);
+    Ok(())
+}
+
+fn hash_len_prefixed_str(h: &mut blake3::Hasher, s: &str) -> Result<(), MantleError> {
+    hash_len_prefixed_bytes(h, s.as_bytes())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1998,5 +2731,97 @@ mod tests {
         )
         .expect("reassemble a");
         assert_eq!(raw_a, export_a);
+    }
+
+    #[test]
+    fn active_slot_metadata_and_crunch_bridge_export_nostd_roundtrip_and_tamper() {
+        let abi = AbiId::from_digest(Blake3Hex32::of_bytes(b"nostd-abi"));
+        let contract = ContractId::from_digest(Blake3Hex32::of_bytes(b"nostd-contract"));
+        let spec = SpecId::from_digest(Blake3Hex32::of_bytes(b"nostd-spec"));
+        let art_bytes = b"\x90\xc3";
+        let art_digest = Blake3Hex32::of_bytes(art_bytes);
+        let node = MantleCastoreNode {
+            payload_blake3: art_digest.clone(),
+            size: art_bytes.len() as u64,
+            executable: true,
+            kind: MantlePayloadKind::ArtifactBytes,
+        };
+        let (art_root, _) = node.castore_root_name();
+        let receipt_digest = Blake3Hex32::of_bytes(b"nostd-receipt");
+
+        let meta = MantleActiveSlotMetadata {
+            schema: MANTLE_ACTIVE_SLOT_META_SCHEMA.to_string(),
+            abi_id: abi.to_hex(),
+            contract_id: contract.to_hex(),
+            spec_id: spec.to_hex(),
+            artifact_blake3: art_digest.to_hex(),
+            bundle_blake3: Blake3Hex32::of_bytes(b"nostd-bundle").to_hex(),
+            artifact_castore_root: art_root.clone(),
+            step_bound_unit: ResourceUnit::InclusiveNativeInstructions.as_str().to_string(),
+            step_bound_accounting_rule: AccountingRule::InclusiveNativeInsnCount
+                .as_str()
+                .to_string(),
+            step_bound_domain: MantleInputDomain {
+                name: "const".to_string(),
+                params: BTreeMap::new(),
+            },
+            step_bound_expr_json: BoundExpr::Const(42).to_canonical_json(),
+            proven_step_bound_at_min: 42,
+            proven_stack_bytes: 64,
+            execution_model: ExecutionModel::X86_64StoreWorld.label().to_string(),
+            slot_receipt_blake3: receipt_digest.to_hex(),
+        };
+        let meta_bytes = meta.to_canonical_json_bytes().expect("serialize meta");
+        assert_eq!(
+            MantleActiveSlotMetadata::from_json_bytes(&meta_bytes).expect("parse meta"),
+            meta
+        );
+
+        let mut bad_meta = meta.clone();
+        bad_meta.proven_step_bound_at_min = 41;
+        assert!(bad_meta
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .starts_with("casita-envelope-invalid: "));
+
+        let id = MantleStoreIdentityRecord::new_v2(
+            MantleStoreBackend::Casita,
+            "/crunch/store",
+            "trust-v1",
+        )
+        .expect("id");
+        let interest = MantleRetentionInterest {
+            schema_version: MANTLE_INTEREST_SCHEMA_VERSION,
+            owner: "noble-runtime".to_string(),
+            logical_path: format!("/crunch/store/noble-slot-{}", abi.to_hex()),
+            reason: "active".to_string(),
+            pinned_roots: vec![art_root.clone()],
+            abi_id: abi.to_hex(),
+            slot_receipt_blake3: receipt_digest.to_hex(),
+        };
+        let export = MantleCrunchBridgeExport::build(
+            id,
+            "/crunch/store".to_string(),
+            MantleStoreBackend::Casita,
+            vec![meta],
+            vec![art_root],
+            Vec::new(),
+            vec![interest],
+        )
+        .expect("build bridge export");
+        let export_bytes = export.to_canonical_json_bytes().expect("serialize export");
+        assert_eq!(
+            MantleCrunchBridgeExport::from_json_bytes(&export_bytes).expect("parse export"),
+            export
+        );
+
+        let mut bad_export = export;
+        bad_export.export_blake3 = "00".repeat(32);
+        assert!(bad_export
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .starts_with("casita-envelope-invalid: "));
     }
 }

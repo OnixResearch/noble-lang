@@ -11,9 +11,10 @@
 //! is persisted to disk, committed to any local slot, or re-gossiped to peers.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use iroh::endpoint::presets;
 use iroh::{Endpoint, EndpointAddr, EndpointId};
@@ -60,6 +61,274 @@ pub const MAX_LEARNED_PEERS_PER_SENDER: usize = 8;
 pub const MAX_PEER_STRIKES_BEFORE_BACKOFF: u32 = 4;
 /// Hard cap on tracked per-peer strike/intake state records.
 pub const MAX_TRACKED_PEER_RECORDS: usize = 512;
+/// Default production per-peer message limit per rate-limiting window.
+pub const DEFAULT_PEER_QUOTA_MAX_MESSAGES: u32 = 128;
+/// Default production per-peer byte limit per rate-limiting window (8 MiB).
+pub const DEFAULT_PEER_QUOTA_MAX_BYTES: u64 = 8 * 1024 * 1024;
+/// Default production per-peer rate-limiting window length in seconds.
+pub const DEFAULT_PEER_QUOTA_WINDOW_SECS: u64 = 60;
+/// Default production maximum tracked peers in `PeerQuotaTracker`.
+pub const DEFAULT_PEER_QUOTA_MAX_TRACKED_PEERS: usize = MAX_TRACKED_PEER_RECORDS;
+
+/// Per-peer DoS rate-limiting and byte-volume quota policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeerQuotaPolicy {
+    pub max_messages_per_window: u32,
+    pub max_bytes_per_window: u64,
+    pub window_secs: u64,
+    pub max_tracked_peers: usize,
+}
+
+impl PeerQuotaPolicy {
+    /// Production default per-peer quota policy.
+    #[must_use]
+    pub const fn default_production() -> Self {
+        Self {
+            max_messages_per_window: DEFAULT_PEER_QUOTA_MAX_MESSAGES,
+            max_bytes_per_window: DEFAULT_PEER_QUOTA_MAX_BYTES,
+            window_secs: DEFAULT_PEER_QUOTA_WINDOW_SECS,
+            max_tracked_peers: DEFAULT_PEER_QUOTA_MAX_TRACKED_PEERS,
+        }
+    }
+
+    /// Strictly validate every quota bound (exhaustive destructuring, zero `..` wildcards).
+    pub fn validate(&self) -> Result<(), PeerQuotaRejection> {
+        let Self {
+            max_messages_per_window,
+            max_bytes_per_window,
+            window_secs,
+            max_tracked_peers,
+        } = *self;
+        if max_messages_per_window == 0 {
+            return Err(PeerQuotaRejection::InvalidPolicy(
+                "max_messages_per_window must be >= 1",
+            ));
+        }
+        if max_bytes_per_window == 0 {
+            return Err(PeerQuotaRejection::InvalidPolicy(
+                "max_bytes_per_window must be >= 1",
+            ));
+        }
+        if window_secs == 0 {
+            return Err(PeerQuotaRejection::InvalidPolicy(
+                "window_secs must be >= 1",
+            ));
+        }
+        if max_tracked_peers == 0 {
+            return Err(PeerQuotaRejection::InvalidPolicy(
+                "max_tracked_peers must be >= 1",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Closed fail-closed rejection reason from [`PeerQuotaTracker`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PeerQuotaRejection {
+    MessageLimitExceeded {
+        peer_id: EndpointId,
+        messages_in_window: u32,
+        max_messages_per_window: u32,
+    },
+    ByteLimitExceeded {
+        peer_id: EndpointId,
+        bytes_in_window: u64,
+        max_bytes_per_window: u64,
+    },
+    TrackedPeerCapacityExceeded {
+        peer_id: EndpointId,
+        max_tracked_peers: usize,
+    },
+    InvalidPolicy(&'static str),
+}
+
+impl fmt::Display for PeerQuotaRejection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MessageLimitExceeded {
+                peer_id,
+                messages_in_window,
+                max_messages_per_window,
+            } => write!(
+                f,
+                "peer {peer_id} exceeded message quota ({messages_in_window}/{max_messages_per_window} msgs/window)"
+            ),
+            Self::ByteLimitExceeded {
+                peer_id,
+                bytes_in_window,
+                max_bytes_per_window,
+            } => write!(
+                f,
+                "peer {peer_id} exceeded byte quota ({bytes_in_window}/{max_bytes_per_window} bytes/window)"
+            ),
+            Self::TrackedPeerCapacityExceeded {
+                peer_id,
+                max_tracked_peers,
+            } => write!(
+                f,
+                "peer {peer_id} rejected: tracked peer quota table full (max {max_tracked_peers})"
+            ),
+            Self::InvalidPolicy(msg) => write!(f, "invalid peer quota policy: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for PeerQuotaRejection {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PeerWindowUsage {
+    window_start_secs: u64,
+    messages: u32,
+    bytes: u64,
+}
+
+/// Pure deterministic FCIS per-peer DoS rate-limiting & byte-quota tracker.
+///
+/// Zero ambient wall-clock calls: callers supply explicit monotonic `now_secs: u64`.
+/// Tracks peers in a strictly bounded `BTreeMap` (`<= policy.max_tracked_peers`) and fails closed
+/// on floods or table exhaustion without evicting active rate-limited peers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerQuotaTracker {
+    policy: PeerQuotaPolicy,
+    peers: BTreeMap<EndpointId, PeerWindowUsage>,
+    rejections_total: u64,
+}
+
+impl PeerQuotaTracker {
+    /// Construct a validated bounded [`PeerQuotaTracker`].
+    pub fn new(policy: PeerQuotaPolicy) -> Result<Self, PeerQuotaRejection> {
+        policy.validate()?;
+        Ok(Self {
+            policy,
+            peers: BTreeMap::new(),
+            rejections_total: 0,
+        })
+    }
+
+    #[must_use]
+    pub const fn policy(&self) -> PeerQuotaPolicy {
+        self.policy
+    }
+
+    #[must_use]
+    pub fn tracked_peer_count(&self) -> usize {
+        self.peers.len()
+    }
+
+    #[must_use]
+    pub const fn rejections_total(&self) -> u64 {
+        self.rejections_total
+    }
+
+    /// Inspect current `(messages, bytes, window_start_secs)` recorded for `peer_id`.
+    #[must_use]
+    pub fn peer_usage(&self, peer_id: &EndpointId) -> Option<(u32, u64, u64)> {
+        self.peers
+            .get(peer_id)
+            .map(|u| (u.messages, u.bytes, u.window_start_secs))
+    }
+
+    /// Check and record one inbound message of `message_bytes` from `peer_id` at deterministic
+    /// monotonic timestamp `now_secs`. Fails closed and increments `rejections_total` on violation.
+    pub fn check_and_record(
+        &mut self,
+        peer_id: EndpointId,
+        message_bytes: u64,
+        now_secs: u64,
+    ) -> Result<(), PeerQuotaRejection> {
+        let PeerQuotaPolicy {
+            max_messages_per_window,
+            max_bytes_per_window,
+            window_secs,
+            max_tracked_peers,
+        } = self.policy;
+
+        if let Some(usage) = self.peers.get_mut(&peer_id) {
+            if now_secs.saturating_sub(usage.window_start_secs) >= window_secs {
+                usage.window_start_secs = now_secs;
+                usage.messages = 0;
+                usage.bytes = 0;
+            }
+            let Some(next_messages) = usage.messages.checked_add(1) else {
+                self.rejections_total = self.rejections_total.saturating_add(1);
+                return Err(PeerQuotaRejection::MessageLimitExceeded {
+                    peer_id,
+                    messages_in_window: usage.messages,
+                    max_messages_per_window,
+                });
+            };
+            if next_messages > max_messages_per_window {
+                self.rejections_total = self.rejections_total.saturating_add(1);
+                return Err(PeerQuotaRejection::MessageLimitExceeded {
+                    peer_id,
+                    messages_in_window: usage.messages,
+                    max_messages_per_window,
+                });
+            }
+            let Some(next_bytes) = usage.bytes.checked_add(message_bytes) else {
+                self.rejections_total = self.rejections_total.saturating_add(1);
+                return Err(PeerQuotaRejection::ByteLimitExceeded {
+                    peer_id,
+                    bytes_in_window: usage.bytes,
+                    max_bytes_per_window,
+                });
+            };
+            if next_bytes > max_bytes_per_window {
+                self.rejections_total = self.rejections_total.saturating_add(1);
+                return Err(PeerQuotaRejection::ByteLimitExceeded {
+                    peer_id,
+                    bytes_in_window: usage.bytes,
+                    max_bytes_per_window,
+                });
+            }
+            usage.messages = next_messages;
+            usage.bytes = next_bytes;
+            return Ok(());
+        }
+
+        // New peer: prune only expired windows first; NEVER evict active tracked peers.
+        if self.peers.len() >= max_tracked_peers {
+            self.peers
+                .retain(|_, st| now_secs.saturating_sub(st.window_start_secs) < window_secs);
+            if self.peers.len() >= max_tracked_peers {
+                self.rejections_total = self.rejections_total.saturating_add(1);
+                return Err(PeerQuotaRejection::TrackedPeerCapacityExceeded {
+                    peer_id,
+                    max_tracked_peers,
+                });
+            }
+        }
+
+        if 1 > max_messages_per_window {
+            self.rejections_total = self.rejections_total.saturating_add(1);
+            return Err(PeerQuotaRejection::MessageLimitExceeded {
+                peer_id,
+                messages_in_window: 0,
+                max_messages_per_window,
+            });
+        }
+        if message_bytes > max_bytes_per_window {
+            self.rejections_total = self.rejections_total.saturating_add(1);
+            return Err(PeerQuotaRejection::ByteLimitExceeded {
+                peer_id,
+                bytes_in_window: 0,
+                max_bytes_per_window,
+            });
+        }
+
+        self.peers.insert(
+            peer_id,
+            PeerWindowUsage {
+                window_start_secs: now_secs,
+                messages: 1,
+                bytes: message_bytes,
+            },
+        );
+        Ok(())
+    }
+}
 
 const GOSSIP_STATUS_OK: u8 = 0x00;
 const GOSSIP_STATUS_ERR: u8 = 0x01;
@@ -151,6 +420,7 @@ pub struct GossipMeshStats {
     pub announces_deduped: u64,
     pub slots_admitted_or_swapped: u64,
     pub quarantined_bundle_count: usize,
+    pub quota_rejections: u64,
 }
 
 /// Summary of one periodic gossip maintenance round.
@@ -227,6 +497,7 @@ struct MeshInnerState {
     in_flight_announces: BTreeSet<AnnounceDedupKey>,
     quarantined: BoundedKeySet<QuarantineKey>,
     peer_strikes: BoundedPeerMap<PeerStrikeRecord>,
+    peer_quota: PeerQuotaTracker,
     learned_peers_by_sender: BoundedPeerMap<usize>,
     backoff_epoch: u64,
     engine: WorldStoreSyncEngine,
@@ -319,6 +590,7 @@ pub struct GossipMeshNode {
     docs: DiskDocIndex,
     verifier: Arc<dyn AdmissionVerifierPort + Send + Sync>,
     state: Arc<Mutex<MeshInnerState>>,
+    started_at: Instant,
     conn_sem: Arc<Semaphore>,
     stream_sem: Arc<Semaphore>,
     verifier_sem: Arc<Semaphore>,
@@ -326,11 +598,24 @@ pub struct GossipMeshNode {
 
 impl GossipMeshNode {
     /// Open `--data-dir`, restore deterministic `node.key` + persisted blobs/docs/peers/slots,
-    /// and bind a real `iroh::Endpoint` serving BOTH `noble-world-store/v1` and `noble-world-gossip/v1`.
+    /// and bind a real `iroh::Endpoint` serving BOTH `noble-world-store/v1` and `noble-world-gossip/v1`
+    /// with the default production per-peer quota policy.
     pub async fn open_and_bind(
         config: GossipMeshConfig,
         verifier: Arc<dyn AdmissionVerifierPort + Send + Sync>,
     ) -> Result<(Self, SlotDirRecoveryReport), CoreError> {
+        Self::open_and_bind_with_quota(config, PeerQuotaPolicy::default_production(), verifier)
+            .await
+    }
+
+    /// Open `--data-dir` and bind a real `iroh::Endpoint` with an explicit [`PeerQuotaPolicy`].
+    pub async fn open_and_bind_with_quota(
+        config: GossipMeshConfig,
+        quota_policy: PeerQuotaPolicy,
+        verifier: Arc<dyn AdmissionVerifierPort + Send + Sync>,
+    ) -> Result<(Self, SlotDirRecoveryReport), CoreError> {
+        let peer_quota = PeerQuotaTracker::new(quota_policy)
+            .map_err(|err| CoreError::Transport(err.to_string()))?;
         let GossipMeshConfig {
             data_dir,
             subscribed_abis,
@@ -379,6 +664,7 @@ impl GossipMeshNode {
             in_flight_announces: BTreeSet::new(),
             quarantined: BoundedKeySet::new(MAX_GOSSIP_INV_ENTRIES),
             peer_strikes: BoundedPeerMap::new(MAX_TRACKED_PEER_RECORDS),
+            peer_quota,
             learned_peers_by_sender: BoundedPeerMap::new(MAX_TRACKED_PEER_RECORDS),
             backoff_epoch: 0,
             engine,
@@ -399,6 +685,7 @@ impl GossipMeshNode {
                 docs,
                 verifier,
                 state,
+                started_at: Instant::now(),
                 conn_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_QUIC_CONNS)),
                 stream_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_QUIC_STREAMS)),
                 verifier_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_VERIFIER_JOBS)),
@@ -498,7 +785,17 @@ impl GossipMeshNode {
             announces_deduped: guard.announces_deduped,
             slots_admitted_or_swapped: guard.slots_admitted_or_swapped,
             quarantined_bundle_count: guard.quarantined.len(),
+            quota_rejections: guard.peer_quota.rejections_total(),
         })
+    }
+
+    /// Return total inbound gossip messages rejected by per-peer DoS quota enforcement.
+    pub fn quota_rejections(&self) -> Result<u64, CoreError> {
+        let guard = self
+            .state
+            .lock()
+            .map_err(|_| CoreError::Transport("mesh state lock poisoned".to_string()))?;
+        Ok(guard.peer_quota.rejections_total())
     }
 
     /// Run pinned-slot garbage collection on this node's persistent data directory.
@@ -627,6 +924,7 @@ impl GossipMeshNode {
                     in_flight_announces: _,
                     quarantined: _,
                     peer_strikes: _,
+                    peer_quota: _,
                     learned_peers_by_sender: _,
                     backoff_epoch: _,
                     engine,
@@ -836,6 +1134,23 @@ impl GossipMeshNode {
         if req_len > MAX_GOSSIP_FRAME_BYTES {
             self.record_strike_only(remote_id);
             return write_frame(send, GOSSIP_STATUS_ERR, b"gossip frame exceeds cap").await;
+        }
+        let frame_bytes = u64::try_from(req_len)
+            .unwrap_or(u64::MAX)
+            .saturating_add(4);
+        let now_secs = self.started_at.elapsed().as_secs();
+        let quota_res = {
+            let mut guard = self
+                .state
+                .lock()
+                .map_err(|_| CoreError::Transport("mesh state lock poisoned".to_string()))?;
+            guard
+                .peer_quota
+                .check_and_record(remote_id, frame_bytes, now_secs)
+        };
+        if let Err(rej) = quota_res {
+            let err_msg = format!("peer quota exceeded: {rej}");
+            return write_frame(send, GOSSIP_STATUS_ERR, err_msg.as_bytes()).await;
         }
         let mut req_buf = vec![0u8; req_len];
         tokio::time::timeout(GOSSIP_RPC_TIMEOUT, recv.read_exact(&mut req_buf))
@@ -1230,6 +1545,7 @@ impl GossipMeshNode {
                     in_flight_announces: _,
                     quarantined: _,
                     peer_strikes: _,
+                    peer_quota: _,
                     learned_peers_by_sender: _,
                     backoff_epoch: _,
                     engine,
@@ -1871,6 +2187,178 @@ mod tests {
         attacker_task.abort();
         victim.close().await;
         attacker.close().await;
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn peer_quota_tracker_enforces_message_byte_capacity_and_window_reset() {
+        // Invalid policies fail closed.
+        for bad in [
+            PeerQuotaPolicy {
+                max_messages_per_window: 0,
+                max_bytes_per_window: 1024,
+                window_secs: 10,
+                max_tracked_peers: 4,
+            },
+            PeerQuotaPolicy {
+                max_messages_per_window: 2,
+                max_bytes_per_window: 0,
+                window_secs: 10,
+                max_tracked_peers: 4,
+            },
+            PeerQuotaPolicy {
+                max_messages_per_window: 2,
+                max_bytes_per_window: 1024,
+                window_secs: 0,
+                max_tracked_peers: 4,
+            },
+            PeerQuotaPolicy {
+                max_messages_per_window: 2,
+                max_bytes_per_window: 1024,
+                window_secs: 10,
+                max_tracked_peers: 0,
+            },
+        ] {
+            assert!(matches!(
+                PeerQuotaTracker::new(bad),
+                Err(PeerQuotaRejection::InvalidPolicy(_))
+            ));
+        }
+
+        let policy = PeerQuotaPolicy {
+            max_messages_per_window: 3,
+            max_bytes_per_window: 500,
+            window_secs: 30,
+            max_tracked_peers: 2,
+        };
+        let mut tracker = PeerQuotaTracker::new(policy).expect("valid policy");
+        let peer_a = iroh::SecretKey::generate().public();
+        let peer_b = iroh::SecretKey::generate().public();
+        let peer_c = iroh::SecretKey::generate().public();
+
+        // Positive path: 3 messages within byte limit accepted.
+        assert_eq!(tracker.check_and_record(peer_a, 100, 10), Ok(()));
+        assert_eq!(tracker.check_and_record(peer_a, 100, 15), Ok(()));
+        assert_eq!(tracker.check_and_record(peer_a, 100, 20), Ok(()));
+        assert_eq!(tracker.peer_usage(&peer_a), Some((3, 300, 10)));
+        assert_eq!(tracker.rejections_total(), 0);
+
+        // 4th message in same window rejected fail-closed.
+        assert_eq!(
+            tracker.check_and_record(peer_a, 50, 25),
+            Err(PeerQuotaRejection::MessageLimitExceeded {
+                peer_id: peer_a,
+                messages_in_window: 3,
+                max_messages_per_window: 3,
+            })
+        );
+        assert_eq!(tracker.rejections_total(), 1);
+
+        // Byte flood on peer_b rejected fail-closed.
+        assert_eq!(tracker.check_and_record(peer_b, 350, 12), Ok(()));
+        assert_eq!(
+            tracker.check_and_record(peer_b, 200, 13),
+            Err(PeerQuotaRejection::ByteLimitExceeded {
+                peer_id: peer_b,
+                bytes_in_window: 350,
+                max_bytes_per_window: 500,
+            })
+        );
+        assert_eq!(tracker.rejections_total(), 2);
+
+        // Bounded BTreeMap capacity: peer_a and peer_b are active -> peer_c fails closed without evicting active peers!
+        assert_eq!(tracker.tracked_peer_count(), 2);
+        assert_eq!(
+            tracker.check_and_record(peer_c, 64, 25),
+            Err(PeerQuotaRejection::TrackedPeerCapacityExceeded {
+                peer_id: peer_c,
+                max_tracked_peers: 2,
+            })
+        );
+        assert_eq!(tracker.rejections_total(), 3);
+        assert_eq!(tracker.tracked_peer_count(), 2);
+
+        // Deterministic window reset: at t=40 (10 + 30), peer_a's window resets and succeeds again.
+        assert_eq!(tracker.check_and_record(peer_a, 120, 40), Ok(()));
+        assert_eq!(tracker.peer_usage(&peer_a), Some((1, 120, 40)));
+
+        // At t=42 (12 + 30), peer_b's window is expired so peer_c prunes peer_b and is admitted cleanly.
+        assert_eq!(tracker.check_and_record(peer_c, 64, 42), Ok(()));
+        assert_eq!(tracker.tracked_peer_count(), 2);
+        assert_eq!(tracker.peer_usage(&peer_b), None);
+        assert_eq!(tracker.peer_usage(&peer_c), Some((1, 64, 42)));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn gossip_mesh_node_rejects_flood_via_peer_quota_policy() {
+        let seq = MESH_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let work = std::env::temp_dir().join(format!(
+            "noble-iroh-mesh-quota-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&work);
+        let verifier: Arc<dyn AdmissionVerifierPort + Send + Sync> = Arc::new(RejectAllVerifier);
+
+        let tight_policy = PeerQuotaPolicy {
+            max_messages_per_window: 2,
+            max_bytes_per_window: 1024 * 1024,
+            window_secs: 60,
+            max_tracked_peers: 8,
+        };
+        let (victim, _) = GossipMeshNode::open_and_bind_with_quota(
+            GossipMeshConfig {
+                data_dir: work.join("victim"),
+                subscribed_abis: Vec::new(),
+                seed_peers: Vec::new(),
+                peer_exchange: PeerExchangePolicy::DirectPeersOnly,
+            },
+            tight_policy,
+            Arc::clone(&verifier),
+        )
+        .await
+        .unwrap();
+        let victim_task = victim.spawn_accept_loop();
+
+        let (sender, _) = GossipMeshNode::open_and_bind(
+            GossipMeshConfig {
+                data_dir: work.join("sender"),
+                subscribed_abis: Vec::new(),
+                seed_peers: vec![victim.endpoint_addr()],
+                peer_exchange: PeerExchangePolicy::DirectPeersOnly,
+            },
+            Arc::clone(&verifier),
+        )
+        .await
+        .unwrap();
+
+        let hello = GossipWireMessage::GossipHello {
+            sender_addr: sender.endpoint_addr(),
+            known_peers: Vec::new(),
+            subscribed_abis: Vec::new(),
+        };
+        // First 2 messages succeed within quota.
+        send_gossip_message(sender.endpoint(), victim.endpoint_addr(), &hello)
+            .await
+            .expect("msg 1 within quota");
+        send_gossip_message(sender.endpoint(), victim.endpoint_addr(), &hello)
+            .await
+            .expect("msg 2 within quota");
+        assert_eq!(victim.quota_rejections().unwrap(), 0);
+
+        // 3rd message in same window is rejected fail-closed by PeerQuotaTracker!
+        let err = send_gossip_message(sender.endpoint(), victim.endpoint_addr(), &hello)
+            .await
+            .expect_err("msg 3 must fail closed on peer quota");
+        assert!(
+            err.to_string().contains("peer quota exceeded"),
+            "expected peer quota exceeded, got: {err}"
+        );
+        assert_eq!(victim.quota_rejections().unwrap(), 1);
+        assert_eq!(victim.stats().unwrap().quota_rejections, 1);
+
+        victim_task.abort();
+        victim.close().await;
+        sender.close().await;
         let _ = fs::remove_dir_all(&work);
     }
 }

@@ -11,19 +11,20 @@ use noble_store_core::core::{
     AbiId, AdmissionReceipt, AdmissionVerdict, AdmissionVerifierPort, Blake3Hex32,
     CalleeBindingParams, CalleeBindingRecord, CertifiedCheckerMetadata, ContractEntry,
     ContractEntryParams, ContractId, ImplBundle, ImplBundleParams, IsaTarget, PeakStackBinding,
-    ProofContextId, SelectionBasis, SlotSelectionPolicy, SpecId, SwImportIdHex, TextHash,
-    TransitiveDepBinding, VerifiedImplSlot,
+    PreferenceDecision, ProofContextId, SelectionBasis, SlotSelectionPolicy, SpecId, SwImportIdHex,
+    TextHash, TransitiveDepBinding, VerifiedImplSlot, E_STORE_CONTRACT_OR_ABI_MISMATCH,
 };
 use noble_store_core::mantle_adapter::{MantleFsStore, MantleStoreConfig};
 use noble_store_core::mantle_compat::{
-    chunk_option_b_export, mantle_output_root_name, parse_mantle_castore_root_name,
-    parse_mantle_output_root_name, parse_mantle_trust_policy_bytes,
+    chunk_option_b_export, compare_candidate_against_persisted_incumbent, mantle_output_root_name,
+    parse_mantle_castore_root_name, parse_mantle_output_root_name, parse_mantle_trust_policy_bytes,
     plan_casita_publication_batches, reassemble_option_b_export, validate_mantle_store_identity,
-    validate_single_atomic_batch, CasitaBatchPlanner, MantleCastoreNode, MantleCustodyAttestation,
-    MantleOutputPathInfo, MantlePayloadKind, MantleRootChange, MantleStoreBackend,
-    MantleStoreIdentityRecord,
-    MANTLE_CASITA_MAX_ROOT_CHANGES, MANTLE_MAX_TRUST_FILE_BYTES, MANTLE_STORE_IDENTITY_FILE_NAME,
-    MANTLE_STORE_STATE_SCHEMA_V1, MANTLE_TRUST_FILE_NAME,
+    validate_single_atomic_batch, CasitaBatchPlanner, MantleCastoreNode, MantleCrunchBridgeExport,
+    MantleCustodyAttestation, MantleOutputPathInfo, MantlePayloadKind, MantleRootChange,
+    MantleStoreBackend, MantleStoreIdentityRecord, MANTLE_ACTIVE_SLOT_META_SCHEMA,
+    MANTLE_CASITA_MAX_ROOT_CHANGES, MANTLE_CRUNCH_BRIDGE_EXPORT_SCHEMA,
+    MANTLE_MAX_TRUST_FILE_BYTES, MANTLE_STORE_IDENTITY_FILE_NAME, MANTLE_STORE_STATE_SCHEMA_V1,
+    MANTLE_TRUST_FILE_NAME,
 };
 use noble_store_core::storage_port::{SlotStoragePort, ZeroTrustSlotController};
 use noble_verify_core::evidence::{
@@ -1064,4 +1065,349 @@ fn mantle_signed_but_unproved_artifact_is_refused_for_execution_admission() {
         VerifiedImplSlot::admit;
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cross_restart_active_slot_reload_incumbent_preference_and_tamper_controls() {
+    for backend in [MantleStoreBackend::Snix, MantleStoreBackend::Casita] {
+        let dir = fresh_temp_dir(&format!("reopen-incumbent-{}", backend.as_str()));
+        if backend == MantleStoreBackend::Casita {
+            provision_casita_trust_file(&dir);
+        }
+
+        let spec_id = SpecId::from_digest(Blake3Hex32::of_bytes(b"reopen-spec"));
+        let contract_id = ContractId::from_digest(Blake3Hex32::of_bytes(b"reopen-contract"));
+        let abi_id = AbiId::from_digest(Blake3Hex32::of_bytes(b"reopen-abi"));
+
+        let v1_bundle = ImplBundle::build(ImplBundleParams {
+            spec_id: spec_id.clone(),
+            contract_id: contract_id.clone(),
+            abi_id: abi_id.clone(),
+            isa_required: IsaTarget::X86_64Baseline,
+            claimed_step_bound: 48,
+            claimed_stack_bytes: 96,
+            artifact_bytes: vec![0x90u8, 0x90, 0xc3, 0x90],
+            witness_payload: "reopen-v1".to_string(),
+        })
+        .expect("v1 bundle");
+        let v1_art = v1_bundle.artifact_blake3().clone();
+        let v1_receipt = mint_verified_receipt(&v1_bundle, 48, 96, Vec::new());
+        let v1_slot = VerifiedImplSlot::admit(v1_bundle, v1_receipt, None).expect("admit v1");
+
+        {
+            let mut store =
+                MantleFsStore::open(default_config(dir.clone(), backend)).expect("open store");
+            store.commit_slot_atomic(v1_slot).expect("commit v1");
+        }
+
+        // Reopen fresh store instance across simulated process restart!
+        let reopened =
+            MantleFsStore::open(default_config(dir.clone(), backend)).expect("reopen store");
+        let incumbent = reopened
+            .read_persisted_active_slot_meta(&abi_id)
+            .expect("read persisted active slot meta")
+            .expect("persisted active slot meta present");
+        assert_eq!(incumbent.schema, MANTLE_ACTIVE_SLOT_META_SCHEMA);
+        assert_eq!(incumbent.abi_id, abi_id.to_hex());
+        assert_eq!(incumbent.contract_id, contract_id.to_hex());
+        assert_eq!(incumbent.spec_id, spec_id.to_hex());
+        assert_eq!(incumbent.artifact_blake3, v1_art.to_hex());
+        assert_eq!(incumbent.proven_step_bound_at_min, 48);
+        assert_eq!(incumbent.proven_stack_bytes, 96);
+        assert_eq!(incumbent.execution_model, "x86_64_store_world");
+
+        // 1. Looser candidate (steps=120) must NEVER clobber tighter incumbent (steps=48).
+        let looser_bundle = ImplBundle::build(ImplBundleParams {
+            spec_id: spec_id.clone(),
+            contract_id: contract_id.clone(),
+            abi_id: abi_id.clone(),
+            isa_required: IsaTarget::X86_64Baseline,
+            claimed_step_bound: 120,
+            claimed_stack_bytes: 64,
+            artifact_bytes: vec![0x31u8, 0xc0, 0xc3],
+            witness_payload: "reopen-looser".to_string(),
+        })
+        .expect("looser bundle");
+        let looser_receipt = mint_verified_receipt(&looser_bundle, 120, 64, Vec::new());
+        let looser_slot =
+            VerifiedImplSlot::admit(looser_bundle, looser_receipt, None).expect("admit looser");
+        assert_eq!(
+            compare_candidate_against_persisted_incumbent(&incumbent, &looser_slot)
+                .expect("compare looser"),
+            PreferenceDecision::RetainCurrent
+        );
+
+        // 2. Equal steps (48) with strictly tighter stack (64 < 96) is preferred.
+        let tighter_stack_bundle = ImplBundle::build(ImplBundleParams {
+            spec_id: spec_id.clone(),
+            contract_id: contract_id.clone(),
+            abi_id: abi_id.clone(),
+            isa_required: IsaTarget::X86_64Baseline,
+            claimed_step_bound: 48,
+            claimed_stack_bytes: 64,
+            artifact_bytes: vec![0xb8u8, 0x01, 0x00, 0x00, 0x00, 0xc3],
+            witness_payload: "reopen-tighter-stack".to_string(),
+        })
+        .expect("tighter stack bundle");
+        let tighter_stack_receipt =
+            mint_verified_receipt(&tighter_stack_bundle, 48, 64, Vec::new());
+        let tighter_stack_slot =
+            VerifiedImplSlot::admit(tighter_stack_bundle, tighter_stack_receipt, None)
+                .expect("admit tighter stack");
+        assert_eq!(
+            compare_candidate_against_persisted_incumbent(&incumbent, &tighter_stack_slot)
+                .expect("compare tighter stack"),
+            PreferenceDecision::PreferCandidate(SelectionBasis::ProvenStackBoundStrictlyTighter)
+        );
+
+        // 3. Strictly tighter step bound (32 < 48) is preferred.
+        let tighter_step_bundle = ImplBundle::build(ImplBundleParams {
+            spec_id: spec_id.clone(),
+            contract_id: contract_id.clone(),
+            abi_id: abi_id.clone(),
+            isa_required: IsaTarget::X86_64Avx2,
+            claimed_step_bound: 32,
+            claimed_stack_bytes: 128,
+            artifact_bytes: vec![0xc3u8; 8],
+            witness_payload: "reopen-tighter-step".to_string(),
+        })
+        .expect("tighter step bundle");
+        let tighter_step_receipt =
+            mint_verified_receipt(&tighter_step_bundle, 32, 128, Vec::new());
+        let tighter_step_slot =
+            VerifiedImplSlot::admit(tighter_step_bundle, tighter_step_receipt, None)
+                .expect("admit tighter step");
+        assert_eq!(
+            compare_candidate_against_persisted_incumbent(&incumbent, &tighter_step_slot)
+                .expect("compare tighter step"),
+            PreferenceDecision::PreferCandidate(SelectionBasis::ProvenStepBoundStrictlyTighter)
+        );
+
+        // 4. Mismatched contract_id fails closed with E_STORE_CONTRACT_OR_ABI_MISMATCH.
+        let other_contract = ContractId::from_digest(Blake3Hex32::of_bytes(b"other-contract"));
+        let wrong_contract_bundle = ImplBundle::build(ImplBundleParams {
+            spec_id: spec_id.clone(),
+            contract_id: other_contract,
+            abi_id: abi_id.clone(),
+            isa_required: IsaTarget::X86_64Baseline,
+            claimed_step_bound: 16,
+            claimed_stack_bytes: 32,
+            artifact_bytes: vec![0xc3u8; 4],
+            witness_payload: "reopen-wrong-contract".to_string(),
+        })
+        .expect("wrong contract bundle");
+        let wrong_contract_receipt =
+            mint_verified_receipt(&wrong_contract_bundle, 16, 32, Vec::new());
+        let wrong_contract_slot =
+            VerifiedImplSlot::admit(wrong_contract_bundle, wrong_contract_receipt, None)
+                .expect("admit wrong contract");
+        let contract_err =
+            compare_candidate_against_persisted_incumbent(&incumbent, &wrong_contract_slot)
+                .expect_err("contract mismatch must fail closed");
+        assert!(
+            contract_err
+                .to_string()
+                .contains(E_STORE_CONTRACT_OR_ABI_MISMATCH),
+            "{contract_err}"
+        );
+
+        // 5. Negative control: 1-bit tamper in retention-interests/<abi_id>.json fails with casita-envelope-invalid!
+        let interest_path = reopened
+            .retention_dir()
+            .join(format!("{}.json", abi_id.to_hex()));
+        let orig_interest = fs::read(&interest_path).expect("read retention interest");
+        let mut tampered_interest: serde_json::Value =
+            serde_json::from_slice(&orig_interest).expect("parse retention interest");
+        tampered_interest["slot_receipt_blake3"] = serde_json::Value::String("00".repeat(32));
+        fs::write(
+            &interest_path,
+            serde_json::to_vec(&tampered_interest).expect("serialize tampered interest"),
+        )
+        .expect("write tampered interest");
+        let err_interest = reopened
+            .read_persisted_active_slot_meta(&abi_id)
+            .expect_err("tampered retention-interests must fail closed");
+        assert!(
+            err_interest.to_string().contains("casita-envelope-invalid"),
+            "expected casita-envelope-invalid, got: {err_interest}"
+        );
+        fs::write(&interest_path, &orig_interest).expect("restore retention interest");
+
+        // 6. Negative control: 1-bit tamper on artifact castore envelope content fails with casita-envelope-invalid!
+        let art_root_digest =
+            parse_mantle_castore_root_name(&incumbent.artifact_castore_root).expect("parse root");
+        let content_path = reopened
+            .castore_dir()
+            .join(art_root_digest.to_hex())
+            .join("content");
+        let orig_content = fs::read(&content_path).expect("read artifact content");
+        let mut bad_content = orig_content.clone();
+        bad_content[0] ^= 0x01;
+        fs::write(&content_path, &bad_content).expect("tamper artifact content");
+        let err_art = reopened
+            .read_persisted_active_slot_meta(&abi_id)
+            .expect_err("1-bit artifact tamper must fail closed");
+        assert!(
+            err_art.to_string().contains("casita-envelope-invalid"),
+            "expected casita-envelope-invalid, got: {err_art}"
+        );
+        fs::write(&content_path, &orig_content).expect("restore artifact content");
+
+        // 7. Negative control: duplicate JSON key in active-meta/<abi_id>.json fails closed!
+        let meta_path = reopened
+            .active_meta_dir()
+            .join(format!("{}.json", abi_id.to_hex()));
+        let orig_meta = fs::read(&meta_path).expect("read active meta");
+        fs::write(&meta_path, b"{\"schema\":\"a\",\"schema\":\"b\"}").expect("write dup key meta");
+        let err_dup = reopened
+            .read_persisted_active_slot_meta(&abi_id)
+            .expect_err("duplicate JSON keys must fail closed");
+        assert!(
+            err_dup.to_string().contains("casita-envelope-invalid"),
+            "{err_dup}"
+        );
+        fs::write(&meta_path, &orig_meta).expect("restore active meta");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn crunch_bridge_export_verify_roundtrip_and_negative_controls() {
+    let dir = fresh_temp_dir("crunch-bridge");
+    provision_casita_trust_file(&dir);
+    let mut store =
+        MantleFsStore::open(default_config(dir.clone(), MantleStoreBackend::Casita))
+            .expect("open casita");
+
+    let spec_id = SpecId::from_digest(Blake3Hex32::of_bytes(b"bridge-spec"));
+    let contract_id = ContractId::from_digest(Blake3Hex32::of_bytes(b"bridge-contract"));
+    let abi_id = AbiId::from_digest(Blake3Hex32::of_bytes(b"bridge-abi"));
+    let contract = ContractEntry::build(ContractEntryParams {
+        spec_id: spec_id.clone(),
+        contract_id: contract_id.clone(),
+        abi_id: abi_id.clone(),
+        sw_import_id: SwImportIdHex::from_digest(Blake3Hex32::of_bytes(b"bridge-sw")),
+        proof_context_id: ProofContextId::from_digest(Blake3Hex32::of_bytes(b"bridge-ctx")),
+        isa_required: IsaTarget::X86_64Baseline,
+        max_stack_bytes: 256,
+        required_leakage_policy: None,
+    })
+    .expect("contract");
+    store.put_contract(&contract).expect("put contract");
+
+    let bundle = ImplBundle::build(ImplBundleParams {
+        spec_id,
+        contract_id,
+        abi_id: abi_id.clone(),
+        isa_required: IsaTarget::X86_64Baseline,
+        claimed_step_bound: 64,
+        claimed_stack_bytes: 128,
+        artifact_bytes: vec![0x90u8, 0x90, 0x90, 0xc3],
+        witness_payload: "bridge-witness".to_string(),
+    })
+    .expect("bundle");
+    let wire = bundle.to_wire_bytes().expect("wire");
+    let _ = store
+        .put_chunked_bundle_payload(
+            bundle.bundle_blake3(),
+            &wire,
+            MantlePayloadKind::ProofBaseChunk,
+        )
+        .expect("chunked bundle");
+    let receipt = mint_verified_receipt(&bundle, 64, 128, Vec::new());
+    let slot = VerifiedImplSlot::admit(bundle, receipt, None).expect("admit");
+    store.commit_slot_atomic(slot).expect("commit");
+
+    let digest20 = [0x33u8; 20];
+    let pathinfo = MantleOutputPathInfo::for_content(&digest20, b"bridge-out", Some("noble-cache-1"))
+        .expect("pathinfo")
+        .to_json_bytes()
+        .expect("pathinfo json");
+    let _ = store
+        .publish_output_envelope(&digest20, b"bridge-out", &pathinfo, Some("noble-cache-1"))
+        .expect("publish output");
+
+    // Export, serialize, parse back, and verify on a reopened store.
+    let export = store.export_crunch_bridge().expect("export crunch bridge");
+    assert_eq!(export.schema, MANTLE_CRUNCH_BRIDGE_EXPORT_SCHEMA);
+    assert_eq!(export.backend, MantleStoreBackend::Casita);
+    assert_eq!(export.exported_slots.len(), 1);
+    assert_eq!(export.retention_interests.len(), 1);
+    assert_eq!(export.output_roots.len(), 1);
+    assert!(export.castore_roots.len() >= 3);
+
+    let json_bytes = export
+        .to_canonical_json_bytes()
+        .expect("serialize bridge export");
+    let parsed =
+        MantleCrunchBridgeExport::from_json_bytes(&json_bytes).expect("parse bridge export");
+    assert_eq!(parsed, export);
+
+    let reopened =
+        MantleFsStore::open(default_config(dir.clone(), MantleStoreBackend::Casita))
+            .expect("reopen casita");
+    reopened
+        .verify_crunch_bridge_export(&parsed)
+        .expect("verify crunch bridge export");
+
+    // Negative control 1: tampered export_blake3 fails closed.
+    let mut bad_export = parsed.clone();
+    bad_export.export_blake3 = "ff".repeat(32);
+    let bad_digest_err = bad_export
+        .validate()
+        .expect_err("tampered export_blake3 must fail closed");
+    assert!(
+        bad_digest_err
+            .to_string()
+            .contains("casita-envelope-invalid"),
+        "{bad_digest_err}"
+    );
+
+    // Negative control 2: wrong backend store refuses export with store-backend-mismatch.
+    let snix_dir = fresh_temp_dir("crunch-bridge-snix");
+    let snix_store =
+        MantleFsStore::open(default_config(snix_dir.clone(), MantleStoreBackend::Snix))
+            .expect("open snix");
+    let backend_err = snix_store
+        .verify_crunch_bridge_export(&parsed)
+        .expect_err("snix store must reject casita bridge export");
+    assert!(
+        backend_err.to_string().contains("store-backend-mismatch"),
+        "{backend_err}"
+    );
+
+    // Negative control 3: 1-bit tamper on a persisted castore envelope fails BOTH export and verify!
+    let first_root = parse_mantle_castore_root_name(&parsed.castore_roots[0]).expect("parse root");
+    let content_path = reopened
+        .castore_dir()
+        .join(first_root.to_hex())
+        .join("content");
+    let orig_bytes = fs::read(&content_path).expect("read content");
+    let mut flipped = orig_bytes.clone();
+    flipped[0] ^= 0x01;
+    fs::write(&content_path, &flipped).expect("flip 1 bit");
+
+    let export_err = reopened
+        .export_crunch_bridge()
+        .expect_err("export must fail closed on tampered castore envelope");
+    assert!(
+        export_err.to_string().contains("casita-envelope-invalid"),
+        "{export_err}"
+    );
+    let verify_err = reopened
+        .verify_crunch_bridge_export(&parsed)
+        .expect_err("verify must fail closed on tampered castore envelope");
+    assert!(
+        verify_err.to_string().contains("casita-envelope-invalid"),
+        "{verify_err}"
+    );
+
+    fs::write(&content_path, &orig_bytes).expect("restore content");
+    reopened
+        .verify_crunch_bridge_export(&parsed)
+        .expect("verify succeeds after restoring content");
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&snix_dir);
 }

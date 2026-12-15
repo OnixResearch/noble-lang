@@ -48,15 +48,18 @@ use crate::fs_slot::{
 use crate::local_disk::{ensure_hardened_dir, reject_symlink_dest, write_file_atomic_nofollow};
 use crate::mantle_compat::{
     mantle_castore_root_name, mantle_output_root_name, parse_mantle_castore_root_name,
-    parse_mantle_trust_policy_bytes, plan_casita_publication_batches, reassemble_castore_chunks,
+    parse_mantle_output_root_name, parse_mantle_trust_policy_bytes,
+    plan_casita_publication_batches, reassemble_castore_chunks,
     split_into_castore_chunks_with_kind, validate_mantle_store_identity,
-    validate_single_atomic_batch, MantleCastoreIndexEntry, MantleCastoreNode,
-    MantleChunkedBlobManifest, MantleDiscoveryPort, MantleDiscoveryView, MantleError,
-    MantleIdentityValidationDecision, MantleOutputLookup, MantleOutputPathInfo, MantlePayloadKind,
-    MantleRetentionInterest, MantleRetentionPort, MantleRootChange, MantleRootRegistry,
-    MantleStoreBackend, MantleStoreIdentityRecord, MantleTrustPolicy, DEFAULT_CASTORE_CHUNK_BYTES,
-    MANTLE_CASTORE_ROOT_PREFIX, MANTLE_INTEREST_SCHEMA_VERSION, MANTLE_MAX_TRUST_FILE_BYTES,
+    validate_single_atomic_batch, MantleActiveSlotMetadata, MantleCastoreIndexEntry,
+    MantleCastoreNode, MantleChunkedBlobManifest, MantleCrunchBridgeExport, MantleDiscoveryPort,
+    MantleDiscoveryView, MantleError, MantleIdentityValidationDecision, MantleOutputLookup,
+    MantleOutputPathInfo, MantlePayloadKind, MantleRetentionInterest, MantleRetentionPort,
+    MantleRootChange, MantleRootRegistry, MantleStoreBackend, MantleStoreIdentityRecord,
+    MantleTrustPolicy, DEFAULT_CASTORE_CHUNK_BYTES, MANTLE_CASTORE_ROOT_PREFIX,
+    MANTLE_INTEREST_SCHEMA_VERSION, MANTLE_MAX_TRUST_FILE_BYTES, MANTLE_OUTPUT_ROOT_PREFIX,
     MANTLE_RETENTION_INTERESTS_DIR, MANTLE_STORE_IDENTITY_FILE_NAME, MANTLE_TRUST_FILE_NAME,
+    MAX_ACTIVE_SLOT_META_BYTES, MAX_BRIDGE_EXPORT_ROOTS, MAX_BRIDGE_EXPORT_SLOTS,
     MAX_CASTORE_NODE_BYTES, MAX_MANTLE_IDENTITY_BYTES, MAX_RETENTION_INTEREST_BYTES,
     MAX_RETENTION_OWNER_BYTES, MAX_RETENTION_PINNED_ROOTS,
 };
@@ -139,6 +142,7 @@ pub struct MantleFsStore {
     index_contracts_dir: PathBuf,
     index_blobs_dir: PathBuf,
     index_chunked_dir: PathBuf,
+    index_active_meta_dir: PathBuf,
     slots_dir: PathBuf,
     slot_layout: LinkedLayoutSpec,
     active_slots: BTreeMap<AbiId, VerifiedImplSlot>,
@@ -523,6 +527,7 @@ impl MantleFsStore {
         let index_contracts_dir = ensure_hardened_dir(&index_dir.join("contracts"))?;
         let index_blobs_dir = ensure_hardened_dir(&index_dir.join("blobs"))?;
         let index_chunked_dir = ensure_hardened_dir(&index_dir.join("chunked"))?;
+        let index_active_meta_dir = ensure_hardened_dir(&index_dir.join("active-meta"))?;
         let slots_dir = ensure_hardened_dir(&index_dir.join("slots"))?;
 
         // 4. Initialize `store-identity.json` (v2) with no-clobber (`create_new`) ONLY when absent.
@@ -580,6 +585,7 @@ impl MantleFsStore {
             index_contracts_dir,
             index_blobs_dir,
             index_chunked_dir,
+            index_active_meta_dir,
             slots_dir,
             slot_layout,
             active_slots: BTreeMap::new(),
@@ -620,6 +626,11 @@ impl MantleFsStore {
     #[must_use]
     pub fn slots_dir(&self) -> &Path {
         &self.slots_dir
+    }
+
+    #[must_use]
+    pub fn active_meta_dir(&self) -> &Path {
+        &self.index_active_meta_dir
     }
 
     /// Construct a read-only output lookup capability view.
@@ -1148,6 +1159,410 @@ impl MantleFsStore {
         }
     }
 
+    fn read_store_identity_record(&self) -> Result<MantleStoreIdentityRecord, StoreError> {
+        verify_existing_dir_no_symlinks(&self.state_dir)?;
+        let id_path = self.state_dir.join(MANTLE_STORE_IDENTITY_FILE_NAME);
+        let meta = fs::symlink_metadata(&id_path).map_err(|err| {
+            MantleError::StoreIdentityMismatch(format!("stat `{}`: {err}", id_path.display()))
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(MantleError::StoreIdentityMismatch(format!(
+                "`{}` must be a regular non-symlink file",
+                id_path.display()
+            ))
+            .into());
+        }
+        let raw =
+            read_regular_file_nofollow(&id_path, MAX_MANTLE_IDENTITY_BYTES).map_err(|err| {
+                match err {
+                    ReadRegularFileError::SymlinkAttack(msg) => {
+                        MantleError::StoreIdentityMismatch(format!("symlink attack: {msg}"))
+                    }
+                    ReadRegularFileError::Other => MantleError::StoreIdentityMismatch(format!(
+                        "failed reading `{}`",
+                        id_path.display()
+                    )),
+                }
+            })?;
+        let record = MantleStoreIdentityRecord::from_json_bytes(&raw)?;
+        let _ = validate_mantle_store_identity(
+            Some(&record),
+            self.config.backend,
+            &self.config.logical_prefix,
+            &self.config.trust_policy_id,
+        )?;
+        Ok(record)
+    }
+
+    /// Read and cryptographically re-verify the persisted cross-restart active-slot incumbent
+    /// metadata (`noble-index/active-meta/<abi_id>.json`) on disk.
+    ///
+    /// Re-validates `casita-trusted-public-keys` under `Casita`, reads the JSON file with
+    /// `O_NOFOLLOW` + duplicate-key rejection, re-verifies the referenced `artifact_castore_root`
+    /// envelope on disk (`BLAKE3(content) == artifact_blake3`), and re-verifies
+    /// `retention-interests/<abi_id>.json` carries the exact matching `slot_receipt_blake3`.
+    /// Fails closed with `casita-envelope-invalid` on any 1-bit tamper or mismatch.
+    pub fn read_persisted_active_slot_meta(
+        &self,
+        abi_id: &AbiId,
+    ) -> Result<Option<MantleActiveSlotMetadata>, StoreError> {
+        let _ = self.revalidate_casita_trust_policy()?;
+        verify_existing_dir_no_symlinks(&self.index_active_meta_dir)?;
+        let path = self
+            .index_active_meta_dir
+            .join(format!("{}.json", abi_id.to_hex()));
+        let raw = match fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                        "active slot metadata `{}` must be a regular non-symlink file",
+                        path.display()
+                    ))
+                    .into());
+                }
+                read_regular_file_nofollow(&path, MAX_ACTIVE_SLOT_META_BYTES).map_err(|err| {
+                    match err {
+                        ReadRegularFileError::SymlinkAttack(msg) => {
+                            MantleError::CasitaEnvelopeInvalid(msg)
+                        }
+                        ReadRegularFileError::Other => MantleError::CasitaEnvelopeInvalid(format!(
+                            "failed reading active slot metadata `{}`",
+                            path.display()
+                        )),
+                    }
+                })?
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => {
+                return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                    "stat active slot metadata `{}`: {err}",
+                    path.display()
+                ))
+                .into());
+            }
+        };
+
+        let meta = MantleActiveSlotMetadata::from_json_bytes(&raw)?;
+        if meta.abi_id != abi_id.to_hex() {
+            return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                "active slot metadata abi_id `{}` disagrees with requested `{}`",
+                meta.abi_id,
+                abi_id.to_hex()
+            ))
+            .into());
+        }
+
+        // Re-verify the referenced executable artifact castore envelope on disk.
+        let (node, content) = self.read_castore_envelope_by_name(&meta.artifact_castore_root)?;
+        if node.kind != MantlePayloadKind::ArtifactBytes || !node.executable {
+            return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                "active slot artifact root `{}` must be executable ArtifactBytes",
+                meta.artifact_castore_root
+            ))
+            .into());
+        }
+        let actual_artifact_hex = Blake3Hex32::of_bytes(&content).to_hex();
+        if node.payload_blake3.to_hex() != meta.artifact_blake3
+            || actual_artifact_hex != meta.artifact_blake3
+        {
+            return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                "active slot `{}` artifact BLAKE3 mismatch: metadata={}, actual={actual_artifact_hex}",
+                abi_id.to_hex(),
+                meta.artifact_blake3
+            ))
+            .into());
+        }
+
+        // Re-verify retention-interests/<abi_id>.json matches slot_receipt_blake3 and pins the artifact root.
+        let interest_opt = self.read_retention_interest(abi_id).map_err(|err| {
+            MantleError::CasitaEnvelopeInvalid(format!(
+                "retention-interests verification failed for active slot `{}`: {err}",
+                abi_id.to_hex()
+            ))
+        })?;
+        let Some(interest) = interest_opt else {
+            return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                "missing retention-interests/{}.json for persisted active slot",
+                abi_id.to_hex()
+            ))
+            .into());
+        };
+        if interest.abi_id != meta.abi_id
+            || interest.slot_receipt_blake3 != meta.slot_receipt_blake3
+            || !interest.pinned_roots.contains(&meta.artifact_castore_root)
+        {
+            return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                "retention-interests/{}.json binding mismatch with persisted active slot metadata",
+                abi_id.to_hex()
+            ))
+            .into());
+        }
+
+        Ok(Some(meta))
+    }
+
+    /// Export a canonically hashed [`MantleCrunchBridgeExport`] manifest for this store after
+    /// re-verifying EVERY castore envelope, output envelope, active slot metadata record, and
+    /// retention interest on disk.
+    pub fn export_crunch_bridge(&self) -> Result<MantleCrunchBridgeExport, StoreError> {
+        let _ = self.revalidate_casita_trust_policy()?;
+        let store_identity = self.read_store_identity_record()?;
+
+        verify_existing_dir_no_symlinks(&self.castore_dir)?;
+        verify_existing_dir_no_symlinks(&self.outputs_dir)?;
+        verify_existing_dir_no_symlinks(&self.retention_dir)?;
+        verify_existing_dir_no_symlinks(&self.index_active_meta_dir)?;
+
+        // 1. Enumerate and re-verify every castore root envelope on disk.
+        let mut castore_roots: Vec<String> = Vec::new();
+        for entry_res in fs::read_dir(&self.castore_dir).map_err(|err| {
+            MantleError::CasitaEnvelopeInvalid(format!("read_dir castore: {err}"))
+        })? {
+            let entry = entry_res.map_err(|err| {
+                MantleError::CasitaEnvelopeInvalid(format!("readdir castore entry: {err}"))
+            })?;
+            let name_os = entry.file_name();
+            let Some(name) = name_os.to_str() else {
+                return Err(MantleError::CasitaEnvelopeInvalid(
+                    "non-UTF8 entry in mantle/castore".to_string(),
+                )
+                .into());
+            };
+            if name.starts_with(".tmp.") {
+                continue;
+            }
+            if castore_roots.len() >= MAX_BRIDGE_EXPORT_ROOTS {
+                return Err(StoreError::CapacityExceeded {
+                    kind: "mantle-bridge-castore-roots",
+                    max: MAX_BRIDGE_EXPORT_ROOTS,
+                });
+            }
+            let digest = Blake3Hex32::parse_hex(name).map_err(|err| {
+                MantleError::CasitaEnvelopeInvalid(format!(
+                    "unexpected entry `{name}` in mantle/castore: {err}"
+                ))
+            })?;
+            let _ = self.read_castore_envelope(&digest)?;
+            castore_roots.push(format!("{MANTLE_CASTORE_ROOT_PREFIX}{}", digest.to_hex()));
+        }
+
+        // 2. Enumerate and re-verify every output root envelope on disk.
+        let mut output_roots: Vec<String> = Vec::new();
+        for entry_res in fs::read_dir(&self.outputs_dir).map_err(|err| {
+            MantleError::CasitaEnvelopeInvalid(format!("read_dir outputs: {err}"))
+        })? {
+            let entry = entry_res.map_err(|err| {
+                MantleError::CasitaEnvelopeInvalid(format!("readdir outputs entry: {err}"))
+            })?;
+            let name_os = entry.file_name();
+            let Some(name) = name_os.to_str() else {
+                return Err(MantleError::CasitaEnvelopeInvalid(
+                    "non-UTF8 entry in mantle/outputs".to_string(),
+                )
+                .into());
+            };
+            if name.starts_with(".tmp.") {
+                continue;
+            }
+            if output_roots.len() >= MAX_BRIDGE_EXPORT_ROOTS {
+                return Err(StoreError::CapacityExceeded {
+                    kind: "mantle-bridge-output-roots",
+                    max: MAX_BRIDGE_EXPORT_ROOTS,
+                });
+            }
+            let root_name = format!("{MANTLE_OUTPUT_ROOT_PREFIX}{name}");
+            let digest20 = parse_mantle_output_root_name(&root_name)?;
+            let _ = self.read_output_envelope(&digest20)?;
+            output_roots.push(root_name);
+        }
+
+        // 3. Enumerate and re-verify every persisted active slot metadata record.
+        let mut exported_slots: Vec<MantleActiveSlotMetadata> = Vec::new();
+        for entry_res in fs::read_dir(&self.index_active_meta_dir).map_err(|err| {
+            MantleError::CasitaEnvelopeInvalid(format!("read_dir active-meta: {err}"))
+        })? {
+            let entry = entry_res.map_err(|err| {
+                MantleError::CasitaEnvelopeInvalid(format!("readdir active-meta entry: {err}"))
+            })?;
+            let name_os = entry.file_name();
+            let Some(name) = name_os.to_str() else {
+                return Err(MantleError::CasitaEnvelopeInvalid(
+                    "non-UTF8 entry in noble-index/active-meta".to_string(),
+                )
+                .into());
+            };
+            if name.starts_with(".tmp.") {
+                continue;
+            }
+            if exported_slots.len() >= MAX_BRIDGE_EXPORT_SLOTS {
+                return Err(StoreError::CapacityExceeded {
+                    kind: "mantle-bridge-exported-slots",
+                    max: MAX_BRIDGE_EXPORT_SLOTS,
+                });
+            }
+            let Some(hex_stem) = name.strip_suffix(".json") else {
+                return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                    "unexpected file `{name}` in noble-index/active-meta"
+                ))
+                .into());
+            };
+            let abi_id = AbiId::parse_hex(hex_stem).map_err(|err| {
+                MantleError::CasitaEnvelopeInvalid(format!(
+                    "invalid active-meta filename `{name}`: {err}"
+                ))
+            })?;
+            let Some(slot_meta) = self.read_persisted_active_slot_meta(&abi_id)? else {
+                return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                    "active-meta `{name}` disappeared during export"
+                ))
+                .into());
+            };
+            exported_slots.push(slot_meta);
+        }
+
+        // 4. Enumerate and re-verify every retention interest and its pinned roots.
+        let mut retention_interests: Vec<MantleRetentionInterest> = Vec::new();
+        for entry_res in fs::read_dir(&self.retention_dir).map_err(|err| {
+            MantleError::CasitaEnvelopeInvalid(format!("read_dir retention-interests: {err}"))
+        })? {
+            let entry = entry_res.map_err(|err| {
+                MantleError::CasitaEnvelopeInvalid(format!(
+                    "readdir retention-interests entry: {err}"
+                ))
+            })?;
+            let name_os = entry.file_name();
+            let Some(name) = name_os.to_str() else {
+                return Err(MantleError::CasitaEnvelopeInvalid(
+                    "non-UTF8 entry in retention-interests".to_string(),
+                )
+                .into());
+            };
+            if name.starts_with(".tmp.") {
+                continue;
+            }
+            if retention_interests.len() >= MAX_BRIDGE_EXPORT_SLOTS {
+                return Err(StoreError::CapacityExceeded {
+                    kind: "mantle-bridge-retention-interests",
+                    max: MAX_BRIDGE_EXPORT_SLOTS,
+                });
+            }
+            let Some(hex_stem) = name.strip_suffix(".json") else {
+                return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                    "unexpected file `{name}` in retention-interests"
+                ))
+                .into());
+            };
+            let abi_id = AbiId::parse_hex(hex_stem).map_err(|err| {
+                MantleError::CasitaEnvelopeInvalid(format!(
+                    "invalid retention-interests filename `{name}`: {err}"
+                ))
+            })?;
+            let Some(interest) = self.read_retention_interest(&abi_id)? else {
+                return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                    "retention-interests `{name}` disappeared during export"
+                ))
+                .into());
+            };
+            if interest.abi_id != abi_id.to_hex() {
+                return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                    "retention-interests `{name}` abi_id mismatch"
+                ))
+                .into());
+            }
+            for pinned in &interest.pinned_roots {
+                if pinned.starts_with(MANTLE_CASTORE_ROOT_PREFIX) {
+                    let _ = self.read_castore_envelope_by_name(pinned)?;
+                } else {
+                    let d20 = parse_mantle_output_root_name(pinned)?;
+                    let _ = self.read_output_envelope(&d20)?;
+                }
+            }
+            retention_interests.push(interest);
+        }
+
+        let export = MantleCrunchBridgeExport::build(
+            store_identity,
+            self.config.logical_prefix.clone(),
+            self.config.backend,
+            exported_slots,
+            castore_roots,
+            output_roots,
+            retention_interests,
+        )?;
+        Ok(export)
+    }
+
+    /// Verify a [`MantleCrunchBridgeExport`] against this live store on disk:
+    /// checks backend/identity match, recomputes `export_blake3`, and verifies every listed
+    /// castore root, output root, active slot metadata, and retention interest exists and passes
+    /// BLAKE3 envelope verification.
+    pub fn verify_crunch_bridge_export(
+        &self,
+        export: &MantleCrunchBridgeExport,
+    ) -> Result<(), StoreError> {
+        let _ = self.revalidate_casita_trust_policy()?;
+        export.validate()?;
+
+        let on_disk_identity = self.read_store_identity_record()?;
+        let MantleCrunchBridgeExport {
+            schema: _,
+            store_identity,
+            logical_prefix,
+            backend,
+            exported_slots,
+            castore_roots,
+            output_roots,
+            retention_interests,
+            export_blake3: _,
+        } = export;
+
+        if *backend != self.config.backend {
+            return Err(MantleError::StoreBackendMismatch {
+                requested: self.config.backend,
+                declared: backend.as_str().to_string(),
+            }
+            .into());
+        }
+        if logical_prefix != &self.config.logical_prefix || store_identity != &on_disk_identity {
+            return Err(MantleError::StoreIdentityMismatch(format!(
+                "bridge export store identity disagrees with on-disk state at `{}`",
+                self.state_dir.display()
+            ))
+            .into());
+        }
+
+        for root in castore_roots {
+            let _ = self.read_castore_envelope_by_name(root)?;
+        }
+        for root in output_roots {
+            let digest20 = parse_mantle_output_root_name(root)?;
+            let _ = self.read_output_envelope(&digest20)?;
+        }
+        for slot in exported_slots {
+            let abi_id = AbiId::parse_hex(&slot.abi_id)?;
+            let on_disk = self.read_persisted_active_slot_meta(&abi_id)?;
+            if on_disk.as_ref() != Some(slot) {
+                return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                    "bridge export active slot `{}` disagrees with on-disk active-meta",
+                    slot.abi_id
+                ))
+                .into());
+            }
+        }
+        for interest in retention_interests {
+            let abi_id = AbiId::parse_hex(&interest.abi_id)?;
+            let on_disk = self.read_retention_interest(&abi_id)?;
+            if on_disk.as_ref() != Some(interest) {
+                return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                    "bridge export retention interest `{}` disagrees with on-disk record",
+                    interest.abi_id
+                ))
+                .into());
+            }
+        }
+        Ok(())
+    }
+
     fn collect_chunked_roots_for_digest(
         &self,
         digest: &Blake3Hex32,
@@ -1577,6 +1992,18 @@ impl SlotStoragePort for MantleFsStore {
             .is_some_and(|cur| cur.artifact_blake3() == slot.artifact_blake3());
         persist_verified_slot_to_dir(&self.slots_dir, &slot, &receipt, is_active_artifact)
             .map_err(StoreError::Storage)?;
+
+        // Atomically persist cross-restart active-slot incumbent metadata under
+        // `noble-index/active-meta/<abi_id>.json` via `write_file_atomic_nofollow`.
+        verify_existing_dir_no_symlinks(&self.index_active_meta_dir)?;
+        let active_meta =
+            MantleActiveSlotMetadata::from_verified_slot(&slot, &artifact_root, &receipt)?;
+        let active_meta_bytes = active_meta.to_canonical_json_bytes()?;
+        let active_meta_path = self
+            .index_active_meta_dir
+            .join(format!("{}.json", abi_id.to_hex()));
+        reject_symlink_dest(&active_meta_path)?;
+        write_file_atomic_nofollow(&active_meta_path, &active_meta_bytes)?;
 
         // Update O(1) `(contract_id, abi_id, text_blake3)` castore discovery index.
         let text_hash = TextHash::of_bytes(slot.artifact_bytes());

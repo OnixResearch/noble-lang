@@ -14,7 +14,8 @@ use std::time::Duration;
 
 use noble_iroh_store::core::{
     AbiId, AdmissionVerdict, AdmissionVerifierPort, AuthorId, ContractId, ImplBundle,
-    ImplBundleParams, IsaTarget, SlotTablePort, SpecId, WorldStoreSyncEngine,
+    ImplBundleParams, IsaTarget, PreferenceDecision, SelectionBasis, SlotTablePort, SpecId,
+    WorldStoreSyncEngine,
 };
 use noble_iroh_store::disk_store::{
     gc_unreferenced_blobs, write_file_atomic_nofollow, DataDirLayout, DiskBlobStore, DiskDocIndex,
@@ -24,7 +25,8 @@ use noble_iroh_store::gossip_mesh::{GossipMeshConfig, GossipMeshNode, PeerExchan
 use noble_iroh_store::iroh_transport::{IrohPeerNode, IrohRemoteClient};
 use noble_iroh_store::mantle_adapter::{MantleFsStore, MantleStoreConfig};
 use noble_iroh_store::mantle_compat::{
-    MantlePayloadKind, MantleStoreBackend, DEFAULT_CASTORE_CHUNK_BYTES,
+    compare_candidate_against_persisted_incumbent, MantleCrunchBridgeExport, MantlePayloadKind,
+    MantleStoreBackend, DEFAULT_CASTORE_CHUNK_BYTES, MAX_BRIDGE_EXPORT_BYTES,
 };
 use noble_iroh_store::storage_port::SlotStoragePort;
 use noble_iroh_store::witness_adapter::{
@@ -53,7 +55,9 @@ fn print_usage() {
            mantle-info        Preflight/initialize a Mantle store state dir (--state-dir, --backend snix|casita) and print capability profile\n\
            mantle-put-chunked Store a file (e.g. Option B leanexport NDJSON) into Mantle castore with newline-aligned chunk deduplication\n\
            mantle-get-chunked Reassemble and BLAKE3-verify a chunked castore blob from a Mantle store state dir\n\
-           mantle-admit       Verify an ImplBundle via noble-witness-check and install into a Mantle store slot + retention-interests\n\n\
+           mantle-admit       Verify an ImplBundle via noble-witness-check and install into a Mantle store slot + retention-interests\n\
+           mantle-export-bridge Export a canonically hashed Mantle crunch-store bridge manifest (re-verifying every envelope on disk)\n\
+           mantle-verify-bridge Verify a Mantle crunch-store bridge manifest against a live Mantle store state dir\n\n\
          Verification Modes (--verify-mode):\n\
            npkg         (DEFAULT) `noble-witness-check verify-npkg --require-replayed`\n\
            package-so   `noble-witness-check verify-package-so --require-replayed`\n\
@@ -1066,6 +1070,58 @@ fn cmd_mantle_admit(args: &[String]) -> Result<(), String> {
             let candidate =
                 noble_iroh_store::core::VerifiedImplSlot::admit(bundle.clone(), receipt, None)
                     .map_err(|e| format!("{e:?}"))?;
+
+            // Cross-restart active-slot incumbent reload & preference check:
+            // never clobber a strictly tighter, equal, or incomparable verified incumbent!
+            let persisted_incumbent = store
+                .read_persisted_active_slot_meta(candidate.abi_id())
+                .map_err(|e| e.to_string())?;
+            let (swapped, previous_artifact_blake3, selection_basis) = match persisted_incumbent {
+                Some(incumbent) => {
+                    match compare_candidate_against_persisted_incumbent(&incumbent, &candidate)
+                        .map_err(|e| e.to_string())?
+                    {
+                        PreferenceDecision::RetainCurrent => {
+                            let out = serde_json::json!({
+                                "status": "mantle_slot_retained_incumbent",
+                                "admitted": true,
+                                "swapped": false,
+                                "verify_mode": verify_mode.as_str(),
+                                "backend": store.backend().as_str(),
+                                "abi_id": candidate.abi_id().to_hex(),
+                                "incumbent_artifact_blake3": incumbent.artifact_blake3,
+                                "candidate_artifact_blake3": candidate.artifact_blake3().to_hex(),
+                                "incumbent_step_bound_at_min": incumbent.proven_step_bound_at_min,
+                                "candidate_step_bound_at_min": candidate.proven_step_bound_at_min(),
+                                "incumbent_stack_bytes": incumbent.proven_stack_bytes,
+                                "candidate_stack_bytes": candidate.proven_stack_bytes()
+                            });
+                            println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+                            return Ok(());
+                        }
+                        PreferenceDecision::PreferCandidate(basis) => {
+                            let basis_str = match basis {
+                                SelectionBasis::InitialInstall => "initial_install",
+                                SelectionBasis::ProvenStepBoundStrictlyTighter => {
+                                    "proven_step_bound_strictly_tighter"
+                                }
+                                SelectionBasis::ProvenStackBoundStrictlyTighter => {
+                                    "proven_stack_bound_strictly_tighter"
+                                }
+                                SelectionBasis::HeuristicTieBreak {
+                                    candidate_label: _,
+                                    candidate_median_ns: _,
+                                    current_median_ns: _,
+                                    grants_zero_proof: _,
+                                } => "heuristic_tie_break",
+                            };
+                            (true, Some(incumbent.artifact_blake3), basis_str)
+                        }
+                    }
+                }
+                None => (false, None, "initial_install"),
+            };
+
             store
                 .put_blob_verified(bundle.artifact_blake3(), bundle.artifact_bytes())
                 .map_err(|e| e.to_string())?;
@@ -1083,6 +1139,10 @@ fn cmd_mantle_admit(args: &[String]) -> Result<(), String> {
                 .map_err(|e| e.to_string())?;
             let out = serde_json::json!({
                 "status": "mantle_slot_admitted",
+                "admitted": true,
+                "swapped": swapped,
+                "selection_basis": selection_basis,
+                "previous_artifact_blake3": previous_artifact_blake3,
                 "verify_mode": verify_mode.as_str(),
                 "backend": store.backend().as_str(),
                 "abi_id": bundle.abi_id().to_hex(),
@@ -1109,6 +1169,57 @@ fn cmd_mantle_admit(args: &[String]) -> Result<(), String> {
     }
 }
 
+fn cmd_mantle_export_bridge(args: &[String]) -> Result<(), String> {
+    let config = parse_mantle_store_config(args)?;
+    let out_path = PathBuf::from(req_flag(args, "--out")?);
+    let store = MantleFsStore::open(config).map_err(|e| e.to_string())?;
+    let export = store.export_crunch_bridge().map_err(|e| e.to_string())?;
+    let bytes = export.to_canonical_json_bytes().map_err(|e| e.to_string())?;
+    write_file_atomic_nofollow(&out_path, &bytes).map_err(|e| e.to_string())?;
+    let out = serde_json::json!({
+        "status": "mantle_bridge_exported",
+        "backend": store.backend().as_str(),
+        "exported_slots": export.exported_slots.len(),
+        "castore_roots": export.castore_roots.len(),
+        "output_roots": export.output_roots.len(),
+        "retention_interests": export.retention_interests.len(),
+        "export_blake3": export.export_blake3,
+        "out_path": out_path.display().to_string()
+    });
+    println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+    Ok(())
+}
+
+fn cmd_mantle_verify_bridge(args: &[String]) -> Result<(), String> {
+    let config = parse_mantle_store_config(args)?;
+    let in_path = PathBuf::from(
+        opt_flag(args, "--in")
+            .or_else(|| opt_flag(args, "--input"))
+            .ok_or_else(|| "missing required flag `--in`".to_string())?,
+    );
+    let raw = noble_iroh_store::fs_slot::read_regular_file_nofollow(
+        &in_path,
+        MAX_BRIDGE_EXPORT_BYTES,
+    )
+    .map_err(|e| noble_iroh_store::local_disk::map_read_err(&in_path, e).to_string())?;
+    let export = MantleCrunchBridgeExport::from_json_bytes(&raw).map_err(|e| e.to_string())?;
+    let store = MantleFsStore::open(config).map_err(|e| e.to_string())?;
+    store
+        .verify_crunch_bridge_export(&export)
+        .map_err(|e| e.to_string())?;
+    let out = serde_json::json!({
+        "status": "mantle_bridge_verified",
+        "backend": store.backend().as_str(),
+        "exported_slots": export.exported_slots.len(),
+        "castore_roots": export.castore_roots.len(),
+        "output_roots": export.output_roots.len(),
+        "retention_interests": export.retention_interests.len(),
+        "export_blake3": export.export_blake3
+    });
+    println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+    Ok(())
+}
+
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -1132,6 +1243,8 @@ async fn main() {
         "mantle-put-chunked" => cmd_mantle_put_chunked(rest),
         "mantle-get-chunked" => cmd_mantle_get_chunked(rest),
         "mantle-admit" => cmd_mantle_admit(rest),
+        "mantle-export-bridge" => cmd_mantle_export_bridge(rest),
+        "mantle-verify-bridge" => cmd_mantle_verify_bridge(rest),
         "-h" | "--help" | "help" => {
             print_usage();
             Ok(())
