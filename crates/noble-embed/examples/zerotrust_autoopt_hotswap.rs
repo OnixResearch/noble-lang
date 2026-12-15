@@ -13,8 +13,10 @@
 //! - **Stage 1 — Baseline `v1` Zero-Trust Admission (Zero POSIX):**
 //!   Verifies an SP 800-208 LMS-signed `.npkg` container carrying a real Lean 4.35.0
 //!   `leanexport` NDJSON Option B proof + `CERTIFIED_BOUND_COMMITMENT_DOMAIN` (`24 * n + 18`
-//!   inclusive native instructions) using pure `#![no_std]` `verify_npkg_container_bytes`,
-//!   `NoStdLeanKernel` CIC typechecker, private-constructor `AdmissionCapability`,
+//!   inclusive native instructions on `BoundedDomain { max_input_measure: 1024 }`) using pure
+//!   `#![no_std]` `verify_npkg_container_bytes`, `NoStdLeanKernel` CIC typechecker, honest
+//!   `ReleaseProfile::CompilationVerified` private-constructor `AdmissionCapability` (`leakage =
+//!   None`, `spec_agreement = NotEstablished`, only `final_memory.stack_bound` established),
 //!   `ZeroTrustSlotController<InMemorySlotStorage>`, and `BareMetalWxDispatcher` (`RW+NX` ->
 //!   anti-TOCTOU re-hash -> `R+X` -> mandatory TLB flush -> active `gen 1`).
 //! - **Stage 2 — Untrusted Optimizer Submits Faster `v2` -> Atomic W^X Hot-Swap:**
@@ -22,7 +24,7 @@
 //!   `(spec_id, contract_id, abi_id)`, proves `v2` strictly dominates `v1` over `n in [0, 1024]`
 //!   (`2.40x` tighter asymptotic bound), stages `v2` into a disjoint 4 KiB page, seals
 //!   `RW+NX -> R+X` + TLB flush, atomically swaps `gen 1 -> gen 2`, and revokes `gen 1`.
-//! - **Stage 3 — Live 4-Attack Adversarial Red-Team Battery:**
+//! - **Stage 3 — Live 5-Attack Adversarial Red-Team Battery:**
 //!   1. **Attack A** (1-bit `.npkg` code tamper) -> fail-closed `E_NPKG_CORE_SECTION_HASH_MISMATCH`.
 //!   2. **Attack B** (forged tighter `ProvenBound` with mismatched `certified_bound_blake3`) ->
 //!      fail-closed `E_BOUND_COMMITMENT_MISMATCH`.
@@ -30,9 +32,15 @@
 //!      `ZeroTrustSlotController` (`RetainedCurrent`; active slot stays `v2` @ `gen 2`).
 //!   4. **Attack D** (executing revoked `gen 1` page after hot-swap) -> fail-closed
 //!      `E_BM_WX_SLOT_REVOKED` enforced by Verus + Vermilion `wx_hotswap_core`.
+//!   5. **Attack E** (promoting verified `v2` `CompilationVerified`/`BoundedDomain` arithmetic
+//!      evidence with `leakage = None` to `ReleaseProfile::SecretHandlingExecution`) -> fail-closed
+//!      profile denial (`E_ADMISSION_MISSING_SPEC_AGREEMENT`, plus `CallableCalleeWitness` denial
+//!      `E_ADMISSION_PROFILE_TOO_WEAK_FOR_CALLEE` and strict unbounded policy denial
+//!      `E_ADMISSION_BOUNDED_DOMAIN_REJECTED`).
 //! - **Stage 4 — Final Receipt:**
-//!   Emits active generation (`gen 2`), active `v2` digest, `NoStdLeanKernel` declarations
-//!   checked, bound improvement ratio, and `4/4` adversarial attacks blocked.
+//!   Emits active generation (`gen 2`), active `v2` digest, honest `ReleaseProfile` / `ProofScope`
+//!   disclosure (`proof_scope_honest_note`), `NoStdLeanKernel` declarations checked, bound
+//!   improvement ratio, and `5/5` adversarial attacks blocked.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -50,11 +58,12 @@ use noble_store_core::core::{
 };
 use noble_store_core::storage_port::{InMemorySlotStorage, ZeroTrustSlotController};
 use noble_verify_core::evidence::{
-    AdapterSoundnessMeta, AdmissionCapability, CallerVisibleMemoryObligations,
-    ConsumerAdmissionPolicy, EntryPreconditionWitness, EstablishedProperties, EvidenceIdentities,
-    ExecutionModel, LeakagePolicyEvidence, LeakagePolicyKind, ProofScope, PropertyStatus,
-    ReleaseProfile, ResearchEvidence, ResourceObserverKind, SpecAgreementEvidence,
-    StackInitialStateAssumption, TheoremRef,
+    AdapterSoundnessMeta, AdmissionCapability, CallableCalleeWitness,
+    CallerVisibleMemoryObligations, ConsumerAdmissionPolicy, EntryPreconditionWitness,
+    EstablishedProperties, EvidenceIdentities, ExecutionModel, LeakagePolicyKind, ProofScope,
+    PropertyStatus, ReleaseProfile, ResearchEvidence, ResourceObserverKind,
+    StackInitialStateAssumption, TheoremRef, E_ADMISSION_BOUNDED_DOMAIN_REJECTED,
+    E_ADMISSION_PROFILE_TOO_WEAK_FOR_CALLEE,
 };
 use noble_verify_core::lean_kernel_nostd::KernelCheckLimits;
 use noble_verify_core::npkg_core::{
@@ -82,6 +91,7 @@ use serde::Serialize;
 
 pub const E_BOUND_COMMITMENT_MISMATCH: &str = "E_BOUND_COMMITMENT_MISMATCH";
 pub const E_DEMO_UNEXPECTED_ERROR: &str = "E_DEMO_UNEXPECTED_ERROR";
+pub const PROOF_SCOPE_HONEST_NOTE: &str = "Embedded self-contained Lean 4.35.0 leanexport proofs (kernel_certified_thm) establish the 3-point bounded-domain arithmetic bound linear_bound c o {0, 64, 1024} (ProofScope::BoundedDomain max_input_measure=1024) plus integer constants stack_bound_bytes, code_len_bytes, artifact_digest_hi, and artifact_digest_lo under pinned Lean 4.35.0 base declarations verified by #![no_std] NoStdLeanKernel. Admitted under ReleaseProfile::CompilationVerified with leakage=None, spec_agreement=NotEstablished, and only final_memory.stack_bound established (zero constant-time or SecretHandlingExecution claims). Full x86_64 machine-byte semantics, caller-visible final_memory, behavioral spec agreement, and constant-time leakage proofs live in NobleSystemMasterE2E / NobleAeadUniversalE2E / NobleCnsa2UniversalChannelE2E gated by nix flake check.";
 const DEMO_KERNEL_SYMBOL: &str = "noble_mac_mix";
 const DEMO_THEOREM_NAME: &str = "kernel_certified_thm";
 const DEMO_DOMAIN_NAME: &str = "packet_len_u64_le_1024";
@@ -729,11 +739,23 @@ fn build_signed_npkg_capsule(
     ))
 }
 
+fn format_proof_scope(scope: ProofScope) -> String {
+    match scope {
+        ProofScope::UnboundedSymbolic => "unbounded_symbolic".to_string(),
+        ProofScope::BoundedDomain { max_input_measure } => {
+            format!("bounded_domain(max_input_measure={max_input_measure})")
+        }
+    }
+}
+
 /// Sealed summary of one consumer admission / swap attempt (Serialize ONLY, ZERO Deserialize).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct CandidateAdmissionRecord {
     pub label: String,
     pub decision: String,
+    pub release_profile: String,
+    pub proof_scope: String,
+    pub leakage_established: bool,
     pub artifact_blake3: String,
     pub code_len_bytes: usize,
     pub bound_formula: String,
@@ -771,6 +793,12 @@ pub struct RedTeamAttackRecord {
 pub struct ZeroTrustHotSwapDemoReport {
     pub schema: String,
     pub zero_posix_core: bool,
+    pub release_profile: String,
+    pub proof_scope: String,
+    pub leakage_policy_established: String,
+    pub spec_agreement_established: bool,
+    pub caller_visible_final_memory_complete: bool,
+    pub proof_scope_honest_note: String,
     pub bound_commitment_domain: String,
     pub spec_id: String,
     pub contract_id: String,
@@ -807,6 +835,7 @@ struct ZeroTrustConsumer {
     next_page_vaddr: u64,
     next_gen: u64,
     last_revoked_slot: Option<WxPageSlot>,
+    active_evidence: Option<(ResearchEvidence, AdmissionCapability)>,
 }
 
 impl ZeroTrustConsumer {
@@ -820,6 +849,8 @@ impl ZeroTrustConsumer {
             SwImportIdHex::from_digest(Blake3Hex32::of_bytes(b"noble-sw-import/v1:mac_mix"));
         let proof_context_id =
             ProofContextId::from_digest(Blake3Hex32::of_bytes(b"noble-proof-ctx/v1:nostd_cic"));
+        // Honest contract policy: no constant-time leakage requirement (embedded arithmetic
+        // Lean 4.35 proofs establish bounded-domain linear_bound + stack/code/digest constants).
         let frozen_contract = ContractEntry::build(ContractEntryParams {
             spec_id,
             contract_id: contract_id.clone(),
@@ -828,13 +859,17 @@ impl ZeroTrustConsumer {
             proof_context_id,
             isa_required: IsaTarget::X86_64Baseline,
             max_stack_bytes: DEMO_MAX_STACK_BYTES,
-            required_leakage_policy: Some(LeakagePolicyKind::ConstantTimeControlAndAddress),
+            required_leakage_policy: None,
         })
         .map_err(|e| ConsumerDenial::new(E_DEMO_UNEXPECTED_ERROR, "init", format!("{e}")))?;
 
         let checker_digest = *blake3::hash(b"noble-nostd-lean435-kernel+wx-hotswap/v1").as_bytes();
-        let admission_policy = ConsumerAdmissionPolicy::strict(checker_digest)
+        let mut admission_policy = ConsumerAdmissionPolicy::strict(checker_digest)
             .map_err(|e| ConsumerDenial::new(e.code, "init_policy", e.message))?;
+        // Explicit consumer opt-in matching the 3-point bounded domain {0, 64, 1024} proved by
+        // kernel_certified_thm (never overclaimed as ProofScope::UnboundedSymbolic).
+        admission_policy.allow_bounded_domain = true;
+        admission_policy.allowed_bounded_domain = Some(DEMO_MAX_INPUT_N);
 
         let mut slot_policy = SlotSelectionPolicy::with_stack_limit(DEMO_MAX_STACK_BYTES);
         slot_policy.required_contract_id = Some(contract_id);
@@ -842,8 +877,7 @@ impl ZeroTrustConsumer {
         slot_policy.required_domain = Some(demo_input_domain()?);
         slot_policy.comparison_points = demo_comparison_points();
         slot_policy.supported_isas = BTreeSet::from([IsaTarget::X86_64Baseline]);
-        slot_policy.required_leakage_policy =
-            Some(LeakagePolicyKind::ConstantTimeControlAndAddress);
+        slot_policy.required_leakage_policy = None;
         slot_policy.required_exec_fn = Some("ExecStoreWorldLinked".to_string());
         slot_policy.allow_heuristic_tiebreak = false;
 
@@ -863,6 +897,7 @@ impl ZeroTrustConsumer {
             next_page_vaddr: DEMO_BASE_VADDR_GEN1,
             next_gen: 1,
             last_revoked_slot: None,
+            active_evidence: None,
         })
     }
 
@@ -959,6 +994,15 @@ impl ZeroTrustConsumer {
                 .map_err(|e| ConsumerDenial::new(e.code(), "nostd_lean_kernel", format!("{e}")))?;
 
         // Step 4: Mint private-constructor AdmissionCapability + AdmissionReceipt.
+        // Honest profile alignment: the embedded Lean 4.35.0 `kernel_certified_thm` establishes
+        // the 3-point bounded-domain arithmetic bound `linear_bound c o {0, 64, 1024}` plus
+        // exact integer constants (`stack_bound_bytes`, `code_len_bytes`, `artifact_digest_hi/lo`).
+        // Accordingly we admit strictly at `ReleaseProfile::CompilationVerified` under
+        // `ProofScope::BoundedDomain { max_input_measure: 1024 }` with:
+        // - `leakage: None` (ZERO constant-time / SecretHandlingExecution claim),
+        // - `spec_agreement: NotEstablished`,
+        // - `final_memory`: ONLY `stack_bound` established (all 6 caller-visible memory
+        //   obligations stay `NotEstablished`).
         let mut stmt_hasher = blake3::Hasher::new();
         stmt_hasher.update(b"noble-nostd-cic-statement-authority/v1\0");
         stmt_hasher.update(&checked_export.export_blake3());
@@ -978,6 +1022,8 @@ impl ZeroTrustConsumer {
                 .map_err(|e| ConsumerDenial::new(e.code, "theorem_ref", e.message))
         };
         let stack_bound = build_const_stack_bound(*claimed_stack_bytes)?;
+        let mut final_memory = CallerVisibleMemoryObligations::none_established();
+        final_memory.stack_bound = PropertyStatus::Established(stack_bound.clone());
 
         let evidence = ResearchEvidence::new(
             EvidenceIdentities {
@@ -989,7 +1035,9 @@ impl ZeroTrustConsumer {
                 statement_authority: authority,
             },
             ExecutionModel::X86_64StoreWorld,
-            ProofScope::UnboundedSymbolic,
+            ProofScope::BoundedDomain {
+                max_input_measure: DEMO_MAX_INPUT_N,
+            },
             AdapterSoundnessMeta {
                 stack_mem_initial: StackInitialStateAssumption::ArbitraryStackMem0,
                 entry_precondition: EntryPreconditionWitness::Inhabited(thm_ref("entry_ok")?),
@@ -997,37 +1045,25 @@ impl ZeroTrustConsumer {
             },
             EstablishedProperties {
                 return_value: PropertyStatus::Established(thm_ref("ret_val")?),
-                final_memory: CallerVisibleMemoryObligations {
-                    output_bytes_match_source: PropertyStatus::Established(thm_ref("out_bytes")?),
-                    preservation_outside_write_footprint: PropertyStatus::Established(thm_ref(
-                        "frame_pres",
-                    )?),
-                    private_frame_extent: PropertyStatus::Established(thm_ref("priv_frame")?),
-                    stack_safety: PropertyStatus::Established(thm_ref("stack_safe")?),
-                    return_slot_integrity: PropertyStatus::Established(thm_ref("ret_slot")?),
-                    region_frame_disjointness: PropertyStatus::Established(thm_ref("reg_disj")?),
-                    stack_bound: PropertyStatus::Established(stack_bound.clone()),
-                },
-                spec_agreement: PropertyStatus::Established(SpecAgreementEvidence {
-                    spec_id: *self.frozen_contract.spec_id().as_digest().as_bytes(),
-                    behavioral_spec_ref: thm_ref("spec_agree")?,
-                }),
+                final_memory,
+                spec_agreement: PropertyStatus::NotEstablished,
                 termination: PropertyStatus::Established(thm_ref("terminates")?),
                 execution_bound: ResourceEvidence::proven(proven_step_bound.clone()),
                 access_safety: PropertyStatus::Established(thm_ref("access_safe")?),
                 abi_restoration: PropertyStatus::Established(thm_ref("abi_restore")?),
-                leakage: Some(LeakagePolicyEvidence {
-                    policy: LeakagePolicyKind::ConstantTimeControlAndAddress,
-                    theorem_ref: thm_ref("ct_leakage")?,
-                }),
+                leakage: None,
             },
         )
         .map_err(|e| ConsumerDenial::new(e.code, "research_evidence", e.message))?;
 
         let capability = self
             .admission_policy
-            .authorize(&evidence, ReleaseProfile::SecretHandlingExecution)
+            .authorize(&evidence, ReleaseProfile::CompilationVerified)
             .map_err(|e| ConsumerDenial::new(e.code, "authorize_capability", e.message))?;
+
+        let cap_profile_str = capability.profile().as_str().to_string();
+        let cap_scope_str = format_proof_scope(capability.proof_scope());
+        let cap_leakage_established = capability.properties().leakage.is_some();
 
         let bound_at_n0 = *claimed_bound_offset;
         let bound_at_n1024 = claimed_bound_coeff
@@ -1103,6 +1139,9 @@ impl ZeroTrustConsumer {
             } => Ok(CandidateAdmissionRecord {
                 label: label.clone(),
                 decision: "retained_current_incumbent_strictly_better".to_string(),
+                release_profile: cap_profile_str,
+                proof_scope: cap_scope_str,
+                leakage_established: cap_leakage_established,
                 artifact_blake3: encode_hex(&artifact_b3),
                 code_len_bytes: exec_slice.len(),
                 bound_formula: format!("{claimed_bound_coeff}*n + {claimed_bound_offset}"),
@@ -1136,9 +1175,13 @@ impl ZeroTrustConsumer {
                     &capability,
                     false,
                 )?;
+                self.active_evidence = Some((evidence, capability));
                 Ok(CandidateAdmissionRecord {
                     label: label.clone(),
                     decision: "installed_initial_gen1".to_string(),
+                    release_profile: cap_profile_str,
+                    proof_scope: cap_scope_str,
+                    leakage_established: cap_leakage_established,
                     artifact_blake3: encode_hex(&artifact_b3),
                     code_len_bytes: exec_slice.len(),
                     bound_formula: format!("{claimed_bound_coeff}*n + {claimed_bound_offset}"),
@@ -1189,9 +1232,13 @@ impl ZeroTrustConsumer {
                     &capability,
                     true,
                 )?;
+                self.active_evidence = Some((evidence, capability));
                 Ok(CandidateAdmissionRecord {
                     label: label.clone(),
                     decision: basis_label.to_string(),
+                    release_profile: cap_profile_str,
+                    proof_scope: cap_scope_str,
+                    leakage_established: cap_leakage_established,
                     artifact_blake3: encode_hex(&artifact_b3),
                     code_len_bytes: exec_slice.len(),
                     bound_formula: format!("{claimed_bound_coeff}*n + {claimed_bound_offset}"),
@@ -1302,6 +1349,90 @@ impl ZeroTrustConsumer {
     fn verify_revoked_slot_blocked(&self, revoked: WxPageSlot) -> Result<(), BareMetalHotswapError> {
         self.dispatcher.verify_slot_executable(revoked)
     }
+
+    /// Attack E control: attempts to promote the exact verified active `ResearchEvidence`
+    /// (`ReleaseProfile::CompilationVerified`, `ProofScope::BoundedDomain { max_input_measure: 1024 }`,
+    /// `leakage = None`, `spec_agreement = NotEstablished`) to
+    /// `ReleaseProfile::SecretHandlingExecution` (requiring `ConstantTimeControlAndAddress`).
+    /// Also verifies `CallableCalleeWitness` and strict unbounded policy fail closed.
+    fn verify_overclaim_promotion_blocked(&self) -> Result<RedTeamAttackRecord, ConsumerDenial> {
+        let (active_ev, active_cap) = self.active_evidence.as_ref().ok_or_else(|| {
+            ConsumerDenial::new(
+                E_DEMO_UNEXPECTED_ERROR,
+                "attack_e",
+                "expected active verified v2 evidence before Attack E",
+            )
+        })?;
+
+        let mut secret_policy = self.admission_policy.clone();
+        secret_policy.required_leakage_policy =
+            Some(LeakagePolicyKind::ConstantTimeControlAndAddress);
+        let secret_denial = match secret_policy
+            .authorize(active_ev, ReleaseProfile::SecretHandlingExecution)
+        {
+            Err(err) => err,
+            Ok(_) => {
+                return Err(ConsumerDenial::new(
+                    E_DEMO_UNEXPECTED_ERROR,
+                    "attack_e",
+                    "verified v2 CompilationVerified/BoundedDomain evidence (leakage=None) was unexpectedly promoted to SecretHandlingExecution",
+                ));
+            }
+        };
+
+        let callee_denial = match CallableCalleeWitness::from_capability(active_cap) {
+            Err(err) if err.code == E_ADMISSION_PROFILE_TOO_WEAK_FOR_CALLEE => err,
+            Err(err) => {
+                return Err(ConsumerDenial::new(
+                    E_DEMO_UNEXPECTED_ERROR,
+                    "attack_e",
+                    format!("unexpected CallableCalleeWitness error code: {}", err.code),
+                ));
+            }
+            Ok(_) => {
+                return Err(ConsumerDenial::new(
+                    E_DEMO_UNEXPECTED_ERROR,
+                    "attack_e",
+                    "CompilationVerified capability was unexpectedly promoted to CallableCalleeWitness",
+                ));
+            }
+        };
+
+        let strict_unbounded_policy = ConsumerAdmissionPolicy::strict(self.checker_digest)
+            .map_err(|e| ConsumerDenial::new(e.code, "attack_e", e.message))?;
+        let bounded_denial = match strict_unbounded_policy
+            .authorize(active_ev, ReleaseProfile::CompilationVerified)
+        {
+            Err(err) if err.code == E_ADMISSION_BOUNDED_DOMAIN_REJECTED => err,
+            Err(err) => {
+                return Err(ConsumerDenial::new(
+                    E_DEMO_UNEXPECTED_ERROR,
+                    "attack_e",
+                    format!("unexpected strict unbounded policy error code: {}", err.code),
+                ));
+            }
+            Ok(_) => {
+                return Err(ConsumerDenial::new(
+                    E_DEMO_UNEXPECTED_ERROR,
+                    "attack_e",
+                    "BoundedDomain evidence was unexpectedly admitted without consumer opt-in",
+                ));
+            }
+        };
+
+        Ok(RedTeamAttackRecord {
+            attack_id: "Attack E".to_string(),
+            description: "Overclaim promotion of verified v2 CompilationVerified/BoundedDomain evidence (leakage=None) to ReleaseProfile::SecretHandlingExecution".to_string(),
+            blocked: true,
+            error_code: secret_denial.code.to_string(),
+            detail: format!(
+                "SecretHandlingExecution rejected fail-closed ({}); CallableCalleeWitness rejected ({}); strict unbounded policy rejected ({}); leakage=None",
+                secret_denial.message, callee_denial.code, bounded_denial.code,
+            ),
+            active_gen_preserved: self.active_generation(),
+            active_artifact_preserved: self.active_artifact_hex(),
+        })
+    }
 }
 
 /// Runs the complete 4-stage Zero-POSIX / Zero-Trust Auto-Optimizing `.npkg` W^X Hot-Swap Demo.
@@ -1396,9 +1527,9 @@ pub fn run_full_demo() -> Result<ZeroTrustHotSwapDemoReport, ConsumerDenial> {
     })?;
 
     // =========================================================================
-    // Stage 3: Live 4-Attack Adversarial Red-Team Battery
+    // Stage 3: Live 5-Attack Adversarial Red-Team Battery
     // =========================================================================
-    let mut redteam_attacks = Vec::with_capacity(4);
+    let mut redteam_attacks = Vec::with_capacity(5);
 
     // Attack A: 1-bit tamper inside `.npkg` exec_text section.
     let mut tampered_capsule = capsule_v2.clone();
@@ -1527,6 +1658,12 @@ pub fn run_full_demo() -> Result<ZeroTrustHotSwapDemoReport, ConsumerDenial> {
     };
     redteam_attacks.push(attack_d);
 
+    // Attack E: Attempting to promote verified `v2` arithmetic-bound evidence (`CompilationVerified`,
+    //           `BoundedDomain { max_input_measure: 1024 }`, `leakage = None`) to
+    //           `ReleaseProfile::SecretHandlingExecution` (requiring CT leakage proof).
+    let attack_e = consumer.verify_overclaim_promotion_blocked()?;
+    redteam_attacks.push(attack_e);
+
     let redteam_blocked_count = redteam_attacks.iter().filter(|a| a.blocked).count();
     let redteam_total_count = redteam_attacks.len();
     let total_lean_decls_checked = stage1_baseline_v1
@@ -1541,6 +1678,14 @@ pub fn run_full_demo() -> Result<ZeroTrustHotSwapDemoReport, ConsumerDenial> {
     Ok(ZeroTrustHotSwapDemoReport {
         schema: "noble-zerotrust-autoopt-hotswap-receipt/v1".to_string(),
         zero_posix_core: true,
+        release_profile: ReleaseProfile::CompilationVerified.as_str().to_string(),
+        proof_scope: format_proof_scope(ProofScope::BoundedDomain {
+            max_input_measure: DEMO_MAX_INPUT_N,
+        }),
+        leakage_policy_established: "none".to_string(),
+        spec_agreement_established: false,
+        caller_visible_final_memory_complete: false,
+        proof_scope_honest_note: PROOF_SCOPE_HONEST_NOTE.to_string(),
         bound_commitment_domain: CERTIFIED_BOUND_COMMITMENT_DOMAIN.to_string(),
         spec_id: spec_id.to_hex(),
         contract_id: contract_id.to_hex(),
@@ -1571,10 +1716,21 @@ fn print_readable_summary(r: &ZeroTrustHotSwapDemoReport) {
     println!("  ABI ID        : {}", r.abi_id);
     println!("  Pinned LMS PK : {}...", &r.pinned_lms_pubkey_hex[..32]);
     println!("  Bound Domain  : {}", r.bound_commitment_domain);
+    println!(
+        "  Profile/Scope : {} | {} | leakage={}",
+        r.release_profile, r.proof_scope, r.leakage_policy_established,
+    );
+    println!("  Honest Scope  : {}", r.proof_scope_honest_note);
     println!("  Zero-POSIX    : true (0 network, 0 subprocesses, 0 POSIX syscalls in core)");
     println!();
     println!("[Stage 1] Baseline v1 Zero-Trust Admission (Zero POSIX)");
     println!("  Decision      : {}", r.stage1_baseline_v1.decision);
+    println!(
+        "  Profile/Scope : {} | {} | leakage_established={}",
+        r.stage1_baseline_v1.release_profile,
+        r.stage1_baseline_v1.proof_scope,
+        r.stage1_baseline_v1.leakage_established,
+    );
     println!("  Artifact B3   : {}", r.stage1_baseline_v1.artifact_blake3);
     println!(
         "  ProvenBound   : {} (n=0: {}, n=1024: {}, stack: {} B)",
@@ -1600,6 +1756,12 @@ fn print_readable_summary(r: &ZeroTrustHotSwapDemoReport) {
     println!();
     println!("[Stage 2] Untrusted Optimizer v2 -> Atomic Disjoint-Page W^X Hot-Swap");
     println!("  Decision      : {}", r.stage2_hotswap_v2.decision);
+    println!(
+        "  Profile/Scope : {} | {} | leakage_established={}",
+        r.stage2_hotswap_v2.release_profile,
+        r.stage2_hotswap_v2.proof_scope,
+        r.stage2_hotswap_v2.leakage_established,
+    );
     println!("  Artifact B3   : {}", r.stage2_hotswap_v2.artifact_blake3);
     println!(
         "  ProvenBound   : {} (n=0: {}, n=1024: {}, stack: {} B)",
@@ -1633,7 +1795,10 @@ fn print_readable_summary(r: &ZeroTrustHotSwapDemoReport) {
         r.stage2_hotswap_v2.revoked_generation.unwrap_or(0),
     );
     println!();
-    println!("[Stage 3] Live 4-Attack Adversarial Red-Team Battery (Zero Disturbance to gen 2)");
+    println!(
+        "[Stage 3] Live {}-Attack Adversarial Red-Team Battery (Zero Disturbance to gen 2)",
+        r.redteam_total_count
+    );
     for atk in &r.stage3_redteam_attacks {
         println!(
             "  [BLOCKED] {}: {} -> {} (active gen {} preserved)",
@@ -1645,6 +1810,10 @@ fn print_readable_summary(r: &ZeroTrustHotSwapDemoReport) {
     println!(
         "  Active Slot   : gen {} @ {} (artifact={})",
         r.final_active_generation, r.final_active_vaddr_hex, r.final_active_artifact_blake3,
+    );
+    println!(
+        "  Profile/Scope : {} | {} | leakage={}",
+        r.release_profile, r.proof_scope, r.leakage_policy_established,
     );
     println!(
         "  Lean Checked  : {} total declarations via {}",
