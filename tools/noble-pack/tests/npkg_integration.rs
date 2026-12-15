@@ -11,8 +11,9 @@ use noble_pack::format::{
     pack_fat_npkg, pack_npkg, parse_and_verify_npkg_integrity,
     validate_compact_witness_json_for_pack, validate_recipe_provenance_json_for_pack,
     FatPackInputs, FatSliceInput, NpkgError, NpkgMetadata, NpkgMetadataSymbol, PackInputs,
+    NOBLE_RECIPE_DIGEST_DOMAIN_V1, NOBLE_RECIPE_SCHEMA_V1, NPKG_COMPACT_WITNESS_DIGEST_DOMAIN_V1,
     NPKG_COMPACT_WITNESS_SCHEMA_V1, NPKG_HEADER_HASH_COVERED, NPKG_MAX_COMPACT_WITNESS_BYTES,
-    NPKG_PAGE_SIZE, NPKG_RECIPE_PROVENANCE_SCHEMA_V1,
+    NPKG_PAGE_SIZE, NPKG_RECIPE_PROVENANCE_DIGEST_DOMAIN_V1, NPKG_RECIPE_PROVENANCE_SCHEMA_V1,
 };
 use noble_pack::isa::{
     HostIsaCaps, IsaProfile, TargetArch, ELF_MACHINE_AARCH64, ELF_MACHINE_X86_64, WASM_BINARY_MAGIC,
@@ -1382,70 +1383,281 @@ fn authenticated_bytes_declarations_and_verdict_downgrades() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
-fn sample_recipe_provenance_json(isa_profile: &str, slice_len: u64) -> serde_json::Value {
-    let h = |tag: &[u8]| blake3::hash(tag).to_hex().to_string();
-    let dummy_recipe = serde_json::json!({
-        "schema": "noble-recipe/v1",
-        "parent_blake3": h(b"parent"),
-        "parent_canonical_ssa_blake3": h(b"ssa"),
-        "parent_contract_id": h(b"contract"),
-        "parent_abi_id": h(b"abi"),
-        "pinned_toolchain_blake3": h(b"tc"),
-        "transform": "lower_x86_regalloc",
-        "rule_hashes": [],
-        "params_canonical_json": "{}",
-        "expected_output_blake3": h(b"out"),
-        "expected_canonical_ssa_blake3": h(b"ssa"),
-        "expected_contract_id": h(b"contract"),
-        "expected_abi_id": h(b"abi"),
-        "recipe_blake3": h(b"recipe")
+fn test_hash_len_prefixed_str(h: &mut blake3::Hasher, s: &str) {
+    let len = u64::try_from(s.len()).expect("len u64");
+    h.update(&len.to_le_bytes());
+    h.update(s.as_bytes());
+    h.update(&[0u8]);
+}
+
+fn test_escape_json_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len().saturating_add(2));
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn flip_one_hex_bit(hex: &str) -> String {
+    let mut chars: Vec<char> = hex.chars().collect();
+    let flipped = match chars[0] {
+        '0' => '1',
+        '1' => '0',
+        '2' => '3',
+        '3' => '2',
+        '4' => '5',
+        '5' => '4',
+        '6' => '7',
+        '7' => '6',
+        '8' => '9',
+        '9' => '8',
+        'a' => 'b',
+        'b' => 'a',
+        'c' => 'd',
+        'd' => 'c',
+        'e' => 'f',
+        'f' => 'e',
+        other => panic!("unexpected hex char `{other}`"),
+    };
+    chars[0] = flipped;
+    chars.into_iter().collect()
+}
+
+fn canonical_recipe_json_and_value(
+    parent_blake3: &str,
+    ssa_blake3: &str,
+    contract_id: &str,
+    abi_id: &str,
+    toolchain_blake3: &str,
+    transform: &str,
+    rule_hashes: &[String],
+    params_canonical_json: &str,
+    expected_output_blake3: &str,
+) -> (serde_json::Value, String) {
+    let mut h = blake3::Hasher::new();
+    h.update(NOBLE_RECIPE_DIGEST_DOMAIN_V1.as_bytes());
+    h.update(&[0u8]);
+    test_hash_len_prefixed_str(&mut h, NOBLE_RECIPE_SCHEMA_V1);
+    test_hash_len_prefixed_str(&mut h, parent_blake3);
+    test_hash_len_prefixed_str(&mut h, ssa_blake3);
+    test_hash_len_prefixed_str(&mut h, contract_id);
+    test_hash_len_prefixed_str(&mut h, abi_id);
+    test_hash_len_prefixed_str(&mut h, toolchain_blake3);
+    test_hash_len_prefixed_str(&mut h, transform);
+    h.update(&(rule_hashes.len() as u64).to_le_bytes());
+    for rule in rule_hashes {
+        test_hash_len_prefixed_str(&mut h, rule);
+    }
+    test_hash_len_prefixed_str(&mut h, params_canonical_json);
+    test_hash_len_prefixed_str(&mut h, expected_output_blake3);
+    test_hash_len_prefixed_str(&mut h, ssa_blake3);
+    test_hash_len_prefixed_str(&mut h, contract_id);
+    test_hash_len_prefixed_str(&mut h, abi_id);
+    let recipe_blake3 = h.finalize().to_hex().to_string();
+
+    let mut rules_buf = String::from("[");
+    for (idx, rule) in rule_hashes.iter().enumerate() {
+        if idx > 0 {
+            rules_buf.push(',');
+        }
+        rules_buf.push_str(&test_escape_json_string(rule));
+    }
+    rules_buf.push(']');
+
+    let canon = format!(
+        "{{\"schema\":{},\"parent_blake3\":{},\"parent_canonical_ssa_blake3\":{},\"parent_contract_id\":{},\"parent_abi_id\":{},\"pinned_toolchain_blake3\":{},\"transform\":{},\"rule_hashes\":{},\"params_canonical_json\":{},\"expected_output_blake3\":{},\"expected_canonical_ssa_blake3\":{},\"expected_contract_id\":{},\"expected_abi_id\":{},\"recipe_blake3\":{}}}",
+        test_escape_json_string(NOBLE_RECIPE_SCHEMA_V1),
+        test_escape_json_string(parent_blake3),
+        test_escape_json_string(ssa_blake3),
+        test_escape_json_string(contract_id),
+        test_escape_json_string(abi_id),
+        test_escape_json_string(toolchain_blake3),
+        test_escape_json_string(transform),
+        rules_buf,
+        test_escape_json_string(params_canonical_json),
+        test_escape_json_string(expected_output_blake3),
+        test_escape_json_string(ssa_blake3),
+        test_escape_json_string(contract_id),
+        test_escape_json_string(abi_id),
+        test_escape_json_string(&recipe_blake3),
+    );
+    let val = serde_json::json!({
+        "schema": NOBLE_RECIPE_SCHEMA_V1,
+        "parent_blake3": parent_blake3,
+        "parent_canonical_ssa_blake3": ssa_blake3,
+        "parent_contract_id": contract_id,
+        "parent_abi_id": abi_id,
+        "pinned_toolchain_blake3": toolchain_blake3,
+        "transform": transform,
+        "rule_hashes": rule_hashes,
+        "params_canonical_json": params_canonical_json,
+        "expected_output_blake3": expected_output_blake3,
+        "expected_canonical_ssa_blake3": ssa_blake3,
+        "expected_contract_id": contract_id,
+        "expected_abi_id": abi_id,
+        "recipe_blake3": recipe_blake3
     });
+    (val, canon)
+}
+
+fn build_recipe_provenance_json(
+    isa_profile: &str,
+    slice_len: u64,
+    pkg_contract_id: &str,
+    slice_contract_id: &str,
+    slice_exec_blake3: &str,
+    slice_recipe_expected_output: &str,
+) -> serde_json::Value {
+    let h = |tag: &[u8]| blake3::hash(tag).to_hex().to_string();
+    let (pkg_recipe_val, pkg_recipe_canon) = canonical_recipe_json_and_value(
+        &h(b"parent"),
+        &h(b"ssa"),
+        pkg_contract_id,
+        &h(b"abi"),
+        &h(b"tc"),
+        "pack_fat_npkg_v2",
+        &[],
+        "{\"profile\":\"release\"}",
+        &h(b"pkg-out"),
+    );
+    let (slice_recipe_val, slice_recipe_canon) = canonical_recipe_json_and_value(
+        &h(b"parent"),
+        &h(b"ssa"),
+        slice_contract_id,
+        &h(b"abi"),
+        &h(b"tc"),
+        "lower_x86_regalloc",
+        &[],
+        "{}",
+        slice_recipe_expected_output,
+    );
+
+    let mut ph = blake3::Hasher::new();
+    ph.update(NPKG_RECIPE_PROVENANCE_DIGEST_DOMAIN_V1.as_bytes());
+    ph.update(&[0u8]);
+    test_hash_len_prefixed_str(&mut ph, NPKG_RECIPE_PROVENANCE_SCHEMA_V1);
+    test_hash_len_prefixed_str(&mut ph, &pkg_recipe_canon);
+    ph.update(&1u64.to_le_bytes());
+    test_hash_len_prefixed_str(&mut ph, isa_profile);
+    test_hash_len_prefixed_str(&mut ph, slice_exec_blake3);
+    ph.update(&slice_len.to_le_bytes());
+    test_hash_len_prefixed_str(&mut ph, &slice_recipe_canon);
+    let provenance_blake3 = ph.finalize().to_hex().to_string();
+
     serde_json::json!({
         "schema": NPKG_RECIPE_PROVENANCE_SCHEMA_V1,
-        "package_recipe": dummy_recipe,
+        "package_recipe": pkg_recipe_val,
         "slice_recipes": [{
             "isa_profile": isa_profile,
-            "slice_exec_blake3": h(b"slice-exec"),
+            "slice_exec_blake3": slice_exec_blake3,
             "slice_len_bytes": slice_len,
-            "recipe": dummy_recipe
+            "recipe": slice_recipe_val
         }],
-        "provenance_blake3": h(b"provenance")
+        "provenance_blake3": provenance_blake3
     })
+}
+
+fn sample_recipe_provenance_json(isa_profile: &str, slice_len: u64) -> serde_json::Value {
+    let h = |tag: &[u8]| blake3::hash(tag).to_hex().to_string();
+    let contract = h(b"contract");
+    let slice_exec = h(b"slice-exec");
+    build_recipe_provenance_json(
+        isa_profile,
+        slice_len,
+        &contract,
+        &contract,
+        &slice_exec,
+        &slice_exec,
+    )
 }
 
 fn sample_compact_witness_chunked_json() -> serde_json::Value {
     let h = |tag: &[u8]| blake3::hash(tag).to_hex().to_string();
+    let full_proof = h(b"full-proof");
+    let root = format!("mantle/castore/{}", h(b"castore-root"));
+    let chunk_count: u32 = 12;
+    let total_logical_bytes: u64 = 524_288;
+    let shared_base_chunks: u32 = 10;
+
+    let mut wh = blake3::Hasher::new();
+    wh.update(NPKG_COMPACT_WITNESS_DIGEST_DOMAIN_V1.as_bytes());
+    wh.update(&[0u8]);
+    test_hash_len_prefixed_str(&mut wh, NPKG_COMPACT_WITNESS_SCHEMA_V1);
+    test_hash_len_prefixed_str(&mut wh, "chunked_castore_manifest_ref");
+    test_hash_len_prefixed_str(&mut wh, &full_proof);
+    test_hash_len_prefixed_str(&mut wh, &root);
+    wh.update(&chunk_count.to_le_bytes());
+    wh.update(&total_logical_bytes.to_le_bytes());
+    wh.update(&shared_base_chunks.to_le_bytes());
+    let witness_blake3 = wh.finalize().to_hex().to_string();
+
     serde_json::json!({
         "schema": NPKG_COMPACT_WITNESS_SCHEMA_V1,
         "witness_kind": {
             "kind": "chunked_castore_manifest_ref",
-            "full_proof_blake3": h(b"full-proof"),
-            "manifest_castore_root": format!("mantle/castore/{}", h(b"castore-root")),
-            "chunk_count": 12,
-            "total_logical_bytes": 524288,
-            "shared_base_chunks": 10
+            "full_proof_blake3": full_proof,
+            "manifest_castore_root": root,
+            "chunk_count": chunk_count,
+            "total_logical_bytes": total_logical_bytes,
+            "shared_base_chunks": shared_base_chunks
         },
-        "witness_blake3": h(b"compact-witness-chunked")
+        "witness_blake3": witness_blake3
     })
 }
 
 fn sample_compact_witness_rewrite_json() -> serde_json::Value {
     let h = |tag: &[u8]| blake3::hash(tag).to_hex().to_string();
+    let base_slice = h(b"base-slice");
+    let opt_slice = h(b"opt-slice");
+    let base_receipt = h(b"base-receipt");
+    let rule_1 = h(b"rule-1");
+    let rule_offsets: [u32; 1] = [0];
+    let byte_len_before: u32 = 48;
+    let byte_len_after: u32 = 48;
+
+    let mut wh = blake3::Hasher::new();
+    wh.update(NPKG_COMPACT_WITNESS_DIGEST_DOMAIN_V1.as_bytes());
+    wh.update(&[0u8]);
+    test_hash_len_prefixed_str(&mut wh, NPKG_COMPACT_WITNESS_SCHEMA_V1);
+    test_hash_len_prefixed_str(&mut wh, "proved_rewrite_trace_witness");
+    test_hash_len_prefixed_str(&mut wh, &base_slice);
+    test_hash_len_prefixed_str(&mut wh, &opt_slice);
+    test_hash_len_prefixed_str(&mut wh, &base_receipt);
+    wh.update(&1u64.to_le_bytes());
+    test_hash_len_prefixed_str(&mut wh, &rule_1);
+    wh.update(&1u64.to_le_bytes());
+    wh.update(&rule_offsets[0].to_le_bytes());
+    wh.update(&[1u8]);
+    wh.update(&[1u8]);
+    wh.update(&byte_len_before.to_le_bytes());
+    wh.update(&byte_len_after.to_le_bytes());
+    let witness_blake3 = wh.finalize().to_hex().to_string();
+
     serde_json::json!({
         "schema": NPKG_COMPACT_WITNESS_SCHEMA_V1,
         "witness_kind": {
             "kind": "proved_rewrite_trace_witness",
-            "base_slice_blake3": h(b"base-slice"),
-            "optimized_slice_blake3": h(b"opt-slice"),
-            "base_receipt_blake3": h(b"base-receipt"),
-            "rule_hashes": [h(b"rule-1")],
-            "rule_offsets": [0],
+            "base_slice_blake3": base_slice,
+            "optimized_slice_blake3": opt_slice,
+            "base_receipt_blake3": base_receipt,
+            "rule_hashes": [rule_1],
+            "rule_offsets": rule_offsets,
             "ct_checked_final_program": true,
             "step_bound_non_increasing": true,
-            "byte_len_before": 48,
-            "byte_len_after": 48
+            "byte_len_before": byte_len_before,
+            "byte_len_after": byte_len_after
         },
-        "witness_blake3": h(b"compact-witness-rewrite")
+        "witness_blake3": witness_blake3
     })
 }
 
@@ -1470,7 +1682,8 @@ fn test_embed_recipe_and_compact_witness_cli_roundtrip_and_negative_controls() {
     let prov_path = tmp.join("recipe_provenance.json");
     fs::write(&prov_path, &prov_bytes).expect("write prov");
 
-    let cw_bytes = serde_json::to_vec(&sample_compact_witness_rewrite_json()).expect("cw");
+    let cw_val = sample_compact_witness_rewrite_json();
+    let cw_bytes = serde_json::to_vec(&cw_val).expect("cw");
     let cw_path = tmp.join("compact_witness.json");
     fs::write(&cw_path, &cw_bytes).expect("write cw");
 
@@ -1578,8 +1791,8 @@ fn test_embed_recipe_and_compact_witness_cli_roundtrip_and_negative_controls() {
     )
     .expect("write fat cfg");
 
-    let chunked_cw_bytes =
-        serde_json::to_vec(&sample_compact_witness_chunked_json()).expect("chunked cw");
+    let chunked_cw_val = sample_compact_witness_chunked_json();
+    let chunked_cw_bytes = serde_json::to_vec(&chunked_cw_val).expect("chunked cw");
     let chunked_cw_path = tmp.join("chunked_cw.json");
     fs::write(&chunked_cw_path, &chunked_cw_bytes).expect("write chunked cw");
 
@@ -1654,7 +1867,57 @@ fn test_embed_recipe_and_compact_witness_cli_roundtrip_and_negative_controls() {
         String::from_utf8_lossy(&conflict_fat.stderr)
     );
 
-    // 5. Pure validator fail-closed negative controls for recipe_provenance
+    // 5. Atomic O_NOFOLLOW symlink rejection for BOTH --embed-recipe and --compact-witness!
+    #[cfg(unix)]
+    {
+        let prov_symlink = tmp.join("prov_symlink.json");
+        std::os::unix::fs::symlink(&prov_path, &prov_symlink).expect("create prov symlink");
+        let sym_prov_cmd = Command::new(env!("CARGO_BIN_EXE_noble-pack"))
+            .args(["pack", "--input"])
+            .arg(&elf_path)
+            .arg("--metadata")
+            .arg(&meta_path)
+            .arg("--embed-recipe")
+            .arg(&prov_symlink)
+            .arg("--output")
+            .arg(tmp.join("sym_prov.npkg"))
+            .output()
+            .expect("run pack with symlink --embed-recipe");
+        assert!(
+            !sym_prov_cmd.status.success(),
+            "symlink --embed-recipe MUST be rejected via O_NOFOLLOW"
+        );
+        let sym_prov_stderr = String::from_utf8_lossy(&sym_prov_cmd.stderr);
+        assert!(
+            sym_prov_stderr.contains("E_NPKG_PACK_INVALID"),
+            "unexpected symlink --embed-recipe stderr: {sym_prov_stderr}"
+        );
+
+        let cw_symlink = tmp.join("cw_symlink.json");
+        std::os::unix::fs::symlink(&cw_path, &cw_symlink).expect("create cw symlink");
+        let sym_cw_cmd = Command::new(env!("CARGO_BIN_EXE_noble-pack"))
+            .args(["pack", "--input"])
+            .arg(&elf_path)
+            .arg("--metadata")
+            .arg(&meta_path)
+            .arg("--compact-witness")
+            .arg(&cw_symlink)
+            .arg("--output")
+            .arg(tmp.join("sym_cw.npkg"))
+            .output()
+            .expect("run pack with symlink --compact-witness");
+        assert!(
+            !sym_cw_cmd.status.success(),
+            "symlink --compact-witness MUST be rejected via O_NOFOLLOW"
+        );
+        let sym_cw_stderr = String::from_utf8_lossy(&sym_cw_cmd.stderr);
+        assert!(
+            sym_cw_stderr.contains("E_NPKG_PACK_INVALID"),
+            "unexpected symlink --compact-witness stderr: {sym_cw_stderr}"
+        );
+    }
+
+    // 6. Pure validator & CLI fail-closed cryptographic digest negative controls for recipe_provenance
     assert!(validate_recipe_provenance_json_for_pack(&[0xff, 0xfe]).is_err());
     assert!(validate_recipe_provenance_json_for_pack(b"[]").is_err());
     let mut bad_schema = prov_val.clone();
@@ -1675,28 +1938,159 @@ fn test_embed_recipe_and_compact_witness_cli_roundtrip_and_negative_controls() {
         validate_recipe_provenance_json_for_pack(&serde_json::to_vec(&empty_slices).expect("j"))
             .is_err()
     );
-    let mut extra_field = prov_val;
+    let mut extra_field = prov_val.clone();
     extra_field["evil"] = serde_json::json!(true);
     assert!(
         validate_recipe_provenance_json_for_pack(&serde_json::to_vec(&extra_field).expect("j"))
             .is_err()
     );
 
-    // 6. Pure validator fail-closed negative controls for compact_witness
+    // 6a. 1-bit flipped `provenance_blake3` MUST fail closed at pack time!
+    let mut flipped_prov = prov_val.clone();
+    let orig_prov_hash = flipped_prov["provenance_blake3"]
+        .as_str()
+        .expect("prov hash")
+        .to_string();
+    flipped_prov["provenance_blake3"] = serde_json::json!(flip_one_hex_bit(&orig_prov_hash));
+    let flipped_prov_bytes = serde_json::to_vec(&flipped_prov).expect("flipped prov bytes");
+    let err = validate_recipe_provenance_json_for_pack(&flipped_prov_bytes)
+        .expect_err("1-bit flipped provenance_blake3 MUST be rejected");
+    assert!(
+        err.to_string().contains("E_NPKG_RECIPE_DIGEST_MISMATCH"),
+        "unexpected error: {err}"
+    );
+    let flipped_prov_path = tmp.join("flipped_prov.json");
+    fs::write(&flipped_prov_path, &flipped_prov_bytes).expect("write flipped prov");
+    let flipped_prov_cmd = Command::new(env!("CARGO_BIN_EXE_noble-pack"))
+        .args(["pack", "--input"])
+        .arg(&elf_path)
+        .arg("--metadata")
+        .arg(&meta_path)
+        .arg("--embed-recipe")
+        .arg(&flipped_prov_path)
+        .arg("--output")
+        .arg(tmp.join("flipped_prov.npkg"))
+        .output()
+        .expect("run pack with flipped provenance_blake3");
+    assert!(!flipped_prov_cmd.status.success());
+    assert!(
+        String::from_utf8_lossy(&flipped_prov_cmd.stderr)
+            .contains("E_NPKG_RECIPE_DIGEST_MISMATCH"),
+        "stderr: {}",
+        String::from_utf8_lossy(&flipped_prov_cmd.stderr)
+    );
+
+    // 6b. 1-bit flipped nested `package_recipe.recipe_blake3` AND `slice_recipes[0].recipe.recipe_blake3`
+    //     MUST fail closed at pack time!
+    let mut flipped_pkg_recipe = prov_val.clone();
+    let orig_pkg_recipe_hash = flipped_pkg_recipe["package_recipe"]["recipe_blake3"]
+        .as_str()
+        .expect("pkg recipe hash")
+        .to_string();
+    flipped_pkg_recipe["package_recipe"]["recipe_blake3"] =
+        serde_json::json!(flip_one_hex_bit(&orig_pkg_recipe_hash));
+    let err = validate_recipe_provenance_json_for_pack(
+        &serde_json::to_vec(&flipped_pkg_recipe).expect("j"),
+    )
+    .expect_err("1-bit flipped package_recipe.recipe_blake3 MUST be rejected");
+    assert!(
+        err.to_string().contains("E_NPKG_RECIPE_DIGEST_MISMATCH")
+            && err.to_string().contains("package_recipe.recipe_blake3"),
+        "unexpected error: {err}"
+    );
+
+    let mut flipped_slice_recipe = prov_val.clone();
+    let orig_slice_recipe_hash = flipped_slice_recipe["slice_recipes"][0]["recipe"]["recipe_blake3"]
+        .as_str()
+        .expect("slice recipe hash")
+        .to_string();
+    flipped_slice_recipe["slice_recipes"][0]["recipe"]["recipe_blake3"] =
+        serde_json::json!(flip_one_hex_bit(&orig_slice_recipe_hash));
+    let flipped_slice_recipe_bytes = serde_json::to_vec(&flipped_slice_recipe).expect("j");
+    let err = validate_recipe_provenance_json_for_pack(&flipped_slice_recipe_bytes)
+        .expect_err("1-bit flipped slice_recipes[0].recipe.recipe_blake3 MUST be rejected");
+    assert!(
+        err.to_string().contains("E_NPKG_RECIPE_DIGEST_MISMATCH")
+            && err.to_string().contains("slice_recipes[0].recipe.recipe_blake3"),
+        "unexpected error: {err}"
+    );
+
+    // 6c. Split-brain `slice_recipes[0].recipe.expected_contract_id != package_recipe.expected_contract_id`
+    //     (even with validly recomputed nested `recipe_blake3` and `provenance_blake3`!) MUST fail closed!
+    let contract_a = blake3::hash(b"contract-A").to_hex().to_string();
+    let contract_b = blake3::hash(b"contract-B").to_hex().to_string();
+    let slice_exec = blake3::hash(b"slice-exec").to_hex().to_string();
+    let split_brain_prov = build_recipe_provenance_json(
+        "x86_64-baseline",
+        48,
+        &contract_a,
+        &contract_b,
+        &slice_exec,
+        &slice_exec,
+    );
+    let split_brain_bytes = serde_json::to_vec(&split_brain_prov).expect("split brain bytes");
+    let err = validate_recipe_provenance_json_for_pack(&split_brain_bytes)
+        .expect_err("split-brain slice expected_contract_id MUST be rejected");
+    assert!(
+        err.to_string().contains("E_NPKG_RECIPE_CONTRACT_MISMATCH"),
+        "unexpected split-brain error: {err}"
+    );
+    let split_brain_path = tmp.join("split_brain_prov.json");
+    fs::write(&split_brain_path, &split_brain_bytes).expect("write split brain prov");
+    let split_brain_cmd = Command::new(env!("CARGO_BIN_EXE_noble-pack"))
+        .args(["pack", "--input"])
+        .arg(&elf_path)
+        .arg("--metadata")
+        .arg(&meta_path)
+        .arg("--embed-recipe")
+        .arg(&split_brain_path)
+        .arg("--output")
+        .arg(tmp.join("split_brain.npkg"))
+        .output()
+        .expect("run pack with split-brain provenance");
+    assert!(!split_brain_cmd.status.success());
+    assert!(
+        String::from_utf8_lossy(&split_brain_cmd.stderr)
+            .contains("E_NPKG_RECIPE_CONTRACT_MISMATCH"),
+        "stderr: {}",
+        String::from_utf8_lossy(&split_brain_cmd.stderr)
+    );
+
+    // 6d. Unbound `slice_recipes[0].recipe.expected_output_blake3 != slice_exec_blake3`
+    //     (even with validly recomputed digests!) MUST fail closed!
+    let other_out = blake3::hash(b"different-slice-out").to_hex().to_string();
+    let unbound_out_prov = build_recipe_provenance_json(
+        "x86_64-baseline",
+        48,
+        &contract_a,
+        &contract_a,
+        &slice_exec,
+        &other_out,
+    );
+    let err = validate_recipe_provenance_json_for_pack(
+        &serde_json::to_vec(&unbound_out_prov).expect("unbound out bytes"),
+    )
+    .expect_err("unbound slice expected_output_blake3 MUST be rejected");
+    assert!(
+        err.to_string().contains("E_NPKG_RECIPE_SLICE_MISMATCH"),
+        "unexpected unbound-output error: {err}"
+    );
+
+    // 7. Pure validator & CLI fail-closed negative controls for compact_witness
     assert!(validate_compact_witness_json_for_pack(&[0xff, 0xfe]).is_err());
     assert!(validate_compact_witness_json_for_pack(b"[]").is_err());
-    let mut bad_cw = sample_compact_witness_rewrite_json();
+    let mut bad_cw = cw_val.clone();
     bad_cw["schema"] = serde_json::json!("wrong-witness/v1");
     assert!(
         validate_compact_witness_json_for_pack(&serde_json::to_vec(&bad_cw).expect("j")).is_err()
     );
-    let mut forged_admission = sample_compact_witness_rewrite_json();
+    let mut forged_admission = cw_val.clone();
     forged_admission["trust_role"] = serde_json::json!("execution_admission");
     assert!(validate_compact_witness_json_for_pack(
         &serde_json::to_vec(&forged_admission).expect("j")
     )
     .is_err());
-    let mut bad_ct = sample_compact_witness_rewrite_json();
+    let mut bad_ct = cw_val.clone();
     bad_ct["witness_kind"]["ct_checked_final_program"] = serde_json::json!(false);
     assert!(
         validate_compact_witness_json_for_pack(&serde_json::to_vec(&bad_ct).expect("j")).is_err()
@@ -1704,6 +2098,57 @@ fn test_embed_recipe_and_compact_witness_cli_roundtrip_and_negative_controls() {
     // Size > 65_536 bytes MUST be rejected
     let oversized = vec![b' '; NPKG_MAX_COMPACT_WITNESS_BYTES + 1];
     assert!(validate_compact_witness_json_for_pack(&oversized).is_err());
+
+    // 7a. 1-bit flipped `witness_blake3` on BOTH rewrite-trace AND chunked-castore compact witnesses
+    //     MUST fail closed with `E_NPKG_WITNESS_DIGEST_MISMATCH`!
+    let mut flipped_cw = cw_val;
+    let orig_cw_hash = flipped_cw["witness_blake3"]
+        .as_str()
+        .expect("cw hash")
+        .to_string();
+    flipped_cw["witness_blake3"] = serde_json::json!(flip_one_hex_bit(&orig_cw_hash));
+    let flipped_cw_bytes = serde_json::to_vec(&flipped_cw).expect("flipped cw bytes");
+    let err = validate_compact_witness_json_for_pack(&flipped_cw_bytes)
+        .expect_err("1-bit flipped rewrite witness_blake3 MUST be rejected");
+    assert!(
+        err.to_string().contains("E_NPKG_WITNESS_DIGEST_MISMATCH"),
+        "unexpected error: {err}"
+    );
+    let flipped_cw_path = tmp.join("flipped_cw.json");
+    fs::write(&flipped_cw_path, &flipped_cw_bytes).expect("write flipped cw");
+    let flipped_cw_cmd = Command::new(env!("CARGO_BIN_EXE_noble-pack"))
+        .args(["pack", "--input"])
+        .arg(&elf_path)
+        .arg("--metadata")
+        .arg(&meta_path)
+        .arg("--compact-witness")
+        .arg(&flipped_cw_path)
+        .arg("--output")
+        .arg(tmp.join("flipped_cw.npkg"))
+        .output()
+        .expect("run pack with flipped compact witness");
+    assert!(!flipped_cw_cmd.status.success());
+    assert!(
+        String::from_utf8_lossy(&flipped_cw_cmd.stderr)
+            .contains("E_NPKG_WITNESS_DIGEST_MISMATCH"),
+        "stderr: {}",
+        String::from_utf8_lossy(&flipped_cw_cmd.stderr)
+    );
+
+    let mut flipped_chunked_cw = chunked_cw_val;
+    let orig_chunked_hash = flipped_chunked_cw["witness_blake3"]
+        .as_str()
+        .expect("chunked cw hash")
+        .to_string();
+    flipped_chunked_cw["witness_blake3"] = serde_json::json!(flip_one_hex_bit(&orig_chunked_hash));
+    let err = validate_compact_witness_json_for_pack(
+        &serde_json::to_vec(&flipped_chunked_cw).expect("flipped chunked cw bytes"),
+    )
+    .expect_err("1-bit flipped chunked witness_blake3 MUST be rejected");
+    assert!(
+        err.to_string().contains("E_NPKG_WITNESS_DIGEST_MISMATCH"),
+        "unexpected error: {err}"
+    );
 
     // CLI rejection of malformed recipe & malformed compact witness files
     let bad_prov_path = tmp.join("bad_prov.json");

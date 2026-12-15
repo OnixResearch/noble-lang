@@ -254,9 +254,34 @@ fn print_usage() {
 }
 
 fn read_bounded_regular_file(path: &Path, max_bytes: usize, label: &str) -> Result<Vec<u8>, String> {
-    let meta = fs::symlink_metadata(path)
-        .map_err(|e| format!("failed stat {label} {}: {e}", path.display()))?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let sym_meta = fs::symlink_metadata(path)
+            .map_err(|e| format!("failed stat {label} {}: {e}", path.display()))?;
+        if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
+            return Err(format!(
+                "E_NPKG_PACK_INVALID: {label} `{}` must be a regular non-symlink file",
+                path.display()
+            ));
+        }
+    }
+    let mut open_opts = fs::OpenOptions::new();
+    open_opts.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.custom_flags(0x20000); // O_NOFOLLOW (zero symlink TOCTOU)
+    }
+    let mut file = open_opts.open(path).map_err(|e| {
+        format!(
+            "E_NPKG_PACK_INVALID: failed opening {label} `{}` (must be a regular non-symlink file): {e}",
+            path.display()
+        )
+    })?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("failed fstat {label} {}: {e}", path.display()))?;
+    if !meta.is_file() {
         return Err(format!(
             "E_NPKG_PACK_INVALID: {label} `{}` must be a regular non-symlink file",
             path.display()
@@ -270,8 +295,6 @@ fn read_bounded_regular_file(path: &Path, max_bytes: usize, label: &str) -> Resu
             meta.len()
         ));
     }
-    let mut file = fs::File::open(path)
-        .map_err(|e| format!("failed opening {label} {}: {e}", path.display()))?;
     let mut buf = Vec::new();
     let limit = max_u64.saturating_add(1);
     file.by_ref()
